@@ -105,6 +105,11 @@ void MenuClose();
 /// True iff at least one panel is open.
 bool MenuIsOpen();
 
+/// True iff the root panel currently open is the taskbar Start Menu
+/// (context == 0, window_identity == 0, root item 0 is "APPS").
+/// Used by the taskbar to paint the active/open state on the START cell.
+bool MenuIsStartMenuOpen();
+
 /// Paint every open panel, low-to-high. Called from DesktopCompose
 /// AFTER taskbar so the menu sits on top of everything.
 void MenuRedraw();

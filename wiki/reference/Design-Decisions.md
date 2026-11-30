@@ -14764,3 +14764,39 @@ _2026-08-13_
   routes; at that point replace the single boot-configured interface policy
   with a bounded per-interface configuration list while preserving the source
   and validation contract.
+
+## 068 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
+
+- **Date:** 2026-11-30
+- **Scope:** `kernel/drivers/video/titlebar_buttons.h`,
+  `kernel/drivers/video/taskbar_start.h`, `kernel/drivers/video/widget.cpp`,
+  `kernel/drivers/video/taskbar.cpp`, `kernel/drivers/video/theme.{h,cpp}`,
+  `kernel/apps/*.cpp`, `tests/host/test_titlebar_buttons.cpp`,
+  `tests/host/test_taskbar_start.cpp`
+- **Decision:** Titlebar button geometry (`ComputeTitlebarButtonRects`,
+  `ComputeTitlebarGlyphBox`, `ComputeWindowClientRect`) and taskbar START
+  button geometry/style (`ComputeTaskbarStartRect`, `ComputeTaskbarStartStyle`)
+  live in freestanding pure-math headers shared by the kernel paint pass,
+  every hit-test path, and host unit tests. Aurora palettes (`Duet`,
+  `DuetLight`, `DuetBlue`, `DuetViolet`, `DuetGreen`) set
+  `Theme::title_close_button_width = 52` against `title_button_width = 46`
+  for an asymmetric close target, and paint the island START cell as a sheer
+  rounded well with dual-accent (primary + `accent_peer`) arcs and distinct
+  idle / hover / menu-open states (`MenuIsStartMenuOpen()`). Native apps and
+  window-owned `ButtonWidget`s query `WindowGetClientRect` rather than
+  deriving client offsets from `WindowGetBounds` + a hardcoded 22-px title
+  height.
+- **Why:** Re-deriving button or client-area coordinates separately in paint
+  and mouse-input TUs caused three concrete bugs on the 30-px Aurora
+  chrome: (1) narrow-window titlebar clamping compared absolute screen X
+  against relative button width and subtitle clipping only subtracted one
+  button width instead of the three-button control trio; (2) the island
+  START button filled its 44-px cell with solid `taskbar_accent` and drew the
+  primary teal arc in the same colour on top of it; and (3) 14 native apps
+  and `EffectiveButtonPos` hardcoded a 22-px titlebar offset, shifting click
+  targets 10 px up and 2 px left of painted widgets on Aurora themes.
+- **Rules out:** Private duplicate arithmetic for titlebar buttons, taskbar
+  START bounds, or `y + 22` client-area offsets in individual apps.
+- **Revisit when:** Window chrome gains custom per-window button sets (e.g.
+  dialog-only close box without min/max) or the taskbar moves to a
+  configurable dock layout.

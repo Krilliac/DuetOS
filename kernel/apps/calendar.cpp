@@ -648,22 +648,12 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
 bool CalendarOnClick(duetos::u32 cx, duetos::u32 cy)
 {
-    using duetos::drivers::video::WindowGetBounds;
+    using duetos::drivers::video::WindowGetClientRect;
     if (g_state.handle == kWindowInvalid)
         return false;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return false;
-    // Mirror DrawFn's geometry. Window chrome eats 22 px title +
-    // 2 px borders (the same constants the chrome path uses).
-    constexpr duetos::u32 kTitle = 22;
-    constexpr duetos::u32 kBorder = 2;
-    if (wh < kTitle + 2 * kBorder)
-        return false;
-    const duetos::u32 client_x = wx + kBorder;
-    const duetos::u32 client_y = wy + kTitle + kBorder;
-    const duetos::u32 client_w = (ww > 2 * kBorder) ? ww - 2 * kBorder : 0;
-    const duetos::u32 client_h = (wh > kTitle + 2 * kBorder) ? wh - kTitle - 2 * kBorder : 0;
     // Pass D: panel sits below the toolbar band (kCalToolbarH).
     const duetos::u32 panel_cy = (client_h > kCalToolbarH) ? client_y + kCalToolbarH : client_y;
     const duetos::u32 panel_ch = (client_h > kCalToolbarH) ? client_h - kCalToolbarH : 0;
@@ -740,22 +730,14 @@ void CalendarMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == kWindowInvalid)
         return;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
-    // Title bar is 22 px; client origin sits below it. The
-    // WidgetGroup dispatch path needs cursor coords in the
-    // same frame RebindCalendarBounds anchors the chrome to.
-    constexpr duetos::u32 kTitleH = 22U;
-    if (wh <= kTitleH)
+    if (client_w == 0 || client_h == 0)
         return;
-    const duetos::u32 client_y = wy + kTitleH;
-    const duetos::u32 client_h = wh - kTitleH;
 
-    // We need to mirror DrawFn's anchor maths so the toolbar
-    // / title / footer hit-tests line up with what's on screen.
-    // The panel-relative anchor points come from the centred-
-    // panel maths; the toolbar itself anchors to client (cx, cy).
+    // Mirror DrawFn's anchor maths so the toolbar / title / footer
+    // hit-tests line up with what's on screen across all themes.
     BindCalendarOnce();
     const duetos::u32 panel_cy = (client_h > kCalToolbarH) ? client_y + kCalToolbarH : client_y;
     const duetos::u32 panel_ch = (client_h > kCalToolbarH) ? client_h - kCalToolbarH : 0;
@@ -763,23 +745,24 @@ void CalendarMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     const duetos::u32 grid_h = kGridRows * kCellH;
     const duetos::u32 panel_w = grid_w + 2 * kMargin;
     const duetos::u32 panel_h = kHeaderH + kWeekdayH + grid_h + kFooterH + 2 * kMargin;
-    duetos::u32 ox = wx;
+    duetos::u32 ox = client_x;
     duetos::u32 oy = panel_cy;
     duetos::u32 footer_y = client_y;
-    if (ww >= panel_w + 4 && panel_ch >= panel_h + 4)
+    if (client_w >= panel_w + 4 && panel_ch >= panel_h + 4)
     {
-        ox = wx + (ww - panel_w) / 2;
+        ox = client_x + (client_w - panel_w) / 2;
         oy = panel_cy + (panel_ch - panel_h) / 2;
         footer_y = oy + kHeaderH + kWeekdayH + grid_h + (kFooterH - 8) / 2 + 2;
     }
-    RebindCalendarBounds(wx, client_y, ww, client_h, ox, oy, panel_w, ox + kMargin, footer_y, panel_w);
+    RebindCalendarBounds(client_x, client_y, client_w, client_h, ox, oy, panel_w, ox + kMargin, footer_y, panel_w);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
     const bool release_edge = !left_down && g_prev_left_down;
     g_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const bool inside_window =
+        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};

@@ -1248,6 +1248,36 @@ the caller owns. In-kernel native apps are trusted code and call the compositor 
 - **Pass C typography — no italic, no Thin/Medium/Heavy weights**.
   Extend via the `ChromeTextWeight` enum when a real caller needs
   it.
+- **Titlebar button geometry & Aurora asymmetric close button**:
+  `kernel/drivers/video/titlebar_buttons.h` is the single source of
+  truth for titlebar control button bounds (`ComputeTitlebarButtonRects`),
+  inner glyph centring (`ComputeTitlebarGlyphBox`), and window client
+  rectangles (`ComputeWindowClientRect`). Both `WindowDraw` /
+  `WindowDrawAllOrdered` (paint + subtitle right-edge clipping) and
+  `WindowPointInCloseBox` / `WindowPointInMaxBox` /
+  `WindowPointInMinBox` / `WindowGetClientRect` route through this
+  freestanding header so painted chrome and click targets can never
+  desync. Aurora palettes (`Duet`, `DuetLight`, `DuetBlue`,
+  `DuetViolet`, `DuetGreen`) set `Theme::title_close_button_width = 52`
+  against `title_button_width = 46`; flat palettes leave
+  `title_close_button_width = 0` for symmetric buttons.
+- **Aurora taskbar START cell**: `kernel/drivers/video/taskbar_start.h`
+  centralises START button geometry (`ComputeTaskbarStartRect`) and
+  palette/state resolution (`ComputeTaskbarStartStyle`) across
+  `TaskbarRedraw` and `TaskbarStartBounds`. On Aurora island themes,
+  START paints as a sheer rounded 44×36 dark cell carrying the dual-ABI
+  teal + amber Duet arcs mark with distinct idle, hovered, and
+  menu-open (`MenuIsStartMenuOpen()`) states rather than a solid
+  `taskbar_accent` block. Non-island palettes retain their solid accent
+  fill, top ridge highlight, and text label.
+- **Native app client-rect hit-testing**: all native desktop apps
+  (`files`, `settings`, `notes`, `calendar`, `about`, `charmap`,
+  `devicemgr`, `firewall`, `help`, `hexview`, `imageview`, `netstatus`,
+  `notify_center`, `sysmon`, `taskman`, `calculator`, `clock`) and
+  window-owned `ButtonWidget` positioning (`EffectiveButtonPos`) anchor
+  to `WindowGetClientRect` rather than `WindowGetBounds` + a hardcoded
+  22-px titlebar height, keeping click targets aligned across 22-px
+  flat and 30-px Duet/Aurora titlebars.
 
 ## Related Pages
 
