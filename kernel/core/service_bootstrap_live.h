@@ -147,6 +147,12 @@ ServiceBootstrapLiveStatusV1 ServiceBootstrapLiveInspectV1(ServiceBootstrapLiveS
 // [boot task, scheduler online, called once from main]
 void ServiceBootstrapLiveActivateAllV1();
 
+// Return true iff the named manifest service is currently Starting or Running
+// under the authority-bound kernel service runtime. Used by the compatibility
+// manager to avoid double-launching services (such as netd on :7777) that were
+// already activated by ServiceBootstrapLiveActivateAllV1.
+bool ServiceBootstrapLiveServiceActiveV1(const char* name);
+
 // [service-control owner, serialized internally]
 // Restage one exact terminal service into its inactive permanent bank.  A
 // retired bank with TargetOwned observer records is reusable only when the

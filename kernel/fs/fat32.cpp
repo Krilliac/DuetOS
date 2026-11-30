@@ -67,23 +67,27 @@ namespace internal
 // canonical "filesystem locks below subsystem locks" order.
 constinit sched::Mutex g_fat32_mutex = {.owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassFat32};
 
-// Acquire breadcrumb for the driver mutex. Published atomically by the
-// task that holds g_fat32_mutex and cleared before unlock so lock-free
-// diagnostic readers (hung-task reports, panic dumps) can name the lock
-// holder and acquire site without a C++ data race.
+// Acquire breadcrumb for the driver mutex. Published with a seqlock
+// counter (odd while mutating, even when consistent) so lock-free
+// diagnostic readers (hung-task reports, panic dumps) observe a
+// tear-free (tid, acquire_rip) pair without a C++ data race.
+constinit u64 g_fat32_owner_seq = 0;
 constinit u64 g_fat32_owner_tid = ~u64{0};
 constinit u64 g_fat32_acquire_rip = 0;
 
 void PublishLockOwner(u64 tid, u64 acquire_rip)
 {
-    __atomic_store_n(&g_fat32_acquire_rip, acquire_rip, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_fat32_owner_tid, tid, __ATOMIC_RELEASE);
+    const u64 seq = __atomic_load_n(&g_fat32_owner_seq, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fat32_owner_seq, seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&g_fat32_owner_tid, tid, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fat32_acquire_rip, acquire_rip, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_fat32_owner_seq, seq + 2, __ATOMIC_RELEASE);
 }
 
 void ClearLockOwner()
 {
-    __atomic_store_n(&g_fat32_owner_tid, ~u64{0}, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_fat32_acquire_rip, 0, __ATOMIC_RELEASE);
+    PublishLockOwner(~u64{0}, 0);
 }
 
 // Scratch buffer for the BPB sector + any single cluster read.
@@ -311,12 +315,30 @@ using namespace internal;
 
 void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out)
 {
-    const u64 tid = __atomic_load_n(&internal::g_fat32_owner_tid, __ATOMIC_ACQUIRE);
-    const u64 rip = __atomic_load_n(&internal::g_fat32_acquire_rip, __ATOMIC_ACQUIRE);
+    u64 tid = ~u64{0};
+    u64 rip = 0;
+    // Bounded seqlock read: never spin indefinitely during a panic if a
+    // dying CPU stopped mid-update.
+    for (u32 attempt = 0; attempt < 64; ++attempt)
+    {
+        const u64 seq_before = __atomic_load_n(&internal::g_fat32_owner_seq, __ATOMIC_ACQUIRE);
+        if ((seq_before & 1u) != 0)
+            continue;
+        const u64 cand_tid = __atomic_load_n(&internal::g_fat32_owner_tid, __ATOMIC_RELAXED);
+        const u64 cand_rip = __atomic_load_n(&internal::g_fat32_acquire_rip, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        const u64 seq_after = __atomic_load_n(&internal::g_fat32_owner_seq, __ATOMIC_ACQUIRE);
+        if (seq_before == seq_after)
+        {
+            tid = cand_tid;
+            rip = (cand_tid != ~u64{0}) ? cand_rip : 0;
+            break;
+        }
+    }
     if (tid_out != nullptr)
         *tid_out = tid;
     if (acquire_rip_out != nullptr)
-        *acquire_rip_out = (tid != ~u64{0}) ? rip : 0;
+        *acquire_rip_out = rip;
 }
 
 namespace

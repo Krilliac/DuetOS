@@ -37,6 +37,7 @@ struct ServiceBootstrapLiveStorageV1
     u32 generated_service_count;
     u32 allocation_count;
     u32 release_count;
+    u32 activated_process_count;
     ServiceBootstrapStageRuntimeV1 stage;
     loader::LoadImage images[kServiceBootstrapLiveServiceCapacityV1][kServiceBootstrapLiveBanksPerServiceV1];
     loader::LoadImagePage pages[kServiceBootstrapLiveServiceCapacityV1][kServiceBootstrapLiveBanksPerServiceV1]
@@ -371,6 +372,28 @@ ServiceBootstrapLiveStatusV1 ServiceBootstrapLiveInspectV1(ServiceBootstrapLiveS
 
     snapshot.staged_service_count = stage.ready_count;
     snapshot.stage_registry_identity = stage.registry_identity;
+    const u32 activated = __atomic_load_n(&g_service_bootstrap_live.activated_process_count, __ATOMIC_ACQUIRE);
+    if (activated > 0)
+    {
+        snapshot.activation_ready = 1;
+        snapshot.process_count = activated;
+        ServiceRuntimeActivationAuthorityV1 authority{};
+        if (ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) == ServiceRuntimeStatusV1::Ok &&
+            authority.lifecycle != nullptr)
+        {
+            u32 ready_count = 0;
+            for (u32 index = 0; index < stage.service_count; ++index)
+            {
+                const ServiceLifecycleInspectResult row = ServiceLifecycleBrokerInspectAt(authority.lifecycle, index);
+                if (row.status == ServiceLifecycleStatus::Ok && row.snapshot.phase == ServiceTransitionPhase::Running &&
+                    row.snapshot.ready)
+                {
+                    ++ready_count;
+                }
+            }
+            snapshot.published_endpoint_count = ready_count;
+        }
+    }
     *snapshot_out = snapshot;
     return ServiceBootstrapLiveStatusV1::CompatibilityRequired;
 }
@@ -624,9 +647,41 @@ void ServiceBootstrapLiveActivateAllV1()
                         ServiceBootstrapActivationStatusNameV1(result.status));
             return;
         }
+        __atomic_fetch_add(&g_service_bootstrap_live.activated_process_count, 1u, __ATOMIC_RELEASE);
     }
 
     KLOG_INFO("svcboot", "all boot services activated");
+}
+
+bool ServiceBootstrapLiveServiceActiveV1(const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    ServiceRuntimeV1* runtime = ServiceRuntimeKernelV1();
+    if (runtime == nullptr)
+        return false;
+    ServiceRuntimeActivationAuthorityV1 authority{};
+    if (ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) != ServiceRuntimeStatusV1::Ok ||
+        authority.stage == nullptr || authority.lifecycle == nullptr)
+    {
+        return false;
+    }
+    const auto& document = authority.stage->package.manifest_plan.document;
+    for (u32 index = 0; index < document.service_count; ++index)
+    {
+        const ServiceManifestServiceV1& svc = document.services[index];
+        u32 len = 0;
+        while (name[len] != '\0' && len < svc.name_length && static_cast<u8>(name[len]) == svc.name[len])
+            ++len;
+        if (name[len] != '\0' || len != svc.name_length)
+            continue;
+        const ServiceLifecycleInspectResult row = ServiceLifecycleBrokerInspectAt(authority.lifecycle, index);
+        if (row.status != ServiceLifecycleStatus::Ok)
+            return false;
+        return row.snapshot.phase == ServiceTransitionPhase::Starting ||
+               row.snapshot.phase == ServiceTransitionPhase::Running;
+    }
+    return false;
 }
 #endif
 

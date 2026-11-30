@@ -930,17 +930,19 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     }
     RESULT_LOG_AND_DROP(duetos::core::RunPhase(duetos::core::Phase::Userland), "boot", "RunPhase Userland");
 
+    // Authority-bound activation: create a Process/Task for each boot
+    // service in topological order, poll for dependency readiness between
+    // tiers, and let each service binary call MARK_READY after init. Runs
+    // before the compatibility manager so services active under the
+    // authority-bound runtime (e.g. netd on :7777) are not double-launched.
+    duetos::core::ServiceBootstrapLiveActivateAllV1();
+
     // The managed ELF/PE service set is the first user workload admitted
     // after every scheduler and Userland initcall has completed. Starting it
     // in BootBringupDesktop is too early for the address-space transaction
     // mutex; starting it in BootBringupDevices lets persistent services
     // consume the bounded task pool before SMP/Userland self-tests finish.
     duetos::core::ServiceManagerStartAll();
-
-    // Authority-bound activation: create a Process/Task for each boot
-    // service in topological order, poll for dependency readiness between
-    // tiers, and let each service binary call MARK_READY after init.
-    duetos::core::ServiceBootstrapLiveActivateAllV1();
 
     duetos::core::StartHeartbeatThread();
 
