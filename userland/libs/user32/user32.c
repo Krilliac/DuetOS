@@ -1483,16 +1483,18 @@ static LRESULT __stdcall ButtonWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l
                 tx = 0;
             if (ty < 0)
                 ty = 0;
-            /* Use the existing SYS_GDI_TEXT_OUT via the HDC. */
-            register long long r10_text asm("r10") = (long long)(unsigned long long)text;
-            register long long r8_len asm("r8") = (long long)tlen;
+            /* Use the existing SYS_GDI_TEXT_OUT via the HDC:
+             * rdi=hdc, rsi=x, rdx=y, r10=text, r8=len, r9=rgb. */
             long long rv;
-            __asm__ volatile("int $0x80"
+            __asm__ volatile("mov %[text], %%r10\n\t"
+                             "mov %[len], %%r8\n\t"
+                             "mov %[col], %%r9\n\t"
+                             "int $0x80"
                              : "=a"(rv)
                              : "a"((long long)SYS_GDI_TEXT_OUT), "D"((long long)(unsigned long long)hdc),
-                               "S"((long long)tx), "d"((long long)ty), "r"(r10_text), "r"(r8_len),
-                               "c"((long long)0x00FFFFFF) /* white text */
-                             : "memory");
+                               "S"((long long)tx), "d"((long long)ty), [text] "r"((long long)(unsigned long long)text),
+                               [len] "r"((long long)tlen), [col] "r"((long long)0x00FFFFFF) /* white text */
+                             : "r10", "r8", "r9", "rcx", "r11", "memory");
             (void)rv;
         }
         EndPaint(hwnd, &ps);
@@ -1544,15 +1546,16 @@ static LRESULT __stdcall StaticWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l
         int tlen = ctrl_text_get(hwnd, text, DLG_TEXT_MAX);
         if (tlen > 0)
         {
-            register long long r10_text asm("r10") = (long long)(unsigned long long)text;
-            register long long r8_len asm("r8") = (long long)tlen;
             long long rv;
-            __asm__ volatile("int $0x80"
+            __asm__ volatile("mov %[text], %%r10\n\t"
+                             "mov %[len], %%r8\n\t"
+                             "mov %[col], %%r9\n\t"
+                             "int $0x80"
                              : "=a"(rv)
                              : "a"((long long)SYS_GDI_TEXT_OUT), "D"((long long)(unsigned long long)hdc),
-                               "S"((long long)2), "d"((long long)2), "r"(r10_text), "r"(r8_len),
-                               "c"((long long)0x00FFFFFF)
-                             : "memory");
+                               "S"((long long)2), "d"((long long)2), [text] "r"((long long)(unsigned long long)text),
+                               [len] "r"((long long)tlen), [col] "r"((long long)0x00FFFFFF)
+                             : "r10", "r8", "r9", "rcx", "r11", "memory");
             (void)rv;
         }
         EndPaint(hwnd, &ps);
