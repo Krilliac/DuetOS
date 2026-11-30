@@ -41,7 +41,7 @@ DeviceState* DeviceForSlot(u8 slot_id)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        if (g_devices[i].in_use && !g_devices[i].gone && g_devices[i].slot_id == slot_id)
+        if (g_devices[i].in_use && !XhciIsDeviceGone(g_devices[i]) && g_devices[i].slot_id == slot_id)
             return &g_devices[i];
     }
     return nullptr;
@@ -49,9 +49,8 @@ DeviceState* DeviceForSlot(u8 slot_id)
 
 void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
 {
-    if (dev.gone)
+    if (__atomic_exchange_n(&dev.gone, true, __ATOMIC_ACQ_REL))
         return;
-    dev.gone = true;
     for (u32 e = 0; e < dev.hid_ep_count; ++e)
     {
         if (dev.hid_eps[e].is_gamepad)
@@ -68,16 +67,15 @@ void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
 
 void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where)
 {
-    if (rt.gone)
+    if (__atomic_exchange_n(&rt.gone, true, __ATOMIC_ACQ_REL))
         return;
-    rt.gone = true;
     u64 ctrlr_idx = 0;
     if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
     {
         ctrlr_idx = static_cast<u64>(rt.info - g_controllers);
         for (u32 i = 0; i < kMaxDevicesTotal; ++i)
         {
-            if (g_devices[i].in_use && !g_devices[i].gone && g_devices[i].ctrlr_idx == ctrlr_idx)
+            if (g_devices[i].in_use && !XhciIsDeviceGone(g_devices[i]) && g_devices[i].ctrlr_idx == ctrlr_idx)
                 XhciMarkDeviceGone(g_devices[i], usbsts, where);
         }
     }
@@ -91,7 +89,7 @@ void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where)
 
 bool XhciCheckControllerGone(Runtime& rt, const char* where)
 {
-    if (rt.gone)
+    if (XhciIsControllerGone(rt))
         return true;
     if (rt.op == nullptr)
         return false;
@@ -391,7 +389,7 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
             core::CleanroomTraceRecord("xhci", "bulk-cache-hit", trb_phys, code, residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
-        if (dev->gone || XhciCheckControllerGone(rt, "bulk-poll"))
+        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "bulk-poll"))
             return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
@@ -536,7 +534,7 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
                 *out_bytes = compute_bytes(residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
-        if (dev->gone || XhciCheckControllerGone(rt, "intr-in-poll"))
+        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-in-poll"))
             return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);

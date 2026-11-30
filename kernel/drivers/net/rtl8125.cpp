@@ -73,7 +73,6 @@ struct Context
     bool quarantined = false;
     bool gone = false;
     bool worker_started = false;
-    bool operation_gate_open = false;
 };
 
 Context g_context{};
@@ -131,8 +130,7 @@ void FreeDma(Context& c)
     c.pci_command_saved = false;
     c.pci_command_original = 0;
     c.worker_started = false;
-    c.operation_gate_open = false;
-    c.online = false;
+    __atomic_store_n(&c.online, false, __ATOMIC_RELEASE);
     c.address = {};
     c.binding = {};
     c.iface = 0;
@@ -141,17 +139,20 @@ void FreeDma(Context& c)
     c.tx_clean = 0;
     c.tx_in_flight = 0;
     c.quarantined = false;
-    c.gone = false;
+    __atomic_store_n(&c.gone, false, __ATOMIC_RELEASE);
+}
+
+bool Rtl8125IsGone(const Context& c)
+{
+    return __atomic_load_n(&c.gone, __ATOMIC_ACQUIRE);
 }
 
 void Rtl8125MarkGone(Context& c, u32 reg_word, const char* where)
 {
-    if (c.gone)
+    if (__atomic_exchange_n(&c.gone, true, __ATOMIC_ACQ_REL))
         return;
-    c.gone = true;
-    c.online = false;
-    if (c.operation_gate_open && DriverOperationGateClose(&c.operations))
-        c.operation_gate_open = false;
+    __atomic_store_n(&c.online, false, __ATOMIC_RELEASE);
+    (void)DriverOperationGateClose(&c.operations);
     NetRegistryMarkOffline(c.iface);
     KLOG_WARN_2V("drivers/net/rtl8125", "controller vanished — marking offline (surprise-removal)", "iface", c.iface,
                  "reg", reg_word);
@@ -184,8 +185,8 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
 {
     auto* c = static_cast<Context*>(opaque);
     const u16 wire_length = PrepareTxLength(len);
-    if (c == nullptr || c->gone || !c->online || iface != c->iface || frame == nullptr || wire_length == 0 ||
-        !DriverOperationGateTryAcquire(&c->operations))
+    if (c == nullptr || Rtl8125IsGone(*c) || !__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) || iface != c->iface ||
+        frame == nullptr || wire_length == 0 || !DriverOperationGateTryAcquire(&c->operations))
         return false;
     const sync::SpinLockGuard guard(c->tx_lock);
     if (c->tx_in_flight >= kRingSlots - 1)
@@ -229,7 +230,7 @@ void Poll(void* opaque)
         return;
     while (DriverWorkerLeaseShouldRun(&c->worker, generation))
     {
-        if (c->gone)
+        if (Rtl8125IsGone(*c))
             break;
         if (DriverOperationGateTryAcquire(&c->operations))
         {
@@ -431,9 +432,8 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         (void)Rtl8125QuiesceAll();
         return false;
     }
-    g_context.operation_gate_open = true;
     Write8(g_context, kRegChipCmd, kCmdRxEnable | kCmdTxEnable);
-    g_context.online = true;
+    __atomic_store_n(&g_context.online, true, __ATOMIC_RELEASE);
     nic.driver_online = true;
     // Linux r8169 identifies PHYstatus (0x6c), bit 1 as LinkStatus. Do not
     // claim carrier or start DHCP when the status read does not report it.
@@ -446,16 +446,17 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
 
 bool Rtl8125QuiesceAll()
 {
-    if (!g_context.online && !g_context.bound && !g_context.quarantined && !g_context.pci_command_saved &&
+    const bool was_online = __atomic_load_n(&g_context.online, __ATOMIC_ACQUIRE);
+    if (!was_online && !g_context.bound && !g_context.quarantined && !g_context.pci_command_saved &&
         !g_context.dma_armed && !g_context.mmio_access_ready)
         return true;
-    g_context.online = false;
-    if (g_context.operation_gate_open && !DriverOperationGateClose(&g_context.operations))
+    __atomic_store_n(&g_context.online, false, __ATOMIC_RELEASE);
+    (void)DriverOperationGateClose(&g_context.operations);
+    if (DriverOperationGateIsOpen(&g_context.operations))
     {
         g_context.quarantined = true;
         return false;
     }
-    g_context.operation_gate_open = false;
     if (DriverOperationGatePinCount(&g_context.operations) != 0)
     {
         g_context.quarantined = true;
@@ -498,7 +499,7 @@ bool Rtl8125QuiesceAll()
         g_context.bound = false;
     }
     bool stopped = !g_context.mmio_access_ready;
-    if (g_context.mmio_access_ready && !g_context.gone)
+    if (g_context.mmio_access_ready && !Rtl8125IsGone(g_context))
     {
         Write8(g_context, kRegChipCmd, 0);
         for (u32 waited = 0; waited < 1000; ++waited)
@@ -529,7 +530,8 @@ bool Rtl8125QuiesceAll()
     }
     if (g_context.pci_command_saved)
         bus_master_off = (pci::PciConfigRead16(g_context.address, 0x04) & kPciCommandBusMaster) == 0;
-    if (!TeardownProof(!g_context.operation_gate_open, worker_joined, !g_context.bound, stopped, bus_master_off))
+    if (!TeardownProof(!DriverOperationGateIsOpen(&g_context.operations), worker_joined, !g_context.bound, stopped,
+                       bus_master_off))
     {
         g_context.quarantined = true;
         return false;
@@ -548,15 +550,17 @@ bool Rtl8125QuiesceAll()
 
 void Rtl8125HealthPoll()
 {
-    if (!g_context.online || g_context.gone || !g_context.mmio_access_ready)
+    if (Rtl8125IsGone(g_context) || !DriverOperationGateTryAcquire(&g_context.operations))
         return;
-    const u32 rx_cfg = Read32(g_context, kRegRxConfig);
-    if (MmioWordGone(rx_cfg))
+    if (__atomic_load_n(&g_context.online, __ATOMIC_ACQUIRE) && g_context.mmio_access_ready)
     {
-        Rtl8125MarkGone(g_context, rx_cfg, "poll");
-        return;
+        const u32 rx_cfg = Read32(g_context, kRegRxConfig);
+        if (MmioWordGone(rx_cfg))
+            Rtl8125MarkGone(g_context, rx_cfg, "poll");
+        else
+            NetRegistrySetLinkState(g_context.iface, PhyStatusLinkUp(Read8(g_context, 0x6C)));
     }
-    NetRegistrySetLinkState(g_context.iface, PhyStatusLinkUp(Read8(g_context, 0x6C)));
+    (void)DriverOperationGateRelease(&g_context.operations);
 }
 
 } // namespace duetos::drivers::net

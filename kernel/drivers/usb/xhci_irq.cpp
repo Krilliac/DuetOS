@@ -31,7 +31,7 @@ namespace
 // trigger interrupts.
 void XhciAckInterrupter(Runtime& rt)
 {
-    if (rt.gone || rt.intr0 == nullptr)
+    if (XhciIsControllerGone(rt) || rt.intr0 == nullptr)
         return;
     const u32 iman = ReadMmio32(rt.intr0, kIntrIman);
     if (iman == kXhciMmioGone)

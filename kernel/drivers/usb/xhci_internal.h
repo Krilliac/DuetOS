@@ -525,6 +525,16 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
 DeviceState* DeviceForSlot(u8 slot_id);
 
 // Latch a controller offline on surprise-removal / fatal USBSTS (idempotent).
+inline bool XhciIsControllerGone(const Runtime& rt)
+{
+    return __atomic_load_n(&rt.gone, __ATOMIC_ACQUIRE);
+}
+
+inline bool XhciIsDeviceGone(const DeviceState& dev)
+{
+    return __atomic_load_n(&dev.gone, __ATOMIC_ACQUIRE);
+}
+
 void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where);
 
 // Check live USBSTS if not already latched; returns true iff gone.

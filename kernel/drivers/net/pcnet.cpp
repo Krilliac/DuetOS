@@ -175,8 +175,8 @@ void ClearRuntimeFields(PcnetCtx& ctx)
     ctx.dma_published = false;
     ctx.stack_bound = false;
     ctx.quarantined = false;
-    ctx.online = false;
-    ctx.gone = false;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.init_dma = {};
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
@@ -448,12 +448,16 @@ bool AllocateDmaStorage(PcnetCtx& ctx, const NicInfo& nic)
     return true;
 }
 
+bool PcnetIsGone(const PcnetCtx& ctx)
+{
+    return __atomic_load_n(&ctx.gone, __ATOMIC_ACQUIRE);
+}
+
 void PcnetMarkGone(PcnetCtx& ctx, u32 raw_csr0, const char* where)
 {
-    if (ctx.gone)
+    if (__atomic_exchange_n(&ctx.gone, true, __ATOMIC_ACQ_REL))
         return;
-    ctx.gone = true;
-    ctx.online = false;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
     (void)DriverOperationGateClose(&ctx.operations);
     NetRegistryMarkOffline(ctx.iface_index);
     KLOG_WARN_2V("drivers/net/pcnet", "controller vanished — marking offline (surprise-removal)", "iface",
@@ -467,7 +471,7 @@ void PcnetMarkGone(PcnetCtx& ctx, u32 raw_csr0, const char* where)
 
 bool SendFrame(PcnetCtx& ctx, const u8* data, u32 len)
 {
-    if (ctx.gone || data == nullptr || len == 0 || len > contract::kMaximumFrameBytes)
+    if (PcnetIsGone(ctx) || data == nullptr || len == 0 || len > contract::kMaximumFrameBytes)
         return false;
     if (!AcquireOperation(ctx))
         return false;
@@ -532,7 +536,7 @@ bool StackTransmit(void* context, u32 iface_index, const void* frame, u64 len)
 
 u32 DrainRx(PcnetCtx& ctx)
 {
-    if (ctx.gone || !AcquireOperation(ctx))
+    if (PcnetIsGone(ctx) || !AcquireOperation(ctx))
         return 0;
 
     u32 delivered = 0;
@@ -584,7 +588,7 @@ void RxPollEntry(void* argument)
 
     while (DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
     {
-        if (ctx->gone)
+        if (PcnetIsGone(*ctx))
             break;
         const u32 delivered = DrainRx(*ctx);
         if (delivered == kPollBudget)
@@ -772,7 +776,7 @@ bool QuiesceOne(PcnetCtx& ctx)
         return false;
     }
 
-    ctx.online = false;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
     (void)DriverOperationGateClose(&ctx.operations);
     const u64 generation = DriverWorkerLeaseActiveGeneration(&ctx.rx_worker);
     if (generation != 0 && !DriverWorkerLeaseRequestRetire(&ctx.rx_worker, generation))
@@ -914,7 +918,7 @@ bool PcnetBringUp(NicInfo& nic, u32 iface_index)
         return false;
     }
 
-    ctx->online = true;
+    __atomic_store_n(&ctx->online, true, __ATOMIC_RELEASE);
     nic.link_up = true; // PCnet has no common, reliable v0 link-status CSR.
     nic.driver_online = true;
     nic.firmware_pending = false;
@@ -960,11 +964,15 @@ void PcnetHealthPoll()
     for (u32 i = 0; i < g_pcnet_count; ++i)
     {
         PcnetCtx& ctx = g_pcnet[i];
-        if (!ctx.online || ctx.gone || ctx.io == 0)
+        if (PcnetIsGone(ctx) || !AcquireOperation(ctx))
             continue;
-        const u32 raw = ReadCsrRaw32(ctx, 0);
-        if (contract::Csr0IoGone(raw))
-            PcnetMarkGone(ctx, raw, "poll");
+        if (__atomic_load_n(&ctx.online, __ATOMIC_ACQUIRE) && ctx.io != 0)
+        {
+            const u32 raw = ReadCsrRaw32(ctx, 0);
+            if (contract::Csr0IoGone(raw))
+                PcnetMarkGone(ctx, raw, "poll");
+        }
+        ReleaseOperation(ctx);
     }
 }
 

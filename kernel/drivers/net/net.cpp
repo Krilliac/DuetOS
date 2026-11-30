@@ -461,7 +461,7 @@ void E1000ClearRuntimeFields(E1000Ctx& ctx)
     ctx.dma_armed = false;
     ctx.stack_bound = false;
     ctx.quarantined = false;
-    ctx.gone = false;
+    __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.mmio = nullptr;
     ctx.mmio_bytes = 0;
     ctx.rx_ring_dma = {};
@@ -511,11 +511,15 @@ void E1000Delay()
         asm volatile("pause" ::: "memory");
 }
 
+bool E1000IsGone(const E1000Ctx& ctx)
+{
+    return __atomic_load_n(&ctx.gone, __ATOMIC_ACQUIRE);
+}
+
 void E1000MarkGone(E1000Ctx& ctx, u32 status, const char* where)
 {
-    if (ctx.gone)
+    if (__atomic_exchange_n(&ctx.gone, true, __ATOMIC_ACQ_REL))
         return;
-    ctx.gone = true;
     (void)DriverOperationGateClose(&ctx.operations);
     NetRegistryMarkOffline(ctx.iface_index);
     KLOG_WARN_2V("drivers/net/e1000", "controller vanished — marking offline (surprise-removal)", "iface",
@@ -664,7 +668,7 @@ bool E1000EnableDatapath(E1000Ctx& ctx)
 
 bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
 {
-    if (ctx.gone || data == nullptr || len == 0)
+    if (E1000IsGone(ctx) || data == nullptr || len == 0)
         return false;
     if (len > kE1000RxBufBytes)
         return false;
@@ -728,7 +732,7 @@ bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
 // slot rather than all feeding index 0.
 u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
 {
-    if (ctx.gone || !DriverOperationGateIsOpen(&ctx.operations))
+    if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations))
         return 0;
     u32 drained = 0;
     for (u32 checked = 0; checked < kE1000RxRingSlots; ++checked)
@@ -797,7 +801,7 @@ void E1000RxPollEntry(void* arg)
     constexpr u32 kRxPollBudget = 64;
     while (DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
     {
-        if (ctx->gone)
+        if (E1000IsGone(*ctx))
             break;
         const u32 drained = E1000DrainRx(*ctx, kRxPollBudget);
         if (drained == kRxPollBudget)
@@ -884,7 +888,7 @@ bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
-    if (ctx.mmio == nullptr || ctx.gone)
+    if (ctx.mmio == nullptr || E1000IsGone(ctx))
         return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
     if (!ctx.dma_armed && !E1000UpdatePciCommand(ctx, kPciCommandMemorySpace, kPciCommandBusMaster))
         return false;
@@ -1513,15 +1517,17 @@ void E1000HealthPoll()
     for (u32 i = 0; i < g_e1000_count; ++i)
     {
         E1000Ctx& ctx = g_e1000s[i];
-        if (ctx.gone || ctx.mmio == nullptr || !ctx.stack_bound)
+        if (E1000IsGone(ctx) || !E1000AcquireOperation(ctx))
             continue;
-        const u32 status = E1000Read(ctx, kE1000RegStatus);
-        if (E1000StatusGone(status))
+        if (ctx.mmio != nullptr && ctx.stack_bound)
         {
-            E1000MarkGone(ctx, status, "poll");
-            continue;
+            const u32 status = E1000Read(ctx, kE1000RegStatus);
+            if (E1000StatusGone(status))
+                E1000MarkGone(ctx, status, "poll");
+            else
+                NetRegistrySetLinkState(ctx.iface_index, E1000StatusLinkUp(status));
         }
-        NetRegistrySetLinkState(ctx.iface_index, E1000StatusLinkUp(status));
+        E1000ReleaseOperation(ctx);
     }
 }
 

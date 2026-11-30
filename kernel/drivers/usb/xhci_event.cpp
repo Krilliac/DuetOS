@@ -81,7 +81,7 @@ bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* t
 
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)
 {
-    if (rt.gone || rt.evt_ring == nullptr)
+    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr)
         return false;
     for (u64 i = 0; i < iters; ++i)
     {

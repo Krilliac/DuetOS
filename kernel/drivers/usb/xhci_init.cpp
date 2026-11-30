@@ -174,7 +174,7 @@ void HidPollEntry(void* raw)
     ::duetos::sched::SchedExemptCurrentFromHungTask();
     for (;;)
     {
-        if (rt.gone || XhciCheckControllerGone(rt, "hid-poll"))
+        if (XhciIsControllerGone(rt) || XhciCheckControllerGone(rt, "hid-poll"))
             break;
         // Drain every event currently available, then sleep.
         Trb e{};
@@ -795,14 +795,14 @@ void XhciHealthPoll()
         if (!g_controllers[i].init_ok)
             continue;
         Runtime& rt = g_poll_rt[i];
-        if (rt.gone || rt.op == nullptr)
+        if (XhciIsControllerGone(rt) || rt.op == nullptr)
             continue;
         if (XhciCheckControllerGone(rt, "poll"))
             continue;
         for (u32 d = 0; d < kMaxDevicesTotal; ++d)
         {
             DeviceState& dev = g_devices[d];
-            if (!dev.in_use || dev.gone || dev.ctrlr_idx != i || dev.port_num == 0)
+            if (!dev.in_use || XhciIsDeviceGone(dev) || dev.ctrlr_idx != i || dev.port_num == 0)
                 continue;
             const u64 portsc_off = 0x400 + u64(dev.port_num - 1) * 0x10;
             const u32 portsc = ReadMmio32(rt.op, portsc_off);
@@ -887,7 +887,7 @@ void XhciInit()
         }
         const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
         const u8 caplen = u8(cap_word & 0xFF);
-        if (g_poll_rt[i].gone || cap_word == kXhciMmioGone)
+        if (XhciIsControllerGone(g_poll_rt[i]) || cap_word == kXhciMmioGone)
         {
             c.init_ok = false;
             c.noop_ok = false;
