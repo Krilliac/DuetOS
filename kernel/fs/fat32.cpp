@@ -67,6 +67,25 @@ namespace internal
 // canonical "filesystem locks below subsystem locks" order.
 constinit sched::Mutex g_fat32_mutex = {.owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassFat32};
 
+// Acquire breadcrumb for the driver mutex. Published atomically by the
+// task that holds g_fat32_mutex and cleared before unlock so lock-free
+// diagnostic readers (hung-task reports, panic dumps) can name the lock
+// holder and acquire site without a C++ data race.
+constinit u64 g_fat32_owner_tid = ~u64{0};
+constinit u64 g_fat32_acquire_rip = 0;
+
+void PublishLockOwner(u64 tid, u64 acquire_rip)
+{
+    __atomic_store_n(&g_fat32_acquire_rip, acquire_rip, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fat32_owner_tid, tid, __ATOMIC_RELEASE);
+}
+
+void ClearLockOwner()
+{
+    __atomic_store_n(&g_fat32_owner_tid, ~u64{0}, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fat32_acquire_rip, 0, __ATOMIC_RELEASE);
+}
+
 // Scratch buffer for the BPB sector + any single cluster read.
 // v0 assumes 512 B sectors and ≤ 4 KiB clusters — fits in one
 // page. A future multi-sector read path (larger clusters, 4 KiB
@@ -96,6 +115,7 @@ Fat32Guard::Fat32Guard()
     }
     sched::MutexLock(&g_fat32_mutex);
     owns_ = true;
+    PublishLockOwner(sched::CurrentTaskId(), reinterpret_cast<u64>(__builtin_return_address(0)));
 }
 
 Fat32Guard::~Fat32Guard()
@@ -104,7 +124,10 @@ Fat32Guard::~Fat32Guard()
     // Recursive-entry and early-boot (pre-scheduler) guards set
     // owns_ = false and have nothing to release.
     if (owns_)
+    {
+        ClearLockOwner();
         sched::MutexUnlock(&g_fat32_mutex);
+    }
 }
 
 // Volatile-zero / volatile-copy — same rationale as the guard
@@ -261,7 +284,12 @@ bool Fat32BeginBestEffort(u64 timeout_ticks)
         // make the paired End release a lock the outer scope still owns.
         return false;
     }
-    return sched::MutexLockTimed(&internal::g_fat32_mutex, timeout_ticks);
+    if (!sched::MutexLockTimed(&internal::g_fat32_mutex, timeout_ticks))
+    {
+        return false;
+    }
+    internal::PublishLockOwner(sched::CurrentTaskId(), reinterpret_cast<u64>(__builtin_return_address(0)));
+    return true;
 }
 
 void Fat32EndBestEffort()
@@ -271,6 +299,7 @@ void Fat32EndBestEffort()
     {
         return;
     }
+    internal::ClearLockOwner();
     sched::MutexUnlock(&internal::g_fat32_mutex);
 }
 
@@ -279,6 +308,16 @@ void Fat32EndBestEffort()
 // helpers below) can call them unqualified. Internal-only consumers
 // outside this TU pick the names up by including fat32_internal.h.
 using namespace internal;
+
+void Fat32DriverLockOwner(u64* tid_out, u64* acquire_rip_out)
+{
+    const u64 tid = __atomic_load_n(&internal::g_fat32_owner_tid, __ATOMIC_ACQUIRE);
+    const u64 rip = __atomic_load_n(&internal::g_fat32_acquire_rip, __ATOMIC_ACQUIRE);
+    if (tid_out != nullptr)
+        *tid_out = tid;
+    if (acquire_rip_out != nullptr)
+        *acquire_rip_out = (tid != ~u64{0}) ? rip : 0;
+}
 
 namespace
 {
