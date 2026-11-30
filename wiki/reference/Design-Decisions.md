@@ -14807,3 +14807,24 @@ _2026-08-13_
   acceptability.
 - **Revisit when:** RFC 5961 blind-in-window ACK throttling or AccECN
   (RFC 9768) is implemented.
+
+## 070 — Bluetooth HCI + HID libFuzzer harness (`fuzz_bt_hci`) closes the fuzzer backlog
+
+- **Date:** 2026-11-30
+- **Decision:** Add `tests/fuzz/fuzz_bt_hci.cpp`, seed generator
+  `tests/fuzz/seeds/gen_bt_hci_seeds.py`, `host_shim/hci_rust_fuzz_shim.rs`,
+  and `host_shim/bt_hci_stubs.cpp` wired into `tests/fuzz/Makefile` to fuzz
+  C++ HCI event/command parsing (`hci.cpp`), all seven `duetos_hci` Rust
+  H4 event parsers (`kernel/net/hci_rust`), and ACL/L2CAP/ATT/HIDP parsing
+  plus fragmented L2CAP START+CONT reassembly (`hid.cpp` +
+  `hid_keyboard.cpp`), and retire the final unstruck target from
+  `wiki/reference/Roadmap.md`.
+- **Why:** Radio-originated HCI events and ACL/HIDP frames cross directly
+  from USB/controller DMA buffers into protocol parsers and keyboard report
+  diffing; fuzzing both the C++ reassembly path and the `-C panic=abort`
+  Rust H4 crate together under ASan+UBSan ensures bounds or panic regressions
+  in either half fail cleanly.
+- **Rules out:** Mocking away `duetos_hci` or `hid_keyboard.cpp` inside the
+  Bluetooth fuzz target, or skipping fragmented L2CAP continuation frames.
+- **Revisit when:** Classic L2CAP signaling, RFCOMM, or GATT service discovery
+  parsers are added on top of ACL transport.

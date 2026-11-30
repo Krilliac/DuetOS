@@ -1530,8 +1530,6 @@ stubs + a `seeds/gen_*_seeds.py`); the codec/cert ones are pure
   harnesses + seeds + duetos_img_meta Rust shim were already
   in tree from prior slices — bullet was stale).
 -->
-- **Bluetooth HCI/HID** — `kernel/net/bluetooth/hci.h`,
-  `hid.h`. Untrusted radio peer.
 <!-- Disassembler bullet retired 2026-05-26: fuzz_disasm harness
      + host_shim/disasm_stubs.cpp + seeds/gen_disasm_seeds.py
      landed; fuzz_disasm runs ≈ 50k execs/s clean on the canonical
