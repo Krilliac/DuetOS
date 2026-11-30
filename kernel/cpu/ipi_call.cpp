@@ -1,6 +1,7 @@
 #include "cpu/ipi_call.h"
 
 #include "acpi/acpi.h"
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
@@ -81,6 +82,37 @@ struct Mailbox
 // and head=tail=0.
 constinit Mailbox g_mailboxes[acpi::kMaxCpus] = {};
 
+// Per-CPU re-entrancy guard for DrainMailbox. Accessed only on the
+// owning CPU with IF=0 so a nested callback that re-enters IpiCall*
+// cannot corrupt the single-consumer tail cursor.
+constinit bool g_in_drain[acpi::kMaxCpus] = {};
+
+void DrainMailbox(Mailbox& self);
+
+// Service this CPU's own IPI mailbox inside a cli window. Two CPUs
+// that cross-call each other while either has IF=0 otherwise deadlock:
+// neither can take the other's IPI vector, so both completion words
+// stay 0 and both spin forever. Draining with IF=0 is exclusive with
+// this CPU's own vector handler, and an empty ring is a cheap no-op.
+void ServiceOwnMailboxIfSafe()
+{
+    u64 saved_rflags = 0;
+    asm volatile("pushfq; pop %0" : "=r"(saved_rflags)::"memory");
+    arch::Cli();
+    PerCpu* self = CurrentCpu();
+    if (self != nullptr && self->cpu_id < acpi::kMaxCpus && !g_in_drain[self->cpu_id])
+    {
+        const u32 cpu_id = self->cpu_id;
+        g_in_drain[cpu_id] = true;
+        DrainMailbox(g_mailboxes[cpu_id]);
+        g_in_drain[cpu_id] = false;
+    }
+    if ((saved_rflags & 0x200u) != 0)
+    {
+        arch::Sti();
+    }
+}
+
 // IPI vector. Lives in the 240..254 range reserved by traps.cpp
 // for kernel-internal IPIs alongside 0xF8 (resched) and 0xF9 (TLB
 // shootdown). The dispatcher's IsDispatchedVector whitelist must
@@ -147,6 +179,7 @@ bool MailboxPost(Mailbox& target, IpiCallFn fn, void* arg, volatile u32* complet
         if ((head - tail) >= kRingSlots)
         {
             asm volatile("pause" ::: "memory");
+            ServiceOwnMailboxIfSafe();
             continue;
         }
         // Try to claim this head slot. CAS guards against another
@@ -248,23 +281,30 @@ void IpiCallVectorHandler()
 {
     PerCpu* self = CurrentCpu();
     const u32 cpu_id = (self != nullptr) ? self->cpu_id : 0u;
-    if (cpu_id >= acpi::kMaxCpus)
+    if (cpu_id >= acpi::kMaxCpus || g_in_drain[cpu_id])
     {
         return;
     }
+    g_in_drain[cpu_id] = true;
     DrainMailbox(g_mailboxes[cpu_id]);
+    g_in_drain[cpu_id] = false;
 }
 
 // Wait for `done` to flip to 1. Bounded by `kWaitSpinSoftCap` to
 // the soft cap; beyond it we keep waiting but bump the timeout
 // counter and emit a one-shot WARN. (Hard-panicking on a slow
 // peer is more harmful than continuing.)
+//
+// While waiting, service our own mailbox (ServiceOwnMailboxIfSafe) so
+// two CPUs cross-calling with IF=0 cannot deadlock waiting on each
+// other's vector handler.
 void SpinForCompletion(volatile u32* done, const char* tag)
 {
     u64 spins = 0;
     while (__atomic_load_n(done, __ATOMIC_ACQUIRE) == 0u)
     {
         asm volatile("pause" ::: "memory");
+        ServiceOwnMailboxIfSafe();
         ++spins;
         if (spins == kWaitSpinSoftCap)
         {
@@ -369,6 +409,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
     // stack. Each slot starts at 0; each target's handler sets
     // its own slot to 1; the caller spins until every slot is 1.
     volatile u32 completions[acpi::kMaxCpus] = {};
+    bool posted[acpi::kMaxCpus] = {};
 
     for (u32 id = 0; id < limit; ++id)
     {
@@ -387,6 +428,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
         {
             continue;
         }
+        posted[id] = true;
         SendIpiToCpu(id);
         ++dispatched;
     }
@@ -395,12 +437,7 @@ u32 IpiCallEach(IpiCallFn fn, void* arg, bool wait)
     {
         for (u32 id = 0; id < limit; ++id)
         {
-            if (id == self_id)
-            {
-                continue;
-            }
-            PerCpu* peer = arch::SmpGetPercpu(id);
-            if (peer == nullptr)
+            if (id == self_id || !posted[id])
             {
                 continue;
             }
