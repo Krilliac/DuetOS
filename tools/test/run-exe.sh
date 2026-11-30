@@ -21,7 +21,9 @@
 #   kernel's [peexec]/[pe-load]/[dll-load] path execute it, with one command.
 #
 # USAGE:
-#   tools/test/run-exe.sh <host-exe-path> [SFN]
+#   tools/test/run-exe.sh [--dry-run] <host-exe-path> [SFN]
+#     --dry-run        print resolved DUETOS_STAGE_FILES / DUETOS_EXTRA_CMDLINE
+#                      and exit 0 without booting QEMU.
 #     <host-exe-path>  path to the .exe on the dev host (read by make-gpt-image)
 #     [SFN]            optional explicit DOS 8.3 name (e.g. HELLO.EXE).
 #                      Defaults to basename upper-cased + truncated to 8.3.
@@ -32,8 +34,16 @@
 #                    (WSL wipes it once the instance goes idle).
 #   DUETOS_TIMEOUT   seconds to let QEMU run before TERM (default 45).
 #   DUETOS_PRESET    build preset (passed through to run.sh; default its own).
+#   DUETOS_GUARD_ALLOW
+#                    optional SHA-256 hex digest(s) (comma- or whitespace-
+#                    separated) emitted as `guard-allow=<sha256>` on the
+#                    kernel cmdline so unattended runs can consent to a
+#                    known binary (e.g. UnityPlayer.dll) without weakening
+#                    Image Guard's default-deny gate.
+#   DUETOS_EXTRA_CMDLINE
+#                    preserved and appended after `peexec=<SFN>` (and any
+#                    `guard-allow=...` tokens).
 #   Any other run.sh env var is honoured (DUETOS_SMP, DUETOS_ACCEL, ...).
-#   Note: this script sets DUETOS_EXTRA_CMDLINE, so do not also set it.
 #
 # OUTPUT:
 #   Serial log at /tmp/run-exe-<SFN>.log (path printed at the end).
@@ -48,8 +58,14 @@ readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly RUN_SH="${REPO_ROOT}/tools/qemu/run.sh"
 
+DRY_RUN=0
+if [[ "${1:-}" == "--dry-run" ]]; then
+    DRY_RUN=1
+    shift
+fi
+
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "usage: $0 <host-exe-path> [SFN]" >&2
+    echo "usage: $0 [--dry-run] <host-exe-path> [SFN]" >&2
     exit 2
 fi
 
@@ -100,12 +116,6 @@ LOGDIR="${DUETOS_LOGDIR:-/tmp}"
 mkdir -p "${LOGDIR}"
 LOG="${LOGDIR}/run-exe-${SFN}.log"
 
-echo "[run-exe] host exe : ${HOST_EXE}"
-echo "[run-exe] SFN      : ${SFN}"
-echo "[run-exe] cmdline  : peexec=${SFN}"
-echo "[run-exe] log      : ${LOG}"
-echo "[run-exe] booting (timeout ${DUETOS_TIMEOUT:-45}s)..."
-
 # run.sh regenerates nvme0.img via make-gpt-image.py each boot, so exporting
 # DUETOS_STAGE_FILES is all the staging that's needed.
 #
@@ -118,6 +128,7 @@ echo "[run-exe] booting (timeout ${DUETOS_TIMEOUT:-45}s)..."
 #
 #   DUETOS_IMAGE_MB=48 \
 #   DUETOS_STAGE_EXTRA="UNITYPLA.DLL=/path/UnityPlayer.dll" \
+#   DUETOS_GUARD_ALLOW="<64-hex-sha256>" \
 #     tools/test/run-exe.sh /path/Game.exe GAME.EXE
 #
 # Remember to raise DUETOS_IMAGE_MB: the default image is 16 MiB total,
@@ -125,10 +136,41 @@ echo "[run-exe] booting (timeout ${DUETOS_TIMEOUT:-45}s)..."
 export DUETOS_STAGE_FILES="${SFN}=${HOST_EXE}"
 if [[ -n "${DUETOS_STAGE_EXTRA:-}" ]]; then
     export DUETOS_STAGE_FILES="${DUETOS_STAGE_FILES};${DUETOS_STAGE_EXTRA}"
+fi
+
+CALLER_EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
+CMDLINE_TOKENS=("peexec=${SFN}")
+if [[ -n "${DUETOS_GUARD_ALLOW:-}" ]]; then
+    for _ga_tok in ${DUETOS_GUARD_ALLOW}; do
+        _ga_tok="${_ga_tok#guard-allow=}"
+        if [[ -n "${_ga_tok}" ]]; then
+            CMDLINE_TOKENS+=("guard-allow=${_ga_tok}")
+        fi
+    done
+fi
+if [[ -n "${CALLER_EXTRA_CMDLINE}" ]]; then
+    CMDLINE_TOKENS+=("${CALLER_EXTRA_CMDLINE}")
+fi
+export DUETOS_EXTRA_CMDLINE="${CMDLINE_TOKENS[*]}"
+export DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-45}"
+
+echo "[run-exe] host exe : ${HOST_EXE}"
+echo "[run-exe] SFN      : ${SFN}"
+echo "[run-exe] cmdline  : ${DUETOS_EXTRA_CMDLINE}"
+if [[ -n "${DUETOS_STAGE_EXTRA:-}" ]]; then
     echo "[run-exe] companions: ${DUETOS_STAGE_EXTRA}"
 fi
-export DUETOS_EXTRA_CMDLINE="peexec=${SFN}"
-export DUETOS_TIMEOUT="${DUETOS_TIMEOUT:-45}"
+if [[ -n "${DUETOS_GUARD_ALLOW:-}" ]]; then
+    echo "[run-exe] guard-allow: ${DUETOS_GUARD_ALLOW}"
+fi
+echo "[run-exe] log      : ${LOG}"
+
+if [[ "${DRY_RUN}" -eq 1 ]]; then
+    echo "[run-exe] dry-run stage: ${DUETOS_STAGE_FILES}"
+    exit 0
+fi
+
+echo "[run-exe] booting (timeout ${DUETOS_TIMEOUT:-45}s)..."
 
 # Capture both COM1 (stdout) and run.sh's own diagnostics (stderr). `timeout`
 # inside run.sh returns non-zero on TERM; don't let that abort the report.

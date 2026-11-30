@@ -1072,67 +1072,6 @@ Still open is the Windows loader lifecycle around that callable image:
 fixture returns NULL and leaves no discoverable module or mapped residue; a
 load/free loop does not grow the process's region or DLL tables.
 
-### BattleBit's next blocker: the guard default-denies UnityPlayer.dll
-
-**This item replaces an earlier one that named the api-set surface as
-the blocker. That diagnosis was wrong, and the thing that made it wrong
-is now fixed — see the correction below before acting on it.**
-
-`BattleBit.exe` exits with status **0** and no fault. Grading a run of
-it by "did anything crash" scores this as a success. It is not one.
-
-What actually happens, read off a live boot
-(`tools/test/run-exe.sh`, `DUETOS_IMAGE_MB=48`,
-`DUETOS_STAGE_EXTRA=UNITYPLA.DLL=<path>`):
-
-```
-[guard] WARN kind=pe name="/UNITYPLA.DLL" findings=0x1
-[guard]   - PE_SUSPICIOUS: 2+ injection-family APIs
-[guard]  Allow [y] / Deny [n] — 10s default-deny. >
-[guard] prompt timeout: default-deny
-[sxs] security guard blocked path="/UNITYPLA.DLL"
-[pe-resolve] unknown import -> catch-all NO-OP fn="UnityMain"
-[win32-miss] fn="UnityMain" slot=0x140edb210 called-from=0x140ed11f2 in-module=0x140ed0000
-[dll-load] api-set contract has no host (returning NULL, as Windows does) name="api-ms-win-appmodel-runtime-l1-1-2"
-[sys] exit rc val=0x0
-```
-
-The chain is: the image guard flags a 26 MiB game engine for importing
-two or more injection-family APIs (which every game engine does), opens
-an **interactive** allow/deny prompt, and in an unattended boot nobody
-answers, so it default-denies. `UnityPlayer.dll` therefore never loads,
-`UnityMain` binds to the catch-all no-op, `BattleBit.exe`'s `main`
-calls it, gets 0 back, and returns 0. `exit(0)` is the honest
-consequence of a `main` that returned 0.
-
-**The api-set line is a red herring.** It happens *after* the process
-has already decided to exit: the MSVC UCRT's exit path probes
-`api-ms-win-appmodel-runtime-l1-1-2` for
-`AppPolicyGetProcessTerminationMethod`, and takes the NULL branch to
-plain `ExitProcess`. Returning NULL there is the correct Windows answer
-for a non-packaged app — it is what any Windows build predating the
-contract does. Mapping that contract onto a host DLL that does not
-export its functions would convert a correct refusal into a confusing
-"function missing from a DLL that claims to exist". Do not do it. The
-contract now says so in the log rather than reporting
-`miss path=/lib/...`, which is what made it look like a missing file.
-
-So the open work is the guard, not the loader:
-
-- An unattended PE run cannot load **any** WARN-verdict side-by-side
-  DLL, because the prompt always times out to deny. That is correct as
-  a default and must stay the default.
-- What is missing is a deliberate operator opt-in — a boot-time
-  pre-authorisation for a named image, so an automated run can consent
-  in advance instead of relying on a human at a serial console.
-  Flipping the timeout default to allow is **not** an acceptable
-  substitute; it would silently weaken the gate for every image.
-
-Until that exists, a BattleBit run measures the guard's default, not
-the loader's. Whoever picks this up should confirm with
-`grep -n "sxs. security guard blocked" <log>` before drawing any
-conclusion about import coverage.
-
 ### Win32 CreateThread stacks are still fixed-size
 
 Demand growth covers the PE main thread only. `SYS_THREAD_CREATE`
@@ -1799,21 +1738,22 @@ done, it is merely written.
     unvalidated on hardware). What remains is the policy: periodic
     resampling into the heartbeat, throttle thresholds, and battery
     `_BST`/`_BIF` evaluation.
-27. **TPM 2.0 — seal / unseal.** [PARTIAL — the rest of item 27 LANDED]
+27. ~~**TPM 2.0 — seal / unseal.**~~ LANDED (kernel tier).
     The TIS/FIFO transport, presence detection, ACPI TPM2 interface
-    check, PCR extend + read, and the hardware RNG are in and verified
-    live against `swtpm`; so is the permanent refusal of the identity
-    half (EK export, AIKs, quote signing), enforced by a transport
-    allow-list plus the absence of any raw passthrough. See
-    [`TPM`](../security/TPM.md). What remains is sealing itself: the
-    marshalling for `TPM2_CreatePrimary` / `Create` / `Load` / `Unseal`
-    and the trial/policy session handling that binds a sealed blob to a
-    PCR policy. The command codes are already on the allow-list. When a
-    guest-facing seal syscall lands it must be cap-gated and derive key
-    material per-application, salted per install, so two applications
-    cannot correlate on a shared identifier even locally.
-28. **Full-disk encryption.** [dep: 27's seal/unseal] Key sealed to PCR
-    state, so no passphrase on every boot.
+    check, PCR extend + read, hardware RNG, and permanent refusal of the
+    identity half (EK export, AIKs, quote signing) are joined by full
+    big-endian wire marshalling (`TPM2_CreatePrimary` / `Create` /
+    `Load` / `Unseal` / `StartAuthSession` / `PolicyPCR` /
+    `PolicyGetDigest`), software PCR policy digest calculation
+    (`tpm_seal.h`), and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (with
+    `kObjUserWithAuth` cleared so password auth cannot bypass PCR
+    policy). See [`TPM`](../security/TPM.md) and
+    `tests/host/test_tpm_seal_marshal.cpp`. When a future guest-facing
+    seal syscall lands it must be cap-gated and derive key material
+    per-application, salted per install, so two applications cannot
+    correlate on a shared identifier even locally.
+28. **Full-disk encryption.** [dep: 27's seal/unseal — kernel tier landed]
+    Key sealed to PCR state, so no passphrase on every boot.
 29. ~~**Measured boot as a LOCAL tripwire.**~~ LANDED. PCR 10/11 carry
     the kernel identity and command line; the composite over PCR 0-7,
     10 and 11 is read back from the chip and compared against a

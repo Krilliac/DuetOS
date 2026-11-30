@@ -49,11 +49,11 @@ By capability and by construction, not by a policy check that a future
 edit could quietly invert. Four independent layers:
 
 1. **There is no raw passthrough.** `kernel/drivers/tpm/tpm.h` exposes
-   typed operations (`TpmGetRandom`, `TpmPcrRead`, `TpmPcrExtend`)
-   that build their own commands. There is deliberately no
-   "submit these bytes to the TPM" entrypoint, because one would let
-   any caller hand-marshal `TPM2_Quote` and walk around every other
-   layer. This is the most important of the four.
+   typed operations (`TpmGetRandom`, `TpmPcrRead`, `TpmPcrExtend`,
+   `TpmSeal`, `TpmUnseal`) that build their own commands. There is
+   deliberately no "submit these bytes to the TPM" entrypoint, because
+   one would let any caller hand-marshal `TPM2_Quote` and walk around
+   every other layer. This is the most important of the four.
 2. **The transport holds an allow-list.** `wire::CommandAllowed()` in
    `kernel/drivers/tpm/tpm_wire.h` enumerates the sealing-half opcodes;
    `TpmTisTransact` refuses anything else before a byte reaches the
@@ -88,7 +88,7 @@ even locally.
 | `TPM2_PCR_Read` | REAL | One PCR per call, SHA-256 bank |
 | `TPM2_PCR_Extend` | REAL | Password auth area |
 | Measured-boot tripwire | REAL | See below |
-| Seal / unseal | MISSING | Command codes are on the allow-list; the marshalling for `CreatePrimary` / `Create` / `Load` / `Unseal` and the policy-session handling are not written yet |
+| Seal / unseal | REAL | Big-endian marshalling + response validation (`CreatePrimary`, `Create`, `Load`, `Unseal`, `StartAuthSession`, `PolicyPCR`, `PolicyGetDigest`) in `tpm_wire.h`, software PCR policy digest builder in `tpm_seal.h`, and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (`kObjUserWithAuth` cleared so password auth cannot bypass PCR policy) |
 | CRB interface | MISSING | `// GAP:` in `tpm.cpp`; revisit when a target machine reports it |
 
 Registers are at the architectural window `0xFED40000`. That covers a
@@ -192,8 +192,11 @@ Expected on a good boot:
 [tpm-measure] boot-integrity=unpinned digest=<64 hex>
 ```
 
-Hosted tests: `tpm_wire` (marshalling and the allow-list) and `cmdline`
-(token parsing and the strict hex decoder the baseline depends on).
+Hosted tests: `tpm_wire` (marshalling and the allow-list), `tpm_seal_marshal`
+(seal/unseal wire encodings, bounds/overflow rejection, software PCR
+policy digest derivation, and permanent identity-op refusal), and
+`cmdline` (token parsing and the strict hex decoder the baseline depends
+on).
 
 ## Notes for the next person
 
