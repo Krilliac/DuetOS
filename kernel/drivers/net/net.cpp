@@ -34,6 +34,7 @@
 #include "drivers/net/mt76.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/rtl8125.h"
+#include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/rtl88xx.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"

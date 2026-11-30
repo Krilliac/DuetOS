@@ -105,15 +105,6 @@ void ReleaseOperation(PcnetCtx& ctx)
     KASSERT(DriverOperationGateRelease(&ctx.operations), "drivers/net/pcnet", "operation pin underflow");
 }
 
-u16 ReadCsr(PcnetCtx& ctx, u16 index)
-{
-    const sync::IrqFlags flags = sync::SpinLockAcquire(ctx.csr_lock);
-    arch::Outl(ctx.io + kRap, index);
-    const u16 value = static_cast<u16>(arch::Inl(ctx.io + kRdp));
-    sync::SpinLockRelease(ctx.csr_lock, flags);
-    return value;
-}
-
 u32 ReadCsrRaw32(PcnetCtx& ctx, u16 index)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(ctx.csr_lock);
