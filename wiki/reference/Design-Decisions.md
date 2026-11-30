@@ -14786,3 +14786,24 @@ _2026-08-13_
   `rsi` for `SYS_VK_CALL`.
 - **Revisit when:** `SYS_VK_CALL` is replaced by a shared-memory ring buffer or
   userland driver transport.
+
+## 069 — TCP ECN and state mutations gated behind RFC 9293 §3.10.7.4 sequence acceptability
+
+- **Date:** 2026-11-30
+- **Decision:** Enforce the four-case RFC 793 §3.9 / RFC 9293 §3.10.7.4
+  receive-window acceptability test (`SegmentSeqAcceptable`) in
+  `tcp::internal::DeliverSegment` (`kernel/net/tcp_segment.cpp`) immediately
+  after `SynSent` / RST handling, before updating `peer_mac`, timestamp state,
+  the SACK scoreboard, `UpdateSendWindow`, or the RFC 3168 ECN data plane
+  (`peer_ce_pending`, CWR retirement, `EcnOnEce`), and drop synchronized
+  segments lacking `ACK`.
+- **Why:** Prior work placed the ECN block inside `AckInWindow`, which still
+  allowed an off-path segment carrying `ack == snd_una` and an out-of-window
+  `seq` to halve `cwnd`, set `peer_ce_pending`, or poison `ts_recent`. Both
+  receive-sequence and `AckInWindow` validation are required before any
+  congestion or window state mutates.
+- **Rules out:** Checking `AckInWindow` alone without `SegmentSeqAcceptable` in
+  synchronized TCP states, or advancing `ts_recent` / SACK / ECN before
+  acceptability.
+- **Revisit when:** RFC 5961 blind-in-window ACK throttling or AccECN
+  (RFC 9768) is implemented.

@@ -807,13 +807,6 @@ choice, not a one-liner:
   resource accounting across ABIs. Fix: extract the pool into a
   kernel-owned `kernel/ipc/pipe_pool.{h,cpp}` both subsystems call. A
   refactor, not a patch. Owner: `kernel/ipc/`, both pipe syscall TUs.
-- **TCP ECN reactions not gated on segment acceptability (Low).**
-  `EcnOnEce` (`cwnd/2`) and `peer_ce_pending` (ECE-echo obligation) fire
-  in `tcp_segment.cpp` *before* the in-window/ACK acceptability check, so
-  a single spoofed ECE/CE segment in the 4-tuple can repeatedly collapse
-  throughput. Move the ECN block below the §3.9 acceptability gate.
-  Throughput-DoS only (no memory safety); touches input-processing order
-  so it wants its own careful slice. Owner: `kernel/net/tcp_segment.cpp`.
 
 ### DirectX real device backends
 
