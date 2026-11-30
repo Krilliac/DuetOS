@@ -1148,3 +1148,14 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
 )
+
+# xHCI + wired NIC surprise-removal predicates and fail-fast offline latch.
+add_host_test(surprise_removal)
+target_compile_definitions(test_surprise_removal PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_surprise_removal
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+)

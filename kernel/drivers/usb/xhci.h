@@ -62,6 +62,27 @@ namespace duetos::drivers::usb::xhci
 
 inline constexpr u32 kMaxXhciPortsPerController = 16;
 
+/// PCIe all-ones MMIO decode sentinel returned when an xHCI host
+/// controller is surprise-removed or loses BAR decode.
+inline constexpr u32 kXhciMmioGone = 0xFFFFFFFFu;
+inline constexpr u32 kXhciUsbStsHse = 1u << 2;  // Host System Error
+inline constexpr u32 kXhciUsbStsHce = 1u << 12; // Host Controller Error
+
+/// True when a freshly-read xHCI USBSTS dword indicates surprise-removal
+/// (all-ones MMIO decode) or a fatal controller hardware error (HSE / HCE).
+constexpr bool XhciStatusGone(u32 usbsts)
+{
+    return usbsts == kXhciMmioGone || (usbsts & (kXhciUsbStsHse | kXhciUsbStsHce)) != 0;
+}
+
+/// True when an already-enumerated port's PORTSC indicates the host
+/// controller vanished (all-ones) or the attached USB device disconnected
+/// (CCS bit 0 cleared).
+constexpr bool XhciPortDeviceGone(u32 portsc)
+{
+    return portsc == kXhciMmioGone || (portsc & 1u) == 0;
+}
+
 /// How many HID interfaces one USB device (one port, one xHCI slot)
 /// may claim. Real composite HID hardware — gaming keyboards with a
 /// consumer-control interface, headsets with a telephony interface,
@@ -203,6 +224,14 @@ void XhciInit();
 /// Shutdown + Init round-trip. Used by the fault-domain restart
 /// path and the `xhci restart` shell command.
 ::duetos::core::Result<void> XhciRestart();
+
+/// Boot self-test for the xHCI surprise-removal predicates (runs
+/// unconditionally, no controller required).
+void XhciSurpriseRemovalSelfTest();
+
+/// Periodic health poll called from the 1 Hz ticker/heartbeat path to
+/// detect idle surprise-removed xHCI controllers or unplugged USB devices.
+void XhciHealthPoll();
 
 u32 XhciCount();
 const ControllerInfo* XhciControllerAt(u32 i);

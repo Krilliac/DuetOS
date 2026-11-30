@@ -1,9 +1,12 @@
 #include "drivers/net/rtl8125.h"
 
+#include "debug/probes.h"
+#include "diag/fma/ereport.h"
 #include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
 #include "drivers/net/net.h"
+#include "log/klog.h"
 #include "mm/dma.h"
 #include "net/stack.h"
 #include "sched/sched.h"
@@ -68,6 +71,7 @@ struct Context
     u16 pci_command_original = 0;
     bool online = false;
     bool quarantined = false;
+    bool gone = false;
     bool worker_started = false;
     bool operation_gate_open = false;
 };
@@ -137,6 +141,25 @@ void FreeDma(Context& c)
     c.tx_clean = 0;
     c.tx_in_flight = 0;
     c.quarantined = false;
+    c.gone = false;
+}
+
+void Rtl8125MarkGone(Context& c, u32 reg_word, const char* where)
+{
+    if (c.gone)
+        return;
+    c.gone = true;
+    c.online = false;
+    if (c.operation_gate_open && DriverOperationGateClose(&c.operations))
+        c.operation_gate_open = false;
+    NetRegistryMarkOffline(c.iface);
+    KLOG_WARN_2V("drivers/net/rtl8125", "controller vanished — marking offline (surprise-removal)", "iface", c.iface,
+                 "reg", reg_word);
+    KLOG_DEBUG_S("drivers/net/rtl8125", "device-gone detected at", "where", where);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kProbeFail, c.iface);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, c.iface, reg_word, 0,
+                                     "drv.rtl8125");
 }
 
 bool RestorePciCommandSafe(const pci::DeviceAddress& address, u16 original)
@@ -161,7 +184,7 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
 {
     auto* c = static_cast<Context*>(opaque);
     const u16 wire_length = PrepareTxLength(len);
-    if (c == nullptr || !c->online || iface != c->iface || frame == nullptr || wire_length == 0 ||
+    if (c == nullptr || c->gone || !c->online || iface != c->iface || frame == nullptr || wire_length == 0 ||
         !DriverOperationGateTryAcquire(&c->operations))
         return false;
     const sync::SpinLockGuard guard(c->tx_lock);
@@ -206,6 +229,8 @@ void Poll(void* opaque)
         return;
     while (DriverWorkerLeaseShouldRun(&c->worker, generation))
     {
+        if (c->gone)
+            break;
         if (DriverOperationGateTryAcquire(&c->operations))
         {
             for (u32 count = 0; count < 32; ++count)
@@ -340,7 +365,11 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     // writes are attempted; RTL8125 firmware upload remains a documented gap.
     Write8(g_context, kRegChipCmd, kCmdReset);
     for (u32 tries = 0; tries < 10000 && (Read8(g_context, kRegChipCmd) & kCmdReset) != 0; ++tries)
+    {
+        if (MmioWordGone(Read32(g_context, kRegRxConfig)))
+            break;
         sched::SchedSleepTicks(1);
+    }
     if ((Read8(g_context, kRegChipCmd) & kCmdReset) != 0)
     {
         (void)AbortPreactivation(g_context);
@@ -469,11 +498,16 @@ bool Rtl8125QuiesceAll()
         g_context.bound = false;
     }
     bool stopped = !g_context.mmio_access_ready;
-    if (g_context.mmio_access_ready)
+    if (g_context.mmio_access_ready && !g_context.gone)
     {
         Write8(g_context, kRegChipCmd, 0);
         for (u32 waited = 0; waited < 1000; ++waited)
         {
+            if (MmioWordGone(Read32(g_context, kRegRxConfig)))
+            {
+                Rtl8125MarkGone(g_context, kMmioGone, "quiesce");
+                break;
+            }
             if ((Read8(g_context, kRegChipCmd) & (kCmdRxEnable | kCmdTxEnable)) == 0)
             {
                 stopped = true;
@@ -510,6 +544,19 @@ bool Rtl8125QuiesceAll()
     }
     FreeDma(g_context);
     return true;
+}
+
+void Rtl8125HealthPoll()
+{
+    if (!g_context.online || g_context.gone || !g_context.mmio_access_ready)
+        return;
+    const u32 rx_cfg = Read32(g_context, kRegRxConfig);
+    if (MmioWordGone(rx_cfg))
+    {
+        Rtl8125MarkGone(g_context, rx_cfg, "poll");
+        return;
+    }
+    NetRegistrySetLinkState(g_context.iface, PhyStatusLinkUp(Read8(g_context, 0x6C)));
 }
 
 } // namespace duetos::drivers::net

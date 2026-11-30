@@ -35,6 +35,8 @@
 #include "drivers/input/hid_keyboard.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
+#include "drivers/net/net.h"
+#include "drivers/usb/xhci.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
@@ -114,6 +116,10 @@ void UiTickerTask(void*)
         // the FAT32 write, so a stable session writes once
         // and then idles.
         duetos::core::SessionRestoreSave();
+        // Sweep idle xHCI host controllers / USB devices and wired NICs
+        // for surprise-removal or link-state changes (1 Hz ticker hook).
+        duetos::drivers::usb::xhci::XhciHealthPoll();
+        duetos::drivers::net::NetHealthPoll();
         // Push one CPU-utilisation sample into the global ring.
         // Same arithmetic as the heartbeat's cpu_busy_pct but
         // sampled every second (not every 5 s) so the sparkline

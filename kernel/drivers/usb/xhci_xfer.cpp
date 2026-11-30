@@ -20,7 +20,10 @@
 #include "drivers/usb/xhci.h"
 
 #include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "diag/cleanroom_trace.h"
+#include "diag/fma/ereport.h"
+#include "drivers/input/hid_gamepad.h"
 #include "log/klog.h"
 #include "mm/page.h"
 #include "sched/sched.h"
@@ -38,10 +41,67 @@ DeviceState* DeviceForSlot(u8 slot_id)
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
-        if (g_devices[i].in_use && g_devices[i].slot_id == slot_id)
+        if (g_devices[i].in_use && !g_devices[i].gone && g_devices[i].slot_id == slot_id)
             return &g_devices[i];
     }
     return nullptr;
+}
+
+void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
+{
+    if (dev.gone)
+        return;
+    dev.gone = true;
+    for (u32 e = 0; e < dev.hid_ep_count; ++e)
+    {
+        if (dev.hid_eps[e].is_gamepad)
+            duetos::drivers::input::GamepadDisconnect(dev.hid_eps[e].gamepad_slot);
+    }
+    KLOG_WARN_2V("drivers/usb/xhci", "USB device vanished — marking offline (surprise-removal / disconnect)", "slot",
+                 static_cast<u64>(dev.slot_id), "portsc", static_cast<u64>(portsc));
+    KLOG_DEBUG_S("drivers/usb/xhci", "device-gone detected at", "where", where);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kProbeFail, portsc);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, dev.slot_id, portsc, 0,
+                                     "drv.xhci.dev");
+}
+
+void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where)
+{
+    if (rt.gone)
+        return;
+    rt.gone = true;
+    u64 ctrlr_idx = 0;
+    if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
+    {
+        ctrlr_idx = static_cast<u64>(rt.info - g_controllers);
+        for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+        {
+            if (g_devices[i].in_use && !g_devices[i].gone && g_devices[i].ctrlr_idx == ctrlr_idx)
+                XhciMarkDeviceGone(g_devices[i], usbsts, where);
+        }
+    }
+    KLOG_WARN_2V("drivers/usb/xhci", "controller vanished — marking offline (surprise-removal / fatal status)", "ctrlr",
+                 ctrlr_idx, "USBSTS", static_cast<u64>(usbsts));
+    KLOG_DEBUG_S("drivers/usb/xhci", "controller-gone detected at", "where", where);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kProbeFail, usbsts);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, ctrlr_idx, usbsts, 0, "drv.xhci");
+}
+
+bool XhciCheckControllerGone(Runtime& rt, const char* where)
+{
+    if (rt.gone)
+        return true;
+    if (rt.op == nullptr)
+        return false;
+    const u32 usbsts = ReadMmio32(rt.op, kOpUsbSts);
+    if (XhciStatusGone(usbsts))
+    {
+        XhciMarkControllerGone(rt, usbsts, where);
+        return true;
+    }
+    return false;
 }
 
 // interrupt-IN transfer ring, periodic Normal TRB submission,
@@ -96,6 +156,8 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
         return false;
     }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "control-in"))
+        return false;
     if (!DoControlIn(rt, dev, bmRequestType, bRequest, wValue, wIndex, len, "user-control-IN"))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: DoControlIn failed; slot",
@@ -135,6 +197,8 @@ bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 w
         return false;
     }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "control-out"))
+        return false;
     return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT");
 }
 
@@ -179,6 +243,8 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     const u32 interval = 0; // bulk endpoints don't use the interval field
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-bulk"))
+        return false;
     if (dci > dev->ctx_entries_high_water)
         dev->ctx_entries_high_water = dci;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci, ep_type,
@@ -253,6 +319,8 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
     }
     const bool is_in = (ep_addr & 0x80) != 0;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "bulk-submit"))
+        return 0;
     u64 trb_phys = 0;
     if (is_in)
     {
@@ -308,6 +376,7 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
 
     // Runtime event-ring ownership belongs to HidPollEntry; bulk
     // waiters poll for their completion in the transfer-event cache.
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     const u64 timeout_ticks = (timeout_us + 9'999) / 10'000; // 100 Hz kernel tick
     const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
     for (u64 i = 0; i < polls; ++i)
@@ -322,6 +391,8 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
             core::CleanroomTraceRecord("xhci", "bulk-cache-hit", trb_phys, code, residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
+        if (dev->gone || XhciCheckControllerGone(rt, "bulk-poll"))
+            return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
     }
@@ -371,6 +442,8 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
 
     const u8 dci = EndpointDci(ep_addr);
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-intr-in"))
+        return false;
     if (dci > dev->ctx_entries_high_water)
         dev->ctx_entries_high_water = dci;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci,
@@ -421,6 +494,8 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
         return 0;
     }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "intr-in-submit"))
+        return 0;
     const u64 trb_phys =
         EnqueueRingTrb(dev->evt_in_ring, dev->evt_in_ring_phys, dev->evt_in_ring_slots, dev->evt_in_ring_idx,
                        dev->evt_in_ring_cycle, kTrbTypeNormal, u32(buf_phys), u32(buf_phys >> 32), len, kTrbCtlIoc);
@@ -447,6 +522,7 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
         return trb_len > residual ? trb_len - residual : 0;
     };
 
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     const u64 timeout_ticks = (timeout_us + 9'999) / 10'000;
     const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
     for (u64 i = 0; i < polls; ++i)
@@ -460,6 +536,8 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
                 *out_bytes = compute_bytes(residual);
             return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
         }
+        if (dev->gone || XhciCheckControllerGone(rt, "intr-in-poll"))
+            return false;
         if (timeout_ticks != 0)
             duetos::sched::SchedSleepTicks(1);
     }

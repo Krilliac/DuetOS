@@ -708,17 +708,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   `StorageError` ereport. Predicate self-tests (`[ahci/nvme-selftest] PASS
   (surprise-removal predicate)`) run unconditionally. Full rationale:
   [`security/Hardware-Safety` → Runtime hardware faults](../security/Hardware-Safety.md#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime).
-- **Residual:** (1) **Re-attach** — bringing a re-plugged drive back
-  online (re-enumerate, COMRESET / NVMe CC.EN reset, re-IDENTIFY,
-  re-register with the block layer) is unimplemented; a latched-offline
-  device stays offline until reboot. (2) **Block-layer unregister** — a
-  vanished device's `BlockDeviceRegister` handle leaks (no
-  `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
+- **Residual:** (1) **Re-attach** — bringing a re-plugged drive or USB/NIC
+  device back online (re-enumerate, COMRESET / NVMe CC.EN reset,
+  re-IDENTIFY, re-register with the block/USB/net layer) is unimplemented;
+  a latched-offline device stays offline until reboot. (2) **Block-layer
+  unregister** — a vanished device's `BlockDeviceRegister` handle leaks
+  (no `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
   **PCIe hot-plug IRQ** (Downstream Port Containment / PME) would replace
-  the once-per-beat poll, same way the VT-d fault MSI replaces
-  `VtdFaultPoll`. (4) **xHCI/USB + NIC** surprise-removal detection is not
-  yet wired — the same all-ones sentinel pattern applies and is the
-  natural next slice.
+  the periodic poll, same way the VT-d fault MSI replaces
+  `VtdFaultPoll`. (xHCI/USB + wired NIC `e1000`/`pcnet`/`rtl8125`
+  surprise-removal detection and 1 Hz `XhciHealthPoll`/`NetHealthPoll`
+  landed with `[xhci-selftest]` / `[net-selftest]` and
+  `tests/host/test_surprise_removal.cpp`.)
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 

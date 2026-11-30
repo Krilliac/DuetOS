@@ -30,7 +30,7 @@ u8 XhciFindDeviceByClass(u8 class_code, u8 subclass)
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
         const DeviceState& d = g_devices[i];
-        if (!d.in_use || d.slot_id == 0)
+        if (!d.in_use || d.gone || d.slot_id == 0)
             continue;
         if (class_code != 0xFF && d.dev_class != class_code)
             continue;
@@ -56,7 +56,7 @@ u32 XhciEnumerateDevices(u8* out, u32 max)
     for (u32 i = 0; i < kMaxDevicesTotal && n < max; ++i)
     {
         const DeviceState& d = g_devices[i];
-        if (!d.in_use || d.slot_id == 0)
+        if (!d.in_use || d.gone || d.slot_id == 0)
             continue;
         if (out != nullptr)
             out[n] = d.slot_id;

@@ -243,6 +243,7 @@ struct Runtime
     u64* dcbaa;    // kernel-virtual pointer to the DCBAA page
     u32 ctx_bytes; // 32 or 64, from HCCPARAMS1.CSZ
     u8 max_slots;  // for bounds
+    bool gone;     // latched true on surprise-removal / fatal USBSTS error
     ControllerInfo* info;
 };
 
@@ -369,6 +370,7 @@ struct DeviceState
     // descriptor parse).
     u8 dev_class;
     u8 dev_subclass;
+    bool gone; // latched true on device/controller unplug
 };
 
 // =====================================================================
@@ -521,6 +523,16 @@ bool ControlOutWithData(Runtime& rt, DeviceState* dev, u8 bmRequestType, u8 bReq
 // Linear scan of g_devices for the entry whose slot_id matches.
 // Returns nullptr on miss.
 DeviceState* DeviceForSlot(u8 slot_id);
+
+// Latch a controller offline on surprise-removal / fatal USBSTS (idempotent).
+void XhciMarkControllerGone(Runtime& rt, u32 usbsts, const char* where);
+
+// Check live USBSTS if not already latched; returns true iff gone.
+bool XhciCheckControllerGone(Runtime& rt, const char* where);
+
+// Latch a single USB device offline (e.g. PORTSC.CCS cleared while controller
+// stays live). Idempotent.
+void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where);
 
 // Translate a USB bEndpointAddress into the xHCI Device Context
 // Index (DCI). DCI = (ep_num * 2) + (direction == IN ? 1 : 0);
