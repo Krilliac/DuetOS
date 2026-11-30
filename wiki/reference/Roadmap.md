@@ -1751,13 +1751,10 @@ done, it is merely written.
     waking-vector handshake, generic `\_Sx` sleep-package decode, and
     the per-driver Suspend/Resume + veto contract in
     `kernel/power/suspend.{h,cpp}`. A full cycle is proven under QEMU +
-    SeaBIOS by `tools/test/s3-cycle-smoke.sh`. What remains:
-    - `ResumePlatform` re-MAPS MMIO as well as re-programming the
-      controllers (LapicInit / IoApicInit / HpetInit each call
-      `mm::MapMmio` again). The arena is a bump allocator with no free,
-      so every cycle leaks arena and strands cached pointers to the old
-      VA; an `s3test=1` boot faults later in the VirtIO probe. Fix by
-      splitting a re-program-only entry point out of each Init.
+    SeaBIOS by `tools/test/s3-cycle-smoke.sh`, and `ResumePlatform`
+    re-programs LAPIC / IOAPIC / HPET via `LapicResume` / `IoApicResume` /
+    `HpetResume` without re-calling `mm::MapMmio` (pinned by
+    `tests/host/test_s3_resume_mmio.cpp`). What remains:
     - NVMe / AHCI / e1000 register `PowerSuspendVeto` at attach, so a
       machine that probed them declines S3. Each needs a quiesce +
       controller re-init pair to become a participant.

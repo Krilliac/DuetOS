@@ -1134,3 +1134,17 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# S3 ResumePlatform MMIO non-reallocation contract: compiles the real
+# LAPIC / IOAPIC / HPET / suspend TUs against a MapMmio call-counter shim
+# and proves repeated S3 resume cycles allocate zero MMIO arena pages.
+add_host_test(s3_resume_mmio)
+target_compile_definitions(test_s3_resume_mmio PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_s3_resume_mmio
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/lapic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/ioapic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+)

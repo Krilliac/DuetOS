@@ -484,9 +484,9 @@ Two QEMU-specific notes, both learned the hard way:
 
 ### Known limits
 
-- `ResumePlatform` re-maps MMIO as well as re-programming the LAPIC /
-  IOAPIC / HPET. The MMIO arena is a bump allocator with no free, so
-  each cycle leaks arena; an `s3test=1` boot faults later in the VirtIO
-  probe. Tracked as Roadmap item 23.
+- `ResumePlatform` re-programs LAPIC / IOAPIC / HPET via `LapicResume` /
+  `IoApicResume` / `HpetResume` without calling `mm::MapMmio`, reusing
+  the boot-time MMIO pointers across S3 cycles (pinned by
+  `tests/host/test_s3_resume_mmio.cpp`).
 - No AP park/resume, so `PowerSuspendCheck` refuses on SMP.
 - S0ix untouched.

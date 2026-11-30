@@ -1,23 +1,42 @@
 #include "arch/x86_64/lapic.h"
 
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/msr_safe.h"
-#include "arch/x86_64/serial.h"
 #include "cpu/percpu.h"
+#endif
+#include "arch/x86_64/serial.h"
 
 #include "log/klog.h"
 #include "core/panic.h"
 #include "mm/paging.h"
 
+#if !defined(DUETOS_HOST_TEST)
 // Defined in exceptions.S — the dedicated stub for the LAPIC spurious
 // vector (0xFF). Lives outside isr_stub_table because a 256-entry table
 // would be wasted on a single extra slot.
 extern "C" void isr_spurious();
+#endif
 
 namespace duetos::arch
 {
+
+#if defined(DUETOS_HOST_TEST)
+enum CpuFeature : u32
+{
+    kCpuFeatX2Apic = 27,
+};
+bool CpuHas(CpuFeature feature);
+u64 ReadMsr(u32 msr);
+void WriteMsr(u32 msr, u64 value);
+bool WriteMsrSafe(u32 msr, u64 value);
+void IdtSetGate(u8 vector, u64 handler_addr);
+bool HostTestCpuidApicPresent();
+void HostTestPause();
+void HostTestIsrSpurious();
+#endif
 
 namespace
 {
@@ -52,9 +71,22 @@ constinit bool g_lapic_ready = false;
 // CPUID leaf 1, EDX bit 9 = APIC-on-chip.
 bool CpuidApicPresent()
 {
+#if defined(DUETOS_HOST_TEST)
+    return HostTestCpuidApicPresent();
+#else
     u32 eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1));
     return (edx & (1U << 9)) != 0;
+#endif
+}
+
+inline void CpuPause()
+{
+#if defined(DUETOS_HOST_TEST)
+    HostTestPause();
+#else
+    asm volatile("pause" ::: "memory");
+#endif
 }
 
 [[noreturn]] void PanicLapic(const char* message)
@@ -155,7 +187,7 @@ void LapicSendIcr(u32 dest, u32 icr_low)
         {
             return;
         }
-        asm volatile("pause" ::: "memory");
+        CpuPause();
     }
 }
 
@@ -231,7 +263,11 @@ void LapicInit()
     // setting the SVR's software-enable bit. Vector goes in the low 8
     // bits; the low 4 bits are hard-wired to 1 on most CPUs, hence the
     // conventional 0xFF. SVR/TPR writes are now mode-aware.
+#if defined(DUETOS_HOST_TEST)
+    IdtSetGate(kSpuriousVector, reinterpret_cast<u64>(&HostTestIsrSpurious));
+#else
     IdtSetGate(kSpuriousVector, reinterpret_cast<u64>(&isr_spurious));
+#endif
     g_lapic_ready = true;        // LapicWrite/Read are now safe in either mode
     LapicWrite(kLapicRegTpr, 0); // accept all
     LapicWrite(kLapicRegSvr, kSvrSoftwareEnable | kSpuriousVector);
@@ -244,6 +280,13 @@ void LapicInit()
 
 void LapicResume()
 {
+    // Guard against resume calls before LapicInit completed or when xAPIC
+    // MMIO was never mapped.
+    if (!g_lapic_ready || (!g_x2apic && g_lapic_mmio == nullptr))
+    {
+        return;
+    }
+
     // After S3 the APIC base MSR is reset: the enable bit, x2APIC
     // bit, and the base address all need re-writing. The cached
     // g_x2apic / g_lapic_mmio from the first boot are still in RAM
@@ -270,6 +313,14 @@ void LapicResume()
     LapicWrite(kLapicRegSvr, kSvrSoftwareEnable | kSpuriousVector);
 }
 
+#if defined(DUETOS_HOST_TEST)
+void LapicResetForHostTest()
+{
+    g_lapic_mmio = nullptr;
+    g_x2apic = false;
+    g_lapic_ready = false;
+}
+#else
 void ApicModeSelfTest()
 {
     const bool cpuid_x2 = arch::CpuHas(arch::kCpuFeatX2Apic);
@@ -291,5 +342,6 @@ void ApicModeSelfTest()
     }
     SerialWrite(mode_x2 ? "[apic-mode-selftest] PASS (x2apic)\n" : "[apic-mode-selftest] PASS (xapic)\n");
 }
+#endif
 
 } // namespace duetos::arch

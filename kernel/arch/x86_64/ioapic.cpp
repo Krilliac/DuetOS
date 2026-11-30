@@ -1,6 +1,8 @@
 #include "arch/x86_64/ioapic.h"
 
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/cpu.h"
+#endif
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 
@@ -100,6 +102,14 @@ u64 ReadRedir(const IoApic& io, u32 entry)
     return (hi << 32) | lo;
 }
 
+void MaskAllPins(IoApic& io)
+{
+    for (u32 e = 0; e < io.redir_count; ++e)
+    {
+        WriteRedir(io, e, static_cast<u64>(kRedirLowMask));
+    }
+}
+
 } // namespace
 
 void IoApicInit()
@@ -136,10 +146,7 @@ void IoApicInit()
         // Mask every redirection entry so stray IRQs can't surprise us
         // while drivers are still wiring up their handlers. Vector bits
         // are left zero; the first Unmask call will supply a real one.
-        for (u32 e = 0; e < io.redir_count; ++e)
-        {
-            WriteRedir(io, e, static_cast<u64>(kRedirLowMask));
-        }
+        MaskAllPins(io);
 
         core::LogWith2Values(core::LogLevel::Info, "arch/ioapic", "mapped", "id", io.id, "mmio",
                              reinterpret_cast<u64>(io.mmio));
@@ -178,12 +185,24 @@ void IoApicResume()
     for (u64 i = 0; i < g_ioapic_count; ++i)
     {
         IoApic& io = g_ioapics[i];
-        for (u32 e = 0; e < io.redir_count; ++e)
+        if (io.mmio == nullptr)
         {
-            WriteRedir(io, e, static_cast<u64>(kRedirLowMask));
+            continue;
         }
+        MaskAllPins(io);
     }
 }
+
+#if defined(DUETOS_HOST_TEST)
+void IoApicResetForHostTest()
+{
+    for (u64 i = 0; i < acpi::kMaxIoapics; ++i)
+    {
+        g_ioapics[i] = {};
+    }
+    g_ioapic_count = 0;
+}
+#endif
 
 void IoApicRoute(u32 gsi, u8 vector, u8 lapic_id, u8 isa_irq)
 {
