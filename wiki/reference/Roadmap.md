@@ -1739,10 +1739,13 @@ done, it is merely written.
     - **`XInputGetKeystroke`** needs a `VK_PAD_*` keystroke queue,
       and `XInputEnable`'s "mute while unfocused" latch is not
       tracked at all.
-    - **DirectInput8 proper.** Joystick/gamepad enumeration and
-      force-feedback effects in `dinput8.dll` are still STUBs;
-      the slot table they would enumerate now exists, so this is
-      wiring rather than new driver work.
+    - **DirectInput8 force-feedback effects.** Joystick/gamepad
+      enumeration, capabilities, polling, `DIPROP_RANGE`, and
+      `GetDeviceState` in `dinput8.dll` are now wired to
+      `SYS_GAMEPAD_STATE` (230) (covered by
+      `tests/host/test_dinput8_gamepad.cpp`); only force-feedback
+      effects remain `// GAP:` until an HID interrupt-OUT writer
+      exists.
 
 ### Tier 3 — hardware needed to be a daily driver
 

@@ -1159,3 +1159,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
 )
+
+# DirectInput8 gamepad enumeration, capabilities, and DIJOYSTATE/2 ABI mapping.
+add_host_test(dinput8_gamepad)
