@@ -14764,3 +14764,25 @@ _2026-08-13_
   routes; at that point replace the single boot-configured interface policy
   with a bounded per-interface configuration list while preserving the source
   and validation contract.
+
+## 068 — `SYS_VK_CALL` (211) eliminates `vk_syscall1` and pins all 53 ops via `vulkan_vk_abi`
+
+- **Date:** 2026-11-30
+- **Decision:** Remove the 1-arg `vk_syscall1(op, a1)` trampoline from
+  `userland/libs/vulkan_1/vulkan_1.c` (making `vk_syscall2(op, 0, ...)` the
+  minimum arity, matching `userland/libs/dx_vk.h`), fix remaining stale `rsi`
+  register comments in `kernel/syscall/syscall_vk.cpp` and
+  `kernel/syscall/syscall.h`, and pin every `VkOp` (`0..52`) call site and
+  inline-asm trampoline register binding against `DoVkCall`'s actual
+  `frame->{rdx,r10,r8,r9}` reads via the hosted `vulkan_vk_abi` CTest
+  (`tools/test/vulkan-vk-abi.py`).
+- **Why:** `DoVkCall` never reads `frame->rsi`, so any 1-arg wrapper whose only
+  payload slot is `rsi` is a bug-by-construction; static verification of the
+  register contract across `vulkan_1.c`, `dx_vk.h`, `d3d11_smoke.c`,
+  `syscall.h`, and `syscall_vk.cpp` prevents future `VkOp` additions from
+  silently misplacing operands across the freestanding userland/kernel
+  boundary.
+- **Rules out:** Re-introducing `vk_syscall1` or passing non-zero payloads in
+  `rsi` for `SYS_VK_CALL`.
+- **Revisit when:** `SYS_VK_CALL` is replaced by a shared-memory ring buffer or
+  userland driver transport.

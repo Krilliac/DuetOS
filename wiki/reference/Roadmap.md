@@ -1250,29 +1250,14 @@ cache are still on the UP-only scheme; the socket pool is the worked
 example to copy. DHCP state is already per-interface and protected by
 its own IRQ-save lock.
 
-### Other Win32 thunk defects found 2026-07-26 (not yet fixed)
+### General syscall argument-contract checker
 
-- **`vulkan_1.c` — 20 call sites pass their real argument in the wrong
-  register.** All use the correct multiplexed `SYS_VK_CALL` (211), but
-  the payload lands in `rsi` where `DoVkCall`
-  (`kernel/syscall/syscall_vk.cpp`) reads `rdx`. Worst cases:
-  `vkAllocateMemory` and `vkCreateBuffer` always request size 0;
-  `vkCmdClearColorImage` always clears to 0; `vkCreateComputePipelines`
-  loses the shader handle. `userland/libs/dx_vk.h` already carries a
-  developer warning that these are "latently misaligned". Two stale
-  `rsi = …` comments on `kVkOpGetStatsCounter` /
-  `kVkOpClearFramebufferRgba` in `syscall.h` contradict the kernel
-  implementation and are what misled the call sites. **Left alone
-  deliberately: adjacent to the concurrent graphics work.**
-- **Fixed 2026-07-26: `iphlpapi::GetAdaptersInfo` lease query.**
-  `kSockOpGetLease` now passes `out` in `rsi` and capacity in `rdx`;
-  the trampoline's third argument uses a named asm operand rather than
-  the formerly wrong `%4`. The `iphlpapi_socket_abi` hosted CTest pins
-  the userland call, trampoline mapping, and kernel consumption.
-- These are the *right number, wrong register* shape, which
-  `check-syscall-numbers.py` explicitly does not cover — it validates
-  numbers, not argument slots. An argument-contract checker would need
-  to parse the per-syscall register documentation out of `syscall.h`.
+- **Residual:** `check-syscall-numbers.py` validates syscall numbers, not
+  register argument slots across arbitrary syscalls. `SYS_SOCK_OP`
+  (`iphlpapi_socket_abi`) and `SYS_VK_CALL` (`vulkan_vk_abi`) now have
+  dedicated hosted ABI contract tests pinning their trampolines and kernel
+  register reads; a general checker would parse per-syscall register docs out
+  of `kernel/syscall/syscall.h`.
 
 ### Chrome tactility (Pass A) - residual
 
