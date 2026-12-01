@@ -157,6 +157,13 @@ add_test(
 )
 
 add_test(
+    NAME vulkan_vk_abi
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/vulkan-vk-abi.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME runtime_dll_load_contract
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-runtime-dll-load-contract.py"
@@ -828,6 +835,52 @@ target_link_libraries(
 )
 set_property(
     TARGET test_net_protocol_state_smp
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+add_host_test(tcp_ecn_acceptability)
+target_compile_definitions(test_tcp_ecn_acceptability PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_tcp_ecn_acceptability
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_tcp_ecn_acceptability
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_tcp_ecn_acceptability duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tcp_ecn_acceptability
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
 endif()

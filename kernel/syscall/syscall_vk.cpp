@@ -524,7 +524,7 @@ u64 OpQueueSubmit(arch::TrapFrame* frame)
 
 u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
 {
-    // rsi = packed 0xAARRGGBB. Drive the same path that
+    // rdx = packed 0xAARRGGBB. Drive the same path that
     // `vkCmdClearColorImage` against a scanout-backed image
     // already does: FramebufferFillRect on the full extent +
     // FramebufferAddDamage to mark the present rect. This is

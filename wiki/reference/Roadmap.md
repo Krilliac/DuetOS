@@ -807,13 +807,6 @@ choice, not a one-liner:
   resource accounting across ABIs. Fix: extract the pool into a
   kernel-owned `kernel/ipc/pipe_pool.{h,cpp}` both subsystems call. A
   refactor, not a patch. Owner: `kernel/ipc/`, both pipe syscall TUs.
-- **TCP ECN reactions not gated on segment acceptability (Low).**
-  `EcnOnEce` (`cwnd/2`) and `peer_ce_pending` (ECE-echo obligation) fire
-  in `tcp_segment.cpp` *before* the in-window/ACK acceptability check, so
-  a single spoofed ECE/CE segment in the 4-tuple can repeatedly collapse
-  throughput. Move the ECN block below the §3.9 acceptability gate.
-  Throughput-DoS only (no memory safety); touches input-processing order
-  so it wants its own careful slice. Owner: `kernel/net/tcp_segment.cpp`.
 
 ### DirectX real device backends
 
@@ -1250,29 +1243,14 @@ cache are still on the UP-only scheme; the socket pool is the worked
 example to copy. DHCP state is already per-interface and protected by
 its own IRQ-save lock.
 
-### Other Win32 thunk defects found 2026-07-26 (not yet fixed)
+### General syscall argument-contract checker
 
-- **`vulkan_1.c` — 20 call sites pass their real argument in the wrong
-  register.** All use the correct multiplexed `SYS_VK_CALL` (211), but
-  the payload lands in `rsi` where `DoVkCall`
-  (`kernel/syscall/syscall_vk.cpp`) reads `rdx`. Worst cases:
-  `vkAllocateMemory` and `vkCreateBuffer` always request size 0;
-  `vkCmdClearColorImage` always clears to 0; `vkCreateComputePipelines`
-  loses the shader handle. `userland/libs/dx_vk.h` already carries a
-  developer warning that these are "latently misaligned". Two stale
-  `rsi = …` comments on `kVkOpGetStatsCounter` /
-  `kVkOpClearFramebufferRgba` in `syscall.h` contradict the kernel
-  implementation and are what misled the call sites. **Left alone
-  deliberately: adjacent to the concurrent graphics work.**
-- **Fixed 2026-07-26: `iphlpapi::GetAdaptersInfo` lease query.**
-  `kSockOpGetLease` now passes `out` in `rsi` and capacity in `rdx`;
-  the trampoline's third argument uses a named asm operand rather than
-  the formerly wrong `%4`. The `iphlpapi_socket_abi` hosted CTest pins
-  the userland call, trampoline mapping, and kernel consumption.
-- These are the *right number, wrong register* shape, which
-  `check-syscall-numbers.py` explicitly does not cover — it validates
-  numbers, not argument slots. An argument-contract checker would need
-  to parse the per-syscall register documentation out of `syscall.h`.
+- **Residual:** `check-syscall-numbers.py` validates syscall numbers, not
+  register argument slots across arbitrary syscalls. `SYS_SOCK_OP`
+  (`iphlpapi_socket_abi`) and `SYS_VK_CALL` (`vulkan_vk_abi`) now have
+  dedicated hosted ABI contract tests pinning their trampolines and kernel
+  register reads; a general checker would parse per-syscall register docs out
+  of `kernel/syscall/syscall.h`.
 
 ### Chrome tactility (Pass A) - residual
 
@@ -1552,8 +1530,6 @@ stubs + a `seeds/gen_*_seeds.py`); the codec/cert ones are pure
   harnesses + seeds + duetos_img_meta Rust shim were already
   in tree from prior slices — bullet was stale).
 -->
-- **Bluetooth HCI/HID** — `kernel/net/bluetooth/hci.h`,
-  `hid.h`. Untrusted radio peer.
 <!-- Disassembler bullet retired 2026-05-26: fuzz_disasm harness
      + host_shim/disasm_stubs.cpp + seeds/gen_disasm_seeds.py
      landed; fuzz_disasm runs ≈ 50k execs/s clean on the canonical
