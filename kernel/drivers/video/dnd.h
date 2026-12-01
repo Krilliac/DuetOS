@@ -76,12 +76,20 @@ const DndPayload& DndCurrentPayload();
 /// to repaint the ghost image at (cx, cy).
 void DndUpdateCursor(u32 cx, u32 cy);
 
-/// Resolve the drag at (cx, cy). Walks alive registered drop
-/// targets top-down; the first whose bounds contain (cx, cy)
-/// AND whose accepted_mask matches the payload kind has its
-/// callback invoked. Returns the cb's verdict, or false if no
-/// target matched. Always clears the in-flight state.
+/// Resolve the drag at (cx, cy). Consults `WindowTopmostAt(cx, cy)` so occluded
+/// windows underneath a foreground window never steal drops. If the topmost
+/// visible window is a registered drop target whose accepted_mask matches the
+/// payload kind, records the drop for deferred execution via
+/// `DndDrainResolved()` (so drop callbacks never execute FAT32/storage I/O
+/// while holding CompositorLock). Always clears the in-flight state and
+/// releases mouse capture. Returns true iff a matching drop was queued.
 bool DndResolveAt(u32 cx, u32 cy);
+
+/// Execute a drop callback recorded by `DndResolveAt`. MUST be called strictly
+/// outside `CompositorLock()` (mirrors `DialogDrainResolved()`) because drop
+/// callbacks perform FAT32/storage I/O and show notifications. Returns true iff
+/// a pending drop ran and the target callback accepted it.
+bool DndDrainResolved();
 
 /// Cancel an in-flight drag without consuming. Used by Esc
 /// during drag.

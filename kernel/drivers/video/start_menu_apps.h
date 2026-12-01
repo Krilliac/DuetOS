@@ -16,18 +16,19 @@
  *
  *   ; pick exactly ONE of:
  *   target=calculator        ; case-insensitive ThemeRole name
- *   kind=pe path=APPS/foo.exe  ; FAT32 path, walked from volume root
+ *   kind=pe path=APPS/foo.exe  ; FAT32 path under APPS/ (single-line or multi-line)
  *   kind=elf path=APPS/bar
  *
  * Recognised targets: calculator, notes, files, clock, settings,
  * gfxdemo, taskmanager, logview, imageview, about, help, browser,
- * calendar. Unknown targets are skipped (manifest ignored
- * entirely; serial-logged once).
+ * calendar, sysmon, hexview, charmap, terminal. Unknown targets are
+ * skipped (manifest ignored entirely; logged once).
  *
  * `kind=pe` / `kind=elf` invoke `SpawnPeFile` / `SpawnElfFile` on
- * the bytes read from the FAT32 path. Cap set + budget are
- * trusted (the user dropped the manifest into /APPS); a future
- * sandbox slice gates this on a per-manifest cap field.
+ * the bytes read from the validated `APPS/` FAT32 path using
+ * `CapSetUserLaunch()` and `RamfsSandboxRoot()` (see `menu_dispatch.cpp`).
+ * Paths containing traversal (`..`), backslashes, control characters,
+ * leading slashes, or targets outside `APPS/` are rejected.
  *
  * Action-id range: kStartMenuAppsActionBase + slot. Resolution
  * goes through StartMenuAppsResolveLaunch(action, *out_kind, ...).

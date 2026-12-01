@@ -1,9 +1,11 @@
 #include "drivers/video/dnd.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::video
 {
@@ -34,6 +36,27 @@ struct DndState
 
 constinit DndState g_state = {};
 
+struct PendingDrop
+{
+    bool pending;
+    WindowHandle target;
+    DndDropFn cb;
+    DndPayload payload;
+    u32 cx;
+    u32 cy;
+};
+
+constinit sync::SpinLock g_pending_lock{};
+constinit PendingDrop g_pending_drop = {};
+
+u32 Rec601Luma(u32 rgb)
+{
+    const u32 r = (rgb >> 16) & 0xFFu;
+    const u32 g = (rgb >> 8) & 0xFFu;
+    const u32 b = rgb & 0xFFu;
+    return (299u * r + 587u * g + 114u * b) / 1000u;
+}
+
 void StorePayload(DndPayload& dst, const DndPayload& src)
 {
     dst.kind = src.kind;
@@ -50,16 +73,27 @@ void StorePayload(DndPayload& dst, const DndPayload& src)
 
 void DndRegisterDropTarget(WindowHandle h, DndDropFn cb, u32 accepted_mask)
 {
-    // Replace if already registered for the same hwnd.
+    if (h == kWindowInvalid)
+        return;
+    // Replace or unregister if already registered for the same hwnd.
     for (u32 i = 0; i < kMaxTargets; ++i)
     {
         if (g_targets[i].in_use && g_targets[i].hwnd == h)
         {
-            g_targets[i].cb = cb;
-            g_targets[i].accepted_mask = accepted_mask;
+            if (cb == nullptr)
+            {
+                g_targets[i] = TargetSlot{};
+            }
+            else
+            {
+                g_targets[i].cb = cb;
+                g_targets[i].accepted_mask = accepted_mask;
+            }
             return;
         }
     }
+    if (cb == nullptr)
+        return;
     for (u32 i = 0; i < kMaxTargets; ++i)
     {
         if (!g_targets[i].in_use)
@@ -76,7 +110,8 @@ void DndRegisterDropTarget(WindowHandle h, DndDropFn cb, u32 accepted_mask)
 
 bool DndBegin(WindowHandle source_hwnd, const DndPayload& payload, u32 grab_x, u32 grab_y)
 {
-    if (g_state.active)
+    const u32 kind_idx = static_cast<u32>(payload.kind);
+    if (g_state.active || payload.kind == DndKind::None || kind_idx >= 32u)
         return false;
     g_state.active = true;
     g_state.source = source_hwnd;
@@ -114,35 +149,64 @@ bool DndResolveAt(u32 cx, u32 cy)
 {
     if (!g_state.active)
         return false;
-    bool consumed = false;
-    // Walk drop targets — first match wins. Could honour
-    // z-order with a scan against WindowTopmostAt; v1's
-    // first-match is good enough since drop-target windows
-    // typically don't overlap.
-    for (u32 i = 0; i < kMaxTargets; ++i)
+
+    bool queued = false;
+    // Consult WindowTopmostAt so occluded windows underneath a foreground
+    // window (e.g. Files underneath ImageView or Browser) can never steal drops.
+    const WindowHandle top = WindowTopmostAt(cx, cy);
+    const u32 kind_idx = static_cast<u32>(g_state.payload.kind);
+    if (top != kWindowInvalid && WindowIsAlive(top) && WindowIsVisible(top) && kind_idx < 32u)
     {
-        const TargetSlot& s = g_targets[i];
-        if (!s.in_use || s.cb == nullptr)
-            continue;
-        if (!WindowIsAlive(s.hwnd) || !WindowIsVisible(s.hwnd))
-            continue;
-        const u32 mask_bit = 1u << static_cast<u32>(g_state.payload.kind);
-        if ((s.accepted_mask & mask_bit) == 0)
-            continue;
-        u32 wx = 0, wy = 0, ww = 0, wh = 0;
-        if (!WindowGetBounds(s.hwnd, &wx, &wy, &ww, &wh))
-            continue;
-        if (cx < wx || cx >= wx + ww || cy < wy || cy >= wy + wh)
-            continue;
-        consumed = s.cb(g_state.payload, cx, cy);
-        duetos::arch::SerialWrite("[dnd] drop target=");
-        duetos::arch::SerialWriteHex(s.hwnd);
-        duetos::arch::SerialWrite(consumed ? " accepted\n" : " rejected\n");
-        break;
+        const u32 mask_bit = 1u << kind_idx;
+        for (u32 i = 0; i < kMaxTargets; ++i)
+        {
+            const TargetSlot& s = g_targets[i];
+            if (!s.in_use || s.cb == nullptr || s.hwnd != top)
+                continue;
+            if ((s.accepted_mask & mask_bit) == 0)
+                break;
+            u32 wx = 0, wy = 0, ww = 0, wh = 0;
+            if (!WindowGetBounds(s.hwnd, &wx, &wy, &ww, &wh))
+                break;
+            if (cx < wx || cx >= wx + ww || cy < wy || cy >= wy + wh)
+                break;
+            {
+                sync::SpinLockGuard guard(g_pending_lock);
+                g_pending_drop.pending = true;
+                g_pending_drop.target = s.hwnd;
+                g_pending_drop.cb = s.cb;
+                StorePayload(g_pending_drop.payload, g_state.payload);
+                g_pending_drop.cx = cx;
+                g_pending_drop.cy = cy;
+            }
+            queued = true;
+            break;
+        }
     }
+
     g_state.active = false;
     g_state.payload.kind = DndKind::None;
     WindowReleaseCapture();
+    return queued;
+}
+
+bool DndDrainResolved()
+{
+    PendingDrop drop{};
+    {
+        sync::SpinLockGuard guard(g_pending_lock);
+        if (!g_pending_drop.pending || g_pending_drop.cb == nullptr)
+        {
+            g_pending_drop.pending = false;
+            return false;
+        }
+        drop = g_pending_drop;
+        g_pending_drop = PendingDrop{};
+    }
+    const bool consumed = drop.cb(drop.payload, drop.cx, drop.cy);
+    duetos::arch::SerialWrite("[dnd] drop target=");
+    duetos::arch::SerialWriteHex(drop.target);
+    duetos::arch::SerialWrite(consumed ? " accepted\n" : " rejected\n");
     return consumed;
 }
 
@@ -160,32 +224,46 @@ void DndCompose()
 {
     if (!g_state.active)
         return;
-    // Ghost image: a small panel anchored just below+right of
-    // the cursor showing the payload text. Themed for legibility
-    // against any wallpaper.
-    const auto& th = ThemeCurrent();
-    const u32 panel_bg = th.taskbar_accent;
-    const u32 ink = 0x00101020;
-    const u32 border = th.window_border;
-    constexpr u32 kPad = 4;
-    constexpr u32 kGlyphW = 8;
-    constexpr u32 kGlyphH = 8;
-    u32 len = 0;
-    while (len < kDndPayloadMax && g_state.payload.text[len] != '\0')
-        ++len;
-    const u32 text_w = len * kGlyphW;
-    const u32 panel_w = text_w + 2 * kPad;
-    const u32 panel_h = kGlyphH + 2 * kPad;
     const auto fb = FramebufferGet();
-    u32 px = g_state.cur_x + 16;
-    u32 py = g_state.cur_y + 16;
-    if (px + panel_w > fb.width)
-        px = (fb.width > panel_w) ? fb.width - panel_w : 0;
-    if (py + panel_h > fb.height)
-        py = (fb.height > panel_h) ? fb.height - panel_h : 0;
+    if (fb.width == 0 || fb.height == 0)
+        return;
+
+    const auto& th = ThemeCurrent();
+    const bool aurora = th.surface_radius != 0 && ThemeTactilityEffective();
+    constexpr u32 kPadX = 8;
+    constexpr u32 kPadY = 4;
+    const char* label = (g_state.payload.text[0] != '\0') ? g_state.payload.text : "item";
+    const u32 text_w = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
+    const u32 text_h = ChromeTextRoleHeight(ChromeTextRole::Caption);
+    const u32 panel_w = text_w + 2u * kPadX;
+    const u32 panel_h = text_h + 2u * kPadY;
+
+    u32 px = (g_state.cur_x <= ~u32{0} - 14u) ? (g_state.cur_x + 14u) : fb.width;
+    u32 py = (g_state.cur_y <= ~u32{0} - 16u) ? (g_state.cur_y + 16u) : fb.height;
+    if (px > fb.width || panel_w > fb.width || px > fb.width - panel_w)
+        px = (fb.width > panel_w) ? (fb.width - panel_w) : 0;
+    if (py > fb.height || panel_h > fb.height || py > fb.height - panel_h)
+        py = (g_state.cur_y > panel_h + 10u) ? (g_state.cur_y - panel_h - 10u) : 0;
+
+    if (aurora)
+    {
+        const bool light = Rec601Luma(th.desktop_bg) > 128u;
+        const u32 tint = light ? 0xD4F2F5F9u : 0xD4131B25u;
+        const u32 fg = light ? 0x00111A24u : 0x00EEF3F9u;
+        constexpr u32 kRadius = 6u;
+        FramebufferApplyBackdropBlur(px, py, panel_w, panel_h, 4u, 2u, tint, kRadius);
+        FramebufferDrawRoundRect(px, py, panel_w, panel_h, kRadius, th.taskbar_accent);
+        ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, py + kPadY, label, fg, tint & 0x00FFFFFFu,
+                       ChromeTextWeight::Bold);
+        return;
+    }
+
+    const u32 panel_bg = th.taskbar_accent;
+    const u32 ink = (Rec601Luma(panel_bg) > 128u) ? 0x00101418u : 0x00F4F8FCu;
+    const u32 border = th.window_border;
     FramebufferFillRect(px, py, panel_w, panel_h, panel_bg);
     FramebufferDrawRect(px, py, panel_w, panel_h, border, 1);
-    FramebufferDrawString(px + kPad, py + kPad, g_state.payload.text, ink, panel_bg);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, py + kPadY, label, ink, panel_bg, ChromeTextWeight::Bold);
 }
 
 } // namespace duetos::drivers::video

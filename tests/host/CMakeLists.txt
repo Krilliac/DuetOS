@@ -1885,3 +1885,24 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
 )
 target_link_libraries(test_storage_acpi_usb_hardening PRIVATE Threads::Threads)
+
+# Phase 3 desktop/app/GUI hardening: dbg_core SafeReadKernel + WatchRefresh
+# unlocked reads + INT64_MIN, desktop_icons admin RBAC + Aurora Light contrast,
+# DnD Z-order/deferred drain, start_menu_apps manifest/sanitization,
+# gui_message_queue per-process quota, and gui_send_service saturated expiry.
+add_host_test(dbg_dnd_guiqueue_hardening)
+target_compile_definitions(test_dbg_dnd_guiqueue_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dbg_dnd_guiqueue_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg_core.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg_render.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/desktop_icons.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/dnd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_queue.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_transaction.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
+)
+target_link_libraries(test_dbg_dnd_guiqueue_hardening PRIVATE Threads::Threads)

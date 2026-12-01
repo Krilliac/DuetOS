@@ -63,6 +63,20 @@ u32 FindQueueLocked(u64 pid, u64 tid)
 u32 AllocateQueueLocked(u64 pid, u64 tid)
 {
     sync::SpinLockAssertHeld(g_queue_registry_lock);
+    // Cap live queues per process so one or two multi-threaded processes cannot
+    // exhaust all kGuiTaskQueueCapacity global slots and starve the desktop.
+    u32 owned_count = 0;
+    for (u32 i = 0; i < kGuiTaskQueueCapacity; ++i)
+    {
+        if (g_task_queues[i].active && g_task_queues[i].owner_pid == pid)
+        {
+            ++owned_count;
+        }
+    }
+    if (owned_count >= kGuiTaskQueuePerProcessCap)
+    {
+        return kGuiTaskQueueCapacity;
+    }
     for (u32 i = 0; i < kGuiTaskQueueCapacity; ++i)
     {
         TaskMessageQueue& queue = g_task_queues[i];

@@ -6,6 +6,7 @@
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/widget.h"
 #include "log/klog.h"
+#include "security/auth.h"
 #include "util/types.h"
 
 namespace duetos::apps::dbg::internal
@@ -88,6 +89,12 @@ void PickCurrentProcess()
     if (g_state.proc_scroll_rows == 0)
     {
         g_state.current_pid = core::kKernelPid;
+        if (g_state.mem_cursor_va == 0)
+        {
+            core::KernelOverview kov{};
+            core::GetKernelOverview(&kov);
+            g_state.mem_cursor_va = kov.text_start;
+        }
         KLOG_INFO("dbg", "selected target=<kernel>");
         return;
     }
@@ -109,16 +116,19 @@ bool DbgFeedChar(char c)
     if (!g_state.inited || g_state.window == duetos::drivers::video::kWindowInvalid)
         return false;
 
+    if (c == 27 /* ESC */)
+    {
+        // Release focus by cycling the active window forward (always permitted).
+        duetos::drivers::video::WindowCycleActive();
+        return true;
+    }
+    if (!duetos::core::AuthIsAdmin())
+        return false;
+
     // Cross-tab keys.
     if (c == '\t')
     {
         TabAdvance(+1);
-        return true;
-    }
-    if (c == 27 /* ESC */)
-    {
-        // Release focus by cycling the active window forward.
-        duetos::drivers::video::WindowCycleActive();
         return true;
     }
     if (c >= '1' && c <= '9')
@@ -217,7 +227,9 @@ bool DbgOnWidgetEvent(u32 id)
 {
     if (id < kIdBase || id >= kIdBase + kIdCount)
         return false;
-    // Tab-bar widgets occupy ids kIdBase..kIdBase+6.
+    if (!duetos::core::AuthIsAdmin())
+        return false;
+    // Tab-bar widgets occupy ids kIdBase..kIdBase+(Tab::Count-1).
     const u32 rel = id - kIdBase;
     if (rel < static_cast<u32>(Tab::Count))
     {
@@ -225,6 +237,68 @@ bool DbgOnWidgetEvent(u32 id)
         return true;
     }
     return true; // claimed but no-op for now
+}
+
+bool DbgMouseInput(u32 sx, u32 sy, bool pressed)
+{
+    if (!pressed || !g_state.inited || g_state.window == duetos::drivers::video::kWindowInvalid)
+        return false;
+    if (!duetos::core::AuthIsAdmin())
+        return false;
+
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.window, &cx, &cy, &cw, &ch))
+        return false;
+    if (sx < cx || sx >= cx + cw || sy < cy || sy >= cy + ch)
+        return false;
+
+    const u32 tab_top = cy + internal::kDbgChromeHeaderH;
+    const u32 tab_bot = tab_top + internal::kDbgTabBarH;
+    constexpr u32 kTabCount = static_cast<u32>(Tab::Count);
+    if (sy >= tab_top && sy < tab_bot && cw >= kTabCount)
+    {
+        const u32 tab_w = cw / kTabCount;
+        if (tab_w > 0)
+        {
+            const u32 idx = (sx - cx) / tab_w;
+            if (idx < kTabCount)
+            {
+                g_state.current_tab = static_cast<Tab>(idx);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const u32 content_top = tab_bot + 2u;
+    if (sy < content_top + internal::kDbgRowPx)
+        return false;
+    const u32 clicked_row = (sy - (content_top + internal::kDbgRowPx)) / internal::kDbgRowPx;
+
+    if (g_state.current_tab == Tab::Processes)
+    {
+        core::ProcInfo rows[64];
+        const usize n = core::EnumerateProcesses(rows, 64);
+        if (clicked_row <= static_cast<u32>(n))
+        {
+            g_state.proc_scroll_rows = clicked_row;
+            PickCurrentProcess();
+            return true;
+        }
+        return false;
+    }
+    if (g_state.current_tab == Tab::Breakpoints)
+    {
+        debug::BpInfo infos[16];
+        const usize n = core::ListBp(infos, 16);
+        if (clicked_row < n)
+        {
+            g_state.active_bp = infos[clicked_row].id;
+            return true;
+        }
+        return false;
+    }
+    return false;
 }
 
 void DbgTick()
