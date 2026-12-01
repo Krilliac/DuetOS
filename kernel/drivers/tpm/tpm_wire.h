@@ -397,7 +397,7 @@ class Reader
     /// Advance past `count` bytes without copying them.
     constexpr bool Skip(u32 count)
     {
-        if (m_pos > m_len || count > (m_len - m_pos))
+        if (m_overflow || m_pos > m_len || count > (m_len - m_pos))
         {
             m_overflow = true;
             return false;
@@ -771,13 +771,15 @@ inline constexpr bool ParsePcrReadSingle(const u8* data, u32 length, u8* out_dig
 
     const u32 update_counter = r.U32();
 
-    // Skip the echoed TPML_PCR_SELECTION.
+    // Skip the echoed TPML_PCR_SELECTION (bounded to avoid DoS on corrupt wire).
     const u32 selection_count = r.U32();
+    if (r.Overflowed() || selection_count > 16u)
+        return false;
     for (u32 i = 0; i < selection_count; ++i)
     {
         r.U16(); // hash
         const u8 select_size = r.U8();
-        if (!r.Skip(select_size))
+        if (r.Overflowed() || !r.Skip(select_size))
             return false;
     }
 

@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "crypto/bigint_rsa4096_vector.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 
 namespace duetos::crypto
@@ -475,6 +476,9 @@ DUETOS_NO_SANITIZE_WRAP void BigIntModExp(BigInt* out, const BigInt& base, const
     // the product still fits a `BigInt`, but routing through the wide
     // path is correct there too and keeps one code path.
     BigIntWide product{};
+    ScopeWipe wipe_result{&result, sizeof(result)};
+    ScopeWipe wipe_running{&running, sizeof(running)};
+    ScopeWipe wipe_product{&product, sizeof(product)};
     for (u32 i = ebits; i-- > 0;)
     {
         // result = result^2 mod m

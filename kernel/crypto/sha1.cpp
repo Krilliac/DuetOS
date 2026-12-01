@@ -1,6 +1,7 @@
 #include "crypto/sha1.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 
 namespace duetos::crypto
@@ -17,6 +18,7 @@ DUETOS_NO_SANITIZE_WRAP u32 RotL(u32 v, u32 n)
 DUETOS_NO_SANITIZE_WRAP void Sha1ProcessBlock(Sha1Ctx& ctx, const u8* block)
 {
     u32 w[80];
+    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         w[i] = (static_cast<u32>(block[i * 4]) << 24) | (static_cast<u32>(block[i * 4 + 1]) << 16) |
@@ -119,6 +121,8 @@ void Sha1Update(Sha1Ctx& ctx, const u8* data, u32 length)
 
 void Sha1Final(Sha1Ctx& ctx, u8 out[kSha1DigestBytes])
 {
+    if (out == nullptr || ctx.buffered_bytes >= kSha1BlockBytes)
+        return;
     // Append 0x80, zeros, then 64-bit big-endian length.
     ctx.block[ctx.buffered_bytes++] = 0x80;
     if (ctx.buffered_bytes > kSha1BlockBytes - 8)
@@ -143,6 +147,7 @@ void Sha1Final(Sha1Ctx& ctx, u8 out[kSha1DigestBytes])
         out[i * 4 + 2] = static_cast<u8>((ctx.state[i] >> 8) & 0xFFu);
         out[i * 4 + 3] = static_cast<u8>(ctx.state[i] & 0xFFu);
     }
+    VolatileZero(&ctx, sizeof(ctx));
 }
 
 void Sha1Hash(const u8* data, u32 length, u8 out[kSha1DigestBytes])

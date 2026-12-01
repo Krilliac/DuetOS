@@ -1,6 +1,7 @@
 #include "crypto/sha256.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 
 namespace duetos::crypto
@@ -27,6 +28,7 @@ DUETOS_NO_SANITIZE_WRAP u32 RotR(u32 v, u32 n)
 DUETOS_NO_SANITIZE_WRAP void Sha256ProcessBlock(Sha256Ctx& ctx, const u8* block)
 {
     u32 w[64];
+    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         w[i] = (static_cast<u32>(block[i * 4]) << 24) | (static_cast<u32>(block[i * 4 + 1]) << 16) |
@@ -125,6 +127,8 @@ void Sha256Update(Sha256Ctx& ctx, const u8* data, u32 length)
 
 void Sha256Final(Sha256Ctx& ctx, u8 out[kSha256DigestBytes])
 {
+    if (out == nullptr || ctx.buffered_bytes >= kSha256BlockBytes)
+        return;
     ctx.block[ctx.buffered_bytes++] = 0x80;
     if (ctx.buffered_bytes > kSha256BlockBytes - 8)
     {
@@ -146,6 +150,7 @@ void Sha256Final(Sha256Ctx& ctx, u8 out[kSha256DigestBytes])
         out[i * 4 + 2] = static_cast<u8>((ctx.state[i] >> 8) & 0xFFu);
         out[i * 4 + 3] = static_cast<u8>(ctx.state[i] & 0xFFu);
     }
+    VolatileZero(&ctx, sizeof(ctx));
 }
 
 void Sha256Hash(const u8* data, u32 length, u8 out[kSha256DigestBytes])

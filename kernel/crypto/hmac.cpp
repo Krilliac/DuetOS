@@ -1,6 +1,7 @@
 #include "crypto/hmac.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 
 namespace duetos::crypto
 {
@@ -17,9 +18,14 @@ constexpr u8 kHmacOPad = 0x5C;
 // which underlying hash to use.
 void HmacInner(const u8* key, u32 key_len, const u8* data, u32 data_len, u8* out, u32 digest_bytes)
 {
+    if (out == nullptr || (key == nullptr && key_len > 0) || (data == nullptr && data_len > 0))
+        return;
     u8 ipad_key[kHmacBlockBytes];
     u8 opad_key[kHmacBlockBytes];
     u8 hashed_key[kSha256DigestBytes]; // big enough for either
+    ScopeWipe wipe_ipad{ipad_key, sizeof(ipad_key)};
+    ScopeWipe wipe_opad{opad_key, sizeof(opad_key)};
+    ScopeWipe wipe_hkey{hashed_key, sizeof(hashed_key)};
 
     const u8* effective_key = key;
     u32 effective_key_len = key_len;
@@ -43,10 +49,12 @@ void HmacInner(const u8* key, u32 key_len, const u8* data, u32 data_len, u8* out
     if (digest_bytes == kSha1DigestBytes)
     {
         Sha1Ctx ctx;
+        u8 inner[kSha1DigestBytes];
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        ScopeWipe wipe_inner{inner, sizeof(inner)};
         Sha1Init(ctx);
         Sha1Update(ctx, ipad_key, kHmacBlockBytes);
         Sha1Update(ctx, data, data_len);
-        u8 inner[kSha1DigestBytes];
         Sha1Final(ctx, inner);
 
         Sha1Init(ctx);
@@ -57,10 +65,12 @@ void HmacInner(const u8* key, u32 key_len, const u8* data, u32 data_len, u8* out
     else
     {
         Sha256Ctx ctx;
+        u8 inner[kSha256DigestBytes];
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        ScopeWipe wipe_inner{inner, sizeof(inner)};
         Sha256Init(ctx);
         Sha256Update(ctx, ipad_key, kHmacBlockBytes);
         Sha256Update(ctx, data, data_len);
-        u8 inner[kSha256DigestBytes];
         Sha256Final(ctx, inner);
 
         Sha256Init(ctx);

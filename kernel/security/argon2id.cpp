@@ -15,6 +15,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/blake2b.h"
@@ -101,11 +102,13 @@ inline void BlockToBytes(const Block& b, u8* out)
 void VarHash(const u8* in, u32 in_len, u8* out, u32 out_len)
 {
     u8 lenle[4];
+    crypto::ScopeWipe wipe_len{lenle, sizeof(lenle)};
     StoreLE32(lenle, out_len);
 
     if (out_len <= kArgon2idMaxTagBytes)
     {
         Blake2bState s;
+        crypto::ScopeWipe wipe_s{&s, sizeof(s)};
         Blake2bInit(s, out_len);
         Blake2bUpdate(s, lenle, 4);
         Blake2bUpdate(s, in, in_len);
@@ -121,6 +124,8 @@ void VarHash(const u8* in, u32 in_len, u8* out, u32 out_len)
     // advance V past that final-prefix V before computing the partial.
     Blake2bState s;
     u8 v[kArgon2idMaxTagBytes];
+    crypto::ScopeWipe wipe_s{&s, sizeof(s)};
+    crypto::ScopeWipe wipe_v{v, sizeof(v)};
     Blake2bInit(s, kArgon2idMaxTagBytes);
     Blake2bUpdate(s, lenle, 4);
     Blake2bUpdate(s, in, in_len);
@@ -145,6 +150,7 @@ void VarHash(const u8* in, u32 in_len, u8* out, u32 out_len)
     // Final partial — (out_len - written) bytes, in [1, 64].
     const u32 tail = out_len - written;
     u8 last[kArgon2idMaxTagBytes];
+    crypto::ScopeWipe wipe_last{last, sizeof(last)};
     Blake2bHash(v, kArgon2idMaxTagBytes, last, tail);
     for (u32 i = 0; i < tail; ++i)
         out[written + i] = last[i];
@@ -211,10 +217,14 @@ DUETOS_NO_SANITIZE_WRAP inline void Round(u64 v[16])
 DUETOS_NO_SANITIZE_WRAP void Compress(Block& dst, const Block& x, const Block& y)
 {
     Block r;
+    Block q;
+    u64 v[16];
+    crypto::ScopeWipe wipe_r{&r, sizeof(r)};
+    crypto::ScopeWipe wipe_q{&q, sizeof(q)};
+    crypto::ScopeWipe wipe_v{v, sizeof(v)};
     for (u32 i = 0; i < kQWordsPerBlock; ++i)
         r.v[i] = x.v[i] ^ y.v[i];
 
-    Block q;
     BlockCopy(q, r);
 
     // Rows of 16 u64s each — 8 of them.
@@ -225,10 +235,9 @@ DUETOS_NO_SANITIZE_WRAP void Compress(Block& dst, const Block& x, const Block& y
     }
 
     // Columns: gather 16 u64s as (col, col+8) pairs across rows.
-    // Treat layout as 8 rows × 8 columns of pairs.
+    // Treat layout as 8 rows x 8 columns of pairs.
     for (u32 col = 0; col < 8; ++col)
     {
-        u64 v[16];
         for (u32 row = 0; row < 8; ++row)
         {
             v[row * 2 + 0] = q.v[row * 16 + col * 2 + 0];
@@ -250,6 +259,7 @@ DUETOS_NO_SANITIZE_WRAP void Compress(Block& dst, const Block& x, const Block& y
 DUETOS_NO_SANITIZE_WRAP void CompressXor(Block& dst, const Block& x, const Block& y)
 {
     Block tmp;
+    crypto::ScopeWipe wipe_tmp{&tmp, sizeof(tmp)};
     Compress(tmp, x, y);
     BlockXor(dst, tmp);
 }
@@ -270,9 +280,11 @@ void ComputeH0(const u8* password, u32 password_len, const u8* salt, u32 salt_le
                const u8* ad, u32 ad_len, const Argon2idParamsRuntime& params, u8 h0[kArgon2idMaxTagBytes])
 {
     Blake2bState s;
+    u8 le[4];
+    crypto::ScopeWipe wipe_s{&s, sizeof(s)};
+    crypto::ScopeWipe wipe_le{le, sizeof(le)};
     Blake2bInit(s, kArgon2idMaxTagBytes);
 
-    u8 le[4];
     StoreLE32(le, params.parallelism);
     Blake2bUpdate(s, le, 4);
     StoreLE32(le, params.tag_len);
@@ -343,6 +355,7 @@ void NextAddresses(IdxState& s)
     static const Block kZeroBlock = {};
     s.input.v[6] += 1;
     Block tmp;
+    crypto::ScopeWipe wipe_tmp{&tmp, sizeof(tmp)};
     Compress(tmp, kZeroBlock, s.input);
     Compress(s.addresses, kZeroBlock, tmp);
 }
@@ -480,14 +493,17 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
 
     // -------------- H_0 and initial two blocks per lane --------------
     u8 h0[kArgon2idMaxTagBytes];
+    u8 seed[kArgon2idMaxTagBytes + 8];
+    u8 block_bytes[kArgon2idBlockBytes];
+    crypto::ScopeWipe wipe_h0{h0, sizeof(h0)};
+    crypto::ScopeWipe wipe_seed{seed, sizeof(seed)};
+    crypto::ScopeWipe wipe_bb{block_bytes, sizeof(block_bytes)};
     ComputeH0(password, password_len, salt, salt_len, secret, secret_len, ad, ad_len, params, h0);
 
     // B[i][0] = H'(H_0 || LE32(0) || LE32(i), 1024)
     // B[i][1] = H'(H_0 || LE32(1) || LE32(i), 1024)
-    u8 seed[kArgon2idMaxTagBytes + 8];
     for (u32 i = 0; i < kArgon2idMaxTagBytes; ++i)
         seed[i] = h0[i];
-    u8 block_bytes[kArgon2idBlockBytes];
     for (u32 lane = 0; lane < parallelism; ++lane)
     {
         // ord = 0
@@ -514,6 +530,7 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
             for (u32 lane = 0; lane < parallelism; ++lane)
             {
                 IdxState idx;
+                crypto::ScopeWipe wipe_idx{&idx, sizeof(idx)};
                 InitIdxState(idx, data_independent, pass, lane, slice, m_prime, params.time_cost);
 
                 const u32 starting_index = (pass == 0 && slice == 0) ? 2u : 0u;
@@ -578,6 +595,7 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
     // -------------- Final tag --------------
     // C = XOR of last blocks of every lane.
     Block c;
+    crypto::ScopeWipe wipe_c{&c, sizeof(c)};
     BlockCopy(c, memory[0 * lane_length + (lane_length - 1u)]);
     for (u32 lane = 1; lane < parallelism; ++lane)
     {

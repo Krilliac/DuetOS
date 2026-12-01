@@ -4,19 +4,22 @@
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
-#include "time/tick.h"
-#include "log/klog.h"
 #include "core/panic.h"
+#include "crypto/sha256.h"
+#include "crypto/wipe.h"
+#include "log/klog.h"
+#include "sync/spinlock.h"
+#include "time/tick.h"
 #include "util/compiler.h"
 #include "util/result.h"
 
 // Image-base symbols from the linker script — used as a last-ditch
-// non-constant input to the splitmix seed when every clock reads
-// zero. UEFI / KASLR loaders place the kernel at a runtime-chosen
-// address, so the address of `_kernel_start_phys` differs boot-to-
-// boot even on a deterministic VM where TSC / HPET / tick are all
-// synchronised at zero. Without this the fallback seed is a single
-// compiled-in constant, which is observable in the binary.
+// non-constant input to the DRBG seed when every clock reads zero.
+// UEFI / KASLR loaders place the kernel at a runtime-chosen address,
+// so the address of `_kernel_start_phys` differs boot-to-boot even
+// on a deterministic VM where TSC / HPET / tick are all synchronised
+// at zero. Without this the fallback seed is a single compiled-in
+// constant, which is observable in the binary.
 extern "C" char _kernel_start_phys[];
 extern "C" char _kernel_end_phys[];
 
@@ -26,20 +29,23 @@ namespace duetos::core
 namespace
 {
 
-EntropyTier g_tier = EntropyTier::Splitmix;
-u64 g_splitmix_state = 0;
-RandomStats g_stats = {};
-
-// Classic splitmix64. Cheap + decent distribution for a
-// fallback PRNG — matches what Go, Java, and D use internally.
-// NOT cryptographic.
-DUETOS_NO_SANITIZE_WRAP u64 Splitmix64(u64& state)
+struct DrbgState
 {
-    state += 0x9E3779B97F4A7C15ULL;
-    u64 z = state;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
+    u8 key[crypto::kSha256DigestBytes];
+    u64 counter;
+    bool seeded;
+    bool external_mixed;
+};
+
+constinit sync::SpinLock g_rng_lock{};
+constinit EntropyTier g_tier = EntropyTier::Splitmix;
+constinit DrbgState g_drbg = {};
+constinit RandomStats g_stats = {};
+
+void StoreLe64(u8 out[8], u64 v)
+{
+    for (u32 i = 0; i < 8; ++i)
+        out[i] = static_cast<u8>((v >> (i * 8)) & 0xFFu);
 }
 
 u64 ReadTsc()
@@ -47,10 +53,112 @@ u64 ReadTsc()
     return ::duetos::arch::TscRead();
 }
 
+void DrbgMixBytesLocked(const u8* data, u64 len)
+{
+    u8 counter_le[8];
+    u8 len_le[8];
+    u8 new_key[crypto::kSha256DigestBytes];
+    crypto::ScopeWipe wipe_ctr{counter_le, sizeof(counter_le)};
+    crypto::ScopeWipe wipe_len{len_le, sizeof(len_le)};
+    crypto::ScopeWipe wipe_key{new_key, sizeof(new_key)};
+
+    StoreLe64(counter_le, g_drbg.counter);
+    StoreLe64(len_le, len);
+
+    const u8 domain = 0x4D; // 'M' = mix/reseed
+    crypto::Sha256Ctx ctx;
+    crypto::Sha256Init(ctx);
+    crypto::Sha256Update(ctx, g_drbg.key, sizeof(g_drbg.key));
+    crypto::Sha256Update(ctx, counter_le, sizeof(counter_le));
+    crypto::Sha256Update(ctx, &domain, 1);
+    crypto::Sha256Update(ctx, len_le, sizeof(len_le));
+    if (data != nullptr && len > 0)
+    {
+        // Feed in u32 chunks so callers passing > 4 GiB won't truncate.
+        u64 off = 0;
+        while (off < len)
+        {
+            const u64 rem = len - off;
+            const u32 take = (rem > 0x10000000ULL) ? 0x10000000u : static_cast<u32>(rem);
+            crypto::Sha256Update(ctx, data + off, take);
+            off += take;
+        }
+    }
+    crypto::Sha256Final(ctx, new_key);
+    for (u32 i = 0; i < crypto::kSha256DigestBytes; ++i)
+        g_drbg.key[i] = new_key[i];
+    ++g_drbg.counter;
+    g_drbg.seeded = true;
+}
+
+void DrbgEnsureSeededLocked()
+{
+    if (g_drbg.seeded)
+        return;
+    volatile u8 stack_anchor = 0;
+    u64 raw[6] = {
+        ReadTsc(),
+        arch::HpetReadCounter(),
+        ::duetos::time::TickCount(),
+        reinterpret_cast<u64>(_kernel_start_phys),
+        reinterpret_cast<u64>(_kernel_end_phys),
+        reinterpret_cast<u64>(&stack_anchor),
+    };
+    u8 seed[48];
+    crypto::ScopeWipe wipe_raw{raw, sizeof(raw)};
+    crypto::ScopeWipe wipe_seed{seed, sizeof(seed)};
+    for (u32 i = 0; i < 6; ++i)
+        StoreLe64(seed + i * 8, raw[i]);
+    DrbgMixBytesLocked(seed, sizeof(seed));
+}
+
+// Forward-secure SHA-256 CTR-DRBG step: emits one 256-bit output block
+// and immediately ratchets `g_drbg.key` forward so leaking any output
+// cannot invert `key` or predict past/future outputs.
+void DrbgBlockLocked(u8 out[crypto::kSha256DigestBytes])
+{
+    DrbgEnsureSeededLocked();
+    u8 counter_le[8];
+    u8 next_key[crypto::kSha256DigestBytes];
+    crypto::ScopeWipe wipe_ctr{counter_le, sizeof(counter_le)};
+    crypto::ScopeWipe wipe_next{next_key, sizeof(next_key)};
+    StoreLe64(counter_le, g_drbg.counter);
+
+    const u8 out_domain = 0x01;
+    crypto::Sha256Ctx ctx;
+    crypto::Sha256Init(ctx);
+    crypto::Sha256Update(ctx, g_drbg.key, sizeof(g_drbg.key));
+    crypto::Sha256Update(ctx, counter_le, sizeof(counter_le));
+    crypto::Sha256Update(ctx, &out_domain, 1);
+    crypto::Sha256Final(ctx, out);
+
+    const u8 key_domain = 0x02;
+    crypto::Sha256Init(ctx);
+    crypto::Sha256Update(ctx, g_drbg.key, sizeof(g_drbg.key));
+    crypto::Sha256Update(ctx, counter_le, sizeof(counter_le));
+    crypto::Sha256Update(ctx, &key_domain, 1);
+    crypto::Sha256Final(ctx, next_key);
+
+    for (u32 i = 0; i < crypto::kSha256DigestBytes; ++i)
+        g_drbg.key[i] = next_key[i];
+    ++g_drbg.counter;
+}
+
+u64 DrbgU64Locked()
+{
+    u8 block[crypto::kSha256DigestBytes];
+    crypto::ScopeWipe wipe_block{block, sizeof(block)};
+    DrbgBlockLocked(block);
+    u64 v = 0;
+    for (u32 b = 0; b < 8; ++b)
+        v |= static_cast<u64>(block[b]) << (b * 8);
+    return v;
+}
+
 // RDRAND wrapper — retries up to 10x per the Intel recommendation.
 // CF set on success. Returns the 64-bit value on success;
 // `ErrorCode::NotReady` if every retry attempt saw CF clear.
-::duetos::core::Result<u64> TryRdrand()
+::duetos::core::Result<u64> TryRdrandLocked()
 {
     ++g_stats.rdrand_calls;
     for (u32 i = 0; i < 10; ++i)
@@ -70,7 +178,7 @@ u64 ReadTsc()
 // RDSEED wrapper — same shape, different MSR. RDSEED can fail more
 // often under load; Intel recommends up to 100 retries for seed
 // stretching. We compromise at 32 to bound latency.
-::duetos::core::Result<u64> TryRdseed()
+::duetos::core::Result<u64> TryRdseedLocked()
 {
     ++g_stats.rdseed_calls;
     for (u32 i = 0; i < 32; ++i)
@@ -87,22 +195,25 @@ u64 ReadTsc()
     return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
 }
 
-// Pick the best source available. Updates stats. Falls back to
-// splitmix on repeated hardware-source failure.
-u64 GenU64()
+// Pick the best source available under `g_rng_lock`. Updates stats.
+// When TPM/virtio-rng entropy has been mixed via `RandomMix`, XORs the
+// forward-secure DRBG output into hardware RNG draws too (defense in depth).
+// Falls back to the forward-secure SHA-256 CTR-DRBG on non-RDRAND CPUs or
+// repeated hardware-source exhaustion.
+u64 GenU64Locked()
 {
     if (g_tier == EntropyTier::Rdseed)
     {
-        if (auto r = TryRdseed(); r.has_value())
-            return r.value();
+        if (auto r = TryRdseedLocked(); r.has_value())
+            return g_drbg.external_mixed ? (r.value() ^ DrbgU64Locked()) : r.value();
     }
     if (g_tier >= EntropyTier::Rdrand)
     {
-        if (auto r = TryRdrand(); r.has_value())
-            return r.value();
+        if (auto r = TryRdrandLocked(); r.has_value())
+            return g_drbg.external_mixed ? (r.value() ^ DrbgU64Locked()) : r.value();
     }
     ++g_stats.splitmix_calls;
-    return Splitmix64(g_splitmix_state);
+    return DrbgU64Locked();
 }
 
 } // namespace
@@ -113,44 +224,43 @@ void RandomInit()
     KASSERT(!s_done, "core/random", "RandomInit called twice");
     s_done = true;
 
-    // Seed the software fallback from every clock we have access
-    // to. XOR-mix rather than XXH / SipHash — the goal here is
-    // "not the same boot-to-boot", not cryptographic strength
-    // (which only comes from hardware anyway).
-    g_splitmix_state = ReadTsc();
-    g_splitmix_state ^= arch::HpetReadCounter();
-    g_splitmix_state ^= ::duetos::time::TickCount() << 32;
-    // Mix in the kernel image base AND the address of a stack-local
-    // so we still have boot-to-boot variation under KASLR even on a
-    // deterministic VM where every clock reads zero. The constant
-    // tail is just a domain-separator; the load-bearing entropy is
-    // the address bits the loader randomised.
     volatile u8 stack_anchor = 0;
-    g_splitmix_state ^= reinterpret_cast<u64>(_kernel_start_phys);
-    g_splitmix_state ^= reinterpret_cast<u64>(_kernel_end_phys) << 16;
-    g_splitmix_state ^= reinterpret_cast<u64>(&stack_anchor);
-    if (g_splitmix_state == 0)
-        g_splitmix_state = 0xCAFEBABE12345678ULL;
+    u64 raw[6] = {
+        ReadTsc(),
+        arch::HpetReadCounter(),
+        ::duetos::time::TickCount(),
+        reinterpret_cast<u64>(_kernel_start_phys),
+        reinterpret_cast<u64>(_kernel_end_phys),
+        reinterpret_cast<u64>(&stack_anchor),
+    };
+    u8 boot_seed[48];
+    crypto::ScopeWipe wipe_raw{raw, sizeof(raw)};
+    crypto::ScopeWipe wipe_seed{boot_seed, sizeof(boot_seed)};
+    for (u32 i = 0; i < 6; ++i)
+        StoreLe64(boot_seed + i * 8, raw[i]);
 
-    // Pick the highest tier the CPU advertises, verified by one
-    // successful read.
-    if (arch::CpuHas(arch::kCpuFeatRdseed))
+    const bool has_rdseed = arch::CpuHas(arch::kCpuFeatRdseed);
+    const bool has_rdrand = arch::CpuHas(arch::kCpuFeatRdrand);
+
+    EntropyTier chosen_tier = EntropyTier::Splitmix;
     {
-        if (TryRdseed().has_value())
+        sync::SpinLockGuard guard{g_rng_lock};
+        DrbgMixBytesLocked(boot_seed, sizeof(boot_seed));
+        if (has_rdseed)
         {
-            g_tier = EntropyTier::Rdseed;
+            if (TryRdseedLocked().has_value())
+                g_tier = EntropyTier::Rdseed;
         }
-    }
-    if (g_tier < EntropyTier::Rdseed && arch::CpuHas(arch::kCpuFeatRdrand))
-    {
-        if (TryRdrand().has_value())
+        if (g_tier < EntropyTier::Rdseed && has_rdrand)
         {
-            g_tier = EntropyTier::Rdrand;
+            if (TryRdrandLocked().has_value())
+                g_tier = EntropyTier::Rdrand;
         }
+        chosen_tier = g_tier;
     }
 
     arch::SerialWrite("[random] tier=");
-    switch (g_tier)
+    switch (chosen_tier)
     {
     case EntropyTier::Rdseed:
         arch::SerialWrite("RDSEED (NIST TRNG)");
@@ -159,7 +269,7 @@ void RandomInit()
         arch::SerialWrite("RDRAND (NIST DRBG — no RDSEED on this CPU)");
         break;
     default:
-        arch::SerialWrite("splitmix64 (TSC-seeded — NOT cryptographic)");
+        arch::SerialWrite("sha256-ctr-drbg (TSC/HPET/KASLR-seeded fallback)");
         break;
     }
     arch::SerialWrite("\n");
@@ -167,6 +277,7 @@ void RandomInit()
 
 EntropyTier RandomCurrentTier()
 {
+    sync::SpinLockGuard guard{g_rng_lock};
     return g_tier;
 }
 
@@ -174,18 +285,19 @@ void RandomFillBytes(void* buf, u64 len)
 {
     if (buf == nullptr || len == 0)
         return;
+    sync::SpinLockGuard guard{g_rng_lock};
     auto* dst = static_cast<u8*>(buf);
     u64 i = 0;
     while (i + 8 <= len)
     {
-        const u64 v = GenU64();
+        const u64 v = GenU64Locked();
         for (u64 b = 0; b < 8; ++b)
             dst[i + b] = u8((v >> (b * 8)) & 0xFF);
         i += 8;
     }
     if (i < len)
     {
-        const u64 v = GenU64();
+        const u64 v = GenU64Locked();
         for (u64 b = 0; i < len; ++b, ++i)
             dst[i] = u8((v >> (b * 8)) & 0xFF);
     }
@@ -194,13 +306,15 @@ void RandomFillBytes(void* buf, u64 len)
 
 u64 RandomU64()
 {
-    const u64 v = GenU64();
+    sync::SpinLockGuard guard{g_rng_lock};
+    const u64 v = GenU64Locked();
     g_stats.bytes_produced += 8;
     return v;
 }
 
 RandomStats RandomStatsRead()
 {
+    sync::SpinLockGuard guard{g_rng_lock};
     return g_stats;
 }
 
@@ -208,29 +322,9 @@ void RandomMix(const void* buf, u64 len)
 {
     if (buf == nullptr || len == 0)
         return;
-    // Fold caller bytes into the splitmix state 8 bytes at a time,
-    // then byte-by-byte for any tail. Each fold is a XOR followed
-    // by one Splitmix64 step so a degenerate caller (all zeros)
-    // still advances the state instead of leaving it unchanged.
-    // The state only grows in entropy: XOR cannot reduce it, and
-    // the Splitmix64 mix function is a bijection, so the post-mix
-    // state remains at least as random as the pre-mix state.
-    const u8* p = static_cast<const u8*>(buf);
-    u64 i = 0;
-    while (i + 8 <= len)
-    {
-        u64 chunk = 0;
-        for (u32 b = 0; b < 8; ++b)
-            chunk |= static_cast<u64>(p[i + b]) << (b * 8);
-        g_splitmix_state ^= chunk;
-        (void)Splitmix64(g_splitmix_state);
-        i += 8;
-    }
-    for (; i < len; ++i)
-    {
-        g_splitmix_state ^= static_cast<u64>(p[i]);
-        (void)Splitmix64(g_splitmix_state);
-    }
+    sync::SpinLockGuard guard{g_rng_lock};
+    DrbgMixBytesLocked(static_cast<const u8*>(buf), len);
+    g_drbg.external_mixed = true;
 }
 
 Uuid UuidV4()

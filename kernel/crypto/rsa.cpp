@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "crypto/sha256.h"
+#include "crypto/wipe.h"
 
 namespace duetos::crypto
 {
@@ -40,7 +41,7 @@ bool Pkcs1V15UnwrapAndMatch(const u8* em, u32 em_len, const u8* prefix, u32 pref
     // until we hit a 0x00, then T.
     if (em == nullptr || prefix == nullptr || hash == nullptr)
         return false;
-    if (em_len < 11 + prefix_len + hash_len)
+    if (prefix_len > em_len || hash_len > em_len - prefix_len || (em_len - prefix_len - hash_len) < 11)
         return false;
     if (em[0] != 0x00 || em[1] != 0x01)
         return false;
@@ -56,17 +57,12 @@ bool Pkcs1V15UnwrapAndMatch(const u8* em, u32 em_len, const u8* prefix, u32 pref
     // Remaining must be exactly prefix || hash.
     if (em_len - i != prefix_len + hash_len)
         return false;
+    u8 diff = 0;
     for (u32 j = 0; j < prefix_len; ++j)
-    {
-        if (em[i + j] != prefix[j])
-            return false;
-    }
+        diff |= static_cast<u8>(em[i + j] ^ prefix[j]);
     for (u32 j = 0; j < hash_len; ++j)
-    {
-        if (em[i + prefix_len + j] != hash[j])
-            return false;
-    }
-    return true;
+        diff |= static_cast<u8>(em[i + prefix_len + j] ^ hash[j]);
+    return diff == 0;
 }
 
 bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* prefix, u32 prefix_len,
@@ -79,11 +75,13 @@ bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const 
     // RSAVP1: m = sig^e mod n. Convert the signature into the
     // BigInt s; reject sig >= n (per RFC 8017 §5.2.2 step 1).
     BigInt s{};
+    BigInt m{};
+    ScopeWipe wipe_s{&s, sizeof(s)};
+    ScopeWipe wipe_m{&m, sizeof(m)};
     if (!BigIntFromBytesBE(&s, sig, sig_len))
         return false;
     if (BigIntCompare(s, k.n) >= 0)
         return false;
-    BigInt m{};
     BigIntModExp(&m, s, k.e, k.n);
     // Emit the EM at exactly k.n_bytes, leading-zero padded.
     // EMSA-PKCS1-v1_5 expects the EM to be modulus-width.
@@ -91,6 +89,7 @@ bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const 
     if (k.n_bytes > kEmMaxBytes)
         return false;
     u8 em[kEmMaxBytes];
+    ScopeWipe wipe_em{em, sizeof(em)};
     BigIntToBytesBE(m, em, k.n_bytes);
     return Pkcs1V15UnwrapAndMatch(em, k.n_bytes, prefix, prefix_len, hash, hash_len);
 }
@@ -110,12 +109,14 @@ constexpr u32 kEmMax = (kBigIntBits / 8);
 void Mgf1Sha256(const u8* seed, u32 seed_len, u8* mask, u32 mask_len)
 {
     u8 digest[kSha256DigestBytes];
+    Sha256Ctx ctx;
+    ScopeWipe wipe_digest{digest, sizeof(digest)};
+    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
     u32 generated = 0;
     for (u32 counter = 0; generated < mask_len; ++counter)
     {
         const u8 cbe[4] = {static_cast<u8>(counter >> 24), static_cast<u8>(counter >> 16),
                            static_cast<u8>(counter >> 8), static_cast<u8>(counter)};
-        Sha256Ctx ctx;
         Sha256Init(ctx);
         Sha256Update(ctx, seed, seed_len);
         Sha256Update(ctx, cbe, 4);
@@ -145,6 +146,7 @@ bool EmsaPssSha256Verify(const u8* mhash, const u8* em, u32 em_len)
     if (masked_db[0] & 0x80)   // leftmost (8*emLen-emBits)=1 bit must be 0
         return false;
     u8 db[kEmMax];
+    ScopeWipe wipe_db{db, sizeof(db)};
     Mgf1Sha256(h, hLen, db, db_len);
     for (u32 i = 0; i < db_len; ++i)
         db[i] ^= masked_db[i];
@@ -161,6 +163,8 @@ bool EmsaPssSha256Verify(const u8* mhash, const u8* em, u32 em_len)
     u8 hprime[hLen];
     const u8 zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     Sha256Ctx ctx;
+    ScopeWipe wipe_hprime{hprime, sizeof(hprime)};
+    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
     Sha256Init(ctx);
     Sha256Update(ctx, zeros, 8);
     Sha256Update(ctx, mhash, hLen);
@@ -181,15 +185,18 @@ bool RsaPssSha256Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const
     if (k.n_bytes == 0 || sig_len != k.n_bytes)
         return false;
     BigInt s{};
+    BigInt m{};
+    ScopeWipe wipe_s{&s, sizeof(s)};
+    ScopeWipe wipe_m{&m, sizeof(m)};
     if (!BigIntFromBytesBE(&s, sig, sig_len))
         return false;
     if (BigIntCompare(s, k.n) >= 0)
         return false;
-    BigInt m{};
     BigIntModExp(&m, s, k.e, k.n);
     if (k.n_bytes > kEmMax)
         return false;
     u8 em[kEmMax];
+    ScopeWipe wipe_em{em, sizeof(em)};
     BigIntToBytesBE(m, em, k.n_bytes);
     return EmsaPssSha256Verify(mhash, em, k.n_bytes);
 }
