@@ -55,14 +55,18 @@ const char* AttackOutcomeName(AttackOutcome o);
 inline constexpr u64 kMaxAttackResults = 24;
 
 /// Poison values written to syscall MSRs during simulation.
-/// - `kAttackSimPoisonLstar` and `kAttackSimPoisonSysenterEip` MUST be
-///   canonical 64-bit addresses (bits 63:48 sign-extended from bit 47),
-///   otherwise `WRMSR` raises `#GP` on Intel / strict-KVM before the
-///   detector can scan.
+/// - `kAttackSimPoisonLstar` MUST be a canonical 64-bit address (bits
+///   63:48 sign-extended from bit 47), otherwise `WRMSR` raises `#GP` on
+///   Intel / AMD / strict-KVM before the detector can scan.
+/// - `kAttackSimPoisonSysenterEip` MUST keep upper bits 63:32 clear AND
+///   be canonical: on AMD64 / KVM SVM, legacy `IA32_SYSENTER_EIP` (0x176)
+///   rejects non-zero bits 63:32 with `#GP`, while a low-half 32-bit
+///   non-zero address satisfies both AMD (zero upper half) and Intel
+///   (canonical 64-bit low-half).
 /// - `kAttackSimPoisonSysenterCs` MUST keep reserved bits 63:32 clear
 ///   (Intel SDM Vol 4 Table 2-2), otherwise `WRMSR` raises `#GP`.
 inline constexpr u64 kAttackSimPoisonLstar = 0xFFFFFFFFDEADBEEFULL;
-inline constexpr u64 kAttackSimPoisonSysenterEip = 0xFFFFFFFFBADC0DE2ULL;
+inline constexpr u64 kAttackSimPoisonSysenterEip = 0x00000000BADC0DE2ULL;
 inline constexpr u64 kAttackSimPoisonSysenterCs = 0x000000000000BEE8ULL;
 
 constexpr bool AttackSimIsCanonicalAddress(u64 addr)
@@ -74,6 +78,11 @@ constexpr bool AttackSimIsCanonicalAddress(u64 addr)
 constexpr bool AttackSimIsValidSysenterCs(u64 val)
 {
     return val != 0ULL && (val >> 32) == 0ULL;
+}
+
+constexpr bool AttackSimIsValidSysenterEip(u64 val)
+{
+    return val != 0ULL && (val >> 32) == 0ULL && AttackSimIsCanonicalAddress(val);
 }
 
 struct AttackResult

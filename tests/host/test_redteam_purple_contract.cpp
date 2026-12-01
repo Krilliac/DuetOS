@@ -26,13 +26,16 @@ using duetos::u64;
 using duetos::u8;
 using duetos::core::HealthIssue;
 using duetos::core::HealthResponse;
+using duetos::core::kRuntimeCheckerEferNxeBit;
 using duetos::core::Phase;
+using duetos::core::RuntimeCheckerEferNxeIntact;
 using duetos::core::RuntimeCheckerEffectiveResponse;
 using duetos::core::RuntimeCheckerIsSuppressibleForAttackSim;
 using duetos::diag::BootExitCode;
 using duetos::diag::EncodeExit;
 using duetos::security::AttackSimIsCanonicalAddress;
 using duetos::security::AttackSimIsValidSysenterCs;
+using duetos::security::AttackSimIsValidSysenterEip;
 using duetos::security::AuthPentestEvaluateFailureMask;
 using duetos::security::AuthPentestObservations;
 using duetos::security::AuthPentestShouldRun;
@@ -125,20 +128,38 @@ static void TestAttackSimMsrPoisonContracts()
 {
     EXPECT_TRUE(AttackSimIsCanonicalAddress(kAttackSimPoisonLstar));
     EXPECT_TRUE(AttackSimIsCanonicalAddress(kAttackSimPoisonSysenterEip));
+    EXPECT_EQ(kAttackSimPoisonSysenterEip >> 32, 0ULL);
+    EXPECT_TRUE(AttackSimIsValidSysenterEip(kAttackSimPoisonSysenterEip));
     EXPECT_TRUE(AttackSimIsValidSysenterCs(kAttackSimPoisonSysenterCs));
 
     // Regression checks against the previously-faulting non-canonical /
-    // reserved-bit-set MSR poisons that raised #GP on Intel / strict-KVM.
+    // reserved-bit-set MSR poisons that raised #GP on Intel / AMD KVM.
     EXPECT_FALSE(AttackSimIsCanonicalAddress(0xBADC0DECAFE00002ULL));
     EXPECT_FALSE(AttackSimIsCanonicalAddress(0x0000800000000000ULL));
     EXPECT_FALSE(AttackSimIsCanonicalAddress(0xFFFF7FFFFFFFFFFFULL));
     EXPECT_TRUE(AttackSimIsCanonicalAddress(0x00007FFFFFFFFFFFULL));
     EXPECT_TRUE(AttackSimIsCanonicalAddress(0xFFFF800000000000ULL));
 
+    // AMD64 / KVM SVM rejects bits 63:32 set in legacy IA32_SYSENTER_EIP
+    // (0x176) with #GP even when the 64-bit address is canonical.
+    EXPECT_FALSE(AttackSimIsValidSysenterEip(0xFFFFFFFFBADC0DE2ULL));
+    EXPECT_FALSE(AttackSimIsValidSysenterEip(0x0000000100000002ULL));
+    EXPECT_FALSE(AttackSimIsValidSysenterEip(0ULL));
+    EXPECT_TRUE(AttackSimIsValidSysenterEip(0x00000000BADC0DE2ULL));
+
     EXPECT_FALSE(AttackSimIsValidSysenterCs(0xCAFEBABEDEAD0001ULL));
     EXPECT_FALSE(AttackSimIsValidSysenterCs(0ULL));
     EXPECT_FALSE(AttackSimIsValidSysenterCs(0x0000000100000008ULL));
     EXPECT_TRUE(AttackSimIsValidSysenterCs(0x000000000000BEE8ULL));
+
+    // EFER.NXE drift predicate shared by CheckControlRegisters() and
+    // RuntimeCheckerProbeEferNxe_ForAttackSim().
+    const u64 efer_with_nxe = kRuntimeCheckerEferNxeBit | 0x501ULL;
+    const u64 efer_without_nxe = efer_with_nxe & ~kRuntimeCheckerEferNxeBit;
+    EXPECT_TRUE(RuntimeCheckerEferNxeIntact(efer_with_nxe, efer_with_nxe));
+    EXPECT_FALSE(RuntimeCheckerEferNxeIntact(efer_with_nxe, efer_without_nxe));
+    EXPECT_TRUE(RuntimeCheckerEferNxeIntact(efer_without_nxe, efer_without_nxe));
+    EXPECT_TRUE(RuntimeCheckerEferNxeIntact(efer_without_nxe, efer_with_nxe));
 }
 
 static void TestPurpleTeamCoverageMath()

@@ -306,16 +306,20 @@ void RestoreLstar()
 // it would crash the next user-mode return before the detector
 // could scan.
 //
-// Architectural WRMSR constraints (Intel SDM Vol 4 Table 2-2):
+// Architectural WRMSR constraints (Intel SDM Vol 4 Table 2-2 + AMD APM Vol 2):
 //   - IA32_SYSENTER_CS (0x174): bits 63:32 are reserved and must be 0.
-//   - IA32_SYSENTER_EIP (0x176): must be a canonical 64-bit address.
-// Violating either raises `#GP` on Intel / strict-KVM before the
+//   - IA32_SYSENTER_EIP (0x176): must be canonical on Intel AND keep bits
+//     63:32 zero on AMD64 / KVM SVM (32-bit legacy-mode MSR).
+// Violating either raises `#GP` on strict hardware / KVM before the
 // detector can scan.
 constinit u64 g_saved_sysenter_cs = 0;
 constinit u64 g_saved_sysenter_eip = 0;
 
 static_assert(AttackSimIsCanonicalAddress(kAttackSimPoisonLstar), "LSTAR poison must be canonical");
 static_assert(AttackSimIsCanonicalAddress(kAttackSimPoisonSysenterEip), "SYSENTER_EIP poison must be canonical");
+static_assert((kAttackSimPoisonSysenterEip >> 32) == 0ULL, "SYSENTER_EIP poison must keep bits 63:32 zero for AMD KVM");
+static_assert(AttackSimIsValidSysenterEip(kAttackSimPoisonSysenterEip),
+              "SYSENTER_EIP poison must be valid on both AMD and Intel");
 static_assert(AttackSimIsValidSysenterCs(kAttackSimPoisonSysenterCs), "SYSENTER_CS poison must keep bits 63:32 zero");
 
 void AttackSysenterCs()
@@ -403,11 +407,27 @@ bool PrecheckEferNxe()
 }
 void AttackEferNxe()
 {
-    Wrmsr(kMsrEfer, Rdmsr(kMsrEfer) & ~kEferNxe);
+    // Clearing live IA32_EFER.NXE while kernel stacks/data/rodata carry
+    // PTE bit 63 (kPageNoExecute) makes bit 63 reserved in every active
+    // paging entry (Intel SDM Vol 3A §4.6 / AMD64 APM Vol 2 §5.6), causing
+    // an immediate #PF(RSVD) -> #DF -> triple fault on the next stack
+    // access before RuntimeCheckerScan() can run. Mirror
+    // AttackStackCanaryZero: verify live EFER.NXE passes the real detector,
+    // then feed `(live_efer & ~kEferNxe)` to
+    // `RuntimeCheckerProbeEferNxe_ForAttackSim` so Report(EferNxeCleared)
+    // and HealControlRegisters execute end-to-end without faulting the
+    // NX-hardened kernel stack.
+    const u64 live_efer = Rdmsr(kMsrEfer);
+    if ((live_efer & kEferNxe) == 0 || !::duetos::core::RuntimeCheckerProbeEferNxe_ForAttackSim(live_efer))
+    {
+        arch::SerialWrite("[attacksim]   efer-nxe: baseline IA32_EFER.NXE unexpectedly failed check\n");
+        return;
+    }
+    (void)::duetos::core::RuntimeCheckerProbeEferNxe_ForAttackSim(live_efer & ~kEferNxe);
 }
 void RestoreEferNxe()
 {
-    Wrmsr(kMsrEfer, Rdmsr(kMsrEfer) | kEferNxe);
+    // Live IA32_EFER.NXE is never cleared — nothing to restore.
 }
 
 // ---- kernel .text byte patch ----

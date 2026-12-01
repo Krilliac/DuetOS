@@ -166,6 +166,7 @@ constinit u64 g_heal_failure_count = 0;
 constexpr u64 kMaxBlockDevicesForHealth = 16;
 constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
+constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};
 // DMA scratch buffer — kernel stack isn't in the direct map,
 // so BlockDeviceRead requires a direct-mapped destination. 4 KiB
 // covers 8 × 512-byte sectors; we only ever read 1 at a time.
@@ -651,6 +652,18 @@ bool CheckSched()
     return ok;
 }
 
+bool CheckEferNxeValue(u64 efer_now)
+{
+    if (g_report.baseline_captured == 0)
+        return true;
+    if (!RuntimeCheckerEferNxeIntact(g_baseline_efer, efer_now))
+    {
+        Report(HealthIssue::EferNxeCleared);
+        return false;
+    }
+    return true;
+}
+
 bool CheckControlRegisters()
 {
     bool ok = true;
@@ -675,11 +688,8 @@ bool CheckControlRegisters()
         Report(HealthIssue::Cr4SmapCleared);
         ok = false;
     }
-    if ((g_baseline_efer & kEferNxe) != 0 && (efer & kEferNxe) == 0)
-    {
-        Report(HealthIssue::EferNxeCleared);
+    if (!CheckEferNxeValue(efer))
         ok = false;
-    }
     return ok;
 }
 
@@ -746,14 +756,17 @@ u64 HashSector(const u8* p)
     return h;
 }
 
-// Populate the per-device boot-sector hashes AND arm the
+// Populate missing per-device boot-sector hashes AND arm the
 // block-layer write guard for the same LBAs so any later write
-// is either logged (Advisory) or refused (Deny). Called from
-// RuntimeCheckerInit.
-void CaptureDiskBaselines()
+// is either logged (Advisory) or refused (Deny). Strictly
+// idempotent: NEVER overwrites an already-captured baseline,
+// NEVER adds duplicate write-guard rules, and NEVER downgrades
+// an escalated write-guard mode (e.g. Deny -> Advisory).
+void CaptureMissingDiskBaselines(bool ensure_advisory_mode)
 {
     const u32 n = drivers::storage::BlockDeviceCount();
     const u32 cap = (n < kMaxBlockDevicesForHealth) ? n : u32(kMaxBlockDevicesForHealth);
+    bool any_new = false;
     for (u32 i = 0; i < cap; ++i)
     {
         // Partition-view devices expose partition-relative LBAs:
@@ -764,24 +777,40 @@ void CaptureDiskBaselines()
         // boot. Baseline only whole-disk handles here.
         if (drivers::storage::BlockDeviceIsPartition(i))
             continue;
+        const u32 sector_size = drivers::storage::BlockDeviceSectorSize(i);
+        if (sector_size == 0 || sector_size > sizeof(g_health_scratch))
+            continue;
         for (u32 lba = 0; lba < 2; ++lba)
         {
+            if (g_baseline_disk_valid[i][lba] || g_baseline_disk_attempted[i][lba])
+                continue;
+            g_baseline_disk_attempted[i][lba] = true;
             const i32 rc = drivers::storage::BlockDeviceRead(i, lba, 1, g_health_scratch);
             if (rc == 0)
             {
                 g_baseline_disk_hash[i][lba] = HashSector(g_health_scratch);
                 g_baseline_disk_valid[i][lba] = true;
+                // Arm the write guard. Two rules per device — LBA 0
+                // (MBR / protective MBR) and LBA 1 (GPT primary header).
+                // A future enhancement adds the last two LBAs (GPT
+                // backup header + backup table) once we teach the block
+                // layer how to compute a device's trailing offsets.
+                drivers::storage::BlockWriteGuardAddRule(i, lba, 1,
+                                                         (lba == 0) ? "MBR / protective MBR" : "GPT primary header");
+                any_new = true;
             }
         }
-        // Arm the write guard. Two rules per device — LBA 0
-        // (MBR / protective MBR) and LBA 1 (GPT primary header).
-        // A future enhancement adds the last two LBAs (GPT
-        // backup header + backup table) once we teach the block
-        // layer how to compute a device's trailing offsets.
-        drivers::storage::BlockWriteGuardAddRule(i, 0, 1, "MBR / protective MBR");
-        drivers::storage::BlockWriteGuardAddRule(i, 1, 1, "GPT primary header");
     }
-    drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
+    if ((ensure_advisory_mode || any_new) &&
+        drivers::storage::BlockWriteGuardMode() == drivers::storage::WriteGuardMode::Off)
+    {
+        drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
+    }
+}
+
+void CaptureDiskBaselines()
+{
+    CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/true);
 }
 
 bool CheckBootSectors()
@@ -1755,6 +1784,11 @@ void RuntimeCheckerTeardown()
     arch::SerialWrite("[health] teardown — baseline cleared\n");
 }
 
+void RuntimeCheckerCaptureMissingDiskBaselines()
+{
+    CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
+}
+
 // LAPIC Error Status Register sits at MMIO offset 0x280. The ESR
 // latches three error classes — send checksum error, receive
 // checksum error, illegal vector (sent or received) — until the
@@ -1851,6 +1885,7 @@ u64 RuntimeCheckerScan()
     {
         (void)CheckSyscallMsrs();
         (void)CheckFeatureControlLock();
+        CaptureMissingDiskBaselines(/*ensure_advisory_mode=*/false);
         (void)CheckBootSectors();
     }
     const u64 delta = g_report.issues_found_total - before;
@@ -1932,6 +1967,11 @@ RuntimeCheckerPanicSuppressGuard_ForAttackSim::~RuntimeCheckerPanicSuppressGuard
 bool RuntimeCheckerProbeCanaryValue_ForAttackSim(u64 guard_value)
 {
     return CheckCanaryValue(guard_value);
+}
+
+bool RuntimeCheckerProbeEferNxe_ForAttackSim(u64 efer_value)
+{
+    return CheckEferNxeValue(efer_value);
 }
 
 void RuntimeCheckerBumpIssueCounter_ForTest(HealthIssue issue)
