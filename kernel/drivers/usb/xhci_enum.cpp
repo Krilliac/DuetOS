@@ -63,6 +63,12 @@ DeviceState* AllocDeviceSlot()
 
 bool AddressDevice(Runtime& rt, PortRecord& port)
 {
+    if (port.slot_id == 0 || port.slot_id > rt.max_slots || rt.dcbaa == nullptr)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "AddressDevice: slot_id out of max_slots",
+                     static_cast<u64>(port.slot_id));
+        return false;
+    }
     DeviceState* dev = AllocDeviceSlot();
     if (dev == nullptr)
     {

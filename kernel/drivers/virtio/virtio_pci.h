@@ -80,13 +80,17 @@ struct VirtioPciLayout
 
     volatile u8* common_cfg;
     u64 common_cfg_phys;
+    u32 common_cfg_length;
     volatile u8* notify;
     u64 notify_phys;
+    u32 notify_length;
     u32 notify_off_multiplier;
     volatile u8* isr;
     u64 isr_phys;
+    u32 isr_length;
     volatile u8* device_cfg;
     u64 device_cfg_phys;
+    u32 device_cfg_length;
 
     // Snapshot taken after the reset + ack + driver bits land.
     u16 num_queues;
@@ -107,6 +111,21 @@ struct VirtioPciLayout
     // supported by this v0 transport.
     VirtioClass cls;
 };
+
+constexpr bool VirtioCapRangeValid(u64 bar_size, u32 offset, u32 length)
+{
+    if (bar_size == 0 || length == 0)
+        return false;
+    return static_cast<u64>(offset) <= bar_size && static_cast<u64>(length) <= bar_size - static_cast<u64>(offset);
+}
+
+constexpr bool VirtioNotifyOffsetValid(u16 queue_notify_off, u32 notify_off_multiplier, u32 notify_length)
+{
+    if (notify_length == 0)
+        return true; // synthetic layout without probed notify_length
+    const u64 off = static_cast<u64>(queue_notify_off) * static_cast<u64>(notify_off_multiplier);
+    return off <= notify_length && sizeof(u16) <= static_cast<u64>(notify_length) - off;
+}
 
 /// Probe a PCI device address for VirtIO. Walks the capabilities
 /// list, maps the four cfg regions through `mm::MapMmio`, resets

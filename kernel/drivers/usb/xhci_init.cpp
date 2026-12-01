@@ -267,15 +267,19 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     out.init_ok = false;
     out.noop_ok = false;
 
-    if (h.kind != HciKind::Xhci || h.mmio_virt == nullptr)
+    if (h.kind != HciKind::Xhci || h.mmio_virt == nullptr || h.mmio_size < 0x20)
         return false;
+
+    constexpr u64 kXhciMmioMapCap = 1ULL * 1024 * 1024;
+    const u64 mapped_bytes = (h.mmio_size > kXhciMmioMapCap) ? kXhciMmioMapCap : h.mmio_size;
+    constexpr u64 kOpRegWindowBytes = 0x40; // covers through CONFIG + 4
 
     auto* mmio = static_cast<volatile u8*>(h.mmio_virt);
     const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
     const u8 caplen = u8(cap_word & 0xFF);
-    if (cap_word == kXhciMmioGone || caplen < 0x20)
+    if (cap_word == kXhciMmioGone || caplen < 0x20 || static_cast<u64>(caplen) + kOpRegWindowBytes > mapped_bytes)
     {
-        arch::SerialWrite("[xhci] caplen below spec minimum or MMIO gone, skipping\n");
+        arch::SerialWrite("[xhci] caplen below spec minimum, exceeds mapped BAR0, or MMIO gone, skipping\n");
         return false;
     }
     volatile u8* op = OpBase(h, caplen);
@@ -327,6 +331,24 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     if (out.max_slots == 0)
     {
         arch::SerialWrite("[xhci] controller reports max_slots=0, skipping\n");
+        return false;
+    }
+
+    // Validate device-reported RTSOFF and DBOFF against the mapped BAR0 aperture
+    // before mapping interrupter/doorbell pointers or allocating rings.
+    const u32 rtsoff = ReadMmio32(mmio, kCapRtsOff) & ~0x1Fu;
+    if (rtsoff < 0x20 || static_cast<u64>(rtsoff) > mapped_bytes || 0x40ULL > mapped_bytes - static_cast<u64>(rtsoff))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "RTSOFF exceeds mapped BAR0 aperture",
+                     static_cast<u64>(rtsoff));
+        return false;
+    }
+    const u32 dboff = ReadMmio32(mmio, kCapDbOff) & ~0x3u;
+    const u64 db_bytes = (static_cast<u64>(out.max_slots) + 1) * sizeof(u32);
+    if (dboff < 0x20 || static_cast<u64>(dboff) > mapped_bytes || db_bytes > mapped_bytes - static_cast<u64>(dboff))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "DBOFF exceeds mapped BAR0 aperture",
+                     static_cast<u64>(dboff));
         return false;
     }
 
@@ -387,7 +409,6 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
 
     // Interrupter 0 lives in the runtime register set: rt_base =
     // mmio + RTSOFF; per-interrupter stride 32 B starting at +0x20.
-    const u32 rtsoff = ReadMmio32(mmio, kCapRtsOff) & ~0x1Fu;
     volatile u8* intr0 = mmio + rtsoff + 0x20;
     constexpr u64 kIntrErstSz = 0x08;                    // u32
     constexpr u64 kIntrErstBaLo = 0x10;                  // u32 (low half of u64)
@@ -413,7 +434,6 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     // device / input contexts are 32 or 64 bytes per element.
     constexpr u32 kRingSlotsLocal = mm::kPageSize / sizeof(Trb);
     const u32 hcc1 = ReadMmio32(mmio, kCapHccParams1);
-    const u32 dboff = ReadMmio32(mmio, kCapDbOff) & ~0x3u;
 
     Runtime rt{};
     rt.mmio = mmio;
@@ -480,6 +500,12 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     for (u8 i = 0; i < ports_to_scan; ++i)
     {
         const u64 portsc_off = 0x400 + u64(i) * 0x10;
+        if (static_cast<u64>(caplen) + portsc_off + sizeof(u32) > mapped_bytes)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "PORTSC offset exceeds mapped BAR0",
+                         portsc_off);
+            break;
+        }
         u32 portsc = ReadMmio32(op, portsc_off);
         PortRecord& rec = out.ports[i];
         rec.port_num = u8(i + 1);
@@ -529,7 +555,7 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
         if (cmd_p != 0 && WaitCmdCompletion(rt, cmd_p, &cs, &slot_id))
         {
             const u32 code = (cs >> 24) & 0xFF;
-            if (code == kCompletionCodeSuccess && slot_id != 0)
+            if (code == kCompletionCodeSuccess && slot_id != 0 && slot_id <= out.max_slots)
             {
                 rec.slot_ok = true;
                 rec.slot_id = slot_id;

@@ -524,13 +524,17 @@ void PciMsixFunctionUnmask(DeviceAddress addr)
     if (bar.size == 0 || bar.is_io)
         return Err{ErrorCode::IoError};
 
+    const u64 table_bytes = u64(out.info.table_size) * sizeof(MsixEntry);
+    if (u64(out.info.table_offset) > bar.size || table_bytes > bar.size - u64(out.info.table_offset))
+        return Err{ErrorCode::InvalidArgument};
+
     // We only need the table region itself, not the whole BAR. Map
     // exactly table_size × 16-byte entries from (bar.address +
     // table_offset). Pad up to a 4 KiB page so MapMmio is happy
     // (its alignment guard rounds to page granularity anyway).
     constexpr u64 kPageMask = 0xFFFu;
     const u64 region_phys = bar.address + out.info.table_offset;
-    u64 region_bytes = u64(out.info.table_size) * sizeof(MsixEntry);
+    u64 region_bytes = table_bytes;
     const u64 region_phys_aligned = region_phys & ~kPageMask;
     const u64 leading_pad = region_phys - region_phys_aligned;
     region_bytes = (region_bytes + leading_pad + kPageMask) & ~kPageMask;
@@ -820,9 +824,21 @@ bool Probe(u8 bus, u8 dev, u8 fn)
 // bus numbers and all buses in [secondary, subordinate] live behind
 // that bridge. We probe those buses immediately so single-pass
 // enumeration covers the full tree regardless of declaration order.
-void EnumerateBus(u8 bus, u8& highest_bus_seen);
+constexpr u32 kMaxPciBridgeDepth = 16;
 
-void EnumerateFunction(u8 bus, u8 dev, u8 fn, u8& highest_bus_seen)
+bool BusVisited(const u8 visited[32], u8 bus)
+{
+    return (visited[bus >> 3] & (1u << (bus & 7))) != 0;
+}
+
+void MarkBusVisited(u8 visited[32], u8 bus)
+{
+    visited[bus >> 3] |= static_cast<u8>(1u << (bus & 7));
+}
+
+void EnumerateBus(u8 bus, u8& highest_bus_seen, u8 visited[32], u32 depth);
+
+void EnumerateFunction(u8 bus, u8 dev, u8 fn, u8& highest_bus_seen, u8 visited[32], u32 depth)
 {
     const DeviceAddress addr{.bus = bus, .device = dev, .function = fn, ._pad = 0};
     if (!Probe(bus, dev, fn))
@@ -841,7 +857,7 @@ void EnumerateFunction(u8 bus, u8 dev, u8 fn, u8& highest_bus_seen)
     if (header == 0x01 && base_class == 0x06 && sub_class == 0x04)
     {
         const u8 secondary = PciConfigRead8(addr, 0x19);
-        if (secondary != 0 && secondary != bus)
+        if (secondary != 0 && secondary != bus && !BusVisited(visited, secondary) && depth < kMaxPciBridgeDepth)
         {
             KLOG_INFO_AV(::duetos::core::LogArea::PCI, "drivers/pci", "descending P2P bridge — secondary bus",
                          static_cast<u64>(secondary));
@@ -854,15 +870,16 @@ void EnumerateFunction(u8 bus, u8 dev, u8 fn, u8& highest_bus_seen)
             arch::SerialWrite(" -> secondary bus ");
             arch::SerialWriteHex(secondary);
             arch::SerialWrite("\n");
-            EnumerateBus(secondary, highest_bus_seen);
+            EnumerateBus(secondary, highest_bus_seen, visited, depth + 1);
         }
     }
 }
 
-void EnumerateBus(u8 bus, u8& highest_bus_seen)
+void EnumerateBus(u8 bus, u8& highest_bus_seen, u8 visited[32], u32 depth)
 {
-    if (g_device_count >= kMaxDevices)
+    if (g_device_count >= kMaxDevices || BusVisited(visited, bus) || depth > kMaxPciBridgeDepth)
         return;
+    MarkBusVisited(visited, bus);
     if (bus > highest_bus_seen)
         highest_bus_seen = bus;
     for (u8 dev = 0; dev < 32; ++dev)
@@ -871,12 +888,12 @@ void EnumerateBus(u8 bus, u8& highest_bus_seen)
         const u32 vd = PciConfigRead32(fn0, 0x00);
         if ((vd & 0xFFFF) == 0xFFFF)
             continue;
-        EnumerateFunction(bus, dev, 0, highest_bus_seen);
+        EnumerateFunction(bus, dev, 0, highest_bus_seen, visited, depth);
         const u8 hdr = PciConfigRead8(fn0, 0x0E);
         if ((hdr & 0x80) != 0)
         {
             for (u8 fn = 1; fn < 8; ++fn)
-                EnumerateFunction(bus, dev, fn, highest_bus_seen);
+                EnumerateFunction(bus, dev, fn, highest_bus_seen, visited, depth);
         }
         if (g_device_count >= kMaxDevices)
             break;
@@ -959,8 +976,9 @@ void PciEnumerate()
     // Walk bus 0 first; recursive bridge descent picks up the rest
     // of the tree. When ECAM is online we cap at its end_bus; with
     // port-IO only, stick to bus 0 (the actual reachable range).
+    u8 visited[32] = {};
     u8 highest = 0;
-    EnumerateBus(0, highest);
+    EnumerateBus(0, highest, visited, 0);
     // Some firmwares publish devices on buses reachable via MCFG
     // that aren't behind a bridge we can find (multi-root, NUMA
     // hot-add, buggy ACPI). If ECAM is live, sweep every declared
@@ -970,10 +988,10 @@ void PciEnumerate()
     {
         for (u32 bus = u32(g_ecam_start_bus); bus <= u32(g_ecam_end_bus); ++bus)
         {
-            if (bus == 0)
+            if (bus == 0 || BusVisited(visited, static_cast<u8>(bus)))
                 continue; // already walked
             u8 stub = 0;
-            EnumerateBus(u8(bus), stub);
+            EnumerateBus(u8(bus), stub, visited, 0);
         }
     }
 

@@ -70,6 +70,7 @@ constexpr u64 kCcNumQueues = 0x12;
 [[maybe_unused]] constexpr u8 kStatusFeaturesOk = 0x08;
 
 constinit VirtioGpuLayout g_last = {};
+constinit u32 g_notify_length = 0;
 
 u8 CapRead8(pci::DeviceAddress a, u8 off)
 {
@@ -87,7 +88,8 @@ u32 CapRead32(pci::DeviceAddress a, u8 off)
 volatile u8* MapCapRegion(pci::DeviceAddress a, u8 bir, u32 offset, u32 length, u64* out_phys)
 {
     const pci::Bar bar = pci::PciReadBar(a, bir);
-    if (bar.size == 0 || bar.is_io || offset + length > bar.size)
+    if (bar.size == 0 || bar.is_io || length == 0 || static_cast<u64>(offset) > bar.size ||
+        static_cast<u64>(length) > bar.size - static_cast<u64>(offset))
         return nullptr;
     const u64 region_phys = bar.address + offset;
     *out_phys = region_phys;
@@ -149,11 +151,15 @@ VirtioGpuLayout VirtioGpuProbe(u8 bus, u8 device, u8 function)
                     L.common_cfg_phys = phys;
                     break;
                 case kVirtioCfgNotify:
-                    L.notify = mapped;
-                    L.notify_phys = phys;
-                    if (cap_len >= 20)
+                    if (length >= sizeof(u16))
                     {
-                        L.notify_off_multiplier = CapRead32(addr, static_cast<u8>(cursor + 16));
+                        L.notify = mapped;
+                        L.notify_phys = phys;
+                        g_notify_length = length;
+                        if (cap_len >= 20)
+                        {
+                            L.notify_off_multiplier = CapRead32(addr, static_cast<u8>(cursor + 16));
+                        }
                     }
                     break;
                 case kVirtioCfgIsr:
@@ -526,6 +532,18 @@ bool VirtioGpuBringUp()
         g_cq.queue_size = kQueueSize;
     }
 
+    // Validate notify offset BEFORE allocating ring frames so a malformed
+    // device fails cleanly without leaking the 5 queue pages.
+    const u16 qno = Read16(kCcQueueNotifyOff);
+    const u64 notify_bytes = static_cast<u64>(qno) * static_cast<u64>(g_last.notify_off_multiplier);
+    if (g_notify_length != 0 &&
+        (notify_bytes > g_notify_length || sizeof(u16) > static_cast<u64>(g_notify_length) - notify_bytes))
+    {
+        arch::SerialWrite("[virtio-gpu] bring-up: notify offset exceeds notify cap length — FAILED\n");
+        WriteStatus(kStsFailed);
+        return false;
+    }
+
     if (!AllocateQueueRings(g_cq))
     {
         arch::SerialWrite("[virtio-gpu] bring-up: ring allocation failed (out of contiguous frames)\n");
@@ -537,10 +555,6 @@ bool VirtioGpuBringUp()
     Write64(kCcQueueDriver, g_cq.avail_phys);
     Write64(kCcQueueDevice, g_cq.used_phys);
 
-    // Compute notify register address. virtio 1.0 §4.1.4.4:
-    //   notify_addr = notify_base + queue_notify_off * notify_off_multiplier
-    const u16 qno = Read16(kCcQueueNotifyOff);
-    const u64 notify_bytes = static_cast<u64>(qno) * static_cast<u64>(g_last.notify_off_multiplier);
     g_cq.notify_reg = g_last.notify + notify_bytes;
 
     // Enable queue 0 last (spec §3.1.1 step 7).
