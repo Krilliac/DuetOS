@@ -281,6 +281,7 @@ struct Runtime
     ControllerInfo* info;
     XhciSpinLock cmd_lock; // serialises command ring enqueues + DB[0]
     XhciSpinLock evt_lock; // serialises event ring consumer index + ERDP
+    XhciSpinLock db_lock;  // serialises doorbell register writes across endpoints
 };
 
 // Per-device state allocated at Address Device time. Tuned to cover

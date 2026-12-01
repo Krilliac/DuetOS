@@ -74,6 +74,7 @@ void RingDoorbell(Runtime& rt, u32 db_index, u32 target, u32 stream_id)
 {
     if (rt.db_base == nullptr)
         return;
+    XhciSpinLockGuard guard(rt.db_lock);
     rt.db_base[db_index] = (stream_id << 16) | (target & 0xFF);
 }
 
