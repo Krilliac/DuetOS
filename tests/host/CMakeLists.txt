@@ -1440,6 +1440,10 @@ add_host_test(kernel32_32_nls)
 # i386 PE32 surface ABI contracts (gdi32_32_dib.h, duet32_gdi_abi.h,
 # msvcrt_32_stdio.h): struct sizes, handle tags, DIB math, stdio seek/path.
 add_host_test(pe32_surface_abi)
+# i386 PE32 gdi32_32 parity helpers (userland/libs/common/duet_gdi32_32_helpers.h):
+# Win32 x86 struct layouts, Arc discretization, GetPixel BGRA->COLORREF,
+# SetTextAlign/SetMapMode, GetObjectA/W metadata table, and RectRgn pool.
+add_host_test(gdi32_32_parity)
 # SMBIOS Type 17 (Memory Device) field decode: freestanding header
 # (kernel/arch/x86_64/smbios_decode.h), no kernel TU. Covers the Size
 # encoding's KB-vs-MB unit bit and Extended-Size escape, which a boot on

@@ -16,48 +16,82 @@
  * in gdi32_32_internal.h and gdi32_32_dib.h.
  */
 
+#include "../common/duet_gdi32_32_helpers.h"
 #include "gdi32_32_internal.h"
+
+#define SYS_GDI_GET_TEXT_METRICS 226
+
+/* Bounded per-process state backing GetObjectA/W, per-DC TextAlign /
+ * MapMode, and user-mode RectRgn handles. */
+static Duet32GdiObjTable s_obj_table;
+static Duet32DcStateTable s_dc_states;
+static Duet32RgnTable s_rgn_table;
+
+static inline unsigned gdi32_handle_u32(const void* h)
+{
+    return (unsigned)(unsigned long)h;
+}
+
+static inline int gdi32_is_valid_dc(HDC dc)
+{
+    return (gdi32_is_memdc(dc) || gdi32_hwnd_from_hdc(dc) != (HWND)0) ? 1 : 0;
+}
+
+/* Forward declaration for SaveDC stack cleanup on DeleteDC. */
+static void gdi32_savedc_purge_dc(HDC dc);
 
 /* ------------------------------------------------------------------
  * Objects
  *
- * Pens and brushes are self-describing handles: type nibble + BGR
- * colour. Nothing is allocated, so nothing leaks and DeleteObject is
- * genuinely a no-op rather than a deferred bug.
+ * Pens and brushes stay self-describing (type nibble + BGR colour)
+ * so user32_32 and gdi32_32 speak one handle encoding; their logical
+ * metadata (style, width, hatch) is also recorded in s_obj_table so
+ * GetObjectA/W can introspect them honestly.
+ *
+ * GAP: because pens and brushes share one handle per colour, two
+ * live pens of identical colour share one s_obj_table slot (the
+ * latest creation wins).
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) HPEN __stdcall CreatePen(int style, int width, COLORREF colour)
 {
-    /* GAP: dash/dot styles and widths above 1 px are not modelled —
-     * the compositor's line primitive is a 1-px Bresenham run.
-     * Revisit when the display list grows a stroke width. */
-    (void)style;
-    (void)width;
-    return (HPEN)(unsigned long)(GDI32_PEN_TAG | (colour & GDI32_COLOUR_MASK));
+    /* GAP: dash/dot styles and widths above 1 px are not modelled on
+     * draw calls — the compositor's line primitive is a 1-px Bresenham
+     * run. Style and width ARE preserved in s_obj_table for GetObject. */
+    HPEN h = (HPEN)(unsigned long)(GDI32_PEN_TAG | (colour & GDI32_COLOUR_MASK));
+    (void)duet_gdi32_obj_put_pen(&s_obj_table, gdi32_handle_u32(h), (unsigned)style, width, (unsigned)colour);
+    return h;
 }
 
 __declspec(dllexport) HBRUSH __stdcall CreateSolidBrush(COLORREF colour)
 {
-    return (HBRUSH)(unsigned long)(GDI32_BRUSH_TAG | (colour & GDI32_COLOUR_MASK));
+    HBRUSH h = (HBRUSH)(unsigned long)(GDI32_BRUSH_TAG | (colour & GDI32_COLOUR_MASK));
+    (void)duet_gdi32_obj_put_brush(&s_obj_table, gdi32_handle_u32(h), DUET_GDI32_BS_SOLID, (unsigned)colour, 0u);
+    return h;
 }
 
 /* LOGBRUSH on i386: { UINT lbStyle; COLORREF lbColor; ULONG_PTR
  * lbHatch; } — 12 bytes. Only the solid style carries a colour we
- * can honour. */
+ * can honour on draw calls; full metadata is kept for GetObject. */
 __declspec(dllexport) HBRUSH __stdcall CreateBrushIndirect(const void* lb)
 {
     if (!lb)
         return (HBRUSH)0;
-    const unsigned* fields = (const unsigned*)lb;
+    const unsigned char* p = (const unsigned char*)lb;
+    const unsigned style = gdi32_rd32(p + 0);
+    const COLORREF colour = (COLORREF)gdi32_rd32(p + 4);
+    const unsigned hatch = gdi32_rd32(p + 8);
     /* GAP: hatch and pattern brushes fall back to their solid
-     * colour — the display list has no hatch primitive. */
-    return CreateSolidBrush((COLORREF)fields[1]);
+     * colour on draw calls — the display list has no hatch primitive. */
+    HBRUSH h = (HBRUSH)(unsigned long)(GDI32_BRUSH_TAG | (colour & GDI32_COLOUR_MASK));
+    (void)duet_gdi32_obj_put_brush(&s_obj_table, gdi32_handle_u32(h), style, (unsigned)colour, hatch);
+    return h;
 }
 
 static HFONT gdi32_create_font_core(int h, int weight, DWORD italic, DWORD charset, const char* face)
 {
     GDI32_CREATEFONT_ARGS args;
-    args.height.lo = (unsigned)(h < 0 ? -h : h);
+    args.height.lo = (h == (-2147483647 - 1)) ? 0x80000000u : (unsigned)(h < 0 ? -h : h);
     args.height.hi = 0u;
     args.font_weight.lo = (unsigned)weight;
     args.font_weight.hi = 0u;
@@ -80,32 +114,40 @@ __declspec(dllexport) HFONT __stdcall CreateFontA(int h, int w, int esc, int ori
                                                   DWORD clip_prec, DWORD quality, DWORD pitch, const char* face)
 {
     /* GAP: width, escapement, orientation, underline, strikeout, and
-     * precision/quality hints are not modelled by the kernel font registry. */
-    (void)w;
-    (void)esc;
-    (void)orient;
-    (void)underline;
-    (void)strikeout;
-    (void)out_prec;
-    (void)clip_prec;
-    (void)quality;
-    (void)pitch;
-    return gdi32_create_font_core(h, weight, italic, charset, face);
+     * precision/quality hints are not modelled by the kernel font registry;
+     * they ARE preserved in s_obj_table for GetObjectA/W introspection. */
+    HFONT font = gdi32_create_font_core(h, weight, italic, charset, face);
+    if (font)
+    {
+        Duet32LogFontA lf;
+        duet_gdi32_zero_bytes(&lf, (unsigned)sizeof(lf));
+        lf.lfHeight = h;
+        lf.lfWidth = w;
+        lf.lfEscapement = esc;
+        lf.lfOrientation = orient;
+        lf.lfWeight = weight;
+        lf.lfItalic = (unsigned char)(italic ? 1u : 0u);
+        lf.lfUnderline = (unsigned char)(underline ? 1u : 0u);
+        lf.lfStrikeOut = (unsigned char)(strikeout ? 1u : 0u);
+        lf.lfCharSet = (unsigned char)(charset & 0xFFu);
+        lf.lfOutPrecision = (unsigned char)(out_prec & 0xFFu);
+        lf.lfClipPrecision = (unsigned char)(clip_prec & 0xFFu);
+        lf.lfQuality = (unsigned char)(quality & 0xFFu);
+        lf.lfPitchAndFamily = (unsigned char)(pitch & 0xFFu);
+        if (face)
+        {
+            for (int i = 0; i < DUET_GDI32_LF_FACESIZE - 1 && face[i]; ++i)
+                lf.lfFaceName[i] = face[i];
+        }
+        (void)duet_gdi32_obj_put_font_a(&s_obj_table, gdi32_handle_u32(font), &lf);
+    }
+    return font;
 }
 
 __declspec(dllexport) HFONT __stdcall CreateFontW(int h, int w, int esc, int orient, int weight, DWORD italic,
                                                   DWORD underline, DWORD strikeout, DWORD charset, DWORD out_prec,
                                                   DWORD clip_prec, DWORD quality, DWORD pitch, const wchar_t16* face)
 {
-    (void)w;
-    (void)esc;
-    (void)orient;
-    (void)underline;
-    (void)strikeout;
-    (void)out_prec;
-    (void)clip_prec;
-    (void)quality;
-    (void)pitch;
     char ascii[32];
     int i = 0;
     if (face)
@@ -117,7 +159,32 @@ __declspec(dllexport) HFONT __stdcall CreateFontW(int h, int w, int esc, int ori
         }
     }
     ascii[i] = '\0';
-    return gdi32_create_font_core(h, weight, italic, charset, ascii);
+    HFONT font = gdi32_create_font_core(h, weight, italic, charset, ascii);
+    if (font)
+    {
+        Duet32LogFontW lf;
+        duet_gdi32_zero_bytes(&lf, (unsigned)sizeof(lf));
+        lf.lfHeight = h;
+        lf.lfWidth = w;
+        lf.lfEscapement = esc;
+        lf.lfOrientation = orient;
+        lf.lfWeight = weight;
+        lf.lfItalic = (unsigned char)(italic ? 1u : 0u);
+        lf.lfUnderline = (unsigned char)(underline ? 1u : 0u);
+        lf.lfStrikeOut = (unsigned char)(strikeout ? 1u : 0u);
+        lf.lfCharSet = (unsigned char)(charset & 0xFFu);
+        lf.lfOutPrecision = (unsigned char)(out_prec & 0xFFu);
+        lf.lfClipPrecision = (unsigned char)(clip_prec & 0xFFu);
+        lf.lfQuality = (unsigned char)(quality & 0xFFu);
+        lf.lfPitchAndFamily = (unsigned char)(pitch & 0xFFu);
+        if (face)
+        {
+            for (int j = 0; j < DUET_GDI32_LF_FACESIZE - 1 && face[j] != 0; ++j)
+                lf.lfFaceName[j] = face[j];
+        }
+        (void)duet_gdi32_obj_put_font_w(&s_obj_table, gdi32_handle_u32(font), &lf);
+    }
+    return font;
 }
 
 __declspec(dllexport) HFONT __stdcall CreateFontIndirectA(const void* lf)
@@ -125,11 +192,28 @@ __declspec(dllexport) HFONT __stdcall CreateFontIndirectA(const void* lf)
     if (!lf)
         return (HFONT)0;
     const unsigned char* p = (const unsigned char*)lf;
-    const int h = (int)gdi32_rd32(p + 0);
-    const int weight = (int)gdi32_rd32(p + 16);
-    const DWORD italic = (DWORD)p[20];
-    const DWORD charset = (DWORD)p[23];
-    return gdi32_create_font_core(h, weight, italic, charset, (const char*)(p + 28));
+    Duet32LogFontA rec;
+    duet_gdi32_zero_bytes(&rec, (unsigned)sizeof(rec));
+    rec.lfHeight = (int)gdi32_rd32(p + 0);
+    rec.lfWidth = (int)gdi32_rd32(p + 4);
+    rec.lfEscapement = (int)gdi32_rd32(p + 8);
+    rec.lfOrientation = (int)gdi32_rd32(p + 12);
+    rec.lfWeight = (int)gdi32_rd32(p + 16);
+    rec.lfItalic = p[20];
+    rec.lfUnderline = p[21];
+    rec.lfStrikeOut = p[22];
+    rec.lfCharSet = p[23];
+    rec.lfOutPrecision = p[24];
+    rec.lfClipPrecision = p[25];
+    rec.lfQuality = p[26];
+    rec.lfPitchAndFamily = p[27];
+    for (int i = 0; i < DUET_GDI32_LF_FACESIZE - 1 && p[28 + i] != 0u; ++i)
+        rec.lfFaceName[i] = (char)p[28 + i];
+    HFONT font =
+        gdi32_create_font_core(rec.lfHeight, rec.lfWeight, (DWORD)rec.lfItalic, (DWORD)rec.lfCharSet, rec.lfFaceName);
+    if (font)
+        (void)duet_gdi32_obj_put_font_a(&s_obj_table, gdi32_handle_u32(font), &rec);
+    return font;
 }
 
 __declspec(dllexport) HFONT __stdcall CreateFontIndirectW(const void* lf)
@@ -137,20 +221,36 @@ __declspec(dllexport) HFONT __stdcall CreateFontIndirectW(const void* lf)
     if (!lf)
         return (HFONT)0;
     const unsigned char* p = (const unsigned char*)lf;
-    const int h = (int)gdi32_rd32(p + 0);
-    const int weight = (int)gdi32_rd32(p + 16);
-    const DWORD italic = (DWORD)p[20];
-    const DWORD charset = (DWORD)p[23];
-    const wchar_t16* wface = (const wchar_t16*)(p + 28);
+    Duet32LogFontW rec;
+    duet_gdi32_zero_bytes(&rec, (unsigned)sizeof(rec));
+    rec.lfHeight = (int)gdi32_rd32(p + 0);
+    rec.lfWidth = (int)gdi32_rd32(p + 4);
+    rec.lfEscapement = (int)gdi32_rd32(p + 8);
+    rec.lfOrientation = (int)gdi32_rd32(p + 12);
+    rec.lfWeight = (int)gdi32_rd32(p + 16);
+    rec.lfItalic = p[20];
+    rec.lfUnderline = p[21];
+    rec.lfStrikeOut = p[22];
+    rec.lfCharSet = p[23];
+    rec.lfOutPrecision = p[24];
+    rec.lfClipPrecision = p[25];
+    rec.lfQuality = p[26];
+    rec.lfPitchAndFamily = p[27];
     char ascii[32];
     int i = 0;
-    for (; i < 31 && wface[i] != 0; ++i)
+    for (; i < DUET_GDI32_LF_FACESIZE - 1; ++i)
     {
-        const wchar_t16 c = wface[i];
+        const wchar_t16 c = (wchar_t16)gdi32_rd16(p + 28 + i * 2);
+        if (c == 0)
+            break;
+        rec.lfFaceName[i] = c;
         ascii[i] = (c > 0 && c < 0x7F) ? (char)c : '?';
     }
     ascii[i] = '\0';
-    return gdi32_create_font_core(h, weight, italic, charset, ascii);
+    HFONT font = gdi32_create_font_core(rec.lfHeight, rec.lfWeight, (DWORD)rec.lfItalic, (DWORD)rec.lfCharSet, ascii);
+    if (font)
+        (void)duet_gdi32_obj_put_font_w(&s_obj_table, gdi32_handle_u32(font), &rec);
+    return font;
 }
 
 /* Stock objects. The colour-bearing ones become real brush / pen
@@ -172,27 +272,28 @@ __declspec(dllexport) HGDIOBJ __stdcall GetStockObject(int index)
     switch (index)
     {
     case WHITE_BRUSH:
-        return (HGDIOBJ)(unsigned long)(GDI32_BRUSH_TAG | 0x00FFFFFFu);
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_WHITE_BRUSH;
     case LTGRAY_BRUSH:
-        return (HGDIOBJ)(unsigned long)(GDI32_BRUSH_TAG | 0x00C0C0C0u);
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_LTGRAY_BRUSH;
     case GRAY_BRUSH:
-        return (HGDIOBJ)(unsigned long)(GDI32_BRUSH_TAG | 0x00808080u);
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_GRAY_BRUSH;
     case DKGRAY_BRUSH:
-        return (HGDIOBJ)(unsigned long)(GDI32_BRUSH_TAG | 0x00404040u);
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_DKGRAY_BRUSH;
     case BLACK_BRUSH:
-        return (HGDIOBJ)(unsigned long)GDI32_BRUSH_TAG;
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_BLACK_BRUSH;
     case WHITE_PEN:
-        return (HGDIOBJ)(unsigned long)(GDI32_PEN_TAG | 0x00FFFFFFu);
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_WHITE_PEN;
     case BLACK_PEN:
-        return (HGDIOBJ)(unsigned long)GDI32_PEN_TAG;
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_BLACK_PEN;
     case NULL_BRUSH:
+        /* Untagged sentinels: draw calls skip on them and GetObject
+         * distinguishes BS_NULL from PS_NULL. */
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_NULL_BRUSH;
     case NULL_PEN:
-        /* A NULL brush/pen means "draw nothing"; an untagged
-         * sentinel is what the draw calls below skip on. */
-        return (HGDIOBJ)0x10005;
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_NULL_PEN;
     case SYSTEM_FONT:
     default:
-        return (HGDIOBJ)0x10004;
+        return (HGDIOBJ)(unsigned long)DUET_GDI32_STOCK_SYSTEM_FONT;
     }
 }
 
@@ -223,6 +324,14 @@ __declspec(dllexport) HGDIOBJ __stdcall SelectObject(HDC dc, HGDIOBJ obj)
         s_cur_brush = obj;
         return prev;
     }
+    if (duet_gdi32_is_rgn_handle(v))
+    {
+        if (!gdi32_is_valid_dc(dc))
+            return (HGDIOBJ)0;
+        /* GAP: region complexity is returned honestly per Win32, but
+         * display-list draw calls do not clip against a selected HRGN yet. */
+        return (HGDIOBJ)(unsigned long)(unsigned)duet_gdi32_rgn_complexity(&s_rgn_table, v);
+    }
     if (gdi32_is_kernel_tag(obj, GDI32_KTAG_FONT))
     {
         unsigned target_dc = 0u;
@@ -242,7 +351,6 @@ __declspec(dllexport) HGDIOBJ __stdcall SelectObject(HDC dc, HGDIOBJ obj)
         const int prev = duet_syscall3(SYS_GDI_SELECT_OBJECT, (unsigned)(unsigned long)dc, v, 0u);
         return prev ? (HGDIOBJ)(unsigned long)(unsigned)prev : (HGDIOBJ)0xD0FFEDu;
     }
-    /* Regions have no selectable state here. */
     return (HGDIOBJ)0;
 }
 
@@ -250,14 +358,23 @@ __declspec(dllexport) BOOL __stdcall DeleteObject(HGDIOBJ obj)
 {
     if (!obj)
         return 0;
+    const unsigned v = gdi32_handle_u32(obj);
+    if (duet_gdi32_is_rgn_handle(v))
+        return duet_gdi32_rgn_delete(&s_rgn_table, v) ? 1 : 0;
     if (gdi32_is_kernel_tag(obj, GDI32_KTAG_BITMAP))
     {
+        (void)duet_gdi32_obj_remove(&s_obj_table, v);
         (void)gdi32_release_dibsection((HBITMAP)obj);
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, (unsigned)(unsigned long)obj) ? 1 : 0;
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
     }
     if (gdi32_is_kernel_tag(obj, GDI32_KTAG_FONT))
-        return duet_syscall1(SYS_GDI_DELETE_OBJECT, (unsigned)(unsigned long)obj) ? 1 : 0;
-    /* Self-describing handles and stock sentinels own no kernel memory. */
+    {
+        (void)duet_gdi32_obj_remove(&s_obj_table, v);
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
+    }
+    /* Self-describing pen/brush handles drop their metadata slot (stock
+     * objects remain introspectable via stock fallback); no kernel memory. */
+    (void)duet_gdi32_obj_remove(&s_obj_table, v);
     return 1;
 }
 
@@ -343,6 +460,8 @@ __declspec(dllexport) BOOL __stdcall DeleteDC(HDC dc)
 {
     if (!dc)
         return 0;
+    duet_gdi32_dc_release(&s_dc_states, gdi32_handle_u32(dc));
+    gdi32_savedc_purge_dc(dc);
     if (gdi32_hwnd_from_hdc(dc) != (HWND)0)
         return 1;
     return duet_syscall1(SYS_GDI_DELETE_DC, (unsigned)(unsigned long)dc) ? 1 : 0;
@@ -352,8 +471,11 @@ __declspec(dllexport) HBITMAP __stdcall CreateCompatibleBitmap(HDC dc, int w, in
 {
     if (w <= 0 || h <= 0)
         return (HBITMAP)0;
-    return (HBITMAP)(unsigned long)(unsigned)duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, (unsigned)(unsigned long)dc,
-                                                           (unsigned)w, (unsigned)h);
+    HBITMAP bmp = (HBITMAP)(unsigned long)(unsigned)duet_syscall3(
+        SYS_GDI_CREATE_COMPAT_BITMAP, (unsigned)(unsigned long)dc, (unsigned)w, (unsigned)h);
+    if (bmp)
+        (void)duet_gdi32_obj_put_bitmap(&s_obj_table, gdi32_handle_u32(bmp), w, h, 1u, 32u);
+    return bmp;
 }
 
 /* GAP: 32bpp initial bits only — a 24bpp DDB's WORD-aligned rows do not
@@ -365,6 +487,7 @@ __declspec(dllexport) HBITMAP __stdcall CreateBitmap(int w, int h, UINT planes, 
     HBITMAP bmp = CreateCompatibleBitmap((HDC)0, w, h);
     if (!bmp)
         return (HBITMAP)0;
+    (void)duet_gdi32_obj_put_bitmap(&s_obj_table, gdi32_handle_u32(bmp), w, h, planes, bpp ? bpp : 32u);
     if (bits && bpp == 32u)
         (void)gdi32_push_dibits(bmp, bits, w, -h, 32u);
     return bmp;
@@ -475,7 +598,7 @@ __declspec(dllexport) BOOL __stdcall MoveToEx(HDC dc, int x, int y, void* prev)
     return 1;
 }
 
-static BOOL gdi32_line_core(HWND hwnd, INT x0, INT y0, INT x1, INT y1, COLORREF colour)
+static __attribute__((noinline)) BOOL gdi32_line_core(HWND hwnd, INT x0, INT y0, INT x1, INT y1, COLORREF colour)
 {
     return duet_syscall6(SYS_GDI_LINE, (unsigned)(unsigned long)hwnd, (unsigned)x0, (unsigned)y0, (unsigned)x1,
                          (unsigned)y1, (unsigned)colour)
@@ -527,19 +650,55 @@ __declspec(dllexport) BOOL __stdcall Polygon(HDC dc, const void* points, int cou
     return gdi32_line_core(hwnd, p[count - 1].x, p[count - 1].y, p[0].x, p[0].y, gdi32_pen_colour());
 }
 
-/* STUB: no arc primitive exists in the display list; the call is
- * accepted so a caller's error path stays quiet and nothing draws. */
-__declspec(dllexport) BOOL __stdcall Arc(HDC dc, int a, int b, int c, int d, int e, int f, int g, int h)
+/* Keep 64-bit arc discretization out of any stack frame that inlines
+ * duet_syscall6 so clang never pins EBP around SYS_GDI_LINE. */
+static __attribute__((noinline)) int gdi32_arc_points(int left, int top, int right, int bottom, int xr1, int yr1,
+                                                      int xr2, int yr2, Duet32Point* pts, int cap)
 {
-    (void)dc;
-    (void)a;
-    (void)b;
-    (void)c;
-    (void)d;
-    (void)e;
-    (void)f;
-    (void)g;
-    (void)h;
+    return duet_gdi32_arc_build_points(left, top, right, bottom, xr1, yr1, xr2, yr2, pts, cap);
+}
+
+__declspec(dllexport) BOOL __stdcall Arc(HDC dc, int left, int top, int right, int bottom, int xr1, int yr1, int xr2,
+                                         int yr2)
+{
+    const int is_mem = gdi32_is_memdc(dc);
+    HWND hwnd = is_mem ? (HWND)0 : gdi32_hwnd_from_hdc(dc);
+    if (!is_mem && !hwnd)
+        return 0;
+
+    Duet32Point pts[DUET_GDI32_ARC_MAX_POINTS];
+    const int n = gdi32_arc_points(left, top, right, bottom, xr1, yr1, xr2, yr2, pts, DUET_GDI32_ARC_MAX_POINTS);
+    if (n < 2)
+        return 0;
+
+    if (is_mem)
+    {
+        /* Win32 Arc must not modify the DC's current position: capture and
+         * restore it around the MoveToEx / LineTo segment replay. */
+        const unsigned dc_u32 = gdi32_handle_u32(dc);
+        POINT saved_pt = {0, 0};
+        if (!duet_syscall4(SYS_GDI_MOVE_TO_EX, dc_u32, (unsigned)pts[0].x, (unsigned)pts[0].y,
+                           (unsigned)(unsigned long)&saved_pt))
+            return 0;
+        BOOL ok = 1;
+        for (int i = 1; i < n; ++i)
+        {
+            if (!duet_syscall3(SYS_GDI_LINE_TO, dc_u32, (unsigned)pts[i].x, (unsigned)pts[i].y))
+            {
+                ok = 0;
+                break;
+            }
+        }
+        (void)duet_syscall4(SYS_GDI_MOVE_TO_EX, dc_u32, (unsigned)saved_pt.x, (unsigned)saved_pt.y, 0u);
+        return ok;
+    }
+
+    const COLORREF colour = gdi32_pen_colour();
+    for (int i = 1; i < n; ++i)
+    {
+        if (!gdi32_line_core(hwnd, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, colour))
+            return 0;
+    }
     return 1;
 }
 
@@ -553,15 +712,73 @@ __declspec(dllexport) COLORREF __stdcall SetPixel(HDC dc, int x, int y, COLORREF
     return colour;
 }
 
-/* STUB: the display list records primitives rather than a readable
- * pixel buffer, so there is nothing to sample. CLR_INVALID is the
- * Win32 failure value, which is the honest answer. */
+static __attribute__((noinline)) int gdi32_read_1x1_bgra(unsigned bmp_u32, unsigned char out_bgra[4])
+{
+    return duet_syscall6(SYS_GDI_GET_DIBITS, bmp_u32, (unsigned)(unsigned long)out_bgra, 1u, (unsigned)-1, 32u, 4u);
+}
+
 __declspec(dllexport) COLORREF __stdcall GetPixel(HDC dc, int x, int y)
 {
-    (void)dc;
-    (void)x;
-    (void)y;
-    return (COLORREF)-1;
+    if (!gdi32_is_memdc(dc))
+    {
+        /* GAP: window DCs record compositor display-list primitives rather
+         * than a readable pixel buffer, so there is nothing to sample.
+         * CLR_INVALID is the honest Win32 result. */
+        return (COLORREF)DUET_GDI32_CLR_INVALID;
+    }
+    if (!duet_gdi32_pixel_coords_valid(x, y))
+        return (COLORREF)DUET_GDI32_CLR_INVALID;
+
+    /* Flush caller-written DIB sections before sampling, matching BitBlt. */
+    gdi32_flush_dibsections();
+
+    /* Blit the single target pixel (x, y) into a 1x1 scratch surface and
+     * read it back via SYS_GDI_GET_DIBITS, bypassing s_obj_table and
+     * releasing both kernel handles before returning. */
+    const unsigned tmp_dc = (unsigned)duet_syscall1(SYS_GDI_CREATE_COMPAT_DC, 0u);
+    if (tmp_dc == 0u)
+        return (COLORREF)DUET_GDI32_CLR_INVALID;
+
+    const unsigned tmp_bmp = (unsigned)duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, tmp_dc, 1u, 1u);
+    if (tmp_bmp == 0u)
+    {
+        (void)duet_syscall1(SYS_GDI_DELETE_DC, tmp_dc);
+        return (COLORREF)DUET_GDI32_CLR_INVALID;
+    }
+
+    COLORREF result = (COLORREF)DUET_GDI32_CLR_INVALID;
+    (void)duet_syscall3(SYS_GDI_SELECT_OBJECT, tmp_dc, tmp_bmp, 0u);
+
+    GDI32_BITBLT_ARGS args;
+    args.hdc_dst.lo = tmp_dc;
+    args.hdc_dst.hi = 0u;
+    args.x.lo = 0u;
+    args.x.hi = 0u;
+    args.y.lo = 0u;
+    args.y.hi = 0u;
+    args.cx.lo = 1u;
+    args.cx.hi = 0u;
+    args.cy.lo = 1u;
+    args.cy.hi = 0u;
+    args.hdc_src.lo = gdi32_handle_u32(dc);
+    args.hdc_src.hi = 0u;
+    args.x1.lo = (unsigned)x;
+    args.x1.hi = 0u;
+    args.y1.lo = (unsigned)y;
+    args.y1.hi = 0u;
+    args.rop.lo = 0x00CC0020u; /* SRCCOPY */
+    args.rop.hi = 0u;
+
+    if (duet_syscall1(SYS_GDI_BITBLT_DC, (unsigned)(unsigned long)&args))
+    {
+        unsigned char bgra[4] = {0u, 0u, 0u, 0u};
+        if (gdi32_read_1x1_bgra(tmp_bmp, bgra) == 1)
+            result = (COLORREF)duet_gdi32_bgra_to_colorref(bgra);
+    }
+
+    (void)duet_syscall1(SYS_GDI_DELETE_DC, tmp_dc);
+    (void)duet_syscall1(SYS_GDI_DELETE_OBJECT, tmp_bmp);
+    return result;
 }
 
 /* ------------------------------------------------------------------
@@ -585,7 +802,7 @@ static unsigned gdi32_strnlen(const char* s, int len)
     return n;
 }
 
-static BOOL gdi32_text_core(unsigned target_dc, INT x, INT y, const char* text, unsigned len)
+static __attribute__((noinline)) BOOL gdi32_text_core(unsigned target_dc, INT x, INT y, const char* text, unsigned len)
 {
     return duet_syscall6(SYS_GDI_TEXT_OUT, target_dc, (unsigned)x, (unsigned)y, (unsigned)(unsigned long)text, len,
                          (unsigned)s_text_colour)
@@ -600,12 +817,106 @@ static unsigned gdi32_text_target(HDC dc)
     return (unsigned)(unsigned long)gdi32_hwnd_from_hdc(dc);
 }
 
+static void gdi32_font_metrics(unsigned target_dc, int* out_w, int* out_h, int* out_ascent)
+{
+    unsigned char tm[60];
+    duet_gdi32_zero_bytes(tm, (unsigned)sizeof(tm));
+    if (duet_syscall2(SYS_GDI_GET_TEXT_METRICS, target_dc, (unsigned)(unsigned long)tm))
+    {
+        const int h = (int)gdi32_rd32(tm + 0);
+        const int asc = (int)gdi32_rd32(tm + 4);
+        const int w = (int)gdi32_rd32(tm + 20);
+        if (w > 0 && h > 0)
+        {
+            *out_w = w;
+            *out_h = h;
+            *out_ascent = (asc > 0) ? asc : h;
+            return;
+        }
+    }
+    *out_w = 8;
+    *out_h = 8;
+    *out_ascent = 8;
+}
+
+static __attribute__((noinline)) void gdi32_compute_text_pos(unsigned align, int anchor_x, int anchor_y, int text_w,
+                                                             int text_h, int ascent, int* out_x, int* out_y)
+{
+    duet_gdi32_apply_text_align(align, anchor_x, anchor_y, text_w, text_h, ascent, out_x, out_y);
+}
+
+static BOOL gdi32_text_aligned(HDC dc, unsigned target, int x, int y, const char* text, unsigned len)
+{
+    unsigned align = duet_gdi32_dc_get_text_align(&s_dc_states, gdi32_handle_u32(dc));
+    if (align == DUET_GDI32_GDI_ERROR)
+        align = 0u;
+
+    int cw = 8;
+    int ch = 8;
+    int asc = 8;
+    int text_w = 0;
+    if (align != 0u)
+    {
+        gdi32_font_metrics(target, &cw, &ch, &asc);
+        const unsigned max_chars = (cw > 0) ? (2147483647u / (unsigned)cw) : 0u;
+        text_w = (len <= max_chars) ? (int)(len * (unsigned)cw) : 2147483647;
+    }
+
+    int anchor_x = x;
+    int anchor_y = y;
+    const int update_cp = ((align & DUET_GDI32_TA_UPDATECP) != 0u) ? 1 : 0;
+    if (update_cp)
+    {
+        if (gdi32_is_memdc(dc))
+        {
+            POINT cp = {0, 0};
+            if (duet_syscall4(SYS_GDI_MOVE_TO_EX, gdi32_handle_u32(dc), 0u, 0u, (unsigned)(unsigned long)&cp))
+            {
+                anchor_x = cp.x;
+                anchor_y = cp.y;
+            }
+        }
+        else
+        {
+            anchor_x = s_cur_x;
+            anchor_y = s_cur_y;
+        }
+    }
+
+    int draw_x = anchor_x;
+    int draw_y = anchor_y;
+    if (align != 0u)
+        gdi32_compute_text_pos(align, anchor_x, anchor_y, text_w, ch, asc, &draw_x, &draw_y);
+
+    const BOOL ok = gdi32_text_core(target, draw_x, draw_y, text, len);
+    if (update_cp)
+    {
+        int next_x = anchor_x;
+        if (ok)
+        {
+            const unsigned horz = align & DUET_GDI32_TA_HORZ_MASK;
+            if (horz == DUET_GDI32_TA_LEFT)
+                next_x = duet_gdi32_clamp_i32((long long)anchor_x + (long long)text_w);
+            else if (horz == DUET_GDI32_TA_RIGHT)
+                next_x = draw_x;
+        }
+        if (gdi32_is_memdc(dc))
+            (void)duet_syscall4(SYS_GDI_MOVE_TO_EX, gdi32_handle_u32(dc), (unsigned)next_x, (unsigned)anchor_y, 0u);
+        else
+        {
+            s_cur_x = next_x;
+            s_cur_y = anchor_y;
+        }
+    }
+    return ok;
+}
+
 __declspec(dllexport) BOOL __stdcall TextOutA(HDC dc, int x, int y, const char* text, int len)
 {
     const unsigned target = gdi32_text_target(dc);
     if (!target || !text)
         return 0;
-    return gdi32_text_core(target, x, y, text, gdi32_strnlen(text, len));
+    return gdi32_text_aligned(dc, target, x, y, text, gdi32_strnlen(text, len));
 }
 
 __declspec(dllexport) BOOL __stdcall TextOutW(HDC dc, int x, int y, const wchar_t16* text, int len)
@@ -623,7 +934,7 @@ __declspec(dllexport) BOOL __stdcall TextOutW(HDC dc, int x, int y, const wchar_
         buf[n] = (c > 0 && c < 0x7F) ? (char)c : '?';
     }
     buf[n] = '\0';
-    return gdi32_text_core(target, x, y, buf, n);
+    return gdi32_text_aligned(dc, target, x, y, buf, n);
 }
 
 /* DrawText anchors at the rect's top-left. GAP: no word wrap, no
@@ -677,8 +988,6 @@ __declspec(dllexport) COLORREF __stdcall SetBkColor(HDC dc, COLORREF colour)
 }
 
 #define TRANSPARENT 1
-#define TA_LEFT 0
-#define MM_TEXT 1
 
 /* GAP: window-DC text is always transparent; memory DCs honour
  * TRANSPARENT / OPAQUE via SYS_GDI_SET_BK_MODE. */
@@ -689,21 +998,34 @@ __declspec(dllexport) INT __stdcall SetBkMode(HDC dc, int mode)
     return TRANSPARENT;
 }
 
-/* STUB: text alignment and mapping mode have no effect on the display
- * list's fixed top-left, device-units text primitive. Each returns the
- * Win32 default so a save/restore pair is not misled. */
 __declspec(dllexport) UINT __stdcall SetTextAlign(HDC dc, UINT mode)
 {
-    (void)dc;
-    (void)mode;
-    return TA_LEFT;
+    if (!gdi32_is_valid_dc(dc))
+        return (UINT)DUET_GDI32_GDI_ERROR;
+    return (UINT)duet_gdi32_dc_set_text_align(&s_dc_states, gdi32_handle_u32(dc), (unsigned)mode);
 }
 
+__declspec(dllexport) UINT __stdcall GetTextAlign(HDC dc)
+{
+    if (!gdi32_is_valid_dc(dc))
+        return (UINT)DUET_GDI32_GDI_ERROR;
+    return (UINT)duet_gdi32_dc_get_text_align(&s_dc_states, gdi32_handle_u32(dc));
+}
+
+/* GAP: non-MM_TEXT logical-to-device coordinate scaling is not applied to
+ * display-list primitives yet; revisit when SetWindowExtEx/SetViewportExtEx land. */
 __declspec(dllexport) INT __stdcall SetMapMode(HDC dc, int mode)
 {
-    (void)dc;
-    (void)mode;
-    return MM_TEXT;
+    if (!gdi32_is_valid_dc(dc))
+        return 0;
+    return duet_gdi32_dc_set_map_mode(&s_dc_states, gdi32_handle_u32(dc), mode);
+}
+
+__declspec(dllexport) INT __stdcall GetMapMode(HDC dc)
+{
+    if (!gdi32_is_valid_dc(dc))
+        return 0;
+    return duet_gdi32_dc_get_map_mode(&s_dc_states, gdi32_handle_u32(dc));
 }
 
 /* ------------------------------------------------------------------
@@ -742,22 +1064,14 @@ __declspec(dllexport) INT __stdcall GetDeviceCaps(HDC dc, int index)
     }
 }
 
-/* STUB: object introspection needs the allocation table this port
- * does not keep, so GetObject reports "no data written". */
 __declspec(dllexport) INT __stdcall GetObjectA(HGDIOBJ obj, int cb, void* out)
 {
-    (void)obj;
-    (void)cb;
-    (void)out;
-    return 0;
+    return duet_gdi32_obj_get_a(&s_obj_table, gdi32_handle_u32(obj), cb, out);
 }
 
 __declspec(dllexport) INT __stdcall GetObjectW(HGDIOBJ obj, int cb, void* out)
 {
-    (void)obj;
-    (void)cb;
-    (void)out;
-    return 0;
+    return duet_gdi32_obj_get_w(&s_obj_table, gdi32_handle_u32(obj), cb, out);
 }
 
 static unsigned gdi32_blit_dst_handle(HDC dst)
@@ -872,6 +1186,7 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBSection(HDC dc, const void* bmi
                                                   GDI32_PAGE_READWRITE, 0u);
     if (base == 0u)
     {
+        (void)duet_gdi32_obj_remove(&s_obj_table, gdi32_handle_u32(bmp));
         (void)duet_syscall1(SYS_GDI_DELETE_OBJECT, (unsigned)(unsigned long)bmp);
         return (HBITMAP)0;
     }
@@ -882,6 +1197,17 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBSection(HDC dc, const void* bmi
     slot->w = w;
     slot->h = h;
     slot->bpp = bpp;
+    {
+        const unsigned char* hdr = (const unsigned char*)bmi;
+        const unsigned comp = gdi32_rd32(hdr + 16);
+        const unsigned img_sz = gdi32_rd32(hdr + 20);
+        const int xppm = (int)gdi32_rd32(hdr + 24);
+        const int yppm = (int)gdi32_rd32(hdr + 28);
+        const unsigned clr_used = gdi32_rd32(hdr + 32);
+        const unsigned clr_imp = gdi32_rd32(hdr + 36);
+        (void)duet_gdi32_obj_put_dibsection(&s_obj_table, gdi32_handle_u32(bmp), w, h, bpp, gdi32_dib_stride(w, bpp),
+                                            img_sz ? img_sz : need, comp, xppm, yppm, clr_used, clr_imp, base);
+    }
     if (bits)
         *bits = slot->bits;
     return bmp;
@@ -950,61 +1276,156 @@ __declspec(dllexport) HPEN __stdcall ExtCreatePen(DWORD style, DWORD width, cons
     if (!lb)
         return (HPEN)0;
     /* LOGBRUSH again: { lbStyle, lbColor, lbHatch }. */
-    const unsigned* fields = (const unsigned*)lb;
-    return CreatePen((int)style, (int)width, (COLORREF)fields[1]);
+    const unsigned char* p = (const unsigned char*)lb;
+    return CreatePen((int)style, (int)width, (COLORREF)gdi32_rd32(p + 4));
 }
 
-/* STUB: clipping regions are not modelled — the compositor clips
- * every primitive to the client rect and nothing finer. */
+__declspec(dllexport) HRGN __stdcall CreateRectRgn(int left, int top, int right, int bottom)
+{
+    return (HRGN)(unsigned long)duet_gdi32_rgn_create_rect(&s_rgn_table, left, top, right, bottom);
+}
+
 __declspec(dllexport) HRGN __stdcall CreateRectRgnIndirect(const void* rect)
 {
-    (void)rect;
-    return (HRGN)0x10006;
+    if (!rect)
+        return (HRGN)0;
+    const unsigned char* p = (const unsigned char*)rect;
+    Duet32Rect rc;
+    rc.left = (int)gdi32_rd32(p + 0);
+    rc.top = (int)gdi32_rd32(p + 4);
+    rc.right = (int)gdi32_rd32(p + 8);
+    rc.bottom = (int)gdi32_rd32(p + 12);
+    return (HRGN)(unsigned long)duet_gdi32_rgn_create_rect_indirect(&s_rgn_table, &rc);
 }
 
-/* SaveDC / RestoreDC snapshot the DC state this port actually keeps:
- * pen, brush, text and background colour, and the current point.
- * That covers the save-draw-restore idiom around a WM_PAINT
- * handler, which is the only use these see. */
-static struct
+__declspec(dllexport) INT __stdcall GetRgnBox(HRGN hrgn, void* lprc)
 {
+    if (!lprc)
+        return DUET_GDI32_RGN_ERROR;
+    Duet32Rect box;
+    const int kind = duet_gdi32_rgn_get_box(&s_rgn_table, gdi32_handle_u32(hrgn), &box);
+    if (kind == DUET_GDI32_RGN_ERROR)
+        return DUET_GDI32_RGN_ERROR;
+    RECT* out = (RECT*)lprc;
+    out->left = box.left;
+    out->top = box.top;
+    out->right = box.right;
+    out->bottom = box.bottom;
+    return kind;
+}
+
+/* SaveDC / RestoreDC snapshot the DC state this port keeps: pen,
+ * brush, text and background colour, current point, text alignment,
+ * and mapping mode, with bounded per-DC nesting. */
+#define GDI32_SAVE_STACK_DEPTH 8
+
+typedef struct
+{
+    HDC dc;
+    int level;
     HGDIOBJ pen;
     HGDIOBJ brush;
     COLORREF text_colour;
     COLORREF bk_colour;
     INT cur_x;
     INT cur_y;
-    int valid;
-} s_dc_saved;
+    UINT text_align;
+    INT map_mode;
+} GDI32_DC_SAVE;
+
+static GDI32_DC_SAVE s_save_stack[GDI32_SAVE_STACK_DEPTH];
+static int s_save_count = 0;
+
+static void gdi32_savedc_purge_dc(HDC dc)
+{
+    int dst = 0;
+    for (int i = 0; i < s_save_count; ++i)
+    {
+        if (s_save_stack[i].dc != dc)
+        {
+            if (dst != i)
+                s_save_stack[dst] = s_save_stack[i];
+            ++dst;
+        }
+    }
+    s_save_count = dst;
+}
 
 __declspec(dllexport) INT __stdcall SaveDC(HDC dc)
 {
-    (void)dc;
-    s_dc_saved.pen = s_cur_pen;
-    s_dc_saved.brush = s_cur_brush;
-    s_dc_saved.text_colour = s_text_colour;
-    s_dc_saved.bk_colour = s_bk_colour;
-    s_dc_saved.cur_x = s_cur_x;
-    s_dc_saved.cur_y = s_cur_y;
-    s_dc_saved.valid = 1;
-    /* GAP: one save slot, so nested SaveDC calls collapse onto each
-     * other and only depth 1 restores correctly. Revisit if a PE is
-     * seen nesting them. */
-    return 1;
+    if (!gdi32_is_valid_dc(dc) || s_save_count >= GDI32_SAVE_STACK_DEPTH)
+        return 0;
+    int dc_level = 1;
+    for (int i = 0; i < s_save_count; ++i)
+    {
+        if (s_save_stack[i].dc == dc)
+            ++dc_level;
+    }
+    GDI32_DC_SAVE* slot = &s_save_stack[s_save_count++];
+    slot->dc = dc;
+    slot->level = dc_level;
+    slot->pen = s_cur_pen;
+    slot->brush = s_cur_brush;
+    slot->text_colour = s_text_colour;
+    slot->bk_colour = s_bk_colour;
+    slot->cur_x = s_cur_x;
+    slot->cur_y = s_cur_y;
+    slot->text_align = duet_gdi32_dc_get_text_align(&s_dc_states, gdi32_handle_u32(dc));
+    if (slot->text_align == DUET_GDI32_GDI_ERROR)
+        slot->text_align = 0u;
+    slot->map_mode = duet_gdi32_dc_get_map_mode(&s_dc_states, gdi32_handle_u32(dc));
+    if (slot->map_mode == 0)
+        slot->map_mode = DUET_GDI32_MM_TEXT;
+    return dc_level;
 }
 
 __declspec(dllexport) BOOL __stdcall RestoreDC(HDC dc, int saved)
 {
-    (void)dc;
-    (void)saved;
-    if (!s_dc_saved.valid)
+    if (!gdi32_is_valid_dc(dc) || saved == 0)
         return 0;
-    s_cur_pen = s_dc_saved.pen;
-    s_cur_brush = s_dc_saved.brush;
-    s_text_colour = s_dc_saved.text_colour;
-    s_bk_colour = s_dc_saved.bk_colour;
-    s_cur_x = s_dc_saved.cur_x;
-    s_cur_y = s_dc_saved.cur_y;
-    s_dc_saved.valid = 0;
+    int dc_depth = 0;
+    for (int i = 0; i < s_save_count; ++i)
+    {
+        if (s_save_stack[i].dc == dc)
+            ++dc_depth;
+    }
+    if (dc_depth == 0)
+        return 0;
+    const int target_level = (saved < 0) ? (dc_depth + saved + 1) : saved;
+    if (target_level < 1 || target_level > dc_depth)
+        return 0;
+
+    int found = -1;
+    for (int i = 0; i < s_save_count; ++i)
+    {
+        if (s_save_stack[i].dc == dc && s_save_stack[i].level == target_level)
+        {
+            found = i;
+            break;
+        }
+    }
+    if (found < 0)
+        return 0;
+
+    s_cur_pen = s_save_stack[found].pen;
+    s_cur_brush = s_save_stack[found].brush;
+    s_text_colour = s_save_stack[found].text_colour;
+    s_bk_colour = s_save_stack[found].bk_colour;
+    s_cur_x = s_save_stack[found].cur_x;
+    s_cur_y = s_save_stack[found].cur_y;
+    (void)duet_gdi32_dc_set_text_align(&s_dc_states, gdi32_handle_u32(dc), s_save_stack[found].text_align);
+    (void)duet_gdi32_dc_set_map_mode(&s_dc_states, gdi32_handle_u32(dc), s_save_stack[found].map_mode);
+
+    int dst = 0;
+    for (int i = 0; i < s_save_count; ++i)
+    {
+        if (!(s_save_stack[i].dc == dc && s_save_stack[i].level >= target_level))
+        {
+            if (dst != i)
+                s_save_stack[dst] = s_save_stack[i];
+            ++dst;
+        }
+    }
+    s_save_count = dst;
     return 1;
 }
