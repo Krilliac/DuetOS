@@ -1134,3 +1134,11 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# Intel HWP EPP clamping and IA32_HWP_REQUEST bitfield composition
+# (kernel/arch/x86_64/cpu_sensor_math.h).
+add_host_test(cpufreq_epp)
+
+# Thermal and battery policy evaluator with hysteresis and AC gating
+# (kernel/drivers/power/thermal_battery_policy.h).
+add_host_test(thermal_battery_policy)
