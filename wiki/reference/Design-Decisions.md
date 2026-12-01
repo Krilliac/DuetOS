@@ -14829,7 +14829,33 @@ _2026-08-13_
 - **Revisit when:** Classic L2CAP signaling, RFCOMM, or GATT service discovery
   parsers are added on top of ACL transport.
 
-## 071 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
+## 071 — Kernel service-runtime lookups classify from one state load
+
+- **Scope:** `kernel/core/service_runtime.cpp`
+- **Decision:** `ServiceRuntimeKernelLookupV1` performs a single acquire
+  load of `ServiceRuntimeV1::state` and returns both the runtime pointer
+  and the classified `ServiceRuntimeStatusV1`. The three kernel entry
+  points (`…DeferAcceptedProcessKernelV1`,
+  `…DriveDeferredAcceptedKernelV1`, `…DriveExitReapKernelV1`) consume
+  that status; none of them re-reads `state`.
+- **Why:** the previous shape looked the runtime up, then re-loaded
+  `state` to classify a null result. `state` legally advances
+  `Initializing -> Open` concurrently, so an init landing between the two
+  loads made the classifier observe `Open`, fall past every known-state
+  arm, and return `CorruptState` — panicking the reaper with "service
+  runtime rejected deferred endpoint maintenance". Intermittent by
+  construction: it fired only when the reaper's two loads straddled the
+  release store publishing `Open`.
+- **Rules out / defers:** any future entry point that re-derives runtime
+  state after a failed lookup. A caller needing the state must take it
+  from the returned status. `test-service-runtime-owner-contract.py`
+  pins the single-load property so the shape cannot regress.
+- **Verification boundary:** the acquire load pairs with the release
+  store in `InitializeRuntime`, so observing `Open` guarantees the
+  `initialized` marker is visible. Fail-closed behaviour and every
+  status/directory/endpoint failure tuple are unchanged.
+
+## 072 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
 
 - **Date:** 2026-12-01
 - **Decision:** Replace the FH3 pass-through in `vcruntime140!__CxxFrameHandler4`
@@ -14856,7 +14882,7 @@ _2026-08-13_
   `vcruntime140`, or full SDDL parsing / Win32 token projection is backed by
   kernel security descriptors.
 
-## 072 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
+## 073 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
 
 - **Date:** 2026-11-30
 - **Scope:** `kernel/drivers/video/titlebar_buttons.h`,
