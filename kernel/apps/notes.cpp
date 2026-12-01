@@ -955,17 +955,15 @@ void NotesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 u32 ClickToBufferIndex(u32 sx, u32 sy)
 {
     constexpr u32 kPad = 4;
-    constexpr u32 kBorder = 2;
-    constexpr u32 kTitleH = 22;
-    duetos::u32 wx = 0, wy = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_handle, &wx, &wy, nullptr, nullptr))
+    duetos::u32 client_x = 0, client_y = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_handle, &client_x, &client_y, nullptr, nullptr))
         return g_len;
-    const u32 content_x = wx + kBorder;
+    const u32 content_x = client_x;
     // Pass D: editor area sits BELOW the toolbar; offset the
     // content origin so screen clicks land on the right buffer
     // row even after the toolbar has eaten the top kToolbarH
     // pixels of the client area.
-    const u32 content_y = wy + kTitleH + kBorder + kToolbarH;
+    const u32 content_y = client_y + kToolbarH;
     if (sx < content_x + kPad || sy < content_y + kPad)
         return 0;
     const u32 cx_in_content = sx - content_x - kPad;
@@ -1121,25 +1119,20 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_handle == duetos::drivers::video::kWindowInvalid)
         return;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_handle, &client_x, &client_y, &client_w, &client_h))
         return;
-    // Title bar is 22 px; client origin sits below it. Toolbar
-    // bounds are set in client-relative coords so the widget
-    // dispatch path needs cursor coords in the same frame.
-    constexpr duetos::u32 kTitleH = 22U;
-    if (wh <= kTitleH)
+    if (client_w == 0 || client_h == 0)
         return;
-    const duetos::u32 client_y = wy + kTitleH;
-    const duetos::u32 client_h = wh - kTitleH;
-    RebindToolbarBounds(wx, client_y, ww, client_h);
+    RebindToolbarBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
     const bool release_edge = !left_down && g_prev_left_down;
     g_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const bool inside_window =
+        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0u, 0u};

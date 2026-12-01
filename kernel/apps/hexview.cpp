@@ -333,10 +333,61 @@ bool LoadByPath(const char* path)
     return true;
 }
 
-// Static strings for the Open dialog — must outlive the dialog
-// callback (which fires asynchronously from the kbd-reader thread).
+// Static strings for the Open and Go-To-Offset dialogs — must outlive
+// the dialog callback (which fires asynchronously from the kbd-reader
+// thread).
 static constexpr char kOpenTitle[] = "OPEN FILE";
 static constexpr char kOpenPrompt[] = "Path (e.g. /HELLO.TXT or /SUB/INNER.TXT):";
+static constexpr char kGotoTitle[] = "GO TO OFFSET";
+static constexpr char kGotoPrompt[] = "Byte offset (hex 0x... or decimal):";
+
+// Parse an unsigned 32-bit byte offset in either hex ("0x1A0" / "0X1a0")
+// or decimal ("416"), ignoring leading/trailing whitespace. Rejects empty
+// strings, non-digit trailing garbage, and 32-bit overflow.
+bool ParseHexOrDecOffset(const char* text, u32* out_offset)
+{
+    if (text == nullptr || out_offset == nullptr)
+        return false;
+    u32 i = 0;
+    while (text[i] == ' ' || text[i] == '\t')
+        ++i;
+    if (text[i] == '\0')
+        return false;
+
+    bool hex = false;
+    if (text[i] == '0' && (text[i + 1] == 'x' || text[i + 1] == 'X'))
+    {
+        hex = true;
+        i += 2;
+    }
+
+    u64 acc = 0;
+    u32 digits = 0;
+    while (text[i] != '\0' && text[i] != ' ' && text[i] != '\t')
+    {
+        const char ch = text[i];
+        u32 d = 0;
+        if (ch >= '0' && ch <= '9')
+            d = static_cast<u32>(ch - '0');
+        else if (hex && ch >= 'a' && ch <= 'f')
+            d = static_cast<u32>(10 + (ch - 'a'));
+        else if (hex && ch >= 'A' && ch <= 'F')
+            d = static_cast<u32>(10 + (ch - 'A'));
+        else
+            return false;
+        acc = acc * (hex ? 16ULL : 10ULL) + d;
+        if (acc > 0xFFFFFFFFULL)
+            return false;
+        ++digits;
+        ++i;
+    }
+    while (text[i] == ' ' || text[i] == '\t')
+        ++i;
+    if (digits == 0 || text[i] != '\0')
+        return false;
+    *out_offset = static_cast<u32>(acc);
+    return true;
+}
 
 // Callback fired by the dialog system once the user presses OK or
 // Cancel. Runs from the kbd-reader thread, outside compositor lock.
@@ -350,6 +401,29 @@ void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text
     }
     LoadByPath(text);
     // Request a repaint so the new bytes appear immediately.
+    duetos::drivers::video::WindowInvalidate(g_state.handle);
+}
+
+void OnGotoDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
+{
+    if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
+        return;
+    u32 offset = 0;
+    if (!ParseHexOrDecOffset(text, &offset))
+    {
+        duetos::drivers::video::NotifyShow("hexview: bad offset (use 0x... or decimal)");
+        return;
+    }
+    const u32 total_rows = (g_state.bytes_len + kBytesPerRow - 1) / kBytesPerRow;
+    if (total_rows == 0)
+    {
+        g_state.row_offset = 0;
+    }
+    else
+    {
+        const u32 target_row = offset / kBytesPerRow;
+        g_state.row_offset = (target_row < total_rows) ? target_row : (total_rows - 1);
+    }
     duetos::drivers::video::WindowInvalidate(g_state.handle);
 }
 
@@ -585,7 +659,7 @@ void RefreshHexviewHeader()
 void RefreshHexviewFooter()
 {
     static const char kEmptyHint[] = "O=OPEN  N/P=NEXT/PREV  R=RESCAN  WHEEL=SCROLL";
-    static const char kActiveHint[] = "O=OPEN  N/P=FILE  J/K=ROW  PG=PAGE  HOME/END  R=RELOAD  WHEEL=SCROLL";
+    static const char kActiveHint[] = "O=OPEN  G=GOTO  N/P=FILE  J/K=ROW  PG=PAGE  HOME/END  R=RELOAD";
     const char* src = (g_state.bytes == nullptr || g_state.bytes_len == 0) ? kEmptyHint : kActiveHint;
     u32 i = 0;
     for (; src[i] != '\0' && i + 1 < sizeof(g_footer_text); ++i)
@@ -836,6 +910,13 @@ bool HexViewFeedChar(char c)
         duetos::drivers::video::InputBoxOpen(kOpenTitle, kOpenPrompt, nullptr, OnOpenDialogResult, nullptr);
         return true;
     }
+    if (c == 'g' || c == 'G')
+    {
+        // Jump to a specific byte offset (hex 0x... or decimal)
+        // in the active file (F-021).
+        duetos::drivers::video::InputBoxOpen(kGotoTitle, kGotoPrompt, "0x0", OnGotoDialogResult, nullptr);
+        return true;
+    }
     if (c == 'n' || c == 'N')
     {
         StepIndex(true);
@@ -955,6 +1036,12 @@ void HexViewSelfTest()
     ok = ok && PrintableByte(0x7F) == '.';
     ok = ok && PrintableByte(0x20) == ' ';
     ok = ok && PrintableByte(0x7E) == '~';
+    u32 parsed_off = 0;
+    ok = ok && ParseHexOrDecOffset("0x1A0", &parsed_off) && parsed_off == 0x1A0u;
+    ok = ok && ParseHexOrDecOffset("  256 ", &parsed_off) && parsed_off == 256u;
+    ok = ok && !ParseHexOrDecOffset("", &parsed_off);
+    ok = ok && !ParseHexOrDecOffset("0x", &parsed_off);
+    ok = ok && !ParseHexOrDecOffset("12xyz", &parsed_off);
 
     // Pass D: drive a synthetic click on the NEXT toolbar button
     // via the WidgetGroup dispatch chain. ClickNext calls
@@ -1030,26 +1117,21 @@ void HexViewMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == kWindowInvalid)
         return;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
-    // Title bar is 22 px; client origin sits below it. The
-    // WidgetGroup dispatch path needs cursor coords in the
-    // same frame RebindHexviewBounds anchors the chrome to.
-    constexpr duetos::u32 kTitleH = 22U;
-    if (wh <= kTitleH)
+    if (client_w == 0 || client_h == 0)
         return;
-    const duetos::u32 client_y = wy + kTitleH;
-    const duetos::u32 client_h = wh - kTitleH;
     BindHexviewOnce();
-    RebindHexviewBounds(wx, client_y, ww, client_h);
+    RebindHexviewBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_hexview_prev_left_down;
     const bool release_edge = !left_down && g_hexview_prev_left_down;
     g_hexview_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const bool inside_window =
+        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};

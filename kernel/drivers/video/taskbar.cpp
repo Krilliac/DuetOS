@@ -12,8 +12,10 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/menu.h"
 #include "drivers/video/render_stats.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/taskbar_start.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 
@@ -144,9 +146,8 @@ bool IsDuetFamily(ThemeId id)
 // START button + tab metrics. Shared by the paint pass and by the
 // island's content-width measurement, which has to agree with the
 // paint pass exactly or the rightmost cell falls off the surface.
-constexpr u32 kStartW = 88;
 constexpr u32 kStartGap = 16;
-constexpr u32 kEdgePad = 4;
+constexpr u32 kEdgePad = kTaskbarEdgePad;
 constexpr u32 kTabW = 170;
 constexpr u32 kTabGap = 4;
 
@@ -158,7 +159,7 @@ constexpr u32 kTabGap = 4;
 // take the island from a 98 %-wide strip to the design's centred pill:
 // the width is content-derived, so 170-px text tabs made "content"
 // mean "the whole screen".
-constexpr u32 kIslandStartW = 44;
+constexpr u32 kIslandStartW = kTaskbarStartIslandW;
 constexpr u32 kIslandStartGap = 12;
 constexpr u32 kIconTabW = 36;
 constexpr u32 kIconTabGap = 6;
@@ -768,40 +769,57 @@ void TaskbarRedraw()
 
     // "START" anchor on the left. Clicking it opens the start
     // menu via the mouse reader's TaskbarStartBounds hit-test.
-    // Rounded fill + matching outline so it reads as an affordance
-    // rather than a coloured rectangle. A 2-px highlight strip on
-    // the top edge gives it a subtle raised look matching the
-    // window-chrome highlight band.
+    // Geometry and palette/state rules route through taskbar_start.h
+    // so TaskbarRedraw, TaskbarStartBounds, and host tests share one
+    // source of truth. On Aurora island palettes, START paints as a
+    // sheer rounded cell carrying the dual-accent (teal + amber) Duet
+    // arcs mark with distinct idle, hovered, and open states (design
+    // §10) rather than a solid taskbar_accent block.
     const bool island = bar_radius > 0;
-    const u32 start_w = island ? kIslandStartW : kStartW;
-    const u32 start_radius = island ? 10U : 4U;
-    const u32 start_x = bar_x + bar_pad;
-    const u32 start_h = (g_h > 8) ? g_h - 8 : g_h;
-    FramebufferFillRoundRect(start_x, g_y + 4, start_w, start_h, start_radius, g_accent);
-    FramebufferDrawRoundRect(start_x, g_y + 4, start_w, start_h, start_radius, g_border);
-    if (start_h > 4)
-    {
-        FramebufferFillRect(start_x + start_radius, g_y + 5, start_w - 2 * start_radius, 1, LightenRgb(g_accent, 40));
-    }
-    // On the Duet theme the START button paints the DuetMark — two
-    // interlocking rings (teal + amber) glyphing the dual-ABI
-    // story — followed by the word "DUET". Other themes keep the
-    // five-letter "START" label since they don't carry the duet
-    // narrative. The simplified DuetMark uses two outlined circles
-    // rather than the prototype's partial-arc strokes; partial-arc
-    // rasterization is a follow-on once a proper path stroker
-    // lands in the framebuffer.
+    const TaskbarStartRect start_rect = ComputeTaskbarStartRect(bar_x, g_y, g_h, bar_radius);
+    const u32 start_x = start_rect.x;
+    const u32 start_y = start_rect.y;
+    const u32 start_w = start_rect.w;
+    const u32 start_h = start_rect.h;
+    const u32 start_radius = start_rect.radius;
+
+    u32 start_cursor_x = 0;
+    u32 start_cursor_y = 0;
+    CursorPosition(&start_cursor_x, &start_cursor_y);
+    const bool start_hovered = start_rect.Contains(start_cursor_x, start_cursor_y);
+    const bool start_menu_open = MenuIsStartMenuOpen();
     const bool is_duet_family = IsDuetFamily(ThemeCurrentId());
-    if (is_duet_family && island)
+    const Theme& start_theme = ThemeCurrent();
+    const u8 start_hover_alpha = ThemeTactilityEffective() ? ThemeIntensityEffective(start_theme.hover_lift_alpha) : 0;
+    const TaskbarStartStyle start_style =
+        ComputeTaskbarStartStyle(is_duet_family, island, start_hovered, start_menu_open, g_bg, g_accent,
+                                 start_theme.accent_peer, g_border, start_hover_alpha);
+
+    if (start_style.sheer_cell)
+    {
+        FramebufferBlendRoundRect(start_x, start_y, start_w, start_h, start_radius, start_style.blend_argb);
+        FramebufferDrawRoundRect(start_x, start_y, start_w, start_h, start_radius, start_style.border_rgb);
+    }
+    else
+    {
+        FramebufferFillRoundRect(start_x, start_y, start_w, start_h, start_radius, start_style.solid_fill_rgb);
+        FramebufferDrawRoundRect(start_x, start_y, start_w, start_h, start_radius, start_style.border_rgb);
+        if (start_style.show_top_ridge && start_h > 4 && start_w > 2 * start_radius)
+        {
+            FramebufferFillRect(start_x + start_radius, start_y + 1, start_w - 2 * start_radius, 1,
+                                start_style.ridge_rgb);
+        }
+    }
+
+    if (start_style.icon_only_arcs)
     {
         // Island START is icon-only (design §10: 56x52 tile carrying a
-        // 26 px arcs mark). Dropping the word buys 44 px of island.
-        const i32 ring_cy = static_cast<i32>(g_y + g_h / 2);
-        const i32 mark_cx = static_cast<i32>(start_x + start_w / 2);
-        constexpr i32 kArcSweep = 189;
-        constexpr u32 kAmberMark = 0x00F0B040;
-        FramebufferStrokeArc(mark_cx - 4, ring_cy, 7, -30, kArcSweep, 2U, g_accent);
-        FramebufferStrokeArc(mark_cx + 4, ring_cy, 7, 150, kArcSweep, 2U, kAmberMark);
+        // 26 px arcs mark; 44x36 at 1024x768). Dropping the word buys
+        // 44 px of island.
+        FramebufferStrokeArc(start_rect.arc_left_cx, start_rect.mark_cy, start_rect.arc_radius, -30,
+                             start_rect.arc_sweep_deg, start_rect.arc_stroke, start_style.primary_arc_rgb);
+        FramebufferStrokeArc(start_rect.arc_right_cx, start_rect.mark_cy, start_rect.arc_radius, 150,
+                             start_rect.arc_sweep_deg, start_rect.arc_stroke, start_style.peer_arc_rgb);
     }
     else if (is_duet_family)
     {
@@ -876,7 +894,7 @@ void TaskbarRedraw()
         // Sheer well rather than an opaque chip — the pill has to read as
         // an inset in the island's glass, the way the design's
         // rgba(0,0,0,.22) fill does over a blurred surface.
-        FramebufferBlendFill(sx, sy, kSearchW, sh, (72U << 24) | 0x00000000U);
+        FramebufferBlendRoundRect(sx, sy, kSearchW, sh, kSearchRadius, (72U << 24) | 0x00000000U);
         FramebufferDrawRoundRect(sx, sy, kSearchW, sh, kSearchRadius, g_border);
 
         // Magnifier: a two-pass circle for a 2-px stroke plus a handle,
@@ -954,7 +972,8 @@ void TaskbarRedraw()
             constexpr u32 kIconRadius = 10;
             if (is_active)
             {
-                FramebufferBlendFill(tab_x, tab_y, tab_h_eff, tab_h_eff, (46U << 24) | (g_accent & 0x00FFFFFFU));
+                FramebufferBlendRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
+                                          (46U << 24) | (g_accent & 0x00FFFFFFU));
                 FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius, g_accent);
             }
             else
@@ -967,7 +986,8 @@ void TaskbarRedraw()
                 if (hovered && ThemeTactilityEffective())
                 {
                     const u8 hover_alpha = ThemeIntensityEffective(ThemeCurrent().hover_lift_alpha);
-                    FramebufferBlendFill(tab_x, tab_y, tab_h_eff, tab_h_eff, ScaleAlpha(0x1AFFFFFFU, hover_alpha));
+                    FramebufferBlendRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
+                                              ScaleAlpha(0x1AFFFFFFU, hover_alpha));
                 }
             }
             ThemeRole role{};
@@ -1202,8 +1222,10 @@ void TaskbarRedraw()
     const u32 block_x = (cluster_right > bar_x + block_w) ? cluster_right - block_w : bar_x;
     // Two-row stack inside the taskbar height — top row above the
     // strip's vertical centre, bottom row below.
-    const u32 row_top_y = g_y + (g_h / 2) - 8;
-    const u32 row_bot_y = g_y + (g_h / 2) + 1;
+    const bool use_ttf_clock = (ChromeTextRoleHeight(ChromeTextRole::Title) == 13u);
+    const TaskbarClockRows clock_rows = ComputeTaskbarClockRows(g_y, g_h, use_ttf_clock);
+    const u32 row_top_y = clock_rows.top_y;
+    const u32 row_bot_y = clock_rows.bot_y;
     // Right-align each row inside the block.
     const u32 clk_x = block_x + (block_text_w - clk_text_w);
     const u32 date_x = block_x + (block_text_w - date_text_w);
@@ -1784,28 +1806,15 @@ u32 TaskbarHeight()
 
 void TaskbarStartBounds(u32* x_out, u32* y_out, u32* w_out, u32* h_out)
 {
-    // Keep these in lock-step with TaskbarRedraw's START block:
-    // an update there must update these constants too. Small
-    // static layout, so a centralised constant would be over-
-    // engineering at v0 scale.
-    //
-    // The width MUST follow the layout the paint pass used. This
-    // reported kStartW unconditionally, so on the island — which paints
-    // the icon-only kIslandStartW — START claimed 44 px of dead space to
-    // its right. Harmless while that space was empty; the moment the
-    // search pill landed there it swallowed a third of it.
-    const u32 start_x = g_bar_x + kEdgePad + g_bar_radius;
-    const u32 start_w = (g_bar_radius > 0) ? kIslandStartW : kStartW;
-    const u32 start_y = g_y + 4;
-    const u32 start_h = (g_h > 8) ? g_h - 8 : g_h;
+    const TaskbarStartRect r = ComputeTaskbarStartRect(g_bar_x, g_y, g_h, g_bar_radius);
     if (x_out)
-        *x_out = start_x;
+        *x_out = r.x;
     if (y_out)
-        *y_out = start_y;
+        *y_out = r.y;
     if (w_out)
-        *w_out = start_w;
+        *w_out = r.w;
     if (h_out)
-        *h_out = start_h;
+        *h_out = r.h;
 }
 
 void TaskbarSearchBounds(u32* x_out, u32* y_out, u32* w_out, u32* h_out)

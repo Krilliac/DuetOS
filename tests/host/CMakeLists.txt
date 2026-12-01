@@ -1059,6 +1059,8 @@ add_host_test(app_widgets_bounds)
 add_host_test(app_widgets_paint)
 add_host_test(app_widgets_events)
 add_host_test(widget_group)
+add_host_test(titlebar_buttons)
+add_host_test(taskbar_start)
 
 # kernel32.dll NLS number-format core (GetNumberFormat / GetCurrencyFormat).
 # The header under test is header-only; its authoritative warning gate is

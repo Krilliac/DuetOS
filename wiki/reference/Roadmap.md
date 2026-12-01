@@ -950,13 +950,7 @@ README §10 CPU sparkline. The compositor reads the ring without taking
 
 What is still open:
 
-1. **START paints a solid accent tile, not the design's sheer mark.** The
-   reference's START is a dark cell carrying only the teal/amber arcs; the
-   implementation fills the whole 44-px cell with `taskbar_accent`, which
-   makes it the loudest object on the island. Surfaced while landing the
-   search pill next to it; not fixed because it is a separate cell with its
-   own hover/open states.
-2. **The pinned row is five buttons, not the design's nine.** Deliberate --
+1. **The pinned row is five buttons, not the design's nine.** Deliberate --
    see Design-Decisions "Pinned taskbar launchers are scaled by island
    budget, not transcribed from the 1920 canvas".
 

@@ -62,6 +62,7 @@
 #include "security/guard.h"
 #include "security/login.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/titlebar_buttons.h"
 #include "drivers/video/wallpaper_aurora.h"
 #include "drivers/video/tray_flyout.h"
 #include "drivers/video/volume_flyout.h"
@@ -88,9 +89,10 @@ constinit bool g_prev_left_down = false;
 
 // Resolve a button's effective absolute bounds. When the button
 // has an owning window, its stored (x, y) are offsets into that
-// window; otherwise they're absolute framebuffer coordinates.
-// Returns false if the button has a dead owner — caller should
-// skip paint + hit-test.
+// window's client area (inside the 2-px border and below the
+// theme-specific title bar); otherwise they're absolute
+// framebuffer coordinates. Returns false if the button has a
+// dead owner — caller should skip paint + hit-test.
 bool EffectiveButtonPos(const ButtonWidget& b, u32* ax, u32* ay)
 {
     if (b.owner == kWindowInvalid)
@@ -99,13 +101,13 @@ bool EffectiveButtonPos(const ButtonWidget& b, u32* ax, u32* ay)
         *ay = b.y;
         return true;
     }
-    u32 wx = 0, wy = 0;
-    if (!WindowGetBounds(b.owner, &wx, &wy, nullptr, nullptr))
+    u32 cx = 0, cy = 0;
+    if (!WindowGetClientRect(b.owner, &cx, &cy, nullptr, nullptr))
     {
         return false;
     }
-    *ax = wx + b.x;
-    *ay = wy + b.y;
+    *ax = cx + b.x;
+    *ay = cy + b.y;
     return true;
 }
 
@@ -144,24 +146,19 @@ u32 LightenRgb(u32 rgb, u32 amount);
 // per-window value wins; otherwise sample the active theme's
 // `title_bar_height`; otherwise fall back to the historical
 // 22-px default. Single source of truth — paint + hit-test
-// paths both consult this so a theme switch can't desync the
-// chrome and the click target.
-// Pixel width of one title-bar control button (close / max /
-// min). Theme.title_button_width = 0 means "derive from height"
-// (the historical pre-spec behaviour: square buttons sized off
-// the title bar). Otherwise the theme's value wins.
-u32 EffectiveButtonWidth(u32 derived_height)
-{
-    const u32 from_theme = ThemeCurrent().title_button_width;
-    return (from_theme != 0) ? from_theme : derived_height;
-}
-
+// paths both consult titlebar_buttons.h so a theme switch can't
+// desync the chrome and the click target.
 u32 EffectiveTitleHeight(const WindowChrome& w)
 {
-    if (w.title_height != 0)
-        return w.title_height;
-    const u32 from_theme = ThemeCurrent().title_bar_height;
-    return (from_theme != 0) ? from_theme : 22u;
+    return ResolveTitlebarHeight(w.title_height, ThemeCurrent().title_bar_height);
+}
+
+TitlebarButtonRects EffectiveTitlebarButtons(const WindowChrome& w)
+{
+    const Theme& t = ThemeCurrent();
+    const u32 eff_title_h = ResolveTitlebarHeight(w.title_height, t.title_bar_height);
+    return ComputeTitlebarButtonRects(w.x, w.y, w.w, w.h, eff_title_h, t.title_button_width,
+                                      t.title_close_button_width);
 }
 
 void PaintButton(const ButtonWidget& b)
@@ -1025,25 +1022,15 @@ void WindowDraw(const WindowChrome& w)
     }
 
     // Three title-bar control buttons (min / max / close), laid
-    // out right-to-left from the title-bar's right edge with
-    // `btn_pad` between each. Each box reuses the same square
-    // geometry and shares the close button's colour for fill so
-    // the trio reads as a coherent set; the close box gets the
-    // distinct theme `colour_close_btn` so it's still the
-    // visually loudest control. Glyphs (— / □ / X) are drawn
-    // with the framebuffer's line primitive — pixel-perfect at
-    // any title-bar height.
-    const u32 btn_pad = 4;
+    // out right-to-left from the title-bar's right edge via the
+    // shared ComputeTitlebarButtonRects helper so paint and hit-test
+    // paths can never desync. Aurora themes give the close button a
+    // wider asymmetric target (52 px vs 46 px for min/max). Glyphs
+    // (— / □ / X) are centred inside each button's own width.
     {
-        const u32 btn_h = (tbh_eff > 2 * btn_pad) ? tbh_eff - 2 * btn_pad : 0;
-        const u32 btn_w = EffectiveButtonWidth(btn_h);
-        if (btn_h > 4 && w.w > btn_w * 3U + btn_pad * 2U)
+        const TitlebarButtonRects btns = EffectiveTitlebarButtons(w);
+        if (btns.present)
         {
-            const u32 close_x = w.x + w.w - btn_w - btn_pad;
-            const u32 max_x = (close_x > btn_w + 2U) ? close_x - btn_w - 2U : close_x;
-            const u32 min_x = (max_x > btn_w + 2U) ? max_x - btn_w - 2U : max_x;
-            const u32 btn_y = w.y + btn_pad;
-
             // Use the title bar's gradient-bottom colour as the
             // hover/control fill so min + max look like part of the
             // chrome, not separate UI. The close box keeps its
@@ -1053,15 +1040,11 @@ void WindowDraw(const WindowChrome& w)
             // toward white when the cursor is inside them, matching
             // the universal Win/macOS/GNOME "this button is hot"
             // affordance. The cursor position is sampled once per
-            // recompose; per-button hit-test is a single rect
-            // comparison. Close button's hover tint is also a lift
-            // (rather than a Win11-red flood) so the close box stays
-            // readable even under high cursor velocity.
+            // recompose; per-button hit-test uses the exact rect
+            // from TitlebarButtonRects.
             u32 hover_x = 0;
             u32 hover_y = 0;
             CursorPosition(&hover_x, &hover_y);
-            auto inside = [&](u32 bx, u32 by) -> bool
-            { return hover_x >= bx && hover_x < bx + btn_w && hover_y >= by && hover_y < by + btn_h; };
             const u32 ctrl_fill = title_rgb;
             const u32 ctrl_fill_hot = LightenRgb(ctrl_fill, 48);
             // Aurora inverts the close box: idle it is part of the
@@ -1072,47 +1055,47 @@ void WindowDraw(const WindowChrome& w)
             // red they have always had.
             const u32 close_fill = body_translucent ? ctrl_fill : w.colour_close_btn;
             const u32 close_fill_hot = body_translucent ? w.colour_close_btn : LightenRgb(close_fill, 48);
-            FramebufferFillRect(min_x, btn_y, btn_w, btn_h, inside(min_x, btn_y) ? ctrl_fill_hot : ctrl_fill);
-            FramebufferFillRect(max_x, btn_y, btn_w, btn_h, inside(max_x, btn_y) ? ctrl_fill_hot : ctrl_fill);
-            FramebufferFillRect(close_x, btn_y, btn_w, btn_h, inside(close_x, btn_y) ? close_fill_hot : close_fill);
+            FramebufferFillRect(btns.min.x, btns.min.y, btns.min.w, btns.min.h,
+                                btns.min.Contains(hover_x, hover_y) ? ctrl_fill_hot : ctrl_fill);
+            FramebufferFillRect(btns.max.x, btns.max.y, btns.max.w, btns.max.h,
+                                btns.max.Contains(hover_x, hover_y) ? ctrl_fill_hot : ctrl_fill);
+            FramebufferFillRect(btns.close.x, btns.close.y, btns.close.w, btns.close.h,
+                                btns.close.Contains(hover_x, hover_y) ? close_fill_hot : close_fill);
             if (!body_translucent)
             {
                 // The outline is what separates a flat theme's three
                 // boxes; on glass the specular ramp already does it and
                 // a border reads as three drawn buttons in a row.
-                FramebufferDrawRect(min_x, btn_y, btn_w, btn_h, w.colour_border, 1);
-                FramebufferDrawRect(max_x, btn_y, btn_w, btn_h, w.colour_border, 1);
-                FramebufferDrawRect(close_x, btn_y, btn_w, btn_h, w.colour_border, 1);
+                FramebufferDrawRect(btns.min.x, btns.min.y, btns.min.w, btns.min.h, w.colour_border, 1);
+                FramebufferDrawRect(btns.max.x, btns.max.y, btns.max.w, btns.max.h, w.colour_border, 1);
+                FramebufferDrawRect(btns.close.x, btns.close.y, btns.close.w, btns.close.h, w.colour_border, 1);
             }
 
-            // Glyph dimensions use the smaller of width/height so
-            // the inner mark stays centred + symmetric whether the
-            // box is square (compact themes) or wider-than-tall
-            // (Duet 46-px chrome). Inset measured from the smaller
-            // dim; horizontal padding centres a square glyph
-            // inside the wider rectangle.
-            const u32 glyph_side = (btn_w < btn_h) ? btn_w : btn_h;
-            if (glyph_side >= 8)
+            const TitlebarGlyphBox min_g = ComputeTitlebarGlyphBox(btns.min);
+            if (min_g.drawable)
             {
-                const u32 inset = 3;
-                const u32 gx_pad = (btn_w - glyph_side) / 2;
                 // Minimize: a 2-px-thick horizontal bar near the
                 // bottom of the box. Reads as the "_" glyph at
                 // small sizes.
-                FramebufferFillRect(min_x + gx_pad + inset, btn_y + btn_h - inset - 2U, glyph_side - 2U * inset, 2U,
-                                    0x00FFFFFF);
+                FramebufferFillRect(min_g.x, min_g.y + min_g.h - 2U, min_g.w, 2U, 0x00FFFFFF);
+            }
+
+            const TitlebarGlyphBox max_g = ComputeTitlebarGlyphBox(btns.max);
+            if (max_g.drawable)
+            {
                 // Maximize / restore: a 1-px outlined square in
-                // the centre. When already maximized, draw a
-                // double-square to hint "restore" — the chrome
-                // doesn't store hover state, so this is the only
-                // visible distinction between max + restore.
-                const u32 sq_side = glyph_side - 2U * inset;
-                FramebufferDrawRect(max_x + gx_pad + inset, btn_y + inset, sq_side, sq_side, 0x00FFFFFF, 1);
-                // Close: doubled diagonal X (existing chrome).
-                const i32 cx0 = static_cast<i32>(close_x + gx_pad + inset);
-                const i32 cy0 = static_cast<i32>(btn_y + inset);
-                const i32 cx1 = static_cast<i32>(close_x + gx_pad + glyph_side - 1U - inset);
-                const i32 cy1 = static_cast<i32>(btn_y + btn_h - 1U - inset);
+                // the centre.
+                FramebufferDrawRect(max_g.x, max_g.y, max_g.w, max_g.w, 0x00FFFFFF, 1);
+            }
+
+            const TitlebarGlyphBox close_g = ComputeTitlebarGlyphBox(btns.close);
+            if (close_g.drawable)
+            {
+                // Close: doubled diagonal X centred inside close.w.
+                const i32 cx0 = static_cast<i32>(close_g.x);
+                const i32 cy0 = static_cast<i32>(close_g.y);
+                const i32 cx1 = static_cast<i32>(close_g.x + close_g.w - 1U);
+                const i32 cy1 = static_cast<i32>(close_g.y + close_g.h - 1U);
                 FramebufferDrawLine(cx0, cy0, cx1, cy1, 0x00FFFFFF);
                 FramebufferDrawLine(cx0, cy1, cx1, cy0, 0x00FFFFFF);
                 FramebufferDrawLine(cx0 + 1, cy0, cx1, cy1 - 1, 0x00FFFFFF);
@@ -1469,16 +1452,15 @@ bool WindowGetClientRect(WindowHandle h, u32* x_out, u32* y_out, u32* w_out, u32
     // the content-draw callback, or an app's hit-test drifts off its
     // own paint.
     const auto& c = g_windows[h].chrome;
-    const u32 tbh = EffectiveTitleHeight(c);
-    const u32 tbh_eff = (tbh > c.h) ? c.h : tbh;
+    const TitlebarRect cr = ComputeWindowClientRect(c.x, c.y, c.w, c.h, EffectiveTitleHeight(c));
     if (x_out)
-        *x_out = c.x + 2;
+        *x_out = cr.x;
     if (y_out)
-        *y_out = c.y + tbh_eff + 2;
+        *y_out = cr.y;
     if (w_out)
-        *w_out = (c.w > 4) ? c.w - 4 : 0;
+        *w_out = cr.w;
     if (h_out)
-        *h_out = (c.h > tbh_eff + 4) ? c.h - tbh_eff - 4 : 0;
+        *h_out = cr.h;
     return true;
 }
 
@@ -1667,19 +1649,8 @@ bool WindowPointInCloseBox(WindowHandle h, u32 x, u32 y)
     {
         return false;
     }
-    const auto& c = g_windows[h].chrome;
-    const u32 tbh = EffectiveTitleHeight(c);
-    const u32 tbh_eff = (tbh > c.h) ? c.h : tbh;
-    const u32 btn_pad = 4;
-    const u32 btn_h = (tbh_eff > 2 * btn_pad) ? tbh_eff - 2 * btn_pad : 0;
-    const u32 btn_w = EffectiveButtonWidth(btn_h);
-    if (btn_h <= 4 || c.w <= btn_w * 3U + btn_pad * 2U)
-    {
-        return false; // title bar too short for the trio
-    }
-    const u32 btn_x = c.x + c.w - btn_w - btn_pad;
-    const u32 btn_y = c.y + btn_pad;
-    return x >= btn_x && x < btn_x + btn_w && y >= btn_y && y < btn_y + btn_h;
+    const TitlebarButtonRects btns = EffectiveTitlebarButtons(g_windows[h].chrome);
+    return btns.present && btns.close.Contains(x, y);
 }
 
 bool WindowPointInMaxBox(WindowHandle h, u32 x, u32 y)
@@ -1688,24 +1659,8 @@ bool WindowPointInMaxBox(WindowHandle h, u32 x, u32 y)
     {
         return false;
     }
-    const auto& c = g_windows[h].chrome;
-    const u32 tbh = EffectiveTitleHeight(c);
-    const u32 tbh_eff = (tbh > c.h) ? c.h : tbh;
-    const u32 btn_pad = 4;
-    const u32 btn_h = (tbh_eff > 2 * btn_pad) ? tbh_eff - 2 * btn_pad : 0;
-    const u32 btn_w = EffectiveButtonWidth(btn_h);
-    if (btn_h <= 4 || c.w <= btn_w * 3U + btn_pad * 2U)
-    {
-        return false;
-    }
-    const u32 close_x = c.x + c.w - btn_w - btn_pad;
-    if (close_x <= btn_w + 2U)
-    {
-        return false;
-    }
-    const u32 max_x = close_x - btn_w - 2U;
-    const u32 btn_y = c.y + btn_pad;
-    return x >= max_x && x < max_x + btn_w && y >= btn_y && y < btn_y + btn_h;
+    const TitlebarButtonRects btns = EffectiveTitlebarButtons(g_windows[h].chrome);
+    return btns.present && btns.max.Contains(x, y);
 }
 
 bool WindowPointInMinBox(WindowHandle h, u32 x, u32 y)
@@ -1714,29 +1669,8 @@ bool WindowPointInMinBox(WindowHandle h, u32 x, u32 y)
     {
         return false;
     }
-    const auto& c = g_windows[h].chrome;
-    const u32 tbh = EffectiveTitleHeight(c);
-    const u32 tbh_eff = (tbh > c.h) ? c.h : tbh;
-    const u32 btn_pad = 4;
-    const u32 btn_h = (tbh_eff > 2 * btn_pad) ? tbh_eff - 2 * btn_pad : 0;
-    const u32 btn_w = EffectiveButtonWidth(btn_h);
-    if (btn_h <= 4 || c.w <= btn_w * 3U + btn_pad * 2U)
-    {
-        return false;
-    }
-    const u32 close_x = c.x + c.w - btn_w - btn_pad;
-    if (close_x <= btn_w + 2U)
-    {
-        return false;
-    }
-    const u32 max_x = close_x - btn_w - 2U;
-    if (max_x <= btn_w + 2U)
-    {
-        return false;
-    }
-    const u32 min_x = max_x - btn_w - 2U;
-    const u32 btn_y = c.y + btn_pad;
-    return x >= min_x && x < min_x + btn_w && y >= btn_y && y < btn_y + btn_h;
+    const TitlebarButtonRects btns = EffectiveTitlebarButtons(g_windows[h].chrome);
+    return btns.present && btns.min.Contains(x, y);
 }
 
 namespace
@@ -2742,12 +2676,8 @@ void WindowDrawAllOrdered()
         const char* subtitle = g_windows[h].mut_subtitle;
         if (subtitle != nullptr && subtitle[0] != '\0' && title_pixel_w > 0)
         {
-            const u32 tbh_for_sub = EffectiveTitleHeight(drawn);
-            const u32 btn_pad = 4;
-            const u32 btn_h_for_sub = (tbh_for_sub > 2 * btn_pad) ? tbh_for_sub - 2 * btn_pad : 0;
-            const u32 btn_w_for_sub = EffectiveButtonWidth(btn_h_for_sub);
-            const u32 close_left =
-                (drawn.w > btn_w_for_sub + btn_pad) ? drawn.x + drawn.w - btn_w_for_sub - btn_pad : drawn.x + drawn.w;
+            const TitlebarButtonRects btns_for_sub = EffectiveTitlebarButtons(drawn);
+            const u32 close_left = btns_for_sub.present ? btns_for_sub.min.x : drawn.x + drawn.w;
             const u32 sub_x = drawn.x + 8 + title_pixel_w + 12;
             // Pass C: subtitle separator + text route through the
             // unified ChromeTextDraw(Caption) dispatcher so the
@@ -2813,12 +2743,11 @@ void WindowDrawAllOrdered()
         // it (origin is just inside the 2-px border, under the
         // title bar).
         const auto& cc = drawn;
-        const u32 tbh_c = EffectiveTitleHeight(cc);
-        const u32 tbh_eff_c = (tbh_c > cc.h) ? cc.h : tbh_c;
-        const u32 client_x = cc.x + 2;
-        const u32 client_y = cc.y + tbh_eff_c + 2;
-        const u32 client_w = (cc.w > 4) ? cc.w - 4 : 0;
-        const u32 client_h = (cc.h > tbh_eff_c + 4) ? cc.h - tbh_eff_c - 4 : 0;
+        const TitlebarRect client_rect = ComputeWindowClientRect(cc.x, cc.y, cc.w, cc.h, EffectiveTitleHeight(cc));
+        const u32 client_x = client_rect.x;
+        const u32 client_y = client_rect.y;
+        const u32 client_w = client_rect.w;
+        const u32 client_h = client_rect.h;
 
         // Replay GDI display list. Ring-3 PEs record primitives
         // via SYS_GDI_* syscalls; the compositor paints them here
