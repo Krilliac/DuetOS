@@ -482,6 +482,42 @@ duetos_embed_blob(generated_synfull_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synfull/synfull.c"
     COMMENT "Compiling + embedding /bin/synfull.elf (Linux-ABI exhaustive exerciser)")
 
+# PE <-> ELF kernel-pipe interop fixtures (Tier 7 differentiator):
+#   - elf_producer + pe_consumer: Linux ELF64 stdout -> KPipe -> Windows PE64 stdin
+#   - pe_producer + elf_consumer: Windows PE64 stdout -> KPipe -> Linux ELF64 stdin
+# Built strictly with the kernel's host LLVM tools (clang + ld.lld / lld-link +
+# llvm-dlltool) so Debug, Release, and CI runners embed them uniformly with no
+# mingw dependency.
+function(duetos_interop_fixture kind name symbol)
+    set(_header "${CMAKE_CURRENT_BINARY_DIR}/generated_interop_${name}.h")
+    set(_script "${CMAKE_SOURCE_DIR}/userland/apps/interop_elf_pe/build.sh")
+    set(_dir    "${CMAKE_SOURCE_DIR}/userland/apps/interop_elf_pe")
+    set(_deps
+        "${_dir}/${name}.c"
+        "${_dir}/interop_protocol.h"
+        "${_script}"
+        "${DUETOS_EMBED_BLOB_SCRIPT}")
+    if(kind STREQUAL "pe")
+        list(APPEND _deps "${_dir}/kernel32.def")
+    endif()
+    add_custom_command(
+        OUTPUT  "${_header}"
+        COMMAND "${CMAKE_COMMAND}" -E env
+                "CLANG=${CMAKE_C_COMPILER}"
+                bash "${_script}" "${CMAKE_SOURCE_DIR}" "${_header}" "${kind}" "${name}" "${symbol}"
+        DEPENDS ${_deps}
+        COMMENT "Compiling + embedding PE<->ELF interop fixture ${name} (${kind})"
+        VERBATIM)
+    set(DUETOS_KERNEL_SHARED_SOURCES
+        ${DUETOS_KERNEL_SHARED_SOURCES} "${_header}"
+        PARENT_SCOPE)
+endfunction()
+
+duetos_interop_fixture(elf elf_producer kBinInteropElfProducerBytes)
+duetos_interop_fixture(pe  pe_consumer  kBinInteropPeConsumerBytes)
+duetos_interop_fixture(pe  pe_producer  kBinInteropPeProducerBytes)
+duetos_interop_fixture(elf elf_consumer kBinInteropElfConsumerBytes)
+
 duetos_embed_blob(generated_windowed_hello.h
     SCRIPT   "${CMAKE_SOURCE_DIR}/tools/build/build-windowed-hello.sh"
     SRC      "${CMAKE_SOURCE_DIR}/userland/apps/windowed_hello/hello.c"
@@ -1253,6 +1289,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_vt.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_psapi.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_seh.c"
@@ -1327,11 +1364,15 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         "${CMAKE_SOURCE_DIR}/userland/libs/${name}_32/*.h")
     set(_def "${CMAKE_SOURCE_DIR}/userland/libs/${name}_32/${name}_32.def")
     set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated_${name}_32_dll.h")
+    set(_extra_32_deps "")
+    if("${name}" STREQUAL "gdi32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h")
+    endif()
     add_custom_command(
         OUTPUT "${_hdr}"
         COMMAND "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
-        DEPENDS ${_srcs} "${_def}"
+        DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${DUETOS_EMBED_BLOB_SCRIPT}"
@@ -1459,11 +1500,15 @@ macro(duetos_stub_dll name base_va exports)
     if(${ARGC} GREATER 3)
         set(_extra_args "${ARGV3}")
     endif()
+    set(_extra_stub_deps "")
+    if("${name}" STREQUAL "xinput1_4")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_xinput.h")
+    endif()
     add_custom_command(
         OUTPUT "${_header}"
         COMMAND "${DUETOS_STUB_DLL_SCRIPT}"
                 "${CMAKE_SOURCE_DIR}" "${_header}" "${name}" "${base_va}" "${exports}" ${_extra_args}
-        DEPENDS "${_src}" "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${_src}" ${_extra_stub_deps} "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Compiling + embedding ${name}.dll"
         VERBATIM
     )

@@ -271,6 +271,11 @@
 #include "generated_dx_demo_window_pe.h"
 #include "generated_xaudio2_smoke_pe.h"
 #include "generated_xinput_smoke_pe.h"
+#include "generated_interop_elf_consumer.h"
+#include "generated_interop_elf_producer.h"
+#include "generated_interop_pe_consumer.h"
+#include "generated_interop_pe_producer.h"
+#include "ipc/pipe_pool.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
@@ -2778,6 +2783,304 @@ void PeCompatReportTask(void*)
     sched::SchedExit();
 }
 
+// =====================================================================
+// Tier 7 Differentiator — Native Linux ELF <-> Windows PE Pipe Interop
+//
+// Proves bidirectional communication between a Linux ELF64 process and a
+// Windows PE64 process over a single kernel-owned IPC pipe
+// (`duetos::ipc::PipeAlloc`) with strict subsystem isolation:
+//   - Direction 1 (L2W): Linux ELF64 `fd 1` -> KPipe -> Windows PE64
+//     `STD_INPUT_HANDLE` (`GetStdHandle`/`ReadFile`) until clean EOF.
+//   - Direction 2 (W2L): Windows PE64 `STD_OUTPUT_HANDLE`
+//     (`GetStdHandle`/`WriteFile`) -> KPipe -> Linux ELF64 `fd 0`
+//     until clean EOF.
+//
+// Each peer receives least-privilege caps (`kCapSerialConsole |
+// kCapFsRead | kCapFsWrite`) and `RamfsSandboxRoot()`. Parent pipe ends
+// are released immediately after both peers spawn so EOF and broken-pipe
+// propagation are owned solely by the two processes.
+// =====================================================================
+
+struct ScopedKernelPipe final
+{
+    i32 idx = -1;
+    bool read_held = false;
+    bool write_held = false;
+
+    bool Alloc()
+    {
+        idx = ::duetos::ipc::PipeAlloc();
+        if (idx < 0)
+        {
+            return false;
+        }
+        read_held = true;
+        write_held = true;
+        return true;
+    }
+
+    void ReleaseParentEnds()
+    {
+        if (idx < 0)
+        {
+            return;
+        }
+        if (write_held)
+        {
+            write_held = false;
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(idx));
+        }
+        if (read_held)
+        {
+            read_held = false;
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(idx));
+        }
+    }
+
+    ~ScopedKernelPipe() { ReleaseParentEnds(); }
+};
+
+struct InteropSpawnContext
+{
+    SpawnStdioPipeConfig stdio{};
+    ScopedProcessRef retained_proc{};
+};
+
+bool InteropPrepareChild(Process* child, void* raw_context)
+{
+    auto* ctx = static_cast<InteropSpawnContext*>(raw_context);
+    if (child == nullptr || ctx == nullptr)
+    {
+        return false;
+    }
+    if (!SpawnAttachPipeStdio(child, ctx->stdio))
+    {
+        return false;
+    }
+    ProcessRetain(child);
+    ctx->retained_proc.Reset(child);
+    return true;
+}
+
+struct InteropDirectionRecord
+{
+    u64 producer_pid;
+    u64 consumer_pid;
+    Process* producer_proc;
+    Process* consumer_proc;
+    bool spawn_ok;
+};
+
+// Trivially destructible global state handed off from StartRing3SmokeTask
+// to PeElfInteropReportTask; the monitor adopts every non-null Process*
+// into stack-local ScopedProcessRef guards before exiting.
+struct InteropSmokeState
+{
+    InteropDirectionRecord l2w;
+    InteropDirectionRecord w2l;
+    bool armed;
+};
+
+InteropSmokeState g_pe_elf_interop{};
+
+CapSet InteropPeerCaps()
+{
+    CapSet caps = CapSetEmpty();
+    CapSetAdd(caps, kCapSerialConsole);
+    CapSetAdd(caps, kCapFsRead);
+    CapSetAdd(caps, kCapFsWrite);
+    return caps;
+}
+
+void StartPeElfInteropDirection(bool linux_to_win32, InteropDirectionRecord* out)
+{
+    *out = {};
+    ScopedKernelPipe pipe;
+    if (!pipe.Alloc())
+    {
+        arch::SerialWrite("[pe-elf-interop] FAIL: PipeAlloc exhausted\n");
+        return;
+    }
+    const u32 pipe_idx = static_cast<u32>(pipe.idx);
+    const CapSet caps = InteropPeerCaps();
+    const fs::RamfsNode* root = fs::RamfsSandboxRoot();
+
+    InteropSpawnContext cons_ctx{};
+    cons_ctx.stdio.streams[0] = SpawnStdioPipeSlot{StdioPipeEnd::Read, pipe_idx};
+
+    InteropSpawnContext prod_ctx{};
+    prod_ctx.stdio.streams[1] = SpawnStdioPipeSlot{StdioPipeEnd::Write, pipe_idx};
+
+    u64 cons_pid = 0;
+    u64 prod_pid = 0;
+    if (linux_to_win32)
+    {
+        cons_pid = SpawnPeFile("interop-pe-consumer", fs::generated::kBinInteropPeConsumerBytes,
+                               fs::generated::kBinInteropPeConsumerBytes_len, caps, root, mm::kFrameBudgetTrusted,
+                               kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                               &InteropPrepareChild, &cons_ctx);
+        prod_pid = SpawnElfLinux("interop-elf-producer", fs::generated::kBinInteropElfProducerBytes,
+                                 fs::generated::kBinInteropElfProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
+                                 kTickBudgetTrusted, caps, &InteropPrepareChild, &prod_ctx);
+    }
+    else
+    {
+        cons_pid = SpawnElfLinux("interop-elf-consumer", fs::generated::kBinInteropElfConsumerBytes,
+                                 fs::generated::kBinInteropElfConsumerBytes_len, caps, root, mm::kFrameBudgetTrusted,
+                                 kTickBudgetTrusted, caps, &InteropPrepareChild, &cons_ctx);
+        prod_pid = SpawnPeFile("interop-pe-producer", fs::generated::kBinInteropPeProducerBytes,
+                               fs::generated::kBinInteropPeProducerBytes_len, caps, root, mm::kFrameBudgetTrusted,
+                               kTickBudgetTrusted, caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                               &InteropPrepareChild, &prod_ctx);
+    }
+
+    // Release both parent pipe ends immediately so EOF (write_refs -> 0) and
+    // broken-pipe (read_refs -> 0) depend strictly on the two child processes.
+    pipe.ReleaseParentEnds();
+
+    if (cons_pid != 0 && cons_ctx.retained_proc)
+    {
+        out->consumer_pid = cons_pid;
+        out->consumer_proc = cons_ctx.retained_proc.Detach();
+    }
+    if (prod_pid != 0 && prod_ctx.retained_proc)
+    {
+        out->producer_pid = prod_pid;
+        out->producer_proc = prod_ctx.retained_proc.Detach();
+    }
+    out->spawn_ok = (out->consumer_pid != 0 && out->consumer_proc != nullptr && out->producer_pid != 0 &&
+                     out->producer_proc != nullptr);
+}
+
+bool InteropPeerExited(const Process* proc, u64 pid)
+{
+    if (proc == nullptr || pid == 0)
+    {
+        return true;
+    }
+    return ProcessLifecycleLoad(proc) == ProcessLifecycleState::Exited && !sched::SchedProcessAlive(pid);
+}
+
+bool InteropPeerCleanAfterExit(Process* proc, u64 pid, u32* exit_code_out, u32* leaked_handles_out)
+{
+    if (exit_code_out != nullptr)
+    {
+        *exit_code_out = 0xFFFFFFFFu;
+    }
+    if (leaked_handles_out != nullptr)
+    {
+        *leaked_handles_out = 0;
+    }
+    if (proc == nullptr || pid == 0)
+    {
+        return false;
+    }
+    if (!InteropPeerExited(proc, pid))
+    {
+        return false;
+    }
+    const u32 rc = ProcessWin32ExitCodeSnapshot(proc);
+    if (exit_code_out != nullptr)
+    {
+        *exit_code_out = rc;
+    }
+    u32 leaks = ProcessWin32FileHandleCount(proc);
+    for (u32 fd = 0; fd < 16; ++fd)
+    {
+        LinuxFdAcquired acq{};
+        if (LinuxFdAcquire(proc, fd, 0, &acq))
+        {
+            ++leaks;
+            LinuxFdAcquiredRelease(&acq);
+        }
+    }
+    if (leaked_handles_out != nullptr)
+    {
+        *leaked_handles_out = leaks;
+    }
+    return rc == 0 && leaks == 0;
+}
+
+void PeElfInteropReportTask(void*)
+{
+    ScopedProcessRef l2w_prod(g_pe_elf_interop.l2w.producer_proc);
+    ScopedProcessRef l2w_cons(g_pe_elf_interop.l2w.consumer_proc);
+    ScopedProcessRef w2l_prod(g_pe_elf_interop.w2l.producer_proc);
+    ScopedProcessRef w2l_cons(g_pe_elf_interop.w2l.consumer_proc);
+    g_pe_elf_interop.l2w.producer_proc = nullptr;
+    g_pe_elf_interop.l2w.consumer_proc = nullptr;
+    g_pe_elf_interop.w2l.producer_proc = nullptr;
+    g_pe_elf_interop.w2l.consumer_proc = nullptr;
+
+    const u64 l2w_prod_pid = g_pe_elf_interop.l2w.producer_pid;
+    const u64 l2w_cons_pid = g_pe_elf_interop.l2w.consumer_pid;
+    const u64 w2l_prod_pid = g_pe_elf_interop.w2l.producer_pid;
+    const u64 w2l_cons_pid = g_pe_elf_interop.w2l.consumer_pid;
+
+    constexpr u64 kPollTicks = 2;      // 20 ms at 100 Hz
+    constexpr u64 kCeilingTicks = 450; // 4.5 s — bounded inside smoke=linux's 5 s window
+    u64 waited = 0;
+    while (waited < kCeilingTicks)
+    {
+        if (InteropPeerExited(l2w_prod.Get(), l2w_prod_pid) && InteropPeerExited(l2w_cons.Get(), l2w_cons_pid) &&
+            InteropPeerExited(w2l_prod.Get(), w2l_prod_pid) && InteropPeerExited(w2l_cons.Get(), w2l_cons_pid))
+        {
+            break;
+        }
+        sched::SchedSleepTicks(kPollTicks);
+        waited += kPollTicks;
+    }
+
+    u32 l2w_prod_rc = 0;
+    u32 l2w_cons_rc = 0;
+    u32 w2l_prod_rc = 0;
+    u32 w2l_cons_rc = 0;
+    u32 l2w_prod_leaks = 0;
+    u32 l2w_cons_leaks = 0;
+    u32 w2l_prod_leaks = 0;
+    u32 w2l_cons_leaks = 0;
+
+    const bool l2w_ok = g_pe_elf_interop.l2w.spawn_ok &&
+                        InteropPeerCleanAfterExit(l2w_prod.Get(), l2w_prod_pid, &l2w_prod_rc, &l2w_prod_leaks) &&
+                        InteropPeerCleanAfterExit(l2w_cons.Get(), l2w_cons_pid, &l2w_cons_rc, &l2w_cons_leaks);
+    const bool w2l_ok = g_pe_elf_interop.w2l.spawn_ok &&
+                        InteropPeerCleanAfterExit(w2l_prod.Get(), w2l_prod_pid, &w2l_prod_rc, &w2l_prod_leaks) &&
+                        InteropPeerCleanAfterExit(w2l_cons.Get(), w2l_cons_pid, &w2l_cons_rc, &w2l_cons_leaks);
+
+    // Release our retained Process headers before publishing the final verdict.
+    l2w_prod.Reset();
+    l2w_cons.Reset();
+    w2l_prod.Reset();
+    w2l_cons.Reset();
+    g_pe_elf_interop.armed = false;
+
+    if (l2w_ok && w2l_ok)
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[pe-elf-interop] RESULT PASS\n");
+    }
+    else
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[pe-elf-interop] RESULT FAIL l2w=");
+        arch::SerialWrite(l2w_ok ? "ok" : "fail");
+        arch::SerialWrite(" w2l=");
+        arch::SerialWrite(w2l_ok ? "ok" : "fail");
+        arch::SerialWrite(" l2w_rc=");
+        arch::SerialWriteHex(l2w_prod_rc);
+        arch::SerialWrite("/");
+        arch::SerialWriteHex(l2w_cons_rc);
+        arch::SerialWrite(" w2l_rc=");
+        arch::SerialWriteHex(w2l_prod_rc);
+        arch::SerialWrite("/");
+        arch::SerialWriteHex(w2l_cons_rc);
+        arch::SerialWrite(" leaks=");
+        arch::SerialWriteHex(static_cast<u64>(l2w_prod_leaks + l2w_cons_leaks + w2l_prod_leaks + w2l_cons_leaks));
+        arch::SerialWrite("\n");
+    }
+    sched::SchedExit();
+}
+
 } // namespace
 
 void PeCompatSmokeObserve(const char* buf, u64 len)
@@ -3237,6 +3540,22 @@ void StartRing3SmokeTask()
     if (battery_ran)
     {
         sched::SchedCreate(&PeCompatReportTask, nullptr, "pe-compat-report");
+    }
+    if (::duetos::test::SmokeProfileShouldSpawn(::duetos::test::SmokeTarget::Linux))
+    {
+        g_pe_elf_interop = {};
+        g_pe_elf_interop.armed = true;
+        StartPeElfInteropDirection(/*linux_to_win32=*/true, &g_pe_elf_interop.l2w);
+        StartPeElfInteropDirection(/*linux_to_win32=*/false, &g_pe_elf_interop.w2l);
+        if (sched::SchedCreate(&PeElfInteropReportTask, nullptr, "pe-elf-interop") == nullptr)
+        {
+            ProcessRelease(g_pe_elf_interop.l2w.producer_proc);
+            ProcessRelease(g_pe_elf_interop.l2w.consumer_proc);
+            ProcessRelease(g_pe_elf_interop.w2l.producer_proc);
+            ProcessRelease(g_pe_elf_interop.w2l.consumer_proc);
+            g_pe_elf_interop = {};
+            arch::SerialWrite("[pe-elf-interop] RESULT FAIL monitor-spawn\n");
+        }
     }
 }
 

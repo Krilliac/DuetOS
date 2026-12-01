@@ -365,10 +365,26 @@ i64 DoClose(u64 fd)
     }
     // Spectre v1 nospec — see DoWrite for the rationale.
     fd = util::MaskedIndex(fd, 16);
-    // fd 0/1/2 are reserved-tty, never file handles; refuse close.
+    // Reserved-tty slots (state 1) on fd 0/1/2 stay pinned and refuse close.
+    // Redirected stdio slots (state != 1, e.g. dup2 or spawn-attached pipes)
+    // close normally so closing a redirected write end delivers EOF.
     if (fd < 3)
     {
-        return kEBADF;
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
+            return kEBADF;
+        if (acquired.snapshot.state == 1)
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        core::LinuxFdDetached detached{};
+        const bool unbound = core::LinuxFdUnbindAcquired(p, static_cast<u32>(fd), &acquired, &detached);
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (!unbound)
+            return kEBADF;
+        core::LinuxFdDetachedRelease(&detached);
+        return 0;
     }
 
     // Centralised teardown returns ownership explicitly so pool

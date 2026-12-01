@@ -57,14 +57,12 @@ using layout_detail::StyleOf;
 
 namespace layout_detail
 {
-namespace
-{
 
 // Is child `c` a block-level box that breaks its parent's inline flow?
-// Block / inline-block displays and a bare <img> count as block-level for
-// box generation; text nodes and inline elements do not. display:none and
-// unstyled elements are neither (they contribute no box). Returns false for
-// non-element nodes (text/comment) — those are inline-level content.
+// Block / inline-block / flex / inline-flex displays and a bare <img> count
+// as block-level for box generation; text nodes and inline elements do not.
+// display:none and unstyled elements are neither (they contribute no box).
+// Returns false for non-element nodes (text/comment) — those are inline-level.
 bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c)
 {
     if (c->kind != NodeKind::Element)
@@ -76,12 +74,15 @@ bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c)
     {
         return false;
     }
-    if (cs->display == Display::Block || cs->display == Display::InlineBlock)
+    if (cs->display == Display::Block || cs->display == Display::InlineBlock || IsFlexDisplay(cs->display))
     {
         return true;
     }
     return c->tag != nullptr && duetos::core::StrEqual(c->tag, "img");
 }
+
+namespace
+{
 
 // Does inline-level element `node`'s subtree TRANSITIVELY contain a
 // block-level box? Per CSS box generation, a block box nested inside an
@@ -151,22 +152,6 @@ bool BreaksInlineFlow(const LayoutCtx& ctx, const Node* c)
         return false;
     }
     return ContainsBlockDescendant(ctx, c, 0);
-}
-
-// Does `node` contain any direct child that breaks its inline flow?
-// Decides between an inline and a block formatting context for its
-// children. A block-level child OR an inline child carrying a block
-// descendant (block-in-inline) both force the block path.
-bool HasBlockChild(const LayoutCtx& ctx, const Node* node)
-{
-    for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
-    {
-        if (BreaksInlineFlow(ctx, c))
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 // Does the half-open sibling range [first, stopBefore) hold any inline-
@@ -294,6 +279,22 @@ i32 LayoutImage(LayoutCtx& ctx, const Node* node, const ComputedStyle& s, i32 x,
 
 } // namespace
 
+// Does `node` contain any direct child that breaks its inline flow?
+// Decides between an inline and a block formatting context for its
+// children. A block-level child OR an inline child carrying a block
+// descendant (block-in-inline) both force the block path.
+bool HasBlockChild(const LayoutCtx& ctx, const Node* node)
+{
+    for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        if (BreaksInlineFlow(ctx, c))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Forward declaration: split an inline element that contains a block
 // descendant into stacked block-level pieces. Mutually recursive with
 // LayoutBlock (the contained block is laid out via LayoutBlock, which may
@@ -331,6 +332,10 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     {
         return originY; // skip subtree entirely; carry passes through
     }
+    if (IsFlexDisplay(s.display))
+    {
+        return LayoutFlexContainer(ctx, node, cbX, cbWidth, originY, linkHref, carryMargin);
+    }
 
     // An <a href> at block level becomes the active link for this box and
     // everything it contains; non-anchor blocks keep the inherited link so
@@ -350,10 +355,10 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
         // Collapse the carried bottom margin of the previous sibling with
         // this box's top margin; advance the top edge by the collapsed gap.
         const i32 topGap = CollapseMargins(*carryMargin, mTop);
-        const i32 imgY = originY + topGap;
-        const i32 h = LayoutImage(ctx, node, s, cbX + mLeft, cbWidth, imgY, selfHref);
-        *carryMargin = mBot; // carry this box's bottom margin to the next sibling
-        return imgY + h;     // bottom border edge (no border on <img>)
+        const i32 imgY = SatAdd(originY, topGap);
+        const i32 h = LayoutImage(ctx, node, s, SatAdd(cbX, mLeft), cbWidth, imgY, selfHref);
+        *carryMargin = mBot;    // carry this box's bottom margin to the next sibling
+        return SatAdd(imgY, h); // bottom border edge (no border on <img>)
     }
 
     // Box metrics, resolved against the containing block width.
@@ -361,20 +366,22 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     const i32 mRight = EdgePx(s.margin.right, cbWidth);
     const i32 mBot = EdgePx(s.margin.bottom, cbWidth);
     const i32 mLeft = EdgePx(s.margin.left, cbWidth);
-    const i32 pTop = EdgePx(s.padding.top, cbWidth);
-    const i32 pRight = EdgePx(s.padding.right, cbWidth);
-    const i32 pBot = EdgePx(s.padding.bottom, cbWidth);
-    const i32 pLeft = EdgePx(s.padding.left, cbWidth);
-    const i32 bw = (s.border.style != BorderStyle::None) ? s.border.width : 0;
+    const i32 pTop = PaddingPx(s.padding.top, cbWidth);
+    const i32 pRight = PaddingPx(s.padding.right, cbWidth);
+    const i32 pBot = PaddingPx(s.padding.bottom, cbWidth);
+    const i32 pLeft = PaddingPx(s.padding.left, cbWidth);
+    const i32 bw = (s.border.style != BorderStyle::None && s.border.width > 0) ? ClampNonNegPx(s.border.width) : 0;
 
     // Resolved content width: explicit width:px/% wins, else fill the
-    // containing block minus own horizontal box metrics ("auto").
-    const i32 autoContentW = cbWidth - mLeft - mRight - 2 * bw - pLeft - pRight;
-    i32 contentW = ResolveLength(s.width, cbWidth, autoContentW);
-    if (contentW < 0)
-    {
-        contentW = 0;
-    }
+    // containing block minus own horizontal box metrics ("auto"), then apply
+    // min-width / max-width clamping.
+    const i32 hChrome = SatAdd(SatAdd(mLeft, mRight), SatAdd(SatAdd(pLeft, pRight), SatAdd(bw, bw)));
+    const i32 autoContentW = ClampNonNegPx(SatSub(cbWidth, hChrome));
+    i32 contentW = ClampNonNegPx(ResolveLength(s.width, cbWidth, autoContentW));
+    const i32 minW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0));
+    const i32 maxW =
+        s.maxWidth.IsAuto() ? kMaxLayoutPx : ClampNonNegPx(ResolveLength(s.maxWidth, cbWidth, kMaxLayoutPx));
+    contentW = ClampMinMaxPx(contentW, minW, maxW);
 
     // Whether each vertical edge is "open" for parent-child collapsing: a
     // zero border AND zero padding on that edge means nothing separates the
@@ -405,11 +412,11 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     // Otherwise `incomingTop` is this box's own top offset.
     const i32 incomingTop = CollapseMargins(*carryMargin, mTop);
     const bool deferTop = topEdgeOpen && hasBlockCtx;
-    const i32 borderX = cbX + mLeft;
-    i32 borderY = deferTop ? originY : (originY + incomingTop);
-    const i32 borderBoxW = contentW + 2 * bw + pLeft + pRight;
-    const i32 contentX = borderX + bw + pLeft;
-    i32 contentTop = borderY + bw + pTop;
+    const i32 borderX = SatAdd(cbX, mLeft);
+    i32 borderY = deferTop ? originY : SatAdd(originY, incomingTop);
+    const i32 borderBoxW = SatAdd(SatAdd(contentW, SatAdd(pLeft, pRight)), SatAdd(bw, bw));
+    const i32 contentX = SatAdd(SatAdd(borderX, bw), pLeft);
+    i32 contentTop = SatAdd(SatAdd(borderY, bw), pTop);
 
     // Reserve display-list slots for the background + border NOW, before
     // any child content is pushed, so paint order is correct (background
@@ -519,7 +526,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
                 // settle it into childY first, then reset.
                 if (inlineStart != nullptr && HasRenderableInline(ctx, inlineStart, c))
                 {
-                    childY += childCarry;
+                    childY = SatAdd(childY, childCarry);
                     childCarry = 0;
                     childY = LayoutInlineSiblings(ctx, s, inlineStart, c, contentX, contentW, childY, selfHref);
                 }
@@ -558,7 +565,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
         // collapse and childCarry is consumed as interior space here.
         if (inlineStart != nullptr && HasRenderableInline(ctx, inlineStart, nullptr))
         {
-            childY += childCarry;
+            childY = SatAdd(childY, childCarry);
             childCarry = 0;
             childY = LayoutInlineSiblings(ctx, s, inlineStart, nullptr, contentX, contentW, childY, selfHref);
         }
@@ -570,7 +577,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
         lastChildCarry = childCarry;
         if (!botEdgeOpen)
         {
-            childY += lastChildCarry;
+            childY = SatAdd(childY, lastChildCarry);
             lastChildCarry = 0;
         }
     }
@@ -584,27 +591,27 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     // collapsed), so only the box frame moves to wrap them.
     if (topCollapsedThrough != 0)
     {
-        borderY += topCollapsedThrough;
-        contentTop += topCollapsedThrough;
+        borderY = SatAdd(borderY, topCollapsedThrough);
+        contentTop = SatAdd(contentTop, topCollapsedThrough);
     }
 
-    const i32 contentHeight = childY - contentTop;
+    const i32 contentHeight = ClampNonNegPx(SatSub(childY, contentTop));
 
-    // Resolved content height: explicit height wins, else measured.
-    i32 finalContentH = ResolveLength(s.height, 0, contentHeight);
-    if (finalContentH < 0)
-    {
-        finalContentH = 0;
-    }
+    // Resolved content height: explicit height wins, else measured, then clamp
+    // by min-height / max-height.
+    i32 finalContentH = ClampNonNegPx(ResolveLength(s.height, 0, contentHeight));
+    const i32 minH = (s.minHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.minHeight.value) : 0;
+    const i32 maxH = (s.maxHeight.kind == LengthKind::Px) ? ClampNonNegPx(s.maxHeight.value) : kMaxLayoutPx;
+    finalContentH = ClampMinMaxPx(finalContentH, minH, maxH);
 
     // The padding box wraps content + padding (background paints here);
     // the border box wraps the padding box + the border stroke. The padding
     // box top (y) is computed after the self-collapse re-seat below, since an
     // empty self-collapsing box pulls its border top back to originY.
-    const i32 paddingBoxX = borderX + bw;
-    const i32 paddingBoxW = contentW + pLeft + pRight;
-    const i32 paddingBoxH = finalContentH + pTop + pBot;
-    const i32 borderBoxH = paddingBoxH + 2 * bw;
+    const i32 paddingBoxX = SatAdd(borderX, bw);
+    const i32 paddingBoxW = SatAdd(contentW, SatAdd(pLeft, pRight));
+    const i32 paddingBoxH = SatAdd(finalContentH, SatAdd(pTop, pBot));
+    const i32 borderBoxH = SatAdd(paddingBoxH, SatAdd(bw, bw));
 
     // Empty-block self-collapsing (CSS2 §8.3.1): a box with no border, no
     // padding, no in-flow content and no explicit height has nothing to
@@ -623,7 +630,7 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     }
 
     // The padding box backfills with the (possibly re-seated) border top.
-    const i32 finalPaddingBoxY = borderY + bw;
+    const i32 finalPaddingBoxY = SatAdd(borderY, bw);
 
     // Backfill the reserved slots now that geometry is known.
     if (bgSlot != kNoSlot)
@@ -656,7 +663,175 @@ i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 orig
     {
         *carryMargin = mBot;
     }
-    return borderY + borderBoxH;
+    return SatAdd(borderY, borderBoxH);
+}
+
+BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
+                             i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
+{
+    BoxEmitResult res{};
+    if (node == nullptr || ctx.depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return res;
+    }
+    const ComputedStyle* sp = StyleOf(ctx, node);
+    if (sp == nullptr || sp->display == Display::None)
+    {
+        return res;
+    }
+    const ComputedStyle& s = *sp;
+    if (IsFlexDisplay(s.display))
+    {
+        return LayoutFlexBoxFixed(ctx, node, borderX, borderY, forcedContentW, forcedContentH, cbWidth, cbHeight,
+                                  linkHref);
+    }
+
+    const char* selfHref = AnchorHref(node);
+    if (selfHref == nullptr)
+    {
+        selfHref = linkHref;
+    }
+    const u32 selfHrefLen = (selfHref != nullptr) ? static_cast<u32>(duetos::core::StrLen(selfHref)) : 0;
+
+    const i32 pTop = PaddingPx(s.padding.top, cbWidth);
+    const i32 pRight = PaddingPx(s.padding.right, cbWidth);
+    const i32 pBot = PaddingPx(s.padding.bottom, cbWidth);
+    const i32 pLeft = PaddingPx(s.padding.left, cbWidth);
+    const i32 bw = (s.border.style != BorderStyle::None && s.border.width > 0) ? ClampNonNegPx(s.border.width) : 0;
+
+    const i32 contentW = ClampNonNegPx(forcedContentW);
+    const i32 contentX = SatAdd(SatAdd(borderX, bw), pLeft);
+    const i32 contentTop = SatAdd(SatAdd(borderY, bw), pTop);
+
+    u32 bgSlot = kNoDisplaySlot;
+    u32 borderSlot = kNoDisplaySlot;
+    if (s.backgroundColor.a != 0)
+    {
+        DisplayItem placeholder;
+        placeholder.cmd = DisplayCmd::FillRect;
+        placeholder.color = s.backgroundColor;
+        placeholder.href = selfHref;
+        placeholder.hrefLen = selfHrefLen;
+        placeholder.node = node;
+        if (ctx.out->Push(placeholder))
+        {
+            bgSlot = ctx.out->count - 1;
+        }
+    }
+    if (bw > 0)
+    {
+        DisplayItem placeholder;
+        placeholder.cmd = DisplayCmd::Border;
+        placeholder.color = s.border.color;
+        placeholder.borderWidth = bw;
+        placeholder.href = selfHref;
+        placeholder.hrefLen = selfHrefLen;
+        placeholder.node = node;
+        if (ctx.out->Push(placeholder))
+        {
+            borderSlot = ctx.out->count - 1;
+        }
+    }
+
+    i32 measuredH = 0;
+    if (node->tag != nullptr && duetos::core::StrEqual(node->tag, "img"))
+    {
+        const i32 imgH = (forcedContentH >= 0)
+                             ? ClampNonNegPx(forcedContentH)
+                             : ClampNonNegPx(ResolveLength(s.height, (cbHeight >= 0 ? cbHeight : 0), kDefaultImgH));
+        DisplayItem it;
+        it.cmd = DisplayCmd::ImageBox;
+        it.rect = Rect{contentX, contentTop, contentW, imgH};
+        const char* src = node->GetAttr("src");
+        if (src != nullptr)
+        {
+            it.src = src;
+            it.srcLen = static_cast<u32>(duetos::core::StrLen(src));
+        }
+        if (selfHref != nullptr)
+        {
+            it.href = selfHref;
+            it.hrefLen = selfHrefLen;
+        }
+        it.node = node;
+        ctx.out->Push(it);
+        measuredH = imgH;
+    }
+    else
+    {
+        i32 childY = contentTop;
+        if (!HasBlockChild(ctx, node))
+        {
+            childY = LayoutInline(ctx, node, s, contentX, contentW, contentTop, selfHref);
+        }
+        else
+        {
+            // Independent formatting context (CSS Flexbox §4): child margins
+            // collapse with each other inside the item, never out of the item.
+            i32 childCarry = 0;
+            const Node* inlineStart = nullptr;
+            for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+            {
+                if (BreaksInlineFlow(ctx, c))
+                {
+                    if (inlineStart != nullptr && HasRenderableInline(ctx, inlineStart, c))
+                    {
+                        childY = SatAdd(childY, childCarry);
+                        childCarry = 0;
+                        childY = LayoutInlineSiblings(ctx, s, inlineStart, c, contentX, contentW, childY, selfHref);
+                    }
+                    inlineStart = nullptr;
+                    if (IsBlockLevelChild(ctx, c))
+                    {
+                        ++ctx.depth;
+                        childY = LayoutBlock(ctx, c, contentX, contentW, childY, selfHref, &childCarry);
+                        --ctx.depth;
+                    }
+                    else
+                    {
+                        ++ctx.depth;
+                        childY = LayoutBlockInInline(ctx, c, s, contentX, contentW, childY, selfHref, &childCarry);
+                        --ctx.depth;
+                    }
+                }
+                else if (inlineStart == nullptr)
+                {
+                    inlineStart = c;
+                }
+            }
+            if (inlineStart != nullptr && HasRenderableInline(ctx, inlineStart, nullptr))
+            {
+                childY = SatAdd(childY, childCarry);
+                childCarry = 0;
+                childY = LayoutInlineSiblings(ctx, s, inlineStart, nullptr, contentX, contentW, childY, selfHref);
+            }
+            childY = SatAdd(childY, childCarry);
+        }
+        measuredH = ClampNonNegPx(SatSub(childY, contentTop));
+    }
+
+    const i32 finalContentH = (forcedContentH >= 0) ? ClampNonNegPx(forcedContentH) : measuredH;
+    const i32 paddingBoxX = SatAdd(borderX, bw);
+    const i32 paddingBoxY = SatAdd(borderY, bw);
+    const i32 paddingBoxW = SatAdd(contentW, SatAdd(pLeft, pRight));
+    const i32 paddingBoxH = SatAdd(finalContentH, SatAdd(pTop, pBot));
+    const i32 borderBoxW = SatAdd(paddingBoxW, SatAdd(bw, bw));
+    const i32 borderBoxH = SatAdd(paddingBoxH, SatAdd(bw, bw));
+
+    if (bgSlot != kNoDisplaySlot)
+    {
+        ctx.out->items[bgSlot].rect = Rect{paddingBoxX, paddingBoxY, paddingBoxW, paddingBoxH};
+    }
+    if (borderSlot != kNoDisplaySlot)
+    {
+        ctx.out->items[borderSlot].rect = Rect{borderX, borderY, borderBoxW, borderBoxH};
+    }
+
+    res.contentW = contentW;
+    res.contentH = finalContentH;
+    res.bgSlot = bgSlot;
+    res.borderSlot = borderSlot;
+    return res;
 }
 
 // Split an inline element that contains a block-level descendant into
@@ -784,13 +959,14 @@ DisplayList* LayoutDocument(const Node* doc, const StyleMap& styles, u32 viewpor
     // boxes filling the viewport, stacked vertically from y=0. A bottom
     // margin carried between consecutive root blocks collapses with the next
     // block's top margin (CSS2 §8.3.1).
+    const i32 clampedViewportW = layout_detail::ClampNonNegPx(static_cast<i64>(viewportW));
     i32 y = 0;
     i32 carry = 0; // bottom margin carried from the previous root block
     for (const Node* c = doc->firstChild; c != nullptr; c = c->nextSibling)
     {
         if (c->kind == NodeKind::Element)
         {
-            y = layout_detail::LayoutBlock(ctx, c, 0, static_cast<i32>(viewportW), y, /*linkHref=*/nullptr, &carry);
+            y = layout_detail::LayoutBlock(ctx, c, 0, clampedViewportW, y, /*linkHref=*/nullptr, &carry);
         }
     }
     return list;

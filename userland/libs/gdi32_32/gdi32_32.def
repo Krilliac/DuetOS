@@ -37,7 +37,9 @@ EXPORTS
     SetTextColor
     SetBkMode
     SetTextAlign
+    GetTextAlign
     SetMapMode
+    GetMapMode
     GetDeviceCaps
     GetObjectA
     GetObjectW
@@ -46,6 +48,8 @@ EXPORTS
     SetDIBits
     GetDIBits
     ExtCreatePen
+    CreateRectRgn
     CreateRectRgnIndirect
+    GetRgnBox
     SaveDC
     RestoreDC

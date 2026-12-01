@@ -373,6 +373,12 @@ case "${PROFILE}" in
             # banner; the exact line depends on the smoke impls, so we
             # look for the marker always logged from SpawnRing3Linux*.
             'linux'
+            # Tier 7 differentiator: bidirectional Linux ELF64 <-> Windows PE64
+            # communication over a single DuetOS kernel pipe (KPipe) with clean
+            # EOF propagation and zero leaked handles/tasks.
+            "[pe-elf-interop] linux-to-win32: PASS"
+            "[pe-elf-interop] win32-to-linux: PASS"
+            "[pe-elf-interop] RESULT PASS"
         )
         ;;
     browser)

@@ -59,16 +59,132 @@ __declspec(dllimport) INT __stdcall GetSystemMetrics(int);
 
 /* gdi32 */
 __declspec(dllimport) HANDLE __stdcall CreateSolidBrush(unsigned long);
+__declspec(dllimport) HANDLE __stdcall CreateBrushIndirect(const void*);
+__declspec(dllimport) HANDLE __stdcall CreatePen(int, int, unsigned long);
+__declspec(dllimport) HANDLE __stdcall CreateFontA(int, int, int, int, int, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD,
+                                                   DWORD, DWORD, const char*);
+__declspec(dllimport) HANDLE __stdcall CreateCompatibleDC(HANDLE);
+__declspec(dllimport) BOOL __stdcall DeleteDC(HANDLE);
+__declspec(dllimport) HANDLE __stdcall CreateCompatibleBitmap(HANDLE, int, int);
+__declspec(dllimport) HANDLE __stdcall CreateDIBSection(HANDLE, const void*, UINT, void**, HANDLE, DWORD);
+__declspec(dllimport) INT __stdcall SetDIBits(HANDLE, HANDLE, UINT, UINT, const void*, const void*, UINT);
 __declspec(dllimport) HANDLE __stdcall SelectObject(HANDLE, HANDLE);
 __declspec(dllimport) INT __stdcall FillRect(HANDLE, const void*, HANDLE);
 __declspec(dllimport) BOOL __stdcall TextOutA(HANDLE, int, int, const char*, int);
+__declspec(dllimport) BOOL __stdcall TextOutW(HANDLE, int, int, const unsigned short*, int);
 __declspec(dllimport) BOOL __stdcall Rectangle(HANDLE, int, int, int, int);
+__declspec(dllimport) BOOL __stdcall Arc(HANDLE, int, int, int, int, int, int, int, int);
+__declspec(dllimport) BOOL __stdcall MoveToEx(HANDLE, int, int, void*);
+__declspec(dllimport) unsigned long __stdcall GetPixel(HANDLE, int, int);
+__declspec(dllimport) unsigned long __stdcall SetBkColor(HANDLE, unsigned long);
+__declspec(dllimport) INT __stdcall SetBkMode(HANDLE, int);
+__declspec(dllimport) unsigned long __stdcall SetTextColor(HANDLE, unsigned long);
+__declspec(dllimport) UINT __stdcall SetTextAlign(HANDLE, UINT);
+__declspec(dllimport) UINT __stdcall GetTextAlign(HANDLE);
+__declspec(dllimport) INT __stdcall SetMapMode(HANDLE, int);
+__declspec(dllimport) INT __stdcall GetMapMode(HANDLE);
+__declspec(dllimport) INT __stdcall GetObjectA(HANDLE, int, void*);
+__declspec(dllimport) INT __stdcall GetObjectW(HANDLE, int, void*);
+__declspec(dllimport) HANDLE __stdcall CreateRectRgnIndirect(const void*);
+__declspec(dllimport) INT __stdcall GetRgnBox(HANDLE, void*);
+__declspec(dllimport) INT __stdcall SaveDC(HANDLE);
+__declspec(dllimport) BOOL __stdcall RestoreDC(HANDLE, int);
 __declspec(dllimport) BOOL __stdcall DeleteObject(HANDLE);
 
 typedef struct
 {
     INT left, top, right, bottom;
 } RECT;
+
+typedef struct
+{
+    INT x, y;
+} POINT32;
+
+typedef struct
+{
+    UINT lopnStyle;
+    POINT32 lopnWidth;
+    DWORD lopnColor;
+} LOGPEN32;
+
+typedef struct
+{
+    UINT lbStyle;
+    DWORD lbColor;
+    DWORD lbHatch;
+} LOGBRUSH32;
+
+typedef struct
+{
+    INT bmType;
+    INT bmWidth;
+    INT bmHeight;
+    INT bmWidthBytes;
+    unsigned short bmPlanes;
+    unsigned short bmBitsPixel;
+    void* bmBits;
+} BITMAP32;
+
+typedef struct
+{
+    DWORD biSize;
+    INT biWidth;
+    INT biHeight;
+    unsigned short biPlanes;
+    unsigned short biBitCount;
+    DWORD biCompression;
+    DWORD biSizeImage;
+    INT biXPelsPerMeter;
+    INT biYPelsPerMeter;
+    DWORD biClrUsed;
+    DWORD biClrImportant;
+} BITMAPINFOHEADER32;
+
+typedef struct
+{
+    BITMAP32 dsBm;
+    BITMAPINFOHEADER32 dsBmih;
+    DWORD dsBitfields[3];
+    HANDLE dshSection;
+    DWORD dsOffset;
+} DIBSECTION32;
+
+typedef struct
+{
+    INT lfHeight;
+    INT lfWidth;
+    INT lfEscapement;
+    INT lfOrientation;
+    INT lfWeight;
+    unsigned char lfItalic;
+    unsigned char lfUnderline;
+    unsigned char lfStrikeOut;
+    unsigned char lfCharSet;
+    unsigned char lfOutPrecision;
+    unsigned char lfClipPrecision;
+    unsigned char lfQuality;
+    unsigned char lfPitchAndFamily;
+    char lfFaceName[32];
+} LOGFONTA32;
+
+typedef struct
+{
+    INT lfHeight;
+    INT lfWidth;
+    INT lfEscapement;
+    INT lfOrientation;
+    INT lfWeight;
+    unsigned char lfItalic;
+    unsigned char lfUnderline;
+    unsigned char lfStrikeOut;
+    unsigned char lfCharSet;
+    unsigned char lfOutPrecision;
+    unsigned char lfClipPrecision;
+    unsigned char lfQuality;
+    unsigned char lfPitchAndFamily;
+    unsigned short lfFaceName[32];
+} LOGFONTW32;
 
 /* i386 MSG — 28 bytes. Field order and size matter: the whole point
  * of step 6 is that user32 repacks the kernel's 32-byte wire format
@@ -169,6 +285,9 @@ static void paint_window(HANDLE hwnd)
     (void)FillRect(hdc, &full, brush);
     (void)SelectObject(hdc, brush);
     (void)Rectangle(hdc, 4, 4, ps.rcPaint.right - 4, ps.rcPaint.bottom - 4);
+    (void)Arc(hdc, 8, 8, 64, 64, 64, 36, 36, 8);
+    if (GetPixel(hdc, 0, 0) != 0xFFFFFFFFUL)
+        return;
     (void)TextOutA(hdc, 8, 8, "DuetOS PE32 window", 18);
     (void)DeleteObject(brush);
     (void)EndPaint(hwnd, &ps);
@@ -207,6 +326,241 @@ static void fail_val(int step, unsigned value)
     }
     say(msg);
     fail(step);
+}
+
+static void zero_buf(void* ptr, unsigned n)
+{
+    unsigned char* p = (unsigned char*)ptr;
+    for (unsigned i = 0; i < n; ++i)
+        p[i] = 0;
+}
+
+static unsigned char s_mem_pixels[32 * 32 * 4];
+
+/* Live PE32 verification for the 6 retired gdi32_32 exports:
+ * GetPixel, Arc, SetTextAlign/GetTextAlign, SetMapMode/GetMapMode,
+ * GetObjectA/GetObjectW (Pen/Brush/Bitmap/DIBSection/Font), and
+ * CreateRectRgnIndirect/GetRgnBox. */
+static void verify_gdi32_parity(void)
+{
+    HANDLE memdc = CreateCompatibleDC(0);
+    if (!memdc)
+        fail(28);
+    HANDLE bmp = CreateCompatibleBitmap(memdc, 32, 32);
+    if (!bmp)
+        fail(29);
+    (void)SelectObject(memdc, bmp);
+
+    /* A. Seed a 32x32 top-down 32bpp DIB with background 0x00EEDDCC and an
+     *    asymmetric marker pixel (5,7) = RGB(0x12,0x56,0x9A) -> 0x009A5612. */
+    for (int i = 0; i < 32 * 32; ++i)
+    {
+        s_mem_pixels[i * 4 + 0] = 0xEE;
+        s_mem_pixels[i * 4 + 1] = 0xDD;
+        s_mem_pixels[i * 4 + 2] = 0xCC;
+        s_mem_pixels[i * 4 + 3] = 0xFF;
+    }
+    const int marker_off = (7 * 32 + 5) * 4;
+    s_mem_pixels[marker_off + 0] = 0x9A; /* B */
+    s_mem_pixels[marker_off + 1] = 0x56; /* G */
+    s_mem_pixels[marker_off + 2] = 0x12; /* R */
+    s_mem_pixels[marker_off + 3] = 0xFF;
+
+    BITMAPINFOHEADER32 bmi;
+    zero_buf(&bmi, sizeof(bmi));
+    bmi.biSize = sizeof(bmi);
+    bmi.biWidth = 32;
+    bmi.biHeight = -32; /* top-down */
+    bmi.biPlanes = 1;
+    bmi.biBitCount = 32;
+    if (SetDIBits(memdc, bmp, 0, 32, s_mem_pixels, &bmi, 0) != 32)
+        fail(30);
+
+    const unsigned long px_mark = GetPixel(memdc, 5, 7);
+    if (px_mark != 0x009A5612UL)
+        fail_val(31, (unsigned)px_mark);
+    if (GetPixel(memdc, 0, 0) != 0x00EEDDCCUL)
+        fail(32);
+    if (GetPixel(memdc, -1, 0) != 0xFFFFFFFFUL || GetPixel(memdc, 32, 0) != 0xFFFFFFFFUL ||
+        GetPixel(memdc, 0, 32) != 0xFFFFFFFFUL)
+        fail(33);
+
+    /* B. Arc on MemDC: reject degenerate bounds, preserve CP, ink upper-right
+     *    quadrant while leaving opposite corner untouched. */
+    if (Arc(memdc, 20, 20, 10, 10, 0, 0, 0, 0))
+        fail(34);
+    if (Arc(0, 0, 0, 32, 32, 32, 16, 16, 0))
+        fail(35);
+    if (!MoveToEx(memdc, 3, 4, 0))
+        fail(36);
+    if (!Arc(memdc, 4, 4, 28, 28, 28, 16, 16, 4))
+        fail(37);
+    POINT32 cp = {-1, -1};
+    if (!MoveToEx(memdc, 0, 0, &cp) || cp.x != 3 || cp.y != 4)
+        fail(38);
+    int inked = 0;
+    for (int y = 4; y <= 16 && !inked; ++y)
+    {
+        for (int x = 16; x <= 27; ++x)
+        {
+            if (GetPixel(memdc, x, y) == 0x00000000UL)
+            {
+                inked = 1;
+                break;
+            }
+        }
+    }
+    if (!inked)
+        fail(39);
+    if (GetPixel(memdc, 5, 26) != 0x00EEDDCCUL)
+        fail(40);
+
+    /* C. SetTextAlign / GetTextAlign + TextOutA/W alignment shift + SaveDC/RestoreDC. */
+    if (GetTextAlign(memdc) != 0u)
+        fail(41);
+    if (SetTextAlign(memdc, 0x8000u) != 0xFFFFFFFFu || GetTextAlign(memdc) != 0u)
+        fail(42);
+    const INT s_align = SaveDC(memdc);
+    if (s_align != 1)
+        fail(43);
+    /* TA_RIGHT (2) | TA_BOTTOM (8) = 0x0A */
+    if (SetTextAlign(memdc, 0x0Au) != 0u || GetTextAlign(memdc) != 0x0Au)
+        fail(44);
+    (void)SetBkMode(memdc, 2 /* OPAQUE */);
+    (void)SetBkColor(memdc, 0x00334455UL);
+    (void)SetTextColor(memdc, 0x00334455UL);
+    if (!TextOutA(memdc, 24, 24, "A", 1))
+        fail(45);
+    /* 1-char 8x8 glyph shifted by (-8, -8) fills [16..23] x [16..23]; (24,24) stays bg. */
+    if (GetPixel(memdc, 16, 16) != 0x00334455UL || GetPixel(memdc, 23, 23) != 0x00334455UL ||
+        GetPixel(memdc, 24, 24) != 0x00EEDDCCUL)
+        fail(46);
+    /* TA_CENTER (6) | TA_TOP (0) = 0x06 */
+    if (SetTextAlign(memdc, 0x06u) != 0x0Au)
+        fail(47);
+    (void)SetBkColor(memdc, 0x00556677UL);
+    (void)SetTextColor(memdc, 0x00556677UL);
+    const unsigned short wide_xy[3] = {'X', 'Y', 0};
+    if (!TextOutW(memdc, 16, 0, wide_xy, 2))
+        fail(48);
+    /* 2-char 16px wide text centered at x=16 fills [8..23] x [0..7]; (7,0) stays bg. */
+    if (GetPixel(memdc, 8, 0) != 0x00556677UL || GetPixel(memdc, 7, 0) != 0x00EEDDCCUL)
+        fail(49);
+    if (!RestoreDC(memdc, s_align) || GetTextAlign(memdc) != 0u)
+        fail(50);
+
+    /* D. SetMapMode / GetMapMode validation and SaveDC/RestoreDC. */
+    if (GetMapMode(memdc) != 1 || SetMapMode(memdc, 0) != 0 || SetMapMode(memdc, 9) != 0)
+        fail(51);
+    const INT s_mm = SaveDC(memdc);
+    if (s_mm != 1 || SetMapMode(memdc, 8) != 1 || GetMapMode(memdc) != 8)
+        fail(52);
+    if (SetMapMode(memdc, 4) != 8 || GetMapMode(memdc) != 4)
+        fail(53);
+    if (!RestoreDC(memdc, -1) || GetMapMode(memdc) != 1)
+        fail(54);
+
+    /* E. GetObjectA / GetObjectW across Pen, Brush, Bitmap, DIBSection, Font. */
+    HANDLE pen = CreatePen(1 /* PS_DASH */, 3, 0x00112233UL);
+    LOGPEN32 lp;
+    zero_buf(&lp, sizeof(lp));
+    if (GetObjectA(pen, 0, 0) != (INT)sizeof(lp) || GetObjectA(pen, (int)sizeof(lp), &lp) != (INT)sizeof(lp))
+        fail(55);
+    if (lp.lopnStyle != 1u || lp.lopnWidth.x != 3 || lp.lopnColor != 0x00112233UL)
+        fail(56);
+    (void)DeleteObject(pen);
+    if (GetObjectA(pen, (int)sizeof(lp), &lp) != 0)
+        fail(57);
+
+    LOGBRUSH32 in_lb = {2u, 0x00445566UL, 3u};
+    LOGBRUSH32 out_lb;
+    zero_buf(&out_lb, sizeof(out_lb));
+    HANDLE br = CreateBrushIndirect(&in_lb);
+    if (GetObjectA(br, 0, 0) != (INT)sizeof(out_lb) ||
+        GetObjectA(br, (int)sizeof(out_lb), &out_lb) != (INT)sizeof(out_lb))
+        fail(58);
+    if (out_lb.lbStyle != 2u || out_lb.lbColor != 0x00445566UL || out_lb.lbHatch != 3u)
+        fail(59);
+    (void)DeleteObject(br);
+
+    BITMAP32 bm;
+    zero_buf(&bm, sizeof(bm));
+    if (GetObjectA(bmp, 0, 0) != (INT)sizeof(bm) || GetObjectA(bmp, (int)sizeof(bm), &bm) != (INT)sizeof(bm))
+        fail(60);
+    if (bm.bmWidth != 32 || bm.bmHeight != 32 || bm.bmWidthBytes != 128 || bm.bmPlanes != 1 || bm.bmBitsPixel != 32 ||
+        bm.bmBits != 0)
+        fail(61);
+
+    BITMAPINFOHEADER32 dib_bmi;
+    zero_buf(&dib_bmi, sizeof(dib_bmi));
+    dib_bmi.biSize = sizeof(dib_bmi);
+    dib_bmi.biWidth = 8;
+    dib_bmi.biHeight = -4;
+    dib_bmi.biPlanes = 1;
+    dib_bmi.biBitCount = 32;
+    void* dib_bits = 0;
+    HANDLE dib = CreateDIBSection(memdc, &dib_bmi, 0, &dib_bits, 0, 0);
+    if (!dib || !dib_bits)
+        fail(62);
+    DIBSECTION32 ds;
+    zero_buf(&ds, sizeof(ds));
+    if (GetObjectA(dib, 0, 0) != (INT)sizeof(bm) || GetObjectA(dib, (int)sizeof(ds), &ds) != (INT)sizeof(ds))
+        fail(63);
+    if (ds.dsBm.bmWidth != 8 || ds.dsBm.bmHeight != 4 || ds.dsBm.bmBits != dib_bits || ds.dsBmih.biHeight != -4)
+        fail(64);
+    unsigned char* db = (unsigned char*)dib_bits;
+    const int doff = (1 * 8 + 1) * 4;
+    db[doff + 0] = 0x77;
+    db[doff + 1] = 0x88;
+    db[doff + 2] = 0x99;
+    db[doff + 3] = 0xFF;
+    (void)SelectObject(memdc, dib);
+    if (GetPixel(memdc, 1, 1) != 0x00778899UL)
+        fail(65);
+    (void)SelectObject(memdc, bmp);
+    (void)DeleteObject(dib);
+    if (GetObjectA(dib, (int)sizeof(bm), &bm) != 0)
+        fail(66);
+
+    HANDLE fnt = CreateFontA(-14, 7, 0, 0, 700, 1, 0, 0, 0, 0, 0, 0, 0, "Consolas");
+    if (!fnt)
+        fail(67);
+    LOGFONTA32 lfa;
+    LOGFONTW32 lfw;
+    zero_buf(&lfa, sizeof(lfa));
+    zero_buf(&lfw, sizeof(lfw));
+    if (GetObjectA(fnt, 0, 0) != (INT)sizeof(lfa) || GetObjectW(fnt, 0, 0) != (INT)sizeof(lfw))
+        fail(68);
+    if (GetObjectA(fnt, (int)sizeof(lfa), &lfa) != (INT)sizeof(lfa) ||
+        GetObjectW(fnt, (int)sizeof(lfw), &lfw) != (INT)sizeof(lfw))
+        fail(69);
+    if (lfa.lfHeight != -14 || lfa.lfWeight != 700 || lfa.lfItalic != 1 || lfa.lfFaceName[0] != 'C' ||
+        lfa.lfFaceName[7] != 's' || lfa.lfFaceName[8] != '\0')
+        fail(70);
+    if (lfw.lfHeight != -14 || lfw.lfWeight != 700 || lfw.lfFaceName[0] != 'C' || lfw.lfFaceName[7] != 's' ||
+        lfw.lfFaceName[8] != 0)
+        fail(71);
+    (void)DeleteObject(fnt);
+    if (GetObjectA(fnt, (int)sizeof(lfa), &lfa) != 0)
+        fail(72);
+
+    /* F. CreateRectRgnIndirect: NULL returns NULL; normalizes & cleans up on DeleteObject. */
+    if (CreateRectRgnIndirect(0) != 0)
+        fail(73);
+    RECT inv_rc = {50, 40, 10, 20};
+    HANDLE rgn = CreateRectRgnIndirect(&inv_rc);
+    if (!rgn || rgn == (HANDLE)0x10006)
+        fail(74);
+    RECT box = {0, 0, 0, 0};
+    if (GetRgnBox(rgn, &box) != 2 /* SIMPLEREGION */ || box.left != 10 || box.top != 20 || box.right != 50 ||
+        box.bottom != 40)
+        fail(75);
+    if (!DeleteObject(rgn) || DeleteObject(rgn) || GetRgnBox(rgn, &box) != 0)
+        fail(76);
+
+    (void)DeleteObject(bmp);
+    (void)DeleteDC(memdc);
+    say("[pe32-window] gdi32 parity ok\r\n");
 }
 
 void mainCRTStartup(void)
@@ -324,6 +678,10 @@ void mainCRTStartup(void)
     if (g_paint_hwnd != hwnd)
         fail(18);
     say("[pe32-window] paint ok\r\n");
+
+    /* 9b. Live GDI32 parity battery (Arc, GetPixel, SetTextAlign, SetMapMode,
+     *     GetObjectA/W, CreateRectRgnIndirect). */
+    verify_gdi32_parity();
 
     /* 10. PostQuitMessage must break the pump: GetMessage returns
      *     FALSE with WM_QUIT and the exit code in wParam. */

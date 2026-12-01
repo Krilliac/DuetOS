@@ -30,20 +30,22 @@
  *   - Attribute selectors: [attr], [attr="v"], [attr~="v"], [attr^="v"],
  *     [attr$="v"], [attr*="v"].
  *   - A practical ComputedStyle subset (see the struct below).
- *   - Value parsing: px, %, named colors + #rgb/#rrggbb + rgb()/rgba().
+ *   - Value parsing: px, %, em/rem, named colors + #rgb/#rgba/#rrggbb/#rrggbbaa + rgb()/rgba().
+ *   - Flexbox properties: display:flex/inline-flex, flex-direction, flex-wrap,
+ *     flex-flow, justify-content, align-items, align-self, flex-grow,
+ *     flex-shrink, flex-basis, flex shorthand, gap/row-gap/column-gap, and
+ *     min/max width & height.
  *   - A built-in User-Agent default stylesheet.
- *   - Cascade UA < author, specificity then source order, inheritance.
+ *   - Cascade UA < author, specificity then source order, !important, inheritance.
  *
  * GAP (deliberately out of scope for this slice):
- *   - :nth-last-child, :nth-of-type, :only-child, :hover and other
- *     dynamic/state pseudo-classes, ::before / ::after pseudo-elements.
- *   - :not() with a compound/complex argument (only a SIMPLE arg —
- *     type/.class/#id/[attr]/:pseudo — is honored).
+ *   - :hover and other dynamic/state pseudo-classes, ::before / ::after
+ *     pseudo-elements.
  *   - The column combinator (||).
  *   - @media / @import / @font-face (parsed-past, not honored).
- *   - calc(), custom properties / var(), !important (best-effort/GAP).
- *   - flexbox / grid / floats / position; em/rem/vh units. We support
- *     px + % + a handful of keywords only.
+ *   - calc(), custom properties / var().
+ *   - grid / floats / position; vh/vw units. We support px + % + em/rem +
+ *     a practical keyword subset.
  */
 
 #include "util/types.h"
@@ -96,8 +98,66 @@ enum class Display : u8
     Block,
     Inline,
     InlineBlock,
+    Flex,
+    InlineFlex,
     None,
 };
+
+enum class FlexDirection : u8
+{
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+};
+
+enum class FlexWrap : u8
+{
+    Nowrap,
+    Wrap,
+    WrapReverse,
+};
+
+enum class JustifyContent : u8
+{
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+};
+
+enum class AlignItems : u8
+{
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+};
+
+enum class AlignSelf : u8
+{
+    Auto,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+};
+
+/// Fixed-point scale for `flex-grow` and `flex-shrink` factors (1000 == 1.0).
+/// Keeps layout strictly integer/fixed-point (no FPU/SSE in kernel code).
+inline constexpr u32 kFlexFactorScale = 1000u;
+
+/// Upper saturation bound on parsed `flex-grow` / `flex-shrink` factors
+/// (1000.0). Bounds hostile stylesheet inputs so flex-factor sums stay well
+/// within 64-bit integer range.
+inline constexpr u32 kMaxFlexFactor = 1000000u;
+
+inline constexpr bool IsFlexDisplay(Display d)
+{
+    return d == Display::Flex || d == Display::InlineFlex;
+}
 
 enum class FontWeight : u8
 {
@@ -176,6 +236,20 @@ struct ComputedStyle
     Border border{}; // single uniform border for all edges (subset)
     Length width = Length::AutoVal();
     Length height = Length::AutoVal();
+    Length minWidth = Length::AutoVal();
+    Length maxWidth = Length::AutoVal(); // Auto == `none` (unconstrained)
+    Length minHeight = Length::AutoVal();
+    Length maxHeight = Length::AutoVal(); // Auto == `none` (unconstrained)
+    FlexDirection flexDirection = FlexDirection::Row;
+    FlexWrap flexWrap = FlexWrap::Nowrap;
+    JustifyContent justifyContent = JustifyContent::FlexStart;
+    AlignItems alignItems = AlignItems::Stretch;
+    AlignSelf alignSelf = AlignSelf::Auto;
+    u32 flexGrow = 0;                  // scaled by kFlexFactorScale (0 == 0.0)
+    u32 flexShrink = kFlexFactorScale; // scaled by kFlexFactorScale (1000 == 1.0)
+    Length flexBasis = Length::AutoVal();
+    Length rowGap = Length::Px(0);
+    Length columnGap = Length::Px(0);
 };
 
 // ---------------------------------------------------------------------
@@ -376,6 +450,11 @@ bool ParseColor(const char* s, Color& out);
 /// Parse a CSS length token ("12px", "50%", "1.5em", "2rem", "auto", bare
 /// number) into `out`. Returns true on success.
 bool ParseLength(const char* s, Length& out);
+
+/// Parse a non-negative CSS `<number>` (e.g. "0", "1", "0.5", "2.25") into
+/// fixed-point milli-units scaled by `kFlexFactorScale` (1000 == 1.0),
+/// saturating at `kMaxFlexFactor`. Rejects negative values and trailing units.
+bool ParseFlexFactor(const char* s, u32& out);
 
 /// Parse a single complex CSS selector (`sel`..`sel+len`) into an
 /// arena-allocated right-anchored `SimpleSelector` chain, or nullptr if

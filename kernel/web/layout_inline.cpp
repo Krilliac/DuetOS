@@ -166,7 +166,7 @@ void FlushLine(LayoutCtx& ctx, LineFrag* frags, u32 nFrags, i32 contentX, i32 co
     for (u32 i = 0; i < nFrags; ++i)
     {
         const LineFrag& f = frags[i];
-        EmitTextRun(ctx, *f.run, f.start, f.len, contentX + f.x + shift, y);
+        EmitTextRun(ctx, *f.run, f.start, f.len, SatAdd(contentX, SatAdd(f.x, shift)), y);
     }
 }
 
@@ -253,7 +253,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             lineHeight = LineHeightPx(parentStyle);
         }
         FlushLine(ctx, frags, nFrags, contentX, contentW, penX, y, align);
-        y += lineHeight;
+        y = SatAdd(y, lineHeight);
         penX = 0;
         nFrags = 0;
         lineHeight = 0;
@@ -288,7 +288,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     const i32 w = ctx.metrics.AdvanceFor(segLen, rs.fontSize);
                     frags[nFrags] = LineFrag{&run, segStart, segLen, penX, w};
                     ++nFrags;
-                    penX += w;
+                    penX = SatAdd(penX, w);
                 }
                 if (i < run.len && run.text[i] == '\n')
                 {
@@ -312,9 +312,9 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     // A single inter-word space, if it fits; otherwise the
                     // next word's fit check will wrap.
                     const i32 spaceW = ctx.metrics.AdvanceFor(1, rs.fontSize);
-                    if (penX + spaceW <= contentW)
+                    if (SatAdd(penX, spaceW) <= contentW)
                     {
-                        penX += spaceW;
+                        penX = SatAdd(penX, spaceW);
                     }
                 }
                 continue;
@@ -329,7 +329,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             const u32 wordLen = wordEnd - i;
             const i32 wordW = ctx.metrics.AdvanceFor(wordLen, rs.fontSize);
 
-            if (penX + wordW > contentW && penX > 0)
+            if (SatAdd(penX, wordW) > contentW && penX > 0)
             {
                 // Doesn't fit and the line isn't empty: wrap first.
                 finishLine();
@@ -343,7 +343,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 {
                     frags[nFrags] = LineFrag{&run, i, wordLen, penX, wordW};
                     ++nFrags;
-                    penX += wordW;
+                    penX = SatAdd(penX, wordW);
                 }
                 i = wordEnd;
             }
@@ -352,7 +352,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 // Hard-break an over-long word across lines, chunk by
                 // chunk, until it is consumed.
                 const i32 cellW = ctx.metrics.AdvanceFor(1, rs.fontSize);
-                const u32 perLine = (cellW > 0) ? static_cast<u32>(contentW / cellW) : wordLen;
+                const u32 perLine = (cellW > 0 && contentW > 0) ? static_cast<u32>(contentW / cellW) : wordLen;
                 u32 chunkStart = i;
                 while (chunkStart < wordEnd)
                 {
@@ -375,7 +375,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                         const i32 w = ctx.metrics.AdvanceFor(take, rs.fontSize);
                         frags[nFrags] = LineFrag{&run, chunkStart, take, penX, w};
                         ++nFrags;
-                        penX += w;
+                        penX = SatAdd(penX, w);
                     }
                     chunkStart += take;
                     if (chunkStart < wordEnd)

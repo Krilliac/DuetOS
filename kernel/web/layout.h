@@ -62,6 +62,17 @@
  *     top and bottom margins together (and any margin collapsing in from
  *     above) — they all pass THROUGH the zero-height box to the next
  *     sibling as one collapsed margin.
+ *   - Flexbox formatting (`display: flex` and `display: inline-flex`, in
+ *     `layout_flex.cpp`): `flex-direction` (row/row-reverse/column/
+ *     column-reverse), `flex-wrap` (nowrap/wrap/wrap-reverse), `flex-flow`,
+ *     `justify-content` (flex-start/flex-end/center/space-between/
+ *     space-around/space-evenly), `align-items` and per-item `align-self`
+ *     (stretch/flex-start/flex-end/center), `flex-grow`, `flex-shrink`,
+ *     `flex-basis` (auto/px/%/em/rem/0), `flex` shorthand, `gap`/`row-gap`/
+ *     `column-gap`, `min-width`/`max-width`/`min-height`/`max-height`
+ *     clamping during flex distribution and cross-axis sizing, nested flex
+ *     containers, and anonymous text flex items. All flex math is
+ *     integer/fixed-point and overflow-saturated.
  *
  * GAP (deliberately out of scope for this slice): parent-child collapsing
  * only re-seats the parent's border box by the FIRST-LEVEL collapse (the
@@ -74,11 +85,13 @@
  * anonymous fragment, so a parent collapsing into a block-in-inline first
  * child does not hoist by that inner block's top margin. Clearance is not
  * modelled (no floats yet), so margins never fail to collapse for that
- * reason. Also out of scope: inline-box DECORATION
+ * reason. Remaining Flexbox GAPs: `order`, `align-content`,
+ * `align-items: baseline`, and flex item `margin: auto` free-space
+ * absorption. Also out of scope: inline-box DECORATION
  * splitting (the block-in-inline split stacks the inline element's text
  * but does NOT re-draw the split inline element's own borders/padding/
  * background on the before/after fragments); floats; position
- * (absolute/relative/fixed/sticky); flexbox/grid; tables; z-index /
+ * (absolute/relative/fixed/sticky); grid; tables; z-index /
  * stacking contexts; overflow/scroll clipping; proportional/measured fonts
  * (monospace only); inline-block sizing nuances; vertical-align; bidi/RTL;
  * writing-modes.
@@ -98,6 +111,7 @@ namespace duetos::web
 {
 
 using duetos::i32;
+using duetos::i64;
 using duetos::u32;
 
 /// Fixed-cell font metrics. The kernel framebuffer font is monospace, so
@@ -112,15 +126,34 @@ struct TextMetrics
     i32 baseFontPx = 16; // the font-size glyphW/glyphH were measured at
 
     /// Advance width (device px) for a run of `chars` glyphs at the given
-    /// computed font-size. Scales the cell linearly by fontPx/baseFontPx.
+    /// computed font-size. Scales the cell linearly by fontPx/baseFontPx
+    /// using 64-bit saturated arithmetic so hostile font sizes cannot overflow.
     i32 AdvanceFor(u32 chars, i32 fontPx) const
     {
-        const i32 cellW = (baseFontPx > 0) ? (glyphW * fontPx) / baseFontPx : glyphW;
-        return static_cast<i32>(chars) * cellW;
+        const i64 fp = (fontPx > 0) ? static_cast<i64>(fontPx) : 0;
+        const i64 gw = (glyphW > 0) ? static_cast<i64>(glyphW) : 0;
+        const i64 cellW = (baseFontPx > 0) ? (gw * fp) / static_cast<i64>(baseFontPx) : gw;
+        if (cellW <= 0)
+        {
+            return 0;
+        }
+        const i64 clampedCell = (cellW > 10000000) ? 10000000 : cellW;
+        const i64 total = static_cast<i64>(chars) * clampedCell;
+        return (total > 10000000) ? 10000000 : static_cast<i32>(total);
     }
 
     /// Glyph cell height (device px) for the given computed font-size.
-    i32 CellHeight(i32 fontPx) const { return (baseFontPx > 0) ? (glyphH * fontPx) / baseFontPx : glyphH; }
+    i32 CellHeight(i32 fontPx) const
+    {
+        const i64 fp = (fontPx > 0) ? static_cast<i64>(fontPx) : 0;
+        const i64 gh = (glyphH > 0) ? static_cast<i64>(glyphH) : 0;
+        const i64 cellH = (baseFontPx > 0) ? (gh * fp) / static_cast<i64>(baseFontPx) : gh;
+        if (cellH < 0)
+        {
+            return 0;
+        }
+        return (cellH > 10000000) ? 10000000 : static_cast<i32>(cellH);
+    }
 };
 
 /// Lay `doc` out at `viewportW` device px using `styles` + `metrics`,

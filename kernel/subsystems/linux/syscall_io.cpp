@@ -292,34 +292,18 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
 
 } // namespace
 
-// Linux: write(fd, buf, count). v0 implements fd=1 (stdout) and
-// fd=2 (stderr) only — both go to COM1. Everything else returns
-// -EBADF so musl's perror / write-to-pipe error paths surface
-// predictably.
+// Linux: write(fd, buf, count).
+//   fd 0/1/2 start in state 1 (reserved-tty): fd 1/2 write to COM1, fd 0
+//   returns -EBADF. When redirected (dup2/dup3 or spawn-time stdio pipe
+//   attachment), the slot holds a non-TTY kind (e.g. state 4 = PipeWrite)
+//   and dispatches through the normal fd table below.
 i64 DoWrite(u64 fd, u64 user_buf, u64 len)
 {
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "write ENTRY; fd", fd);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "  len", len);
-    // fd 1/2 -> COM1 (unchanged from v0).
-    if (fd == 1 || fd == 2)
+    if (fd >= 16)
     {
-        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
-        if (to_copy == 0)
-            return 0;
-        u8 kbuf[kLinuxIoMax];
-        if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
-                         "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
-            return kEFAULT;
-        }
-        arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
-        return static_cast<i64>(to_copy);
-    }
-    // fd 0 (stdin) rejects write; unused fds too.
-    if (fd == 0 || fd >= 16)
-    {
-        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: fd out of range or stdin -> EBADF; fd", fd);
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: fd out of range -> EBADF; fd", fd);
         return kEBADF;
     }
     core::Process* p = core::CurrentProcess();
@@ -341,6 +325,28 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
         return kEBADF;
     }
     const u8 state = acquired.snapshot.state;
+    // Reserved-tty default (state=1): fd 1/2 -> COM1, fd 0 -> -EBADF.
+    if (state == 1)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (fd != 1 && fd != 2)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: tty stdin -> EBADF; fd", fd);
+            return kEBADF;
+        }
+        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+        if (to_copy == 0)
+            return 0;
+        u8 kbuf[kLinuxIoMax];
+        if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io",
+                         "write(stdout/stderr): CopyFromUser failed -> EFAULT; user_buf", user_buf);
+            return kEFAULT;
+        }
+        arch::SerialWriteN(reinterpret_cast<const char*>(kbuf), to_copy);
+        return static_cast<i64>(to_copy);
+    }
     // Pipe-write end → dispatch to kernel pipe pool.
     if (state == 4)
     {
@@ -384,8 +390,10 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
 }
 
 // Linux: read(fd, buf, count).
-//   fd == 0 (stdin): always 0 (EOF).
-//   fd == 1 / 2: -EBADF — you can't read stdout/stderr.
+//   fd 0/1/2 start in state 1 (reserved-tty): fd 0 returns 0 (EOF),
+//   fd 1/2 return -EBADF. When redirected (dup2/dup3 or spawn-time stdio
+//   pipe attachment), the slot holds a non-TTY kind (e.g. state 3 =
+//   PipeRead) and dispatches through the normal fd table below.
 //   fd >= 3 file handle: read from the current offset into the
 //     user buffer, advance the cursor, return the byte count.
 //     Implementation reads the ENTIRE file into scratch and
@@ -394,10 +402,6 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
 {
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "read ENTRY; fd", fd);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "  len", len);
-    if (fd == 0)
-    {
-        return 0;
-    }
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
     {
@@ -410,6 +414,12 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
     const u8 state = acquired.snapshot.state;
+    // Reserved-tty default (state=1): fd 0 -> EOF (0), fd 1/2 -> -EBADF.
+    if (state == 1)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return (fd == 0) ? 0 : kEBADF;
+    }
     // Pipe-read end → dispatch to kernel pipe pool.
     if (state == 3)
     {

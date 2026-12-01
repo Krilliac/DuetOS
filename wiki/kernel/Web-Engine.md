@@ -44,10 +44,10 @@ RGBA canvas, then blits to the window.
 | Area | Files | What's REAL |
 |------|-------|-------------|
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery. Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
-| CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, and **`em`/`rem` length units**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
+| CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, **`em`/`rem` length units**, **Flexbox properties** — `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`, `flex-flow`, `justify-content`, `align-items`, `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap` — and **`min-width`/`max-width`/`min-height`/`max-height`**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
 | DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases, `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode`, `contains`), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
 | JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
-| Layout | `layout*.cpp`, `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height), inline formatting (line boxes, word wrap, text-align), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
+| Layout | `layout*.cpp` (`layout`, `layout_inline`, `layout_flex`), `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height + min/max clamping), inline formatting (line boxes, word wrap, text-align), **CSS Flexbox** (`display:flex`/`inline-flex`, all 4 directions, `nowrap`/`wrap`/`wrap-reverse`, all 6 `justify-content` modes, `align-items`/`align-self`, integer fixed-point `flex-grow`/`flex-shrink`/`flex-basis` with CSS §9.7 min/max freeze loop, `gap`/`row-gap`/`column-gap`, nested flex containers, anonymous text flex items), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
 
@@ -105,7 +105,7 @@ stack is not an arena slot) and every one of those walkers uses it:
 | `ParseCompound` ⇄ `ParsePseudo` (`:not()`/`:has()` nesting) | `css_parse.cpp` | drop the negation/relational clause (over-match) |
 | `MatchFrom` (combinator chain) | `css.cpp` | report no-match |
 | `CountElements`, `StyleSubtree` | `css.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
-| `ContainsBlockDescendant`, `LayoutBlock` ⇄ `LayoutBlockInInline` | `layout.cpp` | no boxes for the subtree |
+| `ContainsBlockDescendant`, `LayoutBlock` ⇄ `LayoutBlockInInline` ⇄ `LayoutFlexContainer` | `layout.cpp`, `layout_flex.cpp` | no boxes for the subtree (plus bounded `kMaxFlexMeasureOps` / `kMaxFlexRelayoutOps` work budgets) |
 | `CollectInlineRuns` | `layout_inline.cpp` | text not collected into runs |
 | `FindById`, `CollectByTag`, `CollectByClass`, `QueryFindFirst`, `QueryCollect`, `SerializeChildren` | `js_dom.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
 
@@ -153,14 +153,17 @@ Every stage boots a self-test, registered in
   plus runaway-loop / depth-cap / syntax-error error paths.
 - `[css-selftest]` — cascade, specificity, inline, inheritance, UA,
   `display:none`, colour, the structural pseudo-class families (incl. the
-  `:nth-child` vs `:nth-of-type` divergence on mixed-tag siblings).
+  `:nth-child` vs `:nth-of-type` divergence on mixed-tag siblings), and
+  Flexbox properties/shorthands.
   Also pins the `:not()` nesting bound: a 200-level `:not(` stylesheet
   must parse without faulting (check 22).
 - `[js-dom-selftest]` — DOM queries and the `innerHTML` get/set round
   trip, plus the cyclic-`appendChild` refusal (self-append and two-node
   cycle rejected; a legitimate append still succeeds).
 - `[layout-selftest]` — bg rect, bold heading, wrap, stacked-y,
-  `display:none`, center-align, anon-block-wrap.
+  `display:none`, center-align, anon-block-wrap, block-in-inline,
+  margin-collapse, parent-child-collapse, node-ref, and Flexbox row grow /
+  gap / stretch / `align-self`.
 - `[paint-selftest]` — fill, glyph pixels, borders, image blit, clip,
   scroll offset.
 - `[browser-selftest]` — URL parse, HTTPS routing, cookies, redirect
@@ -249,8 +252,17 @@ live path.
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
   `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
   tables); `new` works only for native ctors (e.g. `Date`).
-- **Layout:** no floats, positioning, flexbox/grid, or tables (CSS `float`
-  is not yet parsed/laid out — a future slice).
+- **Layout:** CSS Flexbox (`layout_flex.cpp`) is implemented for
+  `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`
+  (`nowrap`/`wrap`/`wrap-reverse`), `justify-content`, `align-items` /
+  `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`/`flex`,
+  `gap`/`row-gap`/`column-gap`, `min`/`max` width & height freeze clamping,
+  nested flex containers, and anonymous text flex items (hosted ASan+UBSan
+  coverage in `tests/host/test_web_flexbox.cpp`). Remaining Flexbox GAPs:
+  `order`, `align-content`, `align-items: baseline`, and flex item
+  `margin: auto` free-space absorption. Still out of scope: floats,
+  positioning (`absolute`/`relative`/`fixed`/`sticky`), CSS Grid, tables,
+  z-index, and overflow clipping.
 - **CSS:** compound/complex `:not(...)` and `:has(...)`, `:empty`,
   multi-class compounds, `!important` cascade ordering, 1/2/3/4-value
   `margin`/`padding` shorthands, `#rgba`/`#rrggbbaa` hex colours, and
@@ -273,12 +285,12 @@ live path.
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It
   does not implement the full insertion-mode state machine (table
   foster-parenting, `<template>` content fragments).
-- **Layout:** vertical margin collapsing handles adjacent-sibling +
-  parent-child + empty-block, but parent-child re-seating is first-level
-  only (a grandchild's larger margin lays out correctly but doesn't hoist
-  the ancestor's border box); the block-in-inline split doesn't re-draw
-  the inline element's own borders/padding. No floats, positioning,
-  flexbox/grid, tables, z-index, overflow clipping; monospace metrics only.
+- **Layout (block/inline):** vertical margin collapsing handles
+  adjacent-sibling + parent-child + empty-block, but parent-child re-seating
+  is first-level only (a grandchild's larger margin lays out correctly but
+  doesn't hoist the ancestor's border box); the block-in-inline split
+  doesn't re-draw the inline element's own borders/padding; monospace
+  metrics only.
 - **PNG:** no APNG, gamma/ICC colour management, or ancillary chunks
   beyond tRNS.
 - **TLS trust:** HTTPS verifies the server's full chain against x509's

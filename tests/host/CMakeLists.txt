@@ -1440,6 +1440,10 @@ add_host_test(kernel32_32_nls)
 # i386 PE32 surface ABI contracts (gdi32_32_dib.h, duet32_gdi_abi.h,
 # msvcrt_32_stdio.h): struct sizes, handle tags, DIB math, stdio seek/path.
 add_host_test(pe32_surface_abi)
+# i386 PE32 gdi32_32 parity helpers (userland/libs/common/duet_gdi32_32_helpers.h):
+# Win32 x86 struct layouts, Arc discretization, GetPixel BGRA->COLORREF,
+# SetTextAlign/SetMapMode, GetObjectA/W metadata table, and RectRgn pool.
+add_host_test(gdi32_32_parity)
 # SMBIOS Type 17 (Memory Device) field decode: freestanding header
 # (kernel/arch/x86_64/smbios_decode.h), no kernel TU. Covers the Size
 # encoding's KB-vs-MB unit bit and Extended-Size escape, which a boot on
@@ -1790,6 +1794,27 @@ if(NOT MSVC)
     target_compile_options(test_web_engine PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Web Engine CSS Flexbox (cascade/shorthands/units + layout_flex + boot selftests).
+add_host_test(web_flexbox)
+target_sources(test_web_flexbox PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_flexbox PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # Kernel shell path, numeric parse, and state (env / alias / history / exit) helpers.
 add_host_test(shell_helpers)
 target_sources(test_shell_helpers PRIVATE
@@ -2071,3 +2096,31 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
 )
 target_link_libraries(test_dbg_dnd_guiqueue_hardening PRIVATE Threads::Threads)
+
+# Win32 true reader/writer SRWLOCK + CONDITION_VARIABLE (userland/libs/common/duet_srwlock.h)
+# and XInput 1.4 XInputEnable mute latch + XInputGetKeystroke VK_PAD_* queue
+# (userland/libs/common/duet_xinput.h).
+add_host_test(win32_srw_and_xinput)
+target_include_directories(
+    test_win32_srw_and_xinput
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/common"
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/xinput1_4"
+)
+target_link_libraries(test_win32_srw_and_xinput PRIVATE Threads::Threads)
+
+# Tier 7 differentiator: native Linux ELF64 <-> Windows PE64 bidirectional
+# communication over a single kernel IPC pipe (pipe_pool) with clean EOF
+# propagation, broken-pipe handling, and strict subsystem isolation.
+add_host_test(pe_elf_interop_contract)
+target_compile_definitions(
+    test_pe_elf_interop_contract
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_sources(test_pe_elf_interop_contract PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pe_elf_interop_contract PRIVATE Threads::Threads)
+
+# Phase 4 ACPI display backlight policy, snapping/stepping, and mock backend roundtrips.
+add_host_test(backlight_control)

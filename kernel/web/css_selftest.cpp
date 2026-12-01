@@ -935,11 +935,126 @@ void CssSelfTest()
         }
     }
 
+    // --- Check 23: Flexbox properties, shorthands, and min/max clamping ---
+    // Verify parsing + cascade for display:flex / inline-flex, flex-direction,
+    // flex-wrap, justify-content, align-items, align-self, flex-grow/shrink/
+    // basis, the `flex` shorthand (1-value, 3-value, none), gap/row-gap/
+    // column-gap, and min/max width & height, plus rejection of negative grow.
+    {
+        const u32 flexMark = arena.BytesUsed();
+        const char* flexHtml = "<html><body>"
+                               "<div id=\"fc\">"
+                               "<div id=\"fi1\">a</div>"
+                               "<div id=\"fi2\">b</div>"
+                               "<div id=\"fi3\">c</div>"
+                               "</div>"
+                               "<div id=\"ifc\"></div>"
+                               "</body></html>";
+        Node* flexDoc = ParseHtml(flexHtml, static_cast<u32>(duetos::core::StrLen(flexHtml)), arena);
+        if (flexDoc == nullptr)
+        {
+            Fail(125);
+            return;
+        }
+        const char* flexCss = "#fc { display: flex; flex-direction: row-reverse; flex-wrap: wrap; "
+                              "justify-content: space-between; align-items: center; gap: 12px 20px; }"
+                              "#ifc { display: inline-flex; flex-direction: column; row-gap: 6px; column-gap: 8px; }"
+                              "#fi1 { flex: 1; align-self: flex-end; min-width: 40px; max-width: 120px; }"
+                              "#fi2 { flex: 2 0 50%; flex-grow: -5; min-height: 10px; max-height: 80px; }"
+                              "#fi3 { flex: none; }";
+        StyleSheet flexSheet{};
+        ParseStyleSheet(flexSheet, flexCss, static_cast<u32>(duetos::core::StrLen(flexCss)), /*userAgent=*/false,
+                        arena);
+        StyleMap flexMap = ComputeStyles(flexDoc, flexSheet, arena);
+
+        const Node* fc = nullptr;
+        const Node* ifc = nullptr;
+        const Node* fi1 = nullptr;
+        const Node* fi2 = nullptr;
+        const Node* fi3 = nullptr;
+        for (u32 i = 0; i < flexMap.count; ++i)
+        {
+            const Node* n = flexMap.keys[i];
+            const char* id = n->GetAttr("id");
+            if (id == nullptr)
+            {
+                continue;
+            }
+            if (duetos::core::StrEqual(id, "fc"))
+            {
+                fc = n;
+            }
+            else if (duetos::core::StrEqual(id, "ifc"))
+            {
+                ifc = n;
+            }
+            else if (duetos::core::StrEqual(id, "fi1"))
+            {
+                fi1 = n;
+            }
+            else if (duetos::core::StrEqual(id, "fi2"))
+            {
+                fi2 = n;
+            }
+            else if (duetos::core::StrEqual(id, "fi3"))
+            {
+                fi3 = n;
+            }
+        }
+        const ComputedStyle* fcs = flexMap.Get(fc);
+        const ComputedStyle* ifcs = flexMap.Get(ifc);
+        const ComputedStyle* fi1s = flexMap.Get(fi1);
+        const ComputedStyle* fi2s = flexMap.Get(fi2);
+        const ComputedStyle* fi3s = flexMap.Get(fi3);
+        if (fcs == nullptr || ifcs == nullptr || fi1s == nullptr || fi2s == nullptr || fi3s == nullptr)
+        {
+            Fail(126);
+            return;
+        }
+        if (fcs->display != Display::Flex || fcs->flexDirection != FlexDirection::RowReverse ||
+            fcs->flexWrap != FlexWrap::Wrap || fcs->justifyContent != JustifyContent::SpaceBetween ||
+            fcs->alignItems != AlignItems::Center || fcs->rowGap.kind != LengthKind::Px || fcs->rowGap.value != 12 ||
+            fcs->columnGap.kind != LengthKind::Px || fcs->columnGap.value != 20)
+        {
+            Fail(23);
+            return;
+        }
+        if (ifcs->display != Display::InlineFlex || ifcs->flexDirection != FlexDirection::Column ||
+            ifcs->rowGap.value != 6 || ifcs->columnGap.value != 8)
+        {
+            Fail(24);
+            return;
+        }
+        // `flex: 1` => grow=1000, shrink=1000, basis=0px.
+        if (fi1s->flexGrow != kFlexFactorScale || fi1s->flexShrink != kFlexFactorScale ||
+            fi1s->flexBasis.kind != LengthKind::Px || fi1s->flexBasis.value != 0 ||
+            fi1s->alignSelf != AlignSelf::FlexEnd || fi1s->minWidth.value != 40 || fi1s->maxWidth.value != 120)
+        {
+            Fail(25);
+            return;
+        }
+        // `flex: 2 0 50%` and negative `flex-grow: -5` ignored => grow=2000, shrink=0, basis=50%.
+        if (fi2s->flexGrow != 2 * kFlexFactorScale || fi2s->flexShrink != 0 ||
+            fi2s->flexBasis.kind != LengthKind::Percent || fi2s->flexBasis.value != 50 || fi2s->minHeight.value != 10 ||
+            fi2s->maxHeight.value != 80)
+        {
+            Fail(26);
+            return;
+        }
+        // `flex: none` => grow=0, shrink=0, basis=auto.
+        if (fi3s->flexGrow != 0 || fi3s->flexShrink != 0 || !fi3s->flexBasis.IsAuto())
+        {
+            Fail(27);
+            return;
+        }
+        arena.Rewind(flexMark);
+    }
+
     arch::SerialWrite("[css-selftest] PASS (cascade specificity inline inherit UA display-none color "
                       "first-child last-child nth-child attr-selectors child-combinator "
                       "sibling-combinators not nth-formula of-type nth-of-type "
                       "first/last-of-type only-child only-of-type nth-last-child nth-last-of-type "
-                      "combinator-backtracking deep-not-bound)\n");
+                      "combinator-backtracking deep-not-bound flexbox)\n");
 }
 
 } // namespace duetos::web
