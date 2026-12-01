@@ -157,6 +157,27 @@ add_test(
 )
 
 add_test(
+    NAME ntdll_user32_abi_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntdll-user32-abi-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
+    NAME win32_window_ownership_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-window-ownership-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
+    NAME linux_mq_keyring_isolation_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-mq-keyring-isolation-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME runtime_dll_load_contract
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-runtime-dll-load-contract.py"

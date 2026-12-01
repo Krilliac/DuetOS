@@ -245,15 +245,15 @@ __declspec(dllexport) NTSTATUS NtSetIoCompletion(HANDLE IoCompletionHandle, void
                                                  NTSTATUS CompletionStatus, ULONG NumberOfBytesTransferred)
 {
     long long rv;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
+    __asm__ volatile("mov %[status], %%r10\n\t"
+                     "mov %[bytes], %%r8\n\t"
                      "int $0x80"
                      : "=a"(rv)
                      : "a"((long long)160), /* SYS_IOCP_SET */
                        "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
-                       "d"((long long)CompletionValue), "r"((long long)CompletionStatus),
-                       "r"((long long)NumberOfBytesTransferred)
-                     : "r10", "r8", "memory");
+                       "d"((long long)CompletionValue), [status] "r"((long long)CompletionStatus),
+                       [bytes] "r"((long long)NumberOfBytesTransferred)
+                     : "r10", "r8", "rcx", "r11", "memory");
     if (rv < 0)
         return (NTSTATUS)0xC0000008; /* INVALID_HANDLE */
     return NTSTATUS_SUCCESS;
@@ -267,14 +267,14 @@ __declspec(dllexport) NTSTATUS NtRemoveIoCompletion(HANDLE IoCompletionHandle, v
      * Sub-GAP: real timeout integration not wired. */
     const unsigned long long timeout_ms = (Timeout != (void*)0) ? (unsigned long long)-1 : 0;
     long long rv;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
+    __asm__ volatile("mov %[iosb], %%r10\n\t"
+                     "mov %[timeout], %%r8\n\t"
                      "int $0x80"
                      : "=a"(rv)
                      : "a"((long long)161), /* SYS_IOCP_REMOVE */
                        "D"((long long)IoCompletionHandle), "S"((long long)CompletionKey),
-                       "d"((long long)CompletionValue), "r"((long long)IoStatusBlock), "r"(timeout_ms)
-                     : "r10", "r8", "memory");
+                       "d"((long long)CompletionValue), [iosb] "r"((long long)IoStatusBlock), [timeout] "r"(timeout_ms)
+                     : "r10", "r8", "rcx", "r11", "memory");
     if (rv < 0)
         return (NTSTATUS)0xC0000008;
     if (rv == 0)
@@ -304,13 +304,14 @@ __declspec(dllexport) NTSTATUS NtRemoveIoCompletionEx(HANDLE IoCompletionHandle,
         unsigned long long apc = 0;
         const unsigned long long timeout_ms = (i == 0 && Timeout != (void*)0) ? (unsigned long long)-1 : 0;
         long long rv;
-        __asm__ volatile("mov %4, %%r10\n\t"
-                         "mov %5, %%r8\n\t"
+        __asm__ volatile("mov %[iosb], %%r10\n\t"
+                         "mov %[timeout], %%r8\n\t"
                          "int $0x80"
                          : "=a"(rv)
-                         : "a"((long long)161), "D"((long long)IoCompletionHandle), "S"((long long)&key),
-                           "d"((long long)&apc), "r"((long long)iosb), "r"(timeout_ms)
-                         : "r10", "r8", "memory");
+                         : "a"((long long)161), /* SYS_IOCP_REMOVE */
+                           "D"((long long)IoCompletionHandle), "S"((long long)&key),
+                           "d"((long long)&apc), [iosb] "r"((long long)iosb), [timeout] "r"(timeout_ms)
+                         : "r10", "r8", "rcx", "r11", "memory");
         if (rv != 1)
             break;
         unsigned base = i * 32;
@@ -344,13 +345,13 @@ __declspec(dllexport) BOOL PostQueuedCompletionStatus(HANDLE IoCompletionHandle,
                                                       unsigned long long CompletionKey, void* Overlapped)
 {
     long long rv;
-    __asm__ volatile("mov %4, %%r10\n\t"
+    __asm__ volatile("mov %[overlapped], %%r10\n\t"
                      "int $0x80"
                      : "=a"(rv)
                      : "a"((long long)213), /* SYS_IOCP_POST */
                        "D"((long long)IoCompletionHandle), "S"((long long)NumberOfBytesTransferred),
-                       "d"((long long)CompletionKey), "r"((long long)Overlapped)
-                     : "r10", "memory");
+                       "d"((long long)CompletionKey), [overlapped] "r"((long long)Overlapped)
+                     : "r10", "rcx", "r11", "memory");
     return rv == 0 ? 1 : 0;
 }
 

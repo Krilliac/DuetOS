@@ -441,13 +441,15 @@ __declspec(dllexport) NTSTATUS NtEnumerateValueKey(HANDLE KeyHandle, ULONG Index
         return NTSTATUS_INVALID_PARAMETER;
     unsigned char stage[96];
     long long status;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)130), "D"((long long)7), "S"((long long)KeyHandle), "d"((long long)Index),
-                       "r"((long long)stage), "r"((long long)sizeof(stage))
-                     : "r10", "r8", "memory");
+    __asm__ volatile(
+        "mov %[stage_buf], %%r10\n\t"
+        "mov %[stage_len], %%r8\n\t"
+        "int $0x80"
+        : "=a"(status)
+        : "a"((long long)130), /* SYS_REGISTRY */
+          "D"((long long)7), "S"((long long)KeyHandle),
+          "d"((long long)Index), [stage_buf] "r"((long long)stage), [stage_len] "r"((long long)sizeof(stage))
+        : "r10", "r8", "rcx", "r11", "memory");
     if (status != 0)
         return (NTSTATUS)status;
     const unsigned title_index = (unsigned)*(unsigned*)(stage + 0);
@@ -495,12 +497,13 @@ __declspec(dllexport) NTSTATUS NtQueryKey(HANDLE KeyHandle, ULONG KeyInformation
         return (NTSTATUS)0xC0000023;
     unsigned long long fields[5] = {0, 0, 0, 0, 0};
     long long status;
-    __asm__ volatile("mov %3, %%r10\n\t"
+    __asm__ volatile("mov %[buf_cap], %%r10\n\t"
                      "int $0x80"
                      : "=a"(status)
-                     : "a"((long long)130), "D"((long long)8), "S"((long long)KeyHandle), "r"((long long)40),
-                       "d"((long long)fields)
-                     : "r10", "memory");
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"((long long)8), "S"((long long)KeyHandle),
+                       "d"((long long)fields), [buf_cap] "r"((long long)sizeof(fields))
+                     : "r10", "rcx", "r11", "memory");
     if (status != 0)
         return (NTSTATUS)status;
     unsigned char* out = (unsigned char*)KeyInformation;
@@ -565,13 +568,15 @@ __declspec(dllexport) NTSTATUS NtEnumerateKey(HANDLE KeyHandle, ULONG Index, ULO
         return NTSTATUS_INVALID_PARAMETER;
     unsigned char stage[96];
     long long status;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
-                     "int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)130), "D"((long long)9), "S"((long long)KeyHandle), "d"((long long)Index),
-                       "r"((long long)stage), "r"((long long)sizeof(stage))
-                     : "r10", "r8", "memory");
+    __asm__ volatile(
+        "mov %[stage_buf], %%r10\n\t"
+        "mov %[stage_len], %%r8\n\t"
+        "int $0x80"
+        : "=a"(status)
+        : "a"((long long)130), /* SYS_REGISTRY */
+          "D"((long long)9), "S"((long long)KeyHandle),
+          "d"((long long)Index), [stage_buf] "r"((long long)stage), [stage_len] "r"((long long)sizeof(stage))
+        : "r10", "r8", "rcx", "r11", "memory");
     if (status != 0)
     {
         if (ResultLength != (ULONG*)0)
@@ -695,12 +700,13 @@ __declspec(dllexport) NTSTATUS NtCreateFile(HANDLE* FileHandle, ULONG DesiredAcc
         if (handle < 0 && CreateDisposition == 3)
         {
             /* OPEN_IF: open failed -> create. */
-            __asm__ volatile("mov %4, %%r10\n\t"
+            __asm__ volatile("mov %[init_len], %%r10\n\t"
                              "int $0x80"
                              : "=a"(handle)
-                             : "a"((long long)44), "D"((long long)path), "S"((long long)(path_len + 1)),
-                               "d"((long long)0), "r"((long long)0)
-                             : "r10", "memory");
+                             : "a"((long long)44), /* SYS_FILE_CREATE */
+                               "D"((long long)path), "S"((long long)(path_len + 1)),
+                               "d"((long long)0), [init_len] "r"((long long)0)
+                             : "r10", "rcx", "r11", "memory");
         }
         if (handle < 0)
             status = (long long)0xC0000034ULL; /* OBJECT_NAME_NOT_FOUND */
@@ -708,12 +714,13 @@ __declspec(dllexport) NTSTATUS NtCreateFile(HANDLE* FileHandle, ULONG DesiredAcc
     else if (CreateDisposition == 2 /* CREATE */)
     {
         /* SYS_FILE_CREATE = 44. */
-        __asm__ volatile("mov %4, %%r10\n\t"
+        __asm__ volatile("mov %[init_len], %%r10\n\t"
                          "int $0x80"
                          : "=a"(handle)
-                         : "a"((long long)44), "D"((long long)path), "S"((long long)(path_len + 1)), "d"((long long)0),
-                           "r"((long long)0)
-                         : "r10", "memory");
+                         : "a"((long long)44), /* SYS_FILE_CREATE */
+                           "D"((long long)path), "S"((long long)(path_len + 1)),
+                           "d"((long long)0), [init_len] "r"((long long)0)
+                         : "r10", "rcx", "r11", "memory");
         if (handle < 0)
             status = (long long)0xC0000035ULL; /* OBJECT_NAME_COLLISION */
     }
@@ -1128,12 +1135,13 @@ __declspec(dllexport) NTSTATUS NtQueryAttributesFile(void* ObjectAttributes, voi
         return NTSTATUS_INVALID_PARAMETER;
     unsigned char stage[56];
     long long status;
-    __asm__ volatile("mov %4, %%r10\n\t"
+    __asm__ volatile("mov %[stage_len], %%r10\n\t"
                      "int $0x80"
                      : "=a"(status)
-                     : "a"((long long)151), "D"((long long)path), "S"((long long)path_len), "d"((long long)stage),
-                       "r"((long long)sizeof(stage))
-                     : "r10", "memory");
+                     : "a"((long long)151), /* SYS_FILE_QUERY_ATTRIBUTES */
+                       "D"((long long)path), "S"((long long)path_len),
+                       "d"((long long)stage), [stage_len] "r"((long long)sizeof(stage))
+                     : "r10", "rcx", "r11", "memory");
     if (status != 0)
         return (NTSTATUS)status;
     /* FILE_BASIC_INFORMATION: 4×FILETIME + Attributes + 4-byte pad. */
@@ -1163,12 +1171,13 @@ __declspec(dllexport) NTSTATUS NtQueryFullAttributesFile(void* ObjectAttributes,
     if (FileInformation == (void*)0)
         return NTSTATUS_INVALID_PARAMETER;
     long long status;
-    __asm__ volatile("mov %4, %%r10\n\t"
+    __asm__ volatile("mov %[info_len], %%r10\n\t"
                      "int $0x80"
                      : "=a"(status)
-                     : "a"((long long)151), "D"((long long)path), "S"((long long)path_len),
-                       "d"((long long)FileInformation), "r"((long long)56)
-                     : "r10", "memory");
+                     : "a"((long long)151), /* SYS_FILE_QUERY_ATTRIBUTES */
+                       "D"((long long)path), "S"((long long)path_len),
+                       "d"((long long)FileInformation), [info_len] "r"((long long)56)
+                     : "r10", "rcx", "r11", "memory");
     return (NTSTATUS)status;
 }
 
