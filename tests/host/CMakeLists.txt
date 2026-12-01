@@ -2104,3 +2104,16 @@ target_include_directories(
         "${CMAKE_SOURCE_DIR}/../../userland/libs/xinput1_4"
 )
 target_link_libraries(test_win32_srw_and_xinput PRIVATE Threads::Threads)
+
+# Tier 7 differentiator: native Linux ELF64 <-> Windows PE64 bidirectional
+# communication over a single kernel IPC pipe (pipe_pool) with clean EOF
+# propagation, broken-pipe handling, and strict subsystem isolation.
+add_host_test(pe_elf_interop_contract)
+target_compile_definitions(
+    test_pe_elf_interop_contract
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_sources(test_pe_elf_interop_contract PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pe_elf_interop_contract PRIVATE Threads::Threads)

@@ -85,6 +85,44 @@ namespace duetos::core
 /// the callback already installed.
 using SpawnPrepareCallback = bool (*)(Process* child, void* context);
 
+/// Which end of a kernel IPC pipe (`duetos::ipc::PipeAlloc`) to attach to a
+/// child process's standard I/O stream before scheduler publication.
+enum class StdioPipeEnd : u8
+{
+    None = 0,
+    Read = 1,
+    Write = 2,
+};
+
+/// One stream entry in `SpawnStdioPipeConfig` (0 = stdin, 1 = stdout,
+/// 2 = stderr). Unused streams stay `StdioPipeEnd::None` so the child keeps
+/// its default console/TTY binding.
+struct SpawnStdioPipeSlot
+{
+    StdioPipeEnd end = StdioPipeEnd::None;
+    u32 pipe_idx = 0;
+};
+
+/// Optional per-stream kernel pipe overrides installed by
+/// `SpawnAttachPipeStdio` inside a `SpawnPrepareCallback`.
+struct SpawnStdioPipeConfig
+{
+    SpawnStdioPipeSlot streams[3]{};
+};
+
+/// Install kernel IPC pipe ends onto a Private `Process` before scheduler
+/// publication, dispatching solely on `child->abi_flavor`:
+///   - `kAbiLinux`: binds a `KFile`-backed pipe fd onto `linux_fds[0..2]`
+///   - `kAbiNative` / Win32 PE: publishes a `FsBackingKind::Pipe` handle in
+///     `win32_handles[]` and records it in `std_handles[0..2]`
+///
+/// Ownership contract: this helper retains its own pipe-pool reference
+/// (`PipeRetainRead` / `PipeRetainWrite`) for every stream it installs, so
+/// the caller always drops its own initial `PipeAlloc` references
+/// symmetrically after `Spawn*` returns. On any failure, all partial bindings
+/// are rolled back cleanly before returning false.
+bool SpawnAttachPipeStdio(Process* child, const SpawnStdioPipeConfig& config);
+
 /// A single entry in the kernel's embedded DLL preload table.
 /// Each Win32-imports PE gets these DLLs pre-loaded into its
 /// address space before PeLoad runs so ResolveImports can walk

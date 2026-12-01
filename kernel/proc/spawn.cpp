@@ -23,8 +23,11 @@
 #include "cpu/percpu.h"
 #include "debug/inspect.h"
 #include "fs/fat32.h"
+#include "fs/file_route.h"
 #include "fs/ramfs.h"
 #include "fs/vfs.h"
+#include "ipc/kfile.h"
+#include "ipc/pipe_pool.h"
 #include "mm/kheap.h"
 #include "loader/dll_loader.h"
 #include "loader/elf_loader.h"
@@ -1436,6 +1439,163 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                                        &stack_context) == nullptr)
         return 0;
     return pid;
+}
+
+bool SpawnAttachPipeStdio(Process* child, const SpawnStdioPipeConfig& config)
+{
+    if (child == nullptr || ProcessLifecycleLoad(child) != ProcessLifecycleState::Private)
+        return false;
+
+    for (u32 i = 0; i < 3; ++i)
+    {
+        const StdioPipeEnd end = config.streams[i].end;
+        if (end == StdioPipeEnd::None)
+            continue;
+        if (end != StdioPipeEnd::Read && end != StdioPipeEnd::Write)
+            return false;
+        if (config.streams[i].pipe_idx >= ::duetos::ipc::kPipePoolCap)
+            return false;
+    }
+
+    if (child->abi_flavor == kAbiLinux)
+    {
+        bool installed[3] = {false, false, false};
+        auto rollback_linux = [&]() -> bool
+        {
+            for (u32 i = 0; i < 3; ++i)
+            {
+                if (installed[i])
+                    LinuxFdClose(child, i);
+            }
+            return false;
+        };
+
+        for (u32 i = 0; i < 3; ++i)
+        {
+            const StdioPipeEnd end = config.streams[i].end;
+            if (end == StdioPipeEnd::None)
+                continue;
+
+            const bool is_write = (end == StdioPipeEnd::Write);
+            const u32 pipe_idx = config.streams[i].pipe_idx;
+            const bool retained =
+                is_write ? ::duetos::ipc::PipeRetainWrite(pipe_idx) : ::duetos::ipc::PipeRetainRead(pipe_idx);
+            if (!retained)
+                return rollback_linux();
+
+            auto kfile_res = ::duetos::ipc::KFileCreate(
+                is_write ? ::duetos::ipc::KFileKind::PipeWrite : ::duetos::ipc::KFileKind::PipeRead, pipe_idx,
+                is_write ? &::duetos::ipc::PipeReleaseWrite : &::duetos::ipc::PipeReleaseRead, nullptr,
+                is_write ? ::duetos::ipc::kFileWritable : ::duetos::ipc::kFileReadable);
+            if (!kfile_res.has_value())
+            {
+                if (is_write)
+                    ::duetos::ipc::PipeReleaseWrite(pipe_idx);
+                else
+                    ::duetos::ipc::PipeReleaseRead(pipe_idx);
+                return rollback_linux();
+            }
+
+            Process::LinuxFd payload{};
+            payload.state = is_write ? 4 : 3;
+            payload.first_cluster = pipe_idx;
+            payload.kf_handle = ::duetos::ipc::kHandleInvalid;
+
+            LinuxFdPrepared prepared{};
+            constexpr u32 kO_RDONLY = 0;
+            constexpr u32 kO_WRONLY = 1;
+            if (!LinuxFdPrepare(&prepared, payload, &kfile_res.value()->base, is_write ? kO_WRONLY : kO_RDONLY))
+            {
+                ::duetos::ipc::KObjectRelease(&kfile_res.value()->base);
+                return rollback_linux();
+            }
+
+            // Replace the default reserved-tty slot `i` with the pipe fd.
+            LinuxFdDetached displaced{};
+            if (LinuxFdUnbind(child, i, &displaced))
+                LinuxFdDetachedRelease(&displaced);
+
+            const i32 bound = LinuxFdBindLowest(child, i, &prepared, /*cloexec=*/false);
+            if (bound != static_cast<i32>(i))
+            {
+                if (bound < 0)
+                    LinuxFdPreparedRelease(&prepared);
+                else
+                    LinuxFdClose(child, static_cast<u32>(bound));
+                return rollback_linux();
+            }
+            installed[i] = true;
+        }
+        return true;
+    }
+
+    u64 installed_handles[3] = {0, 0, 0};
+    auto rollback_win32 = [&]() -> bool
+    {
+        for (u32 i = 0; i < 3; ++i)
+        {
+            if (installed_handles[i] != 0)
+            {
+                (void)::duetos::fs::routing::CloseForProcess(child, installed_handles[i]);
+                child->std_handles[i] = 0;
+            }
+        }
+        return false;
+    };
+
+    for (u32 i = 0; i < 3; ++i)
+    {
+        const StdioPipeEnd end = config.streams[i].end;
+        if (end == StdioPipeEnd::None)
+            continue;
+
+        const bool is_write = (end == StdioPipeEnd::Write);
+        const u32 pipe_idx = config.streams[i].pipe_idx;
+
+        Process::Win32FileReservation reservation{};
+        if (!ProcessReserveWin32FileHandle(child, &reservation))
+            return rollback_win32();
+
+        const bool retained =
+            is_write ? ::duetos::ipc::PipeRetainWrite(pipe_idx) : ::duetos::ipc::PipeRetainRead(pipe_idx);
+        if (!retained)
+        {
+            ProcessAbortWin32FileHandle(child, reservation);
+            return rollback_win32();
+        }
+
+        Process::Win32FileHandle candidate{};
+        candidate.kind = Process::FsBackingKind::Pipe;
+        candidate.ramfs_node = nullptr;
+        candidate.fat32_volume_idx = 0;
+        candidate.duetfs_block_handle = 0;
+        candidate.duetfs_node_id = 0;
+        candidate.duetfs_size_bytes = 0;
+        candidate.cursor = 0;
+        candidate.is_canary = false;
+        candidate.fat32_path[0] = '\0';
+        candidate.ramvol_path[0] = '\0';
+        candidate.pipe_pool_idx = pipe_idx;
+        candidate.pipe_is_write_end = is_write;
+        candidate.named_pipe_registry_slot = -1;
+        candidate.named_pipe_registry_gen = 0;
+
+        u64 handle = 0;
+        if (!ProcessPublishWin32FileHandle(child, reservation, candidate, &handle))
+        {
+            ProcessAbortWin32FileHandle(child, reservation);
+            if (is_write)
+                ::duetos::ipc::PipeReleaseWrite(pipe_idx);
+            else
+                ::duetos::ipc::PipeReleaseRead(pipe_idx);
+            return rollback_win32();
+        }
+
+        installed_handles[i] = handle;
+        child->std_handles[i] = handle;
+    }
+
+    return true;
 }
 
 } // namespace duetos::core
