@@ -2,8 +2,10 @@
 
 #if !defined(DUETOS_HOST_TEST)
 #include "service-package/generated_boot_service_package_data.h"
+#include "sync/spinlock.h"
 #else
 #include <atomic>
+#include <mutex>
 #endif
 
 namespace duetos::core
@@ -11,6 +13,36 @@ namespace duetos::core
 
 namespace
 {
+
+#if !defined(DUETOS_HOST_TEST)
+// Serializes bootstrap stage metadata transitions (BeginActivation,
+// CancelActivation, FinishActivation, Restage commit, Discard) against
+// concurrent SMP readers such as the scheduler reaper's runtime inspection
+// path. Never held across LoadImageMapInto, frame allocation/release
+// callbacks, or logging.
+constinit sync::SpinLock g_stage_lock{0, 0, 0xFFFFFFFFu, sync::kLockClassServiceLifecycle};
+#else
+std::mutex g_stage_mutex;
+#endif
+
+class StageGuard
+{
+  public:
+#if !defined(DUETOS_HOST_TEST)
+    StageGuard() : m_guard(g_stage_lock) {}
+#else
+    StageGuard() : m_guard(g_stage_mutex) {}
+#endif
+    StageGuard(const StageGuard&) = delete;
+    StageGuard& operator=(const StageGuard&) = delete;
+
+  private:
+#if !defined(DUETOS_HOST_TEST)
+    sync::SpinLockGuard m_guard;
+#else
+    std::lock_guard<std::mutex> m_guard;
+#endif
+};
 
 struct ByteRange
 {
@@ -917,6 +949,22 @@ bool RowStructureIsCanonical(const ServiceBootstrapStageRowV1& row, const Servic
         return false;
     }
 
+    // While a row holds an active activation lease, its LoadImage is
+    // exclusively single-thread-affine to the caller running LoadImageMapInto
+    // (which transitions image->state Sealed -> Mapping -> Transferred|Failed
+    // and transfers page ownership without internal locks). Concurrent SMP
+    // readers (e.g. scheduler reaper ServiceRuntimeInspectV1) must not race
+    // image->state or image->pages[]; verify only the post-Seal immutable plan
+    // bytes here, and let CancelActivation/FinishActivation enforce exact
+    // post-mapping image ownership once the lease returns.
+    if (row.activation_state == ServiceBootstrapActivationStateV1::Activating)
+    {
+        if (require_sealed_image)
+            return false;
+        return row.image->plan_storage != nullptr && row.image->plan_size == row.admitted_plan.size &&
+               BytesEqual(row.image->plan_storage, row.admitted_plan.bytes, row.image->plan_size);
+    }
+
     const loader::LoadImageState image_state = row.image->state;
     if (!RowImageStateMatchesActivation(row, image_state, require_sealed_image))
         return false;
@@ -1268,6 +1316,7 @@ bool ServiceBootstrapStageBackingQueryV1(loader::ObjectHandle memory_object, u64
 {
     if (context == nullptr || out_info == nullptr || !MemoryObjectHasBootType(memory_object))
         return false;
+    StageGuard guard;
     const auto& runtime = *static_cast<const ServiceBootstrapStageRuntimeV1*>(context);
     if (!RuntimeStructureIsCanonical(runtime, false))
         return false;
@@ -1294,6 +1343,7 @@ ServiceBootstrapStageStatus ServiceBootstrapStageInspectV1(const ServiceBootstra
 {
     if (runtime == nullptr || snapshot_out == nullptr)
         return ServiceBootstrapStageStatus::NullArgument;
+    StageGuard guard;
     if (!RuntimeStructureIsCanonical(*runtime, false))
         return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
                                                                    : ServiceBootstrapStageStatus::NotReady;
@@ -1312,6 +1362,7 @@ ServiceBootstrapStageStatus ServiceBootstrapStageFindServiceV1(const ServiceBoot
 {
     if (runtime == nullptr || snapshot_out == nullptr || service_identity == 0)
         return ServiceBootstrapStageStatus::NullArgument;
+    StageGuard guard;
     if (!RuntimeStructureIsCanonical(*runtime, false))
         return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
                                                                    : ServiceBootstrapStageStatus::NotReady;
@@ -1337,6 +1388,7 @@ ServiceBootstrapStageStatus ServiceBootstrapStageBeginActivationV1(ServiceBootst
     if (RangesOverlap(runtime, sizeof(*runtime), lease_out, sizeof(*lease_out)) ||
         RangesOverlap(runtime->rows, sizeof(runtime->rows), lease_out, sizeof(*lease_out)))
         return ServiceBootstrapStageStatus::AliasedStorage;
+    StageGuard guard;
     if (!RuntimeStructureIsCanonical(*runtime, false))
         return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
                                                                    : ServiceBootstrapStageStatus::NotReady;
@@ -1385,6 +1437,7 @@ ServiceBootstrapStageStatus ServiceBootstrapStageCancelActivationV1(ServiceBoots
 {
     if (runtime == nullptr)
         return ServiceBootstrapStageStatus::NullArgument;
+    StageGuard guard;
     if (!RuntimeStructureIsCanonical(*runtime, false))
         return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
                                                                    : ServiceBootstrapStageStatus::NotReady;
@@ -1409,6 +1462,7 @@ ServiceBootstrapStageStatus ServiceBootstrapStageFinishActivationV1(ServiceBoots
 {
     if (runtime == nullptr)
         return ServiceBootstrapStageStatus::NullArgument;
+    StageGuard guard;
     if (!RuntimeStructureIsCanonical(*runtime, false))
         return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
                                                                    : ServiceBootstrapStageStatus::NotReady;
@@ -1611,7 +1665,10 @@ ServiceBootstrapStageResultV1 ServiceBootstrapStageRestageV1(ServiceBootstrapSta
     // Final commit: every fallible parser, hash, allocation, admission, and
     // quiescence check has completed. The retired active bank remains terminal
     // and is reset only if a later call supplies it as the inactive bank.
-    AdoptPreparedRow(selected, prepared);
+    {
+        StageGuard guard;
+        AdoptPreparedRow(selected, prepared);
+    }
     result.status = ServiceBootstrapStageStatus::Ok;
     result.service_index = manifest_index;
     return result;
@@ -1621,15 +1678,18 @@ ServiceBootstrapStageStatus ServiceBootstrapStageDiscardV1(ServiceBootstrapStage
 {
     if (runtime == nullptr)
         return ServiceBootstrapStageStatus::NullArgument;
-    if (!RuntimeStructureIsCanonical(*runtime, false))
-        return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
-                                                                   : ServiceBootstrapStageStatus::NotReady;
-    for (u32 index = 0; index < runtime->service_count; ++index)
     {
-        if (runtime->rows[index].activation_state != ServiceBootstrapActivationStateV1::Staged ||
-            !ImageIsSealedPackageOwned(runtime->rows[index]))
+        StageGuard guard;
+        if (!RuntimeStructureIsCanonical(*runtime, false))
+            return runtime->state == ServiceBootstrapStageState::Ready ? ServiceBootstrapStageStatus::CorruptRuntime
+                                                                       : ServiceBootstrapStageStatus::NotReady;
+        for (u32 index = 0; index < runtime->service_count; ++index)
         {
-            return ServiceBootstrapStageStatus::CannotDiscard;
+            if (runtime->rows[index].activation_state != ServiceBootstrapActivationStateV1::Staged ||
+                !ImageIsSealedPackageOwned(runtime->rows[index]))
+            {
+                return ServiceBootstrapStageStatus::CannotDiscard;
+            }
         }
     }
     for (u32 index = 0; index < runtime->service_count; ++index)
@@ -1643,14 +1703,17 @@ ServiceBootstrapStageStatus ServiceBootstrapStageDiscardV1(ServiceBootstrapStage
         }
     }
 
-    ZeroBytes(&runtime->package, sizeof(runtime->package));
-    ZeroBytes(runtime->rows, sizeof(runtime->rows));
-    runtime->state = ServiceBootstrapStageState::Discarded;
-    ZeroBytes(runtime->reserved8, sizeof(runtime->reserved8));
-    runtime->version = kServiceBootstrapStageVersion1;
-    runtime->service_count = 0;
-    runtime->ready_count = 0;
-    runtime->registry_identity = 0;
+    {
+        StageGuard guard;
+        ZeroBytes(&runtime->package, sizeof(runtime->package));
+        ZeroBytes(runtime->rows, sizeof(runtime->rows));
+        runtime->state = ServiceBootstrapStageState::Discarded;
+        ZeroBytes(runtime->reserved8, sizeof(runtime->reserved8));
+        runtime->version = kServiceBootstrapStageVersion1;
+        runtime->service_count = 0;
+        runtime->ready_count = 0;
+        runtime->registry_identity = 0;
+    }
     return ServiceBootstrapStageStatus::Ok;
 }
 

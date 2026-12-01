@@ -609,6 +609,17 @@ int main()
 
         FakeMapTarget target{};
         const LoadImageMapHooks hooks{&target, &MapOwnedFrame, &UnmapOwnedFrame};
+        // Concurrent SMP inspection (e.g. scheduler reaper running
+        // ServiceRuntimeInspectV1 while another CPU is inside LoadImageMapInto)
+        // must succeed while an Activating row's LoadImage is in Mapping state.
+        {
+            const LoadImageState saved_state = second.image->state;
+            second.image->state = LoadImageState::Mapping;
+            ServiceBootstrapStageSnapshotV1 during_map{};
+            EXPECT_EQ(ServiceBootstrapStageInspectV1(&fixture.runtime, &during_map), ServiceBootstrapStageStatus::Ok);
+            EXPECT_EQ(during_map.state, ServiceBootstrapStageState::Ready);
+            second.image->state = saved_state;
+        }
         EXPECT_EQ(LoadImageMapInto(second.image, hooks).status, LoadImageStatus::Ok);
         EXPECT_EQ(ServiceBootstrapStageCancelActivationV1(&fixture.runtime, second.receipt),
                   ServiceBootstrapStageStatus::CannotCancelActivation);
