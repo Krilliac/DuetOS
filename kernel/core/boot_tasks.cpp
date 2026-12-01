@@ -53,6 +53,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/scrollbar.h"
+#include "drivers/video/snap_zone_core.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/svg.h"
 #include "drivers/video/taskbar.h"
@@ -683,8 +684,15 @@ void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& a
     {
         duetos::core::SessionRestoreSave();
         CompositorLock();
-        duetos::core::AuthLogout();
-        duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+        if (duetos::core::AuthIsAuthenticated())
+        {
+            duetos::core::LoginLock();
+        }
+        else
+        {
+            duetos::core::AuthLogout();
+            duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+        }
         CompositorUnlock();
         SerialWrite("[ui] quick-launch screen locked\n");
         break;
@@ -1038,21 +1046,27 @@ void KbdReaderTask(void*)
         // preview without affecting the in-flight drag-move —
         // the user keeps holding LMB, the translucent target
         // overlay vanishes, and a subsequent release commits
-        // the window at the cursor position (no snap). The
-        // mouse loop owns the drag state machine so we just
-        // drop the preview state here and force a recompose;
-        // the keystroke is NOT consumed (no `continue;`) so
-        // other Esc-listeners downstream still get a chance.
+        // the window at the cursor position (no snap). Re-check
+        // under CompositorLock() in case mouse release cleared it
+        // concurrently.
         if (ev.code == kKeyEsc && !ev.is_release &&
             duetos::drivers::video::SnapPreviewArmed() != duetos::drivers::video::SnapZone::None)
         {
             duetos::drivers::video::CompositorLock();
-            duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            const bool still_armed =
+                duetos::drivers::video::SnapPreviewArmed() != duetos::drivers::video::SnapZone::None;
+            if (still_armed)
+            {
+                duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
             duetos::drivers::video::CompositorUnlock();
-            continue;
+            if (still_armed)
+            {
+                continue;
+            }
         }
 
         // Modal-dialog gate: when a MessageBox / InputBox is
@@ -1142,37 +1156,51 @@ void KbdReaderTask(void*)
             if (ctrl && !alt && !shift && ev.code == ' ')
             {
                 duetos::drivers::video::CompositorLock();
-                duetos::drivers::video::QuickLauncherClose();
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
-                duetos::drivers::video::CompositorUnlock();
-                SerialWrite("[ui] quick-launcher close (^Space)\n");
-                continue;
-            }
-            if (!ctrl && !alt)
-            {
-                duetos::drivers::video::CompositorLock();
-                bool consumed =
-                    duetos::drivers::video::QuickLauncherFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
-                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                const bool still_open = duetos::drivers::video::QuickLauncherIsOpen();
+                if (still_open)
                 {
-                    consumed = duetos::drivers::video::QuickLauncherFeedChar(static_cast<char>(ev.code));
-                }
-                const duetos::drivers::video::QuickLaunchAction pending_action =
-                    duetos::drivers::video::QuickLauncherTakePendingAction();
-                if (consumed || pending_action.IsValid() || !duetos::drivers::video::QuickLauncherIsOpen())
-                {
+                    duetos::drivers::video::QuickLauncherClose();
                     duetos::drivers::video::CursorHide();
                     duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
                     duetos::drivers::video::CursorShow();
                 }
                 duetos::drivers::video::CompositorUnlock();
-                if (pending_action.IsValid())
+                if (still_open)
                 {
-                    ExecuteQuickLaunchAction(pending_action);
+                    SerialWrite("[ui] quick-launcher close (^Space)\n");
+                    continue;
                 }
-                continue;
+            }
+            else if (!ctrl && !alt)
+            {
+                duetos::drivers::video::CompositorLock();
+                if (!duetos::drivers::video::QuickLauncherIsOpen())
+                {
+                    duetos::drivers::video::CompositorUnlock();
+                }
+                else
+                {
+                    bool consumed =
+                        duetos::drivers::video::QuickLauncherFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                    if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                    {
+                        consumed = duetos::drivers::video::QuickLauncherFeedChar(static_cast<char>(ev.code));
+                    }
+                    const duetos::drivers::video::QuickLaunchAction pending_action =
+                        duetos::drivers::video::QuickLauncherTakePendingAction();
+                    if (consumed || pending_action.IsValid() || !duetos::drivers::video::QuickLauncherIsOpen())
+                    {
+                        duetos::drivers::video::CursorHide();
+                        duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                        duetos::drivers::video::CursorShow();
+                    }
+                    duetos::drivers::video::CompositorUnlock();
+                    if (pending_action.IsValid())
+                    {
+                        ExecuteQuickLaunchAction(pending_action);
+                    }
+                    continue;
+                }
             }
         }
 
@@ -1824,15 +1852,27 @@ void KbdReaderTask(void*)
             continue;
         }
 
-        // Ctrl+Alt+C — toggle the framebuffer console region's
-        // visibility. The console region is hidden by default
-        // once the windowed Terminal app is up (the Terminal
-        // shows the same shell content through the console
-        // mirror), so this shortcut is the on-demand "show me
-        // the on-screen console" escape hatch — useful when
-        // the compositor is wedged or the Terminal window
-        // has been closed. Slice 3a of the ToaruOS port.
-        if (ctrl && alt && (ev.code == 'c' || ev.code == 'C'))
+        // Ctrl+Alt+C — center the currently active window inside the
+        // desktop work area cleanly (clearing maximize/snap flags).
+        if (ctrl && alt && !shift && (ev.code == 'c' || ev.code == 'C'))
+        {
+            duetos::drivers::video::CompositorLock();
+            const duetos::drivers::video::WindowHandle active = duetos::drivers::video::WindowActive();
+            if (active != duetos::drivers::video::kWindowInvalid &&
+                duetos::drivers::video::WindowCenterInWorkArea(active))
+            {
+                SerialWrite("[ui] center-window\n");
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
+
+        // Ctrl+Alt+Shift+C — toggle the framebuffer console region's
+        // visibility on demand without shadowing Ctrl+Alt+C centering.
+        if (ctrl && alt && shift && (ev.code == 'c' || ev.code == 'C'))
         {
             duetos::drivers::video::CompositorLock();
             const bool now_visible = !duetos::drivers::video::ConsoleIsPaintEnabled();
@@ -1876,50 +1916,6 @@ void KbdReaderTask(void*)
             }
             duetos::drivers::video::CompositorUnlock();
             SerialWrite(to_tty ? "[ui] enter TTY mode\n" : "[ui] enter DESKTOP mode\n");
-            continue;
-        }
-
-        // Ctrl+Alt+Arrow snaps the focused window to a half of
-        // the work area. The Win key isn't exposed by the PS/2
-        // path so Ctrl+Alt is the surrogate modifier (matches
-        // the rest of this handler's chords).
-        //   Left  → left half       (Win+Left analogue)
-        //   Right → right half      (Win+Right analogue)
-        //   Up    → top half        (Win+Up analogue)
-        //   Down  → bottom half     (Win+Down analogue)
-        // The active window is the snap target; if there is no
-        // active window the chord is a silent no-op. Recompose
-        // after the snap so the new geometry paints.
-        if (ctrl && alt &&
-            (ev.code == duetos::drivers::input::kKeyArrowLeft || ev.code == duetos::drivers::input::kKeyArrowRight ||
-             ev.code == duetos::drivers::input::kKeyArrowUp || ev.code == duetos::drivers::input::kKeyArrowDown))
-        {
-            duetos::drivers::video::CompositorLock();
-            const duetos::drivers::video::WindowHandle active = duetos::drivers::video::WindowActive();
-            if (active != duetos::drivers::video::kWindowInvalid)
-            {
-                switch (ev.code)
-                {
-                case duetos::drivers::input::kKeyArrowLeft:
-                    duetos::drivers::video::WindowSnapLeft(active);
-                    break;
-                case duetos::drivers::input::kKeyArrowRight:
-                    duetos::drivers::video::WindowSnapRight(active);
-                    break;
-                case duetos::drivers::input::kKeyArrowUp:
-                    duetos::drivers::video::WindowSnapTop(active);
-                    break;
-                case duetos::drivers::input::kKeyArrowDown:
-                    duetos::drivers::video::WindowSnapBottom(active);
-                    break;
-                default:
-                    break;
-                }
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
-            }
-            duetos::drivers::video::CompositorUnlock();
             continue;
         }
 
@@ -2220,7 +2216,7 @@ void KbdReaderTask(void*)
         // maximizes, Down restores (or minimizes if not max).
         // Ctrl+Alt is the standard "system" modifier in this
         // session — Win key isn't tracked separately.
-        if (ctrl && alt &&
+        if (ctrl && alt && !shift &&
             (ev.code == duetos::drivers::input::kKeyArrowLeft || ev.code == duetos::drivers::input::kKeyArrowRight ||
              ev.code == duetos::drivers::input::kKeyArrowUp || ev.code == duetos::drivers::input::kKeyArrowDown))
         {
@@ -2245,7 +2241,8 @@ void KbdReaderTask(void*)
                 }
                 else
                 {
-                    if (duetos::drivers::video::WindowIsMaximized(active))
+                    if (duetos::drivers::video::WindowIsMaximized(active) ||
+                        duetos::drivers::video::WindowIsSnapped(active))
                     {
                         duetos::drivers::video::WindowRestore(active);
                         SerialWrite("[ui] restore\n");
@@ -2428,10 +2425,14 @@ void KbdReaderTask(void*)
             if (active != duetos::drivers::video::kWindowInvalid)
             {
                 // Non-ASCII navigation & Escape keys — routed per app.
+                // HOOK SEAM (@win32-pe32-eng): once files.h exports FilesRenameSelected(),
+                // route bare F2 here (or handle kKeyF2 inside FilesFeedKey):
+                //   if (!ctrl && !alt && !shift && ev.code == kKeyF2)
+                //       app_consumed = duetos::apps::files::FilesRenameSelected();
                 if (active == duetos::apps::files::FilesWindow() &&
                     (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyHome ||
                      ev.code == kKeyEnd || ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyDelete ||
-                     ev.code == kKeyF4 || ev.code == kKeyF5))
+                     (!ctrl && !alt && !shift && ev.code == kKeyF2) || ev.code == kKeyF4 || ev.code == kKeyF5))
                 {
                     app_consumed = duetos::apps::files::FilesFeedKey(static_cast<duetos::u16>(ev.code));
                 }
@@ -4133,13 +4134,14 @@ void MouseReaderTask(void*)
                             s_title_dc_tick = now_tick;
                             s_title_dc_hwnd = title_public;
                             drag.active = true;
-                            drag.pending_max_restore = duetos::drivers::video::WindowIsMaximized(hit);
+                            drag.pending_max_restore = duetos::drivers::video::WindowIsMaximized(hit) ||
+                                                       duetos::drivers::video::WindowIsSnapped(hit);
                             drag.window = hit;
                             drag.window_identity = title_public;
                             drag.anchor_cx = cx;
                             drag.anchor_cy = cy;
-                            drag.grab_offset_x = cx - wx;
-                            drag.grab_offset_y = cy - wy;
+                            drag.grab_offset_x = (cx > wx) ? (cx - wx) : 0u;
+                            drag.grab_offset_y = (cy > wy) ? (cy - wy) : 0u;
                             SerialWrite("[ui] drag begin window=");
                             SerialWriteHex(hit);
                             SerialWrite("\n");

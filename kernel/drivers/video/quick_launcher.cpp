@@ -29,6 +29,12 @@ namespace
 {
 
 constinit QuickLauncherCoreState g_launcher{};
+constinit u8 g_launcher_open_atomic = 0u;
+
+void SyncLauncherOpenAtomic()
+{
+    __atomic_store_n(&g_launcher_open_atomic, g_launcher.IsOpen() ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 bool IsLightRgb(u32 rgb)
 {
@@ -205,12 +211,14 @@ void QuickLauncherOpen()
     }
 
     g_launcher.FinalizeOpen();
+    SyncLauncherOpenAtomic();
 }
 
 void QuickLauncherClose()
 {
     const bool was_open = g_launcher.IsOpen();
     g_launcher.Close(true);
+    SyncLauncherOpenAtomic();
     if (was_open)
     {
         FramebufferDropSnapshot();
@@ -219,7 +227,7 @@ void QuickLauncherClose()
 
 bool QuickLauncherIsOpen()
 {
-    return g_launcher.IsOpen();
+    return __atomic_load_n(&g_launcher_open_atomic, __ATOMIC_ACQUIRE) != 0u;
 }
 
 const char* QuickLauncherQuery()
@@ -231,6 +239,7 @@ bool QuickLauncherFeedKey(u16 key_code, u8 modifiers)
 {
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedKey(key_code, modifiers);
+    SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
     {
         FramebufferDropSnapshot();
@@ -242,6 +251,7 @@ bool QuickLauncherFeedChar(char c)
 {
     const bool was_open = g_launcher.IsOpen();
     const bool handled = g_launcher.FeedChar(c);
+    SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
     {
         FramebufferDropSnapshot();
@@ -258,6 +268,7 @@ bool QuickLauncherFeedMouse(u32 x, u32 y, bool press_edge)
     const FramebufferInfo fb = FramebufferGet();
     const bool was_open = g_launcher.IsOpen();
     const bool consumed = g_launcher.FeedMouse(x, y, press_edge, fb.width, fb.height);
+    SyncLauncherOpenAtomic();
     if (was_open && !g_launcher.IsOpen())
     {
         FramebufferDropSnapshot();

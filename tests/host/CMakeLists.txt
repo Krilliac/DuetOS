@@ -1781,6 +1781,12 @@ add_host_test(overlay_frosted_layout)
 # (drivers/video/alt_tab_hud_core.h).
 add_host_test(alt_tab_hud)
 
+# Aurora snap-zone edge/corner hit-testing, inset preview bounds,
+# drag-off half-snapped restore, and Ctrl+Alt+C center geometry
+# (drivers/video/snap_zone_core.h + alt_tab_hud_core.h).
+add_host_test(snap_zone_geometry)
+target_compile_definitions(test_snap_zone_geometry PRIVATE DUETOS_HOST_TEST=1)
+
 # Desktop daily-driver app search/filter, Notes inline find, status bar,
 # and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
 add_host_test(files_search_filter)
