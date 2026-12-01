@@ -218,6 +218,12 @@ struct Controller
     u64* prp_list_virt;
     u32 block_handle;
     bool online;
+    bool has_pci_addr;
+    pci::DeviceAddress pci_addr;
+    // Serialises callers over the shared 64 KiB DMA staging buffer + PRP list
+    // outside SubmitAndWait's internal queue lock. Lock order when both are
+    // held: staging_lock -> io.lock.
+    sched::Mutex staging_lock;
     // MSI-X state. `irq_vector` is non-zero when
     // `PciMsixBindSimple` succeeded; in that case the I/O CQ is
     // created with IEN=1 and SubmitAndWait blocks on `cq_wait`
@@ -228,6 +234,10 @@ struct Controller
 };
 
 constinit Controller g_ctrl = {};
+constinit pci::DeviceAddress g_cached_pci_addr = {};
+constinit u64 g_cached_bar0_phys = 0;
+constinit u64 g_cached_bar0_size = 0;
+constinit volatile u8* g_cached_mmio = nullptr;
 
 // Compute doorbell virtual address for a queue.
 volatile u32* SqTailDoorbell(u32 qid)
@@ -314,9 +324,10 @@ u64 HpetDeadlineMs(u64 ms)
 }
 
 // Test whether `deadline` (as returned by HpetDeadlineMs) has passed.
+// Uses signed modular difference so HPET counter wraparound never stalls.
 bool HpetDeadlinePassed(u64 deadline)
 {
-    return arch::HpetReadCounter() >= deadline;
+    return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
 }
 
 // Wait for CSTS.RDY to reach `expected` (0 or 1). Returns false on
@@ -519,7 +530,13 @@ bool SubmitAndWait(Queue& q, SqEntry entry)
     // to another submitter or the queue state desynchronises.
     QueueSubmitScope guard(q.lock);
 
-    const u16 cid = static_cast<u16>(g_ctrl.next_cid++ & 0xFFFF);
+    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0 || g_ctrl.mmio == nullptr ||
+        (q.id != 0 && !__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE)))
+    {
+        return false;
+    }
+
+    const u16 cid = static_cast<u16>(__atomic_fetch_add(&g_ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
     // Preserve caller-supplied opcode; fuse = 0; CID in upper 16.
     entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16);
 
@@ -1004,6 +1021,15 @@ i32 NvmeDoIo(bool write, u64 lba, u32 count, void* user_buf)
     auto* bytes = static_cast<u8*>(user_buf);
     const u64 total_bytes = static_cast<u64>(count) * ss;
 
+    // Serialise access to the controller's shared staging buffer + PRP list
+    // across SMP callers so concurrent Read/Write requests cannot overwrite
+    // each other's DMA payload or PRP entries.
+    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
+    if (!g_ctrl.online || g_ctrl.io_buf_virt == nullptr || g_ctrl.prp_list_virt == nullptr)
+    {
+        return -1;
+    }
+
     if (write)
     {
         for (u64 i = 0; i < total_bytes; ++i)
@@ -1440,6 +1466,8 @@ void NvmeInit()
     core::LogWithValue(core::LogLevel::Info, "drivers/nvme", "controller found; pci bus", dev->addr.bus);
 
     EnablePciBusMaster(dev->addr);
+    g_ctrl.pci_addr = dev->addr;
+    g_ctrl.has_pci_addr = true;
 
     const pci::Bar bar0 = pci::PciReadBar(dev->addr, 0);
     if (bar0.size == 0 || bar0.is_io)
@@ -1448,16 +1476,31 @@ void NvmeInit()
         return;
     }
 
-    void* mmio = mm::MapMmio(bar0.address, bar0.size);
-    if (mmio == nullptr)
+    volatile u8* mmio = nullptr;
+    if (g_cached_mmio != nullptr && g_cached_pci_addr.bus == dev->addr.bus &&
+        g_cached_pci_addr.device == dev->addr.device && g_cached_pci_addr.function == dev->addr.function &&
+        g_cached_bar0_phys == bar0.address && g_cached_bar0_size == bar0.size)
     {
-        // Debug: panic. Release: log and skip this controller —
-        // the NVMe device just won't be available; storage on
-        // other buses (AHCI, USB MSC) keeps working.
-        core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
-        return;
+        mmio = g_cached_mmio;
     }
-    g_ctrl.mmio = static_cast<volatile u8*>(mmio);
+    else
+    {
+        void* mapped = mm::MapMmio(bar0.address, bar0.size);
+        if (mapped == nullptr)
+        {
+            // Debug: panic. Release: log and skip this controller —
+            // the NVMe device just won't be available; storage on
+            // other buses (AHCI, USB MSC) keeps working.
+            core::DebugPanicOrWarn("drivers/nvme", "MapMmio failed for BAR0");
+            return;
+        }
+        mmio = static_cast<volatile u8*>(mapped);
+        g_cached_pci_addr = dev->addr;
+        g_cached_bar0_phys = bar0.address;
+        g_cached_bar0_size = bar0.size;
+        g_cached_mmio = mmio;
+    }
+    g_ctrl.mmio = mmio;
 
     g_ctrl.cap = Reg64(kRegCap);
     const u32 vs = Reg32(kRegVs);
@@ -1562,7 +1605,44 @@ void NvmeTeardown()
     // Mark offline first so any concurrent SubmitAndWait /
     // BlockDeviceRead path bails at the !online guard before
     // we yank the queues.
-    g_ctrl.online = false;
+    __atomic_store_n(&g_ctrl.online, false, __ATOMIC_RELEASE);
+
+    // Drain any in-flight I/O or admin callers in canonical lock order
+    // (staging_lock -> io.lock -> admin.lock) before quiescing HW and
+    // freeing DMA frames; keep the mutex structs intact on teardown.
+    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
+    QueueSubmitScope io_guard(g_ctrl.io.lock);
+    QueueSubmitScope admin_guard(g_ctrl.admin.lock);
+
+    // Quiesce controller DMA and interrupts BEFORE freeing queue / PRP /
+    // staging frames so the hardware cannot DMA into recycled physical memory.
+    if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
+    {
+        const u32 cc = Reg32(kRegCc);
+        if ((cc & kCcEnable) != 0)
+        {
+            Reg32(kRegCc) = cc & ~kCcEnable;
+            WaitReady(0);
+        }
+    }
+    if (g_ctrl.has_pci_addr)
+    {
+        if (g_ctrl.irq_vector != 0)
+        {
+            pci::PciMsixFunctionMask(g_ctrl.pci_addr);
+        }
+        const u32 cmd_status = pci::PciConfigRead32(g_ctrl.pci_addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & kPciCmdBusMaster) != 0)
+            {
+                const u16 new_cmd = static_cast<u16>(cmd & ~kPciCmdBusMaster);
+                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x04, static_cast<u32>(new_cmd));
+            }
+        }
+    }
+
     // Free the DMA-page-backed queues + staging + PRP list.
     // Each came from mm::AllocateContiguousFrames or
     // AllocZeroedPage (one frame). FreeFrame / FreeContiguousFrames
@@ -1596,12 +1676,44 @@ void NvmeTeardown()
     {
         mm::FreeFrame(g_ctrl.prp_list_phys);
     }
-    // The MMIO mapping on the controller's BAR0 leaks (same
-    // caveat ahci / pci / framebuffer document — kernel arena
-    // is a bump allocator). The block-layer handle leaks too
-    // until BlockDeviceUnregister lands. Reset everything else
-    // so the next NvmeInit re-walks PCI and re-binds MMIO + MSI-X.
-    g_ctrl = Controller{};
+
+    auto reset_queue_fields = [](Queue& q)
+    {
+        q.sq = nullptr;
+        q.cq = nullptr;
+        q.sq_phys = 0;
+        q.cq_phys = 0;
+        q.entries = 0;
+        q.sq_tail = 0;
+        q.cq_head = 0;
+        q.expected_phase = 0;
+        q.id = 0;
+    };
+    reset_queue_fields(g_ctrl.admin);
+    reset_queue_fields(g_ctrl.io);
+    g_ctrl.mmio = nullptr;
+    g_ctrl.cap = 0;
+    g_ctrl.doorbell_stride_bytes = 0;
+    g_ctrl.max_queue_entries = 0;
+    g_ctrl.cap_to_ms = 0;
+    g_ctrl.admin_queue_entries = 0;
+    g_ctrl.io_queue_entries = 0;
+    g_ctrl.mps_min = 0;
+    g_ctrl.mps_max = 0;
+    g_ctrl.mdts_max_bytes = 0;
+    g_ctrl.ns_sector_count = 0;
+    g_ctrl.ns_sector_size = 0;
+    g_ctrl.next_cid = 0;
+    g_ctrl.io_buf_phys = 0;
+    g_ctrl.io_buf_virt = nullptr;
+    g_ctrl.prp_list_phys = 0;
+    g_ctrl.prp_list_virt = nullptr;
+    g_ctrl.block_handle = 0;
+    g_ctrl.online = false;
+    g_ctrl.has_pci_addr = false;
+    g_ctrl.pci_addr = {};
+    g_ctrl.irq_vector = 0;
+    g_ctrl.cq_wait = {};
 }
 
 void NvmeSelfTest()

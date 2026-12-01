@@ -123,11 +123,9 @@ bool EcReadQueryByteImpl(u8* out)
 // the whole call (the interpreter then yields Ones on a read).
 bool EcRegionHandler(void* /*ctx*/, bool write, u64 address, u32 width_bits, u64* value)
 {
-    if (!g_present || value == nullptr)
+    if (!g_present || value == nullptr || !EcAddressInRange(address, width_bits))
         return false;
-    const u32 nbytes = (width_bits + 7) / 8;
-    if (nbytes == 0 || nbytes > 8 || address + nbytes > 0x100)
-        return false;
+    const u32 nbytes = (width_bits - 1u) / 8u + 1u;
     if (write)
     {
         for (u32 i = 0; i < nbytes; ++i)

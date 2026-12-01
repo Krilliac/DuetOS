@@ -516,11 +516,11 @@ constinit u64 g_acpi_map_count = 0;
 
 void* AcpiMapPhys(u64 phys, u64 len)
 {
-    if (len == 0)
+    if (len == 0 || len > kMaxAcpiTableBytes || phys > ~0ULL - len)
     {
-        len = 1;
+        PanicAcpi("ACPI table mapping length out of bounds");
     }
-    if (phys + len <= mm::kDirectMapBytes)
+    if (AcpiDirectMapFits(phys, len, mm::kDirectMapBytes))
     {
         return mm::PhysToVirt(phys);
     }
@@ -545,11 +545,19 @@ void* AcpiMapPhys(u64 phys, u64 len)
 
 const SdtHeader* PhysToHeader(u64 phys)
 {
+    if (phys == 0)
+    {
+        PanicAcpi("ACPI table physical address is null");
+    }
     // Read the fixed 36-byte header first to learn the table length,
-    // then ensure the whole table is mapped. AcpiMapPhys picks the
-    // direct map or an MMIO fallback depending on where the firmware
-    // placed the table.
+    // validate it, then ensure the whole table is mapped. AcpiMapPhys
+    // picks the direct map or an MMIO fallback depending on where the
+    // firmware placed the table.
     const auto* probe = static_cast<const SdtHeader*>(AcpiMapPhys(phys, sizeof(SdtHeader)));
+    if (!AcpiTableLengthValid(probe->length))
+    {
+        PanicAcpi("ACPI table header length out of bounds");
+    }
     return static_cast<const SdtHeader*>(AcpiMapPhys(phys, probe->length));
 }
 
@@ -622,7 +630,12 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
         const u64 count = (xsdt->length >= sizeof(SdtHeader)) ? (xsdt->length - sizeof(SdtHeader)) / sizeof(u64) : 0;
         for (u64 i = 0; i < count; ++i)
         {
-            const auto* h = PhysToHeader(XsdtEntryAt(xsdt, i));
+            const u64 entry = XsdtEntryAt(xsdt, i);
+            if (entry == 0)
+            {
+                continue;
+            }
+            const auto* h = PhysToHeader(entry);
             if (BytesEqual(h->signature, sig4, 4))
             {
                 return h;
@@ -652,7 +665,12 @@ const SdtHeader* FindTable(const Rsdp& rsdp, const char* sig4)
     const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
     for (u64 i = 0; i < count; ++i)
     {
-        const auto* h = PhysToHeader(RsdtEntryAt(rsdt, i));
+        const u32 entry = RsdtEntryAt(rsdt, i);
+        if (entry == 0)
+        {
+            continue;
+        }
+        const auto* h = PhysToHeader(entry);
         if (BytesEqual(h->signature, sig4, 4))
         {
             return h;
@@ -965,6 +983,10 @@ void CollectSsdts(const Rsdp& rsdp)
         for (u64 i = 0; i < count; ++i)
         {
             const u64 entry = XsdtEntryAt(xsdt, i);
+            if (entry == 0)
+            {
+                continue;
+            }
             const auto* h = PhysToHeader(entry);
             if (BytesEqual(h->signature, "SSDT", 4))
             {
@@ -987,7 +1009,12 @@ void CollectSsdts(const Rsdp& rsdp)
     const u64 count = (rsdt->length >= sizeof(SdtHeader)) ? (rsdt->length - sizeof(SdtHeader)) / sizeof(u32) : 0;
     for (u64 i = 0; i < count; ++i)
     {
-        const auto* h = PhysToHeader(RsdtEntryAt(rsdt, i));
+        const u32 entry = RsdtEntryAt(rsdt, i);
+        if (entry == 0)
+        {
+            continue;
+        }
+        const auto* h = PhysToHeader(entry);
         if (BytesEqual(h->signature, "SSDT", 4))
         {
             if (!ChecksumOk(h, h->length))
@@ -995,7 +1022,7 @@ void CollectSsdts(const Rsdp& rsdp)
                 core::Log(core::LogLevel::Warn, "acpi", "SSDT checksum failed; skipping table");
                 continue;
             }
-            CacheSsdt(RsdtEntryAt(rsdt, i), h->length);
+            CacheSsdt(entry, h->length);
         }
     }
 }

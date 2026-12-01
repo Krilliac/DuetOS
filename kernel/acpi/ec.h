@@ -36,6 +36,21 @@
 namespace duetos::acpi
 {
 
+/// Overflow-safe bounds check for EmbeddedControl register access in [0, 0x100).
+constexpr bool EcAddressInRange(u64 address, u32 width_bits)
+{
+    if (width_bits == 0)
+    {
+        return false;
+    }
+    const u32 nbytes = (width_bits - 1u) / 8u + 1u;
+    if (nbytes == 0 || nbytes > 8u)
+    {
+        return false;
+    }
+    return address <= 0x100u && static_cast<u64>(nbytes) <= (0x100u - address);
+}
+
 /// Detect the EC (EmbeddedControl region present?), latch the IO
 /// ports, and — if present — register the EmbeddedControl region
 /// handler with the AML interpreter. Idempotent.
