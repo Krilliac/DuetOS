@@ -239,6 +239,10 @@ void OpenAltTabHudFromKbd(bool reverse)
     CompositorLock();
     if (MenuIsOpen())
     {
+        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+        {
+            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+        }
         MenuClose();
     }
     AltTabHudPruneMinimized();
@@ -259,8 +263,9 @@ void OpenAltTabHudFromKbd(bool reverse)
         {
             return;
         }
-        const bool visible = WindowIsVisible(w);
-        const bool minimized = !visible && AltTabHudIsMinimized(pub);
+        const bool animating_min = WindowAnimateActive(w) && AltTabHudIsMinimized(pub);
+        const bool visible = WindowIsVisible(w) && !animating_min;
+        const bool minimized = animating_min || (!WindowIsVisible(w) && AltTabHudIsMinimized(pub));
         if (!visible && !minimized)
         {
             return;
@@ -538,17 +543,22 @@ void KbdReaderTask(void*)
         }
         if (ev.is_release || ev.code == kKeyNone)
         {
-            if ((ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
+            const bool gui_login_active =
+                duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
+            if (!gui_login_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
             {
                 duetos::drivers::video::CompositorLock();
-                const auto switched = duetos::drivers::video::AltTabHudCommitSelection();
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                if (duetos::drivers::video::AltTabHudIsOpen())
+                {
+                    const auto switched = duetos::drivers::video::AltTabHudCommitSelection();
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                    SerialWrite("[ui] alt-tab commit window=");
+                    SerialWriteHex(switched);
+                    SerialWrite("\n");
+                }
                 duetos::drivers::video::CompositorUnlock();
-                SerialWrite("[ui] alt-tab commit window=");
-                SerialWriteHex(switched);
-                SerialWrite("\n");
                 continue;
             }
             // PE-routed key release. The press / char branch
@@ -810,35 +820,42 @@ void KbdReaderTask(void*)
         if (duetos::drivers::video::AltTabHudIsOpen())
         {
             duetos::drivers::video::CompositorLock();
-            if (ev.code == kKeyEsc)
+            if (!duetos::drivers::video::AltTabHudIsOpen())
             {
-                duetos::drivers::video::AltTabHudClose();
-                SerialWrite("[ui] alt-tab cancel\n");
+                duetos::drivers::video::CompositorUnlock();
             }
-            else if (ev.code == kKeyEnter)
+            else
             {
-                const auto chosen = duetos::drivers::video::AltTabHudCommitSelection();
-                SerialWrite("[ui] alt-tab enter window=");
-                SerialWriteHex(chosen);
-                SerialWrite("\n");
+                if (ev.code == kKeyEsc)
+                {
+                    duetos::drivers::video::AltTabHudClose();
+                    SerialWrite("[ui] alt-tab cancel\n");
+                }
+                else if (ev.code == kKeyEnter)
+                {
+                    const auto chosen = duetos::drivers::video::AltTabHudCommitSelection();
+                    SerialWrite("[ui] alt-tab enter window=");
+                    SerialWriteHex(chosen);
+                    SerialWrite("\n");
+                }
+                else if (ev.code == kKeyTab)
+                {
+                    duetos::drivers::video::AltTabHudStep(shift ? -1 : 1);
+                }
+                else if (ev.code == kKeyArrowRight || ev.code == kKeyArrowDown)
+                {
+                    duetos::drivers::video::AltTabHudStep(1);
+                }
+                else if (ev.code == kKeyArrowLeft || ev.code == kKeyArrowUp)
+                {
+                    duetos::drivers::video::AltTabHudStep(-1);
+                }
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                continue;
             }
-            else if (ev.code == kKeyTab)
-            {
-                duetos::drivers::video::AltTabHudStep(shift ? -1 : 1);
-            }
-            else if (ev.code == kKeyArrowRight || ev.code == kKeyArrowDown)
-            {
-                duetos::drivers::video::AltTabHudStep(1);
-            }
-            else if (ev.code == kKeyArrowLeft || ev.code == kKeyArrowUp)
-            {
-                duetos::drivers::video::AltTabHudStep(-1);
-            }
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
-            duetos::drivers::video::CompositorUnlock();
-            continue;
         }
 
         // HOOK SEAM (QuickLauncher): modal keyboard overlay dispatch goes here
@@ -4032,6 +4049,14 @@ void MouseReaderTask(void*)
             if (drag.pending_max_restore &&
                 duetos::drivers::video::DragExceedsThreshold(cx, cy, drag.anchor_cx, drag.anchor_cy, 4u))
             {
+                for (duetos::u32 step = 0; step < 32u && duetos::drivers::video::WindowAnimateActive(drag.window);
+                     ++step)
+                {
+                    if (!duetos::drivers::video::WindowAnimateStepAll())
+                    {
+                        break;
+                    }
+                }
                 duetos::u32 max_x = 0, max_y = 0, max_w = 0, max_h = 0;
                 duetos::drivers::video::WindowGetBounds(drag.window, &max_x, &max_y, &max_w, &max_h);
                 duetos::drivers::video::WindowRestore(drag.window);
@@ -4128,7 +4153,7 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorShow();
             composed_this_iter = true;
         }
-        else if (!duetos::drivers::video::AltTabHudIsOpen())
+        else if (!menu_handled && !duetos::drivers::video::AltTabHudIsOpen())
         {
             // Non-drag path: route clicks + motion through the
             // widget table as before. Only reachable when the

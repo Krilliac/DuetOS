@@ -133,9 +133,12 @@ constexpr AltTabHudLayout AltTabHudComputeLayout(u32 fb_w, u32 fb_h, u32 taskbar
 
     // Clamp card width on very narrow framebuffers so the panel never overflows horizontally.
     const u32 overhead_w = 2u * layout.pad_x + (cols - 1u) * layout.gap;
-    if (eff_w > overhead_w + 80u && overhead_w + cols * layout.card_w > eff_w)
+    if (eff_w > overhead_w && overhead_w + cols * layout.card_w > eff_w)
     {
-        layout.card_w = (eff_w - overhead_w - 16u) / cols;
+        const u32 avail = eff_w - overhead_w;
+        const u32 margin = (avail > 16u) ? (avail - 16u) : avail;
+        const u32 shrunk = margin / cols;
+        layout.card_w = (shrunk > 0u) ? shrunk : 1u;
     }
 
     const u32 total_rows = (count + cols - 1u) / cols;
@@ -462,6 +465,22 @@ constexpr DragRestorePlacement ComputeDragRestorePlacement(u32 cursor_x, u32 cur
     return DragRestorePlacement{nx, ny, out_grab_x, out_grab_y};
 }
 
+constexpr i32 SaturatingAddI32(i32 a, i32 b)
+{
+    constexpr i64 kMin = -2147483647LL - 1LL;
+    constexpr i64 kMax = 2147483647LL;
+    const i64 sum = static_cast<i64>(a) + static_cast<i64>(b);
+    if (sum < kMin)
+    {
+        return static_cast<i32>(kMin);
+    }
+    if (sum > kMax)
+    {
+        return static_cast<i32>(kMax);
+    }
+    return static_cast<i32>(sum);
+}
+
 // Drain queued same-button motion/wheel packets from `try_read` into `acc`.
 // Stops immediately on the first packet whose button mask differs from
 // `acc.buttons` and parks it in (`pending_valid`, `pending_pkt`) so discrete
@@ -479,9 +498,9 @@ u32 CoalesceSameButtonPackets(PacketT& acc, bool& pending_valid, PacketT& pendin
     {
         if (next.buttons == acc.buttons)
         {
-            acc.dx += next.dx;
-            acc.dy += next.dy;
-            acc.dz += next.dz;
+            acc.dx = SaturatingAddI32(acc.dx, next.dx);
+            acc.dy = SaturatingAddI32(acc.dy, next.dy);
+            acc.dz = SaturatingAddI32(acc.dz, next.dz);
             ++merged;
             continue;
         }

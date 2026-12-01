@@ -15,6 +15,7 @@ namespace
 {
 
 constinit AltTabHudCore g_hud{};
+constinit u8 g_hud_open_atomic = 0u;
 constinit u32 g_minimized_handles[kAltTabMaxEntries] = {};
 
 void CopyBoundedEllipsis(char* dst, u32 cap, const char* src, ChromeTextRole role, u32 max_px, ChromeTextWeight weight)
@@ -122,6 +123,7 @@ void AltTabHudOpen(const AltTabHudItem* items, u32 count, i32 initial_step)
     const u32 cols = preview.cols ? preview.cols : 1u;
     const u32 rows = preview.visible_rows ? preview.visible_rows : 1u;
     g_hud.Open(items, count, initial_step, cols, rows);
+    __atomic_store_n(&g_hud_open_atomic, g_hud.open ? 1u : 0u, __ATOMIC_RELEASE);
     if (g_hud.open)
     {
         FramebufferDropSnapshot();
@@ -152,15 +154,17 @@ void AltTabHudClose()
 {
     if (!g_hud.open)
     {
+        __atomic_store_n(&g_hud_open_atomic, 0u, __ATOMIC_RELEASE);
         return;
     }
     g_hud.Reset();
+    __atomic_store_n(&g_hud_open_atomic, 0u, __ATOMIC_RELEASE);
     FramebufferDropSnapshot();
 }
 
 bool AltTabHudIsOpen()
 {
-    return g_hud.open;
+    return __atomic_load_n(&g_hud_open_atomic, __ATOMIC_ACQUIRE) != 0u;
 }
 
 u32 AltTabHudCount()
@@ -191,6 +195,16 @@ WindowHandle AltTabHudCommitSelection()
     if (target == kWindowInvalid)
     {
         return kWindowInvalid;
+    }
+    if (AltTabHudIsMinimized(pub) && WindowAnimateActive(target))
+    {
+        for (u32 step = 0; step < 32u && WindowAnimateActive(target); ++step)
+        {
+            if (!WindowAnimateStepAll())
+            {
+                break;
+            }
+        }
     }
     if (!WindowIsVisible(target))
     {
@@ -282,7 +296,7 @@ void AltTabHudPruneMinimized()
             continue;
         }
         const WindowHandle h = WindowResolvePublicHandle(pub);
-        if (h == kWindowInvalid || WindowIsVisible(h))
+        if (h == kWindowInvalid || (WindowIsVisible(h) && !WindowAnimateActive(h)))
         {
             g_minimized_handles[i] = 0u;
         }

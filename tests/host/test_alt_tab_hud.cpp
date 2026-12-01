@@ -105,6 +105,12 @@ int main()
         EXPECT_EQ(narrow.cols, 1u);
         EXPECT_TRUE(narrow.panel_w <= 320u);
         EXPECT_TRUE(narrow.panel_y + narrow.panel_h <= 240u - 36u);
+
+        // Degenerate tiny viewport still shrinks card width to fit inside fb_w.
+        const AltTabHudLayout tiny = AltTabHudComputeLayout(96, 120, 36, 3, 0);
+        EXPECT_EQ(tiny.cols, 1u);
+        EXPECT_TRUE(tiny.panel_w <= 96u);
+        EXPECT_TRUE(tiny.card_w > 0u);
     }
 
     // ----- Card rects & hit-testing -----
@@ -308,6 +314,36 @@ int main()
         EXPECT_EQ(capped, kAltTabMaxCoalesceDrain);
         EXPECT_FALSE(flood_pending);
         EXPECT_EQ(flood.dx, static_cast<i32>(kAltTabMaxCoalesceDrain));
+
+        // Signed INT32_MAX / INT32_MIN deltas saturate without UBSan overflow.
+        TestMousePacket extreme[4] = {
+            {2147483640, -2147483640, 2147483645, 0x01},
+            {100, -100, 100, 0x01},
+            {5, -5, 5, 0x01},
+            {0, 0, 0, 0x00},
+        };
+        u32 eidx = 0;
+        auto try_extreme = [&](TestMousePacket* out) -> bool
+        {
+            if (eidx >= 4u)
+            {
+                return false;
+            }
+            *out = extreme[eidx++];
+            return true;
+        };
+        TestMousePacket sat{2147483600, -2147483600, 0, 0x01};
+        bool sat_pending = false;
+        TestMousePacket sat_pkt{};
+        const u32 smerged = CoalesceSameButtonPackets(sat, sat_pending, sat_pkt, try_extreme);
+        EXPECT_EQ(smerged, 3u);
+        EXPECT_TRUE(sat_pending);
+        EXPECT_EQ(sat.dx, 2147483647);
+        EXPECT_EQ(sat.dy, -2147483647 - 1);
+        EXPECT_EQ(sat.dz, 2147483647);
+
+        // Positive delta after saturation steps back cleanly without underflow.
+        EXPECT_EQ(duetos::drivers::video::SaturatingAddI32(-2147483647 - 1, 5), -2147483643);
     }
 
     return ::duetos_host_test::finish_main("test_alt_tab_hud");

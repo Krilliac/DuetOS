@@ -146,7 +146,7 @@ void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
         ax = fb.width - kMenuWidth;
     const u32 menu_h = PanelHeightFor(count);
     if (fb.height >= menu_h && ay > fb.height - menu_h)
-        ay = (ay >= menu_h) ? (ay - menu_h) : (fb.height - menu_h);
+        ay = (ay <= fb.height && ay >= menu_h) ? (ay - menu_h) : (fb.height - menu_h);
     root.anchor_x = ax;
     root.anchor_y = ay;
     // Hover the first activatable row so a keyboard-opened menu
