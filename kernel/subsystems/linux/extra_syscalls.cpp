@@ -37,6 +37,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -313,6 +314,9 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
         if (copy.status == mm::UserStringCopyStatus::NoTerminator)
             return kENAMETOOLONG;
     }
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
     Statx out;
     for (u64 i = 0; i < sizeof(out); ++i)
         reinterpret_cast<u8*>(&out)[i] = 0;
@@ -324,6 +328,13 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
     out.stx_mask = 0x07ff;
     if (path[0] != '\0')
     {
+        if (!core::ProcessHasCap(p, core::kCapFsRead))
+        {
+            core::RecordSandboxDenial(core::kCapFsRead);
+            return kEACCES;
+        }
+        if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+            return kENOENT;
         const auto* v = fs::fat32::Fat32Volume(0);
         if (v == nullptr)
             return kENOENT;
@@ -393,9 +404,29 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         core::LinuxFdAcquiredRelease(&input);
         return 0;
     }
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
     if (!core::ProcessHasCap(p, core::kCapFsWrite))
     {
         core::RecordSandboxDenial(core::kCapFsWrite);
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+    {
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
+    if ((output.snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
+    {
+        ::duetos::security::CanaryTrip(output.snapshot.path, "copy_file_range-existing");
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEACCES;
@@ -505,6 +536,15 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
 
     const i64 operation_result = [&]() -> i64
     {
+        if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
+        {
+            ::duetos::security::CanaryTrip(output_snapshot.path, "copy_file_range-existing");
+            return kEACCES;
+        }
+        if (::duetos::security::CanaryCheck(output_snapshot.path, "copy_file_range"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(output_snapshot.path, "copy_file_range"))
+            return kEACCES;
         constexpr u64 kStageCap = 4096;
         auto* stage = static_cast<u8*>(mm::KMalloc(kStageCap));
         if (stage == nullptr)
@@ -951,6 +991,16 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
     (void)flags;
     if (static_cast<i64>(dirfd) != kAtFdCwd)
         return kEBADF;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        return kENOENT;
     char path[64];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
@@ -1008,7 +1058,35 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
 i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
 {
     (void)mount_fd;
-    (void)flags;
+    // Linux requires CAP_DAC_READ_SEARCH for open_by_handle_at(2) because
+    // raw cluster handles bypass directory traversal and sandbox roots.
+    // Gate on kCapDebug (privileged search/inspection) plus filesystem read
+    // (and write if the requested open mode permits mutation).
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    if (!core::ProcessHasCap(p, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return kEPERM;
+    }
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
+    constexpr u64 kOAccMode = 0x3;
+    constexpr u64 kOWronly = 0x1;
+    constexpr u64 kORdwr = 0x2;
+    constexpr u64 kOTrunc = 0x200;
+    const u64 acc = flags & kOAccMode;
+    if ((acc == kOWronly || acc == kORdwr || (flags & kOTrunc) != 0) && !core::ProcessHasCap(p, core::kCapFsWrite))
+    {
+        core::RecordSandboxDenial(core::kCapFsWrite);
+        return kEACCES;
+    }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        return kENOENT;
     u8 buf[16];
     if (!mm::CopyFromUser(buf, reinterpret_cast<const void*>(user_handle), sizeof(buf)))
         return kEFAULT;
@@ -1044,9 +1122,6 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
         if (entries[i].first_cluster == want_cluster && entries[i].size_bytes == want_size)
         {
             // Got it. Build a Linux fd.
-            core::Process* p = core::CurrentProcess();
-            if (p == nullptr)
-                return kEPERM;
             core::Process::LinuxFd payload{};
             payload.state = 2;
             payload.first_cluster = entries[i].first_cluster;

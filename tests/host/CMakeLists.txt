@@ -1558,3 +1558,14 @@ endif()
 # path deny, /proc diag-cap gate, VFS `..` traversal rejection, exFAT bounds/probe
 # checks, and PE header bounds.
 add_host_test(fs_loader_security)
+
+# Linux subsystem, scheduler, and sync security hardening (C1-C4, H1-H6, M1/M4/L2/L3).
+add_host_test(linux_security_hardening)
+target_compile_definitions(test_linux_security_hardening PRIVATE DUETOS_HOST_TEST=1)
+
+add_test(
+    NAME linux_sched_sync_security_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-sched-sync-security-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)

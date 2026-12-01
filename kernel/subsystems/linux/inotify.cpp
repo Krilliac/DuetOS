@@ -36,6 +36,7 @@ namespace
 {
 
 constexpr u32 kInotifyPoolCap = 8;
+constexpr u32 kInotifyPerProcessCap = 4;
 constexpr u32 kInotifyWatchCap = 16;
 constexpr u32 kInotifyRingCap = 32;
 constexpr u32 kInotifyPathCap = 64;
@@ -69,6 +70,7 @@ struct InotifyInstance
     u32 pins;
     i32 next_wd;
     u32 _pad2;
+    u64 owner_pid;
     InotifyWatch watches[kInotifyWatchCap];
     InotifyEvent ring[kInotifyRingCap];
     u32 head;
@@ -117,6 +119,7 @@ struct InotifyPin
         {
             inst.in_use = false;
             inst.closing = false;
+            inst.owner_pid = 0;
             inst.count = 0;
             inst.head = 0;
             inst.tail = 0;
@@ -165,33 +168,67 @@ void CopyPath(const char* src, char (&dst)[kInotifyPathCap])
     dst[i] = '\0';
 }
 
-i32 InotifyAlloc()
+bool PathHasParentTraversal(const char* path)
 {
-    sync::SpinLockGuard guard(g_inotify_lock);
-    for (u32 i = 0; i < kInotifyPoolCap; ++i)
+    if (path == nullptr)
+        return true;
+    for (u32 i = 0; path[i] != '\0'; ++i)
     {
-        if (!g_inotify_pool[i].in_use && g_inotify_pool[i].generation != ~u64{0})
+        if (path[i] == '.' && path[i + 1] == '.')
         {
-            InotifyInstance& inst = g_inotify_pool[i];
-            ++inst.generation;
-            AdvanceReadSequenceLocked(inst);
-            inst.in_use = true;
-            inst.closing = false;
-            inst.refs = 1;
-            inst.pins = 0;
-            inst.next_wd = 1;
-            for (u32 w = 0; w < kInotifyWatchCap; ++w)
-                inst.watches[w].in_use = false;
-            inst.head = 0;
-            inst.tail = 0;
-            inst.count = 0;
-            return static_cast<i32>(i);
+            const bool start_ok = (i == 0 || path[i - 1] == '/');
+            const bool end_ok = (path[i + 2] == '\0' || path[i + 2] == '/');
+            if (start_ok && end_ok)
+                return true;
         }
     }
-    // Inotify instance pool saturated. Subsequent inotify_init1
-    // calls will keep failing until something closes; once-warn
-    // surfaces the saturation to the operator.
-    KLOG_ONCE_WARN("subsystems/linux/inotify", "instance pool exhausted");
+    return false;
+}
+
+i32 InotifyAlloc(u64 owner_pid)
+{
+    bool quota_exceeded = false;
+    {
+        sync::SpinLockGuard guard(g_inotify_lock);
+        u32 owned = 0;
+        for (u32 i = 0; i < kInotifyPoolCap; ++i)
+        {
+            if (g_inotify_pool[i].in_use && !g_inotify_pool[i].closing && g_inotify_pool[i].owner_pid == owner_pid)
+                ++owned;
+        }
+        if (owned >= kInotifyPerProcessCap)
+        {
+            quota_exceeded = true;
+        }
+        else
+        {
+            for (u32 i = 0; i < kInotifyPoolCap; ++i)
+            {
+                if (!g_inotify_pool[i].in_use && g_inotify_pool[i].generation != ~u64{0})
+                {
+                    InotifyInstance& inst = g_inotify_pool[i];
+                    ++inst.generation;
+                    AdvanceReadSequenceLocked(inst);
+                    inst.in_use = true;
+                    inst.closing = false;
+                    inst.refs = 1;
+                    inst.pins = 0;
+                    inst.next_wd = 1;
+                    inst.owner_pid = owner_pid;
+                    for (u32 w = 0; w < kInotifyWatchCap; ++w)
+                        inst.watches[w].in_use = false;
+                    inst.head = 0;
+                    inst.tail = 0;
+                    inst.count = 0;
+                    return static_cast<i32>(i);
+                }
+            }
+        }
+    }
+    // Emit outside g_inotify_lock so klog never nests underneath a subsystem
+    // spinlock.
+    if (!quota_exceeded)
+        KLOG_ONCE_WARN("subsystems/linux/inotify", "instance pool exhausted");
     return -1;
 }
 
@@ -356,6 +393,7 @@ void InotifyRelease(u32 idx)
         {
             inst.in_use = false;
             inst.closing = false;
+            inst.owner_pid = 0;
             inst.count = 0;
             inst.head = 0;
             inst.tail = 0;
@@ -434,7 +472,7 @@ i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
                 }
                 sync::SpinLockRelease(g_inotify_lock, lock_flags);
                 if (emitted == 0)
-                    return kEAGAIN;
+                    return kEINVAL; // Linux inotify(7): buffer too small for next event
                 if (!mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, emitted))
                     return kEFAULT;
                 return static_cast<i64>(emitted);
@@ -466,7 +504,7 @@ i64 InotifyInit1(u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 idx = InotifyAlloc();
+    const i32 idx = InotifyAlloc(p->pid);
     if (idx < 0)
         return kENFILE;
 
@@ -506,6 +544,11 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};
@@ -528,6 +571,11 @@ i64 DoInotifyAddWatch(u64 fd, u64 user_path, u64 mask)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kENAMETOOLONG;
+    }
+    if (path[0] == '\0' || PathHasParentTraversal(path))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINVAL;
     }
     InotifyPin pin(idx);
     core::LinuxFdAcquiredRelease(&acquired);

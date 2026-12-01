@@ -31,6 +31,8 @@
 namespace duetos::subsystems::linux::internal
 {
 
+void LinuxPollEventWake();
+
 namespace
 {
 
@@ -161,16 +163,20 @@ void EventfdRelease(u32 idx)
 {
     if (idx >= kEventfdPoolCap)
         return;
-    sync::SpinLockGuard guard(g_eventfd_lock);
+    bool wake = false;
+    auto flags = sync::SpinLockAcquire(g_eventfd_lock);
     Eventfd& e = g_eventfd_pool[idx];
     if (!e.in_use || e.refs == 0)
+    {
+        sync::SpinLockRelease(g_eventfd_lock, flags);
         return;
+    }
     --e.refs;
     if (e.refs == 0)
     {
         e.closing = true;
         WaitSequencePublishLocked(&e.read_sequence);
-        sched::WaitQueueWakeAll(&e.read_wq);
+        wake = true;
         if (e.pins == 0)
         {
             e.in_use = false;
@@ -178,6 +184,12 @@ void EventfdRelease(u32 idx)
             e.counter = 0;
             e.read_sequence = 0;
         }
+    }
+    sync::SpinLockRelease(g_eventfd_lock, flags);
+    if (wake)
+    {
+        sched::WaitQueueWakeAll(&e.read_wq);
+        LinuxPollEventWake();
     }
 }
 
@@ -189,6 +201,7 @@ i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
     if (!pin)
         return 0;
     constexpr u32 kEfdSemaphore = 0x1;
+    constexpr u32 kEfdNonblock = 0x800;
     while (true)
     {
         auto flags = sync::SpinLockAcquire(g_eventfd_lock);
@@ -200,6 +213,11 @@ i64 EventfdRead(u32 idx, u64 user_dst, u64 len)
         }
         if (e.counter == 0)
         {
+            if ((e.flags & kEfdNonblock) != 0)
+            {
+                sync::SpinLockRelease(g_eventfd_lock, flags);
+                return kEAGAIN;
+            }
             sched::WaitQueue* wq = &e.read_wq;
             const u64 observed_sequence = WaitSequenceSnapshotLocked(&e.read_sequence);
             sync::SpinLockRelease(g_eventfd_lock, flags);
@@ -246,14 +264,19 @@ i64 EventfdWrite(u32 idx, u64 user_src, u64 len)
     EventfdPin pin(idx);
     if (!pin)
         return kEINVAL;
-    sync::SpinLockGuard guard(g_eventfd_lock);
+    auto flags = sync::SpinLockAcquire(g_eventfd_lock);
     Eventfd& e = *pin.eventfd;
     if (!e.in_use || e.closing)
+    {
+        sync::SpinLockRelease(g_eventfd_lock, flags);
         return kEINVAL;
+    }
     const u64 cap = static_cast<u64>(-1) - 1;
     e.counter = (e.counter > cap - in) ? cap : e.counter + in;
     WaitSequencePublishLocked(&e.read_sequence);
+    sync::SpinLockRelease(g_eventfd_lock, flags);
     sched::WaitQueueWakeOne(&e.read_wq);
+    LinuxPollEventWake();
     return 8;
 }
 

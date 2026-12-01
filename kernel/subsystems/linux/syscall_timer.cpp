@@ -42,6 +42,7 @@
 
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sync/spinlock.h"
 #include "time/timekeeper.h"
 
 namespace duetos::subsystems::linux::internal
@@ -118,6 +119,17 @@ void NsToTimespecParts(u64 ns, i64& sec, i64& nsec)
 constexpr u64 kItimerReal = 0;
 constexpr u64 kItimerProf = 2;
 
+// Guards per-process ITIMER_REAL and linux_posix_timers[] state across
+// concurrent CLONE_THREAD syscalls and LinuxAlarmCheckAndRaise. Never held
+// across CopyFromUser/CopyToUser or ProcessLinuxSignalRaisePending (which
+// wakes waitqueues under g_sched_lock).
+constinit sync::SpinLock g_linux_timer_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassUnclassified,
+};
+
 } // namespace
 
 // Called by the dispatcher after each syscall returns and
@@ -130,47 +142,59 @@ void LinuxAlarmCheckAndRaise(::duetos::core::Process* p)
     if (p == nullptr)
         return;
     const u64 now = ::duetos::time::MonotonicNs();
+    bool alarm_fired = false;
+    u32 fired_signos[::duetos::core::Process::kLinuxTimerCap] = {};
+    u32 fired_count = 0;
 
-    // ITIMER_REAL slot.
-    if (p->linux_alarm_deadline_ns != 0 && now >= p->linux_alarm_deadline_ns)
     {
+        sync::SpinLockGuard guard(g_linux_timer_lock);
+
+        // ITIMER_REAL slot.
+        if (p->linux_alarm_deadline_ns != 0 && now >= p->linux_alarm_deadline_ns)
+        {
+            alarm_fired = true;
+            if (p->linux_alarm_interval_ns > 0)
+            {
+                u64 missed = (now - p->linux_alarm_deadline_ns) / p->linux_alarm_interval_ns + 1;
+                p->linux_alarm_deadline_ns =
+                    SaturatingAdd(p->linux_alarm_deadline_ns, SaturatingMul(missed, p->linux_alarm_interval_ns));
+            }
+            else
+            {
+                p->linux_alarm_deadline_ns = 0;
+            }
+        }
+
+        // POSIX per-process timer table.
+        for (u32 i = 0; i < ::duetos::core::Process::kLinuxTimerCap; ++i)
+        {
+            auto& t = p->linux_posix_timers[i];
+            if (!t.in_use || t.deadline_ns == 0 || now < t.deadline_ns)
+                continue;
+            // Fire — record signal to raise after lock release and tick the
+            // overrun counter for every missed interval.
+            const u32 signo = (t.signo == 0) ? static_cast<u32>(kSigAlrm) : t.signo;
+            if (signo >= 1 && signo < ::duetos::core::Process::kLinuxSignalCount &&
+                fired_count < ::duetos::core::Process::kLinuxTimerCap)
+                fired_signos[fired_count++] = signo;
+            if (t.interval_ns > 0)
+            {
+                const u64 missed = (now - t.deadline_ns) / t.interval_ns + 1;
+                const u32 missed_u32 = static_cast<u32>(missed > 0xFFFFFFFFu ? 0xFFFFFFFFu : missed);
+                t.overrun = missed_u32 > 0xFFFFFFFFu - t.overrun ? 0xFFFFFFFFu : t.overrun + missed_u32;
+                t.deadline_ns = SaturatingAdd(t.deadline_ns, SaturatingMul(missed, t.interval_ns));
+            }
+            else
+            {
+                t.deadline_ns = 0;
+            }
+        }
+    }
+
+    if (alarm_fired)
         (void)::duetos::core::ProcessLinuxSignalRaisePending(p, static_cast<u32>(kSigAlrm));
-        if (p->linux_alarm_interval_ns > 0)
-        {
-            u64 missed = (now - p->linux_alarm_deadline_ns) / p->linux_alarm_interval_ns + 1;
-            p->linux_alarm_deadline_ns =
-                SaturatingAdd(p->linux_alarm_deadline_ns, SaturatingMul(missed, p->linux_alarm_interval_ns));
-        }
-        else
-        {
-            p->linux_alarm_deadline_ns = 0;
-        }
-    }
-
-    // POSIX per-process timer table.
-    for (u32 i = 0; i < ::duetos::core::Process::kLinuxTimerCap; ++i)
-    {
-        auto& t = p->linux_posix_timers[i];
-        if (!t.in_use || t.deadline_ns == 0 || now < t.deadline_ns)
-            continue;
-        // Fire — OR signal into pending and tick the overrun
-        // counter for every interval the process slept past
-        // the deadline (Linux's "overrun" semantics).
-        const u32 signo = (t.signo == 0) ? static_cast<u32>(kSigAlrm) : t.signo;
-        if (signo >= 1 && signo < ::duetos::core::Process::kLinuxSignalCount)
-            (void)::duetos::core::ProcessLinuxSignalRaisePending(p, signo);
-        if (t.interval_ns > 0)
-        {
-            const u64 missed = (now - t.deadline_ns) / t.interval_ns + 1;
-            const u32 missed_u32 = static_cast<u32>(missed > 0xFFFFFFFFu ? 0xFFFFFFFFu : missed);
-            t.overrun = missed_u32 > 0xFFFFFFFFu - t.overrun ? 0xFFFFFFFFu : t.overrun + missed_u32;
-            t.deadline_ns = SaturatingAdd(t.deadline_ns, SaturatingMul(missed, t.interval_ns));
-        }
-        else
-        {
-            t.deadline_ns = 0;
-        }
-    }
+    for (u32 i = 0; i < fired_count; ++i)
+        (void)::duetos::core::ProcessLinuxSignalRaisePending(p, fired_signos[i]);
 }
 
 // alarm(seconds) — schedule SIGALRM after `seconds`. Returns
@@ -183,20 +207,23 @@ i64 DoAlarm(u64 seconds)
         return 0;
     const u64 now = ::duetos::time::MonotonicNs();
 
-    // Compute remaining seconds on the prior alarm.
+    // Compute remaining seconds on the prior alarm and update atomically.
     u64 prior_remaining_sec = 0;
-    if (p->linux_alarm_deadline_ns > now)
-        prior_remaining_sec = (p->linux_alarm_deadline_ns - now + kNsPerSec - 1) / kNsPerSec;
+    {
+        sync::SpinLockGuard guard(g_linux_timer_lock);
+        if (p->linux_alarm_deadline_ns > now)
+            prior_remaining_sec = (p->linux_alarm_deadline_ns - now + kNsPerSec - 1) / kNsPerSec;
 
-    if (seconds == 0)
-    {
-        p->linux_alarm_deadline_ns = 0;
-        p->linux_alarm_interval_ns = 0;
-    }
-    else
-    {
-        p->linux_alarm_deadline_ns = SaturatingAdd(now, SaturatingMul(seconds, kNsPerSec));
-        p->linux_alarm_interval_ns = 0; // alarm(2) is one-shot
+        if (seconds == 0)
+        {
+            p->linux_alarm_deadline_ns = 0;
+            p->linux_alarm_interval_ns = 0;
+        }
+        else
+        {
+            p->linux_alarm_deadline_ns = SaturatingAdd(now, SaturatingMul(seconds, kNsPerSec));
+            p->linux_alarm_interval_ns = 0; // alarm(2) is one-shot
+        }
     }
     return prior_remaining_sec > static_cast<u64>(kMaxI64) ? kMaxI64 : static_cast<i64>(prior_remaining_sec);
 }
@@ -213,11 +240,18 @@ i64 DoGetitimer(u64 which, u64 user_value)
     if (which == kItimerReal && p != nullptr)
     {
         const u64 now = ::duetos::time::MonotonicNs();
+        u64 deadline = 0;
+        u64 interval = 0;
+        {
+            sync::SpinLockGuard guard(g_linux_timer_lock);
+            deadline = p->linux_alarm_deadline_ns;
+            interval = p->linux_alarm_interval_ns;
+        }
         u64 remaining = 0;
-        if (p->linux_alarm_deadline_ns > now)
-            remaining = p->linux_alarm_deadline_ns - now;
+        if (deadline > now)
+            remaining = deadline - now;
         NsToTimevalParts(remaining, out.it_value_sec, out.it_value_usec);
-        NsToTimevalParts(p->linux_alarm_interval_ns, out.it_interval_sec, out.it_interval_usec);
+        NsToTimevalParts(interval, out.it_interval_sec, out.it_interval_usec);
     }
     if (user_value != 0)
     {
@@ -246,36 +280,50 @@ i64 DoSetitimer(u64 which, u64 user_new, u64 user_old)
             return kEFAULT;
     }
 
-    // Capture the prior state for old_value before mutating.
+    // Capture the prior state for old_value and apply atomically under lock.
     UserItimerval old_val = {};
     const u64 now = ::duetos::time::MonotonicNs();
+    u64 prev_deadline = 0;
+    u64 prev_interval = 0;
     if (which == kItimerReal)
     {
-        u64 remaining = 0;
-        if (p->linux_alarm_deadline_ns > now)
-            remaining = p->linux_alarm_deadline_ns - now;
-        NsToTimevalParts(remaining, old_val.it_value_sec, old_val.it_value_usec);
-        NsToTimevalParts(p->linux_alarm_interval_ns, old_val.it_interval_sec, old_val.it_interval_usec);
-
         const u64 new_value_ns = NsFromTimevalParts(new_val.it_value_sec, new_val.it_value_usec);
         const u64 new_interval_ns = NsFromTimevalParts(new_val.it_interval_sec, new_val.it_interval_usec);
-        if (new_value_ns == 0)
         {
-            p->linux_alarm_deadline_ns = 0;
-            p->linux_alarm_interval_ns = 0;
+            sync::SpinLockGuard guard(g_linux_timer_lock);
+            prev_deadline = p->linux_alarm_deadline_ns;
+            prev_interval = p->linux_alarm_interval_ns;
+            if (new_value_ns == 0)
+            {
+                p->linux_alarm_deadline_ns = 0;
+                p->linux_alarm_interval_ns = 0;
+            }
+            else
+            {
+                p->linux_alarm_deadline_ns = SaturatingAdd(now, new_value_ns);
+                p->linux_alarm_interval_ns = new_interval_ns;
+            }
         }
-        else
-        {
-            p->linux_alarm_deadline_ns = SaturatingAdd(now, new_value_ns);
-            p->linux_alarm_interval_ns = new_interval_ns;
-        }
+        u64 remaining = 0;
+        if (prev_deadline > now)
+            remaining = prev_deadline - now;
+        NsToTimevalParts(remaining, old_val.it_value_sec, old_val.it_value_usec);
+        NsToTimevalParts(prev_interval, old_val.it_interval_sec, old_val.it_interval_usec);
     }
     // ITIMER_VIRTUAL / ITIMER_PROF: accept silently, no state.
 
     if (user_old != 0)
     {
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &old_val, sizeof(old_val)))
+        {
+            if (which == kItimerReal)
+            {
+                sync::SpinLockGuard guard(g_linux_timer_lock);
+                p->linux_alarm_deadline_ns = prev_deadline;
+                p->linux_alarm_interval_ns = prev_interval;
+            }
             return kEFAULT;
+        }
     }
     return 0;
 }
@@ -337,9 +385,6 @@ i64 DoTimerCreate(u64 clockid, u64 sevp, u64 user_timerid)
     auto* p = ::duetos::core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 slot = AllocTimerSlot(p);
-    if (slot < 0)
-        return kEAGAIN;
 
     u32 signo = static_cast<u32>(kSigAlrm);
     if (sevp != 0)
@@ -347,23 +392,35 @@ i64 DoTimerCreate(u64 clockid, u64 sevp, u64 user_timerid)
         UserSigevent sev = {};
         if (!mm::CopyFromUser(&sev, reinterpret_cast<const void*>(sevp), sizeof(sev)))
             return kEFAULT;
-        if (sev.sigev_signo > 0 && sev.sigev_signo < 64)
+        if (sev.sigev_signo > 0 && sev.sigev_signo < ::duetos::core::Process::kLinuxSignalCount)
             signo = sev.sigev_signo;
     }
 
-    auto& t = p->linux_posix_timers[slot];
-    t.deadline_ns = 0;
-    t.interval_ns = 0;
-    t.signo = signo;
-    t.overrun = 0;
-    t.in_use = 1;
+    i32 slot = -1;
+    {
+        sync::SpinLockGuard guard(g_linux_timer_lock);
+        slot = AllocTimerSlot(p);
+        if (slot < 0)
+            return kEAGAIN;
+        auto& t = p->linux_posix_timers[slot];
+        t.deadline_ns = 0;
+        t.interval_ns = 0;
+        t.signo = signo;
+        t.overrun = 0;
+        t.in_use = 1;
+    }
 
     if (user_timerid != 0)
     {
         const u64 id = static_cast<u64>(slot);
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_timerid), &id, sizeof(id)))
         {
+            sync::SpinLockGuard guard(g_linux_timer_lock);
+            auto& t = p->linux_posix_timers[slot];
             t.in_use = 0;
+            t.deadline_ns = 0;
+            t.interval_ns = 0;
+            t.overrun = 0;
             return kEFAULT;
         }
     }
@@ -377,7 +434,7 @@ i64 DoTimerCreate(u64 clockid, u64 sevp, u64 user_timerid)
 i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
 {
     auto* p = ::duetos::core::CurrentProcess();
-    if (p == nullptr || !ValidTimerId(p, timerid))
+    if (p == nullptr || timerid >= ::duetos::core::Process::kLinuxTimerCap)
         return kEINVAL;
 
     UserItimerspec new_val = {};
@@ -392,36 +449,56 @@ i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
         !NsFromTimespecParts(new_val.it_interval.sec, new_val.it_interval.nsec, new_interval_ns))
         return kEINVAL;
 
-    auto& t = p->linux_posix_timers[timerid];
     const u64 now = ::duetos::time::MonotonicNs();
+    UserItimerspec old_val = {};
+    u64 prev_deadline = 0;
+    u64 prev_interval = 0;
+    u32 prev_overrun = 0;
+    {
+        sync::SpinLockGuard guard(g_linux_timer_lock);
+        if (!ValidTimerId(p, timerid))
+            return kEINVAL;
+        auto& t = p->linux_posix_timers[timerid];
+        prev_deadline = t.deadline_ns;
+        prev_interval = t.interval_ns;
+        prev_overrun = t.overrun;
+        u64 remaining = 0;
+        if (prev_deadline > now)
+            remaining = prev_deadline - now;
+        NsToTimespecParts(remaining, old_val.it_value.sec, old_val.it_value.nsec);
+        NsToTimespecParts(prev_interval, old_val.it_interval.sec, old_val.it_interval.nsec);
 
-    // Capture old state first.
+        if (new_value_ns == 0)
+        {
+            t.deadline_ns = 0;
+            t.interval_ns = 0;
+        }
+        else
+        {
+            constexpr u64 kTimerAbstime = 1;
+            if ((flags & kTimerAbstime) != 0)
+                t.deadline_ns = new_value_ns; // absolute monotonic time
+            else
+                t.deadline_ns = SaturatingAdd(now, new_value_ns);
+            t.interval_ns = new_interval_ns;
+            t.overrun = 0;
+        }
+    }
+
     if (user_old != 0)
     {
-        UserItimerspec old_val = {};
-        u64 remaining = 0;
-        if (t.deadline_ns > now)
-            remaining = t.deadline_ns - now;
-        NsToTimespecParts(remaining, old_val.it_value.sec, old_val.it_value.nsec);
-        NsToTimespecParts(t.interval_ns, old_val.it_interval.sec, old_val.it_interval.nsec);
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_old), &old_val, sizeof(old_val)))
+        {
+            sync::SpinLockGuard guard(g_linux_timer_lock);
+            if (ValidTimerId(p, timerid))
+            {
+                auto& t = p->linux_posix_timers[timerid];
+                t.deadline_ns = prev_deadline;
+                t.interval_ns = prev_interval;
+                t.overrun = prev_overrun;
+            }
             return kEFAULT;
-    }
-
-    if (new_value_ns == 0)
-    {
-        t.deadline_ns = 0;
-        t.interval_ns = 0;
-    }
-    else
-    {
-        constexpr u64 kTimerAbstime = 1;
-        if ((flags & kTimerAbstime) != 0)
-            t.deadline_ns = new_value_ns; // absolute monotonic time
-        else
-            t.deadline_ns = SaturatingAdd(now, new_value_ns);
-        t.interval_ns = new_interval_ns;
-        t.overrun = 0;
+        }
     }
     return 0;
 }
@@ -430,19 +507,27 @@ i64 DoTimerSettime(u64 timerid, u64 flags, u64 user_new, u64 user_old)
 i64 DoTimerGettime(u64 timerid, u64 user_curr)
 {
     auto* p = ::duetos::core::CurrentProcess();
-    if (p == nullptr || !ValidTimerId(p, timerid))
+    if (p == nullptr || timerid >= ::duetos::core::Process::kLinuxTimerCap)
         return kEINVAL;
     if (user_curr == 0)
         return kEFAULT;
 
-    auto& t = p->linux_posix_timers[timerid];
     const u64 now = ::duetos::time::MonotonicNs();
+    u64 deadline = 0;
+    u64 interval = 0;
+    {
+        sync::SpinLockGuard guard(g_linux_timer_lock);
+        if (!ValidTimerId(p, timerid))
+            return kEINVAL;
+        deadline = p->linux_posix_timers[timerid].deadline_ns;
+        interval = p->linux_posix_timers[timerid].interval_ns;
+    }
     u64 remaining = 0;
-    if (t.deadline_ns > now)
-        remaining = t.deadline_ns - now;
+    if (deadline > now)
+        remaining = deadline - now;
     UserItimerspec out = {};
     NsToTimespecParts(remaining, out.it_value.sec, out.it_value.nsec);
-    NsToTimespecParts(t.interval_ns, out.it_interval.sec, out.it_interval.nsec);
+    NsToTimespecParts(interval, out.it_interval.sec, out.it_interval.nsec);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_curr), &out, sizeof(out)))
         return kEFAULT;
     return 0;
@@ -454,7 +539,10 @@ i64 DoTimerGettime(u64 timerid, u64 user_curr)
 i64 DoTimerGetoverrun(u64 timerid)
 {
     auto* p = ::duetos::core::CurrentProcess();
-    if (p == nullptr || !ValidTimerId(p, timerid))
+    if (p == nullptr || timerid >= ::duetos::core::Process::kLinuxTimerCap)
+        return kEINVAL;
+    sync::SpinLockGuard guard(g_linux_timer_lock);
+    if (!ValidTimerId(p, timerid))
         return kEINVAL;
     const u32 n = p->linux_posix_timers[timerid].overrun;
     p->linux_posix_timers[timerid].overrun = 0;
@@ -465,7 +553,10 @@ i64 DoTimerGetoverrun(u64 timerid)
 i64 DoTimerDelete(u64 timerid)
 {
     auto* p = ::duetos::core::CurrentProcess();
-    if (p == nullptr || !ValidTimerId(p, timerid))
+    if (p == nullptr || timerid >= ::duetos::core::Process::kLinuxTimerCap)
+        return kEINVAL;
+    sync::SpinLockGuard guard(g_linux_timer_lock);
+    if (!ValidTimerId(p, timerid))
         return kEINVAL;
     p->linux_posix_timers[timerid].in_use = 0;
     p->linux_posix_timers[timerid].deadline_ns = 0;

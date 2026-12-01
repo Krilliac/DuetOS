@@ -98,7 +98,7 @@ i64 LinuxSignalDeliver(core::Process* target, u32 signum)
     constexpr u32 kSIGSTOP = 19;
     constexpr u64 kSigDfl = 0;
     constexpr u64 kSigIgn = 1;
-    const u64 handler = target->linux_sigactions[signum].handler_va;
+    const u64 handler = LinuxSignalGetHandlerVa(target, signum);
     // SIGKILL / SIGSTOP cannot be ignored or caught — they always
     // get the default kernel action. Mirror Linux's sigprocmask /
     // sigaction restriction here so a malicious caller can't shield
@@ -182,26 +182,40 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize)
     if (p == nullptr)
         return kEINVAL;
 
-    core::Process::LinuxSigAction& slot = p->linux_sigactions[signum];
-
-    // Emit the previous value first — the syscall contract is
-    // "atomic" so the oldact captures state from BEFORE the new
-    // one is applied.
-    if (old_act != 0)
-    {
-        u64 out[4] = {slot.handler_va, slot.flags, slot.restorer_va, slot.mask};
-        if (!mm::CopyToUser(reinterpret_cast<void*>(old_act), out, sizeof(out)))
-            return kEFAULT;
-    }
+    // Validate and stage the incoming sigaction BEFORE touching any kernel
+    // state so non-canonical handler/restorer pointers fail cleanly with
+    // -EINVAL (preventing ring-0 iretq #GP(0) after swapgs).
+    core::Process::LinuxSigAction next{};
     if (new_act != 0)
     {
         u64 in[4] = {0, 0, 0, 0};
         if (!mm::CopyFromUser(in, reinterpret_cast<const void*>(new_act), sizeof(in)))
             return kEFAULT;
-        slot.handler_va = in[0];
-        slot.flags = in[1];
-        slot.restorer_va = in[2];
-        slot.mask = in[3];
+        if (!LinuxValidateSigactionHandler(in[0]) || !LinuxValidateSigactionRestorer(in[1], in[2]))
+            return kEINVAL;
+        constexpr u64 kUnblockable = core::ProcessLinuxSignalBit(kSIGKILL) | core::ProcessLinuxSignalBit(kSIGSTOP);
+        next.handler_va = in[0];
+        next.flags = in[1];
+        next.restorer_va = in[2];
+        next.mask = in[3] & ~kUnblockable;
+    }
+
+    // Exchange under g_signal_deliver_lock so concurrent CLONE_THREAD callers
+    // and LinuxSignalCheckAndDeliver observe a consistent 4-field sigaction
+    // record. All user copies stay strictly outside the spinlock.
+    core::Process::LinuxSigAction prev{};
+    LinuxSignalExchangeAction(p, static_cast<u32>(signum), new_act != 0 ? &next : nullptr,
+                              old_act != 0 ? &prev : nullptr);
+
+    if (old_act != 0)
+    {
+        u64 out[4] = {prev.handler_va, prev.flags, prev.restorer_va, prev.mask};
+        if (!mm::CopyToUser(reinterpret_cast<void*>(old_act), out, sizeof(out)))
+        {
+            if (new_act != 0)
+                LinuxSignalExchangeAction(p, static_cast<u32>(signum), &prev, nullptr);
+            return kEFAULT;
+        }
     }
     return 0;
 }
@@ -210,49 +224,31 @@ i64 DoRtSigaction(u64 signum, u64 new_act, u64 old_act, u64 sigsetsize)
 //   how == 0 SIG_BLOCK   — mask |= set
 //   how == 1 SIG_UNBLOCK — mask &= ~set
 //   how == 2 SIG_SETMASK — mask  = set
-// No delivery yet; we just persist the mask so a subsequent
-// rt_sigprocmask with set=NULL returns the value we stored.
 i64 DoRtSigprocmask(u64 how, u64 user_set, u64 user_oldset, u64 sigsetsize)
 {
     (void)sigsetsize;
-    constexpr u64 kSigBlock = 0;
-    constexpr u64 kSigUnblock = 1;
     constexpr u64 kSigSetMask = 2;
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEINVAL;
-    const u64 prev = p->linux_signal_mask;
+    u64 set = 0;
+    if (user_set != 0)
+    {
+        if (how > kSigSetMask)
+            return kEINVAL;
+        if (!mm::CopyFromUser(&set, reinterpret_cast<const void*>(user_set), sizeof(set)))
+            return kEFAULT;
+    }
+    u64 prev = 0;
+    if (!LinuxSignalUpdateMask(p, how, user_set != 0, set, &prev))
+        return kEINVAL;
     if (user_oldset != 0)
     {
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_oldset), &prev, sizeof(prev)))
-            return kEFAULT;
-    }
-    if (user_set != 0)
-    {
-        u64 set = 0;
-        if (!mm::CopyFromUser(&set, reinterpret_cast<const void*>(user_set), sizeof(set)))
-            return kEFAULT;
-        // POSIX: SIGKILL and SIGSTOP can never be blocked. Linux
-        // silently strips them from any incoming mask; mirror that
-        // so the stored mask never observably blocks them, even
-        // briefly.
-        constexpr u32 kSIGKILL = 9;
-        constexpr u32 kSIGSTOP = 19;
-        constexpr u64 kUnblockable = core::ProcessLinuxSignalBit(kSIGKILL) | core::ProcessLinuxSignalBit(kSIGSTOP);
-        set &= ~kUnblockable;
-        switch (how)
         {
-        case kSigBlock:
-            p->linux_signal_mask = prev | set;
-            break;
-        case kSigUnblock:
-            p->linux_signal_mask = prev & ~set;
-            break;
-        case kSigSetMask:
-            p->linux_signal_mask = set;
-            break;
-        default:
-            return kEINVAL;
+            if (user_set != 0)
+                (void)LinuxSignalUpdateMask(p, kSigSetMask, true, prev, nullptr);
+            return kEFAULT;
         }
     }
     return 0;
