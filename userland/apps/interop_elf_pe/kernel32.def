@@ -1,0 +1,14 @@
+; userland/apps/interop_elf_pe/kernel32.def
+;
+; Minimal import library definition for the PE <-> ELF kernel-pipe interop
+; Windows PE64 fixtures (pe_consumer.c & pe_producer.c). Every export listed
+; here resolves via kernel32.dll's real EAT inside DuetOS.
+
+LIBRARY kernel32.dll
+
+EXPORTS
+    CloseHandle
+    ExitProcess
+    GetStdHandle
+    ReadFile
+    WriteFile

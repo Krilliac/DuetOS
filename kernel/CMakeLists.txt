@@ -482,6 +482,42 @@ duetos_embed_blob(generated_synfull_elf.h
     SRC     "${CMAKE_SOURCE_DIR}/userland/apps/synfull/synfull.c"
     COMMENT "Compiling + embedding /bin/synfull.elf (Linux-ABI exhaustive exerciser)")
 
+# PE <-> ELF kernel-pipe interop fixtures (Tier 7 differentiator):
+#   - elf_producer + pe_consumer: Linux ELF64 stdout -> KPipe -> Windows PE64 stdin
+#   - pe_producer + elf_consumer: Windows PE64 stdout -> KPipe -> Linux ELF64 stdin
+# Built strictly with the kernel's host LLVM tools (clang + ld.lld / lld-link +
+# llvm-dlltool) so Debug, Release, and CI runners embed them uniformly with no
+# mingw dependency.
+function(duetos_interop_fixture kind name symbol)
+    set(_header "${CMAKE_CURRENT_BINARY_DIR}/generated_interop_${name}.h")
+    set(_script "${CMAKE_SOURCE_DIR}/userland/apps/interop_elf_pe/build.sh")
+    set(_dir    "${CMAKE_SOURCE_DIR}/userland/apps/interop_elf_pe")
+    set(_deps
+        "${_dir}/${name}.c"
+        "${_dir}/interop_protocol.h"
+        "${_script}"
+        "${DUETOS_EMBED_BLOB_SCRIPT}")
+    if(kind STREQUAL "pe")
+        list(APPEND _deps "${_dir}/kernel32.def")
+    endif()
+    add_custom_command(
+        OUTPUT  "${_header}"
+        COMMAND "${CMAKE_COMMAND}" -E env
+                "CLANG=${CMAKE_C_COMPILER}"
+                bash "${_script}" "${CMAKE_SOURCE_DIR}" "${_header}" "${kind}" "${name}" "${symbol}"
+        DEPENDS ${_deps}
+        COMMENT "Compiling + embedding PE<->ELF interop fixture ${name} (${kind})"
+        VERBATIM)
+    set(DUETOS_KERNEL_SHARED_SOURCES
+        ${DUETOS_KERNEL_SHARED_SOURCES} "${_header}"
+        PARENT_SCOPE)
+endfunction()
+
+duetos_interop_fixture(elf elf_producer kBinInteropElfProducerBytes)
+duetos_interop_fixture(pe  pe_consumer  kBinInteropPeConsumerBytes)
+duetos_interop_fixture(pe  pe_producer  kBinInteropPeProducerBytes)
+duetos_interop_fixture(elf elf_consumer kBinInteropElfConsumerBytes)
+
 duetos_embed_blob(generated_windowed_hello.h
     SCRIPT   "${CMAKE_SOURCE_DIR}/tools/build/build-windowed-hello.sh"
     SRC      "${CMAKE_SOURCE_DIR}/userland/apps/windowed_hello/hello.c"
