@@ -3344,9 +3344,10 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions
-    // + on_click dispatch. The `[pass-d-selftest] PASS (widgets=ok, apps=N/M)`
-    // umbrella is emitted after all 28 app self-tests finish below
-    // (post-FirewallSelfTest) using the real `*SelfTestPassed()` getters.
+    // + on_click dispatch. The `[pass-d-selftest] PASS (widgets=ok, apps=28/28)`
+    // umbrella is evaluated by `BootEmitPassDSelftestSummary()` after BOTH
+    // `BootBringupDesktop()` (widgets + 27 apps) and `BootBringupDevices()`
+    // (`ScreenshotSelfTest`) complete.
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::app_widgets::AppWidgetsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsDateTimeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsDisplaySelfTest());
@@ -3996,84 +3997,9 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         DUETOS_BOOT_SELFTEST(duetos::apps::firewall::FirewallSelfTest());
     }
 
-    if constexpr (::duetos::core::kBootSelfTests)
-    {
-        using AppPassedFn = bool (*)();
-        static constexpr AppPassedFn kPassDApps[] = {
-            &duetos::apps::calculator::CalculatorSelfTestPassed,
-            &duetos::apps::notes::NotesSelfTestPassed,
-            &duetos::apps::files::FilesSelfTestPassed,
-            &duetos::apps::taskman::TaskmanSelfTestPassed,
-            &duetos::apps::settings::SettingsSelfTestPassed,
-            &duetos::apps::browser::BrowserSelfTestPassed,
-            &duetos::apps::calendar::CalendarSelfTestPassed,
-            &duetos::apps::imageview::ImageViewSelfTestPassed,
-            &duetos::apps::clock::ClockSelfTestPassed,
-            &duetos::apps::hexview::HexViewSelfTestPassed,
-            &duetos::apps::charmap::CharMapSelfTestPassed,
-            &duetos::apps::devicemgr::DeviceMgrSelfTestPassed,
-            &duetos::apps::firewall::FirewallSelfTestPassed,
-            &duetos::apps::help::HelpSelfTestPassed,
-            &duetos::apps::netstatus::NetStatusSelfTestPassed,
-            &duetos::apps::sysmon::SysmonSelfTestPassed,
-            &duetos::apps::about::AboutSelfTestPassed,
-            &duetos::drivers::video::NotifySelfTestPassed,
-            &duetos::apps::notify_center::NotifyCenterSelfTestPassed,
-            &duetos::apps::screenshot::ScreenshotSelfTestPassed,
-            &duetos::apps::settings::SettingsDateTimeSelfTestPassed,
-            &duetos::apps::settings::SettingsDisplaySelfTestPassed,
-            &duetos::apps::settings::SettingsKeyboardSelfTestPassed,
-            &duetos::apps::settings::SettingsMouseSelfTestPassed,
-            &duetos::apps::settings::SettingsSoundSelfTestPassed,
-            &duetos::apps::terminal::TerminalSelfTestPassed,
-            &duetos::apps::gfxdemo::GfxDemoSelfTestPassed,
-            &duetos::apps::dbg::render::DbgRenderSelfTestPassed,
-        };
-        constexpr duetos::u32 kPassDAppTotal = static_cast<duetos::u32>(sizeof(kPassDApps) / sizeof(kPassDApps[0]));
-        static_assert(kPassDAppTotal == 28, "Pass D migration target count must stay 28");
-
-        const bool widgets_ok = duetos::drivers::video::app_widgets::AppWidgetsSelfTestPassed();
-        duetos::u32 apps_ok = 0;
-        for (duetos::u32 i = 0; i < kPassDAppTotal; ++i)
-        {
-            if (kPassDApps[i]())
-            {
-                ++apps_ok;
-            }
-        }
-        if (widgets_ok && apps_ok == kPassDAppTotal)
-        {
-            duetos::arch::SerialWrite("[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n");
-        }
-        else
-        {
-            auto write_u32 = [](duetos::u32 v)
-            {
-                char buf[12];
-                duetos::u32 pos = sizeof(buf);
-                buf[--pos] = '\0';
-                if (v == 0)
-                {
-                    buf[--pos] = '0';
-                }
-                while (v != 0 && pos > 0)
-                {
-                    buf[--pos] = static_cast<char>('0' + (v % 10));
-                    v /= 10;
-                }
-                duetos::arch::SerialWrite(&buf[pos]);
-            };
-            duetos::arch::SerialWrite("[pass-d-selftest] FAIL (widgets=");
-            duetos::arch::SerialWrite(widgets_ok ? "ok" : "fail");
-            duetos::arch::SerialWrite(", apps=");
-            write_u32(apps_ok);
-            duetos::arch::SerialWrite("/");
-            write_u32(kPassDAppTotal);
-            duetos::arch::SerialWrite(")\n");
-            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail,
-                        (widgets_ok ? 0ULL : (1ULL << 32)) | static_cast<duetos::u64>(kPassDAppTotal - apps_ok));
-        }
-    }
+    // NOTE: `[pass-d-selftest]` is emitted by `BootEmitPassDSelftestSummary()`
+    // after `BootBringupDevices()` finishes, because `ScreenshotSelfTest()`
+    // runs post-FAT32 inside `BootBringupDevices()`.
 
     // DESKTOP ICONS — the four launchers docs/aurora-theme/README.md §1
     // puts on the bare desktop, in the reference's reading order (Task
@@ -4455,6 +4381,88 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     else
     {
         SerialWrite("[boot] autologin=1 — skipping login gate\n");
+    }
+}
+
+void BootEmitPassDSelftestSummary()
+{
+    if constexpr (::duetos::core::kBootSelfTests)
+    {
+        using AppPassedFn = bool (*)();
+        static constexpr AppPassedFn kPassDApps[] = {
+            &duetos::apps::calculator::CalculatorSelfTestPassed,
+            &duetos::apps::notes::NotesSelfTestPassed,
+            &duetos::apps::files::FilesSelfTestPassed,
+            &duetos::apps::taskman::TaskmanSelfTestPassed,
+            &duetos::apps::settings::SettingsSelfTestPassed,
+            &duetos::apps::browser::BrowserSelfTestPassed,
+            &duetos::apps::calendar::CalendarSelfTestPassed,
+            &duetos::apps::imageview::ImageViewSelfTestPassed,
+            &duetos::apps::clock::ClockSelfTestPassed,
+            &duetos::apps::hexview::HexViewSelfTestPassed,
+            &duetos::apps::charmap::CharMapSelfTestPassed,
+            &duetos::apps::devicemgr::DeviceMgrSelfTestPassed,
+            &duetos::apps::firewall::FirewallSelfTestPassed,
+            &duetos::apps::help::HelpSelfTestPassed,
+            &duetos::apps::netstatus::NetStatusSelfTestPassed,
+            &duetos::apps::sysmon::SysmonSelfTestPassed,
+            &duetos::apps::about::AboutSelfTestPassed,
+            &duetos::drivers::video::NotifySelfTestPassed,
+            &duetos::apps::notify_center::NotifyCenterSelfTestPassed,
+            &duetos::apps::screenshot::ScreenshotSelfTestPassed,
+            &duetos::apps::settings::SettingsDateTimeSelfTestPassed,
+            &duetos::apps::settings::SettingsDisplaySelfTestPassed,
+            &duetos::apps::settings::SettingsKeyboardSelfTestPassed,
+            &duetos::apps::settings::SettingsMouseSelfTestPassed,
+            &duetos::apps::settings::SettingsSoundSelfTestPassed,
+            &duetos::apps::terminal::TerminalSelfTestPassed,
+            &duetos::apps::gfxdemo::GfxDemoSelfTestPassed,
+            &duetos::apps::dbg::render::DbgRenderSelfTestPassed,
+        };
+        constexpr duetos::u32 kPassDAppTotal = static_cast<duetos::u32>(sizeof(kPassDApps) / sizeof(kPassDApps[0]));
+        static_assert(kPassDAppTotal == 28, "Pass D migration target count must stay 28");
+
+        const bool widgets_ok = duetos::drivers::video::app_widgets::AppWidgetsSelfTestPassed();
+        duetos::u32 apps_ok = 0;
+        for (duetos::u32 i = 0; i < kPassDAppTotal; ++i)
+        {
+            if (kPassDApps[i]())
+            {
+                ++apps_ok;
+            }
+        }
+        if (widgets_ok && apps_ok == kPassDAppTotal)
+        {
+            duetos::arch::SerialWrite("[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n");
+        }
+        else
+        {
+            auto write_u32 = [](duetos::u32 v)
+            {
+                char buf[12];
+                duetos::u32 pos = sizeof(buf);
+                buf[--pos] = '\0';
+                if (v == 0)
+                {
+                    buf[--pos] = '0';
+                }
+                while (v != 0 && pos > 0)
+                {
+                    buf[--pos] = static_cast<char>('0' + (v % 10));
+                    v /= 10;
+                }
+                duetos::arch::SerialWrite(&buf[pos]);
+            };
+            duetos::arch::SerialWrite("[pass-d-selftest] FAIL (widgets=");
+            duetos::arch::SerialWrite(widgets_ok ? "ok" : "fail");
+            duetos::arch::SerialWrite(", apps=");
+            write_u32(apps_ok);
+            duetos::arch::SerialWrite("/");
+            write_u32(kPassDAppTotal);
+            duetos::arch::SerialWrite(")\n");
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail,
+                        (widgets_ok ? 0ULL : (1ULL << 32)) | static_cast<duetos::u64>(kPassDAppTotal - apps_ok));
+        }
     }
 }
 } // namespace duetos::core
