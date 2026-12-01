@@ -224,6 +224,20 @@ bool NotesFindStats(duetos::u32* total_out, duetos::u32* current_out);
 /// must NOT mutate the returned pointer.
 const char* NotesFindQuery();
 
+/// Open & focus the inline Ctrl+F Find bar without blocking input
+/// on a modal dialog. Re-focuses if already open.
+void NotesOpenFindBar();
+
+/// Toggle the inline Find bar open/closed (or focus it if unfocused).
+void NotesToggleFindBar();
+
+/// Close the inline Find bar (e.g. on Esc) and return keyboard focus
+/// to the document editor. Returns true iff the bar was open.
+bool NotesCloseFindBar();
+
+/// True iff the inline Find bar is currently open.
+bool NotesFindBarIsOpen();
+
 /// Replace every case-insensitive occurrence of `query` in the
 /// live buffer with `replacement`. Updates the cursor to the
 /// position of the first replacement (or end-of-buffer if no

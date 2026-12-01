@@ -65,4 +65,12 @@ constexpr u32 ScaleAlpha(u32 argb, u8 scale)
     return (na << 24) | (argb & 0x00FFFFFFU);
 }
 
+// Convenience wrapper: unpack straight-alpha 0xAARRGGBB and blend over
+// `dst_rgb` (0x00RRGGBB) through `BlendOver`. Keeps frosted-glass tinting
+// and hover-wash paths on the single source of truth.
+constexpr u32 BlendOverArgb(u32 dst_rgb, u32 src_argb)
+{
+    return BlendOver(dst_rgb, src_argb & 0x00FFFFFFU, static_cast<u8>((src_argb >> 24) & 0xFFU));
+}
+
 } // namespace duetos::drivers::video

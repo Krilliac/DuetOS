@@ -13,6 +13,7 @@
 #include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/menu.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/render_stats.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/taskbar_start.h"
@@ -168,10 +169,10 @@ constexpr u32 kPillH = 3;
 constexpr u32 kPillRunW = 8;
 constexpr u32 kPillFocusW = 16;
 
-// Search pill (design §10: 250 x 40 at 1920, so 132 x 22 on the
-// IMPLEMENTATION.md §7 1024 column). It sits between START and the app
-// buttons and is the island's widest single cell.
-constexpr u32 kSearchW = 132;
+// Search pill (design §10). Widened from 132 to 168 px so the
+// "Search apps, windows..." prompt reads cleanly alongside the START
+// mark on the 1024-px Aurora island without squeezing app buttons.
+constexpr u32 kSearchW = 168;
 constexpr u32 kSearchH = 22;
 constexpr u32 kSearchRadius = 10;
 constexpr u32 kSearchGap = 12;
@@ -244,6 +245,45 @@ u32 RightReserve()
 //
 // Both the island's content-width measurement and the paint pass call
 // this, so the two cannot disagree about how many cells to reserve.
+// Snapshot of windows that were visible just before Show Desktop was
+// activated, so minimized-to-desktop windows retain a taskbar tab
+// with a distinct Minimized dot indicator and click-to-restore target.
+constinit u64 g_pre_show_desktop_mask = 0;
+constinit char g_tooltip_buf[96] = {};
+
+void UpdateShowDesktopSnapshot()
+{
+    if (WindowShowDesktopActive())
+    {
+        return;
+    }
+    u64 mask = 0;
+    const u32 count = WindowRegistryCount();
+    const u32 limit = (count < 64U) ? count : 64U;
+    for (u32 i = 0; i < limit; ++i)
+    {
+        if (WindowIsAlive(i) && WindowIsVisible(i))
+        {
+            mask |= (1ULL << i);
+        }
+    }
+    g_pre_show_desktop_mask = mask;
+}
+
+bool IsWindowMinimizedHint(WindowHandle h)
+{
+    if (!WindowIsAlive(h) || WindowIsVisible(h))
+    {
+        return false;
+    }
+    return WindowShowDesktopActive() && h < 64U && ((g_pre_show_desktop_mask & (1ULL << h)) != 0ULL);
+}
+
+bool RectContains(u32 x, u32 y, u32 rx, u32 ry, u32 rw, u32 rh)
+{
+    return rw > 0 && rh > 0 && x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
 u32 BuildButtonRoster(WindowHandle* out, u32 cap)
 {
     const bool island = ThemeCurrent().taskbar_island && ThemeTactilityEffective();
@@ -263,7 +303,7 @@ u32 BuildButtonRoster(WindowHandle* out, u32 cap)
     for (u32 i = 0; i < count && n < cap; ++i)
     {
         const WindowHandle h = i;
-        if (!WindowIsAlive(h) || !WindowIsVisible(h))
+        if (!WindowIsAlive(h) || (!WindowIsVisible(h) && !IsWindowMinimizedHint(h)))
         {
             continue;
         }
@@ -670,6 +710,7 @@ void TaskbarRedraw()
     {
         return;
     }
+    UpdateShowDesktopSnapshot();
     // Always reanchor before painting — handles the case where the
     // framebuffer was rebound (virtio-gpu coming online after a
     // stale FramebufferInit) AFTER TaskbarInit set g_y from the
@@ -874,14 +915,8 @@ void TaskbarRedraw()
 
     // Search pill (design §10), between START and the app buttons. Only
     // the island layout has room for it; the classic strip's 170-px text
-    // tabs already fill the middle.
-    //
-    // GAP: the pill is a launcher affordance, not a query box — clicking
-    // it opens the Start menu (routed via TaskbarSearchBounds in
-    // boot_tasks). There is no free-text index to search yet, so it
-    // deliberately accepts no typed input and shows no results. Revisit
-    // when the Start menu grows its own §11 search field, which is where
-    // a real query would be typed.
+    // tabs already fill the middle. Shows active accent chrome when the
+    // Quick-Search command palette is open and a hover lift on cursor-over.
     g_search_x = 0;
     g_search_y = 0;
     g_search_w = 0;
@@ -891,22 +926,69 @@ void TaskbarRedraw()
         const u32 sx = start_x + start_w + kIslandStartGap;
         const u32 sh = (g_h > kSearchH) ? kSearchH : g_h;
         const u32 sy = g_y + (g_h - sh) / 2;
-        // Sheer well rather than an opaque chip — the pill has to read as
-        // an inset in the island's glass, the way the design's
-        // rgba(0,0,0,.22) fill does over a blurred surface.
-        FramebufferBlendRoundRect(sx, sy, kSearchW, sh, kSearchRadius, (72U << 24) | 0x00000000U);
-        FramebufferDrawRoundRect(sx, sy, kSearchW, sh, kSearchRadius, g_border);
+        const bool launcher_open = QuickLauncherIsOpen();
+        u32 scx = 0;
+        u32 scy = 0;
+        CursorPosition(&scx, &scy);
+        const bool search_hovered = RectContains(scx, scy, sx, sy, kSearchW, sh);
 
-        // Magnifier: a two-pass circle for a 2-px stroke plus a handle,
-        // matching the desktop Inspect glyph's construction.
+        const u32 well_argb = launcher_open
+                                  ? ((0x3CU << 24) | (g_accent & 0x00FFFFFFU))
+                                  : (search_hovered ? ((96U << 24) | 0x00121820U) : ((72U << 24) | 0x00000000U));
+        const u32 well_border = launcher_open ? g_accent : (search_hovered ? LightenRgb(g_border, 38) : g_border);
+        const u32 prompt_bg = BlendOver(g_bg, well_argb & 0x00FFFFFFU, static_cast<u8>((well_argb >> 24) & 0xFFU));
+
+        FramebufferBlendRoundRect(sx, sy, kSearchW, sh, kSearchRadius, well_argb);
+        FramebufferDrawRoundRect(sx, sy, kSearchW, sh, kSearchRadius, well_border);
+        if (launcher_open && kSearchW > kSearchRadius * 2)
+        {
+            FramebufferFillRect(sx + kSearchRadius, sy + sh - 2, kSearchW - kSearchRadius * 2, 2, g_accent);
+        }
+
+        // Magnifier: circle stroke + handle.
         const i32 lens_cx = static_cast<i32>(sx + 12);
         const i32 lens_cy = static_cast<i32>(sy + sh / 2);
-        FramebufferDrawCircle(lens_cx, lens_cy, 4U, g_fg);
-        FramebufferDrawLine(lens_cx + 3, lens_cy + 3, lens_cx + 6, lens_cy + 6, g_fg);
+        const u32 lens_rgb = launcher_open ? g_accent : g_fg;
+        FramebufferDrawCircle(lens_cx, lens_cy, 4U, lens_rgb);
+        FramebufferDrawLine(lens_cx + 3, lens_cy + 3, lens_cx + 6, lens_cy + 6, lens_rgb);
 
-        // Placeholder ink is deliberately dimmer than g_fg: this is a
-        // prompt, not a value the user entered.
-        ChromeTextDraw(ChromeTextRole::Caption, sx + 24, text_y, "Search", g_tab_inactive, g_bg);
+        char typed_clipped[kQuickLauncherQueryCap + 2] = {};
+        const char* prompt = "Search apps, windows...";
+        const char* typed = QuickLauncherQuery();
+        constexpr u32 kMaxPromptTextW = kSearchW - 30U;
+        if (launcher_open && typed != nullptr && typed[0] != '\0')
+        {
+            u32 tlen = 0;
+            while (typed[tlen] != '\0' && tlen + 1U < kQuickLauncherQueryCap)
+            {
+                typed_clipped[tlen] = typed[tlen];
+                ++tlen;
+            }
+            typed_clipped[tlen] = '\0';
+            if (ChromeTextMeasure(ChromeTextRole::Caption, typed_clipped) > kMaxPromptTextW)
+            {
+                while (tlen > 1U)
+                {
+                    typed_clipped[tlen - 1U] = '.';
+                    typed_clipped[tlen] = '.';
+                    typed_clipped[tlen + 1U] = '\0';
+                    if (ChromeTextMeasure(ChromeTextRole::Caption, typed_clipped) <= kMaxPromptTextW)
+                    {
+                        break;
+                    }
+                    --tlen;
+                }
+            }
+            prompt = typed_clipped;
+        }
+        else if (ChromeTextMeasure(ChromeTextRole::Caption, prompt) > kMaxPromptTextW)
+        {
+            prompt = (ChromeTextMeasure(ChromeTextRole::Caption, "Search apps...") <= kMaxPromptTextW)
+                         ? "Search apps..."
+                         : "Search";
+        }
+        const u32 prompt_fg = (launcher_open || search_hovered) ? g_fg : BlendOver(g_bg, g_fg, 175U);
+        ChromeTextDraw(ChromeTextRole::Caption, sx + 24, text_y, prompt, prompt_fg, prompt_bg);
 
         g_search_x = sx;
         g_search_y = sy;
@@ -937,84 +1019,80 @@ void TaskbarRedraw()
 
     g_tab_count = 0;
     WindowHandle roster[kMaxTabs] = {};
+    u32 tab_cursor_x = 0;
+    u32 tab_cursor_y = 0;
+    CursorPosition(&tab_cursor_x, &tab_cursor_y);
+    const u32 peer_rgb = (ThemeCurrent().accent_peer != 0U) ? ThemeCurrent().accent_peer : 0x00FFC046U;
+
     const u32 count = BuildButtonRoster(roster, kMaxTabs);
     for (u32 i = 0; i < count; ++i)
     {
         const WindowHandle h = roster[i];
-        // A pinned launcher that isn't on screen still gets a button —
-        // that's what makes the island a superbar. `running` drives the
-        // indicator pill below, so "pinned but closed" reads as a bare
-        // button with no pill under it.
         const bool running = WindowIsVisible(h);
+        const bool minimized = IsWindowMinimizedHint(h);
         if (tab_x + tab_w > tabs_right_limit)
         {
             break; // ran out of middle — overflow unshown in v0
         }
         const bool is_active = running && (h == WindowActive());
-        // Active tab uses the taskbar's accent colour so the
-        // focused window reads at a glance — matches the window-
-        // chrome active/inactive distinction. Rounded fill +
-        // outline match the START button so the tray reads as
-        // a coherent set of affordances rather than mismatched
-        // styles. Active tabs get a vertical gradient — same
-        // "lifted top" idiom as the window chrome — so the focused
-        // tab visibly pops out of the strip; inactive tabs stay
-        // flat to recede into the surface.
-        const u32 tab_bg = is_active ? g_accent : g_tab_inactive;
+        const u32 tab_bg = is_active ? g_accent : (minimized ? BlendOver(g_bg, g_tab_inactive, 160U) : g_tab_inactive);
         const u32 tab_h_eff = island ? kIconTabW : g_h - 8;
         const u32 tab_y = island ? g_y + 3 : g_y + 4;
+        const bool hovered = RectContains(tab_cursor_x, tab_cursor_y, tab_x, tab_y, tab_w, tab_h_eff);
         if (island)
         {
-            // Aurora icon button (design 10): 52x52 at 1920, 36x36
-            // here, radius 14 -> 10. Focused buttons take an accent
-            // wash + accent border + accent glyph; everything else
-            // stays sheer so the island reads as one surface.
             constexpr u32 kIconRadius = 10;
             if (is_active)
             {
+                const u8 active_alpha = hovered ? 68U : 46U;
                 FramebufferBlendRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
-                                          (46U << 24) | (g_accent & 0x00FFFFFFU));
-                FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius, g_accent);
+                                          (static_cast<u32>(active_alpha) << 24) | (g_accent & 0x00FFFFFFU));
+                FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
+                                         hovered ? LightenRgb(g_accent, 40) : g_accent);
             }
-            else
+            else if (hovered)
             {
-                u32 cursor_x = 0;
-                u32 cursor_y = 0;
-                CursorPosition(&cursor_x, &cursor_y);
-                const bool hovered = cursor_x >= tab_x && cursor_x < tab_x + tab_h_eff && cursor_y >= tab_y &&
-                                     cursor_y < tab_y + tab_h_eff;
-                if (hovered && ThemeTactilityEffective())
+                if (ThemeTactilityEffective())
                 {
                     const u8 hover_alpha = ThemeIntensityEffective(ThemeCurrent().hover_lift_alpha);
                     FramebufferBlendRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
-                                              ScaleAlpha(0x1AFFFFFFU, hover_alpha));
+                                              ScaleAlpha(0x28FFFFFFU, hover_alpha));
+                    FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius,
+                                             BlendOver(g_bg, g_fg, 92U));
+                }
+                else
+                {
+                    FramebufferDrawRoundRect(tab_x, tab_y, tab_h_eff, tab_h_eff, kIconRadius, g_fg);
                 }
             }
             ThemeRole role{};
             const bool have_role = ThemeRoleForWindow(h, &role);
             const u32 glyph_x = tab_x + (tab_h_eff - kIconTabGlyph) / 2;
             const u32 glyph_y = tab_y + (tab_h_eff - kIconTabGlyph) / 2;
-            DrawTaskbarGlyph(glyph_x, glyph_y, kIconTabGlyph, is_active ? g_accent : g_fg, tab_bg, have_role, role);
+            const u32 glyph_ink = is_active ? g_accent : (minimized ? BlendOver(g_bg, g_fg, 165U) : g_fg);
+            DrawTaskbarGlyph(glyph_x, glyph_y, kIconTabGlyph, glyph_ink, tab_bg, have_role, role);
 
-            // Indicator pill: 10 px running / 22 px focused at 1920,
-            // scaled here. The focused pill gets a 1-px accent halo in
-            // place of the design's 10-px CSS glow - the framebuffer
-            // has no blur primitive, and a hard halo still separates
-            // "focused" from "running" at a glance. A pinned launcher
-            // that isn't running gets NO pill: the absence is the third
-            // state, and painting one would claim the app is open.
+            // Indicator pill: Active (wide accent + halo), Running (medium
+            // high-contrast dot/pill), or Minimized (compact amber/peer dot).
             if (running)
             {
                 const u32 pill_w = is_active ? kPillFocusW : kPillRunW;
                 const u32 pill_x = tab_x + (tab_h_eff - pill_w) / 2;
                 const u32 pill_y = g_y + g_h - kPillH - 2;
-                const u32 pill_rgb = is_active ? g_accent : g_tab_inactive;
+                const u32 pill_rgb = is_active ? g_accent : BlendOver(g_tab_inactive, g_fg, 140U);
                 if (is_active && pill_x >= 1)
                 {
                     FramebufferBlendFill(pill_x - 1, pill_y - 1, pill_w + 2, kPillH + 2,
                                          (90U << 24) | (g_accent & 0x00FFFFFFU));
                 }
                 FramebufferFillRect(pill_x, pill_y, pill_w, kPillH, pill_rgb);
+            }
+            else if (minimized)
+            {
+                constexpr u32 kPillMinW = 4;
+                const u32 pill_x = tab_x + (tab_h_eff - kPillMinW) / 2;
+                const u32 pill_y = g_y + g_h - kPillH - 2;
+                FramebufferFillRect(pill_x, pill_y, kPillMinW, kPillH, peer_rgb);
             }
         }
         else
@@ -1027,60 +1105,69 @@ void TaskbarRedraw()
             }
             else
             {
-                FramebufferFillRoundRect(tab_x, g_y + 4, tab_w, legacy_h, tab_radius, tab_bg);
+                FramebufferFillRoundRect(tab_x, g_y + 4, tab_w, legacy_h, tab_radius,
+                                         (!ThemeTactilityEffective() && hovered) ? LightenRgb(tab_bg, 20) : tab_bg);
             }
-            FramebufferDrawRoundRect(tab_x, g_y + 4, tab_w, legacy_h, tab_radius, g_border);
+            FramebufferDrawRoundRect(tab_x, g_y + 4, tab_w, legacy_h, tab_radius,
+                                     hovered ? LightenRgb(g_border, 44) : g_border);
 
-            // Tactility lift: per-tab hover overlay + faint ambient
-            // shadow. Cursor-position hit-test mirrors the titlebar
-            // control buttons' inline `inside()` lambda (widget.cpp
-            // L748). No press-overlay yet — per-tab pressed state
-            // isn't tracked at paint time (the mouse loop transitions
-            // straight from press to dispatch); a future input-state
-            // refactor that surfaces per-widget pressed-bits will
-            // light it up. Skip the lift for the active tab — its
-            // accent gradient already reads as elevated.
-            if (!is_active && ThemeTactilityEffective())
+            if (hovered)
             {
-                const u8 hover_alpha = ThemeIntensityEffective(ThemeCurrent().hover_lift_alpha);
-                if (hover_alpha > 0)
+                if (ThemeTactilityEffective())
                 {
-                    u32 cursor_x = 0;
-                    u32 cursor_y = 0;
-                    CursorPosition(&cursor_x, &cursor_y);
-                    const bool hovered = cursor_x >= tab_x && cursor_x < tab_x + tab_w && cursor_y >= g_y + 4 &&
-                                         cursor_y < g_y + 4 + legacy_h;
-                    if (hovered)
+                    const u8 hover_alpha = ThemeIntensityEffective(ThemeCurrent().hover_lift_alpha);
+                    if (hover_alpha > 0)
                     {
-                        const u32 wash = ScaleAlpha(0x1AFFFFFFU, hover_alpha);
+                        const u32 wash = ScaleAlpha(is_active ? 0x20FFFFFFU : 0x22FFFFFFU, hover_alpha);
                         FramebufferBlendFill(tab_x, g_y + 4, tab_w, legacy_h, wash);
-                        const u8 shadow_base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
-                        RenderSoftShadow(static_cast<i32>(tab_x), static_cast<i32>(g_y + 4), tab_w, legacy_h, 8U,
-                                         static_cast<u8>(shadow_base / 2U), 0x00000000U);
+                        if (!is_active)
+                        {
+                            const u8 shadow_base = ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active);
+                            RenderSoftShadow(static_cast<i32>(tab_x), static_cast<i32>(g_y + 4), tab_w, legacy_h, 8U,
+                                             static_cast<u8>(shadow_base / 2U), 0x00000000U);
+                        }
                     }
                 }
+                else if (tab_w > 2 * tab_radius)
+                {
+                    FramebufferFillRect(tab_x + tab_radius, g_y + 5, tab_w - 2 * tab_radius, 1,
+                                        LightenRgb(is_active ? g_accent : g_border, 56));
+                }
             }
-            // 1-px highlight ridge across the top edge of the active
-            // tab. Matches the window-chrome highlight band so the
-            // tab reads as a small piece of chrome lifted off the strip.
+            // 1-px highlight ridge across the top edge of the active tab.
             if (is_active && tab_w > 2 * tab_radius)
             {
                 FramebufferFillRect(tab_x + tab_radius, g_y + 5, tab_w - 2 * tab_radius, 1, LightenRgb(g_accent, 56));
             }
-            // Focus dot under the active tab. Per the spec the dot
-            // is 14 px wide for running-but-not-pinned active apps
-            // and 8 px wide for pinned-and-active apps — the size
-            // difference encodes "session-bound vs always-here"
-            // without adding ink.
-            if (is_active && legacy_h > 4)
+            // Active / Running / Minimized status indicator at bottom center.
+            if (legacy_h > 4)
             {
-                const bool pinned = WindowIsPinned(h);
-                const u32 dot_w = pinned ? 8U : 14U;
-                constexpr u32 dot_h = 2;
-                const u32 strip_rgb = LightenRgb(g_accent, 56);
-                const u32 dot_x = tab_x + (tab_w - dot_w) / 2;
-                const u32 dot_y = g_y + g_h - 4 - dot_h;
-                FramebufferFillRect(dot_x, dot_y, dot_w, dot_h, strip_rgb);
+                if (is_active)
+                {
+                    const bool pinned = WindowIsPinned(h);
+                    const u32 dot_w = pinned ? 8U : 14U;
+                    constexpr u32 dot_h = 2;
+                    const u32 strip_rgb = LightenRgb(g_accent, 56);
+                    const u32 dot_x = tab_x + (tab_w - dot_w) / 2;
+                    const u32 dot_y = g_y + g_h - 4 - dot_h;
+                    FramebufferFillRect(dot_x, dot_y, dot_w, dot_h, strip_rgb);
+                }
+                else if (running)
+                {
+                    constexpr u32 dot_w = 6;
+                    constexpr u32 dot_h = 2;
+                    const u32 dot_x = tab_x + (tab_w - dot_w) / 2;
+                    const u32 dot_y = g_y + g_h - 4 - dot_h;
+                    FramebufferFillRect(dot_x, dot_y, dot_w, dot_h, BlendOver(tab_bg, g_fg, 175U));
+                }
+                else if (minimized)
+                {
+                    constexpr u32 dot_w = 4;
+                    constexpr u32 dot_h = 3;
+                    const u32 dot_x = tab_x + (tab_w - dot_w) / 2;
+                    const u32 dot_y = g_y + g_h - 4 - dot_h;
+                    FramebufferFillRect(dot_x, dot_y, dot_w, dot_h, peer_rgb);
+                }
             }
             // Per-role app glyph in the tab's left gutter, before the
             // title text. Gives each running app a visual identity beyond
@@ -1827,6 +1914,59 @@ void TaskbarSearchBounds(u32* x_out, u32* y_out, u32* w_out, u32* h_out)
         *w_out = g_search_w;
     if (h_out)
         *h_out = g_search_h;
+}
+
+const char* TaskbarHoverTooltipText(u32 x, u32 y)
+{
+    if (!g_ready || !TaskbarContains(x, y))
+    {
+        return nullptr;
+    }
+
+    const WindowHandle tab = TaskbarTabAt(x, y);
+    if (tab != kWindowInvalid && WindowIsAlive(tab))
+    {
+        const bool vis = WindowIsVisible(tab);
+        const bool active = vis && (tab == WindowActive());
+        const bool min_hint = IsWindowMinimizedHint(tab);
+        const TaskbarTabState state = ClassifyTaskbarTabState(vis, active, min_hint);
+        FormatTaskbarTooltipText(WindowTitle(tab), state, g_tooltip_buf, sizeof(g_tooltip_buf));
+        return g_tooltip_buf;
+    }
+
+    if (RectContains(x, y, g_search_x, g_search_y, g_search_w, g_search_h))
+    {
+        return QuickLauncherIsOpen() ? "Close Quick Search (Esc)" : "Search apps, windows... (Ctrl+Space)";
+    }
+
+    const TaskbarStartRect sr = ComputeTaskbarStartRect(g_bar_x, g_y, g_h, g_bar_radius);
+    if (sr.Contains(x, y))
+    {
+        return "Start Menu (Ctrl+Esc)";
+    }
+
+    if (RectContains(x, y, g_show_desktop_x, g_show_desktop_y, g_show_desktop_w, g_show_desktop_h))
+    {
+        return WindowShowDesktopActive() ? "Restore Open Windows" : "Show Desktop";
+    }
+    if (RectContains(x, y, g_clock_x, g_clock_y, g_clock_w, g_clock_h))
+    {
+        return "Date & Calendar";
+    }
+    if (RectContains(x, y, g_net_cell_x, g_net_cell_y, g_net_cell_w, g_net_cell_h))
+    {
+        return "Network Status & DHCP";
+    }
+    if (RectContains(x, y, g_vol_cell_x, g_vol_cell_y, g_vol_cell_w, g_vol_cell_h))
+    {
+        return "Volume & Mute";
+    }
+    if (RectContains(x, y, g_chevron_x, g_chevron_y, g_chevron_w, g_chevron_h))
+    {
+        return "System Tray";
+    }
+
+    return nullptr;
 }
 
 } // namespace duetos::drivers::video

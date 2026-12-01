@@ -1505,6 +1505,11 @@ if(Python3_Interpreter_FOUND)
     )
 endif()
 
+# Aurora Quick-Search / Command Palette catalog index, fuzzy scoring,
+# keyboard/mouse state machine, and taskbar tab state / tooltip formatting
+# (kernel/drivers/video/quick_launcher_index.h + taskbar.h).
+add_host_test(quick_launcher)
+
 # Password hashing V1 PBKDF2 + V2 Argon2id dispatch, lazy migration, and
 # parameter-bounds hardening (security/argon2id.cpp + password_hash.cpp).
 add_host_test(auth_argon2_v2)
@@ -1516,6 +1521,25 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
+# Integer frosted-glass backdrop blur, rounded-corner underlay preservation,
+# and Aurora titlebar button hover visuals (drivers/video/backdrop_blur.h).
+add_host_test(backdrop_blur)
+
+# Aurora Alt+Tab window switcher HUD state machine and geometry
+# (drivers/video/alt_tab_hud_core.h).
+add_host_test(alt_tab_hud)
+
+# Desktop daily-driver app search/filter, Notes inline find, status bar,
+# and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
+add_host_test(files_search_filter)
+
+# Browser TabStrip model, active-index preservation, cycling, and horizontal
+# overflow scroll layout/hit-testing (apps/browser/tab_strip.{h,cpp}).
+add_host_test(browser_tab_strip)
+target_sources(test_browser_tab_strip PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
 )
 
 # Red-team / purple-team / GUI-fuzz / auth-pentest harness contracts

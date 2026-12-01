@@ -58,27 +58,52 @@ inline u32 ShadowArgb(u8 atlas_a, u8 opacity, u32 colour)
 // (+1, +1) = BR. (cx, cy) is the corner-pixel anchor (just
 // outside the window). The atlas is sampled with (dx, dy) scaled
 // from [0, radius) to [0, kShadowAtlasSize) so any radius in
-// [8, 48] looks plausible.
-void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int qy)
+// [4, 48] looks plausible. Uses a small stack row buffer and one
+// `FramebufferBlendRgba` per visible scanline to avoid O(radius^2)
+// per-pixel calls.
+void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int qy, u32 fb_w, u32 fb_h)
 {
+    constexpr u32 kMaxRadius = 48U;
+    if (radius == 0 || radius > kMaxRadius || fb_w == 0 || fb_h == 0)
+    {
+        return;
+    }
+
+    const i32 row_x_min = (qx > 0) ? cx : (cx - static_cast<i32>(radius) + 1);
+    const i32 row_x_max = row_x_min + static_cast<i32>(radius); // exclusive
+    const i32 clip_x0 = (row_x_min < 0) ? 0 : row_x_min;
+    const i32 clip_x1 = (row_x_max > static_cast<i32>(fb_w)) ? static_cast<i32>(fb_w) : row_x_max;
+    if (clip_x0 >= clip_x1)
+    {
+        return;
+    }
+    const u32 span_w = static_cast<u32>(clip_x1 - clip_x0);
+
+    u32 row_buf[kMaxRadius];
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        for (u32 dx = 0; dx < radius; ++dx)
+        const i32 py = cy + qy * static_cast<i32>(dy);
+        if (py < 0 || py >= static_cast<i32>(fb_h))
         {
+            continue;
+        }
+        const u32 ay = (dy * kShadowAtlasSize) / radius;
+        bool any_nonzero = false;
+        for (u32 col = 0; col < span_w; ++col)
+        {
+            const i32 px = clip_x0 + static_cast<i32>(col);
+            const u32 dx = static_cast<u32>((qx > 0) ? (px - cx) : (cx - px));
             const u32 ax = (dx * kShadowAtlasSize) / radius;
-            const u32 ay = (dy * kShadowAtlasSize) / radius;
             const u32 argb = ShadowArgb(AtlasAlpha(ax, ay), opacity, colour);
-            if (argb == 0)
+            row_buf[col] = argb;
+            if (argb != 0)
             {
-                continue;
+                any_nonzero = true;
             }
-            const i32 px = cx + qx * static_cast<i32>(dx);
-            const i32 py = cy + qy * static_cast<i32>(dy);
-            if (px < 0 || py < 0)
-            {
-                continue;
-            }
-            FramebufferBlendPixel(static_cast<u32>(px), static_cast<u32>(py), argb);
+        }
+        if (any_nonzero)
+        {
+            FramebufferBlendRgba(static_cast<u32>(clip_x0), static_cast<u32>(py), span_w, 1U, row_buf, span_w);
         }
     }
 }
@@ -86,8 +111,22 @@ void PaintCorner(i32 cx, i32 cy, u32 radius, u8 opacity, u32 colour, int qx, int
 // Paint a vertical edge strip (left or right of the window) by
 // sampling the atlas y=0 row — the "edge alpha" curve. qx = -1
 // paints to the left of `ex`, +1 to the right.
-void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int qx)
+void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int qx, u32 fb_w, u32 fb_h)
 {
+    if (h == 0 || fb_w == 0 || fb_h == 0)
+    {
+        return;
+    }
+    const i64 y_end = static_cast<i64>(y0) + static_cast<i64>(h);
+    const i64 cy0 = (y0 < 0) ? 0 : static_cast<i64>(y0);
+    const i64 cy1 = (y_end > static_cast<i64>(fb_h)) ? static_cast<i64>(fb_h) : y_end;
+    if (cy0 >= cy1)
+    {
+        return;
+    }
+    const u32 uy = static_cast<u32>(cy0);
+    const u32 uh = static_cast<u32>(cy1 - cy0);
+
     for (u32 dx = 0; dx < radius; ++dx)
     {
         const u32 ax = (dx * kShadowAtlasSize) / radius;
@@ -97,18 +136,32 @@ void PaintVEdge(i32 ex, i32 y0, u32 h, u32 radius, u8 opacity, u32 colour, int q
             continue;
         }
         const i32 px = ex + qx * static_cast<i32>(dx);
-        if (px < 0)
+        if (px < 0 || px >= static_cast<i32>(fb_w))
         {
             continue;
         }
-        FramebufferBlendFill(static_cast<u32>(px), static_cast<u32>(y0), 1U, h, argb);
+        FramebufferBlendFill(static_cast<u32>(px), uy, 1U, uh, argb);
     }
 }
 
 // Paint a horizontal edge strip (top or bottom). Symmetric to
 // PaintVEdge — samples the atlas x=0 column.
-void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy)
+void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int qy, u32 fb_w, u32 fb_h)
 {
+    if (w == 0 || fb_w == 0 || fb_h == 0)
+    {
+        return;
+    }
+    const i64 x_end = static_cast<i64>(x0) + static_cast<i64>(w);
+    const i64 cx0 = (x0 < 0) ? 0 : static_cast<i64>(x0);
+    const i64 cx1 = (x_end > static_cast<i64>(fb_w)) ? static_cast<i64>(fb_w) : x_end;
+    if (cx0 >= cx1)
+    {
+        return;
+    }
+    const u32 ux = static_cast<u32>(cx0);
+    const u32 uw = static_cast<u32>(cx1 - cx0);
+
     for (u32 dy = 0; dy < radius; ++dy)
     {
         const u32 ay = (dy * kShadowAtlasSize) / radius;
@@ -118,11 +171,11 @@ void PaintHEdge(i32 x0, i32 ey, u32 w, u32 radius, u8 opacity, u32 colour, int q
             continue;
         }
         const i32 py = ey + qy * static_cast<i32>(dy);
-        if (py < 0)
+        if (py < 0 || py >= static_cast<i32>(fb_h))
         {
             continue;
         }
-        FramebufferBlendFill(static_cast<u32>(x0), static_cast<u32>(py), w, 1U, argb);
+        FramebufferBlendFill(ux, static_cast<u32>(py), uw, 1U, argb);
     }
 }
 
@@ -132,44 +185,49 @@ void RenderSoftShadow(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 co
 {
     // radius == 0 is "no shadow" — chrome paths that disable the
     // tactility lift on a per-window basis can pass 0 unconditionally.
-    // Above-zero clamps to the supported [8, 48] band so a typo can't
-    // make the renderer scan a 1000×1000 corner.
-    if (opacity == 0 || w == 0 || h == 0 || radius == 0)
+    // Above-zero clamps to the supported [4, 48] band so tight 4-px
+    // focus-glow rings on inputs stay crisp while guarding against
+    // huge radii scanning a 1000x1000 corner.
+    if (opacity == 0 || w == 0 || h == 0 || radius == 0 || !FramebufferAvailable())
     {
         return;
     }
-    if (radius < 8)
+    const auto fb = FramebufferGet();
+    if (fb.width == 0 || fb.height == 0)
     {
-        radius = 8;
+        return;
+    }
+    if (radius < 4)
+    {
+        radius = 4;
     }
     if (radius > 48)
     {
         radius = 48;
     }
 
-    // Perf note: the per-pixel BlendPixel call count is O(radius²)
-    // per corner — fine at chrome paint frequency but a corner-
-    // row buffer + one BlendRgba call per row would collapse the
-    // per-call overhead by ~48x at the max radius. Revisit if
-    // profiling shows chrome paint as the hot path; not a GAP
-    // because real callers work correctly through this path.
-
     // Corners — each anchor (cx, cy) sits one pixel OUTSIDE the
     // window so the corner curve starts immediately at the edge,
     // not after a one-pixel gap.
-    PaintCorner(x - 1, y - 1, radius, opacity, colour, -1, -1);
-    PaintCorner(x + static_cast<i32>(w), y - 1, radius, opacity, colour, +1, -1);
-    PaintCorner(x - 1, y + static_cast<i32>(h), radius, opacity, colour, -1, +1);
-    PaintCorner(x + static_cast<i32>(w), y + static_cast<i32>(h), radius, opacity, colour, +1, +1);
+    PaintCorner(x - 1, y - 1, radius, opacity, colour, -1, -1, fb.width, fb.height);
+    PaintCorner(x + static_cast<i32>(w), y - 1, radius, opacity, colour, +1, -1, fb.width, fb.height);
+    PaintCorner(x - 1, y + static_cast<i32>(h), radius, opacity, colour, -1, +1, fb.width, fb.height);
+    PaintCorner(x + static_cast<i32>(w), y + static_cast<i32>(h), radius, opacity, colour, +1, +1, fb.width, fb.height);
 
     // Edges
-    PaintVEdge(x - 1, y, h, radius, opacity, colour, -1);
-    PaintVEdge(x + static_cast<i32>(w), y, h, radius, opacity, colour, +1);
-    PaintHEdge(x, y - 1, w, radius, opacity, colour, -1);
-    PaintHEdge(x, y + static_cast<i32>(h), w, radius, opacity, colour, +1);
+    PaintVEdge(x - 1, y, h, radius, opacity, colour, -1, fb.width, fb.height);
+    PaintVEdge(x + static_cast<i32>(w), y, h, radius, opacity, colour, +1, fb.width, fb.height);
+    PaintHEdge(x, y - 1, w, radius, opacity, colour, -1, fb.width, fb.height);
+    PaintHEdge(x, y + static_cast<i32>(h), w, radius, opacity, colour, +1, fb.width, fb.height);
 }
 
 void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour)
+{
+    RenderSoftShadowWithRoundStroke(x, y, w, h, radius, opacity, colour, stroke_colour, 0U);
+}
+
+void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour,
+                                     u32 corner_radius)
 {
     RenderSoftShadow(x, y, w, h, radius, opacity, colour);
     // 1-pixel stroke at the inner edge of the rect (focus glow).
@@ -181,6 +239,11 @@ void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opaci
     }
     const u32 ux = static_cast<u32>(x);
     const u32 uy = static_cast<u32>(y);
+    if (corner_radius > 0U)
+    {
+        FramebufferDrawRoundRect(ux, uy, w, h, corner_radius, stroke_colour);
+        return;
+    }
     FramebufferFillRect(ux, uy, w, 1U, stroke_colour);
     FramebufferFillRect(ux, uy + h - 1U, w, 1U, stroke_colour);
     FramebufferFillRect(ux, uy, 1U, h, stroke_colour);
