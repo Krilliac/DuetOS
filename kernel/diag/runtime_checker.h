@@ -377,6 +377,23 @@ class RuntimeCheckerPanicSuppressGuard_ForAttackSim
 /// `RuntimeCheckerPanicSuppressGuard_ForAttackSim(HealthIssue::StackCanaryZero)`.
 bool RuntimeCheckerProbeCanaryValue_ForAttackSim(u64 guard_value);
 
+/// Pure detector predicate for `IA32_EFER.NXE` (bit 11) drift: returns
+/// `false` when `baseline_efer` had `NXE` enabled and `observed_efer`
+/// cleared it. Shared by `CheckControlRegisters()` and host contract tests.
+inline constexpr u64 kRuntimeCheckerEferNxeBit = 1ULL << 11;
+
+constexpr bool RuntimeCheckerEferNxeIntact(u64 baseline_efer, u64 observed_efer)
+{
+    return (baseline_efer & kRuntimeCheckerEferNxeBit) == 0ULL || (observed_efer & kRuntimeCheckerEferNxeBit) != 0ULL;
+}
+
+/// Exercise the real `EFER.NXE` defang detector on a supplied MSR value
+/// without clearing live hardware `IA32_EFER.NXE` while NX-marked kernel
+/// stacks/data PTEs (bit 63 = 1) are loaded in CR3 (which would trigger
+/// `#PF(RSVD) -> #DF -> triple fault` per Intel SDM Vol 3A §4.6 / AMD64
+/// APM Vol 2 §5.6). Intended strictly for `AttackEferNxe`.
+bool RuntimeCheckerProbeEferNxe_ForAttackSim(u64 efer_value);
+
 struct HealthReport
 {
     u64 scans_run;
@@ -397,6 +414,14 @@ void RuntimeCheckerInit();
 /// fault-domain registry to drive the subsystem through a
 /// teardown + re-init cycle without rebooting. Idempotent.
 void RuntimeCheckerTeardown();
+
+/// Capture boot-sector baselines (LBA 0 + LBA 1) and arm block
+/// write-guard rules for any newly enumerated whole-disk handles
+/// that do not yet have a baseline. Strictly idempotent: NEVER
+/// overwrites an already-captured baseline and NEVER downgrades
+/// an escalated block write-guard mode (e.g. Deny -> Advisory).
+/// Safe to invoke after late storage bring-up and on scans.
+void RuntimeCheckerCaptureMissingDiskBaselines();
 
 /// Run the full battery of checks. Logs each failure via klog at
 /// Warn level (subsystem = "health"). Returns the number of

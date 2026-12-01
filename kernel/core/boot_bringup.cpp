@@ -2692,6 +2692,14 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] ntfs read-path self-test (synthetic RAM volume).\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::ntfs::NtfsSelfTest());
 
+    // Capture boot-sector (LBA 0/1) baselines and arm write-guard rules now
+    // that every storage controller (virtio-blk, NVMe, AHCI) and boot-time
+    // RAM-disk self-test has finished registering whole-disk handles.
+    // RuntimeCheckerInit ran earlier (right after SyscallInit) before the
+    // block layer existed, so this fills only the missing disk slots without
+    // overwriting any existing baseline or downgrading write-guard mode.
+    duetos::core::RuntimeCheckerCaptureMissingDiskBaselines();
+
     // X.509 certificate-chain verification self-test (HTTPS trust path):
     // embeds real OpenSSL-signed DER fixtures and proves the leaf->root
     // and leaf->intermediate->root paths verify TRUE while a tampered
