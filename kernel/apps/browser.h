@@ -156,6 +156,19 @@ void BrowserFocusUrl();
 void BrowserNavBack();
 void BrowserNavForward();
 
+/// Multi-tab keyboard controls: open a new blank tab (`Ctrl+T`),
+/// close the active tab (`Ctrl+W`, never dropping below one tab),
+/// and cycle across tabs (`Ctrl+Tab` / `Ctrl+Shift+Tab`).
+void BrowserNewTab();
+void BrowserCloseTab();
+void BrowserCycleTab(bool reverse = false);
+
+/// Modifier-aware keyboard entry point handling `Ctrl+T` (new tab),
+/// `Ctrl+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle tabs),
+/// `Ctrl+L` (focus omnibox), `Ctrl+R` / `F5` (reload), `Alt+Left` /
+/// `Alt+Right` (back/forward), navigation keys, and regular characters.
+bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers);
+
 /// Privileged-Origin Mode kill switch (spec §13.5). Bound by the
 /// global key reader to Ctrl+Shift+Esc at HIGHEST priority — BEFORE
 /// any per-app / per-page key dispatch — so a malicious page can

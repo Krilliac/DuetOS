@@ -1,7 +1,9 @@
 #include "apps/sysmon.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
+#include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
@@ -73,6 +75,10 @@ struct State
     // Per-core previous tick snapshots for the same differencing.
     u64 prev_core_total[kSysmonMaxCores];
     u64 prev_core_idle[kSysmonMaxCores];
+    u32 history_offset; // 0 = live newest sample, >0 = older sample inspection
+    u8 selected_panel;  // 0 = CPU, 1 = HEAP, 2 = FRAG
+    u8 filter_panel;    // 0 = ALL, 1 = CPU, 2 = HEAP, 3 = FRAG
+    bool panel_expanded;
     bool cpu_seeded;
     bool initted;
 };
@@ -86,6 +92,10 @@ constinit State g_state = {
     .prev_idle_ticks = 0,
     .prev_core_total = {},
     .prev_core_idle = {},
+    .history_offset = 0,
+    .selected_panel = 0,
+    .filter_panel = 0,
+    .panel_expanded = false,
     .cpu_seeded = false,
     .initted = false,
 };
@@ -121,6 +131,7 @@ void RingClear()
 {
     g_state.head = 0;
     g_state.count = 0;
+    g_state.history_offset = 0;
     for (u32 i = 0; i < kSysmonRingDepth; ++i)
     {
         g_state.ring[i] = Sample{};
@@ -316,12 +327,13 @@ void PaintSparkline(u32 x, u32 y, u32 w, u32 h, u32 trace_rgb, u32 axis_rgb, u8 
     const u32 bars = inner_w / kColW;
     if (bars == 0)
         return;
-    const u32 to_draw = (g_state.count < bars) ? g_state.count : bars;
-    // i = 0 is the newest; we paint from right to left so newest
-    // ends up at the right edge of the panel.
+    const u32 offset = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
+    const u32 avail = g_state.count - offset;
+    const u32 to_draw = (avail < bars) ? avail : bars;
+    // i = 0 is the newest visible sample at `offset`; paint right-to-left.
     for (u32 i = 0; i < to_draw; ++i)
     {
-        const Sample s = RingAt(i);
+        const Sample s = RingAt(offset + i);
         const u32 v = read_field(s);
         const u32 bar_h = (v * inner_h) / 100;
         if (bar_h == 0)
@@ -500,12 +512,22 @@ void RebindSysmonBounds(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void RefreshSysmonHeader()
 {
-    const Sample latest = (g_state.count > 0) ? RingAt(0) : Sample{};
+    const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
+    const Sample latest = (g_state.count > 0) ? RingAt(off) : Sample{};
     const auto h = mm::KernelHeapStatsRead();
     u32 lp = 0;
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "CPU ");
     AppendU64(g_header_text, &lp, sizeof(g_header_text), latest.cpu_pct);
-    AppendStr(g_header_text, &lp, sizeof(g_header_text), "%  UPTIME ");
+    if (off > 0)
+    {
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "% [-");
+        AppendU64(g_header_text, &lp, sizeof(g_header_text), off);
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "] UPT ");
+    }
+    else
+    {
+        AppendStr(g_header_text, &lp, sizeof(g_header_text), "%  UPTIME ");
+    }
     AppendUptime(g_header_text, &lp, sizeof(g_header_text), time::TickCount(), time::TickHz());
     AppendStr(g_header_text, &lp, sizeof(g_header_text), "  WIN ");
     AppendU64(g_header_text, &lp, sizeof(g_header_text), latest.alive_windows);
@@ -516,7 +538,8 @@ void RefreshSysmonHeader()
 
 void RefreshSysmonDetail()
 {
-    const Sample latest = (g_state.count > 0) ? RingAt(0) : Sample{};
+    const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
+    const Sample latest = (g_state.count > 0) ? RingAt(off) : Sample{};
     const auto h = mm::KernelHeapStatsRead();
     u32 lp = 0;
     AppendStr(g_detail_text, &lp, sizeof(g_detail_text), "USED ");
@@ -532,11 +555,33 @@ void RefreshSysmonDetail()
 
 void RefreshSysmonFooter()
 {
-    static const char kHint[] = "SAMPLE=push now   CLEAR=reset ring   (kbd: R/C)";
-    u32 i = 0;
-    for (; kHint[i] != '\0' && i + 1 < sizeof(g_footer_text); ++i)
-        g_footer_text[i] = kHint[i];
-    g_footer_text[i] = '\0';
+    static const char* const kFilterNames[4] = {"ALL", "CPU", "HEAP", "FRAG"};
+    u32 o = 0;
+    g_footer_text[0] = '\0';
+    const u8 f = (g_state.filter_panel <= 3U) ? g_state.filter_panel : 0U;
+    if (f != 0 || g_state.panel_expanded || g_state.history_offset > 0)
+    {
+        if (f != 0)
+        {
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "FILTER:");
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, kFilterNames[f]);
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "  ");
+        }
+        if (g_state.panel_expanded)
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "ZOOM  ");
+        if (g_state.history_offset > 0)
+        {
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "HIST:-");
+            ux::AppendU32Dec(g_footer_text, sizeof(g_footer_text), &o, g_state.history_offset);
+            ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "  ");
+        }
+        ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o, "ESC:RESET  ENTER:VIEW  R/C");
+    }
+    else
+    {
+        ux::AppendLiteral(g_footer_text, sizeof(g_footer_text), &o,
+                          "UP/DN:PANEL  ENTER:ZOOM  WHEEL:HIST  /:FILTER  R:SAMPLE  C:CLEAR");
+    }
 }
 
 // Forwarding helper to keep SysmonTick / SysmonFeedChar from
@@ -616,60 +661,81 @@ void PaintSysmonContent(u32 cx, u32 cy, u32 cw, u32 ch)
     const auto& th = ThemeCurrent();
     const u32 dim = th.banner_fg;
     const u32 axis_rgb = 0x00404858;
+    const u32 active_axis_rgb = 0x0060A8F0;
     const u32 trace_cpu = 0x0040A0F0;  // blue — CPU-busy trace (the headline metric)
     const u32 trace_used = 0x0050C050; // green — heap-used trace
     const u32 trace_frag = 0x00E0A040; // amber — fragmentation trace
     FramebufferFillRect(cx, cy, cw, ch, kBg);
 
-    // Layout: three stacked sparkline panels (CPU / HEAP USED / FRAG)
-    // with a caption row above each. The CPU panel also gets a
-    // per-core bar row between its caption and its sparkline so an
-    // operator can see CPU0 vs CPU1 (etc.) differentiation.
     const u32 panels_w = (cw > 2 * kPad) ? cw - 2 * kPad : cw;
-    const u32 gaps_total = 2 * kPanelGap;
-    const u32 panel_h = (ch > gaps_total) ? (ch - gaps_total) / 3 : 0;
-    if (panel_h > 8)
-    {
-        const Sample latest = (g_state.count > 0) ? RingAt(0) : Sample{};
+    const u32 off = (g_state.history_offset < g_state.count) ? g_state.history_offset : 0U;
+    const Sample latest = (g_state.count > 0) ? RingAt(off) : Sample{};
 
-        // ---- CPU panel ----
-        // Caption line: "CPU NN%"
+    const u8 single_panel = (g_state.filter_panel != 0) ? static_cast<u8>(g_state.filter_panel - 1U)
+                                                        : (g_state.panel_expanded ? g_state.selected_panel : 0xFFU);
+
+    auto paint_cpu = [&](u32 top, u32 h, bool focused)
+    {
         char cpu_cap[20];
         u32 cp = 0;
         AppendStr(cpu_cap, &cp, sizeof(cpu_cap), "CPU ");
         AppendU64(cpu_cap, &cp, sizeof(cpu_cap), latest.cpu_pct);
         AppendStr(cpu_cap, &cp, sizeof(cpu_cap), "%");
         cpu_cap[(cp < sizeof(cpu_cap)) ? cp : sizeof(cpu_cap) - 1] = '\0';
-
-        const u32 cpu_top = cy;
-        FramebufferDrawString(cx + kPad, cpu_top, cpu_cap, dim, kBg);
-
-        // Per-core bar row (F-023). Sits between the caption and the
-        // sparkline. Consumes kRowH pixels; sparkline claims the rest.
-        const u32 core_row_y = cpu_top + kRowH;
+        FramebufferDrawString(cx + kPad, top, cpu_cap, focused ? active_axis_rgb : dim, kBg);
+        const u32 core_row_y = top + kRowH;
         PaintPerCoreBars(cx + kPad, core_row_y, panels_w, latest, kBg);
-
-        // Sparkline starts one row lower to make room for the per-core
-        // badges. Guard: only shrink if there's still room for a graph.
         const u32 sparkline_y = core_row_y + kRowH;
-        const u32 sparkline_h = (panel_h > 2 * kRowH) ? panel_h - 2 * kRowH : 0;
+        const u32 sparkline_h = (h > 2 * kRowH) ? h - 2 * kRowH : 0;
         if (sparkline_h > 0)
         {
-            PaintSparkline(cx + kPad, sparkline_y, panels_w, sparkline_h, trace_cpu, axis_rgb,
-                           [](const Sample& s) -> u8 { return s.cpu_pct; });
+            PaintSparkline(cx + kPad, sparkline_y, panels_w, sparkline_h, trace_cpu,
+                           focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.cpu_pct; });
         }
+    };
+    auto paint_heap = [&](u32 top, u32 h, bool focused)
+    {
+        FramebufferDrawString(cx + kPad, top, "HEAP USED %", focused ? active_axis_rgb : dim, kBg);
+        if (h > kRowH)
+        {
+            PaintSparkline(cx + kPad, top + kRowH, panels_w, h - kRowH, trace_used,
+                           focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.heap_used_pct; });
+        }
+    };
+    auto paint_frag = [&](u32 top, u32 h, bool focused)
+    {
+        FramebufferDrawString(cx + kPad, top, "FRAGMENTATION", focused ? active_axis_rgb : dim, kBg);
+        if (h > kRowH)
+        {
+            PaintSparkline(cx + kPad, top + kRowH, panels_w, h - kRowH, trace_frag,
+                           focused ? active_axis_rgb : axis_rgb, [](const Sample& s) -> u8 { return s.frag_score; });
+        }
+    };
 
-        // ---- HEAP USED panel ----
+    if (single_panel <= 2U)
+    {
+        if (ch > 2U * kRowH)
+        {
+            if (single_panel == 0)
+                paint_cpu(cy, ch, true);
+            else if (single_panel == 1)
+                paint_heap(cy, ch, true);
+            else
+                paint_frag(cy, ch, true);
+        }
+        return;
+    }
+
+    const u32 gaps_total = 2 * kPanelGap;
+    const u32 panel_h = (ch > gaps_total) ? (ch - gaps_total) / 3 : 0;
+    if (panel_h > 8)
+    {
+        const u32 cpu_top = cy;
+        paint_cpu(cpu_top, panel_h, g_state.selected_panel == 0);
         const u32 panel_top = cpu_top + panel_h + kPanelGap;
-        FramebufferDrawString(cx + kPad, panel_top, "HEAP USED %", dim, kBg);
-        PaintSparkline(cx + kPad, panel_top + kRowH, panels_w, panel_h - kRowH, trace_used, axis_rgb,
-                       [](const Sample& s) -> u8 { return s.heap_used_pct; });
-
-        // ---- FRAGMENTATION panel ----
+        paint_heap(panel_top, panel_h, g_state.selected_panel == 1);
         const u32 panel2_top = panel_top + panel_h + kPanelGap;
-        FramebufferDrawString(cx + kPad, panel2_top, "FRAGMENTATION", dim, kBg);
-        PaintSparkline(cx + kPad, panel2_top + kRowH, panels_w, panel_h - kRowH, trace_frag, axis_rgb,
-                       [](const Sample& s) -> u8 { return s.frag_score; });
+        paint_frag(panel2_top, panel_h, g_state.selected_panel == 2);
     }
 }
 
@@ -713,8 +779,13 @@ void SysmonInit(WindowHandle handle)
     g_state.handle = handle;
     g_state.head = 0;
     g_state.count = 0;
+    g_state.history_offset = 0;
+    g_state.selected_panel = 0;
+    g_state.filter_panel = 0;
+    g_state.panel_expanded = false;
     g_state.initted = true;
     WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetWheelHandler(handle, &SysmonOnWheel);
     BindSysmonOnce();
 }
 
@@ -730,6 +801,58 @@ void SysmonTick()
     PushNewSample();
 }
 
+void SysmonOnWheel(duetos::i32 dz, duetos::u8 modifiers)
+{
+    if (g_state.count <= 1U || dz == 0)
+        return;
+    const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    g_state.history_offset = ux::WheelStepBackOffset(g_state.history_offset, g_state.count - 1U, dz, step);
+}
+
+bool SysmonFeedKey(duetos::u16 keycode)
+{
+    using namespace duetos::drivers::input;
+    switch (keycode)
+    {
+    case kKeyArrowUp:
+        g_state.selected_panel = (g_state.selected_panel == 0) ? 2U : static_cast<u8>(g_state.selected_panel - 1U);
+        return true;
+    case kKeyArrowDown:
+        g_state.selected_panel = static_cast<u8>((g_state.selected_panel + 1U) % 3U);
+        return true;
+    case kKeyArrowLeft:
+    case kKeyPageUp:
+        SysmonOnWheel(1, (keycode == kKeyArrowLeft) ? kKeyModShift : 0U);
+        return true;
+    case kKeyArrowRight:
+    case kKeyPageDown:
+        SysmonOnWheel(-1, (keycode == kKeyArrowRight) ? kKeyModShift : 0U);
+        return true;
+    case kKeyHome:
+        g_state.history_offset = (g_state.count > 0) ? (g_state.count - 1U) : 0U;
+        return true;
+    case kKeyEnd:
+        g_state.history_offset = 0;
+        return true;
+    case kKeyEnter:
+        g_state.panel_expanded = !g_state.panel_expanded;
+        return true;
+    case kKeyF5:
+        PushNewSample();
+        return true;
+    case kKeyEsc:
+    {
+        const bool had = (g_state.filter_panel != 0 || g_state.panel_expanded || g_state.history_offset != 0);
+        g_state.filter_panel = 0;
+        g_state.panel_expanded = false;
+        g_state.history_offset = 0;
+        return had;
+    }
+    default:
+        return false;
+    }
+}
+
 bool SysmonFeedChar(char c)
 {
     if (c == 'c' || c == 'C')
@@ -737,12 +860,28 @@ bool SysmonFeedChar(char c)
         RingClear();
         return true;
     }
-    // F5 arrives as char 0x14 in the kbd reader's "non-ASCII char"
-    // slot — but we'd rather expose F5 via a dedicated arrow path.
-    // For now, also accept 'r' / 'R' as a force-refresh shortcut.
     if (c == 'r' || c == 'R')
     {
         PushNewSample();
+        return true;
+    }
+    if (c == '\n' || c == '\r')
+    {
+        g_state.panel_expanded = !g_state.panel_expanded;
+        return true;
+    }
+    if (c == '/')
+    {
+        g_state.filter_panel = static_cast<u8>((g_state.filter_panel + 1U) % 4U);
+        if (g_state.filter_panel != 0)
+            g_state.selected_panel = static_cast<u8>(g_state.filter_panel - 1U);
+        return true;
+    }
+    if (c >= '0' && c <= '3')
+    {
+        g_state.filter_panel = static_cast<u8>(c - '0');
+        if (g_state.filter_panel != 0)
+            g_state.selected_panel = static_cast<u8>(g_state.filter_panel - 1U);
         return true;
     }
     return false;
@@ -802,6 +941,24 @@ void SysmonSelfTest()
     // Clear.
     RingClear();
     ok = ok && (g_state.count == 0);
+
+    // Wheel history pan, panel selection, Enter zoom, and filter cycling.
+    for (u32 i = 0; i < 8U; ++i)
+    {
+        Sample s{};
+        s.cpu_pct = static_cast<u8>(i * 10U);
+        RingPush(s);
+    }
+    SysmonOnWheel(1, 0U);
+    ok = ok && (g_state.history_offset == 3U);
+    SysmonOnWheel(-1, 0U);
+    ok = ok && (g_state.history_offset == 0U);
+    ok = ok && SysmonFeedKey(duetos::drivers::input::kKeyArrowDown) && (g_state.selected_panel == 1U);
+    ok = ok && SysmonFeedKey(duetos::drivers::input::kKeyEnter) && g_state.panel_expanded;
+    ok = ok && SysmonFeedChar('/') && (g_state.filter_panel == 1U);
+    ok =
+        ok && SysmonFeedKey(duetos::drivers::input::kKeyEsc) && (g_state.filter_panel == 0U) && !g_state.panel_expanded;
+    RingClear();
 
     // Pass D: drive a synthetic click on each toolbar button via
     // the WidgetGroup dispatch chain. SAMPLE pushes one new

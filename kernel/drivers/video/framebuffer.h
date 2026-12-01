@@ -298,6 +298,39 @@ void FramebufferPutPixel(u32 x, u32 y, u32 rgb);
 /// first. The cursor backing-store sampler is the primary client.
 u32 FramebufferReadPixel(u32 x, u32 y);
 
+/// Read one pixel from the active compose target (`g_shadow_base`
+/// while `FramebufferComposeActive()` is true, falling back to the
+/// live framebuffer in direct mode). Returns `0` on out-of-range or
+/// `!Available()`. Unlike `FramebufferReadPixel`, this sees windows
+/// and shadows already painted earlier in the current compose pass.
+u32 FramebufferReadComposePixel(u32 x, u32 y);
+
+struct RoundedCornerUnderlay;
+
+/// Apply a bounded integer frosted-glass backdrop blur plus optional
+/// straight-alpha tint (`tint_argb`, 0xAARRGGBB) to `[x, x+w) x [y, y+h)`
+/// in the RAM compose shadow buffer. When `corner_radius > 1`, preserves
+/// pixels outside the four rounded corner arcs.
+///
+/// Never performs slow MMIO reads: if `!FramebufferComposeActive()`,
+/// skips the blur pass, applies only `tint_argb` (if non-zero alpha) via
+/// `FramebufferBlendRoundRect`, and returns `false`. Caller holds
+/// `CompositorLock()`.
+bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 passes, u32 tint_argb,
+                                  u32 corner_radius = 0u);
+
+/// Snapshot the real underlying compose-shadow pixels outside the four
+/// rounded corner arcs of `(x, y, w, h)` into `*out` so they can be
+/// restored after a window's chrome and content paint (preserving lower
+/// windows, icons, gadgets, and drop shadows instead of bare wallpaper).
+/// Returns `false` if compose shadow is inactive or nothing was captured.
+bool FramebufferCaptureCornerUnderlay(u32 x, u32 y, u32 w, u32 h, u32 radius, RoundedCornerUnderlay* out);
+
+/// Restore corner underlay pixels previously captured with
+/// `FramebufferCaptureCornerUnderlay` back onto the compose shadow and
+/// extend frame damage accordingly.
+void FramebufferRestoreCornerUnderlay(const RoundedCornerUnderlay& saved);
+
 /// Alpha-blend one pixel using src-over. `argb` is 0xAARRGGBB. The
 /// high byte is the source alpha (0..255). Fast paths handle
 /// `alpha == 0` (no-op) and `alpha == 0xFF` (opaque write).
