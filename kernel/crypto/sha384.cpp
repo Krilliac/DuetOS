@@ -1,6 +1,7 @@
 #include "crypto/sha384.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 
 /*
@@ -50,6 +51,7 @@ inline u64 Ror64(u64 x, u32 n)
 DUETOS_NO_SANITIZE_WRAP void Sha384ProcessBlock(Sha384Ctx& ctx, const u8* block)
 {
     u64 w[80];
+    ScopeWipe wipe_w{w, sizeof(w)};
     for (u32 i = 0; i < 16; ++i)
     {
         const u8* p = block + i * 8;
@@ -157,6 +159,8 @@ void Sha384Update(Sha384Ctx& ctx, const u8* data, u32 length)
 
 void Sha384Final(Sha384Ctx& ctx, u8 out[kSha384DigestBytes])
 {
+    if (out == nullptr || ctx.buffered_bytes >= kSha384BlockBytes)
+        return;
     // SHA-512 family uses a 128-bit length field at the end of the
     // padded block.
     ctx.block[ctx.buffered_bytes++] = 0x80;
@@ -181,6 +185,7 @@ void Sha384Final(Sha384Ctx& ctx, u8 out[kSha384DigestBytes])
     for (u32 i = 0; i < 6; ++i)
         for (u32 b = 0; b < 8; ++b)
             out[i * 8 + b] = static_cast<u8>((ctx.state[i] >> ((7u - b) * 8)) & 0xFFu);
+    VolatileZero(&ctx, sizeof(ctx));
 }
 
 void Sha384Hash(const u8* data, u32 length, u8 out[kSha384DigestBytes])

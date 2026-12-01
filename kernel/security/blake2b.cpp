@@ -10,6 +10,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 #include "util/types.h"
 
@@ -77,10 +78,12 @@ DUETOS_NO_SANITIZE_WRAP inline void G(u64* v, u32 a, u32 b, u32 c, u32 d, u64 x,
 DUETOS_NO_SANITIZE_WRAP void Compress(Blake2bState& s, const u8 block[kBlake2bBlockBytes], bool last)
 {
     u64 m[16];
+    u64 v[16];
+    crypto::ScopeWipe wipe_m{m, sizeof(m)};
+    crypto::ScopeWipe wipe_v{v, sizeof(v)};
     for (u32 i = 0; i < 16; ++i)
         m[i] = LoadLE64(block + i * 8);
 
-    u64 v[16];
     for (u32 i = 0; i < 8; ++i)
     {
         v[i] = s.h[i];
@@ -136,6 +139,8 @@ void Blake2bInit(Blake2bState& s, u32 out_bytes)
 
 void Blake2bUpdate(Blake2bState& s, const u8* in, u32 n)
 {
+    if ((in == nullptr && n > 0) || s.buflen > kBlake2bBlockBytes)
+        return;
     while (n > 0)
     {
         const u32 space = kBlake2bBlockBytes - s.buflen;
@@ -162,6 +167,9 @@ void Blake2bUpdate(Blake2bState& s, const u8* in, u32 n)
 
 void Blake2bFinal(Blake2bState& s, u8* out)
 {
+    crypto::ScopeWipe wipe_s{&s, sizeof(s)};
+    if (out == nullptr || s.buflen > kBlake2bBlockBytes || s.outlen == 0 || s.outlen > kBlake2bMaxOutBytes)
+        return;
     // Last block — pad with zeros, set last-block flag.
     for (u32 i = s.buflen; i < kBlake2bBlockBytes; ++i)
         s.buf[i] = 0;
@@ -170,6 +178,7 @@ void Blake2bFinal(Blake2bState& s, u8* out)
 
     // Write `outlen` bytes of state to out.
     u8 raw[kBlake2bMaxOutBytes];
+    crypto::ScopeWipe wipe_raw{raw, sizeof(raw)};
     for (u32 i = 0; i < 8; ++i)
         StoreLE64(raw + i * 8, s.h[i]);
     for (u32 i = 0; i < s.outlen; ++i)
@@ -178,6 +187,8 @@ void Blake2bFinal(Blake2bState& s, u8* out)
 
 void Blake2bHash(const u8* in, u32 in_len, u8* out, u32 out_bytes)
 {
+    if (out == nullptr || (in == nullptr && in_len > 0))
+        return;
     Blake2bState s;
     Blake2bInit(s, out_bytes);
     Blake2bUpdate(s, in, in_len);

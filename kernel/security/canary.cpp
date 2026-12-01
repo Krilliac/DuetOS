@@ -168,21 +168,73 @@ bool EndsWithIcase(const char* s, const char* suffix)
     return StrEqIcase(tail, suffix);
 }
 
-// Return a pointer to the basename inside `path` — the bytes
-// after the last '/' or '\\'. If the path has no separator the
-// path itself is its own basename. Always non-null when `path`
-// is non-null.
-const char* PathBasename(const char* path)
+// Normalize path for canary/persistence matching:
+// - Map '\\' to '/'
+// - Collapse repeated '/' runs to a single '/'
+// - Strip redundant '/.' segments
+// Bounded to `cap` bytes (never overflows caller buffer). Returns output length.
+u64 NormalizeMatchPath(const char* raw, char* out, u64 cap)
 {
-    if (path == nullptr)
-        return path;
-    const char* base = path;
-    for (const char* p = path; *p != '\0'; ++p)
+    if (raw == nullptr || out == nullptr || cap == 0)
+        return 0;
+    constexpr u64 kRawScanCap = 4096;
+    u64 wi = 0;
+    u64 ri = 0;
+    while (ri < kRawScanCap && raw[ri] != '\0' && wi + 1 < cap)
     {
-        if (*p == '/' || *p == '\\')
-            base = p + 1;
+        char c = raw[ri++];
+        if (c == '\\')
+            c = '/';
+        if (c == '/')
+        {
+            // Skip repeated slashes.
+            while (ri < kRawScanCap && (raw[ri] == '/' || raw[ri] == '\\'))
+                ++ri;
+            // Collapse "/./" or trailing "/." segments cleanly.
+            while (ri < kRawScanCap && raw[ri] == '.' &&
+                   (ri + 1 >= kRawScanCap || raw[ri + 1] == '\0' || raw[ri + 1] == '/' || raw[ri + 1] == '\\'))
+            {
+                ++ri;
+                while (ri < kRawScanCap && (raw[ri] == '/' || raw[ri] == '\\'))
+                    ++ri;
+            }
+            if (wi == 0 || out[wi - 1] != '/')
+                out[wi++] = '/';
+            continue;
+        }
+        // Collapse leading "./" on relative paths as well.
+        if (wi == 0 && c == '.' && (raw[ri] == '/' || raw[ri] == '\\'))
+        {
+            while (ri < kRawScanCap && (raw[ri] == '/' || raw[ri] == '\\'))
+                ++ri;
+            continue;
+        }
+        out[wi++] = c;
     }
-    return base;
+    out[wi] = '\0';
+    return wi;
+}
+
+// Return a pointer to the basename inside `path` — skipping trailing
+// '/' or '\\' so "/disk/0/wallet.dat/" still resolves to "wallet.dat".
+const char* PathBasenameNoTrailingSlash(const char* path, char* scratch, u64 scratch_cap)
+{
+    if (path == nullptr || scratch == nullptr || scratch_cap == 0)
+        return "";
+    const u64 len = BoundedStrlen(path);
+    u64 end = len;
+    while (end > 0 && (path[end - 1] == '/' || path[end - 1] == '\\'))
+        --end;
+    u64 start = end;
+    while (start > 0 && path[start - 1] != '/' && path[start - 1] != '\\')
+        --start;
+    u64 take = end - start;
+    if (take >= scratch_cap)
+        take = scratch_cap - 1;
+    for (u64 i = 0; i < take; ++i)
+        scratch[i] = path[start + i];
+    scratch[take] = '\0';
+    return scratch;
 }
 
 // ===================================================================
@@ -282,7 +334,12 @@ bool CanaryMatchesPath(const char* path)
 {
     if (path == nullptr || path[0] == '\0')
         return false;
-    const char* leaf = PathBasename(path);
+    char norm[1024];
+    const u64 norm_len = NormalizeMatchPath(path, norm, sizeof(norm));
+    if (norm_len == 0)
+        return false;
+    char leaf_buf[256];
+    const char* leaf = PathBasenameNoTrailingSlash(norm, leaf_buf, sizeof(leaf_buf));
     // Static registry first.
     for (u32 i = 0; i < kCanaryPathCount; ++i)
     {
@@ -292,11 +349,11 @@ bool CanaryMatchesPath(const char* path)
         // Whole-path / whole-leaf compare (covers absolute
         // canaries like "/canary/" used as full path AND short
         // 8.3 leaf forms like "WALLET.DAT").
-        if (StrEqIcase(path, entry) || StrEqIcase(leaf, entry))
+        if (StrEqIcase(norm, entry) || (leaf[0] != '\0' && StrEqIcase(leaf, entry)))
             return true;
         // Prefix compare (e.g. "/canary/" prefix matches
         // "/canary/anything-here.txt").
-        if (StartsWithIcase(path, entry))
+        if (StartsWithIcase(norm, entry))
             return true;
     }
     // Per-boot dynamic registry. Only meaningful after CanaryInit
@@ -307,7 +364,7 @@ bool CanaryMatchesPath(const char* path)
         const char* entry = g_dynamic_canary_names[i];
         if (entry[0] == '\0')
             continue;
-        if (StrEqIcase(path, entry) || StrEqIcase(leaf, entry))
+        if (StrEqIcase(norm, entry) || (leaf[0] != '\0' && StrEqIcase(leaf, entry)))
             return true;
     }
     return false;
@@ -317,12 +374,17 @@ bool CanaryMatchesSuspiciousExtension(const char* path)
 {
     if (path == nullptr || path[0] == '\0')
         return false;
+    char norm[1024];
+    if (NormalizeMatchPath(path, norm, sizeof(norm)) == 0)
+        return false;
+    char leaf_buf[256];
+    const char* leaf = PathBasenameNoTrailingSlash(norm, leaf_buf, sizeof(leaf_buf));
     for (u32 i = 0; i < kCanaryExtCount; ++i)
     {
         const char* ext = kCanarySuspiciousExtensions[i];
         if (ext == nullptr || ext[0] == '\0')
             continue;
-        if (EndsWithIcase(path, ext))
+        if (EndsWithIcase(norm, ext) || (leaf[0] != '\0' && EndsWithIcase(leaf, ext)))
             return true;
     }
     return false;
@@ -330,7 +392,7 @@ bool CanaryMatchesSuspiciousExtension(const char* path)
 
 void CanaryTrip(const char* path, const char* op)
 {
-    ++g_stats.trips_total;
+    __atomic_fetch_add(&g_stats.trips_total, 1ULL, __ATOMIC_RELAXED);
     arch::SerialWrite("[canary] TRIP op=");
     arch::SerialWrite(op != nullptr ? op : "?");
     arch::SerialWrite(" path=\"");
@@ -353,13 +415,13 @@ bool CanaryCheck(const char* path, const char* op)
 {
     if (CanaryMatchesPath(path))
     {
-        ++g_stats.trips_path;
+        __atomic_fetch_add(&g_stats.trips_path, 1ULL, __ATOMIC_RELAXED);
         CanaryTrip(path, op);
         return true;
     }
     if (CanaryMatchesSuspiciousExtension(path))
     {
-        ++g_stats.trips_suspicious;
+        __atomic_fetch_add(&g_stats.trips_suspicious, 1ULL, __ATOMIC_RELAXED);
         CanaryTrip(path, op);
         return true;
     }
@@ -409,15 +471,19 @@ bool PersistenceMatchesPath(const char* path)
 {
     if (path == nullptr || path[0] == '\0')
         return false;
-    const char* leaf = PathBasename(path);
+    char norm[1024];
+    if (NormalizeMatchPath(path, norm, sizeof(norm)) == 0)
+        return false;
+    char leaf_buf[256];
+    const char* leaf = PathBasenameNoTrailingSlash(norm, leaf_buf, sizeof(leaf_buf));
     for (u32 i = 0; i < kPersistencePathCount; ++i)
     {
         const char* entry = kPersistencePaths[i];
         if (entry == nullptr || entry[0] == '\0')
             continue;
-        if (StrEqIcase(path, entry) || StrEqIcase(leaf, entry))
+        if (StrEqIcase(norm, entry) || (leaf[0] != '\0' && StrEqIcase(leaf, entry)))
             return true;
-        if (StartsWithIcase(path, entry))
+        if (StartsWithIcase(norm, entry))
             return true;
     }
     return false;
@@ -425,7 +491,7 @@ bool PersistenceMatchesPath(const char* path)
 
 bool PersistenceNote(const char* path, const char* op)
 {
-    ++g_persistence_stats.notes_total;
+    __atomic_fetch_add(&g_persistence_stats.notes_total, 1ULL, __ATOMIC_RELAXED);
     arch::SerialWrite("[persistence] ");
     arch::SerialWrite(g_persistence_mode == PersistenceMode::Deny ? "DENY" : "ADVISORY");
     arch::SerialWrite(" op=");
@@ -442,11 +508,11 @@ bool PersistenceNote(const char* path, const char* op)
     IrRunbookEmit(EventKind::PersistenceDrop, pid);
     if (g_persistence_mode == PersistenceMode::Deny)
     {
-        ++g_persistence_stats.notes_denied;
+        __atomic_fetch_add(&g_persistence_stats.notes_denied, 1ULL, __ATOMIC_RELAXED);
         sched::FlagCurrentForKill(sched::KillReason::PersistenceDrop);
         return true;
     }
-    ++g_persistence_stats.notes_advisory;
+    __atomic_fetch_add(&g_persistence_stats.notes_advisory, 1ULL, __ATOMIC_RELAXED);
     return false;
 }
 

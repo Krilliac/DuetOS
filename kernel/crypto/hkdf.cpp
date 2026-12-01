@@ -2,15 +2,19 @@
 
 #include "arch/x86_64/serial.h"
 #include "crypto/hmac.h"
+#include "crypto/wipe.h"
 
 namespace duetos::crypto
 {
 
 void HkdfSha256Extract(const u8* salt, u32 salt_len, const u8* ikm, u32 ikm_len, u8 prk[kSha256DigestBytes])
 {
+    if (prk == nullptr || (salt == nullptr && salt_len > 0) || (ikm == nullptr && ikm_len > 0))
+        return;
     // RFC 5869 §2.2: PRK = HMAC(salt, IKM). Empty salt is
     // treated as a zero-filled HashLen block.
     u8 zero_salt[kSha256DigestBytes];
+    ScopeWipe wipe_salt{zero_salt, sizeof(zero_salt)};
     if (salt == nullptr || salt_len == 0)
     {
         for (u32 i = 0; i < kSha256DigestBytes; ++i)
@@ -23,9 +27,9 @@ void HkdfSha256Extract(const u8* salt, u32 salt_len, const u8* ikm, u32 ikm_len,
 
 bool HkdfSha256Expand(const u8 prk[kSha256DigestBytes], const u8* info, u32 info_len, u8* out, u32 len)
 {
-    if (len > kHkdfSha256MaxOkm)
+    if (prk == nullptr || out == nullptr || (info == nullptr && info_len > 0))
         return false;
-    if (out == nullptr)
+    if (len > kHkdfSha256MaxOkm)
         return false;
     if (info == nullptr)
         info_len = 0;
@@ -38,6 +42,8 @@ bool HkdfSha256Expand(const u8 prk[kSha256DigestBytes], const u8* info, u32 info
     u8 counter = 0;
     constexpr u32 kHmacInputCap = kSha256DigestBytes + 256 + 1;
     u8 hmac_input[kHmacInputCap];
+    ScopeWipe wipe_t{t, sizeof(t)};
+    ScopeWipe wipe_in{hmac_input, sizeof(hmac_input)};
     if (info_len > 256)
         return false; // safety net; TLS labels are << 256
     while (written < len)
@@ -64,7 +70,10 @@ bool HkdfSha256Expand(const u8 prk[kSha256DigestBytes], const u8* info, u32 info
 bool HkdfSha256(const u8* salt, u32 salt_len, const u8* ikm, u32 ikm_len, const u8* info, u32 info_len, u8* out,
                 u32 len)
 {
+    if ((salt == nullptr && salt_len > 0) || (ikm == nullptr && ikm_len > 0))
+        return false;
     u8 prk[kSha256DigestBytes];
+    ScopeWipe wipe_prk{prk, sizeof(prk)};
     HkdfSha256Extract(salt, salt_len, ikm, ikm_len, prk);
     return HkdfSha256Expand(prk, info, info_len, out, len);
 }

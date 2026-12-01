@@ -4,6 +4,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "crypto/pbkdf2.h"
+#include "crypto/wipe.h"
 #include "security/argon2id.h"
 #include "util/build_config.h"
 #include "util/random.h"
@@ -46,9 +47,10 @@ void PasswordHashCreateExplicit(const char* password, u32 password_len, const u8
 
 void PasswordHashCreate(const char* password, u32 password_len, PasswordHashRecord* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || (password == nullptr && password_len > 0))
         return;
     u8 salt[kPasswordSaltBytes];
+    crypto::ScopeWipe wipe_salt{salt, sizeof(salt)};
     duetos::core::RandomFillBytes(salt, kPasswordSaltBytes);
     PasswordHashCreateExplicit(password, password_len, salt, PasswordDefaultIterations(), out);
 }
@@ -66,6 +68,7 @@ bool PasswordHashVerify(const char* password, u32 password_len, const PasswordHa
     if (record.iterations == 0 || record.iterations > 10'000'000u)
         return false;
     u8 candidate[kPasswordHashBytes];
+    crypto::ScopeWipe wipe_candidate{candidate, sizeof(candidate)};
     duetos::crypto::Pbkdf2HmacSha256(reinterpret_cast<const u8*>(password), password_len, record.salt,
                                      kPasswordSaltBytes, record.iterations, candidate, kPasswordHashBytes);
     return ConstantTimeEqual(candidate, record.hash, kPasswordHashBytes);
@@ -149,6 +152,7 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
             record.params.pbkdf2.reserved[2] != 0)
             return false;
         u8 candidate[kPasswordHashBytes];
+        crypto::ScopeWipe wipe_candidate{candidate, sizeof(candidate)};
         duetos::crypto::Pbkdf2HmacSha256(reinterpret_cast<const u8*>(password), password_len, record.salt,
                                          kPasswordSaltBytes, iters, candidate, kPasswordHashBytes);
         return ConstantTimeEqual(candidate, record.hash, kPasswordHashBytes);
@@ -172,6 +176,7 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
         p.parallelism = ap.parallelism;
         p.tag_len = kPasswordHashBytes;
         u8 candidate[kPasswordHashBytes];
+        crypto::ScopeWipe wipe_candidate{candidate, sizeof(candidate)};
         const bool ok = Argon2idDerive(reinterpret_cast<const u8*>(password), password_len, record.salt,
                                        kPasswordSaltBytes, nullptr, 0, nullptr, 0, p, candidate);
         if (!ok)

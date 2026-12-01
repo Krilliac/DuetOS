@@ -1,8 +1,10 @@
 #include "security/privilege/audit.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 #include "fs/fat32.h"
 #include "mm/kheap.h"
+#include "sync/adaptive_mutex.h"
 
 namespace duetos::security::privilege
 {
@@ -21,6 +23,7 @@ constexpr const char* kAuditLogPath = "/AUDIT.LOG";
 // limit on a small boot volume. When the existing log exceeds this, the
 // oldest bytes are dropped (we keep the tail) before the new line is added.
 constexpr u64 kAuditLogMaxBytes = 256u * 1024u;
+constinit sync::AdaptiveMutex g_audit_file_lock{};
 } // namespace
 
 namespace
@@ -121,9 +124,13 @@ void AuditLogFileAppend(const char* line, u32 lineLen)
         return; // early boot: volume not mounted yet — serial mirror suffices.
 
     // Buffer holds (kept tail of existing log) + new line + '\n'. Bounded.
+    sync::AdaptiveMutexLock(g_audit_file_lock);
     char* buf = static_cast<char*>(mm::KMalloc(kAuditLogMaxBytes));
     if (buf == nullptr)
+    {
+        sync::AdaptiveMutexUnlock(g_audit_file_lock);
         return;
+    }
 
     u64 used = 0;
     fat::DirEntry e;
@@ -153,13 +160,16 @@ void AuditLogFileAppend(const char* line, u32 lineLen)
     if (exists)
         fat::Fat32DeleteAtPath(v, kAuditLogPath);
     fat::Fat32CreateAtPath(v, kAuditLogPath, buf, used);
+    crypto::VolatileZero(buf, kAuditLogMaxBytes);
     mm::KFree(buf);
+    sync::AdaptiveMutexUnlock(g_audit_file_lock);
 }
 } // namespace
 
 void AuditAppend(const AuditEntry& e)
 {
     char line[512];
+    crypto::ScopeWipe wipe_line{line, sizeof(line)};
     const u32 lineLen = FormatAuditLine(e, line, sizeof(line));
     // Serial mirror FIRST — a security audit must ALWAYS be visible (the same
     // justification the structural sentinels carry), and it must survive even

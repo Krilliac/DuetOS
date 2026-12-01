@@ -1798,3 +1798,35 @@ if(Python3_Interpreter_FOUND)
                 "${CMAKE_SOURCE_DIR}/../../tools/test/test-live-os-ux-security-contract.py"
     )
 endif()
+
+# Phase 3 crypto, TPM wire, canary normalization, and CSPRNG DRBG hardening.
+add_host_test(crypto_tpm_vboot_hardening)
+target_sources(test_crypto_tpm_vboot_hardening PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
+)
+target_compile_definitions(test_crypto_tpm_vboot_hardening PRIVATE
+    DUETOS_HOST_TEST=1
+    DUETOS_FIX_JOURNAL_OFF=1
+)
+if(NOT MSVC)
+    target_compile_options(test_crypto_tpm_vboot_hardening PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_crypto_tpm_vboot_hardening PRIVATE Threads::Threads)
