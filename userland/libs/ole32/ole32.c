@@ -119,7 +119,7 @@ static int guid_equal(const void* a, const void* b)
 static DWORD current_tid(void)
 {
     long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)1) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)1) /* SYS_GETPID */ : "memory");
     return (DWORD)rv;
 }
 
@@ -719,7 +719,7 @@ static unsigned long long sys_load_library(const char* name)
     unsigned long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)205), "D"((long long)name), "S"((long long)len)
+                     : "a"((long long)205) /* SYS_DLL_LOAD_FROM_PATH */, "D"((long long)name), "S"((long long)len)
                      : "memory");
     return rv;
 }
@@ -729,7 +729,7 @@ static unsigned long long sys_get_proc_address(unsigned long long base, const ch
     unsigned long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)57), "D"((long long)base), "S"((long long)name)
+                     : "a"((long long)57) /* SYS_DLL_PROC_ADDRESS */, "D"((long long)base), "S"((long long)name)
                      : "memory");
     return rv;
 }
@@ -1024,7 +1024,7 @@ __declspec(dllexport) HRESULT StringFromCLSID(const void* clsid, wchar_t16** psz
 __declspec(dllexport) void* CoTaskMemAlloc(SIZE_T cb)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)cb) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)cb) : "memory");
     return (void*)rv;
 }
 
@@ -1033,13 +1033,19 @@ __declspec(dllexport) void CoTaskMemFree(void* pv)
     if (!pv)
         return;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)pv) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)pv)
+                     : "memory");
 }
 
 __declspec(dllexport) void* CoTaskMemRealloc(void* pv, SIZE_T cb)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)15), "D"((long long)pv), "S"((long long)cb) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)15) /* SYS_HEAP_REALLOC */, "D"((long long)pv), "S"((long long)cb)
+                     : "memory");
     return (void*)rv;
 }
 

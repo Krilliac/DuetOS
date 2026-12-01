@@ -198,7 +198,10 @@ __declspec(dllexport) void OutputDebugStringA(const char* str)
     if (!str)
         return;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)46), "D"((long long)str) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)46) /* SYS_DEBUG_PRINT */, "D"((long long)str)
+                     : "memory");
 }
 
 typedef unsigned short WCHAR_t;
@@ -216,7 +219,10 @@ __declspec(dllexport) void OutputDebugStringW(const WCHAR_t* wstr)
     }
     buf[i] = 0;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)46), "D"((long long)buf) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)46) /* SYS_DEBUG_PRINT */, "D"((long long)buf)
+                     : "memory");
 }
 
 __declspec(dllexport) DWORD GetLogicalDrives(void)
@@ -271,7 +277,7 @@ static unsigned long long sys_dll_base_by_name(const char* name)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)172), "D"((long long)name), "S"((long long)len)
+                     : "a"((long long)172) /* SYS_DLL_BASE_BY_NAME */, "D"((long long)name), "S"((long long)len)
                      : "memory");
     return (unsigned long long)rv;
 }
@@ -323,7 +329,7 @@ static unsigned long long sys_dll_load_from_path(const char* name)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)205), "D"((long long)name), "S"((long long)len)
+                     : "a"((long long)205) /* SYS_DLL_LOAD_FROM_PATH */, "D"((long long)name), "S"((long long)len)
                      : "memory");
     return (unsigned long long)rv;
 }
@@ -488,7 +494,7 @@ typedef struct
 static unsigned long long k32_module_base_by_va(unsigned long long va)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)207), "D"(va) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)207) /* SYS_MODULE_BASE_BY_VA */, "D"(va) : "memory");
     return (unsigned long long)rv;
 }
 

@@ -22,7 +22,7 @@ extern ULONG RtlNtStatusToDosError(NTSTATUS Status);
 __declspec(dllexport) void GetSystemTimeAsFileTime(long long* lpFileTime)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)17) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)17) /* SYS_GETTIME_FT */ : "memory");
     if (lpFileTime != (long long*)0)
         *lpFileTime = rv;
 }
@@ -30,7 +30,7 @@ __declspec(dllexport) void GetSystemTimeAsFileTime(long long* lpFileTime)
 __declspec(dllexport) BOOL QueryPerformanceCounter(long long* lpPerformanceCount)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) /* SYS_NOW_NS */ : "memory");
     if (lpPerformanceCount != (long long*)0)
         *lpPerformanceCount = rv;
     return 1;
@@ -291,7 +291,7 @@ __declspec(dllexport) int WideCharToMultiByte(UINT codepage, DWORD dwFlags, cons
 __declspec(dllexport) DWORD TlsAlloc(void)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)34) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)34) /* SYS_TLS_ALLOC */ : "memory");
     /* Kernel returns u32(-1) on failure; pass through. */
     return (DWORD)rv;
 }
@@ -299,14 +299,14 @@ __declspec(dllexport) DWORD TlsAlloc(void)
 __declspec(dllexport) BOOL TlsFree(DWORD slot)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)35), "D"((long long)slot) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)35) /* SYS_TLS_FREE */, "D"((long long)slot) : "memory");
     return rv == 0 ? 1 : 0;
 }
 
 __declspec(dllexport) void* TlsGetValue(DWORD slot)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)36), "D"((long long)slot) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)36) /* SYS_TLS_GET */, "D"((long long)slot) : "memory");
     return (void*)rv;
 }
 
@@ -315,7 +315,7 @@ __declspec(dllexport) BOOL TlsSetValue(DWORD slot, void* value)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)37), "D"((long long)slot), "S"((long long)value)
+                     : "a"((long long)37) /* SYS_TLS_SET */, "D"((long long)slot), "S"((long long)value)
                      : "memory");
     return rv == 0 ? 1 : 0;
 }
@@ -438,8 +438,8 @@ static long long win32_named_kobj_call(unsigned int type, const char* name, unsi
      * walks at most 64 bytes — bounded by the user's NUL. */
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)185), "D"((long long)type), "S"((long long)name), "d"((long long)WIN32_NAME_LEN),
-                       "r"(r10), "r"(r8)
+                     : "a"((long long)185) /* SYS_NAMED_KOBJ_OPEN_OR_CREATE */, "D"((long long)type),
+                       "S"((long long)name), "d"((long long)WIN32_NAME_LEN), "r"(r10), "r"(r8)
                      : "memory");
     return rv;
 }
@@ -465,7 +465,10 @@ __declspec(dllexport) HANDLE CreateMutexW(void* sec, BOOL bInitialOwner, const W
          * still gets a usable handle. */
     }
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)25), "D"((long long)bInitialOwner) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)25) /* SYS_MUTEX_CREATE */, "D"((long long)bInitialOwner)
+                     : "memory");
     HANDLE h = (HANDLE)rv;
     if (a_name[0] != 0 && h != (HANDLE)0)
         win32_named_register(WIN32_NAME_KIND_MUTEX, a_name, h);
@@ -485,7 +488,10 @@ __declspec(dllexport) HANDLE CreateMutexA(void* sec, BOOL bInitialOwner, const c
         }
     }
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)25), "D"((long long)bInitialOwner) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)25) /* SYS_MUTEX_CREATE */, "D"((long long)bInitialOwner)
+                     : "memory");
     HANDLE h = (HANDLE)rv;
     if (name && name[0] != 0 && h != (HANDLE)0)
         win32_named_register(WIN32_NAME_KIND_MUTEX, name, h);
@@ -534,7 +540,7 @@ __declspec(dllexport) HANDLE OpenMutexW(DWORD dwDesiredAccess, BOOL bInheritHand
 __declspec(dllexport) BOOL ReleaseMutex(HANDLE h)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)27), "D"((long long)h) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)27) /* SYS_MUTEX_RELEASE */, "D"((long long)h) : "memory");
     return rv == 0 ? 1 : 0;
 }
 
@@ -556,7 +562,8 @@ __declspec(dllexport) HANDLE CreateEventW(void* sec, BOOL bManualReset, BOOL bIn
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)30), "D"((long long)bManualReset), "S"((long long)bInitialState)
+                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)bManualReset),
+                       "S"((long long)bInitialState)
                      : "memory");
     HANDLE h = (HANDLE)rv;
     if (a_name[0] != 0 && h != (HANDLE)0)
@@ -580,7 +587,8 @@ __declspec(dllexport) HANDLE CreateEventA(void* sec, BOOL bManualReset, BOOL bIn
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)30), "D"((long long)bManualReset), "S"((long long)bInitialState)
+                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)bManualReset),
+                       "S"((long long)bInitialState)
                      : "memory");
     HANDLE h = (HANDLE)rv;
     if (name && name[0] != 0 && h != (HANDLE)0)
@@ -625,14 +633,14 @@ __declspec(dllexport) HANDLE OpenEventW(DWORD dwDesiredAccess, BOOL bInheritHand
 __declspec(dllexport) BOOL SetEvent(HANDLE h)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)31), "D"((long long)h) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)h) : "memory");
     return rv == 0 ? 1 : 0;
 }
 
 __declspec(dllexport) BOOL ResetEvent(HANDLE h)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)32), "D"((long long)h) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)32) /* SYS_EVENT_RESET */, "D"((long long)h) : "memory");
     return rv == 0 ? 1 : 0;
 }
 
@@ -655,7 +663,7 @@ __declspec(dllexport) HANDLE CreateSemaphoreW(void* sec, long initial, long maxi
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)51), "D"((long long)initial), "S"((long long)maximum)
+                     : "a"((long long)51) /* SYS_SEM_CREATE */, "D"((long long)initial), "S"((long long)maximum)
                      : "memory");
     HANDLE h = (HANDLE)rv;
     if (a_name[0] != 0 && h != (HANDLE)0)
@@ -680,7 +688,7 @@ __declspec(dllexport) HANDLE CreateSemaphoreA(void* sec, long initial, long maxi
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)51), "D"((long long)initial), "S"((long long)maximum)
+                     : "a"((long long)51) /* SYS_SEM_CREATE */, "D"((long long)initial), "S"((long long)maximum)
                      : "memory");
     HANDLE h = (HANDLE)rv;
     if (name && name[0] != 0 && h != (HANDLE)0)
@@ -727,7 +735,7 @@ __declspec(dllexport) BOOL ReleaseSemaphore(HANDLE h, long releaseCount, long* l
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)52), "D"((long long)h), "S"((long long)releaseCount)
+                     : "a"((long long)52) /* SYS_SEM_RELEASE */, "D"((long long)h), "S"((long long)releaseCount)
                      : "memory");
     /* SYS_SEM_RELEASE returns the PREVIOUS count on success and -1 on
      * failure (see DoSemRelease). Treating "not zero" as failure meant
@@ -1010,7 +1018,10 @@ __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
     {
         /* Non-alertable Sleep — single SYS_SLEEP syscall. */
         long long discard;
-        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)19), "D"((long long)dwMilliseconds) : "memory");
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
+                         : "memory");
         return 0;
     }
     /* Alertable: chunk into 10ms slices, polling the APC queue
@@ -1029,7 +1040,10 @@ __declspec(dllexport) DWORD SleepEx(DWORD dwMilliseconds, BOOL bAlertable)
         if (dwMilliseconds != 0xFFFFFFFFu && remaining < kSliceMs)
             chunk = remaining;
         long long discard;
-        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)19), "D"((long long)chunk) : "memory");
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)chunk)
+                         : "memory");
         if (dwMilliseconds != 0xFFFFFFFFu)
         {
             if (remaining <= chunk)
@@ -1295,7 +1309,8 @@ __declspec(dllexport) void WakeByAddressAll(void* Address)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)209), "D"((long long)(unsigned long long)(UINT_PTR)Address), "S"((long long)1)
+                     : "a"((long long)209) /* SYS_WAKE_BY_ADDRESS */,
+                       "D"((long long)(unsigned long long)(UINT_PTR)Address), "S"((long long)1)
                      : "memory");
     (void)rv;
 }
@@ -1490,7 +1505,8 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)45), "D"((long long)lpStartAddress), "S"((long long)lpParameter)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)lpStartAddress),
+                       "S"((long long)lpParameter)
                      : "memory");
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */
@@ -1734,7 +1750,10 @@ __declspec(dllexport) BOOL GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)
     if (lpExitCode == (DWORD*)0)
         return 0;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)55), "D"((long long)hThread) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)55) /* SYS_THREAD_EXIT_CODE */, "D"((long long)hThread)
+                     : "memory");
     /* SYS_THREAD_EXIT_CODE returns a negative errno on bad handle
      * and the actual exit code (or STILL_ACTIVE = 0x103) otherwise. */
     if (rv < 0)
@@ -1747,7 +1766,7 @@ __declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode)
 {
     /* SYS_EXIT terminates only the current task and records its
      * thread exit code; other tasks in the process continue. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)dwExitCode));
+    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)dwExitCode));
     DUET_USER_TRAP_UNREACHABLE();
 }
 

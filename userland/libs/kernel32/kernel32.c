@@ -56,7 +56,7 @@ typedef unsigned long long UINT_PTR; /* 64-bit on x64 windows-msvc; DWORD is 32 
 __declspec(dllexport) DWORD GetCurrentProcessId(void)
 {
     long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)8) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)8) /* SYS_GETPROCID */ : "memory");
     return (DWORD)rv;
 }
 
@@ -67,7 +67,7 @@ __declspec(dllexport) DWORD GetCurrentProcessId(void)
 __declspec(dllexport) DWORD GetCurrentThreadId(void)
 {
     long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)1) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)1) /* SYS_GETPID */ : "memory");
     return (DWORD)rv;
 }
 
@@ -97,7 +97,7 @@ __declspec(dllexport) HANDLE GetCurrentThread(void)
 __declspec(dllexport) DWORD GetLastError(void)
 {
     long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)9) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)9) /* SYS_GETLASTERROR */ : "memory");
     return (DWORD)rv;
 }
 
@@ -105,7 +105,7 @@ __declspec(dllexport) DWORD GetLastError(void)
 __declspec(dllexport) void SetLastError(DWORD err)
 {
     long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10), "D"((long)err) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)10) /* SYS_SETLASTERROR */, "D"((long)err) : "memory");
 }
 
 /* ------------------------------------------------------------------
@@ -114,7 +114,7 @@ __declspec(dllexport) void SetLastError(DWORD err)
 
 __declspec(dllexport) WIN32_NORETURN void ExitProcess(UINT uExitCode)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0), "D"((long)uExitCode));
+    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)uExitCode));
     DUET_USER_TRAP_UNREACHABLE();
 }
 
@@ -134,7 +134,8 @@ __declspec(dllexport) BOOL TerminateProcess(HANDLE hProcess, UINT uExitCode)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)145), "D"((long long)hProcess), "S"((long long)uExitCode)
+                     : "a"((long long)145) /* SYS_PROCESS_TERMINATE */, "D"((long long)hProcess),
+                       "S"((long long)uExitCode)
                      : "memory");
     /* Self path never returns. Foreign path: success = task count
      * (>= 0); failure = NTSTATUS with the 0xC0000000 error bits set. */
@@ -328,13 +329,13 @@ typedef long LONG;
 __declspec(dllexport) void Sleep(DWORD ms)
 {
     long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)19), "D"((long)ms) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long)19) /* SYS_SLEEP_MS */, "D"((long)ms) : "memory");
 }
 
 __declspec(dllexport) BOOL SwitchToThread(void)
 {
     long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)3) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)3) /* SYS_YIELD */ : "memory");
     /* SYS_YIELD returns 0 on success — match Win32
      * SwitchToThread's "TRUE if yielded" semantic. */
     return 1;
@@ -354,7 +355,7 @@ __declspec(dllexport) ULONGLONG GetTickCount64(void)
      * (64-bit on LLP64) to capture all of rax, matching the idiom
      * the rest of this DLL already uses for 64-bit syscall returns. */
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
     return (ULONGLONG)rv * 10ULL;
 }
 
@@ -372,14 +373,14 @@ __declspec(dllexport) DWORD GetTickCount(void)
 long long syscall_get_tid(void)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID */ : "memory");
     return rv;
 }
 
 void syscall_yield(void)
 {
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
 }
 
 /* ------------------------------------------------------------------

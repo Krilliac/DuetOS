@@ -120,7 +120,10 @@ __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD p
     if (total > kMappingMaxBytes)
         total = kMappingMaxBytes;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)total) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)total)
+                     : "memory");
     if (rv == 0)
         return (HANDLE)0;
     int slot = g_filemapping_count++;
@@ -1505,7 +1508,8 @@ __declspec(dllexport) BOOL CreatePipe(HANDLE* rd, HANDLE* wr, void* sa, DWORD sz
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)186), "D"((long long)&read_h), "S"((long long)&write_h)
+                     : "a"((long long)186) /* SYS_WIN32_CREATE_PIPE */, "D"((long long)&read_h),
+                       "S"((long long)&write_h)
                      : "memory");
     if (rv == 0 && read_h != 0 && write_h != 0)
     {
@@ -2702,7 +2706,10 @@ __declspec(dllexport) DWORD GetFileSize(HANDLE h, DWORD* lpFileSizeHigh)
 {
     long long size = 0;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)24), "D"((long long)h), "S"((long long)&size) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"((long long)h), "S"((long long)&size)
+                     : "memory");
     if (rv != 0)
         return 0xFFFFFFFFu; /* INVALID_FILE_SIZE */
     if (lpFileSizeHigh != (DWORD*)0)

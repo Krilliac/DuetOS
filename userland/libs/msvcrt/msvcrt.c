@@ -632,7 +632,7 @@ __declspec(dllexport) int _putch(int c)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)2), "D"((long long)1), "S"((long long)&ch), "d"((long long)1)
+                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)&ch), "d"((long long)1)
                      : "memory");
     return (rv == 1) ? c : -1;
 }
@@ -643,7 +643,7 @@ __declspec(dllexport) int _putwch(unsigned short c)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)2), "D"((long long)1), "S"((long long)&ch), "d"((long long)1)
+                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)&ch), "d"((long long)1)
                      : "memory");
     return (rv == 1) ? c : -1;
 }
@@ -663,7 +663,7 @@ __declspec(dllexport) int _cputs(const char* s)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)2), "D"((long long)1), "S"((long long)s), "d"((long long)n)
+                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)s), "d"((long long)n)
                      : "memory");
     return rv == n ? 0 : -1;
 }
@@ -716,7 +716,10 @@ __declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
     while (path[len])
         ++len;
     long long h;
-    __asm__ volatile("int $0x80" : "=a"(h) : "a"((long long)20), "D"((long long)path), "S"((long long)len) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(h)
+                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)path), "S"((long long)len)
+                     : "memory");
     /* SYS_FILE_OPEN returns an opaque generation-tagged handle on hit,
      * (u64)-1 on miss. The previous `h == 0` check missed the latter, so
      * fopen() on a missing path silently returned a FILE* wrapping
@@ -727,9 +730,13 @@ __declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
         return 0;
     /* Allocate a 24-byte FILE struct via SYS_HEAP_ALLOC (op 11). */
     long long fp;
-    __asm__ volatile("int $0x80" : "=a"(fp) : "a"((long long)11), "D"((long long)24) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(fp) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)24) : "memory");
     if (fp == 0)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
         return 0;
+    }
     DUETOS_FILE* f = (DUETOS_FILE*)fp;
     f->handle = h;
     f->eof = 0;
@@ -743,9 +750,12 @@ __declspec(dllexport) int fclose(DUETOS_FILE* f)
         return -1;
     long long h = f->handle;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22), "D"(h) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
     /* Free f via SYS_HEAP_FREE (op 12). */
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)f) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f)
+                     : "memory");
     return 0;
 }
 
@@ -757,7 +767,7 @@ __declspec(dllexport) size_t fread(void* buf, size_t size, size_t nmemb, DUETOS_
     long long got;
     __asm__ volatile("int $0x80"
                      : "=a"(got)
-                     : "a"((long long)21), "D"(f->handle), "S"((long long)buf), "d"(total)
+                     : "a"((long long)21) /* SYS_FILE_READ */, "D"(f->handle), "S"((long long)buf), "d"(total)
                      : "memory");
     if (got <= 0)
     {
@@ -774,7 +784,8 @@ __declspec(dllexport) int fseek(DUETOS_FILE* f, long off, int whence)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)23), "D"(f->handle), "S"((long long)off), "d"((long long)whence)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(f->handle), "S"((long long)off),
+                       "d"((long long)whence)
                      : "memory");
     return rv >= 0 ? 0 : -1;
 }
@@ -786,7 +797,8 @@ __declspec(dllexport) long ftell(DUETOS_FILE* f)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)23), "D"(f->handle), "S"((long long)0), "d"((long long)1) /* SEEK_CUR=1 */
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(f->handle), "S"((long long)0),
+                       "d"((long long)1) /* SEEK_CUR=1 */
                      : "memory");
     return rv >= 0 ? (long)rv : -1;
 }
@@ -835,7 +847,10 @@ __declspec(dllexport) void* _aligned_malloc(size_t sz, size_t align)
     /* GS-06: reserve align + 16 extra so a 16-byte header (magic + the
      * original pointer) always fits below the aligned address, even when
      * the raw block is already aligned and the rounding gap is zero. */
-    __asm__ volatile("int $0x80" : "=a"(p) : "a"((long long)11), "D"((long long)(sz + align + 16)) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(p)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)(sz + align + 16))
+                     : "memory");
     if (p == 0)
         return 0;
     /* GS-06: round (p + 16) up to alignment so there are always >= 16
@@ -860,7 +875,10 @@ __declspec(dllexport) void _aligned_free(void* p)
         return;
     unsigned long long orig = *((unsigned long long*)((unsigned char*)p - 8));
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)orig) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)orig)
+                     : "memory");
 }
 
 /* ==================================================================
@@ -929,7 +947,7 @@ static void msvcrt_sys_write(int fd, const char* p, long long n)
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)2), "D"((long long)fd), "S"((long long)p), "d"(n)
+                     : "a"((long long)2) /* SYS_WRITE */, "D"((long long)fd), "S"((long long)p), "d"(n)
                      : "memory");
 }
 
@@ -955,7 +973,8 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, vo
         long long rv;
         __asm__ volatile("int $0x80"
                          : "=a"(rv)
-                         : "a"((long long)43), "D"(fp->handle), "S"((long long)ptr), "d"((long long)total)
+                         : "a"((long long)43) /* SYS_FILE_WRITE */, "D"(fp->handle), "S"((long long)ptr),
+                           "d"((long long)total)
                          : "memory");
         if (rv <= 0)
         {

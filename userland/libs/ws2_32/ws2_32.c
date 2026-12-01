@@ -108,7 +108,7 @@ static long long ws2_op(long long op, long long a1, long long a2, long long a3, 
                      "mov %7, %%r9\n\t"
                      "int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)153), "D"(op), "S"(a1), "d"(a2), "r"(a3), "r"(a4), "r"(a5)
+                     : "a"((long long)153) /* SYS_SOCKET_OP */, "D"(op), "S"(a1), "d"(a2), "r"(a3), "r"(a4), "r"(a5)
                      : "r10", "r8", "r9", "memory");
     return rv;
 }
@@ -724,7 +724,10 @@ typedef struct
 static void* ws2_alloc(unsigned long bytes)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
+                     : "memory");
     return (void*)rv;
 }
 
@@ -733,7 +736,10 @@ static void ws2_free(void* p)
     if (p == (void*)0)
         return;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)p) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
+                     : "memory");
 }
 
 /* SYS_SLEEP_MS (19): suspend the calling thread for `ms`
@@ -741,14 +747,17 @@ static void ws2_free(void* p)
 static void ws2_sleep_ms(unsigned long ms)
 {
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)19), "D"((long long)ms) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)ms)
+                     : "memory");
 }
 
 /* SYS_NOW_NS (18): nanoseconds since boot. */
 static unsigned long long ws2_now_ns(void)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) /* SYS_NOW_NS */ : "memory");
     return (unsigned long long)rv;
 }
 
@@ -762,7 +771,10 @@ static void ws2_event_set(void* handle)
     if (handle == (void*)0)
         return;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)31), "D"((long long)handle) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)handle)
+                     : "memory");
 }
 
 static long long ws2_event_wait(void* handle, unsigned long timeout_ms)
@@ -770,7 +782,7 @@ static long long ws2_event_wait(void* handle, unsigned long timeout_ms)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)33), "D"((long long)handle), "S"((long long)timeout_ms)
+                     : "a"((long long)33) /* SYS_EVENT_WAIT */, "D"((long long)handle), "S"((long long)timeout_ms)
                      : "memory");
     return rv;
 }
@@ -1168,7 +1180,10 @@ __declspec(dllexport) int WSAEnumNetworkEvents(SOCKET s, WSAEVENT_t e, void* lpN
     if (e != (WSAEVENT_t)0)
     {
         long long discard;
-        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)32), "D"((long long)e) : "memory");
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)32) /* SYS_EVENT_RESET */, "D"((long long)e)
+                         : "memory");
     }
     return 0;
 }
@@ -1448,8 +1463,8 @@ static void ws2_post_message(void* hwnd, unsigned msg, unsigned long long wparam
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)64), "D"((long long)(unsigned long long)hwnd), "S"((long long)msg),
-                       "d"((long long)wparam), "r"(r10_l)
+                     : "a"((long long)64) /* SYS_WIN_POST_MSG */, "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)msg), "d"((long long)wparam), "r"(r10_l)
                      : "memory");
 }
 
@@ -1563,8 +1578,8 @@ __declspec(dllexport) INT WSAAsyncSelect(SOCKET s, void* hWnd, unsigned wMsg, lo
         long long h;
         __asm__ volatile("int $0x80"
                          : "=a"(h)
-                         : "a"((long long)45), "D"((long long)(unsigned long long)&ws2_async_select_thread),
-                           "S"((long long)0)
+                         : "a"((long long)45) /* SYS_THREAD_CREATE */,
+                           "D"((long long)(unsigned long long)&ws2_async_select_thread), "S"((long long)0)
                          : "memory");
         /* GAP: a failed spawn leaves the registration recorded but
          *   unserviced; the next WSAAsyncSelect call retries the spawn. A
