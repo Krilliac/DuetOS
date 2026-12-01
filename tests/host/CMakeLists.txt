@@ -1787,6 +1787,16 @@ target_sources(test_browser_tab_strip PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
 )
 
+# Browser Aurora Light/Dark theme cohesion, DockSurface header controls &
+# dock/float toggle, interactive Library dock layout/hit-testing, and
+# DownloadLog formatting (apps/browser/{tokens.h,dock_surface,start_page,tab_strip}).
+add_host_test(browser_library_theme)
+target_sources(test_browser_library_theme PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+)
+
 # Red-team / purple-team / GUI-fuzz / auth-pentest harness contracts
 # (diag/runtime_checker.h, security/{attack_sim,purple_team,gui_fuzz,auth_pentest}.h).
 add_host_test(redteam_purple_contract)

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/browser/tokens.h"
 #include "drivers/video/app_widgets/widget.h" // Rect
 #include "util/types.h"
 
@@ -53,6 +54,7 @@ struct StartPage
     Rect PromptRect(const Rect& content) const;
     Rect TileRect(duetos::u32 i, const Rect& content) const;
     StartHit HitTest(const Rect& content, duetos::u32 cx, duetos::u32 cy) const;
+    duetos::u32 TileAccentForPalette(duetos::u32 i, const tokens::BrowserPalette& pal) const;
 };
 
 void StartPageSelfTest();
