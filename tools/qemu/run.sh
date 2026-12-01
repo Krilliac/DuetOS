@@ -34,7 +34,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 readonly SCRIPT_DIR REPO_ROOT
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
-BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
+BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
 # DUETOS_SMOKE_ISO swaps the canonical ISO out for a per-call
 # sidecar (built by ctest-boot-smoke.sh with `pe-smokes=1` baked
 # into the cmdline). Keeps the canonical grub.cfg untouched while

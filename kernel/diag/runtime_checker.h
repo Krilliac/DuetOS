@@ -323,6 +323,60 @@ const char* HealthResponseName(HealthResponse r);
 /// `Report` after counters + logging are updated.
 HealthResponse ResponseFor(HealthIssue issue);
 
+/// Return true iff `issue` is permitted to be downgraded from Panic to
+/// LogOnly by an active `RuntimeCheckerPanicSuppressGuard_ForAttackSim`.
+/// Strictly restricted to the two AttackSim probes that intentionally
+/// exercise Panic-class detectors (`KernelTextModified` and
+/// `StackCanaryZero`). Allocator/frame/feature-control panics are NEVER
+/// suppressible.
+constexpr bool RuntimeCheckerIsSuppressibleForAttackSim(HealthIssue issue)
+{
+    return issue == HealthIssue::KernelTextModified || issue == HealthIssue::StackCanaryZero;
+}
+
+/// Compute the effective report response given an optional AttackSim
+/// suppression target. Production `ResponseFor(issue)` is unchanged;
+/// suppression only applies when `suppressed_issue == issue` AND
+/// `RuntimeCheckerIsSuppressibleForAttackSim(issue)` is true.
+constexpr HealthResponse RuntimeCheckerEffectiveResponse(HealthIssue issue, HealthResponse base_response,
+                                                         HealthIssue suppressed_issue)
+{
+    if (base_response == HealthResponse::Panic && suppressed_issue == issue &&
+        RuntimeCheckerIsSuppressibleForAttackSim(issue))
+    {
+        return HealthResponse::LogOnly;
+    }
+    return base_response;
+}
+
+/// Tightly-scoped RAII guard used ONLY by `AttackSimRun` while running
+/// the `.text` patch / branch-NOP / stack-canary simulations so the real
+/// detector runs, logs, posts FMA ereports, and increments counters
+/// without halting the kernel mid-suite. Restores the prior suppression
+/// state unconditionally on scope exit; production `ResponseFor(issue)`
+/// always remains `HealthResponse::Panic`.
+class RuntimeCheckerPanicSuppressGuard_ForAttackSim
+{
+  public:
+    explicit RuntimeCheckerPanicSuppressGuard_ForAttackSim(HealthIssue issue);
+    ~RuntimeCheckerPanicSuppressGuard_ForAttackSim();
+
+    RuntimeCheckerPanicSuppressGuard_ForAttackSim(const RuntimeCheckerPanicSuppressGuard_ForAttackSim&) = delete;
+    RuntimeCheckerPanicSuppressGuard_ForAttackSim& operator=(const RuntimeCheckerPanicSuppressGuard_ForAttackSim&) =
+        delete;
+    RuntimeCheckerPanicSuppressGuard_ForAttackSim(RuntimeCheckerPanicSuppressGuard_ForAttackSim&&) = delete;
+    RuntimeCheckerPanicSuppressGuard_ForAttackSim& operator=(RuntimeCheckerPanicSuppressGuard_ForAttackSim&&) = delete;
+
+  private:
+    HealthIssue m_previous;
+};
+
+/// Exercise the real stack-canary zero detector on a supplied guard
+/// value without mutating the live SMP-shared `__stack_chk_guard`.
+/// Intended strictly for `AttackStackCanaryZero` under an active
+/// `RuntimeCheckerPanicSuppressGuard_ForAttackSim(HealthIssue::StackCanaryZero)`.
+bool RuntimeCheckerProbeCanaryValue_ForAttackSim(u64 guard_value);
+
 struct HealthReport
 {
     u64 scans_run;

@@ -2,6 +2,9 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#ifndef DUETOS_HOST_TEST
+#include "drivers/video/framebuffer.h"
+#endif
 #include "log/klog.h"
 
 namespace duetos::drivers::gpu
@@ -82,13 +85,25 @@ VbeCaps VbeQuery()
     c.enabled = (Read(kVbeIdxEnable) & kVbeEnEnabled) != 0;
 
     // Query maxes: set ENABLE.GETCAPS=1, read xres/yres/bpp
-    // (those registers now return maxima), then clear the bit.
+    // (those registers now return maxima), then restore ENABLE.
+    // Always preserve kVbeEnNoClearMem when re-enabling so QEMU
+    // -vga std / Bochs never wipes live VRAM to black, and drop
+    // the compositor's presented-frame snapshot so diff-elision
+    // cannot assume stale pixels survived a VBE toggle.
     const u16 saved_enable = Read(kVbeIdxEnable);
     Write(kVbeIdxEnable, kVbeEnGetCaps);
     c.max_xres = Read(kVbeIdxXres);
     c.max_yres = Read(kVbeIdxYres);
     c.max_bpp = Read(kVbeIdxBpp);
-    Write(kVbeIdxEnable, saved_enable);
+    const u16 restore_enable =
+        (saved_enable & kVbeEnEnabled) != 0 ? u16(saved_enable | kVbeEnNoClearMem) : saved_enable;
+    Write(kVbeIdxEnable, restore_enable);
+#ifndef DUETOS_HOST_TEST
+    if ((saved_enable & kVbeEnEnabled) != 0)
+    {
+        duetos::drivers::video::FramebufferDropSnapshot();
+    }
+#endif
 
     return c;
 }
@@ -146,14 +161,23 @@ bool VbeSetEnabled(bool enable)
     const u16 cur = Read(kVbeIdxEnable);
     u16 next = cur;
     if (enable)
-        next |= kVbeEnEnabled;
+    {
+        if ((cur & kVbeEnEnabled) != 0)
+            return true; // idempotent
+        // Preserve live VRAM across re-enable (DPMS unblank / resume).
+        next |= u16(kVbeEnEnabled | kVbeEnNoClearMem);
+    }
     else
+    {
+        if ((cur & kVbeEnEnabled) == 0)
+            return true; // idempotent
         next &= u16(~kVbeEnEnabled);
-
-    if (next == cur)
-        return true; // idempotent
+    }
 
     Write(kVbeIdxEnable, next);
+#ifndef DUETOS_HOST_TEST
+    duetos::drivers::video::FramebufferDropSnapshot();
+#endif
     const u16 got = Read(kVbeIdxEnable);
 
     arch::SerialWrite("[bochs-vbe] set-enabled requested=");

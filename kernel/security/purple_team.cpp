@@ -10,6 +10,7 @@
 #include "security/purple_team.h"
 
 #include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "security/canary.h"
 #include "sync/spinlock.h"
 #include "time/timekeeper.h"
@@ -22,6 +23,65 @@ namespace
 
 constinit ScorecardSummary g_last{};
 constinit sync::SpinLock g_lock{};
+constinit sync::SpinLock g_selftest_lock{};
+constinit bool g_selftest_in_progress = false;
+
+class SelfTestClaim
+{
+  public:
+    SelfTestClaim() : m_claimed(false)
+    {
+        sync::SpinLockGuard guard{g_selftest_lock};
+        if (!g_selftest_in_progress)
+        {
+            g_selftest_in_progress = true;
+            m_claimed = true;
+        }
+    }
+
+    ~SelfTestClaim()
+    {
+        if (m_claimed)
+        {
+            sync::SpinLockGuard guard{g_selftest_lock};
+            g_selftest_in_progress = false;
+        }
+    }
+
+    SelfTestClaim(const SelfTestClaim&) = delete;
+    SelfTestClaim& operator=(const SelfTestClaim&) = delete;
+
+    bool claimed() const { return m_claimed; }
+
+  private:
+    bool m_claimed;
+};
+
+void SerialWriteU64Dec(u64 v)
+{
+    char buf[24];
+    u32 n = 0;
+    if (v == 0)
+    {
+        buf[n++] = '0';
+    }
+    else
+    {
+        char tmp[24];
+        u32 t = 0;
+        while (v != 0)
+        {
+            tmp[t++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+        while (t > 0)
+        {
+            buf[n++] = tmp[--t];
+        }
+    }
+    buf[n] = '\0';
+    arch::SerialWrite(buf);
+}
 
 // Walk the ring counting how many events of `kind` appear with
 // uptime_ns >= since_ns. Used to count runbook-emitted /
@@ -58,7 +118,15 @@ ScorecardSummary PurpleTeamRunAll()
 
     EventRingPublishKind(EventKind::AttackSimRun, 0, 0, 0, "begin");
 
-    AttackSimRun();
+    if (!AttackSimTryRun())
+    {
+        ScorecardSummary busy{};
+        busy.run_start_ns = start_ns;
+        busy.run_end_ns = time::MonotonicNs();
+        busy.ran_to_completion = false;
+        arch::SerialWrite("[purple] scorecard skipped: AttackSimRun already in progress\n");
+        return busy;
+    }
 
     const u64 end_ns = time::MonotonicNs();
     const EventRingStats after = EventRingStatsRead();
@@ -78,8 +146,7 @@ ScorecardSummary PurpleTeamRunAll()
     s.run_end_ns = end_ns;
     s.ran_to_completion = (as.count > 0);
 
-    const u64 effective = (as.count > as.skipped) ? (as.count - as.skipped) : 0;
-    s.coverage_pct = (effective == 0) ? 0u : static_cast<u32>((as.passed * 100ULL) / effective);
+    s.coverage_pct = PurpleTeamComputeCoveragePct(as.count, as.passed, as.skipped);
 
     {
         sync::SpinLockGuard guard{g_lock};
@@ -90,47 +157,58 @@ ScorecardSummary PurpleTeamRunAll()
     return s;
 }
 
-const ScorecardSummary& PurpleTeamLastSummary()
+ScorecardSummary PurpleTeamLastSummary()
 {
-    // The accessor is read-only; we serve the storage directly
-    // (a torn read would only show a partially-written ScorecardSummary,
-    // which is fine for an operator-facing diagnostic — never used
-    // for control flow).
+    sync::SpinLockGuard guard{g_lock};
     return g_last;
 }
 
 void PurpleTeamReport(const ScorecardSummary& s)
 {
-    arch::SerialWrite("[purple] scorecard:\n");
-    arch::SerialWrite("[purple]   attacks: run=");
-    arch::SerialWriteHex(s.attacks_run);
-    arch::SerialWrite(" passed=");
-    arch::SerialWriteHex(s.attacks_passed);
-    arch::SerialWrite(" failed=");
-    arch::SerialWriteHex(s.attacks_failed);
-    arch::SerialWrite(" skipped=");
-    arch::SerialWriteHex(s.attacks_skipped);
-    arch::SerialWrite("\n");
-
-    arch::SerialWrite("[purple]   events: observed=");
-    arch::SerialWriteHex(s.events_observed);
-    arch::SerialWrite(" dropped=");
-    arch::SerialWriteHex(s.events_dropped);
-    arch::SerialWrite(" runbooks=");
-    arch::SerialWriteHex(s.runbooks_emitted);
-    arch::SerialWrite(" policy_changes=");
-    arch::SerialWriteHex(s.policy_changes_seen);
-    arch::SerialWrite("\n");
-
-    arch::SerialWrite("[purple]   timing: start_ns=");
-    arch::SerialWriteHex(s.run_start_ns);
-    arch::SerialWrite(" end_ns=");
-    arch::SerialWriteHex(s.run_end_ns);
-    arch::SerialWrite("\n");
-
-    arch::SerialWrite("[purple]   coverage: ");
-    arch::SerialWriteHex(static_cast<u64>(s.coverage_pct));
-    arch::SerialWrite("% (passed/effective)\n");
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[purple] scorecard (complete=");
+        arch::SerialWrite(s.ran_to_completion ? "1" : "0");
+        arch::SerialWrite("):\n");
+    }
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[purple]   attacks: run=");
+        arch::SerialWriteHex(s.attacks_run);
+        arch::SerialWrite(" passed=");
+        arch::SerialWriteHex(s.attacks_passed);
+        arch::SerialWrite(" failed=");
+        arch::SerialWriteHex(s.attacks_failed);
+        arch::SerialWrite(" skipped=");
+        arch::SerialWriteHex(s.attacks_skipped);
+        arch::SerialWrite("\n");
+    }
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[purple]   events: observed=");
+        arch::SerialWriteHex(s.events_observed);
+        arch::SerialWrite(" dropped=");
+        arch::SerialWriteHex(s.events_dropped);
+        arch::SerialWrite(" runbooks=");
+        arch::SerialWriteHex(s.runbooks_emitted);
+        arch::SerialWrite(" policy_changes=");
+        arch::SerialWriteHex(s.policy_changes_seen);
+        arch::SerialWrite("\n");
+    }
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[purple]   timing: start_ns=");
+        arch::SerialWriteHex(s.run_start_ns);
+        arch::SerialWrite(" end_ns=");
+        arch::SerialWriteHex(s.run_end_ns);
+        arch::SerialWrite("\n");
+    }
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[purple]   coverage: ");
+        SerialWriteU64Dec(static_cast<u64>(s.coverage_pct));
+        arch::SerialWrite("% (passed/effective)\n");
+    }
 }
 
 void PurpleTeamSelfTest()
@@ -149,9 +227,13 @@ void PurpleTeamSelfTest()
     const u64 phase1_observed = mid.published_total - before.published_total;
     if (phase1_observed != 5)
     {
-        arch::SerialWrite("[purple] self-test FAIL: phase1 events_observed=");
-        arch::SerialWriteHex(phase1_observed);
-        arch::SerialWrite(" (expected 5)\n");
+        {
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[purple] self-test FAIL: phase1 events_observed=");
+            arch::SerialWriteHex(phase1_observed);
+            arch::SerialWrite(" (expected 5)\n");
+        }
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xA601u);
         return;
     }
 
@@ -160,16 +242,25 @@ void PurpleTeamSelfTest()
     // through a registered autostart-equivalent path. The note path
     // calls IrRunbookEmit, which itself publishes IrRunbookEmitted.
     // Expected ring delta: 1 PersistenceDrop + 1 IrRunbookEmitted.
-    const PersistenceMode saved = PersistenceModeRead();
-    PersistenceSetMode(PersistenceMode::Advisory);
-
+    // Serialize via SelfTestClaim (no spinlock held across logging/I/O).
     constexpr const char* kProbePath = "/etc/init.d/wiring-self-test";
-    const bool matched = PersistenceMatchesPath(kProbePath);
-    if (matched)
+    bool matched = false;
     {
-        (void)PersistenceNote(kProbePath, "self-test");
+        SelfTestClaim claim;
+        if (!claim.claimed())
+        {
+            arch::SerialWrite("[purple] self-test SKIP: concurrent run in progress\n");
+            return;
+        }
+        const PersistenceMode saved = PersistenceModeRead();
+        PersistenceSetMode(PersistenceMode::Advisory);
+        matched = PersistenceMatchesPath(kProbePath);
+        if (matched)
+        {
+            (void)PersistenceNote(kProbePath, "self-test");
+        }
+        PersistenceSetMode(saved);
     }
-    PersistenceSetMode(saved);
 
     const EventRingStats after = EventRingStatsRead();
     const u64 phase2_observed = after.published_total - mid.published_total;
@@ -201,15 +292,19 @@ void PurpleTeamSelfTest()
     }
     else
     {
-        arch::SerialWrite("[purple] self-test FAIL: phase2 matched=");
-        arch::SerialWriteHex(matched ? 1 : 0);
-        arch::SerialWrite(" observed=");
-        arch::SerialWriteHex(phase2_observed);
-        arch::SerialWrite(" persistence=");
-        arch::SerialWriteHex(c.persistence);
-        arch::SerialWrite(" runbook=");
-        arch::SerialWriteHex(c.runbook);
-        arch::SerialWrite("\n");
+        {
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[purple] self-test FAIL: phase2 matched=");
+            arch::SerialWriteHex(matched ? 1 : 0);
+            arch::SerialWrite(" observed=");
+            arch::SerialWriteHex(phase2_observed);
+            arch::SerialWrite(" persistence=");
+            arch::SerialWriteHex(c.persistence);
+            arch::SerialWrite(" runbook=");
+            arch::SerialWriteHex(c.runbook);
+            arch::SerialWrite("\n");
+        }
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 0xA602u);
     }
 }
 

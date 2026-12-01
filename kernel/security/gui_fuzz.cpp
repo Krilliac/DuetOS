@@ -3,6 +3,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
+#include "diag/boot_observe.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/cursor.h"
@@ -41,115 +42,6 @@ struct Config
 };
 
 Config g_cfg = {};
-
-// Linear cmdline scan: `key=value` → copy value into out. Mirrors
-// the helper in diag/stress_driver.cpp; kept local to avoid
-// widening the cmdline surface for a debug-only consumer.
-bool CmdlineGet(const char* cmdline, const char* key, char* out, duetos::u32 cap)
-{
-    if (cmdline == nullptr || out == nullptr || cap == 0)
-    {
-        return false;
-    }
-    out[0] = '\0';
-    const char* p = cmdline;
-    while (*p != '\0')
-    {
-        while (*p == ' ' || *p == '\t')
-        {
-            ++p;
-        }
-        if (*p == '\0')
-        {
-            break;
-        }
-        const char* tok = p;
-        while (*p != '\0' && *p != ' ' && *p != '\t')
-        {
-            ++p;
-        }
-        const char* k = key;
-        const char* q = tok;
-        while (*k != '\0' && q < p && *q == *k)
-        {
-            ++k;
-            ++q;
-        }
-        if (*k == '\0' && q < p && *q == '=')
-        {
-            ++q;
-            duetos::u32 n = 0;
-            while (q < p && n + 1 < cap)
-            {
-                out[n++] = *q++;
-            }
-            out[n] = '\0';
-            return true;
-        }
-        // Bare token form (`gui-fuzz` with no `=value`).
-        if (*k == '\0' && q == p)
-        {
-            out[0] = '\0';
-            return true;
-        }
-    }
-    return false;
-}
-
-bool ParseU64(const char* s, duetos::u64* out)
-{
-    if (s == nullptr || s[0] == '\0')
-    {
-        return false;
-    }
-    duetos::u64 v = 0;
-    for (duetos::u32 i = 0; s[i] != '\0'; ++i)
-    {
-        char c = s[i];
-        duetos::u64 d;
-        if (c >= '0' && c <= '9')
-        {
-            d = static_cast<duetos::u64>(c - '0');
-        }
-        else if (c >= 'a' && c <= 'f')
-        {
-            d = static_cast<duetos::u64>(c - 'a' + 10);
-        }
-        else if (c >= 'A' && c <= 'F')
-        {
-            d = static_cast<duetos::u64>(c - 'A' + 10);
-        }
-        else
-        {
-            return false;
-        }
-        // Decimal unless it has a hex digit; ParseU64 is only used
-        // for the seed (any base) and secs (decimal) — treat all
-        // input as base-16-safe by scaling on the digit set seen.
-        v = v * 16 + d;
-    }
-    *out = v;
-    return true;
-}
-
-bool ParseU32Dec(const char* s, duetos::u32* out)
-{
-    if (s == nullptr || s[0] == '\0')
-    {
-        return false;
-    }
-    duetos::u32 v = 0;
-    for (duetos::u32 i = 0; s[i] != '\0'; ++i)
-    {
-        if (s[i] < '0' || s[i] > '9')
-        {
-            return false;
-        }
-        v = v * 10 + static_cast<duetos::u32>(s[i] - '0');
-    }
-    *out = v;
-    return true;
-}
 
 // xorshift64* — deterministic so a crashing run reproduces from
 // the logged seed.
@@ -285,17 +177,63 @@ const duetos::u16 kKeyPool[] = {
 constexpr duetos::u32 kKeyPoolN = sizeof(kKeyPool) / sizeof(kKeyPool[0]);
 
 // Walk the cursor toward an absolute target with a few injected
-// relative packets, exercising the move path along the way.
+// relative packets, exercising the move path along the way. Distributes
+// any integer-division remainder on the final step so short moves
+// (`|dx| < 4`) are not silently truncated to zero.
 void MoveToward(duetos::u32 tx, duetos::u32 ty)
 {
     duetos::u32 cx = 0, cy = 0;
     duetos::drivers::video::CursorPosition(&cx, &cy);
-    duetos::i32 dx = static_cast<duetos::i32>(tx) - static_cast<duetos::i32>(cx);
-    duetos::i32 dy = static_cast<duetos::i32>(ty) - static_cast<duetos::i32>(cy);
+    const duetos::i32 dx = static_cast<duetos::i32>(tx) - static_cast<duetos::i32>(cx);
+    const duetos::i32 dy = static_cast<duetos::i32>(ty) - static_cast<duetos::i32>(cy);
+    const duetos::i32 qx = dx / 4;
+    const duetos::i32 qy = dy / 4;
+    const duetos::i32 rx = dx - qx * 4;
+    const duetos::i32 ry = dy - qy * 4;
     for (duetos::u32 step = 0; step < 4; ++step)
     {
-        InjectMouse(dx / 4, dy / 4, 0, 0);
+        const duetos::i32 sx = qx + ((step == 3) ? rx : 0);
+        const duetos::i32 sy = qy + ((step == 3) ? ry : 0);
+        if (sx != 0 || sy != 0)
+        {
+            InjectMouse(sx, sy, 0, 0);
+        }
     }
+}
+
+// Clear both login fields before attempting re-login so stray fuzz
+// keystrokes left in username/password cannot wedge the login gate.
+// Pace injections every 8 keys so the 32-slot kbd injection ring never
+// overflows while draining.
+void ClearLoginFieldsPaced()
+{
+    InjectKey(duetos::drivers::input::kKeyEsc, 0);
+    duetos::sched::SchedSleepTicks(1);
+    for (duetos::u32 field = 0; field < 2; ++field)
+    {
+        for (duetos::u32 i = 0; i < 64; ++i)
+        {
+            InjectKey(duetos::drivers::input::kKeyBackspace, 0);
+            if (((i + 1) & 0x7u) == 0)
+            {
+                duetos::sched::SchedSleepTicks(1);
+            }
+        }
+        InjectKey(duetos::drivers::input::kKeyTab, 0);
+        duetos::sched::SchedSleepTicks(1);
+    }
+}
+
+[[noreturn]] void FailClosed(const char* msg)
+{
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] FAIL — ");
+        SerialWrite(msg);
+        SerialWrite("\n");
+    }
+    duetos::arch::TestExit(
+        duetos::diag::EncodeExit(duetos::diag::BootExitCode::PhaseInitFail, duetos::diag::BootPhaseCurrent()));
 }
 
 [[noreturn]] void Runner(void*)
@@ -304,17 +242,20 @@ void MoveToward(duetos::u32 tx, duetos::u32 ty)
 
     g_rng = g_cfg.seed != 0 ? g_cfg.seed : 0x9E3779B97F4A7C15ULL;
 
-    SerialWrite("[gui-fuzz] start secs=");
-    SerialU64(g_cfg.secs);
-    SerialWrite(" seed=");
-    SerialU64(g_cfg.seed);
-    SerialWrite("\n");
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] start secs=");
+        SerialU64(g_cfg.secs);
+        SerialWrite(" seed=");
+        SerialU64(g_cfg.seed);
+        SerialWrite("\n");
+    }
 
     // Wait for the login session to open. Pair with autologin=1 so
-    // this resolves in the first second; bail loud after ~15s so a
-    // boot-ordering regression is obvious rather than silently
-    // fuzzing nothing.
-    for (duetos::u32 waited = 0; waited < 1500; ++waited)
+    // this resolves in the first second; bail loud after ~30s (safe
+    // under slow TCG + selftests) with a non-PASS exit code so CI
+    // never misreads a login-gate wedge as green.
+    for (duetos::u32 waited = 0; waited < 3000; ++waited)
     {
         if (!LoginIsActive())
         {
@@ -324,18 +265,24 @@ void MoveToward(duetos::u32 tx, duetos::u32 ty)
     }
     if (LoginIsActive())
     {
-        SerialWrite("[gui-fuzz] FAIL — login session never opened (need autologin=1)\n");
-        duetos::arch::TestExit(0x10);
+        FailClosed("login session never opened (need autologin=1)");
     }
 
     const auto fb = duetos::drivers::video::FramebufferGet();
-    const duetos::u32 w = fb.width != 0 ? fb.width : 1024;
-    const duetos::u32 h = fb.height != 0 ? fb.height : 768;
-    SerialWrite("[gui-fuzz] desktop up fb=");
-    SerialU64(w);
-    SerialWrite("x");
-    SerialU64(h);
-    SerialWrite("\n");
+    if (!duetos::drivers::video::FramebufferAvailable() || fb.width == 0 || fb.height == 0)
+    {
+        FailClosed("no framebuffer attached (missing GRUB gfxmode/gfxpayload)");
+    }
+    const duetos::u32 w = fb.width;
+    const duetos::u32 h = fb.height;
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] desktop up fb=");
+        SerialU64(w);
+        SerialWrite("x");
+        SerialU64(h);
+        SerialWrite("\n");
+    }
 
     const duetos::u64 start = duetos::arch::TimerTicks();
     const duetos::u64 deadline = start + static_cast<duetos::u64>(g_cfg.secs) * 100ULL;
@@ -473,16 +420,19 @@ void MoveToward(duetos::u32 tx, duetos::u32 ty)
         }
 
         // Re-entered the login gate (a Ctrl+Alt path or screensaver
-        // armed it)? Type the seeded default creds to climb back to
-        // the desktop instead of fuzzing the gate for the remainder.
+        // armed it)? Clear any stray fuzz characters from both fields
+        // first, then type the seeded default creds to climb back to
+        // the desktop instead of wedging on the login gate.
         if (LoginIsActive())
         {
+            ClearLoginFieldsPaced();
             const char* u = "admin";
             for (duetos::u32 i = 0; u[i] != '\0'; ++i)
             {
                 InjectKey(static_cast<duetos::u16>(u[i]), 0);
             }
             InjectKey(duetos::drivers::input::kKeyTab, 0);
+            duetos::sched::SchedSleepTicks(1);
             for (duetos::u32 i = 0; u[i] != '\0'; ++i)
             {
                 InjectKey(static_cast<duetos::u16>(u[i]), 0);
@@ -496,32 +446,38 @@ void MoveToward(duetos::u32 tx, duetos::u32 ty)
             duetos::u32 cx = 0, cy = 0;
             duetos::drivers::video::CursorPosition(&cx, &cy);
             const auto heap = duetos::mm::KernelHeapStatsRead();
-            SerialWrite("[gui-fuzz] t=");
-            SerialU64((duetos::arch::TimerTicks() - start) / 100);
-            SerialWrite("s iters=");
-            SerialU64(iters);
-            SerialWrite(" cursor=");
-            SerialU64(cx);
-            SerialWrite(",");
-            SerialU64(cy);
-            SerialWrite(" heap_KiB=");
-            SerialU64(heap.used_bytes / 1024);
-            SerialWrite("\n");
+            {
+                duetos::arch::SerialLineGuard guard;
+                SerialWrite("[gui-fuzz] t=");
+                SerialU64((duetos::arch::TimerTicks() - start) / 100);
+                SerialWrite("s iters=");
+                SerialU64(iters);
+                SerialWrite(" cursor=");
+                SerialU64(cx);
+                SerialWrite(",");
+                SerialU64(cy);
+                SerialWrite(" heap_KiB=");
+                SerialU64(heap.used_bytes / 1024);
+                SerialWrite("\n");
+            }
             next_progress += 200;
         }
     }
 
     const auto heap = duetos::mm::KernelHeapStatsRead();
-    SerialWrite("[gui-fuzz] complete iters=");
-    SerialU64(iters);
-    SerialWrite(" heap_KiB=");
-    SerialU64(heap.used_bytes / 1024);
-    SerialWrite("\n");
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] complete iters=");
+        SerialU64(iters);
+        SerialWrite(" heap_KiB=");
+        SerialU64(heap.used_bytes / 1024);
+        SerialWrite("\n");
+    }
 
     // Deterministic teardown so a headless run terminates instead
-    // of idling to the outer wallclock cap. 0x10 = the CI "sentinel
-    // reached cleanly" status (QEMU exit 0x21).
-    duetos::arch::TestExit(0x10);
+    // of idling to the outer wallclock cap. kGuiFuzzExitPass (0x10)
+    // = the CI "sentinel reached cleanly" status (QEMU exit 0x21).
+    duetos::arch::TestExit(kGuiFuzzExitPass);
 }
 
 } // namespace
@@ -534,24 +490,24 @@ void GuiFuzzArm(const char* cmdline)
     }
 
     char value[24] = {};
-    if (!CmdlineGet(cmdline, "gui-fuzz", value, sizeof(value)))
+    if (!GuiFuzzCmdlineGet(cmdline, "gui-fuzz", value, sizeof(value)))
     {
         return;
     }
     if (value[0] != '\0')
     {
         duetos::u32 secs = g_cfg.secs;
-        if (ParseU32Dec(value, &secs) && secs != 0)
+        if (GuiFuzzParseU32Dec(value, &secs) && secs != 0)
         {
             g_cfg.secs = secs;
         }
     }
 
-    char seed[24] = {};
-    if (CmdlineGet(cmdline, "gui-fuzz-seed", seed, sizeof(seed)))
+    char seed[32] = {};
+    if (GuiFuzzCmdlineGet(cmdline, "gui-fuzz-seed", seed, sizeof(seed)))
     {
         duetos::u64 s = g_cfg.seed;
-        if (ParseU64(seed, &s) && s != 0)
+        if (GuiFuzzParseSeed(seed, &s) && s != 0)
         {
             g_cfg.seed = s;
         }

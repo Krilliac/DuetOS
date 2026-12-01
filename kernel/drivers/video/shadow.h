@@ -24,7 +24,7 @@ namespace duetos::drivers::video
 {
 
 // Paint a soft drop-shadow OUTSIDE the rect [(x, y) .. (x+w, y+h)].
-// `radius` is the bloom distance in pixels (clamped to [8, 48] —
+// `radius` is the bloom distance in pixels (clamped to [4, 48] —
 // 0 is a no-op for the "no shadow" case). `opacity` scales the
 // atlas alpha (0 = invisible, 255 = full strength). `colour` is
 // the shadow tint as 0x00RRGGBB; the alpha channel is supplied by
@@ -41,6 +41,13 @@ void RenderSoftShadow(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 co
 // stroke is opaque; pass the focused accent colour as
 // `stroke_colour`. No-op cases match the plain variant.
 void RenderSoftShadowWithStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour);
+
+// Rounded-corner sibling of `RenderSoftShadowWithStroke`. When
+// `corner_radius > 0`, strokes the 1-px focus ring with
+// `FramebufferDrawRoundRect` so rounded Aurora controls and windows
+// receive a continuous focus outline without square corner artefacts.
+void RenderSoftShadowWithRoundStroke(i32 x, i32 y, u32 w, u32 h, u32 radius, u8 opacity, u32 colour, u32 stroke_colour,
+                                     u32 corner_radius);
 
 // Boot self-test. Verifies atlas size invariant (must be 32),
 // opacity scales linearly (alpha at opacity=128 is ~half the

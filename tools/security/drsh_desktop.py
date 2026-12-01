@@ -17,6 +17,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Sequence
 
+_SECURITY_DIR = Path(__file__).resolve().parent
+if str(_SECURITY_DIR) not in sys.path:
+    sys.path.insert(0, str(_SECURITY_DIR))
+
 from drsh_wire import (
     CH_DESKTOP,
     FRAME_CHANNEL_CLOSE,
@@ -153,15 +157,18 @@ def _png_chunk(kind: bytes, data: bytes) -> bytes:
 
 
 def write_png(path: Path, frame: DesktopFrame) -> str:
+    # DuetOS framebuffers are 32-bpp BGRX/XRGB where byte 3 is padding (0x00),
+    # not coverage alpha. Encode 24-bit RGB (color_type=2) so screenshots never
+    # render fully transparent when the X byte is zero.
     rows = bytearray()
     for y in range(frame.height):
         rows.append(0)  # PNG filter type: None
         start = y * frame.width * 4
         row = frame.bgra[start : start + frame.width * 4]
         for x in range(0, len(row), 4):
-            blue, green, red, alpha = row[x : x + 4]
-            rows.extend((red, green, blue, alpha))
-    ihdr = struct.pack(">IIBBBBB", frame.width, frame.height, 8, 6, 0, 0, 0)
+            blue, green, red, _pad_alpha = row[x : x + 4]
+            rows.extend((red, green, blue))
+    ihdr = struct.pack(">IIBBBBB", frame.width, frame.height, 8, 2, 0, 0, 0)
     encoded = b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
     encoded += _png_chunk(b"IDAT", zlib.compress(bytes(rows), level=6))
     encoded += _png_chunk(b"IEND", b"")

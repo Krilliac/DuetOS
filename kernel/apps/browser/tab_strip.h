@@ -5,11 +5,11 @@
 
 /*
  * DuetOS browser — TabStrip: the Chrome-style tab model + layout math +
- * hit-testing for the shell redesign (Phase 1). Real multi-tab (a live
- * render context per tab) is Phase 3; here a Tab stores url/title/scroll
- * and only the active tab's page is live at a time.
+ * hit-testing + horizontal overflow scroll arrows. Each Tab stores its
+ * url/title/accent/scrollY; the browser activates one live page at a time
+ * and swaps state when switching, opening, or closing tabs.
  *
- * Pure model + geometry — boot-self-tested, no rendering.
+ * Pure model + geometry — boot-self-tested and host-tested under ASan/UBSan.
  */
 
 namespace duetos::apps::browser
@@ -19,10 +19,11 @@ using duetos::drivers::video::app_widgets::Rect;
 constexpr duetos::u32 kTabUrlCap = 256;
 constexpr duetos::u32 kTabTitleCap = 64;
 constexpr duetos::u32 kMaxTabs = 16;
-constexpr duetos::u32 kTabMin = 120; // shrink floor; beyond this the strip clips (GAP: no scroll)
+constexpr duetos::u32 kTabMin = 120; // shrink floor; beyond this the strip enables scroll arrows
 constexpr duetos::u32 kTabMax = 160;
 constexpr duetos::u32 kNewBtnW = 26;
 constexpr duetos::u32 kTabCloseW = 16;
+constexpr duetos::u32 kTabScrollBtnW = 20;
 
 // Identity accent (dual-accent DuetOS touch): teal = native, amber = doc.
 enum class TabAccent : duetos::u8
@@ -38,7 +39,7 @@ struct Tab
     char title[kTabTitleCap] = {};
     TabAccent accent = TabAccent::Native;
     duetos::i32 scrollY = 0;
-    bool live = false; // is this tab's page currently rendered? (one at a time, Phase 1)
+    bool live = false; // is this tab's page currently rendered?
 };
 
 enum class TabHitKind : duetos::u8
@@ -47,6 +48,8 @@ enum class TabHitKind : duetos::u8
     Tab = 1,
     NewTab = 2,
     Close = 3,
+    ScrollLeft = 4,
+    ScrollRight = 5,
 };
 
 struct TabHit
@@ -60,6 +63,7 @@ struct TabStrip
     Tab tabs[kMaxTabs] = {};
     duetos::u32 count = 0;
     duetos::u32 active = 0;
+    duetos::u32 scrollOffset = 0; // first visible tab index when overflowing
 
     // Append a tab; becomes active. Returns the new index, or `count` (no-op)
     // when full. A null/empty url is allowed (a new-tab/start-page tab).
@@ -68,9 +72,27 @@ struct TabStrip
     void CloseTab(duetos::u32 i);
     // Make tab i active (no-op if out of range).
     void Select(duetos::u32 i);
+    // Cycle active tab forward (reverse=false) or backward (reverse=true),
+    // wrapping around [0, count). Returns the resulting active index.
+    duetos::u32 CycleActive(bool reverse = false);
+    // Update tab i's url/title/accent in place (no-op if out of range).
+    void SetTabMeta(duetos::u32 i, const char* url, const char* title, TabAccent accent);
+
+    // Overflow & horizontal scroll math (safe for arbitrary narrow strip widths).
+    bool HasOverflow(const Rect& strip) const;
+    duetos::u32 VisibleCapacity(const Rect& strip) const;
+    duetos::u32 MaxScrollOffset(const Rect& strip) const;
+    duetos::u32 ClampedScrollOffset(const Rect& strip) const;
+    bool CanScrollLeft(const Rect& strip) const;
+    bool CanScrollRight(const Rect& strip) const;
+    bool ScrollLeft(const Rect& strip);
+    bool ScrollRight(const Rect& strip);
+    void EnsureVisible(duetos::u32 i, const Rect& strip);
 
     // Per-tab width given the strip rect: shrink-to-fit between [kTabMin,kTabMax].
     duetos::u32 TabWidth(const Rect& strip) const;
+    Rect ScrollLeftRect(const Rect& strip) const;
+    Rect ScrollRightRect(const Rect& strip) const;
     Rect TabRect(duetos::u32 i, const Rect& strip) const;
     Rect NewTabRect(const Rect& strip) const;
     Rect CloseRect(duetos::u32 i, const Rect& strip) const;

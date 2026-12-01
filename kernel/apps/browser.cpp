@@ -313,8 +313,9 @@ constexpr u32 kFooterH = 12U;
 // painted in [cy, cy+kTabStripH].
 constexpr u32 kTabStripH = 30U;
 
-// Live tab model (Phase 1: one page rendered at a time; the active tab
-// tracks the current URL/title — real per-tab render contexts are Phase 3).
+// Live tab model: one page rendered at a time; switching/closing/opening
+// tabs persists per-tab URL, title, accent, and scrollY and activates the
+// newly selected tab cleanly.
 TabStrip g_tabs;
 // Unified omnibox + the two dockable surfaces (Assistant / Library) + the
 // new-tab start page (shell redesign Phase 1).
@@ -323,6 +324,23 @@ DockSurface g_assistant;
 DockSurface g_library;
 StartPage g_startpage;
 constexpr u32 kNavBtnCount = 7U;
+
+// Hover + tab-scroll state maintained by BrowserMouseInput and sampled by
+// DrawTabStrip / DrawToolbar / BrowserOnWheel under the compositor lock.
+TabHit g_hover_tab{};
+OmniHit g_hover_omni{};
+constinit bool g_hover_home = false;
+constinit bool g_cursor_in_tab_strip = false;
+// Scroll offset to restore on the next RenderPage after switching back to
+// a previously scrolled tab. Consumed and reset to 0 by RenderPage.
+constinit i32 g_pending_restore_scroll_y = 0;
+
+void ShowBlankTab();
+void SyncActiveTabFromState(const char* title_override = nullptr);
+void EnsureActiveTabVisible();
+void ActivateTab(u32 idx, bool save_outgoing_scroll = true);
+void RenderWelcomePage();
+bool BrowserClientRect(u32* cx, u32* cy, u32* cw, u32* ch);
 
 // ---------------------------------------------------------------
 // Privileged-Origin Mode (spec §13). The browser owns ONE per-tab arm
@@ -2400,6 +2418,71 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
 
 bool UrlIsPrivilegedOrigin(const char* url);
 
+// Iteratively find the first <title> element in `doc` and extract its
+// trimmed text into `out` (NUL-terminated). Bounded traversal (zero
+// recursion) so adversarial deep DOM trees cannot blow the kernel stack.
+void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+        return;
+    out[0] = '\0';
+    if (doc == nullptr)
+        return;
+
+    const duetos::web::Node* cur = doc;
+    u32 visited = 0;
+    while (cur != nullptr && visited < duetos::web::Arena::kMaxNodes)
+    {
+        ++visited;
+        if (cur->kind == duetos::web::NodeKind::Element && cur->tag != nullptr && StrEqI(cur->tag, "title"))
+        {
+            u32 w = 0;
+            bool prev_space = true; // trim leading whitespace
+            for (const duetos::web::Node* ch = cur->firstChild; ch != nullptr && w + 1 < cap; ch = ch->nextSibling)
+            {
+                if (ch->kind != duetos::web::NodeKind::Text || ch->text == nullptr)
+                    continue;
+                for (u32 i = 0; ch->text[i] != '\0' && w + 1 < cap; ++i)
+                {
+                    const char c = ch->text[i];
+                    const bool ws = (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+                    if (ws)
+                    {
+                        if (!prev_space)
+                        {
+                            out[w++] = ' ';
+                            prev_space = true;
+                        }
+                    }
+                    else if (static_cast<u8>(c) >= 0x20 && static_cast<u8>(c) <= 0x7E)
+                    {
+                        out[w++] = c;
+                        prev_space = false;
+                    }
+                }
+            }
+            while (w > 0 && out[w - 1] == ' ')
+                --w;
+            out[w] = '\0';
+            return;
+        }
+        if (cur->firstChild != nullptr)
+        {
+            cur = cur->firstChild;
+        }
+        else
+        {
+            while (cur != nullptr && cur->nextSibling == nullptr && visited < duetos::web::Arena::kMaxNodes)
+            {
+                cur = cur->parent;
+                ++visited;
+            }
+            if (cur != nullptr)
+                cur = cur->nextSibling;
+        }
+    }
+}
+
 // RenderPage — UI-decoupled: parse, script, lay out one page and stash
 // the display list + height for DrawBody. The DOM goes in the persistent
 // render arena (so click-time handler mutations persist); styles + layout
@@ -2407,6 +2490,8 @@ bool UrlIsPrivilegedOrigin(const char* url);
 // relative <img src> resolution.
 void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
 {
+    const i32 restore_scroll = g_pending_restore_scroll_y;
+    g_pending_restore_scroll_y = 0;
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
     g_state.render_total_h = 0;
@@ -2466,6 +2551,18 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     // Style + lay out the (post-script) DOM into the layout arena.
     if (!RelayoutFromDoc(doc, viewport_w))
         return;
+
+    if (restore_scroll > 0)
+    {
+        g_state.scroll_y = (restore_scroll <= g_state.render_total_h) ? restore_scroll : g_state.render_total_h;
+    }
+
+    char html_title[kTabTitleCap];
+    ExtractHtmlTitle(doc, html_title, sizeof(html_title));
+    if (g_state.url[0] != '\0' && StrEqI(g_state.url, page_url))
+    {
+        SyncActiveTabFromState(html_title[0] != '\0' ? html_title : nullptr);
+    }
 
     g_state.render_ready = true;
 }
@@ -2940,34 +3037,309 @@ void PrivDisarm()
     Reload();
 }
 
+// ---------------------------------------------------------------
+// Geometric vector chrome glyphs (replacing ASCII '<' '>' '@' '*' 'L' ':').
+// Every glyph is pixel-aligned around centre (cx, cy) using Framebuffer
+// primitives — zero bitmap font dependency, crisp at 1x on all themes.
+// ---------------------------------------------------------------
+
+void DrawGlyphChevron(i32 cx, i32 cy, bool left, u32 rgb)
+{
+    const i32 dir = left ? 1 : -1;
+    // Two-pixel-thick 45-degree chevron pointing left or right.
+    duetos::drivers::video::FramebufferDrawLine(cx - 2 * dir, cy, cx + 2 * dir, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 1 * dir, cy, cx + 3 * dir, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 2 * dir, cy, cx + 2 * dir, cy + 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 1 * dir, cy, cx + 3 * dir, cy + 4, rgb);
+}
+
+void DrawGlyphArrowLeft(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy), 10U, 2U, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 5, cy, cx - 1, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 4, cy, cx, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 5, cy + 1, cx - 1, cy + 5, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 4, cy + 1, cx, cy + 5, rgb);
+}
+
+void DrawGlyphArrowRight(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    FramebufferFillRect(static_cast<u32>(cx - 5), static_cast<u32>(cy), 10U, 2U, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 5, cy, cx + 1, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 4, cy, cx, cy - 4, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 5, cy + 1, cx + 1, cy + 5, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 4, cy + 1, cx, cy + 5, rgb);
+}
+
+void DrawGlyphReload(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    // 285-degree clockwise arc leaving a crisp gap at top-right for arrowhead.
+    duetos::drivers::video::FramebufferStrokeArc(cx, cy, 5, -20, 290, 2U, rgb);
+    // Arrowhead at top-right of the circle.
+    FramebufferFillRect(static_cast<u32>(cx + 2), static_cast<u32>(cy - 6), 4U, 2U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx + 4), static_cast<u32>(cy - 5), 2U, 4U, rgb);
+}
+
+void DrawGlyphCloseX(i32 cx, i32 cy, i32 half, u32 rgb)
+{
+    duetos::drivers::video::FramebufferDrawLine(cx - half, cy - half, cx + half, cy + half, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - half + 1, cy - half, cx + half, cy + half - 1, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - half, cy + half, cx + half, cy - half, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - half + 1, cy + half, cx + half, cy - half + 1, rgb);
+}
+
+void DrawGlyphPlus(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 5 || cy < 5)
+        return;
+    FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy), 9U, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx), static_cast<u32>(cy - 4), 1U, 9U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy + 1), 9U, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx + 1), static_cast<u32>(cy - 4), 1U, 9U, rgb);
+}
+
+void DrawGlyphHome(i32 cx, i32 cy, u32 rgb, u32 bg)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    // Pitched roof chevron (2px thick).
+    duetos::drivers::video::FramebufferDrawLine(cx, cy - 5, cx - 6, cy, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx, cy - 4, cx - 5, cy + 1, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx, cy - 5, cx + 6, cy, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx, cy - 4, cx + 5, cy + 1, rgb);
+    // House walls + hollow door cutout.
+    FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy + 1), 9U, 5U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy + 3), 3U, 3U, bg);
+}
+
+void DrawGlyphLock(i32 cx, i32 cy, u32 rgb, u32 bg)
+{
+    if (cx < 5 || cy < 6)
+        return;
+    // Shackle U-arch on top.
+    duetos::drivers::video::FramebufferStrokeArc(cx, cy - 2, 3, 180, 180, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 3), static_cast<u32>(cy - 2), 1U, 3U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx + 3), static_cast<u32>(cy - 2), 1U, 3U, rgb);
+    // Solid rounded body + keyhole notch.
+    duetos::drivers::video::FramebufferFillRoundRect(static_cast<u32>(cx - 4), static_cast<u32>(cy), 9U, 6U, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx), static_cast<u32>(cy + 2), 1U, 2U, bg);
+}
+
+void DrawGlyphShieldAlert(i32 cx, i32 cy, u32 rgb, u32 bg)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    // Heraldic shield outline + exclamation point inside.
+    FramebufferFillRect(static_cast<u32>(cx - 5), static_cast<u32>(cy - 5), 11U, 2U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 5), static_cast<u32>(cy - 4), 2U, 5U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx + 4), static_cast<u32>(cy - 4), 2U, 5U, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 4, cy + 1, cx, cy + 6, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx - 3, cy + 1, cx, cy + 5, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 4, cy + 1, cx, cy + 6, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 3, cy + 1, cx, cy + 5, rgb);
+    // Crisp '!' mark.
+    FramebufferFillRect(static_cast<u32>(cx), static_cast<u32>(cy - 3), 1U, 4U, rgb);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy + 2), bg);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx), static_cast<u32>(cy + 3), rgb);
+}
+
+void DrawGlyphGlobe(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    duetos::drivers::video::FramebufferDrawCircle(cx, cy, 5U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy), 9U, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx), static_cast<u32>(cy - 4), 1U, 9U, rgb);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx - 2), static_cast<u32>(cy - 2), rgb);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx + 2), static_cast<u32>(cy - 2), rgb);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx - 2), static_cast<u32>(cy + 2), rgb);
+    duetos::drivers::video::FramebufferPutPixel(static_cast<u32>(cx + 2), static_cast<u32>(cy + 2), rgb);
+}
+
+void DrawGlyphSpark(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    // Crisp 4-point DuetOS Assistant star (✦).
+    FramebufferFillRect(static_cast<u32>(cx), static_cast<u32>(cy - 5), 1U, 11U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 5), static_cast<u32>(cy), 11U, 1U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy - 2), 3U, 5U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 2), static_cast<u32>(cy - 1), 5U, 3U, rgb);
+}
+
+void DrawGlyphLibrary(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 6 || cy < 6)
+        return;
+    // Three upright/stacked books on a shelf.
+    FramebufferFillRect(static_cast<u32>(cx - 5), static_cast<u32>(cy - 4), 2U, 8U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy - 5), 2U, 9U, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 3, cy - 4, cx + 5, cy + 3, rgb);
+    duetos::drivers::video::FramebufferDrawLine(cx + 4, cy - 4, cx + 6, cy + 3, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 6), static_cast<u32>(cy + 5), 13U, 1U, rgb);
+}
+
+void DrawGlyphMenuDots(i32 cx, i32 cy, u32 rgb)
+{
+    if (cx < 2 || cy < 6)
+        return;
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy - 5), 2U, 2U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy - 1), 2U, 2U, rgb);
+    FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy + 3), 2U, 2U, rgb);
+}
+
+// Draw a NUL-terminated string clipped to `max_chars` (with trailing ".." if
+// truncated) so text inside tabs and pills never spills past its container.
+void DrawClippedString(u32 x, u32 y, const char* s, u32 max_chars, u32 fg, u32 bg)
+{
+    if (s == nullptr || max_chars == 0)
+        return;
+    char buf[96];
+    const u32 cap = (max_chars < sizeof(buf) - 1U) ? max_chars : (sizeof(buf) - 1U);
+    const u32 len = StrLen(s);
+    if (len <= cap)
+    {
+        FramebufferDrawString(x, y, s, fg, bg);
+        return;
+    }
+    const u32 copy = (cap >= 3U) ? (cap - 2U) : cap;
+    for (u32 i = 0; i < copy; ++i)
+        buf[i] = s[i];
+    if (cap >= 3U)
+    {
+        buf[copy] = '.';
+        buf[copy + 1] = '.';
+        buf[copy + 2] = '\0';
+    }
+    else
+    {
+        buf[copy] = '\0';
+    }
+    FramebufferDrawString(x, y, buf, fg, bg);
+}
+
+// Dedicated Home button carved cleanly from the left edge of Omnibox::PillRect
+// when the toolbar is wide enough, leaving Omnibox geometry untouched.
+Rect HomeBtnRect(const Rect& tb)
+{
+    const Rect raw = g_omni.PillRect(tb);
+    if (raw.w < 140U)
+        return Rect{0, 0, 0, 0};
+    return Rect{raw.x, tb.y, kOmniNavW, tb.h};
+}
+
+Rect EffectivePillRect(const Rect& tb)
+{
+    const Rect raw = g_omni.PillRect(tb);
+    const Rect home = HomeBtnRect(tb);
+    if (home.w == 0)
+        return raw;
+    const u32 shift = home.w + kOmniGap;
+    return Rect{raw.x + shift, raw.y, (raw.w > shift) ? (raw.w - shift) : 0U, raw.h};
+}
+
 // Paint the Chrome-style tab strip in the top band [cy, cy+kTabStripH].
-// Active tab carries a teal top-accent; each tab a dual-accent favicon
-// chip (teal native / amber doc) + title. New-tab '+' at the end.
+// Active tab carries a teal top-accent (crimson when armed); each tab has a
+// dual-accent favicon chip, clipped title, and geometric '×' close button.
+// When tabs overflow kTabMin, '<' / '>' scroll arrows bracket the visible slice
+// and '+' stays pinned at the right edge.
 void DrawTabStrip(u32 cx, u32 cy, u32 cw)
 {
     FramebufferFillRect(cx, cy, cw, kTabStripH, tokens::kCanvas);
     const Rect strip{cx, cy, cw, kTabStripH};
     const u32 chipY = cy + (kTabStripH - 8U) / 2U;
-    for (u32 i = 0; i < g_tabs.count; ++i)
+    const i32 midY = static_cast<i32>(cy + kTabStripH / 2U);
+
+    // Overflow scroll arrows (drawn only when tabs exceed the strip width).
+    const Rect sl = g_tabs.ScrollLeftRect(strip);
+    if (sl.w > 0)
+    {
+        const bool canLeft = g_tabs.CanScrollLeft(strip);
+        const bool hovLeft = canLeft && g_hover_tab.kind == TabHitKind::ScrollLeft;
+        if (hovLeft && sl.w > 2U && sl.h > 8U)
+            duetos::drivers::video::FramebufferFillRoundRect(sl.x + 1U, sl.y + 4U, sl.w - 2U, sl.h - 8U, 4U,
+                                                             tokens::kPanelHi);
+        DrawGlyphChevron(static_cast<i32>(sl.x + sl.w / 2U), midY, /*left=*/true,
+                         hovLeft ? 0x00FFFFFFU : (canLeft ? tokens::kInk : tokens::kInkDim));
+    }
+
+    const u32 startIdx = g_tabs.HasOverflow(strip) ? g_tabs.ClampedScrollOffset(strip) : 0U;
+    for (u32 i = startIdx; i < g_tabs.count; ++i)
     {
         const Rect t = g_tabs.TabRect(i, strip);
+        if (t.w == 0)
+            break;
         const bool on = (i == g_tabs.active);
+        const bool hovTab =
+            (g_hover_tab.kind == TabHitKind::Tab || g_hover_tab.kind == TabHitKind::Close) && g_hover_tab.index == i;
+        const bool hovClose = (g_hover_tab.kind == TabHitKind::Close && g_hover_tab.index == i);
         // Privileged-Origin armed: the ACTIVE tab (the one live page) wears a
         // crimson top-accent instead of the teal one — an unspoofable signal.
         const bool armedTab = on && PrivShouldRenderArmed();
-        const u32 tabbg = on ? tokens::kPanelHi : tokens::kPanel;
+        const u32 tabbg = on ? tokens::kPanelHi : (hovTab ? 0x0018202AU : tokens::kPanel);
         const u32 tw = (t.w > 2U) ? t.w - 2U : t.w;
         duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y + 4U, tw, t.h - 4U, tokens::kRadTab, tabbg);
         if (on)
-            FramebufferFillRect(t.x, t.y + 4U, tw, 2U, armedTab ? tokens::kAccentDanger : tokens::kAccentTeal);
+            FramebufferFillRect(t.x + 2U, t.y + 4U, (tw > 4U) ? tw - 4U : tw, 2U,
+                                armedTab ? tokens::kAccentDanger : tokens::kAccentTeal);
         const u32 chip = armedTab
                              ? tokens::kAccentDanger
                              : ((g_tabs.tabs[i].accent == TabAccent::Doc) ? tokens::kAccentAmber : tokens::kAccentTeal);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x + 8U, chipY, 8U, 8U, 2U, chip);
-        FramebufferDrawString(t.x + 20U, chipY, g_tabs.tabs[i].title, on ? 0x00E3E9EFU : tokens::kInkMute, tabbg);
+        if (tw >= 18U)
+            duetos::drivers::video::FramebufferFillRoundRect(t.x + 8U, chipY, 8U, 8U, 2U, chip);
+
+        // Close button rect and title clipping.
+        const Rect cr = g_tabs.CloseRect(i, strip);
+        const u32 titleX = t.x + 20U;
+        const u32 titleRight = (cr.w > 0 && cr.x > titleX + 2U) ? (cr.x - 2U) : (t.x + tw - 4U);
+        if (titleRight > titleX)
+        {
+            const u32 maxChars = (titleRight - titleX) / 8U;
+            DrawClippedString(titleX, chipY, g_tabs.tabs[i].title, maxChars, on ? 0x00E3E9EFU : tokens::kInkMute,
+                              tabbg);
+        }
+        if (cr.w > 0 && g_tabs.count > 1)
+        {
+            const u32 bx = cr.x + 1U;
+            const u32 by = cr.y + 7U;
+            const u32 bw = (cr.w > 2U) ? (cr.w - 2U) : cr.w;
+            const u32 bh = (cr.h > 14U) ? (cr.h - 14U) : cr.h;
+            if (hovClose)
+                duetos::drivers::video::FramebufferFillRoundRect(bx, by, bw, bh, 3U, tokens::kAccentDanger);
+            DrawGlyphCloseX(static_cast<i32>(cr.x + cr.w / 2U), midY, 3,
+                            hovClose ? 0x00FFFFFFU : (on ? tokens::kInkMute : tokens::kInkDim));
+        }
     }
+
+    const Rect sr = g_tabs.ScrollRightRect(strip);
+    if (sr.w > 0)
+    {
+        const bool canRight = g_tabs.CanScrollRight(strip);
+        const bool hovRight = canRight && g_hover_tab.kind == TabHitKind::ScrollRight;
+        if (hovRight && sr.w > 2U && sr.h > 8U)
+            duetos::drivers::video::FramebufferFillRoundRect(sr.x + 1U, sr.y + 4U, sr.w - 2U, sr.h - 8U, 4U,
+                                                             tokens::kPanelHi);
+        DrawGlyphChevron(static_cast<i32>(sr.x + sr.w / 2U), midY, /*left=*/false,
+                         hovRight ? 0x00FFFFFFU : (canRight ? tokens::kInk : tokens::kInkDim));
+    }
+
     const Rect nt = g_tabs.NewTabRect(strip);
-    FramebufferDrawString(nt.x + 8U, chipY, "+", tokens::kInkMute, tokens::kCanvas);
+    if (nt.w > 0)
+    {
+        const bool canAdd = (g_tabs.count < kMaxTabs);
+        const bool hovNew = canAdd && g_hover_tab.kind == TabHitKind::NewTab;
+        if (hovNew && nt.w > 4U && nt.h > 10U)
+            duetos::drivers::video::FramebufferFillRoundRect(nt.x + 2U, nt.y + 5U, nt.w - 4U, nt.h - 10U, 5U,
+                                                             tokens::kPanelHi);
+        DrawGlyphPlus(static_cast<i32>(nt.x + nt.w / 2U), midY,
+                      hovNew ? tokens::kAccentTeal : (canAdd ? tokens::kInkMute : tokens::kInkDim));
+    }
 }
 
 // The arm affordance chip — a small "[Arm]" button at the right end of the
@@ -2980,17 +3352,15 @@ Rect PrivArmChipRect(const Rect& pill, u32 pillY, u32 pillH)
     return Rect{cx, pillY + 3U, kChipW, (pillH > 6U) ? pillH - 6U : pillH};
 }
 
-// New unified toolbar: nav (back/fwd/reload) + omnibox pill (URL/search) +
+// Unified toolbar: geometric vector nav (Back / Forward / Reload / Home) +
+// omnibox pill (Lock/Shield/Globe + URL/search + focus ring + caret) +
 // ✦ Ask AI + ▤ Library + ⋮ menu, drawn in the band of height kToolbarH +
-// kUrlBarH + kStatusRowH (replacing the old toolbar + URL bar + status row).
-// GAP: ASCII glyph fallbacks ('<' '>' '@' '*' 'L' ':') until the real chrome
-// glyph set (incl. the ✦ spark) lands.
+// kUrlBarH + kStatusRowH.
 //
 // Privileged-Origin armed (spec §13.5): the omnibox pill is tinted crimson
-// (tokens::kAccentDanger), the lock indicator becomes a red shield ("[!]"
-// ASCII fallback), and the "[Arm]" affordance is suppressed (the ribbon's
-// "[Disarm]" takes over). When NOT armed the toolbar is byte-for-byte as
-// before, save for the "[Arm]" chip when on the privileged origin.
+// (tokens::kAccentDanger), the lock indicator becomes a white-on-crimson shield
+// with '!', and the "[Arm]" affordance is suppressed (the ribbon's "[Disarm]"
+// takes over).
 void DrawToolbar(u32 cx, u32 cy, u32 cw)
 {
     const bool armed = PrivShouldRenderArmed();
@@ -2998,51 +3368,147 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     FramebufferFillRect(cx, cy, cw, H, tokens::kPanelHi);
     FramebufferFillRect(cx, cy + H - 1U, cw, 1U, tokens::kBorder);
     const Rect tb{cx, cy, cw, H};
-    const u32 ty = cy + H / 2U - 4U; // glyph baseline-ish
-    const char* navg[3] = {"<", ">", "@"};
+    const u32 pillH = 26U;
+    const u32 pillY = cy + (H - pillH) / 2U;
+    const i32 midY = static_cast<i32>(cy + H / 2U);
+
+    const bool canBack = (g_state.history_idx >= 2U);
+    const bool canFwd = (g_state.history_idx < g_state.history_count);
+
+    // Back / Forward / Reload vector buttons.
     for (u32 i = 0; i < 3U; ++i)
     {
         const Rect r = g_omni.NavRect(i, tb);
-        FramebufferDrawString(r.x + 6U, ty, navg[i], tokens::kInkMute, tokens::kPanelHi);
+        const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : true);
+        const bool hov = enabled && g_hover_omni.kind == OmniHitKind::Nav && g_hover_omni.navIndex == i;
+        if (hov)
+            duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, tokens::kPanel);
+        const u32 fg = hov ? 0x00FFFFFFU : (enabled ? tokens::kInk : tokens::kInkDim);
+        const i32 gx = static_cast<i32>(r.x + r.w / 2U);
+        if (i == 0)
+            DrawGlyphArrowLeft(gx, midY, fg);
+        else if (i == 1)
+            DrawGlyphArrowRight(gx, midY, fg);
+        else if (g_state.fetch_in_flight)
+            DrawGlyphCloseX(gx, midY, 4, tokens::kAccentAmber);
+        else
+            DrawGlyphReload(gx, midY, fg);
     }
-    const u32 pillH = 26U;
-    const u32 pillY = cy + (H - pillH) / 2U;
-    const Rect pill = g_omni.PillRect(tb);
-    // Armed: the pill is filled crimson (kAccentDanger), so its text/lock sit
-    // on the danger field; otherwise the usual canvas-dark pill.
-    const u32 pillBg = armed ? tokens::kAccentDanger : tokens::kCanvas;
-    duetos::drivers::video::FramebufferFillRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill, pillBg);
-    // Lock indicator: red shield ("[!]") when armed, else the usual nothing —
-    // the URL text starts after the indicator slot.
-    u32 textX = pill.x + 12U;
-    if (armed)
+
+    // Home vector button (navigates active tab back to the DuetOS Start Page).
+    const Rect home = HomeBtnRect(tb);
+    if (home.w > 0)
     {
-        FramebufferDrawString(pill.x + 8U, pillY + pillH / 2U - 4U, "[!]", 0x00FFFFFFU, pillBg);
-        textX = pill.x + 36U;
+        const u32 homeBg = g_hover_home ? tokens::kPanel : tokens::kPanelHi;
+        if (g_hover_home)
+            duetos::drivers::video::FramebufferFillRoundRect(home.x, pillY, home.w, pillH, tokens::kRadBtn, homeBg);
+        DrawGlyphHome(static_cast<i32>(home.x + home.w / 2U), midY, g_hover_home ? 0x00FFFFFFU : tokens::kInk, homeBg);
     }
+
+    // Omnibox pill with subtle unfocused border and crisp 2px focus ring in UrlEdit.
+    const Rect pill = EffectivePillRect(tb);
+    const bool urlFocused = (g_state.mode == Mode::UrlEdit);
+    const u32 pillBg = armed ? tokens::kAccentDanger : tokens::kCanvas;
+    if (urlFocused && pill.x >= 2U && pillY >= 2U)
+    {
+        const u32 halo = armed ? 0x44FFFFFFU : 0x442DD4BFU;
+        duetos::drivers::video::FramebufferBlendRoundRect(pill.x - 2U, pillY - 2U, pill.w + 4U, pillH + 4U,
+                                                          tokens::kRadPill + 2U, halo);
+    }
+    duetos::drivers::video::FramebufferFillRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill, pillBg);
+    if (urlFocused)
+    {
+        const u32 ring = armed ? 0x00FFFFFFU : tokens::kAccentTeal;
+        duetos::drivers::video::FramebufferDrawRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill, ring);
+        if (pill.w > 2U && pillH > 2U)
+            duetos::drivers::video::FramebufferDrawRoundRect(pill.x + 1U, pillY + 1U, pill.w - 2U, pillH - 2U,
+                                                             tokens::kRadPill - 1U, ring);
+    }
+    else
+    {
+        duetos::drivers::video::FramebufferDrawRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill,
+                                                         armed ? 0x00FF8A80U : tokens::kBorder);
+    }
+
+    // Left-hand security/origin indicator inside the omnibox pill.
     const bool hasUrl = (g_state.url[0] != '\0');
+    const bool isHttps = hasUrl && ParseUrl(g_state.url).scheme_https;
+    const i32 iconX = static_cast<i32>(pill.x + 14U);
+    if (armed)
+        DrawGlyphShieldAlert(iconX, midY, 0x00FFFFFFU, pillBg);
+    else if (isHttps)
+        DrawGlyphLock(iconX, midY, tokens::kAccentTeal, pillBg);
+    else
+        DrawGlyphGlobe(iconX, midY, urlFocused ? tokens::kAccentTeal : tokens::kInkDim);
+
+    const u32 textX = pill.x + 28U;
+    const bool showArm = PrivArmAffordanceVisible();
+    const Rect armChip = showArm ? PrivArmChipRect(pill, pillY, pillH) : Rect{0, 0, 0, 0};
+    const u32 textRight = showArm ? ((armChip.x > 6U) ? armChip.x - 6U : pill.x + pill.w)
+                                  : ((pill.w > 12U) ? pill.x + pill.w - 12U : pill.x);
+    const u32 availPx = (textRight > textX) ? (textRight - textX) : 0U;
+    const u32 maxChars = availPx / 8U;
     const u32 urlFg = armed ? 0x00FFFFFFU : (hasUrl ? tokens::kInk : tokens::kInkDim);
-    FramebufferDrawString(textX, pillY + pillH / 2U - 4U, hasUrl ? g_state.url : "Ask anything, or type a URL", urlFg,
-                          pillBg);
-    if (g_state.mode == Mode::UrlEdit)
-        FramebufferDrawString(textX + StrLen(g_state.url) * 8U, pillY + pillH / 2U - 4U, "_",
-                              armed ? 0x00FFFFFFU : tokens::kAccentTeal, pillBg);
+    const u32 textY = pillY + pillH / 2U - 4U;
+
+    if (urlFocused)
+    {
+        // Tail-scroll so the caret and most-recently-typed characters stay visible.
+        const u32 ulen = g_state.url_len;
+        const u32 visCap = (maxChars > 1U) ? (maxChars - 1U) : maxChars;
+        const u32 start = (ulen > visCap) ? (ulen - visCap) : 0U;
+        const char* slice = g_state.url + start;
+        const u32 sliceLen = ulen - start;
+        if (sliceLen > 0)
+            FramebufferDrawString(textX, textY, slice, urlFg, pillBg);
+        else if (maxChars > 0)
+            DrawClippedString(textX, textY, "Type a URL or search...", maxChars, tokens::kInkDim, pillBg);
+        const u32 caretX = textX + sliceLen * 8U + 1U;
+        if (caretX + 2U <= textRight)
+            FramebufferFillRect(caretX, pillY + 6U, 2U, (pillH > 12U) ? (pillH - 12U) : pillH,
+                                armed ? 0x00FFFFFFU : tokens::kAccentTeal);
+    }
+    else
+    {
+        DrawClippedString(textX, textY, hasUrl ? g_state.url : "Ask anything, or type a URL", maxChars, urlFg, pillBg);
+    }
+
     // Arm affordance: a "[Arm]" chip inside the pill's right end, only when
     // the feature is available, on the privileged origin, and not yet armed.
-    if (PrivArmAffordanceVisible())
+    if (showArm)
     {
-        const Rect chip = PrivArmChipRect(pill, pillY, pillH);
-        duetos::drivers::video::FramebufferFillRoundRect(chip.x, chip.y, chip.w, chip.h, tokens::kRadBtn,
+        duetos::drivers::video::FramebufferFillRoundRect(armChip.x, armChip.y, armChip.w, armChip.h, tokens::kRadBtn,
                                                          tokens::kAccentDanger);
-        FramebufferDrawString(chip.x + 6U, chip.y + chip.h / 2U - 4U, "Arm", 0x00FFFFFFU, tokens::kAccentDanger);
+        FramebufferDrawString(armChip.x + 11U, armChip.y + armChip.h / 2U - 4U, "Arm", 0x00FFFFFFU,
+                              tokens::kAccentDanger);
     }
+
+    // ✦ Ask AI button with crisp 4-point geometric spark glyph.
     const Rect ask = g_omni.AskRect(tb);
-    duetos::drivers::video::FramebufferFillRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill, tokens::kPanel);
-    FramebufferDrawString(ask.x + 8U, pillY + pillH / 2U - 4U, "* Ask", tokens::kAccentTeal, tokens::kPanel);
+    const bool hovAsk = (g_hover_omni.kind == OmniHitKind::Ask);
+    const bool askOpen = (g_assistant.mode != DockMode::Hidden);
+    const u32 askBg = (hovAsk || askOpen) ? 0x001E2936U : tokens::kPanel;
+    duetos::drivers::video::FramebufferFillRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill, askBg);
+    if (askOpen || hovAsk)
+        duetos::drivers::video::FramebufferDrawRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill,
+                                                         tokens::kAccentTeal);
+    DrawGlyphSpark(static_cast<i32>(ask.x + 14U), midY, tokens::kAccentTeal);
+    FramebufferDrawString(ask.x + 26U, textY, "Ask", hovAsk ? 0x00FFFFFFU : tokens::kAccentTeal, askBg);
+
+    // ▤ Library button.
     const Rect lib = g_omni.LibraryRect(tb);
-    FramebufferDrawString(lib.x + 6U, ty, "L", tokens::kAccentTeal, tokens::kPanelHi);
+    const bool hovLib = (g_hover_omni.kind == OmniHitKind::Library);
+    const bool libOpen = (g_library.mode != DockMode::Hidden);
+    if (hovLib || libOpen)
+        duetos::drivers::video::FramebufferFillRoundRect(lib.x, pillY, lib.w, pillH, tokens::kRadBtn, tokens::kPanel);
+    DrawGlyphLibrary(static_cast<i32>(lib.x + lib.w / 2U), midY, hovLib ? 0x00FFFFFFU : tokens::kAccentTeal);
+
+    // ⋮ Overflow / Bookmarks button.
     const Rect mn = g_omni.MenuRect(tb);
-    FramebufferDrawString(mn.x + 7U, ty, ":", tokens::kInkMute, tokens::kPanelHi);
+    const bool hovMenu = (g_hover_omni.kind == OmniHitKind::Menu);
+    if (hovMenu)
+        duetos::drivers::video::FramebufferFillRoundRect(mn.x, pillY, mn.w, pillH, tokens::kRadBtn, tokens::kPanel);
+    DrawGlyphMenuDots(static_cast<i32>(mn.x + mn.w / 2U), midY, hovMenu ? 0x00FFFFFFU : tokens::kInkMute);
 }
 
 // Draw the full-width warning ribbon under the toolbar while armed, plus the
@@ -3115,19 +3581,17 @@ void DrawPrivConfirm(const Rect& content)
 }
 
 // The DuetOS start page shows when the active tab has no rendered page
-// (a fresh / new tab), in View mode, not mid-fetch.
+// (a fresh / new tab), in View or UrlEdit mode, not mid-fetch.
 bool ShowStartPage()
 {
     // A failed navigation is NOT the start-page state — show the in-page
     // error (DrawBody) instead of silently reverting to the search tiles.
-    return g_state.mode == Mode::View && !g_state.fetch_in_flight && !g_state.render_ready &&
-           !g_state.last_fetch_failed;
+    return (g_state.mode == Mode::View || g_state.mode == Mode::UrlEdit) && !g_state.fetch_in_flight &&
+           !g_state.render_ready && !g_state.last_fetch_failed;
 }
 
 // Render the new-tab start page (wordmark + Ask/URL prompt + tile row) into
-// the content rect. GAP: the radial backdrop glow is a flat fill (the
-// painter's gradients are vertical-linear only) and the ✦ spark is an ASCII
-// '*' until the real glyph lands.
+// the content rect.
 void DrawStartPage(const Rect& content)
 {
     FramebufferFillRect(content.x, content.y, content.w, content.h, tokens::kCanvas);
@@ -3135,8 +3599,9 @@ void DrawStartPage(const Rect& content)
     FramebufferDrawString(wm.x + 52U, wm.y + 8U, "DuetOS", tokens::kInk, tokens::kCanvas);
     const Rect pr = g_startpage.PromptRect(content);
     duetos::drivers::video::FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, 0x000D131AU);
-    FramebufferFillRect(pr.x, pr.y, pr.w, 1U, tokens::kAccentTeal);
-    FramebufferDrawString(pr.x + 14U, pr.y + pr.h / 2U - 4U, "* Ask anything, or type a URL", tokens::kInkMute,
+    duetos::drivers::video::FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, tokens::kAccentTeal);
+    DrawGlyphSpark(static_cast<i32>(pr.x + 18U), static_cast<i32>(pr.y + pr.h / 2U), tokens::kAccentTeal);
+    FramebufferDrawString(pr.x + 30U, pr.y + pr.h / 2U - 4U, "Ask anything, or type a URL", tokens::kInkMute,
                           0x000D131AU);
     for (u32 i = 0; i < g_startpage.tileCount; ++i)
     {
@@ -3300,6 +3765,217 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     DrawPrivConfirm(body);
 }
 
+bool BrowserClientRect(u32* cx, u32* cy, u32* cw, u32* ch)
+{
+    if (g_state.handle == kWindowInvalid)
+        return false;
+    u32 x = 0, y = 0, w = 0, h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &x, &y, &w, &h))
+        return false;
+    if (w == 0 || h == 0)
+        return false;
+    if (cx != nullptr)
+        *cx = x;
+    if (cy != nullptr)
+        *cy = y;
+    if (cw != nullptr)
+        *cw = w;
+    if (ch != nullptr)
+        *ch = h;
+    return true;
+}
+
+void EnsureActiveTabVisible()
+{
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!BrowserClientRect(&cx, &cy, &cw, &ch))
+        return;
+    const Rect strip{cx, cy, cw, kTabStripH};
+    g_tabs.EnsureVisible(g_tabs.active, strip);
+}
+
+TabAccent AccentForUrl(const char* url)
+{
+    if (url == nullptr || url[0] == '\0')
+        return TabAccent::Native;
+    if (StrEqI(url, "duet://welcome"))
+        return TabAccent::Doc;
+    const u32 len = StrLen(url);
+    if (len >= 3U && url[len - 3U] == '.' && (url[len - 2U] == 'm' || url[len - 2U] == 'M') &&
+        (url[len - 1U] == 'd' || url[len - 1U] == 'D'))
+        return TabAccent::Doc;
+    if (len >= 4U && url[len - 4U] == '.' && (url[len - 3U] == 't' || url[len - 3U] == 'T') &&
+        (url[len - 2U] == 'x' || url[len - 2U] == 'X') && (url[len - 1U] == 't' || url[len - 1U] == 'T'))
+        return TabAccent::Doc;
+    return TabAccent::Native;
+}
+
+void DeriveTabTitleFromUrl(const char* url, char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+        return;
+    if (url == nullptr || url[0] == '\0')
+    {
+        StrCopyCap(out, cap, "New Tab");
+        return;
+    }
+    if (StrEqI(url, "duet://welcome"))
+    {
+        StrCopyCap(out, cap, "Welcome to DuetOS");
+        return;
+    }
+    const auto p = ParseUrl(url);
+    if (p.ok && p.host[0] != '\0')
+    {
+        StrCopyCap(out, cap, p.host);
+        return;
+    }
+    StrCopyCap(out, cap, url);
+}
+
+void SyncActiveTabFromState(const char* title_override)
+{
+    if (g_tabs.count == 0 || g_tabs.active >= g_tabs.count)
+        return;
+    char title[kTabTitleCap];
+    if (title_override != nullptr && title_override[0] != '\0')
+        StrCopyCap(title, sizeof(title), title_override);
+    else if (g_state.url[0] != '\0')
+        DeriveTabTitleFromUrl(g_state.url, title, sizeof(title));
+    else
+        StrCopyCap(title, sizeof(title), "DuetOS - Home");
+    g_tabs.SetTabMeta(g_tabs.active, g_state.url, title, AccentForUrl(g_state.url));
+    g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+    g_tabs.tabs[g_tabs.active].live = true;
+}
+
+void RenderWelcomePage()
+{
+    // duet://welcome is never the privileged origin; always disarm so an armed
+    // tab cannot leak privilege or crimson chrome into the local welcome page.
+    if (g_priv.IsArmed())
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+    }
+    g_priv_confirm = false;
+
+    static const char kDemoHtml[] =
+        "<html><head><title>Welcome to DuetOS</title><style>"
+        "body { background:#eef2f8; color:#1a2330; margin:16px; }"
+        "h1 { color:#15507a; }"
+        ".card { background:#ffffff; border:2px solid #15507a; padding:10px; margin:10px 0; }"
+        ".ok { color:#1f8a4c; font-weight:bold; }"
+        "a { color:#15507a; }"
+        "</style></head><body>"
+        "<h1>Welcome to DuetOS</h1>"
+        "<p>This page is rendered by the in-kernel web engine: HTML parse, CSS "
+        "cascade, JavaScript, layout and paint &mdash; no external browser.</p>"
+        "<div class=\"card\">"
+        "<p class=\"ok\" id=\"js\">(script did not run)</p>"
+        "<ul>"
+        "<li>CSS selectors with backtracking combinators</li>"
+        "<li>JS try / catch / finally and the dotAll regexp flag</li>"
+        "<li>addEventListener capture phase &amp; once option</li>"
+        "</ul>"
+        "<p><a href=\"http://example.com/\">A sample link</a></p>"
+        "</div>"
+        "<script>document.getElementById('js').textContent = "
+        "'JavaScript executed at render time';</script>"
+        "</body></html>";
+
+    StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
+    g_state.url_len = StrLen(g_state.url);
+    g_state.last_fetch_failed = false;
+    g_state.mode = Mode::View;
+    StatusSet("Welcome to DuetOS  -  rendered by the in-kernel web engine");
+
+    duetos::u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    duetos::u32 vw = 640;
+    if (BrowserClientRect(&cx, &cy, &cw, &ch))
+    {
+        const duetos::u32 sbw = duetos::drivers::video::kScrollbarWidth;
+        vw = (cw > sbw) ? cw - sbw : cw;
+    }
+
+    RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw);
+    SyncActiveTabFromState("Welcome to DuetOS");
+}
+
+// Drop the rendered page so the start page shows (a fresh / blank tab).
+void ShowBlankTab()
+{
+    // A blank tab is NOT the privileged origin — leaving a page this way
+    // (new tab / tab-select fallback) must auto-disarm just like a fetch
+    // navigation does (the start page must never inherit armed privilege).
+    if (g_priv.IsArmed())
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+        g_priv_confirm = false;
+    }
+    g_state.mode = Mode::View;
+    g_state.last_fetch_failed = false;
+    g_state.render_ready = false;
+    g_state.render_dl = nullptr;
+    g_state.render_total_h = 0;
+    g_state.page_ctx = nullptr;
+    g_state.page_doc = nullptr;
+    g_state.link_count = 0;
+    g_state.focus_link = kNoLink;
+    g_state.body_len = 0;
+    g_state.body[0] = '\0';
+    g_state.status[0] = '\0';
+    g_state.status_code = 0;
+    g_state.scroll_y = 0;
+    g_state.url[0] = '\0';
+    g_state.url_len = 0;
+}
+
+void ActivateTab(u32 idx, bool save_outgoing_scroll)
+{
+    // Never mutate active tab selection or render state while a fetch worker
+    // is in flight, preventing tab-strip / g_state / g_priv desync.
+    if (g_state.fetch_in_flight || g_tabs.count == 0 || idx >= g_tabs.count)
+        return;
+    // Save outgoing tab scroll position before switching away (skipped when
+    // the caller already closed or cycled g_tabs.active).
+    if (save_outgoing_scroll && g_tabs.active < g_tabs.count)
+        g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+
+    // Privilege never survives a tab switch; disarm unconditionally up front.
+    if (g_priv.IsArmed())
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+    }
+    g_priv_confirm = false;
+
+    g_tabs.Select(idx);
+    EnsureActiveTabVisible();
+
+    const Tab& target = g_tabs.tabs[g_tabs.active];
+    if (target.url[0] == '\0')
+    {
+        ShowBlankTab();
+        return;
+    }
+    if (StrEqI(target.url, "duet://welcome"))
+    {
+        g_pending_restore_scroll_y = target.scrollY;
+        RenderWelcomePage();
+        return;
+    }
+    char tmp[kUrlCap];
+    StrCopyCap(tmp, sizeof(tmp), target.url);
+    StrCopyCap(g_state.url, sizeof(g_state.url), tmp);
+    g_state.url_len = StrLen(g_state.url);
+    g_state.mode = Mode::View;
+    g_pending_restore_scroll_y = target.scrollY;
+    g_state.history_replay = true;
+    StartFetch(tmp);
+}
+
 void StartFetch(const char* url)
 {
     if (g_state.fetch_in_flight)
@@ -3323,6 +3999,9 @@ void StartFetch(const char* url)
     {
         g_priv.OnNavigation(still_priv);
     }
+    StrCopyCap(g_state.url, kUrlCap, url);
+    g_state.url_len = StrLen(g_state.url);
+    SyncActiveTabFromState(nullptr);
     StrCopyCap(g_state.fetch_url, kUrlCap, url);
     g_state.fetch_in_flight = true;
     sched::SchedCreate(FetchWorker, g_state.fetch_url, "browser-fetch");
@@ -3373,13 +4052,9 @@ void FollowHref(const char* raw_href)
 // the band math in DrawBody. Returns 0 when bounds are unavailable.
 u32 ContentViewHeight()
 {
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!BrowserClientRect(&cx, &cy, &cw, &ch))
         return 0;
-    constexpr u32 kTitleH = 22U;
-    if (wh <= kTitleH)
-        return 0;
-    const u32 ch = wh - kTitleH;
     const u32 top_reserved = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH() + 2;
     const u32 bot_reserved = kFooterH + 2;
     if (ch < top_reserved + bot_reserved)
@@ -3418,25 +4093,20 @@ void ScrollLinkIntoView(u32 idx)
 
 // Map a SCREEN-space click to the page's DOCUMENT coordinates, the space
 // the display list + link rects live in (before the scroll offset is
-// applied). The body band starts at (window_x, window_y + title +
-// top_reserved); doc_y maps to screen via doc_y - scroll_y. Returns true
-// and fills *out_doc_x / *out_doc_y only when the click lands inside the
-// body band (View mode, excluding the scrollbar gutter); returns false for
-// clicks on the chrome / scrollbar / outside the window. The single source
-// of truth for the screen->doc transform — HitTestLink and
-// BrowserHitTestNode both go through it.
+// applied). The body band starts at (client_x, client_y + top_reserved);
+// doc_y maps to screen via doc_y - scroll_y. Returns true and fills
+// *out_doc_x / *out_doc_y only when the click lands inside the body band
+// (View mode, excluding the scrollbar gutter); returns false for clicks on
+// the chrome / scrollbar / outside the window. The single source of truth
+// for the screen->doc transform — HitTestLink and BrowserHitTestNode both
+// go through it.
 bool ScreenToDoc(u32 screen_cx, u32 screen_cy, i32* out_doc_x, i32* out_doc_y)
 {
     if (g_state.mode != Mode::View)
         return false;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return false;
-    constexpr u32 kTitleH = 22U;
-    if (wh <= kTitleH)
-        return false;
-    const u32 client_y = wy + kTitleH;
-    const u32 client_h = wh - kTitleH;
     const u32 top_reserved = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH() + 2;
     const u32 bot_reserved = kFooterH + 2;
     if (client_h < top_reserved + bot_reserved)
@@ -3444,15 +4114,15 @@ bool ScreenToDoc(u32 screen_cx, u32 screen_cy, i32* out_doc_x, i32* out_doc_y)
     const u32 view_h = client_h - top_reserved - bot_reserved;
     const u32 body_top = client_y + top_reserved;
     const u32 sbw = duetos::drivers::video::kScrollbarWidth;
-    const u32 body_right = (ww > sbw) ? wx + ww - sbw : wx + ww;
+    const u32 body_right = (client_w > sbw) ? client_x + client_w - sbw : client_x + client_w;
 
     // Click must be inside the body band (excluding the scrollbar gutter).
-    if (screen_cx < wx || screen_cx >= body_right)
+    if (screen_cx < client_x || screen_cx >= body_right)
         return false;
     if (screen_cy < body_top || screen_cy >= body_top + view_h)
         return false;
 
-    *out_doc_x = static_cast<i32>(screen_cx) - static_cast<i32>(wx);
+    *out_doc_x = static_cast<i32>(screen_cx) - static_cast<i32>(client_x);
     *out_doc_y = static_cast<i32>(screen_cy) - static_cast<i32>(body_top) + g_state.scroll_y;
     return true;
 }
@@ -3689,6 +4359,8 @@ void HandleUrlEditChar(char c)
     if (uc == 0x0A) // Enter
     {
         g_state.mode = Mode::View;
+        if (g_state.url_len == 0)
+            return;
         // Omnibox routing: a URL/host (explicit scheme, dotted host,
         // localhost, IP) navigates as typed; anything else (a bare word
         // or a multi-word phrase) becomes a search query instead of
@@ -3975,65 +4647,68 @@ void BrowserOpenDemo()
     if (g_state.handle == kWindowInvalid)
         return;
 
-    // Built-in welcome page. Network-free; exercises the real pipeline
-    // (HTML parse -> CSS cascade -> JS at render time -> layout -> paint)
-    // so a screenshot shows the engine actually working, not empty chrome.
-    static const char kDemoHtml[] =
-        "<html><head><style>"
-        "body { background:#eef2f8; color:#1a2330; margin:16px; }"
-        "h1 { color:#15507a; }"
-        ".card { background:#ffffff; border:2px solid #15507a; padding:10px; margin:10px 0; }"
-        ".ok { color:#1f8a4c; font-weight:bold; }"
-        "a { color:#15507a; }"
-        "</style></head><body>"
-        "<h1>Welcome to DuetOS</h1>"
-        "<p>This page is rendered by the in-kernel web engine: HTML parse, CSS "
-        "cascade, JavaScript, layout and paint &mdash; no external browser.</p>"
-        "<div class=\"card\">"
-        "<p class=\"ok\" id=\"js\">(script did not run)</p>"
-        "<ul>"
-        "<li>CSS selectors with backtracking combinators</li>"
-        "<li>JS try / catch / finally and the dotAll regexp flag</li>"
-        "<li>addEventListener capture phase &amp; once option</li>"
-        "</ul>"
-        "<p><a href=\"http://example.com/\">A sample link</a></p>"
-        "</div>"
-        "<script>document.getElementById('js').textContent = "
-        "'JavaScript executed at render time';</script>"
-        "</body></html>";
-
-    StrCopyCap(g_state.url, sizeof(g_state.url), "duet://welcome");
-    g_state.url_len = StrLen(g_state.url);
-    StatusSet("Welcome to DuetOS  -  rendered by the in-kernel web engine");
-
-    // Layout width = window content width minus the scrollbar gutter,
-    // mirroring the live-fetch render path.
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    duetos::u32 vw = 640;
-    if (duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
-    {
-        const duetos::u32 sbw = duetos::drivers::video::kScrollbarWidth;
-        vw = (ww > sbw) ? ww - sbw : ww;
-    }
-
-    RenderPage(kDemoHtml, StrLen(kDemoHtml), "duet://welcome", vw);
-
+    RenderWelcomePage();
     duetos::drivers::video::WindowSetVisible(g_state.handle, true);
     duetos::drivers::video::WindowRaise(g_state.handle);
 }
 
 void BrowserOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    (void)modifiers;
     if (dz == 0)
         return;
-    // Wheel-up (dz > 0) maps to "scroll content up" which means
-    // ARROW UP in our viewport (smaller scroll_row).
-    const u16 key = (dz > 0) ? kKeyArrowUp : kKeyArrowDown;
-    const duetos::i32 steps = (dz > 0) ? dz : -dz;
-    for (duetos::i32 i = 0; i < steps; ++i)
+    // Clamp per-event delta so an anomalous synthetic packet cannot overflow.
+    i32 clamped = dz;
+    if (clamped > 10)
+        clamped = 10;
+    else if (clamped < -10)
+        clamped = -10;
+
+    // Horizontal tab-strip wheel scroll when hovering an overflowing strip.
+    if (g_cursor_in_tab_strip)
     {
-        BrowserFeedArrow(key);
+        u32 cx = 0, cy = 0, cw = 0, ch = 0;
+        if (BrowserClientRect(&cx, &cy, &cw, &ch))
+        {
+            const Rect strip{cx, cy, cw, kTabStripH};
+            if (g_tabs.HasOverflow(strip))
+            {
+                if (clamped > 0)
+                    (void)g_tabs.ScrollLeft(strip);
+                else
+                    (void)g_tabs.ScrollRight(strip);
+                return;
+            }
+        }
+    }
+
+    if (g_state.mode == Mode::View)
+    {
+        // Smooth pixel scroll: 48 px (3 lines) per wheel notch, 144 px with Shift.
+        const bool shift = (modifiers & duetos::drivers::input::kKeyModShift) != 0;
+        const i32 step = shift ? 144 : 48;
+        g_state.scroll_y -= clamped * step;
+        if (g_state.scroll_y < 0)
+            g_state.scroll_y = 0;
+        const u32 view_h = ContentViewHeight();
+        if (view_h > 0)
+        {
+            i32 max_scroll = g_state.render_total_h - static_cast<i32>(view_h);
+            if (max_scroll < 0)
+                max_scroll = 0;
+            if (g_state.scroll_y > max_scroll)
+                g_state.scroll_y = max_scroll;
+        }
+        if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+            g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+        return;
+    }
+
+    if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
+    {
+        const u16 key = (clamped > 0) ? kKeyArrowUp : kKeyArrowDown;
+        const i32 steps = (clamped > 0) ? clamped : -clamped;
+        for (i32 i = 0; i < steps; ++i)
+            BrowserFeedArrow(key);
     }
 }
 
@@ -4050,6 +4725,123 @@ void BrowserNavBack()
 void BrowserNavForward()
 {
     NavigateBackForward(true);
+}
+
+void BrowserNewTab()
+{
+    if (g_state.fetch_in_flight)
+        return;
+    if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+        g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+    const u32 prev_count = g_tabs.count;
+    const u32 idx = g_tabs.AddTab("", "New Tab", TabAccent::Native);
+    if (idx >= g_tabs.count || g_tabs.count == prev_count)
+    {
+        StatusSet("tab limit reached (16)");
+        return;
+    }
+    EnsureActiveTabVisible();
+    ShowBlankTab();
+}
+
+void BrowserCloseTab()
+{
+    if (g_state.fetch_in_flight || g_tabs.count == 0)
+        return;
+    if (g_tabs.count <= 1)
+    {
+        // Never drop below one tab; reset the sole tab to Home if it has a page.
+        if (g_state.url[0] != '\0' || g_state.render_ready || g_state.last_fetch_failed)
+        {
+            g_tabs.SetTabMeta(0, "", "DuetOS - Home", TabAccent::Native);
+            g_tabs.tabs[0].scrollY = 0;
+            ShowBlankTab();
+        }
+        return;
+    }
+    g_tabs.CloseTab(g_tabs.active);
+    ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
+}
+
+void BrowserCycleTab(bool reverse)
+{
+    if (g_state.fetch_in_flight || g_tabs.count <= 1)
+        return;
+    if (g_tabs.active < g_tabs.count)
+        g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+    const u32 next = g_tabs.CycleActive(reverse);
+    ActivateTab(next, /*save_outgoing_scroll=*/false);
+}
+
+bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
+{
+    using namespace duetos::drivers::input;
+    const bool ctrl = (modifiers & kKeyModCtrl) != 0;
+    const bool alt = (modifiers & kKeyModAlt) != 0;
+    const bool shift = (modifiers & kKeyModShift) != 0;
+
+    if (ctrl && !alt)
+    {
+        if (!shift && (keycode == 't' || keycode == 'T'))
+        {
+            BrowserNewTab();
+            return true;
+        }
+        if (!shift && (keycode == 'w' || keycode == 'W'))
+        {
+            BrowserCloseTab();
+            return true;
+        }
+        if (keycode == kKeyTab)
+        {
+            BrowserCycleTab(shift);
+            return true;
+        }
+        if (!shift && (keycode == 'l' || keycode == 'L'))
+        {
+            BrowserFocusUrl();
+            return true;
+        }
+        if (!shift && (keycode == 'r' || keycode == 'R'))
+        {
+            Reload();
+            return true;
+        }
+    }
+    if (alt && !ctrl && !shift)
+    {
+        if (keycode == kKeyArrowLeft)
+        {
+            BrowserNavBack();
+            return true;
+        }
+        if (keycode == kKeyArrowRight)
+        {
+            BrowserNavForward();
+            return true;
+        }
+    }
+    if (!ctrl && !alt && keycode == kKeyF5)
+    {
+        Reload();
+        return true;
+    }
+    if (keycode == kKeyArrowUp || keycode == kKeyArrowDown || keycode == kKeyPageUp || keycode == kKeyPageDown ||
+        keycode == kKeyHome || keycode == kKeyEnd)
+    {
+        return BrowserFeedArrow(keycode);
+    }
+    if (keycode == kKeyEsc)
+        return BrowserFeedChar(static_cast<char>(0x1B));
+    if (keycode == kKeyEnter)
+        return BrowserFeedChar('\n');
+    if (keycode == kKeyBackspace)
+        return BrowserFeedChar(static_cast<char>(0x08));
+    if (keycode == kKeyTab)
+        return BrowserFeedChar('\t');
+    if (keycode >= 0x20 && keycode <= 0x7E)
+        return BrowserFeedChar(static_cast<char>(keycode));
+    return false;
 }
 
 // Privileged-Origin kill switch (spec §13.5). Routed at HIGHEST priority by
@@ -4134,18 +4926,9 @@ bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
     // path (less common navigation pattern).
     if (g_state.mode != Mode::Bookmarks || g_state.bookmark_count == 0)
         return false;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return false;
-    // Mirror the geometry from DrawFn → DrawList. Client area
-    // starts 22 px below the window origin (title bar) + 2 px
-    // border. Pass D chrome: DrawList is invoked at
-    // (cy + top_band) where top_band = kToolbarH + kUrlBarH +
-    // kStatusRowH. Inside DrawList the list rows start at
-    // top = cy_inner + 4 + kRowH * 2.
-    constexpr u32 kTitle = 22;
-    constexpr u32 kBorder = 2;
-    const u32 client_y = wy + kTitle + kBorder;
     const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
     const u32 list_y0 = client_y + top_band + 4 + kRowH * 2;
     if (sy < list_y0)
@@ -4153,7 +4936,8 @@ bool BrowserOnDoubleClick(duetos::u32 sx, duetos::u32 sy)
     const u32 row = (sy - list_y0) / kRowH;
     // Re-derive `first` the same way DrawList does so the hit row
     // matches what's painted.
-    const u32 max_rows_h = (wh > kTitle + kBorder * 2 + kRowH) ? (wh - kTitle - kBorder * 2) / kRowH : 0;
+    const u32 list_h = (client_h > top_band + kFooterH) ? (client_h - top_band - kFooterH) : 0U;
+    const u32 max_rows_h = (list_h > 4 + kRowH * 2) ? (list_h - (4 + kRowH * 2)) / kRowH : 0U;
     u32 first = 0;
     if (g_state.bookmark_count > max_rows_h && g_state.list_selection >= max_rows_h)
         first = g_state.list_selection - (max_rows_h - 1);
@@ -4218,6 +5002,8 @@ bool BrowserFeedArrow(u16 keycode)
             if (g_state.scroll_y > max_scroll)
                 g_state.scroll_y = max_scroll;
         }
+        if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+            g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
         return true;
     }
     if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
@@ -4252,6 +5038,19 @@ bool BrowserFeedChar(char c)
     if (g_state.mode == Mode::AssistantEdit)
     {
         HandleAssistantEditChar(c);
+        return true;
+    }
+
+    // Control-byte tab shortcuts (Ctrl+T = 0x14, Ctrl+W = 0x17) work from both
+    // View and UrlEdit modes.
+    if (uc == 0x14)
+    {
+        BrowserNewTab();
+        return true;
+    }
+    if (uc == 0x17)
+    {
+        BrowserCloseTab();
         return true;
     }
 
@@ -4341,6 +5140,26 @@ bool BrowserFeedChar(char c)
     if (c == 's' || c == 'S')
     {
         SaveDownload();
+        return true;
+    }
+    if (c == 't' || c == 'T')
+    {
+        BrowserNewTab();
+        return true;
+    }
+    if (c == 'w' || c == 'W')
+    {
+        BrowserCloseTab();
+        return true;
+    }
+    if (c == '[')
+    {
+        BrowserCycleTab(/*reverse=*/true);
+        return true;
+    }
+    if (c == ']')
+    {
+        BrowserCycleTab(/*reverse=*/false);
         return true;
     }
     if (c == 'j' || c == 'J')
@@ -5351,58 +6170,56 @@ restore:
     StrCopyCap(g_state.fetch_url, kUrlCap, saved_fetch_url);
 }
 
-// Drop the rendered page so the start page shows (a fresh / blank tab).
-void ShowBlankTab()
-{
-    // A blank tab is NOT the privileged origin — leaving a page this way
-    // (new tab / tab-select fallback) must auto-disarm just like a fetch
-    // navigation does (the start page must never inherit armed privilege).
-    if (g_priv.IsArmed())
-    {
-        g_priv.OnNavigation(false);
-        PrivBindingTeardownCurrent();
-        g_priv_confirm = false;
-    }
-    g_state.render_ready = false;
-    g_state.render_dl = nullptr;
-    g_state.render_total_h = 0;
-    g_state.body_len = 0;
-    g_state.body[0] = '\0';
-    g_state.scroll_y = 0;
-    g_state.url[0] = '\0';
-    g_state.url_len = 0;
-}
-
 void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 {
     using duetos::drivers::input::kMouseButtonLeft;
-    if (g_state.handle == kWindowInvalid)
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
-        return;
-    // Title bar is 22 px; client origin sits below it. The
-    // WidgetGroup dispatch path needs cursor coords in the
-    // same frame RebindBrowserBounds anchors the chrome to.
-    constexpr duetos::u32 kTitleH = 22U;
-    if (wh <= kTitleH)
-        return;
-    const duetos::u32 client_y = wy + kTitleH;
-    const duetos::u32 client_h = wh - kTitleH;
     BindBrowserOnce();
-    RebindBrowserBounds(wx, client_y, ww, client_h);
+    RebindBrowserBounds(client_x, client_y + kTabStripH, client_w,
+                        (client_h > kTabStripH) ? (client_h - kTabStripH) : 0U);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
     const bool release_edge = !left_down && g_prev_left_down;
     g_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const u32 client_right = client_x + client_w;
+    const u32 client_bottom = client_y + client_h;
+    const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
         g_browser.DispatchEvent(m);
+
+        // Update tab strip & toolbar hover state for crisp Aurora feedback.
+        const Rect strip{client_x, client_y, client_w, kTabStripH};
+        const u32 tb_top = client_y + kTabStripH;
+        const u32 tb_h = kToolbarH + kUrlBarH + kStatusRowH;
+        const Rect tb{client_x, tb_top, client_w, tb_h};
+        g_cursor_in_tab_strip = strip.Contains(cx, cy);
+        g_hover_tab = g_cursor_in_tab_strip ? g_tabs.HitTest(strip, cx, cy) : TabHit{};
+        if (tb.Contains(cx, cy))
+        {
+            const Rect home = HomeBtnRect(tb);
+            g_hover_home = (home.w > 0 && home.Contains(cx, cy));
+            g_hover_omni = g_hover_home ? OmniHit{} : g_omni.HitTest(tb, cx, cy);
+        }
+        else
+        {
+            g_hover_home = false;
+            g_hover_omni = OmniHit{};
+        }
     }
+    else
+    {
+        g_cursor_in_tab_strip = false;
+        g_hover_tab = TabHit{};
+        g_hover_omni = OmniHit{};
+        g_hover_home = false;
+    }
+
     if (press_edge && inside_window)
     {
         // Reconfirm dialog is MODAL + chrome-owned: it steals every press
@@ -5411,7 +6228,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         if (g_priv_confirm)
         {
             const u32 mb_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-            const Rect content{wx, mb_top, ww, (wy + wh > mb_top) ? wy + wh - mb_top : 0U};
+            const Rect content{client_x, mb_top, client_w, (client_bottom > mb_top) ? client_bottom - mb_top : 0U};
             const Rect d = PrivConfirmDialogRect(content);
             const Rect yes = PrivConfirmYesRect(d);
             if (yes.Contains(cx, cy))
@@ -5429,26 +6246,40 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         // Tab strip band (top): route to the tab model before the page/chrome.
         if (cy < client_y + kTabStripH)
         {
-            const Rect strip{wx, client_y, ww, kTabStripH};
+            const Rect strip{client_x, client_y, client_w, kTabStripH};
             const TabHit th = g_tabs.HitTest(strip, cx, cy);
-            if (th.kind == TabHitKind::NewTab)
+            if (th.kind == TabHitKind::ScrollLeft)
             {
-                g_tabs.AddTab("", "New Tab", TabAccent::Native);
-                ShowBlankTab(); // a new tab opens on the start page.
+                (void)g_tabs.ScrollLeft(strip);
+            }
+            else if (th.kind == TabHitKind::ScrollRight)
+            {
+                (void)g_tabs.ScrollRight(strip);
+            }
+            else if (th.kind == TabHitKind::NewTab)
+            {
+                BrowserNewTab();
             }
             else if (th.kind == TabHitKind::Close)
             {
-                g_tabs.CloseTab(th.index);
+                if (!g_state.fetch_in_flight && g_tabs.count > 1 && th.index < g_tabs.count)
+                {
+                    const bool closing_active = (th.index == g_tabs.active);
+                    if (!closing_active && g_tabs.active < g_tabs.count)
+                        g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+                    g_tabs.CloseTab(th.index);
+                    if (closing_active)
+                        ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
+                    else
+                        g_tabs.EnsureVisible(g_tabs.active, strip);
+                }
             }
             else if (th.kind == TabHitKind::Tab)
             {
-                g_tabs.Select(th.index);
-                // Phase 1: one live page — selecting re-fetches the tab's URL
-                // if it has one, else falls back to the start page.
-                if (g_tabs.tabs[th.index].url[0] != '\0' && !g_state.fetch_in_flight)
-                    StartFetch(g_tabs.tabs[th.index].url);
+                if (th.index != g_tabs.active)
+                    ActivateTab(th.index);
                 else
-                    ShowBlankTab();
+                    g_tabs.EnsureVisible(th.index, strip);
             }
             return; // the strip consumed this press; next compose repaints it.
         }
@@ -5458,9 +6289,26 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         const u32 tb_h = kToolbarH + kUrlBarH + kStatusRowH;
         if (cy < tb_top + tb_h)
         {
-            const Rect tb{wx, tb_top, ww, tb_h};
+            const Rect tb{client_x, tb_top, client_w, tb_h};
             const u32 body_top = tb_top + tb_h + PrivRibbonH();
-            const Rect body{wx, body_top, ww, (wy + wh > body_top) ? wy + wh - body_top : 0U};
+            const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
+
+            // Home button carved from the left of PillRect.
+            const Rect home = HomeBtnRect(tb);
+            if (home.w > 0 && home.Contains(cx, cy))
+            {
+                if (!g_state.fetch_in_flight)
+                {
+                    if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+                    {
+                        g_tabs.SetTabMeta(g_tabs.active, "", "DuetOS - Home", TabAccent::Native);
+                        g_tabs.tabs[g_tabs.active].scrollY = 0;
+                    }
+                    ShowBlankTab();
+                }
+                return;
+            }
+
             // Arm affordance: the "[Arm]" chip overlays the pill's right end.
             // Check it before the omnibox hit-test (it sits inside the Pill
             // region) — a press opens the reconfirm dialog, never arms directly.
@@ -5468,7 +6316,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             {
                 const u32 pillH = 26U;
                 const u32 pillY = tb_top + (tb_h - pillH) / 2U;
-                const Rect chip = PrivArmChipRect(g_omni.PillRect(tb), pillY, pillH);
+                const Rect chip = PrivArmChipRect(EffectivePillRect(tb), pillY, pillH);
                 if (chip.Contains(cx, cy))
                 {
                     g_priv_confirm = true; // open the reconfirm dialog.
@@ -5518,6 +6366,9 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             }
             return; // toolbar consumed this press.
         }
+        // Clicking outside the omnibox exits UrlEdit cleanly.
+        if (g_state.mode == Mode::UrlEdit)
+            g_state.mode = Mode::View;
         // Armed warning ribbon band: the only interactive element is the
         // "[Disarm]" button at its right end. Chrome-owned — the page never
         // sees a press in this band.
@@ -5526,7 +6377,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             const u32 rib_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH;
             if (cy >= rib_top && cy < rib_top + kPrivRibbonH)
             {
-                const Rect db = PrivDisarmBtnRect(wx, rib_top, ww);
+                const Rect db = PrivDisarmBtnRect(client_x, rib_top, client_w);
                 if (db.Contains(cx, cy))
                     PrivDisarm();
                 return; // the ribbon absorbs the press either way.
@@ -5536,7 +6387,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         // the page. `body` here matches the DrawFn surface rect.
         {
             const u32 body_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
-            const Rect body{wx, body_top, ww, (wy + wh > body_top) ? wy + wh - body_top : 0U};
+            const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
             if (HandleDockClick(g_assistant, body, cx, cy) || HandleDockClick(g_library, body, cx, cy))
                 return;
             // Start page (blank tab): route tile / prompt clicks.

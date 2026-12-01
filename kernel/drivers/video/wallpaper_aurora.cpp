@@ -1,6 +1,7 @@
 #include "drivers/video/wallpaper_aurora.h"
 
 #include "arch/x86_64/serial.h"
+#include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/framebuffer.h"
@@ -397,48 +398,53 @@ bool AuroraWallpaperPaint(u32 accent_native, u32 accent_peer, bool light)
 
 void AuroraWallpaperRestoreCorners(u32 x, u32 y, u32 w, u32 h, u32 radius)
 {
-    if (g_cache == nullptr || !g_cache_valid || radius == 0 || w < 2 * radius || h < 2 * radius)
+    if (g_cache == nullptr || !g_cache_valid || radius == 0 || w == 0 || h == 0)
     {
         return;
     }
-    // On row `row` of a corner block, the arc leaves
-    // `radius - sqrt(radius^2 - dy^2)` columns uncovered on each side.
-    // Replay exactly those columns from the cache.
-    for (u32 row = 0; row < radius; ++row)
+    const u32 r = RoundedCornerClampRadius(w, h, radius);
+    if (r <= 1U)
     {
-        const u32 dy = radius - row;
-        u32 span = 0;
-        while ((span + 1) * (span + 1) <= (radius * radius) - (dy * dy))
+        return;
+    }
+    // Replay exact outside-arc columns from the cached backdrop using the
+    // shared RoundedCornerRowInset formula (matching FramebufferFillRoundRect
+    // and FramebufferDrawRoundRect bit-for-bit).
+    const u64 cw = static_cast<u64>(g_cache_w);
+    const u64 ch = static_cast<u64>(g_cache_h);
+    for (u32 row = 0; row < r; ++row)
+    {
+        const u32 inset = RoundedCornerRowInset(r, row);
+        if (inset == 0U)
         {
-            ++span;
+            continue;
         }
-        const u32 inset = radius - span;
-        const u32 top = y + row;
-        const u32 bottom = y + h - 1 - row;
+        const u64 top = static_cast<u64>(y) + static_cast<u64>(row);
+        const u64 bottom = static_cast<u64>(y) + static_cast<u64>(h - 1U - row);
         for (u32 i = 0; i < inset; ++i)
         {
-            const u32 lx = x + i;
-            const u32 rx = x + w - 1 - i;
-            if (top < g_cache_h)
+            const u64 lx = static_cast<u64>(x) + static_cast<u64>(i);
+            const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - i);
+            if (top < ch)
             {
-                if (lx < g_cache_w)
+                if (lx < cw)
                 {
-                    FramebufferPutPixel(lx, top, g_cache[static_cast<u64>(top) * g_cache_w + lx]);
+                    FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(top), g_cache[top * cw + lx]);
                 }
-                if (rx < g_cache_w)
+                if (rx < cw)
                 {
-                    FramebufferPutPixel(rx, top, g_cache[static_cast<u64>(top) * g_cache_w + rx]);
+                    FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(top), g_cache[top * cw + rx]);
                 }
             }
-            if (bottom < g_cache_h)
+            if (bottom < ch)
             {
-                if (lx < g_cache_w)
+                if (lx < cw)
                 {
-                    FramebufferPutPixel(lx, bottom, g_cache[static_cast<u64>(bottom) * g_cache_w + lx]);
+                    FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(bottom), g_cache[bottom * cw + lx]);
                 }
-                if (rx < g_cache_w)
+                if (rx < cw)
                 {
-                    FramebufferPutPixel(rx, bottom, g_cache[static_cast<u64>(bottom) * g_cache_w + rx]);
+                    FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(bottom), g_cache[bottom * cw + rx]);
                 }
             }
         }

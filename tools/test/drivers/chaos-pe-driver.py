@@ -33,37 +33,59 @@ def logtext():
 
 
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+connected = False
 for _ in range(120):
     try:
-        s.connect(mon_p); break
+        s.connect(mon_p)
+        connected = True
+        break
     except (FileNotFoundError, ConnectionRefusedError):
         time.sleep(0.25)
+if not connected:
+    print("FAIL: could not connect to QEMU monitor socket %s" % mon_p, file=sys.stderr, flush=True)
+    sys.exit(2)
+s.settimeout(0.05)
 time.sleep(0.5)
-try:
-    s.recv(65536)
-except Exception:
-    pass
+
+
+def drain():
+    try:
+        while s.recv(65536):
+            pass
+    except Exception:
+        pass
+
+
+drain()
+
+SCRW, SCRH = 1024, 768
+# Stateful relative-pointer model (matches chaos-gui-driver & explore-app-driver):
+# a one-shot `mouse_move -4000 -4000` pin-to-origin drops/clamps unreliably in QEMU.
+cur = [SCRW // 2, SCRH // 2]
 
 
 def hmp(line):
     s.sendall((line + "\n").encode())
+    time.sleep(0.02)
+    drain()
 
 
-def pin_origin():
-    # Relative pointer: drive far negative to clamp at (0,0).
-    hmp("mouse_move -4000 -4000")
-    time.sleep(0.03)
+def move_to(tx, ty):
+    tx = max(0, min(SCRW - 1, tx))
+    ty = max(0, min(SCRH - 1, ty))
+    while cur[0] != tx or cur[1] != ty:
+        dx = max(-40, min(40, tx - cur[0]))
+        dy = max(-40, min(40, ty - cur[1]))
+        hmp("mouse_move %d %d" % (dx, dy))
+        cur[0] += dx
+        cur[1] += dy
+        time.sleep(0.006)
 
 
-def move_to(x, y):
-    # From origin, step to absolute-ish target (<=40px steps per harness).
-    pin_origin()
-    dx, dy = x, y
-    while dx > 0 or dy > 0:
-        sx = min(40, dx); sy = min(40, dy)
-        hmp("mouse_move %d %d" % (sx, sy))
-        dx -= sx; dy -= sy
-        time.sleep(0.012)
+def key(name, n=1):
+    for _ in range(n):
+        hmp("sendkey %s" % name)
+        time.sleep(0.06)
 
 
 def click():
@@ -92,22 +114,20 @@ mark = len(logtext())
 start = time.time()
 deadline = start + DURATION
 
-# Desktop icon grid: kColX0=20, kTopY=24, kColStride=96, kRowPitch=92,
-# cell center ~ (col*96 + 48, row*92 + 52). Cover 3 columns x 6 rows.
-icon_centers = []
-for col in range(3):
-    for row in range(6):
-        icon_centers.append((20 + col * 96 + 28, 24 + row * 92 + 28))
+# Real 2x2 row-major desktop icon grid (boot_bringup.cpp + desktop_icons.cpp):
+#   0 Task Manager (62, 66)   1 Kernel Log (158, 66)
+#   2 Inspect      (62, 158)  3 Files      (158, 158)
+icon_centers = [
+    (20 + (idx % 2) * 96 + 42, 24 + (idx // 2) * 92 + 42)
+    for idx in range(4)
+]
 
-# Start button: x=4..92 at the bottom taskbar. Screen is 512M/q35 virtio
-# default; assume 1024x768-ish -> taskbar near y=740. Probe a band.
-START_X = 46
-START_Y_BAND = [738, 744, 750, 470, 600]  # bottom + safe mids if res differs
-
-# Start-menu item column: menu opens above the start button along the
-# left edge; spray double-clicks down the left column to hit PE/app rows.
-MENU_X = 60
-MENU_Y_ROWS = [120, 152, 184, 216, 248, 280, 312, 344, 376, 408, 440, 472]
+# Start-menu navigation targets (kernel/core/boot_tasks.cpp):
+#   (3, 0) = USER APPS -> first /APPS PE shortcut (e.g. SAMPLE.MNF -> SpawnPeFile)
+#   (0, 0) = APPS -> CALCULATOR
+#   (0, 1) = APPS -> NOTEPAD
+#   (1, 2) = UTILITIES -> TERMINAL
+menu_targets = [(3, 0), (0, 0), (0, 1), (1, 2)]
 
 rounds = 0
 while time.time() < deadline:
@@ -118,30 +138,29 @@ while time.time() < deadline:
             break
         dblclick_at(ix, iy)
 
-    # --- Phase B: Start-menu open + PE/app row spray (real SpawnPeFile) ---
-    if time.time() < deadline:
-        # open start menu
-        for sy in START_Y_BAND[:2]:
-            move_to(START_X, sy)
-            click()
+    # --- Phase B: Start-menu keyboard launch (real USER APPS / SpawnPeFile + apps) ---
+    for (root_steps, sub_steps) in menu_targets:
+        if time.time() >= deadline:
+            break
+        key("ctrl-esc")
+        time.sleep(0.15)
+        if root_steps:
+            key("down", root_steps)
+        key("right")
+        time.sleep(0.15)
+        if sub_steps:
+            key("down", sub_steps)
+        key("ret")
         time.sleep(0.10)
-        for my in MENU_Y_ROWS:
-            if time.time() >= deadline:
-                break
-            move_to(MENU_X, my)
-            click()          # single click launches a menu row
-            time.sleep(0.02)
-        # dismiss any open menu by clicking dead-center desktop
-        move_to(400, 300); click()
 
-    # --- Phase C: close churn — click top-right title-bar X of any windows.
-    # Windows open at varied rects; spray the top-right corners band.
+    # --- Phase C: close churn — Alt+F4 closes the active top window cleanly,
+    # supplemented by titlebar-corner clicks. ---
     if time.time() < deadline:
-        for (wx, wy) in [(816, 20), (620, 20), (700, 360), (520, 200), (300, 120)]:
+        for _ in range(3):
             if time.time() >= deadline:
                 break
-            move_to(wx, wy)
-            click()
+            key("alt-f4")
+            time.sleep(0.05)
 
     # periodic progress so a wedge is visible in driver stdout
     el = time.time() - start
@@ -150,7 +169,7 @@ while time.time() < deadline:
     rel = count(txt, "[proc] release: done")
     icl = count(txt, "[ui] desktop icon launch")
     print("  t=%4.1fs round=%d  win-create=%d  proc-release-done=%d  icon-launch=%d"
-          % (el, rounds, sp, icl, rel), flush=True)
+          % (el, rounds, sp, rel, icl), flush=True)
 
 # Settle so trailing teardowns flush to the log.
 time.sleep(4.0)

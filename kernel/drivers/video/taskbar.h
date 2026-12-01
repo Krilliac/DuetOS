@@ -69,8 +69,8 @@ void TaskbarStartBounds(u32* x, u32* y, u32* w, u32* h);
 /// Bounds of the island's search pill. Width is 0 when the active
 /// layout paints no pill (every non-island theme), which callers must
 /// treat as "no hit target" rather than as a zero-width rect at the
-/// origin. Clicking it opens the Start menu — see the GAP note in
-/// taskbar.cpp: there is no free-text search behind it yet.
+/// origin. Renders an active visual cue when QuickLauncherIsOpen() and
+/// displays the "Search apps, windows..." prompt.
 void TaskbarSearchBounds(u32* x, u32* y, u32* w, u32* h);
 
 /// Live taskbar strip height in pixels — what `TaskbarInit`
@@ -162,5 +162,80 @@ void TaskbarReanchor();
 void TaskbarBeginDrag();
 void TaskbarEndDrag(u32 cursor_y);
 bool TaskbarIsDragging();
+
+/// Visual lifecycle state of a taskbar window tab.
+enum class TaskbarTabState : u8
+{
+    PinnedIdle = 0, // Pinned dock launcher not currently open
+    Minimized = 1,  // Minimized / hidden via Show Desktop
+    Running = 2,    // Open background window
+    Active = 3,     // Currently focused foreground window
+};
+
+/// Classify a taskbar window tab into its indicator / tooltip state.
+[[nodiscard]] constexpr TaskbarTabState ClassifyTaskbarTabState(bool visible, bool active, bool minimized_hint)
+{
+    if (visible && active)
+    {
+        return TaskbarTabState::Active;
+    }
+    if (visible)
+    {
+        return TaskbarTabState::Running;
+    }
+    return minimized_hint ? TaskbarTabState::Minimized : TaskbarTabState::PinnedIdle;
+}
+
+/// Format a rich tooltip label ("<Title> (<State>)") into `out`.
+/// Kernel-free so taskbar.cpp and host unit tests share one helper.
+inline void FormatTaskbarTooltipText(const char* title, TaskbarTabState state, char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+    {
+        return;
+    }
+    const char* safe_title = (title != nullptr && title[0] != '\0') ? title : "Window";
+    const char* suffix = "";
+    switch (state)
+    {
+    case TaskbarTabState::Active:
+        suffix = " (Active)";
+        break;
+    case TaskbarTabState::Running:
+        suffix = " (Running)";
+        break;
+    case TaskbarTabState::Minimized:
+        suffix = " (Minimized)";
+        break;
+    case TaskbarTabState::PinnedIdle:
+        suffix = " (Pinned)";
+        break;
+    }
+
+    u32 suffix_len = 0;
+    while (suffix[suffix_len] != '\0')
+    {
+        ++suffix_len;
+    }
+    u32 title_budget = (cap > suffix_len + 1U) ? (cap - suffix_len - 1U) : 0U;
+    u32 pos = 0;
+    while (safe_title[pos] != '\0' && pos < title_budget)
+    {
+        out[pos] = safe_title[pos];
+        ++pos;
+    }
+    for (u32 i = 0; suffix[i] != '\0' && pos + 1U < cap; ++i)
+    {
+        out[pos++] = suffix[i];
+    }
+    out[pos] = '\0';
+}
+
+/// Return contextual hover tooltip text for whatever taskbar tab,
+/// search pill, START button, clock, or tray cell sits under `(x, y)`,
+/// or nullptr when `(x, y)` is outside any interactive taskbar target.
+/// For window tabs the returned pointer targets an internal static
+/// buffer valid until the next call to `TaskbarHoverTooltipText`.
+const char* TaskbarHoverTooltipText(u32 x, u32 y);
 
 } // namespace duetos::drivers::video

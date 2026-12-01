@@ -109,12 +109,11 @@ def drag(x0, y0, x1, y1, btn=1):
     time.sleep(0.012)
 
 
-# Desktop icon cell centers. Observed layout from a live screendump:
-# two columns at the top-left (Computer/Trash, Browser/Help, ...),
-# cellW=84 stride=96, top y=24, row pitch 92, cell center +42.
-# 9 icons -> cols {0,1}, rows {0..4}. Hit them all.
+# Desktop icon cell centers matching boot_bringup.cpp + desktop_icons.cpp:
+# 4 icons in a 2x2 row-major grid (Task Manager, Kernel Log, Inspect, Files),
+# kColX0=20, kTopY=24, kColStride=96, kRowPitch=92, cell center +42.
 ICONS = []
-for idx in range(9):
+for idx in range(4):
     col, row = idx % 2, idx // 2
     ICONS.append((20 + col * 96 + 42, 24 + row * 92 + 42))
 
@@ -152,9 +151,13 @@ def open_all_icons():
 
 
 def start_menu_thrash():
-    # Start button is bottom-left corner of the taskbar.
-    move_to(24, SCRH - 14)
-    click(1)
+    # Alternate between taskbar Start click (y=SCRH-18 works on both 28px
+    # Classic and 36px Duet taskbars) and Ctrl+Esc hotkey toggle.
+    if rng.random() < 0.5:
+        move_to(24, SCRH - 18)
+        click(1)
+    else:
+        send("sendkey ctrl-esc")
     time.sleep(0.05)
     # mash a few keys into whatever opened, then dismiss
     for _ in range(3):

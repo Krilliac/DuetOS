@@ -42,6 +42,9 @@
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
+#include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/backdrop_blur.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/console.h"
@@ -54,6 +57,7 @@
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
@@ -168,7 +172,16 @@ void PaintButton(const ButtonWidget& b)
     {
         return; // dead owner window — skip silently
     }
-    const u32 fill = b.pressed ? b.colour_pressed : b.colour_normal;
+    u32 cur_x = 0;
+    u32 cur_y = 0;
+    CursorPosition(&cur_x, &cur_y);
+    const bool hovered = PointInButton(b, cur_x, cur_y);
+    const bool active_control = b.pressed || hovered;
+    if (active_control && b.w > 0 && b.h > 0)
+    {
+        WindowPaintFocusGlow(bx, by, b.w, b.h, /*is_pe_window=*/false);
+    }
+    const u32 fill = b.pressed ? b.colour_pressed : (hovered ? LightenRgb(b.colour_normal, 18) : b.colour_normal);
     // Vertical gradient: lifted shade at the top fading to the
     // registered fill at the bottom. Pressed buttons skip the
     // gradient (a pressed button looks "settled" without the
@@ -247,15 +260,49 @@ namespace
 {
 
 // Tooltip hover state. `g_tooltip_widget` is the index of the
-// widget currently under the cursor (or kWidgetInvalid). The
-// timer arms when the cursor settles on a widget; if it stays
-// for kTooltipArmTicks (~1s @ 100Hz), the next compose paints
-// the widget's label in a small panel near the cursor.
+// widget currently under the cursor (or kWidgetInvalid). When no
+// widget matches, `TaskbarHoverTooltipText` can arm a bounded
+// taskbar tooltip in `g_tooltip_text`. The timer arms when the
+// cursor settles on a target; if it stays for kTooltipArmTicks
+// (~1s @ 100Hz), the next compose paints the label in a small
+// panel near the cursor.
+constexpr u32 kTooltipTextCap = 96;
 constinit u32 g_tooltip_widget = kWidgetInvalid;
+constinit bool g_tooltip_is_taskbar = false;
+constinit char g_tooltip_text[kTooltipTextCap] = {};
 constinit u64 g_tooltip_arm_tick = 0;
 constinit u32 g_tooltip_cursor_x = 0;
 constinit u32 g_tooltip_cursor_y = 0;
 constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
+
+bool TooltipTextsEqual(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return a == b;
+    for (u32 i = 0; i < kTooltipTextCap; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+        if (a[i] == '\0')
+            return true;
+    }
+    return true;
+}
+
+void CopyTooltipText(char* dst, u32 cap, const char* src)
+{
+    if (dst == nullptr || cap == 0)
+        return;
+    if (src == nullptr)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    u32 i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; ++i)
+        dst[i] = src[i];
+    dst[i] = '\0';
+}
 
 u32 FindWidgetAt(u32 cx, u32 cy)
 {
@@ -308,7 +355,10 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
         // Compaction invalidates every cached widget index, even when the
         // hovered widget itself survived and merely shifted left.
         g_tooltip_widget = kWidgetInvalid;
-        g_tooltip_arm_tick = 0;
+        if (!g_tooltip_is_taskbar)
+        {
+            g_tooltip_arm_tick = 0;
+        }
     }
     return removed;
 }
@@ -317,37 +367,76 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    const u32 hit = FindWidgetAt(cx, cy);
-    if (hit != g_tooltip_widget)
+    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
     {
-        g_tooltip_widget = hit;
+        g_tooltip_widget = kWidgetInvalid;
+        g_tooltip_is_taskbar = false;
+        g_tooltip_text[0] = '\0';
         g_tooltip_arm_tick = now_tick;
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
         return;
     }
-    // Same widget — refresh cursor position so the tooltip
-    // anchors near where the user actually paused, not where
-    // they first crossed the widget edge.
+    const u32 hit = FindWidgetAt(cx, cy);
+    if (hit != kWidgetInvalid)
+    {
+        if (g_tooltip_is_taskbar || hit != g_tooltip_widget)
+        {
+            g_tooltip_is_taskbar = false;
+            g_tooltip_text[0] = '\0';
+            g_tooltip_widget = hit;
+            g_tooltip_arm_tick = now_tick;
+        }
+        g_tooltip_cursor_x = cx;
+        g_tooltip_cursor_y = cy;
+        return;
+    }
+    const char* tb_tip = TaskbarHoverTooltipText(cx, cy);
+    if (tb_tip != nullptr && tb_tip[0] != '\0')
+    {
+        if (!g_tooltip_is_taskbar || !TooltipTextsEqual(g_tooltip_text, tb_tip))
+        {
+            CopyTooltipText(g_tooltip_text, sizeof(g_tooltip_text), tb_tip);
+            g_tooltip_is_taskbar = true;
+            g_tooltip_widget = kWidgetInvalid;
+            g_tooltip_arm_tick = now_tick;
+        }
+        g_tooltip_cursor_x = cx;
+        g_tooltip_cursor_y = cy;
+        return;
+    }
+    g_tooltip_widget = kWidgetInvalid;
+    g_tooltip_is_taskbar = false;
+    g_tooltip_text[0] = '\0';
+    g_tooltip_arm_tick = now_tick;
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
 }
 
 void WidgetTooltipRender()
 {
-    if (g_tooltip_widget == kWidgetInvalid || g_tooltip_widget >= g_widget_count)
+    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
         return;
-    const ButtonWidget& b = g_widgets[g_tooltip_widget];
-    if (b.label == nullptr)
+    const char* label = nullptr;
+    if (g_tooltip_is_taskbar)
+    {
+        if (g_tooltip_text[0] != '\0')
+            label = g_tooltip_text;
+    }
+    else if (g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count)
+    {
+        label = g_widgets[g_tooltip_widget].label;
+    }
+    if (label == nullptr || label[0] == '\0')
         return;
-    // Hover-time check: only render if the widget has been
+    // Hover-time check: only render if the target has been
     // hovered for ≥ kTooltipArmTicks. The mouse loop tracks
     // this; we read TimerTicks here to compare so a paused
     // ticker doesn't trip a tooltip.
     const u64 now = duetos::arch::TimerTicks();
-    if (now - g_tooltip_arm_tick < kTooltipArmTicks)
+    if (now < g_tooltip_arm_tick || now - g_tooltip_arm_tick < kTooltipArmTicks)
         return;
-    const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, b.label);
+    const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label);
     if (lw == 0)
         return;
     const u32 pad = 4;
@@ -355,20 +444,35 @@ void WidgetTooltipRender()
     const u32 panel_w = lw + 2 * pad;
     const u32 panel_h = lh + 2 * pad;
     // Anchor below the cursor by 16 px so the panel doesn't
-    // sit under the pointer sprite. Clamp to the framebuffer.
+    // sit under the pointer sprite; flip above the cursor when
+    // near the bottom edge (e.g. hovering the bottom taskbar).
     const auto fb = FramebufferGet();
     u32 px = g_tooltip_cursor_x + 12;
     u32 py = g_tooltip_cursor_y + 16;
     if (px + panel_w > fb.width)
         px = (fb.width > panel_w) ? fb.width - panel_w : 0;
     if (py + panel_h > fb.height)
-        py = (fb.height > panel_h) ? fb.height - panel_h : 0;
+        py = (g_tooltip_cursor_y > panel_h + 10) ? (g_tooltip_cursor_y - panel_h - 10) : 0;
+    const Theme& theme = ThemeCurrent();
+    if (theme.aurora_wallpaper && ThemeTactilityEffective())
+    {
+        const bool light = ChromeRgbLuma(theme.desktop_bg) > 128U;
+        const u32 tip_tint = light ? 0xCCF2F5F9U : 0xCC131B25U;
+        const u32 tip_fg = light ? 0x00111A24U : 0x00EEF3F9U;
+        const u32 tip_border = light ? 0x00C2CBD6U : 0x00323E4EU;
+        constexpr u32 kTipRadius = 6U;
+        RenderSoftShadow(static_cast<i32>(px), static_cast<i32>(py), panel_w, panel_h, 10U, 120U, 0x000000U);
+        FramebufferApplyBackdropBlur(px, py, panel_w, panel_h, 4U, 2U, tip_tint, kTipRadius);
+        FramebufferDrawRoundRect(px, py, panel_w, panel_h, kTipRadius, tip_border);
+        ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, label, tip_fg, tip_tint & 0x00FFFFFFU);
+        return;
+    }
     constexpr u32 kTipBg = 0x00FFFFD0; // pale-yellow (Win9x convention)
     constexpr u32 kTipFg = 0x00101020;
     constexpr u32 kTipBorder = 0x00606078;
     FramebufferFillRect(px, py, panel_w, panel_h, kTipBg);
     FramebufferDrawRect(px, py, panel_w, panel_h, kTipBorder, 1);
-    ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, b.label, kTipFg, kTipBg);
+    ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, label, kTipFg, kTipBg);
 }
 
 namespace
@@ -784,9 +888,16 @@ void PaintSheenHairline(u32 x, u32 y, u32 w, u8 peak_alpha)
     }
 }
 
-} // namespace
+// Static compositor-only corner underlay buffer (0 bytes of kernel stack;
+// all `WindowDrawAllOrdered` calls hold `CompositorLock()`).
+constinit RoundedCornerUnderlay g_window_corner_underlay = {};
 
-void WindowDraw(const WindowChrome& w)
+// Paint one window's chrome with explicit active/hover/body-blur/maximized
+// state. `WindowDrawAllOrdered` calls this directly so covered windows cannot
+// light up phantom hover washes through translucent glass, unfocused Aurora
+// windows soften their titlebar specular per README §2, and maximized Aurora
+// windows consistently render crisp square corners (`radius = 0`).
+void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover, bool blur_body, bool maximized)
 {
     if (w.w == 0 || w.h == 0)
     {
@@ -808,48 +919,17 @@ void WindowDraw(const WindowChrome& w)
     const Theme& theme = ThemeCurrent();
     const bool glass = ThemeTactilityEffective();
     // Radius is clamped so a small window (or a short title bar)
-    // never gets corners that eat more than they round.
+    // never gets corners that eat more than they round; maximized
+    // windows always square off cleanly to fill the work area.
     const u32 radius_cap = ((w.w < w.h ? w.w : w.h) / 4U < tbh_eff / 2U) ? (w.w < w.h ? w.w : w.h) / 4U : tbh_eff / 2U;
-    const u32 radius = glass ? ((theme.window_radius < radius_cap) ? theme.window_radius : radius_cap) : 0U;
+    const u32 radius =
+        (glass && !maximized) ? ((theme.window_radius < radius_cap) ? theme.window_radius : radius_cap) : 0U;
 
-    // Client area paint — only the area BELOW the title bar gets
-    // the opaque client fill. The title-bar strip is filled
-    // separately with an alpha-blended gradient so the wallpaper
-    // underneath shows through at low opacity (the Win11 Mica /
-    // macOS BigSur "frosted title" idiom). Previously the entire
-    // window was painted opaque first; that gave a flat-coloured
-    // title with no awareness of what's behind the window.
-    //
-    // Rounded bodies are painted as a round rect and then squared
-    // off on the edge that meets the title bar, rather than punched
-    // afterwards: `FramebufferReadPixel` bypasses the compose shadow
-    // buffer, so there is no way to snapshot-and-restore what was
-    // under a corner mid-compose, and `FramebufferPunchCorners`
-    // would have to approximate the wallpaper with a flat colour.
-    // Never painting the corner in the first place is exact.
-    //
-    // Aurora glass: when the palette publishes a `glass_alpha` the body
-    // is composited over the backdrop instead of stamped over it, so the
-    // wallpaper's aurora glow reads through the chrome
-    // (IMPLEMENTATION.md §4 "minimum viable version"). The blend is a
-    // real Porter-Duff `over` against whatever the compositor has
-    // already painted into the shadow surface this pass — windows are
-    // drawn back-to-front, so an overlapping sibling shows through too.
-    //
-    // GAP: no backdrop blur — the design's 36 px blur-behind is not
-    // implemented, so the glass tints but does not frost. Revisit when
-    // the compositor grows a cached per-window blur (IMPLEMENTATION.md
-    // §4 "full version").
     const u8 body_alpha = glass ? theme.glass_alpha : 0U;
     const bool body_translucent = body_alpha != 0U && body_alpha != 255U;
 
     // Aurora title bars are a NEUTRAL glass strip (design §2: specular
-    // over `--bg-3 @70%`), not a per-role hue. The role colour survives
-    // in the client fill, the taskbar glyph and the indicator pill, so
-    // nothing loses its identity — but nine saturated 30-px title bars
-    // side by side is the single loudest way the shipped desktop failed
-    // to read as the reference, which paints every window the same
-    // shade and lets the app glyph carry the ABI.
+    // over `--bg-3 @70%` frosted backdrop), not a per-role hue.
     const u32 title_rgb = body_translucent ? LightenRgb(theme.desktop_bg, 10) : w.colour_title;
     if (w.h > tbh_eff)
     {
@@ -857,14 +937,15 @@ void WindowDraw(const WindowChrome& w)
         const u32 body_h = w.h - tbh_eff;
         if (body_translucent)
         {
-            // The rounded-corner primitive has no alpha variant, so the
-            // corners are cut by blending the body as three bands: a
-            // full-width middle plus two inset caps. `radius` is small
-            // (8 px at 1024) so a single inset per cap is within a
-            // pixel of the true arc and costs three blends instead of a
-            // per-row loop.
             const u32 argb = (static_cast<u32>(body_alpha) << 24) | (w.colour_client & 0x00FFFFFFU);
-            if (radius > 0 && body_h > radius)
+            if (blur_body)
+            {
+                // Window has no opaque content_fn: apply a lightweight 1-pass
+                // integer backdrop frost so the translucent client surface
+                // reads as frosted glass over wallpaper and lower windows.
+                FramebufferApplyBackdropBlur(w.x, body_y, w.w, body_h, 4U, 1U, argb, 0U);
+            }
+            else if (radius > 0 && body_h > radius)
             {
                 FramebufferBlendFill(w.x, body_y, w.w, body_h - radius, argb);
                 FramebufferBlendFill(w.x + radius, body_y + body_h - radius, (w.w > 2 * radius) ? w.w - 2 * radius : 0,
@@ -887,39 +968,21 @@ void WindowDraw(const WindowChrome& w)
     }
 
     // Title bar — four-stage paint:
-    //   1. Solid base fill at the title colour so the gradient
-    //      below reads even when the window covers a near-black
-    //      patch of wallpaper.
-    //   2. Alpha-blended brighter band over the top half (the
-    //      "glass shine" that simulates light catching the chrome).
-    //   3. Aurora specular ramp: white, brightest at the top edge,
-    //      fading to a quarter of that at the vertical midpoint and
-    //      then STOPPING dead. That hard terminator at 50% is what
-    //      reads as Aero (design README §2) — a smooth fade all the
-    //      way down reads as a generic gradient instead.
+    //   1. Aurora frosted backdrop blur + translucent glass tint (or solid
+    //      base fill on flat themes).
+    //   2. Alpha-blended brighter band over the top half.
+    //   3. Aurora specular ramp (full on active windows, softened when
+    //      unfocused) terminating cleanly at the vertical midpoint.
     //   4. 1-pixel highlight ridge / sheen hairline along the top.
-    // The 0xA0 alpha on the shine reads as "obviously chrome,
-    // subtly modern" without crossing into the see-through Mica
-    // look proper, which needs a per-pixel wallpaper read pass
-    // (deferred — fb API is write-only today).
     const u32 title_top = LightenRgb(title_rgb, 24);
     if (body_translucent)
     {
-        // Design §2: the title bar is `--bg-3 @70% -> transparent` over
-        // the same glass the body uses, so it sits a shade denser than
-        // the client area — dense enough for the 13 px title to read,
-        // sheer enough that the wallpaper's glow still comes through.
-        const u32 title_a = static_cast<u32>(body_alpha) + (255U - body_alpha) / 2U;
+        // Design §2: frosted backdrop under `--bg-3 @~72%` glass tint so
+        // overlapping windows and Aurora wallpaper glows frost softly behind
+        // crisp 13-px title typography.
+        const u32 title_a = static_cast<u32>(body_alpha) + (255U - body_alpha) / 3U;
         const u32 argb = (title_a << 24) | (title_rgb & 0x00FFFFFFU);
-        if (radius > 0 && tbh_eff > radius)
-        {
-            FramebufferBlendFill(w.x + radius, w.y, (w.w > 2 * radius) ? w.w - 2 * radius : 0, radius, argb);
-            FramebufferBlendFill(w.x, w.y + radius, w.w, tbh_eff - radius, argb);
-        }
-        else
-        {
-            FramebufferBlendFill(w.x, w.y, w.w, tbh_eff, argb);
-        }
+        FramebufferApplyBackdropBlur(w.x, w.y, w.w, tbh_eff, 5U, 2U, argb, 0U);
     }
     else
     {
@@ -933,14 +996,16 @@ void WindowDraw(const WindowChrome& w)
     if (tbh_eff > 4)
     {
         const u32 shine_h = tbh_eff / 2;
-        const u32 shine_argb = (0xA0U << 24) | (title_top & 0x00FFFFFFU);
+        const u32 shine_alpha = body_translucent ? (is_active ? 0x34U : 0x18U) : 0xA0U;
+        const u32 shine_argb = (shine_alpha << 24) | (title_top & 0x00FFFFFFU);
         // Inset by the radius so the wash never spills into a
         // rounded corner that was deliberately left unpainted.
         const u32 wash_x = w.x + radius;
         const u32 wash_w = (w.w > 2 * radius) ? w.w - 2 * radius : 0;
         FramebufferBlendFill(wash_x, w.y, wash_w, shine_h, shine_argb);
 
-        const u8 gloss = glass ? ThemeIntensityEffective(theme.gloss_alpha) : 0;
+        const u8 raw_gloss = glass ? ThemeIntensityEffective(theme.gloss_alpha) : 0;
+        const u8 gloss = is_active ? raw_gloss : static_cast<u8>(raw_gloss / 3U);
         if (gloss > 0 && wash_w > 0)
         {
             PaintTitleSpecular(wash_x, w.y, wash_w, shine_h, gloss);
@@ -948,12 +1013,13 @@ void WindowDraw(const WindowChrome& w)
     }
     if (tbh_eff > 0)
     {
-        const u8 sheen = glass ? ThemeIntensityEffective(theme.sheen_alpha) : 0;
+        const u8 raw_sheen = glass ? ThemeIntensityEffective(theme.sheen_alpha) : 0;
+        const u8 sheen = is_active ? raw_sheen : static_cast<u8>(raw_sheen / 2U);
         if (sheen > 0 && w.w > 2 * radius + 8U)
         {
             PaintSheenHairline(w.x + radius, w.y, w.w - 2 * radius, sheen);
         }
-        else
+        else if (!body_translucent)
         {
             FramebufferFillRect(w.x + 2, w.y + 1, (w.w > 4) ? w.w - 4 : 0, 1, LightenRgb(title_rgb, 56));
         }
@@ -973,38 +1039,23 @@ void WindowDraw(const WindowChrome& w)
         FramebufferDrawRect(w.x, w.y, w.w, w.h, w.colour_border, 2);
     }
 
-    // Inner client highlight: 1-pixel line just inside the
-    // border at the top of the client area. Catches incoming
-    // light from the title-bar gradient above and gives the
-    // client a slight "recessed" feel without blowing the
-    // theme's flat aesthetic.
-    //
-    // Both are suppressed on glass: the design's window is ONE
-    // continuous surface, and a border-coloured divider plus a
-    // highlight ridge is exactly the seam that made the title strip
-    // read as a separate, contrasting band bolted onto the body.
+    // Inner client highlight + title/client divider (suppressed on glass so
+    // the Aurora window reads as one continuous frosted surface).
     if (!body_translucent && tbh_eff + 3 <= w.h && w.w > 6)
     {
         FramebufferFillRect(w.x + 3, w.y + tbh_eff + 1, w.w - 6, 1, LightenRgb(w.colour_client, 16));
     }
-
-    // Title / client divider — 1-pixel line where the title
-    // bar ends. Helps the eye separate chrome from content.
     if (!body_translucent && tbh_eff + 2 <= w.h)
     {
         FramebufferFillRect(w.x + 2, w.y + tbh_eff, w.w - 4, 1, w.colour_border);
     }
 
-    // Drag affordance — a centred grid of small dimples that signals
-    // "this strip is a drag handle" to new users. Same idiom macOS
-    // uses on its document-style title bars and KDE uses on its
-    // dragger handles. Six dots in three rows × two columns, each
-    // 1-px, spaced 2-px apart, painted with the title bar's brighter
-    // ridge tint so they read as a tactile texture on top of the
-    // gradient rather than competing with the title text.
+    // Drag affordance — centred 2x3 grip dimples on wide titlebars.
     if (tbh_eff >= 14 && w.w > 240)
     {
-        const u32 dot_rgb = LightenRgb(title_rgb, 64);
+        const u32 dot_rgb = body_translucent ? ((ChromeRgbLuma(title_rgb) > 128U) ? DarkenRgb(title_rgb, 48)
+                                                                                  : LightenRgb(title_rgb, 64))
+                                             : LightenRgb(title_rgb, 64);
         const u32 dimple_cols = 2;
         const u32 dimple_rows = 3;
         const u32 dimple_step = 3;
@@ -1024,68 +1075,69 @@ void WindowDraw(const WindowChrome& w)
     // Three title-bar control buttons (min / max / close), laid
     // out right-to-left from the title-bar's right edge via the
     // shared ComputeTitlebarButtonRects helper so paint and hit-test
-    // paths can never desync. Aurora themes give the close button a
-    // wider asymmetric target (52 px vs 46 px for min/max). Glyphs
-    // (— / □ / X) are centred inside each button's own width.
+    // paths can never desync. On Aurora glass, idle buttons stay
+    // transparent over the frosted specular titlebar; hover paints
+    // a sheer glass highlight wash on min/max and a vivid red wash
+    // on close via ComputeAuroraTitlebarButtonVisual.
     {
         const TitlebarButtonRects btns = EffectiveTitlebarButtons(w);
         if (btns.present)
         {
-            // Use the title bar's gradient-bottom colour as the
-            // hover/control fill so min + max look like part of the
-            // chrome, not separate UI. The close box keeps its
-            // theme-distinct red.
-            //
-            // Mouse-hover state: the close / max / min boxes lighten
-            // toward white when the cursor is inside them, matching
-            // the universal Win/macOS/GNOME "this button is hot"
-            // affordance. The cursor position is sampled once per
-            // recompose; per-button hit-test uses the exact rect
-            // from TitlebarButtonRects.
             u32 hover_x = 0;
             u32 hover_y = 0;
             CursorPosition(&hover_x, &hover_y);
-            const u32 ctrl_fill = title_rgb;
-            const u32 ctrl_fill_hot = LightenRgb(ctrl_fill, 48);
-            // Aurora inverts the close box: idle it is part of the
-            // title strip and only floods `--danger` on hover (design
-            // §2 "close hover --danger #ff5f57 with white glyph"). Six
-            // permanently-red blocks is a Win9x tell, and the reference
-            // desktop has none. Non-Aurora palettes keep the standing
-            // red they have always had.
-            const u32 close_fill = body_translucent ? ctrl_fill : w.colour_close_btn;
-            const u32 close_fill_hot = body_translucent ? w.colour_close_btn : LightenRgb(close_fill, 48);
-            FramebufferFillRect(btns.min.x, btns.min.y, btns.min.w, btns.min.h,
-                                btns.min.Contains(hover_x, hover_y) ? ctrl_fill_hot : ctrl_fill);
-            FramebufferFillRect(btns.max.x, btns.max.y, btns.max.w, btns.max.h,
-                                btns.max.Contains(hover_x, hover_y) ? ctrl_fill_hot : ctrl_fill);
-            FramebufferFillRect(btns.close.x, btns.close.y, btns.close.w, btns.close.h,
-                                btns.close.Contains(hover_x, hover_y) ? close_fill_hot : close_fill);
-            if (!body_translucent)
+            const u8 eff_hover_lift = glass ? ThemeIntensityEffective(theme.hover_lift_alpha) : 0U;
+
+            auto paint_ctrl_bg = [&](const TitlebarRect& r, const TitlebarButtonVisual& vis)
             {
-                // The outline is what separates a flat theme's three
-                // boxes; on glass the specular ramp already does it and
-                // a border reads as three drawn buttons in a row.
-                FramebufferDrawRect(btns.min.x, btns.min.y, btns.min.w, btns.min.h, w.colour_border, 1);
-                FramebufferDrawRect(btns.max.x, btns.max.y, btns.max.w, btns.max.h, w.colour_border, 1);
-                FramebufferDrawRect(btns.close.x, btns.close.y, btns.close.w, btns.close.h, w.colour_border, 1);
-            }
+                if (vis.paint_fill)
+                {
+                    if (vis.alpha_blend_fill)
+                    {
+                        FramebufferBlendRoundRect(r.x, r.y, r.w, r.h, vis.hover_radius, vis.fill_color);
+                    }
+                    else
+                    {
+                        FramebufferFillRect(r.x, r.y, r.w, r.h, vis.fill_color);
+                    }
+                }
+                if (vis.paint_top_sheen && r.w > 6U && r.h > 4U)
+                {
+                    FramebufferBlendFill(r.x + 2U, r.y + 1U, r.w - 4U, 1U, 0x48FFFFFFU);
+                }
+                if (vis.paint_border)
+                {
+                    FramebufferDrawRect(r.x, r.y, r.w, r.h, w.colour_border, 1);
+                }
+            };
+
+            const bool min_hot = allow_hover && btns.min.Contains(hover_x, hover_y);
+            const bool max_hot = allow_hover && btns.max.Contains(hover_x, hover_y);
+            const bool close_hot = allow_hover && btns.close.Contains(hover_x, hover_y);
+
+            const TitlebarButtonVisual min_vis = ComputeAuroraTitlebarButtonVisual(
+                TitlebarButtonKind::Minimize, body_translucent, min_hot, title_rgb, w.colour_close_btn, eff_hover_lift);
+            const TitlebarButtonVisual max_vis = ComputeAuroraTitlebarButtonVisual(
+                TitlebarButtonKind::Maximize, body_translucent, max_hot, title_rgb, w.colour_close_btn, eff_hover_lift);
+            const TitlebarButtonVisual close_vis = ComputeAuroraTitlebarButtonVisual(
+                TitlebarButtonKind::Close, body_translucent, close_hot, title_rgb, w.colour_close_btn, eff_hover_lift);
+
+            paint_ctrl_bg(btns.min, min_vis);
+            paint_ctrl_bg(btns.max, max_vis);
+            paint_ctrl_bg(btns.close, close_vis);
 
             const TitlebarGlyphBox min_g = ComputeTitlebarGlyphBox(btns.min);
             if (min_g.drawable)
             {
-                // Minimize: a 2-px-thick horizontal bar near the
-                // bottom of the box. Reads as the "_" glyph at
-                // small sizes.
-                FramebufferFillRect(min_g.x, min_g.y + min_g.h - 2U, min_g.w, 2U, 0x00FFFFFF);
+                // Minimize: a 2-px-thick horizontal bar near the bottom of the box.
+                FramebufferFillRect(min_g.x, min_g.y + min_g.h - 2U, min_g.w, 2U, min_vis.glyph_rgb);
             }
 
             const TitlebarGlyphBox max_g = ComputeTitlebarGlyphBox(btns.max);
             if (max_g.drawable)
             {
-                // Maximize / restore: a 1-px outlined square in
-                // the centre.
-                FramebufferDrawRect(max_g.x, max_g.y, max_g.w, max_g.w, 0x00FFFFFF, 1);
+                // Maximize / restore: a 1-px outlined square in the centre.
+                FramebufferDrawRect(max_g.x, max_g.y, max_g.w, max_g.w, max_vis.glyph_rgb, 1);
             }
 
             const TitlebarGlyphBox close_g = ComputeTitlebarGlyphBox(btns.close);
@@ -1096,19 +1148,20 @@ void WindowDraw(const WindowChrome& w)
                 const i32 cy0 = static_cast<i32>(close_g.y);
                 const i32 cx1 = static_cast<i32>(close_g.x + close_g.w - 1U);
                 const i32 cy1 = static_cast<i32>(close_g.y + close_g.h - 1U);
-                FramebufferDrawLine(cx0, cy0, cx1, cy1, 0x00FFFFFF);
-                FramebufferDrawLine(cx0, cy1, cx1, cy0, 0x00FFFFFF);
-                FramebufferDrawLine(cx0 + 1, cy0, cx1, cy1 - 1, 0x00FFFFFF);
-                FramebufferDrawLine(cx0, cy1 - 1, cx1 - 1, cy0, 0x00FFFFFF);
+                FramebufferDrawLine(cx0, cy0, cx1, cy1, close_vis.glyph_rgb);
+                FramebufferDrawLine(cx0, cy1, cx1, cy0, close_vis.glyph_rgb);
+                FramebufferDrawLine(cx0 + 1, cy0, cx1, cy1 - 1, close_vis.glyph_rgb);
+                FramebufferDrawLine(cx0, cy1 - 1, cx1 - 1, cy0, close_vis.glyph_rgb);
             }
         }
     }
+}
 
-    // Drop shadow is painted by WindowDrawAllOrdered with depth +
-    // alpha tuned for the active vs inactive state. Centralising it
-    // there means every WindowDraw caller (currently only
-    // WindowDrawAllOrdered) gets focus-aware depth without having
-    // to thread an is_active flag down through the chrome paint.
+} // namespace
+
+void WindowDraw(const WindowChrome& w)
+{
+    WindowDrawInternal(w, /*is_active=*/true, /*allow_hover=*/true, /*blur_body=*/false, /*maximized=*/false);
 }
 
 void WindowPaintFocusGlow(u32 x, u32 y, u32 w, u32 h, bool is_pe_window)
@@ -2208,9 +2261,18 @@ void SnapPreviewCompose()
     SnapZoneRect(g_snap_preview_zone, &x, &y, &w, &h);
     if (w == 0 || h == 0)
         return;
-    const u32 accent_rgb = ThemeCurrent().taskbar_accent & 0x00FFFFFFu;
+    const Theme& theme = ThemeCurrent();
+    const u32 accent_rgb = theme.taskbar_accent & 0x00FFFFFFu;
     // 0x40 = 25 % alpha. ARGB packing matches FramebufferBlendFill.
     const u32 argb = (0x40u << 24) | accent_rgb;
+    if (theme.aurora_wallpaper && ThemeTactilityEffective())
+    {
+        constexpr u32 kPreviewRadius = 8U;
+        RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y), w, h, 16U, 100U, accent_rgb);
+        FramebufferApplyBackdropBlur(x, y, w, h, 5U, 1U, argb, kPreviewRadius);
+        FramebufferDrawRoundRect(x, y, w, h, kPreviewRadius, accent_rgb);
+        return;
+    }
     FramebufferBlendFill(x, y, w, h, argb);
 
     // Tactility lift: the preview gains an accent-tinted soft halo
@@ -2579,20 +2641,36 @@ void WindowDrawAllOrdered()
         // FramebufferDropShadow paints. The shallow strip primitive
         // remains the fallback for tactility=off themes (Amber,
         // HighContrast) + the runtime `tactility off` override.
+        const Theme& th = ThemeCurrent();
+        const ThemeId tid = ThemeCurrentId();
+        const bool tactility = ThemeTactilityEffective();
+        const bool aurora_glass = (th.glass_alpha != 0U && th.glass_alpha != 255U && tactility);
+        const u32 abi_accent = (g_windows[h].owner_pid > 0) ? ((th.accent_peer != 0U) ? th.accent_peer : 0x00FFC046U)
+                                                            : th.focus_glow_colour;
+
         const bool only_window = (g_z_order_count == 1);
         const bool deep_cast = (is_active || only_window);
         u8 atlas_opacity = 0;
-        if (ThemeTactilityEffective())
+        if (tactility)
         {
-            const Theme& t = ThemeCurrent();
             atlas_opacity =
-                ThemeIntensityEffective(deep_cast ? t.shadow_intensity_active : t.shadow_intensity_inactive);
+                ThemeIntensityEffective(deep_cast ? th.shadow_intensity_active : th.shadow_intensity_inactive);
         }
         if (atlas_opacity > 0)
         {
             const u32 radius = deep_cast ? 24U : 16U;
             RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, radius,
                              atlas_opacity, 0x000000U);
+            // Active Aurora window focus halo (teal for native, amber for Win32 PE).
+            if (is_active && aurora_glass && abi_accent != 0U)
+            {
+                const u8 glow_alpha = ThemeIntensityEffective(64U);
+                if (glow_alpha > 0U)
+                {
+                    RenderSoftShadow(static_cast<i32>(drawn.x), static_cast<i32>(drawn.y), drawn.w, drawn.h, 6U,
+                                     glow_alpha, abi_accent);
+                }
+            }
         }
         else
         {
@@ -2600,109 +2678,74 @@ void WindowDrawAllOrdered()
             const u8 shadow_alpha = deep_cast ? 0x88U : 0x30U;
             FramebufferDropShadow(drawn.x, drawn.y, drawn.w, drawn.h, shadow_depth, shadow_alpha);
         }
-        WindowDraw(drawn);
-        // Rounded-corner approximation for the Duet theme. The
-        // chrome itself is painted as a rectangle; we then
-        // overpaint the four corner-quadrant pixels OUTSIDE a
-        // 6-px radius curve with the desktop fill colour, so
-        // the visible silhouette reads as rounded. Other themes
-        // keep rectangular chrome (preserves their original v0
-        // look bit-for-bit).
-        // All Duet-family themes (slate Duet + light + 3 accent
-        // variants + classic mode) share the rounded-corner
-        // punch; Classic / Slate10 / Amber stay rectangular.
-        // DuetClassic uses a smaller 4-px radius to match the
-        // era's chunkier proportions vs the modern variants'
-        // 6-px softness.
-        const ThemeId tid = ThemeCurrentId();
-        if (tid == ThemeId::Duet || tid == ThemeId::DuetLight || tid == ThemeId::DuetBlue ||
-            tid == ThemeId::DuetViolet || tid == ThemeId::DuetGreen)
+
+        // Resolve rounded-corner radius (matched to WindowDrawInternal's clamp)
+        // and snapshot the real underlying compose shadow pixels BEFORE chrome
+        // and content paint so lower windows, icons, gadgets, and shadows stay
+        // intact outside rounded corners instead of replaying bare wallpaper.
+        u32 raw_corner_r = 0U;
+        if (!g_windows[h].maximized)
         {
-            FramebufferPunchCorners(drawn.x, drawn.y, drawn.w, drawn.h, 6U, g_compose_desktop_rgb);
+            if (th.window_radius > 0U && tactility)
+            {
+                raw_corner_r = th.window_radius;
+            }
+            else if (tid == ThemeId::DuetClassic)
+            {
+                raw_corner_r = 4U;
+            }
         }
-        else if (tid == ThemeId::DuetClassic)
-        {
-            FramebufferPunchCorners(drawn.x, drawn.y, drawn.w, drawn.h, 4U, g_compose_desktop_rgb);
-        }
-        // Title text. White ink on the title-bar fill, 8-px top
-        // padding + 8-px left padding so the first glyph clears
-        // the 2-px outer border comfortably. Theme.title_text_scale
-        // controls the bitmap-font scale (1 = 8-px glyphs, 2 =
-        // 16-px). Vertical position centres the scaled text in
-        // the (also-scaled) title bar so a 16-px glyph in a
-        // 30-px title bar lands at y + 7 just like the 8-px
-        // glyph in a 22-px title bar.
+        const u32 tbh_for_r = EffectiveTitleHeight(drawn);
+        const u32 tbh_cap = (tbh_for_r > drawn.h) ? drawn.h : tbh_for_r;
+        const u32 min_dim_cap = ((drawn.w < drawn.h) ? drawn.w : drawn.h) / 4U;
+        const u32 r_cap = (min_dim_cap < tbh_cap / 2U) ? min_dim_cap : (tbh_cap / 2U);
+        const u32 corner_r = (raw_corner_r < r_cap) ? raw_corner_r : r_cap;
+        const bool captured_corners = (corner_r > 1U)
+                                          ? FramebufferCaptureCornerUnderlay(drawn.x, drawn.y, drawn.w, drawn.h,
+                                                                             corner_r, &g_window_corner_underlay)
+                                          : false;
+
+        u32 hover_cur_x = 0;
+        u32 hover_cur_y = 0;
+        CursorPosition(&hover_cur_x, &hover_cur_y);
+        const bool allow_hover = (WindowTopmostAt(hover_cur_x, hover_cur_y) == h);
+        const bool blur_body = (g_windows[h].content_fn == nullptr);
+        WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
+
+        // Title text. White ink on flat palettes; luma-matched ink on dark and
+        // light Aurora glass so active/inactive titles stay crisp on every theme.
         u32 title_pixel_w = 0;
-        const u32 ttscale_raw = ThemeCurrent().title_text_scale;
+        const u32 ttscale_raw = th.title_text_scale;
         const u32 ttscale = (ttscale_raw == 0) ? 1u : ttscale_raw;
-        // cell_h still drives the vertical title centring math —
-        // matches the bitmap-glyph height the title row was sized
-        // for. cell_w is no longer needed: title width is measured
-        // via ChromeTextMeasure, and the subtitle slot does its
-        // own greedy fit through the chrome-text dispatcher.
         const u32 cell_h = 8u * ttscale;
         const u32 tbh_eff_for_title = EffectiveTitleHeight(drawn);
         const u32 title_y = drawn.y + ((tbh_eff_for_title > cell_h) ? (tbh_eff_for_title - cell_h) / 2 : 0);
+        const bool light_aurora = aurora_glass && (ChromeRgbLuma(LightenRgb(th.desktop_bg, 10)) > 128U);
         if (g_windows[h].title != nullptr)
         {
-            // Pass C: chrome text routes through the unified
-            // ChromeTextDraw(Title) dispatcher. Active windows
-            // render the title bold to reinforce the focus
-            // signal already carried by colour_title; inactive
-            // windows stay regular. The dispatcher handles
-            // TTF-vs-bitmap fallback internally based on the
-            // active theme's font_kind + chrome-font registration.
-            // Design section 2: the title is `--ink` at 13/600, not pure
-            // white — on glass a full-white title reads as a label
-            // stuck onto the chrome instead of part of it. Unfocused
-            // windows drop to `--ink-2`. Flat palettes keep white.
-            const bool aurora_type = ThemeCurrent().glass_alpha != 0 && ThemeTactilityEffective();
             const ChromeTextWeight title_weight = is_active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
-            const u32 title_ink = aurora_type ? (is_active ? 0x00EEF3F9u : 0x00A7B3C2u) : 0x00FFFFFFu;
+            const u32 title_ink = aurora_glass ? (light_aurora ? (is_active ? 0x00111A24u : 0x004B5765u)
+                                                               : (is_active ? 0x00EEF3F9u : 0x00A7B3C2u))
+                                               : 0x00FFFFFFu;
             ChromeTextDraw(ChromeTextRole::Title, drawn.x + 8, title_y, g_windows[h].title, title_ink,
                            drawn.colour_title, title_weight);
-            // Measure the title via the chrome-text dispatcher so
-            // the subtitle anchor below is correct under both TTF
-            // and bitmap themes (n * cell_w would only be right
-            // for the bitmap path).
             title_pixel_w = ChromeTextMeasure(ChromeTextRole::Title, g_windows[h].title, title_weight);
         }
         // Subtitle slot (Duet-era "context tag"). Painted in a
         // dimmer ink immediately right of the title with a 12-px
         // gap, capped at the close-button's left edge so it never
-        // collides with the chrome. The "·" separator from the
-        // prototype isn't in the 8x8 font's printable range, so we
-        // use a plain '|' which is.
+        // collides with the chrome.
         const char* subtitle = g_windows[h].mut_subtitle;
         if (subtitle != nullptr && subtitle[0] != '\0' && title_pixel_w > 0)
         {
             const TitlebarButtonRects btns_for_sub = EffectiveTitlebarButtons(drawn);
             const u32 close_left = btns_for_sub.present ? btns_for_sub.min.x : drawn.x + drawn.w;
             const u32 sub_x = drawn.x + 8 + title_pixel_w + 12;
-            // Pass C: subtitle separator + text route through the
-            // unified ChromeTextDraw(Caption) dispatcher so the
-            // subtitle stays cohesive with the rest of the chrome
-            // under both TTF and bitmap themes. Caption is the
-            // "secondary chrome label" role — lighter weight than
-            // the Title above, matching the dim-ink treatment we
-            // already use for this slot.
-            // The design carries the title/subtitle hierarchy with a gap
-            // and a weight change, not a separator glyph — see
-            // docs/aurora-theme screenshots 17 (Kernel Log) and 19
-            // (Files). Measuring two spaces keeps the gap correct under
-            // both TTF (variable advance) and bitmap (fixed cell) fonts
-            // rather than hard-coding a pixel count.
             const u32 sep_w = ChromeTextMeasure(ChromeTextRole::Caption, "  ");
-            // Only paint if there's room for at least the
-            // separator + a few glyphs before the close button.
             if (sub_x + sep_w + 32u < close_left)
             {
-                // Dim ink derived from the title — a brighter
-                // shade reads against dark titles, a dimmer one
-                // against bright titles. Brighten just enough
-                // that the subtitle reads as secondary, not
-                // background.
-                const u32 ink = LightenRgb(drawn.colour_title, 96);
+                const u32 ink =
+                    aurora_glass ? (light_aurora ? 0x0068737Fu : 0x008A96A6u) : LightenRgb(drawn.colour_title, 96);
                 // Greedy fit: extend the clipped buffer one
                 // character at a time and stop the moment the
                 // measured advance would overrun the close-button
@@ -2749,54 +2792,54 @@ void WindowDrawAllOrdered()
         const u32 client_w = client_rect.w;
         const u32 client_h = client_rect.h;
 
-        // Replay GDI display list. Ring-3 PEs record primitives
-        // via SYS_GDI_* syscalls; the compositor paints them here
-        // on every compose. Coords are client-local; out-of-rect
-        // primitives clamp to zero size.
+        // Replay GDI display list. Ring-3 PEs record primitives via
+        // SYS_GDI_* syscalls; the compositor replays them here in i64
+        // geometry with analytical clipping and iteration caps so
+        // extreme user coordinates can never trigger signed overflow
+        // or compositor spins.
         for (u32 p = 0; p < g_windows[h].prim_count; ++p)
         {
             const WinGdiPrim& pr = g_windows[h].prims[p];
-            if (pr.kind == WinGdiPrimKind::None)
+            if (pr.kind == WinGdiPrimKind::None || client_w == 0 || client_h == 0)
                 continue;
-            const i32 ax = static_cast<i32>(client_x) + pr.x;
-            const i32 ay = static_cast<i32>(client_y) + pr.y;
-            if (ax < 0 || ay < 0 || client_w == 0 || client_h == 0)
-                continue;
-            // Clamp to client rect.
-            const u32 max_x = client_x + client_w;
-            const u32 max_y = client_y + client_h;
-            if (static_cast<u32>(ax) >= max_x || static_cast<u32>(ay) >= max_y)
-                continue;
-            u32 pw = static_cast<u32>(pr.w < 0 ? 0 : pr.w);
-            u32 ph = static_cast<u32>(pr.h < 0 ? 0 : pr.h);
-            if (static_cast<u32>(ax) + pw > max_x)
-                pw = max_x - static_cast<u32>(ax);
-            if (static_cast<u32>(ay) + ph > max_y)
-                ph = max_y - static_cast<u32>(ay);
+            const i64 cx_min = static_cast<i64>(client_x);
+            const i64 cy_min = static_cast<i64>(client_y);
+            const i64 cx_max = cx_min + static_cast<i64>(client_w);
+            const i64 cy_max = cy_min + static_cast<i64>(client_h);
+            const i64 ax64 = cx_min + static_cast<i64>(pr.x);
+            const i64 ay64 = cy_min + static_cast<i64>(pr.y);
+
             switch (pr.kind)
             {
             case WinGdiPrimKind::FillRect:
-                if (pw > 0 && ph > 0)
+            {
+                u32 rx = 0, ry = 0, rw = 0, rh = 0;
+                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
+                                      &rh))
                 {
-                    FramebufferFillRect(static_cast<u32>(ax), static_cast<u32>(ay), pw, ph, pr.colour_rgb);
+                    FramebufferFillRect(rx, ry, rw, rh, pr.colour_rgb);
                 }
                 break;
+            }
             case WinGdiPrimKind::Rectangle:
-                if (pw > 0 && ph > 0)
+            {
+                u32 rx = 0, ry = 0, rw = 0, rh = 0;
+                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
+                                      &rh))
                 {
-                    FramebufferDrawRect(static_cast<u32>(ax), static_cast<u32>(ay), pw, ph, pr.colour_rgb, 1);
+                    FramebufferDrawRect(rx, ry, rw, rh, pr.colour_rgb, 1);
                 }
                 break;
+            }
             case WinGdiPrimKind::TextOut:
             {
-                // TextOut has no w/h in the record; glyph width
-                // is computed from the stored string. Clip by
-                // trailing NUL or by remaining client-rect room.
-                const u32 px = static_cast<u32>(ax);
-                const u32 py = static_cast<u32>(ay);
-                if (py + 8 > max_y)
+                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
+                    break;
+                const u32 px = static_cast<u32>(ax64);
+                const u32 py = static_cast<u32>(ay64);
+                if (static_cast<i64>(py) + 8 > cy_max)
                     break; // no vertical room for one 8x8 glyph row
-                const u32 avail_cols = (max_x > px) ? (max_x - px) / 8 : 0;
+                const u32 avail_cols = static_cast<u32>((cx_max - ax64) / 8);
                 char clipped[kWinTextOutMax + 1];
                 u32 n = 0;
                 while (n < avail_cols && n < kWinTextOutMax && pr.text[n] != '\0')
@@ -2813,28 +2856,23 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::Line:
             {
-                // Bresenham: (ax, ay) = start; endpoint =
-                // (client_x + pr.x + pr.w, client_y + pr.y + pr.h).
-                // Clamp both endpoints to the client rect rather
-                // than clipping the line analytically.
-                const i32 cx_max = static_cast<i32>(max_x);
-                const i32 cy_max = static_cast<i32>(max_y);
-                const i32 cx_min = static_cast<i32>(client_x);
-                const i32 cy_min = static_cast<i32>(client_y);
-                i32 x0 = ax;
-                i32 y0 = ay;
-                i32 x1 = ax + pr.w;
-                i32 y1 = ay + pr.h;
-                // Bresenham, symmetric in all 8 octants.
-                const i32 dx_l = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-                const i32 sx = (x1 >= x0) ? 1 : -1;
-                const i32 dy_l = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
-                const i32 sy = (y1 >= y0) ? 1 : -1;
-                i32 err = dx_l + dy_l;
-                // Safety cap on iterations so a malicious line
-                // with huge coords can't spin the compositor.
-                const u32 kMaxLinePixels = 4096;
-                for (u32 step = 0; step < kMaxLinePixels; ++step)
+                // Analytically clip the segment in i64 against the client rect
+                // before stepping Bresenham in i64 with a hard iteration cap.
+                i64 x0 = 0;
+                i64 y0 = 0;
+                i64 x1 = 0;
+                i64 y1 = 0;
+                if (!ClipSegmentToRectI64(ax64, ay64, ax64 + static_cast<i64>(pr.w), ay64 + static_cast<i64>(pr.h),
+                                          cx_min, cy_min, cx_max, cy_max, &x0, &y0, &x1, &y1))
+                {
+                    break;
+                }
+                const i64 dx_l = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+                const i64 sx = (x1 >= x0) ? 1 : -1;
+                const i64 dy_l = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
+                const i64 sy = (y1 >= y0) ? 1 : -1;
+                i64 err = dx_l + dy_l;
+                for (u32 step = 0; step < kMaxCompositorLineSteps; ++step)
                 {
                     if (x0 >= cx_min && x0 < cx_max && y0 >= cy_min && y0 < cy_max)
                     {
@@ -2842,7 +2880,7 @@ void WindowDrawAllOrdered()
                     }
                     if (x0 == x1 && y0 == y1)
                         break;
-                    const i32 e2 = 2 * err;
+                    const i64 e2 = 2 * err;
                     if (e2 >= dy_l)
                     {
                         err += dy_l;
@@ -2858,47 +2896,49 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::Ellipse:
             {
-                // Midpoint ellipse over axis-aligned bounding
-                // box (ax, ay, pw, ph). Degenerate when either
-                // dimension is under 2 — fall back to a pixel /
-                // line.
-                if (pw < 2 || ph < 2)
+                u32 rx = 0, ry = 0, pw = 0, ph = 0;
+                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
+                                       &ph))
                 {
-                    if (pw > 0 && ph > 0)
-                    {
-                        FramebufferPutPixel(static_cast<u32>(ax), static_cast<u32>(ay), pr.colour_rgb);
-                    }
                     break;
                 }
-                const i32 a = static_cast<i32>(pw / 2);
-                const i32 b = static_cast<i32>(ph / 2);
-                const i32 xc = ax + a;
-                const i32 yc = ay + b;
-                const i64 a2 = static_cast<i64>(a) * a;
-                const i64 b2 = static_cast<i64>(b) * b;
-                auto plot4 = [&](i32 x_off, i32 y_off)
+                if (pw < 2 || ph < 2)
                 {
-                    const i32 px_pts[4] = {xc + x_off, xc - x_off, xc + x_off, xc - x_off};
-                    const i32 py_pts[4] = {yc + y_off, yc + y_off, yc - y_off, yc - y_off};
+                    FramebufferPutPixel(rx, ry, pr.colour_rgb);
+                    break;
+                }
+                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
+                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
+                const i64 a = static_cast<i64>(ra);
+                const i64 b = static_cast<i64>(rb);
+                const i64 xc = static_cast<i64>(rx) + a;
+                const i64 yc = static_cast<i64>(ry) + b;
+                const i64 a2 = a * a;
+                const i64 b2 = b * b;
+                auto plot4 = [&](i64 x_off, i64 y_off)
+                {
+                    const i64 px_pts[4] = {xc + x_off, xc - x_off, xc + x_off, xc - x_off};
+                    const i64 py_pts[4] = {yc + y_off, yc + y_off, yc - y_off, yc - y_off};
                     for (u32 k = 0; k < 4; ++k)
                     {
-                        if (px_pts[k] >= static_cast<i32>(client_x) && px_pts[k] < static_cast<i32>(max_x) &&
-                            py_pts[k] >= static_cast<i32>(client_y) && py_pts[k] < static_cast<i32>(max_y))
+                        if (px_pts[k] >= cx_min && px_pts[k] < cx_max && py_pts[k] >= cy_min && py_pts[k] < cy_max)
                         {
                             FramebufferPutPixel(static_cast<u32>(px_pts[k]), static_cast<u32>(py_pts[k]),
                                                 pr.colour_rgb);
                         }
                     }
                 };
+                u32 steps = 0;
                 // Region 1.
                 i64 x = 0;
                 i64 y = b;
                 i64 d1 = b2 - a2 * b + a2 / 4;
                 i64 dx = 2 * b2 * x;
                 i64 dy = 2 * a2 * y;
-                while (dx < dy)
+                while (dx < dy && steps < kMaxCompositorEllipseSteps)
                 {
-                    plot4(static_cast<i32>(x), static_cast<i32>(y));
+                    plot4(x, y);
+                    ++steps;
                     if (d1 < 0)
                     {
                         x++;
@@ -2916,9 +2956,10 @@ void WindowDrawAllOrdered()
                 }
                 // Region 2.
                 i64 d2 = b2 * (2 * x + 1) * (2 * x + 1) / 4 + a2 * (y - 1) * (y - 1) - a2 * b2;
-                while (y >= 0)
+                while (y >= 0 && steps < kMaxCompositorEllipseSteps)
                 {
-                    plot4(static_cast<i32>(x), static_cast<i32>(y));
+                    plot4(x, y);
+                    ++steps;
                     if (d2 > 0)
                     {
                         y--;
@@ -2938,32 +2979,27 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::FilledEllipse:
             {
-                // Bounding-box scan with integer ellipse test:
-                // (x-cx)^2 * b^2 + (y-cy)^2 * a^2 <= a^2 * b^2.
-                // Surface-clipped against the window client rect.
-                if (pw < 1 || ph < 1)
+                u32 rx = 0, ry = 0, pw = 0, ph = 0;
+                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
+                                       &ph))
+                {
                     break;
-                const i64 a = static_cast<i64>(pw) / 2;
-                const i64 b = static_cast<i64>(ph) / 2;
-                if (a == 0 || b == 0)
+                }
+                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
+                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
+                if (ra == 0 || rb == 0)
                     break;
-                const i64 cx = static_cast<i64>(ax) + a;
-                const i64 cy = static_cast<i64>(ay) + b;
+                const i64 a = static_cast<i64>(ra);
+                const i64 b = static_cast<i64>(rb);
+                const i64 cx = static_cast<i64>(rx) + a;
+                const i64 cy = static_cast<i64>(ry) + b;
                 const i64 a2 = a * a;
                 const i64 b2 = b * b;
                 const i64 a2b2 = a2 * b2;
-                i64 x0 = ax;
-                i64 y0 = ay;
-                i64 x1 = static_cast<i64>(ax) + pw;
-                i64 y1 = static_cast<i64>(ay) + ph;
-                if (x0 < static_cast<i64>(client_x))
-                    x0 = static_cast<i64>(client_x);
-                if (y0 < static_cast<i64>(client_y))
-                    y0 = static_cast<i64>(client_y);
-                if (x1 > static_cast<i64>(max_x))
-                    x1 = static_cast<i64>(max_x);
-                if (y1 > static_cast<i64>(max_y))
-                    y1 = static_cast<i64>(max_y);
+                const i64 x0 = static_cast<i64>(rx);
+                const i64 y0 = static_cast<i64>(ry);
+                const i64 x1 = x0 + static_cast<i64>(pw);
+                const i64 y1 = y0 + static_cast<i64>(ph);
                 for (i64 yy = y0; yy < y1; ++yy)
                 {
                     const i64 dy = yy - cy;
@@ -2978,33 +3014,30 @@ void WindowDrawAllOrdered()
                 break;
             }
             case WinGdiPrimKind::Pixel:
-                // Single pixel at (ax, ay). Already clipped by
-                // the outer max-x/max-y guard above.
-                FramebufferPutPixel(static_cast<u32>(ax), static_cast<u32>(ay), pr.colour_rgb);
+                if (ax64 >= cx_min && ax64 < cx_max && ay64 >= cy_min && ay64 < cy_max)
+                {
+                    FramebufferPutPixel(static_cast<u32>(ax64), static_cast<u32>(ay64), pr.colour_rgb);
+                }
                 break;
             case WinGdiPrimKind::Blit:
             {
-                // Source pixels live in this window's blit_pool at
-                // pr.pool_off; pr.w × pr.h is the dimension. Clip
-                // against the client rect before handing to
-                // FramebufferBlit (which clips against the surface).
                 if (pr.w <= 0 || pr.h <= 0 || pr.pool_off >= kWinBlitPoolBytes)
                     break;
-                const u64 bytes = static_cast<u64>(pr.w) * static_cast<u64>(pr.h) * 4;
-                if (pr.pool_off + bytes > kWinBlitPoolBytes)
+                const u64 bytes = static_cast<u64>(pr.w) * static_cast<u64>(pr.h) * 4ULL;
+                if (bytes > static_cast<u64>(kWinBlitPoolBytes - pr.pool_off))
                     break;
-                u32 w_use = static_cast<u32>(pr.w);
-                u32 h_use = static_cast<u32>(pr.h);
-                if (ax < static_cast<i32>(client_x) || ay < static_cast<i32>(client_y))
+                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
                     break; // don't paint over chrome
-                if (static_cast<u32>(ax) + w_use > max_x)
-                    w_use = max_x - static_cast<u32>(ax);
-                if (static_cast<u32>(ay) + h_use > max_y)
-                    h_use = max_y - static_cast<u32>(ay);
+                const u32 ux = static_cast<u32>(ax64);
+                const u32 uy = static_cast<u32>(ay64);
+                const u32 avail_w = static_cast<u32>(cx_max - ax64);
+                const u32 avail_h = static_cast<u32>(cy_max - ay64);
+                const u32 w_use = (static_cast<u32>(pr.w) > avail_w) ? avail_w : static_cast<u32>(pr.w);
+                const u32 h_use = (static_cast<u32>(pr.h) > avail_h) ? avail_h : static_cast<u32>(pr.h);
                 if (w_use == 0 || h_use == 0)
                     break;
                 const auto* src = reinterpret_cast<const u32*>(g_windows[h].blit_pool + pr.pool_off);
-                FramebufferBlit(static_cast<u32>(ax), static_cast<u32>(ay), src, w_use, h_use, static_cast<u32>(pr.w));
+                FramebufferBlit(ux, uy, src, w_use, h_use, static_cast<u32>(pr.w));
                 break;
             }
             case WinGdiPrimKind::None:
@@ -3045,38 +3078,39 @@ void WindowDrawAllOrdered()
             FramebufferBlendFill(g_windows[h].chrome.x, g_windows[h].chrome.y, g_windows[h].chrome.w,
                                  g_windows[h].chrome.h, overlay);
         }
-        // Per-window opacity overlay. Lays a desktop-coloured rect
-        // at alpha = (0xFF - opacity) over the whole window so
-        // lower opacity values fade the window toward the desktop
-        // surface. Real per-pixel transparency (seeing through the
-        // window to the underlying app stack) requires per-window
-        // backbuffers and is the next-tier item in the plan; this
-        // is the v0 stand-in. Skipped when opacity is fully opaque
-        // (the common case).
-        // Corner punch. The chrome painted a rounded body, then the
-        // display list and content_fn filled the client rect square and
-        // squared the corners straight back off — which is why the
-        // windows still had hard corners with `window_radius` set. The
-        // cached Aurora backdrop lets us replay the exact wallpaper
-        // pixels outside each corner arc once everything else has
-        // landed. Skipped on maximized windows (their corners are the
-        // screen's) and when the backdrop is unavailable.
-        {
-            const Theme& th = ThemeCurrent();
-            const u32 corner_r = (th.aurora_wallpaper && ThemeTactilityEffective()) ? th.window_radius : 0U;
-            if (corner_r > 0 && !g_windows[h].maximized)
-            {
-                AuroraWallpaperRestoreCorners(g_windows[h].chrome.x, g_windows[h].chrome.y, g_windows[h].chrome.w,
-                                              g_windows[h].chrome.h, corner_r);
-            }
-        }
-
         if (g_windows[h].opacity < 0xFF)
         {
             const u32 overlay_alpha = static_cast<u32>(0xFFu - g_windows[h].opacity);
             const u32 overlay = (overlay_alpha << 24) | (g_compose_desktop_rgb & 0x00FFFFFFu);
             FramebufferBlendFill(g_windows[h].chrome.x, g_windows[h].chrome.y, g_windows[h].chrome.w,
                                  g_windows[h].chrome.h, overlay);
+        }
+
+        // Restore the pre-window corner underlay pixels outside the rounded
+        // arcs so overlapping lower windows, icons, gadgets, and shadows
+        // remain intact (fixing the bare-wallpaper replay GAP), then re-stroke
+        // the 1-px rounded outer frame so square content_fn fills never clip
+        // the bottom corner curve. Active Aurora windows tint the rim with
+        // their dual-ABI focus accent (teal native / amber Win32 PE).
+        if (corner_r > 1U)
+        {
+            if (captured_corners)
+            {
+                FramebufferRestoreCornerUnderlay(g_window_corner_underlay);
+            }
+            else if (th.aurora_wallpaper)
+            {
+                AuroraWallpaperRestoreCorners(drawn.x, drawn.y, drawn.w, drawn.h, corner_r);
+            }
+            else if (tid == ThemeId::DuetClassic)
+            {
+                FramebufferPunchCorners(drawn.x, drawn.y, drawn.w, drawn.h, corner_r, g_compose_desktop_rgb);
+            }
+
+            const u32 rim_rgb = (is_active && aurora_glass && abi_accent != 0U)
+                                    ? BlendOver(drawn.colour_border, abi_accent, 112U)
+                                    : drawn.colour_border;
+            FramebufferDrawRoundRect(drawn.x, drawn.y, drawn.w, drawn.h, corner_r, rim_rgb);
         }
     }
 }
@@ -3282,7 +3316,16 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         g_caret_on = !g_caret_on;
         if (g_caret_on)
         {
-            FramebufferFillRect(g_caret.x, g_caret.y, g_caret.w, g_caret.h, 0x00000000);
+            // Clip the caret strictly to its owning window's client rect so
+            // an active app cannot black out the taskbar, dialogs, or other
+            // windows via oversized/off-window caret geometry.
+            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
+            u32 rx = 0, ry = 0, rw = 0, rh = 0;
+            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
+                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
+            {
+                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
+            }
         }
     }
     else
@@ -3373,9 +3416,30 @@ bool WindowSetOwner(WindowHandle h, u64 pid, u64 tid)
     {
         return false;
     }
-    // Mark the intended generation reusable even if queue allocation fails;
-    // DoWinCreate will close it on failure and must not burn a compositor slot.
+    // Mark the intended generation reusable BEFORE quota/queue checks so
+    // DoWinCreate's cleanup WindowClose never retires/burns a compositor slot.
     g_windows[h].ring3_generation = true;
+
+    // Enforce per-process window quota and reserve slots for kernel apps /
+    // debugger / dialogs so userland cannot exhaust kMaxWindows.
+    u32 owned_by_pid = 0;
+    u32 occupied_slots = 0;
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        if (g_windows[i].alive || g_windows[i].retired)
+        {
+            ++occupied_slots;
+        }
+        if (i != h && g_windows[i].alive && g_windows[i].owner_pid == pid)
+        {
+            ++owned_by_pid;
+        }
+    }
+    if (owned_by_pid >= kMaxWindowsPerProcess || occupied_slots > (kMaxWindows - kReservedKernelWindowSlots))
+    {
+        return false;
+    }
+
     if (!GuiMessageEnsureQueue(pid, tid))
     {
         return false;
@@ -3632,14 +3696,25 @@ void WindowClientLine(WindowHandle h, i32 x, i32 y, i32 x2, i32 y2, u32 rgb)
     {
         return;
     }
+    // Clip in i64 against a bounded client-local box before computing (w, h)
+    // deltas so INT32_MIN/INT32_MAX endpoints can never overflow i32.
+    constexpr i64 kLocalLineLimit = 8192;
+    i64 cx0 = 0;
+    i64 cy0 = 0;
+    i64 cx1 = 0;
+    i64 cy1 = 0;
+    if (!ClipSegmentToRectI64(static_cast<i64>(x), static_cast<i64>(y), static_cast<i64>(x2), static_cast<i64>(y2),
+                              -kLocalLineLimit, -kLocalLineLimit, kLocalLineLimit, kLocalLineLimit, &cx0, &cy0, &cx1,
+                              &cy1))
+    {
+        return;
+    }
     WinGdiPrim p{};
     p.kind = WinGdiPrimKind::Line;
-    p.x = x;
-    p.y = y;
-    // Encode endpoint as (w, h) deltas so the struct stays the
-    // same shape as FillRect/Rectangle.
-    p.w = x2 - x;
-    p.h = y2 - y;
+    p.x = static_cast<i32>(cx0);
+    p.y = static_cast<i32>(cy0);
+    p.w = static_cast<i32>(cx1 - cx0);
+    p.h = static_cast<i32>(cy1 - cy0);
     p.colour_rgb = rgb;
     PrimListAppend(g_windows[h], p);
 }
@@ -4158,15 +4233,11 @@ void WindowSetCursor(u32 x, u32 y)
 {
     u32 cx = 0, cy = 0;
     CursorPosition(&cx, &cy);
-    const i32 dx = static_cast<i32>(x) - static_cast<i32>(cx);
-    const i32 dy = static_cast<i32>(y) - static_cast<i32>(cy);
+    const auto fb = FramebufferGet();
+    const i8 dx = ClampCursorDeltaI64(x, cx, fb.width);
+    const i8 dy = ClampCursorDeltaI64(y, cy, fb.height);
     CursorHide();
-    CursorMove(static_cast<i8>((dx > 127)    ? 127
-                               : (dx < -128) ? -128
-                                             : dx),
-               static_cast<i8>((dy > 127)    ? 127
-                               : (dy < -128) ? -128
-                                             : dy));
+    CursorMove(dx, dy);
     CursorShow();
 }
 
@@ -4174,15 +4245,52 @@ void WindowSetCursor(u32 x, u32 y)
 
 WindowHandle WindowSetCapture(WindowHandle h)
 {
-    const WindowHandle prev = g_mouse_capture;
-    if (h == kWindowInvalid || !WindowValid(h))
+    WindowHandle prev = g_mouse_capture;
+    if (prev != kWindowInvalid && !WindowValid(prev))
     {
         g_mouse_capture = kWindowInvalid;
+        prev = kWindowInvalid;
     }
-    else
+
+    if (h == kWindowInvalid || !WindowValid(h))
     {
-        g_mouse_capture = h;
+        // Refuse to let an invalid/foreign handle clear a live ring-3
+        // capture or disclose the current capture owner.
+        if (prev != kWindowInvalid && g_windows[prev].owner_pid != 0)
+        {
+            return kWindowInvalid;
+        }
+        g_mouse_capture = kWindowInvalid;
+        return kWindowInvalid;
     }
+
+    const u64 caller_pid = g_windows[h].owner_pid;
+    if (caller_pid != 0)
+    {
+        if (!g_windows[h].visible)
+        {
+            // Hidden background windows cannot seize global mouse capture.
+            return kWindowInvalid;
+        }
+        // Only the foreground process may acquire or steal global mouse
+        // capture (permits its active window and its own visible child/popup
+        // windows while preventing background ring-3 capture hijacking).
+        const bool is_foreground_proc = (g_active_window != kWindowInvalid && WindowValid(g_active_window) &&
+                                         g_windows[g_active_window].owner_pid == caller_pid);
+        if (!is_foreground_proc)
+        {
+            return kWindowInvalid;
+        }
+    }
+
+    if (prev != kWindowInvalid && g_windows[prev].owner_pid != caller_pid)
+    {
+        // Never leak a foreign/kernel previous capture HWND across processes.
+        g_mouse_capture = h;
+        return kWindowInvalid;
+    }
+
+    g_mouse_capture = h;
     return prev;
 }
 
@@ -4403,14 +4511,26 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
     {
         return false;
     }
-    // Tick period is 100 Hz — 10 ms per tick. Round UP so a
-    // `SetTimer(.., 15)` ticks every 2 ticks = 20 ms (Win32's
-    // minimum is USER_TIMER_MINIMUM = 10 ms; we bottom out at
-    // one tick).
-    const u32 ticks = (interval_ms == 0) ? 1 : ((interval_ms + 9) / 10);
+    // Tick period is 100 Hz — 10 ms per tick, computed in u64 with clamping
+    // so interval_ms >= 0xFFFFFFF7 cannot wrap to 0 and wedge the timer.
+    const u32 ticks = ComputeTimerIntervalTicks(interval_ms);
     u32 slot = FindTimerSlot(pid, hwnd, timer_id);
     if (slot == kWindowTimersMax)
     {
+        // Enforce per-process timer quota so one process cannot exhaust
+        // kWindowTimersMax across all other desktop apps.
+        u32 owned_timers = 0;
+        for (u32 i = 0; i < kWindowTimersMax; ++i)
+        {
+            if (g_timers[i].in_use && g_timers[i].owner_pid == pid)
+            {
+                ++owned_timers;
+            }
+        }
+        if (owned_timers >= kMaxTimersPerProcess)
+        {
+            return false;
+        }
         slot = AllocTimerSlot();
         if (slot == kWindowTimersMax)
         {
@@ -4602,14 +4722,18 @@ void WindowSetFocus(WindowHandle h)
     {
         return;
     }
-    if (prev != kWindowInvalid && WindowValid(prev))
+    const bool prev_valid = (prev != kWindowInvalid && WindowValid(prev));
+    const bool h_valid = (h != kWindowInvalid);
+    const bool same_owner = (prev_valid && h_valid && g_windows[prev].owner_pid != 0 &&
+                             g_windows[prev].owner_pid == g_windows[h].owner_pid);
+    if (prev_valid)
     {
-        WindowPostMessage(prev, kWmKillFocus, (h == kWindowInvalid) ? 0 : WindowPublicHandle(h), 0);
+        WindowPostMessage(prev, kWmKillFocus, same_owner ? WindowPublicHandle(h) : 0, 0);
     }
     g_focus_hwnd = h;
-    if (h != kWindowInvalid)
+    if (h_valid)
     {
-        WindowPostMessage(h, kWmSetFocus, (prev == kWindowInvalid) ? 0 : WindowPublicHandle(prev), 0);
+        WindowPostMessage(h, kWmSetFocus, same_owner ? WindowPublicHandle(prev) : 0, 0);
     }
 }
 

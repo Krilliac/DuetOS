@@ -120,6 +120,11 @@ void TerminalFeedBytes(const duetos::u8* bytes, duetos::u32 len);
 /// re-launch). Currently exposed for the self-test only.
 void TerminalReset();
 
+/// Clear the visible terminal grid, home the cursor to (0, 0), and
+/// snap any scrollback offset back to the live prompt without
+/// discarding scrollback history or pending shell input (Ctrl+L).
+void TerminalClearScreen();
+
 /// Snapshot the currently visible viewport (live grid mixed with
 /// any active scrollback) into the system clipboard via
 /// `WindowClipboardSetText`. Trailing whitespace per row is
