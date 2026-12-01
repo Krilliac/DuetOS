@@ -139,7 +139,7 @@ struct InputState
     bool ctrl;
     bool alt;
     bool meta;
-    bool caps;
+    bool caps_lock;
     bool num_lock;
     bool scroll_lock;
     // Pointer accumulator. dx/dy/dz collect EV_REL deltas within a
@@ -276,7 +276,7 @@ bool HandleModifier(InputState& dev, u16 code, u32 key_value)
                                             __ATOMIC_ACQUIRE))
             {
                 dev.led_mask = next;
-                dev.caps = (next & virtio_irq_contract::kLedBitCapsLock) != 0;
+                dev.caps_lock = (next & virtio_irq_contract::kLedBitCapsLock) != 0;
                 dev.num_lock = (next & virtio_irq_contract::kLedBitNumLock) != 0;
                 dev.scroll_lock = (next & virtio_irq_contract::kLedBitScrollLock) != 0;
                 (void)VirtioInputSetLeds(next);
@@ -654,7 +654,7 @@ bool VirtioInputSetLeds(u8 led_mask)
     const u8 clean = static_cast<u8>(led_mask & virtio_irq_contract::kLedBitAllMask);
     __atomic_store_n(&g_shared_led_mask, clean, __ATOMIC_RELEASE);
     g_input.led_mask = clean;
-    g_input.caps = (clean & virtio_irq_contract::kLedBitCapsLock) != 0;
+    g_input.caps_lock = (clean & virtio_irq_contract::kLedBitCapsLock) != 0;
     g_input.num_lock = (clean & virtio_irq_contract::kLedBitNumLock) != 0;
     g_input.scroll_lock = (clean & virtio_irq_contract::kLedBitScrollLock) != 0;
 
@@ -675,7 +675,7 @@ bool VirtioInputSetLeds(u8 led_mask)
         InputState& dev = g_inputs[s];
         auto flags = sync::SpinLockAcquire(dev.vq_lock);
         dev.led_mask = clean;
-        dev.caps = (clean & virtio_irq_contract::kLedBitCapsLock) != 0;
+        dev.caps_lock = (clean & virtio_irq_contract::kLedBitCapsLock) != 0;
         dev.num_lock = (clean & virtio_irq_contract::kLedBitNumLock) != 0;
         dev.scroll_lock = (clean & virtio_irq_contract::kLedBitScrollLock) != 0;
         if (!dev.up || !dev.stsq_up || !dev.stsq.up || dev.evt_buf_virt == nullptr)
@@ -827,7 +827,7 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     const u8 cur_leds = __atomic_load_n(&g_shared_led_mask, __ATOMIC_ACQUIRE);
     dev.led_mask = cur_leds;
     dev.shift = dev.ctrl = dev.alt = dev.meta = false;
-    dev.caps = (cur_leds & virtio_irq_contract::kLedBitCapsLock) != 0;
+    dev.caps_lock = (cur_leds & virtio_irq_contract::kLedBitCapsLock) != 0;
     dev.num_lock = (cur_leds & virtio_irq_contract::kLedBitNumLock) != 0;
     dev.scroll_lock = (cur_leds & virtio_irq_contract::kLedBitScrollLock) != 0;
     dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
@@ -948,7 +948,7 @@ void VirtioInputQuiesce()
         }
         dev.led_mask = 0;
         dev.shift = dev.ctrl = dev.alt = dev.meta = false;
-        dev.caps = dev.num_lock = dev.scroll_lock = false;
+        dev.caps_lock = dev.num_lock = dev.scroll_lock = false;
         dev.ptr_dx = dev.ptr_dy = dev.ptr_dz = 0;
         dev.ptr_buttons = 0;
         dev.ptr_dirty = false;
@@ -1016,7 +1016,7 @@ virtio_input_event MkSyn()
 void VirtioInputSelfTest()
 {
     g_cap_active = true;
-    g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps = false;
+    g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
 
     // Press 'a' (evdev KEY_A = 30) → lower 'a', no mods.
     g_cap_count = 0;
@@ -1138,7 +1138,7 @@ void VirtioInputSelfTest()
     // and release (value 0) must not flip the latched LED state.
     __atomic_store_n(&g_shared_led_mask, 0, __ATOMIC_RELEASE);
     g_input.led_mask = 0;
-    g_input.caps = g_input.num_lock = g_input.scroll_lock = false;
+    g_input.caps_lock = g_input.num_lock = g_input.scroll_lock = false;
     g_cap_sts_count = 0;
     TranslateRecord(MkKey(kKeyCapsLock, 1));
     Expect(VirtioInputGetLeds() == virtio_irq_contract::kLedBitCapsLock, "CapsLock press sets LED bit");
@@ -1169,10 +1169,10 @@ void VirtioInputSelfTest()
 
     // Teardown: leave decoder state pristine for production.
     __atomic_store_n(&g_shared_led_mask, 0, __ATOMIC_RELEASE);
-    g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps = false;
+    g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps_lock = false;
     g_input.num_lock = g_input.scroll_lock = false;
     g_input.led_mask = 0;
-    slot1.shift = slot1.ctrl = slot1.alt = slot1.meta = slot1.caps = false;
+    slot1.shift = slot1.ctrl = slot1.alt = slot1.meta = slot1.caps_lock = false;
     slot1.num_lock = slot1.scroll_lock = false;
     slot1.led_mask = 0;
     g_input.ptr_dx = g_input.ptr_dy = g_input.ptr_dz = 0;
