@@ -170,6 +170,20 @@ add_test(
 )
 
 add_test(
+    NAME win32_syscall_arg_contracts
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/check-syscall-arg-contracts.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+            --ratchet
+)
+
+add_test(
+    NAME win32_syscall_arg_contracts_self_test
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-check-syscall-arg-contracts.py"
+)
+
+add_test(
     NAME dll_def_exports
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-dll-def-exports.py"
@@ -1077,6 +1091,12 @@ endif()
 # the directory-head bound, per-descriptor truncation, the all-zero
 # terminator, and every form the binder must refuse rather than trust.
 add_host_test(pe_delay_import)
+
+# Hosted PE32 / PE32+ parser contract (Roadmap T10-04): DOS/NT/OptionalHeader
+# validation, section-bounds and wrap rejection, data-directory bounds, EAT
+# binary/name/ordinal/forwarder lookup, base-relocation decoding, and .rsrc
+# three-level tree bounds.
+add_host_test(pe_parser_contract)
 
 # Win32 SxS assembly-manifest parser (kernel/loader/manifest.h +
 # manifest.cpp): execution level, DPI awareness, long-path awareness,
