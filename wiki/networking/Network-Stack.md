@@ -228,9 +228,10 @@ See [Shell Commands](../reference/Shell-Commands.md) for the full list.
   first route decision. Explicitly bound source addresses are matched to the
   owning interface before publication; static UDP sends resolve the real next
   hop and never broadcast an off-subnet IP datagram.
-- The legacy two-argument `ArpLookup` returns an internal pointer and is
-  therefore restricted to externally serialized compatibility callers.
-  Concurrent code uses the three-argument copy-out overload.
+- `ArpLookup` is copy-out only (`bool ArpLookup(u32, Ipv4Address, ArpEntry*)`
+  under `g_arp_lock`, lockdep class `kLockClassNetArp`); the legacy
+  two-argument internal-pointer overload has been retired so cache
+  eviction cannot race a caller's dereference.
 - TCP has its own locking and lifetime model; see
   [TCP State Machine → Known limits](TCP-State-Machine.md) for its current
   state rather than inferring it from the protocol-global locks above.

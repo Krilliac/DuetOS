@@ -651,6 +651,10 @@ void LockdepRegisterCanonicalClasses()
     LockdepRegisterClass(kLockClassGuiSendService, "gui-send-service", LockKind::Spin);
     LockdepRegisterClass(kLockClassGuiSendTransaction, "gui-send-transaction", LockKind::Spin);
     LockdepRegisterClass(kLockClassPipePool, "pipe-pool", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetSocket, "net-socket", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetTcb, "net-tcb", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetInterface, "net-interface", LockKind::Spin);
+    LockdepRegisterClass(kLockClassNetArp, "net-arp", LockKind::Spin);
     // sched::Mutex-backed classes — may yield, may be held across
     // context switches; tagged as Sleep so the cross-kind rule
     // permits acquiring a Spin lock while one is held but not the

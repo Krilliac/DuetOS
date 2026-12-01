@@ -143,6 +143,10 @@ inline constexpr LockClass kLockClassMax = 256;
 ///   5.  kLockClassFat32         (FAT32 driver mutex)
 ///   5a. kLockClassExfat         (exFAT driver mutex)
 ///   6.  kLockClassWifi          (WiFi driver mutex)
+///   6a. kLockClassNetSocket     (socket pool spinlock; never nests above TCP)
+///   6b. kLockClassNetTcb        (TCP TCB table spinlock)
+///   6c. kLockClassNetInterface  (netif publication metadata spinlock)
+///   6d. kLockClassNetArp        (ARP cache spinlock; leaf)
 ///   7.  kLockClassBreakpoints   (kernel-debug breakpoint table)
 ///   8.  kLockClassCleanroomTrace (cleanroom-mode trace ring)
 ///   9.  kLockClassPciConfig     (PCI configuration access)
@@ -247,11 +251,34 @@ inline constexpr LockClass kLockClassExfat = 0x0F;
 /// (`WaitQueueWake*` runs while `g_pipe_lock` is held). Never held across
 /// heap allocation/free, user copies, or blocking waits.
 inline constexpr LockClass kLockClassPipePool = 0x10;
+/// Network stack spinlocks (all LockKind::Spin, IRQ-save). Lock ordering:
+///   - `kLockClassNetSocket` (`net/socket.cpp::g_sock_lock`) is never held
+///     across TCP, pipe, or interface-layer calls; only `kLockClassSched`
+///     (wait-queue wakes) nests inside it.
+///   - `kLockClassNetTcb` (`net/tcp.cpp::internal::g_tcb_lock`) may call
+///     `NetStackTransmit` (`kLockClassNetInterface`) and wait-queue wakes
+///     (`kLockClassSched`), establishing `net-tcb -> net-interface`.
+///   - `kLockClassNetInterface` (`net/stack.cpp::g_interface_lock`) is a
+///     leaf metadata lock; unbind drops it before calling `tcp::RetireInterface`
+///     or `ArpRetireBinding`.
+///   - `kLockClassNetArp` (`net/stack.cpp::g_arp_lock`) is a leaf table lock,
+///     never nested with `g_interface_lock` or `g_tcb_lock`.
+inline constexpr LockClass kLockClassNetSocket = 0x11;
+inline constexpr LockClass kLockClassNetTcb = 0x12;
+inline constexpr LockClass kLockClassNetInterface = 0x13;
+inline constexpr LockClass kLockClassNetArp = 0x14;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
 static_assert(kLockClassGuiSendTransaction != kLockClassUnclassified);
 static_assert(kLockClassPipePool != kLockClassUnclassified);
+static_assert(kLockClassNetSocket != kLockClassUnclassified);
+static_assert(kLockClassNetTcb != kLockClassUnclassified);
+static_assert(kLockClassNetInterface != kLockClassUnclassified);
+static_assert(kLockClassNetArp != kLockClassUnclassified);
+static_assert(kLockClassNetSocket != kLockClassNetTcb);
+static_assert(kLockClassNetTcb != kLockClassNetInterface);
+static_assert(kLockClassNetInterface != kLockClassNetArp);
 
 /// Maximum simultaneous holders per CPU. A code path that acquires
 /// more than this many locks at once trips a warning and lockdep
