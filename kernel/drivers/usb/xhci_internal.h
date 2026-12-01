@@ -15,11 +15,45 @@
 #include "util/types.h"
 #include "mm/page.h"
 #include "sched/sched.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "sync/spinlock.h"
+#endif
 #include "drivers/usb/hid_descriptor.h"
 #include "drivers/usb/xhci.h"
 
 namespace duetos::drivers::usb::xhci::internal
 {
+
+#if defined(DUETOS_HOST_TEST)
+struct XhciSpinLock
+{
+    volatile u32 locked;
+};
+
+class XhciSpinLockGuard
+{
+  public:
+    explicit XhciSpinLockGuard(XhciSpinLock& lock) : m_lock(lock)
+    {
+        while (__atomic_exchange_n(&m_lock.locked, 1u, __ATOMIC_ACQUIRE) != 0u)
+        {
+        }
+    }
+    ~XhciSpinLockGuard() { __atomic_store_n(&m_lock.locked, 0u, __ATOMIC_RELEASE); }
+
+    XhciSpinLockGuard(const XhciSpinLockGuard&) = delete;
+    XhciSpinLockGuard& operator=(const XhciSpinLockGuard&) = delete;
+
+  private:
+    XhciSpinLock& m_lock;
+};
+#else
+using XhciSpinLock = ::duetos::sync::SpinLock;
+using XhciSpinLockGuard = ::duetos::sync::SpinLockGuard;
+#endif
+
+// Normal TRB TD Transfer Size occupies bits 16:0 of TRB DWORD2 (xHCI §6.4.1.1).
+inline constexpr u32 kMaxNormalTrbLen = 0x1FFFFu;
 
 // =====================================================================
 // Hardware register constants (xHCI 1.2 spec §5)
@@ -245,6 +279,8 @@ struct Runtime
     u8 max_slots;  // for bounds
     bool gone;     // latched true on surprise-removal / fatal USBSTS error
     ControllerInfo* info;
+    XhciSpinLock cmd_lock; // serialises command ring enqueues + DB[0]
+    XhciSpinLock evt_lock; // serialises event ring consumer index + ERDP
 };
 
 // Per-device state allocated at Address Device time. Tuned to cover
@@ -371,6 +407,10 @@ struct DeviceState
     u8 dev_class;
     u8 dev_subclass;
     bool gone; // latched true on device/controller unplug
+    volatile u32 ep0_in_use;
+    XhciSpinLock bulk_in_lock;
+    XhciSpinLock bulk_out_lock;
+    XhciSpinLock evt_in_lock;
 };
 
 // =====================================================================

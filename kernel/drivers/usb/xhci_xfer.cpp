@@ -25,6 +25,9 @@
 #include "diag/fma/ereport.h"
 #include "drivers/input/hid_gamepad.h"
 #include "log/klog.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "mm/frame_allocator.h"
+#endif
 #include "mm/page.h"
 #include "sched/sched.h"
 #include "drivers/usb/xhci_internal.h"
@@ -33,6 +36,42 @@ namespace duetos::drivers::usb::xhci
 {
 
 using namespace internal;
+
+namespace
+{
+
+class Ep0Scope
+{
+  public:
+    explicit Ep0Scope(DeviceState& dev) : m_dev(dev)
+    {
+        while (__atomic_exchange_n(&m_dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            asm volatile("pause" : : : "memory");
+#endif
+        }
+    }
+    ~Ep0Scope() { __atomic_store_n(&m_dev.ep0_in_use, 0u, __ATOMIC_RELEASE); }
+
+    Ep0Scope(const Ep0Scope&) = delete;
+    Ep0Scope& operator=(const Ep0Scope&) = delete;
+
+  private:
+    DeviceState& m_dev;
+};
+
+void ReleaseFailedRing(mm::PhysAddr ring_phys)
+{
+#if !defined(DUETOS_HOST_TEST)
+    if (ring_phys != 0)
+        mm::FreeFrame(ring_phys);
+#else
+    (void)ring_phys;
+#endif
+}
+
+} // namespace
 
 namespace internal
 {
@@ -147,7 +186,7 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
         return false;
     }
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: unknown slot",
                      static_cast<u64>(slot_id));
@@ -156,6 +195,12 @@ bool XhciControlIn(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 wI
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-in"))
         return false;
+    Ep0Scope ep0_guard(*dev);
+    if (XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt) || dev->ep0_ring == nullptr ||
+        (len > 0 && dev->scratch_virt == nullptr))
+    {
+        return false;
+    }
     if (!DoControlIn(rt, dev, bmRequestType, bRequest, wValue, wIndex, len, "user-control-IN"))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlIn: DoControlIn failed; slot",
@@ -188,7 +233,7 @@ bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 w
         return false;
     }
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ControlOut: unknown slot",
                      static_cast<u64>(slot_id));
@@ -197,6 +242,12 @@ bool XhciControlOut(u8 slot_id, u8 bmRequestType, u8 bRequest, u16 wValue, u16 w
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "control-out"))
         return false;
+    Ep0Scope ep0_guard(*dev);
+    if (XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt) || dev->ep0_ring == nullptr ||
+        (len > 0 && dev->scratch_virt == nullptr))
+    {
+        return false;
+    }
     return ControlOutWithData(rt, dev, bmRequestType, bRequest, wValue, wIndex, buf, len, "user-control-OUT");
 }
 
@@ -204,17 +255,17 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
 {
     KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureBulkEndpoint");
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x0Fu) == 0 || max_packet == 0)
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureBulkEndpoint: unknown slot",
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureBulkEndpoint: bad slot/ep",
                      static_cast<u64>(slot_id));
         return false;
     }
     const bool is_in = (ep_addr & 0x80) != 0;
     if (is_in && dev->bulk_in_ready)
-        return true;
+        return ep_addr == dev->bulk_in_ep_addr;
     if (!is_in && dev->bulk_out_ready)
-        return true;
+        return ep_addr == dev->bulk_out_ep_addr;
 
     KLOG_INFO_A2V(::duetos::core::LogArea::USB, "drivers/usb/xhci", "configuring bulk endpoint", "slot",
                   static_cast<u64>(slot_id), "ep", static_cast<u64>(ep_addr));
@@ -242,7 +293,10 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
 
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-bulk"))
+    {
+        ReleaseFailedRing(ring_phys);
         return false;
+    }
     if (dci > dev->ctx_entries_high_water)
         dev->ctx_entries_high_water = dci;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci, ep_type,
@@ -251,6 +305,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
                                    u32(dev->input_ctx_phys >> 32), 0, u32(slot_id) << 24);
     if (cmd_phys == 0)
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureBulkEndpoint: SubmitCmd returned 0");
         return false;
     }
@@ -258,6 +313,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     u8 sl = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureBulkEndpoint: WaitCmdCompletion timed out");
         return false;
@@ -265,6 +321,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     const u32 code = (cc >> 24) & 0xFF;
     if (code != kCompletionCodeSuccess)
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_2V("drivers/usb/xhci", "ConfigureBulkEndpoint: HW rejected", "code", static_cast<u64>(code), "slot",
                       static_cast<u64>(slot_id));
         arch::SerialWrite("[xhci] bulk-EP configure failed code=");
@@ -308,8 +365,14 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
 
 u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
 {
+    if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmit: invalid buf/len, len",
+                     static_cast<u64>(len));
+        return 0;
+    }
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkSubmit: unknown slot",
                      static_cast<u64>(slot_id));
@@ -317,34 +380,41 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
     }
     const bool is_in = (ep_addr & 0x80) != 0;
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
-    if (XhciCheckControllerGone(rt, "bulk-submit"))
+    if (XhciCheckControllerGone(rt, "bulk-submit") || rt.db_base == nullptr ||
+        (rt.max_slots != 0 && slot_id > rt.max_slots))
         return 0;
     u64 trb_phys = 0;
     if (is_in)
     {
+        XhciSpinLockGuard guard(dev->bulk_in_lock);
         if (!dev->bulk_in_ready || ep_addr != dev->bulk_in_ep_addr)
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
-                         "BulkSubmit IN: endpoint not configured, ep_addr", static_cast<u64>(ep_addr));
             return 0;
-        }
         trb_phys = EnqueueRingTrb(dev->bulk_in_ring, dev->bulk_in_ring_phys, dev->bulk_in_ring_slots,
                                   dev->bulk_in_ring_idx, dev->bulk_in_ring_cycle, kTrbTypeNormal, u32(buf_phys),
-                                  u32(buf_phys >> 32), len, kTrbCtlIoc);
-        RingDoorbell(rt, slot_id, dev->bulk_in_dci);
+                                  u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
+        if (trb_phys != 0)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            asm volatile("sfence" ::: "memory");
+#endif
+            RingDoorbell(rt, slot_id, dev->bulk_in_dci);
+        }
     }
     else
     {
+        XhciSpinLockGuard guard(dev->bulk_out_lock);
         if (!dev->bulk_out_ready || ep_addr != dev->bulk_out_ep_addr)
-        {
-            KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci",
-                         "BulkSubmit OUT: endpoint not configured, ep_addr", static_cast<u64>(ep_addr));
             return 0;
-        }
         trb_phys = EnqueueRingTrb(dev->bulk_out_ring, dev->bulk_out_ring_phys, dev->bulk_out_ring_slots,
                                   dev->bulk_out_ring_idx, dev->bulk_out_ring_cycle, kTrbTypeNormal, u32(buf_phys),
-                                  u32(buf_phys >> 32), len, kTrbCtlIoc);
-        RingDoorbell(rt, slot_id, dev->bulk_out_dci);
+                                  u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
+        if (trb_phys != 0)
+        {
+#if !defined(DUETOS_HOST_TEST)
+            asm volatile("sfence" ::: "memory");
+#endif
+            RingDoorbell(rt, slot_id, dev->bulk_out_dci);
+        }
     }
     return trb_phys;
 }
@@ -352,7 +422,7 @@ u64 XhciBulkSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
 bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || trb_phys == 0)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "BulkPoll: unknown slot or null trb");
         return false;
@@ -365,6 +435,8 @@ bool XhciBulkPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 time
         const Trb* ring = (ep_addr & 0x80) ? dev->bulk_in_ring : dev->bulk_out_ring;
         const u32 slots = (ep_addr & 0x80) ? dev->bulk_in_ring_slots : dev->bulk_out_ring_slots;
         const u64 ring_phys_base = (ep_addr & 0x80) ? dev->bulk_in_ring_phys : dev->bulk_out_ring_phys;
+        if (ring == nullptr || slots == 0)
+            return 0;
         u32 trb_idx = 0;
         if (trb_phys >= ring_phys_base && trb_phys < ring_phys_base + slots * sizeof(Trb))
             trb_idx = u32((trb_phys - ring_phys_base) / sizeof(Trb));
@@ -413,14 +485,15 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
 {
     KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptInEndpoint");
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || (ep_addr & 0x80) == 0)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x80) == 0 || (ep_addr & 0x0Fu) == 0 ||
+        max_packet == 0)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptIn: bad slot/ep",
                      static_cast<u64>(ep_addr));
         return false;
     }
-    if (dev->evt_in_ready && dev->evt_in_ep_addr == ep_addr)
-        return true;
+    if (dev->evt_in_ready)
+        return dev->evt_in_ep_addr == ep_addr;
 
     mm::PhysAddr ring_phys = 0;
     void* ring_virt = nullptr;
@@ -441,7 +514,10 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     const u8 dci = EndpointDci(ep_addr);
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
     if (XhciCheckControllerGone(rt, "configure-intr-in"))
+    {
+        ReleaseFailedRing(ring_phys);
         return false;
+    }
     if (dci > dev->ctx_entries_high_water)
         dev->ctx_entries_high_water = dci;
     BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci,
@@ -451,6 +527,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
                                    u32(dev->input_ctx_phys >> 32), 0, u32(slot_id) << 24);
     if (cmd_phys == 0)
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptIn: SubmitCmd returned 0");
         return false;
     }
@@ -458,6 +535,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     u8 sl = 0;
     if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
                      "ConfigureInterruptIn: WaitCmdCompletion timeout");
         return false;
@@ -465,6 +543,7 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
     const u32 code = (cc >> 24) & 0xFF;
     if (code != kCompletionCodeSuccess)
     {
+        ReleaseFailedRing(ring_phys);
         KLOG_ERROR_2V("drivers/usb/xhci", "ConfigureInterruptIn: HW rejected", "code", static_cast<u64>(code), "slot",
                       static_cast<u64>(slot_id));
         return false;
@@ -484,27 +563,44 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
 
 u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
 {
+    if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInSubmit: invalid buf/len, len",
+                     static_cast<u64>(len));
+        return 0;
+    }
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || !dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || !dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInSubmit: endpoint not configured",
                      static_cast<u64>(ep_addr));
         return 0;
     }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];
-    if (XhciCheckControllerGone(rt, "intr-in-submit"))
+    if (XhciCheckControllerGone(rt, "intr-in-submit") || rt.db_base == nullptr ||
+        (rt.max_slots != 0 && slot_id > rt.max_slots))
         return 0;
-    const u64 trb_phys =
-        EnqueueRingTrb(dev->evt_in_ring, dev->evt_in_ring_phys, dev->evt_in_ring_slots, dev->evt_in_ring_idx,
-                       dev->evt_in_ring_cycle, kTrbTypeNormal, u32(buf_phys), u32(buf_phys >> 32), len, kTrbCtlIoc);
-    RingDoorbell(rt, slot_id, dev->evt_in_dci);
+    XhciSpinLockGuard guard(dev->evt_in_lock);
+    if (!dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr)
+        return 0;
+    const u64 trb_phys = EnqueueRingTrb(dev->evt_in_ring, dev->evt_in_ring_phys, dev->evt_in_ring_slots,
+                                        dev->evt_in_ring_idx, dev->evt_in_ring_cycle, kTrbTypeNormal, u32(buf_phys),
+                                        u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
+    if (trb_phys != 0)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("sfence" ::: "memory");
+#endif
+        RingDoorbell(rt, slot_id, dev->evt_in_dci);
+    }
     return trb_phys;
 }
 
 bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
 {
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || trb_phys == 0 || !dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0 || !dev->evt_in_ready ||
+        ep_addr != dev->evt_in_ep_addr)
     {
         KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInPoll: bad slot/ep/trb");
         return false;
@@ -512,6 +608,8 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
 
     auto compute_bytes = [&](u32 residual) -> u32
     {
+        if (dev->evt_in_ring == nullptr || dev->evt_in_ring_slots == 0)
+            return 0;
         u32 trb_idx = 0;
         const u64 base = dev->evt_in_ring_phys;
         if (trb_phys >= base && trb_phys < base + dev->evt_in_ring_slots * sizeof(Trb))

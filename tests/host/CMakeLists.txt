@@ -1798,3 +1798,23 @@ if(Python3_Interpreter_FOUND)
                 "${CMAKE_SOURCE_DIR}/../../tools/test/test-live-os-ux-security-contract.py"
     )
 endif()
+
+# Phase 3 storage (block/NVMe/AHCI), ACPI/AML/EC, and USB/xHCI security
+# hardening regressions (ASan + UBSan + threaded race checks).
+add_host_test(storage_acpi_usb_hardening)
+target_compile_definitions(
+    test_storage_acpi_usb_hardening
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_sources(
+    test_storage_acpi_usb_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+)
+target_link_libraries(test_storage_acpi_usb_hardening PRIVATE Threads::Threads)

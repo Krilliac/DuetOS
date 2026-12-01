@@ -80,6 +80,10 @@ bool AddressDevice(Runtime& rt, PortRecord& port)
     dev->slot_id = port.slot_id;
     dev->port_num = port.port_num;
     dev->speed = port.speed;
+    if (rt.info != nullptr && rt.info >= g_controllers && rt.info < g_controllers + kMaxControllers)
+        dev->ctrlr_idx = u8(rt.info - g_controllers);
+    else
+        dev->ctrlr_idx = 0;
 
     // Device Context — sized ctx_bytes per entry, 32 entries, must
     // be 64-byte aligned. One 4 KiB page covers both 32B and 64B

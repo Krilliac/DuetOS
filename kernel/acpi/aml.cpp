@@ -84,15 +84,21 @@ bool ReadPkgLength(const u8* p, u64 remaining, u32* out_len, u32* out_consumed)
         return false;
     if (follow == 0)
     {
-        *out_len = lead & 0x3F;
+        const u32 len = lead & 0x3F;
+        if (len < 1)
+            return false;
+        *out_len = len;
         *out_consumed = 1;
         return true;
     }
+    const u32 consumed = 1 + follow;
     u32 len = lead & 0x0F;
     for (u32 i = 0; i < follow; ++i)
         len |= u32(p[1 + i]) << (4 + i * 8);
+    if (len < consumed)
+        return false;
     *out_len = len;
-    *out_consumed = 1 + follow;
+    *out_consumed = consumed;
     return true;
 }
 

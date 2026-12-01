@@ -41,6 +41,21 @@ namespace duetos::acpi
 constexpr u64 kMaxIoapics = 4;
 constexpr u64 kMaxInterruptOverrides = 16;
 constexpr u64 kMaxCpus = 32; // upper bound on MADT LAPIC entries cached
+inline constexpr u32 kMaxAcpiTableBytes = 16u * 1024u * 1024u;
+
+/// Overflow-safe check for whether `[phys, phys + len)` lies entirely within
+/// `direct_map_bytes`. Rejects zero-length spans and 64-bit `phys + len` wraps.
+constexpr bool AcpiDirectMapFits(u64 phys, u64 len, u64 direct_map_bytes)
+{
+    return len > 0 && phys <= direct_map_bytes && len <= (direct_map_bytes - phys);
+}
+
+/// Validate an ACPI SDT `length` header field: must cover at least the 36-byte
+/// fixed SDT header and not exceed `kMaxAcpiTableBytes`.
+constexpr bool AcpiTableLengthValid(u32 length)
+{
+    return length >= 36u && length <= kMaxAcpiTableBytes;
+}
 
 struct IoApicRecord
 {

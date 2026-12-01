@@ -238,6 +238,40 @@ void BlockWriteGuardAddRule(u32 handle, u64 first_lba, u32 count, const char* ta
 /// How many writes have been refused since boot.
 u64 BlockWriteGuardDenyCount();
 
+/// Overflow-safe interval overlap check for [a_start, a_start + a_len) and
+/// [b_start, b_start + b_len). Returns false if either range is empty; clamps
+/// half-open ends at UINT64_MAX instead of wrapping around 64 bits.
+constexpr bool BlockRangesOverlap(u64 a_start, u64 a_len, u64 b_start, u64 b_len)
+{
+    if (a_len == 0 || b_len == 0)
+    {
+        return false;
+    }
+    const u64 a_span = a_len - 1;
+    const u64 b_span = b_len - 1;
+    const u64 a_last = (a_span > ~0ULL - a_start) ? ~0ULL : (a_start + a_span);
+    const u64 b_last = (b_span > ~0ULL - b_start) ? ~0ULL : (b_start + b_span);
+    return a_start <= b_last && b_start <= a_last;
+}
+
+/// Overflow-safe total byte-count calculation for `sector_count` sectors of
+/// `sector_size` bytes. Rejects zero counts/sizes and 64-bit multiplication
+/// wraparound.
+constexpr bool BlockCheckedTotalBytes(u32 sector_size, u64 sector_count, u64* out_total)
+{
+    if (out_total == nullptr || sector_size == 0 || sector_count == 0)
+    {
+        return false;
+    }
+    const u64 ss = static_cast<u64>(sector_size);
+    if (sector_count > (~0ULL / ss))
+    {
+        return false;
+    }
+    *out_total = ss * sector_count;
+    return true;
+}
+
 // -------------------------------------------------------------------
 // Owned-region write chokepoint (allow-list, the inverse of the
 // deny-list above).

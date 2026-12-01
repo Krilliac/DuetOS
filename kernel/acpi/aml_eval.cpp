@@ -45,15 +45,23 @@ bool ReadPkgLength(const u8* p, u32 remaining, u32* out_len, u32* out_consumed)
         return false;
     if (follow == 0)
     {
-        *out_len = lead & 0x3F;
+        const u32 len = lead & 0x3F;
+        if (len < 1)
+            return false;
+        *out_len = len;
         *out_consumed = 1;
         return true;
     }
+    const u32 consumed = 1 + follow;
     u32 len = lead & 0x0F;
     for (u32 i = 0; i < follow; ++i)
         len |= u32(p[1 + i]) << (4 + i * 8);
+    // ACPI §20.2.4: PkgLength includes its own lead + follow bytes;
+    // accepting len < consumed lets `pos = start + len` rewind backwards.
+    if (len < consumed)
+        return false;
     *out_len = len;
-    *out_consumed = 1 + follow;
+    *out_consumed = consumed;
     return true;
 }
 
@@ -386,20 +394,32 @@ constexpr u8 kMaxCallDepth = 12;
 // and is otherwise limited only by table length, so a crafted DSDT/SSDT
 // can recurse ~300+ bytes/frame and overrun the 64 KiB kernel stack.
 constexpr u16 kMaxExprDepth = 64;
+constexpr u16 kMaxTermDepth = 32;
 
 struct EvalState
 {
     Arena& arena;
     const char* scope; // canonical path of the running method
-    const AmlValue* args;
-    u8 argc;
+    AmlValue args[7] = {};
+    u8 argc = 0;
     AmlValue locals[8] = {};
     AmlValue retval{};
     bool returned = false;
     bool brk = false;
     bool cont = false;
     u16 expr_depth = 0; // TermArg operand recursion depth (ML-04 guard)
+    u16 term_depth = 0; // ExecTermList statement-block nesting depth guard
     u8 depth = 0;       // method-call recursion depth
+
+    EvalState(Arena& a, const char* s, const AmlValue* in_args, u32 in_argc) : arena(a), scope(s)
+    {
+        const u32 count = (in_args != nullptr) ? (in_argc > 7 ? 7 : in_argc) : 0;
+        argc = static_cast<u8>(count);
+        for (u32 i = 0; i < count; ++i)
+        {
+            args[i] = in_args[i];
+        }
+    }
 };
 
 u64 AsInteger(const AmlValue& v)
@@ -501,8 +521,13 @@ void StoreToTarget(const Target& tgt, const AmlValue& v, EvalState& st)
         break;
     case Target::Kind::Arg:
         // Args are by-value copies in our model; writing one is legal
-        // AML and observable within the method only.
-        const_cast<AmlValue&>(st.args[tgt.index]) = v;
+        // AML and observable within the method only. Refuse stores past
+        // the active argument count so malformed bytecode cannot scribble
+        // outside `st.args[0..st.argc-1]`.
+        if (tgt.index < st.argc)
+        {
+            st.args[tgt.index] = v;
+        }
         break;
     case Target::Kind::Field:
         FieldWrite(tgt.field, AsInteger(v));
@@ -577,6 +602,14 @@ struct ExprDepthGuard
     bool ok;
     explicit ExprDepthGuard(EvalState& s) : st(s), ok(++s.expr_depth <= kMaxExprDepth) {}
     ~ExprDepthGuard() { --st.expr_depth; }
+};
+
+struct TermDepthGuard
+{
+    EvalState& st;
+    bool ok;
+    explicit TermDepthGuard(EvalState& s) : st(s), ok(++s.term_depth <= kMaxTermDepth) {}
+    ~TermDepthGuard() { --st.term_depth; }
 };
 
 // EvalTermArg — decode and evaluate one TermArg at p[pos], advance pos.
@@ -676,9 +709,9 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
         u32 plen = 0, pc = 0;
         if (!ReadPkgLength(p + pos, len - pos, &plen, &pc))
             return false;
-        const u32 pkg_end = pos + plen;
         if (plen > len - pos)
             return false;
+        const u32 pkg_end = pos + plen;
         pos += pc;
         u64 bufsz = 0;
         if (!ReadIntArg(p, len, pos, st, bufsz))
@@ -1033,9 +1066,11 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             }
             u64 d = 0;
             ReadIntArg(p, len, pos, st, d);
-            const u64 ns = (ext == 0x21 ? d * 1000ULL : d * 1000000ULL);
-            const u64 deadline = time::MonotonicNs() + ns;
-            while (time::MonotonicNs() < deadline)
+            const u64 max_d = (ext == 0x21) ? (~0ULL / 1000ULL) : (~0ULL / 1000000ULL);
+            const u64 ns = (d > max_d) ? ~0ULL : (ext == 0x21 ? d * 1000ULL : d * 1000000ULL);
+            const u64 capped_ns = ns > 5'000'000'000ULL ? 5'000'000'000ULL : ns;
+            const u64 deadline = time::MonotonicNs() + capped_ns;
+            while (static_cast<i64>(time::MonotonicNs() - deadline) < 0)
                 arch::Inb(0x80); // ~1us I/O delay
             out = AmlValue::Int(0);
             return true;
@@ -1061,6 +1096,9 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
 // ExecTermList — run statements in p[begin, end).
 bool ExecTermList(const u8* p, u32 len, u32 begin, u32 end, EvalState& st)
 {
+    TermDepthGuard term_guard(st);
+    if (!term_guard.ok)
+        return false;
     u32 pos = begin;
     while (pos < end && pos < len)
     {
@@ -1226,7 +1264,7 @@ bool InvokeMethod(const char* abs_path, const AmlNamespaceEntry* m, EvalState& s
     if (aml == nullptr || out == nullptr)
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     Arena arena;
-    EvalState st{arena, "\\", args, u8(argc > 7 ? 7 : argc)};
+    EvalState st{arena, "\\", args, argc};
     if (!ExecTermList(aml, len, 0, len, st))
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     *out = st.returned ? st.retval : AmlValue{};

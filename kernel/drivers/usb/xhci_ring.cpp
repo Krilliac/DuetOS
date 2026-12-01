@@ -72,6 +72,8 @@ bool PollUntil(volatile u8* base, u64 reg_off, u32 mask, u32 match, u64 iters)
 // stream_id is 0 for non-stream endpoints.
 void RingDoorbell(Runtime& rt, u32 db_index, u32 target, u32 stream_id)
 {
+    if (rt.db_base == nullptr)
+        return;
     rt.db_base[db_index] = (stream_id << 16) | (target & 0xFF);
 }
 
@@ -84,6 +86,8 @@ void RingDoorbell(Runtime& rt, u32 db_index, u32 target, u32 stream_id)
 u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u32 type, u32 param_lo, u32 param_hi,
                    u32 status, u32 extra_control)
 {
+    if (ring == nullptr || ring_phys == 0 || slots < 2 || idx >= slots)
+        return 0;
     // If we're about to land on the Link TRB slot, refresh its
     // cycle bit to match the current producer cycle (so the
     // consumer follows it), then wrap. Link TRB's type + TC bit
@@ -106,6 +110,9 @@ u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u3
 
 u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32 extra_control)
 {
+    if (XhciIsControllerGone(rt) || rt.cmd_ring == nullptr || rt.db_base == nullptr || rt.cmd_slots < 2)
+        return 0;
+    XhciSpinLockGuard guard(rt.cmd_lock);
     if (XhciIsControllerGone(rt))
         return 0;
     const u64 phys = EnqueueRingTrb(rt.cmd_ring, rt.cmd_phys, rt.cmd_slots, rt.cmd_idx, rt.cmd_cycle, type, param_lo,
@@ -131,14 +138,19 @@ u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32
 // cleared — write 1 to clear per spec).
 void AdvanceEventRing(Runtime& rt)
 {
+    if (rt.evt_slots == 0)
+        return;
     ++rt.evt_idx;
     if (rt.evt_idx >= rt.evt_slots)
     {
         rt.evt_idx = 0;
         rt.evt_cycle ^= 1;
     }
-    const u64 erdp = rt.evt_phys + u64(rt.evt_idx) * sizeof(Trb);
-    WriteMmio64(rt.intr0, /*kIntrErdpLo=*/0x18, erdp | (1ull << 3));
+    if (rt.intr0 != nullptr)
+    {
+        const u64 erdp = rt.evt_phys + u64(rt.evt_idx) * sizeof(Trb);
+        WriteMmio64(rt.intr0, /*kIntrErdpLo=*/0x18, erdp | (1ull << 3));
+    }
 }
 
 } // namespace duetos::drivers::usb::xhci::internal

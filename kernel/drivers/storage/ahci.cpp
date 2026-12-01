@@ -33,6 +33,7 @@
 #include "mm/dma.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "mm/paging.h"
 #include "mm/zone.h"
 
@@ -185,11 +186,32 @@ struct Port
     u32 block_handle;          // block layer handle, or kBlockHandleInvalid
     char name[12];             // "sata0".."sata7"
     bool online;
+    sched::Mutex lock; // Serialises slot-0 + scratch_dma across SMP callers.
+};
+
+struct CachedCtrl
+{
+    pci::DeviceAddress addr;
+    u64 bar5_phys;
+    u64 bar5_size;
+    volatile u8* mmio;
+    bool active;
 };
 
 Port g_ports[kMaxPorts];
 u32 g_port_count = 0;
 bool g_init_done = false;
+constinit CachedCtrl g_ctrls[kMaxControllers] = {};
+
+struct PortLockScope
+{
+    sched::Mutex* m;
+
+    explicit PortLockScope(sched::Mutex& mu) : m(&mu) { sched::MutexLock(m); }
+    ~PortLockScope() { sched::MutexUnlock(m); }
+    PortLockScope(const PortLockScope&) = delete;
+    PortLockScope& operator=(const PortLockScope&) = delete;
+};
 
 volatile u32& Reg(volatile u8* base, u64 off)
 {
@@ -263,7 +285,7 @@ u64 AhciHpetDeadlineMs(u64 ms)
 
 bool AhciHpetDeadlinePassed(u64 deadline)
 {
-    return arch::HpetReadCounter() >= deadline;
+    return static_cast<i64>(arch::HpetReadCounter() - deadline) >= 0;
 }
 
 // Spec-faithful bounded poll. Uses HPET when available, otherwise
@@ -501,6 +523,7 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
+    PortLockScope guard(p->lock);
     if (!p->online)
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
@@ -536,6 +559,7 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockWrite", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
+    PortLockScope guard(p->lock);
     if (!p->online)
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
@@ -604,6 +628,7 @@ i32 AhciBlockFlush(void* cookie)
 {
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
     auto* p = static_cast<Port*>(cookie);
+    PortLockScope guard(p->lock);
     if (!p->online)
         return -1;
     BuildNonDataCmd(*p, kAtaCmdFlushCacheExt);
@@ -637,6 +662,7 @@ i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
 {
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockDiscard", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
+    PortLockScope guard(p->lock);
     if (!p->online)
         return -1;
     if (count == 0)
@@ -868,6 +894,10 @@ void EnableMmioAndBusMaster(pci::DeviceAddress addr)
 
 void BringUpController(const pci::Device& dev, u32 ctrl_idx)
 {
+    if (ctrl_idx >= kMaxControllers)
+    {
+        return;
+    }
     const pci::Bar bar5 = pci::PciReadBar(dev.addr, 5);
     if (bar5.size == 0 || bar5.is_io)
     {
@@ -876,16 +906,31 @@ void BringUpController(const pci::Device& dev, u32 ctrl_idx)
     }
     EnableMmioAndBusMaster(dev.addr);
 
-    void* mmio = mm::MapMmio(bar5.address, bar5.size);
-    if (mmio == nullptr)
+    CachedCtrl& cc = g_ctrls[ctrl_idx];
+    volatile u8* hba = nullptr;
+    if (cc.mmio != nullptr && cc.addr.bus == dev.addr.bus && cc.addr.device == dev.addr.device &&
+        cc.addr.function == dev.addr.function && cc.bar5_phys == bar5.address && cc.bar5_size == bar5.size)
     {
-        // Debug: panic. Release: log and skip this controller —
-        // matches the "BAR5 missing" early-return above and lets
-        // the rest of the storage subsystem keep enumerating.
-        core::DebugPanicOrWarn("drivers/ahci", "MapMmio failed for HBA window");
-        return;
+        hba = cc.mmio;
     }
-    auto* hba = static_cast<volatile u8*>(mmio);
+    else
+    {
+        void* mapped = mm::MapMmio(bar5.address, bar5.size);
+        if (mapped == nullptr)
+        {
+            // Debug: panic. Release: log and skip this controller —
+            // matches the "BAR5 missing" early-return above and lets
+            // the rest of the storage subsystem keep enumerating.
+            core::DebugPanicOrWarn("drivers/ahci", "MapMmio failed for HBA window");
+            return;
+        }
+        hba = static_cast<volatile u8*>(mapped);
+        cc.addr = dev.addr;
+        cc.bar5_phys = bar5.address;
+        cc.bar5_size = bar5.size;
+        cc.mmio = hba;
+    }
+    cc.active = true;
 
     // Force AHCI-mode operation (GHC.AE=1).
     Reg(hba, kHbaRegGhc) |= kGhcAe;
@@ -1048,6 +1093,35 @@ void AhciTeardown()
     // framebuffer / pci teardowns document for their MMIO
     // mappings; a future block-layer slice can wire in the
     // matching unregister hook here.
+    // Mark offline and stop controller port DMA BEFORE freeing scratch_dma
+    // so an active HBA cannot DMA into recycled physical memory.
+    for (u32 i = 0; i < g_port_count; ++i)
+    {
+        Port& p = g_ports[i];
+        __atomic_store_n(&p.online, false, __ATOMIC_RELEASE);
+        if (p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
+        {
+            PortStop(p.regs);
+        }
+    }
+    for (u32 c = 0; c < kMaxControllers; ++c)
+    {
+        if (!g_ctrls[c].active)
+        {
+            continue;
+        }
+        const u32 cmd_status = pci::PciConfigRead32(g_ctrls[c].addr, 0x04);
+        if (cmd_status != 0xFFFFFFFFu)
+        {
+            const u16 cmd = static_cast<u16>(cmd_status & 0xFFFFu);
+            if ((cmd & 0x4u) != 0)
+            {
+                const u16 new_cmd = static_cast<u16>(cmd & ~0x4u);
+                pci::PciConfigWrite32(g_ctrls[c].addr, 0x04, static_cast<u32>(new_cmd));
+            }
+        }
+        g_ctrls[c].active = false;
+    }
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
@@ -1055,8 +1129,17 @@ void AhciTeardown()
         {
             mm::FreeDmaCoherent(p.scratch_dma);
         }
-        p = Port{};
+        p.regs = nullptr;
+        p.port_idx = 0;
+        p.ctrl_idx = 0;
+        p.scratch_dma = {};
+        p.scratch_phys = 0;
+        p.scratch_virt = nullptr;
+        p.sector_count = 0;
         p.block_handle = kBlockHandleInvalid;
+        p.name[0] = '\0';
+        p.online = false;
+        p.lock = sched::Mutex{};
     }
     g_port_count = 0;
     g_init_done = false;
