@@ -537,7 +537,15 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 ink_muted = surf.fg_muted;
     const u32 ink_bg = surf.bg;
 
-    FramebufferFillRect(cx, cy, cw, ch, ink_bg);
+    // Fill ONLY the right-hand readout/sub-panel column so the 11 legacy
+    // left-column ButtonWidgets painted by DesktopCompose before content_fn
+    // remain visible over the themed window client background.
+    const u32 readout_bg_x = cx + kReadoutX - 4U;
+    const u32 readout_bg_w = (cw > kReadoutX - 4U) ? (cw - (kReadoutX - 4U)) : 0U;
+    if (readout_bg_w > 0U)
+    {
+        FramebufferFillRect(readout_bg_x, cy, readout_bg_w, ch, ink_bg);
+    }
     const u32 footer_band_y = (ch > kFooterBandH + 2U) ? (cy + ch - kFooterBandH - 2U) : cy;
     FramebufferFillRect(cx, footer_band_y, cw, kFooterBandH + 2U, surf.footer_bg);
     FramebufferFillRect(cx, footer_band_y, cw, 1U, surf.surface_line);
@@ -645,7 +653,9 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // Wall clock + TZ
     arch::RtcTime t{};
     arch::RtcRead(&t);
-    const u32 clock_label_w = ChromeTextMeasure(ChromeTextRole::Body, "UTC:  ");
+    const u32 utc_label_w = ChromeTextMeasure(ChromeTextRole::Body, "UTC:  ");
+    const u32 local_label_w = ChromeTextMeasure(ChromeTextRole::Body, "LOCAL: ");
+    const u32 clock_label_w = (local_label_w > utc_label_w) ? local_label_w : utc_label_w;
     draw_scrolled_row(28U, 12U,
                       [&](u32 y)
                       {

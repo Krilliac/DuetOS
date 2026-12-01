@@ -1239,10 +1239,10 @@ void BindButtonsOnce()
 // DrawFn before PaintAll and from CalculatorMouseInput before
 // DispatchEvent so hit-tests + visuals stay consistent across
 // window moves / resizes.
-void RebindBoundsToClient(u32 cx, u32 cy, u32 cw)
+void RebindBoundsToClient(u32 cx, u32 cy, u32 cw, u32 ch)
 {
     auto& panel = g_calc.chain.head;
-    panel.bounds = Rect{cx, cy, cw, /*h=*/300u};
+    panel.bounds = Rect{cx, cy, cw, (ch > 0u) ? ch : 300u};
 
     // Expression line sits above the hero readout, right-aligned in the
     // same 8-px gutter the radix band uses.
@@ -1445,7 +1445,7 @@ void BuildExpr()
 // Content-draw callback. Paints the app_widgets group (panel +
 // expression line + keypad) first, then overlays the hero readout, the
 // multi-radix preview band and the "M" memory indicator.
-void DrawFn(u32 cx, u32 cy, u32 cw, u32 /*ch*/, void* /*cookie*/)
+void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     using duetos::drivers::video::FramebufferDrawRect;
     using duetos::drivers::video::FramebufferDrawRoundRect;
@@ -1466,7 +1466,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 /*ch*/, void* /*cookie*/)
 
     // 1) Re-anchor widgets, refresh colours for the live theme, then
     //    paint the widget group (panel + expression line + keypad).
-    RebindBoundsToClient(cx, cy, cw);
+    RebindBoundsToClient(cx, cy, cw, ch);
     ApplyPalette();
     BuildExpr();
     g_calc.chain.tail.head.text = g_state.expr;
@@ -1588,7 +1588,7 @@ void CalculatorMouseInput(u32 cx, u32 cy, u8 button_mask)
         return;
     const u32 client_x = cx;
     const u32 client_y = cy;
-    RebindBoundsToClient(clx, cly, clw);
+    RebindBoundsToClient(clx, cly, clw, clh);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
@@ -1654,7 +1654,7 @@ bool ClickViaWidget(u32 button_index)
 {
     if (button_index >= kIdCount)
         return false;
-    RebindBoundsToClient(0u, 22u, 300u);
+    RebindBoundsToClient(0u, 22u, 300u, 300u);
 
     const u32 row = button_index / kGridCols;
     const u32 col = button_index % kGridCols;

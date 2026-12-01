@@ -426,6 +426,12 @@ void WidgetTooltipRender()
     }
     else if (g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count)
     {
+        const WindowHandle owner = g_widgets[g_tooltip_widget].owner;
+        if (!WindowIsVisible(owner) || WindowTopmostAt(g_tooltip_cursor_x, g_tooltip_cursor_y) != owner)
+        {
+            g_tooltip_widget = kWidgetInvalid;
+            return;
+        }
         label = g_widgets[g_tooltip_widget].label;
     }
     if (label == nullptr || label[0] == '\0')
@@ -2391,6 +2397,11 @@ void WindowClose(WindowHandle h)
     {
         g_focus_hwnd = kWindowInvalid;
     }
+    if (!g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
+        g_widgets[g_tooltip_widget].owner == h)
+    {
+        g_tooltip_widget = kWidgetInvalid;
+    }
     if (g_caret.owner == h)
     {
         g_caret = {};
@@ -4048,6 +4059,11 @@ void WindowSetVisible(WindowHandle h, bool visible)
         return;
     }
     g_windows[h].visible = visible;
+    if (!visible && !g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
+        g_widgets[g_tooltip_widget].owner == h)
+    {
+        g_tooltip_widget = kWidgetInvalid;
+    }
     // If we just hid the active window, promote the next
     // visible + alive window so focus doesn't dangle on a
     // hidden slot.
