@@ -78,9 +78,18 @@ bool FilesClearSearch();
 /// currently holds keyboard focus.
 bool FilesSearchIsActive();
 
-/// Navigation / Escape key handler for Files. Handles VK codes that
-/// do not pass through FilesFeedChar (specifically kKeyEsc to clear filter).
+/// Navigation / Escape / Rename key handler for Files. Handles VK
+/// codes that do not pass through FilesFeedChar (kKeyEsc to clear
+/// filter/pending prompt, kKeyF2 to rename the selected item, plus
+/// arrows / Delete / F4 / F5 / Home / End / PageUp / PageDown).
 bool FilesFeedKey(duetos::u16 code);
+
+/// Trigger safe rename for the currently selected item in the active
+/// view (opens the modal input box on writable FAT32 regular files,
+/// or displays an honest error notification on read-only / Trash /
+/// directory selections). Returns true iff a rename prompt or handled
+/// refusal was triggered.
+bool FilesRenameSelected();
 
 /// Arrow key handler. Called from kbd-reader for codes that
 /// aren't plain ASCII (kKeyArrowUp / kKeyArrowDown). Returns
