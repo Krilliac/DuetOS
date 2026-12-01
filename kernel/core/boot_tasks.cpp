@@ -146,6 +146,7 @@ void UiTickerTask(void*)
         // a heap stats read + a registry walk. No-op when the
         // app hasn't been initialised yet.
         duetos::apps::sysmon::SysmonTick();
+        duetos::apps::dbg::DbgTick();
         duetos::drivers::video::CompositorLock();
         // F-029: drive the Display panel's resolution revert-timeout
         // here — OUTSIDE the compose pass (DesktopCompose below) but
@@ -3500,9 +3501,9 @@ void MouseReaderTask(void*)
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
             composed_this_iter = true;
-            // Same contract as the keyboard path: fire the
-            // resolved callback with no compositor lock held.
-            duetos::drivers::video::DialogDrainResolved();
+            // Same contract as the keyboard path: resolved callback is
+            // drained below right after CompositorUnlock() so FAT32/storage
+            // or NotifyShow callbacks never nest under the compositor lock.
             menu_handled = true; // suppress every downstream press path
         }
         // Aurora Alt+Tab HUD mouse click: click a card to switch, click outside
@@ -4199,6 +4200,10 @@ void MouseReaderTask(void*)
                         {
                             duetos::apps::calendar::CalendarOnClick(cx, cy);
                         }
+                        else if (hit == duetos::apps::dbg::DbgWindow())
+                        {
+                            duetos::apps::dbg::DbgMouseInput(cx, cy, true);
+                        }
                     }
                 }
                 duetos::drivers::video::CursorHide();
@@ -4657,6 +4662,19 @@ void MouseReaderTask(void*)
         }
 
         duetos::drivers::video::CompositorUnlock();
+        // Drain deferred modal-dialog and DnD callbacks strictly outside
+        // CompositorLock() so FAT32/storage I/O and NotifyShow never invert
+        // lock order with the compositor lock.
+        const bool drained_dialog = duetos::drivers::video::DialogDrainResolved();
+        const bool drained_dnd = duetos::drivers::video::DndDrainResolved();
+        if (drained_dialog || drained_dnd)
+        {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+        }
         if (quick_mouse_action.IsValid())
         {
             ExecuteQuickLaunchAction(quick_mouse_action);
