@@ -50,7 +50,10 @@ inline const char* StripDiskPrefix(const char* path, u32& out_volume_idx, bool& 
     bool any = false;
     while (*p >= '0' && *p <= '9')
     {
-        idx = idx * 10u + static_cast<u32>(*p - '0');
+        const u32 digit = static_cast<u32>(*p - '0');
+        if (idx > (0xFFFFFFFFu - digit) / 10u)
+            return path;
+        idx = idx * 10u + digit;
         ++p;
         any = true;
     }
@@ -188,12 +191,14 @@ template <typename Slot> inline void DirSnapshotSlotAbort(Slot* slots, u32 cap, 
 }
 
 template <typename Slot>
-inline void DirSnapshotSlotPublish(Slot* slots, u32 cap, u32 slot, fat32::DirEntry* entries, u32 count,
+inline bool DirSnapshotSlotPublish(Slot* slots, u32 cap, u32 slot, fat32::DirEntry* entries, u32 count,
                                    const char* rel_path)
 {
-    if (slots == nullptr || slot >= cap)
-        return;
+    if (slots == nullptr || slot >= cap || entries == nullptr)
+        return false;
     Slot& dh = slots[slot];
+    if (!dh.in_use || dh.entries != nullptr)
+        return false;
     dh.entry_count = count;
     dh.next_index = 0;
     dh.entries = entries;
@@ -202,6 +207,7 @@ inline void DirSnapshotSlotPublish(Slot* slots, u32 cap, u32 slot, fat32::DirEnt
     for (; pi + 1 < sizeof(dh.path) && rel[pi] != '\0'; ++pi)
         dh.path[pi] = rel[pi];
     dh.path[pi] = '\0';
+    return true;
 }
 
 template <typename Slot>
@@ -256,7 +262,7 @@ template <typename Slot> inline i32 DirSnapshotSlotRewind(Slot* slots, u32 cap, 
     if (slots == nullptr || slot >= cap)
         return -1;
     Slot& dh = slots[slot];
-    if (!dh.in_use)
+    if (!dh.in_use || dh.entries == nullptr)
         return -1;
     dh.next_index = 0;
     return 0;
@@ -267,7 +273,7 @@ template <typename Slot> inline void* DirSnapshotSlotDetach(Slot* slots, u32 cap
     if (slots == nullptr || slot >= cap)
         return nullptr;
     Slot& dh = slots[slot];
-    if (!dh.in_use)
+    if (!dh.in_use || dh.entries == nullptr)
         return nullptr;
     void* const detached = dh.entries;
     dh.entries = nullptr;

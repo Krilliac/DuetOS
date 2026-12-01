@@ -219,7 +219,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Ok(0);
         }
         let avail = node.size_bytes - offset;
-        let want = (dst.len() as u32).min(avail);
+        let want = dst.len().min(avail as usize) as u32;
         let mut copied: u32 = 0;
         let mut block_buf = [0u8; BLOCK_SIZE];
         while copied < want {
@@ -244,19 +244,26 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if node.kind != NODE_KIND_FILE {
             return Err(FsError::NotAFile);
         }
-        let need_size = offset.saturating_add(src.len() as u32);
+        let src_len = u32::try_from(src.len()).map_err(|_| FsError::Invalid)?;
+        let need_size = offset.checked_add(src_len).ok_or(FsError::Invalid)?;
+        let old_size = node.size_bytes;
         let need_blocks = blocks_for_bytes(need_size);
         if need_blocks > node.total_blocks() {
             self.grow_file(&mut node, need_blocks)?;
         }
+        // Zero any sparse gap between old EOF and write offset so stale slack
+        // bytes inside previously retained blocks are never exposed.
+        if offset > old_size {
+            self.zero_file_range(&node, old_size, offset)?;
+        }
         let mut written: u32 = 0;
         let mut block_buf = [0u8; BLOCK_SIZE];
-        while written < src.len() as u32 {
+        while written < src_len {
             let cur = offset + written;
             let (ext_idx, in_ext) = locate(&node, cur).ok_or(FsError::Corrupt)?;
             let lba = node.extents[ext_idx].block + in_ext / (BLOCK_SIZE as u32);
             let in_block = (in_ext as usize) % BLOCK_SIZE;
-            let chunk = ((BLOCK_SIZE - in_block) as u32).min(src.len() as u32 - written);
+            let chunk = ((BLOCK_SIZE - in_block) as u32).min(src_len - written);
             if in_block != 0 || chunk != BLOCK_SIZE as u32 {
                 self.read_data_block(lba, &mut block_buf)?;
             }

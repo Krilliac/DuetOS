@@ -173,15 +173,31 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         Ok(())
     }
 
-    /// True if the run [start, start+n) is fully free in the bitmap.
-    /// Marks the run as used + flushes on success.
+    /// True if the run [start, start+n) is fully free in the bitmap AND not
+    /// pinned by an active snapshot. Marks the run as used + flushes on success.
     fn try_extend_extent(&mut self, start: u32, n: u32) -> FsResult<bool> {
-        if n == 0 || start.checked_add(n).is_none() {
+        let Some(end) = start.checked_add(n) else {
+            return Ok(false);
+        };
+        if n == 0 || end > self.sb.total_blocks {
             return Ok(false);
         }
+        let pinned_buf: Option<[u8; BLOCK_SIZE]> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
+            Some(crate::snapshot::read_pinned_bitmap(self.dev)?)
+        } else {
+            None
+        };
         for i in 0..n {
-            if self.bitmap.is_set(start + i) || (start + i) >= self.sb.total_blocks {
+            let blk = start + i;
+            if self.bitmap.is_set(blk) {
                 return Ok(false);
+            }
+            if let Some(pinned) = pinned_buf.as_ref() {
+                let byte = (blk / 8) as usize;
+                let mask = 1u8 << (blk % 8);
+                if byte < pinned.len() && (pinned[byte] & mask) != 0 {
+                    return Ok(false);
+                }
             }
         }
         for i in 0..n {

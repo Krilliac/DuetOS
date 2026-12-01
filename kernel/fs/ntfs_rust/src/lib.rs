@@ -192,7 +192,7 @@ pub fn decode_mft_record_size(raw: i8, bytes_per_cluster: u32) -> u32 {
     if raw > 0 {
         return (raw as u32).saturating_mul(bytes_per_cluster);
     }
-    let shift = ((-(raw as i32)) as u32) & 0x3F;
+    let shift = (-(raw as i32)) as u32;
     if shift >= 32 {
         return 0;
     }
@@ -826,5 +826,16 @@ mod tests {
         rec[body + 0x40] = 200;
         let mut span = DuetosNtfsFileNameSpan::default();
         assert!(!find_resident_file_name(&rec, 1024, &mut span));
+    }
+
+    #[test]
+    fn mft_record_size_rejects_large_negative_shift_without_mask_wrap() {
+        // Previously `(-(raw as i32) as u32) & 0x3F` wrapped -128 -> shift 0 (1),
+        // -65 -> shift 1 (2), and -74 -> shift 10 (1024, forged valid size!).
+        assert_eq!(decode_mft_record_size(-128, 4096), 0);
+        assert_eq!(decode_mft_record_size(-74, 4096), 0);
+        assert_eq!(decode_mft_record_size(-65, 4096), 0);
+        assert_eq!(decode_mft_record_size(-32, 4096), 0);
+        assert_eq!(decode_mft_record_size(-10, 4096), 1024);
     }
 }

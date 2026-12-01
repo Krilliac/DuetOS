@@ -102,8 +102,25 @@ pub fn restore<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     if snap_sb.magic != crate::format::MAGIC
         || snap_sb.version != crate::format::VERSION
         || snap_sb.owner_guid != crate::format::DUETOS_OWNER_GUID
+        || snap_sb.block_size as usize != BLOCK_SIZE
+        || snap_sb.bitmap_lba != BITMAP_LBA
+        || snap_sb.crc_table_lba != CRC_TABLE_LBA
+        || snap_sb.crc_table_blocks != crate::format::CRC_TABLE_BLOCKS
+        || snap_sb.node_table_lba != NODE_TABLE_LBA
+        || snap_sb.node_table_blocks != NODE_TABLE_BLOCKS
+        || snap_sb.node_count != crate::format::NODE_COUNT
+        || snap_sb.journal_lba != crate::format::JOURNAL_LBA
+        || snap_sb.journal_blocks != crate::format::JOURNAL_BLOCKS
+        || snap_sb.snapshot_lba != SNAPSHOT_LBA
+        || snap_sb.snapshot_blocks != crate::format::SNAPSHOT_BLOCKS
+        || snap_sb.data_lba != crate::format::DATA_LBA
+        || snap_sb.snapshot_present != crate::format::SNAPSHOT_PRESENT_YES
+        || snap_sb.total_blocks > dev.block_count()
     {
         return Err(FsError::NotFound);
+    }
+    if snap_sb.sb_crc32 != crate::fs::compute_sb_crc(&snap_sb) {
+        return Err(FsError::Corrupt);
     }
     let mut buf = [0u8; BLOCK_SIZE];
 

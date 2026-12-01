@@ -14,8 +14,11 @@
 #include "arch/x86_64/serial.h"
 #include "diag/log_names.h"
 #include "drivers/storage/block.h"
+#include "fs/ext4_bounds.h"
 #include "fs/ext4_rust/include/ext4_rust.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "sync/lockdep.h"
 
 namespace duetos::fs::ext4
 {
@@ -40,6 +43,40 @@ alignas(16) constinit u8 g_extent_node_scratch[4096] = {};
 alignas(16) constinit u8 g_inode_scratch[4096] = {};
 alignas(16) constinit u8 g_dir_scratch[4096] = {};
 alignas(16) constinit u8 g_dx_scratch[4096] = {};
+
+// Driver-wide recursive mutex protecting all module-global scratch buffers
+// (g_scratch, g_block_scratch, g_extent_node_scratch, g_inode_scratch,
+// g_dir_scratch, g_dx_scratch) and the volume registry under SMP.
+// Mirrors ExfatGuard (sleep-capable mutex, recursive re-entry for nested
+// calls such as FindInHtreeDir -> Ext4ReadFile, and pre-scheduler bypass).
+constinit sched::Mutex g_ext4_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
+class Ext4Guard
+{
+  public:
+    Ext4Guard()
+    {
+        sched::Task* me = sched::CurrentTask();
+        if (me == nullptr || g_ext4_mutex.owner == me)
+        {
+            owns_ = false;
+            return;
+        }
+        sched::MutexLock(&g_ext4_mutex);
+        owns_ = true;
+    }
+    ~Ext4Guard()
+    {
+        if (owns_)
+            sched::MutexUnlock(&g_ext4_mutex);
+    }
+    Ext4Guard(const Ext4Guard&) = delete;
+    Ext4Guard& operator=(const Ext4Guard&) = delete;
+
+  private:
+    bool owns_ = false;
+};
 
 constexpr u32 kRootInodeNumber = 2;
 constexpr u32 kFeatureIncompatExtents = 0x40;
@@ -226,9 +263,9 @@ u32 ParseDirBlock(const u8* block, u32 block_size, Ext4DirEntry* out_entries, u3
 }
 
 void ProcessLeafExtents(Volume& v, u32 sector_size, const u8* hdr_buf, u32 hdr_buf_len, u16 entries, u32& produced,
-                        bool& any_failed)
+                        u32& blocks_visited, bool& any_failed)
 {
-    for (u16 ei = 0; ei < entries && produced < kMaxRootDirEntries; ++ei)
+    for (u16 ei = 0; ei < entries && produced < kMaxRootDirEntries && blocks_visited < kMaxRootDirBlocks; ++ei)
     {
         DuetosExt4Extent ext{};
         if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_leaf(hdr_buf, hdr_buf_len, ei, &ext))
@@ -239,8 +276,10 @@ void ProcessLeafExtents(Volume& v, u32 sector_size, const u8* hdr_buf, u32 hdr_b
         // Skip empty, zero-addressed, or unwritten (> 32768) preallocated extents.
         if (ext.length_blocks == 0 || ext.length_blocks > kExtentMaxInitializedLen || ext.physical_block == 0)
             continue;
-        for (u16 bi = 0; bi < ext.length_blocks && produced < kMaxRootDirEntries; ++bi)
+        for (u16 bi = 0; bi < ext.length_blocks && produced < kMaxRootDirEntries && blocks_visited < kMaxRootDirBlocks;
+             ++bi)
         {
+            ++blocks_visited;
             u64 block_phys = 0;
             u64 lba = 0;
             if (AddOverflowU64(ext.physical_block, bi, &block_phys) || !BlockToLba(v, block_phys, sector_size, &lba))
@@ -265,7 +304,7 @@ void ProcessLeafExtents(Volume& v, u32 sector_size, const u8* hdr_buf, u32 hdr_b
 }
 
 void WalkExtentIndexTree(Volume& v, u32 sector_size, const u8* root_buf, u32 root_buf_len, u16 root_count,
-                         u16 root_depth, u32& produced, u32& leaves_visited, bool& any_failed)
+                         u16 root_depth, u32& produced, u32& leaves_visited, u32& blocks_visited, bool& any_failed)
 {
     if (v.block_size < 12 || v.block_size > sizeof(g_extent_node_scratch) || sector_size == 0 ||
         (v.block_size % sector_size) != 0)
@@ -318,7 +357,7 @@ void WalkExtentIndexTree(Volume& v, u32 sector_size, const u8* root_buf, u32 roo
     const u16 max_records_per_node = u16((v.block_size - 12) / 12);
 
     u32 visits = 0;
-    while (sp > 0 && produced < kMaxRootDirEntries)
+    while (sp > 0 && produced < kMaxRootDirEntries && blocks_visited < kMaxRootDirBlocks)
     {
         if (visits >= kMaxExtentNodeVisits)
         {
@@ -357,7 +396,8 @@ void WalkExtentIndexTree(Volume& v, u32 sector_size, const u8* root_buf, u32 roo
 
         if (hdr.depth == 0)
         {
-            ProcessLeafExtents(v, sector_size, g_extent_node_scratch, v.block_size, cap_entries, produced, any_failed);
+            ProcessLeafExtents(v, sector_size, g_extent_node_scratch, v.block_size, cap_entries, produced,
+                               blocks_visited, any_failed);
             ++leaves_visited;
         }
         else
@@ -427,14 +467,16 @@ void WalkRootDir(Volume& v)
     constexpr u16 kInlineMaxRecords = 4;
     const u16 root_count = hdr.entries < kInlineMaxRecords ? hdr.entries : kInlineMaxRecords;
 
+    u32 blocks_visited = 0;
     if (hdr.depth == 0)
     {
-        ProcessLeafExtents(v, sector_size, ib, 60, root_count, produced, any_block_failed);
+        ProcessLeafExtents(v, sector_size, ib, 60, root_count, produced, blocks_visited, any_block_failed);
         leaves_visited = root_count;
     }
     else
     {
-        WalkExtentIndexTree(v, sector_size, ib, 60, root_count, hdr.depth, produced, leaves_visited, any_block_failed);
+        WalkExtentIndexTree(v, sector_size, ib, 60, root_count, hdr.depth, produced, leaves_visited, blocks_visited,
+                            any_block_failed);
     }
 
     v.root_dir_entry_count = produced;
@@ -528,6 +570,7 @@ void ReadGroup0AndRootInode(Volume& v)
 
 ::duetos::core::Result<u32> Ext4Probe(u32 block_handle)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (g_volume_count >= kMaxVolumes)
@@ -535,20 +578,13 @@ void ReadGroup0AndRootInode(Volume& v)
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
     // Read enough to cover offset 1024 + the 1024-byte superblock = 2048
-    // bytes, which is exactly our scratch.
-    //
-    // BlockDeviceRead's `count` is in DEVICE-NATIVE sectors, and block.h
-    // makes buffer sizing the caller's problem. The old literal 4 hardcoded a
-    // 512-byte sector; NVMe and virtio-blk legitimately report 4096 (NVMe
-    // Identify LBAF LBADS=12, or -device nvme,logical_block_size=4096), which
-    // made this a 4 x 4096 = 16 KiB read into a 2 KiB .bss buffer — a 14 KiB
-    // overflow filled with attacker-supplied disk bytes, at boot, before any
-    // of the superblock is validated. Derive the count from the real sector
-    // size and refuse a device whose sector does not even fit the scratch.
+    // bytes, which is exactly our scratch. Require sector_size to be a
+    // power of two that evenly divides sizeof(g_scratch) so sector_count *
+    // sector_size never overruns g_scratch.
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
-    if (sector_size == 0 || sector_size > sizeof(g_scratch))
+    u32 sector_count = 0;
+    if (!ValidateExt4ProbeSectorSize(sector_size, static_cast<u32>(sizeof(g_scratch)), &sector_count))
         return Err{ErrorCode::NotFound};
-    const u32 sector_count = static_cast<u32>((sizeof(g_scratch) + sector_size - 1) / sector_size);
     const i32 rc = drivers::storage::BlockDeviceRead(block_handle, 0, sector_count, g_scratch);
     if (rc < 0)
         return Err{ErrorCode::IoError};
@@ -559,12 +595,14 @@ void ReadGroup0AndRootInode(Volume& v)
     if (sb.ok == 0)
         return Err{ErrorCode::NotFound};
 
+    const u32 block_size = u32(1024) << sb.log_block_size;
+    if (!ValidateExt4BlockGeometry(block_size, sector_size, sb.inode_size, static_cast<u32>(sizeof(g_block_scratch))))
+        return Err{ErrorCode::Corrupt};
+
     Volume& v = g_volumes[g_volume_count];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
-    v.block_size = u32(1024) << sb.log_block_size;
-    if (v.block_size > sizeof(g_block_scratch))
-        return Err{ErrorCode::Corrupt};
+    v.block_size = block_size;
     v.block_count = (u64(sb.blocks_count_hi) << 32) | u64(sb.blocks_count_lo);
     v.inode_count = sb.inodes_count;
     v.first_data_block = sb.first_data_block;
@@ -1054,6 +1092,7 @@ bool ComputeExt4DxHash(u8 version, const u32 seed[4], const char* name, u32* out
 
 ::duetos::core::Result<void> Ext4ReadInode(const Volume& v, u32 ino_num, InodeInfo* out)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (out == nullptr || ino_num == 0 || ino_num > v.inode_count)
@@ -1137,6 +1176,7 @@ bool ComputeExt4DxHash(u8 version, const u32 seed[4], const char* name, u32* out
 
 ::duetos::core::Result<void> Ext4FindInRoot(const Volume& v, const char* name, Ext4DirEntry* out)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (name == nullptr || out == nullptr)
@@ -1169,10 +1209,11 @@ static bool FindDirentInBlock(const u8* block, u32 block_size, const char* name,
         const u32 consumed = duetos::fs::ext4_rust::duetos_ext4_parse_dirent(block, block_size, off, &rec);
         if (consumed == 0)
             break;
-        if (rec.ok != 0 && rec.inode != 0)
+        if (rec.ok != 0 && rec.inode != 0 &&
+            Ext4DirentNameMatchable(block + rec.name_offset, rec.name_len, static_cast<u32>(sizeof(out->name))))
         {
             char nm[sizeof(out->name)];
-            const u32 copy = (rec.name_len < sizeof(nm) - 1) ? u32(rec.name_len) : u32(sizeof(nm) - 1);
+            const u32 copy = u32(rec.name_len);
             for (u32 i = 0; i < copy; ++i)
                 nm[i] = char(block[rec.name_offset + i]);
             nm[copy] = '\0';
@@ -1303,6 +1344,7 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
 
 ::duetos::core::Result<void> Ext4FindInDir(const Volume& v, const InodeInfo& dir, const char* name, Ext4DirEntry* out)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (name == nullptr || out == nullptr)
@@ -1342,6 +1384,7 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
 ::duetos::core::Result<void> Ext4ReadFile(const Volume& v, const InodeInfo& inode, u64 offset, void* buf, u64 len,
                                           u64* out_read)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (buf == nullptr || out_read == nullptr)
@@ -1405,6 +1448,7 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
 
 ::duetos::core::Result<void> Ext4ReadSymlink(const Volume& v, const InodeInfo& inode, char* out, u64 cap, u64* out_len)
 {
+    Ext4Guard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (out == nullptr || out_len == nullptr || cap == 0)
@@ -1421,7 +1465,14 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     if (inode.blocks_lo == 0 && inode.size_bytes <= sizeof(inode.i_block))
     {
         for (u64 i = 0; i < inode.size_bytes; ++i)
+        {
+            if (inode.i_block[i] == 0)
+            {
+                out[0] = '\0';
+                return Err{ErrorCode::Corrupt};
+            }
             out[i] = char(inode.i_block[i]);
+        }
         out[inode.size_bytes] = '\0';
         *out_len = inode.size_bytes;
         return {};
@@ -1429,6 +1480,19 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
 
     u64 got = 0;
     RESULT_TRY(Ext4ReadFile(v, inode, 0, out, inode.size_bytes, &got));
+    if (got != inode.size_bytes)
+    {
+        out[0] = '\0';
+        return Err{ErrorCode::Corrupt};
+    }
+    for (u64 i = 0; i < got; ++i)
+    {
+        if (out[i] == '\0')
+        {
+            out[0] = '\0';
+            return Err{ErrorCode::Corrupt};
+        }
+    }
     out[got] = '\0';
     *out_len = got;
     return {};
@@ -1436,6 +1500,7 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
 
 void Ext4ResetRegistry()
 {
+    Ext4Guard guard;
     g_volume_count = 0;
     ByteZero(g_volumes, sizeof(g_volumes));
 }

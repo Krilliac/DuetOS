@@ -1719,6 +1719,11 @@ endif()
 # checks, and PE header bounds.
 add_host_test(fs_loader_security)
 
+# Phase 3 Track 2 filesystem & session-restore hardening: ext4/NTFS geometry &
+# chunking bounds, FAT32 write bounds, dir_snapshot overflow & reservation race,
+# and session_restore strict deserialization.
+add_host_test(fs_ext4_ntfs_session_hardening)
+
 # Linux subsystem, scheduler, and sync security hardening (C1-C4, H1-H6, M1/M4/L2/L3).
 add_host_test(linux_security_hardening)
 target_compile_definitions(test_linux_security_hardening PRIVATE DUETOS_HOST_TEST=1)

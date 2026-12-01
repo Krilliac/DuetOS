@@ -43,6 +43,10 @@ i64 SnapshotFat32(const fat32::Volume* v, const char* rel_path, fat32::DirEntry*
     DirEntry probe;
     if (!fat32::Fat32LookupPath(v, rel_path, &probe))
         return -1;
+    // Refuse to interpret a regular file's data clusters as directory entries
+    // (0x10 = FAT32 ATTR_DIRECTORY).
+    if ((probe.attributes & 0x10u) == 0)
+        return -1;
     constexpr u64 kCap = core::Process::kWin32DirEntryMax;
     auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
     if (buf == nullptr)
@@ -118,9 +122,14 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
 
     const char* rel = is_disk ? (rest != nullptr ? rest : "/") : path;
     const sync::IrqFlags publish_flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    DirSnapshotSlotPublish(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap), static_cast<u32>(slot),
-                           entries, count, rel);
+    const bool published = DirSnapshotSlotPublish(proc->win32_dirs, static_cast<u32>(core::Process::kWin32DirCap),
+                                                  static_cast<u32>(slot), entries, count, rel);
     sync::SpinLockRelease(proc->win32_file_lock, publish_flags);
+    if (!published)
+    {
+        DirSnapshotFreeEntries(entries);
+        return -1;
+    }
 
     arch::SerialWrite("[fs/dir_snapshot] open path=\"");
     arch::SerialWrite(path);

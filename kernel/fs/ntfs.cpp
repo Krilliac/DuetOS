@@ -12,8 +12,11 @@
 
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
+#include "fs/ntfs_bounds.h"
 #include "fs/ntfs_rust/include/ntfs_rust.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "util/unicode.h"
 
 namespace duetos::fs::ntfs
@@ -25,10 +28,42 @@ namespace
 constinit Volume g_volumes[kMaxVolumes] = {};
 u32 g_volume_count = 0;
 
-alignas(16) constinit u8 g_scratch[512] = {};
+alignas(16) constinit u8 g_scratch[4096] = {};
 // MFT records are typically 1024 bytes; give ourselves headroom for
 // 4096-byte records (some modern formats).
 alignas(16) constinit u8 g_mft_scratch[4096] = {};
+
+// Driver-wide recursive mutex protecting all module-global scratch buffers
+// (g_scratch, g_mft_scratch, g_rec_scratch, g_data_scratch, g_indx_scratch,
+// g_bitmap_scratch, g_index_stream) and the volume registry under SMP.
+constinit sched::Mutex g_ntfs_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
+class NtfsGuard
+{
+  public:
+    NtfsGuard()
+    {
+        sched::Task* me = sched::CurrentTask();
+        if (me == nullptr || g_ntfs_mutex.owner == me)
+        {
+            owns_ = false;
+            return;
+        }
+        sched::MutexLock(&g_ntfs_mutex);
+        owns_ = true;
+    }
+    ~NtfsGuard()
+    {
+        if (owns_)
+            sched::MutexUnlock(&g_ntfs_mutex);
+    }
+    NtfsGuard(const NtfsGuard&) = delete;
+    NtfsGuard& operator=(const NtfsGuard&) = delete;
+
+  private:
+    bool owns_ = false;
+};
 
 void ByteZero(void* dst, u64 n)
 {
@@ -153,29 +188,32 @@ void WalkSystemRecords(Volume& v)
 
 ::duetos::core::Result<u32> NtfsProbe(u32 block_handle)
 {
+    NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (g_volume_count >= kMaxVolumes)
         return Err{ErrorCode::BadState};
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
-    // BlockDeviceRead's `count` is in DEVICE-NATIVE sectors and block.h makes
-    // buffer sizing the caller's problem. One sector is all we need, but on a
-    // 4Kn NVMe or virtio-blk device one sector is 4096 bytes read into this
-    // 512-byte .bss scratch — a 3.5 KiB overflow of attacker-supplied disk
-    // bytes, at boot, before any of the boot sector is validated.
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
-    if (sector_size == 0 || sector_size > sizeof(g_scratch))
+    if (!IsPowerOfTwoU32(sector_size) || sector_size < 512 || sector_size > sizeof(g_scratch))
         return Err{ErrorCode::NotFound};
     const i32 rc = drivers::storage::BlockDeviceRead(block_handle, kBootSectorLba, 1, g_scratch);
     if (rc < 0)
         return Err{ErrorCode::IoError};
 
     DuetosNtfsBootSector bs{};
-    if (!duetos_ntfs_parse_boot_sector(g_scratch, sizeof(g_scratch), &bs))
+    if (!duetos_ntfs_parse_boot_sector(g_scratch, sector_size, &bs))
         return Err{ErrorCode::NotFound};
     if (bs.ok == 0)
         return Err{ErrorCode::NotFound};
+
+    // Require VBR bytes_per_sector to match the underlying block device's
+    // native sector size so BlockDeviceRead sector counts can never overrun
+    // scratch buffers (e.g. 512B VBR on a 4Kn disk) or under-read stale RAM.
+    if (!ValidateNtfsSectorGeometry(bs.bytes_per_sector, sector_size, bs.sectors_per_cluster,
+                                    static_cast<u32>(sizeof(g_scratch))))
+        return Err{ErrorCode::Corrupt};
 
     Volume& v = g_volumes[g_volume_count];
     ByteZero(&v, sizeof(v));
@@ -184,9 +222,6 @@ void WalkSystemRecords(Volume& v)
     // Volume so layout drift can't silently break callers.
     v.bytes_per_sector = bs.bytes_per_sector;
     v.sectors_per_cluster = bs.sectors_per_cluster;
-    if (v.bytes_per_sector < 512 || v.bytes_per_sector > 4096 || !IsPowerOfTwoU32(v.bytes_per_sector) ||
-        v.sectors_per_cluster == 0 || !IsPowerOfTwoU32(v.sectors_per_cluster))
-        return Err{ErrorCode::Corrupt};
     v.total_sectors = bs.total_sectors;
     v.mft_lcn = bs.mft_lcn;
     u64 mft_start_lba = 0;
@@ -259,6 +294,7 @@ void NtfsScanAll()
 
 void NtfsResetRegistry()
 {
+    NtfsGuard guard;
     g_volume_count = 0;
     ByteZero(g_volumes, sizeof(g_volumes));
 }
@@ -612,8 +648,11 @@ constinit IndexStream g_bitmap_stream = {};
     using ::duetos::core::ErrorCode;
     if (len == 0)
         return {};
-    if (dst == nullptr || !IsPowerOfTwoU32(v.bytes_per_sector) || v.bytes_per_sector < 256 ||
-        v.bytes_per_sector > sizeof(g_data_scratch) || v.sectors_per_cluster == 0)
+    if (dst == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    if (!ValidateNtfsSectorGeometry(v.bytes_per_sector, dev_sector_size, v.sectors_per_cluster,
+                                    static_cast<u32>(sizeof(g_data_scratch))))
         return Err{ErrorCode::InvalidArgument};
     const u32 bps = v.bytes_per_sector;
     const u32 bytes_per_cluster = u32(bps) * u32(v.sectors_per_cluster);
@@ -667,10 +706,9 @@ constinit IndexStream g_bitmap_stream = {};
         {
             const u64 sector_idx = run_cursor / bps;
             const u32 in_sector = u32(run_cursor % bps);
-            const u64 need_bytes = u64(in_sector) + left;
-            u64 need_sectors = (need_bytes + bps - 1) / bps;
-            if (need_sectors > max_window_sectors)
-                need_sectors = max_window_sectors;
+            u64 need_sectors = 0;
+            if (!ComputeRunReadChunkSectors(in_sector, left, bps, max_window_sectors, &need_sectors))
+                return Err{ErrorCode::Corrupt};
 
             u64 lba = 0;
             u64 lba_end = 0;
@@ -937,7 +975,10 @@ void SearchIndexNodeForName(const u8* buf, u32 buf_size, u32 entry, u32 list_end
         *saw_real_key = true;
         char decoded[sizeof(out_match->name)];
         DecodeUtf16Name(buf + key + 0x42, name_len, decoded, sizeof(decoded));
-        if (StrEq(decoded, target_name))
+        // Only treat as exact match if the full on-disk UTF-16 name fit
+        // without truncation; prevents a >=128-char name from aliasing a
+        // 127-char lookup target.
+        if (name_len < sizeof(out_match->name) && StrEq(decoded, target_name))
         {
             out_match->mft_reference = LoadLe64(buf + entry) & 0x0000FFFFFFFFFFFFull;
             out_match->is_directory = (LoadLe32(buf + key + 0x38) & 0x10000000u) != 0;
@@ -1065,13 +1106,15 @@ bool FindVisitor(void* p, const DirEntry& e)
 
 ::duetos::core::Result<void> NtfsReadMftRecord(const Volume& v, u64 record_num, u8* out)
 {
+    NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (out == nullptr)
         return Err{ErrorCode::InvalidArgument};
     if (v.mft_record_size == 0 || v.mft_record_size > kMaxMftRecordSize)
         return Err{ErrorCode::InvalidArgument};
-    if (!IsPowerOfTwoU32(v.bytes_per_sector) || v.bytes_per_sector < 256 || v.sectors_per_cluster == 0)
+    const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    if (!ValidateNtfsSectorGeometry(v.bytes_per_sector, dev_sector_size, v.sectors_per_cluster, kMaxMftRecordSize))
         return Err{ErrorCode::InvalidArgument};
     const u32 bps = v.bytes_per_sector;
     if ((v.mft_record_size % bps) != 0)
@@ -1171,6 +1214,7 @@ bool FindVisitor(void* p, const DirEntry& e)
 ::duetos::core::Result<void> NtfsEnumerateDir(const Volume& v, u64 dir_record_num, DirEntry* out_entries, u32 cap,
                                               u32* out_count)
 {
+    NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (out_entries == nullptr || out_count == nullptr || cap == 0)
@@ -1193,6 +1237,7 @@ bool FindVisitor(void* p, const DirEntry& e)
 
 ::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out)
 {
+    NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (name == nullptr || out == nullptr)
@@ -1315,6 +1360,7 @@ bool FindVisitor(void* p, const DirEntry& e)
 ::duetos::core::Result<void> NtfsReadFile(const Volume& v, const u8* rec, const DataLocation& data, u64 offset,
                                           void* buf, u64 len, u64* out_read)
 {
+    NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
     if (buf == nullptr || out_read == nullptr || !data.valid)
