@@ -165,13 +165,16 @@ u64 TickInternal(u64 now_ticks, u64 threshold)
         // name + stuck-ticks alongside each other. Mirror the
         // soft-lockup detector's shape so an operator parsing
         // either subsystem's lines sees the same field order.
-        arch::SerialWrite("[hung-task] task blocked tid=");
-        arch::SerialWriteHex(info.id);
-        arch::SerialWrite(" name=\"");
-        arch::SerialWrite(info.name != nullptr ? info.name : "<unknown>");
-        arch::SerialWrite("\" stuck_ticks=");
-        arch::SerialWriteHex(stuck_for);
-        arch::SerialWrite("\n");
+        {
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[hung-task] task blocked tid=");
+            arch::SerialWriteHex(info.id);
+            arch::SerialWrite(" name=\"");
+            arch::SerialWrite(info.name != nullptr ? info.name : "<unknown>");
+            arch::SerialWrite("\" stuck_ticks=");
+            arch::SerialWriteHex(stuck_for);
+            arch::SerialWrite("\n");
+        }
 
         // Name the FAT32 driver-mutex holder alongside the waiter. When
         // tasks pile up behind the filesystem the blocked task is often
@@ -182,6 +185,7 @@ u64 TickInternal(u64 now_ticks, u64 threshold)
         ::duetos::fs::fat32::Fat32DriverLockOwner(&fs_owner_tid, &fs_acquire_rip);
         if (fs_owner_tid != ~u64{0})
         {
+            arch::SerialLineGuard guard;
             arch::SerialWrite("[hung-task]   fat32 driver mutex held by tid=");
             arch::SerialWriteHex(fs_owner_tid);
             arch::SerialWrite(" acquired_at=");
