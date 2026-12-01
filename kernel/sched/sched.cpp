@@ -40,6 +40,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cpu_info.h"
+#include "arch/x86_64/fpu.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
@@ -452,6 +453,11 @@ struct Task
     u64 seh_last_rip;
     u32 seh_repeat;
     u32 _pad_seh;
+
+    // Per-task x87 / SSE / AVX XSAVE buffer (`fpu_state_alloc` is raw KMalloc
+    // pointer; `fpu_state` is 64-byte aligned inside it).
+    u8* fpu_state_alloc;
+    u8* fpu_state;
 
     // Doubly-linked "all live tasks" list. Threaded by these
     // dedicated pointers (NOT by `next`, which is already claimed
@@ -2300,7 +2306,11 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
     {
         Task* self = pcpu->current_task;
         if (self != nullptr && self->state == TaskState::Running)
+        {
             ::duetos::sync::LockdepHeldRestore(self->lockdep_held, self->lockdep_held_depth);
+            if (self->fpu_state != nullptr)
+                ::FpuRestoreXState(self->fpu_state, arch::FpuXFeatureMask());
+        }
         // Trampoline first-entry consumed the planted SchedCreate
         // stack frame — past this point, slot_top-16 (rbx slot) and
         // slot_top-24 (rbp slot) are general stack memory and the
@@ -2358,6 +2368,24 @@ extern "C" void SchedFinishTaskSwitch(u64 resumed_lock_rflags)
         WaitQueueWakeOneLocked(&g_reaper_wq);
     }
 }
+
+namespace
+{
+bool AllocFpuState(u8** out_alloc, u8** out_aligned)
+{
+    const u32 area_size = arch::FpuSaveAreaSize();
+    const u64 alloc_bytes = static_cast<u64>(area_size) + 63ull;
+    auto* raw = static_cast<u8*>(mm::KMalloc(alloc_bytes));
+    if (raw == nullptr)
+        return false;
+    const u64 aligned_addr = (reinterpret_cast<u64>(raw) + 63ull) & ~63ull;
+    auto* aligned = reinterpret_cast<u8*>(aligned_addr);
+    arch::FpuInitTaskArea(aligned);
+    *out_alloc = raw;
+    *out_aligned = aligned;
+    return true;
+}
+} // namespace
 
 void SchedInit()
 {
@@ -2417,6 +2445,10 @@ void SchedInit()
     boot_task->win32_last_error = 0;                 // ERROR_SUCCESS, per-thread Win32 slot
     boot_task->last_cpu = cpu::CurrentCpu()->cpu_id; // BSP pin — boot task only ever runs here
     boot_task->affinity_mask = kAffinityAll;         // unrestricted by default
+    if (!AllocFpuState(&boot_task->fpu_state_alloc, &boot_task->fpu_state))
+    {
+        PanicSched("KMalloc failed for boot task FPU state");
+    }
     // Boot task is the currently-running task on this CPU from the
     // moment SchedInit returns. Publish on_cpu=1 before any peer can
     // take a diagnostic snapshot; RELEASE pairs with TaskIsOnCpu's
@@ -2474,6 +2506,12 @@ void DestroyUnpublishedTask(Task* task)
         mm::FreeKernelStack(task->stack_base, task->stack_size);
         task->stack_base = nullptr;
         task->stack_size = 0;
+    }
+    if (task->fpu_state_alloc != nullptr)
+    {
+        mm::KFree(task->fpu_state_alloc);
+        task->fpu_state_alloc = nullptr;
+        task->fpu_state = nullptr;
     }
     task->process = nullptr;
     task->as = nullptr;
@@ -2749,6 +2787,13 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->seh_last_rip = 0;
     t->seh_repeat = 0;
     t->_pad_seh = 0;
+    if (!AllocFpuState(&t->fpu_state_alloc, &t->fpu_state))
+    {
+        KLOG_WARN("sched", "SchedCreateInternal: FPU XSAVE KMalloc failed");
+        mm::FreeKernelStack(stack, kKernelStackBytes);
+        mm::KFree(t);
+        return TaskCreateResult{false, 0};
+    }
     t->irq_depth = 0;
     t->hard_irq_depth = 0;
     // No breakpoints on a fresh task. DR7 = 0 disables every slot
@@ -3153,6 +3198,28 @@ void SchedSetUserGsOverride(Task* t, u64 gs_base)
         return;
     }
     t->user_gs_base_override = gs_base;
+}
+
+u64 SchedCurrentUserTebVa(bool* out_is_pe32)
+{
+    if (out_is_pe32 != nullptr)
+    {
+        *out_is_pe32 = false;
+    }
+    Task* self = CurrentTask();
+    if (self == nullptr)
+    {
+        return 0;
+    }
+    if (self->process != nullptr && out_is_pe32 != nullptr)
+    {
+        *out_is_pe32 = self->process->user_is_pe32;
+    }
+    if (self->user_gs_base_override != 0)
+    {
+        return self->user_gs_base_override;
+    }
+    return (self->process != nullptr) ? self->process->user_gs_base : 0;
 }
 
 bool TaskIsDead(const Task* t)
@@ -4024,6 +4091,8 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
         }
     }
 
+    if (prev->fpu_state != nullptr && prev->state != TaskState::Dead)
+        ::FpuSaveXState(prev->fpu_state, arch::FpuXFeatureMask());
     ContextSwitch(&prev->rsp, next->rsp);
     // When we return here, we're executing on a DIFFERENT task's
     // stack — whichever task got switched in to run us. The local
@@ -7972,6 +8041,12 @@ bool DriveServiceRuntimeMaintenance()
                                    "kernel-stack reclaim lost resumed-task IF", reclaim_rflags);
                 arch::Sti();
                 mm::FreeKernelStack(dead->stack_base, dead->stack_size);
+            }
+            if (dead->fpu_state_alloc != nullptr)
+            {
+                mm::KFree(dead->fpu_state_alloc);
+                dead->fpu_state_alloc = nullptr;
+                dead->fpu_state = nullptr;
             }
             mm::KFree(dead);
             SchedCpuIncReaped();

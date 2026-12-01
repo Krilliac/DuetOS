@@ -176,7 +176,10 @@ static unsigned long Win32PathPrefixA(const char* in, char* out, unsigned long o
     if (((letter >= 'A' && letter <= 'Z') || (letter >= 'a' && letter <= 'z')) && in[ci + 1] == ':')
     {
         char upper = (letter >= 'a' && letter <= 'z') ? (char)(letter - 'a' + 'A') : letter;
-        int idx = (upper < 'C') ? 0 : (upper - 'C');
+        /* DuetOS advertises X:\ in GetCurrentDirectoryW / GetTempPathW /
+         * GetModuleFileNameW as its primary system drive alias; map X: to
+         * /disk/0 alongside C: (consistent with CreateFileA/W). */
+        int idx = (upper < 'C' || upper == 'X') ? 0 : (upper - 'C');
         /* "/disk/<idx>" — single-digit suffices for our sane cap. */
         const char* prefix = "/disk/";
         unsigned long pi = 0;
@@ -203,12 +206,40 @@ static unsigned long Win32PathPrefixA(const char* in, char* out, unsigned long o
     return ci;
 }
 
-/* Normalize a Win32 path to the kernel's "/disk/N/..." form:
- *   - translate Win32 drive prefixes ("C:\\...", "\\?\C:\\..."),
- *   - translate '\\' to '/',
- *   - if the leaf component is a glob (contains '*' or '?'),
- *     strip it from `out` and copy it to `pattern_out` (capped).
- *
+int kernel32_path_has_dotdot(const char* s)
+{
+    if (s == (const char*)0)
+        return 1;
+    for (int i = 0; s[i] != '\0'; ++i)
+    {
+        const int at_seg = (i == 0 || s[i - 1] == '/' || s[i - 1] == '\\');
+        if (at_seg && s[i] == '.' && s[i + 1] == '.' && (s[i + 2] == '\0' || s[i + 2] == '/' || s[i + 2] == '\\'))
+            return 1;
+    }
+    return 0;
+}
+
+int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap)
+{
+    static const char kPrefix[] = "/disk/0/";
+    if (path == (const char*)0 || out == (char*)0 || path_len <= 0 || path[0] == '/' || path[0] == '\\')
+        return 0;
+    if (kernel32_path_has_dotdot(path))
+        return 0;
+    if (8 + path_len + 1 > out_cap)
+        return 0;
+    int k = 0;
+    for (int i = 0; i < 8; ++i)
+        out[k++] = kPrefix[i];
+    for (int i = 0; i < path_len && path[i] != '\0'; ++i)
+        out[k++] = (path[i] == '\\') ? '/' : path[i];
+    out[k] = '\0';
+    return k;
+}
+
+/* Normalise `in` into forward-slash DuetOS `out`:
+ *   "X:\foo\bar\*" -> out="/disk/0/foo/bar", pattern_out="*"
+ *   "*.txt"        -> out="/disk/0",         pattern_out="*.txt"
  * `pattern_out` may be NULL — caller doesn't care about the
  * pattern (no glob filtering). Cap at 63 bytes so the kernel's
  * path-copy buffer doesn't truncate the leaf. */
@@ -224,6 +255,11 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
     unsigned long ci = prefix_len;
     unsigned long last_sep = ci;
     int has_sep = (prefix_len > 0); /* "/disk/N" is itself a separator-bearing prefix. */
+    if (prefix_len > 0 && in[0] != '\0' && in[0] != '\\' && in[0] != '/' && ci + 1 < out_cap)
+    {
+        out[ci++] = '/';
+        last_sep = ci - 1;
+    }
     while (in[0] != '\0' && ci + 1 < out_cap)
     {
         char c = (in[0] == '\\') ? '/' : in[0];
@@ -243,7 +279,11 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
     if (has_sep)
     {
         const char* tail = out + last_sep + 1;
-        if (LeafIsGlob(tail))
+        if (tail[0] == '\0' && last_sep > 0)
+        {
+            out[last_sep] = '\0';
+        }
+        else if (LeafIsGlob(tail))
         {
             if (pattern_out && pat_cap > 0)
             {
@@ -254,6 +294,55 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
             }
             out[last_sep] = '\0';
         }
+        /* Relative current-dir forms (e.g. dot-backslash-star or dot-slash-sub)
+         * collapse to "." or "./sub"; map them to DuetOS's active FAT32 root
+         * "/disk/0" so tools like Ninja can enumerate the working directory. */
+        if (out[0] == '.' && out[1] == '\0' && out_cap >= 8)
+        {
+            static const char kDiskRoot[] = "/disk/0";
+            for (unsigned long k = 0; k < 8; ++k)
+                out[k] = kDiskRoot[k];
+        }
+        else if (out[0] == '.' && out[1] == '/' && !kernel32_path_has_dotdot(out))
+        {
+            char tmp_rel[64];
+            int rel_len = 0;
+            while (out[2 + rel_len] != '\0' && rel_len < 54)
+            {
+                tmp_rel[rel_len] = out[2 + rel_len];
+                ++rel_len;
+            }
+            tmp_rel[rel_len] = '\0';
+            if (rel_len == 0 && out_cap >= 8)
+            {
+                static const char kDiskRoot[] = "/disk/0";
+                for (unsigned long k = 0; k < 8; ++k)
+                    out[k] = kDiskRoot[k];
+            }
+            else if (rel_len > 0 && (unsigned long)(8 + rel_len + 1) <= out_cap)
+            {
+                char joined[64];
+                int jlen = kernel32_make_disk0_fallback(tmp_rel, rel_len, joined, (int)sizeof(joined));
+                if (jlen > 0 && (unsigned long)(jlen + 1) <= out_cap)
+                {
+                    for (int k = 0; k <= jlen; ++k)
+                        out[k] = joined[k];
+                }
+            }
+        }
+    }
+    else if (out[0] != '\0' && pattern_out && pat_cap > 0 && out_cap >= 8 && !kernel32_path_has_dotdot(out))
+    {
+        static const char kDiskRoot[] = "/disk/0";
+        if (!(out[0] == '.' && out[1] == '\0'))
+        {
+            unsigned long pi = 0;
+            for (; out[pi] != '\0' && pi + 1 < pat_cap; ++pi)
+                pattern_out[pi] = out[pi];
+            pattern_out[pi] = '\0';
+        }
+        for (unsigned long k = 0; k < 8; ++k)
+            out[k] = kDiskRoot[k];
     }
     return complete;
 }
@@ -384,18 +473,20 @@ static void FindSlotRelease(long long h)
     }
 }
 
-static void ZeroFileTime(struct Win32FileTime_t* ft)
+static void DefaultFileTime(struct Win32FileTime_t* ft)
 {
-    ft->dwLowDateTime = 0;
-    ft->dwHighDateTime = 0;
+    /* 2026-01-01T00:00:00Z FILETIME (0x01DC7AD0A8000000ULL) so build tools
+     * such as Ninja see a valid positive mtime instead of "missing" (0). */
+    ft->dwLowDateTime = 0xA8000000u;
+    ft->dwHighDateTime = 0x01DC7AD0u;
 }
 
 static void FillFindDataA(const struct Win32DirEntryReport_t* r, struct Win32FindDataA_t* fd)
 {
     fd->dwFileAttributes = r->attributes;
-    ZeroFileTime(&fd->ftCreationTime);
-    ZeroFileTime(&fd->ftLastAccessTime);
-    ZeroFileTime(&fd->ftLastWriteTime);
+    DefaultFileTime(&fd->ftCreationTime);
+    DefaultFileTime(&fd->ftLastAccessTime);
+    DefaultFileTime(&fd->ftLastWriteTime);
     fd->nFileSizeLow = (DWORD)(r->size_bytes & 0xFFFFFFFFULL);
     fd->nFileSizeHigh = (DWORD)((r->size_bytes >> 32) & 0xFFFFFFFFULL);
     fd->dwReserved0 = 0;
@@ -409,9 +500,9 @@ static void FillFindDataA(const struct Win32DirEntryReport_t* r, struct Win32Fin
 static void FillFindDataW(const struct Win32DirEntryReport_t* r, struct Win32FindDataW_t* fd)
 {
     fd->dwFileAttributes = r->attributes;
-    ZeroFileTime(&fd->ftCreationTime);
-    ZeroFileTime(&fd->ftLastAccessTime);
-    ZeroFileTime(&fd->ftLastWriteTime);
+    DefaultFileTime(&fd->ftCreationTime);
+    DefaultFileTime(&fd->ftLastAccessTime);
+    DefaultFileTime(&fd->ftLastWriteTime);
     fd->nFileSizeLow = (DWORD)(r->size_bytes & 0xFFFFFFFFULL);
     fd->nFileSizeHigh = (DWORD)((r->size_bytes >> 32) & 0xFFFFFFFFULL);
     fd->dwReserved0 = 0;
@@ -438,6 +529,57 @@ static long long FindWalkUntilMatch(long long h, const char* pattern, struct Win
     }
 }
 
+static long long FindOpenFirstMatch(char* kpath, char* pattern, unsigned long pat_cap,
+                                    struct Win32DirEntryReport_t* out_entry)
+{
+    long long h = DirOpenSyscall(kpath);
+    if (h < 0 && kpath[0] != '/' && !kernel32_path_has_dotdot(kpath))
+    {
+        int len = 0;
+        while (kpath[len] != '\0')
+            ++len;
+        char disk0_buf[64];
+        int dlen = kernel32_make_disk0_fallback(kpath, len, disk0_buf, (int)sizeof(disk0_buf));
+        if (dlen > 0)
+        {
+            h = DirOpenSyscall(disk0_buf);
+            if (h >= 0)
+            {
+                for (int i = 0; i <= dlen; ++i)
+                    kpath[i] = disk0_buf[i];
+            }
+        }
+    }
+    if (h < 0 && pattern[0] == '\0' && !kernel32_path_has_dotdot(kpath))
+    {
+        int last_sep = -1;
+        for (int i = 0; kpath[i] != '\0'; ++i)
+        {
+            if (kpath[i] == '/')
+                last_sep = i;
+        }
+        if (last_sep >= 0 && kpath[last_sep + 1] != '\0')
+        {
+            unsigned long pi = 0;
+            const char* tail = kpath + last_sep + 1;
+            for (; tail[pi] != '\0' && pi + 1 < pat_cap; ++pi)
+                pattern[pi] = tail[pi];
+            pattern[pi] = '\0';
+            kpath[last_sep == 0 ? 1 : last_sep] = '\0';
+            h = DirOpenSyscall(kpath);
+        }
+    }
+    if (h < 0)
+        return -1;
+    long long rc = FindWalkUntilMatch(h, pattern, out_entry);
+    if (rc != 1)
+    {
+        FindClose((HANDLE)h);
+        return -1;
+    }
+    return h;
+}
+
 __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
 {
     if (path == (const char*)0 || find_data == (void*)0)
@@ -447,12 +589,9 @@ __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
     NormalizePathA(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
-    long long h = DirOpenSyscall(kpath);
-    if (h < 0)
-        return (HANDLE)(long long)-1;
     struct Win32DirEntryReport_t r;
-    long long rc = FindWalkUntilMatch(h, pattern, &r);
-    if (rc != 1)
+    long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
+    if (h < 0)
         return (HANDLE)(long long)-1;
     FillFindDataA(&r, (struct Win32FindDataA_t*)find_data);
     FindSlotInstall(h, pattern);
@@ -468,16 +607,33 @@ __declspec(dllexport) HANDLE FindFirstFileW(const wchar_t16* path, void* find_da
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
     NormalizePathW(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
-    long long h = DirOpenSyscall(kpath);
-    if (h < 0)
-        return (HANDLE)(long long)-1;
     struct Win32DirEntryReport_t r;
-    long long rc = FindWalkUntilMatch(h, pattern, &r);
-    if (rc != 1)
+    long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
+    if (h < 0)
         return (HANDLE)(long long)-1;
     FillFindDataW(&r, (struct Win32FindDataW_t*)find_data);
     FindSlotInstall(h, pattern);
     return (HANDLE)h;
+}
+
+__declspec(dllexport) HANDLE FindFirstFileExA(const char* lpFileName, int fInfoLevelId, void* lpFindFileData,
+                                              int fSearchOp, void* lpSearchFilter, DWORD dwAdditionalFlags)
+{
+    (void)fInfoLevelId;
+    (void)fSearchOp;
+    (void)lpSearchFilter;
+    (void)dwAdditionalFlags;
+    return FindFirstFileA(lpFileName, lpFindFileData);
+}
+
+__declspec(dllexport) HANDLE FindFirstFileExW(const wchar_t16* lpFileName, int fInfoLevelId, void* lpFindFileData,
+                                              int fSearchOp, void* lpSearchFilter, DWORD dwAdditionalFlags)
+{
+    (void)fInfoLevelId;
+    (void)fSearchOp;
+    (void)lpSearchFilter;
+    (void)dwAdditionalFlags;
+    return FindFirstFileW(lpFileName, lpFindFileData);
 }
 
 __declspec(dllexport) BOOL FindNextFileA(HANDLE h, void* find_data)
@@ -663,13 +819,17 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     int have_bundle = 0;
     win32_extract_stdio_bundle(lpStartupInfo, bInheritHandles, &bundle, &have_bundle);
 
+    long long has_cmdline = (lpCommandLine != (char*)0 && lpCommandLine[0] != '\0') ? 1LL : 0LL;
+    long long cmdline_arg = has_cmdline ? (long long)lpCommandLine : 0LL;
+
     long long pid;
     if (have_bundle)
     {
+        register long long r10_reg __asm__("r10") = cmdline_arg;
         __asm__ volatile("int $0x80"
                          : "=a"(pid)
                          : "a"((long long)190), /* SYS_PROCESS_SPAWN_EX */
-                           "D"((long long)path), "S"((long long)0), "d"((long long)&bundle)
+                           "D"((long long)path), "S"(has_cmdline), "d"((long long)&bundle), "r"(r10_reg)
                          : "memory");
     }
     else
@@ -677,7 +837,7 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
         __asm__ volatile("int $0x80"
                          : "=a"(pid)
                          : "a"((long long)158), /* SYS_PROCESS_SPAWN */
-                           "D"((long long)path), "S"((long long)0)
+                           "D"((long long)path), "S"(has_cmdline), "d"(cmdline_arg)
                          : "memory");
     }
     if (pid < 0)
@@ -707,8 +867,18 @@ __declspec(dllexport) BOOL CreateProcessW(const wchar_t16* lpApplicationName, wc
     if (!Win32ExtractCreateProcessExecutableW((const unsigned short*)lpApplicationName,
                                               (const unsigned short*)lpCommandLine, path, sizeof(path)))
         return 0;
-    return CreateProcessA(path, (char*)0, lpProcessAttributes, lpThreadAttributes, bInheritHandles, dwCreationFlags,
-                          lpEnvironment, (const char*)0, lpStartupInfo, lpProcessInformation);
+    char cmdline[384];
+    cmdline[0] = '\0';
+    if (lpCommandLine != (wchar_t16*)0)
+    {
+        int i = 0;
+        for (; i < 383 && lpCommandLine[i] != 0; ++i)
+            cmdline[i] = (char)(lpCommandLine[i] <= 0x7Fu ? lpCommandLine[i] : '?');
+        cmdline[i] = '\0';
+    }
+    return CreateProcessA(path, cmdline[0] != '\0' ? cmdline : (char*)0, lpProcessAttributes, lpThreadAttributes,
+                          bInheritHandles, dwCreationFlags, lpEnvironment, (const char*)0, lpStartupInfo,
+                          lpProcessInformation);
 }
 
 __declspec(dllexport) BOOL CopyFileA(const char* src, const char* dst, BOOL fail_if_exists)
@@ -817,10 +987,33 @@ __declspec(dllexport) BOOL MoveFileW(const wchar_t16* src, const wchar_t16* dst)
     return MoveFileA(ascii_src, ascii_dst);
 }
 
-__declspec(dllexport) DWORD GetFileAttributesA(const char* path)
+struct Win32FileAttributeData_t
+{
+    DWORD dwFileAttributes;
+    struct Win32FileTime_t ftCreationTime;
+    struct Win32FileTime_t ftLastAccessTime;
+    struct Win32FileTime_t ftLastWriteTime;
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+};
+_Static_assert(sizeof(struct Win32FileAttributeData_t) == 36, "WIN32_FILE_ATTRIBUTE_DATA must be 36 bytes");
+
+static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* info56)
+{
+    long long status;
+    register long long r10 __asm__("r10") = 56;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)151), /* SYS_FILE_QUERY_ATTRIBUTES */
+                       "D"((long long)kpath), "S"((long long)len), "d"((long long)info56), "r"(r10)
+                     : "memory");
+    return status;
+}
+
+static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
 {
     if (path == (const char*)0)
-        return 0xFFFFFFFFu;
+        return 0;
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
@@ -829,22 +1022,78 @@ __declspec(dllexport) DWORD GetFileAttributesA(const char* path)
     while (kpath[len] != '\0' && len < 255)
         ++len;
     if (len == 0)
-        return 0xFFFFFFFFu;
-    /* SYS_FILE_QUERY_ATTRIBUTES = 151. Out buffer is the
-     * FILE_NETWORK_OPEN_INFORMATION layout — 56 bytes; we only
-     * read the FileAttributes DWORD at offset 48. */
-    unsigned char info[56];
-    for (unsigned long i = 0; i < sizeof(info); ++i)
+        return 0;
+    for (unsigned long i = 0; i < 56; ++i)
         info[i] = 0;
-    long long status;
-    register long long r10 __asm__("r10") = (long long)sizeof(info);
-    __asm__ volatile("int $0x80"
-                     : "=a"(status)
-                     : "a"((long long)151), "D"((long long)kpath), "S"((long long)len), "d"((long long)info), "r"(r10)
-                     : "memory");
-    if (status != 0)
+    if (QueryAttrsSyscall(kpath, len, info) == 0)
+        return 1;
+    char disk_path[256];
+    const int dlen = kernel32_make_disk0_fallback(kpath, len, disk_path, (int)sizeof(disk_path));
+    if (dlen > 0 && QueryAttrsSyscall(disk_path, dlen, info) == 0)
+        return 1;
+    return 0;
+}
+
+__declspec(dllexport) DWORD GetFileAttributesA(const char* path)
+{
+    unsigned char info[56];
+    if (!QueryNetworkOpenInfoA(path, info))
         return 0xFFFFFFFFu; /* not found / no read permission */
     return *(unsigned*)(info + 48);
+}
+
+__declspec(dllexport) BOOL GetFileAttributesExA(const char* lpFileName, int fInfoLevelId, void* lpFileInformation)
+{
+    if (lpFileName == (const char*)0 || lpFileInformation == (void*)0 || fInfoLevelId != 0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    unsigned char info[56];
+    if (!QueryNetworkOpenInfoA(lpFileName, info))
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
+        return 0;
+    }
+    struct Win32FileAttributeData_t* out = (struct Win32FileAttributeData_t*)lpFileInformation;
+    out->dwFileAttributes = *(unsigned*)(info + 48);
+    /* Ninja and similar build tools treat zero mtime as "missing"; synthesize
+     * 2026-01-01T00:00:00Z when the filesystem provides no timestamps. */
+    const unsigned long long wtime = *(unsigned long long*)(info + 16);
+    const unsigned long long fallback_ft = 0x01DC7AD0A8000000ULL;
+    const unsigned long long ctime = *(unsigned long long*)(info + 0);
+    const unsigned long long atime = *(unsigned long long*)(info + 8);
+    const unsigned long long use_c = ctime ? ctime : fallback_ft;
+    const unsigned long long use_a = atime ? atime : fallback_ft;
+    const unsigned long long use_w = wtime ? wtime : fallback_ft;
+    out->ftCreationTime.dwLowDateTime = (DWORD)(use_c & 0xFFFFFFFFu);
+    out->ftCreationTime.dwHighDateTime = (DWORD)(use_c >> 32);
+    out->ftLastAccessTime.dwLowDateTime = (DWORD)(use_a & 0xFFFFFFFFu);
+    out->ftLastAccessTime.dwHighDateTime = (DWORD)(use_a >> 32);
+    out->ftLastWriteTime.dwLowDateTime = (DWORD)(use_w & 0xFFFFFFFFu);
+    out->ftLastWriteTime.dwHighDateTime = (DWORD)(use_w >> 32);
+    out->nFileSizeLow = *(unsigned*)(info + 40);
+    out->nFileSizeHigh = *(unsigned*)(info + 44);
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetFileAttributesExW(const wchar_t16* lpFileName, int fInfoLevelId, void* lpFileInformation)
+{
+    if (lpFileName == (const WCHAR_t*)0 || lpFileInformation == (void*)0 || fInfoLevelId != 0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    char ascii[256];
+    int i = 0;
+    while (i < 255 && lpFileName[i] != 0)
+    {
+        unsigned short c = lpFileName[i];
+        ascii[i] = (c <= 0x7F) ? (char)c : '?';
+        ++i;
+    }
+    ascii[i] = '\0';
+    return GetFileAttributesExA(ascii, fInfoLevelId, lpFileInformation);
 }
 
 __declspec(dllexport) DWORD GetFileAttributesW(const wchar_t16* path)
@@ -1200,25 +1449,45 @@ __declspec(dllexport) BOOL SetCurrentDirectoryW(const wchar_t16* path)
 __declspec(dllexport) DWORD GetFullPathNameA(const char* lpFileName, DWORD nBufferLength, char* lpBuffer,
                                              char** lpFilePart)
 {
-    (void)lpFilePart;
-    if (lpFileName == (const char*)0 || lpBuffer == (char*)0)
+    if (lpFileName == (const char*)0)
         return 0;
     int srclen = 0;
     while (lpFileName[srclen] != 0)
         ++srclen;
-    int add_drive = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/')) ? 2 : 0;
-    DWORD needed = (DWORD)(srclen + 1 + add_drive);
-    if (needed > nBufferLength)
+    const int has_drive =
+        (srclen >= 2 &&
+         ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')) &&
+         lpFileName[1] == ':');
+    const int starts_sep = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/'));
+    const int prefix_len = has_drive ? 0 : (starts_sep ? 2 : 3);
+    DWORD needed = (DWORD)(srclen + 1 + prefix_len);
+    if (lpBuffer == (char*)0 || needed > nBufferLength)
         return needed;
     int j = 0;
-    if (add_drive)
+    if (prefix_len >= 2)
     {
-        lpBuffer[j++] = 'C';
+        lpBuffer[j++] = 'X';
         lpBuffer[j++] = ':';
+        if (prefix_len == 3)
+            lpBuffer[j++] = '\\';
     }
+    int last_sep = (prefix_len > 0) ? (j - 1) : -1;
     for (int i = 0; i < srclen; ++i)
+    {
+        if (lpFileName[i] == '\\' || lpFileName[i] == '/')
+            last_sep = j;
+        else if (has_drive && i == 1 && lpFileName[1] == ':')
+            last_sep = j;
         lpBuffer[j++] = lpFileName[i];
+    }
     lpBuffer[j] = 0;
+    if (lpFilePart != (char**)0)
+    {
+        if (last_sep >= 0 && lpBuffer[last_sep + 1] != 0)
+            *lpFilePart = lpBuffer + last_sep + 1;
+        else
+            *lpFilePart = (char*)0;
+    }
     return (DWORD)j;
 }
 
@@ -2576,6 +2845,88 @@ __declspec(dllexport) BOOL SetFileInformationByHandle(HANDLE hFile, int FileInfo
         SetLastError(50 /* ERROR_NOT_SUPPORTED */);
     else
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+    return 0;
+}
+
+__declspec(dllexport) DWORD GetTempPath2A(DWORD cb, char* out)
+{
+    return GetTempPathA(cb, out);
+}
+
+__declspec(dllexport) DWORD GetTempPath2W(DWORD cb, wchar_t16* out)
+{
+    return GetTempPathW(cb, out);
+}
+
+__declspec(dllexport) BOOL IsDBCSLeadByteEx(unsigned int CodePage, unsigned char TestChar)
+{
+    (void)CodePage;
+    (void)TestChar;
+    return 0;
+}
+
+__declspec(dllexport) void SetFileApisToOEM(void) {}
+
+__declspec(dllexport) void SetFileApisToANSI(void) {}
+
+__declspec(dllexport) BOOL FileTimeToDosDateTime(const void* lpFileTime, unsigned short* lpFatDate,
+                                                 unsigned short* lpFatTime)
+{
+    (void)lpFileTime;
+    /* 2024-01-01 00:00:00 in DOS FAT date/time format */
+    if (lpFatDate != (unsigned short*)0)
+        *lpFatDate = (unsigned short)(((2024u - 1980u) << 9) | (1u << 5) | 1u);
+    if (lpFatTime != (unsigned short*)0)
+        *lpFatTime = 0u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL DosDateTimeToFileTime(unsigned short wFatDate, unsigned short wFatTime, void* lpFileTime)
+{
+    (void)wFatDate;
+    (void)wFatTime;
+    if (lpFileTime != (void*)0)
+    {
+        unsigned long long* ft = (unsigned long long*)lpFileTime;
+        *ft = 0x01DA43B5DC9E0000ULL;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL CreateHardLinkW(const wchar_t16* lpFileName, const wchar_t16* lpExistingFileName, void* sa)
+{
+    (void)lpFileName;
+    (void)lpExistingFileName;
+    (void)sa;
+    SetLastError(50 /* ERROR_NOT_SUPPORTED */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL MoveFileWithProgressW(const wchar_t16* lpExistingFileName, const wchar_t16* lpNewFileName,
+                                                 void* lpProgressRoutine, void* lpData, DWORD dwFlags)
+{
+    (void)lpProgressRoutine;
+    (void)lpData;
+    (void)dwFlags;
+    return MoveFileW(lpExistingFileName, lpNewFileName);
+}
+
+__declspec(dllexport) HANDLE FindFirstStreamW(const wchar_t16* lpFileName, int InfoLevel, void* lpFindStreamData,
+                                              DWORD dwFlags)
+{
+    (void)lpFileName;
+    (void)InfoLevel;
+    (void)lpFindStreamData;
+    (void)dwFlags;
+    SetLastError(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
+    return (HANDLE)(long long)-1;
+}
+
+__declspec(dllexport) BOOL FindNextStreamW(HANDLE hFindStream, void* lpFindStreamData)
+{
+    (void)hFindStream;
+    (void)lpFindStreamData;
+    SetLastError(38 /* ERROR_HANDLE_EOF */);
     return 0;
 }
 #endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */

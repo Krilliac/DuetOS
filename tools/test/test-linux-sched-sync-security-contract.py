@@ -271,8 +271,29 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
 
     def test_h3_user_task_creation_bounded_and_oom_fail_closed(self) -> None:
         internal = function_body(self.sched, r"TaskCreateResult\s+SchedCreateInternal")
-        self.assertEqual(internal.count("if (process != nullptr)"), 3)
-        self.assertEqual(internal.count("KLOG_WARN("), 3)
+        free_stack = "mm::FreeKernelStack(stack, kKernelStackBytes);"
+        free_task = "mm::KFree(t);"
+        failed = "return TaskCreateResult{false, 0};"
+        for condition, cleanup in (
+            ("t == nullptr", ()),
+            ("stack == nullptr", (free_task,)),
+            ("!MintTaskId(&t->id)", (free_stack, free_task)),
+            ("!AllocFpuState(&t->fpu_state_alloc, &t->fpu_state)", (free_stack, free_task)),
+        ):
+            with self.subTest(condition=condition):
+                start = internal.index(f"if ({condition})")
+                opening = internal.index("{", start)
+                end = matching(internal, opening, "{", "}")
+                branch = internal[opening + 1:end]
+                if condition.startswith("!AllocFpuState"):
+                    self.assertNotIn("DebugPanicOrWarn", branch)
+                else:
+                    self.assertRegex(branch, r"if \(process != nullptr\)\s*KLOG_WARN\([^;]+;\s*"
+                                             r"else\s*core::DebugPanicOrWarn\(")
+                require_order(branch, "KLOG_WARN(", *cleanup, failed)
+                self.assertTrue(branch.rstrip().endswith(failed))
+                for publish in ("prepare(t,", "PublishCreatedTask(", "AllTasksLink(", "t->published = true"):
+                    self.assertNotIn(publish, internal[:end])
 
         create_user = function_body(self.sched, r"TaskCreateResult\s+CreateUserTask")
         require_order(

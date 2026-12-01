@@ -2979,7 +2979,9 @@ namespace
 {
 using duetos::arch::SerialWrite;
 using duetos::arch::SerialWriteHex;
-char g_peexec_path[64] = {0};
+char g_peexec_path[128] = {0};
+char g_peexec_args[256] = {0};
+char g_peexec_cmdline[384] = {0};
 
 void PeexecDeferredTask(void*)
 {
@@ -3100,10 +3102,11 @@ void PeexecDeferredTask(void*)
     SerialWriteHex(static_cast<duetos::u64>(rn));
     SerialWrite("\n");
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
-    const auto pid = duetos::core::SpawnPeFile(g_peexec_path, peexec_buf, static_cast<duetos::u64>(rn),
-                                               duetos::core::CapSetTrusted(), duetos::fs::RamfsTrustedRoot(),
-                                               duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted,
-                                               duetos::core::CapSetTrusted(), peexec_volume, g_peexec_path);
+    const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
+    const auto pid = duetos::core::SpawnPeFile(
+        g_peexec_path, peexec_buf, static_cast<duetos::u64>(rn), duetos::core::CapSetTrusted(),
+        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted,
+        duetos::core::CapSetTrusted(), peexec_volume, g_peexec_path, nullptr, nullptr, opt_cmdline);
     // SpawnPeFile has copied the image into the child's address space;
     // the read buffer is no longer needed.
     duetos::mm::KFree(peexec_buf);
@@ -4333,32 +4336,97 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     if (cmdline != nullptr)
     {
         namespace fat = duetos::fs::fat32;
-        const char* kkey = "peexec=";
-        const char* hit = nullptr;
-        for (const char* p = cmdline; *p != '\0'; ++p)
+        auto find_param = [&](const char* key) -> const char*
         {
-            duetos::u32 i = 0;
-            while (kkey[i] != '\0' && p[i] == kkey[i])
+            for (const char* p = cmdline; *p != '\0'; ++p)
             {
-                ++i;
+                if (p != cmdline && p[-1] != ' ' && p[-1] != '\t')
+                    continue;
+                duetos::u32 i = 0;
+                while (key[i] != '\0' && p[i] == key[i])
+                    ++i;
+                if (key[i] == '\0')
+                    return p + i;
             }
-            if (kkey[i] == '\0')
-            {
-                hit = p + i;
-                break;
-            }
-        }
+            return nullptr;
+        };
+        const char* hit = find_param("peexec=");
         if (hit != nullptr)
         {
             duetos::u32 n = 0;
-            while (n < sizeof(g_peexec_path) - 1 && hit[n] != '\0' && hit[n] != ' ')
+            while (n < sizeof(g_peexec_path) - 1 && hit[n] != '\0' && hit[n] != ' ' && hit[n] != '\t')
             {
                 g_peexec_path[n] = hit[n];
                 ++n;
             }
             g_peexec_path[n] = '\0';
+
+            g_peexec_args[0] = '\0';
+            g_peexec_cmdline[0] = '\0';
+            const char* ahit = find_param("peexec_args=");
+            if (ahit != nullptr && *ahit != '\0')
+            {
+                duetos::u32 an = 0;
+                if (*ahit == '"')
+                {
+                    ++ahit;
+                    while (*ahit != '\0' && *ahit != '"' && an < sizeof(g_peexec_args) - 1)
+                    {
+                        if (*ahit == '\\' && ahit[1] == '"')
+                            ++ahit;
+                        g_peexec_args[an++] = *ahit++;
+                    }
+                }
+                else
+                {
+                    auto hex_nibble = [](char c) -> int
+                    {
+                        if (c >= '0' && c <= '9')
+                            return c - '0';
+                        if (c >= 'a' && c <= 'f')
+                            return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F')
+                            return c - 'A' + 10;
+                        return -1;
+                    };
+                    while (*ahit != '\0' && *ahit != ' ' && *ahit != '\t' && an < sizeof(g_peexec_args) - 1)
+                    {
+                        if (ahit[0] == '%' && ahit[1] != '\0' && ahit[2] != '\0')
+                        {
+                            const int hi = hex_nibble(ahit[1]);
+                            const int lo = hex_nibble(ahit[2]);
+                            if (hi >= 0 && lo >= 0 && ((hi << 4) | lo) != 0)
+                            {
+                                g_peexec_args[an++] = static_cast<char>((hi << 4) | lo);
+                                ahit += 3;
+                                continue;
+                            }
+                        }
+                        g_peexec_args[an++] = *ahit++;
+                    }
+                }
+                g_peexec_args[an] = '\0';
+                if (an > 0)
+                {
+                    duetos::u32 cn = 0;
+                    for (duetos::u32 i = 0; g_peexec_path[i] != '\0' && cn < sizeof(g_peexec_cmdline) - 1; ++i)
+                        g_peexec_cmdline[cn++] = g_peexec_path[i];
+                    if (cn + 1 < sizeof(g_peexec_cmdline))
+                        g_peexec_cmdline[cn++] = ' ';
+                    for (duetos::u32 i = 0; g_peexec_args[i] != '\0' && cn < sizeof(g_peexec_cmdline) - 1; ++i)
+                        g_peexec_cmdline[cn++] = g_peexec_args[i];
+                    g_peexec_cmdline[cn] = '\0';
+                }
+            }
+
             SerialWrite("[peexec] boot-run path=");
             SerialWrite(g_peexec_path);
+            if (g_peexec_cmdline[0] != '\0')
+            {
+                SerialWrite(" cmdline=\"");
+                SerialWrite(g_peexec_cmdline);
+                SerialWrite("\"");
+            }
             SerialWrite(" (deferred — waiting for async storage)\n");
             // MUST NOT block here: storage (nvme/ahci) only enumerates
             // AFTER this bringup returns, so polling for FAT on this

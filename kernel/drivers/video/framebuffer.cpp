@@ -1256,6 +1256,47 @@ void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg)
     }
 }
 
+void FramebufferDrawCharTransparent(u32 x, u32 y, char ch, u32 fg)
+{
+    if (!g_available || x >= g_info.width || y >= g_info.height)
+    {
+        return;
+    }
+    const u32 max_rows = (kGlyphHeight < g_info.height - y) ? kGlyphHeight : (g_info.height - y);
+    const u32 max_cols = (kGlyphWidth < g_info.width - x) ? kGlyphWidth : (g_info.width - x);
+    const u8* glyph = Font8x8Lookup(ch);
+    for (u32 row = 0; row < max_rows; ++row)
+    {
+        const u8 bits = glyph[row];
+        for (u32 col = 0; col < max_cols; ++col)
+        {
+            if ((bits & (0x80U >> col)) != 0)
+            {
+                FramebufferPutPixel(x + col, y + row, fg);
+            }
+        }
+    }
+}
+
+void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg)
+{
+    if (!g_available || text == nullptr)
+    {
+        return;
+    }
+    u32 cx = x;
+    while (*text != '\0')
+    {
+        if (cx >= g_info.width || kGlyphWidth > g_info.width - cx)
+        {
+            break;
+        }
+        FramebufferDrawCharTransparent(cx, y, *text, fg);
+        cx += kGlyphWidth;
+        ++text;
+    }
+}
+
 namespace
 {
 // Render one 8x8 glyph at (x, y) with each source pixel as a

@@ -23,12 +23,63 @@
 #include "host_test_helper.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 using namespace duetos::loader::delayimp;
 using duetos::u32;
 using duetos::u64;
 using duetos::u8;
+
+// Unit boundary: supply the post-ParseHeaders view of one mapped section.
+// The directory sizes and descriptors themselves are wire bytes. The walk,
+// string bounding, and name comparison are compiled from pe_loader.cpp.
+namespace
+{
+constexpr u32 kSectionRva = 0x1000, kSectionFile = 0x100;
+constexpr u32 kDirEntryImport = 1, kDirEntryDelayImport = 13;
+constexpr u32 kImportDescriptorSize = 20, kMaxImportDescriptors = 64;
+struct PeHeaders
+{
+};
+enum class PeStatus
+{
+    Ok,
+    ImportsPresent,
+    TlsPresent
+};
+PeStatus ParseHeaders(const u8*, u64, PeHeaders&)
+{
+    return PeStatus::Ok;
+}
+using PeImportDllFn = bool (*)(const char*, void*);
+struct PeDataDir
+{
+    u32 rva, size;
+};
+
+u32 LeU32(const u8* p)
+{
+    return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
+}
+PeDataDir ReadDataDir(const u8* file, u64 size, const PeHeaders&, u64 idx)
+{
+    if (idx >= size / 8)
+        return {};
+    return {LeU32(file + idx * 8), LeU32(file + idx * 8 + 4)};
+}
+u64 RvaToFile(const u8*, u64 size, const PeHeaders&, u32 rva)
+{
+    if (rva < kSectionRva)
+        return ~u64{0};
+    const u64 offset = kSectionFile + u64(rva - kSectionRva);
+    return offset < size ? offset : ~u64{0};
+}
+
+#include "pe_bounded_cstring.inc"
+#include "pe_enum_import_dlls.inc"
+#include "pe_imports_dll.inc"
+} // namespace
 
 namespace
 {
@@ -59,10 +110,59 @@ std::vector<u8> MakeTable(u32 n)
     return buf;
 }
 
+void PutDirectory(std::vector<u8>& file, bool delay, u32 table, u32 strings, const char* first, const char* second)
+{
+    const u32 stride = delay ? kDelayDescriptorSize : kImportDescriptorSize;
+    const u32 directory = (delay ? kDirEntryDelayImport : kDirEntryImport) * 8;
+    PutLe32(file, directory, kSectionRva + table);
+    PutLe32(file, directory + 4, stride);
+
+    const char* names[] = {first, second};
+    for (u32 i = 0; i < 2; ++i)
+    {
+        const u32 desc = kSectionFile + table + i * stride;
+        const u32 name = strings + i * 0x20;
+        std::memcpy(file.data() + kSectionFile + name, names[i], std::strlen(names[i]) + 1);
+        PutLe32(file, desc + (delay ? 4 : 12), kSectionRva + name);
+        if (delay)
+        {
+            PutLe32(file, desc, kDelayAttrRva);
+            PutLe32(file, desc + 12, kSectionRva + 0xc0);
+        }
+        PutLe32(file, desc + 16, kSectionRva + 0xe0);
+    }
+}
+
+void CheckDirectories()
+{
+    std::vector<u8> file(0x300, 0);
+    PutDirectory(file, false, 0, 0x100, "KeRnEl32.DlL", "UsEr32.dLl");
+    PutDirectory(file, true, 0x40, 0x140, "AdVaPi32.dLl", "VErSiOn.DLL");
+    auto imports = [&](const char* name) { return PeImportsDll(file.data(), file.size(), name); };
+    EXPECT_TRUE(imports("kernel32.dll"));
+    EXPECT_TRUE(imports("ADVAPI32.DLL"));
+    EXPECT_FALSE(imports("KERNEL32"));
+    EXPECT_FALSE(imports("KERNEL32.DLL.EXTRA"));
+    // Change only the declared byte count. The second descriptor and DLL
+    // name remain readable in the section in all three cases.
+    for (bool delay : {false, true})
+    {
+        const u32 directory = (delay ? kDirEntryDelayImport : kDirEntryImport) * 8;
+        const u32 stride = delay ? kDelayDescriptorSize : kImportDescriptorSize;
+        const char* outside = delay ? "version.dll" : "USER32.DLL";
+        EXPECT_FALSE(imports(outside));
+        PutLe32(file, directory + 4, 2 * stride - 1);
+        EXPECT_FALSE(imports(outside));
+        PutLe32(file, directory + 4, 2 * stride);
+        EXPECT_TRUE(imports(outside));
+    }
+}
+
 } // namespace
 
 int main()
 {
+    CheckDirectories();
     // ---- DelayTableInBounds -------------------------------------
     // Happy path: a 64-byte directory inside a 4 KiB file.
     EXPECT_TRUE(DelayTableInBounds(/*tbl_off=*/512, /*dir_size=*/64, /*file_len=*/4096));

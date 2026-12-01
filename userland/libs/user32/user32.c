@@ -527,12 +527,137 @@ __declspec(dllexport) BOOL PostThreadMessageW(DWORD tid, UINT msg, WPARAM w, LPA
 {
     return PostThreadMessageA(tid, msg, w, l);
 }
+/* Lightweight user-mode child-control table: WS_CHILD controls live inside
+ * their parent window rather than consuming top-level compositor desktop slots
+ * (kMaxWindowsPerProcess = 8). This lets real multi-control Win32 dialogs
+ * (e.g. 7-Zip progress & password dialogs) create 20+ controls cleanly and
+ * paint them directly into their parent dialog's client area. */
+#define USER32_CHILD_HANDLE_BASE 0x7F000001ULL
+#define USER32_CHILD_MAX 128
+#define USER32_CHILD_KIND_OTHER 0
+#define USER32_CHILD_KIND_BUTTON 1
+#define USER32_CHILD_KIND_EDIT 2
+#define USER32_CHILD_KIND_STATIC 3
+#define USER32_CHILD_KIND_PROGRESS 4
+
+struct user32_child_ctrl
+{
+    int in_use;
+    int visible;
+    int kind;
+    int ctrl_id;
+    int x, y, w, h;
+    DWORD style;
+    DWORD exstyle;
+    long long userdata;
+    HANDLE parent;
+    WNDPROC wndproc;
+    char text[128];
+};
+
+static struct user32_child_ctrl s_child_ctrls[USER32_CHILD_MAX];
+
+static int user32_child_ascii_ieq(const char* a, const char* b)
+{
+    if (!a || !b)
+        return 0;
+    while (*a && *b)
+    {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb)
+            return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int user32_child_classify(const char* cls)
+{
+    if (!cls)
+        return USER32_CHILD_KIND_OTHER;
+    if (user32_child_ascii_ieq(cls, "BUTTON"))
+        return USER32_CHILD_KIND_BUTTON;
+    if (user32_child_ascii_ieq(cls, "EDIT"))
+        return USER32_CHILD_KIND_EDIT;
+    if (user32_child_ascii_ieq(cls, "STATIC"))
+        return USER32_CHILD_KIND_STATIC;
+    if (user32_child_ascii_ieq(cls, "msctls_progress32"))
+        return USER32_CHILD_KIND_PROGRESS;
+    return USER32_CHILD_KIND_OTHER;
+}
+
+static int user32_child_slot(HANDLE h)
+{
+    unsigned long long raw = (unsigned long long)h;
+    if (raw < USER32_CHILD_HANDLE_BASE || raw >= USER32_CHILD_HANDLE_BASE + USER32_CHILD_MAX)
+        return -1;
+    int slot = (int)(raw - USER32_CHILD_HANDLE_BASE);
+    return s_child_ctrls[slot].in_use ? slot : -1;
+}
+
+static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y, int w, int h,
+                                  HANDLE parent, HANDLE menu)
+{
+    int slot = -1;
+    for (int i = 0; i < USER32_CHILD_MAX; ++i)
+    {
+        if (!s_child_ctrls[i].in_use)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+        return (HANDLE)0;
+    struct user32_child_ctrl* c = &s_child_ctrls[slot];
+    c->in_use = 1;
+    c->visible = ((style & 0x10000000u /* WS_VISIBLE */) != 0) ? 1 : 0;
+    c->kind = user32_child_classify(cls);
+    c->ctrl_id = (int)(unsigned long long)menu;
+    c->x = x;
+    c->y = y;
+    c->w = w;
+    c->h = h;
+    c->style = style;
+    c->exstyle = ex;
+    c->userdata = 0;
+    c->parent = parent;
+    c->wndproc = cls ? user32_class_lookup(cls) : (WNDPROC)0;
+    unsigned ti = 0;
+    if (name)
+    {
+        while (name[ti] != '\0' && ti + 1 < sizeof(c->text))
+        {
+            c->text[ti] = name[ti];
+            ++ti;
+        }
+    }
+    c->text[ti] = '\0';
+    return (HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)slot);
+}
+
+static void user32_children_destroy_for_parent(HANDLE parent)
+{
+    if (!parent)
+        return;
+    for (int i = 0; i < USER32_CHILD_MAX; ++i)
+    {
+        if (s_child_ctrls[i].in_use && s_child_ctrls[i].parent == parent)
+            s_child_ctrls[i].in_use = 0;
+    }
+}
+
 /* SendMessage is synchronous — it must return the WndProc's
  * result. v1 implements this by pulling the target's WNDPROC
  * out of GWLP_WNDPROC and calling it directly. Cross-process and
  * cross-thread SendMessage return 0 until a kernel broker exists. */
 static WNDPROC user32_wndproc_for_window(HANDLE h)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+        return s_child_ctrls[cslot].wndproc;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -638,9 +763,10 @@ static void user32_install_create_state(HANDLE hwnd, DWORD style, DWORD ex, HAND
 __declspec(dllexport) HANDLE CreateWindowExA(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y,
                                              int w, int h, HANDLE parent, HANDLE menu, HANDLE hInst, void* param)
 {
-    (void)menu;
     (void)hInst;
     (void)param;
+    if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
+        return user32_child_create(ex, cls, name, style, x, y, w, h, parent, menu);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, name);
     user32_install_wndproc(hwnd, cls);
     user32_install_create_state(hwnd, style, ex, parent);
@@ -650,13 +776,14 @@ __declspec(dllexport) HANDLE CreateWindowExA(DWORD ex, const char* cls, const ch
 __declspec(dllexport) HANDLE CreateWindowExW(DWORD ex, const wchar_t16* cls, const wchar_t16* name, DWORD style, int x,
                                              int y, int w, int h, HANDLE parent, HANDLE menu, HANDLE hInst, void* param)
 {
-    (void)menu;
     (void)hInst;
     (void)param;
     char title[WIN_TITLE_MAX];
     char class_a[WIN_TITLE_MAX];
     win32_w_to_ascii(name, title, WIN_TITLE_MAX);
     win32_w_to_ascii(cls, class_a, WIN_TITLE_MAX);
+    if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
+        return user32_child_create(ex, class_a, title, style, x, y, w, h, parent, menu);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, title);
     user32_install_wndproc(hwnd, class_a);
     user32_install_create_state(hwnd, style, ex, parent);
@@ -664,14 +791,23 @@ __declspec(dllexport) HANDLE CreateWindowExW(DWORD ex, const wchar_t16* cls, con
 }
 
 static HANDLE s_destroying_window;
+static BOOL user32_destroy_child_ctrl(HANDLE h, int cslot);
 
 __declspec(dllexport) BOOL DestroyWindow(HANDLE h)
 {
-    if (!h || s_destroying_window == h || !IsWindow(h))
+    if (!h || s_destroying_window == h)
+        return 0;
+
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+        return user32_destroy_child_ctrl(h, cslot);
+
+    if (!IsWindow(h))
         return 0;
 
     HANDLE previous_destroy = s_destroying_window;
     s_destroying_window = h;
+    user32_children_destroy_for_parent(h);
     WNDPROC proc = user32_wndproc_for_window(h);
     if (proc)
         (void)proc(h, WM_DESTROY, 0, 0);
@@ -689,18 +825,35 @@ __declspec(dllexport) BOOL DestroyWindow(HANDLE h)
 
 __declspec(dllexport) BOOL ShowWindow(HANDLE h, int cmd)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        int prev = s_child_ctrls[cslot].visible;
+        s_child_ctrls[cslot].visible = (cmd != 0) ? 1 : 0;
+        return prev;
+    }
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
                      : "a"((long long)SYS_WIN_SHOW), "D"((long long)(unsigned long long)h), "S"((long long)cmd)
                      : "memory");
-    /* Win32 ShowWindow returns the PREVIOUS visibility state —
-     * FALSE means "was not previously visible". We don't track
-     * that yet; every call reports FALSE. Callers that branch on
-     * the value are virtually always using it as "was it already
-     * shown?", so FALSE is the safe under-reporting answer. */
     return 0;
 }
+
+static BOOL user32_destroy_child_ctrl(HANDLE h, int cslot)
+{
+    HANDLE previous_destroy = s_destroying_window;
+    s_destroying_window = h;
+    WNDPROC proc = s_child_ctrls[cslot].wndproc;
+    if (proc)
+        (void)proc(h, WM_DESTROY, 0, 0);
+    s_child_ctrls[cslot].in_use = 0;
+    if (proc)
+        (void)proc(h, WM_NCDESTROY, 0, 0);
+    s_destroying_window = previous_destroy;
+    return 1;
+}
+
 __declspec(dllexport) BOOL UpdateWindow(HANDLE h)
 {
     /* No-op beyond InvalidateRect: the kernel's paint drain
@@ -793,6 +946,21 @@ __declspec(dllexport) BOOL EndPaint(HANDLE hwnd, const void* ps)
 
 static BOOL user32_move_core(HANDLE h, int x, int y, int w, int ht, unsigned flags)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        if ((flags & WIN_MOVE_NOMOVE) == 0)
+        {
+            s_child_ctrls[cslot].x = x;
+            s_child_ctrls[cslot].y = y;
+        }
+        if ((flags & WIN_MOVE_NOSIZE) == 0)
+        {
+            s_child_ctrls[cslot].w = w;
+            s_child_ctrls[cslot].h = ht;
+        }
+        return 1;
+    }
     register long long r10_w asm("r10") = (long long)(unsigned)w;
     register long long r8_h asm("r8") = (long long)(unsigned)ht;
     register long long r9_f asm("r9") = (long long)flags;
@@ -867,6 +1035,26 @@ static BOOL user32_getrect_core(HANDLE h, unsigned selector, void* r)
 {
     if (!r)
         return 0;
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        int* rect = (int*)r;
+        if (selector == 1)
+        {
+            rect[0] = 0;
+            rect[1] = 0;
+            rect[2] = s_child_ctrls[cslot].w;
+            rect[3] = s_child_ctrls[cslot].h;
+        }
+        else
+        {
+            rect[0] = s_child_ctrls[cslot].x;
+            rect[1] = s_child_ctrls[cslot].y;
+            rect[2] = s_child_ctrls[cslot].x + s_child_ctrls[cslot].w;
+            rect[3] = s_child_ctrls[cslot].y + s_child_ctrls[cslot].h;
+        }
+        return 1;
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -1019,6 +1207,21 @@ __declspec(dllexport) BOOL AdjustWindowRectExForDpi(void* lpRect, DWORD dwStyle,
 
 __declspec(dllexport) BOOL SetWindowTextA(HANDLE h, const char* text)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        unsigned i = 0;
+        if (text)
+        {
+            while (text[i] != '\0' && i + 1 < sizeof(s_child_ctrls[cslot].text))
+            {
+                s_child_ctrls[cslot].text[i] = text[i];
+                ++i;
+            }
+        }
+        s_child_ctrls[cslot].text[i] = '\0';
+        return 1;
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -1036,14 +1239,40 @@ __declspec(dllexport) BOOL SetWindowTextW(HANDLE h, const wchar_t16* text)
 
 __declspec(dllexport) int GetWindowTextA(HANDLE h, char* buf, int len)
 {
-    (void)h;
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        if (!buf || len <= 0)
+            return 0;
+        int i = 0;
+        while (s_child_ctrls[cslot].text[i] != '\0' && i < len - 1)
+        {
+            buf[i] = s_child_ctrls[cslot].text[i];
+            ++i;
+        }
+        buf[i] = '\0';
+        return i;
+    }
     if (buf && len > 0)
         buf[0] = 0;
-    return 0; /* no get-path yet; Win32 returns 0 on empty */
+    return 0;
 }
 __declspec(dllexport) int GetWindowTextW(HANDLE h, wchar_t16* buf, int len)
 {
-    (void)h;
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        if (!buf || len <= 0)
+            return 0;
+        int i = 0;
+        while (s_child_ctrls[cslot].text[i] != '\0' && i < len - 1)
+        {
+            buf[i] = (wchar_t16)(unsigned char)s_child_ctrls[cslot].text[i];
+            ++i;
+        }
+        buf[i] = 0;
+        return i;
+    }
     if (buf && len > 0)
         buf[0] = 0;
     return 0;
@@ -1236,11 +1465,296 @@ static int user32_msgbox_result(UINT type)
     }
 }
 
+#define USER32_SYS_SLEEP_MS 19
+#define USER32_SYS_GDI_FILL_RECT 65
+#define USER32_SYS_GDI_TEXT_OUT 66
+#define USER32_RGB(r, g, b) (((unsigned)(b) << 16) | ((unsigned)(g) << 8) | (unsigned)(r))
+
+static void user32_gdi_fill_rect(HANDLE hwnd, int x, int y, int w, int h, unsigned color)
+{
+    register long long r10_w __asm__("r10") = (long long)w;
+    register long long r8_h __asm__("r8") = (long long)h;
+    register long long r9_c __asm__("r9") = (long long)(unsigned long long)color;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)USER32_SYS_GDI_FILL_RECT), "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)x), "d"((long long)y), "r"(r10_w), "r"(r8_h), "r"(r9_c)
+                     : "memory");
+    (void)rv;
+}
+
+static void user32_gdi_text_out(HANDLE hwnd, int x, int y, const char* text, unsigned len, unsigned color)
+{
+    register long long r10_t __asm__("r10") = (long long)(unsigned long long)text;
+    register long long r8_l __asm__("r8") = (long long)len;
+    register long long r9_c __asm__("r9") = (long long)(unsigned long long)color;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)USER32_SYS_GDI_TEXT_OUT), "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)x), "d"((long long)y), "r"(r10_t), "r"(r8_l), "r"(r9_c)
+                     : "memory");
+    (void)rv;
+}
+
+static void user32_sleep_ms(unsigned ms)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)USER32_SYS_SLEEP_MS), "D"((long long)ms) : "memory");
+    (void)rv;
+}
+
+struct msgbox_btn
+{
+    int id;
+    int x;
+    int y;
+    int w;
+    int h;
+    const char* label;
+};
+
+static int user32_msgbox_build_buttons(UINT type, int win_w, int win_h, struct msgbox_btn btns[3])
+{
+    const int bw = 84;
+    const int bh = 28;
+    /* Account for the compositor's 22px title bar + border so buttons sit
+     * comfortably inside the client area with bottom padding. */
+    const int by = win_h - 68;
+    const int gap = 14;
+    int count = 1;
+    switch (type & 0xFu)
+    {
+    case MB_OKCANCEL:
+        count = 2;
+        btns[0].id = IDOK;
+        btns[0].label = "OK";
+        btns[1].id = IDCANCEL;
+        btns[1].label = "Cancel";
+        break;
+    case MB_YESNO:
+        count = 2;
+        btns[0].id = IDYES;
+        btns[0].label = "Yes";
+        btns[1].id = IDNO;
+        btns[1].label = "No";
+        break;
+    case MB_YESNOCANCEL:
+        count = 3;
+        btns[0].id = IDYES;
+        btns[0].label = "Yes";
+        btns[1].id = IDNO;
+        btns[1].label = "No";
+        btns[2].id = IDCANCEL;
+        btns[2].label = "Cancel";
+        break;
+    case MB_RETRYCANCEL:
+        count = 2;
+        btns[0].id = IDRETRY;
+        btns[0].label = "Retry";
+        btns[1].id = IDCANCEL;
+        btns[1].label = "Cancel";
+        break;
+    case MB_ABORTRETRYIGNORE:
+        count = 3;
+        btns[0].id = IDABORT;
+        btns[0].label = "Abort";
+        btns[1].id = IDRETRY;
+        btns[1].label = "Retry";
+        btns[2].id = IDIGNORE;
+        btns[2].label = "Ignore";
+        break;
+    case MB_OK:
+    default:
+        count = 1;
+        btns[0].id = IDOK;
+        btns[0].label = "OK";
+        break;
+    }
+    const int total_w = count * bw + (count - 1) * gap;
+    int bx = (win_w - total_w) / 2;
+    for (int i = 0; i < count; ++i)
+    {
+        btns[i].x = bx;
+        btns[i].y = by;
+        btns[i].w = bw;
+        btns[i].h = bh;
+        bx += bw + gap;
+    }
+    return count;
+}
+
+static void user32_msgbox_paint(HANDLE hwnd, int w, int h, const char* caption, const char* text,
+                                const struct msgbox_btn* btns, int btn_count)
+{
+    user32_gdi_fill_rect(hwnd, 0, 0, w, h, USER32_RGB(0xF0, 0xF2, 0xF5));
+    user32_gdi_fill_rect(hwnd, 0, 0, w, 28, USER32_RGB(0x20, 0x56, 0xC8));
+    const char* title = (caption && caption[0]) ? caption : "Message";
+    unsigned tlen = 0;
+    while (title[tlen] && tlen < 48)
+        ++tlen;
+    user32_gdi_text_out(hwnd, 12, 8, title, tlen, USER32_RGB(0xFF, 0xFF, 0xFF));
+
+    const char* body = text ? text : "";
+    int y = 44;
+    int pos = 0;
+    for (int line = 0; line < 4 && body[pos] != '\0'; ++line)
+    {
+        int start = pos;
+        int len = 0;
+        while (body[pos] != '\0' && body[pos] != '\n' && body[pos] != '\r' && len < 48)
+        {
+            ++pos;
+            ++len;
+        }
+        if (len > 0)
+            user32_gdi_text_out(hwnd, 16, y, body + start, (unsigned)len, USER32_RGB(0x18, 0x1A, 0x20));
+        while (body[pos] == '\r' || body[pos] == '\n')
+            ++pos;
+        y += 18;
+    }
+
+    for (int i = 0; i < btn_count; ++i)
+    {
+        unsigned fill = (i == 0) ? USER32_RGB(0x20, 0x56, 0xC8) : USER32_RGB(0xE2, 0xE6, 0xEC);
+        unsigned fg = (i == 0) ? USER32_RGB(0xFF, 0xFF, 0xFF) : USER32_RGB(0x18, 0x1A, 0x20);
+        if (i != 0)
+            user32_gdi_fill_rect(hwnd, btns[i].x - 1, btns[i].y - 1, btns[i].w + 2, btns[i].h + 2,
+                                 USER32_RGB(0x88, 0x90, 0x9E));
+        user32_gdi_fill_rect(hwnd, btns[i].x, btns[i].y, btns[i].w, btns[i].h, fill);
+        unsigned llen = 0;
+        while (btns[i].label[llen])
+            ++llen;
+        int tx = btns[i].x + (btns[i].w - (int)llen * 8) / 2;
+        int ty = btns[i].y + (btns[i].h - 8) / 2;
+        if (tx < btns[i].x + 4)
+            tx = btns[i].x + 4;
+        user32_gdi_text_out(hwnd, tx, ty, btns[i].label, llen, fg);
+    }
+}
+
+static int user32_msgbox_modal(const char* text, const char* caption, UINT type)
+{
+    (void)win32_msgbox_core(text, caption);
+    const int def_res = user32_msgbox_result(type);
+    const int kW = 420;
+    const int kH = 200;
+    const char* title = (caption && caption[0]) ? caption : "Message";
+    int scr_w = GetSystemMetrics(0 /* SM_CXSCREEN */);
+    int scr_h = GetSystemMetrics(1 /* SM_CYSCREEN */);
+    int wx = (scr_w > kW) ? (scr_w - kW) / 2 : 120;
+    int wy = (scr_h > kH) ? (scr_h - kH) / 2 : 120;
+
+    register long long r10_h __asm__("r10") = (long long)(unsigned)kH;
+    register long long r8_t __asm__("r8") = (long long)(unsigned long long)title;
+    long long hrv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(hrv)
+                     : "a"((long long)SYS_WIN_CREATE), "D"((long long)(unsigned)wx), "S"((long long)(unsigned)wy),
+                       "d"((long long)(unsigned)kW), "r"(r10_h), "r"(r8_t)
+                     : "memory");
+    HANDLE hwnd = (HANDLE)(unsigned long long)hrv;
+    if (!hwnd)
+        return def_res;
+
+    struct msgbox_btn btns[3];
+    const int btn_count = user32_msgbox_build_buttons(type, kW, kH, btns);
+    ShowWindow(hwnd, 5 /* SW_SHOW */);
+    user32_msgbox_paint(hwnd, kW, kH, title, text, btns, btn_count);
+
+    /* Bounded interactive modal pump: immediate click/key dismissal, plus a
+     * short timeout for MB_OK (keeps headless smokes fast) and a wider window
+     * for multi-button prompts (git-askyesno QMP verification). */
+    const int kTicks = ((type & 0xFu) == MB_OK) ? 24 : 160; /* 1.2s vs 8.0s @ 50ms */
+    int result = def_res;
+    int done = 0;
+    struct user32_msg_wire m;
+    for (int t = 0; t < kTicks && !done; ++t)
+    {
+        int repaint = 0;
+        for (;;)
+        {
+            long long prv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(prv)
+                             : "a"((long long)SYS_WIN_PEEK_MSG), "D"((long long)(unsigned long long)&m),
+                               "S"((long long)0), "d"((long long)1 /* PM_REMOVE */)
+                             : "memory");
+            if (prv <= 0)
+                break;
+            if (m.message == WM_QUIT || m.message == WM_CLOSE || m.message == WM_DESTROY)
+            {
+                result = ((type & 0xFu) == MB_YESNO) ? IDNO : (((type & 0xFu) == MB_OK) ? IDOK : IDCANCEL);
+                done = 1;
+                break;
+            }
+            if (m.message == 0x0201 /* WM_LBUTTONDOWN */)
+            {
+                int cx = (int)(short)(m.lParam & 0xFFFFu);
+                int cy = (int)(short)((m.lParam >> 16) & 0xFFFFu);
+                for (int i = 0; i < btn_count; ++i)
+                {
+                    if (cx >= btns[i].x && cx < btns[i].x + btns[i].w && cy >= btns[i].y && cy < btns[i].y + btns[i].h)
+                    {
+                        result = btns[i].id;
+                        done = 1;
+                        break;
+                    }
+                }
+            }
+            else if (m.message == 0x0100 /* WM_KEYDOWN */ || m.message == 0x0102 /* WM_CHAR */)
+            {
+                unsigned vk = (unsigned)(m.wParam & 0xFFu);
+                if (vk == 0x0Du /* VK_RETURN */)
+                {
+                    result = def_res;
+                    done = 1;
+                }
+                else if (vk == 0x1Bu /* VK_ESCAPE */)
+                {
+                    result = ((type & 0xFu) == MB_YESNO) ? IDNO : (((type & 0xFu) == MB_OK) ? IDOK : IDCANCEL);
+                    done = 1;
+                }
+                else if (vk == 'Y' || vk == 'y')
+                {
+                    for (int i = 0; i < btn_count; ++i)
+                        if (btns[i].id == IDYES)
+                        {
+                            result = IDYES;
+                            done = 1;
+                        }
+                }
+                else if (vk == 'N' || vk == 'n')
+                {
+                    for (int i = 0; i < btn_count; ++i)
+                        if (btns[i].id == IDNO)
+                        {
+                            result = IDNO;
+                            done = 1;
+                        }
+                }
+            }
+            else
+            {
+                repaint = 1;
+            }
+        }
+        if (!done)
+        {
+            if (repaint)
+                user32_msgbox_paint(hwnd, kW, kH, title, text, btns, btn_count);
+            user32_sleep_ms(50);
+        }
+    }
+    DestroyWindow(hwnd);
+    return result;
+}
+
 __declspec(dllexport) int MessageBoxA(HANDLE h, const char* text, const char* caption, UINT type)
 {
     (void)h;
-    (void)win32_msgbox_core(text, caption);
-    return user32_msgbox_result(type);
+    return user32_msgbox_modal(text, caption, type);
 }
 __declspec(dllexport) int MessageBoxW(HANDLE h, const wchar_t16* text, const wchar_t16* caption, UINT type)
 {
@@ -1249,8 +1763,7 @@ __declspec(dllexport) int MessageBoxW(HANDLE h, const wchar_t16* text, const wch
     char c_ascii[WIN_TITLE_MAX];
     win32_w_to_ascii(text, t_ascii, WIN_MSGBOX_TEXT_MAX);
     win32_w_to_ascii(caption, c_ascii, WIN_TITLE_MAX);
-    (void)win32_msgbox_core(t_ascii, c_ascii);
-    return user32_msgbox_result(type);
+    return user32_msgbox_modal(t_ascii, c_ascii, type);
 }
 __declspec(dllexport) int MessageBoxExA(HANDLE h, const char* text, const char* caption, UINT type, unsigned short lang)
 {
@@ -1800,21 +2313,52 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     const unsigned char* tmpl = (const unsigned char*)tmpl_raw;
     unsigned off = 0;
 
-    /* DLGTEMPLATE header: style(4) exstyle(4) cdit(2) x(2) y(2) cx(2) cy(2) = 18 bytes */
-    DWORD style = dlg_read_dword(tmpl, off);
-    off += 4;
-    DWORD exstyle = dlg_read_dword(tmpl, off);
-    off += 4;
-    unsigned short cdit = dlg_read_word(tmpl, off);
-    off += 2;
-    short dlg_x = (short)dlg_read_word(tmpl, off);
-    off += 2;
-    short dlg_y = (short)dlg_read_word(tmpl, off);
-    off += 2;
-    short dlg_cx = (short)dlg_read_word(tmpl, off);
-    off += 2;
-    short dlg_cy = (short)dlg_read_word(tmpl, off);
-    off += 2;
+    /* Detect DLGTEMPLATEEX (dlgVer==1, signature==0xFFFF) vs classic DLGTEMPLATE. */
+    const int is_ex = (dlg_read_word(tmpl, 0) == 1u && dlg_read_word(tmpl, 2) == 0xFFFFu);
+    DWORD style = 0;
+    DWORD exstyle = 0;
+    unsigned short cdit = 0;
+    short dlg_x = 0;
+    short dlg_y = 0;
+    short dlg_cx = 0;
+    short dlg_cy = 0;
+    if (is_ex)
+    {
+        /* DLGTEMPLATEEX: dlgVer(2) sig(2) helpID(4) exStyle(4) style(4) cDlgItems(2) x(2) y(2) cx(2) cy(2) = 26 bytes */
+        off = 8;
+        exstyle = dlg_read_dword(tmpl, off);
+        off += 4;
+        style = dlg_read_dword(tmpl, off);
+        off += 4;
+        cdit = dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_x = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_y = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_cx = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_cy = (short)dlg_read_word(tmpl, off);
+        off += 2;
+    }
+    else
+    {
+        /* DLGTEMPLATE header: style(4) exstyle(4) cdit(2) x(2) y(2) cx(2) cy(2) = 18 bytes */
+        style = dlg_read_dword(tmpl, off);
+        off += 4;
+        exstyle = dlg_read_dword(tmpl, off);
+        off += 4;
+        cdit = dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_x = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_y = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_cx = (short)dlg_read_word(tmpl, off);
+        off += 2;
+        dlg_cy = (short)dlg_read_word(tmpl, off);
+        off += 2;
+    }
 
     /* Menu (sz_Or_Ord) — skip it. */
     off = dlg_skip_sz_or_ord(tmpl, off);
@@ -1826,10 +2370,10 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     char title[WIN_TITLE_MAX];
     off = dlg_read_wstr(tmpl, off, title, WIN_TITLE_MAX);
 
-    /* If DS_SETFONT, skip the font data: point size (WORD) + face name (wstr). */
+    /* If DS_SETFONT (0x40) or DS_SHELLFONT (0x48), skip font header + face name. */
     if (style & DS_SETFONT)
     {
-        off += 2; /* skip point size */
+        off += is_ex ? 6u : 2u; /* pointsize(2) [+ weight(2) + italic(1) + charset(1) for EX] */
         while (dlg_read_word(tmpl, off) != 0)
             off += 2;
         off += 2; /* skip NUL terminator */
@@ -1841,6 +2385,10 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     int px_w = dlg_du_to_px_x(dlg_cx);
     int px_h = dlg_du_to_px_y(dlg_cy);
 
+    /* Reserve titlebar + border height so client controls fit inside the
+     * compositor window without clipping at the bottom edge. */
+    int win_h = px_h + 32;
+
     /* Centre on screen if DS_CENTER. */
     if (style & DS_CENTER)
     {
@@ -1849,7 +2397,7 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         if (scr_w > 0 && scr_h > 0)
         {
             px_x = (scr_w - px_w) / 2;
-            px_y = (scr_h - px_h) / 2;
+            px_y = (scr_h - win_h) / 2;
         }
     }
 
@@ -1857,7 +2405,7 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
      * the base style; the template's style is merged in. */
     DWORD win_style = style | WS_POPUP;
     HANDLE dlg_hwnd =
-        CreateWindowExA(exstyle, "", title, win_style, px_x, px_y, px_w, px_h, hParent, (HANDLE)0, (HANDLE)0, 0);
+        CreateWindowExA(exstyle, "", title, win_style, px_x, px_y, px_w, win_h, hParent, (HANDLE)0, (HANDLE)0, 0);
     if (!dlg_hwnd)
         return (HANDLE)0;
 
@@ -1888,21 +2436,50 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         /* DLGITEMTEMPLATE must be DWORD-aligned. */
         off = dlg_align_dword(off);
 
-        /* DLGITEMTEMPLATE: style(4) exstyle(4) x(2) y(2) cx(2) cy(2) id(2) = 18 bytes */
-        DWORD item_style = dlg_read_dword(tmpl, off);
-        off += 4;
-        DWORD item_exstyle = dlg_read_dword(tmpl, off);
-        off += 4;
-        short item_x = (short)dlg_read_word(tmpl, off);
-        off += 2;
-        short item_y = (short)dlg_read_word(tmpl, off);
-        off += 2;
-        short item_cx = (short)dlg_read_word(tmpl, off);
-        off += 2;
-        short item_cy = (short)dlg_read_word(tmpl, off);
-        off += 2;
-        unsigned short item_id = dlg_read_word(tmpl, off);
-        off += 2;
+        DWORD item_style = 0;
+        DWORD item_exstyle = 0;
+        short item_x = 0;
+        short item_y = 0;
+        short item_cx = 0;
+        short item_cy = 0;
+        unsigned short item_id = 0;
+        if (is_ex)
+        {
+            /* DLGITEMTEMPLATEEX: helpID(4) exStyle(4) style(4) x(2) y(2) cx(2) cy(2) id(4) = 24 bytes */
+            off += 4;
+            item_exstyle = dlg_read_dword(tmpl, off);
+            off += 4;
+            item_style = dlg_read_dword(tmpl, off);
+            off += 4;
+            item_x = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_y = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_cx = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_cy = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_id = (unsigned short)dlg_read_dword(tmpl, off);
+            off += 4;
+        }
+        else
+        {
+            /* DLGITEMTEMPLATE: style(4) exstyle(4) x(2) y(2) cx(2) cy(2) id(2) = 18 bytes */
+            item_style = dlg_read_dword(tmpl, off);
+            off += 4;
+            item_exstyle = dlg_read_dword(tmpl, off);
+            off += 4;
+            item_x = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_y = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_cx = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_cy = (short)dlg_read_word(tmpl, off);
+            off += 2;
+            item_id = dlg_read_word(tmpl, off);
+            off += 2;
+        }
 
         /* Class (sz_Or_Ord). */
         char cls_name[64];
@@ -1961,6 +2538,85 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
         if (!first_child)
             first_child = dlg_hwnd;
         proc(dlg_hwnd, WM_INITDIALOG, (WPARAM)(unsigned long long)first_child, initParam);
+    }
+
+    /* Paint dialog client surface + child controls directly onto dlg_hwnd so
+     * dialogs render crisply with STATIC labels, EDIT boxes, checkboxes, and
+     * BUTTONs. */
+    {
+        user32_gdi_fill_rect(dlg_hwnd, 0, 0, px_w, px_h, USER32_RGB(0xF0, 0xF2, 0xF5));
+        for (int ci = 0; ci < USER32_CHILD_MAX; ++ci)
+        {
+            const struct user32_child_ctrl* c = &s_child_ctrls[ci];
+            if (!c->in_use || !c->visible || c->parent != dlg_hwnd)
+                continue;
+            /* Strip single Win32 '&' accelerator mnemonics (preserve '&&'). */
+            char clean[64];
+            unsigned llen = 0;
+            for (unsigned si = 0; c->text[si] && llen < 60; ++si)
+            {
+                if (c->text[si] == '&' && c->text[si + 1] != '\0')
+                {
+                    if (c->text[si + 1] == '&')
+                    {
+                        clean[llen++] = '&';
+                        ++si;
+                    }
+                    continue;
+                }
+                clean[llen++] = c->text[si];
+            }
+            clean[llen] = '\0';
+            if (c->kind == USER32_CHILD_KIND_BUTTON)
+            {
+                DWORD btn_type = c->style & 0x0Fu;
+                if (btn_type == 2u || btn_type == 3u) /* BS_CHECKBOX / BS_AUTOCHECKBOX */
+                {
+                    int box_y = c->y + (c->h > 14 ? (c->h - 12) / 2 : 0);
+                    user32_gdi_fill_rect(dlg_hwnd, c->x, box_y, 12, 12, USER32_RGB(0x68, 0x72, 0x82));
+                    user32_gdi_fill_rect(dlg_hwnd, c->x + 1, box_y + 1, 10, 10, USER32_RGB(0xFF, 0xFF, 0xFF));
+                    if (llen > 0)
+                        user32_gdi_text_out(dlg_hwnd, c->x + 18, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
+                                            USER32_RGB(0x18, 0x1A, 0x20));
+                }
+                else
+                {
+                    int is_def = (c->ctrl_id == IDOK) ? 1 : 0;
+                    unsigned fill = is_def ? USER32_RGB(0x20, 0x56, 0xC8) : USER32_RGB(0xE2, 0xE6, 0xEC);
+                    unsigned fg = is_def ? USER32_RGB(0xFF, 0xFF, 0xFF) : USER32_RGB(0x18, 0x1A, 0x20);
+                    user32_gdi_fill_rect(dlg_hwnd, c->x - 1, c->y - 1, c->w + 2, c->h + 2,
+                                         USER32_RGB(0x88, 0x90, 0x9E));
+                    user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, fill);
+                    if (llen > 0)
+                    {
+                        int tx = c->x + (c->w - (int)llen * 8) / 2;
+                        int ty = c->y + (c->h - 8) / 2;
+                        if (tx < c->x + 3)
+                            tx = c->x + 3;
+                        user32_gdi_text_out(dlg_hwnd, tx, ty, clean, llen, fg);
+                    }
+                }
+            }
+            else if (c->kind == USER32_CHILD_KIND_EDIT)
+            {
+                user32_gdi_fill_rect(dlg_hwnd, c->x - 1, c->y - 1, c->w + 2, c->h + 2, USER32_RGB(0x68, 0x72, 0x82));
+                user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, USER32_RGB(0xFF, 0xFF, 0xFF));
+                if (llen > 0)
+                    user32_gdi_text_out(dlg_hwnd, c->x + 4, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
+                                        USER32_RGB(0x18, 0x1A, 0x20));
+            }
+            else if (c->kind == USER32_CHILD_KIND_PROGRESS)
+            {
+                user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, USER32_RGB(0xD8, 0xDC, 0xE2));
+                if (c->w > 8 && c->h > 4)
+                    user32_gdi_fill_rect(dlg_hwnd, c->x + 2, c->y + 2, c->w / 3, c->h - 4,
+                                         USER32_RGB(0x20, 0x56, 0xC8));
+            }
+            else if (llen > 0)
+            {
+                user32_gdi_text_out(dlg_hwnd, c->x, c->y + 2, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+            }
+        }
     }
 
     if (!modal)
@@ -2040,45 +2696,24 @@ __declspec(dllexport) INT_PTR DialogBoxIndirectParamW(HANDLE hInst, const void* 
     return DialogBoxIndirectParamA(hInst, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
 }
 
-/* DialogBoxParamA/W — resource-based. Look up the template from
- * the PE's .rsrc section via the resource walker, then delegate
- * to the Indirect variant.
- * GAP: resource lookup not wired — if lpTemplate is an integer
- * resource ID (MAKEINTRESOURCE), we cannot resolve it without
- * walking RT_DIALOG. Falls back to IDOK for resource-based
- * dialogs; in-memory (Indirect) dialogs are fully real. */
+static const void* user32_find_dialog_template(HANDLE hInst, const void* tmpl_id_or_name, int is_wide);
+
 __declspec(dllexport) INT_PTR DialogBoxParamA(HANDLE hInst, const char* lpTemplate, HANDLE hWndParent,
                                               void* lpDialogFunc, LPARAM dwInitParam)
 {
-    /* Check if lpTemplate is an in-memory pointer (high bits set)
-     * vs a resource ID (low 16 bits only). */
-    unsigned long long tval = (unsigned long long)lpTemplate;
-    if (tval > 0xFFFF)
-    {
-        /* Might be a direct pointer to a DLGTEMPLATE in memory. */
-        return DialogBoxIndirectParamA(hInst, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
-    }
-    // STUB: resource-based dialog lookup requires RT_DIALOG walker.
-    // Returns IDOK so callers take the affirmative path.
-    (void)hInst;
-    (void)hWndParent;
-    (void)lpDialogFunc;
-    (void)dwInitParam;
-    return IDOK;
+    const void* res = user32_find_dialog_template(hInst, lpTemplate, 0);
+    if (!res)
+        return -1;
+    return DialogBoxIndirectParamA(hInst, res, hWndParent, lpDialogFunc, dwInitParam);
 }
 
 __declspec(dllexport) INT_PTR DialogBoxParamW(HANDLE hInst, const wchar_t16* lpTemplate, HANDLE hWndParent,
                                               void* lpDialogFunc, LPARAM dwInitParam)
 {
-    unsigned long long tval = (unsigned long long)lpTemplate;
-    if (tval > 0xFFFF)
-        return DialogBoxIndirectParamW(hInst, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
-    // STUB: resource-based dialog lookup requires RT_DIALOG walker.
-    (void)hInst;
-    (void)hWndParent;
-    (void)lpDialogFunc;
-    (void)dwInitParam;
-    return IDOK;
+    const void* res = user32_find_dialog_template(hInst, lpTemplate, 1);
+    if (!res)
+        return -1;
+    return DialogBoxIndirectParamW(hInst, res, hWndParent, lpDialogFunc, dwInitParam);
 }
 
 __declspec(dllexport) INT_PTR DialogBoxA(HANDLE hInst, const char* lpTemplate, HANDLE hWndParent, void* lpDialogFunc)
@@ -2121,29 +2756,19 @@ __declspec(dllexport) HANDLE CreateDialogIndirectParamW(HANDLE hInst, const void
 __declspec(dllexport) HANDLE CreateDialogParamA(HANDLE hInst, const char* lpTemplate, HANDLE hWndParent,
                                                 void* lpDialogFunc, LPARAM dwInitParam)
 {
-    unsigned long long tval = (unsigned long long)lpTemplate;
-    if (tval > 0xFFFF)
-        return CreateDialogIndirectParamA(hInst, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
-    // STUB: resource-based modeless dialog requires RT_DIALOG walker.
-    (void)hInst;
-    (void)hWndParent;
-    (void)lpDialogFunc;
-    (void)dwInitParam;
-    return (HANDLE)0;
+    const void* res = user32_find_dialog_template(hInst, lpTemplate, 0);
+    if (!res)
+        return (HANDLE)0;
+    return CreateDialogIndirectParamA(hInst, res, hWndParent, lpDialogFunc, dwInitParam);
 }
 
 __declspec(dllexport) HANDLE CreateDialogParamW(HANDLE hInst, const wchar_t16* lpTemplate, HANDLE hWndParent,
                                                 void* lpDialogFunc, LPARAM dwInitParam)
 {
-    unsigned long long tval = (unsigned long long)lpTemplate;
-    if (tval > 0xFFFF)
-        return CreateDialogIndirectParamW(hInst, lpTemplate, hWndParent, lpDialogFunc, dwInitParam);
-    // STUB: resource-based modeless dialog requires RT_DIALOG walker.
-    (void)hInst;
-    (void)hWndParent;
-    (void)lpDialogFunc;
-    (void)dwInitParam;
-    return (HANDLE)0;
+    const void* res = user32_find_dialog_template(hInst, lpTemplate, 1);
+    if (!res)
+        return (HANDLE)0;
+    return CreateDialogIndirectParamW(hInst, res, hWndParent, lpDialogFunc, dwInitParam);
 }
 
 __declspec(dllexport) HANDLE CreateDialogA(HANDLE hInst, const char* lpTemplate, HANDLE hWndParent, void* lpDialogFunc)
@@ -2733,21 +3358,255 @@ static int user32_string_view(HANDLE h, DUET_RES_VIEW* view)
     return duet_res_init(base, view);
 }
 
+static unsigned char g_mui_raw[65536];
+static unsigned char g_mui_img[65536];
+static DUET_RES_VIEW g_mui_view;
+static int g_mui_state = 0; /* 0=untried, 1=loaded, -1=absent */
+
+static long long user32_file_open(const char* path, long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)(unsigned long long)path), "S"(len)
+                     : "memory");
+    return rv;
+}
+
+static long long user32_file_read(long long h, void* buf, long long len)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)21) /* SYS_FILE_READ */, "D"(h), "S"((long long)(unsigned long long)buf), "d"(len)
+                     : "memory");
+    return rv;
+}
+
+static void user32_file_close(long long h)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+    (void)rv;
+}
+
+static int user32_try_open_mui_path(const char* path)
+{
+    long long len = 0;
+    while (path[len])
+        ++len;
+    if (len <= 0)
+        return 0;
+    long long h = user32_file_open(path, len);
+    if (h < 0)
+        return 0;
+    long long total = 0;
+    while (total < (long long)sizeof(g_mui_raw))
+    {
+        long long got = user32_file_read(h, g_mui_raw + total, (long long)sizeof(g_mui_raw) - total);
+        if (got <= 0)
+            break;
+        total += got;
+    }
+    user32_file_close(h);
+    if (total < 0x80)
+        return 0;
+    if (g_mui_raw[0] != 'M' || g_mui_raw[1] != 'Z')
+        return 0;
+    unsigned int lfanew = duet_res_u32(g_mui_raw + 0x3Cu);
+    if (lfanew + 24u + 96u > (unsigned int)total)
+        return 0;
+    if (duet_res_u32(g_mui_raw + lfanew) != 0x00004550u)
+        return 0;
+    unsigned int nsec = duet_res_u16(g_mui_raw + lfanew + 6u);
+    unsigned int opt_sz = duet_res_u16(g_mui_raw + lfanew + 20u);
+    unsigned int opt_off = lfanew + 24u;
+    if (opt_sz < 96u || opt_off + opt_sz + nsec * 40u > (unsigned int)total)
+        return 0;
+    unsigned int magic = duet_res_u16(g_mui_raw + opt_off);
+    if (magic != 0x010Bu && magic != 0x020Bu)
+        return 0;
+    unsigned int size_of_image = duet_res_u32(g_mui_raw + opt_off + 56u);
+    unsigned int size_of_headers = duet_res_u32(g_mui_raw + opt_off + 60u);
+    if (size_of_image == 0u || size_of_image > (unsigned int)sizeof(g_mui_img) ||
+        size_of_headers > (unsigned int)total || size_of_headers > size_of_image)
+        return 0;
+    for (unsigned int i = 0; i < size_of_image; ++i)
+        g_mui_img[i] = 0;
+    for (unsigned int i = 0; i < size_of_headers; ++i)
+        g_mui_img[i] = g_mui_raw[i];
+    unsigned int sec_off = opt_off + opt_sz;
+    for (unsigned int s = 0; s < nsec; ++s)
+    {
+        const unsigned char* sh = g_mui_raw + sec_off + s * 40u;
+        unsigned int va = duet_res_u32(sh + 12u);
+        unsigned int raw_sz = duet_res_u32(sh + 16u);
+        unsigned int raw_ptr = duet_res_u32(sh + 20u);
+        if (raw_sz == 0u)
+            continue;
+        if (raw_ptr + raw_sz > (unsigned int)total || va + raw_sz > size_of_image)
+            return 0;
+        for (unsigned int k = 0; k < raw_sz; ++k)
+            g_mui_img[va + k] = g_mui_raw[raw_ptr + k];
+    }
+    return duet_res_init(g_mui_img, &g_mui_view);
+}
+
+static int user32_mui_view(DUET_RES_VIEW* out_view)
+{
+    if (g_mui_state == 1)
+    {
+        *out_view = g_mui_view;
+        return 1;
+    }
+    if (g_mui_state < 0)
+        return 0;
+    g_mui_state = -1;
+
+    /* Extract running EXE basename from proc-env argv[0] at 0x65000040. */
+    const char* argv0 = (const char*)(0x65000000ULL + 0x40ULL);
+    const char* base = argv0;
+    for (int i = 0; i < 200 && argv0[i] != '\0'; ++i)
+    {
+        if (argv0[i] == '/' || argv0[i] == '\\' || argv0[i] == ':')
+            base = argv0 + i + 1;
+    }
+    char leaf[64];
+    int n = 0;
+    while (base[n] != '\0' && n < 56)
+    {
+        if (base[n] == '.' && base[n + 1] == '.')
+            return 0;
+        leaf[n] = base[n];
+        ++n;
+    }
+    leaf[n] = '\0';
+    if (n == 0)
+        return 0;
+
+    static const char* const kPrefixes[2] = {"/disk/0/", "/disk/0/en-US/"};
+    for (int p = 0; p < 2; ++p)
+    {
+        char cand[128];
+        int k = 0;
+        for (int i = 0; kPrefixes[p][i] && k < 100; ++i)
+            cand[k++] = kPrefixes[p][i];
+        for (int i = 0; i < n && k < 120; ++i)
+            cand[k++] = leaf[i];
+        cand[k++] = '.';
+        cand[k++] = 'm';
+        cand[k++] = 'u';
+        cand[k++] = 'i';
+        cand[k] = '\0';
+        if (user32_try_open_mui_path(cand))
+        {
+            g_mui_state = 1;
+            *out_view = g_mui_view;
+            return 1;
+        }
+    }
+    /* Also try 8.3 stem + .MUI (e.g. WINVER.EXE -> /disk/0/WINVER.MUI). */
+    {
+        char cand[128];
+        static const char kRoot[] = "/disk/0/";
+        int k = 0;
+        for (int i = 0; kRoot[i]; ++i)
+            cand[k++] = kRoot[i];
+        for (int i = 0; i < n && leaf[i] != '.' && k < 118; ++i)
+            cand[k++] = leaf[i];
+        cand[k++] = '.';
+        cand[k++] = 'M';
+        cand[k++] = 'U';
+        cand[k++] = 'I';
+        cand[k] = '\0';
+        if (user32_try_open_mui_path(cand))
+        {
+            g_mui_state = 1;
+            *out_view = g_mui_view;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const void* user32_find_dialog_template(HANDLE hInst, const void* tmpl_id_or_name, int is_wide)
+{
+    if (tmpl_id_or_name == (const void*)0)
+        return (const void*)0;
+    DUET_RES_KEY type;
+    type.by_name = 0;
+    type.id = DUET_RES_TYPE_DIALOG;
+    type.name = (const unsigned short*)0;
+    type.name_len = 0u;
+
+    DUET_RES_KEY name;
+    wchar_t16 wbuf[128];
+    const unsigned long long raw = (unsigned long long)tmpl_id_or_name;
+    if ((raw & ~0xFFFFULL) == 0ULL)
+    {
+        name.by_name = 0;
+        name.id = (unsigned int)(raw & 0xFFFFu);
+        name.name = (const unsigned short*)0;
+        name.name_len = 0u;
+    }
+    else if (is_wide)
+    {
+        const wchar_t16* ws = (const wchar_t16*)tmpl_id_or_name;
+        unsigned int wlen = 0;
+        while (ws[wlen] != 0 && wlen < 127u)
+            ++wlen;
+        if (wlen == 0u)
+            return (const void*)0;
+        name.by_name = 1;
+        name.id = 0u;
+        name.name = ws;
+        name.name_len = wlen;
+    }
+    else
+    {
+        const char* as = (const char*)tmpl_id_or_name;
+        unsigned int alen = 0;
+        while (as[alen] != '\0' && alen < 127u)
+        {
+            wbuf[alen] = (wchar_t16)(unsigned char)as[alen];
+            ++alen;
+        }
+        if (alen == 0u)
+            return (const void*)0;
+        wbuf[alen] = 0;
+        name.by_name = 1;
+        name.id = 0u;
+        name.name = wbuf;
+        name.name_len = alen;
+    }
+
+    DUET_RES_VIEW view;
+    unsigned int rva = 0;
+    unsigned int sz = 0;
+    if (user32_string_view(hInst, &view) && duet_res_find(&view, &type, &name, 0u, 0, &rva, &sz))
+        return (const void*)((const unsigned char*)view.base + rva);
+    if ((hInst == (HANDLE)0 || (const void*)hInst == user32_exe_base()) && user32_mui_view(&view) &&
+        duet_res_find(&view, &type, &name, 0u, 0, &rva, &sz))
+        return (const void*)((const unsigned char*)view.base + rva);
+    return (const void*)0;
+}
+
 /* LoadStringW. Honours the documented cchBufferMax == 0 contract: the
  * caller gets a read-only pointer to the (unterminated) resource string
  * written through lpBuffer, and the return value is its length. */
 __declspec(dllexport) int LoadStringW(HANDLE h, UINT id, wchar_t16* buf, int len)
 {
     DUET_RES_VIEW view;
-    const unsigned short* chars;
-    unsigned int chars_len;
+    const unsigned short* chars = (const unsigned short*)0;
+    unsigned int chars_len = 0u;
     int i;
 
     if (!buf || len < 0)
         return 0;
-    if (!user32_string_view(h, &view))
-        return 0;
-    if (!duet_res_find_string(&view, id, 0, 0, &chars, &chars_len))
+    int found = user32_string_view(h, &view) && duet_res_find_string(&view, id, 0, 0, &chars, &chars_len);
+    if (!found && (h == (HANDLE)0 || (const void*)h == user32_exe_base()))
+        found = user32_mui_view(&view) && duet_res_find_string(&view, id, 0, 0, &chars, &chars_len);
+    if (!found)
         return 0;
 
     if (len == 0)
@@ -2774,15 +3633,16 @@ __declspec(dllexport) int LoadStringW(HANDLE h, UINT id, wchar_t16* buf, int len
 __declspec(dllexport) int LoadStringA(HANDLE h, UINT id, char* buf, int len)
 {
     DUET_RES_VIEW view;
-    const unsigned short* chars;
-    unsigned int chars_len;
+    const unsigned short* chars = (const unsigned short*)0;
+    unsigned int chars_len = 0u;
     int i;
 
     if (!buf || len <= 0)
         return 0;
-    if (!user32_string_view(h, &view))
-        return 0;
-    if (!duet_res_find_string(&view, id, 0, 0, &chars, &chars_len))
+    int found = user32_string_view(h, &view) && duet_res_find_string(&view, id, 0, 0, &chars, &chars_len);
+    if (!found && (h == (HANDLE)0 || (const void*)h == user32_exe_base()))
+        found = user32_mui_view(&view) && duet_res_find_string(&view, id, 0, 0, &chars, &chars_len);
+    if (!found)
         return 0;
 
     for (i = 0; i < len - 1 && (unsigned int)i < chars_len; ++i)
@@ -3164,8 +4024,14 @@ __declspec(dllexport) BOOL KillTimer(HANDLE h, unsigned long long id)
 /* --- Char helpers --- */
 __declspec(dllexport) wchar_t16* CharLowerW(wchar_t16* s)
 {
-    if (!s)
-        return s;
+    const unsigned long long raw = (unsigned long long)s;
+    if ((raw & ~0xFFFFULL) == 0ULL)
+    {
+        unsigned int c = (unsigned int)(raw & 0xFFFFu);
+        if (c >= 'A' && c <= 'Z')
+            c += ('a' - 'A');
+        return (wchar_t16*)(unsigned long long)c;
+    }
     for (wchar_t16* p = s; *p; ++p)
         if (*p >= 'A' && *p <= 'Z')
             *p = (wchar_t16)(*p + ('a' - 'A'));
@@ -3173,8 +4039,14 @@ __declspec(dllexport) wchar_t16* CharLowerW(wchar_t16* s)
 }
 __declspec(dllexport) wchar_t16* CharUpperW(wchar_t16* s)
 {
-    if (!s)
-        return s;
+    const unsigned long long raw = (unsigned long long)s;
+    if ((raw & ~0xFFFFULL) == 0ULL)
+    {
+        unsigned int c = (unsigned int)(raw & 0xFFFFu);
+        if (c >= 'a' && c <= 'z')
+            c -= ('a' - 'A');
+        return (wchar_t16*)(unsigned long long)c;
+    }
     for (wchar_t16* p = s; *p; ++p)
         if (*p >= 'a' && *p <= 'z')
             *p = (wchar_t16)(*p - ('a' - 'A'));
@@ -3182,8 +4054,14 @@ __declspec(dllexport) wchar_t16* CharUpperW(wchar_t16* s)
 }
 __declspec(dllexport) char* CharLowerA(char* s)
 {
-    if (!s)
-        return s;
+    const unsigned long long raw = (unsigned long long)s;
+    if ((raw & ~0xFFFFULL) == 0ULL)
+    {
+        unsigned int c = (unsigned int)(raw & 0xFFu);
+        if (c >= 'A' && c <= 'Z')
+            c += ('a' - 'A');
+        return (char*)(unsigned long long)c;
+    }
     for (char* p = s; *p; ++p)
         if (*p >= 'A' && *p <= 'Z')
             *p = (char)(*p + ('a' - 'A'));
@@ -3191,8 +4069,14 @@ __declspec(dllexport) char* CharLowerA(char* s)
 }
 __declspec(dllexport) char* CharUpperA(char* s)
 {
-    if (!s)
-        return s;
+    const unsigned long long raw = (unsigned long long)s;
+    if ((raw & ~0xFFFFULL) == 0ULL)
+    {
+        unsigned int c = (unsigned int)(raw & 0xFFu);
+        if (c >= 'a' && c <= 'z')
+            c -= ('a' - 'A');
+        return (char*)(unsigned long long)c;
+    }
     for (char* p = s; *p; ++p)
         if (*p >= 'a' && *p <= 'z')
             *p = (char)(*p - ('a' - 'A'));
@@ -3268,6 +4152,25 @@ static int user32_slot_from_index(int index)
 
 __declspec(dllexport) long long GetWindowLongPtrA(HANDLE h, int index)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        switch (index)
+        {
+        case -4:
+            return (long long)(unsigned long long)s_child_ctrls[cslot].wndproc;
+        case -12:
+            return (long long)s_child_ctrls[cslot].ctrl_id;
+        case -16:
+            return (long long)(unsigned long long)s_child_ctrls[cslot].style;
+        case -20:
+            return (long long)(unsigned long long)s_child_ctrls[cslot].exstyle;
+        case -21:
+            return s_child_ctrls[cslot].userdata;
+        default:
+            return 0;
+        }
+    }
     const int slot = user32_slot_from_index(index);
     long long rv;
     __asm__ volatile("int $0x80"
@@ -3282,6 +4185,32 @@ __declspec(dllexport) long long GetWindowLongPtrW(HANDLE h, int index)
 }
 __declspec(dllexport) long long SetWindowLongPtrA(HANDLE h, int index, long long value)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+    {
+        long long prev = GetWindowLongPtrA(h, index);
+        switch (index)
+        {
+        case -4:
+            s_child_ctrls[cslot].wndproc = (WNDPROC)(unsigned long long)value;
+            break;
+        case -12:
+            s_child_ctrls[cslot].ctrl_id = (int)value;
+            break;
+        case -16:
+            s_child_ctrls[cslot].style = (DWORD)(unsigned long long)value;
+            break;
+        case -20:
+            s_child_ctrls[cslot].exstyle = (DWORD)(unsigned long long)value;
+            break;
+        case -21:
+            s_child_ctrls[cslot].userdata = value;
+            break;
+        default:
+            break;
+        }
+        return prev;
+    }
     const int slot = user32_slot_from_index(index);
     long long rv;
     __asm__ volatile("int $0x80"
@@ -3422,6 +4351,13 @@ __declspec(dllexport) BOOL ClientToScreen(HANDLE hwnd, void* pt)
 /* --- Parent / child --- */
 __declspec(dllexport) HANDLE SetParent(HANDLE child, HANDLE parent)
 {
+    int cslot = user32_child_slot(child);
+    if (cslot >= 0)
+    {
+        HANDLE prev = s_child_ctrls[cslot].parent;
+        s_child_ctrls[cslot].parent = parent;
+        return prev;
+    }
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -3432,6 +4368,9 @@ __declspec(dllexport) HANDLE SetParent(HANDLE child, HANDLE parent)
 }
 __declspec(dllexport) HANDLE GetParent(HANDLE h)
 {
+    int cslot = user32_child_slot(h);
+    if (cslot >= 0)
+        return s_child_ctrls[cslot].parent;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -4892,4 +5831,111 @@ __declspec(dllexport) int wsprintfW(wchar_t16* out, const wchar_t16* fmt, ...)
     int r = wvsprintfW(out, fmt, ap);
     __builtin_va_end(ap);
     return r;
+}
+
+__declspec(dllexport) int GetWindowTextLengthA(HANDLE h)
+{
+    (void)h;
+    return 0;
+}
+
+__declspec(dllexport) int GetWindowTextLengthW(HANDLE h)
+{
+    (void)h;
+    return 0;
+}
+
+__declspec(dllexport) BOOL MapDialogRect(HANDLE hDlg, long* lpRect)
+{
+    (void)hDlg;
+    if (!lpRect)
+        return 0;
+    lpRect[0] = (lpRect[0] * 3) / 2;
+    lpRect[2] = (lpRect[2] * 3) / 2;
+    lpRect[1] = (lpRect[1] * 13) / 8;
+    lpRect[3] = (lpRect[3] * 13) / 8;
+    return 1;
+}
+
+__declspec(dllexport) BOOL SystemParametersInfoA(UINT uiAction, UINT uiParam, void* pvParam, UINT fWinIni)
+{
+    (void)uiParam;
+    (void)fWinIni;
+    if (uiAction == 0x0030u /* SPI_GETWORKAREA */ && pvParam != (void*)0)
+    {
+        long* r = (long*)pvParam;
+        r[0] = 0;
+        r[1] = 0;
+        r[2] = 1024;
+        r[3] = 728;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL SystemParametersInfoW(UINT uiAction, UINT uiParam, void* pvParam, UINT fWinIni)
+{
+    return SystemParametersInfoA(uiAction, uiParam, pvParam, fWinIni);
+}
+
+__declspec(dllexport) BOOL GetMonitorInfoA(void* m, void* info)
+{
+    (void)m;
+    if (info == (void*)0)
+        return 0;
+    DWORD* p = (DWORD*)info;
+    if (p[0] < 40)
+        return 0;
+    long* l = (long*)(p + 1);
+    l[0] = 0;
+    l[1] = 0;
+    l[2] = 1024;
+    l[3] = 768;
+    l[4] = 0;
+    l[5] = 0;
+    l[6] = 1024;
+    l[7] = 768;
+    p[9] = 1;
+    if (p[0] >= 72)
+    {
+        char* dev = (char*)((unsigned char*)info + 40);
+        const char* name = "\\\\.\\DISPLAY1";
+        int j = 0;
+        while (name[j])
+        {
+            dev[j] = name[j];
+            ++j;
+        }
+        dev[j] = 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL CheckDlgButton(HANDLE hDlg, int nIDButton, UINT uCheck)
+{
+    (void)hDlg;
+    (void)nIDButton;
+    (void)uCheck;
+    return 1;
+}
+
+__declspec(dllexport) UINT IsDlgButtonChecked(HANDLE hDlg, int nIDButton)
+{
+    (void)hDlg;
+    (void)nIDButton;
+    return 0;
+}
+
+__declspec(dllexport) BOOL CheckRadioButton(HANDLE hDlg, int nIDFirstButton, int nIDLastButton, int nIDCheckButton)
+{
+    (void)hDlg;
+    (void)nIDFirstButton;
+    (void)nIDLastButton;
+    (void)nIDCheckButton;
+    return 1;
+}
+
+__declspec(dllexport) BOOL DestroyIcon(HANDLE hIcon)
+{
+    (void)hIcon;
+    return 1;
 }

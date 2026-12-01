@@ -12,11 +12,14 @@
  *   abs / labs
  *
  * Each call is checked against known reference output. Pure
- * computation tests, no syscalls beyond Out().
+ * computation tests are followed by checks of the public CRT ABI.
  */
 #include <windows.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <time.h>
 
 static void Out(const char* s)
 {
@@ -120,6 +123,36 @@ void __cdecl mainCRTStartup(void)
         int* found = (int*)bsearch(&needle, arr, 6, sizeof(int), int_cmp);
         Out("[crt_smoke] bsearch(4)          = ");
         Out(found != NULL && *found == 4 ? "PASS\r\n" : "FAIL\r\n");
+    }
+
+    HMODULE crt = GetModuleHandleA("msvcrt.dll");
+    typedef FILE*(__cdecl * IobFunc)(void);
+    FILE* iob_base = crt ? (FILE*)(uintptr_t)GetProcAddress(crt, "_iob") : NULL;
+    IobFunc get_iob = crt ? (IobFunc)(void (*)(void))GetProcAddress(crt, "__iob_func") : NULL;
+    _Static_assert(sizeof(FILE) == 48, "classic x64 MSVCRT FILE stride");
+    if (!iob_base || !get_iob || get_iob() != iob_base || _fileno(&iob_base[0]) != 0 || _fileno(&iob_base[1]) != 1 ||
+        _fileno(&iob_base[2]) != 2)
+    {
+        Out("[crt_smoke] FAIL _iob / __iob_func standard streams\r\n");
+        ExitProcess(1);
+    }
+
+    const struct tm date = {.tm_sec = 45,
+                            .tm_min = 30,
+                            .tm_hour = 15,
+                            .tm_mday = 1,
+                            .tm_mon = 11,
+                            .tm_year = 126,
+                            .tm_wday = 2,
+                            .tm_yday = 334};
+    static const char expected[] = "2026-12-01 15:30:45 Tue Dec % ";
+    char formatted[sizeof(expected)];
+    memset(formatted, 0x7F, sizeof(formatted));
+    if (strftime(formatted, sizeof(formatted), "%Y-%m-%d %H:%M:%S %a %b %% ", &date) != sizeof(expected) - 1 ||
+        memcmp(formatted, expected, sizeof(expected)) != 0)
+    {
+        Out("[crt_smoke] FAIL strftime length or text\r\n");
+        ExitProcess(1);
     }
 
     Out("[crt_smoke] done\r\n");

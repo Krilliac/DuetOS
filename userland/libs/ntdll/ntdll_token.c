@@ -844,6 +844,41 @@ __declspec(dllexport) NTSTATUS NtWriteFile(HANDLE FileHandle, HANDLE Event, void
     (void)ApcContext;
     (void)Key;
     (void)ByteOffset;
+    const unsigned long long h_raw = (unsigned long long)FileHandle;
+    /* Route Win32 std console handles (zero- or sign-extended -11/-12) to
+     * SYS_WRITE(fd=1), matching kernel32 WriteFile behavior. Real PE/Rust
+     * callers write stdout/stderr directly via NtWriteFile. */
+    if (h_raw == 0xFFFFFFF5ULL || h_raw == 0xFFFFFFF4ULL || h_raw == (unsigned long long)(long long)-11 ||
+        h_raw == (unsigned long long)(long long)-12)
+    {
+        if (Length == 0)
+        {
+            if (IoStatusBlock != (void*)0)
+            {
+                unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
+                iosb[0] = 0;
+                iosb[1] = 0;
+            }
+            return NTSTATUS_SUCCESS;
+        }
+        if (Buffer == (void*)0)
+            return NTSTATUS_INVALID_PARAMETER;
+        long long w;
+        __asm__ volatile("int $0x80"
+                         : "=a"(w)
+                         : "a"((long long)2), /* SYS_WRITE */
+                           "D"((long long)1), "S"((long long)Buffer), "d"((long long)Length)
+                         : "memory");
+        if (w < 0)
+            return NTSTATUS_ACCESS_DENIED;
+        if (IoStatusBlock != (void*)0)
+        {
+            unsigned long long* iosb = (unsigned long long*)IoStatusBlock;
+            iosb[0] = 0;
+            iosb[1] = (unsigned long long)w;
+        }
+        return NTSTATUS_SUCCESS;
+    }
     long long n;
     /* SYS_FILE_WRITE = 43. */
     __asm__ volatile("int $0x80"
@@ -1101,7 +1136,7 @@ __declspec(dllexport) NTSTATUS ZwDeviceIoControlFile(HANDLE FileHandle, HANDLE E
  * ------------------------------------------------------------------ */
 static int ExtractAsciiPathFromObjectAttributes(void* ObjectAttributes, char* out, unsigned cap, unsigned* out_len)
 {
-    if (ObjectAttributes == (void*)0)
+    if (ObjectAttributes == (void*)0 || out == (char*)0 || cap < 9)
         return 0;
     unsigned char* base = (unsigned char*)ObjectAttributes;
     UNICODE_STRING* name = *(UNICODE_STRING**)(base + 16);
@@ -1112,16 +1147,37 @@ static int ExtractAsciiPathFromObjectAttributes(void* ObjectAttributes, char* ou
     if (chars >= 4 && name->Buffer[0] == '\\' && name->Buffer[1] == '?' && name->Buffer[2] == '?' &&
         name->Buffer[3] == '\\')
         start = 4;
-    if (chars - start + 1 > cap)
+    const unsigned rem = (chars >= start) ? (chars - start) : 0;
+    unsigned out_i = 0;
+    if (rem >= 2 &&
+        (name->Buffer[start] == 'C' || name->Buffer[start] == 'c' || name->Buffer[start] == 'X' ||
+         name->Buffer[start] == 'x') &&
+        name->Buffer[start + 1] == ':')
+    {
+        static const char kDiskPrefix[] = "/disk/0";
+        for (unsigned k = 0; k < 7; ++k)
+            out[out_i++] = kDiskPrefix[k];
+        start += 2;
+        if (start < chars && name->Buffer[start] != '\\' && name->Buffer[start] != '/')
+        {
+            if (out_i + 1 >= cap)
+                return 0;
+            out[out_i++] = '/';
+        }
+    }
+    if (out_i + (chars - start) + 1 > cap)
         return 0;
     for (unsigned i = start; i < chars; ++i)
     {
         unsigned short w = name->Buffer[i];
-        out[i - start] = (w <= 0x7F) ? (char)w : '?';
+        char c = (w <= 0x7F) ? (char)w : '?';
+        out[out_i++] = (c == '\\') ? '/' : c;
     }
-    out[chars - start] = 0;
+    if (out_i > 7 && out[out_i - 1] == '/' && out[0] == '/' && out[1] == 'd')
+        --out_i;
+    out[out_i] = 0;
     if (out_len != (unsigned*)0)
-        *out_len = chars - start;
+        *out_len = out_i;
     return 1;
 }
 

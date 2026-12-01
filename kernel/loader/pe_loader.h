@@ -211,6 +211,11 @@ using PeImportDllFn = bool (*)(const char* dll_name, void* ctx);
 /// again inside `ResolveImports`.
 u32 PeEnumImportDlls(const u8* file, u64 file_len, PeImportDllFn fn, void* ctx);
 
+/// Return true if the PE statically (dir 1) or delay-load (dir 13) imports
+/// `target_dll` (ASCII case-insensitive basename/name match). Bounded &
+/// bounds-checked; safe on arbitrary buffers.
+bool PeImportsDll(const u8* file, u64 file_len, const char* target_dll);
+
 struct PeLoadResult
 {
     bool ok;
@@ -290,7 +295,8 @@ struct PeLoadResult
 /// Win32ThunksLookup so existing PEs are unaffected. Pass
 /// nullptr / 0 to disable (the pre-DLL-loader behaviour).
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
-                    u64 aslr_delta, const DllImage* preloaded_dlls = nullptr, u64 preloaded_dll_count = 0);
+                    u64 aslr_delta, const DllImage* preloaded_dlls = nullptr, u64 preloaded_dll_count = 0,
+                    const char* cmdline = nullptr);
 
 /// Transfer any (IAT-slot-VA, function-name) pairs the loader
 /// staged for catch-all imports during the most recent PeLoad

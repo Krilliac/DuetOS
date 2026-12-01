@@ -1004,7 +1004,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
     }
     case SYS_PROCESS_SPAWN_EX:
     {
-        const i64 rv = ::duetos::subsystems::win32::SysProcessSpawnEx(frame->rdi, frame->rsi, frame->rdx);
+        const i64 rv = ::duetos::subsystems::win32::SysProcessSpawnEx(frame->rdi, frame->rsi, frame->rdx, frame->r10);
         frame->rax = static_cast<u64>(rv);
         return;
     }
@@ -2838,7 +2838,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
 
     case SYS_PROCESS_SPAWN:
     {
-        const i64 rv = ::duetos::subsystems::win32::SysProcessSpawn(frame->rdi, frame->rsi);
+        const i64 rv = ::duetos::subsystems::win32::SysProcessSpawn(frame->rdi, frame->rsi, frame->rdx);
         frame->rax = static_cast<u64>(rv);
         return;
     }

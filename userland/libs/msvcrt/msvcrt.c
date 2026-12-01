@@ -695,6 +695,9 @@ typedef struct DUETOS_FILE_msvcrt
     long long handle; /* SYS_FILE_OPEN handle (-1 on error / EOF) */
     int eof;
     int err;
+    int has_unget;
+    unsigned char unget_ch;
+    int _pad_unget;
 } DUETOS_FILE;
 
 /* Freestanding mirror of Process's cross-PE32/PE32+ opaque file-handle
@@ -707,30 +710,134 @@ static int msvcrt_is_file_handle(long long handle)
     return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0x100ULL && tag < 0x110ULL;
 }
 
-__declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
+static long long msvcrt_norm_path(const char* in, char* out, int cap, int* is_rel_out)
 {
-    (void)mode;
-    if (path == 0)
+    if (!in || !out || cap < 16)
         return 0;
-    int len = 0;
-    while (path[len])
-        ++len;
-    long long h;
+    int i = 0;
+    while ((in[i] == '\\' || in[i] == '/') && (in[i + 1] == '\\' || in[i + 1] == '/') && in[i + 2] == '?' &&
+           (in[i + 3] == '\\' || in[i + 3] == '/'))
+        i += 4;
+    int o = 0;
+    int rel = 1;
+    if (((in[i] >= 'A' && in[i] <= 'Z') || (in[i] >= 'a' && in[i] <= 'z')) && in[i + 1] == ':')
+    {
+        char up = (in[i] >= 'a' && in[i] <= 'z') ? (char)(in[i] - 'a' + 'A') : in[i];
+        int idx = (up < 'C') ? 0 : (up == 'X' ? 0 : (up - 'C'));
+        const char* pfx = "/disk/";
+        for (int k = 0; pfx[k] && o < cap - 4; ++k)
+            out[o++] = pfx[k];
+        if (idx >= 10)
+            out[o++] = (char)('0' + (idx / 10));
+        out[o++] = (char)('0' + (idx % 10));
+        i += 2;
+        if (in[i] != '\\' && in[i] != '/')
+            out[o++] = '/';
+        rel = 0;
+    }
+    else if (in[i] == '/' || in[i] == '\\')
+    {
+        rel = 0;
+    }
+    while (rel && in[i] == '.' && (in[i + 1] == '/' || in[i + 1] == '\\'))
+        i += 2;
+    while (in[i] && o < cap - 1)
+    {
+        out[o++] = (in[i] == '\\') ? '/' : in[i];
+        ++i;
+    }
+    out[o] = 0;
+    if (is_rel_out)
+        *is_rel_out = rel;
+    return (long long)o;
+}
+
+static long long msvcrt_sys_open_raw(const char* p, long long len)
+{
+    long long rv;
     __asm__ volatile("int $0x80"
-                     : "=a"(h)
-                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)path), "S"((long long)len)
+                     : "=a"(rv)
+                     : "a"((long long)20) /* SYS_FILE_OPEN */, "D"((long long)p), "S"(len)
                      : "memory");
-    /* SYS_FILE_OPEN returns an opaque generation-tagged handle on hit,
-     * (u64)-1 on miss. The previous `h == 0` check missed the latter, so
-     * fopen() on a missing path silently returned a FILE* wrapping
-     * a sentinel-poisoned handle that subsequent fread()/fseek()
-     * walked off into the kernel's "unknown handle" reject path.
-     * The predicate matches ucrtbase.c's identical ABI mirror. */
-    if (!msvcrt_is_file_handle(h))
-        return 0;
-    /* Allocate a 24-byte FILE struct via SYS_HEAP_ALLOC (op 11). */
+    return msvcrt_is_file_handle(rv) ? rv : -1;
+}
+
+static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
+{
+    char norm[256];
+    int rel = 0;
+    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    if (n <= 0)
+        return -1;
+    char disk_path[272];
+    const char* create_path = norm;
+    long long create_len = n;
+    if (rel && n + 8 < (long long)sizeof(disk_path))
+    {
+        const char* d0 = "/disk/0/";
+        int k = 0;
+        for (; d0[k]; ++k)
+            disk_path[k] = d0[k];
+        for (int j = 0; j <= n; ++j)
+            disk_path[k + j] = norm[j];
+    }
+    long long h = msvcrt_sys_open_raw(norm, n);
+    int opened_disk = 0;
+    if (h < 0 && rel && n + 8 < (long long)sizeof(disk_path))
+    {
+        h = msvcrt_sys_open_raw(disk_path, n + 8);
+        if (h >= 0)
+            opened_disk = 1;
+        create_path = disk_path;
+        create_len = n + 8;
+    }
+    if (!want_create)
+        return h;
+    if (h >= 0)
+    {
+        if (!want_trunc)
+        {
+            if (want_append)
+            {
+                long long disc;
+                __asm__ volatile("int $0x80"
+                                 : "=a"(disc)
+                                 : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"((long long)0), "d"((long long)2)
+                                 : "memory");
+            }
+            return h;
+        }
+        long long disc;
+        __asm__ volatile("int $0x80" : "=a"(disc) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+        const char* upath = opened_disk ? disk_path : norm;
+        long long ulen = opened_disk ? (n + 8) : n;
+        __asm__ volatile("int $0x80"
+                         : "=a"(disc)
+                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)upath), "S"(ulen)
+                         : "memory");
+    }
+    if (rel && n + 8 < (long long)sizeof(disk_path))
+    {
+        create_path = disk_path;
+        create_len = n + 8;
+    }
+    long long created;
+    register long long init_len __asm__("r10") = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(created)
+                     : "a"((long long)44) /* SYS_FILE_CREATE */, "D"((long long)create_path), "S"(create_len),
+                       "d"((long long)0), "r"(init_len)
+                     : "memory");
+    return msvcrt_is_file_handle(created) ? created : -1;
+}
+
+static DUETOS_FILE* msvcrt_alloc_file(long long h)
+{
     long long fp;
-    __asm__ volatile("int $0x80" : "=a"(fp) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)24) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(fp)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)sizeof(DUETOS_FILE))
+                     : "memory");
     if (fp == 0)
     {
         long long discard;
@@ -741,13 +848,47 @@ __declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
     f->handle = h;
     f->eof = 0;
     f->err = 0;
+    f->has_unget = 0;
+    f->unget_ch = 0;
+    f->_pad_unget = 0;
     return f;
 }
+
+__declspec(dllexport) DUETOS_FILE* fopen(const char* path, const char* mode)
+{
+    if (path == 0)
+        return 0;
+    int want_create = 0, want_trunc = 0, want_append = 0;
+    if (mode)
+    {
+        for (int i = 0; mode[i]; ++i)
+        {
+            if (mode[i] == 'w')
+            {
+                want_create = 1;
+                want_trunc = 1;
+            }
+            else if (mode[i] == 'a')
+            {
+                want_create = 1;
+                want_append = 1;
+            }
+        }
+    }
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    if (!msvcrt_is_file_handle(h))
+        return 0;
+    return msvcrt_alloc_file(h);
+}
+
+static int iob_is_std(const void* f);
 
 __declspec(dllexport) int fclose(DUETOS_FILE* f)
 {
     if (f == 0)
         return -1;
+    if (iob_is_std(f))
+        return 0;
     long long h = f->handle;
     long long discard;
     __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
@@ -761,38 +902,56 @@ __declspec(dllexport) int fclose(DUETOS_FILE* f)
 
 __declspec(dllexport) size_t fread(void* buf, size_t size, size_t nmemb, DUETOS_FILE* f)
 {
-    if (f == 0 || buf == 0 || size == 0 || nmemb == 0)
+    if (f == 0 || buf == 0 || size == 0 || nmemb == 0 || iob_is_std(f))
         return 0;
-    long long total = (long long)size * (long long)nmemb;
-    long long got;
-    __asm__ volatile("int $0x80"
-                     : "=a"(got)
-                     : "a"((long long)21) /* SYS_FILE_READ */, "D"(f->handle), "S"((long long)buf), "d"(total)
-                     : "memory");
-    if (got <= 0)
+    size_t total = size * nmemb;
+    unsigned char* dst = (unsigned char*)buf;
+    size_t done = 0;
+    if (f->has_unget && done < total)
     {
-        f->eof = 1;
-        return 0;
+        dst[done++] = f->unget_ch;
+        f->has_unget = 0;
     }
-    return (size_t)got / size;
+    while (done < total)
+    {
+        long long got;
+        __asm__ volatile("int $0x80"
+                         : "=a"(got)
+                         : "a"((long long)21) /* SYS_FILE_READ */, "D"(f->handle), "S"((long long)(dst + done)),
+                           "d"((long long)(total - done))
+                         : "memory");
+        if (got <= 0)
+        {
+            f->eof = 1;
+            break;
+        }
+        done += (size_t)got;
+    }
+    return done / size;
 }
 
 __declspec(dllexport) int fseek(DUETOS_FILE* f, long off, int whence)
 {
-    if (f == 0)
+    if (f == 0 || iob_is_std(f))
         return -1;
+    if (whence == 1 && f->has_unget)
+        --off;
+    f->has_unget = 0;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(f->handle), "S"((long long)off),
                        "d"((long long)whence)
                      : "memory");
-    return rv >= 0 ? 0 : -1;
+    if (rv < 0)
+        return -1;
+    f->eof = 0;
+    return 0;
 }
 
 __declspec(dllexport) long ftell(DUETOS_FILE* f)
 {
-    if (f == 0)
+    if (f == 0 || iob_is_std(f))
         return -1;
     long long rv;
     __asm__ volatile("int $0x80"
@@ -800,24 +959,32 @@ __declspec(dllexport) long ftell(DUETOS_FILE* f)
                      : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(f->handle), "S"((long long)0),
                        "d"((long long)1) /* SEEK_CUR=1 */
                      : "memory");
-    return rv >= 0 ? (long)rv : -1;
+    if (rv < 0)
+        return -1;
+    if (f->has_unget && rv > 0)
+        --rv;
+    return (long)rv;
 }
 
 __declspec(dllexport) void rewind(DUETOS_FILE* f)
 {
     fseek(f, 0, 0 /*SEEK_SET*/);
-    if (f)
+    if (f && !iob_is_std(f))
         f->eof = 0;
 }
 
 __declspec(dllexport) int feof(DUETOS_FILE* f)
 {
-    return f ? f->eof : 1;
+    if (!f || iob_is_std(f))
+        return 0;
+    return f->eof;
 }
 
 __declspec(dllexport) int ferror(DUETOS_FILE* f)
 {
-    return f ? f->err : 0;
+    if (!f || iob_is_std(f))
+        return 0;
+    return f->err;
 }
 
 /* _aligned_malloc — round up to alignment boundary. */
@@ -908,22 +1075,22 @@ typedef struct DUETOS_IOB_msvcrt
 
 _Static_assert(sizeof(DUETOS_IOB) == 48, "msvcrt FILE stride must be classic-msvcrt 48 bytes");
 
-static DUETOS_IOB g_iob[3] = {{0, {0, 0, 0, 0, 0}}, {1, {0, 0, 0, 0, 0}}, {2, {0, 0, 0, 0, 0}}};
+__declspec(dllexport) DUETOS_IOB _iob[3] = {{0, {0, 0, 0, 0, 0}}, {1, {0, 0, 0, 0, 0}}, {2, {0, 0, 0, 0, 0}}};
 
 __declspec(dllexport) DUETOS_IOB* __iob_func(void)
 {
-    return &g_iob[0];
+    return &_iob[0];
 }
 
 /* Map a FILE* the exe handed us back to a route index (0/1/2).
- * The exe computes &__iob_func()[N] so the pointer should land
- * exactly on a 48-byte boundary; we CLAMP to 0..2 so a slightly
- * off pointer still prints rather than faulting. A pointer
- * outside the table band (a fopen FILE*, below) is reported as
- * -1 by the caller, which checks the band first. */
+ * The exe computes &__iob_func()[N] or &_iob[N] so the pointer should
+ * land exactly on a 48-byte boundary; we CLAMP to 0..2 so a slightly
+ * off pointer still prints rather than faulting. A pointer outside the
+ * table band (a fopen FILE*, below) is reported as -1 by the caller,
+ * which checks the band first. */
 static int iob_route(const void* f)
 {
-    long long delta = (const char*)f - (const char*)&g_iob[0];
+    long long delta = (const char*)f - (const char*)&_iob[0];
     long long idx = delta / 48;
     if (idx < 0)
         idx = 0;
@@ -932,13 +1099,13 @@ static int iob_route(const void* f)
     return (int)idx;
 }
 
-/* True if f points inside the static __iob table (a std stream)
+/* True if f points inside the static _iob table (a std stream)
  * rather than at a heap FILE returned by fopen(). */
 static int iob_is_std(const void* f)
 {
-    const char* base = (const char*)&g_iob[0];
+    const char* base = (const char*)&_iob[0];
     const char* p = (const char*)f;
-    return p >= base && p < base + sizeof(g_iob);
+    return p >= base && p < base + sizeof(_iob);
 }
 
 /* Low-level: write n bytes to fd via SYS_WRITE (syscall 2). */
@@ -970,18 +1137,24 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, vo
     DUETOS_FILE* fp = (DUETOS_FILE*)f;
     if (msvcrt_is_file_handle(fp->handle))
     {
-        long long rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)43) /* SYS_FILE_WRITE */, "D"(fp->handle), "S"((long long)ptr),
-                           "d"((long long)total)
-                         : "memory");
-        if (rv <= 0)
+        const unsigned char* p = (const unsigned char*)ptr;
+        size_t done = 0;
+        while (done < total)
         {
-            fp->err = 1;
-            return 0;
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)43) /* SYS_FILE_WRITE */, "D"(fp->handle), "S"((long long)(p + done)),
+                               "d"((long long)(total - done))
+                             : "memory");
+            if (rv <= 0)
+            {
+                fp->err = 1;
+                break;
+            }
+            done += (size_t)rv;
         }
-        return (size_t)rv / sz;
+        return done / sz;
     }
     return 0;
 }
@@ -1117,17 +1290,70 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
             continue;
         }
         ++fmt;
+        int left = 0;
         char pad = ' ';
-        if (*fmt == '0')
+        while (*fmt == '-' || *fmt == '0' || *fmt == '+' || *fmt == ' ')
         {
-            pad = '0';
+            if (*fmt == '-')
+                left = 1;
+            else if (*fmt == '0')
+                pad = '0';
             ++fmt;
         }
+        if (left)
+            pad = ' ';
         int width = 0;
-        while (*fmt >= '0' && *fmt <= '9')
-            width = width * 10 + (*fmt++ - '0');
+        if (*fmt == '*')
+        {
+            width = va_arg_ptr(ap, int);
+            if (width < 0)
+            {
+                left = 1;
+                width = -width;
+            }
+            ++fmt;
+        }
+        else
+        {
+            while (*fmt >= '0' && *fmt <= '9')
+                width = width * 10 + (*fmt++ - '0');
+        }
+        int prec = -1;
+        if (*fmt == '.')
+        {
+            ++fmt;
+            if (*fmt == '*')
+            {
+                prec = va_arg_ptr(ap, int);
+                ++fmt;
+            }
+            else
+            {
+                prec = 0;
+                while (*fmt >= '0' && *fmt <= '9')
+                    prec = prec * 10 + (*fmt++ - '0');
+            }
+        }
         int mod = 0; /* 0=int, 1=long, 2=long long, 3=size_t */
-        if (*fmt == 'l')
+        if (*fmt == 'I')
+        {
+            ++fmt;
+            if (fmt[0] == '6' && fmt[1] == '4')
+            {
+                mod = 2;
+                fmt += 2;
+            }
+            else if (fmt[0] == '3' && fmt[1] == '2')
+            {
+                mod = 0;
+                fmt += 2;
+            }
+            else
+            {
+                mod = 3;
+            }
+        }
+        else if (*fmt == 'l')
         {
             mod = 1;
             ++fmt;
@@ -1151,8 +1377,11 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
         case 'c':
         {
             char c = (char)va_arg_ptr(ap, int);
-            msvcrt_emit_pad(buf, cap, &pos, width, 1, pad);
+            if (!left)
+                msvcrt_emit_pad(buf, cap, &pos, width, 1, pad);
             msvcrt_emit_char(buf, cap, &pos, c);
+            if (left)
+                msvcrt_emit_pad(buf, cap, &pos, width, 1, ' ');
             break;
         }
         case 's':
@@ -1161,10 +1390,13 @@ static int msvcrt_vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
             if (!s)
                 s = "(null)";
             size_t n = 0;
-            while (s[n])
+            while (s[n] && (prec < 0 || (int)n < prec))
                 ++n;
-            msvcrt_emit_pad(buf, cap, &pos, width, (int)n, pad);
+            if (!left)
+                msvcrt_emit_pad(buf, cap, &pos, width, (int)n, pad);
             msvcrt_emit_str(buf, cap, &pos, s, n);
+            if (left)
+                msvcrt_emit_pad(buf, cap, &pos, width, (int)n, ' ');
             break;
         }
         case 'd':
@@ -1369,4 +1601,957 @@ __declspec(dllexport) void* memset(void* dst, int c, size_t n)
     for (size_t i = 0; i < n; ++i)
         d[i] = b;
     return dst;
+}
+
+/* ------------------------------------------------------------------
+ * CRT startup, thread, fd/file, stat, locale, time, string helpers
+ * needed by MinGW/MSVC apps (git-askyesno, antiword, bzip2, 7z,
+ * 7zG, sort, winver). Reads process proc-env at 0x65000000.
+ * ------------------------------------------------------------------ */
+
+#define MSVCRT_PROC_ENV_ARGC_VA 0x0000000065000000ULL
+#define MSVCRT_PROC_ENV_ARGV_PTR_VA 0x0000000065000008ULL
+#define MSVCRT_PROC_ENV_COMMODE_VA 0x0000000065000200ULL
+#define MSVCRT_PROC_ENV_FMODE_VA 0x0000000065000204ULL
+#define MSVCRT_PROC_ENV_WARGV_PTR_VA 0x0000000065000700ULL
+#define MSVCRT_PROC_ENV_WENVIRON_PTR_VA 0x0000000065000710ULL
+#define MSVCRT_PROC_ENV_ENVIRON_PTR_VA 0x0000000065000718ULL
+
+typedef unsigned long long msvcrt_uintptr_t;
+
+__declspec(dllexport) int __getmainargs(int* p_argc, char*** p_argv, char*** p_env, int do_wildcard, void* start_info)
+{
+    (void)do_wildcard;
+    (void)start_info;
+    if (p_argc)
+        *p_argc = *(int*)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ARGC_VA;
+    if (p_argv)
+        *p_argv = *(char***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ARGV_PTR_VA;
+    if (p_env)
+        *p_env = *(char***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ENVIRON_PTR_VA;
+    return 0;
+}
+
+__declspec(dllexport) int __wgetmainargs(int* p_argc, wchar_t16*** p_wargv, wchar_t16*** p_wenv, int do_wildcard,
+                                         void* start_info)
+{
+    (void)do_wildcard;
+    (void)start_info;
+    if (p_argc)
+        *p_argc = *(int*)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ARGC_VA;
+    if (p_wargv)
+        *p_wargv = *(wchar_t16***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_WARGV_PTR_VA;
+    if (p_wenv)
+        *p_wenv = *(wchar_t16***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_WENVIRON_PTR_VA;
+    return 0;
+}
+
+__declspec(dllexport) int* __p___argc(void)
+{
+    return (int*)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ARGC_VA;
+}
+
+__declspec(dllexport) char*** __p___argv(void)
+{
+    return (char***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_ARGV_PTR_VA;
+}
+
+__declspec(dllexport) wchar_t16*** __p___wargv(void)
+{
+    return (wchar_t16***)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_WARGV_PTR_VA;
+}
+
+__declspec(dllexport) int* __p__commode(void)
+{
+    return (int*)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_COMMODE_VA;
+}
+
+__declspec(dllexport) int* __p__fmode(void)
+{
+    return (int*)(msvcrt_uintptr_t)MSVCRT_PROC_ENV_FMODE_VA;
+}
+
+__declspec(dllexport) int atexit(void (*func)(void))
+{
+    (void)func;
+    return 0;
+}
+
+__declspec(dllexport) int setvbuf(void* f, char* buf, int mode, size_t size)
+{
+    (void)f;
+    (void)buf;
+    (void)mode;
+    (void)size;
+    return 0;
+}
+
+__declspec(dllexport) void setbuf(void* f, char* buf)
+{
+    (void)f;
+    (void)buf;
+}
+
+__declspec(dllexport) void clearerr(void* f)
+{
+    if (f && !iob_is_std(f))
+    {
+        DUETOS_FILE* fp = (DUETOS_FILE*)f;
+        fp->eof = 0;
+        fp->err = 0;
+    }
+}
+
+__declspec(dllexport) void _lock_file(void* f)
+{
+    (void)f;
+}
+
+__declspec(dllexport) void _unlock_file(void* f)
+{
+    (void)f;
+}
+
+__declspec(dllexport) int putc(int c, void* f)
+{
+    return fputc(c, f);
+}
+
+__declspec(dllexport) int fgetc(void* f)
+{
+    if (!f || iob_is_std(f))
+        return -1;
+    unsigned char ch = 0;
+    if (fread(&ch, 1, 1, (DUETOS_FILE*)f) != 1)
+        return -1;
+    return (int)ch;
+}
+
+__declspec(dllexport) int getc(void* f)
+{
+    return fgetc(f);
+}
+
+__declspec(dllexport) int ungetc(int c, void* f)
+{
+    if (!f || iob_is_std(f) || c == -1)
+        return -1;
+    DUETOS_FILE* fp = (DUETOS_FILE*)f;
+    fp->has_unget = 1;
+    fp->unget_ch = (unsigned char)c;
+    fp->eof = 0;
+    return (int)(unsigned char)c;
+}
+
+__declspec(dllexport) char* fgets(char* buf, int n, void* f)
+{
+    if (!buf || n <= 1 || !f || iob_is_std(f))
+        return 0;
+    int i = 0;
+    while (i < n - 1)
+    {
+        int ch = fgetc(f);
+        if (ch == -1)
+            break;
+        buf[i++] = (char)ch;
+        if (ch == '\n')
+            break;
+    }
+    if (i == 0)
+        return 0;
+    buf[i] = 0;
+    return buf;
+}
+
+__declspec(dllexport) int fgetpos(void* f, long long* pos)
+{
+    if (!f || !pos || iob_is_std(f))
+        return -1;
+    long p = ftell((DUETOS_FILE*)f);
+    if (p < 0)
+        return -1;
+    *pos = (long long)p;
+    return 0;
+}
+
+__declspec(dllexport) int fsetpos(void* f, const long long* pos)
+{
+    if (!f || !pos || iob_is_std(f))
+        return -1;
+    return fseek((DUETOS_FILE*)f, (long)*pos, 0);
+}
+
+static unsigned int g_msvcrt_tmp_counter = 0;
+
+__declspec(dllexport) char* tmpnam(char* buf)
+{
+    static char internal_buf[32];
+    char* dst = buf ? buf : internal_buf;
+    const char pfx[] = "C:\\duet";
+    int i = 0;
+    for (; pfx[i]; ++i)
+        dst[i] = pfx[i];
+    unsigned int v = ++g_msvcrt_tmp_counter;
+    const char hex[] = "0123456789ABCDEF";
+    for (int j = 3; j >= 0; --j)
+        dst[i++] = hex[(v >> (j * 4)) & 0xF];
+    const char sfx[] = ".tmp";
+    for (int k = 0; sfx[k]; ++k)
+        dst[i++] = sfx[k];
+    dst[i] = 0;
+    return dst;
+}
+
+__declspec(dllexport) DUETOS_FILE* tmpfile(void)
+{
+    char name[32];
+    tmpnam(name);
+    return fopen(name, "w+b");
+}
+
+__declspec(dllexport) int remove(const char* path)
+{
+    if (!path)
+        return -1;
+    char norm[256];
+    int rel = 0;
+    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    if (n <= 0)
+        return -1;
+    long long rv = -1;
+    if (rel && n + 8 < 264)
+    {
+        char dp[272];
+        const char* d0 = "/disk/0/";
+        int k = 0;
+        for (; d0[k]; ++k)
+            dp[k] = d0[k];
+        for (int j = 0; j <= n; ++j)
+            dp[k + j] = norm[j];
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)dp), "S"(n + 8)
+                         : "memory");
+    }
+    else
+    {
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)norm), "S"(n)
+                         : "memory");
+    }
+    return rv == 0 ? 0 : -1;
+}
+
+__declspec(dllexport) int _unlink(const char* path)
+{
+    return remove(path);
+}
+
+static long long msvcrt_fd_to_handle(int fd)
+{
+    if (fd == 0)
+        return -10LL;
+    if (fd == 1)
+        return -11LL;
+    if (fd == 2)
+        return -12LL;
+    return msvcrt_is_file_handle((long long)(unsigned int)fd) ? (long long)(unsigned int)fd : -1LL;
+}
+
+__declspec(dllexport) int _isatty(int fd)
+{
+    if (fd < 0 || fd > 2)
+        return 0;
+    long long inh = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(inh)
+                     : "a"((long long)191) /* SYS_GET_INHERITED_STD */, "D"((long long)fd)
+                     : "memory");
+    return msvcrt_is_file_handle(inh) ? 0 : 1;
+}
+
+__declspec(dllexport) int _setmode(int fd, int mode)
+{
+    (void)fd;
+    (void)mode;
+    return 0x4000;
+}
+
+__declspec(dllexport) long long _open_osfhandle(long long osfhandle, int flags)
+{
+    (void)flags;
+    if (osfhandle == -10LL)
+        return 0;
+    if (osfhandle == -11LL)
+        return 1;
+    if (osfhandle == -12LL)
+        return 2;
+    return msvcrt_is_file_handle(osfhandle) ? (long long)(unsigned int)osfhandle : -1LL;
+}
+
+__declspec(dllexport) int _open(const char* path, int oflag, ...)
+{
+    if (!path)
+        return -1;
+    int want_create = (oflag & 0x0100) != 0;
+    int want_trunc = (oflag & 0x0200) != 0;
+    int want_append = (oflag & 0x0008) != 0;
+    long long h = msvcrt_open_or_create_path(path, want_create, want_trunc, want_append);
+    return msvcrt_is_file_handle(h) ? (int)h : -1;
+}
+
+__declspec(dllexport) int _wopen(const wchar_t16* path, int oflag, ...)
+{
+    if (!path)
+        return -1;
+    char ascii[256];
+    int i = 0;
+    while (i < 255 && path[i])
+    {
+        ascii[i] = (char)(path[i] & 0xFF);
+        ++i;
+    }
+    ascii[i] = 0;
+    return _open(ascii, oflag);
+}
+
+__declspec(dllexport) int _read(int fd, void* buf, unsigned int count)
+{
+    long long h = msvcrt_fd_to_handle(fd);
+    if (!msvcrt_is_file_handle(h) || !buf || count == 0)
+        return count == 0 ? 0 : -1;
+    unsigned char* dst = (unsigned char*)buf;
+    unsigned int done = 0;
+    while (done < count)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)21) /* SYS_FILE_READ */, "D"(h), "S"((long long)(dst + done)),
+                           "d"((long long)(count - done))
+                         : "memory");
+        if (rv < 0)
+            return done > 0 ? (int)done : -1;
+        if (rv == 0)
+            break;
+        done += (unsigned int)rv;
+    }
+    return (int)done;
+}
+
+__declspec(dllexport) int _write(int fd, const void* buf, unsigned int count)
+{
+    if (!buf)
+        return -1;
+    if (fd == 1 || fd == 2)
+    {
+        msvcrt_sys_write(1, (const char*)buf, (long long)count);
+        return (int)count;
+    }
+    long long h = msvcrt_fd_to_handle(fd);
+    if (!msvcrt_is_file_handle(h))
+        return -1;
+    const unsigned char* p = (const unsigned char*)buf;
+    unsigned int done = 0;
+    while (done < count)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)43) /* SYS_FILE_WRITE */, "D"(h), "S"((long long)(p + done)),
+                           "d"((long long)(count - done))
+                         : "memory");
+        if (rv <= 0)
+            return done > 0 ? (int)done : -1;
+        done += (unsigned int)rv;
+    }
+    return (int)done;
+}
+
+__declspec(dllexport) int _close(int fd)
+{
+    if (fd >= 0 && fd <= 2)
+        return 0;
+    long long h = msvcrt_fd_to_handle(fd);
+    if (!msvcrt_is_file_handle(h))
+        return -1;
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(h) : "memory");
+    return rv == 0 ? 0 : -1;
+}
+
+__declspec(dllexport) long long _lseeki64(int fd, long long offset, int origin)
+{
+    long long h = msvcrt_fd_to_handle(fd);
+    if (!msvcrt_is_file_handle(h))
+        return -1LL;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(h), "S"(offset), "d"((long long)origin)
+                     : "memory");
+    return rv;
+}
+
+__declspec(dllexport) long _lseek(int fd, long offset, int origin)
+{
+    return (long)_lseeki64(fd, (long long)offset, origin);
+}
+
+__declspec(dllexport) DUETOS_FILE* _fdopen(int fd, const char* mode)
+{
+    (void)mode;
+    if (fd >= 0 && fd <= 2)
+        return (DUETOS_FILE*)&_iob[fd];
+    long long h = msvcrt_fd_to_handle(fd);
+    return msvcrt_is_file_handle(h) ? msvcrt_alloc_file(h) : 0;
+}
+
+__declspec(dllexport) long long _filelengthi64(int fd)
+{
+    long long h = msvcrt_fd_to_handle(fd);
+    if (!msvcrt_is_file_handle(h))
+        return -1LL;
+    unsigned long long sz = 0;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"(h), "S"((long long)&sz)
+                     : "memory");
+    return rv == 0 ? (long long)sz : -1LL;
+}
+
+struct msvcrt_stat64i32
+{
+    unsigned int st_dev;
+    unsigned short st_ino;
+    unsigned short st_mode;
+    short st_nlink;
+    short st_uid;
+    short st_gid;
+    unsigned int st_rdev;
+    long st_size;
+    long long st_atime;
+    long long st_mtime;
+    long long st_ctime;
+};
+_Static_assert(sizeof(struct msvcrt_stat64i32) == 48, "msvcrt _stat64i32 size");
+
+struct msvcrt_stat64
+{
+    unsigned int st_dev;
+    unsigned short st_ino;
+    unsigned short st_mode;
+    short st_nlink;
+    short st_uid;
+    short st_gid;
+    unsigned int st_rdev;
+    long long st_size;
+    long long st_atime;
+    long long st_mtime;
+    long long st_ctime;
+};
+_Static_assert(sizeof(struct msvcrt_stat64) == 56, "msvcrt _stat64 size");
+
+static long long msvcrt_query_attrs_syscall(const char* p, long long len, unsigned char fni[56])
+{
+    long long status = -1;
+    register long long cap_reg __asm__("r10") = 56LL;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)p), "S"(len),
+                       "d"((long long)fni), "r"(cap_reg)
+                     : "memory");
+    return status;
+}
+
+static int msvcrt_fill_stat64(const char* path, struct msvcrt_stat64* st)
+{
+    if (!path || !st)
+        return -1;
+    char norm[256];
+    int rel = 0;
+    long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
+    if (n <= 0)
+        return -1;
+    unsigned char fni[56];
+    long long status = msvcrt_query_attrs_syscall(norm, n, fni);
+    if (status != 0 && rel && n + 8 < 264)
+    {
+        char dp[272];
+        const char* d0 = "/disk/0/";
+        int k = 0;
+        for (; d0[k]; ++k)
+            dp[k] = d0[k];
+        for (int j = 0; j <= n; ++j)
+            dp[k + j] = norm[j];
+        status = msvcrt_query_attrs_syscall(dp, n + 8, fni);
+    }
+    if (status != 0)
+        return -1;
+    unsigned long long eof_sz = 0;
+    unsigned int attrs = 0;
+    __builtin_memcpy(&eof_sz, fni + 40, sizeof(eof_sz));
+    __builtin_memcpy(&attrs, fni + 48, sizeof(attrs));
+    __builtin_memset(st, 0, sizeof(*st));
+    st->st_mode = (attrs & 0x10u) ? (unsigned short)0x41EDu : (unsigned short)0x81A4u;
+    st->st_nlink = 1;
+    st->st_size = (long long)eof_sz;
+    st->st_atime = 1704067200LL;
+    st->st_mtime = 1704067200LL;
+    st->st_ctime = 1704067200LL;
+    return 0;
+}
+
+__declspec(dllexport) int _stat64(const char* path, struct msvcrt_stat64* st)
+{
+    return msvcrt_fill_stat64(path, st);
+}
+
+__declspec(dllexport) int _stat64i32(const char* path, struct msvcrt_stat64i32* st)
+{
+    if (!st)
+        return -1;
+    struct msvcrt_stat64 full;
+    if (msvcrt_fill_stat64(path, &full) != 0)
+        return -1;
+    __builtin_memset(st, 0, sizeof(*st));
+    st->st_mode = full.st_mode;
+    st->st_nlink = full.st_nlink;
+    st->st_size = (long)full.st_size;
+    st->st_atime = full.st_atime;
+    st->st_mtime = full.st_mtime;
+    st->st_ctime = full.st_ctime;
+    return 0;
+}
+
+__declspec(dllexport) int _fstat64(int fd, struct msvcrt_stat64* st)
+{
+    if (!st)
+        return -1;
+    __builtin_memset(st, 0, sizeof(*st));
+    st->st_nlink = 1;
+    if (fd >= 0 && fd <= 2)
+    {
+        st->st_mode = 0x21B6u;
+        return 0;
+    }
+    long long sz = _filelengthi64(fd);
+    if (sz < 0)
+        return -1;
+    st->st_mode = 0x81A4u;
+    st->st_size = sz;
+    st->st_atime = 1704067200LL;
+    st->st_mtime = 1704067200LL;
+    st->st_ctime = 1704067200LL;
+    return 0;
+}
+
+__declspec(dllexport) int _fstat64i32(int fd, struct msvcrt_stat64i32* st)
+{
+    if (!st)
+        return -1;
+    struct msvcrt_stat64 full;
+    if (_fstat64(fd, &full) != 0)
+        return -1;
+    __builtin_memset(st, 0, sizeof(*st));
+    st->st_mode = full.st_mode;
+    st->st_nlink = full.st_nlink;
+    st->st_size = (long)full.st_size;
+    st->st_atime = full.st_atime;
+    st->st_mtime = full.st_mtime;
+    st->st_ctime = full.st_ctime;
+    return 0;
+}
+
+static long long msvcrt_thread_create(void* start, void* arg)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(msvcrt_uintptr_t)start),
+                       "S"((long long)(msvcrt_uintptr_t)arg)
+                     : "memory");
+    return rv;
+}
+
+__declspec(dllexport) msvcrt_uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
+{
+    (void)stack_size;
+    if (!start)
+        return (msvcrt_uintptr_t)-1L;
+    long long h = msvcrt_thread_create((void*)start, arg);
+    return h < 0 ? (msvcrt_uintptr_t)-1L : (msvcrt_uintptr_t)h;
+}
+
+__declspec(dllexport) msvcrt_uintptr_t _beginthreadex(void* security, unsigned stack_size, unsigned (*start)(void*),
+                                                      void* arg, unsigned initflag, unsigned* thrdaddr)
+{
+    (void)security;
+    (void)stack_size;
+    (void)initflag;
+    if (!start)
+        return 0;
+    long long h = msvcrt_thread_create((void*)start, arg);
+    if (h < 0)
+    {
+        if (thrdaddr)
+            *thrdaddr = 0;
+        return 0;
+    }
+    if (thrdaddr)
+        *thrdaddr = (unsigned)((msvcrt_uintptr_t)h & 0xFFFFFFFFu);
+    return (msvcrt_uintptr_t)h;
+}
+
+__declspec(dllexport) __attribute__((noreturn)) void _endthread(void)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0) /* SYS_EXIT */, "D"((long long)0) : "memory");
+    __builtin_unreachable();
+}
+
+__declspec(dllexport) __attribute__((noreturn)) void _endthreadex(unsigned retval)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0) /* SYS_EXIT */, "D"((long long)retval) : "memory");
+    __builtin_unreachable();
+}
+
+__declspec(dllexport) char* _strdup(const char* s)
+{
+    if (!s)
+        return 0;
+    size_t n = strlen(s);
+    long long p;
+    __asm__ volatile("int $0x80"
+                     : "=a"(p)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)(n + 1))
+                     : "memory");
+    if (!p)
+        return 0;
+    char* out = (char*)p;
+    for (size_t i = 0; i <= n; ++i)
+        out[i] = s[i];
+    return out;
+}
+
+__declspec(dllexport) size_t strnlen(const char* s, size_t maxlen)
+{
+    if (!s)
+        return 0;
+    size_t n = 0;
+    while (n < maxlen && s[n])
+        ++n;
+    return n;
+}
+
+__declspec(dllexport) size_t wcsnlen(const wchar_t16* s, size_t maxlen)
+{
+    if (!s)
+        return 0;
+    size_t n = 0;
+    while (n < maxlen && s[n])
+        ++n;
+    return n;
+}
+
+__declspec(dllexport) char* strerror(int errnum)
+{
+    (void)errnum;
+    static char msg[] = "I/O error";
+    return msg;
+}
+
+__declspec(dllexport) void perror(const char* s)
+{
+    if (s && s[0])
+    {
+        msvcrt_sys_write(1, s, (long long)strlen(s));
+        msvcrt_sys_write(1, ": ", 2);
+    }
+    msvcrt_sys_write(1, "I/O error\n", 10);
+}
+
+__declspec(dllexport) int strcpy_s(char* dst, size_t cap, const char* src)
+{
+    if (!dst || cap == 0 || !src)
+    {
+        if (dst && cap > 0)
+            dst[0] = 0;
+        return 22;
+    }
+    size_t i = 0;
+    while (i + 1 < cap && src[i])
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = 0;
+    return src[i] == 0 ? 0 : 34;
+}
+
+__declspec(dllexport) int strcoll(const char* a, const char* b)
+{
+    return strcmp(a, b);
+}
+
+__declspec(dllexport) int _strncoll(const char* a, const char* b, size_t n)
+{
+    return strncmp(a, b, n);
+}
+
+__declspec(dllexport) int _stricoll(const char* a, const char* b)
+{
+    return _stricmp(a, b);
+}
+
+__declspec(dllexport) int _strnicoll(const char* a, const char* b, size_t n)
+{
+    return _strnicmp(a, b, n);
+}
+
+__declspec(dllexport) int wcscoll(const wchar_t16* a, const wchar_t16* b)
+{
+    return wcscmp(a, b);
+}
+
+__declspec(dllexport) int _wcsncoll(const wchar_t16* a, const wchar_t16* b, size_t n)
+{
+    return wcsncmp(a, b, n);
+}
+
+static int msvcrt_wlower(wchar_t16 c)
+{
+    return (c >= 'A' && c <= 'Z') ? (int)(c - 'A' + 'a') : (int)c;
+}
+
+__declspec(dllexport) int _wcsicoll(const wchar_t16* a, const wchar_t16* b)
+{
+    while (*a && *b)
+    {
+        int ca = msvcrt_wlower(*a++);
+        int cb = msvcrt_wlower(*b++);
+        if (ca != cb)
+            return ca - cb;
+    }
+    return msvcrt_wlower(*a) - msvcrt_wlower(*b);
+}
+
+__declspec(dllexport) int _wcsnicoll(const wchar_t16* a, const wchar_t16* b, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        int ca = msvcrt_wlower(a[i]);
+        int cb = msvcrt_wlower(b[i]);
+        if (ca != cb || a[i] == 0)
+            return ca - cb;
+    }
+    return 0;
+}
+
+__declspec(dllexport) char* setlocale(int category, const char* locale)
+{
+    (void)category;
+    (void)locale;
+    static char c_loc[] = "C";
+    return c_loc;
+}
+
+struct msvcrt_lconv
+{
+    char* decimal_point;
+    char* thousands_sep;
+    char* grouping;
+    char* int_curr_symbol;
+    char* currency_symbol;
+    char* mon_decimal_point;
+    char* mon_thousands_sep;
+    char* mon_grouping;
+    char* positive_sign;
+    char* negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+};
+
+__declspec(dllexport) struct msvcrt_lconv* localeconv(void)
+{
+    static char dot[] = ".";
+    static char empty[] = "";
+    static struct msvcrt_lconv c_lconv = {dot,   empty, empty, empty, empty, empty, empty, empty, empty,
+                                          empty, 127,   127,   127,   127,   127,   127,   127,   127};
+    return &c_lconv;
+}
+
+__declspec(dllexport) unsigned int ___lc_codepage_func(void)
+{
+    return 0;
+}
+
+__declspec(dllexport) long long _time64(long long* out)
+{
+    const unsigned long long ms = *(const volatile unsigned long long*)(msvcrt_uintptr_t)0x7FFE0320ULL;
+    const long long t = 1704067200LL + (long long)(ms / 1000ULL);
+    if (out)
+        *out = t;
+    return t;
+}
+
+__declspec(dllexport) long _time32(long* out)
+{
+    long long t = _time64(0);
+    if (out)
+        *out = (long)t;
+    return (long)t;
+}
+
+struct msvcrt_tm
+{
+    int tm_sec, tm_min, tm_hour, tm_mday, tm_mon, tm_year, tm_wday, tm_yday, tm_isdst;
+};
+
+__declspec(dllexport) struct msvcrt_tm* _localtime64(const long long* timer)
+{
+    static struct msvcrt_tm tm_val;
+    long long t = timer ? *timer : 1704067200LL;
+    long long sod = t >= 0 ? (t % 86400LL) : 0;
+    tm_val.tm_sec = (int)(sod % 60LL);
+    tm_val.tm_min = (int)((sod / 60LL) % 60LL);
+    tm_val.tm_hour = (int)(sod / 3600LL);
+    tm_val.tm_mday = 1;
+    tm_val.tm_mon = 0;
+    tm_val.tm_year = 124;
+    tm_val.tm_wday = 1;
+    tm_val.tm_yday = 0;
+    tm_val.tm_isdst = 0;
+    return &tm_val;
+}
+
+__declspec(dllexport) long long _mktime64(struct msvcrt_tm* tm)
+{
+    (void)tm;
+    return 1704067200LL;
+}
+
+__declspec(dllexport) char* _ctime64(const long long* timer)
+{
+    (void)timer;
+    static char buf[] = "Mon Jan  1 00:00:00 2024\n";
+    return buf;
+}
+
+#include "../common/crt_strftime.h"
+
+__declspec(dllexport) size_t strftime(char* str, size_t maxsize, const char* fmt, const struct msvcrt_tm* tm)
+{
+    if (!tm)
+        return (size_t)duet_strftime_format(str, (unsigned long long)maxsize, fmt, 0, 0, 0, 1, 0, 124, 1, 0);
+    return (size_t)duet_strftime_format(str, (unsigned long long)maxsize, fmt, tm->tm_sec, tm->tm_min, tm->tm_hour,
+                                        tm->tm_mday, tm->tm_mon, tm->tm_year, tm->tm_wday, tm->tm_yday);
+}
+
+__declspec(dllexport) int _vscwprintf(const wchar_t16* format, va_list arglist)
+{
+    if (!format)
+        return 0;
+    char nfmt[512];
+    size_t fi = 0;
+    while (format[fi] && fi < sizeof(nfmt) - 1)
+    {
+        nfmt[fi] = (char)(format[fi] & 0xFF);
+        ++fi;
+    }
+    nfmt[fi] = 0;
+    return msvcrt_vfmt((char*)0, 0, nfmt, arglist);
+}
+
+__declspec(dllexport) int vswprintf_s(wchar_t16* buf, size_t cap, const wchar_t16* wfmt, va_list ap)
+{
+    return _vsnwprintf(buf, cap, wfmt, ap);
+}
+
+__declspec(dllexport) int fwprintf(void* f, const wchar_t16* wfmt, ...)
+{
+    if (!wfmt || !f)
+        return -1;
+    char nfmt[512];
+    size_t fi = 0;
+    while (wfmt[fi] && fi < sizeof(nfmt) - 1)
+    {
+        nfmt[fi] = (char)(wfmt[fi] & 0xFF);
+        ++fi;
+    }
+    nfmt[fi] = 0;
+    char nbuf[1024];
+    va_list ap;
+    va_start(ap, wfmt);
+    int n = msvcrt_vfmt(nbuf, sizeof(nbuf), nfmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof(nbuf) - 1)
+        n = (int)sizeof(nbuf) - 1;
+    fwrite(nbuf, 1, (size_t)n, f);
+    return n;
+}
+
+__declspec(dllexport) size_t mbrtowc(wchar_t16* pwc, const char* s, size_t n, void* ps)
+{
+    (void)ps;
+    if (!s)
+    {
+        if (pwc)
+            *pwc = 0;
+        return 0;
+    }
+    if (n == 0)
+        return (size_t)-2;
+    unsigned char ch = (unsigned char)s[0];
+    if (pwc)
+        *pwc = (wchar_t16)ch;
+    return ch == 0 ? 0 : 1;
+}
+
+__declspec(dllexport) size_t mbrlen(const char* s, size_t n, void* ps)
+{
+    wchar_t16 dummy = 0;
+    return mbrtowc(&dummy, s, n, ps);
+}
+
+__declspec(dllexport) size_t mbsrtowcs(wchar_t16* dst, const char** src, size_t len, void* ps)
+{
+    (void)ps;
+    if (!src || !*src)
+        return 0;
+    const char* s = *src;
+    size_t i = 0;
+    for (; s[i] && (!dst || i < len); ++i)
+    {
+        if (dst)
+            dst[i] = (wchar_t16)(unsigned char)s[i];
+    }
+    if (dst && i < len)
+    {
+        dst[i] = 0;
+        *src = 0;
+    }
+    else if (dst)
+    {
+        *src = s + i;
+    }
+    return i;
+}
+
+__declspec(dllexport) size_t wcrtomb(char* s, wchar_t16 wc, void* ps)
+{
+    (void)ps;
+    if (!s)
+        return 1;
+    *s = (char)(wc & 0xFF);
+    return 1;
 }

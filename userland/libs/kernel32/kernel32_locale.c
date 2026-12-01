@@ -819,6 +819,18 @@ __declspec(dllexport) BOOL FileTimeToLocalFileTime(const void* utc, void* local)
     return 1;
 }
 
+__declspec(dllexport) BOOL LocalFileTimeToFileTime(const void* local, void* utc)
+{
+    if (local == (const void*)0 || utc == (void*)0)
+        return 0;
+    DUETOS_TZ_INFORMATION tzi;
+    if (GetTimeZoneInformation(&tzi) == 0xFFFFFFFFUL)
+        return 0;
+    const long long bias_100ns = (long long)tzi.Bias * 60LL * 10000000LL;
+    *(long long*)utc = *(const long long*)local + bias_100ns;
+    return 1;
+}
+
 /* SystemTimeToTzSpecificLocalTime — UTC SYSTEMTIME to the local
  * SYSTEMTIME of `tzi` (NULL = the active zone). Bias and
  * StandardBias are applied exactly. */

@@ -95,3 +95,12 @@ __declspec(dllexport) ULONGLONG GetTickCount64(void);
 __declspec(dllexport) DWORD ExpandEnvironmentStringsW(const wchar_t16* src, wchar_t16* dst, DWORD size);
 __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwStackSize, ThreadStartFn lpStartAddress,
                                           void* lpParameter, DWORD dwCreationFlags, DWORD* lpThreadId);
+__declspec(dllexport) HANDLE LocalAlloc(UINT flags, SIZE_T cb);
+__declspec(dllexport) BOOL FindClose(HANDLE h);
+__declspec(dllexport) void* VirtualAlloc(void* lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect);
+__declspec(dllexport) BOOL VirtualFree(void* lpAddress, SIZE_T dwSize, DWORD dwFreeType);
+__declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD flNewProtect, DWORD* lpflOldProtect);
+
+/* Internal path helpers shared across kernel32 TUs (implemented in kernel32_fs.c). */
+int kernel32_path_has_dotdot(const char* s);
+int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);

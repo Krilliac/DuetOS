@@ -109,11 +109,25 @@ const char* LeafName(const char* path, char (&buf)[32])
     return buf;
 }
 
+constexpr u64 kProcessSpawnFlagHasCmdline = 1ULL << 0;
+
+bool CopyOptionalCmdline(u64 flags, u64 user_cmdline, char (&cmdline)[384], const char** out_cmdline)
+{
+    cmdline[0] = '\0';
+    *out_cmdline = nullptr;
+    if ((flags & kProcessSpawnFlagHasCmdline) == 0 || user_cmdline == 0)
+        return true;
+    if (!mm::CopyUserCString(cmdline, sizeof(cmdline), reinterpret_cast<const void*>(user_cmdline)).ok())
+        return false;
+    if (cmdline[0] != '\0')
+        *out_cmdline = cmdline;
+    return true;
+}
+
 } // namespace
 
-i64 SysProcessSpawn(u64 user_path, u64 flags)
+i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
 {
-    (void)flags;
     using ::duetos::core::kCapFsRead;
     using ::duetos::core::kCapSpawnThread;
     core::Process* caller = core::CurrentProcess();
@@ -133,6 +147,10 @@ i64 SysProcessSpawn(u64 user_path, u64 flags)
         return -1;
     char path[128];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
+        return -1;
+    char cmdline[384];
+    const char* opt_cmdline = nullptr;
+    if (!CopyOptionalCmdline(flags, user_cmdline, cmdline, &opt_cmdline))
         return -1;
 
     u64 file_len = 0;
@@ -154,11 +172,12 @@ i64 SysProcessSpawn(u64 user_path, u64 flags)
     const char* name = LeafName(path, namebuf);
     // Inherit caller's caps + root + tick budget. Fresh process
     // gets its own PID and AS via the existing spawn helpers.
-    constexpr u64 kFrameBudget = 256;
+    constexpr u64 kFrameBudget = 4096;
     u64 pid = 0;
     if (fmt == 1)
         pid = core::SpawnPeFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget, child_tick_budget,
-                                child_ceiling);
+                                child_ceiling, /*origin_volume=*/0, /*origin_path=*/nullptr, nullptr, nullptr,
+                                opt_cmdline);
     else
         pid = core::SpawnElfFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget, child_tick_budget,
                                  child_ceiling);
@@ -255,9 +274,8 @@ bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
 
 } // namespace
 
-i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
+i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline)
 {
-    (void)flags;
     using ::duetos::core::kCapFsRead;
     using ::duetos::core::kCapSpawnThread;
     using ::duetos::core::Process;
@@ -283,6 +301,10 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
 
     char path[128];
     if (!::duetos::mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
+        return -1;
+    char cmdline[384];
+    const char* opt_cmdline = nullptr;
+    if (!CopyOptionalCmdline(flags, user_cmdline, cmdline, &opt_cmdline))
         return -1;
 
     // Optionally copy the bundle. Zero pointer = no inheritance.
@@ -335,7 +357,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
     }
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 256;
+    constexpr u64 kFrameBudget = 4096;
     SpawnStdioPrepareContext prepare_context{caller, bundle};
     const ::duetos::core::SpawnPrepareCallback prepare = have_bundle ? &PrepareChildStdio : nullptr;
     void* const prepare_arg = have_bundle ? static_cast<void*>(&prepare_context) : nullptr;
@@ -343,7 +365,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
     if (fmt == 1)
         pid = ::duetos::core::SpawnPeFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget,
                                           child_tick_budget, child_ceiling, /*origin_volume=*/0,
-                                          /*origin_path=*/nullptr, prepare, prepare_arg);
+                                          /*origin_path=*/nullptr, prepare, prepare_arg, opt_cmdline);
     else
         pid = ::duetos::core::SpawnElfFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget,
                                            child_tick_budget, child_ceiling, prepare, prepare_arg);

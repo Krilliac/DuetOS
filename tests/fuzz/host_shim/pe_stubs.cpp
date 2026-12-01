@@ -214,7 +214,7 @@ bool IsLikelyDataImport(const char*)
 {
     Trap("IsLikelyDataImport");
 }
-void Win32ProcEnvPopulate(u8*, const char*, u64)
+void Win32ProcEnvPopulate(u8*, const char*, u64, const char*)
 {
     Trap("Win32ProcEnvPopulate");
 }

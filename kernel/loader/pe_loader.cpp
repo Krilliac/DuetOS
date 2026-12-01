@@ -118,6 +118,8 @@ constexpr u64 kDirEntryBaseReloc = 5;
 constexpr u64 kDirEntryTls = 9;
 constexpr u64 kDirEntryLoadConfig = 10;
 constexpr u64 kDirEntryDelayImport = 13;
+constexpr u32 kImportDescriptorSize = 20;
+constexpr u32 kMaxImportDescriptors = 64;
 
 // IMAGE_LOAD_CONFIG_DIRECTORY64 field offsets used by the
 // /GS cookie-randomisation slice. The LoadConfig struct grows
@@ -458,7 +460,8 @@ PeStatus ParseHeaders(const u8* file, u64 file_len, PeHeaders& out)
             return 0;
         return LeU32(opt + dd_off + idx * kDataDirEntrySize + 4);
     };
-    if (dir_rva(kDirEntryImport) != 0 || dir_size(kDirEntryImport) != 0)
+    if (dir_rva(kDirEntryImport) != 0 || dir_size(kDirEntryImport) != 0 ||
+        (dir_rva(kDirEntryDelayImport) != 0 && dir_size(kDirEntryDelayImport) != 0))
         return PeStatus::ImportsPresent;
     // Base-reloc directory is accepted as of the base-reloc slice
     // — PeLoad walks the table in ApplyRelocations below. In v0
@@ -2107,7 +2110,8 @@ bool BindImportSymbol(const PeHeaders& h, const char* dll_name, const char* fn_n
         stub_va = win32::kWin32Thunks32UnresolvedVa;
         is_noop_stub = true;
     }
-    else if (!win32::Win32ThunksLookupKind(dll_name, fn_name, &stub_va, &is_noop_stub))
+    else if (!win32::Win32ThunksLookupKind(dll_name, fn_name, &stub_va, &is_noop_stub) &&
+             (api_set_host == nullptr || !win32::Win32ThunksLookupKind(api_set_host, fn_name, &stub_va, &is_noop_stub)))
     {
         // Unresolved import. Two flavours land here:
         //   - Functions -> miss-logger thunk (R-X). Called,
@@ -2209,15 +2213,12 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
     }
     KDBG_2V(PeImport, "pe-resolve", "import table mapped", "tbl_off", tbl_off, "size", imp.size);
 
-    constexpr u32 kMaxDll = 64;
     constexpr u32 kMaxFnPerDll = 256;
     u32 resolved = 0;
 
-    for (u32 d = 0; d < kMaxDll; ++d)
+    for (u32 d = 0; d < kMaxImportDescriptors && d < imp.size / kImportDescriptorSize; ++d)
     {
-        const u64 desc_off = tbl_off + u64(d) * 20;
-        if (desc_off + 20 > file_len)
-            break;
+        const u64 desc_off = tbl_off + static_cast<u64>(d) * kImportDescriptorSize;
         const u8* desc = file + desc_off;
         const u32 orig_thunk = LeU32(desc + 0);
         const u32 name_rva = LeU32(desc + 12);
@@ -2442,7 +2443,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
     u32 bound = 0;
     u32 skipped = 0;
 
-    for (u32 d = 0; d < kMaxDelayDescriptors; ++d)
+    for (u32 d = 0; d < kMaxDelayDescriptors && d < dir.size / kDelayDescriptorSize; ++d)
     {
         DelayDescriptor desc{};
         const DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
@@ -2621,45 +2622,95 @@ bool IsApiSetContract(const char* dll_name)
 
 u32 PeEnumImportDlls(const u8* file, u64 file_len, PeImportDllFn fn, void* ctx)
 {
+    using namespace ::duetos::loader::delayimp;
     if (file == nullptr || file_len == 0 || fn == nullptr)
         return 0;
     PeHeaders h{};
     const PeStatus s = ParseHeaders(file, file_len, h);
     if (s != PeStatus::Ok && s != PeStatus::ImportsPresent && s != PeStatus::TlsPresent)
         return 0;
-    const PeDataDir imp = ReadDataDir(file, file_len, h, kDirEntryImport);
-    if (imp.rva == 0 || imp.size == 0)
-        return 0;
-    const u64 tbl_off = RvaToFile(file, file_len, h, imp.rva);
-    // Same subtractive bound as ResolveImports: `tbl_off + imp.size`
-    // would wrap on a hostile RVA near UINT64_MAX.
-    if (tbl_off == ~u64(0) || tbl_off > file_len || imp.size > file_len - tbl_off)
-        return 0;
-
-    // Mirrors ResolveImports' descriptor cap so the two walks agree
-    // on how much of a malformed table they are willing to read.
-    constexpr u32 kMaxDll = 64;
     u32 visited = 0;
-    for (u32 d = 0; d < kMaxDll; ++d)
+    constexpr u64 directories[] = {kDirEntryImport, kDirEntryDelayImport};
+    for (u64 index : directories)
     {
-        const u64 desc_off = tbl_off + u64(d) * 20;
-        if (desc_off + 20 > file_len)
-            break;
-        const u8* desc = file + desc_off;
-        const u32 orig_thunk = LeU32(desc + 0);
-        const u32 name_rva = LeU32(desc + 12);
-        const u32 first_thunk = LeU32(desc + 16);
-        if (orig_thunk == 0 && name_rva == 0 && first_thunk == 0)
-            break; // terminator
-        const u64 name_off = RvaToFile(file, file_len, h, name_rva);
-        const char* dll_name = (name_off == ~u64(0)) ? nullptr : BoundedCString(file, file_len, name_off);
-        if (dll_name == nullptr || dll_name[0] == '\0')
-            continue; // malformed descriptor: skip it, don't abort the walk
-        ++visited;
-        if (!fn(dll_name, ctx))
-            break;
+        const PeDataDir dir = ReadDataDir(file, file_len, h, index);
+        if (dir.rva == 0 || dir.size == 0)
+            continue;
+        const u64 tbl_off = RvaToFile(file, file_len, h, dir.rva);
+        if (tbl_off == ~u64{0} || tbl_off > file_len || dir.size > file_len - tbl_off)
+            continue;
+        const bool delay = index == kDirEntryDelayImport;
+        const u32 limit = delay ? kMaxDelayDescriptors : kMaxImportDescriptors;
+        const u64 stride = delay ? kDelayDescriptorSize : kImportDescriptorSize;
+        for (u32 d = 0; d < limit && d < dir.size / stride; ++d)
+        {
+            u32 name_rva;
+            if (delay)
+            {
+                DelayDescriptor desc{};
+                const auto status = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);
+                if (status == DelayDescStatus::Terminator)
+                    break;
+                if (status != DelayDescStatus::Ok)
+                    continue;
+                name_rva = desc.name_rva;
+            }
+            else
+            {
+                const u8* desc = file + tbl_off + d * stride;
+                name_rva = LeU32(desc + 12);
+                if (LeU32(desc) == 0 && name_rva == 0 && LeU32(desc + 16) == 0)
+                    break;
+            }
+            const u64 name_off = RvaToFile(file, file_len, h, name_rva);
+            const char* dll_name = name_off == ~u64{0} ? nullptr : BoundedCString(file, file_len, name_off);
+            if (dll_name == nullptr || dll_name[0] == '\0')
+                continue;
+            ++visited;
+            if (!fn(dll_name, ctx))
+                return visited;
+        }
     }
     return visited;
+}
+
+bool PeImportsDll(const u8* file, u64 file_len, const char* target_dll)
+{
+    if (file == nullptr || file_len == 0 || target_dll == nullptr || target_dll[0] == '\0')
+        return false;
+
+    auto ci_eq = [](const char* a, const char* b) -> bool
+    {
+        auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+        while (*a != '\0' && *b != '\0')
+        {
+            if (lower(*a++) != lower(*b++))
+                return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+
+    struct Ctx
+    {
+        const char* target;
+        bool (*eq)(const char*, const char*);
+        bool found;
+    } ctx{target_dll, ci_eq, false};
+
+    (void)PeEnumImportDlls(
+        file, file_len,
+        [](const char* dll_name, void* raw_ctx) -> bool
+        {
+            auto* c = static_cast<Ctx*>(raw_ctx);
+            if (c->eq(dll_name, c->target))
+            {
+                c->found = true;
+                return false;
+            }
+            return true;
+        },
+        &ctx);
+    return ctx.found;
 }
 
 bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, u64 loaded_base,
@@ -2669,9 +2720,7 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
         return false;
     PeHeaders h{};
     const PeStatus s = ParseHeaders(file, file_len, h);
-    // ImportsPresent is the only status that still warrants
-    // walking; Ok means no imports (we're done), anything
-    // else is a header problem the caller already knows about.
+    // Ok means there are no directories to resolve for this image.
     if (s != PeStatus::Ok && s != PeStatus::ImportsPresent && s != PeStatus::TlsPresent)
         return false;
     if (s == PeStatus::Ok)
@@ -2697,7 +2746,7 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
 }
 
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
-                    u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count)
+                    u64 aslr_delta, const DllImage* preloaded_dlls, u64 preloaded_dll_count, const char* cmdline)
 {
     KLOG_TRACE_SCOPE("pe-loader", "PeLoad");
     KDBG_S(PeLoad, "pe-loader", "PeLoad enter", "name", program_name != nullptr ? program_name : "(anon)");
@@ -2765,15 +2814,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     // policy gate can flip it back on if we want to reject such
     // PEs preemptively.
     //
-    // Delay-load imports are a SECOND import directory (index 13)
-    // that ParseHeaders does not report on — a PE can carry them
-    // with an empty directory 1, which would otherwise come back
-    // as PeStatus::Ok and skip the whole import-machinery gate
-    // below (thunks page, proc-env page, binder). Compute it here
-    // so the gate reads "this image imports something", whichever
-    // directory it used.
-    const PeDataDir delay_dir = ReadDataDir(file, file_len, h, kDirEntryDelayImport);
-    const bool has_delay_imports = delay_dir.rva != 0 && delay_dir.size != 0;
+    // ParseHeaders reports either ordinary or delay imports as ImportsPresent.
+    const bool has_imports = ps == PeStatus::ImportsPresent;
 
     PeStatus effective_ps = ps;
     if (effective_ps != PeStatus::Ok && effective_ps != PeStatus::ImportsPresent &&
@@ -3085,7 +3127,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     //     EnterUserMode32 (via wrmsr) so the fs-relative reads
     //     land here rather than at linear 0x18 / 0x30.
     u64 teb_va = 0;
-    if (ps == PeStatus::ImportsPresent)
+    if (has_imports)
     {
         auto teb_frame_r = AllocateFrame();
         if (!teb_frame_r)
@@ -3130,6 +3172,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             //                no modules" state. CRT walkers wrap
             //                straight back without dereferencing
             //                anything outside this struct.
+            constexpr u64 kTeb64OffStackBase = 0x08;
+            constexpr u64 kTeb64OffStackLimit = 0x10;
             constexpr u64 kTeb64OffPeb = 0x60;
             constexpr u64 kPebOffsetInTeb = 0x100;
             constexpr u64 kLdrOffsetInTeb = 0x200;
@@ -3146,6 +3190,12 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
                 for (u64 b = 0; b < 4; ++b)
                     teb_direct[page_off + b] = static_cast<u8>((value >> (b * 8)) & 0xFF);
             };
+
+            // NT_TIB.StackBase / StackLimit — MSVC & MinGW __chkstk compare
+            // probe target against gs:[0x10] and skip probing whenever RSP is
+            // already >= StackLimit.
+            write_u64(kTeb64OffStackBase, plan.top);
+            write_u64(kTeb64OffStackLimit, plan.commit_lo);
 
             // TEB.ProcessEnvironmentBlock -> PEB
             write_u64(kTeb64OffPeb, kPebVa);
@@ -3253,7 +3303,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     //     argv=[program_name, NULL], program_name="a.exe". PE32
     //     accessors live in a 32-bit kernel32 — gated alongside
     //     Layer 4.
-    if (!h.is_pe32 && (ps == PeStatus::ImportsPresent || has_delay_imports))
+    if (!h.is_pe32 && has_imports)
     {
         auto env_frame_r = AllocateFrame();
         if (!env_frame_r)
@@ -3266,7 +3316,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
         auto* env_direct = static_cast<u8*>(PhysToVirt(env_frame));
         for (u64 i = 0; i < kPageSize; ++i)
             env_direct[i] = 0;
-        win32::Win32ProcEnvPopulate(env_direct, program_name, h.image_base);
+        win32::Win32ProcEnvPopulate(env_direct, program_name, h.image_base, cmdline);
         AddressSpaceMapUserPage(as, win32::kProcEnvVa, env_frame,
                                 kPagePresent | kPageUser | kPageWritable | kPageNoExecute);
         if ((AddressSpaceProbePteRaw(as, win32::kProcEnvVa) & kPagePresent) == 0)
@@ -3335,7 +3385,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     // R-X. `Win32ThunksPopulate` writes the full `sizeof(kThunksBytes)`
     // into the direct-map window; any trailing bytes in the second
     // page beyond the stub table stay zeroed from the pre-clear.
-    if (!h.is_pe32 && (ps == PeStatus::ImportsPresent || has_delay_imports))
+    if (!h.is_pe32 && has_imports)
     {
         auto stubs_frame_r = AllocateContiguousFrames(2);
         if (!stubs_frame_r)
@@ -3398,7 +3448,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             return r;
         }
     }
-    else if (h.is_pe32 && (ps == PeStatus::ImportsPresent || has_delay_imports))
+    else if (h.is_pe32 && has_imports)
     {
         // PE32 IAT walk + 32-bit Win32 thunks page. Unresolved
         // imports get pointed at the i386 "SYS_EXIT(0xDEAD0042)"
@@ -3482,7 +3532,7 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     // delay-loaded still calls into kernel32 (HeapAlloc et al) once
     // the slots are bound, so it needs the per-process Win32 heap
     // just as much as a statically-importing one.
-    r.imports_resolved = (ps == PeStatus::ImportsPresent) || has_delay_imports;
+    r.imports_resolved = has_imports;
     r.is_pe32 = h.is_pe32;
     r.entry_va = tls_entry_override != 0 ? tls_entry_override : (h.image_base + h.entry_rva);
     r.stack_va = plan.commit_lo;
@@ -3601,7 +3651,7 @@ void ReportImports(const u8* file, u64 file_len, const PeHeaders& h)
     //   u32 FirstThunk           (RVA of IAT)
     // Terminated by an all-zero descriptor.
     const u64 tbl_off = RvaToFile(file, file_len, h, imp.rva);
-    if (tbl_off == ~u64(0) || tbl_off + imp.size > file_len)
+    if (tbl_off == ~u64(0) || tbl_off > file_len || imp.size > file_len - tbl_off)
     {
         SerialWrite("  imports: <bad rva>\n");
         return;
@@ -3614,14 +3664,11 @@ void ReportImports(const u8* file, u64 file_len, const PeHeaders& h)
 
     u32 dll_count = 0;
     u32 fn_count = 0;
-    constexpr u32 kMaxDll = 64;
     constexpr u32 kMaxFnPerDll = 64;
 
-    for (u32 d = 0; d < kMaxDll; ++d)
+    for (u32 d = 0; d < kMaxImportDescriptors && d < imp.size / kImportDescriptorSize; ++d)
     {
-        const u64 desc_off = tbl_off + u64(d) * 20;
-        if (desc_off + 20 > file_len)
-            break;
+        const u64 desc_off = tbl_off + static_cast<u64>(d) * kImportDescriptorSize;
         const u8* desc = file + desc_off;
         const u32 orig_thunk = LeU32(desc + 0);
         const u32 name_rva = LeU32(desc + 12);
@@ -3814,7 +3861,7 @@ void ReportDelayImports(const u8* file, u64 file_len, const PeHeaders& h)
         SerialWrite("  delay-imports: <bad rva>\n");
         return;
     }
-    for (u32 d = 0; d < kMaxDelayDescriptors; ++d)
+    for (u32 d = 0; d < kMaxDelayDescriptors && d < dir.size / kDelayDescriptorSize; ++d)
     {
         DelayDescriptor desc{};
         const DelayDescStatus ds = ReadDelayDescriptor(file, file_len, tbl_off, d, desc);

@@ -926,3 +926,9 @@ __declspec(dllexport) int ShellAboutA(HANDLE hWnd, const char* szApp, const char
     shell_about_core(szApp ? szApp : "", szOtherStuff ? szOtherStuff : "");
     return 1;
 }
+
+__declspec(dllexport) HANDLE SHBrowseForFolderW(void* lpbi)
+{
+    (void)lpbi;
+    return (HANDLE)0;
+}

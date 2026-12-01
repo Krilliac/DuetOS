@@ -10,20 +10,41 @@ typedef unsigned int DWORD;
 typedef unsigned long long SIZE_T;
 typedef unsigned short wchar_t16;
 
-/* VARIANT is a 16-byte tagged union. VariantInit sets vt = 0
- * (VT_EMPTY); VariantClear zeros the whole thing. */
+/* On x86-64 Windows, VARIANT / PROPVARIANT is 24 bytes:
+ *   [0..1]   VARTYPE vt (VT_EMPTY=0, VT_BSTR=8)
+ *   [2..7]   wReserved1..3
+ *   [8..23]  union payload (e.g. BSTR at offset 8). */
+#define DUETOS_VARIANT_BYTES 24
+#define DUETOS_VT_BSTR 8
+
+__declspec(dllexport) void SysFreeString(wchar_t16* bstr);
+__declspec(dllexport) unsigned int SysStringByteLen(const wchar_t16* bstr);
+__declspec(dllexport) wchar_t16* SysAllocStringByteLen(const char* psz, unsigned int len);
 
 __declspec(dllexport) void VariantInit(void* v)
 {
     if (!v)
         return;
     unsigned char* b = (unsigned char*)v;
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < DUETOS_VARIANT_BYTES; ++i)
         b[i] = 0;
 }
 
 __declspec(dllexport) unsigned long VariantClear(void* v)
 {
+    if (!v)
+        return 0; /* S_OK */
+    unsigned char* b = (unsigned char*)v;
+    unsigned short vt = (unsigned short)((unsigned int)b[0] | ((unsigned int)b[1] << 8));
+    if (vt == DUETOS_VT_BSTR)
+    {
+        wchar_t16* bstr = (wchar_t16*)0;
+        unsigned char* bp = (unsigned char*)&bstr;
+        for (int i = 0; i < 8; ++i)
+            bp[i] = b[8 + i];
+        if (bstr != (wchar_t16*)0)
+            SysFreeString(bstr);
+    }
     VariantInit(v);
     return 0; /* S_OK */
 }
@@ -172,24 +193,45 @@ __declspec(dllexport) int SysReAllocString(wchar_t16** pbstr, const wchar_t16* s
     return 1;
 }
 
-/* VariantCopy(dst, src) — discard dst then deep-copy src. v0 has
- * no VT_BSTR / VT_DISPATCH refcount handling, so the deep-copy
- * is just a flat 16-byte memcpy. Real OLE callers using BSTR /
- * IDispatch values would leak the source on copy; v0 workloads
- * don't hit that. */
+/* VariantCopy(dst, src) — discard dst then copy all 24 bytes of the
+ * x86-64 VARIANT, deep-copying VT_BSTR so callers like 7-Zip's
+ * CPropVariant never double-free or truncate high payload bytes. */
 __declspec(dllexport) unsigned long VariantCopy(void* dst, const void* src)
 {
     if (!dst)
         return 0x80004003UL; /* E_POINTER */
+    if (dst == src)
+        return 0; /* S_OK */
     if (!src)
     {
-        VariantInit(dst);
+        VariantClear(dst);
         return 0;
     }
     VariantClear(dst);
     const unsigned char* sb = (const unsigned char*)src;
     unsigned char* db = (unsigned char*)dst;
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < DUETOS_VARIANT_BYTES; ++i)
         db[i] = sb[i];
+    unsigned short vt = (unsigned short)((unsigned int)sb[0] | ((unsigned int)sb[1] << 8));
+    if (vt == DUETOS_VT_BSTR)
+    {
+        wchar_t16* src_bstr = (wchar_t16*)0;
+        unsigned char* sp = (unsigned char*)&src_bstr;
+        for (int i = 0; i < 8; ++i)
+            sp[i] = sb[8 + i];
+        if (src_bstr != (wchar_t16*)0)
+        {
+            unsigned int byte_len = SysStringByteLen(src_bstr);
+            wchar_t16* dup = SysAllocStringByteLen((const char*)src_bstr, byte_len);
+            if (!dup)
+            {
+                VariantInit(dst);
+                return 0x8007000EUL; /* E_OUTOFMEMORY */
+            }
+            const unsigned char* dp = (const unsigned char*)&dup;
+            for (int i = 0; i < 8; ++i)
+                db[8 + i] = dp[i];
+        }
+    }
     return 0;
 }

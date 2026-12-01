@@ -676,20 +676,6 @@ set +e
     /export:NtWaitForSingleObject \
     /export:ZwWaitForSingleObject=NtWaitForSingleObject \
     `# STATUS_NOT_IMPLEMENTED aliases — route every unimplemented Nt* here` \
-    /export:NtCreateFile=NtReturnNotImpl \
-    /export:ZwCreateFile=NtReturnNotImpl \
-    /export:NtOpenFile=NtReturnNotImpl \
-    /export:ZwOpenFile=NtReturnNotImpl \
-    /export:NtReadFile=NtReturnNotImpl \
-    /export:ZwReadFile=NtReturnNotImpl \
-    /export:NtWriteFile=NtReturnNotImpl \
-    /export:ZwWriteFile=NtReturnNotImpl \
-    /export:NtDeviceIoControlFile=NtReturnNotImpl \
-    /export:ZwDeviceIoControlFile=NtReturnNotImpl \
-    /export:NtQueryInformationFile=NtReturnNotImpl \
-    /export:ZwQueryInformationFile=NtReturnNotImpl \
-    /export:NtSetInformationFile=NtReturnNotImpl \
-    /export:ZwSetInformationFile=NtReturnNotImpl \
     /export:NtQueryVolumeInformationFile=NtReturnNotImpl \
     /export:ZwQueryVolumeInformationFile=NtReturnNotImpl \
     /export:NtProtectVirtualMemory=NtReturnNotImpl \
@@ -800,6 +786,8 @@ set +e
     /export:__C_specific_handler \
     /export:RtlAddVectoredExceptionHandler \
     /export:RtlRemoveVectoredExceptionHandler \
+    /export:RtlMultiByteToUnicodeN \
+    /export:RtlUnicodeToOemN \
     /out:"${DLL}" \
     "${OBJS[@]}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

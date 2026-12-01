@@ -1894,7 +1894,7 @@ enum SyscallNumber : u64
     // caller's win32_handles table that the spawner copies into
     // the child's table before ring-3 entry.
     //   rdi = const char* user path           // NUL-terminated
-    //   rsi = u64 flags                        // reserved (ignored)
+    //   rsi = u64 flags                        // bit 0 selects the optional command-line pointer in r10
     //   rdx = const ProcessSpawnStdio* bundle  // 24 bytes; nullptr = no inheritance
     // Returns the new pid on success, (u64)-1 on failure (any
     // inherited handle resolves to a non-pipe / non-file slot,

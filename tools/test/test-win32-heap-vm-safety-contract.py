@@ -173,6 +173,13 @@ class Win32HeapVmSafetyContractTests(unittest.TestCase):
             self.assertRegex(body, rf"\b{field}\b")
         resolve = code_only(function_body(self.heap, "ResolveBindingLocked"))
         self.assertIn("binding.slot", resolve)
+        default = resolve[:resolve.index("using duetos::core::Process")]
+        self.assertIn("binding.base_va != proc->heap_base", default)
+        self.assertIn("binding.generation != 1", default)
+        self.assertNotIn("binding.pages", default)
+        self.assertIn("return ResolveDefaultViewLocked(proc, view_out)", default)
+        self.assertIn("proc->heap_base, proc->heap_pages, &proc->heap_free_head",
+                      function_body(self.heap, "ResolveDefaultViewLocked"))
         self.assertIn("row.in_use", resolve)
         self.assertIn("row.base_va != binding.base_va", resolve)
         self.assertIn("row.pages != binding.pages", resolve)
@@ -187,10 +194,32 @@ class Win32HeapVmSafetyContractTests(unittest.TestCase):
         self.assertIn("max_hops", allocation)
         self.assertRegex(allocation, r"hop\s*<\s*max_hops")
         for body in (allocation, freeing, sizing):
+            self.assertIn("block_size < kMinBlockSize", body)
             self.assertRegex(body, r"block_size\s*>\s*heap_end\s*-\s*(?:cur|block_header)")
-            self.assertIn("block_size & 7", body)
+            self.assertIn("!IsHeapAligned(block_size)", body)
+        self.assertIn("kWin32HeapAlignment = 16", code_only(self.heap_header))
+        self.assertIn("kAlignmentMask = kWin32HeapAlignment - 1", code_only(self.heap))
+        self.assertIn("(value & kAlignmentMask) == 0", function_body(self.heap, "IsHeapAligned"))
+        self.assertIn("(payload + kAlignmentMask) & ~kAlignmentMask", rounding)
+        self.assertIn("IsHeapAligned(header_va)", function_body(self.heap, "IsHeaderVaInHeap"))
+        for body in (freeing, sizing):
+            self.assertIn("!IsHeapAligned(user_ptr)", body)
         self.assertIn("IsFreeLinkInHeap", allocation)
         self.assertIn("IsFreeLinkInHeap", freeing)
+
+    def test_only_clean_exhaustion_can_publish_growth(self) -> None:
+        alloc = code_only(function_body(self.heap, "HeapAllocLocked"))
+        self.assertEqual(alloc.count("AllocStatus::Exhausted"), 1)
+        self.assertIn("return cur == 0 ? AllocStatus::Exhausted : AllocStatus::Fault;", alloc)
+        self.assertRegex(alloc, r"if \(!ReadHeapU64\(proc, cur, &block_size\).*?\)\s*return AllocStatus::Fault;")
+        caller = code_only(function_body(self.heap, "HeapAllocMaybeGrowLocked"))
+        self.assertRegex(caller, r"if \(status == AllocStatus::Exhausted && allow_default_grow\)\s*"
+                                 r"return TryGrowDefaultHeapLocked\(")
+        growth = code_only(function_body(self.heap, "TryGrowDefaultHeapLocked"))
+        rollback = growth.index("UnmapHeapPrefix(proc, old_end, grow_pages)")
+        self.assertLess(growth.rindex("WriteHeapU64"), rollback)
+        self.assertLess(rollback, growth.index("proc->heap_pages +="))
+        self.assertLess(rollback, growth.index("proc->heap_free_head ="))
 
     def test_seed_is_committed_before_kernel_metadata_publication(self) -> None:
         init = code_only(function_body(self.heap, "Win32HeapInit"))

@@ -350,43 +350,187 @@ static unsigned long long sys_dll_load_from_path(const char* name)
  * `hFile` (reserved on Windows) and `flags` (DONT_RESOLVE_DLL_REFERENCES,
  * LOAD_LIBRARY_AS_DATAFILE, ...) are accepted but ignored in v0
  * — the kernel always maps + resolves the same way regardless. */
-__declspec(dllexport) void* LoadLibraryA(const char* name)
+static int LoadLibraryHasTraversal(const char* s)
+{
+    for (int i = 0; s[i] != '\0'; ++i)
+    {
+        int at_seg_start = (i == 0 || s[i - 1] == '\\' || s[i - 1] == '/');
+        if (at_seg_start && s[i] == '.' && s[i + 1] == '.' && (s[i + 2] == '\0' || s[i + 2] == '\\' || s[i + 2] == '/'))
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static char AsciiLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+}
+
+static const char* MatchCaseInsensitivePathPrefix(const char* s, const char* prefix)
+{
+    int i = 0;
+    while (prefix[i] != '\0')
+    {
+        char sc = s[i];
+        char pc = prefix[i];
+        if (sc == '\0')
+            return (const char*)0;
+        if (pc == '/')
+        {
+            if (sc != '/' && sc != '\\')
+                return (const char*)0;
+        }
+        else if (AsciiLower(sc) != AsciiLower(pc))
+        {
+            return (const char*)0;
+        }
+        ++i;
+    }
+    return s + i;
+}
+
+/* Strip a safe single root / System32 directory prefix into a bare DLL
+ * filename (no remaining slashes or traversal segments). Returns NULL
+ * if `name` has any unsafe traversal or nested subdirectory. */
+static const char* ExtractSafeDllLeaf(const char* name)
+{
+    if (LoadLibraryHasTraversal(name))
+        return (const char*)0;
+    static const char* const kSafePrefixes[] = {
+        "X:/Windows/System32/", "C:/Windows/System32/", "X:/System32/", "C:/System32/", "/disk/0/", "X:/", "C:/", "/",
+    };
+    const unsigned long count = sizeof(kSafePrefixes) / sizeof(kSafePrefixes[0]);
+    for (unsigned long p = 0; p < count; ++p)
+    {
+        const char* rest = MatchCaseInsensitivePathPrefix(name, kSafePrefixes[p]);
+        if (rest != (const char*)0 && rest[0] != '\0')
+        {
+            int has_sep = 0;
+            for (int i = 0; rest[i] != '\0'; ++i)
+            {
+                if (rest[i] == '/' || rest[i] == '\\')
+                {
+                    has_sep = 1;
+                    break;
+                }
+            }
+            if (!has_sep)
+                return rest;
+            return (const char*)0;
+        }
+    }
+    return (const char*)0;
+}
+
+static void* s_attached_dlls[32];
+static int s_attached_dll_count = 0;
+
+/* Invoke DllMain(h, DLL_PROCESS_ATTACH, NULL) once per freshly disk-loaded
+ * DLL. Side-by-side DLLs like 7z.dll register their formats/codecs in C++
+ * static constructors called from _DllMainCRTStartup. Skip datafile /
+ * no-resolve LoadLibraryEx loads and guard against re-entry. */
+static void kernel32_invoke_dllmain_once(void* h, DWORD flags)
+{
+    if (h == (void*)0)
+        return;
+    /* DONT_RESOLVE_DLL_REFERENCES (0x1) | LOAD_LIBRARY_AS_DATAFILE (0x2) |
+     * LOAD_LIBRARY_AS_IMAGE_RESOURCE (0x20) |
+     * LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE (0x40). */
+    if ((flags & 0x63u) != 0)
+        return;
+    for (int i = 0; i < s_attached_dll_count; ++i)
+    {
+        if (s_attached_dlls[i] == h)
+            return;
+    }
+    if (s_attached_dll_count < 32)
+        s_attached_dlls[s_attached_dll_count++] = h;
+
+    const unsigned char* base = (const unsigned char*)h;
+    if (base[0] != 'M' || base[1] != 'Z')
+        return;
+    unsigned int e_lfanew = (unsigned int)base[0x3C] | ((unsigned int)base[0x3D] << 8) |
+                            ((unsigned int)base[0x3E] << 16) | ((unsigned int)base[0x3F] << 24);
+    if (e_lfanew < 0x40u || e_lfanew > 0x1000u)
+        return;
+    const unsigned char* nt = base + e_lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0)
+        return;
+    const unsigned char* opt = nt + 24;
+    unsigned short magic = (unsigned short)((unsigned int)opt[0] | ((unsigned int)opt[1] << 8));
+    if (magic != 0x020Bu)
+        return;
+    unsigned int entry_rva = (unsigned int)opt[16] | ((unsigned int)opt[17] << 8) | ((unsigned int)opt[18] << 16) |
+                             ((unsigned int)opt[19] << 24);
+    if (entry_rva == 0u)
+        return;
+
+    typedef BOOL (*DllMainFn)(void*, DWORD, void*);
+    DllMainFn entry = (DllMainFn)(base + entry_rva);
+    (void)entry(h, 1u /* DLL_PROCESS_ATTACH */, (void*)0);
+}
+
+static void* LoadLibraryA_Internal(const char* name, DWORD flags)
 {
     if (name == (const char*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
     void* h = (void*)(unsigned long long)sys_dll_base_by_name(name);
     if (h != (void*)0)
         return h;
-    return (void*)(unsigned long long)sys_dll_load_from_path(name);
+    h = (void*)(unsigned long long)sys_dll_load_from_path(name);
+    if (h != (void*)0)
+    {
+        kernel32_invoke_dllmain_once(h, flags);
+        return h;
+    }
+    const char* leaf = ExtractSafeDllLeaf(name);
+    if (leaf != (const char*)0)
+    {
+        h = (void*)(unsigned long long)sys_dll_base_by_name(leaf);
+        if (h != (void*)0)
+            return h;
+        h = (void*)(unsigned long long)sys_dll_load_from_path(leaf);
+        if (h != (void*)0)
+        {
+            kernel32_invoke_dllmain_once(h, flags);
+            return h;
+        }
+    }
+    return (void*)0;
 }
 
-__declspec(dllexport) void* LoadLibraryW(const WCHAR_t* name)
+__declspec(dllexport) void* LoadLibraryA(const char* name)
 {
-    if (name == (const WCHAR_t*)0)
-        return (void*)(unsigned long long)sys_dll_base_by_name("");
-    char abuf[64];
-    int i = 0;
-    while (i < 63 && name[i] != 0)
-    {
-        abuf[i] = (char)(name[i] & 0xFF);
-        ++i;
-    }
-    abuf[i] = 0;
-    return LoadLibraryA(abuf);
+    return LoadLibraryA_Internal(name, 0u);
 }
 
 __declspec(dllexport) void* LoadLibraryExW(const WCHAR_t* name, void* hFile, DWORD flags)
 {
     (void)hFile;
-    (void)flags;
-    return LoadLibraryW(name);
+    if (name == (const WCHAR_t*)0)
+        return (void*)(unsigned long long)sys_dll_base_by_name("");
+    char abuf[260];
+    int i = 0;
+    while (i < 259 && name[i] != 0)
+    {
+        abuf[i] = (char)(name[i] & 0xFF);
+        ++i;
+    }
+    abuf[i] = 0;
+    return LoadLibraryA_Internal(abuf, flags);
+}
+
+__declspec(dllexport) void* LoadLibraryW(const WCHAR_t* name)
+{
+    return LoadLibraryExW(name, (void*)0, 0u);
 }
 
 __declspec(dllexport) void* LoadLibraryExA(const char* name, void* hFile, DWORD flags)
 {
     (void)hFile;
-    (void)flags;
-    return LoadLibraryA(name);
+    return LoadLibraryA_Internal(name, flags);
 }
 
 /* GetModuleHandleExW / GetModuleHandleExA — the *Ex* variants

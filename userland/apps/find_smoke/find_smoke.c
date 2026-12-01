@@ -43,6 +43,7 @@ static void OutDec(unsigned int v)
 
 void __cdecl mainCRTStartup(void)
 {
+    int all_ok = 1;
     Out("[find_smoke] starting\r\n");
 
     /* FindFirstFileW + FindNextFileW iteration. */
@@ -53,6 +54,7 @@ void __cdecl mainCRTStartup(void)
         if (h == INVALID_HANDLE_VALUE)
         {
             Out("FAIL\r\n");
+            all_ok = 0;
         }
         else
         {
@@ -62,7 +64,8 @@ void __cdecl mainCRTStartup(void)
             Out("PASS entries=");
             OutDec((unsigned int)count);
             Out("\r\n");
-            FindClose(h);
+            if (!FindClose(h))
+                all_ok = 0;
         }
     }
 
@@ -72,8 +75,8 @@ void __cdecl mainCRTStartup(void)
         HANDLE h = FindFirstFileExW(L"/etc/*", FindExInfoStandard, &fd, FindExSearchNameMatch, NULL, 0);
         Out("[find_smoke] FindFirstFileExW    = ");
         Out(h != INVALID_HANDLE_VALUE ? "PASS\r\n" : "FAIL/STUB\r\n");
-        if (h != INVALID_HANDLE_VALUE)
-            FindClose(h);
+        if (h == INVALID_HANDLE_VALUE || !FindClose(h))
+            all_ok = 0;
     }
 
     /* Find on missing pattern. */
@@ -83,10 +86,35 @@ void __cdecl mainCRTStartup(void)
         Out("[find_smoke] FindFirstFileW(?)    = ");
         Out(h == INVALID_HANDLE_VALUE ? "PASS (INVALID, as expected)\r\n" : "FAIL\r\n");
         if (h != INVALID_HANDLE_VALUE)
+        {
             FindClose(h);
+            all_ok = 0;
+        }
+    }
+
+    {
+        WIN32_FIND_DATAW fd = {0};
+        HANDLE h = FindFirstFileW(L"/etc/version", &fd);
+        int exact = h != INVALID_HANDLE_VALUE;
+        if (exact)
+        {
+            exact = lstrcmpW(fd.cFileName, L"version") == 0 && !FindNextFileW(h, &fd);
+            if (!FindClose(h))
+                exact = 0;
+        }
+        if (!exact)
+        {
+            Out("[find_smoke] FAIL exact /etc/version match\r\n");
+            all_ok = 0;
+        }
     }
 
     Out("[find_smoke] done\r\n");
+    if (!all_ok)
+    {
+        Out("[ring3-find-smoke] FAIL\r\n");
+        ExitProcess(1);
+    }
     Out("[ring3-find-smoke] PASS\r\n");
     ExitProcess(0);
 }

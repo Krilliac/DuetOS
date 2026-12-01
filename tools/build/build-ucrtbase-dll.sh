@@ -93,10 +93,13 @@ set +e
     /export:__acrt_iob_func \
     /export:fopen /export:_wfopen /export:fclose \
     /export:fread /export:fwrite /export:fflush \
-    /export:fputs /export:fputc /export:fgets /export:fgetc \
-    /export:fseek /export:ftell /export:feof /export:ferror \
-    /export:strncmp /export:strncpy /export:strcat /export:strncat \
-    /export:_stricmp /export:_strnicmp \
+    /export:fputs /export:fputc /export:putc /export:fgets /export:fgetc /export:getc /export:ungetc \
+    /export:fseek /export:ftell /export:fgetpos /export:fsetpos /export:feof /export:ferror /export:clearerr \
+    /export:setvbuf /export:setbuf /export:tmpfile /export:tmpnam /export:tmpnam_s \
+    /export:_lock_file /export:_unlock_file \
+    /export:strncmp /export:strncpy /export:strcat /export:strncat /export:strnlen /export:wcsnlen /export:_strdup /export:strcpy_s \
+    /export:_stricmp /export:_strnicmp /export:_stricoll /export:strcoll /export:_strnicoll /export:_strncoll \
+    /export:_wcsicoll /export:wcscoll /export:_wcsnicoll /export:_wcsncoll \
     /export:abs /export:labs /export:llabs \
     /export:isalpha /export:isdigit /export:isspace /export:isprint /export:isalnum \
     /export:toupper /export:tolower \
@@ -104,26 +107,32 @@ set +e
     /export:sscanf /export:vsscanf \
     /export:rand /export:srand \
     /export:getenv /export:_putenv /export:_putenv_s \
-    /export:_errno \
+    /export:_errno /export:strerror /export:perror \
     /export:_beginthread /export:_beginthreadex \
     /export:_endthread /export:_endthreadex \
-    /export:__p___argv /export:__p___argc /export:__p__commode \
-    /export:_get_initial_narrow_environment /export:_initialize_narrow_environment \
-    /export:_configure_narrow_argv \
-    /export:_initialize_onexit_table /export:_register_onexit_function \
+    /export:__p___argv /export:__p___argc /export:__p__commode /export:__p__fmode \
+    /export:__p___wargv /export:__p__environ /export:__p__wenviron \
+    /export:_get_initial_narrow_environment /export:_get_initial_wide_environment /export:_initialize_narrow_environment \
+    /export:_configure_narrow_argv /export:_initialize_wide_environment /export:_configure_wide_argv \
+    /export:_get_wide_winmain_command_line /export:_get_narrow_winmain_command_line \
+    /export:_initialize_onexit_table /export:_register_onexit_function /export:_execute_onexit_table \
     /export:_crt_atexit /export:_callnewh \
-    /export:_set_fmode /export:_set_new_mode /export:_setmode \
+    /export:_set_fmode /export:_get_fmode /export:_set_new_mode /export:_setmode \
     /export:_seh_filter_exe /export:_invalid_parameter_noinfo /export:_purecall \
-    /export:_open_osfhandle /export:_tell /export:_pipe /export:_pclose \
-    /export:_wpopen /export:_close /export:_dup /export:_dup2 /export:_getch \
+    /export:_open_osfhandle /export:_get_osfhandle /export:_fileno /export:_isatty \
+    /export:_open /export:_wopen /export:_read /export:_write /export:_lseek /export:_lseeki64 /export:_fdopen /export:_filelengthi64 \
+    /export:_stat64 /export:_stat64i32 /export:_fstat64 /export:_fstat64i32 /export:remove /export:_unlink \
+    /export:_tell /export:_pipe /export:_pclose /export:_popen /export:_wpopen /export:_close /export:_dup /export:_dup2 /export:_getch \
     /export:_ultoa /export:_ultoa_s \
     /export:_wcsicmp /export:_wcsnicmp /export:_wcslwr /export:_wcsupr \
-    /export:_wtol /export:wcsspn /export:setlocale \
+    /export:_wtol /export:wcsspn /export:setlocale /export:localeconv /export:___lc_codepage_func \
+    /export:mbrtowc /export:mbsrtowcs /export:wcrtomb /export:mbrlen /export:strftime \
     /export:iswalpha /export:iswdigit /export:iswspace /export:iswxdigit \
-    /export:towlower /export:towupper /export:_time32 \
+    /export:towlower /export:towupper /export:_time32 /export:_time64 /export:_localtime64 /export:_mktime64 /export:_ctime64 \
     /export:__stdio_common_vfprintf /export:__stdio_common_vfwprintf \
     /export:__stdio_common_vswprintf \
     /export:__stdio_common_vswprintf_s /export:__stdio_common_vswscanf \
+    /export:_vscwprintf /export:vswprintf_s /export:fwprintf \
     /out:"${DLL}" \
     "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

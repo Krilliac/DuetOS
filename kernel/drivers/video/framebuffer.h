@@ -600,6 +600,12 @@ void FramebufferDrawChar(u32 x, u32 y, char ch, u32 fg, u32 bg);
 /// would exceed the framebuffer width.
 void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg);
 
+/// Transparent variants: plot only set foreground glyph pixels and
+/// leave background pixels untouched so text overlays cleanly over
+/// arbitrary FillRect/gradient backgrounds (Win32 GDI TextOut, dialogs).
+void FramebufferDrawCharTransparent(u32 x, u32 y, char ch, u32 fg);
+void FramebufferDrawStringTransparent(u32 x, u32 y, const char* text, u32 fg);
+
 /// Draw `text` at (x, y) with each font pixel rendered as a
 /// `scale x scale` block — integer-scaled bitmap font. `scale=1`
 /// is identical to FramebufferDrawString; scale=2 produces a
