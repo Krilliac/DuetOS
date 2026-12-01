@@ -4,6 +4,7 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_gpu.h"
+#include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
@@ -156,6 +157,12 @@ constinit DamageBandSet g_bands = {};
 // Number of leading `g_bands.bands[]` entries the next
 // `FramebufferPresent` should flush. 0 ⇒ single-rect path (`g_damage`).
 constinit u32 g_damage_rect_count = 0;
+
+// Static compositor-only scratch buffers for `FramebufferApplyBackdropBlur`
+// (zero heap allocation, zero kernel stack pressure). All callers hold
+// `CompositorLock()` during `DesktopCompose`.
+constinit u32 g_blur_line_scratch[kBackdropBlurMaxLine] = {};
+constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
 
 // Single source of truth for "where do pixel writes go". Called by
 // every primitive's inner loop; the cost is one dependent load +
@@ -599,9 +606,9 @@ void FramebufferAddDamage(u32 x, u32 y, u32 w, u32 h)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
-    MarkDamage(x, y, x_end - x, y_end - y);
+    const u32 cw = (w > g_info.width - x) ? (g_info.width - x) : w;
+    const u32 ch = (h > g_info.height - y) ? (g_info.height - y) : h;
+    MarkDamage(x, y, cw, ch);
 }
 
 DamageRect FramebufferReadDamage()
@@ -626,10 +633,8 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
-    const u32 cw = x_end - x;
-    const u32 ch = y_end - y;
+    const u32 cw = (w > g_info.width - x) ? (g_info.width - x) : w;
+    const u32 ch = (h > g_info.height - y) ? (g_info.height - y) : h;
 
     // Try to merge into an existing rect that overlaps or touches the
     // new one — keeps the count small for cursor movements that pass
@@ -802,8 +807,10 @@ void FramebufferEndCompose()
                 continue;
             const u32 bx = r.x;
             const u32 by = r.y;
-            const u32 bx_end = (r.x + r.w > g_info.width) ? g_info.width : r.x + r.w;
-            const u32 by_end = (r.y + r.h > g_info.height) ? g_info.height : r.y + r.h;
+            if (bx >= g_info.width || by >= g_info.height)
+                continue;
+            const u32 bx_end = (r.w > g_info.width - bx) ? g_info.width : (bx + r.w);
+            const u32 by_end = (r.h > g_info.height - by) ? g_info.height : (by + r.h);
             if (bx >= bx_end || by >= by_end)
                 continue;
             if (snapshot_live)
@@ -996,6 +1003,106 @@ u32 FramebufferReadPixel(u32 x, u32 y)
     return row[x];
 }
 
+u32 FramebufferReadComposePixel(u32 x, u32 y)
+{
+    if (!g_available || x >= g_info.width || y >= g_info.height)
+    {
+        return 0;
+    }
+    const WriteTarget wt = GetWriteTarget();
+    if (wt.base == nullptr)
+    {
+        return 0;
+    }
+    const auto* row = reinterpret_cast<const volatile u32*>(wt.base + static_cast<u64>(y) * wt.pitch);
+    return row[x];
+}
+
+bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 passes, u32 tint_argb, u32 corner_radius)
+{
+    if (!g_available || w == 0u || h == 0u)
+    {
+        return false;
+    }
+
+    u32 clip_x = 0u;
+    u32 clip_y = 0u;
+    u32 clip_w = 0u;
+    u32 clip_h = 0u;
+    if (!BackdropBlurClipRect(g_info.width, g_info.height, x, y, w, h, &clip_x, &clip_y, &clip_w, &clip_h))
+    {
+        return false;
+    }
+
+    // Never stall reading uncached MMIO: if the RAM compose shadow is not
+    // active, degrade cleanly to a translucent tint blend without blur.
+    if (!g_compose_active || g_shadow_base == nullptr || g_shadow_pitch < g_info.width * 4U ||
+        (g_shadow_pitch & 3U) != 0U)
+    {
+        if (((tint_argb >> 24) & 0xFFU) != 0U)
+        {
+            FramebufferBlendRoundRect(clip_x, clip_y, clip_w, clip_h, corner_radius, tint_argb);
+        }
+        return false;
+    }
+
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    RoundedCornerUnderlay* corner_buf = (corner_radius > 1U) ? &g_blur_corner_scratch : nullptr;
+    const BackdropBlurRectResult res = BackdropBlurAndTintRect(
+        reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px, clip_x, clip_y, clip_w, clip_h,
+        radius, passes, tint_argb, g_blur_line_scratch, kBackdropBlurMaxLine, corner_radius, corner_buf);
+    if (!res.applied)
+    {
+        if (((tint_argb >> 24) & 0xFFU) != 0U)
+        {
+            FramebufferBlendRoundRect(clip_x, clip_y, clip_w, clip_h, corner_radius, tint_argb);
+        }
+        return false;
+    }
+
+    MarkDamage(res.clipped_x, res.clipped_y, res.clipped_w, res.clipped_h);
+    return true;
+}
+
+bool FramebufferCaptureCornerUnderlay(u32 x, u32 y, u32 w, u32 h, u32 radius, RoundedCornerUnderlay* out)
+{
+    if (out != nullptr)
+    {
+        out->active = false;
+        out->count = 0u;
+    }
+    if (!g_available || !g_compose_active || g_shadow_base == nullptr || g_shadow_pitch < g_info.width * 4U ||
+        (g_shadow_pitch & 3U) != 0U)
+    {
+        return false;
+    }
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    return CaptureRoundedCornerUnderlay(reinterpret_cast<const u32*>(g_shadow_base), g_info.width, g_info.height,
+                                        pitch_px, x, y, w, h, radius, out);
+}
+
+void FramebufferRestoreCornerUnderlay(const RoundedCornerUnderlay& saved)
+{
+    if (!saved.active || !g_available || !g_compose_active || g_shadow_base == nullptr ||
+        g_shadow_pitch < g_info.width * 4U || (g_shadow_pitch & 3U) != 0U)
+    {
+        return;
+    }
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    if (RestoreRoundedCornerUnderlay(reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px,
+                                     saved))
+    {
+        u32 cx = 0u;
+        u32 cy = 0u;
+        u32 cw = 0u;
+        u32 ch = 0u;
+        if (BackdropBlurClipRect(g_info.width, g_info.height, saved.x, saved.y, saved.w, saved.h, &cx, &cy, &cw, &ch))
+        {
+            MarkDamage(cx, cy, cw, ch);
+        }
+    }
+}
+
 void FramebufferPutPixel(u32 x, u32 y, u32 rgb)
 {
     if (!g_available)
@@ -1049,10 +1156,9 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
     {
         return;
     }
-    // Clip to the surface. Overflow-safe: x + w can't exceed u32::max
-    // because width is already bounded by the surface dimensions.
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    // Clip to the surface using subtraction so `x + w` / `y + h` cannot wrap u32.
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
     if (TryIntelComposeFill(x, y, x_end - x, y_end - y, rgb))
     {
@@ -1082,8 +1188,8 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     {
         return;
     }
-    const u32 x_end = (dst_x + src_w > g_info.width) ? g_info.width : dst_x + src_w;
-    const u32 y_end = (dst_y + src_h > g_info.height) ? g_info.height : dst_y + src_h;
+    const u32 x_end = (src_w > g_info.width - dst_x) ? g_info.width : (dst_x + src_w);
+    const u32 y_end = (src_h > g_info.height - dst_y) ? g_info.height : (dst_y + src_h);
 
     // BitBlt sources arrive as arbitrary kernel buffers (the Win32 window
     // pool is not a published physically-contiguous GPU surface), so this
@@ -1113,15 +1219,17 @@ void FramebufferClear(u32 rgb)
 
 void FramebufferDrawChar(u32 x, u32 y, char ch, u32 fg, u32 bg)
 {
-    if (!g_available)
+    if (!g_available || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
+    const u32 max_rows = (kGlyphHeight < g_info.height - y) ? kGlyphHeight : (g_info.height - y);
+    const u32 max_cols = (kGlyphWidth < g_info.width - x) ? kGlyphWidth : (g_info.width - x);
     const u8* glyph = Font8x8Lookup(ch);
-    for (u32 row = 0; row < kGlyphHeight; ++row)
+    for (u32 row = 0; row < max_rows; ++row)
     {
         const u8 bits = glyph[row];
-        for (u32 col = 0; col < kGlyphWidth; ++col)
+        for (u32 col = 0; col < max_cols; ++col)
         {
             const bool on = (bits & (0x80U >> col)) != 0;
             FramebufferPutPixel(x + col, y + row, on ? fg : bg);
@@ -1138,7 +1246,7 @@ void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg)
     u32 cx = x;
     while (*text != '\0')
     {
-        if (cx + kGlyphWidth > g_info.width)
+        if (cx >= g_info.width || kGlyphWidth > g_info.width - cx)
         {
             break;
         }
@@ -1155,18 +1263,34 @@ namespace
 // scale collapses to scale=1 to keep the call defensive.
 void DrawCharScaled(u32 x, u32 y, char ch, u32 fg, u32 bg, u32 scale)
 {
+    if (!g_available || x >= g_info.width || y >= g_info.height)
+    {
+        return;
+    }
     if (scale == 0)
         scale = 1;
     if (scale > 8)
         scale = 8;
+    const u32 avail_w = g_info.width - x;
+    const u32 avail_h = g_info.height - y;
     const u8* glyph = Font8x8Lookup(ch);
     for (u32 row = 0; row < kGlyphHeight; ++row)
     {
+        const u32 dy = row * scale;
+        if (dy >= avail_h)
+        {
+            break;
+        }
         const u8 bits = glyph[row];
         for (u32 col = 0; col < kGlyphWidth; ++col)
         {
+            const u32 dx = col * scale;
+            if (dx >= avail_w)
+            {
+                break;
+            }
             const bool on = (bits & (0x80U >> col)) != 0;
-            FramebufferFillRect(x + col * scale, y + row * scale, scale, scale, on ? fg : bg);
+            FramebufferFillRect(x + dx, y + dy, scale, scale, on ? fg : bg);
         }
     }
 }
@@ -1184,7 +1308,7 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
     u32 cx = x;
     while (*text != '\0')
     {
-        if (cx + cell > g_info.width)
+        if (cx >= g_info.width || cell > g_info.width - cx)
             break;
         DrawCharScaled(cx, y, *text, fg, bg, scale);
         cx += cell;
@@ -1208,7 +1332,7 @@ u32 StringPixelWidthScaled(const char* text, u32 scale)
 
 void FramebufferDrawRect(u32 x, u32 y, u32 w, u32 h, u32 rgb, u32 thickness)
 {
-    if (!g_available || w == 0 || h == 0 || thickness == 0)
+    if (!g_available || w == 0 || h == 0 || thickness == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
@@ -1221,10 +1345,18 @@ void FramebufferDrawRect(u32 x, u32 y, u32 w, u32 h, u32 rgb, u32 thickness)
     {
         thickness = (cap == 0) ? 1 : cap;
     }
-    FramebufferFillRect(x, y, w, thickness, rgb);                 // top
-    FramebufferFillRect(x, y + h - thickness, w, thickness, rgb); // bottom
-    FramebufferFillRect(x, y, thickness, h, rgb);                 // left
-    FramebufferFillRect(x + w - thickness, y, thickness, h, rgb); // right
+    FramebufferFillRect(x, y, w, thickness, rgb); // top
+    const u64 bot_y = static_cast<u64>(y) + static_cast<u64>(h - thickness);
+    if (bot_y < static_cast<u64>(g_info.height))
+    {
+        FramebufferFillRect(x, static_cast<u32>(bot_y), w, thickness, rgb); // bottom
+    }
+    FramebufferFillRect(x, y, thickness, h, rgb); // left
+    const u64 right_x = static_cast<u64>(x) + static_cast<u64>(w - thickness);
+    if (right_x < static_cast<u64>(g_info.width))
+    {
+        FramebufferFillRect(static_cast<u32>(right_x), y, thickness, h, rgb); // right
+    }
 }
 
 void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
@@ -1255,8 +1387,8 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     // circuited above so the per-pixel call never re-tests them.
     const u32 src_rgb = argb & 0x00FFFFFFU;
     const u8 src_a = static_cast<u8>(alpha);
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
     const WriteTarget wt = GetWriteTarget();
     for (u32 yi = y; yi < y_end; ++yi)
@@ -1287,8 +1419,8 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
         return 0;
     }
 
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     const WriteTarget wt = GetWriteTarget();
     usize dirty = 0;
     for (u32 yi = y; yi < y_end; ++yi)
@@ -1345,8 +1477,8 @@ void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bo
     const i32 bg = static_cast<i32>((bot_rgb >> 8) & 0xFFU);
     const i32 bb = static_cast<i32>(bot_rgb & 0xFFU);
 
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     const u32 span = h - 1U; // we know h >= 2 here
 
     const WriteTarget wt = GetWriteTarget();
@@ -1370,21 +1502,35 @@ void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bo
     MarkDamage(x, y, x_end - x, y_end - y);
 }
 
-void FramebufferFillRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
+namespace
 {
-    if (!g_available || w == 0 || h == 0)
-    {
-        return;
-    }
-    // Clamp radius to half the shorter side. A radius bigger than
-    // that would paint corner curves that overlap each other; the
-    // clamp turns "absurd" radii into a stadium / circle, which is
-    // still a sensible thing to ask for.
+// Clamp a rounded-rect corner radius against half the shorter rect side AND
+// the framebuffer's larger dimension so huge radii can never overflow u32
+// squared-distance math or spin millions of corner iterations.
+constexpr u32 ClampSurfaceRoundRadius(u32 w, u32 h, u32 radius, u32 surf_w, u32 surf_h)
+{
     const u32 max_r = (w < h ? w : h) / 2U;
     if (radius > max_r)
     {
         radius = max_r;
     }
+    const u32 surf_max = (surf_w > surf_h) ? surf_w : surf_h;
+    if (radius > surf_max)
+    {
+        radius = surf_max;
+    }
+    return radius;
+}
+} // namespace
+
+void FramebufferFillRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
+{
+    if (!g_available || w == 0 || h == 0 || x >= g_info.width || y >= g_info.height)
+    {
+        return;
+    }
+    // Clamp radius to half the shorter side and surface bounds.
+    radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
     if (radius == 0)
     {
         FramebufferFillRect(x, y, w, h, rgb);
@@ -1394,95 +1540,117 @@ void FramebufferFillRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
     // Middle band: full width across the rows that aren't in a
     // corner zone. Note h - 2*radius can be 0 if radius == h/2 and
     // h is even — FramebufferFillRect short-circuits on h == 0.
-    FramebufferFillRect(x, y + radius, w, h - 2U * radius, rgb);
+    const u64 mid_y = static_cast<u64>(y) + static_cast<u64>(radius);
+    if (mid_y < static_cast<u64>(g_info.height) && h > 2U * radius)
+    {
+        FramebufferFillRect(x, static_cast<u32>(mid_y), w, h - 2U * radius, rgb);
+    }
 
-    // Per-row "indent" for the corner zones. The arc passes
-    // through the four pixels closest to (radius-1, 0), (0,
-    // radius-1) etc. of each radius-square. For each row at
-    // distance dy from the outer corner, the smallest x-indent
-    // dx is the smallest dx for which (r1 - dx)² + (r1 - dy)²
-    // ≤ r1² where r1 = radius - 1.
-    const u32 r1 = radius - 1U;
-    const u32 r1_sq = r1 * r1;
+    // Per-row "indent" for the corner zones in O(radius) total steps with u64
+    // squared-distance math: smallest dx with (r1 - dx)^2 + (r1 - dy)^2 <= r1^2
+    // where r1 = radius - 1. Matches RoundedCornerRowInset() bit-for-bit.
+    const u64 r1 = static_cast<u64>(radius - 1U);
+    const u64 r1_sq = r1 * r1;
+    u32 dx = radius - 1U;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 vy = r1 - dy;
-        const u32 vy_sq = vy * vy;
-        u32 dx = 0;
-        while (dx < radius)
+        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy_sq = vy * vy;
+        while (dx > 0U)
         {
-            const u32 vx = r1 - dx;
-            if (vx * vx + vy_sq <= r1_sq)
+            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            if (next_vx * next_vx + vy_sq <= r1_sq)
+            {
+                --dx;
+            }
+            else
             {
                 break;
             }
-            ++dx;
         }
-        // Rows are inset by `dx` on each side; if `dx` equals or
-        // exceeds w/2 the row is empty (would happen for very
-        // small rects with the radius clamp; FillRect handles 0).
-        const u32 row_w = (2U * dx >= w) ? 0U : (w - 2U * dx);
+        const u32 row_w = (static_cast<u64>(dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * dx);
         if (row_w == 0)
         {
             continue;
         }
-        // Top corner row: y + dy.
-        FramebufferFillRect(x + dx, y + dy, row_w, 1U, rgb);
-        // Bottom corner row: y + h - 1 - dy. Distinct from the
-        // top row whenever h > 2*radius, but the clamp makes
-        // 2*radius ≤ h, so y+h-1-dy ≥ y+radius for all dy in the
-        // loop and the rows never collide with the middle band.
-        FramebufferFillRect(x + dx, y + h - 1U - dy, row_w, 1U, rgb);
+        const u64 row_x = static_cast<u64>(x) + static_cast<u64>(dx);
+        if (row_x >= static_cast<u64>(g_info.width))
+        {
+            continue;
+        }
+        const u64 top_y = static_cast<u64>(y) + static_cast<u64>(dy);
+        if (top_y < static_cast<u64>(g_info.height))
+        {
+            FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, rgb);
+        }
+        const u64 bot_y = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
+        if (bot_y < static_cast<u64>(g_info.height))
+        {
+            FramebufferFillRect(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, rgb);
+        }
     }
 }
 
 void FramebufferBlendRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 argb)
 {
     // Same corner solve as FramebufferFillRoundRect — see the comments
-    // there for why the indent is computed against (radius - 1). The
-    // only difference is the per-row painter, so keeping the two bodies
-    // side by side is cheaper to keep honest than a shared template
-    // parameterised on a function pointer would be in a hot path.
-    if (!g_available || w == 0 || h == 0)
+    // there for why the indent is computed against (radius - 1).
+    if (!g_available || w == 0 || h == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
-    const u32 max_r = (w < h ? w : h) / 2U;
-    if (radius > max_r)
-    {
-        radius = max_r;
-    }
+    radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
     if (radius == 0)
     {
         FramebufferBlendFill(x, y, w, h, argb);
         return;
     }
 
-    FramebufferBlendFill(x, y + radius, w, h - 2U * radius, argb);
+    const u64 mid_y = static_cast<u64>(y) + static_cast<u64>(radius);
+    if (mid_y < static_cast<u64>(g_info.height) && h > 2U * radius)
+    {
+        FramebufferBlendFill(x, static_cast<u32>(mid_y), w, h - 2U * radius, argb);
+    }
 
-    const u32 r1 = radius - 1U;
-    const u32 r1_sq = r1 * r1;
+    const u64 r1 = static_cast<u64>(radius - 1U);
+    const u64 r1_sq = r1 * r1;
+    u32 dx = radius - 1U;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 vy = r1 - dy;
-        const u32 vy_sq = vy * vy;
-        u32 dx = 0;
-        while (dx < radius)
+        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy_sq = vy * vy;
+        while (dx > 0U)
         {
-            const u32 vx = r1 - dx;
-            if (vx * vx + vy_sq <= r1_sq)
+            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            if (next_vx * next_vx + vy_sq <= r1_sq)
+            {
+                --dx;
+            }
+            else
             {
                 break;
             }
-            ++dx;
         }
-        const u32 row_w = (2U * dx >= w) ? 0U : (w - 2U * dx);
+        const u32 row_w = (static_cast<u64>(dx) * 2ULL >= static_cast<u64>(w)) ? 0U : (w - 2U * dx);
         if (row_w == 0)
         {
             continue;
         }
-        FramebufferBlendFill(x + dx, y + dy, row_w, 1U, argb);
-        FramebufferBlendFill(x + dx, y + h - 1U - dy, row_w, 1U, argb);
+        const u64 row_x = static_cast<u64>(x) + static_cast<u64>(dx);
+        if (row_x >= static_cast<u64>(g_info.width))
+        {
+            continue;
+        }
+        const u64 top_y = static_cast<u64>(y) + static_cast<u64>(dy);
+        if (top_y < static_cast<u64>(g_info.height))
+        {
+            FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(top_y), row_w, 1U, argb);
+        }
+        const u64 bot_y = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
+        if (bot_y < static_cast<u64>(g_info.height))
+        {
+            FramebufferBlendFill(static_cast<u32>(row_x), static_cast<u32>(bot_y), row_w, 1U, argb);
+        }
     }
 }
 
@@ -1646,15 +1814,11 @@ void FramebufferFillCircle(i32 cx, i32 cy, u32 radius, u32 rgb)
 
 void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
 {
-    if (!g_available || w == 0 || h == 0)
+    if (!g_available || w == 0 || h == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
-    const u32 max_r = (w < h ? w : h) / 2U;
-    if (radius > max_r)
-    {
-        radius = max_r;
-    }
+    radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
     if (radius == 0)
     {
         // Fall through to a 1-pixel rectangular outline.
@@ -1664,95 +1828,132 @@ void FramebufferDrawRoundRect(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 rgb)
     // Straight edges between the corner arcs. Top + bottom run
     // from x+radius to x+w-radius; left + right run from y+radius
     // to y+h-radius.
-    if (w > 2 * radius)
+    if (w > 2U * radius)
     {
-        FramebufferFillRect(x + radius, y, w - 2 * radius, 1U, rgb);          // top edge
-        FramebufferFillRect(x + radius, y + h - 1U, w - 2 * radius, 1U, rgb); // bottom edge
+        const u64 ex = static_cast<u64>(x) + static_cast<u64>(radius);
+        if (ex < static_cast<u64>(g_info.width))
+        {
+            FramebufferFillRect(static_cast<u32>(ex), y, w - 2U * radius, 1U, rgb); // top edge
+            const u64 by = static_cast<u64>(y) + static_cast<u64>(h - 1U);
+            if (by < static_cast<u64>(g_info.height))
+            {
+                FramebufferFillRect(static_cast<u32>(ex), static_cast<u32>(by), w - 2U * radius, 1U, rgb); // bottom
+            }
+        }
     }
-    if (h > 2 * radius)
+    if (h > 2U * radius)
     {
-        FramebufferFillRect(x, y + radius, 1U, h - 2 * radius, rgb);          // left edge
-        FramebufferFillRect(x + w - 1U, y + radius, 1U, h - 2 * radius, rgb); // right edge
+        const u64 ey = static_cast<u64>(y) + static_cast<u64>(radius);
+        if (ey < static_cast<u64>(g_info.height))
+        {
+            FramebufferFillRect(x, static_cast<u32>(ey), 1U, h - 2U * radius, rgb); // left edge
+            const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U);
+            if (rx < static_cast<u64>(g_info.width))
+            {
+                FramebufferFillRect(static_cast<u32>(rx), static_cast<u32>(ey), 1U, h - 2U * radius, rgb); // right
+            }
+        }
     }
-    // Four corner arcs. Each arc lives inside a `radius × radius`
-    // square at the corresponding corner; iterate the same
-    // midpoint-style indent the fill primitive uses but plot only
-    // the boundary pixel (the smallest dx for each dy).
-    const u32 r1 = radius - 1U;
-    const u32 r1_sq = r1 * r1;
+    // Four corner arcs in O(radius) total steps with u64 bounds checks.
+    const u64 r1 = static_cast<u64>(radius - 1U);
+    const u64 r1_sq = r1 * r1;
+    u32 dx = radius - 1U;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 vy = r1 - dy;
-        const u32 vy_sq = vy * vy;
-        u32 dx = 0;
-        while (dx < radius)
+        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy_sq = vy * vy;
+        while (dx > 0U)
         {
-            const u32 vx = r1 - dx;
-            if (vx * vx + vy_sq <= r1_sq)
+            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            if (next_vx * next_vx + vy_sq <= r1_sq)
+            {
+                --dx;
+            }
+            else
             {
                 break;
             }
-            ++dx;
         }
-        if (dx >= radius)
-            continue;
-        // Top-left corner pixel: (x + dx, y + dy).
-        FramebufferPutPixel(x + dx, y + dy, rgb);
-        // Top-right corner pixel.
-        FramebufferPutPixel(x + w - 1U - dx, y + dy, rgb);
-        // Bottom-left corner pixel.
-        FramebufferPutPixel(x + dx, y + h - 1U - dy, rgb);
-        // Bottom-right corner pixel.
-        FramebufferPutPixel(x + w - 1U - dx, y + h - 1U - dy, rgb);
+        const u64 lx = static_cast<u64>(x) + static_cast<u64>(dx);
+        const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - 1U - dx);
+        const u64 ty = static_cast<u64>(y) + static_cast<u64>(dy);
+        const u64 by = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
+        const u64 sw = static_cast<u64>(g_info.width);
+        const u64 sh = static_cast<u64>(g_info.height);
+        if (lx < sw && ty < sh)
+        {
+            FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(ty), rgb);
+        }
+        if (rx < sw && ty < sh)
+        {
+            FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(ty), rgb);
+        }
+        if (lx < sw && by < sh)
+        {
+            FramebufferPutPixel(static_cast<u32>(lx), static_cast<u32>(by), rgb);
+        }
+        if (rx < sw && by < sh)
+        {
+            FramebufferPutPixel(static_cast<u32>(rx), static_cast<u32>(by), rgb);
+        }
     }
 }
 
 void FramebufferPunchCorners(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 punch_rgb)
 {
-    if (!g_available || w == 0 || h == 0 || radius == 0)
+    if (!g_available || w == 0 || h == 0 || radius == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
     }
-    const u32 max_r = (w < h ? w : h) / 2U;
-    if (radius > max_r)
-    {
-        radius = max_r;
-    }
+    radius = ClampSurfaceRoundRadius(w, h, radius, g_info.width, g_info.height);
     if (radius == 0)
     {
         return;
     }
-    // Walk the (radius × radius) corner square. For each row
-    // (dy), find the smallest `dx` for which the pixel lies
-    // INSIDE the rounded curve — every column to the left of
-    // that dx is outside the curve and gets the punch colour.
-    // Mirror the result to all four corners.
-    const u32 r1 = radius - 1U;
-    const u32 r1_sq = r1 * r1;
+    // Walk the (radius x radius) corner square in O(radius) total steps with
+    // u64 bounds checks. Mirror the outside span to all four corners.
+    const u64 r1 = static_cast<u64>(radius - 1U);
+    const u64 r1_sq = r1 * r1;
+    u32 dx = radius - 1U;
     for (u32 dy = 0; dy < radius; ++dy)
     {
-        const u32 vy = r1 - dy;
-        const u32 vy_sq = vy * vy;
-        u32 dx = 0;
-        while (dx < radius)
+        const u64 vy = r1 - static_cast<u64>(dy);
+        const u64 vy_sq = vy * vy;
+        while (dx > 0U)
         {
-            const u32 vx = r1 - dx;
-            if (vx * vx + vy_sq <= r1_sq)
+            const u64 next_vx = r1 - static_cast<u64>(dx - 1U);
+            if (next_vx * next_vx + vy_sq <= r1_sq)
+            {
+                --dx;
+            }
+            else
             {
                 break;
             }
-            ++dx;
         }
         if (dx == 0)
             continue; // entire row is inside the curve — no punch
-        // Top-left: paint columns [0, dx) at row dy.
-        FramebufferFillRect(x, y + dy, dx, 1U, punch_rgb);
-        // Top-right: paint the mirrored span at row dy.
-        FramebufferFillRect(x + w - dx, y + dy, dx, 1U, punch_rgb);
-        // Bottom-left.
-        FramebufferFillRect(x, y + h - 1U - dy, dx, 1U, punch_rgb);
-        // Bottom-right.
-        FramebufferFillRect(x + w - dx, y + h - 1U - dy, dx, 1U, punch_rgb);
+        const u64 ty = static_cast<u64>(y) + static_cast<u64>(dy);
+        const u64 by = static_cast<u64>(y) + static_cast<u64>(h - 1U - dy);
+        const u64 rx = static_cast<u64>(x) + static_cast<u64>(w - dx);
+        const u64 sw = static_cast<u64>(g_info.width);
+        const u64 sh = static_cast<u64>(g_info.height);
+        if (ty < sh)
+        {
+            FramebufferFillRect(x, static_cast<u32>(ty), dx, 1U, punch_rgb); // top-left
+            if (rx < sw)
+            {
+                FramebufferFillRect(static_cast<u32>(rx), static_cast<u32>(ty), dx, 1U, punch_rgb); // top-right
+            }
+        }
+        if (by < sh)
+        {
+            FramebufferFillRect(x, static_cast<u32>(by), dx, 1U, punch_rgb); // bottom-left
+            if (rx < sw)
+            {
+                FramebufferFillRect(static_cast<u32>(rx), static_cast<u32>(by), dx, 1U, punch_rgb); // bottom-right
+            }
+        }
     }
 }
 
@@ -2099,33 +2300,40 @@ void FramebufferStrokePath(const PathSegment* segments, u32 count, u32 thickness
 
 void FramebufferDropShadow(u32 x, u32 y, u32 w, u32 h, u32 depth, u8 start_alpha)
 {
-    if (!g_available || w == 0 || h == 0 || depth == 0 || start_alpha == 0)
+    if (!g_available || w == 0 || h == 0 || depth == 0 || start_alpha == 0 || x >= g_info.width || y >= g_info.height)
     {
         return;
+    }
+    const u32 max_depth = (g_info.width > g_info.height) ? g_info.width : g_info.height;
+    if (depth > max_depth)
+    {
+        depth = max_depth;
     }
     // Each shadow band is one pixel inset further from the
     // source rect; alpha decreases linearly from `start_alpha` to
     // zero at the outermost band, so the shadow fades out into
-    // the desktop. `depth+1` divisions to avoid alpha hitting 0
-    // before the last band (which would be a wasted pass).
+    // the desktop.
+    const u64 sw = static_cast<u64>(g_info.width);
+    const u64 sh = static_cast<u64>(g_info.height);
     for (u32 d = 0; d < depth; ++d)
     {
         // Linear ramp: alpha at band d is start_alpha * (depth - d) / depth.
-        const u32 a = (static_cast<u32>(start_alpha) * (depth - d)) / depth;
+        const u32 a = static_cast<u32>((static_cast<u64>(start_alpha) * static_cast<u64>(depth - d)) / depth);
         if (a == 0)
             continue;
         const u32 argb = (a << 24); // black tint
-        // Right band: 1px column from (x+w+d, y+d+1) down to
-        // (x+w+d, y+h+d). The +d+1 vertical offset offsets the
-        // shadow downward so it reads as cast from a light from
-        // top-left, matching the chrome convention.
-        FramebufferBlendFill(x + w + d, y + 1U + d, 1U, h, argb);
-        // Bottom band: 1px row from (x+d+1, y+h+d) across to
-        // (x+w+d, y+h+d). Includes the corner pixel that the
-        // right band already touched at (x+w+d, y+h+d) — the
-        // double-blend is harmless (alpha blending is idempotent
-        // at the same source colour for a single-pixel overlap).
-        FramebufferBlendFill(x + 1U + d, y + h + d, w, 1U, argb);
+        const u64 rx = static_cast<u64>(x) + static_cast<u64>(w) + static_cast<u64>(d);
+        const u64 ry = static_cast<u64>(y) + 1ULL + static_cast<u64>(d);
+        if (rx < sw && ry < sh)
+        {
+            FramebufferBlendFill(static_cast<u32>(rx), static_cast<u32>(ry), 1U, h, argb);
+        }
+        const u64 bx = static_cast<u64>(x) + 1ULL + static_cast<u64>(d);
+        const u64 by = static_cast<u64>(y) + static_cast<u64>(h) + static_cast<u64>(d);
+        if (bx < sw && by < sh)
+        {
+            FramebufferBlendFill(static_cast<u32>(bx), static_cast<u32>(by), w, 1U, argb);
+        }
     }
 }
 
