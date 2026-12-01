@@ -26,25 +26,21 @@
  *   - System-record name enumeration ($MFT, $MFTMirr, ..., root).
  *   - MFT-record-by-index read with USA (update-sequence-array)
  *     fixup applied (NtfsReadMftRecord).
- *   - $DATA resolution for a regular file: resident value, plus a
- *     basic single-run non-resident value via the Rust runlist
- *     decoder (NtfsResolveData / NtfsReadFile).
- *   - Directory enumeration via the resident $INDEX_ROOT ($I30)
- *     index entries PLUS the non-resident $INDEX_ALLOCATION INDX
- *     blocks (USA-fixed, $BITMAP-gated) for large directories
- *     (NtfsEnumerateDir / NtfsFindInDir at every walk level).
+ *   - $DATA resolution and streaming reads for regular files:
+ *     resident values and multi-run (plus sparse) non-resident
+ *     streams of arbitrary size via the Rust runlist decoder
+ *     (NtfsResolveData / NtfsReadFile).
+ *   - Directory enumeration and lookup via the resident $INDEX_ROOT
+ *     ($I30) entries plus non-resident $INDEX_ALLOCATION INDX blocks
+ *     (B-tree VCN descent on NtfsFindInDir, run-straddling INDX
+ *     reads, USA fixup, resident and non-resident $BITMAP gating).
  *
- * GAP (not in scope):
- *   - B-tree descent: $INDEX_ALLOCATION blocks are scanned linearly
- *     (every allocated INDX block is visited), not descended via the
- *     entries' VCN sub-node pointers — lookups stay correct, large
- *     directories just pay O(blocks) instead of O(log n).
- *   - Multi-run / compressed / sparse / encrypted $DATA: the
- *     non-resident decoder follows the FIRST data run only.
+ * Out of scope (read-only interop tier):
+ *   - Compressed / encrypted $DATA streams (rejected fail-closed).
  *   - Alternate data streams (named $DATA), reparse points /
  *     symlinks, $LogFile / $UsnJrnl replay, writes.
- *   - Unicode collation edge cases (names are decoded UTF-16 →
- *     safe ASCII via util::Utf16CpToSafeAscii).
+ *   - Full NTFS $UpCase table collation (ASCII case-folding is used
+ *     for B-tree key ordering; names decode via util::Utf16CpToSafeAscii).
  *
  * Context: kernel, polling-synchronous block reads only.
  */
@@ -75,20 +71,35 @@ inline constexpr u32 kIndxRecordMagic = 0x58444E49; // 'INDX'
 inline constexpr u32 kMaxMftRecordSize = 4096;
 
 // Largest $INDEX_ALLOCATION index block we read into scratch (4096
-// is the format default on every common cluster size).
-inline constexpr u32 kMaxIndexBlockSize = 4096;
+// is the format default on common cluster sizes; 8192 covers larger
+// cluster/index formats while keeping static scratch bounded).
+inline constexpr u32 kMaxIndexBlockSize = 8192;
 // Most data runs we decode from one $INDEX_ALLOCATION runlist.
-inline constexpr u32 kMaxIndexRuns = 16;
-// Sanity cap on INDX blocks scanned per directory lookup — bounds
-// the linear scan against corrupt / hostile runlists.
+inline constexpr u32 kMaxIndexRuns = 64;
+// Maximum B-tree descent depth per $I30 lookup (bounds corrupt/cyclic
+// VCN sub-node pointers).
+inline constexpr u32 kMaxIndexBTreeDepth = 16;
+// Cap on non-resident $BITMAP bytes loaded into scratch (512 B = 4096 blocks).
+inline constexpr u32 kMaxIndexBitmapBytes = 512;
+// Sanity cap on INDX blocks visited during linear enumeration.
 inline constexpr u32 kMaxIndexBlocks = 256;
 
 // Default caller-side cap for one NtfsEnumerateDir listing (the walk
 // itself visits every entry; enumeration output truncates at `cap`).
 inline constexpr u32 kMaxDirEntries = 32;
-// Largest single-run non-resident file we read back (one scratch
-// cluster-run; the resident-$DATA happy path is much smaller).
+// Streaming window size for non-resident $DATA reads (files larger
+// than this window stream cluster-by-cluster across any run count).
 inline constexpr u32 kMaxFileReadBytes = 4096;
+// Most data runs stored in one resolved $DATA DataLocation.
+inline constexpr u32 kMaxDataRuns = 32;
+// Sentinel LCN value representing a sparse (zero-filled) data run.
+inline constexpr u64 kSparseLcn = ~0ull;
+
+struct DataRun
+{
+    u64 lcn; // physical LCN, or kSparseLcn for a sparse run
+    u64 clusters;
+};
 
 struct MftEntry
 {
@@ -108,19 +119,23 @@ struct DirEntry
 };
 
 // Resolved $DATA location for a regular file. `resident` data lives
-// inline in the MFT record (small files); otherwise the first data
-// run is described by (first_lcn, run_clusters) and `size_bytes` is
-// the real (allocated-or-initialised) data length.
+// inline in the MFT record (small files); otherwise `runs[0..run_count)`
+// describes the decoded non-resident runlist (`first_lcn` / `run_clusters`
+// mirror `runs[0]` for caller compatibility) and `size_bytes` is the
+// logical stream length (bytes past `initialized_size` read as zero).
 struct DataLocation
 {
     bool valid;
     bool resident;
     u64 size_bytes;
+    u64 initialized_size;
     // Resident-only: byte offset of the value within the MFT record.
     u32 resident_offset;
-    // Non-resident-only: first run's start LCN + length in clusters.
+    // Non-resident: first run summary + full decoded runlist.
     u64 first_lcn;
     u64 run_clusters;
+    u32 run_count;
+    DataRun runs[kMaxDataRuns];
 };
 
 struct Volume
@@ -148,6 +163,10 @@ const Volume* NtfsVolumeByIndex(u32 index);
 const Volume* NtfsVolumeByHandle(u32 block_handle);
 void NtfsScanAll();
 
+/// Clear the probed volume registry (used by fuzz harnesses and host
+/// tests so repeated probes do not saturate `kMaxVolumes`).
+void NtfsResetRegistry();
+
 /// Read MFT record number `record_num` from volume `v` into `out`
 /// (which must hold at least `v.mft_record_size` bytes) and apply the
 /// update-sequence-array (USA) fixup. Returns InvalidArgument on bad
@@ -156,22 +175,19 @@ void NtfsScanAll();
 ::duetos::core::Result<void> NtfsReadMftRecord(const Volume& v, u64 record_num, u8* out);
 
 /// Resolve the unnamed $DATA attribute of a (already fixed-up) MFT
-/// record. Fills `*out` with either a resident value pointer-offset
-/// or the first non-resident data run. Returns NotFound if the record
-/// has no unnamed $DATA, Corrupt on a malformed attribute.
-///   GAP: follows the FIRST data run of a non-resident value only;
-///   multi-run / compressed / sparse / encrypted $DATA is not mapped.
+/// record. Fills `*out` with either a resident value offset or the
+/// decoded non-resident runlist (up to `kMaxDataRuns` runs, including
+/// sparse runs). Returns NotFound if the record has no unnamed $DATA,
+/// Corrupt on a malformed, compressed, or encrypted stream.
 ::duetos::core::Result<void> NtfsResolveData(const Volume& v, const u8* rec, DataLocation* out);
 
 /// Enumerate the directory whose MFT record is `dir_record_num` on
 /// volume `v`: the resident $INDEX_ROOT ($I30) entries first, then —
 /// for large directories — every allocated INDX block of the
-/// non-resident $INDEX_ALLOCATION attribute ($BITMAP-gated, USA fixup
-/// applied per block). Writes up to `cap` entries into `out_entries[]`
-/// and reports the count via `*out_count`. Used at every level of a
-/// multi-component walk.
-///   GAP: linear INDX scan — b-tree (VCN sub-node) descent
-///   unimplemented; capped at kMaxIndexBlocks blocks per directory.
+/// non-resident $INDEX_ALLOCATION attribute (resident or non-resident
+/// $BITMAP-gated, USA fixup applied per block, run-straddling reads
+/// supported). Writes up to `cap` entries into `out_entries[]` and
+/// reports the count via `*out_count` (bounded by `kMaxIndexBlocks`).
 ///   NOTE: non-reentrant — decodes through module-static scratch
 ///   buffers, so each level's DirEntry results (value copies) must be
 ///   consumed before the next NtfsEnumerateDir / NtfsFindInDir call.
@@ -179,16 +195,15 @@ void NtfsScanAll();
                                               u32* out_count);
 
 /// Enumerate the root directory ($Root, MFT record 5) of volume `v`.
-/// Thin wrapper over NtfsEnumerateDir(v, 5, ...); same GAP applies.
+/// Thin wrapper over NtfsEnumerateDir(v, 5, ...).
 ::duetos::core::Result<void> NtfsEnumerateRoot(const Volume& v, DirEntry* out_entries, u32 cap, u32* out_count);
 
 /// Find a child named `name` directly under the directory whose MFT
 /// record is `dir_record_num` on `v`, filling `*out` with its directory
-/// entry. Returns NotFound if absent. Searches the resident $INDEX_ROOT
-/// slice and (if present) the $INDEX_ALLOCATION INDX blocks, stopping
-/// at the first match; re-walks the index per call (no cache). The
-/// descend primitive for a component walk: the returned `mft_reference`
-/// is the next level's `dir_record_num`.
+/// entry. Returns NotFound if absent. Searches $INDEX_ROOT and descends
+/// $INDEX_ALLOCATION INDX blocks via B-tree VCN sub-node pointers
+/// (capped at `kMaxIndexBTreeDepth`, `$BITMAP`-gated, self-VCN checked),
+/// with bounded fallback for flat synthetic directories without root keys.
 ::duetos::core::Result<void> NtfsFindInDir(const Volume& v, u64 dir_record_num, const char* name, DirEntry* out);
 
 /// Find a child named `name` directly under the root directory of
@@ -199,9 +214,9 @@ void NtfsScanAll();
 /// Read up to `len` bytes of regular-file data starting at byte
 /// `offset` from `data` (a resolved $DATA location) on volume `v`.
 /// `rec` is the fixed-up MFT record that backs a resident value.
-/// Reports the byte count read via `*out_read` (clamped to the data
-/// size). Returns IoError on a block read failure.
-///   GAP: single-run non-resident $DATA only — see NtfsResolveData.
+/// Streams multi-run and sparse non-resident files of arbitrary size
+/// across the internal scratch window and reports the byte count read
+/// via `*out_read` (clamped to `data.size_bytes`).
 ::duetos::core::Result<void> NtfsReadFile(const Volume& v, const u8* rec, const DataLocation& data, u64 offset,
                                           void* buf, u64 len, u64* out_read);
 

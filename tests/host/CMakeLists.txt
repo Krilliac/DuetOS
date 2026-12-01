@@ -832,6 +832,119 @@ set_property(
     TARGET test_net_protocol_state_smp
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# Hosted NTFS + ext4 read-path hardening test: builds the real no_std
+# duetos_ntfs and duetos_ext4 Rust crates into a combined panic=abort
+# staticlib and links them with kernel/fs/{ntfs,ext4}.cpp under ASan+UBSan.
+set(DUETOS_NTFS_RLIB
+    "${DUETOS_HOST_RUST_DIR}/libduetos_ntfs.rlib"
+)
+set(DUETOS_EXT4_RLIB
+    "${DUETOS_HOST_RUST_DIR}/libduetos_ext4.rlib"
+)
+set(DUETOS_FS_NTFS_EXT4_HOST_STATICLIB
+    "${DUETOS_HOST_RUST_DIR}/duetos_fs_ntfs_ext4_host${CMAKE_STATIC_LIBRARY_SUFFIX}"
+)
+set(DUETOS_NTFS_SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/src/lib.rs"
+)
+set(DUETOS_EXT4_SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/fs/ext4_rust/src/lib.rs"
+)
+set(DUETOS_FS_NTFS_EXT4_HOST_SHIM
+    "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_ntfs_ext4_host_shim.rs"
+)
+
+add_custom_command(
+    OUTPUT "${DUETOS_NTFS_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=rlib
+            --crate-name duetos_ntfs
+            -O
+            "${DUETOS_NTFS_SOURCE}"
+            -o "${DUETOS_NTFS_RLIB}"
+    DEPENDS "${DUETOS_NTFS_SOURCE}"
+    COMMENT "Building hosted duetos_ntfs rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_EXT4_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=rlib
+            --crate-name duetos_ext4
+            -O
+            "${DUETOS_EXT4_SOURCE}"
+            -o "${DUETOS_EXT4_RLIB}"
+    DEPENDS "${DUETOS_EXT4_SOURCE}"
+    COMMENT "Building hosted duetos_ext4 rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=staticlib
+            --extern "duetos_ntfs=${DUETOS_NTFS_RLIB}"
+            --extern "duetos_ext4=${DUETOS_EXT4_RLIB}"
+            "${DUETOS_FS_NTFS_EXT4_HOST_SHIM}"
+            -o "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    DEPENDS
+        "${DUETOS_FS_NTFS_EXT4_HOST_SHIM}"
+        "${DUETOS_NTFS_RLIB}"
+        "${DUETOS_EXT4_RLIB}"
+    COMMENT "Building hosted duetos_ntfs + duetos_ext4 static library"
+    VERBATIM
+)
+add_custom_target(
+    duetos_fs_ntfs_ext4_host_rust
+    DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+)
+
+add_host_test(ntfs_ext4_hardening)
+target_compile_definitions(test_ntfs_ext4_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_ntfs_ext4_hardening
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_ntfs_ext4_hardening
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_ntfs_ext4_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/include"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ext4_rust/include"
+)
+target_sources(
+    test_ntfs_ext4_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/ext4.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_ntfs_ext4_hardening duetos_fs_ntfs_ext4_host_rust)
+target_link_libraries(
+    test_ntfs_ext4_hardening
+    PRIVATE
+        "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_ntfs_ext4_hardening
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)

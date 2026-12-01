@@ -4,16 +4,19 @@
 >
 > **Execution context:** Kernel — process context
 >
-> **Maturity:** Read-only; directory and file extent reads both
-> handle every depth (file reads capped at kMaxExtentDepth=16)
+> **Maturity:** Read-only; 32-bit/64-bit multi-block GDT, block-straddling
+> inodes, extent trees (depth 0..16, unwritten-extent zero-fill), classic
+> direct/indirect block maps, htree directories, and read-only symlinks
 
 ## Overview
 
-`kernel/fs/ext4.{h,cpp}` reads ext4 partitions for interoperability
-with Linux-formatted media. Read paths are live for the
-root-directory walk (every depth), inode metadata, and file-content
-extent reads (depth-0 inline and depth>0 index trees, capped at
-`kMaxExtentDepth`).
+`kernel/fs/ext4.{h,cpp}` reads ext2/ext3/ext4 partitions for
+interoperability with Linux-formatted media. Read paths are live for
+single- and multi-block 32-bit/64-bit group descriptor tables,
+block-straddling inode reads, extent-tree reads (depth 0..`kMaxExtentDepth`
+with strictly decreasing depth and unwritten-extent zero-fill), classic
+direct + single/double/triple indirect block maps, linear and htree
+(`EXT4_INDEX_FL`) directory lookups, and fast/slow symlink target reads.
 
 The byte-parsing layer is Rust: `kernel/fs/ext4_rust/` is a
 **production crate** (no_std) that owns the superblock probe, the
@@ -43,34 +46,34 @@ The root-dir walk iterates every leaf-extent block, decoding
 `ext4_dir_entry_2` records. Names match against the path component
 linearly.
 
-## Inode Reading
+## Inode Reading & Directory Lookup
 
-Inode-table read paths are wired against the block-device read API.
-Inode flags (`EXT4_EXTENTS_FL`) gate extent-format vs legacy
-indirect-block format; legacy format is **not** supported (modern
-mkfs.ext4 emits extent format by default since ~2008).
+Inode-table read paths support both 32-byte classic and 64-byte
+`EXT4_FEATURE_INCOMPAT_64BIT` group descriptors across single- and
+multi-block GDTs, and stitch inode records that straddle a block boundary.
+Both extent-mapped (`EXT4_EXTENTS_FL`) and classic ext2/3 direct +
+single/double/triple indirect block maps are supported for files and
+directories. `Ext4FindInDir` descends htree (`EXT4_INDEX_FL`) `dx_root` /
+`dx_node` trees (Legacy, Half-MD4, and TEA hashes, signed and unsigned
+variants, up to `indirect_levels <= 2`) with a bounded linear fallback, and
+`Ext4FindInRoot` falls back to `Ext4FindInDir` past the 32-entry probe
+snapshot. `Ext4ReadSymlink` reads inline fast symlinks (`<= 60` bytes) and
+block-backed slow symlinks strictly read-only.
 
-## Known Limits / GAPs
+## Known Limits / Out of Scope
 
-- **File-extent reads follow depth>0 trees, capped at
-  `kMaxExtentDepth` (16).** `Ext4ReadFile` maps each file block via
-  `MapLogicalBlock`, which descends interior index nodes (one
-  covering child per level, into the dedicated extent-node scratch)
-  until it reaches the covering leaf — the same descent the
-  directory walk uses. A tree deeper than the cap (only reachable
-  via corruption) is treated as a miss. depth>1 is code-supported
-  but the self-test exercises depth-1.
-- **No 64bit feature support.** `ext4.cpp:658` — only single-block,
-  32-byte group descriptors are decoded; 64-byte descriptors /
-  multi-block GDT (the `64bit` feature) are not handled.
-- **Inode record must not straddle a block.** `ext4.cpp:673` — an
-  inode record that crosses a block boundary is rejected.
-- **No write path.**
+- **Extent-tree depth cap (`kMaxExtentDepth = 16`).** `MapLogicalBlock`
+  enforces strictly decreasing node depth on every descent step and zeroes
+  unwritten (`ee_len > 32768`) preallocated extents instead of exposing
+  uninitialized disk blocks.
+- **No write path.** ext4 stays strictly read-only per
+  `wiki/security/Hardware-Safety.md`.
 - **No journal replay.** A power-cycled ext4 partition with an unclean
-  journal will read the pre-replay state — fine for tested-good
-  images, dangerous on real workloads.
-- **No legacy indirect-block format.** Modern ext4 only
-  (`ext4.cpp:717` rejects classic block maps).
+  journal will read the pre-replay state — fine for clean/unmounted
+  images, not for dirty crash-recovery replay.
+- **No VFS-level symlink traversal.** `Ext4ReadSymlink` decodes symlink
+  targets safely; automatic multi-hop VFS symlink following remains
+  unwired.
 
 ## Capability / Privilege Surface
 
