@@ -11,7 +11,9 @@
 #include "drivers/video/widget.h"
 #include "fs/fat32.h"
 #include "log/klog.h"
+#include "sched/sched.h"
 #include "subsystems/audio/audio_backend.h"
+#include "sync/lockdep.h"
 #include "time/timezone.h"
 #include "util/string.h"
 
@@ -63,6 +65,37 @@ constexpr u64 kPayloadCap = 2048;
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
 
+constinit sched::Mutex g_session_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
+
+class SessionGuard
+{
+  public:
+    SessionGuard()
+    {
+        sched::Task* me = sched::CurrentTask();
+        if (me == nullptr || g_session_mutex.owner == me)
+        {
+            owns_ = false;
+            return;
+        }
+        sched::MutexLock(&g_session_mutex);
+        owns_ = true;
+    }
+    ~SessionGuard()
+    {
+        if (owns_)
+        {
+            sched::MutexUnlock(&g_session_mutex);
+        }
+    }
+    SessionGuard(const SessionGuard&) = delete;
+    SessionGuard& operator=(const SessionGuard&) = delete;
+
+  private:
+    bool owns_ = false;
+};
+
 // Pull the canonical NUL-string helpers into scope so the
 // session-restore parser code below can call them unqualified —
 // previously this TU rolled its own near-identical copies of
@@ -101,27 +134,7 @@ void AppendU32(char* dst, u64* pos, u64 cap, u32 v)
 
 bool ParseU32(const char* s, u32 len, u32* out)
 {
-    if (len == 0)
-    {
-        return false;
-    }
-    u32 v = 0;
-    for (u32 i = 0; i < len; ++i)
-    {
-        const char c = s[i];
-        if (c < '0' || c > '9')
-        {
-            return false;
-        }
-        const u32 next = v * 10 + static_cast<u32>(c - '0');
-        if (next < v)
-        {
-            return false; // overflow
-        }
-        v = next;
-    }
-    *out = v;
-    return true;
+    return SessionParseU32(s, len, out);
 }
 
 void AppendI32(char* dst, u64* pos, u64 cap, i32 v)
@@ -142,48 +155,7 @@ void AppendI32(char* dst, u64* pos, u64 cap, i32 v)
 
 bool ParseI32(const char* s, u32 len, i32* out)
 {
-    if (len == 0)
-    {
-        return false;
-    }
-    bool neg = false;
-    u32 i = 0;
-    if (s[0] == '-')
-    {
-        neg = true;
-        i = 1;
-    }
-    else if (s[0] == '+')
-    {
-        i = 1;
-    }
-    if (i >= len)
-    {
-        return false;
-    }
-    u32 mag = 0;
-    if (!ParseU32(s + i, len - i, &mag))
-    {
-        return false;
-    }
-    if (neg)
-    {
-        // Allow magnitude up to 2^31 (so INT32_MIN parses).
-        if (mag > 0x80000000u)
-        {
-            return false;
-        }
-        *out = (mag == 0x80000000u) ? static_cast<i32>(0x80000000) : -static_cast<i32>(mag);
-    }
-    else
-    {
-        if (mag > 0x7FFFFFFFu)
-        {
-            return false;
-        }
-        *out = static_cast<i32>(mag);
-    }
-    return true;
+    return SessionParseI32(s, len, out);
 }
 
 void AppendI64(char* dst, u64* pos, u64 cap, i64 v)
@@ -225,57 +197,7 @@ void AppendI64(char* dst, u64* pos, u64 cap, i64 v)
 
 bool ParseI64(const char* s, u32 len, i64* out)
 {
-    if (len == 0)
-    {
-        return false;
-    }
-    bool neg = false;
-    u32 i = 0;
-    if (s[0] == '-')
-    {
-        neg = true;
-        i = 1;
-    }
-    else if (s[0] == '+')
-    {
-        i = 1;
-    }
-    if (i >= len)
-    {
-        return false;
-    }
-    u64 v = 0;
-    for (u32 j = i; j < len; ++j)
-    {
-        const char c = s[j];
-        if (c < '0' || c > '9')
-        {
-            return false;
-        }
-        const u64 next = v * 10 + static_cast<u64>(c - '0');
-        if (next < v)
-        {
-            return false; // overflow
-        }
-        v = next;
-    }
-    if (neg)
-    {
-        if (v > 0x8000000000000000ULL)
-        {
-            return false;
-        }
-        *out = (v == 0x8000000000000000ULL) ? static_cast<i64>(0x8000000000000000LL) : -static_cast<i64>(v);
-    }
-    else
-    {
-        if (v > 0x7FFFFFFFFFFFFFFFULL)
-        {
-            return false;
-        }
-        *out = static_cast<i64>(v);
-    }
-    return true;
+    return SessionParseI64(s, len, out);
 }
 
 const char* KeyboardLayoutName(drivers::input::KeyboardLayout l)
@@ -566,7 +488,8 @@ bool ApplyOne(const char* key, const char* val)
     if (StrEqual(key, "tz.minutes"))
     {
         i32 num = 0;
-        if (ParseI32(val, static_cast<u32>(StrLen(val)), &num))
+        if (ParseI32(val, static_cast<u32>(StrLen(val)), &num) && num >= kSessionTzMinutesMin &&
+            num <= kSessionTzMinutesMax)
         {
             time::SetTimezoneOffsetMinutes(num);
         }
@@ -612,32 +535,17 @@ bool ApplyOne(const char* key, const char* val)
     }
     if (StrEqual(key, "imageview.last"))
     {
-        if (val[0] != '\0')
+        if (SessionImageNameValid(val))
         {
             apps::imageview::ImageViewSelectByName(val);
         }
         return true;
     }
     // win.<role>.x | win.<role>.y | win.<role>.w | win.<role>.h
-    if (key[0] == 'w' && key[1] == 'i' && key[2] == 'n' && key[3] == '.')
+    u32 role = 0;
+    char axis = 0;
+    if (SessionParseWinRoleKey(key, static_cast<u32>(v::ThemeRole::kCount), &role, &axis))
     {
-        const char* p = key + 4;
-        u32 role = 0;
-        u32 i = 0;
-        while (p[i] >= '0' && p[i] <= '9')
-        {
-            role = role * 10 + static_cast<u32>(p[i] - '0');
-            ++i;
-        }
-        if (i == 0 || p[i] != '.' || role >= static_cast<u32>(v::ThemeRole::kCount))
-        {
-            return false;
-        }
-        const char axis = p[i + 1];
-        if ((axis != 'x' && axis != 'y' && axis != 'w' && axis != 'h') || p[i + 2] != 0)
-        {
-            return false;
-        }
         u32 num = 0;
         if (!ParseU32(val, static_cast<u32>(StrLen(val)), &num))
         {
@@ -683,39 +591,7 @@ bool ApplyOne(const char* key, const char* val)
 
 void ApplyPayload(const char* buf, u64 len)
 {
-    // Walk line by line. Buffers are small, so we copy each
-    // line into a 96-byte stack scratch and split on '='.
-    char line[96];
-    u64 lpos = 0;
-    for (u64 i = 0; i <= len; ++i)
-    {
-        const char c = (i < len) ? buf[i] : '\n';
-        if (c == '\n' || c == '\r')
-        {
-            if (lpos == 0)
-            {
-                continue;
-            }
-            line[lpos] = 0;
-            // Find '='
-            u64 eq = 0;
-            while (eq < lpos && line[eq] != '=')
-            {
-                ++eq;
-            }
-            if (eq < lpos)
-            {
-                line[eq] = 0;
-                ApplyOne(line, line + eq + 1);
-            }
-            lpos = 0;
-            continue;
-        }
-        if (lpos + 1 < sizeof(line))
-        {
-            line[lpos++] = c;
-        }
-    }
+    SessionForEachLine(buf, len, [](const char* key, const char* val) { (void)ApplyOne(key, val); });
 }
 
 bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
@@ -738,6 +614,7 @@ bool BytewiseEqual(const char* a, u64 la, const char* b, u64 lb)
 
 void SessionRestoreApply()
 {
+    SessionGuard guard;
     namespace fat = fs::fat32;
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)
@@ -808,6 +685,7 @@ void SessionRestoreApply()
 
 void SessionRestoreSave()
 {
+    SessionGuard guard;
     namespace fat = fs::fat32;
     const fat::Volume* vol = fat::Fat32Volume(0);
     if (vol == nullptr)

@@ -31,7 +31,7 @@ use crate::fs::{Fs, FsError, FsResult};
 /// buffer.
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn xattr_get(&self, node_id: u32, name: &[u8], dst: &mut [u8]) -> FsResult<usize> {
-        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        if name.is_empty() || name.len() > XATTR_NAME_MAX || name.contains(&0) {
             return Err(FsError::Invalid);
         }
         let node = self.read_node(node_id)?;
@@ -84,7 +84,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        if name.is_empty() || name.len() > XATTR_NAME_MAX || name.contains(&0) {
             return Err(FsError::Invalid);
         }
         if value.len() > XATTR_VALUE_MAX {
@@ -114,7 +114,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        if name.is_empty() || name.len() > XATTR_NAME_MAX {
+        if name.is_empty() || name.len() > XATTR_NAME_MAX || name.contains(&0) {
             return Err(FsError::Invalid);
         }
         let mut node = self.read_node(node_id)?;
@@ -175,28 +175,39 @@ fn find_record(block: &[u8; BLOCK_SIZE], name: &[u8]) -> Option<(usize, usize)> 
 }
 
 /// Rebuild the block with `name → value` set (replacing or appending).
-/// Returns None if the resulting record stream wouldn't fit.
+/// Returns None if the resulting record stream wouldn't fit (never silently
+/// evicts existing xattrs).
 fn rewrite_with_set(block: &[u8; BLOCK_SIZE], name: &[u8], value: &[u8]) -> Option<[u8; BLOCK_SIZE]> {
+    let new_record_size = 4usize.checked_add(name.len())?.checked_add(value.len())?;
+    let reserved_tail = new_record_size.checked_add(4)?;
+    if reserved_tail > BLOCK_SIZE {
+        return None;
+    }
+    let existing_budget = BLOCK_SIZE - reserved_tail;
     let mut out = [0u8; BLOCK_SIZE];
     let mut cursor: usize = 0;
+    let mut overflow = false;
     // Copy existing records, skipping any whose name matches.
     for_each_record(block, |name_off, name_len, value_off, value_len| {
+        if overflow {
+            return;
+        }
         if name_len == name.len() && &block[name_off..name_off + name_len] == name {
             return; // dropped; will be replaced
         }
         let need = 4 + name_len + value_len;
-        if cursor + need <= BLOCK_SIZE - (4 + name.len() + value.len()) - 4 {
-            out[cursor..cursor + 2].copy_from_slice(&(name_len as u16).to_le_bytes());
-            out[cursor + 2..cursor + 4].copy_from_slice(&(value_len as u16).to_le_bytes());
-            out[cursor + 4..cursor + 4 + name_len].copy_from_slice(&block[name_off..name_off + name_len]);
-            out[cursor + 4 + name_len..cursor + 4 + name_len + value_len]
-                .copy_from_slice(&block[value_off..value_off + value_len]);
-            cursor += need;
+        if cursor.checked_add(need).is_none_or(|end| end > existing_budget) {
+            overflow = true;
+            return;
         }
+        out[cursor..cursor + 2].copy_from_slice(&(name_len as u16).to_le_bytes());
+        out[cursor + 2..cursor + 4].copy_from_slice(&(value_len as u16).to_le_bytes());
+        out[cursor + 4..cursor + 4 + name_len].copy_from_slice(&block[name_off..name_off + name_len]);
+        out[cursor + 4 + name_len..cursor + 4 + name_len + value_len]
+            .copy_from_slice(&block[value_off..value_off + value_len]);
+        cursor += need;
     });
-    // Append the new record.
-    let new_record_size = 4 + name.len() + value.len();
-    if cursor + new_record_size + 4 > BLOCK_SIZE {
+    if overflow || cursor + new_record_size + 4 > BLOCK_SIZE {
         return None;
     }
     out[cursor..cursor + 2].copy_from_slice(&(name.len() as u16).to_le_bytes());
