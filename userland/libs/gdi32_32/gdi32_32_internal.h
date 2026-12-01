@@ -15,6 +15,7 @@
 
 #include "../common/duet32_gdi_abi.h"
 #include "../common/duet32_syscall.h"
+#include "gdi32_32_dib.h"
 
 typedef unsigned int DWORD;
 typedef unsigned int UINT;
@@ -40,6 +41,26 @@ typedef unsigned short wchar_t16;
 #define SYS_GDI_LINE 74
 #define SYS_GDI_ELLIPSE 75
 #define SYS_GDI_SET_PIXEL 76
+#define SYS_WIN_GET_METRIC 91
+#define SYS_GDI_CREATE_COMPAT_DC 106
+#define SYS_GDI_CREATE_COMPAT_BITMAP 107
+#define SYS_GDI_SELECT_OBJECT 110
+#define SYS_GDI_DELETE_DC 111
+#define SYS_GDI_DELETE_OBJECT 112
+#define SYS_GDI_BITBLT_DC 113
+#define SYS_GDI_SET_TEXT_COLOR 114
+#define SYS_GDI_SET_BK_COLOR 115
+#define SYS_GDI_SET_BK_MODE 116
+#define SYS_GDI_STRETCH_BLT_DC 117
+#define SYS_GDI_MOVE_TO_EX 119
+#define SYS_GDI_LINE_TO 120
+#define SYS_GDI_RECTANGLE_FILLED 122
+#define SYS_GDI_ELLIPSE_FILLED 123
+#define SYS_VIRTUAL_ALLOC 199
+#define SYS_VIRTUAL_FREE 200
+#define SYS_GDI_SET_DIBITS 214
+#define SYS_GDI_GET_DIBITS 215
+#define SYS_GDI_CREATE_FONT 225
 
 /* Local spellings of the shared handle encodings (duet32_gdi_abi.h)
  * so the call sites below read as GDI code rather than as ABI
@@ -63,9 +84,17 @@ typedef struct
     INT y;
 } POINT;
 
+DUET32_GDI_STATIC_ASSERT(sizeof(RECT) == 16, "RECT must be 16 bytes");
+DUET32_GDI_STATIC_ASSERT(sizeof(POINT) == 8, "POINT must be 8 bytes");
+
 static inline HWND gdi32_hwnd_from_hdc(HDC dc)
 {
     return (HWND)(unsigned long)Duet32HwndFromHdc(dc);
+}
+
+static inline int gdi32_is_memdc(HDC dc)
+{
+    return gdi32_is_kernel_tag(dc, GDI32_KTAG_MEMDC);
 }
 
 static inline COLORREF gdi32_object_colour(HGDIOBJ obj, unsigned tag)

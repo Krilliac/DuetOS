@@ -43,6 +43,7 @@ EXPORTS
     GetObjectW
     CreateDIBSection
     CreateDIBitmap
+    SetDIBits
     GetDIBits
     ExtCreatePen
     CreateRectRgnIndirect

@@ -112,9 +112,25 @@ __declspec(dllexport) void __stdcall SetLastError(DWORD err)
 
 __declspec(dllexport) HANDLE __stdcall GetStdHandle(DWORD nStdHandle)
 {
-    /* (DWORD)-11 = 0xFFFFFFF5 → STD_OUTPUT_HANDLE
-     * (DWORD)-12 = 0xFFFFFFF4 → STD_ERROR_HANDLE
-     * (DWORD)-10 = 0xFFFFFFF6 → STD_INPUT_HANDLE */
+    /* Check whether the parent supplied an inheritable stdio handle via
+     * CreateProcess(STARTF_USESTDHANDLES) through SYS_GET_INHERITED_STD
+     * (191). Otherwise fall back to the legacy pseudo-handle sentinel:
+     *   (DWORD)-11 = 0xFFFFFFF5 -> STD_OUTPUT_HANDLE
+     *   (DWORD)-12 = 0xFFFFFFF4 -> STD_ERROR_HANDLE
+     *   (DWORD)-10 = 0xFFFFFFF6 -> STD_INPUT_HANDLE */
+    int idx = -1;
+    if (nStdHandle == 0xFFFFFFF6u)
+        idx = 0;
+    else if (nStdHandle == 0xFFFFFFF5u)
+        idx = 1;
+    else if (nStdHandle == 0xFFFFFFF4u)
+        idx = 2;
+    if (idx >= 0)
+    {
+        const int rv = duet_syscall1(191 /* SYS_GET_INHERITED_STD */, (unsigned)idx);
+        if (rv > 0 && rv != -1)
+            return (HANDLE)(unsigned long)(unsigned)rv;
+    }
     return (HANDLE)(unsigned)nStdHandle;
 }
 
@@ -560,43 +576,35 @@ __declspec(dllexport) DWORD __stdcall GetVersion(void)
     return 0x0A280005u;
 }
 
-/* InterlockedXxx — atomic ops. v0 uses single-CPU non-atomic; the
- * compat note says SMP support lands with the lock prefix slice. */
+/* InterlockedXxx — SMP-safe hardware atomic ops via compiler builtins
+ * (emit LOCK XADD / XCHG / CMPXCHG on i686). */
 __declspec(dllexport) long __stdcall InterlockedIncrement(long volatile* p)
 {
     if (p == (long volatile*)0)
         return 0;
-    long v = *p + 1;
-    *p = v;
-    return v;
+    return __atomic_add_fetch(p, 1L, __ATOMIC_SEQ_CST);
 }
 
 __declspec(dllexport) long __stdcall InterlockedDecrement(long volatile* p)
 {
     if (p == (long volatile*)0)
         return 0;
-    long v = *p - 1;
-    *p = v;
-    return v;
+    return __atomic_sub_fetch(p, 1L, __ATOMIC_SEQ_CST);
 }
 
 __declspec(dllexport) long __stdcall InterlockedExchange(long volatile* p, long val)
 {
     if (p == (long volatile*)0)
         return 0;
-    long old = *p;
-    *p = val;
-    return old;
+    return __atomic_exchange_n(p, val, __ATOMIC_SEQ_CST);
 }
 
 __declspec(dllexport) long __stdcall InterlockedCompareExchange(long volatile* p, long val, long cmp)
 {
     if (p == (long volatile*)0)
         return 0;
-    long old = *p;
-    if (old == cmp)
-        *p = val;
-    return old;
+    __atomic_compare_exchange_n(p, &cmp, val, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return cmp;
 }
 
 /* ------------------------------------------------------------------

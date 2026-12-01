@@ -162,14 +162,12 @@ __declspec(dllexport) errno_t memmove_s(void* dst, size_t dstsz, const void* src
  * stdio table accessor
  * ------------------------------------------------------------------ */
 
+#include "msvcrt_32_stdio.h"
+
 /* __iob_func returns the base of the FILE array that stdin / stdout /
  * stderr index into. It hands back the same `_iob` object msvcrt_32.c
  * already exports as DATA, so a program using either spelling sees
  * one table. */
-struct _msvcrt_iobuf
-{
-    char pad[32];
-};
 extern struct _msvcrt_iobuf _iob[3];
 
 __declspec(dllexport) struct _msvcrt_iobuf* __iob_func(void)

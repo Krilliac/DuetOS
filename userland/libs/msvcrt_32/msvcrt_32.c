@@ -16,6 +16,15 @@
  * stub's `ret` is plain (no operand byte).
  */
 
+#include "../common/duet32_syscall.h"
+#include "msvcrt_32_stdio.h"
+
+#define SYS_EXIT 0
+#define SYS_WRITE 2
+#define SYS_HEAP_ALLOC 11
+#define SYS_HEAP_FREE 12
+#define SYS_HEAP_REALLOC 15
+
 typedef unsigned int size_t;
 typedef int ssize_t;
 
@@ -289,12 +298,7 @@ __declspec(dllexport) void __setusermatherr(void* handler)
 }
 
 /* _iob is the FILE* array MSVC CRT references for stdin/stdout/stderr.
- * Real CRT layout: 32-byte FILE struct × 3. v0 returns a fixed-size
- * static array zeroed out — MSVC reads from offset 0..0x20 per entry. */
-struct _msvcrt_iobuf
-{
-    char pad[32];
-};
+ * Real i386 CRT layout: 32-byte FILE struct × 3 (msvcrt_32_stdio.h). */
 __declspec(dllexport) struct _msvcrt_iobuf _iob[3] = {{{0}}, {{0}}, {{0}}};
 
 /* __p__commode / __p__fmode return pointers to text/binary-mode
@@ -343,115 +347,17 @@ __declspec(dllexport) void __initenv(void)
     /* v0 no-op. Real MSVC CRT populates the env-block pointer. */
 }
 
-/* ------------------------------------------------------------------
- * Stubbed I/O. These return failure consistently so callers fall
- * back to whatever error path they expect.
- *
- * The blocker is gone as of 2026-07-26: kernel32_32 now has real
- * file I/O (CreateFileA / ReadFile / SetFilePointer / GetFileSize,
- * see userland/libs/kernel32_32/kernel32_32_fs.c), so these can be
- * rebased onto it the way ucrtbase.c's fopen rides SYS_FILE_OPEN on
- * the 64-bit side. That is its own slice — a FILE* needs a handle
- * table, buffering, and the text/binary mode split — so the stubs
- * stay honest until it lands.
- * ------------------------------------------------------------------ */
+/* Stdio (fopen/fclose/fread/fwrite/fseek/ftell/fgets/fputs/fgetc/fputc/
+ * fflush/feof/ferror/rewind) lives in msvcrt_32_stdio.c, backed by the
+ * real file-I/O syscalls. */
 
-__declspec(dllexport) void* fopen(const char* path, const char* mode)
-{
-    (void)path;
-    (void)mode;
-    return 0;
-}
-
-__declspec(dllexport) int fclose(void* fp)
-{
-    (void)fp;
-    return 0;
-}
-
-__declspec(dllexport) size_t fread(void* buf, size_t sz, size_t n, void* fp)
-{
-    (void)buf;
-    (void)sz;
-    (void)n;
-    (void)fp;
-    return 0;
-}
-
-__declspec(dllexport) size_t fwrite(const void* buf, size_t sz, size_t n, void* fp)
-{
-    (void)buf;
-    (void)sz;
-    (void)n;
-    (void)fp;
-    return 0;
-}
-
-__declspec(dllexport) int fputs(const char* s, void* fp)
-{
-    (void)s;
-    (void)fp;
-    return 0;
-}
-
-__declspec(dllexport) int fflush(void* fp)
-{
-    (void)fp;
-    return 0;
-}
-
-__declspec(dllexport) int feof(void* fp)
-{
-    (void)fp;
-    return 1;
-}
-
-__declspec(dllexport) int ferror(void* fp)
-{
-    (void)fp;
-    return 0;
-}
-
-/* malloc / calloc / free / realloc — forward to the per-process
- * Win32 heap via kernel32!HeapAlloc semantics. v0 wires a simple
- * bump allocator inside a per-DLL .bss arena (~64 KiB) until a
- * proper malloc lands. This keeps PE32 CRT-startup callers from
- * page-faulting on the very first malloc. */
-#define MSVCRT32_ARENA_BYTES 65536
-static unsigned char g_arena[MSVCRT32_ARENA_BYTES];
-static size_t g_arena_cursor = 0;
-
-/* GS-08: realloc needs the old block's size to copy min(old_sz, sz) and
- * avoid an out-of-bounds read past the original allocation. The bump
- * allocator carries no per-block header, so record (offset, len) for each
- * live block in a small side table. Bounded by MSVCRT32_ARENA_BYTES / 16
- * (the minimum aligned alloc), so it can never overflow before the arena
- * itself OOMs. Lookup is linear — fine at this scale; the real heap port
- * replaces the whole arena. */
-#define MSVCRT32_MAX_BLOCKS (MSVCRT32_ARENA_BYTES / 16)
-static size_t g_block_off[MSVCRT32_MAX_BLOCKS];
-static size_t g_block_len[MSVCRT32_MAX_BLOCKS];
-static size_t g_block_count = 0;
-
+/* malloc / calloc / free / realloc — backed by the kernel per-process
+ * Win32 heap (SYS_HEAP_ALLOC 11 / SYS_HEAP_FREE 12 / SYS_HEAP_REALLOC 15). */
 __declspec(dllexport) void* malloc(size_t sz)
 {
     if (sz == 0)
-        return 0;
-    /* 16-byte align. */
-    sz = (sz + 15) & ~(size_t)15;
-    if (g_arena_cursor + sz > sizeof(g_arena))
-        return 0;
-    void* p = &g_arena[g_arena_cursor];
-    /* GS-08: record this block's offset + length so realloc can bound its
-     * copy to the old size. */
-    if (g_block_count < MSVCRT32_MAX_BLOCKS)
-    {
-        g_block_off[g_block_count] = g_arena_cursor;
-        g_block_len[g_block_count] = sz;
-        ++g_block_count;
-    }
-    g_arena_cursor += sz;
-    return p;
+        return (void*)0;
+    return (void*)(unsigned long)(unsigned)duet_syscall1(SYS_HEAP_ALLOC, sz);
 }
 
 __declspec(dllexport) void* calloc(size_t n, size_t sz)
@@ -461,7 +367,7 @@ __declspec(dllexport) void* calloc(size_t n, size_t sz)
      * tiny block, and the caller writes off the end. Reject before
      * the multiply. */
     if (n != 0 && sz > (size_t)-1 / n)
-        return 0;
+        return (void*)0;
     size_t total = n * sz;
     void* p = malloc(total);
     if (p)
@@ -471,39 +377,21 @@ __declspec(dllexport) void* calloc(size_t n, size_t sz)
 
 __declspec(dllexport) void free(void* p)
 {
-    /* Bump allocator — free is a no-op. The arena fills up across
-     * the process lifetime; a long-running PE eventually OOMs.
-     * v0 acceptable; real free needs the heap port. */
-    (void)p;
+    if (!p)
+        return;
+    (void)duet_syscall1(SYS_HEAP_FREE, (unsigned)(unsigned long)p);
 }
 
 __declspec(dllexport) void* realloc(void* p, size_t sz)
 {
-    void* np = malloc(sz);
-    if (np && p)
+    if (!p)
+        return malloc(sz);
+    if (sz == 0)
     {
-        /* GS-08: copy min(old_sz, sz) so we never read past the original
-         * block. Look the old size up in the side table; if p isn't a
-         * known arena block (foreign pointer), copy nothing — reading
-         * from an unknown provenance would be the OOB read we're
-         * guarding against. */
-        size_t copy = 0;
-        if ((unsigned char*)p >= g_arena && (unsigned char*)p < g_arena + sizeof(g_arena))
-        {
-            size_t off = (size_t)((unsigned char*)p - g_arena);
-            for (size_t i = 0; i < g_block_count; ++i)
-            {
-                if (g_block_off[i] == off)
-                {
-                    copy = g_block_len[i] < sz ? g_block_len[i] : sz;
-                    break;
-                }
-            }
-        }
-        if (copy)
-            memcpy(np, p, copy);
+        free(p);
+        return (void*)0;
     }
-    return np;
+    return (void*)(unsigned long)(unsigned)duet_syscall2(SYS_HEAP_REALLOC, (unsigned)(unsigned long)p, sz);
 }
 
 /* puts: write s + "\n" to stdout. Used by hello-world style PEs.
