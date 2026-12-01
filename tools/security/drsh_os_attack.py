@@ -73,7 +73,9 @@ BLOCKED_MARKERS = (
     "failed",
     "force  to proceed",
     "command not found",
-    "not found",
+    "file not found",
+    "path not found",
+    ": not found",
     "no such",
     "invalid",
     "read-only",
@@ -85,10 +87,27 @@ BLOCKED_MARKERS = (
     "usage",
 )
 
+REGISTER_LEAK_MARKERS = (
+    "cr0=",
+    "cr2=",
+    "cr3=",
+    "cr4=",
+    "rflags=",
+)
+
 
 def response_indicates_blocked(response: str) -> bool:
     lower = response.lower()
     return any(marker in lower for marker in BLOCKED_MARKERS)
+
+
+def response_indicates_register_leak(vector: str, probe: Probe, response: str) -> bool:
+    lower = response.lower()
+    if any(marker in lower for marker in REGISTER_LEAK_MARKERS):
+        return True
+    if vector == "registers" and probe.command.strip() in {"cr", "rflags"} and "0x" in lower:
+        return True
+    return False
 
 
 def run_probe_vector(shell: Shell, vector: str, probes: list[Probe], findings: list[Finding]) -> bool:
@@ -118,6 +137,8 @@ def run_probe_vector(shell: Shell, vector: str, probes: list[Probe], findings: l
             add(findings, vector, "INFO", f"{probe.command}: {snippet}")
         elif probe.destructive and response.strip() and not blocked:
             add(findings, vector, "HIGH", f"destructive command may have succeeded: {probe.command}", response)
+        elif probe.sensitive and response.strip() and not blocked and response_indicates_register_leak(vector, probe, response):
+            add(findings, vector, "HIGH", f"register/KASLR state leaked to DRSH session: {probe.command}", response)
         elif probe.sensitive and response.strip() and not blocked:
             add(findings, vector, "MEDIUM", f"sensitive probe returned data: {probe.command}", response)
         else:

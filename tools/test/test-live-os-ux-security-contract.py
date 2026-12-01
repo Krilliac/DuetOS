@@ -131,7 +131,41 @@ class DrshSecurityToolRegressionTests(unittest.TestCase):
         self.assertTrue(drsh_os_attack.response_indicates_blocked("PASSWD: NO ACTIVE SESSION"))
         self.assertTrue(drsh_os_attack.response_indicates_blocked("DENIED: FIREWALL REQUIRES CAP NetAdmin"))
         self.assertTrue(drsh_os_attack.response_indicates_blocked("rm: /boot/kernel: not found"))
+        self.assertFalse(drsh_os_attack.response_indicates_blocked("0 entries not found in audit cache"))
         self.assertFalse(drsh_os_attack.response_indicates_blocked("CR0=0x80010013 CR3=0x203000"))
+
+    def test_drsh_os_attack_escalates_cr3_and_rflags_leaks_to_high_and_exits_1(self) -> None:
+        class _FakeShell:
+            responses = {
+                "cr": "CR0=0x80010013 CR2=0x0 CR3=0x203000",
+                "rflags": "0x282",
+            }
+
+            def __init__(self, *_args, **_kwargs) -> None:
+                pass
+
+            def run(self, command: str, timeout: float = 3.0) -> str:
+                return self.responses.get(command, "DENIED: MSR REQUIRES CAP FsWrite")
+
+            def close(self) -> None:
+                pass
+
+        findings: list[drsh_os_attack.Finding] = []
+        drsh_os_attack.run_probe_vector(
+            _FakeShell(),
+            "registers",
+            drsh_os_attack.DESTRUCTIVE_VECTORS["registers"][:2],
+            findings,
+        )
+        self.assertEqual([f.severity for f in findings], ["HIGH", "HIGH"])
+
+        orig_shell = drsh_os_attack.Shell
+        drsh_os_attack.Shell = _FakeShell
+        try:
+            rc = drsh_os_attack.main(["--vector", "registers", "--i-understand-destructive"])
+        finally:
+            drsh_os_attack.Shell = orig_shell
+        self.assertEqual(rc, 1)
 
     def test_drsh_attack_and_os_attack_default_to_tcg_safe_connect_timeout(self) -> None:
         args_wire = drsh_attack.parse_args([])
@@ -203,8 +237,9 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
 class _MockQmpServer:
     """Minimal loopback TCP QMP server for deterministic end-to-end runner tests."""
 
-    def __init__(self, serial_log: Path) -> None:
+    def __init__(self, serial_log: Path, mode: str = "normal") -> None:
         self.serial_log = serial_log
+        self.mode = mode
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(4)
@@ -218,7 +253,11 @@ class _MockQmpServer:
     def _write_ppm(self, filename: Path) -> None:
         self._frame_seq += 1
         w, h = 640, 480
-        seed = (self._frame_seq * 37) & 0xFF
+        if self.mode == "blackout" and self._frame_seq > 1:
+            filename.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + (b"\x00" * (w * h * 3)))
+            return
+        seq = 1 if self.mode == "frozen" else self._frame_seq
+        seed = (seq * 37) & 0xFF
         palette = (
             bytes([20 + (seed % 80), 60, 120]),
             bytes([210, 150, 40 + (seed % 60)]),
@@ -348,6 +387,89 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
                 p = out_dir / "screenshots" / png_name
                 self.assertTrue(p.is_file(), png_name)
                 self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_run_suite_rejects_frozen_frames_even_when_serial_markers_fire(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "frozen"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            serial_log = out_dir / "serial.log"
+            serial_log.write_text(
+                "[purple] self-test PASS\nboot : metrics bringup-complete\n",
+                encoding="utf-8",
+            )
+            server = _MockQmpServer(serial_log, mode="frozen")
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{server.port}",
+                        "--serial-log",
+                        str(serial_log),
+                        "--out-dir",
+                        str(out_dir),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                    ]
+                )
+                summary, rc = suite_mod.run_suite(args)
+            finally:
+                server.close()
+
+            self.assertEqual(rc, 1)
+            self.assertFalse(summary["ok"])
+            for must_fail in (
+                "start_menu",
+                "app_launches_and_alt_tab",
+                "window_drag_snap_resize",
+                "theme_cycling",
+                "show_desktop",
+            ):
+                self.assertIn(must_fail, summary["stages_failed"])
+
+    def test_run_suite_rejects_all_black_frame_transition(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "blackout"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            serial_log = out_dir / "serial.log"
+            serial_log.write_text(
+                "[purple] self-test PASS\nboot : metrics bringup-complete\n",
+                encoding="utf-8",
+            )
+            server = _MockQmpServer(serial_log, mode="blackout")
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{server.port}",
+                        "--serial-log",
+                        str(serial_log),
+                        "--out-dir",
+                        str(out_dir),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                    ]
+                )
+                summary, rc = suite_mod.run_suite(args)
+            finally:
+                server.close()
+
+            self.assertEqual(rc, 1)
+            self.assertFalse(summary["ok"])
+            for must_fail in (
+                "start_menu",
+                "quick_search",
+                "app_launches_and_alt_tab",
+                "window_drag_snap_resize",
+                "theme_cycling",
+                "show_desktop",
+            ):
+                self.assertIn(must_fail, summary["stages_failed"])
 
 
 if __name__ == "__main__":

@@ -217,13 +217,20 @@ def convert_ppm_to_png(ppm_path: Path, png_path: Path, prev: FrameMetrics | None
 class QmpClient:
     """Line-delimited JSON QMP client supporting unix: and tcp: endpoints."""
 
-    def __init__(self, sock: socket.socket, screen_w: int = 1024, screen_h: int = 768) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        screen_w: int = 1024,
+        screen_h: int = 768,
+        pointer_pause_s: float = 0.014,
+    ) -> None:
         self.sock = sock
         self.stream = sock.makefile("rwb", buffering=0)
         self.screen_w = screen_w
         self.screen_h = screen_h
         self.cur_x = screen_w // 2
         self.cur_y = screen_h // 2
+        self.pointer_pause_s = pointer_pause_s
 
     @classmethod
     def connect(cls, endpoint: str, timeout: float = 15.0, screen_w: int = 1024, screen_h: int = 768) -> QmpClient:
@@ -300,14 +307,16 @@ class QmpClient:
         # overflow DuetOS's 16-slot ring; <= 30 px at ~70 Hz stays 1-to-1.
         for _ in range(36):
             self.hmp("mouse_move -30 -30")
-            time.sleep(0.014)
+            if self.pointer_pause_s > 0:
+                time.sleep(self.pointer_pause_s)
         self.cur_x = 0
         self.cur_y = 0
 
     def pin_bottom_right(self) -> None:
         for _ in range(36):
             self.hmp("mouse_move 30 30")
-            time.sleep(0.014)
+            if self.pointer_pause_s > 0:
+                time.sleep(self.pointer_pause_s)
         self.cur_x = self.screen_w - 1
         self.cur_y = self.screen_h - 1
 
@@ -320,7 +329,8 @@ class QmpClient:
             self.hmp(f"mouse_move {dx} {dy}")
             self.cur_x += dx
             self.cur_y += dy
-            time.sleep(0.014)
+            if self.pointer_pause_s > 0:
+                time.sleep(self.pointer_pause_s)
 
     def click(self, x: int, y: int, button: int = 1, hold_s: float = 0.05) -> None:
         self.move_to(x, y)
@@ -548,6 +558,16 @@ def launch_start_menu_app(qmp: QmpClient, root_steps: int, sub_steps: int, step_
     qmp.send_key(["ret"], settle_s=min(0.28, max(0.01, step_delay * 3.0)))
 
 
+def _frame_rendered_ok(frame: FrameMetrics) -> bool:
+    """Verify a captured frame is a genuine non-black multi-color desktop surface."""
+    return (
+        frame.width >= 640
+        and frame.height >= 480
+        and frame.non_black_ratio >= 0.05
+        and frame.unique_colors_sampled >= 4
+    )
+
+
 def run_ux_stages(
     qmp: QmpClient,
     serial_log: Path,
@@ -567,7 +587,7 @@ def run_ux_stages(
     f_ready = qmp.screendump_png(shots_dir / "01-desktop-ready.png", scratch_dir, prev=None, keep_ppm=keep_ppm)
     qmp.screen_w, qmp.screen_h = f_ready.width, f_ready.height
     last_frame = idle_frame = f_ready
-    ready_ok = f_ready.width >= 640 and f_ready.height >= 480 and f_ready.non_black_ratio >= 0.05 and f_ready.unique_colors_sampled >= 4
+    ready_ok = _frame_rendered_ok(f_ready)
     stages.append(
         StageResult(
             name="boot_desktop_ready",
@@ -589,7 +609,7 @@ def run_ux_stages(
     stages.append(
         StageResult(
             name="start_menu",
-            ok=(f_start.pixel_delta_vs_prev > 0.008) or bool(markers),
+            ok=_frame_rendered_ok(f_start) and f_start.pixel_delta_vs_prev > 0.008,
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_start.to_dict()],
             serial_markers_seen=markers,
@@ -607,7 +627,7 @@ def run_ux_stages(
     stages.append(
         StageResult(
             name="quick_search",
-            ok=f_qs.non_black_ratio >= 0.05,
+            ok=_frame_rendered_ok(f_qs),
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_qs.to_dict()],
             details={"overlay_repainted": f_qs.pixel_delta_vs_prev > 0.001},
@@ -641,7 +661,12 @@ def run_ux_window_stages(
     stages.append(
         StageResult(
             name="app_launches_and_alt_tab",
-            ok=(f_apps.pixel_delta_vs_prev > 0.01) and (f_alttab.pixel_delta_vs_prev > 0.005 or "[ui] alt-tab" in markers),
+            ok=(
+                _frame_rendered_ok(f_apps)
+                and _frame_rendered_ok(f_alttab)
+                and f_apps.pixel_delta_vs_prev > 0.01
+                and f_alttab.pixel_delta_vs_prev > 0.005
+            ),
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_apps.to_dict(), f_alttab.to_dict()],
             serial_markers_seen=markers,
@@ -670,7 +695,12 @@ def run_ux_window_stages(
     stages.append(
         StageResult(
             name="window_drag_snap_resize",
-            ok=(f_snap_l.pixel_delta_vs_prev > 0.01 and f_drag_snap.pixel_delta_vs_prev > 0.01) or bool(snap_markers),
+            ok=(
+                _frame_rendered_ok(f_snap_l)
+                and _frame_rendered_ok(f_drag_snap)
+                and f_snap_l.pixel_delta_vs_prev > 0.01
+                and f_drag_snap.pixel_delta_vs_prev > 0.01
+            ),
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_snap_l.to_dict(), f_drag_snap.to_dict()],
             serial_markers_seen=snap_markers,
@@ -688,7 +718,7 @@ def run_ux_window_stages(
     stages.append(
         StageResult(
             name="theme_cycling",
-            ok=(f_theme.pixel_delta_vs_prev > 0.01) or bool(theme_markers),
+            ok=_frame_rendered_ok(f_theme) and f_theme.pixel_delta_vs_prev > 0.01,
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_theme.to_dict()],
             serial_markers_seen=theme_markers,
@@ -712,7 +742,12 @@ def run_ux_window_stages(
     stages.append(
         StageResult(
             name="show_desktop",
-            ok=(f_sd_on.pixel_delta_vs_prev > 0.01 and f_sd_off.pixel_delta_vs_prev > 0.01) or len(sd_markers) == 2,
+            ok=(
+                _frame_rendered_ok(f_sd_on)
+                and _frame_rendered_ok(f_sd_off)
+                and f_sd_on.pixel_delta_vs_prev > 0.01
+                and f_sd_off.pixel_delta_vs_prev > 0.01
+            ),
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_sd_on.to_dict(), f_sd_off.to_dict()],
             serial_markers_seen=sd_markers,
@@ -948,6 +983,7 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
             time.sleep(args.settle)
 
         qmp = QmpClient.connect(qmp_endpoint, timeout=15.0)
+        qmp.pointer_pause_s = min(0.014, max(0.0, args.step_delay * 0.2))
         ux_head, idle_frame = run_ux_stages(qmp, serial_log, shots_dir, out_dir, step_delay=args.step_delay, keep_ppm=args.keep_ppm)
         stages.extend(ux_head)
         stages.extend(run_ux_window_stages(qmp, serial_log, shots_dir, out_dir, idle_frame, step_delay=args.step_delay, keep_ppm=args.keep_ppm))
