@@ -541,7 +541,7 @@ fn ipv4_header_valid(buf: &[u8]) -> bool {
         return false;
     }
     let total_len = ((u16::from(buf[2]) << 8) | u16::from(buf[3])) as usize;
-    if total_len > buf.len() {
+    if total_len < header_bytes || total_len > buf.len() {
         return false;
     }
     ipv4_header_checksum(&buf[..header_bytes]) == 0
@@ -889,6 +889,19 @@ mod tests {
         h[2] = 0xFF;
         h[3] = 0xFF; // total_len = 65535, buffer is 20
                      // Recompute checksum so we're only testing the total_len check.
+        h[10] = 0;
+        h[11] = 0;
+        let cs = ipv4_header_checksum(&h);
+        h[10] = (cs >> 8) as u8;
+        h[11] = cs as u8;
+        assert!(!ipv4_header_valid(&h));
+    }
+
+    #[test]
+    fn ipv4_total_len_shorter_than_ihl_rejects() {
+        let mut h = build_minimal_ipv4_header();
+        h[2] = 0;
+        h[3] = 19; // total_len = 19 < header_bytes (20)
         h[10] = 0;
         h[11] = 0;
         let cs = ipv4_header_checksum(&h);

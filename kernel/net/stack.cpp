@@ -1439,10 +1439,53 @@ bool ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64 now, ArpEn
     return false;
 }
 
+bool IsValidArpMac(const MacAddress& mac)
+{
+    // Reject multicast / broadcast (LSB of first octet set) and all-zero MACs.
+    if ((mac.octets[0] & 0x01u) != 0)
+        return false;
+    u8 any = 0;
+    for (u32 i = 0; i < 6; ++i)
+        any |= mac.octets[i];
+    return any != 0;
+}
+
+bool IsValidArpIp(Ipv4Address ip)
+{
+    // Reject 0.0.0.0, 127.0.0.0/8 loopback, 224.0.0.0/4 multicast, and
+    // 240.0.0.0/4 reserved/broadcast (incl. 255.255.255.255).
+    if (IsZeroIp(ip))
+        return false;
+    const u8 first = ip.octets[0];
+    if (first == 0 || first == 127 || first >= 224)
+        return false;
+    return true;
+}
+
+u16 L4PseudoChecksumRaw(Ipv4Address src, Ipv4Address dst, u8 proto, const u8* l4, u64 l4_len)
+{
+    u32 sum = 0;
+    sum += (u32(src.octets[0]) << 8) | u32(src.octets[1]);
+    sum += (u32(src.octets[2]) << 8) | u32(src.octets[3]);
+    sum += (u32(dst.octets[0]) << 8) | u32(dst.octets[1]);
+    sum += (u32(dst.octets[2]) << 8) | u32(dst.octets[3]);
+    sum += u32(proto);
+    sum += u32(l4_len);
+    for (u64 i = 0; i + 1 < l4_len; i += 2)
+        sum += (u32(l4[i]) << 8) | u32(l4[i + 1]);
+    if ((l4_len & 1) != 0)
+        sum += u32(l4[l4_len - 1]) << 8;
+    while (sum >> 16)
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    return u16(~sum & 0xFFFF);
+}
+
 } // namespace
 
 void ArpInsert(u32 iface_index, Ipv4Address ip, MacAddress mac)
 {
+    if (!IsValidArpIp(ip) || !IsValidArpMac(mac))
+        return;
     const u64 now = NowTicks();
     const u32 h = ArpHash(iface_index, ip);
     const u64 binding_generation = InterfaceGenerationRead(iface_index);
@@ -1450,6 +1493,10 @@ void ArpInsert(u32 iface_index, Ipv4Address ip, MacAddress mac)
         return;
     const InterfaceOperationGuard interface_guard(iface_index, binding_generation);
     if (!interface_guard)
+        return;
+    // Reject self-IP spoofing against the bound interface's own address.
+    const InterfaceOperation& operation = interface_guard.operation();
+    if (!IsZeroIp(operation.ip) && IpEq(ip, operation.ip))
         return;
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
 
@@ -1605,8 +1652,30 @@ bool ArpHandleIncoming(u32 iface_index, const void* frame, u64 len)
     for (u64 i = 0; i < 4; ++i)
         tpa.octets[i] = arp[24 + i];
 
+    if (!IsValidArpMac(sha) || !IsValidArpIp(spa))
+    {
+        ArpStatIncrement(g_arp_stats.rx_rejects);
+        return false;
+    }
+
     if (oper == 2 /* reply */)
     {
+        const InterfaceOperationGuard interface_guard(iface_index);
+        if (!interface_guard)
+            return false;
+        const InterfaceOperation& operation = interface_guard.operation();
+        // Reject unsolicited / gratuitous replies not targeted at our bound IP,
+        // and require on-subnet sender IP when a subnet prefix is configured.
+        if (IsZeroIp(operation.ip) || !IpEq(tpa, operation.ip))
+        {
+            ArpStatIncrement(g_arp_stats.rx_rejects);
+            return false;
+        }
+        if (operation.prefix_length != 0 && !Ipv4AddressSameSubnet(operation.ip, spa, operation.prefix_length))
+        {
+            ArpStatIncrement(g_arp_stats.rx_rejects);
+            return false;
+        }
         ArpInsert(iface_index, spa, sha);
         return true;
     }
@@ -1626,7 +1695,8 @@ bool ArpHandleIncoming(u32 iface_index, const void* frame, u64 len)
     {
         return false; // not asking about us
     }
-    ArpInsert(iface_index, spa, sha);
+    if (operation.prefix_length == 0 || Ipv4AddressSameSubnet(operation.ip, spa, operation.prefix_length))
+        ArpInsert(iface_index, spa, sha);
 
     // Build the reply directly on the stack. 42-byte ethernet +
     // ARP frame — small enough that we don't bother with a heap
@@ -1723,7 +1793,7 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         return false;
     }
     const u16 total_len = (u16(ip[2]) << 8) | u16(ip[3]);
-    if (total_len > ip_len)
+    if (total_len < u64(ihl) * 4 || total_len > ip_len)
     {
         Ipv4StatIncrement(&Ipv4Stats::rx_bad_length);
         return false;
@@ -1733,19 +1803,28 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
         return false;
     }
+    // Reject fragmented IPv4 datagrams (MF=1 or fragment offset != 0). Without
+    // IPv4 reassembly, non-initial fragments carry payload bytes at offset 0..3
+    // that would spoof L4 ports past the firewall and into TCP/UDP/ICMP parsers.
+    const u16 frag_field = (u16(ip[6]) << 8) | u16(ip[7]);
+    if ((frag_field & 0x3FFFu) != 0)
+    {
+        Ipv4StatIncrement(&Ipv4Stats::rx_bad_length);
+        return false;
+    }
     // Firewall ingress check. Parse the 5-tuple needed by the
     // rule table: proto, src/dst IP, and (for TCP/UDP) src/dst
     // ports. Drop on Deny — the rest of the L3 path never sees
     // the packet, and per-rule hit counters / iface counters
     // accurately reflect what was filtered.
+    Ipv4Address src_ip_hdr = {};
+    Ipv4Address dst_ip_hdr = {};
+    for (u64 i = 0; i < 4; ++i)
     {
-        Ipv4Address src_ip = {};
-        Ipv4Address dst_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-        {
-            src_ip.octets[i] = ip[12 + i];
-            dst_ip.octets[i] = ip[16 + i];
-        }
+        src_ip_hdr.octets[i] = ip[12 + i];
+        dst_ip_hdr.octets[i] = ip[16 + i];
+    }
+    {
         const firewall::Proto fw_proto = ToFwProto(ip[9]);
         u16 src_port = 0;
         u16 dst_port = 0;
@@ -1760,25 +1839,31 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
                 tcp_flags = l4[13];
             }
         }
-        const firewall::Action verdict = firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip, dst_ip,
-                                                              src_port, dst_port, tcp_flags, nullptr);
+        const firewall::Action verdict = firewall::FwEvaluate(firewall::Direction::Ingress, fw_proto, src_ip_hdr,
+                                                              dst_ip_hdr, src_port, dst_port, tcp_flags, nullptr);
         if (verdict == firewall::Action::Deny)
         {
             return false;
         }
     }
-    // Auto-learn the ARP cache from every valid IPv4 frame: the
-    // ethernet src MAC + IPv4 src IP are always consistent with
-    // the sender. Saves us from issuing an explicit ARP request
-    // before pinging a peer that just talked to us.
+    // Auto-learn ARP only from valid unicast packets addressed to our bound
+    // interface IP and originating on-subnet (when a prefix is known).
+    // ArpInsert further rejects multicast/broadcast/zero/loopback/self entries.
     {
-        MacAddress src_mac = {};
-        for (u64 i = 0; i < 6; ++i)
-            src_mac.octets[i] = eth[6 + i];
-        Ipv4Address src_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-            src_ip.octets[i] = ip[12 + i];
-        ArpInsert(iface_index, src_ip, src_mac);
+        const InterfaceOperationGuard arp_guard(iface_index);
+        if (arp_guard)
+        {
+            const InterfaceOperation& op = arp_guard.operation();
+            const bool to_us = !IsZeroIp(op.ip) && IpEq(dst_ip_hdr, op.ip);
+            const bool on_link = (op.prefix_length == 0) || Ipv4AddressSameSubnet(op.ip, src_ip_hdr, op.prefix_length);
+            if (to_us && on_link)
+            {
+                MacAddress src_mac = {};
+                for (u64 i = 0; i < 6; ++i)
+                    src_mac.octets[i] = eth[6 + i];
+                ArpInsert(iface_index, src_ip_hdr, src_mac);
+            }
+        }
     }
     const u8 proto = ip[9];
     switch (proto)
@@ -1797,10 +1882,14 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         const u16 udp_len = (u16(udp[4]) << 8) | u16(udp[5]);
         if (udp_len < 8 || udp_len > total_len - ip_header_bytes)
             break;
-        Ipv4Address src_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-            src_ip.octets[i] = ip[12 + i];
-        NetUdpDispatch(iface_index, src_ip, src_port, dst_port, udp + 8, udp_len - 8);
+        // RFC 768: 0 means checksum omitted over IPv4; any non-zero checksum
+        // must verify against the IPv4 pseudo-header + UDP segment.
+        if ((udp[6] | udp[7]) != 0 && L4PseudoChecksumRaw(src_ip_hdr, dst_ip_hdr, kIpProtoUdp, udp, udp_len) != 0)
+        {
+            Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
+            break;
+        }
+        NetUdpDispatch(iface_index, src_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
         break;
     }
     case kIpProtoTcp:
@@ -1813,17 +1902,22 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         if (total_len < ip_header_bytes + 20)
             break;
         const u8* tcp = ip + ip_header_bytes;
+        const u64 tcp_len = u64(total_len) - ip_header_bytes;
+        // Verify non-zero TCP checksums (a 0 checksum may come from NIC RX
+        // checksum offload or synthetic loopback fixtures).
+        if ((tcp[16] | tcp[17]) != 0 && L4PseudoChecksumRaw(src_ip_hdr, dst_ip_hdr, kIpProtoTcp, tcp, tcp_len) != 0)
+        {
+            Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
+            break;
+        }
         MacAddress peer_mac = {};
         for (u64 i = 0; i < 6; ++i)
             peer_mac.octets[i] = eth[6 + i];
-        Ipv4Address peer_ip = {};
-        for (u64 i = 0; i < 4; ++i)
-            peer_ip.octets[i] = ip[12 + i];
         // RFC 3168: thread the IP-layer ECN field (TOS bits 0..1)
         // through to TCP — CE (0b11) means a router marked this
         // segment instead of dropping it.
         const bool ip_ce = (ip[1] & 0x03) == 0x03;
-        tcp::OnSegment(iface_index, peer_mac, peer_ip, tcp, total_len - ip_header_bytes, ip_ce);
+        tcp::OnSegment(iface_index, peer_mac, src_ip_hdr, tcp, tcp_len, ip_ce);
         break;
     }
     case kIpProtoIcmp:
@@ -1837,16 +1931,18 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
         if (!interface_guard)
             break;
         const InterfaceOperation& operation = interface_guard.operation();
-        Ipv4Address dst = {};
-        for (u64 i = 0; i < 4; ++i)
-            dst.octets[i] = ip[16 + i];
-        if (!IpEq(dst, operation.ip))
+        if (!IpEq(dst_ip_hdr, operation.ip))
             break;
 
         const u64 ip_header_bytes = u64(ihl) * 4;
         if (total_len < ip_header_bytes + 8)
             break; // ICMP header alone is 8 bytes
         const u8* icmp = ip + ip_header_bytes;
+        if (Ipv4HeaderChecksum(icmp, u64(total_len) - ip_header_bytes) != 0)
+        {
+            Ipv4StatIncrement(&Ipv4Stats::rx_bad_checksum);
+            break;
+        }
 
         // Echo Reply (type=0) — match against the pending ping
         // request. If id + seq match, stash the reply arrival
@@ -1992,6 +2088,26 @@ u16 UdpChecksum(Ipv4Address src, Ipv4Address dst, const u8* udp, u64 udp_len)
 
 } // namespace
 
+bool NetUdpPortBoundByKernel(u16 local_port)
+{
+    constexpr u16 kDhcpClientReservedPort = 68;
+    constexpr u16 kNtpClientReservedPort = 32123;
+    if (local_port == kDhcpClientReservedPort || local_port == kNtpClientReservedPort)
+        return true;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_udp_lock);
+    bool bound = false;
+    for (u32 i = 0; i < kUdpBindingsMax; ++i)
+    {
+        if (g_udp_bindings[i].in_use && !g_udp_bindings[i].closing && g_udp_bindings[i].port == local_port)
+        {
+            bound = true;
+            break;
+        }
+    }
+    sync::SpinLockRelease(g_udp_lock, flags);
+    return bound;
+}
+
 void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
 {
     UdpStatIncrement(g_udp_stats.rx_packets);
@@ -2013,11 +2129,10 @@ void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_p
         UdpStatIncrement(g_udp_stats.rx_no_port);
         return;
     }
-    // Sockets first — once a userland process binds a UDP port via
-    // socket()/bind(), it owns dispatch on that port. The legacy
-    // UdpBinding table stays for kernel-resident callers (DHCP /
-    // DNS / NTP) and only fires if no socket consumed the datagram.
-    if (SocketUdpDispatch(iface_index, src_ip, src_port, dst_port, payload, len))
+    // Kernel UDP services (DHCP/DNS/NTP) cannot be hijacked or blackholed by a
+    // userland socket binding the same port; only hand off to the socket pool
+    // when the destination port is not owned by a kernel UDP binding.
+    if (!NetUdpPortBoundByKernel(dst_port) && SocketUdpDispatch(iface_index, src_ip, src_port, dst_port, payload, len))
         return;
     UdpDispatchSnapshot snapshot{};
     if (!UdpBindingAcquire(dst_port, snapshot))
@@ -2496,6 +2611,9 @@ bool DhcpStart(u32 iface_index)
     if (operation.ipv4_source == Ipv4ConfigSource::Static)
         return true;
 
+    u32 xid = static_cast<u32>(::duetos::core::RandomU64() & 0xFFFFFFFFu);
+    if (xid == 0)
+        xid = 1;
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_dhcp_lock);
     DhcpState& state = g_dhcp[iface_index];
     if (state.stage == DhcpState::Stage::Discovering || state.stage == DhcpState::Stage::Requesting ||
@@ -2505,16 +2623,10 @@ bool DhcpStart(u32 iface_index)
         return false;
     }
 
-    const MacAddress& mac = operation.mac;
     u32& next_xid = g_dhcp_next_xid[iface_index];
-    if (next_xid == 0)
-    {
-        next_xid = 0xC05A0000u ^ ((u32(mac.octets[2]) << 24) | (u32(mac.octets[3]) << 16) | (u32(mac.octets[4]) << 8) |
-                                  u32(mac.octets[5]));
-    }
-    next_xid += 0x9E3779B9u;
-    if (next_xid == 0)
-        ++next_xid;
+    if (xid == next_xid)
+        xid = (xid == 0xFFFFFFFFu) ? 1u : (xid + 1u);
+    next_xid = xid;
     u64& next_transaction = g_dhcp_next_transaction[iface_index];
     ++next_transaction;
     if (next_transaction == 0)

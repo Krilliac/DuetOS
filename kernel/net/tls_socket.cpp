@@ -23,6 +23,8 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "net/socket.h"
+#include "sync/lockdep.h"
+#include "sync/spinlock.h"
 #include "util/random.h"
 
 namespace duetos::net::tls
@@ -31,7 +33,9 @@ namespace duetos::net::tls
 namespace
 {
 
-// Process-wide cert verifier. nullptr -> permissive default.
+// Process-wide cert verifier. nullptr -> fail-closed default.
+constinit sync::SpinLock g_cert_verify_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 CertVerifyFn g_cert_verify_fn = nullptr;
 void* g_cert_verify_ctx = nullptr;
 
@@ -88,7 +92,7 @@ bool ParseCertificateChain(const u8* body, u32 len, ServerChain* out)
     { return (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) | static_cast<u32>(p[2]); };
 
     const u32 list_len = u24(body);
-    if (list_len < 3 || 3u + list_len > len)
+    if (list_len < 3 || 3u + list_len != len)
         return false;
 
     out->leaf = nullptr;
@@ -121,54 +125,30 @@ bool ParseCertificateChain(const u8* body, u32 len, ServerChain* out)
         // overflow; the depth-2 verifier never needs them.
         off += cert_len;
     }
-    return have_leaf;
+    return have_leaf && off == list_end;
 }
 
-// Scan a buffered server flight (`buf[0..len)`, a run of TLS records)
-// for the Certificate handshake message and parse out the full chain
-// (leaf + intermediates). Returns true and populates `out` on success.
-// Uses only the public peek helpers from tls.h — no crypto.
-bool FindServerChain(const u8* buf, u32 len, ServerChain* out)
-{
-    u32 rec_off = 0;
-    while (rec_off + 5 <= len)
-    {
-        RecordView rv{};
-        if (!TlsPeekRecord(buf + rec_off, len - rec_off, &rv))
-            return false;
-        if (5u + rv.length > len - rec_off)
-            return false;
-        if (rv.type == kContentHandshake)
-        {
-            u32 hs_off = 0;
-            while (hs_off < rv.length)
-            {
-                HandshakeView hv{};
-                if (!TlsPeekHandshake(rv.payload + hs_off, rv.length - hs_off, &hv))
-                    break;
-                if (hv.type == kHandshakeCertificate)
-                    return ParseCertificateChain(hv.body, hv.length, out);
-                hs_off += 4u + hv.length;
-            }
-        }
-        rec_off += 5u + rv.length;
-    }
-    return false;
-}
-
-// Run the installed verifier (or the permissive default) over the
-// chain the server sent. `chain` comes from FindServerChain; when the
-// chain could not be parsed, `chain` is nullptr (leaf unavailable).
+// Run the installed verifier (or fail closed when none is installed) over
+// the parsed server chain. Snapshot (fn, ctx) under g_cert_verify_lock so
+// concurrent TlsSocketSetVerifier calls cannot tear the pair; invoke fn
+// unlocked because X.509 signature verification is heavy.
 bool RunCertVerifier(const ServerChain* chain, const char* hostname)
 {
-    if (g_cert_verify_fn != nullptr)
+    CertVerifyFn fn = nullptr;
+    void* ctx = nullptr;
+    {
+        sync::SpinLockGuard guard(g_cert_verify_lock);
+        fn = g_cert_verify_fn;
+        ctx = g_cert_verify_ctx;
+    }
+    if (fn != nullptr)
     {
         const u8* leaf = (chain != nullptr) ? chain->leaf : nullptr;
         const u32 leaf_len = (chain != nullptr) ? chain->leaf_len : 0;
         const u8* const* inter = (chain != nullptr && chain->inter_count > 0) ? chain->inter : nullptr;
         const u32* inter_len = (chain != nullptr && chain->inter_count > 0) ? chain->inter_len : nullptr;
         const u32 inter_count = (chain != nullptr) ? chain->inter_count : 0;
-        return g_cert_verify_fn(leaf, leaf_len, inter, inter_len, inter_count, hostname, g_cert_verify_ctx);
+        return fn(leaf, leaf_len, inter, inter_len, inter_count, hostname, ctx);
     }
 
     // No cert verifier installed: FAIL CLOSED. A TLS caller that never
@@ -185,10 +165,34 @@ bool RunCertVerifier(const ServerChain* chain, const char* hostname)
     return false;
 }
 
+struct HandshakeVerifyCtx
+{
+    bool ran;
+    bool accepted;
+};
+
+// Synchronously invoked from tls.cpp::DispatchServerHandshake on the exact
+// reassembled Certificate message body whose leaf RSA key is about to be
+// committed to Connection::server_rsa.
+bool VerifyCertificateBody(const u8* cert_body, u32 cert_body_len, const char* hostname, void* ctx)
+{
+    auto* vctx = static_cast<HandshakeVerifyCtx*>(ctx);
+    if (vctx == nullptr || vctx->ran)
+        return false; // never allow verifying twice on the same handshake
+    vctx->ran = true;
+    ServerChain chain{};
+    if (!ParseCertificateChain(cert_body, cert_body_len, &chain))
+        return false;
+    const bool ok = RunCertVerifier(&chain, hostname);
+    vctx->accepted = ok;
+    return ok;
+}
+
 } // namespace
 
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx)
 {
+    sync::SpinLockGuard guard(g_cert_verify_lock);
     g_cert_verify_fn = fn;
     g_cert_verify_ctx = ctx;
 }
@@ -244,8 +248,17 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     struct ScratchGuard
     {
         RecordScratch* p;
-        ~ScratchGuard() { mm::KFree(p); }
-    } scratch_guard{scratch};
+        Connection* conn;
+        ~ScratchGuard()
+        {
+            if (conn != nullptr)
+            {
+                conn->cert_verify_cb = nullptr;
+                conn->cert_verify_ctx = nullptr;
+            }
+            mm::KFree(p);
+        }
+    } scratch_guard{scratch, &s->conn};
     u8* const out = scratch->out;
     u8* const in = scratch->in;
 
@@ -256,6 +269,9 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
         KLOG_WARN("net/tls-sock", "handshake: ClientHello build failed");
         return false;
     }
+    HandshakeVerifyCtx verify_ctx{false, false};
+    s->conn.cert_verify_cb = VerifyCertificateBody;
+    s->conn.cert_verify_ctx = &verify_ctx;
     if (transport.write(transport.ctx, out, ch_len) != static_cast<i64>(ch_len))
     {
         KLOG_WARN("net/tls-sock", "handshake: ClientHello write failed");
@@ -265,7 +281,6 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     // 2. Drive the state machine: read a flight, feed it, write what
     //    the connection emits, until Established or Failed.
     u32 in_len = 0;
-    bool verifier_ran = false;
     u32 guard = 0;
     while (!ConnectionIsEstablished(&s->conn))
     {
@@ -307,25 +322,17 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
             return false;
         }
 
-        // Once the server cert has been parsed, run the verifier hook
-        // exactly once — before we transmit the ClientKeyExchange that
-        // commits to the server's public key. We extract the leaf DER
-        // from the buffered flight via the public peek/parse helpers.
-        if (!verifier_ran && s->conn.server_cert_seen)
+        if (wrote > 0)
         {
-            ServerChain chain{};
-            const bool have_chain = FindServerChain(in, in_len, &chain);
-            if (!RunCertVerifier(have_chain ? &chain : nullptr, s->hostname))
+            // Defense-in-depth: never transmit ClientKeyExchange unless our
+            // synchronous certificate verifier ran and accepted the exact
+            // server certificate used for PMS encryption.
+            if (!verify_ctx.ran || !verify_ctx.accepted)
             {
-                KLOG_WARN("net/tls-sock", "handshake: certificate verifier rejected chain");
+                KLOG_WARN("net/tls-sock", "handshake: refusing to send CKE without accepted cert verification");
                 TlsSocketClose(s);
                 return false;
             }
-            verifier_ran = true;
-        }
-
-        if (wrote > 0)
-        {
             if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
             {
                 KLOG_WARN("net/tls-sock", "handshake: client flight write failed");
@@ -336,6 +343,8 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
             in_len = 0;
         }
     }
+    s->conn.cert_verify_cb = nullptr;
+    s->conn.cert_verify_ctx = nullptr;
     return true;
 }
 

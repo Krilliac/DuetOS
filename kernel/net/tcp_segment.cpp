@@ -129,17 +129,22 @@ u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
     // the most recently inserted backward; the segment dispatcher
     // inserts at the first empty slot so a forward walk would
     // bias toward stale entries.
+    constexpr u32 kMaxTcpOptBytes = 40;
     if (!syn && t.peer_supports_sack)
     {
         const u32 oo_count = OoSegmentCount(t);
-        if (oo_count > 0)
+        // Space check: 2 NOP pad + 2 hdr + 8 * emit <= kMaxTcpOptBytes - i.
+        // With Timestamps (12 bytes) already emitted above, 28 bytes remain,
+        // so at most 3 SACK blocks (4 + 24 = 28 -> total 40 bytes) fit.
+        const u32 rem = (kMaxTcpOptBytes > i + 4u) ? (kMaxTcpOptBytes - i - 4u) : 0u;
+        const u32 max_blocks = rem / 8u;
+        u32 emit = oo_count;
+        if (emit > 4u)
+            emit = 4u;
+        if (emit > max_blocks)
+            emit = max_blocks;
+        if (emit > 0u)
         {
-            u32 emit = oo_count;
-            if (emit > 4)
-                emit = 4;
-            // Space check: 2 NOP pad + 2 hdr + 8 × emit ≤ 40
-            // (TCP option budget). Always fits at emit ≤ 4 with
-            // room for the timestamp option already encoded above.
             opts[i++] = kOptNop;
             opts[i++] = kOptNop;
             opts[i++] = kOptSack;
@@ -167,8 +172,8 @@ u32 BuildOptions(const Tcb& t, u8 flags, u8* opts)
             }
         }
     }
-    // Pad to a 4-byte boundary with NOPs.
-    while ((i & 3) != 0)
+    // Pad to a 4-byte boundary with NOPs, never exceeding the 40-byte TCP option limit.
+    while ((i & 3) != 0 && i < kMaxTcpOptBytes)
         opts[i++] = kOptNop;
     return i;
 }
@@ -395,6 +400,8 @@ bool SendSegment(Tcb& t, u8 flags, u32 seq, u32 ack, const u8* payload, u32 payl
     const u8 ip_tos = EcnApplyTx(t, flags, payload_len);
     u8 opt_block[40];
     const u32 opt_len = BuildOptions(t, flags, opt_block);
+    if (opt_len > sizeof(opt_block))
+        return false;
     const u32 tcp_header_len = 20 + opt_len;
     const u32 frame_len = 14 + 20 + tcp_header_len + payload_len;
     if (frame_len > kEthFrameMaxBytes)
@@ -685,7 +692,16 @@ void NotifyParentAccept(Tcb& child)
         return;
     Tcb* parent = TcbFromId(child.parent_listener);
     if (parent == nullptr || !parent->is_listener)
+    {
+        // Parent listener closed while this child was still half-open.
+        // Reset and drop the orphan immediately so it cannot permanently
+        // consume a global TCB slot and heap buffers.
+        child.parent_listener = 0;
+        SendSegment(child, kFlagRst | kFlagAck, child.snd_nxt, child.rcv_nxt, nullptr, 0);
+        ++g_stats.rst_tx;
+        DropTcb(u32(&child - &g_tcbs[0]));
         return;
+    }
     if (parent->backlog_count >= parent->backlog_max)
     {
         ++g_stats.backlog_drops;
@@ -715,8 +731,44 @@ void DropTcb(u32 idx)
     Tcb& t = g_tcbs[idx];
     if (!t.in_use)
         return;
-    if (!t.is_listener)
+    if (t.is_listener)
+    {
+        const TcbId listener_id = MakeId(idx, t.generation);
+        // Reset and release every unaccepted established child sitting in
+        // this listener's backlog ring before retiring the listener.
+        while (t.backlog_count != 0)
+        {
+            const TcbId child_id = t.backlog_ring[t.backlog_tail];
+            t.backlog_tail = (t.backlog_tail + 1) % kListenBacklogMax;
+            --t.backlog_count;
+            Tcb* ct = TcbFromId(child_id);
+            if (ct != nullptr && ct->in_use && !ct->is_listener)
+            {
+                ct->parent_listener = 0;
+                SendSegment(*ct, kFlagRst | kFlagAck, ct->snd_nxt, ct->rcv_nxt, nullptr, 0);
+                ++g_stats.rst_tx;
+                DropTcb(u32(ct - &g_tcbs[0]));
+            }
+        }
+        // Reset and drop any half-open SYN_RCVD children still pointing at
+        // this listener so they cannot linger as orphans.
+        for (u32 ci = 0; ci < kTcbCap; ++ci)
+        {
+            Tcb& ct = g_tcbs[ci];
+            if (ct.in_use && !ct.initializing && !ct.is_listener && ct.parent_listener == listener_id)
+            {
+                ct.parent_listener = 0;
+                SendSegment(ct, kFlagRst | kFlagAck, ct.snd_nxt, ct.rcv_nxt, nullptr, 0);
+                ++g_stats.rst_tx;
+                DropTcb(ci);
+            }
+        }
+        t.syn_backlog_count = 0;
+    }
+    else
+    {
         BucketRemove(idx);
+    }
     // Release the listener backlog slot if this Tcb is still a
     // half-open child. A non-zero parent_listener is exactly that
     // condition: NotifyParentAccept clears it on a successful push, so
@@ -1117,8 +1169,14 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             // clear, both set, or CWR only) means the peer
             // declined; we fall back to classic TCP.
             t.ecn_ok = (flags & kFlagEce) != 0 && (flags & kFlagCwr) == 0;
-            if (po.mss > 0 && po.mss < t.mss_send)
-                t.mss_send = po.mss;
+            if (po.mss > 0)
+            {
+                constexpr u16 kMinPeerMss = 536;
+                u16 clamped = (po.mss < t.mss_send) ? po.mss : t.mss_send;
+                if (clamped < kMinPeerMss)
+                    clamped = kMinPeerMss;
+                t.mss_send = clamped;
+            }
             // Mark our SYN as acked.
             t.snd_una = ack;
             // SYN windows are unscaled (RFC 7323 §2.3).  Seed the
@@ -1549,7 +1607,13 @@ void HandleListenSyn(u32 listener_idx, const NetInterfaceSnapshot& interface, co
     child.snd_wl2 = 0;
     child.irs = peer_seq;
     child.rcv_nxt = peer_seq + 1;
-    child.mss_send = (po.mss > 0 && po.mss < kDefaultMss) ? po.mss : kDefaultMss;
+    {
+        constexpr u16 kMinPeerMss = 536;
+        u16 clamped = (po.mss > 0 && po.mss < kDefaultMss) ? po.mss : kDefaultMss;
+        if (clamped < kMinPeerMss)
+            clamped = kMinPeerMss;
+        child.mss_send = clamped;
+    }
     child.peer_supports_wscale = po.has_wscale;
     child.snd_wscale = po.has_wscale ? po.wscale : 0;
     child.peer_supports_timestamps = po.has_timestamp;

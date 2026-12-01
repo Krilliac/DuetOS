@@ -1045,6 +1045,161 @@ set_property(
     TARGET test_tcp_ecn_acceptability
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# Hosted network / TLS / firewall / HTTP / cookies / wireless security
+# regression suite: combines duetos_net_parsers + duetos_tls +
+# duetos_wifi80211 into a single panic=abort staticlib (one panic handler)
+# and links the real kernel network/TLS/wireless/crypto TUs under ASan+UBSan.
+set(DUETOS_TLS_RLIB
+    "${DUETOS_HOST_RUST_DIR}/libduetos_tls.rlib"
+)
+set(DUETOS_WIFI80211_RLIB
+    "${DUETOS_HOST_RUST_DIR}/libduetos_wifi80211.rlib"
+)
+set(DUETOS_NET_SECURITY_HOST_SHIM
+    "${DUETOS_HOST_RUST_DIR}/net_security_host_shim.rs"
+)
+set(DUETOS_NET_SECURITY_HOST_STATICLIB
+    "${DUETOS_HOST_RUST_DIR}/duetos_net_security_host${CMAKE_STATIC_LIBRARY_SUFFIX}"
+)
+set(DUETOS_TLS_SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/src/lib.rs"
+)
+set(DUETOS_WIFI80211_SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/wifi80211_rust/src/lib.rs"
+)
+
+file(MAKE_DIRECTORY "${DUETOS_HOST_RUST_DIR}")
+file(WRITE "${DUETOS_NET_SECURITY_HOST_SHIM}"
+"#![no_std]\n#![crate_type = \"staticlib\"]\nuse core::panic::PanicInfo;\nextern \"C\" { fn abort() -> !; }\n#[panic_handler]\nfn host_panic(_info: &PanicInfo) -> ! { unsafe { abort() } }\npub use duetos_net_parsers::*;\npub use duetos_tls::*;\npub use duetos_wifi80211::*;\n"
+)
+
+add_custom_command(
+    OUTPUT "${DUETOS_TLS_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=rlib
+            --crate-name duetos_tls
+            -O
+            "${DUETOS_TLS_SOURCE}"
+            -o "${DUETOS_TLS_RLIB}"
+    DEPENDS "${DUETOS_TLS_SOURCE}"
+    COMMENT "Building hosted duetos_tls rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_WIFI80211_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=rlib
+            --crate-name duetos_wifi80211
+            -O
+            "${DUETOS_WIFI80211_SOURCE}"
+            -o "${DUETOS_WIFI80211_RLIB}"
+    DEPENDS "${DUETOS_WIFI80211_SOURCE}"
+    COMMENT "Building hosted duetos_wifi80211 rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=staticlib
+            --extern "duetos_net_parsers=${DUETOS_NET_PARSERS_RLIB}"
+            --extern "duetos_tls=${DUETOS_TLS_RLIB}"
+            --extern "duetos_wifi80211=${DUETOS_WIFI80211_RLIB}"
+            "${DUETOS_NET_SECURITY_HOST_SHIM}"
+            -o "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+    DEPENDS
+        "${DUETOS_NET_SECURITY_HOST_SHIM}"
+        "${DUETOS_NET_PARSERS_RLIB}"
+        "${DUETOS_TLS_RLIB}"
+        "${DUETOS_WIFI80211_RLIB}"
+    COMMENT "Building hosted net+tls+wifi80211 security static library"
+    VERBATIM
+)
+add_custom_target(
+    duetos_net_security_host_rust
+    DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
+
+add_host_test(net_security_hardening)
+target_compile_definitions(test_net_security_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_net_security_hardening
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_security_hardening
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_security_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wifi80211_rust/include"
+)
+target_sources(
+    test_net_security_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/beacon.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/gcmp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/mlme.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wdev.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/wnetif.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/test/fake_ap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_net_security_hardening duetos_net_security_host_rust)
+target_link_libraries(
+    test_net_security_hardening
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_security_hardening
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)

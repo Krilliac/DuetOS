@@ -60,9 +60,10 @@ Result<void> GcmpProtect(const u8 tk[kGcmpTkBytes], const u8 ta[6], u64 pn, cons
     if (pn == 0 || pn > 0xFFFFFFFFFFFFULL)
         return Err{ErrorCode::InvalidArgument};
 
-    const u32 need = kGcmpHeaderBytes + pt_len + kGcmpMicBytes;
-    if (out_cap < need)
+    constexpr u32 kOverhead = kGcmpHeaderBytes + kGcmpMicBytes;
+    if (out_cap < kOverhead || pt_len > out_cap - kOverhead)
         return Err{ErrorCode::BufferTooSmall};
+    const u32 need = pt_len + kOverhead;
 
     WriteGcmpHeader(out, pn);
 

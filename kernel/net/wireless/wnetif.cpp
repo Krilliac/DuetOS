@@ -79,9 +79,9 @@ Result<void> WNetifEncap(const u8 tk[16], const u8 sta_mac[6], const u8 ap_mac[6
 
     // MSDU = LLC/SNAP (6) + EtherType (2) + L3.
     u8 msdu[kWNetifMaxFrame];
-    const u32 msdu_len = kWNetifSnapBytes + l3_len;
-    if (msdu_len > sizeof(msdu))
+    if (l3_len > sizeof(msdu) - kWNetifSnapBytes)
         return Err{ErrorCode::Overflow};
+    const u32 msdu_len = kWNetifSnapBytes + l3_len;
     Copy(msdu, kSnapPrefix, 6);
     msdu[6] = ethertype[0];
     msdu[7] = ethertype[1];

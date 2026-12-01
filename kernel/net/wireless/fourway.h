@@ -75,6 +75,7 @@ struct FourWayContext
     bool gtk_valid;
 
     u8 last_replay[kEapolReplayBytes];
+    bool replay_seen;
 
     // Bookkeeping.
     u32 mic_failures;
