@@ -14,8 +14,8 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
-#include "subsystems/linux/syscall_pipe.h"
 #include "sync/spinlock.h"
 
 namespace duetos::ipc
@@ -154,8 +154,8 @@ bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_serve
     // retain before exposing the pool index, closing the lookup -> close ->
     // pool-recycle race without transferring registry ownership.
     const bool client_is_writer = !server_is_writer;
-    const bool retained = client_is_writer ? ::duetos::subsystems::linux::internal::PipeRetainWrite(pool_idx)
-                                           : ::duetos::subsystems::linux::internal::PipeRetainRead(pool_idx);
+    const bool retained =
+        client_is_writer ? ::duetos::ipc::PipeRetainWrite(pool_idx) : ::duetos::ipc::PipeRetainRead(pool_idx);
     if (retained)
     {
         *out_pool_idx = pool_idx;
@@ -203,9 +203,9 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
     // retain; treating that retain as if it replaced the registry reference
     // leaves refs=(0,1)/(1,0) after the client closes and leaks the pool slot.
     if (server_is_writer)
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(pool_idx);
+        ::duetos::ipc::PipeReleaseRead(pool_idx);
     else
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(pool_idx);
+        ::duetos::ipc::PipeReleaseWrite(pool_idx);
 }
 
 namespace
@@ -227,7 +227,7 @@ bool NamedPipeAbaReplayCheck()
     // pool ref its holder never owned (a cross-process confused
     // deputy — the stale holder could be an untrusted child that
     // only ever got stdout).
-    const i32 pool_c = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_c = ::duetos::ipc::PipeAlloc();
     if (pool_c < 0)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL PipeAlloc C\n");
@@ -237,16 +237,16 @@ bool NamedPipeAbaReplayCheck()
     const i32 slot_c = NamedPipeRegisterServer("selftest-pipe-c", static_cast<u32>(pool_c), /*writer=*/false, &gen_c);
     if (slot_c < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_c));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_c));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_c));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_c));
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL register C\n");
         return false;
     }
     // Tear C down completely so its slot goes back on the free list.
-    ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_c));
+    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_c));
     NamedPipeOnServerClose(slot_c, gen_c);
 
-    const i32 pool_d = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_d = ::duetos::ipc::PipeAlloc();
     if (pool_d < 0)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL PipeAlloc D\n");
@@ -256,8 +256,8 @@ bool NamedPipeAbaReplayCheck()
     const i32 slot_d = NamedPipeRegisterServer("selftest-pipe-d", static_cast<u32>(pool_d), /*writer=*/false, &gen_d);
     if (slot_d < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_d));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_d));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_d));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_d));
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL register D\n");
         return false;
     }
@@ -277,19 +277,19 @@ bool NamedPipeAbaReplayCheck()
     // would block — PipeReadReady only turns true once every writer is
     // gone. A wrongly-fired orphan release would have dropped exactly
     // that reservation.
-    if (::duetos::subsystems::linux::internal::PipeReadReady(static_cast<u32>(pool_d)))
+    if (::duetos::ipc::PipeReadReady(static_cast<u32>(pool_d)))
         ::duetos::core::Panic("ipc/named-pipes", "stale close dropped a recycled reservation reference");
 
     // Drain the server end, registry reservation, and the probe's atomically
     // retained client end in real close order.
-    ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_d));
+    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_d));
     NamedPipeOnServerClose(slot_d, gen_d);
     if (aba_connected)
     {
         if (!aba_writer)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(aba_pool);
+            ::duetos::ipc::PipeReleaseWrite(aba_pool);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(aba_pool);
+            ::duetos::ipc::PipeReleaseRead(aba_pool);
     }
     return true;
 }
@@ -299,7 +299,7 @@ bool NamedPipeAbaReplayCheck()
 void NamedPipeSelfTest()
 {
     // 1. Allocate a pipe pool slot.
-    const i32 pool_a = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_a = ::duetos::ipc::PipeAlloc();
     if (pool_a < 0)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL PipeAlloc A\n");
@@ -311,8 +311,8 @@ void NamedPipeSelfTest()
     const i32 slot_a = NamedPipeRegisterServer("selftest-pipe-a", static_cast<u32>(pool_a), /*writer=*/false, &gen_a);
     if (slot_a < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL register\n");
         return;
     }
@@ -320,10 +320,10 @@ void NamedPipeSelfTest()
     // 3. Second register under the same name must fail (duplicate
     //    detection — Windows ERROR_PIPE_BUSY shape). Give the probe its own
     //    reference set so a rejection regression cannot corrupt pool_a.
-    const i32 pool_dup = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_dup = ::duetos::ipc::PipeAlloc();
     if (pool_dup < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL PipeAlloc duplicate probe\n");
         return;
@@ -333,12 +333,12 @@ void NamedPipeSelfTest()
         NamedPipeRegisterServer("selftest-pipe-a", static_cast<u32>(pool_dup), /*writer=*/false, &gen_dup);
     if (slot_dup >= 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_dup));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_dup));
         NamedPipeOnServerClose(slot_dup, gen_dup);
         ::duetos::core::Panic("ipc/named-pipes", "duplicate named-pipe registration was accepted");
     }
-    ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_dup));
-    ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_dup));
+    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_dup));
+    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_dup));
 
     // 4. ConnectClient lookup succeeds, returns the correct pool index, and
     //    atomically retains the client end before exposing the pool identity.
@@ -347,19 +347,19 @@ void NamedPipeSelfTest()
     if (!NamedPipeConnectClient("selftest-pipe-a", &looked_up_pool, &looked_up_writer))
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL connect lookup\n");
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
         return;
     }
     if (looked_up_pool != static_cast<u32>(pool_a) || looked_up_writer != false)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL connect returned wrong values\n");
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
         if (!looked_up_writer)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(looked_up_pool);
+            ::duetos::ipc::PipeReleaseWrite(looked_up_pool);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(looked_up_pool);
+            ::duetos::ipc::PipeReleaseRead(looked_up_pool);
         return;
     }
 
@@ -369,26 +369,26 @@ void NamedPipeSelfTest()
     if (NamedPipeConnectClient("selftest-pipe-nonexistent", &dummy_pool, &dummy_writer))
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL miss returned hit\n");
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
         NamedPipeOnServerClose(slot_a, gen_a);
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_a));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
         if (!dummy_writer)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(dummy_pool);
+            ::duetos::ipc::PipeReleaseWrite(dummy_pool);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(dummy_pool);
+            ::duetos::ipc::PipeReleaseRead(dummy_pool);
         return;
     }
 
     // 6. Model actual close order: the server handle drops its read ref, the
     //    registry drops its always-owned initial write ref, then the atomic
     //    connect retain is dropped. The pool must become reusable.
-    ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_a));
+    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_a));
     NamedPipeOnServerClose(slot_a, gen_a);
-    ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_a));
+    ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_a));
 
     // 7. Orphan-release path: register a fresh entry, never connect,
     //    let NamedPipeOnServerClose drop the unused write_ref.
-    const i32 pool_b = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_b = ::duetos::ipc::PipeAlloc();
     if (pool_b < 0)
     {
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL PipeAlloc B\n");
@@ -396,22 +396,22 @@ void NamedPipeSelfTest()
     }
     if (pool_b != pool_a)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_b));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_b));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_b));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_b));
         ::duetos::core::Panic("ipc/named-pipes", "connected close did not free pipe-pool slot");
     }
     u32 gen_b = 0;
     const i32 slot_b = NamedPipeRegisterServer("selftest-pipe-b", static_cast<u32>(pool_b), /*writer=*/false, &gen_b);
     if (slot_b < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_b));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_b));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_b));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_b));
         ::duetos::arch::SerialWrite("[selftest:named-pipe] FAIL register B\n");
         return;
     }
     // Orphan close follows the same ownership rule: server read first, then
     // the registry-owned initial write reference.
-    ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_b));
+    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_b));
     NamedPipeOnServerClose(slot_b, gen_b);
 
     // 8. ABA identity — stale (slot, generation) replay must be inert.

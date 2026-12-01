@@ -246,6 +246,11 @@ void ProcessPublishWin32ThreadExit(Process* process, u64 tid, u32 exit_code)
             {
                 row.exit_code = exit_code;
                 row.exited = true;
+                if (row.stack_slot_lo != 0)
+                {
+                    (void)process->thread_stack_arena.MarkReclaimable(row.stack_slot_lo);
+                    row.stack_slot_lo = 0;
+                }
                 (void)AdvanceStableEventSequenceLocked(&row.event_sequence);
                 waiters_to_wake = &row.waiters;
             }
@@ -260,6 +265,7 @@ void ProcessPublishWin32ThreadExit(Process* process, u64 tid, u32 exit_code)
                 row.exit_code = 0x103;
                 row.tid = 0;
                 row.user_stack_va = 0;
+                row.stack_slot_lo = 0;
             }
             break;
         }
@@ -598,6 +604,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->win32_threads[i].waiters.tail = nullptr;
         p->win32_threads[i].tid = 0;
         p->win32_threads[i].user_stack_va = 0;
+        p->win32_threads[i].stack_slot_lo = 0;
     }
     // Process-handle publication advances zero-initialized rows to generation
     // one. Terminal generations retire permanently instead of wrapping.
@@ -657,7 +664,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         for (u32 j = 0; j < sizeof(p->win32_dirs[i].path); ++j)
             p->win32_dirs[i].path[j] = 0;
     }
-    p->thread_stack_cursor = Process::kV0ThreadStackArenaBase;
+    p->thread_stack_arena.Init();
     // Win32 TLS — no slots allocated, all generations zero.
     p->tls_slot_in_use = 0;
     for (u32 i = 0; i < Process::kWin32TlsCap; ++i)

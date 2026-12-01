@@ -36,7 +36,7 @@
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "ipc/named_pipes.h"
-#include "subsystems/linux/syscall_pipe.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -276,9 +276,8 @@ class HandleOperation final
         if (!m_valid || m_snapshot.kind != Process::FsBackingKind::Pipe)
             return;
 
-        m_pipe_retained = m_snapshot.pipe_is_write_end
-                              ? ::duetos::subsystems::linux::internal::PipeRetainWrite(m_snapshot.pipe_pool_idx)
-                              : ::duetos::subsystems::linux::internal::PipeRetainRead(m_snapshot.pipe_pool_idx);
+        m_pipe_retained = m_snapshot.pipe_is_write_end ? ::duetos::ipc::PipeRetainWrite(m_snapshot.pipe_pool_idx)
+                                                       : ::duetos::ipc::PipeRetainRead(m_snapshot.pipe_pool_idx);
         m_valid = m_pipe_retained;
     }
 
@@ -287,9 +286,9 @@ class HandleOperation final
         if (!m_pipe_retained)
             return;
         if (m_snapshot.pipe_is_write_end)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(m_snapshot.pipe_pool_idx);
+            ::duetos::ipc::PipeReleaseWrite(m_snapshot.pipe_pool_idx);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(m_snapshot.pipe_pool_idx);
+            ::duetos::ipc::PipeReleaseRead(m_snapshot.pipe_pool_idx);
     }
 
     HandleOperation(const HandleOperation&) = delete;
@@ -666,8 +665,7 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
         // wait-queue when the ring is empty AND writers remain.
         if (h.pipe_is_write_end)
             return u64(-1);
-        const i64 got =
-            ::duetos::subsystems::linux::internal::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len);
+        const i64 got = ::duetos::ipc::PipeReadKernel(h.pipe_pool_idx, static_cast<u8*>(dst), len);
         if (got < 0)
             return u64(-1);
         if (user_dst != nullptr && got != 0 && !mm::CopyToUser(user_dst, dst, static_cast<u64>(got)))
@@ -762,8 +760,7 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
         // every reader has closed.
         if (!h.pipe_is_write_end)
             return u64(-1);
-        const i64 wrote =
-            ::duetos::subsystems::linux::internal::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len);
+        const i64 wrote = ::duetos::ipc::PipeWriteKernel(h.pipe_pool_idx, static_cast<const u8*>(src), len);
         if (wrote < 0)
             return u64(-1);
         return static_cast<u64>(wrote);
@@ -1127,9 +1124,9 @@ u64 CloseForProcess(::duetos::core::Process* proc, u64 handle)
     if (detached.kind == Process::FsBackingKind::Pipe)
     {
         if (detached.pipe_is_write_end)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(detached.pipe_pool_idx);
+            ::duetos::ipc::PipeReleaseWrite(detached.pipe_pool_idx);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(detached.pipe_pool_idx);
+            ::duetos::ipc::PipeReleaseRead(detached.pipe_pool_idx);
         // Server end of a named pipe: remove the exact registry entry and
         // release its always-owned opposite-end reservation. Any client has a
         // distinct fresh retain. Client ends and anonymous pipes keep slot ==

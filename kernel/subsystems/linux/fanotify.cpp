@@ -34,7 +34,6 @@
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/kfile.h"
 #include "mm/paging.h"
@@ -177,12 +176,9 @@ sched::WaitQueueBlockResult WaitForReadSequence(FanInstance& inst, u64 observed_
 
 void WakeReadWaiters(FanInstance& inst)
 {
-    constexpr u64 kRflagsInterruptEnable = 1ULL << 9;
-    const bool interrupts_were_enabled = (arch::ReadRflags() & kRflagsInterruptEnable) != 0;
-    arch::Cli();
+    // WaitQueueWakeAll acquires g_sched_lock with IRQ-save internally and
+    // restores the caller's RFLAGS.IF on release.
     sched::WaitQueueWakeAll(&inst.read_wq);
-    if (interrupts_were_enabled)
-        arch::Sti();
 }
 
 void FanCopyPath(const char* src, char (&dst)[kFanotifyPathCap])

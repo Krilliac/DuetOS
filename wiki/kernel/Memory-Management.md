@@ -171,6 +171,53 @@ clobbering the next allocation. The boot stack additionally uses a
 high-VMA alias so the early CR3 swap to a per-process PML4 doesn't
 unmap the active stack mid-call.
 
+## User-Mode Thread Stacks and Guard Gaps
+
+Secondary threads created via Win32 `CreateThread` (`DoThreadCreate` in
+`kernel/subsystems/win32/thread_syscall.cpp`) carve disjoint demand-grown
+slots inside `[0x68000000, 0x6FFFC000)` managed by `core::UserStackArena`
+(`kernel/proc/user_stack.h`, hosted in `Process::thread_stack_arena`).
+Each slot owns its own `core::UserStackRange` attached to the scheduler
+`Task` via `SchedPrepareOwnedUserStack`:
+
+- **Inter-slot unmapped gap (`kUserStackSlotGapPages = 4`, 16 KiB):**
+  Sits permanently unreserved and unmapped at `[slot_lo, guard_lo)`
+  below every slot's SEH guard window (plus 16 KiB reserved unmapped
+  below the main TEB at `0x70000000`). Even after a one-shot guard fault
+  sets `guard_taken = true` and maps `[guard_lo, reserve_lo)` for user
+  SEH recovery, overflowing further below `guard_lo` returns
+  `UserStackFault::NotStack` instead of touching an adjacent sibling
+  thread's stack.
+- **Clamped reserve sizing & slot reclamation:**
+  `UserStackPlanThreadReserveBytes` clamps requested reserve sizes into
+  `[kUserStackReserveMin, kUserStackReserveMax]` (`64 KiB`–`4 MiB`,
+  defaulting `0` to `64 KiB`; `SYS_THREAD_CREATE` keeps 2-arg ABI
+  compatibility by passing `0`). On thread exit,
+  `ProcessPublishWin32ThreadExit` marks the slot `Reclaimable`, and
+  `UserStackArena` probes `AddressSpaceReserveUserRange` before reuse so
+  asynchronous `ReaperMain` teardowns are never collided with or leaked.
+- **PE32 fail-closed guard:** `DoThreadCreate` rejects `user_is_pe32`
+  processes until a 32-bit `CS=0x3B` thread trampoline exists.
+
+## User Pointer Bounds Validation (PE32 vs 64-bit)
+
+`mm::IsUserAddressRange` (`kernel/mm/paging.cpp`, backed by
+`kernel/mm/uaccess_bounds.h`) gates `CopyFromUser`, `CopyToUser`,
+`ProbeUserWriteRange`, `CopyUserCString*`, and `CopyUserString16*`
+using `CurrentProcess()->user_is_pe32` (when `cpu::BspInstalled()` is
+true, preserving `PagingSelfTest` before BSP per-CPU init):
+
+- **64-bit native processes:** Low canonical limit `0x00007FFFFFFFFFFF`.
+- **PE32 compat processes (`CS=0x3B`):** Strict 32-bit limit
+  `0x00000000FFFFFFFF` (`mm::kPe32UserMax`) with overflow-safe
+  `addr + (len - 1)` checking.
+- **Syscall boundary checks:** `SYS_VM_QUERY`, `SYS_VM_ALLOCATE`,
+  `SYS_VM_FREE`, `SYS_VM_PROTECT`, and `SYS_SECTION_MAP` enforce
+  `UserMaxAddressForMode(target->user_is_pe32)`. Compat
+  `SYS_THREAD_SET_CONTEXT` preserves `CS=0x3B`/`SS=0x43`, validates
+  `Rip`/`Rsp` against the target's mode limit, and zero-extends compat
+  GPRs, matching `exceptions.S` 32-bit trap-entry register scrubbing.
+
 ## Leak Detection
 
 A unified leak detector lives at

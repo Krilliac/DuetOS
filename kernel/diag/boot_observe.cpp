@@ -4,6 +4,8 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "core/init.h"
+#include "debug/probes.h"
+#include "diag/boot_report_verdict.h"
 #include "test/smoke_profile.h"
 #include "time/timekeeper.h"
 #include "util/types.h"
@@ -315,26 +317,35 @@ void BootReportEmit()
 
     arch::SerialWrite("[boot-report] begin\n");
 
+    // Hold arch::SerialLineGuard around every multi-call `[boot-report]`
+    // line so concurrent AP / kheartbeat output cannot slice a line
+    // mid-emit and trip strict boot-report parsers (`malformed_boot_report`).
+    // All values are computed before acquiring the guard (never nest locks
+    // or KLOG inside SerialLineGuard).
     for (u32 p = 0; p < kPhaseCount; ++p)
     {
         if (!g_slots[p].entered)
         {
             continue;
         }
-        arch::SerialWrite("[boot-report] phase=");
-        arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(p)));
-        arch::SerialWrite(" dur_ms=");
-        EmitDurField(g_slots[p].dur_ms, g_slots[p].dur_known);
-        arch::SerialWrite("\n");
+        const char* phase_name = core::PhaseName(static_cast<core::Phase>(p));
+        const u64 dur_ms = g_slots[p].dur_ms;
+        const bool dur_known = g_slots[p].dur_known;
+        {
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[boot-report] phase=");
+            arch::SerialWrite(phase_name);
+            arch::SerialWrite(" dur_ms=");
+            EmitDurField(dur_ms, dur_known);
+            arch::SerialWrite("\n");
+        }
     }
 
-    // Selftest tally from the init registry (the cheap source the
-    // plan mandates — no 70-site macro touch). A failed boot
-    // self-test panics, so it never reaches here: the panic path
-    // owns that signal via the Panic exit class. `fail` exists for
-    // parse stability and is 0 on every path that gets this far.
-    u32 pass = 0;
-    u32 fail = 0;
+    // Selftest tally combines initcall registry records with any out-of-band
+    // `kBootSelftestFail` probe fires so failing void `DUETOS_BOOT_SELFTEST`
+    // checks flip `fail` and `result=fail` cleanly instead of reporting green.
+    u32 initcall_pass = 0;
+    u32 initcall_fail = 0;
     const u32 n = core::InitcallCount();
     for (u32 i = 0; i < n; ++i)
     {
@@ -345,37 +356,46 @@ void BootReportEmit()
         }
         if (rec->ran_ok)
         {
-            ++pass;
+            ++initcall_pass;
         }
         else
         {
-            ++fail;
+            ++initcall_fail;
         }
     }
-    arch::SerialWrite("[boot-report] selftests pass=");
-    SerialWriteDec(pass);
-    arch::SerialWrite(" fail=");
-    SerialWriteDec(fail);
-    arch::SerialWrite("\n");
-
-    arch::SerialWrite("[boot-report] total_ms=");
-    if (now != 0 && g_boot_first_ms != 0)
+    const BootReportSummary summary = SummarizeBootReport(initcall_pass, initcall_fail, debug::BootSelftestFailCount());
     {
-        SerialWriteDec(now - g_boot_first_ms);
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] selftests pass=");
+        SerialWriteDec(summary.selftest_pass);
+        arch::SerialWrite(" fail=");
+        SerialWriteDec(summary.selftest_fail);
+        arch::SerialWrite("\n");
     }
-    else
-    {
-        arch::SerialWrite("unknown");
-    }
-    arch::SerialWrite("\n");
 
-    // Any FAIL / STUCK / panic already TestExited before the sentinel,
-    // so reaching here means pass. The line is fixed so the harness
-    // asserts one stable token instead of the old fragile signature
-    // list. (Fix-journal / translator structured summaries are
-    // emitted immediately above this block and stay independently
-    // greppable.)
-    arch::SerialWrite("[boot-report] result=pass\n");
+    const bool total_known = (now != 0 && g_boot_first_ms != 0);
+    const u64 total_ms = total_known ? (now - g_boot_first_ms) : 0;
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] total_ms=");
+        if (total_known)
+        {
+            SerialWriteDec(total_ms);
+        }
+        else
+        {
+            arch::SerialWrite("unknown");
+        }
+        arch::SerialWrite("\n");
+    }
+
+    const char* result_str = BootReportResultString(summary);
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] result=");
+        arch::SerialWrite(result_str);
+        arch::SerialWrite("\n");
+    }
     arch::SerialWrite("[boot-report] end\n");
 }
 

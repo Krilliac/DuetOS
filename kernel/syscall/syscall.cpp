@@ -831,7 +831,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // 2 MiB direct-map PS pages (address_space.cpp), a guest-triggerable
         // halt. Report MEM_FREE without walking. Mirrors the kVmUserMax clamp
         // the sibling SYS_VM_ALLOCATE/FREE/PROTECT handlers already apply.
-        constexpr u64 kVmUserMax = 0x00007FFFFFFFFFFFULL;
+        const u64 kVmUserMax = mm::UserMaxAddressForMode(target->user_is_pe32);
         if (page_va > kVmUserMax)
         {
             Win32MemoryBasicInfo info{};
@@ -1916,8 +1916,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // half. Without this gate a hostile (or buggy) caller can pass
         // hint_va in kernel-half and drive AddressSpaceMapUserPage into
         // PanicAs — a DoS available to any process even without caps.
-        constexpr u64 kVmUserMax = 0x00007FFFFFFFFFFFULL;
-        if (base_va > kVmUserMax || aligned_size == 0 || (aligned_size - 1) > (kVmUserMax - base_va))
+        if (aligned_size == 0 || !mm::IsUserAddressRangeForMode(base_va, aligned_size, target->user_is_pe32))
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -2029,7 +2028,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // size = UINT64_MAX so `(size + page_size - 1)` wraps to a
         // small value, then march the loop into the kernel half and
         // drive AddressSpaceUnmapUserPage into PanicAs.
-        constexpr u64 kVmUserMax = 0x00007FFFFFFFFFFFULL;
+        const u64 kVmUserMax = mm::UserMaxAddressForMode(target->user_is_pe32);
         if (size == 0 || size > kVmUserMax)
         {
             frame->rax = kStatusInvalidParameter;
@@ -2037,7 +2036,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const u64 aligned_size = (size + page_size - 1) & ~(page_size - 1);
         const u64 aligned_base = base & ~(page_size - 1);
-        if (aligned_base > kVmUserMax || aligned_size == 0 || (aligned_size - 1) > (kVmUserMax - aligned_base))
+        if (aligned_size == 0 || !mm::IsUserAddressRangeForLimit(aligned_base, aligned_size, kVmUserMax))
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -2122,8 +2121,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Same gate as SYS_VM_ALLOCATE: AddressSpaceProtectUserPage
         // panics on a kernel-half virt, so refuse out-of-range inputs
         // here instead of letting an unprivileged caller DoS the kernel.
-        constexpr u64 kVmUserMax = 0x00007FFFFFFFFFFFULL;
-        if (aligned_base > kVmUserMax || aligned_size == 0 || (aligned_size - 1) > (kVmUserMax - aligned_base))
+        if (aligned_size == 0 || !mm::IsUserAddressRangeForMode(aligned_base, aligned_size, target->user_is_pe32))
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -3157,8 +3155,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // AddressSpaceMapBorrowedRange past its kUserMax panic gate.
         // Without this an unprivileged caller with a section handle
         // could DoS the kernel by passing a kernel-half hint.
-        constexpr u64 kSectionUserMax = 0x00007FFFFFFFFFFFULL;
-        if (base_va > kSectionUserMax || (view_size_pre - 1) > (kSectionUserMax - base_va))
+        if (!mm::IsUserAddressRangeForMode(base_va, view_size_pre, target->user_is_pe32))
         {
             frame->rax = kStatusInvalidParameter;
             return;
@@ -3495,23 +3492,34 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = context_status(result);
             return;
         }
+        const bool target_is_compat = (task_frame.cs == 0x3B);
+        if (want_control)
+        {
+            if (!mm::IsUserAddressRangeForMode(ctx.Rip, 1, target_is_compat) ||
+                !mm::IsUserAddressRangeForMode(ctx.Rsp, 1, target_is_compat))
+            {
+                frame->rax = kStatusInvalidParameter;
+                return;
+            }
+        }
         if (want_integer)
         {
-            task_frame.rax = ctx.Rax;
-            task_frame.rcx = ctx.Rcx;
-            task_frame.rdx = ctx.Rdx;
-            task_frame.rbx = ctx.Rbx;
-            task_frame.rbp = ctx.Rbp;
-            task_frame.rsi = ctx.Rsi;
-            task_frame.rdi = ctx.Rdi;
-            task_frame.r8 = ctx.R8;
-            task_frame.r9 = ctx.R9;
-            task_frame.r10 = ctx.R10;
-            task_frame.r11 = ctx.R11;
-            task_frame.r12 = ctx.R12;
-            task_frame.r13 = ctx.R13;
-            task_frame.r14 = ctx.R14;
-            task_frame.r15 = ctx.R15;
+            const u64 gpr_mask = target_is_compat ? 0xFFFFFFFFULL : ~0ULL;
+            task_frame.rax = ctx.Rax & gpr_mask;
+            task_frame.rcx = ctx.Rcx & gpr_mask;
+            task_frame.rdx = ctx.Rdx & gpr_mask;
+            task_frame.rbx = ctx.Rbx & gpr_mask;
+            task_frame.rbp = ctx.Rbp & gpr_mask;
+            task_frame.rsi = ctx.Rsi & gpr_mask;
+            task_frame.rdi = ctx.Rdi & gpr_mask;
+            task_frame.r8 = target_is_compat ? 0 : ctx.R8;
+            task_frame.r9 = target_is_compat ? 0 : ctx.R9;
+            task_frame.r10 = target_is_compat ? 0 : ctx.R10;
+            task_frame.r11 = target_is_compat ? 0 : ctx.R11;
+            task_frame.r12 = target_is_compat ? 0 : ctx.R12;
+            task_frame.r13 = target_is_compat ? 0 : ctx.R13;
+            task_frame.r14 = target_is_compat ? 0 : ctx.R14;
+            task_frame.r15 = target_is_compat ? 0 : ctx.R15;
         }
         if (want_control)
         {
@@ -3532,10 +3540,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             new_flags |= kRflagsIf;
             new_flags &= ~(kRflagsTf | kRflagsNt | kRflagsIoplMask);
             task_frame.rflags = new_flags;
-            // Force ring-3 selectors. A malicious caller passing
-            // kernel selectors would otherwise iretq into ring 0.
-            task_frame.cs = 0x2B; // kUserCodeSelector
-            task_frame.ss = 0x33; // kUserDataSelector
+            // Force ring-3 selectors matching the target's execution mode so a
+            // caller cannot pass kernel selectors (ring 0) or promote a compat
+            // 32-bit thread (0x3B/0x43) into 64-bit long mode (0x2B/0x33).
+            task_frame.cs = target_is_compat ? 0x3BULL : 0x2BULL;
+            task_frame.ss = target_is_compat ? 0x43ULL : 0x33ULL;
         }
         result = sched::SchedWriteUserTrapFrameByTid(target_tid, &task_frame);
         frame->rax = context_status(result);

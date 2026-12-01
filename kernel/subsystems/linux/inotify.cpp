@@ -18,7 +18,6 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/dir_syscall.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/kfile.h"
 #include "log/klog.h"
@@ -153,12 +152,9 @@ sched::WaitQueueBlockResult WaitForReadSequence(InotifyInstance& inst, u64 obser
 
 void WakeReadWaiters(InotifyInstance& inst)
 {
-    constexpr u64 kRflagsInterruptEnable = 1ULL << 9;
-    const bool interrupts_were_enabled = (arch::ReadRflags() & kRflagsInterruptEnable) != 0;
-    arch::Cli();
+    // WaitQueueWakeAll acquires g_sched_lock with IRQ-save internally and
+    // restores the caller's RFLAGS.IF on release.
     sched::WaitQueueWakeAll(&inst.read_wq);
-    if (interrupts_were_enabled)
-        arch::Sti();
 }
 
 void CopyPath(const char* src, char (&dst)[kInotifyPathCap])

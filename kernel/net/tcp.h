@@ -99,7 +99,7 @@ inline constexpr TcbId kInvalidTcbId = 0;
 
 // -------------------------------------------------------------------
 // Stats — boot diagnostics + shell reporting + DRSH server status.
-// Counters monotonic, snapshot under Cli.
+// Counters monotonic, snapshot under g_tcb_lock.
 // -------------------------------------------------------------------
 
 struct Stats

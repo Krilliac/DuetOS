@@ -1,6 +1,6 @@
 // Link stubs for kernel symbols the network-stack TUs reference
-// (NIC registry, Wi-Fi init, scheduler wait-queues, the Linux
-// pipe layer pulled in transitively by socket.cpp) but that the
+// (NIC registry, Wi-Fi init, scheduler wait-queues, the kernel
+// IPC pipe pool pulled in transitively by socket.cpp) but that the
 // L2/L3 ingest fuzzer does not exercise: NetStackInjectRx parses
 // the frame and dispatches to the ARP / IPv4 / ICMP / UDP / TCP
 // byte walkers; the socket/pipe/scheduler machinery is the
@@ -12,9 +12,9 @@
 #include "debug/probes.h"
 #include "drivers/net/net.h"
 #include "drivers/video/notify.h"
+#include "ipc/pipe_pool.h"
 #include "net/wifi.h"
 #include "sched/sched.h"
-#include "subsystems/linux/syscall_pipe.h"
 
 namespace duetos::drivers::net
 {
@@ -55,7 +55,7 @@ u64 WaitQueueWakeAll(WaitQueue*)
 }
 } // namespace duetos::sched
 
-namespace duetos::subsystems::linux::internal
+namespace duetos::ipc
 {
 i32 PipeAlloc()
 {
@@ -90,7 +90,7 @@ bool PipeWriteReady(u32)
 {
     return false;
 }
-} // namespace duetos::subsystems::linux::internal
+} // namespace duetos::ipc
 
 namespace duetos::debug
 {

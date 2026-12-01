@@ -323,7 +323,8 @@ int main()
     u8 arp_reply[42] = {};
     BuildArpReply(arp_reply, mac_a, ip_a, peer_mac, peer_ip);
     NetStackInjectRx(binding_a, arp_reply, sizeof(arp_reply));
-    assert(ArpLookup(0, peer_ip) != nullptr);
+    ArpEntry arp_entry{};
+    assert(ArpLookup(0, peer_ip, &arp_entry));
 
     const tcp::TcbId old_listener = tcp::Listen(0, ip_a, 4321, 1);
     assert(old_listener != tcp::kInvalidTcbId);
@@ -342,7 +343,7 @@ int main()
     assert(!InterfaceIsBound(0));
     assert(InterfaceCount() == 0);
     assert(InterfaceIp(0).octets[0] == 0);
-    assert(ArpLookup(0, peer_ip) == nullptr);
+    assert(!ArpLookup(0, peer_ip, &arp_entry));
     assert(!DuetosNetIfaceTx(0, tx_frame, sizeof(tx_frame)));
 
     TxContext rejected_context{};
@@ -375,7 +376,7 @@ int main()
     assert(SocketIsListening(static_cast<u32>(listener_socket)));
 
     assert(NetStackUnbindInterface(binding_a, 0) == NetInterfaceUnbindResult::StaleBinding);
-    assert(ArpLookup(0, peer_ip) == nullptr);
+    assert(!ArpLookup(0, peer_ip, &arp_entry));
     assert(InterfaceCountersRead(0).rx_packets == 0);
     assert(!NetStackTransmit(binding_a, tx_frame, sizeof(tx_frame)));
 
@@ -641,5 +642,104 @@ int main()
     assert(dynamic_config.source == Ipv4ConfigSource::None);
     assert(PackBytes(dynamic_config.address.octets, 4) == 0);
     assert(NetStackUnbindInterface(dynamic_binding, 0) == NetInterfaceUnbindResult::Unbound);
+
+    // TCP SMP hardening regressions:
+    //   1. g_tcb_lock carries its canonical non-zero lockdep class.
+    assert(tcp::internal::g_tcb_lock.class_id == sync::kLockClassNetTcb);
+    assert(sync::kLockClassNetTcb != sync::kLockClassUnclassified);
+    assert(sync::kLockClassNetSocket != sync::kLockClassNetTcb);
+    assert(sync::kLockClassNetTcb != sync::kLockClassNetInterface);
+    assert(sync::kLockClassNetInterface != sync::kLockClassNetArp);
+
+    //   2. ResetTcbStorage resets syn_backlog_count so reused listener slots
+    //      cannot inherit stale half-open counts.
+    {
+        tcp::internal::Tcb recycled{};
+        recycled.syn_backlog_count = 7;
+        tcp::internal::ResetTcbStorage(recycled);
+        assert(recycled.syn_backlog_count == 0);
+    }
+
+    //   3. Concurrent tcp::Connect on an identical explicit 5-tuple plus
+    //      concurrent tcp::Init() / tcp::TimerTick() / tcp::StatsRead():
+    //      exactly one connector wins the 5-tuple and live TCBs survive
+    //      repeat tcp::Init() calls.
+    {
+        const MacAddress smp_mac{{0x02, 0, 0, 0, 0x20, 0x01}};
+        const Ipv4Address smp_ip{{10, 77, 0, 1}};
+        const MacAddress smp_peer_mac{{0x52, 0x54, 0, 0x20, 0x00, 0x02}};
+        const Ipv4Address smp_peer_ip{{10, 77, 0, 2}};
+        TxContext smp_ctx{};
+        NetInterfaceBinding smp_binding = kInvalidNetInterfaceBinding;
+        assert(NetStackBindInterfaceOwned(0, smp_mac, smp_ip, &Tx, &smp_ctx, &smp_binding));
+        ArpInsert(0, smp_peer_ip, smp_peer_mac);
+
+        const tcp::TcbId live_listener = tcp::Listen(0, smp_ip, 5555, 4);
+        assert(live_listener != tcp::kInvalidTcbId);
+
+        constexpr u32 kRounds = 12;
+        constexpr u32 kRacers = 4;
+        std::atomic<bool> stop_bg{false};
+        std::thread bg_timer(
+            [&]
+            {
+                while (!stop_bg.load(std::memory_order_acquire))
+                {
+                    tcp::Init();
+                    tcp::TimerTick();
+                    (void)tcp::StatsRead();
+                }
+            });
+
+        for (u32 round = 0; round < kRounds; ++round)
+        {
+            const u16 shared_local_port = static_cast<u16>(45000u + round);
+            std::atomic<u32> ready{0};
+            std::atomic<bool> go{false};
+            tcp::TcbId winners[kRacers] = {};
+            std::thread racers[kRacers];
+            for (u32 i = 0; i < kRacers; ++i)
+            {
+                racers[i] = std::thread(
+                    [&, i]
+                    {
+                        ready.fetch_add(1, std::memory_order_acq_rel);
+                        while (!go.load(std::memory_order_acquire))
+                        {
+                        }
+                        winners[i] = tcp::Connect(0, smp_peer_ip, 9090, shared_local_port);
+                    });
+            }
+            while (ready.load(std::memory_order_acquire) != kRacers)
+            {
+            }
+            go.store(true, std::memory_order_release);
+            for (u32 i = 0; i < kRacers; ++i)
+                racers[i].join();
+
+            u32 win_count = 0;
+            tcp::TcbId winner = tcp::kInvalidTcbId;
+            for (u32 i = 0; i < kRacers; ++i)
+            {
+                if (winners[i] != tcp::kInvalidTcbId)
+                {
+                    ++win_count;
+                    winner = winners[i];
+                }
+            }
+            assert(win_count == 1);
+            assert(tcp::Alive(winner));
+            assert(tcp::Alive(live_listener));
+            tcp::Abort(winner);
+            tcp::Release(winner);
+        }
+
+        stop_bg.store(true, std::memory_order_release);
+        bg_timer.join();
+        assert(tcp::Alive(live_listener));
+        tcp::Release(live_listener);
+        assert(NetStackUnbindInterface(smp_binding, 0) == NetInterfaceUnbindResult::Unbound);
+    }
+
     return 0;
 }

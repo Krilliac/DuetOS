@@ -17,7 +17,7 @@
  * only marks fully-covered SegmentBufs, so hole edges (and rxmit
  * advancement) always land on rtx_queue segment boundaries.
  *
- * Runs under the same arch::Cli net-stack lock as the sibling TCP
+ * Runs under the same IRQ-save g_tcb_lock as the sibling TCP
  * TUs. Reference: RFC 6675; FreeBSD sys/netinet/tcp_sack.c.
  */
 

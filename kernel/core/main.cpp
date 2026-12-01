@@ -414,6 +414,11 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     duetos::core::BootBringupDevices(CmdlineMatches(cmdline, "netsmoke", "force"));
     SerialWrite("[bringup-tail] devices done\n");
 
+    // Evaluate Pass-D widget + 28-app self-test summary now that both
+    // BootBringupDesktop — widgets + 27 apps — and BootBringupDevices —
+    // ScreenshotSelfTest — have finished, before BootReportEmit.
+    duetos::core::BootEmitPassDSelftestSummary();
+
     // Keyboard reader thread: consumes KeyEvents and writes the
     // printable ones into the framebuffer console. Backspace and
     // Enter get line-editing semantics; modifier-only edges

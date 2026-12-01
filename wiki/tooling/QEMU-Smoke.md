@@ -138,9 +138,11 @@ of grepping a fragile multi-line signature list.
 [boot-report] phase=<name> dur_ms=<n|unknown>     (one per entered phase)
 [boot-report] selftests pass=<n> fail=<n>
 [boot-report] total_ms=<n|unknown>
-[boot-report] result=pass
+[boot-report] result=pass|fail
 [boot-report] end
 ```
+
+`fail` combines initcall-registry failures with `ProbeId::kBootSelftestFail` fires (including any out-of-band void `DUETOS_BOOT_SELFTEST(...)` or Pass-D umbrella failure), and `result=fail` emits whenever `fail > 0`.
 
 `dur` carries one of four shapes:
 
