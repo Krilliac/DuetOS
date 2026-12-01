@@ -238,6 +238,7 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     }
     if (!VirtioQueueSetup(&layout, &g_balloon.deflateq, /*queue_index=*/1, kVirtqDefaultSize))
     {
+        VirtioQueueTeardown(&g_balloon.inflateq);
         KLOG_WARN("drivers/virtio/balloon", "deflateq setup failed");
         return false;
     }
@@ -245,6 +246,8 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     auto pfn_phys_r = mm::AllocateFrame();
     if (!pfn_phys_r)
     {
+        VirtioQueueTeardown(&g_balloon.deflateq);
+        VirtioQueueTeardown(&g_balloon.inflateq);
         KLOG_WARN("drivers/virtio/balloon", "PFN scratch page alloc failed");
         return false;
     }
@@ -278,15 +281,25 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
 
 void VirtioBalloonQuiesce()
 {
-    if (!g_balloon.up)
-        return;
-    g_balloon.up = false;
+    {
+        auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
+        if (!g_balloon.up)
+        {
+            sync::SpinLockRelease(g_balloon.vq_lock, flags);
+            return;
+        }
+        g_balloon.up = false;
+        sync::SpinLockRelease(g_balloon.vq_lock, flags);
+    }
+    // Disable BME and reset device BEFORE clearing the IDT slot or freeing
+    // queue/scratch DMA frames.
+    VirtioPciParkUnclaimed(&g_balloon.layout);
     if (g_balloon.irq_vector != 0)
     {
         duetos::arch::IrqInstall(g_balloon.irq_vector, nullptr);
         g_balloon.irq_vector = 0;
     }
-    VirtioPciParkUnclaimed(&g_balloon.layout);
+    auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
     for (u32 i = 0; i < g_balloon.held_count; ++i)
     {
         if (g_balloon.held_frames[i] != mm::kNullFrame)
@@ -304,6 +317,7 @@ void VirtioBalloonQuiesce()
     }
     g_balloon.layout = {};
     g_balloon.q_done = 0;
+    sync::SpinLockRelease(g_balloon.vq_lock, flags);
 }
 
 } // namespace duetos::drivers::virtio

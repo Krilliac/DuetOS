@@ -308,7 +308,9 @@ bool g_muted = false;
 
 inline duetos::i16 ApplyMasterGain(duetos::i16 sample)
 {
-    return ApplyGainS16(sample, g_master_volume, g_muted);
+    const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    return ApplyGainS16(sample, vol, muted);
 }
 
 } // namespace
@@ -395,30 +397,37 @@ duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples
     auto flags = sync::SpinLockAcquire(g_mixer_lock);
     if (g_cursor_table.buffer_frames == 0)
         CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+    const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
     const duetos::u32 written = CursorTableWritePcm(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt), producer_id,
-                                                    samples, frame_count, lpib, g_master_volume, g_muted);
+                                                    samples, frame_count, lpib, vol, muted);
     sync::SpinLockRelease(g_mixer_lock, flags);
     return written;
 }
 
 void AudioSetMasterVolume(duetos::u8 pct)
 {
-    g_master_volume = (pct > 100u) ? 100u : pct;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::u8 clamped = (pct > 100u) ? 100u : pct;
+    __atomic_store_n(&g_master_volume, clamped, __ATOMIC_RELEASE);
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
 duetos::u8 AudioGetMasterVolume()
 {
-    return g_master_volume;
+    return __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
 }
 
 void AudioSetMuted(bool muted)
 {
-    g_muted = muted;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    __atomic_store_n(&g_muted, muted, __ATOMIC_RELEASE);
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
 bool AudioIsMuted()
 {
-    return g_muted;
+    return __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
 }
 
 namespace

@@ -284,15 +284,22 @@ void VirtioPciParkUnclaimed(VirtioPciLayout* L)
 {
     if (L == nullptr)
         return;
-    if (L->common_cfg != nullptr)
-    {
-        const u8 cur = RdStatus(L);
-        WrStatus(L, static_cast<u8>(cur | kStatusFailed));
-    }
-    // W1C-safe PCI Command write: clear Bus Master Enable without echoing
-    // upper-word Status W1C bits.
+    // W1C-safe PCI Command write FIRST: clear Bus Master Enable without
+    // echoing upper-word Status W1C bits, stopping any further inbound DMA
+    // or MSI-X memory writes before resetting the function or removing an ISR.
     const u16 cmd = static_cast<u16>(pci::PciConfigRead16(L->addr, 0x04) & ~kPciCmdBusMaster);
     pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
+    if (L->common_cfg != nullptr)
+    {
+        WrStatus(L, 0);
+        for (u32 i = 0; i < 10000; ++i)
+        {
+            if (RdStatus(L) == 0)
+                break;
+            asm volatile("pause" ::: "memory");
+        }
+        WrStatus(L, kStatusFailed);
+    }
 }
 
 } // namespace duetos::drivers::virtio

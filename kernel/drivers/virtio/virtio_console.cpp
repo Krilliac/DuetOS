@@ -3,6 +3,7 @@
 
 #include "arch/x86_64/traps.h"
 #include "drivers/input/ps2kbd.h"
+#include "drivers/net/wireless_watch.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -35,6 +36,8 @@ namespace duetos::drivers::virtio
 namespace
 {
 
+namespace driver_lifetime = duetos::drivers::net;
+
 [[maybe_unused]] inline constexpr u64 kConsoleFeatureMultiport = 1ULL << 1;
 
 struct ConsoleState
@@ -49,6 +52,7 @@ struct ConsoleState
     VirtioQueue rxq;
     sync::SpinLock vq_lock;
     duetos::sched::WaitQueue rx_wait;
+    driver_lifetime::DriverWorkerLease rx_worker;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
     mm::PhysAddr rx_buf_phys;
@@ -62,6 +66,7 @@ constinit ConsoleState g_console = {};
 inline constexpr u32 kTxBufLen = 256;
 inline constexpr u32 kRxBufLen = 256;
 inline constexpr u32 kConsoleRxPollTicks = 2;
+inline constexpr u32 kConsoleJoinBudgetTicks = 200;
 
 void DrainTxUsedLocked()
 {
@@ -90,9 +95,12 @@ void VirtioConsoleIrqHandler()
 {
     {
         auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-        ++g_console.irq_notifications;
-        DrainTxUsedLocked();
-        TryPopRxLocked();
+        if (g_console.up)
+        {
+            ++g_console.irq_notifications;
+            DrainTxUsedLocked();
+            TryPopRxLocked();
+        }
         sync::SpinLockRelease(g_console.vq_lock, flags);
     }
     duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
@@ -100,9 +108,13 @@ void VirtioConsoleIrqHandler()
 
 void VirtioConsoleRxEntry(void*)
 {
+    const u64 generation = driver_lifetime::DriverWorkerLeaseActiveGeneration(&g_console.rx_worker);
+    if (generation == 0)
+        return;
     const u32 my_gen = VirtioModuleGeneration();
     u8 prev_byte = 0;
-    while (g_console.up && g_console.rx_up && VirtioModuleGeneration() == my_gen)
+    while (driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) &&
+           VirtioModuleGeneration() == my_gen)
     {
         u32 drained = 0;
         u8 byte = 0;
@@ -126,13 +138,15 @@ void VirtioConsoleRxEntry(void*)
                 duetos::drivers::input::KeyboardInjectEvent(ev);
             }
         }
-        if (!g_console.up || !g_console.rx_up || VirtioModuleGeneration() != my_gen)
+        if (!driver_lifetime::DriverWorkerLeaseShouldRun(&g_console.rx_worker, generation) ||
+            VirtioModuleGeneration() != my_gen)
             break;
         if (g_console.irq_vector != 0)
             (void)duetos::sched::WaitQueueBlockTimeout(&g_console.rx_wait, kConsoleRxPollTicks);
         else
             duetos::sched::SchedSleepTicks(kConsoleRxPollTicks);
     }
+    (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&g_console.rx_worker, generation);
 }
 
 } // namespace
@@ -177,6 +191,7 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
         }
         else
         {
+            VirtioQueueTeardown(&g_console.rxq);
             KLOG_WARN("drivers/virtio/console", "rx buffer alloc failed (TX-only)");
         }
     }
@@ -188,6 +203,15 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
     auto phys_r = mm::AllocateFrame();
     if (!phys_r)
     {
+        if (g_console.rx_buf_phys != mm::kNullFrame)
+        {
+            mm::FreeFrame(g_console.rx_buf_phys);
+            g_console.rx_buf_phys = mm::kNullFrame;
+            g_console.rx_buf_virt = nullptr;
+        }
+        g_console.rx_up = false;
+        VirtioQueueTeardown(&g_console.rxq);
+        VirtioQueueTeardown(&g_console.txq);
         KLOG_WARN("drivers/virtio/console", "tx buffer alloc failed");
         return false;
     }
@@ -224,7 +248,19 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
 
     g_console.up = true;
     if (g_console.rx_up)
-        duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx");
+    {
+        const u64 rx_gen = driver_lifetime::DriverWorkerLeasePrepare(&g_console.rx_worker);
+        if (rx_gen == 0 || duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx") == nullptr)
+        {
+            if (rx_gen != 0)
+            {
+                (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&g_console.rx_worker, rx_gen);
+                (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&g_console.rx_worker, rx_gen);
+                (void)driver_lifetime::DriverWorkerLeaseRelease(&g_console.rx_worker, rx_gen);
+            }
+            KLOG_WARN("drivers/virtio/console", "RX worker spawn failed (TX-only)");
+        }
+    }
     KLOG_INFO_V("drivers/virtio/console", "attached (port 0)", static_cast<u64>(layout.num_queues));
     static const char kHello[] = "[duetos] virtio-console online\n";
     VirtioConsoleWrite(kHello, sizeof(kHello) - 1);
@@ -233,17 +269,49 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
 
 void VirtioConsoleQuiesce()
 {
-    if (!g_console.up)
-        return;
-    g_console.up = false;
-    g_console.rx_up = false;
-    duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+    {
+        auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+        if (!g_console.up)
+        {
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+            return;
+        }
+        g_console.up = false;
+        g_console.rx_up = false;
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+    }
+
+    const u64 rx_gen = driver_lifetime::DriverWorkerLeaseActiveGeneration(&g_console.rx_worker);
+    if (rx_gen != 0)
+    {
+        (void)driver_lifetime::DriverWorkerLeaseRequestRetire(&g_console.rx_worker, rx_gen);
+        duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+        for (u32 waited = 0; waited < kConsoleJoinBudgetTicks; ++waited)
+        {
+            if (driver_lifetime::DriverWorkerLeaseIsAcknowledged(&g_console.rx_worker, rx_gen))
+                break;
+            duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+            duetos::sched::SchedSleepTicks(1);
+        }
+    }
+
+    // Stop hardware (clear BME + reset device) BEFORE removing the IDT
+    // handler or freeing virtqueue / scratch pages.
+    VirtioPciParkUnclaimed(&g_console.layout);
     if (g_console.irq_vector != 0)
     {
         duetos::arch::IrqInstall(g_console.irq_vector, nullptr);
         g_console.irq_vector = 0;
     }
-    VirtioPciParkUnclaimed(&g_console.layout);
+
+    const bool worker_joined = (rx_gen == 0) || driver_lifetime::DriverWorkerLeaseRelease(&g_console.rx_worker, rx_gen);
+    if (!worker_joined)
+    {
+        KLOG_ERROR("drivers/virtio/console", "RX worker join timed out; DMA retained");
+        return;
+    }
+
+    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
     VirtioQueueTeardown(&g_console.txq);
     VirtioQueueTeardown(&g_console.rxq);
     if (g_console.tx_buf_phys != mm::kNullFrame)
@@ -262,6 +330,7 @@ void VirtioConsoleQuiesce()
     g_console.rx_avail = 0;
     g_console.tx_done = 0;
     g_console.layout = {};
+    sync::SpinLockRelease(g_console.vq_lock, flags);
 }
 
 bool VirtioConsoleWrite(const char* buf, u32 len)
@@ -273,6 +342,11 @@ bool VirtioConsoleWrite(const char* buf, u32 len)
 
     {
         auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+        if (!g_console.up || !g_console.txq.up || g_console.tx_buf_virt == nullptr)
+        {
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+            return false;
+        }
         DrainTxUsedLocked();
         __atomic_store_n(&g_console.tx_done, 0u, __ATOMIC_RELEASE);
 
@@ -295,6 +369,11 @@ bool VirtioConsoleWrite(const char* buf, u32 len)
             return true;
         {
             auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+            if (!g_console.up || !g_console.txq.up)
+            {
+                sync::SpinLockRelease(g_console.vq_lock, flags);
+                return false;
+            }
             DrainTxUsedLocked();
             sync::SpinLockRelease(g_console.vq_lock, flags);
         }
@@ -311,6 +390,11 @@ bool VirtioConsolePollByte(u8* out)
     if (!g_console.up || !g_console.rx_up || out == nullptr)
         return false;
     auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+    if (!g_console.up || !g_console.rx_up || !g_console.rxq.up || g_console.rx_buf_virt == nullptr)
+    {
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+        return false;
+    }
     TryPopRxLocked();
     if (g_console.rx_consumed >= g_console.rx_avail)
     {

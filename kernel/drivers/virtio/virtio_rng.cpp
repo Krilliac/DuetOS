@@ -152,19 +152,30 @@ bool VirtioRngProbe(const VirtioPciLayout& L)
 
 void VirtioRngQuiesce()
 {
-    if (!g_rng.q.up)
-        return;
+    {
+        auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
+        if (!g_rng.q.up)
+        {
+            sync::SpinLockRelease(g_rng.vq_lock, flags);
+            return;
+        }
+        sync::SpinLockRelease(g_rng.vq_lock, flags);
+    }
+    // Disable BME and reset device BEFORE uninstalling the IDT handler or
+    // releasing virtqueue ring pages.
+    VirtioPciParkUnclaimed(&g_rng.layout);
     if (g_rng.irq_vector != 0)
     {
         duetos::arch::IrqInstall(g_rng.irq_vector, nullptr);
         g_rng.irq_vector = 0;
     }
-    VirtioPciParkUnclaimed(&g_rng.layout);
+    auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
     VirtioQueueTeardown(&g_rng.q);
     g_rng.layout = {};
     g_rng.req_done = 0;
     g_rng.completed_len = 0;
     g_rng.entropy_pulled = false;
+    sync::SpinLockRelease(g_rng.vq_lock, flags);
 }
 
 } // namespace duetos::drivers::virtio

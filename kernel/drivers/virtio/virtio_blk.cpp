@@ -436,9 +436,8 @@ i32 VirtioBlkSubmitAndWait(DeviceState* dev, const BlkSubmit& sub)
         else
             KLOG_WARN_2V("drivers/virtio/blk", "request completed non-OK", "status", static_cast<u64>(st), "type",
                          static_cast<u64>(sub.hdr_type));
-        if (!poll_mode && !dev->irq_path_logged)
+        if (!poll_mode && !__atomic_exchange_n(&dev->irq_path_logged, true, __ATOMIC_ACQ_REL))
         {
-            dev->irq_path_logged = true;
             KLOG_INFO_V("drivers/virtio/blk", "irq-completion path active; vector", static_cast<u64>(dev->irq_vector));
         }
     }
