@@ -708,17 +708,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   `StorageError` ereport. Predicate self-tests (`[ahci/nvme-selftest] PASS
   (surprise-removal predicate)`) run unconditionally. Full rationale:
   [`security/Hardware-Safety` → Runtime hardware faults](../security/Hardware-Safety.md#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime).
-- **Residual:** (1) **Re-attach** — bringing a re-plugged drive back
-  online (re-enumerate, COMRESET / NVMe CC.EN reset, re-IDENTIFY,
-  re-register with the block layer) is unimplemented; a latched-offline
-  device stays offline until reboot. (2) **Block-layer unregister** — a
-  vanished device's `BlockDeviceRegister` handle leaks (no
-  `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
+- **Residual:** (1) **Re-attach** — bringing a re-plugged drive or USB/NIC
+  device back online (re-enumerate, COMRESET / NVMe CC.EN reset,
+  re-IDENTIFY, re-register with the block/USB/net layer) is unimplemented;
+  a latched-offline device stays offline until reboot. (2) **Block-layer
+  unregister** — a vanished device's `BlockDeviceRegister` handle leaks
+  (no `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
   **PCIe hot-plug IRQ** (Downstream Port Containment / PME) would replace
-  the once-per-beat poll, same way the VT-d fault MSI replaces
-  `VtdFaultPoll`. (4) **xHCI/USB + NIC** surprise-removal detection is not
-  yet wired — the same all-ones sentinel pattern applies and is the
-  natural next slice.
+  the periodic poll, same way the VT-d fault MSI replaces
+  `VtdFaultPoll`. (xHCI/USB + wired NIC `e1000`/`pcnet`/`rtl8125`
+  surprise-removal detection and 1 Hz `XhciHealthPoll`/`NetHealthPoll`
+  landed with `[xhci-selftest]` / `[net-selftest]` and
+  `tests/host/test_surprise_removal.cpp`.)
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -1738,10 +1739,13 @@ done, it is merely written.
     - **`XInputGetKeystroke`** needs a `VK_PAD_*` keystroke queue,
       and `XInputEnable`'s "mute while unfocused" latch is not
       tracked at all.
-    - **DirectInput8 proper.** Joystick/gamepad enumeration and
-      force-feedback effects in `dinput8.dll` are still STUBs;
-      the slot table they would enumerate now exists, so this is
-      wiring rather than new driver work.
+    - **DirectInput8 force-feedback effects.** Joystick/gamepad
+      enumeration, capabilities, polling, `DIPROP_RANGE`, and
+      `GetDeviceState` in `dinput8.dll` are now wired to
+      `SYS_GAMEPAD_STATE` (230) (covered by
+      `tests/host/test_dinput8_gamepad.cpp`); only force-feedback
+      effects remain `// GAP:` until an HID interrupt-OUT writer
+      exists.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1751,13 +1755,10 @@ done, it is merely written.
     waking-vector handshake, generic `\_Sx` sleep-package decode, and
     the per-driver Suspend/Resume + veto contract in
     `kernel/power/suspend.{h,cpp}`. A full cycle is proven under QEMU +
-    SeaBIOS by `tools/test/s3-cycle-smoke.sh`. What remains:
-    - `ResumePlatform` re-MAPS MMIO as well as re-programming the
-      controllers (LapicInit / IoApicInit / HpetInit each call
-      `mm::MapMmio` again). The arena is a bump allocator with no free,
-      so every cycle leaks arena and strands cached pointers to the old
-      VA; an `s3test=1` boot faults later in the VirtIO probe. Fix by
-      splitting a re-program-only entry point out of each Init.
+    SeaBIOS by `tools/test/s3-cycle-smoke.sh`, and `ResumePlatform`
+    re-programs LAPIC / IOAPIC / HPET via `LapicResume` / `IoApicResume` /
+    `HpetResume` without re-calling `mm::MapMmio` (pinned by
+    `tests/host/test_s3_resume_mmio.cpp`). What remains:
     - NVMe / AHCI / e1000 register `PowerSuspendVeto` at attach, so a
       machine that probed them declines S3. Each needs a quiesce +
       controller re-init pair to become a participant.

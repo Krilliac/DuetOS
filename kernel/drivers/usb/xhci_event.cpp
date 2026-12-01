@@ -81,13 +81,19 @@ bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* t
 
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)
 {
+    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr)
+        return false;
     for (u64 i = 0; i < iters; ++i)
     {
         const Trb& e = rt.evt_ring[rt.evt_idx];
         const bool valid = (e.control & 1u) == (rt.evt_cycle & 1u);
         if (!valid)
         {
+            if (XhciCheckControllerGone(rt, "wait-event"))
+                return false;
+#if !defined(DUETOS_HOST_TEST)
             asm volatile("pause" : : : "memory");
+#endif
             continue;
         }
         const u32 type = (e.control >> 10) & 0x3F;

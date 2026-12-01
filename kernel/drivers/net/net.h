@@ -48,6 +48,22 @@ inline constexpr u8 kPciSubclassOther = 0x80;
 
 inline constexpr u64 kMaxNics = 4;
 
+/// PCIe all-ones MMIO decode sentinel returned when a NIC's BAR decode
+/// disappears (hot-unplug / fatal PCIe link drop).
+inline constexpr u32 kNicMmioGone = 0xFFFFFFFFu;
+
+/// True when an e1000 STATUS register read returned the all-ones gone sentinel.
+constexpr bool E1000StatusGone(u32 status)
+{
+    return status == kNicMmioGone;
+}
+
+/// True when an e1000 STATUS register read shows a valid controller with link up.
+constexpr bool E1000StatusLinkUp(u32 status)
+{
+    return status != kNicMmioGone && (status & (1u << 1)) != 0;
+}
+
 struct NicInfo
 {
     enum class WirelessFwState : u8
@@ -142,6 +158,18 @@ WirelessStatus WirelessStatusRead();
 
 // Vendor candidate classifiers. A returned tag is inventory metadata, not
 // proof that a concrete driver is online or that MMIO is safe.
+
+/// Periodic health poll called from the 1 Hz ticker/heartbeat path to detect
+/// idle surprise-removed wired NICs and track link-state transitions.
+void NetHealthPoll();
+
+/// Boot self-test for wired NIC surprise-removal predicates (runs unconditionally).
+void NetSurpriseRemovalSelfTest();
+
+/// Registry helpers used by concrete NIC backends when surprise-removal or
+/// link transitions are observed at runtime.
+void NetRegistryMarkOffline(u32 iface_index);
+void NetRegistrySetLinkState(u32 iface_index, bool link_up);
 
 const char* IntelNicTag(u16 device_id);
 const char* RealtekNicTag(u16 device_id);

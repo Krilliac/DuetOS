@@ -103,6 +103,7 @@ tree already follows the contract everywhere except one latent gap
 | **GPU / display / NIC / audio** | Volatile-only | No clock/voltage/fan/VBIOS/EEPROM/MAC/TX-power writes; modeset uses readback-verify; HDA gain hardcoded mid-range |
 | **IOMMU** | **VT-d enforcing by default** (landed 2026-06-06) | `DUETOS_IOMMU_ENABLE` defaults ON; VT-d programs a full identity map (IOVA==phys) + GCMD.TE when a DMAR is present, confining device DMA. No-ops cleanly without a DMAR; `iommu=off` cmdline escape hatch. AMD-Vi + fault-IRQ still residual |
 | **Storage surprise-removal** | **Fail-fast detect (landed 2026-06-06)** | A SATA/NVMe device unplugged at runtime is detected (all-ones MMIO decode / SATA-link DET loss / NVMe CFS) and latched offline so I/O fails fast instead of hanging the full per-command timeout. See [Runtime hardware faults](#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime) below |
+| **xHCI / wired NIC surprise-removal** | **Fail-fast detect** | An xHCI controller/USB device (`USBSTS` all-ones / `HSE` / `HCE` / `PORTSC.CCS==0`) or wired NIC (`e1000` / `pcnet` / `rtl8125` all-ones BAR/I/O decode) unplugged at runtime latches offline and fails fast; `XhciHealthPoll` / `NetHealthPoll` sweep idle devices at 1 Hz |
 
 ## Pre-landing preconditions — bind these BEFORE the owning driver lands
 
@@ -205,9 +206,12 @@ established (the drive was unplugged but the HBA stayed put). NVMe adds
    with any concurrent MCA/driver events.
 4. **Sweep idle devices from the heartbeat.** `AhciHealthPoll` /
    `NvmeHealthPoll` run each `kheartbeat` beat (next to `VtdFaultPoll`),
-   reading one cheap status register per online device. This catches a
-   drive yanked *while idle* — no I/O in flight to trip the per-command
-   path — within one beat. Silent when every device is healthy.
+   reading one cheap status register per online device. `XhciHealthPoll`
+   and `NetHealthPoll` (`E1000HealthPoll`, `PcnetHealthPoll`,
+   `Rtl8125HealthPoll`) run from the 1 Hz `UiTickerTask` in
+   `kernel/core/boot_tasks.cpp` to catch idle xHCI controllers,
+   unplugged USB devices, and vanished wired NICs. Silent when every
+   device is healthy.
 
 **Why fail-fast, not auto-recover.** Bringing a *re-plugged* drive back
 online (re-enumeration, COMRESET, re-IDENTIFY, re-register) is a separate,
@@ -248,11 +252,15 @@ after a hardware slice lands (or on a cadence):
 - **Runtime-fault anchors.** The storage surprise-removal predicates run
   unconditionally in `AhciSelfTest` / `NvmeSelfTest` (no device required)
   and emit `[ahci-selftest] PASS (surprise-removal predicate)` /
-  `[nvme-selftest] PASS (...)`; a clean boot also emits **no**
-  `storage.device_gone` probe fire and no `port/controller vanished` WARN.
+  `[nvme-selftest] PASS (...)`; `XhciSurpriseRemovalSelfTest` and
+  `NetSurpriseRemovalSelfTest` emit `[xhci-selftest] PASS (surprise-removal predicate)`
+  and `[net-selftest] PASS (surprise-removal predicate)`; a clean boot also
+  emits **no** `storage.device_gone` / `drivers.probe_fail` surprise-removal
+  fire and no `port/controller vanished` WARN. Hosted coverage lives in
+  `tests/host/test_surprise_removal.cpp`.
   Grep the gone-detection surface with:
   ```
-  git grep -nE '0xFFFFFFFFu?|kMmioGone|Vanished|MarkGone|CstsGone|HealthPoll'
+  git grep -nE '0xFFFFFFFFu?|kMmioGone|kXhciMmioGone|kNicMmioGone|Vanished|MarkGone|CstsGone|StatusGone|HealthPoll'
   ```
 
 ## Sources

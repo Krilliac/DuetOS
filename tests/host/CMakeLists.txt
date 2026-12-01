@@ -1134,3 +1134,31 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# S3 ResumePlatform MMIO non-reallocation contract: compiles the real
+# LAPIC / IOAPIC / HPET / suspend TUs against a MapMmio call-counter shim
+# and proves repeated S3 resume cycles allocate zero MMIO arena pages.
+add_host_test(s3_resume_mmio)
+target_compile_definitions(test_s3_resume_mmio PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_s3_resume_mmio
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/lapic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/ioapic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/arch/x86_64/hpet.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+)
+
+# xHCI + wired NIC surprise-removal predicates and fail-fast offline latch.
+add_host_test(surprise_removal)
+target_compile_definitions(test_surprise_removal PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_surprise_removal
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+)
+
+# DirectInput8 gamepad enumeration, capabilities, and DIJOYSTATE/2 ABI mapping.
+add_host_test(dinput8_gamepad)
