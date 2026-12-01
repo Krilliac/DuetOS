@@ -344,8 +344,9 @@ void AltTabHudRedraw()
     if (aurora_glass)
     {
         const u8 bg_alpha = (theme.glass_alpha > 218u) ? theme.glass_alpha : u8{218u};
-        FramebufferBlendRoundRect(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, radius,
-                                  (static_cast<u32>(bg_alpha) << 24) | (panel_bg & 0x00FFFFFFu));
+        const u32 glass_argb = (static_cast<u32>(bg_alpha) << 24) | (panel_bg & 0x00FFFFFFu);
+        FramebufferApplyBackdropBlur(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, 5u, 2u, glass_argb,
+                                     radius);
         FramebufferDrawRoundRect(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, radius, panel_border);
         if (layout.panel_w > 2u * radius && theme.sheen_alpha > 0)
         {

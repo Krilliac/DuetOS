@@ -42,6 +42,7 @@
 #include "drivers/input/ps2mouse.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
+#include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/calendar.h"
@@ -56,6 +57,7 @@
 #include "drivers/video/magnifier.h"
 #include "drivers/video/menu.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
@@ -258,15 +260,49 @@ namespace
 {
 
 // Tooltip hover state. `g_tooltip_widget` is the index of the
-// widget currently under the cursor (or kWidgetInvalid). The
-// timer arms when the cursor settles on a widget; if it stays
-// for kTooltipArmTicks (~1s @ 100Hz), the next compose paints
-// the widget's label in a small panel near the cursor.
+// widget currently under the cursor (or kWidgetInvalid). When no
+// widget matches, `TaskbarHoverTooltipText` can arm a bounded
+// taskbar tooltip in `g_tooltip_text`. The timer arms when the
+// cursor settles on a target; if it stays for kTooltipArmTicks
+// (~1s @ 100Hz), the next compose paints the label in a small
+// panel near the cursor.
+constexpr u32 kTooltipTextCap = 96;
 constinit u32 g_tooltip_widget = kWidgetInvalid;
+constinit bool g_tooltip_is_taskbar = false;
+constinit char g_tooltip_text[kTooltipTextCap] = {};
 constinit u64 g_tooltip_arm_tick = 0;
 constinit u32 g_tooltip_cursor_x = 0;
 constinit u32 g_tooltip_cursor_y = 0;
 constexpr u64 kTooltipArmTicks = 100; // ~1 second at 100Hz
+
+bool TooltipTextsEqual(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return a == b;
+    for (u32 i = 0; i < kTooltipTextCap; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+        if (a[i] == '\0')
+            return true;
+    }
+    return true;
+}
+
+void CopyTooltipText(char* dst, u32 cap, const char* src)
+{
+    if (dst == nullptr || cap == 0)
+        return;
+    if (src == nullptr)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    u32 i = 0;
+    for (; i + 1 < cap && src[i] != '\0'; ++i)
+        dst[i] = src[i];
+    dst[i] = '\0';
+}
 
 u32 FindWidgetAt(u32 cx, u32 cy)
 {
@@ -319,7 +355,10 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
         // Compaction invalidates every cached widget index, even when the
         // hovered widget itself survived and merely shifted left.
         g_tooltip_widget = kWidgetInvalid;
-        g_tooltip_arm_tick = 0;
+        if (!g_tooltip_is_taskbar)
+        {
+            g_tooltip_arm_tick = 0;
+        }
     }
     return removed;
 }
@@ -328,37 +367,76 @@ u32 PurgeWidgetsForOwner(WindowHandle owner)
 
 void WidgetTooltipTrack(u32 cx, u32 cy, u64 now_tick)
 {
-    const u32 hit = FindWidgetAt(cx, cy);
-    if (hit != g_tooltip_widget)
+    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
     {
-        g_tooltip_widget = hit;
+        g_tooltip_widget = kWidgetInvalid;
+        g_tooltip_is_taskbar = false;
+        g_tooltip_text[0] = '\0';
         g_tooltip_arm_tick = now_tick;
         g_tooltip_cursor_x = cx;
         g_tooltip_cursor_y = cy;
         return;
     }
-    // Same widget — refresh cursor position so the tooltip
-    // anchors near where the user actually paused, not where
-    // they first crossed the widget edge.
+    const u32 hit = FindWidgetAt(cx, cy);
+    if (hit != kWidgetInvalid)
+    {
+        if (g_tooltip_is_taskbar || hit != g_tooltip_widget)
+        {
+            g_tooltip_is_taskbar = false;
+            g_tooltip_text[0] = '\0';
+            g_tooltip_widget = hit;
+            g_tooltip_arm_tick = now_tick;
+        }
+        g_tooltip_cursor_x = cx;
+        g_tooltip_cursor_y = cy;
+        return;
+    }
+    const char* tb_tip = TaskbarHoverTooltipText(cx, cy);
+    if (tb_tip != nullptr && tb_tip[0] != '\0')
+    {
+        if (!g_tooltip_is_taskbar || !TooltipTextsEqual(g_tooltip_text, tb_tip))
+        {
+            CopyTooltipText(g_tooltip_text, sizeof(g_tooltip_text), tb_tip);
+            g_tooltip_is_taskbar = true;
+            g_tooltip_widget = kWidgetInvalid;
+            g_tooltip_arm_tick = now_tick;
+        }
+        g_tooltip_cursor_x = cx;
+        g_tooltip_cursor_y = cy;
+        return;
+    }
+    g_tooltip_widget = kWidgetInvalid;
+    g_tooltip_is_taskbar = false;
+    g_tooltip_text[0] = '\0';
+    g_tooltip_arm_tick = now_tick;
     g_tooltip_cursor_x = cx;
     g_tooltip_cursor_y = cy;
 }
 
 void WidgetTooltipRender()
 {
-    if (g_tooltip_widget == kWidgetInvalid || g_tooltip_widget >= g_widget_count)
+    if (MenuIsOpen() || QuickLauncherIsOpen() || AltTabHudIsOpen())
         return;
-    const ButtonWidget& b = g_widgets[g_tooltip_widget];
-    if (b.label == nullptr)
+    const char* label = nullptr;
+    if (g_tooltip_is_taskbar)
+    {
+        if (g_tooltip_text[0] != '\0')
+            label = g_tooltip_text;
+    }
+    else if (g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count)
+    {
+        label = g_widgets[g_tooltip_widget].label;
+    }
+    if (label == nullptr || label[0] == '\0')
         return;
-    // Hover-time check: only render if the widget has been
+    // Hover-time check: only render if the target has been
     // hovered for ≥ kTooltipArmTicks. The mouse loop tracks
     // this; we read TimerTicks here to compare so a paused
     // ticker doesn't trip a tooltip.
     const u64 now = duetos::arch::TimerTicks();
-    if (now - g_tooltip_arm_tick < kTooltipArmTicks)
+    if (now < g_tooltip_arm_tick || now - g_tooltip_arm_tick < kTooltipArmTicks)
         return;
-    const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, b.label);
+    const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label);
     if (lw == 0)
         return;
     const u32 pad = 4;
@@ -366,14 +444,15 @@ void WidgetTooltipRender()
     const u32 panel_w = lw + 2 * pad;
     const u32 panel_h = lh + 2 * pad;
     // Anchor below the cursor by 16 px so the panel doesn't
-    // sit under the pointer sprite. Clamp to the framebuffer.
+    // sit under the pointer sprite; flip above the cursor when
+    // near the bottom edge (e.g. hovering the bottom taskbar).
     const auto fb = FramebufferGet();
     u32 px = g_tooltip_cursor_x + 12;
     u32 py = g_tooltip_cursor_y + 16;
     if (px + panel_w > fb.width)
         px = (fb.width > panel_w) ? fb.width - panel_w : 0;
     if (py + panel_h > fb.height)
-        py = (fb.height > panel_h) ? fb.height - panel_h : 0;
+        py = (g_tooltip_cursor_y > panel_h + 10) ? (g_tooltip_cursor_y - panel_h - 10) : 0;
     const Theme& theme = ThemeCurrent();
     if (theme.aurora_wallpaper && ThemeTactilityEffective())
     {
@@ -385,7 +464,7 @@ void WidgetTooltipRender()
         RenderSoftShadow(static_cast<i32>(px), static_cast<i32>(py), panel_w, panel_h, 10U, 120U, 0x000000U);
         FramebufferApplyBackdropBlur(px, py, panel_w, panel_h, 4U, 2U, tip_tint, kTipRadius);
         FramebufferDrawRoundRect(px, py, panel_w, panel_h, kTipRadius, tip_border);
-        ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, b.label, tip_fg, tip_tint & 0x00FFFFFFU);
+        ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, label, tip_fg, tip_tint & 0x00FFFFFFU);
         return;
     }
     constexpr u32 kTipBg = 0x00FFFFD0; // pale-yellow (Win9x convention)
@@ -393,7 +472,7 @@ void WidgetTooltipRender()
     constexpr u32 kTipBorder = 0x00606078;
     FramebufferFillRect(px, py, panel_w, panel_h, kTipBg);
     FramebufferDrawRect(px, py, panel_w, panel_h, kTipBorder, 1);
-    ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, b.label, kTipFg, kTipBg);
+    ChromeTextDraw(ChromeTextRole::Caption, px + pad, py + pad, label, kTipFg, kTipBg);
 }
 
 namespace

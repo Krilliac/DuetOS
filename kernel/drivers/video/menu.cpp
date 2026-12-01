@@ -4,6 +4,7 @@
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 
@@ -289,6 +290,7 @@ void MenuRedraw()
     if (g_panel_depth == 0)
     {
         AltTabHudRedraw();
+        QuickLauncherRender();
         return;
     }
 
@@ -388,6 +390,7 @@ void MenuRedraw()
         }
     }
     AltTabHudRedraw();
+    QuickLauncherRender();
 }
 
 u32 MenuItemAt(u32 x, u32 y)

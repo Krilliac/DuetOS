@@ -51,6 +51,7 @@
 #include "drivers/video/modal_input.h"
 #include "drivers/video/netpanel.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/quick_launcher.h"
 #include "drivers/video/scrollbar.h"
 #include "drivers/video/start_menu_apps.h"
 #include "drivers/video/svg.h"
@@ -237,6 +238,10 @@ void OpenAltTabHudFromKbd(bool reverse)
     duetos::u32 snap_count = 0;
 
     CompositorLock();
+    if (QuickLauncherIsOpen())
+    {
+        QuickLauncherClose();
+    }
     if (MenuIsOpen())
     {
         if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
@@ -439,6 +444,276 @@ void DispatchBootMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 win
         {
             AltTabHudMarkMinimized(WindowPublicHandle(rw), false);
         }
+    }
+}
+
+// Close competing desktop overlays before opening QuickLauncher.
+// Caller MUST hold CompositorLock().
+void CloseOverlaysForQuickLauncher()
+{
+    using namespace duetos::drivers::video;
+    if (MenuIsOpen())
+    {
+        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+        {
+            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+        }
+        MenuClose();
+    }
+    if (AltTabHudIsOpen())
+    {
+        AltTabHudClose();
+    }
+    if (CalendarIsOpen())
+    {
+        CalendarClose();
+    }
+    if (NetPanelCurrentMode() != NetPanelMode::Closed)
+    {
+        NetPanelClose();
+    }
+    if (VolumeFlyoutIsOpen())
+    {
+        VolumeFlyoutClose();
+    }
+    if (TrayFlyoutIsOpen())
+    {
+        TrayFlyoutClose();
+    }
+}
+
+// Execute a pending action activated from the Quick-Search overlay.
+// Caller MUST NOT hold CompositorLock() — actions like LockScreen
+// perform FAT32 session saves outside the compositor lock.
+void ExecuteQuickLaunchAction(const duetos::drivers::video::QuickLaunchAction& act)
+{
+    using namespace duetos::drivers::video;
+    using duetos::arch::SerialWrite;
+    if (!act.IsValid())
+    {
+        return;
+    }
+
+    auto compose_desktop_locked = []()
+    {
+        if (GetDisplayMode() == DisplayMode::Tty)
+        {
+            DesktopCompose(0x00000000u, nullptr);
+        }
+        else
+        {
+            CursorHide();
+            DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+            CursorShow();
+        }
+    };
+
+    switch (act.cmd)
+    {
+    case QuickLaunchCommand::OpenRoleApp:
+    {
+        const duetos::u32 action_id = (act.menu_action_id != 0u) ? act.menu_action_id : (100u + act.target);
+        CompositorLock();
+        DispatchBootMenuAction(action_id, 0u, 0u);
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch app\n");
+        break;
+    }
+    case QuickLaunchCommand::OpenSettingsPanel:
+    {
+        CompositorLock();
+        if (act.target < static_cast<duetos::u32>(duetos::apps::settings::Panel::kCount))
+        {
+            duetos::apps::settings::SettingsSetActivePanel(static_cast<duetos::apps::settings::Panel>(act.target));
+        }
+        DispatchBootMenuAction(100u + static_cast<duetos::u32>(ThemeRole::Settings), 0u, 0u);
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch settings panel\n");
+        break;
+    }
+    case QuickLaunchCommand::DispatchMenuActionId:
+    {
+        const duetos::u32 action_id = (act.menu_action_id != 0u) ? act.menu_action_id : act.target;
+        if (action_id != 0u)
+        {
+            CompositorLock();
+            DispatchBootMenuAction(action_id, 0u, 0u);
+            compose_desktop_locked();
+            CompositorUnlock();
+            SerialWrite("[ui] quick-launch menu action\n");
+        }
+        break;
+    }
+    case QuickLaunchCommand::FocusWindow:
+    {
+        CompositorLock();
+        const WindowHandle h = WindowResolvePublicHandle(act.target);
+        if (h != kWindowInvalid && WindowIsAlive(h))
+        {
+            if (!WindowIsVisible(h))
+            {
+                WindowSetVisible(h, true);
+            }
+            WindowRaise(h);
+            AltTabHudMarkMinimized(act.target, false);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch focus window\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleMagnifier:
+    {
+        CompositorLock();
+        const bool on = MagnifierToggle();
+        NotifyShow(on ? "magnifier on" : "magnifier off");
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite(on ? "[ui] quick-launch magnifier on\n" : "[ui] quick-launch magnifier off\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleVolumeFlyout:
+    {
+        CompositorLock();
+        if (VolumeFlyoutIsOpen())
+        {
+            VolumeFlyoutClose();
+        }
+        else
+        {
+            duetos::u32 vx = 0, vy = 0, vw = 0, vh = 0;
+            TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
+            const duetos::u32 fw = VolumeFlyoutWidth();
+            const duetos::u32 fh = VolumeFlyoutHeight();
+            const duetos::u32 ax = (vx + vw > fw) ? (vx + vw - fw) : 0u;
+            const duetos::u32 ay = (vy > fh) ? (vy - fh) : 0u;
+            VolumeFlyoutOpen(ax, ay);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch volume flyout\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleNetPanel:
+    {
+        CompositorLock();
+        if (NetPanelCurrentMode() == NetPanelMode::Full)
+        {
+            NetPanelClose();
+        }
+        else
+        {
+            duetos::u32 nx = 0, ny = 0, nw = 0, nh = 0;
+            TaskbarNetCellBounds(&nx, &ny, &nw, &nh);
+            constexpr duetos::u32 kFullW = 320u;
+            NetPanelOpen(0u, 0u, NetPanelMode::Full);
+            const duetos::u32 fh = NetPanelHeight();
+            const duetos::u32 ax = (nx + nw > kFullW) ? (nx + nw - kFullW) : 0u;
+            const duetos::u32 ay = (ny > fh) ? (ny - fh) : 0u;
+            NetPanelOpen(ax, ay, NetPanelMode::Full);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch net panel\n");
+        break;
+    }
+    case QuickLaunchCommand::ToggleCalendarPopup:
+    {
+        CompositorLock();
+        if (CalendarIsOpen())
+        {
+            CalendarClose();
+        }
+        else
+        {
+            duetos::u32 kx = 0, ky = 0, kw = 0, kh = 0;
+            TaskbarClockBounds(&kx, &ky, &kw, &kh);
+            const duetos::u32 ph = CalendarPanelHeight();
+            const duetos::u32 pw = CalendarPanelWidth();
+            const duetos::u32 ax = (kx + kw > pw) ? (kx + kw - pw) : 0u;
+            const duetos::u32 ay = (ky > ph) ? (ky - ph) : 0u;
+            CalendarOpen(ax, ay);
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch calendar popup\n");
+        break;
+    }
+    case QuickLaunchCommand::ThemeAuroraDark:
+    case QuickLaunchCommand::ThemeAuroraLight:
+    case QuickLaunchCommand::ThemeClassic:
+    {
+        const ThemeId tid =
+            (act.cmd == QuickLaunchCommand::ThemeAuroraDark)
+                ? ThemeId::Duet
+                : ((act.cmd == QuickLaunchCommand::ThemeAuroraLight) ? ThemeId::DuetLight : ThemeId::Classic);
+        CompositorLock();
+        ThemeSet(tid);
+        ThemeApplyToAll();
+        NotifyShow(ThemeIdName(ThemeCurrentId()));
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch theme -> ");
+        SerialWrite(ThemeIdName(ThemeCurrentId()));
+        SerialWrite("\n");
+        break;
+    }
+    case QuickLaunchCommand::ShowDesktop:
+    {
+        CompositorLock();
+        const bool now_active = WindowShowDesktopToggle();
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite(now_active ? "[ui] quick-launch show-desktop ON\n" : "[ui] quick-launch show-desktop OFF\n");
+        break;
+    }
+    case QuickLaunchCommand::Screenshot:
+    {
+        CompositorLock();
+        compose_desktop_locked();
+        const bool ok = duetos::apps::screenshot::ScreenshotCapture();
+        CompositorUnlock();
+        NotifyShowKind(ok ? "screenshot saved" : "screenshot failed", ok ? NotifyKind::Success : NotifyKind::Error);
+        SerialWrite(ok ? "[ui] quick-launch screenshot saved\n" : "[ui] quick-launch screenshot FAILED\n");
+        break;
+    }
+    case QuickLaunchCommand::LockScreen:
+    {
+        duetos::core::SessionRestoreSave();
+        CompositorLock();
+        duetos::core::AuthLogout();
+        duetos::core::LoginStart(duetos::core::LoginMode::Gui);
+        CompositorUnlock();
+        SerialWrite("[ui] quick-launch screen locked\n");
+        break;
+    }
+    case QuickLaunchCommand::TileLeft:
+    case QuickLaunchCommand::TileRight:
+    {
+        CompositorLock();
+        const WindowHandle active = WindowActive();
+        if (active != kWindowInvalid)
+        {
+            if (act.cmd == QuickLaunchCommand::TileLeft)
+            {
+                WindowSnapLeft(active);
+            }
+            else
+            {
+                WindowSnapRight(active);
+            }
+        }
+        compose_desktop_locked();
+        CompositorUnlock();
+        SerialWrite(act.cmd == QuickLaunchCommand::TileLeft ? "[ui] quick-launch tile-left\n"
+                                                            : "[ui] quick-launch tile-right\n");
+        break;
+    }
+    case QuickLaunchCommand::None:
+    default:
+        break;
     }
 }
 
@@ -858,8 +1133,48 @@ void KbdReaderTask(void*)
             }
         }
 
-        // HOOK SEAM (QuickLauncher): modal keyboard overlay dispatch goes here
-        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}` (`if (QuickLauncherIsOpen()) ...`).
+        // Aurora Quick-Search / Command Palette modal keyboard capture:
+        // Ctrl+Space toggles closed; non-modified keys filter, navigate,
+        // activate (Enter), or dismiss (Esc) cleanly. Pending actions execute
+        // outside CompositorLock() so FAT32/session-save work never nests.
+        if (duetos::drivers::video::QuickLauncherIsOpen())
+        {
+            if (ctrl && !alt && !shift && ev.code == ' ')
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::QuickLauncherClose();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] quick-launcher close (^Space)\n");
+                continue;
+            }
+            if (!ctrl && !alt)
+            {
+                duetos::drivers::video::CompositorLock();
+                bool consumed =
+                    duetos::drivers::video::QuickLauncherFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                if (!consumed && ev.code >= 0x20 && ev.code <= 0x7E)
+                {
+                    consumed = duetos::drivers::video::QuickLauncherFeedChar(static_cast<char>(ev.code));
+                }
+                const duetos::drivers::video::QuickLaunchAction pending_action =
+                    duetos::drivers::video::QuickLauncherTakePendingAction();
+                if (consumed || pending_action.IsValid() || !duetos::drivers::video::QuickLauncherIsOpen())
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                }
+                duetos::drivers::video::CompositorUnlock();
+                if (pending_action.IsValid())
+                {
+                    ExecuteQuickLaunchAction(pending_action);
+                }
+                continue;
+            }
+        }
 
         // Menu navigation: when a context / start menu is
         // open, arrow keys move the highlight, Enter activates
@@ -1110,34 +1425,34 @@ void KbdReaderTask(void*)
             }
         }
 
-        // Ctrl+F — open the Notes find dialog. Active-window
-        // gated; opens an InputBox pre-populated with the last
-        // query (if any). InputBox callback runs NotesFindSet
-        // which jumps to the first match at/after the cursor
-        // and stores the query for F3 follow-ups.
-        if (ctrl && !alt && (ev.code == 'f' || ev.code == 'F'))
+        // Ctrl+F — toggle the inline non-blocking Find bar in Notes, or
+        // focus the live incremental filename filter bar in Files.
+        // Active-window gated.
+        if (ctrl && !alt && !shift && (ev.code == 'f' || ev.code == 'F'))
         {
             duetos::drivers::video::CompositorLock();
             const auto active = duetos::drivers::video::WindowActive();
-            const bool is_notes =
-                active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow();
-            duetos::drivers::video::CompositorUnlock();
-            if (is_notes)
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow())
             {
-                duetos::drivers::video::InputBoxOpen(
-                    "FIND", "Search:", duetos::apps::notes::NotesFindQuery(),
-                    [](duetos::drivers::video::DialogResult r, const char* text, void*)
-                    {
-                        if (r != duetos::drivers::video::DialogResult::Ok)
-                            return;
-                        duetos::drivers::video::CompositorLock();
-                        const bool ok = duetos::apps::notes::NotesFindSet(text);
-                        duetos::drivers::video::CompositorUnlock();
-                        duetos::drivers::video::NotifyShow(ok ? "find: match" : "find: no match");
-                    },
-                    nullptr);
+                duetos::apps::notes::NotesToggleFindBar();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^F notes toggle find bar\n");
                 continue;
             }
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::files::FilesWindow())
+            {
+                duetos::apps::files::FilesFocusSearch();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^F files focus search\n");
+                continue;
+            }
+            duetos::drivers::video::CompositorUnlock();
         }
 
         // Ctrl+H — open the Notes Find-and-Replace flow. Two
@@ -1325,19 +1640,57 @@ void KbdReaderTask(void*)
             duetos::drivers::video::CompositorUnlock();
         }
 
-        // Ctrl+L — focus the Browser URL bar, web-browser
-        // convention. Only fires when Browser is active so
-        // it doesn't shadow other apps' single-letter keys.
+        // Ctrl+L — focus the Browser URL bar or clear the visible Terminal
+        // screen (standard browser / shell convention). Active-window gated.
         if (ctrl && !alt && !shift && (ev.code == 'l' || ev.code == 'L'))
         {
             duetos::drivers::video::CompositorLock();
             const auto active = duetos::drivers::video::WindowActive();
             if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::browser::BrowserWindow())
             {
-                duetos::apps::browser::BrowserFocusUrl();
+                duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
                 duetos::drivers::video::CompositorUnlock();
                 SerialWrite("[ui] ^L browser focus url\n");
                 continue;
+            }
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::terminal::TerminalWindow())
+            {
+                duetos::apps::terminal::TerminalClearScreen();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                SerialWrite("[ui] ^L terminal clear\n");
+                continue;
+            }
+            duetos::drivers::video::CompositorUnlock();
+        }
+
+        // Browser multi-tab & reload shortcuts: Ctrl+T (new tab),
+        // Ctrl+W (close tab), Ctrl+Tab / Ctrl+Shift+Tab (cycle tabs),
+        // Ctrl+R (reload). Active-window gated to Browser.
+        if (ctrl && !alt &&
+            ((!shift && (ev.code == 't' || ev.code == 'T' || ev.code == 'w' || ev.code == 'W' || ev.code == 'r' ||
+                         ev.code == 'R')) ||
+             ev.code == kKeyTab))
+        {
+            duetos::drivers::video::CompositorLock();
+            const auto active = duetos::drivers::video::WindowActive();
+            if (active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::browser::BrowserWindow())
+            {
+                const bool handled =
+                    duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
+                if (handled)
+                {
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                    duetos::drivers::video::CompositorUnlock();
+                    continue;
+                }
             }
             duetos::drivers::video::CompositorUnlock();
         }
@@ -1670,8 +2023,27 @@ void KbdReaderTask(void*)
             SerialWrite(ok_tga ? "[ui] ^Alt+T screenshot (TGA) saved\n" : "[ui] ^Alt+T screenshot (TGA) FAILED\n");
             continue;
         }
-        // HOOK SEAM (QuickLauncher): Ctrl+Space toggles the Aurora command palette
-        // (`if (ctrl && !alt && !shift && ev.code == ' ') { ... }`).
+        // Ctrl+Space toggles the Aurora Quick-Search / Command Palette overlay.
+        if (ctrl && !alt && !shift && ev.code == ' ')
+        {
+            duetos::drivers::video::CompositorLock();
+            if (duetos::drivers::video::QuickLauncherIsOpen())
+            {
+                duetos::drivers::video::QuickLauncherClose();
+                SerialWrite("[ui] quick-launcher close\n");
+            }
+            else
+            {
+                CloseOverlaysForQuickLauncher();
+                duetos::drivers::video::QuickLauncherOpen();
+                SerialWrite("[ui] quick-launcher open\n");
+            }
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
 
         // Ctrl+Esc opens (toggles) the Start menu. Universal
         // keyboard discoverability of the Start menu —
@@ -2055,20 +2427,13 @@ void KbdReaderTask(void*)
             const auto active = duetos::drivers::video::WindowActive();
             if (active != duetos::drivers::video::kWindowInvalid)
             {
-                // Non-ASCII navigation keys — routed per app.
-                // Files takes Up/Down for selection; Notes takes
-                // the full arrow cluster plus Home/End/Delete
-                // for its cursor.
+                // Non-ASCII navigation & Escape keys — routed per app.
                 if (active == duetos::apps::files::FilesWindow() &&
-                    (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown))
+                    (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyHome ||
+                     ev.code == kKeyEnd || ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyDelete ||
+                     ev.code == kKeyF4 || ev.code == kKeyF5))
                 {
-                    app_consumed = duetos::apps::files::FilesFeedArrow(ev.code == kKeyArrowUp);
-                }
-                else if (active == duetos::apps::files::FilesWindow() &&
-                         (ev.code == kKeyHome || ev.code == kKeyEnd || ev.code == kKeyPageUp ||
-                          ev.code == kKeyPageDown || ev.code == kKeyDelete || ev.code == kKeyF4 || ev.code == kKeyF5))
-                {
-                    app_consumed = duetos::apps::files::FilesFeedListKey(static_cast<duetos::u16>(ev.code));
+                    app_consumed = duetos::apps::files::FilesFeedKey(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::imageview::ImageViewWindow() &&
                          (ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyArrowUp ||
@@ -2077,9 +2442,12 @@ void KbdReaderTask(void*)
                     app_consumed = duetos::apps::imageview::ImageViewFeedArrow(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::browser::BrowserWindow() &&
-                         (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown))
+                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyHome ||
+                          ev.code == kKeyEnd || ev.code == kKeyF5))
                 {
-                    app_consumed = duetos::apps::browser::BrowserFeedArrow(ev.code);
+                    app_consumed =
+                        duetos::apps::browser::BrowserFeedKey(static_cast<duetos::u16>(ev.code), ev.modifiers);
                 }
                 else if (active == duetos::apps::calendar::CalendarWindow() &&
                          (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyArrowLeft ||
@@ -2119,18 +2487,28 @@ void KbdReaderTask(void*)
                     app_consumed = duetos::apps::terminal::TerminalFeedArrow(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::notes::NotesWindow() &&
-                         (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyArrowLeft ||
-                          ev.code == kKeyArrowRight || ev.code == kKeyHome || ev.code == kKeyEnd ||
-                          ev.code == kKeyDelete || ev.code == kKeyPageUp || ev.code == kKeyPageDown))
+                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyHome ||
+                          ev.code == kKeyEnd || ev.code == kKeyDelete || ev.code == kKeyPageUp ||
+                          ev.code == kKeyPageDown))
                 {
                     app_consumed = duetos::apps::notes::NotesFeedKey(ev.code, ev.modifiers);
                 }
                 else if (active == duetos::apps::taskman::TaskmanWindow() &&
-                         (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyHome ||
-                          ev.code == kKeyEnd || ev.code == kKeyPageUp || ev.code == kKeyPageDown ||
-                          ev.code == kKeyDelete))
+                         (ev.code == kKeyEsc || ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight ||
+                          ev.code == kKeyEnter || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyHome || ev.code == kKeyEnd || ev.code == kKeyPageUp ||
+                          ev.code == kKeyPageDown || ev.code == kKeyDelete))
                 {
                     app_consumed = duetos::apps::taskman::TaskmanFeedKey(static_cast<duetos::u16>(ev.code));
+                }
+                else if (active == duetos::apps::sysmon::SysmonWindow() &&
+                         (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown ||
+                          ev.code == kKeyArrowLeft || ev.code == kKeyArrowRight || ev.code == kKeyPageUp ||
+                          ev.code == kKeyPageDown || ev.code == kKeyHome || ev.code == kKeyEnd ||
+                          ev.code == kKeyEnter || ev.code == kKeyF5))
+                {
+                    app_consumed = duetos::apps::sysmon::SysmonFeedKey(static_cast<duetos::u16>(ev.code));
                 }
                 else if (active == duetos::apps::help::HelpWindow() &&
                          (ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyPageUp ||
@@ -2479,6 +2857,10 @@ void StartMenuRebuildAndOpen()
 void StartMenuToggle()
 {
     duetos::drivers::video::CompositorLock();
+    if (duetos::drivers::video::QuickLauncherIsOpen())
+    {
+        duetos::drivers::video::QuickLauncherClose();
+    }
     if (duetos::drivers::video::MenuIsOpen())
     {
         duetos::drivers::video::MenuClose();
@@ -2762,6 +3144,8 @@ void MouseReaderTask(void*)
         // jiggle within a row (the cursor sprite itself is
         // already repainted by CursorMove above).
         const bool alt_tab_hover_changed = duetos::drivers::video::AltTabHudTrackHover(cx, cy);
+        const bool quick_hover_changed = duetos::drivers::video::QuickLauncherIsOpen() &&
+                                         duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, false);
         const bool menu_hover_changed = duetos::drivers::video::MenuTrackHoverAt(cx, cy);
 
         // Tooltip hover tracker. Records widget-under-cursor
@@ -2954,7 +3338,12 @@ void MouseReaderTask(void*)
         bool pe_right_skip = false;
         if (right_press)
         {
-            if (duetos::drivers::video::AltTabHudIsOpen())
+            if (duetos::drivers::video::QuickLauncherIsOpen())
+            {
+                duetos::drivers::video::QuickLauncherClose();
+                SerialWrite("[ui] quick-launcher dismiss (rclick)\n");
+            }
+            else if (duetos::drivers::video::AltTabHudIsOpen())
             {
                 duetos::drivers::video::AltTabHudClose();
                 SerialWrite("[ui] alt-tab dismiss (rclick)\n");
@@ -3081,6 +3470,7 @@ void MouseReaderTask(void*)
         bool menu_handled = false;
         bool need_compose = false;
         bool composed_this_iter = false;
+        duetos::drivers::video::QuickLaunchAction quick_mouse_action{};
         // DnD gate: a press edge during a drag resolves the
         // drop at the cursor position. Consume the click so
         // it doesn't fall through.
@@ -3137,8 +3527,15 @@ void MouseReaderTask(void*)
             }
             menu_handled = true;
         }
-        // HOOK SEAM (QuickLauncher): modal mouse overlay dispatch goes here
-        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}`.
+        // Aurora Quick-Search / Command Palette modal mouse click: click a row
+        // to activate (deferred outside CompositorLock), click outside to dismiss.
+        if (press_edge && !menu_handled && duetos::drivers::video::QuickLauncherIsOpen())
+        {
+            (void)duetos::drivers::video::QuickLauncherFeedMouse(cx, cy, true);
+            quick_mouse_action = duetos::drivers::video::QuickLauncherTakePendingAction();
+            need_compose = true;
+            menu_handled = true;
+        }
         if (press_edge && !menu_handled && duetos::drivers::video::MenuIsOpen())
         {
             // Track stack depth around MenuItemAt so we can
@@ -3437,6 +3834,10 @@ void MouseReaderTask(void*)
             duetos::drivers::video::TaskbarStartBounds(&sx, &sy, &sw, &sh);
             if (cx >= sx && cx < sx + sw && cy >= sy && cy < sy + sh)
             {
+                if (duetos::drivers::video::QuickLauncherIsOpen())
+                {
+                    duetos::drivers::video::QuickLauncherClose();
+                }
                 if (duetos::drivers::video::MenuIsOpen())
                 {
                     duetos::drivers::video::MenuClose();
@@ -3446,25 +3847,30 @@ void MouseReaderTask(void*)
                     StartMenuRebuildAndOpen();
                     SerialWrite("[ui] menu open\n");
                 }
+                need_compose = true;
                 menu_handled = true;
             }
         }
 
-        // Search pill press opens the Start menu today — the launcher surface
-        // is where you go looking for an app.
-        // HOOK SEAM (QuickLauncher): replace StartMenuRebuildAndOpen() with QuickLauncherOpen()
-        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}`.
+        // Search pill toggles the Aurora Quick-Search / Command Palette.
         if (press_edge && !menu_handled && !drag.active)
         {
             duetos::u32 qx = 0, qy = 0, qw = 0, qh = 0;
             duetos::drivers::video::TaskbarSearchBounds(&qx, &qy, &qw, &qh);
             if (qw > 0 && cx >= qx && cx < qx + qw && cy >= qy && cy < qy + qh)
             {
-                if (!duetos::drivers::video::MenuIsOpen())
+                if (duetos::drivers::video::QuickLauncherIsOpen())
                 {
-                    StartMenuRebuildAndOpen();
-                    SerialWrite("[ui] search -> menu open\n");
+                    duetos::drivers::video::QuickLauncherClose();
+                    SerialWrite("[ui] search pill -> quick-launcher close\n");
                 }
+                else
+                {
+                    CloseOverlaysForQuickLauncher();
+                    duetos::drivers::video::QuickLauncherOpen();
+                    SerialWrite("[ui] search pill -> quick-launcher open\n");
+                }
+                need_compose = true;
                 menu_handled = true;
             }
         }
@@ -3865,8 +4271,8 @@ void MouseReaderTask(void*)
         // the taskbar / calendar). Close-box presses on a PE
         // re-route to WM_CLOSE (already handled below).
         if (!drag.active && !menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
-            !duetos::drivers::video::TaskbarContains(cx, cy) && !duetos::drivers::video::MenuIsOpen() &&
-            !duetos::drivers::video::CalendarContains(cx, cy))
+            !duetos::drivers::video::QuickLauncherIsOpen() && !duetos::drivers::video::TaskbarContains(cx, cy) &&
+            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy))
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();
             const auto pe_hit = (captured != duetos::drivers::video::kWindowInvalid)
@@ -4153,7 +4559,8 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorShow();
             composed_this_iter = true;
         }
-        else if (!menu_handled && !duetos::drivers::video::AltTabHudIsOpen())
+        else if (!menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
+                 !duetos::drivers::video::QuickLauncherIsOpen())
         {
             // Non-drag path: route clicks + motion through the
             // widget table as before. Only reachable when the
@@ -4201,8 +4608,8 @@ void MouseReaderTask(void*)
         // Single change-gated recompose for open overlays, hover transitions,
         // or deferred non-press updates (wheel volume, outside-flyout close).
         if (!drag.active && !composed_this_iter &&
-            (need_compose || alt_tab_hover_changed || (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) ||
-             icon_hover_changed))
+            (need_compose || alt_tab_hover_changed || quick_hover_changed ||
+             (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) || icon_hover_changed))
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
@@ -4211,6 +4618,10 @@ void MouseReaderTask(void*)
         }
 
         duetos::drivers::video::CompositorUnlock();
+        if (quick_mouse_action.IsValid())
+        {
+            ExecuteQuickLaunchAction(quick_mouse_action);
+        }
 
         // No per-packet trace here. It was a one-shot bring-up aid;
         // logging every PS/2 packet (raw serial, or KLOG_DEBUG which

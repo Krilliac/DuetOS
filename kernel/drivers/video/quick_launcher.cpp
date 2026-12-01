@@ -313,8 +313,20 @@ void QuickLauncherRender()
     }
 
     // Backdrop + panel outline + top specular hairline on glass themes.
-    FillPanelShape(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, panel_radius, glass_tint, aurora,
-                   234U);
+    // On Aurora glass themes use the bounded frosted-glass backdrop blur so
+    // windows/wallpaper behind the palette blur cleanly inside the compose shadow;
+    // falls back to FramebufferBlendRoundRect when compose shadow is inactive.
+    if (aurora)
+    {
+        const u32 glass_argb = (234U << 24) | (glass_tint & 0x00FFFFFFU);
+        FramebufferApplyBackdropBlur(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, 5U, 2U, glass_argb,
+                                     panel_radius);
+    }
+    else
+    {
+        FillPanelShape(layout.panel_x, layout.panel_y, layout.panel_w, layout.panel_h, panel_radius, glass_tint, false,
+                       255U);
+    }
     if (aurora && t.sheen_alpha > 0U && layout.panel_w > panel_radius * 2U + 4U)
     {
         const u32 sheen_x = layout.panel_x + panel_radius;
