@@ -2525,16 +2525,13 @@ bool PublishCreatedTask(Task* task)
         }
     }
 
-    bool has_existing_process_task = false;
+    u64 existing_process_tasks = 0;
     for (Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
     {
-        if (existing->process == task->process)
-        {
-            has_existing_process_task = task->process != nullptr;
-            if (has_existing_process_task)
-                break;
-        }
+        if (task->process != nullptr && existing->process == task->process)
+            ++existing_process_tasks;
     }
+    const bool has_existing_process_task = existing_process_tasks > 0;
     if (task->process != nullptr)
     {
         // Process-wide kill and Task publication share g_sched_lock. Closing
@@ -2546,6 +2543,16 @@ bool PublishCreatedTask(Task* task)
         if (has_existing_process_task)
         {
             if (ProcessLifecycleLoad(task->process) != ProcessLifecycleState::Published)
+                return false;
+            constexpr u64 kMaxTasksPerProcess = 32;
+            u64 task_limit = kMaxTasksPerProcess;
+            if (task->process->abi_flavor == core::kAbiLinux)
+            {
+                const u64 configured = __atomic_load_n(&task->process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE);
+                if (configured < task_limit)
+                    task_limit = configured;
+            }
+            if (existing_process_tasks >= task_limit)
                 return false;
         }
         else
@@ -2922,6 +2929,35 @@ TaskCreateResult CreateUserTask(TaskEntry entry, void* arg, const char* name, co
         return TaskCreateResult{false, 0};
     }
 
+    // Fast-path per-process task ceiling pre-check before acquiring the VM
+    // transaction or allocating a Task/kstack. PublishCreatedTask enforces the
+    // same ceiling atomically under g_sched_lock alongside AllTasksLink so
+    // concurrent CLONE_THREAD / CreateThread storms cannot race past it.
+    {
+        constexpr u64 kMaxTasksPerProcess = 32;
+        u64 task_limit = kMaxTasksPerProcess;
+        const u64 configured = (process->abi_flavor == core::kAbiLinux)
+                                   ? __atomic_load_n(&process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE)
+                                   : kMaxTasksPerProcess;
+        u64 process_task_count = 0;
+        {
+            sync::SpinLockGuard sched_guard(g_sched_lock);
+            for (const Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
+            {
+                if (existing->process == process)
+                    ++process_task_count;
+            }
+        }
+        if (process_task_count > 0 && configured < task_limit)
+            task_limit = configured;
+        if (process_task_count >= task_limit)
+        {
+            KLOG_WARN_V("sched", "SchedCreateUser rejected: per-process task limit reached", process_task_count);
+            core::ProcessRelease(process);
+            return TaskCreateResult{false, 0};
+        }
+    }
+
     // Serialize lifecycle admission, private Task preparation, and scheduler
     // publication with exec and the last-Task reaper.  Lock order is the
     // established Process VM transaction -> g_sched_lock order.
@@ -2940,39 +2976,6 @@ TaskCreateResult CreateUserTask(TaskEntry entry, void* arg, const char* name, co
         KLOG_WARN_S("sched", "SchedCreateUser rejected Process without address space", "name", name);
         core::ProcessRelease(process);
         return TaskCreateResult{false, 0};
-    }
-
-    // Enforce a hard per-process task ceiling atomically under
-    // vm_transaction -> g_sched_lock so a single ring-3 process (via
-    // CLONE_THREAD or CreateThread) cannot exhaust the global kernel-stack
-    // arena or heap. Linux processes also honour a stricter RLIMIT_NPROC once
-    // published (Private processes have 0 tasks yet and are creating their
-    // initial thread).
-    {
-        constexpr u64 kMaxTasksPerProcess = 32;
-        u64 task_limit = kMaxTasksPerProcess;
-        if (process->abi_flavor == core::kAbiLinux && lifecycle == ProcessLifecycleState::Published)
-        {
-            const u64 configured = __atomic_load_n(&process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE);
-            if (configured < task_limit)
-                task_limit = configured;
-        }
-        u64 process_task_count = 0;
-        {
-            sync::SpinLockGuard sched_guard(g_sched_lock);
-            for (const Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
-            {
-                if (existing->process == process)
-                    ++process_task_count;
-            }
-        }
-        if (process_task_count >= task_limit)
-        {
-            vm_transaction.Unlock();
-            KLOG_WARN_V("sched", "SchedCreateUser rejected: per-process task limit reached", process_task_count);
-            core::ProcessRelease(process);
-            return TaskCreateResult{false, 0};
-        }
     }
 
     // Hand `process` to the internal helper so `t->process` is set

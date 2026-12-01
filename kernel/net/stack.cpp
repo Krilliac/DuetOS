@@ -669,6 +669,8 @@ struct DhcpState
     Ipv4Address offered_ip;
     Ipv4Address server_ip;
     MacAddress server_mac;
+    u32 acked_xid;
+    bool arp_seed_pending;
     DhcpLease lease;
 };
 // Per-interface DHCP state. A single global slot used to be shared
@@ -1890,6 +1892,40 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
             break;
         }
         NetUdpDispatch(iface_index, src_ip_hdr, src_port, dst_port, udp + 8, udp_len - 8);
+        // Honor stack.h's DHCP contract: if THIS frame was a DHCP ACK whose
+        // random XID just passed validation and bound the interface IP inside
+        // DhcpOnUdp, seed the on-link server's MAC into ARP (one-shot atomic
+        // consumption). Passive/broadcast/wrong-XID IPv4 frames never seed ARP.
+        if (src_port == 67 && dst_port == 68 && iface_index < kMaxInterfaces && udp_len >= 8 + 240)
+        {
+            const u8* dhcp_payload = udp + 8;
+            const u32 frame_xid = (u32(dhcp_payload[4]) << 24) | (u32(dhcp_payload[5]) << 16) |
+                                  (u32(dhcp_payload[6]) << 8) | u32(dhcp_payload[7]);
+            bool seed_arp = false;
+            Ipv4Address leased_ip = {};
+            u8 leased_prefix = 0;
+            MacAddress eth_src_mac = {};
+            for (u64 i = 0; i < 6; ++i)
+                eth_src_mac.octets[i] = eth[6 + i];
+            const sync::IrqFlags dhcp_flags = sync::SpinLockAcquire(g_dhcp_lock);
+            DhcpState& ds = g_dhcp[iface_index];
+            if (ds.arp_seed_pending && ds.stage == DhcpState::Stage::Acked && ds.acked_xid == frame_xid)
+            {
+                ds.arp_seed_pending = false;
+                ds.server_mac = eth_src_mac;
+                leased_ip = ds.lease.ip;
+                leased_prefix = ds.lease.prefix_length;
+                seed_arp = true;
+            }
+            sync::SpinLockRelease(g_dhcp_lock, dhcp_flags);
+            if (seed_arp)
+            {
+                const bool on_link =
+                    (leased_prefix == 0) || Ipv4AddressSameSubnet(leased_ip, src_ip_hdr, leased_prefix);
+                if (on_link)
+                    ArpInsert(iface_index, src_ip_hdr, eth_src_mac);
+            }
+        }
         break;
     }
     case kIpProtoTcp:
@@ -2568,7 +2604,11 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
             committed.stage == DhcpState::Stage::CommittingAck)
         {
             if (rebound)
+            {
                 committed.stage = DhcpState::Stage::Acked;
+                committed.acked_xid = snapshot.xid;
+                committed.arp_seed_pending = true;
+            }
             else
             {
                 committed = {};

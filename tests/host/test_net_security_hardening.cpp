@@ -1758,6 +1758,111 @@ void TestL1Icmpv6AndDhcpXid()
     EXPECT_NE(xid0, xid1);
 }
 
+// -----------------------------------------------------------------
+// DHCP ACK ARP seeding + broadcast/wrong-XID spoof rejection (#305)
+// -----------------------------------------------------------------
+void TestDhcpAckArpSeedingAndSpoofRejection()
+{
+    if (g_binding.generation != 0)
+    {
+        (void)NetStackUnbindInterface(g_binding, 100);
+        g_binding = {};
+    }
+    if (!g_stack_inited)
+    {
+        NetStackInit();
+        g_stack_inited = true;
+    }
+    g_tx = {};
+    const Ipv4Address zero_ip{{0, 0, 0, 0}};
+    const Ipv4Address bcast_ip{{255, 255, 255, 255}};
+    const Ipv4Address spoof_ip{{10, 7, 0, 99}};
+    const Ipv4Address gw_ip{{10, 7, 0, 1}};
+    const Ipv4Address lease_ip{{10, 7, 0, 55}};
+    const MacAddress spoof_mac{{0x02, 0xDE, 0xAD, 0xBE, 0xEF, 0x01}};
+    const MacAddress gw_mac{{0x02, 0xAA, 0xBB, 0xCC, 0xDD, 0x01}};
+
+    EXPECT_TRUE(NetStackBindInterfaceOwned(0, kHostMac, zero_ip, RecordTx, &g_tx, &g_binding));
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Egress, firewall::Action::Allow);
+
+    EXPECT_TRUE(DhcpStart(0));
+    EXPECT_TRUE(g_tx.dhcp_tx_count >= 1u);
+    const u32 xid = g_tx.dhcp_xids[0];
+
+    auto build_dhcp_reply = [&](u8* frame, u64 cap, u8 msg_type, u32 reply_xid, Ipv4Address src_ip, MacAddress src_mac)
+    {
+        u8 dhcp[304] = {};
+        dhcp[0] = 2; // BOOTREPLY
+        dhcp[1] = 1; // Ethernet
+        dhcp[2] = 6; // MAC len
+        dhcp[4] = static_cast<u8>(reply_xid >> 24);
+        dhcp[5] = static_cast<u8>(reply_xid >> 16);
+        dhcp[6] = static_cast<u8>(reply_xid >> 8);
+        dhcp[7] = static_cast<u8>(reply_xid & 0xFFu);
+        std::memcpy(dhcp + 16, lease_ip.octets, 4); // yiaddr
+        std::memcpy(dhcp + 20, src_ip.octets, 4);   // siaddr
+        std::memcpy(dhcp + 28, kHostMac.octets, 6); // chaddr
+        dhcp[236] = 0x63;
+        dhcp[237] = 0x82;
+        dhcp[238] = 0x53;
+        dhcp[239] = 0x63;
+        u32 o = 240;
+        auto put = [&](u8 code, u8 len, const u8* val)
+        {
+            dhcp[o++] = code;
+            dhcp[o++] = len;
+            for (u8 i = 0; i < len; ++i)
+                dhcp[o++] = val[i];
+        };
+        const u8 mt[1] = {msg_type};
+        const u8 mask[4] = {255, 255, 255, 0};
+        const u8 lease_secs[4] = {0, 0, 0x0E, 0x10};
+        put(53, 1, mt);
+        put(54, 4, src_ip.octets);
+        put(1, 4, mask);
+        put(3, 4, src_ip.octets);
+        put(6, 4, src_ip.octets);
+        put(51, 4, lease_secs);
+        dhcp[o++] = 255;
+
+        const u64 flen = BuildUdpFrame(frame, cap, src_ip, bcast_ip, 67, 68, dhcp, sizeof(dhcp));
+        std::memcpy(frame + 6, src_mac.octets, 6);
+        return flen;
+    };
+
+    // 1. Unsolicited broadcast UDP packet never poisons ARP.
+    u8 frame[512] = {};
+    const u8 noise[8] = {'N', 'O', 'I', 'S', 'E', '!', '!', '!'};
+    u64 flen = BuildUdpFrame(frame, sizeof(frame), spoof_ip, bcast_ip, 9999, 9999, noise, sizeof(noise));
+    std::memcpy(frame + 6, spoof_mac.octets, 6);
+    NetStackInjectRx(0, frame, flen);
+    ArpEntry entry{};
+    EXPECT_FALSE(ArpLookup(0, spoof_ip, &entry));
+
+    // 2. Broadcast DHCP ACK with wrong XID never binds IP or poisons ARP.
+    flen = build_dhcp_reply(frame, sizeof(frame), /*ACK*/ 5, xid ^ 0x12345678u, spoof_ip, spoof_mac);
+    NetStackInjectRx(0, frame, flen);
+    EXPECT_FALSE(DhcpLeaseRead(0).valid);
+    EXPECT_FALSE(ArpLookup(0, spoof_ip, &entry));
+
+    // 3. Valid OFFER advances to Requesting without seeding ARP prematurely.
+    flen = build_dhcp_reply(frame, sizeof(frame), /*OFFER*/ 2, xid, gw_ip, gw_mac);
+    NetStackInjectRx(0, frame, flen);
+    EXPECT_FALSE(DhcpLeaseRead(0).valid);
+    EXPECT_FALSE(ArpLookup(0, gw_ip, &entry));
+
+    // 4. Valid random-XID broadcast DHCP ACK binds lease IP AND seeds gateway MAC in ARP.
+    flen = build_dhcp_reply(frame, sizeof(frame), /*ACK*/ 5, xid, gw_ip, gw_mac);
+    NetStackInjectRx(0, frame, flen);
+    const DhcpLease lease = DhcpLeaseRead(0);
+    EXPECT_TRUE(lease.valid);
+    EXPECT_EQ(lease.ip.octets[0], 10u);
+    EXPECT_EQ(lease.ip.octets[3], 55u);
+    EXPECT_TRUE(ArpLookup(0, gw_ip, &entry));
+    EXPECT_EQ(std::memcmp(entry.mac.octets, gw_mac.octets, 6), 0);
+}
+
 } // namespace
 
 int main()
@@ -1775,5 +1880,6 @@ int main()
     TestM2ArpPoisoningHardening();
     TestM3TcpMssAndCubicSaturation();
     TestL1Icmpv6AndDhcpXid();
+    TestDhcpAckArpSeedingAndSpoofRejection();
     return duetos_host_test::finish_main("net_security_hardening");
 }
