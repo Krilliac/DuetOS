@@ -17,6 +17,17 @@ inline constexpr u32 kMaximumFrameBytes = 1518;
 inline constexpr u32 kEthernetFcsBytes = 4;
 inline constexpr u16 kPciCommandMemorySpace = 0x0002;
 inline constexpr u16 kPciCommandBusMaster = 0x0004;
+inline constexpr u32 kMmioGone = 0xFFFFFFFFu;
+
+constexpr bool MmioWordGone(u32 word)
+{
+    return word == kMmioGone;
+}
+
+constexpr bool PhyStatusLinkUp(u8 phy_status)
+{
+    return phy_status != 0xFFu && (phy_status & 0x02u) != 0;
+}
 
 // Values are from Linux drivers/net/ethernet/realtek/r8169_main.c. The
 // v0 path uses only the generic descriptor bits shared by RTL8125.

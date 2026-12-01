@@ -454,6 +454,36 @@ bool GptProbe(u32 block_handle, u32* out_index)
         {
             core::LogWithValue(core::LogLevel::Error, "fs/gpt", "partition-block register failed idx", i);
         }
+
+        // Register DuetOS-owned crash-dump partitions with the block-layer
+        // owned-write chokepoint upon sane discovery, so panic-time dump
+        // writes on either the partition or parent handle succeed under
+        // ownedwrite=advisory|deny without touching foreign partitions.
+        bool is_crash_dump = true;
+        for (u32 g = 0; g < kGuidBytes; ++g)
+        {
+            if (disk.partitions[i].type_guid[g] != kDuetCrashDumpTypeGuid[g])
+            {
+                is_crash_dump = false;
+                break;
+            }
+        }
+        if (is_crash_dump)
+        {
+            const u64 part_sectors = (disk.partitions[i].last_lba - disk.partitions[i].first_lba) + 1;
+            if (GptCrashDumpRegionSane(disk.partitions[i].first_lba, part_sectors, disk.disk_sector_count, 1))
+            {
+                if (ph != drivers::storage::kBlockHandleInvalid)
+                {
+                    drivers::storage::BlockOwnedRegionAdd(ph, 0, part_sectors, "gpt-crashdump");
+                }
+                else
+                {
+                    drivers::storage::BlockOwnedRegionAdd(block_handle, disk.partitions[i].first_lba, part_sectors,
+                                                          "gpt-crashdump");
+                }
+            }
+        }
     }
 
     if (out_index != nullptr)

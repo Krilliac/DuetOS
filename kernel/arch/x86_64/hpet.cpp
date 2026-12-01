@@ -34,6 +34,13 @@ inline volatile u64& Reg(u64 offset)
     return *reinterpret_cast<volatile u64*>(g_mmio + offset);
 }
 
+void HpetResetAndEnableCounter()
+{
+    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) & ~kConfigEnableCnf;
+    Reg(kRegMainCounter) = 0;
+    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) | kConfigEnableCnf;
+}
+
 } // namespace
 
 void HpetInit()
@@ -79,9 +86,7 @@ void HpetInit()
 
     // Halt the counter before writing configuration or the counter
     // itself. Reset it to 0 so all deltas are relative to init.
-    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) & ~kConfigEnableCnf;
-    Reg(kRegMainCounter) = 0;
-    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) | kConfigEnableCnf;
+    HpetResetAndEnableCounter();
 
     core::LogWithValue(core::LogLevel::Info, "arch/hpet", "mmio virt", reinterpret_cast<u64>(g_mmio));
     core::LogWithValue(core::LogLevel::Info, "arch/hpet", "  period fs", static_cast<u64>(g_period_fs));
@@ -100,10 +105,16 @@ void HpetResume()
     // The counter register was reset by the S3 power transition.
     // Re-do the halt-zero-enable sequence without touching the MMIO
     // mapping: g_mmio and g_period_fs survive in RAM.
-    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) & ~kConfigEnableCnf;
-    Reg(kRegMainCounter) = 0;
-    Reg(kRegGeneralConfig) = Reg(kRegGeneralConfig) | kConfigEnableCnf;
+    HpetResetAndEnableCounter();
 }
+
+#if defined(DUETOS_HOST_TEST)
+void HpetResetForHostTest()
+{
+    g_mmio = nullptr;
+    g_period_fs = 0;
+}
+#endif
 
 void HpetSelfTest()
 {
@@ -121,7 +132,9 @@ void HpetSelfTest()
     const u64 before = HpetReadCounter();
     for (u64 i = 0; i < 10'000'000; ++i)
     {
+#if !defined(DUETOS_HOST_TEST)
         asm volatile("pause" ::: "memory");
+#endif
         if (HpetReadCounter() != before)
         {
             break;

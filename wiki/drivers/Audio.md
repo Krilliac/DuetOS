@@ -106,14 +106,37 @@ written after it (correct for streaming producers like waveOutWrite).
 A future HDA codec amp-gain path would move the control downstream;
 the audible result is unverified (DuetOS audio is QEMU-smoke-only).
 
+### Per-producer write-cursor table & software mixer
+
+`kernel/subsystems/audio/audio_backend.{h,cpp}` owns a lock-safe
+(`g_mixer_lock`), LPIB-anchored per-producer write-cursor table
+(`AudioCursorTable`, `kMaxAudioProducers = 8`,
+`kDefaultLeadFrames = 128` ≈ 2.67 ms at 48 kHz):
+
+- **Producer lifecycle**: `AcquireProducer(owner_tag)` allocates a slot,
+  `WritePcmProducer(producer_id, samples, frame_count)` mixes frames at
+  that producer's moving cursor, `ResetProducerCursor(producer_id)`
+  re-anchors on the next write without counting an underrun,
+  `GetProducerCursorInfo(producer_id, &info)` snapshots cursor progress,
+  and `ReleaseProducer(producer_id)` frees the slot.
+- **LPIB anchoring & underrun catch-up**: on a producer's first write
+  (or whenever HDA `SD_LPIB` + `lead_frames` overtakes the producer's
+  unwrapped cursor), the cursor snaps to
+  `play_abs_frame + lead_frames` (incrementing `underrun_count` on an
+  overtake). Sequential writes from the same producer advance its
+  cursor rather than colliding at offset 0.
+- **Stale-horizon zeroing & saturating-add mixing**: the table tracks
+  a monotonic `clear_abs_frame` horizon across cyclic ring wraps so
+  newly entered ring slots are zeroed before mixing, while concurrent
+  producers writing into overlapping live windows compose via
+  `SatAddS16` (clamped to `[-32768, +32767]`) after `ApplyGainS16`.
+- **Legacy explicit-offset entrypoints**: `WritePcmS16Stereo` (additive
+  at caller-supplied `frame_offset`) and `WritePcmS16StereoOverwrite`
+  (replace at `frame_offset`, used by `WriteSine`) remain available and
+  serialized under `g_mixer_lock`.
+
 ## Known Limits / GAPs
 
-- **No producers yet.** Slice 2 ships the backend layer but no
-  caller. `winmm!waveOutWrite` and `xaudio2` thunks still return
-  success without producing sound — wiring needs new
-  `SYS_AUDIO_*` syscalls (separate slice). A native in-kernel
-  beep producer (e.g. error tone on policy violation) is the
-  most likely first consumer.
 - **HDA codec walk — FIXED (was: 0 function groups on QEMU).**
   Root cause: QEMU's intel-hda runs the CORB DMA engine exactly
   once (CORBRP freezes at 1 while CORBWP advances and CORBCTL.RUN
@@ -130,14 +153,14 @@ the audible result is unverified (DuetOS audio is QEMU-smoke-only).
   group, DAC and line-out pin; `ConfigureOutputPath` succeeds and
   the boot self-test confirms `DMA LPIB advanced (routed, audible
   path)`.
-- **No mixer.** Single producer / single stream in v0. Multiple
-  concurrent producers would race on the ring; that's the next
-  audio slice's first job.
 - **No IRQ-driven refill.** BDL entries have IOC = 0; the HDA
   DMA loops the ring forever. A producer that wants longer
   playback than the ring fits (~85 ms at the v0 format) needs
   the IRQ + per-buffer refill path that's a future slice.
-- **No microphone / capture path.** v0 is output-only.
+- **No userland microphone / capture consumer yet.** `hda::StreamArm`
+  supports `StreamDirection::Input` and `hda::FindFirstInputPath` +
+  `hda::ConfigureInputPath` wire the codec ADC path, but no capture
+  syscall front-end consumes an input ring yet.
 - **No format conversion / sample-rate conversion.** Producers
   must submit S16LE / 48 kHz / stereo.
 

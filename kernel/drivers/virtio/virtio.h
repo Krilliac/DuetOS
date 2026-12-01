@@ -1,6 +1,7 @@
 #pragma once
 
 #include "drivers/virtio/virtio_pci.h"
+#include "util/result.h"
 #include "util/types.h"
 
 /*
@@ -40,25 +41,38 @@ struct VirtioStats
     u8 _pad[3];
 };
 
-/// One-shot init. Idempotent — second call is a no-op. Safe to
-/// call before any per-driver init; per-class drivers register
-/// their probes here.
+/// One-shot init. Idempotent — second call is a no-op until
+/// `VirtioShutdown` tears down the domain. Safe to call before
+/// any per-driver init; per-class drivers register their probes here.
 void VirtioInit();
+
+/// Tear down restartable VirtIO class drivers (`input`, `console`, `rng`,
+/// `balloon`), releasing their MSI-X routes and DMA ring pages while leaving
+/// mounted storage (`vblk0`) and `"drivers/net"`-owned `virtio-net` undisturbed.
+::duetos::core::Result<void> VirtioShutdown();
+
+/// Current VirtIO driver-domain generation counter. Bumped first in
+/// `VirtioShutdown()` so generation-scoped worker tasks (`virtio-input`,
+/// `virtio-console`) exit cleanly across restarts.
+u32 VirtioModuleGeneration();
 
 /// Read-back accessor — used by `lspci` / the boot-summary
 /// printer + the wiki sync to report what came online.
 VirtioStats GetStats();
 
-// Per-class probes. Each returns true on a successful attach,
-// false on skip / failure. Called from the dispatch table in
-// virtio.cpp; exposed in the header so future per-class shell
-// commands can re-probe an individual device for diagnostics.
+// Per-class probes and quiesce hooks.
 bool VirtioRngProbe(const VirtioPciLayout& L);
+void VirtioRngQuiesce();
 bool VirtioBlkProbe(const VirtioPciLayout& L);
+bool VirtioBlkIsAttached(pci::DeviceAddress addr);
 bool VirtioNetProbe(const VirtioPciLayout& L);
+bool VirtioNetIsStaged(pci::DeviceAddress addr);
 bool VirtioConsoleProbe(const VirtioPciLayout& L);
+void VirtioConsoleQuiesce();
 bool VirtioBalloonProbe(const VirtioPciLayout& L);
+void VirtioBalloonQuiesce();
 bool VirtioInputProbe(const VirtioPciLayout& L);
+void VirtioInputQuiesce();
 
 /// Boot-time self-test for the virtio-input evdev → KeyEvent
 /// decoder. Pure translation (capture seam, no device); panics on
@@ -103,5 +117,21 @@ bool VirtioConsolePollByte(u8* out);
 /// false if no device is attached or the completion poll timed
 /// out.
 bool VirtioNetTransmit(const void* frame, u32 len);
+
+/// Publish LED state (Caps/Num/Scroll Lock bitmask from
+/// `virtio_irq_contract::kLedBit*`) over virtio-input statusq (queue 1).
+/// Emits EV_LED records for Num/Caps/Scroll Lock followed by EV_SYN.
+/// Returns true if statusq accepted the update (or the self-test capture
+/// seam recorded it), false if no statusq is online.
+bool VirtioInputSetLeds(u8 led_mask);
+
+/// Current latched virtio-input LED bitmask (`virtio_irq_contract::kLedBit*`).
+u8 VirtioInputGetLeds();
+
+/// Run one bounded virtio-balloon inflate/deflate reconciliation step against
+/// the host's requested `num_pages` target, enforcing the minimum free-frame
+/// reserve floor and per-step batch ceiling. Returns the current held page
+/// count (`actual`) after the step.
+u32 VirtioBalloonReconcile();
 
 } // namespace duetos::drivers::virtio

@@ -3,6 +3,8 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "debug/probes.h"
+#include "diag/fma/ereport.h"
 #include "drivers/net/net.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
@@ -65,6 +67,7 @@ struct PcnetCtx
     bool stack_bound;
     bool quarantined;
     bool online;
+    bool gone;
 
     mm::DmaBuffer init_dma;
     mm::DmaBuffer rx_ring_dma;
@@ -102,11 +105,11 @@ void ReleaseOperation(PcnetCtx& ctx)
     KASSERT(DriverOperationGateRelease(&ctx.operations), "drivers/net/pcnet", "operation pin underflow");
 }
 
-u16 ReadCsr(PcnetCtx& ctx, u16 index)
+u32 ReadCsrRaw32(PcnetCtx& ctx, u16 index)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(ctx.csr_lock);
     arch::Outl(ctx.io + kRap, index);
-    const u16 value = static_cast<u16>(arch::Inl(ctx.io + kRdp));
+    const u32 value = arch::Inl(ctx.io + kRdp);
     sync::SpinLockRelease(ctx.csr_lock, flags);
     return value;
 }
@@ -163,7 +166,8 @@ void ClearRuntimeFields(PcnetCtx& ctx)
     ctx.dma_published = false;
     ctx.stack_bound = false;
     ctx.quarantined = false;
-    ctx.online = false;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.init_dma = {};
     ctx.rx_ring_dma = {};
     ctx.tx_ring_dma = {};
@@ -435,9 +439,30 @@ bool AllocateDmaStorage(PcnetCtx& ctx, const NicInfo& nic)
     return true;
 }
 
+bool PcnetIsGone(const PcnetCtx& ctx)
+{
+    return __atomic_load_n(&ctx.gone, __ATOMIC_ACQUIRE);
+}
+
+void PcnetMarkGone(PcnetCtx& ctx, u32 raw_csr0, const char* where)
+{
+    if (__atomic_exchange_n(&ctx.gone, true, __ATOMIC_ACQ_REL))
+        return;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
+    (void)DriverOperationGateClose(&ctx.operations);
+    NetRegistryMarkOffline(ctx.iface_index);
+    KLOG_WARN_2V("drivers/net/pcnet", "controller vanished — marking offline (surprise-removal)", "iface",
+                 ctx.iface_index, "csr0_raw", raw_csr0);
+    KLOG_DEBUG_S("drivers/net/pcnet", "device-gone detected at", "where", where);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kProbeFail, ctx.iface_index);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, ctx.iface_index, raw_csr0, 0,
+                                     "drv.pcnet");
+}
+
 bool SendFrame(PcnetCtx& ctx, const u8* data, u32 len)
 {
-    if (data == nullptr || len == 0 || len > contract::kMaximumFrameBytes)
+    if (PcnetIsGone(ctx) || data == nullptr || len == 0 || len > contract::kMaximumFrameBytes)
         return false;
     if (!AcquireOperation(ctx))
         return false;
@@ -456,7 +481,10 @@ bool SendFrame(PcnetCtx& ctx, const u8* data, u32 len)
     if (contract::TxRingFull(ctx.tx_cursor))
     {
         sync::SpinLockRelease(ctx.tx_lock, flags);
+        const u32 raw = ReadCsrRaw32(ctx, 0);
         ReleaseOperation(ctx);
+        if (contract::Csr0IoGone(raw))
+            PcnetMarkGone(ctx, raw, "tx-full");
         return false;
     }
 
@@ -499,7 +527,7 @@ bool StackTransmit(void* context, u32 iface_index, const void* frame, u64 len)
 
 u32 DrainRx(PcnetCtx& ctx)
 {
-    if (!AcquireOperation(ctx))
+    if (PcnetIsGone(ctx) || !AcquireOperation(ctx))
         return 0;
 
     u32 delivered = 0;
@@ -551,6 +579,8 @@ void RxPollEntry(void* argument)
 
     while (DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
     {
+        if (PcnetIsGone(*ctx))
+            break;
         const u32 delivered = DrainRx(*ctx);
         if (delivered == kPollBudget)
             continue;
@@ -619,7 +649,13 @@ bool StopHardwareAndDisarm(PcnetCtx& ctx)
             WriteCsr(ctx, 0, contract::kCsr0Stop);
             for (u32 tries = 0; tries < 10000; ++tries)
             {
-                const u16 status = ReadCsr(ctx, 0);
+                const u32 raw = ReadCsrRaw32(ctx, 0);
+                if (contract::Csr0IoGone(raw))
+                {
+                    PcnetMarkGone(ctx, raw, "stop");
+                    break;
+                }
+                const u16 status = static_cast<u16>(raw);
                 if ((status & contract::kCsr0Stop) != 0 && (status & (contract::kCsr0RxOn | contract::kCsr0TxOn)) == 0)
                 {
                     stopped = true;
@@ -657,7 +693,13 @@ bool InitializeAndStart(PcnetCtx& ctx)
     bool initialized = false;
     for (u32 tries = 0; tries < 10000; ++tries)
     {
-        const u16 status = ReadCsr(ctx, 0);
+        const u32 raw = ReadCsrRaw32(ctx, 0);
+        if (contract::Csr0IoGone(raw))
+        {
+            PcnetMarkGone(ctx, raw, "init");
+            return false;
+        }
+        const u16 status = static_cast<u16>(raw);
         if ((status & contract::kCsr0InitDone) != 0)
         {
             initialized = true;
@@ -674,7 +716,13 @@ bool InitializeAndStart(PcnetCtx& ctx)
     WriteCsr(ctx, 0, contract::kCsr0Start);
     for (u32 tries = 0; tries < 10000; ++tries)
     {
-        const u16 status = ReadCsr(ctx, 0);
+        const u32 raw = ReadCsrRaw32(ctx, 0);
+        if (contract::Csr0IoGone(raw))
+        {
+            PcnetMarkGone(ctx, raw, "start");
+            return false;
+        }
+        const u16 status = static_cast<u16>(raw);
         const u16 running = contract::kCsr0RxOn | contract::kCsr0TxOn;
         if ((status & running) == running && (status & contract::kCsr0Stop) == 0)
             return true;
@@ -719,7 +767,7 @@ bool QuiesceOne(PcnetCtx& ctx)
         return false;
     }
 
-    ctx.online = false;
+    __atomic_store_n(&ctx.online, false, __ATOMIC_RELEASE);
     (void)DriverOperationGateClose(&ctx.operations);
     const u64 generation = DriverWorkerLeaseActiveGeneration(&ctx.rx_worker);
     if (generation != 0 && !DriverWorkerLeaseRequestRetire(&ctx.rx_worker, generation))
@@ -861,7 +909,7 @@ bool PcnetBringUp(NicInfo& nic, u32 iface_index)
         return false;
     }
 
-    ctx->online = true;
+    __atomic_store_n(&ctx->online, true, __ATOMIC_RELEASE);
     nic.link_up = true; // PCnet has no common, reliable v0 link-status CSR.
     nic.driver_online = true;
     nic.firmware_pending = false;
@@ -900,6 +948,23 @@ bool PcnetQuiesceAll()
     if (all_quiesced)
         g_pcnet_count = 0;
     return all_quiesced;
+}
+
+void PcnetHealthPoll()
+{
+    for (u32 i = 0; i < g_pcnet_count; ++i)
+    {
+        PcnetCtx& ctx = g_pcnet[i];
+        if (PcnetIsGone(ctx) || !AcquireOperation(ctx))
+            continue;
+        if (__atomic_load_n(&ctx.online, __ATOMIC_ACQUIRE) && ctx.io != 0)
+        {
+            const u32 raw = ReadCsrRaw32(ctx, 0);
+            if (contract::Csr0IoGone(raw))
+                PcnetMarkGone(ctx, raw, "poll");
+        }
+        ReleaseOperation(ctx);
+    }
 }
 
 } // namespace duetos::drivers::net

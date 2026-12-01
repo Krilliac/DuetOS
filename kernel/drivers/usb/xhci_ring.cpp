@@ -54,11 +54,15 @@ bool PollUntil(volatile u8* base, u64 reg_off, u32 mask, u32 match, u64 iters)
     for (u64 i = 0; i < iters; ++i)
     {
         const u32 v = ReadMmio32(base, reg_off);
+        if (v == kXhciMmioGone && match != kXhciMmioGone)
+            return false;
         if ((v & mask) == match)
             return true;
-        // tight-spin: a `pause` reduces power + signals the CPU
-        // we're in a wait loop.
+            // tight-spin: a `pause` reduces power + signals the CPU
+            // we're in a wait loop.
+#if !defined(DUETOS_HOST_TEST)
         asm volatile("pause" : : : "memory");
+#endif
     }
     return false;
 }
@@ -102,18 +106,22 @@ u64 EnqueueRingTrb(Trb* ring, u64 ring_phys, u32 slots, u32& idx, u32& cycle, u3
 
 u64 SubmitCmd(Runtime& rt, u32 type, u32 param_lo, u32 param_hi, u32 status, u32 extra_control)
 {
+    if (XhciIsControllerGone(rt))
+        return 0;
     const u64 phys = EnqueueRingTrb(rt.cmd_ring, rt.cmd_phys, rt.cmd_slots, rt.cmd_idx, rt.cmd_cycle, type, param_lo,
                                     param_hi, status, extra_control);
     if (phys == 0)
         return 0;
-    // xHCI spec §4.9.4.1: the producer MUST ensure every byte of the
-    // enqueued TRB is globally visible BEFORE the doorbell write
-    // (which is what tells the HC to fetch the new TRB). EnqueueRingTrb
-    // above writes the Cycle bit last as required, but without this
-    // store fence the doorbell can land before the entire TRB body
-    // reaches DRAM — real Intel/AMD xHCI controllers will then read
-    // a half-written TRB and hang the slot endpoint.
+        // xHCI spec §4.9.4.1: the producer MUST ensure every byte of the
+        // enqueued TRB is globally visible BEFORE the doorbell write
+        // (which is what tells the HC to fetch the new TRB). EnqueueRingTrb
+        // above writes the Cycle bit last as required, but without this
+        // store fence the doorbell can land before the entire TRB body
+        // reaches DRAM — real Intel/AMD xHCI controllers will then read
+        // a half-written TRB and hang the slot endpoint.
+#if !defined(DUETOS_HOST_TEST)
     asm volatile("sfence" ::: "memory");
+#endif
     RingDoorbell(rt, 0, 0);
     return phys;
 }

@@ -21,6 +21,7 @@
 #include "log/klog.h"
 #include "diag/log_names.h"
 #include "drivers/storage/block.h"
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_bounds.h"
 #include "fs/fat32_write_internal.h"
@@ -39,6 +40,8 @@ namespace internal_write
 // the on-disk mirror stays in sync. Returns true on success.
 bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
 {
+    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+        return false;
     // ML-06: 64-bit FAT byte-offset arithmetic so an unmasked cluster can't
     // wrap cluster*4. Mirrors exfat.cpp:361.
     const u64 byte_off = u64(cluster) * 4;
@@ -155,12 +158,10 @@ u32 AllocateFreeCluster(const Volume& v)
 // region don't leak whatever was left on disk.
 bool ZeroCluster(const Volume& v, u32 cluster)
 {
-    if (cluster < 2)
+    if (v.read_only || cluster < 2 || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     const u64 lba = u64(v.data_start_sector) + u64(cluster - 2) * u64(v.sectors_per_cluster);
-    if (v.sectors_per_cluster > sizeof(g_scratch) / 512)
-        return false;
-    VZero(g_scratch, u64(v.sectors_per_cluster) * 512);
+    VZero(g_scratch, u64(v.sectors_per_cluster) * u64(v.bytes_per_sector));
     return drivers::storage::BlockDeviceWrite(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
 }
 
@@ -748,7 +749,9 @@ bool FindEntryLbaInDir(const Volume& v, u32 first_cluster, const char* want, u64
 // has already resolved it.
 i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* buf, u64 len)
 {
-    if (v == nullptr || name == nullptr || buf == nullptr)
+    if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     if (len == 0)
         return 0;
@@ -962,7 +965,9 @@ i64 AppendInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 
 i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_size)
 {
-    if (v == nullptr || name == nullptr)
+    if (v == nullptr || v->read_only || name == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     if (new_size > 0xFFFFFFFFu)
         return -1;
@@ -1069,7 +1074,9 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || e == nullptr || buf == nullptr)
+    if (v == nullptr || v->read_only || e == nullptr || buf == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     if (len == 0)
         return 0;
@@ -1160,7 +1167,9 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 // do that explicitly via `Fat32TruncateAtPath`.
 i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, const void* buf, u64 len)
 {
-    if (v == nullptr || name == nullptr || buf == nullptr)
+    if (v == nullptr || v->read_only || name == nullptr || buf == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     if (len == 0)
         return 0;
@@ -1298,7 +1307,7 @@ i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 le
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr)
+    if (v == nullptr || v->read_only)
         return -1;
     return AppendInDir(v, v->root_cluster, name, buf, len);
 }
@@ -1307,7 +1316,7 @@ i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 le
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
     char basename[64];
@@ -1324,7 +1333,7 @@ i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* 
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
     char basename[64];
@@ -1337,7 +1346,7 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr)
+    if (v == nullptr || v->read_only)
         return -1;
     const i64 rc = TruncateInDir(v, v->root_cluster, name, new_size);
     if (rc >= 0)
@@ -1349,7 +1358,7 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
     char basename[64];
@@ -1370,7 +1379,7 @@ bool Fat32Sync(const Volume* v)
 
 i64 Fat32Trim(const Volume* v)
 {
-    if (v == nullptr)
+    if (v == nullptr || v->read_only || !ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     // Backend can't honour the hint — return 0 hinted, not an
     // error. fstrim on a spinning HDD or an AHCI HDD that doesn't

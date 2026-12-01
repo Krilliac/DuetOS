@@ -2791,18 +2791,25 @@ inside-bounds flag, and a populated DWRITE\_HIT\_TEST\_METRICS).
 STUB: GetClusterMetrics, HitTestTextPosition,
 HitTestTextRange, every range-property setter.
 
-### dinput8.dll  (~545 LOC) — `DirectInput8Create`
+### dinput8.dll  (~790 LOC) — `DirectInput8Create`
 
-**IDirectInput8W/A** — REAL: CreateDevice (keyboard / mouse via
-GUID match), EnumDevices. **IDirectInputDevice8W** — REAL:
-SetDataFormat (recognises mouse / keyboard formats), Acquire,
-Unacquire, GetDeviceState (routes to SYS_WIN_GET_KEYSTATE /
-SYS_WIN_GET_CURSOR / SYS_WIN_GET_MOUSE_DELTA). STUB: joystick /
-gamepad enumeration, force-feedback effects, polling on
-unacquired devices. The gamepad STUB is no longer blocked on a
-driver: the 4-slot HID table `dinput8` would enumerate exists and
-is readable via `SYS_GAMEPAD_STATE` (230) — see `xinput1_4.dll`
-below — it simply has not been wired to this front-end.
+**IDirectInput8W/A** — REAL: `CreateDevice` (keyboard / mouse / 4-slot
+gamepad GUIDs via `GUID_SysKeyboard`, `GUID_SysMouse`, and slot GUIDs
+matching `SYS_GAMEPAD_STATE` (230)), `EnumDevices` (`DI8DEVCLASS_ALL` /
+`DI8DEVCLASS_POINTER` / `DI8DEVCLASS_KEYBOARD` / `DI8DEVCLASS_GAMECTRL`
+and `DI8DEVTYPE_*` filters, A/W instance formatting), `GetDeviceStatus`.
+**IDirectInputDevice8W/A** — REAL: `SetDataFormat` (`c_dfDIKeyboard`,
+`c_dfDIMouse`, `c_dfDIMouse2`, `c_dfDIJoystick`, `c_dfDIJoystick2` via
+size/guid heuristics), `Acquire`, `Unacquire`, `Poll`, `GetCapabilities`
+(gamepad axes/buttons/POV caps), `GetProperty`/`SetProperty`
+(`DIPROP_RANGE` axis scaling and `DIPROP_BUFFERSIZE` / `DIPROP_DEADZONE`),
+`GetDeviceState` (routes keyboard/mouse to `SYS_WIN_GET_KEYSTATE` /
+`SYS_WIN_GET_CURSOR` / `SYS_WIN_GET_MOUSE_DELTA`, and gamepads to
+`SYS_GAMEPAD_STATE` (230) mapped into `DIJOYSTATE` / `DIJOYSTATE2` with
+host contract coverage in `tests/host/test_dinput8_gamepad.cpp`).
+`// GAP:` Force-feedback effects (`CreateEffect` / `EnumEffects` /
+`SendForceFeedbackCommand` return `DIERR_UNSUPPORTED` until an HID
+interrupt-OUT writer exists).
 
 ### xinput1_4.dll  (~127 LOC) — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
 

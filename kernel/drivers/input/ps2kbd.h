@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/result.h"
 #include "util/types.h"
 
 /*
@@ -48,6 +49,10 @@ namespace duetos::drivers::input
 /// Route ISA IRQ 1 through the IOAPIC to vector 0x21, drain the 8042
 /// data port of any leftover bytes, then unmask. Safe to call once.
 void Ps2KeyboardInit();
+
+/// Tear down the PS/2 keyboard IRQ route and clear init state so
+/// `RestartDriverDomain("drivers/input")` can cleanly re-run bring-up.
+::duetos::core::Result<void> Ps2KeyboardShutdown();
 
 /// Re-run the full controller bring-up after an ACPI S3 resume. The
 /// platform reset powered the 8042 down and IoApicInit rebuilt the

@@ -462,49 +462,18 @@ In rough priority:
    `[ext4-selftest]` / `[ntfs-selftest]` "VFS resolve verified"
    boot gates. Both walk **multi-component** paths (`/sub/file`):
    ext4 via `Ext4FindInDir`, NTFS via `NtfsFindInDir` over each
-   record's resident `$I30` index. ext4 file reads follow depth>0
-   extent trees (`MapLogicalBlock`, capped at `kMaxExtentDepth=16`).
-   NTFS large (`$INDEX_ALLOCATION`-spilled) directories are walked
-   since 2026-06-10 (multi-run runlist + `$BITMAP` gating + INDX
-   USA fixups; bounded linear scan — b-tree VCN descent is the
-   remaining GAP in `ntfs.cpp`). **Residual:** neither FS follows
-   symlinks/reparse points; ext4 htree directories are unwalked.
+   record's `$I30` index. ext4 supports 32-bit/64-bit multi-block
+   GDTs, block-straddling inodes, depth>0 extent trees (strictly
+   decreasing depth, unwritten-extent zero-fill, capped at
+   `kMaxExtentDepth=16`), classic ext2/3 direct+indirect block maps,
+   htree (`EXT4_INDEX_FL`) `dx_root`/`dx_node` lookups, and
+   `Ext4ReadSymlink`. NTFS supports `$INDEX_ALLOCATION` B-tree VCN
+   descent (cycle-guarded, self-VCN checked, run-straddling INDX
+   reads, resident & non-resident `$BITMAP` gating) and multi-run +
+   sparse streaming `$DATA` reads of arbitrary size. **Residual:**
+   automatic VFS-level symlink/reparse-point traversal and NTFS
+   compressed/encrypted `$DATA` streams remain out of scope.
    NTFS *write* is a separate item — **T7-04** below.)
-
-### Foreign-FAT interop read — explicit opt-in mount
-
-- **Residual:** `Fat32Probe` now adopts ONLY DuetOS-owned volumes
-  (BPB serial `kDuetOsVolumeId` + label `kDuetOsVolumeLabel`, via
-  `Fat32VolumeIsDuetOsOwned`). A FAT32 volume without those markers —
-  a Windows EFI System Partition, a real Linux FAT, a USB stick — is
-  recognised and logged but **not** registered, so it can never become
-  `Fat32Volume(0)` and have the boot persistence sinks write into it.
-  This closed the bare-metal vector where DuetOS wrote `KERNEL.LOG` /
-  `KERNEL.FIX` into a foreign partition.
-- **Gap:** the long-term FAT32 *interop-read* goal (mount a foreign
-  FAT read-only for `.exe` loading / data import) now needs an
-  **explicit, user-invoked, read-only mount path** that bypasses the
-  ownership gate deliberately — it must register the foreign volume at
-  an index ≥1 (never slot 0) and mark it read-only so no sink targets
-  it. Not wired at boot today; marked `// GAP:` in
-  `kernel/fs/fat32.cpp` (`Fat32Probe` foreign-volume branch).
-- **Precondition (geometry validation) for this slice:** today the
-  divide-by-zero / cluster-size safety of the FAT walkers rests on
-  `Fat32Probe`'s implicit `bytes_per_sector == 512` /
-  `sectors_per_cluster != 0` pin (fat32.cpp), which the adopt path runs
-  before any access. A foreign-volume mount that builds a `Volume`
-  without that screen would expose `ReadFatEntry` (`byte_off /
-  bytes_per_sector`) and the `offset / cluster_bytes` write-path math to
-  a divide-by-zero panic (2026-06-17 audit SEC-001/007). When this slice
-  lands, extract a single `ValidateGeometry(const Volume&)` —
-  power-of-two `bytes_per_sector ≥ 512` with `bytes_per_sector *
-  sectors_per_cluster ≤ sizeof(g_scratch)`, `sectors_per_cluster` a
-  nonzero power of two, `num_fats ≥ 1`, `fat_size_sectors ≥ 1`,
-  `root_cluster ≥ 2`, `total_sectors ≥ data_start_sector` — and call it
-  from EVERY `Volume`-building path, not just adopt. (Widening
-  `bytes_per_sector` past 512 also requires bumping `g_scratch` and the
-  `sizeof(g_scratch)/512` guards in lockstep.)
-- **Owner:** `kernel/fs/fat32.cpp`, `kernel/fs/mount.cpp`.
 
 ### Crash-dump persistence — real-hardware verification
 
@@ -529,18 +498,16 @@ In rough priority:
 
 ## Drivers
 
-### Audio — real-hardware audible + per-producer cursors
+### Audio — real-hardware audible validation
 
-- **Residual:** (1) real-hardware audible validation (no HW in
-  CI — the QEMU smoke proves the routed-codec DMA path:
-  `[audio-selftest] DMA LPIB advanced (routed, audible path)`);
-  (2) per-producer write cursors — today producers all choose
-  their own `frame_offset` and the additive `WritePcmS16Stereo`
-  path composes (saturating-add) when two writes hit the same
-  offset, but staggered-offset multi-stream needs a per-producer
-  cursor table anchored ahead of LPIB. (Saturating-add mixer +
-  explicit `WritePcmS16StereoOverwrite` for fill-the-buffer
-  producers landed.)
+- **Residual:** real-hardware audible validation (no HW in CI —
+  the QEMU smoke proves the routed-codec DMA path:
+  `[audio-selftest] DMA LPIB advanced (routed, audible path)`).
+  (LPIB-anchored per-producer write-cursor table `AudioCursorTable`
+  with `AcquireProducer` / `WritePcmProducer`, underrun catch-up,
+  stale-horizon clearing, saturating-add mixer, explicit
+  `WritePcmS16StereoOverwrite`, and HDA ADC capture routing helpers
+  `FindFirstInputPath` / `ConfigureInputPath` all landed.)
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -708,17 +675,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   `StorageError` ereport. Predicate self-tests (`[ahci/nvme-selftest] PASS
   (surprise-removal predicate)`) run unconditionally. Full rationale:
   [`security/Hardware-Safety` → Runtime hardware faults](../security/Hardware-Safety.md#runtime-hardware-faults--device-disappears-or-misbehaves-at-runtime).
-- **Residual:** (1) **Re-attach** — bringing a re-plugged drive back
-  online (re-enumerate, COMRESET / NVMe CC.EN reset, re-IDENTIFY,
-  re-register with the block layer) is unimplemented; a latched-offline
-  device stays offline until reboot. (2) **Block-layer unregister** — a
-  vanished device's `BlockDeviceRegister` handle leaks (no
-  `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
+- **Residual:** (1) **Re-attach** — bringing a re-plugged drive or USB/NIC
+  device back online (re-enumerate, COMRESET / NVMe CC.EN reset,
+  re-IDENTIFY, re-register with the block/USB/net layer) is unimplemented;
+  a latched-offline device stays offline until reboot. (2) **Block-layer
+  unregister** — a vanished device's `BlockDeviceRegister` handle leaks
+  (no `BlockDeviceUnregister` yet), so the name slot isn't reclaimed. (3) A
   **PCIe hot-plug IRQ** (Downstream Port Containment / PME) would replace
-  the once-per-beat poll, same way the VT-d fault MSI replaces
-  `VtdFaultPoll`. (4) **xHCI/USB + NIC** surprise-removal detection is not
-  yet wired — the same all-ones sentinel pattern applies and is the
-  natural next slice.
+  the periodic poll, same way the VT-d fault MSI replaces
+  `VtdFaultPoll`. (xHCI/USB + wired NIC `e1000`/`pcnet`/`rtl8125`
+  surprise-removal detection and 1 Hz `XhciHealthPoll`/`NetHealthPoll`
+  landed with `[xhci-selftest]` / `[net-selftest]` and
+  `tests/host/test_surprise_removal.cpp`.)
 
 ### Ownership write-chokepoint — populate the registry + flip to Deny
 
@@ -741,23 +709,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   at boot: zero writes fall outside an owned region under both Advisory
   and Deny** — the registry fully covers the boot write set, so Deny does
   not break the boot.
-- **Residual:** (1) register the remaining writers before flipping the
-  default — the disk installer's target (declared before it formats a
-  not-yet-owned disk), disk-backed DuetFS volumes, and the crash-dump
-  partition (panic-only). (2) Runtime soak under Advisory (boot is clean;
-  confirm steady-state app/FS writes are too) → then flip the default to
-  Advisory and finally Deny. The mechanism is proven enforceable; the
-  flip waits on installer/DuetFS registration + the runtime soak.
-
-### DuetFS superblock owner GUID (probe hardening)
-
-- **Residual:** `ProbeBlockHandle` mounts a DuetFS volume on a bare
-  superblock-magic match with no DuetOS-owner GUID. Real-world risk is
-  very low (a foreign disk would need valid DuetFS magic at the exact
-  offset), but it's inconsistent with the FAT32/exFAT ownership gates.
-- **What's needed:** add a DuetOS-owner GUID/UUID to the DuetFS
-  superblock (Rust crate) and verify it in `ProbeBlockHandle` before
-  mounting. Optional / low priority.
+- **Registration complete for all legitimate writers:** RAM scratch
+  devices auto-own on create; adopted FAT32 (`Fat32Probe`), adopted
+  exFAT (`ExfatProbe`), disk-backed DuetFS volumes (`DuetFsBoot` after
+  v9 owner-GUID verification), sane `kDuetCrashDumpTypeGuid` crash-dump
+  partitions (`GptProbe`), and the disk installer target + ESP / system
+  / crash-dump partitions (`installer::Install`, after operator
+  `INSTALL` confirmation and layout validation) all register via
+  `BlockOwnedRegionAdd`. `BlockDeviceDiscard` also routes through the
+  chokepoint, and `DiskRegionIsOwned` / `OwnedWriteRegistry` use
+  overflow-safe bounds pinned by `tests/host/test_owned_write_registry.cpp`.
+- **Residual:** runtime soak under `ownedwrite=advisory` across steady-state
+  app/FS workloads → then flip the default to Advisory and finally Deny.
 
 ### Wi-Fi regulatory + TX-power clamp (before live TX lands)
 
@@ -1386,21 +1349,18 @@ are ABI — do not reuse retired numbers.
 The kernel-side primitive is in tree for each; what's missing is
 the per-call wiring.
 
-### VirtIO — per-class polish
+### VirtIO — console multiport (residual)
 
-- **Lands:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
-  control-queue protocol); virtio-balloon inflate/deflate policy
-  (the "when do we agree to give up memory?" half — spec
-  dispatch is straightforward); virtio-input statusq for LED /
-  force-feedback delivery (eventq + EV_REL + EV_ABS already
-  landed — virtio-tablet absolute coordinates are converted to
-  `MousePacket` deltas at the driver boundary so the unified
-  one-source-of-truth pointer API stays intact);
-  IRQ wire-up across rng/net/console/balloon/input — virtio-blk
-  landed MSI-X IRQ completion + 10 in-flight request slots
-  (2026-06-10); the transport helper (`VirtioQueueMsixVectorSet`)
-  and the BME enable are shared, so per-class wire-up is now the
-  thin part. (Every per-class probe v0 + RX/TX poll tasks landed.)
+- **Residual:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
+  control-queue protocol) if a multi-channel host pipe workload
+  appears. (Per-class MSI-X IRQ wiring across `blk`, `net`, `rng`,
+  `console`, `input`, and `balloon` via shared `VirtioBindQueuesMsix`
+  with polling fallback and self-healing chunk-wakeup used-ring
+  drain; `virtio-input` `statusq` LED delivery for Num/Caps/Scroll
+  Lock plus `EV_REL` + `EV_ABS` tablet delta translation;
+  `virtio-balloon` reserve-floor inflate/deflate policy and PFN
+  dispatch; and `VirtioPciParkUnclaimed` `FAILED` + BME-off parking
+  for unclaimed classes all landed.)
 
 ---
 
@@ -1653,10 +1613,13 @@ done, it is merely written.
     - **`XInputGetKeystroke`** needs a `VK_PAD_*` keystroke queue,
       and `XInputEnable`'s "mute while unfocused" latch is not
       tracked at all.
-    - **DirectInput8 proper.** Joystick/gamepad enumeration and
-      force-feedback effects in `dinput8.dll` are still STUBs;
-      the slot table they would enumerate now exists, so this is
-      wiring rather than new driver work.
+    - **DirectInput8 force-feedback effects.** Joystick/gamepad
+      enumeration, capabilities, polling, `DIPROP_RANGE`, and
+      `GetDeviceState` in `dinput8.dll` are now wired to
+      `SYS_GAMEPAD_STATE` (230) (covered by
+      `tests/host/test_dinput8_gamepad.cpp`); only force-feedback
+      effects remain `// GAP:` until an HID interrupt-OUT writer
+      exists.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1666,13 +1629,10 @@ done, it is merely written.
     waking-vector handshake, generic `\_Sx` sleep-package decode, and
     the per-driver Suspend/Resume + veto contract in
     `kernel/power/suspend.{h,cpp}`. A full cycle is proven under QEMU +
-    SeaBIOS by `tools/test/s3-cycle-smoke.sh`. What remains:
-    - `ResumePlatform` re-MAPS MMIO as well as re-programming the
-      controllers (LapicInit / IoApicInit / HpetInit each call
-      `mm::MapMmio` again). The arena is a bump allocator with no free,
-      so every cycle leaks arena and strands cached pointers to the old
-      VA; an `s3test=1` boot faults later in the VirtIO probe. Fix by
-      splitting a re-program-only entry point out of each Init.
+    SeaBIOS by `tools/test/s3-cycle-smoke.sh`, and `ResumePlatform`
+    re-programs LAPIC / IOAPIC / HPET via `LapicResume` / `IoApicResume` /
+    `HpetResume` without re-calling `mm::MapMmio` (pinned by
+    `tests/host/test_s3_resume_mmio.cpp`). What remains:
     - NVMe / AHCI / e1000 register `PowerSuspendVeto` at attach, so a
       machine that probed them declines S3. Each needs a quiesce +
       controller re-init pair to become a participant.
@@ -1681,27 +1641,17 @@ done, it is merely written.
     - OVMF never re-enters the waking vector (SeaBIOS does), so UEFI S3
       resume is unproven.
     - S0ix is untouched.
-24. **CPU frequency scaling — EPP + idle governors.** [PARTIAL — the
-    P-state *selection* half LANDED 2026-07-29] Reading (Intel ratios,
-    AMD Zen `MSR_PSTATE_DEF` decode, APERF/MPERF effective frequency)
-    and *selecting* an operating point are both in tree: Intel HWP
-    (`IA32_HWP_REQUEST`) preferred where firmware enabled it, legacy
-    `IA32_PERF_CTL` otherwise, AMD `MSR_PSTATE_CTL` index select,
-    all behind `cpufreq=tune` + `kCapPowerTune` + a
-    platform-advertised window, never voltage, never a syscall. See
-    [Power-Management](../drivers/Power-Management.md) "CPU P-state
-    Control". What remains:
-    - **EPP / energy-performance preference.** The HWP path preserves
-      firmware's EPP and never chooses one. Needs its own policy
-      rationale before it becomes a knob.
+24. **CPU frequency scaling — idle governors & silicon proof.** [PARTIAL —
+    P-state selection (2026-07-29), clamped HWP EPP (`0..255`), and
+    `IpiCallEach` SMP broadcast LANDED] Reading, system-wide P-state
+    selection, and optional clamped EPP (`CpuFreqSetTargetWithEpp`,
+    preserving firmware EPP when omitted; `tests/host/test_cpufreq_epp.cpp`)
+    are all in tree behind `cpufreq=tune` + `kCapPowerTune` +
+    platform-advertised bounds. What remains:
     - **Enabling HWP where firmware left it off.** `IA32_PM_ENABLE`
-      bit 0 is write-once until reset, so the decision belongs with
-      the EPP work rather than with a single set-the-ratio call.
+      bit 0 is write-once until reset and stays untouched by default.
     - **Idle governors / C-state selection.** Untouched; idle stays at
       firmware default.
-    - **Broadcast to all CPUs.** `CpuFreqSetTarget` writes the MSR on
-      the calling CPU only; per-core P-state parts keep their other
-      cores unchanged.
     - **Hardware validation.** QEMU answers none of these MSRs under
       TCG or KVM, so the write path has never executed. It needs a
       real-silicon first boot.
@@ -1709,11 +1659,12 @@ done, it is merely written.
     existing `wrmsr` template; every MSR consumer now probes instead of
     predicting, and the static vendor+hypervisor gates are gone from
     thermal, cpufreq and RAPL.
-26. **Thermal + battery policy.** [dep: 25 — cleared] The CPU
-    temperature READ exists for both vendors now (AMD via SMN, still
-    unvalidated on hardware). What remains is the policy: periodic
-    resampling into the heartbeat, throttle thresholds, and battery
-    `_BST`/`_BIF` evaluation.
+26. ~~**Thermal + battery policy.**~~ LANDED. Freestanding hysteresis
+    evaluator (`kernel/drivers/power/thermal_battery_policy.h`,
+    AC-gated battery bands, TjMax-relative thermal bands + throttle
+    escalation, `tests/host/test_thermal_battery_policy.cpp`) wired into
+    `PowerInit` / `PowerSnapshotRead` / `PowerPolicyEvaluate` under the
+    `drivers/power` fault domain.
 27. ~~**TPM 2.0 — seal / unseal.**~~ LANDED (kernel tier).
     The TIS/FIFO transport, presence detection, ACPI TPM2 interface
     check, PCR extend + read, hardware RNG, and permanent refusal of the

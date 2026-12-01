@@ -85,7 +85,22 @@ pub const MAX_TOTAL_BLOCKS: u32 = CRC_TABLE_ENTRIES;
 pub const BITMAP_BITS: u32 = (BLOCK_SIZE as u32) * 8;
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"DuetFS01");
-pub const VERSION: u32 = 8;
+pub const VERSION: u32 = 9;
+
+// DuetOS-owner GUID — v9. Stamped into every DuetFS superblock by
+// mkfs and verified on every Fs::open / duetfs_probe so DuetFS matches
+// FAT32's (`kDuetOsVolumeId` + `kDuetOsVolumeLabel`) and exFAT's
+// (`kDuetOsVolumeSerial`) positive-ownership probe contract.
+// Byte-identical to `gpt::kDuetFsTypeGuid` in `kernel/fs/gpt.h`
+// (UEFI mixed-endian encoding of ASCII "DUETOSDuETOSDUET").
+pub const OWNER_GUID_BYTES: usize = 16;
+pub const DUETOS_OWNER_GUID: [u8; OWNER_GUID_BYTES] = [
+    0x54, 0x45, 0x55, 0x44, // u32 LE: 0x44554554 ("DUET")
+    0x53, 0x4F, // u16 LE: 0x4F53 ("OS")
+    0x75, 0x44, // u16 LE: 0x4475 ("Du")
+    0x45, 0x54, // u8[2] BE: ("ET")
+    0x4F, 0x53, 0x44, 0x55, 0x45, 0x54, // u8[6] BE: ("OSDUET")
+];
 
 // xattr — v8. Each node gets at most one xattr block (4 KiB) of
 // total xattr storage. The block holds a stream of
@@ -168,6 +183,8 @@ pub struct Superblock {
     pub snapshot_present: u32,
     pub snapshot_reserved: u32, // alignment + future timestamp
     pub snapshot_timestamp_ns: u64,
+    // v9 — DuetOS-ownership marker (must equal DUETOS_OWNER_GUID).
+    pub owner_guid: [u8; OWNER_GUID_BYTES],
 }
 
 #[repr(C)]

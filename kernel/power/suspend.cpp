@@ -7,7 +7,9 @@
 #include "arch/x86_64/ioapic.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
+#if !defined(DUETOS_HOST_TEST)
 #include "arch/x86_64/timer.h"
+#endif
 #include "core/panic.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
@@ -16,6 +18,13 @@
 
 namespace duetos::power
 {
+
+#if defined(DUETOS_HOST_TEST)
+namespace
+{
+void HostTestInitOrStartTimer() {}
+} // namespace
+#endif
 
 namespace
 {
@@ -93,8 +102,12 @@ void ResumePlatform()
     arch::LapicResume();
     arch::IoApicResume();
     arch::HpetResume();
+#if !defined(DUETOS_HOST_TEST)
     arch::TimerInit();
     arch::LapicTimerStartOnCurrent();
+#else
+    HostTestInitOrStartTimer();
+#endif
 }
 
 // Collect verdicts. Returns the first refusing participant's name, or
@@ -228,7 +241,11 @@ SuspendOutcome PowerSuspendToRam()
     arch::SerialWrite("[suspend] entering S3\n");
 
     u64 flags = 0;
+#if !defined(DUETOS_HOST_TEST)
     asm volatile("pushfq; pop %0; cli" : "=r"(flags)::"memory");
+#else
+    (void)flags;
+#endif
 
     arch::AcpiWakeContextGet().tss_rsp0 = arch::TssCurrentRsp0();
     const u32 slept = arch::AcpiSuspendEnter(&arch::AcpiWakeContextGet(), &EnterSleepWrite);
@@ -238,7 +255,9 @@ SuspendOutcome PowerSuspendToRam()
         // The SLP_TYP write returned. Nothing was torn down — the CPU
         // context save is a no-op if we never left — so simply restore
         // interrupts and report the platform declined.
+#if !defined(DUETOS_HOST_TEST)
         asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
+#endif
         arch::SerialWrite("[suspend] S3 declined by platform\n");
         return SuspendOutcome::PlatformDeclined;
     }
@@ -252,7 +271,9 @@ SuspendOutcome PowerSuspendToRam()
     for (u32 i = 0; i < g_participant_count; ++i)
         g_participants[i].resume();
 
+#if !defined(DUETOS_HOST_TEST)
     asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
+#endif
 
     const u32 resumes_after = ResumeCount();
     arch::SerialWrite("[suspend] resumed from S3 resume_count=");
@@ -348,5 +369,12 @@ void PowerSuspendSelfTest(bool run_live_cycle)
     arch::SerialWrite(SuspendOutcomeName(o));
     arch::SerialWrite("\n");
 }
+
+#if defined(DUETOS_HOST_TEST)
+void PowerResumePlatformForHostTest()
+{
+    ResumePlatform();
+}
+#endif
 
 } // namespace duetos::power
