@@ -1135,6 +1135,10 @@ target_sources(test_font_registry PRIVATE
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
 
+# Secondary Win32 thread stack arena reclamation, inter-slot unmapped guard
+# gaps, post-guard_taken fault isolation, and dwStackSize clamping.
+add_host_test(user_stack_guard)
+
 # PE32 (32-bit compat) vs 64-bit canonical user address-range bounds
 # enforced by CopyFromUser/CopyToUser, section/VM syscalls, and context edits.
 add_host_test(uaccess_pe32_bounds)
