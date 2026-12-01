@@ -344,6 +344,12 @@ void RegisterHeartbeatKstats()
             DeltaClampMonotonic("heap_free_count", heap_stats.free_count, prev_heap_stats.free_count);
         const u64 ctx_switches_per_sec = (beat_ticks > 0) ? (ctx_switches_delta * kTimerHz) / beat_ticks : 0;
 
+        // Hung-task detector FIRST, before any Info-level logging or
+        // status work below. Running the watchdog at the top of the beat
+        // ensures it fires even if a downstream diagnostic call stalls;
+        // HungTaskTick() takes no filesystem locks and allocates nothing.
+        ::duetos::diag::HungTaskTick();
+
         // One compound line per stat category. Keeping each line short
         // enough that grep extracts one field cleanly, and keeping the
         // category on the left so log reading is predictable.
@@ -387,13 +393,7 @@ void RegisterHeartbeatKstats()
         LogWithValue(LogLevel::Info, "kheartbeat", "health_last_scan_issues", h.last_scan_issues);
         LogWithValue(LogLevel::Info, "kheartbeat", "health_issues_total", h.issues_found_total);
 
-        // Hung-task detector. Walks the all-tasks list looking
-        // for tasks stuck in Blocked state for longer than the
-        // 30 s threshold; complements the per-CPU soft-lockup
-        // detector by catching the deadlock / lost-wakeup /
-        // dropped-signal class. Cheap when nothing is hung — one
-        // bounded list walk + zero allocations.
-        ::duetos::diag::HungTaskTick();
+        // (Hung-task detector runs at the top of the beat — see there.)
 
         // Drain any deferred fault-react reports recorded from
         // the trap handler since the previous beat. Each pending

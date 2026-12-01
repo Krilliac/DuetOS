@@ -68,37 +68,87 @@ bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
     return true;
 }
 
-// Find the lowest-numbered free cluster (FAT entry == 0), mark it
-// as EOC in BOTH FAT copies, and return its number. Returns 0 on
-// full-disk or I/O error. Capped at 1,000,000 clusters scanned so
-// a pathological volume can't spin forever.
+// Search hint for AllocateFreeCluster — the cluster after the last
+// successful allocation. Purely advisory (see the wrap logic below);
+// a stale or wrong value costs at most one extra wrapped pass and
+// never changes which clusters are considered free. Deliberately not
+// per-volume: the hint is self-correcting on the next call.
+constinit u32 g_alloc_rover = 2;
+
+// Find a free cluster (FAT entry == 0), mark it as EOC in BOTH FAT
+// copies, and return its number. Returns 0 on full-disk or I/O error.
+// Capped at 1,000,000 clusters scanned so a pathological volume can't
+// spin forever. The search starts from a rover hint and wraps, so it
+// still covers the whole FAT before declaring the volume full.
 u32 AllocateFreeCluster(const Volume& v)
 {
+    if (v.bytes_per_sector < 4 || (v.bytes_per_sector & 3u) != 0 || v.bytes_per_sector > sizeof(g_scratch))
+        return 0;
     const u32 entries_per_sector = v.bytes_per_sector / 4;
-    const u32 max_fat_entries = v.fat_size_sectors * entries_per_sector;
-    const u32 hard_cap = max_fat_entries < 1000000u ? max_fat_entries : 1000000u;
-    for (u32 cluster = 2; cluster < hard_cap; ++cluster)
+    const u64 max_fat_entries = u64(v.fat_size_sectors) * u64(entries_per_sector);
+    const u32 hard_cap = max_fat_entries < 1000000u ? static_cast<u32>(max_fat_entries) : 1000000u;
+    if (hard_cap <= 2)
+        return 0;
+
+    // Scan a FAT sector at a time from a rover hint instead of restarting
+    // at cluster 2 and re-reading the same sector 128 times per sector.
+    // The rover is only a hint: the search still wraps and covers [2, hard_cap)
+    // in full before declaring the volume full.
+    if (g_alloc_rover < 2 || g_alloc_rover >= hard_cap)
+        g_alloc_rover = 2;
+    const u32 start = g_alloc_rover;
+    bool wrapped = false;
+    u32 cluster = start;
+    while (true)
     {
-        // Some tiny fixture images leave the root directory cluster's
-        // FAT entry clear even though the BPB names it as live. Never
-        // hand it out as file data; doing so aliases file writes over
-        // the root directory and corrupts later directory walks.
-        if (cluster == v.root_cluster)
-            continue;
-        // ML-06: 64-bit FAT byte-offset arithmetic (see WriteFatEntry / exfat.cpp).
+        if (cluster >= hard_cap)
+        {
+            if (wrapped)
+                break;
+            wrapped = true;
+            cluster = 2;
+            if (start <= 2)
+                break;
+        }
+        // Once wrapped, stop where the first pass began.
+        if (wrapped && cluster >= start)
+            break;
+
         const u64 byte_off = u64(cluster) * 4;
         const u64 sec_off = byte_off / v.bytes_per_sector;
-        const u32 byte_in_sec = static_cast<u32>(byte_off % v.bytes_per_sector);
         const u64 lba = u64(v.reserved_sectors) + sec_off;
         if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
             return 0;
-        const u32 entry = LeU32(g_scratch + byte_in_sec) & 0x0FFFFFFFu;
-        if (entry == 0)
+
+        // Walk every entry that lives in the sector just read.
+        const u32 first_in_sector = static_cast<u32>(sec_off * entries_per_sector);
+        const u32 sector_end = first_in_sector + entries_per_sector;
+        u32 scan_end = sector_end < hard_cap ? sector_end : hard_cap;
+        if (wrapped && scan_end > start)
+            scan_end = start;
+        for (; cluster < scan_end; ++cluster)
         {
-            if (!WriteFatEntry(v, cluster, 0x0FFFFFFFu))
-                return 0;
-            return cluster;
+            // Some tiny fixture images leave the root directory cluster's
+            // FAT entry clear even though the BPB names it as live. Never
+            // hand it out as file data; doing so aliases file writes over
+            // the root directory and corrupts later directory walks.
+            if (cluster == v.root_cluster)
+                continue;
+            // ML-06: 64-bit FAT byte-offset arithmetic (see WriteFatEntry / exfat.cpp).
+            const u32 byte_in_sec = static_cast<u32>((u64(cluster) * 4) % v.bytes_per_sector);
+            const u32 entry = LeU32(g_scratch + byte_in_sec) & 0x0FFFFFFFu;
+            if (entry == 0)
+            {
+                // WriteFatEntry reuses g_scratch, so the cached sector is
+                // dead after this call — returning immediately is required.
+                if (!WriteFatEntry(v, cluster, 0x0FFFFFFFu))
+                    return 0;
+                g_alloc_rover = cluster + 1;
+                return cluster;
+            }
         }
+        if (cluster >= scan_end && scan_end == start && wrapped)
+            break;
     }
     return 0;
 }
@@ -332,7 +382,16 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
         run_len = 0;
     };
 
-    for (u32 step = 0; step < 65536; ++step)
+    // A legitimate chain can never have more links than the volume has
+    // data clusters — a longer walk means a self-loop or cross-linked
+    // FAT. Bound at the cluster population and fail loudly so corruption
+    // is observable at first contact rather than silently walking 65536
+    // I/O-bearing hops and returning true.
+    const u32 data_clusters = (v.sectors_per_cluster != 0 && v.total_sectors > v.data_start_sector)
+                                  ? (v.total_sectors - v.data_start_sector) / v.sectors_per_cluster
+                                  : 0;
+    const u32 hop_bound = (data_clusters != 0 && data_clusters < 65536u) ? data_clusters : 65536u;
+    for (u32 step = 0; step < hop_bound; ++step)
     {
         if (cluster < 2 || cluster >= 0x0FFFFFF8u)
         {
@@ -362,8 +421,16 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
         }
         cluster = next;
     }
+    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+    {
+        flush_run();
+        return true;
+    }
     flush_run();
-    return true;
+    core::LogWithValue(core::LogLevel::Warn, "fs/fat32",
+                       "cluster-chain walk exceeded volume cluster population (corrupt chain?) first_cluster",
+                       first_cluster);
+    return false;
 }
 
 // Find an entry by name in `dir_cluster`, returning it by value.
