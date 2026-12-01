@@ -6,6 +6,7 @@
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/zone.h"
+#include "sync/spinlock.h"
 #include "time/timekeeper.h"
 
 namespace duetos::subsystems::audio
@@ -49,6 +50,8 @@ struct State
 };
 
 constinit State g = {false, false, 0, 0, 0, 0, {}, {}};
+constinit sync::SpinLock g_mixer_lock = {};
+constinit AudioCursorTable g_cursor_table = {};
 
 const drivers::audio::AudioControllerInfo* FindHdaController()
 {
@@ -204,6 +207,11 @@ void LogPhase(const char* msg)
     // Initial state: silence in the ring, RUN clear. Whoever
     // calls Start() is responsible for having filled the buffer
     // with the audio they want to hear.
+    {
+        auto flags = sync::SpinLockAcquire(g_mixer_lock);
+        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+        sync::SpinLockRelease(g_mixer_lock, flags);
+    }
     WriteSilence();
 
     g.active = true;
@@ -269,30 +277,22 @@ duetos::u32 BufferFrames()
 
 void WriteSilence()
 {
-    if (g.pcm.virt == nullptr)
-        return;
-    auto* dst = static_cast<duetos::u8*>(g.pcm.virt);
-    for (duetos::u32 i = 0; i < kBufferBytes; ++i)
-        dst[i] = 0;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    if (g.pcm.virt != nullptr)
+    {
+        auto* dst = static_cast<duetos::u8*>(g.pcm.virt);
+        for (duetos::u32 i = 0; i < kBufferBytes; ++i)
+            dst[i] = 0;
+    }
+    if (g_cursor_table.buffer_frames == 0)
+        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+    else
+        CursorTableOnSilence(&g_cursor_table);
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
 namespace
 {
-
-// S16 saturating add. Used by the mixer path so two producers
-// writing into the same ring slot compose by sum instead of
-// stomping each other. Stays well within the S16 envelope; the
-// clip-to-INT16_MIN/MAX caps prevent the classic two-loud-streams
-// wrap-around to noise.
-inline duetos::i16 SatAddS16(duetos::i16 a, duetos::i16 b)
-{
-    duetos::i32 s = static_cast<duetos::i32>(a) + static_cast<duetos::i32>(b);
-    if (s > 32767)
-        s = 32767;
-    if (s < -32768)
-        s = -32768;
-    return static_cast<duetos::i16>(s);
-}
 
 // Master output volume (0..100 percent) + mute. Applied as a gain to each
 // producer sample at write time — the HDA DMA reads the ring directly with
@@ -308,10 +308,9 @@ bool g_muted = false;
 
 inline duetos::i16 ApplyMasterGain(duetos::i16 sample)
 {
-    const duetos::u32 vol = g_muted ? 0u : static_cast<duetos::u32>(g_master_volume);
-    if (vol >= 100u)
-        return sample;
-    return static_cast<duetos::i16>((static_cast<duetos::i32>(sample) * static_cast<duetos::i32>(vol)) / 100);
+    const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    return ApplyGainS16(sample, vol, muted);
 }
 
 } // namespace
@@ -320,6 +319,7 @@ duetos::u32 WritePcmS16Stereo(const duetos::i16* samples, duetos::u32 frame_coun
 {
     if (g.pcm.virt == nullptr || samples == nullptr || frame_count == 0)
         return 0;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
     auto* dst = static_cast<duetos::i16*>(g.pcm.virt);
     const duetos::u32 total_samples = kBufferFrames * kChannels;
     duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
@@ -331,6 +331,7 @@ duetos::u32 WritePcmS16Stereo(const duetos::i16* samples, duetos::u32 frame_coun
             cursor = (cursor + 1) % total_samples;
         }
     }
+    sync::SpinLockRelease(g_mixer_lock, flags);
     return frame_count;
 }
 
@@ -338,6 +339,7 @@ duetos::u32 WritePcmS16StereoOverwrite(const duetos::i16* samples, duetos::u32 f
 {
     if (g.pcm.virt == nullptr || samples == nullptr || frame_count == 0)
         return 0;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
     auto* dst = static_cast<duetos::i16*>(g.pcm.virt);
     const duetos::u32 total_samples = kBufferFrames * kChannels;
     duetos::u32 cursor = (frame_offset % kBufferFrames) * kChannels;
@@ -349,27 +351,83 @@ duetos::u32 WritePcmS16StereoOverwrite(const duetos::i16* samples, duetos::u32 f
             cursor = (cursor + 1) % total_samples;
         }
     }
+    sync::SpinLockRelease(g_mixer_lock, flags);
     return frame_count;
+}
+
+duetos::u32 AcquireProducer(duetos::u32 owner_tag)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    if (g_cursor_table.buffer_frames == 0)
+        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+    const duetos::u32 id = CursorTableAcquire(&g_cursor_table, owner_tag);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return id;
+}
+
+bool ReleaseProducer(duetos::u32 producer_id)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const bool ok = CursorTableRelease(&g_cursor_table, producer_id);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return ok;
+}
+
+bool ResetProducerCursor(duetos::u32 producer_id)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const bool ok = CursorTableResetProducer(&g_cursor_table, producer_id);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return ok;
+}
+
+bool GetProducerCursorInfo(duetos::u32 producer_id, AudioProducerCursorInfo* out)
+{
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const bool ok = CursorTableQuery(&g_cursor_table, producer_id, out);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return ok;
+}
+
+duetos::u32 WritePcmProducer(duetos::u32 producer_id, const duetos::i16* samples, duetos::u32 frame_count)
+{
+    if (g.pcm.virt == nullptr || samples == nullptr || frame_count == 0)
+        return 0;
+    const duetos::u32 lpib = StreamPos();
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    if (g_cursor_table.buffer_frames == 0)
+        CursorTableInit(&g_cursor_table, kBufferFrames, kDefaultLeadFrames);
+    const duetos::u8 vol = __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
+    const bool muted = __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
+    const duetos::u32 written = CursorTableWritePcm(&g_cursor_table, static_cast<duetos::i16*>(g.pcm.virt), producer_id,
+                                                    samples, frame_count, lpib, vol, muted);
+    sync::SpinLockRelease(g_mixer_lock, flags);
+    return written;
 }
 
 void AudioSetMasterVolume(duetos::u8 pct)
 {
-    g_master_volume = (pct > 100u) ? 100u : pct;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    const duetos::u8 clamped = (pct > 100u) ? 100u : pct;
+    __atomic_store_n(&g_master_volume, clamped, __ATOMIC_RELEASE);
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
 duetos::u8 AudioGetMasterVolume()
 {
-    return g_master_volume;
+    return __atomic_load_n(&g_master_volume, __ATOMIC_ACQUIRE);
 }
 
 void AudioSetMuted(bool muted)
 {
-    g_muted = muted;
+    auto flags = sync::SpinLockAcquire(g_mixer_lock);
+    __atomic_store_n(&g_muted, muted, __ATOMIC_RELEASE);
+    sync::SpinLockRelease(g_mixer_lock, flags);
 }
 
 bool AudioIsMuted()
 {
-    return g_muted;
+    return __atomic_load_n(&g_muted, __ATOMIC_ACQUIRE);
 }
 
 namespace
@@ -675,6 +733,42 @@ void SelfTest()
         if (!ow_ok)
         {
             arch::SerialWrite("[audio-selftest] FAIL overwrite replaces\n");
+            ok = false;
+        }
+
+        // Per-producer cursor table: two concurrent producers anchor ahead
+        // of LPIB and compose via saturating-add, while sequential writes
+        // from the same producer advance its cursor instead of colliding at 0.
+        WriteSilence();
+        const duetos::u32 p0 = AcquireProducer(0x101u);
+        const duetos::u32 p1 = AcquireProducer(0x202u);
+        const duetos::i16 p0_two[4] = {1000, 2000, 300, 400};
+        const duetos::i16 p1_one[2] = {500, -3000};
+        bool cursor_ok = (p0 != kInvalidProducerId && p1 != kInvalidProducerId && p0 != p1);
+        if (cursor_ok)
+        {
+            const duetos::u32 w0_first = WritePcmProducer(p0, p0_two, 1);
+            const duetos::u32 w0_second = WritePcmProducer(p0, p0_two + 2, 1);
+            const duetos::u32 w1_first = WritePcmProducer(p1, p1_one, 1);
+            AudioProducerCursorInfo info0{};
+            AudioProducerCursorInfo info1{};
+            cursor_ok = (w0_first == 1 && w0_second == 1 && w1_first == 1 && GetProducerCursorInfo(p0, &info0) &&
+                         GetProducerCursorInfo(p1, &info1) && info0.frames_written == 2 && info1.frames_written == 1);
+            if (cursor_ok)
+            {
+                const duetos::u32 anchor = (info1.write_frame + kBufferFrames - 1u) % kBufferFrames;
+                const duetos::u32 next_frame = (anchor + 1u) % kBufferFrames;
+                cursor_ok = (mix[anchor * kChannels + 0] == 1500 && mix[anchor * kChannels + 1] == -1000 &&
+                             mix[next_frame * kChannels + 0] == 300 && mix[next_frame * kChannels + 1] == 400);
+            }
+        }
+        if (p0 != kInvalidProducerId)
+            (void)ReleaseProducer(p0);
+        if (p1 != kInvalidProducerId)
+            (void)ReleaseProducer(p1);
+        if (!cursor_ok)
+        {
+            arch::SerialWrite("[audio-selftest] FAIL producer cursors\n");
             ok = false;
         }
     }

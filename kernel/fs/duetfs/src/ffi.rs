@@ -1583,7 +1583,10 @@ pub unsafe extern "C" fn duetfs_snapshot_present(desc: *const DuetFsDevice) -> c
         return c_uint::MAX;
     }
     let sb = unsafe { core::ptr::read_unaligned(block.as_ptr() as *const crate::format::Superblock) };
-    if sb.magic != crate::format::MAGIC || sb.version != crate::format::VERSION {
+    if sb.magic != crate::format::MAGIC
+        || sb.version != crate::format::VERSION
+        || sb.owner_guid != crate::format::DUETOS_OWNER_GUID
+    {
         return c_uint::MAX;
     }
     sb.snapshot_present
@@ -1629,7 +1632,10 @@ pub unsafe extern "C" fn duetfs_read_encryption_meta(
         return STATUS_IO;
     }
     let sb = unsafe { core::ptr::read_unaligned(block.as_ptr() as *const crate::format::Superblock) };
-    if sb.magic != crate::format::MAGIC || sb.version != crate::format::VERSION {
+    if sb.magic != crate::format::MAGIC
+        || sb.version != crate::format::VERSION
+        || sb.owner_guid != crate::format::DUETOS_OWNER_GUID
+    {
         return STATUS_INVALID;
     }
     if sb.encrypted != ENCRYPTED_NO && sb.encrypted != ENCRYPTED_AES_XTS_256 {

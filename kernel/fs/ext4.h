@@ -4,25 +4,19 @@
 #include "util/types.h"
 
 /*
- * DuetOS — ext4 driver, v0 probe-only shell.
+ * DuetOS — ext4 read-only filesystem driver.
  *
  * Reads LBA 2 (the 1024-byte superblock offset) of a block handle,
- * validates the ext4 magic (0xEF53 at offset 0x38 of the
- * superblock = offset 1024+56), records a few self-describing
- * fields from the superblock (block size, UUID, label), and logs
- * the result. That's the extent of v0 — no inode walk, no
- * directory enumeration, no file read.
+ * validates the ext4 magic (0xEF53 at offset 0x38 of the superblock),
+ * parses 32-bit and 64-bit multi-block group descriptors, reads
+ * inodes (including block-straddling records), walks both extent
+ * trees (depth 0..kMaxExtentDepth, unwritten-extent zero-fill) and
+ * classic ext2/3 direct+indirect block maps, resolves linear and
+ * htree (`EXT4_INDEX_FL`) directories, and reads regular files and
+ * symlink targets strictly read-only.
  *
- * Scope:
- *   - Magic probe. Confirms "this is an ext4 volume" without
- *     committing to any further parse.
- *   - One per-volume record in `g_volumes`.
- *
- * Not in scope (next slice):
- *   - Inode table walk, directory entries, file reads.
- *   - Block-group descriptor parsing.
- *   - Extents / block maps.
- *   - htree + journal awareness.
+ * Out of scope (read-only interop tier):
+ *   - Writes and journal replay.
  *
  * Context: kernel. Safe from task context (BlockDeviceRead is
  * polling synchronous).
@@ -39,13 +33,13 @@ inline constexpr u32 kMaxVolumes = 8;
 inline constexpr u16 kSuperblockMagic = 0xEF53;
 inline constexpr u64 kSuperblockLba = 2; // 1024 bytes = 2 × 512-byte sectors
 
-// Group descriptor (classic 32-byte; 64-bit FS has a 64-byte
-// variant). We pull the low-half pointers and the free counters.
+// Group descriptor (32-byte classic or 64-byte `64bit` feature
+// variant). Block pointers are combined to 64 bits.
 struct GroupDesc
 {
-    u32 block_bitmap_block;
-    u32 inode_bitmap_block;
-    u32 inode_table_block;
+    u64 block_bitmap_block;
+    u64 inode_bitmap_block;
+    u64 inode_table_block;
     u16 free_blocks_count;
     u16 free_inodes_count;
     u16 used_dirs_count;
@@ -82,12 +76,16 @@ struct Ext4DirEntry
 };
 
 inline constexpr u32 kMaxRootDirEntries = 32;
+inline constexpr u32 kInodeFlagIndex = 0x1000;
+inline constexpr u16 kInodeModeMask = 0xF000;
+inline constexpr u16 kInodeModeSymlink = 0xA000;
 
 struct Volume
 {
     u32 block_handle;
     u32 block_size; // 1024 << s_log_block_size
     u16 inode_size; // s_inode_size; 128 for ext2, 256 for ext3/4
+    u16 desc_size;  // 32 for classic GDT; 64..1024 when INCOMPAT_64BIT is set
     u64 inode_count;
     u64 block_count;
     u32 blocks_per_group;
@@ -96,8 +94,9 @@ struct Volume
     u32 feature_compat;
     u32 feature_incompat;
     u32 feature_ro_compat;
-    u32 rev_level;  // 0 = "good old", 1 = "dynamic"
-    char label[17]; // s_volume_name + NUL
+    u32 rev_level;    // 0 = "good old", 1 = "dynamic"
+    u32 hash_seed[4]; // s_hash_seed for htree directories
+    char label[17];   // s_volume_name + NUL
 
     bool group0_valid;
     GroupDesc group0;
@@ -126,59 +125,46 @@ const Volume* Ext4VolumeByIndex(u32 index);
 const Volume* Ext4VolumeByHandle(u32 block_handle);
 
 /// Read inode number `ino_num` (1-based, as on disk) from volume
-/// `v` into `*out`. Walks the block-group descriptor table to find
-/// the group, then the inode table within it, then parses the
-/// record. Returns NotFound on a zero / out-of-range inode number,
-/// IoError on a block-layer failure, InvalidArgument on geometry
-/// skew (inode straddles two blocks — not yet handled).
-///   GAP: assumes the inode record fits inside a single FS block
-///   (inode_size <= block_size and the record doesn't straddle a
-///   block boundary). True for every sane mkfs.ext4 layout; revisit
-///   if a 1KiB-block + 256B-inode image ever lands an inode across
-///   a block edge.
+/// `v` into `*out`. Walks the single- or multi-block group descriptor
+/// table (supporting both 32-byte classic and 64-byte `64bit`
+/// descriptors), then reads the inode record (including records that
+/// straddle a block boundary). Returns NotFound on a zero / out-of-range
+/// inode number, IoError on a block-layer failure.
 ::duetos::core::Result<void> Ext4ReadInode(const Volume& v, u32 ino_num, InodeInfo* out);
 
 /// Find a child named `name` directly under the root directory of
 /// `v`, filling `*out` with its directory entry (inode number +
-/// type + name). Returns NotFound if absent. Uses the cached
-/// `root_dir_entries[]` snapshot populated at probe time, so this
-/// is a linear scan over already-parsed entries.
-///   GAP: htree (hashed) directories are not walked — a large dir
-///   with the INDEX_FL flag set falls back to whatever linear
-///   entries the leaf walk captured. Revisit when htree lands.
+/// type + name). Searches the cached `root_dir_entries[]` snapshot
+/// first, then falls back to `Ext4FindInDir` over `v.root_inode`
+/// (supporting >32 entries and htree root directories).
 ::duetos::core::Result<void> Ext4FindInRoot(const Volume& v, const char* name, Ext4DirEntry* out);
 
 /// Find a child named `name` directly under the directory inode `dir`
 /// (any directory, not just root), filling `*out` with its directory
-/// entry. Reads `dir`'s data block-by-block via `Ext4ReadFile` and
-/// scans the linux_dirent records, so it works for any extent-mapped
-/// directory — this is what lets `VfsResolve` walk multi-component
-/// paths (`/sub/file`). Returns NotFound if absent.
-///   GAP: htree (hashed) directories are not walked — same limit as
-///   Ext4FindInRoot. Names longer than the `Ext4DirEntry::name`
-///   buffer (127 chars) cannot be matched.
+/// entry. Supports both extent-mapped and classic indirect-mapped
+/// directories, and descends htree (`EXT4_INDEX_FL`) `dx_root`/`dx_node`
+/// hash trees (Legacy, Half-MD4, TEA) with bounded linear fallback.
+/// Names longer than `Ext4DirEntry::name` (127 chars) cannot be matched.
 ::duetos::core::Result<void> Ext4FindInDir(const Volume& v, const InodeInfo& dir, const char* name, Ext4DirEntry* out);
 
 /// Read up to `len` bytes of regular-file data starting at byte
-/// `offset` from the extent-mapped inode `inode` on volume `v`.
-/// Writes into `buf` and reports the byte count actually read via
-/// `*out_read` (clamped to the file size). Returns InvalidArgument
-/// for a non-extent inode or bad geometry, IoError on a block read
-/// failure.
-///   GAP: extents only — classic direct/indirect block maps
-///   (ext2/3 layout, EXT4_EXTENTS_FL clear) are not read here. The
-///   modern mkfs.ext4 default is extents, so the happy path is
-///   covered; revisit for legacy images.
-///   Depth>0 extent trees are followed: when the inode's extent
-///   header has depth>0, the read path descends the interior index
-///   nodes (one covering child per level, read into a dedicated
-///   scratch buffer) until it reaches the covering leaf.
-///   GAP: descent depth is capped at kMaxExtentDepth (16) — a tree
-///   deeper than that (only reachable via corruption; real ext4
-///   trees top out near 5 levels) is treated as a miss. depth>1 is
-///   code-supported but the self-test only exercises depth-1.
+/// `offset` from `inode` on volume `v`. Supports both extent trees
+/// (depth 0..kMaxExtentDepth, strictly decreasing depth, unwritten
+/// extents zero-filled) and classic ext2/3 direct + single/double/triple
+/// indirect block maps. Writes into `buf` and reports the byte count
+/// read via `*out_read` (clamped to `inode.size_bytes`).
 ::duetos::core::Result<void> Ext4ReadFile(const Volume& v, const InodeInfo& inode, u64 offset, void* buf, u64 len,
                                           u64* out_read);
+
+/// Read the NUL-terminated target string of a symlink inode
+/// (`(inode.mode & kInodeModeMask) == kInodeModeSymlink`), supporting
+/// both inline fast symlinks (<= 60 bytes in `i_block`) and
+/// block-backed slow symlinks. Strictly read-only.
+::duetos::core::Result<void> Ext4ReadSymlink(const Volume& v, const InodeInfo& inode, char* out, u64 cap, u64* out_len);
+
+/// Clear the probed volume registry (used by fuzz harnesses and host
+/// tests so repeated probes do not saturate `kMaxVolumes`).
+void Ext4ResetRegistry();
 
 /// Boot-time sweep: probe every discovered block device. Logs
 /// the outcome for each.

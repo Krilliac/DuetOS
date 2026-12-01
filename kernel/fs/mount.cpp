@@ -127,12 +127,72 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
             g_mounts[i].block_handle = block_handle;
             g_mounts[i].mount_seq = g_mount_seq++;
             g_mounts[i].in_use = true;
+            g_mounts[i].read_only = false;
+            if (fs_type == FsType::Fat32)
+            {
+                const fat32::Volume* vol = fat32::Fat32Volume(block_handle);
+                if (vol != nullptr && vol->read_only)
+                {
+                    g_mounts[i].read_only = true;
+                }
+            }
             ++g_mount_count;
             KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
             return i;
         }
     }
     return kInvalidMountId;
+}
+
+MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx)
+{
+    if (!ValidMountPoint(mount_point) || block_handle == drivers::storage::kBlockHandleInvalid)
+    {
+        return kInvalidMountId;
+    }
+    if (VfsMountFind(mount_point) != nullptr)
+    {
+        return kInvalidMountId;
+    }
+    bool already_mounted_ro = false;
+    for (u32 i = 1; i < fat32::kMaxVolumes; ++i)
+    {
+        const fat32::Volume* existing = fat32::Fat32Volume(i);
+        if (existing != nullptr && existing->block_handle == block_handle && existing->read_only)
+        {
+            already_mounted_ro = true;
+            break;
+        }
+    }
+    u32 vol_idx = 0;
+    if (!fat32::Fat32MountForeignReadOnly(block_handle, &vol_idx))
+    {
+        return kInvalidMountId;
+    }
+    // Invariant: foreign FAT mounts must NEVER occupy slot 0.
+    if (vol_idx == 0)
+    {
+        if (!already_mounted_ro)
+        {
+            (void)fat32::Fat32ForgetVolume(block_handle);
+        }
+        return kInvalidMountId;
+    }
+    const MountId id = VfsMount(mount_point, FsType::Fat32, vol_idx);
+    if (id == kInvalidMountId)
+    {
+        if (!already_mounted_ro)
+        {
+            (void)fat32::Fat32ForgetVolume(block_handle);
+        }
+        return kInvalidMountId;
+    }
+    g_mounts[id].read_only = true;
+    if (out_volume_idx != nullptr)
+    {
+        *out_volume_idx = vol_idx;
+    }
+    return id;
 }
 
 bool VfsUmount(MountId id)

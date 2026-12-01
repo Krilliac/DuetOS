@@ -316,11 +316,18 @@ Landed 2026-07-29. Until then cpufreq was read-only because
 - **Intel HWP** (`IA32_HWP_REQUEST`, 0x774) when `CPUID.06H:EAX[7]` says
   HWP exists *and* `IA32_PM_ENABLE` bit 0 says firmware already turned
   it on. Window from `IA32_HWP_CAPABILITIES` (0x771) lowest..highest.
-  Sets min == max == desired to pin the point; EPP, the activity window
-  and the package-control bit are preserved, never chosen by us. Note
-  the unit here is an abstract *performance* value, not architecturally
-  a bus ratio — it is 1:1 with the ratio on every shipping part, but
-  `cpufreq` labels it as such rather than rendering it as MHz.
+  Sets min == max == desired to pin the point; `CpuFreqSetTarget`
+  preserves firmware's EPP while `CpuFreqSetTargetWithEpp` sets a
+  clamped `0..255` EPP hint (`cpu_sensor_math::HwpClampEpp`, tested in
+  `tests/host/test_cpufreq_epp.cpp`), preserving the activity window and
+  package-control bit. Note the unit here is an abstract *performance*
+  value, not architecturally a bus ratio — it is 1:1 with the ratio on
+  every shipping part, but `cpufreq` labels it as such rather than
+  rendering it as MHz.
+- **SMP Broadcast.** Both `CpuFreqSetTarget` and
+  `CpuFreqSetTargetWithEpp` broadcast across every online CPU via
+  `cpu::IpiCallEach` (`wait=true`) so per-core P-state and HWP domains
+  update system-wide rather than only on the calling core.
 - **Intel legacy** (`IA32_PERF_CTL`, 0x199) otherwise. Window floor is
   `IA32_PLATFORM_INFO` bits 47:40 (max-efficiency ratio), ceiling is
   `MSR_TURBO_RATIO_LIMIT` (0x1AD) bits 7:0 where the part exposes it,
@@ -352,12 +359,23 @@ the fact that a workload able to modulate the clock has a
 cross-isolation signalling channel and a Hertzbleed-class timing
 amplifier.
 
-**Surface:** `CpuFreqControlRead()` (window + mechanism + current, safe
-on any boot), `CpuFreqSetTarget(value)`, `CpuFreqTuneEnabled()`,
-`CpuFreqSetStatusName()`. Operator command: `cpufreq` shows the window,
-`cpufreq set <n>` applies one and then reports a 200 ms APERF/MPERF
-*delivered* frequency, which is a different claim from "the request
-register holds what we wrote."
+**Surface:** `CpuFreqControlRead()` (window + mechanism + current +
+`epp_supported`/`current_epp`, safe on any boot),
+`CpuFreqSetTarget(value)`, `CpuFreqSetTargetWithEpp(value, epp)`,
+`CpuFreqTuneEnabled()`, `CpuFreqSetStatusName()`. Operator command:
+`cpufreq` shows the window (and EPP when HWP is active), `cpufreq set
+<n> [epp]` applies across all online CPUs and then reports a 200 ms
+APERF/MPERF *delivered* frequency, which is a different claim from "the
+request register holds what we wrote."
+
+**Thermal & battery policy:** [`drivers/power/thermal_battery_policy.h`](../../kernel/drivers/power/thermal_battery_policy.h)
+evaluates `ThermalBand` (`Normal`/`Warm`/`Hot`/`Critical`) and
+`BatteryBand` (`Healthy`/`Low`/`Critical`, suppressed on AC online /
+charging to eliminate alert flapping) with explicit exit hysteresis,
+updated on `PowerInit()`, `PowerSnapshotRead()`, and
+`PowerPolicyEvaluate()`, and registered under fault domain
+`drivers/power` (`PowerShutdown` + `PowerInit`). Covered by
+`tests/host/test_thermal_battery_policy.cpp`.
 
 **Boot log:** `[cpufreq] ... control=<hwp|perf_ctl|amd_pstate|none>
 window=<lo>..<hi> tune=<on|off>` on every boot;
@@ -378,36 +396,28 @@ window=<lo>..<hi> tune=<on|off>` on every boot;
   nothing about delivered frequency. First-boot-on-real-hardware should
   check `cpufreq` reports a plausible window, then `cpufreq set` and
   confirm the reported APERF/MPERF *delivered* MHz moved.
-- **No EPP / energy-performance preference control.** The HWP path
-  preserves whatever EPP firmware set and never chooses one. An EPP
-  hint is a separate policy knob (Roadmap: EPP + idle governors).
 - **HWP is never enabled by DuetOS.** On a part where firmware left
   `IA32_PM_ENABLE` bit 0 clear, control falls back to legacy
-  `IA32_PERF_CTL`. Enabling HWP is write-once until reset; the decision
-  belongs with the EPP / idle-governor work.
-- **Per-CPU, not system-wide.** `CpuFreqSetTarget` writes the MSR on the
-  CPU that runs it. On Intel HWP and on parts with per-core P-states,
-  other cores keep their previous operating point; there is no
-  broadcast-to-all-CPUs path yet.
+  `IA32_PERF_CTL` (and `CpuFreqSetTargetWithEpp` refuses with
+  `Unsupported`). Enabling HWP is write-once until reset; the decision
+  belongs with idle-governor work.
 - **No idle governor / C-state selection.** Idle stays at firmware
   default.
 - **RAPL is still read-only.** Raising a power limit is a separate,
   unapproved surface — the P-state slice did not open it.
-- **No `_BST` / `_BIF` evaluation.** Battery presence yes, charge /
-  capacity / discharge rate no.
-- **No EC region reads.** Most laptop sensors (lid switch, fan RPM,
-  ambient temp) hang off the embedded controller; v0 leaves it
-  untouched.
+- **No EC region writes / thermtrip overrides.** ACPI `_BST`/`_BIF`/`_PSR`/`_LID`
+  and EC reads are live via `acpi_power.cpp` and `ec.cpp`, and periodic
+  `PowerSnapshotRead()` evaluates thermal + battery hysteresis bands;
+  legacy comments above referring to static boot-only ACPI absence apply
+  only when no ACPI power AML is present (e.g. QEMU).
 - **S3 suspend/resume: core landed, gated.** The wake trampoline, the
   CPU architectural save/restore, the FACS waking-vector handshake and
   the per-driver Suspend/Resume + veto contract are in tree (see
   "Suspend-to-RAM (S3)" below). It is REFUSED on any machine that has
   probed NVMe / AHCI / a NIC, on SMP, and under firmware that declines
   the waking vector. S4 is not modelled at all.
-- **No SCI handler.** Power button, lid, AC-plug events are dropped.
-- **Thermal is read once at boot for the snapshot.** `ThermalRead()`
-  itself resamples on every call; periodic polling into the heartbeat
-  lands when the operator surface needs it.
+- **No SCI handler.** Power button, lid, AC-plug events are polled
+  rather than interrupt-driven via `_Qxx`.
 - **AMD thermal is unvalidated on hardware.** QEMU emulates no SMN
   aperture, so only the decode math and the "reports unsupported"
   behaviour are proven. See the validation note above.
@@ -484,9 +494,9 @@ Two QEMU-specific notes, both learned the hard way:
 
 ### Known limits
 
-- `ResumePlatform` re-maps MMIO as well as re-programming the LAPIC /
-  IOAPIC / HPET. The MMIO arena is a bump allocator with no free, so
-  each cycle leaks arena; an `s3test=1` boot faults later in the VirtIO
-  probe. Tracked as Roadmap item 23.
+- `ResumePlatform` re-programs LAPIC / IOAPIC / HPET via `LapicResume` /
+  `IoApicResume` / `HpetResume` without calling `mm::MapMmio`, reusing
+  the boot-time MMIO pointers across S3 cycles (pinned by
+  `tests/host/test_s3_resume_mmio.cpp`).
 - No AP park/resume, so `PowerSuspendCheck` refuses on SMP.
 - S0ix untouched.

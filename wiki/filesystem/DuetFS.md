@@ -4,14 +4,14 @@
 >
 > **Execution context:** Kernel — process context.
 >
-> **Maturity:** v8 — per-block CRCs, symlinks, hard links, journal,
-> AES-XTS encryption, LZ4 compression, snapshots, xattrs.
+> **Maturity:** v9 — per-block CRCs, symlinks, hard links, journal,
+> AES-XTS encryption, LZ4 compression, snapshots, xattrs, DuetOS superblock owner GUID.
 
 ## Overview
 
 DuetFS is the project's **native filesystem**, written in Rust as the
 first Rust subsystem in the kernel. The on-disk format is at
-**version 8** (`format::VERSION`). The crate ships:
+**version 9** (`format::VERSION`). The crate ships:
 
 - mkfs (format an empty image)
 - create / unlink (files + directories)
@@ -28,6 +28,7 @@ first Rust subsystem in the kernel. The on-disk format is at
 - **AES-XTS-256 encryption + Argon2id KDF** (v6) — whole-volume, SB plaintext (`crypto.rs`)
 - **snapshots** (v7) — single frozen-metadata slot with allocator pinning (`snapshot.rs`)
 - **xattrs** (v8) — one xattr block per node (`xattr.rs`)
+- **DuetOS superblock owner GUID** (v9) — `owner_guid: [u8; 16]` stamped with `DUETOS_OWNER_GUID` (matching `gpt::kDuetFsTypeGuid`) by `mkfs` and enforced on every `Fs::open` / `duetfs_probe` / `ProbeBlockHandle`, plus `BlockOwnedRegionAdd` on disk-backed mount
 - **LZ4 compression** primitives (`compress.rs`)
 - mounted at `/duetfs` from boot via `DuetFsBoot`
 - **on-disk auto-mount**: every kernel block-device handle holding a valid superblock is mounted at `/disks/duetfs<N>` (disabled under an emulator — see "Known limits (v8)" below)
@@ -77,16 +78,17 @@ though it is not yet active on the live mount path.)
 - `cmake/DuetOSRust.cmake` — shared CMake helper used by the aggregate Rust staticlib.
 - `rust-toolchain.toml` — pinned nightly (rust-src + x86_64-unknown-none target).
 
-## On-disk format (v8)
+## On-disk format (v9)
 
 All multi-byte integers are little-endian. Magic = `"DuetFS01"`,
-version = 8. The fixed-region layout has grown a journal (v5), a
-snapshot slot (v7), and per-node xattr storage (v8) since v3:
+version = 9. The fixed-region layout has grown a journal (v5), a
+snapshot slot (v7), per-node xattr storage (v8), and a DuetOS owner
+GUID (v9) since v3:
 
 ```
 Block 0          Superblock {
                    magic              u64  = "DuetFS01" (0x3130534674657544)
-                   version            u32  = 8
+                   version            u32  = 9
                    block_size         u32  = 4096
                    total_blocks       u32
                    node_count         u32  = 64
@@ -109,6 +111,7 @@ Block 0          Superblock {
                    snapshot_present   u32
                    snapshot_reserved  u32
                    snapshot_timestamp_ns u64
+                   owner_guid[16]     u8   = DUETOS_OWNER_GUID (v9; matches gpt::kDuetFsTypeGuid)
                  }
 
 Block 1          Free-block bitmap (1 bit per FS block, LSB-first
@@ -227,7 +230,7 @@ side reads `src/ffi.rs`.
 
 | Function | Purpose |
 |---|---|
-| `duetfs_probe(dev)` | Return 1 if the device holds a valid v8 superblock (`Fs::open` requires `version == VERSION`). |
+| `duetfs_probe(dev)` | Return 1 if the device holds a valid v9 superblock (`Fs::open` requires `version == VERSION`, valid `sb_crc32`, and `owner_guid == DUETOS_OWNER_GUID`). |
 | `duetfs_mkfs(dev)` | Format the device. Wipes superblock + bitmap + node table; creates the root dir. |
 | `duetfs_lookup(dev, path, path_max, out)` | Resolve a path; fill `LookupResult{kind, node_id, size_bytes, child_count}`. |
 | `duetfs_read_file(dev, node_id, off, dst, dst_max, out_copied)` | Copy file bytes into `dst`. |

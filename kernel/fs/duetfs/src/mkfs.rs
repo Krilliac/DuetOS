@@ -130,6 +130,8 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         snapshot_present: crate::format::SNAPSHOT_PRESENT_NO,
         snapshot_reserved: 0,
         snapshot_timestamp_ns: 0,
+        // v9 — DuetOS-ownership GUID verified on every open / probe.
+        owner_guid: crate::format::DUETOS_OWNER_GUID,
     };
     sb.sb_crc32 = compute_sb_crc(&sb);
 

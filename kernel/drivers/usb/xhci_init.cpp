@@ -21,6 +21,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "debug/probes.h"
 #include "diag/cleanroom_trace.h"
 #include "log/klog.h"
 #include "util/result.h"
@@ -173,6 +174,8 @@ void HidPollEntry(void* raw)
     ::duetos::sched::SchedExemptCurrentFromHungTask();
     for (;;)
     {
+        if (XhciIsControllerGone(rt) || XhciCheckControllerGone(rt, "hid-poll"))
+            break;
         // Drain every event currently available, then sleep.
         Trb e{};
         while (TryReadEvent(rt, &e))
@@ -270,9 +273,9 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
     auto* mmio = static_cast<volatile u8*>(h.mmio_virt);
     const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
     const u8 caplen = u8(cap_word & 0xFF);
-    if (caplen < 0x20)
+    if (cap_word == kXhciMmioGone || caplen < 0x20)
     {
-        arch::SerialWrite("[xhci] caplen below spec minimum, skipping\n");
+        arch::SerialWrite("[xhci] caplen below spec minimum or MMIO gone, skipping\n");
         return false;
     }
     volatile u8* op = OpBase(h, caplen);
@@ -497,6 +500,11 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
             for (u64 j = 0; j < 1'000'000; ++j)
             {
                 const u32 cur = ReadMmio32(op, portsc_off);
+                if (cur == kXhciMmioGone)
+                {
+                    portsc = cur;
+                    break;
+                }
                 if ((cur & kPortScPr) == 0 && (cur & kPortScPed) != 0)
                 {
                     portsc = cur;
@@ -763,10 +771,57 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
 } // namespace
 
 
+void XhciSurpriseRemovalSelfTest()
+{
+    const bool ok = !XhciStatusGone(0) && !XhciStatusGone(kStsHcHalted) && XhciStatusGone(kXhciMmioGone) &&
+                    XhciStatusGone(kXhciUsbStsHse) && XhciStatusGone(kXhciUsbStsHce) &&
+                    !XhciPortDeviceGone(kPortScCcs | kPortScPed) && XhciPortDeviceGone(0) &&
+                    XhciPortDeviceGone(kXhciMmioGone);
+    if (!ok)
+    {
+        arch::SerialWrite("[xhci] self-test FAILED: surprise-removal predicate misclassified\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x74C1u);
+    }
+    else
+    {
+        arch::SerialWrite("[xhci-selftest] PASS (surprise-removal predicate)\n");
+    }
+}
+
+void XhciHealthPoll()
+{
+    for (u32 i = 0; i < g_controller_count; ++i)
+    {
+        if (!g_controllers[i].init_ok)
+            continue;
+        Runtime& rt = g_poll_rt[i];
+        if (XhciIsControllerGone(rt) || rt.op == nullptr)
+            continue;
+        if (XhciCheckControllerGone(rt, "poll"))
+            continue;
+        for (u32 d = 0; d < kMaxDevicesTotal; ++d)
+        {
+            DeviceState& dev = g_devices[d];
+            if (!dev.in_use || XhciIsDeviceGone(dev) || dev.ctrlr_idx != i || dev.port_num == 0)
+                continue;
+            const u64 portsc_off = 0x400 + u64(dev.port_num - 1) * 0x10;
+            const u32 portsc = ReadMmio32(rt.op, portsc_off);
+            if (portsc == kXhciMmioGone)
+            {
+                XhciMarkControllerGone(rt, portsc, "poll-portsc");
+                break;
+            }
+            if (XhciPortDeviceGone(portsc))
+                XhciMarkDeviceGone(dev, portsc, "poll");
+        }
+    }
+}
+
 void XhciInit()
 {
     KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciInit");
     XhciDescriptorSelfTest();
+    XhciSurpriseRemovalSelfTest();
     if (g_init_done)
         return;
     g_init_done = true;
@@ -832,6 +887,12 @@ void XhciInit()
         }
         const u32 cap_word = ReadMmio32(mmio, kCapHciVersion);
         const u8 caplen = u8(cap_word & 0xFF);
+        if (XhciIsControllerGone(g_poll_rt[i]) || cap_word == kXhciMmioGone)
+        {
+            c.init_ok = false;
+            c.noop_ok = false;
+            continue;
+        }
         if (caplen < 0x20)
         {
             any_stuck = true;

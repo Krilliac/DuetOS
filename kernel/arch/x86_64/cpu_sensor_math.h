@@ -270,22 +270,49 @@ constexpr u32 HwpCapLowest(u64 caps)
     return static_cast<u32>((caps >> 24) & 0xFFu);
 }
 
+/// Clamp an Energy-Performance Preference hint into the architectural
+/// 8-bit IA32_HWP_REQUEST.EPP range [0..255]. 0 favours maximum
+/// performance; 255 favours maximum energy efficiency. Clamping prevents
+/// truncation wrap-around (e.g. passing 256 silently becoming 0 = max
+/// turbo preference) if a caller supplies an out-of-range EPP value.
+constexpr u8 HwpClampEpp(i32 epp)
+{
+    if (epp <= 0)
+        return 0;
+    if (epp >= 255)
+        return 255;
+    return static_cast<u8>(epp);
+}
+
+/// Extract the Energy-Performance Preference (EPP) byte from
+/// IA32_HWP_REQUEST (bits 31:24).
+constexpr u32 HwpRequestEpp(u64 request)
+{
+    return static_cast<u32>((request >> 24) & 0xFFu);
+}
+
 /// Splice minimum / maximum / desired performance into IA32_HWP_REQUEST,
-/// preserving the Energy-Performance Preference (31:24), the activity
-/// window (41:32) and the package-control bit (42) that firmware or a
-/// previous request already established.
-///
-/// EPP is deliberately NOT a parameter. Setting min == max == desired
-/// pins the operating point outright, which is the whole of what this
-/// surface promises; an EPP hint is a separate policy knob that would
-/// need its own justification (see Roadmap: EPP + idle governors).
-constexpr u64 HwpRequestWithPerf(u64 current, u32 min_perf, u32 max_perf, u32 desired)
+/// preserving the activity window (41:32), package-control bit (42),
+/// and upper reserved bits. When `set_epp` is true, bits 31:24 are set
+/// to `HwpClampEpp(epp)`; when `set_epp` is false, the existing firmware
+/// or prior EPP in bits 31:24 is preserved unchanged.
+constexpr u64 HwpRequestWithPerfAndEpp(u64 current, u32 min_perf, u32 max_perf, u32 desired, bool set_epp, i32 epp)
 {
     constexpr u64 kPerfFieldsMask = 0x00FFFFFFULL; // bits 23:0
+    constexpr u64 kEppFieldMask = 0xFF000000ULL;   // bits 31:24
     u64 fields = static_cast<u64>(min_perf & 0xFFu);
     fields |= static_cast<u64>(max_perf & 0xFFu) << 8;
     fields |= static_cast<u64>(desired & 0xFFu) << 16;
-    return (current & ~kPerfFieldsMask) | fields;
+    if (!set_epp)
+        return (current & ~kPerfFieldsMask) | fields;
+    fields |= static_cast<u64>(HwpClampEpp(epp)) << 24;
+    return (current & ~(kPerfFieldsMask | kEppFieldMask)) | fields;
+}
+
+/// Convenience wrapper preserving firmware EPP (bits 31:24).
+constexpr u64 HwpRequestWithPerf(u64 current, u32 min_perf, u32 max_perf, u32 desired)
+{
+    return HwpRequestWithPerfAndEpp(current, min_perf, max_perf, desired, false, 0);
 }
 
 /// Read back the desired-performance field so a write can be VERIFIED

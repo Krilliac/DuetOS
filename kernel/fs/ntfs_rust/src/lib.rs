@@ -232,7 +232,7 @@ fn find_resident_file_name(rec: &[u8], rec_size: usize, out: &mut DuetosNtfsFile
         return false;
     }
     let first_attr_off = load_u16_le(rec, 0x14) as usize;
-    if first_attr_off >= rec_size {
+    if first_attr_off < 0x18 || first_attr_off >= rec_size {
         return false;
     }
     let mut off = first_attr_off;
@@ -248,21 +248,25 @@ fn find_resident_file_name(rec: &[u8], rec_size: usize, out: &mut DuetosNtfsFile
             return false;
         }
         let len = load_u32_le(rec, off + 4) as usize;
-        if len == 0 || off.saturating_add(len) > rec_size {
+        if len < 0x10 || off.saturating_add(len) > rec_size {
             return false;
         }
         if ty == NTFS_ATTR_TYPE_FILE_NAME && rec[off + 8] == 0 {
+            if len < 0x18 {
+                return false;
+            }
             let val_len = load_u32_le(rec, off + 0x10) as usize;
             let val_off = load_u16_le(rec, off + 0x14) as usize;
             // $FILE_NAME value layout has a 0x42-byte fixed prefix
             // before the UTF-16 name bytes. The name length field
             // (UTF-16 code units, u8) lives at +0x40 of the value.
-            if val_len >= 0x42 && val_off + val_len <= len {
+            if val_len >= 0x42 && val_off >= 0x18 && val_off.saturating_add(val_len) <= len {
                 let value_start = off + val_off;
+                let value_end = value_start + val_len;
                 let units = rec[value_start + 0x40];
                 let utf16_off = value_start + 0x42;
                 let utf16_bytes = (units as usize) * 2;
-                if utf16_off.saturating_add(utf16_bytes) <= rec_size {
+                if utf16_off.saturating_add(utf16_bytes) <= value_end {
                     out.utf16_offset = utf16_off as u32;
                     out.utf16_units = units;
                     out.ok = 1;
@@ -302,26 +306,39 @@ fn parse_runlist_entry(buf: &[u8], prev_lcn: u64, out: &mut DuetosNtfsRunlistEnt
     if buf.len() < total {
         return false;
     }
-    // Length is an unsigned little-endian integer.
+    // Length is an unsigned little-endian integer (must be non-zero).
     let mut length: u64 = 0;
     for i in 0..len_bytes {
         length |= (buf[1 + i] as u64) << (i * 8);
+    }
+    if length == 0 {
+        return false;
     }
     // LCN delta is a signed little-endian integer (two's complement).
     // lcn_bytes == 0 indicates a sparse run (no LCN field on disk).
     let (lcn, is_sparse) = if lcn_bytes == 0 {
         (0u64, true)
     } else {
-        let mut delta: i64 = 0;
+        let mut delta_u: u64 = 0;
         for i in 0..lcn_bytes {
-            delta |= (buf[1 + len_bytes + i] as i64) << (i * 8);
+            delta_u |= (buf[1 + len_bytes + i] as u64) << (i * 8);
         }
-        // Sign-extend from `lcn_bytes` bytes.
-        let sign_bit = 1i64 << (lcn_bytes * 8 - 1);
-        if delta & sign_bit != 0 {
-            delta |= !((1i64 << (lcn_bytes * 8)) - 1);
-        }
-        let new_lcn = (prev_lcn as i64).wrapping_add(delta) as u64;
+        // Sign-extend from `lcn_bytes` bytes. Guard `lcn_bytes < 8` so
+        // an 8-byte signed delta never triggers a 64-bit shift overflow.
+        let delta: i64 = if lcn_bytes < 8 {
+            let bits = lcn_bytes * 8;
+            let sign_bit = 1u64 << (bits - 1);
+            if delta_u & sign_bit != 0 {
+                (delta_u | (!0u64 << bits)) as i64
+            } else {
+                delta_u as i64
+            }
+        } else {
+            delta_u as i64
+        };
+        let Some(new_lcn) = prev_lcn.checked_add_signed(delta) else {
+            return false;
+        };
         (new_lcn, false)
     };
     out.length_clusters = length;
@@ -753,5 +770,61 @@ mod tests {
         let buf = [0x99u8, 0, 0, 0, 0, 0, 0, 0, 0];
         let mut e = DuetosNtfsRunlistEntry::default();
         assert!(!parse_runlist_entry(&buf, 0, &mut e));
+    }
+
+    #[test]
+    fn runlist_8byte_negative_delta_does_not_overflow_shift() {
+        // header 0x81: 1-byte length (4), 8-byte signed LCN delta (-10).
+        let mut buf = [0u8; 10];
+        buf[0] = 0x81;
+        buf[1] = 4;
+        buf[2..10].copy_from_slice(&(-10i64).to_le_bytes());
+        let mut e = DuetosNtfsRunlistEntry::default();
+        assert!(parse_runlist_entry(&buf, 50, &mut e));
+        assert_eq!(e.length_clusters, 4);
+        assert_eq!(e.lcn, 40);
+        assert_eq!(e.is_sparse, 0);
+        assert_eq!(e.bytes_consumed, 10);
+        assert_eq!(e.ok, 1);
+    }
+
+    #[test]
+    fn runlist_negative_resulting_lcn_rejects() {
+        // prev_lcn = 5, delta = -10 -> underflow must reject.
+        let buf = [0x11u8, 0x04, 0xF6];
+        let mut e = DuetosNtfsRunlistEntry::default();
+        assert!(!parse_runlist_entry(&buf, 5, &mut e));
+    }
+
+    #[test]
+    fn runlist_zero_length_rejects() {
+        let buf = [0x11u8, 0x00, 0x05];
+        let mut e = DuetosNtfsRunlistEntry::default();
+        assert!(!parse_runlist_entry(&buf, 0, &mut e));
+    }
+
+    #[test]
+    fn file_name_walker_rejects_short_attr_header_without_panic() {
+        // Crafted $FILE_NAME attribute whose total length is only 16 bytes
+        // (< 0x18 resident header) right at the end of the MFT record.
+        let mut rec = [0u8; 1024];
+        rec[0..4].copy_from_slice(NTFS_FILE_RECORD_MAGIC);
+        let attr_off = 1024 - 16;
+        rec[0x14..0x16].copy_from_slice(&(attr_off as u16).to_le_bytes());
+        rec[attr_off..attr_off + 4].copy_from_slice(&NTFS_ATTR_TYPE_FILE_NAME.to_le_bytes());
+        rec[attr_off + 4..attr_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        rec[attr_off + 8] = 0; // resident
+        let mut span = DuetosNtfsFileNameSpan::default();
+        assert!(!find_resident_file_name(&rec, 1024, &mut span));
+    }
+
+    #[test]
+    fn file_name_walker_rejects_name_exceeding_val_len() {
+        let mut rec = make_mft_record(true, false);
+        // Set name_length to 200 UTF-16 units (400 bytes), far beyond val_len (0x42 + 10).
+        let body = 0x38 + 24;
+        rec[body + 0x40] = 200;
+        let mut span = DuetosNtfsFileNameSpan::default();
+        assert!(!find_resident_file_name(&rec, 1024, &mut span));
     }
 }

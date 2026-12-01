@@ -222,10 +222,11 @@ const fat32::Volume* FindBootSlotVolume()
     {
         const fat32::Volume* v = fat32::Fat32Volume(i);
         fat32::DirEntry entry;
-        if (v != nullptr && fat32::Fat32LookupPath(v, bs::kSlotStateFilePath, &entry))
+        if (v != nullptr && !v->read_only && fat32::Fat32LookupPath(v, bs::kSlotStateFilePath, &entry))
             return v;
     }
-    return fat32::Fat32Volume(0);
+    const fat32::Volume* v0 = fat32::Fat32Volume(0);
+    return (v0 != nullptr && !v0->read_only) ? v0 : nullptr;
 }
 
 bool PersistSlotState(const fat32::Volume* vol, const boot_slot::State& state)
@@ -363,6 +364,27 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
     specs[2].attributes = 0;
     specs[2].name_utf16le = crash_name;
 
+    // All preconditions and layout checks have passed, and the caller
+    // already verified the operator's literal "INSTALL" confirmation.
+    // Snapshot the owned-write registry and guard all speculative
+    // installer registrations with RAII rollback so any failure before
+    // Install() finishes leaves zero permanent whole-disk allow-list
+    // entries behind (Hardware-Safety.md).
+    struct OwnedRegionRollbackGuard
+    {
+        u64 snap;
+        bool active;
+        ~OwnedRegionRollbackGuard()
+        {
+            if (active)
+                storage::BlockOwnedRegionRollback(snap);
+        }
+        void Commit() { active = false; }
+    };
+    OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), true};
+
+    storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
+
     if (!gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3))
     {
         core::Log(core::LogLevel::Error, "fs/installer", "Install: GptInitDisk failed");
@@ -390,6 +412,13 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
         core::Log(core::LogLevel::Error, "fs/installer", "Install: PartitionBlockDeviceCreate failed");
         return Status::PartitionRegisterFailed;
     }
+
+    // Register the newly-created partition handles so partition-relative
+    // format/mount/crash-dump writes pass the chokepoint on both the
+    // partition handle and the parent disk handle.
+    storage::BlockOwnedRegionAdd(esp_handle, 0, kEspSectors, "installer-esp");
+    storage::BlockOwnedRegionAdd(sys_handle, 0, sys_last - sys_first + 1, "installer-system");
+    storage::BlockOwnedRegionAdd(crash_handle, 0, kCrashDumpSectors, "installer-crashdump");
 
     if (!fat32::Fat32Format(esp_handle, kEspSectors))
     {
@@ -525,6 +554,7 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
     out_report->crashdump_last_lba = crash_last;
     out_report->staged_slot = static_cast<u32>(staged);
 
+    owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");
     return Status::Ok;
 }
