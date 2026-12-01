@@ -1534,3 +1534,10 @@ add_host_test(alt_tab_hud)
 # Desktop daily-driver app search/filter, Notes inline find, status bar,
 # and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
 add_host_test(files_search_filter)
+
+# Browser TabStrip model, active-index preservation, cycling, and horizontal
+# overflow scroll layout/hit-testing (apps/browser/tab_strip.{h,cpp}).
+add_host_test(browser_tab_strip)
+target_sources(test_browser_tab_strip PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+)
