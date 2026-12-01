@@ -60,14 +60,16 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
                      static_cast<u64>(out->packet_type));
         diag::RecordErr(diag::Layer::Eapol, "key-parse-bad-pkt", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
                         out->packet_type, 0, 0);
+        *out = {};
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
     }
-    if (kEapolHdrBytes + static_cast<u32>(out->body_length) > len)
+    if (out->body_length < kEapolKeyFixedBytes || kEapolHdrBytes + static_cast<u32>(out->body_length) > len)
     {
         KLOG_WARN_2V("net/wireless/eapol", "parse: truncated body", "body_length", static_cast<u64>(out->body_length),
                      "frame_len", static_cast<u64>(len));
         diag::RecordErr(diag::Layer::Eapol, "key-parse-trunc", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
                         out->body_length, len, 0);
+        *out = {};
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
     }
 
@@ -100,6 +102,7 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
                      static_cast<u64>(out->key_data_len), "body_length", static_cast<u64>(out->body_length));
         diag::RecordErr(diag::Layer::Eapol, "key-parse-data-trunc",
                         static_cast<u32>(::duetos::core::ErrorCode::Corrupt), out->key_data_len, out->body_length, 0);
+        *out = {};
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
     }
     out->key_data = body + off;
@@ -114,7 +117,7 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
 
 ::duetos::core::Result<void> EapolKeyBuild(const EapolKeyFrame& f, u8* out_buf, u32 cap, u32* out_len)
 {
-    if (out_buf == nullptr || out_len == nullptr)
+    if (out_buf == nullptr || out_len == nullptr || (f.key_data_len > 0 && f.key_data == nullptr))
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     const u32 body_len = kEapolKeyFixedBytes + f.key_data_len;
     const u32 frame_len = kEapolHdrBytes + body_len;
@@ -214,6 +217,8 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
 
     // Build a working copy of the entire EAPOL frame (header + body)
     // with the MIC field zeroed per IEEE 802.11-2020 §12.7.2.
+    if (frame[1] != kEapolPacketTypeKey)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
     u8 work[kEapolHdrBytes + kEapolKeyFixedBytes + kEapolKeyDataMaxBytes];
     const u32 body_len = ReadBe16(frame, 2);
     if (body_len < kEapolKeyFixedBytes || body_len > kEapolKeyFixedBytes + kEapolKeyDataMaxBytes ||

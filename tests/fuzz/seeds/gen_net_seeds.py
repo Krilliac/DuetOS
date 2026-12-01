@@ -173,6 +173,75 @@ def seed_tcp() -> bytes:
     return bytes(eth(0x0800) + ipv4(6, bytes(tcp)))
 
 
+def seed_tcp_opts() -> bytes:
+    # TCP SYN with MSS + SACK-Permitted + Timestamps + WScale options.
+    opts = bytes([
+        0x02, 0x04, 0x05, 0xB4,              # MSS = 1460
+        0x04, 0x02,                          # SACK-Permitted
+        0x08, 0x0A, 0, 0, 0, 1, 0, 0, 0, 0,  # Timestamps
+        0x01,                                # NOP
+        0x03, 0x03, 0x07,                    # WScale = 7
+    ])
+    tcp = bytearray(20) + opts
+    struct.pack_into(">H", tcp, 0, 23456)
+    struct.pack_into(">H", tcp, 2, 80)
+    struct.pack_into(">I", tcp, 4, 0x10203040)
+    tcp[12] = ((20 + len(opts)) // 4) << 4
+    tcp[13] = 0x02                            # SYN
+    struct.pack_into(">H", tcp, 14, 4096)
+    ph = SRC_IP + DST_IP + struct.pack(">BBH", 0, 6, len(tcp))
+    struct.pack_into(">H", tcp, 16, inet_checksum(ph + bytes(tcp)))
+    return bytes(eth(0x0800) + ipv4(6, bytes(tcp)))
+
+
+def seed_dns_reply() -> bytes:
+    # RFC 1035 DNS reply with QDCOUNT=1, ANCOUNT=1, compressed answer 0xC0 0x0C.
+    qname = b"\x07example\x03com\x00"
+    dns = bytearray(12)
+    struct.pack_into(">HHHHHH", dns, 0, 0x1234, 0x8180, 1, 1, 0, 0)
+    dns += qname + struct.pack(">HH", 1, 1)
+    dns += bytes([0xC0, 0x0C]) + struct.pack(">HHIH", 1, 1, 60, 4) + bytes([93, 184, 216, 34])
+    udp = bytearray(8) + dns
+    struct.pack_into(">HHHH", udp, 0, 53, 53000, len(udp), 0)
+    return bytes(eth(0x0800) + ipv4(17, bytes(udp)))
+
+
+def seed_dhcp_offer() -> bytes:
+    # Minimal BOOTP/DHCP OFFER frame (UDP 67 -> 68) with magic cookie + options.
+    bootp = bytearray(240)
+    bootp[0] = 2                              # BOOTREPLY
+    bootp[1] = 1                              # Ethernet
+    bootp[2] = 6                              # hlen
+    struct.pack_into(">I", bootp, 4, 0x44554554)
+    bootp[16:20] = DST_IP                     # yiaddr
+    bootp[28:34] = bytes([0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE])
+    bootp[236:240] = bytes([0x63, 0x82, 0x53, 0x63])
+    opts = bytes([
+        53, 1, 2,                             # DHCP OFFER
+        54, 4, 10, 0, 2, 2,                   # Server ID
+        1, 4, 255, 255, 255, 0,               # Subnet mask
+        3, 4, 10, 0, 2, 2,                    # Router
+        6, 4, 10, 0, 2, 3,                    # DNS
+        51, 4, 0, 0, 0x0E, 0x10,              # Lease 3600s
+        255,                                  # END
+    ])
+    payload = bytes(bootp) + opts
+    udp = bytearray(8) + payload
+    struct.pack_into(">HHHH", udp, 0, 67, 68, len(udp), 0)
+    return bytes(eth(0x0800) + ipv4(17, bytes(udp)))
+
+
+def seed_ntp_reply() -> bytes:
+    # 48-byte NTPv4 server reply (LI=0, VN=4, Mode=4, Stratum=2).
+    ntp = bytearray(48)
+    ntp[0] = (0 << 6) | (4 << 3) | 4
+    ntp[1] = 2
+    struct.pack_into(">II", ntp, 40, 0xEC000000, 0)
+    udp = bytearray(8) + ntp
+    struct.pack_into(">HHHH", udp, 0, 123, 32123, len(udp), 0)
+    return bytes(eth(0x0800) + ipv4(17, bytes(udp)))
+
+
 def main():
     out = sys.argv[1] if len(sys.argv) > 1 else "corpus/net"
     os.makedirs(out, exist_ok=True)
@@ -181,6 +250,10 @@ def main():
         "icmp.bin": seed_icmp(),
         "udp.bin": seed_udp(),
         "tcp.bin": seed_tcp(),
+        "tcp_opts.bin": seed_tcp_opts(),
+        "dns_reply.bin": seed_dns_reply(),
+        "dhcp_offer.bin": seed_dhcp_offer(),
+        "ntp_reply.bin": seed_ntp_reply(),
         "ipv6_icmp6.bin": seed_ipv6_icmp6(),
         "ipv6_udp.bin": seed_ipv6_udp(),
         "ipv6_tcp.bin": seed_ipv6_tcp(),

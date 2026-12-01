@@ -163,24 +163,31 @@ u8 DhcpMessageType(const OutboundDatagram& datagram)
 
 void DispatchDnsResponse(const OutboundDatagram& request)
 {
-    assert(request.payload_len >= 2);
-    std::array<u8, 28> response{};
+    assert(request.payload_len >= 17);
+    const u32 qsec_len = static_cast<u32>(request.payload_len) - 12u;
+    assert(12u + qsec_len + 16u <= 512u);
+    std::array<u8, 512> response{};
     response[0] = request.payload[0];
     response[1] = request.payload[1];
     response[2] = 0x81;
     response[3] = 0x80;
-    response[7] = 1; // ANCOUNT
-    response[12] = 0xC0;
-    response[13] = 0x0C;
-    response[15] = 1; // A
-    response[17] = 1; // IN
-    response[23] = 4; // RDLENGTH
-    response[24] = 203;
-    response[25] = 0;
-    response[26] = 113;
-    response[27] = 9;
+    response[5] = 1; // QDCOUNT = 1
+    response[7] = 1; // ANCOUNT = 1
+    // Echo the queried Question section at offset 12 so the compressed
+    // Answer pointer (0xC0 0x0C) points strictly backward to the QNAME.
+    std::memcpy(response.data() + 12, request.payload.data() + 12, qsec_len);
+    const u32 ans = 12u + qsec_len;
+    response[ans + 0] = 0xC0;
+    response[ans + 1] = 0x0C;
+    response[ans + 3] = 1;  // A
+    response[ans + 5] = 1;  // IN
+    response[ans + 11] = 4; // RDLENGTH
+    response[ans + 12] = 203;
+    response[ans + 13] = 0;
+    response[ans + 14] = 113;
+    response[ans + 15] = 9;
     g_dns_responses.fetch_add(1, std::memory_order_relaxed);
-    NetUdpDispatch(request.iface_index, request.dst_ip, kDnsPort, request.src_port, response.data(), response.size());
+    NetUdpDispatch(request.iface_index, request.dst_ip, kDnsPort, request.src_port, response.data(), ans + 16u);
 }
 
 void DispatchNtpResponse(const OutboundDatagram& request)

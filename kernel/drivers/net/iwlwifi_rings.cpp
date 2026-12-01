@@ -91,7 +91,7 @@ void TfdEntrySet(IwlTfd& e, mm::PhysAddr phys, u32 len)
 
 void Mmio32Write(const NicInfo& n, u32 off, u32 v)
 {
-    if (n.mmio_virt == nullptr)
+    if (n.mmio_virt == nullptr || static_cast<u64>(off) + sizeof(u32) > n.mmio_size)
         return;
     *reinterpret_cast<volatile u32*>(static_cast<u8*>(n.mmio_virt) + off) = v;
     diag::Record(diag::Layer::Rings, "csr-w", off, v, 0, 0, "iwl");
@@ -99,7 +99,7 @@ void Mmio32Write(const NicInfo& n, u32 off, u32 v)
 
 [[maybe_unused]] u32 Mmio32Read(const NicInfo& n, u32 off)
 {
-    if (n.mmio_virt == nullptr)
+    if (n.mmio_virt == nullptr || static_cast<u64>(off) + sizeof(u32) > n.mmio_size)
         return 0xFFFFFFFFu;
     const u32 v = *reinterpret_cast<volatile u32*>(static_cast<u8*>(n.mmio_virt) + off);
     diag::Record(diag::Layer::Rings, "csr-r", off, v, 0, 0, "iwl");
@@ -161,6 +161,7 @@ void PopulateRbdRing(IwlRxRing& rx, mm::PhysAddr data_pool_base)
         KLOG_WARN_A(::duetos::core::LogArea::Wireless, "drivers/net/iwlwifi_rings", "Init: null state pointer");
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
+    FreeAllRings();
     *state = {};
     KLOG_INFO_A2V(::duetos::core::LogArea::Wireless, "drivers/net/iwlwifi_rings", "rings init", "tx_queues",
                   static_cast<::duetos::u64>(kIwlNumTxQueues), "tx_ring_size",
@@ -333,6 +334,23 @@ void PopulateRbdRing(IwlRxRing& rx, mm::PhysAddr data_pool_base)
     }
 
     IwlTxRing& q = state->tx_queues[queue_id];
+    if (q.virt_base == nullptr || q.size == 0 || (q.size & (q.size - 1)) != 0 || q.head >= q.size || q.tail >= q.size)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "drivers/net/iwlwifi_rings", "SubmitTx: bad ring state for q",
+                     static_cast<u64>(queue_id));
+        return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
+    }
+    // Keep one sentinel slot free so head == tail unambiguously means empty
+    // and live in-flight TFDs are never overwritten.
+    const u32 next_head = (q.head + 1) % q.size;
+    if (next_head == q.tail)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Wireless, "drivers/net/iwlwifi_rings", "SubmitTx: TX ring full for q",
+                     static_cast<u64>(queue_id));
+        diag::RecordErr(diag::Layer::Tx, "tx-ring-full", static_cast<u32>(::duetos::core::ErrorCode::Busy), queue_id,
+                        q.head, q.tail);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Busy};
+    }
     diag::RecordOk(diag::Layer::Tx, "tx-submit-intent", queue_id, frame_len, q.head);
 
     // Copy frame into the queue's scratch buffer.
@@ -349,7 +367,7 @@ void PopulateRbdRing(IwlRxRing& rx, mm::PhysAddr data_pool_base)
 
     // Advance head + ring the TX doorbell. HBUS_TARG_WRPTR encodes
     // (queue_id << 8) | new_wptr in a single 32-bit MMIO write.
-    q.head = (q.head + 1) % q.size;
+    q.head = next_head;
     Mmio32Write(n, kHbusTargWrptr, (queue_id << 8) | q.head);
     ++q.doorbell_count;
     diag::RecordOk(diag::Layer::Tx, "tx-doorbell", queue_id, q.head, frame_len);
@@ -366,6 +384,8 @@ u32 IwlRingsApplyTxCompletions(IwlRingState* state, u32 queue_id, u32 chip_rdptr
     if (state == nullptr || queue_id >= kIwlNumTxQueues || !state->initialized)
         return 0;
     IwlTxRing& q = state->tx_queues[queue_id];
+    if (q.size == 0 || (q.size & (q.size - 1)) != 0 || q.head >= q.size || q.tail >= q.size)
+        return 0;
     // Chip's RDPTR is 9-bit modular per iwl-prph.h; mask down to
     // our 256-entry ring index. `chip_rdptr == ~0u` is the canary
     // returned by Mmio32Read on a missing MMIO mapping — treat as
@@ -390,18 +410,24 @@ u32 IwlRingsApplyTxCompletions(IwlRingState* state, u32 queue_id, u32 chip_rdptr
         diag::RecordOk(diag::Layer::Tx, "tx-poll-stuck", queue_id, q.head, q.stuck_polls);
         return 0;
     }
+    // Reject out-of-window hardware read pointers: a hostile or wedged chip
+    // reporting a rdptr outside (tail, head] must not falsely reclaim all
+    // pending TX descriptors.
+    const u32 outstanding = (q.head - q.tail) & mask;
+    const u32 advance = (chip - q.tail) & mask;
+    if (advance > outstanding)
+    {
+        ++q.stuck_polls;
+        diag::RecordErr(diag::Layer::Tx, "tx-poll-bad-rdptr", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                        queue_id, chip, q.head);
+        return 0;
+    }
     u32 reclaimed = 0;
     while (q.tail != chip)
     {
         q.tail = (q.tail + 1) & mask;
         ++q.completion_count;
         ++reclaimed;
-        // Safety net: a malformed chip RDPTR could otherwise let
-        // tail run past head (which would later make the ring
-        // think it has a full 256 slots outstanding when in fact
-        // it has 1). Stop at head and warn.
-        if (q.tail == q.head)
-            break;
     }
     q.stuck_polls = 0;
     diag::RecordOk(diag::Layer::Tx, "tx-poll-reclaim", queue_id, reclaimed, q.tail);

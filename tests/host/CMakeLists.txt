@@ -1200,6 +1200,69 @@ set_property(
     TARGET test_net_security_hardening
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
 )
+
+# Phase 3 Track 2: DNS compression-loop/spoofing, DHCP/NTP/ICMP(v6)/HTTP
+# smuggling, NIC DMA ring contracts (RTL8125/iwlwifi), BT HID reassembly,
+# and EAPOL parser hardening under ASan+UBSan.
+add_host_test(net_dns_nic_hardening)
+target_compile_definitions(
+    test_net_dns_nic_hardening
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_compile_options(
+    test_net_dns_nic_hardening
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_dns_nic_hardening
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_dns_nic_hardening
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_net_dns_nic_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi_rings.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_net_dns_nic_hardening duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_net_dns_nic_hardening
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_dns_nic_hardening
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)

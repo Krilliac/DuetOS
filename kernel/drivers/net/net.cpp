@@ -733,7 +733,7 @@ bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
 // slot rather than all feeding index 0.
 u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
 {
-    if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations))
+    if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations) || !E1000AcquireOperation(ctx))
         return 0;
     u32 drained = 0;
     for (u32 checked = 0; checked < kE1000RxRingSlots; ++checked)
@@ -776,7 +776,10 @@ u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
             ctx.rx_bytes += len;
             ++drained;
         }
-        // Release the descriptor back to the controller.
+        // Release the descriptor back to the controller. Restore the canonical
+        // DMA buffer address on every recycle so a buggy or hostile device
+        // cannot redirect subsequent RX writes outside this slot's buffer.
+        d.addr = ctx.rx_buf_dma.phys + u64(slot) * kE1000RxBufBytes;
         d.length = 0;
         d.checksum = 0;
         d.status = 0;
@@ -786,6 +789,7 @@ u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
         ctx.rx_tail = slot;
         E1000Write(ctx, kE1000RegRdt, slot);
     }
+    E1000ReleaseOperation(ctx);
     return drained;
 }
 

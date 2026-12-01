@@ -101,10 +101,13 @@ struct NetState
     mm::PhysAddr rx_frame_phys[kRxFrames];
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
+    u32 rx_posted_mask;
     sched::WaitQueue rx_wait;
     u8 irq_vector;
     u64 irq_notifications;
 };
+
+static_assert(contract::kRxSlots <= 32, "rx_posted_mask must cover all RX slots");
 
 constinit NetState g_net = {
     .operations = {},
@@ -136,6 +139,7 @@ constinit NetState g_net = {
     .rx_frame_phys = {},
     .rx_buffer_phys = {},
     .rx_buffer_virt = {},
+    .rx_posted_mask = 0,
     .rx_wait = {},
     .irq_vector = 0,
     .irq_notifications = 0,
@@ -347,6 +351,7 @@ void ClearRuntimeFields(NetState& state)
         state.rx_buffer_phys[i] = mm::kNullFrame;
         state.rx_buffer_virt[i] = nullptr;
     }
+    state.rx_posted_mask = 0;
     state.irq_vector = 0;
     state.irq_notifications = 0;
 }
@@ -549,11 +554,14 @@ bool ReadActivation(NetState& state, u64 negotiated_features, VirtioNetActivatio
 
 void PostRxDescriptor(NetState& state, u16 descriptor)
 {
+    if (descriptor >= contract::kRxSlots)
+        return;
     VirtqDesc* const descriptors = const_cast<VirtqDesc*>(state.rxq.desc);
     descriptors[descriptor].addr = state.rx_buffer_phys[descriptor];
     descriptors[descriptor].len = contract::kRxBufferBytes;
     descriptors[descriptor].flags = kVirtqDescWrite;
     descriptors[descriptor].next = 0;
+    state.rx_posted_mask |= (1u << descriptor);
     VirtioQueuePublish(&state.layout, &state.rxq, descriptor);
 }
 
@@ -641,13 +649,31 @@ u32 DrainRx(NetState& state, u32 budget)
             (void)driver_lifetime::DriverOperationGateClose(&state.operations);
             break;
         }
+        // Reject duplicate or unposted RX completions: a hostile device
+        // reporting the same descriptor id twice would alias an in-flight
+        // buffer and corrupt ring ownership.
+        const u32 slot_bit = (head < contract::kRxSlots) ? (1u << head) : 0u;
+        if (slot_bit == 0u || (state.rx_posted_mask & slot_bit) == 0u)
+        {
+            MarkDeviceFaulted(state);
+            (void)driver_lifetime::DriverOperationGateClose(&state.operations);
+            break;
+        }
+        state.rx_posted_mask &= ~slot_bit;
         if (inspection.disposition == contract::RxDisposition::Deliver)
         {
-            const auto* const header = reinterpret_cast<const contract::NetHeader*>(state.rx_buffer_virt[head]);
+            // Snapshot the virtio-net header out of DMA memory once so a
+            // hostile device cannot mutate offload metadata between check
+            // and stack delivery.
+            contract::NetHeader header{};
+            const volatile u8* const raw = state.rx_buffer_virt[head];
+            u8* const dst = reinterpret_cast<u8*>(&header);
+            for (u32 i = 0; i < sizeof(contract::NetHeader); ++i)
+                dst[i] = raw[i];
             // No checksum/GSO/mergeable-buffer feature is negotiated. Treat
             // nonzero offload metadata as a hostile device completion rather
             // than handing an incomplete frame to the shared stack.
-            if (contract::HeaderIsSupported(*header))
+            if (contract::HeaderIsSupported(header))
             {
                 // No driver lock is held across stack ingress.
                 stack::NetStackInjectRx(state.stack_binding, state.rx_buffer_virt[head] + sizeof(contract::NetHeader),
@@ -953,7 +979,8 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
     // Queue setup publishes physical addresses into device registers while
     // BME remains off. Every failure from here uses reset+BME-off rollback.
     g_net.dma_armed = true;
-    if (!VirtioQueueSetup(&g_net.layout, &g_net.rxq, 0, contract::kRxSlots) ||
+    if (!VirtioQueueSetup(&g_net.layout, &g_net.rxq, 0, contract::kRxSlots) || g_net.rxq.queue_size == 0 ||
+        g_net.rxq.queue_size > contract::kRxSlots ||
         !VirtioQueueSetup(&g_net.layout, &g_net.txq, 1, kVirtqDefaultSize) || g_net.txq.queue_size < 2 ||
         !AllocatePacketBuffers(g_net))
     {
