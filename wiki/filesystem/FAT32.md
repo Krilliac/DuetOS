@@ -58,6 +58,33 @@ Cluster chains are walked through the FAT (file allocation table) in
 the standard manner. The driver reads the FAT in 4 KiB chunks
 (matching NVMe's natural granularity).
 
+## Geometry Validation & Foreign-FAT Read-Only Interop Mount
+
+Every FAT32 volume-building and I/O path validates BPB geometry through the
+freestanding `ValidateGeometry` predicate in
+[`kernel/fs/fat32_geometry.h`](../../kernel/fs/fat32_geometry.h):
+
+- `bytes_per_sector` is a power of two `>= 512` and matches the underlying block device's native sector size.
+- `sectors_per_cluster` is a nonzero power of two and `bytes_per_sector * sectors_per_cluster <= sizeof(g_scratch)` (checked in 64-bit arithmetic to prevent 32-bit wraparound).
+- `reserved_sectors >= 1`, `num_fats >= 1`, `fat_size_sectors >= 1`, `root_cluster >= 2`.
+- `reserved_sectors + num_fats * fat_size_sectors` fits in `u32` (`ComputeDataStartSector`) and equals `data_start_sector`.
+- `total_sectors >= data_start_sector` (prevents `u32` underflow in cluster-count math).
+
+Boot auto-adoption (`Fat32Probe`) remains strictly **inert-by-default**: only
+volumes carrying both DuetOS ownership markers (`kDuetOsVolumeId` +
+`kDuetOsVolumeLabel`, verified via `Fat32VolumeIsDuetOsOwned`) are registered as
+writable volumes and added to `BlockOwnedRegionAdd`.
+
+For deliberate interop reads of foreign media (Windows ESP, Linux FAT, USB
+sticks), use the explicit opt-in read-only helpers:
+`Fat32MountForeignReadOnly(block_handle, &idx)` or
+`VfsMountForeignFat32ReadOnly(mount_point, block_handle, &idx)`. Both:
+
+1. Run full `ValidateGeometry` before touching the FAT or directory chains.
+2. Always register at a volume slot `>= 1` (**never slot 0**, even when no DuetOS-owned volume is present), so `Fat32Volume(0)` and boot persistence sinks can never target a foreign partition.
+3. Mark `Volume::read_only = true` (and `MountEntry::read_only = true`), causing every FAT32 write, create, delete, truncate, mkdir, rmdir, rename, replace, and TRIM entry point to refuse immediately.
+4. Never call `BlockOwnedRegionAdd`, keeping the block-layer owned-write chokepoint closed on the foreign partition.
+
 ## Known Limits / GAPs
 
 - **In-place + offset-write + append + create + delete + rename write paths

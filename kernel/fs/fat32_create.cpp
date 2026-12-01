@@ -20,6 +20,7 @@
 
 #include "log/klog.h"
 #include "drivers/storage/block.h"
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "fs/fat32_write_internal.h"
 #include "mm/kheap.h"
@@ -276,7 +277,9 @@ void EncodeLfnFragment(const char* chunk, u32 chunk_len, u8 ordinal, bool is_las
 
 i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* buf, u64 len)
 {
-    if (v == nullptr || name == nullptr)
+    if (v == nullptr || v->read_only || name == nullptr)
+        return -1;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
     if (buf == nullptr && len != 0)
         return -1;
@@ -284,8 +287,6 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         return -1;
 
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (v->sectors_per_cluster > sizeof(g_scratch) / 512)
-        return -1;
 
     // Decide which directory-entry layout to use: plain SFN (fast
     // path for clean 8.3 uppercase names) or LFN sequence + SFN
@@ -470,7 +471,9 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
 
 bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
 {
-    if (v == nullptr || name == nullptr)
+    if (v == nullptr || v->read_only || name == nullptr)
+        return false;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     struct FindCtx
     {
@@ -713,7 +716,7 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr)
+    if (v == nullptr || v->read_only)
         return -1;
     return CreateInDir(v, v->root_cluster, name, buf, len);
 }
@@ -722,7 +725,7 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
     char basename[64];
@@ -735,7 +738,7 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr)
+    if (v == nullptr || v->read_only)
         return false;
     if (!DeleteInDir(v, v->root_cluster, name))
         return false;
@@ -755,7 +758,7 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
         return false;
     u32 parent_cluster = 0;
     char basename[64];
@@ -771,7 +774,9 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
+        return false;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     u32 parent_cluster = 0;
     char basename[64];
@@ -808,7 +813,9 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || path == nullptr)
+    if (v == nullptr || v->read_only || path == nullptr)
+        return false;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     u32 parent_cluster = 0;
     char basename[64];
@@ -834,7 +841,8 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || final_path == nullptr || staging_path == nullptr || (buf == nullptr && len != 0))
+    if (v == nullptr || v->read_only || final_path == nullptr || staging_path == nullptr ||
+        (buf == nullptr && len != 0))
         return Fat32ReplaceStatus::Invalid;
 
     const char* final_key = final_path;
@@ -952,7 +960,7 @@ bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_pa
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
-    if (v == nullptr || src_path == nullptr || dst_path == nullptr)
+    if (v == nullptr || v->read_only || src_path == nullptr || dst_path == nullptr)
         return false;
 
     // Resolve src — must exist + be a regular file.

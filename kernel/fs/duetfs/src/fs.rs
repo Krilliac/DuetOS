@@ -13,13 +13,15 @@ use crate::crc32::crc32;
 use crate::crc_table::CrcTable;
 use crate::format::{
     Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_TABLE_BLOCKS, CRC_TABLE_LBA, DATA_LBA, DIR_MAX_CHILDREN,
-    INVALID_NODE_ID, JOURNAL_BLOCKS, JOURNAL_LBA, MAGIC, MAX_INLINE_EXTENTS, NAME_MAX, NODES_PER_BLOCK, NODE_COUNT,
-    NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, NODE_TABLE_BLOCKS, NODE_TABLE_LBA,
-    ROOT_NODE_ID, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
+    DUETOS_OWNER_GUID, INVALID_NODE_ID, JOURNAL_BLOCKS, JOURNAL_LBA, MAGIC, MAX_INLINE_EXTENTS, NAME_MAX,
+    NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE,
+    NODE_TABLE_BLOCKS, NODE_TABLE_LBA, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA,
+    SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug))]
 pub enum FsError {
     Io,
     NotFound,
@@ -165,6 +167,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             || sb.snapshot_blocks != SNAPSHOT_BLOCKS
             || sb.data_lba != DATA_LBA
             || sb.total_blocks > dev.block_count()
+            || sb.owner_guid != DUETOS_OWNER_GUID
         {
             return Err(FsError::Invalid);
         }
@@ -425,6 +428,7 @@ fn read_superblock(block: &[u8]) -> Superblock {
         snapshot_present: crate::format::SNAPSHOT_PRESENT_NO,
         snapshot_reserved: 0,
         snapshot_timestamp_ns: 0,
+        owner_guid: [0; OWNER_GUID_BYTES],
     };
     let raw = unsafe {
         core::slice::from_raw_parts_mut(
@@ -479,5 +483,144 @@ mod tests {
             DATA_LBA,
             DATA_LBA + 8,
         ));
+    }
+
+    struct VecBlockDev {
+        blocks: alloc::vec::Vec<[u8; BLOCK_SIZE]>,
+        read_only: bool,
+    }
+
+    impl VecBlockDev {
+        fn new(count: usize) -> Self {
+            Self {
+                blocks: alloc::vec![[0u8; BLOCK_SIZE]; count],
+                read_only: false,
+            }
+        }
+    }
+
+    impl BlockDevice for VecBlockDev {
+        fn block_count(&self) -> u32 {
+            self.blocks.len() as u32
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.read_only
+        }
+
+        fn read_block(&self, lba: u32, dst: &mut [u8]) -> Result<(), crate::block_dev::BlockError> {
+            let idx = lba as usize;
+            if idx >= self.blocks.len() || dst.len() != BLOCK_SIZE {
+                return Err(crate::block_dev::BlockError::OutOfRange);
+            }
+            dst.copy_from_slice(&self.blocks[idx]);
+            Ok(())
+        }
+
+        fn write_block(&mut self, lba: u32, src: &[u8]) -> Result<(), crate::block_dev::BlockError> {
+            if self.read_only {
+                return Err(crate::block_dev::BlockError::ReadOnly);
+            }
+            let idx = lba as usize;
+            if idx >= self.blocks.len() || src.len() != BLOCK_SIZE {
+                return Err(crate::block_dev::BlockError::OutOfRange);
+            }
+            self.blocks[idx].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn mkfs_stamps_owner_guid_and_open_enforces_it() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+
+        // Freshly formatted volume carries DUETOS_OWNER_GUID and opens cleanly.
+        {
+            let fs = Fs::open(&mut dev).expect("fresh DuetFS v9 should open");
+            assert_eq!(fs.superblock().version, VERSION);
+            assert_eq!(fs.superblock().owner_guid, DUETOS_OWNER_GUID);
+        }
+
+        // Tamper owner_guid AND recompute a valid superblock CRC32: a foreign
+        // volume matching magic + layout + CRC without DUETOS_OWNER_GUID must
+        // still be refused with FsError::Invalid.
+        let mut sb_block = dev.blocks[SUPERBLOCK_LBA as usize];
+        let mut sb = read_superblock(&sb_block);
+        sb.owner_guid[0] ^= 0xFF;
+        sb.sb_crc32 = 0;
+        sb.sb_crc32 = compute_sb_crc(&sb);
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                (&sb as *const Superblock).cast::<u8>(),
+                core::mem::size_of::<Superblock>(),
+            )
+        };
+        sb_block[..raw.len()].copy_from_slice(raw);
+        dev.blocks[SUPERBLOCK_LBA as usize] = sb_block;
+
+        assert!(matches!(Fs::open(&mut dev), Err(FsError::Invalid)));
+
+        // Restore owner_guid + CRC, then corrupt a field without updating CRC
+        // to verify CRC mismatch still reports FsError::Corrupt.
+        sb.owner_guid = DUETOS_OWNER_GUID;
+        sb.sb_crc32 = 0;
+        sb.sb_crc32 = compute_sb_crc(&sb);
+        let raw_ok = unsafe {
+            core::slice::from_raw_parts(
+                (&sb as *const Superblock).cast::<u8>(),
+                core::mem::size_of::<Superblock>(),
+            )
+        };
+        sb_block[..raw_ok.len()].copy_from_slice(raw_ok);
+        dev.blocks[SUPERBLOCK_LBA as usize] = sb_block;
+        assert!(Fs::open(&mut dev).is_ok());
+
+        dev.blocks[SUPERBLOCK_LBA as usize][core::mem::offset_of!(Superblock, free_blocks)] ^= 0x01;
+        assert!(matches!(Fs::open(&mut dev), Err(FsError::Corrupt)));
+    }
+
+    #[test]
+    fn old_v8_superblock_version_is_rejected() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+        let mut sb_block = dev.blocks[SUPERBLOCK_LBA as usize];
+        let mut sb = read_superblock(&sb_block);
+        sb.version = 8;
+        sb.sb_crc32 = 0;
+        sb.sb_crc32 = compute_sb_crc(&sb);
+        let raw = unsafe {
+            core::slice::from_raw_parts(
+                (&sb as *const Superblock).cast::<u8>(),
+                core::mem::size_of::<Superblock>(),
+            )
+        };
+        sb_block[..raw.len()].copy_from_slice(raw);
+        dev.blocks[SUPERBLOCK_LBA as usize] = sb_block;
+        assert!(matches!(Fs::open(&mut dev), Err(FsError::Invalid)));
+    }
+
+    #[test]
+    fn file_roundtrip_and_clean_fsck_on_v9_volume() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+        let mut fs = Fs::open(&mut dev).expect("open v9");
+        let dir_id = fs.create_dir(ROOT_NODE_ID, b"etc").expect("mkdir /etc");
+        let file_id = fs.create_file(dir_id, b"motd").expect("create /etc/motd");
+        let payload = b"DuetFS v9 owner-GUID verified\n";
+        let wrote = fs.write_at(file_id, 0, payload).expect("write");
+        assert_eq!(wrote as usize, payload.len());
+
+        let mut buf = [0u8; 64];
+        let got = fs.read_at(file_id, 0, &mut buf).expect("read");
+        assert_eq!(&buf[..got as usize], payload);
+
+        let report = fs.fsck(false).expect("fsck");
+        assert_eq!(report.leaked_blocks, 0);
+        assert_eq!(report.missing_blocks, 0);
+        assert_eq!(report.orphan_nodes, 0);
+        assert_eq!(report.bad_extents, 0);
+        assert_eq!(report.block_crc_mismatch, 0);
+        assert_eq!(report.link_count_mismatch, 0);
     }
 }

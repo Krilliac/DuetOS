@@ -471,41 +471,6 @@ In rough priority:
    symlinks/reparse points; ext4 htree directories are unwalked.
    NTFS *write* is a separate item — **T7-04** below.)
 
-### Foreign-FAT interop read — explicit opt-in mount
-
-- **Residual:** `Fat32Probe` now adopts ONLY DuetOS-owned volumes
-  (BPB serial `kDuetOsVolumeId` + label `kDuetOsVolumeLabel`, via
-  `Fat32VolumeIsDuetOsOwned`). A FAT32 volume without those markers —
-  a Windows EFI System Partition, a real Linux FAT, a USB stick — is
-  recognised and logged but **not** registered, so it can never become
-  `Fat32Volume(0)` and have the boot persistence sinks write into it.
-  This closed the bare-metal vector where DuetOS wrote `KERNEL.LOG` /
-  `KERNEL.FIX` into a foreign partition.
-- **Gap:** the long-term FAT32 *interop-read* goal (mount a foreign
-  FAT read-only for `.exe` loading / data import) now needs an
-  **explicit, user-invoked, read-only mount path** that bypasses the
-  ownership gate deliberately — it must register the foreign volume at
-  an index ≥1 (never slot 0) and mark it read-only so no sink targets
-  it. Not wired at boot today; marked `// GAP:` in
-  `kernel/fs/fat32.cpp` (`Fat32Probe` foreign-volume branch).
-- **Precondition (geometry validation) for this slice:** today the
-  divide-by-zero / cluster-size safety of the FAT walkers rests on
-  `Fat32Probe`'s implicit `bytes_per_sector == 512` /
-  `sectors_per_cluster != 0` pin (fat32.cpp), which the adopt path runs
-  before any access. A foreign-volume mount that builds a `Volume`
-  without that screen would expose `ReadFatEntry` (`byte_off /
-  bytes_per_sector`) and the `offset / cluster_bytes` write-path math to
-  a divide-by-zero panic (2026-06-17 audit SEC-001/007). When this slice
-  lands, extract a single `ValidateGeometry(const Volume&)` —
-  power-of-two `bytes_per_sector ≥ 512` with `bytes_per_sector *
-  sectors_per_cluster ≤ sizeof(g_scratch)`, `sectors_per_cluster` a
-  nonzero power of two, `num_fats ≥ 1`, `fat_size_sectors ≥ 1`,
-  `root_cluster ≥ 2`, `total_sectors ≥ data_start_sector` — and call it
-  from EVERY `Volume`-building path, not just adopt. (Widening
-  `bytes_per_sector` past 512 also requires bumping `g_scratch` and the
-  `sizeof(g_scratch)/512` guards in lockstep.)
-- **Owner:** `kernel/fs/fat32.cpp`, `kernel/fs/mount.cpp`.
-
 ### Crash-dump persistence — real-hardware verification
 
 - **Residual:** an unforced panic on an installed laptop is the
@@ -740,23 +705,18 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   at boot: zero writes fall outside an owned region under both Advisory
   and Deny** — the registry fully covers the boot write set, so Deny does
   not break the boot.
-- **Residual:** (1) register the remaining writers before flipping the
-  default — the disk installer's target (declared before it formats a
-  not-yet-owned disk), disk-backed DuetFS volumes, and the crash-dump
-  partition (panic-only). (2) Runtime soak under Advisory (boot is clean;
-  confirm steady-state app/FS writes are too) → then flip the default to
-  Advisory and finally Deny. The mechanism is proven enforceable; the
-  flip waits on installer/DuetFS registration + the runtime soak.
-
-### DuetFS superblock owner GUID (probe hardening)
-
-- **Residual:** `ProbeBlockHandle` mounts a DuetFS volume on a bare
-  superblock-magic match with no DuetOS-owner GUID. Real-world risk is
-  very low (a foreign disk would need valid DuetFS magic at the exact
-  offset), but it's inconsistent with the FAT32/exFAT ownership gates.
-- **What's needed:** add a DuetOS-owner GUID/UUID to the DuetFS
-  superblock (Rust crate) and verify it in `ProbeBlockHandle` before
-  mounting. Optional / low priority.
+- **Registration complete for all legitimate writers:** RAM scratch
+  devices auto-own on create; adopted FAT32 (`Fat32Probe`), adopted
+  exFAT (`ExfatProbe`), disk-backed DuetFS volumes (`DuetFsBoot` after
+  v9 owner-GUID verification), sane `kDuetCrashDumpTypeGuid` crash-dump
+  partitions (`GptProbe`), and the disk installer target + ESP / system
+  / crash-dump partitions (`installer::Install`, after operator
+  `INSTALL` confirmation and layout validation) all register via
+  `BlockOwnedRegionAdd`. `BlockDeviceDiscard` also routes through the
+  chokepoint, and `DiskRegionIsOwned` / `OwnedWriteRegistry` use
+  overflow-safe bounds pinned by `tests/host/test_owned_write_registry.cpp`.
+- **Residual:** runtime soak under `ownedwrite=advisory` across steady-state
+  app/FS workloads → then flip the default to Advisory and finally Deny.
 
 ### Wi-Fi regulatory + TX-power clamp (before live TX lands)
 

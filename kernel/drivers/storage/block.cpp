@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "drivers/storage/owned_write_registry.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "util/saturating.h"
@@ -349,19 +350,9 @@ u64 BlockWriteGuardDenyCount()
 // ---- Owned-region write chokepoint (allow-list) ----
 namespace
 {
-struct OwnedRegion
-{
-    u32 handle; // kBlockHandleInvalid = every device
-    u64 first_lba;
-    u64 count;
-    const char* tag;
-    bool valid;
-};
-constexpr u64 kMaxOwnedRegions = 32;
-constinit OwnedRegion g_owned_regions[kMaxOwnedRegions] = {};
-constinit u64 g_owned_region_count = 0;
-constinit WriteGuardMode g_owned_write_mode = WriteGuardMode::Off;
-constinit util::SatU64 g_owned_write_deny_count = 0;
+static_assert(kOwnedWildcardHandle == kBlockHandleInvalid,
+              "OwnedWriteRegistry wildcard must match kBlockHandleInvalid");
+constinit OwnedWriteRegistry g_owned_registry = {};
 
 // Resolve a partition handle down to its parent disk handle,
 // accumulating the LBA offset. A write to a partition device is
@@ -380,6 +371,8 @@ void ResolveToParent(u32& handle, u64& first_lba)
         if (d.ops != &kPartitionBlockOps && d.ops != &kPartitionBlockOpsRO)
             return;
         const auto* p = static_cast<const PartitionBlock*>(d.cookie);
+        if (first_lba > ~0ULL - p->first_lba)
+            return;
         first_lba += p->first_lba;
         handle = p->parent_handle;
     }
@@ -388,13 +381,10 @@ void ResolveToParent(u32& handle, u64& first_lba)
 // Append one owned region verbatim (no resolution). Internal helper.
 void AddOneRegion(u32 handle, u64 first_lba, u64 count, const char* tag)
 {
-    if (g_owned_region_count >= kMaxOwnedRegions)
+    if (!g_owned_registry.Add(handle, first_lba, count, tag))
     {
-        core::Log(core::LogLevel::Warn, "blockguard", "owned-region table full — dropping new region");
-        return;
+        core::Log(core::LogLevel::Warn, "blockguard", "owned-region table full or invalid range — dropping new region");
     }
-    g_owned_regions[g_owned_region_count] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
-    ++g_owned_region_count;
 }
 
 // Drop owned regions [to, count) — append-only truncation. Lets the
@@ -402,17 +392,13 @@ void AddOneRegion(u32 handle, u64 first_lba, u64 count, const char* tag)
 // production registrations that came before it.
 void TruncateOwnedRegions(u64 to)
 {
-    if (to > g_owned_region_count)
-        return;
-    for (u64 i = to; i < g_owned_region_count; ++i)
-        g_owned_regions[i].valid = false;
-    g_owned_region_count = to;
+    g_owned_registry.Truncate(to);
 }
 } // namespace
 
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
 {
-    if (count == 0)
+    if (count == 0 || first_lba > ~0ULL - count)
         return;
     // The chokepoint runs at BOTH the FS-facing handle and — because
     // PartitionBlockWrite re-enters BlockDeviceWrite on the parent — the
@@ -425,32 +411,29 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
         AddOneRegion(parent, parent_lba, count, tag);
 }
 
+u64 BlockOwnedRegionSnapshot()
+{
+    return g_owned_registry.region_count;
+}
+
+void BlockOwnedRegionRollback(u64 snapshot)
+{
+    TruncateOwnedRegions(snapshot);
+}
 
 bool DiskRegionIsOwned(u32 handle, u64 lba, u32 count)
 {
-    const u64 end = lba + static_cast<u64>(count);
-    for (u64 i = 0; i < g_owned_region_count; ++i)
-    {
-        const OwnedRegion& r = g_owned_regions[i];
-        if (!r.valid)
-            continue;
-        if (r.handle != kBlockHandleInvalid && r.handle != handle)
-            continue;
-        const u64 r_end = r.first_lba + r.count;
-        if (r.first_lba <= lba && end <= r_end)
-            return true; // fully contained in an owned region
-    }
-    return false;
+    return g_owned_registry.IsOwned(handle, lba, static_cast<u64>(count));
 }
 
 WriteGuardMode BlockOwnedWriteMode()
 {
-    return g_owned_write_mode;
+    return static_cast<WriteGuardMode>(g_owned_registry.mode);
 }
 
 void BlockOwnedWriteSetMode(WriteGuardMode m)
 {
-    g_owned_write_mode = m;
+    g_owned_registry.mode = static_cast<u8>(m);
     const char* names[] = {"Off", "Advisory", "Deny"};
     arch::SerialWrite("[blockguard] owned-write mode -> ");
     arch::SerialWrite(names[u8(m)]);
@@ -459,7 +442,7 @@ void BlockOwnedWriteSetMode(WriteGuardMode m)
 
 u64 BlockOwnedWriteDenyCount()
 {
-    return g_owned_write_deny_count;
+    return g_owned_registry.deny_count;
 }
 
 void BlockOwnedRegionSelfTest()
@@ -467,7 +450,7 @@ void BlockOwnedRegionSelfTest()
     using ::duetos::core::PanicWithValue;
     // Preserve production owned regions registered before this test (RAM
     // auto-owns, the FAT32 system volume): we only append + roll back.
-    const u64 snap = g_owned_region_count;
+    const u64 snap = g_owned_registry.region_count;
 
     // --- Predicate logic on a fake handle no real device uses.
     const u32 H = 0xFFFF0001u;
@@ -521,7 +504,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     const BlockDesc& d = g_devices[handle].desc;
     if (d.ops->write == nullptr)
         return -1;
-    if (lba >= d.sector_count || lba + count > d.sector_count)
+    // Subtractive bound: mirror BlockDeviceRead / BlockDeviceDiscard's overflow guard.
+    if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
 
     // Write-guard consultation. Runs before dispatch so the
@@ -551,9 +535,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     // Owned-region chokepoint (allow-list). When enforcement is on, a
     // write not fully contained in a DuetOS-owned region is refused — the
     // single property that supersedes the per-call-site ownership checks.
-    // Default Off, so no behaviour change until a future slice registers
-    // every legitimate writer's region and flips the default.
-    if (g_owned_write_mode != WriteGuardMode::Off && !DiskRegionIsOwned(handle, lba, count))
+    const OwnedWriteVerdict owned_verdict = g_owned_registry.CheckWrite(handle, lba, static_cast<u64>(count));
+    if (owned_verdict != OwnedWriteVerdict::Allowed)
     {
         arch::SerialWrite("[blockguard] write outside owned region: dev=");
         arch::SerialWriteHex(handle);
@@ -561,12 +544,9 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
         arch::SerialWriteHex(lba);
         arch::SerialWrite(" count=");
         arch::SerialWriteHex(count);
-        arch::SerialWrite(g_owned_write_mode == WriteGuardMode::Deny ? " DENIED\n" : " (advisory)\n");
-        if (g_owned_write_mode == WriteGuardMode::Deny)
-        {
-            ++g_owned_write_deny_count;
+        arch::SerialWrite(owned_verdict == OwnedWriteVerdict::DeniedUnowned ? " DENIED\n" : " (advisory)\n");
+        if (owned_verdict == OwnedWriteVerdict::DeniedUnowned)
             return -1;
-        }
     }
 
     return d.ops->write(d.cookie, lba, count, buf);
@@ -642,6 +622,23 @@ i32 BlockDeviceDiscard(u32 handle, u64 lba, u32 count)
                 return -1;
             }
         }
+    }
+
+    // Owned-region chokepoint applies to discard/TRIM too: deallocating
+    // blocks outside an owned partition destroys foreign-OS data just
+    // like a raw write.
+    const OwnedWriteVerdict owned_verdict = g_owned_registry.CheckWrite(handle, lba, static_cast<u64>(count));
+    if (owned_verdict != OwnedWriteVerdict::Allowed)
+    {
+        arch::SerialWrite("[blockguard] discard outside owned region: dev=");
+        arch::SerialWriteHex(handle);
+        arch::SerialWrite(" lba=");
+        arch::SerialWriteHex(lba);
+        arch::SerialWrite(" count=");
+        arch::SerialWriteHex(count);
+        arch::SerialWrite(owned_verdict == OwnedWriteVerdict::DeniedUnowned ? " DENIED\n" : " (advisory)\n");
+        if (owned_verdict == OwnedWriteVerdict::DeniedUnowned)
+            return -1;
     }
 
     // Track every hint we accept, even when the backend will

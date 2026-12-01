@@ -49,9 +49,13 @@ inline constexpr u32 kRootNodeId = 0;
 
 /// Magic identifying a DuetFS superblock — bytes "DuetFS01"
 /// little-endian (byte 0 = 'D' = 0x44, byte 7 = '1' = 0x31).
-/// Magic stayed across v1→v8; only the version field bumps.
+/// Magic stayed across v1→v9; only the version field bumps.
 inline constexpr u64 kMagic = 0x3130534674657544ull;
-inline constexpr u32 kVersion = 8; // v8 (xattrs / ACLs)
+inline constexpr u32 kVersion = 9; // v9 (DuetOS superblock owner GUID)
+inline constexpr u32 kOwnerGuidBytes = 16;
+inline constexpr u8 kOwnerGuid[kOwnerGuidBytes] = {
+    0x54, 0x45, 0x55, 0x44, 0x53, 0x4F, 0x75, 0x44, 0x45, 0x54, 0x4F, 0x53, 0x44, 0x55, 0x45, 0x54,
+};
 inline constexpr u32 kXattrNameMax = 255;
 inline constexpr u32 kXattrValueMax = 1024;
 inline constexpr u32 kPathMax = 4096;

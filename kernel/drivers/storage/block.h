@@ -265,6 +265,16 @@ u64 BlockWriteGuardDenyCount();
 /// writable. Up to 16 regions cached.
 void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag);
 
+/// Snapshot the current owned-region count so a multi-step writer
+/// (e.g. the disk installer) can roll back speculative registrations
+/// via `BlockOwnedRegionRollback` if the operation fails before commit.
+u64 BlockOwnedRegionSnapshot();
+
+/// Roll back owned-region registrations appended after `snapshot`
+/// (strictly monotonically non-increasing: values >= current count are
+/// a no-op).
+void BlockOwnedRegionRollback(u64 snapshot);
+
 
 /// True iff [lba, lba+count) is FULLY contained in some registered
 /// owned region for `handle`. The single ownership predicate the write

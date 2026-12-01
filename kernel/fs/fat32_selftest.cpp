@@ -145,7 +145,10 @@ void Fat32SelfTest()
     bool any_file = false;
     for (u32 vi = 0; vi < Fat32VolumeCount(); ++vi)
     {
-        const Volume& v = *Fat32Volume(vi);
+        const Volume* vp = Fat32Volume(vi);
+        if (vp == nullptr)
+            continue;
+        const Volume& v = *vp;
         for (u32 ei = 0; ei < v.root_entry_count; ++ei)
         {
             if ((v.root_entries[ei].attributes & kAttrDirectory) == 0)
@@ -1081,6 +1084,30 @@ void Fat32OwnershipSelfTest()
             return;
         }
         SerialWrite("[fs/fat32] foreign-volume self-test OK (unmarked FAT volume not adopted)\n");
+
+        // Explicit opt-in read-only foreign mount must land at slot >= 1
+        // (NEVER slot 0), carry read_only == true, and refuse every write.
+        u32 ro_idx = 0;
+        const MountId ro_mount = VfsMountForeignFat32ReadOnly("/mnt/foreign-selftest", fmt_h, &ro_idx);
+        const Volume* ro_v = (ro_mount != kInvalidMountId) ? Fat32Volume(ro_idx) : nullptr;
+        const MountEntry* ro_me = VfsMountFind("/mnt/foreign-selftest");
+        const Volume* slot0 = Fat32Volume(0);
+        const u8 byte = 0x5Au;
+        if (ro_mount == kInvalidMountId || ro_idx == 0 || ro_v == nullptr || !Fat32VolumeIsReadOnly(ro_v) ||
+            ro_me == nullptr || !ro_me->read_only || (slot0 != nullptr && slot0->block_handle == fmt_h) ||
+            Fat32CreateInRoot(ro_v, "DENY.TXT", &byte, 1) != -1 ||
+            Fat32WriteAtPath(ro_v, "/DENY.TXT", 0, &byte, 1) != -1 || Fat32TruncateInRoot(ro_v, "DENY.TXT", 0) != -1 ||
+            Fat32DeleteInRoot(ro_v, "DENY.TXT") || Fat32MkdirAtPath(ro_v, "/DENYDIR") || Fat32Trim(ro_v) != -1)
+        {
+            if (ro_mount != kInvalidMountId)
+                (void)VfsUmount(ro_mount);
+            (void)Fat32ForgetVolume(fmt_h);
+            SerialWrite("[fs/fat32] foreign-ro-mount self-test FAILED\n");
+            return;
+        }
+        (void)VfsUmount(ro_mount);
+        (void)Fat32ForgetVolume(fmt_h);
+        SerialWrite("[fs/fat32] foreign-ro-mount self-test OK (slot>=1, read-only, writes refused)\n");
     }
 }
 

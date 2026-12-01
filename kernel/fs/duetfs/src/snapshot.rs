@@ -99,7 +99,10 @@ pub fn restore<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     dev.read_block(SNAPSHOT_LBA + SNAPSHOT_SB_OFFSET, &mut snap_sb_block)
         .map_err(|_| FsError::Io)?;
     let snap_sb = unsafe { core::ptr::read_unaligned(snap_sb_block.as_ptr() as *const crate::format::Superblock) };
-    if snap_sb.magic != crate::format::MAGIC || snap_sb.version != crate::format::VERSION {
+    if snap_sb.magic != crate::format::MAGIC
+        || snap_sb.version != crate::format::VERSION
+        || snap_sb.owner_guid != crate::format::DUETOS_OWNER_GUID
+    {
         return Err(FsError::NotFound);
     }
     let mut buf = [0u8; BLOCK_SIZE];
