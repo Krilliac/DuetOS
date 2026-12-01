@@ -1,5 +1,6 @@
 #pragma once
 
+#include "drivers/tpm/tpm_seal.h"
 #include "util/result.h"
 #include "util/types.h"
 
@@ -90,6 +91,23 @@ TpmIdentity TpmGetIdentity();
 /// Software mirror of the PCR extend rule, for computing an expected
 /// value without touching hardware. `pcr` is updated in place.
 void TpmPcrExtendSoftware(u8 pcr[32], const u8 digest[32]);
+
+/// Seal `secret` (`1..wire::kMaxSealedSecretBytes` bytes) under the
+/// owner ECC P-256 storage primary key, bound to the current values of
+/// the SHA-256 PCRs selected by `pcr_mask` (bits 0..23, non-zero).
+///
+/// The resulting `out_blob` can only be unsealed via `TpmUnseal` when
+/// the chip's PCRs match those active at sealing time; password auth is
+/// deliberately disabled on the sealed object (`kObjUserWithAuth` off).
+::duetos::core::Result<void> TpmSeal(u32 pcr_mask, const u8* secret, u16 secret_len, SealedBlob* out_blob);
+
+/// Unseal `blob` back into `out_secret` using a live `TPM2_PolicyPCR`
+/// session over `blob.pcr_mask`.
+///
+/// Returns `PermissionDenied` if the current PCR values do not satisfy
+/// the sealed policy, `BufferTooSmall` if `out_capacity` cannot fit the
+/// secret, or `NoDevice` when no TPM is present.
+::duetos::core::Result<void> TpmUnseal(const SealedBlob& blob, u8* out_secret, u32 out_capacity, u16* out_length);
 
 /// Boot self-test. The wire/decode assertions always run; the live
 /// round-trip (GetRandom + PCR read) only runs when a TPM is present,

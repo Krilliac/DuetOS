@@ -172,6 +172,235 @@ bool StartupOrAlreadyStarted()
     return false;
 }
 
+/// Volatile byte-zero so compiler dead-store elimination cannot elide
+/// clearing transient secret or wire buffers off the stack.
+void ScrubBytes(void* ptr, u32 len)
+{
+    volatile u8* p = static_cast<volatile u8*>(ptr);
+    for (u32 i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
+struct BufferScrubGuard
+{
+    void* ptr;
+    u32 len;
+    ~BufferScrubGuard() { ScrubBytes(ptr, len); }
+};
+
+/// Best-effort transient handle flush. Caller holds `g_tpm_lock`.
+void FlushHandleLocked(u32 handle)
+{
+    if (handle == 0)
+        return;
+    u8 cmd[wire::kMaxCommandBytes];
+    u8 rsp[wire::kMaxResponseBytes];
+    const u32 len = wire::BuildFlushContext(cmd, sizeof(cmd), handle);
+    if (len != 0)
+        (void)Transact(cmd, len, rsp, sizeof(rsp), nullptr);
+}
+
+struct TransientHandleGuard
+{
+    u32 handle = 0;
+    ~TransientHandleGuard() { FlushHandleLocked(handle); }
+    void FlushNow()
+    {
+        FlushHandleLocked(handle);
+        handle = 0;
+    }
+};
+
+/// Start an unsalted, unbound SHA-256 auth session (trial or policy).
+/// Caller holds `g_tpm_lock`.
+Result<u32> StartAuthSessionLocked(u8 session_type)
+{
+    u8 nonce[wire::kMinNonceBytes] = {};
+    ::duetos::core::RandomFillBytes(nonce, sizeof(nonce));
+
+    u8 cmd[wire::kMaxCommandBytes];
+    u8 rsp[wire::kMaxResponseBytes];
+    const u32 cmd_len = wire::BuildStartAuthSession(cmd, sizeof(cmd), session_type, nonce, sizeof(nonce));
+    if (cmd_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+
+    const Result<u32> read = Transact(cmd, cmd_len, rsp, sizeof(rsp), nullptr);
+    if (!read.has_value())
+        return Err{read.error()};
+
+    u32 session_handle = 0;
+    if (!wire::ParseStartAuthSession(rsp, read.value(), &session_handle))
+        return Err{ErrorCode::Corrupt};
+    return session_handle;
+}
+
+/// Create the ECC NIST P-256 Storage Root Key under `TPM_RH_OWNER`.
+/// Caller holds `g_tpm_lock`.
+Result<u32> CreatePrimarySrkLocked()
+{
+    u8 cmd[wire::kMaxCommandBytes];
+    u8 rsp[wire::kMaxResponseBytes];
+    const u32 cmd_len = wire::BuildCreatePrimary(cmd, sizeof(cmd), wire::kRhOwner);
+    if (cmd_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+
+    const Result<u32> read = Transact(cmd, cmd_len, rsp, sizeof(rsp), nullptr);
+    if (!read.has_value())
+        return Err{read.error()};
+
+    u32 handle = 0;
+    if (!wire::ParseCreatePrimary(rsp, read.value(), &handle))
+        return Err{ErrorCode::Corrupt};
+    return handle;
+}
+
+/// Bind `session_handle` to the live PCR values selected by `pcr_mask`.
+/// Caller holds `g_tpm_lock`.
+Result<void> ApplyLivePolicyPcrLocked(u32 session_handle, u32 pcr_mask, u8* command, u32 command_cap, u8* response,
+                                      u32 response_cap)
+{
+    const u32 pcr_cmd_len = wire::BuildPolicyPcr(command, command_cap, session_handle, pcr_mask, nullptr, 0);
+    if (pcr_cmd_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const Result<u32> pcr_res = Transact(command, pcr_cmd_len, response, response_cap, nullptr);
+    if (!pcr_res.has_value())
+        return Err{pcr_res.error()};
+    if (!wire::ParsePolicyPcr(response, pcr_res.value()))
+        return Err{ErrorCode::Corrupt};
+    return {};
+}
+
+/// Derive the PCR policy digest for the current chip PCRs via a trial
+/// session and flush the trial session before returning.
+Result<void> DeriveLivePcrPolicyDigestLocked(u32 pcr_mask, u8 out_policy[wire::kSha256DigestSize], u8* command,
+                                             u32 command_cap, u8* response, u32 response_cap)
+{
+    RESULT_TRY_ASSIGN(const u32 sess, StartAuthSessionLocked(wire::kSeTrial));
+    TransientHandleGuard trial_guard{sess};
+
+    const Result<void> pcr_res =
+        ApplyLivePolicyPcrLocked(trial_guard.handle, pcr_mask, command, command_cap, response, response_cap);
+    if (!pcr_res.has_value())
+        return Err{pcr_res.error()};
+
+    const u32 dig_cmd_len = wire::BuildPolicyGetDigest(command, command_cap, trial_guard.handle);
+    if (dig_cmd_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const Result<u32> dig_res = Transact(command, dig_cmd_len, response, response_cap, nullptr);
+    if (!dig_res.has_value())
+        return Err{dig_res.error()};
+    if (!wire::ParsePolicyGetDigest(response, dig_res.value(), out_policy))
+        return Err{ErrorCode::Corrupt};
+
+    return {};
+}
+
+Result<void> TpmSealLocked(u32 pcr_mask, const u8* secret, u16 secret_len, SealedBlob* out_blob)
+{
+    u8 command[wire::kMaxCommandBytes];
+    u8 response[wire::kMaxResponseBytes];
+    u8 policy_digest[wire::kSha256DigestSize] = {};
+    BufferScrubGuard scrub_cmd{command, sizeof(command)};
+    BufferScrubGuard scrub_rsp{response, sizeof(response)};
+    BufferScrubGuard scrub_pol{policy_digest, sizeof(policy_digest)};
+
+    const Result<void> pol_res =
+        DeriveLivePcrPolicyDigestLocked(pcr_mask, policy_digest, command, sizeof(command), response, sizeof(response));
+    if (!pol_res.has_value())
+        return Err{pol_res.error()};
+
+    const Result<u32> srk = CreatePrimarySrkLocked();
+    if (!srk.has_value())
+        return Err{srk.error()};
+    TransientHandleGuard srk_guard{srk.value()};
+
+    const u32 create_len =
+        wire::BuildCreateSealed(command, sizeof(command), srk_guard.handle, secret, secret_len, policy_digest);
+    if (create_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const Result<u32> create_res = Transact(command, create_len, response, sizeof(response), nullptr);
+    if (!create_res.has_value())
+        return Err{create_res.error()};
+
+    SealedBlob staged{};
+    staged.pcr_mask = pcr_mask;
+    if (!wire::ParseCreate(response, create_res.value(), staged.private_blob, sizeof(staged.private_blob),
+                           &staged.private_len, staged.public_blob, sizeof(staged.public_blob), &staged.public_len))
+        return Err{ErrorCode::Corrupt};
+
+    *out_blob = staged;
+    return {};
+}
+
+Result<void> TpmUnsealLocked(const SealedBlob& blob, u8* out_secret, u32 out_capacity, u16* out_length)
+{
+    u8 command[wire::kMaxCommandBytes];
+    u8 response[wire::kMaxResponseBytes];
+    u8 staged_secret[wire::kMaxSealedSecretBytes] = {};
+    BufferScrubGuard scrub_cmd{command, sizeof(command)};
+    BufferScrubGuard scrub_rsp{response, sizeof(response)};
+    BufferScrubGuard scrub_sec{staged_secret, sizeof(staged_secret)};
+
+    const Result<u32> srk = CreatePrimarySrkLocked();
+    if (!srk.has_value())
+        return Err{srk.error()};
+    TransientHandleGuard srk_guard{srk.value()};
+
+    const u32 load_len = wire::BuildLoad(command, sizeof(command), srk_guard.handle, blob.private_blob,
+                                         blob.private_len, blob.public_blob, blob.public_len);
+    if (load_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const Result<u32> load_res = Transact(command, load_len, response, sizeof(response), nullptr);
+    if (!load_res.has_value())
+        return Err{load_res.error()};
+
+    u32 obj_handle = 0;
+    if (!wire::ParseLoad(response, load_res.value(), &obj_handle))
+        return Err{ErrorCode::Corrupt};
+    TransientHandleGuard obj_guard{obj_handle};
+
+    // Release the primary parent handle early to stay within the TPM's
+    // 3-slot transient object RAM before opening the policy session.
+    srk_guard.FlushNow();
+
+    const Result<u32> sess = StartAuthSessionLocked(wire::kSePolicy);
+    if (!sess.has_value())
+        return Err{sess.error()};
+    TransientHandleGuard policy_guard{sess.value()};
+
+    const Result<void> pcr_res = ApplyLivePolicyPcrLocked(policy_guard.handle, blob.pcr_mask, command, sizeof(command),
+                                                          response, sizeof(response));
+    if (!pcr_res.has_value())
+        return Err{pcr_res.error()};
+
+    const u32 unseal_len = wire::BuildUnseal(command, sizeof(command), obj_guard.handle, policy_guard.handle);
+    if (unseal_len == 0)
+        return Err{ErrorCode::InvalidArgument};
+
+    u32 tpm_rc = 0;
+    const Result<u32> unseal_res = Transact(command, unseal_len, response, sizeof(response), &tpm_rc);
+    if (!unseal_res.has_value())
+    {
+        if (tpm_rc == wire::kRcPolicyFail)
+        {
+            KLOG_WARN("drivers/tpm", "TPM2_Unseal refused: PCR policy mismatch");
+            return Err{ErrorCode::PermissionDenied};
+        }
+        return Err{unseal_res.error()};
+    }
+
+    u16 secret_len = 0;
+    if (!wire::ParseUnseal(response, unseal_res.value(), staged_secret, sizeof(staged_secret), &secret_len))
+        return Err{ErrorCode::Corrupt};
+    if (secret_len > out_capacity)
+        return Err{ErrorCode::BufferTooSmall};
+
+    for (u16 i = 0; i < secret_len; ++i)
+        out_secret[i] = staged_secret[i];
+    *out_length = secret_len;
+    return {};
+}
+
 /// Pull entropy from the chip and fold it into the shared kernel pool.
 ///
 /// This CONTRIBUTES to `core::RandomFillBytes`; it does not replace the
@@ -339,6 +568,35 @@ Result<void> TpmPcrExtend(u32 index, const u8 digest[32])
     return outcome;
 }
 
+Result<void> TpmSeal(u32 pcr_mask, const u8* secret, u16 secret_len, SealedBlob* out_blob)
+{
+    if (PopcountPcrMask(pcr_mask) == 0 || secret == nullptr || secret_len == 0 ||
+        secret_len > wire::kMaxSealedSecretBytes || out_blob == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    if (!TpmTisReady())
+        return Err{ErrorCode::NoDevice};
+
+    sync::AdaptiveMutexLock(g_tpm_lock);
+    const Result<void> outcome = TpmSealLocked(pcr_mask, secret, secret_len, out_blob);
+    sync::AdaptiveMutexUnlock(g_tpm_lock);
+    return outcome;
+}
+
+Result<void> TpmUnseal(const SealedBlob& blob, u8* out_secret, u32 out_capacity, u16* out_length)
+{
+    if (PopcountPcrMask(blob.pcr_mask) == 0 || blob.private_len == 0 || blob.private_len > wire::kMaxPrivateBlobBytes ||
+        blob.public_len == 0 || blob.public_len > wire::kMaxPublicBlobBytes || out_secret == nullptr ||
+        out_capacity == 0 || out_length == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+    if (!TpmTisReady())
+        return Err{ErrorCode::NoDevice};
+
+    sync::AdaptiveMutexLock(g_tpm_lock);
+    const Result<void> outcome = TpmUnsealLocked(blob, out_secret, out_capacity, out_length);
+    sync::AdaptiveMutexUnlock(g_tpm_lock);
+    return outcome;
+}
+
 void TpmInit()
 {
     if (g_initialized)
@@ -407,6 +665,26 @@ void TpmSelfTest()
 
     for (u32 i = 0; i < 32; ++i)
         KASSERT(pcr[i] == expected[i], "drivers/tpm", "software PCR extend matches SHA256(old||new)");
+
+    // Sealing wire builders & PCR policy builder self-checks (pure; no hardware).
+    {
+        u8 cmd[wire::kMaxCommandBytes];
+        u8 dummy_policy[wire::kSha256DigestSize] = {};
+        u8 dummy_secret[16] = {};
+        KASSERT(wire::BuildCreatePrimary(cmd, sizeof(cmd)) > 0, "drivers/tpm", "CreatePrimary marshals");
+        KASSERT(wire::BuildCreateSealed(cmd, sizeof(cmd), 0x80000000u, dummy_secret, sizeof(dummy_secret),
+                                        dummy_policy) > 0,
+                "drivers/tpm", "CreateSealed marshals");
+        KASSERT(wire::BuildUnseal(cmd, sizeof(cmd), 0x80000001u, 0x03000000u) > 0, "drivers/tpm", "Unseal marshals");
+        KASSERT(wire::BuildUnseal(cmd, sizeof(cmd), 0x80000001u, wire::kRsPw) == 0, "drivers/tpm",
+                "Unseal rejects password auth");
+
+        const u8 pcrs[1][wire::kSha256DigestSize] = {{}};
+        u8 comp[wire::kSha256DigestSize] = {};
+        u8 pol[wire::kSha256DigestSize] = {};
+        KASSERT(ComputePcrCompositeDigest(1u << 0, pcrs, 1, comp), "drivers/tpm", "composite PCR digest computes");
+        KASSERT(ComputePcrPolicyDigest(1u << 0, comp, pol), "drivers/tpm", "PCR policy digest computes");
+    }
 
     if (!g_present)
     {

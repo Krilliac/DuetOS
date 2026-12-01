@@ -993,6 +993,10 @@ add_host_test(cpu_sensor_math)
 # (short digest accepted, key prefix mis-matched) are the ones worth
 # pinning here rather than by booting.
 add_host_test(exception_id)
+# Image Guard boot-time pre-authorisation allowlist & parser: freestanding
+# header (kernel/security/guard_preauth.h), exercising the exact parser
+# used by kernel/security/guard.cpp.
+add_host_test(image_guard_preauth)
 # Firewall exception spec grammar: freestanding header
 # (kernel/net/fw_exception.h), no kernel TU. Fail-closed parser — the
 # rejection cases are the load-bearing half.
@@ -1168,6 +1172,14 @@ target_sources(test_neural_policy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/env/
 # identity-half opcodes (Quote, Certify, ActivateCredential, GetTime, ...)
 # must stay refused, so this test fails if anyone adds attestation.
 add_host_test(tpm_wire)
+
+# TPM 2.0 seal/unseal wire marshalling + PCR policy digest derivation
+# (kernel/drivers/tpm/tpm_wire.h + kernel/drivers/tpm/tpm_seal.h).
+add_host_test(tpm_seal_marshal)
+target_sources(
+    test_tpm_seal_marshal
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
 
 # Kernel command-line token parser (kernel/util/cmdline.h): key=value
 # lookup incl. prefix collisions, and the strict hex decoder that the TPM
