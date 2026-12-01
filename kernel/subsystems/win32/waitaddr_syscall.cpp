@@ -1,6 +1,5 @@
 #include "subsystems/win32/waitaddr_syscall.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/traps.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
@@ -168,9 +167,9 @@ void DoWakeByAddress(arch::TrapFrame* frame)
     // asleep (lost wakeup). Waking all and letting each re-check
     // its own word is the correct, simple v0 — extra wakeups are
     // spurious, which the Win32 contract explicitly permits.
-    arch::Cli();
+    // WaitQueueWakeAll acquires g_sched_lock with IRQ-save internally and
+    // restores the caller's RFLAGS.IF on release.
     sched::WaitQueueWakeAll(&g_futex_bucket[bucket]);
-    arch::Sti();
     frame->rax = 0;
 }
 

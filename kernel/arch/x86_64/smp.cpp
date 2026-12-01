@@ -675,142 +675,147 @@ void SmpTlbShootdownBroadcast(mm::AddressSpace* as, u64 virt_start, u64 virt_end
         return; // single CPU: no peers
     }
 
-    // Serialise the entire publish→IPI→wait→clear window against
-    // any other CPU running a shootdown for a different AS. RAII so
-    // every early return below (mask == 0, etc.) releases it; IRQs
-    // are saved/disabled for the duration, which is required anyway
-    // (the requestor must not be preempted between publishing the
-    // request and clearing it). The wait is bounded by kSpinLimit.
-    duetos::sync::SpinLockGuard tlb_guard(g_tlb_shootdown_lock);
-
-    // Build the request struct on this stack. Targets read it via the
-    // global pointer; the requesting CPU owns the lifetime.
-    TlbShootdownRequest req{};
-    req.as = as;
-    req.virt_start = virt_start;
-    req.virt_end = virt_end;
-    req.acks = 0;
-
-    cpu::PerCpu* self = cpu::CurrentCpu();
-    const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
-
-    // Targeted broadcast: only IPI peers whose CR3 currently holds
-    // this AS. The AS's `active_cpu_mask` is maintained by
-    // AddressSpaceActivate. A peer that left the AS between our
-    // snapshot and the IPI is safe — switching CR3 invalidates the
-    // outgoing AS's TLB on x86 (non-global pages), so re-entry
-    // re-walks the up-to-date page tables. A peer that entered the
-    // AS after our snapshot is also safe for the same reason: its
-    // TLB started empty under the new CR3.
-    //
-    // `as == nullptr` (kernel-AS shootdown) falls back to a full
-    // broadcast since the boot PML4 has no per-AS tracking.
-    u32 mask = 0;
-    // Kernel-AS shootdowns (as == nullptr) target every peer that can
-    // service an IPI. Per-AS shootdowns stay targeted: the shorthand
-    // can't be narrowed to the subset that holds this AS.
-    if (as != nullptr)
+    bool timed_out = false;
     {
-        mask = __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE);
-    }
+        // Serialise the entire publish→IPI→wait→clear window against
+        // any other CPU running a shootdown for a different AS. RAII so
+        // every early return below (mask == 0, etc.) releases it; IRQs
+        // are saved/disabled for the duration, which is required anyway
+        // (the requestor must not be preempted between publishing the
+        // request and clearing it). The wait is bounded by kSpinLimit.
+        duetos::sync::SpinLockGuard tlb_guard(g_tlb_shootdown_lock);
 
-    // Peers that will actually SERVICE a fixed IPI, and can therefore
-    // ack. A CPU inside its bring-up window has its LAPIC enabled — so
-    // the IPI is accepted and left PENDING — but runs with IF=0 until
-    // SchedEnterOnAp reaches its first `sti`. Counting such a CPU as an
-    // ack target guarantees the bounded spin below expires, which is
-    // the "tlb shootdown timeout" this mask fixes.
-    //
-    // Excluding it is safe, not merely expedient: SmpTlbShootdownJoin()
-    // flushes that CPU's ENTIRE TLB before it sets tlb_ipi_ready, under
-    // this same g_tlb_shootdown_lock — so every shootdown it was
-    // excluded from is subsumed by that flush.
-    u32 ready = 0;
-    u32 present = 0;
-    for (u32 id = 0; id < limit; ++id)
-    {
-        cpu::PerCpu* peer = SmpGetPercpu(id);
-        if (peer == nullptr)
-            continue;
-        present |= (1u << (id & 31u));
-        if (__atomic_load_n(&peer->tlb_ipi_ready, __ATOMIC_ACQUIRE))
-            ready |= (1u << (id & 31u));
-    }
-    if (as == nullptr)
-    {
-        mask = ready;
-    }
-    else
-    {
-        mask &= ready;
-    }
-    // Don't IPI ourselves.
-    const u32 self_bit = (1u << (self_id & 31u));
-    mask &= ~self_bit;
+        // Build the request struct on this stack. Targets read it via the
+        // global pointer; the requesting CPU owns the lifetime.
+        TlbShootdownRequest req{};
+        req.as = as;
+        req.virt_start = virt_start;
+        req.virt_end = virt_end;
+        req.acks = 0;
 
-    // The all-excluding-self shorthand reaches EVERY LAPIC in the
-    // system — including APs still parked in the trampoline, which are
-    // not in `limit` at all. Such a CPU leaves the IPI pending and
-    // services it much later, at which point it would `lock inc`
-    // whatever g_tlb_request points at THEN — falsely acking an
-    // unrelated later request and letting that requestor proceed on a
-    // genuinely stale TLB. So the shorthand is only sound once every
-    // CPU the firmware reported is both started and ready; otherwise
-    // enumerate exact LAPIC IDs. That steady state is the common case,
-    // so the optimisation survives where it actually pays.
-    const bool all_cpus_started = (static_cast<u64>(limit) == acpi::CpuCount());
-    const bool full_broadcast =
-        (as == nullptr) && all_cpus_started && (ready == present) && (mask == (present & ~self_bit));
-    if (mask == 0)
-    {
-        return;
-    }
-    const u64 target_count = static_cast<u64>(__builtin_popcount(mask));
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
 
-    g_tlb_request = &req;
-
-    // Kernel-AS: one ICR write to all peers. Per-AS: one fixed
-    // IPI per peer in the mask (no shorthand — exact LAPIC IDs so
-    // the ack count matches exactly the CPUs we asked).
-    if (full_broadcast)
-    {
-        SmpSendBroadcastIpiAllExSelf(kTlbShootdownIpiVector);
-    }
-    else
-    {
-        constexpr u32 kIcrDeliveryFixed = 0U << 8;
-        constexpr u32 icr_low_base = kIcrDeliveryFixed | kIcrLevelAssert;
-        for (u32 id = 0; id < limit && mask != 0; ++id)
+        // Targeted broadcast: only IPI peers whose CR3 currently holds
+        // this AS. The AS's `active_cpu_mask` is maintained by
+        // AddressSpaceActivate. A peer that left the AS between our
+        // snapshot and the IPI is safe — switching CR3 invalidates the
+        // outgoing AS's TLB on x86 (non-global pages), so re-entry
+        // re-walks the up-to-date page tables. A peer that entered the
+        // AS after our snapshot is also safe for the same reason: its
+        // TLB started empty under the new CR3.
+        //
+        // `as == nullptr` (kernel-AS shootdown) falls back to a full
+        // broadcast since the boot PML4 has no per-AS tracking.
+        u32 mask = 0;
+        // Kernel-AS shootdowns (as == nullptr) target every peer that can
+        // service an IPI. Per-AS shootdowns stay targeted: the shorthand
+        // can't be narrowed to the subset that holds this AS.
+        if (as != nullptr)
         {
-            const u32 bit = 1u << (id & 31u);
-            if ((mask & bit) == 0)
-                continue;
-            mask &= ~bit;
+            mask = __atomic_load_n(&as->active_cpu_mask, __ATOMIC_ACQUIRE);
+        }
+
+        // Peers that will actually SERVICE a fixed IPI, and can therefore
+        // ack. A CPU inside its bring-up window has its LAPIC enabled — so
+        // the IPI is accepted and left PENDING — but runs with IF=0 until
+        // SchedEnterOnAp reaches its first `sti`. Counting such a CPU as an
+        // ack target guarantees the bounded spin below expires, which is
+        // the "tlb shootdown timeout" this mask fixes.
+        //
+        // Excluding it is safe, not merely expedient: SmpTlbShootdownJoin()
+        // flushes that CPU's ENTIRE TLB before it sets tlb_ipi_ready, under
+        // this same g_tlb_shootdown_lock — so every shootdown it was
+        // excluded from is subsumed by that flush.
+        u32 ready = 0;
+        u32 present = 0;
+        for (u32 id = 0; id < limit; ++id)
+        {
             cpu::PerCpu* peer = SmpGetPercpu(id);
             if (peer == nullptr)
                 continue;
-            SmpSendIpi(peer->lapic_id, icr_low_base | kTlbShootdownIpiVector);
+            present |= (1u << (id & 31u));
+            if (__atomic_load_n(&peer->tlb_ipi_ready, __ATOMIC_ACQUIRE))
+                ready |= (1u << (id & 31u));
         }
-    }
+        if (as == nullptr)
+        {
+            mask = ready;
+        }
+        else
+        {
+            mask &= ready;
+        }
+        // Don't IPI ourselves.
+        const u32 self_bit = (1u << (self_id & 31u));
+        mask &= ~self_bit;
 
-    // Spin until every target has acked. The handler runs with IF=0
-    // and just hits a `lock inc` + iretq, so the worst-case wait is
-    // the round-trip IPI latency — microseconds on healthy hardware.
-    // A bounded spin keeps us from hanging forever if a peer's LAPIC
-    // mis-fires; on timeout we log + proceed (better to risk a
-    // stale TLB on one CPU than to hang the requesting CPU).
-    constexpr u64 kSpinLimit = 1'000'000;
-    u64 spins = 0;
-    while (req.acks < target_count && spins < kSpinLimit)
-    {
-        asm volatile("pause" ::: "memory");
-        ++spins;
+        // The all-excluding-self shorthand reaches EVERY LAPIC in the
+        // system — including APs still parked in the trampoline, which are
+        // not in `limit` at all. Such a CPU leaves the IPI pending and
+        // services it much later, at which point it would `lock inc`
+        // whatever g_tlb_request points at THEN — falsely acking an
+        // unrelated later request and letting that requestor proceed on a
+        // genuinely stale TLB. So the shorthand is only sound once every
+        // CPU the firmware reported is both started and ready; otherwise
+        // enumerate exact LAPIC IDs. That steady state is the common case,
+        // so the optimisation survives where it actually pays.
+        const bool all_cpus_started = (static_cast<u64>(limit) == acpi::CpuCount());
+        const bool full_broadcast =
+            (as == nullptr) && all_cpus_started && (ready == present) && (mask == (present & ~self_bit));
+        if (mask == 0)
+        {
+            return;
+        }
+        const u64 target_count = static_cast<u64>(__builtin_popcount(mask));
+
+        g_tlb_request = &req;
+
+        // Kernel-AS: one ICR write to all peers. Per-AS: one fixed
+        // IPI per peer in the mask (no shorthand — exact LAPIC IDs so
+        // the ack count matches exactly the CPUs we asked).
+        if (full_broadcast)
+        {
+            SmpSendBroadcastIpiAllExSelf(kTlbShootdownIpiVector);
+        }
+        else
+        {
+            constexpr u32 kIcrDeliveryFixed = 0U << 8;
+            constexpr u32 icr_low_base = kIcrDeliveryFixed | kIcrLevelAssert;
+            for (u32 id = 0; id < limit && mask != 0; ++id)
+            {
+                const u32 bit = 1u << (id & 31u);
+                if ((mask & bit) == 0)
+                    continue;
+                mask &= ~bit;
+                cpu::PerCpu* peer = SmpGetPercpu(id);
+                if (peer == nullptr)
+                    continue;
+                SmpSendIpi(peer->lapic_id, icr_low_base | kTlbShootdownIpiVector);
+            }
+        }
+
+        // Spin until every target has acked. The handler runs with IF=0
+        // and just hits a `lock inc` + iretq, so the worst-case wait is
+        // the round-trip IPI latency — microseconds on healthy hardware.
+        // A bounded spin keeps us from hanging forever if a peer's LAPIC
+        // mis-fires; on timeout we clear g_tlb_request, drop the lock,
+        // then log + proceed (better to risk a stale TLB on one CPU than
+        // to hang the requesting CPU or invert against the serial lock).
+        constexpr u64 kSpinLimit = 1'000'000;
+        u64 spins = 0;
+        while (req.acks < target_count && spins < kSpinLimit)
+        {
+            asm volatile("pause" ::: "memory");
+            ++spins;
+        }
+        timed_out = (req.acks < target_count);
+        g_tlb_request = nullptr;
     }
-    if (req.acks < target_count)
+    if (timed_out)
     {
         KLOG_WARN("arch/smp", "tlb shootdown timeout — some peer did not ack");
     }
-    g_tlb_request = nullptr;
 }
 } // namespace
 

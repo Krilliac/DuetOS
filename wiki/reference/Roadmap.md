@@ -764,12 +764,6 @@ choice, not a one-liner:
   messages while allowing benign ones), not a blanket cap gate that
   would break shell↔app messaging. Needs the integrity-level surface to
   exist first. Owner: `win32/window_syscall.cpp`.
-- **Win32 pipe pool calls `linux::internal::Pipe*` directly (Rule 5).**
-  `named_pipe_syscall.cpp` / `pipe_syscall.cpp` reach into the Linux
-  subsystem's pipe pool — a subsystem-to-subsystem coupling that shares
-  resource accounting across ABIs. Fix: extract the pool into a
-  kernel-owned `kernel/ipc/pipe_pool.{h,cpp}` both subsystems call. A
-  refactor, not a patch. Owner: `kernel/ipc/`, both pipe syscall TUs.
 
 ### DirectX real device backends
 
@@ -1028,16 +1022,22 @@ Still open is the Windows loader lifecycle around that callable image:
 fixture returns NULL and leaves no discoverable module or mapped residue; a
 load/free loop does not grow the process's region or DLL tables.
 
-### Win32 CreateThread stacks are still fixed-size
+### Win32 CreateThread stacks (per-thread guarded + reclaimed; 2-arg ABI pending `dwStackSize`)
 
-Demand growth covers the PE main thread only. `SYS_THREAD_CREATE`
-carves `Process::kV0ThreadStackPages` off the thread-stack arena at
-0x68000000 with no guard region between slots, so a worker thread that
-recurses overflows into its neighbour's stack silently. The machinery
-to fix it already exists (`core::UserStackPlan` / `UserStackClassify`
-in `kernel/proc/user_stack.h`); what it needs is a per-thread
-`UserStackRange` instead of the single per-process one, and an arena
-that leaves guard gaps between slots.
+Resolved for native 64-bit threads (`kernel/proc/user_stack.h`,
+`kernel/proc/process.{h,cpp}`, `kernel/subsystems/win32/thread_syscall.cpp`):
+dead `Process::kV0ThreadStackPages` and the monotonic
+`Process::thread_stack_cursor` were replaced by per-`Task`
+`core::UserStackRange` ownership (`SchedPrepareOwnedUserStack` /
+`UserStackReleaseOwnedMappings`) backed by `Process::thread_stack_arena`.
+Each slot carries a permanent unmapped 4-page inter-slot gap below
+`guard_lo`, SEH guard pages, downward demand growth, clamped reserve
+planning (`UserStackPlanThreadReserveBytes`), and asynchronous-reap-safe
+slot reclamation. Host regression: `test_user_stack_guard`. Follow-up
+item if callers need custom reserve sizes over syscall: wire `rdx` across
+userland `SYS_THREAD_CREATE` callers + `abi/native_syscalls.json` (currently
+2-arg safe, passing `0` for default `64 KiB`), and add a 32-bit `CS=0x3B`
+trampoline before lifting the PE32 `DoThreadCreate` fail-closed check.
 
 ### Win32 handle lifecycle — teardown + close-dispatch gaps (audited 2026-07-26)
 
@@ -1108,9 +1108,16 @@ appears in both `DoFileClose` and `ProcessRelease` (or is in a
 documented exempt list). Currently 12/12 pass. Add future bands to
 this check.
 
-Not audited, out of that audit's fence and still open: whether
-`mm::CopyFromUser`/`CopyToUser` validate a 32-bit process's range with
-no 64-bit canonical-address assumption baked in.
+Closed: PE32 user-range audit landed (`kernel/mm/uaccess_bounds.h`,
+`kernel/mm/paging.cpp`, `kernel/syscall/syscall.cpp`,
+`kernel/arch/x86_64/exceptions.S`). `mm::IsUserAddressRange` (covering
+`CopyFromUser`, `CopyToUser`, `ProbeUserWriteRange`, `CopyUserCString*`,
+`CopyUserString16*`), `SYS_VM_*`, and `SYS_SECTION_MAP` now clamp
+`user_is_pe32` processes to `0x00000000FFFFFFFF` without breaking early-boot
+`PagingSelfTest` or 64-bit user pointers; `SYS_THREAD_SET_CONTEXT`
+preserves `CS=0x3B`/`SS=0x43`, bounds-checks `Rip`/`Rsp`, and masks
+compat GPRs; and `exceptions.S` zero-extends compat trap-entry GPR slots.
+Host regression: `test_uaccess_pe32_bounds`.
 
 The focused `thread3_smoke` regression now opens a live worker by TID
 through `SYS_THREAD_OPEN`, exercises suspend/context/resume through the
@@ -1137,13 +1144,21 @@ datagram, and poll paths snapshot mutable endpoint state under the pool lock.
 Raw `SocketGet` access has been removed from syscall handlers. Runtime build,
 boot, and concurrent socket validation remain outstanding for this slice.
 
-**Still open:** make interrupt nesting distinguish hardware IRQ frames
-from syscall/exception frames and rate-limit the defer diagnostic. Do
-not weaken the nested-IRQ scheduling guard. Separately, the TCB table
-(`kernel/net/tcp*.cpp`, 18 remaining `arch::Cli` sites) and the ARP
-cache are still on the UP-only scheme; the socket pool is the worked
-example to copy. DHCP state is already per-interface and protected by
-its own IRQ-save lock.
+**Landed (TCB, ARP, socket & lockdep hardening):** `kernel/net/` now has zero
+raw `arch::Cli`/`arch::Sti` calls (`tools/test/test-net-tcp-irqsave-contract.py`):
+`tcp.cpp`, `tcp_timer.cpp`, `tcp_segment.cpp`, and `tcp_selftest.cpp` all
+serialize on `g_tcb_lock`, `socket.cpp` drops raw `Cli`/`Sti` around
+`WaitQueueBlockTimeout` and keeps `g_sock_lock` non-nested above `g_tcb_lock`,
+`stack.cpp` retires the legacy internal-pointer `ArpLookup` overload in favor of
+copy-out under `g_arp_lock`, and `g_sock_lock` / `g_tcb_lock` /
+`g_interface_lock` / `g_arp_lock` carry ordered `LockKind::Spin` lockdep classes
+(`kLockClassNetSocket`..`kLockClassNetArp`). Hardware-IRQ nesting depth
+(`HardIrqNestDepth()` in `kernel/arch/x86_64/traps.cpp`) already separates
+hardware IRQs from syscall/exception frames.
+
+**Still open:** rate-limit the `timer preempt deferred (nested IRQ)` debug
+diagnostic in `kernel/arch/x86_64/traps.cpp:787` (without weakening the
+nested-IRQ scheduling guard).
 
 ### General syscall argument-contract checker
 
@@ -1187,7 +1202,10 @@ column-model refactor); `[app-text-selftest]` PASSes every boot.
 The widget library landed (`app_button`, `app_label`, `app_panel`,
 `app_divider`, `app_list_row`, `app_toolbar`, `app_input`,
 `app_scrollbar`) plus 28 per-app migrations. `[app-widgets-selftest]` and
-`[pass-d-selftest] PASS (widgets=ok, apps=28/28)` fire every boot.
+`[pass-d-selftest] PASS (widgets=ok, apps=28/28)` fire every boot (the
+umbrella evaluates `AppWidgetsSelfTestPassed()` and all 28 app
+`*SelfTestPassed()` getters after all app self-tests finish, emitting
+`FAIL` and `kBootSelftestFail` if any fails).
 Aurora (2026-07-28) added `app_palette` on top, so interiors now theme
 from one owner.
 

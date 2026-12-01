@@ -13,13 +13,12 @@
 #include "net/socket.h"
 #include "net/tcp.h"
 
-#include "arch/x86_64/cpu.h"
-#include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
-#include "subsystems/linux/syscall_pipe.h"
+#include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/defer.h"
@@ -53,11 +52,12 @@ SocketStats g_stats = {};
 // socket's wait queue with a bounded timeout, then re-acquires and
 // re-tests its condition.
 //
-// Left unclassified for lockdep — the only lock nested inside it is
-// the scheduler's (via WaitQueueWake{One,All}), and nothing in
-// kernel/sched reaches back into the socket pool.
+// Tagged with `kLockClassNetSocket` for lockdep — never held across TCP,
+// pipe, or allocation calls. The only lock nested inside it is the
+// scheduler's (`kLockClassSched`, via WaitQueueWake{One,All}), and nothing
+// in kernel/sched reaches back into the socket pool.
 constinit sync::SpinLock g_sock_lock = {
-    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassNetSocket};
 
 bool IpZero(Ipv4Address a)
 {
@@ -268,9 +268,9 @@ void FinishSocketTeardown(const SocketTeardown& td)
     if (td.tcb != tcp::kInvalidTcbId)
         tcp::Release(td.tcb);
     if (td.loopback_pipe_recv_idx >= 0)
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
     if (td.loopback_pipe_send_idx >= 0)
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(td.loopback_pipe_send_idx));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(td.loopback_pipe_send_idx));
 }
 
 // Caller holds g_sock_lock. Reserved slots are allocation transactions
@@ -737,17 +737,17 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         const i32 accepted_idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
         if (accepted_idx < 0)
             return false;
-        const i32 c2s_pipe = ::duetos::subsystems::linux::internal::PipeAlloc();
+        const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
         if (c2s_pipe < 0)
         {
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
-        const i32 s2c_pipe = ::duetos::subsystems::linux::internal::PipeAlloc();
+        const i32 s2c_pipe = ::duetos::ipc::PipeAlloc();
         if (s2c_pipe < 0)
         {
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
@@ -758,10 +758,10 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             // Either end went away (or another connector won the
             // listener's single pending slot) while the lock was down.
             sync::SpinLockRelease(g_sock_lock, flags);
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(s2c_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(s2c_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(s2c_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(s2c_pipe));
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
@@ -804,6 +804,9 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         return false;
     // Wait up to 10 s for the handshake to complete.
     const bool ok = tcp::WaitConnected(tcb, /*timeout_ticks=*/1000);
+    Ipv4Address le_ip{};
+    u16 le_port = 0;
+    const bool have_local_endpoint = ok && tcp::GetLocalEndpoint(tcb, &le_ip, &le_port);
     flags = sync::SpinLockAcquire(g_sock_lock);
     // The handshake wait is long; the socket can be closed under us.
     if (!ok || !s.in_use || s.closing)
@@ -818,9 +821,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     s.peer_port = peer_port;
     s.iface_index = iface_index;
     s.connected = true;
-    Ipv4Address le_ip;
-    u16 le_port;
-    if (tcp::GetLocalEndpoint(tcb, &le_ip, &le_port))
+    if (have_local_endpoint)
     {
         s.local_ip = le_ip;
         s.local_port = le_port;
@@ -969,9 +970,10 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             if (park)
             {
-                arch::Cli();
+                // WaitQueueBlockTimeout acquires g_sched_lock (IRQ-save) and
+                // restores this task's own saved RFLAGS on resume — no raw
+                // Cli/Sti that would clobber an int 0x80 caller's IF state.
                 sched::WaitQueueBlockTimeout(wq, /*ticks=*/5);
-                arch::Sti();
             }
         }
         else
@@ -1108,9 +1110,9 @@ i64 SocketRecvDgram(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_sr
         // untimed: the worst case is one late tick, not a reader
         // stuck until the NEXT datagram arrives.
         sync::SpinLockRelease(g_sock_lock, flags);
-        arch::Cli();
+        // WaitQueueBlockTimeout acquires g_sched_lock (IRQ-save) and restores
+        // this task's own saved RFLAGS on resume.
         sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);
-        arch::Sti();
         flags = sync::SpinLockAcquire(g_sock_lock);
     }
     if (!s.in_use || s.closing || s.type != kSocketTypeDgram || s.udp_rx == nullptr)
@@ -1168,8 +1170,7 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         // Kernel-buffer variant: `data` is the syscall handler's kernel
         // staging buffer, not a user pointer — the user-pointer PipeWrite
         // would CopyFromUser it and fail the user-range check (-EFAULT).
-        const i64 wrote = ::duetos::subsystems::linux::internal::PipeWriteKernel(
-            static_cast<u32>(state.loopback_pipe_send_idx), data, len);
+        const i64 wrote = ::duetos::ipc::PipeWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
         if (wrote > 0)
         {
             sync::SpinLockGuard guard(g_sock_lock);
@@ -1240,8 +1241,7 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::subsystems::linux::internal::PipeReadKernel(
-            static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
+        const i64 got = ::duetos::ipc::PipeReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
         if (got > 0)
         {
             sync::SpinLockGuard guard(g_sock_lock);
@@ -1329,10 +1329,8 @@ bool SocketShutdown(u32 idx, u32 how)
         }
         sched::WaitQueueWakeAll(&s.read_wq);
     }
-    // Half-close the TCB — sends FIN. Deliberately outside the pool
-    // lock: tcp::Close runs its own arch::Cli/Sti pair, and that
-    // unconditional Sti would re-enable interrupts while we still
-    // held a non-recursive spinlock the RX path also takes.
+    // Half-close the TCB — sends FIN. Deliberately outside g_sock_lock so
+    // socket pool locks never nest above g_tcb_lock.
     if (half_close != tcp::kInvalidTcbId)
         tcp::Close(half_close);
     return true;
@@ -1457,10 +1455,10 @@ u32 SocketPollEvents(u32 idx)
     if (state.loopback_paired)
     {
         if (state.loopback_pipe_recv_idx >= 0 &&
-            ::duetos::subsystems::linux::internal::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
+            ::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
             events |= kFdRead;
         if (state.loopback_pipe_send_idx >= 0 &&
-            ::duetos::subsystems::linux::internal::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
+            ::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
             events |= kFdWrite;
     }
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)

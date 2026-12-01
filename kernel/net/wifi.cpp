@@ -59,13 +59,15 @@ bool WifiRegisterBackend(u32 iface_index, const WifiBackendOps& ops)
         core::CleanroomTraceRecord("wifi", "register-reject", iface_index, 0, 0);
         return false;
     }
-    sync::SpinLockGuard guard(g_lock);
-    (void)guard;
-    WifiIfaceState& s = g_ifaces[iface_index];
-    s.registered = true;
-    s.ops = ops;
-    s.status.backend_present = true;
-    s.status.iface_index = iface_index;
+    {
+        sync::SpinLockGuard guard(g_lock);
+        (void)guard;
+        WifiIfaceState& s = g_ifaces[iface_index];
+        s.registered = true;
+        s.ops = ops;
+        s.status.backend_present = true;
+        s.status.iface_index = iface_index;
+    }
     KLOG_INFO_V("net/wifi", "WifiRegisterBackend: backend online for iface", iface_index);
     core::CleanroomTraceRecord("wifi", "register-ok", iface_index, 0, 0);
     return true;
@@ -84,17 +86,20 @@ bool WifiScan(u32 iface_index, WifiScanResult* out, u32 max_results, u32* out_co
     }
 
     WifiBackendOps ops{};
+    bool registered = false;
     {
         sync::SpinLockGuard guard(g_lock);
         (void)guard;
         const WifiIfaceState& s = g_ifaces[iface_index];
-        if (!s.registered)
-        {
-            KLOG_WARN_V("net/wifi", "WifiScan: no backend registered for iface", iface_index);
-            core::CleanroomTraceRecord("wifi", "scan-no-backend", iface_index, 0, 0);
-            return false;
-        }
-        ops = s.ops;
+        registered = s.registered;
+        if (registered)
+            ops = s.ops;
+    }
+    if (!registered)
+    {
+        KLOG_WARN_V("net/wifi", "WifiScan: no backend registered for iface", iface_index);
+        core::CleanroomTraceRecord("wifi", "scan-no-backend", iface_index, 0, 0);
+        return false;
     }
     const bool ok = ops.scan(ops.ctx, out, max_results, out_count);
     if (ok)
@@ -137,17 +142,20 @@ bool WifiConnect(u32 iface_index, const char* ssid, WifiSecurity security, const
     }
 
     WifiBackendOps ops{};
+    bool registered = false;
     {
         sync::SpinLockGuard guard(g_lock);
         (void)guard;
         const WifiIfaceState& s = g_ifaces[iface_index];
-        if (!s.registered)
-        {
-            KLOG_WARN_V("net/wifi", "WifiConnect: no backend for iface", iface_index);
-            core::CleanroomTraceRecord("wifi", "connect-no-backend", iface_index, 0, 0);
-            return false;
-        }
-        ops = s.ops;
+        registered = s.registered;
+        if (registered)
+            ops = s.ops;
+    }
+    if (!registered)
+    {
+        KLOG_WARN_V("net/wifi", "WifiConnect: no backend for iface", iface_index);
+        core::CleanroomTraceRecord("wifi", "connect-no-backend", iface_index, 0, 0);
+        return false;
     }
 
     if (!ops.connect(ops.ctx, ssid, security, psk_or_null))
@@ -162,14 +170,16 @@ bool WifiConnect(u32 iface_index, const char* ssid, WifiSecurity security, const
     }
     KLOG_INFO_S("net/wifi", "WifiConnect: connected", "ssid", ssid);
 
-    sync::SpinLockGuard guard(g_lock);
-    (void)guard;
-    WifiIfaceState& s = g_ifaces[iface_index];
-    s.status.backend_present = true;
-    s.status.connected = true;
-    s.status.iface_index = iface_index;
-    s.status.security = security;
-    CopyAsciiBounded(s.status.ssid, sizeof(s.status.ssid), ssid);
+    {
+        sync::SpinLockGuard guard(g_lock);
+        (void)guard;
+        WifiIfaceState& s = g_ifaces[iface_index];
+        s.status.backend_present = true;
+        s.status.connected = true;
+        s.status.iface_index = iface_index;
+        s.status.security = security;
+        CopyAsciiBounded(s.status.ssid, sizeof(s.status.ssid), ssid);
+    }
     core::CleanroomTraceRecord("wifi", "connect-ok", iface_index, static_cast<u64>(security), 0);
     return true;
 }
@@ -184,17 +194,20 @@ bool WifiDisconnect(u32 iface_index)
         return false;
     }
     WifiBackendOps ops{};
+    bool registered = false;
     {
         sync::SpinLockGuard guard(g_lock);
         (void)guard;
         const WifiIfaceState& s = g_ifaces[iface_index];
-        if (!s.registered)
-        {
-            KLOG_WARN_V("net/wifi", "WifiDisconnect: no backend for iface", iface_index);
-            core::CleanroomTraceRecord("wifi", "disconnect-no-backend", iface_index, 0, 0);
-            return false;
-        }
-        ops = s.ops;
+        registered = s.registered;
+        if (registered)
+            ops = s.ops;
+    }
+    if (!registered)
+    {
+        KLOG_WARN_V("net/wifi", "WifiDisconnect: no backend for iface", iface_index);
+        core::CleanroomTraceRecord("wifi", "disconnect-no-backend", iface_index, 0, 0);
+        return false;
     }
     if (!ops.disconnect(ops.ctx))
     {

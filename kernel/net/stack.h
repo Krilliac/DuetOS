@@ -323,14 +323,11 @@ struct ArpEntry
     u8 _pad[3];
 };
 
-/// Legacy pointer lookup. The returned cache pointer is only suitable for
-/// callers externally serialized against ARP mutation. SMP-capable paths must
-/// use the copy-out overload below so eviction cannot race a dereference.
-const ArpEntry* ArpLookup(u32 iface_index, Ipv4Address ip);
-
 /// Copy-out ARP lookup for concurrent RX/task callers. The copied entry is
 /// tagged with the exact live interface generation observed by the operation.
 /// Returns false on miss, expiry, stale generation, or a null output pointer.
+/// Copy-out is the sole public lookup surface so eviction cannot race a
+/// caller's dereference.
 bool ArpLookup(u32 iface_index, Ipv4Address ip, ArpEntry* out_entry);
 
 /// Insert / refresh an ARP entry. Overwrites the matching slot if

@@ -30,6 +30,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
 #include "proc/process.h"
@@ -324,10 +325,10 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
         return kEBADF;
     }
     const u8 state = acquired.snapshot.state;
-    // Pipe-write end → dispatch to pipe pool.
+    // Pipe-write end → dispatch to kernel pipe pool.
     if (state == 4)
     {
-        const i64 result = PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
+        const i64 result = ::duetos::ipc::PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         return result;
     }
@@ -393,10 +394,10 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
     const u8 state = acquired.snapshot.state;
-    // Pipe-read end → dispatch to pipe pool.
+    // Pipe-read end → dispatch to kernel pipe pool.
     if (state == 3)
     {
-        const i64 result = PipeRead(acquired.snapshot.first_cluster, user_buf, len);
+        const i64 result = ::duetos::ipc::PipeRead(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
         return result;
     }

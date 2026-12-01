@@ -85,7 +85,7 @@ The boot site, not the driver, is responsible for consulting these gates;
 
 ### Vendor-neutral dispatcher — `kernel/drivers/iommu/iommu.h`
 
-- `void IommuInit()` — runs the full Intel decode/paging chain + the AMD parse.
+- `void IommuInit()` — runs the full Intel decode/paging chain + the AMD parse (`BootBringupKernelServices` calls it unconditionally outside `DUETOS_BOOT_SELFTEST` before `IommuEnableAtBoot`, so Release/`DUETOS_BOOT_SELFTESTS=OFF` builds still run `VtdPagingInit` when `VtdAvailable()` is true).
 - `IommuVendor IommuDetectedVendor()` — `None` / `Intel` / `Amd` / `Both`.
 - `Result<void> IommuEnableAtBoot()` — picks the vendor path; `Ok` when nothing
   to enable, `Unsupported` on AMD, otherwise the VT-d enable result.

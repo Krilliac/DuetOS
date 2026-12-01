@@ -55,4 +55,11 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
 // main.cpp's anon namespace); pure code motion otherwise.
 void BootBringupDevices(bool force_net_smoke);
 
+// Evaluates `AppWidgetsSelfTestPassed()` and all 28 Pass-D app
+// `*SelfTestPassed()` getters and emits `[pass-d-selftest] PASS|FAIL`.
+// Must run after BOTH `BootBringupDesktop()` (AppWidgets + 27 apps) AND
+// `BootBringupDevices()` (`ScreenshotSelfTest`) complete, and before
+// `BootReportEmit()`. No-op when `kBootSelfTests` is false.
+void BootEmitPassDSelftestSummary();
+
 } // namespace duetos::core

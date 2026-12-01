@@ -40,9 +40,9 @@
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/kfile.h"
+#include "ipc/pipe_pool.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -153,12 +153,9 @@ void AdvanceStableSequenceLocked(u64* sequence)
 
 void WakeQueuePreservingInterrupts(sched::WaitQueue* queue)
 {
-    constexpr u64 kRflagsInterruptEnable = 1ULL << 9;
-    const bool interrupts_were_enabled = (arch::ReadRflags() & kRflagsInterruptEnable) != 0;
-    arch::Cli();
+    // WaitQueueWakeAll acquires g_sched_lock with IRQ-save internally and
+    // restores the caller's RFLAGS.IF on release.
     sched::WaitQueueWakeAll(queue);
-    if (interrupts_were_enabled)
-        arch::Sti();
 }
 
 sched::WaitQueueBlockResult WaitForStableSequence(sched::WaitQueue* queue, const u64* sequence, u64 observed_sequence)
@@ -985,11 +982,11 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
         ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
         break;
     case 3: // pipe-read
-        if ((interest_mask & kEPOLLIN) && PipeReadReady(slot.first_cluster))
+        if ((interest_mask & kEPOLLIN) && ::duetos::ipc::PipeReadReady(slot.first_cluster))
             ready |= kEPOLLIN;
         break;
     case 4: // pipe-write
-        if ((interest_mask & kEPOLLOUT) && PipeWriteReady(slot.first_cluster))
+        if ((interest_mask & kEPOLLOUT) && ::duetos::ipc::PipeWriteReady(slot.first_cluster))
             ready |= kEPOLLOUT;
         break;
     case 5: // eventfd

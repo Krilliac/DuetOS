@@ -47,6 +47,7 @@ struct ThreadPrepareContext
     core::UserStackRange user_stack;
     mm::AddressSpaceReservationToken stack_reservation;
     u64 user_gs_base;
+    u64 stack_slot_lo;
     u64 tid;
 };
 
@@ -73,6 +74,7 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
             "prepared task lost reserved handle slot");
     row.tid = context->tid;
     row.user_stack_va = context->user_stack.reserve_lo;
+    row.stack_slot_lo = context->stack_slot_lo;
     sync::SpinLockRelease(process->win32_thread_lock, flags);
 }
 
@@ -159,13 +161,12 @@ constexpr u32 kDllThreadAttach = 2;
 constexpr u64 kTebOffSelf = 0x30;
 constexpr u64 kTebOffTlsPtr = 0x58;
 
-// Demand-grown secondary stacks occupy disjoint [guard,reservation]
-// windows below the main TEB at 0x70000000. The legacy cursor remains the
-// process-wide allocator, but each published Task owns only its own range.
-constexpr u64 kThreadStackArenaLimit = 0x70000000ULL;
-constexpr u64 kThreadStackReserveBytes = core::kUserStackReserveMin;
+// Demand-grown secondary stacks occupy disjoint guarded slots inside
+// [0x68000000, 0x6FFFC000) below the main TEB at 0x70000000. Each slot begins
+// with an unmapped inter-slot safety gap (`kUserStackSlotGapPages`) below
+// `[guard_lo, top)`, keeping sibling stacks isolated even after a one-shot
+// SEH guard commit (`guard_taken`).
 constexpr u64 kThreadStackInitialCommitBytes = core::kUserStackCommitMinPages * mm::kPageSize;
-constexpr u64 kThreadStackFootprint = kThreadStackReserveBytes + core::kUserStackGuardPages * mm::kPageSize;
 
 constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
 
@@ -411,7 +412,7 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, u64 real_start_va, u64 thr
 
 } // namespace
 
-void DoThreadCreate(arch::TrapFrame* frame)
+void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -427,15 +428,24 @@ void DoThreadCreate(arch::TrapFrame* frame)
         return;
     }
 
+    if (proc->user_is_pe32)
+    {
+        // Compat-mode PE32 threads require 32-bit Ring3 entry (CS=0x3B)
+        // and a <4 GiB exit trampoline; fail closed instead of launching
+        // into CS=0x2B.
+        SerialWrite("[thread] create FAIL pe32 compat unsupported pid=");
+        SerialWriteHex(proc->pid);
+        SerialWrite("\n");
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+
     const u64 start_va = frame->rdi;
     const u64 param = frame->rsi;
 
-    // Basic input validation. start_va must be non-zero and in
-    // the user half of the canonical VA range (we enforce the
-    // latter by requiring the high bit unset — the full
-    // canonical-form check is the paging layer's problem and
-    // would catch any truly wild value on the first #PF).
-    if (start_va == 0 || (start_va & (1ULL << 63)) != 0)
+    // Basic input validation. start_va must be non-zero and wholly inside
+    // the caller's valid user address range.
+    if (start_va == 0 || !mm::IsUserAddressRangeForMode(start_va, 1, proc->user_is_pe32))
     {
         SerialWrite("[thread] create FAIL invalid rip pid=");
         SerialWriteHex(proc->pid);
@@ -452,58 +462,37 @@ void DoThreadCreate(arch::TrapFrame* frame)
     // yield, and a concurrent SYS_THREAD_CREATE on another CPU must
     // not pick the same slot. Disabling local interrupts alone does
     // not serialize that peer.
-    // The handle metadata (tid, user_stack_va) gets filled in further
-    // down once SchedCreateUser succeeds.
+    // The handle metadata (tid, user_stack_va, stack_slot_lo) gets filled in
+    // further down once SchedCreateUser succeeds.
     u32 slot = Process::kWin32ThreadCap;
     u64 claim_generation = 0;
-    core::UserStackRange user_stack{};
-    bool stack_arena_exhausted = false;
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
-        const u64 stack_guard_lo = proc->thread_stack_cursor;
-        if ((stack_guard_lo & (mm::kPageSize - 1)) != 0 ||
-            stack_guard_lo > kThreadStackArenaLimit - kThreadStackFootprint)
+        for (u32 i = 0; i < Process::kWin32ThreadCap; ++i)
         {
-            stack_arena_exhausted = true;
-        }
-        else
-        {
-            user_stack = core::UserStackPlanAt(stack_guard_lo + kThreadStackFootprint, kThreadStackReserveBytes,
-                                               kThreadStackInitialCommitBytes, nullptr);
-            if (!core::UserStackRangeIsValid(user_stack) || user_stack.guard_lo != stack_guard_lo)
+            if (!proc->win32_threads[i].in_use)
             {
-                stack_arena_exhausted = true;
-            }
-        }
-        if (!stack_arena_exhausted)
-        {
-            for (u32 i = 0; i < Process::kWin32ThreadCap; ++i)
-            {
-                if (!proc->win32_threads[i].in_use)
-                {
-                    slot = i;
-                    proc->win32_threads[i].in_use = true;
-                    proc->win32_threads[i].creating = true;
-                    proc->win32_threads[i].handle_open = false;
-                    proc->win32_threads[i].exited = false;
-                    proc->win32_threads[i].exit_code = 0x103; // STILL_ACTIVE for this generation
+                slot = i;
+                proc->win32_threads[i].in_use = true;
+                proc->win32_threads[i].creating = true;
+                proc->win32_threads[i].handle_open = false;
+                proc->win32_threads[i].exited = false;
+                proc->win32_threads[i].exit_code = 0x103; // STILL_ACTIVE for this generation
+                ++proc->win32_threads[i].generation;
+                if (proc->win32_threads[i].generation == 0)
                     ++proc->win32_threads[i].generation;
-                    if (proc->win32_threads[i].generation == 0)
-                        ++proc->win32_threads[i].generation;
-                    claim_generation = proc->win32_threads[i].generation;
-                    proc->win32_threads[i].tid = 0;
-                    proc->win32_threads[i].user_stack_va = 0;
-                    proc->thread_stack_cursor = user_stack.top;
-                    break;
-                }
+                claim_generation = proc->win32_threads[i].generation;
+                proc->win32_threads[i].tid = 0;
+                proc->win32_threads[i].user_stack_va = 0;
+                proc->win32_threads[i].stack_slot_lo = 0;
+                break;
             }
         }
         sync::SpinLockRelease(proc->win32_thread_lock, flags);
     }
     if (slot == Process::kWin32ThreadCap)
     {
-        SerialWrite(stack_arena_exhausted ? "[thread] create stack-arena exhausted pid="
-                                          : "[thread] create out-of-handles pid=");
+        SerialWrite("[thread] create out-of-handles pid=");
         SerialWriteHex(proc->pid);
         SerialWrite("\n");
         frame->rax = static_cast<u64>(-1);
@@ -522,27 +511,108 @@ void DoThreadCreate(arch::TrapFrame* frame)
             th.exit_code = 0x103;
             th.tid = 0;
             th.user_stack_va = 0;
+            th.stack_slot_lo = 0;
         }
         sync::SpinLockRelease(proc->win32_thread_lock, flags);
     };
 
-    // The spin-protected cursor claim makes the VA choice unique among
-    // peer creators. The address-space reservation is acquired only after
-    // dropping that spinlock: it takes the AS mutation mutex and may grow
-    // its ledger. From this point every stack PTE requires the exact token.
-    // The cursor is deliberately not rolled back on failure because a peer
-    // may already have claimed a later window.
+    // Claim a stack slot via UserStackArena under win32_thread_lock, then
+    // drop the spinlock before acquiring AddressSpace's mutation mutex.
+    // Exited threads may still have pending ReaperMain reservations in AS;
+    // any probe collision aborts back to Reclaimable and skips past cand_lo.
+    u64 stack_slot_lo = 0;
+    core::UserStackRange user_stack{};
     mm::AddressSpaceReservationToken stack_reservation{};
-    if (!mm::AddressSpaceReserveUserRange(proc->as, user_stack.guard_lo, user_stack.top, &stack_reservation))
+    bool stack_reserved = false;
+    u64 min_lo = 0;
+    for (;;)
     {
-        SerialWrite("[thread] create FAIL stack reservation conflict/exhaustion pid=");
+        u64 cand_lo = 0;
+        u64 cand_span_hi = 0;
+        core::UserStackRange cand_stack{};
+        bool has_cand = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+            if (proc->thread_stack_arena.base == 0 && proc->thread_stack_arena.limit == 0)
+            {
+                proc->thread_stack_arena.Init();
+            }
+            has_cand = proc->thread_stack_arena.BeginReclaimProbe(requested_stack_bytes, kThreadStackInitialCommitBytes,
+                                                                  min_lo, &cand_lo, &cand_span_hi, &cand_stack);
+            sync::SpinLockRelease(proc->win32_thread_lock, flags);
+        }
+        if (!has_cand)
+        {
+            break;
+        }
+        if (mm::AddressSpaceReserveUserRange(proc->as, cand_stack.guard_lo, cand_stack.top, &stack_reservation))
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+            const bool committed =
+                proc->thread_stack_arena.FinishReclaimProbeSuccess(cand_lo, cand_stack.top, cand_span_hi);
+            sync::SpinLockRelease(proc->win32_thread_lock, flags);
+            KASSERT(committed, "win32/thread", "stack arena probe commit failed");
+            stack_slot_lo = cand_lo;
+            user_stack = cand_stack;
+            stack_reserved = true;
+            break;
+        }
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+            (void)proc->thread_stack_arena.AbortReclaimProbe(cand_lo, cand_span_hi);
+            sync::SpinLockRelease(proc->win32_thread_lock, flags);
+        }
+        min_lo = cand_lo + mm::kPageSize;
+    }
+
+    if (!stack_reserved)
+    {
+        u64 bump_lo = 0;
+        core::UserStackRange bump_stack{};
+        bool bumped = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+            if (proc->thread_stack_arena.base == 0 && proc->thread_stack_arena.limit == 0)
+            {
+                proc->thread_stack_arena.Init();
+            }
+            bumped = proc->thread_stack_arena.BumpAllocate(requested_stack_bytes, kThreadStackInitialCommitBytes,
+                                                           &bump_lo, &bump_stack);
+            sync::SpinLockRelease(proc->win32_thread_lock, flags);
+        }
+        if (bumped)
+        {
+            if (mm::AddressSpaceReserveUserRange(proc->as, bump_stack.guard_lo, bump_stack.top, &stack_reservation))
+            {
+                stack_slot_lo = bump_lo;
+                user_stack = bump_stack;
+                stack_reserved = true;
+            }
+            else
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+                (void)proc->thread_stack_arena.ReleaseUnusedAllocated(bump_lo);
+                sync::SpinLockRelease(proc->win32_thread_lock, flags);
+            }
+        }
+    }
+
+    if (!stack_reserved)
+    {
+        SerialWrite("[thread] create FAIL stack-arena reservation pid=");
         SerialWriteHex(proc->pid);
         SerialWrite("\n");
         release_claimed_slot();
         frame->rax = static_cast<u64>(-1);
         return;
     }
-    auto unwind_stack = [&]() { core::UserStackReleaseOwnedMappings(proc->as, user_stack, stack_reservation); };
+    auto unwind_stack = [&]()
+    {
+        core::UserStackReleaseOwnedMappings(proc->as, user_stack, stack_reservation);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
+        (void)proc->thread_stack_arena.ReleaseUnusedAllocated(stack_slot_lo);
+        sync::SpinLockRelease(proc->win32_thread_lock, flags);
+    };
 
     // Commit only the bounded initial top pages as RW + user + NX;
     // page faults grow the current Task's descriptor downward.
@@ -683,8 +753,8 @@ void DoThreadCreate(arch::TrapFrame* frame)
     hexd(static_cast<u8>(slot));
     thread_name[nlen] = '\0';
 
-    ThreadPrepareContext prepare_context{proc,           slot, claim_generation, user_stack, stack_reservation,
-                                         per_thread_teb, 0};
+    ThreadPrepareContext prepare_context{
+        proc, slot, claim_generation, user_stack, stack_reservation, per_thread_teb, stack_slot_lo, 0};
     const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(&Ring3ThreadEntry, desc, thread_name, proc,
                                                                           &PrepareWin32ThreadTask, &prepare_context);
     if (!result.created)

@@ -9,10 +9,10 @@
 #include "subsystems/win32/named_pipe_syscall.h"
 
 #include "ipc/named_pipes.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
-#include "subsystems/linux/syscall_pipe.h"
 
 namespace duetos::subsystems::win32
 {
@@ -105,7 +105,7 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
     }
 
     // Allocate the pipe pool slot. read_refs = write_refs = 1.
-    const i32 pool_idx = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_idx = ::duetos::ipc::PipeAlloc();
     if (pool_idx < 0)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
@@ -120,8 +120,8 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         NamedPipeRegisterServer(name, static_cast<u32>(pool_idx), server_is_writer, &registry_gen);
     if (registry_slot < 0)
     {
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_idx));
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_idx));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_idx));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_idx));
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
         frame->rax = kBadResult;
         return;
@@ -140,9 +140,9 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
         if (server_is_writer)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_idx));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_idx));
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_idx));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_idx));
         NamedPipeOnServerClose(static_cast<i8>(registry_slot), registry_gen);
         frame->rax = kBadResult;
         return;
@@ -201,9 +201,9 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
     if (!::duetos::core::ProcessPublishWin32FileHandle(proc, reservation, candidate, &handle))
     {
         if (client_is_writer)
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(pool_idx);
+            ::duetos::ipc::PipeReleaseWrite(pool_idx);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(pool_idx);
+            ::duetos::ipc::PipeReleaseRead(pool_idx);
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
         frame->rax = kBadResult;
         return;

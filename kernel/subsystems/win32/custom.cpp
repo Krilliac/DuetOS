@@ -1,14 +1,14 @@
 #include "subsystems/win32/custom.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "arch/x86_64/traps.h"
-#include "proc/process.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 
 namespace duetos::subsystems::win32::custom
@@ -22,8 +22,11 @@ namespace
 // graph crosses processes (a process A holding a mutex that
 // process B's threads are waiting on is a possible cycle).
 //
-// All accesses guarded by arch::Cli/Sti — every consumer is a
-// syscall handler running in a task context.
+// All accesses guarded by g_custom_lock (IRQ-save sync::SpinLock),
+// preserving RFLAGS.IF across int 0x80 traps and serializing SMP
+// callers.
+constinit sync::SpinLock g_custom_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 InputReplayEntry g_input_replay[kInputReplayDepth];
 u32 g_input_replay_head;
 u32 g_input_replay_count;
@@ -94,11 +97,11 @@ const char* PolicyName(u64 bit)
 
 bool PolicyOn(const ProcessCustomState* s, u64 bit)
 {
-    return s != nullptr && (s->policy & bit) != 0;
+    return s != nullptr && (__atomic_load_n(&s->policy, __ATOMIC_ACQUIRE) & bit) != 0;
 }
 
 // Find the wait-graph slot for a given waiter task id, or
-// kWaitGraphCap if none. Caller must hold IRQs off.
+// kWaitGraphCap if none. Caller must hold g_custom_lock.
 u32 FindWaitEdge(u64 waiter_tid)
 {
     for (u32 i = 0; i < kWaitGraphCap; ++i)
@@ -110,7 +113,7 @@ u32 FindWaitEdge(u64 waiter_tid)
 }
 
 // Reserve a free wait-graph slot (returns kWaitGraphCap if full).
-// Caller must hold IRQs off.
+// Caller must hold g_custom_lock.
 u32 AcquireWaitEdge()
 {
     for (u32 i = 0; i < kWaitGraphCap; ++i)
@@ -124,7 +127,8 @@ u32 AcquireWaitEdge()
 // Walk the wait-for graph starting from `start_tid`, following
 // edges from waiter -> holder. Returns true iff we revisit a tid
 // that was already on the path (= a cycle). Bounded to
-// kWaitGraphCap steps so we always terminate.
+// kWaitGraphCap steps so we always terminate. Caller must hold
+// g_custom_lock.
 bool DetectCycle(u64 start_tid)
 {
     u64 visited[kWaitGraphCap];
@@ -149,32 +153,79 @@ bool DetectCycle(u64 start_tid)
     return false;
 }
 
-void LogCycle(u64 start_tid)
+struct CycleHop
 {
-    arch::SerialWrite("[w32-custom] DEADLOCK detected from tid=");
-    arch::SerialWriteHex(start_tid);
-    arch::SerialWrite(" graph:\n");
+    u64 waiter_tid;
+    u64 waiter_pid;
+    u64 handle;
+    u64 holder_tid;
+    u64 holder_pid;
+};
+
+constexpr u32 kMaxCycleLogHops = 16;
+
+// Capture cycle edges while holding g_custom_lock so serial logging runs
+// after unlock (never nesting g_custom_lock -> serial lock).
+u32 SnapshotCycleLocked(u64 start_tid, CycleHop* out_hops, u32 cap, bool& truncated)
+{
+    truncated = false;
+    u32 count = 0;
     u64 cur = start_tid;
     for (u32 step = 0; step < kWaitGraphCap; ++step)
     {
         const u32 idx = FindWaitEdge(cur);
         if (idx == kWaitGraphCap)
             break;
-        arch::SerialWrite("    tid=");
-        arch::SerialWriteHex(g_wait_graph[idx].waiter_tid);
-        arch::SerialWrite(" pid=");
-        arch::SerialWriteHex(g_wait_graph[idx].waiter_pid);
-        arch::SerialWrite(" -> waits handle=");
-        arch::SerialWriteHex(g_wait_graph[idx].handle);
-        arch::SerialWrite(" held by tid=");
-        arch::SerialWriteHex(g_wait_graph[idx].holder_tid);
-        arch::SerialWrite(" pid=");
-        arch::SerialWriteHex(g_wait_graph[idx].holder_pid);
-        arch::SerialWrite("\n");
+        if (count >= cap)
+        {
+            truncated = true;
+            break;
+        }
+        out_hops[count].waiter_tid = g_wait_graph[idx].waiter_tid;
+        out_hops[count].waiter_pid = g_wait_graph[idx].waiter_pid;
+        out_hops[count].handle = g_wait_graph[idx].handle;
+        out_hops[count].holder_tid = g_wait_graph[idx].holder_tid;
+        out_hops[count].holder_pid = g_wait_graph[idx].holder_pid;
+        ++count;
         cur = g_wait_graph[idx].holder_tid;
         if (cur == 0 || cur == start_tid)
             break;
+        bool seen = false;
+        for (u32 j = 0; j < count; ++j)
+        {
+            if (out_hops[j].waiter_tid == cur)
+            {
+                seen = true;
+                break;
+            }
+        }
+        if (seen)
+            break;
     }
+    return count;
+}
+
+void LogCycleSnapshot(u64 start_tid, const CycleHop* hops, u32 count, bool truncated)
+{
+    arch::SerialWrite("[w32-custom] DEADLOCK detected from tid=");
+    arch::SerialWriteHex(start_tid);
+    arch::SerialWrite(" graph:\n");
+    for (u32 i = 0; i < count; ++i)
+    {
+        arch::SerialWrite("    tid=");
+        arch::SerialWriteHex(hops[i].waiter_tid);
+        arch::SerialWrite(" pid=");
+        arch::SerialWriteHex(hops[i].waiter_pid);
+        arch::SerialWrite(" -> waits handle=");
+        arch::SerialWriteHex(hops[i].handle);
+        arch::SerialWrite(" held by tid=");
+        arch::SerialWriteHex(hops[i].holder_tid);
+        arch::SerialWrite(" pid=");
+        arch::SerialWriteHex(hops[i].holder_pid);
+        arch::SerialWrite("\n");
+    }
+    if (truncated)
+        arch::SerialWrite("    ... (truncated)\n");
 }
 
 } // namespace
@@ -183,69 +234,85 @@ ProcessCustomState* EnsureState(core::Process* proc)
 {
     if (proc == nullptr)
         return nullptr;
-    if (proc->win32_custom_state != nullptr)
-        return static_cast<ProcessCustomState*>(proc->win32_custom_state);
+    if (void* existing = __atomic_load_n(&proc->win32_custom_state, __ATOMIC_ACQUIRE); existing != nullptr)
+        return static_cast<ProcessCustomState*>(existing);
     auto* s = static_cast<ProcessCustomState*>(mm::KMalloc(sizeof(ProcessCustomState)));
     if (s == nullptr)
         return nullptr;
     ZeroBytes(s, sizeof(ProcessCustomState));
-    proc->win32_custom_state = s;
-    return s;
+    ProcessCustomState* published = nullptr;
+    {
+        sync::SpinLockGuard guard(g_custom_lock);
+        if (proc->win32_custom_state == nullptr)
+        {
+            __atomic_store_n(&proc->win32_custom_state, static_cast<void*>(s), __ATOMIC_RELEASE);
+            published = s;
+        }
+        else
+        {
+            published = static_cast<ProcessCustomState*>(proc->win32_custom_state);
+        }
+    }
+    if (published != s)
+        mm::KFree(s);
+    return published;
 }
 
 ProcessCustomState* GetState(core::Process* proc)
 {
     if (proc == nullptr)
         return nullptr;
-    return static_cast<ProcessCustomState*>(proc->win32_custom_state);
+    return static_cast<ProcessCustomState*>(__atomic_load_n(&proc->win32_custom_state, __ATOMIC_ACQUIRE));
 }
 
 void ApplySystemDefaultPolicy(core::Process* proc)
 {
     if (proc == nullptr)
         return;
-    const u64 mask = g_system_default_policy & kPolicyAllMask;
+    const u64 mask = GetSystemDefaultPolicy() & kPolicyAllMask;
     if (mask == 0)
         return; // operator turned everything off — skip the alloc
     auto* s = EnsureState(proc);
     if (s == nullptr)
         return; // OOM — diagnostics are best-effort
-    // Set policy without holding IRQs off; the field is u64 and
-    // the only racing readers are syscall handlers in the same
-    // task's context. No serial output here — the call path is
-    // already deep inside PeLoad → Win32HeapInit and adding
-    // string formatting here has been observed to push the
-    // kernel-stack chain over its 16 KiB limit on the second PE
-    // spawn (the preload-DLL stack-local array eats ~5 KiB).
-    s->policy |= mask;
+    // No serial output here — the call path is already deep inside
+    // PeLoad -> Win32HeapInit and adding string formatting here has
+    // been observed to push the kernel-stack chain over its 16 KiB
+    // limit on the second PE spawn (the preload-DLL stack-local array
+    // eats ~5 KiB).
+    sync::SpinLockGuard guard(g_custom_lock);
+    __atomic_store_n(&s->policy, s->policy | mask, __ATOMIC_RELEASE);
 }
 
 u64 GetSystemDefaultPolicy()
 {
-    return g_system_default_policy;
+    return __atomic_load_n(&g_system_default_policy, __ATOMIC_ACQUIRE);
 }
 
 void SetSystemDefaultPolicy(u64 mask)
 {
-    g_system_default_policy = mask & kPolicyAllMask;
+    __atomic_store_n(&g_system_default_policy, mask & kPolicyAllMask, __ATOMIC_RELEASE);
 }
 
 void CleanupProcess(core::Process* proc)
 {
-    if (proc == nullptr || proc->win32_custom_state == nullptr)
+    if (proc == nullptr || GetState(proc) == nullptr)
         return;
-    auto* s = static_cast<ProcessCustomState*>(proc->win32_custom_state);
-    proc->win32_custom_state = nullptr;
-    // Also wipe any wait edges this process held — every such
-    // edge points at a tid that's about to disappear.
-    arch::Cli();
-    for (u32 i = 0; i < kWaitGraphCap; ++i)
+    ProcessCustomState* s = nullptr;
     {
-        if (g_wait_graph[i].in_use && g_wait_graph[i].waiter_pid == proc->pid)
-            g_wait_graph[i].in_use = false;
+        sync::SpinLockGuard guard(g_custom_lock);
+        s = static_cast<ProcessCustomState*>(proc->win32_custom_state);
+        __atomic_store_n(&proc->win32_custom_state, static_cast<void*>(nullptr), __ATOMIC_RELEASE);
+        // Also wipe any wait edges this process held — every such
+        // edge points at a tid that's about to disappear.
+        for (u32 i = 0; i < kWaitGraphCap; ++i)
+        {
+            if (g_wait_graph[i].in_use && g_wait_graph[i].waiter_pid == proc->pid)
+                g_wait_graph[i].in_use = false;
+        }
     }
-    arch::Sti();
-    mm::KFree(s);
+    if (s != nullptr)
+        mm::KFree(s);
 }
 
 // ---------- Hook: syscall entry (flight recorder) ----------
@@ -254,7 +321,9 @@ void OnSyscallEntry(core::Process* proc, u64 num, const arch::TrapFrame* frame)
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyFlightRecorder))
         return;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
+    if ((s->policy & kPolicyFlightRecorder) == 0)
+        return;
     FlightRecord& rec = s->flight[s->flight_head];
     rec.timestamp_ns = NowNs();
     rec.rip = frame->rip;
@@ -266,7 +335,6 @@ void OnSyscallEntry(core::Process* proc, u64 num, const arch::TrapFrame* frame)
     s->flight_head = (s->flight_head + 1) % kFlightRecorderDepth;
     if (s->flight_count < kFlightRecorderDepth)
         s->flight_count += 1;
-    arch::Sti();
 }
 
 // ---------- Hook: handle alloc / close / lookup ----------
@@ -275,7 +343,9 @@ void OnHandleAlloc(core::Process* proc, u64 handle, u32 syscall_num, u64 caller_
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyHandleProvenance))
         return;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
+    if ((s->policy & kPolicyHandleProvenance) == 0)
+        return;
     // Search for an existing inactive entry with the same handle
     // (handle slots get reused) — reuse it and bump generation.
     for (u32 i = 0; i < s->handles_count; ++i)
@@ -287,7 +357,6 @@ void OnHandleAlloc(core::Process* proc, u64 handle, u32 syscall_num, u64 caller_
             s->handles[i].creator_rip = caller_rip;
             s->handles[i].timestamp_ns = NowNs();
             s->handles[i].syscall_num = syscall_num;
-            arch::Sti();
             return;
         }
     }
@@ -310,7 +379,6 @@ void OnHandleAlloc(core::Process* proc, u64 handle, u32 syscall_num, u64 caller_
         s->handles[oldest].syscall_num = syscall_num;
         s->handles[oldest].generation = 0;
         s->handles[oldest].active = true;
-        arch::Sti();
         return;
     }
     HandleProvenance& rec = s->handles[s->handles_count++];
@@ -320,7 +388,6 @@ void OnHandleAlloc(core::Process* proc, u64 handle, u32 syscall_num, u64 caller_
     rec.syscall_num = syscall_num;
     rec.generation = 0;
     rec.active = true;
-    arch::Sti();
 }
 
 void OnHandleClose(core::Process* proc, u64 handle)
@@ -328,7 +395,7 @@ void OnHandleClose(core::Process* proc, u64 handle)
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyHandleProvenance))
         return;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
     for (u32 i = 0; i < s->handles_count; ++i)
     {
         if (s->handles[i].handle == handle && s->handles[i].active)
@@ -337,11 +404,9 @@ void OnHandleClose(core::Process* proc, u64 handle)
             // Generation is bumped on the next OnHandleAlloc reuse —
             // any read-after-close in the meantime sees `active=false`
             // and can be flagged as a UAF by IsHandleActive.
-            arch::Sti();
             return;
         }
     }
-    arch::Sti();
 }
 
 bool IsHandleActive(core::Process* proc, u64 handle)
@@ -349,16 +414,19 @@ bool IsHandleActive(core::Process* proc, u64 handle)
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyHandleProvenance))
         return true; // policy off — caller proceeds as normal
-    arch::Cli();
+    bool found = false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_custom_lock);
     for (u32 i = 0; i < s->handles_count; ++i)
     {
         if (s->handles[i].handle == handle && s->handles[i].active)
         {
-            arch::Sti();
-            return true;
+            found = true;
+            break;
         }
     }
-    arch::Sti();
+    sync::SpinLockRelease(g_custom_lock, flags);
+    if (found)
+        return true;
     arch::SerialWrite("[w32-custom] use-after-close handle=");
     arch::SerialWriteHex(handle);
     arch::SerialWrite(" pid=");
@@ -373,12 +441,11 @@ void OnLastErrorSet(core::Process* proc, u32 value, u64 caller_rip, u32 syscall_
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyErrorProvenance))
         return;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
     s->error.last_value = value;
     s->error.set_rip = caller_rip;
     s->error.set_timestamp_ns = NowNs();
     s->error.set_syscall_num = syscall_num;
-    arch::Sti();
 }
 
 // ---------- Hook: heap free / quarantine ----------
@@ -387,7 +454,7 @@ void OnHeapFree(core::Process* proc, u64 user_va, u64 size)
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyQuarantineFree))
         return;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
     if (s->quarantine_count >= kQuarantineDepth)
     {
         // Ring is full — drop the oldest. The dropped entry's
@@ -404,7 +471,6 @@ void OnHeapFree(core::Process* proc, u64 user_va, u64 size)
     s->quarantine[idx].size = size;
     s->quarantine[idx].release_tick = ::duetos::time::TickCount() + kQuarantineTicks;
     s->quarantine_count += 1;
-    arch::Sti();
 }
 
 bool IsQuarantined(core::Process* proc, u64 user_va)
@@ -412,7 +478,7 @@ bool IsQuarantined(core::Process* proc, u64 user_va)
     auto* s = GetState(proc);
     if (!PolicyOn(s, kPolicyQuarantineFree))
         return false;
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
     const u64 now_tick = ::duetos::time::TickCount();
     // Drain expired entries from the head.
     while (s->quarantine_count > 0 && s->quarantine[s->quarantine_head].release_tick <= now_tick)
@@ -420,20 +486,15 @@ bool IsQuarantined(core::Process* proc, u64 user_va)
         s->quarantine_head = (s->quarantine_head + 1) % kQuarantineDepth;
         s->quarantine_count -= 1;
     }
-    bool found = false;
     for (u32 step = 0; step < s->quarantine_count; ++step)
     {
         const u32 i = (s->quarantine_head + step) % kQuarantineDepth;
         const u64 base = s->quarantine[i].user_va;
         const u64 end = base + s->quarantine[i].size;
         if (user_va >= base && user_va < end)
-        {
-            found = true;
-            break;
-        }
+            return true;
     }
-    arch::Sti();
-    return found;
+    return false;
 }
 
 // ---------- Hook: mutex wait / contention / deadlock ----------
@@ -442,44 +503,44 @@ bool OnMutexWaitStart(core::Process* proc, u32 mutex_slot, u64 handle, u64 holde
     auto* s = GetState(proc);
     if (s == nullptr)
         return false;
-    sched::Task* me = sched::CurrentTask();
     const u64 me_tid = sched::CurrentTaskId();
-    (void)me;
 
+    bool cycle = false;
+    bool should_log = false;
+    bool truncated = false;
+    CycleHop hops[kMaxCycleLogHops];
+    u32 hop_count = 0;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_custom_lock);
     if ((s->policy & kPolicyContentionProfile) != 0 && mutex_slot < kContentionSlotCap)
-    {
-        arch::Cli();
         s->contention[mutex_slot].wait_count += 1;
-        arch::Sti();
-    }
 
-    if ((s->policy & kPolicyDeadlockDetect) == 0)
-        return false;
+    if ((s->policy & kPolicyDeadlockDetect) != 0)
+    {
+        u32 idx = FindWaitEdge(me_tid);
+        if (idx == kWaitGraphCap)
+            idx = AcquireWaitEdge();
+        if (idx != kWaitGraphCap)
+        {
+            g_wait_graph[idx].in_use = true;
+            g_wait_graph[idx].waiter_tid = me_tid;
+            g_wait_graph[idx].waiter_pid = proc->pid;
+            g_wait_graph[idx].holder_tid = holder_tid;
+            g_wait_graph[idx].holder_pid = holder_pid;
+            g_wait_graph[idx].handle = handle;
+            cycle = DetectCycle(me_tid);
+            if (cycle && !s->cycle_reported)
+            {
+                s->cycle_reported = true;
+                should_log = true;
+                hop_count = SnapshotCycleLocked(me_tid, hops, kMaxCycleLogHops, truncated);
+            }
+        }
+    }
+    sync::SpinLockRelease(g_custom_lock, flags);
 
-    arch::Cli();
-    u32 idx = FindWaitEdge(me_tid);
-    if (idx == kWaitGraphCap)
-        idx = AcquireWaitEdge();
-    if (idx == kWaitGraphCap)
-    {
-        // Wait graph full — silently degrade (no detection this
-        // time around). Better than blocking the wait itself.
-        arch::Sti();
-        return false;
-    }
-    g_wait_graph[idx].in_use = true;
-    g_wait_graph[idx].waiter_tid = me_tid;
-    g_wait_graph[idx].waiter_pid = proc->pid;
-    g_wait_graph[idx].holder_tid = holder_tid;
-    g_wait_graph[idx].holder_pid = holder_pid;
-    g_wait_graph[idx].handle = handle;
-    const bool cycle = DetectCycle(me_tid);
-    if (cycle && !s->cycle_reported)
-    {
-        s->cycle_reported = true;
-        LogCycle(me_tid);
-    }
-    arch::Sti();
+    if (should_log)
+        LogCycleSnapshot(me_tid, hops, hop_count, truncated);
     return cycle;
 }
 
@@ -489,7 +550,7 @@ void OnMutexWaitEnd(core::Process* proc, u32 mutex_slot, u64 wait_ticks)
     if (s == nullptr)
         return;
     const u64 me_tid = sched::CurrentTaskId();
-    arch::Cli();
+    sync::SpinLockGuard guard(g_custom_lock);
     const u32 idx = FindWaitEdge(me_tid);
     if (idx != kWaitGraphCap)
         g_wait_graph[idx].in_use = false;
@@ -499,7 +560,6 @@ void OnMutexWaitEnd(core::Process* proc, u32 mutex_slot, u64 wait_ticks)
         // 100 Hz scheduler tick — wait_ticks * 10 ms.
         s->contention[mutex_slot].total_wait_ms += wait_ticks * 10ULL;
     }
-    arch::Sti();
 }
 
 void OnMutexAcquire(core::Process* proc, u32 mutex_slot)
@@ -509,9 +569,10 @@ void OnMutexAcquire(core::Process* proc, u32 mutex_slot)
         return;
     if (mutex_slot >= kContentionSlotCap)
         return;
-    arch::Cli();
-    s->contention[mutex_slot].acquire_count += 1;
-    arch::Sti();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_custom_lock);
+    if ((s->policy & kPolicyContentionProfile) != 0)
+        s->contention[mutex_slot].acquire_count += 1;
+    sync::SpinLockRelease(g_custom_lock, flags);
 }
 
 // ---------- Window-manager additions ----------
@@ -534,18 +595,21 @@ void InputReplayPush(core::Process* owner_proc, u32 hwnd_biased, u32 message, u6
     auto* s = GetState(owner_proc);
     if (!PolicyOn(s, kPolicyInputReplay))
         return;
-    arch::Cli();
-    InputReplayEntry& e = g_input_replay[g_input_replay_head];
-    e.timestamp_ns = NowNs();
-    e.wparam = wparam;
-    e.lparam = lparam;
-    e.hwnd_biased = hwnd_biased;
-    e.message = message;
-    e.owner_pid = owner_proc->pid;
-    g_input_replay_head = (g_input_replay_head + 1) % kInputReplayDepth;
-    if (g_input_replay_count < kInputReplayDepth)
-        g_input_replay_count += 1;
-    arch::Sti();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_custom_lock);
+    if ((s->policy & kPolicyInputReplay) != 0)
+    {
+        InputReplayEntry& e = g_input_replay[g_input_replay_head];
+        e.timestamp_ns = NowNs();
+        e.wparam = wparam;
+        e.lparam = lparam;
+        e.hwnd_biased = hwnd_biased;
+        e.message = message;
+        e.owner_pid = owner_proc->pid;
+        g_input_replay_head = (g_input_replay_head + 1) % kInputReplayDepth;
+        if (g_input_replay_count < kInputReplayDepth)
+            g_input_replay_count += 1;
+    }
+    sync::SpinLockRelease(g_custom_lock, flags);
 }
 
 // ---------- PE loader policy ----------
@@ -636,7 +700,7 @@ void DoCustom(arch::TrapFrame* frame)
     case kOpGetPolicy:
     {
         const auto* s = GetState(proc);
-        frame->rax = (s != nullptr) ? s->policy : 0;
+        frame->rax = (s != nullptr) ? __atomic_load_n(&s->policy, __ATOMIC_ACQUIRE) : 0;
         return;
     }
     case kOpSetPolicy:
@@ -652,10 +716,10 @@ void DoCustom(arch::TrapFrame* frame)
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        arch::Cli();
+        const sync::IrqFlags policy_flags = sync::SpinLockAcquire(g_custom_lock);
         const u64 old = s->policy;
-        s->policy = new_policy;
-        arch::Sti();
+        __atomic_store_n(&s->policy, new_policy, __ATOMIC_RELEASE);
+        sync::SpinLockRelease(g_custom_lock, policy_flags);
         arch::SerialWrite("[w32-custom] policy pid=");
         arch::SerialWriteHex(proc->pid);
         arch::SerialWrite(" 0x");
@@ -735,10 +799,10 @@ void DoCustom(arch::TrapFrame* frame)
         }
         if (op == kOpDumpInputReplay)
         {
-            arch::Cli();
+            const sync::IrqFlags replay_flags = sync::SpinLockAcquire(g_custom_lock);
             const u32 count = g_input_replay_count;
             const u32 head = g_input_replay_head;
-            arch::Sti();
+            sync::SpinLockRelease(g_custom_lock, replay_flags);
             arch::SerialWrite("  input replay (");
             arch::SerialWriteHex(count);
             arch::SerialWrite("):\n");
@@ -746,16 +810,19 @@ void DoCustom(arch::TrapFrame* frame)
             for (u32 step = 0; step < count; ++step)
             {
                 const u32 i = (base + step) % kInputReplayDepth;
-                if (g_input_replay[i].owner_pid != proc->pid)
+                const sync::IrqFlags entry_flags = sync::SpinLockAcquire(g_custom_lock);
+                const InputReplayEntry entry = g_input_replay[i];
+                sync::SpinLockRelease(g_custom_lock, entry_flags);
+                if (entry.owner_pid != proc->pid)
                     continue;
                 arch::SerialWrite("    msg=");
-                arch::SerialWriteHex(g_input_replay[i].message);
+                arch::SerialWriteHex(entry.message);
                 arch::SerialWrite(" hwnd=");
-                arch::SerialWriteHex(g_input_replay[i].hwnd_biased);
+                arch::SerialWriteHex(entry.hwnd_biased);
                 arch::SerialWrite(" wp=");
-                arch::SerialWriteHex(g_input_replay[i].wparam);
+                arch::SerialWriteHex(entry.wparam);
                 arch::SerialWrite(" lp=");
-                arch::SerialWriteHex(g_input_replay[i].lparam);
+                arch::SerialWriteHex(entry.lparam);
                 arch::SerialWrite("\n");
             }
         }
@@ -768,12 +835,25 @@ void DoCustom(arch::TrapFrame* frame)
         // Copies the current record out. Returns 0 on success, -1
         // on bad user pointer or no provenance recorded.
         const auto* s = GetState(proc);
-        if (s == nullptr || (s->policy & kPolicyErrorProvenance) == 0)
+        if (s == nullptr)
         {
             frame->rax = static_cast<u64>(-1);
             return;
         }
-        ErrorProvenance copy = s->error;
+        ErrorProvenance copy{};
+        bool enabled = false;
+        const sync::IrqFlags err_flags = sync::SpinLockAcquire(g_custom_lock);
+        if ((s->policy & kPolicyErrorProvenance) != 0)
+        {
+            copy = s->error;
+            enabled = true;
+        }
+        sync::SpinLockRelease(g_custom_lock, err_flags);
+        if (!enabled)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         if (!mm::CopyToUser(reinterpret_cast<void*>(frame->rsi), &copy, sizeof(copy)))
         {
             frame->rax = static_cast<u64>(-1);
@@ -788,9 +868,9 @@ void DoCustom(arch::TrapFrame* frame)
         // wait cycle, 0 otherwise. Useful as a self-check from a
         // watchdog thread.
         const u64 me_tid = sched::CurrentTaskId();
-        arch::Cli();
+        const sync::IrqFlags detect_flags = sync::SpinLockAcquire(g_custom_lock);
         const bool cycle = DetectCycle(me_tid);
-        arch::Sti();
+        sync::SpinLockRelease(g_custom_lock, detect_flags);
         frame->rax = cycle ? 1 : 0;
         return;
     }

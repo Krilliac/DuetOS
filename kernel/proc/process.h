@@ -973,6 +973,7 @@ struct Process
         sched::WaitQueue waiters;
         u64 tid;           // monotonic scheduler identity; never reused
         u64 user_stack_va; // base VA of the thread's user stack
+        u64 stack_slot_lo; // UserStackArena slot base VA (0 until published / after exit)
     };
     static constexpr u64 kWin32ThreadCap = 8;
     static constexpr u64 kWin32ThreadBase = 0x400;
@@ -1256,15 +1257,11 @@ struct Process
     };
     Win32DirHandle win32_dirs[kWin32DirCap];
 
-    // Per-process cursor for thread-stack allocation. Each new
-    // thread carves kV0ThreadStackPages pages off this bump
-    // cursor. The base sits above the main task's stack and
-    // below the Win32 stubs region so collisions with mapped
-    // images remain off-limits. Threads don't free their stacks
-    // on exit in v0 — same leak profile as the vmap arena.
-    static constexpr u64 kV0ThreadStackArenaBase = 0x68000000ULL;
-    static constexpr u64 kV0ThreadStackPages = 4; // 16 KiB per thread
-    u64 thread_stack_cursor;
+    // Per-process guarded thread-stack arena ([0x68000000..0x6FFFC000)).
+    // Each thread stack gets an unmapped inter-slot gap, SEH guard pages,
+    // demand growth inside its reservation, and slot reclamation after exit.
+    static constexpr u64 kV0ThreadStackArenaBase = kUserStackThreadArenaBase;
+    UserStackArena thread_stack_arena;
 
     // Win32 TLS (Thread-Local Storage) slots — backs TlsAlloc /
     // TlsGetValue / TlsSetValue / TlsFree. Allocation and lifetime

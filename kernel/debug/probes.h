@@ -378,6 +378,13 @@ enum class ProbeId : u8
     // `value`. See kernel/proc/user_stack.h.
     kUserStackGuardHit,
 
+    // Fired from ElfLoaderUnwindSelfTest under SMP when the global
+    // FreeFramesCount() dipped across peer CPU activity despite zero leaked
+    // pages in the per-AS summary. Diagnostic only — distinct from
+    // kBootSelftestFail so benign SMP frame jitter never turns [boot-report]
+    // red.
+    kElfUnwindSmpNoise,
+
     kCount, // sentinel
 };
 
@@ -446,6 +453,11 @@ u64 ProbeList(ProbeInfo* out, u64 cap);
 /// One-time init — zero every row's fire_count, set the default
 /// arm states per the `kProbeTable` declaration.
 void ProbeInit();
+
+/// Monotonic count of `ProbeId::kBootSelftestFail` fires observed across the
+/// entire boot (including failures before `ProbeInit()` and regardless of
+/// probe arm state). Consumed by `[boot-report]` accounting.
+u64 BootSelftestFailCount();
 
 } // namespace duetos::debug
 

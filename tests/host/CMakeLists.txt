@@ -170,6 +170,18 @@ add_test(
 )
 
 add_test(
+    NAME subsystem_isolation_pipe_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-subsystem-isolation-pipe-contract.py"
+)
+
+add_test(
+    NAME linux_pipe_wait_cancellation_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-pipe-wait-cancellation-contract.py"
+)
+
+add_test(
     NAME win32_syscall_numbers
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-syscall-numbers.py"
@@ -1353,6 +1365,31 @@ add_host_test(cpufreq_epp)
 # (kernel/drivers/power/thermal_battery_policy.h).
 add_host_test(thermal_battery_policy)
 
+# Kernel-owned shared IPC pipe pool (Subsystem Isolation Rule 5): exercises
+# ring wrap-around, 4 KiB capacity bounds, EOF/EPIPE, refcount symmetry,
+# 16-slot cap & reuse, splice/tee, cancellation, and pin-deferred teardown.
+add_host_test(pipe_pool)
+target_compile_definitions(test_pipe_pool PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_pipe_pool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pipe_pool PRIVATE Threads::Threads)
+
+# Secondary Win32 thread stack arena reclamation, inter-slot unmapped guard
+# gaps, post-guard_taken fault isolation, and dwStackSize clamping.
+add_host_test(user_stack_guard)
+
+# PE32 (32-bit compat) vs 64-bit canonical user address-range bounds
+# enforced by CopyFromUser/CopyToUser, section/VM syscalls, and context edits.
+add_host_test(uaccess_pe32_bounds)
+
+# `[boot-report]` summary + pass/fail verdict accounting (ensures
+# `kBootSelftestFail` probe fires always flip `[boot-report]` red).
+add_host_test(boot_report_verdict)
+
+add_test(
+    NAME iommu_vtd_init_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-iommu-vtd-init-contract.py"
+)
 # Kernel-owned directory snapshot core logic shared between Linux getdents/open
 # and Win32 FindFirstFile/FindNextFile (kernel/fs/dir_snapshot_core.h).
 add_host_test(dir_snapshot)

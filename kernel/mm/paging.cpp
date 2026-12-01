@@ -50,6 +50,7 @@
 #include "diag/diag_decode.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "proc/process.h"
 #include "security/me_psp_guard.h"
 #include "util/saturating.h"
 
@@ -493,29 +494,14 @@ void PagingInit()
 
 bool IsUserAddressRange(u64 addr, u64 len)
 {
-    // Canonical low half ends at 0x00007FFF_FFFFFFFF on x86_64. Anything
-    // above that is kernel (canonical high half) or the non-canonical
-    // hole between them. We're strict on both ends: a user pointer must
-    // fit, AND `addr + len` must not overflow OR cross the boundary.
-    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
-    if (len == 0)
-    {
-        return true; // zero-byte copy is trivially valid
-    }
-    if (addr > kUserMax)
-    {
-        return false;
-    }
-    // Overflow check before computing addr + len.
-    if (len > kUserMax)
-    {
-        return false;
-    }
-    if (addr + (len - 1) > kUserMax)
-    {
-        return false;
-    }
-    return true;
+    // Canonical low half ends at 0x00007FFF_FFFFFFFF on x86_64; compat-mode
+    // PE32 processes (user_is_pe32) are confined to the 32-bit range ending at
+    // 0x00000000_FFFFFFFF so a 32-bit caller cannot supply a >4 GiB or
+    // wrap-around pointer. Guarded with cpu::BspInstalled() because
+    // PagingSelfTest/UserStringCopySelfTest runs before PerCpuInitBsp().
+    const core::Process* proc = cpu::BspInstalled() ? core::CurrentProcess() : nullptr;
+    const bool is_pe32 = (proc != nullptr) && proc->user_is_pe32;
+    return IsUserAddressRangeForMode(addr, len, is_pe32);
 }
 
 namespace

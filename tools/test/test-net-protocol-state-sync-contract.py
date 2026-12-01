@@ -242,7 +242,8 @@ class NetProtocolStateSyncContractTests(unittest.TestCase):
 
     def test_arp_uses_copy_out_for_concurrent_callers(self) -> None:
         self.assertIn("bool ArpLookup(u32 iface_index, Ipv4Address ip, ArpEntry* out_entry)", self.header)
-        self.assertIn("externally serialized", self.header)
+        self.assertNotIn("const ArpEntry* ArpLookup(", self.header)
+        self.assertNotIn("const ArpEntry* ArpLookup(", self.stack)
         overloads = function_bodies(self.stack, "ArpLookup")
         copy_out = next(body for body in overloads if "out_entry == nullptr" in body)
         ordered(copy_out, "InterfaceOperationGuard", "SpinLockAcquire(g_arp_lock)", "ArpLookupLocked")

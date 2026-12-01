@@ -17,10 +17,10 @@
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "log/klog.h"
+#include "sync/spinlock.h"
 #include "util/string.h"
 
 namespace duetos::net::tcp
@@ -47,24 +47,34 @@ void EmitFail(const char* label)
 bool TestIdEncodeDecode()
 {
     using namespace internal;
-    const TcbId id = MakeId(7, 42);
+    sync::SpinLockGuard guard(g_tcb_lock);
+    const u32 slot = AllocSlot();
+    if (slot == kTcbCap)
+        return false;
+    Tcb& t = g_tcbs[slot];
+    const u8 saved_gen = t.generation;
+    const TcbId id = MakeId(slot, 42);
     u32 idx = 0;
-    g_tcbs[7].in_use = true;
-    g_tcbs[7].generation = 42;
-    const bool ok = DecodeId(id, &idx) && idx == 7;
-    g_tcbs[7].in_use = false;
+    t.in_use = true;
+    t.initializing = false;
+    t.generation = 42;
+    const bool ok = DecodeId(id, &idx) && idx == slot;
     // Stale generation must NOT decode.
-    g_tcbs[7].in_use = true;
-    g_tcbs[7].generation = 43;
+    t.generation = 43;
     const bool stale_rejected = !DecodeId(id, &idx);
-    g_tcbs[7].in_use = false;
+    t.in_use = false;
+    t.generation = saved_gen;
     return ok && stale_rejected;
 }
 
 bool TestBucketRoundTrip()
 {
     using namespace internal;
-    Tcb& t = g_tcbs[3];
+    sync::SpinLockGuard guard(g_tcb_lock);
+    const u32 slot = AllocSlot();
+    if (slot == kTcbCap)
+        return false;
+    Tcb& t = g_tcbs[slot];
     ResetTcbStorage(t);
     t.in_use = true;
     t.interface_binding = NetInterfaceBinding{0, 1};
@@ -72,10 +82,10 @@ bool TestBucketRoundTrip()
     t.peer_ip = {{10, 0, 0, 6}};
     t.local_port = 12345;
     t.peer_port = 80;
-    BucketInsert(3);
+    BucketInsert(slot);
     const u32 hit = LookupExact(t.interface_binding, {{10, 0, 0, 5}}, 12345, {{10, 0, 0, 6}}, 80);
-    const bool ok_hit = (hit == 3);
-    BucketRemove(3);
+    const bool ok_hit = (hit == slot);
+    BucketRemove(slot);
     const u32 miss = LookupExact(t.interface_binding, {{10, 0, 0, 5}}, 12345, {{10, 0, 0, 6}}, 80);
     t.in_use = false;
     return ok_hit && miss == kTcbCap;
@@ -196,18 +206,51 @@ bool TestRstAcceptability()
 bool TestSynBacklogAccounting()
 {
     using namespace internal;
-    Tcb& parent = g_tcbs[5];
-    Tcb& child = g_tcbs[6];
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    const u32 parent_idx = AllocSlot();
+    if (parent_idx == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+    Tcb& parent = g_tcbs[parent_idx];
     ResetTcbStorage(parent);
-    ResetTcbStorage(child);
-
     parent.in_use = true;
+    parent.initializing = true;
+
+    const u32 child_idx = AllocSlot();
+    if (child_idx == kTcbCap)
+    {
+        parent.in_use = false;
+        parent.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+    Tcb& child = g_tcbs[child_idx];
+    ResetTcbStorage(child);
+    child.in_use = true;
+    child.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
+    if (!AllocTcbBuffers(child))
+    {
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        parent.in_use = false;
+        parent.initializing = false;
+        child.in_use = false;
+        child.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    parent.initializing = false;
     parent.is_listener = true;
     parent.backlog_max = 4;
     parent.backlog_count = 0;
     parent.syn_backlog_count = 1; // one child mid-handshake
 
-    child.in_use = true;
+    child.initializing = false;
     child.is_listener = false;
     child.state = State::SynRcvd;
     child.interface_binding = NetInterfaceBinding{0, 1};
@@ -215,53 +258,69 @@ bool TestSynBacklogAccounting()
     child.peer_ip = {{10, 0, 0, 2}};
     child.local_port = 8080;
     child.peer_port = 40000;
-    child.parent_listener = MakeId(5, parent.generation);
-    if (!AllocTcbBuffers(child))
-    {
-        parent.in_use = false;
-        child.in_use = false;
-        return false;
-    }
-    BucketInsert(6);
+    child.parent_listener = MakeId(parent_idx, parent.generation);
+    BucketInsert(child_idx);
 
     // A half-open child dying must hand its slot back.
-    DropTcb(6);
+    DropTcb(child_idx);
     const bool released = (parent.syn_backlog_count == 0);
     // ...and must not double-release if torn down again.
-    DropTcb(6);
+    DropTcb(child_idx);
     const bool no_underflow = (parent.syn_backlog_count == 0);
 
     parent.in_use = false;
+    parent.is_listener = false;
+    parent.syn_backlog_count = 0;
     child.in_use = false;
+    sync::SpinLockRelease(g_tcb_lock, flags);
     return released && no_underflow;
 }
 
 bool TestReassembly()
 {
     using namespace internal;
-    Tcb& t = g_tcbs[1];
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    const u32 slot = AllocSlot();
+    if (slot == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+    Tcb& t = g_tcbs[slot];
     ResetTcbStorage(t);
     t.in_use = true;
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
+    if (!AllocTcbBuffers(t))
+    {
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.in_use = false;
+        t.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    t.initializing = false;
     t.state = State::Established;
     t.rcv_nxt = 1000;
     t.rcv_wnd = kRcvBufBytes;
     t.mss_send = kDefaultMss;
-    if (!AllocTcbBuffers(t))
-        return false;
     // Deliver segment 2 (seq=1010, len=10) — out-of-order.
     u8 seg2[10];
     for (u32 i = 0; i < 10; ++i)
         seg2[i] = u8('B' + i);
-    bool acked2 = internal::DeliverPayload(t, 1010, seg2, 10);
+    const bool acked2 = internal::DeliverPayload(t, 1010, seg2, 10);
     // Then deliver segment 1 (seq=1000, len=10) — fills the hole.
     u8 seg1[10];
     for (u32 i = 0; i < 10; ++i)
         seg1[i] = u8('A' + i);
-    bool acked1 = internal::DeliverPayload(t, 1000, seg1, 10);
+    const bool acked1 = internal::DeliverPayload(t, 1000, seg1, 10);
     // After delivery the rcvbuf should hold both segments contiguously.
     const bool counts_ok = t.rcvbuf_count == 20 && t.rcv_nxt == 1020;
     bool data_ok = true;
-    u32 tail = t.rcvbuf_tail;
+    const u32 tail = t.rcvbuf_tail;
     for (u32 i = 0; i < 10; ++i)
     {
         if (t.rcvbuf[(tail + i) % kRcvBufBytes] != u8('A' + i))
@@ -272,8 +331,15 @@ bool TestReassembly()
         if (t.rcvbuf[(tail + 10 + i) % kRcvBufBytes] != u8('B' + i))
             data_ok = false;
     }
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
     FreeTcbBuffers(t);
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
     t.in_use = false;
+    t.initializing = false;
+    sync::SpinLockRelease(g_tcb_lock, flags);
     return acked1 && acked2 && counts_ok && data_ok;
 }
 
@@ -671,9 +737,55 @@ bool TestEcnDataPlane()
 bool TestEcnAcceptability()
 {
     using namespace internal;
-    Tcb& t = g_tcbs[7];
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    const u32 slot = AllocSlot();
+    if (slot == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+    Tcb& t = g_tcbs[slot];
     ResetTcbStorage(t);
     t.in_use = true;
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
+    if (!AllocTcbBuffers(t))
+    {
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        ResetTcbStorage(t);
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+
+    auto make_seg = [](u8(&seg)[20], u32 seg_seq, u32 seg_ack, u8 seg_flags)
+    {
+        for (u32 i = 0; i < 20; ++i)
+            seg[i] = 0;
+        seg[0] = 0x00;
+        seg[1] = 80;
+        seg[2] = 0x1F;
+        seg[3] = 0x90;
+        seg[4] = u8(seg_seq >> 24);
+        seg[5] = u8(seg_seq >> 16);
+        seg[6] = u8(seg_seq >> 8);
+        seg[7] = u8(seg_seq);
+        seg[8] = u8(seg_ack >> 24);
+        seg[9] = u8(seg_ack >> 16);
+        seg[10] = u8(seg_ack >> 8);
+        seg[11] = u8(seg_ack);
+        seg[12] = 0x50;
+        seg[13] = seg_flags;
+        seg[14] = 0xFF;
+        seg[15] = 0xFF;
+    };
+
+    u8 seg[20]{};
+    const MacAddress peer_mac{{0x52, 0x54, 0, 0, 0, 1}};
+    const Ipv4Address peer_ip{{10, 0, 0, 2}};
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    t.initializing = false;
     t.state = State::Established;
     t.ecn_ok = true;
     t.mss_send = 1000;
@@ -702,40 +814,11 @@ bool TestEcnAcceptability()
     }
     t.rcv_wnd = 4096;
 
-    if (ok && !AllocTcbBuffers(t))
-        ok = false;
-
-    auto make_seg = [](u8(&seg)[20], u32 seg_seq, u32 seg_ack, u8 seg_flags)
-    {
-        for (u32 i = 0; i < 20; ++i)
-            seg[i] = 0;
-        seg[0] = 0x00;
-        seg[1] = 80;
-        seg[2] = 0x1F;
-        seg[3] = 0x90;
-        seg[4] = u8(seg_seq >> 24);
-        seg[5] = u8(seg_seq >> 16);
-        seg[6] = u8(seg_seq >> 8);
-        seg[7] = u8(seg_seq);
-        seg[8] = u8(seg_ack >> 24);
-        seg[9] = u8(seg_ack >> 16);
-        seg[10] = u8(seg_ack >> 8);
-        seg[11] = u8(seg_ack);
-        seg[12] = 0x50;
-        seg[13] = seg_flags;
-        seg[14] = 0xFF;
-        seg[15] = 0xFF;
-    };
-
-    u8 seg[20]{};
-    const MacAddress peer_mac{{0x52, 0x54, 0, 0, 0, 1}};
-    const Ipv4Address peer_ip{{10, 0, 0, 2}};
-
     // Out-of-window seq with valid ack == snd_una must NOT trigger ECN.
     if (ok)
     {
         make_seg(seg, 1000 + 4096, 5000, u8(kFlagAck | kFlagEce));
-        DeliverSegment(7, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
         if (t.cwnd != 10000 || t.peer_ce_pending)
             ok = false;
     }
@@ -744,7 +827,7 @@ bool TestEcnAcceptability()
     if (ok)
     {
         make_seg(seg, 1000, 9001, u8(kFlagAck | kFlagEce));
-        DeliverSegment(7, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
         if (t.cwnd != 10000 || t.peer_ce_pending)
             ok = false;
     }
@@ -753,13 +836,19 @@ bool TestEcnAcceptability()
     if (ok)
     {
         make_seg(seg, 1000, 5000, u8(kFlagAck | kFlagEce));
-        DeliverSegment(7, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
         if (t.cwnd != 5000 || !t.peer_ce_pending || !t.sent_cwr)
             ok = false;
     }
 
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
     FreeTcbBuffers(t);
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
     ResetTcbStorage(t);
+    sync::SpinLockRelease(g_tcb_lock, flags);
     return ok;
 }
 
@@ -1021,7 +1110,11 @@ void SelfTest()
 {
     bool all_ok = true;
 
-    arch::Cli();
+    // Table-touching sub-tests (TestIdEncodeDecode, TestBucketRoundTrip,
+    // TestSynBacklogAccounting, TestReassembly, TestEcnAcceptability) acquire
+    // g_tcb_lock internally and reserve free slots via AllocSlot() so they
+    // remain SMP-safe even after NetStackInit()/tcp-timer and APs are live.
+    // All EmitPass/EmitFail serial output runs strictly outside g_tcb_lock.
     if (!TestIdEncodeDecode())
     {
         EmitFail("id encode/decode");
@@ -1115,15 +1208,8 @@ void SelfTest()
         EmitFail("CUBIC congestion control (RFC 9438)");
         all_ok = false;
     }
-    arch::Sti();
 
-    // Reassembly + state-names tests can run with IRQ on; they
-    // don't poke shared state outside the dedicated slot they
-    // grab via in_use=true / in_use=false.
-    arch::Cli();
-    const bool reass_ok = TestReassembly();
-    arch::Sti();
-    if (!reass_ok)
+    if (!TestReassembly())
     {
         EmitFail("reassembly");
         all_ok = false;

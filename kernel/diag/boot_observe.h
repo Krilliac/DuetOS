@@ -98,7 +98,7 @@ core::Phase BootPhaseCurrent();
 void BootWatchdogOnWedge();
 
 /// Emit the machine-readable `[boot-report]` block (one greppable
-/// key=value line per phase + totals + `result=pass`). Call once,
+/// key=value line per phase + totals + `result=pass|fail`). Call once,
 /// just before the smoke sentinel, after the existing fix-journal /
 /// translator summaries (which remain independently greppable).
 void BootReportEmit();

@@ -2,6 +2,7 @@
 
 #include "util/types.h"
 #include "mm/frame_allocator.h"
+#include "mm/uaccess_bounds.h"
 
 /*
  * DuetOS managed page-table API — v0.
@@ -303,10 +304,12 @@ bool CopyToUser(void* user_dst, const void* kernel_src, u64 len);
 // ML-05: export the canonical user-half range predicate that CopyFromUser /
 // CopyToUser already build on, so callers outside this TU (e.g. the debug
 // SYS_BP_INSTALL handler) can refuse a ring-3-supplied kernel VA up front.
-/// True if [addr, addr+len) lies wholly inside the canonical low (user)
-/// half — strict on both ends (no overflow, no boundary crossing). A
-/// `len == 0` range is trivially valid. Pointer accessibility (a present,
-/// correctly-flagged PTE) is a separate check; this is the cheap bounds gate.
+/// True if [addr, addr+len) lies wholly inside the active process's user
+/// address limit (0x00007FFFFFFFFFFF for 64-bit native processes,
+/// 0x00000000FFFFFFFF for PE32 compat-mode processes) — strict on both ends
+/// (no overflow, no boundary crossing). A `len == 0` range is trivially valid.
+/// Pointer accessibility (a present, correctly-flagged PTE) is a separate check;
+/// this is the cheap bounds gate.
 bool IsUserAddressRange(u64 addr, u64 len);
 
 /// Snapshot whether every page in a canonical user range is presently mapped

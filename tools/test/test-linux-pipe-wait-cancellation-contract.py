@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hostile structural contract for cancellation-safe Linux pipe waits."""
+"""Hostile structural contract for cancellation-safe kernel pipe and Linux eventfd waits."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = (ROOT / "kernel/subsystems/linux/syscall_pipe.cpp").read_text(encoding="utf-8")
+PIPE_SOURCE = (ROOT / "kernel/ipc/pipe_pool.cpp").read_text(encoding="utf-8")
+EVENTFD_SOURCE = (ROOT / "kernel/subsystems/linux/syscall_pipe.cpp").read_text(encoding="utf-8")
 
 
 def code_only(source: str) -> str:
@@ -70,8 +71,8 @@ def matching(source: str, opening: int, left: str, right: str) -> int:
     raise AssertionError(f"unterminated {left}{right} region")
 
 
-def function_body(signature: str) -> str:
-    source = code_only(SOURCE)
+def function_body(source_text: str, signature: str) -> str:
+    source = code_only(source_text)
     for match in re.finditer(signature + r"\s*\(", source):
         opening_paren = source.find("(", match.start())
         closing_paren = matching(source, opening_paren, "(", ")")
@@ -92,45 +93,52 @@ def require_order(body: str, *needles: str) -> None:
 
 class LinuxPipeWaitCancellationContract(unittest.TestCase):
     def test_pipe_and_eventfd_own_stable_predicate_epochs(self) -> None:
-        code = code_only(SOURCE)
-        pipe = re.search(r"struct\s+Pipe\s*\{(?P<body>.*?)\};", code, re.S)
-        eventfd = re.search(r"struct\s+Eventfd\s*\{(?P<body>.*?)\};", code, re.S)
+        pipe_code = code_only(PIPE_SOURCE)
+        eventfd_code = code_only(EVENTFD_SOURCE)
+        pipe = re.search(r"struct\s+Pipe\s*\{(?P<body>.*?)\};", pipe_code, re.S)
+        eventfd = re.search(r"struct\s+Eventfd\s*\{(?P<body>.*?)\};", eventfd_code, re.S)
         self.assertIsNotNone(pipe)
         self.assertIsNotNone(eventfd)
         self.assertIn("u64 read_sequence", pipe.group("body"))
         self.assertIn("u64 write_sequence", pipe.group("body"))
         self.assertIn("u64 read_sequence", eventfd.group("body"))
-        self.assertIn("p.read_sequence = 1", function_body(r"i32\s+PipeAlloc"))
-        self.assertIn("p.write_sequence = 1", function_body(r"i32\s+PipeAlloc"))
-        self.assertIn("e.read_sequence = 1", function_body(r"i32\s+EventfdAlloc"))
+        self.assertIn("p.read_sequence = 1", function_body(PIPE_SOURCE, r"i32\s+PipeAlloc"))
+        self.assertIn("p.write_sequence = 1", function_body(PIPE_SOURCE, r"i32\s+PipeAlloc"))
+        self.assertIn("e.read_sequence = 1", function_body(EVENTFD_SOURCE, r"i32\s+EventfdAlloc"))
 
     def test_epoch_publication_is_release_ordered_and_nonwrapping(self) -> None:
-        publish = function_body(r"void\s+WaitSequencePublishLocked")
-        self.assertIn("__atomic_load_n(sequence, __ATOMIC_RELAXED)", publish)
-        self.assertIn("observed != ~u64{0}", publish)
-        self.assertIn("__atomic_store_n(sequence, observed + 1, __ATOMIC_RELEASE)", publish)
+        for label, src in (("pipe_pool.cpp", PIPE_SOURCE), ("syscall_pipe.cpp", EVENTFD_SOURCE)):
+            publish = function_body(src, r"void\s+WaitSequencePublishLocked")
+            self.assertIn("__atomic_load_n(sequence, __ATOMIC_RELAXED)", publish, label)
+            self.assertIn("observed != ~u64{0}", publish, label)
+            self.assertIn("__atomic_store_n(sequence, observed + 1, __ATOMIC_RELEASE)", publish, label)
 
     def test_wait_bridge_is_sequence_linearized_and_cancellable(self) -> None:
-        body = function_body(r"bool\s+PipeWaitCancellable")
-        self.assertIn("WaitQueueBlockIfSequenceUnchangedCancellable", body)
-        self.assertIn("WaitQueueBlockTimeoutCancellable", body)
-        self.assertGreaterEqual(body.count("WaitQueueBlockResult::Cancelled"), 2)
-        self.assertNotRegex(body, r"\bWaitQueueBlock(?:Timeout)?\s*\(")
-        self.assertNotIn("SchedExit", body)
+        cases = (
+            ("pipe_pool.cpp", PIPE_SOURCE, r"bool\s+PipeWaitCancellable"),
+            ("syscall_pipe.cpp", EVENTFD_SOURCE, r"bool\s+EventfdWaitCancellable"),
+        )
+        for label, src, sig in cases:
+            body = function_body(src, sig)
+            self.assertIn("WaitQueueBlockIfSequenceUnchangedCancellable", body, label)
+            self.assertIn("WaitQueueBlockTimeoutCancellable", body, label)
+            self.assertGreaterEqual(body.count("WaitQueueBlockResult::Cancelled"), 2, label)
+            self.assertNotRegex(body, r"\bWaitQueueBlock(?:Timeout)?\s*\(", label)
+            self.assertNotIn("SchedExit", body, label)
 
     def test_every_blocking_production_path_unwinds_its_pin_on_cancel(self) -> None:
         cases = (
-            (r"i64\s+PipeRead", "PipePin pin", "p.read_sequence"),
-            (r"i64\s+PipeWrite", "PipePin pin", "p.write_sequence"),
-            (r"i64\s+PipeReadKernel", "PipePin pin", "p.read_sequence"),
-            (r"i64\s+PipeWriteKernel", "PipePin pin", "p.write_sequence"),
-            (r"i64\s+PipeSpliceFromPipe", "PipePin src_pin", "src.read_sequence"),
-            (r"i64\s+PipeTeeFromPipe", "PipePin src_pin", "src.read_sequence"),
-            (r"i64\s+EventfdRead", "EventfdPin pin", "e.read_sequence"),
+            (PIPE_SOURCE, r"i64\s+PipeRead", "PipePin pin", "p.read_sequence", "PipeWaitCancellable"),
+            (PIPE_SOURCE, r"i64\s+PipeWrite", "PipePin pin", "p.write_sequence", "PipeWaitCancellable"),
+            (PIPE_SOURCE, r"i64\s+PipeReadKernel", "PipePin pin", "p.read_sequence", "PipeWaitCancellable"),
+            (PIPE_SOURCE, r"i64\s+PipeWriteKernel", "PipePin pin", "p.write_sequence", "PipeWaitCancellable"),
+            (PIPE_SOURCE, r"i64\s+PipeSpliceFromPipe", "PipePin src_pin", "src.read_sequence", "PipeWaitCancellable"),
+            (PIPE_SOURCE, r"i64\s+PipeTeeFromPipe", "PipePin src_pin", "src.read_sequence", "PipeWaitCancellable"),
+            (EVENTFD_SOURCE, r"i64\s+EventfdRead", "EventfdPin pin", "e.read_sequence", "EventfdWaitCancellable"),
         )
-        for signature, pin, sequence in cases:
-            body = function_body(signature)
-            require_order(body, pin, "while (true)", "WaitSequenceSnapshotLocked", "PipeWaitCancellable")
+        for src, signature, pin, sequence, wait_helper in cases:
+            body = function_body(src, signature)
+            require_order(body, pin, "while (true)", "WaitSequenceSnapshotLocked", wait_helper)
             self.assertIn(sequence, body, signature)
             self.assertIn("return kEINTR", body, signature)
             self.assertNotRegex(body, r"\bWaitQueueBlock(?:Timeout)?\s*\(", signature)
@@ -138,36 +146,37 @@ class LinuxPipeWaitCancellationContract(unittest.TestCase):
 
     def test_predicate_producers_publish_before_wake(self) -> None:
         cases = (
-            (r"void\s+PipeReleaseRead", "WaitSequencePublishLocked(&p.write_sequence)",
+            (PIPE_SOURCE, r"void\s+PipeReleaseRead", "WaitSequencePublishLocked(&p.write_sequence)",
              "WaitQueueWakeAll(&p.write_wq)"),
-            (r"void\s+PipeReleaseWrite", "WaitSequencePublishLocked(&p.read_sequence)",
+            (PIPE_SOURCE, r"void\s+PipeReleaseWrite", "WaitSequencePublishLocked(&p.read_sequence)",
              "WaitQueueWakeAll(&p.read_wq)"),
-            (r"i64\s+PipeRead", "WaitSequencePublishLocked(&p.write_sequence)",
+            (PIPE_SOURCE, r"i64\s+PipeRead", "WaitSequencePublishLocked(&p.write_sequence)",
              "WaitQueueWakeOne(&p.write_wq)"),
-            (r"i64\s+PipeWrite", "WaitSequencePublishLocked(&p.read_sequence)",
+            (PIPE_SOURCE, r"i64\s+PipeWrite", "WaitSequencePublishLocked(&p.read_sequence)",
              "WaitQueueWakeOne(&p.read_wq)"),
-            (r"i64\s+PipeReadKernel", "WaitSequencePublishLocked(&p.write_sequence)",
+            (PIPE_SOURCE, r"i64\s+PipeReadKernel", "WaitSequencePublishLocked(&p.write_sequence)",
              "WaitQueueWakeOne(&p.write_wq)"),
-            (r"i64\s+PipeWriteKernel", "WaitSequencePublishLocked(&p.read_sequence)",
+            (PIPE_SOURCE, r"i64\s+PipeWriteKernel", "WaitSequencePublishLocked(&p.read_sequence)",
              "WaitQueueWakeOne(&p.read_wq)"),
-            (r"void\s+EventfdRelease", "WaitSequencePublishLocked(&e.read_sequence)",
+            (EVENTFD_SOURCE, r"void\s+EventfdRelease", "WaitSequencePublishLocked(&e.read_sequence)",
              "WaitQueueWakeAll(&e.read_wq)"),
-            (r"i64\s+EventfdWrite", "WaitSequencePublishLocked(&e.read_sequence)",
+            (EVENTFD_SOURCE, r"i64\s+EventfdWrite", "WaitSequencePublishLocked(&e.read_sequence)",
              "WaitQueueWakeOne(&e.read_wq)"),
         )
-        for signature, publish, wake in cases:
-            require_order(function_body(signature), publish, wake)
+        for src, signature, publish, wake in cases:
+            require_order(function_body(src, signature), publish, wake)
 
-        splice = function_body(r"i64\s+PipeSpliceFromPipe")
+        splice = function_body(PIPE_SOURCE, r"i64\s+PipeSpliceFromPipe")
         require_order(splice, "WaitSequencePublishLocked(&dst.read_sequence)",
                       "WaitSequencePublishLocked(&src.write_sequence)",
                       "WaitQueueWakeOne(&dst.read_wq)", "WaitQueueWakeOne(&src.write_wq)")
-        tee = function_body(r"i64\s+PipeTeeFromPipe")
+        tee = function_body(PIPE_SOURCE, r"i64\s+PipeTeeFromPipe")
         require_order(tee, "WaitSequencePublishLocked(&dst.read_sequence)",
                       "WaitQueueWakeOne(&dst.read_wq)")
 
-    def test_file_contains_no_direct_terminal_exit(self) -> None:
-        self.assertNotIn("SchedExit", code_only(SOURCE))
+    def test_files_contain_no_direct_terminal_exit(self) -> None:
+        self.assertNotIn("SchedExit", code_only(PIPE_SOURCE))
+        self.assertNotIn("SchedExit", code_only(EVENTFD_SOURCE))
 
 
 if __name__ == "__main__":
