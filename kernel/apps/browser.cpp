@@ -338,7 +338,7 @@ constinit i32 g_pending_restore_scroll_y = 0;
 void ShowBlankTab();
 void SyncActiveTabFromState(const char* title_override = nullptr);
 void EnsureActiveTabVisible();
-void ActivateTab(u32 idx);
+void ActivateTab(u32 idx, bool save_outgoing_scroll = true);
 void RenderWelcomePage();
 bool BrowserClientRect(u32* cx, u32* cy, u32* cw, u32* ch);
 
@@ -2472,8 +2472,11 @@ void ExtractHtmlTitle(const duetos::web::Node* doc, char* out, u32 cap)
         }
         else
         {
-            while (cur != nullptr && cur->nextSibling == nullptr)
+            while (cur != nullptr && cur->nextSibling == nullptr && visited < duetos::web::Arena::kMaxNodes)
+            {
                 cur = cur->parent;
+                ++visited;
+            }
             if (cur != nullptr)
                 cur = cur->nextSibling;
         }
@@ -3259,7 +3262,7 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
     {
         const bool canLeft = g_tabs.CanScrollLeft(strip);
         const bool hovLeft = canLeft && g_hover_tab.kind == TabHitKind::ScrollLeft;
-        if (hovLeft)
+        if (hovLeft && sl.w > 2U && sl.h > 8U)
             duetos::drivers::video::FramebufferFillRoundRect(sl.x + 1U, sl.y + 4U, sl.w - 2U, sl.h - 8U, 4U,
                                                              tokens::kPanelHi);
         DrawGlyphChevron(static_cast<i32>(sl.x + sl.w / 2U), midY, /*left=*/true,
@@ -3319,7 +3322,7 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
     {
         const bool canRight = g_tabs.CanScrollRight(strip);
         const bool hovRight = canRight && g_hover_tab.kind == TabHitKind::ScrollRight;
-        if (hovRight)
+        if (hovRight && sr.w > 2U && sr.h > 8U)
             duetos::drivers::video::FramebufferFillRoundRect(sr.x + 1U, sr.y + 4U, sr.w - 2U, sr.h - 8U, 4U,
                                                              tokens::kPanelHi);
         DrawGlyphChevron(static_cast<i32>(sr.x + sr.w / 2U), midY, /*left=*/false,
@@ -3331,7 +3334,7 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
     {
         const bool canAdd = (g_tabs.count < kMaxTabs);
         const bool hovNew = canAdd && g_hover_tab.kind == TabHitKind::NewTab;
-        if (hovNew)
+        if (hovNew && nt.w > 4U && nt.h > 10U)
             duetos::drivers::video::FramebufferFillRoundRect(nt.x + 2U, nt.y + 5U, nt.w - 4U, nt.h - 10U, 5U,
                                                              tokens::kPanelHi);
         DrawGlyphPlus(static_cast<i32>(nt.x + nt.w / 2U), midY,
@@ -3848,6 +3851,15 @@ void SyncActiveTabFromState(const char* title_override)
 
 void RenderWelcomePage()
 {
+    // duet://welcome is never the privileged origin; always disarm so an armed
+    // tab cannot leak privilege or crimson chrome into the local welcome page.
+    if (g_priv.IsArmed())
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+    }
+    g_priv_confirm = false;
+
     static const char kDemoHtml[] =
         "<html><head><title>Welcome to DuetOS</title><style>"
         "body { background:#eef2f8; color:#1a2330; margin:16px; }"
@@ -3920,13 +3932,25 @@ void ShowBlankTab()
     g_state.url_len = 0;
 }
 
-void ActivateTab(u32 idx)
+void ActivateTab(u32 idx, bool save_outgoing_scroll)
 {
-    if (g_tabs.count == 0 || idx >= g_tabs.count)
+    // Never mutate active tab selection or render state while a fetch worker
+    // is in flight, preventing tab-strip / g_state / g_priv desync.
+    if (g_state.fetch_in_flight || g_tabs.count == 0 || idx >= g_tabs.count)
         return;
-    // Save outgoing tab scroll position before switching away.
-    if (g_tabs.active < g_tabs.count)
+    // Save outgoing tab scroll position before switching away (skipped when
+    // the caller already closed or cycled g_tabs.active).
+    if (save_outgoing_scroll && g_tabs.active < g_tabs.count)
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+
+    // Privilege never survives a tab switch; disarm unconditionally up front.
+    if (g_priv.IsArmed())
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+    }
+    g_priv_confirm = false;
+
     g_tabs.Select(idx);
     EnsureActiveTabVisible();
 
@@ -3942,8 +3966,6 @@ void ActivateTab(u32 idx)
         RenderWelcomePage();
         return;
     }
-    if (g_state.fetch_in_flight)
-        return;
     char tmp[kUrlCap];
     StrCopyCap(tmp, sizeof(tmp), target.url);
     StrCopyCap(g_state.url, sizeof(g_state.url), tmp);
@@ -4738,7 +4760,7 @@ void BrowserCloseTab()
         return;
     }
     g_tabs.CloseTab(g_tabs.active);
-    ActivateTab(g_tabs.active);
+    ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
 }
 
 void BrowserCycleTab(bool reverse)
@@ -4748,7 +4770,7 @@ void BrowserCycleTab(bool reverse)
     if (g_tabs.active < g_tabs.count)
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
     const u32 next = g_tabs.CycleActive(reverse);
-    ActivateTab(next);
+    ActivateTab(next, /*save_outgoing_scroll=*/false);
 }
 
 bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
@@ -6240,14 +6262,14 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             }
             else if (th.kind == TabHitKind::Close)
             {
-                if (g_tabs.count > 1 && th.index < g_tabs.count)
+                if (!g_state.fetch_in_flight && g_tabs.count > 1 && th.index < g_tabs.count)
                 {
                     const bool closing_active = (th.index == g_tabs.active);
                     if (!closing_active && g_tabs.active < g_tabs.count)
                         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
                     g_tabs.CloseTab(th.index);
                     if (closing_active)
-                        ActivateTab(g_tabs.active);
+                        ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
                     else
                         g_tabs.EnsureVisible(g_tabs.active, strip);
                 }

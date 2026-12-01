@@ -225,7 +225,13 @@ Rect TabStrip::NewTabRect(const Rect& strip) const
     if (!HasOverflow(strip))
     {
         const u32 w = TabWidth(strip);
-        return Rect{strip.x + count * w, strip.y, kNewBtnW, strip.h};
+        const u32 nx = strip.x + count * w;
+        const u32 stripEnd = strip.x + strip.w;
+        if (nx >= stripEnd)
+            return Rect{0, 0, 0, 0};
+        const u32 rem = stripEnd - nx;
+        const u32 nw = (rem >= kNewBtnW) ? kNewBtnW : rem;
+        return Rect{nx, strip.y, nw, strip.h};
     }
     const u32 nw = (strip.w >= kNewBtnW) ? kNewBtnW : strip.w;
     const u32 nx = strip.x + strip.w - nw;

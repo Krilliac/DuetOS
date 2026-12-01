@@ -300,6 +300,14 @@ void TestDegenerateStripWidthsNoUnderflow()
     EXPECT_EQ(ts.TabRect(0, flat).h, 0U);
     EXPECT_EQ(ts.NewTabRect(flat).h, 0U);
     EXPECT_TRUE(ts.HitTest(flat, 10, 0).kind == TabHitKind::None);
+
+    // Empty TabStrip (count == 0) on a narrow strip clamps NewTabRect to strip.w.
+    TabStrip empty;
+    const Rect narrowEmpty{4, 0, 10, 30};
+    const Rect emptyNt = empty.NewTabRect(narrowEmpty);
+    EXPECT_EQ(emptyNt.x, 4U);
+    EXPECT_EQ(emptyNt.w, 10U);
+    EXPECT_TRUE(emptyNt.x + emptyNt.w <= narrowEmpty.x + narrowEmpty.w);
 }
 
 } // namespace
