@@ -17,6 +17,9 @@
 namespace
 {
 
+using duetos::i32;
+using duetos::i64;
+using duetos::i8;
 using duetos::u32;
 using duetos::u8;
 using duetos::drivers::video::BackdropBlurAndTintRect;
@@ -27,8 +30,17 @@ using duetos::drivers::video::BlendOver;
 using duetos::drivers::video::BlendOverArgb;
 using duetos::drivers::video::CaptureRoundedCornerUnderlay;
 using duetos::drivers::video::ChromeRgbLuma;
+using duetos::drivers::video::ClampCursorDeltaI64;
+using duetos::drivers::video::ClipClientRectI64;
+using duetos::drivers::video::ClipRectToBoundsU32;
+using duetos::drivers::video::ClipSegmentToRectI64;
 using duetos::drivers::video::ComputeAuroraTitlebarButtonVisual;
+using duetos::drivers::video::ComputeTimerIntervalTicks;
 using duetos::drivers::video::kBackdropBlurMaxRadius;
+using duetos::drivers::video::kMaxTimerIntervalTicks;
+using duetos::drivers::video::kMaxTimersPerProcess;
+using duetos::drivers::video::kMaxWindowsPerProcess;
+using duetos::drivers::video::kReservedKernelWindowSlots;
 using duetos::drivers::video::RestoreRoundedCornerUnderlay;
 using duetos::drivers::video::RoundedCornerClampRadius;
 using duetos::drivers::video::RoundedCornerRowInset;
@@ -439,6 +451,104 @@ void TestAuroraTitlebarButtonHoverStates()
     EXPECT_EQ(flat_min_hot.fill_color, 0x005080B0u);
 }
 
+void TestAudit2CompositorHardening()
+{
+    // 1. Timer interval tick u32 wraparound hardening (M1: interval_ms >= 0xFFFFFFF7).
+    EXPECT_EQ(ComputeTimerIntervalTicks(0u), 1u);
+    EXPECT_EQ(ComputeTimerIntervalTicks(1u), 1u);
+    EXPECT_EQ(ComputeTimerIntervalTicks(10u), 1u);
+    EXPECT_EQ(ComputeTimerIntervalTicks(15u), 2u);
+    EXPECT_EQ(ComputeTimerIntervalTicks(0xFFFFFFF7u), 429496729u);
+    EXPECT_EQ(ComputeTimerIntervalTicks(0xFFFFFFFFu), 429496730u);
+    EXPECT_TRUE(ComputeTimerIntervalTicks(0xFFFFFFFFu) <= kMaxTimerIntervalTicks);
+    EXPECT_TRUE(kMaxWindowsPerProcess >= 4u && kReservedKernelWindowSlots >= 4u && kMaxTimersPerProcess >= 4u);
+
+    // 2. Caret clipping strictly to owning window client rect + u32 wraparound (H3).
+    {
+        u32 rx = 0u;
+        u32 ry = 0u;
+        u32 rw = 0u;
+        u32 rh = 0u;
+        // Full-screen blackout attempt clipped strictly to client rect [100,400) x [130,330).
+        EXPECT_TRUE(ClipRectToBoundsU32(100u, 130u, 300u, 200u, 0u, 0u, 1024u, 768u, &rx, &ry, &rw, &rh));
+        EXPECT_EQ(rx, 100u);
+        EXPECT_EQ(ry, 130u);
+        EXPECT_EQ(rw, 300u);
+        EXPECT_EQ(rh, 200u);
+
+        // u32 wraparound width/height (x=10, w=0xFFFFFFF7) clips cleanly without wrap.
+        EXPECT_TRUE(
+            ClipRectToBoundsU32(100u, 130u, 300u, 200u, 10u, 10u, 0xFFFFFFF7u, 0xFFFFFFF7u, &rx, &ry, &rw, &rh));
+        EXPECT_EQ(rx, 100u);
+        EXPECT_EQ(ry, 130u);
+        EXPECT_EQ(rw, 300u);
+        EXPECT_EQ(rh, 200u);
+
+        // Caret completely outside client rect produces no draw.
+        EXPECT_FALSE(ClipRectToBoundsU32(100u, 130u, 300u, 200u, 500u, 500u, 2u, 16u, &rx, &ry, &rw, &rh));
+    }
+
+    // 3. Client-local primitive rect clipping in i64 against INT32_MIN / INT32_MAX (C3).
+    {
+        constexpr i32 kI32Max = 2147483647;
+        constexpr i32 kI32Min = (-2147483647 - 1);
+        u32 rx = 0u;
+        u32 ry = 0u;
+        u32 rw = 0u;
+        u32 rh = 0u;
+
+        EXPECT_FALSE(ClipClientRectI64(100u, 100u, 200u, 150u, kI32Max, 0, 50, 50, &rx, &ry, &rw, &rh));
+        EXPECT_FALSE(ClipClientRectI64(100u, 100u, 200u, 150u, kI32Min, kI32Min, 50, 50, &rx, &ry, &rw, &rh));
+        EXPECT_TRUE(ClipClientRectI64(100u, 100u, 200u, 150u, -20, -10, 50, 40, &rx, &ry, &rw, &rh));
+        EXPECT_EQ(rx, 100u);
+        EXPECT_EQ(ry, 100u);
+        EXPECT_EQ(rw, 30u);
+        EXPECT_EQ(rh, 30u);
+        EXPECT_TRUE(ClipClientRectI64(100u, 100u, 200u, 150u, 10, 20, kI32Max, kI32Max, &rx, &ry, &rw, &rh));
+        EXPECT_EQ(rx, 110u);
+        EXPECT_EQ(ry, 120u);
+        EXPECT_EQ(rw, 190u);
+        EXPECT_EQ(rh, 130u);
+    }
+
+    // 4. Analytical Cohen-Sutherland i64 line clipping across extreme endpoints (C3).
+    {
+        constexpr i64 kI32Max = 2147483647LL;
+        constexpr i64 kI32Min = -2147483648LL;
+        i64 x0 = 0;
+        i64 y0 = 0;
+        i64 x1 = 0;
+        i64 y1 = 0;
+
+        // 2-billion-pixel horizontal line across [100, 400) x [100, 300) clips to exact 300-px span.
+        EXPECT_TRUE(ClipSegmentToRectI64(-1000000000LL, 150LL, 1000000000LL, 150LL, 100LL, 100LL, 400LL, 300LL, &x0,
+                                         &y0, &x1, &y1));
+        EXPECT_EQ(x0, 100LL);
+        EXPECT_EQ(y0, 150LL);
+        EXPECT_EQ(x1, 399LL);
+        EXPECT_EQ(y1, 150LL);
+
+        // Full INT32_MIN..INT32_MAX diagonal clips without UBSAN overflow.
+        EXPECT_TRUE(
+            ClipSegmentToRectI64(kI32Min, kI32Min, kI32Max, kI32Max, 100LL, 100LL, 200LL, 200LL, &x0, &y0, &x1, &y1));
+        EXPECT_EQ(x0, 100LL);
+        EXPECT_EQ(y0, 100LL);
+        EXPECT_EQ(x1, 199LL);
+        EXPECT_EQ(y1, 199LL);
+
+        // Completely exterior line rejected cleanly.
+        EXPECT_FALSE(
+            ClipSegmentToRectI64(-500LL, -500LL, -100LL, -100LL, 100LL, 100LL, 400LL, 300LL, &x0, &y0, &x1, &y1));
+    }
+
+    // 5. WindowSetCursor i64 delta clamping against 0x80000000 / 0xFFFFFFFF (C3).
+    EXPECT_EQ(ClampCursorDeltaI64(0x80000000u, 500u, 1024u), static_cast<i8>(127));
+    EXPECT_EQ(ClampCursorDeltaI64(0xFFFFFFFFu, 0u, 0u), static_cast<i8>(127));
+    EXPECT_EQ(ClampCursorDeltaI64(0u, 500u, 1024u), static_cast<i8>(-128));
+    EXPECT_EQ(ClampCursorDeltaI64(490u, 500u, 1024u), static_cast<i8>(-10));
+    EXPECT_EQ(ClampCursorDeltaI64(512u, 500u, 1024u), static_cast<i8>(12));
+}
+
 } // namespace
 
 int main()
@@ -451,6 +561,7 @@ int main()
     TestAlphaTintFusionAndValidation();
     TestRoundedCornerUnderlayPreservation();
     TestAuroraTitlebarButtonHoverStates();
+    TestAudit2CompositorHardening();
 
     return ::duetos_host_test::finish_main(__FILE__);
 }

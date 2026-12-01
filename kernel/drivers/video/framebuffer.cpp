@@ -606,9 +606,9 @@ void FramebufferAddDamage(u32 x, u32 y, u32 w, u32 h)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
-    MarkDamage(x, y, x_end - x, y_end - y);
+    const u32 cw = (w > g_info.width - x) ? (g_info.width - x) : w;
+    const u32 ch = (h > g_info.height - y) ? (g_info.height - y) : h;
+    MarkDamage(x, y, cw, ch);
 }
 
 DamageRect FramebufferReadDamage()
@@ -633,10 +633,8 @@ void FramebufferInvalidateSnapshot(u32 x, u32 y, u32 w, u32 h)
         return;
     if (x >= g_info.width || y >= g_info.height)
         return;
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
-    const u32 cw = x_end - x;
-    const u32 ch = y_end - y;
+    const u32 cw = (w > g_info.width - x) ? (g_info.width - x) : w;
+    const u32 ch = (h > g_info.height - y) ? (g_info.height - y) : h;
 
     // Try to merge into an existing rect that overlaps or touches the
     // new one — keeps the count small for cursor movements that pass
@@ -809,8 +807,10 @@ void FramebufferEndCompose()
                 continue;
             const u32 bx = r.x;
             const u32 by = r.y;
-            const u32 bx_end = (r.x + r.w > g_info.width) ? g_info.width : r.x + r.w;
-            const u32 by_end = (r.y + r.h > g_info.height) ? g_info.height : r.y + r.h;
+            if (bx >= g_info.width || by >= g_info.height)
+                continue;
+            const u32 bx_end = (r.w > g_info.width - bx) ? g_info.width : (bx + r.w);
+            const u32 by_end = (r.h > g_info.height - by) ? g_info.height : (by + r.h);
             if (bx >= bx_end || by >= by_end)
                 continue;
             if (snapshot_live)
@@ -1147,10 +1147,9 @@ void FramebufferFillRect(u32 x, u32 y, u32 w, u32 h, u32 rgb)
     {
         return;
     }
-    // Clip to the surface. Overflow-safe: x + w can't exceed u32::max
-    // because width is already bounded by the surface dimensions.
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    // Clip to the surface using subtraction so `x + w` / `y + h` cannot wrap u32.
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
     if (TryIntelComposeFill(x, y, x_end - x, y_end - y, rgb))
     {
@@ -1180,8 +1179,8 @@ void FramebufferBlit(u32 dst_x, u32 dst_y, const u32* src, u32 src_w, u32 src_h,
     {
         return;
     }
-    const u32 x_end = (dst_x + src_w > g_info.width) ? g_info.width : dst_x + src_w;
-    const u32 y_end = (dst_y + src_h > g_info.height) ? g_info.height : dst_y + src_h;
+    const u32 x_end = (src_w > g_info.width - dst_x) ? g_info.width : (dst_x + src_w);
+    const u32 y_end = (src_h > g_info.height - dst_y) ? g_info.height : (dst_y + src_h);
 
     // BitBlt sources arrive as arbitrary kernel buffers (the Win32 window
     // pool is not a published physically-contiguous GPU surface), so this
@@ -1236,7 +1235,7 @@ void FramebufferDrawString(u32 x, u32 y, const char* text, u32 fg, u32 bg)
     u32 cx = x;
     while (*text != '\0')
     {
-        if (cx + kGlyphWidth > g_info.width)
+        if (cx >= g_info.width || kGlyphWidth > g_info.width - cx)
         {
             break;
         }
@@ -1282,7 +1281,7 @@ void FramebufferDrawStringScaled(u32 x, u32 y, const char* text, u32 fg, u32 bg,
     u32 cx = x;
     while (*text != '\0')
     {
-        if (cx + cell > g_info.width)
+        if (cx >= g_info.width || cell > g_info.width - cx)
             break;
         DrawCharScaled(cx, y, *text, fg, bg, scale);
         cx += cell;
@@ -1353,8 +1352,8 @@ void FramebufferBlendFill(u32 x, u32 y, u32 w, u32 h, u32 argb)
     // circuited above so the per-pixel call never re-tests them.
     const u32 src_rgb = argb & 0x00FFFFFFU;
     const u8 src_a = static_cast<u8>(alpha);
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
 
     const WriteTarget wt = GetWriteTarget();
     for (u32 yi = y; yi < y_end; ++yi)
@@ -1385,8 +1384,8 @@ usize FramebufferBlendRgba(u32 x, u32 y, u32 w, u32 h, const u32* src_rgba, u32 
         return 0;
     }
 
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     const WriteTarget wt = GetWriteTarget();
     usize dirty = 0;
     for (u32 yi = y; yi < y_end; ++yi)
@@ -1443,8 +1442,8 @@ void FramebufferFillRectGradient(u32 x, u32 y, u32 w, u32 h, u32 top_rgb, u32 bo
     const i32 bg = static_cast<i32>((bot_rgb >> 8) & 0xFFU);
     const i32 bb = static_cast<i32>(bot_rgb & 0xFFU);
 
-    const u32 x_end = (x + w > g_info.width) ? g_info.width : x + w;
-    const u32 y_end = (y + h > g_info.height) ? g_info.height : y + h;
+    const u32 x_end = (w > g_info.width - x) ? g_info.width : (x + w);
+    const u32 y_end = (h > g_info.height - y) ? g_info.height : (y + h);
     const u32 span = h - 1U; // we know h >= 2 here
 
     const WriteTarget wt = GetWriteTarget();

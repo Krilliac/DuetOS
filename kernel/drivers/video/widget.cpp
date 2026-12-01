@@ -2712,52 +2712,54 @@ void WindowDrawAllOrdered()
 
         // Replay GDI display list. Ring-3 PEs record primitives
         // via SYS_GDI_* syscalls; the compositor paints them here
-        // on every compose. Coords are client-local; out-of-rect
-        // primitives clamp to zero size.
+        // Replay GDI display list. Ring-3 PEs record primitives via
+        // SYS_GDI_* syscalls; the compositor replays them here in i64
+        // geometry with analytical clipping and iteration caps so
+        // extreme user coordinates can never trigger signed overflow
+        // or compositor spins.
         for (u32 p = 0; p < g_windows[h].prim_count; ++p)
         {
             const WinGdiPrim& pr = g_windows[h].prims[p];
-            if (pr.kind == WinGdiPrimKind::None)
+            if (pr.kind == WinGdiPrimKind::None || client_w == 0 || client_h == 0)
                 continue;
-            const i32 ax = static_cast<i32>(client_x) + pr.x;
-            const i32 ay = static_cast<i32>(client_y) + pr.y;
-            if (ax < 0 || ay < 0 || client_w == 0 || client_h == 0)
-                continue;
-            // Clamp to client rect.
-            const u32 max_x = client_x + client_w;
-            const u32 max_y = client_y + client_h;
-            if (static_cast<u32>(ax) >= max_x || static_cast<u32>(ay) >= max_y)
-                continue;
-            u32 pw = static_cast<u32>(pr.w < 0 ? 0 : pr.w);
-            u32 ph = static_cast<u32>(pr.h < 0 ? 0 : pr.h);
-            if (static_cast<u32>(ax) + pw > max_x)
-                pw = max_x - static_cast<u32>(ax);
-            if (static_cast<u32>(ay) + ph > max_y)
-                ph = max_y - static_cast<u32>(ay);
+            const i64 cx_min = static_cast<i64>(client_x);
+            const i64 cy_min = static_cast<i64>(client_y);
+            const i64 cx_max = cx_min + static_cast<i64>(client_w);
+            const i64 cy_max = cy_min + static_cast<i64>(client_h);
+            const i64 ax64 = cx_min + static_cast<i64>(pr.x);
+            const i64 ay64 = cy_min + static_cast<i64>(pr.y);
+
             switch (pr.kind)
             {
             case WinGdiPrimKind::FillRect:
-                if (pw > 0 && ph > 0)
+            {
+                u32 rx = 0, ry = 0, rw = 0, rh = 0;
+                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
+                                      &rh))
                 {
-                    FramebufferFillRect(static_cast<u32>(ax), static_cast<u32>(ay), pw, ph, pr.colour_rgb);
+                    FramebufferFillRect(rx, ry, rw, rh, pr.colour_rgb);
                 }
                 break;
+            }
             case WinGdiPrimKind::Rectangle:
-                if (pw > 0 && ph > 0)
+            {
+                u32 rx = 0, ry = 0, rw = 0, rh = 0;
+                if (ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &rw,
+                                      &rh))
                 {
-                    FramebufferDrawRect(static_cast<u32>(ax), static_cast<u32>(ay), pw, ph, pr.colour_rgb, 1);
+                    FramebufferDrawRect(rx, ry, rw, rh, pr.colour_rgb, 1);
                 }
                 break;
+            }
             case WinGdiPrimKind::TextOut:
             {
-                // TextOut has no w/h in the record; glyph width
-                // is computed from the stored string. Clip by
-                // trailing NUL or by remaining client-rect room.
-                const u32 px = static_cast<u32>(ax);
-                const u32 py = static_cast<u32>(ay);
-                if (py + 8 > max_y)
+                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
+                    break;
+                const u32 px = static_cast<u32>(ax64);
+                const u32 py = static_cast<u32>(ay64);
+                if (static_cast<i64>(py) + 8 > cy_max)
                     break; // no vertical room for one 8x8 glyph row
-                const u32 avail_cols = (max_x > px) ? (max_x - px) / 8 : 0;
+                const u32 avail_cols = static_cast<u32>((cx_max - ax64) / 8);
                 char clipped[kWinTextOutMax + 1];
                 u32 n = 0;
                 while (n < avail_cols && n < kWinTextOutMax && pr.text[n] != '\0')
@@ -2774,28 +2776,23 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::Line:
             {
-                // Bresenham: (ax, ay) = start; endpoint =
-                // (client_x + pr.x + pr.w, client_y + pr.y + pr.h).
-                // Clamp both endpoints to the client rect rather
-                // than clipping the line analytically.
-                const i32 cx_max = static_cast<i32>(max_x);
-                const i32 cy_max = static_cast<i32>(max_y);
-                const i32 cx_min = static_cast<i32>(client_x);
-                const i32 cy_min = static_cast<i32>(client_y);
-                i32 x0 = ax;
-                i32 y0 = ay;
-                i32 x1 = ax + pr.w;
-                i32 y1 = ay + pr.h;
-                // Bresenham, symmetric in all 8 octants.
-                const i32 dx_l = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
-                const i32 sx = (x1 >= x0) ? 1 : -1;
-                const i32 dy_l = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
-                const i32 sy = (y1 >= y0) ? 1 : -1;
-                i32 err = dx_l + dy_l;
-                // Safety cap on iterations so a malicious line
-                // with huge coords can't spin the compositor.
-                const u32 kMaxLinePixels = 4096;
-                for (u32 step = 0; step < kMaxLinePixels; ++step)
+                // Analytically clip the segment in i64 against the client rect
+                // before stepping Bresenham in i64 with a hard iteration cap.
+                i64 x0 = 0;
+                i64 y0 = 0;
+                i64 x1 = 0;
+                i64 y1 = 0;
+                if (!ClipSegmentToRectI64(ax64, ay64, ax64 + static_cast<i64>(pr.w), ay64 + static_cast<i64>(pr.h),
+                                          cx_min, cy_min, cx_max, cy_max, &x0, &y0, &x1, &y1))
+                {
+                    break;
+                }
+                const i64 dx_l = (x1 >= x0) ? (x1 - x0) : (x0 - x1);
+                const i64 sx = (x1 >= x0) ? 1 : -1;
+                const i64 dy_l = -((y1 >= y0) ? (y1 - y0) : (y0 - y1));
+                const i64 sy = (y1 >= y0) ? 1 : -1;
+                i64 err = dx_l + dy_l;
+                for (u32 step = 0; step < kMaxCompositorLineSteps; ++step)
                 {
                     if (x0 >= cx_min && x0 < cx_max && y0 >= cy_min && y0 < cy_max)
                     {
@@ -2803,7 +2800,7 @@ void WindowDrawAllOrdered()
                     }
                     if (x0 == x1 && y0 == y1)
                         break;
-                    const i32 e2 = 2 * err;
+                    const i64 e2 = 2 * err;
                     if (e2 >= dy_l)
                     {
                         err += dy_l;
@@ -2819,47 +2816,49 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::Ellipse:
             {
-                // Midpoint ellipse over axis-aligned bounding
-                // box (ax, ay, pw, ph). Degenerate when either
-                // dimension is under 2 — fall back to a pixel /
-                // line.
-                if (pw < 2 || ph < 2)
+                u32 rx = 0, ry = 0, pw = 0, ph = 0;
+                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
+                                       &ph))
                 {
-                    if (pw > 0 && ph > 0)
-                    {
-                        FramebufferPutPixel(static_cast<u32>(ax), static_cast<u32>(ay), pr.colour_rgb);
-                    }
                     break;
                 }
-                const i32 a = static_cast<i32>(pw / 2);
-                const i32 b = static_cast<i32>(ph / 2);
-                const i32 xc = ax + a;
-                const i32 yc = ay + b;
-                const i64 a2 = static_cast<i64>(a) * a;
-                const i64 b2 = static_cast<i64>(b) * b;
-                auto plot4 = [&](i32 x_off, i32 y_off)
+                if (pw < 2 || ph < 2)
                 {
-                    const i32 px_pts[4] = {xc + x_off, xc - x_off, xc + x_off, xc - x_off};
-                    const i32 py_pts[4] = {yc + y_off, yc + y_off, yc - y_off, yc - y_off};
+                    FramebufferPutPixel(rx, ry, pr.colour_rgb);
+                    break;
+                }
+                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
+                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
+                const i64 a = static_cast<i64>(ra);
+                const i64 b = static_cast<i64>(rb);
+                const i64 xc = static_cast<i64>(rx) + a;
+                const i64 yc = static_cast<i64>(ry) + b;
+                const i64 a2 = a * a;
+                const i64 b2 = b * b;
+                auto plot4 = [&](i64 x_off, i64 y_off)
+                {
+                    const i64 px_pts[4] = {xc + x_off, xc - x_off, xc + x_off, xc - x_off};
+                    const i64 py_pts[4] = {yc + y_off, yc + y_off, yc - y_off, yc - y_off};
                     for (u32 k = 0; k < 4; ++k)
                     {
-                        if (px_pts[k] >= static_cast<i32>(client_x) && px_pts[k] < static_cast<i32>(max_x) &&
-                            py_pts[k] >= static_cast<i32>(client_y) && py_pts[k] < static_cast<i32>(max_y))
+                        if (px_pts[k] >= cx_min && px_pts[k] < cx_max && py_pts[k] >= cy_min && py_pts[k] < cy_max)
                         {
                             FramebufferPutPixel(static_cast<u32>(px_pts[k]), static_cast<u32>(py_pts[k]),
                                                 pr.colour_rgb);
                         }
                     }
                 };
+                u32 steps = 0;
                 // Region 1.
                 i64 x = 0;
                 i64 y = b;
                 i64 d1 = b2 - a2 * b + a2 / 4;
                 i64 dx = 2 * b2 * x;
                 i64 dy = 2 * a2 * y;
-                while (dx < dy)
+                while (dx < dy && steps < kMaxCompositorEllipseSteps)
                 {
-                    plot4(static_cast<i32>(x), static_cast<i32>(y));
+                    plot4(x, y);
+                    ++steps;
                     if (d1 < 0)
                     {
                         x++;
@@ -2877,9 +2876,10 @@ void WindowDrawAllOrdered()
                 }
                 // Region 2.
                 i64 d2 = b2 * (2 * x + 1) * (2 * x + 1) / 4 + a2 * (y - 1) * (y - 1) - a2 * b2;
-                while (y >= 0)
+                while (y >= 0 && steps < kMaxCompositorEllipseSteps)
                 {
-                    plot4(static_cast<i32>(x), static_cast<i32>(y));
+                    plot4(x, y);
+                    ++steps;
                     if (d2 > 0)
                     {
                         y--;
@@ -2899,32 +2899,27 @@ void WindowDrawAllOrdered()
             }
             case WinGdiPrimKind::FilledEllipse:
             {
-                // Bounding-box scan with integer ellipse test:
-                // (x-cx)^2 * b^2 + (y-cy)^2 * a^2 <= a^2 * b^2.
-                // Surface-clipped against the window client rect.
-                if (pw < 1 || ph < 1)
+                u32 rx = 0, ry = 0, pw = 0, ph = 0;
+                if (!ClipClientRectI64(client_x, client_y, client_w, client_h, pr.x, pr.y, pr.w, pr.h, &rx, &ry, &pw,
+                                       &ph))
+                {
                     break;
-                const i64 a = static_cast<i64>(pw) / 2;
-                const i64 b = static_cast<i64>(ph) / 2;
-                if (a == 0 || b == 0)
+                }
+                const u32 ra = (pw / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (pw / 2U);
+                const u32 rb = (ph / 2U > kMaxCompositorEllipseRadius) ? kMaxCompositorEllipseRadius : (ph / 2U);
+                if (ra == 0 || rb == 0)
                     break;
-                const i64 cx = static_cast<i64>(ax) + a;
-                const i64 cy = static_cast<i64>(ay) + b;
+                const i64 a = static_cast<i64>(ra);
+                const i64 b = static_cast<i64>(rb);
+                const i64 cx = static_cast<i64>(rx) + a;
+                const i64 cy = static_cast<i64>(ry) + b;
                 const i64 a2 = a * a;
                 const i64 b2 = b * b;
                 const i64 a2b2 = a2 * b2;
-                i64 x0 = ax;
-                i64 y0 = ay;
-                i64 x1 = static_cast<i64>(ax) + pw;
-                i64 y1 = static_cast<i64>(ay) + ph;
-                if (x0 < static_cast<i64>(client_x))
-                    x0 = static_cast<i64>(client_x);
-                if (y0 < static_cast<i64>(client_y))
-                    y0 = static_cast<i64>(client_y);
-                if (x1 > static_cast<i64>(max_x))
-                    x1 = static_cast<i64>(max_x);
-                if (y1 > static_cast<i64>(max_y))
-                    y1 = static_cast<i64>(max_y);
+                const i64 x0 = static_cast<i64>(rx);
+                const i64 y0 = static_cast<i64>(ry);
+                const i64 x1 = x0 + static_cast<i64>(pw);
+                const i64 y1 = y0 + static_cast<i64>(ph);
                 for (i64 yy = y0; yy < y1; ++yy)
                 {
                     const i64 dy = yy - cy;
@@ -2939,33 +2934,30 @@ void WindowDrawAllOrdered()
                 break;
             }
             case WinGdiPrimKind::Pixel:
-                // Single pixel at (ax, ay). Already clipped by
-                // the outer max-x/max-y guard above.
-                FramebufferPutPixel(static_cast<u32>(ax), static_cast<u32>(ay), pr.colour_rgb);
+                if (ax64 >= cx_min && ax64 < cx_max && ay64 >= cy_min && ay64 < cy_max)
+                {
+                    FramebufferPutPixel(static_cast<u32>(ax64), static_cast<u32>(ay64), pr.colour_rgb);
+                }
                 break;
             case WinGdiPrimKind::Blit:
             {
-                // Source pixels live in this window's blit_pool at
-                // pr.pool_off; pr.w × pr.h is the dimension. Clip
-                // against the client rect before handing to
-                // FramebufferBlit (which clips against the surface).
                 if (pr.w <= 0 || pr.h <= 0 || pr.pool_off >= kWinBlitPoolBytes)
                     break;
-                const u64 bytes = static_cast<u64>(pr.w) * static_cast<u64>(pr.h) * 4;
-                if (pr.pool_off + bytes > kWinBlitPoolBytes)
+                const u64 bytes = static_cast<u64>(pr.w) * static_cast<u64>(pr.h) * 4ULL;
+                if (bytes > static_cast<u64>(kWinBlitPoolBytes - pr.pool_off))
                     break;
-                u32 w_use = static_cast<u32>(pr.w);
-                u32 h_use = static_cast<u32>(pr.h);
-                if (ax < static_cast<i32>(client_x) || ay < static_cast<i32>(client_y))
+                if (ax64 < cx_min || ay64 < cy_min || ax64 >= cx_max || ay64 >= cy_max)
                     break; // don't paint over chrome
-                if (static_cast<u32>(ax) + w_use > max_x)
-                    w_use = max_x - static_cast<u32>(ax);
-                if (static_cast<u32>(ay) + h_use > max_y)
-                    h_use = max_y - static_cast<u32>(ay);
+                const u32 ux = static_cast<u32>(ax64);
+                const u32 uy = static_cast<u32>(ay64);
+                const u32 avail_w = static_cast<u32>(cx_max - ax64);
+                const u32 avail_h = static_cast<u32>(cy_max - ay64);
+                const u32 w_use = (static_cast<u32>(pr.w) > avail_w) ? avail_w : static_cast<u32>(pr.w);
+                const u32 h_use = (static_cast<u32>(pr.h) > avail_h) ? avail_h : static_cast<u32>(pr.h);
                 if (w_use == 0 || h_use == 0)
                     break;
                 const auto* src = reinterpret_cast<const u32*>(g_windows[h].blit_pool + pr.pool_off);
-                FramebufferBlit(static_cast<u32>(ax), static_cast<u32>(ay), src, w_use, h_use, static_cast<u32>(pr.w));
+                FramebufferBlit(ux, uy, src, w_use, h_use, static_cast<u32>(pr.w));
                 break;
             }
             case WinGdiPrimKind::None:
@@ -3244,7 +3236,16 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         g_caret_on = !g_caret_on;
         if (g_caret_on)
         {
-            FramebufferFillRect(g_caret.x, g_caret.y, g_caret.w, g_caret.h, 0x00000000);
+            // Clip the caret strictly to its owning window's client rect so
+            // an active app cannot black out the taskbar, dialogs, or other
+            // windows via oversized/off-window caret geometry.
+            u32 ccx = 0, ccy = 0, ccw = 0, cch = 0;
+            u32 rx = 0, ry = 0, rw = 0, rh = 0;
+            if (WindowGetClientRect(g_caret.owner, &ccx, &ccy, &ccw, &cch) &&
+                ClipRectToBoundsU32(ccx, ccy, ccw, cch, g_caret.x, g_caret.y, g_caret.w, g_caret.h, &rx, &ry, &rw, &rh))
+            {
+                FramebufferFillRect(rx, ry, rw, rh, 0x00000000);
+            }
         }
     }
     else
@@ -3335,9 +3336,30 @@ bool WindowSetOwner(WindowHandle h, u64 pid, u64 tid)
     {
         return false;
     }
-    // Mark the intended generation reusable even if queue allocation fails;
-    // DoWinCreate will close it on failure and must not burn a compositor slot.
+    // Mark the intended generation reusable BEFORE quota/queue checks so
+    // DoWinCreate's cleanup WindowClose never retires/burns a compositor slot.
     g_windows[h].ring3_generation = true;
+
+    // Enforce per-process window quota and reserve slots for kernel apps /
+    // debugger / dialogs so userland cannot exhaust kMaxWindows.
+    u32 owned_by_pid = 0;
+    u32 occupied_slots = 0;
+    for (u32 i = 0; i < g_window_count; ++i)
+    {
+        if (g_windows[i].alive || g_windows[i].retired)
+        {
+            ++occupied_slots;
+        }
+        if (i != h && g_windows[i].alive && g_windows[i].owner_pid == pid)
+        {
+            ++owned_by_pid;
+        }
+    }
+    if (owned_by_pid >= kMaxWindowsPerProcess || occupied_slots > (kMaxWindows - kReservedKernelWindowSlots))
+    {
+        return false;
+    }
+
     if (!GuiMessageEnsureQueue(pid, tid))
     {
         return false;
@@ -3594,14 +3616,25 @@ void WindowClientLine(WindowHandle h, i32 x, i32 y, i32 x2, i32 y2, u32 rgb)
     {
         return;
     }
+    // Clip in i64 against a bounded client-local box before computing (w, h)
+    // deltas so INT32_MIN/INT32_MAX endpoints can never overflow i32.
+    constexpr i64 kLocalLineLimit = 8192;
+    i64 cx0 = 0;
+    i64 cy0 = 0;
+    i64 cx1 = 0;
+    i64 cy1 = 0;
+    if (!ClipSegmentToRectI64(static_cast<i64>(x), static_cast<i64>(y), static_cast<i64>(x2), static_cast<i64>(y2),
+                              -kLocalLineLimit, -kLocalLineLimit, kLocalLineLimit, kLocalLineLimit, &cx0, &cy0, &cx1,
+                              &cy1))
+    {
+        return;
+    }
     WinGdiPrim p{};
     p.kind = WinGdiPrimKind::Line;
-    p.x = x;
-    p.y = y;
-    // Encode endpoint as (w, h) deltas so the struct stays the
-    // same shape as FillRect/Rectangle.
-    p.w = x2 - x;
-    p.h = y2 - y;
+    p.x = static_cast<i32>(cx0);
+    p.y = static_cast<i32>(cy0);
+    p.w = static_cast<i32>(cx1 - cx0);
+    p.h = static_cast<i32>(cy1 - cy0);
     p.colour_rgb = rgb;
     PrimListAppend(g_windows[h], p);
 }
@@ -4120,15 +4153,11 @@ void WindowSetCursor(u32 x, u32 y)
 {
     u32 cx = 0, cy = 0;
     CursorPosition(&cx, &cy);
-    const i32 dx = static_cast<i32>(x) - static_cast<i32>(cx);
-    const i32 dy = static_cast<i32>(y) - static_cast<i32>(cy);
+    const auto fb = FramebufferGet();
+    const i8 dx = ClampCursorDeltaI64(x, cx, fb.width);
+    const i8 dy = ClampCursorDeltaI64(y, cy, fb.height);
     CursorHide();
-    CursorMove(static_cast<i8>((dx > 127)    ? 127
-                               : (dx < -128) ? -128
-                                             : dx),
-               static_cast<i8>((dy > 127)    ? 127
-                               : (dy < -128) ? -128
-                                             : dy));
+    CursorMove(dx, dy);
     CursorShow();
 }
 
@@ -4136,15 +4165,49 @@ void WindowSetCursor(u32 x, u32 y)
 
 WindowHandle WindowSetCapture(WindowHandle h)
 {
-    const WindowHandle prev = g_mouse_capture;
-    if (h == kWindowInvalid || !WindowValid(h))
+    WindowHandle prev = g_mouse_capture;
+    if (prev != kWindowInvalid && !WindowValid(prev))
     {
         g_mouse_capture = kWindowInvalid;
+        prev = kWindowInvalid;
     }
-    else
+
+    if (h == kWindowInvalid || !WindowValid(h))
     {
-        g_mouse_capture = h;
+        // Refuse to let an invalid/foreign handle clear a live ring-3
+        // capture or disclose the current capture owner.
+        if (prev != kWindowInvalid && g_windows[prev].owner_pid != 0)
+        {
+            return kWindowInvalid;
+        }
+        g_mouse_capture = kWindowInvalid;
+        return kWindowInvalid;
     }
+
+    const u64 caller_pid = g_windows[h].owner_pid;
+    if (caller_pid != 0 && !g_windows[h].visible)
+    {
+        // Hidden background windows cannot seize global mouse capture.
+        return kWindowInvalid;
+    }
+
+    if (prev != kWindowInvalid)
+    {
+        const u64 prev_pid = g_windows[prev].owner_pid;
+        if (prev_pid != caller_pid)
+        {
+            // Prevent non-foreground processes from stealing another
+            // process's capture, and never leak a foreign/kernel prev HWND.
+            if (caller_pid != 0 && h != g_active_window)
+            {
+                return kWindowInvalid;
+            }
+            g_mouse_capture = h;
+            return kWindowInvalid;
+        }
+    }
+
+    g_mouse_capture = h;
     return prev;
 }
 
@@ -4365,14 +4428,26 @@ bool WindowTimerSet(u64 pid, WindowHandle hwnd, u32 timer_id, u32 interval_ms)
     {
         return false;
     }
-    // Tick period is 100 Hz — 10 ms per tick. Round UP so a
-    // `SetTimer(.., 15)` ticks every 2 ticks = 20 ms (Win32's
-    // minimum is USER_TIMER_MINIMUM = 10 ms; we bottom out at
-    // one tick).
-    const u32 ticks = (interval_ms == 0) ? 1 : ((interval_ms + 9) / 10);
+    // Tick period is 100 Hz — 10 ms per tick, computed in u64 with clamping
+    // so interval_ms >= 0xFFFFFFF7 cannot wrap to 0 and wedge the timer.
+    const u32 ticks = ComputeTimerIntervalTicks(interval_ms);
     u32 slot = FindTimerSlot(pid, hwnd, timer_id);
     if (slot == kWindowTimersMax)
     {
+        // Enforce per-process timer quota so one process cannot exhaust
+        // kWindowTimersMax across all other desktop apps.
+        u32 owned_timers = 0;
+        for (u32 i = 0; i < kWindowTimersMax; ++i)
+        {
+            if (g_timers[i].in_use && g_timers[i].owner_pid == pid)
+            {
+                ++owned_timers;
+            }
+        }
+        if (owned_timers >= kMaxTimersPerProcess)
+        {
+            return false;
+        }
         slot = AllocTimerSlot();
         if (slot == kWindowTimersMax)
         {
@@ -4564,14 +4639,18 @@ void WindowSetFocus(WindowHandle h)
     {
         return;
     }
-    if (prev != kWindowInvalid && WindowValid(prev))
+    const bool prev_valid = (prev != kWindowInvalid && WindowValid(prev));
+    const bool h_valid = (h != kWindowInvalid);
+    const bool same_owner = (prev_valid && h_valid && g_windows[prev].owner_pid != 0 &&
+                             g_windows[prev].owner_pid == g_windows[h].owner_pid);
+    if (prev_valid)
     {
-        WindowPostMessage(prev, kWmKillFocus, (h == kWindowInvalid) ? 0 : WindowPublicHandle(h), 0);
+        WindowPostMessage(prev, kWmKillFocus, same_owner ? WindowPublicHandle(h) : 0, 0);
     }
     g_focus_hwnd = h;
-    if (h != kWindowInvalid)
+    if (h_valid)
     {
-        WindowPostMessage(h, kWmSetFocus, (prev == kWindowInvalid) ? 0 : WindowPublicHandle(prev), 0);
+        WindowPostMessage(h, kWmSetFocus, same_owner ? WindowPublicHandle(prev) : 0, 0);
     }
 }
 

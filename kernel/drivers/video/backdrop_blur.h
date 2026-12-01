@@ -566,4 +566,304 @@ constexpr TitlebarButtonVisual ComputeAuroraTitlebarButtonVisual(TitlebarButtonK
     return {true, true, false, true, wash, hot_glyph, 4u};
 }
 
+// ---------------------------------------------------------------------------
+// Overflow-safe compositor geometry, caret clipping, cursor clamping & quotas
+// (Audit #2 C3 / H3 / M1 hardening — shared by widget.cpp and host tests).
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kMaxWindowsPerProcess = 8u;
+inline constexpr u32 kReservedKernelWindowSlots = 4u;
+inline constexpr u32 kMaxTimersPerProcess = 8u;
+inline constexpr u32 kMaxTimerIntervalTicks = 0x7FFFFFFFu;
+inline constexpr u32 kMaxCompositorEllipseRadius = 4096u;
+inline constexpr u32 kMaxCompositorLineSteps = 4096u;
+inline constexpr u32 kMaxCompositorEllipseSteps = 16384u;
+
+/// Compute 100 Hz timer ticks from `interval_ms` in u64 without u32 wraparound.
+/// Clamps to `[1, kMaxTimerIntervalTicks]` (prevents `interval_ms >= 0xFFFFFFF7`
+/// from wrapping `(interval_ms + 9) / 10` to `0` and wedging a timer).
+constexpr u32 ComputeTimerIntervalTicks(u32 interval_ms)
+{
+    if (interval_ms == 0u)
+    {
+        return 1u;
+    }
+    const u64 ticks64 = (static_cast<u64>(interval_ms) + 9ULL) / 10ULL;
+    if (ticks64 == 0ULL)
+    {
+        return 1u;
+    }
+    return (ticks64 > static_cast<u64>(kMaxTimerIntervalTicks)) ? kMaxTimerIntervalTicks : static_cast<u32>(ticks64);
+}
+
+/// Overflow-safe u64 intersection of `[x, x+w) x [y, y+h)` against
+/// `[bound_x, bound_x+bound_w) x [bound_y, bound_y+bound_h)`. Used to clip the
+/// global Win32 caret strictly to its owning window's client rect.
+constexpr bool ClipRectToBoundsU32(u32 bound_x, u32 bound_y, u32 bound_w, u32 bound_h, u32 x, u32 y, u32 w, u32 h,
+                                   u32* out_x, u32* out_y, u32* out_w, u32* out_h)
+{
+    if (bound_w == 0u || bound_h == 0u || w == 0u || h == 0u)
+    {
+        if (out_x != nullptr)
+            *out_x = 0u;
+        if (out_y != nullptr)
+            *out_y = 0u;
+        if (out_w != nullptr)
+            *out_w = 0u;
+        if (out_h != nullptr)
+            *out_h = 0u;
+        return false;
+    }
+
+    const u64 bx0 = static_cast<u64>(bound_x);
+    const u64 by0 = static_cast<u64>(bound_y);
+    const u64 bx1 = bx0 + static_cast<u64>(bound_w);
+    const u64 by1 = by0 + static_cast<u64>(bound_h);
+    const u64 rx0 = static_cast<u64>(x);
+    const u64 ry0 = static_cast<u64>(y);
+    const u64 rx1 = rx0 + static_cast<u64>(w);
+    const u64 ry1 = ry0 + static_cast<u64>(h);
+
+    const u64 ix0 = (rx0 > bx0) ? rx0 : bx0;
+    const u64 iy0 = (ry0 > by0) ? ry0 : by0;
+    const u64 ix1 = (rx1 < bx1) ? rx1 : bx1;
+    const u64 iy1 = (ry1 < by1) ? ry1 : by1;
+    if (ix0 >= ix1 || iy0 >= iy1)
+    {
+        if (out_x != nullptr)
+            *out_x = 0u;
+        if (out_y != nullptr)
+            *out_y = 0u;
+        if (out_w != nullptr)
+            *out_w = 0u;
+        if (out_h != nullptr)
+            *out_h = 0u;
+        return false;
+    }
+
+    if (out_x != nullptr)
+        *out_x = static_cast<u32>(ix0);
+    if (out_y != nullptr)
+        *out_y = static_cast<u32>(iy0);
+    if (out_w != nullptr)
+        *out_w = static_cast<u32>(ix1 - ix0);
+    if (out_h != nullptr)
+        *out_h = static_cast<u32>(iy1 - iy0);
+    return true;
+}
+
+/// Overflow-safe i64 intersection of a client-local signed rect
+/// `(local_x, local_y, local_w, local_h)` against `[client_x, client_x+client_w)
+/// x [client_y, client_y+client_h)`. Safe for `INT32_MIN` / `INT32_MAX`.
+constexpr bool ClipClientRectI64(u32 client_x, u32 client_y, u32 client_w, u32 client_h, i32 local_x, i32 local_y,
+                                 i32 local_w, i32 local_h, u32* out_x, u32* out_y, u32* out_w, u32* out_h)
+{
+    if (client_w == 0u || client_h == 0u || local_w <= 0 || local_h <= 0)
+    {
+        if (out_x != nullptr)
+            *out_x = 0u;
+        if (out_y != nullptr)
+            *out_y = 0u;
+        if (out_w != nullptr)
+            *out_w = 0u;
+        if (out_h != nullptr)
+            *out_h = 0u;
+        return false;
+    }
+
+    const i64 cx0 = static_cast<i64>(client_x);
+    const i64 cy0 = static_cast<i64>(client_y);
+    const i64 cx1 = cx0 + static_cast<i64>(client_w);
+    const i64 cy1 = cy0 + static_cast<i64>(client_h);
+
+    const i64 rx0 = cx0 + static_cast<i64>(local_x);
+    const i64 ry0 = cy0 + static_cast<i64>(local_y);
+    const i64 rx1 = rx0 + static_cast<i64>(local_w);
+    const i64 ry1 = ry0 + static_cast<i64>(local_h);
+
+    const i64 ix0 = (rx0 > cx0) ? rx0 : cx0;
+    const i64 iy0 = (ry0 > cy0) ? ry0 : cy0;
+    const i64 ix1 = (rx1 < cx1) ? rx1 : cx1;
+    const i64 iy1 = (ry1 < cy1) ? ry1 : cy1;
+    if (ix0 >= ix1 || iy0 >= iy1)
+    {
+        if (out_x != nullptr)
+            *out_x = 0u;
+        if (out_y != nullptr)
+            *out_y = 0u;
+        if (out_w != nullptr)
+            *out_w = 0u;
+        if (out_h != nullptr)
+            *out_h = 0u;
+        return false;
+    }
+
+    if (out_x != nullptr)
+        *out_x = static_cast<u32>(ix0);
+    if (out_y != nullptr)
+        *out_y = static_cast<u32>(iy0);
+    if (out_w != nullptr)
+        *out_w = static_cast<u32>(ix1 - ix0);
+    if (out_h != nullptr)
+        *out_h = static_cast<u32>(iy1 - iy0);
+    return true;
+}
+
+/// Overflow-safe signed `(num1 * num2) / den` without `__int128`. Exact for
+/// all i32 coordinate differences (`|num1|, |num2| <= 2^32 - 1`).
+constexpr i64 MulDivSignedI64(i64 num1, i64 num2, i64 den)
+{
+    if (den == 0 || num1 == 0 || num2 == 0)
+    {
+        return 0;
+    }
+    const bool neg = ((num1 < 0) != (num2 < 0)) != (den < 0);
+    auto abs_u64 = [](i64 v) -> u64
+    {
+        if (v >= 0)
+        {
+            return static_cast<u64>(v);
+        }
+        return static_cast<u64>(-(v + 1)) + 1ULL;
+    };
+    u64 a = abs_u64(num1);
+    u64 b = abs_u64(num2);
+    u64 d = abs_u64(den);
+    while ((a > 0xFFFFFFFFULL || b > 0xFFFFFFFFULL) && d > 1ULL)
+    {
+        if (a >= b)
+        {
+            a >>= 1;
+        }
+        else
+        {
+            b >>= 1;
+        }
+        d >>= 1;
+    }
+    if (d == 0ULL)
+    {
+        d = 1ULL;
+    }
+    const u64 q = (a <= 0xFFFFFFFFULL && b <= 0xFFFFFFFFULL) ? ((a * b) / d) : ((a / d) * b);
+    const u64 clamped = (q > 0x7FFFFFFFFFFFFFFFULL) ? 0x7FFFFFFFFFFFFFFFULL : q;
+    return neg ? -static_cast<i64>(clamped) : static_cast<i64>(clamped);
+}
+
+/// Cohen-Sutherland integer line-segment clipper in `i64` against the inclusive
+/// pixel box `[min_x, max_x_excl - 1] x [min_y, max_y_excl - 1]`. Safe for
+/// extreme `INT32_MIN`..`INT32_MAX` endpoints with guaranteed O(1) termination.
+constexpr bool ClipSegmentToRectI64(i64 x0, i64 y0, i64 x1, i64 y1, i64 min_x, i64 min_y, i64 max_x_excl,
+                                    i64 max_y_excl, i64* out_x0, i64* out_y0, i64* out_x1, i64* out_y1)
+{
+    if (min_x >= max_x_excl || min_y >= max_y_excl)
+    {
+        return false;
+    }
+    const i64 max_x = max_x_excl - 1;
+    const i64 max_y = max_y_excl - 1;
+
+    constexpr u32 kLeft = 1u;
+    constexpr u32 kRight = 2u;
+    constexpr u32 kBottom = 4u;
+    constexpr u32 kTop = 8u;
+
+    auto outcode = [&](i64 px, i64 py) -> u32
+    {
+        u32 code = 0u;
+        if (px < min_x)
+            code |= kLeft;
+        else if (px > max_x)
+            code |= kRight;
+        if (py < min_y)
+            code |= kTop;
+        else if (py > max_y)
+            code |= kBottom;
+        return code;
+    };
+
+    u32 c0 = outcode(x0, y0);
+    u32 c1 = outcode(x1, y1);
+
+    for (u32 iter = 0u; iter < 8u; ++iter)
+    {
+        if ((c0 | c1) == 0u)
+        {
+            if (out_x0 != nullptr)
+                *out_x0 = x0;
+            if (out_y0 != nullptr)
+                *out_y0 = y0;
+            if (out_x1 != nullptr)
+                *out_x1 = x1;
+            if (out_y1 != nullptr)
+                *out_y1 = y1;
+            return true;
+        }
+        if ((c0 & c1) != 0u)
+        {
+            return false;
+        }
+
+        const u32 c_out = (c0 != 0u) ? c0 : c1;
+        i64 nx = x0;
+        i64 ny = y0;
+        if ((c_out & kTop) != 0u)
+        {
+            ny = min_y;
+            nx = x0 + MulDivSignedI64(x1 - x0, min_y - y0, y1 - y0);
+        }
+        else if ((c_out & kBottom) != 0u)
+        {
+            ny = max_y;
+            nx = x0 + MulDivSignedI64(x1 - x0, max_y - y0, y1 - y0);
+        }
+        else if ((c_out & kRight) != 0u)
+        {
+            nx = max_x;
+            ny = y0 + MulDivSignedI64(y1 - y0, max_x - x0, x1 - x0);
+        }
+        else if ((c_out & kLeft) != 0u)
+        {
+            nx = min_x;
+            ny = y0 + MulDivSignedI64(y1 - y0, min_x - x0, x1 - x0);
+        }
+
+        if (c_out == c0)
+        {
+            x0 = nx;
+            y0 = ny;
+            c0 = outcode(x0, y0);
+        }
+        else
+        {
+            x1 = nx;
+            y1 = ny;
+            c1 = outcode(x1, y1);
+        }
+    }
+    return false;
+}
+
+/// Overflow-safe cursor step delta in `[-128, +127]` computed in `i64` after
+/// clamping `target` to `[0, bound_limit - 1]` (when `bound_limit > 0`).
+/// Prevents `static_cast<i32>(0x80000000u) - cx` signed overflow.
+constexpr i8 ClampCursorDeltaI64(u32 target, u32 current, u32 bound_limit)
+{
+    u32 clamped = target;
+    if (bound_limit > 0u && clamped >= bound_limit)
+    {
+        clamped = bound_limit - 1u;
+    }
+    const i64 d = static_cast<i64>(clamped) - static_cast<i64>(current);
+    if (d > 127)
+    {
+        return static_cast<i8>(127);
+    }
+    if (d < -128)
+    {
+        return static_cast<i8>(-128);
+    }
+    return static_cast<i8>(d);
+}
+
 } // namespace duetos::drivers::video
