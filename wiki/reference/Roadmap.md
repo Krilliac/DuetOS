@@ -1018,13 +1018,20 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    PE-compat battery (`ring3-pe32-window`), so every ring3 boot
    exercises it.
 
-   **Still open on this rung:** `msvcrt_32` stdio (`fopen`/`fread`) has
-   not been rebased onto the new file-I/O surface. The remaining
-   `gdi32_32` bitmap / blit / DIB STUBs are now unblocked but not yet
-   written: the 64-bit `gdi32` gained real off-screen surfaces on
-   2026-07-29 and the syscalls it uses (`SYS_GDI_SET_DIBITS` /
-   `_GET_DIBITS`) are register-argument only, so the i386 port can reach
-   them through `duet_syscall6` with no struct shape to mirror.
+   ~~`msvcrt_32` stdio (`fopen`/`fread`) and `gdi32_32` off-screen
+   bitmap / blit / DIB STUBs~~ **LANDED:**
+   `msvcrt_32` replaced its 64 KiB `.bss` bump allocator with
+   `SYS_HEAP_ALLOC`/`FREE`/`REALLOC` and rebased stdio (`fopen`,
+   `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `rewind`, `fgets`,
+   `fputs`, `fgetc`, `fputc`, `fflush`, `feof`, `ferror`) onto
+   `SYS_FILE_*` (converting negative relative seeks to `SEEK_SET` and
+   chunking around the 4 KiB kernel stage). `gdi32_32` wired MemDCs,
+   bitmaps, `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`,
+   `GetDIBits`, `BitBlt`, `StretchBlt`, and `CreateFont*` onto the
+   kernel off-screen GDI/DIB syscalls (`106..123`, `214`, `215`, `225`)
+   and `SYS_VIRTUAL_*` (`199`, `200`). Still open in `gdi32_32`: `Arc`,
+   `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
+   `CreateRectRgnIndirect`.
    ~~Icon and cursor resources~~ **LANDED 2026-07-29:**
    `SYS_GDI_CREATE_CURSOR_RGBA` (216) takes RGBA image bits + hotspot;
    `duet_res_pick_icon` / `duet_res_decode_icon` in `pe_resources.h`

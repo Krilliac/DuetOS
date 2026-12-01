@@ -37,7 +37,13 @@ EXPORTS
     fclose
     fread
     fwrite
+    fseek
+    ftell
+    rewind
+    fgets
     fputs
+    fgetc
+    fputc
     fflush
     feof
     ferror

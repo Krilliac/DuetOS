@@ -121,6 +121,7 @@ typedef LRESULT(__stdcall* WNDPROC)(HWND hwnd, UINT msg, WPARAM w, LPARAM l);
 #define SYS_GDI_FILL_RECT 65
 #define SYS_GDI_TEXT_OUT 66
 #define SYS_GDI_RECTANGLE 67
+#define SYS_GDI_DELETE_OBJECT 112
 
 /* The kernel's message wire format — the first 32 bytes of the
  * *x86_64* MSG, which is what SYS_WIN_{PEEK,GET}_MSG blind-writes

@@ -50,9 +50,12 @@ typedef void* HANDLE;
 typedef unsigned char BYTE;
 typedef unsigned short wchar_t16;
 
+#define SYS_SETLASTERROR 10
 #define SYS_TOKEN_ADJUST 169
 
 #define ERROR_SUCCESS 0UL
+#define ERROR_NOT_SUPPORTED 50UL
+#define ERROR_INVALID_PARAMETER 87UL
 
 /* ------------------------------------------------------------------
  * Privilege names -> LUIDs
@@ -157,29 +160,43 @@ __declspec(dllexport) BOOL __stdcall LookupPrivilegeValueW(const wchar_t16* syst
 #define SEC_TOKEN_SENTINEL ((HANDLE)0x1000)
 
 // STUB: no token object. OpenProcessToken hands back a fixed sentinel
-// rather than opening anything, because DuetOS models authority as
-// the process cap set and there is nothing per-token to open. The
-// `access` mask is not evaluated — a token handle confers no
-// authority here, so there is nothing for an access check to protect.
+// for the current-process pseudo-handle so AdjustTokenPrivileges can drop
+// capabilities via SYS_TOKEN_ADJUST; foreign process handles fail closed.
 __declspec(dllexport) BOOL __stdcall OpenProcessToken(HANDLE process, DWORD access, HANDLE* token)
 {
-    (void)process;
     (void)access;
     if (!token)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    *token = (HANDLE)0;
+    if (process != (HANDLE)(unsigned long)0xFFFFFFFFu)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_NOT_SUPPORTED);
+        return 0;
+    }
     *token = SEC_TOKEN_SENTINEL;
     return 1;
 }
 
-// STUB: same sentinel, same reasoning as OpenProcessToken — threads
-// do not carry a separate authority in DuetOS.
+// STUB: same sentinel for the current-thread pseudo-handle; foreign thread
+// handles fail closed.
 __declspec(dllexport) BOOL __stdcall OpenThreadToken(HANDLE thread, DWORD access, BOOL self, HANDLE* token)
 {
-    (void)thread;
     (void)access;
     (void)self;
     if (!token)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    *token = (HANDLE)0;
+    if (thread != (HANDLE)(unsigned long)0xFFFFFFFEu)
+    {
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_NOT_SUPPORTED);
+        return 0;
+    }
     *token = SEC_TOKEN_SENTINEL;
     return 1;
 }
@@ -240,29 +257,25 @@ __declspec(dllexport) BOOL __stdcall GetTokenInformation(HANDLE token, DWORD inf
     // STUB: integrity levels are an explicit facade in DuetOS
     // (CLAUDE.md subsystem-isolation rule 2). Reporting a level would
     // be inventing an authority tier the kernel does not implement, so
-    // the query fails instead.
+    // the query fails closed with ERROR_NOT_SUPPORTED.
     if (info_class == TokenIntegrityLevel_)
     {
         if (used)
             *used = 0;
+        (void)duet_syscall1(SYS_SETLASTERROR, ERROR_NOT_SUPPORTED);
         return 0;
     }
 
     // STUB: every remaining class (TokenUser, TokenGroups,
     // TokenPrivileges, ...) needs a token object DuetOS does not have.
-    // The buffer is zeroed and the call succeeds so a caller that only
-    // probes "did this work" proceeds; the zeroed SID it reads back is
-    // one CheckTokenMembership reports no membership for, which keeps
-    // the two answers consistent. Mirrors the PE32+ sibling.
-    if (info)
-    {
-        BYTE* b = (BYTE*)info;
-        for (DWORD i = 0; i < info_len; ++i)
-            b[i] = 0;
-    }
+    // Fail closed with FALSE + ERROR_NOT_SUPPORTED instead of returning
+    // permissive TRUE over zeroed caller memory.
+    (void)info;
+    (void)info_len;
     if (used)
-        *used = info_len > 16u ? 16u : info_len;
-    return 1;
+        *used = 0;
+    (void)duet_syscall1(SYS_SETLASTERROR, ERROR_NOT_SUPPORTED);
+    return 0;
 }
 
 // STUB: no group membership model. Always reports "not a member",

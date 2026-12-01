@@ -20,6 +20,8 @@
 
 #include "kernel32_32_internal.h"
 
+void __stdcall SetLastError(DWORD err);
+
 /* ------------------------------------------------------------------
  * Local* heap aliases — SYS_HEAP_ALLOC 11 / SYS_HEAP_FREE 12
  *
@@ -128,10 +130,14 @@ __declspec(dllexport) BOOL __stdcall HeapSetInformation(HANDLE HeapHandle, int H
                                                         void* HeapInformation, unsigned HeapInformationLength)
 {
     (void)HeapHandle;
-    (void)HeapInformationClass;
     (void)HeapInformation;
     (void)HeapInformationLength;
-    return 1;
+    /* HeapCompatibilityInformation (0) and HeapEnableTerminationOnCorruption (1)
+     * are accepted; any unknown class fails closed, matching 64-bit kernel32. */
+    if (HeapInformationClass == 0 || HeapInformationClass == 1)
+        return 1;
+    SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+    return 0;
 }
 
 /* ------------------------------------------------------------------
