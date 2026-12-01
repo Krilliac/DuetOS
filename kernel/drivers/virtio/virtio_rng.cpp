@@ -4,6 +4,7 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sync/spinlock.h"
 #include "util/random.h"
 
 /*
@@ -12,15 +13,10 @@
  * Real driver: one virtqueue (requestq). Driver pushes a single
  * device-writable descriptor pointing at a kernel-owned buffer;
  * device fills it with hardware/host entropy and signals via the
- * used ring. We poll the used ring (no IRQ in v0); when the
- * completion lands, the buffer contents are guaranteed-fresh
- * entropy bytes the kernel can mix into its pool.
- *
- * v0 lands the full request/response round-trip, mixes the
- * pulled bytes into the kernel entropy pool via
- * `core::RandomMix`, and logs the first 8 bytes per attach
- * as a grep-able boot-log sentinel. The mix is XOR-fold-only
- * so a misbehaving QEMU device can never weaken the pool.
+ * used ring. When MSI-X is available, completions are drained in
+ * the MSI-X ISR with a self-healing used-ring sweep in the waiter;
+ * when MSI-X is unavailable (`Unsupported`), the driver degrades
+ * gracefully to polling.
  */
 
 namespace duetos::drivers::virtio
@@ -28,14 +24,46 @@ namespace duetos::drivers::virtio
 
 namespace
 {
-constinit VirtioQueue g_rng_q = {};
-constinit bool g_entropy_pulled = false;
+
+struct RngState
+{
+    VirtioPciLayout layout;
+    VirtioQueue q;
+    sync::SpinLock vq_lock;
+    u8 irq_vector;
+    volatile u8 req_done;
+    u32 completed_len;
+    u64 irq_completions;
+    bool entropy_pulled;
+};
+
+constinit RngState g_rng = {};
+
+u32 DrainRngUsed(bool from_irq)
+{
+    u32 drained = 0;
+    auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
+    u32 head = 0;
+    u32 used_len = 0;
+    while (VirtioQueueTryPop(&g_rng.q, &head, &used_len))
+    {
+        g_rng.completed_len = used_len;
+        __atomic_store_n(&g_rng.req_done, 1u, __ATOMIC_RELEASE);
+        if (from_irq)
+            ++g_rng.irq_completions;
+        ++drained;
+    }
+    sync::SpinLockRelease(g_rng.vq_lock, flags);
+    return drained;
+}
+
+void VirtioRngIrqHandler()
+{
+    (void)DrainRngUsed(/*from_irq=*/true);
+}
 
 bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
 {
-    // Allocate one page as the device-write buffer. virtio-rng has
-    // no per-request header — the device just writes random bytes
-    // into the supplied buffer.
     auto buf_phys_r = mm::AllocateFrame();
     if (!buf_phys_r)
     {
@@ -49,31 +77,27 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
     for (u32 i = 0; i < kBufLen; ++i)
         buf[i] = 0;
 
-    // Fill descriptor 0: device-writable, points at our buffer.
-    q->desc[0].addr = buf_phys;
-    q->desc[0].len = kBufLen;
-    q->desc[0].flags = kVirtqDescWrite;
-    q->desc[0].next = 0;
+    {
+        auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
+        __atomic_store_n(&g_rng.req_done, 0u, __ATOMIC_RELEASE);
+        g_rng.completed_len = 0;
+        q->desc[0].addr = buf_phys;
+        q->desc[0].len = kBufLen;
+        q->desc[0].flags = kVirtqDescWrite;
+        q->desc[0].next = 0;
+        VirtioQueuePublish(L, q, /*desc_head=*/0);
+        sync::SpinLockRelease(g_rng.vq_lock, flags);
+    }
 
-    // Publish + notify, then poll for completion. virtio-rng on
-    // QEMU completes instantly; cap the poll at ~10ms equivalent
-    // (1M `pause` iterations) so a stuck device doesn't hang
-    // boot.
-    VirtioQueuePublish(L, q, /*desc_head=*/0);
     for (u32 spin = 0; spin < 1000000; ++spin)
     {
-        u32 head = 0;
-        u32 used_len = 0;
-        if (VirtioQueueTryPop(q, &head, &used_len))
+        if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) == 0)
+            (void)DrainRngUsed(/*from_irq=*/false);
+        if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) != 0)
         {
-            // Feed the pulled bytes into the kernel entropy pool.
-            // RandomMix only XOR-folds in, so even if QEMU's
-            // virtio-rng misbehaves and returns all zeros, the
-            // pool's existing TSC/HPET seed is unaffected.
+            const u32 used_len = g_rng.completed_len;
             const u32 mix_len = (used_len < kBufLen) ? used_len : kBufLen;
             ::duetos::core::RandomMix(buf, mix_len);
-            // Sample the first 8 bytes so the boot log carries a
-            // grep-able non-zero, non-repeating signature.
             u64 sample = 0;
             for (u32 i = 0; i < 8; ++i)
                 sample = (sample << 8) | buf[i];
@@ -99,18 +123,29 @@ bool VirtioRngProbe(const VirtioPciLayout& L)
         return false;
     }
 
-    if (!VirtioQueueSetup(&layout, &g_rng_q, /*queue_index=*/0, kVirtqDefaultSize))
+    if (!VirtioQueueSetup(&layout, &g_rng.q, /*queue_index=*/0, kVirtqDefaultSize))
     {
         KLOG_WARN("drivers/virtio/rng", "requestq setup failed");
         return false;
     }
-    // Queues are up — make the spec §3.1.1 step-8 DRIVER_OK
-    // transition before issuing any requests.
+
+    VirtioQueue* const queues[1] = {&g_rng.q};
+    g_rng.irq_vector = VirtioBindQueuesMsix(&layout, queues, 1, VirtioRngIrqHandler);
+    if (g_rng.irq_vector != 0)
+    {
+        KLOG_INFO_V("drivers/virtio/rng", "MSI-X bound; vector", static_cast<u64>(g_rng.irq_vector));
+    }
+    else
+    {
+        KLOG_INFO("drivers/virtio/rng", "MSI-X unavailable — polling mode");
+    }
+
+    g_rng.layout = layout;
     VirtioMarkDriverOk(&layout);
 
-    if (PullEntropy(&layout, &g_rng_q))
-        g_entropy_pulled = true;
-    KLOG_INFO_V("drivers/virtio/rng", "attached", static_cast<u64>(g_entropy_pulled ? 1 : 0));
+    if (PullEntropy(&g_rng.layout, &g_rng.q))
+        g_rng.entropy_pulled = true;
+    KLOG_INFO_V("drivers/virtio/rng", "attached", static_cast<u64>(g_rng.entropy_pulled ? 1 : 0));
     return true;
 }
 

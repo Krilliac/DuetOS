@@ -3,10 +3,11 @@
 > **Audience:** Driver authors, kernel hackers running under QEMU / KVM
 >
 > **Execution context:** Kernel — probe in early driver init; ring drain
-> in the MSI-X IRQ tail (virtio-blk) or polling (other classes)
+> in the MSI-X IRQ tail with self-healing chunk-wakeup sweeps and
+> automatic polling fallback
 >
-> **Maturity:** v0+ — fabric + 7 device classes wired; virtio-blk is
-> IRQ-driven with multi-in-flight requests, the rest poll
+> **Maturity:** v1 — fabric + 7 device classes wired; MSI-X IRQ routing
+> with graceful polling fallback across blk/net/rng/console/input/balloon
 
 ## Overview
 
@@ -95,11 +96,14 @@ device is skipped (with a `KLOG_WARN` for the operator).
 - **Read/write/flush/discard**: all wired through the `BlockOps`
   vtable, all funnelled through one `VirtioBlkSubmitAndWait` helper.
 - **Completion**: IRQ-driven when the probe binds MSI-X table entry 0
-  (`pci::PciMsixBindSimple` + the transport's
+  (`VirtioBindQueuesMsix` → `pci::PciMsixBindSimple` +
   `VirtioQueueMsixVectorSet`, both before `DRIVER_OK`); the handler
-  drains the used ring, marks slots done and wakes waiters parked on
-  a `WaitQueue`. If MSI-X is unavailable the driver falls back to the
-  fully-serialised polling path.
+  drains the used ring (`DrainCompletedSlots`), marks slots done and
+  wakes waiters parked on a `WaitQueue`. `WaitForSlot` also sweeps the
+  used ring under `vq_lock` on chunk wakeup (`EvaluateChunkWake`),
+  making IRQ mode self-healing against missed or coalesced MSI-X edges
+  under multi-vCPU KVM load. If MSI-X is unavailable the driver falls
+  back to the fully-serialised polling path.
 - **Concurrency**: up to 10 requests genuinely in flight under IRQ
   completion. An IRQ-safe spinlock (`vq_lock`) guards slot
   claim/release, the avail-ring publish and used-ring pops;
@@ -132,31 +136,36 @@ goes unnoticed. Revisit if a hot-resize workload appears.
     up to 2036 bytes of Ethernet frame). 32 slots pre-posted at probe.
 - **Features negotiated**: `MAC` (use device-cfg MAC), `STATUS` (read
   link state), `MQ` (advertised; v0 still uses one queue pair).
-- **TX**: live via `VirtioNetTransmit` + the kernel net stack's iface 2
-  TX trampoline. **RX**: live — a dedicated `virtio-net-rx-poll` task
-  drains the receiveq every 10 ms (no IRQ wire-up yet), parses the
-  per-frame virtio-net header, and injects the Ethernet payload into
-  the stack via `NetStackInjectRx`. The descriptor is re-published
-  immediately so the buffer is available for the next packet.
-- **NIC registration**: `NetStackBindInterface(iface_index=2, …)` runs
-  at probe, then `DhcpStart(2)` kicks off a lease — the device behaves
-  as a real Ethernet NIC from the rest of the stack's perspective.
+- **TX**: live via `VirtioNetTransmit` + the kernel net stack's owned
+  interface binding (`NetStackBindInterfaceOwned`). **RX**: live —
+  `VirtioNetRestart` binds MSI-X entry 0 for `receiveq` when available
+  so the `virtio-net-rx-poll` worker wakes immediately on `rx_wait`
+  upon packet arrival (with a 1-tick timeout / polling fallback when
+  MSI-X is `Unsupported`), validates each completion via
+  `InspectRxCompletion`, and injects the Ethernet payload into the
+  stack via `NetStackInjectRx`.
+- **Restart-safe lifecycle**: `VirtioNetProbe` stages and fingerprints
+  the transport with BME off; `VirtioNetRestart` validates the exact
+  BDF + capability fingerprint and activates queues; `VirtioNetQuiesce`
+  closes admission, joins the worker, unbinds the stack receipt, resets
+  the device, verifies BME off, and frees DMA pages.
 
-GAP: IRQ-driven RX delivery (today's 10 ms polling cadence is the
-CPU-time floor); checksum / TSO / GSO offload negotiation;
-multi-queue queue-pair selection.
+GAP: checksum / TSO / GSO offload negotiation; multi-queue queue-pair
+selection.
 
 ### virtio-console — Serial Console
 
 [`virtio_console.cpp`](../../kernel/drivers/virtio/virtio_console.cpp).
 PCI class 3 (Console).
 
-- **Queues**: `receiveq` + `transmitq` for port 0.
-- **Public API**: `VirtioConsoleWrite(span<const u8>)`,
-  `VirtioConsolePollByte()` — used by the kernel log mirror and by
-  the boot diagnostic stream.
+- **Queues**: `receiveq` (0) + `transmitq` (1) for port 0, guarded by
+  `vq_lock` for SMP/IRQ safety and routed to MSI-X entry 0 via
+  `VirtioBindQueuesMsix` with polling fallback.
+- **Public API**: `VirtioConsoleWrite(const char* buf, u32 len)`,
+  `VirtioConsolePollByte(u8* out)` — used for host `-chardev`
+  diagnostic output and non-blocking host byte polling.
 
-GAP: only port 0 wired; multi-port (which the spec supports) is
+GAP: only port 0 wired; multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) is
 deferred.
 
 ### virtio-balloon — Memory Pressure
@@ -164,25 +173,28 @@ deferred.
 [`virtio_balloon.cpp`](../../kernel/drivers/virtio/virtio_balloon.cpp).
 PCI class 5 (Balloon).
 
-- **Queues**: configured but driver does not yet inflate/deflate in
-  response to host pressure.
-- **device_cfg+0**: target page count (read-only from the driver's
-  side; host writes it).
-
-GAP: PFN dispatch (the inflate/deflate path) deferred. The probe reads
-the target so an operator can `kdbg balloon` to see what the host wants.
+- **Queues**: `inflateq` (0) + `deflateq` (1), bound to MSI-X entry 0
+  via `VirtioBindQueuesMsix` with polling fallback.
+- **Policy & PFN dispatch (`VirtioBalloonReconcile`)**: reads
+  `num_pages` from `device_cfg + 0`, computes a bounded step via
+  `virtio_irq_contract::ComputeBalloonStep` enforcing a minimum free
+  reserve floor (`max(4096 frames, 25% of total RAM)`), a static 64-PFN
+  ledger ceiling (`kBalloonMaxInflatedFrames`), and a 32-page per-step
+  batch cap (`kBalloonMaxStepPages`), dispatches 32-bit PFNs over
+  `inflateq` / `deflateq`, automatically self-deflates if free frames
+  drop below the reserve floor, and writes `actual` back to
+  `device_cfg + 4`.
 
 ### virtio-rng — Entropy
 
 [`virtio_rng.cpp`](../../kernel/drivers/virtio/virtio_rng.cpp). PCI class
 4 (Entropy).
 
-- **Queues**: single `requestq` — driver posts read buffers; device
-  fills them with entropy.
+- **Queues**: single `requestq` bound to MSI-X entry 0 via
+  `VirtioBindQueuesMsix` with self-healing used-ring drain and polling
+  fallback.
 - **Sink**: `core::RandomMix` — every batch is XOR-folded into the
   kernel PRNG pool ([`kernel/util/random.h`](../../kernel/util/random.h)).
-- **Polling cadence**: opportunistic — pulled when the pool's "stir
-  request" counter ticks past the threshold.
 
 This is the only virtio device that's "live" in the sense that it
 matters even when no other device of its class is in use — the
@@ -194,37 +206,31 @@ RDRAND to the guest.
 [`virtio_input.cpp`](../../kernel/drivers/virtio/virtio_input.cpp).
 PCI class 18 (Input).
 
-- **Queues**: `eventq` (0, device → driver). The `statusq` (1,
-  LED / force-feedback) is not installed — no consumer in tree.
+- **Queues**: `eventq` (0, device → driver) and `statusq` (1, driver →
+  device for LED status updates), both routed to MSI-X entry 0 via
+  `VirtioBindQueuesMsix` with polling fallback.
 - **Wire format**: a stream of `virtio_input_event {type, code,
   value}` records, one per used-ring buffer — the exact Linux
   evdev shape.
-- **Keyboard decode**: `EV_KEY` keyboard codes translate to the
-  shared kernel `KeyEvent`. Linux keycodes for the AT 101/104
-  block are numerically identical to PS/2 set-1 scancodes, so the
-  printable path reuses the **active PS/2 keymap** — the same
-  layout source the PS/2 and USB-HID decoders use (one source of
-  truth). Decoded events go through `KeyboardInjectEvent`, the
-  same input queue PS/2 / xHCI HID / Bluetooth HID feed.
-- **Pointer decode**: `EV_REL` deltas (`REL_X` / `REL_Y` /
-  `REL_WHEEL`) and the `BTN_*` mouse-button `EV_KEY` codes
-  (`BTN_LEFT` / `RIGHT` / `MIDDLE` / `SIDE` / `EXTRA`) accumulate
-  across a frame and flush as one `MousePacket` on the `EV_SYN`
-  terminator, through `MouseInjectPacket` — the same kernel
-  pointer queue PS/2 / xHCI-HID mice feed. evdev sign conventions
-  already match `MousePacket` (REL_Y down-positive, wheel
-  up-positive). Button state is level-tracked across frames.
-- **Polling cadence**: a dedicated `virtio-input-evt-poll` task
-  drains the eventq every 10 ms (same rhythm as `virtio-net-rx`).
+- **Keyboard decode & statusq LED delivery**: `EV_KEY` keyboard codes
+  translate to the shared kernel `KeyEvent` via the active PS/2 keymap
+  and feed `KeyboardInjectEvent`. Lock keys (`KEY_CAPSLOCK=58`,
+  `KEY_NUMLOCK=69`, `KEY_SCROLLLOCK=70`) toggle on initial press edge
+  (`value == 1`) and publish `EV_LED` (`LED_NUML`, `LED_CAPSL`,
+  `LED_SCROLLL`) + `EV_SYN` records over `statusq` via
+  `VirtioInputSetLeds` / `VirtioInputGetLeds`.
+- **Pointer & tablet decode**: `EV_REL` deltas (`REL_X` / `REL_Y` /
+  `REL_WHEEL`), `EV_ABS` tablet coordinates (`ABS_X` / `ABS_Y`,
+  converted to relative deltas after anchoring on the first frame),
+  and `BTN_*` mouse buttons flush as one `MousePacket` on `EV_SYN`
+  through `MouseInjectPacket`.
+- **Completion**: `virtio-input-evt-poll` sleeps on `poll_wait` woken
+  by the MSI-X ISR (or 1-tick polling fallback when MSI-X is absent).
 - **Boot sentinel**: the device's `ID_NAME` config string is read
-  and logged (`attached (keyboard/pointer, eventq) name="…"`).
+  and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`).
 
-GAP: `EV_ABS` (virtio-tablet absolute coordinates) is not wired —
-the unified `MousePacket` API is relative-only, matching the PS/2
-stance that the absolute path lands with USB HID. GAP: single
-device — a second virtio-input function is rejected (matches
-virtio-console's v0 stance). GAP: IRQ-driven eventq delivery is
-the next layer beyond the poll task.
+GAP: single device — a second virtio-input function is rejected
+(matches virtio-console's v0 stance).
 
 ### virtio-gpu — Display
 
@@ -234,12 +240,11 @@ state (scanouts, 2D resources, command rings) that it earns its own
 home. It does negotiate features through the same `VirtioPciLayout`,
 though. See [Graphics Drivers](Graphics-Drivers.md).
 
-### virtio-scsi / -socket — Detected, no probe
+### virtio-scsi / -socket — Parked cleanly
 
-The fabric recognises the device IDs and logs them at boot; no probe
-exists yet. The reason is pragmatic: NVMe + AHCI cover the storage
-shapes we already need; vsock is on the Roadmap for the live
-remote-debug story.
+The fabric recognises the device IDs, logs them at boot, and calls
+`VirtioPciParkUnclaimed` to set `kStatusFailed` and clear PCI Bus
+Master Enable so unclaimed functions never sit with bus mastering live.
 
 ## Probe Lifecycle
 
@@ -264,10 +269,12 @@ device.
 - **TX path (net, console, blk write)**: each queue has a spinlock
   protecting the descriptor ring submit pointer. IRQ-safe (the lock is
   held with IRQs masked).
-- **IRQ tail**: virtio-blk drains the used ring inside its MSI-X
-  handler under `vq_lock` (no `isr`-register read needed — that
-  register only services INTx). The other classes still **poll**
-  the used-ring tail from a worker thread or the caller's context.
+- **IRQ tail**: all active classes (`blk`, `net`, `rng`, `console`,
+  `input`, `balloon`) bind MSI-X entry 0 via `VirtioBindQueuesMsix`
+  (no `isr`-register read needed — that register only services INTx),
+  drain or wake under their queue spinlock / wait queue, and sweep the
+  used ring on chunk wakeup (`EvaluateChunkWake`) or fall back to
+  polling when MSI-X is `Unsupported`.
 
 ## Capability Gates
 
@@ -278,20 +285,16 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
 
 ## Known Limits / GAPs
 
-- **Non-blk classes poll.** virtio-blk is IRQ-driven (MSI-X entry 0);
-  IRQ wiring for net/console/balloon/rng/input is still deferred —
-  the transport helper (`VirtioQueueMsixVectorSet`) now exists, so
-  each remaining class only needs its own bind + handler.
-- **virtio-net RX is polled.** Receiveq is posted and a dedicated
-  `virtio-net-rx-poll` task drains it every 10 ms; IRQ-driven delivery
-  is the next slice.
-- **virtio-balloon does not inflate.** Target page count read, action
-  not taken.
-- **virtio-console single-port.** Multi-port support pending.
-- **virtio-input keyboard only.** eventq keyboard path is live and
-  polled every 10 ms; pointer (EV_REL/EV_ABS) and the statusq
-  (LED/FF) are deferred; IRQ-driven eventq is the next layer.
-- **scsi / socket** detected but not probed.
+- **Config-change interrupts not consumed.** `msix_config` stays parked
+  at `VIRTIO_MSI_NO_VECTOR` (`0xFFFF`); runtime capacity/target changes
+  are read via explicit poll/reconcile calls.
+- **virtio-console single-port.** Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`)
+  support pending.
+- **virtio-input single-instance.** One virtio-input function attaches
+  at a time; eventq (EV_KEY, EV_REL, EV_ABS) and statusq (EV_LED) are
+  both live.
+- **scsi / socket** detected and parked with `FAILED` + BME off; no
+  class driver yet.
 
 ## Related Pages
 

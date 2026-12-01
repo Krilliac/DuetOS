@@ -104,4 +104,20 @@ bool VirtioConsolePollByte(u8* out);
 /// out.
 bool VirtioNetTransmit(const void* frame, u32 len);
 
+/// Publish LED state (Caps/Num/Scroll Lock bitmask from
+/// `virtio_irq_contract::kLedBit*`) over virtio-input statusq (queue 1).
+/// Emits EV_LED records for Num/Caps/Scroll Lock followed by EV_SYN.
+/// Returns true if statusq accepted the update (or the self-test capture
+/// seam recorded it), false if no statusq is online.
+bool VirtioInputSetLeds(u8 led_mask);
+
+/// Current latched virtio-input LED bitmask (`virtio_irq_contract::kLedBit*`).
+u8 VirtioInputGetLeds();
+
+/// Run one bounded virtio-balloon inflate/deflate reconciliation step against
+/// the host's requested `num_pages` target, enforcing the minimum free-frame
+/// reserve floor and per-step batch ceiling. Returns the current held page
+/// count (`actual`) after the step.
+u32 VirtioBalloonReconcile();
+
 } // namespace duetos::drivers::virtio

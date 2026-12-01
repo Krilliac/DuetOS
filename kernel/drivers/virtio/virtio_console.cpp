@@ -4,6 +4,7 @@
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sync/spinlock.h"
 
 /*
  * virtio-console — paravirtualised serial.
@@ -14,23 +15,15 @@
  *   queue 1  transmitq   guest → host output (log / stdout)
  *
  * Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) adds two control
- * queues + per-port queue pairs. v0 stays single-port, TX-only —
- * the immediate value is "let the kernel forward its log to
- * QEMU's `-chardev` sink without leaning on the legacy
- * 16550 UART path", which the transmitq already provides.
- *
- * Buffers are raw bytes — no per-buffer header (unlike
- * virtio-net's 12-byte virtio_net_hdr). A single descriptor per
- * publish call, with `flags = 0` (driver-write only; device
- * doesn't write back). We poll the used ring before each post
- * to drain any old completions, then publish and poll for
- * THIS post's completion.
+ * queues + per-port queue pairs. v0 stays single-port —
+ * the immediate value is forwarding kernel diagnostics to
+ * QEMU's `-chardev` sink and reading host-injected input bytes.
  *
  * Context: kernel. Allocation happens at probe time only; the
- * write path reuses the static TX scratch page so the runtime
- * is allocation-free. Single in-flight assumption matches
- * virtio-blk's v0 model — fine for the current single-CPU
- * boot-log workload, GAPped for SMP / concurrent emitters.
+ * write path reuses the static TX scratch page under `vq_lock`
+ * so runtime is allocation-free and SMP/IRQ-safe. MSI-X entry 0
+ * is bound for receiveq + transmitq when supported, with automatic
+ * fallback to polling.
  */
 
 namespace duetos::drivers::virtio
@@ -39,44 +32,62 @@ namespace duetos::drivers::virtio
 namespace
 {
 
-// Spec landmark — kept named so the future multiport slice
-// reads against the same identifier the spec uses.
 [[maybe_unused]] inline constexpr u64 kConsoleFeatureMultiport = 1ULL << 1;
 
 struct ConsoleState
 {
     bool up;
     bool rx_up;
-    u8 _pad[6];
+    u8 irq_vector;
+    volatile u8 tx_done;
+    u8 _pad[4];
     VirtioPciLayout layout;
     VirtioQueue txq;
     VirtioQueue rxq;
+    sync::SpinLock vq_lock;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
     mm::PhysAddr rx_buf_phys;
     u8* rx_buf_virt;
-    // Bytes consumed out of the most-recent RX completion. When
-    // `rx_consumed == rx_avail` the buffer is fully drained and
-    // we re-post it to the device for the next batch.
     u32 rx_consumed;
     u32 rx_avail;
+    u64 irq_notifications;
 };
 
 constinit ConsoleState g_console = {};
-inline constexpr u32 kTxBufLen = 256; // < 4 KiB page; one transmit at a time.
+inline constexpr u32 kTxBufLen = 256;
 inline constexpr u32 kRxBufLen = 256;
 
-// Drain any already-completed used-ring entries. Called before
-// each post so the descriptor index 0 doesn't collide with a
-// stale completion. Cheap (just reads `used_hdr->idx`).
-void DrainUsed(VirtioQueue* q)
+void DrainTxUsedLocked()
 {
     u32 head = 0;
     u32 used_len = 0;
-    while (VirtioQueueTryPop(q, &head, &used_len))
+    while (VirtioQueueTryPop(&g_console.txq, &head, &used_len))
     {
-        // Discard — TX completions carry no caller-relevant info.
+        __atomic_store_n(&g_console.tx_done, 1u, __ATOMIC_RELEASE);
     }
+}
+
+void TryPopRxLocked()
+{
+    if (!g_console.rx_up || g_console.rx_consumed < g_console.rx_avail)
+        return;
+    u32 head = 0;
+    u32 used_len = 0;
+    if (VirtioQueueTryPop(&g_console.rxq, &head, &used_len))
+    {
+        g_console.rx_consumed = 0;
+        g_console.rx_avail = (used_len <= kRxBufLen) ? used_len : kRxBufLen;
+    }
+}
+
+void VirtioConsoleIrqHandler()
+{
+    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+    ++g_console.irq_notifications;
+    DrainTxUsedLocked();
+    TryPopRxLocked();
+    sync::SpinLockRelease(g_console.vq_lock, flags);
 }
 
 } // namespace
@@ -90,10 +101,6 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
     }
 
     VirtioPciLayout layout = L;
-    // We only ask for VERSION_1. Multiport adds control queues +
-    // a richer feature surface; skipping it keeps v0 to two
-    // queues. The device still works with multiport unselected —
-    // it falls back to single-port single-emergency mode.
     if (!VirtioNegotiate(&layout, kFeatureVersion1))
     {
         KLOG_WARN("drivers/virtio/console", "feature negotiation failed");
@@ -111,11 +118,8 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
         KLOG_WARN("drivers/virtio/console", "transmitq setup failed");
         return false;
     }
-    // queue_index 0 is the port-0 receiveq. We pre-post one
-    // device-write descriptor with a 256-byte buffer; on each
-    // used-ring completion the buffer carries up to that many
-    // bytes the host wrote. `VirtioConsolePollByte` drains the
-    // buffer and re-posts when empty.
+
+    // queue_index 0 is the port-0 receiveq.
     if (VirtioQueueSetup(&layout, &g_console.rxq, /*queue_index=*/0, kVirtqDefaultSize))
     {
         auto rx_phys_r = mm::AllocateFrame();
@@ -124,12 +128,6 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
             const mm::PhysAddr rx_phys = rx_phys_r.value();
             g_console.rx_buf_phys = rx_phys;
             g_console.rx_buf_virt = static_cast<u8*>(mm::PhysToVirt(rx_phys));
-            VirtqDesc* d = const_cast<VirtqDesc*>(g_console.rxq.desc);
-            d[0].addr = rx_phys;
-            d[0].len = kRxBufLen;
-            d[0].flags = kVirtqDescWrite; // device writes into our buffer
-            d[0].next = 0;
-            VirtioQueuePublish(&layout, &g_console.rxq, /*desc_head=*/0);
             g_console.rx_up = true;
         }
         else
@@ -142,14 +140,6 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
         KLOG_WARN("drivers/virtio/console", "receiveq setup failed (TX-only)");
     }
 
-    // Spec §3.1.1 step 8 — queues configured (RX buffer is
-    // pre-posted above; the device only consumes it post-
-    // DRIVER_OK, which is exactly the spec-intended ordering).
-    VirtioMarkDriverOk(&layout);
-
-    // Static TX scratch — one page is plenty for the line-at-a-
-    // time write pattern. A consumer that wants to ship more
-    // than 256 bytes per call splits the buffer at the caller.
     auto phys_r = mm::AllocateFrame();
     if (!phys_r)
     {
@@ -161,14 +151,34 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
     g_console.tx_buf_virt = static_cast<u8*>(mm::PhysToVirt(phys));
     for (u32 i = 0; i < 4096; ++i)
         g_console.tx_buf_virt[i] = 0;
-    g_console.layout = layout;
-    g_console.up = true;
 
-    KLOG_INFO_V("drivers/virtio/console", "attached (TX-only port 0)", static_cast<u64>(layout.num_queues));
-    // Hello-world emit so the boot log on the HOST side carries
-    // a grep-able sentinel proving the round-trip works without
-    // anyone calling VirtioConsoleWrite from the rest of the
-    // kernel yet.
+    VirtioQueue* queues[2] = {&g_console.txq, &g_console.rxq};
+    const u32 queue_count = g_console.rx_up ? 2u : 1u;
+    g_console.irq_vector = VirtioBindQueuesMsix(&layout, queues, queue_count, VirtioConsoleIrqHandler);
+    if (g_console.irq_vector != 0)
+    {
+        KLOG_INFO_V("drivers/virtio/console", "MSI-X bound; vector", static_cast<u64>(g_console.irq_vector));
+    }
+    else
+    {
+        KLOG_INFO("drivers/virtio/console", "MSI-X unavailable — polling mode");
+    }
+
+    g_console.layout = layout;
+    VirtioMarkDriverOk(&g_console.layout);
+
+    if (g_console.rx_up)
+    {
+        VirtqDesc* d = const_cast<VirtqDesc*>(g_console.rxq.desc);
+        d[0].addr = g_console.rx_buf_phys;
+        d[0].len = kRxBufLen;
+        d[0].flags = kVirtqDescWrite;
+        d[0].next = 0;
+        VirtioQueuePublish(&g_console.layout, &g_console.rxq, /*desc_head=*/0);
+    }
+
+    g_console.up = true;
+    KLOG_INFO_V("drivers/virtio/console", "attached (port 0)", static_cast<u64>(layout.num_queues));
     static const char kHello[] = "[duetos] virtio-console online\n";
     VirtioConsoleWrite(kHello, sizeof(kHello) - 1);
     return true;
@@ -181,26 +191,34 @@ bool VirtioConsoleWrite(const char* buf, u32 len)
     if (len > kTxBufLen)
         len = kTxBufLen;
 
-    // Drain stale completions (single in-flight model: any
-    // outstanding completion is from a previous post we never
-    // bothered to consume).
-    DrainUsed(&g_console.txq);
+    {
+        auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+        DrainTxUsedLocked();
+        __atomic_store_n(&g_console.tx_done, 0u, __ATOMIC_RELEASE);
 
-    for (u32 i = 0; i < len; ++i)
-        g_console.tx_buf_virt[i] = static_cast<u8>(buf[i]);
+        for (u32 i = 0; i < len; ++i)
+            g_console.tx_buf_virt[i] = static_cast<u8>(buf[i]);
 
-    VirtqDesc* d = const_cast<VirtqDesc*>(g_console.txq.desc);
-    d[0].addr = g_console.tx_buf_phys;
-    d[0].len = len;
-    d[0].flags = 0; // driver-write only; device doesn't touch.
-    d[0].next = 0;
+        VirtqDesc* d = const_cast<VirtqDesc*>(g_console.txq.desc);
+        d[0].addr = g_console.tx_buf_phys;
+        d[0].len = len;
+        d[0].flags = 0;
+        d[0].next = 0;
 
-    VirtioQueuePublish(&g_console.layout, &g_console.txq, /*desc_head=*/0);
+        VirtioQueuePublish(&g_console.layout, &g_console.txq, /*desc_head=*/0);
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+    }
+
     for (u32 spin = 0; spin < 2000000; ++spin)
     {
-        u32 head = 0;
-        u32 used_len = 0;
-        if (VirtioQueueTryPop(&g_console.txq, &head, &used_len))
+        if (__atomic_load_n(&g_console.tx_done, __ATOMIC_ACQUIRE) != 0)
+            return true;
+        {
+            auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+            DrainTxUsedLocked();
+            sync::SpinLockRelease(g_console.vq_lock, flags);
+        }
+        if (__atomic_load_n(&g_console.tx_done, __ATOMIC_ACQUIRE) != 0)
             return true;
         asm volatile("pause" ::: "memory");
     }
@@ -212,20 +230,14 @@ bool VirtioConsolePollByte(u8* out)
 {
     if (!g_console.up || !g_console.rx_up || out == nullptr)
         return false;
-    // Drain a fresh completion from the RX used ring if our
-    // local buffer is empty.
+    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+    TryPopRxLocked();
     if (g_console.rx_consumed >= g_console.rx_avail)
     {
-        u32 head = 0;
-        u32 used_len = 0;
-        if (!VirtioQueueTryPop(&g_console.rxq, &head, &used_len))
-            return false; // nothing yet.
-        g_console.rx_consumed = 0;
-        g_console.rx_avail = (used_len <= kRxBufLen) ? used_len : kRxBufLen;
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+        return false;
     }
     *out = g_console.rx_buf_virt[g_console.rx_consumed++];
-    // If we just drained the last byte, re-post the descriptor
-    // so the device can fill it on the next inbound burst.
     if (g_console.rx_consumed >= g_console.rx_avail)
     {
         VirtqDesc* d = const_cast<VirtqDesc*>(g_console.rxq.desc);
@@ -237,6 +249,7 @@ bool VirtioConsolePollByte(u8* out)
         g_console.rx_consumed = 0;
         g_console.rx_avail = 0;
     }
+    sync::SpinLockRelease(g_console.vq_lock, flags);
     return true;
 }
 

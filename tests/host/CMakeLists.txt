@@ -668,6 +668,8 @@ add_host_test(pcnet_restart)
 target_link_libraries(test_pcnet_restart PRIVATE Threads::Threads)
 add_host_test(virtio_net_restart)
 target_link_libraries(test_virtio_net_restart PRIVATE Threads::Threads)
+add_host_test(virtio_irq_contract)
+add_host_test(audio_cursors)
 
 # Exact, effect-free MT7921 preflight validation for the first real-hardware
 # target, plus hostile arithmetic coverage for PCI BAR probe responses.

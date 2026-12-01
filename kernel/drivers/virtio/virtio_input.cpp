@@ -9,6 +9,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 /*
  * virtio-input — paravirtualised keyboard (virtio 1.0 §5.8).
@@ -110,7 +111,9 @@ inline constexpr u16 kKeyLeftAlt = 56;
 inline constexpr u16 kKeyRightAlt = 100;
 inline constexpr u16 kKeyLeftMeta = 125;
 inline constexpr u16 kKeyRightMeta = 126;
-inline constexpr u16 kKeyCapsLock = 58;
+inline constexpr u16 kKeyCapsLock = virtio_irq_contract::kKeyCapsLock;
+inline constexpr u16 kKeyNumLock = virtio_irq_contract::kKeyNumLock;
+inline constexpr u16 kKeyScrollLock = virtio_irq_contract::kKeyScrollLock;
 
 // virtio-input config-space selects (§5.8.5) — we only read NAME
 // for an honest boot-log sentinel.
@@ -126,11 +129,16 @@ struct virtio_input_event
 struct InputState
 {
     bool up;
+    bool stsq_up;
+    u8 irq_vector;
+    u8 led_mask;
     bool shift;
     bool ctrl;
     bool alt;
     bool meta;
     bool caps;
+    bool num_lock;
+    bool scroll_lock;
     // Pointer accumulator. dx/dy/dz collect EV_REL deltas within a
     // frame and reset on flush; buttons hold level state (evdev
     // reports a button only on its press/release edge). EV_ABS axes
@@ -149,14 +157,20 @@ struct InputState
     bool abs_seen_y;
     VirtioPciLayout layout;
     VirtioQueue evtq;
+    VirtioQueue stsq;
+    sync::SpinLock vq_lock;
+    duetos::sched::WaitQueue poll_wait;
     mm::PhysAddr evt_buf_phys;
     u8* evt_buf_virt;
     u64 events_seen;
+    u64 status_sent;
+    u64 irq_notifications;
 };
 
 constinit InputState g_input = {};
 inline constexpr u16 kNumEvtSlots = 16;
 inline constexpr u32 kEvtRecBytes = sizeof(virtio_input_event); // 8
+inline constexpr u32 kStsBufOffset = 256;                       // statusq records live at +256 in the shared 4 KiB page
 inline constexpr u32 kEvtPollSleepTicks = 1;                    // ~10 ms at 100 Hz
 inline constexpr u32 kEvtPollBudget = 32;
 
@@ -168,6 +182,8 @@ constinit KeyEvent g_cap_buf[16] = {};
 constinit u32 g_cap_count = 0;
 constinit MousePacket g_cap_mouse_buf[8] = {};
 constinit u32 g_cap_mouse_count = 0;
+constinit virtio_irq_contract::InputStatusEvent g_cap_sts_buf[16] = {};
+constinit u32 g_cap_sts_count = 0;
 
 void EmitEvent(const KeyEvent& ev)
 {
@@ -209,10 +225,12 @@ u8 ModMask()
     return m;
 }
 
-// Returns true and updates modifier state if `code` is a modifier
-// key. Caps Lock toggles on press only; the rest track held state.
-bool HandleModifier(u16 code, bool pressed)
+// Returns true and updates modifier/lock state if `code` is a modifier or
+// lock key. Lock keys (Caps/Num/Scroll Lock) toggle strictly on initial key
+// press (value == 1) and publish the new LED bitmask over statusq.
+bool HandleModifier(u16 code, u32 key_value)
 {
+    const bool pressed = (key_value != 0);
     switch (code)
     {
     case kKeyLeftCtrl:
@@ -232,9 +250,22 @@ bool HandleModifier(u16 code, bool pressed)
         g_input.meta = pressed;
         return true;
     case kKeyCapsLock:
-        if (pressed)
-            g_input.caps = !g_input.caps;
+    case kKeyNumLock:
+    case kKeyScrollLock:
+    {
+        const u8 before = g_input.led_mask;
+        u8 next = before;
+        if (!virtio_irq_contract::ApplyLockKeyToggle(before, code, key_value, &next))
+            return false;
+        if (next != before)
+        {
+            g_input.caps = (next & virtio_irq_contract::kLedBitCapsLock) != 0;
+            g_input.num_lock = (next & virtio_irq_contract::kLedBitNumLock) != 0;
+            g_input.scroll_lock = (next & virtio_irq_contract::kLedBitScrollLock) != 0;
+            (void)VirtioInputSetLeds(next);
+        }
         return true;
+    }
     default:
         return false;
     }
@@ -449,10 +480,9 @@ void TranslateRecord(const virtio_input_event& e)
         return;
     }
 
-    const bool pressed = (e.value != 0);    // 1 press, 2 autorepeat
     const bool is_release = (e.value == 0); // 0 release
 
-    if (HandleModifier(e.code, pressed))
+    if (HandleModifier(e.code, e.value))
     {
         // Mirror the PS/2 / HID decoders: a modifier transition
         // surfaces as a code-less event so "Ctrl held" UI cues
@@ -475,7 +505,7 @@ void TranslateRecord(const virtio_input_event& e)
     EmitEvent(ev);
 }
 
-void EvtPostDesc(u16 idx)
+void EvtPostDescLocked(u16 idx)
 {
     VirtqDesc* d = const_cast<VirtqDesc*>(g_input.evtq.desc);
     d[idx].addr = g_input.evt_buf_phys + u64(idx) * kEvtRecBytes;
@@ -483,6 +513,28 @@ void EvtPostDesc(u16 idx)
     d[idx].flags = kVirtqDescWrite; // device writes the event
     d[idx].next = 0;
     VirtioQueuePublish(&g_input.layout, &g_input.evtq, idx);
+}
+
+void DrainStatusQueueLocked()
+{
+    if (!g_input.stsq_up)
+        return;
+    u32 head = 0;
+    u32 used_len = 0;
+    while (VirtioQueueTryPop(&g_input.stsq, &head, &used_len))
+    {
+    }
+}
+
+void VirtioInputIrqHandler()
+{
+    {
+        auto flags = sync::SpinLockAcquire(g_input.vq_lock);
+        ++g_input.irq_notifications;
+        DrainStatusQueueLocked();
+        sync::SpinLockRelease(g_input.vq_lock, flags);
+    }
+    duetos::sched::WaitQueueWakeAll(&g_input.poll_wait);
 }
 
 u32 DrainEvents(u32 budget)
@@ -494,19 +546,29 @@ u32 DrainEvents(u32 budget)
     {
         u32 head = 0;
         u32 used_len = 0;
-        if (!VirtioQueueTryPop(&g_input.evtq, &head, &used_len))
-            break;
-        if (head < kNumEvtSlots && used_len >= kEvtRecBytes)
+        virtio_input_event e{};
+        bool have_event = false;
         {
-            virtio_input_event e{};
-            const u8* src = g_input.evt_buf_virt + head * kEvtRecBytes;
-            for (u32 i = 0; i < kEvtRecBytes; ++i)
-                reinterpret_cast<u8*>(&e)[i] = src[i];
-            ++g_input.events_seen;
-            TranslateRecord(e);
+            auto flags = sync::SpinLockAcquire(g_input.vq_lock);
+            if (!VirtioQueueTryPop(&g_input.evtq, &head, &used_len))
+            {
+                sync::SpinLockRelease(g_input.vq_lock, flags);
+                break;
+            }
+            if (head < kNumEvtSlots && used_len >= kEvtRecBytes)
+            {
+                const u8* src = g_input.evt_buf_virt + head * kEvtRecBytes;
+                for (u32 i = 0; i < kEvtRecBytes; ++i)
+                    reinterpret_cast<u8*>(&e)[i] = src[i];
+                ++g_input.events_seen;
+                have_event = true;
+            }
+            if (head < kNumEvtSlots)
+                EvtPostDescLocked(static_cast<u16>(head));
+            sync::SpinLockRelease(g_input.vq_lock, flags);
         }
-        if (head < kNumEvtSlots)
-            EvtPostDesc(static_cast<u16>(head));
+        if (have_event)
+            TranslateRecord(e);
         ++drained;
     }
     return drained;
@@ -519,11 +581,61 @@ void VirtioInputPollEntry(void*)
         const u32 drained = DrainEvents(kEvtPollBudget);
         if (drained == kEvtPollBudget)
             continue; // burst — keep draining before we sleep.
-        duetos::sched::SchedSleepTicks(kEvtPollSleepTicks);
+        if (g_input.irq_vector != 0)
+            (void)duetos::sched::WaitQueueBlockTimeout(&g_input.poll_wait, kEvtPollSleepTicks);
+        else
+            duetos::sched::SchedSleepTicks(kEvtPollSleepTicks);
     }
 }
 
 } // namespace
+
+bool VirtioInputSetLeds(u8 led_mask)
+{
+    const u8 clean = static_cast<u8>(led_mask & virtio_irq_contract::kLedBitAllMask);
+    g_input.led_mask = clean;
+    g_input.caps = (clean & virtio_irq_contract::kLedBitCapsLock) != 0;
+    g_input.num_lock = (clean & virtio_irq_contract::kLedBitNumLock) != 0;
+    g_input.scroll_lock = (clean & virtio_irq_contract::kLedBitScrollLock) != 0;
+
+    virtio_irq_contract::InputStatusEvent batch[4] = {};
+    const u32 count = virtio_irq_contract::BuildInputLedStatusBatch(clean, batch);
+
+    if (g_cap_active)
+    {
+        const u32 cap = sizeof(g_cap_sts_buf) / sizeof(g_cap_sts_buf[0]);
+        for (u32 i = 0; i < count && g_cap_sts_count < cap; ++i)
+            g_cap_sts_buf[g_cap_sts_count++] = batch[i];
+        return true;
+    }
+
+    if (!g_input.up || !g_input.stsq_up || g_input.evt_buf_virt == nullptr)
+        return false;
+
+    auto flags = sync::SpinLockAcquire(g_input.vq_lock);
+    DrainStatusQueueLocked();
+    u8* const base_virt = g_input.evt_buf_virt + kStsBufOffset;
+    const mm::PhysAddr base_phys = g_input.evt_buf_phys + kStsBufOffset;
+    VirtqDesc* const d = const_cast<VirtqDesc*>(g_input.stsq.desc);
+    for (u32 i = 0; i < count; ++i)
+    {
+        auto* const dst = reinterpret_cast<virtio_irq_contract::InputStatusEvent*>(base_virt + i * kEvtRecBytes);
+        *dst = batch[i];
+        d[i].addr = base_phys + i * kEvtRecBytes;
+        d[i].len = kEvtRecBytes;
+        d[i].flags = 0; // driver-write status event
+        d[i].next = 0;
+        VirtioQueuePublish(&g_input.layout, &g_input.stsq, static_cast<u16>(i));
+    }
+    ++g_input.status_sent;
+    sync::SpinLockRelease(g_input.vq_lock, flags);
+    return true;
+}
+
+u8 VirtioInputGetLeds()
+{
+    return g_input.led_mask;
+}
 
 bool VirtioInputProbe(const VirtioPciLayout& L)
 {
@@ -550,6 +662,13 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
     {
         KLOG_WARN("drivers/virtio/input", "eventq setup failed");
         return false;
+    }
+
+    // queue_index 1 is the statusq (driver → device: LED / force-feedback).
+    g_input.stsq_up = false;
+    if (layout.num_queues >= 2 && VirtioQueueSetup(&layout, &g_input.stsq, /*queue_index=*/1, kVirtqDefaultSize))
+    {
+        g_input.stsq_up = (g_input.stsq.queue_size >= 4);
     }
 
     auto phys_r = mm::AllocateFrame();
@@ -580,24 +699,40 @@ bool VirtioInputProbe(const VirtioPciLayout& L)
         name[n] = 0;
     }
 
+    VirtioQueue* queues[2] = {&g_input.evtq, &g_input.stsq};
+    const u32 queue_count = g_input.stsq_up ? 2u : 1u;
+    g_input.irq_vector = VirtioBindQueuesMsix(&layout, queues, queue_count, VirtioInputIrqHandler);
+    if (g_input.irq_vector != 0)
+    {
+        KLOG_INFO_V("drivers/virtio/input", "MSI-X bound; vector", static_cast<u64>(g_input.irq_vector));
+    }
+    else
+    {
+        KLOG_INFO("drivers/virtio/input", "MSI-X unavailable — polling mode");
+    }
+
     g_input.layout = layout;
     g_input.up = true;
 
-    // Spec §3.1.1 step 8 — eventq is configured; finalise the
+    // Spec §3.1.1 step 8 — queues configured; finalise the
     // device before pre-posting buffers it will write into.
-    VirtioMarkDriverOk(&layout);
+    VirtioMarkDriverOk(&g_input.layout);
 
     // Pre-post every eventq descriptor; from here the device can
     // write input events into our buffers.
-    for (u16 i = 0; i < kNumEvtSlots; ++i)
-        EvtPostDesc(i);
+    {
+        auto flags = sync::SpinLockAcquire(g_input.vq_lock);
+        for (u16 i = 0; i < kNumEvtSlots; ++i)
+            EvtPostDescLocked(i);
+        sync::SpinLockRelease(g_input.vq_lock, flags);
+    }
 
     duetos::sched::SchedCreate(VirtioInputPollEntry, nullptr, "virtio-input-evt-poll");
 
     if (name[0] != 0)
-        KLOG_INFO_S("drivers/virtio/input", "attached (keyboard/pointer, eventq)", "name", name);
+        KLOG_INFO_S("drivers/virtio/input", "attached (keyboard/pointer, eventq+statusq)", "name", name);
     else
-        KLOG_INFO("drivers/virtio/input", "attached (keyboard/pointer, eventq)");
+        KLOG_INFO("drivers/virtio/input", "attached (keyboard/pointer, eventq+statusq)");
     return true;
 }
 
@@ -770,8 +905,31 @@ void VirtioInputSelfTest()
     TranslateRecord(MkKey(kBtnLeft, 0));
     TranslateRecord(MkSyn());
 
+    // Statusq LED delivery path: Caps Lock press toggles kLedBitCapsLock and
+    // publishes 3 EV_LED records + 1 EV_SYN on statusq; autorepeat (value 2)
+    // and release (value 0) must not flip the latched LED state.
+    g_input.led_mask = 0;
+    g_input.caps = g_input.num_lock = g_input.scroll_lock = false;
+    g_cap_sts_count = 0;
+    TranslateRecord(MkKey(kKeyCapsLock, 1));
+    Expect(VirtioInputGetLeds() == virtio_irq_contract::kLedBitCapsLock, "CapsLock press sets LED bit");
+    Expect(g_cap_sts_count == 4, "CapsLock press emits 4 statusq records");
+    Expect(g_cap_sts_buf[1].type == virtio_irq_contract::kEvLed &&
+               g_cap_sts_buf[1].code == virtio_irq_contract::kLedCapsLock && g_cap_sts_buf[1].value == 1,
+           "statusq EV_LED LED_CAPSL=1");
+    Expect(g_cap_sts_buf[3].type == virtio_irq_contract::kEvSyn, "statusq batch ends with EV_SYN");
+    TranslateRecord(MkKey(kKeyCapsLock, 2)); // autorepeat must not toggle
+    Expect(VirtioInputGetLeds() == virtio_irq_contract::kLedBitCapsLock, "CapsLock autorepeat preserves LED");
+    TranslateRecord(MkKey(kKeyCapsLock, 0)); // release must not toggle
+    Expect(VirtioInputGetLeds() == virtio_irq_contract::kLedBitCapsLock, "CapsLock release preserves LED");
+    TranslateRecord(MkKey(kKeyNumLock, 1));
+    TranslateRecord(MkKey(kKeyScrollLock, 1));
+    Expect(VirtioInputGetLeds() == virtio_irq_contract::kLedBitAllMask, "NumLock + ScrollLock toggle on");
+
     // Teardown: leave decoder state pristine for production.
     g_input.shift = g_input.ctrl = g_input.alt = g_input.meta = g_input.caps = false;
+    g_input.num_lock = g_input.scroll_lock = false;
+    g_input.led_mask = 0;
     g_input.ptr_dx = g_input.ptr_dy = g_input.ptr_dz = 0;
     g_input.ptr_buttons = 0;
     g_input.ptr_dirty = false;
@@ -782,6 +940,7 @@ void VirtioInputSelfTest()
     g_cap_active = false;
     g_cap_count = 0;
     g_cap_mouse_count = 0;
+    g_cap_sts_count = 0;
     arch::SerialWrite("[virtio-input] selftest pass\n");
 }
 

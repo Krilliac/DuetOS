@@ -1,6 +1,5 @@
 #include "drivers/virtio/virtio.h"
 
-#include "diag/fix_journal.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
 
@@ -78,22 +77,23 @@ void VirtioInit()
             break;
         case VirtioClass::kScsi:
         case VirtioClass::kSocket:
-            // STUB: per-class probes for these aren't in tree yet.
-            // They surface in the stats and the shell so a future
-            // slice can pick the highest-leverage one and land it
-            // against the shared transport.
-            KLOG_INFO_V("drivers/virtio", "class present but no driver yet", static_cast<u64>(cls_idx));
-            (void)::duetos::diag::FixJournalRecord(
-                ::duetos::diag::FixDetector::StubMarker, "drivers/virtio/virtio.cpp:UnprobedClass",
-                "land scsi/socket virtio class probe", static_cast<u64>(cls_idx), static_cast<u64>(d.device_id));
+            // GAP: virtio-scsi and virtio-vsock class drivers are not in tree
+            // yet — park unclaimed functions with FAILED status and BME off so
+            // they never sit half-initialized with bus mastering live. Revisit
+            // when vsock remote-debug or virtio-scsi lands.
+            VirtioPciParkUnclaimed(&L);
+            KLOG_INFO_V("drivers/virtio", "unclaimed class parked (FAILED, BME off)", static_cast<u64>(cls_idx));
             break;
         case VirtioClass::kInvalid:
         default:
+            VirtioPciParkUnclaimed(&L);
             KLOG_WARN_V("drivers/virtio", "unknown modern device-id class", static_cast<u64>(d.device_id));
             break;
         }
         if (attached)
             ++g_stats.attached;
+        else
+            VirtioPciParkUnclaimed(&L);
     }
 
     KLOG_INFO_2V("drivers/virtio", "init complete", "probed", static_cast<u64>(g_stats.probed_total), "attached",

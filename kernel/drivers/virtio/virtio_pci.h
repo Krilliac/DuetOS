@@ -240,6 +240,19 @@ bool VirtioQueueMsixVectorSet(VirtioPciLayout* L, VirtioQueue* q, u16 msix_entry
 /// (ORs the status bit).
 void VirtioMarkDriverOk(VirtioPciLayout* L);
 
+/// Park a probed VirtIO PCI function that no class driver claimed or whose
+/// probe aborted: sets `kStatusFailed` in common_cfg and clears PCI Bus Master
+/// Enable using a W1C-safe command-register write.
+void VirtioPciParkUnclaimed(VirtioPciLayout* L);
+
+/// Bind MSI-X entry 0 to `handler` and route `queues[0..queue_count-1]` to
+/// entry 0 via `VirtioQueueMsixVectorSet`. Must run after `VirtioQueueSetup`
+/// and BEFORE `VirtioMarkDriverOk`. On any failure (`Unsupported` MSI-X
+/// capability, vector pool exhaustion, or device `kVirtioMsiNoVector` refusal),
+/// unroutes any partially routed queues, releases the IDT vector, and returns
+/// 0 so the caller degrades gracefully to polling.
+u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queue_count, void (*handler)());
+
 /// Publish one descriptor (or chain) into the queue and notify the
 /// device. `desc_head` is the queue-index slot of the chain's head
 /// descriptor; the caller is responsible for populating
@@ -259,5 +272,222 @@ void VirtioQueuePublish(VirtioPciLayout* L, VirtioQueue* q, u16 desc_head);
 /// virtio-blk). Not internally locked: concurrent poppers must
 /// serialise on a driver-owned lock.
 bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len);
+
+namespace virtio_irq_contract
+{
+
+enum class MsixBindMode : u8
+{
+    IrqDriven,
+    PollingFallback,
+};
+
+struct MsixBindDecision
+{
+    MsixBindMode mode;
+    u8 active_vector;
+    bool release_idt_vector;
+    bool unroute_partial_queues;
+};
+
+constexpr MsixBindDecision EvaluateMsixBind(bool msix_cap_bound, u8 bound_vector, u32 total_queues, u32 routed_queues)
+{
+    if (!msix_cap_bound || bound_vector == 0 || total_queues == 0)
+    {
+        return {
+            .mode = MsixBindMode::PollingFallback,
+            .active_vector = 0,
+            .release_idt_vector = msix_cap_bound && bound_vector != 0,
+            .unroute_partial_queues = false,
+        };
+    }
+    if (routed_queues < total_queues)
+    {
+        return {
+            .mode = MsixBindMode::PollingFallback,
+            .active_vector = 0,
+            .release_idt_vector = true,
+            .unroute_partial_queues = routed_queues > 0,
+        };
+    }
+    return {
+        .mode = MsixBindMode::IrqDriven,
+        .active_vector = bound_vector,
+        .release_idt_vector = false,
+        .unroute_partial_queues = false,
+    };
+}
+
+enum class ChunkWakeAction : u8
+{
+    Complete,
+    SweepUsedRing,
+    FinalSweepBeforeTimeout,
+};
+
+constexpr ChunkWakeAction EvaluateChunkWake(bool slot_done, bool deadline_expired)
+{
+    if (slot_done)
+        return ChunkWakeAction::Complete;
+    if (deadline_expired)
+        return ChunkWakeAction::FinalSweepBeforeTimeout;
+    return ChunkWakeAction::SweepUsedRing;
+}
+
+inline constexpr u16 kEvSyn = 0x00;
+inline constexpr u16 kEvKey = 0x01;
+inline constexpr u16 kEvLed = 0x11;
+
+inline constexpr u16 kLedNumLock = 0x00;
+inline constexpr u16 kLedCapsLock = 0x01;
+inline constexpr u16 kLedScrollLock = 0x02;
+
+inline constexpr u16 kKeyCapsLock = 58;
+inline constexpr u16 kKeyNumLock = 69;
+inline constexpr u16 kKeyScrollLock = 70;
+
+inline constexpr u8 kLedBitNumLock = 1u << 0;
+inline constexpr u8 kLedBitCapsLock = 1u << 1;
+inline constexpr u8 kLedBitScrollLock = 1u << 2;
+inline constexpr u8 kLedBitAllMask = kLedBitNumLock | kLedBitCapsLock | kLedBitScrollLock;
+
+struct InputStatusEvent
+{
+    u16 type;
+    u16 code;
+    u32 value;
+};
+static_assert(sizeof(InputStatusEvent) == 8, "virtio-input statusq event record must be 8 bytes");
+
+constexpr bool ApplyLockKeyToggle(u8 current_leds, u16 keycode, u32 key_value, u8* out_leds)
+{
+    if (out_leds == nullptr)
+        return false;
+    u8 bit = 0;
+    switch (keycode)
+    {
+    case kKeyNumLock:
+        bit = kLedBitNumLock;
+        break;
+    case kKeyCapsLock:
+        bit = kLedBitCapsLock;
+        break;
+    case kKeyScrollLock:
+        bit = kLedBitScrollLock;
+        break;
+    default:
+        *out_leds = static_cast<u8>(current_leds & kLedBitAllMask);
+        return false;
+    }
+    // Lock LEDs toggle strictly on initial key-press edge (value == 1), never
+    // on release (0) or typematic autorepeat (2).
+    u8 next = static_cast<u8>(current_leds & kLedBitAllMask);
+    if (key_value == 1u)
+        next = static_cast<u8>(next ^ bit);
+    *out_leds = next;
+    return true;
+}
+
+constexpr u32 BuildInputLedStatusBatch(u8 led_mask, InputStatusEvent out_events[4])
+{
+    if (out_events == nullptr)
+        return 0;
+    const u8 clean = static_cast<u8>(led_mask & kLedBitAllMask);
+    out_events[0] = {kEvLed, kLedNumLock, (clean & kLedBitNumLock) != 0 ? 1u : 0u};
+    out_events[1] = {kEvLed, kLedCapsLock, (clean & kLedBitCapsLock) != 0 ? 1u : 0u};
+    out_events[2] = {kEvLed, kLedScrollLock, (clean & kLedBitScrollLock) != 0 ? 1u : 0u};
+    out_events[3] = {kEvSyn, 0, 0};
+    return 4;
+}
+
+inline constexpr u64 kBalloonMinFreeFrames = 4096;
+inline constexpr u32 kBalloonMaxInflatedFrames = 64;
+inline constexpr u32 kBalloonMaxStepPages = 32;
+
+enum class BalloonAction : u8
+{
+    None,
+    Inflate,
+    Deflate,
+};
+
+struct BalloonStepPlan
+{
+    BalloonAction action;
+    u32 step_pages;
+    u32 clamped_target;
+    u64 reserve_floor;
+};
+
+constexpr BalloonStepPlan ComputeBalloonStep(u32 target_pages, u32 current_pages, u64 free_frames, u64 total_frames)
+{
+    const u64 quarter_total = total_frames / 4;
+    const u64 reserve_floor = (quarter_total > kBalloonMinFreeFrames) ? quarter_total : kBalloonMinFreeFrames;
+    const u64 max_by_total = (quarter_total < kBalloonMaxInflatedFrames) ? quarter_total : kBalloonMaxInflatedFrames;
+    const u32 hard_cap = static_cast<u32>(max_by_total);
+
+    const u32 bounded_current = (current_pages > hard_cap) ? hard_cap : current_pages;
+
+    // If free memory has fallen below the reserve floor while the balloon holds
+    // pages, force a protective deflate back toward the reserve floor even if
+    // the host target is still high.
+    if (free_frames < reserve_floor && bounded_current > 0)
+    {
+        const u64 deficit = reserve_floor - free_frames;
+        const u32 reclaim = (deficit >= bounded_current) ? bounded_current : static_cast<u32>(deficit);
+        const u32 step = (reclaim > kBalloonMaxStepPages) ? kBalloonMaxStepPages : reclaim;
+        return {
+            .action = BalloonAction::Deflate,
+            .step_pages = step,
+            .clamped_target = bounded_current - reclaim,
+            .reserve_floor = reserve_floor,
+        };
+    }
+
+    u32 desired = (target_pages > hard_cap) ? hard_cap : target_pages;
+    if (desired > bounded_current)
+    {
+        const u64 headroom = (free_frames > reserve_floor) ? (free_frames - reserve_floor) : 0;
+        const u32 wanted_add = desired - bounded_current;
+        const u32 allowed_add = (headroom < wanted_add) ? static_cast<u32>(headroom) : wanted_add;
+        if (allowed_add == 0)
+        {
+            return {
+                .action = BalloonAction::None,
+                .step_pages = 0,
+                .clamped_target = bounded_current,
+                .reserve_floor = reserve_floor,
+            };
+        }
+        const u32 step = (allowed_add > kBalloonMaxStepPages) ? kBalloonMaxStepPages : allowed_add;
+        return {
+            .action = BalloonAction::Inflate,
+            .step_pages = step,
+            .clamped_target = bounded_current + allowed_add,
+            .reserve_floor = reserve_floor,
+        };
+    }
+
+    if (desired < bounded_current)
+    {
+        const u32 release = bounded_current - desired;
+        const u32 step = (release > kBalloonMaxStepPages) ? kBalloonMaxStepPages : release;
+        return {
+            .action = BalloonAction::Deflate,
+            .step_pages = step,
+            .clamped_target = desired,
+            .reserve_floor = reserve_floor,
+        };
+    }
+
+    return {
+        .action = BalloonAction::None,
+        .step_pages = 0,
+        .clamped_target = bounded_current,
+        .reserve_floor = reserve_floor,
+    };
+}
+
+} // namespace virtio_irq_contract
 
 } // namespace duetos::drivers::virtio

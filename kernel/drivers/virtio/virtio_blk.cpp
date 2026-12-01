@@ -176,6 +176,9 @@ struct DeviceState
     // Completions consumed inside the ISR since boot. Diagnostic +
     // self-test evidence that the IRQ path is genuinely live.
     u64 irq_completions;
+    // Completions recovered by WaitForSlot's chunk-wakeup sweep when an
+    // MSI-X interrupt edge was coalesced or missed under KVM/SMP load.
+    u64 chunk_recoveries;
 
     ReqSlot slots[kBlkSlots];
 
@@ -198,6 +201,34 @@ constinit DeviceState g_blk = {};
 
 // --- IRQ-driven completion + multi-in-flight slot machinery -----------------
 
+// Drain any completed entries from the virtqueue's used ring under
+// vq_lock and mark their slots done. Called both from the MSI-X
+// ISR (`from_irq=true`, which bumps `irq_completions`) and from
+// `WaitForSlot` after a chunk wait (`from_irq=false`, which self-heals
+// if an MSI-X edge was coalesced or missed under KVM/SMP load).
+u32 DrainCompletedSlots(DeviceState* dev, bool from_irq)
+{
+    u32 drained = 0;
+    auto flags = sync::SpinLockAcquire(dev->vq_lock);
+    u32 id = 0;
+    u32 used_len = 0;
+    while (VirtioQueueTryPop(&dev->q, &id, &used_len))
+    {
+        const u32 slot = id / kBlkDescsPerSlot;
+        if (slot < kBlkSlots)
+            __atomic_store_n(&dev->slots[slot].done, 1u, __ATOMIC_RELEASE);
+        if (from_irq)
+            ++dev->irq_completions;
+        else
+            ++dev->chunk_recoveries;
+        ++drained;
+    }
+    sync::SpinLockRelease(dev->vq_lock, flags);
+    if (drained != 0)
+        duetos::sched::WaitQueueWakeAll(&dev->cq_wait);
+    return drained;
+}
+
 // MSI-X handler. IRQ context: the dispatcher performs the EOI —
 // this handler must not, and it must not log (serial under an IRQ
 // is how soft-lockups start; the waiter side owns the one-shot
@@ -205,20 +236,7 @@ constinit DeviceState g_blk = {};
 // used-ring entries can ever be outstanding.
 void VirtioBlkIrqHandler()
 {
-    auto flags = sync::SpinLockAcquire(g_blk.vq_lock);
-    u32 id = 0;
-    u32 used_len = 0;
-    while (VirtioQueueTryPop(&g_blk.q, &id, &used_len))
-    {
-        const u32 slot = id / kBlkDescsPerSlot;
-        if (slot < kBlkSlots)
-            g_blk.slots[slot].done = 1;
-        ++g_blk.irq_completions;
-    }
-    sync::SpinLockRelease(g_blk.vq_lock, flags);
-    // IRQ context runs with interrupts disabled, satisfying the
-    // WaitQueue wake contract.
-    duetos::sched::WaitQueueWakeAll(&g_blk.cq_wait);
+    (void)DrainCompletedSlots(&g_blk, /*from_irq=*/true);
 }
 
 // Claim a free request slot, blocking (bounded) when all are in
@@ -237,11 +255,11 @@ i32 ClaimSlot(DeviceState* dev)
             for (u32 s = 0; s < dev->num_slots; ++s)
             {
                 ReqSlot& sl = dev->slots[s];
-                if (sl.in_use == 0 || (sl.abandoned != 0 && sl.done != 0))
+                if (sl.in_use == 0 || (sl.abandoned != 0 && __atomic_load_n(&sl.done, __ATOMIC_ACQUIRE) != 0))
                 {
                     sl.in_use = 1;
                     sl.abandoned = 0;
-                    sl.done = 0;
+                    __atomic_store_n(&sl.done, 0u, __ATOMIC_RELEASE);
                     sync::SpinLockRelease(dev->vq_lock, flags);
                     return static_cast<i32>(s);
                 }
@@ -250,16 +268,10 @@ i32 ClaimSlot(DeviceState* dev)
         }
         if (duetos::arch::TimerTicks() >= deadline)
             return -1;
-        // Every slot busy: park until a release. The chunked
-        // timeout bounds the lost-wakeup window (a slot freed
-        // between the scan above and the block self-recovers on
-        // the next chunk). Block contract: interrupts disabled
-        // across the enqueue. The IF state on resume is whatever
-        // the switching-out peer carried — re-enable explicitly so
-        // this loop (and our caller) never proceeds IRQs-off.
-        duetos::arch::Cli();
-        duetos::sched::WaitQueueBlockTimeout(&dev->slot_free_wait, kBlkWaitChunkTicks);
-        duetos::arch::Sti();
+        // Every slot busy: park until a release. WaitQueueBlockTimeout owns
+        // g_sched_lock IRQ-save/restore internally; the chunked timeout bounds
+        // the cross-CPU window between the scan above and enqueue.
+        (void)duetos::sched::WaitQueueBlockTimeout(&dev->slot_free_wait, kBlkWaitChunkTicks);
     }
 }
 
@@ -283,17 +295,15 @@ void ReleaseSlot(DeviceState* dev, u32 slot, bool abandoned)
     }
     if (!abandoned)
     {
-        // Task-context wake: the WaitQueue contract wants
-        // interrupts off across the call.
-        duetos::arch::Cli();
         duetos::sched::WaitQueueWakeOne(&dev->slot_free_wait);
-        duetos::arch::Sti();
     }
 }
 
 // Shared completion wait — the one helper behind read/write/flush/
 // discard, modeled on nvme.cpp's SubmitAndWait tail. IRQ mode
-// blocks on cq_wait (the ISR marks the slot done); polling mode
+// blocks on cq_wait (the ISR marks the slot done) and self-heals on
+// chunk wakeup by sweeping the used ring under vq_lock if an MSI-X
+// edge was coalesced or missed under KVM/SMP load; polling mode
 // drains the used ring inline. Returns true once `slots[slot].done`
 // is set, false on budget exhaustion.
 bool WaitForSlot(DeviceState* dev, u32 slot)
@@ -301,44 +311,27 @@ bool WaitForSlot(DeviceState* dev, u32 slot)
     const u64 deadline = duetos::arch::TimerTicks() + kBlkBudgetTicks;
     for (;;)
     {
-        if (dev->slots[slot].done != 0)
+        const bool done_now = (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0);
+        const bool expired = (duetos::arch::TimerTicks() >= deadline);
+        const auto action = virtio_irq_contract::EvaluateChunkWake(done_now, expired);
+        if (action == virtio_irq_contract::ChunkWakeAction::Complete)
             return true;
-        if (duetos::arch::TimerTicks() >= deadline)
-            return false;
+        if (action == virtio_irq_contract::ChunkWakeAction::FinalSweepBeforeTimeout)
+        {
+            (void)DrainCompletedSlots(dev, /*from_irq=*/false);
+            return __atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0;
+        }
         if (dev->irq_vector != 0)
         {
-            // Lost-wakeup guard: re-check the done flag with
-            // interrupts off before committing to the block — a
-            // same-CPU ISR cannot fire inside the Cli window, and
-            // the chunked timeout bounds the cross-CPU case.
-            duetos::arch::Cli();
-            if (dev->slots[slot].done != 0)
-            {
-                duetos::arch::Sti();
-                continue;
-            }
-            duetos::sched::WaitQueueBlockTimeout(&dev->cq_wait, kBlkWaitChunkTicks);
-            // Resume IF state is the switching-out peer's — force
-            // IRQs back on so the loop never spins IRQs-off.
-            duetos::arch::Sti();
+            (void)duetos::sched::WaitQueueBlockTimeout(&dev->cq_wait, kBlkWaitChunkTicks);
+            if (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) != 0)
+                return true;
+            (void)DrainCompletedSlots(dev, /*from_irq=*/false);
         }
         else
         {
-            // Polling fallback: no ISR pops the used ring, so the
-            // waiter does. req_lock serialises poll-mode requests,
-            // but vq_lock is still taken for pop consistency with
-            // the (possible) IRQ-mode siblings of a future device.
-            auto flags = sync::SpinLockAcquire(dev->vq_lock);
-            u32 id = 0;
-            u32 used_len = 0;
-            while (VirtioQueueTryPop(&dev->q, &id, &used_len))
-            {
-                const u32 s = id / kBlkDescsPerSlot;
-                if (s < kBlkSlots)
-                    dev->slots[s].done = 1;
-            }
-            sync::SpinLockRelease(dev->vq_lock, flags);
-            if (dev->slots[slot].done == 0)
+            (void)DrainCompletedSlots(dev, /*from_irq=*/false);
+            if (__atomic_load_n(&dev->slots[slot].done, __ATOMIC_ACQUIRE) == 0)
                 asm volatile("pause" ::: "memory");
         }
     }
@@ -631,30 +624,16 @@ bool VirtioBlkProbe(const VirtioPciLayout& L)
     // before DRIVER_OK). Either failure falls back to polling —
     // the driver works either way, IRQ mode just stops burning the
     // CPU and unlocks real request parallelism.
-    u8 irq_vector = 0;
+    VirtioQueue* const queues[1] = {&g_blk.q};
+    const u8 irq_vector = VirtioBindQueuesMsix(&layout, queues, 1, VirtioBlkIrqHandler);
+    if (irq_vector != 0)
     {
-        auto bind = pci::PciMsixBindSimple(layout.addr, /*entry_index=*/0, VirtioBlkIrqHandler, /*out_route=*/nullptr);
-        if (bind.has_value())
-        {
-            if (VirtioQueueMsixVectorSet(&layout, &g_blk.q, /*msix_entry=*/0))
-            {
-                irq_vector = bind.value();
-                KLOG_INFO_V("drivers/virtio/blk", "MSI-X bound; IRQ-driven completion armed, vector",
-                            static_cast<u64>(irq_vector));
-            }
-            else
-            {
-                // Device refused the per-queue route: release the
-                // IDT vector so the dispatcher doesn't hold a dead
-                // handler, and poll.
-                duetos::arch::IrqInstall(bind.value(), nullptr);
-                KLOG_WARN("drivers/virtio/blk", "device refused queue MSI-X vector — polling mode");
-            }
-        }
-        else
-        {
-            KLOG_INFO("drivers/virtio/blk", "MSI-X unavailable — polling mode");
-        }
+        KLOG_INFO_V("drivers/virtio/blk", "MSI-X bound; IRQ-driven completion armed, vector",
+                    static_cast<u64>(irq_vector));
+    }
+    else
+    {
+        KLOG_INFO("drivers/virtio/blk", "MSI-X unavailable — polling mode");
     }
 
     // Spec §3.1.1 step 8 — queue is up, finalise the device.

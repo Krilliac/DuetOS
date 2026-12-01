@@ -1,8 +1,10 @@
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"
 
-#include "diag/fix_journal.h"
 #include "log/klog.h"
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
+#include "sync/spinlock.h"
 
 /*
  * virtio-balloon — hypervisor-controlled memory pressure.
@@ -50,17 +52,167 @@ namespace
 struct BalloonState
 {
     bool up;
-    u8 _pad[7];
+    u8 irq_vector;
+    volatile u8 q_done;
+    u8 _pad[5];
     VirtioPciLayout layout;
     VirtioQueue inflateq; // queue 0
     VirtioQueue deflateq; // queue 1
+    sync::SpinLock vq_lock;
+    mm::PhysAddr pfn_buf_phys;
+    u32* pfn_buf_virt;
+    u32 held_count;
+    u64 irq_notifications;
+    mm::PhysAddr held_frames[virtio_irq_contract::kBalloonMaxInflatedFrames];
 };
 
 constinit BalloonState g_balloon = {};
+
+void DrainBalloonQueuesLocked(bool from_irq)
+{
+    u32 head = 0;
+    u32 used_len = 0;
+    while (VirtioQueueTryPop(&g_balloon.inflateq, &head, &used_len))
+    {
+        __atomic_store_n(&g_balloon.q_done, 1u, __ATOMIC_RELEASE);
+        if (from_irq)
+            ++g_balloon.irq_notifications;
+    }
+    while (VirtioQueueTryPop(&g_balloon.deflateq, &head, &used_len))
+    {
+        __atomic_store_n(&g_balloon.q_done, 1u, __ATOMIC_RELEASE);
+        if (from_irq)
+            ++g_balloon.irq_notifications;
+    }
+}
+
+void VirtioBalloonIrqHandler()
+{
+    auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
+    DrainBalloonQueuesLocked(/*from_irq=*/true);
+    sync::SpinLockRelease(g_balloon.vq_lock, flags);
+}
+
+bool SubmitPfnBatch(VirtioQueue* q, u32 count)
+{
+    if (!g_balloon.up || q == nullptr || !q->up || count == 0 || count > virtio_irq_contract::kBalloonMaxStepPages ||
+        g_balloon.pfn_buf_virt == nullptr)
+        return false;
+
+    {
+        auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
+        DrainBalloonQueuesLocked(/*from_irq=*/false);
+        __atomic_store_n(&g_balloon.q_done, 0u, __ATOMIC_RELEASE);
+
+        VirtqDesc* d = const_cast<VirtqDesc*>(q->desc);
+        d[0].addr = g_balloon.pfn_buf_phys;
+        d[0].len = count * static_cast<u32>(sizeof(u32));
+        d[0].flags = 0;
+        d[0].next = 0;
+        VirtioQueuePublish(&g_balloon.layout, q, /*desc_head=*/0);
+        sync::SpinLockRelease(g_balloon.vq_lock, flags);
+    }
+
+    for (u32 spin = 0; spin < 1000000; ++spin)
+    {
+        if (__atomic_load_n(&g_balloon.q_done, __ATOMIC_ACQUIRE) != 0)
+            return true;
+        {
+            auto flags = sync::SpinLockAcquire(g_balloon.vq_lock);
+            DrainBalloonQueuesLocked(/*from_irq=*/false);
+            sync::SpinLockRelease(g_balloon.vq_lock, flags);
+        }
+        if (__atomic_load_n(&g_balloon.q_done, __ATOMIC_ACQUIRE) != 0)
+            return true;
+        asm volatile("pause" ::: "memory");
+    }
+    KLOG_WARN("drivers/virtio/balloon", "PFN batch completion timed out");
+    return false;
+}
+
+void WriteActualPages(u32 actual)
+{
+    if (g_balloon.layout.device_cfg != nullptr)
+        *reinterpret_cast<volatile u32*>(g_balloon.layout.device_cfg + 4) = actual;
+}
 } // namespace
+
+u32 VirtioBalloonReconcile()
+{
+    if (!g_balloon.up || g_balloon.layout.device_cfg == nullptr)
+        return g_balloon.held_count;
+
+    const u32 target_pages = *reinterpret_cast<volatile u32*>(g_balloon.layout.device_cfg + 0);
+    const u64 free_frames = mm::FreeFramesCount();
+    const u64 total_frames = mm::TotalFrames();
+    const auto plan =
+        virtio_irq_contract::ComputeBalloonStep(target_pages, g_balloon.held_count, free_frames, total_frames);
+
+    if (plan.action == virtio_irq_contract::BalloonAction::Inflate && plan.step_pages > 0)
+    {
+        u32 allocated = 0;
+        for (u32 i = 0; i < plan.step_pages && g_balloon.held_count < virtio_irq_contract::kBalloonMaxInflatedFrames;
+             ++i)
+        {
+            auto frame_r = mm::AllocateFrame();
+            if (!frame_r)
+                break;
+            const mm::PhysAddr phys = frame_r.value();
+            const u64 pfn64 = phys >> mm::kPageSizeLog2;
+            if (pfn64 > 0xFFFFFFFFULL)
+            {
+                mm::FreeFrame(phys);
+                break;
+            }
+            g_balloon.held_frames[g_balloon.held_count++] = phys;
+            g_balloon.pfn_buf_virt[allocated++] = static_cast<u32>(pfn64);
+        }
+        if (allocated > 0)
+        {
+            if (!SubmitPfnBatch(&g_balloon.inflateq, allocated))
+            {
+                for (u32 i = 0; i < allocated; ++i)
+                {
+                    const mm::PhysAddr phys = g_balloon.held_frames[--g_balloon.held_count];
+                    mm::FreeFrame(phys);
+                }
+            }
+            WriteActualPages(g_balloon.held_count);
+        }
+    }
+    else if (plan.action == virtio_irq_contract::BalloonAction::Deflate && plan.step_pages > 0)
+    {
+        const u32 count = (plan.step_pages <= g_balloon.held_count) ? plan.step_pages : g_balloon.held_count;
+        for (u32 i = 0; i < count; ++i)
+        {
+            const mm::PhysAddr phys = g_balloon.held_frames[g_balloon.held_count - 1 - i];
+            g_balloon.pfn_buf_virt[i] = static_cast<u32>(phys >> mm::kPageSizeLog2);
+        }
+        if (count > 0 && SubmitPfnBatch(&g_balloon.deflateq, count))
+        {
+            for (u32 i = 0; i < count; ++i)
+            {
+                const mm::PhysAddr phys = g_balloon.held_frames[--g_balloon.held_count];
+                mm::FreeFrame(phys);
+            }
+            WriteActualPages(g_balloon.held_count);
+        }
+    }
+    else
+    {
+        WriteActualPages(g_balloon.held_count);
+    }
+    return g_balloon.held_count;
+}
 
 bool VirtioBalloonProbe(const VirtioPciLayout& L)
 {
+    if (g_balloon.up)
+    {
+        KLOG_WARN("drivers/virtio/balloon", "second device detected; v0 supports only one");
+        return false;
+    }
+
     VirtioPciLayout layout = L;
     if (!VirtioNegotiate(&layout, kFeatureVersion1))
     {
@@ -78,13 +230,6 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
         num_pages = *reinterpret_cast<volatile u32*>(layout.device_cfg + 0);
         actual = *reinterpret_cast<volatile u32*>(layout.device_cfg + 4);
     }
-    // Set up inflateq + deflateq so the device sees a
-    // fully-configured driver. Without queues, the device's
-    // status hangs at FEATURES_OK and host-side balloon
-    // commands silently fail. With queues but no PFN dispatch,
-    // the host's requests sit in the inflateq waiting for a
-    // driver-supplied descriptor — that's the v0 "we noticed
-    // but won't reclaim yet" semantics.
     if (!VirtioQueueSetup(&layout, &g_balloon.inflateq, /*queue_index=*/0, kVirtqDefaultSize))
     {
         KLOG_WARN("drivers/virtio/balloon", "inflateq setup failed");
@@ -96,21 +241,37 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
         return false;
     }
 
+    auto pfn_phys_r = mm::AllocateFrame();
+    if (!pfn_phys_r)
+    {
+        KLOG_WARN("drivers/virtio/balloon", "PFN scratch page alloc failed");
+        return false;
+    }
+    g_balloon.pfn_buf_phys = pfn_phys_r.value();
+    g_balloon.pfn_buf_virt = static_cast<u32*>(mm::PhysToVirt(g_balloon.pfn_buf_phys));
+    for (u32 i = 0; i < 1024; ++i)
+        g_balloon.pfn_buf_virt[i] = 0;
+
+    VirtioQueue* const queues[2] = {&g_balloon.inflateq, &g_balloon.deflateq};
+    g_balloon.irq_vector = VirtioBindQueuesMsix(&layout, queues, 2, VirtioBalloonIrqHandler);
+    if (g_balloon.irq_vector != 0)
+    {
+        KLOG_INFO_V("drivers/virtio/balloon", "MSI-X bound; vector", static_cast<u64>(g_balloon.irq_vector));
+    }
+    else
+    {
+        KLOG_INFO("drivers/virtio/balloon", "MSI-X unavailable — polling mode");
+    }
+
     // Spec §3.1.1 step 8 — both queues are up, finalise the device.
     VirtioMarkDriverOk(&layout);
     g_balloon.layout = layout;
+    g_balloon.held_count = 0;
     g_balloon.up = true;
 
+    const u32 reconciled_actual = VirtioBalloonReconcile();
     KLOG_INFO_2V("drivers/virtio/balloon", "attached", "num-pages-target", static_cast<u64>(num_pages), "actual",
-                 static_cast<u64>(actual));
-    // GAP: per-call PFN dispatch + policy. The queues are
-    // installed; the host can see a properly-configured device.
-    // What's missing is the inflate handler that, on host
-    // request, allocates pages and writes their PFNs into
-    // inflateq descriptors. The policy ("when do we agree?")
-    // lands with a real hypervisor workload.
-    FIX_NOTE_GAP("drivers/virtio/virtio_balloon.cpp:InflateHandler", "wire inflate/deflate PFN dispatch + policy");
-    KLOG_ONCE_WARN("drivers/virtio", "fix-journal hot: wire inflate/deflate PFN dispatch + pol");
+                 static_cast<u64>(reconciled_actual != 0 ? reconciled_actual : actual));
     return true;
 }
 

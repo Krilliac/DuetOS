@@ -260,4 +260,19 @@ bool VirtioNegotiate(VirtioPciLayout* L, u64 driver_features)
     return true;
 }
 
+void VirtioPciParkUnclaimed(VirtioPciLayout* L)
+{
+    if (L == nullptr)
+        return;
+    if (L->common_cfg != nullptr)
+    {
+        const u8 cur = RdStatus(L);
+        WrStatus(L, static_cast<u8>(cur | kStatusFailed));
+    }
+    // W1C-safe PCI Command write: clear Bus Master Enable without echoing
+    // upper-word Status W1C bits.
+    const u16 cmd = static_cast<u16>(pci::PciConfigRead16(L->addr, 0x04) & ~kPciCmdBusMaster);
+    pci::PciConfigWrite32(L->addr, 0x04, static_cast<u32>(cmd));
+}
+
 } // namespace duetos::drivers::virtio
