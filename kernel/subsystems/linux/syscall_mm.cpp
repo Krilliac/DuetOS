@@ -146,6 +146,7 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     constexpr u64 kMadvDontneed = 4;
     constexpr u64 kMadvFree = 8;
     constexpr u64 kMadvRemove = 9;
+    constexpr u64 kMaxMadviseClearBytes = 16384ULL * kPageSize; // 64 MiB
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  advice", advice);
@@ -158,6 +159,13 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise: addr+len overflow -> EINVAL", addr);
         return kEINVAL;
+    }
+    core::Process* p = core::CurrentProcess();
+    const bool is_pe32 = (p != nullptr && p->user_is_pe32);
+    if (addr > mm::UserMaxAddressForMode(is_pe32) || !mm::IsUserAddressRangeForMode(addr, len, is_pe32))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise: addr outside user range -> ENOMEM", addr);
+        return kENOMEM;
     }
     if (len == 0)
         return 0;
@@ -174,28 +182,49 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     case kMadvFree:
     case kMadvRemove:
     {
-        // Zero each mapped page in the range. CopyToUser refuses
-        // pointers outside the canonical low half AND fails for
-        // unmapped pages — both shapes are silently skipped, which
-        // matches Linux's "best-effort" madvise contract for
-        // these advice values.
-        u8 zeros[256] = {};
+        if (p == nullptr || p->as == nullptr)
+            return kEINVAL;
+        core::ScopedProcessRuntimeAccess runtime_access(p);
+        if (!runtime_access)
+            return kESRCH;
+
         u64 va = addr;
-        const u64 end = addr + len;
-        while (va < end)
+        u64 end = addr + len;
+        mm::AddressSpaceUserRegionSummary summary{};
+        if (mm::AddressSpaceTrySnapshotUserRegionSummary(p->as, &summary))
         {
-            // madvise(MADV_REMOVE/MADV_DONTNEED) is best-effort per
-            // Linux's contract — a partial zero is acceptable, and
-            // touching an unmapped page in the range is silently
-            // skipped (the comment above describes the rationale).
-            // The CopyToUser return is intentionally dropped because
-            // any single chunk failing simply means "that page wasn't
-            // present" — the next loop iteration handles the next
-            // page, and the syscall's success return reflects the
-            // overall best-effort attempt.
-            const u64 chunk = (end - va < sizeof(zeros)) ? (end - va) : sizeof(zeros);
-            (void)mm::CopyToUser(reinterpret_cast<void*>(va), zeros, chunk);
-            va += chunk;
+            if (summary.page_count == 0 || end <= summary.min_vaddr || va >= summary.max_vaddr_exclusive)
+                return 0;
+            if (summary.min_vaddr > va)
+                va = summary.min_vaddr;
+            if (summary.max_vaddr_exclusive < end)
+                end = summary.max_vaddr_exclusive;
+        }
+        if (va >= end)
+            return 0;
+        if ((end - va) > kMaxMadviseClearBytes)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "madvise: clear span exceeds cap -> ENOMEM", addr);
+            return kENOMEM;
+        }
+
+        // Probe owned PTEs per page so sparse gaps and non-writable pages
+        // do not spin CopyToUser across unmapped addresses.
+        u8 zeros[256] = {};
+        for (u64 page_va = va & ~(kPageSize - 1); page_va < end; page_va += kPageSize)
+        {
+            const u64 pte = mm::AddressSpaceProbePteRaw(p->as, page_va);
+            constexpr u64 kRwUserMask = mm::kPagePresent | mm::kPageUser | mm::kPageWritable;
+            if ((pte & kRwUserMask) != kRwUserMask)
+                continue;
+            u64 cur = (va > page_va) ? va : page_va;
+            const u64 page_end = (end < page_va + kPageSize) ? end : (page_va + kPageSize);
+            while (cur < page_end)
+            {
+                const u64 chunk = (page_end - cur < sizeof(zeros)) ? (page_end - cur) : sizeof(zeros);
+                (void)mm::CopyToUser(reinterpret_cast<void*>(cur), zeros, chunk);
+                cur += chunk;
+            }
         }
         return 0;
     }
@@ -206,26 +235,24 @@ i64 DoMadvise(u64 addr, u64 len, u64 advice)
     }
 }
 
-// Linux: mprotect(addr, len, prot). v0 maps all user pages RW
-// and has no MapProtect helper, so the protections themselves
-// stay advisory — but the call validates inputs the way Linux
-// does so a buggy program sees -EINVAL instead of a phantom
-// success.
+// Linux: mprotect(addr, len, prot). Enforces W^X and flips leaf PTE bits
+// across owned, non-reserved pages via AddressSpaceProtectUserPage.
 //
 // Validation:
 //   * addr must be page-aligned (4 KiB).
-//   * (addr + len) must not overflow.
-//   * The whole range must lie in the canonical low half — same
-//     gate CopyFromUser uses to refuse kernel-VA pointers.
+//   * (addr + len) must not overflow and must stay within the process ABI's
+//     user range (4 GiB for PE32, canonical low half for 64-bit).
 //   * len == 0 is success in Linux; mirror that.
-//   * prot has 4 valid bits (PROT_READ=1, PROT_WRITE=2,
-//     PROT_EXEC=4, PROT_NONE=0; PROT_GROWSDOWN/UP at 0x01000000
-//     and 0x02000000 are accepted by Linux so musl's stack-
-//     guard tweak doesn't get rejected).
+//   * prot has 3 valid permission bits (PROT_READ=1, PROT_WRITE=2, PROT_EXEC=4;
+//     PROT_GROWSDOWN/UP at 0x01000000 and 0x02000000 are accepted).
+//   * PROT_WRITE|PROT_EXEC and any W->X upgrade are rejected with -EACCES.
 i64 DoMprotect(u64 addr, u64 len, u64 prot)
 {
     constexpr u64 kPageSize = 4096;
+    constexpr u64 kProtWrite = 0x2;
+    constexpr u64 kProtExec = 0x4;
     constexpr u64 kProtValid = 0x7 | 0x01000000ull | 0x02000000ull;
+    constexpr u64 kMaxMprotectPages = 16384ULL;
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect ENTRY; addr", addr);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  prot", prot);
@@ -246,16 +273,57 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: addr+len overflow -> EINVAL", addr);
         return kEINVAL;
     }
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ull;
-    if (addr >= kUserMaxExclusive || (addr + len) > kUserMaxExclusive)
+    if ((prot & kProtWrite) != 0 && (prot & kProtExec) != 0)
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: addr in kernel half -> EINVAL", addr);
+        KLOG_WARN_A(::duetos::core::LogArea::Linux, "linux/mm",
+                    "mprotect: W^X violation (PROT_WRITE|PROT_EXEC) rejected -> EACCES");
+        return kEACCES;
+    }
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || p->as == nullptr)
+        return kEINVAL;
+    core::ScopedProcessRuntimeAccess runtime_access(p);
+    if (!runtime_access)
+        return kESRCH;
+
+    const u64 aligned_len = PageUp(len);
+    if (aligned_len == 0 || !mm::IsUserAddressRangeForMode(addr, aligned_len, p->user_is_pe32))
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: addr outside user range -> EINVAL", addr);
         return kEINVAL;
     }
-    // v0 accepts mprotect as advisory — surface this once so an
-    // analyst tracing W^X violations doesn't get fooled by the
-    // success return.
-    KLOG_ONCE_WARN("linux/mm", "mprotect accepted as ADVISORY (no real PTE flag flip in v0)");
+    const u64 pages = aligned_len / kPageSize;
+    if (pages > kMaxMprotectPages)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: span exceeds cap -> ENOMEM", addr);
+        return kENOMEM;
+    }
+
+    u64 new_flags = mm::kPagePresent | mm::kPageUser;
+    if ((prot & kProtWrite) != 0)
+        new_flags |= mm::kPageWritable;
+    if ((prot & kProtExec) == 0)
+        new_flags |= mm::kPageNoExecute;
+
+    // Two-pass: verify every target page is present and obeys W^X before
+    // flipping any leaf PTE so a failing range cannot partially mutate state.
+    for (u64 i = 0; i < pages; ++i)
+    {
+        const u64 va = addr + i * kPageSize;
+        const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
+        if ((pte & mm::kPagePresent) == 0)
+            return kENOMEM;
+        if ((prot & kProtExec) != 0 && (pte & mm::kPageWritable) != 0)
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: W->X transition refused -> EACCES", va);
+            return kEACCES;
+        }
+    }
+    for (u64 i = 0; i < pages; ++i)
+    {
+        if (!mm::AddressSpaceProtectUserPage(p->as, addr + i * kPageSize, new_flags))
+            return kENOMEM;
+    }
     return 0;
 }
 
@@ -367,32 +435,34 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     core::ScopedProcessRuntimeAccess runtime_access(p);
     if (!runtime_access)
         return kESRCH;
-    // RWX detector — Linux mmap with PROT_EXEC | PROT_WRITE is a
-    // canonical JIT-or-shellcode pattern; surface it for analysts.
+    // W^X enforcement — refuse PROT_WRITE|PROT_EXEC upfront instead of
+    // panicking inside AddressSpaceMapReservedUserPage, and derive Writable
+    // only when PROT_WRITE is explicitly requested.
     constexpr u64 kProtWrite = 0x2;
     constexpr u64 kProtExec = 0x4;
     if ((prot & kProtWrite) != 0 && (prot & kProtExec) != 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::Linux, "linux/mm",
-                    "mmap with PROT_WRITE|PROT_EXEC (RWX) — JIT or shellcode pattern");
+                    "mmap: W^X violation (PROT_WRITE|PROT_EXEC) rejected -> EACCES");
+        return kEACCES;
     }
 
     const u64 aligned = PageUp(len);
     const u64 base = p->linux_mmap_cursor;
 
     // Defense-in-depth: refuse if the requested mapping would extend
-    // beyond the canonical user low half. Without this an extreme
-    // `len` driven by a runaway caller could push `va` into the
-    // kernel half and trigger AddressSpaceMapUserPage's PanicAs.
-    constexpr u64 kMmapUserMaxExclusive = 0x0000800000000000ULL;
-    if (aligned == 0 || base >= kMmapUserMaxExclusive || aligned > (kMmapUserMaxExclusive - base))
+    // beyond the active process ABI's user range (4 GiB for PE32 compat,
+    // canonical low half for 64-bit).
+    if (aligned == 0 || !mm::IsUserAddressRangeForMode(base, aligned, p->user_is_pe32))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap: span exits user range -> ENOMEM; aligned",
                      aligned);
         return kENOMEM;
     }
 
-    u64 pte_flags = mm::kPagePresent | mm::kPageUser | mm::kPageWritable;
+    u64 pte_flags = mm::kPagePresent | mm::kPageUser;
+    if ((prot & kProtWrite) != 0)
+        pte_flags |= mm::kPageWritable;
     if ((prot & kProtExec) == 0)
         pte_flags |= mm::kPageNoExecute;
 
@@ -535,15 +605,38 @@ i64 DoMunmap(u64 addr, u64 len)
     if (!runtime_access)
         return kESRCH;
     const u64 aligned_len = PageUp(len);
-    if (aligned_len == 0)
+    if (aligned_len == 0 || !mm::IsUserAddressRangeForMode(addr, aligned_len, p->user_is_pe32))
         return kEINVAL;
-    constexpr u64 kUserMaxExclusive = 0x0000800000000000ULL;
-    if (addr >= kUserMaxExclusive || aligned_len > (kUserMaxExclusive - addr))
-        return kEINVAL;
-    u64 freed = 0;
-    for (u64 off = 0; off < aligned_len; off += mm::kPageSize)
+
+    u64 unmap_begin = addr;
+    u64 unmap_end = addr + aligned_len;
+    mm::AddressSpaceUserRegionSummary summary{};
+    if (mm::AddressSpaceTrySnapshotUserRegionSummary(p->as, &summary))
     {
-        if (mm::AddressSpaceUnmapUserPage(p->as, addr + off))
+        if (summary.page_count == 0 || unmap_end <= summary.min_vaddr || unmap_begin >= summary.max_vaddr_exclusive)
+        {
+            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);
+            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", 0);
+            return 0;
+        }
+        if (summary.min_vaddr > unmap_begin)
+            unmap_begin = summary.min_vaddr;
+        if (summary.max_vaddr_exclusive < unmap_end)
+            unmap_end = summary.max_vaddr_exclusive;
+    }
+    if (unmap_end <= unmap_begin)
+        return 0;
+    constexpr u64 kMaxMunmapSpan = 16384ULL * mm::kPageSize; // 64 MiB
+    if ((unmap_end - unmap_begin) > kMaxMunmapSpan)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap: clamped span exceeds limit -> EINVAL", addr);
+        return kEINVAL;
+    }
+
+    u64 freed = 0;
+    for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
+    {
+        if (mm::AddressSpaceUnmapUserPage(p->as, va))
             ++freed;
     }
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);

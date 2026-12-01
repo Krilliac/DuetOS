@@ -1517,3 +1517,12 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Audit #6 MM, x86_64 trap/SMAP/UMIP, KASLR, ME/PSP wraparound, and VM hardening.
+add_host_test(mm_arch_security_hardening)
+target_sources(test_mm_arch_security_hardening PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/me_psp_guard.cpp"
+)
+target_compile_definitions(test_mm_arch_security_hardening PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)

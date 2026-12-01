@@ -140,6 +140,14 @@ constexpr u64 kPageExecuteRead = 0x20;
 constexpr u64 kPageExecuteReadWrite = 0x40;
 constexpr u64 kPageGuard = 0x100;
 
+bool TryCeilPagesForVmap(u64 size_bytes, u64& out_pages)
+{
+    if (size_bytes == 0 || size_bytes > (~u64(0) - (mm::kPageSize - 1)))
+        return false;
+    out_pages = (size_bytes + mm::kPageSize - 1) / mm::kPageSize;
+    return out_pages > 0;
+}
+
 // Translate Win32 protection to AS page flags. Returns true on
 // success; out_flags receives kPagePresent + kPageUser plus the
 // matching read / write / execute bits. NOACCESS is mapped as
@@ -387,16 +395,8 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
         return;
     }
 
-    // Compute the page count in u64 and validate against the region
-    // cap BEFORE narrowing to u32. A huge size_bytes whose ceil-div
-    // exceeds 2^32 would otherwise truncate to a small in-range value
-    // and slip past this cap, handing back a 1-page mapping for a
-    // multi-terabyte request (the caller then faults past page 0).
-    // The +kPageSize-1 addition can itself wrap only for size_bytes
-    // within kPageSize of 2^64, and every such wrap lands in
-    // [0, kPageSize) -> pages64 == 0, caught here.
-    const u64 pages64 = (size_bytes + mm::kPageSize - 1) / mm::kPageSize;
-    if (pages64 == 0 || pages64 > Process::kWin32VmapRegionPagesMax)
+    u64 pages64 = 0;
+    if (!TryCeilPagesForVmap(size_bytes, pages64) || pages64 > Process::kWin32VmapRegionPagesMax)
     {
         frame->rax = 0;
         return;
@@ -558,14 +558,16 @@ void DoVirtualFree(arch::TrapFrame* frame)
         return;
     }
 
-    // MEM_DECOMMIT — unmap the touched pages, keep the
-    // reservation slot.
-    // u64 page count — a truncating u32 cast on a huge size_bytes
-    // could wrap to a small value that slips past the
-    // first_page+pages>r.pages guard below and under-decommits.
-    const u64 pages = (size_bytes == 0) ? r.pages : (size_bytes + mm::kPageSize - 1) / mm::kPageSize;
+    // Reject size_bytes near 2^64 before +kPageSize-1 wraparound and check
+    // bounds without integer overflow so huge sizes cannot slip past as 0.
+    u64 pages = r.pages;
+    if (size_bytes != 0 && !TryCeilPagesForVmap(size_bytes, pages))
+    {
+        frame->rax = 0;
+        return;
+    }
     const u64 first_page = (base_va - r.base_va) / mm::kPageSize;
-    if (first_page + pages > r.pages)
+    if (pages == 0 || pages > r.pages || first_page > (r.pages - pages))
     {
         frame->rax = 0;
         return;
@@ -616,13 +618,16 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         return;
     }
 
-    // u64 page count — see DoVirtualAlloc: a truncating u32 cast on
-    // a huge size_bytes could wrap small and slip past the
-    // first_page+pages>r.pages guard below, re-protecting the wrong
-    // span.
-    const u64 pages = (size_bytes + mm::kPageSize - 1) / mm::kPageSize;
+    // Reject size_bytes near 2^64 before +kPageSize-1 wraparound and check
+    // bounds without integer overflow so huge sizes cannot wrap past cap.
+    u64 pages = 0;
+    if (!TryCeilPagesForVmap(size_bytes, pages))
+    {
+        frame->rax = 0;
+        return;
+    }
     const u64 first_page = (base_va - r.base_va) / mm::kPageSize;
-    if (first_page + pages > r.pages)
+    if (pages > r.pages || first_page > (r.pages - pages))
     {
         frame->rax = 0;
         return;

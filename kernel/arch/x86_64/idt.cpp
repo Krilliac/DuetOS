@@ -91,7 +91,7 @@ void IdtInit()
     g_idt_pointer.base = reinterpret_cast<u64>(&g_idt[0]);
 
     asm volatile("lidt %0" : : "m"(g_idt_pointer) : "memory");
-    KLOG_INFO_V("arch/idt", "lidt loaded, base=", g_idt_pointer.base);
+    KLOG_INFO("arch/idt", "lidt loaded");
 }
 
 void IdtLoadForCurrent()

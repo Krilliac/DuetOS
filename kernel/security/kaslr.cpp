@@ -81,7 +81,7 @@ void KaslrInit()
 
     g_initialized = true;
 
-    KLOG_INFO_V("security/kaslr", "KASLR candidate slide computed", g_candidate_slide);
+    KLOG_INFO("security/kaslr", "KASLR candidate slide computed");
     // Today: the slide is NOT applied to the kernel image. See
     // wiki/security/Linux-CVE-Audit.md class II. The follow-on
     // slice that applies relocations against this slide flips
