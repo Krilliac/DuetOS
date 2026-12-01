@@ -47,6 +47,7 @@
 #include "core/panic.h"
 #include "drivers/net/net.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/compiler.h"
@@ -75,10 +76,11 @@ ArpEntry g_arp_cache[kArpCacheCap] = {};
 // — zero-init would alias to "head is entry 0", which is a bug.
 u8 g_arp_hash_heads[kArpHashSize] = {};
 ArpStats g_arp_stats = {};
-// Protects the cache, hash chains, and ARP stats. No other stack lock may be
-// acquired while this is held; callers copy state out before TX or waiting.
+// Protects the cache, hash chains, and ARP stats. Tagged with
+// `kLockClassNetArp` for lockdep. No other stack lock may be acquired while
+// this is held; callers copy state out before TX or waiting.
 constinit sync::SpinLock g_arp_lock = {
-    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassNetArp};
 constinit Ipv4Stats g_ipv4_stats = {};
 // IPv4 accounting is a separate publication domain. Keep this lock out of
 // firewall evaluation and transport/RX callbacks: updates are tiny, and
@@ -249,13 +251,14 @@ struct Interface
 };
 Interface g_interfaces[kMaxInterfaces] = {};
 
-// Serialises bind/unbind publication metadata and count recomputation. It is
-// never held across a TX callback, RX dispatch, scheduler wait, or TCP lock.
-// OperationGate pins keep an ordinary published row stable after this lock is
-// dropped. During final unbind, `retiring` prevents replacement publication
-// while exact-generation TCP state is retired without this lock held.
+// Serialises bind/unbind publication metadata and count recomputation. Tagged
+// with `kLockClassNetInterface` for lockdep. It is never held across a TX
+// callback, RX dispatch, scheduler wait, or TCP lock. OperationGate pins keep
+// an ordinary published row stable after this lock is dropped. During final
+// unbind, `retiring` prevents replacement publication while exact-generation
+// TCP state is retired without this lock held.
 constinit sync::SpinLock g_interface_lock = {
-    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassNetInterface};
 
 struct InterfaceOperation
 {
@@ -707,30 +710,9 @@ void ArpStatIncrement(u64& counter)
     sync::SpinLockRelease(g_arp_lock, flags);
 }
 
-const ArpEntry* ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64 now, ArpEntry* out_entry);
+bool ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64 now, ArpEntry* out_entry);
 
 } // namespace
-
-const ArpEntry* ArpLookup(u32 iface_index, Ipv4Address ip)
-{
-    const u64 binding_generation = InterfaceGenerationRead(iface_index);
-    if (!InterfaceGenerationIsOpen(iface_index, binding_generation))
-    {
-        ArpStatIncrement(g_arp_stats.lookups_miss);
-        return nullptr;
-    }
-    const InterfaceOperationGuard interface_guard(iface_index, binding_generation);
-    if (!interface_guard)
-    {
-        ArpStatIncrement(g_arp_stats.lookups_miss);
-        return nullptr;
-    }
-    const u64 now = NowTicks();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
-    const ArpEntry* result = ArpLookupLocked(NetInterfaceBinding{iface_index, binding_generation}, ip, now, nullptr);
-    sync::SpinLockRelease(g_arp_lock, flags);
-    return result;
-}
 
 bool ArpLookup(u32 iface_index, Ipv4Address ip, ArpEntry* out_entry)
 {
@@ -751,8 +733,7 @@ bool ArpLookup(u32 iface_index, Ipv4Address ip, ArpEntry* out_entry)
     }
     const u64 now = NowTicks();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_arp_lock);
-    const bool found =
-        ArpLookupLocked(NetInterfaceBinding{iface_index, binding_generation}, ip, now, out_entry) != nullptr;
+    const bool found = ArpLookupLocked(NetInterfaceBinding{iface_index, binding_generation}, ip, now, out_entry);
     sync::SpinLockRelease(g_arp_lock, flags);
     return found;
 }
@@ -1422,7 +1403,7 @@ void ArpUnlinkFromBucket(u8 idx, u32 h)
     }
 }
 
-const ArpEntry* ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64 now, ArpEntry* out_entry)
+bool ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64 now, ArpEntry* out_entry)
 {
     const u32 h = ArpHash(binding.iface_index, ip);
     u8* link = &g_arp_hash_heads[h];
@@ -1445,17 +1426,17 @@ const ArpEntry* ArpLookupLocked(NetInterfaceBinding binding, Ipv4Address ip, u64
                 entry.next_idx = kArpEntryNone;
                 entry.expiry_ticks = 0;
                 ++g_arp_stats.lookups_miss;
-                return nullptr;
+                return false;
             }
             if (out_entry != nullptr)
                 *out_entry = entry;
             ++g_arp_stats.lookups_hit;
-            return &entry;
+            return true;
         }
         link = &entry.next_idx;
     }
     ++g_arp_stats.lookups_miss;
-    return nullptr;
+    return false;
 }
 
 } // namespace

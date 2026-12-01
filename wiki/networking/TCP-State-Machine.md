@@ -256,8 +256,12 @@ a time.
 - **Window-scale advertised as 0.** We accept the peer's shift but
   advertise 0 ourselves. Bump to 7 once `kRcvBufBytes` grows past
   64 KiB.
-- **Single global IRQ-off lock** (`arch::Cli` / `arch::Sti`). SMP
-  migration lands per-bucket spinlocks; the structure is ready.
+- **Single global IRQ-save TCB spinlock** (`g_tcb_lock`, lockdep class
+  `kLockClassNetTcb`). All public TCP APIs, the segment RX path, the
+  periodic timer task, and `tcp::SelfTest()` serialize through this
+  IRQ-save spinlock with zero raw `arch::Cli`/`arch::Sti` calls
+  (`tools/test/test-net-tcp-irqsave-contract.py`); per-bucket spinlocks
+  remain a future contention optimization.
 - **Half-open recovery is RST-only.** When a connection's peer
   vanishes mid-stream, the retransmit timer eventually times out
   and we send RST. Keepalive is opt-in.

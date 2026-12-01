@@ -17,12 +17,11 @@
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
-#include "arch/x86_64/cpu.h"
-#include "arch/x86_64/serial.h"
 #include "drivers/net/net.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
+#include "sync/lockdep.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/random.h"
@@ -44,13 +43,17 @@ constinit Stats g_stats = {};
 constinit bool g_initialised = false;
 
 // Ephemeral port pool — kicked off above the well-known + reserved
-// range. Wraps in RFC-6056 dynamic range. Allocated under Cli.
+// range. Wraps in RFC-6056 dynamic range. Allocated under g_tcb_lock.
 constinit u16 g_ephemeral_cursor = 49152;
 
 // ML-02 (net-0): see tcp_internal.h. Seeded in tcp::Init (tcp_timer.cpp).
 constinit u64 g_isn_secret = 0;
+// Tagged with `kLockClassNetTcb` for lockdep. May nest above
+// `kLockClassNetInterface` (via NetStackTransmit) and `kLockClassSched`
+// (via WaitQueueWakeAll); never acquires `kLockClassNetSocket` or any
+// Sleep-kind lock.
 constinit sync::SpinLock g_tcb_lock = {
-    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassNetTcb};
 
 u64 NowTicks()
 {
@@ -189,7 +192,7 @@ u32 LookupListener(NetInterfaceBinding binding, u16 local_port)
     for (u32 i = 0; i < kTcbCap; ++i)
     {
         Tcb& t = g_tcbs[i];
-        if (t.in_use && t.is_listener && NetInterfaceBindingEqual(t.interface_binding, binding) &&
+        if (t.in_use && !t.initializing && t.is_listener && NetInterfaceBindingEqual(t.interface_binding, binding) &&
             t.local_port == local_port)
             return i;
     }
@@ -252,6 +255,7 @@ void ResetTcbStorage(Tcb& t)
     t.initializing = false;
     t.backlog_max = 0;
     t.backlog_count = 0;
+    t.syn_backlog_count = 0;
     t.backlog_head = 0;
     t.backlog_tail = 0;
     for (u32 i = 0; i < kListenBacklogMax; ++i)
@@ -556,16 +560,35 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     t.generation = gen;
     t.in_use = true;
     t.initializing = true;
+    // Pin the chosen local port before releasing g_tcb_lock so a peer CPU
+    // running AllocEphemeralPort() cannot hand out the same port while
+    // AllocTcbBuffers() allocates the rings unlocked.
+    t.local_port = local_port;
     sync::SpinLockRelease(g_tcb_lock, flags);
     if (!AllocTcbBuffers(t))
     {
         flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.local_port = 0;
         t.in_use = false;
         t.initializing = false;
         sync::SpinLockRelease(g_tcb_lock, flags);
         return kInvalidTcbId;
     }
     flags = sync::SpinLockAcquire(g_tcb_lock);
+    // Re-check for a duplicate 5-tuple inserted while g_tcb_lock was dropped
+    // across AllocTcbBuffers (e.g. two concurrent active opens with the same
+    // explicit local_port). Free the rings unlocked on collision.
+    if (LookupExact(interface.binding, local_ip, local_port, dst_ip, dst_port) != kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        FreeTcbBuffers(t);
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.local_port = 0;
+        t.in_use = false;
+        t.initializing = false;
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return kInvalidTcbId;
+    }
     t.generation = gen;
     t.initializing = false;
     t.is_listener = false;

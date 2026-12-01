@@ -23,7 +23,7 @@
  *
  * Implemented in tcp_sack.cpp; call sites live in tcp_segment.cpp
  * (ACK path) and tcp_timer.cpp (RTO flush). All entry points assume
- * the caller holds the net-stack arch::Cli lock, like every other
+ * the caller holds the shared IRQ-save g_tcb_lock, like every other
  * TCP internal.
  */
 

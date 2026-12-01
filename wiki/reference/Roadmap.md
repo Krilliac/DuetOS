@@ -1242,13 +1242,21 @@ datagram, and poll paths snapshot mutable endpoint state under the pool lock.
 Raw `SocketGet` access has been removed from syscall handlers. Runtime build,
 boot, and concurrent socket validation remain outstanding for this slice.
 
-**Still open:** make interrupt nesting distinguish hardware IRQ frames
-from syscall/exception frames and rate-limit the defer diagnostic. Do
-not weaken the nested-IRQ scheduling guard. Separately, the TCB table
-(`kernel/net/tcp*.cpp`, 18 remaining `arch::Cli` sites) and the ARP
-cache are still on the UP-only scheme; the socket pool is the worked
-example to copy. DHCP state is already per-interface and protected by
-its own IRQ-save lock.
+**Landed (TCB, ARP, socket & lockdep hardening):** `kernel/net/` now has zero
+raw `arch::Cli`/`arch::Sti` calls (`tools/test/test-net-tcp-irqsave-contract.py`):
+`tcp.cpp`, `tcp_timer.cpp`, `tcp_segment.cpp`, and `tcp_selftest.cpp` all
+serialize on `g_tcb_lock`, `socket.cpp` drops raw `Cli`/`Sti` around
+`WaitQueueBlockTimeout` and keeps `g_sock_lock` non-nested above `g_tcb_lock`,
+`stack.cpp` retires the legacy internal-pointer `ArpLookup` overload in favor of
+copy-out under `g_arp_lock`, and `g_sock_lock` / `g_tcb_lock` /
+`g_interface_lock` / `g_arp_lock` carry ordered `LockKind::Spin` lockdep classes
+(`kLockClassNetSocket`..`kLockClassNetArp`). Hardware-IRQ nesting depth
+(`HardIrqNestDepth()` in `kernel/arch/x86_64/traps.cpp`) already separates
+hardware IRQs from syscall/exception frames.
+
+**Still open:** rate-limit the `timer preempt deferred (nested IRQ)` debug
+diagnostic in `kernel/arch/x86_64/traps.cpp:787` (without weakening the
+nested-IRQ scheduling guard).
 
 ### Other Win32 thunk defects found 2026-07-26 (not yet fixed)
 

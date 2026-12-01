@@ -14,8 +14,6 @@
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
-#include "arch/x86_64/cpu.h"
-#include "arch/x86_64/serial.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 #include "time/tick.h"
@@ -29,6 +27,8 @@ namespace internal
 
 void RetransmitFirstUnacked(Tcb& t)
 {
+    if (t.rtx_queue == nullptr)
+        return;
     SegmentBuf* sb = nullptr;
     u32 best = 0xFFFFFFFFu;
     for (u32 i = 0; i < kRtxQueueMax; ++i)
@@ -225,9 +225,16 @@ void StartTimerTask()
 
 void Init()
 {
-    if (internal::g_initialised)
-        return;
+    // Draw the per-boot ISN secret outside g_tcb_lock, then serialize the
+    // one-shot initialization check and table reset under g_tcb_lock so
+    // concurrent callers cannot wipe live TCBs or spawn duplicate timer tasks.
+    const u64 isn_secret = ::duetos::core::RandomU64();
     auto flags = sync::SpinLockAcquire(internal::g_tcb_lock);
+    if (internal::g_initialised)
+    {
+        sync::SpinLockRelease(internal::g_tcb_lock, flags);
+        return;
+    }
     for (u32 i = 0; i < kTcbCap; ++i)
     {
         internal::g_tcbs[i].in_use = false;
@@ -237,7 +244,7 @@ void Init()
         internal::g_buckets[i] = internal::kBucketNone;
     internal::g_stats = {};
     // ML-02 (net-0): seed the per-boot ISN secret from the CSPRNG once.
-    internal::g_isn_secret = ::duetos::core::RandomU64();
+    internal::g_isn_secret = isn_secret;
     internal::g_initialised = true;
     sync::SpinLockRelease(internal::g_tcb_lock, flags);
     internal::StartTimerTask();
