@@ -411,14 +411,16 @@ PURPLE_EVENTS_RE = re.compile(
 PURPLE_COVERAGE_RE = re.compile(r"\[purple\]\s+coverage:\s+(0x[0-9a-fA-F]+|\d+)%")
 
 HARD_FAULT_RE = re.compile(
-    r"PANIC|TRIPLE|kernel oops|task-kill|#GP at|#PF at|#UD at|unhandled exception|"
-    r"triple fault|recursive-panic|canary corrupted|\[panic-summary\]|"
+    r"KERNEL PANIC|\[PANIC\]|PANIC:|PANIC!|DOUBLE FAULT|TRIPLE|kernel oops|task-kill|"
+    r"#GP at|#PF at|#UD at|unhandled exception|triple fault|recursive-panic|"
+    r"\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\[panic\] |"
     r"\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault|"
-    r"\[panic\] CPU halted|UBSAN|KASAN"
+    r"UBSAN|KASAN"
 )
 DELIBERATE_SELFTEST_RE = re.compile(
-    r"selftest|self-test|deliberately|injected|expected|sanity line|unwind-guard|kasan-test|ubsan-test|"
-    r"lock-order validator|panic mode",
+    r"selftest|self-test|deliberately|injected|expected|sanity line|unwind-guard|"
+    r"kasan-test|ubsan-test|LOCK-ORDER VALIDATOR STATUS / PANIC MODE|"
+    r"LOCKDEP(?::| PANIC:) (?:USAGE:|ARG MUST BE)|FAULT-INJECT PANIC\s+DELIBERATE",
     re.IGNORECASE,
 )
 

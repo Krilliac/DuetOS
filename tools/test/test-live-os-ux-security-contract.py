@@ -234,18 +234,30 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
         clean_serial = (
             "[smp] online=4/4\n"
             "[video/fb] online 1024x768\n"
-            "[elf-test] deliberate PANIC sanity line in selftest\n"
+            "[elf-test] deliberate PANIC: sanity line in selftest\n"
             "  LOCKDEP          LOCK-ORDER VALIDATOR STATUS / PANIC MODE\n"
+            "LOCKDEP: USAGE: LOCKDEP PANIC ON|OFF\n"
+            "LOCKDEP PANIC: ARG MUST BE ON OR OFF\n"
+            "    FAULT-INJECT PANIC        DELIBERATE KERNEL PANIC\n"
             "boot : metrics bringup-complete\n"
         )
         ok_health = suite_mod.analyze_serial_health(clean_serial)
         self.assertTrue(ok_health["ok"])
         self.assertEqual(ok_health["hard_fault_count"], 0)
 
-        crashed_serial = clean_serial + "** CPU EXCEPTION ** #PF Page fault at 0xdeadbeef\n"
-        bad_health = suite_mod.analyze_serial_health(crashed_serial)
-        self.assertFalse(bad_health["ok"])
-        self.assertEqual(bad_health["hard_fault_count"], 1)
+        for real_fault in (
+            "** CPU EXCEPTION ** #PF Page fault at 0xdeadbeef",
+            "[panic] sync/lockdep: inversion in panic mode",
+            "[recursive-fault] vec=0x000000000000000e — short-circuiting panic dump",
+            "[panic-precis] vec=0xe rip=0xffffffff80bc5685",
+            "DOUBLE FAULT on IST1",
+            "KERNEL PANIC: unrecoverable state",
+            "[PANIC] fatal trap",
+            "[init-wedge] PANIC: silent_heartbeats=5",
+        ):
+            bad_health = suite_mod.analyze_serial_health(clean_serial + real_fault + "\n")
+            self.assertFalse(bad_health["ok"], real_fault)
+            self.assertEqual(bad_health["hard_fault_count"], 1, real_fault)
 
     def test_boot_log_analyze_sh_accepts_lockdep_help_and_flags_real_panics(self) -> None:
         script = ROOT / "tools" / "test" / "boot-log-analyze.sh"
