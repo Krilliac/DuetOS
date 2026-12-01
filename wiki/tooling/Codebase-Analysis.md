@@ -50,9 +50,25 @@ Gating invariants:
 1. **Userland is freestanding** — no `userland/**` TU includes a
    kernel header (subsystem-isolation rule 3).
 2. **No `std::` in kernel code** — `std::` is userland-only.
+3. **Native syscall IDL parity** — `abi/native_syscalls.json`, policy
+   tables, and generated ABI headers agree without drift.
 
 Informational (never gating): the STUB/GAP marker inventory and the
 anti-bloat threshold report.
+
+Companion Python static ABI checkers (wired into hosted `ctest` under
+`tests/host/CMakeLists.txt`):
+
+- `tools/test/check-syscall-numbers.py` — verifies every annotated
+  syscall literal and `#define SYS_*` in `userland/libs/` against
+  `kernel/syscall/syscall.h`.
+- `tools/test/check-syscall-arg-contracts.py` — verifies `userland/libs/`
+  inline-asm `int $0x80` register constraints (no fixed-register `%N`
+  aliasing, no dropped `"r"` inputs, no 64-bit `"b"`/`"c"` slots, no
+  missing `r10`/`r8`/`r9` clobbers), trampoline parameter forwarding, and
+  `SYS_VK_CALL` / `SYS_SOCKET_OP` sub-op register contracts against the
+  kernel `TrapFrame` handlers (`tools/test/test-check-syscall-arg-contracts.py`
+  meta-tests every failure class).
 
 Deliberately *excluded* as too noisy to gate: a grep for naked
 `new`/`delete` (matches the words in strings/identifiers) and a
