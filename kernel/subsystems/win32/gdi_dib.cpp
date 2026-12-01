@@ -31,8 +31,26 @@
 namespace duetos::subsystems::win32
 {
 
+// Internal pinning helpers owned by gdi_objects.cpp.
+bool GdiPinBitmap(u64 hbmp, Bitmap* out_snapshot, u32* out_slot);
+void GdiUnpinBitmap(u32 slot);
+
 namespace
 {
+
+struct DibBitmapPinGuard
+{
+    u32 slot = kMaxBitmaps;
+    bool pinned = false;
+    DibBitmapPinGuard() = default;
+    ~DibBitmapPinGuard()
+    {
+        if (pinned)
+            GdiUnpinBitmap(slot);
+    }
+    DibBitmapPinGuard(const DibBitmapPinGuard&) = delete;
+    DibBitmapPinGuard& operator=(const DibBitmapPinGuard&) = delete;
+};
 
 // Which DIB scanline holds surface row `y`, given the image's row
 // count and origin convention.
@@ -138,21 +156,16 @@ void PackRow(const u32* src, u8* dst, u32 count, u32 bpp)
 // safely.
 struct DibPlan
 {
-    Bitmap* bmp;
+    Bitmap bmp;
     u32 stride;    // bytes per DIB row, DWORD-padded
     u64 rows;      // |height|
     u32 copy_px;   // pixels per row actually transferred
     bool top_down; // DIB origin convention
 };
 
-bool PlanTransfer(u64 hbmp, u32 width, i32 height, u32 bpp, u64 user_bytes, DibPlan* out)
+bool PlanTransfer(u64 hbmp, u64 user_bits, u32 width, i32 height, u32 bpp, u64 user_bytes, DibPlan* out,
+                  DibBitmapPinGuard* pin_guard)
 {
-    // Owner-checked: a handle belonging to another process resolves
-    // to nullptr here, so neither direction can reach its pixels.
-    Bitmap* bmp = GdiLookupBitmap(hbmp);
-    if (bmp == nullptr || bmp->pixels == nullptr)
-        return false;
-
     // Overflow-checked against the per-surface ceiling, and refuses
     // the depths we do not convert. Also rejects an INT32_MIN height
     // rather than negating it.
@@ -161,9 +174,8 @@ bool PlanTransfer(u64 hbmp, u32 width, i32 height, u32 bpp, u64 user_bytes, DibP
         return false;
 
     // The caller's own claim about its buffer must cover the image
-    // the header describes. Without this a PE can pass a 4-byte
-    // buffer with a 1024x1024 header and we read 4 MiB past it.
-    if (user_bytes < need)
+    // the header describes and not wrap the 64-bit address space.
+    if (user_bytes < need || need > ~u64{0} - user_bits)
         return false;
 
     const u32 stride = DibStrideBytes(width, bpp);
@@ -172,13 +184,25 @@ bool PlanTransfer(u64 hbmp, u32 width, i32 height, u32 bpp, u64 user_bytes, DibP
 
     const u64 rows = (height < 0) ? static_cast<u64>(-static_cast<i64>(height)) : static_cast<u64>(height);
 
+    // Pin the target bitmap before returning so concurrent DeleteObject /
+    // GdiReapByOwner cannot KFree its pixel buffer while we copy rows.
+    Bitmap bmp{};
+    u32 slot = kMaxBitmaps;
+    if (!GdiPinBitmap(hbmp, &bmp, &slot))
+        return false;
+
     // Transfer the intersection of the DIB and the surface. Win32
     // clips rather than failing when the two disagree on size, and a
     // caller that got the size right sees no difference.
-    const u32 copy_px = (width < bmp->width) ? width : bmp->width;
+    const u32 copy_px = (width < bmp.width) ? width : bmp.width;
     if (copy_px == 0)
+    {
+        GdiUnpinBitmap(slot);
         return false;
+    }
 
+    pin_guard->slot = slot;
+    pin_guard->pinned = true;
     out->bmp = bmp;
     out->stride = stride;
     out->rows = rows;
@@ -207,8 +231,9 @@ void DoGdiSetDiBits(arch::TrapFrame* frame)
     const u32 bpp = static_cast<u32>(frame->r8);
     const u64 user_bytes = frame->r9;
 
+    DibBitmapPinGuard pin_guard;
     DibPlan plan{};
-    if (!PlanTransfer(frame->rdi, width, height, bpp, user_bytes, &plan))
+    if (!PlanTransfer(frame->rdi, user_bits, width, height, bpp, user_bytes, &plan, &pin_guard))
         return;
 
     // One row of staging rather than the whole image: the peak extra
@@ -219,8 +244,8 @@ void DoGdiSetDiBits(arch::TrapFrame* frame)
     if (row == nullptr)
         return;
 
-    const u64 dst_rows = (plan.rows < plan.bmp->height) ? plan.rows : plan.bmp->height;
-    const u32 dst_stride_px = plan.bmp->pitch / 4u;
+    const u64 dst_rows = (plan.rows < plan.bmp.height) ? plan.rows : plan.bmp.height;
+    const u32 dst_stride_px = plan.bmp.pitch / 4u;
     u64 done = 0;
     for (u64 y = 0; y < dst_rows; ++y)
     {
@@ -228,7 +253,7 @@ void DoGdiSetDiBits(arch::TrapFrame* frame)
         const u8* src = reinterpret_cast<const u8*>(user_bits + src_row * plan.stride);
         if (!duetos::mm::CopyFromUser(row, src, plan.stride))
             break;
-        UnpackRow(row, plan.bmp->pixels + y * dst_stride_px, plan.copy_px, bpp);
+        UnpackRow(row, plan.bmp.pixels + y * dst_stride_px, plan.copy_px, bpp);
         ++done;
     }
 
@@ -252,16 +277,17 @@ void DoGdiGetDiBits(arch::TrapFrame* frame)
     const u32 bpp = static_cast<u32>(frame->r8);
     const u64 user_bytes = frame->r9;
 
+    DibBitmapPinGuard pin_guard;
     DibPlan plan{};
-    if (!PlanTransfer(frame->rdi, width, height, bpp, user_bytes, &plan))
+    if (!PlanTransfer(frame->rdi, user_bits, width, height, bpp, user_bytes, &plan, &pin_guard))
         return;
 
     u8* row = static_cast<u8*>(duetos::mm::KMalloc(plan.stride));
     if (row == nullptr)
         return;
 
-    const u64 src_rows = (plan.rows < plan.bmp->height) ? plan.rows : plan.bmp->height;
-    const u32 src_stride_px = plan.bmp->pitch / 4u;
+    const u64 src_rows = (plan.rows < plan.bmp.height) ? plan.rows : plan.bmp.height;
+    const u32 src_stride_px = plan.bmp.pitch / 4u;
     u64 done = 0;
     for (u64 y = 0; y < src_rows; ++y)
     {
@@ -269,7 +295,7 @@ void DoGdiGetDiBits(arch::TrapFrame* frame)
         // the guest whatever the staging buffer held last.
         for (u32 i = 0; i < plan.stride; ++i)
             row[i] = 0;
-        PackRow(plan.bmp->pixels + y * src_stride_px, row, plan.copy_px, bpp);
+        PackRow(plan.bmp.pixels + y * src_stride_px, row, plan.copy_px, bpp);
 
         const u64 dst_row = RowOffset(y, plan.rows, plan.top_down);
         u8* dst = reinterpret_cast<u8*>(user_bits + dst_row * plan.stride);

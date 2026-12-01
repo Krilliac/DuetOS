@@ -91,6 +91,7 @@
 #include "subsystems/win32/heap_syscall.h"
 #include "subsystems/win32/vmap_syscall.h"
 #include "util/debug_assert.h"
+#include "util/defer.h"
 #include "util/nospec.h"
 #include "subsystems/win32/fiber_syscall.h"
 #include "subsystems/win32/tls_syscall.h"
@@ -4427,7 +4428,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        frame->rax = ProcessFindDllBaseByName(proc, kname);
+        sched::MutexLock(&proc->dll_load_lock);
+        const u64 base = ProcessFindDllBaseByName(proc, kname);
+        sched::MutexUnlock(&proc->dll_load_lock);
+        frame->rax = base;
         return;
     }
 
@@ -4447,7 +4451,10 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        frame->rax = ProcessFindModuleBaseByVa(proc, frame->rdi);
+        sched::MutexLock(&proc->dll_load_lock);
+        const u64 base = ProcessFindModuleBaseByVa(proc, frame->rdi);
+        sched::MutexUnlock(&proc->dll_load_lock);
+        frame->rax = base;
         return;
     }
 
@@ -4550,6 +4557,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        sched::MutexLock(&proc->dll_load_lock);
+        DUETOS_DEFER(sched::MutexUnlock(&proc->dll_load_lock));
 
         // Idempotent: if the DLL is already in the process's image
         // table (matched by its EAT-stamped DLL name vs the
@@ -4633,17 +4642,36 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     src.dir[di] = proc->sxs_dir[di];
                 src.dir[di] = '\0';
 
-                const u64 first_new_image = proc->dll_image_count;
-                const ::duetos::loader::DllSet set{proc->dll_images, &proc->dll_image_count, Process::kDllImageCap};
+                auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
+                if (staged == nullptr)
+                {
+                    frame->rax = 0;
+                    return;
+                }
+                DUETOS_DEFER(mm::KFree(staged));
+                for (u64 i = 0; i < Process::kDllImageCap; ++i)
+                    staged[i] = DllImage{};
+
+                u64 first_new_image = 0;
+                {
+                    sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+                    first_new_image = proc->dll_image_count;
+                    if (first_new_image > Process::kDllImageCap)
+                        first_new_image = Process::kDllImageCap;
+                    for (u64 i = 0; i < first_new_image; ++i)
+                        staged[i] = proc->dll_images[i];
+                }
+                u64 staged_count = first_new_image;
+                const ::duetos::loader::DllSet set{staged, &staged_count, Process::kDllImageCap};
                 const u64 base = ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set);
                 if (base != 0)
                 {
                     const DllImage* root_image = nullptr;
-                    for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
+                    for (u64 i = first_new_image; i < staged_count; ++i)
                     {
-                        if (proc->dll_images[i].base_va == base)
+                        if (staged[i].base_va == base)
                         {
-                            root_image = &proc->dll_images[i];
+                            root_image = &staged[i];
                             break;
                         }
                     }
@@ -4652,11 +4680,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     {
                         (void)::duetos::loader::SxsResolveImports(src, root_image->file, root_image->file_len, proc->as,
                                                                   set, 1);
-                        for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
+                        for (u64 i = first_new_image; i < staged_count; ++i)
                         {
-                            const DllImage& image = proc->dll_images[i];
+                            const DllImage& image = staged[i];
                             if (!PeResolveImportsForLoadedImage(image.file, image.file_len, proc->as, image.base_va,
-                                                                proc->dll_images, proc->dll_image_count))
+                                                                staged, staged_count))
                             {
                                 imports_ok = false;
                                 break;
@@ -4666,15 +4694,37 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     if (!imports_ok)
                     {
                         // GAP: DllLoad has already committed the address-space
-                        // mappings. Hide every tentative table row so no export
-                        // is callable; exact receipt-backed unmap belongs to the
-                        // pending-attach/rollback loader transaction.
-                        for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
-                            proc->dll_images[i] = DllImage{};
-                        proc->dll_image_count = first_new_image;
+                        // mappings. Tentative SxS rows stayed isolated in
+                        // `staged` and were never published into
+                        // proc->dll_images[]; keep count pinned at
+                        // first_new_image so no export is callable.
+                        {
+                            sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+                            proc->dll_image_count = first_new_image;
+                        }
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
                         arch::SerialWrite(kname);
                         arch::SerialWrite("\"\n");
+                        frame->rax = 0;
+                        return;
+                    }
+                    // Publish all fully bound SxS rows atomically under
+                    // proc->dll_image_lock so lock-only readers (such as
+                    // seh_dispatch / ProcessFindModuleBaseByVa) never observe
+                    // torn or unbound tentative entries.
+                    bool published = false;
+                    {
+                        sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+                        if (proc->dll_image_count == first_new_image && staged_count <= Process::kDllImageCap)
+                        {
+                            for (u64 i = first_new_image; i < staged_count; ++i)
+                                proc->dll_images[i] = staged[i];
+                            proc->dll_image_count = staged_count;
+                            published = true;
+                        }
+                    }
+                    if (!published)
+                    {
                         frame->rax = 0;
                         return;
                     }
@@ -4848,40 +4898,42 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_GDI_SET_CURSOR:
     {
-        // PE cursor request. Map the GdiCursorShape ABI value
-        // to the kernel's CursorShape enum and return the
-        // previous shape so user32 can implement the standard
-        // SetCursor "previous handle" return.
-        //
-        // Storage: per-window, applied per-process. Each alive
-        // PE window owned by the calling pid receives the same
-        // requested shape. The mouse-loop's hit-test (see
-        // kernel/core/boot_tasks.cpp) consults the requested
-        // slot on the window the cursor is currently over, AFTER
-        // its kernel-priority rules (resize bands, Hand on
-        // buttons, IBeam over native text fields), so PE's
-        // explicit shape wins where the kernel had no opinion.
-        // Custom HCURSOR (slot id ≥ 256) bypasses the per-window
-        // path and stamps the global cursor directly — custom
-        // sprites are loud one-shots (apps explicitly
-        // CreateCursor + SetCursor on every WM_SETCURSOR), and
-        // the mouse loop's change-gate keeps the per-packet cost
-        // pinned to zero once the shape is stable.
         const u32 req = static_cast<u32>(frame->rdi);
+        using duetos::drivers::video::CompositorLock;
+        using duetos::drivers::video::CompositorUnlock;
+        using duetos::drivers::video::CursorCustomOwnedBy;
         using duetos::drivers::video::CursorGetShape;
         using duetos::drivers::video::CursorSetShape;
         using duetos::drivers::video::CursorSetShapeCustom;
         using duetos::drivers::video::CursorShape;
         using duetos::drivers::video::kCustomCursorIdBase;
         using duetos::drivers::video::kCustomCursorMax;
+        using duetos::drivers::video::kWindowInvalid;
+        using duetos::drivers::video::WindowActive;
+        using duetos::drivers::video::WindowHandle;
+        using duetos::drivers::video::WindowIsAlive;
+        using duetos::drivers::video::WindowOwnedByProcess;
+        using duetos::drivers::video::WindowOwnerPid;
+        using duetos::drivers::video::WindowRegistryCount;
+        using duetos::drivers::video::WindowSetRequestedCursorShape;
+
+        const Process* proc = CurrentProcess();
+        const u64 pid = (proc != nullptr) ? proc->pid : 0;
+
+        CompositorLock();
         const CursorShape prev = CursorGetShape();
-        // Custom HCURSOR (slot id ≥ 256) routes through the
-        // CursorSetShapeCustom path; the previous-shape return
-        // collapses to Arrow because the kernel doesn't track
-        // which custom id was active before.
+        // Custom HCURSOR (slot id >= 256): require CompositorLock, slot
+        // ownership, and foreground window ownership (for user processes) so a
+        // background/foreign process cannot globally spoof or hide the cursor.
         if (req >= kCustomCursorIdBase && req < kCustomCursorIdBase + kCustomCursorMax)
         {
-            CursorSetShapeCustom(req);
+            const WindowHandle active = WindowActive();
+            const bool foreground_ok = (pid == 0) || (active != kWindowInvalid && WindowOwnedByProcess(active, pid));
+            if (prev != CursorShape::Wait && CursorCustomOwnedBy(req, pid) && foreground_ok)
+            {
+                CursorSetShapeCustom(req);
+            }
+            CompositorUnlock();
             frame->rax = static_cast<u64>(prev);
             return;
         }
@@ -4914,22 +4966,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             want = CursorShape::Arrow;
             break;
         }
-        // Stamp the requested shape on every alive window owned
-        // by the caller's pid. Per-process semantics: the next
-        // mouse-loop tick that lands on any of those windows
-        // applies `want` before the unconditional Arrow fallback.
-        // Kernel-owned hit-test rules (resize bands, Hand over
-        // buttons) still win — they're checked first in the
-        // mouse loop and only fall through to the per-window
-        // request when none matched.
-        const Process* proc = CurrentProcess();
-        const u64 pid = (proc != nullptr) ? proc->pid : 0;
         if (pid != 0)
         {
-            using duetos::drivers::video::WindowIsAlive;
-            using duetos::drivers::video::WindowOwnerPid;
-            using duetos::drivers::video::WindowRegistryCount;
-            using duetos::drivers::video::WindowSetRequestedCursorShape;
             const u32 nwin = WindowRegistryCount();
             for (u32 i = 0; i < nwin; ++i)
             {
@@ -4939,18 +4977,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 }
             }
         }
-        // Also stamp the live cursor immediately when (a) Wait
-        // is not active (long-op holders own the shape) AND
-        // (b) the caller has no PE windows the mouse-loop can
-        // bind the request to — e.g. a console-style PE that
-        // wants the hourglass during a background scan but never
-        // called CreateWindow. The mouse-loop's per-packet
-        // hit-test will overwrite this on the next motion if it
-        // disagrees, which is the correct fallback.
         if (prev != CursorShape::Wait && pid == 0)
         {
             CursorSetShape(want);
         }
+        CompositorUnlock();
         frame->rax = static_cast<u64>(prev);
         return;
     }
@@ -4968,18 +4999,18 @@ void SyscallDispatch(arch::TrapFrame* frame)
             return;
         }
         u8 mask_buf[kExpected];
-        // mm::CopyFromUser validates the source range against
-        // the calling Process's address space ledger + gates
-        // SMAP — same pattern every other byte-buffer syscall
-        // uses.
         if (!mm::CopyFromUser(mask_buf, reinterpret_cast<const void*>(mask_va), kExpected))
         {
             frame->rax = 0;
             return;
         }
+        const Process* proc = CurrentProcess();
+        const u64 owner_pid = (proc != nullptr) ? proc->pid : 0;
         const u8 x_hot = static_cast<u8>(hot_packed & 0xFFU);
         const u8 y_hot = static_cast<u8>((hot_packed >> 8) & 0xFFU);
-        const u32 id = duetos::drivers::video::CursorRegisterCustom(mask_buf, x_hot, y_hot);
+        duetos::drivers::video::CompositorLock();
+        const u32 id = duetos::drivers::video::CursorRegisterCustom(mask_buf, x_hot, y_hot, owner_pid);
+        duetos::drivers::video::CompositorUnlock();
         frame->rax = id;
         return;
     }
@@ -5129,9 +5160,13 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        const Process* proc = CurrentProcess();
+        const u64 owner_pid = (proc != nullptr) ? proc->pid : 0;
         const u8 x_hot = static_cast<u8>(hot & 0xFFU);
         const u8 y_hot = static_cast<u8>((hot >> 8) & 0xFFU);
-        const u32 id = duetos::drivers::video::CursorRegisterCustomRgba(buf, w, h, x_hot, y_hot);
+        duetos::drivers::video::CompositorLock();
+        const u32 id = duetos::drivers::video::CursorRegisterCustomRgba(buf, w, h, x_hot, y_hot, owner_pid);
+        duetos::drivers::video::CompositorUnlock();
         mm::KFree(buf);
         frame->rax = id;
         return;
@@ -5323,7 +5358,23 @@ void SyscallDispatch(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
+        sched::MutexLock(&proc->dll_load_lock);
         u64 va = ProcessResolveDllExportByBase(proc, frame->rdi, name_buf);
+        const char* module_name = nullptr;
+        if (va == 0 && frame->rdi != 0 && !proc->user_is_pe32)
+        {
+            sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+            for (u64 j = 0; j < proc->dll_image_count; ++j)
+            {
+                const auto& img = proc->dll_images[j];
+                if (img.base_va == frame->rdi && img.has_exports)
+                {
+                    module_name = ::duetos::core::PeExportsDllName(img.exports);
+                    break;
+                }
+            }
+        }
+        sched::MutexUnlock(&proc->dll_load_lock);
 
         // Export tables are not the only place DuetOS implements a Win32
         // API. The PE IMPORT binder resolves against the preloaded DLLs'
@@ -5348,16 +5399,6 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // PE32 images never get the thunk page mapped (see spawn.cpp),
             // so offering them a thunk VA would hand back an unmapped
             // address — worse than the miss.
-            const char* module_name = nullptr;
-            for (u64 j = 0; j < proc->dll_image_count; ++j)
-            {
-                const auto& img = proc->dll_images[j];
-                if (img.base_va == frame->rdi && img.has_exports)
-                {
-                    module_name = ::duetos::core::PeExportsDllName(img.exports);
-                    break;
-                }
-            }
             if (module_name != nullptr)
             {
                 u64 thunk_va = 0;

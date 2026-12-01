@@ -12,11 +12,16 @@
 
 #include "ipc/named_pipes.h"
 
+#include "ipc/pipe_pool.h"
+
+#if defined(DUETOS_HOST_TEST)
+#include <mutex>
+#else
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "sync/spinlock.h"
+#endif
 
 namespace duetos::ipc
 {
@@ -28,10 +33,11 @@ struct NamedPipeEntry
 {
     bool in_use;
     bool server_is_writer; // true = PIPE_ACCESS_OUTBOUND, false = PIPE_ACCESS_INBOUND
+    NamedKObjectScope scope;
     char name[kNamedPipeMaxNameLen];
     u32 pool_idx;
     // Bumped on every claim of this slot. The only identity the
-    // registry carries: {in_use, name, pool_idx} are all recycled,
+    // registry carries: {in_use, scope, name, pool_idx} are all recycled,
     // and FindFreeSlot hands back the lowest free index, so a torn-
     // down slot is the very next one issued. Without a generation,
     // NamedPipeOnServerClose could not tell a stale close from a
@@ -41,7 +47,17 @@ struct NamedPipeEntry
 };
 
 constinit NamedPipeEntry g_table[kNamedPipeSlots] = {};
+#if defined(DUETOS_HOST_TEST)
+std::mutex g_table_lock;
+struct TableLockGuard
+{
+    explicit TableLockGuard(std::mutex& m) : lock(m) {}
+    std::unique_lock<std::mutex> lock;
+};
+#else
 constinit ::duetos::sync::SpinLock g_table_lock = {};
+using TableLockGuard = ::duetos::sync::SpinLockGuard;
+#endif
 
 bool NamesEqual(const char* a, const char* b)
 {
@@ -63,14 +79,25 @@ void StoreName(NamedPipeEntry& e, const char* name)
     e.name[i] = '\0';
 }
 
-i32 FindByName(const char* name)
+i32 FindByScopedName(const NamedKObjectScope& scope, const char* name)
 {
     for (u32 i = 0; i < kNamedPipeSlots; ++i)
     {
-        if (g_table[i].in_use && NamesEqual(g_table[i].name, name))
+        if (g_table[i].in_use && g_table[i].scope == scope && NamesEqual(g_table[i].name, name))
             return static_cast<i32>(i);
     }
     return -1;
+}
+
+u32 CountInScope(const NamedKObjectScope& scope)
+{
+    u32 count = 0;
+    for (u32 i = 0; i < kNamedPipeSlots; ++i)
+    {
+        if (g_table[i].in_use && g_table[i].scope == scope)
+            ++count;
+    }
+    return count;
 }
 
 i32 FindFreeSlot()
@@ -87,65 +114,70 @@ i32 FindFreeSlot()
 
 } // namespace
 
-i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation)
+i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* name, u32 pool_idx, bool server_is_writer,
+                                  u32* out_generation)
 {
     if (name == nullptr || name[0] == '\0' || out_generation == nullptr)
         return -1;
     // Bound the name; the table doesn't hold longer names because
-    // FindByName's loop terminates on the in-table NUL.
+    // FindByScopedName's loop terminates on the in-table NUL.
     u32 nl = 0;
     while (nl < kNamedPipeMaxNameLen && name[nl] != '\0')
         ++nl;
     if (nl >= kNamedPipeMaxNameLen)
         return -1;
 
-    auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
-    if (FindByName(name) >= 0)
+    bool table_full = false;
+    i32 slot = -1;
     {
-        // Same name already registered — caller's responsibility,
-        // returning -1 is the documented "name in use" path. No
-        // log here (a normal program may probe a name before
-        // registering).
-        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
-        return -1;
+        TableLockGuard guard(g_table_lock);
+        if (FindByScopedName(scope, name) >= 0)
+            return -1;
+
+        const u32 scope_cap = scope.is_global ? kNamedPipeGlobalCap : kNamedPipePerScopeCap;
+        if (CountInScope(scope) >= scope_cap)
+            return -1;
+
+        slot = FindFreeSlot();
+        if (slot < 0)
+        {
+            table_full = true;
+        }
+        else
+        {
+            NamedPipeEntry& e = g_table[slot];
+            e.in_use = true;
+            e.server_is_writer = server_is_writer;
+            e.scope = scope;
+            e.pool_idx = pool_idx;
+            // Bump before publishing so every registration this slot has ever held
+            // owns a distinct non-zero generation. FindFreeSlot permanently retires a
+            // saturated row; ABA identity is never allowed to wrap.
+            e.generation += 1;
+            StoreName(e, name);
+            *out_generation = e.generation;
+        }
     }
-    const i32 slot = FindFreeSlot();
-    if (slot < 0)
+    if (table_full)
     {
-        // Table saturated — every named-pipe slot is in use. This
-        // IS an operational signal; surface once so an operator
-        // sees it before subsequent registrations start failing
-        // silently.
-        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+#if !defined(DUETOS_HOST_TEST)
         KLOG_ONCE_WARN("ipc/named-pipes", "registry full — server registration dropped");
+#endif
         return -1;
     }
-    NamedPipeEntry& e = g_table[slot];
-    e.in_use = true;
-    e.server_is_writer = server_is_writer;
-    e.pool_idx = pool_idx;
-    // Bump before publishing so every registration this slot has ever held
-    // owns a distinct non-zero generation. FindFreeSlot permanently retires a
-    // saturated row; ABA identity is never allowed to wrap.
-    e.generation += 1;
-    StoreName(e, name);
-    *out_generation = e.generation;
-    ::duetos::sync::SpinLockRelease(g_table_lock, flags);
     return slot;
 }
 
-bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_server_is_writer)
+bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* name, u32* out_pool_idx,
+                                  bool* out_server_is_writer)
 {
     if (name == nullptr || name[0] == '\0' || out_pool_idx == nullptr || out_server_is_writer == nullptr)
         return false;
 
-    auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
-    const i32 slot = FindByName(name);
+    TableLockGuard guard(g_table_lock);
+    const i32 slot = FindByScopedName(scope, name);
     if (slot < 0)
-    {
-        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
         return false;
-    }
     NamedPipeEntry& e = g_table[slot];
     const u32 pool_idx = e.pool_idx;
     const bool server_is_writer = e.server_is_writer;
@@ -161,8 +193,17 @@ bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_serve
         *out_pool_idx = pool_idx;
         *out_server_is_writer = server_is_writer;
     }
-    ::duetos::sync::SpinLockRelease(g_table_lock, flags);
     return retained;
+}
+
+i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation)
+{
+    return NamedPipeRegisterServerScoped(MakeGlobalNamedScope(), name, pool_idx, server_is_writer, out_generation);
+}
+
+bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_server_is_writer)
+{
+    return NamedPipeConnectClientScoped(MakeGlobalNamedScope(), name, out_pool_idx, out_server_is_writer);
 }
 
 void NamedPipeOnServerClose(i32 slot, u32 generation)
@@ -170,33 +211,29 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
     if (slot < 0 || static_cast<u32>(slot) >= kNamedPipeSlots)
         return;
 
-    auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
-    // Belt-and-braces post-guard: the bound was just verified in the
-    // early return above. Wild-store to a local `slot` between the
-    // check and this index would silently scribble outside g_table,
-    // overwriting the SpinLock storage or adjacent state. KASSERT
-    // catches it before the index hits the array.
-    KASSERT_WITH_VALUE(static_cast<u32>(slot) < kNamedPipeSlots, "ipc/named_pipes", "slot index oob after guard",
-                       static_cast<u64>(slot));
-    NamedPipeEntry& e = g_table[slot];
-    // Identity gate. `in_use` alone only rejects a replay against a
-    // still-free slot; the dangerous case is a slot that a DIFFERENT
-    // CreateNamedPipe has since recycled, where the teardown below
-    // would unregister a live name and drop a pool reference the
-    // caller never owned. The generation is the registry's only
-    // identity, so check it before touching anything.
-    if (!e.in_use || e.generation != generation)
+    u32 pool_idx = 0;
+    bool server_is_writer = false;
+    bool released_entry = false;
     {
-        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
-        return;
+        TableLockGuard guard(g_table_lock);
+#if !defined(DUETOS_HOST_TEST)
+        KASSERT_WITH_VALUE(static_cast<u32>(slot) < kNamedPipeSlots, "ipc/named_pipes", "slot index oob after guard",
+                           static_cast<u64>(slot));
+#endif
+        NamedPipeEntry& e = g_table[slot];
+        if (e.in_use && e.generation == generation)
+        {
+            pool_idx = e.pool_idx;
+            server_is_writer = e.server_is_writer;
+            e.in_use = false;
+            e.scope = {};
+            e.pool_idx = 0;
+            e.name[0] = '\0';
+            released_entry = true;
+        }
     }
-    const u32 pool_idx = e.pool_idx;
-    const bool server_is_writer = e.server_is_writer;
-    // Clear under the lock so a concurrent client lookup misses.
-    e.in_use = false;
-    e.pool_idx = 0;
-    e.name[0] = '\0';
-    ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+    if (!released_entry)
+        return;
 
     // Outside the lock: always release the registry-owned opposite-end
     // reference seeded by PipeAlloc. A connected client owns a distinct fresh
@@ -207,6 +244,15 @@ void NamedPipeOnServerClose(i32 slot, u32 generation)
     else
         ::duetos::ipc::PipeReleaseWrite(pool_idx);
 }
+
+#if defined(DUETOS_HOST_TEST)
+void NamedPipeHostReset()
+{
+    TableLockGuard guard(g_table_lock);
+    for (u32 i = 0; i < kNamedPipeSlots; ++i)
+        g_table[i] = {};
+}
+#else
 
 namespace
 {
@@ -421,5 +467,6 @@ void NamedPipeSelfTest()
     ::duetos::arch::SerialWrite(
         "[named-pipe-selftest] PASS (register + connected-ref balance + slot reuse + orphan cleanup + aba-replay)\n");
 }
+#endif
 
 } // namespace duetos::ipc

@@ -28,12 +28,20 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::win32
 {
 
 namespace
 {
+
+// Per-process Job quota out of the global kJobPoolCapacity (8) so no single
+// unprivileged process can exhaust the entire OS Job table.
+constexpr u32 kMaxJobsPerProcess = 4;
+constinit sync::SpinLock g_job_quota_lock{};
+constinit core::JobKey g_tracked_jobs[core::kJobPoolCapacity]{};
+constinit bool g_tracked_job_live[core::kJobPoolCapacity]{};
 
 constexpr u64 kJobInfoBasicAccounting = 1;
 constexpr u64 kJobInfoBasicProcessIdList = 3;
@@ -141,9 +149,40 @@ i64 SysJobCreate()
         return -1;
     }
 
+    const core::ProcessKey caller_key = core::ProcessKeySnapshot(process);
     core::JobKey key{};
-    if (!core::JobCreate(core::ProcessKeySnapshot(process), &key))
+    bool created = false;
+    {
+        sync::SpinLockGuard guard(g_job_quota_lock);
+        u32 owned_count = 0;
+        for (u32 i = 0; i < core::kJobPoolCapacity; ++i)
+        {
+            if (!g_tracked_job_live[i])
+                continue;
+            core::JobLifecycleSnapshot snap{};
+            if (!core::JobInspectLifecycle(g_tracked_jobs[i], &snap) || snap.state == core::JobState::Retired ||
+                snap.references == 0)
+            {
+                g_tracked_job_live[i] = false;
+                g_tracked_jobs[i] = {};
+                continue;
+            }
+            if (snap.owner == caller_key)
+                ++owned_count;
+        }
+        if (owned_count < kMaxJobsPerProcess && core::JobCreate(caller_key, &key))
+        {
+            if (key.slot < core::kJobPoolCapacity)
+            {
+                g_tracked_jobs[key.slot] = key;
+                g_tracked_job_live[key.slot] = true;
+            }
+            created = true;
+        }
+    }
+    if (!created)
         return -1;
+
     const u64 handle = MakeJobHandle(key);
     arch::SerialWrite("[win32/job] create handle=");
     arch::SerialWriteHex(handle);

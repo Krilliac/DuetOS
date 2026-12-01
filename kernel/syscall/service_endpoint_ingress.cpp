@@ -1,6 +1,7 @@
 #include "syscall/service_endpoint_ingress.h"
 
 #include "core/service_protocol_policy.h"
+#include "ipc/kfile.h"
 #include "ipc/kmessage_port.h"
 #include "ipc/versioned_payload.h"
 
@@ -1514,6 +1515,25 @@ void ExecuteExport(ServiceEndpointIngressState& state, const ServiceEndpointIngr
     {
         SetStatus(result, DUET_SERVICE_ENDPOINT_STATUS_RIGHTS_DENIED);
         return;
+    }
+    // Defense-in-depth against owner-bound KFile escape: a KFile with a raw
+    // Process* owner (such as KFileKind::DirSnapshot) cannot outlive its owning
+    // Process in an endpoint's ObjectTransferTable or a peer handle table.
+    if (type == ipc::KObjectType::File)
+    {
+        ipc::KObject* obj = ipc::HandleTableLookupRef(*caller.handles, static_cast<ipc::Handle>(request.object_handle),
+                                                      ipc::KObjectType::File, ipc::kHandleRightTransfer);
+        if (obj != nullptr)
+        {
+            const auto* kf = reinterpret_cast<const ipc::KFile*>(obj);
+            const bool owner_bound = (kf->owner != nullptr || kf->kind == ipc::KFileKind::DirSnapshot);
+            ipc::KObjectRelease(obj);
+            if (owner_bound)
+            {
+                SetStatus(result, DUET_SERVICE_ENDPOINT_STATUS_UNSUPPORTED);
+                return;
+            }
+        }
     }
     EndpointContext endpoint{};
     AbiStatus status = AcquireEndpoint(caller, request.endpoint_handle, ipc::kHandleRightWrite, &endpoint);
