@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "core/service_bootstrap_live.h"
 #include "fs/ramfs.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
@@ -415,7 +416,15 @@ void ServiceManagerStartAll()
             should_start = runtime.state == ServiceState::Stopped && !runtime.start_in_flight;
         }
         if (kManifest[i].autostart && should_start)
+        {
+            if (ServiceBootstrapLiveServiceActiveV1(kManifest[i].name))
+            {
+                KLOG_INFO_S("svc", "skipping legacy autostart; service active under bootstrap runtime", "name",
+                            kManifest[i].name);
+                continue;
+            }
             (void)ServiceStart(kManifest[i].name);
+        }
     }
 
     bool create_supervisor = false;

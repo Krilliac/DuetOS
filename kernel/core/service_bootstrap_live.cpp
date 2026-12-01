@@ -1,10 +1,14 @@
 #include "core/service_bootstrap_live.h"
+#include "core/service_bootstrap_activation.h"
 #include "core/service_control_platform.h"
 
 #if !defined(DUETOS_HOST_TEST)
+#include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "service-package/generated_boot_service_package_data.h"
+#include "time/timekeeper.h"
 #endif
 
 namespace duetos::core
@@ -16,8 +20,10 @@ namespace
 
 static_assert(generated::kBootServicePackageArtifactsResolved);
 static_assert(generated::kBootServicePackageAuthorityBound);
-static_assert(!generated::kBootServicePackageBootstrapPlansBound);
-static_assert(!generated::kBootServicePackageActivationReady);
+static_assert(generated::kBootServicePackageBootstrapPlansBound);
+static_assert(generated::kBootServicePackageProcessPublicationBound);
+static_assert(generated::kBootServicePackageEndpointReadinessBound);
+static_assert(generated::kBootServicePackageActivationReady);
 static_assert(generated::kBootServicePackageArtifactCount == kServiceBootstrapLiveServiceCapacityV1);
 static_assert(generated::kBootServicePackageTotalArtifactBytes <= kServiceBootstrapLiveTotalArtifactByteCapacityV1);
 static_assert(kServiceBootstrapLiveImageBytesPerServiceV1 % loader::kLoadPlanPageSize == 0);
@@ -31,6 +37,7 @@ struct ServiceBootstrapLiveStorageV1
     u32 generated_service_count;
     u32 allocation_count;
     u32 release_count;
+    u32 activated_process_count;
     ServiceBootstrapStageRuntimeV1 stage;
     loader::LoadImage images[kServiceBootstrapLiveServiceCapacityV1][kServiceBootstrapLiveBanksPerServiceV1];
     loader::LoadImagePage pages[kServiceBootstrapLiveServiceCapacityV1][kServiceBootstrapLiveBanksPerServiceV1]
@@ -365,6 +372,28 @@ ServiceBootstrapLiveStatusV1 ServiceBootstrapLiveInspectV1(ServiceBootstrapLiveS
 
     snapshot.staged_service_count = stage.ready_count;
     snapshot.stage_registry_identity = stage.registry_identity;
+    const u32 activated = __atomic_load_n(&g_service_bootstrap_live.activated_process_count, __ATOMIC_ACQUIRE);
+    if (activated > 0)
+    {
+        snapshot.activation_ready = 1;
+        snapshot.process_count = activated;
+        ServiceRuntimeActivationAuthorityV1 authority{};
+        if (ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) == ServiceRuntimeStatusV1::Ok &&
+            authority.lifecycle != nullptr)
+        {
+            u32 ready_count = 0;
+            for (u32 index = 0; index < stage.service_count; ++index)
+            {
+                const ServiceLifecycleInspectResult row = ServiceLifecycleBrokerInspectAt(authority.lifecycle, index);
+                if (row.status == ServiceLifecycleStatus::Ok && row.snapshot.phase == ServiceTransitionPhase::Running &&
+                    row.snapshot.ready)
+                {
+                    ++ready_count;
+                }
+            }
+            snapshot.published_endpoint_count = ready_count;
+        }
+    }
     *snapshot_out = snapshot;
     return ServiceBootstrapLiveStatusV1::CompatibilityRequired;
 }
@@ -515,6 +544,153 @@ const char* ServiceBootstrapLiveStatusNameV1(ServiceBootstrapLiveStatusV1 status
     }
     return "unknown";
 }
+
+#if !defined(DUETOS_HOST_TEST)
+void ServiceBootstrapLiveActivateAllV1()
+{
+    ServiceRuntimeV1* runtime = ServiceRuntimeKernelV1();
+    if (runtime == nullptr)
+    {
+        KLOG_WARN("svcboot", "activation skipped: runtime not published");
+        return;
+    }
+
+    ServiceRuntimeActivationAuthorityV1 authority{};
+    if (ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) != ServiceRuntimeStatusV1::Ok)
+    {
+        KLOG_WARN("svcboot", "activation skipped: authority bind failed");
+        return;
+    }
+
+    ServiceBootstrapStageSnapshotV1 stage{};
+    if (ServiceBootstrapStageInspectV1(authority.stage, &stage) != ServiceBootstrapStageStatus::Ok)
+    {
+        KLOG_WARN("svcboot", "activation skipped: stage inspect failed");
+        return;
+    }
+
+    // Bounded monotonic deadline + tick sleep rather than raw SchedYield()
+    // spins: on optimized/ThinLTO SMP builds the boot CPU's own runqueue can
+    // be empty while a newly activated dependency runs on an AP, causing raw
+    // SchedYield() loops to exhaust before the service runs MARK_READY.
+    constexpr u64 kReadyTimeoutNs = 5'000'000'000ULL;
+    constexpr u32 kReadyMaxSleeps = 500;
+
+    const ServiceManifestPlanV1& manifest_plan = authority.stage->package.manifest_plan;
+    if (manifest_plan.topological_count != stage.service_count ||
+        manifest_plan.topological_count > kServiceManifestMaximumServices)
+    {
+        KLOG_WARN("svcboot", "activation aborted: invalid topological plan");
+        return;
+    }
+
+    for (u32 topo_index = 0; topo_index < manifest_plan.topological_count; ++topo_index)
+    {
+        const u64 service_id = manifest_plan.topological_identities[topo_index];
+        ServiceLifecycleInspectResult inspect = ServiceLifecycleBrokerInspect(authority.lifecycle, service_id);
+        if (inspect.status != ServiceLifecycleStatus::Ok)
+        {
+            KLOG_WARN_V("svcboot", "activation aborted: lifecycle inspect failed", service_id);
+            return;
+        }
+
+        if (inspect.snapshot.dependency_mask != 0)
+        {
+            const u64 start_ns = time::MonotonicNs();
+            bool deps_ready = false;
+            for (u32 sleeps = 0; sleeps < kReadyMaxSleeps; ++sleeps)
+            {
+                deps_ready = true;
+                bool dep_failed = false;
+                for (u32 dep = 0; dep < stage.service_count; ++dep)
+                {
+                    if ((inspect.snapshot.dependency_mask & (1ULL << dep)) == 0)
+                        continue;
+                    ServiceLifecycleInspectResult dep_inspect =
+                        ServiceLifecycleBrokerInspectAt(authority.lifecycle, dep);
+                    if (dep_inspect.status != ServiceLifecycleStatus::Ok)
+                    {
+                        deps_ready = false;
+                        break;
+                    }
+                    if (dep_inspect.snapshot.phase == ServiceTransitionPhase::Exited ||
+                        dep_inspect.snapshot.phase == ServiceTransitionPhase::Failed)
+                    {
+                        deps_ready = false;
+                        dep_failed = true;
+                        break;
+                    }
+                    if (dep_inspect.snapshot.phase != ServiceTransitionPhase::Running || !dep_inspect.snapshot.ready)
+                    {
+                        deps_ready = false;
+                        break;
+                    }
+                }
+                if (deps_ready || dep_failed)
+                    break;
+                const u64 now_ns = time::MonotonicNs();
+                if (now_ns >= start_ns && (now_ns - start_ns) >= kReadyTimeoutNs)
+                    break;
+                sched::SchedSleepTicks(1);
+            }
+            if (!deps_ready)
+            {
+                KLOG_WARN_V("svcboot", "activation aborted: dependency readiness timeout", service_id);
+                return;
+            }
+        }
+
+        ServiceBootstrapActivationRequestV1 request{};
+        request.version = kServiceBootstrapActivationVersion1;
+        request.runtime = runtime;
+        request.service_identity = service_id;
+        request.expected_transition_generation = inspect.snapshot.transition_generation;
+        request.now_ns = time::MonotonicNs();
+
+        const ServiceBootstrapActivationResultV1 result = ServiceBootstrapActivateV1(request);
+        if (result.status != ServiceBootstrapActivationStatusV1::Ok)
+        {
+            KLOG_WARN_S("svcboot", "activation failed", "status",
+                        ServiceBootstrapActivationStatusNameV1(result.status));
+            return;
+        }
+        __atomic_fetch_add(&g_service_bootstrap_live.activated_process_count, 1u, __ATOMIC_RELEASE);
+    }
+
+    KLOG_INFO("svcboot", "all boot services activated");
+}
+
+bool ServiceBootstrapLiveServiceActiveV1(const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    ServiceRuntimeV1* runtime = ServiceRuntimeKernelV1();
+    if (runtime == nullptr)
+        return false;
+    ServiceRuntimeActivationAuthorityV1 authority{};
+    if (ServiceRuntimeBindActivationAuthorityV1(runtime, &authority) != ServiceRuntimeStatusV1::Ok ||
+        authority.stage == nullptr || authority.lifecycle == nullptr)
+    {
+        return false;
+    }
+    const auto& document = authority.stage->package.manifest_plan.document;
+    for (u32 index = 0; index < document.service_count; ++index)
+    {
+        const ServiceManifestServiceV1& svc = document.services[index];
+        u32 len = 0;
+        while (name[len] != '\0' && len < svc.name_length && static_cast<u8>(name[len]) == svc.name[len])
+            ++len;
+        if (name[len] != '\0' || len != svc.name_length)
+            continue;
+        const ServiceLifecycleInspectResult row = ServiceLifecycleBrokerInspectAt(authority.lifecycle, index);
+        if (row.status != ServiceLifecycleStatus::Ok)
+            return false;
+        return row.snapshot.phase == ServiceTransitionPhase::Starting ||
+               row.snapshot.phase == ServiceTransitionPhase::Running;
+    }
+    return false;
+}
+#endif
 
 const char* ServiceBootstrapLiveRestageStatusNameV1(ServiceBootstrapLiveRestageStatusV1 status)
 {
