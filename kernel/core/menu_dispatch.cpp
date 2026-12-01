@@ -14,7 +14,7 @@
  *            target is the separate generation-tagged identity)
  *   20..25   window system menu — restore, move, size, minimize,
  *            maximize, close. target uses that same identity.
- *   30..33   Files-app row context menu — open, rename (GAP),
+ *   30..33   Files-app row context menu — open, rename,
  *            delete, properties. ctx = row index.
  *   34..39   Files-app row context menu (extended FAT32) —
  *            refresh, new file, new folder, plus the shared
@@ -63,6 +63,7 @@
 #include "power/reboot.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "security/auth.h"
 #include "security/login.h"
 #include "util/types.h"
 
@@ -546,7 +547,15 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
     }
     case 63: // DEBUGGER — no ThemeRole; raise the kernel debugger
              // app's own-registered window via its handle accessor.
+             // Admin-gated to prevent non-admin KASLR / kernel-memory leaks.
     {
+        if (!duetos::core::AuthIsAdmin())
+        {
+            duetos::drivers::video::NotifyShowKind("debugger requires admin",
+                                                   duetos::drivers::video::NotifyKind::Warning);
+            SerialWrite("[ui] debugger open denied (non-admin)\n");
+            break;
+        }
         const auto h = duetos::apps::dbg::DbgWindow();
         if (h != duetos::drivers::video::kWindowInvalid)
         {

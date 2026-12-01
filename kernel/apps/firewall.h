@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/files_filter.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
 
@@ -42,15 +43,37 @@ bool FirewallSelfTestPassed();
 /// Called from the boot-time mouse-reader thread on every
 /// motion packet. Edge-detects left-button press / release
 /// internally and dispatches MouseMove / MouseDown / MouseUp
-/// into the WidgetGroup so AppButton hover state tracks the
-/// cursor on tactility themes. The raw firewall content
-/// (defaults / stats / multi-column tables for rules /
-/// conntrack / denials) stays raw paint (carve-out) — AppPanel
-/// / AppListRow / AppLabel have no multi-column / section-
-/// header / per-row colour model. The content has no per-row
-/// click semantics in v0; rule editing is gated to the kernel
-/// shell with `kCapNetAdmin`. No-op before FirewallInit has
-/// wired a window.
+/// into the WidgetGroup so toolbar RFRSH + read-only section tabs
+/// track hover / clicks across all themes. Content remains
+/// strictly read-only; rule editing is gated to the kernel shell
+/// with `kCapNetAdmin`. No-op before FirewallInit has wired a
+/// window.
 void FirewallMouseInput(duetos::u32 cursor_x, duetos::u32 cursor_y, duetos::u8 button_mask);
+
+/// Read-only section views selectable via the Firewall toolbar tabs.
+enum class FirewallTab : duetos::u8
+{
+    All = 0,
+    Rules = 1,
+    Conntrack = 2,
+    Denials = 3,
+    kCount = 4,
+};
+
+/// Toolbar geometry shared between kernel paint/hit-test and host tests.
+inline constexpr duetos::u32 kFwToolbarTabCount = static_cast<duetos::u32>(FirewallTab::kCount);
+inline constexpr duetos::u32 kFwBtnWidths[1U + kFwToolbarTabCount] = {52U, 36U, 52U, 82U, 66U};
+inline constexpr duetos::u32 kFwBtnGap = 4U;
+inline constexpr duetos::u32 kFwSectionGap = 8U;
+
+constexpr duetos::u32 FirewallToolbarButtonX(duetos::u32 client_x, duetos::u32 pad_x, duetos::u32 btn_index)
+{
+    duetos::u32 x = client_x + pad_x;
+    for (duetos::u32 i = 0; i < btn_index && i < (1U + kFwToolbarTabCount); ++i)
+    {
+        x += kFwBtnWidths[i] + ((i == 0U) ? kFwSectionGap : kFwBtnGap);
+    }
+    return x;
+}
 
 } // namespace duetos::apps::firewall

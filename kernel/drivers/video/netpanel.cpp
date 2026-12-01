@@ -1,10 +1,13 @@
 #include "drivers/video/netpanel.h"
 
 #include "drivers/net/net.h"
-#include "net/stack.h"
+#include "drivers/video/chrome_text.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
+#include "net/stack.h"
 
 namespace duetos::drivers::video
 {
@@ -72,9 +75,34 @@ constinit u32 g_renew_h = 0;
 
 // --- Tiny string helpers ---
 
-void WriteAt(u32 x, u32 y, const char* s, u32 fg, u32 bg)
+OverlayFrostedThemeInput BuildNetPanelThemeInput(const Theme& th)
 {
-    FramebufferDrawString(x, y, s, fg, bg);
+    return OverlayFrostedThemeInput{
+        .tactility_enabled = ThemeTactilityEffective(),
+        .surface_radius = th.surface_radius,
+        .glass_alpha = th.glass_alpha,
+        .sheen_alpha = th.sheen_alpha,
+        .hover_lift_alpha = th.hover_lift_alpha,
+        .shadow_intensity_active = th.shadow_intensity_active,
+        .surface_bg = th.taskbar_bg,
+        .surface_border = th.taskbar_border,
+        .surface_fg = th.taskbar_fg,
+        .accent = th.taskbar_accent,
+        .accent_peer = th.accent_peer,
+    };
+}
+
+void WriteAt(u32 x, u32 y, const char* s, u32 fg, u32 bg, bool use_chrome = false,
+             ChromeTextWeight weight = ChromeTextWeight::Regular)
+{
+    if (use_chrome)
+    {
+        ChromeTextDraw(ChromeTextRole::Caption, x, y, s, fg, bg, weight);
+    }
+    else
+    {
+        FramebufferDrawString(x, y, s, fg, bg);
+    }
 }
 
 u32 FormatU64Dec(u64 v, char* buf, u32 cap)
@@ -127,16 +155,27 @@ u32 FormatIpv4(duetos::net::Ipv4Address ip, char* buf, u32 cap)
 }
 
 // Place an "IP: a.b.c.d" line.
-void DrawLabelValue(u32 x, u32 y, const char* label, const char* value, u32 bg)
+void DrawLabelValue(u32 x, u32 y, const char* label, const char* value, u32 bg, u32 dim_rgb, u32 ink_rgb,
+                    bool use_chrome)
 {
-    WriteAt(x, y, label, kDimRgb, bg);
-    const u32 lw = 0;
-    (void)lw;
-    // Label is fixed-width 4 chars (8 px each = 32 px) + 8 px gap.
-    u32 i = 0;
-    while (label[i] != '\0')
-        ++i;
-    WriteAt(x + i * 8 + 8, y, value, g_ink_rgb, bg);
+    WriteAt(x, y, label, dim_rgb, bg, use_chrome);
+    u32 offset = 0u;
+    if (use_chrome)
+    {
+        offset = ChromeTextMeasure(ChromeTextRole::Caption, label) + 8u;
+        if (offset < 32u)
+        {
+            offset = 32u;
+        }
+    }
+    else
+    {
+        u32 i = 0u;
+        while (label[i] != '\0')
+            ++i;
+        offset = i * 8u + 8u;
+    }
+    WriteAt(x + offset, y, value, ink_rgb, bg, use_chrome);
 }
 
 bool Ipv4IsZero(duetos::net::Ipv4Address ip)
@@ -212,23 +251,31 @@ u32 ComputeFullHeight()
     return h;
 }
 
-void DrawHeader(u32 ax, u32 ay, u32 w, const char* title)
+void DrawHeader(u32 ax, u32 ay, u32 w, const char* title, const OverlayFrostedPalette& pal)
 {
-    FramebufferFillRect(ax + kMargin, ay + kMargin, w - kMargin * 2, 22, g_header_rgb);
-    const u32 tw = 0;
-    (void)tw;
-    u32 nlen = 0;
-    while (title[nlen] != '\0')
-        ++nlen;
-    const u32 tx = ax + kMargin + 6;
-    const u32 ty = ay + kMargin + (22 - 8) / 2;
+    const u32 hx = ax + kMargin;
+    const u32 hy = ay + kMargin;
+    const u32 hw = w - kMargin * 2;
+    if (pal.aurora_glass)
+    {
+        const u32 hdr_bg = BlendOver(pal.surface_rgb, pal.accent_rgb, pal.is_light ? 36u : 52u);
+        FramebufferFillRoundRect(hx, hy, hw, 22u, 6u, hdr_bg);
+        const u32 th = ChromeTextRoleHeight(ChromeTextRole::Caption);
+        const u32 ty = hy + (22u > th ? (22u - th) / 2u : 0u);
+        WriteAt(hx + 8u, ty, title, pal.ink_rgb, hdr_bg, true, ChromeTextWeight::Bold);
+        return;
+    }
+    FramebufferFillRect(hx, hy, hw, 22u, g_header_rgb);
+    const u32 tx = hx + 6u;
+    const u32 ty = hy + (22u - 8u) / 2u;
     WriteAt(tx, ty, title, g_ink_rgb, g_header_rgb);
 }
 
 void DrawPreview()
 {
-    const u8 atlas_opacity =
-        ThemeTactilityEffective() ? ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active) : u8{0};
+    const Theme& th = ThemeCurrent();
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildNetPanelThemeInput(th));
+    const u8 atlas_opacity = ThemeTactilityEffective() ? ThemeIntensityEffective(th.shadow_intensity_active) : u8{0};
     if (atlas_opacity > 0)
     {
         RenderSoftShadow(static_cast<i32>(g_ax), static_cast<i32>(g_ay), kPreviewW, kPreviewH, 12U, atlas_opacity,
@@ -238,12 +285,32 @@ void DrawPreview()
     {
         FramebufferDropShadow(g_ax, g_ay, kPreviewW, kPreviewH, 4, 0x60);
     }
-    FramebufferFillRectGradient(g_ax, g_ay, kPreviewW, kPreviewH, LightenRgb(g_body_rgb, 14), g_body_rgb);
-    if (kPreviewW > 4)
+
+    const u32 text_bg = pal.aurora_glass ? pal.surface_rgb : g_body_rgb;
+    const u32 ink = pal.aurora_glass ? pal.ink_rgb : g_ink_rgb;
+    const u32 dim = pal.aurora_glass ? pal.muted_ink_rgb : kDimRgb;
+    const u32 online_rgb = pal.aurora_glass ? pal.success_rgb : kAccentRgb;
+    const u32 warn_rgb = pal.aurora_glass ? pal.warning_rgb : kWarnRgb;
+
+    if (pal.aurora_glass)
     {
-        FramebufferFillRect(g_ax + 2, g_ay + 1, kPreviewW - 4, 1, LightenRgb(g_body_rgb, 36));
+        const u32 radius = (pal.corner_radius > 10u) ? 10u : pal.corner_radius;
+        FramebufferApplyBackdropBlur(g_ax, g_ay, kPreviewW, kPreviewH, 5u, 2u, pal.glass_argb, radius);
+        FramebufferDrawRoundRect(g_ax, g_ay, kPreviewW, kPreviewH, radius, pal.border_rgb);
+        if (kPreviewW > 2u * radius)
+        {
+            FramebufferBlendFill(g_ax + radius, g_ay + 1u, kPreviewW - 2u * radius, 1u, pal.sheen_argb);
+        }
     }
-    FramebufferDrawRect(g_ax, g_ay, kPreviewW, kPreviewH, g_border_rgb, 1);
+    else
+    {
+        FramebufferFillRectGradient(g_ax, g_ay, kPreviewW, kPreviewH, LightenRgb(g_body_rgb, 14), g_body_rgb);
+        if (kPreviewW > 4)
+        {
+            FramebufferFillRect(g_ax + 2, g_ay + 1, kPreviewW - 4, 1, LightenRgb(g_body_rgb, 36));
+        }
+        FramebufferDrawRect(g_ax, g_ay, kPreviewW, kPreviewH, g_border_rgb, 1);
+    }
 
     const auto ipv4 = ActiveIpv4Config();
     const NicPanelPresence presence = ReadNicPanelPresence();
@@ -253,17 +320,23 @@ void DrawPreview()
     const u32 dot = 8;
     const u32 dot_x = g_ax + 10;
     const u32 dot_y = g_ay + 10;
-    FramebufferFillRect(dot_x, dot_y, dot, dot,
-                        !presence.discovered || !presence.driver_online ? kDimRgb
-                        : online                                        ? kAccentRgb
-                                                                        : kWarnRgb);
+    const u32 dot_rgb = !presence.discovered || !presence.driver_online ? dim : (online ? online_rgb : warn_rgb);
+    if (pal.aurora_glass)
+    {
+        FramebufferFillRoundRect(dot_x, dot_y, dot, dot, 4u, dot_rgb);
+    }
+    else
+    {
+        FramebufferFillRect(dot_x, dot_y, dot, dot, dot_rgb);
+    }
 
     const char* status = !presence.discovered      ? "OFFLINE (no NIC)"
                          : !presence.driver_online ? "OFFLINE (no driver)"
                          : !presence.link_up       ? "OFFLINE (link down)"
                          : online                  ? "CONNECTED"
                                                    : "PENDING (DHCP)";
-    WriteAt(g_ax + 26, g_ay + 10, status, g_ink_rgb, g_body_rgb);
+    WriteAt(g_ax + 26, g_ay + 9, status, ink, text_bg, pal.aurora_glass,
+            pal.aurora_glass ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
 
     // IP line below.
     char buf[24];
@@ -281,27 +354,36 @@ void DrawPreview()
         for (u32 i = 0; ipbuf[i] != '\0' && off + 1 < sizeof(buf); ++i)
             buf[off++] = ipbuf[i];
         buf[off] = '\0';
-        WriteAt(g_ax + 10, g_ay + 28, buf, g_ink_rgb, g_body_rgb);
+        WriteAt(g_ax + 10, g_ay + 26, buf, ink, text_bg, pal.aurora_glass);
     }
     else
     {
-        WriteAt(g_ax + 10, g_ay + 28, "click for details", kDimRgb, g_body_rgb);
+        WriteAt(g_ax + 10, g_ay + 26, "click for details", dim, text_bg, pal.aurora_glass);
     }
 
     // Hint at the bottom that clicking expands.
-    WriteAt(g_ax + 10, g_ay + 42, "click to expand", kDimRgb, g_body_rgb);
+    WriteAt(g_ax + 10, g_ay + 40, "click to expand", dim, text_bg, pal.aurora_glass);
 }
 
-void DrawWirelessSection(u32 ax, u32& y, u32 w)
+void DrawWirelessSection(u32 ax, u32& y, u32 w, const OverlayFrostedPalette& pal)
 {
-    WriteAt(ax + kMargin, y, "WIRELESS", kAccentRgb, g_body_rgb);
+    const bool use_chrome = pal.aurora_glass;
+    const u32 bg = use_chrome ? pal.surface_rgb : g_body_rgb;
+    const u32 ink = use_chrome ? pal.ink_rgb : g_ink_rgb;
+    const u32 dim = use_chrome ? pal.muted_ink_rgb : kDimRgb;
+    const u32 accent = use_chrome ? pal.accent_rgb : kAccentRgb;
+    const u32 ok_rgb = use_chrome ? pal.success_rgb : kAccentRgb;
+    const u32 warn_rgb = use_chrome ? pal.warning_rgb : kWarnRgb;
+
+    WriteAt(ax + kMargin, y, "WIRELESS", accent, bg, use_chrome,
+            use_chrome ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
     y += 12;
     const auto wifi = duetos::drivers::net::WirelessStatusRead();
     if (wifi.adapters_detected == 0)
     {
-        WriteAt(ax + kMargin, y, "  no wireless adapter", kDimRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  no wireless adapter", dim, bg, use_chrome);
         y += kRowH;
-        WriteAt(ax + kMargin, y, "  (use wired below)", kDimRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  (use wired below)", dim, bg, use_chrome);
         y += kRowH;
         (void)w;
         return;
@@ -319,25 +401,34 @@ void DrawWirelessSection(u32 ax, u32& y, u32 w)
     while (*p != '\0' && off + 1 < sizeof(line))
         line[off++] = *p++;
     line[off] = '\0';
-    WriteAt(ax + kMargin, y, line, g_ink_rgb, g_body_rgb);
+    WriteAt(ax + kMargin, y, line, ink, bg, use_chrome);
     y += kRowH;
     if (wifi.drivers_online > 0)
     {
-        WriteAt(ax + kMargin, y, "  driver shell online", kAccentRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  driver shell online", ok_rgb, bg, use_chrome);
         y += kRowH;
-        WriteAt(ax + kMargin, y, "  (firmware loader pending)", kDimRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  (firmware loader pending)", dim, bg, use_chrome);
         y += kRowH;
     }
     else
     {
-        WriteAt(ax + kMargin, y, "  no wireless driver online", kWarnRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  no wireless driver online", warn_rgb, bg, use_chrome);
         y += kRowH;
     }
 }
 
-void DrawWiredSection(u32 ax, u32& y)
+void DrawWiredSection(u32 ax, u32& y, const OverlayFrostedPalette& pal)
 {
-    WriteAt(ax + kMargin, y, "WIRED", kAccentRgb, g_body_rgb);
+    const bool use_chrome = pal.aurora_glass;
+    const u32 bg = use_chrome ? pal.surface_rgb : g_body_rgb;
+    const u32 ink = use_chrome ? pal.ink_rgb : g_ink_rgb;
+    const u32 dim = use_chrome ? pal.muted_ink_rgb : kDimRgb;
+    const u32 accent = use_chrome ? pal.accent_rgb : kAccentRgb;
+    const u32 ok_rgb = use_chrome ? pal.success_rgb : kAccentRgb;
+    const u32 warn_rgb = use_chrome ? pal.warning_rgb : kWarnRgb;
+
+    WriteAt(ax + kMargin, y, "WIRED", accent, bg, use_chrome,
+            use_chrome ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
     y += 12;
     const u64 nics = duetos::drivers::net::NicCount();
     bool printed = false;
@@ -351,7 +442,6 @@ void DrawWiredSection(u32 ax, u32& y)
             duetos::drivers::net::nic_ids::NicFamilyLooksWireless(nic.family))
             continue;
         printed = true;
-        // Heading: "  net0  Intel e1000-82540em"
         u32 off = 0;
         const char* p = "  net";
         while (*p != '\0' && off + 1 < sizeof(buf))
@@ -366,54 +456,54 @@ void DrawWiredSection(u32 ax, u32& y)
             for (u32 j = 0; nic.vendor[j] != '\0' && off + 1 < sizeof(buf); ++j)
                 buf[off++] = nic.vendor[j];
         buf[off] = '\0';
-        WriteAt(ax + kMargin, y, buf, g_ink_rgb, g_body_rgb);
-        // Right-aligned link badge.
+        WriteAt(ax + kMargin, y, buf, ink, bg, use_chrome);
         const char* link = nic.link_up ? "UP" : "DOWN";
-        const u32 link_w = (nic.link_up ? 2 : 4) * 8;
+        const u32 link_w = use_chrome ? ChromeTextMeasure(ChromeTextRole::Caption, link, ChromeTextWeight::Bold)
+                                      : ((nic.link_up ? 2u : 4u) * 8u);
         const u32 link_x = ax + kFullW - kMargin - link_w;
-        WriteAt(link_x, y, link, nic.link_up ? kAccentRgb : kDimRgb, g_body_rgb);
+        WriteAt(link_x, y, link, nic.link_up ? ok_rgb : dim, bg, use_chrome,
+                use_chrome ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
         y += kRowH;
 
-        // ip / gateway / dns rows.
         const auto ipv4 = duetos::net::InterfaceIpv4ConfigRead(static_cast<u32>(i));
         char ipbuf[20];
         FormatIpv4(ipv4.address, ipbuf, sizeof(ipbuf));
         if (Ipv4IsZero(ipv4.address))
-            DrawLabelValue(ax + kMargin + 16, y, "ip ", "(no lease yet)", g_body_rgb);
+            DrawLabelValue(ax + kMargin + 16, y, "ip ", "(no lease yet)", bg, dim, ink, use_chrome);
         else
-            DrawLabelValue(ax + kMargin + 16, y, "ip ", ipbuf, g_body_rgb);
+            DrawLabelValue(ax + kMargin + 16, y, "ip ", ipbuf, bg, dim, ink, use_chrome);
         y += kRowH;
 
         if (ipv4.source != duetos::net::Ipv4ConfigSource::None)
         {
             if (Ipv4IsZero(ipv4.gateway))
-                DrawLabelValue(ax + kMargin + 16, y, "gw ", "(none)", g_body_rgb);
+                DrawLabelValue(ax + kMargin + 16, y, "gw ", "(none)", bg, dim, ink, use_chrome);
             else
             {
                 FormatIpv4(ipv4.gateway, ipbuf, sizeof(ipbuf));
-                DrawLabelValue(ax + kMargin + 16, y, "gw ", ipbuf, g_body_rgb);
+                DrawLabelValue(ax + kMargin + 16, y, "gw ", ipbuf, bg, dim, ink, use_chrome);
             }
             y += kRowH;
             if (Ipv4IsZero(ipv4.dns))
-                DrawLabelValue(ax + kMargin + 16, y, "dns", "(none)", g_body_rgb);
+                DrawLabelValue(ax + kMargin + 16, y, "dns", "(none)", bg, dim, ink, use_chrome);
             else
             {
                 FormatIpv4(ipv4.dns, ipbuf, sizeof(ipbuf));
-                DrawLabelValue(ax + kMargin + 16, y, "dns", ipbuf, g_body_rgb);
+                DrawLabelValue(ax + kMargin + 16, y, "dns", ipbuf, bg, dim, ink, use_chrome);
             }
             y += kRowH;
         }
         else
         {
-            WriteAt(ax + kMargin + 16, y, "no DHCP lease — try RENEW", kWarnRgb, g_body_rgb);
+            WriteAt(ax + kMargin + 16, y, "no DHCP lease - try RENEW", warn_rgb, bg, use_chrome);
             y += kRowH;
-            y += kRowH; // keep section heights consistent
+            y += kRowH;
         }
         y += 4;
     }
     if (!printed)
     {
-        WriteAt(ax + kMargin, y, "  no wired adapter", kDimRgb, g_body_rgb);
+        WriteAt(ax + kMargin, y, "  no wired adapter", dim, bg, use_chrome);
         y += kRowH;
     }
 }
@@ -421,8 +511,9 @@ void DrawWiredSection(u32 ax, u32& y)
 void DrawFull()
 {
     g_height = ComputeFullHeight();
-    const u8 atlas_opacity =
-        ThemeTactilityEffective() ? ThemeIntensityEffective(ThemeCurrent().shadow_intensity_active) : u8{0};
+    const Theme& th = ThemeCurrent();
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildNetPanelThemeInput(th));
+    const u8 atlas_opacity = ThemeTactilityEffective() ? ThemeIntensityEffective(th.shadow_intensity_active) : u8{0};
     if (atlas_opacity > 0)
     {
         RenderSoftShadow(static_cast<i32>(g_ax), static_cast<i32>(g_ay), kFullW, g_height, 16U, atlas_opacity,
@@ -432,14 +523,35 @@ void DrawFull()
     {
         FramebufferDropShadow(g_ax, g_ay, kFullW, g_height, 4, 0x60);
     }
-    FramebufferFillRectGradient(g_ax, g_ay, kFullW, g_height, LightenRgb(g_body_rgb, 14), g_body_rgb);
-    if (kFullW > 4)
-    {
-        FramebufferFillRect(g_ax + 2, g_ay + 1, kFullW - 4, 1, LightenRgb(g_body_rgb, 36));
-    }
-    FramebufferDrawRect(g_ax, g_ay, kFullW, g_height, g_border_rgb, 1);
 
-    DrawHeader(g_ax, g_ay, kFullW, "NETWORK");
+    const bool use_chrome = pal.aurora_glass;
+    const u32 text_bg = use_chrome ? pal.surface_rgb : g_body_rgb;
+    const u32 ink = use_chrome ? pal.ink_rgb : g_ink_rgb;
+    const u32 dim = use_chrome ? pal.muted_ink_rgb : kDimRgb;
+    const u32 ok_rgb = use_chrome ? pal.success_rgb : kAccentRgb;
+    const u32 warn_rgb = use_chrome ? pal.warning_rgb : kWarnRgb;
+
+    if (pal.aurora_glass)
+    {
+        const u32 radius = pal.corner_radius;
+        FramebufferApplyBackdropBlur(g_ax, g_ay, kFullW, g_height, 5u, 2u, pal.glass_argb, radius);
+        FramebufferDrawRoundRect(g_ax, g_ay, kFullW, g_height, radius, pal.border_rgb);
+        if (kFullW > 2u * radius)
+        {
+            FramebufferBlendFill(g_ax + radius, g_ay + 1u, kFullW - 2u * radius, 1u, pal.sheen_argb);
+        }
+    }
+    else
+    {
+        FramebufferFillRectGradient(g_ax, g_ay, kFullW, g_height, LightenRgb(g_body_rgb, 14), g_body_rgb);
+        if (kFullW > 4)
+        {
+            FramebufferFillRect(g_ax + 2, g_ay + 1, kFullW - 4, 1, LightenRgb(g_body_rgb, 36));
+        }
+        FramebufferDrawRect(g_ax, g_ay, kFullW, g_height, g_border_rgb, 1);
+    }
+
+    DrawHeader(g_ax, g_ay, kFullW, "NETWORK", pal);
     u32 y = g_ay + kMargin + 22 + 6;
 
     // Connection summary line.
@@ -447,22 +559,28 @@ void DrawFull()
     const NicPanelPresence presence = ReadNicPanelPresence();
     const bool online = presence.link_up && ipv4.source != duetos::net::Ipv4ConfigSource::None;
     const u32 dot = 10;
-    FramebufferFillRect(g_ax + kMargin, y + 2, dot, dot,
-                        !presence.discovered || !presence.driver_online ? kDimRgb
-                        : online                                        ? kAccentRgb
-                                                                        : kWarnRgb);
-    const char* status = !presence.discovered      ? "OFFLINE — no NIC discovered"
-                         : !presence.driver_online ? "OFFLINE — no driver online"
-                         : !presence.link_up       ? "OFFLINE — link down"
+    const u32 dot_rgb = !presence.discovered || !presence.driver_online ? dim : (online ? ok_rgb : warn_rgb);
+    if (pal.aurora_glass)
+    {
+        FramebufferFillRoundRect(g_ax + kMargin, y + 2, dot, dot, 5u, dot_rgb);
+    }
+    else
+    {
+        FramebufferFillRect(g_ax + kMargin, y + 2, dot, dot, dot_rgb);
+    }
+    const char* status = !presence.discovered      ? "OFFLINE - no NIC discovered"
+                         : !presence.driver_online ? "OFFLINE - no driver online"
+                         : !presence.link_up       ? "OFFLINE - link down"
                          : online                  ? "CONNECTED"
-                                                   : "PENDING — waiting for DHCP";
-    WriteAt(g_ax + kMargin + dot + 6, y + 2, status, g_ink_rgb, g_body_rgb);
+                                                   : "PENDING - waiting for DHCP";
+    WriteAt(g_ax + kMargin + dot + 6, y + 1, status, ink, text_bg, use_chrome,
+            use_chrome ? ChromeTextWeight::Bold : ChromeTextWeight::Regular);
     y += kRowH + 4;
     if (online)
     {
         char ipbuf[20];
         FormatIpv4(ipv4.address, ipbuf, sizeof(ipbuf));
-        DrawLabelValue(g_ax + kMargin + dot + 6, y, "IP ", ipbuf, g_body_rgb);
+        DrawLabelValue(g_ax + kMargin + dot + 6, y, "IP ", ipbuf, text_bg, dim, ink, use_chrome);
         y += kRowH;
     }
     else
@@ -471,10 +589,10 @@ void DrawFull()
     }
     y += kSectionGap;
 
-    DrawWirelessSection(g_ax, y, kFullW);
+    DrawWirelessSection(g_ax, y, kFullW, pal);
     y += kSectionGap;
 
-    DrawWiredSection(g_ax, y);
+    DrawWiredSection(g_ax, y, pal);
     y += kSectionGap;
 
     // Renew button anchored to the bottom-right.
@@ -484,13 +602,32 @@ void DrawFull()
     g_renew_y = g_ay + g_height - kMargin - btn_h;
     g_renew_w = btn_w;
     g_renew_h = btn_h;
-    FramebufferFillRect(g_renew_x, g_renew_y, btn_w, btn_h, g_button_rgb);
-    FramebufferDrawRect(g_renew_x, g_renew_y, btn_w, btn_h, g_border_rgb, 1);
-    const u32 lbl_w = 5 * 8; // "RENEW"
-    WriteAt(g_renew_x + (btn_w - lbl_w) / 2, g_renew_y + (btn_h - 8) / 2, "RENEW", g_ink_rgb, g_button_rgb);
-
-    // Hint to the left of the button.
-    WriteAt(g_ax + kMargin, g_renew_y + (btn_h - 8) / 2, "click outside to close", kDimRgb, g_body_rgb);
+    if (pal.aurora_glass)
+    {
+        u32 cur_x = 0u;
+        u32 cur_y = 0u;
+        CursorPosition(&cur_x, &cur_y);
+        const bool hov = NetPanelRenewButtonContains(cur_x, cur_y);
+        const u32 btn_bg = hov ? BlendOver(pal.accent_rgb, 0x00FFFFFFu, 28u) : pal.accent_rgb;
+        const u32 btn_fg = OverlayContrastInk(btn_bg);
+        FramebufferFillRoundRect(g_renew_x, g_renew_y, btn_w, btn_h, 6u, btn_bg);
+        FramebufferDrawRoundRect(g_renew_x, g_renew_y, btn_w, btn_h, 6u, hov ? pal.ink_rgb : pal.border_rgb);
+        const u32 lbl_w = ChromeTextMeasure(ChromeTextRole::Caption, "RENEW", ChromeTextWeight::Bold);
+        const u32 lbl_h = ChromeTextRoleHeight(ChromeTextRole::Caption);
+        WriteAt(g_renew_x + (btn_w > lbl_w ? (btn_w - lbl_w) / 2u : 4u),
+                g_renew_y + (btn_h > lbl_h ? (btn_h - lbl_h) / 2u : 2u), "RENEW", btn_fg, btn_bg, true,
+                ChromeTextWeight::Bold);
+        WriteAt(g_ax + kMargin, g_renew_y + (btn_h > lbl_h ? (btn_h - lbl_h) / 2u : 2u), "click outside to close", dim,
+                text_bg, true);
+    }
+    else
+    {
+        FramebufferFillRect(g_renew_x, g_renew_y, btn_w, btn_h, g_button_rgb);
+        FramebufferDrawRect(g_renew_x, g_renew_y, btn_w, btn_h, g_border_rgb, 1);
+        const u32 lbl_w = 5 * 8; // "RENEW"
+        WriteAt(g_renew_x + (btn_w - lbl_w) / 2, g_renew_y + (btn_h - 8) / 2, "RENEW", g_ink_rgb, g_button_rgb);
+        WriteAt(g_ax + kMargin, g_renew_y + (btn_h - 8) / 2, "click outside to close", kDimRgb, g_body_rgb);
+    }
 }
 
 } // namespace
@@ -519,9 +656,14 @@ void NetPanelOpen(u32 ax, u32 ay, NetPanelMode mode)
 
 void NetPanelClose()
 {
+    const bool was_open = (g_mode != NetPanelMode::Closed);
     g_mode = NetPanelMode::Closed;
     g_height = 0;
     g_renew_x = g_renew_y = g_renew_w = g_renew_h = 0;
+    if (was_open)
+    {
+        FramebufferDropSnapshot();
+    }
 }
 
 NetPanelMode NetPanelCurrentMode()

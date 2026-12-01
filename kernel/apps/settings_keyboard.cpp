@@ -5,6 +5,7 @@
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -58,38 +59,52 @@ AppLabel& KbdFooter()
     return g_settings_keyboard.chain.tail.head;
 }
 
-void BindSettingsKeyboardOnce()
+constexpr u32 kKbdHeaderH = 14U;
+constexpr u32 kKbdFooterH = 12U;
+constexpr u32 kKbdTotalH = 188U;
+
+AppThemeSurface KeyboardSurface()
 {
     const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void KeyboardBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
+{
+    *body_y0 = y + kKbdHeaderH + 2U;
+    *body_y1 = (h > kKbdFooterH + 2U) ? (y + h - kKbdFooterH - 2U) : y;
+    *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
+}
+
+void BindSettingsKeyboardOnce()
+{
+    const AppThemeSurface surf = KeyboardSurface();
 
     AppLabel& h = KbdHeader();
     h.text = g_kbd_header;
     h.role = ChromeTextRole::Title;
     h.weight = ChromeTextWeight::Bold;
-    h.fg_rgb = fg;
-    h.bg_rgb = bg;
+    h.fg_rgb = surf.fg;
+    h.bg_rgb = surf.bg;
     h.align_left = true;
 
     AppLabel& f = KbdFooter();
     f.text = g_kbd_footer;
     f.role = ChromeTextRole::Caption;
     f.weight = ChromeTextWeight::Regular;
-    f.fg_rgb = dim;
-    f.bg_rgb = bg;
+    f.fg_rgb = surf.footer_fg;
+    f.bg_rgb = surf.bg;
     f.align_left = true;
     g_settings_keyboard_bound = true;
 }
 
 void RebindSettingsKeyboardBounds(u32 x, u32 y, u32 w, u32 h)
 {
-    constexpr u32 kHeaderH = 14U;
-    constexpr u32 kFooterH = 12U;
-    KbdHeader().bounds = Rect{x, y, w, kHeaderH};
-    const u32 fy = (h > kFooterH) ? y + h - kFooterH : y;
-    KbdFooter().bounds = Rect{x, fy, w, kFooterH};
+    KbdHeader().bounds = Rect{x, y, w, kKbdHeaderH};
+    const u32 fy = (h > kKbdFooterH) ? y + h - kKbdFooterH : y;
+    KbdFooter().bounds = Rect{x, fy, w, kKbdFooterH};
 }
 
 void AppendDec(char* out, u32 cap, u32* o, u64 v)
@@ -121,42 +136,59 @@ void AppendStr(char* out, u32 cap, u32* o, const char* s)
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = KeyboardSurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
+    const u32 dim = surf.fg_muted;
     if (w < 8 * 24 || h < 8 * 8)
         return;
 
-    // Pass D chrome: anchor + paint header + footer labels.
     BindSettingsKeyboardOnce();
     RebindSettingsKeyboardBounds(x, y, w, h);
     Compose ctx{};
     g_settings_keyboard.PaintAll(ctx);
 
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 14, "LAYOUT: US (hardcoded)", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 26, "REPEAT: PS/2 hardware default", dim, bg);
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    KeyboardBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U)
+        return;
 
-    // Live diagnostics — counters from the PS/2 driver.
+    const u32 max_scroll = (kKbdTotalH > view_h) ? (kKbdTotalH - view_h) : 0U;
+    u32 scroll_y = SettingsPanelScrollY(Panel::Keyboard);
+    if (scroll_y > max_scroll)
+    {
+        scroll_y = max_scroll;
+        SettingsSetPanelScrollY(Panel::Keyboard, scroll_y);
+    }
+
+    auto draw_scrolled_line = [&](u32 vy, ChromeTextRole role, const char* txt, u32 lfg)
+    {
+        const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        if (sy >= static_cast<i64>(body_y0) && sy + 12 <= static_cast<i64>(body_y1))
+            ChromeTextDraw(role, x, static_cast<u32>(sy), txt, lfg, bg);
+    };
+
+    draw_scrolled_line(0U, ChromeTextRole::Body, "CONTROLLER: 8042 PS/2 (IRQ 1)", dim);
+    draw_scrolled_line(12U, ChromeTextRole::Body, "REPEAT: programmable typematic", dim);
+
     const auto stats = duetos::drivers::input::Ps2KeyboardStats();
     char line[80];
     u32 o = 0;
     AppendStr(line, sizeof(line), &o, "IRQS: ");
     AppendDec(line, sizeof(line), &o, stats.irqs_seen);
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 46, line, fg, bg);
+    draw_scrolled_line(30U, ChromeTextRole::Body, line, fg);
     o = 0;
     AppendStr(line, sizeof(line), &o, "BYTES BUFFERED: ");
     AppendDec(line, sizeof(line), &o, stats.bytes_buffered);
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 58, line, dim, bg);
+    draw_scrolled_line(42U, ChromeTextRole::Body, line, dim);
     o = 0;
     AppendStr(line, sizeof(line), &o, "BYTES DROPPED: ");
     AppendDec(line, sizeof(line), &o, stats.bytes_dropped);
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 70, line, dim, bg);
+    draw_scrolled_line(54U, ChromeTextRole::Body, line, dim);
 
-    // Async modifier readout.
     const u8 mods = duetos::drivers::video::WindowModifierState();
     o = 0;
     AppendStr(line, sizeof(line), &o, "MODIFIERS:");
@@ -171,14 +203,14 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     if (mods == 0)
         AppendStr(line, sizeof(line), &o, " (none)");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 90, line, fg, bg);
+    draw_scrolled_line(72U, ChromeTextRole::Body, line, fg);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "REPEAT RATE IDX: ");
     AppendDec(line, sizeof(line), &o, g_rate_idx);
     AppendStr(line, sizeof(line), &o, " (lower = faster, 0..31)");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 106, line, fg, bg);
+    draw_scrolled_line(88U, ChromeTextRole::Body, line, fg);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "REPEAT DELAY IDX: ");
@@ -188,11 +220,10 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendStr(line, sizeof(line), &o, kDelayMs[g_delay_idx & 0x3]);
     AppendStr(line, sizeof(line), &o, ")");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 118, line, fg, bg);
+    draw_scrolled_line(100U, ChromeTextRole::Body, line, fg);
 
-    // Hint lines — Caption role for key-shortcut help.
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 134, "F : faster repeat   S : slower repeat", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 146, "D : longer delay    Q : shorter delay", dim, bg);
+    draw_scrolled_line(116U, ChromeTextRole::Caption, "F : faster repeat   S : slower repeat", dim);
+    draw_scrolled_line(128U, ChromeTextRole::Caption, "D : longer delay    Q : shorter delay", dim);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "ACTIVE LAYOUT: ");
@@ -218,9 +249,29 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         break;
     }
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 162, line, fg, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 174, "1:US  2:UK  3:DVORAK  4:DE  5:FR  6:COLEMAK", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 186, "(DE/FR diacritics: ASCII fallback for now)", dim, bg);
+    draw_scrolled_line(146U, ChromeTextRole::Body, line, surf.header_fg);
+    draw_scrolled_line(158U, ChromeTextRole::Caption, "1:US  2:UK  3:DVORAK  4:DE  5:FR  6:COLEMAK", dim);
+    draw_scrolled_line(170U, ChromeTextRole::Caption, "(DE/FR diacritics: ASCII fallback for now)", dim);
+
+    if (kKbdTotalH > view_h && view_h > 8U && w >= 8U)
+    {
+        const u32 sb_x = x + w - 3U;
+        duetos::drivers::video::FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / kKbdTotalH;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        duetos::drivers::video::FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
+{
+    u32 body_y0 = 0, body_y1 = 0;
+    KeyboardBodyBounds(0U, h, &body_y0, &body_y1, out_view_h);
+    *out_total_h = kKbdTotalH;
 }
 
 bool Key(char c)
@@ -310,6 +361,7 @@ bool Key(char c)
 void SettingsKeyboardInit()
 {
     SettingsRegisterPanel(Panel::Keyboard, Draw, Key);
+    SettingsRegisterPanelInput(Panel::Keyboard, nullptr, Metrics);
 }
 
 void SettingsKeyboardSelfTest()

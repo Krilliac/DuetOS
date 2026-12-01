@@ -1,11 +1,15 @@
 #include "apps/about.h"
 
+#include "apps/files_filter.h"
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
+#include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -195,6 +199,18 @@ constinit auto g_about = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppLabel{}, 
 constinit bool g_about_bound = false;
 constinit bool g_about_prev_left_down = false;
 constinit bool g_about_self_test_passed = false;
+constinit u32 g_about_scroll_row = 0U;
+
+constexpr u32 kAboutContentRows = 9U;
+
+duetos::apps::settings::AppThemeSurface AboutSurface()
+{
+    const auto& th = ThemeCurrent();
+    const u32 body = th.role_client[static_cast<u32>(ThemeRole::About)];
+    return duetos::apps::settings::ResolveAppThemeSurface(body, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
+}
 
 // Walk the recursive WidgetChain by hand to grab a stable
 // pointer to the action button. Chain order mirrors the
@@ -216,41 +232,62 @@ AppLabel& AboutFooterLabel()
     return g_about.chain.tail.tail.tail.head;
 }
 
+void ApplyAboutPalette()
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+    const auto surf = AboutSurface();
+
+    auto& toolbar = g_about.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+
+    AppButton* btn = AboutActionButton();
+    const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
+    if (surf.aurora)
+    {
+        btn->bg_rgb = hovered ? BlendOver(surf.surface_recess, surf.header_fg, 32U) : surf.surface_recess;
+        btn->fg_rgb = hovered ? surf.fg : surf.fg_muted;
+    }
+    else
+    {
+        btn->bg_rgb = 0U;
+        btn->fg_rgb = 0x00101828U;
+    }
+
+    auto& header = AboutHeaderLabel();
+    header.fg_rgb = surf.fg;
+    header.bg_rgb = surf.bg;
+
+    auto& footer = AboutFooterLabel();
+    footer.fg_rgb = surf.footer_fg;
+    footer.bg_rgb = surf.footer_bg;
+}
+
 void BindAboutOnce()
 {
     if (g_about_bound)
         return;
     g_about_bound = true;
 
-    auto& toolbar = g_about.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
-
     AppButton* btn = AboutActionButton();
     btn->label = "RFRSH";
     btn->on_click = ClickRefresh;
     btn->weight = ChromeTextWeight::Regular;
-    btn->bg_rgb = 0; // theme role default
-    btn->fg_rgb = 0x00101828U;
-
-    const auto& th = ThemeCurrent();
-    const u32 dim = th.banner_fg;
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::About)];
 
     auto& header = AboutHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Title;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = dim;
-    header.bg_rgb = bg;
     header.align_left = true;
 
     auto& footer = AboutFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = bg;
     footer.align_left = true;
+
+    ApplyAboutPalette();
 }
 
 // Re-anchor the toolbar + button + labels to the live client
@@ -330,126 +367,116 @@ void ClickRefresh()
 void PaintAboutContent(u32 cx, u32 cy, u32 cw, u32 ch)
 {
     namespace fat = fs::fat32;
-    const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::About)];
-    const u32 fg = th.console_fg;
+    const auto surf = AboutSurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
-    if (cw < 200 || ch < 60)
+    if (cw < 200 || ch < 20)
     {
         return; // band too small; nothing useful to paint
     }
 
-    char line[96];
-    u32 p = 0;
-    u32 y = cy + 4;
+    const u32 visible_rows = (ch > 4U) ? ((ch - 4U) / kRowH) : 0U;
+    if (visible_rows == 0U)
+        return;
+    const u32 max_scroll = (kAboutContentRows > visible_rows) ? (kAboutContentRows - visible_rows) : 0U;
+    if (g_about_scroll_row > max_scroll)
+        g_about_scroll_row = max_scroll;
 
-    // Build banner / flavor.
-    p = 0;
-    AppendStr(line, &p, sizeof(line), "BUILD:    ");
+    char rows[kAboutContentRows][96]{};
+    u32 row_fg[kAboutContentRows]{};
+    for (u32 i = 0; i < kAboutContentRows; ++i)
+        row_fg[i] = fg;
+
+    u32 p = 0;
+    // 0: Build banner
+    AppendStr(rows[0], &p, sizeof(rows[0]), "BUILD:    ");
 #if defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 1
-    AppendStr(line, &p, sizeof(line), "DEBUG");
+    AppendStr(rows[0], &p, sizeof(rows[0]), "DEBUG");
 #elif defined(DUETOS_BUILD_FLAVOR) && DUETOS_BUILD_FLAVOR == 2
-    AppendStr(line, &p, sizeof(line), "RELEASE");
+    AppendStr(rows[0], &p, sizeof(rows[0]), "RELEASE");
 #else
-    AppendStr(line, &p, sizeof(line), "(unspecified)");
+    AppendStr(rows[0], &p, sizeof(rows[0]), "(unspecified)");
 #endif
 #if defined(DUETOS_KASLR) && DUETOS_KASLR == 1
-    AppendStr(line, &p, sizeof(line), " +KASLR");
+    AppendStr(rows[0], &p, sizeof(rows[0]), " +KASLR");
 #endif
 #if defined(DUETOS_ASSERTS) && DUETOS_ASSERTS == 1
-    AppendStr(line, &p, sizeof(line), " +ASSERT");
+    AppendStr(rows[0], &p, sizeof(rows[0]), " +ASSERT");
 #endif
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    rows[0][p] = '\0';
 
-    // Git commit hash (captured at configure time). Trailing '+'
-    // means the working tree was dirty when CMake configured —
-    // the running image is the named commit *plus* uncommitted
-    // edits. "unknown" means CMake couldn't reach git (not a
-    // checkout, or git not installed during configure).
+    // 1: Commit
     p = 0;
-    AppendStr(line, &p, sizeof(line), "COMMIT:   ");
-    AppendStr(line, &p, sizeof(line), duetos::core::BuildGitHash());
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[1], &p, sizeof(rows[1]), "COMMIT:   ");
+    AppendStr(rows[1], &p, sizeof(rows[1]), duetos::core::BuildGitHash());
+    rows[1][p] = '\0';
+    row_fg[1] = surf.fg_muted;
 
-    // Uptime.
+    // 2: Uptime
     p = 0;
-    AppendStr(line, &p, sizeof(line), "UPTIME:   ");
-    AppendUptime(line, &p, sizeof(line), time::TickCount(), time::TickHz());
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[2], &p, sizeof(rows[2]), "UPTIME:   ");
+    AppendUptime(rows[2], &p, sizeof(rows[2]), time::TickCount(), time::TickHz());
+    rows[2][p] = '\0';
 
-    // Theme name.
+    // 3: Theme name
     p = 0;
-    AppendStr(line, &p, sizeof(line), "THEME:    ");
-    AppendStr(line, &p, sizeof(line), ThemeIdName(duetos::drivers::video::ThemeCurrentId()));
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[3], &p, sizeof(rows[3]), "THEME:    ");
+    AppendStr(rows[3], &p, sizeof(rows[3]), ThemeIdName(duetos::drivers::video::ThemeCurrentId()));
+    rows[3][p] = '\0';
+    row_fg[3] = surf.header_fg;
 
-    // Framebuffer.
+    // 4: Display
     const auto fb = duetos::drivers::video::FramebufferGet();
     p = 0;
-    AppendStr(line, &p, sizeof(line), "DISPLAY:  ");
-    AppendU64(line, &p, sizeof(line), fb.width);
-    AppendStr(line, &p, sizeof(line), "x");
-    AppendU64(line, &p, sizeof(line), fb.height);
-    AppendStr(line, &p, sizeof(line), "  ");
-    AppendU64(line, &p, sizeof(line), fb.bpp);
-    AppendStr(line, &p, sizeof(line), "-bpp");
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[4], &p, sizeof(rows[4]), "DISPLAY:  ");
+    AppendU64(rows[4], &p, sizeof(rows[4]), fb.width);
+    AppendStr(rows[4], &p, sizeof(rows[4]), "x");
+    AppendU64(rows[4], &p, sizeof(rows[4]), fb.height);
+    AppendStr(rows[4], &p, sizeof(rows[4]), "  ");
+    AppendU64(rows[4], &p, sizeof(rows[4]), fb.bpp);
+    AppendStr(rows[4], &p, sizeof(rows[4]), "-bpp");
+    rows[4][p] = '\0';
 
-    // FAT32 status.
+    // 5: Disk
     p = 0;
-    AppendStr(line, &p, sizeof(line), "DISK:     ");
+    AppendStr(rows[5], &p, sizeof(rows[5]), "DISK:     ");
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
-        AppendStr(line, &p, sizeof(line), "(no FAT32 volume)");
+        AppendStr(rows[5], &p, sizeof(rows[5]), "(no FAT32 volume)");
+        row_fg[5] = surf.fg_muted;
     }
     else
     {
-        AppendStr(line, &p, sizeof(line), "FAT32 mounted, root entries=");
-        AppendU64(line, &p, sizeof(line), v->root_entry_count);
+        AppendStr(rows[5], &p, sizeof(rows[5]), "FAT32 mounted, root entries=");
+        AppendU64(rows[5], &p, sizeof(rows[5]), v->root_entry_count);
     }
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    rows[5][p] = '\0';
 
-    // Heap.
+    // 6-7: Heap
     const auto h = mm::KernelHeapStatsRead();
     p = 0;
-    AppendStr(line, &p, sizeof(line), "HEAP:     ");
-    AppendBytes(line, &p, sizeof(line), h.used_bytes);
-    AppendStr(line, &p, sizeof(line), " used, ");
-    AppendBytes(line, &p, sizeof(line), h.free_bytes);
-    AppendStr(line, &p, sizeof(line), " free / ");
-    AppendBytes(line, &p, sizeof(line), h.pool_bytes);
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[6], &p, sizeof(rows[6]), "HEAP:     ");
+    AppendBytes(rows[6], &p, sizeof(rows[6]), h.used_bytes);
+    AppendStr(rows[6], &p, sizeof(rows[6]), " used, ");
+    AppendBytes(rows[6], &p, sizeof(rows[6]), h.free_bytes);
+    AppendStr(rows[6], &p, sizeof(rows[6]), " free / ");
+    AppendBytes(rows[6], &p, sizeof(rows[6]), h.pool_bytes);
+    rows[6][p] = '\0';
 
     p = 0;
-    AppendStr(line, &p, sizeof(line), "          allocs=");
-    AppendU64(line, &p, sizeof(line), h.alloc_count);
-    AppendStr(line, &p, sizeof(line), " frees=");
-    AppendU64(line, &p, sizeof(line), h.free_count);
-    AppendStr(line, &p, sizeof(line), " frags=");
-    AppendU64(line, &p, sizeof(line), h.free_chunk_count);
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
-    y += kRowH;
+    AppendStr(rows[7], &p, sizeof(rows[7]), "          allocs=");
+    AppendU64(rows[7], &p, sizeof(rows[7]), h.alloc_count);
+    AppendStr(rows[7], &p, sizeof(rows[7]), " frees=");
+    AppendU64(rows[7], &p, sizeof(rows[7]), h.free_count);
+    AppendStr(rows[7], &p, sizeof(rows[7]), " frags=");
+    AppendU64(rows[7], &p, sizeof(rows[7]), h.free_chunk_count);
+    rows[7][p] = '\0';
+    row_fg[7] = surf.fg_muted;
 
-    // Open-window count — only visible windows; users care about
-    // what's actually on screen, not the hidden launchers the
-    // Start menu raises on demand.
+    // 8: Open windows
     u32 visible = 0;
     const u32 reg_n = WindowRegistryCount();
     for (u32 i = 0; i < reg_n; ++i)
@@ -458,25 +485,59 @@ void PaintAboutContent(u32 cx, u32 cy, u32 cw, u32 ch)
             ++visible;
     }
     p = 0;
-    AppendStr(line, &p, sizeof(line), "WINDOWS:  ");
-    AppendU64(line, &p, sizeof(line), visible);
-    AppendStr(line, &p, sizeof(line), " OPEN");
-    line[p] = '\0';
-    DrawLine(cx, y, line, fg, bg);
+    AppendStr(rows[8], &p, sizeof(rows[8]), "WINDOWS:  ");
+    AppendU64(rows[8], &p, sizeof(rows[8]), visible);
+    AppendStr(rows[8], &p, sizeof(rows[8]), " OPEN");
+    rows[8][p] = '\0';
+
+    u32 y = cy + 4U;
+    for (u32 i = g_about_scroll_row; i < kAboutContentRows && y + kRowH <= cy + ch; ++i)
+    {
+        DrawLine(cx, y, rows[i], row_fg[i], bg);
+        y += kRowH;
+    }
+
+    if (kAboutContentRows > visible_rows && cw >= 8U)
+    {
+        const u32 sb_x = cx + cw - 3U;
+        FramebufferFillRect(sb_x, cy, 3U, ch, surf.surface_recess);
+        u32 thumb_h = (ch * visible_rows) / kAboutContentRows;
+        if (thumb_h < 10U)
+            thumb_h = 10U;
+        if (thumb_h > ch)
+            thumb_h = ch;
+        const u32 thumb_y = cy + ((max_scroll > 0U) ? ((ch - thumb_h) * g_about_scroll_row) / max_scroll : 0U);
+        FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+void OnWheel(duetos::i32 dz, duetos::u8 modifiers)
+{
+    if (dz == 0 || g_state.handle == kWindowInvalid)
+        return;
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &cx, &cy, &cw, &ch))
+        return;
+    const u32 top_band = kAboutToolbarH + kAboutHeaderH;
+    const u32 bot_band = kAboutFooterH + kPad;
+    const u32 list_h = (ch > top_band + bot_band) ? (ch - top_band - bot_band) : 0U;
+    const u32 visible_rows = (list_h > 4U) ? ((list_h - 4U) / kRowH) : 0U;
+    const u32 step =
+        (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : duetos::apps::ux::kSmoothWheelRowsPerNotch;
+    g_about_scroll_row =
+        duetos::apps::ux::WheelStepViewTop(g_about_scroll_row, kAboutContentRows, visible_rows, dz, step);
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::About)];
-    FramebufferFillRect(cx, cy, cw, ch, bg);
+    const auto surf = AboutSurface();
+    FramebufferFillRect(cx, cy, cw, ch, surf.bg);
+    const u32 fy_band = (ch > kAboutFooterH + 2U) ? (cy + ch - kAboutFooterH - 2U) : cy;
+    FramebufferFillRect(cx, fy_band, cw, kAboutFooterH + 2U, surf.footer_bg);
+    FramebufferFillRect(cx, fy_band, cw, 1U, surf.surface_line);
 
-    // Pass D chrome: refresh the header / footer text (constant
-    // for About — no per-state variation), re-anchor the toolbar /
-    // labels to the current client rect, and paint the
-    // WidgetGroup. The raw body rows (carve-out) sit in the band
-    // between the header row and the AppLabel footer.
     BindAboutOnce();
+    ApplyAboutPalette();
     RefreshAboutHeader();
     RefreshAboutFooter();
     RebindAboutBounds(cx, cy, cw, ch);
@@ -484,8 +545,6 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     Compose compose_ctx{};
     g_about.PaintAll(compose_ctx);
 
-    // Content band — between (toolbar + header) at the top and
-    // the AppLabel footer at the bottom.
     const u32 top_band = kAboutToolbarH + kAboutHeaderH;
     const u32 bot_band = kAboutFooterH + kPad;
     const u32 list_x = cx;
@@ -504,6 +563,7 @@ void AboutInit(WindowHandle handle)
 {
     g_state.handle = handle;
     WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetWheelHandler(handle, OnWheel);
     BindAboutOnce();
 }
 
@@ -624,6 +684,7 @@ void AboutMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     if (client_w == 0 || client_h == 0)
         return;
     BindAboutOnce();
+    ApplyAboutPalette();
     RebindAboutBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;

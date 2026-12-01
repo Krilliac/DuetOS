@@ -40,6 +40,87 @@ enum class DialogResult : u8
     Cancel = 1,
 };
 
+inline constexpr u32 kDialogPanelW = 400u;
+inline constexpr u32 kDialogPanelH = 148u;
+inline constexpr u32 kDialogBtnW = 84u;
+inline constexpr u32 kDialogBtnH = 24u;
+inline constexpr u32 kDialogBtnGap = 16u;
+inline constexpr u32 kDialogBtnBottomMargin = 16u;
+inline constexpr u32 kDialogTitleH = 24u;
+inline constexpr u32 kDialogPad = 14u;
+inline constexpr u32 kDialogInputH = 22u;
+
+struct DialogRect
+{
+    u32 x;
+    u32 y;
+    u32 w;
+    u32 h;
+
+    constexpr bool Contains(u32 px, u32 py) const
+    {
+        return w > 0u && h > 0u && px >= x && px < x + w && py >= y && py < y + h;
+    }
+};
+
+struct DialogLayout
+{
+    DialogRect panel;
+    DialogRect title_bar;
+    DialogRect input_box;
+    DialogRect ok_btn;
+    DialogRect cancel_btn;
+};
+
+/// Single-source-of-truth dialog geometry used by both `DialogCompose()` and
+/// `DialogOnPress()` so painted buttons/input wells and hit targets stay exact.
+constexpr DialogLayout DialogComputeLayout(u32 fb_w, u32 fb_h)
+{
+    const u32 pw = (fb_w > 0u && fb_w < kDialogPanelW) ? fb_w : kDialogPanelW;
+    const u32 ph = (fb_h > 0u && fb_h < kDialogPanelH) ? fb_h : kDialogPanelH;
+    const u32 px = (fb_w > pw) ? (fb_w - pw) / 2u : 0u;
+    const u32 py = (fb_h > ph) ? (fb_h - ph) / 2u : 0u;
+
+    const u32 title_w = (pw > 4u) ? (pw - 4u) : pw;
+    const u32 title_h = (ph > kDialogTitleH + 4u) ? kDialogTitleH : (ph / 4u);
+    const DialogRect title_bar{px + 2u, py + 2u, title_w, title_h};
+
+    const u32 btn_y =
+        (ph > kDialogBtnBottomMargin + kDialogBtnH) ? (py + ph - kDialogBtnBottomMargin - kDialogBtnH) : py;
+    const u32 half_w = pw / 2u;
+    const u32 ok_x =
+        (half_w > kDialogBtnW + kDialogBtnGap / 2u) ? (px + half_w - kDialogBtnW - kDialogBtnGap / 2u) : px;
+    const u32 cancel_x = px + half_w + kDialogBtnGap / 2u;
+    const DialogRect ok_btn{ok_x, btn_y, kDialogBtnW, kDialogBtnH};
+    const DialogRect cancel_btn{cancel_x, btn_y, kDialogBtnW, kDialogBtnH};
+
+    const u32 input_y = (btn_y > kDialogPad + kDialogInputH) ? (btn_y - kDialogPad - kDialogInputH) : (py + title_h);
+    const u32 input_w = (pw > 2u * kDialogPad) ? (pw - 2u * kDialogPad) : pw;
+    const DialogRect input_box{px + kDialogPad, input_y, input_w, kDialogInputH};
+
+    return DialogLayout{
+        .panel = DialogRect{px, py, pw, ph},
+        .title_bar = title_bar,
+        .input_box = input_box,
+        .ok_btn = ok_btn,
+        .cancel_btn = cancel_btn,
+    };
+}
+
+/// Hit-test dialog buttons: 0 = neither, 1 = OK, 2 = Cancel.
+constexpr u32 DialogHitTestButton(const DialogLayout& lay, u32 cx, u32 cy)
+{
+    if (lay.ok_btn.Contains(cx, cy))
+    {
+        return 1u;
+    }
+    if (lay.cancel_btn.Contains(cx, cy))
+    {
+        return 2u;
+    }
+    return 0u;
+}
+
 /// Maximum text the user can type into an InputBox prompt
 /// (NUL-included). One screen-line is plenty for v0 (rename, URL
 /// edit, find-in-text); a fuller editor would need its own

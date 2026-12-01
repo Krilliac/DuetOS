@@ -6,6 +6,7 @@
 #include "drivers/gpu/modeset.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -17,30 +18,95 @@ namespace duetos::apps::settings
 namespace
 {
 
+using duetos::drivers::video::BlendOver;
 using duetos::drivers::video::ChromeTextRole;
 using duetos::drivers::video::ChromeTextWeight;
 using duetos::drivers::video::ThemeCurrent;
+using duetos::drivers::video::ThemeCurrentId;
+using duetos::drivers::video::ThemeId;
 using duetos::drivers::video::app_widgets::AppLabel;
 using duetos::drivers::video::app_widgets::Compose;
 using duetos::drivers::video::app_widgets::MakeWidgetGroup;
 using duetos::drivers::video::app_widgets::Rect;
 
-// ---------------------------------------------------------------
-// Pass D chrome: DISPLAY panel. Header (Title Bold) + footer
-// (Caption hint band) AppLabels stand the canonical hero / hint
-// chrome up; the four data-bearing rows (resolution, pitch,
-// DPMS state, transitions) and the four B/W/Y/U hint lines stay
-// raw paint because their content is live-data + key-driven and
-// composes better in-line than as separate AppLabels with their
-// own static composer buffers.
+static_assert(kThemeSwatches[0].theme_id == static_cast<u8>(ThemeId::Duet), "Swatch 0 must map to Duet");
+static_assert(kThemeSwatches[1].theme_id == static_cast<u8>(ThemeId::DuetLight), "Swatch 1 must map to DuetLight");
+static_assert(kThemeSwatches[2].theme_id == static_cast<u8>(ThemeId::DuetClassic), "Swatch 2 must map to DuetClassic");
+static_assert(kThemeSwatches[3].theme_id == static_cast<u8>(ThemeId::Slate10), "Swatch 3 must map to Slate10");
+static_assert(kThemeSwatches[4].theme_id == static_cast<u8>(ThemeId::Amber), "Swatch 4 must map to Amber");
+static_assert(kThemeSwatches[5].theme_id == static_cast<u8>(ThemeId::HighContrast),
+              "Swatch 5 must map to HighContrast");
 
 constinit char g_disp_header[16] = "DISPLAY";
-constinit char g_disp_footer[64] = "B:BLANK  W:WAKE  Y:STANDBY  U:SUSPEND";
+constinit char g_disp_footer[64] = "Click swatch: theme  Wheel: scroll  B/W/Y/U: DPMS";
 
 constinit auto g_settings_display = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
 constinit bool g_settings_display_bound = false;
 constinit bool g_settings_display_self_test_passed = false;
+constinit u32 g_hovered_swatch = kThemeSwatchCount;
+constinit u32 g_pressed_swatch = kThemeSwatchCount;
+
+constexpr u32 kDispHeaderH = 14U;
+constexpr u32 kDispFooterH = 12U;
+constexpr u32 kGridVirtualY = 44U;
+constexpr u32 kModeListVirtualY = kGridVirtualY + SwatchGridTotalHeight() + 8U;
+
+AppThemeSurface DisplaySurface()
+{
+    const auto& th = ThemeCurrent();
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void DisplayBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
+{
+    *body_y0 = y + kDispHeaderH + 2U;
+    *body_y1 = (h > kDispFooterH + 2U) ? (y + h - kDispFooterH - 2U) : y;
+    *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
+}
+
+u32 DisplayTotalContentHeight()
+{
+    using duetos::drivers::gpu::DisplayModeCount;
+    using duetos::drivers::gpu::DisplayModesetAvailable;
+    const u32 mode_rows = DisplayModesetAvailable() ? (DisplayModeCount() + 2U) : 1U;
+    return kModeListVirtualY + mode_rows * 12U + 22U;
+}
+
+void ClipFillRect(u32 x, i32 y, u32 w, u32 h, u32 clip_y0, u32 clip_y1, u32 rgb)
+{
+    if (w == 0U || h == 0U || clip_y1 <= clip_y0)
+        return;
+    const i64 y0 = (static_cast<i64>(y) > static_cast<i64>(clip_y0)) ? static_cast<i64>(y) : static_cast<i64>(clip_y0);
+    const i64 end_req = static_cast<i64>(y) + static_cast<i64>(h);
+    const i64 y1 = (end_req < static_cast<i64>(clip_y1)) ? end_req : static_cast<i64>(clip_y1);
+    if (y1 <= y0)
+        return;
+    duetos::drivers::video::FramebufferFillRect(x, static_cast<u32>(y0), w, static_cast<u32>(y1 - y0), rgb);
+}
+
+void DrawCheckmarkBadge(u32 bx, u32 by, u32 size, u32 badge_rgb, u32 tick_rgb)
+{
+    duetos::drivers::video::FramebufferFillRoundRect(bx, by, size, size, 3U, badge_rgb);
+    if (size < 9U)
+        return;
+    const u32 ox = bx + 2U;
+    const u32 oy = by + 3U;
+    duetos::drivers::video::FramebufferPutPixel(ox + 0U, oy + 2U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 3U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 4U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 3U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 2U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 1U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 6U, oy + 0U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 1U, oy + 4U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 2U, oy + 5U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 3U, oy + 4U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 4U, oy + 3U, tick_rgb);
+    duetos::drivers::video::FramebufferPutPixel(ox + 5U, oy + 2U, tick_rgb);
+}
 
 // ---------------------------------------------------------------
 // Resolution selector + revert-timeout state (F-029).
@@ -90,36 +156,31 @@ AppLabel& DspFooter()
 
 void BindSettingsDisplayOnce()
 {
-    const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = DisplaySurface();
 
     AppLabel& h = DspHeader();
     h.text = g_disp_header;
     h.role = ChromeTextRole::Title;
     h.weight = ChromeTextWeight::Bold;
-    h.fg_rgb = fg;
-    h.bg_rgb = bg;
+    h.fg_rgb = surf.fg;
+    h.bg_rgb = surf.bg;
     h.align_left = true;
 
     AppLabel& f = DspFooter();
     f.text = g_disp_footer;
     f.role = ChromeTextRole::Caption;
     f.weight = ChromeTextWeight::Regular;
-    f.fg_rgb = dim;
-    f.bg_rgb = bg;
+    f.fg_rgb = surf.footer_fg;
+    f.bg_rgb = surf.bg;
     f.align_left = true;
     g_settings_display_bound = true;
 }
 
 void RebindSettingsDisplayBounds(u32 x, u32 y, u32 w, u32 h)
 {
-    constexpr u32 kHeaderH = 14U;
-    constexpr u32 kFooterH = 12U;
-    DspHeader().bounds = Rect{x, y, w, kHeaderH};
-    const u32 fy = (h > kFooterH) ? y + h - kFooterH : y;
-    DspFooter().bounds = Rect{x, fy, w, kFooterH};
+    DspHeader().bounds = Rect{x, y, w, kDispHeaderH};
+    const u32 fy = (h > kDispFooterH) ? y + h - kDispFooterH : y;
+    DspFooter().bounds = Rect{x, fy, w, kDispFooterH};
 }
 
 // Decimal-render `v` into `out` at offset `*o`, capped at
@@ -154,13 +215,118 @@ void AppendStr(char* out, u32 cap, u32* o, const char* s)
     }
 }
 
+void DrawSwatchCard(const ThemeSwatchCard& card, const SwatchCardPlacement& r, const AppThemeSurface& surf, u32 clip_y0,
+                    u32 clip_y1, bool active, bool hovered, bool pressed)
+{
+    using duetos::drivers::video::ChromeTextDraw;
+    using duetos::drivers::video::ChromeTextMeasure;
+    using duetos::drivers::video::FramebufferDrawRect;
+    using duetos::drivers::video::FramebufferDrawRoundRect;
+    using duetos::drivers::video::FramebufferFillRoundRect;
+
+    if (!r.valid)
+        return;
+
+    u32 card_bg = active ? surf.sel_bg : surf.surface_recess;
+    if (pressed)
+        card_bg = BlendOver(card_bg, 0x00000000U, 40U);
+    else if (hovered && !active)
+        card_bg = BlendOver(card_bg, surf.header_fg, 32U);
+
+    const bool full_inside =
+        (r.y >= static_cast<i32>(clip_y0) && static_cast<i64>(r.y) + static_cast<i64>(r.h) <= clip_y1);
+
+    if (!full_inside)
+    {
+        // Partially scrolled card: clip horizontally/vertically without bleeding over header/footer.
+        ClipFillRect(static_cast<u32>(r.x), r.y, r.w, r.h, clip_y0, clip_y1, card_bg);
+        if (r.w > 12U)
+        {
+            ClipFillRect(static_cast<u32>(r.x) + 5U, r.y + 4, r.w - 10U, 22U, clip_y0, clip_y1, card.desktop_bg);
+        }
+        return;
+    }
+
+    const u32 cx = static_cast<u32>(r.x);
+    const u32 cy = static_cast<u32>(r.y);
+    const u32 cw = r.w;
+    const u32 ch = r.h;
+
+    if (surf.aurora)
+        FramebufferFillRoundRect(cx, cy, cw, ch, 6U, card_bg);
+    else
+        ClipFillRect(cx, static_cast<i32>(cy), cw, ch, clip_y0, clip_y1, card_bg);
+
+    // Miniature desktop + window + taskbar preview swatch.
+    if (cw > 16U)
+    {
+        const u32 px = cx + 5U;
+        const u32 py = cy + 4U;
+        const u32 pw = cw - 10U;
+        const u32 ph = 22U;
+        ClipFillRect(px, static_cast<i32>(py), pw, ph, clip_y0, clip_y1, card.desktop_bg);
+        if (card.aurora && pw > 24U)
+        {
+            ClipFillRect(px + 2U, static_cast<i32>(py + 2U), 14U, 8U, clip_y0, clip_y1,
+                         BlendOver(card.desktop_bg, card.accent, 96U));
+            ClipFillRect(px + pw - 14U, static_cast<i32>(py + 2U), 12U, 7U, clip_y0, clip_y1,
+                         BlendOver(card.desktop_bg, card.accent_peer, 80U));
+        }
+
+        const u32 win_w = (pw > 20U) ? (pw * 2U) / 3U : pw;
+        const u32 win_h = 13U;
+        const u32 wx = px + 6U;
+        const u32 wy = py + 3U;
+        ClipFillRect(wx, static_cast<i32>(wy), win_w, win_h, clip_y0, clip_y1, card.window_bg);
+        ClipFillRect(wx, static_cast<i32>(wy), win_w, 4U, clip_y0, clip_y1, card.title_bar);
+        FramebufferDrawRect(wx, wy, win_w, win_h, card.border, 1U);
+        if (win_w > 6U)
+            ClipFillRect(wx + win_w - 4U, static_cast<i32>(wy + 1U), 3U, 2U, clip_y0, clip_y1, card.accent);
+
+        // Mini taskbar + active accent pill.
+        ClipFillRect(px + 1U, static_cast<i32>(py + ph - 4U), pw - 2U, 3U, clip_y0, clip_y1, card.taskbar_bg);
+        if (pw > 14U)
+            ClipFillRect(px + 3U, static_cast<i32>(py + ph - 4U), 10U, 3U, clip_y0, clip_y1, card.accent);
+
+        FramebufferDrawRect(px, py, pw, ph, card.border, 1U);
+    }
+
+    // Active checkmark ring + corner badge or subtle hover border.
+    const u32 ring_rgb =
+        active ? surf.header_fg : (hovered ? BlendOver(surf.surface_line, surf.header_fg, 160U) : surf.surface_line);
+    if (surf.aurora)
+    {
+        FramebufferDrawRoundRect(cx, cy, cw, ch, 6U, ring_rgb);
+        if (active && cw > 4U && ch > 4U)
+            FramebufferDrawRoundRect(cx + 1U, cy + 1U, cw - 2U, ch - 2U, 5U, ring_rgb);
+    }
+    else
+    {
+        FramebufferDrawRect(cx, cy, cw, ch, ring_rgb, active ? 2U : 1U);
+    }
+
+    if (active && cw > 18U)
+    {
+        const u32 tick_rgb = PickContrastingInk(surf.header_fg, card_bg);
+        DrawCheckmarkBadge(cx + cw - 15U, cy + 3U, 11U, surf.header_fg, tick_rgb);
+    }
+
+    const u32 label_fg = PickContrastingInk(card_bg, active ? surf.sel_fg : surf.fg);
+    const ChromeTextWeight wgt = active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+    const char* label = card.label;
+    if (ChromeTextMeasure(ChromeTextRole::Caption, label, wgt) + 8U <= cw)
+    {
+        ChromeTextDraw(ChromeTextRole::Caption, cx + 6U, cy + 29U, label, label_fg, card_bg, wgt);
+    }
+}
+
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = DisplaySurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
+    const u32 dim = surf.fg_muted;
     if (w < 8 * 24 || h < 8 * 8)
         return;
 
@@ -169,6 +335,27 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     RebindSettingsDisplayBounds(x, y, w, h);
     Compose ctx{};
     g_settings_display.PaintAll(ctx);
+
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    DisplayBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U)
+        return;
+
+    const u32 total_h = DisplayTotalContentHeight();
+    const u32 max_scroll = (total_h > view_h) ? (total_h - view_h) : 0U;
+    u32 scroll_y = SettingsPanelScrollY(Panel::Display);
+    if (scroll_y > max_scroll)
+    {
+        scroll_y = max_scroll;
+        SettingsSetPanelScrollY(Panel::Display, scroll_y);
+    }
+
+    auto draw_scrolled_line = [&](u32 vy, ChromeTextRole role, u32 lx, const char* txt, u32 lfg)
+    {
+        const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        if (sy >= static_cast<i64>(body_y0) && sy + 12 <= static_cast<i64>(body_y1))
+            ChromeTextDraw(role, lx, static_cast<u32>(sy), txt, lfg, bg);
+    };
 
     const auto fb = duetos::drivers::video::FramebufferGet();
     char line[80];
@@ -181,19 +368,30 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendDec(line, sizeof(line), &o, fb.bpp);
     AppendStr(line, sizeof(line), &o, " bpp");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 14, line, fg, bg);
+    draw_scrolled_line(0U, ChromeTextRole::Body, x, line, fg);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "PITCH: ");
     AppendDec(line, sizeof(line), &o, fb.pitch);
     AppendStr(line, sizeof(line), &o, " bytes");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 26, line, dim, bg);
+    draw_scrolled_line(12U, ChromeTextRole::Body, x, line, dim);
 
-    // Resolution selector (F-029). The actual auto-revert modeset is
-    // driven by SettingsDisplayRevertTick() from the UiTicker OUTSIDE
-    // the compose pass (rebinding the FB mid-compose is unsafe); here
-    // we only render the live state + countdown.
+    draw_scrolled_line(28U, ChromeTextRole::Body, x, "THEME PRESETS (click card to apply):", surf.header_fg);
+
+    // Paint all 6 live-preview theme swatch cards inside the clipped body viewport.
+    const u8 active_tid = static_cast<u8>(ThemeCurrentId());
+    const i64 grid_origin_y = static_cast<i64>(body_y0) + static_cast<i64>(kGridVirtualY);
+    for (u32 i = 0; i < kThemeSwatchCount; ++i)
+    {
+        const SwatchCardPlacement pl = ComputeSwatchCardRect(x, static_cast<u32>(grid_origin_y), w, i, scroll_y);
+        const bool is_active = (kThemeSwatches[i].theme_id == active_tid);
+        const bool is_hovered = (g_hovered_swatch == i);
+        const bool is_pressed = (g_pressed_swatch == i);
+        DrawSwatchCard(kThemeSwatches[i], pl, surf, body_y0, body_y1, is_active, is_hovered, is_pressed);
+    }
+
+    // Resolution selector (F-029).
     using duetos::drivers::gpu::DisplayCurrentModeIndex;
     using duetos::drivers::gpu::DisplayModeAt;
     using duetos::drivers::gpu::DisplayModeCount;
@@ -206,27 +404,26 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         g_sel_init = true;
     }
 
-    const u32 sel_y = y + 44;
+    u32 cur_vy = kModeListVirtualY;
     if (DisplayModesetAvailable())
     {
-        ChromeTextDraw(ChromeTextRole::Body, x, sel_y, "RESOLUTION (,/. select  M apply):", fg, bg);
+        draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, "RESOLUTION (,/. select  M apply):", surf.header_fg);
+        cur_vy += 12U;
         const u32 cur_idx = DisplayCurrentModeIndex();
         for (u32 i = 0; i < DisplayModeCount(); ++i)
         {
             const auto& m = DisplayModeAt(i);
             o = 0;
-            // Marker column: '>' selected, '*' currently-live mode.
             AppendStr(line, sizeof(line), &o, (i == g_sel) ? "> " : "  ");
             AppendStr(line, sizeof(line), &o, m.label);
             if (i == cur_idx)
                 AppendStr(line, sizeof(line), &o, "   (current)");
             line[o] = '\0';
             const u32 row_fg = (i == g_sel) ? fg : dim;
-            ChromeTextDraw(ChromeTextRole::Body, x + 8, sel_y + 14 + i * 12, line, row_fg, bg);
+            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x + 8U, line, row_fg);
+            cur_vy += 12U;
         }
 
-        // Confirm / revert countdown banner while a mode is pending.
-        const u32 after_list = sel_y + 14 + DisplayModeCount() * 12 + 4;
         if (g_pending)
         {
             o = 0;
@@ -234,18 +431,18 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
             AppendDec(line, sizeof(line), &o, RevertSecondsLeft());
             AppendStr(line, sizeof(line), &o, "s)");
             line[o] = '\0';
-            ChromeTextDraw(ChromeTextRole::Body, x, after_list, line, fg, bg);
+            draw_scrolled_line(cur_vy, ChromeTextRole::Body, x, line, surf.warn_fg);
         }
         else
         {
-            ChromeTextDraw(ChromeTextRole::Caption, x, after_list, "M: APPLY SELECTED  K: KEEP (confirm)  ,/.: SELECT",
-                           dim, bg);
+            draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, "M: APPLY  K: KEEP  ,/.: SELECT", dim);
         }
+        cur_vy += 14U;
     }
     else
     {
-        ChromeTextDraw(ChromeTextRole::Caption, x, sel_y, "RESOLUTION: fixed (no re-programmable display backend)", dim,
-                       bg);
+        draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, "RESOLUTION: fixed (no re-programmable backend)", dim);
+        cur_vy += 14U;
     }
 
     o = 0;
@@ -253,7 +450,66 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendStr(line, sizeof(line), &o, duetos::drivers::gpu::DpmsStateName(duetos::drivers::gpu::DpmsGet()));
     AppendStr(line, sizeof(line), &o, "  (B blank / W wake / Y standby / U suspend)");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + h - 24, line, dim, bg);
+    draw_scrolled_line(cur_vy, ChromeTextRole::Caption, x, line, dim);
+
+    // Vertical scroll indicator when Display content overflows the viewport.
+    if (total_h > view_h && view_h > 8U && w >= 8U)
+    {
+        const u32 sb_x = x + w - 3U;
+        duetos::drivers::video::FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / total_h;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        duetos::drivers::video::FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool release_edge, bool /*left_down*/)
+{
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    DisplayBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U || w < 8U * 24U)
+    {
+        g_hovered_swatch = kThemeSwatchCount;
+        if (release_edge)
+            g_pressed_swatch = kThemeSwatchCount;
+        return false;
+    }
+
+    const u32 scroll_y = SettingsPanelScrollY(Panel::Display);
+    const u32 hit = SwatchCardHitTest(x, body_y0 + kGridVirtualY, w, body_y0, body_y1, scroll_y, cx, cy);
+    bool changed = (g_hovered_swatch != hit);
+    g_hovered_swatch = hit;
+
+    if (press_edge && hit < kThemeSwatchCount)
+    {
+        g_pressed_swatch = hit;
+        changed = true;
+    }
+    if (release_edge)
+    {
+        const u32 was_pressed = g_pressed_swatch;
+        g_pressed_swatch = kThemeSwatchCount;
+        if (was_pressed < kThemeSwatchCount && hit == was_pressed)
+        {
+            const ThemeSwatchCard& card = kThemeSwatches[hit];
+            duetos::drivers::video::ThemeSet(static_cast<ThemeId>(card.theme_id));
+            duetos::drivers::video::ThemeApplyToAll();
+            duetos::drivers::video::NotifyShow(card.label);
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
+{
+    u32 body_y0 = 0, body_y1 = 0;
+    DisplayBodyBounds(0U, h, &body_y0, &body_y1, out_view_h);
+    *out_total_h = DisplayTotalContentHeight();
 }
 
 bool Key(char c)
@@ -362,6 +618,7 @@ bool Key(char c)
 void SettingsDisplayInit()
 {
     SettingsRegisterPanel(Panel::Display, Draw, Key);
+    SettingsRegisterPanelInput(Panel::Display, Mouse, Metrics);
 }
 
 void SettingsDisplaySelfTest()
@@ -369,19 +626,37 @@ void SettingsDisplaySelfTest()
     using duetos::arch::SerialWrite;
     bool ok = true;
 
-    // Pass D chrome: bind + rebind only. Skipping PaintAll because
-    // under TTF themes (duet*) AppLabel::PaintSelf routes into
-    // TtfDrawString -> CompositeCoverage -> FramebufferBlendFill at
-    // the synthetic (0,0) origin and races the compositor lock
-    // before the WM is online (silent boot halt). The live Draw()
-    // path exercises paint when the settings shell composes us.
     BindSettingsDisplayOnce();
-    RebindSettingsDisplayBounds(0U, 0U, 256U, 160U);
+    RebindSettingsDisplayBounds(0U, 0U, 264U, 270U);
 
     if (g_disp_header[0] == '\0' || g_disp_footer[0] == '\0')
         ok = false;
     if (DspHeader().text == nullptr || DspFooter().text == nullptr)
         ok = false;
+
+    // Verify theme swatch hit-test + click switch round-trip without leaking boot theme.
+    const ThemeId saved_theme = ThemeCurrentId();
+    const u32 saved_scroll = SettingsPanelScrollY(Panel::Display);
+    SettingsSetPanelScrollY(Panel::Display, 0U);
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    DisplayBodyBounds(0U, 270U, &body_y0, &body_y1, &view_h);
+    const SwatchCardPlacement light_card = ComputeSwatchCardRect(0U, body_y0 + kGridVirtualY, 264U, 1U, 0U);
+    if (!light_card.valid || light_card.y < 0)
+        ok = false;
+    if (ok)
+    {
+        const u32 cx = static_cast<u32>(light_card.x) + light_card.w / 2U;
+        const u32 cy = static_cast<u32>(light_card.y) + light_card.h / 2U;
+        Mouse(0U, 0U, 264U, 270U, cx, cy, true, false, true);
+        Mouse(0U, 0U, 264U, 270U, cx, cy, false, true, false);
+        if (ThemeCurrentId() != ThemeId::DuetLight)
+            ok = false;
+    }
+    g_hovered_swatch = kThemeSwatchCount;
+    g_pressed_swatch = kThemeSwatchCount;
+    SettingsSetPanelScrollY(Panel::Display, saved_scroll);
+    duetos::drivers::video::ThemeSet(saved_theme);
+    duetos::drivers::video::ThemeApplyToAll();
 
     g_settings_display_self_test_passed = ok;
     SerialWrite(ok ? "[settings-display-selftest] PASS\n" : "[settings-display-selftest] FAIL\n");

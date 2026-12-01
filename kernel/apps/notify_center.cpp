@@ -1,12 +1,15 @@
 #include "apps/notify_center.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/framebuffer.h"
@@ -42,6 +45,7 @@ constexpr u32 kPad = 4;
 constinit duetos::drivers::video::WindowHandle g_handle = kWindowInvalid;
 constinit u32 g_selection = 0;
 constinit u32 g_scroll = 0;
+constinit u32 g_hover_row_1 = 0; // 1-based visible list index (0 = none)
 
 // ---------------------------------------------------------------
 // Pass D chrome: AppToolbar (back) + 1 AppButton (CLR) + 2
@@ -119,6 +123,7 @@ void OnClearConfirm(duetos::drivers::video::DialogResult result, const char* /*t
         duetos::drivers::video::NotifyHistoryClear();
         g_selection = 0;
         g_scroll = 0;
+        g_hover_row_1 = 0;
         duetos::drivers::video::NotifyShowKind("notify history cleared", duetos::drivers::video::NotifyKind::Info);
     }
 }
@@ -138,42 +143,61 @@ void RequestClearConfirm()
                                            nullptr);
 }
 
+duetos::drivers::video::app_widgets::AppPalette Pal()
+{
+    using duetos::drivers::video::ThemeRole;
+    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::NotifyCenter)];
+    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+}
+
+void ApplyNotifyCenterPalette()
+{
+    const auto p = Pal();
+    const auto& th = ThemeCurrent();
+    const u32 bg = p.aurora ? p.body : 0x00181820U;
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+
+    auto& toolbar = g_notify_center.chain.head;
+    toolbar.bg_rgb = p.aurora ? p.wash : 0U;
+
+    AppButton* btn = NcActionButton();
+    btn->bg_rgb = p.aurora ? p.recess : 0U;
+    btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101020U;
+
+    auto& header = NcHeaderLabel();
+    header.fg_rgb = fg;
+    header.bg_rgb = bg;
+
+    auto& footer = NcFooterLabel();
+    footer.fg_rgb = dim;
+    footer.bg_rgb = bg;
+}
+
 void BindNotifyCenterOnce()
 {
     if (g_notify_center_bound)
         return;
     g_notify_center_bound = true;
 
-    auto& toolbar = g_notify_center.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
-
     AppButton* btn = NcActionButton();
     btn->label = "CLR";
     btn->on_click = ClickClear;
     btn->weight = ChromeTextWeight::Regular;
-    btn->bg_rgb = 0; // theme role default
-    btn->fg_rgb = 0x00101020U;
-
-    const auto& th = ThemeCurrent();
-    const u32 bg = 0x00181820;
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
 
     auto& header = NcHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Caption;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = fg;
-    header.bg_rgb = bg;
     header.align_left = true;
 
     auto& footer = NcFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = bg;
     footer.align_left = true;
+
+    ApplyNotifyCenterPalette();
 }
 
 // Re-anchor the toolbar + button + labels to the live client
@@ -243,12 +267,13 @@ void ClickClear()
 // band so it sits where the rows would.
 void PaintNotifyCenterList(u32 cx, u32 cy, u32 cw, u32 ch)
 {
+    const auto p = Pal();
     const auto& th = ThemeCurrent();
-    const u32 bg = 0x00181820;
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
-    const u32 sel_bg = th.taskbar_accent;
-    const u32 sel_fg = 0x00101020;
+    const u32 bg = p.aurora ? p.body : 0x00181820U;
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+    const u32 sel_bg = p.aurora ? p.sel : th.taskbar_accent;
+    const u32 sel_fg = p.aurora ? p.ink : 0x00101020U;
 
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
@@ -304,7 +329,18 @@ void PaintNotifyCenterList(u32 cx, u32 cy, u32 cw, u32 ch)
         const u32 idx = g_scroll + i;
         const u32 row_y = cy + i * kRowH;
         const bool sel = (idx == g_selection);
-        FramebufferFillRect(cx, row_y, row_w, kRowH, sel ? sel_bg : bg);
+        const bool hov = !sel && (idx + 1U == g_hover_row_1);
+        u32 row_bg = sel ? sel_bg : bg;
+        if (p.aurora && !sel)
+        {
+            const u32 base = (i & 1U) ? p.wash : p.body;
+            row_bg = hov ? duetos::drivers::video::BlendOver(base, p.accent, 20U) : base;
+        }
+        else if (hov)
+        {
+            row_bg = duetos::drivers::video::BlendOver(bg, sel_bg, 32U);
+        }
+        FramebufferFillRect(cx, row_y, row_w, kRowH, row_bg);
         // Severity stripe: 3 px wide, full row height.
         const auto kind = duetos::drivers::video::NotifyHistoryGetKind(idx);
         FramebufferFillRect(cx, row_y, 3, kRowH, kind_stripe_rgb(kind));
@@ -318,7 +354,7 @@ void PaintNotifyCenterList(u32 cx, u32 cy, u32 cw, u32 ch)
         buf[o++] = ' ';
         const u32 wrote = duetos::drivers::video::NotifyHistoryGet(idx, buf + o, sizeof(buf) - o);
         buf[o + wrote] = '\0';
-        FramebufferDrawString(cx + kPad + 4, row_y + 2, buf, sel ? sel_fg : fg, sel ? sel_bg : bg);
+        FramebufferDrawString(cx + kPad + 4, row_y + 2, buf, sel ? sel_fg : fg, row_bg);
     }
     // Scrollbar registration so the kernel mouse loop can
     // hit-test this app's scrollbar with the rest.
@@ -350,7 +386,8 @@ void PaintNotifyCenterList(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    const u32 bg = 0x00181820;
+    const auto p = Pal();
+    const u32 bg = p.aurora ? p.body : 0x00181820U;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
     // Pass D chrome: refresh the header / footer text (constant
@@ -359,6 +396,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // WidgetGroup. The raw notification list (carve-out) sits in
     // the band between the header row and the AppLabel footer.
     BindNotifyCenterOnce();
+    ApplyNotifyCenterPalette();
     RefreshNotifyCenterHeader();
     RefreshNotifyCenterFooter();
     RebindNotifyCenterBounds(cx, cy, cw, ch);
@@ -453,11 +491,12 @@ bool NotifyCenterFeedArrow(duetos::u16 keycode)
 
 void NotifyCenterOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    (void)modifiers;
-    const u16 key = (dz > 0) ? duetos::drivers::input::kKeyArrowUp : duetos::drivers::input::kKeyArrowDown;
-    const i32 steps = (dz > 0) ? dz : -dz;
-    for (i32 i = 0; i < steps; ++i)
-        NotifyCenterFeedArrow(key);
+    const u32 n = duetos::drivers::video::NotifyHistoryCount();
+    if (n == 0 || dz == 0)
+        return;
+    const u32 step_rows =
+        (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : duetos::apps::ux::kSmoothWheelRowsPerNotch;
+    g_selection = duetos::apps::ux::WheelStepSelection(g_selection, n, dz, step_rows);
 }
 
 void NotifyCenterSelfTest()
@@ -524,6 +563,25 @@ void NotifyCenterMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_ma
 
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+    const u32 top_band = kNcToolbarH + kNcHeaderH;
+    const u32 bot_band = kNcFooterH + kPad;
+    const u32 list_y = client_y + top_band;
+    const u32 list_h = (client_h > top_band + bot_band) ? (client_h - top_band - bot_band) : 0;
+    const u32 list_end_x = (client_w > duetos::drivers::video::kScrollbarWidth)
+                               ? (client_x + client_w - duetos::drivers::video::kScrollbarWidth)
+                               : (client_x + client_w);
+    u32 hit_row_1 = 0;
+    if (inside_window && list_h >= kRowH && cx < list_end_x && cy >= list_y && cy < list_y + list_h)
+    {
+        const u32 n = duetos::drivers::video::NotifyHistoryCount();
+        const u32 max_rows = list_h / kRowH;
+        const u32 rel = (cy - list_y) / kRowH;
+        const u32 idx = g_scroll + rel;
+        if (rel < max_rows && idx < n)
+            hit_row_1 = idx + 1U;
+    }
+    g_hover_row_1 = hit_row_1;
+
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
@@ -531,15 +589,9 @@ void NotifyCenterMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_ma
     }
     if (press_edge && inside_window)
     {
-        // Carve-out: the raw notification rows sit below the
-        // toolbar / header rows the WidgetGroup owns.
-        // DispatchEvent's hit-test naturally short-circuits when
-        // the click misses the toolbar bounds — the row list has
-        // no per-row click semantics in v0 (selection is reached
-        // only via the keyboard / wheel paths). MouseDown still
-        // fires for the toolbar Pressed-state visual.
         const Event d{EventKind::MouseDown, cx, cy, 0U, 0U};
-        g_notify_center.DispatchEvent(d);
+        if (g_notify_center.DispatchEvent(d) != EventResult::Consumed && hit_row_1 != 0)
+            g_selection = hit_row_1 - 1U;
     }
     if (release_edge)
     {

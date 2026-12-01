@@ -1,7 +1,10 @@
 #include "drivers/video/volume_flyout.h"
 
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
+#include "drivers/video/shadow.h"
 #include "drivers/video/theme.h"
 #include "subsystems/audio/audio_backend.h"
 
@@ -13,46 +16,39 @@ namespace
 
 namespace audio = duetos::subsystems::audio;
 
-bool g_open = false;
-u32 g_x = 0;
-u32 g_y = 0;
+constinit bool g_open = false;
+constinit bool g_dragging = false;
+constinit u32 g_x = 0;
+constinit u32 g_y = 0;
 
-constexpr u32 kW = 208;
-constexpr u32 kH = 76;
-constexpr u32 kPad = 12;
-constexpr u32 kMuteW = 52;
-constexpr u32 kMuteH = 24;
-constexpr u32 kTrackH = 6;
+constexpr u32 kW = kVolumeFlyoutW;
+constexpr u32 kH = kVolumeFlyoutH;
+constexpr u32 kPad = kVolumeFlyoutPad;
+constexpr u32 kThumbW = kVolumeFlyoutThumbW;
+constexpr u32 kThumbH = kVolumeFlyoutThumbH;
 
 constexpr u32 kWhite = 0x00FFFFFFu;
 constexpr u32 kTrack = 0x00303A46u;
 constexpr u32 kMutedRed = 0x00C04848u;
 
-u32 MuteX()
+OverlayFrostedThemeInput BuildVolumeThemeInput(const Theme& th)
 {
-    return g_x + kPad;
-}
-u32 MuteY()
-{
-    return g_y + kH - kPad - kMuteH;
-}
-u32 TrackX()
-{
-    return MuteX() + kMuteW + 14;
-}
-u32 TrackY()
-{
-    return MuteY() + kMuteH / 2 - kTrackH / 2;
-}
-u32 TrackW()
-{
-    const u32 right = g_x + kW - kPad;
-    const u32 left = TrackX();
-    return (right > left) ? right - left : 0;
+    return OverlayFrostedThemeInput{
+        .tactility_enabled = ThemeTactilityEffective(),
+        .surface_radius = th.surface_radius,
+        .glass_alpha = th.glass_alpha,
+        .sheen_alpha = th.sheen_alpha,
+        .hover_lift_alpha = th.hover_lift_alpha,
+        .shadow_intensity_active = th.shadow_intensity_active,
+        .surface_bg = th.taskbar_bg,
+        .surface_border = th.taskbar_border,
+        .surface_fg = th.taskbar_fg,
+        .accent = th.taskbar_accent,
+        .accent_peer = th.accent_peer,
+    };
 }
 
-// Append a 0..100 percent value (e.g. "80%") to `out`. Tiny local itoa —
-// avoids pulling a formatting dependency for one short string.
+// Append a 0..100 percent value (e.g. "80%") to `out`.
 void FormatPct(u32 v, char* out)
 {
     char tmp[4];
@@ -82,11 +78,18 @@ void VolumeFlyoutOpen(u32 ax, u32 ay)
     g_x = ax;
     g_y = ay;
     g_open = true;
+    g_dragging = false;
 }
 
 void VolumeFlyoutClose()
 {
+    const bool was_open = g_open;
     g_open = false;
+    g_dragging = false;
+    if (was_open)
+    {
+        FramebufferDropSnapshot();
+    }
 }
 
 bool VolumeFlyoutIsOpen()
@@ -111,41 +114,117 @@ void VolumeFlyoutRedraw()
         return;
     }
     const Theme& t = ThemeCurrent();
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildVolumeThemeInput(t));
+    const VolumeFlyoutLayout lay = VolumeFlyoutComputeLayout(g_x, g_y);
+
     const u32 stored = audio::AudioGetMasterVolume();
     const bool muted = audio::AudioIsMuted();
     const u32 shown = muted ? 0u : stored;
 
-    FramebufferFillRoundRect(g_x, g_y, kW, kH, 6, t.desktop_bg);
-    FramebufferDrawRoundRect(g_x, g_y, kW, kH, 6, t.taskbar_accent);
+    u32 cur_x = 0u;
+    u32 cur_y = 0u;
+    CursorPosition(&cur_x, &cur_y);
+    const bool hover_mute = VolumeFlyoutMuteContains(cur_x, cur_y);
+    const bool hover_slider = g_dragging || VolumeFlyoutSliderContains(cur_x, cur_y);
 
-    // Title + live percent.
-    ChromeTextDraw(ChromeTextRole::Caption, g_x + kPad, g_y + 8, "VOLUME", kWhite, t.desktop_bg);
+    if (pal.aurora_glass)
+    {
+        const u32 radius = (pal.corner_radius > 10u) ? 10u : pal.corner_radius;
+        const u8 atlas_opacity = ThemeIntensityEffective(t.shadow_intensity_active);
+        if (atlas_opacity > 0u)
+        {
+            RenderSoftShadow(static_cast<i32>(lay.panel_x), static_cast<i32>(lay.panel_y), lay.panel_w, lay.panel_h,
+                             12U, atlas_opacity, 0x00000000U);
+        }
+        FramebufferApplyBackdropBlur(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, 5u, 2u, pal.glass_argb,
+                                     radius);
+        FramebufferDrawRoundRect(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, radius, pal.border_rgb);
+        if (lay.panel_w > 2u * radius)
+        {
+            FramebufferBlendFill(lay.panel_x + radius, lay.panel_y + 1u, lay.panel_w - 2u * radius, 1u, pal.sheen_argb);
+        }
+
+        // Title + live percent in contrast-guaranteed Aurora ink.
+        ChromeTextDraw(ChromeTextRole::Caption, lay.panel_x + kPad, lay.panel_y + 10u, "VOLUME", pal.muted_ink_rgb,
+                       pal.surface_rgb, ChromeTextWeight::Bold);
+        char pct[8];
+        FormatPct(shown, pct);
+        const u32 pw = ChromeTextMeasure(ChromeTextRole::Caption, pct, ChromeTextWeight::Bold);
+        ChromeTextDraw(ChromeTextRole::Caption, lay.panel_x + lay.panel_w - kPad - pw, lay.panel_y + 10u, pct,
+                       muted ? pal.danger_rgb : pal.ink_rgb, pal.surface_rgb, ChromeTextWeight::Bold);
+
+        // Mute toggle pill with hover + muted state feedback.
+        u32 mbg = muted ? pal.danger_rgb : (hover_mute ? pal.control_hover_rgb : pal.control_fill_rgb);
+        if (muted && hover_mute)
+        {
+            mbg = BlendOver(pal.danger_rgb, 0x00FFFFFFu, 28u);
+        }
+        const u32 mfg = muted ? OverlayContrastInk(mbg) : pal.ink_rgb;
+        FramebufferFillRoundRect(lay.mute_x, lay.mute_y, lay.mute_w, lay.mute_h, 6u, mbg);
+        FramebufferDrawRoundRect(lay.mute_x, lay.mute_y, lay.mute_w, lay.mute_h, 6u,
+                                 muted ? pal.danger_rgb : (hover_mute ? pal.accent_rgb : pal.border_rgb));
+        const char* ml = muted ? "MUTED" : "MUTE";
+        const u32 mlw = ChromeTextMeasure(ChromeTextRole::Caption, ml, ChromeTextWeight::Bold);
+        const u32 mlh = ChromeTextRoleHeight(ChromeTextRole::Caption);
+        ChromeTextDraw(ChromeTextRole::Caption, lay.mute_x + (lay.mute_w > mlw ? (lay.mute_w - mlw) / 2u : 2u),
+                       lay.mute_y + (lay.mute_h > mlh ? (lay.mute_h - mlh) / 2u : 2u), ml, mfg, mbg,
+                       ChromeTextWeight::Bold);
+
+        // Slider: rounded trough, active fill (dimmed ghost when muted), thumb with hover halo.
+        FramebufferFillRoundRect(lay.track_x, lay.track_y, lay.track_w, lay.track_h, 3u, pal.control_fill_rgb);
+        const u32 bar_pct = muted ? stored : shown;
+        const u32 fillw = (bar_pct >= 100u) ? lay.track_w : (lay.track_w * bar_pct) / 100u;
+        if (fillw > 0u)
+        {
+            const u32 fill_rgb = muted ? pal.muted_ink_rgb : pal.accent_rgb;
+            FramebufferFillRoundRect(lay.track_x, lay.track_y, fillw, lay.track_h, 3u, fill_rgb);
+        }
+        const u32 thumb_x = VolumeFlyoutThumbX(lay.track_x, lay.track_w, bar_pct, kThumbW);
+        const u32 thumb_y = (lay.track_y + lay.track_h / 2u > kThumbH / 2u)
+                                ? (lay.track_y + lay.track_h / 2u - kThumbH / 2u)
+                                : lay.panel_y;
+        if (hover_slider && thumb_x >= 2u && thumb_y >= 2u)
+        {
+            FramebufferBlendRoundRect(thumb_x - 2u, thumb_y - 2u, kThumbW + 4u, kThumbH + 4u, 6u,
+                                      (0x48u << 24) | (pal.accent_rgb & 0x00FFFFFFu));
+        }
+        const u32 thumb_fill = pal.is_light ? 0x00FFFFFFu : 0x00F4F7FAu;
+        FramebufferFillRoundRect(thumb_x, thumb_y, kThumbW, kThumbH, 5u, thumb_fill);
+        FramebufferDrawRoundRect(thumb_x, thumb_y, kThumbW, kThumbH, 5u, muted ? pal.muted_ink_rgb : pal.accent_rgb);
+        return;
+    }
+
+    // Flat / Classic theme path — preserves original visual language while
+    // guaranteeing contrast-safe ink against light or dark desktop_bg.
+    const u32 flat_ink = OverlayContrastInk(t.desktop_bg);
+    FramebufferFillRoundRect(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, 6u, t.desktop_bg);
+    FramebufferDrawRoundRect(lay.panel_x, lay.panel_y, lay.panel_w, lay.panel_h, 6u, t.taskbar_accent);
+
+    ChromeTextDraw(ChromeTextRole::Caption, lay.panel_x + kPad, lay.panel_y + 8u, "VOLUME", flat_ink, t.desktop_bg);
     char pct[8];
     FormatPct(shown, pct);
     const u32 pw = ChromeTextMeasure(ChromeTextRole::Caption, pct);
-    ChromeTextDraw(ChromeTextRole::Caption, g_x + kW - kPad - pw, g_y + 8, pct, kWhite, t.desktop_bg);
+    ChromeTextDraw(ChromeTextRole::Caption, lay.panel_x + lay.panel_w - kPad - pw, lay.panel_y + 8u, pct, flat_ink,
+                   t.desktop_bg);
 
-    // Mute button.
     const u32 mbg = muted ? kMutedRed : t.taskbar_accent;
-    FramebufferFillRoundRect(MuteX(), MuteY(), kMuteW, kMuteH, 4, mbg);
+    const u32 mfg = OverlayContrastInk(mbg);
+    FramebufferFillRoundRect(lay.mute_x, lay.mute_y, lay.mute_w, lay.mute_h, 4u, mbg);
     const char* ml = muted ? "MUTED" : "MUTE";
     const u32 mlw = ChromeTextMeasure(ChromeTextRole::Caption, ml);
     const u32 mlh = ChromeTextRoleHeight(ChromeTextRole::Caption);
-    ChromeTextDraw(ChromeTextRole::Caption, MuteX() + (kMuteW > mlw ? (kMuteW - mlw) / 2 : 2),
-                   MuteY() + (kMuteH > mlh ? (kMuteH - mlh) / 2 : 2), ml, kWhite, mbg, ChromeTextWeight::Bold);
+    ChromeTextDraw(ChromeTextRole::Caption, lay.mute_x + (lay.mute_w > mlw ? (lay.mute_w - mlw) / 2u : 2u),
+                   lay.mute_y + (lay.mute_h > mlh ? (lay.mute_h - mlh) / 2u : 2u), ml, mfg, mbg,
+                   ChromeTextWeight::Bold);
 
-    // Slider: track, filled portion, thumb.
-    const u32 tx = TrackX();
-    const u32 ty = TrackY();
-    const u32 tw = TrackW();
-    FramebufferFillRect(tx, ty, tw, kTrackH, kTrack);
-    const u32 fillw = (shown >= 100u) ? tw : (tw * shown) / 100u;
-    if (fillw > 0)
+    FramebufferFillRect(lay.track_x, lay.track_y, lay.track_w, lay.track_h, kTrack);
+    const u32 fillw = (shown >= 100u) ? lay.track_w : (lay.track_w * shown) / 100u;
+    if (fillw > 0u)
     {
-        FramebufferFillRect(tx, ty, fillw, kTrackH, t.taskbar_accent);
+        FramebufferFillRect(lay.track_x, lay.track_y, fillw, lay.track_h, t.taskbar_accent);
     }
-    const u32 thumb_x = tx + (fillw > 4u ? fillw - 4u : 0u);
-    FramebufferFillRoundRect(thumb_x, ty - 5u, 8u, kTrackH + 10u, 3u, kWhite);
+    const u32 thumb_x = VolumeFlyoutThumbX(lay.track_x, lay.track_w, shown, 8u);
+    FramebufferFillRoundRect(thumb_x, lay.track_y - 5u, 8u, lay.track_h + 10u, 3u, kWhite);
 }
 
 bool VolumeFlyoutContains(u32 x, u32 y)
@@ -159,10 +238,9 @@ bool VolumeFlyoutSliderContains(u32 x, u32 y)
     {
         return false;
     }
-    const u32 tx = TrackX();
-    const u32 ty = TrackY();
-    const u32 tw = TrackW();
-    return x >= tx && x <= tx + tw && y + 8u >= ty && y <= ty + kTrackH + 8u;
+    const VolumeFlyoutLayout lay = VolumeFlyoutComputeLayout(g_x, g_y);
+    return x >= lay.track_x && x <= lay.track_x + lay.track_w && y + 8u >= lay.track_y &&
+           y <= lay.track_y + lay.track_h + 8u;
 }
 
 void VolumeFlyoutSetFromX(u32 x)
@@ -171,28 +249,62 @@ void VolumeFlyoutSetFromX(u32 x)
     {
         return;
     }
-    const u32 tx = TrackX();
-    const u32 tw = TrackW();
-    u32 v;
-    if (tw == 0u || x <= tx)
-    {
-        v = 0u;
-    }
-    else if (x >= tx + tw)
-    {
-        v = 100u;
-    }
-    else
-    {
-        v = ((x - tx) * 100u) / tw;
-    }
+    const VolumeFlyoutLayout lay = VolumeFlyoutComputeLayout(g_x, g_y);
+    const u32 v = VolumeFlyoutPercentFromX(x, lay.track_x, lay.track_w);
     audio::AudioSetMasterVolume(static_cast<u8>(v));
     audio::AudioSetMuted(false);
 }
 
+void VolumeFlyoutBeginDrag(u32 x)
+{
+    if (!g_open)
+    {
+        return;
+    }
+    g_dragging = true;
+    VolumeFlyoutSetFromX(x);
+}
+
+void VolumeFlyoutUpdateDrag(u32 x)
+{
+    if (!g_open || !g_dragging)
+    {
+        return;
+    }
+    VolumeFlyoutSetFromX(x);
+}
+
+void VolumeFlyoutEndDrag()
+{
+    g_dragging = false;
+}
+
+bool VolumeFlyoutIsDragging()
+{
+    return g_open && g_dragging;
+}
+
+bool VolumeFlyoutOnWheel(i32 dz)
+{
+    if (!g_open || dz == 0)
+    {
+        return false;
+    }
+    const u32 cur = audio::AudioGetMasterVolume();
+    const u32 next = VolumeFlyoutStepWheel(cur, dz);
+    audio::AudioSetMasterVolume(static_cast<u8>(next));
+    audio::AudioSetMuted(false);
+    return true;
+}
+
 bool VolumeFlyoutMuteContains(u32 x, u32 y)
 {
-    return g_open && x >= MuteX() && x < MuteX() + kMuteW && y >= MuteY() && y < MuteY() + kMuteH;
+    if (!g_open)
+    {
+        return false;
+    }
+    const VolumeFlyoutLayout lay = VolumeFlyoutComputeLayout(g_x, g_y);
+    return x >= lay.mute_x && x < lay.mute_x + lay.mute_w && y >= lay.mute_y && y < lay.mute_y + lay.mute_h;
 }
 
 } // namespace duetos::drivers::video

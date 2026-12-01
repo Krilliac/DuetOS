@@ -1,5 +1,8 @@
 #pragma once
 
+#include "apps/files_filter.h"
+#include "drivers/video/app_widgets/app_palette.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/widget.h"
 #include "util/types.h"
 
@@ -127,11 +130,33 @@ using PanelDrawFn = void (*)(duetos::u32 x, duetos::u32 y, duetos::u32 w, duetos
 /// Returns true iff the panel consumed the key.
 using PanelKeyFn = bool (*)(char c);
 
+/// Per-panel mouse handler. Receives cursor coordinates in framebuffer
+/// space along with the sub-panel viewport rect `(x, y, w, h)` and the
+/// edge-detected left-button transition flags. Returns true iff the panel
+/// mutated state or hover selection.
+using PanelMouseFn = bool (*)(duetos::u32 x, duetos::u32 y, duetos::u32 w, duetos::u32 h, duetos::u32 cx,
+                              duetos::u32 cy, bool press_edge, bool release_edge, bool left_down);
+
+/// Optional query reporting the active panel's scrollable virtual content
+/// height (`total_h`) and current viewport body height (`view_h`).
+using PanelContentMetricsFn = void (*)(duetos::u32 w, duetos::u32 h, duetos::u32* out_total_h, duetos::u32* out_view_h);
+
 /// Register a sub-panel's draw + key handlers. Late binding so
 /// each panel's source file can install itself in a static
 /// initialiser without making this header depend on every
 /// panel's internals. Passing nullptr clears the slot.
 void SettingsRegisterPanel(Panel p, PanelDrawFn draw, PanelKeyFn key);
+
+/// Attach mouse, content-metrics, and vertical scroll-offset accessors
+/// to a sub-panel registered with `SettingsRegisterPanel`.
+void SettingsRegisterPanelInput(Panel p, PanelMouseFn mouse, PanelContentMetricsFn metrics);
+
+/// Read / reset the active sub-panel's smooth scroll offset in pixels.
+duetos::u32 SettingsPanelScrollY(Panel p);
+void SettingsSetPanelScrollY(Panel p, duetos::u32 scroll_y);
+
+/// Smooth mouse-wheel handler wired into `WindowSetWheelHandler`.
+void SettingsOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 
 /// Per-panel install hooks. Each settings_<panel>.cpp exposes
 /// one of these and SettingsInit calls them all to register.
@@ -187,5 +212,222 @@ void KeyboardSetTypematicIdx(u8 rate, u8 delay);
 /// fires one live query when the flag is toggled on.
 bool DateTimeNtpEnabled();
 void DateTimeSetNtpEnabled(bool enabled);
+
+// ---------------------------------------------------------------------------
+// Pure freestanding theme-surface & Settings swatch helpers (also exercised
+// directly by tests/host/test_settings_theme_swatches.cpp under ASan+UBSan).
+// ---------------------------------------------------------------------------
+
+/// Absolute Rec. 601 luminance difference between two 0x00RRGGBB colours.
+constexpr duetos::u32 AbsLumaDiff(duetos::u32 a_rgb, duetos::u32 b_rgb)
+{
+    const duetos::u32 la = duetos::drivers::video::app_widgets::AppLuma(a_rgb);
+    const duetos::u32 lb = duetos::drivers::video::app_widgets::AppLuma(b_rgb);
+    return (la >= lb) ? (la - lb) : (lb - la);
+}
+
+/// Choose `preferred_rgb` when it holds >= 72 luma contrast over `bg_rgb`;
+/// otherwise fall back to high-contrast light/dark ink for legibility.
+constexpr duetos::u32 PickContrastingInk(duetos::u32 bg_rgb, duetos::u32 preferred_rgb)
+{
+    if (AbsLumaDiff(preferred_rgb, bg_rgb) >= 72U)
+        return preferred_rgb & 0x00FFFFFFU;
+    return (duetos::drivers::video::app_widgets::AppLuma(bg_rgb) > 128U)
+               ? duetos::drivers::video::app_widgets::kAppInkLight
+               : duetos::drivers::video::app_widgets::kAppInkDark;
+}
+
+/// Complete, contrast-checked interior surface palette resolved from an active
+/// Theme. Ensures every kernel app adapts coherently to Aurora Dark, Aurora
+/// Light, Duet Classic, Slate10, Amber, Classic, and HighContrast.
+struct AppThemeSurface
+{
+    bool aurora;
+    bool is_light;
+    duetos::u32 bg;
+    duetos::u32 fg;
+    duetos::u32 fg_muted;
+    duetos::u32 fg_dim;
+    duetos::u32 header_fg;
+    duetos::u32 ok_fg;
+    duetos::u32 warn_fg;
+    duetos::u32 danger_fg;
+    duetos::u32 surface_recess;
+    duetos::u32 surface_wash;
+    duetos::u32 surface_line;
+    duetos::u32 sel_bg;
+    duetos::u32 sel_fg;
+    duetos::u32 toolbar_bg;
+    duetos::u32 footer_bg;
+    duetos::u32 footer_fg;
+};
+
+constexpr AppThemeSurface ResolveAppThemeSurface(duetos::u32 raw_client_rgb, duetos::u32 desktop_bg,
+                                                 duetos::u32 console_fg, duetos::u32 taskbar_accent,
+                                                 duetos::u32 accent_peer, duetos::u32 taskbar_bg,
+                                                 duetos::u8 glass_alpha, bool aurora_wallpaper)
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::app_widgets::AppLuma;
+    using duetos::drivers::video::app_widgets::AppPalette;
+    using duetos::drivers::video::app_widgets::AppPaletteMake;
+    using duetos::drivers::video::app_widgets::kAppInkDark;
+    using duetos::drivers::video::app_widgets::kAppInkLight;
+
+    const duetos::u32 body = (glass_alpha != 0U && glass_alpha != 255U)
+                                 ? BlendOver(desktop_bg, raw_client_rgb, glass_alpha)
+                                 : (raw_client_rgb & 0x00FFFFFFU);
+    const AppPalette pal = AppPaletteMake(body, taskbar_accent, accent_peer, aurora_wallpaper);
+    const bool light = AppLuma(pal.body) > 128U;
+
+    AppThemeSurface s{};
+    s.aurora = pal.aurora;
+    s.is_light = light;
+    s.bg = pal.body;
+    s.fg = pal.aurora ? pal.ink : PickContrastingInk(pal.body, console_fg);
+    s.fg_muted = pal.aurora ? pal.ink_2 : BlendOver(pal.body, s.fg, 184U);
+    s.fg_dim = pal.aurora ? pal.ink_3 : BlendOver(pal.body, s.fg, 132U);
+    s.header_fg = PickContrastingInk(pal.body, pal.accent);
+
+    s.ok_fg = light ? 0x000F7A38U : 0x0040E060U;
+    s.warn_fg = light ? 0x009A5600U : 0x00F5B73AU;
+    s.danger_fg = light ? 0x00B42318U : pal.danger;
+
+    const bool near_black = !light && (AppLuma(pal.body) < 12U);
+    s.surface_recess = pal.aurora
+                           ? pal.recess
+                           : (near_black ? BlendOver(pal.body, 0x00FFFFFFU, 16U)
+                                         : BlendOver(pal.body, light ? 0x00091426U : 0x00000000U, light ? 20U : 48U));
+    s.surface_wash = pal.aurora ? pal.wash : BlendOver(pal.body, light ? 0x00091426U : 0x00FFFFFFU, 18U);
+    s.surface_line = pal.aurora ? pal.line : BlendOver(pal.body, light ? 0x00091426U : 0x00FFFFFFU, 36U);
+    s.sel_bg = pal.aurora ? pal.sel : BlendOver(pal.body, pal.accent, 52U);
+    s.sel_fg = (AbsLumaDiff(pal.accent, s.sel_bg) >= 64U) ? pal.accent
+                                                          : ((AppLuma(s.sel_bg) > 128U) ? kAppInkLight : kAppInkDark);
+    s.toolbar_bg = pal.aurora ? pal.wash : (taskbar_bg & 0x00FFFFFFU);
+    s.footer_bg = pal.aurora ? pal.wash : s.surface_recess;
+    s.footer_fg = pal.aurora ? pal.ink_2 : s.fg_muted;
+    return s;
+}
+
+/// Interactive theme swatch card catalog rendered in Settings -> Display.
+struct ThemeSwatchCard
+{
+    duetos::u8 theme_id;
+    bool aurora;
+    const char* label;
+    duetos::u32 desktop_bg;
+    duetos::u32 window_bg;
+    duetos::u32 title_bar;
+    duetos::u32 accent;
+    duetos::u32 accent_peer;
+    duetos::u32 taskbar_bg;
+    duetos::u32 border;
+};
+
+inline constexpr duetos::u32 kThemeSwatchCount = 6U;
+inline constexpr duetos::u32 kThemeSwatchCols = 2U;
+inline constexpr duetos::u32 kThemeSwatchRows = 3U;
+inline constexpr duetos::u32 kThemeSwatchCardH = 46U;
+inline constexpr duetos::u32 kThemeSwatchGapX = 6U;
+inline constexpr duetos::u32 kThemeSwatchGapY = 6U;
+inline constexpr duetos::u32 kThemeSwatchScrollBarReserve = 6U;
+inline constexpr duetos::u32 kSettingsPanelScrollRowPx = 14U;
+
+inline constexpr ThemeSwatchCard kThemeSwatches[kThemeSwatchCount] = {
+    {3U, true, "Aurora Dark", 0x000B0E13U, 0x00141A22U, 0x00207A6FU, 0x002DD4BFU, 0x00FFC046U, 0x001C222BU,
+     0x002A323CU},
+    {4U, true, "Aurora Light", 0x00EDEFF2U, 0x00F4F5F7U, 0x000F8C80U, 0x000F8C80U, 0x00FFC046U, 0x00DDE1E6U,
+     0x00B5BCC4U},
+    {8U, false, "Duet Classic", 0x00008080U, 0x00C0C0C0U, 0x00404040U, 0x002DD4BFU, 0x002DD4BFU, 0x00C0C0C0U,
+     0x00808080U},
+    {1U, false, "Slate", 0x001F1F28U, 0x00252529U, 0x000078D7U, 0x000078D7U, 0x000078D7U, 0x0017171CU, 0x002D2D33U},
+    {2U, false, "Amber", 0x000A0500U, 0x00100800U, 0x00804020U, 0x00FF9020U, 0x00FFA830U, 0x00140A00U, 0x00603018U},
+    {9U, false, "High Contrast", 0x00000000U, 0x00000000U, 0x00FFFF00U, 0x00FFFF00U, 0x00FFFFFFU, 0x00000000U,
+     0x00FFFFFFU},
+};
+
+struct SwatchCardPlacement
+{
+    duetos::i32 x;
+    duetos::i32 y;
+    duetos::u32 w;
+    duetos::u32 h;
+    bool valid;
+};
+
+constexpr duetos::u32 SwatchGridTotalHeight()
+{
+    return kThemeSwatchRows * kThemeSwatchCardH + (kThemeSwatchRows - 1U) * kThemeSwatchGapY;
+}
+
+constexpr SwatchCardPlacement ComputeSwatchCardRect(duetos::u32 grid_x, duetos::u32 grid_y, duetos::u32 avail_w,
+                                                    duetos::u32 index, duetos::u32 scroll_y)
+{
+    if (index >= kThemeSwatchCount || avail_w <= kThemeSwatchScrollBarReserve + kThemeSwatchGapX + 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const duetos::u32 usable_w = avail_w - kThemeSwatchScrollBarReserve;
+    const duetos::u32 card_w = (usable_w - kThemeSwatchGapX) / kThemeSwatchCols;
+    if (card_w < 16U)
+        return SwatchCardPlacement{0, 0, 0U, 0U, false};
+    const duetos::u32 row = index / kThemeSwatchCols;
+    const duetos::u32 col = index % kThemeSwatchCols;
+    const duetos::i64 sx =
+        static_cast<duetos::i64>(grid_x) + static_cast<duetos::i64>(col * (card_w + kThemeSwatchGapX));
+    const duetos::i64 sy = static_cast<duetos::i64>(grid_y) +
+                           static_cast<duetos::i64>(row * (kThemeSwatchCardH + kThemeSwatchGapY)) -
+                           static_cast<duetos::i64>(scroll_y);
+    return SwatchCardPlacement{static_cast<duetos::i32>(sx), static_cast<duetos::i32>(sy), card_w, kThemeSwatchCardH,
+                               true};
+}
+
+constexpr duetos::u32 SwatchCardHitTest(duetos::u32 grid_x, duetos::u32 grid_y, duetos::u32 avail_w,
+                                        duetos::u32 clip_y0, duetos::u32 clip_y1, duetos::u32 scroll_y, duetos::u32 px,
+                                        duetos::u32 py)
+{
+    if (py < clip_y0 || py >= clip_y1 || px < grid_x || px >= grid_x + avail_w)
+        return kThemeSwatchCount;
+    for (duetos::u32 i = 0; i < kThemeSwatchCount; ++i)
+    {
+        const SwatchCardPlacement r = ComputeSwatchCardRect(grid_x, grid_y, avail_w, i, scroll_y);
+        if (!r.valid)
+            continue;
+        const duetos::i64 pxi = static_cast<duetos::i64>(px);
+        const duetos::i64 pyi = static_cast<duetos::i64>(py);
+        if (pxi >= r.x && pxi < static_cast<duetos::i64>(r.x) + static_cast<duetos::i64>(r.w) && pyi >= r.y &&
+            pyi < static_cast<duetos::i64>(r.y) + static_cast<duetos::i64>(r.h))
+        {
+            return i;
+        }
+    }
+    return kThemeSwatchCount;
+}
+
+/// Look up index into `kThemeSwatches` for a `ThemeId` byte, or `kThemeSwatchCount` if absent.
+constexpr duetos::u32 SwatchIndexForThemeId(duetos::u8 theme_id_raw)
+{
+    for (duetos::u32 i = 0; i < kThemeSwatchCount; ++i)
+    {
+        if (kThemeSwatches[i].theme_id == theme_id_raw)
+            return i;
+    }
+    return kThemeSwatchCount;
+}
+
+/// Step the active Settings tab using mouse-wheel notches (`dz > 0` moves left toward General).
+inline Panel StepSettingsTabByWheel(Panel cur, duetos::i32 dz)
+{
+    const duetos::u32 count = static_cast<duetos::u32>(Panel::kCount);
+    const duetos::u32 next = ux::WheelStepSelection(static_cast<duetos::u32>(cur), count, dz, 1U);
+    return static_cast<Panel>(next);
+}
+
+/// Smooth pixel-scroll stepper shared across every Settings tab (`3 * 14 = 42 px` default, `14 px` with Shift).
+inline duetos::u32 StepSettingsPanelScrollY(duetos::u32 scroll_y, duetos::u32 total_h, duetos::u32 view_h,
+                                            duetos::i32 dz, bool fine_step)
+{
+    const duetos::u32 step_px =
+        fine_step ? kSettingsPanelScrollRowPx : (ux::kSmoothWheelRowsPerNotch * kSettingsPanelScrollRowPx);
+    return ux::WheelStepViewTop(scroll_y, total_h, view_h, dz, step_px);
+}
 
 } // namespace duetos::apps::settings

@@ -130,4 +130,64 @@ bool CalculatorMemorySet();
 /// coherent — the `M` indicator is driven off `set`.
 void CalculatorMemoryRestore(i64 value, bool set);
 
+/// Maximum character capacity (including NUL) for the expression tape line.
+inline constexpr duetos::u32 kExprTapeCap = 40U;
+
+/// Format a completed binary expression `"<lhs> <op> <rhs> ="` into `out`,
+/// guaranteeing NUL termination within `cap` bytes.
+inline void FormatCompletedBinaryExpr(const char* lhs, char op, const char* rhs, char* out, duetos::u32 cap)
+{
+    if (out == nullptr || cap == 0U)
+        return;
+    duetos::u32 o = 0U;
+    auto push = [&](const char* s)
+    {
+        if (s == nullptr)
+            return;
+        while (*s != '\0' && o + 1U < cap)
+            out[o++] = *s++;
+    };
+    auto push_ch = [&](char ch)
+    {
+        if (o + 1U < cap)
+            out[o++] = ch;
+    };
+    push(lhs);
+    push_ch(' ');
+    push_ch(op);
+    push_ch(' ');
+    push(rhs);
+    push_ch(' ');
+    push_ch('=');
+    out[o] = '\0';
+}
+
+/// Format a completed unary expression `"<tag>(<arg>) ="` into `out`,
+/// guaranteeing NUL termination within `cap` bytes.
+inline void FormatCompletedUnaryExpr(const char* tag, const char* arg, char* out, duetos::u32 cap)
+{
+    if (out == nullptr || cap == 0U)
+        return;
+    duetos::u32 o = 0U;
+    auto push = [&](const char* s)
+    {
+        if (s == nullptr)
+            return;
+        while (*s != '\0' && o + 1U < cap)
+            out[o++] = *s++;
+    };
+    auto push_ch = [&](char ch)
+    {
+        if (o + 1U < cap)
+            out[o++] = ch;
+    };
+    push(tag);
+    push_ch('(');
+    push(arg);
+    push_ch(')');
+    push_ch(' ');
+    push_ch('=');
+    out[o] = '\0';
+}
+
 } // namespace duetos::apps::calculator

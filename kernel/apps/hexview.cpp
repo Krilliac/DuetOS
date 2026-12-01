@@ -1,12 +1,15 @@
 #include "apps/hexview.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/dialog.h"
@@ -500,6 +503,7 @@ constinit auto g_hexview =
 constinit bool g_hexview_bound = false;
 constinit bool g_hexview_prev_left_down = false;
 constinit bool g_hexview_self_test_passed = false;
+constinit u32 g_hover_row_1 = 0; // 1-based byte-grid row index (0 = none)
 
 // Walk the recursive WidgetChain by hand to grab a stable
 // pointer to each nav button. Chain order mirrors the
@@ -530,14 +534,50 @@ AppLabel& HvFooterLabel()
     return g_hexview.chain.tail.tail.tail.tail.tail.tail.head;
 }
 
+duetos::drivers::video::app_widgets::AppPalette Pal()
+{
+    using duetos::drivers::video::ThemeRole;
+    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::HexView)];
+    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+}
+
+void ApplyHexviewPalette()
+{
+    const auto p = Pal();
+    const auto& th = ThemeCurrent();
+    const u32 bg = p.aurora ? p.body : 0x00101828U;
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
+
+    auto& toolbar = g_hexview.chain.head;
+    toolbar.bg_rgb = p.aurora ? p.wash : 0U;
+
+    for (u32 i = 0; i < kHvNavBtnCount; ++i)
+    {
+        AppButton* btn = HvNavButton(i);
+        btn->bg_rgb = p.aurora ? p.recess : 0U;
+        btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+    }
+
+    auto& header = HvHeaderLabel();
+    header.fg_rgb = ink_addr;
+    header.bg_rgb = bg;
+
+    auto& status = HvStatusLabel();
+    status.fg_rgb = fg;
+    status.bg_rgb = bg;
+
+    auto& footer = HvFooterLabel();
+    footer.fg_rgb = dim;
+    footer.bg_rgb = bg;
+}
+
 void BindHexviewOnce()
 {
     if (g_hexview_bound)
         return;
     g_hexview_bound = true;
-
-    auto& toolbar = g_hexview.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
 
     static const char* const kHvNavLabels[kHvNavBtnCount] = {"PREV", "NEXT", "RSCN"};
     using ClickFn = void (*)();
@@ -548,39 +588,27 @@ void BindHexviewOnce()
         btn->label = kHvNavLabels[i];
         btn->on_click = kHvNavClicks[i];
         btn->weight = ChromeTextWeight::Regular;
-        btn->bg_rgb = 0; // theme role default
-        btn->fg_rgb = 0x00101828U;
     }
-
-    const auto& th = ThemeCurrent();
-    const u32 bg = 0x00101828;
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
-    const u32 ink_addr = 0x00808FA0;
 
     auto& header = HvHeaderLabel();
     header.text = g_idx_text;
     header.role = ChromeTextRole::Caption;
     header.weight = ChromeTextWeight::Regular;
-    header.fg_rgb = ink_addr;
-    header.bg_rgb = bg;
     header.align_left = true;
 
     auto& status = HvStatusLabel();
     status.text = g_state.status;
     status.role = ChromeTextRole::Body;
     status.weight = ChromeTextWeight::Regular;
-    status.fg_rgb = fg;
-    status.bg_rgb = bg;
     status.align_left = true;
 
     auto& footer = HvFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = bg;
     footer.align_left = true;
+
+    ApplyHexviewPalette();
 }
 
 // Re-anchor the toolbar + buttons + labels to the live client
@@ -742,13 +770,14 @@ void ClickRescan()
 // no per-column alignment model so the grid stays raw.
 void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
 {
+    const auto p = Pal();
     const auto& th = ThemeCurrent();
-    const u32 bg = 0x00101828;
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
-    const u32 ink_addr = 0x00808FA0;
+    const u32 bg = p.aurora ? p.body : 0x00101828U;
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+    const u32 ink_addr = p.aurora ? p.accent : 0x00808FA0U;
     const u32 ink_hex = fg;
-    const u32 ink_ascii = 0x00B0B8C8;
+    const u32 ink_ascii = p.aurora ? p.ink_2 : 0x00B0B8C8U;
 
     if (g_state.needs_load)
     {
@@ -776,6 +805,8 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
     const u32 first_row = g_state.row_offset;
     const u32 to_draw = (rows_visible < (total_rows - first_row)) ? rows_visible : (total_rows - first_row);
 
+    const u32 row_w =
+        (cw > duetos::drivers::video::kScrollbarWidth + 2U) ? (cw - duetos::drivers::video::kScrollbarWidth - 2U) : cw;
     char hex2[3];
     char addr8[9];
     for (u32 r = 0; r < to_draw; ++r)
@@ -784,7 +815,21 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
         const u32 byte_off = row_idx * kBytesPerRow;
         FormatHex8(addr8, byte_off);
         const u32 row_y = cy + r * kRowH;
-        FramebufferDrawString(cx + kPad, row_y, addr8, ink_addr, bg);
+        const bool hov = (row_idx + 1U == g_hover_row_1);
+        u32 row_bg = bg;
+        if (p.aurora)
+        {
+            const u32 base = (r & 1U) ? p.wash : p.body;
+            row_bg = hov ? duetos::drivers::video::BlendOver(base, p.accent, 18U) : base;
+            if (row_bg != bg)
+                FramebufferFillRect(cx, row_y, row_w, kRowH, row_bg);
+        }
+        else if (hov)
+        {
+            row_bg = duetos::drivers::video::BlendOver(bg, ink_addr, 24U);
+            FramebufferFillRect(cx, row_y, row_w, kRowH, row_bg);
+        }
+        FramebufferDrawString(cx + kPad, row_y, addr8, ink_addr, row_bg);
 
         // 16 hex bytes split 8 / 8.
         u32 col_x = cx + kPad + 8 * 8 + 8; // after offset + 1 space
@@ -794,7 +839,7 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
             if (ofs >= g_state.bytes_len)
                 break;
             FormatHex2(hex2, g_state.bytes[ofs]);
-            FramebufferDrawString(col_x, row_y, hex2, ink_hex, bg);
+            FramebufferDrawString(col_x, row_y, hex2, ink_hex, row_bg);
             col_x += 3 * 8; // "XX " = 3 cells
             if (b == 7)
                 col_x += 8; // extra gap between two groups of 8
@@ -813,7 +858,7 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
         // Anchor ASCII gutter at a fixed column so short rows
         // don't slide it left.
         const u32 ascii_x = cx + kPad + (8 + 1 + (16 * 3 + 1) + 1) * 8;
-        FramebufferDrawString(ascii_x, row_y, ascii, ink_ascii, bg);
+        FramebufferDrawString(ascii_x, row_y, ascii, ink_ascii, row_bg);
     }
 
     // Scrollbar registration so the kernel mouse loop can drag.
@@ -845,7 +890,8 @@ void PaintByteGrid(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    const u32 bg = 0x00101828;
+    const auto p = Pal();
+    const u32 bg = p.aurora ? p.body : 0x00101828U;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
     // Pass D chrome: refresh the [i/N] header + footer text from
@@ -854,6 +900,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // (carve-out) sits in the band between the status row and
     // the footer label.
     BindHexviewOnce();
+    ApplyHexviewPalette();
     RefreshHexviewHeader();
     RefreshHexviewFooter();
     RebindHexviewBounds(cx, cy, cw, ch);
@@ -987,12 +1034,17 @@ bool HexViewFeedArrow(duetos::u16 keycode)
 void HexViewOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
     using duetos::drivers::input::kKeyModCtrl;
+    using duetos::drivers::input::kKeyModShift;
     if (dz == 0)
         return;
-    const bool ctrl = (modifiers & kKeyModCtrl) != 0;
-    const i32 step = ctrl ? 16 : 1;
-    // Convention: wheel-up scrolls toward earlier bytes.
-    ScrollRows((dz > 0) ? -step * dz : step * (-dz));
+    const u32 total_rows = (g_state.bytes_len + kBytesPerRow - 1U) / kBytesPerRow;
+    if (total_rows == 0)
+        return;
+    const u32 rows_per_notch = (modifiers & kKeyModCtrl)
+                                   ? 16U
+                                   : ((modifiers & kKeyModShift) ? 1U : duetos::apps::ux::kSmoothWheelRowsPerNotch);
+    // Convention: wheel-up (dz > 0) scrolls toward earlier bytes (offset 0).
+    g_state.row_offset = duetos::apps::ux::WheelStepSelection(g_state.row_offset, total_rows, dz, rows_per_notch);
 }
 
 bool HexViewSelectByName(const char* name)
@@ -1132,6 +1184,26 @@ void HexViewMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+    const u32 top_band = kHvToolbarH + kHvHeaderH + kHvStatusH;
+    const u32 bot_band = kHvFooterH;
+    const u32 grid_y = client_y + top_band;
+    const u32 grid_h = (client_h > top_band + bot_band) ? (client_h - top_band - bot_band) : 0;
+    const u32 grid_end_x = (client_w > duetos::drivers::video::kScrollbarWidth)
+                               ? (client_x + client_w - duetos::drivers::video::kScrollbarWidth)
+                               : (client_x + client_w);
+    u32 hit_row_1 = 0;
+    if (inside_window && g_state.bytes != nullptr && g_state.bytes_len > 0 && grid_h >= kRowH && cx < grid_end_x &&
+        cy >= grid_y && cy < grid_y + grid_h)
+    {
+        const u32 total_rows = (g_state.bytes_len + kBytesPerRow - 1U) / kBytesPerRow;
+        const u32 rows_visible = grid_h / kRowH;
+        const u32 rel = (cy - grid_y) / kRowH;
+        const u32 row_idx = g_state.row_offset + rel;
+        if (rel < rows_visible && row_idx < total_rows)
+            hit_row_1 = row_idx + 1U;
+    }
+    g_hover_row_1 = hit_row_1;
+
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};

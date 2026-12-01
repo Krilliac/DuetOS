@@ -325,15 +325,28 @@ DockSurface g_library;
 StartPage g_startpage;
 constexpr u32 kNavBtnCount = 7U;
 
-// Hover + tab-scroll state maintained by BrowserMouseInput and sampled by
-// DrawTabStrip / DrawToolbar / BrowserOnWheel under the compositor lock.
+// Hover + tab-scroll + Library dock state maintained by BrowserMouseInput
+// and sampled by DrawTabStrip / DrawToolbar / DrawLibrarySurface /
+// BrowserOnWheel under the compositor lock.
 TabHit g_hover_tab{};
 OmniHit g_hover_omni{};
 constinit bool g_hover_home = false;
 constinit bool g_cursor_in_tab_strip = false;
+DownloadLog g_downloads{};
+constinit LibrarySection g_library_section = LibrarySection::Bookmarks;
+constinit u32 g_library_scroll = 0U;
+LibraryHit g_hover_library{};
+constinit DockHeaderHit g_hover_assistant_hdr = DockHeaderHit::None;
+constinit bool g_cursor_in_library = false;
 // Scroll offset to restore on the next RenderPage after switching back to
 // a previously scrolled tab. Consumed and reset to 0 by RenderPage.
 constinit i32 g_pending_restore_scroll_y = 0;
+
+tokens::BrowserPalette ActiveBrowserPalette()
+{
+    const auto& th = ThemeCurrent();
+    return tokens::ResolvePalette(th.role_client[static_cast<u32>(ThemeRole::Browser)]);
+}
 
 void ShowBlankTab();
 void SyncActiveTabFromState(const char* title_override = nullptr);
@@ -991,10 +1004,10 @@ void HistoryPush(const char* url)
 void RescanBookmarks()
 {
     namespace fat = fs::fat32;
-    g_state.bookmark_count = 0;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return;
+    g_state.bookmark_count = 0;
     fat::DirEntry e;
     if (!fat::Fat32LookupPath(v, kBookmarkPath, &e))
         return;
@@ -1161,6 +1174,7 @@ void SaveDownload()
     }
     else
     {
+        g_downloads.Record(path, g_state.url, g_state.body_len, true);
         StatusSet("saved: ");
         StrAppend(g_state.status, kStatusCap, path);
     }
@@ -1444,6 +1458,7 @@ bool SaveDownloadAs(const u8* data, u32 len, const char* filename)
         StatusSet("download: write failed");
         return false;
     }
+    g_downloads.Record(filename, g_state.url, len, true);
     StatusSet("Downloaded: ");
     StrAppend(g_state.status, kStatusCap, filename);
     return true;
@@ -2867,6 +2882,7 @@ void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUrlCap], u32 count, u32 fg, u32 dim,
               u32 bg)
 {
+    const auto pal = ActiveBrowserPalette();
     FramebufferDrawString(cx + 4, cy + 4, title, fg, bg);
     if (count == 0)
     {
@@ -2884,8 +2900,8 @@ void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUr
         const u32 y = top + i * kRowH;
         if (idx == g_state.list_selection)
         {
-            FramebufferFillRect(cx, y, cw, kRowH, 0x00C0C888);
-            FramebufferDrawString(cx + 4, y + 1, list[idx], 0x00101020, 0x00C0C888);
+            FramebufferFillRect(cx, y, cw, kRowH, pal.row_sel);
+            FramebufferDrawString(cx + 4, y + 1, list[idx], pal.ink_bright, pal.row_sel);
         }
         else
         {
@@ -3194,6 +3210,30 @@ void DrawGlyphMenuDots(i32 cx, i32 cy, u32 rgb)
     FramebufferFillRect(static_cast<u32>(cx - 1), static_cast<u32>(cy + 3), 2U, 2U, rgb);
 }
 
+// Dock/Float header button glyph: when floating, shows a docked-right sidebar
+// icon ("dock to side"); when docked, shows overlapping floating cards ("pop out").
+void DrawGlyphDockToggle(i32 cx, i32 cy, bool docked, u32 rgb, u32 bg)
+{
+    if (cx < 5 || cy < 5)
+        return;
+    if (!docked)
+    {
+        // Outer frame + right-docked solid sidebar band.
+        duetos::drivers::video::FramebufferDrawRect(static_cast<u32>(cx - 4), static_cast<u32>(cy - 4), 9U, 9U, rgb,
+                                                    1U);
+        FramebufferFillRect(static_cast<u32>(cx + 1), static_cast<u32>(cy - 3), 3U, 7U, rgb);
+    }
+    else
+    {
+        // Two overlapping floating frames (pop-out).
+        duetos::drivers::video::FramebufferDrawRect(static_cast<u32>(cx - 2), static_cast<u32>(cy - 4), 7U, 7U, rgb,
+                                                    1U);
+        FramebufferFillRect(static_cast<u32>(cx - 4), static_cast<u32>(cy - 2), 7U, 7U, bg);
+        duetos::drivers::video::FramebufferDrawRect(static_cast<u32>(cx - 4), static_cast<u32>(cy - 2), 7U, 7U, rgb,
+                                                    1U);
+    }
+}
+
 // Draw a NUL-terminated string clipped to `max_chars` (with trailing ".." if
 // truncated) so text inside tabs and pills never spills past its container.
 void DrawClippedString(u32 x, u32 y, const char* s, u32 max_chars, u32 fg, u32 bg)
@@ -3251,7 +3291,8 @@ Rect EffectivePillRect(const Rect& tb)
 // and '+' stays pinned at the right edge.
 void DrawTabStrip(u32 cx, u32 cy, u32 cw)
 {
-    FramebufferFillRect(cx, cy, cw, kTabStripH, tokens::kCanvas);
+    const auto pal = ActiveBrowserPalette();
+    FramebufferFillRect(cx, cy, cw, kTabStripH, pal.canvas);
     const Rect strip{cx, cy, cw, kTabStripH};
     const u32 chipY = cy + (kTabStripH - 8U) / 2U;
     const i32 midY = static_cast<i32>(cy + kTabStripH / 2U);
@@ -3264,9 +3305,9 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
         const bool hovLeft = canLeft && g_hover_tab.kind == TabHitKind::ScrollLeft;
         if (hovLeft && sl.w > 2U && sl.h > 8U)
             duetos::drivers::video::FramebufferFillRoundRect(sl.x + 1U, sl.y + 4U, sl.w - 2U, sl.h - 8U, 4U,
-                                                             tokens::kPanelHi);
+                                                             pal.panel_hi);
         DrawGlyphChevron(static_cast<i32>(sl.x + sl.w / 2U), midY, /*left=*/true,
-                         hovLeft ? 0x00FFFFFFU : (canLeft ? tokens::kInk : tokens::kInkDim));
+                         hovLeft ? pal.ink_hover : (canLeft ? pal.ink : pal.ink_dim));
     }
 
     const u32 startIdx = g_tabs.HasOverflow(strip) ? g_tabs.ClampedScrollOffset(strip) : 0U;
@@ -3282,15 +3323,15 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
         // Privileged-Origin armed: the ACTIVE tab (the one live page) wears a
         // crimson top-accent instead of the teal one — an unspoofable signal.
         const bool armedTab = on && PrivShouldRenderArmed();
-        const u32 tabbg = on ? tokens::kPanelHi : (hovTab ? 0x0018202AU : tokens::kPanel);
+        const u32 tabbg = on ? pal.panel_hi : (hovTab ? pal.tab_hover : pal.panel);
         const u32 tw = (t.w > 2U) ? t.w - 2U : t.w;
         duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y + 4U, tw, t.h - 4U, tokens::kRadTab, tabbg);
+        if (pal.light && !on && tw > 2U && t.h > 6U)
+            duetos::drivers::video::FramebufferDrawRoundRect(t.x, t.y + 4U, tw, t.h - 4U, tokens::kRadTab, pal.border);
         if (on)
             FramebufferFillRect(t.x + 2U, t.y + 4U, (tw > 4U) ? tw - 4U : tw, 2U,
-                                armedTab ? tokens::kAccentDanger : tokens::kAccentTeal);
-        const u32 chip = armedTab
-                             ? tokens::kAccentDanger
-                             : ((g_tabs.tabs[i].accent == TabAccent::Doc) ? tokens::kAccentAmber : tokens::kAccentTeal);
+                                armedTab ? pal.accent_danger : pal.accent_teal);
+        const u32 chip = TabAccentColor(g_tabs.tabs[i].accent, armedTab, pal);
         if (tw >= 18U)
             duetos::drivers::video::FramebufferFillRoundRect(t.x + 8U, chipY, 8U, 8U, 2U, chip);
 
@@ -3301,8 +3342,7 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
         if (titleRight > titleX)
         {
             const u32 maxChars = (titleRight - titleX) / 8U;
-            DrawClippedString(titleX, chipY, g_tabs.tabs[i].title, maxChars, on ? 0x00E3E9EFU : tokens::kInkMute,
-                              tabbg);
+            DrawClippedString(titleX, chipY, g_tabs.tabs[i].title, maxChars, on ? pal.ink_bright : pal.ink_mute, tabbg);
         }
         if (cr.w > 0 && g_tabs.count > 1)
         {
@@ -3311,9 +3351,9 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
             const u32 bw = (cr.w > 2U) ? (cr.w - 2U) : cr.w;
             const u32 bh = (cr.h > 14U) ? (cr.h - 14U) : cr.h;
             if (hovClose)
-                duetos::drivers::video::FramebufferFillRoundRect(bx, by, bw, bh, 3U, tokens::kAccentDanger);
+                duetos::drivers::video::FramebufferFillRoundRect(bx, by, bw, bh, 3U, pal.accent_danger);
             DrawGlyphCloseX(static_cast<i32>(cr.x + cr.w / 2U), midY, 3,
-                            hovClose ? 0x00FFFFFFU : (on ? tokens::kInkMute : tokens::kInkDim));
+                            hovClose ? 0x00FFFFFFU : (on ? pal.ink_mute : pal.ink_dim));
         }
     }
 
@@ -3324,9 +3364,9 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
         const bool hovRight = canRight && g_hover_tab.kind == TabHitKind::ScrollRight;
         if (hovRight && sr.w > 2U && sr.h > 8U)
             duetos::drivers::video::FramebufferFillRoundRect(sr.x + 1U, sr.y + 4U, sr.w - 2U, sr.h - 8U, 4U,
-                                                             tokens::kPanelHi);
+                                                             pal.panel_hi);
         DrawGlyphChevron(static_cast<i32>(sr.x + sr.w / 2U), midY, /*left=*/false,
-                         hovRight ? 0x00FFFFFFU : (canRight ? tokens::kInk : tokens::kInkDim));
+                         hovRight ? pal.ink_hover : (canRight ? pal.ink : pal.ink_dim));
     }
 
     const Rect nt = g_tabs.NewTabRect(strip);
@@ -3336,9 +3376,9 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
         const bool hovNew = canAdd && g_hover_tab.kind == TabHitKind::NewTab;
         if (hovNew && nt.w > 4U && nt.h > 10U)
             duetos::drivers::video::FramebufferFillRoundRect(nt.x + 2U, nt.y + 5U, nt.w - 4U, nt.h - 10U, 5U,
-                                                             tokens::kPanelHi);
+                                                             pal.panel_hi);
         DrawGlyphPlus(static_cast<i32>(nt.x + nt.w / 2U), midY,
-                      hovNew ? tokens::kAccentTeal : (canAdd ? tokens::kInkMute : tokens::kInkDim));
+                      hovNew ? pal.accent_teal : (canAdd ? pal.ink_mute : pal.ink_dim));
     }
 }
 
@@ -3363,10 +3403,11 @@ Rect PrivArmChipRect(const Rect& pill, u32 pillY, u32 pillH)
 // takes over).
 void DrawToolbar(u32 cx, u32 cy, u32 cw)
 {
+    const auto pal = ActiveBrowserPalette();
     const bool armed = PrivShouldRenderArmed();
     const u32 H = kToolbarH + kUrlBarH + kStatusRowH;
-    FramebufferFillRect(cx, cy, cw, H, tokens::kPanelHi);
-    FramebufferFillRect(cx, cy + H - 1U, cw, 1U, tokens::kBorder);
+    FramebufferFillRect(cx, cy, cw, H, pal.panel_hi);
+    FramebufferFillRect(cx, cy + H - 1U, cw, 1U, pal.border);
     const Rect tb{cx, cy, cw, H};
     const u32 pillH = 26U;
     const u32 pillY = cy + (H - pillH) / 2U;
@@ -3382,15 +3423,15 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         const bool enabled = (i == 0) ? canBack : ((i == 1) ? canFwd : true);
         const bool hov = enabled && g_hover_omni.kind == OmniHitKind::Nav && g_hover_omni.navIndex == i;
         if (hov)
-            duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, tokens::kPanel);
-        const u32 fg = hov ? 0x00FFFFFFU : (enabled ? tokens::kInk : tokens::kInkDim);
+            duetos::drivers::video::FramebufferFillRoundRect(r.x, pillY, r.w, pillH, tokens::kRadBtn, pal.panel);
+        const u32 fg = hov ? pal.ink_hover : (enabled ? pal.ink : pal.ink_dim);
         const i32 gx = static_cast<i32>(r.x + r.w / 2U);
         if (i == 0)
             DrawGlyphArrowLeft(gx, midY, fg);
         else if (i == 1)
             DrawGlyphArrowRight(gx, midY, fg);
         else if (g_state.fetch_in_flight)
-            DrawGlyphCloseX(gx, midY, 4, tokens::kAccentAmber);
+            DrawGlyphCloseX(gx, midY, 4, pal.accent_amber);
         else
             DrawGlyphReload(gx, midY, fg);
     }
@@ -3399,26 +3440,26 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     const Rect home = HomeBtnRect(tb);
     if (home.w > 0)
     {
-        const u32 homeBg = g_hover_home ? tokens::kPanel : tokens::kPanelHi;
+        const u32 homeBg = g_hover_home ? pal.panel : pal.panel_hi;
         if (g_hover_home)
             duetos::drivers::video::FramebufferFillRoundRect(home.x, pillY, home.w, pillH, tokens::kRadBtn, homeBg);
-        DrawGlyphHome(static_cast<i32>(home.x + home.w / 2U), midY, g_hover_home ? 0x00FFFFFFU : tokens::kInk, homeBg);
+        DrawGlyphHome(static_cast<i32>(home.x + home.w / 2U), midY, g_hover_home ? pal.ink_hover : pal.ink, homeBg);
     }
 
     // Omnibox pill with subtle unfocused border and crisp 2px focus ring in UrlEdit.
     const Rect pill = EffectivePillRect(tb);
     const bool urlFocused = (g_state.mode == Mode::UrlEdit);
-    const u32 pillBg = armed ? tokens::kAccentDanger : tokens::kCanvas;
+    const u32 pillBg = armed ? pal.accent_danger : pal.canvas;
     if (urlFocused && pill.x >= 2U && pillY >= 2U)
     {
-        const u32 halo = armed ? 0x44FFFFFFU : 0x442DD4BFU;
+        const u32 halo = armed ? 0x44FFFFFFU : pal.focus_halo_argb;
         duetos::drivers::video::FramebufferBlendRoundRect(pill.x - 2U, pillY - 2U, pill.w + 4U, pillH + 4U,
                                                           tokens::kRadPill + 2U, halo);
     }
     duetos::drivers::video::FramebufferFillRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill, pillBg);
     if (urlFocused)
     {
-        const u32 ring = armed ? 0x00FFFFFFU : tokens::kAccentTeal;
+        const u32 ring = armed ? 0x00FFFFFFU : pal.accent_teal;
         duetos::drivers::video::FramebufferDrawRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill, ring);
         if (pill.w > 2U && pillH > 2U)
             duetos::drivers::video::FramebufferDrawRoundRect(pill.x + 1U, pillY + 1U, pill.w - 2U, pillH - 2U,
@@ -3427,7 +3468,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     else
     {
         duetos::drivers::video::FramebufferDrawRoundRect(pill.x, pillY, pill.w, pillH, tokens::kRadPill,
-                                                         armed ? 0x00FF8A80U : tokens::kBorder);
+                                                         armed ? 0x00FF8A80U : pal.border);
     }
 
     // Left-hand security/origin indicator inside the omnibox pill.
@@ -3437,9 +3478,9 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     if (armed)
         DrawGlyphShieldAlert(iconX, midY, 0x00FFFFFFU, pillBg);
     else if (isHttps)
-        DrawGlyphLock(iconX, midY, tokens::kAccentTeal, pillBg);
+        DrawGlyphLock(iconX, midY, pal.accent_teal, pillBg);
     else
-        DrawGlyphGlobe(iconX, midY, urlFocused ? tokens::kAccentTeal : tokens::kInkDim);
+        DrawGlyphGlobe(iconX, midY, urlFocused ? pal.accent_teal : pal.ink_dim);
 
     const u32 textX = pill.x + 28U;
     const bool showArm = PrivArmAffordanceVisible();
@@ -3448,7 +3489,7 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
                                   : ((pill.w > 12U) ? pill.x + pill.w - 12U : pill.x);
     const u32 availPx = (textRight > textX) ? (textRight - textX) : 0U;
     const u32 maxChars = availPx / 8U;
-    const u32 urlFg = armed ? 0x00FFFFFFU : (hasUrl ? tokens::kInk : tokens::kInkDim);
+    const u32 urlFg = armed ? 0x00FFFFFFU : (hasUrl ? pal.ink : pal.ink_dim);
     const u32 textY = pillY + pillH / 2U - 4U;
 
     if (urlFocused)
@@ -3462,11 +3503,11 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
         if (sliceLen > 0)
             FramebufferDrawString(textX, textY, slice, urlFg, pillBg);
         else if (maxChars > 0)
-            DrawClippedString(textX, textY, "Type a URL or search...", maxChars, tokens::kInkDim, pillBg);
+            DrawClippedString(textX, textY, "Type a URL or search...", maxChars, pal.ink_dim, pillBg);
         const u32 caretX = textX + sliceLen * 8U + 1U;
         if (caretX + 2U <= textRight)
             FramebufferFillRect(caretX, pillY + 6U, 2U, (pillH > 12U) ? (pillH - 12U) : pillH,
-                                armed ? 0x00FFFFFFU : tokens::kAccentTeal);
+                                armed ? 0x00FFFFFFU : pal.accent_teal);
     }
     else
     {
@@ -3478,37 +3519,43 @@ void DrawToolbar(u32 cx, u32 cy, u32 cw)
     if (showArm)
     {
         duetos::drivers::video::FramebufferFillRoundRect(armChip.x, armChip.y, armChip.w, armChip.h, tokens::kRadBtn,
-                                                         tokens::kAccentDanger);
-        FramebufferDrawString(armChip.x + 11U, armChip.y + armChip.h / 2U - 4U, "Arm", 0x00FFFFFFU,
-                              tokens::kAccentDanger);
+                                                         pal.accent_danger);
+        FramebufferDrawString(armChip.x + 11U, armChip.y + armChip.h / 2U - 4U, "Arm", 0x00FFFFFFU, pal.accent_danger);
     }
 
     // ✦ Ask AI button with crisp 4-point geometric spark glyph.
     const Rect ask = g_omni.AskRect(tb);
     const bool hovAsk = (g_hover_omni.kind == OmniHitKind::Ask);
     const bool askOpen = (g_assistant.mode != DockMode::Hidden);
-    const u32 askBg = (hovAsk || askOpen) ? 0x001E2936U : tokens::kPanel;
+    const u32 askBg = (hovAsk || askOpen) ? pal.ask_active_bg : pal.panel;
     duetos::drivers::video::FramebufferFillRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill, askBg);
     if (askOpen || hovAsk)
-        duetos::drivers::video::FramebufferDrawRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill,
-                                                         tokens::kAccentTeal);
-    DrawGlyphSpark(static_cast<i32>(ask.x + 14U), midY, tokens::kAccentTeal);
-    FramebufferDrawString(ask.x + 26U, textY, "Ask", hovAsk ? 0x00FFFFFFU : tokens::kAccentTeal, askBg);
+        duetos::drivers::video::FramebufferDrawRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill, pal.accent_teal);
+    else if (pal.light)
+        duetos::drivers::video::FramebufferDrawRoundRect(ask.x, pillY, ask.w, pillH, tokens::kRadPill, pal.border);
+    DrawGlyphSpark(static_cast<i32>(ask.x + 14U), midY, pal.accent_teal);
+    FramebufferDrawString(ask.x + 26U, textY, "Ask", hovAsk ? pal.ink_hover : pal.accent_teal, askBg);
 
     // ▤ Library button.
     const Rect lib = g_omni.LibraryRect(tb);
     const bool hovLib = (g_hover_omni.kind == OmniHitKind::Library);
     const bool libOpen = (g_library.mode != DockMode::Hidden);
     if (hovLib || libOpen)
-        duetos::drivers::video::FramebufferFillRoundRect(lib.x, pillY, lib.w, pillH, tokens::kRadBtn, tokens::kPanel);
-    DrawGlyphLibrary(static_cast<i32>(lib.x + lib.w / 2U), midY, hovLib ? 0x00FFFFFFU : tokens::kAccentTeal);
+    {
+        const u32 libBg = libOpen ? pal.ask_active_bg : pal.panel;
+        duetos::drivers::video::FramebufferFillRoundRect(lib.x, pillY, lib.w, pillH, tokens::kRadBtn, libBg);
+        if (libOpen)
+            duetos::drivers::video::FramebufferDrawRoundRect(lib.x, pillY, lib.w, pillH, tokens::kRadBtn,
+                                                             pal.accent_teal);
+    }
+    DrawGlyphLibrary(static_cast<i32>(lib.x + lib.w / 2U), midY, hovLib ? pal.ink_hover : pal.accent_teal);
 
     // ⋮ Overflow / Bookmarks button.
     const Rect mn = g_omni.MenuRect(tb);
     const bool hovMenu = (g_hover_omni.kind == OmniHitKind::Menu);
     if (hovMenu)
-        duetos::drivers::video::FramebufferFillRoundRect(mn.x, pillY, mn.w, pillH, tokens::kRadBtn, tokens::kPanel);
-    DrawGlyphMenuDots(static_cast<i32>(mn.x + mn.w / 2U), midY, hovMenu ? 0x00FFFFFFU : tokens::kInkMute);
+        duetos::drivers::video::FramebufferFillRoundRect(mn.x, pillY, mn.w, pillH, tokens::kRadBtn, pal.panel);
+    DrawGlyphMenuDots(static_cast<i32>(mn.x + mn.w / 2U), midY, hovMenu ? pal.ink_hover : pal.ink_mute);
 }
 
 // Draw the full-width warning ribbon under the toolbar while armed, plus the
@@ -3528,12 +3575,13 @@ Rect PrivDisarmBtnRect(u32 cx, u32 cy, u32 cw)
 
 void DrawPrivRibbon(u32 cx, u32 cy, u32 cw)
 {
-    FramebufferFillRect(cx, cy, cw, kPrivRibbonH, tokens::kAccentDanger);
+    const auto pal = ActiveBrowserPalette();
+    FramebufferFillRect(cx, cy, cw, kPrivRibbonH, pal.accent_danger);
     FramebufferDrawString(cx + 10U, cy + kPrivRibbonH / 2U - 4U, "[!] PRIVILEGED SYSTEM ACCESS ARMED - claude.ai/code",
-                          0x00FFFFFFU, tokens::kAccentDanger);
+                          0x00FFFFFFU, pal.accent_danger);
     const Rect db = PrivDisarmBtnRect(cx, cy, cw);
     duetos::drivers::video::FramebufferFillRoundRect(db.x, db.y, db.w, db.h, tokens::kRadBtn, 0x00FFFFFFU);
-    FramebufferDrawString(db.x + 8U, db.y + db.h / 2U - 4U, "Disarm", tokens::kAccentDanger, 0x00FFFFFFU);
+    FramebufferDrawString(db.x + 8U, db.y + db.h / 2U - 4U, "Disarm", pal.accent_danger, 0x00FFFFFFU);
 }
 
 // Reconfirm dialog geometry (centred over the content). Draw + hit-test
@@ -3560,24 +3608,26 @@ void DrawPrivConfirm(const Rect& content)
 {
     if (!g_priv_confirm)
         return;
-    // Dim the content behind the modal (a flat scrim — the painter has no
-    // alpha-blend primitive in this path).
-    FramebufferFillRect(content.x, content.y, content.w, content.h, 0x00050709U);
+    const auto pal = ActiveBrowserPalette();
+    FramebufferFillRect(content.x, content.y, content.w, content.h, pal.scrim);
     const Rect d = PrivConfirmDialogRect(content);
-    duetos::drivers::video::FramebufferFillRoundRect(d.x, d.y, d.w, d.h, tokens::kRadPanel, tokens::kPanel);
-    FramebufferFillRect(d.x, d.y, d.w, 2U, tokens::kAccentDanger); // danger top-accent
-    FramebufferDrawString(d.x + 16U, d.y + 14U, "Arm privileged system access?", tokens::kInk, tokens::kPanel);
-    FramebufferDrawString(d.x + 16U, d.y + 34U, "claude.ai/code will gain scoped fs/proc/kernel/net", tokens::kInkMute,
-                          tokens::kPanel);
-    FramebufferDrawString(d.x + 16U, d.y + 48U, "via kernel cap gates. Ctrl+Shift+Esc revokes instantly.",
-                          tokens::kInkMute, tokens::kPanel);
+    duetos::drivers::video::FramebufferFillRoundRect(d.x, d.y, d.w, d.h, tokens::kRadPanel, pal.panel);
+    if (pal.light)
+        duetos::drivers::video::FramebufferDrawRoundRect(d.x, d.y, d.w, d.h, tokens::kRadPanel, pal.border);
+    FramebufferFillRect(d.x, d.y, d.w, 2U, pal.accent_danger); // danger top-accent
+    FramebufferDrawString(d.x + 16U, d.y + 14U, "Arm privileged system access?", pal.ink, pal.panel);
+    FramebufferDrawString(d.x + 16U, d.y + 34U, "claude.ai/code will gain scoped fs/proc/kernel/net", pal.ink_mute,
+                          pal.panel);
+    FramebufferDrawString(d.x + 16U, d.y + 48U, "via kernel cap gates. Ctrl+Shift+Esc revokes instantly.", pal.ink_mute,
+                          pal.panel);
     const Rect yes = PrivConfirmYesRect(d);
-    duetos::drivers::video::FramebufferFillRoundRect(yes.x, yes.y, yes.w, yes.h, tokens::kRadBtn,
-                                                     tokens::kAccentDanger);
-    FramebufferDrawString(yes.x + 10U, yes.y + yes.h / 2U - 4U, "Arm access", 0x00FFFFFFU, tokens::kAccentDanger);
+    duetos::drivers::video::FramebufferFillRoundRect(yes.x, yes.y, yes.w, yes.h, tokens::kRadBtn, pal.accent_danger);
+    FramebufferDrawString(yes.x + 10U, yes.y + yes.h / 2U - 4U, "Arm access", 0x00FFFFFFU, pal.accent_danger);
     const Rect no = PrivConfirmNoRect(d);
-    duetos::drivers::video::FramebufferFillRoundRect(no.x, no.y, no.w, no.h, tokens::kRadBtn, tokens::kPanelHi);
-    FramebufferDrawString(no.x + 10U, no.y + no.h / 2U - 4U, "Cancel", tokens::kInk, tokens::kPanelHi);
+    duetos::drivers::video::FramebufferFillRoundRect(no.x, no.y, no.w, no.h, tokens::kRadBtn, pal.panel_hi);
+    if (pal.light)
+        duetos::drivers::video::FramebufferDrawRoundRect(no.x, no.y, no.w, no.h, tokens::kRadBtn, pal.border);
+    FramebufferDrawString(no.x + 10U, no.y + no.h / 2U - 4U, "Cancel", pal.ink, pal.panel_hi);
 }
 
 // The DuetOS start page shows when the active tab has no rendered page
@@ -3591,94 +3641,392 @@ bool ShowStartPage()
 }
 
 // Render the new-tab start page (wordmark + Ask/URL prompt + tile row) into
-// the content rect.
+// the content rect, dynamically adapting to Aurora Dark and Aurora Light.
 void DrawStartPage(const Rect& content)
 {
-    FramebufferFillRect(content.x, content.y, content.w, content.h, tokens::kCanvas);
+    const auto pal = ActiveBrowserPalette();
+    FramebufferFillRect(content.x, content.y, content.w, content.h, pal.canvas);
     const Rect wm = g_startpage.WordmarkRect(content);
-    FramebufferDrawString(wm.x + 52U, wm.y + 8U, "DuetOS", tokens::kInk, tokens::kCanvas);
+    FramebufferDrawString(wm.x + 52U, wm.y + 8U, "DuetOS", pal.ink, pal.canvas);
     const Rect pr = g_startpage.PromptRect(content);
-    duetos::drivers::video::FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, 0x000D131AU);
-    duetos::drivers::video::FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, tokens::kAccentTeal);
-    DrawGlyphSpark(static_cast<i32>(pr.x + 18U), static_cast<i32>(pr.y + pr.h / 2U), tokens::kAccentTeal);
-    FramebufferDrawString(pr.x + 30U, pr.y + pr.h / 2U - 4U, "Ask anything, or type a URL", tokens::kInkMute,
-                          0x000D131AU);
+    duetos::drivers::video::FramebufferFillRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.prompt_bg);
+    duetos::drivers::video::FramebufferDrawRoundRect(pr.x, pr.y, pr.w, pr.h, tokens::kRadPill, pal.accent_teal);
+    DrawGlyphSpark(static_cast<i32>(pr.x + 18U), static_cast<i32>(pr.y + pr.h / 2U), pal.accent_teal);
+    FramebufferDrawString(pr.x + 30U, pr.y + pr.h / 2U - 4U, "Ask anything, or type a URL", pal.ink_mute,
+                          pal.prompt_bg);
     for (u32 i = 0; i < g_startpage.tileCount; ++i)
     {
         const Rect t = g_startpage.TileRect(i, content);
-        duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, tokens::kPanel);
+        duetos::drivers::video::FramebufferFillRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.panel);
+        if (pal.light)
+            duetos::drivers::video::FramebufferDrawRoundRect(t.x, t.y, t.w, t.h, tokens::kRadTile, pal.border);
         duetos::drivers::video::FramebufferFillRoundRect(t.x + t.w / 2U - 8U, t.y + 12U, 16U, 16U, 4U,
-                                                         g_startpage.tiles[i].accent);
-        FramebufferDrawString(t.x + 6U, t.y + t.h - 12U, g_startpage.tiles[i].label, tokens::kInkMute, tokens::kPanel);
+                                                         g_startpage.TileAccentForPalette(i, pal));
+        FramebufferDrawString(t.x + 6U, t.y + t.h - 12U, g_startpage.tiles[i].label, pal.ink_mute, pal.panel);
     }
 }
 
-// Render a dockable surface (Assistant / Library) over the content. `body`
-// is the web-content rect the surface floats/docks within. GAP: a docked
-// surface currently OVERLAYS the content rather than reflowing it, and the
-// drag/snap gesture + ghost preview are not yet wired (the DockSurface state
-// machine supports both — see DockSurfaceSelfTest — this is a UI-wiring GAP).
-// `bodyText` is the surface's content line. For the Assistant it is the last
-// local-backend reply (a real source -> sink wiring of the Phase 2b backend);
-// the Library passes a placeholder. `inputLine` (non-null only for the Assistant)
-// is the live editable query line rendered below the reply — the interactive
-// input wired via Mode::AssistantEdit + HandleAssistantEditChar. GAP: a docked
-// surface still OVERLAYS rather than reflows the content (the drag/snap gesture
-// remains unwired — same UI-wiring GAP class noted above).
-void DrawDockSurface(const DockSurface& s, const char* title, const Rect& body, const char* bodyText,
-                     const char* inputLine)
+u32 LibraryCurrentItemCount()
 {
-    if (s.mode == DockMode::Hidden)
+    switch (g_library_section)
+    {
+    case LibrarySection::Bookmarks:
+        return g_state.bookmark_count;
+    case LibrarySection::History:
+        return g_state.history_count;
+    case LibrarySection::Downloads:
+        return g_downloads.count;
+    default:
+        return 0U;
+    }
+}
+
+// Translucent snap-gutter preview drawn while dragging a dockable surface into
+// one of the four body edges.
+void DrawDockSnapGhost(const DockSurface& s, const Rect& body, const tokens::BrowserPalette& pal)
+{
+    if (!s.dragging || s.hoverEdge == DockEdge::None || body.w == 0U || body.h == 0U)
         return;
+    DockSurface preview{};
+    preview.mode = DockMode::Docked;
+    preview.edge = s.hoverEdge;
+    const Rect gr = preview.SurfaceRect(body);
+    if (gr.w == 0U || gr.h == 0U)
+        return;
+    duetos::drivers::video::FramebufferBlendRoundRect(gr.x, gr.y, gr.w, gr.h, tokens::kRadPanel, pal.focus_halo_argb);
+    duetos::drivers::video::FramebufferDrawRoundRect(gr.x, gr.y, gr.w, gr.h, tokens::kRadPanel, pal.accent_teal);
+}
+
+// Shared dockable surface chrome frame + header bar with title, clickable
+// dock/float toggle button, and clickable geometric '×' close button.
+void DrawDockFrameHeader(const DockSurface& s, const char* title, const Rect& body, const tokens::BrowserPalette& pal,
+                         DockHeaderHit hover_hdr)
+{
     const Rect r = s.SurfaceRect(body);
     if (r.w == 0U || r.h == 0U)
         return;
-    duetos::drivers::video::FramebufferFillRoundRect(r.x, r.y, r.w, r.h, tokens::kRadPanel, tokens::kPanel);
-    FramebufferFillRect(r.x, r.y, r.w, 1U, tokens::kAccentTeal); // top accent
-    const u32 hH = 20U;
-    FramebufferFillRect(r.x, r.y + 1U, r.w, hH, tokens::kPanelHi); // header
-    FramebufferDrawString(r.x + 8U, r.y + 6U, title, tokens::kAccentTeal, tokens::kPanelHi);
-    if (r.w > 20U)
-        FramebufferDrawString(r.x + r.w - 16U, r.y + 6U, "x", tokens::kInkMute, tokens::kPanelHi);
-    FramebufferDrawString(r.x + 8U, r.y + hH + 10U, bodyText, tokens::kInkDim, tokens::kPanel);
-    if (inputLine != nullptr)
-        FramebufferDrawString(r.x + 8U, r.y + hH + 26U, inputLine, tokens::kAccentTeal, tokens::kPanel);
+    const u32 cornerRad = (s.mode == DockMode::Floating) ? tokens::kRadPanel : 0U;
+    if (cornerRad > 0U)
+    {
+        duetos::drivers::video::FramebufferFillRoundRect(r.x, r.y, r.w, r.h, cornerRad, pal.panel);
+        duetos::drivers::video::FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, cornerRad, pal.border);
+    }
+    else
+    {
+        FramebufferFillRect(r.x, r.y, r.w, r.h, pal.panel);
+        duetos::drivers::video::FramebufferDrawRect(r.x, r.y, r.w, r.h, pal.border, 1U);
+    }
+    FramebufferFillRect(r.x, r.y, r.w, 1U, pal.accent_teal); // top accent
+
+    const Rect hdr = s.HeaderRect(body);
+    if (hdr.w == 0U || hdr.h == 0U)
+        return;
+    FramebufferFillRect(hdr.x + 1U, hdr.y, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, hdr.h, pal.panel_hi);
+    if (hdr.h >= 2U)
+        FramebufferFillRect(hdr.x + 1U, hdr.y + hdr.h - 1U, (hdr.w > 2U) ? (hdr.w - 2U) : hdr.w, 1U, pal.border);
+
+    const Rect toggleBtn = s.DockToggleBtnRect(body);
+    const Rect closeBtn = s.CloseBtnRect(body);
+    const u32 titleRight = (toggleBtn.w > 0U) ? toggleBtn.x : ((closeBtn.w > 0U) ? closeBtn.x : (hdr.x + hdr.w));
+    const u32 titleX = hdr.x + 8U;
+    if (titleRight > titleX + 4U)
+    {
+        const u32 maxChars = (titleRight - titleX - 4U) / 8U;
+        const u32 textY = hdr.y + ((hdr.h > 8U) ? (hdr.h - 8U) / 2U : 0U);
+        DrawClippedString(titleX, textY, title, maxChars, pal.accent_teal, pal.panel_hi);
+    }
+
+    if (toggleBtn.w > 0U)
+    {
+        const bool hovToggle = (hover_hdr == DockHeaderHit::ToggleDock);
+        const u32 btnBg = hovToggle ? pal.ask_active_bg : pal.panel_hi;
+        if (hovToggle)
+            duetos::drivers::video::FramebufferFillRoundRect(toggleBtn.x, toggleBtn.y, toggleBtn.w, toggleBtn.h, 4U,
+                                                             btnBg);
+        DrawGlyphDockToggle(static_cast<i32>(toggleBtn.x + toggleBtn.w / 2U),
+                            static_cast<i32>(toggleBtn.y + toggleBtn.h / 2U), (s.mode == DockMode::Docked),
+                            hovToggle ? pal.accent_teal : pal.ink_mute, btnBg);
+    }
+
+    if (closeBtn.w > 0U)
+    {
+        const bool hovClose = (hover_hdr == DockHeaderHit::Close);
+        if (hovClose)
+            duetos::drivers::video::FramebufferFillRoundRect(closeBtn.x, closeBtn.y, closeBtn.w, closeBtn.h, 4U,
+                                                             pal.accent_danger);
+        DrawGlyphCloseX(static_cast<i32>(closeBtn.x + closeBtn.w / 2U), static_cast<i32>(closeBtn.y + closeBtn.h / 2U),
+                        3, hovClose ? 0x00FFFFFFU : pal.ink_mute);
+    }
 }
 
-// Route a press to a visible dock surface: a hit inside its rect is consumed;
-// a hit on its close (x) glyph dismisses it. Returns true if consumed.
-bool HandleDockClick(DockSurface& s, const Rect& body, u32 cx, u32 cy)
+// Render the Assistant dockable surface over the content.
+void DrawDockSurface(const DockSurface& s, const char* title, const Rect& body, const char* bodyText,
+                     const char* inputLine, const tokens::BrowserPalette& pal, DockHeaderHit hover_hdr)
 {
     if (s.mode == DockMode::Hidden)
-        return false;
+        return;
+    DrawDockSnapGhost(s, body, pal);
     const Rect r = s.SurfaceRect(body);
-    if (r.w == 0U || r.h == 0U || !r.Contains(cx, cy))
+    if (r.w == 0U || r.h == 0U)
+        return;
+    DrawDockFrameHeader(s, title, body, pal, hover_hdr);
+    const u32 hH = kDockHeaderH;
+    const u32 textX = r.x + 8U;
+    const u32 maxChars = (r.w > 16U) ? (r.w - 16U) / 8U : 0U;
+    if (maxChars > 0U && r.h > hH + 18U)
+        DrawClippedString(textX, r.y + hH + 10U, bodyText, maxChars, pal.ink_mute, pal.panel);
+    if (inputLine != nullptr && maxChars > 0U && r.h > hH + 34U)
+        DrawClippedString(textX, r.y + hH + 26U, inputLine, maxChars, pal.accent_teal, pal.panel);
+}
+
+// Render the interactive Library dock surface with clickable Bookmarks, History,
+// and Downloads tabs, clickable navigation rows, and download size summaries.
+void DrawLibrarySurface(const Rect& body, const tokens::BrowserPalette& pal)
+{
+    if (g_library.mode == DockMode::Hidden)
+        return;
+    DrawDockSnapGhost(g_library, body, pal);
+    const Rect surf = g_library.SurfaceRect(body);
+    if (surf.w == 0U || surf.h == 0U)
+        return;
+
+    DockHeaderHit hdrHover = DockHeaderHit::None;
+    if (g_hover_library.kind == LibraryHitKind::Close)
+        hdrHover = DockHeaderHit::Close;
+    else if (g_hover_library.kind == LibraryHitKind::ToggleDock)
+        hdrHover = DockHeaderHit::ToggleDock;
+    DrawDockFrameHeader(g_library, "Library", body, pal, hdrHover);
+
+    // Section tab strip: Bookmarks / History / Downloads.
+    static constexpr const char* kTabLabels[3] = {"Bookmarks", "History", "Downloads"};
+    static constexpr const char* kTabShort[3] = {"Marks", "Hist", "Dls"};
+    constexpr LibrarySection kSections[3] = {LibrarySection::Bookmarks, LibrarySection::History,
+                                             LibrarySection::Downloads};
+    for (u32 i = 0U; i < 3U; ++i)
+    {
+        const Rect tr = LibraryTabRect(surf, kSections[i]);
+        if (tr.w == 0U || tr.h == 0U)
+            continue;
+        const bool active = (g_library_section == kSections[i]);
+        const bool hovered = (g_hover_library.kind == LibraryHitKind::Tab && g_hover_library.section == kSections[i]);
+        const u32 tabBg = active ? pal.panel : (hovered ? pal.row_hover : pal.panel_hi);
+        const u32 fillX = (i == 0U) ? (tr.x + 1U) : tr.x;
+        const u32 fillW = (i == 0U && tr.w > 1U) ? (tr.w - 1U) : ((i == 2U && tr.w > 1U) ? (tr.w - 1U) : tr.w);
+        FramebufferFillRect(fillX, tr.y, fillW, tr.h, tabBg);
+        const u32 accent = (kSections[i] == LibrarySection::Bookmarks) ? pal.accent_amber : pal.accent_teal;
+        if (active && tr.h >= 2U)
+            FramebufferFillRect(fillX, tr.y + tr.h - 2U, fillW, 2U, accent);
+        else if (tr.h >= 1U)
+            FramebufferFillRect(fillX, tr.y + tr.h - 1U, fillW, 1U, pal.border);
+
+        const char* lbl = (tr.w >= 80U) ? kTabLabels[i] : kTabShort[i];
+        const u32 lblLen = StrLen(lbl);
+        const u32 lblPx = lblLen * 8U;
+        const u32 tx = (tr.w > lblPx) ? (tr.x + (tr.w - lblPx) / 2U) : (tr.x + 2U);
+        const u32 ty = tr.y + ((tr.h > 8U) ? (tr.h - 8U) / 2U : 0U);
+        const u32 maxCh = (tr.w > 4U) ? (tr.w - 4U) / 8U : 0U;
+        const u32 lblFg = active ? pal.ink_bright : (hovered ? pal.ink_hover : pal.ink_mute);
+        DrawClippedString(tx, ty, lbl, maxCh, lblFg, tabBg);
+    }
+
+    const Rect list = LibraryListRect(surf);
+    const u32 visRows = LibraryVisibleRows(surf);
+    if (list.w == 0U || visRows == 0U)
+        return;
+
+    const u32 total = LibraryCurrentItemCount();
+    g_library_scroll = LibraryClampScroll(g_library_scroll, total, visRows);
+
+    if (total == 0U)
+    {
+        const char* emptyMsg = "No bookmarks yet (M)";
+        if (g_library_section == LibrarySection::History)
+            emptyMsg = "No history yet";
+        else if (g_library_section == LibrarySection::Downloads)
+            emptyMsg = "No downloads yet (S)";
+        const u32 maxCh = (list.w > 8U) ? (list.w - 8U) / 8U : 0U;
+        DrawClippedString(list.x + 4U, list.y + 6U, emptyMsg, maxCh, pal.ink_dim, pal.panel);
+        return;
+    }
+
+    for (u32 vr = 0U; vr < visRows; ++vr)
+    {
+        const u32 idx = g_library_scroll + vr;
+        if (idx >= total)
+            break;
+        const Rect rr = LibraryRowRect(surf, vr);
+        if (rr.w == 0U || rr.h == 0U)
+            break;
+        const bool hov = (g_hover_library.kind == LibraryHitKind::Row && g_hover_library.rowIndex == idx);
+        const u32 rowBg = hov ? pal.row_hover : pal.panel;
+        if (hov)
+            duetos::drivers::video::FramebufferFillRoundRect(rr.x, rr.y + 1U, rr.w, (rr.h > 2U) ? (rr.h - 2U) : rr.h,
+                                                             4U, rowBg);
+
+        const u32 dotColor = (g_library_section == LibrarySection::Bookmarks) ? pal.accent_amber : pal.accent_teal;
+        const u32 dotY = rr.y + ((rr.h > 6U) ? (rr.h - 6U) / 2U : 0U);
+        if (rr.w >= 14U)
+            duetos::drivers::video::FramebufferFillRoundRect(rr.x + 4U, dotY, 6U, 6U, 2U, dotColor);
+
+        const u32 textX = rr.x + 14U;
+        const u32 textY = rr.y + ((rr.h > 8U) ? (rr.h - 8U) / 2U : 0U);
+        const u32 textFg = hov ? pal.ink_hover : pal.ink;
+
+        if (g_library_section == LibrarySection::Bookmarks)
+        {
+            const u32 maxCh = (rr.w > 18U) ? (rr.w - 18U) / 8U : 0U;
+            DrawClippedString(textX, textY, g_state.bookmarks[idx], maxCh, textFg, rowBg);
+        }
+        else if (g_library_section == LibrarySection::History)
+        {
+            const u32 histIdx = LibraryHistoryItemIndex(idx, g_state.history_count);
+            if (histIdx < g_state.history_count)
+            {
+                const u32 maxCh = (rr.w > 18U) ? (rr.w - 18U) / 8U : 0U;
+                DrawClippedString(textX, textY, g_state.history[histIdx], maxCh, textFg, rowBg);
+            }
+        }
+        else
+        {
+            const DownloadEntry& dl = g_downloads.entries[idx];
+            char sizeStr[20];
+            FormatDownloadBytes(dl.bytes, sizeStr, sizeof(sizeStr));
+            const u32 sizePx = StrLen(sizeStr) * 8U;
+            const u32 rightEdge = rr.x + rr.w - 4U;
+            if (rightEdge > textX + sizePx + 12U)
+            {
+                const u32 sizeX = rightEdge - sizePx;
+                const u32 nameChars = (sizeX - textX - 4U) / 8U;
+                DrawClippedString(textX, textY, dl.filename, nameChars, textFg, rowBg);
+                FramebufferDrawString(sizeX, textY, sizeStr, pal.ink_mute, rowBg);
+            }
+            else
+            {
+                const u32 maxCh = (rr.w > 18U) ? (rr.w - 18U) / 8U : 0U;
+                DrawClippedString(textX, textY, dl.filename, maxCh, textFg, rowBg);
+            }
+        }
+    }
+}
+
+// Route a press to a generic visible dock surface (Assistant): close button
+// dismisses, dock/float button toggles Floating <-> Docked Right, header drag
+// begins edge-snap drag. Returns true if consumed.
+bool HandleDockClick(DockSurface& s, const Rect& body, u32 cx, u32 cy, bool is_assistant)
+{
+    const DockHeaderHit hh = s.HitTestSurface(body, cx, cy);
+    if (hh == DockHeaderHit::None)
         return false;
-    const Rect close{(r.w > 20U) ? r.x + r.w - 20U : r.x, r.y + 2U, 18U, 18U};
-    if (close.Contains(cx, cy))
+    if (hh == DockHeaderHit::Close)
+    {
         s.Dismiss();
-    return true; // the surface absorbs the press either way.
+        if (is_assistant && g_state.mode == Mode::AssistantEdit)
+            g_state.mode = Mode::View;
+    }
+    else if (hh == DockHeaderHit::ToggleDock)
+    {
+        s.ToggleDockFloat(body, DockEdge::Right);
+    }
+    else if (hh == DockHeaderHit::DragBar)
+    {
+        s.DragBegin();
+    }
+    else if (is_assistant && hh == DockHeaderHit::Body)
+    {
+        g_state.mode = Mode::AssistantEdit;
+    }
+    return true;
+}
+
+// Route a press to the interactive Library dock surface: handles Close,
+// Dock/Float toggle, Header drag, Bookmarks/History/Downloads tab switches,
+// and direct URL navigation on Bookmark/History row clicks.
+bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
+{
+    if (g_library.mode == DockMode::Hidden)
+        return false;
+    const u32 total = LibraryCurrentItemCount();
+    const LibraryHit hit = LibraryHitTest(g_library, body, cx, cy, total, g_library_scroll);
+    if (hit.kind == LibraryHitKind::None)
+        return false;
+
+    switch (hit.kind)
+    {
+    case LibraryHitKind::Close:
+        g_library.Dismiss();
+        break;
+    case LibraryHitKind::ToggleDock:
+        g_library.ToggleDockFloat(body, DockEdge::Right);
+        break;
+    case LibraryHitKind::DragBar:
+        g_library.DragBegin();
+        break;
+    case LibraryHitKind::Tab:
+        g_library_section = hit.section;
+        g_library_scroll = 0U;
+        if (g_library_section == LibrarySection::Bookmarks)
+            RescanBookmarks();
+        break;
+    case LibraryHitKind::Row:
+        if (g_library_section == LibrarySection::Bookmarks)
+        {
+            if (!g_state.fetch_in_flight && hit.rowIndex < g_state.bookmark_count)
+            {
+                char tmp[kUrlCap];
+                StrCopyCap(tmp, kUrlCap, g_state.bookmarks[hit.rowIndex]);
+                StrCopyCap(g_state.url, kUrlCap, tmp);
+                g_state.url_len = StrLen(g_state.url);
+                g_state.mode = Mode::View;
+                if (g_library.mode == DockMode::Floating)
+                    g_library.Dismiss();
+                StartFetch(tmp);
+            }
+        }
+        else if (g_library_section == LibrarySection::History)
+        {
+            const u32 histIdx = LibraryHistoryItemIndex(hit.rowIndex, g_state.history_count);
+            if (!g_state.fetch_in_flight && histIdx < g_state.history_count)
+            {
+                char tmp[kUrlCap];
+                StrCopyCap(tmp, kUrlCap, g_state.history[histIdx]);
+                StrCopyCap(g_state.url, kUrlCap, tmp);
+                g_state.url_len = StrLen(g_state.url);
+                g_state.mode = Mode::View;
+                if (g_library.mode == DockMode::Floating)
+                    g_library.Dismiss();
+                StartFetch(tmp);
+            }
+        }
+        else if (g_library_section == LibrarySection::Downloads && hit.rowIndex < g_downloads.count)
+        {
+            const DownloadEntry& dl = g_downloads.entries[hit.rowIndex];
+            char sizeStr[20];
+            FormatDownloadBytes(dl.bytes, sizeStr, sizeof(sizeStr));
+            StatusSet("Saved: ");
+            StrAppend(g_state.status, kStatusCap, dl.filename);
+            StrAppend(g_state.status, kStatusCap, " (");
+            StrAppend(g_state.status, kStatusCap, sizeStr);
+            StrAppend(g_state.status, kStatusCap, ")");
+        }
+        break;
+    default:
+        break;
+    }
+    return true;
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     const auto& th = ThemeCurrent();
+    const auto pal = ActiveBrowserPalette();
     const u32 bg = th.role_client[static_cast<u32>(ThemeRole::Browser)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 fg = pal.light ? pal.ink : th.console_fg;
+    const u32 dim = pal.light ? pal.ink_mute : th.banner_fg;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
-    // Pass D chrome: refresh the URL bar + footer text from
-    // live state, re-anchor the toolbar / labels to the current
-    // client rect, and paint the WidgetGroup. The pre-existing
-    // raw-paint body / modal-list paths run below, OFFSET to
-    // sit under the new top band the toolbar / URL bar / status
-    // label carve out.
-    // Shell redesign chrome: the tab strip + the new unified toolbar
-    // (Omnibox pill + ✦ Ask + ▤ Library + ⋮) replace the old WidgetGroup
-    // toolbar / URL bar / status row / footer. RebindBrowserBounds is kept
-    // so the (now-unpainted) AppButtons' bounds stay sane for any stray
-    // event, but the chrome is drawn manually below.
+    // Shell redesign chrome: the tab strip + the unified toolbar
+    // (Omnibox pill + ✦ Ask + ▤ Library + ⋮) dynamically follow Aurora
+    // Dark and Aurora Light themes via ActiveBrowserPalette().
     RefreshUrlBarText();
     DrawTabStrip(cx, cy, cw);
     DrawToolbar(cx, cy + kTabStripH, cw);
@@ -3723,8 +4071,6 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // one DockSurface mechanism). `body` is the web-content rect below the
     // chrome they float/dock within.
     const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
-    // Assistant (Phase 2b): show the last backend reply (or the help line if none
-    // yet) above the live editable query line ("> typed_"). Library: placeholder.
     char assistHelp[kAssistReplyCap];
     const char* replyLine;
     if (g_state.assistant_reply[0] != '\0')
@@ -3747,17 +4093,17 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
             inputLine[p++] = '_'; // caret
         inputLine[p] = '\0';
     }
-    DrawDockSurface(g_assistant, "* Assistant", body, replyLine, inputLine);
-    DrawDockSurface(g_library, "L Library", body, "(placeholder)", nullptr);
+    DrawDockSurface(g_assistant, "* Assistant", body, replyLine, inputLine, pal, g_hover_assistant_hdr);
+    DrawLibrarySurface(body, pal);
 
     // Privileged-Origin armed: a crimson border around the content frame —
     // a second unspoofable cue. Drawn after the content so it sits on top.
     if (PrivShouldRenderArmed() && body.w > 4U && body.h > 4U)
     {
-        FramebufferFillRect(body.x, body.y, body.w, 2U, tokens::kAccentDanger);
-        FramebufferFillRect(body.x, body.y + body.h - 2U, body.w, 2U, tokens::kAccentDanger);
-        FramebufferFillRect(body.x, body.y, 2U, body.h, tokens::kAccentDanger);
-        FramebufferFillRect(body.x + body.w - 2U, body.y, 2U, body.h, tokens::kAccentDanger);
+        FramebufferFillRect(body.x, body.y, body.w, 2U, pal.accent_danger);
+        FramebufferFillRect(body.x, body.y + body.h - 2U, body.w, 2U, pal.accent_danger);
+        FramebufferFillRect(body.x, body.y, 2U, body.h, pal.accent_danger);
+        FramebufferFillRect(body.x + body.w - 2U, body.y, 2U, body.h, pal.accent_danger);
     }
 
     // Reconfirm dialog (chrome-drawn, chrome-handled) sits on top of
@@ -4681,6 +5027,31 @@ void BrowserOnWheel(duetos::i32 dz, duetos::u8 modifiers)
         }
     }
 
+    // Vertical wheel scroll inside the Library dock surface when hovered.
+    if (g_cursor_in_library && g_library.mode != DockMode::Hidden)
+    {
+        u32 cx = 0, cy = 0, cw = 0, ch = 0;
+        if (BrowserClientRect(&cx, &cy, &cw, &ch))
+        {
+            const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+            const Rect body{cx, cy + top_band, cw, (ch > top_band) ? (ch - top_band) : 0U};
+            const Rect surf = g_library.SurfaceRect(body);
+            const u32 vis = LibraryVisibleRows(surf);
+            const u32 total = LibraryCurrentItemCount();
+            if (clamped > 0)
+            {
+                const u32 step = static_cast<u32>(clamped);
+                g_library_scroll = (g_library_scroll > step) ? (g_library_scroll - step) : 0U;
+            }
+            else
+            {
+                const u32 step = static_cast<u32>(-clamped);
+                g_library_scroll = LibraryClampScroll(g_library_scroll + step, total, vis);
+            }
+            return;
+        }
+    }
+
     if (g_state.mode == Mode::View)
     {
         // Smooth pixel scroll: 48 px (3 lines) per wheel notch, 144 px with Shift.
@@ -4773,6 +5144,51 @@ void BrowserCycleTab(bool reverse)
     ActivateTab(next, /*save_outgoing_scroll=*/false);
 }
 
+namespace
+{
+Rect CurrentBrowserBodyRect()
+{
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!BrowserClientRect(&cx, &cy, &cw, &ch))
+        return Rect{0U, 0U, 800U, 500U};
+    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    return Rect{cx, cy + top_band, cw, (ch > top_band) ? (ch - top_band) : 0U};
+}
+
+void ToggleLibrarySection(LibrarySection section)
+{
+    if (g_library.mode != DockMode::Hidden && g_library_section == section)
+    {
+        g_library.Dismiss();
+        return;
+    }
+    g_library_section = section;
+    g_library_scroll = 0U;
+    if (section == LibrarySection::Bookmarks)
+        RescanBookmarks();
+    if (g_library.mode == DockMode::Hidden)
+    {
+        const Rect body = CurrentBrowserBodyRect();
+        g_library.SummonWithSize(body, 42U, 62U, 220U, 170U);
+    }
+}
+} // namespace
+
+void BrowserOpenLibraryBookmarks()
+{
+    ToggleLibrarySection(LibrarySection::Bookmarks);
+}
+
+void BrowserOpenLibraryHistory()
+{
+    ToggleLibrarySection(LibrarySection::History);
+}
+
+void BrowserOpenLibraryDownloads()
+{
+    ToggleLibrarySection(LibrarySection::Downloads);
+}
+
 bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
 {
     using namespace duetos::drivers::input;
@@ -4805,6 +5221,21 @@ bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers)
         if (!shift && (keycode == 'r' || keycode == 'R'))
         {
             Reload();
+            return true;
+        }
+        if (!shift && (keycode == 'b' || keycode == 'B'))
+        {
+            BrowserOpenLibraryBookmarks();
+            return true;
+        }
+        if (!shift && (keycode == 'h' || keycode == 'H'))
+        {
+            BrowserOpenLibraryHistory();
+            return true;
+        }
+        if (!shift && (keycode == 'j' || keycode == 'J'))
+        {
+            BrowserOpenLibraryDownloads();
             return true;
         }
     }
@@ -5041,8 +5472,13 @@ bool BrowserFeedChar(char c)
         return true;
     }
 
-    // Control-byte tab shortcuts (Ctrl+T = 0x14, Ctrl+W = 0x17) work from both
-    // View and UrlEdit modes.
+    // Control-byte shortcuts (Ctrl+B = 0x02, Ctrl+T = 0x14, Ctrl+W = 0x17)
+    // work from both View and UrlEdit modes.
+    if (uc == 0x02)
+    {
+        BrowserOpenLibraryBookmarks();
+        return true;
+    }
     if (uc == 0x14)
     {
         BrowserNewTab();
@@ -5187,7 +5623,11 @@ bool BrowserFeedChar(char c)
     }
     if (uc == 0x1B)
     {
-        // Esc clears the status AND drops link focus.
+        // Esc dismisses open dock surfaces first, then clears status & link focus.
+        if (g_library.mode != DockMode::Hidden)
+            g_library.Dismiss();
+        if (g_assistant.mode != DockMode::Hidden)
+            g_assistant.Dismiss();
         StatusSet("");
         g_state.focus_link = kNoLink;
         return true;
@@ -5518,6 +5958,7 @@ void BrowserSelfTest()
         const fat::Volume* dv = fat::Fat32Volume(0);
         if (dv != nullptr)
         {
+            const DownloadLog saved_downloads = g_downloads;
             const bool saved = SaveDownloadAs(dlraw, dlgot, dlfn);
             fat::DirEntry probe;
             if (!saved || !fat::Fat32LookupPath(dv, dlfn, &probe))
@@ -5525,9 +5966,10 @@ void BrowserSelfTest()
             // Status must read "Downloaded: HI.BIN".
             if (g_state.status[0] != 'D' || g_state.status[1] != 'o' || g_state.status[2] != 'w')
                 pass = false;
-            // Clean up so the live desktop doesn't keep the synthetic file.
+            // Clean up so the live desktop doesn't keep the synthetic file or log entry.
             if (saved)
                 fat::Fat32DeleteAtPath(dv, dlfn);
+            g_downloads = saved_downloads;
         }
     }
 
@@ -6187,13 +6629,26 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     const u32 client_right = client_x + client_w;
     const u32 client_bottom = client_y + client_h;
+    const u32 body_top_all = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body_all{client_x, body_top_all, client_w,
+                        (client_bottom > body_top_all) ? (client_bottom - body_top_all) : 0U};
     const bool inside_window = (cx >= client_x && cx < client_right && cy >= client_y && cy < client_bottom);
+
+    // Track in-flight header drag for either dock surface across mouse motion.
+    if (left_down && !press_edge)
+    {
+        if (g_library.dragging)
+            g_library.DragUpdate(body_all, cx, cy);
+        if (g_assistant.dragging)
+            g_assistant.DragUpdate(body_all, cx, cy);
+    }
+
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
         g_browser.DispatchEvent(m);
 
-        // Update tab strip & toolbar hover state for crisp Aurora feedback.
+        // Update tab strip, toolbar & dock-surface hover state for Aurora feedback.
         const Rect strip{client_x, client_y, client_w, kTabStripH};
         const u32 tb_top = client_y + kTabStripH;
         const u32 tb_h = kToolbarH + kUrlBarH + kStatusRowH;
@@ -6211,6 +6666,20 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             g_hover_home = false;
             g_hover_omni = OmniHit{};
         }
+
+        if (g_library.mode != DockMode::Hidden)
+        {
+            g_hover_library = LibraryHitTest(g_library, body_all, cx, cy, LibraryCurrentItemCount(), g_library_scroll);
+            g_cursor_in_library = (g_hover_library.kind != LibraryHitKind::None);
+        }
+        else
+        {
+            g_hover_library = LibraryHit{};
+            g_cursor_in_library = false;
+        }
+        g_hover_assistant_hdr = (g_assistant.mode != DockMode::Hidden && !g_cursor_in_library)
+                                    ? g_assistant.HitTestSurface(body_all, cx, cy)
+                                    : DockHeaderHit::None;
     }
     else
     {
@@ -6218,6 +6687,9 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         g_hover_tab = TabHit{};
         g_hover_omni = OmniHit{};
         g_hover_home = false;
+        g_hover_library = LibraryHit{};
+        g_cursor_in_library = false;
+        g_hover_assistant_hdr = DockHeaderHit::None;
     }
 
     if (press_edge && inside_window)
@@ -6352,11 +6824,18 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 }
                 break;
             case OmniHitKind::Library:
-                // ▤ toggles the Library dock surface.
+                // ▤ toggles the interactive Library dock surface.
                 if (g_library.mode == DockMode::Hidden)
-                    g_library.Summon(body);
+                {
+                    if (g_library_section == LibrarySection::Bookmarks)
+                        RescanBookmarks();
+                    g_library_scroll = 0U;
+                    g_library.SummonWithSize(body, 42U, 62U, 220U, 170U);
+                }
                 else
+                {
                     g_library.Dismiss();
+                }
                 break;
             case OmniHitKind::Menu:
                 ClickBookmarks();
@@ -6383,12 +6862,13 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 return; // the ribbon absorbs the press either way.
             }
         }
-        // Dockable surfaces overlay the content — handle their clicks before
-        // the page. `body` here matches the DrawFn surface rect.
+        // Dockable surfaces overlay the content — handle their clicks in
+        // front-to-back paint order (Library paints over Assistant) before
+        // routing to the start page or rendered web page.
         {
             const u32 body_top = client_y + kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
-            if (HandleDockClick(g_assistant, body, cx, cy) || HandleDockClick(g_library, body, cx, cy))
+            if (HandleLibraryClick(body, cx, cy) || HandleDockClick(g_assistant, body, cx, cy, /*is_assistant=*/true))
                 return;
             // Start page (blank tab): route tile / prompt clicks.
             if (ShowStartPage())
@@ -6470,6 +6950,10 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
     if (release_edge)
     {
+        if (g_library.dragging)
+            g_library.DragEnd(body_all);
+        if (g_assistant.dragging)
+            g_assistant.DragEnd(body_all);
         // Always dispatch MouseUp so a button pressed inside
         // the toolbar and dragged off clears its Pressed flag.
         const Event u{EventKind::MouseUp, cx, cy, 0U, 0U};

@@ -145,7 +145,9 @@ Keyboard shortcuts for the same operations:
 | `Ctrl+Alt+Left` | Snap-left half (`WindowSnapLeft`) |
 | `Ctrl+Alt+Right` | Snap-right half (`WindowSnapRight`) |
 | `Ctrl+Alt+Up` | Maximise active |
-| `Ctrl+Alt+Down` | Restore (if maximised) or minimise |
+| `Ctrl+Alt+Down` | Restore (if maximised or snapped) or minimise |
+| `Ctrl+Alt+C` | Centre active window inside work area (`WindowCenterInWorkArea`) |
+| `Ctrl+Alt+Shift+C` | Toggle emergency framebuffer console overlay visibility |
 
 The system menu (NC right-click on the title bar) routes Move /
 Size through `ModalInputBegin` so the cursor follows the press
@@ -192,14 +194,20 @@ animator — animating live input would lag the cursor.
 ## Snap Zones
 
 While dragging a window the mouse loop hit-tests the cursor
-against 32-px screen-edge bands and 32×32-px corner boxes
-(`SnapPreviewHitTest` in `widget.cpp`). When the cursor enters
-a zone, `SnapPreviewArm` records the target and `DesktopCompose`
-paints a translucent `taskbar_accent` rect (~25 % alpha) at the
-exact rect the snap would commit — read as "preview" not real
-chrome. Releasing inside a zone commits the matching
-`WindowSnap*` / `WindowMaximize`; releasing outside leaves the
-window at the cursor position.
+against screen-edge bands (`x <= 12` left, `x >= fb_w - 13`
+right, `y <= 10` top) and corner boxes (`HitTestSnapZone` in
+`snap_zone_core.h`, invoked via `SnapPreviewHitTest` in
+`widget.cpp`). When the cursor enters a zone, `SnapPreviewArm`
+records the target with release/acquire atomics and
+`DesktopCompose` paints a frosted-glass Aurora ghost inset 6 px
+inside the snap target rect (with a soft accent halo, backdrop
+blur, top specular sheen hairline, and rounded accent border) so
+all borders read crisply on screen. Releasing inside a zone
+commits the matching `WindowSnap*` / `WindowMaximize` while
+preserving pre-snap bounds in `saved_*`; releasing outside leaves
+the window at the cursor position. Dragging off either a maximised
+or edge/corner-snapped window restores its saved normal bounds
+proportionally under the cursor (`ComputeDragRestorePlacement`).
 
 | Zone | Snap | Primitive |
 |---|---|---|

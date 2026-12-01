@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/browser/tokens.h"
 #include "drivers/video/app_widgets/widget.h" // Rect
 #include "util/types.h"
 
@@ -98,6 +99,10 @@ struct TabStrip
     Rect CloseRect(duetos::u32 i, const Rect& strip) const;
     TabHit HitTest(const Rect& strip, duetos::u32 cx, duetos::u32 cy) const;
 };
+
+/// Resolve the display accent colour for a tab's top-bar/favicon chip against
+/// the active Aurora Dark or Light palette (armed tabs always render danger).
+duetos::u32 TabAccentColor(TabAccent accent, bool armed, const tokens::BrowserPalette& pal);
 
 void TabStripSelfTest();
 

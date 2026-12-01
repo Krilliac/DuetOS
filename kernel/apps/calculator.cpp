@@ -1,5 +1,6 @@
 #include "apps/calculator.h"
 
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
@@ -161,13 +162,17 @@ struct State
     // Memory register — survives 'C' (only MC clears it). Fixed-point.
     i64 memory; // fixed-point (× kScale)
     bool memory_set;
-    // Expression line rendered above the readout — the pending LHS and
-    // operator, e.g. "1234 +". Rebuilt every paint from accumulator /
-    // pending_op; never an input to evaluation.
-    char expr[kDisplayCap + 4];
+    // Expression line rendered above the readout — either the live pending
+    // LHS + operator (e.g. "12 +") or the recent completed expression tape
+    // line (e.g. "12 + 34 ="). Purely presentational; never an input to
+    // evaluation.
+    char expr[kExprTapeCap];
+    char tape_expr[kExprTapeCap];
+    bool has_tape;
 };
 
-constinit State g_state = {duetos::drivers::video::kWindowInvalid, {}, 0, {}, 0, 0, false, true, false, 0, false, {}};
+constinit State g_state = {
+    duetos::drivers::video::kWindowInvalid, {}, 0, {}, 0, 0, false, true, false, 0, false, {}, {}, false};
 
 // Copy a literal NUL-terminated string into the display.
 void SetDisplayLiteral(const char* s)
@@ -480,6 +485,11 @@ void HandleDigit(char d)
         g_state.display_len = 0;
         g_state.display[0] = '\0';
         g_state.fresh_entry = false;
+        if (!g_state.has_pending)
+        {
+            g_state.has_tape = false;
+            g_state.tape_expr[0] = '\0';
+        }
     }
     if (g_state.display_len >= kDisplayCap)
         return; // silently ignore over-long entry
@@ -512,6 +522,11 @@ void HandleDot()
         g_state.display_len = 0;
         g_state.display[0] = '\0';
         g_state.fresh_entry = false;
+        if (!g_state.has_pending)
+        {
+            g_state.has_tape = false;
+            g_state.tape_expr[0] = '\0';
+        }
     }
     for (u32 i = 0; i < g_state.display_len; ++i)
     {
@@ -547,6 +562,8 @@ void HandleOp(char op)
     g_state.pending_op = op;
     g_state.has_pending = true;
     g_state.fresh_entry = true;
+    g_state.has_tape = false;
+    g_state.tape_expr[0] = '\0';
 }
 
 void HandleEquals()
@@ -560,10 +577,31 @@ void HandleEquals()
         TripErr();
         return;
     }
+    char lhs_buf[kDisplayCap + 2]{};
+    char rhs_buf[kDisplayCap + 2]{};
+    const bool had_pending = g_state.has_pending;
+    const char op = g_state.pending_op;
+    if (had_pending)
+    {
+        if (FormatFixed(g_state.accumulator, lhs_buf, kDisplayCap + 1U) == 0U)
+            lhs_buf[0] = '\0';
+        if (FormatFixed(rhs, rhs_buf, kDisplayCap + 1U) == 0U)
+            rhs_buf[0] = '\0';
+    }
+    else
+    {
+        if (FormatFixed(rhs, rhs_buf, kDisplayCap + 1U) == 0U)
+            rhs_buf[0] = '\0';
+    }
     ApplyPending(rhs);
     g_state.has_pending = false;
     g_state.pending_op = 0;
     g_state.fresh_entry = true;
+    if (!g_state.error && had_pending && lhs_buf[0] != '\0' && rhs_buf[0] != '\0')
+    {
+        FormatCompletedBinaryExpr(lhs_buf, op, rhs_buf, g_state.tape_expr, kExprTapeCap);
+        g_state.has_tape = true;
+    }
 }
 
 void HandleClear()
@@ -573,6 +611,8 @@ void HandleClear()
     g_state.has_pending = false;
     g_state.fresh_entry = true;
     g_state.error = false;
+    g_state.has_tape = false;
+    g_state.tape_expr[0] = '\0';
     SetDisplayLiteral("0");
 }
 
@@ -734,6 +774,15 @@ i64 IntSqrt(i64 v)
 // sqrt of a fixed-point value. sqrt(value) in fixed-point is
 // floor(sqrt(value × kScale²)) / 1 — i.e. sqrt(scaled × kScale).
 // 144 → scaled 144e6 → 144e6 × 1e6 = 144e12, sqrt = 12e6 → 12.000000.
+void RecordUnaryTape(const char* tag, i64 arg_fixed)
+{
+    char arg_buf[kDisplayCap + 2]{};
+    if (FormatFixed(arg_fixed, arg_buf, kDisplayCap + 1U) == 0U)
+        return;
+    FormatCompletedUnaryExpr(tag, arg_buf, g_state.tape_expr, kExprTapeCap);
+    g_state.has_tape = true;
+}
+
 void HandleSqrt()
 {
     if (g_state.error)
@@ -759,6 +808,8 @@ void HandleSqrt()
     }
     SetDisplayFixed(r);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("sqrt", cur);
 }
 
 void HandleSquare()
@@ -780,6 +831,8 @@ void HandleSquare()
     }
     SetDisplayFixed(result);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("sqr", cur);
 }
 
 void HandleAbs()
@@ -793,10 +846,13 @@ void HandleAbs()
         TripErr();
         return;
     }
+    const i64 orig = cur;
     if (cur < 0)
         cur = -cur;
     SetDisplayFixed(cur);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("abs", orig);
 }
 
 void HandleFactorial()
@@ -820,6 +876,8 @@ void HandleFactorial()
     }
     SetDisplayFixed(scaled);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("fact", cur * kScale);
 }
 
 void HandleBitwiseNot()
@@ -829,6 +887,8 @@ void HandleBitwiseNot()
     const i64 cur = ReadDisplayAsI64(); // integer-only operation
     SetDisplayFixed((~cur) * kScale);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("not", cur * kScale);
 }
 
 void HandleReciprocal()
@@ -851,6 +911,8 @@ void HandleReciprocal()
     }
     SetDisplayFixed(num / cur);
     g_state.fresh_entry = true;
+    if (!g_state.error)
+        RecordUnaryTape("1/", cur);
 }
 
 void DispatchKey(char k)
@@ -1070,32 +1132,47 @@ duetos::drivers::video::app_widgets::AppPalette Palette()
     return duetos::drivers::video::app_widgets::AppPaletteFor(body);
 }
 
+duetos::apps::settings::AppThemeSurface CalcSurface()
+{
+    using duetos::drivers::video::ThemeCurrent;
+    using duetos::drivers::video::ThemeRole;
+    const auto& th = ThemeCurrent();
+    const u32 body = th.role_client[static_cast<u32>(ThemeRole::Calculator)];
+    return duetos::apps::settings::ResolveAppThemeSurface(body, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
+}
+
 // Resolve every widget colour against the active theme. Split out of
 // BindButtonsOnce (which only binds the immutable label / callback
 // wiring) so a runtime theme switch recolours the keypad.
 void ApplyPalette()
 {
     using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+
     const auto p = Palette();
+    const auto surf = CalcSurface();
 
     auto& panel = g_calc.chain.head;
     panel.bg_rgb = p.aurora ? p.body : kFlatPanelBg;
     panel.border_rgb = p.aurora ? p.body : 0x00081018U;
 
     auto& label = g_calc.chain.tail.head;
-    label.fg_rgb = p.aurora ? p.ink_3 : kFlatDisplayFg;
+    label.fg_rgb = p.aurora ? surf.fg_muted : kFlatDisplayFg;
     label.bg_rgb = p.aurora ? p.body : kFlatDisplayBg;
 
-    // `=` is the one accent-filled key: a heavier accent wash than a
-    // selection tint so it reads as filled, with the accent itself as
-    // the glyph.
-    const u32 equals_fill = BlendOver(p.body, p.accent, 92U);
+    // `=` is the one accent-filled key: a soft accent wash with
+    // contrast-checked accent/ink label for both Dark and Light Aurora.
+    const u32 equals_fill = BlendOver(p.body, p.accent, p.aurora ? (surf.is_light ? 64U : 92U) : 92U);
 
     AppButton* buttons[kIdCount];
     CollectButtons(buttons);
     for (u32 i = 0; i < kIdCount; ++i)
     {
         const char k = kButtonKeys[i];
+        const bool hovered = HasFlag(buttons[i]->state.flags, WidgetStateFlags::Hover);
         if (!p.aurora)
         {
             const KeyColours c = ColoursFor(k);
@@ -1105,24 +1182,28 @@ void ApplyPalette()
                 (k == '=' || k == 'C' || k == 'e') ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
             continue;
         }
+        u32 btn_bg = p.recess;
+        u32 btn_fg = p.ink;
         switch (ClassFor(k))
         {
         case KeyClass::Function:
-            buttons[i]->bg_rgb = p.wash;
-            buttons[i]->fg_rgb = p.ink_3;
+            btn_bg = p.wash;
+            btn_fg = surf.fg_muted;
             break;
         case KeyClass::Equals:
-            buttons[i]->bg_rgb = equals_fill;
-            buttons[i]->fg_rgb = p.accent;
+            btn_bg = equals_fill;
+            btn_fg = duetos::apps::settings::PickContrastingInk(equals_fill, p.accent);
             break;
         case KeyClass::Value:
         default:
-            buttons[i]->bg_rgb = p.recess;
-            buttons[i]->fg_rgb = p.ink;
+            btn_bg = p.recess;
+            btn_fg = p.ink;
             break;
         }
-        // The design sets every key at one weight — the keypad's
-        // hierarchy is carried by fill and ink, not by bolding.
+        if (hovered)
+            btn_bg = BlendOver(btn_bg, surf.header_fg, 32U);
+        buttons[i]->bg_rgb = btn_bg;
+        buttons[i]->fg_rgb = btn_fg;
         buttons[i]->weight = ChromeTextWeight::Regular;
     }
 }
@@ -1158,10 +1239,10 @@ void BindButtonsOnce()
 // DrawFn before PaintAll and from CalculatorMouseInput before
 // DispatchEvent so hit-tests + visuals stay consistent across
 // window moves / resizes.
-void RebindBoundsToClient(u32 cx, u32 cy, u32 cw)
+void RebindBoundsToClient(u32 cx, u32 cy, u32 cw, u32 ch)
 {
     auto& panel = g_calc.chain.head;
-    panel.bounds = Rect{cx, cy, cw, /*h=*/300u};
+    panel.bounds = Rect{cx, cy, cw, (ch > 0u) ? ch : 300u};
 
     // Expression line sits above the hero readout, right-aligned in the
     // same 8-px gutter the radix band uses.
@@ -1331,51 +1412,84 @@ void FmtOct(i64 v, char* out, u32 width)
     out[o] = '\0';
 }
 
-// Rebuild the expression line above the readout: the pending LHS and
-// its operator, or empty when nothing is pending. Purely presentational
-// — evaluation never reads it back.
+// Rebuild the expression tape line above the readout: shows the live
+// pending LHS + operator, or the most recent completed expression
+// ("<lhs> <op> <rhs> =") right after '=' / unary evaluation.
 void BuildExpr()
 {
     g_state.expr[0] = '\0';
-    if (!g_state.has_pending || g_state.error)
+    if (g_state.error)
         return;
-    const u32 n = FormatFixed(g_state.accumulator, g_state.expr, kDisplayCap);
-    if (n == 0)
+    if (g_state.has_pending)
     {
-        g_state.expr[0] = '\0';
+        const u32 n = FormatFixed(g_state.accumulator, g_state.expr, kDisplayCap);
+        if (n == 0 || n + 3U > kExprTapeCap)
+        {
+            g_state.expr[0] = '\0';
+            return;
+        }
+        g_state.expr[n] = ' ';
+        g_state.expr[n + 1] = g_state.pending_op;
+        g_state.expr[n + 2] = '\0';
         return;
     }
-    g_state.expr[n] = ' ';
-    g_state.expr[n + 1] = g_state.pending_op;
-    g_state.expr[n + 2] = '\0';
+    if (g_state.has_tape)
+    {
+        u32 i = 0;
+        for (; i + 1U < kExprTapeCap && g_state.tape_expr[i] != '\0'; ++i)
+            g_state.expr[i] = g_state.tape_expr[i];
+        g_state.expr[i] = '\0';
+    }
 }
 
 // Content-draw callback. Paints the app_widgets group (panel +
 // expression line + keypad) first, then overlays the hero readout, the
 // multi-radix preview band and the "M" memory indicator.
-void DrawFn(u32 cx, u32 cy, u32 cw, u32 /*ch*/, void* /*cookie*/)
+void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
+    using duetos::drivers::video::FramebufferDrawRect;
+    using duetos::drivers::video::FramebufferDrawRoundRect;
     using duetos::drivers::video::FramebufferDrawString;
     using duetos::drivers::video::FramebufferDrawStringScaled;
-    using duetos::drivers::video::FramebufferFillRect;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
     if (cw <= 16)
         return;
 
     const auto p = Palette();
+    const auto surf = CalcSurface();
     const u32 body = p.aurora ? p.body : kFlatPanelBg;
     const u32 readout_fg = p.aurora ? p.ink : kFlatDisplayFg;
-    const u32 radix_label_fg = p.aurora ? p.ink_3 : kFlatAuxFg;
-    const u32 radix_value_fg = p.aurora ? p.accent : kFlatAuxFg;
-    const u32 mem_fg = p.aurora ? p.accent_peer : kFlatMemFg;
+    const u32 radix_label_fg = p.aurora ? surf.fg_dim : kFlatAuxFg;
+    const u32 radix_value_fg = p.aurora ? surf.header_fg : kFlatAuxFg;
+    const u32 mem_fg = p.aurora ? surf.warn_fg : kFlatMemFg;
 
     // 1) Re-anchor widgets, refresh colours for the live theme, then
     //    paint the widget group (panel + expression line + keypad).
-    RebindBoundsToClient(cx, cy, cw);
+    RebindBoundsToClient(cx, cy, cw, ch);
     ApplyPalette();
     BuildExpr();
     g_calc.chain.tail.head.text = g_state.expr;
     Compose c{};
     g_calc.PaintAll(c);
+
+    // Paint subtle hover / press border highlight around hovered keys so both
+    // Aurora Dark and Aurora Light read clearly on cursor hover.
+    AppButton* buttons[kIdCount];
+    CollectButtons(buttons);
+    for (u32 i = 0; i < kIdCount; ++i)
+    {
+        const WidgetStateFlags fl = buttons[i]->state.flags;
+        if (HasFlag(fl, WidgetStateFlags::Pressed) || HasFlag(fl, WidgetStateFlags::Hover))
+        {
+            const Rect& r = buttons[i]->bounds;
+            const u32 ring = HasFlag(fl, WidgetStateFlags::Pressed) ? surf.fg : surf.header_fg;
+            if (p.aurora)
+                FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, 6U, ring);
+            else
+                FramebufferDrawRect(r.x, r.y, r.w, r.h, ring, 1U);
+        }
+    }
 
     const u32 x = cx + 8u;
     const u32 w = (cw >= 16u) ? cw - 16u : cw;
@@ -1474,7 +1588,7 @@ void CalculatorMouseInput(u32 cx, u32 cy, u8 button_mask)
         return;
     const u32 client_x = cx;
     const u32 client_y = cy;
-    RebindBoundsToClient(clx, cly, clw);
+    RebindBoundsToClient(clx, cly, clw, clh);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
@@ -1540,7 +1654,7 @@ bool ClickViaWidget(u32 button_index)
 {
     if (button_index >= kIdCount)
         return false;
-    RebindBoundsToClient(0u, 22u, 300u);
+    RebindBoundsToClient(0u, 22u, 300u, 300u);
 
     const u32 row = button_index / kGridCols;
     const u32 col = button_index % kGridCols;
@@ -1844,6 +1958,19 @@ void CalculatorSelfTest()
     if (!ClickViaWidget(IndexOfKey('=')))
         all_pass = false;
     if (!DisplayEqualsFixed(kScale / 4) || g_state.error)
+        all_pass = false;
+
+    // Recent expression tape line + Enter/Backspace/Esc keyboard routing.
+    BuildExpr();
+    if (!g_state.has_tape || g_state.expr[0] != '1' || g_state.expr[1] != ' ' || g_state.expr[2] != '/' ||
+        g_state.expr[3] != ' ' || g_state.expr[4] != '4' || g_state.expr[5] != ' ' || g_state.expr[6] != '=' ||
+        g_state.expr[7] != '\0')
+        all_pass = false;
+    if (!CalculatorFeedChar(static_cast<char>(0x1B)) || g_state.has_tape || ReadDisplayAsI64() != 0)
+        all_pass = false;
+    if (!CalculatorFeedChar('7') || !CalculatorFeedChar('+') || !CalculatorFeedChar('3') ||
+        !CalculatorFeedChar(static_cast<char>(0x08)) || !CalculatorFeedChar('8') || !CalculatorFeedChar('\n') ||
+        ReadDisplayAsI64() != 15)
         all_pass = false;
     HandleClear();
 

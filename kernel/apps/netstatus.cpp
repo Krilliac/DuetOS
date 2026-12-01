@@ -1,11 +1,15 @@
 #include "apps/netstatus.h"
 
+#include "apps/files_filter.h"
+#include "apps/settings.h"
 #include "arch/x86_64/serial.h"
+#include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -22,13 +26,19 @@ namespace
 constexpr u32 kRowH = 14;
 constexpr u32 kMargin = 12;
 constexpr u32 kPad = 4;
-constexpr u32 kFgDim = 0x00808890;
-constexpr u32 kHeaderFg = 0x00FFFFFF;
-constexpr u32 kBg = 0x00101820;
-constexpr u32 kBound = 0x0040E060;
-constexpr u32 kUnbound = 0x00E0A040;
 
 constinit duetos::drivers::video::WindowHandle g_handle = duetos::drivers::video::kWindowInvalid;
+constinit u32 g_ns_scroll_row = 0U;
+constinit u32 g_ns_last_total_rows = 0U;
+
+duetos::apps::settings::AppThemeSurface NetstatusSurface()
+{
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const u32 body = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return duetos::apps::settings::ResolveAppThemeSurface(body, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
+}
 
 void Hex2(char* out, u8 v)
 {
@@ -186,41 +196,62 @@ AppLabel& NsFooterLabel()
     return g_netstatus.chain.tail.tail.tail.head;
 }
 
+void ApplyNetstatusPalette()
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+    const auto surf = NetstatusSurface();
+
+    auto& toolbar = g_netstatus.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+
+    AppButton* btn = NsActionButton();
+    const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
+    if (surf.aurora)
+    {
+        btn->bg_rgb = hovered ? BlendOver(surf.surface_recess, surf.header_fg, 32U) : surf.surface_recess;
+        btn->fg_rgb = hovered ? surf.fg : surf.fg_muted;
+    }
+    else
+    {
+        btn->bg_rgb = 0U;
+        btn->fg_rgb = 0x00101828U;
+    }
+
+    auto& header = NsHeaderLabel();
+    header.fg_rgb = surf.fg;
+    header.bg_rgb = surf.bg;
+
+    auto& footer = NsFooterLabel();
+    footer.fg_rgb = surf.footer_fg;
+    footer.bg_rgb = surf.footer_bg;
+}
+
 void BindNetstatusOnce()
 {
     if (g_netstatus_bound)
         return;
     g_netstatus_bound = true;
 
-    auto& toolbar = g_netstatus.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
-
     AppButton* btn = NsActionButton();
     btn->label = "RFRSH";
     btn->on_click = ClickRefresh;
     btn->weight = ChromeTextWeight::Regular;
-    btn->bg_rgb = 0; // theme role default
-    btn->fg_rgb = 0x00101828U;
-
-    const auto& th = ThemeCurrent();
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
 
     auto& header = NsHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Body;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = fg;
-    header.bg_rgb = kBg;
     header.align_left = true;
 
     auto& footer = NsFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = kBg;
     footer.align_left = true;
+
+    ApplyNetstatusPalette();
 }
 
 // Re-anchor the toolbar + button + labels to the live client
@@ -309,19 +340,32 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
 {
     using duetos::drivers::video::FramebufferDrawString;
     using duetos::drivers::video::FramebufferFillRect;
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const auto surf = NetstatusSurface();
+    const u32 bg = surf.bg;
+    const u32 fg_dim = surf.fg_muted;
+    const u32 hdr_fg = surf.header_fg;
+    const u32 bound_fg = surf.ok_fg;
+    const u32 unbound_fg = surf.warn_fg;
 
-    u32 y = cy;
-    FramebufferDrawString(cx + kMargin, y,
-                          "IDX  MAC                IPV4             STATE   RX-PKT RX-BYTE  TX-PKT TX-BYTE  FW-DRP",
-                          kFgDim, kBg);
-    y += kRowH;
+    FramebufferFillRect(cx, cy, cw, ch, bg);
+    const u32 visible_rows = ch / kRowH;
+    if (visible_rows == 0U)
+        return;
 
-    // InterfaceCount() spans every bound iface index. Indices are
-    // sparse / driver-assigned (pcnet binds 0, e1000 binds 1, virtio
-    // binds 2…), so a slot inside [0, count) can be unbound — we skip
-    // those rows and only render live NICs. The "no interfaces" hint
-    // fires only when nothing in range is actually bound.
+    u32 row = 0U;
+    u32 drawn = 0U;
+    auto emit = [&](const char* txt, u32 col)
+    {
+        if (row >= g_ns_scroll_row && drawn < visible_rows)
+        {
+            FramebufferDrawString(cx + kMargin, cy + drawn * kRowH, txt, col, bg);
+            ++drawn;
+        }
+        ++row;
+    };
+
+    emit("IDX  MAC                IPV4             STATE   RX-PKT RX-BYTE  TX-PKT TX-BYTE  FW-DRP", fg_dim);
+
     const u64 n = duetos::net::InterfaceCount();
     u32 bound_rows = 0;
     for (u32 i = 0; i < n; ++i)
@@ -331,11 +375,12 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
     }
     if (bound_rows == 0)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (NO BOUND INTERFACES - STACK NOT INITIALISED)", kFgDim, kBg);
+        emit("  (NO BOUND INTERFACES - STACK NOT INITIALISED)", fg_dim);
+        g_ns_last_total_rows = row;
         return;
     }
 
-    for (u32 i = 0; i < n && y + kRowH < cy + ch; ++i)
+    for (u32 i = 0; i < n; ++i)
     {
         if (!duetos::net::InterfaceIsBound(i))
             continue;
@@ -360,7 +405,6 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         u32 ip_len = 0;
         while (ip_text[ip_len] != '\0')
             line[o++] = ip_text[ip_len++];
-        // Right-pad IP column to 17 chars total so STATE aligns.
         while (ip_len < 17)
         {
             line[o++] = ' ';
@@ -392,32 +436,21 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         o += 7;
         line[o] = '\0';
 
-        FramebufferDrawString(cx + kMargin, y, line, bound ? kBound : kUnbound, kBg);
-        y += kRowH;
+        emit(line, bound ? bound_fg : unbound_fg);
     }
 
-    // Routing / DNS — sourced from the active static, DHCP, or driver
-    // configuration. The source stays explicit so static links never render as
-    // a fabricated DHCP lease.
-    y += kRowH;
-    if (y + kRowH >= cy + ch)
-    {
-        return;
-    }
+    emit("", fg_dim);
     u32 route_iface = duetos::net::kInvalidNetInterfaceIndex;
     duetos::net::Ipv4InterfaceConfig route_config{};
     const bool route_valid = duetos::net::ActiveIpv4ConfigRead(&route_iface, &route_config);
-    FramebufferDrawString(cx + kMargin, y, "ROUTING / DNS", kHeaderFg, kBg);
-    y += kRowH + 4;
+    emit("ROUTING / DNS", hdr_fg);
 
     char line[80];
     u32 o = 0;
     auto append_str = [&line, &o](const char* s)
     {
         while (*s != '\0' && o + 1 < sizeof(line))
-        {
             line[o++] = *s++;
-        }
     };
     auto append_ip = [&line, &o](duetos::net::Ipv4Address ip)
     {
@@ -427,198 +460,193 @@ void PaintNetstatusContent(u32 cx, u32 cy, u32 cw, u32 ch)
         {
             const u8 v = ip.octets[i];
             if (v >= 100)
-            {
                 buf[b++] = static_cast<char>('0' + (v / 100));
-            }
             if (v >= 10)
-            {
                 buf[b++] = static_cast<char>('0' + ((v / 10) % 10));
-            }
             buf[b++] = static_cast<char>('0' + (v % 10));
             if (i < 3)
-            {
                 buf[b++] = '.';
-            }
         }
         for (u32 i = 0; i < b && o + 1 < sizeof(line); ++i)
-        {
             line[o++] = buf[i];
-        }
     };
 
     if (!route_valid)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (no active IPv4 configuration)", kFgDim, kBg);
-        return;
-    }
-
-    o = 0;
-    append_str("GATEWAY  : ");
-    append_ip(route_config.gateway);
-    line[o] = '\0';
-    FramebufferDrawString(cx + kMargin, y, line, kBound, kBg);
-    y += kRowH;
-    if (y + kRowH >= cy + ch)
-    {
-        return;
-    }
-
-    o = 0;
-    append_str("DNS      : ");
-    append_ip(route_config.dns);
-    line[o] = '\0';
-    FramebufferDrawString(cx + kMargin, y, line, kBound, kBg);
-    y += kRowH;
-    if (y + kRowH >= cy + ch)
-    {
-        return;
-    }
-
-    o = 0;
-    if (route_config.source == duetos::net::Ipv4ConfigSource::Dhcp)
-    {
-        const auto lease = duetos::net::DhcpLeaseRead(route_iface);
-        append_str("DHCP SVR : ");
-        append_ip(lease.server);
-        append_str("   LEASE: ");
-        u64 v = lease.lease_secs;
-        char buf[16];
-        u32 b = 0;
-        if (v == 0)
-            buf[b++] = '0';
-        while (v != 0 && b < sizeof(buf))
-        {
-            buf[b++] = static_cast<char>('0' + (v % 10));
-            v /= 10;
-        }
-        while (b != 0 && o + 1 < sizeof(line))
-            line[o++] = buf[--b];
-        append_str("s");
+        emit("  (no active IPv4 configuration)", fg_dim);
     }
     else
     {
-        append_str(route_config.source == duetos::net::Ipv4ConfigSource::Static ? "SOURCE   : STATIC"
-                                                                                : "SOURCE   : DRIVER");
-    }
-    line[o] = '\0';
-    FramebufferDrawString(cx + kMargin, y, line, kFgDim, kBg);
+        o = 0;
+        append_str("GATEWAY  : ");
+        append_ip(route_config.gateway);
+        line[o] = '\0';
+        emit(line, bound_fg);
 
-    // -- Wi-Fi scan section --
-    // Iface 0 is the only iface index we surface here; multi-radio
-    // boxes show up later when more than one wireless backend
-    // registers. WifiScan returns false (and logs a WARN) when no
-    // backend is registered for that iface — that's the common
-    // case today and we render a hint line so the operator knows
-    // the slot exists.
-    y += kRowH + 4;
-    if (y + kRowH >= cy + ch)
-    {
-        return;
+        o = 0;
+        append_str("DNS      : ");
+        append_ip(route_config.dns);
+        line[o] = '\0';
+        emit(line, bound_fg);
+
+        o = 0;
+        if (route_config.source == duetos::net::Ipv4ConfigSource::Dhcp)
+        {
+            const auto lease = duetos::net::DhcpLeaseRead(route_iface);
+            append_str("DHCP SVR : ");
+            append_ip(lease.server);
+            append_str("   LEASE: ");
+            u64 v = lease.lease_secs;
+            char buf[16];
+            u32 b = 0;
+            if (v == 0)
+                buf[b++] = '0';
+            while (v != 0 && b < sizeof(buf))
+            {
+                buf[b++] = static_cast<char>('0' + (v % 10));
+                v /= 10;
+            }
+            while (b != 0 && o + 1 < sizeof(line))
+                line[o++] = buf[--b];
+            append_str("s");
+        }
+        else
+        {
+            append_str(route_config.source == duetos::net::Ipv4ConfigSource::Static ? "SOURCE   : STATIC"
+                                                                                    : "SOURCE   : DRIVER");
+        }
+        line[o] = '\0';
+        emit(line, fg_dim);
     }
-    FramebufferDrawString(cx + kMargin, y, "WI-FI SCAN", kHeaderFg, kBg);
-    y += kRowH + 4;
+
+    emit("", fg_dim);
+    emit("WI-FI SCAN", hdr_fg);
 
     duetos::net::WifiScanResult scan[duetos::net::kWifiMaxScanResults];
     u32 scan_count = 0;
     const bool scanned = duetos::net::WifiScan(0, scan, duetos::net::kWifiMaxScanResults, &scan_count);
     if (!scanned || scan_count == 0)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (no Wi-Fi backend registered yet)", kFgDim, kBg);
-        return;
+        emit("  (no Wi-Fi backend registered yet)", fg_dim);
+    }
+    else
+    {
+        emit("SSID                              SEC    RSSI", fg_dim);
+        for (u32 i = 0; i < scan_count; ++i)
+        {
+            char scan_row[80];
+            u32 r = 0;
+            u32 sl = 0;
+            while (scan[i].ssid[sl] != '\0' && sl < duetos::net::kWifiSsidMaxBytes)
+            {
+                if (r + 1 < sizeof(scan_row))
+                    scan_row[r++] = scan[i].ssid[sl];
+                ++sl;
+            }
+            while (sl < 33 && r + 1 < sizeof(scan_row))
+            {
+                scan_row[r++] = ' ';
+                ++sl;
+            }
+            const char* sec = "OPEN ";
+            switch (scan[i].security)
+            {
+            case duetos::net::WifiSecurity::Open:
+                sec = "OPEN ";
+                break;
+            case duetos::net::WifiSecurity::Wpa2Psk:
+                sec = "WPA2 ";
+                break;
+            }
+            for (u32 k = 0; sec[k] != '\0' && r + 1 < sizeof(scan_row); ++k)
+                scan_row[r++] = sec[k];
+            if (r + 1 < sizeof(scan_row))
+                scan_row[r++] = ' ';
+            if (r + 1 < sizeof(scan_row))
+                scan_row[r++] = ' ';
+            const i8 rssi = scan[i].rssi_dbm;
+            if (rssi < 0)
+            {
+                if (r + 1 < sizeof(scan_row))
+                    scan_row[r++] = '-';
+                u32 v = static_cast<u32>(-static_cast<i32>(rssi));
+                char tmp[4];
+                u32 t = 0;
+                if (v == 0)
+                    tmp[t++] = '0';
+                while (v != 0 && t < sizeof(tmp))
+                {
+                    tmp[t++] = static_cast<char>('0' + (v % 10));
+                    v /= 10;
+                }
+                while (t != 0 && r + 1 < sizeof(scan_row))
+                    scan_row[r++] = tmp[--t];
+            }
+            else
+            {
+                u32 v = static_cast<u32>(rssi);
+                char tmp[4];
+                u32 t = 0;
+                if (v == 0)
+                    tmp[t++] = '0';
+                while (v != 0 && t < sizeof(tmp))
+                {
+                    tmp[t++] = static_cast<char>('0' + (v % 10));
+                    v /= 10;
+                }
+                while (t != 0 && r + 1 < sizeof(scan_row))
+                    scan_row[r++] = tmp[--t];
+            }
+            scan_row[(r < sizeof(scan_row)) ? r : (sizeof(scan_row) - 1U)] = '\0';
+            emit(scan_row, bound_fg);
+        }
     }
 
-    FramebufferDrawString(cx + kMargin, y, "SSID                              SEC    RSSI", kFgDim, kBg);
-    y += kRowH;
-    for (u32 i = 0; i < scan_count && y + kRowH < cy + ch; ++i)
+    g_ns_last_total_rows = row;
+    const u32 max_scroll = (row > visible_rows) ? (row - visible_rows) : 0U;
+    if (g_ns_scroll_row > max_scroll)
+        g_ns_scroll_row = max_scroll;
+
+    if (row > visible_rows && cw >= 8U)
     {
-        char row[80];
-        u32 r = 0;
-        // SSID column, padded to 33 chars.
-        u32 sl = 0;
-        while (scan[i].ssid[sl] != '\0' && sl < duetos::net::kWifiSsidMaxBytes)
-        {
-            if (r + 1 < sizeof(row))
-                row[r++] = scan[i].ssid[sl];
-            ++sl;
-        }
-        while (sl < 33 && r + 1 < sizeof(row))
-        {
-            row[r++] = ' ';
-            ++sl;
-        }
-        // Security label.
-        const char* sec = "OPEN ";
-        switch (scan[i].security)
-        {
-        case duetos::net::WifiSecurity::Open:
-            sec = "OPEN ";
-            break;
-        case duetos::net::WifiSecurity::Wpa2Psk:
-            sec = "WPA2 ";
-            break;
-        }
-        for (u32 k = 0; sec[k] != '\0' && r + 1 < sizeof(row); ++k)
-            row[r++] = sec[k];
-        if (r + 1 < sizeof(row))
-            row[r++] = ' ';
-        if (r + 1 < sizeof(row))
-            row[r++] = ' ';
-        // RSSI: signed dBm, typically [-100, 0]. Print as
-        // decimal with leading sign.
-        const i8 rssi = scan[i].rssi_dbm;
-        if (rssi < 0)
-        {
-            if (r + 1 < sizeof(row))
-                row[r++] = '-';
-            u32 v = static_cast<u32>(-static_cast<i32>(rssi));
-            char tmp[4];
-            u32 t = 0;
-            if (v == 0)
-                tmp[t++] = '0';
-            while (v != 0 && t < sizeof(tmp))
-            {
-                tmp[t++] = static_cast<char>('0' + (v % 10));
-                v /= 10;
-            }
-            while (t != 0 && r + 1 < sizeof(row))
-                row[r++] = tmp[--t];
-        }
-        else
-        {
-            u32 v = static_cast<u32>(rssi);
-            char tmp[4];
-            u32 t = 0;
-            if (v == 0)
-                tmp[t++] = '0';
-            while (v != 0 && t < sizeof(tmp))
-            {
-                tmp[t++] = static_cast<char>('0' + (v % 10));
-                v /= 10;
-            }
-            while (t != 0 && r + 1 < sizeof(row))
-                row[r++] = tmp[--t];
-        }
-        if (r < sizeof(row))
-            row[r] = '\0';
-        else
-            row[sizeof(row) - 1] = '\0';
-        FramebufferDrawString(cx + kMargin, y, row, kBound, kBg);
-        y += kRowH;
+        const u32 sb_x = cx + cw - 3U;
+        FramebufferFillRect(sb_x, cy, 3U, ch, surf.surface_recess);
+        u32 thumb_h = (ch * visible_rows) / row;
+        if (thumb_h < 10U)
+            thumb_h = 10U;
+        if (thumb_h > ch)
+            thumb_h = ch;
+        const u32 thumb_y = cy + ((max_scroll > 0U) ? ((ch - thumb_h) * g_ns_scroll_row) / max_scroll : 0U);
+        FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
     }
+}
+
+void OnWheel(duetos::i32 dz, duetos::u8 modifiers)
+{
+    if (dz == 0 || g_handle == duetos::drivers::video::kWindowInvalid)
+        return;
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_handle, &cx, &cy, &cw, &ch))
+        return;
+    const u32 top_band = kNsToolbarH + kNsHeaderH;
+    const u32 bot_band = kNsFooterH + kPad;
+    const u32 list_h = (ch > top_band + bot_band) ? (ch - top_band - bot_band) : 0U;
+    const u32 visible_rows = list_h / kRowH;
+    const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    g_ns_scroll_row = ux::WheelStepViewTop(g_ns_scroll_row, g_ns_last_total_rows, visible_rows, dz, step);
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     using duetos::drivers::video::FramebufferFillRect;
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const auto surf = NetstatusSurface();
+    FramebufferFillRect(cx, cy, cw, ch, surf.bg);
+    const u32 fy_band = (ch > kNsFooterH + 2U) ? (cy + ch - kNsFooterH - 2U) : cy;
+    FramebufferFillRect(cx, fy_band, cw, kNsFooterH + 2U, surf.footer_bg);
+    FramebufferFillRect(cx, fy_band, cw, 1U, surf.surface_line);
 
-    // Pass D chrome: refresh the header / footer text from live
-    // state (constant for netstatus — no per-state variation),
-    // re-anchor the toolbar / labels to the current client rect,
-    // and paint the WidgetGroup. The raw netstatus content
-    // (carve-out) sits in the band between the header row and
-    // the AppLabel footer.
     BindNetstatusOnce();
+    ApplyNetstatusPalette();
     RefreshNetstatusHeader();
     RefreshNetstatusFooter();
     RebindNetstatusBounds(cx, cy, cw, ch);
@@ -626,8 +654,6 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     Compose compose_ctx{};
     g_netstatus.PaintAll(compose_ctx);
 
-    // Content band — between (toolbar + header) at the top and
-    // the AppLabel footer at the bottom.
     const u32 top_band = kNsToolbarH + kNsHeaderH;
     const u32 bot_band = kNsFooterH + kPad;
     const u32 list_x = cx;
@@ -646,6 +672,7 @@ void NetStatusInit(duetos::drivers::video::WindowHandle handle)
 {
     g_handle = handle;
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetWheelHandler(handle, OnWheel);
     BindNetstatusOnce();
 }
 
@@ -790,6 +817,7 @@ void NetStatusMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     if (client_w == 0 || client_h == 0)
         return;
     BindNetstatusOnce();
+    ApplyNetstatusPalette();
     RebindNetstatusBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;

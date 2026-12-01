@@ -2,10 +2,14 @@
 
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/modal_input.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 
 namespace duetos::drivers::video
 {
@@ -20,15 +24,9 @@ enum class DialogKind : u8
     Input = 2,
 };
 
-constexpr u32 kPanelW = 400;
-constexpr u32 kPanelH = 140;
-constexpr u32 kBtnW = 80;
-constexpr u32 kBtnH = 22;
-constexpr u32 kBtnGap = 16;
-constexpr u32 kBtnYOffset = 22; // distance from panel bottom
-constexpr u32 kPad = 12;
+constexpr u32 kPanelW = kDialogPanelW;
+constexpr u32 kPad = kDialogPad;
 constexpr u32 kGlyphW = 8;
-constexpr u32 kGlyphH = 10;
 
 struct State
 {
@@ -37,10 +35,11 @@ struct State
     const char* body;
     DialogResultFn cb;
     void* user;
-    const char* ok_label;     // null → "OK"
-    const char* cancel_label; // null → "CANCEL"
+    const char* ok_label;     // null -> "OK"
+    const char* cancel_label; // null -> "CANCEL"
     char input_buf[kDialogInputMax];
     u32 input_len;
+    bool focus_cancel;           // false = OK focused (default), true = Cancel focused
     bool reentry_lock;           // set while firing the callback so the cb can't reopen
     bool pending;                // resolved, callback not yet fired
     DialogResult pending_result; // result captured at Resolve(), fired at drain
@@ -59,53 +58,33 @@ void ResetState()
     g_state.cancel_label = nullptr;
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
+    g_state.focus_cancel = false;
     g_state.reentry_lock = false;
     g_state.pending = false;
     g_state.pending_result = DialogResult::Cancel;
 }
 
-// Centre coordinates of the panel inside the framebuffer.
-// Recomputed every paint pass so a runtime resolution change
-// just re-centres the panel without any extra plumbing.
-void PanelOrigin(u32* px, u32* py)
+DialogLayout CurrentLayout()
 {
     const auto fb = FramebufferGet();
-    *px = (fb.width > kPanelW) ? (fb.width - kPanelW) / 2 : 0;
-    *py = (fb.height > kPanelH) ? (fb.height - kPanelH) / 2 : 0;
+    return DialogComputeLayout(fb.width, fb.height);
 }
 
-// Geometry of OK / Cancel buttons in screen coords. Anchored to
-// the panel-centre helper so a future resolution / panel-size
-// shift doesn't desync paint and hit-test.
-void ButtonBounds(bool ok, u32* x, u32* y, u32* w, u32* h)
+OverlayFrostedThemeInput BuildDialogThemeInput(const Theme& th)
 {
-    u32 px = 0, py = 0;
-    PanelOrigin(&px, &py);
-    *w = kBtnW;
-    *h = kBtnH;
-    *y = py + kPanelH - kBtnYOffset - kBtnH;
-    if (ok)
-    {
-        *x = px + kPanelW / 2 - kBtnW - kBtnGap / 2;
-    }
-    else
-    {
-        *x = px + kPanelW / 2 + kBtnGap / 2;
-    }
-}
-
-bool PointInButton(bool ok, u32 cx, u32 cy)
-{
-    u32 x = 0, y = 0, w = 0, h = 0;
-    ButtonBounds(ok, &x, &y, &w, &h);
-    return cx >= x && cx < x + w && cy >= y && cy < y + h;
-}
-
-bool PointInPanel(u32 cx, u32 cy)
-{
-    u32 px = 0, py = 0;
-    PanelOrigin(&px, &py);
-    return cx >= px && cx < px + kPanelW && cy >= py && cy < py + kPanelH;
+    return OverlayFrostedThemeInput{
+        .tactility_enabled = ThemeTactilityEffective(),
+        .surface_radius = th.surface_radius,
+        .glass_alpha = th.glass_alpha,
+        .sheen_alpha = th.sheen_alpha,
+        .hover_lift_alpha = th.hover_lift_alpha,
+        .shadow_intensity_active = th.shadow_intensity_active,
+        .surface_bg = th.taskbar_bg,
+        .surface_border = th.taskbar_border,
+        .surface_fg = th.taskbar_fg,
+        .accent = th.taskbar_accent,
+        .accent_peer = th.accent_peer,
+    };
 }
 
 void FireCallback(DialogResult r)
@@ -121,19 +100,13 @@ void FireCallback(DialogResult r)
     ResetState();
 }
 
-// Record the resolution but DO NOT fire the callback here. The
-// input handlers that call this (DialogFeedKey / DialogFeedChar /
-// DialogOnPress) run under the caller's CompositorLock; the
-// callback can do arbitrary work (e.g. FAT32 file I/O, which
-// takes g_fat32_mutex). Firing it here would nest fat32 under
-// compositor and form the compositor<->fat32 lockdep cycle.
-// `DialogDrainResolved` fires it later, outside any lock.
 void Resolve(DialogResult r)
 {
     if (g_state.kind == DialogKind::None || g_state.pending)
         return;
     g_state.pending = true;
     g_state.pending_result = r;
+    FramebufferDropSnapshot();
 }
 
 } // namespace
@@ -152,10 +125,7 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
     g_state.cancel_label = cancel_label;
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
-    // Non-intrusive attention chime so an unattended operator hears
-    // a dialog appear. Matches the existing screenshot / files
-    // convention of pairing user-visible state changes with a cue;
-    // SoundCueChime is no-op when the master mute is off.
+    g_state.focus_cancel = false;
     SoundCueChime();
     return true;
 }
@@ -169,7 +139,10 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
     g_state.body = prompt;
     g_state.cb = cb;
     g_state.user = user;
+    g_state.ok_label = nullptr;
+    g_state.cancel_label = nullptr;
     g_state.input_len = 0;
+    g_state.focus_cancel = false;
     if (default_text != nullptr)
     {
         for (u32 i = 0; default_text[i] != '\0' && g_state.input_len + 1 < kDialogInputMax; ++i)
@@ -178,7 +151,6 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
         }
     }
     g_state.input_buf[g_state.input_len] = '\0';
-    // InputBox opens with the same attention chime as MessageBox.
     SoundCueChime();
     return true;
 }
@@ -188,11 +160,6 @@ bool DialogIsActive()
     return g_state.kind != DialogKind::None;
 }
 
-// Fire the deferred callback for a dialog that Resolve() marked
-// pending. MUST be called with NO global lock held (in
-// particular not CompositorLock) — the callback may take any
-// lock, including g_fat32_mutex. Idempotent / cheap when there
-// is nothing pending. Returns true if a callback was fired.
 bool DialogDrainResolved()
 {
     if (!g_state.pending)
@@ -200,15 +167,9 @@ bool DialogDrainResolved()
     const DialogResult r = g_state.pending_result;
     const DialogKind k = g_state.kind;
     g_state.pending = false;
-    // Reject buzz on MessageBox cancel — operator dismissed an
-    // attention prompt without confirming. InputBox cancel is a
-    // normal escape (the user is just abandoning a rename / edit)
-    // so no cue there. This branch runs with NO compositor lock
-    // held per the contract above, so the 150 ms blocking beep
-    // doesn't stall any compose pass.
     if (k == DialogKind::Message && r == DialogResult::Cancel)
         SoundCueError();
-    FireCallback(r); // reads input_buf, invokes cb, then ResetState()
+    FireCallback(r);
     return true;
 }
 
@@ -220,14 +181,21 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
     const bool eq_ok = (g_state.kind == DialogKind::Message && keycode == '=');
     if (keycode == kKeyEnter || keycode == 0x0A || keycode == 0x0D || eq_ok)
     {
-        // Enter / Return resolves OK. '=' is accepted only on
-        // MessageBox so an InputBox can still receive '=' characters.
-        Resolve(DialogResult::Ok);
+        const DialogResult chosen = (g_state.kind == DialogKind::Message && !eq_ok && g_state.focus_cancel)
+                                        ? DialogResult::Cancel
+                                        : DialogResult::Ok;
+        Resolve(chosen);
         return true;
     }
     if (keycode == kKeyEsc || keycode == 0x1B)
     {
         Resolve(DialogResult::Cancel);
+        return true;
+    }
+    if (g_state.kind == DialogKind::Message &&
+        (keycode == kKeyTab || keycode == kKeyArrowLeft || keycode == kKeyArrowRight))
+    {
+        g_state.focus_cancel = !g_state.focus_cancel;
         return true;
     }
     if (g_state.kind == DialogKind::Input)
@@ -242,8 +210,6 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
             return true;
         }
     }
-    // Swallow every other key while a dialog is up — input is
-    // modal-locked. Returning true here matches that contract.
     return true;
 }
 
@@ -254,7 +220,9 @@ bool DialogFeedChar(char c)
     const u8 uc = static_cast<u8>(c);
     if (uc == 0x0A || uc == 0x0D)
     {
-        Resolve(DialogResult::Ok);
+        const DialogResult chosen =
+            (g_state.kind == DialogKind::Message && g_state.focus_cancel) ? DialogResult::Cancel : DialogResult::Ok;
+        Resolve(chosen);
         return true;
     }
     if (uc == 0x1B)
@@ -286,21 +254,19 @@ bool DialogOnPress(u32 cx, u32 cy)
 {
     if (g_state.kind == DialogKind::None)
         return false;
-    if (PointInButton(true, cx, cy))
+    const DialogLayout lay = CurrentLayout();
+    const u32 hit = DialogHitTestButton(lay, cx, cy);
+    if (hit == 1u)
     {
         Resolve(DialogResult::Ok);
         return true;
     }
-    if (PointInButton(false, cx, cy))
+    if (hit == 2u)
     {
         Resolve(DialogResult::Cancel);
         return true;
     }
-    // Click in the panel body — eat it (modal). Click outside
-    // the panel — also eat it; clicking off-panel doesn't
-    // dismiss because real users tend to lose dialog state
-    // that way.
-    return PointInPanel(cx, cy) || true;
+    return true;
 }
 
 namespace
@@ -431,112 +397,233 @@ void DrawWrappedText(u32 x0, u32 y0, u32 max_w, u32 max_h, const char* text, u32
         flush_line();
 }
 
-void PaintButton(bool ok, bool focused, u32 fg, u32 fill_normal, u32 fill_focus, u32 border)
+void PaintButtonFlat(const DialogRect& r, bool ok, bool focused, bool hovered, u32 fill_normal, u32 fill_focus,
+                     u32 border)
 {
-    u32 x = 0, y = 0, w = 0, h = 0;
-    ButtonBounds(ok, &x, &y, &w, &h);
-    const u32 fill = focused ? fill_focus : fill_normal;
-    FramebufferFillRect(x, y, w, h, fill);
-    FramebufferDrawRect(x, y, w, h, border, 1);
-    // Use caller-supplied labels when present; fall back to "OK" / "CANCEL".
+    u32 fill = focused ? fill_focus : fill_normal;
+    if (hovered)
+    {
+        fill = BlendOver(fill, 0x00FFFFFFu, 36u);
+    }
+    FramebufferFillRect(r.x, r.y, r.w, r.h, fill);
+    FramebufferDrawRect(r.x, r.y, r.w, r.h, border, 1);
     const char* label = ok ? (g_state.ok_label != nullptr ? g_state.ok_label : "OK")
                            : (g_state.cancel_label != nullptr ? g_state.cancel_label : "CANCEL");
-    // The focused button doubles as the Enter-default in this
-    // dialog kit (OK is always focused; see DialogCompose call
-    // site) — bold its label to match the macOS / KDE / GNOME
-    // default-button convention.
     const auto weight = focused ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
-    const u32 label_w = ChromeTextMeasure(ChromeTextRole::Body, label);
+    const u32 fg = OverlayContrastInk(fill);
+    const u32 label_w = ChromeTextMeasure(ChromeTextRole::Body, label, weight);
     const u32 label_h = ChromeTextRoleHeight(ChromeTextRole::Body);
-    const u32 lx = (label_w < w) ? x + (w - label_w) / 2 : x + 4;
-    const u32 ly = y + (h > label_h ? (h - label_h) / 2 : 2);
+    const u32 lx = (label_w < r.w) ? r.x + (r.w - label_w) / 2 : r.x + 4;
+    const u32 ly = r.y + (r.h > label_h ? (r.h - label_h) / 2 : 2);
     ChromeTextDraw(ChromeTextRole::Body, lx, ly, label, fg, fill, weight);
+}
+
+void PaintButtonAurora(const DialogRect& r, bool ok, bool focused, bool hovered, const OverlayFrostedPalette& pal)
+{
+    u32 fill = ok ? pal.accent_rgb : pal.control_fill_rgb;
+    if (hovered)
+    {
+        fill = ok ? BlendOver(pal.accent_rgb, 0x00FFFFFFu, 34u) : pal.control_hover_rgb;
+    }
+    const u32 border = (focused || hovered) ? pal.accent_rgb : pal.border_rgb;
+    if (focused || hovered)
+    {
+        WindowPaintFocusGlow(r.x, r.y, r.w, r.h, false);
+    }
+    FramebufferFillRoundRect(r.x, r.y, r.w, r.h, 6u, fill);
+    FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, 6u, border);
+    const char* label = ok ? (g_state.ok_label != nullptr ? g_state.ok_label : "OK")
+                           : (g_state.cancel_label != nullptr ? g_state.cancel_label : "CANCEL");
+    const auto weight = (focused || ok) ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+    const u32 fg = ok ? OverlayContrastInk(fill) : pal.ink_rgb;
+    const u32 label_w = ChromeTextMeasure(ChromeTextRole::Body, label, weight);
+    const u32 label_h = ChromeTextRoleHeight(ChromeTextRole::Body);
+    const u32 lx = (label_w < r.w) ? r.x + (r.w - label_w) / 2u : r.x + 4u;
+    const u32 ly = r.y + (r.h > label_h ? (r.h - label_h) / 2u : 2u);
+    ChromeTextDraw(ChromeTextRole::Body, lx, ly, label, fg, fill, weight);
+}
+
+// Return tail slice of `g_state.input_buf` that fits cleanly inside `max_px`.
+const char* VisibleInputSlice(u32 max_px, bool use_chrome, u32* text_px_out)
+{
+    const char* s = g_state.input_buf;
+    u32 start = 0u;
+    if (use_chrome)
+    {
+        while (start < g_state.input_len && ChromeTextMeasure(ChromeTextRole::Body, s + start) > max_px)
+        {
+            ++start;
+        }
+        if (text_px_out != nullptr)
+        {
+            *text_px_out = ChromeTextMeasure(ChromeTextRole::Body, s + start);
+        }
+        return s + start;
+    }
+    const u32 max_chars = (max_px / kGlyphW);
+    if (max_chars > 0u && g_state.input_len > max_chars)
+    {
+        start = g_state.input_len - max_chars;
+    }
+    if (text_px_out != nullptr)
+    {
+        *text_px_out = (g_state.input_len - start) * kGlyphW;
+    }
+    return s + start;
 }
 
 } // namespace
 
 void DialogCompose()
 {
+    ModalInputCompose();
     if (g_state.kind == DialogKind::None)
         return;
     const auto fb = FramebufferGet();
-    if (fb.virt == nullptr)
+    if (fb.virt == nullptr || fb.width == 0u || fb.height == 0u)
         return;
     const auto& th = ThemeCurrent();
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildDialogThemeInput(th));
+    const DialogLayout lay = CurrentLayout();
 
-    // Dim the desktop with a smooth alpha-blended overlay so the
-    // panel reads as the only interactive surface, mirroring the
-    // macOS / KDE / GNOME convention. The overlay tints the
-    // surface toward near-black at ~40 % opacity — strong enough
-    // to deemphasise the chrome behind it without making titles
-    // unreadable in case a user wants to glance at context.
-    // Replaces the older "every-other-pixel dotted" approximation
-    // that used the chrome's no-alpha era primitives.
+    u32 cur_x = 0u;
+    u32 cur_y = 0u;
+    CursorPosition(&cur_x, &cur_y);
+    const bool hover_ok = lay.ok_btn.Contains(cur_x, cur_y);
+    const bool hover_cancel = lay.cancel_btn.Contains(cur_x, cur_y);
+    const bool focus_ok = (g_state.kind == DialogKind::Input) ? false : !g_state.focus_cancel;
+    const bool focus_cancel = (g_state.kind == DialogKind::Message) && g_state.focus_cancel;
+
+    if (pal.aurora_glass)
+    {
+        const u32 scrim_alpha = pal.is_light ? 0x44U : 0x66U;
+        const u32 scrim_argb = (scrim_alpha << 24) | 0x00080810U;
+        FramebufferBlendFill(0, 0, fb.width, fb.height, scrim_argb);
+
+        const u8 base = ThemeIntensityEffective(th.shadow_intensity_active);
+        const u8 opacity = static_cast<u8>((static_cast<u32>(base) * 3U) / 4U);
+        if (opacity > 0u)
+        {
+            RenderSoftShadow(static_cast<i32>(lay.panel.x), static_cast<i32>(lay.panel.y), lay.panel.w, lay.panel.h,
+                             32U, opacity, 0x00000000U);
+        }
+
+        const u32 radius = pal.corner_radius;
+        FramebufferApplyBackdropBlur(lay.panel.x, lay.panel.y, lay.panel.w, lay.panel.h, 5u, 2u, pal.glass_argb,
+                                     radius);
+        FramebufferDrawRoundRect(lay.panel.x, lay.panel.y, lay.panel.w, lay.panel.h, radius, pal.border_rgb);
+        if (lay.panel.w > 2u * radius)
+        {
+            FramebufferBlendFill(lay.panel.x + radius, lay.panel.y + 1u, lay.panel.w - 2u * radius, 1u, pal.sheen_argb);
+        }
+
+        // Subtle tinted title strip + bottom hairline divider.
+        const u32 hdr_bg = BlendOver(pal.surface_rgb, pal.accent_rgb, pal.is_light ? 30u : 44u);
+        if (lay.title_bar.w > 4u && lay.title_bar.h > 0u)
+        {
+            FramebufferFillRoundRect(lay.title_bar.x + 2u, lay.title_bar.y + 2u, lay.title_bar.w - 4u, lay.title_bar.h,
+                                     6u, hdr_bg);
+            if (g_state.title != nullptr)
+            {
+                const u32 th_h = ChromeTextRoleHeight(ChromeTextRole::Title);
+                const u32 ty = lay.title_bar.y + 2u + (lay.title_bar.h > th_h ? (lay.title_bar.h - th_h) / 2u : 2u);
+                ChromeTextDraw(ChromeTextRole::Title, lay.title_bar.x + 10u, ty, g_state.title, pal.ink_rgb, hdr_bg,
+                               ChromeTextWeight::Bold);
+            }
+        }
+
+        // Body text above either the input box or the button row.
+        const u32 body_y = lay.title_bar.y + lay.title_bar.h + 10u;
+        const u32 body_bottom = (g_state.kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
+        const u32 body_h = (body_bottom > body_y) ? (body_bottom - body_y) : 0u;
+        const u32 body_w = (lay.panel.w > 2u * kPad) ? (lay.panel.w - 2u * kPad) : lay.panel.w;
+        DrawWrappedText(lay.panel.x + kPad, body_y, body_w, body_h, g_state.body, pal.ink_rgb, pal.surface_rgb);
+
+        if (g_state.kind == DialogKind::Input)
+        {
+            WindowPaintFocusGlow(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, false);
+            FramebufferFillRoundRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 6u,
+                                     pal.input_bg_rgb);
+            FramebufferDrawRoundRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 6u,
+                                     pal.accent_rgb);
+            const u32 inner_w = (lay.input_box.w > 16u) ? (lay.input_box.w - 16u) : 0u;
+            u32 shown_px = 0u;
+            const char* slice = VisibleInputSlice(inner_w, true, &shown_px);
+            const u32 line_h = ChromeTextRoleHeight(ChromeTextRole::Body);
+            const u32 ty = lay.input_box.y + (lay.input_box.h > line_h ? (lay.input_box.h - line_h) / 2u : 2u);
+            ChromeTextDraw(ChromeTextRole::Body, lay.input_box.x + 6u, ty, slice, pal.input_ink_rgb, pal.input_bg_rgb);
+            const u32 caret_x = lay.input_box.x + 6u + shown_px + 1u;
+            if (caret_x + 2u < lay.input_box.x + lay.input_box.w)
+            {
+                FramebufferFillRect(caret_x, lay.input_box.y + 4u, 2u,
+                                    (lay.input_box.h > 8u) ? (lay.input_box.h - 8u) : lay.input_box.h, pal.accent_rgb);
+            }
+        }
+
+        PaintButtonAurora(lay.ok_btn, true, focus_ok, hover_ok, pal);
+        PaintButtonAurora(lay.cancel_btn, false, focus_cancel, hover_cancel, pal);
+        return;
+    }
+
+    // Flat / Classic theme path — preserves F-014 opaque light panel look.
     constexpr u32 kDimArgb = (0x66U << 24) | 0x00080810U;
     FramebufferBlendFill(0, 0, fb.width, fb.height, kDimArgb);
 
-    u32 px = 0, py = 0;
-    PanelOrigin(&px, &py);
-    // Use a theme-independent light panel so body text (dark ink) is
-    // always legible regardless of which role_client[0] the active
-    // theme chose (many dark themes set it to near-black, making the
-    // 0x00101020 ink invisible). F-014 root-cause fix.
     constexpr u32 kPanelBg = 0x00F0F0E8U;
     const u32 panel_bg = kPanelBg;
     const u32 title_bg = th.taskbar_accent;
-    const u32 ink = 0x00101020;
-    const u32 dim_ink = 0x00404058;
+    const u32 ink = 0x00101020U;
+    const u32 dim_ink = 0x00404058U;
     const u32 border = th.window_border;
 
-    // Tactility lift: paint a 50% larger soft shadow than the
-    // window's 24-active radius (40 here) at 75% of the active
-    // shadow intensity. Modals already command attention via the
-    // 40% scrim above, but the stronger shadow makes the panel
-    // physically read as floating on top of the dim, not painted
-    // onto it. No-op for tactility=off themes / runtime override.
     if (ThemeTactilityEffective())
     {
         const u8 base = ThemeIntensityEffective(th.shadow_intensity_active);
         const u8 opacity = static_cast<u8>((static_cast<u32>(base) * 3U) / 4U);
         if (opacity > 0)
         {
-            RenderSoftShadow(static_cast<i32>(px), static_cast<i32>(py), kPanelW, kPanelH, 40U, opacity, 0x00000000U);
+            RenderSoftShadow(static_cast<i32>(lay.panel.x), static_cast<i32>(lay.panel.y), lay.panel.w, lay.panel.h,
+                             40U, opacity, 0x00000000U);
         }
     }
 
-    // Body fill + 1-px border.
-    FramebufferFillRect(px, py, kPanelW, kPanelH, panel_bg);
-    FramebufferDrawRect(px, py, kPanelW, kPanelH, border, 2);
+    FramebufferFillRect(lay.panel.x, lay.panel.y, lay.panel.w, lay.panel.h, panel_bg);
+    FramebufferDrawRect(lay.panel.x, lay.panel.y, lay.panel.w, lay.panel.h, border, 2);
 
-    // Title bar.
-    constexpr u32 kTitleH = 18;
-    FramebufferFillRect(px + 2, py + 2, kPanelW - 4, kTitleH, title_bg);
+    FramebufferFillRect(lay.title_bar.x, lay.title_bar.y, lay.title_bar.w, lay.title_bar.h, title_bg);
     if (g_state.title != nullptr)
     {
-        ChromeTextDraw(ChromeTextRole::Title, px + 6, py + 4, g_state.title, ink, title_bg, ChromeTextWeight::Bold);
+        const u32 title_ink = OverlayContrastInk(title_bg);
+        const u32 title_h = ChromeTextRoleHeight(ChromeTextRole::Title);
+        const u32 ty = lay.title_bar.y + (lay.title_bar.h > title_h ? (lay.title_bar.h - title_h) / 2u : 2u);
+        ChromeTextDraw(ChromeTextRole::Title, lay.title_bar.x + 6u, ty, g_state.title, title_ink, title_bg,
+                       ChromeTextWeight::Bold);
     }
 
-    // Body text.
-    const u32 body_y = py + 2 + kTitleH + kPad;
-    const u32 body_h = kPanelH - 2 - kTitleH - kPad - kBtnH - kBtnYOffset - kPad;
-    DrawWrappedText(px + kPad, body_y, kPanelW - 2 * kPad, body_h, g_state.body, ink, panel_bg);
+    const u32 body_y = lay.title_bar.y + lay.title_bar.h + 8u;
+    const u32 body_bottom = (g_state.kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
+    const u32 body_h = (body_bottom > body_y) ? (body_bottom - body_y) : 0u;
+    const u32 body_w = (lay.panel.w > 2u * kPad) ? (lay.panel.w - 2u * kPad) : lay.panel.w;
+    DrawWrappedText(lay.panel.x + kPad, body_y, body_w, body_h, g_state.body, ink, panel_bg);
 
     if (g_state.kind == DialogKind::Input)
     {
-        // Edit field below the prompt. One row of glyphs at
-        // 8x10, framed by a 1-px border. Caret is the trailing
-        // underscore — no blink for v0; the dialog is brief.
-        constexpr u32 kEditH = kGlyphH + 4;
-        const u32 ey = py + kPanelH - kBtnH - kBtnYOffset - kPad - kEditH;
-        FramebufferFillRect(px + kPad, ey, kPanelW - 2 * kPad, kEditH, 0x00FFFFFF);
-        FramebufferDrawRect(px + kPad, ey, kPanelW - 2 * kPad, kEditH, border, 1);
-        FramebufferDrawString(px + kPad + 4, ey + 2, g_state.input_buf, ink, 0x00FFFFFF);
-        const u32 cx_caret = px + kPad + 4 + g_state.input_len * kGlyphW;
-        FramebufferDrawChar(cx_caret, ey + 2, '_', ink, 0x00FFFFFF);
+        FramebufferFillRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 0x00FFFFFFU);
+        FramebufferDrawRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, border, 1);
+        const u32 inner_w = (lay.input_box.w > 16u) ? (lay.input_box.w - 16u) : 0u;
+        u32 shown_px = 0u;
+        const char* slice = VisibleInputSlice(inner_w, false, &shown_px);
+        const u32 ty = lay.input_box.y + (lay.input_box.h > 8u ? (lay.input_box.h - 8u) / 2u : 2u);
+        FramebufferDrawString(lay.input_box.x + 4u, ty, slice, ink, 0x00FFFFFFU);
+        const u32 cx_caret = lay.input_box.x + 4u + shown_px;
+        if (cx_caret + kGlyphW <= lay.input_box.x + lay.input_box.w)
+        {
+            FramebufferDrawChar(cx_caret, ty, '_', ink, 0x00FFFFFFU);
+        }
     }
 
-    PaintButton(true, true, ink, title_bg, th.taskbar_accent, border);
-    PaintButton(false, false, ink, panel_bg, dim_ink, border);
+    PaintButtonFlat(lay.ok_btn, true, !g_state.focus_cancel, hover_ok, title_bg, th.taskbar_accent, border);
+    PaintButtonFlat(lay.cancel_btn, false, g_state.focus_cancel, hover_cancel, panel_bg, dim_ink, border);
 }
 
 void DialogDismiss()
@@ -544,6 +631,7 @@ void DialogDismiss()
     if (g_state.kind == DialogKind::None)
         return;
     ResetState();
+    FramebufferDropSnapshot();
 }
 
 } // namespace duetos::drivers::video

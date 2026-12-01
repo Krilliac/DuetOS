@@ -1772,13 +1772,28 @@ add_host_test(syscall_vk_win32_hardening)
 # and Aurora titlebar button hover visuals (drivers/video/backdrop_blur.h).
 add_host_test(backdrop_blur)
 
+# Phase 3 Aurora frosted shell overlays: Dark/Light Rec. 601 palettes, toast
+# layout, calendar month nav, volume slider/wheel math, tray origin clamp,
+# dialog hit-testing, and modal gesture HUD geometry.
+add_host_test(overlay_frosted_layout)
+
 # Aurora Alt+Tab window switcher HUD state machine and geometry
 # (drivers/video/alt_tab_hud_core.h).
 add_host_test(alt_tab_hud)
 
+# Aurora snap-zone edge/corner hit-testing, inset preview bounds,
+# drag-off half-snapped restore, and Ctrl+Alt+C center geometry
+# (drivers/video/snap_zone_core.h + alt_tab_hud_core.h).
+add_host_test(snap_zone_geometry)
+target_compile_definitions(test_snap_zone_geometry PRIVATE DUETOS_HOST_TEST=1)
+
 # Desktop daily-driver app search/filter, Notes inline find, status bar,
 # and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
 add_host_test(files_search_filter)
+
+# Files rename filename validation, policy gating, scoped path builder,
+# and clickable breadcrumb segment parsing/hit-testing (kernel/apps/files_filter.h).
+add_host_test(files_rename_validation)
 
 # Browser TabStrip model, active-index preservation, cycling, and horizontal
 # overflow scroll layout/hit-testing (apps/browser/tab_strip.{h,cpp}).
@@ -1787,9 +1802,24 @@ target_sources(test_browser_tab_strip PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
 )
 
+# Browser Aurora Light/Dark theme cohesion, DockSurface header controls &
+# dock/float toggle, interactive Library dock layout/hit-testing, and
+# DownloadLog formatting (apps/browser/{tokens.h,dock_surface,start_page,tab_strip}).
+add_host_test(browser_library_theme)
+target_sources(test_browser_library_theme PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/dock_surface.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/start_page.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+)
+
 # Red-team / purple-team / GUI-fuzz / auth-pentest harness contracts
 # (diag/runtime_checker.h, security/{attack_sim,purple_team,gui_fuzz,auth_pentest}.h).
 add_host_test(redteam_purple_contract)
+
+# Settings theme swatch cards, universal Aurora Dark/Light AppThemeSurface
+# resolution, smooth Settings wheel scrolling, Calculator expression tape
+# formatting, and Firewall read-only section tab geometry.
+add_host_test(settings_theme_swatches)
 
 if(Python3_Interpreter_FOUND)
     add_test(

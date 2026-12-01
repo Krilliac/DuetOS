@@ -40,6 +40,32 @@
 namespace duetos::drivers::video
 {
 
+inline constexpr u32 kTrayFlyoutW = 240u;
+inline constexpr u32 kTrayFlyoutH = 180u;
+
+struct TrayFlyoutOrigin
+{
+    u32 x;
+    u32 y;
+};
+
+/// Compute clamped top-left corner for the tray flyout anchored above
+/// `(anchor_x, anchor_y)` within a `fb_w x fb_h` surface.
+constexpr TrayFlyoutOrigin TrayFlyoutComputeOrigin(u32 anchor_x, u32 anchor_y, u32 fb_w, u32 fb_h)
+{
+    u32 px = anchor_x;
+    if (fb_w >= kTrayFlyoutW && px > fb_w - kTrayFlyoutW)
+    {
+        px = fb_w - kTrayFlyoutW;
+    }
+    u32 py = (anchor_y > kTrayFlyoutH + 4u) ? (anchor_y - kTrayFlyoutH - 4u) : 0u;
+    if (fb_h >= kTrayFlyoutH && py > fb_h - kTrayFlyoutH)
+    {
+        py = fb_h - kTrayFlyoutH;
+    }
+    return TrayFlyoutOrigin{px, py};
+}
+
 /// Open the flyout panel anchored at the given (x, y). The
 /// implementation paints the panel ABOVE this anchor — the y
 /// passed in is the top edge of the chevron (so the panel's

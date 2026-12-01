@@ -1723,12 +1723,17 @@ void TaskbarRedraw()
                 // Right half: the live rate in amber, the secondary
                 // accent. Together with the teal "CPU" label the
                 // pill carries the dual-accent duet narrative in
-                // the smallest cell of the chrome too.
-                constexpr u32 kAmberInk = 0x00F5B73A;
+                // the smallest cell of the chrome too. Adapt to a
+                // crisp deep amber on light taskbar surfaces (e.g.
+                // Aurora Light) so contrast holds cleanly.
+                const u32 pill_luma = ((((g_tab_inactive >> 16) & 0xFFu) * 299u) +
+                                       (((g_tab_inactive >> 8) & 0xFFu) * 587u) + ((g_tab_inactive & 0xFFu) * 114u)) /
+                                      1000u;
+                const u32 amber_ink = (pill_luma > 128u) ? 0x009A5B06u : 0x00F5B73Au;
                 const u32 right_x = pill_x + pill_pad_x + left_w + kSparkGap + kSparkW + sep_w;
                 const u32 num_w = ChromeTextMeasure(ChromeTextRole::Caption, fps_txt) +
                                   ChromeTextMeasure(ChromeTextRole::Caption, " ");
-                ChromeTextDraw(ChromeTextRole::Caption, right_x, text_y, fps_txt, kAmberInk, g_tab_inactive);
+                ChromeTextDraw(ChromeTextRole::Caption, right_x, text_y, fps_txt, amber_ink, g_tab_inactive);
                 ChromeTextDraw(ChromeTextRole::Caption, right_x + num_w, text_y, "FPS", g_fg, g_tab_inactive);
                 tray_right = (pill_x >= tray_gap) ? pill_x - tray_gap : 0;
             }

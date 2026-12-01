@@ -59,6 +59,7 @@
 #include "drivers/video/notify.h"
 #include "drivers/video/quick_launcher.h"
 #include "drivers/video/shadow.h"
+#include "drivers/video/snap_zone_core.h"
 #include "drivers/video/ttf.h"
 #include "drivers/video/ttf_raster.h"
 #include "drivers/video/netpanel.h"
@@ -425,6 +426,12 @@ void WidgetTooltipRender()
     }
     else if (g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count)
     {
+        const WindowHandle owner = g_widgets[g_tooltip_widget].owner;
+        if (!WindowIsVisible(owner) || WindowTopmostAt(g_tooltip_cursor_x, g_tooltip_cursor_y) != owner)
+        {
+            g_tooltip_widget = kWidgetInvalid;
+            return;
+        }
         label = g_widgets[g_tooltip_widget].label;
     }
     if (label == nullptr || label[0] == '\0')
@@ -509,9 +516,9 @@ struct RegisteredWindow
     // two extras.
     u64 longs[kWinLongSlots];
     WindowHandle parent; // kWindowInvalid if top-level
-    // Pre-maximize bounds snapshot. Stored at WindowMaximize
-    // time so WindowRestore can put the window back where it
-    // was. Only meaningful when `maximized == true`.
+    // Pre-maximize / pre-snap bounds snapshot. Stored when entering maximize
+    // or an edge/corner snap so WindowRestore can put the window back where
+    // it was. Preserved while `maximized || snapped`.
     u32 saved_x, saved_y, saved_w, saved_h;
     // Window transition animation state. `anim_active` gates
     // the rest. `anim_post_action` runs at the moment the
@@ -538,6 +545,7 @@ struct RegisteredWindow
     bool visible;
     bool dirty;     // set by InvalidateRect; cleared by BeginPaint / WindowDrainPaints
     bool maximized; // true while WindowMaximize has been applied without a Restore
+    bool snapped;   // true while WindowSnap* has been applied without Restore/Resize
     bool pinned;    // taskbar UI hint — affects active-tab dot size
     // Per-window opacity. 0xFF = fully opaque (default). Values
     // below dim the window by alpha-blending a black overlay
@@ -1259,6 +1267,7 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].requested_cursor = 0; // CursorShape::Arrow sentinel
     g_windows[h].requested_cursor_set = false;
     g_windows[h].maximized = false;
+    g_windows[h].snapped = false;
     g_windows[h].pinned = false;
     g_windows[h].saved_x = 0;
     g_windows[h].saved_y = 0;
@@ -1683,6 +1692,7 @@ void WindowResizeFromEdge(WindowHandle h, WindowResizeEdge edge, u32 anchor_x, u
     g_windows[h].chrome.w = static_cast<u32>(nw);
     g_windows[h].chrome.h = static_cast<u32>(nh);
     g_windows[h].maximized = false;
+    g_windows[h].snapped = false;
 }
 
 bool WindowPointInTitle(WindowHandle h, u32 x, u32 y)
@@ -1975,43 +1985,103 @@ void WindowMinimize(WindowHandle h)
     }
 }
 
+namespace
+{
+
+static_assert(static_cast<u8>(SnapZone::None) == static_cast<u8>(SnapTargetZone::None));
+static_assert(static_cast<u8>(SnapZone::Maximize) == static_cast<u8>(SnapTargetZone::Maximize));
+static_assert(static_cast<u8>(SnapZone::Left) == static_cast<u8>(SnapTargetZone::Left));
+static_assert(static_cast<u8>(SnapZone::Right) == static_cast<u8>(SnapTargetZone::Right));
+static_assert(static_cast<u8>(SnapZone::TopLeft) == static_cast<u8>(SnapTargetZone::TopLeft));
+static_assert(static_cast<u8>(SnapZone::TopRight) == static_cast<u8>(SnapTargetZone::TopRight));
+static_assert(static_cast<u8>(SnapZone::BottomLeft) == static_cast<u8>(SnapTargetZone::BottomLeft));
+static_assert(static_cast<u8>(SnapZone::BottomRight) == static_cast<u8>(SnapTargetZone::BottomRight));
+
+void FinishNonMinimizeAnimation(RegisteredWindow& w)
+{
+    if (w.anim_active && w.anim_post_action == 0u)
+    {
+        w.chrome.x = w.anim_target_x;
+        w.chrome.y = w.anim_target_y;
+        w.chrome.w = w.anim_target_w;
+        w.chrome.h = w.anim_target_h;
+        w.anim_active = false;
+    }
+}
+
+void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
+{
+    if (!w.maximized && !w.snapped && w.chrome.w > 0u && w.chrome.h > 0u)
+    {
+        w.saved_x = w.chrome.x;
+        w.saved_y = w.chrome.y;
+        w.saved_w = w.chrome.w;
+        w.saved_h = w.chrome.h;
+    }
+}
+
+SnapRect CurrentWorkAreaRect()
+{
+    const auto info = FramebufferGet();
+    return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+}
+
+void WindowSnapToRect(WindowHandle h, const SnapRect& rect)
+{
+    if (!WindowValid(h) || rect.w == 0u || rect.h == 0u)
+    {
+        return;
+    }
+    FinishNonMinimizeAnimation(g_windows[h]);
+    SnapshotRestorableBoundsIfNormal(g_windows[h]);
+    g_windows[h].maximized = false;
+    g_windows[h].snapped = true;
+    WindowAnimate(h, rect.x, rect.y, rect.w, rect.h, kWindowAnimDefaultTicks);
+}
+
+void WindowSnapToZone(WindowHandle h, SnapTargetZone zone)
+{
+    if (!WindowValid(h) || zone == SnapTargetZone::None || zone == SnapTargetZone::Maximize)
+    {
+        return;
+    }
+    WindowSnapToRect(h, ComputeSnapZoneRect(zone, CurrentWorkAreaRect()));
+}
+
+} // namespace
+
 void WindowMaximize(WindowHandle h)
 {
     if (!WindowValid(h))
         return;
     if (g_windows[h].maximized)
         return; // idempotent — preserve the original snapshot
-    auto& c = g_windows[h].chrome;
-    g_windows[h].saved_x = c.x;
-    g_windows[h].saved_y = c.y;
-    g_windows[h].saved_w = c.w;
-    g_windows[h].saved_h = c.h;
-    const auto info = FramebufferGet();
-    // Reserve room for the taskbar at the bottom. Sample the
-    // live `TaskbarHeight()` so the per-theme strip height
-    // (36 px on Duet family, 28 px elsewhere) is honoured. A
-    // 0 return (no taskbar) falls through to the historical
-    // 28-px reserve so a no-taskbar mode still leaves a sane
-    // safety margin.
-    const u32 reserve = TaskbarHeight();
-    const u32 reserved_for_taskbar = (reserve != 0) ? reserve : 28u;
-    const u32 max_h = (info.height > reserved_for_taskbar) ? info.height - reserved_for_taskbar : info.height;
+    FinishNonMinimizeAnimation(g_windows[h]);
+    SnapshotRestorableBoundsIfNormal(g_windows[h]);
+    const SnapRect wa = CurrentWorkAreaRect();
     // Flag the state-change immediately so observers
     // (`WindowIsMaximized`, the chrome max/restore glyph) see
     // the new state before the tween finishes. The animator
     // walks chrome.x/y/w/h to the target rect over ~100 ms.
     g_windows[h].maximized = true;
-    WindowAnimate(h, 0u, 0u, info.width, max_h, kWindowAnimDefaultTicks);
+    g_windows[h].snapped = false;
+    WindowAnimate(h, wa.x, wa.y, wa.w, wa.h, kWindowAnimDefaultTicks);
 }
 
 void WindowRestore(WindowHandle h)
 {
-    if (!WindowValid(h) || !g_windows[h].maximized)
+    if (!WindowValid(h) || (!g_windows[h].maximized && !g_windows[h].snapped))
         return;
     // Flag the state-change first so observers see the restored
     // state immediately; chrome rect tweens to the saved bounds
     // over ~100 ms.
     g_windows[h].maximized = false;
+    g_windows[h].snapped = false;
+    if (g_windows[h].saved_w == 0u || g_windows[h].saved_h == 0u)
+    {
+        return;
+    }
+    FinishNonMinimizeAnimation(g_windows[h]);
     WindowAnimate(h, g_windows[h].saved_x, g_windows[h].saved_y, g_windows[h].saved_w, g_windows[h].saved_h,
                   kWindowAnimDefaultTicks);
 }
@@ -2021,73 +2091,56 @@ bool WindowIsMaximized(WindowHandle h)
     return WindowValid(h) && g_windows[h].maximized;
 }
 
-namespace
+bool WindowIsSnapped(u32 handle)
 {
-
-// Compute the visible work area (framebuffer minus taskbar)
-// Win-key snaps target. Single source of truth for the half-
-// snap geometry — same calculation `WindowMaximize` uses for
-// its full-screen reserve. A 0 taskbar height (no taskbar)
-// falls back to the historical 28-px margin so a no-taskbar
-// boot mode still leaves a sane safety strip.
-void WorkArea(u32* x_out, u32* y_out, u32* w_out, u32* h_out)
-{
-    const auto info = FramebufferGet();
-    const u32 reserve = TaskbarHeight();
-    const u32 reserved = (reserve != 0) ? reserve : 28u;
-    if (x_out)
-        *x_out = 0;
-    if (y_out)
-        *y_out = 0;
-    if (w_out)
-        *w_out = info.width;
-    if (h_out)
-        *h_out = (info.height > reserved) ? info.height - reserved : info.height;
+    return WindowValid(handle) && g_windows[handle].snapped;
 }
 
-} // namespace
+bool WindowCenterInWorkArea(u32 handle)
+{
+    if (!WindowValid(handle) || !g_windows[handle].visible || !FramebufferAvailable())
+    {
+        return false;
+    }
+    auto& win = g_windows[handle];
+    for (u32 step = 0u; step < 32u && win.anim_active && win.anim_post_action == 0u; ++step)
+    {
+        if (!WindowAnimateStepOne(win))
+        {
+            break;
+        }
+    }
+    const auto info = FramebufferGet();
+    const SnapRect wa = ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+    const bool use_saved = win.maximized && win.saved_w > 0u && win.saved_h > 0u;
+    const u32 target_w = use_saved ? win.saved_w : win.chrome.w;
+    const u32 target_h = use_saved ? win.saved_h : win.chrome.h;
+    const SnapRect centered = ComputeCenteredWindowRect(wa, target_w, target_h, info.width, info.height);
+    win.maximized = false;
+    win.snapped = false;
+    FinishNonMinimizeAnimation(win);
+    WindowAnimate(handle, centered.x, centered.y, centered.w, centered.h, kWindowAnimDefaultTicks);
+    return true;
+}
 
 void WindowSnapLeft(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x, wa_y, wa_w / 2u, wa_h, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::Left);
 }
 
 void WindowSnapRight(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half = wa_w / 2u;
-    g_windows[h].maximized = false;
-    // `wa_w - half` picks up the odd column on odd-width framebuffers.
-    WindowAnimate(h, wa_x + half, wa_y, wa_w - half, wa_h, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::Right);
 }
 
 void WindowSnapTop(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x, wa_y, wa_w, wa_h / 2u, kWindowAnimDefaultTicks);
+    WindowSnapToRect(h, ComputeSnapTopHalfRect(CurrentWorkAreaRect()));
 }
 
 void WindowSnapBottom(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half = wa_h / 2u;
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x, wa_y + half, wa_w, wa_h - half, kWindowAnimDefaultTicks);
+    WindowSnapToRect(h, ComputeSnapBottomHalfRect(CurrentWorkAreaRect()));
 }
 
 // Quarter-screen corner snaps. Same WorkArea reserve as the
@@ -2096,194 +2149,124 @@ void WindowSnapBottom(WindowHandle h)
 // tile exactly with no gap.
 void WindowSnapTopLeft(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x, wa_y, wa_w / 2u, wa_h / 2u, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::TopLeft);
 }
 
 void WindowSnapTopRight(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half_w = wa_w / 2u;
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x + half_w, wa_y, wa_w - half_w, wa_h / 2u, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::TopRight);
 }
 
 void WindowSnapBottomLeft(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half_h = wa_h / 2u;
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x, wa_y + half_h, wa_w / 2u, wa_h - half_h, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::BottomLeft);
 }
 
 void WindowSnapBottomRight(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half_w = wa_w / 2u;
-    const u32 half_h = wa_h / 2u;
-    g_windows[h].maximized = false;
-    WindowAnimate(h, wa_x + half_w, wa_y + half_h, wa_w - half_w, wa_h - half_h, kWindowAnimDefaultTicks);
+    WindowSnapToZone(h, SnapTargetZone::BottomRight);
 }
 
 // ---------------------------------------------------------------
 // Snap-zone hover preview.
 //
-// `g_snap_preview` is the single source of truth for "what would
-// happen if the user released the drag right now." The mouse
-// loop (kernel/core/boot_tasks.cpp) writes it via SnapPreviewArm
-// on every drag-motion packet; DesktopCompose reads it via
-// SnapPreviewArmed and paints a translucent rectangle at the
-// snap target's geometry between the windows layer and the
-// tooltip layer. Cleared on drag-release (by the release branch
-// after committing the snap) and on Esc-during-drag.
+// `g_snap_preview_zone` stores the currently-armed SnapZone via
+// release/acquire atomics so `MouseReaderTask` / `KbdReaderTask` can
+// check `SnapPreviewArmed()` cleanly before re-verifying under lock.
+// DesktopCompose reads it and paints the frosted-glass preview rect
+// between the window layer and taskbar / tooltips.
 //
-// Cursor-distance hit bands (px from each screen edge):
-//   - Corner: 32 × 32 box from each corner (precedence over
-//     edges so a cursor 8 px from top-left resolves to TopLeft,
-//     not Maximize or Left).
-//   - Top edge: cursor_y <= kSnapEdgePx → Maximize.
-//   - Left edge: cursor_x <= kSnapEdgePx → SnapLeft.
-//   - Right edge: cursor_x >= fb.width - kSnapEdgePx → SnapRight.
-//   - Bottom edge: no snap. The bottom strip is owned by the
-//     taskbar's drag-snap (TaskbarBeginDrag / TaskbarEndDrag),
-//     and stealing it for a window-snap would compete with the
-//     existing gesture. Documented in wiki/subsystems/Compositor.md
-//     "Snap Zones."
+// Hit thresholds (inside WorkArea, see snap_zone_core.h):
+//   - Left edge: x <= 12 -> SnapLeft
+//   - Right edge: x >= fb_w - 13 -> SnapRight
+//   - Top edge: y <= 10 -> Maximize
+//   - Corners take precedence for quarter snaps; bare bottom edge
+//     stays owned by taskbar drag-snap.
 // ---------------------------------------------------------------
 
 namespace
 {
 
-// Hit-band width / corner box edge in pixels. 32 px matches
-// Win10/11's Aero snap zone, large enough that a quick drag-
-// to-edge doesn't require pixel-perfect aim.
-constexpr u32 kSnapEdgePx = 32;
-constexpr u32 kSnapCornerPx = 32;
+constinit u8 g_snap_preview_zone = static_cast<u8>(SnapZone::None);
 
-// Armed snap zone. Compositor-locked: the mouse loop already
-// holds the compositor lock around drag motion / drag release,
-// and DesktopCompose reads under the same lock, so a plain
-// scalar is safe — no separate spinlock.
-SnapZone g_snap_preview_zone = SnapZone::None;
-
-// Compute the screen-space rect a given snap zone would
-// produce. Mirrors the geometry inside WindowSnap* / WindowMaximize
-// so the preview rectangle is pixel-identical to what the
-// commit would land. `zone == None` writes zeros.
 void SnapZoneRect(SnapZone zone, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
 {
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 half_w = wa_w / 2u;
-    const u32 half_h = wa_h / 2u;
-    u32 rx = 0, ry = 0, rw = 0, rh = 0;
-    switch (zone)
-    {
-    case SnapZone::Maximize:
-        rx = wa_x;
-        ry = wa_y;
-        rw = wa_w;
-        rh = wa_h;
-        break;
-    case SnapZone::Left:
-        rx = wa_x;
-        ry = wa_y;
-        rw = half_w;
-        rh = wa_h;
-        break;
-    case SnapZone::Right:
-        rx = wa_x + half_w;
-        ry = wa_y;
-        rw = wa_w - half_w;
-        rh = wa_h;
-        break;
-    case SnapZone::TopLeft:
-        rx = wa_x;
-        ry = wa_y;
-        rw = half_w;
-        rh = half_h;
-        break;
-    case SnapZone::TopRight:
-        rx = wa_x + half_w;
-        ry = wa_y;
-        rw = wa_w - half_w;
-        rh = half_h;
-        break;
-    case SnapZone::BottomLeft:
-        rx = wa_x;
-        ry = wa_y + half_h;
-        rw = half_w;
-        rh = wa_h - half_h;
-        break;
-    case SnapZone::BottomRight:
-        rx = wa_x + half_w;
-        ry = wa_y + half_h;
-        rw = wa_w - half_w;
-        rh = wa_h - half_h;
-        break;
-    case SnapZone::None:
-    default:
-        break;
-    }
+    const SnapRect rect = ComputeSnapZoneRect(static_cast<SnapTargetZone>(zone), CurrentWorkAreaRect());
     if (x_out)
-        *x_out = rx;
+        *x_out = rect.x;
     if (y_out)
-        *y_out = ry;
+        *y_out = rect.y;
     if (w_out)
-        *w_out = rw;
+        *w_out = rect.w;
     if (h_out)
-        *h_out = rh;
+        *h_out = rect.h;
 }
 
-// Paint the armed preview as a translucent taskbar_accent rect.
-// Called from DesktopCompose between WindowDrawAllOrdered and
-// the tooltip / dialog layers. The ~25% alpha (0x40) reads as
-// "this is a preview, not real chrome" without washing out the
-// underlying windows.
+void InvalidateSnapPreviewArea(SnapZone zone)
+{
+    if (zone == SnapZone::None || !FramebufferAvailable())
+    {
+        return;
+    }
+    const SnapRect target = ComputeSnapZoneRect(static_cast<SnapTargetZone>(zone), CurrentWorkAreaRect());
+    const SnapRect vis = ComputeSnapPreviewVisualRect(target, kSnapPreviewInsetPx);
+    if (vis.w == 0u || vis.h == 0u)
+    {
+        return;
+    }
+    constexpr u32 kShadowPad = 16u;
+    const u32 ix = (vis.x > kShadowPad) ? (vis.x - kShadowPad) : 0u;
+    const u32 iy = (vis.y > kShadowPad) ? (vis.y - kShadowPad) : 0u;
+    FramebufferInvalidateSnapshot(ix, iy, vis.w + kShadowPad * 2u, vis.h + kShadowPad * 2u);
+}
+
+// Paint the armed preview as an inset frosted-glass ghost on Aurora
+// themes (or translucent accent rect on flat themes).
 void SnapPreviewCompose()
 {
-    if (g_snap_preview_zone == SnapZone::None)
+    const SnapZone armed = SnapPreviewArmed();
+    if (armed == SnapZone::None)
         return;
-    u32 x = 0, y = 0, w = 0, h = 0;
-    SnapZoneRect(g_snap_preview_zone, &x, &y, &w, &h);
-    if (w == 0 || h == 0)
+    const SnapRect target = ComputeSnapZoneRect(static_cast<SnapTargetZone>(armed), CurrentWorkAreaRect());
+    const SnapRect vis = ComputeSnapPreviewVisualRect(target, kSnapPreviewInsetPx);
+    if (vis.w == 0u || vis.h == 0u)
         return;
     const Theme& theme = ThemeCurrent();
     const u32 accent_rgb = theme.taskbar_accent & 0x00FFFFFFu;
-    // 0x40 = 25 % alpha. ARGB packing matches FramebufferBlendFill.
-    const u32 argb = (0x40u << 24) | accent_rgb;
-    if (theme.aurora_wallpaper && ThemeTactilityEffective())
+    if ((theme.aurora_wallpaper || theme.surface_radius > 0u) && ThemeTactilityEffective())
     {
-        constexpr u32 kPreviewRadius = 8U;
-        RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y), w, h, 16U, 100U, accent_rgb);
-        FramebufferApplyBackdropBlur(x, y, w, h, 5U, 1U, argb, kPreviewRadius);
-        FramebufferDrawRoundRect(x, y, w, h, kPreviewRadius, accent_rgb);
+        const u32 max_rad = ((vis.w < vis.h) ? vis.w : vis.h) / 4u;
+        u32 preview_radius = (theme.surface_radius > 0u) ? theme.surface_radius : 8u;
+        if (preview_radius > max_rad)
+        {
+            preview_radius = max_rad;
+        }
+        const u32 glass_argb = (0x54u << 24) | accent_rgb;
+        RenderSoftShadow(static_cast<i32>(vis.x), static_cast<i32>(vis.y), vis.w, vis.h, 14U, 88U, accent_rgb);
+        FramebufferApplyBackdropBlur(vis.x, vis.y, vis.w, vis.h, 5U, 2U, glass_argb, preview_radius);
+        if (theme.sheen_alpha > 0u && vis.w > preview_radius * 2u + 4u)
+        {
+            const u32 sheen_argb = (static_cast<u32>(theme.sheen_alpha) << 24) | 0x00FFFFFFu;
+            FramebufferBlendRoundRect(vis.x + preview_radius, vis.y + 1u, vis.w - preview_radius * 2u, 1u, 0u,
+                                      sheen_argb);
+        }
+        if (preview_radius > 0u)
+        {
+            FramebufferDrawRoundRect(vis.x, vis.y, vis.w, vis.h, preview_radius, accent_rgb);
+        }
+        else
+        {
+            FramebufferDrawRect(vis.x, vis.y, vis.w, vis.h, accent_rgb, 1u);
+        }
         return;
     }
-    FramebufferBlendFill(x, y, w, h, argb);
 
-    // Tactility lift: the preview gains an accent-tinted soft halo
-    // so it reads as "the window will hover here" instead of a flat
-    // filled rect. The translucent body fill above already implies
-    // preview-ness; the halo adds the depth cue without changing
-    // the affordance. No-op when tactility is disabled at runtime
-    // or off for the theme.
+    const u32 argb = (0x40u << 24) | accent_rgb;
+    FramebufferBlendFill(vis.x, vis.y, vis.w, vis.h, argb);
+    FramebufferDrawRect(vis.x, vis.y, vis.w, vis.h, accent_rgb, 1u);
     if (ThemeTactilityEffective())
     {
-        RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y), w, h, 16U, 100U, accent_rgb);
+        RenderSoftShadow(static_cast<i32>(vis.x), static_cast<i32>(vis.y), vis.w, vis.h, 16U, 100U, accent_rgb);
     }
 }
 
@@ -2291,12 +2274,19 @@ void SnapPreviewCompose()
 
 void SnapPreviewArm(SnapZone zone)
 {
-    g_snap_preview_zone = zone;
+    const SnapZone prev = static_cast<SnapZone>(__atomic_load_n(&g_snap_preview_zone, __ATOMIC_ACQUIRE));
+    if (prev == zone)
+    {
+        return;
+    }
+    __atomic_store_n(&g_snap_preview_zone, static_cast<u8>(zone), __ATOMIC_RELEASE);
+    InvalidateSnapPreviewArea(prev);
+    InvalidateSnapPreviewArea(zone);
 }
 
 SnapZone SnapPreviewArmed()
 {
-    return g_snap_preview_zone;
+    return static_cast<SnapZone>(__atomic_load_n(&g_snap_preview_zone, __ATOMIC_ACQUIRE));
 }
 
 void SnapZoneGetRect(SnapZone zone, u32* x_out, u32* y_out, u32* w_out, u32* h_out)
@@ -2309,42 +2299,8 @@ SnapZone SnapPreviewHitTest(u32 cursor_x, u32 cursor_y)
     const auto fb = FramebufferGet();
     if (fb.width == 0 || fb.height == 0)
         return SnapZone::None;
-    // WorkArea bounds the bottom edge — we ignore the taskbar
-    // strip for the snap-zone hit-test so a cursor parked over
-    // the taskbar doesn't arm a phantom preview.
-    u32 wa_x = 0, wa_y = 0, wa_w = 0, wa_h = 0;
-    WorkArea(&wa_x, &wa_y, &wa_w, &wa_h);
-    const u32 wa_right = wa_x + wa_w; // exclusive
-    const u32 wa_bot = wa_y + wa_h;   // exclusive — clamps out the taskbar
-    if (cursor_y >= wa_bot)
-        return SnapZone::None;
-
-    const bool near_top = (cursor_y - wa_y) < kSnapCornerPx;
-    const bool near_left = (cursor_x - wa_x) < kSnapCornerPx;
-    const bool near_right = (wa_right > kSnapCornerPx) && (cursor_x >= wa_right - kSnapCornerPx);
-    const bool near_bottom = (wa_bot > kSnapCornerPx) && (cursor_y >= wa_bot - kSnapCornerPx);
-
-    // Corners take precedence over edges. Bottom corners ARE
-    // exposed (they produce the bottom-left / bottom-right
-    // quarter snaps) even though the bare bottom edge isn't.
-    if (near_top && near_left)
-        return SnapZone::TopLeft;
-    if (near_top && near_right)
-        return SnapZone::TopRight;
-    if (near_bottom && near_left)
-        return SnapZone::BottomLeft;
-    if (near_bottom && near_right)
-        return SnapZone::BottomRight;
-
-    // Edges. Top → Maximize, sides → half-snap. Bottom edge has
-    // no half-snap (the taskbar drag-snap owns that strip).
-    if ((cursor_y - wa_y) < kSnapEdgePx)
-        return SnapZone::Maximize;
-    if ((cursor_x - wa_x) < kSnapEdgePx)
-        return SnapZone::Left;
-    if (wa_right > kSnapEdgePx && cursor_x >= wa_right - kSnapEdgePx)
-        return SnapZone::Right;
-    return SnapZone::None;
+    const SnapRect wa = ComputeSnapWorkArea(fb.width, fb.height, TaskbarHeight());
+    return static_cast<SnapZone>(HitTestSnapZone(cursor_x, cursor_y, wa));
 }
 
 void WindowSetOpacity(WindowHandle h, u8 opacity)
@@ -2440,6 +2396,11 @@ void WindowClose(WindowHandle h)
     if (g_focus_hwnd == h)
     {
         g_focus_hwnd = kWindowInvalid;
+    }
+    if (!g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
+        g_widgets[g_tooltip_widget].owner == h)
+    {
+        g_tooltip_widget = kWidgetInvalid;
     }
     if (g_caret.owner == h)
     {
@@ -4098,6 +4059,11 @@ void WindowSetVisible(WindowHandle h, bool visible)
         return;
     }
     g_windows[h].visible = visible;
+    if (!visible && !g_tooltip_is_taskbar && g_tooltip_widget != kWidgetInvalid && g_tooltip_widget < g_widget_count &&
+        g_widgets[g_tooltip_widget].owner == h)
+    {
+        g_tooltip_widget = kWidgetInvalid;
+    }
     // If we just hid the active window, promote the next
     // visible + alive window so focus doesn't dangle on a
     // hidden slot.
@@ -4937,6 +4903,11 @@ void WindowResizeTo(WindowHandle h, u32 w, u32 hgt)
             c.y = (fb_h > hgt) ? fb_h - hgt : 0;
         }
         c.h = hgt;
+    }
+    if (w > 0 || hgt > 0)
+    {
+        g_windows[h].maximized = false;
+        g_windows[h].snapped = false;
     }
 }
 
