@@ -1482,7 +1482,8 @@ void CalculatorMouseInput(u32 cx, u32 cy, u8 button_mask)
     g_prev_left_down = left_down;
 
     const bool inside_window = (cx >= clx && cx < clx + clw && cy >= cly && cy < cly + clh);
-    if (inside_window)
+    // Always dispatch MouseMove so any keypad button that was hovered
+    // clears its Hover state as soon as the cursor leaves the client rect.
     {
         const Event m{EventKind::MouseMove, client_x, client_y, 0u, 0u};
         g_calc.DispatchEvent(m);
@@ -1511,9 +1512,19 @@ bool CalculatorFeedChar(char c)
         DispatchKey(c);
         return true;
     }
-    if (static_cast<u8>(c) == 0x0A) // Enter -> '='
+    if (uc == 0x0A || uc == 0x0D) // Enter / Return -> '='
     {
         DispatchKey('=');
+        return true;
+    }
+    if (uc == 0x1B) // Escape -> Clear ('C')
+    {
+        DispatchKey('C');
+        return true;
+    }
+    if (uc == 0x7F) // Delete -> Backspace
+    {
+        DispatchKey(static_cast<char>(0x08));
         return true;
     }
     return false;

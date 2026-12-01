@@ -1039,6 +1039,7 @@ target_sources(test_ttf_raster_alignment PRIVATE
 target_compile_definitions(test_ttf_raster_alignment PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
+add_host_test(app_widget_math)
 add_host_test(app_palette)
 add_host_test(app_widgets_bounds)
 add_host_test(app_widgets_paint)

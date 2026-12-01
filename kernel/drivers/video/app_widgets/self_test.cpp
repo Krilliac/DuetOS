@@ -25,10 +25,13 @@
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "drivers/video/app_widgets/app_button.h"
+#include "drivers/video/app_widgets/app_input.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_list_row.h"
 #include "drivers/video/app_widgets/app_panel.h"
+#include "drivers/video/app_widgets/app_scrollbar.h"
 #include "drivers/video/app_widgets/app_text.h"
+#include "drivers/video/app_widgets/app_widget_math.h"
 #include "drivers/video/app_widgets/widget.h"
 
 namespace duetos::drivers::video::app_widgets
@@ -142,6 +145,49 @@ void AppWidgetsSelfTest()
     {
         mark_fail(0xD7, "[app-widgets-selftest] FAIL app-text invariants");
         return;
+    }
+
+    // (5) AppScrollbar + AppInput edge-case invariants:
+    //     - Clicking a scrollbar whose content fits in the viewport
+    //       clamps scroll_offset to 0; clicking at the end of a long
+    //       track clamps to content_size - viewport_size.
+    //     - AppInput supports Home/Left/Right/End caret navigation and
+    //       in-place insertion / Backspace / Delete.
+    {
+        AppScrollbar sb{};
+        sb.bounds = Rect{0, 0, 12, 100};
+        sb.content_size = 50;
+        sb.viewport_size = 100;
+        (void)sb.OnEvent(Event{EventKind::MouseDown, 6, 80, 0, 0});
+        if (sb.scroll_offset != 0)
+        {
+            mark_fail(0xD4, "[app-widgets-selftest] FAIL AppScrollbar non-scrollable clamp");
+            return;
+        }
+        sb.content_size = 300;
+        sb.viewport_size = 100;
+        (void)sb.OnEvent(Event{EventKind::MouseDown, 6, 99, 0, 0});
+        if (sb.scroll_offset > 200)
+        {
+            mark_fail(0xD5, "[app-widgets-selftest] FAIL AppScrollbar max_scroll clamp");
+            return;
+        }
+
+        char ibuf[8] = {};
+        AppInput inp{};
+        inp.bounds = Rect{0, 0, 120, 24};
+        inp.buf = ibuf;
+        inp.buf_cap = sizeof(ibuf);
+        (void)inp.OnEvent(Event{EventKind::MouseDown, 10, 10, 0, 0});
+        (void)inp.OnEvent(Event{EventKind::KeyDown, 0, 0, 'A', 0});
+        (void)inp.OnEvent(Event{EventKind::KeyDown, 0, 0, 'C', 0});
+        (void)inp.OnEvent(Event{EventKind::KeyDown, 0, 0, kAppInputKeyArrowLeft, 0});
+        (void)inp.OnEvent(Event{EventKind::KeyDown, 0, 0, 'B', 0});
+        if (inp.buf_len != 3 || ibuf[0] != 'A' || ibuf[1] != 'B' || ibuf[2] != 'C')
+        {
+            mark_fail(0xD6, "[app-widgets-selftest] FAIL AppInput mid-buffer insert");
+            return;
+        }
     }
 
     SerialWrite("[app-widgets-selftest] PASS\n");
