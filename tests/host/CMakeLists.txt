@@ -157,6 +157,13 @@ add_test(
 )
 
 add_test(
+    NAME vulkan_vk_abi
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/vulkan-vk-abi.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME runtime_dll_load_contract
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-runtime-dll-load-contract.py"
@@ -945,6 +952,52 @@ set_property(
     TARGET test_ntfs_ext4_hardening
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
 )
+
+add_host_test(tcp_ecn_acceptability)
+target_compile_definitions(test_tcp_ecn_acceptability PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_tcp_ecn_acceptability
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_tcp_ecn_acceptability
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_tcp_ecn_acceptability duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_tcp_ecn_acceptability
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tcp_ecn_acceptability
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)
@@ -1055,6 +1108,10 @@ add_host_test(cpu_sensor_math)
 # (short digest accepted, key prefix mis-matched) are the ones worth
 # pinning here rather than by booting.
 add_host_test(exception_id)
+# Image Guard boot-time pre-authorisation allowlist & parser: freestanding
+# header (kernel/security/guard_preauth.h), exercising the exact parser
+# used by kernel/security/guard.cpp.
+add_host_test(image_guard_preauth)
 # Firewall exception spec grammar: freestanding header
 # (kernel/net/fw_exception.h), no kernel TU. Fail-closed parser — the
 # rejection cases are the load-bearing half.
@@ -1233,6 +1290,14 @@ target_sources(test_neural_policy PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/env/
 # must stay refused, so this test fails if anyone adds attestation.
 add_host_test(tpm_wire)
 
+# TPM 2.0 seal/unseal wire marshalling + PCR policy digest derivation
+# (kernel/drivers/tpm/tpm_wire.h + kernel/drivers/tpm/tpm_seal.h).
+add_host_test(tpm_seal_marshal)
+target_sources(
+    test_tpm_seal_marshal
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+
 # Kernel command-line token parser (kernel/util/cmdline.h): key=value
 # lookup incl. prefix collisions, and the strict hex decoder that the TPM
 # measured-boot baseline (tpm.baseline=) depends on.
@@ -1287,3 +1352,12 @@ add_host_test(cpufreq_epp)
 # Thermal and battery policy evaluator with hysteresis and AC gating
 # (kernel/drivers/power/thermal_battery_policy.h).
 add_host_test(thermal_battery_policy)
+
+# Kernel-owned directory snapshot core logic shared between Linux getdents/open
+# and Win32 FindFirstFile/FindNextFile (kernel/fs/dir_snapshot_core.h).
+add_host_test(dir_snapshot)
+
+# Scoped named KObject policy, Global\/Local\ prefix canonicalization,
+# initial-owner/global capability gates, and per-domain quota isolation
+# (kernel/ipc/named_kobject_policy.h).
+add_host_test(named_kobj_isolation)

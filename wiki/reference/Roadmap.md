@@ -770,13 +770,6 @@ choice, not a one-liner:
   resource accounting across ABIs. Fix: extract the pool into a
   kernel-owned `kernel/ipc/pipe_pool.{h,cpp}` both subsystems call. A
   refactor, not a patch. Owner: `kernel/ipc/`, both pipe syscall TUs.
-- **TCP ECN reactions not gated on segment acceptability (Low).**
-  `EcnOnEce` (`cwnd/2`) and `peer_ce_pending` (ECE-echo obligation) fire
-  in `tcp_segment.cpp` *before* the in-window/ACK acceptability check, so
-  a single spoofed ECE/CE segment in the 4-tuple can repeatedly collapse
-  throughput. Move the ECN block below the §3.9 acceptability gate.
-  Throughput-DoS only (no memory safety); touches input-processing order
-  so it wants its own careful slice. Owner: `kernel/net/tcp_segment.cpp`.
 
 ### DirectX real device backends
 
@@ -1035,67 +1028,6 @@ Still open is the Windows loader lifecycle around that callable image:
 fixture returns NULL and leaves no discoverable module or mapped residue; a
 load/free loop does not grow the process's region or DLL tables.
 
-### BattleBit's next blocker: the guard default-denies UnityPlayer.dll
-
-**This item replaces an earlier one that named the api-set surface as
-the blocker. That diagnosis was wrong, and the thing that made it wrong
-is now fixed — see the correction below before acting on it.**
-
-`BattleBit.exe` exits with status **0** and no fault. Grading a run of
-it by "did anything crash" scores this as a success. It is not one.
-
-What actually happens, read off a live boot
-(`tools/test/run-exe.sh`, `DUETOS_IMAGE_MB=48`,
-`DUETOS_STAGE_EXTRA=UNITYPLA.DLL=<path>`):
-
-```
-[guard] WARN kind=pe name="/UNITYPLA.DLL" findings=0x1
-[guard]   - PE_SUSPICIOUS: 2+ injection-family APIs
-[guard]  Allow [y] / Deny [n] — 10s default-deny. >
-[guard] prompt timeout: default-deny
-[sxs] security guard blocked path="/UNITYPLA.DLL"
-[pe-resolve] unknown import -> catch-all NO-OP fn="UnityMain"
-[win32-miss] fn="UnityMain" slot=0x140edb210 called-from=0x140ed11f2 in-module=0x140ed0000
-[dll-load] api-set contract has no host (returning NULL, as Windows does) name="api-ms-win-appmodel-runtime-l1-1-2"
-[sys] exit rc val=0x0
-```
-
-The chain is: the image guard flags a 26 MiB game engine for importing
-two or more injection-family APIs (which every game engine does), opens
-an **interactive** allow/deny prompt, and in an unattended boot nobody
-answers, so it default-denies. `UnityPlayer.dll` therefore never loads,
-`UnityMain` binds to the catch-all no-op, `BattleBit.exe`'s `main`
-calls it, gets 0 back, and returns 0. `exit(0)` is the honest
-consequence of a `main` that returned 0.
-
-**The api-set line is a red herring.** It happens *after* the process
-has already decided to exit: the MSVC UCRT's exit path probes
-`api-ms-win-appmodel-runtime-l1-1-2` for
-`AppPolicyGetProcessTerminationMethod`, and takes the NULL branch to
-plain `ExitProcess`. Returning NULL there is the correct Windows answer
-for a non-packaged app — it is what any Windows build predating the
-contract does. Mapping that contract onto a host DLL that does not
-export its functions would convert a correct refusal into a confusing
-"function missing from a DLL that claims to exist". Do not do it. The
-contract now says so in the log rather than reporting
-`miss path=/lib/...`, which is what made it look like a missing file.
-
-So the open work is the guard, not the loader:
-
-- An unattended PE run cannot load **any** WARN-verdict side-by-side
-  DLL, because the prompt always times out to deny. That is correct as
-  a default and must stay the default.
-- What is missing is a deliberate operator opt-in — a boot-time
-  pre-authorisation for a named image, so an automated run can consent
-  in advance instead of relying on a human at a serial console.
-  Flipping the timeout default to allow is **not** an acceptable
-  substitute; it would silently weaken the gate for every image.
-
-Until that exists, a BattleBit run measures the guard's default, not
-the loader's. Whoever picks this up should confirm with
-`grep -n "sxs. security guard blocked" <log>` before drawing any
-conclusion about import coverage.
-
 ### Win32 CreateThread stacks are still fixed-size
 
 Demand growth covers the PE main thread only. `SYS_THREAD_CREATE`
@@ -1213,29 +1145,14 @@ cache are still on the UP-only scheme; the socket pool is the worked
 example to copy. DHCP state is already per-interface and protected by
 its own IRQ-save lock.
 
-### Other Win32 thunk defects found 2026-07-26 (not yet fixed)
+### General syscall argument-contract checker
 
-- **`vulkan_1.c` — 20 call sites pass their real argument in the wrong
-  register.** All use the correct multiplexed `SYS_VK_CALL` (211), but
-  the payload lands in `rsi` where `DoVkCall`
-  (`kernel/syscall/syscall_vk.cpp`) reads `rdx`. Worst cases:
-  `vkAllocateMemory` and `vkCreateBuffer` always request size 0;
-  `vkCmdClearColorImage` always clears to 0; `vkCreateComputePipelines`
-  loses the shader handle. `userland/libs/dx_vk.h` already carries a
-  developer warning that these are "latently misaligned". Two stale
-  `rsi = …` comments on `kVkOpGetStatsCounter` /
-  `kVkOpClearFramebufferRgba` in `syscall.h` contradict the kernel
-  implementation and are what misled the call sites. **Left alone
-  deliberately: adjacent to the concurrent graphics work.**
-- **Fixed 2026-07-26: `iphlpapi::GetAdaptersInfo` lease query.**
-  `kSockOpGetLease` now passes `out` in `rsi` and capacity in `rdx`;
-  the trampoline's third argument uses a named asm operand rather than
-  the formerly wrong `%4`. The `iphlpapi_socket_abi` hosted CTest pins
-  the userland call, trampoline mapping, and kernel consumption.
-- These are the *right number, wrong register* shape, which
-  `check-syscall-numbers.py` explicitly does not cover — it validates
-  numbers, not argument slots. An argument-contract checker would need
-  to parse the per-syscall register documentation out of `syscall.h`.
+- **Residual:** `check-syscall-numbers.py` validates syscall numbers, not
+  register argument slots across arbitrary syscalls. `SYS_SOCK_OP`
+  (`iphlpapi_socket_abi`) and `SYS_VK_CALL` (`vulkan_vk_abi`) now have
+  dedicated hosted ABI contract tests pinning their trampolines and kernel
+  register reads; a general checker would parse per-syscall register docs out
+  of `kernel/syscall/syscall.h`.
 
 ### Chrome tactility (Pass A) - residual
 
@@ -1512,8 +1429,6 @@ stubs + a `seeds/gen_*_seeds.py`); the codec/cert ones are pure
   harnesses + seeds + duetos_img_meta Rust shim were already
   in tree from prior slices — bullet was stale).
 -->
-- **Bluetooth HCI/HID** — `kernel/net/bluetooth/hci.h`,
-  `hid.h`. Untrusted radio peer.
 <!-- Disassembler bullet retired 2026-05-26: fuzz_disasm harness
      + host_shim/disasm_stubs.cpp + seeds/gen_disasm_seeds.py
      landed; fuzz_disasm runs ≈ 50k execs/s clean on the canonical
@@ -1750,21 +1665,22 @@ done, it is merely written.
     escalation, `tests/host/test_thermal_battery_policy.cpp`) wired into
     `PowerInit` / `PowerSnapshotRead` / `PowerPolicyEvaluate` under the
     `drivers/power` fault domain.
-27. **TPM 2.0 — seal / unseal.** [PARTIAL — the rest of item 27 LANDED]
+27. ~~**TPM 2.0 — seal / unseal.**~~ LANDED (kernel tier).
     The TIS/FIFO transport, presence detection, ACPI TPM2 interface
-    check, PCR extend + read, and the hardware RNG are in and verified
-    live against `swtpm`; so is the permanent refusal of the identity
-    half (EK export, AIKs, quote signing), enforced by a transport
-    allow-list plus the absence of any raw passthrough. See
-    [`TPM`](../security/TPM.md). What remains is sealing itself: the
-    marshalling for `TPM2_CreatePrimary` / `Create` / `Load` / `Unseal`
-    and the trial/policy session handling that binds a sealed blob to a
-    PCR policy. The command codes are already on the allow-list. When a
-    guest-facing seal syscall lands it must be cap-gated and derive key
-    material per-application, salted per install, so two applications
-    cannot correlate on a shared identifier even locally.
-28. **Full-disk encryption.** [dep: 27's seal/unseal] Key sealed to PCR
-    state, so no passphrase on every boot.
+    check, PCR extend + read, hardware RNG, and permanent refusal of the
+    identity half (EK export, AIKs, quote signing) are joined by full
+    big-endian wire marshalling (`TPM2_CreatePrimary` / `Create` /
+    `Load` / `Unseal` / `StartAuthSession` / `PolicyPCR` /
+    `PolicyGetDigest`), software PCR policy digest calculation
+    (`tpm_seal.h`), and `TpmSeal` / `TpmUnseal` in `tpm.cpp` (with
+    `kObjUserWithAuth` cleared so password auth cannot bypass PCR
+    policy). See [`TPM`](../security/TPM.md) and
+    `tests/host/test_tpm_seal_marshal.cpp`. When a future guest-facing
+    seal syscall lands it must be cap-gated and derive key material
+    per-application, salted per install, so two applications cannot
+    correlate on a shared identifier even locally.
+28. **Full-disk encryption.** [dep: 27's seal/unseal — kernel tier landed]
+    Key sealed to PCR state, so no passphrase on every boot.
 29. ~~**Measured boot as a LOCAL tripwire.**~~ LANDED. PCR 10/11 carry
     the kernel identity and command line; the composite over PCR 0-7,
     10 and 11 is read back from the chip and compared against a

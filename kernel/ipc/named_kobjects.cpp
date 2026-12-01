@@ -1,7 +1,8 @@
 /*
- * DuetOS — cross-process named-kobject namespace, implementation.
+ * DuetOS — scoped cross-process named-kobject namespace, implementation.
  *
- * See named_kobjects.h for the API contract + lifetime model.
+ * See named_kobjects.h and named_kobject_policy.h for the API contract
+ * and namespace/quota isolation model.
  */
 
 #include "ipc/named_kobjects.h"
@@ -20,92 +21,24 @@ namespace duetos::ipc
 namespace
 {
 
-struct NamedKObjectEntry
-{
-    KObjectType type;
-    char name[kNamedKObjectMaxNameLen];
-    KObject* obj;
-    bool valid;
-    u64 last_used_tick;
-};
-
-constinit NamedKObjectEntry g_table[kNamedKObjectSlots] = {};
+constinit NamedKObjectTable<KObject*> g_table = {};
 constinit ::duetos::sync::SpinLock g_table_lock = {};
-constinit u64 g_next_tick = 1;
 
-bool NameMatches(const NamedKObjectEntry& e, KObjectType type, const char* name)
+u8 ToTypeTag(KObjectType type)
 {
-    if (!e.valid || e.type != type)
-        return false;
-    for (u32 i = 0; i < kNamedKObjectMaxNameLen; ++i)
-    {
-        if (e.name[i] != name[i])
-            return false;
-        if (e.name[i] == '\0')
-            return true;
-    }
-    // Reaching the end without a NUL terminator means the stored
-    // name didn't fit in the slot — treat as no-match defensively.
-    return false;
-}
-
-u32 NameLen(const char* name)
-{
-    u32 i = 0;
-    for (; i < kNamedKObjectMaxNameLen && name[i] != '\0'; ++i)
-    { /* count to NUL */
-    }
-    return i;
-}
-
-void StoreName(NamedKObjectEntry& e, const char* name)
-{
-    u32 i = 0;
-    for (; i + 1 < kNamedKObjectMaxNameLen && name[i] != '\0'; ++i)
-        e.name[i] = name[i];
-    e.name[i] = '\0';
-}
-
-// Pick a slot for a new registration. Prefer an empty slot;
-// otherwise evict the least-recently-used valid entry. Caller
-// holds g_table_lock.
-u32 PickVictimSlot()
-{
-    u32 victim = 0;
-    u64 oldest = static_cast<u64>(-1);
-    for (u32 i = 0; i < kNamedKObjectSlots; ++i)
-    {
-        if (!g_table[i].valid)
-            return i;
-        if (g_table[i].last_used_tick < oldest)
-        {
-            oldest = g_table[i].last_used_tick;
-            victim = i;
-        }
-    }
-    return victim;
+    return static_cast<u8>(type);
 }
 
 } // namespace
 
-KObject* NamedKObjectFind(KObjectType type, const char* name)
+KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, const char* name)
 {
-    if (name == nullptr || name[0] == '\0')
-        return nullptr;
-    if (NameLen(name) >= kNamedKObjectMaxNameLen)
+    if (!NamedKObjectTable<KObject*>::IsValidName(name))
         return nullptr;
 
     auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
-    KObject* hit = nullptr;
-    for (u32 i = 0; i < kNamedKObjectSlots; ++i)
-    {
-        if (NameMatches(g_table[i], type, name))
-        {
-            hit = g_table[i].obj;
-            g_table[i].last_used_tick = ++g_next_tick;
-            break;
-        }
-    }
+    const u32 slot = g_table.FindSlotIndex(scope, ToTypeTag(type), name);
+    KObject* hit = (slot < kNamedKObjectSlots) ? g_table.entries[slot].obj : nullptr;
     if (hit != nullptr)
     {
         // Bump refcount under the table lock so the entry can't be
@@ -117,64 +50,42 @@ KObject* NamedKObjectFind(KObjectType type, const char* name)
     return hit;
 }
 
-bool NamedKObjectRegister(KObjectType type, const char* name, KObject* obj)
+bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, const char* name, KObject* obj)
 {
-    if (name == nullptr || name[0] == '\0' || obj == nullptr)
-        return false;
-    if (NameLen(name) >= kNamedKObjectMaxNameLen)
+    if (!NamedKObjectTable<KObject*>::IsValidName(name) || obj == nullptr)
         return false;
 
     auto flags = ::duetos::sync::SpinLockAcquire(g_table_lock);
     // Check for an existing entry first — Register is idempotent
-    // for the "Create returns existing" path. The caller is
-    // responsible for releasing the ref on its caller-allocated
-    // `obj` when this branch fires (it observed an existing
-    // registration and didn't need its newly-allocated kobj).
-    for (u32 i = 0; i < kNamedKObjectSlots; ++i)
+    // for the "Create returns existing" path.
+    if (g_table.FindSlotIndex(scope, ToTypeTag(type), name) < kNamedKObjectSlots)
     {
-        if (NameMatches(g_table[i], type, name))
-        {
-            g_table[i].last_used_tick = ++g_next_tick;
-            ::duetos::sync::SpinLockRelease(g_table_lock, flags);
-            return true;
-        }
+        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+        return true;
     }
-    // No existing entry — pick a victim slot. If the victim was
-    // valid we drop its refcount AFTER the spinlock release (so
-    // the kobj's destroy callback can call back into the table
-    // without recursive-lock issues).
-    KObject* evicted = nullptr;
-    const u32 slot = PickVictimSlot();
-    // PickVictimSlot returns 0..kNamedKObjectSlots-1 by construction
-    // (it starts at 0 and walks every slot). A regression that
-    // returned an OOB index would silently scribble outside
-    // g_table[]. Pin the postcondition so a future refactor of the
-    // LRU walk can't break it without a loud panic.
-    KASSERT_WITH_VALUE(slot < kNamedKObjectSlots, "ipc/named_kobjects", "victim slot oob", static_cast<u64>(slot));
-    // If the victim slot already holds the very object we're
-    // registering (same kobj re-homed under a different name/type
-    // that the dedup loop above didn't match), this is a re-home,
-    // NOT an eviction: the table already owns exactly one ref on
-    // `obj` via that slot. Taking a second ref and then releasing
-    // the "evicted" (== obj) one is net-zero but races the two
-    // operations across the lock boundary and silently drops the
-    // old name. Skip both halves and let the single existing ref
-    // carry over to the slot's new contents.
-    const bool victim_is_same_obj = (g_table[slot].valid && g_table[slot].obj == obj);
-    if (g_table[slot].valid && !victim_is_same_obj)
-        evicted = g_table[slot].obj;
-    if (!victim_is_same_obj && !KObjectAcquire(obj))
+
+    // No existing entry — pick an eligible victim slot within our
+    // scope's quota/isolation rules. Fail closed if no slot is
+    // eligible without evicting another domain or Global\ entry.
+    const u32 slot = g_table.PickSlotForScope(scope);
+    if (slot >= kNamedKObjectSlots)
     {
-        // Do not publish an entry unless the registry's ownership
-        // reference was actually acquired.
         ::duetos::sync::SpinLockRelease(g_table_lock, flags);
         return false;
     }
-    StoreName(g_table[slot], name);
-    g_table[slot].type = type;
-    g_table[slot].obj = obj;
-    g_table[slot].valid = true;
-    g_table[slot].last_used_tick = ++g_next_tick;
+    KASSERT_WITH_VALUE(slot < kNamedKObjectSlots, "ipc/named_kobjects", "victim slot oob", static_cast<u64>(slot));
+
+    KObject* evicted = nullptr;
+    const bool victim_is_same_obj = (g_table.entries[slot].valid && g_table.entries[slot].obj == obj);
+    if (g_table.entries[slot].valid && !victim_is_same_obj)
+        evicted = g_table.entries[slot].obj;
+    if (!victim_is_same_obj && !KObjectAcquire(obj))
+    {
+        ::duetos::sync::SpinLockRelease(g_table_lock, flags);
+        return false;
+    }
+
+    g_table.CommitSlot(slot, scope, ToTypeTag(type), name, obj);
     ::duetos::sync::SpinLockRelease(g_table_lock, flags);
 
     if (evicted != nullptr)
@@ -184,10 +95,12 @@ bool NamedKObjectRegister(KObjectType type, const char* name, KObject* obj)
 
 void NamedKObjectSelfTest()
 {
-    // Smoke-test the (Find on empty → null), (Register → Find →
-    // refcount-bump observed) shape. A dedicated kobject would
-    // be cleanest; we use a KEvent because it's the lightest
-    // concrete kobject the IPC layer ships.
+    // Dedicated selftest scopes using reserved non-domain slots (>= 64)
+    // so the selftest never collides with real ResourceDomainKey values
+    // or user process fallback identities.
+    constexpr NamedKObjectScope kSelfTestScopeA = MakeDomainNamedScope(0xFFFFFFFEu, 1ULL);
+    constexpr NamedKObjectScope kSelfTestScopeB = MakeDomainNamedScope(0xFFFFFFFEu, 2ULL);
+
     auto create_r = KEventCreate(/*manual_reset=*/false, /*initial=*/false);
     if (!create_r.has_value())
     {
@@ -199,22 +112,22 @@ void NamedKObjectSelfTest()
     const u32 ref_before = KObjectRefcount(obj);
 
     // 1. Empty-table Find returns nullptr.
-    if (NamedKObjectFind(KObjectType::Event, "selftest-named-kobj") != nullptr)
+    if (NamedKObjectFind(kSelfTestScopeA, KObjectType::Event, "selftest-named-kobj") != nullptr)
     {
         ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL pre-register Find\n");
         KObjectRelease(obj);
         return;
     }
 
-    // 2. Register + Find returns the same object with refcount
-    //    incremented by 2 (one for the table, one for the Find).
-    if (!NamedKObjectRegister(KObjectType::Event, "selftest-named-kobj", obj))
+    // 2. Register + Find in same scope returns the same object with
+    //    refcount incremented by 2 (table + Find).
+    if (!NamedKObjectRegister(kSelfTestScopeA, KObjectType::Event, "selftest-named-kobj", obj))
     {
         ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL Register\n");
         KObjectRelease(obj);
         return;
     }
-    KObject* found = NamedKObjectFind(KObjectType::Event, "selftest-named-kobj");
+    KObject* found = NamedKObjectFind(kSelfTestScopeA, KObjectType::Event, "selftest-named-kobj");
     if (found != obj)
     {
         ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL Find returned wrong obj\n");
@@ -232,8 +145,19 @@ void NamedKObjectSelfTest()
         return;
     }
 
-    // 3. Type mismatch returns null.
-    if (NamedKObjectFind(KObjectType::Mutex, "selftest-named-kobj") != nullptr)
+    // 3. Cross-domain and global isolation: sibling scope and Global\
+    //    must not observe scope A's local registration.
+    if (NamedKObjectFind(kSelfTestScopeB, KObjectType::Event, "selftest-named-kobj") != nullptr ||
+        NamedKObjectFind(MakeGlobalNamedScope(), KObjectType::Event, "selftest-named-kobj") != nullptr)
+    {
+        ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL scope isolation\n");
+        KObjectRelease(found);
+        KObjectRelease(obj);
+        return;
+    }
+
+    // 4. Type mismatch returns null.
+    if (NamedKObjectFind(kSelfTestScopeA, KObjectType::Mutex, "selftest-named-kobj") != nullptr)
     {
         ::duetos::arch::SerialWrite("[selftest:named-kobj] FAIL type-mismatch Find\n");
         KObjectRelease(found);

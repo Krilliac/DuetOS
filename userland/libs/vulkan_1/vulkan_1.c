@@ -16,15 +16,15 @@
  *   - vkGetInstanceProcAddr (string -> function-pointer table)
  *   - vkGetDeviceProcAddr   (same lookup, gated by device)
  *
- * Out of scope for v0 (return VK_ERROR_INITIALIZATION_FAILED so
- * a caller's `if (result != VK_SUCCESS) return;` early-exit
- * works cleanly):
- *   - vkCreateBuffer / vkAllocateMemory / vkBindBufferMemory and
- *     friends — need user-mappable shared memory.
- *   - vkCreateImage / vkBindImageMemory.
- *   - Command buffer record + submit.
- *   - Swapchain / surface / WSI.
- *   - SPIR-V module create — needs to copy the word stream in.
+ *   - vkCreateBuffer / vkAllocateMemory / vkBindBufferMemory / vkMapMemory
+ *   - vkCreateImage / vkBindImageMemory
+ *   - Command buffer record + submit (clear, draw, dispatch, binds)
+ *   - Pipeline / render pass / descriptor layout + pool + set create
+ *   - SPIR-V module create (kernel copies word stream)
+ *
+ * Out of scope for v0 (deferred to swapchain WSI / multi-queue):
+ *   - vkCreateSwapchainKHR / vkAcquireNextImageKHR / vkQueuePresentKHR
+ *     (DuetOS_Vk_CreateSurface + DuetOS_Vk_Present cover v0 WSI).
  *
  * Build: tools/build/build-stub-dll.sh with the 6th arg set to
  * `vulkan-1` so the embedded DLL file name uses the canonical
@@ -82,13 +82,6 @@ typedef unsigned long long VkQueue;
  * ---------------------------------------------------------------- */
 
 #define DV_NO_BUILTIN __attribute__((no_builtin("memset", "memcpy", "memcmp", "memmove")))
-
-static DV_NO_BUILTIN inline long long vk_syscall1(long long op, long long a1)
-{
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)211), "D"(op), "S"(a1) : "memory");
-    return rv;
-}
 
 static DV_NO_BUILTIN inline long long vk_syscall2(long long op, long long a1, long long a2)
 {
@@ -562,7 +555,7 @@ void DuetOS_Vk_DestroySurface(VkInstance instance, UINT64 surface)
  * single-image swapchain. */
 INT DuetOS_Vk_Present(void)
 {
-    return (INT)vk_syscall1(VkOp_Present, 0);
+    return (INT)vk_syscall2(VkOp_Present, 0, 0);
 }
 
 /* ---------------------------------------------------------------- *
