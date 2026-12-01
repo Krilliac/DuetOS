@@ -462,13 +462,17 @@ In rough priority:
    `[ext4-selftest]` / `[ntfs-selftest]` "VFS resolve verified"
    boot gates. Both walk **multi-component** paths (`/sub/file`):
    ext4 via `Ext4FindInDir`, NTFS via `NtfsFindInDir` over each
-   record's resident `$I30` index. ext4 file reads follow depth>0
-   extent trees (`MapLogicalBlock`, capped at `kMaxExtentDepth=16`).
-   NTFS large (`$INDEX_ALLOCATION`-spilled) directories are walked
-   since 2026-06-10 (multi-run runlist + `$BITMAP` gating + INDX
-   USA fixups; bounded linear scan — b-tree VCN descent is the
-   remaining GAP in `ntfs.cpp`). **Residual:** neither FS follows
-   symlinks/reparse points; ext4 htree directories are unwalked.
+   record's `$I30` index. ext4 supports 32-bit/64-bit multi-block
+   GDTs, block-straddling inodes, depth>0 extent trees (strictly
+   decreasing depth, unwritten-extent zero-fill, capped at
+   `kMaxExtentDepth=16`), classic ext2/3 direct+indirect block maps,
+   htree (`EXT4_INDEX_FL`) `dx_root`/`dx_node` lookups, and
+   `Ext4ReadSymlink`. NTFS supports `$INDEX_ALLOCATION` B-tree VCN
+   descent (cycle-guarded, self-VCN checked, run-straddling INDX
+   reads, resident & non-resident `$BITMAP` gating) and multi-run +
+   sparse streaming `$DATA` reads of arbitrary size. **Residual:**
+   automatic VFS-level symlink/reparse-point traversal and NTFS
+   compressed/encrypted `$DATA` streams remain out of scope.
    NTFS *write* is a separate item — **T7-04** below.)
 
 ### Foreign-FAT interop read — explicit opt-in mount
