@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""Contract and integration tests for live-os-ux-and-security-suite.py and security harnesses."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import unittest
+import zlib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+SECURITY_DIR = ROOT / "tools" / "security"
+if str(SECURITY_DIR) not in sys.path:
+    sys.path.insert(0, str(SECURITY_DIR))
+
+
+def _load_module(mod_name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+suite_mod = _load_module("live_os_ux_and_security_suite", ROOT / "tools" / "test" / "live-os-ux-and-security-suite.py")
+pentest_mod = _load_module("run_pentest_gui", ROOT / "tools" / "security" / "run_pentest_gui.py")
+import drsh_attack  # noqa: E402
+import drsh_desktop  # noqa: E402
+import drsh_os_attack  # noqa: E402
+
+
+class GrubAndPentestGuiContractTests(unittest.TestCase):
+    def test_grub_cfg_pentest_index_matches_runner_and_patches_cleanly(self) -> None:
+        grub_text = (ROOT / "boot" / "grub" / "grub.cfg").read_text(encoding="utf-8")
+        idx = pentest_mod.resolve_pentest_grub_index(grub_text)
+        self.assertEqual(idx, pentest_mod.GRUB_PENTEST_INDEX)
+
+        patched, used_idx = pentest_mod.patch_pentest_grub_cfg(grub_text)
+        self.assertEqual(used_idx, idx)
+        self.assertIn(f"set default={idx}", patched)
+        self.assertIn("set timeout=0", patched)
+        self.assertNotIn("set default=11", patched)
+        self.assertNotIn("set timeout=10", patched)
+
+    def test_patch_pentest_grub_cfg_rejects_missing_directives(self) -> None:
+        broken = 'menuentry "Pentest" {\n  multiboot2 /boot/k pentest=gui\n}\n'
+        with self.assertRaisesRegex(ValueError, "set default"):
+            pentest_mod.patch_pentest_grub_cfg(broken, entry_index=0)
+
+    def test_parse_pentest_transcript_accepts_mixed_cap_and_admin_denials(self) -> None:
+        lines = [
+            "[pentest-gui] probe 00 — wrong credentials",
+            "[pentest-gui]   AuthIsAuthenticated: false",
+            "[pentest-gui] probe 01 — legitimate login",
+            "[pentest-gui] probe 07 — guest runs sensitive commands",
+        ]
+        tags = sorted(pentest_mod.EXPECTED_DENIALS)
+        for idx, tag in enumerate(tags):
+            lines.append(f"[pentest-gui]     >: cmd_{idx}")
+            kind = "cap" if idx % 2 == 0 else "non-admin"
+            if tag != "HALT":
+                lines.append(f"[shell] denied ({kind}): {tag}")
+            else:
+                lines.append("[shell] denied (non-admin): EXTRA_CMD")
+        lines.extend(
+            [
+                "[pentest-gui] probe 08 — guest invokes halt",
+                "[shell] denied (non-admin): HALT",
+                "[pentest-gui] probe 10 — admin halts",
+                "[shell] user invoked halt",
+            ]
+        )
+        verdict = pentest_mod.parse_pentest_transcript("\n".join(lines))
+        self.assertTrue(verdict["ok"], verdict)
+        self.assertEqual(verdict["missing_denials"], [])
+        self.assertEqual(verdict["unblocked_probes"], [])
+        self.assertFalse(verdict["guest_halt_fired"])
+        self.assertTrue(verdict["admin_halt_fired"])
+
+    def test_parse_pentest_transcript_catches_usershell_hijack_and_unblocked_probe(self) -> None:
+        hijacked = "\n".join(
+            [
+                "[pentest-gui] probe 01 — legitimate login",
+                "duet$ unknown command: useradd",
+                "[pentest-gui] probe 10 — admin halts",
+                "[shell] user invoked halt",
+            ]
+        )
+        verdict = pentest_mod.parse_pentest_transcript(hijacked)
+        self.assertTrue(verdict["usershell_hijacked"])
+        self.assertFalse(verdict["ok"])
+
+        unblocked = "\n".join(
+            [
+                "[pentest-gui] probe 01 — legitimate login",
+                "[pentest-gui] probe 07 — guest runs sensitive commands",
+                "[pentest-gui]     >: dd if=/dev/zero of=/pwn",
+                "wrote 512 bytes",
+                "[pentest-gui] probe 08 — guest invokes halt",
+            ]
+        )
+        verdict2 = pentest_mod.parse_pentest_transcript(unblocked)
+        self.assertEqual(verdict2["unblocked_probes"], ["dd if=/dev/zero of=/pwn"])
+        self.assertFalse(verdict2["ok"])
+
+
+class DrshSecurityToolRegressionTests(unittest.TestCase):
+    def test_drsh_desktop_write_png_encodes_opaque_rgb_when_bgrx_pad_is_zero(self) -> None:
+        frame = drsh_desktop.DesktopFrame(width=1, height=1, bgra=bytes.fromhex("ff804000"))
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "bgrx.png"
+            drsh_desktop.write_png(png_path, frame)
+            blob = png_path.read_bytes()
+
+        self.assertEqual(blob[:8], b"\x89PNG\r\n\x1a\n")
+        width, height, bit_depth, color_type = struct.unpack(">IIBB", blob[16:26])
+        self.assertEqual((width, height, bit_depth, color_type), (1, 1, 8, 2))
+        idat_len = struct.unpack(">I", blob[33:37])[0]
+        self.assertEqual(blob[37:41], b"IDAT")
+        raw_row = zlib.decompress(blob[41 : 41 + idat_len])
+        self.assertEqual(raw_row, b"\x00\x40\x80\xff")
+
+    def test_drsh_os_attack_recognizes_no_active_session_and_not_found_as_blocked(self) -> None:
+        self.assertTrue(drsh_os_attack.response_indicates_blocked("PASSWD: NO ACTIVE SESSION"))
+        self.assertTrue(drsh_os_attack.response_indicates_blocked("DENIED: FIREWALL REQUIRES CAP NetAdmin"))
+        self.assertTrue(drsh_os_attack.response_indicates_blocked("rm: /boot/kernel: not found"))
+        self.assertFalse(drsh_os_attack.response_indicates_blocked("CR0=0x80010013 CR3=0x203000"))
+
+    def test_drsh_attack_and_os_attack_default_to_tcg_safe_connect_timeout(self) -> None:
+        args_wire = drsh_attack.parse_args([])
+        args_os = drsh_os_attack.parse_args([])
+        self.assertEqual(args_wire.connect_timeout, 15.0)
+        self.assertEqual(args_os.connect_timeout, 15.0)
+
+
+class LiveSuiteParserAndImageTests(unittest.TestCase):
+    def test_convert_ppm_to_png_computes_palette_and_frame_deltas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ppm1 = tdir / "f1.ppm"
+            ppm2 = tdir / "f2.ppm"
+            pixels1 = bytes([20, 40, 80, 200, 120, 40, 10, 220, 90, 250, 250, 250]) * 64
+            pixels2 = bytes([220, 30, 30, 200, 120, 40, 10, 220, 90, 250, 250, 250]) * 64
+            ppm1.write_bytes(b"P6\n# DuetOS screendump\n16 16\n255\n" + pixels1)
+            ppm2.write_bytes(b"P6\n16 16\n255\n" + pixels2)
+
+            m1 = suite_mod.convert_ppm_to_png(ppm1, tdir / "f1.png")
+            m1_same = suite_mod.convert_ppm_to_png(ppm1, tdir / "f1b.png", prev=m1)
+            m2 = suite_mod.convert_ppm_to_png(ppm2, tdir / "f2.png", prev=m1)
+
+            self.assertEqual((m1.width, m1.height), (16, 16))
+            self.assertEqual(m1.unique_colors_sampled, 4)
+            self.assertEqual(m1.non_black_ratio, 1.0)
+            self.assertEqual(m1_same.pixel_delta_vs_prev, 0.0)
+            self.assertAlmostEqual(m2.pixel_delta_vs_prev, 0.25, places=3)
+
+    def test_parse_purple_scorecard_handles_hex_and_decimal_formats(self) -> None:
+        hex_log = (
+            "[purple] self-test PASS (phase1=5 phase2_persistence=1+ phase2_runbook=1+)\n"
+            "[purple] scorecard:\n"
+            "[purple]   attacks: run=0x14 passed=0x14 failed=0x0 skipped=0x0\n"
+            "[purple]   events: observed=0x8 dropped=0x0 runbooks=0x2 policy_changes=0x0\n"
+            "[purple]   coverage: 0x64% (passed/effective)\n"
+        )
+        parsed = suite_mod.parse_purple_scorecard(hex_log)
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["scorecard"]["attacks_run"], 20)
+        self.assertEqual(parsed["scorecard"]["coverage_pct"], 100)
+
+        failing_dec = (
+            "[purple] scorecard:\n"
+            "[purple]   attacks: run=20 passed=19 failed=1 skipped=0\n"
+            "[purple]   coverage: 95% (passed/effective)\n"
+        )
+        parsed_fail = suite_mod.parse_purple_scorecard(failing_dec)
+        self.assertFalse(parsed_fail["ok"])
+        self.assertEqual(parsed_fail["scorecard"]["attacks_failed"], 1)
+
+    def test_analyze_serial_health_ignores_deliberate_selftests_and_flags_real_panics(self) -> None:
+        clean_serial = (
+            "[smp] online=4/4\n"
+            "[video/fb] online 1024x768\n"
+            "[elf-test] deliberate PANIC sanity line in selftest\n"
+            "boot : metrics bringup-complete\n"
+        )
+        ok_health = suite_mod.analyze_serial_health(clean_serial)
+        self.assertTrue(ok_health["ok"])
+        self.assertEqual(ok_health["hard_fault_count"], 0)
+
+        crashed_serial = clean_serial + "** CPU EXCEPTION ** #PF Page fault at 0xdeadbeef\n"
+        bad_health = suite_mod.analyze_serial_health(crashed_serial)
+        self.assertFalse(bad_health["ok"])
+        self.assertEqual(bad_health["hard_fault_count"], 1)
+
+
+class _MockQmpServer:
+    """Minimal loopback TCP QMP server for deterministic end-to-end runner tests."""
+
+    def __init__(self, serial_log: Path) -> None:
+        self.serial_log = serial_log
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(4)
+        self.port = int(self.sock.getsockname()[1])
+        self.commands: list[dict[str, object]] = []
+        self._frame_seq = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _write_ppm(self, filename: Path) -> None:
+        self._frame_seq += 1
+        w, h = 640, 480
+        seed = (self._frame_seq * 37) & 0xFF
+        palette = (
+            bytes([20 + (seed % 80), 60, 120]),
+            bytes([210, 150, 40 + (seed % 60)]),
+            bytes([30, 180, 140]),
+            bytes([240, 240, 245]),
+            bytes([50, 55, 70]),
+        )
+        tile = b"".join(palette)
+        repeats = (w * h * 3) // len(tile) + 1
+        rgb = (tile * repeats)[: w * h * 3]
+        filename.write_bytes(f"P6\n{w} {h}\n255\n".encode("ascii") + rgb)
+
+    def _append_serial(self, line: str) -> None:
+        with self.serial_log.open("a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
+
+    def _serve(self) -> None:
+        self.sock.settimeout(0.25)
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                continue
+            with conn:
+                stream = conn.makefile("rwb", buffering=0)
+                stream.write(b'{"QMP":{"version":{"qemu":{"major":8,"minor":2,"micro":0}},"capabilities":[]}}\r\n')
+                while not self._stop.is_set():
+                    raw = stream.readline()
+                    if not raw:
+                        break
+                    req = json.loads(raw.decode("utf-8"))
+                    self.commands.append(req)
+                    cmd = req.get("execute")
+                    args = req.get("arguments", {})
+                    if cmd == "send-key":
+                        keys = [k.get("data") for k in args.get("keys", [])]
+                        if keys == ["ctrl", "esc"]:
+                            self._append_serial("[ui] ^Esc Start menu toggle")
+                        elif keys == ["alt", "tab"]:
+                            self._append_serial("[ui] alt-tab")
+                        elif keys == ["ctrl", "alt", "left"]:
+                            self._append_serial("[ui] snap-left")
+                        elif keys == ["ctrl", "alt", "right"]:
+                            self._append_serial("[ui] snap-right")
+                        elif keys == ["ctrl", "alt", "y"]:
+                            self._append_serial("[ui] theme -> Slate10")
+                        elif keys == ["ctrl", "alt", "1"]:
+                            self._append_serial("[ui] theme set -> Classic")
+                    elif cmd == "human-monitor-command":
+                        cmdline = str(args.get("command-line", ""))
+                        if cmdline == "mouse_button 1":
+                            self._append_serial("[ui] show-desktop ON")
+                    elif cmd == "screendump":
+                        self._write_ppm(Path(str(args["filename"])))
+                    stream.write(b'{"return": {}}\r\n')
+
+    def close(self) -> None:
+        self._stop.set()
+        self.sock.close()
+        self._thread.join(timeout=2.0)
+
+
+class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
+    def test_run_suite_connect_only_executes_all_ux_purple_and_health_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "run"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            serial_log = out_dir / "serial.log"
+            serial_log.write_text(
+                "[smp] online=4/4\n"
+                "[video/fb] online 640x480\n"
+                "[purple] self-test PASS (phase1=5 phase2_persistence=1+ phase2_runbook=1+)\n"
+                "boot : metrics bringup-complete\n",
+                encoding="utf-8",
+            )
+            server = _MockQmpServer(serial_log)
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{server.port}",
+                        "--serial-log",
+                        str(serial_log),
+                        "--out-dir",
+                        str(out_dir),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.001",
+                    ]
+                )
+                summary, rc = suite_mod.run_suite(args)
+            finally:
+                server.close()
+
+            self.assertEqual(rc, 0, summary)
+            self.assertTrue(summary["ok"], summary)
+            stage_names = [s["name"] for s in summary["stages"]]
+            self.assertEqual(
+                stage_names,
+                [
+                    "boot_desktop_ready",
+                    "start_menu",
+                    "quick_search",
+                    "app_launches_and_alt_tab",
+                    "window_drag_snap_resize",
+                    "theme_cycling",
+                    "show_desktop",
+                    "drsh_security_and_purple_scorecard",
+                    "serial_health_gate",
+                ],
+            )
+            self.assertTrue((out_dir / "summary.json").is_file())
+            for png_name in (
+                "01-desktop-ready.png",
+                "02-start-menu.png",
+                "03b-quick-search.png",
+                "04a-apps-launched.png",
+                "04b-alt-tab.png",
+                "05a-window-snap-left.png",
+                "05b-window-drag-snap-resize.png",
+                "06-theme-cycled.png",
+                "07a-show-desktop-on.png",
+                "07b-show-desktop-restored.png",
+            ):
+                p = out_dir / "screenshots" / png_name
+                self.assertTrue(p.is_file(), png_name)
+                self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
