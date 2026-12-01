@@ -190,11 +190,36 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
 
     def test_c4_statx_and_file_handle_syscalls_enforce_capabilities(self) -> None:
         statx = function_body(self.extra_syscalls, r"i64\s+DoStatx")
-        require_order(statx, "core::kCapFsRead", "core::RecordSandboxDenial(core::kCapFsRead)", "return kEACCES;")
+        require_order(
+            statx,
+            "core::kCapFsRead",
+            "core::RecordSandboxDenial(core::kCapFsRead)",
+            "return kEACCES;",
+            "fs::VfsMountVisibleFromRoot(p->root,",
+        )
+
+        copy_range = function_body(self.extra_syscalls, r"i64\s+DoCopyFileRange")
+        require_order(
+            copy_range,
+            "core::kCapFsRead",
+            "core::RecordSandboxDenial(core::kCapFsRead)",
+            "core::kCapFsWrite",
+            "core::RecordSandboxDenial(core::kCapFsWrite)",
+            "fs::VfsMountVisibleFromRoot(p->root,",
+            "core::Process::kLinuxFdFlagCanary",
+            "CanaryTrip(",
+            "CanaryCheck(",
+            "PersistenceCheck(",
+            "Fat32CreateAtPath(",
+        )
 
         name_to_handle = function_body(self.extra_syscalls, r"i64\s+DoNameToHandleAt")
         require_order(
-            name_to_handle, "core::kCapFsRead", "core::RecordSandboxDenial(core::kCapFsRead)", "return kEACCES;"
+            name_to_handle,
+            "core::kCapFsRead",
+            "core::RecordSandboxDenial(core::kCapFsRead)",
+            "return kEACCES;",
+            "fs::VfsMountVisibleFromRoot(p->root,",
         )
 
         open_by_handle = function_body(self.extra_syscalls, r"i64\s+DoOpenByHandleAt")
@@ -207,6 +232,7 @@ class LinuxSchedSyncSecurityContract(unittest.TestCase):
             "core::RecordSandboxDenial(core::kCapFsRead)",
             "return kEACCES;",
             "core::kCapFsWrite",
+            "fs::VfsMountVisibleFromRoot(p->root,",
         )
 
     def test_h1_no_klog_under_spinlock_or_try_acquire_recursion(self) -> None:

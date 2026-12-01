@@ -37,6 +37,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
@@ -332,6 +333,8 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
             core::RecordSandboxDenial(core::kCapFsRead);
             return kEACCES;
         }
+        if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+            return kENOENT;
         const auto* v = fs::fat32::Fat32Volume(0);
         if (v == nullptr)
             return kENOENT;
@@ -401,9 +404,29 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         core::LinuxFdAcquiredRelease(&input);
         return 0;
     }
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
     if (!core::ProcessHasCap(p, core::kCapFsWrite))
     {
         core::RecordSandboxDenial(core::kCapFsWrite);
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+    {
+        core::LinuxFdAcquiredRelease(&output);
+        core::LinuxFdAcquiredRelease(&input);
+        return kEACCES;
+    }
+    if ((output.snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
+    {
+        ::duetos::security::CanaryTrip(output.snapshot.path, "copy_file_range-existing");
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEACCES;
@@ -513,6 +536,15 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
 
     const i64 operation_result = [&]() -> i64
     {
+        if ((output_snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
+        {
+            ::duetos::security::CanaryTrip(output_snapshot.path, "copy_file_range-existing");
+            return kEACCES;
+        }
+        if (::duetos::security::CanaryCheck(output_snapshot.path, "copy_file_range"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(output_snapshot.path, "copy_file_range"))
+            return kEACCES;
         constexpr u64 kStageCap = 4096;
         auto* stage = static_cast<u8*>(mm::KMalloc(kStageCap));
         if (stage == nullptr)
@@ -967,6 +999,8 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
         core::RecordSandboxDenial(core::kCapFsRead);
         return kEACCES;
     }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        return kENOENT;
     char path[64];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
@@ -1051,6 +1085,8 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
         core::RecordSandboxDenial(core::kCapFsWrite);
         return kEACCES;
     }
+    if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        return kENOENT;
     u8 buf[16];
     if (!mm::CopyFromUser(buf, reinterpret_cast<const void*>(user_handle), sizeof(buf)))
         return kEFAULT;
