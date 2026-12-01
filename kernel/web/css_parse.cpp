@@ -13,18 +13,15 @@
  * balanced-brace skipping. Malformed declarations are dropped. The
  * parser never reads past `end`.
  *
- * Recognised selectors: type, .class, #id, universal, the descendant
- * (space), child (>), adjacent-sibling (+) and general-sibling (~)
- * combinators, the structural pseudo-classes :first-child / :last-child /
- * :only-child and their -of-type peers (:first-of-type / :last-of-type /
- * :only-of-type), :nth-child / :nth-last-child / :nth-of-type /
- * :nth-last-of-type (each taking N|even|odd|an+b), :not(simple), and the
- * attribute selectors [attr], [attr="v"], [attr~="v"], [attr^="v"],
- * [attr$="v"], [attr*="v"].
- *
- * GAP: :not() with a compound/complex argument, other pseudo-classes /
- * elements (:hover, ::before, :nth-col, …) and the column combinator (||).
- * !important is detected best-effort.
+ * Recognised selectors: type, .class (including multi-class compounds),
+ * #id, universal, the descendant (space), child (>), adjacent-sibling (+)
+ * and general-sibling (~) combinators, the structural pseudo-classes
+ * :first-child / :last-child / :only-child / :empty and their -of-type peers
+ * (:first-of-type / :last-of-type / :only-of-type), :nth-child /
+ * :nth-last-child / :nth-of-type / :nth-last-of-type (each taking
+ * N|even|odd|an+b), :not(...) and :has(...) with simple/compound/complex
+ * selector arguments, and the attribute selectors [attr], [attr="v"],
+ * [attr~="v"], [attr^="v"], [attr$="v"], [attr*="v"].
  */
 
 #include "web/css.h"
@@ -114,10 +111,46 @@ bool IsFragBoundary(char c)
 // limit on kstack-arena workers (see web/stack_guard.h).
 inline constexpr u32 kMaxSelectorNestDepth = 32;
 
-// Forward declaration: ParsePseudo's :not() handling needs to parse a
-// simple-selector argument, which ParseCompound provides (defined below).
+// Forward declarations: ParsePseudo's :not() / :has() handling needs to parse
+// compound/complex selector arguments.
 SimpleSelector* ParseCompound(const char* b, const char* e, Arena& arena, u32& aIds, u32& bClasses, u32& cTypes,
                               u32 depth);
+SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& specOut, u32 depth = 0);
+
+// Scan forward from `s` up to `end` for the next top-level comma (not inside
+// `[...]` or `(...)`).
+const char* NextTopLevelComma(const char* s, const char* end)
+{
+    int bracket = 0;
+    int paren = 0;
+    const char* p = s;
+    while (p < end)
+    {
+        char ch = *p;
+        if (ch == '[')
+        {
+            ++bracket;
+        }
+        else if (ch == ']' && bracket > 0)
+        {
+            --bracket;
+        }
+        else if (ch == '(')
+        {
+            ++paren;
+        }
+        else if (ch == ')' && paren > 0)
+        {
+            --paren;
+        }
+        else if (bracket == 0 && paren == 0 && ch == ',')
+        {
+            break;
+        }
+        ++p;
+    }
+    return p;
+}
 
 // Parse the An+B microsyntax of :nth-child into (a, b). Accepts forms like
 // "2n+1", "2n-1", "-n+3", "n", "+n", "3n", "-3n", "+5", "5". Returns true
@@ -314,6 +347,10 @@ void ParsePseudo(const char*& p, const char* e, SimpleSelector* sel, Arena& aren
         matched = StructuralPseudo::OnlyChild;
         sel->ofType = true;
     }
+    else if (duetos::core::StrEqual(name, "empty"))
+    {
+        matched = StructuralPseudo::Empty;
+    }
     else if (argB != nullptr &&
              (duetos::core::StrEqual(name, "nth-child") || duetos::core::StrEqual(name, "nth-of-type") ||
               duetos::core::StrEqual(name, "nth-last-child") || duetos::core::StrEqual(name, "nth-last-of-type")))
@@ -368,63 +405,64 @@ void ParsePseudo(const char*& p, const char* e, SimpleSelector* sel, Arena& aren
             }
         }
     }
-    else if (duetos::core::StrEqual(name, "not") && argB != nullptr)
+    else if ((duetos::core::StrEqual(name, "not") || duetos::core::StrEqual(name, "has")) && argB != nullptr)
     {
-        // :not(simple) — parse the argument as a single compound. Per CSS
-        // the argument's specificity is the largest of its components; a
-        // simple arg contributes exactly that component's level. We let
-        // ParseCompound fold the arg's specificity into the host's a/b/c
-        // counters directly (correct for a single simple selector). GAP:
-        // a compound/complex argument is parsed but only its first
-        // compound is honored, and only one simple component is matched.
-        //
-        // ParseCompound recurses straight back into ParsePseudo, so this is
-        // the mutual-recursion edge and the only place the nesting guard has
-        // to sit. GAP: :not() nested deeper than kMaxSelectorNestDepth (or
-        // reached with the native stack near its guard page) is parsed-past,
-        // not honored — revisit if a real page needs it. Dropping the
-        // negation degrades to over-matching, the same failure class as the
-        // compound-argument GAP above, so no new correctness surprise.
+        // :not(selector-list) / :has(relative-selector-list) — parse each
+        // comma-separated complex selector argument and append to the host
+        // compound's negations or hasSelectors list. Per CSS Selectors 4,
+        // the specificity contribution of :not() / :has() is the maximum
+        // specificity among its complex-selector arguments.
         if (depth >= kMaxSelectorNestDepth || WebStackExhausted())
         {
-            ++bClasses; // keep :not's class-level specificity contribution
-            return;     // token + arg already consumed
+            ++bClasses;
+            return;
         }
-        u32 negA = 0, negB = 0, negC = 0;
-        SimpleSelector* neg = ParseCompound(argB, argE, arena, negA, negB, negC, depth + 1);
-        if (neg != nullptr)
+        const bool isHas = duetos::core::StrEqual(name, "has");
+        SimpleSelector** listHead = isHas ? &sel->hasSelectors : &sel->negations;
+        while (*listHead != nullptr)
         {
-            // Append to the host compound's negation list.
-            SimpleSelector** link = &sel->negations;
-            while (*link != nullptr)
-            {
-                link = &(*link)->notNext;
-            }
-            *link = neg;
-            // The negation arg adds its own specificity to the host.
-            aIdsFromNot += negA;
-            bClasses += negB;
-            cTypesFromNot += negC;
+            listHead = &(*listHead)->notNext;
         }
-        // Skip the generic ++bClasses below; :not's specificity was folded
-        // in component-accurately above.
+
+        u32 maxSpec = 0;
+        bool anyParsed = false;
+        const char* s = argB;
+        while (s < argE)
+        {
+            const char* comma = NextTopLevelComma(s, argE);
+            u32 subSpec = 0;
+            SimpleSelector* sub = ParseComplex(s, comma, arena, subSpec, depth + 1);
+            if (sub != nullptr)
+            {
+                *listHead = sub;
+                listHead = &sub->notNext;
+                if (!anyParsed || subSpec > maxSpec)
+                {
+                    maxSpec = subSpec;
+                }
+                anyParsed = true;
+            }
+            s = (comma < argE) ? comma + 1 : argE;
+        }
+        if (anyParsed)
+        {
+            aIdsFromNot += (maxSpec >> 16) & 0xFFu;
+            bClasses += (maxSpec >> 8) & 0xFFu;
+            cTypesFromNot += maxSpec & 0xFFu;
+        }
         return;
     }
 
     if (matched != StructuralPseudo::None)
     {
-        // Only the first structural pseudo on a compound is honored
-        // (multiple structural pseudo-classes on one compound is a GAP);
-        // each still contributes to specificity.
         if (sel->pseudo == StructuralPseudo::None)
         {
             sel->pseudo = matched;
         }
         ++bClasses;
     }
-    // Unknown/dynamic pseudo-classes (:hover, :focus, ::before, …) are
-    // skipped: token + arg already consumed. GAP: they neither match nor
-    // add specificity here (we have no way to evaluate them statically).
+    // Dynamic/unknown pseudo-classes (:hover, :focus, ::before, …) have no
+    // static DOM match in the one-shot cascade pass; their tokens are skipped.
 }
 
 // Parse a `[attr op "val"]` fragment beginning at *p (which points just
@@ -615,7 +653,28 @@ SimpleSelector* ParseCompound(const char* b, const char* e, Arena& arena, u32& a
         }
         if (kind == '.')
         {
-            sel->className = CopyLower(fs, p, arena);
+            const char* clsName = CopyLower(fs, p, arena);
+            if (clsName != nullptr)
+            {
+                if (sel->className == nullptr)
+                {
+                    sel->className = clsName;
+                }
+                else
+                {
+                    ClassSelector* ec = ArenaNew<ClassSelector>(arena);
+                    if (ec != nullptr)
+                    {
+                        ec->name = clsName;
+                        ClassSelector** link = &sel->extraClasses;
+                        while (*link != nullptr)
+                        {
+                            link = &(*link)->next;
+                        }
+                        *link = ec;
+                    }
+                }
+            }
             ++bClasses;
         }
         else
@@ -639,7 +698,7 @@ bool IsCombinatorChar(char c)
 // Builds a right-anchored chain: the returned selector is the rightmost
 // compound, and each compound's `ancestor`/`combinator` describe the
 // compound to its left and how they relate. Computes packed specificity.
-SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& specOut)
+SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& specOut, u32 depth)
 {
     Trim(b, e);
     if (b >= e)
@@ -662,8 +721,10 @@ SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& sp
             ++p;
         }
         Combinator combo = Combinator::Descendant;
+        bool explicitCombo = false;
         if (p < e && IsCombinatorChar(*p))
         {
+            explicitCombo = true;
             switch (*p)
             {
             case '>':
@@ -719,7 +780,7 @@ SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& sp
             }
             ++p;
         }
-        SimpleSelector* comp = ParseCompound(cs, p, arena, aIds, bClasses, cTypes, 0);
+        SimpleSelector* comp = ParseCompound(cs, p, arena, aIds, bClasses, cTypes, depth);
         if (comp == nullptr)
         {
             return nullptr;
@@ -727,9 +788,13 @@ SimpleSelector* ParseComplex(const char* b, const char* e, Arena& arena, u32& sp
 
         if (rightmost == nullptr)
         {
-            // First (leftmost) compound. A leading combinator here is
-            // malformed (e.g. "> p"); we ignore the combinator and treat
-            // the compound as a bare selector.
+            // First (leftmost) compound. Record any explicit leading
+            // combinator (used by relative selectors inside :has(> img)).
+            if (explicitCombo)
+            {
+                comp->leadingCombinator = combo;
+                comp->hasLeadingCombinator = true;
+            }
             rightmost = comp;
             prevTail = comp;
         }
@@ -802,7 +867,6 @@ Declaration* ParseDeclList(const char* b, const char* e, Arena& arena)
         }
 
         // Detect a trailing !important and strip it from the value.
-        // (best-effort; full !important cascade ordering is a GAP)
         bool important = false;
         for (const char* s = valB; s + 10 <= valE; ++s)
         {
@@ -965,11 +1029,7 @@ void ParseStyleSheet(StyleSheet& sheet, const char* css, u32 len, bool userAgent
         const char* s = selStart;
         while (s < selEnd)
         {
-            const char* comma = s;
-            while (comma < selEnd && *comma != ',')
-            {
-                ++comma;
-            }
+            const char* comma = NextTopLevelComma(s, selEnd);
             u32 spec = 0;
             SimpleSelector* sel = ParseComplex(s, comma, arena, spec);
             if (sel != nullptr)
@@ -997,6 +1057,31 @@ Declaration* ParseInlineStyle(const char* style, u32 len, Arena& arena)
         return nullptr;
     }
     return ParseDeclList(style, style + len, arena);
+}
+
+SimpleSelector* ParseSelector(const char* sel, u32 len, Arena& arena)
+{
+    if (sel == nullptr || len == 0)
+    {
+        return nullptr;
+    }
+    SimpleSelector* head = nullptr;
+    SimpleSelector** tail = &head;
+    const char* s = sel;
+    const char* end = sel + len;
+    while (s < end)
+    {
+        const char* comma = NextTopLevelComma(s, end);
+        u32 spec = 0;
+        SimpleSelector* parsed = ParseComplex(s, comma, arena, spec);
+        if (parsed != nullptr)
+        {
+            *tail = parsed;
+            tail = &parsed->notNext;
+        }
+        s = (comma < end) ? comma + 1 : end;
+    }
+    return head;
 }
 
 } // namespace duetos::web

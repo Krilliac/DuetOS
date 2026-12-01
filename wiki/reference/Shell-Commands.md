@@ -99,7 +99,9 @@ the dispatcher (`RequireAdmin`).
 | `hostname` | `$HOSTNAME` or default `duetos` | |
 | `windows` | Registered window list + alive flag | |
 | `mode` | Current display mode (TTY vs Desktop) | Toggle: Ctrl+Alt+T |
+| `console [args...]` | Console output routing / mode query | |
 | `theme [LIST\|NEXT\|<name>]` | Show / cycle / set desktop theme | |
+| `tactility [args...]` | Desktop tactile feedback / chrome tuning | |
 | `sysinfo` | One-shot system status summary | |
 | `man <name>` | Detailed help for one command | |
 | `which <cmd>` | Whether CMD is a builtin or alias | Same data as `type` |
@@ -206,7 +208,8 @@ All write-side FAT operations are admin-gated.
 | `loadavg` | Task counts (total / ready) + CPUs | Instantaneous |
 | `nproc` | Online CPU count | |
 | `yield` | Force a scheduler yield | |
-| `kill <pid>` | Terminate a task by ID (admin) | |
+| `kill <pid>`, `terminate <pid>` | Terminate a task by ID (admin) | |
+| `resmon` | One-shot CPU + memory + box utilisation snapshot | |
 | `suspend <tid>` | Bump a task's NT-style suspend count (admin) | Lazy park at next schedule |
 | `resume <tid>` | Drop a task's suspend count; re-ready at zero (admin) | |
 | `affinity <tid> <cpu>` | Hint the task's next wake onto a CPU (admin) | Hint, not a hard pin |
@@ -214,6 +217,8 @@ All write-side FAT operations are admin-gated.
 | `exec <path>` | Dry-run ELF64 load plan (admin) | |
 | `readelf <path>` | Parse an ELF64 header + program headers | |
 | `linuxexec <path>` | Load ELF as a Linux-ABI process (admin) | |
+| `peexec <path>` | Load Windows PE/COFF `.exe` from FAT32 as a Win32 process (admin) | |
+| `live-update [args...]` | Kernel live-update / hot-patch status and staging (admin) | |
 | `translate` | ABI translation-unit hit table | |
 
 ## Hardware introspection
@@ -251,6 +256,12 @@ All write-side FAT operations are admin-gated.
 | `hw`, `hardware` | Hardware-wide status / activation / serial capture (`status`, `activate`, `capture`) |
 | `gpu`, `lsgpu` | List discovered GPUs |
 | `npu`, `ml` | List discovered NPU / AI-accelerator devices (vendor/device, kind, BDF, MMIO BAR). Probe-only — no firmware / command-ring yet. Reports none when no PCI class=0x12 or known Intel NPU device-ID is present |
+| `hdajacks` | Intel HDA codec pin widgets and jack presence state |
+| `mei`, `heci`, `amt`, `vpro` | Intel MEI / HECI / AMT management engine controller status |
+| `mepsp` | Combined Intel CSME / AMD PSP platform security processor status |
+| `autonomic`, `auto` | Autonomic self-tuning controller status and mode control |
+| `fstrim` | Issue TRIM / discard across mounted block volumes (admin) |
+| `fbdump [scaled]` | Dump framebuffer as base64 PPM over serial (^C aborts) |
 | `gfx` | Graphics-stack overview (ICD counters + display info + render stats) |
 | `gfx reset` | Reset render-stats counters (frames composed/presented, dirty pixels) |
 | `vbe [W H [B]]` | Query / set Bochs VBE display mode |
@@ -280,6 +291,8 @@ All write-side FAT operations are admin-gated.
 | `firewall <sub>` | Rule table / stats / denial log / conntrack / default policy. Whole verb gated on `kCapNetAdmin` | |
 | `firewall except [<seq>\|add <spec>]` | Allow a logged denial (`<seq>` from `firewall log`), or install a spec `<in\|out>:<proto>:<addr>/<mask>:<port>`. See [Security Exceptions](../security/Security-Exceptions.md) | |
 | `usbnet [args...]` | USB-network helpers | |
+| `bt`, `bluetooth` | Bluetooth / VHCI controller status and scan | |
+| `wget <url>`, `curl <url>` | Fetch HTTP(S) resource via kernel network stack (admin) | |
 | `drshd <sub>` | DRSH remote-access service control | `status` shows state / counters / port / lockout; `start [port]`, `stop`, `passwd <pw>`, and `unlock` (clear a brute-force lockout) are admin-gated. Listener refuses to start without a pre-shared key set |
 | `svc [list\|start\|stop\|restart <name>]` | Service manager front-end | `list` (default) shows each manifest service's state / policy / pid / restart count (any user); `start`/`stop`/`restart <name>` are admin-gated |
 | `fwpolicy [args...]` | Firewall policy view / edit | |
@@ -340,6 +353,11 @@ All write-side FAT operations are admin-gated.
 | `su <user> <pw>` | Switch session to another user | |
 | `login <u> <p>` | Log in non-interactively | |
 | `logout` | End session + reopen login gate | |
+| `unlock <user>` | Clear failed-login lockout on an account (admin) | |
+| `idlelock [secs\|off]` | Configure or inspect idle session auto-lock timeout | |
+| `roles`, `roleadd`, `roledel` | Inspect or modify RBAC role definitions (admin for mutations) | |
+| `elevate <cap>` | Request temporary capability elevation through the elevation broker | |
+| `elevations` | List active temporary capability elevations | |
 | `id` | Current user + role | POSIX-flavour |
 | `groups` | Active role | |
 | `attacksim`, `redteam` | Run red-team attack suite (admin) | |
@@ -387,6 +405,17 @@ existing kernel API.
 | `printenv [name]` | POSIX env dump or one-value lookup | `shell_extra.cpp` |
 | `df` | Filesystem usage (tmpfs / ramfs / blockdevs) | `shell_extra.cpp` |
 | `du <path>` | File size in bytes | `shell_extra.cpp` |
+| `sha256sum <path>`, `shasum <path>` | Streamed SHA-256 digest of a file | `shell_wget.cpp` |
+| `crc32 <path>` | IEEE 802.3 CRC-32 checksum of a file | `shell_wget.cpp` |
+| `base64 [-d] <path>` | Base64 encode or decode a file | `shell_wget.cpp` |
+| `xxd <path>` | Hex + ASCII dump of a file | `shell_wget.cpp` |
+| `tr <set1> <set2> <path>` | Translate characters in a file | `shell_wget.cpp` |
+| `dd <src> <dst> [bs] [count]` | Bounded block copy between paths | `shell_wget.cpp` |
+| `cmp <path1> <path2>` | Byte-by-byte file comparison | `shell_wget.cpp` |
+| `tee <path>` | Mirror piped input to `<path>` and console | `shell_wget.cpp` |
+| `unzip <path>` | List or extract an uncompressed/deflate ZIP archive (admin) | `shell_exec.cpp` |
+| `dfix [args...]`, `dintro [args...]` | Self-healing fix journal and diagnostic introspection | `shell_diag.cpp` |
+| `fault-inject [args...]`, `panic-test` | Kernel fault-injection and panic self-test triggers (admin) | `shell_logging.cpp`, `shell_core.cpp` |
 | `loadavg` | Total / ready task counts + CPU count | `shell_extra.cpp` |
 | `clearhist` | Wipe history ring | `shell_extra.cpp` |
 | `pause` | Block until Ctrl+C | `shell_extra.cpp` |

@@ -22,4 +22,8 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val);
 /// Apply a whole declaration list (in order; later wins) onto `cs`.
 void ApplyDeclList(ComputedStyle& cs, const Declaration* d);
 
+/// Apply only normal (`importantPass == false`) or `!important`
+/// (`importantPass == true`) declarations from `d` onto `cs`.
+void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass);
+
 } // namespace duetos::web

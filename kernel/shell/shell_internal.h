@@ -12,9 +12,16 @@
 // so the existing if/else dispatch chain keeps reading like the
 // in-TU layout the file used to have.
 
-#include "proc/process.h"
 #include "util/string.h"
 #include "util/types.h"
+#ifndef DUETOS_HOST_TEST
+#include "proc/process.h"
+#else
+namespace duetos::core
+{
+enum Cap : u8;
+}
+#endif
 
 namespace duetos::core::shell::internal
 {
