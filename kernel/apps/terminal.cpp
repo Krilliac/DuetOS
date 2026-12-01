@@ -1,5 +1,6 @@
 #include "apps/terminal.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/app_widgets/app_label.h"
@@ -140,8 +141,8 @@ constinit State g_state = {kWindowInvalid, {}, 0, 0, {}, {}, 0, 0, 0, 0, 0, 0, k
 constexpr u32 kTermHeaderH = 14U;
 constexpr u32 kTermFooterH = 12U;
 
-constinit char g_term_header[16] = "TERMINAL";
-constinit char g_term_footer[64] = "Ctrl+C: interrupt  Ctrl+Shift+C: copy  Wheel/PgUp/PgDn: scroll";
+constinit char g_term_header[32] = "TERMINAL";
+constinit char g_term_footer[88] = "Ctrl+C: interrupt  Ctrl+L: clear  Ctrl+Shift+C: copy  Wheel: scroll";
 
 constinit auto g_term_chrome = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
@@ -642,6 +643,17 @@ char CpToAscii(u32 cp)
     return '?';
 }
 
+void RefreshTerminalHeader()
+{
+    duetos::u32 o = 0;
+    ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "TERMINAL");
+    if (g_state.scroll_offset > 0)
+    {
+        ux::AppendLiteral(g_term_header, sizeof(g_term_header), &o, "  SCROLL:+");
+        ux::AppendU32Dec(g_term_header, sizeof(g_term_header), &o, g_state.scroll_offset);
+    }
+}
+
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     const auto& t = ThemeCurrent();
@@ -661,6 +673,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     if (have_chrome)
     {
         BindTerminalChromeOnce();
+        RefreshTerminalHeader();
         RebindTerminalChromeBounds(cx, cy, cw, ch);
         Compose ctx{};
         g_term_chrome.PaintAll(ctx);
@@ -776,10 +789,11 @@ void ScrollAdjust(i32 delta)
 // Per-window wheel hook — mapped at TerminalInit. dz > 0 (wheel
 // up away from the user) scrolls *back* into history; dz < 0
 // (wheel toward the user) scrolls forward toward the live grid.
-// A wheel notch yields one cell of motion.
-void OnWheel(i32 dz, u8 /*modifiers*/)
+// Smooth 3-line step per notch (1 line when Shift is held).
+void OnWheel(i32 dz, u8 modifiers)
 {
-    ScrollAdjust(dz);
+    const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    g_state.scroll_offset = ux::WheelStepBackOffset(g_state.scroll_offset, ScrollOffsetMax(), dz, step);
 }
 
 // ---- Viewport → clipboard --------------------------------------
@@ -923,6 +937,13 @@ bool TerminalIsOpen()
 
 bool TerminalFeedChar(char c)
 {
+    // Ctrl+L (0x0C): clear the visible viewport, home the cursor,
+    // and return to live view while preserving scrollback history.
+    if (static_cast<u8>(c) == 0x0C)
+    {
+        TerminalClearScreen();
+        return true;
+    }
     // Route every keystroke into the kernel shell's input API.
     // Any input snaps the viewport to live so the user sees the
     // shell's response, not the historical position they were
@@ -954,16 +975,11 @@ bool TerminalFeedChar(char c)
 
 bool TerminalFeedArrow(u16 keycode)
 {
-    // Up / Down: shell history cycle. PgUp / PgDn: scrollback
-    // navigation by one viewport-height. Home / End: scrollback
-    // limits. Left / Right are swallowed silently — the v0 shell
-    // has no in-line cursor.
+    // Up / Down: scrollback line-by-line while scrolled, else shell
+    // history cycle. PgUp / PgDn: scrollback by (rows - 1) for context
+    // overlap. Home / End: scrollback limits.
     if (keycode == duetos::drivers::input::kKeyArrowUp)
     {
-        // Scrolled back into the output → arrows navigate scrollback
-        // line-by-line. At the live prompt → shell history (the
-        // conventional terminal behaviour). Enter scrollback first via
-        // the wheel or PgUp.
         if (g_state.scroll_offset > 0)
         {
             ScrollAdjust(1);
@@ -984,13 +1000,13 @@ bool TerminalFeedArrow(u16 keycode)
     }
     if (keycode == duetos::drivers::input::kKeyPageUp)
     {
-        const i32 step = (g_state.rows > 0) ? static_cast<i32>(g_state.rows) : 1;
+        const i32 step = (g_state.rows > 1) ? static_cast<i32>(g_state.rows - 1U) : 1;
         ScrollAdjust(step);
         return true;
     }
     if (keycode == duetos::drivers::input::kKeyPageDown)
     {
-        const i32 step = (g_state.rows > 0) ? -static_cast<i32>(g_state.rows) : -1;
+        const i32 step = (g_state.rows > 1) ? -static_cast<i32>(g_state.rows - 1U) : -1;
         ScrollAdjust(step);
         return true;
     }
@@ -1016,6 +1032,14 @@ void TerminalCopyVisibleViewport()
 void TerminalFeedBytes(const u8* bytes, u32 len)
 {
     util::vt::ParserFeed(g_state.parser, bytes, len);
+}
+
+void TerminalClearScreen()
+{
+    ClearAll();
+    g_state.cur_x = 0;
+    g_state.cur_y = 0;
+    ScrollSnapLive();
 }
 
 void TerminalReset()
@@ -1301,6 +1325,44 @@ void TerminalSelfTest()
         if (!found)
         {
             arch::SerialWrite("[terminal-selftest] FAIL footer-missing-ctrlc-hint\n");
+            ok = false;
+        }
+    }
+
+    // 14. Smooth mouse-wheel scrollback + Home/End + Ctrl+L clear screen.
+    {
+        TerminalReset();
+        g_state.cols = 8;
+        g_state.rows = 2;
+        g_state.cur_visible = false;
+        for (u32 i = 0; i < 8; ++i)
+        {
+            const u8 ln[] = {static_cast<u8>('0' + i), '\r', '\n'};
+            util::vt::ParserFeed(g_state.parser, ln, 3);
+        }
+        const u32 sb = g_state.scrollback_count;
+        OnWheel(1, 0U);
+        if (sb >= 3U && g_state.scroll_offset != 3U)
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL smooth-wheel\n");
+            ok = false;
+        }
+        TerminalFeedArrow(duetos::drivers::input::kKeyHome);
+        if (g_state.scroll_offset != sb)
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL home-scrollback\n");
+            ok = false;
+        }
+        TerminalFeedArrow(duetos::drivers::input::kKeyEnd);
+        if (g_state.scroll_offset != 0U)
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL end-snap-live\n");
+            ok = false;
+        }
+        TerminalFeedChar(static_cast<char>(0x0C)); // Ctrl+L
+        if (At(0, 0).cp != 0 || g_state.cur_x != 0 || g_state.cur_y != 0 || g_state.scrollback_count != sb)
+        {
+            arch::SerialWrite("[terminal-selftest] FAIL ctrl-l-clear\n");
             ok = false;
         }
     }

@@ -59,9 +59,14 @@ void TaskmanInit(duetos::drivers::video::WindowHandle handle);
 duetos::drivers::video::WindowHandle TaskmanWindow();
 
 /// Printable-character handler. Returns true iff consumed.
+/// Supports '/' to toggle live process filter, Enter to inspect
+/// the selected process, Tab to switch views, S/R/K shortcuts.
 bool TaskmanFeedChar(char c);
 
-/// Non-printable key handler (arrows / Page / Home / End / Del).
+/// Clear any active process-name filter. Returns true iff cleared.
+bool TaskmanClearFilter();
+
+/// Non-printable key handler (arrows / Page / Home / End / Del / Enter / Esc).
 /// Returns true iff consumed.
 bool TaskmanFeedKey(duetos::u16 keycode);
 

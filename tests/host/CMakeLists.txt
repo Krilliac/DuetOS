@@ -1530,3 +1530,7 @@ add_host_test(backdrop_blur)
 # Aurora Alt+Tab window switcher HUD state machine and geometry
 # (drivers/video/alt_tab_hud_core.h).
 add_host_test(alt_tab_hud)
+
+# Desktop daily-driver app search/filter, Notes inline find, status bar,
+# and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
+add_host_test(files_search_filter)

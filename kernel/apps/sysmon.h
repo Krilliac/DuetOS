@@ -65,11 +65,19 @@ duetos::drivers::video::WindowHandle SysmonWindow();
 /// run yet.
 void SysmonTick();
 
-/// Keyboard handler. F5 forces an immediate sample push (useful
-/// when an operator wants to see a delta after a manual stress
-/// step); 'C' / 'c' clears the ring back to the empty state.
-/// Returns true iff consumed.
+/// Keyboard handler. 'R' / 'r' forces an immediate sample push, 'C' / 'c'
+/// clears the ring, Enter expands/restores the focused panel, '/' or
+/// '0'..'3' filters panels (ALL/CPU/HEAP/FRAG). Returns true iff consumed.
 bool SysmonFeedChar(char c);
+
+/// Non-printable key handler (Up/Down select panel, Left/Right/PgUp/PgDn/
+/// Home/End scroll sample history, Enter zooms focused panel, F5 forces
+/// sample, Esc resets filter & history view). Returns true iff consumed.
+bool SysmonFeedKey(duetos::u16 keycode);
+
+/// Mouse-wheel handler registered at SysmonInit. Smoothly pans across
+/// the 64-sample history ring (3 samples per notch; 1 with Shift).
+void SysmonOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 
 /// Boot-time self-test. Round-trips ring-push / ring-read /
 /// ring-clear with a synthetic sample sequence and asserts
