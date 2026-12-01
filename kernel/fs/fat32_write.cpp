@@ -79,7 +79,7 @@ constinit u32 g_alloc_rover = 2;
 // still covers the whole FAT before declaring the volume full.
 u32 AllocateFreeCluster(const Volume& v)
 {
-    if (v.bytes_per_sector < 4 || v.bytes_per_sector > sizeof(g_scratch))
+    if (v.bytes_per_sector < 4 || (v.bytes_per_sector & 3u) != 0 || v.bytes_per_sector > sizeof(g_scratch))
         return 0;
     const u32 entries_per_sector = v.bytes_per_sector / 4;
     const u64 max_fat_entries = u64(v.fat_size_sectors) * u64(entries_per_sector);
@@ -419,6 +419,11 @@ bool FreeClusterChain(const Volume& v, u32 first_cluster)
             run_len = 1;
         }
         cluster = next;
+    }
+    if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+    {
+        flush_run();
+        return true;
     }
     flush_run();
     core::LogWithValue(core::LogLevel::Warn, "fs/fat32",

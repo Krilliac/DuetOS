@@ -576,16 +576,23 @@ void ServiceBootstrapLiveActivateAllV1()
     constexpr u64 kReadyTimeoutNs = 5'000'000'000ULL;
     constexpr u32 kReadyMaxSleeps = 500;
 
-    for (u32 index = 0; index < stage.service_count; ++index)
+    const ServiceManifestPlanV1& manifest_plan = authority.stage->package.manifest_plan;
+    if (manifest_plan.topological_count != stage.service_count ||
+        manifest_plan.topological_count > kServiceManifestMaximumServices)
     {
-        ServiceLifecycleInspectResult inspect = ServiceLifecycleBrokerInspectAt(authority.lifecycle, index);
+        KLOG_WARN("svcboot", "activation aborted: invalid topological plan");
+        return;
+    }
+
+    for (u32 topo_index = 0; topo_index < manifest_plan.topological_count; ++topo_index)
+    {
+        const u64 service_id = manifest_plan.topological_identities[topo_index];
+        ServiceLifecycleInspectResult inspect = ServiceLifecycleBrokerInspect(authority.lifecycle, service_id);
         if (inspect.status != ServiceLifecycleStatus::Ok)
         {
-            KLOG_WARN_V("svcboot", "activation aborted: lifecycle inspect failed", index);
+            KLOG_WARN_V("svcboot", "activation aborted: lifecycle inspect failed", service_id);
             return;
         }
-
-        const u64 service_id = inspect.snapshot.service_identity;
 
         if (inspect.snapshot.dependency_mask != 0)
         {
