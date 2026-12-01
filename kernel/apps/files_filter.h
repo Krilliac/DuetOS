@@ -156,6 +156,13 @@ inline constexpr duetos::u32 ClampSelection(duetos::u32 sel, duetos::u32 count)
     return (sel >= count) ? (count - 1U) : sel;
 }
 
+/// Unsigned magnitude of a signed wheel delta without signed overflow
+/// when `dz == INT32_MIN`.
+inline duetos::u32 AbsWheelNotches(duetos::i32 dz)
+{
+    return (dz >= 0) ? static_cast<duetos::u32>(dz) : (0U - static_cast<duetos::u32>(dz));
+}
+
 /// Smooth wheel navigation for list-selection apps (Files, Taskman).
 /// `dz > 0` (wheel up) moves toward row 0; `dz < 0` (wheel down) moves
 /// toward `count - 1`. `rows_per_notch` scales each detent (e.g. 3 for
@@ -166,7 +173,7 @@ inline duetos::u32 WheelStepSelection(duetos::u32 current, duetos::u32 count, du
     if (count == 0 || dz == 0 || rows_per_notch == 0)
         return ClampSelection(current, count);
     const duetos::u32 cur = ClampSelection(current, count);
-    const duetos::u32 notches = static_cast<duetos::u32>(dz > 0 ? dz : -dz);
+    const duetos::u32 notches = AbsWheelNotches(dz);
     const duetos::u64 delta = static_cast<duetos::u64>(notches) * rows_per_notch;
     if (dz > 0)
         return (delta >= cur) ? 0U : static_cast<duetos::u32>(cur - delta);
@@ -187,7 +194,7 @@ inline duetos::u32 WheelStepViewTop(duetos::u32 view_top, duetos::u32 total_rows
     duetos::u32 cur = (view_top > max_top) ? max_top : view_top;
     if (dz == 0 || rows_per_notch == 0)
         return cur;
-    const duetos::u32 notches = static_cast<duetos::u32>(dz > 0 ? dz : -dz);
+    const duetos::u32 notches = AbsWheelNotches(dz);
     const duetos::u64 delta = static_cast<duetos::u64>(notches) * rows_per_notch;
     if (dz > 0)
         return (delta >= cur) ? 0U : static_cast<duetos::u32>(cur - delta);
@@ -204,7 +211,7 @@ inline duetos::u32 WheelStepBackOffset(duetos::u32 offset, duetos::u32 max_offse
     duetos::u32 cur = (offset > max_offset) ? max_offset : offset;
     if (dz == 0 || rows_per_notch == 0)
         return cur;
-    const duetos::u32 notches = static_cast<duetos::u32>(dz > 0 ? dz : -dz);
+    const duetos::u32 notches = AbsWheelNotches(dz);
     const duetos::u64 delta = static_cast<duetos::u64>(notches) * rows_per_notch;
     if (dz > 0)
     {
@@ -221,7 +228,8 @@ inline duetos::u32 FindForwardCi(const char* buf, duetos::u32 len, duetos::u32 f
 {
     if (buf == nullptr || query == nullptr || qlen == 0 || len == 0 || qlen > len || from > len - qlen)
         return static_cast<duetos::u32>(-1);
-    for (duetos::u32 i = from; i + qlen <= len; ++i)
+    const duetos::u32 limit = len - qlen;
+    for (duetos::u32 i = from; i <= limit; ++i)
     {
         bool match = true;
         for (duetos::u32 j = 0; j < qlen; ++j)
@@ -251,7 +259,8 @@ inline bool ComputeFindStats(const char* buf, duetos::u32 len, const char* query
         return false;
     duetos::u32 total = 0;
     duetos::u32 current = 0;
-    for (duetos::u32 i = 0; i + qlen <= len; ++i)
+    const duetos::u32 limit = len - qlen;
+    for (duetos::u32 i = 0; i <= limit; ++i)
     {
         bool match = true;
         for (duetos::u32 j = 0; j < qlen; ++j)

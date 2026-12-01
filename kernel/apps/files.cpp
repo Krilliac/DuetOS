@@ -839,75 +839,33 @@ bool TypeaheadNameMatches(const char* name)
     return true;
 }
 
-// Scan the current mode's entry list for the first entry whose name
-// begins with the type-ahead prefix. If found, moves the selection
-// there and returns true. If not found, leaves the selection
-// unchanged and returns false.
+u32 ModeCount();
+u32 FilteredToRaw(u32 vis_idx);
+bool RawToFiltered(u32 raw_idx, u32* vis_out);
+const char* RawModeEntryName(u32 raw_idx, char (&scratch)[65]);
+void ModeSelectionSet(u32 v);
+
+// Scan the current mode's visible (filtered) entry list for the first
+// entry whose name begins with the type-ahead prefix. If found, moves
+// the visible selection there and returns true.
 bool TypeaheadSearch()
 {
     if (g_state.typeahead_len == 0)
         return false;
-    if (g_state.mode == Mode::Fat32)
+    const u32 vis_n = ModeCount();
+    char scratch[65];
+    for (u32 vis = 0; vis < vis_n; ++vis)
     {
-        for (u32 i = 0; i < g_state.fat_count; ++i)
+        const u32 raw = FilteredToRaw(vis);
+        const char* nm = RawModeEntryName(raw, scratch);
+        if (nm != nullptr && TypeaheadNameMatches(nm))
         {
-            if (TypeaheadNameMatches(g_state.fat_entries[i].name))
-            {
-                g_state.fat_selection = i;
-                KLOG_DEBUG_S("files", "typeahead fat32 match", "prefix", g_state.typeahead_buf);
-                return true;
-            }
-        }
-        KLOG_DEBUG_S("files", "typeahead fat32 no match", "prefix", g_state.typeahead_buf);
-        return false;
-    }
-    if (g_state.mode == Mode::Trash)
-    {
-        for (u32 i = 0; i < g_state.trash_count; ++i)
-        {
-            if (TypeaheadNameMatches(g_state.trash_entries[i].name))
-            {
-                g_state.trash_selection = i;
-                KLOG_DEBUG_S("files", "typeahead trash match", "prefix", g_state.typeahead_buf);
-                return true;
-            }
-        }
-        return false;
-    }
-    if (g_state.mode == Mode::DuetFs)
-    {
-        for (u32 i = 0; i < g_state.duet_count; ++i)
-        {
-            // DuetFS names are stored as u8[] with a separate length;
-            // build a small NUL-terminated copy for the prefix check.
-            char nm[65];
-            const u32 nl = g_state.duet_entries[i].name_len < 64 ? g_state.duet_entries[i].name_len : 64;
-            for (u32 k = 0; k < nl; ++k)
-                nm[k] = static_cast<char>(g_state.duet_entries[i].name[k]);
-            nm[nl] = '\0';
-            if (TypeaheadNameMatches(nm))
-            {
-                g_state.duet_selection = i;
-                KLOG_DEBUG_S("files", "typeahead duetfs match", "prefix", g_state.typeahead_buf);
-                return true;
-            }
-        }
-        return false;
-    }
-    // Ramfs mode.
-    const duetos::fs::RamfsNode* cur = g_state.ramfs_depth > 0 ? g_state.ramfs_stack[g_state.ramfs_depth - 1] : nullptr;
-    if (cur == nullptr || cur->children == nullptr)
-        return false;
-    for (u32 i = 0; cur->children[i] != nullptr; ++i)
-    {
-        const char* name = cur->children[i]->name;
-        if (name != nullptr && TypeaheadNameMatches(name))
-        {
-            g_state.ramfs_selection = i;
-            KLOG_DEBUG_S("files", "typeahead ramfs match", "prefix", g_state.typeahead_buf);
+            ModeSelectionSet(vis);
+            KLOG_DEBUG_S("files", "typeahead match", "prefix", g_state.typeahead_buf);
             return true;
         }
     }
+    KLOG_DEBUG_S("files", "typeahead no match", "prefix", g_state.typeahead_buf);
     return false;
 }
 
@@ -1318,6 +1276,36 @@ u32 FilteredToRaw(u32 vis_idx)
         }
     }
     return total;
+}
+
+bool RawToFiltered(u32 raw_idx, u32* vis_out)
+{
+    const u32 total = RawModeCount();
+    if (raw_idx >= total)
+        return false;
+    if (!FilterIsFiltering())
+    {
+        if (vis_out != nullptr)
+            *vis_out = raw_idx;
+        return true;
+    }
+    u32 seen = 0;
+    char scratch[65];
+    for (u32 i = 0; i < total; ++i)
+    {
+        const char* nm = RawModeEntryName(i, scratch);
+        if (ux::ContainsCi(nm, g_state.filter.buf))
+        {
+            if (i == raw_idx)
+            {
+                if (vis_out != nullptr)
+                    *vis_out = seen;
+                return true;
+            }
+            ++seen;
+        }
+    }
+    return false;
 }
 
 u32 ModeCount()
@@ -4009,7 +3997,9 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
             return;
         if (ctx >= g_state.trash_count)
             return;
-        g_state.trash_selection = ctx;
+        duetos::u32 vis_idx = 0;
+        if (RawToFiltered(ctx, &vis_idx))
+            g_state.trash_selection = vis_idx;
         if (action == 44) // OPEN — peek without restoring
         {
             // The existing openers (ImageView / Notes) look up by
@@ -4231,7 +4221,9 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
     }
     case 32: // DELETE — re-arm the existing X-then-Y prompt.
     {
-        g_state.fat_selection = ctx;
+        duetos::u32 vis_idx = 0;
+        if (RawToFiltered(ctx, &vis_idx))
+            g_state.fat_selection = vis_idx;
         g_state.pending = Pending::DeleteToTrash;
         g_state.pending_idx = ctx;
         duetos::drivers::video::NotifyShow("press Y to confirm delete");

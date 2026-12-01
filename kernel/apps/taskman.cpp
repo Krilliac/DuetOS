@@ -2592,6 +2592,9 @@ void TaskmanSelfTest()
     for (duetos::u32 i = 0; i < kMaxRows; ++i)
         saved[i] = g_rows[i];
     const duetos::u32 saved_count = g_row_count;
+    const duetos::u32 saved_raw_count = g_raw_row_count;
+    const duetos::u32 saved_selected = g_selected;
+    const duetos::u32 saved_first_visible = g_first_visible;
     const SortMode saved_mode = g_sort;
     const bool saved_asc = g_sort_asc;
 
@@ -2872,6 +2875,9 @@ void TaskmanSelfTest()
 
     g_tab = saved_tab;
     g_row_count = saved_count;
+    g_raw_row_count = saved_raw_count;
+    g_selected = saved_selected;
+    g_first_visible = saved_first_visible;
     for (duetos::u32 i = 0; i < kMaxRows; ++i)
         g_rows[i] = saved[i];
     g_sort = saved_mode;

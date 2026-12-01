@@ -7,6 +7,7 @@
 
 #include "apps/files_filter.h"
 
+#include <cstdint>
 #include <cstring>
 
 using namespace duetos_host_test;
@@ -81,6 +82,9 @@ int main()
     EXPECT_EQ(ux::WheelStepSelection(4, 10, -1, 1), u32(5)); // Shift+wheel 1-row step
     EXPECT_EQ(ux::WheelStepSelection(2, 10, -1000000), u32(9));
     EXPECT_EQ(ux::WheelStepSelection(8, 10, 1000000), u32(0));
+    EXPECT_EQ(ux::WheelStepSelection(8, 10, INT32_MIN), u32(9));
+    EXPECT_EQ(ux::WheelStepViewTop(15, 30, 10, INT32_MIN), u32(20));
+    EXPECT_EQ(ux::WheelStepBackOffset(5, 64, INT32_MIN), u32(0));
 
     // 4. WheelStepViewTop (Notes) & WheelStepBackOffset (Terminal / Sysmon).
     EXPECT_EQ(ux::WheelStepViewTop(0, 10, 10, -1), u32(0));
