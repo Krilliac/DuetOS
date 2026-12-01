@@ -63,5 +63,10 @@ int main()
     // terminal [3] rule is here for the same reason.
     EXPECT_TRUE(g_crypto_serial.find("canonical-OID + minimal-length + TBS-tail-schema + v3-only, "
                                      "SAN-suppresses-CN") != std::string::npos);
-    return 0;
+
+    // Wave 3 GAP closures: multi-intermediate chains (chain<=4), sha384WithRSA,
+    // RSASSA-PSS-SHA256, and >16 SAN entries.
+    EXPECT_TRUE(g_crypto_serial.find("sha384WithRSA + rsa-pss-sha256") != std::string::npos);
+    EXPECT_TRUE(g_crypto_serial.find("chain<=4, SAN>16") != std::string::npos);
+    return duetos_host_test::failure_count() == 0 ? 0 : 1;
 }

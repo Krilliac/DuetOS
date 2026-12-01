@@ -208,16 +208,18 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
 Sourced from live `// GAP:` markers — re-derive with
 `git grep -nE "// GAP:" kernel/net/x509_verify.cpp kernel/net/ec.cpp kernel/net/tls_socket.cpp`.
 
-- **Cert signature algorithms fail closed beyond the web baseline.**
-  - `x509_verify.cpp:379` — P-521 (and other non-P-256/P-384 curves) not
-    supported.
-  - `x509_verify.cpp:488` — sha1WithRSA / RSA-PSS not supported.
-  - `x509_verify.cpp:553` — ecdsa-with-SHA1 / SHA-512 / Ed25519 not
-    supported.
-  - `x509_verify.cpp:627` — RSA-PSS / Ed25519 / sha1WithRSA not
-    supported.
-- **Chain depth capped at 2** — an intermediate signed by another
-  intermediate is not followed. (Grep `// GAP: deeper chains`.)
+- **Cert signature algorithms fail closed beyond the expanded baseline.**
+  Supports `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
+  `id-RSASSA-PSS` (SHA-256 / MGF1-SHA-256 / `saltLength == 32`), and
+  ECDSA P-256 / P-384.
+  - `x509_verify.cpp` (`ParseEcSpki`) — P-521 (and other non-P-256/P-384
+    curves) not supported.
+  - `x509_verify.cpp` (`VerifySig` / `IssuerSigns`) — legacy SHA-1
+    (`sha1WithRSA`, `ecdsa-with-SHA1`) intentionally refused; `Ed25519`
+    and `sha512WithRSA` / `ecdsa-with-SHA512` fail closed.
+- **Chain depth capped at `kMaxChainDepth = 4`** (`leaf` + up to 3
+  intermediate CAs + root anchor), cycle-free and honoring
+  `pathLenConstraint` at every hop.
 - **Only three extensions are decoded** — basicConstraints, keyUsage and
   subjectAltName. Because an unrecognised *critical* extension now
   rejects the certificate (RFC 5280 §6.1.4(k)), the practical limit is
@@ -228,8 +230,9 @@ Sourced from live `// GAP:` markers — re-derive with
   **non**-critical extensions (SKI, AKI, certificatePolicies, AIA, SCTs)
   are ignored as §4.2 directs. Dump a failing chain's extensions with
   `tools/test/x509-embedded-extensions.py --der chain.pem`.
-- **Only the first 16 subjectAltName dNSName entries are retained** — a
-  hostname past that point will not match (fails closed).
+- **Full subjectAltName `dNSName` traversal** — the first 16 entries
+  are cached on `ParsedCert` and `HostMatches` walks the full validated
+  `GeneralNames` DER slice when more than 16 `dNSName` entries appear.
 - **Structured subjectAltName GeneralNames are refused, not skipped.**
   `otherName [0]`, `x400Address [3]`, `directoryName [4]` and
   `ediPartyName [5]` carry nested schemas the verifier does not

@@ -118,8 +118,8 @@ must use an explicit trusted elevation surface first.
 | `RequireCap(cap, cmd)` per-cap gating | REAL — fine-grained gate at shell sites               |
 | Win32 `NtAdjustPrivilegesToken` routing | REAL — enable-but-not-held routes to broker via deferred prompt |
 | Blake2b primitive                       | REAL — RFC 7693, KAT-verified at boot (foundation for Argon2id) |
-| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot; V2 default for new pw |
-| Lazy V1→V2 (PBKDF2→Argon2id) migration  | REAL — fires on AuthVerify success; boot self-test pins behaviour |
+| Argon2id KDF                            | REAL — RFC 9106 §5.3 KAT-verified at boot + hosted CTest; V2 default for new pw |
+| Lazy V1→V2 (PBKDF2→Argon2id) migration  | REAL — fires on AuthVerify success; pinned by boot self-test + `test_auth_argon2_v2` |
 | ChaCha20-Poly1305 AEAD                  | REAL — RFC 8439 §2.8.2 KAT-verified at boot                    |
 | `DuetSecretsFile` envelope              | REAL — `security/persistence.{h,cpp}`, round-trip + tamper KATs |
 | Auth snapshot (export / import)         | REAL — `security/auth.{h,cpp}::Auth{Export,Import}Snapshot`     |
@@ -287,22 +287,32 @@ Tracked as a GAP marker in `kernel/security/rbac.cpp` and a row in
 
 ## Argon2id rollout
 
-`password_hash.h` grows a tagged-union record:
+`password_hash.h` carries both the legacy 56-byte `PasswordHashRecord`
+(V1) and the 72-byte `PasswordHashRecordV2` (V2, `version = 2`):
 
 ```
-struct PasswordHashRecord {
-    enum Kind : u8 { Pbkdf2 = 0, Argon2id = 1 } kind;
+struct PasswordHashRecordV2 {
+    u32 version;                    // = 2
+    PasswordAlgorithm algorithm;    // 1 = Pbkdf2HmacSha256, 2 = Argon2id
+    u8 salt[16];
+    u8 hash[32];
     union {
-        Pbkdf2Record   pbkdf2;
-        Argon2idRecord argon2id;
-    };
+        Pbkdf2Params pbkdf2;        // iterations + 3 zeroed reserved words
+        Argon2idParams argon2id;    // memory_kib, time_cost, parallelism, reserved
+    } params;
 };
 ```
 
-- `AuthAddUser`, `AuthChangePassword` always write Argon2id.
-- `AuthVerify` reads the kind tag and runs the matching KDF. On a
-  successful PBKDF2 verify, it re-hashes the supplied plaintext with
-  Argon2id and overwrites the record in place (lazy migration).
+- `AuthAddUser`, `AuthChangePassword`, and `PasswordHashCreateV2` write
+  Argon2id (`512 KiB / t=3 / p=1` bare-metal, `64 KiB / t=2 / p=1`
+  emulator, bounded by `kArgon2idMaxMemKib = 1024`,
+  `kArgon2idMaxTimeCost = 64`, `kArgon2idMaxParallelism = 16`).
+- `AuthVerify` / `PasswordHashVerifyV2` reads `algorithm`, validates
+  non-zero reserved words and parameter bounds before deriving, and runs
+  constant-time verification. `PasswordHashWrapV1AsV2` +
+  `PasswordHashVerifyAndMigrateV2` re-hash verified legacy PBKDF2 records
+  under Argon2id in place (lazy migration; wrong passwords never mutate
+  the record). Verified on host by `tests/host/test_auth_argon2_v2.cpp`.
 - Wall-clock uniformity is preserved: both code paths run a full
   derivation; the verify wall-clock no longer reveals which KDF a
   given account holds because both timings are within the

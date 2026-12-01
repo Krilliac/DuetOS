@@ -656,12 +656,22 @@ void EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     for (u32 i = 0; i < duetos::security::kPasswordHashBytes; ++i)
         out[off + i] = a.record.hash[i];
     off += duetos::security::kPasswordHashBytes;
-    // Union: 16 bytes. We serialise the raw 16 bytes regardless of
-    // which arm is live; the algorithm tag above tells the reader
-    // how to interpret them.
-    const u8* params_bytes = reinterpret_cast<const u8*>(&a.record.params);
-    for (u32 i = 0; i < 16; ++i)
-        out[off + i] = params_bytes[i];
+    // Union: 16 bytes serialized as 4 explicit little-endian u32 words so
+    // the on-disk format does not depend on host struct layout/endianness.
+    if (a.record.algorithm == duetos::security::PasswordAlgorithm::Argon2id)
+    {
+        StoreU32LE(out + off + 0, a.record.params.argon2id.memory_kib);
+        StoreU32LE(out + off + 4, a.record.params.argon2id.time_cost);
+        StoreU32LE(out + off + 8, a.record.params.argon2id.parallelism);
+        StoreU32LE(out + off + 12, a.record.params.argon2id.reserved);
+    }
+    else
+    {
+        StoreU32LE(out + off + 0, a.record.params.pbkdf2.iterations);
+        StoreU32LE(out + off + 4, a.record.params.pbkdf2.reserved[0]);
+        StoreU32LE(out + off + 8, a.record.params.pbkdf2.reserved[1]);
+        StoreU32LE(out + off + 12, a.record.params.pbkdf2.reserved[2]);
+    }
     off += 16;
     // Metadata.
     StoreU64LE(out + off, a.created_ns);
@@ -679,13 +689,19 @@ void EncodeAccount(const Account& a, u8 out[kAccountSnapshotRecordBytes])
     KASSERT(off == kAccountSnapshotRecordBytes, "auth/persist", "record encoder size drift");
 }
 
-void DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
+bool DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
 {
     a = Account{};
     a.in_use = true;
     for (u32 i = 0; i < kAuthNameMax; ++i)
         a.name[i] = static_cast<char>(in[i]);
-    a.role = static_cast<AuthRole>(in[kAuthNameMax + 0]);
+    a.name[kAuthNameMax - 1] = '\0';
+    if (a.name[0] == '\0')
+        return false;
+    const u8 raw_role = in[kAuthNameMax + 0];
+    if (raw_role > static_cast<u8>(AuthRole::Admin))
+        return false;
+    a.role = static_cast<AuthRole>(raw_role);
     a.has_password = (in[kAuthNameMax + 1] != 0);
     u32 off = kAuthNameMax + 4;
     a.record.version = LoadU32LE(in + off);
@@ -698,10 +714,23 @@ void DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
     for (u32 i = 0; i < duetos::security::kPasswordHashBytes; ++i)
         a.record.hash[i] = in[off + i];
     off += duetos::security::kPasswordHashBytes;
-    u8* params_bytes = reinterpret_cast<u8*>(&a.record.params);
-    for (u32 i = 0; i < 16; ++i)
-        params_bytes[i] = in[off + i];
+    if (a.record.algorithm == duetos::security::PasswordAlgorithm::Argon2id)
+    {
+        a.record.params.argon2id.memory_kib = LoadU32LE(in + off + 0);
+        a.record.params.argon2id.time_cost = LoadU32LE(in + off + 4);
+        a.record.params.argon2id.parallelism = LoadU32LE(in + off + 8);
+        a.record.params.argon2id.reserved = LoadU32LE(in + off + 12);
+    }
+    else
+    {
+        a.record.params.pbkdf2.iterations = LoadU32LE(in + off + 0);
+        a.record.params.pbkdf2.reserved[0] = LoadU32LE(in + off + 4);
+        a.record.params.pbkdf2.reserved[1] = LoadU32LE(in + off + 8);
+        a.record.params.pbkdf2.reserved[2] = LoadU32LE(in + off + 12);
+    }
     off += 16;
+    if (a.has_password && a.record.version != duetos::security::kPasswordRecordV2Version)
+        return false;
     a.created_ns = LoadU64LE(in + off);
     off += 8;
     a.last_login_ns = LoadU64LE(in + off);
@@ -715,6 +744,7 @@ void DecodeAccount(const u8 in[kAccountSnapshotRecordBytes], Account& a)
     a.total_logins = LoadU32LE(in + off);
     off += 4;
     KASSERT(off == kAccountSnapshotRecordBytes, "auth/persist", "record decoder size drift");
+    return true;
 }
 
 u32 CountActiveAccounts()
@@ -786,7 +816,8 @@ bool AuthImportSnapshot(const char* password, const u8* in, u32 in_len)
     Account scratch[kAuthMaxAccounts] = {};
     for (u32 i = 0; i < record_count; ++i)
     {
-        DecodeAccount(plain + i * kAccountSnapshotRecordBytes, scratch[i]);
+        if (!DecodeAccount(plain + i * kAccountSnapshotRecordBytes, scratch[i]))
+            return false;
     }
     // Commit.
     for (u32 i = 0; i < kAuthMaxAccounts; ++i)
