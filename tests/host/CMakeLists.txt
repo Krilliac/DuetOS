@@ -1791,6 +1791,13 @@ target_sources(test_browser_tab_strip PRIVATE
 # (diag/runtime_checker.h, security/{attack_sim,purple_team,gui_fuzz,auth_pentest}.h).
 add_host_test(redteam_purple_contract)
 
+# Phase 3 sticky ever-writable W^X, early CSPRNG canary mixer, boot_pd[0] .text
+# guard / CPUID leaf-7 guard, and CET planner hardening tests.
+add_host_test(wx_sticky_canary)
+target_compile_definitions(test_wx_sticky_canary PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+
 if(Python3_Interpreter_FOUND)
     add_test(
         NAME live_os_ux_security_contract

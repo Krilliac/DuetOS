@@ -1125,7 +1125,7 @@ bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64
     //
     // The kernel's own mapping API (mm::MapPage) mirrors this
     // check; see paging.cpp.
-    if ((flags & kPageWritable) != 0 && (flags & kPageNoExecute) == 0)
+    if ((flags & (kPageWritable | kPageUserEverWritable)) != 0 && (flags & kPageNoExecute) == 0)
     {
         PanicAs("AddressSpaceMapUserPage: W^X violation (writable+exec user page)", flags);
     }
@@ -1240,7 +1240,7 @@ bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64
         u64* pte = WalkToPteIn(as->pml4_virt, virt, &reserve);
         KASSERT(pte != nullptr, "mm/as", "prepared map transaction produced no leaf PTE");
         KASSERT((*pte & kPagePresent) == 0, "mm/as", "map transaction raced an existing PTE");
-        *pte = (frame & kAddrMask) | (flags | kPagePresent);
+        *pte = (frame & kAddrMask) | (UserPteStickyFlagsForMap(flags) | kPagePresent);
         as->regions[as->region_count] = AddressSpaceUserRegion{virt, frame, reservation_token};
         ++as->region_count;
     }
@@ -1631,7 +1631,7 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
     {
         PanicAs("AddressSpaceMapBorrowedRange: flags missing kPageUser", flags);
     }
-    if ((flags & kPageWritable) != 0 && (flags & kPageNoExecute) == 0)
+    if ((flags & (kPageWritable | kPageUserEverWritable)) != 0 && (flags & kPageNoExecute) == 0)
     {
         PanicAs("AddressSpaceMapBorrowedRange: W^X violation", flags);
     }
@@ -1676,7 +1676,7 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
             u64* pte = WalkToPteIn(as->pml4_virt, page_virt, &reserve);
             KASSERT(pte != nullptr, "mm/as", "prepared borrowed-range transaction produced no leaf PTE");
             KASSERT((*pte & kPagePresent) == 0, "mm/as", "borrowed-range transaction raced an existing PTE");
-            *pte = (frames[page] & kAddrMask) | (flags | kPagePresent);
+            *pte = (frames[page] & kAddrMask) | (UserPteStickyFlagsForMap(flags) | kPagePresent);
         }
     }
     KASSERT(reserve.next == reserve.count, "mm/as", "borrowed-range transaction left prepared tables unused");
@@ -1842,7 +1842,7 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         PanicAs("AddressSpaceProtectUserPage: virt outside canonical low half", virt);
     if ((new_flags & kPageUser) == 0)
         PanicAs("AddressSpaceProtectUserPage: flags missing kPageUser", new_flags);
-    if ((new_flags & kPageWritable) != 0 && (new_flags & kPageNoExecute) == 0)
+    if ((new_flags & (kPageWritable | kPageUserEverWritable)) != 0 && (new_flags & kPageNoExecute) == 0)
         PanicAs("AddressSpaceProtectUserPage: W^X violation", new_flags);
     if ((new_flags & kPageGlobal) != 0)
         PanicAs("AddressSpaceProtectUserPage: kPageGlobal on user page", new_flags);
@@ -1874,21 +1874,23 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
         if (pte == nullptr || (*pte & kPagePresent) == 0)
             return false;
-        // SEC-004: a currently writable page may not become executable.
-        const bool granting_exec = (new_flags & kPageNoExecute) == 0;
-        const bool currently_writable = (*pte & kPageWritable) != 0;
-        if (granting_exec && currently_writable)
+        // SEC-004 + sticky W^X: any page currently writable or ever mapped/protected
+        // writable cannot transition to executable (blocks both W->X and RW->RO->RX).
+        if (UserProtectGrantsExecOnEverWritable(*pte, new_flags))
         {
-            new_flags |= kPageNoExecute;
             refused_write_to_exec = true;
         }
-        const u64 frame = *pte & kAddrMask;
-        *pte = frame | (new_flags | kPagePresent);
+        else
+        {
+            const u64 frame = *pte & kAddrMask;
+            *pte = frame | UserPteMergedFlagsForProtect(*pte, new_flags) | kPagePresent;
+        }
     }
     if (refused_write_to_exec)
     {
         KLOG_ONCE_WARN("mm/address_space",
-                       "AddressSpaceProtectUserPage: W^X — refusing W->X transition, kept page non-executable");
+                       "AddressSpaceProtectUserPage: W^X — refusing writable/ever-writable->X transition");
+        return false;
     }
     // Protect downgrades (e.g. RW→RO) leave stale RW entries in
     // peer-CPU TLBs that allow writes through after the PTE was
@@ -2599,6 +2601,47 @@ void AddressSpaceSelfTest()
         AddressSpaceWriteUserMemory(a, kTestVa + 37, write_probe, sizeof(write_probe)))
     {
         PanicAs("self-test: transaction-copy bypassed read-only PTE", kTestVa);
+    }
+    // Sticky W^X: RW -> RO downgrade preserves kPageUserEverWritable and blocks
+    // any subsequent RO -> RX re-enable both in-place and in forked children.
+    if ((AddressSpaceProbePteRaw(a, kTestVa) & kPageUserEverWritable) == 0 ||
+        AddressSpaceProtectUserPage(a, kTestVa, kPagePresent | kPageUser) ||
+        (AddressSpaceProbePteRaw(a, kTestVa) & kPageNoExecute) == 0)
+    {
+        PanicAs("self-test: sticky ever_writable failed to block RW->RO->RX", kTestVa);
+    }
+    {
+        auto fork_r = AddressSpaceFork(a);
+        if (!fork_r)
+        {
+            PanicAs("self-test: AddressSpaceFork failed during sticky W^X check", kTestVa);
+        }
+        AddressSpace* forked = fork_r.value();
+        if ((AddressSpaceProbePteRaw(forked, kTestVa) & kPageUserEverWritable) == 0 ||
+            AddressSpaceProtectUserPage(forked, kTestVa, kPagePresent | kPageUser) ||
+            (AddressSpaceProbePteRaw(forked, kTestVa) & kPageNoExecute) == 0)
+        {
+            AddressSpaceRelease(forked);
+            PanicAs("self-test: forked child bypassed sticky ever_writable", kTestVa);
+        }
+        AddressSpaceRelease(forked);
+    }
+    constexpr u64 kCleanRxVa = kTestVa + kPageSize;
+    if (auto rx_frame_r = AllocateFrame(); !rx_frame_r)
+    {
+        PanicAs("self-test: AllocateFrame failed for clean RX check", kCleanRxVa);
+    }
+    else
+    {
+        const PhysAddr rx_frame = rx_frame_r.value();
+        if (!AddressSpaceMapUserPage(a, kCleanRxVa, rx_frame, kPagePresent | kPageUser) ||
+            (AddressSpaceProbePteRaw(a, kCleanRxVa) & kPageUserEverWritable) != 0 ||
+            !AddressSpaceProtectUserPage(a, kCleanRxVa, kPagePresent | kPageUser | kPageNoExecute) ||
+            !AddressSpaceProtectUserPage(a, kCleanRxVa, kPagePresent | kPageUser) ||
+            !AddressSpaceUnmapUserPage(a, kCleanRxVa))
+        {
+            PanicAs("self-test: never-writable RX->RO->RX transition regressed", kCleanRxVa);
+        }
     }
 
     // A sparse reservation must exclude every generic mapper, accept only
