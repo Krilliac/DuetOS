@@ -2,6 +2,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/traps.h"
 #include "core/panic.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
@@ -100,6 +101,9 @@ struct NetState
     mm::PhysAddr rx_frame_phys[kRxFrames];
     mm::PhysAddr rx_buffer_phys[contract::kRxSlots];
     u8* rx_buffer_virt[contract::kRxSlots];
+    sched::WaitQueue rx_wait;
+    u8 irq_vector;
+    u64 irq_notifications;
 };
 
 constinit NetState g_net = {
@@ -132,6 +136,9 @@ constinit NetState g_net = {
     .rx_frame_phys = {},
     .rx_buffer_phys = {},
     .rx_buffer_virt = {},
+    .rx_wait = {},
+    .irq_vector = 0,
+    .irq_notifications = 0,
 };
 
 bool WritePciCommand(pci::DeviceAddress address, u16 safe_command, bool bus_master_enabled)
@@ -340,6 +347,8 @@ void ClearRuntimeFields(NetState& state)
         state.rx_buffer_phys[i] = mm::kNullFrame;
         state.rx_buffer_virt[i] = nullptr;
     }
+    state.irq_vector = 0;
+    state.irq_notifications = 0;
 }
 
 bool SetBusMaster(NetState& state, bool enabled)
@@ -651,6 +660,12 @@ u32 DrainRx(NetState& state, u32 budget)
     return processed;
 }
 
+void VirtioNetIrqHandler()
+{
+    __atomic_fetch_add(&g_net.irq_notifications, 1ULL, __ATOMIC_RELAXED);
+    sched::WaitQueueWakeAll(&g_net.rx_wait);
+}
+
 void RxPollEntry(void* context)
 {
     auto* const state = static_cast<NetState*>(context);
@@ -667,13 +682,17 @@ void RxPollEntry(void* context)
             continue;
         if (!driver_lifetime::DriverWorkerLeaseShouldRun(&state->rx_worker, generation))
             break;
-        sched::SchedSleepTicks(kRxPollSleepTicks);
+        if (state->irq_vector != 0)
+            (void)sched::WaitQueueBlockTimeout(&state->rx_wait, kRxPollSleepTicks);
+        else
+            sched::SchedSleepTicks(kRxPollSleepTicks);
     }
     (void)driver_lifetime::DriverWorkerLeaseAcknowledge(&state->rx_worker, generation);
 }
 
 bool WaitForJoins(NetState& state, u64 worker_generation)
 {
+    sched::WaitQueueWakeAll(&state.rx_wait);
     bool worker_joined = worker_generation == 0;
     bool operations_drained = false;
     for (u32 waited = 0; waited <= contract::kJoinBudgetTicks; ++waited)
@@ -683,6 +702,7 @@ bool WaitForJoins(NetState& state, u64 worker_generation)
         operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
         if (worker_joined && operations_drained)
             return true;
+        sched::WaitQueueWakeAll(&state.rx_wait);
         if (waited != contract::kJoinBudgetTicks)
             sched::SchedSleepTicks(1);
     }
@@ -721,9 +741,13 @@ contract::TeardownProof StopHardwareAndDisarm(NetState& state, bool joins_comple
     proof.worker_joined = joins_complete;
     proof.operations_drained = driver_lifetime::DriverOperationGatePinCount(&state.operations) == 0;
     proof.stack_unbound = stack_unbound;
-    // Polling is the only completion path, so joining the exact worker is the
-    // interrupt-equivalent stop. Clear BME before the device reset, then
-    // require both independent read-back proofs before releasing DMA.
+    if (state.irq_vector != 0)
+    {
+        arch::IrqInstall(state.irq_vector, nullptr);
+        state.irq_vector = 0;
+    }
+    // Clear BME before the device reset, then require both independent
+    // read-back proofs before releasing DMA.
     proof.bus_master_disabled = SetBusMaster(state, false);
     proof.device_reset = ResetDevice(state);
     if (proof.device_reset && proof.bus_master_disabled)
@@ -949,6 +973,13 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
         return false;
     }
 
+    VirtioQueue* const irq_queues[1] = {&g_net.rxq};
+    g_net.irq_vector = VirtioBindQueuesMsix(&g_net.layout, irq_queues, 1, VirtioNetIrqHandler);
+    if (g_net.irq_vector != 0)
+        KLOG_INFO_V("drivers/virtio/net", "MSI-X bound; RX IRQ-wake armed, vector", static_cast<u64>(g_net.irq_vector));
+    else
+        KLOG_INFO("drivers/virtio/net", "MSI-X unavailable — RX polling mode");
+
     VirtioNetActivation activation{};
     if (!ReadActivation(g_net, wanted_features, &activation))
     {
@@ -1027,6 +1058,15 @@ bool VirtioNetRestart(pci::DeviceAddress expected_address, u32 iface_index, Virt
 bool VirtioNetTransmit(const void* frame, u32 len)
 {
     return SendFrame(g_net, frame, len);
+}
+
+bool VirtioNetIsStaged(pci::DeviceAddress addr)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+    const bool staged =
+        g_net.transport_staged && contract::SameDeviceAddress(g_net.transport_fingerprint.address, addr);
+    sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+    return staged;
 }
 
 bool VirtioNetQuiesce()

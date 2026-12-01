@@ -529,18 +529,16 @@ In rough priority:
 
 ## Drivers
 
-### Audio — real-hardware audible + per-producer cursors
+### Audio — real-hardware audible validation
 
-- **Residual:** (1) real-hardware audible validation (no HW in
-  CI — the QEMU smoke proves the routed-codec DMA path:
-  `[audio-selftest] DMA LPIB advanced (routed, audible path)`);
-  (2) per-producer write cursors — today producers all choose
-  their own `frame_offset` and the additive `WritePcmS16Stereo`
-  path composes (saturating-add) when two writes hit the same
-  offset, but staggered-offset multi-stream needs a per-producer
-  cursor table anchored ahead of LPIB. (Saturating-add mixer +
-  explicit `WritePcmS16StereoOverwrite` for fill-the-buffer
-  producers landed.)
+- **Residual:** real-hardware audible validation (no HW in CI —
+  the QEMU smoke proves the routed-codec DMA path:
+  `[audio-selftest] DMA LPIB advanced (routed, audible path)`).
+  (LPIB-anchored per-producer write-cursor table `AudioCursorTable`
+  with `AcquireProducer` / `WritePcmProducer`, underrun catch-up,
+  stale-horizon clearing, saturating-add mixer, explicit
+  `WritePcmS16StereoOverwrite`, and HDA ADC capture routing helpers
+  `FindFirstInputPath` / `ConfigureInputPath` all landed.)
 - **Owner:** `kernel/drivers/audio/`,
   `kernel/subsystems/audio/`.
 
@@ -1470,21 +1468,18 @@ are ABI — do not reuse retired numbers.
 The kernel-side primitive is in tree for each; what's missing is
 the per-call wiring.
 
-### VirtIO — per-class polish
+### VirtIO — console multiport (residual)
 
-- **Lands:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
-  control-queue protocol); virtio-balloon inflate/deflate policy
-  (the "when do we agree to give up memory?" half — spec
-  dispatch is straightforward); virtio-input statusq for LED /
-  force-feedback delivery (eventq + EV_REL + EV_ABS already
-  landed — virtio-tablet absolute coordinates are converted to
-  `MousePacket` deltas at the driver boundary so the unified
-  one-source-of-truth pointer API stays intact);
-  IRQ wire-up across rng/net/console/balloon/input — virtio-blk
-  landed MSI-X IRQ completion + 10 in-flight request slots
-  (2026-06-10); the transport helper (`VirtioQueueMsixVectorSet`)
-  and the BME enable are shared, so per-class wire-up is now the
-  thin part. (Every per-class probe v0 + RX/TX poll tasks landed.)
+- **Residual:** virtio-console multiport (`VIRTIO_CONSOLE_F_MULTIPORT` +
+  control-queue protocol) if a multi-channel host pipe workload
+  appears. (Per-class MSI-X IRQ wiring across `blk`, `net`, `rng`,
+  `console`, `input`, and `balloon` via shared `VirtioBindQueuesMsix`
+  with polling fallback and self-healing chunk-wakeup used-ring
+  drain; `virtio-input` `statusq` LED delivery for Num/Caps/Scroll
+  Lock plus `EV_REL` + `EV_ABS` tablet delta translation;
+  `virtio-balloon` reserve-floor inflate/deflate policy and PFN
+  dispatch; and `VirtioPciParkUnclaimed` `FAILED` + BME-off parking
+  for unclaimed classes all landed.)
 
 ---
 

@@ -248,6 +248,33 @@ inline constexpr u16 kAmpPayloadSetOutBothMid = 0xB040;
 /// Pin-widget control payload — output enable bit only.
 inline constexpr u8 kPinPayloadOutputEnable = 0x40;
 
+/// Pin-widget control payload — input enable bit only (HDA spec §7.3.3.13).
+inline constexpr u8 kPinPayloadInputEnable = 0x20;
+
+/// Common input-amplifier payload — set input amp, both channels, un-muted,
+/// gain index 0x20.
+inline constexpr u16 kAmpPayloadSetInBothMid = 0x7020;
+
+/// Best-effort input/capture routing tuple selected from the codec inventory.
+struct InputPath
+{
+    u8 codec;
+    u8 adc_node;
+    u8 pin_node;
+    HdaDefaultDevice target;
+};
+
+/// Find the first input/capture path the codec walker discovered:
+/// prefer MicIn, then LineIn, then Aux, paired with the first ADC node
+/// recorded on the same codec.
+::duetos::core::Result<InputPath> FindFirstInputPath();
+
+/// Stitched input-path bring-up — programs the ADC converter format, un-mutes
+/// the pin and ADC input amplifiers, enables pin input, and binds the ADC to
+/// `stream_tag` channel 0.
+::duetos::core::Result<void> ConfigureInputPath(const AudioControllerInfo& a, u8 codec, u8 adc_node, u8 pin_node,
+                                                u8 stream_tag, u16 format);
+
 /// Verb-encoder self-test — exercises EncodeVerb (12+8 form) and
 /// EncodeVerb16 (4+16 form) against canonical inputs and asserts
 /// the bit layout matches HDA spec §7.3. Cheap and runs once at
