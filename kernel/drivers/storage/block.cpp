@@ -411,6 +411,16 @@ void BlockOwnedRegionAdd(u32 handle, u64 first_lba, u64 count, const char* tag)
         AddOneRegion(parent, parent_lba, count, tag);
 }
 
+u64 BlockOwnedRegionSnapshot()
+{
+    return g_owned_registry.region_count;
+}
+
+void BlockOwnedRegionRollback(u64 snapshot)
+{
+    TruncateOwnedRegions(snapshot);
+}
+
 bool DiskRegionIsOwned(u32 handle, u64 lba, u32 count)
 {
     return g_owned_registry.IsOwned(handle, lba, static_cast<u64>(count));
@@ -494,7 +504,8 @@ i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
     const BlockDesc& d = g_devices[handle].desc;
     if (d.ops->write == nullptr)
         return -1;
-    if (lba >= d.sector_count || lba + count > d.sector_count)
+    // Subtractive bound: mirror BlockDeviceRead / BlockDeviceDiscard's overflow guard.
+    if (lba >= d.sector_count || count > d.sector_count - lba)
         return -1;
 
     // Write-guard consultation. Runs before dispatch so the

@@ -155,5 +155,41 @@ int main()
         EXPECT_FALSE(reg.IsOwned(999u, 0, 16));
     }
 
+    // ---- Installer-style multi-region snapshot & rollback on failure.
+    {
+        OwnedWriteRegistry reg{};
+        reg.mode = kModeDeny;
+        constexpr u32 kPreExisting = 1u;
+        constexpr u32 kTargetDisk = 10u;
+        constexpr u32 kEspPart = 11u;
+        constexpr u32 kSysPart = 12u;
+        constexpr u32 kCrashPart = 13u;
+
+        EXPECT_TRUE(reg.Add(kPreExisting, 0, 2048, "boot-ram"));
+        const u64 snap = reg.region_count;
+
+        // Speculative installer registrations (whole disk + 3 partitions).
+        EXPECT_TRUE(reg.Add(kTargetDisk, 0, 204800, "installer-target"));
+        EXPECT_TRUE(reg.Add(kEspPart, 0, 65536, "installer-esp"));
+        EXPECT_TRUE(reg.Add(kSysPart, 0, 100000, "installer-system"));
+        EXPECT_TRUE(reg.Add(kCrashPart, 0, 32768, "installer-crashdump"));
+        EXPECT_EQ(reg.CheckWrite(kTargetDisk, 0, 1), OwnedWriteVerdict::Allowed);
+        EXPECT_EQ(reg.CheckWrite(kEspPart, 0, 1), OwnedWriteVerdict::Allowed);
+
+        // Simulated Install() failure: roll back to snapshot.
+        reg.Truncate(snap);
+        EXPECT_EQ(reg.region_count, snap);
+        // Pre-existing region remains intact; all speculative regions are denied.
+        EXPECT_EQ(reg.CheckWrite(kPreExisting, 0, 1), OwnedWriteVerdict::Allowed);
+        EXPECT_EQ(reg.CheckWrite(kTargetDisk, 0, 1), OwnedWriteVerdict::DeniedUnowned);
+        EXPECT_EQ(reg.CheckWrite(kEspPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
+        EXPECT_EQ(reg.CheckWrite(kSysPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
+        EXPECT_EQ(reg.CheckWrite(kCrashPart, 0, 1), OwnedWriteVerdict::DeniedUnowned);
+        // Rollback with snap > current count is a safe no-op.
+        reg.Truncate(snap + 99u);
+        EXPECT_EQ(reg.region_count, snap);
+        EXPECT_TRUE(reg.IsOwned(kPreExisting, 0, 2048));
+    }
+
     return duetos_host_test::finish_main("owned_write_registry");
 }

@@ -366,9 +366,23 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
 
     // All preconditions and layout checks have passed, and the caller
     // already verified the operator's literal "INSTALL" confirmation.
-    // Register the target disk with the block-layer owned-write
-    // chokepoint before laying down the GPT so ownedwrite=advisory|deny
-    // permits GptInitDisk and subsequent partition formatting.
+    // Snapshot the owned-write registry and guard all speculative
+    // installer registrations with RAII rollback so any failure before
+    // Install() finishes leaves zero permanent whole-disk allow-list
+    // entries behind (Hardware-Safety.md).
+    struct OwnedRegionRollbackGuard
+    {
+        u64 snap;
+        bool active;
+        ~OwnedRegionRollbackGuard()
+        {
+            if (active)
+                storage::BlockOwnedRegionRollback(snap);
+        }
+        void Commit() { active = false; }
+    };
+    OwnedRegionRollbackGuard owned_guard{storage::BlockOwnedRegionSnapshot(), true};
+
     storage::BlockOwnedRegionAdd(block_handle, 0, disk_sectors, "installer-target");
 
     if (!gpt::GptInitDisk(block_handle, disk_sectors, disk_guid, specs, 3))
@@ -540,6 +554,7 @@ Status Install(u32 block_handle, bool use_duetfs_system, Report* out_report)
     out_report->crashdump_last_lba = crash_last;
     out_report->staged_slot = static_cast<u32>(staged);
 
+    owned_guard.Commit();
     core::Log(core::LogLevel::Info, "fs/installer", "Install: complete");
     return Status::Ok;
 }
