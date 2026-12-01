@@ -7,8 +7,8 @@
 > context that doesn't sleep
 >
 > **Maturity:** v0 — KObject base + handle table + concrete primitives
-> (Mutex / Event / Semaphore / Mailbox / Waitable / File / IOCP) live;
-> named-kobject + named-pipe namespaces wired
+> (Mutex / Event / Semaphore / Mailbox / Waitable / File / IOCP) +
+> kernel-owned pipe pool live; named-kobject + named-pipe namespaces wired
 
 ## Overview
 
@@ -122,11 +122,34 @@ same kernel object.
 - LRU eviction on capacity; no permission gating yet, no
   hierarchical `Global\` vs `Local\` distinction yet.
 
+### Kernel Pipe Pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h))
+
+- Kernel-owned 16-slot pool of 4 KiB byte-stream ring buffers under
+  `namespace duetos::ipc` (`kernel/ipc/pipe_pool.{h,cpp}`), shared by
+  Linux `pipe(2)` / `pipe2(2)` / `splice(2)` / `tee(2)` / `vmsplice(2)`,
+  Win32 `CreatePipe` / `CreateNamedPipe`, kernel VFS pipe routing
+  (`kernel/fs/file_route.cpp`), named pipes (`kernel/ipc/named_pipes.cpp`),
+  and loopback stream sockets (`kernel/net/socket.cpp`).
+- Satisfies [Subsystem Isolation](Subsystem-Isolation.md) Rules 5 & 6:
+  neither Win32 nor Linux reaches into the other subsystem's pipe code;
+  both call `duetos::ipc::Pipe*` directly (enforced by
+  `tools/test/test-subsystem-isolation-pipe-contract.py`).
+- Guarded by `g_pipe_lock` (IRQ-save `sync::SpinLock`, lockdep class
+  `sync::kLockClassPipePool`). Canonical lock order:
+  `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched`;
+  never held across heap allocation/free, user copies, or blocking waits.
+- `PipeAlloc` initialises `read_refs = 1` and `write_refs = 1`. Blocking
+  and copy paths acquire an internal `PipePin` so slot teardown waits
+  until in-flight operations unwind; waits use monotonic predicate epochs
+  (`read_sequence` / `write_sequence`) paired with sequence-linearized
+  cancellable waits (enforced by
+  `tools/test/test-linux-pipe-wait-cancellation-contract.py`).
+
 ### Named pipes ([`named_pipes.h`](../../kernel/ipc/named_pipes.h))
 
 - Translates `\\.\pipe\<name>` registrations to a slot in the
-  kernel pipe pool (`kernel/subsystems/linux/syscall_pipe.cpp`),
-  reusing the existing pipe primitive for the data path.
+  kernel-owned pipe pool ([`pipe_pool.h`](../../kernel/ipc/pipe_pool.h)),
+  reusing the shared pipe primitive for the data path.
 - One instance per name in v0; duplex access rejected at the
   syscall boundary (would need two pool slots).
 - Server-side close clears the registry entry so future
@@ -207,6 +230,10 @@ fault-domain helper, not recurse.
 - **Handle-table lock**: each `HandleTable` carries its own
   `SpinLock`. Cross-process duplicate takes both locks in canonical
   address order to avoid the symmetric-deadlock pair.
+- **Pipe-pool lock**: `g_pipe_lock` (`kernel/ipc/pipe_pool.cpp`,
+  `sync::kLockClassPipePool`) serialises the 16-slot shared pipe pool.
+  `named_pipes::g_table_lock → kLockClassPipePool → kLockClassSched` is
+  the only legal nesting order.
 - **Object-internal locks**: each primitive owns its own mutex /
   condvar pair (KMutex's `wait_queue`, KMailbox's `not_full` /
   `not_empty`, KSemaphore's `cond`). Use the object API; do **not**

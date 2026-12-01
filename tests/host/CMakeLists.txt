@@ -163,6 +163,18 @@ add_test(
 )
 
 add_test(
+    NAME subsystem_isolation_pipe_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-subsystem-isolation-pipe-contract.py"
+)
+
+add_test(
+    NAME linux_pipe_wait_cancellation_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-pipe-wait-cancellation-contract.py"
+)
+
+add_test(
     NAME win32_syscall_numbers
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-syscall-numbers.py"
@@ -1134,3 +1146,11 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# Kernel-owned shared IPC pipe pool (Subsystem Isolation Rule 5): exercises
+# ring wrap-around, 4 KiB capacity bounds, EOF/EPIPE, refcount symmetry,
+# 16-slot cap & reuse, splice/tee, cancellation, and pin-deferred teardown.
+add_host_test(pipe_pool)
+target_compile_definitions(test_pipe_pool PRIVATE DUETOS_HOST_TEST=1)
+target_sources(test_pipe_pool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
+target_link_libraries(test_pipe_pool PRIVATE Threads::Threads)

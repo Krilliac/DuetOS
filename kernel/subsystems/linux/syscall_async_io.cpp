@@ -43,6 +43,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/kfile.h"
+#include "ipc/pipe_pool.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -985,11 +986,11 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
         ready = (interest_mask & (kEPOLLIN | kEPOLLOUT));
         break;
     case 3: // pipe-read
-        if ((interest_mask & kEPOLLIN) && PipeReadReady(slot.first_cluster))
+        if ((interest_mask & kEPOLLIN) && ::duetos::ipc::PipeReadReady(slot.first_cluster))
             ready |= kEPOLLIN;
         break;
     case 4: // pipe-write
-        if ((interest_mask & kEPOLLOUT) && PipeWriteReady(slot.first_cluster))
+        if ((interest_mask & kEPOLLOUT) && ::duetos::ipc::PipeWriteReady(slot.first_cluster))
             ready |= kEPOLLOUT;
         break;
     case 5: // eventfd

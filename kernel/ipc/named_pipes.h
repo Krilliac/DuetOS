@@ -16,7 +16,7 @@
  *   client: HANDLE h = CreateFileW(L"\\\\.\\pipe\\foo", ...);
  *
  * The two handles read/write a shared 4 KiB ring backed by the
- * existing kernel pipe pool (kernel/subsystems/linux/syscall_pipe.cpp).
+ * kernel-owned pipe pool (kernel/ipc/pipe_pool.cpp).
  * This file owns only the name → pool-slot mapping. The pipe pool
  * already supplies blocking reads/writes + EOF/EPIPE on opposite-
  * end close.

@@ -138,6 +138,7 @@ inline constexpr LockClass kLockClassMax = 256;
 ///   2a. kLockClassGuiSendService (GUI send endpoint/call/wait state)
 ///   2b. kLockClassGuiSendTransaction (nested GUI send transition table)
 ///   3.  kLockClassKObject       (IPC object refcount ledger)
+///   3a. kLockClassPipePool      (IPC shared pipe pool)
 ///   4.  kLockClassKStack        (kernel-stack arena)
 ///   5.  kLockClassFat32         (FAT32 driver mutex)
 ///   5a. kLockClassExfat         (exFAT driver mutex)
@@ -238,10 +239,19 @@ inline constexpr LockClass kLockClassGuiSendTransaction = 0x0E;
 /// shape, same acquire ordering (BELOW scheduler / kobject, ABOVE any
 /// future per-device queue lock).
 inline constexpr LockClass kLockClassExfat = 0x0F;
+/// Shared kernel pipe pool (`ipc/pipe_pool.cpp::g_pipe_lock`). Serialises
+/// pool slot allocation, read/write end refcounts, ring buffer transfers,
+/// readiness probes, and splice/tee. Acquire ordering: BELOW
+/// `ipc/named_pipes.cpp::g_table_lock` (`NamedPipeConnectClient` retains an
+/// opposite end while holding the registry lock) and ABOVE `kLockClassSched`
+/// (`WaitQueueWake*` runs while `g_pipe_lock` is held). Never held across
+/// heap allocation/free, user copies, or blocking waits.
+inline constexpr LockClass kLockClassPipePool = 0x10;
 
 static_assert(kLockClassGuiSendService != kLockClassGuiSendTransaction);
 static_assert(kLockClassGuiSendService != kLockClassUnclassified);
 static_assert(kLockClassGuiSendTransaction != kLockClassUnclassified);
+static_assert(kLockClassPipePool != kLockClassUnclassified);
 
 /// Maximum simultaneous holders per CPU. A code path that acquires
 /// more than this many locks at once trips a warning and lockdep

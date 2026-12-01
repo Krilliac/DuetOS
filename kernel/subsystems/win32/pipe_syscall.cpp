@@ -8,9 +8,9 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "fs/file_route.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "proc/process.h"
-#include "subsystems/linux/syscall_pipe.h"
 
 namespace duetos::subsystems::win32
 {
@@ -79,7 +79,7 @@ void DoWin32CreatePipe(arch::TrapFrame* frame)
     // Allocate pool slot. PipeAlloc initialises both refcounts
     // to 1 so the read-end / write-end seats below land at the
     // right starting refcount.
-    const i32 pool_idx = ::duetos::subsystems::linux::internal::PipeAlloc();
+    const i32 pool_idx = ::duetos::ipc::PipeAlloc();
     if (pool_idx < 0)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, read_reservation);
@@ -103,11 +103,11 @@ void DoWin32CreatePipe(arch::TrapFrame* frame)
         if (read_handle != 0)
             (void)::duetos::fs::routing::CloseForProcess(proc, read_handle);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(pool_idx));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_idx));
         if (write_handle != 0)
             (void)::duetos::fs::routing::CloseForProcess(proc, write_handle);
         else
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(pool_idx));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(pool_idx));
         frame->rax = kBadResult;
         return;
     }
