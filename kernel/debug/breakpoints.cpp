@@ -416,12 +416,14 @@ const char* const kUnsafeSubstrings[] = {
 // row whose demangled name contains any of the curated tokens.
 // Called from BpInit (after the lock is held). Idempotent —
 // safe to call multiple times; subsequent calls reset the table.
-void PopulateUnsafeRanges()
+// Returns true when symbols were present and sets *out_count so the
+// caller can emit KLOG lines after releasing g_lock.
+bool PopulateUnsafeRanges(usize* out_count)
 {
     g_unsafe_count = 0;
     const u64 total = core::SymbolTableSize();
     if (total == 0)
-        return; // stage-1 build with no embedded symbols
+        return false; // stage-1 build with no embedded symbols
     constexpr u32 kSubstringCount = sizeof(kUnsafeSubstrings) / sizeof(kUnsafeSubstrings[0]);
 
     const auto* entries = core::g_duetos_symtab_entries;
@@ -443,16 +445,9 @@ void PopulateUnsafeRanges()
             }
         }
     }
-    KLOG_INFO_V("debug/bp", "unsafe-zone ranges populated: count=", g_unsafe_count);
-    if (g_unsafe_count == kMaxUnsafeRanges)
-    {
-        // Hitting the cap means the curated substring list matched
-        // more symbols than the table can hold; some critical paths
-        // are unprotected at install time. The re-entrancy guard
-        // still backstops them, but operators should bump the cap
-        // in a follow-up slice.
-        KLOG_WARN("debug/bp", "unsafe-zone table FULL — some critical paths unprotected at install time");
-    }
+    if (out_count != nullptr)
+        *out_count = g_unsafe_count;
+    return true;
 }
 
 bool InUnsafeRange(u64 va) /* MUST hold g_lock */
@@ -469,41 +464,58 @@ bool InUnsafeRange(u64 va) /* MUST hold g_lock */
 
 void BpInit()
 {
-    sync::SpinLockGuard g(g_lock);
-    if (g_inited)
-        return;
-    for (auto& e : g_sw_table)
+    bool populated_unsafe = false;
+    usize unsafe_count = 0;
     {
-        e.id = 0;
-        e.wq = sched::WaitQueue{};
-        e.stopped_task_id = 0;
-        e.stopped_frame = nullptr;
-        e.stopped_as = nullptr;
+        sync::SpinLockGuard g(g_lock);
+        if (g_inited)
+            return;
+        for (auto& e : g_sw_table)
+        {
+            e.id = 0;
+            e.wq = sched::WaitQueue{};
+            e.stopped_task_id = 0;
+            e.stopped_frame = nullptr;
+            e.stopped_as = nullptr;
+        }
+        for (auto& e : g_hw_table)
+        {
+            e.id = 0;
+            e.wq = sched::WaitQueue{};
+            e.stopped_task_id = 0;
+            e.stopped_frame = nullptr;
+            e.stopped_as = nullptr;
+        }
+        g_next_id = 1;
+        g_reinsert.pending = false;
+        g_stepping.task_id = 0;
+        g_stepping.bp_id = 0;
+        // Clear the DR state to a known baseline. All slots disabled,
+        // MBS bit set (required by the architecture), DR6 reset to
+        // its power-on value so stale status bits don't surface as
+        // phantom hits.
+        dr::WriteDr7(dr::kDr7Mbs);
+        dr::WriteDr0(0);
+        dr::WriteDr1(0);
+        dr::WriteDr2(0);
+        dr::WriteDr3(0);
+        dr::WriteDr6(dr::kDr6InitValue);
+        populated_unsafe = PopulateUnsafeRanges(&unsafe_count);
+        g_inited = true;
     }
-    for (auto& e : g_hw_table)
+    if (populated_unsafe)
     {
-        e.id = 0;
-        e.wq = sched::WaitQueue{};
-        e.stopped_task_id = 0;
-        e.stopped_frame = nullptr;
-        e.stopped_as = nullptr;
+        KLOG_INFO_V("debug/bp", "unsafe-zone ranges populated: count=", unsafe_count);
+        if (unsafe_count == kMaxUnsafeRanges)
+        {
+            // Hitting the cap means the curated substring list matched
+            // more symbols than the table can hold; some critical paths
+            // are unprotected at install time. The re-entrancy guard
+            // still backstops them, but operators should bump the cap
+            // in a follow-up slice.
+            KLOG_WARN("debug/bp", "unsafe-zone table FULL — some critical paths unprotected at install time");
+        }
     }
-    g_next_id = 1;
-    g_reinsert.pending = false;
-    g_stepping.task_id = 0;
-    g_stepping.bp_id = 0;
-    // Clear the DR state to a known baseline. All slots disabled,
-    // MBS bit set (required by the architecture), DR6 reset to
-    // its power-on value so stale status bits don't surface as
-    // phantom hits.
-    dr::WriteDr7(dr::kDr7Mbs);
-    dr::WriteDr0(0);
-    dr::WriteDr1(0);
-    dr::WriteDr2(0);
-    dr::WriteDr3(0);
-    dr::WriteDr6(dr::kDr6InitValue);
-    PopulateUnsafeRanges();
-    g_inited = true;
     KLOG_INFO("debug/bp", "breakpoint subsystem online");
 }
 
@@ -530,48 +542,50 @@ usize BpUnsafeRangesList(BpUnsafeRange* out, usize cap)
 
 void BpTeardown()
 {
-    sync::SpinLockGuard g(g_lock);
-    if (!g_inited)
-        return;
-    // Disarm all hardware breakpoint slots — DR7 to MBS-only with
-    // every L0..L3 / G0..G3 enable bit cleared, then zero each
-    // address register so a stale virtual address can't survive an
-    // accidental DR7 re-enable. Mirrors the BpInit baseline.
-    dr::WriteDr7(dr::kDr7Mbs);
-    dr::WriteDr0(0);
-    dr::WriteDr1(0);
-    dr::WriteDr2(0);
-    dr::WriteDr3(0);
-    // Drop every software / hardware table entry. Software
-    // breakpoints leave behind int3 patches in the .text bytes
-    // they targeted; the table loses the original-byte record
-    // here, so a later BpInit + new install at the same VA would
-    // observe an int3 in place of the original instruction. v0
-    // accepts that — restartable breakpoints are a debugger-only
-    // surface and the operator is expected to manually
-    // unregister the old IDs first via BpRemove. Real Linux's
-    // perf_event subsystem has the same caveat.
-    for (auto& e : g_sw_table)
     {
-        e.id = 0;
-        e.wq = sched::WaitQueue{};
-        e.stopped_task_id = 0;
-        e.stopped_frame = nullptr;
-        e.stopped_as = nullptr;
+        sync::SpinLockGuard g(g_lock);
+        if (!g_inited)
+            return;
+        // Disarm all hardware breakpoint slots — DR7 to MBS-only with
+        // every L0..L3 / G0..G3 enable bit cleared, then zero each
+        // address register so a stale virtual address can't survive an
+        // accidental DR7 re-enable. Mirrors the BpInit baseline.
+        dr::WriteDr7(dr::kDr7Mbs);
+        dr::WriteDr0(0);
+        dr::WriteDr1(0);
+        dr::WriteDr2(0);
+        dr::WriteDr3(0);
+        // Drop every software / hardware table entry. Software
+        // breakpoints leave behind int3 patches in the .text bytes
+        // they targeted; the table loses the original-byte record
+        // here, so a later BpInit + new install at the same VA would
+        // observe an int3 in place of the original instruction. v0
+        // accepts that — restartable breakpoints are a debugger-only
+        // surface and the operator is expected to manually
+        // unregister the old IDs first via BpRemove. Real Linux's
+        // perf_event subsystem has the same caveat.
+        for (auto& e : g_sw_table)
+        {
+            e.id = 0;
+            e.wq = sched::WaitQueue{};
+            e.stopped_task_id = 0;
+            e.stopped_frame = nullptr;
+            e.stopped_as = nullptr;
+        }
+        for (auto& e : g_hw_table)
+        {
+            e.id = 0;
+            e.wq = sched::WaitQueue{};
+            e.stopped_task_id = 0;
+            e.stopped_frame = nullptr;
+            e.stopped_as = nullptr;
+        }
+        g_next_id = 1;
+        g_reinsert.pending = false;
+        g_stepping.task_id = 0;
+        g_stepping.bp_id = 0;
+        g_inited = false;
     }
-    for (auto& e : g_hw_table)
-    {
-        e.id = 0;
-        e.wq = sched::WaitQueue{};
-        e.stopped_task_id = 0;
-        e.stopped_frame = nullptr;
-        e.stopped_as = nullptr;
-    }
-    g_next_id = 1;
-    g_reinsert.pending = false;
-    g_stepping.task_id = 0;
-    g_stepping.bp_id = 0;
-    g_inited = false;
     KLOG_INFO("debug/bp", "breakpoint subsystem offline");
 }
 
@@ -593,43 +607,63 @@ BreakpointId BpInstallSoftware(u64 kernel_va, bool suspend_on_hit, BpError* err,
         set_err(BpError::SmpUnsupported);
         return kBpIdNone;
     }
-    sync::SpinLockGuard g(g_lock);
-    const bool allow_unsafe = (static_cast<u8>(flags) & static_cast<u8>(BpInstallFlags::AllowUnsafe)) != 0;
-    if (!allow_unsafe && InUnsafeRange(kernel_va))
+    bool unsafe_refused = false;
+    u32 installed_id = 0;
+    BpError outcome = BpError::None;
+    {
+        sync::SpinLockGuard g(g_lock);
+        const bool allow_unsafe = (static_cast<u8>(flags) & static_cast<u8>(BpInstallFlags::AllowUnsafe)) != 0;
+        if (!allow_unsafe && InUnsafeRange(kernel_va))
+        {
+            unsafe_refused = true;
+            outcome = BpError::UnsafeZone;
+        }
+        else if (FindSwByAddr(kernel_va) != nullptr)
+        {
+            outcome = BpError::InvalidAddress; // already installed
+        }
+        else
+        {
+            BpEntry* slot = AllocSwSlot();
+            if (slot == nullptr)
+            {
+                outcome = BpError::TableFull;
+            }
+            else
+            {
+                slot->id = g_next_id++;
+                slot->kind = BpKind::Software;
+                slot->len = BpLen::One;
+                slot->hw_slot = 0xFF;
+                slot->suspend_on_hit = suspend_on_hit;
+                slot->address = kernel_va;
+                slot->owner_pid = 0; // SW BPs are kernel-scope only in phase 2a
+                slot->orig_byte = PeekByte(kernel_va);
+                slot->hit_count = 0;
+                slot->wq = sched::WaitQueue{};
+                slot->stopped_task_id = 0;
+                slot->stopped_frame = nullptr;
+                slot->stopped_as = nullptr;
+                slot->on_hit = on_hit;
+                PokeByte(kernel_va, 0xCC);
+                installed_id = slot->id;
+            }
+        }
+    }
+    if (unsafe_refused)
     {
         KLOG_WARN_V("debug/bp", "SW BP refused (unsafe zone) addr=", kernel_va);
         set_err(BpError::UnsafeZone);
         return kBpIdNone;
     }
-    if (FindSwByAddr(kernel_va) != nullptr)
+    if (outcome != BpError::None)
     {
-        set_err(BpError::InvalidAddress); // already installed
+        set_err(outcome);
         return kBpIdNone;
     }
-    BpEntry* slot = AllocSwSlot();
-    if (slot == nullptr)
-    {
-        set_err(BpError::TableFull);
-        return kBpIdNone;
-    }
-    slot->id = g_next_id++;
-    slot->kind = BpKind::Software;
-    slot->len = BpLen::One;
-    slot->hw_slot = 0xFF;
-    slot->suspend_on_hit = suspend_on_hit;
-    slot->address = kernel_va;
-    slot->owner_pid = 0; // SW BPs are kernel-scope only in phase 2a
-    slot->orig_byte = PeekByte(kernel_va);
-    slot->hit_count = 0;
-    slot->wq = sched::WaitQueue{};
-    slot->stopped_task_id = 0;
-    slot->stopped_frame = nullptr;
-    slot->stopped_as = nullptr;
-    slot->on_hit = on_hit;
-    PokeByte(kernel_va, 0xCC);
-    KLOG_INFO_2V("debug/bp", "SW BP installed", "addr", kernel_va, "id", slot->id);
+    KLOG_INFO_2V("debug/bp", "SW BP installed", "addr", kernel_va, "id", installed_id);
     set_err(BpError::None);
-    return {slot->id};
+    return {installed_id};
 }
 
 BreakpointId BpInstallHardware(u64 va, BpKind kind, BpLen len, u64 owner_pid, bool suspend_on_hit, BpError* err,
@@ -650,110 +684,156 @@ BreakpointId BpInstallHardware(u64 va, BpKind kind, BpLen len, u64 owner_pid, bo
         set_err(BpError::BadKind);
         return kBpIdNone;
     }
-    // Phase 2: HW breakpoints ride per-task DR state through
-    // context switches, so SMP is safe without an IPI shootdown —
-    // each CPU re-loads the running task's DRs on every switch-in.
-    sync::SpinLockGuard g(g_lock);
-    // ML-05: the unsafe-zone gate applies to ALL hardware-BP kinds.
-    // The unsafe ranges are the .text of critical functions (the BP
-    // handler itself, KMalloc, AllocateFrame, …); a Hw-write /
-    // Hw-read-write watch landing inside one of those code ranges arms
-    // a DR that fires a #DB while that very code runs — the same
-    // recursion class an exec BP would. Kernel callers that knowingly
-    // need a watch there pass BpInstallFlags::AllowUnsafe.
-    const bool allow_unsafe = (static_cast<u8>(flags) & static_cast<u8>(BpInstallFlags::AllowUnsafe)) != 0;
-    if (!allow_unsafe && InUnsafeRange(va))
+    bool unsafe_refused = false;
+    u32 installed_id = 0;
+    BpError outcome = BpError::None;
+    {
+        // Phase 2: HW breakpoints ride per-task DR state through
+        // context switches, so SMP is safe without an IPI shootdown —
+        // each CPU re-loads the running task's DRs on every switch-in.
+        sync::SpinLockGuard g(g_lock);
+        // ML-05: the unsafe-zone gate applies to ALL hardware-BP kinds.
+        // The unsafe ranges are the .text of critical functions (the BP
+        // handler itself, KMalloc, AllocateFrame, …); a Hw-write /
+        // Hw-read-write watch landing inside one of those code ranges arms
+        // a DR that fires a #DB while that very code runs — the same
+        // recursion class an exec BP would. Kernel callers that knowingly
+        // need a watch there pass BpInstallFlags::AllowUnsafe.
+        const bool allow_unsafe = (static_cast<u8>(flags) & static_cast<u8>(BpInstallFlags::AllowUnsafe)) != 0;
+        if (!allow_unsafe && InUnsafeRange(va))
+        {
+            unsafe_refused = true;
+            outcome = BpError::UnsafeZone;
+        }
+        else
+        {
+            int s = AllocHwSlot();
+            if (s < 0)
+            {
+                outcome = BpError::NoHwSlot;
+            }
+            else
+            {
+                BpEntry* e = nullptr;
+                for (auto& entry : g_hw_table)
+                {
+                    if (entry.id == 0)
+                    {
+                        e = &entry;
+                        break;
+                    }
+                }
+                if (e == nullptr)
+                {
+                    // Table full even though a slot was free — shouldn't
+                    // happen given kMaxHwSlots == 4 and the slot allocator
+                    // only answers yes when an entry is free, but the two
+                    // invariants aren't locked together so be defensive.
+                    outcome = BpError::TableFull;
+                }
+                else
+                {
+                    e->id = g_next_id++;
+                    e->kind = kind;
+                    e->len = len;
+                    e->hw_slot = u8(s);
+                    e->suspend_on_hit = suspend_on_hit;
+                    e->address = va;
+                    e->owner_pid = owner_pid;
+                    e->hit_count = 0;
+                    e->wq = sched::WaitQueue{};
+                    e->stopped_task_id = 0;
+                    e->stopped_frame = nullptr;
+                    e->stopped_as = nullptr;
+                    e->on_hit = on_hit;
+                    ApplyDrSlot(u8(s), va, KindToRw(kind), LenToDr7(len));
+                    installed_id = e->id;
+                }
+            }
+        }
+    }
+    if (unsafe_refused)
     {
         KLOG_WARN_V("debug/bp", "HW BP refused (unsafe zone) addr=", va);
         set_err(BpError::UnsafeZone);
         return kBpIdNone;
     }
-    int s = AllocHwSlot();
-    if (s < 0)
+    if (outcome != BpError::None)
     {
-        set_err(BpError::NoHwSlot);
+        set_err(outcome);
         return kBpIdNone;
     }
-    BpEntry* e = nullptr;
-    for (auto& entry : g_hw_table)
-    {
-        if (entry.id == 0)
-        {
-            e = &entry;
-            break;
-        }
-    }
-    if (e == nullptr)
-    {
-        // Table full even though a slot was free — shouldn't
-        // happen given kMaxHwSlots == 4 and the slot allocator
-        // only answers yes when an entry is free, but the two
-        // invariants aren't locked together so be defensive.
-        set_err(BpError::TableFull);
-        return kBpIdNone;
-    }
-    e->id = g_next_id++;
-    e->kind = kind;
-    e->len = len;
-    e->hw_slot = u8(s);
-    e->suspend_on_hit = suspend_on_hit;
-    e->address = va;
-    e->owner_pid = owner_pid;
-    e->hit_count = 0;
-    e->wq = sched::WaitQueue{};
-    e->stopped_task_id = 0;
-    e->stopped_frame = nullptr;
-    e->stopped_as = nullptr;
-    e->on_hit = on_hit;
-    ApplyDrSlot(u8(s), va, KindToRw(kind), LenToDr7(len));
-    KLOG_INFO_2V("debug/bp", "HW BP installed", "addr", va, "id", e->id);
+    KLOG_INFO_2V("debug/bp", "HW BP installed", "addr", va, "id", installed_id);
     set_err(BpError::None);
-    return {e->id};
+    return {installed_id};
 }
 
 BpError BpRemove(BreakpointId id, u64 requester_pid)
 {
     if (id.value == 0)
         return BpError::NotInstalled;
-    sync::SpinLockGuard g(g_lock);
-    BpEntry* sw = FindSwById(id.value);
-    if (sw != nullptr)
+    enum class RemovedKind : u8
     {
-        // Cross-owner guard: a ring-3 caller (requester_pid != 0)
-        // cannot remove a BP it doesn't own. Kernel-scope removal
-        // (requester_pid == 0) is always allowed — that's the
-        // shell, the self-test, and process-exit cleanup.
-        if (requester_pid != 0 && sw->owner_pid != requester_pid)
-            return BpError::NotInstalled;
-        // Auto-wake any task parked on this BP so it doesn't
-        // strand on a dead queue.
-        if (sw->stopped_task_id != 0)
+        None,
+        Software,
+        Hardware,
+    };
+    RemovedKind removed_kind = RemovedKind::None;
+    u32 removed_id = 0;
+    {
+        sync::SpinLockGuard g(g_lock);
+        BpEntry* sw = FindSwById(id.value);
+        if (sw != nullptr)
         {
-            sched::WaitQueueWakeAll(&sw->wq);
-            sw->stopped_task_id = 0;
-            sw->stopped_frame = nullptr;
-            sw->stopped_as = nullptr;
+            // Cross-owner guard: a ring-3 caller (requester_pid != 0)
+            // cannot remove a BP it doesn't own. Kernel-scope removal
+            // (requester_pid == 0) is always allowed — that's the
+            // shell, the self-test, and process-exit cleanup.
+            if (requester_pid != 0 && sw->owner_pid != requester_pid)
+                return BpError::NotInstalled;
+            // Auto-wake any task parked on this BP so it doesn't
+            // strand on a dead queue.
+            if (sw->stopped_task_id != 0)
+            {
+                sched::WaitQueueWakeAll(&sw->wq);
+                sw->stopped_task_id = 0;
+                sw->stopped_frame = nullptr;
+                sw->stopped_as = nullptr;
+            }
+            PokeByte(sw->address, sw->orig_byte);
+            removed_kind = RemovedKind::Software;
+            removed_id = sw->id;
+            sw->id = 0;
         }
-        PokeByte(sw->address, sw->orig_byte);
-        KLOG_INFO_V("debug/bp", "SW BP removed id", sw->id);
-        sw->id = 0;
+        else
+        {
+            BpEntry* hw = FindHwById(id.value);
+            if (hw != nullptr)
+            {
+                if (requester_pid != 0 && hw->owner_pid != requester_pid)
+                    return BpError::NotInstalled;
+                if (hw->stopped_task_id != 0)
+                {
+                    sched::WaitQueueWakeAll(&hw->wq);
+                    hw->stopped_task_id = 0;
+                    hw->stopped_frame = nullptr;
+                    hw->stopped_as = nullptr;
+                }
+                ClearDrSlot(hw->hw_slot);
+                removed_kind = RemovedKind::Hardware;
+                removed_id = hw->id;
+                hw->id = 0;
+            }
+        }
+    }
+    if (removed_kind == RemovedKind::Software)
+    {
+        KLOG_INFO_V("debug/bp", "SW BP removed id", removed_id);
         return BpError::None;
     }
-    BpEntry* hw = FindHwById(id.value);
-    if (hw != nullptr)
+    if (removed_kind == RemovedKind::Hardware)
     {
-        if (requester_pid != 0 && hw->owner_pid != requester_pid)
-            return BpError::NotInstalled;
-        if (hw->stopped_task_id != 0)
-        {
-            sched::WaitQueueWakeAll(&hw->wq);
-            hw->stopped_task_id = 0;
-            hw->stopped_frame = nullptr;
-            hw->stopped_as = nullptr;
-        }
-        ClearDrSlot(hw->hw_slot);
-        KLOG_INFO_V("debug/bp", "HW BP removed id", hw->id);
-        hw->id = 0;
+        KLOG_INFO_V("debug/bp", "HW BP removed id", removed_id);
         return BpError::None;
     }
     return BpError::NotInstalled;
@@ -982,6 +1062,7 @@ void MaybeSuspend(u32 bp_id, arch::TrapFrame* frame)
     }
     sched::WaitQueue* wq = nullptr;
     u64 tid = 0;
+    bool rejected_kernel = false;
     {
         sync::SpinLockGuard g(g_lock);
         BpEntry* e = FindById(bp_id);
@@ -989,14 +1070,21 @@ void MaybeSuspend(u32 bp_id, arch::TrapFrame* frame)
             return;
         if ((frame->cs & 3) != 3)
         {
-            KLOG_WARN_V("debug/bp", "suspend-on-hit rejected: kernel-mode hit, id", bp_id);
-            return;
+            rejected_kernel = true;
         }
-        tid = sched::CurrentTaskId();
-        e->stopped_task_id = tid;
-        e->stopped_frame = frame;
-        e->stopped_as = core::CurrentProcess() != nullptr ? core::CurrentProcess()->as : nullptr;
-        wq = &e->wq;
+        else
+        {
+            tid = sched::CurrentTaskId();
+            e->stopped_task_id = tid;
+            e->stopped_frame = frame;
+            e->stopped_as = core::CurrentProcess() != nullptr ? core::CurrentProcess()->as : nullptr;
+            wq = &e->wq;
+        }
+    }
+    if (rejected_kernel)
+    {
+        KLOG_WARN_V("debug/bp", "suspend-on-hit rejected: kernel-mode hit, id", bp_id);
+        return;
     }
     KLOG_INFO_2V("debug/bp", "task suspended on BP", "bp_id", bp_id, "task_id", tid);
     // Interrupts are disabled at trap entry, so the check-then-
@@ -1037,6 +1125,9 @@ bool BpHandleBreakpoint(arch::TrapFrame* frame)
     ++g_handler_depth;
 
     u32 hit_id = 0;
+    u64 hit_count = 0;
+    u64 pending_reinsert_addr = 0;
+    bool nested_reinsert = false;
     BpHitCallback hit_callback = nullptr;
     {
         sync::SpinLockGuard g(g_lock);
@@ -1050,21 +1141,30 @@ bool BpHandleBreakpoint(arch::TrapFrame* frame)
         // pending means we'd lose the first one's re-patch.
         if (g_reinsert.pending)
         {
-            KLOG_WARN_V("debug/bp", "nested SW BP hit while reinsert pending at", g_reinsert.addr);
-            --g_handler_depth;
-            return true;
+            pending_reinsert_addr = g_reinsert.addr;
+            nested_reinsert = true;
         }
-        ++e->hit_count;
-        frame->rip = bp_addr;
-        PokeByte(bp_addr, e->orig_byte);
-        frame->rflags |= 0x100ULL; // RFLAGS.TF → single-step next insn
-        g_reinsert.pending = true;
-        g_reinsert.addr = bp_addr;
-        g_reinsert.orig_byte = e->orig_byte;
-        KLOG_INFO_2V("debug/bp", "SW BP hit", "addr", bp_addr, "hits", e->hit_count);
-        hit_id = e->id;
-        hit_callback = e->on_hit;
+        else
+        {
+            ++e->hit_count;
+            frame->rip = bp_addr;
+            PokeByte(bp_addr, e->orig_byte);
+            frame->rflags |= 0x100ULL; // RFLAGS.TF → single-step next insn
+            g_reinsert.pending = true;
+            g_reinsert.addr = bp_addr;
+            g_reinsert.orig_byte = e->orig_byte;
+            hit_id = e->id;
+            hit_count = e->hit_count;
+            hit_callback = e->on_hit;
+        }
     }
+    if (nested_reinsert)
+    {
+        KLOG_WARN_V("debug/bp", "nested SW BP hit while reinsert pending at", pending_reinsert_addr);
+        --g_handler_depth;
+        return true;
+    }
+    KLOG_INFO_2V("debug/bp", "SW BP hit", "addr", bp_addr, "hits", hit_count);
     // Drop g_lock before invoking the on-hit callback OR the
     // potential block — both can re-enter through APIs that
     // need the lock (the inspector for MaybeSuspend; the GDB
@@ -1134,46 +1234,60 @@ bool BpHandleDebug(arch::TrapFrame* frame)
     // until software clears them by writing DR6.
     BpHitCallback hit_callback = nullptr;
     u32 hit_callback_id = 0;
+    struct HwHitLog
+    {
+        u64 address;
+        u64 hit_count;
+        bool kernel_owned;
+    };
+    HwHitLog hw_logs[kMaxHwSlots] = {};
+    u8 hw_log_count = 0;
     if ((dr6 & dr::kDr6Bn) != 0)
     {
-        sync::SpinLockGuard g(g_lock);
-        bool any_exec = false;
-        for (u8 slot = 0; slot < kMaxHwSlots; ++slot)
         {
-            if ((dr6 & (1ULL << slot)) == 0)
-                continue;
-            BpEntry* e = FindHwBySlot(slot);
-            if (e == nullptr)
-                continue; // slot fired but no manager entry — stale / racy
-            ++e->hit_count;
-            if (e->kind == BpKind::HwExecute)
-                any_exec = true;
-            // ML-05: only the kernel-owned (owner_pid == 0) hit logs the
-            // raw watched address at INFO. A ring-3-owned watch is now
-            // confined to its own user half (SYS_BP_INSTALL gate), but we
-            // still keep its address out of the default-level log so the
-            // hit line never leaks an address-space layout detail.
-            if (e->owner_pid == 0)
-                KLOG_INFO_2V("debug/bp", "HW BP hit", "addr", e->address, "hits", e->hit_count);
-            else
-                KLOG_DEBUG_V("debug/bp", "HW BP hit (ring-3) hits=", e->hit_count);
-            claimed = true;
-            if (e->suspend_on_hit && suspend_id == 0)
-                suspend_id = e->id;
-            if (e->on_hit != nullptr && hit_callback == nullptr)
+            sync::SpinLockGuard g(g_lock);
+            bool any_exec = false;
+            for (u8 slot = 0; slot < kMaxHwSlots; ++slot)
             {
-                hit_callback = e->on_hit;
-                hit_callback_id = e->id;
+                if ((dr6 & (1ULL << slot)) == 0)
+                    continue;
+                BpEntry* e = FindHwBySlot(slot);
+                if (e == nullptr)
+                    continue; // slot fired but no manager entry — stale / racy
+                ++e->hit_count;
+                if (e->kind == BpKind::HwExecute)
+                    any_exec = true;
+                hw_logs[hw_log_count++] = HwHitLog{e->address, e->hit_count, e->owner_pid == 0};
+                claimed = true;
+                if (e->suspend_on_hit && suspend_id == 0)
+                    suspend_id = e->id;
+                if (e->on_hit != nullptr && hit_callback == nullptr)
+                {
+                    hit_callback = e->on_hit;
+                    hit_callback_id = e->id;
+                }
             }
+            // For instruction (execute) breakpoints the Intel SDM says
+            // the CPU sets RFLAGS.RF (Resume Flag) in the pushed image
+            // so that iretq resumes without re-triggering the match on
+            // the same fetch. TCG doesn't reliably propagate that bit,
+            // so set it explicitly here — write breakpoints (trap-after
+            // semantics) don't need it.
+            if (any_exec)
+                frame->rflags |= 0x10000ULL;
         }
-        // For instruction (execute) breakpoints the Intel SDM says
-        // the CPU sets RFLAGS.RF (Resume Flag) in the pushed image
-        // so that iretq resumes without re-triggering the match on
-        // the same fetch. TCG doesn't reliably propagate that bit,
-        // so set it explicitly here — write breakpoints (trap-after
-        // semantics) don't need it.
-        if (any_exec)
-            frame->rflags |= 0x10000ULL;
+        // ML-05: only the kernel-owned (owner_pid == 0) hit logs the
+        // raw watched address at INFO. A ring-3-owned watch is now
+        // confined to its own user half (SYS_BP_INSTALL gate), but we
+        // still keep its address out of the default-level log so the
+        // hit line never leaks an address-space layout detail.
+        for (u8 i = 0; i < hw_log_count; ++i)
+        {
+            if (hw_logs[i].kernel_owned)
+                KLOG_INFO_2V("debug/bp", "HW BP hit", "addr", hw_logs[i].address, "hits", hw_logs[i].hit_count);
+            else
+                KLOG_DEBUG_V("debug/bp", "HW BP hit (ring-3) hits=", hw_logs[i].hit_count);
+        }
     }
 
     // Always clear DR6 on exit. Sticky B0..B3 / BS bits that the

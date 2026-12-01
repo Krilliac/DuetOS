@@ -125,16 +125,24 @@ void RegisterAuthSuccess()
 // crossing the threshold, arms the timed lockout.
 void RegisterAuthFailure(u64 now_ns)
 {
-    sync::SpinLockGuard guard(g_global.state_lock);
-    if (g_global.failed_streak < 0xFFFFFFFFu)
-        ++g_global.failed_streak;
-    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthLoginFailure, 0, 0, g_global.failed_streak,
-                                           "drshd");
-    if (g_global.failed_streak >= kDrshLockoutThreshold && g_global.locked_until_ns == 0)
+    u32 streak = 0;
+    bool locked_now = false;
     {
-        g_global.locked_until_ns = now_ns + kDrshLockoutDurationNs;
-        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountLocked, 0,
-                                               g_global.failed_streak, kDrshLockoutDurationNs, "drshd");
+        sync::SpinLockGuard guard(g_global.state_lock);
+        if (g_global.failed_streak < 0xFFFFFFFFu)
+            ++g_global.failed_streak;
+        streak = g_global.failed_streak;
+        if (g_global.failed_streak >= kDrshLockoutThreshold && g_global.locked_until_ns == 0)
+        {
+            g_global.locked_until_ns = now_ns + kDrshLockoutDurationNs;
+            locked_now = true;
+        }
+    }
+    duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthLoginFailure, 0, 0, streak, "drshd");
+    if (locked_now)
+    {
+        duetos::security::EventRingPublishKind(duetos::security::EventKind::AuthAccountLocked, 0, streak,
+                                               kDrshLockoutDurationNs, "drshd");
         KLOG_WARN("net/drsh", "listener locked (consecutive bad-credential handshakes)");
     }
 }
@@ -588,18 +596,26 @@ bool DrshServerStart(u16 port, bool allow_external)
 {
     DrshInit();
     auto& g = internal::g_global;
+    bool missing_password = false;
     {
         sync::SpinLockGuard guard(g.state_lock);
         if (g.listener_running || g.active_sessions != 0)
             return false;
         if (!g.password_set)
         {
-            KLOG_WARN("net/drsh", "refusing to start: no password set");
-            return false;
+            missing_password = true;
         }
-        g.listen_port = (port == 0) ? kDrshDefaultPort : port;
-        g.allow_external = allow_external;
-        g.listener_running = true;
+        else
+        {
+            g.listen_port = (port == 0) ? kDrshDefaultPort : port;
+            g.allow_external = allow_external;
+            g.listener_running = true;
+        }
+    }
+    if (missing_password)
+    {
+        KLOG_WARN("net/drsh", "refusing to start: no password set");
+        return false;
     }
     if (duetos::sched::SchedCreate(&internal::ServerTaskEntry, nullptr, "drshd") == nullptr)
     {

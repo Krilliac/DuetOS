@@ -72,9 +72,11 @@ const char* ActionName(WatchAction a)
 // row id comparison being a single u32 read).
 Entry* FindById(BreakpointId id)
 {
+    if (id.value == kBpIdNone.value)
+        return nullptr;
     for (u8 i = 0; i < kMaxWatches; ++i)
     {
-        if (g_table[i].id.value == id.value && id.value != kBpIdNone.value)
+        if (__atomic_load_n(&g_table[i].id.value, __ATOMIC_ACQUIRE) == id.value)
         {
             return &g_table[i];
         }
@@ -178,41 +180,92 @@ bool Watch(const char* name, const void* addr, u8 len_bytes, WatchAction action)
         return false;
     }
     const u64 va = reinterpret_cast<u64>(addr);
+    enum class InstallStatus : u8
+    {
+        Ok,
+        DuplicateName,
+        TableFull,
+    };
+    InstallStatus status = InstallStatus::Ok;
+    {
+        ::duetos::sync::SpinLockGuard guard(g_table_lock);
+        if (FindByName(name) != nullptr)
+            status = InstallStatus::DuplicateName;
+        else if (FindFreeSlot() == nullptr)
+            status = InstallStatus::TableFull;
+    }
+    if (status == InstallStatus::DuplicateName)
+    {
+        arch::SerialWrite("[watch] install REJECTED — name already in use: \"");
+        arch::SerialWrite(name);
+        arch::SerialWrite("\"\n");
+        return false;
+    }
+    if (status == InstallStatus::TableFull)
+    {
+        arch::SerialWrite("[watch] install REJECTED — table full (max=");
+        arch::SerialWriteHex(static_cast<u64>(kMaxWatches));
+        arch::SerialWrite(")\n");
+        return false;
+    }
+
+    // Install the hardware breakpoint outside g_table_lock so watch's
+    // table lock never nests over breakpoints::g_lock or serial logging.
+    BpError err = BpError::None;
+    const BreakpointId id = BpInstallHardware(va, BpKind::HwWrite, LenToEnum(len_bytes),
+                                              /*owner_pid=*/0, /*suspend_on_hit=*/false, &err, OnHit);
+    if (id.value == kBpIdNone.value)
+    {
+        arch::SerialWrite("[watch] install FAILED — BpInstallHardware err=");
+        arch::SerialWriteHex(static_cast<u64>(err));
+        arch::SerialWrite(" name=\"");
+        arch::SerialWrite(name);
+        arch::SerialWrite("\"\n");
+        return false;
+    }
+
     {
         ::duetos::sync::SpinLockGuard guard(g_table_lock);
         if (FindByName(name) != nullptr)
         {
+            status = InstallStatus::DuplicateName;
+        }
+        else
+        {
+            Entry* slot = FindFreeSlot();
+            if (slot == nullptr)
+            {
+                status = InstallStatus::TableFull;
+            }
+            else
+            {
+                slot->name = name;
+                slot->addr = va;
+                slot->hit_count = 0;
+                slot->len_bytes = len_bytes;
+                slot->action = action;
+                // Publish id last with release ordering so a concurrent #DB
+                // trap calling FindById() sees fully initialized metadata.
+                __atomic_store_n(&slot->id.value, id.value, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    if (status != InstallStatus::Ok)
+    {
+        (void)BpRemove(id, /*requester_pid=*/0);
+        if (status == InstallStatus::DuplicateName)
+        {
             arch::SerialWrite("[watch] install REJECTED — name already in use: \"");
             arch::SerialWrite(name);
             arch::SerialWrite("\"\n");
-            return false;
         }
-        Entry* slot = FindFreeSlot();
-        if (slot == nullptr)
+        else
         {
             arch::SerialWrite("[watch] install REJECTED — table full (max=");
             arch::SerialWriteHex(static_cast<u64>(kMaxWatches));
             arch::SerialWrite(")\n");
-            return false;
         }
-        BpError err = BpError::None;
-        const BreakpointId id = BpInstallHardware(va, BpKind::HwWrite, LenToEnum(len_bytes),
-                                                  /*owner_pid=*/0, /*suspend_on_hit=*/false, &err, OnHit);
-        if (id.value == kBpIdNone.value)
-        {
-            arch::SerialWrite("[watch] install FAILED — BpInstallHardware err=");
-            arch::SerialWriteHex(static_cast<u64>(err));
-            arch::SerialWrite(" name=\"");
-            arch::SerialWrite(name);
-            arch::SerialWrite("\"\n");
-            return false;
-        }
-        slot->id = id;
-        slot->name = name;
-        slot->addr = va;
-        slot->hit_count = 0;
-        slot->len_bytes = len_bytes;
-        slot->action = action;
+        return false;
     }
     arch::SerialWrite("[watch] armed name=\"");
     arch::SerialWrite(name);
@@ -235,7 +288,7 @@ bool WatchRemove(const char* name)
         if (e == nullptr)
             return false;
         id_to_remove = e->id;
-        e->id = kBpIdNone;
+        __atomic_store_n(&e->id.value, kBpIdNone.value, __ATOMIC_RELEASE);
         e->name = nullptr;
         e->addr = 0;
         e->hit_count = 0;

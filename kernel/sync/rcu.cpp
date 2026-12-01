@@ -190,24 +190,35 @@ bool RcuCall(RcuCallback cb, void* arg)
     }
     RcuPerCpuQueue& q = g_per_cpu[cpu];
 
-    SpinLockGuard guard(q.lock);
-    if (q.count >= kRcuPerCpuQueueDepth)
+    bool queue_full = false;
     {
-        // This CPU's queue is saturated. Falling through to a peer
-        // would race with cross-CPU drains, so fail cleanly. The
-        // caller treats a false return as a memory leak — same
-        // contract as the pre-per-CPU queue.
-        util::SatAtomicAdd<u64>(&g_calls_dropped, 1);
+        SpinLockGuard guard(q.lock);
+        if (q.count >= kRcuPerCpuQueueDepth)
+        {
+            // This CPU's queue is saturated. Falling through to a peer
+            // would race with cross-CPU drains, so fail cleanly. The
+            // caller treats a false return as a memory leak — same
+            // contract as the pre-per-CPU queue.
+            util::SatAtomicAdd<u64>(&g_calls_dropped, 1);
+            queue_full = true;
+        }
+        else
+        {
+            // `head` indexes `q.slots[]`; a wild-store regression would let
+            // the slot write below corrupt adjacent per-CPU structures.
+            KASSERT_WITH_VALUE(q.head < kRcuPerCpuQueueDepth, "sync/rcu", "RcuCall: head oob",
+                               static_cast<u64>(q.head));
+            q.slots[q.head] = {cb, arg, __atomic_load_n(&g_ticks, __ATOMIC_RELAXED)};
+            q.head = (q.head + 1) % kRcuPerCpuQueueDepth;
+            ++q.count;
+            __atomic_add_fetch(&g_calls_queued, 1, __ATOMIC_RELAXED);
+        }
+    }
+    if (queue_full)
+    {
         KLOG_ONCE_WARN("sync/rcu", "RcuCall: per-CPU queue full — callback DROPPED, will leak");
         return false;
     }
-    // `head` indexes `q.slots[]`; a wild-store regression would let
-    // the slot write below corrupt adjacent per-CPU structures.
-    KASSERT_WITH_VALUE(q.head < kRcuPerCpuQueueDepth, "sync/rcu", "RcuCall: head oob", static_cast<u64>(q.head));
-    q.slots[q.head] = {cb, arg, __atomic_load_n(&g_ticks, __ATOMIC_RELAXED)};
-    q.head = (q.head + 1) % kRcuPerCpuQueueDepth;
-    ++q.count;
-    __atomic_add_fetch(&g_calls_queued, 1, __ATOMIC_RELAXED);
     return true;
 }
 

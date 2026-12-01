@@ -222,36 +222,46 @@ bool CpuhpInstall(CpuhpState state, const char* name, CpuhpStartupFn startup, Cp
     }
     const u32 idx = static_cast<u32>(state);
 
-    ::duetos::sync::SpinLockGuard guard(g_state_lock);
-
-    // Idempotent re-registration: same name + same slot, just refresh
-    // the function pointers. The caller may legitimately re-register
-    // (driver-domain restart, future hot-plug churn) — silently
-    // double-installing would leak old callbacks; refusing would
-    // panic on the rerun. Refresh is the right shape.
-    if (g_states[idx].name != nullptr)
+    bool conflict = false;
     {
-        // Compare by pointer first (literals share .rodata), strcmp
-        // as a fallback. If the name differs, refuse — two distinct
-        // subsystems claiming the same numeric state is a bug worth
-        // surfacing.
-        if (g_states[idx].name != name)
+        ::duetos::sync::SpinLockGuard guard(g_state_lock);
+
+        // Idempotent re-registration: same name + same slot, just refresh
+        // the function pointers. The caller may legitimately re-register
+        // (driver-domain restart, future hot-plug churn) — silently
+        // double-installing would leak old callbacks; refusing would
+        // panic on the rerun. Refresh is the right shape.
+        if (g_states[idx].name != nullptr)
         {
-            const char* a = g_states[idx].name;
-            const char* b = name;
-            while (*a != '\0' && *a == *b)
+            // Compare by pointer first (literals share .rodata), strcmp
+            // as a fallback. If the name differs, refuse — two distinct
+            // subsystems claiming the same numeric state is a bug worth
+            // surfacing.
+            if (g_states[idx].name != name)
             {
-                ++a;
-                ++b;
-            }
-            if (*a != *b)
-            {
-                KLOG_WARN_V("cpuhp", "state slot already claimed by another name", static_cast<u64>(idx));
-                return false;
+                const char* a = g_states[idx].name;
+                const char* b = name;
+                while (*a != '\0' && *a == *b)
+                {
+                    ++a;
+                    ++b;
+                }
+                if (*a != *b)
+                {
+                    conflict = true;
+                }
             }
         }
+        if (!conflict)
+        {
+            g_states[idx] = StateEntry{name, startup, teardown};
+        }
     }
-    g_states[idx] = StateEntry{name, startup, teardown};
+    if (conflict)
+    {
+        KLOG_WARN_V("cpuhp", "state slot already claimed by another name", static_cast<u64>(idx));
+        return false;
+    }
     return true;
 }
 
