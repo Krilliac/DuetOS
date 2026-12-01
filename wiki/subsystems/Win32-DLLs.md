@@ -204,7 +204,7 @@ named export is real. Page-level limits:
 | `dwmapi` | 25 | `userland/libs/dwmapi/` |
 | `dwrite` | 1 | `userland/libs/dwrite/` |
 | `dxgi` | 6 | `userland/libs/dxgi/` |
-| `gdi32_32` | 46 | `userland/libs/gdi32_32/` |
+| `gdi32_32` | 47 | `userland/libs/gdi32_32/` |
 | `gdi32` | 98 | `userland/libs/gdi32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
@@ -212,7 +212,7 @@ named export is real. Page-level limits:
 | `kernel32` | 460 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `msvcp140` | 6 | `userland/libs/msvcp140/` |
-| `msvcrt_32` | 70 | `userland/libs/msvcrt_32/` |
+| `msvcrt_32` | 76 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 87 | `userland/libs/msvcrt/` |
 | `ntdll` | 609 | `userland/libs/ntdll/` |
 | `ole32` | 32 | `userland/libs/ole32/` |
