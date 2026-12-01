@@ -37,6 +37,8 @@
 #include "drivers/input/ps2mouse.h"
 #include "drivers/net/net.h"
 #include "drivers/usb/xhci.h"
+#include "drivers/video/alt_tab_hud.h"
+#include "drivers/video/alt_tab_hud_core.h"
 #include "drivers/video/calendar.h"
 #include "drivers/video/console.h"
 #include "drivers/video/cursor.h"
@@ -174,6 +176,274 @@ void UiTickerTask(void*)
     }
 }
 
+namespace
+{
+
+inline constexpr duetos::u32 kMenuCtxTaskbarTab = 0x54424152u; // 'TBAR'
+inline constexpr duetos::u32 kMenuActionTabRestore = 73u;
+inline constexpr duetos::u32 kMenuActionTabMinimize = 74u;
+inline constexpr duetos::u32 kMenuActionTabMaximize = 75u;
+inline constexpr duetos::u32 kMenuActionTabClose = 76u;
+inline constexpr duetos::u32 kMenuActionCycleTheme = 77u;
+
+duetos::drivers::video::AltTabAbi ResolveProcessAbiOutsideLock(duetos::u64 owner_pid)
+{
+    using duetos::drivers::video::AltTabAbi;
+    if (owner_pid == 0)
+    {
+        return AltTabAbi::Native;
+    }
+    duetos::core::ScopedProcessRef proc(duetos::sched::SchedFindProcessByPidRetained(owner_pid));
+    if (!proc)
+    {
+        return AltTabAbi::Native;
+    }
+    const bool is_pe = (proc->pe_image_base != 0);
+    const bool is_linux = (proc->abi_flavor == duetos::core::kAbiLinux);
+    return duetos::drivers::video::ClassifyWindowAbi(owner_pid, is_pe, is_linux);
+}
+
+void CopyAsciiBounded(char* dst, duetos::u32 cap, const char* src)
+{
+    if (dst == nullptr || cap == 0)
+    {
+        return;
+    }
+    if (src == nullptr || src[0] == '\0')
+    {
+        src = "(window)";
+    }
+    duetos::u32 i = 0;
+    while (src[i] != '\0' && i + 1u < cap)
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+}
+
+void OpenAltTabHudFromKbd(bool reverse)
+{
+    using namespace duetos::drivers::video;
+    struct PendingWindowSnapshot
+    {
+        WindowHandle handle;
+        u32 public_hwnd;
+        duetos::u64 owner_pid;
+        bool minimized;
+        char title[kAltTabTitleCap];
+    };
+    PendingWindowSnapshot snap[kAltTabMaxEntries]{};
+    duetos::u32 snap_count = 0;
+
+    CompositorLock();
+    if (MenuIsOpen())
+    {
+        if (MenuContext() == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+        {
+            duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
+        }
+        MenuClose();
+    }
+    AltTabHudPruneMinimized();
+
+    bool seen[kMaxWindows]{};
+    auto append_window = [&](WindowHandle w)
+    {
+        if (w == kWindowInvalid || w >= kMaxWindows || seen[w] || snap_count >= kAltTabMaxEntries)
+        {
+            return;
+        }
+        if (!WindowIsAlive(w) || WindowGetParent(w) != kWindowInvalid)
+        {
+            return;
+        }
+        const duetos::u32 pub = WindowPublicHandle(w);
+        if (pub == 0)
+        {
+            return;
+        }
+        const bool animating_min = WindowAnimateActive(w) && AltTabHudIsMinimized(pub);
+        const bool visible = WindowIsVisible(w) && !animating_min;
+        const bool minimized = animating_min || (!WindowIsVisible(w) && AltTabHudIsMinimized(pub));
+        if (!visible && !minimized)
+        {
+            return;
+        }
+        seen[w] = true;
+        PendingWindowSnapshot& dst = snap[snap_count++];
+        dst.handle = w;
+        dst.public_hwnd = pub;
+        dst.owner_pid = WindowOwnerPid(w);
+        dst.minimized = minimized;
+        CopyAsciiBounded(dst.title, kAltTabTitleCap, WindowTitle(w));
+    };
+
+    // Walk top-to-bottom (Last -> Prev) so items appear in true MRU z-order.
+    duetos::u32 guard = 0;
+    for (WindowHandle w = WindowGetRelated(kWindowInvalid, WindowRel::Last); w != kWindowInvalid && guard < kMaxWindows;
+         w = WindowGetRelated(w, WindowRel::Prev), ++guard)
+    {
+        append_window(w);
+    }
+    const duetos::u32 reg_count = WindowRegistryCount();
+    for (WindowHandle w = 0; w < reg_count && w < kMaxWindows; ++w)
+    {
+        append_window(w);
+    }
+    CompositorUnlock();
+
+    if (snap_count == 0)
+    {
+        return;
+    }
+
+    // Resolve process ABI outside CompositorLock() to avoid lock-order inversion
+    // against SchedFindProcessByPidRetained / ProcessRelease -> WindowReapByOwner.
+    AltTabHudItem items[kAltTabMaxEntries]{};
+    for (duetos::u32 i = 0; i < snap_count; ++i)
+    {
+        items[i].window = snap[i].handle;
+        items[i].public_hwnd = snap[i].public_hwnd;
+        items[i].abi = ResolveProcessAbiOutsideLock(snap[i].owner_pid);
+        items[i].minimized = snap[i].minimized;
+        CopyAsciiBounded(items[i].title, kAltTabTitleCap, snap[i].title);
+    }
+
+    CompositorLock();
+    duetos::u32 live_count = 0;
+    for (duetos::u32 i = 0; i < snap_count; ++i)
+    {
+        const WindowHandle resolved = WindowResolvePublicHandle(items[i].public_hwnd);
+        if (resolved == kWindowInvalid)
+        {
+            continue;
+        }
+        items[i].window = resolved;
+        if (live_count != i)
+        {
+            items[live_count] = items[i];
+        }
+        ++live_count;
+    }
+    if (live_count > 0)
+    {
+        AltTabHudOpen(items, live_count, reverse ? -1 : 1);
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+    }
+    CompositorUnlock();
+}
+
+void DispatchBootMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_identity)
+{
+    using namespace duetos::drivers::video;
+    if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+    {
+        duetos::subsystems::win32::TrackPopupCompleteFromKernel(action);
+        return;
+    }
+    if (action == kMenuActionCycleTheme)
+    {
+        ThemeCycle();
+        ThemeApplyToAll();
+        NotifyShow(ThemeIdName(ThemeCurrentId()));
+        duetos::arch::SerialWrite("[ui] ctx cycle-theme\n");
+        return;
+    }
+    if (ctx == kMenuCtxTaskbarTab || (action >= kMenuActionTabRestore && action <= kMenuActionTabClose))
+    {
+        const WindowHandle target = WindowResolvePublicHandle(window_identity);
+        if (target == kWindowInvalid)
+        {
+            return;
+        }
+        switch (action)
+        {
+        case kMenuActionTabRestore:
+            if (!WindowIsVisible(target))
+            {
+                WindowSetVisible(target, true);
+            }
+            if (WindowIsMaximized(target))
+            {
+                WindowRestore(target);
+            }
+            WindowRaise(target);
+            AltTabHudMarkMinimized(window_identity, false);
+            duetos::arch::SerialWrite("[ui] tab-menu restore window=");
+            duetos::arch::SerialWriteHex(target);
+            duetos::arch::SerialWrite("\n");
+            break;
+        case kMenuActionTabMinimize:
+            WindowMinimize(target);
+            AltTabHudMarkMinimized(window_identity, true);
+            duetos::arch::SerialWrite("[ui] tab-menu minimize window=");
+            duetos::arch::SerialWriteHex(target);
+            duetos::arch::SerialWrite("\n");
+            break;
+        case kMenuActionTabMaximize:
+            if (!WindowIsVisible(target))
+            {
+                WindowSetVisible(target, true);
+            }
+            WindowMaximize(target);
+            WindowRaise(target);
+            AltTabHudMarkMinimized(window_identity, false);
+            duetos::arch::SerialWrite("[ui] tab-menu maximize window=");
+            duetos::arch::SerialWriteHex(target);
+            duetos::arch::SerialWrite("\n");
+            break;
+        case kMenuActionTabClose:
+            if (WindowOwnerPid(target) > 0)
+            {
+                constexpr duetos::u32 kWmClose = 0x0010;
+                WindowPostMessage(target, kWmClose, 0, 0);
+            }
+            else
+            {
+                WindowSetVisible(target, false);
+            }
+            AltTabHudMarkMinimized(window_identity, false);
+            duetos::arch::SerialWrite("[ui] tab-menu close window=");
+            duetos::arch::SerialWriteHex(target);
+            duetos::arch::SerialWrite("\n");
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    if (action == 50u)
+    {
+        // Compose after closing the popup menu so SCREENSHOT captures the clean desktop.
+        CursorHide();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+        CursorShow();
+    }
+    DispatchMenuAction(action, ctx, window_identity);
+    if (action == 23u)
+    {
+        AltTabHudMarkMinimized(window_identity, true);
+    }
+    else if (action == 10u || action == 20u || action == 24u || action == 11u || action == 25u)
+    {
+        AltTabHudMarkMinimized(window_identity, false);
+    }
+    else if (action >= 100u && action < 100u + static_cast<duetos::u32>(ThemeRole::kCount))
+    {
+        const WindowHandle rw = ThemeRoleWindow(static_cast<ThemeRole>(action - 100u));
+        if (rw != kWindowInvalid)
+        {
+            AltTabHudMarkMinimized(WindowPublicHandle(rw), false);
+        }
+    }
+}
+
+} // namespace
+
 
 // Keyboard reader task: consumes Ps2 KeyEvents, runs the
 // global shortcut + window/app keyboard dispatch, mirrors
@@ -273,6 +543,24 @@ void KbdReaderTask(void*)
         }
         if (ev.is_release || ev.code == kKeyNone)
         {
+            const bool gui_login_active =
+                duetos::core::LoginIsActive() && duetos::core::LoginCurrentMode() == duetos::core::LoginMode::Gui;
+            if (!gui_login_active && (ev.modifiers & kKeyModAlt) == 0 && duetos::drivers::video::AltTabHudIsOpen())
+            {
+                duetos::drivers::video::CompositorLock();
+                if (duetos::drivers::video::AltTabHudIsOpen())
+                {
+                    const auto switched = duetos::drivers::video::AltTabHudCommitSelection();
+                    duetos::drivers::video::CursorHide();
+                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                    duetos::drivers::video::CursorShow();
+                    SerialWrite("[ui] alt-tab commit window=");
+                    SerialWriteHex(switched);
+                    SerialWrite("\n");
+                }
+                duetos::drivers::video::CompositorUnlock();
+                continue;
+            }
             // PE-routed key release. The press / char branch
             // below is skipped for releases (the legacy reader
             // contract is "press only"), but a focused PE that
@@ -528,6 +816,51 @@ void KbdReaderTask(void*)
             continue;
         }
 
+        // Aurora Alt+Tab HUD navigation: modal keyboard focus while open.
+        if (duetos::drivers::video::AltTabHudIsOpen())
+        {
+            duetos::drivers::video::CompositorLock();
+            if (!duetos::drivers::video::AltTabHudIsOpen())
+            {
+                duetos::drivers::video::CompositorUnlock();
+            }
+            else
+            {
+                if (ev.code == kKeyEsc)
+                {
+                    duetos::drivers::video::AltTabHudClose();
+                    SerialWrite("[ui] alt-tab cancel\n");
+                }
+                else if (ev.code == kKeyEnter)
+                {
+                    const auto chosen = duetos::drivers::video::AltTabHudCommitSelection();
+                    SerialWrite("[ui] alt-tab enter window=");
+                    SerialWriteHex(chosen);
+                    SerialWrite("\n");
+                }
+                else if (ev.code == kKeyTab)
+                {
+                    duetos::drivers::video::AltTabHudStep(shift ? -1 : 1);
+                }
+                else if (ev.code == kKeyArrowRight || ev.code == kKeyArrowDown)
+                {
+                    duetos::drivers::video::AltTabHudStep(1);
+                }
+                else if (ev.code == kKeyArrowLeft || ev.code == kKeyArrowUp)
+                {
+                    duetos::drivers::video::AltTabHudStep(-1);
+                }
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+                continue;
+            }
+        }
+
+        // HOOK SEAM (QuickLauncher): modal keyboard overlay dispatch goes here
+        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}` (`if (QuickLauncherIsOpen()) ...`).
+
         // Menu navigation: when a context / start menu is
         // open, arrow keys move the highlight, Enter activates
         // the hovered item, Esc closes, Right opens a submenu,
@@ -549,15 +882,8 @@ void KbdReaderTask(void*)
             const bool still_open = duetos::drivers::video::MenuIsOpen();
             if (fired != 0)
             {
-                if (ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
-                {
-                    duetos::subsystems::win32::TrackPopupCompleteFromKernel(fired);
-                }
-                else
-                {
-                    duetos::core::DispatchMenuAction(fired, ctx_before, window_identity_before);
-                }
                 duetos::drivers::video::MenuClose();
+                DispatchBootMenuAction(fired, ctx_before, window_identity_before);
             }
             else if (!still_open && ctx_before == duetos::subsystems::win32::kTrackPopupSentinelCtx)
             {
@@ -1344,6 +1670,9 @@ void KbdReaderTask(void*)
             SerialWrite(ok_tga ? "[ui] ^Alt+T screenshot (TGA) saved\n" : "[ui] ^Alt+T screenshot (TGA) FAILED\n");
             continue;
         }
+        // HOOK SEAM (QuickLauncher): Ctrl+Space toggles the Aurora command palette
+        // (`if (ctrl && !alt && !shift && ev.code == ' ') { ... }`).
+
         // Ctrl+Esc opens (toggles) the Start menu. Universal
         // keyboard discoverability of the Start menu —
         // matches what every desktop user reaches for after
@@ -1457,17 +1786,12 @@ void KbdReaderTask(void*)
         }
 
         // Window-manager shortcuts take priority over any
-        // text-input path. Alt+Tab cycles active window;
-        // Alt+F4 closes it.
+        // text-input path. Alt+Tab opens the Aurora HUD in MRU order;
+        // Alt+F4 closes the active window.
         if (alt && ev.code == kKeyTab)
         {
-            duetos::drivers::video::CompositorLock();
-            duetos::drivers::video::WindowCycleActive();
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
-            duetos::drivers::video::CompositorUnlock();
-            SerialWrite("[ui] alt-tab\n");
+            OpenAltTabHudFromKbd(shift);
+            SerialWrite("[ui] alt-tab open\n");
             continue;
         }
         // Ctrl+Alt+Shift+Arrow grows / shrinks the active
@@ -1557,6 +1881,8 @@ void KbdReaderTask(void*)
                     else
                     {
                         duetos::drivers::video::WindowMinimize(active);
+                        duetos::drivers::video::AltTabHudMarkMinimized(
+                            duetos::drivers::video::WindowPublicHandle(active), true);
                         SerialWrite("[ui] minimize\n");
                     }
                 }
@@ -1636,6 +1962,8 @@ void KbdReaderTask(void*)
                 const bool is_kernel_app = is_role_app || duetos::drivers::video::WindowOwnerPid(active) == 0;
                 if (is_kernel_app)
                 {
+                    duetos::drivers::video::AltTabHudMarkMinimized(duetos::drivers::video::WindowPublicHandle(active),
+                                                                   false);
                     duetos::drivers::video::WindowSetVisible(active, false);
                     SerialWrite("[ui] alt-f4 hide window=");
                 }
@@ -2013,42 +2341,54 @@ duetos::drivers::input::MousePacket AcquireCoalescedPacket(PendingMousePacket& p
 {
     using duetos::drivers::input::MousePacket;
 
-    // A button-change packet parked last iteration takes priority
-    // and is returned untouched so its edge is handled discretely.
+    // A button-change packet parked last iteration takes priority so its edge is
+    // processed discretely, then any following same-button motion packets fold
+    // into it up to the next button edge.
+    MousePacket acc{};
     if (pending.valid)
     {
+        acc = pending.pkt;
         pending.valid = false;
-        return pending.pkt;
     }
-
-    MousePacket acc = duetos::drivers::input::Ps2MouseReadPacket(); // blocks until 1 packet
-
-    // Drain queued packets, folding motion while the button mask is
-    // unchanged. The stop condition is the whole correctness story:
-    // we coalesce as long as `buttons` matches what we've
-    // accumulated — which deliberately INCLUDES a held-button drag
-    // (buttons stay equal for the whole drag, so a fast drag's
-    // motion still coalesces into one compose; that was the
-    // explicit ask, and it's safe because no press/release EDGE
-    // occurs while the mask is constant). The instant the mask
-    // differs, that packet is a press/release/right-press edge: the
-    // reader body resolves those one at a time, so we park it and
-    // stop, replaying it discretely next iteration.
-    MousePacket next;
-    while (duetos::drivers::input::Ps2MouseTryReadPacket(&next))
+    else
     {
-        if (next.buttons == acc.buttons)
-        {
-            acc.dx += next.dx;
-            acc.dy += next.dy;
-            acc.dz += next.dz;
-            continue;
-        }
-        pending = {true, next};
-        break;
+        acc = duetos::drivers::input::Ps2MouseReadPacket(); // blocks until 1 packet
     }
+
+    (void)duetos::drivers::video::CoalesceSameButtonPackets(acc, pending.valid, pending.pkt,
+                                                            duetos::drivers::input::Ps2MouseTryReadPacket);
 
     return acc;
+}
+
+void FlushTrailingMotionForCompose(PendingMousePacket& pending, duetos::u8 raw_buttons, duetos::u32* cx_io,
+                                   duetos::u32* cy_io)
+{
+    using duetos::drivers::input::MousePacket;
+    if (pending.valid)
+    {
+        return;
+    }
+    MousePacket tail{};
+    tail.buttons = raw_buttons;
+    const duetos::u32 merged = duetos::drivers::video::CoalesceSameButtonPackets(
+        tail, pending.valid, pending.pkt, duetos::drivers::input::Ps2MouseTryReadPacket);
+    if (merged == 0 || (tail.dx == 0 && tail.dy == 0 && tail.dz == 0))
+    {
+        return;
+    }
+    duetos::subsystems::win32::MouseInputAccumulate(tail.dx, tail.dy, tail.dz, raw_buttons);
+    const duetos::u8 sens = duetos::drivers::video::WindowMouseSensitivity();
+    const bool gesture_active = duetos::drivers::video::ModalInputIsActive() || duetos::drivers::video::DndIsActive();
+    duetos::i32 edx = tail.dx;
+    duetos::i32 edy = tail.dy;
+    if (sens != 128 && !gesture_active)
+    {
+        edx = static_cast<duetos::i32>((static_cast<duetos::i64>(edx) * sens) / 128);
+        edy = static_cast<duetos::i32>((static_cast<duetos::i64>(edy) * sens) / 128);
+    }
+    duetos::drivers::video::CursorMove(edx, edy);
+    duetos::drivers::video::CursorPosition(cx_io, cy_io);
 }
 
 // ============================================================
@@ -2175,12 +2515,15 @@ void MouseReaderTask(void*)
     struct DragState
     {
         bool active;
+        bool pending_max_restore;
         duetos::drivers::video::WindowHandle window;
         duetos::u32 window_identity;
+        duetos::u32 anchor_cx;
+        duetos::u32 anchor_cy;
         duetos::u32 grab_offset_x;
         duetos::u32 grab_offset_y;
     };
-    static DragState drag{false, duetos::drivers::video::kWindowInvalid, 0, 0, 0};
+    static DragState drag{false, false, duetos::drivers::video::kWindowInvalid, 0, 0, 0, 0, 0};
     // Edge-resize state. Activated when the user presses on
     // a window's resize border. Tracks the window + edge +
     // anchor bounds so the resize is computed off the
@@ -2237,13 +2580,21 @@ void MouseReaderTask(void*)
     using duetos::drivers::video::kMenuItemFlagSeparator;
     using duetos::drivers::video::kMenuItemFlagSubmenu;
     static const duetos::drivers::video::MenuItem kDesktopMenuItems[] = {
-        {"FILE MANAGER", 104, 0, nullptr, 0}, // 100 + ThemeRole::Files(4)
-        {"TERMINAL", 117, 0, nullptr, 0},     // 100 + ThemeRole::Terminal(17)
-        {"NEW TEXT FILE", 7, 0, nullptr, 0},    {"REFRESH DESKTOP", 8, 0, nullptr, 0},
-        {"SETTINGS", 107, 0, nullptr, 0}, // 100 + ThemeRole::Settings(7)
-        {"HELP / SHORTCUTS", 6, 0, nullptr, 0}, {"ABOUT DUETOS", 1, 0, nullptr, 0},
-        {"CYCLE WINDOWS", 2, 0, nullptr, 0},    {"LIST WINDOWS", 3, 0, nullptr, 0},
-        {"SWITCH TO TTY", 5, 0, nullptr, 0},
+        {"TERMINAL", 117, 0, nullptr, 0},
+        {"FILES", 104, 0, nullptr, 0},
+        {"NOTES", 101, 0, nullptr, 0},
+        {"SETTINGS", 107, 0, nullptr, 0},
+        {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
+        {"CYCLE THEME", kMenuActionCycleTheme, 0, nullptr, 0},
+        {"SHOW DESKTOP", 9, 0, nullptr, 0},
+        {"SCREENSHOT", 50, 0, nullptr, 0},
+    };
+    // Taskbar tab right-click menu — explicit Restore / Minimize / Maximize / Close
+    // scoped to the hovered tab's public window identity.
+    static const duetos::drivers::video::MenuItem kTaskbarTabMenuItems[] = {
+        {"RESTORE", kMenuActionTabRestore, 0, nullptr, 0},   {"MINIMIZE", kMenuActionTabMinimize, 0, nullptr, 0},
+        {"MAXIMIZE", kMenuActionTabMaximize, 0, nullptr, 0}, {nullptr, 0, kMenuItemFlagSeparator, nullptr, 0},
+        {"CLOSE", kMenuActionTabClose, 0, nullptr, 0},
     };
     // Taskbar right-click menu — the everyday "manage windows
     // from the bar" gesture. TASK MANAGER uses the 100+role
@@ -2332,7 +2683,10 @@ void MouseReaderTask(void*)
             if (drag.window == duetos::drivers::video::kWindowInvalid)
             {
                 drag.active = false;
+                drag.pending_max_restore = false;
                 drag.window_identity = 0;
+                drag.anchor_cx = 0;
+                drag.anchor_cy = 0;
                 duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
                 SerialWrite("[ui] stale title drag cancelled\n");
             }
@@ -2407,6 +2761,7 @@ void MouseReaderTask(void*)
         // highlighted row actually moved, not on every cursor
         // jiggle within a row (the cursor sprite itself is
         // already repainted by CursorMove above).
+        const bool alt_tab_hover_changed = duetos::drivers::video::AltTabHudTrackHover(cx, cy);
         const bool menu_hover_changed = duetos::drivers::video::MenuTrackHoverAt(cx, cy);
 
         // Tooltip hover tracker. Records widget-under-cursor
@@ -2599,7 +2954,12 @@ void MouseReaderTask(void*)
         bool pe_right_skip = false;
         if (right_press)
         {
-            if (duetos::drivers::video::MenuIsOpen())
+            if (duetos::drivers::video::AltTabHudIsOpen())
+            {
+                duetos::drivers::video::AltTabHudClose();
+                SerialWrite("[ui] alt-tab dismiss (rclick)\n");
+            }
+            else if (duetos::drivers::video::MenuIsOpen())
             {
                 // If the open menu belongs to a PE
                 // TrackPopupMenu syscall, signal cancel so the
@@ -2612,9 +2972,22 @@ void MouseReaderTask(void*)
             }
             else if (duetos::drivers::video::TaskbarContains(cx, cy))
             {
-                duetos::drivers::video::MenuOpen(kTaskbarMenuItems,
-                                                 sizeof(kTaskbarMenuItems) / sizeof(kTaskbarMenuItems[0]), cx, cy, 0);
-                SerialWrite("[ui] right-click target=taskbar\n");
+                const duetos::u32 tab_hit = duetos::drivers::video::TaskbarTabAt(cx, cy);
+                if (tab_hit != duetos::drivers::video::kWindowInvalid)
+                {
+                    duetos::drivers::video::MenuOpenWindow(
+                        kTaskbarTabMenuItems, sizeof(kTaskbarTabMenuItems) / sizeof(kTaskbarTabMenuItems[0]), cx, cy,
+                        kMenuCtxTaskbarTab, duetos::drivers::video::WindowPublicHandle(tab_hit));
+                    SerialWrite("[ui] right-click target=taskbar-tab window=");
+                    SerialWriteHex(tab_hit);
+                    SerialWrite("\n");
+                }
+                else
+                {
+                    duetos::drivers::video::MenuOpen(
+                        kTaskbarMenuItems, sizeof(kTaskbarMenuItems) / sizeof(kTaskbarMenuItems[0]), cx, cy, 0);
+                    SerialWrite("[ui] right-click target=taskbar\n");
+                }
             }
             else
             {
@@ -2706,15 +3079,15 @@ void MouseReaderTask(void*)
         //   4.  Title bar → raise + begin drag.
         //   5.  Any other part of a window → raise only.
         bool menu_handled = false;
+        bool need_compose = false;
+        bool composed_this_iter = false;
         // DnD gate: a press edge during a drag resolves the
         // drop at the cursor position. Consume the click so
         // it doesn't fall through.
         if (press_edge && duetos::drivers::video::DndIsActive())
         {
             duetos::drivers::video::DndResolveAt(cx, cy);
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            need_compose = true;
             menu_handled = true;
         }
         // Modal-input gate: a press edge during a Move /
@@ -2723,9 +3096,7 @@ void MouseReaderTask(void*)
         if (press_edge && duetos::drivers::video::ModalInputIsActive())
         {
             duetos::drivers::video::ModalInputOnPress(cx, cy);
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            need_compose = true;
             menu_handled = true;
         }
         // Modal-dialog gate: if a MessageBox / InputBox is up,
@@ -2738,12 +3109,37 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
             // Same contract as the keyboard path: fire the
             // resolved callback with no compositor lock held.
             duetos::drivers::video::DialogDrainResolved();
             menu_handled = true; // suppress every downstream press path
         }
-        if (press_edge && duetos::drivers::video::MenuIsOpen())
+        // Aurora Alt+Tab HUD mouse click: click a card to switch, click outside
+        // to dismiss; consume clicks over the overlay padding cleanly.
+        if (press_edge && !menu_handled && duetos::drivers::video::AltTabHudIsOpen())
+        {
+            const duetos::i32 card = duetos::drivers::video::AltTabHudHitTest(cx, cy);
+            if (card >= 0)
+            {
+                duetos::drivers::video::AltTabHudSelectIndex(static_cast<duetos::u32>(card));
+                const auto switched = duetos::drivers::video::AltTabHudCommitSelection();
+                SerialWrite("[ui] alt-tab click window=");
+                SerialWriteHex(switched);
+                SerialWrite("\n");
+                need_compose = true;
+            }
+            else if (!duetos::drivers::video::AltTabHudContains(cx, cy))
+            {
+                duetos::drivers::video::AltTabHudClose();
+                SerialWrite("[ui] alt-tab dismiss\n");
+                need_compose = true;
+            }
+            menu_handled = true;
+        }
+        // HOOK SEAM (QuickLauncher): modal mouse overlay dispatch goes here
+        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}`.
+        if (press_edge && !menu_handled && duetos::drivers::video::MenuIsOpen())
         {
             // Track stack depth around MenuItemAt so we can
             // detect "click on a submenu row opened a child
@@ -2754,43 +3150,24 @@ void MouseReaderTask(void*)
             const duetos::u32 prev_depth = duetos::drivers::video::MenuStackDepth();
             const duetos::u32 action = duetos::drivers::video::MenuItemAt(cx, cy);
             const duetos::u32 new_depth = duetos::drivers::video::MenuStackDepth();
-            bool keep_open = false;
             if (new_depth > prev_depth)
             {
                 // Submenu opened — keep menu up, dispatch nothing.
-                keep_open = true;
-            }
-            else if (action != 0)
-            {
-                if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
-                {
-                    duetos::subsystems::win32::TrackPopupCompleteFromKernel(action);
-                }
-                else
-                {
-                    duetos::core::DispatchMenuAction(action, ctx, window_identity);
-                }
+                need_compose = true;
             }
             else
             {
-                // Click missed item / outside menu — cancel.
-                if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
+                duetos::drivers::video::MenuClose();
+                if (action != 0)
+                {
+                    DispatchBootMenuAction(action, ctx, window_identity);
+                }
+                else if (ctx == duetos::subsystems::win32::kTrackPopupSentinelCtx)
                 {
                     duetos::subsystems::win32::TrackPopupCompleteFromKernel(0);
                 }
+                need_compose = true;
             }
-            if (!keep_open)
-            {
-                duetos::drivers::video::MenuClose();
-            }
-            // Force an immediate recompose so any console
-            // output the action wrote (HELP / ABOUT / -> RAISED
-            // ...) appears now rather than waiting up to a
-            // second for the ui-ticker. Also clears (or refreshes)
-            // the menu panel from the framebuffer.
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
             menu_handled = true;
         }
 
@@ -2850,9 +3227,7 @@ void MouseReaderTask(void*)
                 if (is_dbl)
                 {
                     duetos::drivers::video::DesktopIconActivate(icon);
-                    duetos::drivers::video::CursorHide();
-                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                    duetos::drivers::video::CursorShow();
+                    need_compose = true;
                     s_icon_dc_idx = -1; // consume so a triple-click doesn't re-fire
                     SerialWrite("[ui] desktop icon launch idx=");
                     SerialWriteHex(static_cast<duetos::u64>(icon));
@@ -2965,9 +3340,7 @@ void MouseReaderTask(void*)
                 next = (next < 0) ? 0 : (next > 100 ? 100 : next);
                 audio::AudioSetMasterVolume(static_cast<duetos::u8>(next));
                 audio::AudioSetMuted(false);
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
                 menu_handled = true;
             }
 
@@ -2985,9 +3358,7 @@ void MouseReaderTask(void*)
                     const duetos::u32 ay = (vy > fh) ? vy - fh : 0;
                     duetos::drivers::video::VolumeFlyoutOpen(ax, ay);
                 }
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
                 menu_handled = true;
             }
             else if (press_edge && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
@@ -3001,18 +3372,14 @@ void MouseReaderTask(void*)
                 {
                     duetos::drivers::video::VolumeFlyoutSetFromX(cx);
                 }
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
                 menu_handled = true;
             }
             else if (press_edge && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
                      !duetos::drivers::video::VolumeFlyoutContains(cx, cy))
             {
                 duetos::drivers::video::VolumeFlyoutClose();
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
             }
         }
 
@@ -3083,11 +3450,10 @@ void MouseReaderTask(void*)
             }
         }
 
-        // Search pill press opens the Start menu — the launcher surface
-        // is where you go looking for an app. There is no free-text
-        // index behind the pill yet (see the GAP in taskbar.cpp), so it
-        // routes to the closest real destination rather than being a
-        // control that swallows a click and does nothing.
+        // Search pill press opens the Start menu today — the launcher surface
+        // is where you go looking for an app.
+        // HOOK SEAM (QuickLauncher): replace StartMenuRebuildAndOpen() with QuickLauncherOpen()
+        // once @web-apps-ux-eng merges `quick_launcher.{h,cpp}`.
         if (press_edge && !menu_handled && !drag.active)
         {
             duetos::u32 qx = 0, qy = 0, qw = 0, qh = 0;
@@ -3117,9 +3483,7 @@ void MouseReaderTask(void*)
             {
                 const bool now_active = duetos::drivers::video::WindowShowDesktopToggle();
                 SerialWrite(now_active ? "[ui] show-desktop ON\n" : "[ui] show-desktop OFF\n");
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
                 menu_handled = true; // sliver ate the click
             }
         }
@@ -3200,13 +3564,27 @@ void MouseReaderTask(void*)
             const duetos::u32 tab_hit = duetos::drivers::video::TaskbarTabAt(cx, cy);
             if (tab_hit != duetos::drivers::video::kWindowInvalid)
             {
-                duetos::drivers::video::WindowRaise(tab_hit);
-                SerialWrite("[ui] taskbar raise window=");
+                const duetos::u32 tab_pub = duetos::drivers::video::WindowPublicHandle(tab_hit);
+                if (duetos::drivers::video::WindowIsVisible(tab_hit) &&
+                    duetos::drivers::video::WindowActive() == tab_hit)
+                {
+                    duetos::drivers::video::WindowMinimize(tab_hit);
+                    duetos::drivers::video::AltTabHudMarkMinimized(tab_pub, true);
+                    SerialWrite("[ui] taskbar minimize window=");
+                }
+                else
+                {
+                    if (!duetos::drivers::video::WindowIsVisible(tab_hit))
+                    {
+                        duetos::drivers::video::WindowSetVisible(tab_hit, true);
+                    }
+                    duetos::drivers::video::WindowRaise(tab_hit);
+                    duetos::drivers::video::AltTabHudMarkMinimized(tab_pub, false);
+                    SerialWrite("[ui] taskbar raise window=");
+                }
                 SerialWriteHex(tab_hit);
                 SerialWrite("\n");
-                duetos::drivers::video::CursorHide();
-                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                duetos::drivers::video::CursorShow();
+                need_compose = true;
                 menu_handled = true; // taskbar ate the click
             }
             else
@@ -3221,9 +3599,7 @@ void MouseReaderTask(void*)
                 {
                     duetos::core::DispatchMenuAction(112, 0);
                     SerialWrite("[ui] taskbar clock click -> calendar\n");
-                    duetos::drivers::video::CursorHide();
-                    duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-                    duetos::drivers::video::CursorShow();
+                    need_compose = true;
                     menu_handled = true;
                 }
                 else if (!duetos::drivers::video::TaskbarIsLocked())
@@ -3236,13 +3612,14 @@ void MouseReaderTask(void*)
             }
         }
 
-        if (press_edge && menu_handled)
+        if (press_edge && menu_handled && !composed_this_iter)
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
         }
-        else if (press_edge && !drag.active)
+        else if (press_edge && !drag.active && !menu_handled)
         {
             const auto hit = duetos::drivers::video::WindowTopmostAt(cx, cy);
             if (hit != duetos::drivers::video::kWindowInvalid)
@@ -3269,6 +3646,8 @@ void MouseReaderTask(void*)
                     }
                     else
                     {
+                        duetos::drivers::video::AltTabHudMarkMinimized(duetos::drivers::video::WindowPublicHandle(hit),
+                                                                       false);
                         duetos::drivers::video::WindowSetVisible(hit, false);
                         SerialWrite("[ui] hide window=");
                         SerialWriteHex(hit);
@@ -3295,6 +3674,8 @@ void MouseReaderTask(void*)
                 else if (duetos::drivers::video::WindowPointInMinBox(hit, cx, cy))
                 {
                     duetos::drivers::video::WindowMinimize(hit);
+                    duetos::drivers::video::AltTabHudMarkMinimized(duetos::drivers::video::WindowPublicHandle(hit),
+                                                                   true);
                     SerialWrite("[ui] minimize window=");
                     SerialWriteHex(hit);
                     SerialWrite("\n");
@@ -3346,8 +3727,11 @@ void MouseReaderTask(void*)
                             s_title_dc_tick = now_tick;
                             s_title_dc_hwnd = title_public;
                             drag.active = true;
+                            drag.pending_max_restore = duetos::drivers::video::WindowIsMaximized(hit);
                             drag.window = hit;
                             drag.window_identity = title_public;
+                            drag.anchor_cx = cx;
+                            drag.anchor_cy = cy;
                             drag.grab_offset_x = cx - wx;
                             drag.grab_offset_y = cy - wy;
                             SerialWrite("[ui] drag begin window=");
@@ -3376,6 +3760,7 @@ void MouseReaderTask(void*)
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
                 duetos::drivers::video::CursorShow();
+                composed_this_iter = true;
             }
         }
         if (release_edge && drag.active)
@@ -3424,14 +3809,18 @@ void MouseReaderTask(void*)
             SerialWriteHex(drag.window);
             SerialWrite("\n");
             drag.active = false;
+            drag.pending_max_restore = false;
             drag.window = duetos::drivers::video::kWindowInvalid;
             drag.window_identity = 0;
+            drag.anchor_cx = 0;
+            drag.anchor_cy = 0;
             duetos::drivers::video::SnapPreviewArm(duetos::drivers::video::SnapZone::None);
             if (snapped)
             {
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
                 duetos::drivers::video::CursorShow();
+                composed_this_iter = true;
             }
         }
         if (release_edge && sb_drag.active)
@@ -3459,6 +3848,7 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
             SerialWrite("[ui] taskbar dock -> ");
             SerialWrite(duetos::drivers::video::TaskbarGetDock() == duetos::drivers::video::TaskbarDock::Top
                             ? "top (drag-snap)\n"
@@ -3474,8 +3864,9 @@ void MouseReaderTask(void*)
         // compositor-owned states (menu open, mid-drag, over
         // the taskbar / calendar). Close-box presses on a PE
         // re-route to WM_CLOSE (already handled below).
-        if (!drag.active && !menu_handled && !duetos::drivers::video::TaskbarContains(cx, cy) &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy))
+        if (!drag.active && !menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
+            !duetos::drivers::video::TaskbarContains(cx, cy) && !duetos::drivers::video::MenuIsOpen() &&
+            !duetos::drivers::video::CalendarContains(cx, cy))
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();
             const auto pe_hit = (captured != duetos::drivers::video::kWindowInvalid)
@@ -3648,46 +4039,90 @@ void MouseReaderTask(void*)
                 duetos::drivers::video::CursorHide();
                 duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
                 duetos::drivers::video::CursorShow();
+                composed_this_iter = true;
             }
         }
 
         if (drag.active)
         {
-            // Position the window so the grabbed pixel stays
-            // under the cursor. Any sub-pixel clamp lives
-            // inside WindowMoveTo.
-            const duetos::u32 nx = (cx > drag.grab_offset_x) ? cx - drag.grab_offset_x : 0;
-            const duetos::u32 ny = (cy > drag.grab_offset_y) ? cy - drag.grab_offset_y : 0;
-            duetos::drivers::video::WindowMoveTo(drag.window, nx, ny);
-            // Aero-style snap-zone hover preview. Hit-test the
-            // cursor against the screen-edge / corner bands and
-            // arm the preview rect. Re-arming the same zone is a
-            // no-op (cheap scalar write); leaving every band
-            // clears the armed state so the overlay disappears
-            // when the user steers back to the interior.
-            duetos::drivers::video::SnapZone zone = duetos::drivers::video::SnapPreviewHitTest(cx, cy);
-            if (zone != duetos::drivers::video::SnapZone::None)
+            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
+            if (drag.pending_max_restore &&
+                duetos::drivers::video::DragExceedsThreshold(cx, cy, drag.anchor_cx, drag.anchor_cy, 4u))
             {
-                // Suppress the arm when the dragged window
-                // already occupies exactly the target rect —
-                // the preview would just sit on top of the
-                // window's own chrome with nothing to suggest.
-                duetos::u32 zx = 0, zy = 0, zw = 0, zh = 0;
-                duetos::drivers::video::SnapZoneGetRect(zone, &zx, &zy, &zw, &zh);
-                duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-                if (duetos::drivers::video::WindowGetBounds(drag.window, &wx, &wy, &ww, &wh) && wx == zx && wy == zy &&
-                    ww == zw && wh == zh)
+                for (duetos::u32 step = 0; step < 32u && duetos::drivers::video::WindowAnimateActive(drag.window);
+                     ++step)
                 {
-                    zone = duetos::drivers::video::SnapZone::None;
+                    if (!duetos::drivers::video::WindowAnimateStepAll())
+                    {
+                        break;
+                    }
                 }
+                duetos::u32 max_x = 0, max_y = 0, max_w = 0, max_h = 0;
+                duetos::drivers::video::WindowGetBounds(drag.window, &max_x, &max_y, &max_w, &max_h);
+                duetos::drivers::video::WindowRestore(drag.window);
+                for (duetos::u32 step = 0; step < 32u && duetos::drivers::video::WindowAnimateActive(drag.window);
+                     ++step)
+                {
+                    if (!duetos::drivers::video::WindowAnimateStepAll())
+                    {
+                        break;
+                    }
+                }
+                duetos::u32 rw = 0, rh = 0;
+                duetos::drivers::video::WindowGetBounds(drag.window, nullptr, nullptr, &rw, &rh);
+                const auto fb = duetos::drivers::video::FramebufferGet();
+                const duetos::u32 title_h = duetos::drivers::video::ThemeCurrent().title_bar_height
+                                                ? duetos::drivers::video::ThemeCurrent().title_bar_height
+                                                : 22u;
+                const auto placed = duetos::drivers::video::ComputeDragRestorePlacement(
+                    cx, cy, max_x, max_y, max_w, rw, rh, fb.width, fb.height, title_h);
+                drag.grab_offset_x = placed.grab_offset_x;
+                drag.grab_offset_y = placed.grab_offset_y;
+                drag.pending_max_restore = false;
+                SerialWrite("[ui] drag-restore window=");
+                SerialWriteHex(drag.window);
+                SerialWrite("\n");
             }
-            duetos::drivers::video::SnapPreviewArm(zone);
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            if (!drag.pending_max_restore)
+            {
+                // Position the window so the grabbed pixel stays
+                // under the cursor. Any sub-pixel clamp lives
+                // inside WindowMoveTo.
+                const duetos::u32 nx = (cx > drag.grab_offset_x) ? cx - drag.grab_offset_x : 0;
+                const duetos::u32 ny = (cy > drag.grab_offset_y) ? cy - drag.grab_offset_y : 0;
+                duetos::drivers::video::WindowMoveTo(drag.window, nx, ny);
+                // Aero-style snap-zone hover preview. Hit-test the
+                // cursor against the screen-edge / corner bands and
+                // arm the preview rect. Re-arming the same zone is a
+                // no-op (cheap scalar write); leaving every band
+                // clears the armed state so the overlay disappears
+                // when the user steers back to the interior.
+                duetos::drivers::video::SnapZone zone = duetos::drivers::video::SnapPreviewHitTest(cx, cy);
+                if (zone != duetos::drivers::video::SnapZone::None)
+                {
+                    // Suppress the arm when the dragged window
+                    // already occupies exactly the target rect —
+                    // the preview would just sit on top of the
+                    // window's own chrome with nothing to suggest.
+                    duetos::u32 zx = 0, zy = 0, zw = 0, zh = 0;
+                    duetos::drivers::video::SnapZoneGetRect(zone, &zx, &zy, &zw, &zh);
+                    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
+                    if (duetos::drivers::video::WindowGetBounds(drag.window, &wx, &wy, &ww, &wh) && wx == zx &&
+                        wy == zy && ww == zw && wh == zh)
+                    {
+                        zone = duetos::drivers::video::SnapZone::None;
+                    }
+                }
+                duetos::drivers::video::SnapPreviewArm(zone);
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                composed_this_iter = true;
+            }
         }
         else if (sb_drag.active)
         {
+            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
             // Scrollbar drag — follow the cursor's vertical
             // position, translate via ScrollbarDragTo, dispatch.
             duetos::drivers::video::WindowScrollbarSurface s{};
@@ -3701,9 +4136,11 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
         }
         else if (resize.active)
         {
+            FlushTrailingMotionForCompose(pending, p.buttons, &cx, &cy);
             // Resize-drag: feed the cumulative cursor delta
             // since the press into the resize calc, anchored
             // on the press-time bounds.
@@ -3714,8 +4151,9 @@ void MouseReaderTask(void*)
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
         }
-        else
+        else if (!menu_handled && !duetos::drivers::video::AltTabHudIsOpen())
         {
             // Non-drag path: route clicks + motion through the
             // widget table as before. Only reachable when the
@@ -3760,31 +4198,16 @@ void MouseReaderTask(void*)
             duetos::apps::about::AboutMouseInput(cx, cy, p.buttons);
         }
 
-        // Hover responsiveness: when a menu is open and the
-        // highlighted row changed this frame, force an immediate
-        // recompose so the highlight tracks the mouse without
-        // waiting for the 1 Hz ui-ticker. Gated on an actual
-        // hover-row change (not raw motion): a packet that only
-        // jiggles the cursor inside one row produces an identical
-        // menu and the cursor sprite is already repainted by
-        // CursorMove — a full-screen recompose there is the
-        // wasted work that overran the PS/2 ring. Skipped during
-        // drag (drag has its own compose) and when the menu was
-        // already handled (the dispatch path composes too).
-        if (!drag.active && !menu_handled && duetos::drivers::video::MenuIsOpen() && menu_hover_changed)
+        // Single change-gated recompose for open overlays, hover transitions,
+        // or deferred non-press updates (wheel volume, outside-flyout close).
+        if (!drag.active && !composed_this_iter &&
+            (need_compose || alt_tab_hover_changed || (duetos::drivers::video::MenuIsOpen() && menu_hover_changed) ||
+             icon_hover_changed))
         {
             duetos::drivers::video::CursorHide();
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
-        }
-
-        // Same change-gated recompose for the desktop-icon hover highlight:
-        // repaint only when the hovered icon changed, never per packet.
-        if (!drag.active && !menu_handled && icon_hover_changed)
-        {
-            duetos::drivers::video::CursorHide();
-            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
-            duetos::drivers::video::CursorShow();
+            composed_this_iter = true;
         }
 
         duetos::drivers::video::CompositorUnlock();

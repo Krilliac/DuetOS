@@ -110,8 +110,8 @@ bool MenuIsOpen();
 /// Used by the taskbar to paint the active/open state on the START cell.
 bool MenuIsStartMenuOpen();
 
-/// Paint every open panel, low-to-high. Called from DesktopCompose
-/// AFTER taskbar so the menu sits on top of everything.
+/// Paint every open panel, low-to-high, plus the Alt+Tab HUD overlay when
+/// open. Called from DesktopCompose AFTER taskbar so overlays sit on top.
 void MenuRedraw();
 
 /// Hit-test the topmost panel only and return the action_id of
