@@ -1,16 +1,19 @@
 #include "apps/imageview.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/dnd.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
+#include "drivers/video/theme.h"
 #include "fs/fat32.h"
 #include "mm/kheap.h"
 #include "util/bmp.h"
@@ -215,14 +218,49 @@ AppLabel& IvFooterLabel()
     return g_imageview.chain.tail.tail.tail.tail.tail.tail.tail.tail.tail.head;
 }
 
+duetos::drivers::video::app_widgets::AppPalette Pal()
+{
+    using duetos::drivers::video::ThemeCurrent;
+    using duetos::drivers::video::ThemeRole;
+    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::ImageView)];
+    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+}
+
+void ApplyImageviewPalette()
+{
+    const auto p = Pal();
+    const u32 bg = p.aurora ? p.body : kBg;
+    const u32 fg = p.aurora ? p.ink : kInkFg;
+    const u32 dim = p.aurora ? p.ink_3 : kInkDim;
+
+    auto& toolbar = g_imageview.chain.head;
+    toolbar.bg_rgb = p.aurora ? p.wash : 0U;
+
+    for (u32 i = 0; i < kIvNavBtnCount; ++i)
+    {
+        AppButton* btn = IvNavButton(i);
+        btn->bg_rgb = p.aurora ? p.recess : 0U;
+        btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+    }
+
+    auto& header = IvHeaderLabel();
+    header.fg_rgb = dim;
+    header.bg_rgb = bg;
+
+    auto& status = IvStatusLabel();
+    status.fg_rgb = fg;
+    status.bg_rgb = bg;
+
+    auto& footer = IvFooterLabel();
+    footer.fg_rgb = dim;
+    footer.bg_rgb = bg;
+}
+
 void BindImageviewOnce()
 {
     if (g_imageview_bound)
         return;
     g_imageview_bound = true;
-
-    auto& toolbar = g_imageview.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
 
     static const char* const kIvNavLabels[kIvNavBtnCount] = {"PREV", "NEXT", "RSCN", "Z-", "Z+", "ZRST"};
     using ClickFn = void (*)();
@@ -234,33 +272,27 @@ void BindImageviewOnce()
         btn->label = kIvNavLabels[i];
         btn->on_click = kIvNavClicks[i];
         btn->weight = ChromeTextWeight::Regular;
-        btn->bg_rgb = 0; // theme role default
-        btn->fg_rgb = 0x00101828U;
     }
 
     auto& header = IvHeaderLabel();
     header.text = g_idx_text;
     header.role = ChromeTextRole::Caption;
     header.weight = ChromeTextWeight::Regular;
-    header.fg_rgb = kInkDim;
-    header.bg_rgb = kBg;
     header.align_left = true;
 
     auto& status = IvStatusLabel();
     status.text = g_state.status;
     status.role = ChromeTextRole::Body;
     status.weight = ChromeTextWeight::Regular;
-    status.fg_rgb = kInkFg;
-    status.bg_rgb = kBg;
     status.align_left = true;
 
     auto& footer = IvFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = kInkDim;
-    footer.bg_rgb = kBg;
     footer.align_left = true;
+
+    ApplyImageviewPalette();
 }
 
 // Re-anchor the toolbar + buttons + labels to the live client
@@ -1213,7 +1245,10 @@ bool DecodeCurrent(u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const auto p = Pal();
+    const u32 bg = p.aurora ? p.body : kBg;
+    const u32 dim = p.aurora ? p.ink_3 : kInkDim;
+    FramebufferFillRect(cx, cy, cw, ch, bg);
 
     // Pass D chrome: refresh the [i/N] header + footer text
     // from live state, re-anchor the toolbar / labels to the
@@ -1221,6 +1256,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // image canvas (raw paint, carve-out) sits in the band
     // between the status row and the footer label.
     BindImageviewOnce();
+    ApplyImageviewPalette();
     RefreshImageviewStatus();
     RefreshImageviewFooter();
     RebindImageviewBounds(cx, cy, cw, ch);
@@ -1320,8 +1356,8 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         // state path, so promoting to two persistent AppLabels
         // would add chain bytes for a code path the live desktop
         // almost never visits.
-        FramebufferDrawString(cx + 4, img_y + 4, "Press Ctrl+Alt+P to take a screenshot,", kInkDim, kBg);
-        FramebufferDrawString(cx + 4, img_y + 4 + kRowH, "then 'r' here to rescan.", kInkDim, kBg);
+        FramebufferDrawString(cx + 4, img_y + 4, "Press Ctrl+Alt+P to take a screenshot,", dim, bg);
+        FramebufferDrawString(cx + 4, img_y + 4 + kRowH, "then 'r' here to rescan.", dim, bg);
     }
     // Footer hint is now painted by the AppLabel inside
     // g_imageview — see RefreshImageviewFooter.
@@ -1468,26 +1504,17 @@ void ImageViewOnWheel(duetos::i32 dz, duetos::u8 modifiers)
     if (dz == 0)
         return;
     using duetos::drivers::input::kKeyModCtrl;
+    const u32 notches = duetos::apps::ux::AbsWheelNotches(dz);
+    const u32 clamped_notches = (notches > 16U) ? 16U : notches;
     if ((modifiers & kKeyModCtrl) != 0)
     {
-        // Ctrl+wheel — zoom the image without touching window
-        // geometry. Each wheel tick moves zoom_percent by one
-        // kZoomStepPct grain; clamping happens inside
-        // ApplyZoomDelta. The decoded thumbnail buffer is left
-        // alone; DrawFn rescales it on the next compose tick.
-        const duetos::i32 steps = (dz > 0) ? dz : -dz;
         const duetos::i32 sign = (dz > 0) ? 1 : -1;
-        ApplyZoomDelta(sign * static_cast<duetos::i32>(kZoomStepPct) * steps);
+        ApplyZoomDelta(sign * static_cast<duetos::i32>(kZoomStepPct) * static_cast<duetos::i32>(clamped_notches));
         return;
     }
-    // Plain wheel — step image. Wheel down advances; wheel up
-    // steps back.
     const bool forward = (dz < 0);
-    const duetos::i32 steps = (dz > 0) ? dz : -dz;
-    for (duetos::i32 i = 0; i < steps; ++i)
-    {
+    for (u32 i = 0; i < clamped_notches; ++i)
         StepIndex(forward);
-    }
 }
 
 WindowHandle ImageViewWindow()

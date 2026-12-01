@@ -310,4 +310,282 @@ inline void FormatNotesStatus(char* dst, duetos::u32 cap, const char* filename, 
     AppendLiteral(dst, cap, &o, (chars == 1U) ? " char" : " chars");
 }
 
+inline constexpr duetos::u32 kFilesNameMaxLen = 63U;
+
+enum class RenameRejectReason : duetos::u8
+{
+    Ok = 0,
+    Empty = 1,
+    DotOrDotDot = 2,
+    PathSeparator = 3,
+    ControlChar = 4,
+    InvalidChar = 5,
+    LeadingOrTrailingDotSpace = 6,
+    TooLong = 7,
+    SameName = 8,
+    Collision = 9,
+    ReadOnlyFs = 10,
+    IsDirectory = 11,
+    CanaryBlocked = 12,
+    PersistenceBlocked = 13,
+    PathOverflow = 14,
+};
+
+inline const char* RenameRejectMessage(RenameRejectReason r)
+{
+    switch (r)
+    {
+    case RenameRejectReason::Ok:
+        return "ok";
+    case RenameRejectReason::Empty:
+        return "rename: name cannot be empty";
+    case RenameRejectReason::DotOrDotDot:
+        return "rename: '.' and '..' are reserved";
+    case RenameRejectReason::PathSeparator:
+        return "rename: path separators not allowed";
+    case RenameRejectReason::ControlChar:
+        return "rename: control or non-ASCII chars not allowed";
+    case RenameRejectReason::InvalidChar:
+        return "rename: invalid filename character";
+    case RenameRejectReason::LeadingOrTrailingDotSpace:
+        return "rename: invalid leading/trailing dot or space";
+    case RenameRejectReason::TooLong:
+        return "rename: filename too long";
+    case RenameRejectReason::SameName:
+        return "rename: name unchanged";
+    case RenameRejectReason::Collision:
+        return "rename: target already exists";
+    case RenameRejectReason::ReadOnlyFs:
+        return "rename: filesystem is read-only";
+    case RenameRejectReason::IsDirectory:
+        return "rename: directory rename not supported";
+    case RenameRejectReason::CanaryBlocked:
+        return "rename: blocked (canary/suspicious target)";
+    case RenameRejectReason::PersistenceBlocked:
+        return "rename: blocked (protected persistence path)";
+    case RenameRejectReason::PathOverflow:
+        return "rename: path exceeds buffer limit";
+    default:
+        return "rename failed";
+    }
+}
+
+/// Case-insensitive bounded ASCII string equality.
+inline bool StrEqCi(const char* a, const char* b, duetos::u32 max_len = 4096U)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    duetos::u32 i = 0;
+    while (i < max_len && a[i] != '\0' && b[i] != '\0')
+    {
+        if (ToUpperAscii(a[i]) != ToUpperAscii(b[i]))
+            return false;
+        ++i;
+    }
+    if (i >= max_len)
+        return false;
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+/// Strict single-component filename validator shared by Files rename
+/// and ASan+UBSan host tests. Rejects empty/whitespace-only, `.`, `..`,
+/// `/` or `\`, control / non-ASCII bytes, FAT/Win32-illegal punctuation
+/// (`"*:<>?|`), leading/trailing whitespace or trailing `.`, and length
+/// overflow past `max_len`.
+inline RenameRejectReason ValidateNewFilename(const char* name, duetos::u32 max_len = kFilesNameMaxLen)
+{
+    if (name == nullptr || name[0] == '\0')
+        return RenameRejectReason::Empty;
+    if (max_len == 0)
+        return RenameRejectReason::TooLong;
+
+    duetos::u32 len = 0;
+    bool all_spaces = true;
+    while (name[len] != '\0')
+    {
+        const char ch = name[len];
+        const duetos::u8 uc = static_cast<duetos::u8>(ch);
+        if (uc < 0x20U || uc >= 0x7FU)
+            return RenameRejectReason::ControlChar;
+        if (ch == '/' || ch == '\\')
+            return RenameRejectReason::PathSeparator;
+        if (ch == '"' || ch == '*' || ch == ':' || ch == '<' || ch == '>' || ch == '?' || ch == '|')
+            return RenameRejectReason::InvalidChar;
+        if (ch != ' ')
+            all_spaces = false;
+        ++len;
+        if (len > max_len)
+            return RenameRejectReason::TooLong;
+    }
+
+    if (all_spaces)
+        return RenameRejectReason::Empty;
+    if ((len == 1U && name[0] == '.') || (len == 2U && name[0] == '.' && name[1] == '.'))
+        return RenameRejectReason::DotOrDotDot;
+    if (name[0] == ' ' || name[len - 1U] == ' ' || name[len - 1U] == '.')
+        return RenameRejectReason::LeadingOrTrailingDotSpace;
+    return RenameRejectReason::Ok;
+}
+
+/// Full policy + syntactic + collision validator for a Files rename request.
+inline RenameRejectReason ValidateRenameRequest(const char* old_name, const char* new_name, const char* const* siblings,
+                                                duetos::u32 sibling_count, bool read_only_fs, bool is_dir,
+                                                bool canary_blocked, bool persistence_blocked,
+                                                bool dst_exists_on_disk = false, duetos::u32 max_len = kFilesNameMaxLen)
+{
+    if (read_only_fs)
+        return RenameRejectReason::ReadOnlyFs;
+    if (is_dir)
+        return RenameRejectReason::IsDirectory;
+    if (canary_blocked)
+        return RenameRejectReason::CanaryBlocked;
+    if (persistence_blocked)
+        return RenameRejectReason::PersistenceBlocked;
+
+    const RenameRejectReason syn = ValidateNewFilename(new_name, max_len);
+    if (syn != RenameRejectReason::Ok)
+        return syn;
+
+    if (old_name != nullptr && StrEqCi(old_name, new_name))
+        return RenameRejectReason::SameName;
+
+    if (siblings != nullptr)
+    {
+        for (duetos::u32 i = 0; i < sibling_count; ++i)
+        {
+            const char* sib = siblings[i];
+            if (sib == nullptr || sib[0] == '\0')
+                continue;
+            if (old_name != nullptr && StrEqCi(sib, old_name))
+                continue;
+            if (StrEqCi(sib, new_name))
+                return RenameRejectReason::Collision;
+        }
+    }
+    if (dst_exists_on_disk)
+        return RenameRejectReason::Collision;
+    return RenameRejectReason::Ok;
+}
+
+/// Build an absolute volume-relative path `"/dir0/dir1/.../filename"` into
+/// `out[0..out_cap-1]`. Fails closed (returns false and clears `out[0]`)
+/// on invalid args or buffer overflow.
+inline bool BuildScopedChildPath(const char* const* dir_parts, duetos::u32 dir_depth, const char* filename, char* out,
+                                 duetos::u32 out_cap)
+{
+    if (out == nullptr || out_cap < 2U)
+        return false;
+    out[0] = '\0';
+    if (filename == nullptr || filename[0] == '\0')
+        return false;
+    if (dir_depth > 0 && dir_parts == nullptr)
+        return false;
+
+    duetos::u32 pos = 0;
+    out[pos++] = '/';
+    for (duetos::u32 d = 0; d < dir_depth; ++d)
+    {
+        const char* seg = dir_parts[d];
+        if (seg == nullptr || seg[0] == '\0')
+        {
+            out[0] = '\0';
+            return false;
+        }
+        for (duetos::u32 i = 0; seg[i] != '\0'; ++i)
+        {
+            if (pos + 2U >= out_cap)
+            {
+                out[0] = '\0';
+                return false;
+            }
+            out[pos++] = seg[i];
+        }
+        if (pos + 1U >= out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[pos++] = '/';
+    }
+
+    for (duetos::u32 i = 0; filename[i] != '\0'; ++i)
+    {
+        if (pos + 1U >= out_cap)
+        {
+            out[0] = '\0';
+            return false;
+        }
+        out[pos++] = filename[i];
+    }
+    out[pos] = '\0';
+    return true;
+}
+
+inline constexpr duetos::u32 kCrumbMaxSegments = 10U;
+
+struct CrumbSegment
+{
+    duetos::u32 start;
+    duetos::u32 len;
+    duetos::u32 target_depth;
+    duetos::u32 x0;
+    duetos::u32 x1;
+    bool clickable;
+};
+
+/// Parse a Files breadcrumb path (e.g. `"DISK:/SUB1/SUB2/"` or `"RAM:/etc/"`)
+/// into ordered directory segments. Segment 0 is the root (`"DISK:/"`),
+/// each subsequent segment is a child directory name, and parent segments
+/// (`i + 1 < count`) are marked `clickable`.
+inline duetos::u32 ParseCrumbSegments(const char* path, CrumbSegment* out_segs, duetos::u32 cap)
+{
+    if (path == nullptr || path[0] == '\0' || out_segs == nullptr || cap == 0)
+        return 0;
+
+    duetos::u32 pos = 0;
+    while (path[pos] != '\0' && !(path[pos] == ':' && path[pos + 1U] == '/'))
+        ++pos;
+    if (path[pos] != ':')
+        return 0;
+
+    duetos::u32 count = 0;
+    const duetos::u32 root_end = pos + 2U; // include ":/"
+    out_segs[count++] = CrumbSegment{0U, root_end, 0U, 0U, 0U, false};
+
+    duetos::u32 cur = root_end;
+    duetos::u32 depth = 1U;
+    while (path[cur] != '\0' && count < cap)
+    {
+        while (path[cur] == '/')
+            ++cur;
+        if (path[cur] == '\0')
+            break;
+        const duetos::u32 start = cur;
+        while (path[cur] != '\0' && path[cur] != '/')
+            ++cur;
+        const duetos::u32 len = cur - start;
+        if (len > 0)
+            out_segs[count++] = CrumbSegment{start, len, depth++, 0U, 0U, false};
+    }
+
+    for (duetos::u32 i = 0; i + 1U < count; ++i)
+        out_segs[i].clickable = true;
+    return count;
+}
+
+/// Hit-test a horizontal pixel coordinate `x` against laid-out breadcrumb
+/// segments. Returns the segment index if `x` falls on a clickable parent
+/// segment (`seg.x0 <= x && x < seg.x1 && seg.clickable`), or `-1`.
+inline duetos::i32 HitTestCrumbSegments(const CrumbSegment* segs, duetos::u32 count, duetos::u32 x)
+{
+    if (segs == nullptr)
+        return -1;
+    for (duetos::u32 i = 0; i < count; ++i)
+    {
+        if (segs[i].clickable && x >= segs[i].x0 && x < segs[i].x1)
+            return static_cast<duetos::i32>(i);
+    }
+    return -1;
+}
+
 } // namespace duetos::apps::ux

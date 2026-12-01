@@ -1,5 +1,6 @@
 #include "apps/devicemgr.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "diag/log_names.h"
 #include "drivers/input/ps2kbd.h"
@@ -9,8 +10,10 @@
 #include "drivers/usb/xhci.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
@@ -65,7 +68,48 @@ struct TreeGroup
 constinit TreeGroup g_groups[kMaxGroups] = {};
 constinit u32 g_group_count = 0;
 constinit bool g_group_collapsed[kMaxGroups] = {};
-constinit i32 g_cursor = -1; // visible-row cursor; -1 = no selection
+constinit i32 g_cursor = -1;     // visible-row cursor; -1 = no selection
+constinit u32 g_pci_scroll = 0;  // first visible tree row when scrolling
+constinit u32 g_hover_row_1 = 0; // 1-based hovered tree row (0 = none)
+
+duetos::drivers::video::app_widgets::AppPalette Pal()
+{
+    using duetos::drivers::video::ThemeRole;
+    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::TaskManager)];
+    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+}
+
+struct DmColors
+{
+    u32 bg;
+    u32 fg;
+    u32 dim;
+    u32 section;
+    u32 hl_bg;
+    u32 hover_bg;
+    u32 ok_fg;
+};
+
+DmColors CurrentColors()
+{
+    const auto p = Pal();
+    if (p.aurora)
+    {
+        const bool light = duetos::drivers::video::app_widgets::AppLuma(p.body) > 128U;
+        return DmColors{
+            p.body,
+            p.ink,
+            p.ink_3,
+            p.accent,
+            p.sel,
+            duetos::drivers::video::BlendOver(p.body, p.accent, 20U),
+            light ? 0x001E7E34U : 0x004CD964U,
+        };
+    }
+    return DmColors{
+        kBg, kFg, kFgDim, kSection, 0x001C2838U, duetos::drivers::video::BlendOver(kBg, kFg, 18U), 0x0040C040U,
+    };
+}
 
 // Rebuild the groups array from the live PciDevice table.
 // Called at draw time and after RSCN.
@@ -363,12 +407,13 @@ void BuildDeviceName(char* buf, u32 buf_max, u16 vendor_id, u8 cls, u8 sub, u8 p
 // indent_x: extra left offset to show the tree indentation.
 // row_index: the visible-row index used for cursor highlight.
 // visible_row: the running visible-row counter (updated by caller).
-void DrawPciLeafRow(u32 cx, u32 y, u32 dev_idx, bool highlighted)
+void DrawPciLeafRow(u32 cx, u32 cw, u32 y, u32 dev_idx, bool highlighted, bool hovered, const DmColors& c)
 {
     const auto& d = duetos::drivers::pci::PciDevice(dev_idx);
-    // Highlight bar for the selected row.
-    constexpr u32 kHlBg = 0x001C2838U;
-    const u32 row_bg = highlighted ? kHlBg : kBg;
+    const u32 row_bg = highlighted ? c.hl_bg : (hovered ? c.hover_bg : c.bg);
+    const u32 row_w = (cw > 2U * kMargin) ? (cw - 2U * kMargin) : cw;
+    if (highlighted || hovered)
+        FramebufferFillRect(cx + kMargin, y, row_w, kRowH, row_bg);
     // Indent: 16 px for the tree gutter, then the normal margin.
     constexpr u32 kIndent = 16U;
     const u32 rx = cx + kMargin + kIndent;
@@ -381,7 +426,7 @@ void DrawPciLeafRow(u32 cx, u32 y, u32 dev_idx, bool highlighted)
     addr[5] = '.';
     addr[6] = static_cast<char>('0' + (d.addr.function & 0x7));
     addr[7] = '\0';
-    FramebufferDrawString(rx + kColAddr, y, addr, kFg, row_bg);
+    FramebufferDrawString(rx + kColAddr, y, addr, c.fg, row_bg);
 
     // Col 1: VEND:DEV
     char id[10];
@@ -389,119 +434,148 @@ void DrawPciLeafRow(u32 cx, u32 y, u32 dev_idx, bool highlighted)
     id[4] = ':';
     HexN(id + 5, d.device_id, 4);
     id[9] = '\0';
-    FramebufferDrawString(rx + kColId, y, id, kFg, row_bg);
+    FramebufferDrawString(rx + kColId, y, id, c.fg, row_bg);
 
     // Col 2: human-readable name (vendor + subclass detail), truncated to 14 chars
     char name[15];
     BuildDeviceName(name, sizeof(name), d.vendor_id, d.class_code, d.subclass, d.prog_if);
-    FramebufferDrawString(rx + kColName, y, name, kFg, row_bg);
+    FramebufferDrawString(rx + kColName, y, name, c.fg, row_bg);
 
     // Col 3: status — "OK" if a known driver covers this device, else "no driver"
     const char* drv = PciDriverName(d.class_code, d.subclass, d.prog_if, d.vendor_id);
     // "no driver" is the only value with a space at [2].
     const bool has_driver = (drv[2] != ' ');
     const char* status = has_driver ? "OK" : "no driver";
-    const u32 status_fg = has_driver ? 0x0040C040U : kFgDim;
+    const u32 status_fg = has_driver ? c.ok_fg : c.dim;
     FramebufferDrawString(rx + kColStatus, y, status, status_fg, row_bg);
 
     // Col 4: bound driver name
     if (has_driver)
-        FramebufferDrawString(rx + kColDriver, y, drv, kFgDim, row_bg);
+        FramebufferDrawString(rx + kColDriver, y, drv, c.dim, row_bg);
 }
 
 // Draw the hierarchical PCI device tree. Groups devices by class code.
 // Each group has a header row showing [-]/[+] + class label + count,
 // plus indented leaf rows for each device when expanded.
 // g_cursor (visible-row index) drives the cursor highlight; -1 = none.
-void DrawPciSection(u32 cx, u32& y, u32 cy, u32 ch)
+void DrawPciSection(u32 cx, u32 cw, u32& y, u32 cy, u32 ch, const DmColors& c)
 {
     // Rebuild group map before drawing so RSCN reflects live state.
     RebuildTreeGroups();
 
-    FramebufferDrawString(cx + kMargin, y, "PCI DEVICES", kSection, kBg);
+    FramebufferDrawString(cx + kMargin, y, "PCI DEVICES", c.section, c.bg);
     y += kRowH + 4;
 
     // Column header (offset by tree indent to align with leaf cols)
     constexpr u32 kIndent = 16U;
     const u32 hx = cx + kMargin + kIndent;
-    FramebufferDrawString(hx + kColAddr, y, "BUS:DV.F", kFgDim, kBg);
-    FramebufferDrawString(hx + kColId, y, "VEND:DEV", kFgDim, kBg);
-    FramebufferDrawString(hx + kColName, y, "NAME", kFgDim, kBg);
-    FramebufferDrawString(hx + kColStatus, y, "STATUS", kFgDim, kBg);
-    FramebufferDrawString(hx + kColDriver, y, "DRIVER", kFgDim, kBg);
+    FramebufferDrawString(hx + kColAddr, y, "BUS:DV.F", c.dim, c.bg);
+    FramebufferDrawString(hx + kColId, y, "VEND:DEV", c.dim, c.bg);
+    FramebufferDrawString(hx + kColName, y, "NAME", c.dim, c.bg);
+    FramebufferDrawString(hx + kColStatus, y, "STATUS", c.dim, c.bg);
+    FramebufferDrawString(hx + kColDriver, y, "DRIVER", c.dim, c.bg);
     y += kRowH;
 
     if (g_group_count == 0)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (NO DEVICES — PCI ENUMERATION DID NOT RUN)", kFgDim, kBg);
+        FramebufferDrawString(cx + kMargin, y, "  (NO DEVICES — PCI ENUMERATION DID NOT RUN)", c.dim, c.bg);
         y += kRowH;
         return;
     }
 
+    const u32 total_visible = TreeVisibleRowCount();
+    const u32 avail_h = (cy + ch > y) ? (cy + ch - y) : 0U;
+    const u32 max_rows = avail_h / kRowH;
+    if (total_visible == 0 || max_rows == 0)
+        return;
+    if (g_cursor >= static_cast<i32>(total_visible))
+        g_cursor = static_cast<i32>(total_visible) - 1;
+    if (g_cursor >= 0)
+    {
+        const u32 cur_u = static_cast<u32>(g_cursor);
+        if (cur_u < g_pci_scroll)
+            g_pci_scroll = cur_u;
+        else if (cur_u >= g_pci_scroll + max_rows)
+            g_pci_scroll = cur_u - max_rows + 1U;
+    }
+    if (total_visible <= max_rows)
+        g_pci_scroll = 0;
+    else if (g_pci_scroll > total_visible - max_rows)
+        g_pci_scroll = total_visible - max_rows;
+
+    const u32 row_w = (cw > 2U * kMargin) ? (cw - 2U * kMargin) : cw;
     u32 visible_row = 0; // tracks which visible row we're on
-    for (u32 g = 0; g < g_group_count && y + kRowH < cy + ch; ++g)
+    for (u32 g = 0; g < g_group_count && y + kRowH <= cy + ch; ++g)
     {
         const auto& grp = g_groups[g];
         const bool collapsed = g_group_collapsed[g];
-        const bool header_highlighted = (g_cursor >= 0 && static_cast<u32>(g_cursor) == visible_row);
-        constexpr u32 kHlBg = 0x001C2838U;
-        const u32 hdr_bg = header_highlighted ? kHlBg : kBg;
+        if (visible_row >= g_pci_scroll)
+        {
+            const bool header_highlighted = (g_cursor >= 0 && static_cast<u32>(g_cursor) == visible_row);
+            const bool header_hovered = !header_highlighted && (visible_row + 1U == g_hover_row_1);
+            const u32 hdr_bg = header_highlighted ? c.hl_bg : (header_hovered ? c.hover_bg : c.bg);
+            if (header_highlighted || header_hovered)
+                FramebufferFillRect(cx + kMargin, y, row_w, kRowH, hdr_bg);
 
-        // Build group header: "[+] CLASS_NAME (N)" or "[-] CLASS_NAME (N)"
-        // ClassLabel takes (base, sub) but we group by base class only;
-        // use sub=0xFF as a sentinel so it falls through to the base label.
-        const char* cls_name = ClassLabel(grp.class_code, 0xFF);
-        char hdr[32];
-        u32 o = 0;
-        hdr[o++] = '[';
-        hdr[o++] = collapsed ? '+' : '-';
-        hdr[o++] = ']';
-        hdr[o++] = ' ';
-        for (u32 i = 0; cls_name[i] != '\0' && o + 4 < sizeof(hdr); ++i)
-            hdr[o++] = cls_name[i];
-        hdr[o++] = ' ';
-        hdr[o++] = '(';
-        // Append count as decimal (max 2 digits — 32 devices per group max)
-        const u32 cnt = grp.count;
-        if (cnt >= 10)
-            hdr[o++] = static_cast<char>('0' + (cnt / 10) % 10);
-        hdr[o++] = static_cast<char>('0' + cnt % 10);
-        hdr[o++] = ')';
-        hdr[o] = '\0';
-        FramebufferDrawString(cx + kMargin, y, hdr, kSection, hdr_bg);
-        y += kRowH;
+            // Build group header: "[+] CLASS_NAME (N)" or "[-] CLASS_NAME (N)"
+            // ClassLabel takes (base, sub) but we group by base class only;
+            // use sub=0xFF as a sentinel so it falls through to the base label.
+            const char* cls_name = ClassLabel(grp.class_code, 0xFF);
+            char hdr[32];
+            u32 o = 0;
+            hdr[o++] = '[';
+            hdr[o++] = collapsed ? '+' : '-';
+            hdr[o++] = ']';
+            hdr[o++] = ' ';
+            for (u32 i = 0; cls_name[i] != '\0' && o + 4 < sizeof(hdr); ++i)
+                hdr[o++] = cls_name[i];
+            hdr[o++] = ' ';
+            hdr[o++] = '(';
+            const u32 cnt = grp.count;
+            if (cnt >= 10)
+                hdr[o++] = static_cast<char>('0' + (cnt / 10) % 10);
+            hdr[o++] = static_cast<char>('0' + cnt % 10);
+            hdr[o++] = ')';
+            hdr[o] = '\0';
+            FramebufferDrawString(cx + kMargin, y, hdr, c.section, hdr_bg);
+            y += kRowH;
+        }
         ++visible_row;
 
         // Draw leaf rows if expanded.
         if (!collapsed)
         {
-            for (u32 l = 0; l < grp.count && y + kRowH < cy + ch; ++l)
+            for (u32 l = 0; l < grp.count && y + kRowH <= cy + ch; ++l)
             {
-                const bool leaf_highlighted = (g_cursor >= 0 && static_cast<u32>(g_cursor) == visible_row);
-                DrawPciLeafRow(cx, y, grp.device_indices[l], leaf_highlighted);
-                y += kRowH;
+                if (visible_row >= g_pci_scroll)
+                {
+                    const bool leaf_highlighted = (g_cursor >= 0 && static_cast<u32>(g_cursor) == visible_row);
+                    const bool leaf_hovered = !leaf_highlighted && (visible_row + 1U == g_hover_row_1);
+                    DrawPciLeafRow(cx, cw, y, grp.device_indices[l], leaf_highlighted, leaf_hovered, c);
+                    y += kRowH;
+                }
                 ++visible_row;
             }
         }
     }
 }
 
-void DrawUsbSection(u32 cx, u32& y, u32 cy, u32 ch)
+void DrawUsbSection(u32 cx, u32& y, u32 cy, u32 ch, const DmColors& dc)
 {
     if (y + kRowH >= cy + ch)
     {
         return;
     }
     y += kRowH / 2;
-    FramebufferDrawString(cx + kMargin, y, "USB DEVICES", kSection, kBg);
+    FramebufferDrawString(cx + kMargin, y, "USB DEVICES", dc.section, dc.bg);
     y += kRowH + 4;
-    FramebufferDrawString(cx + kMargin, y, "CTL PORT  VID:PID    SPEED CLASS    HID", kFgDim, kBg);
+    FramebufferDrawString(cx + kMargin, y, "CTL PORT  VID:PID    SPEED CLASS    HID", dc.dim, dc.bg);
     y += kRowH;
 
     const u32 hc = duetos::drivers::usb::xhci::XhciCount();
     if (hc == 0)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (NO USB HOST CONTROLLERS)", kFgDim, kBg);
+        FramebufferDrawString(cx + kMargin, y, "  (NO USB HOST CONTROLLERS)", dc.dim, dc.bg);
         y += kRowH;
         return;
     }
@@ -587,13 +661,13 @@ void DrawUsbSection(u32 cx, u32& y, u32 cy, u32 ch)
             }
             line[o] = '\0';
 
-            FramebufferDrawString(cx + kMargin, y, line, kFg, kBg);
+            FramebufferDrawString(cx + kMargin, y, line, dc.fg, dc.bg);
             y += kRowH;
         }
     }
     if (!any_attached && y + kRowH < cy + ch)
     {
-        FramebufferDrawString(cx + kMargin, y, "  (NO USB DEVICES ATTACHED)", kFgDim, kBg);
+        FramebufferDrawString(cx + kMargin, y, "  (NO USB DEVICES ATTACHED)", dc.dim, dc.bg);
         y += kRowH;
     }
 }
@@ -681,41 +755,54 @@ AppLabel& DmFooterLabel()
     return g_devicemgr.chain.tail.tail.tail.head;
 }
 
+void ApplyDevicemgrPalette()
+{
+    const auto p = Pal();
+    const auto& th = ThemeCurrent();
+    const u32 bg = p.aurora ? p.body : kBg;
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+
+    auto& toolbar = g_devicemgr.chain.head;
+    toolbar.bg_rgb = p.aurora ? p.wash : 0U;
+
+    AppButton* btn = DmActionButton();
+    btn->bg_rgb = p.aurora ? p.recess : 0U;
+    btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+
+    auto& header = DmHeaderLabel();
+    header.fg_rgb = fg;
+    header.bg_rgb = bg;
+
+    auto& footer = DmFooterLabel();
+    footer.fg_rgb = dim;
+    footer.bg_rgb = bg;
+}
+
 void BindDevicemgrOnce()
 {
     if (g_devicemgr_bound)
         return;
     g_devicemgr_bound = true;
 
-    auto& toolbar = g_devicemgr.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
-
     AppButton* btn = DmActionButton();
     btn->label = "RSCN";
     btn->on_click = ClickRescan;
     btn->weight = ChromeTextWeight::Regular;
-    btn->bg_rgb = 0; // theme role default
-    btn->fg_rgb = 0x00101828U;
-
-    const auto& th = ThemeCurrent();
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
 
     auto& header = DmHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Body;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = fg;
-    header.bg_rgb = kBg;
     header.align_left = true;
 
     auto& footer = DmFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = kBg;
     footer.align_left = true;
+
+    ApplyDevicemgrPalette();
 }
 
 // Re-anchor the toolbar + button + labels to the live client
@@ -783,6 +870,8 @@ void ClickRescan()
     for (u32 i = 0; i < kMaxGroups; ++i)
         g_group_collapsed[i] = false;
     g_cursor = -1;
+    g_pci_scroll = 0;
+    g_hover_row_1 = 0;
     duetos::drivers::video::NotifyShow("devicemgr: rescanned");
 }
 
@@ -793,16 +882,17 @@ void ClickRescan()
 // PCI block.
 void PaintDeviceLists(u32 cx, u32 cy, u32 cw, u32 ch)
 {
-    (void)cw;
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const DmColors c = CurrentColors();
+    FramebufferFillRect(cx, cy, cw, ch, c.bg);
     u32 y = cy;
-    DrawPciSection(cx, y, cy, ch);
-    DrawUsbSection(cx, y, cy, ch);
+    DrawPciSection(cx, cw, y, cy, ch, c);
+    DrawUsbSection(cx, y, cy, ch, c);
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
-    FramebufferFillRect(cx, cy, cw, ch, kBg);
+    const DmColors c = CurrentColors();
+    FramebufferFillRect(cx, cy, cw, ch, c.bg);
 
     // Pass D chrome: refresh the header / footer text from live
     // state (constant for devicemgr — no per-state variation),
@@ -811,6 +901,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // out) sits in the band between the header row and the
     // AppLabel footer.
     BindDevicemgrOnce();
+    ApplyDevicemgrPalette();
     RefreshDevicemgrHeader();
     RefreshDevicemgrFooter();
     RebindDevicemgrBounds(cx, cy, cw, ch);
@@ -838,6 +929,7 @@ void DeviceMgrInit(WindowHandle handle)
 {
     g_handle = handle;
     WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetWheelHandler(handle, DeviceMgrOnWheel);
 }
 
 WindowHandle DeviceMgrWindow()
@@ -1038,6 +1130,24 @@ void DeviceMgrMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+    const u32 top_band = kDmToolbarH + kDmHeaderH;
+    const u32 bot_band = kDmFooterH + kPad;
+    const u32 list_y = client_y + top_band;
+    const u32 list_h = (client_h > top_band + bot_band) ? (client_h - top_band - bot_band) : 0;
+    const u32 pci_rows_y = list_y + (kRowH + 4U) + kRowH;
+    u32 hit_row_1 = 0;
+    if (inside_window && list_h > (kRowH + 4U + kRowH) && cy >= pci_rows_y && cy < list_y + list_h)
+    {
+        if (g_group_count == 0)
+            RebuildTreeGroups();
+        const u32 total_visible = TreeVisibleRowCount();
+        const u32 rel = (cy - pci_rows_y) / kRowH;
+        const u32 vrow = g_pci_scroll + rel;
+        if (vrow < total_visible)
+            hit_row_1 = vrow + 1U;
+    }
+    g_hover_row_1 = hit_row_1;
+
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
@@ -1045,15 +1155,16 @@ void DeviceMgrMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
     if (press_edge && inside_window)
     {
-        // Carve-out: the raw PCI + USB list sits below the
-        // toolbar / header rows the WidgetGroup owns. The
-        // DispatchEvent path's hit-test naturally short-circuits
-        // when the click misses the toolbar bounds — the device
-        // list has no per-row click semantics in v0 (selection /
-        // detail is not implemented). MouseDown still fires for
-        // the toolbar Pressed-state visual.
         const Event d{EventKind::MouseDown, cx, cy, 0U, 0U};
-        g_devicemgr.DispatchEvent(d);
+        if (g_devicemgr.DispatchEvent(d) != EventResult::Consumed && hit_row_1 != 0)
+        {
+            const u32 vrow = hit_row_1 - 1U;
+            g_cursor = static_cast<i32>(vrow);
+            u32 grp = 0;
+            i32 leaf = 0;
+            if (TreeDecodeRow(vrow, &grp, &leaf) && leaf == -1)
+                g_group_collapsed[grp] = !g_group_collapsed[grp];
+        }
     }
     if (release_edge)
     {
@@ -1064,9 +1175,24 @@ void DeviceMgrMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
 }
 
+void DeviceMgrOnWheel(duetos::i32 dz, duetos::u8 modifiers)
+{
+    if (dz == 0)
+        return;
+    if (g_group_count == 0)
+        RebuildTreeGroups();
+    const u32 total_visible = TreeVisibleRowCount();
+    if (total_visible == 0)
+        return;
+    const u32 step_rows =
+        (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : duetos::apps::ux::kSmoothWheelRowsPerNotch;
+    const u32 cur = (g_cursor < 0) ? 0U : static_cast<u32>(g_cursor);
+    g_cursor = static_cast<i32>(duetos::apps::ux::WheelStepSelection(cur, total_visible, dz, step_rows));
+}
+
 // Keyboard entry point for the tree navigate/toggle feature (F-027).
 // Called from the boot-tasks KbdReaderTask when devicemgr is the
-// active window. Accepts Up/Down (cursor movement) and Enter/Space
+// active window. Accepts Up/Down/PageUp/PageDown/Home/End and Enter/Space
 // (group toggle). Returns true if the key was consumed so the caller
 // can skip the shell fall-through and schedule a redraw.
 bool DeviceMgrKeyInput(duetos::u16 key_code)
@@ -1098,6 +1224,29 @@ bool DeviceMgrKeyInput(duetos::u16 key_code)
             ++g_cursor;
         else
             g_cursor = max_row;
+        return true;
+    }
+    if (key_code == kKeyHome)
+    {
+        g_cursor = 0;
+        return true;
+    }
+    if (key_code == kKeyEnd)
+    {
+        g_cursor = static_cast<i32>(total_visible) - 1;
+        return true;
+    }
+    if (key_code == kKeyPageUp)
+    {
+        const u32 cur = (g_cursor < 0) ? 0U : static_cast<u32>(g_cursor);
+        g_cursor = static_cast<i32>((cur > 8U) ? (cur - 8U) : 0U);
+        return true;
+    }
+    if (key_code == kKeyPageDown)
+    {
+        const u32 cur = (g_cursor < 0) ? 0U : static_cast<u32>(g_cursor);
+        const u32 next = cur + 8U;
+        g_cursor = static_cast<i32>((next < total_visible) ? next : (total_visible - 1U));
         return true;
     }
     // Enter or Space: toggle the group if cursor is on a header row.

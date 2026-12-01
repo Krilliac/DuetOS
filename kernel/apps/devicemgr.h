@@ -57,9 +57,12 @@ void DeviceMgrMouseInput(duetos::u32 cursor_x, duetos::u32 cursor_y, duetos::u8 
 
 /// Keyboard entry point for the tree navigate/toggle feature (F-027).
 /// Called from the boot-tasks KbdReaderTask when devicemgr is the
-/// active window. Accepts Up/Down (cursor movement) and Enter/Space
-/// (group header toggle). Returns true if the key was consumed.
-/// No-op before DeviceMgrInit has wired a window.
+/// active window. Accepts Up/Down/PageUp/PageDown/Home/End and
+/// Enter/Space (group header toggle). Returns true if consumed.
 bool DeviceMgrKeyInput(duetos::u16 key_code);
+
+/// Mouse-wheel handler registered at DeviceMgrInit. Smoothly steps
+/// the tree cursor / scroll viewport (3 rows per notch, 1 with Shift).
+void DeviceMgrOnWheel(duetos::i32 dz, duetos::u8 modifiers);
 
 } // namespace duetos::apps::devicemgr

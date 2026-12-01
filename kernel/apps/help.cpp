@@ -1,12 +1,15 @@
 #include "apps/help.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
+#include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/scrollbar.h"
@@ -276,6 +279,7 @@ constinit auto g_help = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppLabel{}, A
 constinit bool g_help_bound = false;
 constinit bool g_help_prev_left_down = false;
 constinit bool g_help_self_test_passed = false;
+constinit u32 g_hover_row_1 = 0; // 1-based logical matching row index (0 = none)
 
 // Walk the recursive WidgetChain by hand to grab a stable
 // pointer to the action button. Chain order mirrors the
@@ -302,50 +306,71 @@ AppLabel& HelpFooterLabel()
     return g_help.chain.tail.tail.tail.tail.head;
 }
 
+duetos::drivers::video::app_widgets::AppPalette Pal()
+{
+    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::Help)];
+    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+}
+
+void ApplyHelpPalette()
+{
+    const auto p = Pal();
+    const auto& th = ThemeCurrent();
+    const u32 bg = p.aurora ? p.body : th.role_client[static_cast<u32>(ThemeRole::Help)];
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+    const u32 hdr_fg = p.aurora ? p.accent : dim;
+
+    auto& toolbar = g_help.chain.head;
+    toolbar.bg_rgb = p.aurora ? p.wash : 0U;
+
+    AppButton* btn = HelpActionButton();
+    btn->bg_rgb = p.aurora ? p.recess : 0U;
+    btn->fg_rgb = p.aurora ? p.ink_2 : 0x00101828U;
+
+    auto& header = HelpHeaderLabel();
+    header.fg_rgb = hdr_fg;
+    header.bg_rgb = bg;
+
+    auto& filter = HelpFilterLabel();
+    filter.fg_rgb = fg;
+    filter.bg_rgb = bg;
+
+    auto& footer = HelpFooterLabel();
+    footer.fg_rgb = dim;
+    footer.bg_rgb = bg;
+}
+
 void BindHelpOnce()
 {
     if (g_help_bound)
         return;
     g_help_bound = true;
 
-    auto& toolbar = g_help.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
-
     AppButton* btn = HelpActionButton();
     btn->label = "CLEAR";
     btn->on_click = ClickClear;
     btn->weight = ChromeTextWeight::Regular;
-    btn->bg_rgb = 0; // theme role default
-    btn->fg_rgb = 0x00101828U;
-
-    const auto& th = ThemeCurrent();
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::Help)];
 
     auto& header = HelpHeaderLabel();
     header.text = g_header_text;
     header.role = ChromeTextRole::Body;
     header.weight = ChromeTextWeight::Bold;
-    header.fg_rgb = dim;
-    header.bg_rgb = bg;
     header.align_left = true;
 
     auto& filter = HelpFilterLabel();
     filter.text = g_filter_text;
     filter.role = ChromeTextRole::Body;
     filter.weight = ChromeTextWeight::Regular;
-    filter.fg_rgb = fg;
-    filter.bg_rgb = bg;
     filter.align_left = true;
 
     auto& footer = HelpFooterLabel();
     footer.text = g_footer_text;
     footer.role = ChromeTextRole::Caption;
     footer.weight = ChromeTextWeight::Regular;
-    footer.fg_rgb = dim;
-    footer.bg_rgb = bg;
     footer.align_left = true;
+
+    ApplyHelpPalette();
 }
 
 // Re-anchor the toolbar + button + labels to the live client
@@ -458,10 +483,12 @@ u32 CountMatchingRows()
 // edge when the content overflows the band.
 void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
 {
+    const auto p = Pal();
     const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::Help)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 bg = p.aurora ? p.body : th.role_client[static_cast<u32>(ThemeRole::Help)];
+    const u32 fg = p.aurora ? p.ink : th.console_fg;
+    const u32 dim = p.aurora ? p.ink_3 : th.banner_fg;
+    const u32 sec_fg = p.aurora ? p.accent : dim;
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
     if (cw < 220 || ch < kRowH)
@@ -517,11 +544,23 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
                     continue;
                 }
             }
-            FramebufferDrawString(cx + 6, y, kRows[i].text, dim, bg);
+            FramebufferDrawString(cx + 6, y, kRows[i].text, sec_fg, bg);
         }
         else
         {
-            FramebufferDrawString(cx + 8, y, kRows[i].text, fg, bg);
+            const bool hov = (logical_row + 1U == g_hover_row_1);
+            u32 row_bg = bg;
+            if (p.aurora && hov)
+            {
+                row_bg = duetos::drivers::video::BlendOver(bg, p.accent, 18U);
+                FramebufferFillRect(cx + 4U, y, (content_w > 8U) ? (content_w - 8U) : content_w, kRowH, row_bg);
+            }
+            else if (hov)
+            {
+                row_bg = duetos::drivers::video::BlendOver(bg, th.taskbar_accent, 28U);
+                FramebufferFillRect(cx + 4U, y, (content_w > 8U) ? (content_w - 8U) : content_w, kRowH, row_bg);
+            }
+            FramebufferDrawString(cx + 8, y, kRows[i].text, fg, row_bg);
         }
         y += kRowH;
         ++logical_row;
@@ -553,8 +592,9 @@ void PaintHelpContent(u32 cx, u32 cy, u32 cw, u32 ch)
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
+    const auto p = Pal();
     const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(ThemeRole::Help)];
+    const u32 bg = p.aurora ? p.body : th.role_client[static_cast<u32>(ThemeRole::Help)];
     FramebufferFillRect(cx, cy, cw, ch, bg);
 
     // Pass D chrome: refresh the header / filter / footer text
@@ -563,6 +603,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     // reference list (carve-out) sits in the band between the
     // header + filter rows and the AppLabel footer.
     BindHelpOnce();
+    ApplyHelpPalette();
     RefreshHelpHeader();
     RefreshHelpFilter();
     RefreshHelpFooter();
@@ -644,12 +685,30 @@ bool HelpFeedArrow(duetos::u16 keycode)
     }
 }
 
-void HelpOnWheel(duetos::i32 dz, duetos::u8 /*modifiers*/)
+void HelpOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    const u16 key = (dz > 0) ? duetos::drivers::input::kKeyArrowUp : duetos::drivers::input::kKeyArrowDown;
-    const i32 steps = (dz > 0) ? dz : -dz;
-    for (i32 i = 0; i < steps; ++i)
-        HelpFeedArrow(key);
+    if (dz == 0)
+        return;
+    const u32 total = CountMatchingRows();
+    if (total == 0)
+        return;
+    const u32 top_band = kHelpToolbarH + kHelpHeaderH + kHelpFilterH;
+    const u32 bot_band = kHelpFooterH + 2U;
+    u32 wh = 302U;
+    if (g_state.handle != kWindowInvalid)
+    {
+        duetos::u32 client_h = 0;
+        if (duetos::drivers::video::WindowGetClientRect(g_state.handle, nullptr, nullptr, nullptr, &client_h) &&
+            client_h > 0)
+        {
+            wh = client_h;
+        }
+    }
+    const u32 ch = (wh > top_band + bot_band) ? (wh - top_band - bot_band) : 0;
+    const u32 max_rows = (ch > 0) ? (ch / kRowH) : 1U;
+    const u32 step_rows =
+        (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : duetos::apps::ux::kSmoothWheelRowsPerNotch;
+    g_scroll_offset = duetos::apps::ux::WheelStepViewTop(g_scroll_offset, total, max_rows, dz, step_rows);
 }
 
 void HelpInit(WindowHandle handle)
@@ -827,6 +886,49 @@ void HelpMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+    const u32 top_band = kHelpToolbarH + kHelpHeaderH + kHelpFilterH;
+    const u32 bot_band = kHelpFooterH + 2U;
+    const u32 list_y = client_y + top_band;
+    const u32 list_h = (client_h > top_band + bot_band) ? (client_h - top_band - bot_band) : 0;
+    const u32 list_end_x = (client_w > duetos::drivers::video::kScrollbarWidth)
+                               ? (client_x + client_w - duetos::drivers::video::kScrollbarWidth)
+                               : (client_x + client_w);
+    u32 hit_row_1 = 0;
+    if (inside_window && client_w >= 220U && list_h >= kRowH && cx < list_end_x && cy >= list_y && cy < list_y + list_h)
+    {
+        u32 y = list_y + 2U;
+        u32 logical_row = 0;
+        for (u32 i = 0; i < kRowCount; ++i)
+        {
+            if (!ShouldRenderRow(i))
+                continue;
+            if (logical_row < g_scroll_offset)
+            {
+                ++logical_row;
+                continue;
+            }
+            if (y + kRowH > list_y + list_h)
+                break;
+            if (kRows[i].is_section && logical_row > g_scroll_offset)
+            {
+                y += kSectionGap;
+                if (y + kRowH > list_y + list_h)
+                {
+                    ++logical_row;
+                    continue;
+                }
+            }
+            if (!kRows[i].is_section && cy >= y && cy < y + kRowH)
+            {
+                hit_row_1 = logical_row + 1U;
+                break;
+            }
+            y += kRowH;
+            ++logical_row;
+        }
+    }
+    g_hover_row_1 = hit_row_1;
+
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};

@@ -1785,6 +1785,10 @@ add_host_test(alt_tab_hud)
 # and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
 add_host_test(files_search_filter)
 
+# Files rename filename validation, policy gating, scoped path builder,
+# and clickable breadcrumb segment parsing/hit-testing (kernel/apps/files_filter.h).
+add_host_test(files_rename_validation)
+
 # Browser TabStrip model, active-index preservation, cycling, and horizontal
 # overflow scroll layout/hit-testing (apps/browser/tab_strip.{h,cpp}).
 add_host_test(browser_tab_strip)

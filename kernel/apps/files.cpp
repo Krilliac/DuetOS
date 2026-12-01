@@ -16,6 +16,8 @@
 #include "drivers/video/app_widgets/app_text.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
+#include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/cursor.h"
 #include "drivers/video/dialog.h"
@@ -32,6 +34,7 @@
 #include "mm/kheap.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "security/canary.h"
 
 namespace duetos::apps::files
 {
@@ -423,6 +426,12 @@ struct State
     // Persists across selection/wheel/sort until cleared via Esc, [x],
     // mode switch, or directory navigation.
     ux::QueryBuffer<32> filter;
+
+    // 1-based hover indices (0 == none) so constinit zero-init stays clean.
+    u32 hover_row_1;
+    u32 crumb_hover_1;
+    ux::CrumbSegment crumb_segs[ux::kCrumbMaxSegments];
+    u32 crumb_seg_count;
 };
 
 constinit State g_state = {};
@@ -1151,6 +1160,8 @@ void SwitchToRam()
         g_state.mode = Mode::Ramfs;
         TypeaheadReset();
         g_state.filter.Clear();
+        g_state.hover_row_1 = 0;
+        g_state.crumb_hover_1 = 0;
         duetos::drivers::video::NotifyShow("files: ram view");
     }
 }
@@ -1166,6 +1177,8 @@ void SwitchToDisk()
         g_state.fat_hist_pos = 0;
         TypeaheadReset();
         g_state.filter.Clear();
+        g_state.hover_row_1 = 0;
+        g_state.crumb_hover_1 = 0;
         RescanFat32();
         duetos::drivers::video::NotifyShow("files: disk view");
     }
@@ -1179,6 +1192,8 @@ void SwitchToTrash()
         g_state.trash_selection = 0;
         TypeaheadReset();
         g_state.filter.Clear();
+        g_state.hover_row_1 = 0;
+        g_state.crumb_hover_1 = 0;
         RescanTrash();
         duetos::drivers::video::NotifyShow("files: trash view");
     }
@@ -1193,6 +1208,8 @@ void SwitchToDrive()
         g_state.duet_depth = 0;
         TypeaheadReset();
         g_state.filter.Clear();
+        g_state.hover_row_1 = 0;
+        g_state.crumb_hover_1 = 0;
         RescanDuetFs();
         duetos::drivers::video::NotifyShow("files: main drive");
     }
@@ -1502,8 +1519,10 @@ void FormatFatDate(u16 date, char* out)
 // stripe. The per-mode draw paths assemble these from their entry
 // types; non-FAT modes pass 0 for the date.
 void DrawRowGeneric(u32 x, u32 y, u32 w, u32 row_index, bool is_dir, const char* name, u64 size_bytes, bool selected,
-                    u16 mtime_date = 0, const duetos::u8* resident_bytes = nullptr, u64 resident_len = 0)
+                    u16 mtime_date = 0, const duetos::u8* resident_bytes = nullptr, u64 resident_len = 0,
+                    bool hovered = false)
 {
+    using duetos::drivers::video::BlendOver;
     using duetos::drivers::video::FramebufferDrawString;
     using duetos::drivers::video::FramebufferFillRect;
     const auto p = Pal();
@@ -1518,7 +1537,8 @@ void DrawRowGeneric(u32 x, u32 y, u32 w, u32 row_index, bool is_dir, const char*
     u32 dim = selected ? kInkSel : kInkDim;
     if (p.aurora)
     {
-        bg = selected ? p.sel : ((row_index & 1u) ? p.wash : p.body);
+        const u32 base = (row_index & 1u) ? p.wash : p.body;
+        bg = selected ? p.sel : (hovered ? BlendOver(base, p.accent, 20U) : base);
         fg = p.ink;
         dim = p.ink_3;
     }
@@ -1641,7 +1661,7 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
         return;
     }
 
-    char header[40];
+    char header[64];
     u32 h_off = 0;
     const char* prefix = "RAM:/";
     for (u32 i = 0; prefix[i] != '\0' && h_off + 1 < sizeof(header); ++i)
@@ -1683,10 +1703,11 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
         if (child == nullptr)
             break;
         const bool is_dir = (child->type == duetos::fs::RamfsNodeType::kDir);
+        const bool hovered = (idx + 1U == g_state.hover_row_1);
         // ramfs payloads are already resident, so the ABI badge can be
         // read off the image header instead of guessed from the name.
         DrawRowGeneric(cx, list_top + i * row_h, cw, i, is_dir, child->name, is_dir ? 0 : child->file_size, idx == sel,
-                       0, is_dir ? nullptr : child->file_bytes, is_dir ? 0 : child->file_size);
+                       0, is_dir ? nullptr : child->file_bytes, is_dir ? 0 : child->file_size, hovered);
     }
     // Footer hint line moved to the AppLabel painted by DrawFn —
     // RefreshFooterText composes the per-mode text + pending-prompt
@@ -1731,7 +1752,9 @@ void DrawFat32(u32 cx, u32 cy, u32 cw, u32 ch)
         const u32 raw_idx = FilteredToRaw(idx);
         const auto& e = g_state.fat_entries[raw_idx];
         const bool is_dir = (e.attributes & 0x10) != 0;
-        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, e.name, e.size_bytes, idx == sel, e.mtime_date);
+        const bool hovered = (idx + 1U == g_state.hover_row_1);
+        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, e.name, e.size_bytes, idx == sel, e.mtime_date,
+                       nullptr, 0, hovered);
     }
     // Scrollbar at the right edge of the row area.
     if (max_rows > 0 && cw > duetos::drivers::video::kScrollbarWidth)
@@ -1799,7 +1822,9 @@ void DrawTrash(u32 cx, u32 cy, u32 cw, u32 ch)
         const u32 idx = first + i;
         const u32 raw_idx = FilteredToRaw(idx);
         const auto& e = g_state.trash_entries[raw_idx];
-        DrawRowGeneric(cx, list_top + i * row_h, cw, i, false, e.name, e.size_bytes, idx == sel);
+        const bool hovered = (idx + 1U == g_state.hover_row_1);
+        DrawRowGeneric(cx, list_top + i * row_h, cw, i, false, e.name, e.size_bytes, idx == sel, 0, nullptr, 0,
+                       hovered);
     }
 
     // Footer hint + pending-prompt overlays moved to the AppLabel
@@ -1863,7 +1888,9 @@ void DrawDuetFs(u32 cx, u32 cy, u32 cw, u32 ch)
         for (u32 k = 0; k < nl; ++k)
             nm[k] = static_cast<char>(e.name[k]);
         nm[nl] = '\0';
-        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, nm, e.size_bytes, idx == sel);
+        const bool hovered = (idx + 1U == g_state.hover_row_1);
+        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, nm, e.size_bytes, idx == sel, 0, nullptr, 0,
+                       hovered);
     }
     if (max_rows > 0 && cw > duetos::drivers::video::kScrollbarWidth)
     {
@@ -1956,9 +1983,9 @@ void RefreshFooterText()
             if (g_state.fat_count == 0)
                 hint = "TOOLBAR:VIEW  /:FILTER  TYPE:JUMP";
             else if (g_state.fat_depth > 0)
-                hint = "ENTER:OPEN BKSP:UP []:HIST DEL:TRASH /:FILTER";
+                hint = "ENTER:OPEN F2:RENAME DEL:TRASH []:HIST /:FILTER";
             else
-                hint = "ENTER:OPEN DEL:TRASH []:HIST /:FILTER TYPE:JUMP";
+                hint = "ENTER:OPEN F2:RENAME DEL:TRASH []:HIST /:FILTER";
         }
         else if (g_state.mode == Mode::Trash)
         {
@@ -2067,12 +2094,143 @@ void DrawCrumbGround(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_w
     }
 }
 
+void BuildModeBreadcrumbPath(char* out, u32 cap)
+{
+    if (out == nullptr || cap == 0)
+        return;
+    out[0] = '\0';
+    if (g_state.mode == Mode::Fat32)
+    {
+        Fat32BuildPathHeader(out, cap);
+        return;
+    }
+    if (g_state.mode == Mode::Trash)
+    {
+        u32 o = 0;
+        ux::AppendLiteral(out, cap, &o, "TRASH:/");
+        return;
+    }
+    if (g_state.mode == Mode::DuetFs)
+    {
+        u32 o = 0;
+        ux::AppendLiteral(out, cap, &o, "DRIVE:/");
+        for (u32 d = 1; d < g_state.duet_depth; ++d)
+        {
+            ux::AppendLiteral(out, cap, &o, g_state.duet_names[d]);
+            ux::AppendLiteral(out, cap, &o, "/");
+        }
+        return;
+    }
+    u32 o = 0;
+    ux::AppendLiteral(out, cap, &o, "RAM:/");
+    for (u32 i = 1; i < g_state.ramfs_depth; ++i)
+    {
+        const char* nm = g_state.ramfs_stack[i] ? g_state.ramfs_stack[i]->name : nullptr;
+        if (nm != nullptr && nm[0] != '\0')
+        {
+            ux::AppendLiteral(out, cap, &o, nm);
+            ux::AppendLiteral(out, cap, &o, "/");
+        }
+    }
+}
+
+bool ComputeCrumbSegmentRects(const CrumbGeom& g, const char* path_str)
+{
+    using duetos::drivers::video::ChromeTextMeasure;
+    using duetos::drivers::video::ChromeTextRole;
+    using duetos::drivers::video::ChromeTextWeight;
+
+    g_state.crumb_seg_count = 0;
+    if (g.path.w <= 2U * kCrumbPad || path_str == nullptr || path_str[0] == '\0')
+        return false;
+
+    const u32 seg_n = ux::ParseCrumbSegments(path_str, g_state.crumb_segs, ux::kCrumbMaxSegments);
+    if (seg_n == 0)
+        return false;
+
+    const u32 right_limit = g.path.x + g.path.w - kCrumbPad;
+    const u32 slash_w = ChromeTextMeasure(ChromeTextRole::Body, "/", ChromeTextWeight::Regular);
+    u32 x = g.path.x + kCrumbPad;
+    for (u32 i = 0; i < seg_n; ++i)
+    {
+        if (i >= 2U)
+            x += slash_w;
+        char seg_buf[64];
+        u32 n = g_state.crumb_segs[i].len;
+        if (n >= sizeof(seg_buf))
+            n = sizeof(seg_buf) - 1U;
+        for (u32 k = 0; k < n; ++k)
+            seg_buf[k] = path_str[g_state.crumb_segs[i].start + k];
+        seg_buf[n] = '\0';
+        const ChromeTextWeight weight = (i + 1U == seg_n) ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+        const u32 seg_w = ChromeTextMeasure(ChromeTextRole::Body, seg_buf, weight);
+        if (x + seg_w > right_limit)
+        {
+            for (u32 j = 0; j < seg_n; ++j)
+                g_state.crumb_segs[j].clickable = false;
+            g_state.crumb_seg_count = 0;
+            return false;
+        }
+        g_state.crumb_segs[i].x0 = x;
+        g_state.crumb_segs[i].x1 = x + seg_w;
+        x += seg_w;
+    }
+    g_state.crumb_seg_count = seg_n;
+    return true;
+}
+
+bool NavigateToCrumbDepth(u32 target_depth)
+{
+    TypeaheadReset();
+    g_state.pending = Pending::None;
+    g_state.hover_row_1 = 0;
+    g_state.crumb_hover_1 = 0;
+
+    if (g_state.mode == Mode::Fat32)
+    {
+        if (target_depth >= g_state.fat_depth)
+            return false;
+        while (g_state.fat_depth > target_depth)
+        {
+            if (!Fat32AscendToParent())
+                break;
+        }
+        g_state.filter.Clear();
+        RescanFat32();
+        return true;
+    }
+    if (g_state.mode == Mode::Ramfs)
+    {
+        const u32 want_depth = target_depth + 1U;
+        if (want_depth >= g_state.ramfs_depth || want_depth == 0)
+            return false;
+        g_state.ramfs_depth = want_depth;
+        g_state.ramfs_selection = 0;
+        g_state.filter.Clear();
+        return true;
+    }
+    if (g_state.mode == Mode::DuetFs)
+    {
+        const u32 want_depth = target_depth + 1U;
+        if (want_depth >= g_state.duet_depth || want_depth == 0)
+            return false;
+        g_state.duet_depth = want_depth;
+        g_state.duet_selection = 0;
+        g_state.filter.Clear();
+        RescanDuetFs();
+        return true;
+    }
+    return false;
+}
+
 // Breadcrumb bar, phase 2: the text. Runs AFTER the per-mode list
 // paint, because that is what fills g_crumb_path for this frame.
 void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_widgets::AppPalette& p)
 {
+    using duetos::drivers::video::ChromeTextMeasure;
     using duetos::drivers::video::ChromeTextRole;
     using duetos::drivers::video::ChromeTextWeight;
+    using duetos::drivers::video::FramebufferFillRoundRect;
     using duetos::drivers::video::app_widgets::AppTextCell;
     using duetos::drivers::video::app_widgets::AppTextCellRight;
     using duetos::drivers::video::app_widgets::AppTextFit;
@@ -2080,11 +2238,48 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
 
     if (g.path.w != 0)
     {
-        char fitted[64];
-        const u32 budget = (g.path.w > 2 * kCrumbPad) ? g.path.w - 2 * kCrumbPad : 0;
-        AppTextFit(ChromeTextRole::Body, g_crumb_path, fitted, sizeof(fitted), budget);
-        AppTextCell(ChromeTextRole::Body, g.path.x + kCrumbPad, g.path.y, g.path.h, fitted, p.ink, p.recess,
-                    ChromeTextWeight::Bold);
+        if (ComputeCrumbSegmentRects(g, g_crumb_path))
+        {
+            const u32 slash_w = ChromeTextMeasure(ChromeTextRole::Body, "/", ChromeTextWeight::Regular);
+            for (u32 i = 0; i < g_state.crumb_seg_count; ++i)
+            {
+                const auto& seg = g_state.crumb_segs[i];
+                if (i >= 2U)
+                {
+                    const u32 sx = (seg.x0 > slash_w) ? (seg.x0 - slash_w) : seg.x0;
+                    AppTextCell(ChromeTextRole::Body, sx, g.path.y, g.path.h, "/", p.ink_3, p.recess,
+                                ChromeTextWeight::Regular);
+                }
+                char seg_buf[64];
+                u32 n = seg.len;
+                if (n >= sizeof(seg_buf))
+                    n = sizeof(seg_buf) - 1U;
+                for (u32 k = 0; k < n; ++k)
+                    seg_buf[k] = g_crumb_path[seg.start + k];
+                seg_buf[n] = '\0';
+
+                const bool is_tail = (i + 1U == g_state.crumb_seg_count);
+                const bool hovered = seg.clickable && (i + 1U == g_state.crumb_hover_1);
+                const u32 seg_bg = hovered ? p.wash : p.recess;
+                if (hovered && seg.x1 > seg.x0 && g.path.h > 4U)
+                {
+                    const u32 pill_x = (seg.x0 > g.path.x + 2U) ? (seg.x0 - 2U) : seg.x0;
+                    const u32 pill_w = (seg.x1 - seg.x0) + 4U;
+                    FramebufferFillRoundRect(pill_x, g.path.y + 2U, pill_w, g.path.h - 4U, 4U, seg_bg);
+                }
+                const u32 fg = is_tail ? p.ink : (hovered ? p.ink : p.ink_2);
+                const ChromeTextWeight weight = is_tail ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+                AppTextCell(ChromeTextRole::Body, seg.x0, g.path.y, g.path.h, seg_buf, fg, seg_bg, weight);
+            }
+        }
+        else
+        {
+            char fitted[64];
+            const u32 budget = (g.path.w > 2 * kCrumbPad) ? g.path.w - 2 * kCrumbPad : 0;
+            AppTextFit(ChromeTextRole::Body, g_crumb_path, fitted, sizeof(fitted), budget);
+            AppTextCell(ChromeTextRole::Body, g.path.x + kCrumbPad, g.path.y, g.path.h, fitted, p.ink, p.recess,
+                        ChromeTextWeight::Bold);
+        }
     }
 
     if (g.search.w != 0)
@@ -2697,7 +2892,244 @@ void ClickSort()
     duetos::drivers::video::NotifyShow(msg);
 }
 
+bool BuildFat32EntryPath(const char* name, char* out, u32 out_cap)
+{
+    const char* dirs[kMaxDepth];
+    for (u32 d = 0; d < g_state.fat_depth; ++d)
+        dirs[d] = g_state.fat_path_names[d];
+    return ux::BuildScopedChildPath(dirs, g_state.fat_depth, name, out, out_cap);
+}
+
+constinit u32 g_rename_raw_row = 0;
+constinit u32 g_rename_cluster = 0;
+constinit bool g_rename_active = false;
+constinit char g_rename_old_name[128] = {};
+
+void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
+{
+    const bool was_active = g_rename_active;
+    g_rename_active = false;
+    if (!was_active || r != duetos::drivers::video::DialogResult::Ok || text == nullptr)
+    {
+        g_rename_old_name[0] = '\0';
+        duetos::drivers::video::NotifyShow("rename cancelled");
+        return;
+    }
+
+    const ux::RenameRejectReason syn = ux::ValidateNewFilename(text, ux::kFilesNameMaxLen);
+    if (syn != ux::RenameRejectReason::Ok)
+    {
+        g_rename_old_name[0] = '\0';
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(syn), duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] rename rejected: ");
+        duetos::arch::SerialWrite(ux::RenameRejectMessage(syn));
+        duetos::arch::SerialWrite("\n");
+        return;
+    }
+
+    if (g_state.mode != Mode::Fat32 || Fat32CurrentCluster() != g_rename_cluster ||
+        g_rename_raw_row >= g_state.fat_count ||
+        !ux::StrEqCi(g_state.fat_entries[g_rename_raw_row].name, g_rename_old_name, sizeof(g_rename_old_name)))
+    {
+        g_rename_old_name[0] = '\0';
+        duetos::drivers::video::NotifyShowKind("rename: directory changed", duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return;
+    }
+    g_rename_old_name[0] = '\0';
+
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+    {
+        duetos::drivers::video::NotifyShowKind("rename: no FAT32 volume", duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return;
+    }
+
+    const auto& cur = g_state.fat_entries[g_rename_raw_row];
+    const bool is_dir = (cur.attributes & 0x10) != 0;
+
+    char src[256];
+    char dst[256];
+    if (!BuildFat32EntryPath(cur.name, src, sizeof(src)) || !BuildFat32EntryPath(text, dst, sizeof(dst)))
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::PathOverflow),
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return;
+    }
+
+    const char* siblings[kFatMax];
+    for (u32 i = 0; i < g_state.fat_count; ++i)
+        siblings[i] = g_state.fat_entries[i].name;
+
+    const bool canary_blocked =
+        duetos::security::CanaryMatchesPath(src) || duetos::security::CanaryMatchesSuspiciousExtension(src) ||
+        duetos::security::CanaryMatchesPath(dst) || duetos::security::CanaryMatchesSuspiciousExtension(dst);
+    const bool persist_deny =
+        (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny) &&
+        (duetos::security::PersistenceMatchesPath(src) || duetos::security::PersistenceMatchesPath(dst));
+
+    fat::DirEntry dst_probe{};
+    const bool dst_exists = fat::Fat32LookupPath(v, dst, &dst_probe);
+
+    const ux::RenameRejectReason reason =
+        ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, fat::Fat32VolumeIsReadOnly(v), is_dir,
+                                  canary_blocked, persist_deny, dst_exists, ux::kFilesNameMaxLen);
+    if (reason != ux::RenameRejectReason::Ok)
+    {
+        const duetos::drivers::video::NotifyKind kind = (reason == ux::RenameRejectReason::SameName)
+                                                            ? duetos::drivers::video::NotifyKind::Info
+                                                            : duetos::drivers::video::NotifyKind::Error;
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(reason), kind);
+        if (reason != ux::RenameRejectReason::SameName)
+            duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] rename rejected: ");
+        duetos::arch::SerialWrite(ux::RenameRejectMessage(reason));
+        duetos::arch::SerialWrite("\n");
+        return;
+    }
+
+    const bool ok = fat::Fat32RenameAtPath(v, src, dst);
+    if (ok)
+    {
+        RescanFat32();
+        for (u32 i = 0; i < g_state.fat_count; ++i)
+        {
+            if (ux::StrEqCi(g_state.fat_entries[i].name, text, sizeof(g_state.fat_entries[i].name)))
+            {
+                u32 vis_idx = 0;
+                if (RawToFiltered(i, &vis_idx))
+                    g_state.fat_selection = vis_idx;
+                break;
+            }
+        }
+        duetos::drivers::video::NotifyShow("renamed");
+        duetos::arch::SerialWrite("[files] rename ok: ");
+        duetos::arch::SerialWrite(src);
+        duetos::arch::SerialWrite(" -> ");
+        duetos::arch::SerialWrite(dst);
+        duetos::arch::SerialWrite("\n");
+    }
+    else
+    {
+        duetos::drivers::video::NotifyShowKind("rename failed", duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] rename FAILED: ");
+        duetos::arch::SerialWrite(src);
+        duetos::arch::SerialWrite(" -> ");
+        duetos::arch::SerialWrite(dst);
+        duetos::arch::SerialWrite("\n");
+    }
+}
+
+bool StartRenameForRawRow(u32 raw_idx)
+{
+    if (g_rename_active || duetos::drivers::video::DialogIsActive())
+    {
+        duetos::drivers::video::NotifyShowKind("rename: dialog already active",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
+    if (g_state.mode == Mode::Ramfs)
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::ReadOnlyFs),
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+    if (g_state.mode == Mode::DuetFs)
+    {
+        duetos::drivers::video::NotifyShowKind("rename: DuetFS view is read-only",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+    if (g_state.mode == Mode::Trash)
+    {
+        duetos::drivers::video::NotifyShowKind("rename: restore from trash first",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+    if (g_state.mode != Mode::Fat32 || raw_idx >= g_state.fat_count)
+        return false;
+
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr || fat::Fat32VolumeIsReadOnly(v))
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::ReadOnlyFs),
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    const auto& e = g_state.fat_entries[raw_idx];
+    if ((e.attributes & 0x10) != 0)
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::IsDirectory),
+                                               duetos::drivers::video::NotifyKind::Warning);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    char src[256];
+    if (!BuildFat32EntryPath(e.name, src, sizeof(src)))
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::PathOverflow),
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+    if (duetos::security::CanaryMatchesPath(src) || duetos::security::CanaryMatchesSuspiciousExtension(src))
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::CanaryBlocked),
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+    if (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny &&
+        duetos::security::PersistenceMatchesPath(src))
+    {
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::PersistenceBlocked),
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        return false;
+    }
+
+    if (!duetos::drivers::video::InputBoxOpen("RENAME", "Enter new name:", e.name, OnFat32RenameDialogResult, nullptr))
+    {
+        duetos::drivers::video::NotifyShowKind("rename: dialog busy", duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
+    g_rename_raw_row = raw_idx;
+    g_rename_cluster = Fat32CurrentCluster();
+    u32 oi = 0;
+    for (; e.name[oi] != '\0' && oi + 1U < sizeof(g_rename_old_name); ++oi)
+        g_rename_old_name[oi] = e.name[oi];
+    g_rename_old_name[oi] = '\0';
+    g_rename_active = true;
+    return true;
+}
+
 } // namespace
+
+bool FilesRenameSelected()
+{
+    g_state.pending = Pending::None;
+    TypeaheadReset();
+    if (ModeCount() == 0)
+        return false;
+    const u32 sel = ModeSelection();
+    if (sel >= ModeCount())
+        return false;
+    const u32 raw_idx = FilteredToRaw(sel);
+    StartRenameForRawRow(raw_idx);
+    return true;
+}
 
 void FilesInit(duetos::drivers::video::WindowHandle handle)
 {
@@ -2995,6 +3427,11 @@ bool FilesFeedKey(duetos::u16 code)
             return true;
         }
         return false;
+    }
+    if (code == duetos::drivers::input::kKeyF2)
+    {
+        FilesRenameSelected();
+        return true;
     }
     if (code == duetos::drivers::input::kKeyArrowUp || code == duetos::drivers::input::kKeyArrowDown)
         return FilesFeedArrow(code == duetos::drivers::input::kKeyArrowUp);
@@ -3650,9 +4087,40 @@ void FilesSelfTest()
         }
     }
 
+    // Rename validation & clickable breadcrumb segment checks.
+    {
+        if (ux::ValidateNewFilename("") != ux::RenameRejectReason::Empty)
+            pass = false;
+        if (ux::ValidateNewFilename(".") != ux::RenameRejectReason::DotOrDotDot ||
+            ux::ValidateNewFilename("..") != ux::RenameRejectReason::DotOrDotDot)
+            pass = false;
+        if (ux::ValidateNewFilename("a/b") != ux::RenameRejectReason::PathSeparator ||
+            ux::ValidateNewFilename("a\\b") != ux::RenameRejectReason::PathSeparator)
+            pass = false;
+        if (ux::ValidateNewFilename("bad\nname") != ux::RenameRejectReason::ControlChar)
+            pass = false;
+        if (ux::ValidateNewFilename("GOOD.TXT") != ux::RenameRejectReason::Ok)
+            pass = false;
+
+        ux::CrumbSegment segs[ux::kCrumbMaxSegments]{};
+        const u32 sn = ux::ParseCrumbSegments("DISK:/ALPHA/BETA/", segs, ux::kCrumbMaxSegments);
+        if (sn != 3U || !segs[0].clickable || !segs[1].clickable || segs[2].clickable || segs[1].target_depth != 1U)
+            pass = false;
+
+        SwitchToRam();
+        if (g_state.ramfs_depth >= 1U)
+        {
+            // Confirm ramfs rename refuses read-only cleanly without opening modal dialog.
+            if (StartRenameForRawRow(0))
+                pass = false;
+        }
+    }
+
     g_state.ramfs_depth = saved_depth;
     g_state.ramfs_selection = saved_sel;
     g_state.mode = saved_mode;
+    g_state.hover_row_1 = 0;
+    g_state.crumb_hover_1 = 0;
     g_self_test_passed = pass;
     if (pass)
     {
@@ -3693,14 +4161,44 @@ void FilesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
     const bool inside_window =
         (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
+    const CrumbGeom crumb = CrumbGeomFor(client_x, client_y, client_w);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
         g_files.DispatchEvent(m);
+
+        g_state.crumb_hover_1 = 0;
+        if (crumb.path.w != 0 && cx >= crumb.path.x && cx < crumb.path.x + crumb.path.w && cy >= crumb.path.y &&
+            cy < crumb.path.y + crumb.path.h)
+        {
+            char path_buf[64];
+            BuildModeBreadcrumbPath(path_buf, sizeof(path_buf));
+            ComputeCrumbSegmentRects(crumb, path_buf);
+            const duetos::i32 hit = ux::HitTestCrumbSegments(g_state.crumb_segs, g_state.crumb_seg_count, cx);
+            if (hit >= 0)
+                g_state.crumb_hover_1 = static_cast<u32>(hit) + 1U;
+        }
+        const duetos::i32 row_hov = FilesRowAt(cx, cy);
+        g_state.hover_row_1 = (row_hov >= 0) ? (static_cast<u32>(row_hov) + 1U) : 0U;
+    }
+    else
+    {
+        g_state.crumb_hover_1 = 0;
+        g_state.hover_row_1 = 0;
     }
     if (press_edge && inside_window)
     {
-        const CrumbGeom crumb = CrumbGeomFor(client_x, client_y, client_w);
+        if (crumb.path.w != 0 && cx >= crumb.path.x && cx < crumb.path.x + crumb.path.w && cy >= crumb.path.y &&
+            cy < crumb.path.y + crumb.path.h)
+        {
+            char path_buf[64];
+            BuildModeBreadcrumbPath(path_buf, sizeof(path_buf));
+            ComputeCrumbSegmentRects(crumb, path_buf);
+            const duetos::i32 hit = ux::HitTestCrumbSegments(g_state.crumb_segs, g_state.crumb_seg_count, cx);
+            if (hit >= 0)
+                NavigateToCrumbDepth(g_state.crumb_segs[hit].target_depth);
+            return;
+        }
         if (crumb.search.w != 0 && cx >= crumb.search.x && cx < crumb.search.x + crumb.search.w &&
             cy >= crumb.search.y && cy < crumb.search.y + crumb.search.h)
         {
@@ -4152,71 +4650,9 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         OpenFat32Raw(ctx);
         break;
     }
-    case 31: // RENAME — InputBox prompt -> Fat32RenameAtPath
+    case 31: // RENAME — validated modal input prompt -> Fat32RenameAtPath
     {
-        // Stash the row in a static so the callback knows which
-        // entry the user was renaming. The dialog primitive is
-        // single-instance + the callback fires synchronously
-        // from the kbd-reader once OK is chosen, so a single
-        // slot is enough; a future multi-dialog primitive would
-        // make this state per-callback.
-        static u32 s_rename_row = 0;
-        s_rename_row = ctx;
-        const auto& e = g_state.fat_entries[ctx];
-        duetos::drivers::video::InputBoxOpen(
-            "RENAME", "Enter new name (8.3 form):", e.name,
-            [](duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
-            {
-                if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
-                {
-                    duetos::drivers::video::NotifyShow("rename cancelled");
-                    return;
-                }
-                if (s_rename_row >= g_state.fat_count)
-                    return;
-                namespace fat = duetos::fs::fat32;
-                const fat::Volume* v = fat::Fat32Volume(0);
-                if (v == nullptr)
-                {
-                    duetos::drivers::video::NotifyShow("rename: no FAT32 volume");
-                    return;
-                }
-                char src[20];
-                src[0] = '/';
-                u32 si = 1;
-                const auto& cur = g_state.fat_entries[s_rename_row];
-                for (u32 i = 0; cur.name[i] != '\0' && si + 1 < sizeof(src); ++i)
-                    src[si++] = cur.name[i];
-                src[si] = '\0';
-                char dst[20];
-                dst[0] = '/';
-                u32 di = 1;
-                for (u32 i = 0; text[i] != '\0' && di + 1 < sizeof(dst); ++i)
-                    dst[di++] = text[i];
-                dst[di] = '\0';
-                const bool ok = fat::Fat32RenameAtPath(v, src, dst);
-                if (ok)
-                {
-                    RescanFat32();
-                    duetos::drivers::video::NotifyShow("renamed");
-                    duetos::arch::SerialWrite("[files] rename ok: ");
-                    duetos::arch::SerialWrite(src);
-                    duetos::arch::SerialWrite(" -> ");
-                    duetos::arch::SerialWrite(dst);
-                    duetos::arch::SerialWrite("\n");
-                }
-                else
-                {
-                    duetos::drivers::video::NotifyShowKind("rename failed", duetos::drivers::video::NotifyKind::Error);
-                    duetos::drivers::video::SoundCueError();
-                    duetos::arch::SerialWrite("[files] rename FAILED: ");
-                    duetos::arch::SerialWrite(src);
-                    duetos::arch::SerialWrite(" -> ");
-                    duetos::arch::SerialWrite(dst);
-                    duetos::arch::SerialWrite("\n");
-                }
-            },
-            nullptr);
+        StartRenameForRawRow(ctx);
         break;
     }
     case 32: // DELETE — re-arm the existing X-then-Y prompt.
