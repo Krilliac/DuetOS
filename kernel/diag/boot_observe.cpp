@@ -317,17 +317,28 @@ void BootReportEmit()
 
     arch::SerialWrite("[boot-report] begin\n");
 
+    // Hold arch::SerialLineGuard around every multi-call `[boot-report]`
+    // line so concurrent AP / kheartbeat output cannot slice a line
+    // mid-emit and trip strict boot-report parsers (`malformed_boot_report`).
+    // All values are computed before acquiring the guard (never nest locks
+    // or KLOG inside SerialLineGuard).
     for (u32 p = 0; p < kPhaseCount; ++p)
     {
         if (!g_slots[p].entered)
         {
             continue;
         }
-        arch::SerialWrite("[boot-report] phase=");
-        arch::SerialWrite(core::PhaseName(static_cast<core::Phase>(p)));
-        arch::SerialWrite(" dur_ms=");
-        EmitDurField(g_slots[p].dur_ms, g_slots[p].dur_known);
-        arch::SerialWrite("\n");
+        const char* phase_name = core::PhaseName(static_cast<core::Phase>(p));
+        const u64 dur_ms = g_slots[p].dur_ms;
+        const bool dur_known = g_slots[p].dur_known;
+        {
+            arch::SerialLineGuard guard;
+            arch::SerialWrite("[boot-report] phase=");
+            arch::SerialWrite(phase_name);
+            arch::SerialWrite(" dur_ms=");
+            EmitDurField(dur_ms, dur_known);
+            arch::SerialWrite("\n");
+        }
     }
 
     // Selftest tally combines initcall registry records with any out-of-band
@@ -353,26 +364,38 @@ void BootReportEmit()
         }
     }
     const BootReportSummary summary = SummarizeBootReport(initcall_pass, initcall_fail, debug::BootSelftestFailCount());
-    arch::SerialWrite("[boot-report] selftests pass=");
-    SerialWriteDec(summary.selftest_pass);
-    arch::SerialWrite(" fail=");
-    SerialWriteDec(summary.selftest_fail);
-    arch::SerialWrite("\n");
-
-    arch::SerialWrite("[boot-report] total_ms=");
-    if (now != 0 && g_boot_first_ms != 0)
     {
-        SerialWriteDec(now - g_boot_first_ms);
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] selftests pass=");
+        SerialWriteDec(summary.selftest_pass);
+        arch::SerialWrite(" fail=");
+        SerialWriteDec(summary.selftest_fail);
+        arch::SerialWrite("\n");
     }
-    else
-    {
-        arch::SerialWrite("unknown");
-    }
-    arch::SerialWrite("\n");
 
-    arch::SerialWrite("[boot-report] result=");
-    arch::SerialWrite(BootReportResultString(summary));
-    arch::SerialWrite("\n");
+    const bool total_known = (now != 0 && g_boot_first_ms != 0);
+    const u64 total_ms = total_known ? (now - g_boot_first_ms) : 0;
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] total_ms=");
+        if (total_known)
+        {
+            SerialWriteDec(total_ms);
+        }
+        else
+        {
+            arch::SerialWrite("unknown");
+        }
+        arch::SerialWrite("\n");
+    }
+
+    const char* result_str = BootReportResultString(summary);
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[boot-report] result=");
+        arch::SerialWrite(result_str);
+        arch::SerialWrite("\n");
+    }
     arch::SerialWrite("[boot-report] end\n");
 }
 
