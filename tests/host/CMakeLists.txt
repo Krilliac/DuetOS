@@ -1134,3 +1134,13 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# `[boot-report]` summary + pass/fail verdict accounting (ensures
+# `kBootSelftestFail` probe fires always flip `[boot-report]` red).
+add_host_test(boot_report_verdict)
+
+add_test(
+    NAME iommu_vtd_init_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-iommu-vtd-init-contract.py"
+)

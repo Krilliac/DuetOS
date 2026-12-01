@@ -24,6 +24,7 @@
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
 #include "acpi/ec.h"
+#include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/cet.h"
 #include "arch/x86_64/cpu_info.h"
@@ -1449,6 +1450,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiEcSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiPowerSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSleepPrepSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::arch::AcpiWakeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiMadtX2ApicSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSciSelfTest());
 
@@ -1496,10 +1498,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     duetos::drivers::tpm::TpmMeasureBoot(cmdline);
     DUETOS_BOOT_SELFTEST(duetos::drivers::tpm::TpmMeasureSelfTest());
 
-    // VT-d identity-passthrough page tables. Builds root + shared
-    // context + identity-mapping PDPT (3 frames = 12 KiB). The
-    // self-test exercises the in-memory walk independently of
-    // whether any real IOMMU is present.
+    // VT-d identity-passthrough page tables. Prepare tables unconditionally
+    // via IommuInit() whenever hardware advertises VT-d so builds with
+    // DUETOS_BOOT_SELFTESTS=OFF (Release/LTO) still initialize VtdPagingInit
+    // before IommuEnableAtBoot() runs. The self-test below exercises the
+    // in-memory walk regardless of hardware presence.
+    duetos::drivers::iommu::IommuInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::vtd_paging::VtdPagingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultSelfTest());
 
@@ -3340,34 +3344,15 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // Pass D — app-widget framework. AppWidgetsSelfTest constructs
     // each concrete widget (button/listrow/label/panel), drives
     // synthetic mouse events, and verifies state-flag transitions
-    // + on_click dispatch. The umbrella fires iff the self-test
-    // passed AND every migrated app's self-test passed; the boot-
-    // log analyzer keys its Pass D section off the
-    // `[pass-d-selftest] PASS (widgets=ok, apps=N/M)` sentinel.
-    // `N/M` = migrated-so-far / total-migration-target (28 = tasks
-    // 8..35 in docs/superpowers/plans/2026-05-25-duetos-pass-d.md).
-    //
-    // The app-level CalculatorSelfTest runs LATER in boot (after
-    // the Calculator window is registered) so its
-    // `CalculatorSelfTestPassed` flag is unreliable here. The
-    // umbrella sentinel emits the framework half (`widgets=ok`)
-    // immediately; each migrated app's own `[<app>-selftest] PASS`
-    // line is the per-app proof. A future slice can consolidate
-    // both halves once every app's self-test is gated behind a
-    // single early-boot point.
+    // + on_click dispatch. The `[pass-d-selftest] PASS (widgets=ok, apps=N/M)`
+    // umbrella is emitted after all 28 app self-tests finish below
+    // (post-FirewallSelfTest) using the real `*SelfTestPassed()` getters.
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::app_widgets::AppWidgetsSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsDateTimeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsDisplaySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsKeyboardSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsMouseSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::apps::settings::SettingsSoundSelfTest());
-    if constexpr (::duetos::core::kBootSelfTests)
-    {
-        if (duetos::drivers::video::app_widgets::AppWidgetsSelfTestPassed())
-        {
-            duetos::arch::SerialWrite("[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n");
-        }
-    }
     duetos::drivers::video::SplashAdvancePhase("theme online");
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::NotifySelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::video::MagnifierSelfTest());
@@ -4009,6 +3994,85 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
         duetos::drivers::video::WindowSetVisible(h, false);
         duetos::apps::firewall::FirewallInit(h);
         DUETOS_BOOT_SELFTEST(duetos::apps::firewall::FirewallSelfTest());
+    }
+
+    if constexpr (::duetos::core::kBootSelfTests)
+    {
+        using AppPassedFn = bool (*)();
+        static constexpr AppPassedFn kPassDApps[] = {
+            &duetos::apps::calculator::CalculatorSelfTestPassed,
+            &duetos::apps::notes::NotesSelfTestPassed,
+            &duetos::apps::files::FilesSelfTestPassed,
+            &duetos::apps::taskman::TaskmanSelfTestPassed,
+            &duetos::apps::settings::SettingsSelfTestPassed,
+            &duetos::apps::browser::BrowserSelfTestPassed,
+            &duetos::apps::calendar::CalendarSelfTestPassed,
+            &duetos::apps::imageview::ImageViewSelfTestPassed,
+            &duetos::apps::clock::ClockSelfTestPassed,
+            &duetos::apps::hexview::HexViewSelfTestPassed,
+            &duetos::apps::charmap::CharMapSelfTestPassed,
+            &duetos::apps::devicemgr::DeviceMgrSelfTestPassed,
+            &duetos::apps::firewall::FirewallSelfTestPassed,
+            &duetos::apps::help::HelpSelfTestPassed,
+            &duetos::apps::netstatus::NetStatusSelfTestPassed,
+            &duetos::apps::sysmon::SysmonSelfTestPassed,
+            &duetos::apps::about::AboutSelfTestPassed,
+            &duetos::drivers::video::NotifySelfTestPassed,
+            &duetos::apps::notify_center::NotifyCenterSelfTestPassed,
+            &duetos::apps::screenshot::ScreenshotSelfTestPassed,
+            &duetos::apps::settings::SettingsDateTimeSelfTestPassed,
+            &duetos::apps::settings::SettingsDisplaySelfTestPassed,
+            &duetos::apps::settings::SettingsKeyboardSelfTestPassed,
+            &duetos::apps::settings::SettingsMouseSelfTestPassed,
+            &duetos::apps::settings::SettingsSoundSelfTestPassed,
+            &duetos::apps::terminal::TerminalSelfTestPassed,
+            &duetos::apps::gfxdemo::GfxDemoSelfTestPassed,
+            &duetos::apps::dbg::render::DbgRenderSelfTestPassed,
+        };
+        constexpr duetos::u32 kPassDAppTotal = static_cast<duetos::u32>(sizeof(kPassDApps) / sizeof(kPassDApps[0]));
+        static_assert(kPassDAppTotal == 28, "Pass D migration target count must stay 28");
+
+        const bool widgets_ok = duetos::drivers::video::app_widgets::AppWidgetsSelfTestPassed();
+        duetos::u32 apps_ok = 0;
+        for (duetos::u32 i = 0; i < kPassDAppTotal; ++i)
+        {
+            if (kPassDApps[i]())
+            {
+                ++apps_ok;
+            }
+        }
+        if (widgets_ok && apps_ok == kPassDAppTotal)
+        {
+            duetos::arch::SerialWrite("[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n");
+        }
+        else
+        {
+            auto write_u32 = [](duetos::u32 v)
+            {
+                char buf[12];
+                duetos::u32 pos = sizeof(buf);
+                buf[--pos] = '\0';
+                if (v == 0)
+                {
+                    buf[--pos] = '0';
+                }
+                while (v != 0 && pos > 0)
+                {
+                    buf[--pos] = static_cast<char>('0' + (v % 10));
+                    v /= 10;
+                }
+                duetos::arch::SerialWrite(&buf[pos]);
+            };
+            duetos::arch::SerialWrite("[pass-d-selftest] FAIL (widgets=");
+            duetos::arch::SerialWrite(widgets_ok ? "ok" : "fail");
+            duetos::arch::SerialWrite(", apps=");
+            write_u32(apps_ok);
+            duetos::arch::SerialWrite("/");
+            write_u32(kPassDAppTotal);
+            duetos::arch::SerialWrite(")\n");
+            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail,
+                        (widgets_ok ? 0ULL : (1ULL << 32)) | static_cast<duetos::u64>(kPassDAppTotal - apps_ok));
+        }
     }
 
     // DESKTOP ICONS — the four launchers docs/aurora-theme/README.md §1

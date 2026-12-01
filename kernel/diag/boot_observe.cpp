@@ -4,6 +4,8 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
 #include "core/init.h"
+#include "debug/probes.h"
+#include "diag/boot_report_verdict.h"
 #include "test/smoke_profile.h"
 #include "time/timekeeper.h"
 #include "util/types.h"
@@ -328,13 +330,11 @@ void BootReportEmit()
         arch::SerialWrite("\n");
     }
 
-    // Selftest tally from the init registry (the cheap source the
-    // plan mandates — no 70-site macro touch). A failed boot
-    // self-test panics, so it never reaches here: the panic path
-    // owns that signal via the Panic exit class. `fail` exists for
-    // parse stability and is 0 on every path that gets this far.
-    u32 pass = 0;
-    u32 fail = 0;
+    // Selftest tally combines initcall registry records with any out-of-band
+    // `kBootSelftestFail` probe fires so failing void `DUETOS_BOOT_SELFTEST`
+    // checks flip `fail` and `result=fail` cleanly instead of reporting green.
+    u32 initcall_pass = 0;
+    u32 initcall_fail = 0;
     const u32 n = core::InitcallCount();
     for (u32 i = 0; i < n; ++i)
     {
@@ -345,17 +345,18 @@ void BootReportEmit()
         }
         if (rec->ran_ok)
         {
-            ++pass;
+            ++initcall_pass;
         }
         else
         {
-            ++fail;
+            ++initcall_fail;
         }
     }
+    const BootReportSummary summary = SummarizeBootReport(initcall_pass, initcall_fail, debug::BootSelftestFailCount());
     arch::SerialWrite("[boot-report] selftests pass=");
-    SerialWriteDec(pass);
+    SerialWriteDec(summary.selftest_pass);
     arch::SerialWrite(" fail=");
-    SerialWriteDec(fail);
+    SerialWriteDec(summary.selftest_fail);
     arch::SerialWrite("\n");
 
     arch::SerialWrite("[boot-report] total_ms=");
@@ -369,13 +370,9 @@ void BootReportEmit()
     }
     arch::SerialWrite("\n");
 
-    // Any FAIL / STUCK / panic already TestExited before the sentinel,
-    // so reaching here means pass. The line is fixed so the harness
-    // asserts one stable token instead of the old fragile signature
-    // list. (Fix-journal / translator structured summaries are
-    // emitted immediately above this block and stay independently
-    // greppable.)
-    arch::SerialWrite("[boot-report] result=pass\n");
+    arch::SerialWrite("[boot-report] result=");
+    arch::SerialWrite(BootReportResultString(summary));
+    arch::SerialWrite("\n");
     arch::SerialWrite("[boot-report] end\n");
 }
 

@@ -1307,7 +1307,10 @@ column-model refactor); `[app-text-selftest]` PASSes every boot.
 The widget library landed (`app_button`, `app_label`, `app_panel`,
 `app_divider`, `app_list_row`, `app_toolbar`, `app_input`,
 `app_scrollbar`) plus 28 per-app migrations. `[app-widgets-selftest]` and
-`[pass-d-selftest] PASS (widgets=ok, apps=28/28)` fire every boot.
+`[pass-d-selftest] PASS (widgets=ok, apps=28/28)` fire every boot (the
+umbrella evaluates `AppWidgetsSelfTestPassed()` and all 28 app
+`*SelfTestPassed()` getters after all app self-tests finish, emitting
+`FAIL` and `kBootSelftestFail` if any fails).
 Aurora (2026-07-28) added `app_palette` on top, so interiors now theme
 from one owner.
 
