@@ -4,6 +4,7 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/gpu/dpms.h"
 #include "drivers/gpu/modeset.h"
+#include "drivers/power/backlight.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/blend_math.h"
@@ -38,7 +39,7 @@ static_assert(kThemeSwatches[5].theme_id == static_cast<u8>(ThemeId::HighContras
               "Swatch 5 must map to HighContrast");
 
 constinit char g_disp_header[16] = "DISPLAY";
-constinit char g_disp_footer[64] = "Click swatch: theme  Wheel: scroll  B/W/Y/U: DPMS";
+constinit char g_disp_footer[64] = "Swatch: theme  [-/+]: bright  B/W/Y/U: DPMS";
 
 constinit auto g_settings_display = MakeWidgetGroup(AppLabel{}, AppLabel{});
 
@@ -47,10 +48,82 @@ constinit bool g_settings_display_self_test_passed = false;
 constinit u32 g_hovered_swatch = kThemeSwatchCount;
 constinit u32 g_pressed_swatch = kThemeSwatchCount;
 
+enum class BrightnessBtn : u8
+{
+    None = 0,
+    Minus = 1,
+    Plus = 2,
+};
+
+constinit BrightnessBtn g_hovered_bright_btn = BrightnessBtn::None;
+constinit BrightnessBtn g_pressed_bright_btn = BrightnessBtn::None;
+constinit bool g_hovered_bright_bar = false;
+constinit bool g_bright_bar_dragging = false;
+constinit u8 g_bright_drag_last_pct = duetos::drivers::power::kBacklightLevelUnknown;
+
 constexpr u32 kDispHeaderH = 14U;
 constexpr u32 kDispFooterH = 12U;
 constexpr u32 kGridVirtualY = 44U;
-constexpr u32 kModeListVirtualY = kGridVirtualY + SwatchGridTotalHeight() + 8U;
+constexpr u32 kBrightnessVirtualY = kGridVirtualY + SwatchGridTotalHeight() + 8U;
+constexpr u32 kBrightnessCtrlVirtualY = kBrightnessVirtualY + 17U;
+constexpr u32 kBrightnessHintVirtualY = kBrightnessVirtualY + 36U;
+constexpr u32 kBrightnessSectionH = 48U;
+constexpr u32 kModeListVirtualY = kBrightnessVirtualY + kBrightnessSectionH + 8U;
+
+struct BrightnessControlLayout
+{
+    bool valid;
+    u32 row_y;
+    u32 minus_x;
+    u32 minus_w;
+    u32 bar_x;
+    u32 bar_y;
+    u32 bar_w;
+    u32 bar_h;
+    u32 plus_x;
+    u32 plus_w;
+    u32 btn_h;
+};
+
+BrightnessControlLayout ComputeBrightnessControlLayout(u32 x, u32 body_y0, u32 body_y1, u32 w, u32 scroll_y)
+{
+    BrightnessControlLayout out{};
+    constexpr u32 kBtnW = 22U;
+    constexpr u32 kBtnH = 16U;
+    constexpr u32 kGap = 5U;
+    constexpr u32 kBarH = 10U;
+    if (w <= kThemeSwatchScrollBarReserve + 2U * kBtnW + 2U * kGap + 24U)
+        return out;
+    const i64 row_y_s =
+        static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessCtrlVirtualY) - static_cast<i64>(scroll_y);
+    if (row_y_s < static_cast<i64>(body_y0) || row_y_s + static_cast<i64>(kBtnH) > static_cast<i64>(body_y1))
+        return out;
+    const u32 usable_w = w - kThemeSwatchScrollBarReserve;
+    out.valid = true;
+    out.row_y = static_cast<u32>(row_y_s);
+    out.minus_x = x;
+    out.minus_w = kBtnW;
+    out.bar_x = x + kBtnW + kGap;
+    out.bar_w = usable_w - 2U * kBtnW - 2U * kGap;
+    out.bar_h = kBarH;
+    out.bar_y = out.row_y + (kBtnH - kBarH) / 2U;
+    out.plus_x = out.bar_x + out.bar_w + kGap;
+    out.plus_w = kBtnW;
+    out.btn_h = kBtnH;
+    return out;
+}
+
+void ShowBrightnessToast(duetos::drivers::power::BacklightOpResult res, u8 applied)
+{
+    using duetos::drivers::power::BacklightOpResult;
+    using duetos::drivers::video::NotifyKind;
+    char msg[64];
+    duetos::drivers::power::BacklightFormatActionMessage(res, applied, msg, sizeof(msg));
+    const NotifyKind kind = (res == BacklightOpResult::Ok)
+                                ? NotifyKind::Info
+                                : ((res == BacklightOpResult::Unavailable) ? NotifyKind::Warning : NotifyKind::Error);
+    duetos::drivers::video::NotifyShowKind(msg, kind);
+}
 
 AppThemeSurface DisplaySurface()
 {
@@ -320,6 +393,151 @@ void DrawSwatchCard(const ThemeSwatchCard& card, const SwatchCardPlacement& r, c
     }
 }
 
+void DrawBrightnessSection(u32 x, u32 w, u32 body_y0, u32 body_y1, u32 scroll_y, const AppThemeSurface& surf)
+{
+    using duetos::drivers::power::BacklightSnapshot;
+    using duetos::drivers::power::BacklightSnapshotRead;
+    using duetos::drivers::power::BacklightStatus;
+    using duetos::drivers::video::ChromeTextDraw;
+    using duetos::drivers::video::ChromeTextMeasure;
+    using duetos::drivers::video::ChromeTextRoleHeight;
+    using duetos::drivers::video::FramebufferDrawRect;
+    using duetos::drivers::video::FramebufferDrawRoundRect;
+    using duetos::drivers::video::FramebufferFillRect;
+    using duetos::drivers::video::FramebufferFillRoundRect;
+
+    const BacklightSnapshot snap = BacklightSnapshotRead();
+    const bool available = (snap.status == BacklightStatus::AvailableAcpi);
+    const u32 usable_w = (w > kThemeSwatchScrollBarReserve) ? (w - kThemeSwatchScrollBarReserve) : 0U;
+
+    // Header row: live percentage readout + honest ACPI source pill.
+    const i64 hdr_y_s = static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessVirtualY) - static_cast<i64>(scroll_y);
+    if (hdr_y_s >= static_cast<i64>(body_y0) && hdr_y_s + 14 <= static_cast<i64>(body_y1))
+    {
+        const u32 hdr_y = static_cast<u32>(hdr_y_s);
+        char lbl[32];
+        u32 o = 0U;
+        AppendStr(lbl, sizeof(lbl), &o, "BRIGHTNESS: ");
+        if (!available)
+        {
+            AppendStr(lbl, sizeof(lbl), &o, "N/A");
+        }
+        else if (snap.level_valid)
+        {
+            AppendDec(lbl, sizeof(lbl), &o, snap.level_pct);
+            AppendStr(lbl, sizeof(lbl), &o, "%");
+        }
+        else
+        {
+            AppendStr(lbl, sizeof(lbl), &o, "--%");
+        }
+        lbl[o] = '\0';
+        const u32 lbl_fg = available ? surf.header_fg : surf.fg_muted;
+        ChromeTextDraw(ChromeTextRole::Body, x, hdr_y, lbl, lbl_fg, surf.bg);
+
+        const char* pill_txt = available ? "ACPI _BCL" : "No ACPI _BCL";
+        const u32 lbl_w = ChromeTextMeasure(ChromeTextRole::Body, lbl);
+        const u32 pill_txt_w = ChromeTextMeasure(ChromeTextRole::Caption, pill_txt);
+        constexpr u32 kPillPadX = 5U;
+        constexpr u32 kPillH = 13U;
+        const u32 pill_w = pill_txt_w + 2U * kPillPadX;
+        if (usable_w > lbl_w + 6U + pill_w)
+        {
+            const u32 pill_x = x + usable_w - pill_w;
+            const u32 pill_bg = available ? surf.sel_bg : surf.surface_recess;
+            const u32 pill_border = available ? surf.header_fg : surf.surface_line;
+            const u32 pill_fg = PickContrastingInk(pill_bg, available ? surf.sel_fg : surf.fg_muted);
+            if (surf.aurora)
+            {
+                FramebufferFillRoundRect(pill_x, hdr_y, pill_w, kPillH, 4U, pill_bg);
+                FramebufferDrawRoundRect(pill_x, hdr_y, pill_w, kPillH, 4U, pill_border);
+            }
+            else
+            {
+                FramebufferFillRect(pill_x, hdr_y, pill_w, kPillH, pill_bg);
+                FramebufferDrawRect(pill_x, hdr_y, pill_w, kPillH, pill_border, 1U);
+            }
+            const u32 pth = ChromeTextRoleHeight(ChromeTextRole::Caption);
+            const u32 pty = (kPillH > pth) ? (hdr_y + (kPillH - pth) / 2U) : hdr_y;
+            ChromeTextDraw(ChromeTextRole::Caption, pill_x + kPillPadX, pty, pill_txt, pill_fg, pill_bg);
+        }
+    }
+
+    // Interactive control row: [-] button, clickable level bar, [+] button.
+    const BrightnessControlLayout lay = ComputeBrightnessControlLayout(x, body_y0, body_y1, w, scroll_y);
+    if (lay.valid)
+    {
+        auto draw_step_btn = [&](u32 bx, u32 bw, const char* sym, BrightnessBtn which)
+        {
+            const bool hovered = (g_hovered_bright_btn == which);
+            const bool pressed = (g_pressed_bright_btn == which);
+            u32 btn_bg = available ? surf.surface_wash : surf.surface_recess;
+            if (available)
+            {
+                if (pressed)
+                    btn_bg = BlendOver(btn_bg, 0x00000000U, 44U);
+                else if (hovered)
+                    btn_bg = BlendOver(btn_bg, surf.header_fg, 36U);
+            }
+            const u32 btn_border = (available && (hovered || pressed)) ? surf.header_fg : surf.surface_line;
+            if (surf.aurora)
+            {
+                FramebufferFillRoundRect(bx, lay.row_y, bw, lay.btn_h, 4U, btn_bg);
+                FramebufferDrawRoundRect(bx, lay.row_y, bw, lay.btn_h, 4U, btn_border);
+            }
+            else
+            {
+                FramebufferFillRect(bx, lay.row_y, bw, lay.btn_h, btn_bg);
+                FramebufferDrawRect(bx, lay.row_y, bw, lay.btn_h, btn_border, 1U);
+            }
+            const u32 sym_fg = available ? PickContrastingInk(btn_bg, surf.fg) : surf.fg_dim;
+            const u32 tw = ChromeTextMeasure(ChromeTextRole::Body, sym, ChromeTextWeight::Bold);
+            const u32 th = ChromeTextRoleHeight(ChromeTextRole::Body);
+            const u32 tx = (bw > tw) ? (bx + (bw - tw) / 2U) : bx;
+            const u32 ty = (lay.btn_h > th) ? (lay.row_y + (lay.btn_h - th) / 2U) : lay.row_y;
+            ChromeTextDraw(ChromeTextRole::Body, tx, ty, sym, sym_fg, btn_bg, ChromeTextWeight::Bold);
+        };
+
+        draw_step_btn(lay.minus_x, lay.minus_w, "-", BrightnessBtn::Minus);
+        draw_step_btn(lay.plus_x, lay.plus_w, "+", BrightnessBtn::Plus);
+
+        // Level bar track + live hardware fill (strictly empty when unavailable).
+        if (surf.aurora)
+            FramebufferFillRoundRect(lay.bar_x, lay.bar_y, lay.bar_w, lay.bar_h, 4U, surf.surface_recess);
+        else
+            FramebufferFillRect(lay.bar_x, lay.bar_y, lay.bar_w, lay.bar_h, surf.surface_recess);
+
+        if (available && snap.level_valid && lay.bar_w > 0U)
+        {
+            const u32 fill_w =
+                (snap.level_pct >= 100U) ? lay.bar_w : (lay.bar_w * static_cast<u32>(snap.level_pct)) / 100U;
+            if (fill_w > 0U)
+            {
+                if (surf.aurora && fill_w >= 8U)
+                    FramebufferFillRoundRect(lay.bar_x, lay.bar_y, fill_w, lay.bar_h, 4U, surf.header_fg);
+                else
+                    FramebufferFillRect(lay.bar_x, lay.bar_y, fill_w, lay.bar_h, surf.header_fg);
+            }
+        }
+        const u32 bar_border =
+            (available && (g_hovered_bright_bar || g_bright_bar_dragging)) ? surf.header_fg : surf.surface_line;
+        if (surf.aurora)
+            FramebufferDrawRoundRect(lay.bar_x, lay.bar_y, lay.bar_w, lay.bar_h, 4U, bar_border);
+        else
+            FramebufferDrawRect(lay.bar_x, lay.bar_y, lay.bar_w, lay.bar_h, bar_border, 1U);
+    }
+
+    // Caption hint row.
+    const i64 hint_y_s =
+        static_cast<i64>(body_y0) + static_cast<i64>(kBrightnessHintVirtualY) - static_cast<i64>(scroll_y);
+    if (hint_y_s >= static_cast<i64>(body_y0) && hint_y_s + 12 <= static_cast<i64>(body_y1))
+    {
+        const char* hint =
+            available ? "[ / ] or - / + : brightness  Ctrl+Alt+F5/F6" : "Unavailable (no ACPI _BCL)   Ctrl+Alt+F5/F6";
+        ChromeTextDraw(ChromeTextRole::Caption, x, static_cast<u32>(hint_y_s), hint, surf.fg_muted, surf.bg);
+    }
+}
+
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
@@ -390,6 +608,9 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
         const bool is_pressed = (g_pressed_swatch == i);
         DrawSwatchCard(kThemeSwatches[i], pl, surf, body_y0, body_y1, is_active, is_hovered, is_pressed);
     }
+
+    // Hardware-honest ACPI backlight control section.
+    DrawBrightnessSection(x, w, body_y0, body_y1, scroll_y, surf);
 
     // Resolution selector (F-029).
     using duetos::drivers::gpu::DisplayCurrentModeIndex;
@@ -467,15 +688,33 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     }
 }
 
-bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool release_edge, bool /*left_down*/)
+bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool release_edge, bool left_down)
 {
+    using duetos::drivers::power::BacklightOpResult;
+    using duetos::drivers::power::BacklightPercentFromBarX;
+    using duetos::drivers::power::BacklightSetPercent;
+    using duetos::drivers::power::BacklightSnapshot;
+    using duetos::drivers::power::BacklightSnapshotRead;
+    using duetos::drivers::power::BacklightSnapToLevel;
+    using duetos::drivers::power::BacklightStatus;
+    using duetos::drivers::power::BacklightStepDown;
+    using duetos::drivers::power::BacklightStepUp;
+    using duetos::drivers::power::kBacklightLevelUnknown;
+
     u32 body_y0 = 0, body_y1 = 0, view_h = 0;
     DisplayBodyBounds(y, h, &body_y0, &body_y1, &view_h);
     if (view_h == 0U || w < 8U * 24U)
     {
         g_hovered_swatch = kThemeSwatchCount;
+        g_hovered_bright_btn = BrightnessBtn::None;
+        g_hovered_bright_bar = false;
         if (release_edge)
+        {
             g_pressed_swatch = kThemeSwatchCount;
+            g_pressed_bright_btn = BrightnessBtn::None;
+            g_bright_bar_dragging = false;
+            g_bright_drag_last_pct = kBacklightLevelUnknown;
+        }
         return false;
     }
 
@@ -499,6 +738,107 @@ bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool rel
             duetos::drivers::video::ThemeSet(static_cast<ThemeId>(card.theme_id));
             duetos::drivers::video::ThemeApplyToAll();
             duetos::drivers::video::NotifyShow(card.label);
+            changed = true;
+        }
+    }
+
+    // Brightness [-] / [+] buttons and clickable level bar.
+    const BrightnessControlLayout lay = ComputeBrightnessControlLayout(x, body_y0, body_y1, w, scroll_y);
+    BrightnessBtn hit_btn = BrightnessBtn::None;
+    bool hit_bar = false;
+    if (lay.valid && cy >= body_y0 && cy < body_y1)
+    {
+        if (cy >= lay.row_y && cy < lay.row_y + lay.btn_h)
+        {
+            if (cx >= lay.minus_x && cx < lay.minus_x + lay.minus_w)
+                hit_btn = BrightnessBtn::Minus;
+            else if (cx >= lay.plus_x && cx < lay.plus_x + lay.plus_w)
+                hit_btn = BrightnessBtn::Plus;
+        }
+        const u32 bar_hit_y0 = (lay.bar_y > 4U) ? (lay.bar_y - 4U) : 0U;
+        const u32 bar_hit_y1 = lay.bar_y + lay.bar_h + 4U;
+        if (hit_btn == BrightnessBtn::None && lay.bar_w > 0U && cx >= lay.bar_x && cx < lay.bar_x + lay.bar_w &&
+            cy >= bar_hit_y0 && cy < bar_hit_y1)
+        {
+            hit_bar = true;
+        }
+    }
+
+    if (g_hovered_bright_btn != hit_btn)
+    {
+        g_hovered_bright_btn = hit_btn;
+        changed = true;
+    }
+    if (g_hovered_bright_bar != hit_bar)
+    {
+        g_hovered_bright_bar = hit_bar;
+        changed = true;
+    }
+
+    if (press_edge)
+    {
+        if (hit_btn != BrightnessBtn::None)
+        {
+            g_pressed_bright_btn = hit_btn;
+            changed = true;
+        }
+        else if (hit_bar && lay.valid)
+        {
+            const BacklightSnapshot snap = BacklightSnapshotRead();
+            if (snap.status == BacklightStatus::AvailableAcpi)
+            {
+                g_bright_bar_dragging = true;
+                const u8 pct = BacklightPercentFromBarX(cx, lay.bar_x, lay.bar_w);
+                const u8 snapped = BacklightSnapToLevel(snap.table, static_cast<i32>(pct));
+                u8 applied = kBacklightLevelUnknown;
+                const BacklightOpResult res = BacklightSetPercent(static_cast<i32>(snapped), &applied);
+                if (res == BacklightOpResult::Ok)
+                    g_bright_drag_last_pct = applied;
+                ShowBrightnessToast(res, applied);
+            }
+            else
+            {
+                ShowBrightnessToast(BacklightOpResult::Unavailable, kBacklightLevelUnknown);
+            }
+            changed = true;
+        }
+    }
+
+    if (g_bright_bar_dragging && left_down && !press_edge && lay.valid && lay.bar_w > 0U)
+    {
+        const BacklightSnapshot snap = BacklightSnapshotRead();
+        if (snap.status == BacklightStatus::AvailableAcpi)
+        {
+            const u8 pct = BacklightPercentFromBarX(cx, lay.bar_x, lay.bar_w);
+            const u8 snapped = BacklightSnapToLevel(snap.table, static_cast<i32>(pct));
+            if (snapped != g_bright_drag_last_pct)
+            {
+                u8 applied = kBacklightLevelUnknown;
+                const BacklightOpResult res = BacklightSetPercent(static_cast<i32>(snapped), &applied);
+                if (res == BacklightOpResult::Ok)
+                    g_bright_drag_last_pct = applied;
+                changed = true;
+            }
+        }
+        else
+        {
+            g_bright_bar_dragging = false;
+            g_bright_drag_last_pct = kBacklightLevelUnknown;
+        }
+    }
+
+    if (release_edge)
+    {
+        g_bright_bar_dragging = false;
+        g_bright_drag_last_pct = kBacklightLevelUnknown;
+        const BrightnessBtn was_btn = g_pressed_bright_btn;
+        g_pressed_bright_btn = BrightnessBtn::None;
+        if (was_btn != BrightnessBtn::None && hit_btn == was_btn)
+        {
+            u8 applied = kBacklightLevelUnknown;
+            const BacklightOpResult res =
+                (was_btn == BrightnessBtn::Plus) ? BacklightStepUp(&applied) : BacklightStepDown(&applied);
+            ShowBrightnessToast(res, applied);
             changed = true;
         }
     }
@@ -586,6 +926,21 @@ bool Key(char c)
         }
     }
 
+    if (c == '[' || c == '-' || c == '_')
+    {
+        u8 applied = duetos::drivers::power::kBacklightLevelUnknown;
+        const auto res = duetos::drivers::power::BacklightStepDown(&applied);
+        ShowBrightnessToast(res, applied);
+        return true;
+    }
+    if (c == ']' || c == '+' || c == '=')
+    {
+        u8 applied = duetos::drivers::power::kBacklightLevelUnknown;
+        const auto res = duetos::drivers::power::BacklightStepUp(&applied);
+        ShowBrightnessToast(res, applied);
+        return true;
+    }
+
     if (c == 'b' || c == 'B')
     {
         DpmsSetState(DpmsState::Off);
@@ -652,8 +1007,19 @@ void SettingsDisplaySelfTest()
         if (ThemeCurrentId() != ThemeId::DuetLight)
             ok = false;
     }
+    // Verify Brightness control layout fits cleanly below theme swatches without overlap.
+    const BrightnessControlLayout bright_lay = ComputeBrightnessControlLayout(0U, body_y0, body_y1, 264U, 0U);
+    if (!bright_lay.valid || bright_lay.bar_w == 0U || bright_lay.minus_x + bright_lay.minus_w >= bright_lay.bar_x ||
+        bright_lay.bar_x + bright_lay.bar_w >= bright_lay.plus_x)
+        ok = false;
+
     g_hovered_swatch = kThemeSwatchCount;
     g_pressed_swatch = kThemeSwatchCount;
+    g_hovered_bright_btn = BrightnessBtn::None;
+    g_pressed_bright_btn = BrightnessBtn::None;
+    g_hovered_bright_bar = false;
+    g_bright_bar_dragging = false;
+    g_bright_drag_last_pct = duetos::drivers::power::kBacklightLevelUnknown;
     SettingsSetPanelScrollY(Panel::Display, saved_scroll);
     duetos::drivers::video::ThemeSet(saved_theme);
     duetos::drivers::video::ThemeApplyToAll();

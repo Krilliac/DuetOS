@@ -2117,3 +2117,6 @@ target_compile_definitions(
 )
 target_sources(test_pe_elf_interop_contract PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
 target_link_libraries(test_pe_elf_interop_contract PRIVATE Threads::Threads)
+
+# Phase 4 ACPI display backlight policy, snapping/stepping, and mock backend roundtrips.
+add_host_test(backlight_control)
