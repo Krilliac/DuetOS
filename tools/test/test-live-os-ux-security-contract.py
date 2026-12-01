@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
+import shutil
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -243,6 +246,74 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
         bad_health = suite_mod.analyze_serial_health(crashed_serial)
         self.assertFalse(bad_health["ok"])
         self.assertEqual(bad_health["hard_fault_count"], 1)
+
+    def test_boot_log_analyze_sh_accepts_lockdep_help_and_flags_real_panics(self) -> None:
+        script = ROOT / "tools" / "test" / "boot-log-analyze.sh"
+        self.assertTrue(script.is_file())
+
+        def _run_analyzer(log_path: Path) -> subprocess.CompletedProcess[str]:
+            if os.name == "nt":
+                for git_bash in (
+                    Path(r"C:\Program Files\Git\bin\bash.exe"),
+                    Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+                ):
+                    if git_bash.is_file():
+                        return subprocess.run(
+                            [str(git_bash), script.as_posix(), log_path.as_posix()],
+                            capture_output=True,
+                            text=True,
+                            timeout=15,
+                        )
+                raise unittest.SkipTest("Git Bash not installed on Windows host")
+            bash_bin = shutil.which("bash") or "/bin/bash"
+            return subprocess.run(
+                [bash_bin, str(script), str(log_path)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+
+        healthy_with_help = (
+            "[smp] online=4/4\n"
+            "[chrome-text-selftest] PASS\n"
+            "[pass-c-selftest] PASS\n"
+            "[app-widgets-selftest] PASS\n"
+            "[pass-d-selftest] PASS (widgets=ok, apps=28/28)\n"
+            "[idiom-audit-selftest] PASS (wave-1)\n"
+            "  LOCKDEP ...  LOCK-ORDER VALIDATOR STATUS / PANIC MODE\n"
+            "LOCKDEP: USAGE: LOCKDEP PANIC ON|OFF\n"
+            "LOCKDEP PANIC: ARG MUST BE ON OR OFF\n"
+            "    FAULT-INJECT PANIC        DELIBERATE KERNEL PANIC\n"
+            "boot : metrics bringup-complete\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ok_log = tdir / "help_clean.log"
+            ok_log.write_text(healthy_with_help, encoding="utf-8")
+            res_ok = _run_analyzer(ok_log)
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("verdict: OK", res_ok.stdout)
+
+            for idx, panic_banner in enumerate(
+                (
+                    "KERNEL PANIC: unrecoverable state",
+                    "[PANIC] fatal trap on CPU 0",
+                    "[init-wedge] PANIC: silent_heartbeats=5",
+                    "DOUBLE FAULT on IST1",
+                    "[panic] sync/lockdep: inversion in panic mode",
+                    '[panic-summary] subsystem=arch/traps msg="#PF Page fault" value=0x0',
+                    "[recursive-fault] vec=0x000000000000000e — short-circuiting panic dump",
+                )
+            ):
+                bad_log = tdir / f"panic_{idx}.log"
+                bad_log.write_text(healthy_with_help + panic_banner + "\n", encoding="utf-8")
+                res_bad = _run_analyzer(bad_log)
+                self.assertEqual(
+                    res_bad.returncode,
+                    1,
+                    f"expected rc=1 for {panic_banner!r}, got:\n{res_bad.stdout}",
+                )
+                self.assertIn("verdict: ATTENTION", res_bad.stdout)
 
 
 class _MockQmpServer:
