@@ -65,9 +65,10 @@ list of 64-character hex digests:
 guard-allow=b47552e3…cf36,e6420b2e…efa8 guard-allow=<another>
 ```
 
-Every seeded digest is echoed, malformed entries raise a warning (a typo
-means an image the operator meant to approve gets denied instead), and a
-boot that ran pre-authorised says so:
+Every seeded digest is echoed, malformed entries (including empty tokens,
+over-long fields with trailing garbage, path-like strings, and wildcards)
+raise a warning and are rejected (a typo means an image the operator meant
+to approve gets denied instead), and a boot that ran pre-authorised says so:
 
 ```
 [guard] cmdline exception seeded: sha256=b47552e397a82e2a…
@@ -77,6 +78,16 @@ boot that ran pre-authorised says so:
 The same count appears on the `guard` status line, so an operator who
 did not read the boot log still cannot mistake a pre-authorised system
 for a clean one.
+
+For automated PE runs (`tools/test/run-exe.sh`), set `DUETOS_GUARD_ALLOW`
+to one or more comma- or whitespace-separated 64-character SHA-256 digests
+(for example, the hash of a staged companion DLL such as `UnityPlayer.dll`)
+instead of weakening the default-deny prompt; `run-exe.sh` passes the
+`guard-allow=` token(s) through and preserves any caller-supplied
+`DUETOS_EXTRA_CMDLINE`. Parsing, case-insensitive exact-length digest
+matching, path/wildcard rejection, and the 256-entry capacity bound are
+pinned in `tests/host/test_image_guard_preauth.cpp` (exercising
+`kernel/security/guard_preauth.h`).
 
 ### Storage and durability
 

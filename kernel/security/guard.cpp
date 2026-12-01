@@ -30,6 +30,7 @@
 #include "arch/x86_64/cpu.h"
 #include "security/event_ring.h"
 #include "security/exception_id.h"
+#include "security/guard_preauth.h"
 #include "security/ir_runbook.h"
 #include "core/boot_cmdline.h"
 #include "debug/probes.h"
@@ -98,9 +99,8 @@ constinit bool g_prompt_active = false;
 //
 // Capacity is static so the list works without kmalloc.
 // 256 entries * 32 bytes = 8 KiB BSS.
-constexpr u32 kMaxAllowed = 256;
-constinit u8 g_allowed_hashes[kMaxAllowed][32] = {};
-constinit u32 g_allowed_count = 0;
+constexpr u32 kMaxAllowed = kMaxGuardAllowedDigests;
+constinit GuardAllowlist g_allowlist = {};
 
 // True once a cmdline-seeded exception is in force. `guard status`
 // and the boot log surface this so an operator can never mistake a
@@ -146,7 +146,7 @@ constinit bool g_disk_loaded = false;
 // digest names one exact image, unknown images still hit the
 // normal heuristics, and a Warn image with no matching digest is
 // still default-denied on prompt timeout.
-constexpr const char* kCmdlineAllowKey = "guard-allow";
+// (kCmdlineAllowKey is defined in security/guard_preauth.h.)
 
 // Prompt deadline, in scheduler ticks. Ten seconds at kTickHz is the
 // operator-facing value and the only value production ever uses.
@@ -552,17 +552,12 @@ u8 SerialRxChar()
 
 bool IsHashAllowed(const u8 h[32])
 {
-    for (u32 i = 0; i < g_allowed_count; ++i)
-    {
-        if (DigestEqual(g_allowed_hashes[i], h))
-            return true;
-    }
-    return false;
+    return g_allowlist.Contains(h);
 }
 
-void AppendAllowedHash(const u8 h[32])
+bool AppendAllowedHash(const u8 h[32])
 {
-    if (g_allowed_count >= kMaxAllowed)
+    if (!g_allowlist.Append(h))
     {
         // Code-image allowlist saturated — subsequent additions are
         // dropped, which means newly-baked binaries won't load
@@ -570,11 +565,9 @@ void AppendAllowedHash(const u8 h[32])
         // so the saturation appears in dmesg + the panic dump
         // replay, not just the boot-only serial line.
         KLOG_ONCE_WARN_V("security/guard", "allowlist full — dropping new entry (cap)", kMaxAllowed);
-        return;
+        return false;
     }
-    for (u32 i = 0; i < 32; ++i)
-        g_allowed_hashes[g_allowed_count][i] = h[i];
-    ++g_allowed_count;
+    return true;
 }
 
 // ---------------------------------------------------------------
@@ -676,7 +669,7 @@ void SaveDiskExceptions()
     const auto* vol = FindDuetOsVolume();
     if (vol == nullptr)
         return; // no volume — can't persist; RamVol is the fallback
-    if (g_allowed_count == 0)
+    if (g_allowlist.count == 0)
     {
         // Empty list: delete the file if it exists so a reboot doesn't
         // reload stale entries.
@@ -685,11 +678,11 @@ void SaveDiskExceptions()
     }
     // Build the binary blob: kImageDigestBytes per entry.
     static u8 disk_buf[kMaxAllowed * kImageDigestBytes];
-    const u32 bytes = g_allowed_count * kImageDigestBytes;
-    for (u32 i = 0; i < g_allowed_count; ++i)
+    const u32 bytes = g_allowlist.count * kImageDigestBytes;
+    for (u32 i = 0; i < g_allowlist.count; ++i)
     {
         for (u32 k = 0; k < kImageDigestBytes; ++k)
-            disk_buf[i * kImageDigestBytes + k] = g_allowed_hashes[i][k];
+            disk_buf[i * kImageDigestBytes + k] = g_allowlist.digests[i][k];
     }
     // Delete + create rather than in-place overwrite: the file size
     // may have changed (entries added or removed), and
@@ -736,11 +729,15 @@ void LoadAllowlist()
         while (j < len && buf[j] != '\n')
             ++j;
         u8 h[kImageDigestBytes];
-        if (ParseHexDigest(buf + i, j - i, h))
+        u32 line_len = j - i;
+        if (line_len > 0 && buf[i + line_len - 1] == '\r')
+            --line_len;
+        if (ParseExactHexDigest(buf + i, line_len, h))
         {
-            AppendAllowedHash(h);
+            if (!IsHashAllowed(h))
+                (void)AppendAllowedHash(h);
         }
-        else if (j > i)
+        else if (line_len > 0)
         {
             // A line that is not a bare 64-char digest: a truncated
             // write from an older build, or hand-editing. Skipping is
@@ -751,7 +748,7 @@ void LoadAllowlist()
         i = j + 1;
     }
     arch::SerialWrite("[guard] loaded exception list: ");
-    arch::SerialWriteHex(g_allowed_count);
+    arch::SerialWriteHex(g_allowlist.count);
     arch::SerialWrite(" entries");
     if (malformed > 0)
     {
@@ -768,9 +765,9 @@ void SaveAllowlist()
     // tracking would buy nothing at this size.
     static char buf[kMaxAllowed * kAllowlistLineBytes];
     u32 w = 0;
-    for (u32 i = 0; i < g_allowed_count; ++i)
+    for (u32 i = 0; i < g_allowlist.count; ++i)
     {
-        FormatHexDigest(g_allowed_hashes[i], buf + w);
+        FormatHexDigest(g_allowlist.digests[i], buf + w);
         w += kImageDigestHexChars;
         buf[w++] = '\n';
     }
@@ -1018,55 +1015,39 @@ bool PromptAndApply(const ImageDescriptor& desc, const Report& r)
     return true;
 }
 
+// Echo every seeded digest. An operator reading the boot log must be
+// able to see exactly which images were pre-authorised — an exception
+// that is in force but invisible is indistinguishable from a disabled
+// gate.
+void LogCmdlineSeededDigest(const u8 h[kImageDigestBytes], void*)
+{
+    char hex[kImageDigestHexChars + 1];
+    FormatHexDigest(h, hex);
+    hex[kImageDigestHexChars] = '\0';
+    arch::SerialWrite("[guard] cmdline exception seeded: sha256=");
+    arch::SerialWrite(hex);
+    arch::SerialWrite("\n");
+}
+
 // Seed exceptions from `guard-allow=` cmdline tokens. Returns the
 // number of digests installed.
 u32 SeedFromCmdline(const char* cmdline)
 {
-    u32 installed = 0;
-    u32 rejected = 0;
-    const char* value = nullptr;
-    u32 value_len = 0;
-    for (u32 tok = 0; CmdlineFindNthValue(cmdline, kCmdlineAllowKey, tok, &value, &value_len); ++tok)
-    {
-        const u32 fields = CsvFieldCount(value, value_len);
-        for (u32 f = 0; f < fields; ++f)
-        {
-            const char* field = nullptr;
-            u32 field_len = 0;
-            if (!CsvField(value, value_len, f, &field, &field_len))
-                continue;
-            u8 h[kImageDigestBytes];
-            if (!ParseHexDigest(field, field_len, h))
-            {
-                ++rejected;
-                continue;
-            }
-            if (IsHashAllowed(h))
-                continue;
-            AppendAllowedHash(h);
-            ++installed;
+    const CmdlineSeedStats stats = SeedAllowlistFromCmdline(cmdline, g_allowlist, LogCmdlineSeededDigest, nullptr);
 
-            // Echo every seeded digest. An operator reading the boot
-            // log must be able to see exactly which images were
-            // pre-authorised — an exception that is in force but
-            // invisible is indistinguishable from a disabled gate.
-            char hex[kImageDigestHexChars + 1];
-            FormatHexDigest(h, hex);
-            hex[kImageDigestHexChars] = '\0';
-            arch::SerialWrite("[guard] cmdline exception seeded: sha256=");
-            arch::SerialWrite(hex);
-            arch::SerialWrite("\n");
-        }
-    }
-
-    if (rejected > 0)
+    if (stats.rejected > 0)
     {
         // A malformed digest is an operator typo, and a typo means an
         // image they meant to pre-authorise will be denied instead.
         // Warn rather than pass over it.
-        KLOG_WARN_V("security/guard", "guard-allow= entries rejected as malformed", rejected);
+        KLOG_WARN_V("security/guard", "guard-allow= entries rejected as malformed", stats.rejected);
     }
-    return installed;
+    if (stats.dropped_full > 0)
+    {
+        KLOG_ONCE_WARN_V("security/guard", "allowlist full — dropping new entry (cap)", kMaxAllowed);
+        KLOG_WARN_V("security/guard", "guard-allow= entries dropped (allowlist cap reached)", stats.dropped_full);
+    }
+    return stats.installed;
 }
 
 // Fill `pe` with a synthetic PE whose bytes trip the injection-combo
@@ -1126,7 +1107,7 @@ void ExceptionSelfTest()
     // ever moves after the loaders come up.
     const Mode saved_mode = g_mode;
     const u64 saved_timeout = g_prompt_timeout_ticks;
-    const u32 saved_count = g_allowed_count;
+    const u32 saved_count = g_allowlist.count;
 
     // Shorten the prompt window so the control image's default-deny
     // costs ~200 ms instead of 10 s. The leg under test is the
@@ -1136,12 +1117,13 @@ void ExceptionSelfTest()
 
     u8 h[kImageDigestBytes];
     HashImage(pe_excepted, sizeof(pe_excepted), h);
-    AppendAllowedHash(h); // in-memory only: do not disturb the stored list
+    const bool added = !IsHashAllowed(h) && AppendAllowedHash(h); // in-memory only: do not disturb the stored list
 
     const bool excepted_allowed = Gate(excepted);
     const bool control_allowed = Gate(control);
 
-    g_allowed_count = saved_count;
+    if (added)
+        (void)g_allowlist.RemoveAt(saved_count);
     g_mode = saved_mode;
     g_prompt_timeout_ticks = saved_timeout;
 
@@ -1200,11 +1182,21 @@ bool Gate(const ImageDescriptor& desc)
     // Persistent-allowlist short-circuit. A hash the user previously
     // said "yes" to skips heuristics entirely. Saves the prompt on
     // every subsequent boot for apps the user has already vouched for.
+    // Known-bad hashes on kDeniedHashes are never short-circuited.
     if (desc.bytes != nullptr && desc.size > 0)
     {
         u8 h[32];
         HashImage(desc.bytes, desc.size, h);
-        if (IsHashAllowed(h))
+        bool hash_denied = false;
+        for (u32 i = 0; kDeniedHashes[i].label != nullptr; ++i)
+        {
+            if (DigestEqual(kDeniedHashes[i].hash, h))
+            {
+                hash_denied = true;
+                break;
+            }
+        }
+        if (GuardPreauthAllows(g_allowlist, h, true, hash_denied))
         {
             ++g_allow_count;
             arch::SerialWrite("[guard] allowlist hit (pre-approved): ");
@@ -1293,7 +1285,8 @@ void GuardRememberAllow(const u8 hash[32])
 {
     if (IsHashAllowed(hash))
         return;
-    AppendAllowedHash(hash);
+    if (!AppendAllowedHash(hash))
+        return;
     SaveAllowlist();
 
     char hex[kImageDigestHexChars + 1];
@@ -1323,7 +1316,7 @@ void GuardSeedExceptionsFromCmdline(const char* cmdline)
 
 u32 GuardExceptionCount()
 {
-    return g_allowed_count;
+    return g_allowlist.count;
 }
 
 u32 GuardCmdlineSeededCount()
@@ -1333,28 +1326,17 @@ u32 GuardCmdlineSeededCount()
 
 bool GuardExceptionGet(u32 index, u8 out[32])
 {
-    if (index >= g_allowed_count || out == nullptr)
+    if (index >= g_allowlist.count || out == nullptr)
         return false;
     for (u32 i = 0; i < kImageDigestBytes; ++i)
-        out[i] = g_allowed_hashes[index][i];
+        out[i] = g_allowlist.digests[index][i];
     return true;
 }
 
 bool GuardForgetException(u32 index)
 {
-    if (index >= g_allowed_count)
+    if (!g_allowlist.RemoveAt(index))
         return false;
-    // Compact the tail down over the removed slot; order carries no
-    // meaning, but keeping the array dense keeps the match loop's
-    // bound honest.
-    for (u32 i = index; i + 1 < g_allowed_count; ++i)
-    {
-        for (u32 k = 0; k < kImageDigestBytes; ++k)
-            g_allowed_hashes[i][k] = g_allowed_hashes[i + 1][k];
-    }
-    --g_allowed_count;
-    for (u32 k = 0; k < kImageDigestBytes; ++k)
-        g_allowed_hashes[g_allowed_count][k] = 0;
     SaveAllowlist();
     KLOG_WARN_V("security/guard", "operator removed an image exception (index)", index);
     return true;
@@ -1432,7 +1414,7 @@ void GuardLoadDiskExceptions()
     // cmdline path already installed so a first-boot cmdline seed
     // survives into the on-disk file without the operator having to
     // re-approve on the next reboot.
-    if (g_allowed_count > 0)
+    if (g_allowlist.count > 0)
     {
         SaveDiskExceptions();
     }
@@ -1452,7 +1434,7 @@ void GuardInit()
     g_warn_count = 0;
     g_deny_count = 0;
     VZero(&g_last_report, sizeof(g_last_report));
-    g_allowed_count = 0;
+    g_allowlist.Clear();
     g_cmdline_seeded = 0;
     arch::SerialWrite("[guard] init (mode=advisory)\n");
     LoadAllowlist();

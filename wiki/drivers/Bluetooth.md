@@ -250,3 +250,4 @@ choice is tracked in
   once Bluetooth pairing lands
 - [Rust Subsystems](../tooling/Rust-Subsystems.md) — `hci_rust` crate
 - [Roadmap](../reference/Roadmap.md) — Bluetooth transport + cap gate
+- [Bluetooth HCI/HID Fuzzer (`fuzz_bt_hci`)](../../tests/fuzz/fuzz_bt_hci.cpp) — ASan/UBSan libFuzzer harness covering `hci.cpp`, `duetos_hci`, `hid.cpp`, and `hid_keyboard.cpp` (seeded by [`gen_bt_hci_seeds.py`](../../tests/fuzz/seeds/gen_bt_hci_seeds.py))

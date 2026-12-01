@@ -709,15 +709,12 @@ to mint an image whose clears paint the live framebuffer), and
   memory) — but image-backed paint is **BGRA8-only** and the
   software depth test is **scanout-only** (the shared depth surface
   is sized to the framebuffer extent).
-- **`vulkan-1.dll` register misalignment.** Several `vulkan_1.c`
-  call sites pass their first payload argument in `rsi`, which no
-  kernel `SYS_VK_CALL` handler reads (the kernel convention is
-  rdx/r10/r8/r9) — e.g. `vkBeginCommandBuffer`, `vkCreateDevice`,
-  `vkEnumeratePhysicalDevices`, `vkCmdClearColorImage`,
-  `DuetOS_Vk_GetStatsCounter`. Those entries are latently broken
-  for any PE that calls them; `userland/libs/dx_vk.h` binds to the
-  kernel convention and is unaffected. Fixing vulkan_1.c's
-  argument placement is a follow-on slice.
+- **Register ABI contract (`vulkan_vk_abi` hosted test).** Every
+  `SYS_VK_CALL` (211) site in `vulkan_1.c`, `dx_vk.h`, and `d3d11_smoke.c`
+  pads the unused `rsi` trampoline slot with `0` and places arguments in
+  `rdx`/`r10`/`r8`/`r9` matching `DoVkCall` in `kernel/syscall/syscall_vk.cpp`;
+  [`tools/test/vulkan-vk-abi.py`](../../tools/test/vulkan-vk-abi.py) pins all
+  53 `VkOp` dispatch slots against the userland call sites in CI.
 - **Per-process cleanup.** Kernel handle pools are global with a
   fixed capacity and no per-process ledger — a PE that exits
   without destroying its Vulkan handles leaks the slots until

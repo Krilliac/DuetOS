@@ -60,7 +60,8 @@ HARNESSES := $(BIN)/fuzz_iwl_fw $(BIN)/fuzz_rtl_fw $(BIN)/fuzz_bcm_fw $(BIN)/fuz
              $(BIN)/fuzz_cdcecm $(BIN)/fuzz_rndis \
              $(BIN)/fuzz_tls \
              $(BIN)/fuzz_nvidia_gsp_fw $(BIN)/fuzz_amd_gfx_fw \
-             $(BIN)/fuzz_acpi $(BIN)/fuzz_aml $(BIN)/fuzz_ec
+             $(BIN)/fuzz_acpi $(BIN)/fuzz_aml $(BIN)/fuzz_ec \
+             $(BIN)/fuzz_bt_hci
 
 .PHONY: all clean
 all: $(HARNESSES)
@@ -570,6 +571,32 @@ $(BIN)/fuzz_aml: fuzz_aml.cpp $(KERNEL)/acpi/aml.cpp \
 # ProbeFire stub for ec.cpp's self-test path lives in the harness.
 $(BIN)/fuzz_ec: fuzz_ec.cpp $(NET)/ec.cpp $(CRYPTO)/bigint.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
+
+# --- Bluetooth HCI + HID (Rust-backed HCI + C++ ACL/L2CAP/HIDP) --
+#
+# HCI events (`hci.cpp`) delegate H4 parsing to `kernel/net/hci_rust`
+# (`duetos_hci` crate). HID (`hid.cpp`) parses ACL, L2CAP, ATT, and
+# Classic HIDP frames and calls `HidKeyboardDiffAndInject` from
+# `hid_keyboard.cpp`. Link the real Rust crate (`panic=abort` shim) +
+# real `hid_keyboard.cpp` + PS/2 keymap/inject stubs so every byte
+# path from radio controller frame to keyboard report diff is fuzzed.
+HCI_RUST := $(KERNEL)/net/hci_rust
+
+$(BIN)/libduetos_hci.rlib: $(HCI_RUST)/src/lib.rs | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type rlib \
+		--crate-name duetos_hci -O $< -o $@
+
+$(BIN)/libduetos_hci_fuzz.a: host_shim/hci_rust_fuzz_shim.rs \
+		$(BIN)/libduetos_hci.rlib | $(BIN)
+	$(RUSTC) --edition $(RUST_EDITION) -C panic=abort --crate-type staticlib \
+		--extern duetos_hci=$(BIN)/libduetos_hci.rlib $< -o $@
+
+$(BIN)/fuzz_bt_hci: fuzz_bt_hci.cpp \
+		$(NET)/bluetooth/hci.cpp $(NET)/bluetooth/hid.cpp \
+		$(KERNEL)/drivers/input/hid_keyboard.cpp \
+		host_shim/bt_hci_stubs.cpp \
+		$(BIN)/libduetos_hci_fuzz.a | $(BIN)
+	$(CXX) $(CXXFLAGS) -I $(HCI_RUST)/include $^ -o $@
 
 # Each run-* keeps a persistent corpus and stops after 60 s.
 # run-pe seeds the corpus first (see seeds/gen_pe_seeds.py) so the

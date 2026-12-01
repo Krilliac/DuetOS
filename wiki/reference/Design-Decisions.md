@@ -14765,7 +14765,71 @@ _2026-08-13_
   with a bounded per-interface configuration list while preserving the source
   and validation contract.
 
-## 068 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
+## 068 — `SYS_VK_CALL` (211) eliminates `vk_syscall1` and pins all 53 ops via `vulkan_vk_abi`
+
+- **Date:** 2026-11-30
+- **Decision:** Remove the 1-arg `vk_syscall1(op, a1)` trampoline from
+  `userland/libs/vulkan_1/vulkan_1.c` (making `vk_syscall2(op, 0, ...)` the
+  minimum arity, matching `userland/libs/dx_vk.h`), fix remaining stale `rsi`
+  register comments in `kernel/syscall/syscall_vk.cpp` and
+  `kernel/syscall/syscall.h`, and pin every `VkOp` (`0..52`) call site and
+  inline-asm trampoline register binding against `DoVkCall`'s actual
+  `frame->{rdx,r10,r8,r9}` reads via the hosted `vulkan_vk_abi` CTest
+  (`tools/test/vulkan-vk-abi.py`).
+- **Why:** `DoVkCall` never reads `frame->rsi`, so any 1-arg wrapper whose only
+  payload slot is `rsi` is a bug-by-construction; static verification of the
+  register contract across `vulkan_1.c`, `dx_vk.h`, `d3d11_smoke.c`,
+  `syscall.h`, and `syscall_vk.cpp` prevents future `VkOp` additions from
+  silently misplacing operands across the freestanding userland/kernel
+  boundary.
+- **Rules out:** Re-introducing `vk_syscall1` or passing non-zero payloads in
+  `rsi` for `SYS_VK_CALL`.
+- **Revisit when:** `SYS_VK_CALL` is replaced by a shared-memory ring buffer or
+  userland driver transport.
+
+## 069 — TCP ECN and state mutations gated behind RFC 9293 §3.10.7.4 sequence acceptability
+
+- **Date:** 2026-11-30
+- **Decision:** Enforce the four-case RFC 793 §3.9 / RFC 9293 §3.10.7.4
+  receive-window acceptability test (`SegmentSeqAcceptable`) in
+  `tcp::internal::DeliverSegment` (`kernel/net/tcp_segment.cpp`) immediately
+  after `SynSent` / RST handling, before updating `peer_mac`, timestamp state,
+  the SACK scoreboard, `UpdateSendWindow`, or the RFC 3168 ECN data plane
+  (`peer_ce_pending`, CWR retirement, `EcnOnEce`), and drop synchronized
+  segments lacking `ACK`.
+- **Why:** Prior work placed the ECN block inside `AckInWindow`, which still
+  allowed an off-path segment carrying `ack == snd_una` and an out-of-window
+  `seq` to halve `cwnd`, set `peer_ce_pending`, or poison `ts_recent`. Both
+  receive-sequence and `AckInWindow` validation are required before any
+  congestion or window state mutates.
+- **Rules out:** Checking `AckInWindow` alone without `SegmentSeqAcceptable` in
+  synchronized TCP states, or advancing `ts_recent` / SACK / ECN before
+  acceptability.
+- **Revisit when:** RFC 5961 blind-in-window ACK throttling or AccECN
+  (RFC 9768) is implemented.
+
+## 070 — Bluetooth HCI + HID libFuzzer harness (`fuzz_bt_hci`) closes the fuzzer backlog
+
+- **Date:** 2026-11-30
+- **Decision:** Add `tests/fuzz/fuzz_bt_hci.cpp`, seed generator
+  `tests/fuzz/seeds/gen_bt_hci_seeds.py`, `host_shim/hci_rust_fuzz_shim.rs`,
+  and `host_shim/bt_hci_stubs.cpp` wired into `tests/fuzz/Makefile` to fuzz
+  C++ HCI event/command parsing (`hci.cpp`), all seven `duetos_hci` Rust
+  H4 event parsers (`kernel/net/hci_rust`), and ACL/L2CAP/ATT/HIDP parsing
+  plus fragmented L2CAP START+CONT reassembly (`hid.cpp` +
+  `hid_keyboard.cpp`), and retire the final unstruck target from
+  `wiki/reference/Roadmap.md`.
+- **Why:** Radio-originated HCI events and ACL/HIDP frames cross directly
+  from USB/controller DMA buffers into protocol parsers and keyboard report
+  diffing; fuzzing both the C++ reassembly path and the `-C panic=abort`
+  Rust H4 crate together under ASan+UBSan ensures bounds or panic regressions
+  in either half fail cleanly.
+- **Rules out:** Mocking away `duetos_hci` or `hid_keyboard.cpp` inside the
+  Bluetooth fuzz target, or skipping fragmented L2CAP continuation frames.
+- **Revisit when:** Classic L2CAP signaling, RFCOMM, or GATT service discovery
+  parsers are added on top of ACL transport.
+
+## 071 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
 
 - **Date:** 2026-12-01
 - **Decision:** Replace the FH3 pass-through in `vcruntime140!__CxxFrameHandler4`
@@ -14792,7 +14856,7 @@ _2026-08-13_
   `vcruntime140`, or full SDDL parsing / Win32 token projection is backed by
   kernel security descriptors.
 
-## 069 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
+## 072 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
 
 - **Date:** 2026-11-30
 - **Scope:** `kernel/drivers/video/titlebar_buttons.h`,
