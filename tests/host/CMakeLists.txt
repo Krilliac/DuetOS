@@ -1263,6 +1263,92 @@ set_property(
     TARGET test_net_dns_nic_hardening
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
 )
+
+# Host exploit-regression + broker/boundary fuzzing suite: compiles the shared
+# kernel/security/exploit_regression.cpp with real GUI broker/policy/queue/send,
+# IPC endpoint/handle/KObject, ME/PSP guard, and Rust-backed net/firewall/cookies/HTTP
+# TUs under ASan+UBSan. Network TUs sit in a static helper library using host_shim.
+add_library(
+    duetos_host_exploit_net STATIC
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+)
+target_compile_definitions(duetos_host_exploit_net PRIVATE DUETOS_HOST_TEST=1 DUETOS_KLOG_COMPILE_FLOOR=1)
+target_compile_options(
+    duetos_host_exploit_net
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    duetos_host_exploit_net
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+add_dependencies(duetos_host_exploit_net duetos_net_parsers_host_rust)
+target_link_libraries(
+    duetos_host_exploit_net
+    PUBLIC
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+add_host_test(exploit_regression_suite)
+target_compile_definitions(test_exploit_regression_suite PRIVATE DUETOS_HOST_TEST=1 DUETOS_KLOG_COMPILE_FLOOR=1)
+target_include_directories(
+    test_exploit_regression_suite
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_exploit_regression_suite
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/exploit_regression.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/me_psp_guard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_broker_protocol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_queue.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_transaction.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/syscall/service_endpoint_ingress.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_protocol_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_endpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/channel_core.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/endpoint_request_ledger.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmessage_port.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_abi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/versioned_payload.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/object_transfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_pipes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/credentials.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/resource_domain.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+target_link_libraries(
+    test_exploit_regression_suite
+    PRIVATE
+        duetos_host_exploit_net
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+        Threads::Threads
+)
+set_property(
+    TARGET test_exploit_regression_suite
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)

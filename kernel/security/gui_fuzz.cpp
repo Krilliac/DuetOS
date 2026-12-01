@@ -12,6 +12,7 @@
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
+#include "security/exploit_regression.h"
 #include "security/login.h"
 #include "util/compiler.h"
 
@@ -284,20 +285,58 @@ void ClearLoginFieldsPaced()
         SerialWrite("\n");
     }
 
+    // Preflight: run the full shared + live kernel exploit-regression and
+    // boundary suite before GUI fuzzing, plus extreme cursor clamping checks.
+    const ExploitRegressionSummary exploit_summary = ExploitRegressionRunAll();
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] exploit_regression total=");
+        SerialU64(exploit_summary.total);
+        SerialWrite(" passed=");
+        SerialU64(exploit_summary.passed);
+        SerialWrite(" failed=");
+        SerialU64(exploit_summary.failed);
+        SerialWrite(" skipped=");
+        SerialU64(exploit_summary.skipped);
+        SerialWrite("\n");
+    }
+    if (exploit_summary.failed != 0u)
+    {
+        FailClosed("exploit-regression suite detected failure");
+    }
+
+    constexpr duetos::i32 kExtremeI32Max = 2147483647;
+    constexpr duetos::i32 kExtremeI32Min = -2147483647 - 1;
+    const duetos::i32 kExtremeDeltas[] = {kExtremeI32Max, kExtremeI32Min, 0x7FFF, -0x8000};
+    for (duetos::u32 i = 0; i < 4; ++i)
+    {
+        InjectMouse(kExtremeDeltas[i], kExtremeDeltas[3u - i], kExtremeDeltas[i], 0);
+        duetos::sched::SchedSleepTicks(1);
+        duetos::u32 cx = 0;
+        duetos::u32 cy = 0;
+        duetos::drivers::video::CursorPosition(&cx, &cy);
+        if (cx >= w || cy >= h)
+        {
+            FailClosed("extreme mouse packet escaped framebuffer bounds");
+        }
+    }
+
     const duetos::u64 start = duetos::arch::TimerTicks();
     const duetos::u64 deadline = start + static_cast<duetos::u64>(g_cfg.secs) * 100ULL;
     duetos::u64 iters = 0;
+    duetos::u64 broker_iters = 0;
+    duetos::u64 broker_failures = 0;
     duetos::u64 next_progress = start + 200; // ~2 s
 
     while (duetos::arch::TimerTicks() < deadline)
     {
         const duetos::u32 roll = RngMod(100);
-        if (roll < 42)
+        if (roll < 38)
         {
-            // Random-walk motion; 1-in-8 a long warp to a random
-            // point or a screen corner (titlebars, taskbar, start
-            // button, tray, window edges all live at the margins).
-            if (RngMod(8) == 0)
+            // Random-walk motion; 1-in-8 a long warp to a screen corner or edge,
+            // and 1-in-16 an extreme mouse-delta boundary jump.
+            const duetos::u32 motion_pick = RngMod(16);
+            if (motion_pick == 0 || motion_pick == 1)
             {
                 duetos::u32 tx, ty;
                 switch (RngMod(6))
@@ -329,12 +368,18 @@ void ClearLoginFieldsPaced()
                 }
                 MoveToward(tx, ty);
             }
+            else if (motion_pick == 2)
+            {
+                const duetos::i32 dx = (RngMod(2) == 0) ? kExtremeI32Max : kExtremeI32Min;
+                const duetos::i32 dy = (RngMod(2) == 0) ? kExtremeI32Min : kExtremeI32Max;
+                InjectMouse(dx, dy, 0, 0);
+            }
             else
             {
                 InjectMouse(RngRange(-34, 34), RngRange(-34, 34), 0, 0);
             }
         }
-        else if (roll < 62)
+        else if (roll < 56)
         {
             // Click: press, jiggle, release. ~1-in-5 doubled.
             duetos::u8 b = kMouseButtonLeft;
@@ -354,7 +399,7 @@ void ClearLoginFieldsPaced()
                 InjectMouse(0, 0, 0, 0);
             }
         }
-        else if (roll < 74)
+        else if (roll < 68)
         {
             // Drag: hold left, several motion frames, release.
             const duetos::u32 frames = 5 + RngMod(12);
@@ -364,10 +409,23 @@ void ClearLoginFieldsPaced()
             }
             InjectMouse(0, 0, 0, 0);
         }
-        else if (roll < 78)
+        else if (roll < 72)
         {
-            // Wheel ticks (scrollbars, list views, zoom paths).
-            InjectMouse(0, 0, RngRange(-3, 3), 0);
+            // Wheel ticks (including extreme overflow/clamp boundary values).
+            const duetos::i32 dz =
+                (RngMod(8) == 0) ? ((RngMod(2) == 0) ? kExtremeI32Max : kExtremeI32Min) : RngRange(-3, 3);
+            InjectMouse(0, 0, dz, 0);
+        }
+        else if (roll < 82)
+        {
+            // Seeded GUI broker protocol, UIPI policy, message queue, and GDI/backdrop boundary fuzz.
+            const duetos::u32 fails = ExploitRegressionRunGuiBrokerFuzzStep(Rng(), static_cast<duetos::u32>(iters));
+            broker_failures += fails;
+            ++broker_iters;
+            if (fails != 0u)
+            {
+                FailClosed("gui-broker fuzz step detected invariant breach");
+            }
         }
         else
         {
@@ -452,6 +510,8 @@ void ClearLoginFieldsPaced()
                 SerialU64((duetos::arch::TimerTicks() - start) / 100);
                 SerialWrite("s iters=");
                 SerialU64(iters);
+                SerialWrite(" broker=");
+                SerialU64(broker_iters);
                 SerialWrite(" cursor=");
                 SerialU64(cx);
                 SerialWrite(",");
@@ -467,6 +527,15 @@ void ClearLoginFieldsPaced()
     const auto heap = duetos::mm::KernelHeapStatsRead();
     {
         duetos::arch::SerialLineGuard guard;
+        SerialWrite("[gui-fuzz] broker_fuzz iters=");
+        SerialU64(broker_iters);
+        SerialWrite(" failures=");
+        SerialU64(broker_failures);
+        SerialWrite(" exploit_passed=");
+        SerialU64(exploit_summary.passed);
+        SerialWrite(" exploit_skipped=");
+        SerialU64(exploit_summary.skipped);
+        SerialWrite("\n");
         SerialWrite("[gui-fuzz] complete iters=");
         SerialU64(iters);
         SerialWrite(" heap_KiB=");
