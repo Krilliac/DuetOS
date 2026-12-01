@@ -21,9 +21,28 @@ namespace audio = duetos::subsystems::audio;
 
 // Master-volume slider step for the +/- keys (percent).
 constexpr u8 kVolStep = 5;
+constexpr u32 kSoundHeaderH = 14U;
+constexpr u32 kSoundFooterH = 12U;
+constexpr u32 kSoundTotalH = 118U;
+constexpr u32 kBarYVirtual = 50U;
+constexpr u32 kBarH = 10U;
 
-// Level-bar track fill (dark slate), matching the taskbar volume flyout.
-constexpr u32 kBarTrack = 0x00303A46u;
+constinit bool g_bar_dragging = false;
+
+AppThemeSurface SoundSurface()
+{
+    const auto& th = duetos::drivers::video::ThemeCurrent();
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void SoundBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
+{
+    *body_y0 = y + kSoundHeaderH + 2U;
+    *body_y1 = (h > kSoundFooterH + 2U) ? (y + h - kSoundFooterH - 2U) : y;
+    *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
+}
 
 void AppendDec(char* out, u32 cap, u32* o, u64 v)
 {
@@ -87,97 +106,163 @@ AppLabel& SndFooter()
 
 void BindSettingsSoundOnce()
 {
-    const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = SoundSurface();
 
     AppLabel& h = SndHeader();
     h.text = g_snd_header;
     h.role = ChromeTextRole::Title;
     h.weight = ChromeTextWeight::Bold;
-    h.fg_rgb = fg;
-    h.bg_rgb = bg;
+    h.fg_rgb = surf.fg;
+    h.bg_rgb = surf.bg;
     h.align_left = true;
 
     AppLabel& f = SndFooter();
     f.text = g_snd_footer;
     f.role = ChromeTextRole::Caption;
     f.weight = ChromeTextWeight::Regular;
-    f.fg_rgb = dim;
-    f.bg_rgb = bg;
+    f.fg_rgb = surf.footer_fg;
+    f.bg_rgb = surf.bg;
     f.align_left = true;
     g_settings_sound_bound = true;
 }
 
 void RebindSettingsSoundBounds(u32 x, u32 y, u32 w, u32 h)
 {
-    constexpr u32 kHeaderH = 14U;
-    constexpr u32 kFooterH = 12U;
-    SndHeader().bounds = Rect{x, y, w, kHeaderH};
-    const u32 fy = (h > kFooterH) ? y + h - kFooterH : y;
-    SndFooter().bounds = Rect{x, fy, w, kFooterH};
+    SndHeader().bounds = Rect{x, y, w, kSoundHeaderH};
+    const u32 fy = (h > kSoundFooterH) ? y + h - kSoundFooterH : y;
+    SndFooter().bounds = Rect{x, fy, w, kSoundFooterH};
 }
 
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    using duetos::drivers::video::FramebufferDrawRect;
+    using duetos::drivers::video::FramebufferFillRect;
+    using duetos::drivers::video::FramebufferFillRoundRect;
+    const AppThemeSurface surf = SoundSurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
+    const u32 dim = surf.fg_muted;
     if (w < 8 * 24 || h < 8 * 8)
         return;
 
-    // Pass D chrome: anchor + paint header + footer labels.
     BindSettingsSoundOnce();
     RebindSettingsSoundBounds(x, y, w, h);
     Compose ctx{};
     g_settings_sound.PaintAll(ctx);
 
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 14, "PC SPEAKER ENGINE: PIT channel 2", dim, bg);
-    const bool enabled = duetos::drivers::video::SoundCueIsEnabled();
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 30, enabled ? "UI CUES: ENABLED" : "UI CUES: MUTED", fg, bg);
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    SoundBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U)
+        return;
 
-    // Master volume — software gain stage in the audio backend. The
-    // stored level survives mute (un-mute restores it). Drawn as a
-    // labelled level bar with a live percent; +/- keys adjust, V mutes.
+    const u32 max_scroll = (kSoundTotalH > view_h) ? (kSoundTotalH - view_h) : 0U;
+    u32 scroll_y = SettingsPanelScrollY(Panel::Sound);
+    if (scroll_y > max_scroll)
+    {
+        scroll_y = max_scroll;
+        SettingsSetPanelScrollY(Panel::Sound, scroll_y);
+    }
+
+    auto draw_scrolled_line = [&](u32 vy, ChromeTextRole role, const char* txt, u32 lfg)
+    {
+        const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        if (sy >= static_cast<i64>(body_y0) && sy + 12 <= static_cast<i64>(body_y1))
+            ChromeTextDraw(role, x, static_cast<u32>(sy), txt, lfg, bg);
+    };
+
+    draw_scrolled_line(0U, ChromeTextRole::Body, "PC SPEAKER ENGINE: PIT channel 2", dim);
+    const bool enabled = duetos::drivers::video::SoundCueIsEnabled();
+    draw_scrolled_line(16U, ChromeTextRole::Body, enabled ? "UI CUES: ENABLED" : "UI CUES: MUTED", fg);
+
     const u8 stored = audio::AudioGetMasterVolume();
     const bool vmuted = audio::AudioIsMuted();
     const u32 shown = vmuted ? 0u : stored;
     char vline[40];
     u32 vo = 0;
     AppendStr(vline, sizeof(vline), &vo, vmuted ? "MASTER VOLUME: MUTED (" : "MASTER VOLUME: ");
-    if (vmuted)
-    {
-        AppendDec(vline, sizeof(vline), &vo, stored);
-        AppendStr(vline, sizeof(vline), &vo, "%)");
-    }
-    else
-    {
-        AppendDec(vline, sizeof(vline), &vo, stored);
-        AppendStr(vline, sizeof(vline), &vo, "%");
-    }
+    AppendDec(vline, sizeof(vline), &vo, stored);
+    AppendStr(vline, sizeof(vline), &vo, vmuted ? "%)" : "%");
     vline[vo] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 50, vline, fg, bg);
+    draw_scrolled_line(34U, ChromeTextRole::Body, vline, fg);
 
-    // Level bar: track + filled portion proportional to `shown`.
-    using duetos::drivers::video::FramebufferDrawRect;
-    using duetos::drivers::video::FramebufferFillRect;
-    constexpr u32 kBarH = 8U;
-    const u32 bar_y = y + 66;
-    const u32 bar_w = (w > 16U) ? w - 8U : w;
-    FramebufferFillRect(x, bar_y, bar_w, kBarH, kBarTrack);
-    const u32 fill_w = (shown >= 100u) ? bar_w : (bar_w * shown) / 100u;
-    if (fill_w > 0)
-        FramebufferFillRect(x, bar_y, fill_w, kBarH, vmuted ? dim : fg);
-    FramebufferDrawRect(x, bar_y, bar_w, kBarH, dim, 1);
+    const i64 bar_y_s = static_cast<i64>(body_y0) + static_cast<i64>(kBarYVirtual) - static_cast<i64>(scroll_y);
+    const u32 bar_w = (w > 16U) ? w - 10U : w;
+    if (bar_y_s >= static_cast<i64>(body_y0) && bar_y_s + static_cast<i64>(kBarH) <= static_cast<i64>(body_y1) &&
+        bar_w > 4U)
+    {
+        const u32 bar_y = static_cast<u32>(bar_y_s);
+        if (surf.aurora)
+            FramebufferFillRoundRect(x, bar_y, bar_w, kBarH, 4U, surf.surface_recess);
+        else
+            FramebufferFillRect(x, bar_y, bar_w, kBarH, surf.surface_recess);
 
-    // Hint lines — Caption role for key-shortcut help.
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 82, "+ / - : VOLUME UP/DOWN    V: TOGGLE MUTE", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 94, "M: TOGGLE UI CUES", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 106, "C: CLICK  E: ERROR  A: ALARM  H: CHIME", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 118, "B: BEEP TEST (440 Hz, 200ms)", dim, bg);
+        const u32 fill_w = (shown >= 100u) ? bar_w : (bar_w * shown) / 100u;
+        if (fill_w > 0U)
+        {
+            const u32 fill_col = vmuted ? surf.fg_dim : surf.header_fg;
+            if (surf.aurora && fill_w >= 8U)
+                FramebufferFillRoundRect(x, bar_y, fill_w, kBarH, 4U, fill_col);
+            else
+                FramebufferFillRect(x, bar_y, fill_w, kBarH, fill_col);
+        }
+        FramebufferDrawRect(x, bar_y, bar_w, kBarH, surf.surface_line, 1U);
+    }
+
+    draw_scrolled_line(66U, ChromeTextRole::Caption, "+ / - : VOLUME UP/DOWN    V: TOGGLE MUTE", dim);
+    draw_scrolled_line(78U, ChromeTextRole::Caption, "M: TOGGLE UI CUES", dim);
+    draw_scrolled_line(90U, ChromeTextRole::Caption, "C: CLICK  E: ERROR  A: ALARM  H: CHIME", dim);
+    draw_scrolled_line(102U, ChromeTextRole::Caption, "B: BEEP TEST (440 Hz, 200ms)", dim);
+
+    if (kSoundTotalH > view_h && view_h > 8U && w >= 8U)
+    {
+        const u32 sb_x = x + w - 3U;
+        FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / kSoundTotalH;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+bool Mouse(u32 x, u32 y, u32 w, u32 h, u32 cx, u32 cy, bool press_edge, bool release_edge, bool left_down)
+{
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    SoundBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    const u32 bar_w = (w > 16U) ? w - 10U : w;
+    const u32 scroll_y = SettingsPanelScrollY(Panel::Sound);
+    const i64 bar_y_s = static_cast<i64>(body_y0) + static_cast<i64>(kBarYVirtual) - static_cast<i64>(scroll_y);
+
+    if (release_edge)
+        g_bar_dragging = false;
+
+    const bool hit_bar =
+        (bar_w > 4U && bar_y_s >= static_cast<i64>(body_y0) &&
+         bar_y_s + static_cast<i64>(kBarH) <= static_cast<i64>(body_y1) && cx >= x && cx < x + bar_w &&
+         static_cast<i64>(cy) >= bar_y_s - 4 && static_cast<i64>(cy) < bar_y_s + static_cast<i64>(kBarH) + 4);
+
+    if (press_edge && hit_bar)
+        g_bar_dragging = true;
+
+    if (g_bar_dragging && left_down && bar_w > 0U)
+    {
+        const u32 rel = (cx > x) ? ((cx - x < bar_w) ? (cx - x) : bar_w) : 0U;
+        const u32 pct = (rel * 100U) / bar_w;
+        audio::AudioSetMasterVolume(static_cast<u8>((pct > 100U) ? 100U : pct));
+        audio::AudioSetMuted(false);
+        return true;
+    }
+    return false;
+}
+
+void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
+{
+    u32 body_y0 = 0, body_y1 = 0;
+    SoundBodyBounds(0U, h, &body_y0, &body_y1, out_view_h);
+    *out_total_h = kSoundTotalH;
 }
 
 bool Key(char c)
@@ -261,6 +346,7 @@ bool Key(char c)
 void SettingsSoundInit()
 {
     SettingsRegisterPanel(Panel::Sound, Draw, Key);
+    SettingsRegisterPanelInput(Panel::Sound, Mouse, Metrics);
 }
 
 void SettingsSoundSelfTest()

@@ -6,6 +6,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/cursor.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -49,38 +50,52 @@ AppLabel& MseFooter()
     return g_settings_mouse.chain.tail.head;
 }
 
-void BindSettingsMouseOnce()
+constexpr u32 kMouseHeaderH = 14U;
+constexpr u32 kMouseFooterH = 12U;
+constexpr u32 kMouseTotalH = 182U;
+
+AppThemeSurface MouseSurface()
 {
     const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void MouseBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
+{
+    *body_y0 = y + kMouseHeaderH + 2U;
+    *body_y1 = (h > kMouseFooterH + 2U) ? (y + h - kMouseFooterH - 2U) : y;
+    *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
+}
+
+void BindSettingsMouseOnce()
+{
+    const AppThemeSurface surf = MouseSurface();
 
     AppLabel& h = MseHeader();
     h.text = g_mse_header;
     h.role = ChromeTextRole::Title;
     h.weight = ChromeTextWeight::Bold;
-    h.fg_rgb = fg;
-    h.bg_rgb = bg;
+    h.fg_rgb = surf.fg;
+    h.bg_rgb = surf.bg;
     h.align_left = true;
 
     AppLabel& f = MseFooter();
     f.text = g_mse_footer;
     f.role = ChromeTextRole::Caption;
     f.weight = ChromeTextWeight::Regular;
-    f.fg_rgb = dim;
-    f.bg_rgb = bg;
+    f.fg_rgb = surf.footer_fg;
+    f.bg_rgb = surf.bg;
     f.align_left = true;
     g_settings_mouse_bound = true;
 }
 
 void RebindSettingsMouseBounds(u32 x, u32 y, u32 w, u32 h)
 {
-    constexpr u32 kHeaderH = 14U;
-    constexpr u32 kFooterH = 12U;
-    MseHeader().bounds = Rect{x, y, w, kHeaderH};
-    const u32 fy = (h > kFooterH) ? y + h - kFooterH : y;
-    MseFooter().bounds = Rect{x, fy, w, kFooterH};
+    MseHeader().bounds = Rect{x, y, w, kMouseHeaderH};
+    const u32 fy = (h > kMouseFooterH) ? y + h - kMouseFooterH : y;
+    MseFooter().bounds = Rect{x, fy, w, kMouseFooterH};
 }
 
 void AppendDec(char* out, u32 cap, u32* o, u64 v)
@@ -137,20 +152,39 @@ const char* CursorShapeName(duetos::drivers::video::CursorShape s)
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = MouseSurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
+    const u32 dim = surf.fg_muted;
     if (w < 8 * 24 || h < 8 * 8)
         return;
 
-    // Pass D chrome: anchor + paint header + footer labels.
     BindSettingsMouseOnce();
     RebindSettingsMouseBounds(x, y, w, h);
     Compose ctx{};
     g_settings_mouse.PaintAll(ctx);
 
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 14, "DRIVER: PS/2 + xHCI HID (auto)", dim, bg);
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    MouseBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U)
+        return;
+
+    const u32 max_scroll = (kMouseTotalH > view_h) ? (kMouseTotalH - view_h) : 0U;
+    u32 scroll_y = SettingsPanelScrollY(Panel::Mouse);
+    if (scroll_y > max_scroll)
+    {
+        scroll_y = max_scroll;
+        SettingsSetPanelScrollY(Panel::Mouse, scroll_y);
+    }
+
+    auto draw_scrolled_line = [&](u32 vy, ChromeTextRole role, const char* txt, u32 lfg)
+    {
+        const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        if (sy >= static_cast<i64>(body_y0) && sy + 12 <= static_cast<i64>(body_y1))
+            ChromeTextDraw(role, x, static_cast<u32>(sy), txt, lfg, bg);
+    };
+
+    draw_scrolled_line(0U, ChromeTextRole::Body, "DRIVER: PS/2 + xHCI HID (auto)", dim);
 
     duetos::u32 cx = 0, cy = 0;
     duetos::drivers::video::CursorPosition(&cx, &cy);
@@ -162,44 +196,60 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendDec(line, sizeof(line), &o, cy);
     AppendStr(line, sizeof(line), &o, ")");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 30, line, fg, bg);
+    draw_scrolled_line(14U, ChromeTextRole::Body, line, fg);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "ACTIVE SHAPE: ");
     AppendStr(line, sizeof(line), &o, CursorShapeName(duetos::drivers::video::CursorGetShape()));
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 42, line, fg, bg);
+    draw_scrolled_line(26U, ChromeTextRole::Body, line, surf.header_fg);
 
-    // Cursor-shape menu — Body for the section label, Caption for the
-    // key-shortcut lines below it.
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 60, "TEST CURSOR SHAPES:", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 72, "1: IBEAM   2: HAND   3: WAIT", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 84, "4: RESIZE-NS  5: RESIZE-EW", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 96, "6: RESIZE-NESW  7: RESIZE-NWSE  9: ARROW", dim, bg);
+    draw_scrolled_line(44U, ChromeTextRole::Body, "TEST CURSOR SHAPES:", dim);
+    draw_scrolled_line(56U, ChromeTextRole::Caption, "1: IBEAM   2: HAND   3: WAIT", dim);
+    draw_scrolled_line(68U, ChromeTextRole::Caption, "4: RESIZE-NS  5: RESIZE-EW", dim);
+    draw_scrolled_line(80U, ChromeTextRole::Caption, "6: RESIZE-NESW  7: RESIZE-NWSE  9: ARROW", dim);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "DBL-CLICK THRESHOLD: ");
     AppendDec(line, sizeof(line), &o, duetos::drivers::video::WindowDoubleClickTicks() * 10u);
     AppendStr(line, sizeof(line), &o, " ms");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 116, line, fg, bg);
+    draw_scrolled_line(100U, ChromeTextRole::Body, line, fg);
 
     o = 0;
     AppendStr(line, sizeof(line), &o, "SENSITIVITY: ");
     AppendDec(line, sizeof(line), &o, duetos::drivers::video::WindowMouseSensitivity());
     AppendStr(line, sizeof(line), &o, " / 128 (identity = 128)");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 128, line, fg, bg);
+    draw_scrolled_line(112U, ChromeTextRole::Body, line, fg);
 
-    // Button-swap row — shows current state; B key toggles.
     const bool swapped = duetos::drivers::video::WindowMouseButtonSwap();
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 142,
-                   swapped ? "BUTTON SWAP: ON  (right=primary)" : "BUTTON SWAP: OFF (left=primary)", fg, bg);
+    draw_scrolled_line(126U, ChromeTextRole::Body,
+                       swapped ? "BUTTON SWAP: ON  (right=primary)" : "BUTTON SWAP: OFF (left=primary)", fg);
 
-    // Hint lines — Caption role for key-shortcut help.
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 158, "[ : DC -50ms     ] : DC +50ms", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 170, "- : SENS -16     = : SENS +16", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 182, "B : SWAP buttons     0 : RESET", dim, bg);
+    draw_scrolled_line(142U, ChromeTextRole::Caption, "[ : DC -50ms     ] : DC +50ms", dim);
+    draw_scrolled_line(154U, ChromeTextRole::Caption, "- : SENS -16     = : SENS +16", dim);
+    draw_scrolled_line(166U, ChromeTextRole::Caption, "B : SWAP buttons     0 : RESET", dim);
+
+    if (kMouseTotalH > view_h && view_h > 8U && w >= 8U)
+    {
+        const u32 sb_x = x + w - 3U;
+        duetos::drivers::video::FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / kMouseTotalH;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        duetos::drivers::video::FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
+{
+    u32 body_y0 = 0, body_y1 = 0;
+    MouseBodyBounds(0U, h, &body_y0, &body_y1, out_view_h);
+    *out_total_h = kMouseTotalH;
 }
 
 bool Key(char c)
@@ -294,6 +344,7 @@ bool Key(char c)
 void SettingsMouseInit()
 {
     SettingsRegisterPanel(Panel::Mouse, Draw, Key);
+    SettingsRegisterPanelInput(Panel::Mouse, nullptr, Metrics);
 }
 
 void SettingsMouseSelfTest()

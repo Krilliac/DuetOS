@@ -1,5 +1,6 @@
 #include "apps/clock.h"
 
+#include "apps/settings.h"
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
@@ -9,6 +10,7 @@
 #include "drivers/video/app_widgets/app_palette.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
+#include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/dialog.h"
 #include "drivers/video/framebuffer.h"
@@ -62,14 +64,15 @@ constexpr u32 kSegOn = 0x0020FF40;
 constexpr u32 kSegOff = 0x00102818;
 constexpr u32 kBg = 0x00081008;
 
-// Live app-interior palette for the Clock client area. Sampled per
-// paint so a runtime theme cycle recolours the face.
-duetos::drivers::video::app_widgets::AppPalette Pal()
+duetos::apps::settings::AppThemeSurface ClockSurface()
 {
     using duetos::drivers::video::ThemeCurrent;
     using duetos::drivers::video::ThemeRole;
-    const u32 body = ThemeCurrent().role_client[static_cast<u32>(ThemeRole::Clock)];
-    return duetos::drivers::video::app_widgets::AppPaletteFor(body);
+    const auto& th = ThemeCurrent();
+    const u32 body = th.role_client[static_cast<u32>(ThemeRole::Clock)];
+    return duetos::apps::settings::ResolveAppThemeSurface(body, th.desktop_bg, th.console_fg, th.taskbar_accent,
+                                                          th.accent_peer, th.taskbar_bg, th.glass_alpha,
+                                                          th.aurora_wallpaper);
 }
 
 // Resolved segment colours for the active theme.
@@ -83,14 +86,10 @@ struct FaceInk
 
 FaceInk Face()
 {
-    const auto p = Pal();
-    if (!p.aurora)
+    const auto surf = ClockSurface();
+    if (!surf.aurora)
         return FaceInk{kSegOn, kSegOff, kSegOn, kBg};
-    // Lit segments take the primary ink and unlit ones the hairline
-    // tint, so the "8888" ghost survives without a second hue. The
-    // accent is spent on the colon alone — the design's rule that one
-    // accent mark per surface is enough.
-    return FaceInk{p.ink, p.line, p.accent, p.body};
+    return FaceInk{surf.fg, surf.surface_line, surf.header_fg, surf.bg};
 }
 
 constinit duetos::drivers::video::WindowHandle g_handle = duetos::drivers::video::kWindowInvalid;
@@ -229,28 +228,38 @@ AppLabel& ClockFooterLabel()
 // accent so the strip reads as a selector rather than four chips.
 void ApplyClockPalette()
 {
-    const auto pal = Pal();
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::ThemeCurrent;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+    const auto surf = ClockSurface();
 
     auto& toolbar = g_clock.chain.head;
-    toolbar.bg_rgb = pal.aurora ? pal.wash : 0U; // 0 = theme.taskbar_bg
+    toolbar.bg_rgb = surf.aurora ? surf.toolbar_bg : 0U; // 0 = theme.taskbar_bg
 
     for (u32 i = 0; i < kClockModeBtnCount; ++i)
     {
         AppButton* btn = ClockModeButton(i);
-        if (!pal.aurora)
+        const bool active = (static_cast<u32>(g_mode) == i);
+        const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
+        btn->weight = active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+        if (!surf.aurora)
         {
-            btn->bg_rgb = 0; // theme role default
-            btn->fg_rgb = 0x00101828U;
+            const u32 ac = ThemeCurrent().taskbar_accent;
+            btn->bg_rgb = active ? ac : 0U;
+            btn->fg_rgb = active ? duetos::apps::settings::PickContrastingInk(ac, surf.fg) : 0x00101828U;
             continue;
         }
-        const bool active = (static_cast<u32>(g_mode) == i);
-        btn->bg_rgb = active ? pal.sel : pal.recess;
-        btn->fg_rgb = active ? pal.accent : pal.ink_2;
+        u32 bg = active ? surf.sel_bg : surf.surface_recess;
+        if (hovered && !active)
+            bg = BlendOver(bg, surf.header_fg, 32U);
+        btn->bg_rgb = bg;
+        btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
     }
 
     auto& footer = ClockFooterLabel();
-    footer.fg_rgb = pal.aurora ? pal.ink_3 : kSegOn;
-    footer.bg_rgb = pal.aurora ? pal.body : kBg;
+    footer.fg_rgb = surf.aurora ? surf.footer_fg : kSegOn;
+    footer.bg_rgb = surf.aurora ? surf.bg : kBg;
 }
 
 void BindClockOnce()
@@ -570,6 +579,24 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
     Compose compose_ctx{};
     g_clock.PaintAll(compose_ctx);
+
+    const auto surf = ClockSurface();
+    if (surf.aurora)
+    {
+        for (u32 i = 0; i < kClockModeBtnCount; ++i)
+        {
+            AppButton* btn = ClockModeButton(i);
+            const bool active = (static_cast<u32>(g_mode) == i);
+            const bool hovered = duetos::drivers::video::app_widgets::HasFlag(
+                btn->state.flags, duetos::drivers::video::app_widgets::WidgetStateFlags::Hover);
+            if (active || hovered)
+            {
+                const Rect& r = btn->bounds;
+                duetos::drivers::video::FramebufferDrawRoundRect(r.x, r.y, r.w, r.h, 4U,
+                                                                 active ? surf.header_fg : surf.surface_line);
+            }
+        }
+    }
 
     // LED face band — between the toolbar at the top and the
     // footer AppLabel at the bottom.
