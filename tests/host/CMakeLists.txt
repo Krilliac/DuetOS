@@ -1505,6 +1505,11 @@ if(Python3_Interpreter_FOUND)
     )
 endif()
 
+# Aurora Quick-Search / Command Palette catalog index, fuzzy scoring,
+# keyboard/mouse state machine, and taskbar tab state / tooltip formatting
+# (kernel/drivers/video/quick_launcher_index.h + taskbar.h).
+add_host_test(quick_launcher)
+
 # Password hashing V1 PBKDF2 + V2 Argon2id dispatch, lazy migration, and
 # parameter-bounds hardening (security/argon2id.cpp + password_hash.cpp).
 add_host_test(auth_argon2_v2)
