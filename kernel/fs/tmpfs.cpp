@@ -514,19 +514,7 @@ u64 RamStrLen(const char* s)
 
 bool RamNameValid(const char* s, u64 n)
 {
-    if (s == nullptr || n == 0 || n >= kRamVolNameMax)
-    {
-        return false;
-    }
-    for (u64 i = 0; i < n; ++i)
-    {
-        const char c = s[i];
-        if (c == '/' || c == '\0')
-        {
-            return false;
-        }
-    }
-    return true;
+    return RamVolNameValid(s, n);
 }
 
 void RamCopyName(char* dst, const char* src, u64 n)
@@ -663,17 +651,22 @@ bool RamEnsureFrames(RamNode* f, u32 need_frames)
     {
         return true;
     }
+    if (need_frames > kRamVolMaxFrames)
+    {
+        return false;
+    }
     const u32 add = need_frames - f->frame_count;
-    if (g_ram_used_bytes + static_cast<u64>(add) * kRamFrameBytes > g_ram_quota_bytes)
+    const u64 add_bytes = static_cast<u64>(add) * kRamFrameBytes;
+    if (g_ram_used_bytes > g_ram_quota_bytes || add_bytes > g_ram_quota_bytes - g_ram_used_bytes)
     {
         return false; // quota
     }
     if (need_frames > f->frame_cap)
     {
-        u32 new_cap = (f->frame_cap == 0) ? 8u : f->frame_cap * 2u;
-        while (new_cap < need_frames)
+        u32 new_cap = 0;
+        if (!RamVolCheckedNextCap(f->frame_cap, need_frames, kRamVolMaxFrames, &new_cap))
         {
-            new_cap *= 2u;
+            return false;
         }
         auto* na = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * new_cap));
         if (na == nullptr)
@@ -870,8 +863,12 @@ i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len)
     {
         return 0;
     }
-    const u64 end = offset + len;
-    const u32 need = static_cast<u32>((end + kRamFrameBytes - 1) / kRamFrameBytes);
+    u32 need = 0;
+    u64 end = 0;
+    if (!RamVolCheckedWriteRange(offset, len, g_ram_quota_bytes, &need, &end))
+    {
+        return -1; // overflow / over-quota
+    }
     if (!RamEnsureFrames(f, need))
     {
         return -1; // quota / OOM
@@ -880,7 +877,12 @@ i64 RamVolWrite(const char* path, u64 offset, const void* buf, u64 len)
     for (u64 w = 0; w < len; ++w)
     {
         const u64 pos = offset + w;
-        auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[pos / kRamFrameBytes]));
+        const u64 frame_idx = pos / kRamFrameBytes;
+        if (frame_idx >= f->frame_count)
+        {
+            return -1;
+        }
+        auto* fv = static_cast<u8*>(mm::PhysToVirt(f->frames[frame_idx]));
         fv[pos % kRamFrameBytes] = src[w];
     }
     if (end > f->size)
@@ -922,7 +924,12 @@ i64 RamVolRead(const char* path, u64 offset, void* buf, u64 len)
     for (u64 r = 0; r < n; ++r)
     {
         const u64 pos = offset + r;
-        const auto* fv = static_cast<const u8*>(mm::PhysToVirt(f->frames[pos / kRamFrameBytes]));
+        const u64 frame_idx = pos / kRamFrameBytes;
+        if (frame_idx >= f->frame_count)
+        {
+            return -1;
+        }
+        const auto* fv = static_cast<const u8*>(mm::PhysToVirt(f->frames[frame_idx]));
         dst[r] = fv[pos % kRamFrameBytes];
     }
     return static_cast<i64>(n);
@@ -936,7 +943,12 @@ bool RamVolTruncate(const char* path, u64 new_size)
     {
         return false;
     }
-    const u32 need = static_cast<u32>((new_size + kRamFrameBytes - 1) / kRamFrameBytes);
+    u32 need = 0;
+    u64 checked_size = 0;
+    if (!RamVolCheckedWriteRange(0, new_size, g_ram_quota_bytes, &need, &checked_size))
+    {
+        return false;
+    }
     if (need < f->frame_count)
     {
         for (u32 k = need; k < f->frame_count; ++k)

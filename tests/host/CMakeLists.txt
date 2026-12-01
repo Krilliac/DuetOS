@@ -1553,3 +1553,8 @@ target_compile_definitions(test_security_pentest_hardening PRIVATE
 if(NOT MSVC)
     target_compile_options(test_security_pentest_hardening PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
+
+# Pentest Audit #5 regression coverage: RamVol overflow/truncation & kernel-private
+# path deny, /proc diag-cap gate, VFS `..` traversal rejection, exFAT bounds/probe
+# checks, and PE header bounds.
+add_host_test(fs_loader_security)

@@ -606,6 +606,12 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         {
             continue; // collapse "//" / trailing slash
         }
+        // Reject dot / dot-dot components so mounted ext4 paths can never
+        // traverse upward via on-disk `..` directory entries.
+        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
+        {
+            return false;
+        }
         if (!ext4::Ext4FindInDir(*v, dir, comp, &entry))
         {
             return false;
@@ -719,6 +725,12 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
         if (ci == 0)
         {
             continue; // collapse "//" / trailing slash
+        }
+        // Reject dot / dot-dot components so mounted ext4 paths can never
+        // traverse upward via on-disk `..` directory entries.
+        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
+        {
+            return false;
         }
         if (!ntfs::NtfsFindInDir(*v, dir_record, comp, &entry))
         {

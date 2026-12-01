@@ -84,6 +84,80 @@ const RamfsNode* RamfsSandboxRoot();
 /// sentinel check used by the VFS walker.
 bool RamfsIsDir(const RamfsNode* n);
 
+/// True when `path` names a sensitive kernel diagnostic `/proc/*` node
+/// (`/proc/dumps`, `/proc/boottrace`, `/proc/fixjournal`, `/proc/kstat`)
+/// that exposes kernel pointers / trap frames / klog / diagnostic rings
+/// and therefore requires `kCapDiag` to open from userland.
+/// Normalises repeated slashes and optional leading slash so spelling
+/// variants like `//proc//dumps` or `proc/dumps` cannot bypass the gate.
+inline bool RamfsPathRequiresDiagCap(const char* path)
+{
+    if (path == nullptr)
+    {
+        return false;
+    }
+    auto match_comp = [](const char*& p, const char* want) -> bool
+    {
+        while (*p == '/')
+        {
+            ++p;
+        }
+        const char* q = p;
+        while (*want != '\0')
+        {
+            if (*q != *want)
+            {
+                return false;
+            }
+            ++q;
+            ++want;
+        }
+        if (*q != '\0' && *q != '/')
+        {
+            return false;
+        }
+        p = q;
+        return true;
+    };
+    const char* p = path;
+    if (!match_comp(p, "proc"))
+    {
+        return false;
+    }
+    const char* leaf = p;
+    auto leaf_is = [&](const char* name) -> bool
+    {
+        const char* cur = leaf;
+        if (!match_comp(cur, name))
+        {
+            return false;
+        }
+        while (*cur == '/')
+        {
+            ++cur;
+        }
+        return *cur == '\0';
+    };
+    return leaf_is("dumps") || leaf_is("boottrace") || leaf_is("fixjournal") || leaf_is("kstat");
+}
+
+/// True when `n` is one of the sensitive diagnostic `/proc/*` nodes
+/// (`k_proc_dumps`, `k_proc_boottrace`, `k_proc_fixjournal`, `k_proc_kstat`).
+/// Pointer-identity companion to `RamfsPathRequiresDiagCap` so no path-alias
+/// trick can bypass the `kCapDiag` gate.
+bool RamfsNodeRequiresDiagCap(const RamfsNode* n);
+
+/// Synchronised size query for a ramfs file node. Dynamic `/proc/*` snapshot
+/// nodes read their published length under the snapshot lock so readers never
+/// observe a torn update against heartbeat refreshers.
+u64 RamfsFileSize(const RamfsNode* n);
+
+/// Synchronised copy-out of up to `len` bytes from `n` starting at `offset`
+/// into `dst`. Returns bytes copied (0 at/past EOF). Dynamic `/proc/*`
+/// snapshot nodes copy under the snapshot lock to prevent torn reads while
+/// heartbeat refreshers publish new buffers.
+u64 RamfsCopyFileBytes(const RamfsNode* n, u64 offset, void* dst, u64 len);
+
 /// Capture the current klog ring into the static `/proc/boottrace`
 /// buffer. After this returns, `/proc/boottrace` reads the
 /// captured bytes via the same path as any other ramfs file —

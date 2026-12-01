@@ -141,6 +141,8 @@ const PT_LOAD: u32 = 1;
 /// AddressSpaceMapUserPage helper would panic on a kernel-half
 /// address.
 const ELF_USER_MAX: u64 = 0x0000_7FFF_FFFF_FFFF;
+const ELF_USER_TOP_EXCLUSIVE: u64 = 0x0000_8000_0000_0000;
+const ELF_PAGE_MASK: u64 = 0xFFF;
 
 fn elf_validate(buf: &[u8]) -> DuetosElfStatus {
     if buf.len() < ELF_HEADER_SIZE {
@@ -198,8 +200,16 @@ fn elf_validate(buf: &[u8]) -> DuetosElfStatus {
         if p_vaddr > ELF_USER_MAX {
             return DuetosElfStatus::SegmentOutOfBounds;
         }
-        if p_memsz > 0 && (p_memsz - 1) > (ELF_USER_MAX - p_vaddr) {
-            return DuetosElfStatus::SegmentOutOfBounds;
+        if p_memsz > 0 {
+            let Some(seg_end) = p_vaddr.checked_add(p_memsz) else {
+                return DuetosElfStatus::SegmentOutOfBounds;
+            };
+            let Some(rounded_end) = seg_end.checked_add(ELF_PAGE_MASK).map(|v| v & !ELF_PAGE_MASK) else {
+                return DuetosElfStatus::SegmentOutOfBounds;
+            };
+            if rounded_end > ELF_USER_TOP_EXCLUSIVE {
+                return DuetosElfStatus::SegmentOutOfBounds;
+            }
         }
         if p_align > 1 && (p_offset % p_align) != (p_vaddr % p_align) {
             return DuetosElfStatus::UnalignedSegment;
@@ -472,14 +482,25 @@ fn pe_validate_image(buf: &[u8], out: &mut DuetosPeImage) -> DuetosPeImageStatus
     if dd_end > opt_end {
         return DuetosPeImageStatus::OptHeaderOutOfBounds;
     }
-    // ImageBase + SizeOfImage must fit in canonical low half — a
-    // malicious PE with a kernel-half ImageBase would otherwise
-    // drive AddressSpaceMapUserPage into PanicAs and DoS the kernel.
-    if out.image_base > PE_USER_MAX {
+    // ImageBase must be page-aligned (PE/COFF spec + dll_loader contract;
+    // an unaligned base underflows `page_va - image_base` in MapHeaders)
+    // and ImageBase + SizeOfImage (page-rounded) must stay inside the
+    // canonical low half so AddressSpaceMapUserPage can never panic.
+    let pe_user_top_exclusive = PE_USER_MAX + 1;
+    let pe_page_mask = (PE_PAGE_ALIGN as u64) - 1;
+    if (out.image_base & pe_page_mask) != 0 || out.image_base > PE_USER_MAX {
         return DuetosPeImageStatus::ImageBaseOutOfRange;
     }
-    if out.image_size > 0 && (out.image_size as u64 - 1) > (PE_USER_MAX - out.image_base) {
-        return DuetosPeImageStatus::ImageBaseOutOfRange;
+    if out.image_size > 0 {
+        let Some(img_end) = out.image_base.checked_add(out.image_size as u64) else {
+            return DuetosPeImageStatus::ImageBaseOutOfRange;
+        };
+        let Some(rounded_end) = img_end.checked_add(pe_page_mask).map(|v| v & !pe_page_mask) else {
+            return DuetosPeImageStatus::ImageBaseOutOfRange;
+        };
+        if rounded_end > pe_user_top_exclusive {
+            return DuetosPeImageStatus::ImageBaseOutOfRange;
+        }
     }
     // Section table follows the optional header.
     out.section_base = out.opt_base + out.opt_header_size as u32;
@@ -942,5 +963,43 @@ mod tests {
         let buf = [0u8; 10];
         let mut image = DuetosPeImage::default();
         assert_eq!(pe_validate_image(&buf, &mut image), DuetosPeImageStatus::TooSmall);
+    }
+
+    #[test]
+    fn pe_image_unaligned_image_base_rejects() {
+        let mut buf = make_min_pe_image();
+        buf[0x70..0x78].copy_from_slice(&0x0040_0001u64.to_le_bytes());
+        let mut image = DuetosPeImage::default();
+        assert_eq!(
+            pe_validate_image(&buf, &mut image),
+            DuetosPeImageStatus::ImageBaseOutOfRange
+        );
+    }
+
+    #[test]
+    fn pe_image_top_user_page_accepted_and_past_ceiling_rejected() {
+        let mut ok_buf = make_min_pe_image();
+        ok_buf[0x70..0x78].copy_from_slice(&0x0000_7FFF_FFFF_F000u64.to_le_bytes());
+        ok_buf[0x90..0x94].copy_from_slice(&0x1000u32.to_le_bytes());
+        let mut image = DuetosPeImage::default();
+        assert_eq!(pe_validate_image(&ok_buf, &mut image), DuetosPeImageStatus::Ok);
+
+        let mut bad_buf = make_min_pe_image();
+        bad_buf[0x70..0x78].copy_from_slice(&0x0000_7FFF_FFFF_F000u64.to_le_bytes());
+        bad_buf[0x90..0x94].copy_from_slice(&0x1001u32.to_le_bytes());
+        assert_eq!(
+            pe_validate_image(&bad_buf, &mut image),
+            DuetosPeImageStatus::ImageBaseOutOfRange
+        );
+    }
+
+    #[test]
+    fn elf_segment_crossing_canonical_ceiling_rejects() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&make_min_elf64());
+        // vaddr + memsz crosses 0x0000_8000_0000_0000 by one byte.
+        append_pt_load(&mut buf, 0x0000_7FFF_FFFF_F000, 0x1001, 0x1000, 0x1000);
+        buf.resize(0x1000 + 0x1001, 0);
+        assert_eq!(elf_validate(&buf), DuetosElfStatus::SegmentOutOfBounds);
     }
 }

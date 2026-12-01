@@ -40,6 +40,48 @@ struct Process;
 namespace duetos::fs::routing
 {
 
+/// True when `path` targets a kernel-private RamVol file (currently
+/// `/run/guard-allowed`) that userland processes must never open or
+/// mutate directly through file syscalls. Normalises repeated slashes
+/// and matches case-insensitively so spelling tricks cannot bypass it.
+inline bool IsKernelPrivateRamVolPath(const char* path)
+{
+    if (path == nullptr)
+    {
+        return false;
+    }
+    auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c; };
+    auto match_comp = [&](const char*& p, const char* want) -> bool
+    {
+        while (*p == '/')
+        {
+            ++p;
+        }
+        const char* q = p;
+        while (*want != '\0')
+        {
+            if (lower(*q) != *want)
+            {
+                return false;
+            }
+            ++q;
+            ++want;
+        }
+        if (*q != '\0' && *q != '/')
+        {
+            return false;
+        }
+        p = q;
+        return true;
+    };
+    const char* p = path;
+    if (!match_comp(p, "run"))
+    {
+        return false;
+    }
+    return match_comp(p, "guard-allowed");
+}
+
 /// Resolve `path` and allocate a Win32FileHandle slot on `proc`.
 /// Returns an opaque positive generation-tagged handle on success,
 /// or u64(-1) on miss / out-of-handles / bad input.

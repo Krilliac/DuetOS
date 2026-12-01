@@ -275,12 +275,28 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
     // file[p_offset + filesz]) and leave the rest at 0 — frames
     // from AllocateFrame are zeroed-on-alloc already (see frame
     // allocator zero-frame path), so the .bss half is free.
+    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
     const u64 page_mask = kPageSize - 1;
+    if (seg.memsz == 0)
+        return; // zero-length memsz: nothing to do
+    if (seg.vaddr >= kUserTopExclusive || seg.memsz > kUserTopExclusive - seg.vaddr)
+    {
+        ctx.ok = false;
+        return;
+    }
     const u64 start = seg.vaddr & ~page_mask;
-    const u64 end = (seg.vaddr + seg.memsz + page_mask) & ~page_mask;
-    if (end <= start)
-        return; // zero-length memsz: nothing to do (also catches
-                // a vaddr+memsz wrap that drove end below start)
+    const u64 seg_end = seg.vaddr + seg.memsz;
+    if (seg_end > (~u64(0)) - page_mask)
+    {
+        ctx.ok = false;
+        return;
+    }
+    const u64 end = (seg_end + page_mask) & ~page_mask;
+    if (end <= start || end > kUserTopExclusive)
+    {
+        ctx.ok = false;
+        return;
+    }
 
     // Defensive span bound. ElfValidate (the Rust crate) checks
     // p_filesz against the file but a *valid* ELF may still declare
@@ -449,11 +465,28 @@ struct PageCountCtx
 
 void CountSegmentPages(PageCountCtx& ctx, const ElfSegment& seg)
 {
+    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
     const u64 page_mask = duetos::mm::kPageSize - 1;
+    if (seg.memsz == 0)
+        return;
+    if (seg.vaddr >= kUserTopExclusive || seg.memsz > kUserTopExclusive - seg.vaddr)
+    {
+        ctx.over = true;
+        return;
+    }
     const u64 start = seg.vaddr & ~page_mask;
-    const u64 end = (seg.vaddr + seg.memsz + page_mask) & ~page_mask;
-    if (end <= start)
-        return; // zero-length memsz, or a vaddr+memsz wrap
+    const u64 seg_end = seg.vaddr + seg.memsz;
+    if (seg_end > (~u64(0)) - page_mask)
+    {
+        ctx.over = true;
+        return;
+    }
+    const u64 end = (seg_end + page_mask) & ~page_mask;
+    if (end <= start || end > kUserTopExclusive)
+    {
+        ctx.over = true;
+        return;
+    }
     if (end - start > kMaxSegmentSpanBytes)
     {
         ctx.over = true;
