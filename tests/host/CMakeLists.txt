@@ -1806,6 +1806,11 @@ target_sources(test_browser_library_theme PRIVATE
 # (diag/runtime_checker.h, security/{attack_sim,purple_team,gui_fuzz,auth_pentest}.h).
 add_host_test(redteam_purple_contract)
 
+# Settings theme swatch cards, universal Aurora Dark/Light AppThemeSurface
+# resolution, smooth Settings wheel scrolling, Calculator expression tape
+# formatting, and Firewall read-only section tab geometry.
+add_host_test(settings_theme_swatches)
+
 if(Python3_Interpreter_FOUND)
     add_test(
         NAME live_os_ux_security_contract

@@ -6,6 +6,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/dialog.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
@@ -75,42 +76,52 @@ AppLabel& DtFooter()
     return g_settings_datetime.chain.tail.head;
 }
 
-void BindSettingsDateTimeOnce()
+constexpr u32 kDtHeaderH = 14U;
+constexpr u32 kDtFooterH = 12U;
+constexpr u32 kDtTotalH = 92U;
+
+AppThemeSurface DateTimeSurface()
 {
     const auto& th = ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void DateTimeBodyBounds(u32 y, u32 h, u32* body_y0, u32* body_y1, u32* view_h)
+{
+    *body_y0 = y + kDtHeaderH + 2U;
+    *body_y1 = (h > kDtFooterH + 2U) ? (y + h - kDtFooterH - 2U) : y;
+    *view_h = (*body_y1 > *body_y0) ? (*body_y1 - *body_y0) : 0U;
+}
+
+void BindSettingsDateTimeOnce()
+{
+    const AppThemeSurface surf = DateTimeSurface();
 
     AppLabel& h = DtHeader();
     h.text = g_dt_header;
     h.role = ChromeTextRole::Title;
     h.weight = ChromeTextWeight::Bold;
-    h.fg_rgb = fg;
-    h.bg_rgb = bg;
+    h.fg_rgb = surf.fg;
+    h.bg_rgb = surf.bg;
     h.align_left = true;
 
     AppLabel& f = DtFooter();
     f.text = g_dt_footer;
     f.role = ChromeTextRole::Caption;
     f.weight = ChromeTextWeight::Regular;
-    f.fg_rgb = dim;
-    f.bg_rgb = bg;
+    f.fg_rgb = surf.footer_fg;
+    f.bg_rgb = surf.bg;
     f.align_left = true;
     g_settings_datetime_bound = true;
 }
 
-// Re-anchor the header / footer to the supplied sub-panel content
-// rect. Called from Draw before PaintAll so the labels track the
-// live layout. The header sits at the top; the footer pins to the
-// bottom of the rect.
 void RebindSettingsDateTimeBounds(u32 x, u32 y, u32 w, u32 h)
 {
-    constexpr u32 kHeaderH = 14U;
-    constexpr u32 kFooterH = 12U;
-    DtHeader().bounds = Rect{x, y, w, kHeaderH};
-    const u32 fy = (h > kFooterH) ? y + h - kFooterH : y;
-    DtFooter().bounds = Rect{x, fy, w, kFooterH};
+    DtHeader().bounds = Rect{x, y, w, kDtHeaderH};
+    const u32 fy = (h > kDtFooterH) ? y + h - kDtFooterH : y;
+    DtFooter().bounds = Rect{x, fy, w, kDtFooterH};
 }
 
 void Append2(char* out, u32* o, u32 v)
@@ -158,28 +169,43 @@ void AppendSignedDec(char* out, u32 cap, u32* o, i32 v)
 void Draw(u32 x, u32 y, u32 w, u32 h)
 {
     using duetos::drivers::video::ChromeTextDraw;
-    const auto& th = duetos::drivers::video::ThemeCurrent();
-    const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const AppThemeSurface surf = DateTimeSurface();
+    const u32 bg = surf.bg;
+    const u32 fg = surf.fg;
+    const u32 dim = surf.fg_muted;
     if (w < 8 * 24 || h < 8 * 8)
         return;
 
-    // Pass D chrome: anchor + paint the header + footer labels.
     BindSettingsDateTimeOnce();
     RebindSettingsDateTimeBounds(x, y, w, h);
     Compose ctx{};
     g_settings_datetime.PaintAll(ctx);
+
+    u32 body_y0 = 0, body_y1 = 0, view_h = 0;
+    DateTimeBodyBounds(y, h, &body_y0, &body_y1, &view_h);
+    if (view_h == 0U)
+        return;
+
+    const u32 max_scroll = (kDtTotalH > view_h) ? (kDtTotalH - view_h) : 0U;
+    u32 scroll_y = SettingsPanelScrollY(Panel::DateTime);
+    if (scroll_y > max_scroll)
+    {
+        scroll_y = max_scroll;
+        SettingsSetPanelScrollY(Panel::DateTime, scroll_y);
+    }
+
+    auto draw_scrolled_line = [&](u32 vy, ChromeTextRole role, const char* txt, u32 lfg)
+    {
+        const i64 sy = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        if (sy >= static_cast<i64>(body_y0) && sy + 12 <= static_cast<i64>(body_y1))
+            ChromeTextDraw(role, x, static_cast<u32>(sy), txt, lfg, bg);
+    };
 
     duetos::arch::RtcTime rtc{};
     duetos::arch::RtcRead(&rtc);
     char line[80];
     u32 o = 0;
 
-    // Raw paint — live-data rows + multi-key hint lines. AppLabel
-    // stores text by pointer; these buffers refresh every Draw so
-    // carve-out raw paint is the simpler shape.
-    o = 0;
     AppendStr(line, sizeof(line), &o, "RTC (UTC): ");
     Append4(line, &o, rtc.year);
     line[o++] = '-';
@@ -193,7 +219,7 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     line[o++] = ':';
     Append2(line, &o, rtc.second);
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 14, line, fg, bg);
+    draw_scrolled_line(0U, ChromeTextRole::Body, line, fg);
 
     const i32 off = duetos::time::TimezoneOffsetMinutes();
     o = 0;
@@ -205,15 +231,33 @@ void Draw(u32 x, u32 y, u32 w, u32 h)
     AppendSignedDec(line, sizeof(line), &o, (off >= 0 ? off : -off) % 60);
     AppendStr(line, sizeof(line), &o, "m)");
     line[o] = '\0';
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 30, line, fg, bg);
+    draw_scrolled_line(16U, ChromeTextRole::Body, line, fg);
 
-    // NTP auto-sync row — shows toggle state; N key toggles + triggers.
-    ChromeTextDraw(ChromeTextRole::Body, x, y + 46, g_ntp_status, fg, bg);
+    draw_scrolled_line(32U, ChromeTextRole::Body, g_ntp_status, g_ntp_enabled ? surf.header_fg : dim);
 
-    // Hint lines — Caption role for the key-shortcut help below the readouts.
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 62, "[ : -1 hour    ] : +1 hour", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 74, ", : -15 min    . : +15 min", dim, bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x, y + 86, "Z : reset to UTC", dim, bg);
+    draw_scrolled_line(48U, ChromeTextRole::Caption, "[ : -1 hour    ] : +1 hour", dim);
+    draw_scrolled_line(60U, ChromeTextRole::Caption, ", : -15 min    . : +15 min", dim);
+    draw_scrolled_line(72U, ChromeTextRole::Caption, "Z : reset to UTC", dim);
+
+    if (kDtTotalH > view_h && view_h > 8U && w >= 8U)
+    {
+        const u32 sb_x = x + w - 3U;
+        duetos::drivers::video::FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / kDtTotalH;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        duetos::drivers::video::FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
+    }
+}
+
+void Metrics(u32 /*w*/, u32 h, u32* out_total_h, u32* out_view_h)
+{
+    u32 body_y0 = 0, body_y1 = 0;
+    DateTimeBodyBounds(0U, h, &body_y0, &body_y1, out_view_h);
+    *out_total_h = kDtTotalH;
 }
 
 // Trim leading whitespace + parse "YYYY-MM-DD HH:MM:SS" or
@@ -574,6 +618,7 @@ bool Key(char c)
 void SettingsDateTimeInit()
 {
     SettingsRegisterPanel(Panel::DateTime, Draw, Key);
+    SettingsRegisterPanelInput(Panel::DateTime, nullptr, Metrics);
 }
 
 void SettingsDateTimeSelfTest()

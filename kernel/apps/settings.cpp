@@ -5,12 +5,15 @@
 #include "arch/x86_64/rtc.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/gpu/dpms.h"
+#include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/video/app_widgets/app_button.h"
 #include "drivers/video/app_widgets/app_label.h"
 #include "drivers/video/app_widgets/app_toolbar.h"
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
+#include "drivers/video/cursor.h"
+#include "drivers/video/framebuffer.h"
 #include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
@@ -68,9 +71,12 @@ struct PanelSlot
 {
     PanelDrawFn draw;
     PanelKeyFn key;
+    PanelMouseFn mouse;
+    PanelContentMetricsFn metrics;
 };
 constinit PanelSlot g_panels[static_cast<u32>(Panel::kCount)] = {};
 constinit Panel g_active_panel = Panel::General;
+constinit u32 g_panel_scroll_y[static_cast<u32>(Panel::kCount)] = {};
 
 void DoThemePrev()
 {
@@ -308,14 +314,57 @@ AppButton* TabButton(u32 i)
     return btns[i];
 }
 
+AppThemeSurface SettingsSurface()
+{
+    const auto& th = ThemeCurrent();
+    const u32 raw_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    return ResolveAppThemeSurface(raw_bg, th.desktop_bg, th.console_fg, th.taskbar_accent, th.accent_peer,
+                                  th.taskbar_bg, th.glass_alpha, th.aurora_wallpaper);
+}
+
+void ApplySettingsPalette()
+{
+    using duetos::drivers::video::BlendOver;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+
+    const auto& th = ThemeCurrent();
+    const AppThemeSurface surf = SettingsSurface();
+
+    auto& toolbar = g_settings.chain.head;
+    toolbar.bg_rgb = surf.toolbar_bg;
+
+    for (u32 i = 0; i < kTabBtnCount; ++i)
+    {
+        AppButton* btn = TabButton(i);
+        const bool active = (static_cast<u32>(g_active_panel) == i);
+        const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
+        if (surf.aurora)
+        {
+            u32 bg = active ? surf.sel_bg : surf.surface_recess;
+            if (hovered && !active)
+                bg = BlendOver(bg, surf.header_fg, 36U);
+            btn->bg_rgb = bg;
+            btn->fg_rgb = active ? surf.sel_fg : (hovered ? surf.fg : surf.fg_muted);
+        }
+        else
+        {
+            btn->bg_rgb = active ? th.taskbar_accent : 0U;
+            btn->fg_rgb = active ? PickContrastingInk(th.taskbar_accent, surf.fg) : 0x00101828U;
+        }
+        btn->weight = active ? ChromeTextWeight::Bold : ChromeTextWeight::Regular;
+    }
+
+    auto& label = g_settings.chain.tail.tail.tail.tail.tail.tail.tail.head;
+    label.fg_rgb = surf.footer_fg;
+    label.bg_rgb = surf.footer_bg;
+}
+
 void BindSettingsOnce()
 {
     if (g_settings_bound)
         return;
     g_settings_bound = true;
-
-    auto& toolbar = g_settings.chain.head;
-    toolbar.bg_rgb = 0; // theme.taskbar_bg
 
     static const char* const kTabLabels[kTabBtnCount] = {"GEN", "DSP", "SND", "KBD", "MSE", "DT"};
     using ClickFn = void (*)();
@@ -327,17 +376,31 @@ void BindSettingsOnce()
         btn->label = kTabLabels[i];
         btn->on_click = kTabClicks[i];
         btn->weight = ChromeTextWeight::Regular;
-        btn->bg_rgb = 0; // theme role default
-        btn->fg_rgb = 0x00101828U;
     }
 
     auto& label = g_settings.chain.tail.tail.tail.tail.tail.tail.tail.head;
     label.text = g_footer_text;
     label.role = ChromeTextRole::Caption;
     label.weight = ChromeTextWeight::Regular;
-    label.fg_rgb = 0x00181828U;
-    label.bg_rgb = 0x00C8C8B8U; // status band tone
     label.align_left = true;
+    ApplySettingsPalette();
+}
+
+void ComputeSubPanelRect(u32 cx, u32 cy, u32 cw, u32 ch, u32* sx, u32* sy, u32* sw, u32* sh)
+{
+    *sx = cx + kReadoutX;
+    *sy = cy + kTabStripH + 2U;
+    *sw = (cw > kReadoutX + 4U) ? (cw - kReadoutX - 4U) : 0U;
+    const u32 reserve = kTabStripH + 2U + kFooterBandH + 4U;
+    *sh = (ch > reserve) ? (ch - reserve) : 0U;
+}
+
+constexpr u32 kGeneralContentTotalH = 148U;
+
+void ComputeGeneralBodyMetrics(u32 sh, u32* out_total_h, u32* out_view_h)
+{
+    *out_total_h = kGeneralContentTotalH;
+    *out_view_h = (sh > 20U) ? (sh - 20U) : 0U;
 }
 
 // Re-anchor the toolbar + tab buttons + footer label to the live
@@ -460,209 +523,238 @@ void FormatRtc(const arch::RtcTime& t, char out[20])
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
+    using duetos::drivers::video::FramebufferDrawRoundRect;
+    using duetos::drivers::video::FramebufferFillRect;
+    using duetos::drivers::video::app_widgets::HasFlag;
+    using duetos::drivers::video::app_widgets::WidgetStateFlags;
+
     if (cw < kReadoutX + 32 || ch < 80)
     {
         return; // window too small; readout pane has nothing to paint
     }
-    const auto& th = ThemeCurrent();
-    const u32 ink_fg = th.console_fg;
-    const u32 ink_bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
+    const AppThemeSurface surf = SettingsSurface();
+    const u32 ink_fg = surf.fg;
+    const u32 ink_muted = surf.fg_muted;
+    const u32 ink_bg = surf.bg;
+
+    FramebufferFillRect(cx, cy, cw, ch, ink_bg);
+    const u32 footer_band_y = (ch > kFooterBandH + 2U) ? (cy + ch - kFooterBandH - 2U) : cy;
+    FramebufferFillRect(cx, footer_band_y, cw, kFooterBandH + 2U, surf.footer_bg);
+    FramebufferFillRect(cx, footer_band_y, cw, 1U, surf.surface_line);
 
     // Pass D chrome: refresh the footer text from the live panel,
     // re-anchor the tab strip + footer label to the current client
-    // rect, and paint the WidgetGroup. The active tab gets a Bold
-    // weight via RebindSettingsBounds so the visual selection
-    // state is unambiguous.
+    // rect, refresh live theme colours, and paint the WidgetGroup.
     BindSettingsOnce();
+    ApplySettingsPalette();
     RefreshSettingsFooter();
     RebindSettingsBounds(cx, cy, cw, ch);
     Compose ctx{};
     g_settings.PaintAll(ctx);
 
+    if (surf.aurora)
+    {
+        for (u32 i = 0; i < kTabBtnCount; ++i)
+        {
+            AppButton* btn = TabButton(i);
+            const bool active = (static_cast<u32>(g_active_panel) == i);
+            const bool hovered = HasFlag(btn->state.flags, WidgetStateFlags::Hover);
+            if (active || hovered)
+            {
+                const u32 ring = active ? surf.header_fg : surf.surface_line;
+                FramebufferDrawRoundRect(btn->bounds.x, btn->bounds.y, btn->bounds.w, btn->bounds.h, 5U, ring);
+            }
+        }
+    }
+
     // Sub-panel dispatch. When a non-General panel is active
-    // and registered, render its content into the readout area
-    // — below the tab strip carved out by RebindSettingsBounds
-    // and above the AppLabel footer band — and skip the
-    // General-panel body below.
+    // and registered, render its content into the readout area.
     if (g_active_panel != Panel::General)
     {
         const PanelSlot& s = g_panels[static_cast<u32>(g_active_panel)];
         if (s.draw != nullptr)
         {
-            // Readout area = right of buttons, below the tab strip,
-            // above the footer band. Matches the same vertical
-            // budget the General-panel rows below claim.
-            const u32 sx = cx + kReadoutX;
-            const u32 sy = cy + kTabStripH + 2;
-            const u32 sw = (cw > kReadoutX) ? cw - kReadoutX - 4 : 0;
-            const u32 reserve = kTabStripH + 2 + kFooterBandH + 4;
-            const u32 sh = (ch > reserve) ? ch - reserve : 0;
-            s.draw(sx, sy, sw, sh);
+            u32 sx = 0, sy = 0, sw = 0, sh = 0;
+            ComputeSubPanelRect(cx, cy, cw, ch, &sx, &sy, &sw, &sh);
+            if (sw >= 24 && sh >= 24)
+                s.draw(sx, sy, sw, sh);
             return;
         }
-        // Fallthrough — placeholder text when a panel slot is
-        // empty. The real panel populates via SettingsRegisterPanel
-        // from its own .cpp. Caption role — diagnostic placeholder,
-        // not a section header.
         ChromeTextDraw(ChromeTextRole::Caption, cx + kReadoutX, cy + kTabStripH + 12, "(panel not registered yet)",
-                       th.banner_fg, ink_bg);
+                       surf.fg_muted, ink_bg);
         return;
     }
 
-    // Section header — Title + Bold so "SETTINGS" reads as the
-    // window's hero label rather than a row. Offset below the
-    // Pass D tab strip the AppToolbar carved out at the top of
-    // the readout area.
+    // Section header — Title + Bold pinned above the scrollable body.
     const u32 hdr_y = cy + kTabStripH + 4;
     ChromeTextDraw(ChromeTextRole::Title, cx + kReadoutX, hdr_y, "SETTINGS", ink_fg, ink_bg, ChromeTextWeight::Bold);
 
-    // Theme readout: "THEME: <name>" — Body role for both label and
-    // value. Value column derived from ChromeTextMeasure so variable-
-    // width TTF doesn't collide with the label; collapses to the
-    // prior fixed-grid spacing (label + space) under the bitmap path.
-    u32 y = hdr_y + 16;
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "THEME:", ink_fg, ink_bg);
-    const char* name = ThemeIdName(ThemeCurrentId());
-    const u32 theme_label_w = ChromeTextMeasure(ChromeTextRole::Body, "THEME: ");
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + theme_label_w, y, (name != nullptr) ? name : "?", ink_fg,
-                   ink_bg);
+    u32 sx = 0, sy = 0, sw = 0, sh = 0;
+    ComputeSubPanelRect(cx, cy, cw, ch, &sx, &sy, &sw, &sh);
+    const u32 body_y0 = hdr_y + 16U;
+    const u32 body_y1 = sy + sh;
+    u32 total_h = 0, view_h = 0;
+    ComputeGeneralBodyMetrics((body_y1 > hdr_y - sy) ? (body_y1 - sy) : 0U, &total_h, &view_h);
+    const u32 max_scroll = (total_h > view_h) ? (total_h - view_h) : 0U;
+    if (g_panel_scroll_y[0] > max_scroll)
+        g_panel_scroll_y[0] = max_scroll;
+    const u32 scroll_y = g_panel_scroll_y[0];
 
-    // Opacity readout: "OPACITY: <hex>" — same Body role + measured
-    // value column as the THEME row.
-    y += 12;
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "OPACITY:", ink_fg, ink_bg);
-    const u32 opacity_label_w = ChromeTextMeasure(ChromeTextRole::Body, "OPACITY: ");
-    const auto active = WindowActive();
-    if (active != kWindowInvalid && WindowIsAlive(active))
+    auto draw_scrolled_row = [&](u32 vy, u32 row_h, auto&& fn)
     {
-        const u8 op = WindowGetOpacity(active);
-        char hex[5] = {'0', 'x', 0, 0, 0};
-        constexpr char kHex[] = "0123456789ABCDEF";
-        hex[2] = kHex[(op >> 4) & 0xF];
-        hex[3] = kHex[op & 0xF];
-        ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + opacity_label_w, y, hex, ink_fg, ink_bg);
-    }
-    else
-    {
-        ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + opacity_label_w, y, "(no win)", ink_fg, ink_bg);
-    }
+        const i64 y0 = static_cast<i64>(body_y0) + static_cast<i64>(vy) - static_cast<i64>(scroll_y);
+        const i64 y1 = y0 + static_cast<i64>(row_h);
+        if (y0 >= static_cast<i64>(body_y0) && y1 <= static_cast<i64>(body_y1))
+            fn(static_cast<u32>(y0));
+    };
 
-    // Wall clock — refreshed on every paint via RtcRead. UTC line
-    // first, then a LOCAL line that applies the live timezone
-    // offset, then an offset readout. Each row is 12 px tall. Both
-    // label and value use Body role; "UTC:  " (with trailing spaces)
-    // is measured to derive the value column so the digits don't
-    // collide under TTF.
-    y += 16;
+    // Theme readout
+    draw_scrolled_row(0U, 12U,
+                      [&](u32 y)
+                      {
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "THEME:", ink_muted, ink_bg);
+                          const char* name = ThemeIdName(ThemeCurrentId());
+                          const u32 theme_label_w = ChromeTextMeasure(ChromeTextRole::Body, "THEME: ");
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + theme_label_w, y,
+                                         (name != nullptr) ? name : "?", surf.header_fg, ink_bg);
+                      });
+
+    // Opacity readout
+    draw_scrolled_row(
+        12U, 12U,
+        [&](u32 y)
+        {
+            ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "OPACITY:", ink_muted, ink_bg);
+            const u32 opacity_label_w = ChromeTextMeasure(ChromeTextRole::Body, "OPACITY: ");
+            const auto active = WindowActive();
+            if (active != kWindowInvalid && WindowIsAlive(active))
+            {
+                const u8 op = WindowGetOpacity(active);
+                char hex[5] = {'0', 'x', 0, 0, 0};
+                constexpr char kHex[] = "0123456789ABCDEF";
+                hex[2] = kHex[(op >> 4) & 0xF];
+                hex[3] = kHex[op & 0xF];
+                ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + opacity_label_w, y, hex, ink_fg, ink_bg);
+            }
+            else
+            {
+                ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + opacity_label_w, y, "(no win)", ink_fg, ink_bg);
+            }
+        });
+
+    // Wall clock + TZ
     arch::RtcTime t{};
     arch::RtcRead(&t);
-    char utc_buf[20];
-    FormatRtc(t, utc_buf);
     const u32 clock_label_w = ChromeTextMeasure(ChromeTextRole::Body, "UTC:  ");
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "UTC:  ", ink_fg, ink_bg);
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + clock_label_w, y, utc_buf, ink_fg, ink_bg);
-    y += 12;
+    draw_scrolled_row(28U, 12U,
+                      [&](u32 y)
+                      {
+                          char utc_buf[20];
+                          FormatRtc(t, utc_buf);
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "UTC:  ", ink_muted, ink_bg);
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + clock_label_w, y, utc_buf, ink_fg,
+                                         ink_bg);
+                      });
 
     const i32 off_min = duetos::time::TimezoneOffsetMinutes();
     arch::RtcTime local = t;
     {
         i32 total_min = static_cast<i32>(local.hour) * 60 + static_cast<i32>(local.minute) + off_min;
         while (total_min < 0)
-        {
             total_min += 1440;
-        }
         while (total_min >= 1440)
-        {
             total_min -= 1440;
-        }
         local.hour = static_cast<u8>(total_min / 60);
         local.minute = static_cast<u8>(total_min % 60);
     }
-    char local_buf[20];
-    FormatRtc(local, local_buf);
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "LOCAL:", ink_fg, ink_bg);
-    // Reuses the same six-char prefix column as the UTC line so the
-    // two timestamps stack visually under any chrome font.
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + clock_label_w, y, local_buf, ink_fg, ink_bg);
-    y += 12;
+    draw_scrolled_row(40U, 12U,
+                      [&](u32 y)
+                      {
+                          char local_buf[20];
+                          FormatRtc(local, local_buf);
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "LOCAL:", ink_muted, ink_bg);
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + clock_label_w, y, local_buf, ink_fg,
+                                         ink_bg);
+                      });
 
-    char tz[12] = {'T', 'Z', ':', ' ', ' ', ' ', '+', '0', '0', ':', '0', 0};
-    {
-        i32 m = off_min;
-        if (m < 0)
-        {
-            tz[6] = '-';
-            m = -m;
-        }
-        const u32 hh = static_cast<u32>(m) / 60;
-        const u32 mm = static_cast<u32>(m) % 60;
-        tz[7] = Digit(hh / 10);
-        tz[8] = Digit(hh % 10);
-        tz[10] = Digit(mm / 10);
-        // Append trailing minute digit, terminate.
-        char buf[14];
-        for (u32 i = 0; i < 11; ++i)
-        {
-            buf[i] = tz[i];
-        }
-        buf[11] = Digit(mm % 10);
-        buf[12] = '\0';
-        // Full "TZ:    +HH:MM" line as one Body-role paint — the
-        // label and value share the same buffer so we keep the
-        // original single-call shape.
-        ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, buf, ink_fg, ink_bg);
-    }
-    y += 16;
+    draw_scrolled_row(52U, 12U,
+                      [&](u32 y)
+                      {
+                          char tz[12] = {'T', 'Z', ':', ' ', ' ', ' ', '+', '0', '0', ':', '0', 0};
+                          i32 m = off_min;
+                          if (m < 0)
+                          {
+                              tz[6] = '-';
+                              m = -m;
+                          }
+                          const u32 hh = static_cast<u32>(m) / 60;
+                          const u32 mm = static_cast<u32>(m) % 60;
+                          tz[7] = Digit(hh / 10);
+                          tz[8] = Digit(hh % 10);
+                          tz[10] = Digit(mm / 10);
+                          char buf[14];
+                          for (u32 i = 0; i < 11; ++i)
+                              buf[i] = tz[i];
+                          buf[11] = Digit(mm % 10);
+                          buf[12] = '\0';
+                          ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, buf, ink_muted, ink_bg);
+                      });
 
-    // Users readout — shows the live account table + the currently
-    // signed-in identity. Read-only. Section label as Body (USERS:
-    // is a row header, not a window title).
-    ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "USERS:", ink_fg, ink_bg);
+    draw_scrolled_row(68U, 12U, [&](u32 y)
+                      { ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX, y, "USERS:", ink_muted, ink_bg); });
     const u32 count = duetos::core::AuthAccountCount();
     for (u32 i = 0; i < count && i < 4; ++i)
     {
         duetos::core::AccountView v{};
         if (!duetos::core::AuthAccountAt(i, &v) || v.username == nullptr)
-        {
             continue;
-        }
-        const char* role = "GUEST";
-        switch (v.role)
-        {
-        case duetos::core::AuthRole::Admin:
-            role = "ADMIN";
-            break;
-        case duetos::core::AuthRole::User:
-            role = "USER ";
-            break;
-        case duetos::core::AuthRole::Guest:
-            role = "GUEST";
-            break;
-        }
-        char line[40];
-        u32 li = 0;
-        const char* w = v.username;
-        while (*w != '\0' && li < 16)
-        {
-            line[li++] = *w++;
-        }
-        while (li < 18)
-        {
-            line[li++] = ' ';
-        }
-        for (u32 ri = 0; role[ri] != '\0' && li < sizeof(line) - 1; ++ri)
-        {
-            line[li++] = role[ri];
-        }
-        line[li] = '\0';
-        // Per-user row — Body role. The 8 px left indent keeps the
-        // username column under the "USERS:" header above; that
-        // visual offset is independent of the chrome font width.
-        ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + 8, y + 12 * (i + 1), line, ink_fg, ink_bg);
+        draw_scrolled_row(80U + 12U * i, 12U,
+                          [&](u32 y)
+                          {
+                              const char* role = "GUEST";
+                              switch (v.role)
+                              {
+                              case duetos::core::AuthRole::Admin:
+                                  role = "ADMIN";
+                                  break;
+                              case duetos::core::AuthRole::User:
+                                  role = "USER ";
+                                  break;
+                              case duetos::core::AuthRole::Guest:
+                                  role = "GUEST";
+                                  break;
+                              }
+                              char line[40];
+                              u32 li = 0;
+                              const char* w = v.username;
+                              while (*w != '\0' && li < 16)
+                                  line[li++] = *w++;
+                              while (li < 18)
+                                  line[li++] = ' ';
+                              for (u32 ri = 0; role[ri] != '\0' && li < sizeof(line) - 1; ++ri)
+                                  line[li++] = role[ri];
+                              line[li] = '\0';
+                              ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + 8, y, line, ink_fg, ink_bg);
+                          });
     }
     if (count == 0)
     {
-        ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + 8, y + 12, "(none)", ink_fg, ink_bg);
+        draw_scrolled_row(
+            80U, 12U,
+            [&](u32 y) { ChromeTextDraw(ChromeTextRole::Body, cx + kReadoutX + 8, y, "(none)", ink_muted, ink_bg); });
+    }
+
+    if (total_h > view_h && view_h > 8U && sw >= 8U)
+    {
+        const u32 sb_x = sx + sw - 3U;
+        FramebufferFillRect(sb_x, body_y0, 3U, view_h, surf.surface_recess);
+        u32 thumb_h = (view_h * view_h) / total_h;
+        if (thumb_h < 12U)
+            thumb_h = 12U;
+        if (thumb_h > view_h)
+            thumb_h = view_h;
+        const u32 thumb_y = body_y0 + ((max_scroll > 0U) ? ((view_h - thumb_h) * scroll_y) / max_scroll : 0U);
+        FramebufferFillRect(sb_x, thumb_y, 3U, thumb_h, surf.fg_dim);
     }
 }
 
@@ -714,8 +806,9 @@ void SettingsInit(WindowHandle handle)
 {
     g_state.handle = handle;
     duetos::drivers::video::WindowSetContentDraw(handle, DrawFn, nullptr);
+    duetos::drivers::video::WindowSetWheelHandler(handle, SettingsOnWheel);
 
-    // Six buttons stacked vertically along the left of the panel.
+    // Eleven buttons stacked vertically along the left of the panel.
     const auto& th = ThemeCurrent();
     const u32 normal = th.taskbar_tab_inactive;
     const u32 pressed = th.taskbar_accent;
@@ -813,6 +906,70 @@ void SettingsRegisterPanel(Panel p, PanelDrawFn draw, PanelKeyFn key)
     g_panels[idx].key = key;
 }
 
+void SettingsRegisterPanelInput(Panel p, PanelMouseFn mouse, PanelContentMetricsFn metrics)
+{
+    const u32 idx = static_cast<u32>(p);
+    if (idx >= static_cast<u32>(Panel::kCount))
+        return;
+    g_panels[idx].mouse = mouse;
+    g_panels[idx].metrics = metrics;
+}
+
+duetos::u32 SettingsPanelScrollY(Panel p)
+{
+    const u32 idx = static_cast<u32>(p);
+    if (idx >= static_cast<u32>(Panel::kCount))
+        return 0U;
+    return g_panel_scroll_y[idx];
+}
+
+void SettingsSetPanelScrollY(Panel p, duetos::u32 scroll_y)
+{
+    const u32 idx = static_cast<u32>(p);
+    if (idx >= static_cast<u32>(Panel::kCount))
+        return;
+    g_panel_scroll_y[idx] = scroll_y;
+}
+
+void SettingsOnWheel(duetos::i32 dz, duetos::u8 modifiers)
+{
+    if (dz == 0 || g_state.handle == kWindowInvalid)
+        return;
+    u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
+        return;
+    if (client_w == 0 || client_h == 0)
+        return;
+
+    u32 cur_x = 0, cur_y = 0;
+    duetos::drivers::video::CursorPosition(&cur_x, &cur_y);
+
+    // Wheel directly over the top tab strip switches smoothly across Settings tabs.
+    const u32 strip_x = (client_w > kReadoutX) ? (client_x + kReadoutX) : client_x;
+    if (cur_x >= strip_x && cur_x < client_x + client_w && cur_y >= client_y && cur_y < client_y + kTabStripH)
+    {
+        g_active_panel = StepSettingsTabByWheel(g_active_panel, dz);
+        return;
+    }
+
+    const u32 idx = static_cast<u32>(g_active_panel);
+    if (idx >= static_cast<u32>(Panel::kCount))
+        return;
+    u32 sx = 0, sy = 0, sw = 0, sh = 0;
+    ComputeSubPanelRect(client_x, client_y, client_w, client_h, &sx, &sy, &sw, &sh);
+    u32 total_h = 0, view_h = 0;
+    if (g_active_panel == Panel::General)
+    {
+        ComputeGeneralBodyMetrics(sh, &total_h, &view_h);
+    }
+    else if (g_panels[idx].metrics != nullptr)
+    {
+        g_panels[idx].metrics(sw, sh, &total_h, &view_h);
+    }
+    const bool fine = (modifiers & duetos::drivers::input::kKeyModShift) != 0U;
+    g_panel_scroll_y[idx] = StepSettingsPanelScrollY(g_panel_scroll_y[idx], total_h, view_h, dz, fine);
+}
+
 void SettingsSelfTest()
 {
     using duetos::arch::SerialWrite;
@@ -893,6 +1050,10 @@ void SettingsSelfTest()
     RefreshSettingsFooter();
     ok = ok && (g_footer_text[0] != '\0');
 
+    // Verify smooth tab-wheel stepping helper moves General -> Display -> General cleanly.
+    ok = ok && (StepSettingsTabByWheel(Panel::General, -1) == Panel::Display);
+    ok = ok && (StepSettingsTabByWheel(Panel::Display, 1) == Panel::General);
+
     g_active_panel = saved_panel;
 
     g_self_test_passed = ok;
@@ -924,6 +1085,7 @@ void SettingsMouseInput(u32 cx, u32 cy, u8 button_mask)
     if (client_w == 0 || client_h == 0)
         return;
     BindSettingsOnce();
+    ApplySettingsPalette();
     RebindSettingsBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
@@ -949,6 +1111,18 @@ void SettingsMouseInput(u32 cx, u32 cy, u8 button_mask)
         // tab strip and dragged off clears its Pressed flag.
         const Event u{EventKind::MouseUp, cx, cy, 0U, 0U};
         g_settings.DispatchEvent(u);
+    }
+
+    if (g_active_panel != Panel::General)
+    {
+        const PanelSlot& s = g_panels[static_cast<u32>(g_active_panel)];
+        if (s.mouse != nullptr)
+        {
+            u32 sx = 0, sy = 0, sw = 0, sh = 0;
+            ComputeSubPanelRect(client_x, client_y, client_w, client_h, &sx, &sy, &sw, &sh);
+            if (sw >= 24U && sh >= 24U)
+                s.mouse(sx, sy, sw, sh, cx, cy, press_edge, release_edge, left_down);
+        }
     }
 }
 
