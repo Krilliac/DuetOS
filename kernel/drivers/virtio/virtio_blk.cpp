@@ -550,6 +550,11 @@ constinit const duetos::drivers::storage::BlockOps kBlkOps = {
 
 } // namespace
 
+bool VirtioBlkIsAttached(pci::DeviceAddress addr)
+{
+    return g_blk.up && virtio_irq_contract::SameBdf(g_blk.layout.addr, addr);
+}
+
 bool VirtioBlkProbe(const VirtioPciLayout& L)
 {
     if (g_blk.up)

@@ -33,6 +33,17 @@ constexpr u64 kCcDeviceStatus = 0x14;
 constexpr u16 kPciCmdMmio = 1U << 1;
 constexpr u16 kPciCmdBusMaster = 1U << 2;
 
+struct CachedCapMapping
+{
+    u64 base_phys;
+    u64 bytes;
+    void* virt;
+};
+
+constexpr u32 kMaxCachedCapMappings = 64;
+constinit CachedCapMapping g_cap_cache[kMaxCachedCapMappings] = {};
+constinit u32 g_cap_cache_count = 0;
+
 volatile u8* MapCapRegion(pci::DeviceAddress addr, u8 bir, u32 offset, u32 length, u64* out_phys)
 {
     const pci::Bar bar = pci::PciReadBar(addr, bir);
@@ -41,14 +52,23 @@ volatile u8* MapCapRegion(pci::DeviceAddress addr, u8 bir, u32 offset, u32 lengt
     const u64 region_phys = bar.address + offset;
     *out_phys = region_phys;
     // MapMmio's alignment is page-granular; pad on both sides
-    // and return the offset pointer.
+    // and return the offset pointer. Cache mappings by (base_phys, bytes)
+    // so a driver-domain restart reuses existing MMIO arena VAs instead of
+    // burning the monotonic bump allocator.
     constexpr u64 kPageMask = 0xFFFu;
     const u64 base_phys = region_phys & ~kPageMask;
     const u64 leading = region_phys - base_phys;
     const u64 bytes = (leading + length + kPageMask) & ~kPageMask;
+    for (u32 i = 0; i < g_cap_cache_count; ++i)
+    {
+        if (g_cap_cache[i].base_phys == base_phys && g_cap_cache[i].bytes >= bytes && g_cap_cache[i].virt != nullptr)
+            return static_cast<volatile u8*>(g_cap_cache[i].virt) + leading;
+    }
     void* virt = mm::MapMmio(base_phys, bytes);
     if (virt == nullptr)
         return nullptr;
+    if (g_cap_cache_count < kMaxCachedCapMappings)
+        g_cap_cache[g_cap_cache_count++] = {base_phys, bytes, virt};
     return static_cast<volatile u8*>(virt) + leading;
 }
 

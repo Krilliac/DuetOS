@@ -1,9 +1,12 @@
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"
 
+#include "arch/x86_64/traps.h"
+#include "drivers/input/ps2kbd.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 
 /*
@@ -45,6 +48,7 @@ struct ConsoleState
     VirtioQueue txq;
     VirtioQueue rxq;
     sync::SpinLock vq_lock;
+    duetos::sched::WaitQueue rx_wait;
     mm::PhysAddr tx_buf_phys;
     u8* tx_buf_virt;
     mm::PhysAddr rx_buf_phys;
@@ -57,6 +61,7 @@ struct ConsoleState
 constinit ConsoleState g_console = {};
 inline constexpr u32 kTxBufLen = 256;
 inline constexpr u32 kRxBufLen = 256;
+inline constexpr u32 kConsoleRxPollTicks = 2;
 
 void DrainTxUsedLocked()
 {
@@ -83,11 +88,51 @@ void TryPopRxLocked()
 
 void VirtioConsoleIrqHandler()
 {
-    auto flags = sync::SpinLockAcquire(g_console.vq_lock);
-    ++g_console.irq_notifications;
-    DrainTxUsedLocked();
-    TryPopRxLocked();
-    sync::SpinLockRelease(g_console.vq_lock, flags);
+    {
+        auto flags = sync::SpinLockAcquire(g_console.vq_lock);
+        ++g_console.irq_notifications;
+        DrainTxUsedLocked();
+        TryPopRxLocked();
+        sync::SpinLockRelease(g_console.vq_lock, flags);
+    }
+    duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+}
+
+void VirtioConsoleRxEntry(void*)
+{
+    const u32 my_gen = VirtioModuleGeneration();
+    u8 prev_byte = 0;
+    while (g_console.up && g_console.rx_up && VirtioModuleGeneration() == my_gen)
+    {
+        u32 drained = 0;
+        u8 byte = 0;
+        while (drained < kRxBufLen && VirtioConsolePollByte(&byte))
+        {
+            ++drained;
+            // Coalesce CRLF into a single Enter key event.
+            if (byte == '\n' && prev_byte == '\r')
+            {
+                prev_byte = byte;
+                continue;
+            }
+            prev_byte = byte;
+            u16 keycode = 0;
+            if (virtio_irq_contract::TranslateConsoleRxByte(byte, &keycode))
+            {
+                duetos::drivers::input::KeyEvent ev{};
+                ev.code = keycode;
+                ev.modifiers = 0;
+                ev.is_release = false;
+                duetos::drivers::input::KeyboardInjectEvent(ev);
+            }
+        }
+        if (!g_console.up || !g_console.rx_up || VirtioModuleGeneration() != my_gen)
+            break;
+        if (g_console.irq_vector != 0)
+            (void)duetos::sched::WaitQueueBlockTimeout(&g_console.rx_wait, kConsoleRxPollTicks);
+        else
+            duetos::sched::SchedSleepTicks(kConsoleRxPollTicks);
+    }
 }
 
 } // namespace
@@ -178,10 +223,45 @@ bool VirtioConsoleProbe(const VirtioPciLayout& L)
     }
 
     g_console.up = true;
+    if (g_console.rx_up)
+        duetos::sched::SchedCreate(VirtioConsoleRxEntry, nullptr, "virtio-console-rx");
     KLOG_INFO_V("drivers/virtio/console", "attached (port 0)", static_cast<u64>(layout.num_queues));
     static const char kHello[] = "[duetos] virtio-console online\n";
     VirtioConsoleWrite(kHello, sizeof(kHello) - 1);
     return true;
+}
+
+void VirtioConsoleQuiesce()
+{
+    if (!g_console.up)
+        return;
+    g_console.up = false;
+    g_console.rx_up = false;
+    duetos::sched::WaitQueueWakeAll(&g_console.rx_wait);
+    if (g_console.irq_vector != 0)
+    {
+        duetos::arch::IrqInstall(g_console.irq_vector, nullptr);
+        g_console.irq_vector = 0;
+    }
+    VirtioPciParkUnclaimed(&g_console.layout);
+    VirtioQueueTeardown(&g_console.txq);
+    VirtioQueueTeardown(&g_console.rxq);
+    if (g_console.tx_buf_phys != mm::kNullFrame)
+    {
+        mm::FreeFrame(g_console.tx_buf_phys);
+        g_console.tx_buf_phys = mm::kNullFrame;
+        g_console.tx_buf_virt = nullptr;
+    }
+    if (g_console.rx_buf_phys != mm::kNullFrame)
+    {
+        mm::FreeFrame(g_console.rx_buf_phys);
+        g_console.rx_buf_phys = mm::kNullFrame;
+        g_console.rx_buf_virt = nullptr;
+    }
+    g_console.rx_consumed = 0;
+    g_console.rx_avail = 0;
+    g_console.tx_done = 0;
+    g_console.layout = {};
 }
 
 bool VirtioConsoleWrite(const char* buf, u32 len)

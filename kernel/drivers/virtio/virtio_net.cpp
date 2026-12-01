@@ -1060,6 +1060,15 @@ bool VirtioNetTransmit(const void* frame, u32 len)
     return SendFrame(g_net, frame, len);
 }
 
+bool VirtioNetIsStaged(pci::DeviceAddress addr)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_net.lifecycle_lock);
+    const bool staged =
+        g_net.transport_staged && contract::SameDeviceAddress(g_net.transport_fingerprint.address, addr);
+    sync::SpinLockRelease(g_net.lifecycle_lock, flags);
+    return staged;
+}
+
 bool VirtioNetQuiesce()
 {
     if ((arch::ReadRflags() & kInterruptEnable) == 0)

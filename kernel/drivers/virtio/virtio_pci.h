@@ -273,6 +273,11 @@ void VirtioQueuePublish(VirtioPciLayout* L, VirtioQueue* q, u16 desc_head);
 /// serialise on a driver-owned lock.
 bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len);
 
+/// Release the three physical frames (desc, avail, used) allocated by
+/// `VirtioQueueSetup` and reset `*q` to an unconfigured state. Caller must
+/// have quiesced the device (reset + BME off) before freeing DMA rings.
+void VirtioQueueTeardown(VirtioQueue* q);
+
 namespace virtio_irq_contract
 {
 
@@ -486,6 +491,154 @@ constexpr BalloonStepPlan ComputeBalloonStep(u32 target_pages, u32 current_pages
         .clamped_target = bounded_current,
         .reserve_floor = reserve_floor,
     };
+}
+
+// Multi-instance virtio-input slot table contract: allows up to 4 concurrent
+// virtio-input PCI functions (e.g. simultaneous virtio-keyboard + virtio-tablet
+// + virtio-mouse) to bind without colliding or cross-contaminating EV_ABS
+// tablet baselines.
+inline constexpr u32 kMaxVirtioInputDevices = 4;
+inline constexpr u32 kInvalidVirtioInputSlot = 0xFFFFFFFFu;
+
+struct InputDeviceSlot
+{
+    bool up;
+    bool stsq_up;
+    pci::DeviceAddress addr;
+    bool abs_seen_x;
+    bool abs_seen_y;
+    i32 last_abs_x;
+    i32 last_abs_y;
+    i32 ptr_dx;
+    i32 ptr_dy;
+    i32 ptr_dz;
+    u8 ptr_buttons;
+    bool ptr_dirty;
+    u8 last_led_mask;
+    u32 status_batches_sent;
+};
+
+struct InputMultiDeviceTable
+{
+    InputDeviceSlot slots[kMaxVirtioInputDevices];
+    u32 count;
+    u8 led_mask;
+};
+
+constexpr bool SameBdf(pci::DeviceAddress a, pci::DeviceAddress b)
+{
+    return a.bus == b.bus && a.device == b.device && a.function == b.function;
+}
+
+constexpr u32 AcquireInputSlot(InputMultiDeviceTable* table, pci::DeviceAddress addr, bool stsq_up)
+{
+    if (table == nullptr)
+        return kInvalidVirtioInputSlot;
+    for (u32 i = 0; i < kMaxVirtioInputDevices; ++i)
+    {
+        if (table->slots[i].up && SameBdf(table->slots[i].addr, addr))
+            return kInvalidVirtioInputSlot;
+    }
+    for (u32 i = 0; i < kMaxVirtioInputDevices; ++i)
+    {
+        if (!table->slots[i].up)
+        {
+            table->slots[i] = {};
+            table->slots[i].up = true;
+            table->slots[i].stsq_up = stsq_up;
+            table->slots[i].addr = addr;
+            table->slots[i].last_led_mask = table->led_mask;
+            ++table->count;
+            return i;
+        }
+    }
+    return kInvalidVirtioInputSlot;
+}
+
+constexpr void AccumulateInputAbs(InputDeviceSlot* slot, u16 axis_code, i32 value)
+{
+    if (slot == nullptr || !slot->up)
+        return;
+    if (axis_code == 0x00) // ABS_X
+    {
+        if (slot->abs_seen_x)
+        {
+            slot->ptr_dx += (value - slot->last_abs_x);
+            slot->ptr_dirty = true;
+        }
+        else
+        {
+            slot->abs_seen_x = true;
+        }
+        slot->last_abs_x = value;
+    }
+    else if (axis_code == 0x01) // ABS_Y
+    {
+        if (slot->abs_seen_y)
+        {
+            slot->ptr_dy += (value - slot->last_abs_y);
+            slot->ptr_dirty = true;
+        }
+        else
+        {
+            slot->abs_seen_y = true;
+        }
+        slot->last_abs_y = value;
+    }
+}
+
+constexpr u32 BroadcastInputLeds(InputMultiDeviceTable* table, u8 led_mask)
+{
+    if (table == nullptr)
+        return 0;
+    const u8 clean = static_cast<u8>(led_mask & kLedBitAllMask);
+    table->led_mask = clean;
+    u32 delivered = 0;
+    for (u32 i = 0; i < kMaxVirtioInputDevices; ++i)
+    {
+        if (table->slots[i].up && table->slots[i].stsq_up)
+        {
+            table->slots[i].last_led_mask = clean;
+            ++table->slots[i].status_batches_sent;
+            ++delivered;
+        }
+    }
+    return delivered;
+}
+
+// Translate a raw byte from virtio-console receiveq (`VirtioConsolePollByte`)
+// into a kernel KeyEvent code (`drivers::input::KeyCode` / printable ASCII).
+// Returns true when `byte` maps to an injectable key event, false for non-key
+// control bytes (e.g. bare LF immediately after CR or NUL).
+constexpr bool TranslateConsoleRxByte(u8 byte, u16* out_keycode)
+{
+    if (out_keycode == nullptr)
+        return false;
+    if (byte >= 0x20 && byte <= 0x7E)
+    {
+        *out_keycode = static_cast<u16>(byte);
+        return true;
+    }
+    switch (byte)
+    {
+    case '\r':
+    case '\n':
+        *out_keycode = 0x0A; // kKeyEnter
+        return true;
+    case '\b':
+    case 0x7F:
+        *out_keycode = 0x08; // kKeyBackspace
+        return true;
+    case '\t':
+        *out_keycode = 0x09; // kKeyTab
+        return true;
+    case 0x1B:
+        *out_keycode = 0x1B; // kKeyEsc
+        return true;
+    default:
+        *out_keycode = 0;
+        return false;
+    }
 }
 
 } // namespace virtio_irq_contract

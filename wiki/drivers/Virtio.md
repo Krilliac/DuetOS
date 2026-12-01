@@ -161,9 +161,12 @@ PCI class 3 (Console).
 - **Queues**: `receiveq` (0) + `transmitq` (1) for port 0, guarded by
   `vq_lock` for SMP/IRQ safety and routed to MSI-X entry 0 via
   `VirtioBindQueuesMsix` with polling fallback.
-- **Public API**: `VirtioConsoleWrite(const char* buf, u32 len)`,
-  `VirtioConsolePollByte(u8* out)` — used for host `-chardev`
-  diagnostic output and non-blocking host byte polling.
+- **Public API & RX keyboard bridge**: `VirtioConsoleWrite(const char* buf, u32 len)`,
+  `VirtioConsolePollByte(u8* out)` — when `receiveq` is online, a
+  generation-scoped `virtio-console-rx` task drains inbound host bytes via
+  `VirtioConsolePollByte`, translates them with
+  `virtio_irq_contract::TranslateConsoleRxByte`, and injects `KeyEvent`s
+  into `KeyboardInjectEvent`.
 
 GAP: only port 0 wired; multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`) is
 deferred.
@@ -224,13 +227,17 @@ PCI class 18 (Input).
   converted to relative deltas after anchoring on the first frame),
   and `BTN_*` mouse buttons flush as one `MousePacket` on `EV_SYN`
   through `MouseInjectPacket`.
-- **Completion**: `virtio-input-evt-poll` sleeps on `poll_wait` woken
-  by the MSI-X ISR (or 1-tick polling fallback when MSI-X is absent).
-- **Boot sentinel**: the device's `ID_NAME` config string is read
+- **Completion & multi-device support**: up to 4 concurrent
+  `virtio-input` PCI functions (`kMaxVirtioInputDevices = 4`, e.g.
+  simultaneous `virtio-keyboard` + `virtio-tablet` + `virtio-mouse`)
+  bind into isolated `InputState` slots with per-slot MSI-X IRQ handler
+  thunks (`kInputSlotIrqHandlers`) and per-device `EV_ABS` / `EV_REL`
+  accumulators. Each slot's generation-scoped `virtio-input-evt-poll`
+  task sleeps on its `poll_wait` queue woken by the MSI-X ISR (or 1-tick
+  polling fallback when MSI-X is absent). `VirtioInputSetLeds` fans LED
+  updates out to every attached slot with an active `statusq`.
+- **Boot sentinel**: each device's `ID_NAME` config string is read
   and logged (`attached (keyboard/pointer, eventq+statusq) name="…"`).
-
-GAP: single device — a second virtio-input function is rejected
-(matches virtio-console's v0 stance).
 
 ### virtio-gpu — Display
 
@@ -288,11 +295,16 @@ gate (`kCapFsRead` on `read()` against a virtio-blk-backed file,
 - **Config-change interrupts not consumed.** `msix_config` stays parked
   at `VIRTIO_MSI_NO_VECTOR` (`0xFFFF`); runtime capacity/target changes
   are read via explicit poll/reconcile calls.
+- **Driver domain (`"drivers/virtio"`).** Registered via
+  `KERNEL_INITCALL(Drivers, "drivers/virtio.module", ...)` in
+  `virtio.cpp`. `VirtioShutdown` bumps `VirtioModuleGeneration()` first
+  so `virtio-input` and `virtio-console` workers retire cleanly, parks
+  and releases queues/frames for `input`, `console`, `balloon`, and
+  `rng`, and reuses cached BAR capability MMIO mappings on re-init while
+  leaving live `vblk0` mounts and `"drivers/net"`-owned `virtio-net`
+  undisturbed.
 - **virtio-console single-port.** Multi-port (`VIRTIO_CONSOLE_F_MULTIPORT`)
   support pending.
-- **virtio-input single-instance.** One virtio-input function attaches
-  at a time; eventq (EV_KEY, EV_REL, EV_ABS) and statusq (EV_LED) are
-  both live.
 - **scsi / socket** detected and parked with `FAILED` + BME off; no
   class driver yet.
 

@@ -1,6 +1,7 @@
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"
 
+#include "arch/x86_64/traps.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -147,6 +148,23 @@ bool VirtioRngProbe(const VirtioPciLayout& L)
         g_rng.entropy_pulled = true;
     KLOG_INFO_V("drivers/virtio/rng", "attached", static_cast<u64>(g_rng.entropy_pulled ? 1 : 0));
     return true;
+}
+
+void VirtioRngQuiesce()
+{
+    if (!g_rng.q.up)
+        return;
+    if (g_rng.irq_vector != 0)
+    {
+        duetos::arch::IrqInstall(g_rng.irq_vector, nullptr);
+        g_rng.irq_vector = 0;
+    }
+    VirtioPciParkUnclaimed(&g_rng.layout);
+    VirtioQueueTeardown(&g_rng.q);
+    g_rng.layout = {};
+    g_rng.req_done = 0;
+    g_rng.completed_len = 0;
+    g_rng.entropy_pulled = false;
 }
 
 } // namespace duetos::drivers::virtio

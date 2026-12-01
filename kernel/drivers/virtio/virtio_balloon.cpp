@@ -1,6 +1,7 @@
 #include "drivers/virtio/virtio.h"
 #include "drivers/virtio/virtio_pci.h"
 
+#include "arch/x86_64/traps.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -273,6 +274,36 @@ bool VirtioBalloonProbe(const VirtioPciLayout& L)
     KLOG_INFO_2V("drivers/virtio/balloon", "attached", "num-pages-target", static_cast<u64>(num_pages), "actual",
                  static_cast<u64>(reconciled_actual != 0 ? reconciled_actual : actual));
     return true;
+}
+
+void VirtioBalloonQuiesce()
+{
+    if (!g_balloon.up)
+        return;
+    g_balloon.up = false;
+    if (g_balloon.irq_vector != 0)
+    {
+        duetos::arch::IrqInstall(g_balloon.irq_vector, nullptr);
+        g_balloon.irq_vector = 0;
+    }
+    VirtioPciParkUnclaimed(&g_balloon.layout);
+    for (u32 i = 0; i < g_balloon.held_count; ++i)
+    {
+        if (g_balloon.held_frames[i] != mm::kNullFrame)
+            mm::FreeFrame(g_balloon.held_frames[i]);
+        g_balloon.held_frames[i] = mm::kNullFrame;
+    }
+    g_balloon.held_count = 0;
+    VirtioQueueTeardown(&g_balloon.inflateq);
+    VirtioQueueTeardown(&g_balloon.deflateq);
+    if (g_balloon.pfn_buf_phys != mm::kNullFrame)
+    {
+        mm::FreeFrame(g_balloon.pfn_buf_phys);
+        g_balloon.pfn_buf_phys = mm::kNullFrame;
+        g_balloon.pfn_buf_virt = nullptr;
+    }
+    g_balloon.layout = {};
+    g_balloon.q_done = 0;
 }
 
 } // namespace duetos::drivers::virtio

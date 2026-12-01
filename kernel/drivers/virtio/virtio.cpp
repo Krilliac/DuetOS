@@ -1,7 +1,10 @@
 #include "drivers/virtio/virtio.h"
 
+#include "core/init.h"
 #include "drivers/pci/pci.h"
 #include "log/klog.h"
+#include "sched/sched.h"
+#include "security/driver_domain.h"
 
 namespace duetos::drivers::virtio
 {
@@ -9,7 +12,13 @@ namespace duetos::drivers::virtio
 namespace
 {
 VirtioStats g_stats = {};
+constinit u32 g_module_generation = 0;
 } // namespace
+
+u32 VirtioModuleGeneration()
+{
+    return __atomic_load_n(&g_module_generation, __ATOMIC_ACQUIRE);
+}
 
 VirtioStats GetStats()
 {
@@ -20,6 +29,7 @@ void VirtioInit()
 {
     if (g_stats.init_done)
         return;
+    g_stats = {};
     g_stats.init_done = true;
 
     const u64 n = pci::PciDeviceCount();
@@ -35,6 +45,21 @@ void VirtioInit()
         {
             KLOG_INFO_V("drivers/virtio", "skipping transitional device (modern transport only)",
                         static_cast<u64>(d.device_id));
+            continue;
+        }
+
+        const VirtioClass pre_cls = VirtioClassFromDeviceId(d.device_id);
+        const u16 pre_cls_idx = static_cast<u16>(pre_cls);
+        // Preserve already-mounted virtio-blk (`vblk0`) and `"drivers/net"`-owned
+        // virtio-net across a `drivers/virtio` domain restart so live VFS mounts
+        // and TCP/IP interfaces are not reset mid-flight.
+        if ((pre_cls == VirtioClass::kBlock && VirtioBlkIsAttached(d.addr)) ||
+            (pre_cls == VirtioClass::kNetwork && VirtioNetIsStaged(d.addr)))
+        {
+            ++g_stats.probed_total;
+            if (pre_cls_idx < 16)
+                ++g_stats.by_class[pre_cls_idx];
+            ++g_stats.attached;
             continue;
         }
 
@@ -99,5 +124,38 @@ void VirtioInit()
     KLOG_INFO_2V("drivers/virtio", "init complete", "probed", static_cast<u64>(g_stats.probed_total), "attached",
                  static_cast<u64>(g_stats.attached));
 }
+
+::duetos::core::Result<void> VirtioShutdown()
+{
+    // Bump generation first so polling tasks (virtio-input, virtio-console)
+    // observe their exit signal before queue memory is released.
+    __atomic_fetch_add(&g_module_generation, 1u, __ATOMIC_ACQ_REL);
+    VirtioInputQuiesce();
+    VirtioConsoleQuiesce();
+    VirtioBalloonQuiesce();
+    VirtioRngQuiesce();
+    g_stats.init_done = false;
+    return {};
+}
+
+namespace
+{
+
+::duetos::core::Result<void> RegisterVirtioModule()
+{
+    ::duetos::security::RegisterDriverDomain(
+        "drivers/virtio",
+        []() -> ::duetos::core::Result<void>
+        {
+            ::duetos::drivers::virtio::VirtioInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void> { return ::duetos::drivers::virtio::VirtioShutdown(); });
+    return {};
+}
+
+} // namespace
+
+KERNEL_INITCALL(Drivers, "drivers/virtio.module", RegisterVirtioModule)
 
 } // namespace duetos::drivers::virtio

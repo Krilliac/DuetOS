@@ -256,4 +256,17 @@ bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len)
     return true;
 }
 
+void VirtioQueueTeardown(VirtioQueue* q)
+{
+    if (q == nullptr)
+        return;
+    if (q->desc_phys != mm::kNullFrame)
+        mm::FreeFrame(q->desc_phys);
+    if (q->avail_phys != mm::kNullFrame)
+        mm::FreeFrame(q->avail_phys);
+    if (q->used_phys != mm::kNullFrame)
+        mm::FreeFrame(q->used_phys);
+    *q = {};
+}
+
 } // namespace duetos::drivers::virtio

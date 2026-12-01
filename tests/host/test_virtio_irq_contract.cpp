@@ -198,6 +198,65 @@ void TestVirtioBalloonPolicyBounds()
     EXPECT_EQ(deflate_step.clamped_target, 4u);
 }
 
+void TestMultiDeviceVirtioInputAndConsoleRx()
+{
+    InputMultiDeviceTable table{};
+    const drivers::pci::DeviceAddress kbd_bdf{0, 4, 0, 0};
+    const drivers::pci::DeviceAddress tab_bdf{0, 5, 0, 0};
+    const drivers::pci::DeviceAddress mouse_bdf{0, 6, 0, 0};
+    const drivers::pci::DeviceAddress extra_bdf{0, 7, 0, 0};
+    const drivers::pci::DeviceAddress overflow_bdf{0, 8, 0, 0};
+
+    // Simultaneous virtio-keyboard (with statusq) + virtio-tablet (eventq-only)
+    // both bind cleanly into distinct slots.
+    const u32 kbd_slot = AcquireInputSlot(&table, kbd_bdf, /*stsq_up=*/true);
+    const u32 tab_slot = AcquireInputSlot(&table, tab_bdf, /*stsq_up=*/false);
+    EXPECT_EQ(kbd_slot, 0u);
+    EXPECT_EQ(tab_slot, 1u);
+    EXPECT_EQ(table.count, 2u);
+
+    // Duplicate BDF is rejected.
+    EXPECT_EQ(AcquireInputSlot(&table, kbd_bdf, true), kInvalidVirtioInputSlot);
+
+    // Up to kMaxVirtioInputDevices (4) functions attach; 5th is rejected.
+    EXPECT_EQ(AcquireInputSlot(&table, mouse_bdf, true), 2u);
+    EXPECT_EQ(AcquireInputSlot(&table, extra_bdf, false), 3u);
+    EXPECT_EQ(AcquireInputSlot(&table, overflow_bdf, false), kInvalidVirtioInputSlot);
+
+    // Per-device EV_ABS tablet baseline on tab_slot (slot 1) is isolated from
+    // kbd_slot (slot 0).
+    AccumulateInputAbs(&table.slots[tab_slot], 0x00, 500);
+    AccumulateInputAbs(&table.slots[tab_slot], 0x01, 300);
+    EXPECT_FALSE(table.slots[tab_slot].ptr_dirty);
+    AccumulateInputAbs(&table.slots[tab_slot], 0x00, 525);
+    AccumulateInputAbs(&table.slots[tab_slot], 0x01, 290);
+    EXPECT_TRUE(table.slots[tab_slot].ptr_dirty);
+    EXPECT_EQ(table.slots[tab_slot].ptr_dx, 25);
+    EXPECT_EQ(table.slots[tab_slot].ptr_dy, -10);
+    EXPECT_FALSE(table.slots[kbd_slot].abs_seen_x);
+    EXPECT_EQ(table.slots[kbd_slot].ptr_dx, 0);
+
+    // LED broadcast fans out to every attached device with stsq_up == true
+    // (slots 0 and 2).
+    EXPECT_EQ(BroadcastInputLeds(&table, kLedBitCapsLock | kLedBitNumLock), 2u);
+    EXPECT_EQ(table.slots[kbd_slot].last_led_mask, static_cast<u8>(kLedBitCapsLock | kLedBitNumLock));
+    EXPECT_EQ(table.slots[kbd_slot].status_batches_sent, 1u);
+    EXPECT_EQ(table.slots[tab_slot].status_batches_sent, 0u);
+    EXPECT_EQ(table.slots[2].status_batches_sent, 1u);
+
+    // Virtio-console receiveq byte -> KeyEvent translation.
+    u16 kc = 0;
+    EXPECT_TRUE(TranslateConsoleRxByte('x', &kc));
+    EXPECT_EQ(kc, static_cast<u16>('x'));
+    EXPECT_TRUE(TranslateConsoleRxByte('\r', &kc));
+    EXPECT_EQ(kc, 0x0Au);
+    EXPECT_TRUE(TranslateConsoleRxByte(0x7F, &kc));
+    EXPECT_EQ(kc, 0x08u);
+    EXPECT_TRUE(TranslateConsoleRxByte(0x1B, &kc));
+    EXPECT_EQ(kc, 0x1Bu);
+    EXPECT_FALSE(TranslateConsoleRxByte(0x00, &kc));
+}
+
 } // namespace
 
 int main()
@@ -206,5 +265,6 @@ int main()
     TestMissedIrqChunkWakeupRecovery();
     TestVirtioInputStatusqLedContract();
     TestVirtioBalloonPolicyBounds();
+    TestMultiDeviceVirtioInputAndConsoleRx();
     return ::duetos_host_test::finish_main("virtio_irq_contract");
 }
