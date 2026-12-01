@@ -1697,12 +1697,14 @@ void KbdReaderTask(void*)
             duetos::drivers::video::CompositorUnlock();
         }
 
-        // Browser multi-tab & reload shortcuts: Ctrl+T (new tab),
+        // Browser multi-tab, reload & Library shortcuts: Ctrl+T (new tab),
         // Ctrl+W (close tab), Ctrl+Tab / Ctrl+Shift+Tab (cycle tabs),
-        // Ctrl+R (reload). Active-window gated to Browser.
+        // Ctrl+R (reload), Ctrl+B (Bookmarks), Ctrl+H (History),
+        // Ctrl+J (Downloads). Active-window gated to Browser.
         if (ctrl && !alt &&
             ((!shift && (ev.code == 't' || ev.code == 'T' || ev.code == 'w' || ev.code == 'W' || ev.code == 'r' ||
-                         ev.code == 'R')) ||
+                         ev.code == 'R' || ev.code == 'b' || ev.code == 'B' || ev.code == 'h' || ev.code == 'H' ||
+                         ev.code == 'j' || ev.code == 'J')) ||
              ev.code == kKeyTab))
         {
             duetos::drivers::video::CompositorLock();
@@ -2425,10 +2427,7 @@ void KbdReaderTask(void*)
             if (active != duetos::drivers::video::kWindowInvalid)
             {
                 // Non-ASCII navigation & Escape keys — routed per app.
-                // HOOK SEAM (@win32-pe32-eng): once files.h exports FilesRenameSelected(),
-                // route bare F2 here (or handle kKeyF2 inside FilesFeedKey):
-                //   if (!ctrl && !alt && !shift && ev.code == kKeyF2)
-                //       app_consumed = duetos::apps::files::FilesRenameSelected();
+                // Bare F2 routes via FilesFeedKey(kKeyF2) -> FilesRenameSelected().
                 if (active == duetos::apps::files::FilesWindow() &&
                     (ev.code == kKeyEsc || ev.code == kKeyArrowUp || ev.code == kKeyArrowDown || ev.code == kKeyHome ||
                      ev.code == kKeyEnd || ev.code == kKeyPageUp || ev.code == kKeyPageDown || ev.code == kKeyDelete ||
@@ -3595,15 +3594,28 @@ void MouseReaderTask(void*)
                     duetos::drivers::video::CalendarOpen(ax, ay);
                     SerialWrite("[ui] calendar open\n");
                 }
+                need_compose = true;
                 menu_handled = true;
             }
         }
 
-        // Clicking outside an open calendar dismisses it.
-        if (press_edge && !menu_handled && duetos::drivers::video::CalendarIsOpen() &&
-            !duetos::drivers::video::CalendarContains(cx, cy))
+        // Clicking inside an open calendar drives `<`/`>` month stepping
+        // and header click-to-today; clicking outside dismisses it.
+        if (press_edge && !menu_handled && duetos::drivers::video::CalendarIsOpen())
         {
-            duetos::drivers::video::CalendarClose();
+            if (duetos::drivers::video::CalendarContains(cx, cy))
+            {
+                if (duetos::drivers::video::CalendarOnPress(cx, cy))
+                {
+                    need_compose = true;
+                }
+                menu_handled = true;
+            }
+            else
+            {
+                duetos::drivers::video::CalendarClose();
+                need_compose = true;
+            }
         }
 
         // Desktop icons — double-click on a bare-desktop icon raises its
@@ -3732,6 +3744,30 @@ void MouseReaderTask(void*)
             duetos::drivers::video::TaskbarVolumeBounds(&vx, &vy, &vw, &vh);
             const bool over_vol = (vw > 0) && cx >= vx && cx < vx + vw && cy >= vy && cy < vy + vh;
 
+            if (duetos::drivers::video::VolumeFlyoutIsDragging())
+            {
+                if (release_edge || !left_down)
+                {
+                    duetos::drivers::video::VolumeFlyoutEndDrag();
+                }
+                else
+                {
+                    duetos::drivers::video::VolumeFlyoutUpdateDrag(cx);
+                }
+                need_compose = true;
+                menu_handled = true;
+            }
+
+            if (p.dz != 0 && !menu_handled && duetos::drivers::video::VolumeFlyoutIsOpen() &&
+                duetos::drivers::video::VolumeFlyoutContains(cx, cy))
+            {
+                if (duetos::drivers::video::VolumeFlyoutOnWheel(static_cast<duetos::i32>(p.dz)))
+                {
+                    need_compose = true;
+                }
+                menu_handled = true;
+            }
+
             if (over_vol && p.dz != 0 && !menu_handled)
             {
                 duetos::i32 next = static_cast<duetos::i32>(audio::AudioGetMasterVolume()) + (p.dz > 0 ? 5 : -5);
@@ -3768,7 +3804,7 @@ void MouseReaderTask(void*)
                 }
                 else if (duetos::drivers::video::VolumeFlyoutSliderContains(cx, cy))
                 {
-                    duetos::drivers::video::VolumeFlyoutSetFromX(cx);
+                    duetos::drivers::video::VolumeFlyoutBeginDrag(cx);
                 }
                 need_compose = true;
                 menu_handled = true;
@@ -4274,7 +4310,8 @@ void MouseReaderTask(void*)
         // re-route to WM_CLOSE (already handled below).
         if (!drag.active && !menu_handled && !duetos::drivers::video::AltTabHudIsOpen() &&
             !duetos::drivers::video::QuickLauncherIsOpen() && !duetos::drivers::video::TaskbarContains(cx, cy) &&
-            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy))
+            !duetos::drivers::video::MenuIsOpen() && !duetos::drivers::video::CalendarContains(cx, cy) &&
+            !duetos::drivers::video::VolumeFlyoutContains(cx, cy) && !duetos::drivers::video::VolumeFlyoutIsDragging())
         {
             const auto captured = duetos::drivers::video::WindowGetCapture();
             const auto pe_hit = (captured != duetos::drivers::video::kWindowInvalid)
