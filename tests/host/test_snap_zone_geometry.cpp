@@ -16,7 +16,9 @@
 using duetos::u32;
 using duetos::drivers::video::ComputeCenteredWindowRect;
 using duetos::drivers::video::ComputeDragRestorePlacement;
+using duetos::drivers::video::ComputeSnapBottomHalfRect;
 using duetos::drivers::video::ComputeSnapPreviewVisualRect;
+using duetos::drivers::video::ComputeSnapTopHalfRect;
 using duetos::drivers::video::ComputeSnapWorkArea;
 using duetos::drivers::video::ComputeSnapZoneRect;
 using duetos::drivers::video::DragExceedsThreshold;
@@ -126,6 +128,20 @@ int main()
         EXPECT_EQ(br.x, bl.w);
 
         EXPECT_TRUE(SnapRectEquals(ComputeSnapZoneRect(SnapTargetZone::None, odd_wa), SnapRect{0u, 0u, 0u, 0u}));
+
+        const SnapRect top_half = ComputeSnapTopHalfRect(odd_wa);
+        const SnapRect bot_half = ComputeSnapBottomHalfRect(odd_wa);
+        EXPECT_EQ(top_half.x, 0u);
+        EXPECT_EQ(top_half.y, 0u);
+        EXPECT_EQ(top_half.w, odd_wa.w);
+        EXPECT_EQ(top_half.h, 350u);
+        EXPECT_EQ(bot_half.x, 0u);
+        EXPECT_EQ(bot_half.y, 350u);
+        EXPECT_EQ(bot_half.w, odd_wa.w);
+        EXPECT_EQ(bot_half.h, 351u);
+        EXPECT_EQ(top_half.h + bot_half.h, odd_wa.h);
+        EXPECT_TRUE(SnapRectEquals(ComputeSnapTopHalfRect(SnapRect{0u, 0u, 0u, 0u}), SnapRect{0u, 0u, 0u, 0u}));
+        EXPECT_TRUE(SnapRectEquals(ComputeSnapBottomHalfRect(SnapRect{0u, 0u, 0u, 0u}), SnapRect{0u, 0u, 0u, 0u}));
 
         // Frosted-glass preview inset keeps border & corner rounding inside work area.
         const SnapRect vis_left = ComputeSnapPreviewVisualRect(left_r, kSnapPreviewInsetPx);

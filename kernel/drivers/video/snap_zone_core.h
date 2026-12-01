@@ -92,6 +92,27 @@ struct SnapRect
     }
 }
 
+/// Compute the top-half window rect for `WindowSnapTop`.
+[[nodiscard]] constexpr SnapRect ComputeSnapTopHalfRect(const SnapRect& wa)
+{
+    if (wa.w == 0u || wa.h == 0u)
+    {
+        return SnapRect{0u, 0u, 0u, 0u};
+    }
+    return SnapRect{wa.x, wa.y, wa.w, wa.h / 2u};
+}
+
+/// Compute the bottom-half window rect for `WindowSnapBottom`, absorbing any odd row.
+[[nodiscard]] constexpr SnapRect ComputeSnapBottomHalfRect(const SnapRect& wa)
+{
+    if (wa.w == 0u || wa.h == 0u)
+    {
+        return SnapRect{0u, 0u, 0u, 0u};
+    }
+    const u32 half_h = wa.h / 2u;
+    return SnapRect{wa.x, wa.y + half_h, wa.w, wa.h - half_h};
+}
+
 /// Inset a snap target rect symmetrically so Aurora frosted preview corners,
 /// specular hairlines, and borders render cleanly inside the work area.
 [[nodiscard]] constexpr SnapRect ComputeSnapPreviewVisualRect(const SnapRect& target,

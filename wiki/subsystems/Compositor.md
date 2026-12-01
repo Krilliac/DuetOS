@@ -145,7 +145,7 @@ Keyboard shortcuts for the same operations:
 | `Ctrl+Alt+Left` | Snap-left half (`WindowSnapLeft`) |
 | `Ctrl+Alt+Right` | Snap-right half (`WindowSnapRight`) |
 | `Ctrl+Alt+Up` | Maximise active |
-| `Ctrl+Alt+Down` | Restore (if maximised) or minimise |
+| `Ctrl+Alt+Down` | Restore (if maximised or snapped) or minimise |
 | `Ctrl+Alt+C` | Centre active window inside work area (`WindowCenterInWorkArea`) |
 | `Ctrl+Alt+Shift+C` | Toggle emergency framebuffer console overlay visibility |
 

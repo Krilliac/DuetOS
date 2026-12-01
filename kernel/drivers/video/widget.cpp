@@ -1991,6 +1991,18 @@ static_assert(static_cast<u8>(SnapZone::TopRight) == static_cast<u8>(SnapTargetZ
 static_assert(static_cast<u8>(SnapZone::BottomLeft) == static_cast<u8>(SnapTargetZone::BottomLeft));
 static_assert(static_cast<u8>(SnapZone::BottomRight) == static_cast<u8>(SnapTargetZone::BottomRight));
 
+void FinishNonMinimizeAnimation(RegisteredWindow& w)
+{
+    if (w.anim_active && w.anim_post_action == 0u)
+    {
+        w.chrome.x = w.anim_target_x;
+        w.chrome.y = w.anim_target_y;
+        w.chrome.w = w.anim_target_w;
+        w.chrome.h = w.anim_target_h;
+        w.anim_active = false;
+    }
+}
+
 void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
 {
     if (!w.maximized && !w.snapped && w.chrome.w > 0u && w.chrome.h > 0u)
@@ -2002,18 +2014,23 @@ void SnapshotRestorableBoundsIfNormal(RegisteredWindow& w)
     }
 }
 
-void FinishNonMinimizeAnimation(RegisteredWindow& w)
-{
-    if (w.anim_active && w.anim_post_action == 0u)
-    {
-        w.anim_active = false;
-    }
-}
-
 SnapRect CurrentWorkAreaRect()
 {
     const auto info = FramebufferGet();
     return ComputeSnapWorkArea(info.width, info.height, TaskbarHeight());
+}
+
+void WindowSnapToRect(WindowHandle h, const SnapRect& rect)
+{
+    if (!WindowValid(h) || rect.w == 0u || rect.h == 0u)
+    {
+        return;
+    }
+    FinishNonMinimizeAnimation(g_windows[h]);
+    SnapshotRestorableBoundsIfNormal(g_windows[h]);
+    g_windows[h].maximized = false;
+    g_windows[h].snapped = true;
+    WindowAnimate(h, rect.x, rect.y, rect.w, rect.h, kWindowAnimDefaultTicks);
 }
 
 void WindowSnapToZone(WindowHandle h, SnapTargetZone zone)
@@ -2022,12 +2039,7 @@ void WindowSnapToZone(WindowHandle h, SnapTargetZone zone)
     {
         return;
     }
-    SnapshotRestorableBoundsIfNormal(g_windows[h]);
-    const SnapRect rect = ComputeSnapZoneRect(zone, CurrentWorkAreaRect());
-    g_windows[h].maximized = false;
-    g_windows[h].snapped = true;
-    FinishNonMinimizeAnimation(g_windows[h]);
-    WindowAnimate(h, rect.x, rect.y, rect.w, rect.h, kWindowAnimDefaultTicks);
+    WindowSnapToRect(h, ComputeSnapZoneRect(zone, CurrentWorkAreaRect()));
 }
 
 } // namespace
@@ -2038,6 +2050,7 @@ void WindowMaximize(WindowHandle h)
         return;
     if (g_windows[h].maximized)
         return; // idempotent — preserve the original snapshot
+    FinishNonMinimizeAnimation(g_windows[h]);
     SnapshotRestorableBoundsIfNormal(g_windows[h]);
     const SnapRect wa = CurrentWorkAreaRect();
     // Flag the state-change immediately so observers
@@ -2046,7 +2059,6 @@ void WindowMaximize(WindowHandle h)
     // walks chrome.x/y/w/h to the target rect over ~100 ms.
     g_windows[h].maximized = true;
     g_windows[h].snapped = false;
-    FinishNonMinimizeAnimation(g_windows[h]);
     WindowAnimate(h, wa.x, wa.y, wa.w, wa.h, kWindowAnimDefaultTicks);
 }
 
@@ -2117,20 +2129,12 @@ void WindowSnapRight(WindowHandle h)
 
 void WindowSnapTop(WindowHandle h)
 {
-    WindowSnapToZone(h, SnapTargetZone::Maximize);
+    WindowSnapToRect(h, ComputeSnapTopHalfRect(CurrentWorkAreaRect()));
 }
 
 void WindowSnapBottom(WindowHandle h)
 {
-    if (!WindowValid(h))
-        return;
-    SnapshotRestorableBoundsIfNormal(g_windows[h]);
-    const SnapRect wa = CurrentWorkAreaRect();
-    const u32 half = wa.h / 2u;
-    g_windows[h].maximized = false;
-    g_windows[h].snapped = true;
-    FinishNonMinimizeAnimation(g_windows[h]);
-    WindowAnimate(h, wa.x, wa.y + half, wa.w, wa.h - half, kWindowAnimDefaultTicks);
+    WindowSnapToRect(h, ComputeSnapBottomHalfRect(CurrentWorkAreaRect()));
 }
 
 // Quarter-screen corner snaps. Same WorkArea reserve as the

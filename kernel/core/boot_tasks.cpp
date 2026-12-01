@@ -2241,7 +2241,8 @@ void KbdReaderTask(void*)
                 }
                 else
                 {
-                    if (duetos::drivers::video::WindowIsMaximized(active))
+                    if (duetos::drivers::video::WindowIsMaximized(active) ||
+                        duetos::drivers::video::WindowIsSnapped(active))
                     {
                         duetos::drivers::video::WindowRestore(active);
                         SerialWrite("[ui] restore\n");
