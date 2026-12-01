@@ -109,10 +109,14 @@ __declspec(dllexport) NO_BUILTIN_MEMOPS void* memchr(const void* ptr, int c, siz
  * The two-pass dispatch + unwind engine lives in ntdll. This file
  * supplies the MSVC C++ personality + throw entry on top of it:
  *
- * - __CxxFrameHandler3 / __CxxFrameHandler4 — REAL FH3 personality
+ * - __CxxFrameHandler3 — REAL FH3 personality
  *   (FuncInfo/ip2state/try/catch decode, type match, destructor
- *   unwind, catch funclet). See the block below for the algorithm
- *   and bounded GAPs.
+ *   unwind, catch funclet).
+ * - __CxxFrameHandler4 — REAL FH4 personality using
+ *   `fh4_decode.h` (compressed FuncInfo4/UWMap4/TryBlockMap4/
+ *   HandlerMap4/IPtoStateMap4/SepIPtoStateMap4 varints, DtorWithObj/
+ *   DtorWithPtrToObj/RVA unwinds, continuation-index resolution, and
+ *   PE span/executable bounds via `pe_unwind_bounds.h`).
  *
  * - _CxxThrowException — builds the C++ EXCEPTION_RECORD
  *   (0xE06D7363) and enters ntdll's NtRaiseException dispatcher.
@@ -161,9 +165,7 @@ __declspec(dllexport) NO_BUILTIN_MEMOPS void* memchr(const void* ptr, int c, siz
  * (only trivial memcpy / by-reference / by-pointer in v0); strict
  * ordering of *inner-frame* destructors vs. the catch body when a
  * throw crosses C++ frames that themselves have destructors (the
- * common scalar / single-cross case is correct); the FH4
- * compressed FuncInfo encoding (FH4 falls back to FH3 decode and
- * only works for the uncompressed subset); ESTypeList /
+ * common scalar / single-cross case is correct); ESTypeList /
  * exception-spec.
  *
  * STUB: rethrow. A bare `throw;` compiles to
@@ -178,6 +180,9 @@ __declspec(dllexport) NO_BUILTIN_MEMOPS void* memchr(const void* ptr, int c, siz
  * funclet belongs to; wiring it needs the funclet-to-tryblock link
  * threaded through the dispatch, not just a saved object.
  * ------------------------------------------------------------------ */
+
+#include "../common/pe_unwind_bounds.h"
+#include "fh4_decode.h"
 
 #define CXX_EXCEPTION 0xE06D7363u
 #define CXX_FRAME_MAGIC_VC8 0x19930522u
@@ -335,7 +340,13 @@ static int cxx_streq(const char* a, const char* b)
  * separately printable from `cb->handler`. Gated on a static "first
  * throw" guard so a steady-state PE that throws repeatedly doesn't
  * flood the log. */
+/* Gated on DUETOS_CXXEH_DBG so steady-state boots never emit
+ * `[cxxeh-dbg]` serial/debug-print noise on normal exceptions. */
+#ifdef DUETOS_CXXEH_DBG
 static int s_cxxeh_dbg_armed = 1;
+#else
+static int s_cxxeh_dbg_armed = 0;
+#endif
 
 static void cxxeh_dbg_emit(const char* s)
 {
@@ -405,21 +416,21 @@ static int cxx_state_from_ip(u64_ image_base, const cxx_function_descr* d, u64_ 
 }
 
 /* Does the thrown object (throw_info, RVAs vs `throw_base`) satisfy
- * the catch `cb` (type_info RVA vs the handler module `image_base`)?
- * catch(...) (type_info==0) always matches; otherwise exact mangled
- * name against any CatchableType (the array already enumerates base
- * classes, so derived→base catch works). */
-static const catchable_type* cxx_match_type(u64_ image_base, const catchblock_info* cb, u64_ throw_base,
-                                            const throw_info* ti)
+ * `type_info_rva` vs the handler module `image_base`?
+ * catch(...) (type_info_rva == 0) always matches; otherwise exact
+ * mangled name against any CatchableType (the array already enumerates
+ * base classes, so derived->base catch works). */
+static const catchable_type* cxx_match_type_rva(u64_ image_base, i32_ type_info_rva, u64_ throw_base,
+                                                const throw_info* ti)
 {
-    if (cb->type_info == 0)
+    if (type_info_rva == 0)
     {
         static catchable_type any = {0, 0, 0, 0, 0, 0, 0};
         return &any; /* catch(...) — no object typing */
     }
     if (ti == (const throw_info*)0 || ti->catchable_types == 0)
         return (const catchable_type*)0;
-    const type_descriptor* want = (const type_descriptor*)(image_base + (u32_)cb->type_info);
+    const type_descriptor* want = (const type_descriptor*)(image_base + (u32_)type_info_rva);
     const catchable_type_array* cta = (const catchable_type_array*)(throw_base + (u32_)ti->catchable_types);
     for (int i = 0; i < cta->count; ++i)
     {
@@ -429,6 +440,95 @@ static const catchable_type* cxx_match_type(u64_ image_base, const catchblock_in
             return ct;
     }
     return (const catchable_type*)0;
+}
+
+static const catchable_type* cxx_match_type(u64_ image_base, const catchblock_info* cb, u64_ throw_base,
+                                            const throw_info* ti)
+{
+    return cxx_match_type_rva(image_base, cb->type_info, throw_base, ti);
+}
+
+/* Bind the caught object into `frame + cb->disp_catch_obj`. Shared by FH3 and FH4. */
+static void cxx_bind_catch_object(u64_ frame, const catchblock_info* cb, const catchable_type* ct, void* thrown_obj)
+{
+    if (cb->disp_catch_obj == 0)
+        return;
+    void** slot = (void**)(frame + (u32_)cb->disp_catch_obj);
+    if ((cb->adjectives & HT_IS_REFERENCE) != 0)
+    {
+        *slot = thrown_obj;
+    }
+    else if (cb->type_info != 0 && ct->size != 0 && ct->copy_ctor == 0)
+    {
+        /* by value, trivially copyable */
+        unsigned char* dstb = (unsigned char*)slot;
+        const unsigned char* srcb = (const unsigned char*)thrown_obj;
+        for (int k = 0; k < ct->size; ++k)
+            dstb[k] = srcb[k];
+    }
+    else
+    {
+        /* Non-trivial by-value construction remains a bounded GAP until copy-ctor funclets are wired. */
+        *slot = thrown_obj;
+    }
+}
+
+static void* cxx_exec_catch_funclet(u64_ image_base, u64_ frame, i32_ handler_rva, CXX_DISPATCHER_CONTEXT* disp)
+{
+    void* funclet = (void*)(image_base + (u32_)handler_rva);
+
+    /* Gated diagnostic — disabled unless DUETOS_CXXEH_DBG is compiled in. */
+    const int dbg_this_dispatch = s_cxxeh_dbg_armed;
+    if (dbg_this_dispatch)
+    {
+        s_cxxeh_dbg_armed = 0;
+        char buf[80];
+        cxxeh_dbg_emit("[cxxeh-dbg] catch dispatch (first throw)\n");
+        buf[0] = 'i';
+        buf[1] = 'b';
+        buf[2] = '=';
+        cxxeh_dbg_hex64(buf + 3, (unsigned long long)image_base);
+        buf[19] = '\n';
+        buf[20] = '\0';
+        cxxeh_dbg_emit(buf);
+        buf[0] = 'h';
+        buf[1] = 'r';
+        buf[2] = '=';
+        cxxeh_dbg_hex64(buf + 3, (unsigned long long)(unsigned int)handler_rva);
+        buf[19] = '\n';
+        buf[20] = '\0';
+        cxxeh_dbg_emit(buf);
+        buf[0] = 'f';
+        buf[1] = 'u';
+        buf[2] = '=';
+        cxxeh_dbg_hex64(buf + 3, (unsigned long long)funclet);
+        buf[19] = '\n';
+        buf[20] = '\0';
+        cxxeh_dbg_emit(buf);
+        buf[0] = 'd';
+        buf[1] = 'i';
+        buf[2] = '=';
+        cxxeh_dbg_hex64(buf + 3, (unsigned long long)disp);
+        buf[19] = '\n';
+        buf[20] = '\0';
+        cxxeh_dbg_emit(buf);
+    }
+
+    void* cont = cxx_call_funclet(funclet, frame);
+
+    if (dbg_this_dispatch)
+    {
+        char buf[80];
+        buf[0] = 'c';
+        buf[1] = 'o';
+        buf[2] = '=';
+        cxxeh_dbg_hex64(buf + 3, (unsigned long long)cont);
+        buf[19] = '\n';
+        buf[20] = '\0';
+        cxxeh_dbg_emit(buf);
+    }
+
+    return cont;
 }
 
 static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec, u64_ frame, void* ctx,
@@ -481,116 +581,225 @@ static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec,
             }
 
             /* Found the handler. Binding kind comes from HandlerType
-             * adjectives, not CatchableType properties:
-             * HT_IsReference says the catch variable is a reference,
-             * while CT_IsSimpleType only describes the thrown type.
-             * Confusing them swaps `catch (int)` and `catch (T&)`. */
-            if (cb->disp_catch_obj != 0)
-            {
-                void** slot = (void**)(frame + (u32_)cb->disp_catch_obj);
-                if ((cb->adjectives & HT_IS_REFERENCE) != 0)
-                {
-                    *slot = thrown_obj;
-                }
-                else if (cb->type_info != 0 && ct->size != 0 && ct->copy_ctor == 0)
-                {
-                    /* by value, trivially copyable */
-                    unsigned char* dstb = (unsigned char*)slot;
-                    const unsigned char* srcb = (const unsigned char*)thrown_obj;
-                    for (int k = 0; k < ct->size; ++k)
-                        dstb[k] = srcb[k];
-                }
-                else
-                {
-                    /* Non-trivial by-value construction remains a
-                     * bounded GAP until copy-ctor funclets are wired. */
-                    *slot = thrown_obj;
-                }
-            }
+             * adjectives, not CatchableType properties. */
+            cxx_bind_catch_object(frame, cb, ct, thrown_obj);
 
             /* Crossed frames are already unwound. Unwind the target
              * frame down to the selected try, then enter the catch. */
             cxx_local_unwind(image_base, d, frame, cur_state, tb[t].start_level - 1);
 
-            void* funclet = (void*)(image_base + (u32_)cb->handler);
-
-            /* Gated diagnostic — fires once on the first throw so a
-             * future T6-05-fault-#2 investigation can read the four
-             * load-bearing values straight off the boot log without
-             * re-instrumenting. The expected shapes:
-             *   image_base   = the catch-site module's load address
-             *                  (non-zero); a 0 here IS the bug.
-             *   cb->handler  = the catch funclet's RVA (small u32).
-             *   funclet      = image_base + cb->handler — absolute
-             *                  VA in the catch-site module's .text.
-             *                  If this equals cb->handler, image_base
-             *                  was 0 and the call would fault at a
-             *                  bare RVA in .rdata (the reported 0x23d8). */
-            const int dbg_this_dispatch = s_cxxeh_dbg_armed;
-            if (dbg_this_dispatch)
-            {
-                s_cxxeh_dbg_armed = 0;
-                char buf[80];
-                cxxeh_dbg_emit("[cxxeh-dbg] catch dispatch (first throw)\n");
-                /* "ib=<hex16>\n" — 21 bytes incl. NUL. */
-                buf[0] = 'i';
-                buf[1] = 'b';
-                buf[2] = '=';
-                cxxeh_dbg_hex64(buf + 3, (unsigned long long)image_base);
-                buf[19] = '\n';
-                buf[20] = '\0';
-                cxxeh_dbg_emit(buf);
-                buf[0] = 'h';
-                buf[1] = 'r';
-                buf[2] = '=';
-                cxxeh_dbg_hex64(buf + 3, (unsigned long long)(unsigned int)cb->handler);
-                buf[19] = '\n';
-                buf[20] = '\0';
-                cxxeh_dbg_emit(buf);
-                buf[0] = 'f';
-                buf[1] = 'u';
-                buf[2] = '=';
-                cxxeh_dbg_hex64(buf + 3, (unsigned long long)funclet);
-                buf[19] = '\n';
-                buf[20] = '\0';
-                cxxeh_dbg_emit(buf);
-                buf[0] = 'd';
-                buf[1] = 'i';
-                buf[2] = '=';
-                cxxeh_dbg_hex64(buf + 3, (unsigned long long)disp);
-                buf[19] = '\n';
-                buf[20] = '\0';
-                cxxeh_dbg_emit(buf);
-            }
-
-            void* cont = cxx_call_funclet(funclet, frame);
-
-            if (dbg_this_dispatch)
-            {
-                /* Closes the one-shot block above: the post-funclet
-                 * continuation. If the funclet faulted (jumped to a
-                 * bare RVA), we never reach this line — the absence
-                 * of `[cxxeh-dbg] co=` in the log AFTER the `fu=`
-                 * line confirms `call *funclet` was the fault site.
-                 *
-                 * Keyed off the SAME dispatch, not off "the flag has
-                 * been cleared at some point", which fired on every
-                 * catch in the process forever and buried the one
-                 * line that carries meaning under N that don't. */
-                char buf[80];
-                buf[0] = 'c';
-                buf[1] = 'o';
-                buf[2] = '=';
-                cxxeh_dbg_hex64(buf + 3, (unsigned long long)cont);
-                buf[19] = '\n';
-                buf[20] = '\0';
-                cxxeh_dbg_emit(buf);
-            }
+            void* cont = cxx_exec_catch_funclet(image_base, frame, cb->handler, disp);
 
             /* Hand the catch continuation back to RtlUnwindEx. It
              * owns the final restore from the now-fully-unwound
              * CONTEXT and will not return to this personality. */
             disp->TargetIp = (u64_)cont;
+            return ExceptionContinueSearch;
+        }
+    }
+    return ExceptionContinueSearch;
+}
+
+static void cxx_local_unwind4(const DUET_PE_VIEW* pe, u64_ image_base, fh4_i32 unwind_map_rva, u64_ frame,
+                              fh4_i32 cur_state, fh4_i32 target_state)
+{
+    if (pe == (const DUET_PE_VIEW*)0 || unwind_map_rva <= 0)
+        return;
+    const fh4_u32 uw_avail = duet_pe_mapped_span_from(pe, (fh4_u32)unwind_map_rva);
+    if (uw_avail == 0u)
+        return;
+    const fh4_u8* uw_buf = (const fh4_u8*)(image_base + (fh4_u32)unwind_map_rva);
+
+    Fh4Cursor entries = fh4_cursor_make((const fh4_u8*)0, 0u);
+    fh4_u32 num_entries = 0u;
+    fh4_i32 cur_off = -1;
+    fh4_i32 target_off = -1;
+    int found_cur = 0;
+    if (!fh4_unwind_locate_bounds(uw_buf, uw_avail, cur_state, target_state, &entries, &num_entries, &cur_off,
+                                  &target_off, &found_cur) ||
+        !found_cur)
+    {
+        return;
+    }
+
+    typedef void(__attribute__((ms_abi)) * fh4_dtor_fn)(void*, u64_);
+
+    for (fh4_u32 steps = 0u; steps < num_entries; ++steps)
+    {
+        if (cur_off < 0 || cur_off <= target_off || (fh4_u32)cur_off >= entries.size)
+            break;
+
+        Fh4Cursor pos = entries;
+        pos.off = (fh4_u32)cur_off;
+        Fh4UnwindEntry entry;
+        if (!fh4_read_unwind_entry(&pos, &entry) || entry.next_offset == 0u)
+            break;
+
+        const fh4_i32 next_off =
+            ((fh4_u32)cur_off < entry.next_offset) ? -1 : (fh4_i32)((fh4_u32)cur_off - entry.next_offset);
+
+        if (entry.type != FH4_UW_NO_UW && entry.action > 0 && duet_pe_span_executable(pe, (fh4_u32)entry.action, 1u))
+        {
+            void* fn_addr = (void*)(image_base + (fh4_u32)entry.action);
+            if (entry.type == FH4_UW_DTOR_WITH_OBJ)
+            {
+                void* obj = (void*)(frame + (u64_)entry.object);
+                ((fh4_dtor_fn)fn_addr)(obj, frame);
+            }
+            else if (entry.type == FH4_UW_DTOR_WITH_PTR_TO_OBJ)
+            {
+                void* obj = *(void* const*)(frame + (u64_)entry.object);
+                if (obj != (void*)0)
+                    ((fh4_dtor_fn)fn_addr)(obj, frame);
+            }
+            else if (entry.type == FH4_UW_RVA)
+            {
+                (void)cxx_call_funclet(fn_addr, frame);
+            }
+        }
+        cur_off = next_off;
+    }
+}
+
+static long __attribute__((ms_abi)) cxx_frame_handler4(CXX_EXCEPTION_RECORD* rec, u64_ frame, void* ctx,
+                                                       CXX_DISPATCHER_CONTEXT* disp)
+{
+    if (rec == (CXX_EXCEPTION_RECORD*)0 || disp == (CXX_DISPATCHER_CONTEXT*)0 || disp->HandlerData == (void*)0)
+        return ExceptionContinueSearch;
+
+    const u64_ image_base = disp->ImageBase;
+    DUET_PE_VIEW pe;
+    if (!duet_pe_parse((const void*)image_base, &pe))
+        return ExceptionContinueSearch;
+
+    const u32_ func_info_rva = *(const u32_*)disp->HandlerData;
+    const fh4_u32 fi_avail = duet_pe_mapped_span_from(&pe, func_info_rva);
+    if (fi_avail == 0u)
+        return ExceptionContinueSearch;
+
+    Fh4FuncInfo fi;
+    if (!fh4_parse_func_info((const fh4_u8*)(image_base + func_info_rva), fi_avail, &fi, (fh4_u32*)0))
+        return ExceptionContinueSearch;
+
+    u64_ effective_frame = frame;
+    if ((fi.header & FH4_FUNC_IS_CATCH) != 0u)
+    {
+        if (frame == 0u)
+            return ExceptionContinueSearch;
+        effective_frame = *(const u64_*)(frame + (u64_)fi.disp_frame);
+    }
+
+    const u32_ func_start_rva = (disp->FunctionEntry != (void*)0) ? *(const u32_*)disp->FunctionEntry : 0u;
+    fh4_i32 ip2state_rva = 0;
+    if ((fi.header & FH4_FUNC_IS_SEPARATED) != 0u)
+    {
+        if (fi.disp_ip_to_state_map <= 0)
+            return ExceptionContinueSearch;
+        const fh4_u32 sep_avail = duet_pe_mapped_span_from(&pe, (fh4_u32)fi.disp_ip_to_state_map);
+        if (!fh4_resolve_ip2state_rva(&fi, (const fh4_u8*)(image_base + (fh4_u32)fi.disp_ip_to_state_map), sep_avail,
+                                      (fh4_i32)func_start_rva, &ip2state_rva))
+            return ExceptionContinueSearch;
+    }
+    else
+    {
+        ip2state_rva = fi.disp_ip_to_state_map;
+    }
+
+    fh4_i32 cur_state = -1;
+    if (ip2state_rva > 0 && disp->ControlPc >= image_base)
+    {
+        const fh4_u32 ip_avail = duet_pe_mapped_span_from(&pe, (fh4_u32)ip2state_rva);
+        const fh4_u32 control_pc_rva = (fh4_u32)(disp->ControlPc - image_base);
+        if (!fh4_state_from_ip((const fh4_u8*)(image_base + (fh4_u32)ip2state_rva), ip_avail, func_start_rva,
+                               control_pc_rva, &cur_state))
+            return ExceptionContinueSearch;
+    }
+
+    const int is_unwinding = (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) != 0;
+    const int is_target_unwind = (rec->ExceptionFlags & EH_TARGET_UNWIND) != 0;
+    if (is_unwinding && !is_target_unwind)
+    {
+        if ((fi.header & FH4_FUNC_UNWIND_MAP) != 0u)
+            cxx_local_unwind4(&pe, image_base, fi.disp_unwind_map, effective_frame, cur_state, -1);
+        return ExceptionContinueSearch;
+    }
+
+    if (rec->ExceptionCode != CXX_EXCEPTION || rec->NumberParameters < 3u)
+        return ExceptionContinueSearch;
+    if ((fi.header & FH4_FUNC_TRY_BLOCK_MAP) == 0u || fi.disp_try_block_map <= 0)
+        return ExceptionContinueSearch;
+
+    const fh4_u32 tb_avail = duet_pe_mapped_span_from(&pe, (fh4_u32)fi.disp_try_block_map);
+    Fh4TryBlockCursor tb_cur;
+    fh4_u32 tb_count = 0u;
+    if (!fh4_try_block_init(&tb_cur, (const fh4_u8*)(image_base + (fh4_u32)fi.disp_try_block_map), tb_avail, &tb_count))
+        return ExceptionContinueSearch;
+
+    const u64_ throw_base = rec->ExceptionInformation[3];
+    const throw_info* ti = (const throw_info*)rec->ExceptionInformation[2];
+    void* thrown_obj = (void*)rec->ExceptionInformation[1];
+
+    for (fh4_u32 t = 0u; t < tb_count; ++t)
+    {
+        Fh4TryBlockEntry tb;
+        if (!fh4_try_block_next(&tb_cur, &tb))
+            return ExceptionContinueSearch;
+        if (cur_state < (fh4_i32)tb.try_low || cur_state > (fh4_i32)tb.try_high)
+            continue;
+        if (tb.disp_handler_array <= 0)
+            continue;
+
+        const fh4_u32 h_avail = duet_pe_mapped_span_from(&pe, (fh4_u32)tb.disp_handler_array);
+        Fh4HandlerCursor h_cur;
+        fh4_u32 h_count = 0u;
+        if (!fh4_handler_init(&h_cur, (const fh4_u8*)(image_base + (fh4_u32)tb.disp_handler_array), h_avail,
+                              func_start_rva, &h_count))
+            return ExceptionContinueSearch;
+
+        for (fh4_u32 c = 0u; c < h_count; ++c)
+        {
+            Fh4HandlerType h;
+            if (!fh4_handler_next(&h_cur, &h))
+                return ExceptionContinueSearch;
+
+            const i32_ match_rva = ((h.header & FH4_HT_DISP_TYPE) != 0u) ? h.disp_type : 0;
+            const catchable_type* ct = cxx_match_type_rva(image_base, match_rva, throw_base, ti);
+            if (ct == (const catchable_type*)0)
+                continue;
+
+            if (!is_target_unwind)
+            {
+                RtlUnwindEx((void*)frame, (void*)0, (void*)rec, thrown_obj, ctx, disp->HistoryTable);
+                return ExceptionContinueSearch;
+            }
+
+            if (h.disp_of_handler <= 0 || !duet_pe_span_executable(&pe, (fh4_u32)h.disp_of_handler, 1u))
+                return ExceptionContinueSearch;
+
+            catchblock_info cb;
+            cb.adjectives = h.adjectives;
+            cb.type_info = match_rva;
+            cb.disp_catch_obj = (i32_)h.disp_catch_obj;
+            cb.handler = h.disp_of_handler;
+            cb.disp_frame = 0;
+            cxx_bind_catch_object(effective_frame, &cb, ct, thrown_obj);
+
+            if ((fi.header & FH4_FUNC_UNWIND_MAP) != 0u)
+                cxx_local_unwind4(&pe, image_base, fi.disp_unwind_map, effective_frame, cur_state, (fh4_i32)tb.try_low);
+
+            void* cont = cxx_exec_catch_funclet(image_base, effective_frame, h.disp_of_handler, disp);
+            const u64_ cont_val = (u64_)cont;
+            if (h.cont_count > 0u && cont_val < (u64_)h.cont_count)
+            {
+                const fh4_u32 target_rva = h.cont_rvas[cont_val];
+                if (target_rva == 0u || !duet_pe_span_executable(&pe, target_rva, 1u))
+                    return ExceptionContinueSearch;
+                disp->TargetIp = image_base + (u64_)target_rva;
+            }
+            else
+            {
+                disp->TargetIp = cont_val;
+            }
             return ExceptionContinueSearch;
         }
     }
@@ -604,13 +813,13 @@ __declspec(dllexport) long __attribute__((ms_abi)) __CxxFrameHandler3(void* Exce
                              (CXX_DISPATCHER_CONTEXT*)DispatcherContext);
 }
 
-/* FH4 uses a compressed FuncInfo. v0 routes it through the FH3
- * decoder, which only handles the uncompressed subset (GAP). */
+/* Real FH4 personality decoding compressed FuncInfo4 / UWMap4 /
+ * TryBlockMap4 / HandlerMap4 / IPtoStateMap4 / SepIPtoStateMap4. */
 __declspec(dllexport) long __attribute__((ms_abi)) __CxxFrameHandler4(void* ExceptionRecord, void* EstablisherFrame,
                                                                       void* ContextRecord, void* DispatcherContext)
 {
-    return cxx_frame_handler((CXX_EXCEPTION_RECORD*)ExceptionRecord, (u64_)EstablisherFrame, ContextRecord,
-                             (CXX_DISPATCHER_CONTEXT*)DispatcherContext);
+    return cxx_frame_handler4((CXX_EXCEPTION_RECORD*)ExceptionRecord, (u64_)EstablisherFrame, ContextRecord,
+                              (CXX_DISPATCHER_CONTEXT*)DispatcherContext);
 }
 
 /* The exported assembly entry captures a complete, aligned caller

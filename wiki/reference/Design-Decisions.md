@@ -14764,3 +14764,30 @@ _2026-08-13_
   routes; at that point replace the single boot-configured interface policy
   with a bounded per-interface configuration list while preserving the source
   and validation contract.
+
+## 068 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
+
+- **Date:** 2026-12-01
+- **Decision:** Replace the FH3 pass-through in `vcruntime140!__CxxFrameHandler4`
+  with a freestanding, bounds-checked MSVC FH4 varint metadata decoder
+  (`userland/libs/vcruntime140/fh4_decode.h`) gated on `pe_unwind_bounds.h`
+  mapped-span and executable-section checks (`FuncInfo4`, `UWMap4` offset-back
+  destructors, `TryBlockMap4`, `HandlerMap4`, `IPtoStateMap4`/`SepIPtoStateMap4`,
+  continuation-index `TargetIp`, `isCatch` `dispFrame`, and gated
+  `s_cxxeh_dbg_armed` logging), and eliminate three fake-permissive Win32
+  fallbacks (`advapi32!ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+  `advapi32!SetTokenInformation` / unhandled `GetTokenInformation` classes, and
+  `kernel32!VerifyVersionInfoW`).
+- **Why:** MSVC `/d2FH4` PEs emit variable-length compressed FH4 tables without a
+  32-bit magic word, so forwarding `__CxxFrameHandler4` to FH3 misparsed
+  `.xdata` RVAs; meanwhile returning `TRUE` with an empty NULL-DACL descriptor,
+  zeroed token buffers, or unconditional `TRUE` version checks misled callers
+  relying on Win32 fail-closed semantics.
+- **Rules out:** Forwarding `__CxxFrameHandler4` into FH3 layout decoders,
+  emitting unconditional `[cxxeh-dbg]` output on first throw, synthesizing fake
+  empty `SECURITY_DESCRIPTOR` blobs for unimplemented SDDL parsing, or returning
+  `TRUE` on unimplemented token writes/queries and out-of-range OS version
+  predicates.
+- **Revisit when:** Copy-constructor catch funclets / `ESTypeList` are added to
+  `vcruntime140`, or full SDDL parsing / Win32 token projection is backed by
+  kernel security descriptors.

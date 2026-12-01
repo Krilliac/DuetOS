@@ -1137,3 +1137,11 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# MSVC x64 FH4 (__CxxFrameHandler4) compressed EH metadata decoder
+# (userland/libs/vcruntime140/fh4_decode.h).
+add_host_test(vcruntime_fh4)
+
+# Win32 VerifyVersionInfoW / VerSetConditionMask evaluator
+# (userland/libs/kernel32/kernel32_fs.c).
+add_host_test(win32_verify_version)
