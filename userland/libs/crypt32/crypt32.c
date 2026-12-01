@@ -77,7 +77,7 @@ __declspec(dllexport) BOOL CryptGenRandom(unsigned long long h, DWORD len, unsig
      * crypto callers should route through bcrypt's rdrand path. */
     static unsigned long long s = 0xA5A5A5A5A5A5A5A5ULL;
     long long ticks;
-    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
     s ^= (unsigned long long)ticks;
     for (DWORD i = 0; i < len; ++i)
     {

@@ -38,7 +38,7 @@ typedef int BOOL;
 
 __declspec(dllexport) NORETURN void msvcp_terminate(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
+    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
     DUET_USER_TRAP_UNREACHABLE();
 }
 

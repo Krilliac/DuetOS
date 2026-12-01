@@ -42,7 +42,7 @@ typedef unsigned long long size_t;
 __declspec(dllexport) void* malloc(size_t size)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)size) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)size) : "memory");
     return (void*)rv;
 }
 
@@ -51,7 +51,10 @@ __declspec(dllexport) void free(void* ptr)
     if (ptr == (void*)0)
         return;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)ptr) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)ptr)
+                     : "memory");
 }
 
 __declspec(dllexport) NO_BUILTIN_MEM void* calloc(size_t n, size_t size)
@@ -77,7 +80,10 @@ __declspec(dllexport) NO_BUILTIN_MEM void* calloc(size_t n, size_t size)
 __declspec(dllexport) void* realloc(void* ptr, size_t size)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)15), "D"((long long)ptr), "S"((long long)size) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)15) /* SYS_HEAP_REALLOC */, "D"((long long)ptr), "S"((long long)size)
+                     : "memory");
     return (void*)rv;
 }
 
@@ -105,13 +111,13 @@ __declspec(dllexport) void _aligned_free(void* ptr)
 
 __declspec(dllexport) UCRT_NORETURN void exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0), "D"((long)code));
+    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
     DUET_USER_TRAP_UNREACHABLE();
 }
 
 __declspec(dllexport) UCRT_NORETURN void _exit(int code)
 {
-    __asm__ volatile("int $0x80" : : "a"((long)0), "D"((long)code));
+    __asm__ volatile("int $0x80" : : "a"((long)0) /* SYS_EXIT */, "D"((long)code));
     DUET_USER_TRAP_UNREACHABLE();
 }
 
@@ -197,7 +203,7 @@ static inline long long ucrt_thread_create(void* start, void* arg)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)45), "D"((long long)(unsigned long long)start),
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(unsigned long long)start),
                        "S"((long long)(unsigned long long)arg)
                      : "memory");
     return rv;
@@ -250,7 +256,7 @@ __declspec(dllexport) void _endthread(void)
     // "I'm done" marker; route to SYS_EXIT(0) so the calling
     // thread cleanly leaves.
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0), "D"((long long)0) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0) /* SYS_EXIT */, "D"((long long)0) : "memory");
     (void)discard;
 }
 
@@ -258,7 +264,7 @@ __declspec(dllexport) void _endthreadex(unsigned retval)
 {
     (void)retval;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0), "D"((long long)retval) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)0) /* SYS_EXIT */, "D"((long long)retval) : "memory");
     (void)discard;
 }
 
@@ -472,13 +478,15 @@ __declspec(dllexport) atoi_ulong strtoul(const char* s, char** endptr, int base)
 __declspec(dllexport) UCRT_NORETURN void terminate(void)
 {
     /* MSVC's convention: exit code 3 after abort-signal. */
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3));
+    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
     DUET_USER_TRAP_UNREACHABLE();
 }
 
 __declspec(dllexport) UCRT_NORETURN void _invalid_parameter_noinfo_noreturn(void)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)0xC000000D)); /* STATUS_INVALID_PARAMETER */
+    __asm__ volatile("int $0x80"
+                     :
+                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)0xC000000D)); /* STATUS_INVALID_PARAMETER */
     DUET_USER_TRAP_UNREACHABLE();
 }
 
@@ -834,9 +842,22 @@ static FILE* alloc_FILE_wrapping(long long handle)
     /* Heap-allocate the 24-byte FILE struct so fclose can free
      * it. SYS_HEAP_ALLOC = 11. */
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)sizeof(FILE)) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)sizeof(FILE))
+                     : "memory");
     if (rv == 0)
+    {
+        if (duetos_is_file_handle(handle))
+        {
+            long long discard;
+            __asm__ volatile("int $0x80"
+                             : "=a"(discard)
+                             : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(handle)
+                             : "memory");
+        }
         return (FILE*)0;
+    }
     FILE* f = (FILE*)rv;
     f->handle = handle;
     f->eof = 0;
@@ -894,11 +915,17 @@ __declspec(dllexport) int fclose(FILE* f)
     if (duetos_is_file_handle(f->handle))
     {
         long long discard;
-        __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)22), "D"(f->handle) : "memory");
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"(f->handle)
+                         : "memory");
     }
     /* Free the FILE struct back to the heap. SYS_HEAP_FREE = 12. */
     long long discard2;
-    __asm__ volatile("int $0x80" : "=a"(discard2) : "a"((long long)12), "D"((long long)f) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard2)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f)
+                     : "memory");
     return 0;
 }
 

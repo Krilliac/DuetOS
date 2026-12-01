@@ -50,7 +50,10 @@ __declspec(dllexport) wchar_t16** CommandLineToArgvW(const wchar_t16* cmd, int* 
     /* Allocate via SYS_HEAP_ALLOC — argv pointers + parallel chars. */
     unsigned long bytes = (unsigned long)n * sizeof(wchar_t16*) + (unsigned long)total * sizeof(wchar_t16);
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
+                     : "memory");
     if (rv == 0)
         return (wchar_t16**)0;
     wchar_t16** argv = (wchar_t16**)rv;
