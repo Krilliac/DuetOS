@@ -604,10 +604,11 @@ In rough priority:
 ### Brightness — per-vendor register backlight
 
 - **Residual:** per-vendor *register* backlight (Intel/AMD PWM,
-  vendor WMI / Fn-key hotkeys) for laptops that do brightness
-  outside ACPI `_BCM`; wire the UI brightness control + Fn-key
-  events to `AcpiBacklightSet`. (ACPI `_BCL`/`_BQC`/`_BCM` path +
-  EC driver landed.)
+  vendor WMI / native ACPI Fn-key scancodes) for laptops that do
+  brightness outside ACPI `_BCM`. (ACPI `_BCL`/`_BQC`/`_BCM` path,
+  EC driver, freestanding `BacklightController`, Settings -> Display
+  interactive brightness UI, `Ctrl+Alt+F5`/`F6` hotkeys, and
+  `brightness` shell command all landed.)
 
 ### Source-tree GAP markers
 
@@ -973,9 +974,12 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    bitmaps, `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`,
    `GetDIBits`, `BitBlt`, `StretchBlt`, and `CreateFont*` onto the
    kernel off-screen GDI/DIB syscalls (`106..123`, `214`, `215`, `225`)
-   and `SYS_VIRTUAL_*` (`199`, `200`). Still open in `gdi32_32`: `Arc`,
-   `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
-   `CreateRectRgnIndirect`.
+   and `SYS_VIRTUAL_*` (`199`, `200`). All six previously-open
+   `gdi32_32` stubs (`Arc`, `GetPixel` on MemDCs, `SetTextAlign`,
+   `SetMapMode`, `GetObjectA/W`, and `CreateRectRgnIndirect`, plus
+   `GetTextAlign`, `GetMapMode`, `CreateRectRgn`, `GetRgnBox`) also
+   landed via `userland/libs/common/duet_gdi32_32_helpers.h` and are
+   exercised live by `pe32_window.exe` and `test_gdi32_32_parity`.
    ~~Icon and cursor resources~~ **LANDED 2026-07-29:**
    `SYS_GDI_CREATE_CURSOR_RGBA` (216) takes RGBA image bits + hotspot;
    `duet_res_pick_icon` / `duet_res_decode_icon` in `pe_resources.h`
@@ -1628,9 +1632,12 @@ done, it is merely written.
       writer before it can do otherwise.
     - **Battery plumbing.** Every pad reports wired/full because
       no battery level reaches the slot table.
-    - **`XInputGetKeystroke`** needs a `VK_PAD_*` keystroke queue,
-      and `XInputEnable`'s "mute while unfocused" latch is not
-      tracked at all.
+    - ~~**`XInputGetKeystroke` and `XInputEnable`**~~ **LANDED:**
+      real `XInputEnable` mute latch (zeroes gamepad state while
+      preserving connection/`dwPacketNumber`) and `VK_PAD_*`
+      edge-detected ring queue (incl. `XUSER_INDEX_ANY`) in
+      `userland/libs/common/duet_xinput.h` + `xinput1_4.c`, verified
+      by `test_win32_srw_and_xinput` and `xinput_smoke`.
     - **DirectInput8 force-feedback effects.** Joystick/gamepad
       enumeration, capabilities, polling, `DIPROP_RANGE`, and
       `GetDeviceState` in `dinput8.dll` are now wired to
@@ -1761,11 +1768,18 @@ done, it is merely written.
 
 ### Tier 7 — the differentiator
 
-59. **PE/ELF interop as a first-class feature.** DuetOS runs both as peers
-    on ONE kernel, ONE VFS, ONE TCP stack. A Linux binary piping into a
-    Windows binary in the same process tree is something Wine cannot do (no
-    Linux kernel ABI) and WSL cannot do natively (two kernels). Most of the
-    substrate exists; what is missing is deliberate plumbing and a demo.
+59. ~~**PE/ELF interop as a first-class feature.**~~ **CORE PIPE INTEROP LANDED:**
+    `SpawnAttachPipeStdio` (`kernel/proc/spawn.{h,cpp}`) and redirected
+    `fd 0..2` pipe dispatch in Linux `syscall_{io,file}.cpp` connect
+    Linux ELF64 and Windows PE64 processes directly through DuetOS's
+    single kernel `KPipe` with strict subsystem isolation (zero
+    Win32↔Linux cross-calls). Verified live in both directions
+    (Linux->PE `5172 B` and PE->Linux `5171 B`, crossing the 4 KiB
+    pipe buffer with clean EOF and 0 leaked handles/fds) via
+    `userland/apps/interop_elf_pe/`, `smoke=linux`, and
+    `test_pe_elf_interop_contract`. Remaining: userland shell
+    pipeline syntax (`|`) connecting arbitrary ELF/PE binaries
+    interactively.
 60. **Hypervisor.** [dep: 23] Run Linux/Windows guests; `tools/vmm` already
     drives WHP on the host side.
 61. **Package manager / installer**, **multi-user + fast switching**,

@@ -1289,6 +1289,7 @@ duetos_embed_blob(generated_kernel32_dll.h
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_vt.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_console_input.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_sync.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_srwlock.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_fs.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_psapi.c"
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32/kernel32_seh.c"
@@ -1363,11 +1364,15 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         "${CMAKE_SOURCE_DIR}/userland/libs/${name}_32/*.h")
     set(_def "${CMAKE_SOURCE_DIR}/userland/libs/${name}_32/${name}_32.def")
     set(_hdr "${CMAKE_CURRENT_BINARY_DIR}/generated_${name}_32_dll.h")
+    set(_extra_32_deps "")
+    if("${name}" STREQUAL "gdi32")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h")
+    endif()
     add_custom_command(
         OUTPUT "${_hdr}"
         COMMAND "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${CMAKE_SOURCE_DIR}" "${_hdr}" "${name}" "${base_va}" "${symbol}"
-        DEPENDS ${_srcs} "${_def}"
+        DEPENDS ${_srcs} "${_def}" ${_extra_32_deps}
                 "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
                 "${CMAKE_SOURCE_DIR}/tools/build/build-stub-32-dll.sh"
                 "${DUETOS_EMBED_BLOB_SCRIPT}"
@@ -1495,11 +1500,15 @@ macro(duetos_stub_dll name base_va exports)
     if(${ARGC} GREATER 3)
         set(_extra_args "${ARGV3}")
     endif()
+    set(_extra_stub_deps "")
+    if("${name}" STREQUAL "xinput1_4")
+        list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_xinput.h")
+    endif()
     add_custom_command(
         OUTPUT "${_header}"
         COMMAND "${DUETOS_STUB_DLL_SCRIPT}"
                 "${CMAKE_SOURCE_DIR}" "${_header}" "${name}" "${base_va}" "${exports}" ${_extra_args}
-        DEPENDS "${_src}" "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        DEPENDS "${_src}" ${_extra_stub_deps} "${DUETOS_STUB_DLL_SCRIPT}" "${DUETOS_EMBED_BLOB_SCRIPT}"
         COMMENT "Compiling + embedding ${name}.dll"
         VERBATIM
     )
