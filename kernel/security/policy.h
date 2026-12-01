@@ -65,6 +65,7 @@ struct PolicySnapshot
     Mode guard_mode;
     PersistenceMode persistence_mode;
     drivers::storage::WriteGuardMode write_guard_mode;
+    drivers::storage::WriteGuardMode owned_write_mode;
     u64 applied_at_uptime_ns;
     u32 applied_by_pid; // 0 = boot init / kernel
 };

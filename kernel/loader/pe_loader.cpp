@@ -252,17 +252,22 @@ struct LoaderUnwindGuard
         return true;
     }
 
-    void Track(u64 va)
+    [[nodiscard]] bool Track(u64 va)
     {
-        // cap is sized from SizeOfImage + fixed slack, so a valid image
-        // never exceeds it. If it ever does (a structurally malformed
-        // image mapping pages beyond its declared SizeOfImage), fail
-        // closed: stop tracking rather than write past the array. The
-        // destructor still unwinds everything tracked so far.
-        KASSERT(count < cap, "loader/pe", "LoaderUnwindGuard cap exceeded");
+        // cap is sized from SizeOfImage + TLS + fixed extras slack. If a
+        // structurally malformed image ever exceeds the budget, fail closed
+        // WITHOUT panicking the kernel: immediately unmap this page and return
+        // false so the caller unwinds everything tracked so far.
         if (count >= cap)
-            return;
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Loader, "pe-loader",
+                         "LoaderUnwindGuard cap exceeded — failing closed", va);
+            if (as != nullptr)
+                duetos::mm::AddressSpaceUnmapUserPage(as, va);
+            return false;
+        }
         vas[count++] = va;
+        return true;
     }
 
     void Disarm() { armed = false; }
@@ -502,9 +507,20 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
     if (!loader::ImageRangeInBounds(virt_addr, in_mem, image_size))
         return false;
 
+    constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+    if ((image_base & kPageMask) != 0 || image_base >= kPeUserTopExclusive ||
+        u64(virt_addr) > kPeUserTopExclusive - image_base)
+        return false;
     const u64 seg_va = image_base + virt_addr;
+    if (in_mem > kPeUserTopExclusive - seg_va)
+        return false;
     const u64 start = seg_va & ~kPageMask;
-    const u64 end = (seg_va + in_mem + kPageMask) & ~kPageMask;
+    const u64 seg_end = seg_va + in_mem;
+    if (seg_end > (~u64(0)) - kPageMask)
+        return false;
+    const u64 end = (seg_end + kPageMask) & ~kPageMask;
+    if (end <= start || end > kPeUserTopExclusive)
+        return false;
 
     u64 flags = kPagePresent | kPageUser;
     if (chars & kScnMemWrite)
@@ -567,7 +583,8 @@ bool MapSection(const u8* file, const u8* sec, u64 image_base, u64 image_size, d
                 KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, page_va);
                 return false;
             }
-            guard.Track(page_va);
+            if (!guard.Track(page_va))
+                return false;
         }
         else
         {
@@ -609,10 +626,19 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
                 LoaderUnwindGuard& guard)
 {
     using namespace duetos::mm;
-    const u64 start = image_base & ~kPageMask;
-    const u64 end = (image_base + sizeof_headers + kPageMask) & ~kPageMask;
-    if (end <= start)
+    constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+    if (sizeof_headers == 0)
         return true;
+    if ((image_base & kPageMask) != 0 || image_base >= kPeUserTopExclusive ||
+        sizeof_headers > kPeUserTopExclusive - image_base)
+        return false;
+    const u64 start = image_base & ~kPageMask;
+    const u64 hdr_end = image_base + sizeof_headers;
+    if (hdr_end > (~u64(0)) - kPageMask)
+        return false;
+    const u64 end = (hdr_end + kPageMask) & ~kPageMask;
+    if (end <= start || end > kPeUserTopExclusive)
+        return false;
 
     for (u64 page_va = start; page_va < end; page_va += kPageSize)
     {
@@ -641,7 +667,8 @@ bool MapHeaders(const u8* file, u64 sizeof_headers, u64 image_base, duetos::mm::
                 KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, page_va);
                 return false;
             }
-            guard.Track(page_va);
+            if (!guard.Track(page_va))
+                return false;
         }
     }
     return true;
@@ -968,14 +995,17 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         return res;
     }
     const u64 raw = end_va - start_va;
-    const u64 total = raw + zerofill;
-    if (total > kV0TlsBlockMaxPages * duetos::mm::kPageSize)
+    constexpr u64 kMaxTlsBytes = kV0TlsBlockMaxPages * duetos::mm::kPageSize;
+    if (raw > kMaxTlsBytes || u64(zerofill) > kMaxTlsBytes - raw)
     {
-        arch::SerialWrite("[pe-tls] FAIL TLS block too large size=");
-        arch::SerialWriteHex(total);
+        arch::SerialWrite("[pe-tls] FAIL TLS block too large raw=");
+        arch::SerialWriteHex(raw);
+        arch::SerialWrite(" zerofill=");
+        arch::SerialWriteHex(zerofill);
         arch::SerialWrite("\n");
         return res;
     }
+    const u64 total = raw + zerofill;
 
     // 1. Map a zeroed TLS data block, then copy the template.
     const u64 npages = total == 0 ? 1 : ((total + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize);
@@ -1001,7 +1031,8 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, va);
             return res;
         }
-        guard.Track(va);
+        if (!guard.Track(va))
+            return res;
     }
     if (raw != 0)
     {
@@ -1049,7 +1080,8 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, kV0TlsArrayVa);
             return res;
         }
-        guard.Track(kV0TlsArrayVa);
+        if (!guard.Track(kV0TlsArrayVa))
+            return res;
     }
 
     // 3. TEB.ThreadLocalStoragePointer = array VA.
@@ -1162,7 +1194,8 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, kV0TlsTrampVa);
             return res;
         }
-        guard.Track(kV0TlsTrampVa);
+        if (!guard.Track(kV0TlsTrampVa))
+            return res;
         res.entry_override_va = kV0TlsTrampVa;
         arch::SerialWrite("[pe-tls] callbacks=");
         arch::SerialWriteHex(ncb);
@@ -2791,19 +2824,33 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     // fixups happen at the shifted VA. Must be 64 KiB aligned.
     // Zero delta is the v0 path (no ASLR).
     const u64 preferred_base = h.image_base;
-    h.image_base += aslr_delta;
-
-    // ParseHeaders validated image_base+image_size against the user
-    // canonical low half, but the ASLR shift here can push the final
-    // base back across the boundary if the caller passes a wide delta.
-    // Re-validate so we never reach AddressSpaceMapUserPage with a
-    // kernel-half VA — that would PanicAs and DoS the kernel.
+    // ParseHeaders validated preferred_base + image_size against the user
+    // canonical low half, but the ASLR shift here can push or wrap the final
+    // base across the boundary if the caller passes a wide/unaligned delta.
+    // Re-validate page alignment, overflow, and page-rounded upper bound so
+    // we never reach AddressSpaceMapUserPage with a kernel-half VA.
     {
-        constexpr u64 kPeUserMax = 0x00007FFFFFFFFFFFULL;
-        if (h.image_base > kPeUserMax || (h.image_size > 0 && (u64(h.image_size) - 1) > (kPeUserMax - h.image_base)))
+        constexpr u64 kPeUserTopExclusive = 0x0000800000000000ULL;
+        if ((preferred_base & kPageMask) != 0 || (aslr_delta & kPageMask) != 0 ||
+            preferred_base >= kPeUserTopExclusive || aslr_delta >= kPeUserTopExclusive - preferred_base)
         {
             SerialWrite("[pe-load] FAIL ImageBase out of user range after ASLR\n");
             return r;
+        }
+        h.image_base = preferred_base + aslr_delta;
+        if (h.image_size > 0)
+        {
+            if (u64(h.image_size) > kPeUserTopExclusive - h.image_base)
+            {
+                SerialWrite("[pe-load] FAIL ImageBase+SizeOfImage out of user range after ASLR\n");
+                return r;
+            }
+            const u64 img_end = h.image_base + u64(h.image_size);
+            if (img_end > (~u64(0)) - kPageMask || ((img_end + kPageMask) & ~kPageMask) > kPeUserTopExclusive)
+            {
+                SerialWrite("[pe-load] FAIL page-rounded image end out of user range after ASLR\n");
+                return r;
+            }
         }
     }
 
@@ -2872,12 +2919,12 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     guard.as = as;
     // Size the unwind tracker to this image: headers + every section
     // live within SizeOfImage, plus the fixed extras PeLoad maps later
-    // (stack, TEB, proc-env, Win32 stubs). 64 pages of slack covers
-    // those with margin. Heap-backed so a multi-MiB image (a real app)
-    // doesn't overflow a fixed tracker and panic the kernel.
+    // (TEB, proc-env, KUSD, 2 thunks pages, up to kV0TlsBlockMaxPages
+    // TLS block pages, TLS array, TLS trampoline). Add kV0TlsBlockMaxPages + 64
+    // slack so even a max-size static TLS block never overflows the tracker.
     {
         const u64 image_pages = (u64(h.image_size) + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize;
-        if (!guard.Init(image_pages + 64))
+        if (!guard.Init(image_pages + kV0TlsBlockMaxPages + 64))
         {
             SerialWrite("[pe-load] FAIL unwind-guard alloc (image too large or OOM)\n");
             return r;
@@ -2887,18 +2934,13 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     // 1. Map PE headers (RO, NX) at ImageBase. Loader
     //    convention — makes __ImageBase usable from ring 3.
     const u64 sizeof_headers = LeU32(file + h.opt_base + kOptHeaderSizeOfHeaders);
-    // The Rust image validator bounds-checks the optional header,
-    // the section table and every section's raw extent against
-    // file_len, but it never reads SizeOfHeaders. Left unchecked,
-    // MapHeaders below copies `sizeof_headers` bytes out of file[]
-    // into a ring-3-readable page — a malicious PE that inflates
-    // SizeOfHeaders past the file leaks kernel memory after the
-    // image buffer into the guest. The hand-rolled DLL-loader
-    // parser already rejects this (dll_loader.cpp ParseHeaders);
-    // mirror that here so both PE entry points agree.
-    if (sizeof_headers > file_len)
+    // Bound SizeOfHeaders against BOTH file_len (prevent kernel OOB read)
+    // and h.image_size (prevent mapping headers past SizeOfImage into the
+    // loader-reserved VA band, canonical ceiling, or past the unwind tracker
+    // budget — mirrors dll_loader.cpp:642).
+    if (sizeof_headers > file_len || !loader::ImageRangeInBounds(0, sizeof_headers, h.image_size))
     {
-        SerialWrite("[pe-load] FAIL SizeOfHeaders exceeds file length\n");
+        SerialWrite("[pe-load] FAIL SizeOfHeaders exceeds file length or SizeOfImage\n");
         return r;
     }
     if (!MapHeaders(file, sizeof_headers, h.image_base, as, guard))
@@ -3194,7 +3236,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, kV0TebVa);
             return r;
         }
-        guard.Track(kV0TebVa);
+        if (!guard.Track(kV0TebVa))
+            return r;
         teb_va = kV0TebVa;
         SerialWrite("[pe-load] step4b teb mapped va=");
         SerialWriteHex(teb_va);
@@ -3234,7 +3277,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, win32::kProcEnvVa);
             return r;
         }
-        guard.Track(win32::kProcEnvVa);
+        if (!guard.Track(win32::kProcEnvVa))
+            return r;
         SerialWrite("[pe-load] step4c proc-env mapped va=");
         SerialWriteHex(win32::kProcEnvVa);
         SerialWrite("\n");
@@ -3270,7 +3314,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, win32::kKuserSharedDataVa);
             return r;
         }
-        guard.Track(win32::kKuserSharedDataVa);
+        if (!guard.Track(win32::kKuserSharedDataVa))
+            return r;
         SerialWrite("[pe-load] step4d KUSER_SHARED_DATA mapped va=");
         SerialWriteHex(win32::kKuserSharedDataVa);
         SerialWrite("\n");
@@ -3318,7 +3363,11 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, win32::kWin32ThunksVa);
             return r;
         }
-        guard.Track(win32::kWin32ThunksVa);
+        if (!guard.Track(win32::kWin32ThunksVa))
+        {
+            FreeFrame(stubs_frame + kPageSize);
+            return r;
+        }
         AddressSpaceMapUserPage(as, win32::kWin32ThunksVa + kPageSize, stubs_frame + kPageSize,
                                 kPagePresent | kPageUser);
         if ((AddressSpaceProbePteRaw(as, win32::kWin32ThunksVa + kPageSize) & kPagePresent) == 0)
@@ -3329,7 +3378,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, win32::kWin32ThunksVa + kPageSize);
             return r;
         }
-        guard.Track(win32::kWin32ThunksVa + kPageSize);
+        if (!guard.Track(win32::kWin32ThunksVa + kPageSize))
+            return r;
 
         if (!ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count))
         {
@@ -3377,7 +3427,8 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, win32::kWin32Thunks32Va);
             return r;
         }
-        guard.Track(win32::kWin32Thunks32Va);
+        if (!guard.Track(win32::kWin32Thunks32Va))
+            return r;
 
         if (!ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count))
         {

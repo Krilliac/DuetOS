@@ -60,6 +60,52 @@ inline constexpr u32 kMaxVolumes = 8;
 inline constexpr u32 kMaxDirEntries = 32;
 inline constexpr u64 kBootSectorLba = 0;
 
+/// Overflow-safe in-place write span check: true iff `[offset, offset+len)`
+/// stays inside `size_bytes` without `u64` wraparound.
+inline bool ExfatCheckedInPlaceSpan(u64 offset, u64 len, u64 size_bytes)
+{
+    return offset <= size_bytes && len <= size_bytes - offset;
+}
+
+/// Overflow-safe cluster-growth arithmetic for exFAT append/create/truncate.
+/// Rejects `old_size + add_len` wraparound, zero `cluster_bytes`, and any
+/// cluster delta exceeding `max_clusters` BEFORE narrowing to `u32`.
+inline bool ExfatCheckedGrowthClusters(u64 old_size, u64 add_len, u64 cluster_bytes, u32 max_clusters,
+                                       u64* out_new_size, u32* out_add_clusters)
+{
+    if (cluster_bytes == 0 || out_new_size == nullptr || out_add_clusters == nullptr)
+    {
+        return false;
+    }
+    if (add_len > (~u64(0)) - old_size)
+    {
+        return false;
+    }
+    const u64 new_size = old_size + add_len;
+    const u64 old_clusters = (old_size == 0) ? 0ULL : (((old_size - 1ULL) / cluster_bytes) + 1ULL);
+    const u64 new_clusters = (new_size == 0) ? 0ULL : (((new_size - 1ULL) / cluster_bytes) + 1ULL);
+    const u64 delta = new_clusters - old_clusters;
+    if (delta > static_cast<u64>(max_clusters))
+    {
+        return false;
+    }
+    *out_new_size = new_size;
+    *out_add_clusters = static_cast<u32>(delta);
+    return true;
+}
+
+/// Probe-time cross-check between the exFAT boot sector's declared
+/// BytesPerSector, the underlying block device's native sector size, and the
+/// driver's sector scratch buffer capacity.
+inline bool ExfatValidateProbeSectorSize(u32 fs_bps, u32 dev_sector_size, u32 scratch_bytes)
+{
+    if (fs_bps < 512 || fs_bps > scratch_bytes || dev_sector_size == 0)
+    {
+        return false;
+    }
+    return fs_bps == dev_sector_size;
+}
+
 /// DuetOS-ownership marker for an exFAT volume: the VolumeSerialNumber
 /// field (VBR offset 0x64) stamped to this exact value by the DuetOS
 /// exFAT formatter. It is the exFAT analogue of fat32::kDuetOsVolumeId

@@ -120,6 +120,90 @@ void TmpFsSelfTest();
 
 constexpr u32 kRamVolNameMax = 64; // per-component name cap (incl. NUL)
 constexpr u64 kRamVolDefaultQuotaMib = 64;
+constexpr u64 kRamVolFrameBytes = 4096ULL;
+// Hard ceiling on per-file frame count so u32 capacity doubling in
+// RamEnsureFrames can never wrap 0x80000000u -> 0 and u64 -> u32 frame
+// counts can never truncate. 0x40000000u frames == 4 TiB per file.
+constexpr u32 kRamVolMaxFrames = 0x40000000u;
+
+/// Pure path-component validator shared by RamVol and host tests.
+/// Rejects null/empty/over-cap names, embedded '/' or NUL, and the
+/// traversal pseudo-names "." and "..".
+inline bool RamVolNameValid(const char* s, u64 n)
+{
+    if (s == nullptr || n == 0 || n >= kRamVolNameMax)
+    {
+        return false;
+    }
+    if ((n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.'))
+    {
+        return false;
+    }
+    for (u64 i = 0; i < n; ++i)
+    {
+        const char c = s[i];
+        if (c == '/' || c == '\0')
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Overflow-safe write/truncate frame-count computation against
+/// `quota_bytes`. Rejects `offset + len` wraparound, any end past
+/// `quota_bytes`, and any frame count exceeding `kRamVolMaxFrames`
+/// BEFORE narrowing to `u32`.
+inline bool RamVolCheckedWriteRange(u64 offset, u64 len, u64 quota_bytes, u32* out_need, u64* out_end)
+{
+    if (out_need == nullptr || out_end == nullptr)
+    {
+        return false;
+    }
+    if (len > (~u64(0)) - offset)
+    {
+        return false;
+    }
+    const u64 end = offset + len;
+    if (end > quota_bytes)
+    {
+        return false;
+    }
+    const u64 frames64 = (end == 0) ? 0ULL : (((end - 1ULL) / kRamVolFrameBytes) + 1ULL);
+    if (frames64 > static_cast<u64>(kRamVolMaxFrames))
+    {
+        return false;
+    }
+    *out_need = static_cast<u32>(frames64);
+    *out_end = end;
+    return true;
+}
+
+/// Overflow-safe frame-array capacity growth. Guarantees termination
+/// with zero u32 wraparound for every `need_frames <= max_frames`.
+inline bool RamVolCheckedNextCap(u32 current_cap, u32 need_frames, u32 max_frames, u32* out_cap)
+{
+    if (out_cap == nullptr || max_frames == 0 || need_frames > max_frames)
+    {
+        return false;
+    }
+    u32 cap = (current_cap == 0) ? 8u : current_cap;
+    if (cap > max_frames)
+    {
+        cap = max_frames;
+    }
+    while (cap < need_frames)
+    {
+        if (cap > max_frames / 2u)
+        {
+            cap = need_frames;
+            break;
+        }
+        cap *= 2u;
+    }
+    *out_cap = cap;
+    return true;
+}
 
 /// Initialise the volume: parse `ramfs-mib=`, clamp the quota to
 /// <= 25% of free RAM, create the root and the /run, /run/lock,

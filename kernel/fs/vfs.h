@@ -190,6 +190,41 @@ bool VfsNodeIsFile(const VfsNode& n);
 /// Size of a file-backed node, 0 for directories / invalid nodes.
 u64 VfsNodeSize(const VfsNode& n);
 
+/// True when `path` (bounded by `path_max`) contains any `".."` path
+/// component (leading `../`, middle `/../`, trailing `/..`, or bare `..`).
+/// Shared by `VfsMountResolveVisible`, `VfsResolve`, and hosted tests so
+/// mounted backends never receive unresolved parent-directory traversals.
+inline bool VfsPathHasTraversal(const char* path, u64 path_max)
+{
+    if (path == nullptr || path_max == 0)
+    {
+        return false;
+    }
+    u64 i = 0;
+    while (i < path_max && path[i] != '\0')
+    {
+        while (i < path_max && path[i] == '/')
+        {
+            ++i;
+        }
+        if (i >= path_max || path[i] == '\0')
+        {
+            break;
+        }
+        const u64 comp_start = i;
+        while (i < path_max && path[i] != '\0' && path[i] != '/')
+        {
+            ++i;
+        }
+        const u64 comp_len = i - comp_start;
+        if (comp_len == 2 && path[comp_start] == '.' && path[comp_start + 1] == '.')
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 /// True when `mount_point` may be crossed from `root`. The trusted
 /// boot root owns the global mount namespace; sandbox/custom roots
 /// only see mounts whose mount point is explicitly materialised as a

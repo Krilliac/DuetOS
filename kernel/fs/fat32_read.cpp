@@ -119,8 +119,16 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
     // Walk the FAT chain forward to the cluster containing `offset`.
     // The skip loop is bounded by the same 65536 ceiling the bulk
-    // read uses — a corrupt self-loop can't spin forever.
+    // read uses — a corrupt self-loop can't spin forever holding
+    // g_fat32_mutex.
+    constexpr u64 kMaxSkipClusters = 65536;
     const u64 skip_clusters = offset / cluster_bytes;
+    if (skip_clusters >= kMaxSkipClusters)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                     "ReadAt: skip_clusters exceeds cap; skip_clusters=", skip_clusters);
+        return -1;
+    }
     u32 cluster = e->first_cluster;
     for (u64 i = 0; i < skip_clusters; ++i)
     {

@@ -1517,3 +1517,8 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Pentest Audit #5 regression coverage: RamVol overflow/truncation & kernel-private
+# path deny, /proc diag-cap gate, VFS `..` traversal rejection, exFAT bounds/probe
+# checks, and PE header bounds.
+add_host_test(fs_loader_security)

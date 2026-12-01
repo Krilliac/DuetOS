@@ -184,6 +184,14 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
     if (!duetos_exfat_derive_geometry(&bs, &geom) || geom.ok == 0)
         return Err{ErrorCode::Corrupt};
 
+    // Cross-check the VBR's BytesPerSector against both the underlying
+    // block device's native sector size and our 4 KiB scratch buffer
+    // before adopting the volume (prevents mismatched LBA strides or
+    // oversized sector reads).
+    if (bs.bytes_per_sector_shift < 9 || bs.bytes_per_sector_shift > 12 ||
+        !ExfatValidateProbeSectorSize(1u << bs.bytes_per_sector_shift, sector_size, 4096u))
+        return Err{ErrorCode::Corrupt};
+
     Volume& v = g_volumes[g_volume_count];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
@@ -505,10 +513,15 @@ bool SetBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool used)
     // Walk the bitmap file's cluster chain to the cluster holding
     // byte_off, then to the sector within it.
     const u64 cluster_bytes = ClusterBytes(v);
+    if (cluster_bytes == 0 || bps == 0 || bps > sizeof(g_write_scratch))
+        return false;
     u64 remaining = byte_off;
     u32 cur = bm.first_cluster;
+    u32 steps = 0;
     while (remaining >= cluster_bytes)
     {
+        if (steps++ >= kMaxChainClusters)
+            return false;
         u32 next = 0;
         if (!ReadFatEntry(v, cur, &next))
             return false;
@@ -542,10 +555,15 @@ bool TestBitmapBit(const Volume& v, const BitmapInfo& bm, u32 cluster, bool* use
     const u32 bps = BytesPerSector(v);
     const u64 byte_off = bit_index / 8;
     const u64 cluster_bytes = ClusterBytes(v);
+    if (cluster_bytes == 0 || bps == 0 || bps > sizeof(g_write_scratch))
+        return false;
     u64 remaining = byte_off;
     u32 cur = bm.first_cluster;
+    u32 steps = 0;
     while (remaining >= cluster_bytes)
     {
+        if (steps++ >= kMaxChainClusters)
+            return false;
         u32 next = 0;
         if (!ReadFatEntry(v, cur, &next) || next < 2 || next >= kExfatBadCluster)
             return false;
@@ -1082,9 +1100,12 @@ i64 ExfatReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
     ExfatGuard guard;
 
-    // Walk to the cluster holding `offset`.
+    // Walk to the cluster holding `offset` (bounded by kMaxChainClusters
+    // so a self-looping chain cannot hold g_exfat_mutex indefinitely).
     u32 cluster = e->first_cluster;
     const u64 skip = offset / cb;
+    if (skip >= kMaxChainClusters)
+        return -1;
     for (u64 i = 0; i < skip; ++i)
     {
         u32 next = 0;
@@ -1137,8 +1158,8 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return 0;
     if (!drivers::storage::BlockDeviceIsWritable(v->block_handle))
         return -1;
-    if (offset + len > e->size_bytes)
-        return -1; // in-place only — no growth
+    if (!ExfatCheckedInPlaceSpan(offset, len, e->size_bytes))
+        return -1; // in-place only — no growth or wraparound
     if (e->first_cluster < 2)
         return -1;
 
@@ -1150,9 +1171,12 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1;
     const auto* src = static_cast<const u8*>(buf);
 
-    // Walk to the cluster holding `offset`.
+    // Walk to the cluster holding `offset` (bounded by kMaxChainClusters
+    // so a self-looping chain cannot hold g_exfat_mutex indefinitely).
     u32 cluster = e->first_cluster;
     const u64 skip = offset / cb;
+    if (skip >= kMaxChainClusters)
+        return -1;
     for (u64 i = 0; i < skip; ++i)
     {
         u32 next = 0;
@@ -1215,10 +1239,10 @@ i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len)
 
     const u64 cb = ClusterBytes(*v);
     const u64 old_size = loc.size_bytes;
-    const u64 new_size = old_size + len;
-    const u64 old_clusters = (old_size + cb - 1) / cb;
-    const u64 new_clusters = (new_size + cb - 1) / cb;
-    const u64 add = new_clusters - old_clusters;
+    u64 new_size = 0;
+    u32 add = 0;
+    if (!ExfatCheckedGrowthClusters(old_size, len, cb, v->cluster_count, &new_size, &add))
+        return -1;
 
     u32 first = loc.first_cluster;
     u32 last = 0;
@@ -1231,7 +1255,7 @@ i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len)
     {
         u32 new_first = first;
         u32 new_last = last;
-        if (!GrowChain(*v, bm, first, last, u32(add), &new_first, &new_last))
+        if (!GrowChain(*v, bm, first, last, add, &new_first, &new_last))
             return -1;
         first = new_first;
     }
@@ -1283,7 +1307,10 @@ i64 ExfatCreateInRoot(Volume* v, const char* name, const void* buf, u64 len)
     if (buf != nullptr && len > 0)
     {
         const u64 cb = ClusterBytes(*v);
-        const u32 need = u32((len + cb - 1) / cb);
+        u64 checked_len = 0;
+        u32 need = 0;
+        if (!ExfatCheckedGrowthClusters(0, len, cb, v->cluster_count, &checked_len, &need))
+            return -1;
         u32 gf = 0;
         u32 gl = 0;
         if (!GrowChain(*v, bm, 0, 0, need, &gf, &gl))
@@ -1335,17 +1362,19 @@ i64 ExfatTruncateInRoot(Volume* v, const char* name, u64 new_size)
         if (!FindAllocationBitmap(*v, &bm))
             return -1;
         const u64 cb = ClusterBytes(*v);
-        const u64 old_clusters = (cur + cb - 1) / cb;
-        const u64 new_clusters = (new_size + cb - 1) / cb;
+        u64 checked_new_size = 0;
+        u32 add = 0;
+        if (!ExfatCheckedGrowthClusters(cur, new_size - cur, cb, v->cluster_count, &checked_new_size, &add))
+            return -1;
         u32 first = loc.first_cluster;
         u32 last = 0;
         if (first >= 2 && !ChainLast(*v, first, &last))
             return -1;
-        if (new_clusters > old_clusters)
+        if (add > 0)
         {
             u32 nf = first;
             u32 nl = last;
-            if (!GrowChain(*v, bm, first, last, u32(new_clusters - old_clusters), &nf, &nl))
+            if (!GrowChain(*v, bm, first, last, add, &nf, &nl))
                 return -1;
             first = nf;
         }
@@ -1383,7 +1412,11 @@ i64 ExfatTruncateInRoot(Volume* v, const char* name, u64 new_size)
     if (!FindAllocationBitmap(*v, &bm))
         return -1;
     const u64 cb = ClusterBytes(*v);
-    const u64 keep_clusters = (new_size + cb - 1) / cb;
+    if (cb == 0)
+        return -1;
+    const u64 keep_clusters = (new_size == 0) ? 0ULL : (((new_size - 1ULL) / cb) + 1ULL);
+    if (keep_clusters > kMaxChainClusters)
+        return -1;
     u32 new_first = loc.first_cluster;
 
     if (keep_clusters == 0)
