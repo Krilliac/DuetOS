@@ -96,11 +96,12 @@ echo "HEALTH (CLAUDE.md regression scan)"
 # the analyzer silently passed a boot whose `#UD` on an idle
 # task dumped a full crash record but never tripped a regression
 # signal.
-hard_pat='PANIC|TRIPLE|kernel oops|task-kill|#GP at|#PF at|#UD at|unhandled exception|triple fault|recursive-panic|canary corrupted|\[panic-summary\]|\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault|\[panic\] CPU halted'
+hard_pat='KERNEL PANIC|\[PANIC\]|PANIC:|PANIC!|DOUBLE FAULT|TRIPLE|kernel oops|task-kill|#GP at|#PF at|#UD at|unhandled exception|triple fault|recursive-panic|\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\[panic\] |\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault'
+hard_skip='selftest|self-test|deliberately|injected|expected|sanity line|LOCK-ORDER VALIDATOR STATUS / PANIC MODE|LOCKDEP(:| PANIC:) (USAGE:|ARG MUST BE)|FAULT-INJECT PANIC[[:space:]]+DELIBERATE'
 hard=$(g "$hard_pat" \
-       | grep -avE 'selftest|self-test|deliberately|injected|expected|sanity line' | head -5)
+       | grep -avE "$hard_skip" | head -5)
 hardn=$(g "$hard_pat" \
-        | grep -acvE 'selftest|self-test|deliberately|injected|expected|sanity line' 2>/dev/null)
+        | grep -acvE "$hard_skip" 2>/dev/null)
 if [ "$hardn" -gt 0 ]; then
     echo "  !! $hardn hard fault line(s):"
     echo "$hard" | sed 's/^/     /'

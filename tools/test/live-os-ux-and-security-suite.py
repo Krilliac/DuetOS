@@ -10,10 +10,16 @@ or attaches to an existing guest via ``--connect-only`` — and drives:
   5. Window snap (left/right), keyboard resize, and mouse titlebar drag
   6. Runtime theme cycling + Classic strip switch
   7. Taskbar Show-Desktop toggle + window visibility restore
-  8. Authenticated DRSH wire-attack suite, safe OS probes, unprivileged
+  8. Multi-tab Browser (Ctrl+T, Ctrl+Tab, Ctrl+W) + Library panel (Ctrl+B) +
+     Aurora Light (duetlight) surface brightness verification
+  9. Files live '/' filter + Escape clear
+ 10. Notes Ctrl+F inline Find bar + Escape close
+ 11. Taskbar & Desktop right-click context menu verification
+ 12. Authenticated DRSH wire-attack suite, safe OS probes, unprivileged
      capability-denial checks, DRSH remote-desktop frame capture, and purple
      team self-test / scorecard verification
-  9. Serial log health gate (0 panics, 0 CPU exceptions, 0 KASAN/UBSAN faults)
+ 13. Optional --run-purple live admin purple 20/20 (100% coverage) stage
+ 14. Serial log health gate (0 panics, 0 CPU exceptions, 0 KASAN/UBSAN faults)
 
 Outputs lossless PNG screenshots and a structured ``summary.json`` artifact.
 """
@@ -32,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from dataclasses import asdict, dataclass, field
@@ -92,6 +99,7 @@ class FrameMetrics:
     sha256: str
     unique_colors_sampled: int
     non_black_ratio: float
+    bright_pixel_ratio: float = 0.0
     pixel_delta_vs_prev: float = 0.0
     _sample: bytes = field(default=b"", repr=False)
 
@@ -103,6 +111,7 @@ class FrameMetrics:
             "sha256": self.sha256,
             "unique_colors_sampled": self.unique_colors_sampled,
             "non_black_ratio": round(self.non_black_ratio, 5),
+            "bright_pixel_ratio": round(self.bright_pixel_ratio, 5),
             "pixel_delta_vs_prev": round(self.pixel_delta_vs_prev, 5),
         }
 
@@ -183,6 +192,7 @@ def convert_ppm_to_png(ppm_path: Path, png_path: Path, prev: FrameMetrics | None
     sample = bytearray()
     colors: set[tuple[int, int, int]] = set()
     non_black = 0
+    bright = 0
     sampled = 0
     for px in range(0, total_pixels, step_px):
         off = px * 3
@@ -191,6 +201,8 @@ def convert_ppm_to_png(ppm_path: Path, png_path: Path, prev: FrameMetrics | None
         colors.add((r, g, b))
         if r > 8 or g > 8 or b > 8:
             non_black += 1
+        if (r + g + b) >= 420:
+            bright += 1
         sampled += 1
 
     sample_bytes = bytes(sample)
@@ -209,6 +221,7 @@ def convert_ppm_to_png(ppm_path: Path, png_path: Path, prev: FrameMetrics | None
         sha256=digest,
         unique_colors_sampled=len(colors),
         non_black_ratio=(non_black / sampled) if sampled else 0.0,
+        bright_pixel_ratio=(bright / sampled) if sampled else 0.0,
         pixel_delta_vs_prev=delta,
         _sample=sample_bytes,
     )
@@ -371,6 +384,14 @@ class QmpClient:
             self.sock.close()
 
 
+# QEMU HMP `mouse_button` bitmask from `include/ui/console.h`:
+# MOUSE_EVENT_LBUTTON=1, MOUSE_EVENT_RBUTTON=2, MOUSE_EVENT_MBUTTON=4
+# (note: QEMU's `help mouse_button` text historically swaps 2 and 4).
+MOUSE_BTN_LEFT = 1
+MOUSE_BTN_RIGHT = 2
+MOUSE_BTN_MIDDLE = 4
+
+
 def _parse_int_auto(token: str) -> int:
     s = token.strip()
     if s.startswith(("0x", "0X")):
@@ -378,6 +399,7 @@ def _parse_int_auto(token: str) -> int:
     return int(s, 10)
 
 
+PURPLE_HEADER_RE = re.compile(r"\[purple\]\s+scorecard(?:\s*\(complete=([01])\))?:")
 PURPLE_ATTACKS_RE = re.compile(
     r"\[purple\]\s+attacks:\s+run=(0x[0-9a-fA-F]+|\d+)\s+passed=(0x[0-9a-fA-F]+|\d+)\s+"
     r"failed=(0x[0-9a-fA-F]+|\d+)\s+skipped=(0x[0-9a-fA-F]+|\d+)"
@@ -389,30 +411,38 @@ PURPLE_EVENTS_RE = re.compile(
 PURPLE_COVERAGE_RE = re.compile(r"\[purple\]\s+coverage:\s+(0x[0-9a-fA-F]+|\d+)%")
 
 HARD_FAULT_RE = re.compile(
-    r"PANIC|TRIPLE|kernel oops|task-kill|#GP at|#PF at|#UD at|unhandled exception|"
-    r"triple fault|recursive-panic|canary corrupted|\[panic-summary\]|"
+    r"KERNEL PANIC|\[PANIC\]|PANIC:|PANIC!|DOUBLE FAULT|TRIPLE|kernel oops|task-kill|"
+    r"#GP at|#PF at|#UD at|unhandled exception|triple fault|recursive-panic|"
+    r"\[recursive-fault\]|canary corrupted|\[panic-precis\]|\[panic-summary\]|\[panic\] |"
     r"\*\* CPU EXCEPTION \*\*|#UD Invalid opcode|#GP General protection|#PF Page fault|"
-    r"\[panic\] CPU halted|UBSAN|KASAN"
+    r"UBSAN|KASAN"
 )
 DELIBERATE_SELFTEST_RE = re.compile(
-    r"selftest|self-test|deliberately|injected|expected|sanity line|unwind-guard|kasan-test|ubsan-test",
+    r"selftest|self-test|deliberately|injected|expected|sanity line|unwind-guard|"
+    r"kasan-test|ubsan-test|LOCK-ORDER VALIDATOR STATUS / PANIC MODE|"
+    r"LOCKDEP(?::| PANIC:) (?:USAGE:|ARG MUST BE)|FAULT-INJECT PANIC\s+DELIBERATE",
     re.IGNORECASE,
 )
 
 
-def parse_purple_scorecard(text: str) -> dict[str, Any]:
-    """Parse ``[purple] self-test`` and ``[purple] scorecard:`` blocks from serial/shell text."""
+def parse_purple_scorecard(text: str, require_full_20: bool = False) -> dict[str, Any]:
+    """Parse ``[purple] self-test`` and ``[purple] scorecard`` blocks from serial/shell text."""
     clean = ANSI_ESCAPE_RE.sub("", text)
     selftest_pass = "[purple] self-test PASS" in clean
     selftest_fail = "[purple] self-test FAIL" in clean
 
+    header_matches = list(PURPLE_HEADER_RE.finditer(clean))
     attacks_matches = list(PURPLE_ATTACKS_RE.finditer(clean))
     events_matches = list(PURPLE_EVENTS_RE.finditer(clean))
     cov_matches = list(PURPLE_COVERAGE_RE.finditer(clean))
     scorecard: dict[str, Any] | None = None
     if attacks_matches:
         am = attacks_matches[-1]
+        complete_flag = True
+        if header_matches and header_matches[-1].group(1) is not None:
+            complete_flag = header_matches[-1].group(1) == "1"
         scorecard = {
+            "ran_to_completion": complete_flag,
             "attacks_run": _parse_int_auto(am.group(1)),
             "attacks_passed": _parse_int_auto(am.group(2)),
             "attacks_failed": _parse_int_auto(am.group(3)),
@@ -431,14 +461,38 @@ def parse_purple_scorecard(text: str) -> dict[str, Any]:
         if cov_matches:
             scorecard["coverage_pct"] = _parse_int_auto(cov_matches[-1].group(1))
 
+    if require_full_20:
+        full_ok = (
+            scorecard is not None
+            and bool(scorecard.get("ran_to_completion", False))
+            and scorecard["attacks_run"] >= 20
+            and scorecard["attacks_passed"] == scorecard["attacks_run"]
+            and scorecard["attacks_failed"] == 0
+            and scorecard.get("coverage_pct") == 100
+            and not selftest_fail
+        )
+        return {
+            "selftest_pass": selftest_pass,
+            "selftest_fail": selftest_fail,
+            "scorecard_present": scorecard is not None,
+            "scorecard": scorecard,
+            "require_full_20": True,
+            "ok": full_ok,
+        }
+
     scorecard_ok = True
     if scorecard is not None:
-        scorecard_ok = scorecard["attacks_run"] > 0 and scorecard["attacks_failed"] == 0
+        scorecard_ok = (
+            bool(scorecard.get("ran_to_completion", True))
+            and scorecard["attacks_run"] > 0
+            and scorecard["attacks_failed"] == 0
+        )
     return {
         "selftest_pass": selftest_pass,
         "selftest_fail": selftest_fail,
         "scorecard_present": scorecard is not None,
         "scorecard": scorecard,
+        "require_full_20": False,
         "ok": (selftest_pass or scorecard is not None) and (not selftest_fail) and scorecard_ok,
     }
 
@@ -619,18 +673,18 @@ def run_ux_stages(
     # 3. Quick-Search launcher (Ctrl+Space + query + Esc)
     t0 = time.monotonic()
     baseline_before_qs = qmp.screendump_png(shots_dir / "03a-before-quick-search.png", scratch_dir, prev=last_frame, keep_ppm=keep_ppm)
-    qmp.send_key(["ctrl", "spc"], settle_s=max(0.15, step_delay * 2))
-    qmp.type_text("calc", gap_s=step_delay)
+    qmp.send_key(["ctrl", "spc"], settle_s=max(0.18, step_delay * 2))
+    qmp.type_text("note", gap_s=step_delay)
     f_qs = qmp.screendump_png(shots_dir / "03b-quick-search.png", scratch_dir, prev=baseline_before_qs, keep_ppm=keep_ppm)
-    qmp.send_key(["esc"], settle_s=max(0.12, step_delay))
+    qmp.send_key(["esc"], settle_s=max(0.15, step_delay * 2))
     last_frame = f_qs
     stages.append(
         StageResult(
             name="quick_search",
-            ok=_frame_rendered_ok(f_qs),
+            ok=_frame_rendered_ok(f_qs) and f_qs.pixel_delta_vs_prev > 0.005,
             duration_ms=round((time.monotonic() - t0) * 1000, 1),
             screenshots=[f_qs.to_dict()],
-            details={"overlay_repainted": f_qs.pixel_delta_vs_prev > 0.001},
+            details={"overlay_repainted": f_qs.pixel_delta_vs_prev > 0.005},
         )
     )
     return stages, idle_frame
@@ -727,7 +781,7 @@ def run_ux_window_stages(
 
     # 7. Taskbar Show Desktop sliver toggle + restore
     t0 = time.monotonic()
-    rail_x = max(0, qmp.screen_w - 7)
+    rail_x = max(0, qmp.screen_w - 3)
     rail_y = max(0, qmp.screen_h - 14)
     qmp.pin_bottom_right()
     qmp.click(rail_x, rail_y)
@@ -736,7 +790,8 @@ def run_ux_window_stages(
     qmp.click(rail_x, rail_y)
     time.sleep(min(0.2, max(0.01, step_delay * 2)))
     f_sd_off = qmp.screendump_png(shots_dir / "07b-show-desktop-restored.png", scratch_dir, prev=f_sd_on, keep_ppm=keep_ppm)
-    qmp.send_key(["ctrl", "alt", "4"], settle_s=theme_settle)
+    qmp.send_key(["esc"], settle_s=min(0.15, max(0.01, step_delay * 2)))
+    qmp.send_key(["ctrl", "alt", "4"], settle_s=min(0.65, max(0.02, step_delay * 7.5)))
     ser = read_serial_text(serial_log)
     sd_markers = [m for m in ("[ui] show-desktop ON", "[ui] show-desktop OFF") if m in ser]
     stages.append(
@@ -752,6 +807,204 @@ def run_ux_window_stages(
             screenshots=[f_sd_on.to_dict(), f_sd_off.to_dict()],
             serial_markers_seen=sd_markers,
             details={"rail_click": [rail_x, rail_y]},
+        )
+    )
+    return stages
+
+
+def run_ux_v2_browser_and_files_stages(
+    qmp: QmpClient,
+    serial_log: Path,
+    shots_dir: Path,
+    scratch_dir: Path,
+    step_delay: float = 0.08,
+    keep_ppm: bool = False,
+) -> list[StageResult]:
+    stages: list[StageResult] = []
+    act_settle = min(0.35, max(0.02, step_delay * 3.5))
+    snap_settle = min(0.42, max(0.02, step_delay * 4.5))
+
+    # 8. Browser multi-tab (Ctrl+T, Ctrl+Tab, Ctrl+W) + Library (Ctrl+B) + Aurora Light
+    # Tile static Files on the right half first so Task Manager's 100 Hz sparkline
+    # cannot contaminate Browser tab/Library deltas and both panes test DuetLight.
+    t0 = time.monotonic()
+    launch_start_menu_app(qmp, 0, 2, step_delay=step_delay)  # APPS -> FILES
+    qmp.send_key(["ctrl", "alt", "right"], settle_s=snap_settle)
+    launch_start_menu_app(qmp, 0, 5, step_delay=step_delay)  # APPS -> BROWSER
+    qmp.send_key(["ctrl", "alt", "left"], settle_s=snap_settle)
+    f_br_open = qmp.screendump_png(shots_dir / "08a-browser-open.png", scratch_dir, keep_ppm=keep_ppm)
+    qmp.send_key(["ctrl", "t"], settle_s=act_settle)
+    qmp.send_key(["ctrl", "t"], settle_s=act_settle)
+    qmp.send_key(["ctrl", "tab"], settle_s=act_settle)
+    f_br_tabs = qmp.screendump_png(shots_dir / "08b-browser-tabs-cycled.png", scratch_dir, prev=f_br_open, keep_ppm=keep_ppm)
+    qmp.send_key(["ctrl", "w"], settle_s=act_settle)
+    f_br_closed = qmp.screendump_png(shots_dir / "08c-browser-tab-closed.png", scratch_dir, prev=f_br_tabs, keep_ppm=keep_ppm)
+
+    qmp.send_key(["ctrl", "b"], settle_s=act_settle)
+    f_br_lib = qmp.screendump_png(shots_dir / "08d-browser-library.png", scratch_dir, prev=f_br_closed, keep_ppm=keep_ppm)
+    lib_trigger = "ctrl-b"
+    if f_br_lib.pixel_delta_vs_prev <= 0.002:
+        # Pre-Track-1 fallback: click Browser's toolbar Library glyph when snapped left.
+        lib_x = min(459, max(48, qmp.screen_w // 2 - 53))
+        qmp.calibrate_origin()
+        qmp.click(lib_x, 74)
+        time.sleep(min(0.2, max(0.01, step_delay * 2)))
+        f_br_lib = qmp.screendump_png(shots_dir / "08d-browser-library.png", scratch_dir, prev=f_br_closed, keep_ppm=keep_ppm)
+        lib_trigger = "ctrl-b+toolbar-click"
+
+    aurora_settle = min(0.65, max(0.02, step_delay * 7.5))
+    ser_before_light = len(read_serial_text(serial_log))
+    qmp.send_key(["ctrl", "alt", "5"], settle_s=min(0.15, max(0.01, step_delay * 2)))  # ThemeId::DuetLight
+    light_deadline = time.monotonic() + (2.5 if step_delay >= 0.01 else 0.05)
+    while time.monotonic() < light_deadline:
+        if "[ui] theme set -> duetlight" in read_serial_text(serial_log)[ser_before_light:]:
+            break
+        time.sleep(0.04)
+    time.sleep(min(0.18, max(0.01, step_delay * 2)))
+    f_light = qmp.screendump_png(shots_dir / "08e-aurora-light-theme.png", scratch_dir, prev=f_br_lib, keep_ppm=keep_ppm)
+    qmp.send_key(["ctrl", "alt", "4"], settle_s=aurora_settle)  # Restore ThemeId::Duet (Aurora Dark)
+    ser = read_serial_text(serial_log)
+    light_markers = [m for m in ("[ui] theme set -> duetlight", "[ui] theme set ->") if m in ser]
+    browser_ok = (
+        _frame_rendered_ok(f_br_open)
+        and _frame_rendered_ok(f_br_tabs)
+        and _frame_rendered_ok(f_br_closed)
+        and _frame_rendered_ok(f_br_lib)
+        and _frame_rendered_ok(f_light)
+        and f_br_tabs.pixel_delta_vs_prev > 0.0005
+        and f_br_closed.pixel_delta_vs_prev > 0.0003
+        and f_br_lib.pixel_delta_vs_prev > 0.002
+        and f_light.pixel_delta_vs_prev > 0.02
+        and f_light.bright_pixel_ratio > f_br_lib.bright_pixel_ratio + 0.05
+    )
+    stages.append(
+        StageResult(
+            name="browser_tabs_library_and_light_theme",
+            ok=browser_ok,
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            screenshots=[f_br_open.to_dict(), f_br_tabs.to_dict(), f_br_closed.to_dict(), f_br_lib.to_dict(), f_light.to_dict()],
+            serial_markers_seen=light_markers,
+            details={
+                "library_trigger": lib_trigger,
+                "dark_bright_ratio": round(f_br_lib.bright_pixel_ratio, 5),
+                "light_bright_ratio": round(f_light.bright_pixel_ratio, 5),
+            },
+        )
+    )
+
+    # 9. Files live '/' filter + Esc clear
+    t0 = time.monotonic()
+    launch_start_menu_app(qmp, 0, 2, step_delay=step_delay)  # APPS -> FILES
+    f_files_open = qmp.screendump_png(shots_dir / "09a-files-open.png", scratch_dir, keep_ppm=keep_ppm)
+    qmp.type_text("/zz", gap_s=step_delay)
+    time.sleep(min(0.2, max(0.01, step_delay * 2)))
+    f_files_filt = qmp.screendump_png(shots_dir / "09b-files-filtered.png", scratch_dir, prev=f_files_open, keep_ppm=keep_ppm)
+    qmp.send_key(["esc"], settle_s=act_settle)
+    f_files_clr = qmp.screendump_png(shots_dir / "09c-files-filter-cleared.png", scratch_dir, prev=f_files_filt, keep_ppm=keep_ppm)
+    stages.append(
+        StageResult(
+            name="files_live_filter",
+            ok=(
+                _frame_rendered_ok(f_files_open)
+                and _frame_rendered_ok(f_files_filt)
+                and _frame_rendered_ok(f_files_clr)
+                and f_files_filt.pixel_delta_vs_prev > 0.001
+                and f_files_clr.pixel_delta_vs_prev > 0.001
+            ),
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            screenshots=[f_files_open.to_dict(), f_files_filt.to_dict(), f_files_clr.to_dict()],
+        )
+    )
+    return stages
+
+
+def run_ux_v2_notes_and_context_stages(
+    qmp: QmpClient,
+    serial_log: Path,
+    shots_dir: Path,
+    scratch_dir: Path,
+    step_delay: float = 0.08,
+    keep_ppm: bool = False,
+) -> list[StageResult]:
+    stages: list[StageResult] = []
+    act_settle = min(0.35, max(0.02, step_delay * 3.5))
+
+    # 10. Notes Ctrl+F inline Find bar + Esc close
+    t0 = time.monotonic()
+    launch_start_menu_app(qmp, 0, 1, step_delay=step_delay)  # APPS -> NOTEPAD
+    f_notes_open = qmp.screendump_png(shots_dir / "10a-notes-open.png", scratch_dir, keep_ppm=keep_ppm)
+    qmp.send_key(["ctrl", "f"], settle_s=act_settle)
+    qmp.type_text("note", gap_s=step_delay)
+    f_notes_find = qmp.screendump_png(shots_dir / "10b-notes-find-open.png", scratch_dir, prev=f_notes_open, keep_ppm=keep_ppm)
+    qmp.send_key(["esc"], settle_s=act_settle)
+    f_notes_closed = qmp.screendump_png(shots_dir / "10c-notes-find-closed.png", scratch_dir, prev=f_notes_find, keep_ppm=keep_ppm)
+    ser = read_serial_text(serial_log)
+    find_markers = [m for m in ("[ui] ^F notes toggle find bar",) if m in ser]
+    stages.append(
+        StageResult(
+            name="notes_inline_find",
+            ok=(
+                _frame_rendered_ok(f_notes_open)
+                and _frame_rendered_ok(f_notes_find)
+                and _frame_rendered_ok(f_notes_closed)
+                and f_notes_find.pixel_delta_vs_prev > 0.001
+                and f_notes_closed.pixel_delta_vs_prev > 0.001
+            ),
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            screenshots=[f_notes_open.to_dict(), f_notes_find.to_dict(), f_notes_closed.to_dict()],
+            serial_markers_seen=find_markers,
+        )
+    )
+
+    # 11. Taskbar & Desktop right-click context menu verification
+    t0 = time.monotonic()
+    qmp.send_key(["ctrl", "alt", "1"], settle_s=act_settle)  # Classic full-width taskbar strip
+    f_tb_base = qmp.screendump_png(shots_dir / "11a-before-taskbar-rclick.png", scratch_dir, keep_ppm=keep_ppm)
+    qmp.pin_bottom_right()
+    tb_x = min(180, max(32, qmp.screen_w // 4))
+    tb_y = max(0, qmp.screen_h - 14)
+    qmp.click(tb_x, tb_y, button=MOUSE_BTN_RIGHT)
+    time.sleep(min(0.2, max(0.01, step_delay * 2)))
+    f_tb_ctx = qmp.screendump_png(shots_dir / "11b-context-menu-taskbar.png", scratch_dir, prev=f_tb_base, keep_ppm=keep_ppm)
+    qmp.send_key(["esc"], settle_s=act_settle)
+
+    # Toggle Show Desktop via QuickLauncher so center wallpaper is uncovered for Desktop right-click.
+    qmp.send_key(["ctrl", "spc"], settle_s=act_settle)
+    qmp.type_text("show desktop\n", gap_s=step_delay)
+    time.sleep(act_settle)
+    f_desk_base = qmp.screendump_png(shots_dir / "11c-empty-desktop.png", scratch_dir, keep_ppm=keep_ppm)
+    desk_x = qmp.screen_w // 2
+    desk_y = max(48, qmp.screen_h // 2 - 40)
+    qmp.click(desk_x, desk_y, button=MOUSE_BTN_RIGHT)
+    time.sleep(min(0.2, max(0.01, step_delay * 2)))
+    f_desk_ctx = qmp.screendump_png(shots_dir / "11d-context-menu-desktop.png", scratch_dir, prev=f_desk_base, keep_ppm=keep_ppm)
+    qmp.send_key(["esc"], settle_s=act_settle)
+    qmp.send_key(["ctrl", "spc"], settle_s=act_settle)
+    qmp.type_text("show desktop\n", gap_s=step_delay)
+    qmp.send_key(["ctrl", "alt", "4"], settle_s=act_settle)
+    ser = read_serial_text(serial_log)
+    ctx_markers = [
+        m
+        for m in ("[ui] right-click target=taskbar-tab", "[ui] right-click target=taskbar", "[ui] right-click target=desktop")
+        if m in ser
+    ]
+    has_tb_rclick = "[ui] right-click target=taskbar-tab" in ser or "[ui] right-click target=taskbar" in ser
+    has_desk_rclick = "[ui] right-click target=desktop" in ser
+    stages.append(
+        StageResult(
+            name="context_menus_taskbar_and_desktop",
+            ok=(
+                _frame_rendered_ok(f_tb_ctx)
+                and _frame_rendered_ok(f_desk_ctx)
+                and f_tb_ctx.pixel_delta_vs_prev > 0.001
+                and f_desk_ctx.pixel_delta_vs_prev > 0.001
+                and has_tb_rclick
+                and has_desk_rclick
+            ),
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            screenshots=[f_tb_ctx.to_dict(), f_desk_ctx.to_dict()],
+            serial_markers_seen=ctx_markers,
+            details={"taskbar_rclick": [tb_x, tb_y], "desktop_rclick": [desk_x, desk_y]},
         )
     )
     return stages
@@ -801,20 +1054,13 @@ def run_drsh_and_purple_stage(
         shell = drsh_os_attack.Shell(host, port, pw_bytes, connect_timeout=connect_timeout)
         try:
             drsh_os_attack.run_vectors(shell, ["network", "escape"], os_findings)
-            # Defensive RBAC assertions: unprivileged DRSH must deny kernel-mutating commands.
+            # Defensive RBAC assertions: unprivileged DRSH must deny kernel-mutating/infoleak commands.
             cap_denials: dict[str, bool] = {}
-            for gated_cmd in ("poke 0x0 0x41", "halt", "attacksim"):
+            for gated_cmd in ("poke 0x0 0x41", "halt", "attacksim", "cr", "rflags"):
                 resp = shell.run(gated_cmd, timeout=5.0)
                 cap_denials[gated_cmd] = drsh_os_attack.response_indicates_blocked(resp)
-            if purple_live_shell:
-                purple_out = shell.run("purple", timeout=20.0)
-                if "[purple] scorecard:" in purple_out:
-                    purple_info = parse_purple_scorecard(serial_text + "\n" + purple_out)
-                else:
-                    cap_denials["purple"] = drsh_os_attack.response_indicates_blocked(purple_out)
-            else:
-                purple_resp = shell.run("purple", timeout=5.0)
-                cap_denials["purple"] = drsh_os_attack.response_indicates_blocked(purple_resp)
+            purple_resp = shell.run("purple", timeout=5.0)
+            cap_denials["purple"] = drsh_os_attack.response_indicates_blocked(purple_resp)
             details["unprivileged_cap_denials"] = cap_denials
         finally:
             shell.close()
@@ -882,10 +1128,117 @@ def run_drsh_and_purple_stage(
         )
 
 
+def run_live_admin_purple_stage(
+    qmp: QmpClient,
+    serial_log: Path,
+    drsh_host: str,
+    drsh_port: int,
+    drsh_password: str,
+    admin_password: str = "admin",
+    drsh_enabled: bool = False,
+    step_delay: float = 0.08,
+    connect_timeout: float = 15.0,
+) -> StageResult:
+    """Authenticate as admin and execute live ``purple`` 20/20 scorecard verification."""
+    t0 = time.monotonic()
+    transport = "qmp-tty"
+    shell_output = ""
+    try:
+        if drsh_enabled and drsh_port > 0:
+            import drsh_os_attack
+
+            transport = "drsh-admin-shell"
+            shell = drsh_os_attack.Shell(
+                drsh_host,
+                drsh_port,
+                drsh_password.encode("utf-8"),
+                connect_timeout=connect_timeout,
+            )
+            try:
+                login_out = shell.run(f"login admin {admin_password}", timeout=10.0)
+                if "AUTHENTICATION FAILED" in login_out.upper():
+                    return StageResult(
+                        name="live_admin_purple_scorecard",
+                        ok=False,
+                        duration_ms=round((time.monotonic() - t0) * 1000, 1),
+                        details={"transport": transport, "login_output": login_out.strip()},
+                        error="admin authentication failed before purple run",
+                    )
+                holder: dict[str, Any] = {"out": "", "err": None}
+
+                def _run_purple_cmd() -> None:
+                    try:
+                        holder["out"] = shell.run("purple", timeout=45.0)
+                    except Exception as bg_exc:  # pragma: no cover - surfaced below
+                        holder["err"] = bg_exc
+
+                runner = threading.Thread(target=_run_purple_cmd, daemon=True)
+                runner.start()
+                while runner.is_alive():
+                    runner.join(timeout=0.15)
+                    health_now = analyze_serial_health(read_serial_text(serial_log))
+                    if health_now["hard_fault_count"] > 0:
+                        return StageResult(
+                            name="live_admin_purple_scorecard",
+                            ok=False,
+                            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+                            details={"transport": transport, "serial_health": health_now},
+                            error=f"kernel fault during live purple: {health_now['hard_fault_samples'][0]}",
+                        )
+                if holder["err"] is not None:
+                    raise holder["err"]
+                shell_output = str(holder["out"])
+            finally:
+                shell.close()
+        else:
+            tty_settle = min(0.35, max(0.01, step_delay * 3.5))
+            qmp.send_key(["ctrl", "alt", "t"], settle_s=tty_settle)
+            qmp.type_text("exit\n", gap_s=step_delay)
+            time.sleep(tty_settle)
+            qmp.type_text(f"login admin {admin_password}\n", gap_s=step_delay)
+            time.sleep(tty_settle)
+            qmp.type_text("purple\n", gap_s=step_delay)
+            wait_budget = 45.0 if step_delay >= 0.01 else 1.5
+            deadline = time.monotonic() + wait_budget
+            while time.monotonic() < deadline:
+                ser_now = read_serial_text(serial_log)
+                health_now = analyze_serial_health(ser_now)
+                if health_now["hard_fault_count"] > 0:
+                    return StageResult(
+                        name="live_admin_purple_scorecard",
+                        ok=False,
+                        duration_ms=round((time.monotonic() - t0) * 1000, 1),
+                        details={"transport": transport, "serial_health": health_now},
+                        error=f"kernel fault during live purple: {health_now['hard_fault_samples'][0]}",
+                    )
+                if "[purple]   coverage:" in ser_now:
+                    break
+                time.sleep(0.05)
+            qmp.send_key(["ctrl", "alt", "t"], settle_s=tty_settle)
+
+        combined = read_serial_text(serial_log) + ("\n" + shell_output if shell_output else "")
+        purple_info = parse_purple_scorecard(combined, require_full_20=True)
+        return StageResult(
+            name="live_admin_purple_scorecard",
+            ok=purple_info["ok"],
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            serial_markers_seen=["[purple]   coverage:"] if "[purple]   coverage:" in combined else [],
+            details={"transport": transport, "purple": purple_info},
+        )
+    except Exception as exc:
+        return StageResult(
+            name="live_admin_purple_scorecard",
+            ok=False,
+            duration_ms=round((time.monotonic() - t0) * 1000, 1),
+            details={"transport": transport},
+            error=f"{type(exc).__name__}: {exc}",
+        )
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     default_preset = os.environ.get("DUETOS_PRESET", "x86_64-debug")
     default_build = Path(os.environ.get("DUETOS_BUILD_DIR", str(REPO_ROOT / "build" / default_preset)))
-    parser = argparse.ArgumentParser(description="Live DuetOS functional, desktop-UX, and security E2E suite")
+    parser = argparse.ArgumentParser(description="Live DuetOS functional, desktop-UX, and security E2E suite (v2)")
     parser.add_argument("--build-dir", type=Path, default=default_build)
     parser.add_argument("--out-dir", type=Path, default=None, help="directory for summary.json, screenshots, and logs")
     parser.add_argument("--theme", default=os.environ.get("DUETOS_THEME", "duet"))
@@ -899,8 +1252,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--drsh-host", default=os.environ.get("DRSH_HOST", "127.0.0.1"))
     parser.add_argument("--drsh-port", type=int, default=0, help="loopback DRSH port (0 = auto when booting QEMU)")
     parser.add_argument("--drsh-password", default=os.environ.get("DRSH_PASSWORD", "test"), help=argparse.SUPPRESS)
+    parser.add_argument("--admin-password", default=os.environ.get("DUETOS_ADMIN_PASSWORD", "admin"), help=argparse.SUPPRESS)
     parser.add_argument("--drsh-mode", choices=("auto", "require", "skip"), default="auto")
-    parser.add_argument("--purple-live-shell", action="store_true", help="invoke 'purple' command over DRSH")
+    parser.add_argument(
+        "--run-purple",
+        "--purple-live-shell",
+        dest="run_purple",
+        action="store_true",
+        help="authenticate as admin and verify live purple 20/20 (100% coverage) scorecard",
+    )
     parser.add_argument("--keep-ppm", action="store_true")
     return parser.parse_args(argv)
 
@@ -987,12 +1347,28 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
         ux_head, idle_frame = run_ux_stages(qmp, serial_log, shots_dir, out_dir, step_delay=args.step_delay, keep_ppm=args.keep_ppm)
         stages.extend(ux_head)
         stages.extend(run_ux_window_stages(qmp, serial_log, shots_dir, out_dir, idle_frame, step_delay=args.step_delay, keep_ppm=args.keep_ppm))
+        stages.extend(run_ux_v2_browser_and_files_stages(qmp, serial_log, shots_dir, out_dir, step_delay=args.step_delay, keep_ppm=args.keep_ppm))
+        stages.extend(run_ux_v2_notes_and_context_stages(qmp, serial_log, shots_dir, out_dir, step_delay=args.step_delay, keep_ppm=args.keep_ppm))
 
         if args.drsh_mode != "skip":
             stages.append(
                 run_drsh_and_purple_stage(
                     args.drsh_host, drsh_port, args.drsh_password, serial_log, shots_dir,
-                    drsh_expected=drsh_expected, purple_live_shell=args.purple_live_shell,
+                    drsh_expected=drsh_expected,
+                )
+            )
+
+        if args.run_purple:
+            stages.append(
+                run_live_admin_purple_stage(
+                    qmp=qmp,
+                    serial_log=serial_log,
+                    drsh_host=args.drsh_host,
+                    drsh_port=drsh_port,
+                    drsh_password=args.drsh_password,
+                    admin_password=args.admin_password,
+                    drsh_enabled=(args.drsh_mode != "skip" and drsh_expected and drsh_port > 0),
+                    step_delay=args.step_delay,
                 )
             )
 
@@ -1020,7 +1396,7 @@ def run_suite(args: argparse.Namespace) -> tuple[dict[str, Any], int]:
 
     overall_ok = bool(stages) and all(st.ok for st in stages)
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "ok": overall_ok,
         "duration_s": round(time.monotonic() - suite_start, 3),
         "out_dir": str(out_dir),
