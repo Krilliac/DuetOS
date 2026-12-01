@@ -23,6 +23,7 @@
 #include "net/socket.h"
 #include "proc/job.h"
 #include "util/string.h"
+#include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/section.h"
@@ -1581,6 +1582,8 @@ bool ProcessHasBorrowedUserMappings(const Process* owner)
         if (owner->linux_shm_attaches[slot].in_use)
             return true;
     }
+    if (duetos::subsystems::graphics::VkHasBorrowedUserMappings(owner))
+        return true;
     return false;
 }
 
@@ -2016,9 +2019,12 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         }
 
         // These helpers run outside the compositor lock. TrackPopup takes its
-        // own locks in tp_lock -> compositor order; GDI owns a separate pool.
+        // own locks in tp_lock -> compositor order; GDI and Vulkan each own
+        // separate pools. Reaping Vulkan before AddressSpaceRelease unmaps any
+        // borrowed user memory cleanly while p->as is still live.
         duetos::subsystems::win32::TrackPopupCancelByOwner(p->pid);
         duetos::subsystems::win32::GdiReapByOwner(p->pid);
+        (void)duetos::subsystems::graphics::VkReapByOwner(p->pid);
 
         arch::SerialLineGuard guard;
         arch::SerialWrite("[proc] destroy pid=");
