@@ -129,7 +129,17 @@ int main()
     EXPECT_EQ(ux::HitTestCrumbSegments(segs, n3, 110U), i32(-1)); // current leaf is not clickable
     EXPECT_EQ(ux::HitTestCrumbSegments(segs, n3, 5U), i32(-1));
 
-    // 6. Diagnostic messages are non-empty for every enum value.
+    // 6. StrEqCi bounded-read safety on exact-sized non-NUL buffers (ASan guard).
+    {
+        const char exact_a[4] = {'a', 'b', 'c', 'd'};
+        const char exact_b[4] = {'A', 'B', 'C', 'D'};
+        EXPECT_FALSE(ux::StrEqCi(exact_a, exact_b, 4U));
+        EXPECT_FALSE(ux::StrEqCi(exact_a, "abcd", 4U));
+        EXPECT_TRUE(ux::StrEqCi("abcd", "ABCD", 5U));
+        EXPECT_FALSE(ux::StrEqCi("abcd", "ABCD", 4U));
+    }
+
+    // 7. Diagnostic messages are non-empty for every enum value.
     for (duetos::u8 r = 0; r <= static_cast<duetos::u8>(ux::RenameRejectReason::PathOverflow); ++r)
     {
         const char* msg = ux::RenameRejectMessage(static_cast<ux::RenameRejectReason>(r));

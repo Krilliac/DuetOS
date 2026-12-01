@@ -383,7 +383,7 @@ inline bool StrEqCi(const char* a, const char* b, duetos::u32 max_len = 4096U)
         ++i;
     }
     if (i >= max_len)
-        return a[i] == '\0' && b[i] == '\0';
+        return false;
     return a[i] == '\0' && b[i] == '\0';
 }
 

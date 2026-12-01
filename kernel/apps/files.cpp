@@ -1661,7 +1661,7 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
         return;
     }
 
-    char header[40];
+    char header[64];
     u32 h_off = 0;
     const char* prefix = "RAM:/";
     for (u32 i = 0; prefix[i] != '\0' && h_off + 1 < sizeof(header); ++i)
@@ -2903,6 +2903,7 @@ bool BuildFat32EntryPath(const char* name, char* out, u32 out_cap)
 constinit u32 g_rename_raw_row = 0;
 constinit u32 g_rename_cluster = 0;
 constinit bool g_rename_active = false;
+constinit char g_rename_old_name[128] = {};
 
 void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
 {
@@ -2910,16 +2911,33 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
     g_rename_active = false;
     if (!was_active || r != duetos::drivers::video::DialogResult::Ok || text == nullptr)
     {
+        g_rename_old_name[0] = '\0';
         duetos::drivers::video::NotifyShow("rename cancelled");
         return;
     }
-    if (g_state.mode != Mode::Fat32 || Fat32CurrentCluster() != g_rename_cluster ||
-        g_rename_raw_row >= g_state.fat_count)
+
+    const ux::RenameRejectReason syn = ux::ValidateNewFilename(text, ux::kFilesNameMaxLen);
+    if (syn != ux::RenameRejectReason::Ok)
     {
+        g_rename_old_name[0] = '\0';
+        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(syn), duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::SoundCueError();
+        duetos::arch::SerialWrite("[files] rename rejected: ");
+        duetos::arch::SerialWrite(ux::RenameRejectMessage(syn));
+        duetos::arch::SerialWrite("\n");
+        return;
+    }
+
+    if (g_state.mode != Mode::Fat32 || Fat32CurrentCluster() != g_rename_cluster ||
+        g_rename_raw_row >= g_state.fat_count ||
+        !ux::StrEqCi(g_state.fat_entries[g_rename_raw_row].name, g_rename_old_name, sizeof(g_rename_old_name)))
+    {
+        g_rename_old_name[0] = '\0';
         duetos::drivers::video::NotifyShowKind("rename: directory changed", duetos::drivers::video::NotifyKind::Error);
         duetos::drivers::video::SoundCueError();
         return;
     }
+    g_rename_old_name[0] = '\0';
 
     namespace fat = duetos::fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
@@ -2955,9 +2973,7 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         (duetos::security::PersistenceMatchesPath(src) || duetos::security::PersistenceMatchesPath(dst));
 
     fat::DirEntry dst_probe{};
-    const bool dst_exists = (ux::ValidateNewFilename(text) == ux::RenameRejectReason::Ok)
-                                ? fat::Fat32LookupPath(v, dst, &dst_probe)
-                                : false;
+    const bool dst_exists = fat::Fat32LookupPath(v, dst, &dst_probe);
 
     const ux::RenameRejectReason reason =
         ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, fat::Fat32VolumeIsReadOnly(v), is_dir,
@@ -2982,7 +2998,7 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
         RescanFat32();
         for (u32 i = 0; i < g_state.fat_count; ++i)
         {
-            if (ux::StrEqCi(g_state.fat_entries[i].name, text))
+            if (ux::StrEqCi(g_state.fat_entries[i].name, text, sizeof(g_state.fat_entries[i].name)))
             {
                 u32 vis_idx = 0;
                 if (RawToFiltered(i, &vis_idx))
@@ -3011,6 +3027,12 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
 
 bool StartRenameForRawRow(u32 raw_idx)
 {
+    if (g_rename_active || duetos::drivers::video::DialogIsActive())
+    {
+        duetos::drivers::video::NotifyShowKind("rename: dialog already active",
+                                               duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
     if (g_state.mode == Mode::Ramfs)
     {
         duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::ReadOnlyFs),
@@ -3078,10 +3100,18 @@ bool StartRenameForRawRow(u32 raw_idx)
         return false;
     }
 
+    if (!duetos::drivers::video::InputBoxOpen("RENAME", "Enter new name:", e.name, OnFat32RenameDialogResult, nullptr))
+    {
+        duetos::drivers::video::NotifyShowKind("rename: dialog busy", duetos::drivers::video::NotifyKind::Warning);
+        return false;
+    }
     g_rename_raw_row = raw_idx;
     g_rename_cluster = Fat32CurrentCluster();
+    u32 oi = 0;
+    for (; e.name[oi] != '\0' && oi + 1U < sizeof(g_rename_old_name); ++oi)
+        g_rename_old_name[oi] = e.name[oi];
+    g_rename_old_name[oi] = '\0';
     g_rename_active = true;
-    duetos::drivers::video::InputBoxOpen("RENAME", "Enter new name:", e.name, OnFat32RenameDialogResult, nullptr);
     return true;
 }
 
