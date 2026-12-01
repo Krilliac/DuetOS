@@ -93,7 +93,8 @@ fi
 section "GATE 3: native syscall IDL is complete and reproducible"
 if python3 tools/test/check-native-syscall-idl.py && \
    python3 tools/test/test-native-syscall-idl.py -q; then
-    ok "223-row native syscall IDL, policy, and generated artifacts agree"
+    idl_rows="$(grep -cE '^[[:space:]]*X[[:space:]]*\(' kernel/syscall/syscall_names.def || true)"
+    ok "${idl_rows}-row native syscall IDL, policy, and generated artifacts agree"
 else
     fail "native syscall IDL validation failed"
 fi
@@ -101,11 +102,17 @@ fi
 # ---------------------------------------------------------------------------
 # INFO — STUB/GAP inventory. CLAUDE.md treats this as the live gap audit
 # list. Not a gate (markers are expected to exist); surfaced so a run of
-# the analyzer doubles as the inventory refresh.
+# the analyzer doubles as the inventory refresh. Uses grep rather than
+# `git grep` so WSL scratch copies (synced with --exclude=/.git), Windows
+# linked worktrees, and root-owned containers never abort with rc=128.
 # ---------------------------------------------------------------------------
 section "INFO: STUB/GAP marker inventory"
-stub_n="$(git grep -nE '// STUB:'  -- kernel userland drivers subsystems 2>/dev/null | wc -l | tr -d ' ')"
-gap_n="$( git grep -nE '// GAP:'   -- kernel userland drivers subsystems 2>/dev/null | wc -l | tr -d ' ')"
+scan_dirs=()
+for d in kernel userland drivers subsystems; do
+    [[ -d "${d}" ]] && scan_dirs+=("${d}")
+done
+stub_n="$({ grep -rnE '// STUB:' "${scan_dirs[@]}" 2>/dev/null || true; } | wc -l | tr -d ' ')"
+gap_n="$({  grep -rnE '// GAP:'  "${scan_dirs[@]}" 2>/dev/null || true; } | wc -l | tr -d ' ')"
 printf 'STUB markers: %s\nGAP markers:  %s\n' "${stub_n}" "${gap_n}"
 printf '(refresh the list with: git grep -nE "// (STUB|GAP):")\n'
 

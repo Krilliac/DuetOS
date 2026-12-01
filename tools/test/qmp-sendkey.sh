@@ -21,7 +21,8 @@
 
 set -euo pipefail
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
 
 if [[ $# -ne 1 ]]; then
     echo "usage: $0 KEY" >&2
@@ -37,7 +38,6 @@ INPUT="$1"
 # by hyphens. A bare modifier (ctrl, alt, shift, meta) is also valid as a
 # standalone key.
 # ---------------------------------------------------------------------------
-readonly VALID_MODIFIERS="ctrl alt shift meta"
 readonly VALID_KEYS="
 a b c d e f g h i j k l m n o p q r s t u v w x y z
 0 1 2 3 4 5 6 7 8 9

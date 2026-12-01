@@ -242,6 +242,28 @@ jobs:
           python3 tools/test/test-service-package-ci-contract.py
           python3 tools/test/test-release-publisher-singleton-contract.py
           python3 tools/test/test-parallel-claim-safety.py
+          python3 tools/test/test-address-space-write-lease-contract.py
+          python3 tools/test/test-ap-trampoline-frame-contract.py
+          python3 tools/test/test-arp-copyout-consumers-contract.py
+          python3 tools/test/test-createprocess-command-line-contract.py
+          python3 tools/test/test-crypto-rng-csprng-contract.py
+          python3 tools/test/test-elf-unwind-selftest-smp-contract.py
+          python3 tools/test/test-endpoint-request-ledger-identity-contract.py
+          python3 tools/test/test-fix-journal-lock-order-contract.py
+          python3 tools/test/test-kstack-guard-classify-contract.py
+          python3 tools/test/test-oom-injection-scope-contract.py
+          python3 tools/test/test-process-key-contract.py
+          python3 tools/test/test-pte-wx-drift-contract.py
+          python3 tools/test/test-service-control-ingress-contract.py
+          python3 tools/test/test-service-control-platform-contract.py
+          python3 tools/test/test-service-exit-reap-ledger-contract.py
+          python3 tools/test/test-service-runtime-reaper-contract.py
+          python3 tools/test/test-stress-driver-smp-order-contract.py
+          python3 tools/test/test-syscall-doc-preserve-contract.py
+          python3 tools/test/test-thread-group-contract.py
+          python3 tools/test/test-watchdog-nonblocking-contract.py
+          python3 tools/test/test-check-syscall-arg-contracts.py
+          python3 tools/test/test-check-spinlock-log-order.py
       - name: Configure
         run: cmake --preset x86_64-debug
       - name: Build

@@ -325,8 +325,7 @@ echo "KPATH (code path execution ledger)"
 kpath_line=$(grep -aoE '\[kpath\] visited=[0-9]+/[0-9]+[^[:cntrl:]]*' "$LOG" | tail -1)
 if [ -n "$kpath_line" ]; then
     echo "  ${kpath_line}"
-    # Extract visited/total + percentage for a quick coverage gate.
-    vis=$(echo "$kpath_line" | grep -aoE 'visited=[0-9]+/[0-9]+' | head -1)
+    # Extract percentage for a quick coverage gate.
     pct=$(echo "$kpath_line" | grep -aoE '\([0-9]+%\)' | head -1 | tr -d '()%')
     if [ -n "$pct" ] && [ "$pct" -lt 20 ]; then
         echo "  !! kpath visited% suspiciously low (${pct}%) — coverage regression?"

@@ -60,8 +60,31 @@ INCLUDE_ROOTS = ("", "kernel", "tests/host", "tools/vmm/src", "tools/pkg/src")
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
 
 
+def wsl_gitdir_for_linked_worktree(root):
+    if os.name == "nt":
+        return None
+    dot_git = os.path.join(root, ".git")
+    if not os.path.isfile(dot_git):
+        return None
+    try:
+        content = open(dot_git, encoding="utf-8", errors="replace").read().strip()
+    except OSError:
+        return None
+    m = re.match(r"^gitdir:\s*([A-Za-z]):[\\/](.+)$", content)
+    if not m:
+        return None
+    candidate = "/mnt/%s/%s" % (m.group(1).lower(), m.group(2).replace("\\", "/"))
+    return candidate if os.path.isdir(candidate) else None
+
+
 def run_git(root, args, input_text=None):
-    commands = [(["git", "-C", root] + args, root)]
+    commands = [(["git", "-c", "safe.directory=*", "-C", root] + args, root)]
+    wsl_gitdir = wsl_gitdir_for_linked_worktree(root)
+    if wsl_gitdir:
+        commands.insert(
+            0,
+            (["git", "-c", "safe.directory=*", "--git-dir=" + wsl_gitdir, "--work-tree=" + root] + args, root),
+        )
     windows_git = shutil.which("git.exe")
     wslpath = shutil.which("wslpath")
     if os.name != "nt" and windows_git and wslpath:

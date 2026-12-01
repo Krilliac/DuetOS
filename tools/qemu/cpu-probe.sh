@@ -40,7 +40,7 @@ CSV="${DUETOS_CPU_CSV:-/tmp/cpu_samples.csv}"
 : > "$LOG"
 echo "wall_s,cpu_pct,guest_t" > "$CSV"
 
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 DUETOS_TIMEOUT="$TIMEOUT_SECS" DUETOS_DISPLAY=none tools/qemu/run.sh > "$LOG" 2>&1 &
 RUN_PID=$!
 
@@ -61,10 +61,10 @@ start_wall=$(date +%s.%N)
 
 while kill -0 "$QPID" 2>/dev/null; do
     now=$(date +%s.%N)
-    st=$(cat /proc/$QPID/stat 2>/dev/null) || break
-    rest=${st#*) }                 # skip pid + (comm); fields 14/15 follow
-    set -- $rest
-    ticks=$(( $12 + $13 ))         # utime + stime (clock ticks)
+    st=$(cat "/proc/$QPID/stat" 2>/dev/null) || break
+    rest=${st#*) }                 # skip pid + (comm); fields 3.. follow (utime=idx 11, stime=idx 12)
+    read -r -a stat_fields <<< "$rest"
+    ticks=$(( stat_fields[11] + stat_fields[12] )) # utime + stime (clock ticks)
     wall_rel=$(awk -v a="$now" -v b="$start_wall" 'BEGIN{printf "%.3f", a-b}')
     if [ "$prev_ticks" -ne 0 ]; then
         dt=$(awk -v a="$now" -v b="$prev_wall" 'BEGIN{printf "%.4f", a-b}')

@@ -54,6 +54,6 @@ rsync -a --delete \
     --exclude=/build --exclude=/.git --exclude=node_modules \
     --exclude='*.log' --exclude='cmake-build-*' \
     --exclude='.vs' --exclude='.vscode' \
-    --exclude=/.claude/worktrees \
+    --exclude='/.worktrees' --exclude=/.claude/worktrees \
     "$SRC/" "$DEST/"
 echo "synced -> $DEST"

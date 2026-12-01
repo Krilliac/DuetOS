@@ -29,8 +29,9 @@
 
 set -euo pipefail
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR REPO_ROOT
 
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
 BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
@@ -592,7 +593,7 @@ QEMU_ARGS=(
     -serial   "${DUETOS_GDB_TRANSPORT_QEMU}"
     "${REBOOT_ARGS[@]}"
     "${SHUTDOWN_ARGS[@]}"
-    -d        int,cpu_reset
+    -d        "int,cpu_reset"
     -D        qemu.log
     -debugcon "file:${MINIDUMP_FILE}"
     # isa-debug-exit: a tiny device that lets the guest exit QEMU

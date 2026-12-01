@@ -190,7 +190,7 @@ named export is real. Page-level limits:
 | `comtest` | 2 | `userland/libs/comtest/` |
 | `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `crypt32` | 48 | `userland/libs/crypt32/` |
-| `customdll2` | 1 | `userland/libs/customdll2/` |
+| `customdll2` | 2 | `userland/libs/customdll2/` |
 | `customdll` | 3 | `userland/libs/customdll/` |
 | `d2d1` | 1 | `userland/libs/d2d1/` |
 | `d3d11` | 4 | `userland/libs/d3d11/` |
@@ -209,7 +209,7 @@ named export is real. Page-level limits:
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
 | `kernel32_32` | 132 | `userland/libs/kernel32_32/` |
-| `kernel32` | 457 | `userland/libs/kernel32/` |
+| `kernel32` | 460 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `msvcp140` | 6 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 70 | `userland/libs/msvcrt_32/` |
@@ -227,7 +227,7 @@ named export is real. Page-level limits:
 | `sxslib` | 2 | `userland/libs/sxslib/` |
 | `ucrtbase` | 136 | `userland/libs/ucrtbase/` |
 | `user32_32` | 164 | `userland/libs/user32_32/` |
-| `user32` | 225 | `userland/libs/user32/` |
+| `user32` | 227 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140` | 22 | `userland/libs/vcruntime140/` |
