@@ -90,10 +90,6 @@ AppLabel& DspFooter()
 
 void BindSettingsDisplayOnce()
 {
-    if (g_settings_display_bound)
-        return;
-    g_settings_display_bound = true;
-
     const auto& th = ThemeCurrent();
     const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
     const u32 fg = th.console_fg;
@@ -114,6 +110,7 @@ void BindSettingsDisplayOnce()
     f.fg_rgb = dim;
     f.bg_rgb = bg;
     f.align_left = true;
+    g_settings_display_bound = true;
 }
 
 void RebindSettingsDisplayBounds(u32 x, u32 y, u32 w, u32 h)

@@ -60,10 +60,6 @@ AppLabel& KbdFooter()
 
 void BindSettingsKeyboardOnce()
 {
-    if (g_settings_keyboard_bound)
-        return;
-    g_settings_keyboard_bound = true;
-
     const auto& th = ThemeCurrent();
     const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
     const u32 fg = th.console_fg;
@@ -84,6 +80,7 @@ void BindSettingsKeyboardOnce()
     f.fg_rgb = dim;
     f.bg_rgb = bg;
     f.align_left = true;
+    g_settings_keyboard_bound = true;
 }
 
 void RebindSettingsKeyboardBounds(u32 x, u32 y, u32 w, u32 h)

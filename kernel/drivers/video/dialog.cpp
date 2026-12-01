@@ -217,11 +217,11 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
     if (g_state.kind == DialogKind::None || is_release)
         return g_state.kind != DialogKind::None;
     using namespace duetos::drivers::input;
-    if (keycode == kKeyEnter || keycode == 0x0A || keycode == '=')
+    const bool eq_ok = (g_state.kind == DialogKind::Message && keycode == '=');
+    if (keycode == kKeyEnter || keycode == 0x0A || keycode == 0x0D || eq_ok)
     {
-        // '=' here covers the rare case of an unmapped Enter on a
-        // bare-bones layout. Enter / numpad-Enter both arrive as
-        // kKeyEnter on the PS/2 path.
+        // Enter / Return resolves OK. '=' is accepted only on
+        // MessageBox so an InputBox can still receive '=' characters.
         Resolve(DialogResult::Ok);
         return true;
     }
@@ -232,7 +232,7 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
     }
     if (g_state.kind == DialogKind::Input)
     {
-        if (keycode == kKeyBackspace || keycode == 0x08)
+        if (keycode == kKeyBackspace || keycode == 0x08 || keycode == 0x7F)
         {
             if (g_state.input_len > 0)
             {
@@ -249,18 +249,9 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
 
 bool DialogFeedChar(char c)
 {
-    if (g_state.kind != DialogKind::Input)
-        return g_state.kind != DialogKind::None;
+    if (g_state.kind == DialogKind::None)
+        return false;
     const u8 uc = static_cast<u8>(c);
-    if (uc == 0x08)
-    {
-        if (g_state.input_len > 0)
-        {
-            --g_state.input_len;
-            g_state.input_buf[g_state.input_len] = '\0';
-        }
-        return true;
-    }
     if (uc == 0x0A || uc == 0x0D)
     {
         Resolve(DialogResult::Ok);
@@ -269,6 +260,17 @@ bool DialogFeedChar(char c)
     if (uc == 0x1B)
     {
         Resolve(DialogResult::Cancel);
+        return true;
+    }
+    if (g_state.kind != DialogKind::Input)
+        return true;
+    if (uc == 0x08 || uc == 0x7F)
+    {
+        if (g_state.input_len > 0)
+        {
+            --g_state.input_len;
+            g_state.input_buf[g_state.input_len] = '\0';
+        }
         return true;
     }
     if (uc >= 0x20 && uc <= 0x7E && g_state.input_len + 1 < kDialogInputMax)
