@@ -299,21 +299,25 @@ isr_common:
      * BEFORE writing any target slot. */
     cmp     word ptr [rsp + 144], 0x3B
     jne     90f
-    mov     r11, [rsp + 104]    /* source: rbx (arg1) */
-    mov     r12, [rsp + 96]     /* source: rcx (arg2) */
-    mov     r13, [rsp + 80]     /* source: rsi (arg4) */
-    mov     r14, [rsp + 72]     /* source: rdi (arg5) */
-    mov     r15, [rsp + 64]     /* source: rbp (arg6) */
-    mov     [rsp + 72],  r11    /* target rdi := arg1 */
-    mov     [rsp + 80],  r12    /* target rsi := arg2 */
-    mov     [rsp + 40],  r13    /* target r10 := arg4 */
-    mov     [rsp + 56],  r14    /* target r8  := arg5 */
-    mov     [rsp + 48],  r15    /* target r9  := arg6 */
-    /* rdx (arg3) and rax (syscall_no) are already where the
-     * C++ dispatcher expects them. The CPU zero-extended every
-     * 32-bit register write on the user side, so the slots
-     * holding 32-bit user pointers already contain a clean
-     * 64-bit value (high 32 == 0). */
+    /* Zero-extend every 32-bit compat GPR slot so dirty upper 32 bits never
+     * cross into TrapDispatch or look like >4 GiB pointers/syscall numbers. */
+    mov     r11d, dword ptr [rsp + 104] /* source: ebx (arg1) */
+    mov     r12d, dword ptr [rsp + 96]  /* source: ecx (arg2) */
+    mov     r13d, dword ptr [rsp + 80]  /* source: esi (arg4) */
+    mov     r14d, dword ptr [rsp + 72]  /* source: edi (arg5) */
+    mov     r15d, dword ptr [rsp + 64]  /* source: ebp (arg6) */
+    mov     [rsp + 104], r11            /* scrub rbx upper bits */
+    mov     [rsp + 96],  r12            /* scrub rcx upper bits */
+    mov     [rsp + 64],  r15            /* scrub rbp upper bits */
+    mov     [rsp + 72],  r11            /* target rdi := arg1 */
+    mov     [rsp + 80],  r12            /* target rsi := arg2 */
+    mov     [rsp + 40],  r13            /* target r10 := arg4 */
+    mov     [rsp + 56],  r14            /* target r8  := arg5 */
+    mov     [rsp + 48],  r15            /* target r9  := arg6 */
+    mov     r11d, dword ptr [rsp + 88]  /* source: edx (arg3) */
+    mov     [rsp + 88],  r11            /* scrub rdx upper bits */
+    mov     r11d, dword ptr [rsp + 112] /* source: eax (syscall_no) */
+    mov     [rsp + 112], r11            /* scrub rax upper bits */
 90:
 
     /* SysV AMD64: first argument in rdi. Point it at the trap frame. */

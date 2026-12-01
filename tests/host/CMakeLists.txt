@@ -1134,3 +1134,7 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# PE32 (32-bit compat) vs 64-bit canonical user address-range bounds
+# enforced by CopyFromUser/CopyToUser, section/VM syscalls, and context edits.
+add_host_test(uaccess_pe32_bounds)
