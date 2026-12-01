@@ -118,14 +118,15 @@ AppLabel& NcFooterLabel()
 
 void OnClearConfirm(duetos::drivers::video::DialogResult result, const char* /*text*/, void* /*user*/)
 {
-    if (result == duetos::drivers::video::DialogResult::Ok)
-    {
-        duetos::drivers::video::NotifyHistoryClear();
-        g_selection = 0;
-        g_scroll = 0;
-        g_hover_row_1 = 0;
-        duetos::drivers::video::NotifyShowKind("notify history cleared", duetos::drivers::video::NotifyKind::Info);
-    }
+    if (result != duetos::drivers::video::DialogResult::Ok)
+        return;
+    duetos::drivers::video::CompositorLock();
+    duetos::drivers::video::NotifyHistoryClear();
+    g_selection = 0;
+    g_scroll = 0;
+    g_hover_row_1 = 0;
+    duetos::drivers::video::NotifyShowKind("notify history cleared", duetos::drivers::video::NotifyKind::Info);
+    duetos::drivers::video::CompositorUnlock();
 }
 
 void RequestClearConfirm()

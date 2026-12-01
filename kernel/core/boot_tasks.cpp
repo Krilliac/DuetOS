@@ -146,6 +146,7 @@ void UiTickerTask(void*)
         // a heap stats read + a registry walk. No-op when the
         // app hasn't been initialised yet.
         duetos::apps::sysmon::SysmonTick();
+        duetos::apps::dbg::DbgTick();
         duetos::drivers::video::CompositorLock();
         // F-029: drive the Display panel's resolution revert-timeout
         // here — OUTSIDE the compose pass (DesktopCompose below) but
@@ -1101,7 +1102,14 @@ void KbdReaderTask(void*)
             // compositor lock — it may do FAT32 I/O, and nesting
             // fat32 under compositor is the compositor<->fat32
             // lockdep cycle this defers to break.
-            duetos::drivers::video::DialogDrainResolved();
+            if (duetos::drivers::video::DialogDrainResolved())
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+            }
             continue;
         }
 
@@ -1428,7 +1436,6 @@ void KbdReaderTask(void*)
             const auto active = duetos::drivers::video::WindowActive();
             const bool is_notes =
                 active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow();
-            duetos::drivers::video::CompositorUnlock();
             if (is_notes)
             {
                 duetos::drivers::video::InputBoxOpen(
@@ -1449,8 +1456,10 @@ void KbdReaderTask(void*)
                         duetos::drivers::video::CompositorUnlock();
                     },
                     nullptr);
+                duetos::drivers::video::CompositorUnlock();
                 continue;
             }
+            duetos::drivers::video::CompositorUnlock();
         }
 
         // Ctrl+F — toggle the inline non-blocking Find bar in Notes, or
@@ -1495,7 +1504,6 @@ void KbdReaderTask(void*)
             const auto active = duetos::drivers::video::WindowActive();
             const bool is_notes =
                 active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow();
-            duetos::drivers::video::CompositorUnlock();
             if (is_notes)
             {
                 static char pending_query[64];
@@ -1518,7 +1526,6 @@ void KbdReaderTask(void*)
                                     return;
                                 duetos::drivers::video::CompositorLock();
                                 const duetos::u32 n = duetos::apps::notes::NotesReplaceAll(pending_query, repl);
-                                duetos::drivers::video::CompositorUnlock();
                                 if (n == 0)
                                 {
                                     duetos::drivers::video::NotifyShow("replace: no matches");
@@ -1550,12 +1557,15 @@ void KbdReaderTask(void*)
                                     msg[o] = '\0';
                                     duetos::drivers::video::NotifyShow(msg);
                                 }
+                                duetos::drivers::video::CompositorUnlock();
                             },
                             nullptr);
                     },
                     nullptr);
+                duetos::drivers::video::CompositorUnlock();
                 continue;
             }
+            duetos::drivers::video::CompositorUnlock();
         }
 
         // F3 — step to the next Notes find match. Same
@@ -2285,19 +2295,24 @@ void KbdReaderTask(void*)
                         "Discard closes without saving.",
                         [](duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
                         {
-                            if (r == duetos::drivers::video::DialogResult::Ok &&
-                                s_close_target != duetos::drivers::video::kWindowInvalid)
+                            duetos::drivers::video::CompositorLock();
+                            const auto target = s_close_target;
+                            s_close_target = duetos::drivers::video::kWindowInvalid;
+                            const bool confirmed = (r == duetos::drivers::video::DialogResult::Ok &&
+                                                    target != duetos::drivers::video::kWindowInvalid);
+                            if (confirmed)
+                                duetos::drivers::video::WindowClose(target);
+                            duetos::drivers::video::CompositorUnlock();
+                            if (confirmed)
                             {
-                                duetos::drivers::video::WindowClose(s_close_target);
                                 SerialWrite("[ui] dirty-close confirmed window=");
-                                SerialWriteHex(s_close_target);
+                                SerialWriteHex(target);
                                 SerialWrite("\n");
                             }
                             else
                             {
                                 SerialWrite("[ui] dirty-close cancelled\n");
                             }
-                            s_close_target = duetos::drivers::video::kWindowInvalid;
                         },
                         nullptr, "Discard", "Cancel");
                     duetos::drivers::video::CursorHide();
@@ -3500,9 +3515,9 @@ void MouseReaderTask(void*)
             duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
             duetos::drivers::video::CursorShow();
             composed_this_iter = true;
-            // Same contract as the keyboard path: fire the
-            // resolved callback with no compositor lock held.
-            duetos::drivers::video::DialogDrainResolved();
+            // Same contract as the keyboard path: resolved callback is
+            // drained below right after CompositorUnlock() so FAT32/storage
+            // or NotifyShow callbacks never nest under the compositor lock.
             menu_handled = true; // suppress every downstream press path
         }
         // Aurora Alt+Tab HUD mouse click: click a card to switch, click outside
@@ -4199,6 +4214,10 @@ void MouseReaderTask(void*)
                         {
                             duetos::apps::calendar::CalendarOnClick(cx, cy);
                         }
+                        else if (hit == duetos::apps::dbg::DbgWindow())
+                        {
+                            duetos::apps::dbg::DbgMouseInput(cx, cy, true);
+                        }
                     }
                 }
                 duetos::drivers::video::CursorHide();
@@ -4657,6 +4676,19 @@ void MouseReaderTask(void*)
         }
 
         duetos::drivers::video::CompositorUnlock();
+        // Drain deferred modal-dialog and DnD callbacks strictly outside
+        // CompositorLock() so FAT32/storage I/O and NotifyShow never invert
+        // lock order with the compositor lock.
+        const bool drained_dialog = duetos::drivers::video::DialogDrainResolved();
+        const bool drained_dnd = duetos::drivers::video::DndDrainResolved();
+        if (drained_dialog || drained_dnd)
+        {
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::CursorHide();
+            duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+            duetos::drivers::video::CursorShow();
+            duetos::drivers::video::CompositorUnlock();
+        }
         if (quick_mouse_action.IsValid())
         {
             ExecuteQuickLaunchAction(quick_mouse_action);

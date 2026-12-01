@@ -430,7 +430,8 @@ bool IfaceTxForGeneration(u32 iface_index, u64 expected_generation, const void* 
         u16 src_port = 0;
         u16 dst_port = 0;
         u8 tcp_flags = 0;
-        if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && frame_len >= 14 + u64(ihl) * 4 + 4)
+        if ((proto == firewall::Proto::Tcp || proto == firewall::Proto::Udp) && ihl >= 5 &&
+            frame_len >= 14 + u64(ihl) * 4 + 4)
         {
             const u8* l4 = ip + u64(ihl) * 4;
             src_port = (u16(l4[0]) << 8) | u16(l4[1]);
@@ -1980,11 +1981,13 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
             break;
         }
 
-        // Echo Reply (type=0) — match against the pending ping
+        // Echo Reply (type=0, code=0) — match against the pending ping
         // request. If id + seq match, stash the reply arrival
         // tick so the shell's wait loop can print the RTT.
         if (icmp[0] == 0x00)
         {
+            if (icmp[1] != 0x00)
+                break;
             const u16 id = (u16(icmp[4]) << 8) | u16(icmp[5]);
             const u16 seq = (u16(icmp[6]) << 8) | u16(icmp[7]);
             Ipv4Address src_ip = {};
@@ -2004,7 +2007,15 @@ bool Ipv4HandleIncoming(u32 iface_index, const void* frame, u64 len)
             break;
         }
 
-        if (icmp[0] != 0x08 /* Echo Request */)
+        if (icmp[0] != 0x08 /* Echo Request */ || icmp[1] != 0x00)
+            break;
+
+        // Refuse to reflect ICMP Echo Replies to non-unicast/martian source
+        // IPs or multicast/broadcast/all-zero Ethernet source MACs.
+        MacAddress req_src_mac = {};
+        for (u64 i = 0; i < 6; ++i)
+            req_src_mac.octets[i] = eth[6 + i];
+        if (!IsValidArpIp(src_ip_hdr) || !IsValidArpMac(req_src_mac))
             break;
 
         IcmpStatIncrement(&IcmpStats::echo_requests_rx);
@@ -2499,14 +2510,14 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
     Ipv4Address yiaddr = {};
     for (u64 i = 0; i < 4; ++i)
         yiaddr.octets[i] = buf[16 + i];
-    if (IsZeroIp(yiaddr))
+    if (!IsValidArpIp(yiaddr))
         return;
     if (!DhcpFindOption(opts, opts_len, kDhcpOptServerId, &v, &vl) || vl != 4)
         return;
     Ipv4Address server_id = {};
     for (u64 i = 0; i < 4; ++i)
         server_id.octets[i] = v[i];
-    if (IsZeroIp(server_id))
+    if (!IsValidArpIp(server_id))
         return;
 
     if (msg == kDhcpMsgOffer && snapshot.stage == DhcpState::Stage::Discovering)
@@ -2554,19 +2565,40 @@ void DhcpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, 
         lease.valid = true;
         lease.ip = yiaddr;
         lease.server = server_id;
-        if (DhcpFindOption(opts, opts_len, kDhcpOptSubnetMask, &v, &vl) && vl == 4)
+        if (DhcpFindOption(opts, opts_len, kDhcpOptSubnetMask, &v, &vl))
         {
+            if (vl != 4)
+                return;
             const Ipv4Address mask{{v[0], v[1], v[2], v[3]}};
-            (void)Ipv4PrefixLengthFromMask(mask, &lease.prefix_length);
+            if (!Ipv4PrefixLengthFromMask(mask, &lease.prefix_length) || lease.prefix_length == 0)
+                return;
         }
-        if (DhcpFindOption(opts, opts_len, kDhcpOptRouter, &v, &vl) && vl >= 4)
-            for (u64 i = 0; i < 4; ++i)
-                lease.router.octets[i] = v[i];
-        if (DhcpFindOption(opts, opts_len, kDhcpOptDns, &v, &vl) && vl >= 4)
-            for (u64 i = 0; i < 4; ++i)
-                lease.dns.octets[i] = v[i];
-        if (DhcpFindOption(opts, opts_len, kDhcpOptLeaseTime, &v, &vl) && vl == 4)
+        if (DhcpFindOption(opts, opts_len, kDhcpOptRouter, &v, &vl))
+        {
+            if (vl < 4 || (vl % 4) != 0)
+                return;
+            const Ipv4Address router{{v[0], v[1], v[2], v[3]}};
+            if (!IsValidArpIp(router))
+                return;
+            lease.router = router;
+        }
+        if (DhcpFindOption(opts, opts_len, kDhcpOptDns, &v, &vl))
+        {
+            if (vl < 4 || (vl % 4) != 0)
+                return;
+            const Ipv4Address dns{{v[0], v[1], v[2], v[3]}};
+            if (!IsValidArpIp(dns))
+                return;
+            lease.dns = dns;
+        }
+        if (DhcpFindOption(opts, opts_len, kDhcpOptLeaseTime, &v, &vl))
+        {
+            if (vl != 4)
+                return;
             lease.lease_secs = (u32(v[0]) << 24) | (u32(v[1]) << 16) | (u32(v[2]) << 8) | u32(v[3]);
+            if (lease.lease_secs == 0)
+                return;
+        }
 
         state_flags = sync::SpinLockAcquire(g_dhcp_lock);
         DhcpState& current = g_dhcp[iface_index];
@@ -2877,6 +2909,9 @@ constinit Ipv4Address g_dns_resolver_ip = {};
 // The ephemeral source port bound for the in-flight query. 0 ==
 // no port currently bound (nothing to unbind yet).
 constinit u16 g_dns_src_port = 0;
+constexpr u32 kDnsWireNameMax = kDnsMaxName + 2;
+constinit u8 g_dns_query_name[kDnsWireNameMax] = {};
+constinit u32 g_dns_query_name_len = 0;
 
 struct DnsStateSnapshot
 {
@@ -2890,36 +2925,73 @@ struct DnsStateSnapshot
     Ipv4Address resolver_ip;
     u16 src_port;
     UdpBindingReceipt udp_binding;
+    u8 query_name[kDnsWireNameMax];
+    u32 query_name_len;
 };
 
 DnsStateSnapshot DnsStateReadLocked()
 {
-    return DnsStateSnapshot{.starting = g_dns_starting,
-                            .pending = g_dns_pending,
-                            .resolved = g_dns_resolved,
-                            .transaction = g_dns_transaction,
-                            .binding = NetInterfaceBinding{g_dns_iface_index, g_dns_binding_generation},
-                            .xid = g_dns_xid,
-                            .result_ip = g_dns_result_ip,
-                            .resolver_ip = g_dns_resolver_ip,
-                            .src_port = g_dns_src_port,
-                            .udp_binding = g_dns_udp_binding};
+    DnsStateSnapshot snap{.starting = g_dns_starting,
+                          .pending = g_dns_pending,
+                          .resolved = g_dns_resolved,
+                          .transaction = g_dns_transaction,
+                          .binding = NetInterfaceBinding{g_dns_iface_index, g_dns_binding_generation},
+                          .xid = g_dns_xid,
+                          .result_ip = g_dns_result_ip,
+                          .resolver_ip = g_dns_resolver_ip,
+                          .src_port = g_dns_src_port,
+                          .udp_binding = g_dns_udp_binding,
+                          .query_name = {},
+                          .query_name_len = g_dns_query_name_len};
+    for (u32 i = 0; i < g_dns_query_name_len && i < kDnsWireNameMax; ++i)
+        snap.query_name[i] = g_dns_query_name[i];
+    return snap;
 }
 
-// Skip over a DNS name in the RR stream. Handles both raw label
-// sequences + RFC 1035 §4.1.4 name-compression pointers (top two
-// bits of a byte = 11 means "this byte + next one together form
-// a 14-bit offset into the packet"). Returns the offset after
-// the name, or `len` on truncation / invalid input / guard cap.
-//
-// Implementation lives in the Rust crate `duetos_net_parsers` —
-// bounds-checked slice traversal with an explicit iteration cap.
-u64 DnsSkipName(const u8* buf, u64 offset, u64 len)
+bool DnsDecodeName(const u8* buf, u64 offset, u64 len, u8* out, u64 out_cap, u64* out_written, u64* out_next_offset)
 {
-    using ::duetos::net::parsers::duetos_parsers_dns_skip_name;
-    if (buf == nullptr)
-        return len;
-    return static_cast<u64>(duetos_parsers_dns_skip_name(buf, static_cast<usize>(offset), static_cast<usize>(len)));
+    using ::duetos::net::parsers::duetos_parsers_dns_decode_name;
+    if (buf == nullptr || out == nullptr || out_written == nullptr || out_next_offset == nullptr)
+        return false;
+    usize written = 0;
+    usize next_offset = static_cast<usize>(len);
+    const bool ok = duetos_parsers_dns_decode_name(buf, static_cast<usize>(offset), static_cast<usize>(len), out,
+                                                   static_cast<usize>(out_cap), &written, &next_offset);
+    *out_written = static_cast<u64>(written);
+    *out_next_offset = static_cast<u64>(next_offset);
+    return ok;
+}
+
+bool DnsWireNameEqualCi(const u8* a, u64 a_len, const u8* b, u64 b_len)
+{
+    if (a == nullptr || b == nullptr || a_len != b_len || a_len == 0)
+        return false;
+    u64 i = 0;
+    while (i < a_len)
+    {
+        const u8 la = a[i];
+        const u8 lb = b[i];
+        if (la != lb || la > 63)
+            return false;
+        ++i;
+        if (la == 0)
+            return i == a_len;
+        if (i + la > a_len)
+            return false;
+        for (u8 k = 0; k < la; ++k)
+        {
+            u8 ca = a[i + k];
+            u8 cb = b[i + k];
+            if (ca >= 'A' && ca <= 'Z')
+                ca = static_cast<u8>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z')
+                cb = static_cast<u8>(cb + ('a' - 'A'));
+            if (ca != cb)
+                return false;
+        }
+        i += la;
+    }
+    return false;
 }
 
 void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len)
@@ -2927,7 +2999,7 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     sync::IrqFlags state_flags = sync::SpinLockAcquire(g_dns_lock);
     const DnsStateSnapshot snapshot = DnsStateReadLocked();
     sync::SpinLockRelease(g_dns_lock, state_flags);
-    if (!snapshot.pending || iface_index != snapshot.binding.iface_index)
+    if (!snapshot.pending || iface_index != snapshot.binding.iface_index || snapshot.query_name_len == 0)
         return;
     const InterfaceOperationGuard interface_guard(iface_index, snapshot.binding.generation);
     if (!interface_guard)
@@ -2936,7 +3008,8 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     // datagram that came from the resolver we asked, from the DNS
     // service port (53), addressed to the exact random ephemeral
     // port we bound for this query. Combined with the random xid
-    // check below, an attacker must guess all four to be heard.
+    // and Question/Answer validation below, an attacker must match
+    // all tuple + protocol fields to be heard.
     if (!IpEq(src_ip, snapshot.resolver_ip))
         return;
     if (src_port != 53)
@@ -2949,43 +3022,83 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     const u16 xid = (u16(b[0]) << 8) | u16(b[1]);
     if (xid != snapshot.xid)
         return;
-    // Flags bit 15 == 1 (response). Flags bits 3..0 = RCODE.
+    // Flags: QR=1 (response), OPCODE=0 (standard query), TC=0 (not truncated),
+    // RCODE=0 (no error).
     const u16 flags = (u16(b[2]) << 8) | u16(b[3]);
-    if ((flags & 0x8000) == 0)
+    if ((flags & 0x8000u) == 0 || (flags & 0x7800u) != 0 || (flags & 0x0200u) != 0 || (flags & 0x000Fu) != 0)
         return;
-    if ((flags & 0x000F) != 0)
-    {
-        // RCODE non-zero — server says no. Leave g_dns_resolved
-        // false; the shell's polling loop will time out.
-        return;
-    }
     const u16 qdcount = (u16(b[4]) << 8) | u16(b[5]);
     const u16 ancount = (u16(b[6]) << 8) | u16(b[7]);
-    if (ancount == 0)
+    // RFC 5452: require the echoed single question matching our exact query.
+    if (qdcount != 1 || ancount == 0)
         return;
-    // Skip QDCOUNT questions.
+
     u64 off = 12;
-    for (u32 i = 0; i < qdcount && off < len; ++i)
+    u8 decoded_name[kDnsWireNameMax];
+    u64 decoded_len = 0;
+    if (!DnsDecodeName(b, off, len, decoded_name, sizeof(decoded_name), &decoded_len, &off))
+        return;
+    if (off + 4 > len)
+        return;
+    const u16 qtype = (u16(b[off]) << 8) | u16(b[off + 1]);
+    const u16 qclass = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
+    if (qtype != 0x0001u || qclass != 0x0001u ||
+        !DnsWireNameEqualCi(decoded_name, decoded_len, snapshot.query_name, snapshot.query_name_len))
+        return;
+    off += 4;
+
+    // Follow valid CNAME chains safely while matching answer owner names.
+    u8 expected_owner[kDnsWireNameMax];
+    u64 expected_owner_len = snapshot.query_name_len;
+    for (u64 k = 0; k < expected_owner_len; ++k)
+        expected_owner[k] = snapshot.query_name[k];
+    constexpr u32 kMaxCnameHops = 8;
+    u32 cname_hops = 0;
+
+    // Walk answers looking for an IN A record matching the queried name (or
+    // a validated CNAME target chain rooted at the queried name).
+    for (u32 i = 0; i < ancount && off < len; ++i)
     {
-        off = DnsSkipName(b, off, len);
-        off += 4; // QTYPE + QCLASS
-    }
-    // Walk answers looking for an A record.
-    for (u32 i = 0; i < ancount && off + 10 <= len; ++i)
-    {
-        off = DnsSkipName(b, off, len);
+        if (!DnsDecodeName(b, off, len, decoded_name, sizeof(decoded_name), &decoded_len, &off))
+            return;
         if (off + 10 > len)
             return;
         const u16 type = (u16(b[off]) << 8) | u16(b[off + 1]);
+        const u16 rr_class = (u16(b[off + 2]) << 8) | u16(b[off + 3]);
         const u16 rdlen = (u16(b[off + 8]) << 8) | u16(b[off + 9]);
-        off += 10;
-        if (off + rdlen > len)
+        const u64 rdata_off = off + 10;
+        if (rdlen > len - rdata_off)
             return;
-        if (type == 0x0001 /* A */ && rdlen == 4)
+        off = rdata_off + rdlen;
+
+        if (rr_class != 0x0001u || !DnsWireNameEqualCi(decoded_name, decoded_len, expected_owner, expected_owner_len))
+            continue;
+
+        if (type == 0x0005u /* CNAME */)
+        {
+            if (cname_hops >= kMaxCnameHops)
+                return;
+            u8 cname_target[kDnsWireNameMax];
+            u64 cname_len = 0;
+            u64 cname_next = 0;
+            if (!DnsDecodeName(b, rdata_off, len, cname_target, sizeof(cname_target), &cname_len, &cname_next) ||
+                cname_next != rdata_off + rdlen)
+                return;
+            for (u64 k = 0; k < cname_len; ++k)
+                expected_owner[k] = cname_target[k];
+            expected_owner_len = cname_len;
+            ++cname_hops;
+            continue;
+        }
+        if (type == 0x0001u /* A */ && rdlen == 4)
         {
             Ipv4Address ip = {};
             for (u64 k = 0; k < 4; ++k)
-                ip.octets[k] = b[off + k];
+                ip.octets[k] = b[rdata_off + k];
+            // Reject unroutable 0.0.0.0/8, multicast 224.0.0.0/4, and
+            // reserved/broadcast 240.0.0.0/4 A records.
+            if (ip.octets[0] == 0 || ip.octets[0] >= 224)
+                return;
             state_flags = sync::SpinLockAcquire(g_dns_lock);
             const DnsStateSnapshot current = DnsStateReadLocked();
             if (current.pending && current.transaction == snapshot.transaction &&
@@ -2999,7 +3112,6 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
             sync::SpinLockRelease(g_dns_lock, state_flags);
             return;
         }
-        off += rdlen;
     }
 }
 
@@ -3009,8 +3121,9 @@ void DnsOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
 // written (including the terminator), or 0 on invalid input.
 u32 EncodeDnsName(const char* name, u8* out, u32 cap)
 {
-    if (name == nullptr || out == nullptr || cap < 2)
+    if (name == nullptr || out == nullptr || cap < 2 || name[0] == '\0' || name[0] == '.')
         return 0;
+    const u32 max_wire = cap < kDnsWireNameMax ? cap : kDnsWireNameMax;
     u32 w = 0;
     u32 label_start = w;
     out[w++] = 0; // placeholder for first length byte
@@ -3018,11 +3131,11 @@ u32 EncodeDnsName(const char* name, u8* out, u32 cap)
     for (u32 i = 0;; ++i)
     {
         const char c = name[i];
-        if (c == 0)
+        if (c == '\0')
         {
-            out[label_start] = u8(label_len);
-            if (w >= cap)
+            if (label_len == 0 || label_len > 63 || w >= max_wire)
                 return 0;
+            out[label_start] = u8(label_len);
             out[w++] = 0;
             return w;
         }
@@ -3031,16 +3144,27 @@ u32 EncodeDnsName(const char* name, u8* out, u32 cap)
             if (label_len == 0 || label_len > 63)
                 return 0;
             out[label_start] = u8(label_len);
+            if (name[i + 1] == '\0')
+            {
+                // Single trailing FQDN dot: emit the root terminator once.
+                if (w >= max_wire)
+                    return 0;
+                out[w++] = 0;
+                return w;
+            }
             label_start = w;
-            if (w >= cap)
+            if (w >= max_wire)
                 return 0;
             out[w++] = 0; // placeholder
             label_len = 0;
             continue;
         }
-        if (w >= cap)
+        const u8 uc = static_cast<u8>(c);
+        if (uc <= 0x20u || uc >= 0x7Fu)
             return 0;
-        out[w++] = u8(c);
+        if (w >= max_wire)
+            return 0;
+        out[w++] = uc;
         ++label_len;
         if (label_len > 63)
             return 0;
@@ -3094,7 +3218,7 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, Dn
     qbuf[9] = 0;
     qbuf[10] = 0;
     qbuf[11] = 0;
-    const u32 name_bytes = EncodeDnsName(name, qbuf + 12, kDnsMaxName);
+    const u32 name_bytes = EncodeDnsName(name, qbuf + 12, kDnsWireNameMax);
     if (name_bytes == 0)
         return false;
     u32 qpos = 12 + name_bytes;
@@ -3126,6 +3250,9 @@ bool NetDnsQueryA(u32 iface_index, Ipv4Address resolver_ip, const char* name, Dn
     g_dns_resolver_ip = resolver_ip;
     g_dns_src_port = sport;
     g_dns_udp_binding = kInvalidUdpBindingReceipt;
+    g_dns_query_name_len = name_bytes;
+    for (u32 i = 0; i < name_bytes && i < kDnsWireNameMax; ++i)
+        g_dns_query_name[i] = qbuf[12 + i];
     sync::SpinLockRelease(g_dns_lock, state_flags);
     // ML-03: a fresh random port each query would leak UDP demux
     // slots — the table only has kUdpBindingsMax slots and DHCP/NTP
@@ -3307,11 +3434,15 @@ void NtpOnUdp(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, c
     if (!interface_guard)
         return;
     const auto* b = static_cast<const u8*>(payload);
-    // byte 0 low 3 bits = Mode; server replies are Mode 4.
-    const u8 mode = b[0] & 0x07;
-    if (mode != 4)
-        return;
+    // RFC 5905 §7.3: reject LI == 3 (alarm/unsynchronized), unsupported NTP
+    // versions (require v3 or v4), non-server Mode (!= 4), and stratum 0
+    // (Kiss-o'-Death) or >= 16 (unsynchronized).
+    const u8 li = static_cast<u8>((b[0] >> 6) & 0x03u);
+    const u8 vn = static_cast<u8>((b[0] >> 3) & 0x07u);
+    const u8 mode = static_cast<u8>(b[0] & 0x07u);
     const u8 stratum = b[1];
+    if (li == 3 || (vn != 3 && vn != 4) || mode != 4 || stratum == 0 || stratum >= 16)
+        return;
     u64 originate = 0;
     for (u32 i = 0; i < 8; ++i)
         originate = (originate << 8) | u64(b[24 + i]);
@@ -3751,6 +3882,7 @@ NetInterfaceUnbindResult NetStackUnbindInterface(NetInterfaceBinding binding, u6
         g_dns_iface_index = kInvalidNetInterfaceIndex;
         g_dns_binding_generation = 0;
         g_dns_resolver_ip = {};
+        g_dns_query_name_len = 0;
     }
     sync::SpinLockRelease(g_dns_lock, flags);
     UdpBindingUnbindExact(dns_udp_binding);

@@ -43,6 +43,65 @@ inline constexpr u32 kMaxInstructionDumpBytes = 32;
 /// requests are clamped.
 inline constexpr u32 kMaxRegionDumpBytes = 4096;
 
+/// Clamped start/length pair for dumping a flanking window around an arbitrary
+/// virtual address (e.g. #PF CR2) without unsigned underflow below 0 or
+/// wraparound past UINT64_MAX.
+struct HexDumpWindow
+{
+    u64 start;
+    u32 len;
+};
+
+/// Compute a 16-byte-aligned dump window starting up to `before_bytes` before
+/// `center_va`. Saturates at 0 when `center_va < before_bytes` (so `cr2 == 0`
+/// never wraps into `0xFFFFFFFFFFFFFFE0`) and clamps `len` to both
+/// `kMaxRegionDumpBytes` and the remaining bytes up to `UINT64_MAX`.
+constexpr HexDumpWindow ComputeFlankingDumpWindow(u64 center_va, u64 before_bytes, u32 requested_len)
+{
+    const u64 raw_start = (center_va >= before_bytes) ? (center_va - before_bytes) : 0ULL;
+    const u64 start = raw_start & ~static_cast<u64>(0xF);
+    u32 len = (requested_len > kMaxRegionDumpBytes) ? kMaxRegionDumpBytes : requested_len;
+    if (len == 0)
+    {
+        return HexDumpWindow{start, 0};
+    }
+    const u64 max_span_minus_1 = ~u64{0} - start;
+    if (static_cast<u64>(len - 1u) > max_span_minus_1)
+    {
+        len = static_cast<u32>(max_span_minus_1) + 1u;
+    }
+    return HexDumpWindow{start, len};
+}
+
+/// Clamp one line of `DumpHexRegionSafe` so it never exceeds `bytes_per_line`,
+/// never crosses a 4 KiB page boundary (keeping skip-page and page-present
+/// checks exact for every byte in the line), and never wraps past `UINT64_MAX`.
+constexpr u32 ClampHexDumpLineLength(u64 line_va, u32 remaining, u32 bytes_per_line = 16)
+{
+    if (remaining == 0 || bytes_per_line == 0)
+    {
+        return 0;
+    }
+    u32 n = (remaining < bytes_per_line) ? remaining : bytes_per_line;
+    const u64 page_rem = 4096ULL - (line_va & 4095ULL);
+    if (static_cast<u64>(n) > page_rem)
+    {
+        n = static_cast<u32>(page_rem);
+    }
+    const u64 max_rem_minus_1 = ~u64{0} - line_va;
+    if (static_cast<u64>(n - 1u) > max_rem_minus_1)
+    {
+        n = static_cast<u32>(max_rem_minus_1) + 1u;
+    }
+    return n;
+}
+
+/// True iff advancing `line_va` by `step` bytes would wrap around `UINT64_MAX`.
+constexpr bool HexDumpStepWraps(u64 line_va, u32 step)
+{
+    return step > 0 && static_cast<u64>(step) > (~u64{0} - line_va);
+}
+
 /// Cheap range check: is `va` in a region the kernel can safely read
 /// right now? Returns true ONLY for the higher-half direct map + MMIO
 /// arena. The low 1 GiB identity map is excluded — under SMAP, kernel

@@ -4,6 +4,7 @@
 #include "crypto/hmac.h"
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
+#include "crypto/wipe.h"
 #include "log/klog.h"
 #include "sched/sched.h"
 
@@ -34,29 +35,35 @@ u32 StringLen(const char* s)
 void Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
                     u32 out_len)
 {
-    if (out == nullptr || out_len == 0)
+    if (out == nullptr || out_len == 0 || iterations == 0)
         return;
+    if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
+        return;
+    // Salts longer than 252 bytes aren't a real-world concern here;
+    // bail safely once before entering the block loop.
+    if (salt_len > 252)
+    {
+        KLOG_ONCE_WARN_V("crypto/pbkdf2", "salt_len exceeds 252 — derivation aborted (len)", salt_len);
+        return;
+    }
 
-    // PBKDF2 produces ceil(out_len/20) blocks of 20 bytes. Each
-    // block T_i = U_1 ⊕ U_2 ⊕ ... ⊕ U_iterations, where U_1 =
-    // HMAC-SHA1(password, salt || INT(i)) and U_j = HMAC-SHA1(password, U_{j-1}).
+    // PBKDF2 produces ceil(out_len/20) blocks of 20 bytes without u32
+    // addition overflow on large out_len. Each block T_i = U_1 ^ ... ^ U_c.
     const u32 block_size = kSha1DigestBytes;
-    const u32 num_blocks = (out_len + block_size - 1u) / block_size;
+    const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
+
+    u8 work[256]; // bounded — WPA2 salts are SSIDs, <= 32 bytes.
+    u8 u[kSha1DigestBytes];
+    u8 t[kSha1DigestBytes];
+    u8 u_next[kSha1DigestBytes];
+    ScopeWipe wipe_work{work, sizeof(work)};
+    ScopeWipe wipe_u{u, sizeof(u)};
+    ScopeWipe wipe_t{t, sizeof(t)};
+    ScopeWipe wipe_unext{u_next, sizeof(u_next)};
 
     for (u32 block = 1; block <= num_blocks; ++block)
     {
         // Build salt || INT(block).
-        u8 work[256]; // bounded — WPA2 salts are SSIDs, ≤ 32 bytes.
-        // Salts longer than 252 bytes aren't a real-world concern
-        // here; bail safely if so. Once-warn so a buggy caller
-        // (or a future protocol that legitimately wants longer
-        // salts) shows up in dmesg instead of derived keys
-        // silently differing from the spec-mandated output.
-        if (salt_len > 252)
-        {
-            KLOG_ONCE_WARN_V("crypto/pbkdf2", "salt_len exceeds 252 — derivation aborted (len)", salt_len);
-            return;
-        }
         for (u32 i = 0; i < salt_len; ++i)
             work[i] = salt[i];
         work[salt_len] = static_cast<u8>((block >> 24) & 0xFFu);
@@ -64,15 +71,12 @@ void Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 sa
         work[salt_len + 2] = static_cast<u8>((block >> 8) & 0xFFu);
         work[salt_len + 3] = static_cast<u8>(block & 0xFFu);
 
-        u8 u[kSha1DigestBytes];
-        u8 t[kSha1DigestBytes];
         HmacSha1(password, password_len, work, salt_len + 4, u);
         for (u32 i = 0; i < block_size; ++i)
             t[i] = u[i];
 
         for (u32 j = 1; j < iterations; ++j)
         {
-            u8 u_next[kSha1DigestBytes];
             HmacSha1(password, password_len, u, kSha1DigestBytes, u_next);
             for (u32 i = 0; i < block_size; ++i)
                 u[i] = u_next[i];
@@ -98,17 +102,27 @@ void Pbkdf2HmacSha1(const u8* password, u32 password_len, const u8* salt, u32 sa
 void Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 salt_len, u32 iterations, u8* out,
                       u32 out_len)
 {
-    if (out == nullptr || out_len == 0)
+    if (out == nullptr || out_len == 0 || iterations == 0)
+        return;
+    if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0))
+        return;
+    if (salt_len > 252)
         return;
 
     const u32 block_size = kSha256DigestBytes;
-    const u32 num_blocks = (out_len + block_size - 1u) / block_size;
+    const u32 num_blocks = ((out_len - 1u) / block_size) + 1u;
+
+    u8 work[256];
+    u8 u[kSha256DigestBytes];
+    u8 t[kSha256DigestBytes];
+    u8 u_next[kSha256DigestBytes];
+    ScopeWipe wipe_work{work, sizeof(work)};
+    ScopeWipe wipe_u{u, sizeof(u)};
+    ScopeWipe wipe_t{t, sizeof(t)};
+    ScopeWipe wipe_unext{u_next, sizeof(u_next)};
 
     for (u32 block = 1; block <= num_blocks; ++block)
     {
-        u8 work[256];
-        if (salt_len > 252)
-            return;
         for (u32 i = 0; i < salt_len; ++i)
             work[i] = salt[i];
         work[salt_len] = static_cast<u8>((block >> 24) & 0xFFu);
@@ -116,15 +130,12 @@ void Pbkdf2HmacSha256(const u8* password, u32 password_len, const u8* salt, u32 
         work[salt_len + 2] = static_cast<u8>((block >> 8) & 0xFFu);
         work[salt_len + 3] = static_cast<u8>(block & 0xFFu);
 
-        u8 u[kSha256DigestBytes];
-        u8 t[kSha256DigestBytes];
         HmacSha256(password, password_len, work, salt_len + 4, u);
         for (u32 i = 0; i < block_size; ++i)
             t[i] = u[i];
 
         for (u32 j = 1; j < iterations; ++j)
         {
-            u8 u_next[kSha256DigestBytes];
             HmacSha256(password, password_len, u, kSha256DigestBytes, u_next);
             for (u32 i = 0; i < block_size; ++i)
                 u[i] = u_next[i];

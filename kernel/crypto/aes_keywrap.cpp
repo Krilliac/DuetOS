@@ -1,6 +1,7 @@
 #include "crypto/aes_keywrap.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 
 /*
  * Reference: RFC 3394 — Advanced Encryption Standard (AES) Key
@@ -78,6 +79,9 @@ bool AesKeyWrap(const AesCtx& kek, const u8* plaintext, u32 plaintext_bytes, u8*
 
     u8 block_in[kAesBlockBytes];
     u8 block_out[kAesBlockBytes];
+    ScopeWipe wipe_a{&a, sizeof(a)};
+    ScopeWipe wipe_in{block_in, sizeof(block_in)};
+    ScopeWipe wipe_out{block_out, sizeof(block_out)};
 
     for (u32 j = 0; j < 6; ++j)
     {
@@ -121,6 +125,9 @@ bool AesKeyUnwrap(const AesCtx& kek, const u8* ciphertext, u32 ciphertext_bytes,
 
     u8 block_in[kAesBlockBytes];
     u8 block_out[kAesBlockBytes];
+    ScopeWipe wipe_a{&a, sizeof(a)};
+    ScopeWipe wipe_in{block_in, sizeof(block_in)};
+    ScopeWipe wipe_out{block_out, sizeof(block_out)};
 
     // j = 5..0, i = n..1. Use signed counters since underflow ends
     // the loops.
@@ -142,7 +149,13 @@ bool AesKeyUnwrap(const AesCtx& kek, const u8* ciphertext, u32 ciphertext_bytes,
         }
     }
 
-    return a == kAesKwDefaultIV;
+    if (a != kAesKwDefaultIV)
+    {
+        // Never leave unauthenticated plaintext candidates in caller buffer.
+        VolatileZero(out, static_cast<u64>(n) * kAesKwSemiBlockBytes);
+        return false;
+    }
+    return true;
 }
 
 void AesKeyWrapSelfTest()

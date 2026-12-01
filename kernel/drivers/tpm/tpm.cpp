@@ -411,6 +411,7 @@ Result<void> TpmUnsealLocked(const SealedBlob& blob, u8* out_secret, u32 out_cap
 void SeedKernelEntropy()
 {
     u8 seed[kSeedBytes];
+    BufferScrubGuard scrub_seed{seed, sizeof(seed)};
     const Result<void> pulled = TpmGetRandom(seed, sizeof(seed));
     if (!pulled.has_value())
     {
@@ -455,6 +456,9 @@ Result<void> TpmGetRandom(u8* out, u32 length)
     u8 command[wire::kMaxCommandBytes];
     u8 response[wire::kMaxResponseBytes];
     u8 chunk[kRandomChunk];
+    BufferScrubGuard scrub_cmd{command, sizeof(command)};
+    BufferScrubGuard scrub_rsp{response, sizeof(response)};
+    BufferScrubGuard scrub_chunk{chunk, sizeof(chunk)};
 
     u32 filled = 0;
     u32 barren_rounds = 0;

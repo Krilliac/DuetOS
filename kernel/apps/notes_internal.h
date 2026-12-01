@@ -50,4 +50,12 @@ extern const char kSaveFile[];
 // Returns false if the buffer is full.
 bool InsertAtCursor(char c);
 
+// Perform FAT32 lookup + read + ASCII filtering into caller storage
+// without mutating g_buf / g_len / g_cursor (safe outside CompositorLock).
+bool StageLoadFromPath(const char* path, char* out_buf, duetos::u32 out_cap, duetos::u32* out_len);
+
+// Commit a previously staged document into g_buf / g_len / g_cursor.
+// Caller MUST hold CompositorLock (when the compositor is running).
+void ApplyStagedDocument(const char* buf, duetos::u32 len);
+
 } // namespace duetos::apps::notes::detail

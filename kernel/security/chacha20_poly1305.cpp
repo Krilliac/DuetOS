@@ -10,6 +10,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "crypto/wipe.h"
 #include "util/compiler.h"
 #include "util/types.h"
 
@@ -71,6 +72,7 @@ DUETOS_NO_SANITIZE_WRAP void ChaChaBlock(const u8 key[kChaCha20KeyBytes], u32 co
                                          const u8 nonce[kChaCha20NonceBytes], u8 out[64])
 {
     u32 state[16];
+    crypto::ScopeWipe wipe_state{state, sizeof(state)};
     state[0] = 0x61707865;
     state[1] = 0x3320646e;
     state[2] = 0x79622d32;
@@ -83,6 +85,7 @@ DUETOS_NO_SANITIZE_WRAP void ChaChaBlock(const u8 key[kChaCha20KeyBytes], u32 co
     state[15] = LoadLE32(nonce + 8);
 
     u32 working[16];
+    crypto::ScopeWipe wipe_working{working, sizeof(working)};
     for (u32 i = 0; i < 16; ++i)
         working[i] = state[i];
 
@@ -113,7 +116,10 @@ DUETOS_NO_SANITIZE_WRAP void ChaChaBlock(const u8 key[kChaCha20KeyBytes], u32 co
 void ChaCha20Xor(const u8 key[kChaCha20KeyBytes], u32 initial_counter, const u8 nonce[kChaCha20NonceBytes],
                  const u8* in, u32 len, u8* out)
 {
+    if (key == nullptr || nonce == nullptr || (len > 0 && (in == nullptr || out == nullptr)))
+        return;
     u8 ks[64];
+    crypto::ScopeWipe wipe_ks{ks, sizeof(ks)};
     u32 counter = initial_counter;
     u32 done = 0;
     while (done < len)
@@ -156,6 +162,7 @@ DUETOS_NO_SANITIZE_WRAP inline void Clamp(u32 r[5], const u8 key16[16])
     // i.e. zero the top 4 bits of bytes 3/7/11/15 and the bottom 2
     // bits of bytes 4/8/12.
     u8 k[16];
+    crypto::ScopeWipe wipe_k{k, sizeof(k)};
     for (u32 i = 0; i < 16; ++i)
         k[i] = key16[i];
     k[3] &= 0x0F;
@@ -197,6 +204,7 @@ DUETOS_NO_SANITIZE_WRAP void Poly1305AbsorbBlock(Poly1305Ctx& c, const u8 block[
     // block_len). RFC §2.5.2: append a 1 byte (the "tag bit") to
     // each block. For a full 16-byte block this is bit 128.
     u8 b[17] = {0};
+    crypto::ScopeWipe wipe_b{b, sizeof(b)};
     for (u32 i = 0; i < block_len; ++i)
         b[i] = block[i];
     if (is_full)
@@ -378,6 +386,7 @@ DUETOS_NO_SANITIZE_WRAP void Poly1305Finish(Poly1305Ctx& c, u8 tag[kPoly1305TagB
 void DerivePolyKey(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], u8 poly_key[32])
 {
     u8 block[64];
+    crypto::ScopeWipe wipe_block{block, sizeof(block)};
     ChaChaBlock(key, 0, nonce, block);
     for (u32 i = 0; i < 32; ++i)
         poly_key[i] = block[i];
@@ -387,7 +396,10 @@ void DerivePolyKey(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20Nonc
 void Poly1305AeadMac(const u8 poly_key[32], const u8* ad, u32 ad_len, const u8* ct, u32 ct_len,
                      u8 tag[kPoly1305TagBytes])
 {
+    if (poly_key == nullptr || tag == nullptr || (ad == nullptr && ad_len > 0) || (ct == nullptr && ct_len > 0))
+        return;
     Poly1305Ctx p;
+    crypto::ScopeWipe wipe_p{&p, sizeof(p)};
     Poly1305Init(p, poly_key);
     if (ad_len > 0)
         Poly1305Update(p, ad, ad_len);
@@ -404,6 +416,7 @@ void Poly1305AeadMac(const u8 poly_key[32], const u8* ad, u32 ad_len, const u8* 
         Poly1305Update(p, pad, 16u - (ct_len % 16u));
     }
     u8 lengths[16];
+    crypto::ScopeWipe wipe_lengths{lengths, sizeof(lengths)};
     StoreLE64(lengths + 0, static_cast<u64>(ad_len));
     StoreLE64(lengths + 8, static_cast<u64>(ct_len));
     Poly1305Update(p, lengths, 16);
@@ -423,7 +436,11 @@ inline bool ConstantTimeEq(const u8* a, const u8* b, u32 n)
 void ChaCha20Poly1305Encrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], const u8* ad,
                              u32 ad_len, const u8* pt, u32 pt_len, u8* ct, u8 tag[kPoly1305TagBytes])
 {
+    if (key == nullptr || nonce == nullptr || tag == nullptr || (ad == nullptr && ad_len > 0) ||
+        (pt_len > 0 && (pt == nullptr || ct == nullptr)))
+        return;
     u8 poly_key[32];
+    crypto::ScopeWipe wipe_poly{poly_key, sizeof(poly_key)};
     DerivePolyKey(key, nonce, poly_key);
     // Encrypt at counter=1 (counter=0 produces the Poly1305 key).
     if (pt_len > 0)
@@ -434,9 +451,14 @@ void ChaCha20Poly1305Encrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kCh
 bool ChaCha20Poly1305Decrypt(const u8 key[kChaCha20KeyBytes], const u8 nonce[kChaCha20NonceBytes], const u8* ad,
                              u32 ad_len, const u8* ct, u32 ct_len, const u8 tag[kPoly1305TagBytes], u8* pt)
 {
+    if (key == nullptr || nonce == nullptr || tag == nullptr || (ad == nullptr && ad_len > 0) ||
+        (ct_len > 0 && (ct == nullptr || pt == nullptr)))
+        return false;
     u8 poly_key[32];
-    DerivePolyKey(key, nonce, poly_key);
     u8 computed_tag[kPoly1305TagBytes];
+    crypto::ScopeWipe wipe_poly{poly_key, sizeof(poly_key)};
+    crypto::ScopeWipe wipe_tag{computed_tag, sizeof(computed_tag)};
+    DerivePolyKey(key, nonce, poly_key);
     Poly1305AeadMac(poly_key, ad, ad_len, ct, ct_len, computed_tag);
     if (!ConstantTimeEq(computed_tag, tag, kPoly1305TagBytes))
         return false;

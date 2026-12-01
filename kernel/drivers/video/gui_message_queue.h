@@ -26,6 +26,7 @@ namespace duetos::drivers::video
 {
 
 inline constexpr u32 kGuiTaskQueueCapacity = 64;
+inline constexpr u32 kGuiTaskQueuePerProcessCap = 16;
 inline constexpr u32 kGuiTaskQueueDepth = 64;
 
 struct WindowMsg

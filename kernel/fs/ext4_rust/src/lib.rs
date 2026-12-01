@@ -227,7 +227,7 @@ fn parse_superblock(buf: &[u8], out: &mut DuetosExt4Superblock) -> bool {
         return false;
     }
     let block_size: u32 = 1024u32 << out.log_block_size;
-    if u32::from(out.inode_size) > block_size {
+    if out.inode_size < 128 || u32::from(out.inode_size) > block_size {
         return false;
     }
     if (out.feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 {
@@ -388,7 +388,9 @@ fn parse_dirent(block: &[u8], byte_off: u32, out: &mut DuetosExt4DirEntry) -> u3
     out.name_len = name_len;
     out.file_type = file_type;
     out.name_offset = byte_off + 8;
-    out.ok = if inode != 0 && name_len > 0 { 1 } else { 0 };
+    let name_slice = &block[off + 8..off + 8 + (name_len as usize)];
+    let name_valid = name_len > 0 && !name_slice.iter().any(|&b| b == 0 || b == b'/');
+    out.ok = if inode != 0 && name_valid { 1 } else { 0 };
     rec_len as u32
 }
 
@@ -878,5 +880,35 @@ mod tests {
         let mut out = DuetosExt4Inode::default();
         assert!(parse_inode(&big, 256, 0, &mut out));
         assert_eq!(out.mode, 0x41ED);
+    }
+
+    #[test]
+    fn ext4_superblock_rejects_sub_128_inode_size_and_allows_straddling_384() {
+        let mut buf = make_ext4_disk();
+        buf[EXT4_SB_OFFSET + 0x58..EXT4_SB_OFFSET + 0x5A].copy_from_slice(&64u16.to_le_bytes());
+        let mut out = DuetosExt4Superblock::default();
+        assert!(!parse_superblock(&buf, &mut out));
+
+        buf[EXT4_SB_OFFSET + 0x58..EXT4_SB_OFFSET + 0x5A].copy_from_slice(&384u16.to_le_bytes());
+        assert!(parse_superblock(&buf, &mut out));
+        assert_eq!(out.inode_size, 384);
+    }
+
+    #[test]
+    fn dirent_rejects_embedded_nul_and_slash_in_name() {
+        let mut buf = [0u8; 16];
+        buf[0..4].copy_from_slice(&7u32.to_le_bytes());
+        buf[4..6].copy_from_slice(&16u16.to_le_bytes());
+        buf[6] = 5;
+        buf[7] = 1;
+        buf[8..13].copy_from_slice(b"a\0bcd");
+        let mut e = DuetosExt4DirEntry::default();
+        assert_eq!(parse_dirent(&buf, 0, &mut e), 16);
+        assert_eq!(e.ok, 0);
+
+        buf[8..13].copy_from_slice(b"a/bcd");
+        let mut e2 = DuetosExt4DirEntry::default();
+        assert_eq!(parse_dirent(&buf, 0, &mut e2), 16);
+        assert_eq!(e2.ok, 0);
     }
 }

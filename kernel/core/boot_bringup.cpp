@@ -324,6 +324,7 @@
 #include "security/me_psp_guard.h"
 #include "security/rbac.h"
 #include "security/kaslr.h"
+#include "security/stack_canary.h"
 #include "loader/firmware_loader.h"
 #include "loader/firmware_package.h"
 #include "diag/heartbeat.h"
@@ -485,13 +486,24 @@ bool CmdlineEnablesExpensiveSelfTests(const char* cmdline)
         }                                                                                                              \
     } while (0)
 
-void BootBringupEarly(duetos::u32 multiboot_magic, duetos::uptr multiboot_info)
+__attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 multiboot_magic,
+                                                                    duetos::uptr multiboot_info)
 {
     using namespace duetos::arch;
     using namespace duetos::mm;
 
+    // Rotate the boot-time stack canary to CPUID-gated CSPRNG / mixed-RDTSC
+    // entropy BEFORE entering any stack-protected early helpers, bringing up
+    // APs, or installing the IDT. `no_stack_protector` + `noinline` guarantee
+    // BootBringupEarly's return to `kernel_main` does not compare against the
+    // pre-rotation cookie (and `kernel_main` itself never returns).
+    duetos::core::RandomizeStackCanary();
+
     SerialInit();
     SerialWrite("[boot] DuetOS kernel reached long mode.\n");
+    SerialWrite("[boot] stack canary randomized (source=");
+    SerialWrite(duetos::core::StackCanaryEntropySourceName());
+    SerialWrite(")\n");
 
     // Detect an external debugger host (duetos-vmm --gdb adds
     // "debugstub=1" to the cmdline). Parsed here — early, while the low
@@ -737,13 +749,9 @@ void BootBringupEarly(duetos::u32 multiboot_magic, duetos::uptr multiboot_info)
     // needed. See wiki/security/Linux-CVE-Audit.md class II.
     duetos::security::KaslrInit();
     DUETOS_BOOT_SELFTEST(duetos::security::KaslrSelfTest());
-    // NOTE: The stack canary has already been randomized from RDTSC
-    // in boot.S before kernel_main was called. The C++ helper
-    // `RandomizeStackCanary` in stack_canary.cpp is kept as an API
-    // that future slices can use to re-randomize (e.g. per-task
-    // canary rotation) but it's NOT called from kernel_main —
-    // kernel_main is huge and its stashed prologue value would
-    // drift from any mid-function re-randomization attempt.
+    // Stack canary rotation already completed at entry to `BootBringupEarly`
+    // via `RandomizeStackCanary()` while single-CPU and prior to IDT / AP
+    // bring-up (never re-randomize inside `kernel_main` mid-flight).
 
     SerialWrite("[boot] Installing kernel GDT.\n");
     GdtInit();

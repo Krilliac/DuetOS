@@ -42,11 +42,16 @@ bool WriteFatEntry(const Volume& v, u32 cluster, u32 value)
 {
     if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
         return false;
-    // ML-06: 64-bit FAT byte-offset arithmetic so an unmasked cluster can't
-    // wrap cluster*4. Mirrors exfat.cpp:361.
-    const u64 byte_off = u64(cluster) * 4;
-    const u64 sec_off = byte_off / v.bytes_per_sector;
-    const u32 byte_in_sec = static_cast<u32>(byte_off % v.bytes_per_sector);
+    // Reject reserved clusters (< 2), clusters beyond the volume's data
+    // region, and FAT entries past fat_size_sectors so a corrupt chain link
+    // can never overwrite FAT[0]/FAT[1] or sectors outside the FAT table.
+    const u32 data_clusters =
+        internal::VolumeDataClusterCount(v.total_sectors, v.data_start_sector, v.sectors_per_cluster);
+    u64 sec_off = 0;
+    u32 byte_in_sec = 0;
+    if (!internal::CheckedFatEntryLocation(cluster, v.bytes_per_sector, v.fat_size_sectors, data_clusters, &sec_off,
+                                           &byte_in_sec))
+        return false;
     for (u32 copy = 0; copy < v.num_fats; ++copy)
     {
         const u64 lba = u64(v.reserved_sectors) + u64(copy) * u64(v.fat_size_sectors) + sec_off;
@@ -82,11 +87,11 @@ constinit u32 g_alloc_rover = 2;
 // still covers the whole FAT before declaring the volume full.
 u32 AllocateFreeCluster(const Volume& v)
 {
-    if (v.bytes_per_sector < 4 || (v.bytes_per_sector & 3u) != 0 || v.bytes_per_sector > sizeof(g_scratch))
+    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
         return 0;
     const u32 entries_per_sector = v.bytes_per_sector / 4;
-    const u64 max_fat_entries = u64(v.fat_size_sectors) * u64(entries_per_sector);
-    const u32 hard_cap = max_fat_entries < 1000000u ? static_cast<u32>(max_fat_entries) : 1000000u;
+    const u32 hard_cap = internal::CheckedAllocClusterCap(v.bytes_per_sector, v.fat_size_sectors, v.total_sectors,
+                                                          v.data_start_sector, v.sectors_per_cluster);
     if (hard_cap <= 2)
         return 0;
 
@@ -580,11 +585,8 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                     continue;
                 if (first_zero == 0xFFFFFFFFu)
                     first_zero = off;
-                // Require the run to fit inside THIS single sector.
-                // PlantDirEntry / CreateInDir RMW one sector per
-                // entry install; a run crossing a sector boundary
-                // would silently truncate the half past byte 512.
-                if (off + count * 32 > v.bytes_per_sector)
+                // Require the run to fit inside THIS single sector (overflow-safe).
+                if (!internal::DirRunFitsInSector(off, count, v.bytes_per_sector))
                     continue;
                 *out_first_lba = lba;
                 *out_first_off = off;
@@ -629,25 +631,34 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
 // overflows).
 bool ReserveRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
 {
-    if (count == 0)
+    if (v.read_only || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
         return false;
-    // Single-sector constraint: the write path RMWs one sector,
-    // so a run cannot straddle two. Our LFN cap (11 frags + 1 SFN
-    // = 12 slots = 384 bytes) fits trivially in a 512 B sector.
-    if (count * 32u > v.bytes_per_sector)
+    // Single-sector constraint (overflow-safe): the write path RMWs one
+    // sector, so a run cannot straddle two.
+    if (!internal::DirRunFitsInSector(0u, count, v.bytes_per_sector))
         return false;
     if (FindFreeRunInDir(v, dir_cluster, count, out_first_lba, out_first_off))
         return true;
 
-    // Walk to tail cluster, allocate + zero + chain.
+    // Walk to tail cluster, allocate + zero + chain. Require reaching EOC
+    // within the 64-cluster bound so a cyclic/corrupt directory chain can
+    // never be clobbered mid-link.
     u32 tail = dir_cluster;
+    bool found_tail = false;
     for (u32 step = 0; step < 64; ++step)
     {
+        if (tail < 2 || tail >= 0x0FFFFFF8u)
+            return false;
         const u32 next = ReadFatEntry(v, tail);
         if (next < 2 || next >= 0x0FFFFFF8u)
+        {
+            found_tail = true;
             break;
+        }
         tail = next;
     }
+    if (!found_tail)
+        return false;
     const u32 fresh = AllocateFreeCluster(v);
     if (fresh == 0)
         return false;
@@ -1041,7 +1052,13 @@ i64 TruncateInDir(const Volume* v, u32 dir_cluster, const char* name, u64 new_si
     }
 
     // Non-zero shrink.
+    if (e->first_cluster < 2)
+        return -1;
+    const u32 data_clusters =
+        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     const u64 keep_clusters = (new_size + cluster_bytes - 1) / cluster_bytes;
+    if (data_clusters == 0 || keep_clusters > data_clusters)
+        return -1;
     u32 cluster = e->first_cluster;
     for (u64 i = 1; i < keep_clusters; ++i)
     {
@@ -1091,9 +1108,14 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
         return -1; // cluster wider than scratch page
     const auto* src = static_cast<const u8*>(buf);
 
-    // Phase 1: walk to the cluster containing `offset`.
+    // Phase 1: walk to the cluster containing `offset`, bounded by volume
+    // data cluster count so a cyclic FAT chain cannot spin indefinitely.
+    const u32 data_clusters =
+        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     u32 cluster = e->first_cluster;
     u64 cluster_idx = offset / cluster_bytes;
+    if (data_clusters == 0 || cluster_idx >= data_clusters)
+        return -1;
     for (u64 i = 0; i < cluster_idx; ++i)
     {
         cluster = ReadFatEntry(*v, cluster);
@@ -1103,14 +1125,16 @@ i64 Fat32WriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 
     u64 written = 0;
     u64 in_cluster_off = offset - cluster_idx * cluster_bytes;
+    u64 clusters_touched = cluster_idx;
 
     // Phase 2: write one cluster at a time. Three cases:
     //   (a) full cluster — write without read-modify-write
     //   (b) partial cluster head / tail — read-modify-write via g_scratch
     while (written < len)
     {
-        if (cluster < 2 || cluster >= 0x0FFFFFF8u)
+        if (cluster < 2 || cluster >= 0x0FFFFFF8u || clusters_touched >= data_clusters)
             return -1;
+        ++clusters_touched;
         const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
         const u64 remain = len - written;
         const u64 avail = cluster_bytes - in_cluster_off;
@@ -1204,12 +1228,15 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
     const u64 new_size_u64 = (write_end > old_size) ? write_end : old_size;
     const u32 new_size = static_cast<u32>(new_size_u64);
 
-    // Walk the chain to the cluster containing `offset`. Track the
-    // previous cluster so we can patch its FAT entry when we run
-    // off the end and have to allocate.
+    // Walk the chain to the cluster containing `offset`, bounded by the
+    // volume's data cluster count so cyclic chains fail fast.
+    const u32 data_clusters =
+        internal::VolumeDataClusterCount(v->total_sectors, v->data_start_sector, v->sectors_per_cluster);
     u32 cluster = e->first_cluster;
     u32 prev = 0;
     const u64 cluster_idx = offset / cluster_bytes;
+    if (data_clusters == 0 || cluster_idx >= data_clusters)
+        return -1;
     for (u64 i = 0; i < cluster_idx; ++i)
     {
         prev = cluster;
@@ -1222,9 +1249,13 @@ i64 WriteInDir(const Volume* v, u32 dir_cluster, const char* name, u64 offset, c
     const auto* src = static_cast<const u8*>(buf);
     u64 written = 0;
     u64 in_cluster_off = offset - cluster_idx * cluster_bytes;
+    u64 clusters_touched = cluster_idx;
 
     while (written < len)
     {
+        if (cluster < 2 || cluster >= 0x0FFFFFF8u || clusters_touched >= data_clusters)
+            return -1;
+        ++clusters_touched;
         const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
         const u64 remain = len - written;
         const u64 avail = cluster_bytes - in_cluster_off;

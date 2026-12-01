@@ -76,4 +76,262 @@ void SessionRestoreSave();
 /// unavailable. Prints PASS / FAIL / SKIP to COM1.
 void SessionRestoreSelfTest();
 
+// ---------------------------------------------------------------------
+// Freestanding SESSION.CFG parsing & validation primitives.
+// Shared verbatim between kernel/core/session_restore.cpp and
+// tests/host/test_fs_ext4_ntfs_session_hardening.cpp.
+// ---------------------------------------------------------------------
+
+inline constexpr u32 kSessionLineCap = 96u;
+inline constexpr u32 kSessionMaxImageNameLen = 63u;
+inline constexpr i32 kSessionTzMinutesMin = -12 * 60;
+inline constexpr i32 kSessionTzMinutesMax = 14 * 60;
+
+/// Strict unsigned 32-bit decimal parser. Rejects empty strings, non-digits,
+/// and ANY 32-bit overflow (including values >= 2^32 whose wrapped product
+/// exceeds the previous accumulator, e.g. "5000000000").
+[[nodiscard]] inline bool SessionParseU32(const char* s, u32 len, u32* out)
+{
+    if (s == nullptr || out == nullptr || len == 0u)
+    {
+        return false;
+    }
+    u32 v = 0u;
+    for (u32 i = 0u; i < len; ++i)
+    {
+        const char c = s[i];
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+        const u32 digit = static_cast<u32>(c - '0');
+        if (v > (0xFFFFFFFFu - digit) / 10u)
+        {
+            return false;
+        }
+        v = v * 10u + digit;
+    }
+    *out = v;
+    return true;
+}
+
+/// Strict signed 32-bit decimal parser supporting [-2^31, 2^31 - 1].
+[[nodiscard]] inline bool SessionParseI32(const char* s, u32 len, i32* out)
+{
+    if (s == nullptr || out == nullptr || len == 0u)
+    {
+        return false;
+    }
+    bool neg = false;
+    u32 i = 0u;
+    if (s[0] == '-')
+    {
+        neg = true;
+        i = 1u;
+    }
+    else if (s[0] == '+')
+    {
+        i = 1u;
+    }
+    if (i >= len)
+    {
+        return false;
+    }
+    u32 mag = 0u;
+    if (!SessionParseU32(s + i, len - i, &mag))
+    {
+        return false;
+    }
+    if (neg)
+    {
+        if (mag > 0x80000000u)
+        {
+            return false;
+        }
+        *out = (mag == 0x80000000u) ? static_cast<i32>(0x80000000u) : -static_cast<i32>(mag);
+    }
+    else
+    {
+        if (mag > 0x7FFFFFFFu)
+        {
+            return false;
+        }
+        *out = static_cast<i32>(mag);
+    }
+    return true;
+}
+
+/// Strict signed 64-bit decimal parser supporting [-2^63, 2^63 - 1].
+/// Rejects ANY 64-bit multiply/add wraparound (e.g. "50000000000000000000").
+[[nodiscard]] inline bool SessionParseI64(const char* s, u32 len, i64* out)
+{
+    if (s == nullptr || out == nullptr || len == 0u)
+    {
+        return false;
+    }
+    bool neg = false;
+    u32 i = 0u;
+    if (s[0] == '-')
+    {
+        neg = true;
+        i = 1u;
+    }
+    else if (s[0] == '+')
+    {
+        i = 1u;
+    }
+    if (i >= len)
+    {
+        return false;
+    }
+    u64 v = 0ull;
+    for (u32 j = i; j < len; ++j)
+    {
+        const char c = s[j];
+        if (c < '0' || c > '9')
+        {
+            return false;
+        }
+        const u64 digit = static_cast<u64>(c - '0');
+        if (v > (0xFFFFFFFFFFFFFFFFULL - digit) / 10ULL)
+        {
+            return false;
+        }
+        v = v * 10ULL + digit;
+    }
+    if (neg)
+    {
+        if (v > 0x8000000000000000ULL)
+        {
+            return false;
+        }
+        *out = (v == 0x8000000000000000ULL) ? static_cast<i64>(0x8000000000000000ULL) : -static_cast<i64>(v);
+    }
+    else
+    {
+        if (v > 0x7FFFFFFFFFFFFFFFULL)
+        {
+            return false;
+        }
+        *out = static_cast<i64>(v);
+    }
+    return true;
+}
+
+/// Parse a `win.<role>.<axis>` key (axis in {'x','y','w','h'}) with strict
+/// overflow checking on `<role>` and upper bound `role_count`.
+[[nodiscard]] inline bool SessionParseWinRoleKey(const char* key, u32 role_count, u32* out_role, char* out_axis)
+{
+    if (key == nullptr || out_role == nullptr || out_axis == nullptr)
+    {
+        return false;
+    }
+    if (key[0] != 'w' || key[1] != 'i' || key[2] != 'n' || key[3] != '.')
+    {
+        return false;
+    }
+    const char* p = key + 4;
+    u32 digits = 0u;
+    while (p[digits] >= '0' && p[digits] <= '9')
+    {
+        ++digits;
+    }
+    if (digits == 0u || p[digits] != '.')
+    {
+        return false;
+    }
+    u32 role = 0u;
+    if (!SessionParseU32(p, digits, &role) || role >= role_count)
+    {
+        return false;
+    }
+    const char axis = p[digits + 1u];
+    if ((axis != 'x' && axis != 'y' && axis != 'w' && axis != 'h') || p[digits + 2u] != '\0')
+    {
+        return false;
+    }
+    *out_role = role;
+    *out_axis = axis;
+    return true;
+}
+
+/// Validate a bare filename persisted in `imageview.last=`: printable ASCII
+/// basename only — rejects empty, overlong, path separators, drive colons,
+/// dot/dotdot traversal, and control characters.
+[[nodiscard]] inline bool SessionImageNameValid(const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+    {
+        return false;
+    }
+    u32 len = 0u;
+    while (name[len] != '\0')
+    {
+        const u8 c = static_cast<u8>(name[len]);
+        if (len >= kSessionMaxImageNameLen || c < 0x20u || c >= 0x7Fu || c == '/' || c == '\\' || c == ':')
+        {
+            return false;
+        }
+        ++len;
+    }
+    if ((len == 1u && name[0] == '.') || (len == 2u && name[0] == '.' && name[1] == '.'))
+    {
+        return false;
+    }
+    return true;
+}
+
+/// Split a SESSION.CFG payload into `key=value` pairs and invoke `on_pair(key, val)`.
+/// Overlong lines (>= kSessionLineCap bytes) and lines containing embedded NUL
+/// or non-printable control characters are discarded completely rather than
+/// silently truncated to a prefix.
+template <typename Callback> inline void SessionForEachLine(const char* buf, u64 len, Callback&& on_pair)
+{
+    if (buf == nullptr || len == 0u)
+    {
+        return;
+    }
+    char line[kSessionLineCap];
+    u64 lpos = 0u;
+    bool line_invalid = false;
+    for (u64 i = 0u; i <= len; ++i)
+    {
+        const char c = (i < len) ? buf[i] : '\n';
+        if (c == '\n' || c == '\r')
+        {
+            if (lpos > 0u && !line_invalid)
+            {
+                line[lpos] = '\0';
+                u64 eq = 0u;
+                while (eq < lpos && line[eq] != '=')
+                {
+                    ++eq;
+                }
+                if (eq > 0u && eq < lpos)
+                {
+                    line[eq] = '\0';
+                    on_pair(line, line + eq + 1u);
+                }
+            }
+            lpos = 0u;
+            line_invalid = false;
+            continue;
+        }
+        const u8 byte = static_cast<u8>(c);
+        if (byte < 0x20u || byte >= 0x7Fu)
+        {
+            line_invalid = true;
+            continue;
+        }
+        if (lpos + 1u < sizeof(line))
+        {
+            line[lpos++] = c;
+        }
+        else
+        {
+            line_invalid = true;
+        }
+    }
+}
+
 } // namespace duetos::core

@@ -47,9 +47,33 @@
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::format::{
-    BLOCK_SIZE, JOURNAL_BLOCKS, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY, MAX_JOURNAL_OPS,
+    BLOCK_SIZE, JOURNAL_BLOCKS, JOURNAL_DESCRIPTOR_MAGIC, JOURNAL_LBA, JOURNAL_STATE_COMMITTED, JOURNAL_STATE_EMPTY,
+    MAX_JOURNAL_OPS, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA,
 };
 use crate::fs::{FsError, FsResult};
+
+/// Validate that a journal target LBA lies inside the volume and does NOT
+/// overwrite the superblock (already validated before replay), the journal
+/// itself (which would corrupt subsequent replay slots mid-apply), or the
+/// snapshot region.
+pub(crate) fn is_valid_journal_target(target_lba: u32, jlba: u32, total_blocks: u32) -> bool {
+    if target_lba == SUPERBLOCK_LBA || target_lba >= total_blocks {
+        return false;
+    }
+    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+        return false;
+    };
+    if (jlba..journal_end).contains(&target_lba) {
+        return false;
+    }
+    if (JOURNAL_LBA..JOURNAL_LBA + JOURNAL_BLOCKS).contains(&target_lba) {
+        return false;
+    }
+    if (SNAPSHOT_LBA..SNAPSHOT_LBA + SNAPSHOT_BLOCKS).contains(&target_lba) {
+        return false;
+    }
+    true
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -130,18 +154,24 @@ pub fn apply<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, txn_id: u32, ops: 
     if ops.len() > MAX_JOURNAL_OPS {
         return Err(FsError::Invalid);
     }
+    let total_blocks = dev.block_count();
+    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+        return Err(FsError::Invalid);
+    };
+    if journal_end > total_blocks {
+        return Err(FsError::Invalid);
+    }
+    // Validate every target and payload length before touching disk.
+    for (target, payload) in ops.iter() {
+        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, jlba, total_blocks) {
+            return Err(FsError::Invalid);
+        }
+    }
     // 1. Stage payloads to journal slots.
     let mut targets = [0u32; MAX_JOURNAL_OPS];
     let mut crcs = [0u32; MAX_JOURNAL_OPS];
     for (i, (target, payload)) in ops.iter().enumerate() {
-        if payload.len() != BLOCK_SIZE {
-            return Err(FsError::Invalid);
-        }
         let slot_lba = jlba + 1 + i as u32;
-        // Safety check: slot must fit inside the reserved journal range.
-        if slot_lba >= jlba + JOURNAL_BLOCKS {
-            return Err(FsError::Invalid);
-        }
         dev.write_block(slot_lba, payload).map_err(|_| FsError::Io)?;
         targets[i] = *target;
         crcs[i] = crc32(payload);
@@ -171,7 +201,7 @@ pub fn apply<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, txn_id: u32, ops: 
 /// Replay any committed-but-unfinished transaction. Called from
 /// Fs::open. Returns the next txn_id to issue (one past the
 /// committed one, or 1 if the journal was empty).
-pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<u32> {
+pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32, total_blocks: u32) -> FsResult<u32> {
     let d = read_descriptor(dev, jlba)?;
     if d.magic != JOURNAL_DESCRIPTOR_MAGIC || d.state != JOURNAL_STATE_COMMITTED {
         // EMPTY or unrecognised — sanitise to EMPTY and pick a txn_id
@@ -196,9 +226,21 @@ pub fn replay<D: BlockDevice + ?Sized>(dev: &mut D, jlba: u32) -> FsResult<u32> 
     if (d.op_count as usize) > MAX_JOURNAL_OPS {
         return Err(FsError::Corrupt);
     }
-    // Verify each payload's CRC against the descriptor's stored CRC.
+    let effective_blocks = total_blocks.min(dev.block_count());
+    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+        return Err(FsError::Corrupt);
+    };
+    if journal_end > effective_blocks {
+        return Err(FsError::Corrupt);
+    }
+    // Verify EVERY target LBA and payload CRC before applying ANY write so a
+    // hostile committed descriptor can never overwrite the superblock, the
+    // journal itself, the snapshot slot, or out-of-range blocks.
     let mut buf = [0u8; BLOCK_SIZE];
     for i in 0..d.op_count as usize {
+        if !is_valid_journal_target(d.targets[i], jlba, effective_blocks) {
+            return Err(FsError::Corrupt);
+        }
         let slot_lba = jlba + 1 + i as u32;
         dev.read_block(slot_lba, &mut buf).map_err(|_| FsError::Io)?;
         if crc32(&buf) != d.payload_crcs[i] {
@@ -241,16 +283,22 @@ pub fn inject_committed_for_test<D: BlockDevice + ?Sized>(
     if ops.is_empty() || ops.len() > MAX_JOURNAL_OPS {
         return Err(FsError::Invalid);
     }
+    let total_blocks = dev.block_count();
+    let Some(journal_end) = jlba.checked_add(JOURNAL_BLOCKS) else {
+        return Err(FsError::Invalid);
+    };
+    if journal_end > total_blocks {
+        return Err(FsError::Invalid);
+    }
+    for (target, payload) in ops.iter() {
+        if payload.len() != BLOCK_SIZE || !is_valid_journal_target(*target, jlba, total_blocks) {
+            return Err(FsError::Invalid);
+        }
+    }
     let mut targets = [0u32; MAX_JOURNAL_OPS];
     let mut crcs = [0u32; MAX_JOURNAL_OPS];
     for (i, (target, payload)) in ops.iter().enumerate() {
-        if payload.len() != BLOCK_SIZE {
-            return Err(FsError::Invalid);
-        }
         let slot_lba = jlba + 1 + i as u32;
-        if slot_lba >= jlba + JOURNAL_BLOCKS {
-            return Err(FsError::Invalid);
-        }
         dev.write_block(slot_lba, payload).map_err(|_| FsError::Io)?;
         targets[i] = *target;
         crcs[i] = crc32(payload);

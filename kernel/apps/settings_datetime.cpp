@@ -339,17 +339,23 @@ void OnRtcSetResult(duetos::drivers::video::DialogResult r, const char* text, vo
     duetos::arch::RtcTime t{};
     if (!ParseDateTime(text, &t))
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("rtc: bad format (use YYYY-MM-DD HH:MM:SS)");
+        duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::SoundCueError();
         return;
     }
     if (!duetos::arch::RtcWrite(&t))
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("rtc: write rejected");
+        duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::SoundCueError();
         return;
     }
+    duetos::drivers::video::CompositorLock();
     duetos::drivers::video::NotifyShow("rtc: set");
+    duetos::drivers::video::CompositorUnlock();
     duetos::arch::SerialWrite("[settings] rtc set ok\n");
 }
 

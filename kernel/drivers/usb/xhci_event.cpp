@@ -35,11 +35,13 @@ struct TrbEventCacheEntry
 };
 
 constinit TrbEventCacheEntry g_trb_event_cache[32] = {};
+constinit XhciSpinLock g_trb_event_cache_lock = {};
 
 } // namespace
 
 void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb_len)
 {
+    XhciSpinLockGuard guard(g_trb_event_cache_lock);
     for (auto& e : g_trb_event_cache)
     {
         if (e.valid)
@@ -61,6 +63,7 @@ void TrbEventCacheStash(u64 trb_phys, u32 completion_code, u32 residual, u32 trb
 
 bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* trb_len)
 {
+    XhciSpinLockGuard guard(g_trb_event_cache_lock);
     for (auto& e : g_trb_event_cache)
     {
         if (e.valid && e.trb_phys == trb_phys)
@@ -81,13 +84,43 @@ bool TrbEventCacheTake(u64 trb_phys, u32* completion_code, u32* residual, u32* t
 
 bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iters)
 {
-    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr)
+    if (XhciIsControllerGone(rt) || rt.evt_ring == nullptr || rt.evt_slots == 0)
         return false;
     for (u64 i = 0; i < iters; ++i)
     {
-        const Trb& e = rt.evt_ring[rt.evt_idx];
-        const bool valid = (e.control & 1u) == (rt.evt_cycle & 1u);
-        if (!valid)
+        if (expect_type == kTrbTypeTransferEvent)
+        {
+            u32 code = 0;
+            u32 residual = 0;
+            if (TrbEventCacheTake(expect_phys, &code, &residual, nullptr))
+            {
+                if (out != nullptr)
+                {
+                    *out = Trb{};
+                    out->param_lo = u32(expect_phys);
+                    out->param_hi = u32(expect_phys >> 32);
+                    out->status = (code << 24) | (residual & 0x00FFFFFFu);
+                    out->control = kTrbTypeTransferEvent << 10;
+                }
+                return true;
+            }
+        }
+        Trb e{};
+        bool have_event = false;
+        {
+            XhciSpinLockGuard evt_guard(rt.evt_lock);
+            if (rt.evt_ring != nullptr && rt.evt_idx < rt.evt_slots)
+            {
+                const Trb& cur = rt.evt_ring[rt.evt_idx];
+                if ((cur.control & 1u) == (rt.evt_cycle & 1u))
+                {
+                    e = cur;
+                    AdvanceEventRing(rt);
+                    have_event = true;
+                }
+            }
+        }
+        if (!have_event)
         {
             if (XhciCheckControllerGone(rt, "wait-event"))
                 return false;
@@ -102,23 +135,17 @@ bool WaitEvent(Runtime& rt, u64 expect_phys, u32 expect_type, Trb* out, u64 iter
         {
             if (out != nullptr)
                 *out = e;
-            AdvanceEventRing(rt);
             return true;
         }
         // Non-matching event. If it's another Transfer Event, stash
-        // it into the side cache so a concurrent XhciBulkPoll waiter
-        // can claim it. Other event types (port status, command
-        // completions destined for the synchronous command path)
-        // are dropped — those callers either run during init when
-        // no other consumer exists, or have their own dedicated
-        // pollers.
+        // it into the side cache so a concurrent XhciBulkPoll / WaitEvent
+        // waiter can claim it.
         if (type == kTrbTypeTransferEvent)
         {
             const u32 code = (e.status >> 24) & 0xFF;
             const u32 residual = e.status & 0x00FFFFFF;
             TrbEventCacheStash(ptr, code, residual, /*trb_len=*/0);
         }
-        AdvanceEventRing(rt);
     }
     return false;
 }

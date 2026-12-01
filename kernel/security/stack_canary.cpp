@@ -2,8 +2,6 @@
 #include "security/stack_canary.h"
 #include "util/types.h"
 
-#include "arch/x86_64/timer.h"
-
 /*
  * DuetOS stack-canary runtime support.
  *
@@ -45,7 +43,9 @@ namespace
 // overflow that trips the canary before that point produces a
 // predictable kernel-panic (the seed is a compile-time
 // constant) but catches the corruption just the same.
-constexpr duetos::u64 kCanaryBootSeed = 0x0123456789ABCDEFULL;
+using duetos::core::kCanaryBootSeed;
+
+duetos::u8 g_canary_entropy_source = static_cast<duetos::u8>(duetos::core::CanaryEntropySource::kBootSeed);
 } // namespace
 
 extern "C"
@@ -95,7 +95,7 @@ namespace duetos::core
 // installed and BEFORE `sti` runs, so there's no possibility
 // of an IRQ handler being mid-flight with an OLD-cookie
 // stash pending verification.
-__attribute__((no_stack_protector)) void RandomizeStackCanary()
+__attribute__((no_stack_protector, noinline)) void RandomizeStackCanary()
 {
     duetos::u64 fresh = 0;
     unsigned char cf = 0;
@@ -104,7 +104,7 @@ __attribute__((no_stack_protector)) void RandomizeStackCanary()
     duetos::u32 cpuid_ebx = 0;
     duetos::u32 cpuid_ecx = 0;
     duetos::u32 cpuid_edx = 0;
-    asm volatile("cpuid" : "=a"(max_leaf), "=b"(cpuid_ebx), "=c"(cpuid_ecx), "=d"(cpuid_edx) : "a"(0u));
+    asm volatile("cpuid" : "=a"(max_leaf), "=b"(cpuid_ebx), "=c"(cpuid_ecx), "=d"(cpuid_edx) : "a"(0u), "c"(0u));
 
     bool has_rdseed = false;
     if (max_leaf >= 7)
@@ -128,6 +128,8 @@ __attribute__((no_stack_protector)) void RandomizeStackCanary()
         has_rdrand = (ecx1 & (1u << 30)) != 0;
     }
 
+    CanaryEntropySource source = CanaryEntropySource::kTscMixed;
+
     // Try RDSEED up to 32 times if advertised by CPUID.7.0:EBX[18].
     if (has_rdseed)
     {
@@ -135,7 +137,10 @@ __attribute__((no_stack_protector)) void RandomizeStackCanary()
         {
             asm volatile("rdseed %0; setc %1" : "=r"(fresh), "=r"(cf));
             if (cf)
+            {
+                source = CanaryEntropySource::kRdSeed;
                 break;
+            }
         }
     }
     // Fall through to RDRAND if RDSEED was absent or exhausted and CPUID.1.0:ECX[30] is set.
@@ -145,20 +150,51 @@ __attribute__((no_stack_protector)) void RandomizeStackCanary()
         {
             asm volatile("rdrand %0; setc %1" : "=r"(fresh), "=r"(cf));
             if (cf)
+            {
+                source = CanaryEntropySource::kRdRand;
                 break;
+            }
         }
     }
     if (!cf)
     {
-        // Last resort: TSC. Not cryptographic but still per-boot
-        // unique — an attacker who reads the disk image can't
-        // predict when we booted.
-        fresh = ::duetos::arch::TscRead();
+        // Non-CSPRNG CPU fallback (e.g. QEMU TCG without RDRAND/RDSEED): start
+        // primary at 0 so MixCanaryEntropy runs SplitMix64 diffusion over RDTSC.
+        fresh = 0;
+        source = CanaryEntropySource::kTscMixed;
     }
-    // Keep at least one non-NUL byte — a canary of all zeros
-    // would still panic on corruption but looks suspicious in
-    // a dump.
-    __stack_chk_guard = fresh | 1ULL;
+
+    // Inline RDTSC without calling TscRead() so this function makes zero external
+    // calls to potentially stack-protected helpers while mutating __stack_chk_guard.
+    duetos::u32 tsc_lo = 0;
+    duetos::u32 tsc_hi = 0;
+    asm volatile("rdtsc" : "=a"(tsc_lo), "=d"(tsc_hi));
+    const duetos::u64 tsc = (static_cast<duetos::u64>(tsc_hi) << 32U) | static_cast<duetos::u64>(tsc_lo);
+
+    const duetos::u64 mixed = MixCanaryEntropy(fresh, tsc);
+    __atomic_store_n(&__stack_chk_guard, mixed, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_canary_entropy_source, static_cast<duetos::u8>(source), __ATOMIC_RELEASE);
+}
+
+CanaryEntropySource StackCanaryEntropySource()
+{
+    return static_cast<CanaryEntropySource>(__atomic_load_n(&g_canary_entropy_source, __ATOMIC_ACQUIRE));
+}
+
+const char* StackCanaryEntropySourceName()
+{
+    switch (StackCanaryEntropySource())
+    {
+    case CanaryEntropySource::kRdSeed:
+        return "rdseed";
+    case CanaryEntropySource::kRdRand:
+        return "rdrand";
+    case CanaryEntropySource::kTscMixed:
+        return "tsc-mixed";
+    case CanaryEntropySource::kBootSeed:
+    default:
+        return "boot-seed";
+    }
 }
 
 } // namespace duetos::core

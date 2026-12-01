@@ -322,6 +322,16 @@ bool Ipv6IsMulticast(const Ipv6Address& a)
     return a.octets[0] == 0xFF;
 }
 
+bool EthSrcMacIsValidUnicast(const u8* eth)
+{
+    if (eth == nullptr || (eth[6] & 0x01u) != 0)
+        return false;
+    u8 any = 0;
+    for (u32 i = 0; i < 6; ++i)
+        any |= eth[6 + i];
+    return any != 0;
+}
+
 // ICMPv6 demux: echo request -> reply; Neighbor Solicitation -> NA.
 void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u8* icmp, u64 icmp_len)
 {
@@ -334,13 +344,17 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
 
     if (!InterfaceIsBound(iface_index))
         return;
-    // Never reflect replies to a multicast or unspecified source address.
-    if (Ipv6IsMulticast(hdr.src) || Ipv6IsUnspecified(hdr.src))
+    // Never reflect replies to a multicast/unspecified IPv6 source or a
+    // multicast/broadcast/all-zero Ethernet source MAC.
+    if (Ipv6IsMulticast(hdr.src) || Ipv6IsUnspecified(hdr.src) || !EthSrcMacIsValidUnicast(eth))
         return;
     const Ipv6Address our_ll = LinkLocalFromMac(InterfaceMac(iface_index));
 
     if (icmp[0] == kIcmpv6EchoRequest)
     {
+        // RFC 4443 §4.1: Echo Request requires code == 0 and >= 8 bytes.
+        if (icmp[1] != 0 || icmp_len < 8)
+            return;
         Ipv6StatIncrement(&Ipv6Stats::icmpv6_echo_rx);
         // Only answer if addressed to our link-local address.
         if (!Ipv6Eq(hdr.dst, our_ll))

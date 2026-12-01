@@ -5,6 +5,7 @@
 #include "fs/tmpfs.h"
 #include "log/klog.h"
 #include "core/panic.h"
+#include "sync/spinlock.h"
 #include "util/saturating.h"
 #include "util/compiler.h"
 
@@ -142,6 +143,9 @@ struct DentryCacheEntry
     char neg_name[kDentryNegNameCap]; ///< NUL-terminated; meaningful only for negative entries.
 };
 
+// IRQ-safe spinlock serialising g_dentry_cache probes and updates under SMP
+// so concurrent lookups never observe torn (parent, child, neg_name) slots.
+constinit sync::SpinLock g_dentry_cache_lock = {};
 constinit DentryCacheEntry g_dentry_cache[kDentryCacheSize] = {};
 // Lifetime cache stats — saturating per class BB. Reported by
 // inspect / shell; never used for modular arithmetic.
@@ -173,29 +177,30 @@ enum class DentryProbe
 DentryProbe DentryCacheProbe(const RamfsNode* parent, const char* name, u64 name_len, const RamfsNode** out_child)
 {
     const u32 hash = DentryHash(parent, name, name_len);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
     const DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
-    if (e.parent != parent || e.name_hash != hash)
+    DentryProbe verdict = DentryProbe::Miss;
+    if (e.parent == parent && e.name_hash == hash)
     {
-        return DentryProbe::Miss;
-    }
-    // hash + parent equality is necessary but not sufficient
-    // (32-bit hash collisions exist) — verify the name bytes.
-    if (e.child != nullptr)
-    {
-        if (!StrEqN(name, name_len, e.child->name))
+        // hash + parent equality is necessary but not sufficient
+        // (32-bit hash collisions exist) — verify the name bytes.
+        if (e.child != nullptr)
         {
-            return DentryProbe::Miss;
+            if (StrEqN(name, name_len, e.child->name))
+            {
+                ++g_dentry_cache_hits;
+                *out_child = e.child;
+                verdict = DentryProbe::Positive;
+            }
         }
-        ++g_dentry_cache_hits;
-        *out_child = e.child;
-        return DentryProbe::Positive;
+        else if (StrEqN(name, name_len, e.neg_name))
+        {
+            ++g_dentry_cache_hits;
+            verdict = DentryProbe::Negative;
+        }
     }
-    if (!StrEqN(name, name_len, e.neg_name))
-    {
-        return DentryProbe::Miss;
-    }
-    ++g_dentry_cache_hits;
-    return DentryProbe::Negative;
+    sync::SpinLockRelease(g_dentry_cache_lock, flags);
+    return verdict;
 }
 
 void DentryCacheInsert(const RamfsNode* parent, const RamfsNode* child)
@@ -206,10 +211,12 @@ void DentryCacheInsert(const RamfsNode* parent, const RamfsNode* child)
     }
     const u64 name_len = CStrLen(child->name);
     const u32 hash = DentryHash(parent, child->name, name_len);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = child;
     e.name_hash = hash;
+    sync::SpinLockRelease(g_dentry_cache_lock, flags);
 }
 
 void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 name_len)
@@ -219,6 +226,7 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
         return; // un-cacheable: lookups still correct, just an uncached re-scan
     }
     const u32 hash = DentryHash(parent, name, name_len);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_dentry_cache_lock);
     DentryCacheEntry& e = g_dentry_cache[hash & (kDentryCacheSize - 1)];
     e.parent = parent;
     e.child = nullptr; // negative marker
@@ -228,6 +236,7 @@ void DentryCacheInsertNegative(const RamfsNode* parent, const char* name, u64 na
         e.neg_name[i] = name[i];
     }
     e.neg_name[name_len] = '\0';
+    sync::SpinLockRelease(g_dentry_cache_lock, flags);
 }
 
 // Locate a child named [name, name+name_len) inside `dir`. Hits the

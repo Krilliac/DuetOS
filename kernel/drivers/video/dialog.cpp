@@ -10,6 +10,7 @@
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::video
 {
@@ -30,7 +31,7 @@ constexpr u32 kGlyphW = 8;
 
 struct State
 {
-    DialogKind kind;
+    u8 kind_raw;
     const char* title;
     const char* body;
     DialogResultFn cb;
@@ -39,17 +40,37 @@ struct State
     const char* cancel_label; // null -> "CANCEL"
     char input_buf[kDialogInputMax];
     u32 input_len;
-    bool focus_cancel;           // false = OK focused (default), true = Cancel focused
-    bool reentry_lock;           // set while firing the callback so the cb can't reopen
-    bool pending;                // resolved, callback not yet fired
-    DialogResult pending_result; // result captured at Resolve(), fired at drain
+    bool focus_cancel; // false = OK focused (default), true = Cancel focused
+};
+
+struct PendingDialog
+{
+    bool pending;
+    bool firing;
+    DialogKind kind;
+    DialogResult result;
+    DialogResultFn cb;
+    void* user;
+    char input_buf[kDialogInputMax];
 };
 
 constinit State g_state = {};
+constinit sync::SpinLock g_pending_lock{};
+constinit PendingDialog g_pending = {};
+
+inline DialogKind LoadKind()
+{
+    return static_cast<DialogKind>(__atomic_load_n(&g_state.kind_raw, __ATOMIC_ACQUIRE));
+}
+
+inline void StoreKind(DialogKind k)
+{
+    __atomic_store_n(&g_state.kind_raw, static_cast<u8>(k), __ATOMIC_RELEASE);
+}
 
 void ResetState()
 {
-    g_state.kind = DialogKind::None;
+    StoreKind(DialogKind::None);
     g_state.title = nullptr;
     g_state.body = nullptr;
     g_state.cb = nullptr;
@@ -59,9 +80,12 @@ void ResetState()
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
     g_state.focus_cancel = false;
-    g_state.reentry_lock = false;
-    g_state.pending = false;
-    g_state.pending_result = DialogResult::Cancel;
+}
+
+bool IsPendingOrFiring()
+{
+    sync::SpinLockGuard guard(g_pending_lock);
+    return g_pending.pending || g_pending.firing;
 }
 
 DialogLayout CurrentLayout()
@@ -87,25 +111,30 @@ OverlayFrostedThemeInput BuildDialogThemeInput(const Theme& th)
     };
 }
 
-void FireCallback(DialogResult r)
-{
-    if (g_state.cb == nullptr)
-        return;
-    DialogResultFn cb = g_state.cb;
-    void* user = g_state.user;
-    const char* text = (r == DialogResult::Ok && g_state.kind == DialogKind::Input) ? g_state.input_buf : nullptr;
-    g_state.reentry_lock = true;
-    cb(r, text, user);
-    g_state.reentry_lock = false;
-    ResetState();
-}
-
 void Resolve(DialogResult r)
 {
-    if (g_state.kind == DialogKind::None || g_state.pending)
+    const DialogKind kind = LoadKind();
+    if (kind == DialogKind::None)
         return;
-    g_state.pending = true;
-    g_state.pending_result = r;
+    {
+        sync::SpinLockGuard guard(g_pending_lock);
+        if (!g_pending.pending)
+        {
+            g_pending.pending = true;
+            g_pending.kind = kind;
+            g_pending.result = r;
+            g_pending.cb = g_state.cb;
+            g_pending.user = g_state.user;
+            for (u32 i = 0; i < kDialogInputMax; ++i)
+            {
+                g_pending.input_buf[i] = g_state.input_buf[i];
+                if (g_state.input_buf[i] == '\0')
+                    break;
+            }
+            g_pending.input_buf[kDialogInputMax - 1] = '\0';
+        }
+    }
+    ResetState();
     FramebufferDropSnapshot();
 }
 
@@ -114,9 +143,8 @@ void Resolve(DialogResult r)
 bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void* user, const char* ok_label,
                     const char* cancel_label)
 {
-    if (g_state.kind != DialogKind::None || g_state.reentry_lock)
+    if (DialogIsActive() || IsPendingOrFiring())
         return false;
-    g_state.kind = DialogKind::Message;
     g_state.title = title;
     g_state.body = body;
     g_state.cb = cb;
@@ -126,15 +154,15 @@ bool MessageBoxOpen(const char* title, const char* body, DialogResultFn cb, void
     g_state.input_buf[0] = '\0';
     g_state.input_len = 0;
     g_state.focus_cancel = false;
+    StoreKind(DialogKind::Message);
     SoundCueChime();
     return true;
 }
 
 bool InputBoxOpen(const char* title, const char* prompt, const char* default_text, DialogResultFn cb, void* user)
 {
-    if (g_state.kind != DialogKind::None || g_state.reentry_lock)
+    if (DialogIsActive() || IsPendingOrFiring())
         return false;
-    g_state.kind = DialogKind::Input;
     g_state.title = title;
     g_state.body = prompt;
     g_state.cb = cb;
@@ -151,39 +179,53 @@ bool InputBoxOpen(const char* title, const char* prompt, const char* default_tex
         }
     }
     g_state.input_buf[g_state.input_len] = '\0';
+    StoreKind(DialogKind::Input);
     SoundCueChime();
     return true;
 }
 
 bool DialogIsActive()
 {
-    return g_state.kind != DialogKind::None;
+    return LoadKind() != DialogKind::None;
 }
 
 bool DialogDrainResolved()
 {
-    if (!g_state.pending)
-        return false;
-    const DialogResult r = g_state.pending_result;
-    const DialogKind k = g_state.kind;
-    g_state.pending = false;
-    if (k == DialogKind::Message && r == DialogResult::Cancel)
+    PendingDialog item{};
+    {
+        sync::SpinLockGuard guard(g_pending_lock);
+        if (!g_pending.pending)
+            return false;
+        item = g_pending;
+        g_pending.pending = false;
+        g_pending.cb = nullptr;
+        g_pending.user = nullptr;
+        g_pending.firing = (item.cb != nullptr);
+    }
+    if (item.kind == DialogKind::Message && item.result == DialogResult::Cancel)
         SoundCueError();
-    FireCallback(r);
+    if (item.cb != nullptr)
+    {
+        const char* text =
+            (item.result == DialogResult::Ok && item.kind == DialogKind::Input) ? item.input_buf : nullptr;
+        item.cb(item.result, text, item.user);
+        sync::SpinLockGuard guard(g_pending_lock);
+        g_pending.firing = false;
+    }
     return true;
 }
 
 bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
 {
-    if (g_state.kind == DialogKind::None || is_release)
-        return g_state.kind != DialogKind::None;
+    const DialogKind kind = LoadKind();
+    if (kind == DialogKind::None || is_release)
+        return kind != DialogKind::None;
     using namespace duetos::drivers::input;
-    const bool eq_ok = (g_state.kind == DialogKind::Message && keycode == '=');
+    const bool eq_ok = (kind == DialogKind::Message && keycode == '=');
     if (keycode == kKeyEnter || keycode == 0x0A || keycode == 0x0D || eq_ok)
     {
-        const DialogResult chosen = (g_state.kind == DialogKind::Message && !eq_ok && g_state.focus_cancel)
-                                        ? DialogResult::Cancel
-                                        : DialogResult::Ok;
+        const DialogResult chosen =
+            (kind == DialogKind::Message && !eq_ok && g_state.focus_cancel) ? DialogResult::Cancel : DialogResult::Ok;
         Resolve(chosen);
         return true;
     }
@@ -192,13 +234,12 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
         Resolve(DialogResult::Cancel);
         return true;
     }
-    if (g_state.kind == DialogKind::Message &&
-        (keycode == kKeyTab || keycode == kKeyArrowLeft || keycode == kKeyArrowRight))
+    if (kind == DialogKind::Message && (keycode == kKeyTab || keycode == kKeyArrowLeft || keycode == kKeyArrowRight))
     {
         g_state.focus_cancel = !g_state.focus_cancel;
         return true;
     }
-    if (g_state.kind == DialogKind::Input)
+    if (kind == DialogKind::Input)
     {
         if (keycode == kKeyBackspace || keycode == 0x08 || keycode == 0x7F)
         {
@@ -215,13 +256,14 @@ bool DialogFeedKey(u16 keycode, bool is_release, u8 /*modifiers*/)
 
 bool DialogFeedChar(char c)
 {
-    if (g_state.kind == DialogKind::None)
+    const DialogKind kind = LoadKind();
+    if (kind == DialogKind::None)
         return false;
     const u8 uc = static_cast<u8>(c);
     if (uc == 0x0A || uc == 0x0D)
     {
         const DialogResult chosen =
-            (g_state.kind == DialogKind::Message && g_state.focus_cancel) ? DialogResult::Cancel : DialogResult::Ok;
+            (kind == DialogKind::Message && g_state.focus_cancel) ? DialogResult::Cancel : DialogResult::Ok;
         Resolve(chosen);
         return true;
     }
@@ -230,7 +272,7 @@ bool DialogFeedChar(char c)
         Resolve(DialogResult::Cancel);
         return true;
     }
-    if (g_state.kind != DialogKind::Input)
+    if (kind != DialogKind::Input)
         return true;
     if (uc == 0x08 || uc == 0x7F)
     {
@@ -252,7 +294,7 @@ bool DialogFeedChar(char c)
 
 bool DialogOnPress(u32 cx, u32 cy)
 {
-    if (g_state.kind == DialogKind::None)
+    if (LoadKind() == DialogKind::None)
         return false;
     const DialogLayout lay = CurrentLayout();
     const u32 hit = DialogHitTestButton(lay, cx, cy);
@@ -477,7 +519,8 @@ const char* VisibleInputSlice(u32 max_px, bool use_chrome, u32* text_px_out)
 void DialogCompose()
 {
     ModalInputCompose();
-    if (g_state.kind == DialogKind::None)
+    const DialogKind kind = LoadKind();
+    if (kind == DialogKind::None)
         return;
     const auto fb = FramebufferGet();
     if (fb.virt == nullptr || fb.width == 0u || fb.height == 0u)
@@ -491,8 +534,8 @@ void DialogCompose()
     CursorPosition(&cur_x, &cur_y);
     const bool hover_ok = lay.ok_btn.Contains(cur_x, cur_y);
     const bool hover_cancel = lay.cancel_btn.Contains(cur_x, cur_y);
-    const bool focus_ok = (g_state.kind == DialogKind::Input) ? false : !g_state.focus_cancel;
-    const bool focus_cancel = (g_state.kind == DialogKind::Message) && g_state.focus_cancel;
+    const bool focus_ok = (kind == DialogKind::Input) ? false : !g_state.focus_cancel;
+    const bool focus_cancel = (kind == DialogKind::Message) && g_state.focus_cancel;
 
     if (pal.aurora_glass)
     {
@@ -534,12 +577,12 @@ void DialogCompose()
 
         // Body text above either the input box or the button row.
         const u32 body_y = lay.title_bar.y + lay.title_bar.h + 10u;
-        const u32 body_bottom = (g_state.kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
+        const u32 body_bottom = (kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
         const u32 body_h = (body_bottom > body_y) ? (body_bottom - body_y) : 0u;
         const u32 body_w = (lay.panel.w > 2u * kPad) ? (lay.panel.w - 2u * kPad) : lay.panel.w;
         DrawWrappedText(lay.panel.x + kPad, body_y, body_w, body_h, g_state.body, pal.ink_rgb, pal.surface_rgb);
 
-        if (g_state.kind == DialogKind::Input)
+        if (kind == DialogKind::Input)
         {
             WindowPaintFocusGlow(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, false);
             FramebufferFillRoundRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 6u,
@@ -601,12 +644,12 @@ void DialogCompose()
     }
 
     const u32 body_y = lay.title_bar.y + lay.title_bar.h + 8u;
-    const u32 body_bottom = (g_state.kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
+    const u32 body_bottom = (kind == DialogKind::Input) ? lay.input_box.y - 6u : lay.ok_btn.y - 8u;
     const u32 body_h = (body_bottom > body_y) ? (body_bottom - body_y) : 0u;
     const u32 body_w = (lay.panel.w > 2u * kPad) ? (lay.panel.w - 2u * kPad) : lay.panel.w;
     DrawWrappedText(lay.panel.x + kPad, body_y, body_w, body_h, g_state.body, ink, panel_bg);
 
-    if (g_state.kind == DialogKind::Input)
+    if (kind == DialogKind::Input)
     {
         FramebufferFillRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, 0x00FFFFFFU);
         FramebufferDrawRect(lay.input_box.x, lay.input_box.y, lay.input_box.w, lay.input_box.h, border, 1);
@@ -628,7 +671,7 @@ void DialogCompose()
 
 void DialogDismiss()
 {
-    if (g_state.kind == DialogKind::None)
+    if (LoadKind() == DialogKind::None)
         return;
     ResetState();
     FramebufferDropSnapshot();

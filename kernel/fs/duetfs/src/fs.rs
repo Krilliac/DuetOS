@@ -185,7 +185,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let next_txn_id = if dev.is_read_only() {
             1
         } else {
-            journal::replay(dev, JOURNAL_LBA)?
+            journal::replay(dev, JOURNAL_LBA, sb.total_blocks)?
         };
         let bitmap = BitmapAllocator::load(dev, sb.total_blocks).map_err(|_| FsError::Io)?;
         let crc_table = CrcTable::load(dev).map_err(|_| FsError::Io)?;
@@ -622,5 +622,168 @@ mod tests {
         assert_eq!(report.bad_extents, 0);
         assert_eq!(report.block_crc_mismatch, 0);
         assert_eq!(report.link_count_mismatch, 0);
+    }
+
+    #[test]
+    fn journal_replay_rejects_superblock_journal_snapshot_and_oob_targets() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+
+        let hostile_payload = [0xAAu8; BLOCK_SIZE];
+        // Direct apply/inject APIs must refuse protected and OOB targets.
+        for bad_target in [SUPERBLOCK_LBA, JOURNAL_LBA, JOURNAL_LBA + 1, SNAPSHOT_LBA, 64, u32::MAX] {
+            assert!(matches!(
+                journal::apply(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                Err(FsError::Invalid)
+            ));
+            assert!(matches!(
+                journal::inject_committed_for_test(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                Err(FsError::Invalid)
+            ));
+        }
+
+        // Craft an on-disk COMMITTED journal descriptor targeting SUPERBLOCK_LBA
+        // with valid descriptor and payload CRCs: Fs::open must refuse replay
+        // with FsError::Corrupt and leave the superblock untouched.
+        let orig_sb = dev.blocks[SUPERBLOCK_LBA as usize];
+        dev.blocks[(JOURNAL_LBA + 1) as usize] = hostile_payload;
+        let mut desc = journal::JournalDescriptor::empty();
+        desc.state = crate::format::JOURNAL_STATE_COMMITTED;
+        desc.txn_id = 7;
+        desc.op_count = 1;
+        desc.targets[0] = SUPERBLOCK_LBA;
+        desc.payload_crcs[0] = crc32(&hostile_payload);
+        let raw_zero = unsafe {
+            core::slice::from_raw_parts(
+                (&desc as *const journal::JournalDescriptor).cast::<u8>(),
+                core::mem::size_of::<journal::JournalDescriptor>(),
+            )
+        };
+        desc.descriptor_crc = crc32(raw_zero);
+        let raw_desc = unsafe {
+            core::slice::from_raw_parts(
+                (&desc as *const journal::JournalDescriptor).cast::<u8>(),
+                core::mem::size_of::<journal::JournalDescriptor>(),
+            )
+        };
+        dev.blocks[JOURNAL_LBA as usize] = [0u8; BLOCK_SIZE];
+        dev.blocks[JOURNAL_LBA as usize][..raw_desc.len()].copy_from_slice(raw_desc);
+
+        assert!(matches!(Fs::open(&mut dev), Err(FsError::Corrupt)));
+        assert_eq!(dev.blocks[SUPERBLOCK_LBA as usize], orig_sb);
+    }
+
+    #[test]
+    fn xattr_block_full_returns_nospace_without_evicting_existing_entries() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+        let mut fs = Fs::open(&mut dev).expect("open");
+        let file_id = fs.create_file(ROOT_NODE_ID, b"sec").expect("create");
+
+        // Embedded NUL in xattr name must be rejected.
+        assert!(matches!(
+            fs.xattr_set(file_id, b"user.a\0b", b"v"),
+            Err(FsError::Invalid)
+        ));
+
+        // Fill the 4 KiB xattr block with 3 large security xattrs (3 * ~1038 B = ~3114 B).
+        let big = [0x5Au8; 1024];
+        fs.xattr_set(file_id, b"security.k0", &big).expect("set k0");
+        fs.xattr_set(file_id, b"security.k1", &big).expect("set k1");
+        fs.xattr_set(file_id, b"security.k2", &big).expect("set k2");
+
+        // A 4th 1024-byte xattr cannot fit alongside the 3 existing ones; it
+        // must fail with NoSpaceData and leave security.k0..k2 intact.
+        assert!(matches!(
+            fs.xattr_set(file_id, b"user.overflow", &big),
+            Err(FsError::NoSpaceData)
+        ));
+        let mut out = [0u8; 1024];
+        for key in [b"security.k0" as &[u8], b"security.k1", b"security.k2"] {
+            let n = fs.xattr_get(file_id, key, &mut out).expect("existing xattr preserved");
+            assert_eq!(n, 1024);
+            assert_eq!(out, big);
+        }
+
+        // fsck must account for the live xattr block (0 leaked, 0 missing) and
+        // preserve it across repair=true.
+        let rep = fs.fsck(false).expect("fsck with xattr");
+        assert_eq!(rep.leaked_blocks, 0);
+        assert_eq!(rep.missing_blocks, 0);
+        assert_eq!(rep.bad_extents, 0);
+        let rep2 = fs.fsck(true).expect("fsck repair with xattr");
+        assert_eq!(rep2.leaked_blocks, 0);
+        let n = fs
+            .xattr_get(file_id, b"security.k0", &mut out)
+            .expect("xattr survives fsck repair");
+        assert_eq!(n, 1024);
+    }
+
+    #[test]
+    fn snapshot_restore_rejects_corrupt_crc_and_extend_respects_pinned_blocks() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+
+        // Create two adjacent files: file A (block D+1) and file B (block D+2).
+        {
+            let mut fs = Fs::open(&mut dev).expect("open");
+            let a = fs.create_file(ROOT_NODE_ID, b"a.bin").expect("create a");
+            let b = fs.create_file(ROOT_NODE_ID, b"b.bin").expect("create b");
+            fs.write_at(a, 0, &[0x11u8; 4096]).expect("write a");
+            fs.write_at(b, 0, &[0x22u8; 4096]).expect("write b");
+        }
+
+        // Snapshot, then unlink b.bin (freeing block D+2 in live bitmap, while
+        // the snapshot bitmap still pins D+2!).
+        crate::snapshot::create(&mut dev, 999).expect("snapshot create");
+        {
+            let mut fs = Fs::open(&mut dev).expect("open");
+            fs.unlink(ROOT_NODE_ID, b"b.bin").expect("unlink b");
+            // Grow a.bin into a second block: try_extend_extent MUST NOT claim
+            // snapshot-pinned block D+2!
+            let a = fs.lookup_path(b"/a.bin").expect("lookup a");
+            fs.write_at(a.node_id, 4096, &[0x33u8; 4096]).expect("grow a");
+        }
+
+        // Tamper snapshot SB CRC: restore must refuse with Corrupt.
+        let snap_sb_lba = (SNAPSHOT_LBA + crate::format::SNAPSHOT_SB_OFFSET) as usize;
+        dev.blocks[snap_sb_lba][core::mem::offset_of!(Superblock, free_blocks)] ^= 0x01;
+        assert!(matches!(crate::snapshot::restore(&mut dev), Err(FsError::Corrupt)));
+        dev.blocks[snap_sb_lba][core::mem::offset_of!(Superblock, free_blocks)] ^= 0x01;
+
+        // Valid restore must bring back b.bin with its exact 0x22 payload intact!
+        crate::snapshot::restore(&mut dev).expect("snapshot restore");
+        let fs = Fs::open(&mut dev).expect("open after restore");
+        let b = fs.lookup_path(b"/b.bin").expect("b restored");
+        let mut buf = [0u8; 4096];
+        let got = fs.read_at(b.node_id, 0, &mut buf).expect("read b");
+        assert_eq!(got, 4096);
+        assert_eq!(buf, [0x22u8; 4096]);
+    }
+
+    #[test]
+    fn write_at_rejects_offset_overflow_and_zeroes_sparse_gap() {
+        let mut dev = VecBlockDev::new(64);
+        assert!(crate::mkfs::format(&mut dev).is_ok());
+        let mut fs = Fs::open(&mut dev).expect("open");
+        let id = fs.create_file(ROOT_NODE_ID, b"gap.bin").expect("create");
+
+        // u32 overflow in offset + src.len() must fail with Invalid.
+        assert!(matches!(
+            fs.write_at(id, u32::MAX - 2, b"abcdef"),
+            Err(FsError::Invalid)
+        ));
+
+        // Write 16 bytes of 0xEE, shrink to 4, then sparse-write at offset 12:
+        // gap [4..12) must read back as zero.
+        fs.write_at(id, 0, &[0xEEu8; 16]).expect("write initial");
+        fs.truncate(id, 4).expect("truncate down");
+        fs.write_at(id, 12, b"TAIL").expect("sparse write");
+        let mut buf = [0xFFu8; 16];
+        let got = fs.read_at(id, 0, &mut buf).expect("read back");
+        assert_eq!(got, 16);
+        assert_eq!(&buf[0..4], &[0xEEu8; 4]);
+        assert_eq!(&buf[4..12], &[0u8; 8]);
+        assert_eq!(&buf[12..16], b"TAIL");
     }
 }

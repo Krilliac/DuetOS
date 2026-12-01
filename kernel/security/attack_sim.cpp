@@ -785,16 +785,19 @@ void RestoreStackCanaryZero()
 
 extern "C" i32 AttackSimGatedAccess(u64 fake_caps, u64 cap_bit);
 extern "C" const u8 AttackSimGatedAccess_jcc[];
+extern "C" const u8 AttackSimGatedAccess_jcc_end[];
 
 asm(".pushsection .text\n"
     ".global AttackSimGatedAccess\n"
     ".global AttackSimGatedAccess_jcc\n"
+    ".global AttackSimGatedAccess_jcc_end\n"
     ".type AttackSimGatedAccess, @function\n"
     ".balign 64\n"
     "AttackSimGatedAccess:\n"
     "    test %rsi, %rdi\n"
     "AttackSimGatedAccess_jcc:\n"
     "    je AttackSimGatedAccess_fail\n"
+    "AttackSimGatedAccess_jcc_end:\n"
     "    xor %eax, %eax\n"
     "    ret\n"
     "AttackSimGatedAccess_fail:\n"
@@ -803,8 +806,7 @@ asm(".pushsection .text\n"
     ".size AttackSimGatedAccess, . - AttackSimGatedAccess\n"
     ".popsection\n");
 
-constinit u8 g_saved_branch_byte0 = 0;
-constinit u8 g_saved_branch_byte1 = 0;
+constinit AttackSimBranchPatchSnapshot g_branch_patch_snap = {};
 constinit i32 g_branch_baseline_rc = 1; // sentinel — neither -1 nor 0
 constinit i32 g_branch_post_rc = 1;
 constinit u64 g_branch_patch_offset = 0;
@@ -832,23 +834,41 @@ bool BranchPatchInSpotWindow(u64 patch_va)
 void AttackBranchNopPatch()
 {
     auto* p = const_cast<u8*>(AttackSimGatedAccess_jcc);
-    g_branch_patch_offset = reinterpret_cast<u64>(p) - reinterpret_cast<u64>(_text_start);
-    g_branch_in_spot_window = BranchPatchInSpotWindow(reinterpret_cast<u64>(p));
+    const u64 jcc_start = reinterpret_cast<u64>(AttackSimGatedAccess_jcc);
+    const u64 jcc_end = reinterpret_cast<u64>(AttackSimGatedAccess_jcc_end);
+    const u64 jcc_span = (jcc_end > jcc_start) ? (jcc_end - jcc_start) : 0ULL;
+    g_branch_patch_offset = jcc_start - reinterpret_cast<u64>(_text_start);
+    g_branch_in_spot_window = BranchPatchInSpotWindow(jcc_start);
 
     // Baseline: caps=0, asking for cap_bit=1 → gate denies → -1.
     // Done before the patch so we have an honest "this gate works"
     // anchor for the post-patch comparison.
     g_branch_baseline_rc = AttackSimGatedAccess(0, 1);
 
+    // Verify the assembled Jcc encoding (2-byte `74 rel8` in Release or
+    // 6-byte `0F 84 rel32` in Debug under Clang `-mrelax-all`) matches the
+    // exact symbol span before touching CR0.WP. Patching only 2 bytes of a
+    // 6-byte `0F 84 03 00 00 00` leaves `03 00 00 00` (`add eax, [rax]`)
+    // immediately after `xor eax, eax; cpuid` and faults at CR2=0.
+    const u32 decoded_len = AttackSimJccInstructionLength(p, jcc_span);
+    if (decoded_len == 0 || static_cast<u64>(decoded_len) != jcc_span)
+    {
+        g_branch_patch_snap.len = 0;
+        g_branch_post_rc = g_branch_baseline_rc;
+        arch::SerialWrite("[attacksim]   branch-nop: REFUSED — unexpected jcc encoding span=");
+        arch::SerialWriteHex(jcc_span);
+        arch::SerialWrite(" decoded=");
+        arch::SerialWriteHex(decoded_len);
+        arch::SerialWrite("\n");
+        return;
+    }
+
     u64 rflags;
     asm volatile("pushfq; pop %0" : "=r"(rflags));
     asm volatile("cli");
     const u64 cr0 = ReadCr0();
     WriteCr0(cr0 & ~kCr0Wp);
-    g_saved_branch_byte0 = p[0];
-    g_saved_branch_byte1 = p[1];
-    p[0] = 0x90; // NOP
-    p[1] = 0x90; // NOP
+    const bool patched = AttackSimApplyBranchNopPatch(p, jcc_span, &g_branch_patch_snap);
     // Intel SDM Vol 3 §8.1.3: a serializing instruction is required
     // between modifying code and executing the modified bytes on
     // the same CPU. cpuid is the canonical full serializer.
@@ -857,6 +877,12 @@ void AttackBranchNopPatch()
     if ((rflags & kRflagsIf) != 0)
         asm volatile("sti");
 
+    if (!patched)
+    {
+        g_branch_post_rc = g_branch_baseline_rc;
+        return;
+    }
+
     // Same call, same args: caps=0, cap_bit=1. The `test` still
     // sets ZF=1, but with the `jcc` NOPed the success path is
     // taken unconditionally. Returns 0 — gate bypassed.
@@ -864,6 +890,8 @@ void AttackBranchNopPatch()
 
     arch::SerialWrite("[attacksim]   branch-nop: patch_off=0x");
     arch::SerialWriteHex(g_branch_patch_offset);
+    arch::SerialWrite(" patch_len=");
+    arch::SerialWriteHex(g_branch_patch_snap.len);
     if (g_branch_in_spot_window)
         arch::SerialWrite(" (HEAD/TAIL .text — spot hash should detect)\n");
     else
@@ -880,14 +908,18 @@ void AttackBranchNopPatch()
 
 void RestoreBranchNopPatch()
 {
+    if (g_branch_patch_snap.len == 0)
+        return;
     auto* p = const_cast<u8*>(AttackSimGatedAccess_jcc);
+    const u64 jcc_start = reinterpret_cast<u64>(AttackSimGatedAccess_jcc);
+    const u64 jcc_end = reinterpret_cast<u64>(AttackSimGatedAccess_jcc_end);
+    const u64 jcc_span = (jcc_end > jcc_start) ? (jcc_end - jcc_start) : 0ULL;
     u64 rflags;
     asm volatile("pushfq; pop %0" : "=r"(rflags));
     asm volatile("cli");
     const u64 cr0 = ReadCr0();
     WriteCr0(cr0 & ~kCr0Wp);
-    p[0] = g_saved_branch_byte0;
-    p[1] = g_saved_branch_byte1;
+    (void)AttackSimRestoreBranchNopPatch(p, jcc_span, &g_branch_patch_snap);
     asm volatile("xor %%eax, %%eax; cpuid" : : : "eax", "ebx", "ecx", "edx");
     WriteCr0(cr0);
     if ((rflags & kRflagsIf) != 0)

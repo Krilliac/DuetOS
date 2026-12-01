@@ -200,14 +200,86 @@ void CopyTo(char* dst, u32 dst_cap, const char* src)
     dst[j] = 0;
 }
 
+bool IsSafeLabel(const char* s)
+{
+    if (s == nullptr || s[0] == '\0')
+        return false;
+    bool has_non_space = false;
+    for (u32 i = 0; s[i] != '\0'; ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        if (ch < 0x20u || ch >= 0x7Fu)
+            return false;
+        if (ch != ' ')
+            has_non_space = true;
+    }
+    return has_non_space;
+}
+
+// Validate a PE/ELF shortcut path: must live strictly under `APPS/` with no
+// leading slash, backslash, control bytes, empty segments, `.` or `..`.
+bool IsSafeAppsPath(const char* p)
+{
+    if (p == nullptr || p[0] == '\0')
+        return false;
+    if (!(CharEqIgnoreCase(p[0], 'A') && CharEqIgnoreCase(p[1], 'P') && CharEqIgnoreCase(p[2], 'P') &&
+          CharEqIgnoreCase(p[3], 'S') && p[4] == '/'))
+    {
+        return false;
+    }
+    if (p[5] == '\0')
+        return false;
+    u32 seg_start = 5;
+    for (u32 i = 5;; ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(p[i]);
+        if (ch == '\0' || ch == '/')
+        {
+            const u32 seg_len = i - seg_start;
+            if (seg_len == 0)
+                return false;
+            if (seg_len == 1 && p[seg_start] == '.')
+                return false;
+            if (seg_len == 2 && p[seg_start] == '.' && p[seg_start + 1] == '.')
+                return false;
+            if (ch == '\0')
+                return true;
+            seg_start = i + 1;
+            continue;
+        }
+        if (ch < 0x21u || ch >= 0x7Fu || ch == '\\')
+            return false;
+    }
+}
+
+void TrimLineInPlace(char* line, u64* len)
+{
+    u64 l = *len;
+    while (l > 0 && (line[l - 1] == ' ' || line[l - 1] == '\t'))
+        --l;
+    u64 lead = 0;
+    while (lead < l && (line[lead] == ' ' || line[lead] == '\t'))
+        ++lead;
+    if (lead > 0)
+    {
+        for (u64 i = 0; i < l - lead; ++i)
+            line[i] = line[lead + i];
+        l -= lead;
+    }
+    line[l] = 0;
+    *len = l;
+}
+
 // Parse one manifest payload. Recognises:
 //   name=<label>
 //   target=<role>          (Role kind)
 //   kind=pe|elf
-//   path=<fat32 path>      (Pe / Elf kinds)
-// Returns true if name + (target | (kind + path)) all resolved.
+//   path=<fat32 path>      (Pe / Elf kinds; also accepts `kind=pe path=...` on one line)
+// Returns true if name + (target | (kind + path)) all resolved and passed safety checks.
 bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
 {
+    if (buf == nullptr || out == nullptr)
+        return false;
     char name[kLabelCap] = {};
     char target[kLabelCap] = {};
     char kind_str[kLabelCap] = {};
@@ -216,6 +288,7 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
     bool have_target = false;
     bool have_kind = false;
     bool have_path = false;
+    bool malformed_line = false;
     char line[160];
     u64 lpos = 0;
     for (u64 i = 0; i <= len; ++i)
@@ -223,12 +296,12 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
         const char c = (i < len) ? buf[i] : '\n';
         if (c == '\n' || c == '\r')
         {
+            TrimLineInPlace(line, &lpos);
             if (lpos == 0 || line[0] == ';')
             {
                 lpos = 0;
                 continue;
             }
-            line[lpos] = 0;
             u64 eq = 0;
             while (eq < lpos && line[eq] != '=')
             {
@@ -251,8 +324,36 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
                 }
                 else if (StrEqualCaseInsensitive(k, "kind"))
                 {
-                    CopyTo(kind_str, kLabelCap, val);
-                    have_kind = true;
+                    // Support both standalone `kind=pe` and single-line
+                    // `kind=pe path=APPS/MYAPP.EXE` (matching SAMPLE.MNF).
+                    u64 tok_end = 0;
+                    while (val[tok_end] != 0 && val[tok_end] != ' ' && val[tok_end] != '\t')
+                        ++tok_end;
+                    u32 klen = 0;
+                    while (klen < tok_end && klen + 1 < kLabelCap)
+                    {
+                        kind_str[klen] = val[klen];
+                        ++klen;
+                    }
+                    kind_str[klen] = 0;
+                    have_kind = (klen > 0);
+                    u64 rest = tok_end;
+                    while (val[rest] == ' ' || val[rest] == '\t')
+                        ++rest;
+                    if (val[rest] != 0)
+                    {
+                        if (CharEqIgnoreCase(val[rest], 'p') && CharEqIgnoreCase(val[rest + 1], 'a') &&
+                            CharEqIgnoreCase(val[rest + 2], 't') && CharEqIgnoreCase(val[rest + 3], 'h') &&
+                            val[rest + 4] == '=')
+                        {
+                            CopyTo(path, kPathCap, val + rest + 5);
+                            have_path = true;
+                        }
+                        else
+                        {
+                            malformed_line = true;
+                        }
+                    }
                 }
                 else if (StrEqualCaseInsensitive(k, "path"))
                 {
@@ -268,7 +369,7 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
             line[lpos++] = c;
         }
     }
-    if (!have_name)
+    if (malformed_line || !have_name || !IsSafeLabel(name))
     {
         return false;
     }
@@ -279,6 +380,8 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
         else if (StrEqualCaseInsensitive(kind_str, "elf"))
             out->kind = ShortcutKind::Elf;
         else
+            return false;
+        if (!IsSafeAppsPath(path))
             return false;
         out->role = ThemeRole::Notes; // unused for PE/ELF; sentinel
         CopyTo(out->path, kPathCap, path);
@@ -439,6 +542,7 @@ void StartMenuAppsAppendTo(MenuItem* items, u32* count, u32 max)
             dropped = true;
             break;
         }
+        items[*count] = MenuItem{};
         items[*count].label = g_slots[i].label;
         items[*count].action_id = kStartMenuAppsActionBase + i;
         ++*count;
@@ -507,16 +611,24 @@ void StartMenuAppsSelfTest()
     const bool pe_ok = ParseManifest(kPeSynth, sizeof(kPeSynth) - 1, &pmpe) && pmpe.kind == ShortcutKind::Pe &&
                        pmpe.path[0] == 'A' && pmpe.path[1] == 'P' && pmpe.path[2] == 'P' && pmpe.path[3] == 'S' &&
                        pmpe.path[4] == '/';
+    constexpr const char kPeOneLine[] = "name=OneLine\nkind=pe path=APPS/MYAPP.EXE\n";
+    ParsedManifest pmone{};
+    const bool oneline_ok = ParseManifest(kPeOneLine, sizeof(kPeOneLine) - 1, &pmone) &&
+                            pmone.kind == ShortcutKind::Pe && pmone.path[0] == 'A' && pmone.path[5] == 'M';
     constexpr const char kBadSynth[] = "name=NoLaunch\n"; // missing both target= and kind=
     ParsedManifest pmbad{};
     const bool reject_ok = !ParseManifest(kBadSynth, sizeof(kBadSynth) - 1, &pmbad);
-    if (role_ok && pe_ok && reject_ok)
+    constexpr const char kBadTrav[] = "name=Escape\nkind=elf path=APPS/../BOOT/KERNEL.ELF\n";
+    const bool trav_ok = !ParseManifest(kBadTrav, sizeof(kBadTrav) - 1, &pmbad);
+    constexpr const char kBadEmptyName[] = "name=\ntarget=notes\n";
+    const bool empty_name_ok = !ParseManifest(kBadEmptyName, sizeof(kBadEmptyName) - 1, &pmbad);
+    if (role_ok && pe_ok && oneline_ok && reject_ok && trav_ok && empty_name_ok)
     {
-        SerialWrite("[startapps] self-test OK (role + PE + reject-no-launch round-trip)\n");
+        SerialWrite("[startapps] self-test OK (role + PE + one-line + traversal/empty reject)\n");
     }
     else
     {
-        SerialWrite(role_ok ? "[startapps] self-test FAIL (PE or reject branch)\n"
+        SerialWrite(role_ok ? "[startapps] self-test FAIL (PE/one-line/reject branch)\n"
                             : "[startapps] self-test FAIL (role branch)\n");
     }
 }

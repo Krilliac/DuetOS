@@ -1,6 +1,7 @@
 #include "crypto/aes.h"
 
 #include "core/panic.h"
+#include "crypto/wipe.h"
 
 /*
  * Reference: FIPS 197 (Advanced Encryption Standard, NIST 2001).
@@ -251,7 +252,10 @@ void AesKeyExpand256(AesCtx& ctx, const u8 key[kAes256KeyBytes])
 
 void AesEncryptBlock(const AesCtx& ctx, const u8 in[kAesBlockBytes], u8 out[kAesBlockBytes])
 {
+    if (in == nullptr || out == nullptr || (ctx.num_rounds != kAes128Rounds && ctx.num_rounds != kAes256Rounds))
+        return;
     u8 state[16];
+    ScopeWipe wipe_state{state, sizeof(state)};
     for (u32 i = 0; i < 16; ++i)
         state[i] = in[i];
 
@@ -275,7 +279,10 @@ void AesEncryptBlock(const AesCtx& ctx, const u8 in[kAesBlockBytes], u8 out[kAes
 
 void AesDecryptBlock(const AesCtx& ctx, const u8 in[kAesBlockBytes], u8 out[kAesBlockBytes])
 {
+    if (in == nullptr || out == nullptr || (ctx.num_rounds != kAes128Rounds && ctx.num_rounds != kAes256Rounds))
+        return;
     u8 state[16];
+    ScopeWipe wipe_state{state, sizeof(state)};
     for (u32 i = 0; i < 16; ++i)
         state[i] = in[i];
 

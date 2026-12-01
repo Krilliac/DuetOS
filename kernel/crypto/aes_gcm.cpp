@@ -1,6 +1,7 @@
 #include "crypto/aes_gcm.h"
 
 #include "arch/x86_64/serial.h"
+#include "crypto/wipe.h"
 
 namespace duetos::crypto
 {
@@ -28,6 +29,8 @@ void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
 {
     u8 V[16];
     u8 W[16];
+    ScopeWipe wipe_v{V, sizeof(V)};
+    ScopeWipe wipe_w{W, sizeof(W)};
     for (u32 i = 0; i < 16; ++i)
     {
         Z[i] = 0;
@@ -65,6 +68,7 @@ void GhashBlock(u8 Y[16], const u8 H[16], const u8 X[16])
 {
     Xor16(Y, Y, X);
     u8 tmp[16];
+    ScopeWipe wipe_tmp{tmp, sizeof(tmp)};
     GfMul(tmp, Y, H);
     for (u32 i = 0; i < 16; ++i)
         Y[i] = tmp[i];
@@ -87,10 +91,12 @@ void Inc32(u8 ctr[16])
 void Ctr32(const AesCtx& ctx, const u8 J0[16], const u8* in, u32 n, u8* out)
 {
     u8 ctr[16];
+    u8 ks[16];
+    ScopeWipe wipe_ctr{ctr, sizeof(ctr)};
+    ScopeWipe wipe_ks{ks, sizeof(ks)};
     for (u32 i = 0; i < 16; ++i)
         ctr[i] = J0[i];
     Inc32(ctr);
-    u8 ks[16];
     u32 off = 0;
     while (off < n)
     {
@@ -115,6 +121,7 @@ void StoreU64Be(u8 dst[8], u64 v)
 void Ghash(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len, u8 out[16])
 {
     u8 Y[16] = {0};
+    ScopeWipe wipe_y{Y, sizeof(Y)};
     auto consume = [&](const u8* data, u32 n)
     {
         u32 off = 0;
@@ -126,6 +133,7 @@ void Ghash(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len,
         if (off < n)
         {
             u8 padded[16] = {0};
+            ScopeWipe wipe_pad{padded, sizeof(padded)};
             for (u32 i = 0; i < n - off; ++i)
                 padded[i] = data[off + i];
             GhashBlock(Y, H, padded);
@@ -163,12 +171,19 @@ bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
     if (pt_len > 0x80000000u)
         return false;
     AesCtx ctx{};
+    u8 H[16] = {0};
+    u8 J0[16] = {0};
+    u8 S[16] = {0};
+    u8 ej0[16] = {0};
+    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+    ScopeWipe wipe_h{H, sizeof(H)};
+    ScopeWipe wipe_j0{J0, sizeof(J0)};
+    ScopeWipe wipe_s{S, sizeof(S)};
+    ScopeWipe wipe_ej0{ej0, sizeof(ej0)};
     AesKeyExpand128(ctx, key);
     // H = AES_E(K, 0^128).
-    u8 H[16] = {0};
     AesEncryptBlock(ctx, H, H);
     // J0 = IV(12 bytes) || 0x00000001.
-    u8 J0[16];
     for (u32 i = 0; i < 12; ++i)
         J0[i] = iv[i];
     J0[12] = 0;
@@ -178,10 +193,8 @@ bool AesGcm128Encrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
     // C = CTR32(K, inc32(J0), P)
     Ctr32(ctx, J0, pt, pt_len, ct);
     // S = GHASH(H, AAD || C || len(AAD) || len(C))
-    u8 S[16];
     Ghash(H, aad, aad_len, ct, pt_len, S);
     // T = MSB_128(E_K(J0) XOR S)
-    u8 ej0[16];
     AesEncryptBlock(ctx, J0, ej0);
     for (u32 i = 0; i < 16; ++i)
         tag[i] = ej0[i] ^ S[i];
@@ -193,15 +206,26 @@ bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
 {
     if (key == nullptr || iv == nullptr || tag == nullptr)
         return false;
+    if (ct_len > 0x80000000u)
+        return false;
     if (ct_len > 0 && (ct == nullptr || pt == nullptr))
         return false;
     if (aad_len > 0 && aad == nullptr)
         return false;
     AesCtx ctx{};
-    AesKeyExpand128(ctx, key);
     u8 H[16] = {0};
+    u8 J0[16] = {0};
+    u8 S[16] = {0};
+    u8 expected_tag[16] = {0};
+    u8 ej0[16] = {0};
+    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+    ScopeWipe wipe_h{H, sizeof(H)};
+    ScopeWipe wipe_j0{J0, sizeof(J0)};
+    ScopeWipe wipe_s{S, sizeof(S)};
+    ScopeWipe wipe_tag{expected_tag, sizeof(expected_tag)};
+    ScopeWipe wipe_ej0{ej0, sizeof(ej0)};
+    AesKeyExpand128(ctx, key);
     AesEncryptBlock(ctx, H, H);
-    u8 J0[16];
     for (u32 i = 0; i < 12; ++i)
         J0[i] = iv[i];
     J0[12] = 0;
@@ -210,10 +234,7 @@ bool AesGcm128Decrypt(const u8 key[kAes128KeyBytes], const u8 iv[kGcmIvBytes], c
     J0[15] = 1;
     // Compute tag BEFORE writing plaintext so we don't leak a
     // partial pt on failure.
-    u8 S[16];
     Ghash(H, aad, aad_len, ct, ct_len, S);
-    u8 expected_tag[16];
-    u8 ej0[16];
     AesEncryptBlock(ctx, J0, ej0);
     for (u32 i = 0; i < 16; ++i)
         expected_tag[i] = ej0[i] ^ S[i];

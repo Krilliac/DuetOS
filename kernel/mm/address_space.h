@@ -497,13 +497,43 @@ bool AddressSpaceUnmapBorrowedPage(AddressSpace* as, u64 virt);
 /// or reuse them.
 bool AddressSpaceUnmapBorrowedRangeExpected(AddressSpace* as, u64 virt, const PhysAddr* expected_frames, u64 count);
 
+// x86-64 4-level leaf PTE software-available bit (Intel SDM Vol. 3A §4.5
+// Table 4-19 bit 9). Sticky metadata bit stamped whenever a user page is
+// mapped or protected writable; never cleared on RO downgrades so a
+// two-step RW -> RO -> RX transition cannot launder a writable page into
+// executable code. Inherited across AddressSpaceFork via raw PTE flags.
+inline constexpr u64 kPageUserEverWritable = 1ULL << 9;
+
+constexpr bool UserPteEverWritable(u64 pte)
+{
+    return (pte & (kPageWritable | kPageUserEverWritable)) != 0;
+}
+
+constexpr bool UserProtectGrantsExecOnEverWritable(u64 current_pte, u64 new_flags)
+{
+    return ((new_flags & kPageNoExecute) == 0) && UserPteEverWritable(current_pte);
+}
+
+constexpr u64 UserPteStickyFlagsForMap(u64 flags)
+{
+    return ((flags & kPageWritable) != 0) ? (flags | kPageUserEverWritable) : flags;
+}
+
+constexpr u64 UserPteMergedFlagsForProtect(u64 current_pte, u64 new_flags)
+{
+    const bool sticky = UserPteEverWritable(current_pte) || ((new_flags & kPageWritable) != 0);
+    return sticky ? (new_flags | kPageUserEverWritable) : (new_flags & ~kPageUserEverWritable);
+}
+
 /// Rewrite the leaf-PTE flag bits at `virt` in `as` to
 /// `new_flags` (the same bit set MapUserPage / MapBorrowedPage
 /// take — kPagePresent | kPageUser | kPageWritable | kPageNoExecute
 /// in any combination, with the same W^X invariant). Preserves
-/// the backing frame; only the protection bits change. Returns
+/// the backing frame and sticky ever-writable state; only the
+/// protection bits change. Returns
 /// true if the page is ordinary-owned by this AS, present, and the PTE was
-/// rewritten; false if `virt` is unmapped, lies inside a live reservation, or
+/// rewritten; false if `virt` is unmapped, lies inside a live reservation,
+/// attempts to grant execute on a writable or ever-writable page, or
 /// is a borrowed mapping owned by another subsystem. Reserved and borrowed
 /// mappings must be protected through their owner's transaction so ownership,
 /// frame, and W^X ledgers cannot diverge from the PTE.

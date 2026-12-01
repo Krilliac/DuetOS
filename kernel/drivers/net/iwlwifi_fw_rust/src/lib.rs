@@ -71,8 +71,8 @@ fn read_le32(buf: &[u8], off: usize) -> u32 {
         | (u32::from(buf[off + 3]) << 24)
 }
 
-fn round_up_4(v: u32) -> u32 {
-    (v + 3) & !3u32
+fn round_up_4(v: u32) -> Option<u32> {
+    v.checked_add(3).map(|n| n & !3u32)
 }
 
 fn copy_human_readable(dst: &mut [u8; HUMAN_READABLE_LEN + 1], src: &[u8]) {
@@ -200,7 +200,14 @@ fn parse_inner(blob: &[u8], blob_ptr: *const u8, parsed: &mut DuetosIwlFirmwareP
         }
 
         // Advance past payload, then up to dword boundary.
-        let advance = match 8u32.checked_add(round_up_4(length)) {
+        let padded = match round_up_4(length) {
+            Some(v) => v,
+            None => {
+                parsed.invalid_records += 1;
+                return RESULT_CORRUPT;
+            }
+        };
+        let advance = match 8u32.checked_add(padded) {
             Some(v) => v,
             None => {
                 parsed.invalid_records += 1;

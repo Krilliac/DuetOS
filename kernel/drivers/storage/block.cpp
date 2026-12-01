@@ -303,10 +303,9 @@ const WriteRule* FindMatchingRule(u32 handle, u64 lba, u32 count)
             continue;
         if (r.handle != kBlockHandleInvalid && r.handle != handle)
             continue;
-        const u64 req_end = lba + count;
-        const u64 rule_end = r.first_lba + r.count;
-        // Overlap if ranges intersect.
-        if (lba < rule_end && r.first_lba < req_end)
+        // Overflow-safe closed-interval overlap so an LBA near UINT64_MAX
+        // cannot wrap `lba + count` back past LBA 0 and evade a rule.
+        if (BlockRangesOverlap(lba, static_cast<u64>(count), r.first_lba, r.count))
             return &r;
     }
     return nullptr;
@@ -672,9 +671,9 @@ u64 BlockDiscardSectorsHinted()
 
 u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
 {
-    if (sector_size == 0 || sector_count == 0)
+    u64 total = 0;
+    if (!BlockCheckedTotalBytes(sector_size, sector_count, &total))
         return kBlockHandleInvalid;
-    const u64 total = sector_size * sector_count;
     auto* bytes = static_cast<u8*>(mm::KMalloc(total));
     if (bytes == nullptr)
     {
@@ -701,11 +700,16 @@ u32 RamBlockDeviceCreate(const char* name, u32 sector_size, u64 sector_count)
     desc.sector_size = sector_size;
     desc.sector_count = sector_count;
     const u32 handle = BlockDeviceRegister(desc);
+    if (handle == kBlockHandleInvalid)
+    {
+        mm::KFree(dev);
+        mm::KFree(bytes);
+        return kBlockHandleInvalid;
+    }
     // RAM block devices are kernel-owned scratch — register the whole
     // device as a DuetOS-owned region so the owned-write chokepoint
     // permits writes to it when enforcement is enabled.
-    if (handle != kBlockHandleInvalid)
-        BlockOwnedRegionAdd(handle, 0, sector_count, "ram-scratch");
+    BlockOwnedRegionAdd(handle, 0, sector_count, "ram-scratch");
     return handle;
 }
 

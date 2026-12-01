@@ -88,8 +88,25 @@ namespace
 
 bool LoadFromPath(const char* path)
 {
+    char tmp[detail::kBufCap];
+    u32 len = 0;
+    if (!detail::StageLoadFromPath(path, tmp, detail::kBufCap, &len))
+        return false;
+    detail::ApplyStagedDocument(tmp, len);
+    return true;
+}
+
+} // namespace
+
+namespace detail
+{
+
+bool StageLoadFromPath(const char* path, char* out_buf, duetos::u32 out_cap, duetos::u32* out_len)
+{
     namespace fat = duetos::fs::fat32;
     using duetos::arch::SerialWrite;
+    if (path == nullptr || path[0] == '\0' || out_buf == nullptr || out_len == nullptr)
+        return false;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
@@ -107,38 +124,48 @@ bool LoadFromPath(const char* path)
         SerialWrite("[notes] load: target is a directory\n");
         return false;
     }
-    char tmp[detail::kBufCap];
-    const u64 cap = (e.size_bytes < detail::kBufCap) ? e.size_bytes : detail::kBufCap;
+    char tmp[kBufCap];
+    const u64 cap = (e.size_bytes < kBufCap) ? e.size_bytes : kBufCap;
     const i64 n = fat::Fat32ReadFile(v, &e, tmp, cap);
     if (n < 0)
     {
         SerialWrite("[notes] load: read failed\n");
         return false;
     }
-    detail::g_len = 0;
-    detail::g_cursor = 0;
+    u32 len = 0;
     for (i64 i = 0; i < n; ++i)
     {
         const char c = tmp[i];
         const u8 uc = static_cast<u8>(c);
         if (c == '\n' || (uc >= 0x20 && uc <= 0x7E))
         {
-            if (detail::g_len < detail::kBufCap)
+            if (len < out_cap)
             {
-                detail::g_buf[detail::g_len++] = c;
+                out_buf[len++] = c;
             }
         }
     }
-    detail::g_cursor = detail::g_len;
-    detail::g_dirty = false;
-    // Loading a fresh document drops any in-flight selection —
-    // the indices wouldn't refer to the same content anyway.
-    detail::g_sel_anchor = detail::kNoSelection;
+    *out_len = len;
     SerialWrite("[notes] load OK\n");
     return true;
 }
 
-} // namespace
+void ApplyStagedDocument(const char* buf, duetos::u32 len)
+{
+    const u32 clamped = (len <= kBufCap) ? len : kBufCap;
+    for (u32 i = 0; i < clamped; ++i)
+    {
+        g_buf[i] = buf[i];
+    }
+    g_len = clamped;
+    g_cursor = clamped;
+    g_dirty = false;
+    // Loading a fresh document drops any in-flight selection —
+    // the indices wouldn't refer to the same content anyway.
+    g_sel_anchor = kNoSelection;
+}
+
+} // namespace detail
 
 bool NotesLoad()
 {

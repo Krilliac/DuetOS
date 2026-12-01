@@ -56,6 +56,9 @@ inline volatile u8* OpBase(const HostControllerInfo& h, u8 caplen)
 // Returns false if the ring is empty.
 bool TryReadEvent(Runtime& rt, Trb* out)
 {
+    XhciSpinLockGuard evt_guard(rt.evt_lock);
+    if (rt.evt_ring == nullptr || rt.evt_slots == 0 || rt.evt_idx >= rt.evt_slots)
+        return false;
     const Trb& e = rt.evt_ring[rt.evt_idx];
     const bool valid = (e.control & 1u) == (rt.evt_cycle & 1u);
     if (!valid)
@@ -955,6 +958,11 @@ void XhciInit()
         c.init_ok = false;
         c.noop_ok = false;
     }
+    for (u32 i = 0; i < kMaxControllers; ++i)
+    {
+        __atomic_store_n(&g_poll_rt[i].gone, true, __ATOMIC_RELEASE);
+        duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
+    }
     g_controller_count = 0;
     g_init_done = false;
     // Reset the device table so a subsequent XhciInit re-allocates
@@ -977,7 +985,7 @@ void XhciInit()
                     duetos::drivers::input::GamepadDisconnect(g_devices[i].hid_eps[e].gamepad_slot);
             }
         }
-        ZeroBytes(&g_devices[i], sizeof(DeviceState));
+        ResetDeviceState(g_devices[i], /*keep_gone=*/true);
     }
     g_device_count = 0;
     arch::SerialWrite(any_stuck ? "[xhci] shutdown partial (some controllers wouldn't halt)\n"

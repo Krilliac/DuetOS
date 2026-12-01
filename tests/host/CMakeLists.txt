@@ -1200,6 +1200,155 @@ set_property(
     TARGET test_net_security_hardening
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
 )
+
+# Phase 3 Track 2: DNS compression-loop/spoofing, DHCP/NTP/ICMP(v6)/HTTP
+# smuggling, NIC DMA ring contracts (RTL8125/iwlwifi), BT HID reassembly,
+# and EAPOL parser hardening under ASan+UBSan.
+add_host_test(net_dns_nic_hardening)
+target_compile_definitions(
+    test_net_dns_nic_hardening
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_compile_options(
+    test_net_dns_nic_hardening
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_dns_nic_hardening
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_net_dns_nic_hardening
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_net_dns_nic_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/bluetooth/hid.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_keyboard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/net/iwlwifi_rings.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/net_stubs.cpp"
+        "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
+)
+add_dependencies(test_net_dns_nic_hardening duetos_net_parsers_host_rust)
+target_link_libraries(
+    test_net_dns_nic_hardening
+    PRIVATE
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_net_dns_nic_hardening
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+# Host exploit-regression + broker/boundary fuzzing suite: compiles the shared
+# kernel/security/exploit_regression.cpp with real GUI broker/policy/queue/send,
+# IPC endpoint/handle/KObject, ME/PSP guard, and Rust-backed net/firewall/cookies/HTTP
+# TUs under ASan+UBSan. Network TUs sit in a static helper library using host_shim.
+add_library(
+    duetos_host_exploit_net STATIC
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/stack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/firewall.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_segment.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_timer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_cubic.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tcp_sack.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ipv6.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+)
+target_compile_definitions(duetos_host_exploit_net PRIVATE DUETOS_HOST_TEST=1 DUETOS_KLOG_COMPILE_FLOOR=1)
+target_compile_options(
+    duetos_host_exploit_net
+    PRIVATE
+        -Wno-conversion
+        -Wno-sign-conversion
+        -Wno-unused-variable
+        -Wno-unused-parameter
+)
+target_include_directories(
+    duetos_host_exploit_net
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+add_dependencies(duetos_host_exploit_net duetos_net_parsers_host_rust)
+target_link_libraries(
+    duetos_host_exploit_net
+    PUBLIC
+        Threads::Threads
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
+
+add_host_test(exploit_regression_suite)
+target_compile_definitions(test_exploit_regression_suite PRIVATE DUETOS_HOST_TEST=1 DUETOS_KLOG_COMPILE_FLOOR=1)
+target_include_directories(
+    test_exploit_regression_suite
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/parsers_rust/include"
+)
+target_sources(
+    test_exploit_regression_suite
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/exploit_regression.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/security/me_psp_guard.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_broker_protocol.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_queue.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_transaction.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/syscall/service_endpoint_ingress.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_protocol_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_endpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/channel_core.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/endpoint_request_ledger.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmessage_port.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_abi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/versioned_payload.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/object_transfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_pipes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/credentials.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/resource_domain.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+target_link_libraries(
+    test_exploit_regression_suite
+    PRIVATE
+        duetos_host_exploit_net
+        "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+        Threads::Threads
+)
+set_property(
+    TARGET test_exploit_regression_suite
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_PARSERS_HOST_STATICLIB}"
+)
 endif()
 
 add_host_test(gui_broker_protocol)
@@ -1719,6 +1868,11 @@ endif()
 # checks, and PE header bounds.
 add_host_test(fs_loader_security)
 
+# Phase 3 Track 2 filesystem & session-restore hardening: ext4/NTFS geometry &
+# chunking bounds, FAT32 write bounds, dir_snapshot overflow & reservation race,
+# and session_restore strict deserialization.
+add_host_test(fs_ext4_ntfs_session_hardening)
+
 # Linux subsystem, scheduler, and sync security hardening (C1-C4, H1-H6, M1/M4/L2/L3).
 add_host_test(linux_security_hardening)
 target_compile_definitions(test_linux_security_hardening PRIVATE DUETOS_HOST_TEST=1)
@@ -1821,10 +1975,99 @@ add_host_test(redteam_purple_contract)
 # formatting, and Firewall read-only section tab geometry.
 add_host_test(settings_theme_swatches)
 
+# Phase 3 sticky ever-writable W^X, early CSPRNG canary mixer, boot_pd[0] .text
+# guard / CPUID leaf-7 guard, and CET planner hardening tests.
+add_host_test(wx_sticky_canary)
+target_compile_definitions(test_wx_sticky_canary PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+
+# Live x86_64-debug `--run-purple` hardening regressions: 2B/6B Jcc NOP patcher
+# and underflow/wrap-safe CR2 flanking hex dump bounds.
+add_host_test(purple_debug_hardening)
+
 if(Python3_Interpreter_FOUND)
     add_test(
         NAME live_os_ux_security_contract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/../../tools/test/test-live-os-ux-security-contract.py"
     )
+    add_test(
+        NAME purple_debug_hardening_contract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-purple-debug-hardening-contract.py"
+    )
 endif()
+
+# Phase 3 crypto, TPM wire, canary normalization, and CSPRNG DRBG hardening.
+add_host_test(crypto_tpm_vboot_hardening)
+target_sources(test_crypto_tpm_vboot_hardening PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/canary.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/random.cpp"
+)
+target_compile_definitions(test_crypto_tpm_vboot_hardening PRIVATE
+    DUETOS_HOST_TEST=1
+    DUETOS_FIX_JOURNAL_OFF=1
+)
+if(NOT MSVC)
+    target_compile_options(test_crypto_tpm_vboot_hardening PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+target_link_libraries(test_crypto_tpm_vboot_hardening PRIVATE Threads::Threads)
+
+# Phase 3 storage (block/NVMe/AHCI), ACPI/AML/EC, and USB/xHCI security
+# hardening regressions (ASan + UBSan + threaded race checks).
+add_host_test(storage_acpi_usb_hardening)
+target_compile_definitions(
+    test_storage_acpi_usb_hardening
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_FIX_JOURNAL_OFF=1
+)
+target_sources(
+    test_storage_acpi_usb_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/storage/block.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_event.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
+)
+target_link_libraries(test_storage_acpi_usb_hardening PRIVATE Threads::Threads)
+
+# Phase 3 desktop/app/GUI hardening: dbg_core SafeReadKernel + WatchRefresh
+# unlocked reads + INT64_MIN, desktop_icons admin RBAC + Aurora Light contrast,
+# DnD Z-order/deferred drain, start_menu_apps manifest/sanitization,
+# gui_message_queue per-process quota, and gui_send_service saturated expiry.
+add_host_test(dbg_dnd_guiqueue_hardening)
+target_compile_definitions(test_dbg_dnd_guiqueue_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_dbg_dnd_guiqueue_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg_core.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/apps/dbg_render.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/desktop_icons.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/dnd.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_message_queue.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_service.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/gui_send_transaction.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
+)
+target_link_libraries(test_dbg_dnd_guiqueue_hardening PRIVATE Threads::Threads)

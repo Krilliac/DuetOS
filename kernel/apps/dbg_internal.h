@@ -16,6 +16,11 @@
 namespace duetos::apps::dbg::internal
 {
 
+inline constexpr u32 kDbgChromeHeaderH = 12U;
+inline constexpr u32 kDbgTabBarH = 18U;
+inline constexpr u32 kDbgStatusBarH = 12U;
+inline constexpr u32 kDbgRowPx = 10U;
+
 struct DbgState
 {
     duetos::drivers::video::WindowHandle window;

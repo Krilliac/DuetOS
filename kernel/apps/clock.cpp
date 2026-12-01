@@ -723,7 +723,9 @@ void OnAlarmSetResult(duetos::drivers::video::DialogResult r, const char* text, 
     }
     if (text[i] != ':')
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("alarm: expect HH:MM");
+        duetos::drivers::video::CompositorUnlock();
         return;
     }
     ++i;
@@ -734,12 +736,16 @@ void OnAlarmSetResult(duetos::drivers::video::DialogResult r, const char* text, 
     }
     if (h >= 24 || m >= 60)
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("alarm: out of range");
+        duetos::drivers::video::CompositorUnlock();
         return;
     }
+    duetos::drivers::video::CompositorLock();
     g_alarm_hour = static_cast<u8>(h);
     g_alarm_minute = static_cast<u8>(m);
     g_alarm_triggered = false;
+    duetos::drivers::video::CompositorUnlock();
 }
 
 void OnTimerSetResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
@@ -751,20 +757,26 @@ void OnTimerSetResult(duetos::drivers::video::DialogResult r, const char* text, 
     {
         if (text[i] < '0' || text[i] > '9')
         {
+            duetos::drivers::video::CompositorLock();
             duetos::drivers::video::NotifyShow("timer: digits only");
+            duetos::drivers::video::CompositorUnlock();
             return;
         }
         secs = secs * 10 + static_cast<u32>(text[i] - '0');
         if (secs > 24 * 3600)
         {
+            duetos::drivers::video::CompositorLock();
             duetos::drivers::video::NotifyShow("timer: max 24h");
+            duetos::drivers::video::CompositorUnlock();
             return;
         }
     }
+    duetos::drivers::video::CompositorLock();
     g_timer_duration_ticks = static_cast<u64>(secs) * 100u;
     g_timer_remaining_ticks = g_timer_duration_ticks;
     g_timer_running = false;
     g_timer_fired = false;
+    duetos::drivers::video::CompositorUnlock();
 }
 
 bool ClockFeedChar(char c)

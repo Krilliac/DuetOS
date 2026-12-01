@@ -2313,16 +2313,16 @@ SortMode HitTestColHeader(duetos::u32 px, duetos::u32 py, duetos::u32 client_x, 
 // SchedKillByPid; on Cancel we drop the request.
 void OnKillConfirm(duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
 {
-    if (r != duetos::drivers::video::DialogResult::Ok)
-    {
-        g_kill_target_pid = 0;
-        return;
-    }
-    if (g_kill_target_pid == 0)
-        return;
-    const auto kr = duetos::sched::SchedKillByPid(g_kill_target_pid);
-    duetos::drivers::video::NotifyShow(duetos::sched::KillResultName(kr));
+    duetos::drivers::video::CompositorLock();
+    const duetos::u64 target_pid = g_kill_target_pid;
     g_kill_target_pid = 0;
+    duetos::drivers::video::CompositorUnlock();
+    if (r != duetos::drivers::video::DialogResult::Ok || target_pid == 0)
+        return;
+    const auto kr = duetos::sched::SchedKillByPid(target_pid);
+    duetos::drivers::video::CompositorLock();
+    duetos::drivers::video::NotifyShow(duetos::sched::KillResultName(kr));
+    duetos::drivers::video::CompositorUnlock();
 }
 
 void OpenKillDialogForSelected()

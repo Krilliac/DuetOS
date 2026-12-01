@@ -85,6 +85,77 @@ constexpr bool AttackSimIsValidSysenterEip(u64 val)
     return val != 0ULL && (val >> 32) == 0ULL && AttackSimIsCanonicalAddress(val);
 }
 
+/// Maximum byte length of an x86-64 conditional jump (`jcc rel8` = 2 bytes,
+/// near `0F 8x rel32` = 6 bytes). Clang-18's integrated assembler relaxes
+/// `je label` to the 6-byte near encoding in Debug builds (`-mrelax-all`),
+/// while Release builds emit the 2-byte short encoding.
+inline constexpr u32 kAttackSimMaxJccPatchBytes = 6;
+
+/// Saved opcode bytes from `AttackSimGatedAccess_jcc` so the exact patched
+/// instruction length (2 or 6 bytes) is restored cleanly.
+struct AttackSimBranchPatchSnapshot
+{
+    u8 saved[kAttackSimMaxJccPatchBytes];
+    u32 len;
+};
+
+/// Decode the exact byte length of an x86-64 `Jcc` instruction at `bytes`.
+/// Returns 2 for short `70..7F rel8`, 6 for near `0F 80..8F rel32`, or 0 if
+/// `bytes` is null, truncated, or not a supported conditional jump opcode.
+constexpr u32 AttackSimJccInstructionLength(const u8* bytes, u64 avail)
+{
+    if (bytes == nullptr || avail == 0)
+        return 0;
+    const u8 b0 = bytes[0];
+    if (b0 >= 0x70u && b0 <= 0x7Fu)
+        return (avail >= 2u) ? 2u : 0u;
+    if (b0 == 0x0Fu && avail >= 2u)
+    {
+        const u8 b1 = bytes[1];
+        if (b1 >= 0x80u && b1 <= 0x8Fu)
+            return (avail >= 6u) ? 6u : 0u;
+    }
+    return 0;
+}
+
+/// Snapshot the `Jcc` instruction bytes at `target` into `*out_snap` and
+/// overwrite all `len` bytes (2 or 6) with `0x90` (NOP). Fails closed without
+/// mutating `target` when the opcode is unrecognised or truncated.
+constexpr bool AttackSimApplyBranchNopPatch(u8* target, u64 avail, AttackSimBranchPatchSnapshot* out_snap)
+{
+    if (target == nullptr || out_snap == nullptr)
+        return false;
+    const u32 len = AttackSimJccInstructionLength(target, avail);
+    if (len == 0 || len > kAttackSimMaxJccPatchBytes)
+    {
+        out_snap->len = 0;
+        return false;
+    }
+    for (u32 i = 0; i < kAttackSimMaxJccPatchBytes; ++i)
+        out_snap->saved[i] = (i < len) ? target[i] : 0u;
+    out_snap->len = len;
+    for (u32 i = 0; i < len; ++i)
+        target[i] = 0x90u;
+    return true;
+}
+
+/// Restore the previously snapshotted `Jcc` instruction bytes back into
+/// `target` and clear `*snap`.
+constexpr bool AttackSimRestoreBranchNopPatch(u8* target, u64 avail, AttackSimBranchPatchSnapshot* snap)
+{
+    if (target == nullptr || snap == nullptr)
+        return false;
+    const u32 len = snap->len;
+    if (len == 0 || len > kAttackSimMaxJccPatchBytes || len > avail)
+        return false;
+    for (u32 i = 0; i < len; ++i)
+        target[i] = snap->saved[i];
+    for (u32 i = 0; i < kAttackSimMaxJccPatchBytes; ++i)
+        snap->saved[i] = 0u;
+    snap->len = 0;
+    return true;
+}
+
 struct AttackResult
 {
     const char* name;     // e.g. "IDT hijack"

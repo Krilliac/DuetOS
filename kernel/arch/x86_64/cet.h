@@ -56,6 +56,79 @@ struct CetStatus
     duetos::u64 s_cet_value;
 };
 
+inline constexpr duetos::u64 kCetCr0WpBit = 1ULL << 16;
+inline constexpr duetos::u64 kCetCr4CetBit = 1ULL << 23;
+inline constexpr duetos::u64 kCetMsrShStkEnBit = 1ULL << 0;
+inline constexpr duetos::u64 kCetMsrWrShStkBit = 1ULL << 1;
+inline constexpr duetos::u64 kCetMsrEndbrEnBit = 1ULL << 2;
+inline constexpr duetos::u64 kCetMsrNoTrackEnBit = 1ULL << 4;
+inline constexpr duetos::u64 kCetKernelHigherHalfBase = 0xFFFF800000000000ULL;
+
+enum class CetPlanReason : duetos::u8
+{
+    kReady = 0,
+    kUnsupportedSilicon = 1,
+    kCr0WpDisabled = 2,
+    kNothingToEnable = 3,
+};
+
+struct CetEnablePlan
+{
+    bool should_enable;
+    bool enable_ss;
+    bool enable_ibt;
+    bool set_pl0_ssp;
+    CetPlanReason reason;
+    duetos::u64 s_cet;
+    duetos::u64 u_cet;
+};
+
+[[nodiscard]] inline constexpr bool CetIsValidKernelSsp(duetos::u64 kernel_ssp_top) noexcept
+{
+    return kernel_ssp_top >= kCetKernelHigherHalfBase && (kernel_ssp_top & 0x7ULL) == 0ULL;
+}
+
+/// Pure decision helper validating CPUID support, CR0.WP prerequisite,
+/// higher-half 8-byte-aligned SSP requirement for CET-SS, and compiler
+/// ENDBR instrumentation requirement for CET-IBT before touching CR4/MSRs.
+[[nodiscard]] inline constexpr CetEnablePlan CetComputeEnablePlan(const CetStatus& status, duetos::u64 kernel_ssp_top,
+                                                                  duetos::u64 cr0, bool kernel_has_endbr) noexcept
+{
+    CetEnablePlan plan{};
+    if (!status.ss_supported && !status.ibt_supported)
+    {
+        plan.reason = CetPlanReason::kUnsupportedSilicon;
+        return plan;
+    }
+    if ((cr0 & kCetCr0WpBit) == 0ULL)
+    {
+        plan.reason = CetPlanReason::kCr0WpDisabled;
+        return plan;
+    }
+
+    if (status.ss_supported && CetIsValidKernelSsp(kernel_ssp_top))
+    {
+        plan.enable_ss = true;
+        plan.set_pl0_ssp = true;
+        plan.s_cet |= kCetMsrShStkEnBit | kCetMsrWrShStkBit;
+    }
+    if (status.ibt_supported && kernel_has_endbr)
+    {
+        plan.enable_ibt = true;
+        plan.s_cet |= kCetMsrEndbrEnBit | kCetMsrNoTrackEnBit;
+    }
+
+    if ((plan.s_cet | plan.u_cet) == 0ULL)
+    {
+        plan.reason = CetPlanReason::kNothingToEnable;
+        return plan;
+    }
+
+    plan.should_enable = true;
+    plan.reason = CetPlanReason::kReady;
+    return plan;
+}
+
 /// Probe CET support once. Idempotent. Logs a boot-console
 /// summary `[cpu] cet: ss=<sup/no> ibt=<sup/no>`.
 void CetProbe();

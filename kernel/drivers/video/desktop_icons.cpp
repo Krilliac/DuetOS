@@ -1,10 +1,13 @@
 #include "drivers/video/desktop_icons.h"
 
+#include "apps/dbg.h"
 #include "arch/x86_64/serial.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/theme.h"
+#include "security/auth.h"
 
 namespace duetos::drivers::video
 {
@@ -57,6 +60,14 @@ constexpr u32 kLabelChip = 0x00141A20u;
 // tile, radius 14 -> 10).
 constexpr u32 kAuroraTile = 40;
 constexpr u32 kAuroraRadius = 10;
+
+u32 Rec601Luma(u32 rgb)
+{
+    const u32 r = (rgb >> 16) & 0xFFu;
+    const u32 g = (rgb >> 8) & 0xFFu;
+    const u32 b = rgb & 0xFFu;
+    return (299u * r + 587u * g + 114u * b) / 1000u;
+}
 
 u32 IsqrtU32(u32 v)
 {
@@ -235,7 +246,7 @@ void DesktopIconRegister(const char* label, IconGlyph glyph, WindowHandle target
 
 bool DesktopIconSetHover(int index)
 {
-    if (index >= static_cast<int>(g_icon_count))
+    if (index < 0 || index >= static_cast<int>(g_icon_count))
     {
         index = -1;
     }
@@ -249,16 +260,31 @@ bool DesktopIconSetHover(int index)
 
 void DesktopIconsPaint()
 {
-    const u32 accent = ThemeCurrent().taskbar_accent;
+    const Theme& theme = ThemeCurrent();
+    const u32 accent = theme.taskbar_accent;
+    const bool aurora = theme.surface_radius != 0 && ThemeTactilityEffective();
+    const bool light = Rec601Luma(theme.desktop_bg) > 128u;
     for (u32 i = 0; i < g_icon_count; ++i)
     {
         u32 cell_x = 0, cell_y = 0;
         IconCell(i, &cell_x, &cell_y);
 
-        // Hover wash behind the whole cell.
+        // Hover wash behind the whole cell — adaptive translucent tint under
+        // Aurora Light/Dark so light wallpapers never get a harsh dark slab.
         if (static_cast<int>(i) == g_hover)
         {
-            FramebufferFillRoundRect(cell_x, cell_y - 2, kCellW, kCellH, 6, 0x002A3442u);
+            if (aurora)
+            {
+                const u32 wash_rgb = light ? 0x00111A24u : 0x00FFFFFFu;
+                BlendRoundRectVGradient(cell_x, cell_y - 2, kCellW, kCellH, 6u, wash_rgb, light ? 36u : 44u,
+                                        light ? 22u : 28u);
+                FramebufferDrawRoundRect(cell_x, cell_y - 2, kCellW, kCellH, 6u,
+                                         BlendOver(theme.desktop_bg, wash_rgb, 56u));
+            }
+            else
+            {
+                FramebufferFillRoundRect(cell_x, cell_y - 2, kCellW, kCellH, 6, light ? 0x00D4DCE6u : 0x002A3442u);
+            }
         }
 
         // Aurora tile (README §1 "Desktop icon"): a rounded, translucent
@@ -266,24 +292,21 @@ void DesktopIconsPaint()
         // border, and the glyph stroked in the accent rather than a
         // white-on-solid-accent chip. Palettes that don't ship the
         // Aurora vocabulary (surface_radius == 0) keep the flat tile.
-        const bool aurora = ThemeCurrent().surface_radius != 0 && ThemeTactilityEffective();
         const u32 tile_side = aurora ? kAuroraTile : kTileW;
         const u32 tile_x = cell_x + (kCellW - tile_side) / 2u;
         const u32 tile_y = cell_y + 2u;
 
         if (aurora)
         {
-            // linear-gradient(160deg, accent 30%, accent 8%) -> 77..20.
-            BlendRoundRectVGradient(tile_x, tile_y, tile_side, tile_side, kAuroraRadius, accent, 77u, 20u);
+            // linear-gradient(160deg, accent 30%, accent 8%) -> 77..20 (slightly richer on Aurora Light).
+            BlendRoundRectVGradient(tile_x, tile_y, tile_side, tile_side, kAuroraRadius, accent, light ? 96u : 77u,
+                                    light ? 32u : 20u);
             // Gloss dome: white .30 -> .06 at 44 %, gone by 52 %.
             const u32 dome_h = (tile_side * 52u) / 100u;
             BlendRoundRectVGradient(tile_x, tile_y, tile_side, dome_h, kAuroraRadius, kWhite, 76u, 8u);
-            // Border at accent 38 %. DrawRoundRect has no alpha form, so
-            // the stroke is pre-blended against the theme's desktop
-            // ground — the tiles always sit on the wallpaper's darkest
-            // band, where that ground is within a step or two of truth.
+            // Border at accent 38 % (stronger on light wallpaper for crisp edge definition).
             FramebufferDrawRoundRect(tile_x, tile_y, tile_side, tile_side, kAuroraRadius,
-                                     BlendOver(ThemeCurrent().desktop_bg, accent, 97));
+                                     BlendOver(theme.desktop_bg, accent, light ? 140u : 97u));
             DrawGlyph(g_icons[i].glyph, tile_x, tile_y, tile_side, accent);
         }
         else
@@ -313,7 +336,9 @@ void DesktopIconsPaint()
         const u32 lw = ChromeTextMeasure(ChromeTextRole::Caption, label, ChromeTextWeight::Bold);
         const u32 lx = cell_x + (kCellW > lw ? (kCellW - lw) / 2u : 0u);
         const u32 ly = tile_y + tile_side + 6u;
-        ChromeTextDraw(ChromeTextRole::Caption, lx, ly, label, kWhite, kLabelChip, ChromeTextWeight::Bold);
+        const u32 label_fg = light ? 0x00111A24u : kWhite;
+        const u32 label_bg = light ? (aurora ? theme.desktop_bg : 0x00E4EBF2u) : kLabelChip;
+        ChromeTextDraw(ChromeTextRole::Caption, lx, ly, label, label_fg, label_bg, ChromeTextWeight::Bold);
     }
 }
 
@@ -340,6 +365,14 @@ void DesktopIconActivate(int index)
     const WindowHandle target = g_icons[static_cast<u32>(index)].target;
     if (target == kWindowInvalid)
     {
+        return;
+    }
+    // Enforce admin RBAC on the kernel debugger ("Inspect") launcher so a
+    // non-admin guest GUI session cannot open live kernel memory/symbols.
+    const WindowHandle dbg_win = duetos::apps::dbg::DbgWindow();
+    if (dbg_win != kWindowInvalid && target == dbg_win && !duetos::core::AuthIsAdmin())
+    {
+        NotifyShowKind("debugger requires admin", NotifyKind::Warning);
         return;
     }
     WindowSetVisible(target, true);

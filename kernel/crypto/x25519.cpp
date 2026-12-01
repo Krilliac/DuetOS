@@ -1,5 +1,7 @@
 #include "crypto/x25519.h"
 
+#include "crypto/wipe.h"
+
 // X25519 scalar multiplication. The field-arithmetic + Montgomery-ladder
 // core is the public-domain TweetNaCl `crypto_scalarmult` (D. Bernstein
 // et al.), transcribed to the project's integer types. It is a compact,
@@ -122,9 +124,19 @@ void Inv25519(gf o, const gf i)
 
 void ScalarMult(u8* q, const u8* n, const u8* p)
 {
+    if (q == nullptr || n == nullptr || p == nullptr)
+        return;
     u8 z[32];
     i64 x[80];
     gf a, b, c, d, e, f;
+    ScopeWipe wipe_z{z, sizeof(z)};
+    ScopeWipe wipe_x{x, sizeof(x)};
+    ScopeWipe wipe_a{a, sizeof(a)};
+    ScopeWipe wipe_b{b, sizeof(b)};
+    ScopeWipe wipe_c{c, sizeof(c)};
+    ScopeWipe wipe_d{d, sizeof(d)};
+    ScopeWipe wipe_e{e, sizeof(e)};
+    ScopeWipe wipe_f{f, sizeof(f)};
     for (int i = 0; i < 31; ++i)
         z[i] = n[i];
     z[31] = (n[31] & 127) | 64; // clamp high bits
@@ -184,6 +196,7 @@ void X25519(u8 out[32], const u8 scalar[32], const u8 u[32])
 void X25519Base(u8 out[32], const u8 scalar[32])
 {
     u8 base[32] = {9}; // basepoint u = 9, remaining bytes zero
+    ScopeWipe wipe_base{base, sizeof(base)};
     ScalarMult(out, scalar, base);
 }
 

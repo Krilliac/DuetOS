@@ -3043,8 +3043,20 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         if (shader_teardowns[i].code_copy != nullptr)
             mm::KFree(shader_teardowns[i].code_copy);
     }
+    core::Process* cur = core::CurrentProcess();
     for (u32 i = 0; i < mem_td_count; ++i)
-        FinalizeMemoryTeardown(mem_teardowns[i]);
+    {
+        const auto& td = mem_teardowns[i];
+        if (td.mapped_as != nullptr && td.user_mapped_va != 0 && cur != nullptr && cur->as == td.mapped_as)
+        {
+            core::ScopedProcessVmTransaction vm_tx(cur);
+            FinalizeMemoryTeardown(td);
+        }
+        else
+        {
+            FinalizeMemoryTeardown(td);
+        }
+    }
     return VkResult::Success;
 }
 

@@ -12,6 +12,8 @@ inline constexpr u16 kSubsystemDevice = 0x0123;
 inline constexpr u8 kRevision = 0x05;
 inline constexpr u32 kRingSlots = 256;
 inline constexpr u32 kBufferBytes = 16 * 1024 - 1;
+inline constexpr u32 kBufferStrideBytes = 16 * 1024;
+static_assert((kBufferStrideBytes & 0xFu) == 0 && kBufferStrideBytes >= kBufferBytes);
 inline constexpr u32 kMinimumFrameBytes = 60;
 inline constexpr u32 kMaximumFrameBytes = 1518;
 inline constexpr u32 kEthernetFcsBytes = 4;
@@ -27,6 +29,13 @@ constexpr bool MmioWordGone(u32 word)
 constexpr bool PhyStatusLinkUp(u8 phy_status)
 {
     return phy_status != 0xFFu && (phy_status & 0x02u) != 0;
+}
+
+constexpr bool MacIsUsable(const u8 mac[6])
+{
+    if (mac == nullptr || (mac[0] & 0x01u) != 0)
+        return false;
+    return (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0;
 }
 
 // Values are from Linux drivers/net/ethernet/realtek/r8169_main.c. The

@@ -150,6 +150,23 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 }
             }
 
+            // Account for per-node xattr block so fsck repair never frees a
+            // live xattr extent while the node still references it.
+            let xe = node.xattr_extent;
+            if xe.blocks > 0 {
+                if xe.blocks != 1
+                    || xe.block < self.sb.data_lba
+                    || xe.block.checked_add(xe.blocks).is_none()
+                    || xe.block + xe.blocks > self.sb.total_blocks
+                {
+                    report.bad_extents += 1;
+                } else if want.is_set(xe.block) {
+                    report.leaked_blocks += 1;
+                } else {
+                    want.mark_used(xe.block);
+                }
+            }
+
             // For dirs, walk the child list and bump the children's
             // ref counters.
             if node.kind == NODE_KIND_DIR && node.child_count > 0 {
@@ -267,6 +284,9 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
 
         if repair {
+            if self.dev.is_read_only() {
+                return Err(FsError::ReadOnly);
+            }
             self.bitmap = want;
             self.bitmap.flush(self.dev).map_err(|_| FsError::Io)?;
             self.sb.free_blocks = self.bitmap.free_count();

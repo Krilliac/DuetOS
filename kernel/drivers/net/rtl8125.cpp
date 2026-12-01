@@ -181,6 +181,18 @@ bool AbortPreactivation(Context& c)
     return true;
 }
 
+void ReclaimTxLocked(Context& c)
+{
+    while (c.tx_in_flight != 0)
+    {
+        mm::DmaSyncForCpu(c.tx_ring_dma, u64(c.tx_clean) * sizeof(Descriptor), sizeof(Descriptor));
+        if ((c.tx_ring[c.tx_clean].options1 & kDescOwn) != 0)
+            break;
+        c.tx_clean = (c.tx_clean + 1) % kRingSlots;
+        --c.tx_in_flight;
+    }
+}
+
 bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
 {
     auto* c = static_cast<Context*>(opaque);
@@ -188,36 +200,41 @@ bool StackTx(void* opaque, u32 iface, const void* frame, u64 len)
     if (c == nullptr || Rtl8125IsGone(*c) || !__atomic_load_n(&c->online, __ATOMIC_ACQUIRE) || iface != c->iface ||
         frame == nullptr || wire_length == 0 || !DriverOperationGateTryAcquire(&c->operations))
         return false;
-    const sync::SpinLockGuard guard(c->tx_lock);
-    if (c->tx_in_flight >= kRingSlots - 1)
+    bool sent = false;
     {
-        (void)DriverOperationGateRelease(&c->operations);
-        return false;
+        const sync::SpinLockGuard guard(c->tx_lock);
+        ReclaimTxLocked(*c);
+        if (c->tx_in_flight < kRingSlots - 1)
+        {
+            const u32 slot = c->tx_cursor;
+            const u64 buffer_offset = u64(slot) * kBufferStrideBytes;
+            const u64 buffer_address = c->tx_buf_dma.phys + buffer_offset;
+            const u32 encoded = EncodeTx(buffer_address, wire_length, true, true, slot == kRingSlots - 1);
+            if (encoded != 0)
+            {
+                for (u32 i = 0; i < wire_length; ++i)
+                    c->tx_buffers[buffer_offset + i] = 0;
+                for (u32 i = 0; i < len; ++i)
+                    c->tx_buffers[buffer_offset + i] = static_cast<const u8*>(frame)[i];
+                const u64 desc_offset = u64(slot) * sizeof(Descriptor);
+                Descriptor& d = c->tx_ring[slot];
+                d.address = buffer_address;
+                d.options2 = 0;
+                d.options1 = encoded;
+                mm::DmaSyncForDevice(c->tx_buf_dma, buffer_offset, wire_length);
+                mm::DmaSyncForDevice(c->tx_ring_dma, desc_offset, sizeof(Descriptor));
+                // Publish OWN strictly after the payload and non-OWN fields are synced.
+                d.options1 = encoded | kDescOwn;
+                mm::DmaSyncForDevice(c->tx_ring_dma, desc_offset, sizeof(d.options1));
+                c->tx_cursor = (slot + 1) % kRingSlots;
+                ++c->tx_in_flight;
+                Write8(*c, kRegTxPoll, 0x40);
+                sent = true;
+            }
+        }
     }
-    const u32 slot = c->tx_cursor;
-    const u64 buffer_address = c->tx_buf_dma.phys + u64(slot) * kBufferBytes;
-    if (!DescriptorAddressValid(buffer_address, wire_length))
-    {
-        (void)DriverOperationGateRelease(&c->operations);
-        return false;
-    }
-    for (u32 i = 0; i < wire_length; ++i)
-        c->tx_buffers[slot * kBufferBytes + i] = 0;
-    for (u32 i = 0; i < len; ++i)
-        c->tx_buffers[slot * kBufferBytes + i] = static_cast<const u8*>(frame)[i];
-    Descriptor& d = c->tx_ring[slot];
-    d.address = buffer_address;
-    d.options2 = 0;
-    d.options1 = EncodeTx(d.address, wire_length, true, true, slot == kRingSlots - 1) | kDescOwn;
-    mm::DmaSyncForDevice(c->tx_buf_dma, u64(slot) * kBufferBytes, wire_length);
-    // DmaSyncForDevice is the architecture-owned compiler/CPU ordering
-    // barrier; the OWN write is the descriptor publication point.
-    mm::DmaSyncForDevice(c->tx_ring_dma, u64(slot) * sizeof(Descriptor), sizeof(Descriptor));
-    c->tx_cursor = (slot + 1) % kRingSlots;
-    ++c->tx_in_flight;
-    Write8(*c, kRegTxPoll, 0x40);
     (void)DriverOperationGateRelease(&c->operations);
-    return true;
+    return sent;
 }
 
 void Poll(void* opaque)
@@ -236,33 +253,37 @@ void Poll(void* opaque)
         {
             for (u32 count = 0; count < 32; ++count)
             {
-                Descriptor& d = c->rx_ring[c->rx_cursor];
-                mm::DmaSyncForCpu(c->rx_ring_dma, u64(c->rx_cursor) * sizeof(Descriptor), sizeof(Descriptor));
+                const u32 slot = c->rx_cursor;
+                const u64 desc_offset = u64(slot) * sizeof(Descriptor);
+                Descriptor& d = c->rx_ring[slot];
+                mm::DmaSyncForCpu(c->rx_ring_dma, desc_offset, sizeof(Descriptor));
                 const u32 options = d.options1;
                 const u16 length = static_cast<u16>(options & 0x3FFFu);
                 const RxDisposition disposition = ValidateRx(options, length, kBufferBytes);
                 if (disposition == RxDisposition::NotReady)
                     break;
+                const u64 offset = u64(slot) * kBufferStrideBytes;
                 if (disposition == RxDisposition::Deliver)
                 {
-                    const u64 offset = u64(c->rx_cursor) * kBufferBytes;
                     mm::DmaSyncForCpu(c->rx_buf_dma, offset, length);
                     const u16 payload_length = RxPayloadLength(length);
                     if (payload_length != 0)
                         ::duetos::net::NetStackInjectRx(c->binding, c->rx_buffers + offset, payload_length);
                 }
+                // Always restore the canonical DMA buffer address so a hostile
+                // or buggy NIC cannot redirect subsequent RX writes.
+                const u64 expected_addr = c->rx_buf_dma.phys + offset;
+                d.address = expected_addr;
                 d.options2 = 0;
-                d.options1 = EncodeRx(d.address, kBufferBytes, c->rx_cursor == kRingSlots - 1);
-                mm::DmaSyncForDevice(c->rx_ring_dma, u64(c->rx_cursor) * sizeof(Descriptor), sizeof(Descriptor));
-                c->rx_cursor = (c->rx_cursor + 1) % kRingSlots;
+                d.options1 = 0;
+                mm::DmaSyncForDevice(c->rx_ring_dma, desc_offset, sizeof(Descriptor));
+                d.options1 = EncodeRx(expected_addr, kBufferBytes, slot == kRingSlots - 1);
+                mm::DmaSyncForDevice(c->rx_ring_dma, desc_offset, sizeof(d.options1));
+                c->rx_cursor = (slot + 1) % kRingSlots;
             }
-            while (c->tx_in_flight != 0)
             {
-                mm::DmaSyncForCpu(c->tx_ring_dma, u64(c->tx_clean) * sizeof(Descriptor), sizeof(Descriptor));
-                if ((c->tx_ring[c->tx_clean].options1 & kDescOwn) != 0)
-                    break;
-                c->tx_clean = (c->tx_clean + 1) % kRingSlots;
-                --c->tx_in_flight;
+                const sync::SpinLockGuard guard(c->tx_lock);
+                ReclaimTxLocked(*c);
             }
             (void)DriverOperationGateRelease(&c->operations);
         }
@@ -317,8 +338,8 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
 
     auto rx_ring = mm::AllocDmaCoherent(kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
     auto tx_ring = mm::AllocDmaCoherent(kRingSlots * sizeof(Descriptor), mm::Zone::Dma32);
-    auto rx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferBytes, mm::Zone::Dma32);
-    auto tx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferBytes, mm::Zone::Dma32);
+    auto rx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
+    auto tx_buf = mm::AllocDmaCoherent(u64(kRingSlots) * kBufferStrideBytes, mm::Zone::Dma32);
     if (!rx_ring || !tx_ring || !rx_buf || !tx_buf)
     {
         if (rx_ring)
@@ -342,15 +363,15 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     g_context.tx_buffers = static_cast<u8*>(g_context.tx_buf_dma.virt);
     if (!RingBaseValid(g_context.rx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
         !RingBaseValid(g_context.tx_ring_dma.phys, kRingSlots * sizeof(Descriptor)) ||
-        !DescriptorAddressValid(g_context.rx_buf_dma.phys, u64(kRingSlots) * kBufferBytes) ||
-        !DescriptorAddressValid(g_context.tx_buf_dma.phys, u64(kRingSlots) * kBufferBytes))
+        !DescriptorAddressValid(g_context.rx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes) ||
+        !DescriptorAddressValid(g_context.tx_buf_dma.phys, u64(kRingSlots) * kBufferStrideBytes))
     {
         (void)AbortPreactivation(g_context);
         return false;
     }
     for (u32 i = 0; i < kRingSlots; ++i)
     {
-        g_context.rx_ring[i].address = g_context.rx_buf_dma.phys + u64(i) * kBufferBytes;
+        g_context.rx_ring[i].address = g_context.rx_buf_dma.phys + u64(i) * kBufferStrideBytes;
         g_context.rx_ring[i].options2 = 0;
         if (!DescriptorAddressValid(g_context.rx_ring[i].address, kBufferBytes))
         {
@@ -382,7 +403,7 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
         nic.mac[i] = static_cast<u8>(mac0 >> (8 * i));
     nic.mac[4] = static_cast<u8>(mac4);
     nic.mac[5] = static_cast<u8>(mac4 >> 8);
-    nic.mac_valid = (nic.mac[0] | nic.mac[1] | nic.mac[2] | nic.mac[3] | nic.mac[4] | nic.mac[5]) != 0;
+    nic.mac_valid = rtl8125::contract::MacIsUsable(nic.mac);
     if (!nic.mac_valid)
     {
         (void)AbortPreactivation(g_context);
@@ -436,8 +457,9 @@ bool Rtl8125BringUp(NicInfo& nic, u32 iface_index)
     __atomic_store_n(&g_context.online, true, __ATOMIC_RELEASE);
     nic.driver_online = true;
     // Linux r8169 identifies PHYstatus (0x6c), bit 1 as LinkStatus. Do not
-    // claim carrier or start DHCP when the status read does not report it.
-    nic.link_up = (Read8(g_context, 0x6C) & 0x02u) != 0;
+    // claim carrier or start DHCP when the status read does not report it
+    // (including 0xFF surprise-removal reads).
+    nic.link_up = PhyStatusLinkUp(Read8(g_context, 0x6C));
     nic.wireless_fw_state = NicInfo::WirelessFwState::NotApplicable;
     if (nic.link_up)
         ::duetos::net::DhcpStart(iface_index);
