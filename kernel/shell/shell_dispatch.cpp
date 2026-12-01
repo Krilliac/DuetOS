@@ -44,6 +44,7 @@
 #include "diag/cleanroom_trace.h"
 #include "diag/crprobe.h"
 #include "power/reboot.h"
+#include "security/exploit_regression.h"
 #include "shell/shell_internal.h"
 
 namespace duetos::core::shell::internal
@@ -150,6 +151,7 @@ void CmdHelp()
     ConsoleWriteln("  HEALTH       RUN RUNTIME INVARIANT SCAN (HEAP/FRAMES/SCHED/CRX)");
     ConsoleWriteln("  UUID [N]     GENERATE N V4 UUIDS FROM THE ENTROPY POOL");
     ConsoleWriteln("  ATTACKSIM    RUN RED-TEAM ATTACK SUITE (IDT/GDT/LSTAR/CANARY/LBA0)");
+    ConsoleWriteln("  EXPLOIT-SELFTEST  RUN EXPLOIT-REGRESSION + BOUNDARY SUITE (ADMIN)");
     ConsoleWriteln("  LOADTEST ... STRESS CPU/HEAP TO TEST STABILITY UNDER LOAD");
     ConsoleWriteln("  MEMDUMP A [N]  HEX+ASCII DUMP OF KERNEL MEMORY -> SERIAL");
     ConsoleWriteln("  INSTR A [N]  INSTRUCTION-BYTE DUMP AT ADDRESS -> SERIAL");
@@ -715,6 +717,45 @@ u32 Tokenize(char* buf, char** argv)
     }
     return count;
 }
+
+void CmdExploitSelftest()
+{
+    using namespace duetos::security;
+    const ExploitRegressionSummary summary = ExploitRegressionRunAll();
+    ConsoleWrite("EXPLOIT-SELFTEST: TOTAL=");
+    WriteU64Dec(summary.total);
+    ConsoleWrite(" PASSED=");
+    WriteU64Dec(summary.passed);
+    ConsoleWrite(" FAILED=");
+    WriteU64Dec(summary.failed);
+    ConsoleWrite(" SKIPPED=");
+    WriteU64Dec(summary.skipped);
+    ConsoleWriteln("");
+    for (u32 i = 0; i < summary.total; ++i)
+    {
+        const ExploitCheckResult& item = summary.results[i];
+        if (item.outcome == ExploitOutcome::Passed)
+        {
+            ConsoleWrite("  [PASS] ");
+        }
+        else if (item.outcome == ExploitOutcome::Skipped)
+        {
+            ConsoleWrite("  [SKIP] ");
+        }
+        else
+        {
+            ConsoleWrite("  [FAIL] ");
+        }
+        ConsoleWrite(item.name);
+        if (item.outcome == ExploitOutcome::Failed)
+        {
+            ConsoleWrite(" detail=");
+            WriteU64Dec(item.detail);
+        }
+        ConsoleWriteln("");
+    }
+    ShellSetExit(summary.failed == 0u ? 0 : 1);
+}
 } // namespace
 
 
@@ -727,41 +768,284 @@ u32 Tokenize(char* buf, char** argv)
 // New commands added here + dispatched in Dispatch — keeping
 // the two in sync is the price of not having reflection.
 constinit const char* const kCommandSet[] = {
-    "help",      "about",       "version",      "clear",      "console",     "panic-test",  "uptime",     "date",
-    "windows",   "mode",        "ls",           "cat",        "touch",       "rm",          "echo",       "cp",
-    "mv",        "wc",          "head",         "tail",       "dmesg",       "stats",       "mem",        "history",
-    "set",       "unset",       "env",          "alias",      "unalias",     "sysinfo",     "source",     "man",
-    "grep",      "find",        "time",         "which",      "seq",         "sort",        "uniq",       "cpuid",
-    "cr",        "rflags",      "tsc",          "hpet",       "ticks",       "msr",         "lapic",      "smp",
-    "lspci",     "heap",        "paging",       "fb",         "kbdstats",    "mousestats",  "loglevel",   "logcolor",
-    "logarea",   "kdbg",        "getenv",       "yield",      "reboot",      "halt",        "uname",      "whoami",
-    "hostname",  "pwd",         "true",         "false",      "mount",       "lsmod",       "lsblk",      "lsgpt",
-    "free",      "ps",          "spawn",        "readelf",    "hexdump",     "stat",        "basename",   "dirname",
-    "cal",       "sleep",       "reset",        "tac",        "nl",          "rev",         "expr",       "color",
-    "rand",      "flushtlb",    "checksum",     "repeat",     "kill",        "exec",        "unzip",      "wget",
-    "curl",      "sha256sum",   "shasum",       "base64",     "xxd",         "tr",          "dd",         "crc32",
-    "cmp",       "tee",         "metrics",      "trace",      "read",        "guard",       "top",        "resmon",
-    "fatcat",    "fatls",       "fatwrite",     "fatappend",  "fatnew",      "fatrm",       "fattrunc",   "fatmkdir",
-    "fatrmdir",  "fstrim",      "slotinfo",     "bootslot",   "linuxexec",   "peexec",      "translate",  "smbios",
-    "power",     "battery",     "thermal",      "temp",       "hw",          "hardware",    "gpu",        "lsgpu",
-    "gfx",       "nic",         "lsnic",        "ip",         "arp",         "ipv4",        "uuid",       "uuidgen",
-    "health",    "checkup",     "attacksim",    "redteam",    "memdump",     "leakcheck",   "ifconfig",   "netinfo",
-    "dhcp",      "route",       "netscan",      "wifi",       "firewall",    "fwpolicy",    "fwtrace",    "crtrace",
-    "crprobe",   "net",         "usbnet",       "instr",      "dumpstate",   "bp",          "breakpoint", "login",
-    "logout",    "passwd",      "useradd",      "userdel",    "users",       "who",         "su",         "idlelock",
-    "hwmon",     "vbe",         "ping",         "nslookup",   "ntp",         "http",        "shutdown",   "poweroff",
-    "beep",      "inspect",     "theme",        "tactility",  "addr2sym",    "cap-audit",   "monitor",    "secevents",
-    "events",    "policy",      "purple",       "purpleteam", "mkdir",       "rmdir",       "truncate",   "realpath",
-    "id",        "groups",      "nproc",        "arch",       "tty",         "type",        "printenv",   "df",
-    "du",        "loadavg",     "clearhist",    "pause",      "yes",         "sync",        "port",       "assert",
-    "watch",     "script",      "exit",         "mkfs",       "mkfs.duetfs", "install",     "lastdump",   "loadtest",
-    "stress",    "bench",       "dbg",          "dfix",       "dintro",      "selfthink",   "drshd",      "pe-triage",
-    "caplog",    "live-update", "fault-inject", "suspend",    "resume",      "affinity",    "vtop",       "logclock",
-    "dpms",      "wrmsr",       "io",           "peek",       "poke",        "fbdump",      "kpath",      "svc",
-    "amt",       "auto",        "autonomic",    "bluetooth",  "bt",          "cpufeatures", "cpufreq",    "domain",
-    "elevate",   "elevations",  "flush-tlb",    "hdajacks",   "heci",        "lockdep",     "mei",        "mepsp",
-    "ml",        "module",      "npu",          "perf",       "probe",       "roleadd",     "roledel",    "roles",
-    "terminate", "tracer",      "unlock",       "vpro",       ".",
+    "help",
+    "about",
+    "version",
+    "clear",
+    "console",
+    "panic-test",
+    "uptime",
+    "date",
+    "windows",
+    "mode",
+    "ls",
+    "cat",
+    "touch",
+    "rm",
+    "echo",
+    "cp",
+    "mv",
+    "wc",
+    "head",
+    "tail",
+    "dmesg",
+    "stats",
+    "mem",
+    "history",
+    "set",
+    "unset",
+    "env",
+    "alias",
+    "unalias",
+    "sysinfo",
+    "source",
+    "man",
+    "grep",
+    "find",
+    "time",
+    "which",
+    "seq",
+    "sort",
+    "uniq",
+    "cpuid",
+    "cr",
+    "rflags",
+    "tsc",
+    "hpet",
+    "ticks",
+    "msr",
+    "lapic",
+    "smp",
+    "lspci",
+    "heap",
+    "paging",
+    "fb",
+    "kbdstats",
+    "mousestats",
+    "loglevel",
+    "logcolor",
+    "logarea",
+    "kdbg",
+    "getenv",
+    "yield",
+    "reboot",
+    "halt",
+    "uname",
+    "whoami",
+    "hostname",
+    "pwd",
+    "true",
+    "false",
+    "mount",
+    "lsmod",
+    "lsblk",
+    "lsgpt",
+    "free",
+    "ps",
+    "spawn",
+    "readelf",
+    "hexdump",
+    "stat",
+    "basename",
+    "dirname",
+    "cal",
+    "sleep",
+    "reset",
+    "tac",
+    "nl",
+    "rev",
+    "expr",
+    "color",
+    "rand",
+    "flushtlb",
+    "checksum",
+    "repeat",
+    "kill",
+    "exec",
+    "unzip",
+    "wget",
+    "curl",
+    "sha256sum",
+    "shasum",
+    "base64",
+    "xxd",
+    "tr",
+    "dd",
+    "crc32",
+    "cmp",
+    "tee",
+    "metrics",
+    "trace",
+    "read",
+    "guard",
+    "top",
+    "resmon",
+    "fatcat",
+    "fatls",
+    "fatwrite",
+    "fatappend",
+    "fatnew",
+    "fatrm",
+    "fattrunc",
+    "fatmkdir",
+    "fatrmdir",
+    "fstrim",
+    "slotinfo",
+    "bootslot",
+    "linuxexec",
+    "peexec",
+    "translate",
+    "smbios",
+    "power",
+    "battery",
+    "thermal",
+    "temp",
+    "hw",
+    "hardware",
+    "gpu",
+    "lsgpu",
+    "gfx",
+    "nic",
+    "lsnic",
+    "ip",
+    "arp",
+    "ipv4",
+    "uuid",
+    "uuidgen",
+    "health",
+    "checkup",
+    "attacksim",
+    "redteam",
+    "memdump",
+    "leakcheck",
+    "ifconfig",
+    "netinfo",
+    "dhcp",
+    "route",
+    "netscan",
+    "wifi",
+    "firewall",
+    "fwpolicy",
+    "fwtrace",
+    "crtrace",
+    "crprobe",
+    "net",
+    "usbnet",
+    "instr",
+    "dumpstate",
+    "bp",
+    "breakpoint",
+    "login",
+    "logout",
+    "passwd",
+    "useradd",
+    "userdel",
+    "users",
+    "who",
+    "su",
+    "idlelock",
+    "hwmon",
+    "vbe",
+    "ping",
+    "nslookup",
+    "ntp",
+    "http",
+    "shutdown",
+    "poweroff",
+    "beep",
+    "inspect",
+    "theme",
+    "tactility",
+    "addr2sym",
+    "cap-audit",
+    "monitor",
+    "secevents",
+    "events",
+    "policy",
+    "purple",
+    "purpleteam",
+    "mkdir",
+    "rmdir",
+    "truncate",
+    "realpath",
+    "id",
+    "groups",
+    "nproc",
+    "arch",
+    "tty",
+    "type",
+    "printenv",
+    "df",
+    "du",
+    "loadavg",
+    "clearhist",
+    "pause",
+    "yes",
+    "sync",
+    "port",
+    "assert",
+    "watch",
+    "script",
+    "exit",
+    "mkfs",
+    "mkfs.duetfs",
+    "install",
+    "lastdump",
+    "loadtest",
+    "stress",
+    "bench",
+    "dbg",
+    "dfix",
+    "dintro",
+    "selfthink",
+    "drshd",
+    "pe-triage",
+    "caplog",
+    "live-update",
+    "fault-inject",
+    "suspend",
+    "resume",
+    "affinity",
+    "vtop",
+    "logclock",
+    "dpms",
+    "wrmsr",
+    "io",
+    "peek",
+    "poke",
+    "fbdump",
+    "kpath",
+    "svc",
+    "amt",
+    "auto",
+    "autonomic",
+    "bluetooth",
+    "bt",
+    "cpufeatures",
+    "cpufreq",
+    "domain",
+    "elevate",
+    "elevations",
+    "flush-tlb",
+    "hdajacks",
+    "heci",
+    "lockdep",
+    "mei",
+    "mepsp",
+    "ml",
+    "module",
+    "npu",
+    "perf",
+    "probe",
+    "roleadd",
+    "roledel",
+    "roles",
+    "terminate",
+    "tracer",
+    "unlock",
+    "vpro",
+    "exploit-selftest",
+    ".",
 };
 constinit const u32 kCommandCount = sizeof(kCommandSet) / sizeof(kCommandSet[0]);
 
@@ -2056,6 +2340,13 @@ void Dispatch(char* line)
     if (StrEq(cmd, "purple") || StrEq(cmd, "purpleteam"))
     {
         CmdPurple();
+        return;
+    }
+    if (StrEq(cmd, "exploit-selftest"))
+    {
+        if (!RequireAdmin("EXPLOIT-SELFTEST"))
+            return;
+        CmdExploitSelftest();
         return;
     }
     if (StrEq(cmd, "top"))
