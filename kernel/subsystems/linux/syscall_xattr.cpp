@@ -73,29 +73,35 @@ u32 StrLen(const char* s, u32 max)
 }
 
 // Copy a NUL-terminated user string into a kernel buffer.
-// Returns true on success, false on -EFAULT or oversize.
-bool CopyUserCstr(u64 user_ptr, char* dst, u32 dst_cap)
+// Returns 0 on success, or negative Linux errno (kEFAULT / kENAMETOOLONG).
+i64 CopyUserCstr(u64 user_ptr, char* dst, u32 dst_cap)
 {
     if (user_ptr == 0 || dst_cap == 0)
-        return false;
-    // Read up to dst_cap bytes; require a NUL within.
-    u8 stage[256];
-    const u32 to_read = dst_cap < sizeof(stage) ? dst_cap : sizeof(stage);
-    if (!mm::CopyFromUser(stage, reinterpret_cast<const void*>(user_ptr), to_read))
-        return false;
-    bool found_nul = false;
-    for (u32 i = 0; i < to_read; ++i)
+        return kEFAULT;
+    const auto copy = mm::CopyUserCString(dst, dst_cap, reinterpret_cast<const void*>(user_ptr));
+    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+        return kENAMETOOLONG;
+    if (!copy.ok())
+        return kEFAULT;
+    return 0;
+}
+
+bool RequireFsCap(core::Cap cap)
+{
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr || !core::ProcessHasCap(p, cap))
     {
-        dst[i] = static_cast<char>(stage[i]);
-        if (stage[i] == '\0')
-        {
-            found_nul = true;
-            break;
-        }
+        core::RecordSandboxDenial(cap);
+        return false;
     }
-    if (!found_nul)
-        dst[dst_cap - 1] = '\0';
     return true;
+}
+
+void ZeroBytes(void* dst, u32 n)
+{
+    auto* b = static_cast<u8*>(dst);
+    for (u32 i = 0; i < n; ++i)
+        b[i] = 0;
 }
 
 // Look up an entry by (path, name). Returns index or -1.
@@ -198,64 +204,83 @@ i64 SetEntry(const char* path, const char* name, u64 user_value, u64 size, u64 f
     }
     for (u32 i = 0; i < size; ++i)
         g_table[idx].value[i] = staged[i];
+    for (u32 i = static_cast<u32>(size); i < kValueMax; ++i)
+        g_table[idx].value[i] = 0;
     g_table[idx].value_len = static_cast<u32>(size);
     return 0;
 }
 
 i64 GetEntry(const char* path, const char* name, u64 user_value, u64 size)
 {
-    auto guard = ::duetos::sync::SpinLockGuard{g_lock};
-    const i32 idx = FindEntry(path, name);
-    if (idx < 0)
-        return kENODATA;
-    const u32 want = g_table[idx].value_len;
-    if (size == 0)
-        return static_cast<i64>(want); // size-query mode
-    if (size < want)
-        return kERANGE;
+    u8 staged[kValueMax] = {0};
+    u32 want = 0;
+    {
+        auto guard = ::duetos::sync::SpinLockGuard{g_lock};
+        const i32 idx = FindEntry(path, name);
+        if (idx < 0)
+            return kENODATA;
+        want = g_table[idx].value_len;
+        if (want > kValueMax)
+            want = kValueMax;
+        if (size == 0)
+            return static_cast<i64>(want); // size-query mode
+        if (size < want)
+            return kERANGE;
+        for (u32 i = 0; i < want; ++i)
+            staged[i] = g_table[idx].value[i];
+    }
     if (want > 0)
     {
-        if (!mm::CopyToUser(reinterpret_cast<void*>(user_value), g_table[idx].value, want))
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_value), staged, want))
+        {
+            ZeroBytes(staged, want);
             return kEFAULT;
+        }
+        ZeroBytes(staged, want);
     }
     return static_cast<i64>(want);
 }
 
 i64 ListPath(const char* path, u64 user_list, u64 size)
 {
-    auto guard = ::duetos::sync::SpinLockGuard{g_lock};
-    // First pass — compute total length.
-    u32 total = 0;
-    for (u32 i = 0; i < kXattrCap; ++i)
-    {
-        if (!g_table[i].in_use)
-            continue;
-        if (!StrEqual(g_table[i].path, path, kPathMax))
-            continue;
-        total += StrLen(g_table[i].name, kNameMax) + 1; // include NUL separator
-    }
-    if (size == 0)
-        return static_cast<i64>(total);
-    if (size < total)
-        return kERANGE;
-    if (total == 0)
-        return 0;
-
     u8 stage[kXattrCap * (kNameMax + 1)] = {0};
-    u32 pos = 0;
-    for (u32 i = 0; i < kXattrCap; ++i)
+    u32 total = 0;
     {
-        if (!g_table[i].in_use)
-            continue;
-        if (!StrEqual(g_table[i].path, path, kPathMax))
-            continue;
-        const u32 nlen = StrLen(g_table[i].name, kNameMax);
-        for (u32 k = 0; k < nlen; ++k)
-            stage[pos++] = static_cast<u8>(g_table[i].name[k]);
-        stage[pos++] = 0;
+        auto guard = ::duetos::sync::SpinLockGuard{g_lock};
+        for (u32 i = 0; i < kXattrCap; ++i)
+        {
+            if (!g_table[i].in_use)
+                continue;
+            if (!StrEqual(g_table[i].path, path, kPathMax))
+                continue;
+            total += StrLen(g_table[i].name, kNameMax) + 1; // include NUL separato
+        }
+        if (size == 0)
+            return static_cast<i64>(total);
+        if (size < total)
+            return kERANGE;
+        if (total == 0)
+            return 0;
+
+        u32 pos = 0;
+        for (u32 i = 0; i < kXattrCap; ++i)
+        {
+            if (!g_table[i].in_use)
+                continue;
+            if (!StrEqual(g_table[i].path, path, kPathMax))
+                continue;
+            const u32 nlen = StrLen(g_table[i].name, kNameMax);
+            for (u32 k = 0; k < nlen; ++k)
+                stage[pos++] = static_cast<u8>(g_table[i].name[k]);
+            stage[pos++] = 0;
+        }
     }
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_list), stage, total))
+    {
+        ZeroBytes(stage, total);
         return kEFAULT;
+    }
+    ZeroBytes(stage, total);
     return static_cast<i64>(total);
 }
 
@@ -267,6 +292,9 @@ i64 RemoveEntry(const char* path, const char* name)
         return kENODATA;
     g_table[idx].in_use = false;
     g_table[idx].value_len = 0;
+    ZeroBytes(g_table[idx].value, kValueMax);
+    ZeroBytes(g_table[idx].name, kNameMax);
+    ZeroBytes(g_table[idx].path, kPathMax);
     return 0;
 }
 
@@ -275,10 +303,14 @@ i64 RemoveEntry(const char* path, const char* name)
 // Spec: setxattr(path, name, value, size, flags).
 i64 DoSetxattr(u64 user_path, u64 user_name, u64 value, u64 size, u64 flags)
 {
+    if (!RequireFsCap(core::kCapFsWrite))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
-    if (!CopyUserCstr(user_path, path, kPathMax) || !CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_path, path, kPathMax); rc != 0)
+        return rc;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return SetEntry(path, name, value, size, flags);
 }
 // lsetxattr — same as setxattr; we don't follow symlinks anywhere.
@@ -289,21 +321,27 @@ i64 DoLsetxattr(u64 path, u64 name, u64 value, u64 size, u64 flags)
 // fsetxattr — fd-keyed; resolve fd -> synthetic path key.
 i64 DoFsetxattr(u64 fd, u64 user_name, u64 value, u64 size, u64 flags)
 {
+    if (!RequireFsCap(core::kCapFsWrite))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
     if (!ResolveFdToPath(fd, path))
         return kEBADF;
-    if (!CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return SetEntry(path, name, value, size, flags);
 }
 
 i64 DoGetxattr(u64 user_path, u64 user_name, u64 value, u64 size)
 {
+    if (!RequireFsCap(core::kCapFsRead))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
-    if (!CopyUserCstr(user_path, path, kPathMax) || !CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_path, path, kPathMax); rc != 0)
+        return rc;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return GetEntry(path, name, value, size);
 }
 i64 DoLgetxattr(u64 path, u64 name, u64 value, u64 size)
@@ -312,20 +350,24 @@ i64 DoLgetxattr(u64 path, u64 name, u64 value, u64 size)
 }
 i64 DoFgetxattr(u64 fd, u64 user_name, u64 value, u64 size)
 {
+    if (!RequireFsCap(core::kCapFsRead))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
     if (!ResolveFdToPath(fd, path))
         return kEBADF;
-    if (!CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return GetEntry(path, name, value, size);
 }
 
 i64 DoListxattr(u64 user_path, u64 list, u64 size)
 {
+    if (!RequireFsCap(core::kCapFsRead))
+        return kEACCES;
     char path[kPathMax] = {0};
-    if (!CopyUserCstr(user_path, path, kPathMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_path, path, kPathMax); rc != 0)
+        return rc;
     return ListPath(path, list, size);
 }
 i64 DoLlistxattr(u64 path, u64 list, u64 size)
@@ -334,6 +376,8 @@ i64 DoLlistxattr(u64 path, u64 list, u64 size)
 }
 i64 DoFlistxattr(u64 fd, u64 list, u64 size)
 {
+    if (!RequireFsCap(core::kCapFsRead))
+        return kEACCES;
     char path[kPathMax] = {0};
     if (!ResolveFdToPath(fd, path))
         return kEBADF;
@@ -342,10 +386,14 @@ i64 DoFlistxattr(u64 fd, u64 list, u64 size)
 
 i64 DoRemovexattr(u64 user_path, u64 user_name)
 {
+    if (!RequireFsCap(core::kCapFsWrite))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
-    if (!CopyUserCstr(user_path, path, kPathMax) || !CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_path, path, kPathMax); rc != 0)
+        return rc;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return RemoveEntry(path, name);
 }
 i64 DoLremovexattr(u64 path, u64 name)
@@ -354,12 +402,14 @@ i64 DoLremovexattr(u64 path, u64 name)
 }
 i64 DoFremovexattr(u64 fd, u64 user_name)
 {
+    if (!RequireFsCap(core::kCapFsWrite))
+        return kEACCES;
     char path[kPathMax] = {0};
     char name[kNameMax] = {0};
     if (!ResolveFdToPath(fd, path))
         return kEBADF;
-    if (!CopyUserCstr(user_name, name, kNameMax))
-        return kEFAULT;
+    if (const i64 rc = CopyUserCstr(user_name, name, kNameMax); rc != 0)
+        return rc;
     return RemoveEntry(path, name);
 }
 

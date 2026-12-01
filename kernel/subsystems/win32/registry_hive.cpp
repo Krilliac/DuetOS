@@ -2,6 +2,8 @@
 
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
+#include "sched/sched.h"
+#include "sync/lockdep.h"
 
 /*
  * Registry hive persistence — REGISTRY.HIV on the FAT32 root.
@@ -10,7 +12,7 @@
  * g_sidecar) was RAM-only. SetValueKey / DeleteValueKey writes
  * disappeared on every reboot. This file mirrors the live pool
  * to a text file so values survive across boots while the
- * static .rodata-backed key tree stays the source of truth for
+ * static .rodata-backed key tree stays the source of truth fo
  * built-in defaults.
  *
  * On-disk format (line-oriented ASCII; comment lines start `#`):
@@ -60,12 +62,28 @@ constexpr u64 kPayloadCap = 33 * 1024;
 constinit char g_last_payload[kPayloadCap] = {};
 constinit u64 g_last_len = 0;
 
-// Re-entrancy guard. The FAT32 write path may emit Trace logs;
-// those go through the persistent klog sink which writes to
-// FAT32 too. If a log emitted from inside our save raced through
-// to a registry-modifying handler somehow, we'd recurse — drop
-// the call instead.
-constinit bool g_in_save = false;
+// Mutex serializing concurrent hive saves / loads / selftest against the shared
+// static scratch buffers (`g_last_payload` / `buf`) and FAT32 hive persistence.
+// A simple non-blocking re-entrancy guard prevents self-deadlock if FAT32/klog
+// ever recursed back into a registry mutation on the same task.
+constinit sched::Mutex g_hive_mutex = {.owner = nullptr, .waiters = {}, .class_id = sync::kLockClassUnclassified};
+
+struct HiveMutexGuard
+{
+    bool locked;
+    HiveMutexGuard() : locked(sched::CurrentTask() != nullptr && sched::CurrentTask() != g_hive_mutex.owner)
+    {
+        if (locked)
+            sched::MutexLock(&g_hive_mutex);
+    }
+    ~HiveMutexGuard()
+    {
+        if (locked)
+            sched::MutexUnlock(&g_hive_mutex);
+    }
+    HiveMutexGuard(const HiveMutexGuard&) = delete;
+    HiveMutexGuard& operator=(const HiveMutexGuard&) = delete;
+};
 
 bool ContainsForbidden(const char* s)
 {
@@ -406,6 +424,11 @@ void ApplyPayload(const char* buf, u64 len)
 
 void RegistryHiveLoad()
 {
+    if (sched::CurrentTask() != nullptr && sched::CurrentTask() == g_hive_mutex.owner)
+    {
+        return;
+    }
+    HiveMutexGuard guard;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
@@ -439,26 +462,24 @@ void RegistryHiveLoad()
 
 void RegistryHiveSave()
 {
-    if (g_in_save)
+    if (sched::CurrentTask() != nullptr && sched::CurrentTask() == g_hive_mutex.owner)
     {
         return;
     }
+    HiveMutexGuard guard;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
         return;
     }
     static char buf[kPayloadCap];
-    g_in_save = true;
     const u64 len = FormatPayload(buf, kPayloadCap);
     if (len == 0)
     {
-        g_in_save = false;
         return;
     }
     if (BytewiseEqual(buf, len, g_last_payload, g_last_len))
     {
-        g_in_save = false;
         return;
     }
     fat::DirEntry pre;
@@ -469,7 +490,6 @@ void RegistryHiveSave()
     if (fat::Fat32CreateAtPath(v, kHivePath, buf, static_cast<u32>(len)) < 0)
     {
         arch::SerialWrite("[reg-hive] REGISTRY.HIV create failed\n");
-        g_in_save = false;
         return;
     }
     for (u64 i = 0; i < len; ++i)
@@ -477,12 +497,12 @@ void RegistryHiveSave()
         g_last_payload[i] = buf[i];
     }
     g_last_len = len;
-    g_in_save = false;
 }
 
 void RegistryHiveSelfTest()
 {
     using arch::SerialWrite;
+    HiveMutexGuard guard;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
     {
@@ -495,7 +515,7 @@ void RegistryHiveSelfTest()
     // hive — the operator's saved values are preserved.
 
     // Snapshot the current pool so we can restore it after the
-    // round-trip. The probe value stays in slot 0..N-1 only for
+    // round-trip. The probe value stays in slot 0..N-1 only fo
     // the duration of the test.
     detail::HiveSnapshot saved[detail::kSidecarPoolSize];
     for (u32 i = 0; i < detail::kSidecarPoolSize; ++i)
@@ -504,7 +524,7 @@ void RegistryHiveSelfTest()
     }
     detail::SidecarReset();
 
-    // Plant a known probe — a REG_DWORD (type=4, 4 bytes) under
+    // Plant a known probe — a REG_DWORD (type=4, 4 bytes) unde
     // the always-present HKLM CurrentVersion key. The data is a
     // distinctive bit pattern so a memcmp gap stands out in
     // failure mode logs.

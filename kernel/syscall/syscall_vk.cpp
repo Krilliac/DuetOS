@@ -4,6 +4,7 @@
 #include "drivers/video/framebuffer.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "syscall/syscall.h"
@@ -55,6 +56,13 @@ namespace vk = ::duetos::subsystems::graphics;
 
 constexpr u64 kVkBadOp = 0xFFFFFFFFFFFFFFFFull;
 
+bool HasScanoutPrivilege(core::Process* proc)
+{
+    if (proc == nullptr)
+        return false;
+    return core::ProcessHasCap(proc, core::kCapDebug) || core::ProcessHasCap(proc, core::kCapServiceControl);
+}
+
 // Copy a T to / from a user-supplied pointer through the kernel's
 // fault-recoverable user-copy helpers (mm::CopyToUser / CopyFromUser):
 // they validate the canonical user-half range, gate SMAP with stac/clac,
@@ -87,7 +95,11 @@ u64 OpCreateInstance(arch::TrapFrame* frame)
     const vk::VkResult r = vk::VkCreateInstance(&inst);
     if (r != vk::VkResult::Success)
         return 0;
-    UserStore<u64>(frame->rdx, inst);
+    if (!UserStore<u64>(frame->rdx, inst))
+    {
+        vk::VkDestroyInstance(inst);
+        return 0;
+    }
     return 1;
 }
 
@@ -107,12 +119,14 @@ u64 OpEnumeratePhysicalDevices(arch::TrapFrame* frame)
     if (count > 4)
         count = 4;
     const vk::VkResult r = vk::VkEnumeratePhysicalDevices(inst, &count, (array_ptr != 0) ? devs : nullptr);
-    UserStore<u32>(count_ptr, count);
-    if (array_ptr != 0)
+    if (!UserStore<u32>(count_ptr, count))
+        return 0;
+    if (array_ptr != 0 && count > 0)
     {
         // Fault-safe bulk write — array_ptr is a user pointer (count is
         // clamped to 4 above, so the copy length is bounded by devs[]).
-        (void)mm::CopyToUser(reinterpret_cast<void*>(array_ptr), devs, count * sizeof(vk::VkPhysicalDevice));
+        if (!mm::CopyToUser(reinterpret_cast<void*>(array_ptr), devs, count * sizeof(vk::VkPhysicalDevice)))
+            return 0;
     }
     return (r == vk::VkResult::Success) ? 1 : 0;
 }
@@ -125,7 +139,11 @@ u64 OpCreateDevice(arch::TrapFrame* frame)
     const vk::VkResult r = vk::VkCreateDevice(phys, &dev);
     if (r != vk::VkResult::Success)
         return 0;
-    UserStore<u64>(out_ptr, dev);
+    if (!UserStore<u64>(out_ptr, dev))
+    {
+        vk::VkDestroyDevice(dev);
+        return 0;
+    }
     return 1;
 }
 
@@ -143,8 +161,7 @@ u64 OpGetDeviceQueue(arch::TrapFrame* frame)
     const vk::VkResult r = vk::VkGetDeviceQueue(dev, &q);
     if (r != vk::VkResult::Success)
         return 0;
-    UserStore<u64>(out_ptr, q);
-    return 1;
+    return UserStore<u64>(out_ptr, q) ? 1 : 0;
 }
 
 u64 OpDeviceWaitIdle(arch::TrapFrame* frame)
@@ -162,8 +179,9 @@ u64 OpGetInstanceVersion(arch::TrapFrame* frame)
     const u64 out_ptr = frame->rdx;
     u32 v = 0;
     const vk::VkResult r = vk::VkEnumerateInstanceVersion(&v);
-    UserStore<u32>(out_ptr, v);
-    return (r == vk::VkResult::Success) ? 1 : 0;
+    if (r != vk::VkResult::Success)
+        return 0;
+    return UserStore<u32>(out_ptr, v) ? 1 : 0;
 }
 
 u64 OpCreateSurfaceDuet(arch::TrapFrame* frame)
@@ -174,7 +192,11 @@ u64 OpCreateSurfaceDuet(arch::TrapFrame* frame)
     const vk::VkResult r = vk::VkCreateDuetSurfaceKHR(inst, &surf);
     if (r != vk::VkResult::Success)
         return 0;
-    UserStore<u64>(out_ptr, surf);
+    if (!UserStore<u64>(out_ptr, surf))
+    {
+        vk::VkDestroySurfaceKHR(inst, surf);
+        return 0;
+    }
     return 1;
 }
 
@@ -187,6 +209,12 @@ u64 OpDestroySurface(arch::TrapFrame* frame)
 u64 OpPresent(arch::TrapFrame* frame)
 {
     (void)frame;
+    core::Process* caller = core::CurrentProcess();
+    if (!HasScanoutPrivilege(caller))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return 0;
+    }
     // Flush whatever the userland has drawn into the framebuffer.
     // The Vulkan vkQueuePresentKHR path normally does this via
     // FramebufferPresent on the swapchain image; the simplified v0
@@ -203,16 +231,15 @@ u64 OpCreateShaderModule(arch::TrapFrame* frame)
     const u64 user_code = frame->r10;
     const u64 code_size_bytes = frame->r8;
     // SPIR-V is a stream of 32-bit words, so a valid module is a non-zero
-    // multiple of 4 bytes. Cap the length so a guest can't force a multi-GB
-    // kernel allocation (heap-exhaustion DoS), and reject the degenerate
-    // sizes up front.
-    constexpr u64 kMaxSpirvBytes = 16ull * 1024 * 1024; // 16 MiB
+    // multiple of 4 bytes. Cap the length to 1 MiB so a guest can't force
+    // a kernel-heap exhaustion DoS.
+    constexpr u64 kMaxSpirvBytes = 1024ull * 1024; // 1 MiB
     if (user_code == 0 || code_size_bytes == 0 || (code_size_bytes & 3u) != 0 || code_size_bytes > kMaxSpirvBytes)
         return 0;
     // The ICD walks `code` directly (ParseSpirv reads code[0..n]), so it must
-    // never see a raw user pointer: a bad / unmapped / read-only guest pointer
+    // never see a raw user pointer: a bad / unmapped / read-only guest pointe
     // would #PF the kernel — a halt a native process can't cause. Bounce the
-    // SPIR-V into a kernel buffer through the fault-recoverable mm::CopyFromUser
+    // SPIR-V into a kernel buffer through the fault-recoverable mm::CopyFromUse
     // and hand the ICD only the kernel copy (VkCreateShaderModule takes its own
     // owning copy, so the bounce buffer is freed immediately after). Mirrors the
     // UserStore/UserLoad discipline above; closes the user-pointer hole the
@@ -280,13 +307,9 @@ u64 OpBindBufferMemory(arch::TrapFrame* frame)
 
 u64 OpMapMemory(arch::TrapFrame* frame)
 {
-    void* p = nullptr;
-    // size = 0 means "the rest of the allocation". The v0 ICD
-    // returns the kheap-backed host pointer; userland can read /
-    // write directly since v0 has no per-process VM separation
-    // between kernel and userland on this surface.
-    const vk::VkResult r = vk::VkMapMemory(frame->rdx, frame->r10, 0, 0, &p);
-    return (r == vk::VkResult::Success) ? reinterpret_cast<u64>(p) : 0;
+    u64 user_va = 0;
+    const vk::VkResult r = vk::VkMapMemoryUser(frame->rdx, frame->r10, &user_va);
+    return (r == vk::VkResult::Success) ? user_va : 0;
 }
 
 u64 OpUnmapMemory(arch::TrapFrame* frame)
@@ -300,7 +323,7 @@ u64 OpCreateImage(arch::TrapFrame* frame)
     vk::VkExtent3D extent{static_cast<u32>(frame->r10), static_cast<u32>(frame->r8), 1};
     // SECURITY: never let userland mint a scanout-backed image.
     // The scanout flag makes every subsequent clear / draw against
-    // the handle paint the live framebuffer — whole-screen takeover
+    // the handle paint the live framebuffer — whole-screen takeove
     // for any PE with syscall access. Kernel-internal callers
     // (the WSI swapchain) set the flag through the in-kernel API,
     // not through this syscall.
@@ -524,14 +547,16 @@ u64 OpQueueSubmit(arch::TrapFrame* frame)
 
 u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
 {
-    // rdx = packed 0xAARRGGBB. Drive the same path that
-    // `vkCmdClearColorImage` against a scanout-backed image
-    // already does: FramebufferFillRect on the full extent +
-    // FramebufferAddDamage to mark the present rect. This is
-    // what the userland D3D11 ClearRenderTargetView call sites
-    // can route through to get end-to-end Vulkan flow without
-    // building a full command-buffer ladder.
+    // rdx = packed 0xAARRGGBB. Gate whole-screen scanout mutations on
+    // debug / service-control privilege so unprivileged launches cannot
+    // take over the compositor framebuffer.
     const u32 argb = static_cast<u32>(frame->rdx & 0xFFFFFFFFull);
+    core::Process* caller = core::CurrentProcess();
+    if (!HasScanoutPrivilege(caller))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return 0;
+    }
     const auto di = ::duetos::drivers::video::Query();
     if (!di.available || di.width == 0 || di.height == 0)
         return 0;
@@ -645,6 +670,15 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpQueueWaitIdle;
     using ::duetos::core::kVkOpUnmapMemory;
     using ::duetos::core::kVkOpUpdateDescriptorSet;
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr ||
+        (!core::ProcessHasCap(caller, core::kCapSerialConsole) && !core::ProcessHasCap(caller, core::kCapDebug)))
+    {
+        if (caller != nullptr)
+            core::RecordSandboxDenial(core::kCapSerialConsole);
+        frame->rax = kVkBadOp;
+        return;
+    }
     const u64 op = frame->rdi;
     switch (static_cast<::duetos::core::VkOp>(op))
     {

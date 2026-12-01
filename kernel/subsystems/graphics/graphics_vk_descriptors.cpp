@@ -23,21 +23,31 @@ using namespace internal;
 VkResult VkCreateDescriptorSetLayout(VkDevice dev, u32 binding_count, const VkDescriptorSetLayoutBinding* bindings,
                                      VkDescriptorSetLayout* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
-        return VkResult::ErrorInitializationFailed;
     if (binding_count > kMaxDescriptorBindings)
         return VkResult::ErrorTooManyObjects;
     if (binding_count > 0 && bindings == nullptr)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_desc_set_layout_pool, &slot))
+    if (!PoolAlloc(g_desc_set_layout_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     auto& rec = g_desc_set_layout_data[slot];
     rec.binding_count = binding_count;
     for (u32 i = 0; i < binding_count; ++i)
         rec.bindings[i] = bindings[i];
+    const VkDescriptorSetLayout handle = HandleFor(kDescSetLayoutBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kDescSetLayoutBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -46,26 +56,44 @@ void VkDestroyDescriptorSetLayout(VkDevice dev, VkDescriptorSetLayout layout)
     (void)dev;
     if (layout == 0 || !HandleInRange(layout, kDescSetLayoutBase))
         return;
-    (void)PoolFree(g_desc_set_layout_pool, SlotOf(layout, kDescSetLayoutBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(layout, kDescSetLayoutBase);
+    if (PoolIsLiveForCaller(g_desc_set_layout_pool, slot, caller))
+    {
+        g_desc_set_layout_data[slot] = DescriptorSetLayoutRecord{};
+        (void)PoolFree(g_desc_set_layout_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkCreateDescriptorPool(VkDevice dev, u32 max_sets, u32 pool_size_count, const VkDescriptorPoolSize* pool_sizes,
                                 VkDescriptorPool* out)
 {
     (void)pool_sizes;
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
-        return VkResult::ErrorInitializationFailed;
     if (max_sets == 0)
         return VkResult::ErrorInitializationFailed;
     if (pool_size_count > 0 && pool_sizes == nullptr)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_desc_pool_pool, &slot))
+    if (!PoolAlloc(g_desc_pool_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_desc_pool_data[slot].max_sets = max_sets;
     g_desc_pool_data[slot].sets_allocated = 0;
+    const VkDescriptorPool handle = HandleFor(kDescPoolBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kDescPoolBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -74,61 +102,110 @@ void VkDestroyDescriptorPool(VkDevice dev, VkDescriptorPool pool)
     (void)dev;
     if (pool == 0 || !HandleInRange(pool, kDescPoolBase))
         return;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 pool_slot = SlotOf(pool, kDescPoolBase);
+    if (!PoolIsLiveForCaller(g_desc_pool_pool, pool_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return;
+    }
     // Free any sets that still claim this pool — protects against
     // a caller that destroys the pool without first freeing the
     // sets (matches the spec's implicit free behaviour).
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
-        if (PoolIsLive(g_desc_set_pool, i) && g_desc_set_data[i].pool == pool)
+        if (PoolIsLiveForCaller(g_desc_set_pool, i, caller) && g_desc_set_data[i].pool == pool)
+        {
+            g_desc_set_data[i] = DescriptorSetRecord{};
             (void)PoolFree(g_desc_set_pool, i);
+        }
     }
-    (void)PoolFree(g_desc_pool_pool, SlotOf(pool, kDescPoolBase));
+    g_desc_pool_data[pool_slot] = DescriptorPoolRecord{};
+    (void)PoolFree(g_desc_pool_pool, pool_slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkResetDescriptorPool(VkDevice dev, VkDescriptorPool pool)
 {
     (void)dev;
-    if (!HandleInRange(pool, kDescPoolBase) || !PoolIsLive(g_desc_pool_pool, SlotOf(pool, kDescPoolBase)))
+    if (!HandleInRange(pool, kDescPoolBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 pool_slot = SlotOf(pool, kDescPoolBase);
+    if (!PoolIsLiveForCaller(g_desc_pool_pool, pool_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
-        if (PoolIsLive(g_desc_set_pool, i) && g_desc_set_data[i].pool == pool)
+        if (PoolIsLiveForCaller(g_desc_set_pool, i, caller) && g_desc_set_data[i].pool == pool)
+        {
+            g_desc_set_data[i] = DescriptorSetRecord{};
             (void)PoolFree(g_desc_set_pool, i);
+        }
     }
-    g_desc_pool_data[SlotOf(pool, kDescPoolBase)].sets_allocated = 0;
+    g_desc_pool_data[pool_slot].sets_allocated = 0;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkAllocateDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count, const VkDescriptorSetLayout* layouts,
                                   VkDescriptorSet* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(pool, kDescPoolBase) || !PoolIsLive(g_desc_pool_pool, SlotOf(pool, kDescPoolBase)))
-        return VkResult::ErrorInitializationFailed;
     if (out == nullptr || layouts == nullptr || count == 0)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    const u32 pool_slot = SlotOf(pool, kDescPoolBase);
+    if (!HandleInRange(pool, kDescPoolBase) || !PoolIsLiveForCaller(g_desc_pool_pool, pool_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
 
-    auto& pool_rec = g_desc_pool_data[SlotOf(pool, kDescPoolBase)];
-    if (pool_rec.sets_allocated + count > pool_rec.max_sets)
+    auto& pool_rec = g_desc_pool_data[pool_slot];
+    if (count > pool_rec.max_sets || pool_rec.sets_allocated > pool_rec.max_sets - count)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorFragmentedPool;
+    }
 
     for (u32 i = 0; i < count; ++i)
     {
         if (!HandleInRange(layouts[i], kDescSetLayoutBase) ||
-            !PoolIsLive(g_desc_set_layout_pool, SlotOf(layouts[i], kDescSetLayoutBase)))
+            !PoolIsLiveForCaller(g_desc_set_layout_pool, SlotOf(layouts[i], kDescSetLayoutBase), caller))
         {
-            // Roll back partials so the caller's `out` array stays
-            // consistent with what's been allocated.
             for (u32 j = 0; j < i; ++j)
-                (void)PoolFree(g_desc_set_pool, SlotOf(out[j], kDescSetBase));
+            {
+                const u32 rel_slot = SlotOf(out[j], kDescSetBase);
+                g_desc_set_data[rel_slot] = DescriptorSetRecord{};
+                (void)PoolFree(g_desc_set_pool, rel_slot);
+                if (pool_rec.sets_allocated > 0)
+                    --pool_rec.sets_allocated;
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
         }
         u32 slot = 0;
-        if (!PoolAlloc(g_desc_set_pool, &slot))
+        if (!PoolAlloc(g_desc_set_pool, &slot, caller))
         {
             for (u32 j = 0; j < i; ++j)
-                (void)PoolFree(g_desc_set_pool, SlotOf(out[j], kDescSetBase));
+            {
+                const u32 rel_slot = SlotOf(out[j], kDescSetBase);
+                g_desc_set_data[rel_slot] = DescriptorSetRecord{};
+                (void)PoolFree(g_desc_set_pool, rel_slot);
+                if (pool_rec.sets_allocated > 0)
+                    --pool_rec.sets_allocated;
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorOutOfHostMemory;
         }
         DescriptorSetRecord& dsr = g_desc_set_data[slot];
@@ -144,43 +221,59 @@ VkResult VkAllocateDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count
         out[i] = HandleFor(kDescSetBase, slot);
         ++pool_rec.sets_allocated;
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkFreeDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count, const VkDescriptorSet* sets)
 {
     (void)dev;
-    if (!HandleInRange(pool, kDescPoolBase) || !PoolIsLive(g_desc_pool_pool, SlotOf(pool, kDescPoolBase)))
-        return VkResult::ErrorInitializationFailed;
     if (sets == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
-    auto& pool_rec = g_desc_pool_data[SlotOf(pool, kDescPoolBase)];
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 pool_slot = SlotOf(pool, kDescPoolBase);
+    if (!HandleInRange(pool, kDescPoolBase) || !PoolIsLiveForCaller(g_desc_pool_pool, pool_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    auto& pool_rec = g_desc_pool_data[pool_slot];
     for (u32 i = 0; i < count; ++i)
     {
         if (!HandleInRange(sets[i], kDescSetBase))
             continue;
         const u32 slot = SlotOf(sets[i], kDescSetBase);
-        if (!PoolIsLive(g_desc_set_pool, slot))
+        if (!PoolIsLiveForCaller(g_desc_set_pool, slot, caller))
             continue;
         if (g_desc_set_data[slot].pool != pool)
             continue; // not from this pool — spec forbids
+        g_desc_set_data[slot] = DescriptorSetRecord{};
         (void)PoolFree(g_desc_set_pool, slot);
         if (pool_rec.sets_allocated > 0)
             --pool_rec.sets_allocated;
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkUpdateDescriptorSetSampled(VkDescriptorSet set, u32 binding, VkDescriptorType type, u64 resource_handle,
                                       u64 sampler_handle)
 {
-    if (!HandleInRange(set, kDescSetBase) || !PoolIsLive(g_desc_set_pool, SlotOf(set, kDescSetBase)))
+    if (!HandleInRange(set, kDescSetBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(set, kDescSetBase);
+    if (!PoolIsLiveForCaller(g_desc_set_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     ++g_desc_set_data[slot].writes;
     ++g_descriptor_writes;
     // Record the (binding, type, image, sampler) tuple so the
-    // shader-rasterizer hook can hand it to spirv::BindDescriptor
+    // shader-rasterizer hook can hand it to spirv::BindDescripto
     // at draw time. Out-of-range binding silently no-ops the write
     // (keeps the existing counter behaviour).
     if (binding < kMaxDescriptorBindings)
@@ -189,6 +282,7 @@ VkResult VkUpdateDescriptorSetSampled(VkDescriptorSet set, u32 binding, VkDescri
         g_desc_set_data[slot].bindings[binding].handle = resource_handle;
         g_desc_set_data[slot].bindings[binding].sampler_handle = sampler_handle;
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -226,28 +320,36 @@ VkResult VkCmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bind_po
     (void)bind_point;
     (void)layout;
     (void)first_set;
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
-    if (rec.state != CbState::Recording)
+    if (set_count > 0 && sets == nullptr)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 cbslot = SlotOf(cb, kCmdBufBase);
+    if (!PoolIsLiveForCaller(g_cmdbuf_pool, cbslot, caller) || g_cmdbuf_data[cbslot].state != CbState::Recording)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     // Validate every handle up front to catch a stale-handle bug
     // at record time rather than at submit replay.
     for (u32 i = 0; i < set_count; ++i)
     {
-        if (!HandleInRange(sets[i], kDescSetBase) || !PoolIsLive(g_desc_set_pool, SlotOf(sets[i], kDescSetBase)))
+        if (!HandleInRange(sets[i], kDescSetBase) ||
+            !PoolIsLiveForCaller(g_desc_set_pool, SlotOf(sets[i], kDescSetBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
+        }
     }
-    // Record the first bound set so the replay walker can stash
-    // it in RasterState and the shader-rasterizer hook can pull
-    // its (binding, handle) tuples into spirv::BindDescriptor.
-    // v0 only honours set 0 — the bindings array in
-    // DescriptorSetRecord handles up to kMaxDescriptorBindings.
+    const VkDescriptorSet first_ds = (set_count > 0) ? sets[0] : 0;
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (set_count > 0)
     {
         CmdRecord op{};
         op.op = CmdOp::BindDescriptorSets;
-        op.descriptor_set = sets[0];
+        op.descriptor_set = first_ds;
         return AppendOp(cb, op);
     }
     return VkResult::Success;

@@ -1517,3 +1517,7 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Syscall capability gating, Vulkan memory/pool isolation, path traversal,
+# iovec overflow, registry fault-staging, and bounded disk path hardening.
+add_host_test(syscall_vk_win32_hardening)

@@ -89,7 +89,7 @@ i64 FinishRegularWrite(core::Process* process, core::LinuxFdIoGuard* guard, core
 }
 
 i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
-                        bool positioned, u64 position)
+                        bool positioned, u64 position, void* kernel_dst = nullptr)
 {
     core::LinuxFdIoGuard guard{};
     if (!core::LinuxFdIoGuardEnter(acquired, &guard))
@@ -130,15 +130,23 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     u64 to_copy = size - offset;
     if (to_copy > len)
         to_copy = len;
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch + offset, to_copy))
+    if (kernel_dst != nullptr)
+    {
+        auto* dst = static_cast<u8*>(kernel_dst);
+        for (u64 i = 0; i < to_copy; ++i)
+            dst[i] = scratch[offset + i];
+    }
+    else if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch + offset, to_copy))
+    {
         return FinishRegularIo(&guard, acquired, kEFAULT);
+    }
     if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + to_copy))
         return FinishRegularIo(&guard, acquired, kEBADF);
     return FinishRegularIo(&guard, acquired, static_cast<i64>(to_copy));
 }
 
 i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* acquired, u64 user_buf, u64 len,
-                         bool positioned, u64 position)
+                         bool positioned, u64 position, const void* kernel_src = nullptr)
 {
     // Canary is descriptor-local and immutable for the lifetime of this exact
     // receipt, so trip the wall before taking the sleepable OFD I/O guard.
@@ -193,8 +201,16 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         return FinishRegularIo(&guard, acquired, kEFBIG);
 
     u8 kbuf[kLinuxIoMax];
-    if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+    if (kernel_src != nullptr)
+    {
+        const auto* src = static_cast<const u8*>(kernel_src);
+        for (u64 i = 0; i < to_copy; ++i)
+            kbuf[i] = src[i];
+    }
+    else if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+    {
         return FinishRegularIo(&guard, acquired, kEFAULT);
+    }
     const auto* volume = fs::fat32::Fat32Volume(0);
     if (volume == nullptr)
         return FinishRegularIo(&guard, acquired, kEIO);
@@ -874,9 +890,24 @@ struct UserIovec
 };
 
 constexpr u64 kIovMax = 1024;
+constexpr i64 kSignedI64Max = static_cast<i64>(~u64(0) >> 1);
+
+bool ValidateIovecTotal(const UserIovec* iov, u64 iovcnt)
+{
+    u64 sum = 0;
+    for (u64 i = 0; i < iovcnt; ++i)
+    {
+        if (iov[i].len > static_cast<u64>(kSignedI64Max) - sum)
+            return false;
+        sum += iov[i].len;
+    }
+    return true;
+}
 
 i64 PreadvLoop(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
 {
+    if (offset < 0)
+        return kEINVAL;
     if (iovcnt == 0)
         return 0;
     if (iovcnt > kIovMax)
@@ -886,18 +917,24 @@ i64 PreadvLoop(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
     UserIovec iov[kIovMax];
     if (!mm::CopyFromUser(iov, reinterpret_cast<const void*>(user_iov), iovcnt * sizeof(UserIovec)))
         return kEFAULT;
+    if (!ValidateIovecTotal(iov, iovcnt))
+        return kEINVAL;
     i64 total = 0;
     i64 cursor = offset;
     for (u64 i = 0; i < iovcnt; ++i)
     {
         if (iov[i].len == 0)
             continue;
-        const i64 got = DoPread64(fd, iov[i].base, iov[i].len, cursor);
+        if (cursor == kSignedI64Max)
+            break;
+        const u64 max_step = static_cast<u64>(kSignedI64Max - cursor);
+        const u64 req_len = (iov[i].len <= max_step) ? iov[i].len : max_step;
+        const i64 got = DoPread64(fd, iov[i].base, req_len, cursor);
         if (got < 0)
             return total > 0 ? total : got;
         total += got;
         cursor += got;
-        if (got < static_cast<i64>(iov[i].len))
+        if (static_cast<u64>(got) < iov[i].len)
             break;
     }
     return total;
@@ -905,6 +942,8 @@ i64 PreadvLoop(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
 
 i64 PwritevLoop(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
 {
+    if (offset < 0)
+        return kEINVAL;
     if (iovcnt == 0)
         return 0;
     if (iovcnt > kIovMax)
@@ -914,21 +953,77 @@ i64 PwritevLoop(u64 fd, u64 user_iov, u64 iovcnt, i64 offset)
     UserIovec iov[kIovMax];
     if (!mm::CopyFromUser(iov, reinterpret_cast<const void*>(user_iov), iovcnt * sizeof(UserIovec)))
         return kEFAULT;
+    if (!ValidateIovecTotal(iov, iovcnt))
+        return kEINVAL;
     i64 total = 0;
     i64 cursor = offset;
     for (u64 i = 0; i < iovcnt; ++i)
     {
         if (iov[i].len == 0)
             continue;
-        const i64 put = DoPwrite64(fd, iov[i].base, iov[i].len, cursor);
+        if (cursor == kSignedI64Max)
+            break;
+        const u64 max_step = static_cast<u64>(kSignedI64Max - cursor);
+        const u64 req_len = (iov[i].len <= max_step) ? iov[i].len : max_step;
+        const i64 put = DoPwrite64(fd, iov[i].base, req_len, cursor);
         if (put < 0)
             return total > 0 ? total : put;
         total += put;
         cursor += put;
-        if (put < static_cast<i64>(iov[i].len))
+        if (static_cast<u64>(put) < iov[i].len)
             break;
     }
     return total;
+}
+
+i64 SendfileReadRegular(core::Process* process, u64 fd, u8* kernel_dst, u64 len, bool positioned, u64 position)
+{
+    if (fd >= 16)
+        return kEBADF;
+    const u64 masked_fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
+        return kEBADF;
+    if (acquired.snapshot.state == 11)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEISDIR;
+    }
+    if (acquired.snapshot.state != 2)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINVAL;
+    }
+    return ReadRegularAcquired(process, static_cast<u32>(masked_fd), &acquired, 0, len, positioned, position,
+                               kernel_dst);
+}
+
+i64 SendfileWriteChunk(core::Process* process, u64 fd, const u8* kernel_src, u64 len)
+{
+    if (fd == 1 || fd == 2)
+    {
+        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+        if (to_copy > 0)
+            arch::SerialWriteN(reinterpret_cast<const char*>(kernel_src), to_copy);
+        return static_cast<i64>(to_copy);
+    }
+    if (fd == 0 || fd >= 16)
+        return kEBADF;
+    const u64 masked_fd = util::MaskedIndex(fd, 16);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(process, static_cast<u32>(masked_fd), 0, &acquired))
+        return kEBADF;
+    if (acquired.snapshot.state == 11)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEISDIR;
+    }
+    if (acquired.snapshot.state != 2)
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEINVAL;
+    }
+    return WriteRegularAcquired(process, static_cast<u32>(masked_fd), &acquired, 0, len, false, 0, kernel_src);
 }
 
 } // namespace
@@ -957,46 +1052,62 @@ i64 DoPwritev2(u64 fd, u64 user_iov, u64 iovcnt, i64 offset, u64 flags)
 }
 
 // sendfile(out_fd, in_fd, offset_ptr, count) — fd-to-fd copy
-// that lets glibc skip the userspace bounce buffer. v0 puts
-// the bounce inside the kernel: read up to ~4 KiB at a time
-// from in_fd, write to out_fd, repeat.
+// that lets glibc skip the userspace bounce buffer. Uses the internal
+// kernel bounce helpers rather than routing kernel pointers through
+// CopyFromUser / CopyToUser.
 i64 DoSendfile(u64 out_fd, u64 in_fd, u64 user_offset, u64 count)
 {
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEBADF;
+    if (in_fd <= 2 || in_fd >= 16)
+        return (in_fd <= 2) ? kEINVAL : kEBADF;
+    if (out_fd == 0 || out_fd >= 16)
+        return kEBADF;
     if (count == 0)
         return 0;
+
+    i64 off = 0;
+    if (user_offset != 0)
+    {
+        if (!mm::CopyFromUser(&off, reinterpret_cast<const void*>(user_offset), sizeof(off)))
+            return kEFAULT;
+        if (off < 0)
+            return kEINVAL;
+    }
+
     constexpr u64 kChunk = 4096;
     u8 chunk[kChunk];
     i64 transferred = 0;
-    while (count > 0)
+    u64 remaining = (count <= static_cast<u64>(kSignedI64Max)) ? count : static_cast<u64>(kSignedI64Max);
+    while (remaining > 0)
     {
-        const u64 want = count < kChunk ? count : kChunk;
-        i64 got = 0;
+        u64 want = remaining < kChunk ? remaining : kChunk;
         if (user_offset != 0)
         {
-            i64 off = 0;
-            if (!mm::CopyFromUser(&off, reinterpret_cast<const void*>(user_offset), sizeof(off)))
-                return transferred > 0 ? transferred : kEFAULT;
-            got = DoPread64(in_fd, reinterpret_cast<u64>(chunk), want, off);
-            if (got > 0)
-            {
-                off += got;
-                if (!mm::CopyToUser(reinterpret_cast<void*>(user_offset), &off, sizeof(off)))
-                    return transferred > 0 ? transferred : kEFAULT;
-            }
+            if (off == kSignedI64Max)
+                break;
+            const u64 max_step = static_cast<u64>(kSignedI64Max - off);
+            if (want > max_step)
+                want = max_step;
         }
-        else
-        {
-            got = DoRead(in_fd, reinterpret_cast<u64>(chunk), want);
-        }
+        const i64 got = (user_offset != 0) ? SendfileReadRegular(p, in_fd, chunk, want, true, static_cast<u64>(off))
+                                           : SendfileReadRegular(p, in_fd, chunk, want, false, 0);
         if (got <= 0)
             return transferred > 0 ? transferred : got;
-        const i64 put = DoWrite(out_fd, reinterpret_cast<u64>(chunk), static_cast<u64>(got));
+        const i64 put = SendfileWriteChunk(p, out_fd, chunk, static_cast<u64>(got));
         if (put < 0)
             return transferred > 0 ? transferred : put;
         transferred += put;
+        if (user_offset != 0)
+        {
+            off += put;
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_offset), &off, sizeof(off)))
+                return transferred > 0 ? transferred : kEFAULT;
+        }
         if (put < got)
             break;
-        count -= static_cast<u64>(put);
+        remaining -= static_cast<u64>(put);
     }
     return transferred;
 }
@@ -1028,7 +1139,7 @@ i64 DoSyncFileRange(u64 fd, u64 offset, u64 nbytes, u64 flags)
 // this by routing through Fat32TruncateAtPath when the
 // requested end exceeds the current size. Other modes
 // (FALLOC_FL_KEEP_SIZE, FALLOC_FL_PUNCH_HOLE, ...) are
-// unimplemented (the FAT32 backend has no per-range cluster
+// unimplemented (the FAT32 backend has no per-range cluste
 // release).
 i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
 {

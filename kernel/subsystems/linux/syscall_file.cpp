@@ -29,6 +29,7 @@
 #include "proc/process.h"
 #include "fs/dir_snapshot.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/paging.h"
 #include "security/canary.h"
@@ -49,7 +50,25 @@ constexpr u32 LinuxOpenStatusFlags(u64 flags)
                                 0x1000 /* O_DSYNC */ | 0x2000 /* O_ASYNC */ | 0x4000 /* O_DIRECT */ |
                                 0x8000 /* O_LARGEFILE */ | 0x40000 /* O_NOATIME */ | 0x100000 /* __O_SYNC */ |
                                 0x200000; /* O_PATH */
+    // Unreachable for FAT32 unless explicitly mounted in caller's root, and
+    // callers MUST hold kCapFsRead before probing/opening files (mirrors
+    // native SYS_FILE_OPEN / SYS_FILE_STAT / SYS_FILE_EXISTS).
     return static_cast<u32>(flags & kStatusMask);
+}
+
+static inline bool RequireFsRead(core::Process* p)
+{
+    if (p == nullptr || !core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return false;
+    }
+    return true;
+}
+
+static inline bool LinuxFat32MountVisible(const core::Process* p)
+{
+    return p != nullptr && fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
 }
 
 // Owner-aware release callback for dirfd KFiles. Fires from
@@ -136,16 +155,28 @@ i64 DoOpen(u64 user_path, u64 flags, u64 mode)
     {
         return kENAMETOOLONG;
     }
-
-    const auto* v = fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
+    if (HasDotDotSegment(path))
     {
-        return kENOENT;
+        return kEACCES;
     }
+
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
     {
         return kEIO;
+    }
+    if (!RequireFsRead(p))
+    {
+        return kEACCES;
+    }
+    if (!LinuxFat32MountVisible(p))
+    {
+        return kENOENT;
+    }
+    const auto* v = fs::fat32::Fat32Volume(0);
+    if (v == nullptr)
+    {
+        return kENOENT;
     }
     fs::fat32::DirEntry entry;
     const char* leaf = StripFatPrefix(path);
@@ -316,7 +347,7 @@ i64 DoOpen(u64 user_path, u64 flags, u64 mode)
 }
 
 // Linux: close(fd). Marks the slot unused. No destructor work
-// for FAT32-backed regular files (snapshotted at open). For
+// for FAT32-backed regular files (snapshotted at open). Fo
 // pool-backed kinds the per-pool release is driven by the
 // slot's retained KFile receipt: `LinuxFdUnbind` detaches table
 // ownership, then `LinuxFdDetachedRelease` fires `KFileDestroy`
@@ -354,12 +385,19 @@ i64 DoClose(u64 fd)
 // it to user. Treats symlinks as regular files (we have none).
 i64 DoStat(u64 user_path, u64 user_buf)
 {
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsRead(p))
+        return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char path[64];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
         return kEFAULT;
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
         return kENAMETOOLONG;
+    if (HasDotDotSegment(path))
+        return kEACCES;
 
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
@@ -439,12 +477,19 @@ i64 DoLstat(u64 user_path, u64 user_buf)
 i64 DoAccess(u64 user_path, u64 mode)
 {
     (void)mode;
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsRead(p))
+        return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char path[64];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
         return kEFAULT;
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
         return kENAMETOOLONG;
+    if (HasDotDotSegment(path))
+        return kEACCES;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;

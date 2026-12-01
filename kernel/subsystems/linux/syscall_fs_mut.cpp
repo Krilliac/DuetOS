@@ -25,6 +25,7 @@
 
 #include "proc/process.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "security/canary.h"
 #include "subsystems/linux/inotify.h"
 #include "util/nospec.h"
@@ -32,7 +33,7 @@
 namespace duetos::subsystems::linux::internal
 {
 
-// Subsystem isolation gate. Every Linux-ABI FS-mutation handler
+// Subsystem isolation gate. Every Linux-ABI FS-mutation handle
 // in this TU calls this first; on miss it records the denial
 // and returns -EACCES so the gate is observable from userland.
 // Mirrors the kCapFsWrite check the native ABI's SYS_FILE_WRITE /
@@ -50,20 +51,29 @@ static inline bool RequireFsWrite(core::Process* p)
     return true;
 }
 
+static inline bool LinuxFat32MountVisible(const core::Process* p)
+{
+    return p != nullptr && fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
+}
+
 // chmod / fchmod / chown / fchown / lchown: v0 has no permission
-// model and no uid/gid model. Accept the call but verify the
-// target exists — install scripts that chmod a missing file
-// expect -ENOENT, not silent success that masks a typo'd path.
+// model and no uid/gid model, but mutating metadata requires write
+// capability and mount visibility matching other FS-mutation handlers.
 i64 DoChmod(u64 user_path, u64 mode)
 {
     (void)mode;
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
+        return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char kbuf[64];
     const char* leaf = nullptr;
     if (!CopyAndStripFatPath(user_path, kbuf, leaf))
         return kEFAULT;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
-        return 0;
+        return kENOENT;
     fs::fat32::DirEntry probe;
     if (!fs::fat32::Fat32LookupPath(v, leaf, &probe))
         return kENOENT;
@@ -134,12 +144,19 @@ i64 DoMknod(u64 user_path, u64 mode, u64 dev)
 // truncate(path, length): shrink/grow a file to `length` bytes.
 i64 DoTruncate(u64 user_path, u64 length)
 {
-    if (!RequireFsWrite(core::CurrentProcess()))
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
         return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char kbuf[64];
     const char* leaf = nullptr;
     if (!CopyAndStripFatPath(user_path, kbuf, leaf))
         return kEFAULT;
+    if (::duetos::security::CanaryCheck(leaf, "truncate"))
+        return kEACCES;
+    if (::duetos::security::PersistenceCheck(leaf, "truncate"))
+        return kEACCES;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;
@@ -161,7 +178,18 @@ i64 DoFtruncate(u64 fd, u64 length)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 2, &acquired))
         return kEBADF;
+    if ((acquired.snapshot.flags & core::Process::kLinuxFdFlagCanary) != 0)
+    {
+        ::duetos::security::CanaryTrip(acquired.snapshot.path, "ftruncate-existing");
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEACCES;
+    }
     if (!RequireFsWrite(p))
+    {
+        core::LinuxFdAcquiredRelease(&acquired);
+        return kEACCES;
+    }
+    if (::duetos::security::PersistenceCheck(acquired.snapshot.path, "ftruncate"))
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEACCES;
@@ -204,8 +232,11 @@ i64 DoFtruncate(u64 fd, u64 length)
 // if the file doesn't exist.
 i64 DoUnlink(u64 user_path)
 {
-    if (!RequireFsWrite(core::CurrentProcess()))
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
         return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char kbuf[64];
     const char* leaf = nullptr;
     if (!CopyAndStripFatPath(user_path, kbuf, leaf))
@@ -230,12 +261,17 @@ i64 DoUnlink(u64 user_path)
 i64 DoMkdir(u64 user_path, u64 mode)
 {
     (void)mode;
-    if (!RequireFsWrite(core::CurrentProcess()))
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
         return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char kbuf[64];
     const char* leaf = nullptr;
     if (!CopyAndStripFatPath(user_path, kbuf, leaf))
         return kEFAULT;
+    if (::duetos::security::CanaryCheck(leaf, "mkdir"))
+        return kEACCES;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;
@@ -255,12 +291,17 @@ i64 DoMkdir(u64 user_path, u64 mode)
 // rmdir(path): remove an empty directory.
 i64 DoRmdir(u64 user_path)
 {
-    if (!RequireFsWrite(core::CurrentProcess()))
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
         return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char kbuf[64];
     const char* leaf = nullptr;
     if (!CopyAndStripFatPath(user_path, kbuf, leaf))
         return kEFAULT;
+    if (::duetos::security::CanaryCheck(leaf, "rmdir"))
+        return kEACCES;
     const auto* v = fs::fat32::Fat32Volume(0);
     if (v == nullptr)
         return kENOENT;
@@ -297,8 +338,11 @@ i64 DoMkdirat(i64 dirfd, u64 user_path, u64 mode)
 // 64 KiB cap, refuses overwrite, regular files only).
 i64 DoRename(u64 user_old, u64 user_new)
 {
-    if (!RequireFsWrite(core::CurrentProcess()))
+    core::Process* p = core::CurrentProcess();
+    if (!RequireFsWrite(p))
         return kEACCES;
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
     char old_buf[64];
     char new_buf[64];
     const char* old_leaf = nullptr;
@@ -402,7 +446,7 @@ i64 DoFaccessat2(i64 dirfd, u64 user_path, u64 mode, u64 flags)
 }
 
 // utimensat(dirfd, path, times, flags): set atime/mtime to
-// nanosecond-precision values. No time-tracking in v0, but mirror
+// nanosecond-precision values. No time-tracking in v0, but mirro
 // utime's path-validation flow so a typo'd path surfaces -ENOENT
 // and a bogus dirfd surfaces -EBADF.
 i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
@@ -413,6 +457,11 @@ i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
     (void)flags;
     if (user_path != 0)
     {
+        core::Process* p = core::CurrentProcess();
+        if (!RequireFsWrite(p))
+            return kEACCES;
+        if (!LinuxFat32MountVisible(p))
+            return kENOENT;
         // path-relative form: validate the target exists when it
         // looks like a FAT32 path.
         char kbuf[64];
@@ -436,6 +485,8 @@ i64 DoUtimensat(i64 dirfd, u64 user_path, u64 user_times, u64 flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || dirfd < 0 || dirfd >= 16)
         return kEBADF;
+    if (!RequireFsWrite(p))
+        return kEACCES;
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     const u64 masked_dirfd = util::MaskedIndex(static_cast<u64>(dirfd), 16);
     core::LinuxFdAcquired acquired{};

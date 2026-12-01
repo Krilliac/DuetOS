@@ -18,6 +18,7 @@
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::win32::registry
 {
@@ -26,7 +27,7 @@ namespace
 {
 
 // Mirrors advapi32.c::RegValue. Sized to the smallest natural
-// kernel layout — `data` borrows the ROM constants below, never
+// kernel layout — `data` borrows the ROM constants below, neve
 // owns. `dword_imm` is the storage backing REG_DWORD/REG_QWORD
 // payloads.
 struct RegValue
@@ -186,7 +187,22 @@ struct SidecarValue
     u8 data[kSidecarDataMax];
 };
 
+constinit sync::SpinLock g_sidecar_lock{};
+constexpr u64 kRegHandleLockShards = 16;
+constinit sync::SpinLock g_reg_handle_locks[kRegHandleLockShards] = {};
 SidecarValue g_sidecar[kSidecarValueCap];
+
+inline sync::SpinLock& RegHandleLock(const core::Process* proc)
+{
+    return g_reg_handle_locks[proc->pid % kRegHandleLockShards];
+}
+
+void ZeroRegBytes(void* dst, u64 bytes)
+{
+    auto* p = static_cast<u8*>(dst);
+    for (u64 i = 0; i < bytes; ++i)
+        p[i] = 0;
+}
 
 inline char AsciiToLower(char c)
 {
@@ -257,22 +273,41 @@ bool CopyUserAsciiPath(u64 user_va, char* out, u64 cap)
 
 i64 OpAllocateSlot(core::Process* proc, const RegKey* key)
 {
-    for (u64 i = 0; i < core::Process::kWin32RegistryCap; ++i)
+    bool full = false;
     {
-        if (!proc->win32_reg_handles[i].in_use)
+        sync::SpinLockGuard guard(RegHandleLock(proc));
+        for (u64 i = 0; i < core::Process::kWin32RegistryCap; ++i)
         {
-            proc->win32_reg_handles[i].in_use = true;
-            proc->win32_reg_handles[i].reg_key = key;
-            return static_cast<i64>(core::Process::kWin32RegistryBase + i);
+            if (!proc->win32_reg_handles[i].in_use)
+            {
+                proc->win32_reg_handles[i].in_use = true;
+                proc->win32_reg_handles[i].reg_key = key;
+                return static_cast<i64>(core::Process::kWin32RegistryBase + i);
+            }
         }
+        full = true;
     }
-    // Per-process registry handle table saturated (32 slots). The
-    // Win32 thunk returns INVALID_HANDLE_VALUE upward; here we
-    // surface the first occurrence so the operator can correlate
-    // against the misbehaving process before subsequent opens
-    // start failing silently.
-    KLOG_ONCE_WARN("subsystems/win32/registry", "per-process registry handle table full");
+    // Emit KLOG strictly outside RegHandleLock to satisfy lock ordering.
+    if (full)
+        KLOG_ONCE_WARN("subsystems/win32/registry", "per-process registry handle table full");
     return -1; // table full
+}
+
+void ReleaseAllocatedSlot(core::Process* proc, i64 handle, const RegKey* key)
+{
+    if (proc == nullptr || handle < 0)
+        return;
+    const u64 raw = static_cast<u64>(handle);
+    if (raw < core::Process::kWin32RegistryBase ||
+        raw >= core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)
+        return;
+    const u64 idx = raw - core::Process::kWin32RegistryBase;
+    sync::SpinLockGuard guard(RegHandleLock(proc));
+    if (proc->win32_reg_handles[idx].in_use && proc->win32_reg_handles[idx].reg_key == key)
+    {
+        proc->win32_reg_handles[idx].in_use = false;
+        proc->win32_reg_handles[idx].reg_key = nullptr;
+    }
 }
 
 const RegKey* SlotForHandle(core::Process* proc, u64 handle)
@@ -283,6 +318,7 @@ const RegKey* SlotForHandle(core::Process* proc, u64 handle)
         return nullptr;
     }
     const u64 idx = handle - core::Process::kWin32RegistryBase;
+    sync::SpinLockGuard guard(RegHandleLock(proc));
     if (!proc->win32_reg_handles[idx].in_use)
     {
         return nullptr;
@@ -454,11 +490,7 @@ i64 DoOpen(arch::TrapFrame* frame)
     }
     if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(out_va), &handle, sizeof(handle)))
     {
-        // Releasing a slot we just allocated keeps the table from
-        // leaking on a copy-to-user fault.
-        const u64 idx = static_cast<u64>(handle) - core::Process::kWin32RegistryBase;
-        proc->win32_reg_handles[idx].in_use = false;
-        proc->win32_reg_handles[idx].reg_key = nullptr;
+        ReleaseAllocatedSlot(proc, handle, key);
         return kNtStatusInvalidParameter;
     }
     return kNtStatusSuccess;
@@ -513,27 +545,53 @@ i64 DoQueryValue(arch::TrapFrame* frame)
         return kNtStatusInvalidParameter;
     }
 
-    // Sidecar first — a prior NtSetValueKey shadows any same-
-    // named static value for as long as the sidecar entry lives.
-    // A tombstoned entry shadows the static value the same way
-    // but reports STATUS_OBJECT_NAME_NOT_FOUND so the caller sees
-    // the deletion.
-    if (const SidecarValue* sv = SidecarFind(key, name_buf); sv != nullptr)
+    bool sc_found = false;
+    bool sc_tombstone = false;
+    u32 sc_type = 0;
+    u32 sc_size = 0;
+    u8 sc_data[kSidecarDataMax] = {};
     {
-        if (sv->tombstone)
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        if (const SidecarValue* sv = SidecarFind(key, name_buf); sv != nullptr)
+        {
+            sc_found = true;
+            sc_tombstone = sv->tombstone;
+            sc_type = sv->type;
+            sc_size = (sv->size <= kSidecarDataMax) ? sv->size : kSidecarDataMax;
+            if (!sc_tombstone && sc_size > 0)
+            {
+                for (u32 i = 0; i < sc_size; ++i)
+                    sc_data[i] = sv->data[i];
+            }
+        }
+    }
+    if (sc_found)
+    {
+        if (sc_tombstone)
             return kNtStatusObjectNameNotFound;
-        const u32 want = sv->size;
+        const u32 want = sc_size;
         if (out_va != 0)
         {
-            const u64 packed = (static_cast<u64>(want) << 32) | static_cast<u64>(sv->type);
+            const u64 packed = (static_cast<u64>(want) << 32) | static_cast<u64>(sc_type);
             if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(out_va), &packed, sizeof(packed)))
+            {
+                ZeroRegBytes(sc_data, sizeof(sc_data));
                 return kNtStatusInvalidParameter;
+            }
         }
         if (buf_va == 0)
+        {
+            ZeroRegBytes(sc_data, sizeof(sc_data));
             return kNtStatusSuccess;
+        }
         if (buf_cap < want)
+        {
+            ZeroRegBytes(sc_data, sizeof(sc_data));
             return kNtStatusBufferTooSmall;
-        if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), sv->data, want))
+        }
+        const bool copied = (want == 0) || duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), sc_data, want);
+        ZeroRegBytes(sc_data, sizeof(sc_data));
+        if (!copied)
             return kNtStatusInvalidParameter;
         return kNtStatusSuccess;
     }
@@ -609,43 +667,44 @@ i64 DoSetValue(arch::TrapFrame* frame)
     if (!CopyUserAsciiPath(name_va, name_buf, sizeof(name_buf)))
         return kNtStatusInvalidParameter;
 
-    SidecarValue* sv = SidecarFind(key, name_buf);
-    if (sv == nullptr)
-    {
-        sv = SidecarAlloc();
-        if (sv == nullptr)
-            return kNtStatusInsufficientResources;
-        // Stamp identity. Name is copied in here; data on the
-        // line below.
-        u32 i = 0;
-        for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
-            sv->name[i] = name_buf[i];
-        sv->name[i] = '\0';
-        sv->key = key;
-        sv->in_use = true;
-    }
-    // A SetValue on a tombstoned name "resurrects" the value (now
-    // pointing at sidecar bytes — the static value stays shadowed
-    // until the sidecar slot is freed).
-    sv->tombstone = false;
-    sv->type = type;
-    sv->size = static_cast<u32>(size);
+    // Stage user payload BEFORE acquiring g_sidecar_lock so a CopyFromUser fault
+    // neither holds a spinlock nor corrupts an existing sidecar entry.
+    u8 staged[kSidecarDataMax] = {};
     if (size > 0)
     {
-        if (!duetos::mm::CopyFromUser(sv->data, reinterpret_cast<const void*>(data_va), size))
+        if (data_va == 0 || !duetos::mm::CopyFromUser(staged, reinterpret_cast<const void*>(data_va), size))
         {
-            // Roll the slot back so a faulting set doesn't leave
-            // a half-stamped sidecar entry shadowing the static
-            // value (which would silently corrupt subsequent
-            // queries).
-            sv->in_use = false;
-            sv->tombstone = false;
-            sv->key = nullptr;
-            sv->name[0] = '\0';
-            sv->size = 0;
+            ZeroRegBytes(staged, sizeof(staged));
             return kNtStatusInvalidParameter;
         }
     }
+
+    {
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        SidecarValue* sv = SidecarFind(key, name_buf);
+        if (sv == nullptr)
+        {
+            sv = SidecarAlloc();
+            if (sv == nullptr)
+            {
+                ZeroRegBytes(staged, sizeof(staged));
+                return kNtStatusInsufficientResources;
+            }
+            u32 i = 0;
+            for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
+                sv->name[i] = name_buf[i];
+            sv->name[i] = '\0';
+            sv->key = key;
+            sv->in_use = true;
+        }
+        sv->tombstone = false;
+        sv->type = type;
+        sv->size = static_cast<u32>(size);
+        for (u32 i = 0; i < size; ++i)
+            sv->data[i] = staged[i];
+        ZeroRegBytes(sv->data + size, kSidecarDataMax - size);
+    }
+    ZeroRegBytes(staged, sizeof(staged));
     RegistryHiveSave();
     return kNtStatusSuccess;
 }
@@ -671,65 +730,62 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     char name_buf[kSidecarNameMax];
     if (!CopyUserAsciiPath(name_va, name_buf, sizeof(name_buf)))
         return kNtStatusInvalidParameter;
-    SidecarValue* sv = SidecarFind(key, name_buf);
-    if (sv != nullptr)
-    {
-        // Already a sidecar entry. If it shadows a static value
-        // we have to leave it occupied as a tombstone so the
-        // shadowing persists across the delete. Otherwise we can
-        // free the slot outright.
-        bool shadows_static = false;
-        for (u32 i = 0; i < key->value_count; ++i)
-        {
-            if (PathEqualCi(key->values[i].name, name_buf))
-            {
-                shadows_static = true;
-                break;
-            }
-        }
-        if (shadows_static)
-        {
-            sv->tombstone = true;
-            sv->type = 0;
-            sv->size = 0;
-        }
-        else
-        {
-            sv->in_use = false;
-            sv->tombstone = false;
-            sv->key = nullptr;
-            sv->name[0] = '\0';
-            sv->size = 0;
-        }
-        RegistryHiveSave();
-        return kNtStatusSuccess;
-    }
-    // No sidecar entry yet — see if the name resolves to a static
-    // value. If so, plant a tombstone so subsequent Query / Enum
-    // calls behave as if the value were genuinely deleted.
-    bool is_static_value = false;
+
+    bool shadows_static = false;
     for (u32 i = 0; i < key->value_count; ++i)
     {
         if (PathEqualCi(key->values[i].name, name_buf))
         {
-            is_static_value = true;
+            shadows_static = true;
             break;
         }
     }
-    if (is_static_value)
+
+    bool mutated = false;
     {
-        SidecarValue* tomb = SidecarAlloc();
-        if (tomb == nullptr)
-            return kNtStatusInsufficientResources;
-        u32 i = 0;
-        for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
-            tomb->name[i] = name_buf[i];
-        tomb->name[i] = '\0';
-        tomb->key = key;
-        tomb->in_use = true;
-        tomb->tombstone = true;
-        tomb->type = 0;
-        tomb->size = 0;
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        SidecarValue* sv = SidecarFind(key, name_buf);
+        if (sv != nullptr)
+        {
+            if (shadows_static)
+            {
+                sv->tombstone = true;
+                sv->type = 0;
+                sv->size = 0;
+                ZeroRegBytes(sv->data, kSidecarDataMax);
+            }
+            else
+            {
+                sv->in_use = false;
+                sv->tombstone = false;
+                sv->key = nullptr;
+                ZeroRegBytes(sv->name, kSidecarNameMax);
+                sv->type = 0;
+                sv->size = 0;
+                ZeroRegBytes(sv->data, kSidecarDataMax);
+            }
+            mutated = true;
+        }
+        else if (shadows_static)
+        {
+            SidecarValue* tomb = SidecarAlloc();
+            if (tomb == nullptr)
+                return kNtStatusInsufficientResources;
+            u32 i = 0;
+            for (; i + 1 < kSidecarNameMax && name_buf[i] != '\0'; ++i)
+                tomb->name[i] = name_buf[i];
+            tomb->name[i] = '\0';
+            tomb->key = key;
+            tomb->in_use = true;
+            tomb->tombstone = true;
+            tomb->type = 0;
+            tomb->size = 0;
+            ZeroRegBytes(tomb->data, kSidecarDataMax);
+            mutated = true;
+        }
+    }
+    if (mutated)
+    {
         RegistryHiveSave();
         return kNtStatusSuccess;
     }
@@ -738,16 +794,15 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
 
 i64 DoFlushKey(arch::TrapFrame* frame)
 {
-    // No on-disk hive; flush is a no-op success. The sidecar
+    // No on-disk hive; flush is a no-op success. The sideca
     // already lives in kernel-resident RAM; "flush" has nothing
     // to do until a real persistence tier lands.
     (void)frame;
     return kNtStatusSuccess;
 }
 
-// True iff `key` has a sidecar tombstone for `name`. Used to
-// skip static values that have been deleted via DoDeleteValue.
-bool StaticValueIsTombstoned(const RegKey* key, const char* name)
+// True iff `key` has a sidecar tombstone for `name`. Caller holds `g_sidecar_lock`.
+bool StaticValueIsTombstonedLocked(const RegKey* key, const char* name)
 {
     for (u32 i = 0; i < kSidecarValueCap; ++i)
     {
@@ -787,62 +842,75 @@ i64 DoEnumerateValue(arch::TrapFrame* frame)
     if (buf_va == 0 || buf_cap < 32)
         return kNtStatusInvalidParameter;
 
-    // Walk the unified (static-then-sidecar) list, skipping
-    // tombstoned entries. Position the caller's `index` against
-    // the surviving (exposed) sequence.
-    u32 visible = 0;
-    for (u32 i = 0; i < key->value_count; ++i)
+    bool found = false;
+    u32 hit_type = 0;
+    u32 hit_size = 0;
+    u32 name_chars = 0;
+    char hit_name[kSidecarNameMax] = {};
+    // Walk the unified list under a single g_sidecar_lock hold so tombstone checks
+    // and sidecar rows observe one consistent state, then CopyToUser after unlock.
     {
-        const RegValue& v = key->values[i];
-        if (StaticValueIsTombstoned(key, v.name))
-            continue;
-        if (visible == index)
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        u32 visible = 0;
+        for (u32 i = 0; i < key->value_count; ++i)
         {
-            u32 name_chars = 0;
-            while (v.name[name_chars] != '\0')
-                ++name_chars;
-            const u64 hdr = 32;
-            if (buf_cap < hdr + name_chars + 1)
-                return kNtStatusBufferTooSmall;
-            u64 packed[4] = {0, 0, 0, 0};
-            packed[0] = (static_cast<u64>(v.type) << 32) | static_cast<u64>(index);
-            packed[1] = (static_cast<u64>(name_chars) << 32) | static_cast<u64>(v.size);
-            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), packed, sizeof(packed)))
-                return kNtStatusInvalidParameter;
-            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr), v.name, name_chars + 1))
-                return kNtStatusInvalidParameter;
-            return kNtStatusSuccess;
+            const RegValue& v = key->values[i];
+            if (StaticValueIsTombstonedLocked(key, v.name))
+                continue;
+            if (visible == index)
+            {
+                while (v.name[name_chars] != '\0' && name_chars + 1 < kSidecarNameMax)
+                {
+                    hit_name[name_chars] = v.name[name_chars];
+                    ++name_chars;
+                }
+                hit_name[name_chars] = '\0';
+                hit_type = v.type;
+                hit_size = v.size;
+                found = true;
+                break;
+            }
+            ++visible;
         }
-        ++visible;
-    }
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
-    {
-        if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
-            continue;
-        if (g_sidecar[i].tombstone)
-            continue;
-        if (visible == index)
+        if (!found)
         {
-            const SidecarValue& sv = g_sidecar[i];
-            u32 name_chars = 0;
-            while (sv.name[name_chars] != '\0')
-                ++name_chars;
-            const u64 hdr = 32;
-            if (buf_cap < hdr + name_chars + 1)
-                return kNtStatusBufferTooSmall;
-            u64 packed[4] = {0, 0, 0, 0};
-            packed[0] = (static_cast<u64>(sv.type) << 32) | static_cast<u64>(index);
-            packed[1] = (static_cast<u64>(name_chars) << 32) | static_cast<u64>(sv.size);
-            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), packed, sizeof(packed)))
-                return kNtStatusInvalidParameter;
-            if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr), sv.name, name_chars + 1))
-                return kNtStatusInvalidParameter;
-            return kNtStatusSuccess;
+            for (u32 i = 0; i < kSidecarValueCap; ++i)
+            {
+                if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
+                    continue;
+                if (g_sidecar[i].tombstone)
+                    continue;
+                if (visible == index)
+                {
+                    const SidecarValue& sv = g_sidecar[i];
+                    while (sv.name[name_chars] != '\0' && name_chars + 1 < kSidecarNameMax)
+                    {
+                        hit_name[name_chars] = sv.name[name_chars];
+                        ++name_chars;
+                    }
+                    hit_name[name_chars] = '\0';
+                    hit_type = sv.type;
+                    hit_size = sv.size;
+                    found = true;
+                    break;
+                }
+                ++visible;
+            }
         }
-        ++visible;
     }
-    // STATUS_NO_MORE_ENTRIES = 0x8000001A. Caller's loop ends.
-    return static_cast<i64>(static_cast<u32>(0x8000001A));
+    if (!found)
+        return static_cast<i64>(static_cast<u32>(0x8000001A)); // STATUS_NO_MORE_ENTRIES
+    const u64 hdr = 32;
+    if (buf_cap < hdr + name_chars + 1)
+        return kNtStatusBufferTooSmall;
+    u64 packed[4] = {0, 0, 0, 0};
+    packed[0] = (static_cast<u64>(hit_type) << 32) | static_cast<u64>(index);
+    packed[1] = (static_cast<u64>(name_chars) << 32) | static_cast<u64>(hit_size);
+    if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va), packed, sizeof(packed)))
+        return kNtStatusInvalidParameter;
+    if (!duetos::mm::CopyToUser(reinterpret_cast<void*>(buf_va + hdr), hit_name, name_chars + 1))
+        return kNtStatusInvalidParameter;
+    return kNtStatusSuccess;
 }
 
 // True iff `candidate` is a direct child path of `parent_path`
@@ -920,17 +988,14 @@ u32 MaxSubkeyNameChars(const RegKey* key)
 }
 
 // Longest value-name + value-data lengths across both the static
-// table and any matching sidecar entries. Backs
-// KEY_FULL_INFORMATION.MaxValueNameLen / MaxValueDataLen. Skips
-// tombstoned static values + tombstone sidecar entries so the
-// reported maxima reflect what enum will actually surface.
-void MaxValueLens(const RegKey* key, u32* max_name_chars, u32* max_data_bytes)
+// table and any matching sidecar entries. Caller holds g_sidecar_lock.
+void MaxValueLensLocked(const RegKey* key, u32* max_name_chars, u32* max_data_bytes)
 {
     u32 best_name = 0;
     u32 best_data = 0;
     for (u32 i = 0; i < key->value_count; ++i)
     {
-        if (StaticValueIsTombstoned(key, key->values[i].name))
+        if (StaticValueIsTombstonedLocked(key, key->values[i].name))
             continue;
         const u32 nl = StrLenAscii(key->values[i].name);
         if (nl > best_name)
@@ -954,15 +1019,22 @@ void MaxValueLens(const RegKey* key, u32* max_name_chars, u32* max_data_bytes)
     *max_data_bytes = best_data;
 }
 
+void MaxValueLens(const RegKey* key, u32* max_name_chars, u32* max_data_bytes)
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_sidecar_lock);
+    MaxValueLensLocked(key, max_name_chars, max_data_bytes);
+    sync::SpinLockRelease(g_sidecar_lock, flags);
+}
+
 // Report subkey_count + value_count + max-name / max-value
 // lengths. Output layout (40 bytes when buf_cap permits, else
 // truncated to 16 for backwards-compatibility):
 //
 //   [0..8)   subkey_count (u64) — direct children in static tree
-//   [8..16)  value_count  (u64) — static + matching sidecar
+//   [8..16)  value_count  (u64) — static + matching sideca
 //   [16..24) max_subkey_name_chars (u64)
-//   [24..32) max_value_name_chars  (u64) — across static + sidecar
-//   [32..40) max_value_data_bytes  (u64) — across static + sidecar
+//   [24..32) max_value_name_chars  (u64) — across static + sideca
+//   [32..40) max_value_data_bytes  (u64) — across static + sideca
 //
 // User-side ntdll thunk maps these onto KEY_FULL_INFORMATION's
 // SubKeys / Values / MaxNameLen / MaxValueNameLen / MaxValueDataLen.
@@ -979,23 +1051,24 @@ i64 DoQueryKey(arch::TrapFrame* frame)
         return kNtStatusInvalidHandle;
     if (buf_va == 0 || buf_cap < 16)
         return kNtStatusInvalidParameter;
-    // Visible sidecar entries (not tombstones) AND visible static
-    // values (those without a matching tombstone). The exposed
-    // total drives the caller's enumeration loop.
+    // Snapshot visible counts + max lengths under one lock hold.
     u32 sidecar_count = 0;
     u32 tombstone_count = 0;
-    for (u32 i = 0; i < kSidecarValueCap; ++i)
-    {
-        if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
-            continue;
-        if (g_sidecar[i].tombstone)
-            ++tombstone_count;
-        else
-            ++sidecar_count;
-    }
     u32 max_value_name_chars = 0;
     u32 max_value_data_bytes = 0;
-    MaxValueLens(key, &max_value_name_chars, &max_value_data_bytes);
+    {
+        sync::SpinLockGuard guard(g_sidecar_lock);
+        for (u32 i = 0; i < kSidecarValueCap; ++i)
+        {
+            if (!g_sidecar[i].in_use || g_sidecar[i].key != key)
+                continue;
+            if (g_sidecar[i].tombstone)
+                ++tombstone_count;
+            else
+                ++sidecar_count;
+        }
+        MaxValueLensLocked(key, &max_value_name_chars, &max_value_data_bytes);
+    }
 
     const u32 visible_static = (key->value_count >= tombstone_count) ? (key->value_count - tombstone_count) : 0;
 
@@ -1175,6 +1248,7 @@ bool ReleaseHandleForCurrentProcess(u64 handle)
         return false;
     }
     const u64 idx = handle - core::Process::kWin32RegistryBase;
+    sync::SpinLockGuard guard(RegHandleLock(proc));
     if (!proc->win32_reg_handles[idx].in_use)
     {
         return false;
@@ -1327,7 +1401,7 @@ void RegistrySelfTest()
         fail("IsDirectChild: same path incorrectly flagged as direct child");
 
     // Max-name walkers — used by KEY_FULL_INFORMATION.MaxNameLen +
-    // MaxValueNameLen + MaxValueDataLen so callers can size their
+    // MaxValueNameLen + MaxValueDataLen so callers can size thei
     // RegEnumKey / RegEnumValue buffers without a probe pass.
     if (MaxSubkeyNameChars(ms_hklm) != 10 /* "Windows NT" */)
         fail("MaxSubkeyNameChars under HKLM\\Software\\Microsoft should be 10");
@@ -1391,15 +1465,16 @@ bool SidecarSnapshotAt(u32 idx, HiveSnapshot* out)
     {
         return false;
     }
+    sync::SpinLockGuard guard(g_sidecar_lock);
     const SidecarValue& sv = g_sidecar[idx];
     out->active = sv.in_use;
     out->tombstone = sv.tombstone;
     out->root = (sv.key != nullptr) ? sv.key->root : 0ULL;
     out->type = sv.type;
-    out->size = sv.size;
+    out->size = (sv.size <= sizeof(out->data)) ? sv.size : static_cast<u32>(sizeof(out->data));
     CopyAscii(out->path, sizeof(out->path), (sv.key != nullptr) ? sv.key->path : "");
     CopyAscii(out->name, sizeof(out->name), sv.name);
-    const u32 dlen = (sv.size <= sizeof(out->data)) ? sv.size : static_cast<u32>(sizeof(out->data));
+    const u32 dlen = out->size;
     for (u32 i = 0; i < dlen; ++i)
     {
         out->data[i] = sv.data[i];
@@ -1425,6 +1500,7 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
         // whole load.
         return false;
     }
+    sync::SpinLockGuard guard(g_sidecar_lock);
     SidecarValue* sv = SidecarFind(key, in->name);
     if (sv == nullptr)
     {
@@ -1434,35 +1510,38 @@ bool SidecarRestoreOne(const HiveSnapshot* in)
             return false;
         }
     }
+    const u32 dlen = (in->size <= kSidecarDataMax) ? in->size : kSidecarDataMax;
     sv->in_use = true;
     sv->tombstone = in->tombstone;
     sv->key = key;
     sv->type = in->type;
-    sv->size = in->size;
+    sv->size = in->tombstone ? 0 : dlen;
     u32 i = 0;
     for (; i + 1 < kSidecarNameMax && in->name[i] != '\0'; ++i)
     {
         sv->name[i] = in->name[i];
     }
     sv->name[i] = '\0';
-    const u32 dlen = (in->size <= kSidecarDataMax) ? in->size : kSidecarDataMax;
-    for (u32 k = 0; k < dlen; ++k)
+    for (u32 k = 0; k < sv->size; ++k)
     {
         sv->data[k] = in->data[k];
     }
+    ZeroRegBytes(sv->data + sv->size, kSidecarDataMax - sv->size);
     return true;
 }
 
 void SidecarReset()
 {
+    sync::SpinLockGuard guard(g_sidecar_lock);
     for (u32 i = 0; i < kSidecarValueCap; ++i)
     {
         g_sidecar[i].in_use = false;
         g_sidecar[i].tombstone = false;
         g_sidecar[i].key = nullptr;
-        g_sidecar[i].name[0] = '\0';
+        ZeroRegBytes(g_sidecar[i].name, kSidecarNameMax);
         g_sidecar[i].type = 0;
         g_sidecar[i].size = 0;
+        ZeroRegBytes(g_sidecar[i].data, kSidecarDataMax);
     }
 }
 

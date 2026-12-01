@@ -100,7 +100,7 @@ bool PolicyOn(const ProcessCustomState* s, u64 bit)
     return s != nullptr && (__atomic_load_n(&s->policy, __ATOMIC_ACQUIRE) & bit) != 0;
 }
 
-// Find the wait-graph slot for a given waiter task id, or
+// Find the wait-graph slot for a given waiter task id, o
 // kWaitGraphCap if none. Caller must hold g_custom_lock.
 u32 FindWaitEdge(u64 waiter_tid)
 {
@@ -884,9 +884,15 @@ void DoCustom(arch::TrapFrame* frame)
         // rsi = new system-default mask. Affects every PROCESS
         // SPAWNED AFTER this call — already-running processes
         // keep whatever they were started with (unless they
-        // call SetPolicy themselves). Privileged in spirit;
-        // currently any process can flip it. A future revision
-        // gates on a capability bit.
+        // call SetPolicy themselves). Gated on kCapDebug so
+        // unprivileged sandboxed processes cannot tamper with
+        // system-wide launch diagnostics policy.
+        if (!core::ProcessHasCap(proc, core::kCapDebug))
+        {
+            core::RecordSandboxDenial(core::kCapDebug);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
         const u64 old = GetSystemDefaultPolicy();
         SetSystemDefaultPolicy(frame->rsi);
         arch::SerialWrite("[w32-custom] system-default 0x");

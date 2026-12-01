@@ -27,16 +27,27 @@ using namespace internal;
 
 VkResult VkCreateDuetSurfaceKHR(VkInstance inst, VkSurfaceKHR* out)
 {
-    if (!HandleInRange(inst, kInstanceBase) || !PoolIsLive(g_instance_pool, SlotOf(inst, kInstanceBase)))
-        return VkResult::ErrorInitializationFailed;
     const auto di = drivers::video::Query();
     if (!di.available)
         return VkResult::ErrorInitializationFailed; // no framebuffer to attach to
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(inst, kInstanceBase) ||
+        !PoolIsLiveForCaller(g_instance_pool, SlotOf(inst, kInstanceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_surface_pool, &slot))
+    if (!PoolAlloc(g_surface_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkSurfaceKHR handle = HandleFor(kSurfaceBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kSurfaceBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -45,7 +56,12 @@ void VkDestroySurfaceKHR(VkInstance inst, VkSurfaceKHR surface)
     (void)inst;
     if (surface == 0 || !HandleInRange(surface, kSurfaceBase))
         return;
-    (void)PoolFree(g_surface_pool, SlotOf(surface, kSurfaceBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(surface, kSurfaceBase);
+    if (PoolIsLiveForCaller(g_surface_pool, slot, caller))
+        (void)PoolFree(g_surface_pool, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice phys, VkSurfaceKHR surface,
@@ -53,9 +69,14 @@ VkResult VkGetPhysicalDeviceSurfaceCapabilitiesKHR(VkPhysicalDevice phys, VkSurf
 {
     if (out == nullptr)
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(surface, kSurfaceBase) || !PoolIsLive(g_surface_pool, SlotOf(surface, kSurfaceBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = HandleInRange(phys, kPhysDevBase) &&
+                    PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller) &&
+                    HandleInRange(surface, kSurfaceBase) &&
+                    PoolIsLiveForCaller(g_surface_pool, SlotOf(surface, kSurfaceBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     const auto di = drivers::video::Query();
     *out = VkSurfaceCapabilitiesKHR{};
@@ -77,9 +98,14 @@ VkResult VkGetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDevice phys, VkSurfaceKH
 {
     if (count == nullptr)
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(surface, kSurfaceBase) || !PoolIsLive(g_surface_pool, SlotOf(surface, kSurfaceBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = HandleInRange(phys, kPhysDevBase) &&
+                    PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller) &&
+                    HandleInRange(surface, kSurfaceBase) &&
+                    PoolIsLiveForCaller(g_surface_pool, SlotOf(surface, kSurfaceBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     if (formats == nullptr)
     {
@@ -99,9 +125,14 @@ VkResult VkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice phys, VkSurf
 {
     if (count == nullptr)
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(surface, kSurfaceBase) || !PoolIsLive(g_surface_pool, SlotOf(surface, kSurfaceBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = HandleInRange(phys, kPhysDevBase) &&
+                    PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller) &&
+                    HandleInRange(surface, kSurfaceBase) &&
+                    PoolIsLiveForCaller(g_surface_pool, SlotOf(surface, kSurfaceBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     if (modes == nullptr)
     {
@@ -118,18 +149,32 @@ VkResult VkGetPhysicalDeviceSurfacePresentModesKHR(VkPhysicalDevice phys, VkSurf
 VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_count, VkExtent2D extent,
                               VkSwapchainKHR* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(surface, kSurfaceBase) || !PoolIsLive(g_surface_pool, SlotOf(surface, kSurfaceBase)))
-        return VkResult::ErrorInitializationFailed;
     if (min_image_count < 2)
         min_image_count = 2;
     if (min_image_count > kMaxSwapchainImages)
         return VkResult::ErrorOutOfHostMemory;
+    const u64 caller = CurrentOwnerPid();
+    if (caller != 0)
+        return VkResult::ErrorInitializationFailed; // scanout swapchains are kernel-only
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    if (!HandleInRange(surface, kSurfaceBase) ||
+        !PoolIsLiveForCaller(g_surface_pool, SlotOf(surface, kSurfaceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
 
     u32 sc_slot = 0;
-    if (!PoolAlloc(g_swapchain_pool, &sc_slot))
+    if (!PoolAlloc(g_swapchain_pool, &sc_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     auto& rec = g_swapchain_data[sc_slot];
     rec = SwapchainRecord{};
     rec.surface = surface;
@@ -138,26 +183,32 @@ VkResult VkCreateSwapchainKHR(VkDevice dev, VkSurfaceKHR surface, u32 min_image_
     rec.next_image = 0;
     rec.image_acquired = false;
 
-    // Allocate scanout-backed images for each swapchain slot.  If
-    // image-pool allocation fails partway, roll back so the
-    // swapchain handle is never visible with partial backing.
     for (u32 i = 0; i < min_image_count; ++i)
     {
         u32 img_slot = 0;
-        if (!PoolAlloc(g_image_pool, &img_slot))
+        if (!PoolAlloc(g_image_pool, &img_slot, caller))
         {
             for (u32 j = 0; j < i; ++j)
-                (void)PoolFree(g_image_pool, SlotOf(rec.images[j], kImageBase));
+            {
+                const u32 rslot = SlotOf(rec.images[j], kImageBase);
+                g_image_data[rslot] = ImageRecord{};
+                (void)PoolFree(g_image_pool, rslot);
+            }
+            rec = SwapchainRecord{};
             (void)PoolFree(g_swapchain_pool, sc_slot);
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorOutOfHostMemory;
         }
+        g_image_data[img_slot] = ImageRecord{};
         g_image_data[img_slot].extent = VkExtent3D{extent.width, extent.height, 1};
         g_image_data[img_slot].flags = kImageScanoutBacked;
         g_image_data[img_slot].memory_bound = true; // implicit-bound for swapchain images
         rec.images[i] = HandleFor(kImageBase, img_slot);
     }
+    const VkSwapchainKHR handle = HandleFor(kSwapchainBase, sc_slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kSwapchainBase, sc_slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -166,37 +217,56 @@ void VkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR sc)
     (void)dev;
     if (sc == 0 || !HandleInRange(sc, kSwapchainBase))
         return;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(sc, kSwapchainBase);
-    if (!PoolIsLive(g_swapchain_pool, slot))
+    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return;
+    }
     auto& rec = g_swapchain_data[slot];
     for (u32 i = 0; i < rec.image_count; ++i)
     {
         if (HandleInRange(rec.images[i], kImageBase))
-            (void)PoolFree(g_image_pool, SlotOf(rec.images[i], kImageBase));
+        {
+            const u32 islot = SlotOf(rec.images[i], kImageBase);
+            g_image_data[islot] = ImageRecord{};
+            (void)PoolFree(g_image_pool, islot);
+        }
     }
-    rec.image_count = 0;
+    rec = SwapchainRecord{};
     (void)PoolFree(g_swapchain_pool, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR sc, u32* count, VkImage* images)
 {
     (void)dev;
-    if (count == nullptr)
+    if (count == nullptr || !HandleInRange(sc, kSwapchainBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(sc, kSwapchainBase) || !PoolIsLive(g_swapchain_pool, SlotOf(sc, kSwapchainBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(sc, kSwapchainBase);
+    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_swapchain_data[SlotOf(sc, kSwapchainBase)];
+    }
+    const auto& rec = g_swapchain_data[slot];
     if (images == nullptr)
     {
         *count = rec.image_count;
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::Success;
     }
     const u32 give = (*count < rec.image_count) ? *count : rec.image_count;
     for (u32 i = 0; i < give; ++i)
         images[i] = rec.images[i];
+    const u32 total = rec.image_count;
+    sync::SpinLockRelease(g_vk_lock, flags);
     *count = give;
-    return (give < rec.image_count) ? VkResult::Incomplete : VkResult::Success;
+    return (give < total) ? VkResult::Incomplete : VkResult::Success;
 }
 
 VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, VkSemaphore signal_semaphore,
@@ -204,49 +274,65 @@ VkResult VkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR sc, u64 timeout_ns, 
 {
     (void)dev;
     (void)timeout_ns;
-    if (image_index_out == nullptr)
+    if (image_index_out == nullptr || !HandleInRange(sc, kSwapchainBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(sc, kSwapchainBase) || !PoolIsLive(g_swapchain_pool, SlotOf(sc, kSwapchainBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(sc, kSwapchainBase);
+    if (!PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_swapchain_data[SlotOf(sc, kSwapchainBase)];
+    }
+    auto& rec = g_swapchain_data[slot];
     if (rec.image_count == 0)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorDeviceLost;
+    }
     rec.acquired_index = rec.next_image;
     rec.next_image = (rec.next_image + 1) % rec.image_count;
     rec.image_acquired = true;
-    *image_index_out = rec.acquired_index;
+    const u32 acquired = rec.acquired_index;
     ++g_swapchain_acquires;
-    // The spec's contract: when the image becomes "available for
-    // rendering", the caller-supplied semaphore + fence are
-    // signalled. v0 swapchain images are always immediately
-    // available (one frame in flight; no real present-engine wait),
-    // so we signal both here. A real-GPU backend would defer these
-    // signals to the page-flip-completion event.
-    if (signal_semaphore != 0)
-        (void)internal::SignalSemaphoreInternal(signal_semaphore);
     if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
     {
         const u32 fslot = SlotOf(signal_fence, kFenceBase);
-        if (PoolIsLive(g_fence_pool, fslot))
+        if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
             g_fence_data[fslot].signalled = true;
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
+    *image_index_out = acquired;
+    if (signal_semaphore != 0)
+        (void)internal::SignalSemaphoreInternal(signal_semaphore);
     return VkResult::Success;
 }
 
 VkResult VkQueuePresentKHR(VkQueue q, VkSwapchainKHR sc, u32 image_index)
 {
-    if (!HandleInRange(q, kQueueBase) || !PoolIsLive(g_queue_pool, SlotOf(q, kQueueBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(q, kQueueBase) || !PoolIsLiveForCaller(g_queue_pool, SlotOf(q, kQueueBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(sc, kSwapchainBase) || !PoolIsLive(g_swapchain_pool, SlotOf(sc, kSwapchainBase)))
+    }
+    const u32 slot = SlotOf(sc, kSwapchainBase);
+    if (!HandleInRange(sc, kSwapchainBase) || !PoolIsLiveForCaller(g_swapchain_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_swapchain_data[SlotOf(sc, kSwapchainBase)];
-    if (image_index >= rec.image_count)
+    }
+    auto& rec = g_swapchain_data[slot];
+    if (image_index >= rec.image_count || !rec.image_acquired || rec.acquired_index != image_index)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!rec.image_acquired || rec.acquired_index != image_index)
-        return VkResult::ErrorInitializationFailed; // present without acquire == bug
+    }
     rec.image_acquired = false;
-    drivers::video::FramebufferPresent();
     ++g_swapchain_presents;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    drivers::video::FramebufferPresent();
     return VkResult::Success;
 }
 

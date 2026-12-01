@@ -1,7 +1,7 @@
 /*
  * DuetOS — Linux-subsystem ring-3 smoke probes: implementation.
  *
- * Companion to ring3_smoke.h (Linux subsystem) — see there for
+ * Companion to ring3_smoke.h (Linux subsystem) — see there fo
  * the per-probe contract.
  *
  * WHAT
@@ -545,8 +545,10 @@ void SpawnRing3LinuxFileSmoke()
     AddressSpaceMapUserPage(as, stack_va, stack_frame,
                             mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute);
 
-    Process* proc = ProcessCreate("linux-file-smoke", as, core::CapSetEmpty(), fs::RamfsSandboxRoot(), code_va,
-                                  stack_va, core::kTickBudgetSandbox);
+    core::CapSet file_caps = core::CapSetEmpty();
+    core::CapSetAdd(file_caps, core::kCapFsRead);
+    Process* proc = ProcessCreate("linux-file-smoke", as, file_caps, fs::RamfsTrustedRoot(), code_va, stack_va,
+                                  core::kTickBudgetSandbox);
     if (proc == nullptr)
     {
         core::DebugPanicOrWarn("linux/smoke", "ProcessCreate failed");
@@ -577,7 +579,7 @@ void SpawnRing3LinuxFileSmoke()
 //
 // HELLO.TXT lives in the FAT32 sandbox volume and contains the
 // 17-byte ASCII string "hello from fat32\n" (verified by
-// fs/fat32 self-test). If the mmap path works the operator
+// fs/fat32 self-test). If the mmap path works the operato
 // sees that exact line on the serial console; the kernel-side
 // `[linux] mmap file fd=…` line confirms the kernel went down
 // the new file-backed branch instead of the anonymous one.
@@ -741,8 +743,10 @@ void SpawnRing3LinuxMmapSmoke()
     AddressSpaceMapUserPage(as, stack_va, stack_frame,
                             mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute);
 
-    Process* proc = ProcessCreate("linux-mmap-smoke", as, core::CapSetEmpty(), fs::RamfsSandboxRoot(), code_va,
-                                  stack_va, core::kTickBudgetSandbox);
+    core::CapSet mmap_caps = core::CapSetEmpty();
+    core::CapSetAdd(mmap_caps, core::kCapFsRead);
+    Process* proc = ProcessCreate("linux-mmap-smoke", as, mmap_caps, fs::RamfsTrustedRoot(), code_va, stack_va,
+                                  core::kTickBudgetSandbox);
     if (proc == nullptr)
     {
         core::DebugPanicOrWarn("linux/smoke", "ProcessCreate failed");
@@ -822,7 +826,7 @@ void SpawnSynfsElf()
     core::CapSetAdd(caps, core::kCapFsRead);
     core::CapSetAdd(caps, core::kCapFsWrite);
     const u64 pid = core::SpawnElfLinux("synfs", fs::generated::kBinSynfsElfBytes, fs::generated::kBinSynfsElfBytes_len,
-                                        caps, fs::RamfsSandboxRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
+                                        caps, fs::RamfsTrustedRoot(), /*frame_budget=*/32, core::kTickBudgetSandbox);
     if (pid == 0)
     {
         arch::SerialWrite("[linux] SpawnElfLinux FAILED for synfs\n");
@@ -875,7 +879,7 @@ void SpawnSynfullElf()
     // scheduler will kill the slot and the boot log will say so.
     const u64 pid =
         core::SpawnElfLinux("synfull", fs::generated::kBinSynfullElfBytes, fs::generated::kBinSynfullElfBytes_len, caps,
-                            fs::RamfsSandboxRoot(), /*frame_budget=*/64, core::kTickBudgetSandbox * 4);
+                            fs::RamfsTrustedRoot(), /*frame_budget=*/64, core::kTickBudgetSandbox * 4);
     if (pid == 0)
     {
         arch::SerialWrite("[linux] SpawnElfLinux FAILED for synfull\n");
@@ -974,7 +978,7 @@ void SpawnRing3LinuxTranslateSmoke()
 // (Fat32AppendAtPath), closes, exits with distinctive code 0x52.
 // The on-boot success signal is the exit_group log line:
 //   [linux] exit_group status=0x52
-// Any failure (open fail, lseek reject, short-write) either
+// Any failure (open fail, lseek reject, short-write) eithe
 // doesn't reach exit_group or exits with a different path.
 //
 // Deliberately avoids a final write(1, "extended\n", ...) — the
@@ -1183,8 +1187,11 @@ void SpawnRing3LinuxExtendSmoke()
     AddressSpaceMapUserPage(as, code_va, code_frame, mm::kPagePresent | mm::kPageUser);
     AddressSpaceMapUserPage(as, stack_va, stack_frame,
                             mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute);
-    Process* proc = ProcessCreate("linux-extend-smoke", as, core::CapSetEmpty(), fs::RamfsSandboxRoot(), code_va,
-                                  stack_va, core::kTickBudgetSandbox);
+    core::CapSet extend_caps = core::CapSetEmpty();
+    core::CapSetAdd(extend_caps, core::kCapFsRead);
+    core::CapSetAdd(extend_caps, core::kCapFsWrite);
+    Process* proc = ProcessCreate("linux-extend-smoke", as, extend_caps, fs::RamfsTrustedRoot(), code_va, stack_va,
+                                  core::kTickBudgetSandbox);
     if (proc == nullptr)
     {
         core::DebugPanicOrWarn("linux/smoke", "ProcessCreate failed");

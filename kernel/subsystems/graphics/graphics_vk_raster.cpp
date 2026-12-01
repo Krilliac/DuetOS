@@ -9,7 +9,7 @@
  *
  * What this paints (v1.2):
  *   - Triangles, lines, and points emitted by `vkCmdDraw` and
- *     `vkCmdDrawIndexed` against either a scanout-backed render
+ *     `vkCmdDrawIndexed` against either a scanout-backed rende
  *     target (pixels land in the live framebuffer) or an
  *     image-backed render target (a non-scanout VkImage bound to
  *     host-visible memory in the default BGRA8 format — pixels
@@ -17,7 +17,7 @@
  *     back-buffer path).
  *   - Topologies: PointList (0), LineList (1), LineStrip (2),
  *     TriangleList (3), TriangleStrip (4), TriangleFan (5).
- *   - Per-vertex colour interpolation (Gouraud shading) for
+ *   - Per-vertex colour interpolation (Gouraud shading) fo
  *     triangles via integer barycentric weights. Lines and
  *     points are flat-shaded with the first vertex's colour.
  *   - Per-pixel alpha when the interpolated alpha is < 0xFF —
@@ -29,7 +29,7 @@
  *     orientation matches the cull selection before bbox walk.
  *   - Software 16-bit depth buffer when the vertex format is
  *     v1 and `vkCmdSetDepthTestEnable` is on; Z is
- *     interpolated barycentrically and compared per
+ *     interpolated barycentrically and compared pe
  *     `vkCmdSetDepthCompareOp`.
  *
  * Vertex formats (selected by `vkCmdSetVertexFormatDuet`):
@@ -123,7 +123,7 @@ inline void TargetPutPixel(const RasterTarget& t, u32 x, u32 y, u32 rgb)
         t.base[static_cast<u64>(y) * t.w + x] = 0xFF000000u | rgb;
 }
 
-// Src-over blend. Mirrors FramebufferBlendPixel's integer
+// Src-over blend. Mirrors FramebufferBlendPixel's intege
 // arithmetic so the two target kinds shade identically.
 inline void TargetBlendPixel(const RasterTarget& t, u32 x, u32 y, u32 argb)
 {
@@ -250,7 +250,7 @@ bool FetchVertex(const u8* vb_base, u64 vb_size, u64 vertex_index, u32 vertex_fo
 
 // Map signed i16 depth (z_raw in [-32768, 32767]) to a u16 unorm
 // depth value where 0 = nearest and 65535 = farthest. The map is
-// `unorm = z_raw + 32768`, which preserves ordering (smaller
+// `unorm = z_raw + 32768`, which preserves ordering (smalle
 // z_raw = smaller unorm = closer).
 inline u32 EncodeDepthU16(i32 z_raw)
 {
@@ -357,7 +357,7 @@ void RasterizePoint(const VertexV0& v, const RasterState& st, const RasterTarget
 }
 
 // Paint a line from v0 to v1 using DDA / Bresenham at 1-pixel
-// thickness. Honours scissor; flat-shaded with v0's colour
+// thickness. Honours scissor; flat-shaded with v0's colou
 // (line endpoint interpolation isn't needed for v0). Each plotted
 // pixel goes through the alpha-aware writer like points do.
 void RasterizeLine(const VertexV0& v0, const VertexV0& v1, const RasterState& st, const RasterTarget& tgt)
@@ -447,7 +447,7 @@ bool TriangleCulled(i64 area2, const RasterState& st)
     if (st.cull_mode == kCullBoth)
         return true;
     // Sign of `area2` decides screen-space orientation:
-    //   area2 > 0  -> the (v0, v1, v2) order is CCW in framebuffer
+    //   area2 > 0  -> the (v0, v1, v2) order is CCW in framebuffe
     //                 coordinates (Y-down).
     //   area2 < 0  -> CW.
     // VkFrontFace::CounterClockwise (0): CCW is front.
@@ -581,17 +581,15 @@ bool FetchIndex(const RasterState& st, u32 index_pos, u32& out)
 {
     if (!st.has_index_buffer)
         return false;
-    if (!HandleInRange(st.index_buffer, kBufferBase) ||
-        !PoolIsLive(g_buffer_pool, SlotOf(st.index_buffer, kBufferBase)))
+    BufferRecord ib{};
+    if (!SnapshotBufferRecord(st.index_buffer, CurrentOwnerPid(), &ib) || ib.backing == nullptr)
         return false;
-    const auto& ib = g_buffer_data[SlotOf(st.index_buffer, kBufferBase)];
-    if (ib.backing == nullptr)
-        return false;
-    const u8* base = static_cast<const u8*>(ib.backing) + st.index_offset;
     const u64 stride = (st.index_type == VkIndexType::Uint32) ? 4u : 2u;
     const u64 byte_off = static_cast<u64>(index_pos) * stride;
-    if (st.index_offset + byte_off + stride > ib.size)
+    if (st.index_offset > ib.size || stride > ib.size - st.index_offset ||
+        byte_off > ib.size - st.index_offset - stride)
         return false;
+    const u8* base = static_cast<const u8*>(ib.backing) + st.index_offset;
     if (stride == 2u)
     {
         out = static_cast<u32>(base[byte_off]) | (static_cast<u32>(base[byte_off + 1]) << 8);
@@ -608,15 +606,15 @@ bool FetchIndex(const RasterState& st, u32 index_pos, u32& out)
 // Resolve the bound render-target image into a RasterTarget.
 // Scanout-backed images paint the live framebuffer. Non-scanout
 // images paint their host-visible backing — but only in the
-// default BGRA8 format (0), where one texel is one u32; other
+// default BGRA8 format (0), where one texel is one u32; othe
 // formats have no defined paint layout here.
 // GAP: image-backed targets are BGRA8-only — revisit when an
 // off-screen caller renders to an R8/R16/SFLOAT image.
 bool ResolveRenderTarget(const RasterState& st, RasterTarget& out)
 {
-    if (!HandleInRange(st.rt_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(st.rt_image, kImageBase)))
+    ImageRecord img{};
+    if (!SnapshotImageRecord(st.rt_image, CurrentOwnerPid(), &img))
         return false;
-    const auto& img = g_image_data[SlotOf(st.rt_image, kImageBase)];
     if ((img.flags & kImageScanoutBacked) != 0u)
     {
         out.scanout = true;
@@ -640,11 +638,8 @@ bool ResolveRenderTarget(const RasterState& st, RasterTarget& out)
 
 bool ResolveVertexBuffer(const RasterState& st, const u8*& base_out, u64& size_out)
 {
-    if (!HandleInRange(st.vertex_buffer, kBufferBase) ||
-        !PoolIsLive(g_buffer_pool, SlotOf(st.vertex_buffer, kBufferBase)))
-        return false;
-    const auto& vb = g_buffer_data[SlotOf(st.vertex_buffer, kBufferBase)];
-    if (vb.backing == nullptr)
+    BufferRecord vb{};
+    if (!SnapshotBufferRecord(st.vertex_buffer, CurrentOwnerPid(), &vb) || vb.backing == nullptr)
         return false;
     if (st.vertex_offset > vb.size)
         return false;
@@ -699,7 +694,11 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         // wrong-topology slice is observable.
         return;
     }
-    g_triangles_drawn += tri_count;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        g_triangles_drawn += tri_count;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
 
     RasterTarget tgt{};
     if (!ResolveRenderTarget(st, tgt))
@@ -773,7 +772,7 @@ void RasterizeDuetDraw(const RasterState& st, u32 first_vertex, u32 vertex_count
         {
             // Every triangle shares two vertices with the previous;
             // odd-indexed triangles flip winding via index swap so
-            // the visible winding stays consistent. v0's rasterizer
+            // the visible winding stays consistent. v0's rasterize
             // doesn't enforce winding (it paints both sides), so
             // the swap is here for spec accuracy and to keep the
             // gouraud weights consistent.
@@ -832,7 +831,11 @@ void RasterizeDuetDrawIndexed(const RasterState& st, u32 first_index, u32 index_
     default:
         return;
     }
-    g_triangles_drawn += tri_count;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        g_triangles_drawn += tri_count;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
 
     RasterTarget tgt{};
     if (!ResolveRenderTarget(st, tgt))
