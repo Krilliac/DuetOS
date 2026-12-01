@@ -87,6 +87,7 @@ struct Volume
     u32 data_start_sector; // LBA (within the partition) of cluster 2
     u32 volume_id;         // BS_VolID serial (BPB offset 67)
     char volume_label[12]; // BS_VolLab (BPB offset 71, 11 bytes), NUL-terminated
+    bool read_only;        // true for opt-in foreign interop mounts (writes refused)
     u32 root_entry_count;  // filled count of root_entries below
     DirEntry root_entries[kMaxDirEntries];
 };
@@ -101,12 +102,33 @@ struct Volume
 /// (returns false).
 bool Fat32VolumeIsDuetOsOwned(const Volume* v);
 
-/// Probe a block-device handle for a FAT32 volume. On success:
-/// fills the volume registry, logs one summary line + one line per
-/// root-dir entry, and writes `*out_index` with the new volume
-/// slot. On any failure (bad BPB, unsupported geometry, I/O error)
-/// returns false and logs a diagnostic.
+/// True iff `v` is null or was mounted strictly read-only (e.g. via
+/// `Fat32MountForeignReadOnly`). Every mutating FAT32 entry point
+/// refuses volumes where this is true.
+bool Fat32VolumeIsReadOnly(const Volume* v);
+
+/// Probe a block-device handle for a DuetOS-owned FAT32 volume. On
+/// success: validates BPB geometry (`ValidateGeometry`), verifies
+/// `Fat32VolumeIsDuetOsOwned`, fills the volume registry, registers
+/// the partition with `BlockOwnedRegionAdd`, logs one summary line +
+/// one line per root-dir entry, and writes `*out_index` with the new
+/// volume slot. On any failure (bad BPB, unsupported geometry, foreign
+/// volume, I/O error) returns false and logs a diagnostic.
 bool Fat32Probe(u32 block_handle, u32* out_index);
+
+/// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
+/// volume (e.g. Windows ESP, Linux FAT, removable USB media) for
+/// interop reading. Deliberately bypasses the DuetOS ownership-marker
+/// gate while preserving full geometry validation (`ValidateGeometry`):
+///   - Always registers at a volume slot >= 1 (NEVER slot 0, even when
+///     slot 0 is empty), so `Fat32Volume(0)` can never resolve to a
+///     foreign partition.
+///   - Marks `Volume::read_only = true` so every FAT32 write/create/
+///     delete/truncate/mkdir/rmdir/rename/trim entry point refuses it.
+///   - Never calls `BlockOwnedRegionAdd`, keeping the block-layer
+///     owned-write chokepoint closed on the foreign partition.
+/// Returns true and writes `*out_index` (>= 1) on success.
+bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index);
 
 u32 Fat32VolumeCount();
 const Volume* Fat32Volume(u32 index);

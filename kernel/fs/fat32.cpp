@@ -40,6 +40,7 @@
 #include "diag/kdbg.h"
 #include "diag/log_names.h"
 #include "drivers/storage/block.h"
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "log/klog.h"
 #include "sched/sched.h"
@@ -165,11 +166,9 @@ bool ReadSector(u32 handle, u64 lba)
 // bigger buffer.
 bool ReadCluster(const Volume& v, u32 cluster)
 {
-    if (cluster < 2)
+    if (cluster < 2 || !ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     const u64 lba = v.data_start_sector + u64(cluster - 2) * v.sectors_per_cluster;
-    if (v.sectors_per_cluster > sizeof(g_scratch) / 512)
-        return false;
     return drivers::storage::BlockDeviceRead(v.block_handle, lba, v.sectors_per_cluster, g_scratch) == 0;
 }
 
@@ -208,11 +207,18 @@ void Fat32InvalidateFatCache()
 // bits reserved.
 u32 ReadFatEntry(const Volume& v, u32 cluster)
 {
+    if (!ValidateGeometry(v, static_cast<u32>(sizeof(g_scratch))))
+    {
+        KLOG_WARN("fs/fat32", "ReadFatEntry rejected invalid volume geometry");
+        return 0x0FFFFFFFu;
+    }
     // ML-06: compute the FAT byte offset in 64-bit so a hostile/unmasked
     // cluster (>= 0x40000000) can't wrap the multiply. Mirrors exfat.cpp:346.
     const u64 byte_off = u64(cluster) * 4;
     const u64 sec_off = byte_off / v.bytes_per_sector;
     const u32 byte_in_sec = static_cast<u32>(byte_off % v.bytes_per_sector);
+    if (byte_in_sec + 4 > v.bytes_per_sector)
+        return 0x0FFFFFFFu;
     const u64 lba = v.reserved_sectors + sec_off;
 
     // Cache hit — same volume's block handle, same FAT sector LBA,
@@ -283,12 +289,114 @@ using namespace internal;
 namespace
 {
 
-// Volume registry. Flat array, handed-out by Fat32Probe, stable
-// for the kernel's lifetime. kMaxVolumes == 16 matches the block
-// layer's cap. TU-private to fat32.cpp — the write-side TU reaches
-// volumes through the public Fat32Volume / Fat32VolumeCount API.
+// Volume registry. Flat array, handed-out by Fat32Probe (slots 0..N-1)
+// and Fat32MountForeignReadOnly (slots 1..N-1, NEVER slot 0).
+// kMaxVolumes == 16 matches the block layer's cap. TU-private to
+// fat32.cpp — other TUs reach volumes through Fat32Volume /
+// Fat32VolumeCount.
 constinit Volume g_volumes[kMaxVolumes] = {};
+constinit bool g_volume_used[kMaxVolumes] = {};
 constinit u32 g_volume_count = 0;
+
+void RecomputeVolumeHighWater()
+{
+    u32 high = 0;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i])
+            high = i + 1;
+    }
+    g_volume_count = high;
+}
+
+// Find the lowest free registry slot in [min_slot, kMaxVolumes).
+// Owned volumes pass min_slot = 0; foreign read-only mounts pass
+// min_slot = 1 so slot 0 can never hold a foreign partition.
+u32 FindFreeVolumeSlot(u32 min_slot)
+{
+    for (u32 i = min_slot; i < kMaxVolumes; ++i)
+    {
+        if (!g_volume_used[i])
+            return i;
+    }
+    return kMaxVolumes;
+}
+
+// Parse LBA 0 of `block_handle` into `v` and validate all BPB geometry
+// invariants through the single `ValidateGeometry` chokepoint. Shared
+// by EVERY Volume-building path (`Fat32Probe` and
+// `Fat32MountForeignReadOnly`) so no volume with zero/non-power-of-two/
+// overflowing geometry can ever reach FAT walkers or writers.
+bool ParseAndValidateBpb(u32 block_handle, Volume& v)
+{
+    VZero(&v, sizeof(v));
+    const u32 dev_sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
+    if (dev_sector_size < kMinSectorBytes || dev_sector_size > sizeof(g_scratch) || !IsPowerOfTwo(dev_sector_size))
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "probe: unsupported block-device sector size");
+        return false;
+    }
+
+    // Read LBA 0 of the partition = candidate BPB sector.
+    if (!ReadSector(block_handle, 0))
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "probe: LBA 0 read failed");
+        return false;
+    }
+
+    // Signature at 510/511.
+    if (g_scratch[510] != 0x55 || g_scratch[511] != 0xAA)
+    {
+        return false;
+    }
+    // FAT32-class marker: "FAT32   " at bytes 82..89. Accept the
+    // substring, not the full 8 bytes, so mkfs.fat variants that
+    // pad differently still pass.
+    const u8* ft = g_scratch + 82;
+    if (ft[0] != 'F' || ft[1] != 'A' || ft[2] != 'T' || ft[3] != '3' || ft[4] != '2')
+    {
+        return false;
+    }
+
+    v.block_handle = block_handle;
+    v.bytes_per_sector = LeU16(g_scratch + 11);
+    v.sectors_per_cluster = g_scratch[13];
+    v.reserved_sectors = LeU16(g_scratch + 14);
+    v.num_fats = g_scratch[16];
+    v.fat_size_sectors = LeU32(g_scratch + 36);
+    v.total_sectors = LeU32(g_scratch + 32);
+    v.root_cluster = LeU32(g_scratch + 44);
+
+    if (!ComputeDataStartSector(v.reserved_sectors, v.num_fats, v.fat_size_sectors, &v.data_start_sector))
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB data_start_sector overflows u32 — refusing volume");
+        return false;
+    }
+
+    const GeometryStatus geom = CheckGeometry(v, static_cast<u32>(sizeof(g_scratch)));
+    if (geom != GeometryStatus::Ok)
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB failed ValidateGeometry — refusing volume");
+        KLOG_DEBUG_S("fs/fat32", "ValidateGeometry failure", "status", GeometryStatusName(geom));
+        return false;
+    }
+
+    // Sector-addressing math in ReadSector/ReadCluster issues counts in
+    // units of the underlying block device's native sector size.
+    if (v.bytes_per_sector != dev_sector_size)
+    {
+        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB bytes_per_sector mismatches block device — refusing volume");
+        return false;
+    }
+
+    // Capture the DuetOS-ownership markers from the BPB (BS_VolID at
+    // offset 67, BS_VolLab at offset 71).
+    v.volume_id = LeU32(g_scratch + 67);
+    for (u32 i = 0; i < 11; ++i)
+        v.volume_label[i] = static_cast<char>(g_scratch[71 + i]);
+    v.volume_label[11] = '\0';
+    return true;
+}
 
 void LogEntry(const DirEntry& e)
 {
@@ -333,97 +441,29 @@ bool Fat32VolumeIsDuetOsOwned(const Volume* v)
     return true;
 }
 
+bool Fat32VolumeIsReadOnly(const Volume* v)
+{
+    return v == nullptr || v->read_only;
+}
+
 bool Fat32Probe(u32 block_handle, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Probe");
     using arch::SerialWrite;
 
-    if (g_volume_count >= kMaxVolumes)
+    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/0);
+    if (slot >= kMaxVolumes)
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "volume registry full");
         return false;
     }
 
-    // Read LBA 0 of the partition = candidate BPB sector.
-    if (!ReadSector(block_handle, 0))
+    Volume& v = g_volumes[slot];
+    if (!ParseAndValidateBpb(block_handle, v))
     {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "probe: LBA 0 read failed");
+        VZero(&v, sizeof(v));
         return false;
     }
-
-    // Signature at 510/511.
-    if (g_scratch[510] != 0x55 || g_scratch[511] != 0xAA)
-    {
-        return false;
-    }
-    // FAT32-class marker: "FAT32   " at bytes 82..89. Accept the
-    // substring, not the full 8 bytes, so mkfs.fat variants that
-    // pad differently still pass.
-    const u8* ft = g_scratch + 82;
-    if (ft[0] != 'F' || ft[1] != 'A' || ft[2] != 'T' || ft[3] != '3' || ft[4] != '2')
-    {
-        return false;
-    }
-
-    Volume& v = g_volumes[g_volume_count];
-    VZero(&v, sizeof(v));
-    v.block_handle = block_handle;
-    v.bytes_per_sector = LeU16(g_scratch + 11);
-    v.sectors_per_cluster = g_scratch[13];
-    v.reserved_sectors = LeU16(g_scratch + 14);
-    v.num_fats = g_scratch[16];
-    v.fat_size_sectors = LeU32(g_scratch + 36);
-    v.total_sectors = LeU32(g_scratch + 32);
-    v.root_cluster = LeU32(g_scratch + 44);
-    // Cluster numbers 0 and 1 are reserved (FAT[0] holds the media
-    // descriptor + dirty flag; FAT[1] is unused on FAT32). A BPB
-    // claiming root_cluster < 2 would make WalkDirChain bail
-    // immediately on the < 2 guard and the volume would look
-    // permanently empty without any operator-visible warning.
-    if (v.root_cluster < 2)
-    {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB root_cluster < 2 — refusing volume");
-        return false;
-    }
-
-    // v0 sanity checks: 512 B sectors, a real cluster size, ≥1 FAT.
-    if (v.bytes_per_sector != 512 || v.sectors_per_cluster == 0 || v.num_fats == 0 || v.fat_size_sectors == 0)
-    {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB has unsupported geometry");
-        return false;
-    }
-    // Compute data-start in 64 bits so a malformed BPB whose
-    // `num_fats * fat_size_sectors` overflows u32 doesn't wrap into
-    // the low LBAs. Reject if the result wouldn't fit back into the
-    // u32 field — a real FAT32 volume tops out around 2 TiB so a
-    // value past u32-max means the BPB is lying.
-    const u64 fat_extent = static_cast<u64>(v.num_fats) * static_cast<u64>(v.fat_size_sectors);
-    const u64 data_start_u64 = static_cast<u64>(v.reserved_sectors) + fat_extent;
-    if (data_start_u64 > 0xFFFFFFFFULL)
-    {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB data_start_sector overflows u32 — refusing volume");
-        return false;
-    }
-    v.data_start_sector = static_cast<u32>(data_start_u64);
-
-    // A volume whose total_sectors is below where the data region
-    // begins is malformed. Reject it so the `total_sectors -
-    // data_start_sector` cluster-count math (e.g. Fat32Trim) can't
-    // u32-underflow to ~4e9.
-    if (v.total_sectors < v.data_start_sector)
-    {
-        core::Log(core::LogLevel::Warn, "fs/fat32", "BPB total_sectors < data_start_sector — refusing volume");
-        return false;
-    }
-
-    // Capture the DuetOS-ownership markers from the BPB (BS_VolID at
-    // offset 67, BS_VolLab at offset 71). These tell a volume DuetOS
-    // formatted (Fat32Format / make-gpt-image.py both stamp them) from
-    // a foreign one (Windows ESP, real Linux FAT, USB stick).
-    v.volume_id = LeU32(g_scratch + 67);
-    for (u32 i = 0; i < 11; ++i)
-        v.volume_label[i] = static_cast<char>(g_scratch[71 + i]);
-    v.volume_label[11] = '\0';
 
     // Adoption gate: DuetOS only registers volumes it owns as writable
     // system volumes. A foreign FAT volume is recognised and logged but
@@ -433,7 +473,8 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
     // FAT-backed storage treat as "the system data volume". Adopting a
     // Windows EFI System Partition there would write DuetOS files into
     // the user's Windows install. Inert-by-default: no DuetOS marker →
-    // not adopted.
+    // not adopted (explicit read-only interop mount lives in
+    // `Fat32MountForeignReadOnly` / `VfsMountForeignFat32ReadOnly`).
     if (!Fat32VolumeIsDuetOsOwned(&v))
     {
         SerialWrite("[fs/fat32] foreign FAT volume (no DuetOS marker) — not adopting; handle=");
@@ -441,11 +482,10 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
         SerialWrite(" volume_id=");
         arch::SerialWriteHex(static_cast<u64>(v.volume_id));
         SerialWrite("\n");
-        // GAP: foreign-FAT interop READ (mounting a Windows ESP / Linux
-        // FAT / USB stick read-only) is a deliberate future opt-in mount
-        // path, not a boot auto-adopt — revisit when interop-read lands.
+        VZero(&v, sizeof(v));
         return false;
     }
+    v.read_only = false;
 
     SerialWrite("[fs/fat32] volume:");
     SerialWrite(" handle=");
@@ -467,6 +507,7 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
     if (!WalkRootIntoSnapshot(v, v.root_cluster))
     {
         core::Log(core::LogLevel::Error, "fs/fat32", "root directory walk failed");
+        VZero(&v, sizeof(v));
         return false;
     }
     for (u32 i = 0; i < v.root_entry_count; ++i)
@@ -474,15 +515,76 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
         LogEntry(v.root_entries[i]);
     }
 
-    const u32 index = g_volume_count++;
+    g_volume_used[slot] = true;
+    RecomputeVolumeHighWater();
     if (out_index != nullptr)
-        *out_index = index;
+        *out_index = slot;
     // Register the adopted (DuetOS-owned) volume's whole partition with
     // the block-layer write chokepoint, so its writes are permitted when
     // owned-write enforcement is on. Only volumes that passed the
     // ownership gate above reach here.
     drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
                                           "fat32-system");
+    return true;
+}
+
+bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
+{
+    KLOG_TRACE_SCOPE("fs/fat32", "Fat32MountForeignReadOnly");
+    using arch::SerialWrite;
+    Fat32Guard guard;
+
+    // Idempotent reuse if this block handle is already mounted read-only
+    // at an interop slot (>= 1).
+    for (u32 i = 1; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle && g_volumes[i].read_only)
+        {
+            if (out_index != nullptr)
+                *out_index = i;
+            return true;
+        }
+    }
+
+    // Foreign interop mounts ALWAYS land at slot >= 1 (NEVER slot 0),
+    // even when no DuetOS-owned volume is registered at slot 0.
+    const u32 slot = FindFreeVolumeSlot(/*min_slot=*/1);
+    if (slot >= kMaxVolumes)
+    {
+        core::Log(core::LogLevel::Error, "fs/fat32", "foreign RO mount: volume registry full");
+        return false;
+    }
+
+    Volume& v = g_volumes[slot];
+    if (!ParseAndValidateBpb(block_handle, v))
+    {
+        VZero(&v, sizeof(v));
+        return false;
+    }
+    v.read_only = true;
+
+    if (!WalkRootIntoSnapshot(v, v.root_cluster))
+    {
+        core::Log(core::LogLevel::Error, "fs/fat32", "foreign RO mount: root directory walk failed");
+        VZero(&v, sizeof(v));
+        return false;
+    }
+
+    g_volume_used[slot] = true;
+    RecomputeVolumeHighWater();
+    if (out_index != nullptr)
+        *out_index = slot;
+
+    // Deliberately do NOT call BlockOwnedRegionAdd: the volume is
+    // foreign and read-only, so both the FAT32 read_only flag and the
+    // block-layer owned-write chokepoint refuse any mutation.
+    SerialWrite("[fs/fat32] foreign FAT volume mounted READ-ONLY: handle=");
+    arch::SerialWriteHex(static_cast<u64>(block_handle));
+    SerialWrite(" slot=");
+    arch::SerialWriteHex(static_cast<u64>(slot));
+    SerialWrite(" volume_id=");
+    arch::SerialWriteHex(static_cast<u64>(v.volume_id));
+    SerialWrite("\n");
     return true;
 }
 
@@ -493,7 +595,7 @@ u32 Fat32VolumeCount()
 
 const Volume* Fat32Volume(u32 index)
 {
-    if (index >= g_volume_count)
+    if (index >= kMaxVolumes || !g_volume_used[index])
         return nullptr;
     return &g_volumes[index];
 }
@@ -501,21 +603,18 @@ const Volume* Fat32Volume(u32 index)
 bool Fat32ForgetVolume(u32 block_handle)
 {
     Fat32Guard guard;
-    for (u32 i = 0; i < g_volume_count; ++i)
+    for (u32 i = 0; i < kMaxVolumes; ++i)
     {
-        if (g_volumes[i].block_handle != block_handle)
+        if (!g_volume_used[i] || g_volumes[i].block_handle != block_handle)
         {
             continue;
         }
-        // Compact: shift the higher-indexed volumes down one slot.
-        // Volume indices are never held across calls (every caller
-        // re-resolves via Fat32Volume), so renumbering is safe.
-        for (u32 j = i + 1; j < g_volume_count; ++j)
-        {
-            g_volumes[j - 1] = g_volumes[j];
-        }
-        --g_volume_count;
-        VZero(&g_volumes[g_volume_count], sizeof(g_volumes[g_volume_count]));
+        // Clear in place without shifting higher slots down: shifting
+        // would invalidate active mount-table indices AND could slide a
+        // foreign read-only volume from slot >= 1 down into slot 0.
+        g_volume_used[i] = false;
+        VZero(&g_volumes[i], sizeof(g_volumes[i]));
+        RecomputeVolumeHighWater();
         return true;
     }
     return false;
@@ -525,9 +624,12 @@ bool Fat32ForgetVolume(u32 block_handle)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Shutdown");
     Fat32Guard guard;
-    const u32 dropped = g_volume_count;
-    for (u32 i = 0; i < g_volume_count; ++i)
+    u32 dropped = 0;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
     {
+        if (g_volume_used[i])
+            ++dropped;
+        g_volume_used[i] = false;
         VZero(&g_volumes[i], sizeof(g_volumes[i]));
     }
     g_volume_count = 0;
