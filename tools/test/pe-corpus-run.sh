@@ -49,9 +49,9 @@
 
 set -uo pipefail
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-readonly RUN_EXE="${SCRIPT_DIR}/run-exe.sh"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_EXE="${SCRIPT_DIR}/run-exe.sh"
+readonly SCRIPT_DIR RUN_EXE
 
 if [[ $# -lt 1 ]]; then
     echo "usage: $0 <exe-or-dir> [<exe-or-dir> ...]" >&2

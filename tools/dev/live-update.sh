@@ -118,7 +118,7 @@ classify_path() {
     case "${path}" in
         # --- pure docs -------------------------------------------------
         wiki/*|docs/*) echo "DOCS"; return ;;
-        *.md|LICENSE|AGENTS.md|CLAUDE.md|README*) echo "DOCS"; return ;;
+        *.md|LICENSE|README*) echo "DOCS"; return ;;
 
         # --- host-side tooling ----------------------------------------
         # Excludes tools/build/embed-blob.py and friends that produce

@@ -15,70 +15,135 @@ WHY
     rest of the kernel kept ticking. It presented as a flaky `qemu_timeout`
     on a rotating set of profiles, because which CPU lost the race varied.
 
-    One instance was found by hand from a boot log. This finds the rest.
-
 USAGE
     python3 tools/test/check-spinlock-log-order.py            # report
     python3 tools/test/check-spinlock-log-order.py --json     # machine form
 
 EXIT
     0 no findings, 1 at least one lock held across a log/probe call
-
-CAVEATS
-    Textual and intentionally conservative: it follows brace depth from the
-    guard declaration to the end of its enclosing scope. It cannot see
-    logging that happens inside a callee, so a clean result is necessary but
-    not sufficient. Panic paths are excluded — a crash dump deliberately
-    logs while holding whatever it holds.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import re
-import sys
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[2]
 
 GUARD = re.compile(r"\bSpinLockGuard\s+(\w+)\s*\(\s*([\w:.\->]+)\s*\)")
 LOGGING = re.compile(r"\b(KLOG_\w+|SerialWrite|SerialWriteHex|KBP_PROBE\w*|ProbeFire)\s*\(")
-# Paths that legitimately log under a lock: crash/panic dumps have already
-# given up on forward progress, and the lock-order audit itself reports.
-EXEMPT_FILES = {"kernel/core/panic.cpp", "kernel/diag/bsod.cpp", "kernel/diag/minidump.cpp",
-                "kernel/sync/lockdep.cpp", "kernel/diag/crash_dump.cpp"}
+EXEMPT_FILES = {
+    "kernel/core/panic.cpp",
+    "kernel/diag/bsod.cpp",
+    "kernel/diag/minidump.cpp",
+    "kernel/sync/lockdep.cpp",
+    "kernel/diag/crash_dump.cpp",
+}
 EXEMPT_FN = re.compile(r"\b(Panic|Bsod|CrashDump|Minidump|Oops|DumpBacktrace|LockdepReport)\w*\b")
+EXCLUDED_DIRS = {".worktrees", ".claude", ".git", "build"}
 
 
-def scan(path: Path) -> list[dict]:
-    rel = path.relative_to(ROOT).as_posix()
+def strip_comments_and_strings(text: str) -> str:
+    """Replace comments and string/char literal bodies with spaces, keeping newlines."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    state = "code"
+    while i < n:
+        c = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "code":
+            if c == "/" and nxt == "/":
+                state = "line_comment"
+                out.append("  ")
+                i += 2
+                continue
+            if c == "/" and nxt == "*":
+                state = "block_comment"
+                out.append("  ")
+                i += 2
+                continue
+            if c in ('"', "'"):
+                state = c
+                out.append(c)
+                i += 1
+                continue
+            out.append(c)
+            i += 1
+        elif state == "line_comment":
+            out.append("\n" if c == "\n" else " ")
+            if c == "\n":
+                state = "code"
+            i += 1
+        elif state == "block_comment":
+            if c == "*" and nxt == "/":
+                state = "code"
+                out.append("  ")
+                i += 2
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+        else:
+            if c == "\\" and i + 1 < n:
+                out.append("  ")
+                i += 2
+                continue
+            if c == state:
+                state = "code"
+                out.append(c)
+            else:
+                out.append("\n" if c == "\n" else " ")
+            i += 1
+    return "".join(out)
+
+
+def scan_text(rel: str, raw: str) -> list[dict]:
     if rel in EXEMPT_FILES:
         return []
-    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    findings = []
-    for i, line in enumerate(lines):
-        m = GUARD.search(line)
-        if not m:
-            continue
+    clean = strip_comments_and_strings(raw)
+    raw_lines = raw.splitlines()
+    clean_lines = clean.splitlines()
+    findings: list[dict] = []
+
+    for m in GUARD.finditer(clean):
+        guard_line_idx = clean.count("\n", 0, m.start())
         depth = 0
-        started = False
+        end_pos = len(clean)
+        for pos in range(m.end(), len(clean)):
+            ch = clean[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    end_pos = pos
+                    break
+        end_line_idx = clean.count("\n", 0, end_pos)
+
         hits = []
-        for j in range(i, min(i + 200, len(lines))):
-            cur = lines[j]
-            if j > i:
-                if LOGGING.search(cur) and not cur.lstrip().startswith(("//", "*", "/*")):
-                    if not EXEMPT_FN.search(cur):
-                        hits.append({"line": j + 1, "text": cur.strip()[:110]})
-            depth += cur.count("{") - cur.count("}")
-            if j > i:
-                started = started or depth > 0
-            if started and depth <= 0:
-                break
+        for j in range(guard_line_idx + 1, min(end_line_idx + 1, len(clean_lines))):
+            code_line = clean_lines[j]
+            if j == end_line_idx:
+                brace_col = end_pos - (clean.rfind("\n", 0, end_pos) + 1)
+                code_line = code_line[:brace_col]
+            if LOGGING.search(code_line) and not EXEMPT_FN.search(code_line):
+                hits.append({"line": j + 1, "text": raw_lines[j].strip()[:110]})
         if hits:
-            findings.append({"file": rel, "guard_line": i + 1,
-                             "lock": m.group(2), "hits": hits})
+            findings.append(
+                {
+                    "file": rel,
+                    "guard_line": guard_line_idx + 1,
+                    "lock": m.group(2),
+                    "hits": hits,
+                }
+            )
     return findings
+
+
+def is_excluded(path: Path, base_root: Path) -> bool:
+    parts = path.relative_to(base_root).parts
+    return any(part in EXCLUDED_DIRS or part.startswith("cmake-build-") for part in parts)
 
 
 def main() -> int:
@@ -87,8 +152,12 @@ def main() -> int:
     ap.add_argument("--root", default="kernel")
     args = ap.parse_args()
 
-    files = sorted((ROOT / args.root).rglob("*.cpp"))
-    findings = [f for p in files for f in scan(p)]
+    target = Path(args.root)
+    scan_dir = target.resolve() if target.is_absolute() else (ROOT / target).resolve()
+    rel_base = scan_dir if target.is_absolute() and not scan_dir.is_relative_to(ROOT) else ROOT
+
+    files = sorted(p for p in scan_dir.rglob("*.cpp") if not is_excluded(p, rel_base))
+    findings = [f for p in files for f in scan_text(p.relative_to(rel_base).as_posix(), p.read_text(encoding="utf-8", errors="replace"))]
 
     if args.json:
         print(json.dumps(findings, indent=2))
@@ -97,8 +166,7 @@ def main() -> int:
             print(f"{f['file']}:{f['guard_line']}  holds {f['lock']} across:")
             for h in f["hits"]:
                 print(f"    line {h['line']}: {h['text']}")
-        print(f"\nscanned {len(files)} files under {args.root}/ — "
-              f"{len(findings)} lock scope(s) log while held")
+        print(f"\nscanned {len(files)} files under {args.root}/ — {len(findings)} lock scope(s) log while held")
     return 1 if findings else 0
 
 
