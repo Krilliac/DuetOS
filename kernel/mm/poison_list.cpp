@@ -65,19 +65,31 @@ bool ContainsLocked(u64 frame_phys)
 bool PoisonFrame(u64 frame_phys)
 {
     const u64 pfn = frame_phys & kPageMask;
-    sync::SpinLockGuard guard(g_poison_lock);
-    if (ContainsLocked(pfn))
+    bool saturated = false;
+    bool log_poisoned = false;
     {
-        // Idempotent — already recorded.
-        return true;
+        sync::SpinLockGuard guard(g_poison_lock);
+        if (ContainsLocked(pfn))
+        {
+            // Idempotent — already recorded.
+            return true;
+        }
+        if (g_count >= kFramePoisonCapacity)
+        {
+            saturated = true;
+        }
+        else
+        {
+            g_poisoned[g_count++] = pfn;
+            log_poisoned = !g_selftest_in_progress;
+        }
     }
-    if (g_count >= kFramePoisonCapacity)
+    if (saturated)
     {
         KLOG_WARN_V("mm/poison", "frame poison list saturated; dropping new entry phys", pfn);
         return false;
     }
-    g_poisoned[g_count++] = pfn;
-    if (!g_selftest_in_progress)
+    if (log_poisoned)
     {
         // Log even at the high level: a frame transitioning into
         // poisoned-state is a non-recoverable event whose log line

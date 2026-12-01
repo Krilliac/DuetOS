@@ -100,32 +100,53 @@ bool Tripwire(const char* name, const void* addr, u64 len_bytes, TripwireAction 
     }
     const u64 va = reinterpret_cast<u64>(addr);
     const u32 baseline = ComputeCrc(va, len_bytes);
+    enum class InstallStatus : u8
+    {
+        Ok,
+        DuplicateName,
+        TableFull,
+    };
+    InstallStatus status = InstallStatus::Ok;
     {
         ::duetos::sync::SpinLockGuard guard(g_table_lock);
         if (FindByName(name) != nullptr)
         {
-            arch::SerialWrite("[tripwire] install REJECTED — name already in use: \"");
-            arch::SerialWrite(name);
-            arch::SerialWrite("\"\n");
-            return false;
+            status = InstallStatus::DuplicateName;
         }
-        Entry* slot = FindFreeSlot();
-        if (slot == nullptr)
+        else
         {
-            arch::SerialWrite("[tripwire] install REJECTED — table full (max=");
-            arch::SerialWriteHex(static_cast<u64>(kMaxTripwires));
-            arch::SerialWrite(")\n");
-            return false;
+            Entry* slot = FindFreeSlot();
+            if (slot == nullptr)
+            {
+                status = InstallStatus::TableFull;
+            }
+            else
+            {
+                slot->name = name;
+                slot->addr = va;
+                slot->len_bytes = len_bytes;
+                slot->expected_crc = baseline;
+                slot->last_actual_crc = baseline;
+                slot->action = action;
+                slot->armed = true;
+                slot->verify_count = 0;
+                slot->mismatch_count = 0;
+            }
         }
-        slot->name = name;
-        slot->addr = va;
-        slot->len_bytes = len_bytes;
-        slot->expected_crc = baseline;
-        slot->last_actual_crc = baseline;
-        slot->action = action;
-        slot->armed = true;
-        slot->verify_count = 0;
-        slot->mismatch_count = 0;
+    }
+    if (status == InstallStatus::DuplicateName)
+    {
+        arch::SerialWrite("[tripwire] install REJECTED — name already in use: \"");
+        arch::SerialWrite(name);
+        arch::SerialWrite("\"\n");
+        return false;
+    }
+    if (status == InstallStatus::TableFull)
+    {
+        arch::SerialWrite("[tripwire] install REJECTED — table full (max=");
+        arch::SerialWriteHex(static_cast<u64>(kMaxTripwires));
+        arch::SerialWrite(")\n");
+        return false;
     }
     arch::SerialWrite("[tripwire] armed name=\"");
     arch::SerialWrite(name);

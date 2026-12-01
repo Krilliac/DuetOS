@@ -5258,114 +5258,136 @@ void LoadBalanceSelfTest()
     constexpr u32 kMaxCpus = 64;
     u32 saved_len[kMaxCpus] = {0};
 
-    sync::SpinLockGuard guard(g_sched_lock);
+    enum class LoadBalanceOutcome : u8
+    {
+        NoCurrentCpu,
+        PassUp,
+        PassSmp,
+    };
+    LoadBalanceOutcome outcome = LoadBalanceOutcome::PassSmp;
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
 
-    cpu::PerCpu* self = cpu::CurrentCpu();
-    if (self == nullptr)
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        if (self == nullptr)
+        {
+            outcome = LoadBalanceOutcome::NoCurrentCpu;
+        }
+        else
+        {
+            const u32 limit = arch::SmpCpuIdLimit();
+            KASSERT(limit <= kMaxCpus, "sched", "LoadBalanceSelfTest: SmpCpuIdLimit > kMaxCpus");
+
+            for (u32 i = 0; i < limit; ++i)
+            {
+                cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
+            }
+
+            // Test 1: UP / single-CPU short-circuit. PickBalanceVictim must
+            // return kBalanceNoVictim regardless of synthetic length when
+            // there are no peers — the limit<=1 branch fires first.
+            if (limit <= 1)
+            {
+                const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
+                KASSERT(picked == kBalanceNoVictim, "sched", "LoadBalanceSelfTest: UP did not short-circuit");
+                outcome = LoadBalanceOutcome::PassUp;
+            }
+            else
+            {
+                // Test 2: locate a same-cluster peer. The boot toplogy always
+                // assigns at least one peer to each CPU's cluster on multi-CPU
+                // boots (every CPU is cluster 0 by default; SRAT/NUMA splits
+                // produce ≥2 CPUs per cluster, never a singleton).
+                u32 peer_id = kBalanceNoVictim;
+                for (u32 i = 0; i < limit; ++i)
+                {
+                    if (i == self->cpu_id)
+                    {
+                        continue;
+                    }
+                    cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                    if (p != nullptr && p->cluster_id == self->cluster_id)
+                    {
+                        peer_id = i;
+                        break;
+                    }
+                }
+                KASSERT(peer_id != kBalanceNoVictim, "sched",
+                        "LoadBalanceSelfTest: no same-cluster peer (bad topology)");
+                cpu::PerCpu* peer = arch::SmpGetPercpu(peer_id);
+
+                // Force EVERY non-self CPU's length to 0 first, then set peer's
+                // length per sub-test. Without this, a CPU other than the chosen
+                // peer (typically CPU 2/3 with live tasks queued from the boot
+                // tail) carries its natural runq_normal_len through the test,
+                // and PickBalanceVictim — which scans ALL same-cluster peers and
+                // picks the heaviest — selects that incidental CPU instead of
+                // (or in addition to) the synthetic peer. Repro'd under
+                // gui-fuzz.sh as
+                //     [panic] sched: KASSERT failed: LoadBalanceSelfTest:
+                //     sub-margin peer selected
+                // (test 2b, where the synthetic peer is sub-margin so the
+                // expected outcome is "no victim", but an unrelated CPU's
+                // natural EffectiveLoad exceeded the margin). The saved_len[]
+                // snapshot at the top of the function already lets us restore
+                // every CPU at the tail; this just extends the "controlled
+                // environment" the test needs while it runs.
+                for (u32 i = 0; i < limit; ++i)
+                {
+                    cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                    if (p != nullptr && i != self->cpu_id && i != peer_id)
+                    {
+                        p->runq_normal_len = 0;
+                    }
+                }
+                // Force self's length to 0 so the margin arithmetic is unambiguous.
+                self->runq_normal_len = 0;
+
+                // 2a — peer exactly AT the margin: balancer must select it.
+                peer->runq_normal_len = kBalanceMargin;
+                {
+                    const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
+                    KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: peer at margin not selected");
+                }
+
+                // 2b — peer one BELOW the margin: balancer must skip.
+                peer->runq_normal_len = kBalanceMargin - 1;
+                {
+                    const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
+                    KASSERT(picked == kBalanceNoVictim, "sched", "LoadBalanceSelfTest: sub-margin peer selected");
+                }
+
+                // 2c — peer well above the margin: still selected (sanity vs.
+                // an off-by-one that would clamp `best_len`).
+                peer->runq_normal_len = kBalanceMargin * 4;
+                {
+                    const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
+                    KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: high-load peer not selected");
+                }
+
+                // Restore originals before releasing the lock.
+                for (u32 i = 0; i < limit; ++i)
+                {
+                    cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                    if (p != nullptr)
+                    {
+                        p->runq_normal_len = saved_len[i];
+                    }
+                }
+            }
+        }
+    }
+    if (outcome == LoadBalanceOutcome::NoCurrentCpu)
     {
         arch::SerialWrite("[sched-loadbalance-selftest] SKIP (no CurrentCpu — pre-SchedInit)\n");
         return;
     }
-    const u32 limit = arch::SmpCpuIdLimit();
-    KASSERT(limit <= kMaxCpus, "sched", "LoadBalanceSelfTest: SmpCpuIdLimit > kMaxCpus");
-
-    for (u32 i = 0; i < limit; ++i)
+    if (outcome == LoadBalanceOutcome::PassUp)
     {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
-    }
-
-    // Test 1: UP / single-CPU short-circuit. PickBalanceVictim must
-    // return kBalanceNoVictim regardless of synthetic length when
-    // there are no peers — the limit<=1 branch fires first.
-    if (limit <= 1)
-    {
-        const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
-        KASSERT(picked == kBalanceNoVictim, "sched", "LoadBalanceSelfTest: UP did not short-circuit");
         arch::SerialWrite("[sched-loadbalance-selftest] PASS (UP)\n");
         return;
     }
-
-    // Test 2: locate a same-cluster peer. The boot toplogy always
-    // assigns at least one peer to each CPU's cluster on multi-CPU
-    // boots (every CPU is cluster 0 by default; SRAT/NUMA splits
-    // produce ≥2 CPUs per cluster, never a singleton).
-    u32 peer_id = kBalanceNoVictim;
-    for (u32 i = 0; i < limit; ++i)
-    {
-        if (i == self->cpu_id)
-        {
-            continue;
-        }
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr && p->cluster_id == self->cluster_id)
-        {
-            peer_id = i;
-            break;
-        }
-    }
-    KASSERT(peer_id != kBalanceNoVictim, "sched", "LoadBalanceSelfTest: no same-cluster peer (bad topology)");
-    cpu::PerCpu* peer = arch::SmpGetPercpu(peer_id);
-
-    // Force EVERY non-self CPU's length to 0 first, then set peer's
-    // length per sub-test. Without this, a CPU other than the chosen
-    // peer (typically CPU 2/3 with live tasks queued from the boot
-    // tail) carries its natural runq_normal_len through the test,
-    // and PickBalanceVictim — which scans ALL same-cluster peers and
-    // picks the heaviest — selects that incidental CPU instead of
-    // (or in addition to) the synthetic peer. Repro'd under
-    // gui-fuzz.sh as
-    //     [panic] sched: KASSERT failed: LoadBalanceSelfTest:
-    //     sub-margin peer selected
-    // (test 2b, where the synthetic peer is sub-margin so the
-    // expected outcome is "no victim", but an unrelated CPU's
-    // natural EffectiveLoad exceeded the margin). The saved_len[]
-    // snapshot at the top of the function already lets us restore
-    // every CPU at the tail; this just extends the "controlled
-    // environment" the test needs while it runs.
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr && i != self->cpu_id && i != peer_id)
-        {
-            p->runq_normal_len = 0;
-        }
-    }
-    // Force self's length to 0 so the margin arithmetic is unambiguous.
-    self->runq_normal_len = 0;
-
-    // 2a — peer exactly AT the margin: balancer must select it.
-    peer->runq_normal_len = kBalanceMargin;
-    {
-        const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
-        KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: peer at margin not selected");
-    }
-
-    // 2b — peer one BELOW the margin: balancer must skip.
-    peer->runq_normal_len = kBalanceMargin - 1;
-    {
-        const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
-        KASSERT(picked == kBalanceNoVictim, "sched", "LoadBalanceSelfTest: sub-margin peer selected");
-    }
-
-    // 2c — peer well above the margin: still selected (sanity vs.
-    // an off-by-one that would clamp `best_len`).
-    peer->runq_normal_len = kBalanceMargin * 4;
-    {
-        const u32 picked = PickBalanceVictim(self->cpu_id, self->cluster_id, 0);
-        KASSERT(picked == peer_id, "sched", "LoadBalanceSelfTest: high-load peer not selected");
-    }
-
-    // Restore originals before releasing the lock.
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr)
-        {
-            p->runq_normal_len = saved_len[i];
-        }
-    }
-
     arch::SerialWrite("[sched-loadbalance-selftest] PASS\n");
 }
 
@@ -5419,192 +5441,222 @@ void SmtPlacementSelfTest()
     constexpr u32 kMaxCpus = 64;
     u32 saved_len[kMaxCpus] = {0};
 
-    sync::SpinLockGuard guard(g_sched_lock);
+    enum class SmtOutcome : u8
+    {
+        NoCurrentCpu,
+        NonSmt,
+        NoTriple,
+        Pass,
+    };
+    SmtOutcome outcome = SmtOutcome::Pass;
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
 
-    cpu::PerCpu* self = cpu::CurrentCpu();
-    if (self == nullptr)
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        if (self == nullptr)
+        {
+            outcome = SmtOutcome::NoCurrentCpu;
+        }
+        else
+        {
+            const u32 limit = arch::SmpCpuIdLimit();
+            KASSERT(limit <= kMaxCpus, "sched", "SmtPlacementSelfTest: SmpCpuIdLimit > kMaxCpus");
+
+            for (u32 i = 0; i < limit; ++i)
+            {
+                cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
+            }
+
+            // SKIP when the guest exposes no SMT siblings (the flat
+            // -smp N / single-CPU regression boots). Nothing to verify;
+            // the byte-for-byte non-SMT path is exercised by every other
+            // scheduler self-test on that topology.
+            bool any_smt = false;
+            for (u32 i = 0; i < limit; ++i)
+            {
+                const cpu::Topology* t = cpu::TopologyForCpu(i);
+                if (t != nullptr && t->smt_sibling_count > 0)
+                {
+                    any_smt = true;
+                    break;
+                }
+            }
+            if (!any_smt)
+            {
+                outcome = SmtOutcome::NonSmt;
+            }
+            else
+            {
+                // Locate an SMT pair (a, b) sharing a core_group, plus a CPU c
+                // on a *different* valid core_group in the same cluster as a
+                // (PickClusterPlacement only considers same-cluster peers).
+                u32 a_id = kBalanceNoVictim;
+                u32 b_id = kBalanceNoVictim;
+                u32 c_id = kBalanceNoVictim;
+                for (u32 i = 0; i < limit && a_id == kBalanceNoVictim; ++i)
+                {
+                    const cpu::Topology* ti = cpu::TopologyForCpu(i);
+                    cpu::PerCpu* pi = arch::SmpGetPercpu(i);
+                    if (ti == nullptr || pi == nullptr || ti->core_group == cpu::kTopologyUnknownCoreGroup ||
+                        ti->smt_sibling_count == 0)
+                    {
+                        continue;
+                    }
+                    for (u32 j = 0; j < limit; ++j)
+                    {
+                        if (j == i)
+                        {
+                            continue;
+                        }
+                        const cpu::Topology* tj = cpu::TopologyForCpu(j);
+                        cpu::PerCpu* pj = arch::SmpGetPercpu(j);
+                        if (tj == nullptr || pj == nullptr)
+                        {
+                            continue;
+                        }
+                        if (tj->core_group == ti->core_group && b_id == kBalanceNoVictim)
+                        {
+                            b_id = j; // SMT sibling of i
+                        }
+                        else if (tj->core_group != cpu::kTopologyUnknownCoreGroup && tj->core_group != ti->core_group &&
+                                 pj->cluster_id == pi->cluster_id && c_id == kBalanceNoVictim)
+                        {
+                            c_id = j; // distinct physical core, same cluster
+                        }
+                    }
+                    if (b_id != kBalanceNoVictim && c_id != kBalanceNoVictim)
+                    {
+                        a_id = i;
+                    }
+                    else
+                    {
+                        b_id = kBalanceNoVictim;
+                        c_id = kBalanceNoVictim;
+                    }
+                }
+                if (a_id == kBalanceNoVictim)
+                {
+                    outcome = SmtOutcome::NoTriple;
+                }
+                else
+                {
+                    cpu::PerCpu* a = arch::SmpGetPercpu(a_id);
+                    cpu::PerCpu* b = arch::SmpGetPercpu(b_id);
+                    cpu::PerCpu* c = arch::SmpGetPercpu(c_id);
+
+                    // Clean slate so the penalty arithmetic is unambiguous.
+                    for (u32 i = 0; i < limit; ++i)
+                    {
+                        cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                        if (p != nullptr)
+                        {
+                            p->runq_normal_len = 0;
+                        }
+                    }
+
+                    // Invariant 1 — sibling penalty: a idle but its sibling b
+                    // busy makes a's effective load == kSmtSiblingPenalty, while
+                    // c's physical core is fully idle so its effective load is 0.
+                    a->runq_normal_len = 0;
+                    b->runq_normal_len = 1;
+                    KASSERT(EffectiveLoad(a) == kSmtSiblingPenalty, "sched",
+                            "SmtPlacementSelfTest: sibling penalty not applied");
+                    KASSERT(EffectiveLoad(c) == 0, "sched", "SmtPlacementSelfTest: idle distinct core penalized");
+
+                    // Invariant 2 — placement prefers a distinct physical core:
+                    // with b busy and c idle, a fully-idle core must beat an SMT
+                    // sibling of a busy core even when a sits exactly at the
+                    // cluster-placement margin (so the raw short-circuit doesn't
+                    // fire).
+                    a->runq_normal_len = kClusterPlacementMargin;
+                    b->runq_normal_len = 1;
+                    c->runq_normal_len = 0;
+                    {
+                        cpu::PerCpu* picked = PickClusterPlacement(a);
+                        KASSERT(picked == c, "sched", "SmtPlacementSelfTest: placement did not prefer distinct core");
+                    }
+
+                    // Invariant 3 — non-SMT identity: any core_group==unknown CPU
+                    // must see EffectiveLoad == raw runq_normal_len (the legacy
+                    // byte-for-byte path). Skipped when every CPU decoded SMT.
+                    for (u32 i = 0; i < limit; ++i)
+                    {
+                        const cpu::Topology* t = cpu::TopologyForCpu(i);
+                        cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                        if (t == nullptr || p == nullptr || t->core_group != cpu::kTopologyUnknownCoreGroup)
+                        {
+                            continue;
+                        }
+                        p->runq_normal_len = 7;
+                        KASSERT(EffectiveLoad(p) == 7, "sched", "SmtPlacementSelfTest: non-SMT CPU not identity");
+                        p->runq_normal_len = 0;
+                        break;
+                    }
+
+                    // Invariant 4 — exactly one smt_primary per core_group.
+                    for (u32 i = 0; i < limit; ++i)
+                    {
+                        const cpu::Topology* ti = cpu::TopologyForCpu(i);
+                        if (ti == nullptr || ti->core_group == cpu::kTopologyUnknownCoreGroup)
+                        {
+                            continue;
+                        }
+                        // Only audit the group from its first occurrence.
+                        bool first = true;
+                        for (u32 k = 0; k < i; ++k)
+                        {
+                            const cpu::Topology* tk = cpu::TopologyForCpu(k);
+                            if (tk != nullptr && tk->core_group == ti->core_group)
+                            {
+                                first = false;
+                                break;
+                            }
+                        }
+                        if (!first)
+                        {
+                            continue;
+                        }
+                        u32 primaries = 0;
+                        for (u32 j = 0; j < limit; ++j)
+                        {
+                            const cpu::Topology* tj = cpu::TopologyForCpu(j);
+                            if (tj != nullptr && tj->core_group == ti->core_group && tj->smt_primary == 1)
+                            {
+                                ++primaries;
+                            }
+                        }
+                        KASSERT(primaries == 1, "sched", "SmtPlacementSelfTest: core_group lacks exactly one primary");
+                    }
+
+                    for (u32 i = 0; i < limit; ++i)
+                    {
+                        cpu::PerCpu* p = arch::SmpGetPercpu(i);
+                        if (p != nullptr)
+                        {
+                            p->runq_normal_len = saved_len[i];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (outcome == SmtOutcome::NoCurrentCpu)
     {
         arch::SerialWrite("[smt-placement-selftest] SKIP (no CurrentCpu — pre-SchedInit)\n");
         return;
     }
-    const u32 limit = arch::SmpCpuIdLimit();
-    KASSERT(limit <= kMaxCpus, "sched", "SmtPlacementSelfTest: SmpCpuIdLimit > kMaxCpus");
-
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
-    }
-
-    // SKIP when the guest exposes no SMT siblings (the flat
-    // -smp N / single-CPU regression boots). Nothing to verify;
-    // the byte-for-byte non-SMT path is exercised by every other
-    // scheduler self-test on that topology.
-    bool any_smt = false;
-    for (u32 i = 0; i < limit; ++i)
-    {
-        const cpu::Topology* t = cpu::TopologyForCpu(i);
-        if (t != nullptr && t->smt_sibling_count > 0)
-        {
-            any_smt = true;
-            break;
-        }
-    }
-    if (!any_smt)
+    if (outcome == SmtOutcome::NonSmt)
     {
         arch::SerialWrite("[smt-placement-selftest] SKIP (non-SMT guest)\n");
         return;
     }
-
-    // Locate an SMT pair (a, b) sharing a core_group, plus a CPU c
-    // on a *different* valid core_group in the same cluster as a
-    // (PickClusterPlacement only considers same-cluster peers).
-    u32 a_id = kBalanceNoVictim;
-    u32 b_id = kBalanceNoVictim;
-    u32 c_id = kBalanceNoVictim;
-    for (u32 i = 0; i < limit && a_id == kBalanceNoVictim; ++i)
-    {
-        const cpu::Topology* ti = cpu::TopologyForCpu(i);
-        cpu::PerCpu* pi = arch::SmpGetPercpu(i);
-        if (ti == nullptr || pi == nullptr || ti->core_group == cpu::kTopologyUnknownCoreGroup ||
-            ti->smt_sibling_count == 0)
-        {
-            continue;
-        }
-        for (u32 j = 0; j < limit; ++j)
-        {
-            if (j == i)
-            {
-                continue;
-            }
-            const cpu::Topology* tj = cpu::TopologyForCpu(j);
-            cpu::PerCpu* pj = arch::SmpGetPercpu(j);
-            if (tj == nullptr || pj == nullptr)
-            {
-                continue;
-            }
-            if (tj->core_group == ti->core_group && b_id == kBalanceNoVictim)
-            {
-                b_id = j; // SMT sibling of i
-            }
-            else if (tj->core_group != cpu::kTopologyUnknownCoreGroup && tj->core_group != ti->core_group &&
-                     pj->cluster_id == pi->cluster_id && c_id == kBalanceNoVictim)
-            {
-                c_id = j; // distinct physical core, same cluster
-            }
-        }
-        if (b_id != kBalanceNoVictim && c_id != kBalanceNoVictim)
-        {
-            a_id = i;
-        }
-        else
-        {
-            b_id = kBalanceNoVictim;
-            c_id = kBalanceNoVictim;
-        }
-    }
-    if (a_id == kBalanceNoVictim)
+    if (outcome == SmtOutcome::NoTriple)
     {
         arch::SerialWrite("[smt-placement-selftest] SKIP (no sibling+distinct-core triple)\n");
         return;
     }
-
-    cpu::PerCpu* a = arch::SmpGetPercpu(a_id);
-    cpu::PerCpu* b = arch::SmpGetPercpu(b_id);
-    cpu::PerCpu* c = arch::SmpGetPercpu(c_id);
-
-    // Clean slate so the penalty arithmetic is unambiguous.
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr)
-        {
-            p->runq_normal_len = 0;
-        }
-    }
-
-    // Invariant 1 — sibling penalty: a idle but its sibling b
-    // busy makes a's effective load == kSmtSiblingPenalty, while
-    // c's physical core is fully idle so its effective load is 0.
-    a->runq_normal_len = 0;
-    b->runq_normal_len = 1;
-    KASSERT(EffectiveLoad(a) == kSmtSiblingPenalty, "sched", "SmtPlacementSelfTest: sibling penalty not applied");
-    KASSERT(EffectiveLoad(c) == 0, "sched", "SmtPlacementSelfTest: idle distinct core penalized");
-
-    // Invariant 2 — placement prefers a distinct physical core:
-    // with b busy and c idle, a fully-idle core must beat an SMT
-    // sibling of a busy core even when a sits exactly at the
-    // cluster-placement margin (so the raw short-circuit doesn't
-    // fire).
-    a->runq_normal_len = kClusterPlacementMargin;
-    b->runq_normal_len = 1;
-    c->runq_normal_len = 0;
-    {
-        cpu::PerCpu* picked = PickClusterPlacement(a);
-        KASSERT(picked == c, "sched", "SmtPlacementSelfTest: placement did not prefer distinct core");
-    }
-
-    // Invariant 3 — non-SMT identity: any core_group==unknown CPU
-    // must see EffectiveLoad == raw runq_normal_len (the legacy
-    // byte-for-byte path). Skipped when every CPU decoded SMT.
-    for (u32 i = 0; i < limit; ++i)
-    {
-        const cpu::Topology* t = cpu::TopologyForCpu(i);
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (t == nullptr || p == nullptr || t->core_group != cpu::kTopologyUnknownCoreGroup)
-        {
-            continue;
-        }
-        p->runq_normal_len = 7;
-        KASSERT(EffectiveLoad(p) == 7, "sched", "SmtPlacementSelfTest: non-SMT CPU not identity");
-        p->runq_normal_len = 0;
-        break;
-    }
-
-    // Invariant 4 — exactly one smt_primary per core_group.
-    for (u32 i = 0; i < limit; ++i)
-    {
-        const cpu::Topology* ti = cpu::TopologyForCpu(i);
-        if (ti == nullptr || ti->core_group == cpu::kTopologyUnknownCoreGroup)
-        {
-            continue;
-        }
-        // Only audit the group from its first occurrence.
-        bool first = true;
-        for (u32 k = 0; k < i; ++k)
-        {
-            const cpu::Topology* tk = cpu::TopologyForCpu(k);
-            if (tk != nullptr && tk->core_group == ti->core_group)
-            {
-                first = false;
-                break;
-            }
-        }
-        if (!first)
-        {
-            continue;
-        }
-        u32 primaries = 0;
-        for (u32 j = 0; j < limit; ++j)
-        {
-            const cpu::Topology* tj = cpu::TopologyForCpu(j);
-            if (tj != nullptr && tj->core_group == ti->core_group && tj->smt_primary == 1)
-            {
-                ++primaries;
-            }
-        }
-        KASSERT(primaries == 1, "sched", "SmtPlacementSelfTest: core_group lacks exactly one primary");
-    }
-
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr)
-        {
-            p->runq_normal_len = saved_len[i];
-        }
-    }
-
     arch::SerialWrite("[smt-placement-selftest] PASS\n");
 }
 
@@ -5671,46 +5723,48 @@ void AffinityMaskSelfTest()
     // snapshot, same idiom as the other scheduler self-tests). ---
     constexpr u32 kMaxCpus = 64;
     u32 saved_len[kMaxCpus] = {0};
-    sync::SpinLockGuard guard(g_sched_lock);
-    KASSERT(limit <= kMaxCpus, "sched", "AffinityMaskSelfTest: SmpCpuIdLimit > kMaxCpus");
-    for (u32 i = 0; i < limit; ++i)
     {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
-        if (p != nullptr)
+        sync::SpinLockGuard guard(g_sched_lock);
+        KASSERT(limit <= kMaxCpus, "sched", "AffinityMaskSelfTest: SmpCpuIdLimit > kMaxCpus");
+        for (u32 i = 0; i < limit; ++i)
         {
-            p->runq_normal_len = 0;
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
+            if (p != nullptr)
+            {
+                p->runq_normal_len = 0;
+            }
         }
-    }
 
-    // probe is pinned to cpu_a only, but its routing hint and a
-    // light forbidden CPU would otherwise attract placement.
-    cpu::PerCpu* pa = arch::SmpGetPercpu(cpu_a);
-    cpu::PerCpu* pf = arch::SmpGetPercpu(cpu_f);
-    pa->runq_normal_len = kClusterPlacementMargin; // not the early light-CPU short-circuit
-    pf->runq_normal_len = 0;                       // most attractive by load
+        // probe is pinned to cpu_a only, but its routing hint and a
+        // light forbidden CPU would otherwise attract placement.
+        cpu::PerCpu* pa = arch::SmpGetPercpu(cpu_a);
+        cpu::PerCpu* pf = arch::SmpGetPercpu(cpu_f);
+        pa->runq_normal_len = kClusterPlacementMargin; // not the early light-CPU short-circuit
+        pf->runq_normal_len = 0;                       // most attractive by load
 
-    cpu::PerCpu* tgt = TargetPerCpuFor(&probe);
-    KASSERT(tgt == pa, "sched", "AffinityMaskSelfTest: TargetPerCpuFor ignored mask");
+        cpu::PerCpu* tgt = TargetPerCpuFor(&probe);
+        KASSERT(tgt == pa, "sched", "AffinityMaskSelfTest: TargetPerCpuFor ignored mask");
 
-    cpu::PerCpu* placed = PickClusterPlacement(pa, &probe);
-    KASSERT(placed != pf, "sched", "AffinityMaskSelfTest: placement chose forbidden CPU");
-    KASSERT(placed != nullptr && TaskAllowedOn(&probe, placed->cpu_id), "sched",
-            "AffinityMaskSelfTest: placement result not allowed");
+        cpu::PerCpu* placed = PickClusterPlacement(pa, &probe);
+        KASSERT(placed != pf, "sched", "AffinityMaskSelfTest: placement chose forbidden CPU");
+        KASSERT(placed != nullptr && TaskAllowedOn(&probe, placed->cpu_id), "sched",
+                "AffinityMaskSelfTest: placement result not allowed");
 
-    // Unrestricted identity: an all-mask task routes exactly as a
-    // null-task call (byte-for-byte pre-affinity behavior).
-    probe_all.last_cpu = cpu_f;
-    KASSERT(TargetPerCpuFor(&probe_all) == pf, "sched", "AffinityMaskSelfTest: unrestricted retargeted");
-    KASSERT(PickClusterPlacement(pa, &probe_all) == PickClusterPlacement(pa, nullptr), "sched",
-            "AffinityMaskSelfTest: unrestricted not identical to no-task");
+        // Unrestricted identity: an all-mask task routes exactly as a
+        // null-task call (byte-for-byte pre-affinity behavior).
+        probe_all.last_cpu = cpu_f;
+        KASSERT(TargetPerCpuFor(&probe_all) == pf, "sched", "AffinityMaskSelfTest: unrestricted retargeted");
+        KASSERT(PickClusterPlacement(pa, &probe_all) == PickClusterPlacement(pa, nullptr), "sched",
+                "AffinityMaskSelfTest: unrestricted not identical to no-task");
 
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr)
+        for (u32 i = 0; i < limit; ++i)
         {
-            p->runq_normal_len = saved_len[i];
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            if (p != nullptr)
+            {
+                p->runq_normal_len = saved_len[i];
+            }
         }
     }
     arch::SerialWrite("[affinity-mask-selftest] PASS\n");
@@ -5747,45 +5801,47 @@ void HybridPlacementSelfTest()
 
     constexpr u32 kMaxCpus = 64;
     u32 saved_len[kMaxCpus] = {0};
-    sync::SpinLockGuard guard(g_sched_lock);
-    KASSERT(limit <= kMaxCpus, "sched", "HybridPlacementSelfTest: SmpCpuIdLimit > kMaxCpus");
-    for (u32 i = 0; i < limit; ++i)
     {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
-        if (p != nullptr)
+        sync::SpinLockGuard guard(g_sched_lock);
+        KASSERT(limit <= kMaxCpus, "sched", "HybridPlacementSelfTest: SmpCpuIdLimit > kMaxCpus");
+        for (u32 i = 0; i < limit; ++i)
         {
-            p->runq_normal_len = 0;
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            saved_len[i] = (p != nullptr) ? p->runq_normal_len : 0;
+            if (p != nullptr)
+            {
+                p->runq_normal_len = 0;
+            }
         }
-    }
-    cpu::PerCpu* pe = arch::SmpGetPercpu(e_cpu);
-    cpu::PerCpu* pp = arch::SmpGetPercpu(p_cpu);
+        cpu::PerCpu* pe = arch::SmpGetPercpu(e_cpu);
+        cpu::PerCpu* pp = arch::SmpGetPercpu(p_cpu);
 
-    // Idle P-core present => the E-core carries the hybrid penalty
-    // and the P-core does not.
-    KASSERT(EffectiveLoad(pe) == kHybridEcorePenalty, "sched",
-            "HybridPlacementSelfTest: E-core penalty not applied while P-core idle");
-    KASSERT(EffectiveLoad(pp) == 0, "sched", "HybridPlacementSelfTest: idle P-core penalized");
+        // Idle P-core present => the E-core carries the hybrid penalty
+        // and the P-core does not.
+        KASSERT(EffectiveLoad(pe) == kHybridEcorePenalty, "sched",
+                "HybridPlacementSelfTest: E-core penalty not applied while P-core idle");
+        KASSERT(EffectiveLoad(pp) == 0, "sched", "HybridPlacementSelfTest: idle P-core penalized");
 
-    // Every P-core busy => no idle P-core, so the E-core penalty
-    // lifts (E-cores are used rather than starved).
-    for (u32 i = 0; i < limit; ++i)
-    {
-        const cpu::Topology* ti = cpu::TopologyForCpu(i);
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (ti != nullptr && p != nullptr && ti->core_class == cpu::kCoreClassPerf)
+        // Every P-core busy => no idle P-core, so the E-core penalty
+        // lifts (E-cores are used rather than starved).
+        for (u32 i = 0; i < limit; ++i)
         {
-            p->runq_normal_len = 1;
+            const cpu::Topology* ti = cpu::TopologyForCpu(i);
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            if (ti != nullptr && p != nullptr && ti->core_class == cpu::kCoreClassPerf)
+            {
+                p->runq_normal_len = 1;
+            }
         }
-    }
-    KASSERT(EffectiveLoad(pe) == 0, "sched", "HybridPlacementSelfTest: E-core penalized with no idle P-core");
+        KASSERT(EffectiveLoad(pe) == 0, "sched", "HybridPlacementSelfTest: E-core penalized with no idle P-core");
 
-    for (u32 i = 0; i < limit; ++i)
-    {
-        cpu::PerCpu* p = arch::SmpGetPercpu(i);
-        if (p != nullptr)
+        for (u32 i = 0; i < limit; ++i)
         {
-            p->runq_normal_len = saved_len[i];
+            cpu::PerCpu* p = arch::SmpGetPercpu(i);
+            if (p != nullptr)
+            {
+                p->runq_normal_len = saved_len[i];
+            }
         }
     }
     arch::SerialWrite("[hybrid-placement-selftest] PASS\n");

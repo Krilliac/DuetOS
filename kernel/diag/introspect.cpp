@@ -238,44 +238,53 @@ bool IsSelftestPin(const char* pin)
 
 void LoadPriorDigest()
 {
-    ::duetos::sync::SpinLockGuard guard(g_lock);
-    if (g_prior_loaded)
+    u32 loaded_count = 0;
+    bool loaded_ok = false;
     {
-        return;
-    }
-    namespace fat = ::duetos::fs::fat32;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        g_stats.prior_present = 0;
-        g_prior_loaded = true; // single-shot — don't keep probing
-        return;
-    }
-    fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, "KERNEL.F0", &e))
-    {
-        g_stats.prior_present = 0;
-        g_prior_loaded = true;
-        return;
-    }
+        ::duetos::sync::SpinLockGuard guard(g_lock);
+        if (g_prior_loaded)
+        {
+            return;
+        }
+        namespace fat = ::duetos::fs::fat32;
+        const fat::Volume* v = fat::Fat32Volume(0);
+        if (v == nullptr)
+        {
+            g_stats.prior_present = 0;
+            g_prior_loaded = true; // single-shot — don't keep probing
+            return;
+        }
+        fat::DirEntry e;
+        if (!fat::Fat32LookupPath(v, "KERNEL.F0", &e))
+        {
+            g_stats.prior_present = 0;
+            g_prior_loaded = true;
+            return;
+        }
 
-    ParseCtx ctx = {};
-    g_prior_used = 0;
-    g_prior_dropped = 0;
-    const bool ok = ReadFileFully(v, &e, &OnChunk, &ctx);
-    if (!ok || ctx.header_bad)
-    {
+        ParseCtx ctx = {};
         g_prior_used = 0;
         g_prior_dropped = 0;
-        g_stats.prior_present = 0;
+        const bool ok = ReadFileFully(v, &e, &OnChunk, &ctx);
+        if (!ok || ctx.header_bad)
+        {
+            g_prior_used = 0;
+            g_prior_dropped = 0;
+            g_stats.prior_present = 0;
+            g_prior_loaded = true;
+            return;
+        }
+        g_stats.prior_present = 1;
+        g_stats.prior_loaded = g_prior_used;
+        g_stats.prior_dropped = g_prior_dropped;
         g_prior_loaded = true;
-        return;
+        loaded_count = g_prior_used;
+        loaded_ok = true;
     }
-    g_stats.prior_present = 1;
-    g_stats.prior_loaded = g_prior_used;
-    g_stats.prior_dropped = g_prior_dropped;
-    g_prior_loaded = true;
-    KLOG_INFO_V("diag/introspect", "prior boot digest loaded", g_prior_used);
+    if (loaded_ok)
+    {
+        KLOG_INFO_V("diag/introspect", "prior boot digest loaded", loaded_count);
+    }
 }
 
 namespace
@@ -322,41 +331,42 @@ bool PriorHasMatch(u8 detector, const char* pin, u32* out_repeat)
 
 void IntrospectComputeAndLog()
 {
-    ::duetos::sync::SpinLockGuard guard(g_lock);
-
-    // Snapshot the current ring into a stack buffer. kPriorDigestCap
-    // is the right size for the comparison because the digest is the
-    // same shape; we don't try to classify records the digest
-    // couldn't hold.
-    ::duetos::diag::FixRecord current[kPriorDigestCap];
-    const u64 cur_count = ::duetos::diag::FixJournalSnapshot(current, kPriorDigestCap);
-
     u32 new_count = 0;
     u32 persistent = 0;
     u32 resolved = 0;
-
-    for (u64 i = 0; i < cur_count; ++i)
     {
-        if (IsSelftestPin(current[i].source_pin))
-            continue;
-        if (PriorHasMatch(current[i].detector, current[i].source_pin, nullptr))
-            ++persistent;
-        else
-            ++new_count;
-    }
-    for (u32 i = 0; i < g_prior_used; ++i)
-    {
-        if (IsSelftestPin(g_prior[i].source_pin))
-            continue;
-        if (!CurrentRingHasMatch(current, cur_count, g_prior[i].detector, g_prior[i].source_pin, nullptr))
-            ++resolved;
-    }
+        ::duetos::sync::SpinLockGuard guard(g_lock);
 
-    g_stats.current_total = static_cast<u32>(cur_count);
-    g_stats.new_count = new_count;
-    g_stats.persistent = persistent;
-    g_stats.resolved = resolved;
-    g_stats.last_computed += 1;
+        // Snapshot the current ring into a stack buffer. kPriorDigestCap
+        // is the right size for the comparison because the digest is the
+        // same shape; we don't try to classify records the digest
+        // couldn't hold.
+        ::duetos::diag::FixRecord current[kPriorDigestCap];
+        const u64 cur_count = ::duetos::diag::FixJournalSnapshot(current, kPriorDigestCap);
+
+        for (u64 i = 0; i < cur_count; ++i)
+        {
+            if (IsSelftestPin(current[i].source_pin))
+                continue;
+            if (PriorHasMatch(current[i].detector, current[i].source_pin, nullptr))
+                ++persistent;
+            else
+                ++new_count;
+        }
+        for (u32 i = 0; i < g_prior_used; ++i)
+        {
+            if (IsSelftestPin(g_prior[i].source_pin))
+                continue;
+            if (!CurrentRingHasMatch(current, cur_count, g_prior[i].detector, g_prior[i].source_pin, nullptr))
+                ++resolved;
+        }
+
+        g_stats.current_total = static_cast<u32>(cur_count);
+        g_stats.new_count = new_count;
+        g_stats.persistent = persistent;
+        g_stats.resolved = resolved;
+        g_stats.last_computed += 1;
+    }
 
     // Structured line for log-grep + boot-log-analyze.sh — same shape
     // as `[smoke] fix_journal=ok ...` lines elsewhere. Stays at INFO.
