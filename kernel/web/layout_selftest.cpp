@@ -160,6 +160,14 @@ void LayoutSelfTest()
                        // interior space — so the child's content y equals .pc's
                        // border-box (background FillRect) top exactly.
                        "<div class=pc><div class=pck>PCKID</div></div>"
+                       // Flexbox row with gap, flex-grow, and align-self:
+                       // 160px container, 10px gap -> 150px distributable across
+                       // flex:1 (50px) and flex:2 (100px); cross height 40px
+                       // stretches #f1 and centers #f2 (height:20px -> +10px y).
+                       "<div class=flexrow>"
+                       "<div class=fx1>FXA</div>"
+                       "<div class=fx2>FXB</div>"
+                       "</div>"
                        "</body>";
 
     const char* css = "#box { background-color: #112233; padding: 10px; width: 200px; }"
@@ -178,6 +186,9 @@ void LayoutSelfTest()
                       // collapse through .pc rather than indent inside it.
                       ".pc { margin: 0; background-color: #445566; line-height: 16px; }"
                       ".pck { margin-top: 40px; line-height: 16px; }"
+                      ".flexrow { display: flex; gap: 10px; height: 40px; align-items: stretch; margin: 0; }"
+                      ".fx1 { flex: 1; background-color: #aa1122; }"
+                      ".fx2 { flex: 2; height: 20px; align-self: center; background-color: #22aa44; }"
                       "span { line-height: 16px; }"
                       // Make geometry deterministic: drop the UA body margin
                       // (8px) so child boxes start at the viewport origin, and
@@ -470,9 +481,32 @@ void LayoutSelfTest()
         return;
     }
 
-    arch::SerialWrite("[layout-selftest] PASS (block+inline display list: bg-rect, bold heading, wrap, "
+    // --- Check 11: Flexbox row grow, gap, stretch, and align-self:center. ---
+    // `.flexrow` is 160px wide, 40px tall, `gap: 10px`:
+    //   - `.fx1` (`flex: 1`, auto height, stretched) -> x=0, w=50, h=40
+    //   - `.fx2` (`flex: 2`, height:20px, align-self:center) -> x=60, w=100, h=20,
+    //     y = fx1.y + (40 - 20)/2 = fx1.y + 10.
+    const DisplayItem* fx1Bg = FindFillRect(*dl, 0xaa, 0x11, 0x22);
+    const DisplayItem* fx2Bg = FindFillRect(*dl, 0x22, 0xaa, 0x44);
+    if (fx1Bg == nullptr || fx2Bg == nullptr)
+    {
+        Fail(31);
+        return;
+    }
+    if (fx1Bg->rect.x != 0 || fx1Bg->rect.w != 50 || fx1Bg->rect.h != 40)
+    {
+        Fail(32);
+        return;
+    }
+    if (fx2Bg->rect.x != 60 || fx2Bg->rect.w != 100 || fx2Bg->rect.h != 20 || fx2Bg->rect.y - fx1Bg->rect.y != 10)
+    {
+        Fail(33);
+        return;
+    }
+
+    arch::SerialWrite("[layout-selftest] PASS (block+inline+flexbox display list: bg-rect, bold heading, wrap, "
                       "stacked-y, display:none, center-align, anon-block-wrap, block-in-inline, "
-                      "margin-collapse, parent-child-collapse, node-ref)\n");
+                      "margin-collapse, parent-child-collapse, node-ref, flexbox)\n");
 }
 
 } // namespace duetos::web

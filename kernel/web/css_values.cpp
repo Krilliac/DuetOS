@@ -9,6 +9,7 @@
  */
 
 #include "web/css.h"
+#include "web/css_internal.h"
 
 #include "util/string.h"
 
@@ -311,22 +312,28 @@ bool ParseLength(const char* s, Length& out)
     }
 
     const char* p = s;
+    const bool hadIntDigit = IsDigit(*p);
     u32 whole = ScanUint(p);
     u32 milli = 0;
+    bool hadFracDigit = false;
     if (*p == '.')
     {
         ++p;
         u32 scale = 100;
-        while (IsDigit(*p) && scale > 0)
-        {
-            milli += static_cast<u32>(*p - '0') * scale;
-            scale /= 10;
-            ++p;
-        }
         while (IsDigit(*p))
         {
+            hadFracDigit = true;
+            if (scale > 0)
+            {
+                milli += static_cast<u32>(*p - '0') * scale;
+                scale /= 10;
+            }
             ++p;
         }
+    }
+    if (!hadIntDigit && !hadFracDigit)
+    {
+        return false;
     }
 
     while (IsSpace(*p))
@@ -341,14 +348,183 @@ bool ParseLength(const char* s, Length& out)
     }
     if (TokEq(p, "em", true) || TokEq(p, "rem", true))
     {
-        i32 px = static_cast<i32>(((whole * 1000u + milli) * 16u + 500u) / 1000u);
-        out = Length::Px(neg ? -px : px);
+        u64 px = ((static_cast<u64>(whole) * 1000u + milli) * 16u + 500u) / 1000u;
+        if (px > 1000000u)
+        {
+            px = 1000000u;
+        }
+        i32 v = static_cast<i32>(px);
+        out = Length::Px(neg ? -v : v);
         return true;
     }
     // px or unitless (default to px).
     i32 v = static_cast<i32>(whole);
     out = Length::Px(neg ? -v : v);
     return true;
+}
+
+bool ParseFlexFactor(const char* s, u32& out)
+{
+    if (s == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    if (*s == '-')
+    {
+        return false; // negative flex-grow / flex-shrink is invalid per CSS Flexbox
+    }
+    if (*s == '+')
+    {
+        ++s;
+    }
+    const char* p = s;
+    const bool hadIntDigit = IsDigit(*p);
+    const u32 whole = ScanUint(p);
+    u32 milli = 0;
+    bool hadFracDigit = false;
+    bool hadNonZeroSubMilli = false;
+    if (*p == '.')
+    {
+        ++p;
+        u32 scale = 100;
+        while (IsDigit(*p))
+        {
+            hadFracDigit = true;
+            const u32 d = static_cast<u32>(*p - '0');
+            if (scale > 0)
+            {
+                milli += d * scale;
+                scale /= 10;
+            }
+            else if (d != 0)
+            {
+                hadNonZeroSubMilli = true;
+            }
+            ++p;
+        }
+    }
+    if (!hadIntDigit && !hadFracDigit)
+    {
+        return false;
+    }
+    while (IsSpace(*p))
+    {
+        ++p;
+    }
+    if (*p != '\0')
+    {
+        return false; // trailing unit or garbage — not a bare <number>
+    }
+    u64 scaled = static_cast<u64>(whole) * static_cast<u64>(kFlexFactorScale) + static_cast<u64>(milli);
+    if (scaled == 0 && hadNonZeroSubMilli)
+    {
+        scaled = 1; // preserve positive non-zero factor
+    }
+    if (scaled > kMaxFlexFactor)
+    {
+        scaled = kMaxFlexFactor;
+    }
+    out = static_cast<u32>(scaled);
+    return true;
+}
+
+bool ParseStrictNonNegLength(const char* s, Length& out)
+{
+    if (s == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    if (*s == '-')
+    {
+        return false;
+    }
+    if (*s == '+')
+    {
+        ++s;
+    }
+    const char* p = s;
+    const bool hadIntDigit = IsDigit(*p);
+    const u32 whole = ScanUint(p);
+    u32 milli = 0;
+    bool hadFracDigit = false;
+    if (*p == '.')
+    {
+        ++p;
+        u32 scale = 100;
+        while (IsDigit(*p))
+        {
+            hadFracDigit = true;
+            if (scale > 0)
+            {
+                milli += static_cast<u32>(*p - '0') * scale;
+                scale /= 10;
+            }
+            ++p;
+        }
+    }
+    if (!hadIntDigit && !hadFracDigit)
+    {
+        return false;
+    }
+
+    auto onlyTrailingSpace = [](const char* q) -> bool
+    {
+        while (IsSpace(*q))
+        {
+            ++q;
+        }
+        return *q == '\0';
+    };
+
+    if (*p == '%')
+    {
+        if (!onlyTrailingSpace(p + 1))
+        {
+            return false;
+        }
+        out = Length{LengthKind::Percent, static_cast<i32>(whole)};
+        return true;
+    }
+    if (Lower(p[0]) == 'p' && Lower(p[1]) == 'x' && onlyTrailingSpace(p + 2))
+    {
+        out = Length::Px(static_cast<i32>(whole));
+        return true;
+    }
+    if (Lower(p[0]) == 'e' && Lower(p[1]) == 'm' && onlyTrailingSpace(p + 2))
+    {
+        u64 px = ((static_cast<u64>(whole) * 1000u + milli) * 16u + 500u) / 1000u;
+        if (px > 1000000u)
+        {
+            px = 1000000u;
+        }
+        out = Length::Px(static_cast<i32>(px));
+        return true;
+    }
+    if (Lower(p[0]) == 'r' && Lower(p[1]) == 'e' && Lower(p[2]) == 'm' && onlyTrailingSpace(p + 3))
+    {
+        u64 px = ((static_cast<u64>(whole) * 1000u + milli) * 16u + 500u) / 1000u;
+        if (px > 1000000u)
+        {
+            px = 1000000u;
+        }
+        out = Length::Px(static_cast<i32>(px));
+        return true;
+    }
+    // Unitless zero is a valid CSS <length>; non-zero unitless tokens are rejected.
+    if (onlyTrailingSpace(p) && whole == 0 && milli == 0)
+    {
+        out = Length::Px(0);
+        return true;
+    }
+    return false;
 }
 
 } // namespace duetos::web
