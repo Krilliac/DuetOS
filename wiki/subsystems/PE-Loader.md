@@ -400,6 +400,7 @@ evolution.
 
 - [Win32 PE Subsystem](Win32-PE-Subsystem.md)
 - [Win32 DLLs](Win32-DLLs.md)
+- [Win32 Surface Status](../reference/Win32-Surface-Status.md#vcruntime140dll--330-loc) — `vcruntime140` FH3 / compressed FH4 C++ EH personality (`__CxxFrameHandler3`, `__CxxFrameHandler4`)
 - [Memory Management](../kernel/Memory-Management.md) — `AddressSpace`
 - [Process Model](../kernel/Process-Model.md)
 - [W^X / NX Enforcement](../security/WX-Enforcement.md)

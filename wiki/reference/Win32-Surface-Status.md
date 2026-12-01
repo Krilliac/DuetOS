@@ -312,7 +312,8 @@ syscall routing shows up immediately.
   `FreeLibraryAndExitThread`,
   `GetCommandLineA/W`, `GetEnvironmentVariableA/W`,
   `GetEnvironmentStringsW`, `FreeEnvironmentStringsW`,
-  `GetSystemInfo`, `GetVersionExW`, `GetComputerNameW`,
+  `GetSystemInfo`, `GetVersionExW`, `VerifyVersionInfoW`,
+  `VerSetConditionMask`, `GetComputerNameW`,
   `GetUserNameA/W`, `GetStdHandle`, `WriteConsoleA/W`,
   `OutputDebugStringA/W`, per-thread `GetLastError` / `SetLastError`
 - Threading: `CreateThread`, `GetExitCodeThread`, `WaitForSingleObject`,
@@ -517,6 +518,14 @@ syscall routing shows up immediately.
 - `GetProductInfo` — GAP. DuetOS has no edition concept; reports
   `PRODUCT_PROFESSIONAL`, consistent with the version
   `GetVersionExW` already reports.
+- `VerifyVersionInfoW` / `VerSetConditionMask` — REAL evaluation
+  against DuetOS's reported Windows 10.0 build 19041 Workstation
+  (`VER_PLATFORM_WIN32_NT`, suite 0) identity, evaluating
+  `(Major, Minor, ServicePackMajor, ServicePackMinor)` as a coupled
+  lexicographical tuple alongside `BuildNumber`, `PlatformId`,
+  `SuiteMask` (`VER_AND`/`VER_OR`), and `ProductType`; fails with
+  `ERROR_OLD_WIN_VERSION` (`1150`) or `ERROR_INVALID_PARAMETER` (`87`).
+  Verified by `tests/host/test_win32_verify_version.cpp`.
 - Deliberately **not** provided (absent is more honest than
   present): `ResolveDelayLoadedAPI` / `DelayLoadFailureHook` —
   resolution needs `GetProcAddress`, which lives only in the
@@ -1082,16 +1091,19 @@ focus of any current slice.
 - Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
 - WMI client: every Wmi* call — STUB
 - `GetTokenInformation` for **every class except TokenUser** —
-  STUB. Groups, privileges, integrity level and elevation state
-  are kernel-owned in DuetOS and have no Win32-token projection,
-  so a caller reading those fields reads zeroes, not this
-  process's real authority.
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB.
-  The SDDL string is **not parsed**; the descriptor returned is a
-  valid, initialised `SECURITY_DESCRIPTOR` with no DACL that a
-  caller can round-trip and free, but it does not express what the
-  caller asked for. Cannot escalate (see the security note above),
-  but a caller that believes it built a restrictive DACL is wrong.
+  STUB (fail-closed). Groups, privileges, integrity level and
+  elevation state are kernel-owned in DuetOS and have no Win32-token
+  projection; unhandled classes now fail closed with `FALSE` and
+  `ERROR_NOT_SUPPORTED` (`*used = 0`) instead of returning zeroes
+  with `TRUE`.
+- `SetTokenInformation` — STUB (fail-closed). Returns `FALSE` +
+  `ERROR_NOT_SUPPORTED`; process authority is immutable through the
+  Win32 facade.
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB
+  (fail-closed). Returns `FALSE` + `ERROR_NOT_SUPPORTED` with
+  `*SecurityDescriptor = NULL` (invalid parameters/revision return
+  `ERROR_INVALID_PARAMETER`) instead of allocating an empty NULL-DACL
+  `SECURITY_DESCRIPTOR`.
 - `SetEntriesInAclW` — STUB. Returns `ERROR_NOT_SUPPORTED` and a
   NULL ACL. Deliberately the loud answer: a caller that checks the
   return value learns its ACL was not built, rather than attaching
@@ -1319,15 +1331,21 @@ x64 CRT rows the honest split is:
 ### vcruntime140.dll  (~330 LOC)
 
 Stack-frame / SEH unwind primitives for MSVC-built code.
-`__CxxFrameHandler3`, `_CxxThrowException`, `__std_terminate`,
-`memcpy` / `memset` / `memmove` aliases, and `__chkstk` are REAL;
-`__C_specific_handler` is a PE forwarder to ntdll's real
-scope-table walker (it used to be a second, always-ContinueSearch
-body here). The x64 C++ path uses bounded table-based unwinding and
-a two-pass target transfer, including by-value catches, reference
-catches, and cross-frame destructor ordering. Copy-ctor catch
-objects, compressed FH4 metadata, and ESTypeList remain explicit
-gaps.
+`__CxxFrameHandler3`, `__CxxFrameHandler4`, `_CxxThrowException`,
+`__std_terminate`, `memcpy` / `memset` / `memmove` aliases, and
+`__chkstk` are REAL; `__C_specific_handler` is a PE forwarder to
+ntdll's real scope-table walker (it used to be a second,
+always-ContinueSearch body here). The x64 C++ path uses bounded
+table-based unwinding and a two-pass target transfer, including
+by-value catches, reference catches, and cross-frame destructor
+ordering; `__CxxFrameHandler4` decodes compressed FH4 metadata
+(`FuncInfo4`, `UWMap4` `DtorWithObj`/`DtorWithPtrToObj`/`RVA`,
+`TryBlockMap4`, `HandlerMap4`, `IPtoStateMap4`/`SepIPtoStateMap4`,
+continuation-index `TargetIp`, and `isCatch` `dispFrame`) via
+`fh4_decode.h` bounded against `pe_unwind_bounds.h`, with
+`[cxxeh-dbg]` logging gated off unless `DUETOS_CXXEH_DBG` is defined
+(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-ctor catch
+objects and ESTypeList remain explicit gaps.
 
 **Rethrow (`throw;`) does not work** — the process dies on the
 unhandled path. The compiler emits it as

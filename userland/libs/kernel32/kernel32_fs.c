@@ -1,3 +1,4 @@
+#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
 #include "kernel32_internal.h"
 #include "createprocess_cmdline.h"
 
@@ -1679,46 +1680,259 @@ __declspec(dllexport) BOOL GetVersionExW(void* info)
     return 1;
 }
 
-// STUB: no OSVERSIONINFOEX field is compared and no condition is evaluated —
-// every version test is answered TRUE, so a caller gating on "at least
-// Windows N" runs its newest-OS path unconditionally.
-__declspec(dllexport) BOOL VerifyVersionInfoW(void* info, DWORD type_mask, unsigned long long cond_mask)
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */
+
+#ifdef DUETOS_VERIFY_VERSION_IMPL_ONLY
+typedef unsigned int DWORD;
+typedef int BOOL;
+#endif
+
+/* Pure OSVERSIONINFOEXW verification against DuetOS's reported Windows 10
+ * version (10.0 build 19041, VER_PLATFORM_WIN32_NT, suite 0,
+ * VER_NT_WORKSTATION = 1 — matching GetVersionExA/W and ntdll!RtlGetVersion).
+ * Separated from SetLastError so tests/host/test_win32_verify_version.cpp
+ * exercises this exact implementation without executing ring-3 `int $0x80`. */
+#define DUET_VER_MINORVERSION 0x00000001u
+#define DUET_VER_MAJORVERSION 0x00000002u
+#define DUET_VER_BUILDNUMBER 0x00000004u
+#define DUET_VER_PLATFORMID 0x00000008u
+#define DUET_VER_SERVICEPACKMINOR 0x00000010u
+#define DUET_VER_SERVICEPACKMAJOR 0x00000020u
+#define DUET_VER_SUITENAME 0x00000040u
+#define DUET_VER_PRODUCT_TYPE 0x00000080u
+#define DUET_VER_ALL_TYPES 0x000000FFu
+#define DUET_VER_EX_TYPES 0x000000F0u
+
+#define DUET_VER_EQUAL 1u
+#define DUET_VER_GREATER 2u
+#define DUET_VER_GREATER_EQUAL 3u
+#define DUET_VER_LESS 4u
+#define DUET_VER_LESS_EQUAL 5u
+#define DUET_VER_AND 6u
+#define DUET_VER_OR 7u
+
+#define DUET_OS_MAJOR_VERSION 10u
+#define DUET_OS_MINOR_VERSION 0u
+#define DUET_OS_BUILD_NUMBER 19041u
+#define DUET_OS_PLATFORM_ID 2u /* VER_PLATFORM_WIN32_NT */
+#define DUET_OS_SP_MAJOR 0u
+#define DUET_OS_SP_MINOR 0u
+#define DUET_OS_SUITE_MASK 0u
+#define DUET_OS_PRODUCT_TYPE 1u /* VER_NT_WORKSTATION */
+
+#define DUET_ERROR_INVALID_PARAMETER 87u
+#define DUET_ERROR_OLD_WIN_VERSION 1150u
+
+static unsigned int duet_ver_read_u32(const unsigned char* p)
 {
-    (void)info;
-    (void)type_mask;
-    (void)cond_mask;
-    return 1;
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8u) | ((unsigned int)p[2] << 16u) | ((unsigned int)p[3] << 24u);
 }
 
-/* VerSetConditionMask — build the condition mask VerifyVersionInfo
- * consumes. Pure bit arithmetic with a fully specified contract, so
- * this is exact: the 3-bit condition is placed in the slot that
- * belongs to the *lowest* set type bit, and the caller ORs one type
- * at a time (that is what the VER_SET_CONDITION macro does).
- *
- * Slot order is the VER_* bit order:
- *   MINORVERSION 0x01 -> shift 0     SERVICEPACKMINOR 0x10 -> shift 12
- *   MAJORVERSION 0x02 -> shift 3     SERVICEPACKMAJOR 0x20 -> shift 15
- *   BUILDNUMBER  0x04 -> shift 6     SUITENAME        0x40 -> shift 18
- *   PLATFORMID   0x08 -> shift 9     PRODUCT_TYPE     0x80 -> shift 21
- *
- * Our VerifyVersionInfoW is a STUB that never reads the mask, but a
- * caller that builds one and compares it against a value it cached
- * still gets the right bits. */
-__declspec(dllexport) unsigned long long VerSetConditionMask(unsigned long long cond_mask, DWORD type_mask,
-                                                             unsigned char condition)
+static unsigned int duet_ver_read_u16(const unsigned char* p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8u);
+}
+
+static int duet_ver_cmp_scalar(unsigned int actual, unsigned int req, unsigned int cond)
+{
+    switch (cond)
+    {
+    case DUET_VER_EQUAL:
+        return actual == req;
+    case DUET_VER_GREATER:
+        return actual > req;
+    case DUET_VER_GREATER_EQUAL:
+        return actual >= req;
+    case DUET_VER_LESS:
+        return actual < req;
+    case DUET_VER_LESS_EQUAL:
+        return actual <= req;
+    default:
+        return 0;
+    }
+}
+
+static unsigned long long duet_ver_set_condition_mask(unsigned long long cond_mask, DWORD type_mask,
+                                                      unsigned char condition)
 {
     const unsigned long long cond = (unsigned long long)(condition & 0x07u);
-    if (type_mask == 0 || cond == 0)
+    if (type_mask == 0u || cond == 0u)
         return cond_mask;
-    for (unsigned shift_index = 0; shift_index < 8; ++shift_index)
+    for (unsigned shift_index = 0u; shift_index < 8u; ++shift_index)
     {
-        if ((type_mask & (1u << shift_index)) == 0)
+        if ((type_mask & (1u << shift_index)) == 0u)
             continue;
-        cond_mask |= cond << (shift_index * 3u);
+        const unsigned shift = shift_index * 3u;
+        cond_mask = (cond_mask & ~(7ULL << shift)) | (cond << shift);
         break; /* only the lowest set type bit is assigned */
     }
     return cond_mask;
+}
+
+static BOOL duet_verify_version_info_w_eval(const void* info, DWORD type_mask, unsigned long long cond_mask,
+                                            DWORD* out_last_error)
+{
+    DWORD dummy_err = 0u;
+    DWORD* err_out = (out_last_error != (DWORD*)0) ? out_last_error : &dummy_err;
+
+    if (info == (const void*)0 || type_mask == 0u || (type_mask & ~DUET_VER_ALL_TYPES) != 0u)
+    {
+        *err_out = DUET_ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+
+    const unsigned char* raw = (const unsigned char*)info;
+    const unsigned int struct_size = duet_ver_read_u32(raw + 0u);
+    if (struct_size < 276u || ((type_mask & DUET_VER_EX_TYPES) != 0u && struct_size < 284u))
+    {
+        *err_out = DUET_ERROR_INVALID_PARAMETER;
+        return 0;
+    }
+
+    /* Validate all condition slots before comparing fields. */
+    for (unsigned shift_index = 0u; shift_index < 8u; ++shift_index)
+    {
+        const unsigned int bit = 1u << shift_index;
+        if ((type_mask & bit) == 0u)
+            continue;
+        const unsigned int cond = (unsigned int)((cond_mask >> (shift_index * 3u)) & 0x07u);
+        if (bit == DUET_VER_SUITENAME)
+        {
+            if (cond != DUET_VER_AND && cond != DUET_VER_OR)
+            {
+                *err_out = DUET_ERROR_INVALID_PARAMETER;
+                return 0;
+            }
+        }
+        else if (cond < DUET_VER_EQUAL || cond > DUET_VER_LESS_EQUAL)
+        {
+            *err_out = DUET_ERROR_INVALID_PARAMETER;
+            return 0;
+        }
+    }
+
+    /* Evaluate (Major, Minor, ServicePackMajor, ServicePackMinor) as a coupled
+     * lexicographical tuple per Win32 VerifyVersionInfoW semantics so e.g.
+     * 10.0 >= 6.3 succeeds on Major (10 > 6) without failing Minor (0 < 3). */
+    static const unsigned int kTupleBits[4] = {
+        DUET_VER_MAJORVERSION,
+        DUET_VER_MINORVERSION,
+        DUET_VER_SERVICEPACKMAJOR,
+        DUET_VER_SERVICEPACKMINOR,
+    };
+    static const unsigned int kTupleShifts[4] = {1u, 0u, 5u, 4u};
+    const unsigned int actual_tuple[4] = {
+        DUET_OS_MAJOR_VERSION,
+        DUET_OS_MINOR_VERSION,
+        DUET_OS_SP_MAJOR,
+        DUET_OS_SP_MINOR,
+    };
+    const unsigned int req_tuple[4] = {
+        duet_ver_read_u32(raw + 4u),
+        duet_ver_read_u32(raw + 8u),
+        (struct_size >= 284u) ? duet_ver_read_u16(raw + 276u) : 0u,
+        (struct_size >= 284u) ? duet_ver_read_u16(raw + 278u) : 0u,
+    };
+
+    int tuple_decided = 0;
+    int need_strict = 0;
+    for (unsigned i = 0u; i < 4u; ++i)
+    {
+        if ((type_mask & kTupleBits[i]) == 0u)
+            continue;
+        const unsigned int cond = (unsigned int)((cond_mask >> (kTupleShifts[i] * 3u)) & 0x07u);
+        if (cond == DUET_VER_GREATER || cond == DUET_VER_LESS)
+            need_strict = 1;
+        if (!duet_ver_cmp_scalar(actual_tuple[i], req_tuple[i], cond))
+        {
+            if (actual_tuple[i] != req_tuple[i] || (cond != DUET_VER_GREATER && cond != DUET_VER_LESS))
+            {
+                *err_out = DUET_ERROR_OLD_WIN_VERSION;
+                return 0;
+            }
+        }
+        else if (actual_tuple[i] != req_tuple[i] && cond != DUET_VER_EQUAL)
+        {
+            tuple_decided = 1;
+            break;
+        }
+    }
+    if (!tuple_decided && need_strict)
+    {
+        *err_out = DUET_ERROR_OLD_WIN_VERSION;
+        return 0;
+    }
+
+    if ((type_mask & DUET_VER_BUILDNUMBER) != 0u)
+    {
+        const unsigned int cond = (unsigned int)((cond_mask >> (2u * 3u)) & 0x07u);
+        if (!duet_ver_cmp_scalar(DUET_OS_BUILD_NUMBER, duet_ver_read_u32(raw + 12u), cond))
+        {
+            *err_out = DUET_ERROR_OLD_WIN_VERSION;
+            return 0;
+        }
+    }
+
+    if ((type_mask & DUET_VER_PLATFORMID) != 0u)
+    {
+        const unsigned int cond = (unsigned int)((cond_mask >> (3u * 3u)) & 0x07u);
+        if (!duet_ver_cmp_scalar(DUET_OS_PLATFORM_ID, duet_ver_read_u32(raw + 16u), cond))
+        {
+            *err_out = DUET_ERROR_OLD_WIN_VERSION;
+            return 0;
+        }
+    }
+
+    if ((type_mask & DUET_VER_SUITENAME) != 0u)
+    {
+        const unsigned int cond = (unsigned int)((cond_mask >> (6u * 3u)) & 0x07u);
+        const unsigned int req_suite = duet_ver_read_u16(raw + 280u);
+        if (cond == DUET_VER_AND)
+        {
+            if ((DUET_OS_SUITE_MASK & req_suite) != req_suite)
+            {
+                *err_out = DUET_ERROR_OLD_WIN_VERSION;
+                return 0;
+            }
+        }
+        else if (req_suite != 0u && (DUET_OS_SUITE_MASK & req_suite) == 0u)
+        {
+            *err_out = DUET_ERROR_OLD_WIN_VERSION;
+            return 0;
+        }
+    }
+
+    if ((type_mask & DUET_VER_PRODUCT_TYPE) != 0u)
+    {
+        const unsigned int cond = (unsigned int)((cond_mask >> (7u * 3u)) & 0x07u);
+        const unsigned int req_product = (unsigned int)raw[282];
+        if (!duet_ver_cmp_scalar(DUET_OS_PRODUCT_TYPE, req_product, cond))
+        {
+            *err_out = DUET_ERROR_OLD_WIN_VERSION;
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
+#ifndef DUETOS_VERIFY_VERSION_IMPL_ONLY
+__declspec(dllexport) BOOL VerifyVersionInfoW(void* info, DWORD type_mask, unsigned long long cond_mask)
+{
+    DWORD err = 0u;
+    const BOOL ok = duet_verify_version_info_w_eval(info, type_mask, cond_mask, &err);
+    if (!ok)
+        SetLastError(err);
+    return ok;
+}
+
+/* VerSetConditionMask — build the condition mask VerifyVersionInfo
+ * consumes. Clears and sets the 3-bit slot for the lowest set bit of
+ * `type_mask` per Windows VER_SET_CONDITION semantics. */
+__declspec(dllexport) unsigned long long VerSetConditionMask(unsigned long long cond_mask, DWORD type_mask,
+                                                             unsigned char condition)
+{
+    return duet_ver_set_condition_mask(cond_mask, type_mask, condition);
 }
 
 /* CheckRemoteDebuggerPresent — always FALSE. */
@@ -2364,3 +2578,4 @@ __declspec(dllexport) BOOL SetFileInformationByHandle(HANDLE hFile, int FileInfo
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
     return 0;
 }
+#endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */

@@ -1849,28 +1849,27 @@ __declspec(dllexport) BOOL GetTokenInformation(HANDLE token, DWORD info_class, v
         return 1;
     }
 
-    // STUB: every class other than TokenUser is answered with a zero-filled
-    // buffer. Groups, privileges, integrity level and elevation state are all
-    // kernel-owned in DuetOS and have no Win32-token projection, so a caller
-    // reading these fields reads zeroes, not this process's real authority.
-    if (info != (void*)0)
-    {
-        unsigned char* b = (unsigned char*)info;
-        for (DWORD i = 0; i < info_len; ++i)
-            b[i] = 0;
-    }
-    if (used)
-        *used = info_len > 16 ? 16 : info_len;
-    return 1;
+    // STUB: groups, privileges, integrity level, and elevation state have no
+    // Win32-token projection in DuetOS (authority is kernel-owned via kCap*).
+    // Fail closed with ERROR_NOT_SUPPORTED instead of returning a zero-filled
+    // buffer with TRUE.
+    if (used != (DWORD*)0)
+        *used = 0u;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
 }
 
+// STUB: DuetOS process authority is kernel-owned (kCap*) and immutable
+// through the Win32 token facade; fail closed instead of claiming privilege
+// or integrity updates succeeded.
 __declspec(dllexport) BOOL SetTokenInformation(HANDLE token, DWORD info_class, void* info, DWORD info_len)
 {
     (void)token;
     (void)info_class;
     (void)info;
     (void)info_len;
-    return 1;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
 }
 
 __declspec(dllexport) BOOL DuplicateToken(HANDLE token, DWORD level, HANDLE* dup)
@@ -2529,39 +2528,24 @@ __declspec(dllexport) BOOL LookupAccountNameW(const wchar_t16* lpSystemName, con
     return lookup_emit_w(domain, ReferencedDomainName, cchReferencedDomainName);
 }
 
-// STUB: the SDDL string is not parsed. The descriptor handed back is a
-// valid, initialised SECURITY_DESCRIPTOR with no DACL, which every caller
-// can round-trip through Get/SetSecurityDescriptor* and free, but it does
-// NOT express what the caller asked for. This cannot widen anyone's
-// authority (see the block header: DuetOS gates on kernel capabilities and
-// never reads a descriptor), yet a caller that believes it built a
-// restrictive DACL is wrong. The marker stays until an SDDL parser lands.
+// STUB: SDDL parsing is not implemented. Fail closed with ERROR_NOT_SUPPORTED
+// and a NULL descriptor rather than allocating an empty NULL-DACL
+// SECURITY_DESCRIPTOR that callers mistake for a parsed restrictive ACL.
 __declspec(dllexport) BOOL
 ConvertStringSecurityDescriptorToSecurityDescriptorW(const wchar_t16* StringSecurityDescriptor, DWORD StringSDRevision,
                                                      void** SecurityDescriptor, DWORD* SecurityDescriptorSize)
 {
-    if (StringSecurityDescriptor == (const wchar_t16*)0 || SecurityDescriptor == (void**)0 || StringSDRevision != 1)
+    if (SecurityDescriptor != (void**)0)
+        *SecurityDescriptor = (void*)0;
+    if (SecurityDescriptorSize != (DWORD*)0)
+        *SecurityDescriptorSize = 0u;
+    if (StringSecurityDescriptor == (const wchar_t16*)0 || SecurityDescriptor == (void**)0 || StringSDRevision != 1u)
     {
         adv_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)11), /* SYS_HEAP_ALLOC */
-                       "D"((long long)sizeof(DUETOS_SECURITY_DESCRIPTOR))
-                     : "memory");
-    if (rv == 0)
-    {
-        *SecurityDescriptor = (void*)0;
-        adv_set_last_error(ERROR_NOT_SUPPORTED);
-        return 0;
-    }
-    InitializeSecurityDescriptor((DUETOS_SECURITY_DESCRIPTOR*)rv, 1);
-    *SecurityDescriptor = (void*)rv;
-    if (SecurityDescriptorSize != (DWORD*)0)
-        *SecurityDescriptorSize = (DWORD)sizeof(DUETOS_SECURITY_DESCRIPTOR);
-    return 1;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
 }
 
 // STUB: the EXPLICIT_ACCESS array is not encoded into an ACL. Returning
