@@ -67,7 +67,8 @@ using duetos::drivers::video::WindowPaintFocusGlow;
 namespace
 {
 
-constexpr u32 kFieldMax = kAuthNameMax; // both name and pw buffers share the cap
+constexpr u32 kUsernameFieldMax = kAuthNameMax;
+constexpr u32 kPasswordFieldMax = kAuthPasswordMax;
 
 enum class Field : u8
 {
@@ -80,8 +81,8 @@ struct State
     bool active;
     LoginMode mode;
     Field focus;
-    char username[kFieldMax];
-    char password[kFieldMax];
+    char username[kUsernameFieldMax];
+    char password[kPasswordFieldMax];
     u32 username_len;
     u32 password_len;
     const char* status; // non-null string shown beneath the form
@@ -94,7 +95,7 @@ struct State
     // refuse credentials for any other account. Cleared on
     // successful unlock and on LoginReopen.
     bool locked;
-    char locked_user[kFieldMax];
+    char locked_user[kUsernameFieldMax];
 };
 
 constinit State g_login = {};
@@ -139,9 +140,9 @@ void CopyName(char* dst, const char* src, u32 cap)
     dst[i] = '\0';
 }
 
-void FieldAppend(char* buf, u32* len, char c)
+void FieldAppend(char* buf, u32* len, u32 cap, char c)
 {
-    if (*len + 1 >= kFieldMax)
+    if (*len + 1 >= cap)
     {
         return;
     }
@@ -186,12 +187,12 @@ void TtyFeedChar(char c)
 {
     if (g_login.focus == Field::Username)
     {
-        FieldAppend(g_login.username, &g_login.username_len, c);
+        FieldAppend(g_login.username, &g_login.username_len, kUsernameFieldMax, c);
         ConsoleWriteChar(c);
     }
     else
     {
-        FieldAppend(g_login.password, &g_login.password_len, c);
+        FieldAppend(g_login.password, &g_login.password_len, kPasswordFieldMax, c);
         ConsoleWriteChar('*');
     }
 }
@@ -693,25 +694,8 @@ bool GuiTrySubmit()
     }
     ++g_login.attempts;
     g_login.status = "LOGIN FAILED - CHECK USERNAME / PASSWORD";
-    // Emit the submitted username + password length on serial for
-    // operator forensics (password VALUE never logged). Matches
-    // the audit trail any sane login daemon writes after a bad
-    // attempt.
-    duetos::arch::SerialWrite("[login-debug] submitted username=\"");
-    duetos::arch::SerialWrite(g_login.username);
-    duetos::arch::SerialWrite("\" password_len=");
-    duetos::arch::SerialWriteHex(g_login.password_len);
-    duetos::arch::SerialWrite("\n");
     // Clear BOTH fields and reset focus to Username on a failed
-    // attempt. Retaining the username caused two real problems:
-    //   1. The next submit inherited the old username with a new
-    //      password typed into the wrong field, producing
-    //      confusing failures for an honest user who mis-typed
-    //      and wanted to start fresh.
-    //   2. An attacker with brief console access could observe
-    //      the last-attempted username of whoever just left —
-    //      a minor but real info leak.
-    // Fresh-blank state is the only policy that avoids both.
+    // attempt (never log submitted username or password_len to serial).
     ClearField(g_login.username, &g_login.username_len);
     ClearField(g_login.password, &g_login.password_len);
     g_login.focus = Field::Username;
@@ -770,11 +754,11 @@ bool GuiFeedKey(u16 code)
         const char c = static_cast<char>(code);
         if (g_login.focus == Field::Username)
         {
-            FieldAppend(g_login.username, &g_login.username_len, c);
+            FieldAppend(g_login.username, &g_login.username_len, kUsernameFieldMax, c);
         }
         else
         {
-            FieldAppend(g_login.password, &g_login.password_len, c);
+            FieldAppend(g_login.password, &g_login.password_len, kPasswordFieldMax, c);
         }
         GuiRepaint();
         return true;
@@ -975,7 +959,7 @@ void LoginLock()
     if (active != nullptr && active[0] != '\0')
     {
         g_login.locked = true;
-        CopyName(g_login.locked_user, active, kFieldMax);
+        CopyName(g_login.locked_user, active, kUsernameFieldMax);
     }
     else
     {

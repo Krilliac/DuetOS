@@ -248,6 +248,52 @@ bool OpenListenerSocket(u16 port, i32* out_idx)
     return true;
 }
 
+bool TryAcquireShellChannel()
+{
+    sync::SpinLockGuard guard(g_global.state_lock);
+    if (g_global.shell_channel_active)
+        return false;
+    g_global.shell_channel_active = true;
+    return true;
+}
+
+void ReleaseShellChannel()
+{
+    sync::SpinLockGuard guard(g_global.state_lock);
+    g_global.shell_channel_active = false;
+}
+
+bool TryEnterPreAuth(u64 now_ns, u8 out_pw[kDrshMaxPasswordBytes], u32* out_pw_len)
+{
+    sync::SpinLockGuard guard(g_global.state_lock);
+    if (LockoutActiveLocked(now_ns))
+    {
+        ++g_global.throttled_total;
+        return false;
+    }
+    // Cap simultaneous pre-auth handshakes at the remaining lockout headroom
+    // so parallel connections cannot overshoot kDrshLockoutThreshold guesses.
+    const u32 remaining =
+        (g_global.failed_streak < kDrshLockoutThreshold) ? (kDrshLockoutThreshold - g_global.failed_streak) : 0u;
+    if (g_global.preauth_in_flight >= remaining || g_global.password_len == 0)
+    {
+        ++g_global.throttled_total;
+        return false;
+    }
+    ++g_global.preauth_in_flight;
+    *out_pw_len = g_global.password_len;
+    for (u32 i = 0; i < g_global.password_len && i < kDrshMaxPasswordBytes; ++i)
+        out_pw[i] = g_global.password[i];
+    return true;
+}
+
+void LeavePreAuth()
+{
+    sync::SpinLockGuard guard(g_global.state_lock);
+    if (g_global.preauth_in_flight > 0)
+        --g_global.preauth_in_flight;
+}
+
 bool HandleSessionFrames(DrshTransport& t, DrshSession& sess, volatile bool* stop_requested)
 {
     u8 payload[kDrshMaxPayload];
@@ -280,10 +326,21 @@ bool HandleSessionFrames(DrshTransport& t, DrshSession& sess, volatile bool* sto
         {
             if (plen != 1)
                 return false;
+            if (!TryAcquireShellChannel())
+            {
+                const u8 reason = 1; // shell channel busy on another session
+                (void)SendFrame(t, sess, kDrshFrameChannelDenied, kDrshChannelControl, &reason, 1);
+                continue;
+            }
             u8 ack = kDrshChannelShell;
             if (!SendFrame(t, sess, kDrshFrameChannelOpenAck, kDrshChannelControl, &ack, 1))
+            {
+                ReleaseShellChannel();
                 return false;
-            if (!ShellChannelService(t, sess, kDrshChannelShell))
+            }
+            const bool ok = ShellChannelService(t, sess, kDrshChannelShell, stop_requested);
+            ReleaseShellChannel();
+            if (!ok)
                 return false;
         }
         else if (kind == kDrshKindDesktop)
@@ -294,7 +351,7 @@ bool HandleSessionFrames(DrshTransport& t, DrshSession& sess, volatile bool* sto
             u8 ack = kDrshChannelDesktop;
             if (!SendFrame(t, sess, kDrshFrameChannelOpenAck, kDrshChannelControl, &ack, 1))
                 return false;
-            if (!DesktopChannelService(t, sess, kDrshChannelDesktop, request.width, request.height))
+            if (!DesktopChannelService(t, sess, kDrshChannelDesktop, request.width, request.height, stop_requested))
                 return false;
         }
         else
@@ -319,8 +376,6 @@ void RunOneSession(DrshClientSession& client)
     }
 
     // Bound pre-auth reads so a silent TCP peer cannot monopolize a worker.
-    // Authenticated sessions keep a longer periodic timeout so an idle
-    // interactive shell remains usable while `drshd stop` stays observable.
     duetos::net::SocketSetRecvTimeout(accepted_idx, kHandshakeRecvTimeoutTicks);
 
     DrshTransport t{};
@@ -331,7 +386,22 @@ void RunOneSession(DrshClientSession& client)
         return;
     }
 
-    const HandshakeOutcome outcome = ServerHandshake(t, g_global.password, g_global.password_len, client.session);
+    u8 local_pw[kDrshMaxPasswordBytes];
+    u32 local_pw_len = 0;
+    if (!TryEnterPreAuth(duetos::time::MonotonicNs(), local_pw, &local_pw_len))
+    {
+        if (t.Close != nullptr)
+            t.Close(t.ctx);
+        duetos::net::SocketRelease(accepted_idx);
+        FinishSession(client);
+        return;
+    }
+
+    const HandshakeOutcome outcome = ServerHandshake(t, local_pw, local_pw_len, client.session);
+    for (u32 i = 0; i < kDrshMaxPasswordBytes; ++i)
+        reinterpret_cast<volatile u8*>(local_pw)[i] = 0;
+    LeavePreAuth();
+
     if (outcome == HandshakeOutcome::Ok)
     {
         MarkSessionAuthenticated(client);
@@ -543,8 +613,10 @@ void DrshInit()
     g.bytes_rx_total = 0;
     g.bytes_tx_total = 0;
     g.failed_streak = 0;
+    g.preauth_in_flight = 0;
     g.locked_until_ns = 0;
     g.throttled_total = 0;
+    g.shell_channel_active = false;
     for (u32 i = 0; i < kDrshMaxSessions; ++i)
     {
         g.sessions[i].in_use = false;

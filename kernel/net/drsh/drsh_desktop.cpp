@@ -193,7 +193,8 @@ void HandleInputMouse(const u8* p, u32 plen)
 
 } // namespace
 
-bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height)
+bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
+                           volatile bool* stop_requested)
 {
     const auto fb = duetos::drivers::video::FramebufferGet();
     if (!duetos::drivers::video::FramebufferAvailable() || fb.bpp != 32)
@@ -232,21 +233,24 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
     u8 payload[kDrshMaxPayload];
 
     // ----------------------------- Main desktop loop.
-    // Server pushes one full frame, then drains any pending input
-    // frames the client sent. We do not push another frame until
-    // the input drain returns; this caps bandwidth to roughly one
-    // refresh per round-trip + input batch.
+    // Server pushes one full frame, then drains inbound control/input frames.
     while (true)
     {
+        if (stop_requested != nullptr && *stop_requested)
+            return false;
         if (!SendFrameStart(t, s, channel_id, width, height, 32))
             return false;
 
         // ----- Push a full frame as a sequence of tiles.
         for (u32 y = 0; y < height; y += kTileH)
         {
+            if (stop_requested != nullptr && *stop_requested)
+                return false;
             const u32 th = (y + kTileH > height) ? (height - y) : kTileH;
             for (u32 x = 0; x < width; x += kTileW)
             {
+                if (stop_requested != nullptr && *stop_requested)
+                    return false;
                 const u32 tw = (x + kTileW > width) ? (width - x) : kTileW;
                 if (!SendTile(t, s, channel_id, static_cast<u16>(x), static_cast<u16>(y), static_cast<u16>(tw),
                               static_cast<u16>(th), fb_base, pitch, source_width, source_height, width, height,
@@ -257,53 +261,53 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
         if (!SendFrameEnd(t, s, channel_id))
             return false;
 
-        // ----- Drain inbound input frames until either we see a
-        //       channel-close OR the per-frame budget elapses. The
-        //       budget is "one Recv" — single non-blocking attempt
-        //       would be cleaner, but the transport is blocking; we
-        //       give the client a brief window via SchedSleepTicks.
-        u32 plen = 0;
-        u8 type = 0;
-        u8 chan = 0;
-        if (!RecvFrame(t, s, &type, &chan, payload, &plen))
-            return false;
-        if (chan != channel_id)
-            return false;
-        if (type == kDrshFrameChannelClose)
+        // Drain inbound frames until we handle one ChannelData frame (or close),
+        // so Ping / Pong does not re-transmit an entire full-screen framebuffer.
+        while (stop_requested == nullptr || !*stop_requested)
         {
-            KLOG_INFO("net/drsh", "desktop channel: close requested by client");
-            return true;
-        }
-        if (type == kDrshFramePing)
-        {
-            if (!SendFrame(t, s, kDrshFramePong, kDrshChannelControl, nullptr, 0))
+            u32 plen = 0;
+            u8 type = 0;
+            u8 chan = 0;
+            if (!RecvFrame(t, s, &type, &chan, payload, &plen))
                 return false;
-            continue;
-        }
-        if (type != kDrshFrameChannelData || plen == 0)
-            continue;
-        switch (payload[0])
-        {
-        case kSubInputKey:
-            HandleInputKey(payload, plen);
-            break;
-        case kSubInputMouse:
-            HandleInputMouse(payload, plen);
-            break;
-        case kSubResizeAck:
-            // GAP: client-side resize negotiation — not used in v0.
-            FIX_NOTE_GAP("net/drsh/drsh_desktop.cpp:ResizeAck", "wire client-side resize negotiation");
-            break;
-        default:
-            // Unknown sub-type: ignore. Forward-compatible if a
-            // future revision adds a sub-type the v0 server doesn't
-            // recognise.
+            if (type == kDrshFramePing && (chan == channel_id || chan == kDrshChannelControl))
+            {
+                if (!SendFrame(t, s, kDrshFramePong, kDrshChannelControl, nullptr, 0))
+                    return false;
+                continue;
+            }
+            if (chan != channel_id)
+                return false;
+            if (type == kDrshFrameChannelClose)
+            {
+                KLOG_INFO("net/drsh", "desktop channel: close requested by client");
+                return true;
+            }
+            if (type != kDrshFrameChannelData || plen == 0)
+                continue;
+            switch (payload[0])
+            {
+            case kSubInputKey:
+                HandleInputKey(payload, plen);
+                break;
+            case kSubInputMouse:
+                HandleInputMouse(payload, plen);
+                break;
+            case kSubResizeAck:
+                // GAP: client-side resize negotiation — not used in v0.
+                FIX_NOTE_GAP("net/drsh/drsh_desktop.cpp:ResizeAck", "wire client-side resize negotiation");
+                break;
+            default:
+                // Unknown sub-type: ignore.
+                break;
+            }
             break;
         }
         // Yield a tick so we don't full-rate stream when nothing
         // is moving on the framebuffer.
         duetos::sched::SchedSleepTicks(2);
     }
+    return false;
 }
 
 } // namespace duetos::net::drsh::internal

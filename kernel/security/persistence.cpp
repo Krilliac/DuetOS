@@ -26,6 +26,22 @@ namespace
 
 constexpr u8 kMagic[4] = {'D', 'S', 'E', 'C'};
 constexpr u32 kKekBytes = kChaCha20KeyBytes; // 32
+// Fail-closed caps for untrusted header KDF parameters prior to AEAD auth
+// so a forged envelope cannot force maximal Argon2id RAM/CPU expenditure.
+constexpr u32 kPersistenceMaxMemKib = 512;
+constexpr u32 kPersistenceMaxTimeCost = 16;
+constexpr u32 kPersistenceMaxParallelism = 4;
+
+bool ValidatePersistenceParams(const PersistenceParams& p)
+{
+    if (p.parallelism == 0 || p.parallelism > kPersistenceMaxParallelism)
+        return false;
+    if (p.time_cost == 0 || p.time_cost > kPersistenceMaxTimeCost)
+        return false;
+    if (p.memory_kib < kArgon2idMinMemKib * p.parallelism || p.memory_kib > kPersistenceMaxMemKib)
+        return false;
+    return true;
+}
 
 inline void StoreLE32(u8* p, u32 v)
 {
@@ -113,6 +129,8 @@ bool DeriveKek(const char* password, u32 password_len, const u8 salt[kPersistenc
 
 u32 PersistenceEncodedSize(u32 record_count, u32 record_size)
 {
+    if (record_count == 0 || record_size == 0 || record_count > 0xFFFFu || record_size > 0xFFFFu)
+        return 0;
     return kPersistenceHeaderBytes + record_count * record_size + kPersistenceMacBytes;
 }
 
@@ -125,6 +143,8 @@ bool PersistenceEncode(const u8* records, u32 record_count, u32 record_size, con
         return false;
     // u32-overflow guard on record_count * record_size.
     if (record_count > 0xFFFFu || record_size > 0xFFFFu)
+        return false;
+    if (!ValidatePersistenceParams(kdf_params))
         return false;
     const u32 payload_bytes = record_count * record_size;
     const u32 total = kPersistenceHeaderBytes + payload_bytes + kPersistenceMacBytes;
@@ -172,6 +192,8 @@ bool PersistenceDecode(const u8* in, u32 in_len, const char* password, u32 passw
     if (record_count == 0 || record_size == 0)
         return false;
     if (record_count > 0xFFFFu || record_size > 0xFFFFu)
+        return false;
+    if (!ValidatePersistenceParams(p))
         return false;
 
     const u32 payload_bytes = record_count * record_size;

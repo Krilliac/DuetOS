@@ -505,15 +505,17 @@ void EncodeRole(const Role& r, u8 out[kRoleRecordBytes])
     out[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] = r.in_use ? 1u : 0u;
 }
 
-void DecodeRole(const u8 in[kRoleRecordBytes], Role& r)
+bool DecodeRole(const u8 in[kRoleRecordBytes], Role& r)
 {
     r = Role{};
     for (u32 i = 0; i < kRbacRoleNameMax; ++i)
         r.name[i] = static_cast<char>(in[i]);
+    r.name[kRbacRoleNameMax - 1] = '\0';
     r.policy.cap_mask = LoadU64LE(in + kRbacRoleNameMax);
     for (u32 c = 0; c < duetos::core::kCapCount; ++c)
         r.policy.grace_seconds[c] = LoadU16LE(in + kRbacRoleNameMax + 8 + c * 2);
     r.in_use = in[kRbacRoleNameMax + 8 + duetos::core::kCapCount * 2] != 0;
+    return !r.in_use || r.name[0] != '\0';
 }
 
 void EncodeMembership(const AccountMembership& m, u8 out[kMembershipRecordBytes])
@@ -526,13 +528,15 @@ void EncodeMembership(const AccountMembership& m, u8 out[kMembershipRecordBytes]
     out[duetos::core::kAuthNameMax + 4] = m.in_use ? 1u : 0u;
 }
 
-void DecodeMembership(const u8 in[kMembershipRecordBytes], AccountMembership& m)
+bool DecodeMembership(const u8 in[kMembershipRecordBytes], AccountMembership& m)
 {
     m = AccountMembership{};
     for (u32 i = 0; i < duetos::core::kAuthNameMax; ++i)
         m.username[i] = static_cast<char>(in[i]);
+    m.username[duetos::core::kAuthNameMax - 1] = '\0';
     m.role_mask = LoadU32LE(in + duetos::core::kAuthNameMax);
     m.in_use = in[duetos::core::kAuthNameMax + 4] != 0;
+    return !m.in_use || m.username[0] != '\0';
 }
 
 u32 ComputePayloadBytes(u32 role_count, u32 membership_count)
@@ -658,12 +662,14 @@ bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len)
     u32 off = kSubHeaderBytes;
     for (u32 i = 0; i < rc; ++i)
     {
-        DecodeRole(payload + off, scratch_roles[i]);
+        if (!DecodeRole(payload + off, scratch_roles[i]))
+            return false;
         off += kRoleRecordBytes;
     }
     for (u32 i = 0; i < mc; ++i)
     {
-        DecodeMembership(payload + off, scratch_memberships[i]);
+        if (!DecodeMembership(payload + off, scratch_memberships[i]))
+            return false;
         off += kMembershipRecordBytes;
     }
     // Commit.

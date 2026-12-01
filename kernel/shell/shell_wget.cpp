@@ -1828,6 +1828,8 @@ bool ParseU64Dec(const char* s, u64* out)
 
 void CmdDd(u32 argc, char** argv)
 {
+    if (!RequireAdmin("DD"))
+        return;
     const char* in_path = nullptr;
     const char* out_path = nullptr;
     u64 bs = 512;
@@ -1878,6 +1880,18 @@ void CmdDd(u32 argc, char** argv)
         ConsoleWriteln("DD: usage: dd if=<src> [of=<dst>] [bs=N] [skip=N] [count=N]");
         return;
     }
+    u64 skip_bytes = 0;
+    if (__builtin_mul_overflow(skip, bs, &skip_bytes))
+    {
+        ConsoleWriteln("DD: skip*bs overflow");
+        return;
+    }
+    u64 want_bytes_max = ~u64(0);
+    if (count != ~u64(0) && __builtin_mul_overflow(count, bs, &want_bytes_max))
+    {
+        ConsoleWriteln("DD: count*bs overflow");
+        return;
+    }
     u32 src_len = 0;
     auto* src = ReadAnyFile(in_path, &src_len);
     if (src == nullptr)
@@ -1886,14 +1900,14 @@ void CmdDd(u32 argc, char** argv)
         ConsoleWriteln(in_path);
         return;
     }
-    const u64 skip_bytes = skip * bs;
     if (skip_bytes >= src_len)
     {
         duetos::mm::KFree(src);
         ConsoleWriteln("DD: 0+0 records in / out (skip past EOF)");
         return;
     }
-    const u64 want_bytes_max = (count == ~u64(0)) ? (src_len - skip_bytes) : (count * bs);
+    if (count == ~u64(0))
+        want_bytes_max = src_len - skip_bytes;
     const u64 want_bytes = (want_bytes_max < src_len - skip_bytes) ? want_bytes_max : (src_len - skip_bytes);
     const u8* payload = src + skip_bytes;
     if (out_path != nullptr)
@@ -2132,6 +2146,8 @@ void CmdCmp(u32 argc, char** argv)
 
 void CmdTee(u32 argc, char** argv)
 {
+    if (!RequireAdmin("TEE"))
+        return;
     u32 first = 1;
     bool append = false;
     if (argc >= 2 && argv[1][0] == '-' && argv[1][1] == 'a' && argv[1][2] == '\0')
