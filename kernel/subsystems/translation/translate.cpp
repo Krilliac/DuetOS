@@ -164,6 +164,8 @@ void DumpSuppressedMissSummary(const char* origin, MissSampleTable& t)
     const u64 cum = t.suppressed_total;
     const u64 delta = cum - t.suppressed_reported;
     t.suppressed_reported = cum;
+    const u64 emitted = t.emitted_total;
+    arch::SerialLineGuard guard;
     arch::SerialWrite("[translate-miss-suppressed] ");
     arch::SerialWrite(origin);
     arch::SerialWrite(" cumulative=");
@@ -171,13 +173,14 @@ void DumpSuppressedMissSummary(const char* origin, MissSampleTable& t)
     arch::SerialWrite(" delta=");
     arch::SerialWriteHex(delta);
     arch::SerialWrite(" emitted=");
-    arch::SerialWriteHex(t.emitted_total);
+    arch::SerialWriteHex(emitted);
     arch::SerialWrite("\n");
 }
 
 // Log prefix so boot-log grep is easy.
 void LogTranslation(const char* origin, u64 nr, const char* target)
 {
+    arch::SerialLineGuard guard;
     arch::SerialWrite("[translate] ");
     arch::SerialWrite(origin);
     arch::SerialWrite("/");
@@ -244,6 +247,11 @@ const char* NativeName(u64 nr)
 // Native ABI (int 0x80): rax=nr, args in rdi, rsi, rdx.
 void LogMiss(const char* origin, arch::TrapFrame* f, const char* name)
 {
+    using ::duetos::subsystems::linux::HandlerState;
+    const bool is_linux = (origin != nullptr && origin[0] == 'l' && origin[1] == 'i'); // "linux"
+    const HandlerState st = is_linux ? LinuxState(f->rax) : HandlerState::Unknown;
+
+    arch::SerialLineGuard guard;
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     SerialWrite("[");
@@ -256,10 +264,8 @@ void LogMiss(const char* origin, arch::TrapFrame* f, const char* name)
     // For Linux misses, append the handler state so it's obvious
     // from the log whether this was an unknown ABI number or a known-
     // but-unimplemented syscall.
-    if (origin != nullptr && origin[0] == 'l' && origin[1] == 'i') // "linux"
+    if (is_linux)
     {
-        using ::duetos::subsystems::linux::HandlerState;
-        const HandlerState st = LinuxState(f->rax);
         SerialWrite(" state=");
         switch (st)
         {
@@ -702,6 +708,7 @@ i64 NtDoTestAlert(arch::TrapFrame* /*f*/)
 // Log an NT-translation entry so the boot log is grep-able.
 void LogNtTranslation(u64 nt_nr, const char* target)
 {
+    arch::SerialLineGuard guard;
     arch::SerialWrite("[nt-translate] ");
     arch::SerialWriteHex(nt_nr);
     arch::SerialWrite(" -> ");
@@ -856,10 +863,11 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         ++g_nt_miss_total;
         if (ShouldLogMiss(g_native_miss_sampling, nt_nr))
         {
+            const char* name = NtName(nt_nr);
+            arch::SerialLineGuard guard;
             arch::SerialWrite("[nt-translate-miss] nt_nr=");
             arch::SerialWriteHex(nt_nr);
             arch::SerialWrite(" name=\"");
-            const char* name = NtName(nt_nr);
             arch::SerialWrite(name ? name : "<unknown>");
             arch::SerialWrite("\"\n");
         }
@@ -883,33 +891,46 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
 // tell you the TSC Hz.
 void TranslatorOverheadDump()
 {
-    arch::SerialWrite("[translate-overhead] native calls=");
-    arch::SerialWriteHex(g_native_overhead.calls);
-    arch::SerialWrite(" total_c=");
-    arch::SerialWriteHex(g_native_overhead.cycles_total);
-    if (g_native_overhead.calls > 0)
+    const u64 native_calls = g_native_overhead.calls;
+    const u64 native_total_c = g_native_overhead.cycles_total;
+    const u64 native_max_c = g_native_overhead.cycles_max;
     {
-        arch::SerialWrite(" avg_c=");
-        arch::SerialWriteHex(g_native_overhead.cycles_total / g_native_overhead.calls);
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[translate-overhead] native calls=");
+        arch::SerialWriteHex(native_calls);
+        arch::SerialWrite(" total_c=");
+        arch::SerialWriteHex(native_total_c);
+        if (native_calls > 0)
+        {
+            arch::SerialWrite(" avg_c=");
+            arch::SerialWriteHex(native_total_c / native_calls);
+        }
+        arch::SerialWrite(" max_c=");
+        arch::SerialWriteHex(native_max_c);
+        arch::SerialWrite("\n");
     }
-    arch::SerialWrite(" max_c=");
-    arch::SerialWriteHex(g_native_overhead.cycles_max);
-    arch::SerialWrite("\n");
 
-    arch::SerialWrite("[translate-overhead] nt     calls=");
-    arch::SerialWriteHex(g_nt_overhead.calls);
-    arch::SerialWrite(" total_c=");
-    arch::SerialWriteHex(g_nt_overhead.cycles_total);
-    if (g_nt_overhead.calls > 0)
+    const u64 nt_calls = g_nt_overhead.calls;
+    const u64 nt_total_c = g_nt_overhead.cycles_total;
+    const u64 nt_max_c = g_nt_overhead.cycles_max;
+    const u64 nt_miss_total = g_nt_miss_total;
     {
-        arch::SerialWrite(" avg_c=");
-        arch::SerialWriteHex(g_nt_overhead.cycles_total / g_nt_overhead.calls);
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[translate-overhead] nt     calls=");
+        arch::SerialWriteHex(nt_calls);
+        arch::SerialWrite(" total_c=");
+        arch::SerialWriteHex(nt_total_c);
+        if (nt_calls > 0)
+        {
+            arch::SerialWrite(" avg_c=");
+            arch::SerialWriteHex(nt_total_c / nt_calls);
+        }
+        arch::SerialWrite(" max_c=");
+        arch::SerialWriteHex(nt_max_c);
+        arch::SerialWrite(" miss_total=");
+        arch::SerialWriteHex(nt_miss_total);
+        arch::SerialWrite("\n");
     }
-    arch::SerialWrite(" max_c=");
-    arch::SerialWriteHex(g_nt_overhead.cycles_max);
-    arch::SerialWrite(" miss_total=");
-    arch::SerialWriteHex(g_nt_miss_total);
-    arch::SerialWrite("\n");
 
     DumpSuppressedMissSummary("native", g_native_miss_sampling);
 }
@@ -921,25 +942,36 @@ void TranslatorOverheadDump()
 // adding new ones is backwards-compatible.
 void TranslatorBootSummaryEmit()
 {
+    const u64 native_calls = g_native_overhead.calls;
+    const u64 native_total_c = g_native_overhead.cycles_total;
+    const u64 native_max_c = g_native_overhead.cycles_max;
+    const u64 native_miss_emitted = g_native_miss_sampling.emitted_total;
+    const u64 native_miss_suppressed = g_native_miss_sampling.suppressed_total;
+    const u64 nt_calls = g_nt_overhead.calls;
+    const u64 nt_total_c = g_nt_overhead.cycles_total;
+    const u64 nt_max_c = g_nt_overhead.cycles_max;
+    const u64 nt_miss_total = g_nt_miss_total;
+
+    arch::SerialLineGuard guard;
     arch::SerialWrite("[smoke] translate_summary");
     arch::SerialWrite(" native_calls=");
-    arch::SerialWriteHex(g_native_overhead.calls);
+    arch::SerialWriteHex(native_calls);
     arch::SerialWrite(" native_total_c=");
-    arch::SerialWriteHex(g_native_overhead.cycles_total);
+    arch::SerialWriteHex(native_total_c);
     arch::SerialWrite(" native_max_c=");
-    arch::SerialWriteHex(g_native_overhead.cycles_max);
+    arch::SerialWriteHex(native_max_c);
     arch::SerialWrite(" native_miss_emitted=");
-    arch::SerialWriteHex(g_native_miss_sampling.emitted_total);
+    arch::SerialWriteHex(native_miss_emitted);
     arch::SerialWrite(" native_miss_suppressed=");
-    arch::SerialWriteHex(g_native_miss_sampling.suppressed_total);
+    arch::SerialWriteHex(native_miss_suppressed);
     arch::SerialWrite(" nt_calls=");
-    arch::SerialWriteHex(g_nt_overhead.calls);
+    arch::SerialWriteHex(nt_calls);
     arch::SerialWrite(" nt_total_c=");
-    arch::SerialWriteHex(g_nt_overhead.cycles_total);
+    arch::SerialWriteHex(nt_total_c);
     arch::SerialWrite(" nt_max_c=");
-    arch::SerialWriteHex(g_nt_overhead.cycles_max);
+    arch::SerialWriteHex(nt_max_c);
     arch::SerialWrite(" nt_miss_total=");
-    arch::SerialWriteHex(g_nt_miss_total);
+    arch::SerialWriteHex(nt_miss_total);
     arch::SerialWrite("\n");
 }
 
