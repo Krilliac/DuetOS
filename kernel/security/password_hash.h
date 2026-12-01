@@ -220,6 +220,19 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
 /// fallback is logged at WARN.
 void PasswordHashCreateV2(const char* password, u32 password_len, PasswordHashRecordV2* out);
 
+/// Convert a legacy 56-byte V1 `PasswordHashRecord` into a 72-byte
+/// `PasswordHashRecordV2` (retaining algorithm/salt/hash/iterations with
+/// zeroed reserved fields) for verification and lazy migration.
+void PasswordHashWrapV1AsV2(const PasswordHashRecord& v1, PasswordHashRecordV2* out_v2);
+
+/// Verify `password` against `*record_inout`. On a successful verify of a
+/// legacy PBKDF2 record, re-hash the verified plaintext with `PasswordHashCreateV2`
+/// (Argon2id) in place and set `*upgraded_out = true` iff the resulting
+/// record uses `PasswordAlgorithm::Argon2id`. Failed verifies never mutate
+/// `*record_inout`.
+bool PasswordHashVerifyAndMigrateV2(const char* password, u32 password_len, PasswordHashRecordV2* record_inout,
+                                    bool* upgraded_out);
+
 /// V2 KAT — exercises the algorithm dispatch for both the PBKDF2
 /// path (matches the V1 KAT byte-for-byte) and the Argon2id round-
 /// trip (a freshly-created Argon2id record verifies against its

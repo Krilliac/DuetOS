@@ -9,6 +9,7 @@
 #include "debug/probes.h"
 #include "net/ec.h"
 #include "net/x509_ext_vectors.h"
+#include "net/x509_wave3_vectors.h"
 #include "util/datetime.h"
 
 /*
@@ -66,12 +67,25 @@ constexpr u8 kOidCurveP384[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
 constexpr u8 kOidEcdsaSha256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02};
 constexpr u8 kOidEcdsaSha384[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03};
 
-// The signature algorithm of a cert, as this layer sees it. The base
-// parser surfaces RSA; we additionally classify the two ECDSA shapes.
+// Additional RSA signature OIDs and PKCS#1 DigestInfo / PSS constants:
+//   sha384WithRSAEncryption   1.2.840.113549.1.1.12
+//   id-RSASSA-PSS             1.2.840.113549.1.1.10
+//   id-mgf1                   1.2.840.113549.1.1.8
+//   id-sha256                 2.16.840.1.101.3.4.2.1
+constexpr u8 kOidSha384WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C};
+constexpr u8 kOidRsaSsaPss[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A};
+constexpr u8 kOidMgf1[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x08};
+constexpr u8 kOidSha256[] = {0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01};
+constexpr u8 kPkcs1Sha384DigestPrefix[] = {0x30, 0x41, 0x30, 0x0D, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+                                           0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30};
+
+// The signature algorithm of a cert, as this layer sees it.
 enum class CertSigAlgo : u8
 {
     Other = 0, // not a shape we verify -> fail closed
     Sha256WithRsa,
+    Sha384WithRsa,
+    RsaPssWithSha256,
     EcdsaWithSha256,
     EcdsaWithSha384,
 };
@@ -102,11 +116,15 @@ struct ParsedCert
     const u8* subject_dn = nullptr;
     u32 subject_dn_len = 0;
 
-    // subjectAltName dNSName entries: slices into the DER.
+    // subjectAltName dNSName entries: first kMaxSan slices cached for quick
+    // inspection, plus the validated GeneralNames sequence slice so hosts
+    // appearing past entry kMaxSan still match cleanly.
     static constexpr u32 kMaxSan = 16;
     const u8* san_dns[kMaxSan]{};
     u32 san_dns_len[kMaxSan]{};
     u32 san_count = 0;
+    const u8* san_seq_value = nullptr;
+    u32 san_seq_len = 0;
 
     // basicConstraints (RFC 5280 §4.2.1.9), tracked as THREE independent
     // facts, because collapsing them is a bypass:
@@ -413,12 +431,9 @@ bool DerBooleanDefaultFalse(const Element& e, bool* out)
 }
 
 // subjectAltName ::= GeneralNames ::= SEQUENCE OF GeneralName (SIZE
-// (1..MAX)). We keep the dNSName entries ([2] context-primitive, tag
-// 0x82) as slices. Returns false if the value is not exact DER.
-//
-// GAP: only the first kMaxSan dNSName entries are retained — a hostname
-// that appears past that point will not match, which fails closed.
-// Non-dNSName GeneralNames are bounds-checked and skipped.
+// (1..MAX)). Validates every GeneralName strictly in DER, caches up to
+// kMaxSan dNSName slices for quick checks, and records the validated
+// GeneralNames body slice so HostMatches inspects arbitrary-length lists.
 bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
 {
     using namespace duetos::crypto::asn1;
@@ -492,7 +507,11 @@ bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
     }
     // Every GeneralName must land exactly on the end of the sequence, and
     // GeneralNames is SIZE (1..MAX) — an empty one is malformed.
-    return go == gn_seq.len && entries > 0;
+    if (go != gn_seq.len || entries == 0)
+        return false;
+    pc->san_seq_value = gn_seq.value;
+    pc->san_seq_len = gn_seq.len;
+    return true;
 }
 
 // BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE,
@@ -988,10 +1007,111 @@ bool ParseExtensionsFromTbs(const Element& tbs, ParsedCert* pc)
     return true; // no [3] block: no extensions, nothing seen
 }
 
-// Classify the outer signatureAlgorithm OID. The base parser already
-// maps sha256WithRSA; we add the two ECDSA shapes by reading the OID out
-// of the outer SEQUENCE's second element (signatureAlgorithm ::=
-// AlgorithmIdentifier).
+bool IsSha256AlgId(const Element& seq)
+{
+    using namespace duetos::crypto::asn1;
+    if (seq.tag != kTagSequence || seq.len == 0)
+        return false;
+    Element oid{};
+    if (Read(seq.value, seq.len, &oid) != Status::Ok || oid.tag != kTagOid)
+        return false;
+    if (!OidEquals(oid, kOidSha256, sizeof(kOidSha256)))
+        return false;
+    const u32 rest_off = oid.header_len + oid.len;
+    if (rest_off == seq.len)
+        return true;
+    Element param{};
+    if (Read(seq.value + rest_off, seq.len - rest_off, &param) != Status::Ok)
+        return false;
+    return param.tag == 0x05 && param.len == 0 && (rest_off + param.header_len + param.len) == seq.len;
+}
+
+bool IsOptionalDerNullEnd(const Element& container, u32 off)
+{
+    using namespace duetos::crypto::asn1;
+    if (off == container.len)
+        return true;
+    Element param{};
+    if (Read(container.value + off, container.len - off, &param) != Status::Ok)
+        return false;
+    return param.tag == 0x05 && param.len == 0 && (off + param.header_len + param.len) == container.len;
+}
+
+// Strict RFC 4055 §3.1 parameter parser for id-RSASSA-PSS.
+// Only SHA-256 + MGF1(SHA-256) + saltLength == 32 + trailerField == 1
+// is accepted (matching crypto::RsaPssSha256Verify). Omitted hash/mgf/
+// salt parameters default to SHA-1 / 20 bytes in RFC 4055 and fail closed.
+bool IsRsaPssSha256Params(const Element& algo, u32 params_off)
+{
+    using namespace duetos::crypto::asn1;
+    if (params_off >= algo.len)
+        return false;
+    Element pseq{};
+    if (Read(algo.value + params_off, algo.len - params_off, &pseq) != Status::Ok || pseq.tag != kTagSequence)
+        return false;
+    if (params_off + pseq.header_len + pseq.len != algo.len)
+        return false;
+
+    u32 off = 0;
+    bool seen_hash = false;
+    bool seen_mgf = false;
+    bool seen_salt = false;
+    while (off < pseq.len)
+    {
+        Element field{};
+        if (Read(pseq.value + off, pseq.len - off, &field) != Status::Ok)
+            return false;
+        if (field.tag == 0xA0 && !seen_hash && !seen_mgf && !seen_salt)
+        {
+            Element hseq{};
+            if (!ReadExact(field.value, field.len, kTagSequence, &hseq) || !IsSha256AlgId(hseq))
+                return false;
+            seen_hash = true;
+        }
+        else if (field.tag == 0xA1 && seen_hash && !seen_mgf && !seen_salt)
+        {
+            Element mgf_seq{};
+            if (!ReadExact(field.value, field.len, kTagSequence, &mgf_seq))
+                return false;
+            Element mgf_oid{};
+            if (Read(mgf_seq.value, mgf_seq.len, &mgf_oid) != Status::Ok || mgf_oid.tag != kTagOid ||
+                !OidEquals(mgf_oid, kOidMgf1, sizeof(kOidMgf1)))
+                return false;
+            const u32 mhash_off = mgf_oid.header_len + mgf_oid.len;
+            if (mhash_off >= mgf_seq.len)
+                return false;
+            Element mgf_hash{};
+            if (Read(mgf_seq.value + mhash_off, mgf_seq.len - mhash_off, &mgf_hash) != Status::Ok ||
+                (mhash_off + mgf_hash.header_len + mgf_hash.len) != mgf_seq.len || !IsSha256AlgId(mgf_hash))
+                return false;
+            seen_mgf = true;
+        }
+        else if (field.tag == 0xA2 && seen_hash && seen_mgf && !seen_salt)
+        {
+            Element salt_int{};
+            if (!ReadExact(field.value, field.len, kTagInteger, &salt_int) || salt_int.len != 1 ||
+                salt_int.value[0] != 32u)
+                return false;
+            seen_salt = true;
+        }
+        else if (field.tag == 0xA3 && seen_salt)
+        {
+            Element tr_int{};
+            if (!ReadExact(field.value, field.len, kTagInteger, &tr_int) || tr_int.len != 1 || tr_int.value[0] != 1u)
+                return false;
+            if (off + field.header_len + field.len != pseq.len)
+                return false;
+        }
+        else
+        {
+            return false;
+        }
+        off += field.header_len + field.len;
+    }
+    return seen_hash && seen_mgf && seen_salt && off == pseq.len;
+}
+
+// Classify the outer signatureAlgorithm OID.
 CertSigAlgo ClassifySigAlgo(const ParsedCert& pc, const u8* der, u32 der_len)
 {
     using namespace duetos::crypto::asn1;
@@ -1014,6 +1134,11 @@ CertSigAlgo ClassifySigAlgo(const ParsedCert& pc, const u8* der, u32 der_len)
     Element oid{};
     if (Read(algo.value, algo.len, &oid) != Status::Ok || oid.tag != kTagOid)
         return CertSigAlgo::Other;
+    const u32 param_off = oid.header_len + oid.len;
+    if (OidEquals(oid, kOidSha384WithRsa, sizeof(kOidSha384WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
+        return CertSigAlgo::Sha384WithRsa;
+    if (OidEquals(oid, kOidRsaSsaPss, sizeof(kOidRsaSsaPss)) && IsRsaPssSha256Params(algo, param_off))
+        return CertSigAlgo::RsaPssWithSha256;
     if (OidEquals(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256)))
         return CertSigAlgo::EcdsaWithSha256;
     if (OidEquals(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384)))
@@ -1184,23 +1309,38 @@ bool ParseOne(const u8* der, u32 der_len, ParsedCert* pc)
     return true;
 }
 
-// SHA-256(tbs) and PKCS#1 v1.5 verify against the issuer's RSA key. This
-// is the RSA leg only — ECDSA certs route through VerifySigEc via
-// IssuerSigns. sha256WithRSAEncryption only; sha1WithRSA / RSA-PSS fail
-// closed here.
+// Verify RSA cert signatures (PKCS#1 v1.5 SHA-256 / SHA-384 and RSASSA-PSS
+// SHA-256). Legacy sha1WithRSA intentionally fails closed.
 bool VerifySig(const ParsedCert& cert, const duetos::crypto::RsaPublicKey& issuer_key)
 {
-    if (cert.base.sig_algo != duetos::crypto::x509::SignatureAlgo::Sha256WithRsa)
-        return false; // GAP: sha1WithRSA / RSA-PSS unsupported — fail closed.
     if (cert.base.tbs == nullptr || cert.base.tbs_len == 0 || cert.base.signature == nullptr)
         return false;
 
-    u8 digest[duetos::crypto::kSha256DigestBytes];
-    duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
-
-    return duetos::crypto::RsaPkcs1V15Verify(issuer_key, cert.base.signature, cert.base.signature_len,
-                                             duetos::crypto::kPkcs1Sha256DigestPrefix,
-                                             duetos::crypto::kPkcs1Sha256DigestPrefixLen, digest, sizeof(digest));
+    if (cert.sig_algo == CertSigAlgo::Sha256WithRsa)
+    {
+        u8 digest[duetos::crypto::kSha256DigestBytes];
+        duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        return duetos::crypto::RsaPkcs1V15Verify(issuer_key, cert.base.signature, cert.base.signature_len,
+                                                 duetos::crypto::kPkcs1Sha256DigestPrefix,
+                                                 duetos::crypto::kPkcs1Sha256DigestPrefixLen, digest, sizeof(digest));
+    }
+    if (cert.sig_algo == CertSigAlgo::Sha384WithRsa)
+    {
+        u8 digest[duetos::crypto::kSha384DigestBytes];
+        duetos::crypto::Sha384Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        return duetos::crypto::RsaPkcs1V15Verify(
+            issuer_key, cert.base.signature, cert.base.signature_len, kPkcs1Sha384DigestPrefix,
+            static_cast<u32>(sizeof(kPkcs1Sha384DigestPrefix)), digest, sizeof(digest));
+    }
+    if (cert.sig_algo == CertSigAlgo::RsaPssWithSha256)
+    {
+        u8 digest[duetos::crypto::kSha256DigestBytes];
+        duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        return duetos::crypto::RsaPssSha256Verify(issuer_key, cert.base.signature, cert.base.signature_len, digest,
+                                                  sizeof(digest));
+    }
+    // Intentional refusal: legacy sha1WithRSA / unknown RSA schemes.
+    return false;
 }
 
 // Pull the leading-zero-stripped INTEGER value out of one ASN.1 INTEGER
@@ -1324,13 +1464,17 @@ bool IssuerSigns(const ParsedCert& cert, const ParsedCert& issuer)
     switch (cert.sig_algo)
     {
     case CertSigAlgo::Sha256WithRsa:
+    case CertSigAlgo::Sha384WithRsa:
+    case CertSigAlgo::RsaPssWithSha256:
         return issuer.base.subject_rsa_present && VerifySig(cert, issuer.base.subject_rsa);
     case CertSigAlgo::EcdsaWithSha256:
     case CertSigAlgo::EcdsaWithSha384:
         return issuer.ec_present && VerifySigEc(cert, issuer.ec_curve, issuer.ec_point);
     case CertSigAlgo::Other:
     default:
-        return false; // GAP: RSA-PSS / Ed25519 / sha1WithRSA — fail closed.
+        // Legacy SHA-1 (sha1WithRSA / ecdsa-with-SHA1) is intentionally refused;
+        // Ed25519 / sha512WithRSA fail closed.
+        return false;
     }
 }
 
@@ -1415,6 +1559,21 @@ bool HostMatches(const ParsedCert& leaf, const char* hostname)
         for (u32 i = 0; i < leaf.san_count; ++i)
             if (DnsNameMatches(leaf.san_dns[i], leaf.san_dns_len[i], hostname, hlen))
                 return true;
+        // Walk the full validated SAN sequence when a certificate carries more
+        // than kMaxSan dNSName entries so valid hosts at index >= kMaxSan match.
+        if (leaf.san_count >= ParsedCert::kMaxSan && leaf.san_seq_value != nullptr)
+        {
+            u32 go = 0;
+            while (go < leaf.san_seq_len)
+            {
+                Element gn{};
+                if (!ReadStrict(leaf.san_seq_value + go, leaf.san_seq_len - go, &gn))
+                    return false;
+                if (gn.tag == 0x82 && DnsNameMatches(gn.value, gn.len, hostname, hlen))
+                    return true;
+                go += gn.header_len + gn.len;
+            }
+        }
         return false;
     }
 
@@ -1484,10 +1643,54 @@ bool WithinValidity(const ParsedCert& c, u64 now_unix)
 namespace
 {
 bool TrustAnchorVerifies(const ParsedCert& cert, u64 now_unix, u32 certs_below);
-} // namespace
 
-bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
-            const char* hostname, u64 now_unix)
+bool AnchorVerifiesWithOverride(const ParsedCert& cert, u64 now_unix, u32 certs_below,
+                                const ParsedCert* explicit_anchor)
+{
+    if (explicit_anchor == nullptr)
+        return TrustAnchorVerifies(cert, now_unix, certs_below);
+    if (!explicit_anchor->base.subject_rsa_present && !explicit_anchor->ec_present)
+        return false;
+    if (!IsUsableIssuer(*explicit_anchor, certs_below))
+        return false;
+    if (!WithinValidity(*explicit_anchor, now_unix))
+        return false;
+    return IssuerSigns(cert, *explicit_anchor);
+}
+
+bool VerifyChainFromAnchor(const ParsedCert& cur, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
+                           u64 now_unix, u32 certs_below, u32 visited_mask, const ParsedCert* explicit_anchor)
+{
+    if (certs_below > 0 && AnchorVerifiesWithOverride(cur, now_unix, certs_below, explicit_anchor))
+        return true;
+
+    if (certs_below + 1 >= kMaxChainDepth)
+        return false;
+
+    for (u32 i = 0; i < chain_count; ++i)
+    {
+        if ((visited_mask & (1u << i)) != 0)
+            continue;
+        ParsedCert inter{};
+        if (!ParseOne(chain_ders[i], chain_lens[i], &inter))
+            continue;
+        if (!inter.base.subject_rsa_present && !inter.ec_present)
+            continue;
+        if (!IsUsableIssuer(inter, certs_below))
+            continue;
+        if (!WithinValidity(inter, now_unix))
+            continue;
+        if (!IssuerSigns(cur, inter))
+            continue;
+        if (VerifyChainFromAnchor(inter, chain_ders, chain_lens, chain_count, now_unix, certs_below + 1,
+                                  visited_mask | (1u << i), explicit_anchor))
+            return true;
+    }
+    return false;
+}
+
+bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                              u32 chain_count, const char* hostname, u64 now_unix, const ParsedCert* explicit_anchor)
 {
     ParsedCert leaf{};
     if (!ParseOne(leaf_der, leaf_len, &leaf))
@@ -1500,49 +1703,25 @@ bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const
     if (!WithinValidity(leaf, now_unix))
         return false;
 
-    // Check 1+2: build leaf -> [intermediate] -> trusted root.
-    //
-    // Path A (depth 1): the leaf is signed directly by a trusted root.
-    // certs_below = 0: the leaf is the only certificate under the root.
-    if (TrustAnchorVerifies(leaf, now_unix, 0))
-        return true; // root validity is enforced inside the store.
+    // Path A (depth 1): leaf signed directly by a trusted root.
+    if (AnchorVerifiesWithOverride(leaf, now_unix, 0, explicit_anchor))
+        return true;
 
-    // Path B (depth 2): the leaf is signed by a supplied intermediate
-    // that is itself signed by a trusted root.
+    // Path B (depth 2..kMaxChainDepth): leaf -> intermediate(s) -> root.
     if (chain_ders == nullptr || chain_lens == nullptr || chain_count == 0)
         return false;
     if (chain_count > kMaxChainCerts)
         chain_count = kMaxChainCerts;
 
-    for (u32 i = 0; i < chain_count; ++i)
-    {
-        ParsedCert inter{};
-        if (!ParseOne(chain_ders[i], chain_lens[i], &inter))
-            continue;
-        // The intermediate must carry a usable issuer key (RSA or EC).
-        if (!inter.base.subject_rsa_present && !inter.ec_present)
-            continue;
-        // ...and it must actually be a CA. Without this an end-entity
-        // cert (basicConstraints CA:FALSE) issued by any trusted root
-        // could mint a chain for any hostname — see IsUsableIssuer.
-        // certs_below = 0: the leaf is the only cert under it.
-        if (!IsUsableIssuer(inter, 0))
-            continue;
-        if (!WithinValidity(inter, now_unix))
-            continue;
-        // The intermediate must sign the leaf (RSA or ECDSA, per leaf's
-        // signature algorithm)...
-        if (!IssuerSigns(leaf, inter))
-            continue;
-        // ...and the intermediate must chain to a trusted root.
-        // certs_below = 1: the intermediate sits under the root.
-        if (TrustAnchorVerifies(inter, now_unix, 1))
-            return true;
-        // GAP: deeper chains (intermediate signed by another
-        // intermediate) are not followed — depth-2 cap.
-    }
+    return VerifyChainFromAnchor(leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0, explicit_anchor);
+}
+} // namespace
 
-    return false;
+bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
+            const char* hostname, u64 now_unix)
+{
+    return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
+                                    nullptr);
 }
 
 // ===========================================================================
@@ -2916,6 +3095,68 @@ void X509VerifySelfTest()
         }
     }
 
+    // --- WAVE 3: depth-3 multi-intermediate chain + sha384WithRSA +
+    // RSASSA-PSS-SHA256 + SAN > kMaxSan (20th dNSName) + pathLenConstraint:0
+    // enforcement across intermediate hops.
+    {
+        ParsedCert w3_root{};
+        if (!ParseOne(kWave3RootDer, static_cast<u32>(sizeof(kWave3RootDer)), &w3_root))
+        {
+            SelfTestFail("wave3-root-parse", 0xF5'40u);
+            return;
+        }
+        // Out-of-order intermediates: Inter2 (PSS) + Inter1 (SHA384WithRSA).
+        const u8* w3_chain[2] = {kWave3Inter2Der, kWave3Inter1Der};
+        const u32 w3_lens[2] = {static_cast<u32>(sizeof(kWave3Inter2Der)), static_cast<u32>(sizeof(kWave3Inter1Der))};
+        const u32 w3_leaf_len = static_cast<u32>(sizeof(kWave3LeafDer));
+
+        // Positive: 20th SAN entry (past kMaxSan = 16) + depth 3 + sha384 + PSS.
+        if (!VerifyWithOptionalAnchor(kWave3LeafDer, w3_leaf_len, w3_chain, w3_lens, 2, "d20.wave3.duetos.local",
+                                      kNowInWindow, &w3_root))
+        {
+            SelfTestFail("wave3-depth3-san20-pss-sha384-pos", 0xF5'41u);
+            return;
+        }
+        // Negative: SAN present must suppress CN ("ignored.local") and reject miss.
+        if (VerifyWithOptionalAnchor(kWave3LeafDer, w3_leaf_len, w3_chain, w3_lens, 2, "ignored.local", kNowInWindow,
+                                     &w3_root) ||
+            VerifyWithOptionalAnchor(kWave3LeafDer, w3_leaf_len, w3_chain, w3_lens, 2, "d21.w3.local", kNowInWindow,
+                                     &w3_root))
+        {
+            SelfTestFail("wave3-san-neg", 0xF5'42u);
+            return;
+        }
+        // Negative: depth-3 chain through Inter1Pl0 (pathlen:0) MUST fail.
+        const u8* pl0_chain[2] = {kWave3Inter2bDer, kWave3Inter1Pl0Der};
+        const u32 pl0_lens[2] = {static_cast<u32>(sizeof(kWave3Inter2bDer)),
+                                 static_cast<u32>(sizeof(kWave3Inter1Pl0Der))};
+        if (VerifyWithOptionalAnchor(kWave3LeafbDer, static_cast<u32>(sizeof(kWave3LeafbDer)), pl0_chain, pl0_lens, 2,
+                                     "d20.wave3.duetos.local", kNowInWindow, &w3_root))
+        {
+            SelfTestFail("wave3-pathlen0-neg", 0xF5'43u);
+            return;
+        }
+        // Negative: missing intermediate breaks depth-3 chain.
+        if (VerifyWithOptionalAnchor(kWave3LeafDer, w3_leaf_len, &w3_chain[0], &w3_lens[0], 1, "d20.wave3.duetos.local",
+                                     kNowInWindow, &w3_root))
+        {
+            SelfTestFail("wave3-missing-inter1-neg", 0xF5'44u);
+            return;
+        }
+        // Negative: tampered TBS on RSASSA-PSS intermediate fails verification.
+        u8 bad_inter2[sizeof(kWave3Inter2Der)];
+        for (u32 i = 0; i < sizeof(kWave3Inter2Der); ++i)
+            bad_inter2[i] = kWave3Inter2Der[i];
+        bad_inter2[32] ^= 0x01u;
+        const u8* bad_chain[2] = {bad_inter2, kWave3Inter1Der};
+        if (VerifyWithOptionalAnchor(kWave3LeafDer, w3_leaf_len, bad_chain, w3_lens, 2, "d20.wave3.duetos.local",
+                                     kNowInWindow, &w3_root))
+        {
+            SelfTestFail("wave3-pss-tamper-neg", 0xF5'45u);
+            return;
+        }
+    }
+
     // --- REAL ROOTS: every embedded production root must PARSE, and one
     // representative of each signature family (one RSA+SHA-256 root, one
     // ECDSA+SHA-384 root) must additionally pass its own self-signature
@@ -2942,13 +3183,13 @@ void X509VerifySelfTest()
     else
         nbuf[0] = '+'; // store grew past one digit — bump the formatter then.
 
-    arch::SerialWrite("[x509-verify-selftest] PASS (sig=sha256WithRSA + "
-                      "ecdsa-with-SHA256/SHA384 [P-256/P-384], chain<=2, "
-                      "SAN+CN+wildcard, validity-window, basicConstraints+keyUsage "
+    arch::SerialWrite("[x509-verify-selftest] PASS (sig=sha256WithRSA + sha384WithRSA + "
+                      "rsa-pss-sha256 + ecdsa-with-SHA256/SHA384 [P-256/P-384], chain<=4, "
+                      "SAN>16+CN+wildcard, validity-window, basicConstraints+keyUsage "
                       "issuer gate, exact-DER + duplicate-extension + "
                       "unknown-critical rejection, canonical-OID + "
                       "minimal-length + TBS-tail-schema + v3-only, SAN-suppresses-CN; "
-                      "RSA 3 pos / 12 neg, "
+                      "RSA 4 pos / 16 neg, "
                       "ECDSA 2 pos / 4 neg + ");
     arch::SerialWrite(nbuf);
     arch::SerialWrite(" real roots [6 RSA incl 1 RSA-4096 + 2 ECDSA] parsed; 1 RSA + 1 ECDSA self-verified)\n");

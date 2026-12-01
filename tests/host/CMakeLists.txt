@@ -1197,3 +1197,16 @@ if(Python3_Interpreter_FOUND)
                 "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-dispatch-commandset-contract.py"
     )
 endif()
+
+# Password hashing V1 PBKDF2 + V2 Argon2id dispatch, lazy migration, and
+# parameter-bounds hardening (security/argon2id.cpp + password_hash.cpp).
+add_host_test(auth_argon2_v2)
+target_sources(test_auth_argon2_v2 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)

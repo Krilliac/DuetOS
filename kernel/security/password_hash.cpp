@@ -55,6 +55,8 @@ void PasswordHashCreate(const char* password, u32 password_len, PasswordHashReco
 
 bool PasswordHashVerify(const char* password, u32 password_len, const PasswordHashRecord& record)
 {
+    if (password == nullptr && password_len > 0)
+        return false;
     if (record.algorithm != PasswordAlgorithm::Pbkdf2HmacSha256)
         return false;
     // Reject obviously-bogus iteration counts so a corrupt on-disk
@@ -133,6 +135,8 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
 {
     if (record.version != kPasswordRecordV2Version)
         return false;
+    if (password == nullptr && password_len > 0)
+        return false;
 
     switch (record.algorithm)
     {
@@ -141,6 +145,9 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
         const u32 iters = record.params.pbkdf2.iterations;
         if (iters == 0 || iters > 10'000'000u)
             return false;
+        if (record.params.pbkdf2.reserved[0] != 0 || record.params.pbkdf2.reserved[1] != 0 ||
+            record.params.pbkdf2.reserved[2] != 0)
+            return false;
         u8 candidate[kPasswordHashBytes];
         duetos::crypto::Pbkdf2HmacSha256(reinterpret_cast<const u8*>(password), password_len, record.salt,
                                          kPasswordSaltBytes, iters, candidate, kPasswordHashBytes);
@@ -148,10 +155,21 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
     }
     case PasswordAlgorithm::Argon2id:
     {
+        const Argon2idParams& ap = record.params.argon2id;
+        if (ap.reserved != 0)
+            return false;
+        if (ap.parallelism == 0 || ap.parallelism > kArgon2idMaxParallelism)
+            return false;
+        if (ap.time_cost == 0 || ap.time_cost > kArgon2idMaxTimeCost)
+            return false;
+        const u64 min_mem = static_cast<u64>(kArgon2idMinMemKib) * static_cast<u64>(ap.parallelism);
+        if (static_cast<u64>(ap.memory_kib) < min_mem || ap.memory_kib > kArgon2idMaxMemKib)
+            return false;
+
         Argon2idParamsRuntime p{};
-        p.memory_kib = record.params.argon2id.memory_kib;
-        p.time_cost = record.params.argon2id.time_cost;
-        p.parallelism = record.params.argon2id.parallelism;
+        p.memory_kib = ap.memory_kib;
+        p.time_cost = ap.time_cost;
+        p.parallelism = ap.parallelism;
         p.tag_len = kPasswordHashBytes;
         u8 candidate[kPasswordHashBytes];
         const bool ok = Argon2idDerive(reinterpret_cast<const u8*>(password), password_len, record.salt,
@@ -163,6 +181,40 @@ bool PasswordHashVerifyV2(const char* password, u32 password_len, const Password
     default:
         return false;
     }
+}
+
+void PasswordHashWrapV1AsV2(const PasswordHashRecord& v1, PasswordHashRecordV2* out_v2)
+{
+    if (out_v2 == nullptr)
+        return;
+    *out_v2 = PasswordHashRecordV2{};
+    out_v2->version = kPasswordRecordV2Version;
+    out_v2->algorithm = v1.algorithm;
+    for (u32 i = 0; i < kPasswordSaltBytes; ++i)
+        out_v2->salt[i] = v1.salt[i];
+    for (u32 i = 0; i < kPasswordHashBytes; ++i)
+        out_v2->hash[i] = v1.hash[i];
+    out_v2->params.pbkdf2.iterations = v1.iterations;
+    for (u32 i = 0; i < 3; ++i)
+        out_v2->params.pbkdf2.reserved[i] = 0;
+}
+
+bool PasswordHashVerifyAndMigrateV2(const char* password, u32 password_len, PasswordHashRecordV2* record_inout,
+                                    bool* upgraded_out)
+{
+    if (upgraded_out != nullptr)
+        *upgraded_out = false;
+    if (record_inout == nullptr)
+        return false;
+    if (!PasswordHashVerifyV2(password, password_len, *record_inout))
+        return false;
+    if (record_inout->algorithm != PasswordAlgorithm::Argon2id)
+    {
+        PasswordHashCreateV2(password, password_len, record_inout);
+        if (upgraded_out != nullptr)
+            *upgraded_out = (record_inout->algorithm == PasswordAlgorithm::Argon2id);
+    }
+    return true;
 }
 
 void PasswordHashCreateV2(const char* password, u32 password_len, PasswordHashRecordV2* out)

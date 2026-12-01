@@ -1330,13 +1330,12 @@ rather than inherit the launch path's extension guess. See
 
 ### RBAC + elevation broker — v1 follow-ups
 
-- **v1 — Argon2id with lazy migration.** Blake2b primitive
-  (RFC 7693) is in tree and passes the Appendix-A vectors;
-  Argon2id (RFC 9106) sits on top. **Blocked on a record-format
-  extension** — the 56-byte `PasswordHashRecord` can't carry
-  Argon2id's memory/time/parallelism params; needs a V2 shape
-  sized for both old PBKDF2 + new Argon2id rows. See
-  [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
+- **v1 — Argon2id with lazy migration (done; hosted CTest added).** Blake2b primitive
+  (RFC 7693) and Argon2id (RFC 9106) back `PasswordHashRecordV2` (72 bytes,
+  algorithm-tagged with `(memory_kib, time_cost, parallelism)` params alongside
+  legacy PBKDF2 rows, hardened with strict parallelism/time/overflow bounds
+  and lazy migration on `AuthVerify`). Verified via `tests/host/test_auth_argon2_v2.cpp`.
+  See [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
 - **v1 — Persistence.** `/system/secrets/` holds the account +
   role tables encrypted at rest; Argon2id-derived key wraps the
   table; TPM seals the wrap key when that driver lands. Until

@@ -17,13 +17,14 @@
  * must hold for Verify() to return true:
  *
  *   1. Signature(s): every certificate in the path is signed by the
- *      public key of the next cert up — RSA-PKCS#1 v1.5 + SHA-256, OR
+ *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256 or
+ *      SHA-384), RSASSA-PSS (SHA-256, MGF1-SHA-256, saltLen=32), OR
  *      ECDSA + SHA-256 (P-256) / SHA-384 (P-384) — terminating at a key
  *      we trust a priori.
  *   2. Chain-to-anchor: the path terminates at a certificate whose
  *      public key is in our embedded trust store (a small set of
- *      self-signed roots). Depth is bounded at 2 (leaf, optional
- *      single intermediate, root).
+ *      self-signed roots). Depth is bounded at 4 (leaf + up to 3
+ *      intermediates + root), cycle-free and honoring pathLenConstraint.
  *   3. Hostname: the leaf's subjectAltName dNSName list (with a
  *      leftmost "*." wildcard) matches the dialed hostname, falling
  *      back to the subject CN only when the SAN extension is ABSENT
@@ -126,8 +127,8 @@
  *     closed until that root lands. RSA-4096 moduli are supported: ModExp
  *     reduces the 8192-bit squared-modulus product in a file-local
  *     double-width accumulator (crypto/bigint.cpp).
- *   - Cross-signed / multi-path chains, chains deeper than one
- *     intermediate.
+ *   - Cross-signed / multi-path chains beyond depth 4 (leaf + up to 3
+ *     intermediates + root).
  */
 
 namespace duetos::net::x509
@@ -139,10 +140,13 @@ namespace duetos::net::x509
 inline constexpr u32 kMaxCertDer = 16 * 1024;
 
 /// Maximum chain certs the caller may supply (intermediates). The
-/// effective trust path is leaf + at most one intermediate + root,
-/// so we only ever consult the first usable intermediate, but we
-/// accept a small array for forward compatibility.
+/// builder searches up to depth 4 (leaf + up to 3 intermediates + root)
+/// across the supplied intermediates regardless of presentation order.
 inline constexpr u32 kMaxChainCerts = 8;
+
+/// Maximum total chain depth from leaf to trust anchor (leaf + up to 3
+/// intermediate CAs + root anchor).
+inline constexpr u32 kMaxChainDepth = 4;
 
 /// Verify a presented certificate against the embedded trust store.
 ///
