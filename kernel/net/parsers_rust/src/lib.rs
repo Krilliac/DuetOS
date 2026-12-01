@@ -33,6 +33,17 @@ unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8
     Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
+/// Reconstruct a mutable slice from a `(ptr, len)` FFI pair, returning
+/// `None` if `ptr` is null.
+unsafe fn slice_from_raw_mut(ptr: *mut u8, len: usize, _scope: &mut ()) -> Option<&mut [u8]> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: caller's FFI contract pins `ptr` as writable for `len`
+    // bytes and disjoint from all other inputs for this call frame.
+    Some(unsafe { slice::from_raw_parts_mut(ptr, len) })
+}
+
 /// Null-check + zero-initialise an FFI out-pointer, returning a safe
 /// `&mut T`. Keeps the raw-pointer deref in this private helper so the
 /// public extern "C" wrappers don't trip clippy::not_unsafe_ptr_arg_deref
@@ -166,15 +177,18 @@ pub unsafe extern "C" fn duetos_parsers_dhcp_find_option(
 /// most 128 labels; the cap below leaves plenty of headroom while
 /// still bailing on a pathological compression-pointer loop.
 const DNS_NAME_GUARD: u32 = 1024;
+const DNS_HEADER_BYTES: usize = 12;
+const DNS_MAX_WIRE_NAME: usize = 255;
+const DNS_MAX_PTR_HOPS: u32 = 16;
+const DNS_MAX_LABELS: u32 = 128;
 
 /// Skip past a DNS name in an RR stream and return the offset of
 /// the first byte after it. Handles both raw label sequences and
 /// RFC 1035 §4.1.4 compression pointers ((b & 0xC0) == 0xC0).
 ///
-/// On truncation, invalid label length, or guard exhaustion the
-/// function returns `len` so the caller treats it as "rest of
-/// packet is unusable" — same convention the previous C++ helper
-/// used.
+/// Kept for internal unit-test parity with the legacy skip helper;
+/// production C++ callers use `duetos_parsers_dns_decode_name`.
+#[cfg(test)]
 fn dns_skip_name(buf: &[u8], mut offset: usize) -> usize {
     let len = buf.len();
     for _ in 0..DNS_NAME_GUARD {
@@ -206,25 +220,144 @@ fn dns_skip_name(buf: &[u8], mut offset: usize) -> usize {
     len
 }
 
-/// FFI: skip past a DNS name and return the offset of the byte
-/// after it (or `len` on any failure).
+/// Decode an RFC 1035 domain name at `offset` into uncompressed
+/// canonical wire label form (`[len]label...[0]`) inside `out`.
 ///
-/// Mirrors the contract of the previous C++ `DnsSkipName`.
+/// Compression pointers must point strictly backwards to a prior
+/// occurrence after the 12-byte DNS header (`12 <= target < min_target`),
+/// with a strict hop ceiling (`DNS_MAX_PTR_HOPS`) and total wire-length
+/// ceiling (`DNS_MAX_WIRE_NAME = 255`). This eliminates self-loops,
+/// multi-hop cycles, header pointers, forward pointers, and
+/// overlapping-label compression bombs by construction.
+///
+/// Returns `Some((written_bytes, next_offset_in_packet))` on success.
+fn dns_decode_name(buf: &[u8], offset: usize, out: &mut [u8]) -> Option<(usize, usize)> {
+    let len = buf.len();
+    if offset >= len || out.is_empty() {
+        return None;
+    }
+    let max_out = out.len().min(DNS_MAX_WIRE_NAME);
+    let mut cur = offset;
+    let mut min_jump_target = offset;
+    let mut next_offset = offset;
+    let mut jumped = false;
+    let mut hops: u32 = 0;
+    let mut labels: u32 = 0;
+    let mut written: usize = 0;
+
+    for _ in 0..DNS_NAME_GUARD {
+        if cur >= len {
+            return None;
+        }
+        let b = buf[cur];
+        if b == 0 {
+            if written >= max_out {
+                return None;
+            }
+            out[written] = 0;
+            written += 1;
+            if !jumped {
+                next_offset = cur.checked_add(1)?;
+            }
+            return Some((written, next_offset));
+        }
+        if (b & 0xC0) == 0xC0 {
+            let ptr_end = cur.checked_add(2)?;
+            if ptr_end > len {
+                return None;
+            }
+            hops = hops.checked_add(1)?;
+            if hops > DNS_MAX_PTR_HOPS {
+                return None;
+            }
+            let target = ((usize::from(b & 0x3F)) << 8) | usize::from(buf[cur + 1]);
+            // RFC 1035 §4.1.4 permits pointers only to a prior occurrence
+            // in the message body (never the 12-byte header, never forward,
+            // never at or past the current/previous target).
+            if target < DNS_HEADER_BYTES || target >= min_jump_target || target >= cur || target >= len {
+                return None;
+            }
+            if !jumped {
+                next_offset = ptr_end;
+                jumped = true;
+            }
+            min_jump_target = target;
+            cur = target;
+            continue;
+        }
+        if b > 63 {
+            return None;
+        }
+        labels = labels.checked_add(1)?;
+        if labels > DNS_MAX_LABELS {
+            return None;
+        }
+        let label_len = usize::from(b);
+        let label_start = cur.checked_add(1)?;
+        let label_end = label_start.checked_add(label_len)?;
+        if label_end > len {
+            return None;
+        }
+        let needed = written.checked_add(1)?.checked_add(label_len)?;
+        // Reserve at least 1 byte for the terminating root NUL label.
+        if needed >= max_out {
+            return None;
+        }
+        out[written] = b;
+        out[written + 1..needed].copy_from_slice(&buf[label_start..label_end]);
+        written = needed;
+        cur = label_end;
+    }
+    None
+}
+
+/// FFI: decode a DNS wire name (following backward RFC 1035 compression
+/// pointers with strict cycle/header/bounds guards) into `out[0..out_cap)`.
+/// On failure, writes 0 to `*out_written` and `len` to `*out_next_offset`
+/// (when non-null) and returns `false`.
 /// # Safety
 ///
 /// Every non-null input pointer must remain readable for its paired length, and
 /// every non-null output pointer must remain writable for its declared C type.
 /// Input and output ranges must not alias for the duration of this call.
 #[no_mangle]
-pub unsafe extern "C" fn duetos_parsers_dns_skip_name(buf: *const u8, offset: usize, len: usize) -> usize {
+pub unsafe extern "C" fn duetos_parsers_dns_decode_name(
+    buf: *const u8,
+    offset: usize,
+    len: usize,
+    out: *mut u8,
+    out_cap: usize,
+    out_written: *mut usize,
+    out_next_offset: *mut usize,
+) -> bool {
+    let mut written_scope = ();
+    let Some(written_ref) = (unsafe { out_init(out_written, &mut written_scope) }) else {
+        return false;
+    };
+    let mut next_scope = ();
+    let Some(next_ref) = (unsafe { out_init(out_next_offset, &mut next_scope) }) else {
+        return false;
+    };
+    *next_ref = len;
+    if out_cap == 0 {
+        return false;
+    }
     let buf_scope = ();
     let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
-        return len;
+        return false;
     };
-    if offset > slice.len() {
-        return len;
+    let mut out_scope = ();
+    let Some(out_slice) = (unsafe { slice_from_raw_mut(out, out_cap, &mut out_scope) }) else {
+        return false;
+    };
+    match dns_decode_name(slice, offset, out_slice) {
+        Some((written, next_offset)) => {
+            *written_ref = written;
+            *next_ref = next_offset;
+            true
+        }
+        None => false,
     }
-    dns_skip_name(slice, offset)
 }
 
 // ---------- TCP options ----------
@@ -708,6 +841,70 @@ mod tests {
         let off = dns_skip_name(&buf, 99);
         // The skip helper returns `len` on out-of-range offset.
         assert_eq!(off, buf.len());
+    }
+
+    #[test]
+    fn dns_decode_plain_and_compressed_chain() {
+        // 12-byte header + [3]com[0] at offset 12..17
+        // + [7]example + ptr->12 at offset 17..27
+        // + [3]www + ptr->17 at offset 27..33
+        let mut pkt = [0u8; 33];
+        pkt[12..17].copy_from_slice(&[3, b'c', b'o', b'm', 0]);
+        pkt[17..25].copy_from_slice(&[7, b'e', b'x', b'a', b'm', b'p', b'l', b'e']);
+        pkt[25..27].copy_from_slice(&[0xC0, 12]);
+        pkt[27..31].copy_from_slice(&[3, b'w', b'w', b'w']);
+        pkt[31..33].copy_from_slice(&[0xC0, 17]);
+
+        let mut out = [0u8; 255];
+        let (written, next) = dns_decode_name(&pkt, 27, &mut out).unwrap();
+        assert_eq!(next, 33);
+        assert_eq!(
+            &out[..written],
+            &[3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0]
+        );
+    }
+
+    #[test]
+    fn dns_decode_rejects_loops_forward_header_and_bombs() {
+        let mut out = [0u8; 255];
+        // Self-loop at offset 12: 0xC0 0x0C.
+        let mut self_loop = [0u8; 16];
+        self_loop[12] = 0xC0;
+        self_loop[13] = 0x0C;
+        assert!(dns_decode_name(&self_loop, 12, &mut out).is_none());
+
+        // Header pointer (< 12): 0xC0 0x00.
+        let mut hdr_ptr = [0u8; 16];
+        hdr_ptr[12] = 0xC0;
+        hdr_ptr[13] = 0x00;
+        assert!(dns_decode_name(&hdr_ptr, 12, &mut out).is_none());
+
+        // Forward pointer (12 -> 14 -> 12 cycle).
+        let mut cycle = [0u8; 20];
+        cycle[12] = 0xC0;
+        cycle[13] = 14;
+        cycle[14] = 0xC0;
+        cycle[15] = 12;
+        assert!(dns_decode_name(&cycle, 12, &mut out).is_none());
+
+        // Label followed by pointer back to itself (offset 12 reads [1]a then jumps to 12).
+        let mut back_to_self = [0u8; 20];
+        back_to_self[12] = 1;
+        back_to_self[13] = b'a';
+        back_to_self[14] = 0xC0;
+        back_to_self[15] = 12;
+        assert!(dns_decode_name(&back_to_self, 12, &mut out).is_none());
+
+        // Illegal reserved label bits (0x40 / 0x80).
+        let mut bad_lbl = [0u8; 16];
+        bad_lbl[12] = 0x41;
+        assert!(dns_decode_name(&bad_lbl, 12, &mut out).is_none());
+
+        // Output buffer too small for root NUL.
+        let mut tiny = [0u8; 4];
+        let mut valid = [0u8; 20];
+        valid[12..17].copy_from_slice(&[3, b'c', b'o', b'm', 0]);
+        assert!(dns_decode_name(&valid, 12, &mut tiny).is_none());
     }
 
     // --- TCP options ---

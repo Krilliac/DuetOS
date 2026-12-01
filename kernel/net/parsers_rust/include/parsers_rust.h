@@ -31,18 +31,15 @@ extern "C"
     /// not retain it past the lifetime of `opts`.
     bool duetos_parsers_dhcp_find_option(const u8* opts, usize opts_len, u8 opt_code, const u8** out_data, u8* out_len);
 
-    /// Skip past a DNS name starting at `buf[offset]` and return
-    /// the offset of the first byte after the name. Handles RFC
-    /// 1035 §4.1.4 compression pointers (a 2-byte field jumps to
-    /// another offset in the packet, but this function only
-    /// advances past the local 2-byte field — it does NOT walk
-    /// the pointee).
-    ///
-    /// On truncation, illegal label length, or pathological
-    /// compression-pointer loops the function returns `len` so the
-    /// caller can stop parsing without a re-entrancy check of its
-    /// own.
-    usize duetos_parsers_dns_skip_name(const u8* buf, usize offset, usize len);
+    /// Decode an RFC 1035 DNS name at `buf[offset]` into uncompressed
+    /// canonical wire-label form (`[len]label...[0]`) in `out[0..out_cap)`.
+    /// Compression pointers are followed strictly backwards after the
+    /// 12-byte DNS header (`12 <= target < prior_target`) with a strict
+    /// hop cap (16) and wire-length cap (255). Returns `true` and writes
+    /// `*out_written` and `*out_next_offset` on success; returns `false`
+    /// on any loop, forward/header pointer, OOB/truncation, or invalid label.
+    bool duetos_parsers_dns_decode_name(const u8* buf, usize offset, usize len, u8* out, usize out_cap,
+                                        usize* out_written, usize* out_next_offset);
 }
 
 /// One TCP option as decoded by the walker. `value_off` and

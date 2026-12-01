@@ -159,6 +159,7 @@ struct BtHidConnection
     // correct host must follow the PB flag regardless.
     u8 reasm[kBtHidReasmMax];
     u32 reasm_len;
+    bool reasm_active;
 
     u64 reports_seen;
 };
@@ -235,17 +236,16 @@ void EmitReportLocked(BtHidConnection& c, const u8 report[8])
 }
 
 // Route one fully-reassembled L2CAP PDU for a connection. Caller
-// holds g_hid_lock. Returns the ACL handle that owes an ATT Handle
-// Value Confirmation (a Handle Value Indication was received on the
-// ATT bearer), or 0 if none. The caller emits the confirmation after
+// holds g_hid_lock. Returns true if an ATT Handle Value Confirmation
+// is owed for `c.acl_handle`. The caller emits the confirmation after
 // dropping g_hid_lock so the transport submit never runs under it.
-u16 DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
+bool DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
 {
     u16 cid = 0;
     const u8* sdu = nullptr;
     u32 sdu_len = 0;
     if (!BtHidParseL2cap(pdu, pdu_len, &cid, &sdu, &sdu_len))
-        return 0;
+        return false;
 
     bool match = false;
     if (c.kind == BtHidKind::LeHogp)
@@ -253,21 +253,20 @@ u16 DispatchL2capLocked(BtHidConnection& c, const u8* pdu, u32 pdu_len)
     else if (c.kind == BtHidKind::Classic)
         match = (cid == c.interrupt_cid);
     if (!match)
-        return 0;
+        return false;
 
     // An Indication on the ATT bearer must be confirmed regardless of
     // which attribute it carried or whether we decode its value —
     // the confirmation acknowledges receipt at the ATT layer, and
     // the server stalls all further indications until it arrives.
-    u16 confirm_handle = 0;
-    if (c.kind == BtHidKind::LeHogp && sdu != nullptr && sdu_len >= 1 && sdu[0] == kAttHandleValueIndication)
-        confirm_handle = c.acl_handle;
+    const bool needs_confirm =
+        (c.kind == BtHidKind::LeHogp && sdu != nullptr && sdu_len >= 1 && sdu[0] == kAttHandleValueIndication);
 
     u8 report[8];
     if (BtHidExtractBootReport(c.kind, c.att_report_handle, sdu, sdu_len, report))
         EmitReportLocked(c, report);
 
-    return confirm_handle;
+    return needs_confirm;
 }
 
 } // namespace
@@ -351,6 +350,11 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
         return;
     if (frag == nullptr || frag_len == 0)
         return;
+    // Reject broadcast ACL frames (bc != 0) and reserved PB value 0b11 per
+    // Bluetooth Core 5.4 Vol 4 Part E §5.4.2; keyboard HID links are strictly
+    // point-to-point unicast.
+    if (hdr.bc != 0 || hdr.pb == 0x03)
+        return;
 
     auto flags = duetos::sync::SpinLockAcquire(g_hid_lock);
     BtHidConnection* c = FindByHandleLocked(hdr.handle);
@@ -362,38 +366,59 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
 
     if (hdr.pb == kAclPbContinuation)
     {
-        // Append to the in-progress PDU.
-        if (c->reasm_len + frag_len <= kBtHidReasmMax)
+        // Append only to an active in-progress PDU. Orphaned continuations
+        // and continuations following an overflow/drop must never start a
+        // fresh L2CAP header (prevents fragment-boundary keystroke spoofing).
+        if (!c->reasm_active)
+        {
+            duetos::sync::SpinLockRelease(g_hid_lock, flags);
+            return;
+        }
+        if (frag_len <= kBtHidReasmMax - c->reasm_len)
         {
             CopyBytes(c->reasm + c->reasm_len, frag, frag_len);
             c->reasm_len += frag_len;
         }
         else
         {
-            c->reasm_len = 0; // overflow — drop the partial PDU
+            c->reasm_len = 0;
+            c->reasm_active = false; // overflow — drop the entire partial PDU
         }
     }
     else
     {
-        // Start of a new L2CAP PDU.
+        // Start of a new L2CAP PDU (pb == 0x00 or 0x02).
         c->reasm_len = 0;
+        c->reasm_active = false;
         if (frag_len <= kBtHidReasmMax)
         {
             CopyBytes(c->reasm, frag, frag_len);
             c->reasm_len = frag_len;
+            c->reasm_active = true;
         }
     }
 
     // Dispatch once the full L2CAP PDU (4-byte header + declared
-    // payload) has arrived.
+    // payload) has arrived. Drop immediately if the declared PDU
+    // exceeds our reassembly cap or if trailing bytes overrun `want`.
+    bool send_confirm = false;
     u16 confirm_handle = 0;
-    if (c->reasm_len >= 4)
+    BtHidAclSink sink = nullptr;
+    if (c->reasm_active && c->reasm_len >= 4)
     {
         const u32 want = u32(4) + ReadLeU16(c->reasm);
-        if (c->reasm_len >= want)
+        if (want > kBtHidReasmMax || c->reasm_len > want)
         {
-            confirm_handle = DispatchL2capLocked(*c, c->reasm, want);
             c->reasm_len = 0;
+            c->reasm_active = false;
+        }
+        else if (c->reasm_len == want)
+        {
+            send_confirm = DispatchL2capLocked(*c, c->reasm, want);
+            confirm_handle = c->acl_handle;
+            sink = g_acl_sink;
+            c->reasm_len = 0;
+            c->reasm_active = false;
         }
     }
     duetos::sync::SpinLockRelease(g_hid_lock, flags);
@@ -401,16 +426,12 @@ void BtHidDeliverAcl(const u8* acl_pkt, u32 len)
     // Emit the ATT Handle Value Confirmation outside g_hid_lock — the
     // transport's bulk-OUT submit may poll/block and must never run
     // under the connection-table spinlock.
-    if (confirm_handle != 0)
+    if (send_confirm && sink != nullptr)
     {
-        BtHidAclSink sink = g_acl_sink;
-        if (sink != nullptr)
-        {
-            const u8 confirm = kAttHandleValueConfirmation;
-            u8 pkt[16];
-            const u32 n = BuildAcl(pkt, confirm_handle, 2 /*start*/, kL2capCidAtt, &confirm, 1);
-            sink(pkt, n);
-        }
+        const u8 confirm = kAttHandleValueConfirmation;
+        u8 pkt[16];
+        const u32 n = BuildAcl(pkt, confirm_handle, 2 /*start*/, kL2capCidAtt, &confirm, 1);
+        sink(pkt, n);
     }
 }
 

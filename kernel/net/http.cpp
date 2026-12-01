@@ -134,19 +134,31 @@ void Append(char* dst, u32* pos, u32 cap, const char* s)
     duetos::core::AppendStr(dst, pos, cap, s);
 }
 
-// Decimal string -> u32, stopping at first non-digit. Saturates.
-u32 ParseU32(const char* s, u32 len)
+// Strict Content-Length parser: optional leading/trailing spaces/tabs,
+// one or more ASCII digits, no trailing garbage, and no u32 overflow.
+bool ParseContentLength(const char* s, u32* out_len)
 {
+    if (s == nullptr || out_len == nullptr)
+        return false;
+    u32 i = 0;
+    while (s[i] == ' ' || s[i] == '\t')
+        ++i;
+    if (!IsDigit(s[i]))
+        return false;
     u64 v = 0;
-    for (u32 i = 0; i < len && IsDigit(s[i]); ++i)
+    while (IsDigit(s[i]))
     {
         v = v * 10 + static_cast<u64>(s[i] - '0');
         if (v > 0xFFFFFFFFull)
-        {
-            return 0xFFFFFFFFu;
-        }
+            return false;
+        ++i;
     }
-    return static_cast<u32>(v);
+    while (s[i] == ' ' || s[i] == '\t')
+        ++i;
+    if (s[i] != '\0')
+        return false;
+    *out_len = static_cast<u32>(v);
+    return true;
 }
 
 } // namespace
@@ -635,6 +647,10 @@ bool ParseHeaderLine(const char* line, const HttpRequestSpec& spec, HttpResult* 
         CopyStr(h.name, sizeof(h.name), name);
         CopyStr(h.value, sizeof(h.value), value);
     }
+    else if (StrEqualCaseInsensitive(name, "Content-Length") || StrEqualCaseInsensitive(name, "Transfer-Encoding"))
+    {
+        return false; // Never silently drop framing headers past the cap.
+    }
     // Over the cap we silently drop extra headers — bounded, not an
     // error (a hostile server can't force unbounded storage).
     return true;
@@ -691,7 +707,7 @@ HttpError ReadFixedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out,
         u32 got = r.GetBytes(chunk, want);
         if (got == 0)
         {
-            if (r.err)
+            if (r.err || (have_len && remaining > 0))
             {
                 return HttpError::TransportRead;
             }
@@ -855,18 +871,51 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
         }
     }
 
-    // Determine body framing.
-    const char* te = out->FindHeader("Transfer-Encoding");
-    if (te != nullptr && StrEqualCaseInsensitive(te, "chunked"))
+    // Determine body framing with RFC 9112 §6.3 smuggling guards:
+    // reject Transfer-Encoding + Content-Length combinations, conflicting
+    // duplicate Content-Length values, unsupported Transfer-Encoding values,
+    // and malformed Content-Length numbers.
+    bool saw_te = false;
+    bool te_chunked = false;
+    bool saw_cl = false;
+    u32 parsed_cl = 0;
+    for (u32 i = 0; i < out->header_count; ++i)
+    {
+        if (StrEqualCaseInsensitive(out->headers[i].name, "Transfer-Encoding"))
+        {
+            if (saw_te || !StrEqualCaseInsensitive(out->headers[i].value, "chunked"))
+            {
+                return HttpError::BadChunk;
+            }
+            saw_te = true;
+            te_chunked = true;
+        }
+        else if (StrEqualCaseInsensitive(out->headers[i].name, "Content-Length"))
+        {
+            u32 cl_val = 0;
+            if (!ParseContentLength(out->headers[i].value, &cl_val))
+            {
+                return HttpError::HeadersTooLarge;
+            }
+            if (saw_cl && cl_val != parsed_cl)
+            {
+                return HttpError::HeadersTooLarge;
+            }
+            saw_cl = true;
+            parsed_cl = cl_val;
+        }
+    }
+    if (saw_te && saw_cl)
+    {
+        return HttpError::BadChunk;
+    }
+    if (te_chunked)
     {
         return ReadChunkedBody(r, spec, out);
     }
-
-    const char* cl = out->FindHeader("Content-Length");
-    if (cl != nullptr)
+    if (saw_cl)
     {
-        const u32 len = ParseU32(cl, StrLen(cl));
-        return ReadFixedBody(r, spec, out, /*have_len=*/true, len);
+        return ReadFixedBody(r, spec, out, /*have_len=*/true, parsed_cl);
     }
 
     // No framing header. For a body-bearing status, read to EOF
