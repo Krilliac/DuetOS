@@ -1,5 +1,7 @@
 #pragma once
 
+#include "util/types.h"
+
 /*
  * Win32 thread-creation syscall handler — backs CreateThread
  * (batch ~47). Spawns a new sched::Task sharing the caller's
@@ -16,7 +18,12 @@ struct TrapFrame;
 namespace duetos::subsystems::win32
 {
 
-void DoThreadCreate(arch::TrapFrame* frame);
+void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes = 0);
+
+inline void DoThreadCreateWithStackSize(arch::TrapFrame* frame, u64 requested_stack_bytes)
+{
+    DoThreadCreate(frame, requested_stack_bytes);
+}
 
 /// Wait for one local CreateThread handle. Both finite and infinite waits
 /// bridge the generation/TID predicate to scheduler enqueue through the

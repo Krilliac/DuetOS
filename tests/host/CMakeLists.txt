@@ -1154,3 +1154,11 @@ add_host_test(pipe_pool)
 target_compile_definitions(test_pipe_pool PRIVATE DUETOS_HOST_TEST=1)
 target_sources(test_pipe_pool PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp")
 target_link_libraries(test_pipe_pool PRIVATE Threads::Threads)
+
+# Secondary Win32 thread stack arena reclamation, inter-slot unmapped guard
+# gaps, post-guard_taken fault isolation, and dwStackSize clamping.
+add_host_test(user_stack_guard)
+
+# PE32 (32-bit compat) vs 64-bit canonical user address-range bounds
+# enforced by CopyFromUser/CopyToUser, section/VM syscalls, and context edits.
+add_host_test(uaccess_pe32_bounds)

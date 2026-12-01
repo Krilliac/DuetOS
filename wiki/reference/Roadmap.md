@@ -1127,16 +1127,22 @@ the loader's. Whoever picks this up should confirm with
 `grep -n "sxs. security guard blocked" <log>` before drawing any
 conclusion about import coverage.
 
-### Win32 CreateThread stacks are still fixed-size
+### Win32 CreateThread stacks (per-thread guarded + reclaimed; 2-arg ABI pending `dwStackSize`)
 
-Demand growth covers the PE main thread only. `SYS_THREAD_CREATE`
-carves `Process::kV0ThreadStackPages` off the thread-stack arena at
-0x68000000 with no guard region between slots, so a worker thread that
-recurses overflows into its neighbour's stack silently. The machinery
-to fix it already exists (`core::UserStackPlan` / `UserStackClassify`
-in `kernel/proc/user_stack.h`); what it needs is a per-thread
-`UserStackRange` instead of the single per-process one, and an arena
-that leaves guard gaps between slots.
+Resolved for native 64-bit threads (`kernel/proc/user_stack.h`,
+`kernel/proc/process.{h,cpp}`, `kernel/subsystems/win32/thread_syscall.cpp`):
+dead `Process::kV0ThreadStackPages` and the monotonic
+`Process::thread_stack_cursor` were replaced by per-`Task`
+`core::UserStackRange` ownership (`SchedPrepareOwnedUserStack` /
+`UserStackReleaseOwnedMappings`) backed by `Process::thread_stack_arena`.
+Each slot carries a permanent unmapped 4-page inter-slot gap below
+`guard_lo`, SEH guard pages, downward demand growth, clamped reserve
+planning (`UserStackPlanThreadReserveBytes`), and asynchronous-reap-safe
+slot reclamation. Host regression: `test_user_stack_guard`. Follow-up
+item if callers need custom reserve sizes over syscall: wire `rdx` across
+userland `SYS_THREAD_CREATE` callers + `abi/native_syscalls.json` (currently
+2-arg safe, passing `0` for default `64 KiB`), and add a 32-bit `CS=0x3B`
+trampoline before lifting the PE32 `DoThreadCreate` fail-closed check.
 
 ### Win32 handle lifecycle — teardown + close-dispatch gaps (audited 2026-07-26)
 
@@ -1207,9 +1213,16 @@ appears in both `DoFileClose` and `ProcessRelease` (or is in a
 documented exempt list). Currently 12/12 pass. Add future bands to
 this check.
 
-Not audited, out of that audit's fence and still open: whether
-`mm::CopyFromUser`/`CopyToUser` validate a 32-bit process's range with
-no 64-bit canonical-address assumption baked in.
+Closed: PE32 user-range audit landed (`kernel/mm/uaccess_bounds.h`,
+`kernel/mm/paging.cpp`, `kernel/syscall/syscall.cpp`,
+`kernel/arch/x86_64/exceptions.S`). `mm::IsUserAddressRange` (covering
+`CopyFromUser`, `CopyToUser`, `ProbeUserWriteRange`, `CopyUserCString*`,
+`CopyUserString16*`), `SYS_VM_*`, and `SYS_SECTION_MAP` now clamp
+`user_is_pe32` processes to `0x00000000FFFFFFFF` without breaking early-boot
+`PagingSelfTest` or 64-bit user pointers; `SYS_THREAD_SET_CONTEXT`
+preserves `CS=0x3B`/`SS=0x43`, bounds-checks `Rip`/`Rsp`, and masks
+compat GPRs; and `exceptions.S` zero-extends compat trap-entry GPR slots.
+Host regression: `test_uaccess_pe32_bounds`.
 
 The focused `thread3_smoke` regression now opens a live worker by TID
 through `SYS_THREAD_OPEN`, exercises suspend/context/resume through the

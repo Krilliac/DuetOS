@@ -375,4 +375,476 @@ void UserStackReleaseOwnedMappings(mm::AddressSpace* as, const UserStackRange& s
 /// Human-readable name for a UserStackFault — boot-log use.
 const char* UserStackFaultName(UserStackFault f);
 
+// Permanent unmapped guard gap placed below every secondary thread stack's
+// guard region. Even after a thread hits its guard page and
+// UserStackServiceFault sets guard_taken = true and commits
+// [guard_lo, reserve_lo) for SEH STATUS_STACK_OVERFLOW, [slot_lo, guard_lo)
+// stays unreserved and unmapped so stack overrun cannot reach a sibling slot.
+inline constexpr u64 kUserStackSlotGapPages = 4;
+inline constexpr u64 kUserStackThreadArenaBase = 0x68000000ULL;
+// Reserve an unmapped safety margin immediately below the main TEB at 0x70000000.
+inline constexpr u64 kUserStackThreadArenaLimit = 0x70000000ULL - kUserStackSlotGapPages * kUserStackGrowStep;
+
+/// Clamp and page-align a Win32 `dwStackSize` reserve hint for a secondary
+/// thread stack. `0` selects the default `kUserStackReserveMin`.
+inline u64 UserStackPlanThreadReserveBytes(u64 requested_reserve_bytes, bool* clamped)
+{
+    bool did_clamp = false;
+    u64 reserve = requested_reserve_bytes;
+    if (reserve == 0)
+    {
+        reserve = kUserStackReserveMin;
+    }
+    else if (reserve > kUserStackReserveMax)
+    {
+        reserve = kUserStackReserveMax;
+        did_clamp = true;
+    }
+    else
+    {
+        const u64 rem = reserve & (kUserStackGrowStep - 1);
+        if (rem != 0)
+        {
+            reserve += (kUserStackGrowStep - rem);
+            did_clamp = true;
+        }
+        if (reserve < kUserStackReserveMin)
+        {
+            reserve = kUserStackReserveMin;
+            did_clamp = true;
+        }
+        if (reserve > kUserStackReserveMax)
+        {
+            reserve = kUserStackReserveMax;
+            did_clamp = true;
+        }
+    }
+    if (clamped != nullptr)
+    {
+        *clamped = did_clamp;
+    }
+    return reserve;
+}
+
+/// Total virtual footprint occupied by one guarded thread stack slot, including
+/// its permanent bottom inter-slot gap `[slot_lo, guard_lo)`, SEH guard region
+/// `[guard_lo, reserve_lo)`, and stack reservation `[reserve_lo, top)`.
+inline u64 UserStackThreadSlotFootprint(u64 requested_reserve_bytes, bool* clamped = nullptr)
+{
+    const u64 reserve = UserStackPlanThreadReserveBytes(requested_reserve_bytes, clamped);
+    const u64 gap_bytes = kUserStackSlotGapPages * kUserStackGrowStep;
+    const u64 guard_bytes = kUserStackGuardPages * kUserStackGrowStep;
+    return gap_bytes + guard_bytes + reserve;
+}
+
+/// Plan a secondary thread's guarded stack starting at `slot_lo`:
+///   [slot_lo, range.guard_lo)    -- unmapped inter-slot gap (`kUserStackSlotGapPages` pages)
+///   [range.guard_lo, reserve_lo) -- SEH guard pages (`kUserStackGuardPages` pages)
+///   [reserve_lo, range.top)      -- demand-grown stack reservation
+inline UserStackRange UserStackPlanThreadAt(u64 slot_lo, u64 requested_reserve_bytes, u64 commit_bytes,
+                                            bool* clamped = nullptr)
+{
+    if (slot_lo == 0 || (slot_lo & (kUserStackGrowStep - 1)) != 0)
+    {
+        if (clamped != nullptr)
+        {
+            *clamped = true;
+        }
+        return UserStackRange{};
+    }
+    bool reserve_clamped = false;
+    const u64 reserve = UserStackPlanThreadReserveBytes(requested_reserve_bytes, &reserve_clamped);
+    const u64 gap_bytes = kUserStackSlotGapPages * kUserStackGrowStep;
+    const u64 guard_bytes = kUserStackGuardPages * kUserStackGrowStep;
+    const u64 footprint = gap_bytes + guard_bytes + reserve;
+    if (slot_lo > (~0ULL - footprint))
+    {
+        if (clamped != nullptr)
+        {
+            *clamped = true;
+        }
+        return UserStackRange{};
+    }
+    bool plan_clamped = false;
+    const UserStackRange planned = UserStackPlanAt(slot_lo + footprint, reserve, commit_bytes, &plan_clamped);
+    if (clamped != nullptr)
+    {
+        *clamped = reserve_clamped || plan_clamped;
+    }
+    return planned;
+}
+
+/// Process-scoped secondary-thread stack arena manager. Tracks contiguous
+/// non-overlapping slots within `[base, limit)` so exited thread stack windows
+/// can be reclaimed once their asynchronous address-space reservations clear.
+struct UserStackArena
+{
+    static constexpr u32 kCapacity = 64;
+
+    enum class SlotState : u8
+    {
+        Empty = 0,
+        Allocated = 1,
+        Reclaimable = 2,
+        Probing = 3,
+    };
+
+    struct Slot
+    {
+        u64 lo;
+        u64 hi;
+        SlotState state;
+    };
+
+    u64 base;
+    u64 limit;
+    u64 bump_cursor;
+    u32 count;
+    Slot slots[kCapacity];
+
+    void Init(u64 arena_base = kUserStackThreadArenaBase, u64 arena_limit = kUserStackThreadArenaLimit)
+    {
+        count = 0;
+        for (u32 i = 0; i < kCapacity; ++i)
+        {
+            slots[i] = Slot{0, 0, SlotState::Empty};
+        }
+        if (arena_base == 0 || arena_base >= arena_limit || (arena_base & (kUserStackGrowStep - 1)) != 0 ||
+            (arena_limit & (kUserStackGrowStep - 1)) != 0)
+        {
+            base = 0;
+            limit = 0;
+            bump_cursor = 0;
+            return;
+        }
+        base = arena_base;
+        limit = arena_limit;
+        bump_cursor = arena_base;
+    }
+
+    bool CoalesceOneReclaimablePair()
+    {
+        for (u32 i = 0; i + 1 < count; ++i)
+        {
+            if (slots[i].state == SlotState::Reclaimable && slots[i + 1].state == SlotState::Reclaimable &&
+                slots[i].hi == slots[i + 1].lo)
+            {
+                slots[i].hi = slots[i + 1].hi;
+                for (u32 k = i + 1; k + 1 < count; ++k)
+                {
+                    slots[k] = slots[k + 1];
+                }
+                slots[--count] = Slot{0, 0, SlotState::Empty};
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool BeginReclaimProbe(u64 requested_reserve_bytes, u64 commit_bytes, u64 min_lo, u64* out_slot_lo,
+                           u64* out_span_hi, UserStackRange* out_range)
+    {
+        if (out_slot_lo == nullptr || out_span_hi == nullptr || out_range == nullptr || base == 0 || limit <= base)
+        {
+            return false;
+        }
+        const u64 footprint = UserStackThreadSlotFootprint(requested_reserve_bytes, nullptr);
+        const u64 gap_bytes = kUserStackSlotGapPages * kUserStackGrowStep;
+
+        // Pass 1: prefer a single Reclaimable slot large enough without touching neighbors.
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (slots[i].lo < min_lo || slots[i].state != SlotState::Reclaimable)
+            {
+                continue;
+            }
+            if (slots[i].hi - slots[i].lo < footprint)
+            {
+                continue;
+            }
+            const UserStackRange planned =
+                UserStackPlanThreadAt(slots[i].lo, requested_reserve_bytes, commit_bytes, nullptr);
+            if (!UserStackRangeIsValid(planned) || planned.guard_lo != slots[i].lo + gap_bytes ||
+                planned.top > slots[i].hi || planned.top > limit)
+            {
+                continue;
+            }
+            slots[i].state = SlotState::Probing;
+            *out_slot_lo = slots[i].lo;
+            *out_span_hi = slots[i].hi;
+            *out_range = planned;
+            return true;
+        }
+
+        // Pass 2: probe a contiguous run of Reclaimable slots spanning `footprint`.
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (slots[i].lo < min_lo || slots[i].state != SlotState::Reclaimable)
+            {
+                continue;
+            }
+            u32 j = i;
+            while (j + 1 < count && slots[j + 1].state == SlotState::Reclaimable && slots[j].hi == slots[j + 1].lo)
+            {
+                ++j;
+            }
+            if (slots[j].hi - slots[i].lo >= footprint)
+            {
+                const UserStackRange planned =
+                    UserStackPlanThreadAt(slots[i].lo, requested_reserve_bytes, commit_bytes, nullptr);
+                if (UserStackRangeIsValid(planned) && planned.guard_lo == slots[i].lo + gap_bytes &&
+                    planned.top <= slots[j].hi && planned.top <= limit)
+                {
+                    for (u32 k = i; k <= j; ++k)
+                    {
+                        slots[k].state = SlotState::Probing;
+                    }
+                    *out_slot_lo = slots[i].lo;
+                    *out_span_hi = slots[j].hi;
+                    *out_range = planned;
+                    return true;
+                }
+            }
+            i = j;
+        }
+        return false;
+    }
+
+    bool FinishReclaimProbeSuccess(u64 slot_lo, u64 probe_hi, u64 span_hi)
+    {
+        if (probe_hi <= slot_lo || probe_hi > span_hi)
+        {
+            return false;
+        }
+        auto find_probing_span = [&](u32* out_i, u32* out_j) -> bool
+        {
+            for (u32 i = 0; i < count; ++i)
+            {
+                if (slots[i].lo == slot_lo && slots[i].state == SlotState::Probing)
+                {
+                    u32 j = i;
+                    while (slots[j].hi < span_hi && j + 1 < count && slots[j + 1].state == SlotState::Probing &&
+                           slots[j].hi == slots[j + 1].lo)
+                    {
+                        ++j;
+                    }
+                    if (slots[j].hi == span_hi)
+                    {
+                        *out_i = i;
+                        *out_j = j;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return false;
+        };
+
+        u32 i = 0;
+        u32 j = 0;
+        if (!find_probing_span(&i, &j))
+        {
+            return false;
+        }
+
+        if (probe_hi == span_hi)
+        {
+            const u32 removed = j - i;
+            slots[i] = Slot{slot_lo, span_hi, SlotState::Allocated};
+            if (removed > 0)
+            {
+                for (u32 k = i + 1; k + removed < count; ++k)
+                {
+                    slots[k] = slots[k + removed];
+                }
+                for (u32 k = count - removed; k < count; ++k)
+                {
+                    slots[k] = Slot{0, 0, SlotState::Empty};
+                }
+                count -= removed;
+            }
+            return true;
+        }
+
+        if (j > i)
+        {
+            const u32 removed = j - i - 1;
+            slots[i] = Slot{slot_lo, probe_hi, SlotState::Allocated};
+            slots[i + 1] = Slot{probe_hi, span_hi, SlotState::Reclaimable};
+            if (removed > 0)
+            {
+                for (u32 k = i + 2; k + removed < count; ++k)
+                {
+                    slots[k] = slots[k + removed];
+                }
+                for (u32 k = count - removed; k < count; ++k)
+                {
+                    slots[k] = Slot{0, 0, SlotState::Empty};
+                }
+                count -= removed;
+            }
+            return true;
+        }
+
+        if (count >= kCapacity)
+        {
+            (void)CoalesceOneReclaimablePair();
+            if (!find_probing_span(&i, &j))
+            {
+                return false;
+            }
+        }
+        if (count < kCapacity)
+        {
+            for (u32 k = count; k > i + 1; --k)
+            {
+                slots[k] = slots[k - 1];
+            }
+            ++count;
+            slots[i] = Slot{slot_lo, probe_hi, SlotState::Allocated};
+            slots[i + 1] = Slot{probe_hi, span_hi, SlotState::Reclaimable};
+        }
+        else
+        {
+            slots[i] = Slot{slot_lo, span_hi, SlotState::Allocated};
+        }
+        return true;
+    }
+
+    bool AbortReclaimProbe(u64 slot_lo, u64 span_hi)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (slots[i].lo == slot_lo && slots[i].state == SlotState::Probing)
+            {
+                u32 j = i;
+                while (slots[j].hi < span_hi && j + 1 < count && slots[j + 1].state == SlotState::Probing &&
+                       slots[j].hi == slots[j + 1].lo)
+                {
+                    ++j;
+                }
+                if (slots[j].hi != span_hi)
+                {
+                    return false;
+                }
+                for (u32 k = i; k <= j; ++k)
+                {
+                    slots[k].state = SlotState::Reclaimable;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool BumpAllocate(u64 requested_reserve_bytes, u64 commit_bytes, u64* out_slot_lo, UserStackRange* out_range)
+    {
+        if (out_slot_lo == nullptr || out_range == nullptr || base == 0 || limit <= base ||
+            (bump_cursor & (kUserStackGrowStep - 1)) != 0 || bump_cursor < base || bump_cursor > limit)
+        {
+            return false;
+        }
+        const u64 footprint = UserStackThreadSlotFootprint(requested_reserve_bytes, nullptr);
+        if (footprint > (limit - bump_cursor))
+        {
+            return false;
+        }
+        if (count >= kCapacity && !CoalesceOneReclaimablePair())
+        {
+            return false;
+        }
+        const UserStackRange planned =
+            UserStackPlanThreadAt(bump_cursor, requested_reserve_bytes, commit_bytes, nullptr);
+        const u64 gap_bytes = kUserStackSlotGapPages * kUserStackGrowStep;
+        if (!UserStackRangeIsValid(planned) || planned.guard_lo != bump_cursor + gap_bytes || planned.top > limit)
+        {
+            return false;
+        }
+        slots[count++] = Slot{bump_cursor, planned.top, SlotState::Allocated};
+        *out_slot_lo = bump_cursor;
+        bump_cursor = planned.top;
+        *out_range = planned;
+        return true;
+    }
+
+    bool MarkReclaimable(u64 slot_lo)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (slots[i].lo == slot_lo && slots[i].state == SlotState::Allocated)
+            {
+                slots[i].state = SlotState::Reclaimable;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool ReleaseUnusedAllocated(u64 slot_lo)
+    {
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (slots[i].lo == slot_lo && slots[i].state == SlotState::Allocated)
+            {
+                if (i + 1 == count && slots[i].hi == bump_cursor)
+                {
+                    bump_cursor = slots[i].lo;
+                    slots[--count] = Slot{0, 0, SlotState::Empty};
+                }
+                else
+                {
+                    slots[i].state = SlotState::Reclaimable;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    template <typename ReserveFn>
+    bool AllocateWithProbe(u64 requested_reserve_bytes, u64 commit_bytes, ReserveFn&& reserve_fn, u64* out_slot_lo,
+                           UserStackRange* out_range)
+    {
+        if (out_slot_lo == nullptr || out_range == nullptr)
+        {
+            return false;
+        }
+        u64 min_lo = base;
+        for (;;)
+        {
+            u64 cand_lo = 0;
+            u64 span_hi = 0;
+            UserStackRange cand_range{};
+            if (!BeginReclaimProbe(requested_reserve_bytes, commit_bytes, min_lo, &cand_lo, &span_hi, &cand_range))
+            {
+                break;
+            }
+            if (reserve_fn(cand_range.guard_lo, cand_range.top))
+            {
+                (void)FinishReclaimProbeSuccess(cand_lo, cand_range.top, span_hi);
+                *out_slot_lo = cand_lo;
+                *out_range = cand_range;
+                return true;
+            }
+            (void)AbortReclaimProbe(cand_lo, span_hi);
+            min_lo = cand_lo + kUserStackGrowStep;
+        }
+
+        u64 bump_lo = 0;
+        UserStackRange bump_range{};
+        if (!BumpAllocate(requested_reserve_bytes, commit_bytes, &bump_lo, &bump_range))
+        {
+            return false;
+        }
+        if (reserve_fn(bump_range.guard_lo, bump_range.top))
+        {
+            *out_slot_lo = bump_lo;
+            *out_range = bump_range;
+            return true;
+        }
+        (void)ReleaseUnusedAllocated(bump_lo);
+        return false;
+    }
+};
+
 } // namespace duetos::core
