@@ -59,7 +59,7 @@ IrqFlags SeqLockBeginWrite(SeqLock& lock)
     // an IRQ handler that tries to acquire the same writer side
     // can't deadlock against us (it would just retry once we've
     // re-enabled IRQs in EndWrite).
-    const IrqFlags flags = SpinLockAcquire(lock.writer);
+    IrqFlags flags = SpinLockAcquire(lock.writer);
 
     // Even → odd. After this store, any concurrent reader's EndRead
     // is guaranteed to fail until the matching EndWrite bumps back
@@ -72,15 +72,22 @@ IrqFlags SeqLockBeginWrite(SeqLock& lock)
         // Caught odd sequence at the start of a write — a previous
         // writer must have aborted without releasing, or the lock
         // was used uninitialised after an `EndWrite` panic.
-        // Debug: panic and surface the leak. Release: log it, then
-        // force the sequence forward to the next even value so the
-        // recovery write below can proceed; in-flight readers will
-        // retry on their EndRead and re-snapshot.
+        // Force the sequence forward to the next even value, drop
+        // `lock.writer` BEFORE calling klog/DebugPanicOrWarn so we
+        // never nest `g_klog_lock` underneath a caller's seqlock,
+        // then re-acquire for the recovery write in release builds.
+        lock.sequence = cur + 1u; // even
+        SpinLockRelease(lock.writer, flags);
         KLOG_ERROR_2V("sync/seqlock", "BeginWrite found sequence ALREADY ODD — previous writer leaked", "lock",
                       reinterpret_cast<u64>(&lock), "seq", static_cast<u64>(cur));
         core::DebugPanicOrWarn("sync/seqlock", "BeginWrite found sequence already odd (writer leak?)");
-        lock.sequence = cur + 1u; // even
+        flags = SpinLockAcquire(lock.writer);
         cur = lock.sequence;
+        if ((cur & 1u) != 0)
+        {
+            lock.sequence = cur + 1u;
+            cur = lock.sequence;
+        }
     }
     lock.sequence = cur + 1u;
     CompilerBarrier();
@@ -99,14 +106,12 @@ void SeqLockEndWrite(SeqLock& lock, IrqFlags flags)
     {
         // Even at EndWrite — somebody else released the sequence
         // (impossible while we held the inner spinlock) or it was
-        // never bumped. Debug: panic. Release: log it, skip the
-        // bump (sequence is already at a stable parity), and
-        // release the writer spinlock. The compiler barrier
-        // above already published the payload writes.
+        // never bumped. Release `lock.writer` BEFORE klog / panic
+        // so klog never nests under `lock.writer`.
+        SpinLockRelease(lock.writer, flags);
         KLOG_ERROR_2V("sync/seqlock", "EndWrite found sequence ALREADY EVEN — invariant broken", "lock",
                       reinterpret_cast<u64>(&lock), "seq", static_cast<u64>(cur));
         core::DebugPanicOrWarn("sync/seqlock", "EndWrite found sequence already even");
-        SpinLockRelease(lock.writer, flags);
         return;
     }
     lock.sequence = cur + 1u;

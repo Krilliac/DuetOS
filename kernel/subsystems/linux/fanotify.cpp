@@ -51,6 +51,7 @@ namespace
 {
 
 constexpr u32 kFanotifyPoolCap = 4;
+constexpr u32 kFanotifyPerProcessCap = 2;
 constexpr u32 kFanotifyMarkCap = 16;
 constexpr u32 kFanotifyRingCap = 32;
 constexpr u32 kFanotifyPathCap = 64;
@@ -89,6 +90,7 @@ struct FanInstance
     u8 _pad[2];
     u32 refs;
     u32 pins;
+    u64 owner_pid;
     FanMark marks[kFanotifyMarkCap];
     FanEvent ring[kFanotifyRingCap];
     u32 head;
@@ -139,6 +141,7 @@ struct FanPin
         {
             inst.in_use = false;
             inst.closing = false;
+            inst.owner_pid = 0;
             inst.count = 0;
             inst.head = 0;
             inst.tail = 0;
@@ -215,9 +218,34 @@ u64 MaskInotifyToFan(u32 in_mask)
     return out;
 }
 
-i32 FanAlloc()
+bool FanPathHasParentTraversal(const char* path)
+{
+    if (path == nullptr)
+        return false;
+    for (u32 i = 0; path[i] != '\0'; ++i)
+    {
+        if (path[i] == '.' && path[i + 1] == '.')
+        {
+            const bool start_ok = (i == 0 || path[i - 1] == '/');
+            const bool end_ok = (path[i + 2] == '\0' || path[i + 2] == '/');
+            if (start_ok && end_ok)
+                return true;
+        }
+    }
+    return false;
+}
+
+i32 FanAlloc(u64 owner_pid)
 {
     sync::SpinLockGuard guard(g_fan_lock);
+    u32 owned = 0;
+    for (u32 i = 0; i < kFanotifyPoolCap; ++i)
+    {
+        if (g_fan_pool[i].in_use && !g_fan_pool[i].closing && g_fan_pool[i].owner_pid == owner_pid)
+            ++owned;
+    }
+    if (owned >= kFanotifyPerProcessCap)
+        return -1;
     for (u32 i = 0; i < kFanotifyPoolCap; ++i)
     {
         if (!g_fan_pool[i].in_use && g_fan_pool[i].generation != ~u64{0})
@@ -229,6 +257,7 @@ i32 FanAlloc()
             inst.closing = false;
             inst.refs = 1;
             inst.pins = 0;
+            inst.owner_pid = owner_pid;
             for (u32 m = 0; m < kFanotifyMarkCap; ++m)
                 inst.marks[m].in_use = false;
             inst.head = 0;
@@ -366,6 +395,7 @@ void FanotifyRelease(u32 idx)
         {
             inst.in_use = false;
             inst.closing = false;
+            inst.owner_pid = 0;
             inst.count = 0;
             inst.head = 0;
             inst.tail = 0;
@@ -383,6 +413,8 @@ i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
 {
     if (idx >= kFanotifyPoolCap)
         return kEINVAL;
+    if (len < 24)
+        return kEINVAL; // smaller than struct fanotify_event_metadata
     u64 expected_generation = 0;
     while (true)
     {
@@ -438,7 +470,7 @@ i64 FanotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking)
         }
         sync::SpinLockRelease(g_fan_lock, lock_flags);
         if (emitted == 0)
-            return kEAGAIN;
+            return kEINVAL;
         if (!mm::CopyToUser(reinterpret_cast<void*>(user_dst), stage, emitted))
             return kEFAULT;
         return static_cast<i64>(emitted);
@@ -460,7 +492,14 @@ i64 DoFanotifyInit(u64 flags, u64 event_f_flags)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    const i32 idx = FanAlloc();
+    // Linux requires CAP_SYS_ADMIN for fanotify_init(2) because fanotify
+    // observes global filesystem activity across the entire volume.
+    if (!core::ProcessHasCap(p, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return kEPERM;
+    }
+    const i32 idx = FanAlloc(p->pid);
     if (idx < 0)
         return kENFILE;
 
@@ -504,6 +543,11 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
         return kEBADF;
+    if (!core::ProcessHasCap(p, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return kEPERM;
+    }
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, 16);
     core::LinuxFdAcquired acquired{};
@@ -528,6 +572,11 @@ i64 DoFanotifyMark(u64 fd, u64 flags, u64 mask, u64 dirfd, u64 user_path)
         {
             core::LinuxFdAcquiredRelease(&acquired);
             return kENAMETOOLONG;
+        }
+        if (FanPathHasParentTraversal(path))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEINVAL;
         }
     }
     FanPin pin(idx);

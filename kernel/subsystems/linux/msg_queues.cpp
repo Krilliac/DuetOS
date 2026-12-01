@@ -758,13 +758,42 @@ i32 PosixMqFindByName(const char* name)
     return -1;
 }
 
-i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes, u64 owner_pid)
+i32 PosixMqAlloc(const char* name, u64 oflag, u32 max_msgs, u32 max_bytes, u64 owner_pid)
 {
+    constexpr u64 kOCreat = 0x40;
+    constexpr u64 kOExcl = 0x80;
     if (max_msgs == 0 || max_msgs > kMqMsgsPerQueue)
         max_msgs = kMqMsgsPerQueue;
     if (max_bytes == 0 || max_bytes > kMqMaxMsgBytes)
         max_bytes = kMqMaxMsgBytes;
     auto flags = sync::SpinLockAcquire(g_posix_lock);
+    // Atomic lookup + reservation under one g_posix_lock acquisition closes
+    // the O_CREAT|O_EXCL TOCTOU race where two threads could both pass the
+    // existence check and allocate duplicate queues with the same name.
+    for (u32 i = 0; i < kPosixMqPoolCap; ++i)
+    {
+        PosixMq& existing = g_posix_pool[i];
+        if (!existing.in_use || !PosixMqNameEqual(existing.name, name))
+            continue;
+        if ((oflag & (kOCreat | kOExcl)) == (kOCreat | kOExcl))
+        {
+            sync::SpinLockRelease(g_posix_lock, flags);
+            return -17; // -EEXIST
+        }
+        if (existing.initializing || existing.closing)
+        {
+            sync::SpinLockRelease(g_posix_lock, flags);
+            return -11; // -EAGAIN: concurrent create/teardown in flight
+        }
+        ++existing.refs;
+        sync::SpinLockRelease(g_posix_lock, flags);
+        return static_cast<i32>(i);
+    }
+    if ((oflag & kOCreat) == 0)
+    {
+        sync::SpinLockRelease(g_posix_lock, flags);
+        return -2; // -ENOENT
+    }
     for (u32 i = 0; i < kPosixMqPoolCap; ++i)
     {
         if (g_posix_pool[i].in_use || g_posix_pool[i].closing)
@@ -796,9 +825,10 @@ i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes, u64 owner_pid)
             flags = sync::SpinLockAcquire(g_posix_lock);
             q.in_use = false;
             q.initializing = false;
+            q.name[0] = '\0';
             WaitSequencePublishLocked(&q.wait_sequence);
             sync::SpinLockRelease(g_posix_lock, flags);
-            return -1;
+            return -12; // -ENOMEM
         }
         flags = sync::SpinLockAcquire(g_posix_lock);
         q.initializing = false;
@@ -807,7 +837,7 @@ i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes, u64 owner_pid)
         return static_cast<i32>(i);
     }
     sync::SpinLockRelease(g_posix_lock, flags);
-    return -1;
+    return -28; // -ENOSPC
 }
 
 } // namespace
@@ -834,14 +864,14 @@ void PosixMqRelease(u32 idx)
     }
     --q.refs;
     PosixMsg* ring = nullptr;
+    bool wake = false;
     // mq_unlink + last-handle-close together free the ring.
     if (q.refs == 0 && q.name[0] == '\0')
     {
         q.closing = true;
         q.in_use = false;
         WaitSequencePublishLocked(&q.wait_sequence);
-        sched::WaitQueueWakeAll(&q.read_wq);
-        sched::WaitQueueWakeAll(&q.write_wq);
+        wake = true;
         if (q.pins == 0)
         {
             ring = q.ring;
@@ -851,6 +881,11 @@ void PosixMqRelease(u32 idx)
         }
     }
     sync::SpinLockRelease(g_posix_lock, flags);
+    if (wake)
+    {
+        sched::WaitQueueWakeAll(&q.read_wq);
+        sched::WaitQueueWakeAll(&q.write_wq);
+    }
     if (ring != nullptr)
         mm::KFree(ring);
 }
@@ -858,9 +893,7 @@ void PosixMqRelease(u32 idx)
 i64 DoMqOpen(u64 user_name, u64 oflag, u64 mode, u64 user_attr)
 {
     (void)mode;
-    (void)user_attr;
     constexpr u64 kOCreat = 0x40;
-    constexpr u64 kOExcl = 0x80;
     constexpr u64 kOCloexec = 0x80000;
     char name[kPosixMqNameCap];
     const auto copy = mm::CopyUserCString(name, sizeof(name), reinterpret_cast<const void*>(user_name));
@@ -875,38 +908,23 @@ i64 DoMqOpen(u64 user_name, u64 oflag, u64 mode, u64 user_attr)
     if (p == nullptr)
         return -1;
 
-    i32 idx = -1;
+    // Stage optional mq_attr before taking g_posix_lock so lookup + create
+    // execute atomically without a user-copy gap in the middle.
+    u64 attr_max_msgs = kMqMsgsPerQueue;
+    u64 attr_max_bytes = kMqMaxMsgBytes;
+    if ((oflag & kOCreat) != 0 && user_attr != 0)
     {
-        sync::SpinLockGuard guard(g_posix_lock);
-        const i32 existing = PosixMqFindByName(name);
-        if (existing >= 0)
-        {
-            if ((oflag & (kOCreat | kOExcl)) == (kOCreat | kOExcl))
-                return -17; // -EEXIST
-            ++g_posix_pool[static_cast<u32>(existing)].refs;
-            idx = existing;
-        }
+        u64 attr[4];
+        if (!mm::CopyFromUser(attr, reinterpret_cast<const void*>(user_attr), sizeof(attr)))
+            return kEFAULT;
+        attr_max_msgs = attr[1];
+        attr_max_bytes = attr[2];
     }
+
+    const i32 idx =
+        PosixMqAlloc(name, oflag, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes), p->pid);
     if (idx < 0)
-    {
-        if ((oflag & kOCreat) == 0)
-            return -2; // -ENOENT
-        // attr: { mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs }
-        u64 attr_max_msgs = kMqMsgsPerQueue;
-        u64 attr_max_bytes = kMqMaxMsgBytes;
-        if (user_attr != 0)
-        {
-            u64 attr[4];
-            if (mm::CopyFromUser(attr, reinterpret_cast<const void*>(user_attr), sizeof(attr)))
-            {
-                attr_max_msgs = attr[1];
-                attr_max_bytes = attr[2];
-            }
-        }
-        idx = PosixMqAlloc(name, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes), p->pid);
-        if (idx < 0)
-            return -28;
-    }
+        return idx;
 
     auto kfile_result = ipc::KFileCreate(ipc::KFileKind::PosixMq, static_cast<u32>(idx), &PosixMqRelease, nullptr, 0);
     if (!kfile_result.has_value())
@@ -985,9 +1003,9 @@ i64 DoMqUnlink(u64 user_name)
         q.ring = nullptr;
         q.count = 0;
         WaitSequencePublishLocked(&q.wait_sequence);
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
         sched::WaitQueueWakeAll(&q.read_wq);
         sched::WaitQueueWakeAll(&q.write_wq);
-        sync::SpinLockRelease(g_posix_lock, lock_flags);
         if (ring != nullptr)
             mm::KFree(ring);
         return 0;
@@ -1052,8 +1070,8 @@ i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeo
             q.ring[q.count] = stage;
             ++q.count;
             WaitSequencePublishLocked(&q.wait_sequence);
-            sched::WaitQueueWakeOne(&q.read_wq);
             sync::SpinLockRelease(g_posix_lock, lock_flags);
+            sched::WaitQueueWakeOne(&q.read_wq);
             return 0;
         }
         sched::WaitQueue* wq = &q.write_wq;
@@ -1110,14 +1128,21 @@ i64 DoMqTimedreceive(u64 mqdes, u64 user_msg, u64 msg_cap, u64 user_prio, u64 us
             for (u32 i = 1; i < q.count; ++i)
                 if (q.ring[i].prio > q.ring[best].prio)
                     best = i;
+            // POSIX mq_timedreceive(2): fail with -EMSGSIZE WITHOUT consuming
+            // the message if the caller's buffer is smaller than its payload.
+            if (msg_cap < q.ring[best].len)
+            {
+                sync::SpinLockRelease(g_posix_lock, lock_flags);
+                return -90; // -EMSGSIZE
+            }
             out = q.ring[best];
             // Remove by shifting tail down.
             for (u32 i = best; i + 1 < q.count; ++i)
                 q.ring[i] = q.ring[i + 1];
             --q.count;
             WaitSequencePublishLocked(&q.wait_sequence);
-            sched::WaitQueueWakeOne(&q.write_wq);
             sync::SpinLockRelease(g_posix_lock, lock_flags);
+            sched::WaitQueueWakeOne(&q.write_wq);
             break;
         }
         sched::WaitQueue* wq = &q.read_wq;

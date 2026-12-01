@@ -2648,12 +2648,12 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     auto* t = static_cast<Task*>(mm::KMalloc(sizeof(Task)));
     if (t == nullptr)
     {
-        // Debug: panic — fail loud so the OOM is impossible to
-        // miss during development. Release: log it and return
-        // nullptr; SchedCreate's signature is already nullable
-        // and every existing caller fire-and-forgets the result.
-        // A failed worker thread is preferable to a halted box.
-        core::DebugPanicOrWarn("sched", "KMalloc failed for Task");
+        // User-triggered task creation (fork/clone/CreateThread) must fail
+        // closed cleanly instead of tripping DebugPanicOrWarn in Debug builds.
+        if (process != nullptr)
+            KLOG_WARN("sched", "KMalloc failed for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "KMalloc failed for Task");
         return TaskCreateResult{false, 0};
     }
     // Zero the struct first; explicit assignments below overwrite the
@@ -2670,10 +2670,10 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     auto* stack = static_cast<u8*>(mm::AllocateKernelStack(kKernelStackBytes));
     if (stack == nullptr)
     {
-        // Same shape as the Task-alloc failure above. The Task
-        // struct was just allocated; KFree it before returning so
-        // we don't leak on the release path.
-        core::DebugPanicOrWarn("sched", "AllocateKernelStack failed for kernel stack");
+        if (process != nullptr)
+            KLOG_WARN("sched", "AllocateKernelStack failed for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "AllocateKernelStack failed for kernel stack");
         mm::KFree(t);
         return TaskCreateResult{false, 0};
     }
@@ -2686,7 +2686,10 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
 
     if (!MintTaskId(&t->id))
     {
-        core::DebugPanicOrWarn("sched", "Task ID namespace exhausted");
+        if (process != nullptr)
+            KLOG_WARN("sched", "Task ID namespace exhausted for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "Task ID namespace exhausted");
         mm::FreeKernelStack(stack, kKernelStackBytes);
         mm::KFree(t);
         return TaskCreateResult{false, 0};
@@ -2937,6 +2940,39 @@ TaskCreateResult CreateUserTask(TaskEntry entry, void* arg, const char* name, co
         KLOG_WARN_S("sched", "SchedCreateUser rejected Process without address space", "name", name);
         core::ProcessRelease(process);
         return TaskCreateResult{false, 0};
+    }
+
+    // Enforce a hard per-process task ceiling atomically under
+    // vm_transaction -> g_sched_lock so a single ring-3 process (via
+    // CLONE_THREAD or CreateThread) cannot exhaust the global kernel-stack
+    // arena or heap. Linux processes also honour a stricter RLIMIT_NPROC once
+    // published (Private processes have 0 tasks yet and are creating their
+    // initial thread).
+    {
+        constexpr u64 kMaxTasksPerProcess = 32;
+        u64 task_limit = kMaxTasksPerProcess;
+        if (process->abi_flavor == core::kAbiLinux && lifecycle == ProcessLifecycleState::Published)
+        {
+            const u64 configured = __atomic_load_n(&process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE);
+            if (configured < task_limit)
+                task_limit = configured;
+        }
+        u64 process_task_count = 0;
+        {
+            sync::SpinLockGuard sched_guard(g_sched_lock);
+            for (const Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
+            {
+                if (existing->process == process)
+                    ++process_task_count;
+            }
+        }
+        if (process_task_count >= task_limit)
+        {
+            vm_transaction.Unlock();
+            KLOG_WARN_V("sched", "SchedCreateUser rejected: per-process task limit reached", process_task_count);
+            core::ProcessRelease(process);
+            return TaskCreateResult{false, 0};
+        }
     }
 
     // Hand `process` to the internal helper so `t->process` is set
@@ -4322,6 +4358,10 @@ void OnApTimerTick()
                 (void)PublishKillIntent(cur, KillReason::TickBudget, 1);
         }
     }
+    // Report this AP's quiescent state to per-CPU RCU grace-period tracking.
+    // Both LAPIC-timer ticks and PIT-fallback IPI ticks land here, so every
+    // online AP advances its own quiescent-state counter independently.
+    sync::RcuTick();
     // Request preemption on this CPU. The whole point of the AP tick:
     // tasks here are now time-sliced instead of running until they
     // block. The IRQ dispatcher's post-EOI check calls Schedule().

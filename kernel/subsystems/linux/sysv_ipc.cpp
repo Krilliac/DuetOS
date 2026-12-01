@@ -1090,10 +1090,13 @@ SemApplyResult SemTryApplyLocked(SemSet& s, const SemBuf* ops, u32 nops, u32* bl
     return SemApplyResult::Applied;
 }
 
-void SemPublishMutationLocked(SemSet& s, const SemBuf* ops, u32 nops)
+// Publishes wait_sequence under g_sem_lock, then releases g_sem_lock BEFORE
+// waking waiters so g_sched_lock is never nested underneath g_sem_lock.
+void SemPublishMutationLocked(SemSet& s, const SemBuf* ops, u32 nops, sync::IrqFlags lock_flags)
 {
     bool changed = false;
     bool touched[kSemPerSet]{};
+    const u32 nsems = s.nsems;
     for (u32 i = 0; i < nops; ++i)
     {
         if (ops[i].sem_op != 0)
@@ -1103,15 +1106,19 @@ void SemPublishMutationLocked(SemSet& s, const SemBuf* ops, u32 nops)
         }
     }
     if (!changed)
+    {
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
         return;
+    }
 
     SemWaitSequencePublishLocked(&s.wait_sequence);
-    for (u32 i = 0; i < s.nsems; ++i)
+    sync::SpinLockRelease(g_sem_lock, lock_flags);
+    for (u32 i = 0; i < nsems; ++i)
         if (touched[i])
             sched::WaitQueueWakeAll(&s.sems[i].wq);
 }
 
-i64 SemValidateIngress(u32 idx, u64 expected_incarnation)
+i64 SemValidateIngress(u32 idx, u64 expected_incarnation, u64 requester_pid, bool has_debug)
 {
     SemSet& s = g_sem_pool[idx];
     auto lock_flags = sync::SpinLockAcquire(g_sem_lock);
@@ -1120,11 +1127,19 @@ i64 SemValidateIngress(u32 idx, u64 expected_incarnation)
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
     }
+    // IPC_PRIVATE (key == 0) semaphore sets belong solely to the creating
+    // process (or a kCapDebug holder); prevent cross-process semop tampering.
+    if (s.key == 0 && s.owner_pid != requester_pid && !has_debug)
+    {
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        return kEACCES;
+    }
     sync::SpinLockRelease(g_sem_lock, lock_flags);
     return 0;
 }
 
-i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, const SemDeadline& deadline)
+i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, const SemDeadline& deadline,
+               u64 requester_pid, bool has_debug)
 {
     SemSet& s = g_sem_pool[idx];
 
@@ -1136,14 +1151,18 @@ i64 SemOperate(u32 idx, u64 expected_incarnation, const SemBuf* ops, u32 nops, c
             sync::SpinLockRelease(g_sem_lock, lock_flags);
             return kEIDRM;
         }
+        if (s.key == 0 && s.owner_pid != requester_pid && !has_debug)
+        {
+            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            return kEACCES;
+        }
 
         u32 block_idx = 0;
         bool block_nowait = false;
         const SemApplyResult apply = SemTryApplyLocked(s, ops, nops, &block_idx, &block_nowait);
         if (apply == SemApplyResult::Applied)
         {
-            SemPublishMutationLocked(s, ops, nops);
-            sync::SpinLockRelease(g_sem_lock, lock_flags);
+            SemPublishMutationLocked(s, ops, nops, lock_flags);
             return 0;
         }
         if (apply == SemApplyResult::Invalid)
@@ -1190,10 +1209,15 @@ i64 DoSemop(u64 semid, u64 user_ops, u64 nops)
         return kEINVAL;
     if (nops == 0 || nops > kSemPerSet)
         return kEINVAL;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    const u64 requester_pid = p->pid;
+    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
 
     const u32 idx = decoded.index;
     const u64 expected_incarnation = decoded.generation;
-    const i64 validation_result = SemValidateIngress(idx, expected_incarnation);
+    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, requester_pid, has_debug);
     if (validation_result != 0)
         return validation_result;
 
@@ -1202,7 +1226,7 @@ i64 DoSemop(u64 semid, u64 user_ops, u64 nops)
         return kEFAULT;
 
     const SemDeadline deadline{.finite = false, .deadline_tick = 0};
-    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline);
+    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, requester_pid, has_debug);
 }
 
 i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
@@ -1212,10 +1236,15 @@ i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
         return kEINVAL;
     if (nops == 0 || nops > kSemPerSet)
         return kEINVAL;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    const u64 requester_pid = p->pid;
+    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
 
     const u32 idx = decoded.index;
     const u64 expected_incarnation = decoded.generation;
-    const i64 validation_result = SemValidateIngress(idx, expected_incarnation);
+    const i64 validation_result = SemValidateIngress(idx, expected_incarnation, requester_pid, has_debug);
     if (validation_result != 0)
         return validation_result;
 
@@ -1226,7 +1255,7 @@ i64 DoSemtimedop(u64 semid, u64 user_ops, u64 nops, u64 user_timeout)
     const i64 deadline_result = LoadSemDeadline(user_timeout, &deadline);
     if (deadline_result != 0)
         return deadline_result;
-    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline);
+    return SemOperate(idx, expected_incarnation, ops, static_cast<u32>(nops), deadline, requester_pid, has_debug);
 }
 
 i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
@@ -1246,9 +1275,8 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEINVAL;
     }
-    // Mutating ops (RMID / SETVAL / IPC_SET) require ownership — a
-    // co-resident ELF must not destroy or poison another process's semaphore
-    // set merely by discovering its generation-bearing semid. Reads stay open.
+    // Mutating ops (RMID / SETVAL / IPC_SET) require ownership; IPC_PRIVATE
+    // (key == 0) sets also forbid cross-process reads (GETVAL / IPC_STAT).
     const bool is_owner = (s.owner_pid == p->pid) || has_debug;
     const bool is_mutating = (cmd == kIpcRmid || cmd == kSemSetval || cmd == kIpcSet);
     if (is_mutating && !is_owner)
@@ -1256,17 +1284,23 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
         sync::SpinLockRelease(g_sem_lock, lock_flags);
         return kEPERM;
     }
+    if (s.key == 0 && !is_owner)
+    {
+        sync::SpinLockRelease(g_sem_lock, lock_flags);
+        return kEACCES;
+    }
     if (cmd == kIpcRmid)
     {
+        const u32 nsems = s.nsems;
         s.marked_destroy = true;
         s.in_use = false;
         SemWaitSequencePublishLocked(&s.wait_sequence);
-        // Wake every waiter only after removal and its epoch are visible. Each
-        // blocked operation retains the old incarnation and returns -EIDRM
-        // even if this static slot is immediately reused.
-        for (u32 i = 0; i < s.nsems; ++i)
-            sched::WaitQueueWakeAll(&s.sems[i].wq);
         sync::SpinLockRelease(g_sem_lock, lock_flags);
+        // Wake every waiter outside g_sem_lock only after removal and its
+        // epoch are visible. Each blocked operation retains the old
+        // incarnation and returns -EIDRM even if this static slot is reused.
+        for (u32 i = 0; i < nsems; ++i)
+            sched::WaitQueueWakeAll(&s.sems[i].wq);
         return 0;
     }
     if (cmd == kSemGetval)
@@ -1299,8 +1333,8 @@ i64 DoSemctl(u64 semid, u64 semnum, u64 cmd, u64 arg)
         }
         s.sems[semnum].value = static_cast<i32>(arg);
         SemWaitSequencePublishLocked(&s.wait_sequence);
-        sched::WaitQueueWakeAll(&s.sems[semnum].wq);
         sync::SpinLockRelease(g_sem_lock, lock_flags);
+        sched::WaitQueueWakeAll(&s.sems[semnum].wq);
         return 0;
     }
     if (cmd == kIpcStat || cmd == kIpcSet)

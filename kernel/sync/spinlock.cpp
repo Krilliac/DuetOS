@@ -340,7 +340,9 @@ core::Result<IrqFlags> TryAcquireImpl(SpinLock& lock, u32 attempts, core::ErrorC
     if (HeldBySelf(lock))
     {
         restore_irq();
-        KLOG_DEBUG_V("sync/spinlock", "try-acquire declined: self-held", static_cast<u64>(core::ErrorCode::Deadlock));
+        // Do NOT call klog here: klog's sink/serial path uses
+        // SpinLockTryAcquire internally, so logging on decline causes
+        // unbounded recursion under contention or self-deadlock.
         return core::Err{core::ErrorCode::Deadlock};
     }
 
@@ -367,7 +369,7 @@ core::Result<IrqFlags> TryAcquireImpl(SpinLock& lock, u32 attempts, core::ErrorC
     }
 
     restore_irq();
-    KLOG_DEBUG_V("sync/spinlock", "try-acquire declined: contended", static_cast<u64>(on_exhausted));
+    // Never log on try-acquire decline — see self-held comment above.
     return core::Err{on_exhausted};
 }
 

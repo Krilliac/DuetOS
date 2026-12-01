@@ -1458,6 +1458,7 @@ struct Process
     // handler's return path is not.
     static constexpr u32 kLinuxSignalFrameDepth = 8;
     u64 linux_signal_frame_va[kLinuxSignalFrameDepth];
+    u64 linux_signal_frame_tid[kLinuxSignalFrameDepth];
     u32 linux_signal_frame_depth;
     // Wait queue for signalfd readers. LinuxSignalDeliver wakes
     // every reader after pushing a pending bit so a blocked

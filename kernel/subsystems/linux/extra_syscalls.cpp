@@ -313,6 +313,9 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
         if (copy.status == mm::UserStringCopyStatus::NoTerminator)
             return kENAMETOOLONG;
     }
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
     Statx out;
     for (u64 i = 0; i < sizeof(out); ++i)
         reinterpret_cast<u8*>(&out)[i] = 0;
@@ -324,6 +327,11 @@ i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
     out.stx_mask = 0x07ff;
     if (path[0] != '\0')
     {
+        if (!core::ProcessHasCap(p, core::kCapFsRead))
+        {
+            core::RecordSandboxDenial(core::kCapFsRead);
+            return kEACCES;
+        }
         const auto* v = fs::fat32::Fat32Volume(0);
         if (v == nullptr)
             return kENOENT;
@@ -951,6 +959,14 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
     (void)flags;
     if (static_cast<i64>(dirfd) != kAtFdCwd)
         return kEBADF;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
     char path[64];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
@@ -1008,7 +1024,33 @@ i64 DoNameToHandleAt(u64 dirfd, u64 user_path, u64 user_handle, u64 user_mount_i
 i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
 {
     (void)mount_fd;
-    (void)flags;
+    // Linux requires CAP_DAC_READ_SEARCH for open_by_handle_at(2) because
+    // raw cluster handles bypass directory traversal and sandbox roots.
+    // Gate on kCapDebug (privileged search/inspection) plus filesystem read
+    // (and write if the requested open mode permits mutation).
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    if (!core::ProcessHasCap(p, core::kCapDebug))
+    {
+        core::RecordSandboxDenial(core::kCapDebug);
+        return kEPERM;
+    }
+    if (!core::ProcessHasCap(p, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
+    constexpr u64 kOAccMode = 0x3;
+    constexpr u64 kOWronly = 0x1;
+    constexpr u64 kORdwr = 0x2;
+    constexpr u64 kOTrunc = 0x200;
+    const u64 acc = flags & kOAccMode;
+    if ((acc == kOWronly || acc == kORdwr || (flags & kOTrunc) != 0) && !core::ProcessHasCap(p, core::kCapFsWrite))
+    {
+        core::RecordSandboxDenial(core::kCapFsWrite);
+        return kEACCES;
+    }
     u8 buf[16];
     if (!mm::CopyFromUser(buf, reinterpret_cast<const void*>(user_handle), sizeof(buf)))
         return kEFAULT;
@@ -1044,9 +1086,6 @@ i64 DoOpenByHandleAt(u64 mount_fd, u64 user_handle, u64 flags)
         if (entries[i].first_cluster == want_cluster && entries[i].size_bytes == want_size)
         {
             // Got it. Build a Linux fd.
-            core::Process* p = core::CurrentProcess();
-            if (p == nullptr)
-                return kEPERM;
             core::Process::LinuxFd payload{};
             payload.state = 2;
             payload.first_cluster = entries[i].first_cluster;
