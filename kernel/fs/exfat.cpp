@@ -233,6 +233,13 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v)
 
     WalkRootDir(v);
 
+    // Register the adopted (DuetOS-owned) exFAT volume's partition with
+    // the block-layer write chokepoint so its bounded writes are allowed
+    // under ownedwrite=advisory|deny. Only volumes that passed the
+    // ExfatVolumeIsDuetOsOwned gate above reach here.
+    drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
+                                          "exfat-owned");
+
     return g_volume_count++;
 }
 
