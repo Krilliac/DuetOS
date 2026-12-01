@@ -28,6 +28,7 @@ void Check(bool cond, const char* expr, int line)
 using duetos::u32;
 using duetos::u8;
 using duetos::drivers::video::BlendStartRgbOver;
+using duetos::drivers::video::ComputeTaskbarClockRows;
 using duetos::drivers::video::ComputeTaskbarStartRect;
 using duetos::drivers::video::ComputeTaskbarStartStyle;
 using duetos::drivers::video::kTaskbarEdgePad;
@@ -38,6 +39,7 @@ using duetos::drivers::video::kTaskbarStartIslandRadius;
 using duetos::drivers::video::kTaskbarStartIslandW;
 using duetos::drivers::video::kTaskbarStartOpenBorderAlpha;
 using duetos::drivers::video::kTaskbarStartOpenFillAlpha;
+using duetos::drivers::video::TaskbarClockRows;
 using duetos::drivers::video::TaskbarStartRect;
 using duetos::drivers::video::TaskbarStartStyle;
 
@@ -157,6 +159,24 @@ void TestClassicAndFlatThemesRemainSolid()
     CHECK(duet_classic.solid_fill_rgb == 0x002DD4BFu);
 }
 
+void TestClockRowVerticalSpacing()
+{
+    // Aurora TTF taskbar (bar_y = 712, bar_h = 44, Title = 13 px, Caption = 11 px):
+    // top row baseline (top_y + 13) must not overlap bottom row box (bot_y).
+    const TaskbarClockRows ttf_rows = ComputeTaskbarClockRows(712u, 44u, true);
+    CHECK(ttf_rows.top_y == 721u);
+    CHECK(ttf_rows.bot_y == 734u);
+    CHECK(ttf_rows.top_y + 13u <= ttf_rows.bot_y);
+    CHECK(ttf_rows.bot_y + 11u <= 712u + 44u);
+
+    // Classic/Slate10/Amber bitmap taskbar (bar_y = 740, bar_h = 28, 8x8 glyphs):
+    // preserves historical midline - 8 / midline + 1 spacing.
+    const TaskbarClockRows bmp_rows = ComputeTaskbarClockRows(740u, 28u, false);
+    CHECK(bmp_rows.top_y == 746u);
+    CHECK(bmp_rows.bot_y == 755u);
+    CHECK(bmp_rows.top_y + 8u < bmp_rows.bot_y);
+}
+
 } // namespace
 
 int main()
@@ -164,6 +184,7 @@ int main()
     TestStartRectGeometry();
     TestAuroraSheerStates();
     TestClassicAndFlatThemesRemainSolid();
+    TestClockRowVerticalSpacing();
 
     if (g_failures != 0)
     {

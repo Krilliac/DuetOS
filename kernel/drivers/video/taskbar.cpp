@@ -1222,8 +1222,10 @@ void TaskbarRedraw()
     const u32 block_x = (cluster_right > bar_x + block_w) ? cluster_right - block_w : bar_x;
     // Two-row stack inside the taskbar height — top row above the
     // strip's vertical centre, bottom row below.
-    const u32 row_top_y = g_y + (g_h / 2) - 8;
-    const u32 row_bot_y = g_y + (g_h / 2) + 1;
+    const bool use_ttf_clock = (ChromeTextRoleHeight(ChromeTextRole::Title) == 13u);
+    const TaskbarClockRows clock_rows = ComputeTaskbarClockRows(g_y, g_h, use_ttf_clock);
+    const u32 row_top_y = clock_rows.top_y;
+    const u32 row_bot_y = clock_rows.bot_y;
     // Right-align each row inside the block.
     const u32 clk_x = block_x + (block_text_w - clk_text_w);
     const u32 date_x = block_x + (block_text_w - date_text_w);

@@ -172,4 +172,33 @@ constexpr TaskbarStartStyle ComputeTaskbarStartStyle(bool is_duet_family, bool i
     };
 }
 
+struct TaskbarClockRows
+{
+    u32 top_y;
+    u32 bot_y;
+};
+
+/// Compute the two-row vertical y-coordinates (HH:MM Title row above,
+/// WWW M/D Caption row below) inside the taskbar strip.
+///
+/// On TTF themes (`use_ttf == true`, where `ChromeTextRole::Title` is 13 px
+/// tall with its baseline at `y + 13` and `ChromeTextRole::Caption` is 11 px
+/// tall with its cap-top at `y + 3` and baseline at `y + 11`), placing the
+/// top row at `mid_y - 13` and the bottom row at `mid_y` aligns the top row's
+/// baseline to `mid_y` and the bottom row's cap-top to `mid_y + 3`, giving a
+/// clean 3-px vertical gap and symmetric top/bottom margins inside the 44-px
+/// strip.
+///
+/// On 8x8 bitmap themes (`use_ttf == false`), preserves the historical
+/// `mid_y - 8` / `mid_y + 1` offsets so flat themes stay pixel-identical.
+constexpr TaskbarClockRows ComputeTaskbarClockRows(u32 bar_y, u32 bar_h, bool use_ttf)
+{
+    const u32 mid_y = bar_y + (bar_h / 2u);
+    const u32 top_off = use_ttf ? 13u : 8u;
+    const u32 bot_off = use_ttf ? 0u : 1u;
+    const u32 top_y = (mid_y > top_off) ? (mid_y - top_off) : bar_y;
+    const u32 bot_y = mid_y + bot_off;
+    return {top_y, bot_y};
+}
+
 } // namespace duetos::drivers::video
