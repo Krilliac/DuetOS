@@ -35,7 +35,6 @@
 
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "fs/fat32.h"
 #include "ipc/kfile.h"
@@ -45,9 +44,10 @@
 #include "mm/page.h"
 #include "mm/paging.h"
 #include "proc/process.h"
-#include "security/canary.h"
-#include "util/nospec.h"
 #include "sched/sched.h"
+#include "security/canary.h"
+#include "sync/spinlock.h"
+#include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
 {
@@ -76,6 +76,8 @@ struct Memfd
 };
 
 Memfd g_memfd_pool[kMemfdPoolCap];
+constinit sync::SpinLock g_memfd_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
 i32 MemfdAlloc(const char* name, u64 page_count)
 {
@@ -83,54 +85,69 @@ i32 MemfdAlloc(const char* name, u64 page_count)
         page_count = 1;
     if (page_count > kMemfdMaxPages)
         return -1;
-    arch::Cli();
-    for (u32 i = 0; i < kMemfdPoolCap; ++i)
+
+    i32 slot_idx = -1;
     {
-        if (g_memfd_pool[i].in_use)
-            continue;
-        Memfd& m = g_memfd_pool[i];
-        m.in_use = true;
-        m.refs = 1;
-        m.page_count = static_cast<u32>(page_count);
-        m.size_bytes = page_count * kPage;
-        for (u32 j = 0; j < sizeof(m.name); ++j)
-            m.name[j] = 0;
-        if (name != nullptr)
-            for (u32 j = 0; j < sizeof(m.name) - 1 && name[j] != '\0'; ++j)
-                m.name[j] = name[j];
-        arch::Sti();
-        m.frames = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * page_count));
-        if (m.frames == nullptr)
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < kMemfdPoolCap; ++i)
         {
-            arch::Cli();
-            m.in_use = false;
-            arch::Sti();
+            if (g_memfd_pool[i].in_use)
+                continue;
+            Memfd& m = g_memfd_pool[i];
+            m.in_use = true;
+            m.refs = 1;
+            m.page_count = 0;
+            m.size_bytes = 0;
+            m.frames = nullptr;
+            for (u32 j = 0; j < sizeof(m.name); ++j)
+                m.name[j] = 0;
+            if (name != nullptr)
+                for (u32 j = 0; j < sizeof(m.name) - 1 && name[j] != '\0'; ++j)
+                    m.name[j] = name[j];
+            slot_idx = static_cast<i32>(i);
+            break;
+        }
+    }
+    if (slot_idx < 0)
+        return -1;
+
+    auto* frames = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * page_count));
+    if (frames == nullptr)
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        g_memfd_pool[slot_idx].refs = 0;
+        g_memfd_pool[slot_idx].in_use = false;
+        return -1;
+    }
+    for (u32 p = 0; p < page_count; ++p)
+    {
+        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        if (f == mm::kNullFrame)
+        {
+            for (u32 q = 0; q < p; ++q)
+                mm::FreeFrame(frames[q]);
+            mm::KFree(frames);
+            const sync::IrqFlags rollback_flags = sync::SpinLockAcquire(g_memfd_lock);
+            g_memfd_pool[slot_idx].frames = nullptr;
+            g_memfd_pool[slot_idx].refs = 0;
+            g_memfd_pool[slot_idx].in_use = false;
+            sync::SpinLockRelease(g_memfd_lock, rollback_flags);
             return -1;
         }
-        for (u32 p = 0; p < page_count; ++p)
-        {
-            const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
-            if (f == mm::kNullFrame)
-            {
-                for (u32 q = 0; q < p; ++q)
-                    mm::FreeFrame(m.frames[q]);
-                mm::KFree(m.frames);
-                arch::Cli();
-                m.frames = nullptr;
-                m.in_use = false;
-                arch::Sti();
-                return -1;
-            }
-            // Zero-fill (memfd_create contract).
-            volatile u8* page = reinterpret_cast<u8*>(mm::PhysToVirt(f));
-            for (u32 b = 0; b < kPage; ++b)
-                page[b] = 0;
-            m.frames[p] = f;
-        }
-        return static_cast<i32>(i);
+        // Zero-fill (memfd_create contract).
+        volatile u8* page = reinterpret_cast<u8*>(mm::PhysToVirt(f));
+        for (u32 b = 0; b < kPage; ++b)
+            page[b] = 0;
+        frames[p] = f;
     }
-    arch::Sti();
-    return -1;
+
+    const sync::IrqFlags publish_flags = sync::SpinLockAcquire(g_memfd_lock);
+    Memfd& m = g_memfd_pool[slot_idx];
+    m.frames = frames;
+    m.page_count = static_cast<u32>(page_count);
+    m.size_bytes = page_count * kPage;
+    sync::SpinLockRelease(g_memfd_lock, publish_flags);
+    return slot_idx;
 }
 
 } // namespace
@@ -139,39 +156,40 @@ void MemfdRetain(u32 idx)
 {
     if (idx >= kMemfdPoolCap)
         return;
-    arch::Cli();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_memfd_lock);
     if (g_memfd_pool[idx].in_use)
         ++g_memfd_pool[idx].refs;
-    arch::Sti();
+    sync::SpinLockRelease(g_memfd_lock, flags);
 }
 
 void MemfdRelease(u32 idx)
 {
     if (idx >= kMemfdPoolCap)
         return;
-    arch::Cli();
-    Memfd& m = g_memfd_pool[idx];
-    if (!m.in_use || m.refs == 0)
+    mm::PhysAddr* frames = nullptr;
+    u32 count = 0;
     {
-        arch::Sti();
-        return;
+        sync::SpinLockGuard guard(g_memfd_lock);
+        Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.refs == 0)
+            return;
+        --m.refs;
+        if (m.refs == 0)
+        {
+            frames = m.frames;
+            count = m.page_count;
+            m.frames = nullptr;
+            m.page_count = 0;
+            m.size_bytes = 0;
+            m.in_use = false;
+        }
     }
-    --m.refs;
-    if (m.refs == 0)
+    if (frames != nullptr)
     {
-        mm::PhysAddr* frames = m.frames;
-        const u32 count = m.page_count;
-        m.frames = nullptr;
-        m.page_count = 0;
-        m.size_bytes = 0;
-        m.in_use = false;
-        arch::Sti();
         for (u32 i = 0; i < count; ++i)
             mm::FreeFrame(frames[i]);
         mm::KFree(frames);
-        return;
     }
-    arch::Sti();
 }
 
 i64 DoMemfdCreate(u64 user_name, u64 flags)

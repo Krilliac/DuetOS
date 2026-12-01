@@ -13,10 +13,10 @@
 
 #include "subsystems/linux/signal_deliver.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::linux::internal
 {
@@ -131,11 +131,20 @@ bool SlotTake(::duetos::core::Process* p, u64& out_frame_va)
     return true;
 }
 
+constinit ::duetos::sync::SpinLock g_signal_deliver_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = ::duetos::sync::kLockClassUnclassified,
+};
+
 // Pick the lowest-numbered pending signal that's caught + unmasked.
 // Returns 0 if none. Skips SIGKILL / SIGSTOP (the kernel handles
 // those via LinuxSignalDeliver's default-action path; they never
-// reach a user handler).
-u32 PickEligible(::duetos::core::Process* p)
+// reach a user handler). Caller holds g_signal_deliver_lock; any
+// signal dropped for lacking both SA_RESTORER and vDSO is recorded in
+// `dropped_no_restorer_mask` so serial logging runs after unlock.
+u32 PickEligible(::duetos::core::Process* p, u64& dropped_no_restorer_mask)
 {
     const u64 pending = ::duetos::core::ProcessLinuxSignalPendingSnapshot(p);
     const u64 deliverable = pending & ~p->linux_signal_mask;
@@ -166,11 +175,7 @@ u32 PickEligible(::duetos::core::Process* p)
                 // may re-publish the same coalesced signal after this claim;
                 // no read/modify/write store is allowed to erase it.
                 if (::duetos::core::ProcessLinuxSignalClaimPending(p, sig))
-                {
-                    ::duetos::arch::SerialWrite("[linux/signal] no SA_RESTORER and no vDSO for sig=");
-                    ::duetos::arch::SerialWriteHex(sig);
-                    ::duetos::arch::SerialWrite(" — pending bit cleared\n");
-                }
+                    dropped_no_restorer_mask |= bit;
                 continue;
             }
             // Else fall through — Deliver() resolves the restorer
@@ -185,8 +190,6 @@ u32 PickEligible(::duetos::core::Process* p)
 
 bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
 {
-    using ::duetos::arch::Cli;
-    using ::duetos::arch::Sti;
     using ::duetos::core::CurrentProcess;
     using ::duetos::core::Process;
 
@@ -199,39 +202,58 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     if ((frame->cs & 3) != 3)
         return false;
 
-    Cli();
     u32 sig = 0;
+    u64 handler_va = 0;
+    u64 restorer_va = 0;
+    u64 prev_mask = 0;
+    u64 dropped_no_restorer_mask = 0;
+    const ::duetos::sync::IrqFlags select_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
     for (;;)
     {
-        sig = PickEligible(p);
+        sig = PickEligible(p, dropped_no_restorer_mask);
         if (sig == 0)
-        {
-            Sti();
-            return false;
-        }
+            break;
         // Selection and consumption are separate because signalfd can claim
         // the same coalesced bit on another CPU. Only the successful atomic
         // claimant may construct a handler frame.
         if (::duetos::core::ProcessLinuxSignalClaimPending(p, sig))
             break;
     }
-    const auto& sa = p->linux_sigactions[sig];
-    const u64 handler_va = sa.handler_va;
-    // Restorer VA: prefer the one supplied via sigaction's
-    // SA_RESTORER pad; fall back to the per-process vDSO
-    // trampoline when the caller's sigaction omitted it. The
-    // PickEligible gate above guarantees the vDSO VA is non-zero
-    // when we reach this fallback.
-    const u64 restorer_va =
-        ((sa.flags & kSaRestorer) != 0 && sa.restorer_va != 0) ? sa.restorer_va : p->linux_vdso_rt_sigreturn_va;
-    const u64 sa_mask = sa.mask;
-    const u64 prev_mask = p->linux_signal_mask;
+    if (sig != 0)
+    {
+        const auto& sa = p->linux_sigactions[sig];
+        handler_va = sa.handler_va;
+        // Restorer VA: prefer the one supplied via sigaction's
+        // SA_RESTORER pad; fall back to the per-process vDSO
+        // trampoline when the caller's sigaction omitted it. The
+        // PickEligible gate above guarantees the vDSO VA is non-zero
+        // when we reach this fallback.
+        restorer_va =
+            ((sa.flags & kSaRestorer) != 0 && sa.restorer_va != 0) ? sa.restorer_va : p->linux_vdso_rt_sigreturn_va;
+        const u64 sa_mask = sa.mask;
+        prev_mask = p->linux_signal_mask;
 
-    // The pending bit was atomically claimed above. Transiently mask the
-    // signal (Linux semantics: a handler does not re-enter itself); sa_mask
-    // additions are honored and alt-stack remains a sub-GAP.
-    p->linux_signal_mask = prev_mask | ::duetos::core::ProcessLinuxSignalBit(sig) | sa_mask;
-    Sti();
+        // The pending bit was atomically claimed above. Transiently mask the
+        // signal (Linux semantics: a handler does not re-enter itself); sa_mask
+        // additions are honored and alt-stack remains a sub-GAP.
+        p->linux_signal_mask = prev_mask | ::duetos::core::ProcessLinuxSignalBit(sig) | sa_mask;
+    }
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, select_flags);
+
+    if (dropped_no_restorer_mask != 0)
+    {
+        for (u32 dropped = 1; dropped < Process::kLinuxSignalCount; ++dropped)
+        {
+            if ((dropped_no_restorer_mask & ::duetos::core::ProcessLinuxSignalBit(dropped)) != 0)
+            {
+                ::duetos::arch::SerialWrite("[linux/signal] no SA_RESTORER and no vDSO for sig=");
+                ::duetos::arch::SerialWriteHex(dropped);
+                ::duetos::arch::SerialWrite(" — pending bit cleared\n");
+            }
+        }
+    }
+    if (sig == 0)
+        return false;
 
     // Lay out user-stack: skip the 128-byte red zone, then make
     // room for retaddr + frame, 16-byte aligned for the handler
@@ -269,44 +291,46 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(frame_va), &stage, sizeof(stage)))
     {
         // CopyToUser miss — the user RSP must be unmapped or
-        // outside the user half. Re-set the pending bit so
-        // signalfd can still drain it; restore the mask. Don't
-        // crash — the caller will see whatever the original
-        // syscall returned.
-        Cli();
-        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
+        // outside the user half. Restore the mask under the delivery
+        // lock, then re-set the pending bit outside the lock so
+        // signalfd can still drain it without nesting g_sched_lock.
+        const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
-        Sti();
+        ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
+        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser frame failed; deferring\n");
         return false;
     }
 
     if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(retaddr_va), &restorer_va, sizeof(restorer_va)))
     {
-        Cli();
-        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
+        const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
         p->linux_signal_mask = prev_mask;
-        Sti();
+        ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
+        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
         ::duetos::arch::SerialWrite("[linux/signal] CopyToUser retaddr failed; deferring\n");
         return false;
     }
 
     // Push the frame BEFORE mutating the trap frame. If the nesting
     // stack is full, DEFER exactly as the CopyToUser failures above do:
-    // re-pend the signal, restore the mask, and leave the trap frame
-    // untouched so the interrupted code resumes normally. The signal is
-    // retried at the next delivery point, by which time an inner
-    // handler has usually returned and freed a slot.
+    // restore the mask under the lock, re-pend the signal outside it,
+    // and leave the trap frame untouched so the interrupted code
+    // resumes normally. The signal is retried at the next delivery
+    // point, by which time an inner handler has usually returned and
+    // freed a slot.
     //
     // The old code could not fail here — it overwrote whatever was
     // saved — which is precisely how an outer handler lost its return
     // frame and got the process killed.
-    if (!SlotPush(p, frame_va))
-    {
-        Cli();
-        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
+    const ::duetos::sync::IrqFlags push_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    const bool pushed = SlotPush(p, frame_va);
+    if (!pushed)
         p->linux_signal_mask = prev_mask;
-        Sti();
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, push_flags);
+    if (!pushed)
+    {
+        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
         ::duetos::arch::SerialWrite("[linux/signal] nesting depth exhausted; deferring sig\n");
         return false;
     }
@@ -346,7 +370,10 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // misbehaving sa_restorer might have moved rsp; the recorded
     // value is what we wrote and what the magic guards.
     u64 frame_va = 0;
-    if (!SlotTake(p, frame_va))
+    const ::duetos::sync::IrqFlags pop_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    const bool taken = SlotTake(p, frame_va);
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, pop_flags);
+    if (!taken)
     {
         // No saved frame — caller invented an rt_sigreturn.
         // Caller treats this as fatal (the existing DoRtSigreturn
@@ -402,7 +429,9 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // cs / ss intentionally not restored — they should already be
     // user selectors and re-loading user-controlled values into
     // them risks #GP if the user mutated the saved frame.
+    const ::duetos::sync::IrqFlags mask_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
     p->linux_signal_mask = stage.saved_signal_mask;
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, mask_flags);
     return true;
 }
 
