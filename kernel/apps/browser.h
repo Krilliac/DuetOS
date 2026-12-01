@@ -163,9 +163,16 @@ void BrowserNewTab();
 void BrowserCloseTab();
 void BrowserCycleTab(bool reverse = false);
 
+/// Library dock shortcuts: open or toggle the interactive Library dock
+/// surface on Bookmarks (`Ctrl+B`), History (`Ctrl+H`), or Downloads (`Ctrl+J`).
+void BrowserOpenLibraryBookmarks();
+void BrowserOpenLibraryHistory();
+void BrowserOpenLibraryDownloads();
+
 /// Modifier-aware keyboard entry point handling `Ctrl+T` (new tab),
 /// `Ctrl+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle tabs),
-/// `Ctrl+L` (focus omnibox), `Ctrl+R` / `F5` (reload), `Alt+Left` /
+/// `Ctrl+L` (focus omnibox), `Ctrl+R` / `F5` (reload), `Ctrl+B` / `Ctrl+H` /
+/// `Ctrl+J` (Library Bookmarks / History / Downloads), `Alt+Left` /
 /// `Alt+Right` (back/forward), navigation keys, and regular characters.
 bool BrowserFeedKey(duetos::u16 keycode, duetos::u8 modifiers);
 

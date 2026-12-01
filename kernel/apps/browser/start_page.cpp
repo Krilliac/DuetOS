@@ -71,4 +71,11 @@ StartHit StartPage::HitTest(const Rect& content, u32 cx, u32 cy) const
     return StartHit{StartHitKind::None, 0};
 }
 
+u32 StartPage::TileAccentForPalette(u32 i, const tokens::BrowserPalette& pal) const
+{
+    if (i >= tileCount)
+        return pal.ink_dim;
+    return tokens::AdaptAccent(tiles[i].accent, pal);
+}
+
 } // namespace duetos::apps::browser

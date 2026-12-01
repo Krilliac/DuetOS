@@ -307,4 +307,11 @@ TabHit TabStrip::HitTest(const Rect& strip, u32 cx, u32 cy) const
     return TabHit{TabHitKind::None, 0};
 }
 
+u32 TabAccentColor(TabAccent accent, bool armed, const tokens::BrowserPalette& pal)
+{
+    if (armed)
+        return pal.accent_danger;
+    return (accent == TabAccent::Doc) ? pal.accent_amber : pal.accent_teal;
+}
+
 } // namespace duetos::apps::browser
