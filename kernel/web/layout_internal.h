@@ -3,12 +3,13 @@
 /*
  * DuetOS — internal shared declarations for the layout engine.
  *
- * The layout engine is split across two translation units that share a
+ * The layout engine is split across three translation units that share a
  * small set of helpers and a context struct:
  *   - layout.cpp        — block formatting + the public LayoutDocument.
  *   - layout_inline.cpp — inline formatting (line boxes, word wrap).
+ *   - layout_flex.cpp   — CSS Flexbox formatting (`display: flex | inline-flex`).
  * This header is the seam between them. It is NOT part of the public API
- * (layout.h is) — only the two layout TUs include it.
+ * (layout.h is) — only the layout TUs include it.
  *
  * Everything here is freestanding kernel code: no libc, allocations go
  * through the caller's web::Arena (reused from dom.h via css_arena.h).
@@ -25,7 +26,9 @@ namespace duetos::web
 {
 
 using duetos::i32;
+using duetos::i64;
 using duetos::u32;
+using duetos::u64;
 
 namespace layout_detail
 {
@@ -39,7 +42,76 @@ constexpr i32 kNormalLineDen = 10;
 constexpr i32 kDefaultImgW = 32;
 constexpr i32 kDefaultImgH = 32;
 
-/// Per-walk layout state shared by the block + inline passes.
+// Layout coordinate / dimension saturation bound (10M px). Large enough for
+// any legitimate document while keeping all i32/i64 arithmetic strictly
+// overflow-free even under hostile stylesheets.
+constexpr i32 kMaxLayoutPx = 10000000;
+
+// Sentinel for "no DisplayList item reserved for this background/border".
+constexpr u32 kNoDisplaySlot = 0xFFFFFFFFu;
+
+// Work budgets bounding nested flex measurement / stretch re-layouts so
+// pathologically nested flex trees cannot cause exponential traversal.
+constexpr u32 kMaxFlexMeasureOps = 65536u;
+constexpr u32 kMaxFlexRelayoutOps = 64u;
+
+inline i32 ClampLayoutPx(i64 v)
+{
+    if (v > kMaxLayoutPx)
+    {
+        return kMaxLayoutPx;
+    }
+    if (v < -kMaxLayoutPx)
+    {
+        return -kMaxLayoutPx;
+    }
+    return static_cast<i32>(v);
+}
+
+inline i32 ClampNonNegPx(i64 v)
+{
+    if (v <= 0)
+    {
+        return 0;
+    }
+    if (v > kMaxLayoutPx)
+    {
+        return kMaxLayoutPx;
+    }
+    return static_cast<i32>(v);
+}
+
+inline i32 SatAdd(i32 a, i32 b)
+{
+    return ClampLayoutPx(static_cast<i64>(a) + static_cast<i64>(b));
+}
+
+inline i32 SatSub(i32 a, i32 b)
+{
+    return ClampLayoutPx(static_cast<i64>(a) - static_cast<i64>(b));
+}
+
+/// Apply CSS min/max clamping (`max(minV, min(v, maxV))`): `minV` wins when
+/// `minV > maxV` per CSS Sizing §5 / Flexbox §9.7.
+inline i32 ClampMinMaxPx(i32 v, i32 minV, i32 maxV)
+{
+    if (v > maxV)
+    {
+        v = maxV;
+    }
+    if (v < minV)
+    {
+        v = minV;
+    }
+    return v;
+}
+
+inline i32 ResolvePercentPx(i32 pct, i32 basis)
+{
+    return ClampLayoutPx((static_cast<i64>(basis) * static_cast<i64>(pct)) / 100);
+}
+
+/// Per-walk layout state shared by the block + inline + flex passes.
 struct LayoutCtx
 {
     const StyleMap& styles;
@@ -47,13 +119,21 @@ struct LayoutCtx
     DisplayList* out;
     Arena& arena;
 
-    /// Current LayoutBlock/LayoutBlockInInline recursion depth. The box
-    /// walk descends once per DOM level over a tree whose depth is bounded
+    /// Current LayoutBlock/LayoutBlockInInline/LayoutFlex recursion depth. The
+    /// box walk descends once per DOM level over a tree whose depth is bounded
     /// only by Arena::kMaxNodes (4096) — a page can build that chain via JS
     /// appendChild — so the walk needs the web engine's native-stack guard
     /// (web/stack_guard.h). This counter is the coarse backstop for
     /// boot-context threads, where the frame-address range check is false.
     u32 depth = 0;
+
+    /// Cumulative intrinsic-width measurement operations across the document
+    /// (caps pathological nested flex trees to linear/bounded work).
+    u32 flexMeasureOps = 0;
+
+    /// Cumulative nested-flex re-layout passes used when a flex item's cross
+    /// or main size changes after initial emission (prevents 2^depth blowup).
+    u32 flexRelayoutOps = 0;
 };
 
 /// Computed line-box height (device px) for a style: explicit
@@ -62,10 +142,10 @@ inline i32 LineHeightPx(const ComputedStyle& s)
 {
     if (s.lineHeight > 0)
     {
-        return s.lineHeight;
+        return ClampNonNegPx(s.lineHeight);
     }
-    const i32 fs = (s.fontSize > 0) ? s.fontSize : 16;
-    return (fs * kNormalLineNum) / kNormalLineDen;
+    const i64 fs = (s.fontSize > 0) ? static_cast<i64>(s.fontSize) : 16;
+    return ClampNonNegPx((fs * static_cast<i64>(kNormalLineNum)) / static_cast<i64>(kNormalLineDen));
 }
 
 /// Resolve a CSS Length against a containing-block extent. `autoVal` is
@@ -75,12 +155,12 @@ inline i32 ResolveLength(const Length& len, i32 basis, i32 autoVal)
     switch (len.kind)
     {
     case LengthKind::Px:
-        return len.value;
+        return ClampLayoutPx(len.value);
     case LengthKind::Percent:
-        return (basis * len.value) / 100;
+        return ResolvePercentPx(len.value, basis);
     case LengthKind::Auto:
     default:
-        return autoVal;
+        return ClampLayoutPx(autoVal);
     }
 }
 
@@ -89,6 +169,12 @@ inline i32 ResolveLength(const Length& len, i32 basis, i32 autoVal)
 inline i32 EdgePx(const Length& len, i32 basis)
 {
     return ResolveLength(len, basis, 0);
+}
+
+/// Non-negative edge resolution for padding (CSS padding cannot be negative).
+inline i32 PaddingPx(const Length& len, i32 basis)
+{
+    return ClampNonNegPx(ResolveLength(len, basis, 0));
 }
 
 /// Collapse two adjacent vertical margins (CSS2 §8.3.1). Two touching
@@ -104,7 +190,7 @@ inline i32 CollapseMargins(i32 prev, i32 next)
     const i32 minNeg = (prev < next) ? prev : next; // more-negative
     const i32 pos = (maxPos > 0) ? maxPos : 0;      // ignore if both <= 0
     const i32 neg = (minNeg < 0) ? minNeg : 0;      // ignore if both >= 0
-    return pos + neg;
+    return SatAdd(pos, neg);
 }
 
 inline bool IsWhitespaceByte(char c)
@@ -214,6 +300,41 @@ i32 LayoutInlineSiblings(LayoutCtx& ctx, const ComputedStyle& parentStyle, const
 //
 // `linkHref` is the nearest-ancestor <a href> (nullptr when none) so a
 // link wrapping block content tags the items its subtree produces.
+/// Return value of fixed-origin box layout helpers (`LayoutBoxFixed` and
+/// `LayoutFlexBoxFixed`), carrying the resolved content-box dimensions plus
+/// the DisplayList slot indices of the box's own background / border commands
+/// (so flex cross/main stretch can adjust box height/width in place).
+struct BoxEmitResult
+{
+    i32 contentW = 0;
+    i32 contentH = 0;
+    u32 bgSlot = kNoDisplaySlot;
+    u32 borderSlot = kNoDisplaySlot;
+};
+
+// Defined in layout.cpp: block-level / flow-breaking classification helpers
+// shared with layout_flex.cpp's intrinsic-width measurement.
+bool IsBlockLevelChild(const LayoutCtx& ctx, const Node* c);
+bool HasBlockChild(const LayoutCtx& ctx, const Node* node);
+
+// Defined in layout.cpp: lay out a single non-flex element at exact border-box
+// origin `(borderX, borderY)` with exact `forcedContentW` (>= 0) and optional
+// `forcedContentH` (>= 0 to force height, < 0 to measure from content).
+// Establishes an independent formatting context (no margin collapse-through).
+BoxEmitResult LayoutBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
+                             i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref);
+
+// Defined in layout_flex.cpp: lay out a block- or inline-flex container within
+// a block formatting context (called from LayoutBlock when IsFlexDisplay).
+i32 LayoutFlexContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 originY, const char* linkHref,
+                        i32* carryMargin);
+
+// Defined in layout_flex.cpp: lay out a flex container at exact border-box
+// origin `(borderX, borderY)` with optional forced content dimensions (used
+// for nested flex containers acting as flex items).
+BoxEmitResult LayoutFlexBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
+                                 i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref);
+
 i32 LayoutBlock(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, i32 originY, const char* linkHref,
                 i32* carryMargin);
 

@@ -1790,6 +1790,27 @@ if(NOT MSVC)
     target_compile_options(test_web_engine PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Web Engine CSS Flexbox (cascade/shorthands/units + layout_flex + boot selftests).
+add_host_test(web_flexbox)
+target_sources(test_web_flexbox PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_inline.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_flex.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/layout_selftest.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_flexbox PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # Kernel shell path, numeric parse, and state (env / alias / history / exit) helpers.
 add_host_test(shell_helpers)
 target_sources(test_shell_helpers PRIVATE

@@ -15,6 +15,11 @@
 namespace duetos::web
 {
 
+/// Parse a non-negative strict CSS length/percentage token ("0", "12px",
+/// "50%", "1.5em", "2rem") into `out`. Rejects negatives, `auto`, trailing
+/// garbage, and non-zero unitless numbers. Defined in css_values.cpp.
+bool ParseStrictNonNegLength(const char* s, Length& out);
+
 /// Apply one `property: value` pair onto `cs`. Unknown / unparseable
 /// properties are silently ignored. Defined in css_apply.cpp.
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val);

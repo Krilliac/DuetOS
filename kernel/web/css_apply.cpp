@@ -32,25 +32,279 @@ bool IsSpace(char c)
     return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 }
 
+char Lower(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+    {
+        return static_cast<char>(c - 'A' + 'a');
+    }
+    return c;
+}
+
+// Case-insensitive exact compare ignoring leading/trailing whitespace on `s`.
+bool KwEq(const char* s, const char* lit)
+{
+    if (s == nullptr || lit == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    u32 i = 0;
+    for (; lit[i] != '\0'; ++i)
+    {
+        if (Lower(s[i]) != lit[i])
+        {
+            return false;
+        }
+    }
+    s += i;
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    return *s == '\0';
+}
+
+// Split whitespace-separated tokens into caller-provided fixed buffers.
+// Returns false if more than `maxToks` tokens are present or any token exceeds
+// `tokCap - 1` bytes.
+bool SplitTokens(const char* val, char toks[][64], u32 maxToks, u32& countOut)
+{
+    countOut = 0;
+    if (val == nullptr)
+    {
+        return false;
+    }
+    const char* p = val;
+    while (*p != '\0')
+    {
+        while (*p != '\0' && IsSpace(*p))
+        {
+            ++p;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        const char* tb = p;
+        while (*p != '\0' && !IsSpace(*p))
+        {
+            ++p;
+        }
+        if (countOut >= maxToks)
+        {
+            return false;
+        }
+        const u32 n = static_cast<u32>(p - tb);
+        if (n >= 64u)
+        {
+            return false;
+        }
+        for (u32 i = 0; i < n; ++i)
+        {
+            toks[countOut][i] = tb[i];
+        }
+        toks[countOut][n] = '\0';
+        ++countOut;
+    }
+    return true;
+}
+
+bool ParseFlexDirectionToken(const char* tok, FlexDirection& out)
+{
+    if (KwEq(tok, "row"))
+    {
+        out = FlexDirection::Row;
+        return true;
+    }
+    if (KwEq(tok, "row-reverse"))
+    {
+        out = FlexDirection::RowReverse;
+        return true;
+    }
+    if (KwEq(tok, "column"))
+    {
+        out = FlexDirection::Column;
+        return true;
+    }
+    if (KwEq(tok, "column-reverse"))
+    {
+        out = FlexDirection::ColumnReverse;
+        return true;
+    }
+    return false;
+}
+
+bool ParseFlexWrapToken(const char* tok, FlexWrap& out)
+{
+    if (KwEq(tok, "nowrap"))
+    {
+        out = FlexWrap::Nowrap;
+        return true;
+    }
+    if (KwEq(tok, "wrap"))
+    {
+        out = FlexWrap::Wrap;
+        return true;
+    }
+    if (KwEq(tok, "wrap-reverse"))
+    {
+        out = FlexWrap::WrapReverse;
+        return true;
+    }
+    return false;
+}
+
+bool ParseFlexBasisToken(const char* tok, Length& out)
+{
+    if (KwEq(tok, "auto") || KwEq(tok, "content"))
+    {
+        out = Length::AutoVal();
+        return true;
+    }
+    return ParseStrictNonNegLength(tok, out);
+}
+
+bool ParseGapToken(const char* tok, Length& out)
+{
+    if (KwEq(tok, "normal"))
+    {
+        out = Length::Px(0);
+        return true;
+    }
+    return ParseStrictNonNegLength(tok, out);
+}
+
+void ApplyFlexShorthand(ComputedStyle& cs, const char* val)
+{
+    char toks[3][64];
+    u32 count = 0;
+    if (!SplitTokens(val, toks, 3, count) || count == 0)
+    {
+        return;
+    }
+    if (count == 1)
+    {
+        if (KwEq(toks[0], "none"))
+        {
+            cs.flexGrow = 0;
+            cs.flexShrink = 0;
+            cs.flexBasis = Length::AutoVal();
+            return;
+        }
+        if (KwEq(toks[0], "auto"))
+        {
+            cs.flexGrow = kFlexFactorScale;
+            cs.flexShrink = kFlexFactorScale;
+            cs.flexBasis = Length::AutoVal();
+            return;
+        }
+        if (KwEq(toks[0], "initial"))
+        {
+            cs.flexGrow = 0;
+            cs.flexShrink = kFlexFactorScale;
+            cs.flexBasis = Length::AutoVal();
+            return;
+        }
+        u32 grow = 0;
+        if (ParseFlexFactor(toks[0], grow))
+        {
+            // CSS Flexbox §7.1.1: `flex: <number>` sets flex-shrink:1 and flex-basis:0.
+            cs.flexGrow = grow;
+            cs.flexShrink = kFlexFactorScale;
+            cs.flexBasis = Length::Px(0);
+            return;
+        }
+        Length basis{};
+        if (ParseFlexBasisToken(toks[0], basis))
+        {
+            cs.flexGrow = kFlexFactorScale;
+            cs.flexShrink = kFlexFactorScale;
+            cs.flexBasis = basis;
+            return;
+        }
+        return;
+    }
+    if (count == 2)
+    {
+        u32 n0 = 0;
+        u32 n1 = 0;
+        Length basis{};
+        if (ParseFlexFactor(toks[0], n0))
+        {
+            if (ParseFlexFactor(toks[1], n1))
+            {
+                cs.flexGrow = n0;
+                cs.flexShrink = n1;
+                cs.flexBasis = Length::Px(0);
+                return;
+            }
+            if (ParseFlexBasisToken(toks[1], basis))
+            {
+                cs.flexGrow = n0;
+                cs.flexShrink = kFlexFactorScale;
+                cs.flexBasis = basis;
+                return;
+            }
+            return;
+        }
+        if (ParseFlexBasisToken(toks[0], basis) && ParseFlexFactor(toks[1], n1))
+        {
+            cs.flexGrow = n1;
+            cs.flexShrink = kFlexFactorScale;
+            cs.flexBasis = basis;
+        }
+        return;
+    }
+    // count == 3: <grow> <shrink> <basis> OR <basis> <grow> <shrink>.
+    u32 grow = 0;
+    u32 shrink = 0;
+    Length basis{};
+    if (ParseFlexFactor(toks[0], grow) && ParseFlexFactor(toks[1], shrink) && ParseFlexBasisToken(toks[2], basis))
+    {
+        cs.flexGrow = grow;
+        cs.flexShrink = shrink;
+        cs.flexBasis = basis;
+        return;
+    }
+    if (ParseFlexBasisToken(toks[0], basis) && ParseFlexFactor(toks[1], grow) && ParseFlexFactor(toks[2], shrink))
+    {
+        cs.flexGrow = grow;
+        cs.flexShrink = shrink;
+        cs.flexBasis = basis;
+    }
+}
+
 } // namespace
 
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
 {
     if (StrEq(prop, "display"))
     {
-        if (StrEq(val, "none"))
+        if (KwEq(val, "none"))
         {
             cs.display = Display::None;
         }
-        else if (StrEq(val, "inline"))
+        else if (KwEq(val, "inline"))
         {
             cs.display = Display::Inline;
         }
-        else if (StrEq(val, "inline-block"))
+        else if (KwEq(val, "inline-block"))
         {
             cs.display = Display::InlineBlock;
         }
-        else if (StrEq(val, "block"))
+        else if (KwEq(val, "flex"))
+        {
+            cs.display = Display::Flex;
+        }
+        else if (KwEq(val, "inline-flex"))
+        {
+            cs.display = Display::InlineFlex;
+        }
+        else if (KwEq(val, "block"))
         {
             cs.display = Display::Block;
         }
@@ -77,7 +331,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     if (StrEq(prop, "font-size"))
     {
         Length l;
-        if (ParseLength(val, l) && l.kind == LengthKind::Px)
+        if (ParseLength(val, l) && l.kind == LengthKind::Px && l.value >= 0)
         {
             cs.fontSize = l.value;
         }
@@ -128,7 +382,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     if (StrEq(prop, "line-height"))
     {
         Length l;
-        if (ParseLength(val, l) && l.kind == LengthKind::Px)
+        if (ParseLength(val, l) && l.kind == LengthKind::Px && l.value >= 0)
         {
             cs.lineHeight = l.value;
         }
@@ -158,7 +412,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     if (StrEq(prop, "width"))
     {
         Length l;
-        if (ParseLength(val, l))
+        if (ParseLength(val, l) && (l.IsAuto() || l.value >= 0))
         {
             cs.width = l;
         }
@@ -167,9 +421,267 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     if (StrEq(prop, "height"))
     {
         Length l;
-        if (ParseLength(val, l))
+        if (ParseLength(val, l) && (l.IsAuto() || l.value >= 0))
         {
             cs.height = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "min-width"))
+    {
+        if (KwEq(val, "auto"))
+        {
+            cs.minWidth = Length::AutoVal();
+            return;
+        }
+        Length l;
+        if (ParseStrictNonNegLength(val, l))
+        {
+            cs.minWidth = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "max-width"))
+    {
+        if (KwEq(val, "none"))
+        {
+            cs.maxWidth = Length::AutoVal();
+            return;
+        }
+        Length l;
+        if (ParseStrictNonNegLength(val, l))
+        {
+            cs.maxWidth = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "min-height"))
+    {
+        if (KwEq(val, "auto"))
+        {
+            cs.minHeight = Length::AutoVal();
+            return;
+        }
+        Length l;
+        if (ParseStrictNonNegLength(val, l))
+        {
+            cs.minHeight = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "max-height"))
+    {
+        if (KwEq(val, "none"))
+        {
+            cs.maxHeight = Length::AutoVal();
+            return;
+        }
+        Length l;
+        if (ParseStrictNonNegLength(val, l))
+        {
+            cs.maxHeight = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-direction"))
+    {
+        FlexDirection dir{};
+        if (ParseFlexDirectionToken(val, dir))
+        {
+            cs.flexDirection = dir;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-wrap"))
+    {
+        FlexWrap wrap{};
+        if (ParseFlexWrapToken(val, wrap))
+        {
+            cs.flexWrap = wrap;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-flow"))
+    {
+        char toks[2][64];
+        u32 count = 0;
+        if (!SplitTokens(val, toks, 2, count) || count == 0)
+        {
+            return;
+        }
+        FlexDirection dir = FlexDirection::Row;
+        FlexWrap wrap = FlexWrap::Nowrap;
+        bool gotDir = false;
+        bool gotWrap = false;
+        for (u32 i = 0; i < count; ++i)
+        {
+            FlexDirection d{};
+            FlexWrap w{};
+            if (!gotDir && ParseFlexDirectionToken(toks[i], d))
+            {
+                dir = d;
+                gotDir = true;
+            }
+            else if (!gotWrap && ParseFlexWrapToken(toks[i], w))
+            {
+                wrap = w;
+                gotWrap = true;
+            }
+            else
+            {
+                return; // invalid or duplicate token -> reject entire shorthand
+            }
+        }
+        cs.flexDirection = dir;
+        cs.flexWrap = wrap;
+        return;
+    }
+    if (StrEq(prop, "justify-content"))
+    {
+        if (KwEq(val, "flex-start") || KwEq(val, "start"))
+        {
+            cs.justifyContent = JustifyContent::FlexStart;
+        }
+        else if (KwEq(val, "flex-end") || KwEq(val, "end"))
+        {
+            cs.justifyContent = JustifyContent::FlexEnd;
+        }
+        else if (KwEq(val, "center"))
+        {
+            cs.justifyContent = JustifyContent::Center;
+        }
+        else if (KwEq(val, "space-between"))
+        {
+            cs.justifyContent = JustifyContent::SpaceBetween;
+        }
+        else if (KwEq(val, "space-around"))
+        {
+            cs.justifyContent = JustifyContent::SpaceAround;
+        }
+        else if (KwEq(val, "space-evenly"))
+        {
+            cs.justifyContent = JustifyContent::SpaceEvenly;
+        }
+        return;
+    }
+    if (StrEq(prop, "align-items"))
+    {
+        if (KwEq(val, "stretch"))
+        {
+            cs.alignItems = AlignItems::Stretch;
+        }
+        else if (KwEq(val, "flex-start") || KwEq(val, "start"))
+        {
+            cs.alignItems = AlignItems::FlexStart;
+        }
+        else if (KwEq(val, "flex-end") || KwEq(val, "end"))
+        {
+            cs.alignItems = AlignItems::FlexEnd;
+        }
+        else if (KwEq(val, "center"))
+        {
+            cs.alignItems = AlignItems::Center;
+        }
+        return;
+    }
+    if (StrEq(prop, "align-self"))
+    {
+        if (KwEq(val, "auto"))
+        {
+            cs.alignSelf = AlignSelf::Auto;
+        }
+        else if (KwEq(val, "stretch"))
+        {
+            cs.alignSelf = AlignSelf::Stretch;
+        }
+        else if (KwEq(val, "flex-start") || KwEq(val, "start"))
+        {
+            cs.alignSelf = AlignSelf::FlexStart;
+        }
+        else if (KwEq(val, "flex-end") || KwEq(val, "end"))
+        {
+            cs.alignSelf = AlignSelf::FlexEnd;
+        }
+        else if (KwEq(val, "center"))
+        {
+            cs.alignSelf = AlignSelf::Center;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-grow"))
+    {
+        u32 g = 0;
+        if (ParseFlexFactor(val, g))
+        {
+            cs.flexGrow = g;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-shrink"))
+    {
+        u32 sh = 0;
+        if (ParseFlexFactor(val, sh))
+        {
+            cs.flexShrink = sh;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex-basis"))
+    {
+        Length b{};
+        if (ParseFlexBasisToken(val, b))
+        {
+            cs.flexBasis = b;
+        }
+        return;
+    }
+    if (StrEq(prop, "flex"))
+    {
+        ApplyFlexShorthand(cs, val);
+        return;
+    }
+    if (StrEq(prop, "row-gap"))
+    {
+        Length g{};
+        if (ParseGapToken(val, g))
+        {
+            cs.rowGap = g;
+        }
+        return;
+    }
+    if (StrEq(prop, "column-gap"))
+    {
+        Length g{};
+        if (ParseGapToken(val, g))
+        {
+            cs.columnGap = g;
+        }
+        return;
+    }
+    if (StrEq(prop, "gap"))
+    {
+        char toks[2][64];
+        u32 count = 0;
+        if (!SplitTokens(val, toks, 2, count) || count == 0)
+        {
+            return;
+        }
+        Length g0{};
+        if (!ParseGapToken(toks[0], g0))
+        {
+            return;
+        }
+        if (count == 1)
+        {
+            cs.rowGap = g0;
+            cs.columnGap = g0;
+            return;
+        }
+        Length g1{};
+        if (ParseGapToken(toks[1], g1))
+        {
+            cs.rowGap = g0;
+            cs.columnGap = g1;
         }
         return;
     }
@@ -315,7 +827,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
     if (StrEq(prop, "border-width"))
     {
         Length l;
-        if (ParseLength(val, l) && l.kind == LengthKind::Px)
+        if (ParseLength(val, l) && l.kind == LengthKind::Px && l.value >= 0)
         {
             cs.border.width = l.value;
             if (cs.border.style == BorderStyle::None && l.value > 0)
@@ -379,7 +891,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
             {
                 cs.border.style = BorderStyle::None;
             }
-            else if (ParseLength(tok, l) && l.kind == LengthKind::Px)
+            else if (ParseLength(tok, l) && l.kind == LengthKind::Px && l.value >= 0)
             {
                 cs.border.width = l.value;
                 any = true;
