@@ -41,7 +41,10 @@ __declspec(dllexport) wchar_t16* SysAllocString(const wchar_t16* str)
         ++n;
     SIZE_T bytes = 4 + n * 2 + 2;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
+                     : "memory");
     if (rv == 0)
         return (wchar_t16*)0;
     unsigned char* raw = (unsigned char*)rv;
@@ -63,7 +66,10 @@ __declspec(dllexport) void SysFreeString(wchar_t16* bstr)
     /* Real pointer is 4 bytes before. */
     unsigned char* raw = ((unsigned char*)bstr) - 4;
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)12), "D"((long long)raw) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)raw)
+                     : "memory");
 }
 
 __declspec(dllexport) unsigned int SysStringLen(const wchar_t16* bstr)
@@ -95,7 +101,10 @@ __declspec(dllexport) wchar_t16* SysAllocStringLen(const wchar_t16* str, unsigne
 {
     SIZE_T bytes = 4 + (SIZE_T)ui * 2 + 2;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
+                     : "memory");
     if (rv == 0)
         return (wchar_t16*)0;
     unsigned char* raw = (unsigned char*)rv;
@@ -123,7 +132,10 @@ __declspec(dllexport) wchar_t16* SysAllocStringByteLen(const char* psz, unsigned
 {
     SIZE_T bytes = 4 + (SIZE_T)len + 2;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)bytes) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)bytes)
+                     : "memory");
     if (rv == 0)
         return (wchar_t16*)0;
     unsigned char* raw = (unsigned char*)rv;

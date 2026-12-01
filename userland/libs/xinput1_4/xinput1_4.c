@@ -37,8 +37,8 @@ static inline long long xi_gamepad_wire(DWORD user_index, DuetGamepadWire* wire)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)230), "D"((long long)user_index), "S"((long long)(unsigned long long)wire),
-                       "d"((long long)sizeof(DuetGamepadWire))
+                     : "a"((long long)230) /* SYS_GAMEPAD_STATE */, "D"((long long)user_index),
+                       "S"((long long)(unsigned long long)wire), "d"((long long)sizeof(DuetGamepadWire))
                      : "memory");
     return rv;
 }

@@ -157,6 +157,27 @@ add_test(
 )
 
 add_test(
+    NAME ntdll_user32_abi_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-ntdll-user32-abi-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
+    NAME win32_window_ownership_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-win32-window-ownership-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
+    NAME linux_mq_keyring_isolation_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-mq-keyring-isolation-contract.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
     NAME vulkan_vk_abi
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/vulkan-vk-abi.py"
@@ -186,6 +207,20 @@ add_test(
     COMMAND Python3::Interpreter
             "${CMAKE_SOURCE_DIR}/../../tools/test/check-syscall-numbers.py"
             --root "${CMAKE_SOURCE_DIR}/../.."
+)
+
+add_test(
+    NAME win32_syscall_arg_contracts
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/check-syscall-arg-contracts.py"
+            --root "${CMAKE_SOURCE_DIR}/../.."
+            --ratchet
+)
+
+add_test(
+    NAME win32_syscall_arg_contracts_self_test
+    COMMAND Python3::Interpreter -B
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-check-syscall-arg-contracts.py"
 )
 
 add_test(
@@ -1098,6 +1133,9 @@ add_host_test(kernel32_32_time)
 # i386 kernel32 companion code-page / collation core: freestanding
 # header (kernel32_32_nls.h), no kernel TU.
 add_host_test(kernel32_32_nls)
+# i386 PE32 surface ABI contracts (gdi32_32_dib.h, duet32_gdi_abi.h,
+# msvcrt_32_stdio.h): struct sizes, handle tags, DIB math, stdio seek/path.
+add_host_test(pe32_surface_abi)
 # SMBIOS Type 17 (Memory Device) field decode: freestanding header
 # (kernel/arch/x86_64/smbios_decode.h), no kernel TU. Covers the Size
 # encoding's KB-vs-MB unit bit and Extended-Size escape, which a boot on
@@ -1222,11 +1260,14 @@ target_sources(test_ttf_raster_alignment PRIVATE
 target_compile_definitions(test_ttf_raster_alignment PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
+add_host_test(app_widget_math)
 add_host_test(app_palette)
 add_host_test(app_widgets_bounds)
 add_host_test(app_widgets_paint)
 add_host_test(app_widgets_events)
 add_host_test(widget_group)
+add_host_test(titlebar_buttons)
+add_host_test(taskbar_start)
 
 # kernel32.dll NLS number-format core (GetNumberFormat / GetCurrencyFormat).
 # The header under test is header-only; its authoritative warning gate is
@@ -1263,6 +1304,12 @@ endif()
 # the directory-head bound, per-descriptor truncation, the all-zero
 # terminator, and every form the binder must refuse rather than trust.
 add_host_test(pe_delay_import)
+
+# Hosted PE32 / PE32+ parser contract (Roadmap T10-04): DOS/NT/OptionalHeader
+# validation, section-bounds and wrap rejection, data-directory bounds, EAT
+# binary/name/ordinal/forwarder lookup, base-relocation decoding, and .rsrc
+# three-level tree bounds.
+add_host_test(pe_parser_contract)
 
 # Win32 SxS assembly-manifest parser (kernel/loader/manifest.h +
 # manifest.cpp): execution level, DPI awareness, long-path awareness,
@@ -1398,3 +1445,75 @@ add_host_test(dir_snapshot)
 # initial-owner/global capability gates, and per-domain quota isolation
 # (kernel/ipc/named_kobject_policy.h).
 add_host_test(named_kobj_isolation)
+
+# MSVC x64 FH4 (__CxxFrameHandler4) compressed EH metadata decoder
+# (userland/libs/vcruntime140/fh4_decode.h).
+add_host_test(vcruntime_fh4)
+
+# Win32 VerifyVersionInfoW / VerSetConditionMask evaluator
+# (userland/libs/kernel32/kernel32_fs.c).
+add_host_test(win32_verify_version)
+
+# Web Engine (JS builtins, CSS selectors/cascade/shorthands/units/colors, and
+# JS<->DOM bindings).
+add_host_test(web_engine)
+target_sources(test_web_engine PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_engine PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Kernel shell path, numeric parse, and state (env / alias / history / exit) helpers.
+add_host_test(shell_helpers)
+target_sources(test_shell_helpers PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_helpers PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_helpers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME shell_dispatch_commandset_contract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-dispatch-commandset-contract.py"
+    )
+endif()
+
+# Password hashing V1 PBKDF2 + V2 Argon2id dispatch, lazy migration, and
+# parameter-bounds hardening (security/argon2id.cpp + password_hash.cpp).
+add_host_test(auth_argon2_v2)
+target_sources(test_auth_argon2_v2 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)

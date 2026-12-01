@@ -11,17 +11,20 @@ typedef void* HANDLE;
 #define SOCKET_ERROR (-1)
 
 /* Six-arg syscall trampoline for SYS_SOCKET_OP (153). i386 calling
- * convention (Linux): eax = nr, ebx/ecx/edx/esi/edi/ebp = args. We
- * use a wrapper that handles up to 5 args (no ebp), with a separate
- * 6-arg path for the few ops that need it. */
+ * convention (Linux): eax = nr, ebx/ecx/edx/esi/edi/ebp = args.
+ * ebp cannot be named as an asm constraint when a frame pointer is live,
+ * so a5 swaps into ebp around `int $0x80` via xchg (leaving esp intact,
+ * matching duet_syscall6). */
 static int ws2op5(int op, int a1, int a2, int a3, int a4, int a5)
 {
     int rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"(153), "b"(op), "c"(a1), "d"(a2), "S"(a3), "D"(a4) /* a5 sent via stack-passed slot */
+    int scratch6 = a5;
+    __asm__ volatile("xchg %%ebp, %[a5]\n\t"
+                     "int $0x80\n\t"
+                     "xchg %%ebp, %[a5]"
+                     : "=a"(rv), [a5] "+r"(scratch6)
+                     : "a"(153), "b"(op), "c"(a1), "d"(a2), "S"(a3), "D"(a4)
                      : "memory");
-    (void)a5;
     return rv;
 }
 
@@ -124,14 +127,14 @@ __declspec(dllexport) SOCKET __stdcall accept(SOCKET s, void* addr, INT* cb)
 __declspec(dllexport) INT __stdcall send(SOCKET s, const void* buf, INT len, INT flags)
 {
     (void)flags;
-    int rv = ws2op3(6 /* kSockOpSendto */, (int)s, (int)(unsigned long)buf, len);
+    int rv = ws2op5(6 /* kSockOpSendto */, (int)s, (int)(unsigned long)buf, len, 0, 0);
     return rv < 0 ? SOCKET_ERROR : rv;
 }
 
 __declspec(dllexport) INT __stdcall recv(SOCKET s, void* buf, INT len, INT flags)
 {
     (void)flags;
-    int rv = ws2op3(7 /* kSockOpRecvfrom */, (int)s, (int)(unsigned long)buf, len);
+    int rv = ws2op5(7 /* kSockOpRecvfrom */, (int)s, (int)(unsigned long)buf, len, 0, 0);
     return rv < 0 ? SOCKET_ERROR : rv;
 }
 

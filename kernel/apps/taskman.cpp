@@ -2759,7 +2759,6 @@ void TaskmanMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     g_prev_left_down = left_down;
 
     const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < client_y + client_h);
-    if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
         g_taskman.DispatchEvent(m);

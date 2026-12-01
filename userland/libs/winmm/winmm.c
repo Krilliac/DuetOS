@@ -22,7 +22,7 @@ typedef void* HANDLE;
 __declspec(dllexport) DWORD timeGetTime(void)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
     return (DWORD)((unsigned long long)rv * 10ULL);
 }
 
@@ -31,7 +31,7 @@ __declspec(dllexport) DWORD timeGetTime(void)
 static ULONGLONG winmm_now_ms(void)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
     return (ULONGLONG)rv * 10ULL;
 }
 
@@ -46,13 +46,16 @@ typedef DWORD (*WINMM_THREAD_FN)(void*);
 static long long winmm_thread_create(WINMM_THREAD_FN fn, void* arg)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)45), "D"((long long)fn), "S"((long long)arg) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)fn), "S"((long long)arg)
+                     : "memory");
     return rv;
 }
 static void winmm_sleep_ms(DWORD ms)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19), "D"((long long)ms) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)ms) : "memory");
     (void)rv;
 }
 static void winmm_event_set(void* handle)
@@ -60,7 +63,10 @@ static void winmm_event_set(void* handle)
     if (handle == (void*)0)
         return;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)31), "D"((long long)handle) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)31) /* SYS_EVENT_SET */, "D"((long long)handle)
+                     : "memory");
     (void)rv;
 }
 static void winmm_event_reset(void* handle)
@@ -68,7 +74,10 @@ static void winmm_event_reset(void* handle)
     if (handle == (void*)0)
         return;
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)32), "D"((long long)handle) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)32) /* SYS_EVENT_RESET */, "D"((long long)handle)
+                     : "memory");
     (void)rv;
 }
 

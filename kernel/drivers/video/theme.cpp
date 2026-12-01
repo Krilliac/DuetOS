@@ -107,6 +107,7 @@ constexpr Theme kClassic = {
     .title_bar_height = 22,
     .taskbar_height = 28,
     .title_button_width = 0,
+    .title_close_button_width = 0,
     .title_text_scale = 1,
     .font_kind = Theme::FontKind::Bitmap8x8,
 
@@ -212,6 +213,7 @@ constexpr Theme kAmber = {
     .title_bar_height = 22,
     .taskbar_height = 28,
     .title_button_width = 0,
+    .title_close_button_width = 0,
     .title_text_scale = 1,
     .font_kind = Theme::FontKind::Bitmap8x8,
 
@@ -320,6 +322,7 @@ constexpr Theme kSlate10 = {
     .title_bar_height = 22,
     .taskbar_height = 28,
     .title_button_width = 0,
+    .title_close_button_width = 0,
     .title_text_scale = 1,
     .font_kind = Theme::FontKind::Bitmap8x8,
 
@@ -436,6 +439,7 @@ constexpr Theme kDuet = {
     .title_bar_height = 30,
     .taskbar_height = 44,
     .title_button_width = 46,
+    .title_close_button_width = 52,
     .title_text_scale = 2,
     .font_kind = Theme::FontKind::Ttf,
 
@@ -546,6 +550,7 @@ constexpr Theme kDuetLight = {
     .title_bar_height = 30,
     .taskbar_height = 44,
     .title_button_width = 46,
+    .title_close_button_width = 52,
     .title_text_scale = 2,
     .font_kind = Theme::FontKind::Ttf,
 
@@ -642,6 +647,7 @@ constexpr Theme kDuetBlue = {
     .title_bar_height = 30,
     .taskbar_height = 44,
     .title_button_width = 46,
+    .title_close_button_width = 52,
     .title_text_scale = 2,
     .font_kind = Theme::FontKind::Ttf,
 
@@ -726,6 +732,7 @@ constexpr Theme kDuetViolet = {
     .title_bar_height = 30,
     .taskbar_height = 44,
     .title_button_width = 46,
+    .title_close_button_width = 52,
     .title_text_scale = 2,
     .font_kind = Theme::FontKind::Ttf,
 
@@ -810,6 +817,7 @@ constexpr Theme kDuetGreen = {
     .title_bar_height = 30,
     .taskbar_height = 44,
     .title_button_width = 46,
+    .title_close_button_width = 52,
     .title_text_scale = 2,
     .font_kind = Theme::FontKind::Ttf,
 
@@ -926,6 +934,7 @@ constexpr Theme kDuetClassic = {
     .title_bar_height = 22,
     .taskbar_height = 28,
     .title_button_width = 0,
+    .title_close_button_width = 0,
     .title_text_scale = 1,
     .font_kind = Theme::FontKind::Bitmap8x8,
 
@@ -1028,6 +1037,7 @@ constexpr Theme kHighContrast = {
     .title_bar_height = 22,
     .taskbar_height = 28,
     .title_button_width = 0,
+    .title_close_button_width = 0,
     .title_text_scale = 1,
     .font_kind = Theme::FontKind::Bitmap8x8,
 
@@ -1465,7 +1475,8 @@ void ThemeSelfTest()
             if (t.tactility_enabled)
                 continue;
             if (t.window_radius != 0 || t.surface_radius != 0 || t.sheen_alpha != 0 || t.gloss_alpha != 0 ||
-                t.taskbar_island || t.aurora_wallpaper || t.glass_alpha != 0 || t.accent_peer != 0)
+                t.taskbar_island || t.aurora_wallpaper || t.glass_alpha != 0 || t.accent_peer != 0 ||
+                t.title_close_button_width != 0)
             {
                 SerialWrite("[theme-selftest] FAIL flat theme carries Aurora glass tokens\n");
                 KBP_PROBE_V(debug::ProbeId::kTactilityThemeMismatch, i);
@@ -1499,7 +1510,9 @@ void ThemeSelfTest()
     //     named for. The same check pins `glass_alpha` inside the range
     //     that actually composites — 0 and 255 both mean "opaque", so a
     //     palette that meant to ship glass and typo'd either value would
-    //     otherwise look like a working opt-in.
+    //     otherwise look like a working opt-in. Aurora palettes must also
+    //     carry the asymmetric 52-px close button over the 46-px regular
+    //     titlebar controls.
     if (pass)
     {
         for (u32 i = 0; i < static_cast<u32>(ThemeId::kCount); ++i)
@@ -1507,7 +1520,8 @@ void ThemeSelfTest()
             const Theme& t = *kThemes[i];
             if (!t.aurora_wallpaper)
                 continue;
-            if (t.accent_peer == 0 || t.accent_peer == t.taskbar_accent || t.glass_alpha == 0 || t.glass_alpha == 255)
+            if (t.accent_peer == 0 || t.accent_peer == t.taskbar_accent || t.glass_alpha == 0 || t.glass_alpha == 255 ||
+                t.title_button_width == 0 || t.title_close_button_width <= t.title_button_width)
             {
                 SerialWrite("[theme-selftest] FAIL aurora wallpaper without a distinct accent pair / glass\n");
                 KBP_PROBE_V(debug::ProbeId::kTactilityThemeMismatch, i);

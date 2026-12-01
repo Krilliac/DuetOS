@@ -29,7 +29,7 @@ RUNS="${1:-8}"
 TMO="${2:-120}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 SUM="/tmp/sweep-summary.tsv"
 printf 'run\tverdict\tdone\taps\tselftest_ok\tselftest_fail\tselftest_skip\tpanic\tElines\tlockdep_n\tlockdep_pairs\n' > "$SUM"
 
@@ -80,7 +80,7 @@ fi
 echo
 echo "=== determinism verdict ==="
 flag=0
-for col in verdict done aps selftest_ok selftest_fail selftest_skip panic Elines lockdep_pairs; do
+for col in verdict "done" aps selftest_ok selftest_fail selftest_skip panic Elines lockdep_pairs; do
     cn=$(head -1 "$SUM" | tr '\t' '\n' | grep -nxF "$col" | cut -d: -f1)
     vals=$(tail -n +2 "$SUM" | cut -f"$cn" | sort -u)
     nv=$(printf '%s\n' "$vals" | grep -c .)

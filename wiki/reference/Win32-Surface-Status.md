@@ -312,7 +312,8 @@ syscall routing shows up immediately.
   `FreeLibraryAndExitThread`,
   `GetCommandLineA/W`, `GetEnvironmentVariableA/W`,
   `GetEnvironmentStringsW`, `FreeEnvironmentStringsW`,
-  `GetSystemInfo`, `GetVersionExW`, `GetComputerNameW`,
+  `GetSystemInfo`, `GetVersionExW`, `VerifyVersionInfoW`,
+  `VerSetConditionMask`, `GetComputerNameW`,
   `GetUserNameA/W`, `GetStdHandle`, `WriteConsoleA/W`,
   `OutputDebugStringA/W`, per-thread `GetLastError` / `SetLastError`
 - Threading: `CreateThread`, `GetExitCodeThread`, `WaitForSingleObject`,
@@ -517,6 +518,14 @@ syscall routing shows up immediately.
 - `GetProductInfo` — GAP. DuetOS has no edition concept; reports
   `PRODUCT_PROFESSIONAL`, consistent with the version
   `GetVersionExW` already reports.
+- `VerifyVersionInfoW` / `VerSetConditionMask` — REAL evaluation
+  against DuetOS's reported Windows 10.0 build 19041 Workstation
+  (`VER_PLATFORM_WIN32_NT`, suite 0) identity, evaluating
+  `(Major, Minor, ServicePackMajor, ServicePackMinor)` as a coupled
+  lexicographical tuple alongside `BuildNumber`, `PlatformId`,
+  `SuiteMask` (`VER_AND`/`VER_OR`), and `ProductType`; fails with
+  `ERROR_OLD_WIN_VERSION` (`1150`) or `ERROR_INVALID_PARAMETER` (`87`).
+  Verified by `tests/host/test_win32_verify_version.cpp`.
 - Deliberately **not** provided (absent is more honest than
   present): `ResolveDelayLoadedAPI` / `DelayLoadFailureHook` —
   resolution needs `GetProcAddress`, which lives only in the
@@ -1082,16 +1091,19 @@ focus of any current slice.
 - Eventing: `EvtOpenLog`, `EvtNext`, etc. — STUB
 - WMI client: every Wmi* call — STUB
 - `GetTokenInformation` for **every class except TokenUser** —
-  STUB. Groups, privileges, integrity level and elevation state
-  are kernel-owned in DuetOS and have no Win32-token projection,
-  so a caller reading those fields reads zeroes, not this
-  process's real authority.
-- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB.
-  The SDDL string is **not parsed**; the descriptor returned is a
-  valid, initialised `SECURITY_DESCRIPTOR` with no DACL that a
-  caller can round-trip and free, but it does not express what the
-  caller asked for. Cannot escalate (see the security note above),
-  but a caller that believes it built a restrictive DACL is wrong.
+  STUB (fail-closed). Groups, privileges, integrity level and
+  elevation state are kernel-owned in DuetOS and have no Win32-token
+  projection; unhandled classes now fail closed with `FALSE` and
+  `ERROR_NOT_SUPPORTED` (`*used = 0`) instead of returning zeroes
+  with `TRUE`.
+- `SetTokenInformation` — STUB (fail-closed). Returns `FALSE` +
+  `ERROR_NOT_SUPPORTED`; process authority is immutable through the
+  Win32 facade.
+- `ConvertStringSecurityDescriptorToSecurityDescriptorW` — STUB
+  (fail-closed). Returns `FALSE` + `ERROR_NOT_SUPPORTED` with
+  `*SecurityDescriptor = NULL` (invalid parameters/revision return
+  `ERROR_INVALID_PARAMETER`) instead of allocating an empty NULL-DACL
+  `SECURITY_DESCRIPTOR`.
 - `SetEntriesInAclW` — STUB. Returns `ERROR_NOT_SUPPORTED` and a
   NULL ACL. Deliberately the loud answer: a caller that checks the
   return value learns its ACL was not built, rather than attaching
@@ -1319,15 +1331,21 @@ x64 CRT rows the honest split is:
 ### vcruntime140.dll  (~330 LOC)
 
 Stack-frame / SEH unwind primitives for MSVC-built code.
-`__CxxFrameHandler3`, `_CxxThrowException`, `__std_terminate`,
-`memcpy` / `memset` / `memmove` aliases, and `__chkstk` are REAL;
-`__C_specific_handler` is a PE forwarder to ntdll's real
-scope-table walker (it used to be a second, always-ContinueSearch
-body here). The x64 C++ path uses bounded table-based unwinding and
-a two-pass target transfer, including by-value catches, reference
-catches, and cross-frame destructor ordering. Copy-ctor catch
-objects, compressed FH4 metadata, and ESTypeList remain explicit
-gaps.
+`__CxxFrameHandler3`, `__CxxFrameHandler4`, `_CxxThrowException`,
+`__std_terminate`, `memcpy` / `memset` / `memmove` aliases, and
+`__chkstk` are REAL; `__C_specific_handler` is a PE forwarder to
+ntdll's real scope-table walker (it used to be a second,
+always-ContinueSearch body here). The x64 C++ path uses bounded
+table-based unwinding and a two-pass target transfer, including
+by-value catches, reference catches, and cross-frame destructor
+ordering; `__CxxFrameHandler4` decodes compressed FH4 metadata
+(`FuncInfo4`, `UWMap4` `DtorWithObj`/`DtorWithPtrToObj`/`RVA`,
+`TryBlockMap4`, `HandlerMap4`, `IPtoStateMap4`/`SepIPtoStateMap4`,
+continuation-index `TargetIp`, and `isCatch` `dispFrame`) via
+`fh4_decode.h` bounded against `pe_unwind_bounds.h`, with
+`[cxxeh-dbg]` logging gated off unless `DUETOS_CXXEH_DBG` is defined
+(verified by `tests/host/test_vcruntime_fh4.cpp`). Copy-ctor catch
+objects and ESTypeList remain explicit gaps.
 
 **Rethrow (`throw;`) does not work** — the process dies on the
 unhandled path. The compiler emits it as
@@ -3293,15 +3311,15 @@ They are companions to the 44 PE32+ (x86_64) DLLs listed in section
 i386 importer's descriptor). Sources live in
 `userland/libs/<dll>_32/`.
 
-Today's i386 surface (532 exports, 13 DLLs) — counted from the
+Today's i386 surface (539 exports, 13 DLLs) — counted from the
 `.def` EXPORTS sections, not estimated:
 
 | DLL          | Exports | Source                                |
 |--------------|---------|---------------------------------------|
 | kernel32     | 121     | `userland/libs/kernel32_32/`         |
-| msvcrt       | 74      | `userland/libs/msvcrt_32/`           |
+| msvcrt       | 80      | `userland/libs/msvcrt_32/`           |
 | user32       | 155     | `userland/libs/user32_32/`           |
-| gdi32        | 46      | `userland/libs/gdi32_32/`            |
+| gdi32        | 47      | `userland/libs/gdi32_32/`            |
 | advapi32     | 71      | `userland/libs/advapi32_32/`         |
 | comctl32     | 5       | `userland/libs/comctl32_32/`         |
 | comdlg32     | 1       | `userland/libs/comdlg32_32/`         |
@@ -3411,11 +3429,15 @@ implementations:
   invalidate/validate + BeginPaint/EndPaint, rects and metrics from
   the compositor, focus/activation, key state, cursor, capture,
   timers, clipboard, and the fill / frame / rect / ellipse / line /
-  polyline / text / pixel primitives. The remaining STUBs — icon and
-  cursor resources, memory DCs, bitmaps, blits, DIB sections, fonts,
-  arcs, regions — are marked in-source and all trace to one missing
-  thing: an off-screen surface the compositor's display list has no
-  concept of.
+  polyline / text / pixel primitives, plus off-screen MemDCs, bitmaps,
+  `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`, `GetDIBits`,
+  `BitBlt`, `StretchBlt`, and `CreateFont*` (wired onto kernel GDI
+  syscalls `106..123`, `214`, `215`, `225` and `SYS_VIRTUAL_*`, with
+  `user32_32`'s `DestroyIcon` freeing kernel `kGdiTagBitmap` handles
+  via `SYS_GDI_DELETE_OBJECT`). The remaining GDI32 STUBs — `Arc`,
+  `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
+  `CreateRectRgnIndirect`, and custom cursor destruction — are marked
+  in-source.
 
   Three i386-specific traps this port had to get right, each a
   silent-corruption bug if missed:
@@ -3519,11 +3541,14 @@ implementations:
   every name; the 32-bit pair is the more honest of the two.)
 
   Everything that would REPORT authority answers in the direction that
-  cannot be parlayed into any: `GetTokenInformation` reports not
-  elevated / TokenElevationTypeDefault and fails outright on
-  TokenIntegrityLevel, and `CheckTokenMembership` always reports not a
-  member. `OpenProcessToken` / `OpenThreadToken` hand back the same
-  `0x1000` sentinel the 64-bit sibling uses. The SID and ACL builders
+  cannot be parlayed into any: `GetTokenInformation` fails closed
+  (`FALSE` + `ERROR_NOT_SUPPORTED`) on `TokenIntegrityLevel` and
+  unimplemented info classes while reporting not-elevated /
+  `TokenElevationTypeDefault` on elevation queries, and
+  `CheckTokenMembership` always reports not a member.
+  `OpenProcessToken` / `OpenThreadToken` fail closed with
+  `ERROR_NOT_SUPPORTED` for non-self handles and hand back the same
+  `0x1000` pseudo-token sentinel the 64-bit sibling uses for self. The SID and ACL builders
   (`AllocateAndInitializeSid` from a bounded 8-slot pool, `FreeSid`,
   `GetLengthSid`, `IsValidSid`, `EqualSid`, `InitializeAcl`, …) are
   exact structure work on caller memory — nothing in DuetOS consumes a
@@ -3592,8 +3617,13 @@ implementations:
   `IMAGE_RESOURCE_DIRECTORY` with plain pointer arithmetic against a
   base it gets from `GetModuleHandle`. That is the next rung.
 - `msvcrt_32` provides real string + memory intrinsics
-  (memcpy / strlen / strcmp / etc.) and a bump-allocator
-  malloc / free until the proper heap port lands.
+  (memcpy / strlen / strcmp / etc.), kernel-heap `malloc` / `free` /
+  `realloc` (`SYS_HEAP_ALLOC`/`FREE`/`REALLOC`), and real stdio
+  (`fopen` / `fclose` / `fread` / `fwrite` / `fseek` / `ftell` /
+  `rewind` / `fgets` / `fputs` / `fgetc` / `fputc` / `fflush` /
+  `feof` / `ferror`) over `SYS_FILE_*`.
+  `kernel32_32`'s `GetStdHandle` checks `SYS_GET_INHERITED_STD` (191)
+  first, and `Interlocked*` use `__atomic_*` SEQ_CST builtins.
 - **The CRT-startup cluster and the sync / time / NLS surface landed
   2026-07-28**, sized off the measured demand across every 32-bit
   `.exe` under a stock `C:\Windows\SysWOW64` (count = distinct
@@ -3680,7 +3710,9 @@ implementations:
     coherent but does not reprogram the x87 / SSE registers;
     `_XcptFilter` selects the caller's terminate path without
     running any unhandled-exception reporting; `HeapSetInformation`
-    accepts and ignores the policy; `DebugBreak` is a no-op (no
+    accepts known compatibility / corruption-termination classes and
+    rejects unknown classes with `ERROR_INVALID_PARAMETER`; `DebugBreak`
+    is a no-op (no
     `int3` — the trap would be unhandled and kill the guest, which
     is also what the x86_64 thunk table chose);
     `WaitForSingleObjectEx` ignores `bAlertable` (no 32-bit
@@ -3799,9 +3831,13 @@ What's still GAP for the i386 set:
     `fs::routing::StatPathForProcess`. A ramfs path returns
     INVALID_FILE_ATTRIBUTES even though `CreateFileA` opens it.
     Fixed kernel-side, not here; identical on 64-bit.
-- `msvcrt_32`'s stdio (`fopen` / `fread` / …) is still stubbed —
-  it has not been rebased onto the now-real `kernel32_32`
-  file surface. That is the natural next 32-bit FS slice.
+- `msvcrt_32` stdio (`fopen`, `fclose`, `fread`, `fwrite`, `fseek`,
+  `ftell`, `rewind`, `fgets`, `fputs`, `fgetc`, `fputc`, `fflush`,
+  `feof`, `ferror`) is rebased onto `SYS_FILE_*` (`userland/libs/msvcrt_32/msvcrt_32_stdio.c`),
+  resolving negative/relative seeks to non-negative `SEEK_SET` in
+  user space and looping around the 4 KiB kernel I/O stage.
+  Host ABI contracts for `gdi32_32_dib.h` and `msvcrt_32_stdio.h` are
+  verified in `tests/host/test_pe32_surface_abi.cpp`.
 
 ## 12. Where to start filling things in
 

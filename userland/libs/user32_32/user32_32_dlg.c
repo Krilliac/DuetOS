@@ -741,24 +741,35 @@ __declspec(dllexport) BOOL __stdcall SystemParametersInfoW(UINT action, UINT par
  * Icon / cursor lifetime + monitors
  * ------------------------------------------------------------------ */
 
-// STUB: these report success without releasing anything. The rationale
-// that used to sit here -- "LoadIcon / LoadCursor hand back non-null
-// sentinels, so there is nothing allocated" -- is stale: LoadIcon and
-// LoadCursor now decode .rsrc and return a real GDI bitmap / cursor
-// handle for a PE hInstance (see user32_32_misc.c), so a caller that
-// loads in a loop leaks one kernel object per call. Retiring this needs
-// a GDI object-delete syscall these DLLs do not import yet. TRUE keeps
-// a caller's cleanup path quiet; it is not evidence anything was freed.
+/* DestroyIcon frees real kernel GDI bitmap handles allocated by LoadIcon
+ * (kGdiTagBitmap = 0x02000000). Shared/system icon sentinels (<= 0xFFFF)
+ * own no kernel object and succeed as a documented no-op. */
 __declspec(dllexport) BOOL __stdcall DestroyIcon(HICON icon)
 {
-    (void)icon;
-    return 1;
+    const unsigned v = (unsigned)(unsigned long)icon;
+    if (v == 0u)
+        return 0;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
+    if (v <= 0xFFFFu)
+        return 1;
+    return 0;
 }
 
+/* Shared/system cursor sentinels (IDC_* >= 32512) succeed as no-ops per Win32.
+ * Custom cursor slots (>= 256, < 32512) allocated by SYS_GDI_CREATE_CURSOR_RGBA
+ * have no kernel free-cursor syscall yet, so fail honestly rather than lying. */
+// STUB: custom cursor slot teardown lacks a kernel SYS_GDI_DESTROY_CURSOR op.
 __declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
 {
-    (void)cursor;
-    return 1;
+    const unsigned v = (unsigned)(unsigned long)cursor;
+    if (v == 0u)
+        return 0;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+        return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
+    if (v >= 32512u && v <= 0xFFFFu)
+        return 1;
+    return 0;
 }
 
 // STUB: single-monitor sentinel. The compositor drives one

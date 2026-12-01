@@ -14854,3 +14854,66 @@ _2026-08-13_
   store in `InitializeRuntime`, so observing `Open` guarantees the
   `initialized` marker is visible. Fail-closed behaviour and every
   status/directory/endpoint failure tuple are unchanged.
+
+## 072 — Real compressed FH4 C++ EH decoding and fail-closed Win32 security/version stubs
+
+- **Date:** 2026-12-01
+- **Decision:** Replace the FH3 pass-through in `vcruntime140!__CxxFrameHandler4`
+  with a freestanding, bounds-checked MSVC FH4 varint metadata decoder
+  (`userland/libs/vcruntime140/fh4_decode.h`) gated on `pe_unwind_bounds.h`
+  mapped-span and executable-section checks (`FuncInfo4`, `UWMap4` offset-back
+  destructors, `TryBlockMap4`, `HandlerMap4`, `IPtoStateMap4`/`SepIPtoStateMap4`,
+  continuation-index `TargetIp`, `isCatch` `dispFrame`, and gated
+  `s_cxxeh_dbg_armed` logging), and eliminate three fake-permissive Win32
+  fallbacks (`advapi32!ConvertStringSecurityDescriptorToSecurityDescriptorW`,
+  `advapi32!SetTokenInformation` / unhandled `GetTokenInformation` classes, and
+  `kernel32!VerifyVersionInfoW`).
+- **Why:** MSVC `/d2FH4` PEs emit variable-length compressed FH4 tables without a
+  32-bit magic word, so forwarding `__CxxFrameHandler4` to FH3 misparsed
+  `.xdata` RVAs; meanwhile returning `TRUE` with an empty NULL-DACL descriptor,
+  zeroed token buffers, or unconditional `TRUE` version checks misled callers
+  relying on Win32 fail-closed semantics.
+- **Rules out:** Forwarding `__CxxFrameHandler4` into FH3 layout decoders,
+  emitting unconditional `[cxxeh-dbg]` output on first throw, synthesizing fake
+  empty `SECURITY_DESCRIPTOR` blobs for unimplemented SDDL parsing, or returning
+  `TRUE` on unimplemented token writes/queries and out-of-range OS version
+  predicates.
+- **Revisit when:** Copy-constructor catch funclets / `ESTypeList` are added to
+  `vcruntime140`, or full SDDL parsing / Win32 token projection is backed by
+  kernel security descriptors.
+
+## 073 — Single-source-of-truth freestanding geometry helpers for compositor chrome and hit-testing
+
+- **Date:** 2026-11-30
+- **Scope:** `kernel/drivers/video/titlebar_buttons.h`,
+  `kernel/drivers/video/taskbar_start.h`, `kernel/drivers/video/widget.cpp`,
+  `kernel/drivers/video/taskbar.cpp`, `kernel/drivers/video/theme.{h,cpp}`,
+  `kernel/apps/*.cpp`, `tests/host/test_titlebar_buttons.cpp`,
+  `tests/host/test_taskbar_start.cpp`
+- **Decision:** Titlebar button geometry (`ComputeTitlebarButtonRects`,
+  `ComputeTitlebarGlyphBox`, `ComputeWindowClientRect`) and taskbar START
+  button geometry/style (`ComputeTaskbarStartRect`, `ComputeTaskbarStartStyle`)
+  live in freestanding pure-math headers shared by the kernel paint pass,
+  every hit-test path, and host unit tests. Aurora palettes (`Duet`,
+  `DuetLight`, `DuetBlue`, `DuetViolet`, `DuetGreen`) set
+  `Theme::title_close_button_width = 52` against `title_button_width = 46`
+  for an asymmetric close target, and paint the island START cell as a sheer
+  rounded well with dual-accent (primary + `accent_peer`) arcs and distinct
+  idle / hover / menu-open states (`MenuIsStartMenuOpen()`). Native apps and
+  window-owned `ButtonWidget`s query `WindowGetClientRect` rather than
+  deriving client offsets from `WindowGetBounds` + a hardcoded 22-px title
+  height.
+- **Why:** Re-deriving button or client-area coordinates separately in paint
+  and mouse-input TUs caused three concrete bugs on the 30-px Aurora
+  chrome: (1) narrow-window titlebar clamping compared absolute screen X
+  against relative button width and subtitle clipping only subtracted one
+  button width instead of the three-button control trio; (2) the island
+  START button filled its 44-px cell with solid `taskbar_accent` and drew the
+  primary teal arc in the same colour on top of it; and (3) 14 native apps
+  and `EffectiveButtonPos` hardcoded a 22-px titlebar offset, shifting click
+  targets 10 px up and 2 px left of painted widgets on Aurora themes.
+- **Rules out:** Private duplicate arithmetic for titlebar buttons, taskbar
+  START bounds, or `y + 22` client-area offsets in individual apps.
+- **Revisit when:** Window chrome gains custom per-window button sets (e.g.
+  dialog-only close box without min/max) or the taskbar moves to a
+  configurable dock layout.

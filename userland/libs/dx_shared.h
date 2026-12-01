@@ -144,7 +144,7 @@ static const DxGuid kIID_IUnknown = {0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x
 static inline void* dx_heap_alloc(SIZE_T n)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)n) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)n) : "memory");
     return (void*)rv;
 }
 
@@ -154,7 +154,7 @@ static inline void dx_heap_free(void* p)
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)12), "D"((long long)(unsigned long long)p)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)(unsigned long long)p)
                      : "memory");
     (void)discard;
 }
@@ -165,7 +165,7 @@ static inline void dx_dbg(const char* s)
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
-                     : "a"((long long)46), "D"((long long)(unsigned long long)s)
+                     : "a"((long long)46) /* SYS_DEBUG_PRINT */, "D"((long long)(unsigned long long)s)
                      : "memory");
     (void)discard;
 }
@@ -176,12 +176,16 @@ static inline void dx_dbg(const char* s)
 static inline void dx_gfx_trace(int kind)
 {
     long long discard;
-    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)101), "D"((long long)kind) : "memory");
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)101) /* SYS_GFX_D3D_STUB */, "D"((long long)kind)
+                     : "memory");
     (void)discard;
 }
 
-/* SYS_WIN_GET_RECT = 70 — read window geometry into a user RECT
- * { i32 left, top, right, bottom }. Returns 1 on success. */
+/* SYS_WIN_GET_RECT = 70 — read window client geometry into a user RECT
+ * { i32 left, top, right, bottom }. rdi = hwnd, rsi = selector (1 = client
+ * rect), rdx = user RECT*. Returns 1 on success. */
 typedef struct DxRect
 {
     LONG left, top, right, bottom;
@@ -192,8 +196,8 @@ static inline int dx_win_get_rect(HWND hwnd, DxRect* out)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)70), "D"((long long)(unsigned long long)hwnd),
-                       "S"((long long)(unsigned long long)out)
+                     : "a"((long long)70) /* SYS_WIN_GET_RECT */, "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)1), "d"((long long)(unsigned long long)out)
                      : "memory");
     return (int)rv;
 }
@@ -208,8 +212,8 @@ static inline int dx_gdi_bitblt(HWND hwnd, int dst_x, int dst_y, int w, int h, c
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)102), "D"((long long)(unsigned long long)hwnd), "S"((long long)dst_x),
-                       "d"((long long)dst_y), "r"(r10), "r"(r8), "r"(r9)
+                     : "a"((long long)102) /* SYS_GDI_BITBLT */, "D"((long long)(unsigned long long)hwnd),
+                       "S"((long long)dst_x), "d"((long long)dst_y), "r"(r10), "r"(r8), "r"(r9)
                      : "memory");
     return (int)rv;
 }

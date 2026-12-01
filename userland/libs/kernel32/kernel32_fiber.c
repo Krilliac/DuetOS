@@ -23,6 +23,52 @@
 
 /* Win32 FLS_OUT_OF_INDEXES sentinel. */
 #define FLS_OUT_OF_INDEXES ((DWORD)0xFFFFFFFF)
+#define K32_FIBER_CAP 8u
+#define K32_FIBER_THREAD_SLOTS 64
+
+typedef struct
+{
+    unsigned long long tid;
+    unsigned long long active_fiber;
+    unsigned int live_mask;
+    void* fiber_data[K32_FIBER_CAP];
+} K32FiberThreadState;
+
+static K32FiberThreadState g_fiber_threads[K32_FIBER_THREAD_SLOTS];
+
+static K32FiberThreadState* k32_fiber_thread_state(int create)
+{
+    const unsigned long long tid = (unsigned long long)syscall_get_tid();
+    if (tid == 0)
+        return (K32FiberThreadState*)0;
+    for (int i = 0; i < K32_FIBER_THREAD_SLOTS; ++i)
+    {
+        if (__atomic_load_n(&g_fiber_threads[i].tid, __ATOMIC_ACQUIRE) == tid)
+            return &g_fiber_threads[i];
+    }
+    if (!create)
+        return (K32FiberThreadState*)0;
+    for (int i = 0; i < K32_FIBER_THREAD_SLOTS; ++i)
+    {
+        unsigned long long expected = 0;
+        if (__atomic_compare_exchange_n(&g_fiber_threads[i].tid, &expected, tid, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return &g_fiber_threads[i];
+    }
+    return (K32FiberThreadState*)0;
+}
+
+static void k32_fiber_record_create(unsigned long long addr, void* lpParameter, int make_active)
+{
+    if (addr < 1 || addr > K32_FIBER_CAP)
+        return;
+    K32FiberThreadState* st = k32_fiber_thread_state(make_active);
+    if (!st)
+        return;
+    st->live_mask |= (1u << (addr - 1u));
+    st->fiber_data[addr - 1u] = lpParameter;
+    if (make_active)
+        st->active_fiber = addr;
+}
 
 /* ------------------------------------------------------------------
  * Fiber conversion
@@ -39,8 +85,9 @@ __declspec(dllexport) void* ConvertThreadToFiber(void* lpParameter)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)216), "D"((long long)(unsigned long long)lpParameter)
+                     : "a"((long long)216) /* SYS_FIBER_CONVERT */, "D"((long long)(unsigned long long)lpParameter)
                      : "memory");
+    k32_fiber_record_create((unsigned long long)rv, lpParameter, 1);
     return (void*)(unsigned long long)rv;
 }
 
@@ -55,8 +102,9 @@ __declspec(dllexport) void* ConvertThreadToFiberEx(void* lpParameter, DWORD dwFl
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)216), "D"((long long)(unsigned long long)lpParameter)
+                     : "a"((long long)216) /* SYS_FIBER_CONVERT */, "D"((long long)(unsigned long long)lpParameter)
                      : "memory");
+    k32_fiber_record_create((unsigned long long)rv, lpParameter, 1);
     return (void*)(unsigned long long)rv;
 }
 
@@ -86,9 +134,10 @@ __declspec(dllexport) void* CreateFiber(unsigned long long dwStackSize, void (*l
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)217), "D"((long long)(unsigned long long)lpStartAddress),
+                     : "a"((long long)217) /* SYS_FIBER_CREATE */, "D"((long long)(unsigned long long)lpStartAddress),
                        "S"((long long)(unsigned long long)lpParameter), "d"((long long)dwStackSize)
                      : "memory");
+    k32_fiber_record_create((unsigned long long)rv, lpParameter, 0);
     return (void*)(unsigned long long)rv;
 }
 
@@ -106,9 +155,10 @@ __declspec(dllexport) void* CreateFiberEx(unsigned long long dwStackCommitSize, 
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)217), "D"((long long)(unsigned long long)lpStartAddress),
+                     : "a"((long long)217) /* SYS_FIBER_CREATE */, "D"((long long)(unsigned long long)lpStartAddress),
                        "S"((long long)(unsigned long long)lpParameter), "d"((long long)sz)
                      : "memory");
+    k32_fiber_record_create((unsigned long long)rv, lpParameter, 0);
     return (void*)(unsigned long long)rv;
 }
 
@@ -120,9 +170,13 @@ __declspec(dllexport) void* CreateFiberEx(unsigned long long dwStackCommitSize, 
  */
 __declspec(dllexport) void SwitchToFiber(void* lpFiber)
 {
+    const unsigned long long target = (unsigned long long)lpFiber;
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (st && target >= 1 && target <= K32_FIBER_CAP && (st->live_mask & (1u << (target - 1u))) != 0)
+        st->active_fiber = target;
     __asm__ volatile("int $0x80"
                      :
-                     : "a"((long long)218), "D"((long long)(unsigned long long)lpFiber)
+                     : "a"((long long)218) /* SYS_FIBER_SWITCH */, "D"((long long)target)
                      : "memory", "rcx", "rdx", "rsi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "rbx",
                        "rbp");
     /* After SwitchToFiber returns, we are back in this fiber. */
@@ -135,7 +189,14 @@ __declspec(dllexport) void SwitchToFiber(void* lpFiber)
  */
 __declspec(dllexport) void DeleteFiber(void* lpFiber)
 {
-    __asm__ volatile("int $0x80" : : "a"((long long)219), "D"((long long)(unsigned long long)lpFiber) : "memory");
+    const unsigned long long target = (unsigned long long)lpFiber;
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (st && target >= 1 && target <= K32_FIBER_CAP && target != st->active_fiber)
+    {
+        st->live_mask &= ~(1u << (target - 1u));
+        st->fiber_data[target - 1u] = (void*)0;
+    }
+    __asm__ volatile("int $0x80" : : "a"((long long)219) /* SYS_FIBER_DELETE */, "D"((long long)target) : "memory");
 }
 
 /* ------------------------------------------------------------------
@@ -143,47 +204,28 @@ __declspec(dllexport) void DeleteFiber(void* lpFiber)
  * ------------------------------------------------------------------ */
 
 /*
- * GetCurrentFiber — returns the current fiber address.
- * In DuetOS, fiber_addr = active_slot + 1 (kernel returns it
- * via SYS_FIBER_CONVERT / SYS_FIBER_CREATE). We retrieve it
- * by querying the kernel for the active fiber's data indirectly:
- * the kernel stashed it in the fiber table at convert/create time.
- *
- * For v0, we use the ConvertThreadToFiber syscall with the same
- * data pointer — if already a fiber, it returns the existing address.
- * This is a no-op re-convert in the kernel.
- *
- * STUB: returns NULL if not a fiber. A real Windows TEB would cache this.
+ * GetCurrentFiber — returns the current fiber address for this thread,
+ * or NULL if ConvertThreadToFiber has not been called.
+ * Previously this issued SYS_FIBER_CONVERT(0), which had the inverted
+ * side-effect of converting plain threads and returning NULL on an
+ * already-converted fiber.
  */
 __declspec(dllexport) void* GetCurrentFiber(void)
 {
-    /* Re-issue convert with data=0; if already a fiber, kernel
-     * returns existing fiber address without modifying state. */
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)216), "D"((long long)0) : "memory");
-    return (void*)(unsigned long long)rv;
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    return st ? (void*)st->active_fiber : (void*)0;
 }
 
 /*
  * GetFiberData — returns the fiber_data pointer passed to
  * ConvertThreadToFiber or CreateFiber for the current fiber.
- *
- * We retrieve this by reading FLS slot 0 which we repurpose,
- * but actually the kernel stores fiber_data in the FiberContext.
- * For v0, use a dedicated query: SYS_FLS_GET with a special
- * sentinel. Actually, the simplest approach: fiber_data was
- * passed to ConvertThreadToFiber/CreateFiber, and the kernel
- * saved it. We can read it via the FLS mechanism or a direct
- * query.
- *
- * STUB: For v0, we return the fiber_data from the initial convert.
- * The kernel doesn't expose a dedicated "get fiber data" syscall,
- * so we return 0. Real apps rarely call this directly.
  */
 __declspec(dllexport) void* GetFiberData(void)
 {
-    // STUB: no dedicated syscall to retrieve fiber_data in v0
-    return (void*)0;
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (!st || st->active_fiber < 1 || st->active_fiber > K32_FIBER_CAP)
+        return (void*)0;
+    return st->fiber_data[st->active_fiber - 1u];
 }
 
 /*
@@ -246,7 +288,7 @@ __declspec(dllexport) DWORD FlsAlloc(PFLS_CALLBACK_FUNCTION lpCallback)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)220), "D"((long long)(unsigned long long)lpCallback)
+                     : "a"((long long)220) /* SYS_FLS_ALLOC */, "D"((long long)(unsigned long long)lpCallback)
                      : "memory");
     if (rv < 0)
         return FLS_OUT_OF_INDEXES;
@@ -262,7 +304,7 @@ __declspec(dllexport) BOOL FlsFree(DWORD dwFlsIndex)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)221), "D"((long long)(unsigned long long)dwFlsIndex)
+                     : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)(unsigned long long)dwFlsIndex)
                      : "memory");
     return (rv == 0) ? 1 : 0;
 }
@@ -276,7 +318,7 @@ __declspec(dllexport) void* FlsGetValue(DWORD dwFlsIndex)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)222), "D"((long long)(unsigned long long)dwFlsIndex)
+                     : "a"((long long)222) /* SYS_FLS_GET */, "D"((long long)(unsigned long long)dwFlsIndex)
                      : "memory");
     return (void*)(unsigned long long)rv;
 }
@@ -290,7 +332,7 @@ __declspec(dllexport) BOOL FlsSetValue(DWORD dwFlsIndex, void* lpFlsData)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)223), "D"((long long)(unsigned long long)dwFlsIndex),
+                     : "a"((long long)223) /* SYS_FLS_SET */, "D"((long long)(unsigned long long)dwFlsIndex),
                        "S"((long long)(unsigned long long)lpFlsData)
                      : "memory");
     return (rv == 0) ? 1 : 0;

@@ -246,7 +246,6 @@ void RenderMemory(u32 x, u32 y, u32 w, u32 h)
 void RenderRegs(u32 x, u32 y, u32 w, u32 h)
 {
     (void)w;
-    (void)h;
     duetos::drivers::video::FramebufferDrawString(x, y, "TRAP FRAME (suspended task)", kFgAccent, kBgClient);
     if (internal::g_state.active_bp.value == 0)
     {
@@ -269,10 +268,13 @@ void RenderRegs(u32 x, u32 y, u32 w, u32 h)
     const R rs[] = {{"rax", f.rax}, {"rbx", f.rbx}, {"rcx", f.rcx}, {"rdx", f.rdx}, {"rsi", f.rsi}, {"rdi", f.rdi},
                     {"rbp", f.rbp}, {"rsp", f.rsp}, {"r8 ", f.r8},  {"r9 ", f.r9},  {"r10", f.r10}, {"r11", f.r11},
                     {"r12", f.r12}, {"r13", f.r13}, {"r14", f.r14}, {"r15", f.r15}, {"rip", f.rip}, {"flg", f.rflags}};
+    const u32 max_rows = (h > kRowPx) ? (h - kRowPx) / kRowPx : 0;
     for (u32 i = 0; i < sizeof(rs) / sizeof(rs[0]); ++i)
     {
         const u32 col = i & 1;
         const u32 row = i / 2;
+        if (row >= max_rows)
+            break;
         const u32 cx = x + col * 240;
         const u32 cy = y + (row + 1) * kRowPx;
         duetos::drivers::video::FramebufferDrawString(cx, cy, rs[i].n, kFgAccent, kBgClient);
@@ -383,7 +385,6 @@ void RenderDisasm(u32 x, u32 y, u32 w, u32 h)
 void RenderSystem(u32 x, u32 y, u32 w, u32 h)
 {
     (void)w;
-    (void)h;
     duetos::drivers::video::FramebufferDrawString(x, y, "SYSTEM OVERVIEW", kFgAccent, kBgClient);
     core::KernelOverview kov{};
     core::GetKernelOverview(&kov);
@@ -413,7 +414,8 @@ void RenderSystem(u32 x, u32 y, u32 w, u32 h)
         {"text.start  ", kov.text_start},
         {"text.end    ", kov.text_end},
     };
-    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]); ++i)
+    const u32 max_rows = (h > kRowPx) ? (h - kRowPx) / kRowPx : 0;
+    for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]) && i < max_rows; ++i)
     {
         const u32 ry = y + (i + 1) * kRowPx;
         duetos::drivers::video::FramebufferDrawString(x, ry, rows[i].label, kFgAccent, kBgClient);

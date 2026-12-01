@@ -513,14 +513,14 @@ __declspec(dllexport) NTSTATUS NtNotifyChangeDirectoryFile(HANDLE FileHandle, HA
     if (Buffer == (void*)0 || Length == 0)
         return NTSTATUS_INVALID_PARAMETER;
     long long rv;
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
+    __asm__ volatile("mov %[buf], %%r10\n\t"
+                     "mov %[len], %%r8\n\t"
                      "int $0x80"
                      : "=a"(rv)
                      : "a"((long long)157), /* SYS_DIR_NOTIFY */
-                       "D"((long long)FileHandle), "S"((long long)CompletionFilter), "d"((long long)WatchTree),
-                       "r"((long long)Buffer), "r"((long long)Length)
-                     : "r10", "r8", "memory");
+                       "D"((long long)FileHandle), "S"((long long)CompletionFilter),
+                       "d"((long long)WatchTree), [buf] "r"((long long)Buffer), [len] "r"((long long)Length)
+                     : "r10", "r8", "rcx", "r11", "memory");
     if (rv < 0)
         return (NTSTATUS)0xC0000008ULL; /* STATUS_INVALID_HANDLE */
     if (IoStatusBlock != (void*)0)

@@ -2027,6 +2027,11 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // does not touch p->as (SHM pages are borrowed, not AS-owned).
     ::duetos::subsystems::linux::internal::LinuxShmDrainProcess(p);
 
+    // Scrub and free any per-process Linux keyring slot owned by this PID so
+    // the 32-slot side-table does not exhaust across process lifetimes and
+    // residual key material cannot outlive the owning process.
+    ::duetos::subsystems::linux::internal::LinuxKeyringReleaseProcess(p->pid);
+
     // Atomically detach every Section handle and view row before touching the
     // global pool or this address space. The Published -> Exiting transition
     // was serialized by vm_transaction_lock, so admitted foreign Section

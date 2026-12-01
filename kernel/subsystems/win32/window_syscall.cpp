@@ -2065,13 +2065,17 @@ void DoWinSetParent(arch::TrapFrame* frame)
     }
     CompositorLock();
     const u32 child = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
-    const u32 parent = (frame->rsi == 0) ? kWindowInvalid : HwndToCompositorHandle(frame->rsi);
-    const WindowHandle prev = (child != kWindowInvalid) ? WindowGetParent(child) : kWindowInvalid;
-    if (child != kWindowInvalid)
+    const u32 parent = (frame->rsi == 0) ? kWindowInvalid : HwndToCompositorHandleForCaller(frame->rsi, proc->pid);
+    if (child == kWindowInvalid || (frame->rsi != 0 && parent == kWindowInvalid))
     {
-        WindowSetParent(child, parent);
+        CompositorUnlock();
+        frame->rax = 0;
+        return;
     }
-    const u64 prev_hwnd = WindowPublicHandle(prev);
+    const WindowHandle prev = WindowGetParent(child);
+    WindowSetParent(child, parent);
+    const u64 prev_hwnd =
+        (prev != kWindowInvalid && WindowOwnedByProcess(prev, proc->pid)) ? WindowPublicHandle(prev) : 0;
     CompositorUnlock();
     frame->rax = prev_hwnd;
 }
@@ -2079,10 +2083,16 @@ void DoWinSetParent(arch::TrapFrame* frame)
 void DoWinGetParent(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     CompositorLock();
-    const u32 h = HwndToCompositorHandle(frame->rdi);
+    const u32 h = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
     const WindowHandle p = (h != kWindowInvalid) ? WindowGetParent(h) : kWindowInvalid;
-    const u64 parent_hwnd = WindowPublicHandle(p);
+    const u64 parent_hwnd = (p != kWindowInvalid && WindowOwnedByProcess(p, proc->pid)) ? WindowPublicHandle(p) : 0;
     CompositorUnlock();
     frame->rax = parent_hwnd;
 }
@@ -2090,12 +2100,38 @@ void DoWinGetParent(arch::TrapFrame* frame)
 void DoWinGetRelated(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
-    CompositorLock();
-    const u32 h = HwndToCompositorHandle(frame->rdi);
-    WindowHandle r = kWindowInvalid;
-    if (frame->rsi <= 5 && (h != kWindowInvalid || frame->rsi == 2 || frame->rsi == 3))
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
     {
-        r = WindowGetRelated(h, static_cast<WindowRel>(frame->rsi));
+        frame->rax = 0;
+        return;
+    }
+    CompositorLock();
+    const u32 h = (frame->rdi == 0) ? kWindowInvalid : HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
+    WindowHandle r = kWindowInvalid;
+    const bool rejected_foreign_input = (frame->rdi != 0 && h == kWindowInvalid);
+    if (!rejected_foreign_input && frame->rsi <= 5 && (h != kWindowInvalid || frame->rsi == 2 || frame->rsi == 3))
+    {
+        const auto rel = static_cast<WindowRel>(frame->rsi);
+        WindowHandle cur = WindowGetRelated(h, rel);
+        if (rel == WindowRel::First || rel == WindowRel::Next || rel == WindowRel::Last || rel == WindowRel::Prev)
+        {
+            const WindowRel step =
+                (rel == WindowRel::First || rel == WindowRel::Next) ? WindowRel::Next : WindowRel::Prev;
+            for (u32 hops = 0; hops < kMaxWindows && cur != kWindowInvalid; ++hops)
+            {
+                if (WindowOwnedByProcess(cur, proc->pid))
+                {
+                    r = cur;
+                    break;
+                }
+                cur = WindowGetRelated(cur, step);
+            }
+        }
+        else if (cur != kWindowInvalid && WindowOwnedByProcess(cur, proc->pid))
+        {
+            r = cur;
+        }
     }
     const u64 related_hwnd = WindowPublicHandle(r);
     CompositorUnlock();
@@ -2112,10 +2148,23 @@ void DoWinSetFocus(arch::TrapFrame* frame)
         return;
     }
     CompositorLock();
-    const WindowHandle prev = WindowGetFocus();
     const u32 h = (frame->rdi == 0) ? kWindowInvalid : HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
+    if (frame->rdi != 0 && h == kWindowInvalid)
+    {
+        CompositorUnlock();
+        frame->rax = 0;
+        return;
+    }
+    const WindowHandle prev = WindowGetFocus();
+    if (frame->rdi == 0 && prev != kWindowInvalid && !WindowOwnedByProcess(prev, proc->pid))
+    {
+        CompositorUnlock();
+        frame->rax = 0;
+        return;
+    }
     WindowSetFocus(h);
-    const u64 prev_hwnd = WindowPublicHandle(prev);
+    const u64 prev_hwnd =
+        (prev != kWindowInvalid && WindowOwnedByProcess(prev, proc->pid)) ? WindowPublicHandle(prev) : 0;
     CompositorUnlock();
     frame->rax = prev_hwnd;
 }
@@ -2123,9 +2172,15 @@ void DoWinSetFocus(arch::TrapFrame* frame)
 void DoWinGetFocus(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     CompositorLock();
     const WindowHandle h = WindowGetFocus();
-    const u64 hwnd = WindowPublicHandle(h);
+    const u64 hwnd = (h != kWindowInvalid && WindowOwnedByProcess(h, proc->pid)) ? WindowPublicHandle(h) : 0;
     CompositorUnlock();
     frame->rax = hwnd;
 }
@@ -2133,27 +2188,62 @@ void DoWinGetFocus(arch::TrapFrame* frame)
 void DoWinCaret(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     const u64 op = frame->rdi;
     bool ok = true;
     CompositorLock();
+    const Caret& cur = WindowCaretGet();
+    const bool caller_owns_caret = (cur.owner != kWindowInvalid && WindowOwnedByProcess(cur.owner, proc->pid));
+    const bool foreign_caret_live =
+        (cur.visible && cur.owner != kWindowInvalid && !WindowOwnedByProcess(cur.owner, proc->pid));
     switch (op)
     {
     case 0: // Create(w, h, owner)
     {
-        const WindowHandle owner = (frame->r10 == 0) ? kWindowInvalid : HwndToCompositorHandle(frame->r10);
+        const WindowHandle owner = HwndToCompositorHandleForCaller(frame->r10, proc->pid);
+        if (owner == kWindowInvalid || (foreign_caret_live && WindowGetFocus() != owner))
+        {
+            ok = false;
+            break;
+        }
         WindowCaretCreate(owner, static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx));
         break;
     }
     case 1: // Destroy
+        if (!caller_owns_caret)
+        {
+            ok = false;
+            break;
+        }
         WindowCaretDestroy();
         break;
     case 2: // SetPos(x, y)
+        if (!caller_owns_caret)
+        {
+            ok = false;
+            break;
+        }
         WindowCaretSetPos(static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx));
         break;
     case 3: // Show
+        if (!caller_owns_caret)
+        {
+            ok = false;
+            break;
+        }
         WindowCaretShow(true);
         break;
     case 4: // Hide
+        if (!caller_owns_caret)
+        {
+            ok = false;
+            break;
+        }
         WindowCaretShow(false);
         break;
     default:
@@ -2607,7 +2697,7 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     {
         constexpr u32 kWmCommand = 0x0111;
         CompositorLock();
-        const u32 h_comp = HwndToCompositorHandle(hwnd_biased);
+        const u32 h_comp = HwndToCompositorHandleForCaller(hwnd_biased, proc->pid);
         if (h_comp != kWindowInvalid && WindowIsAlive(h_comp))
         {
             WindowPostMessage(h_comp, kWmCommand, action, 0);

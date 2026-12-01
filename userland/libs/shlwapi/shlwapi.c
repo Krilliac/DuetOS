@@ -125,7 +125,8 @@ __declspec(dllexport) BOOL PathFileExistsA(const char* p)
     register long long r10 __asm__("r10") = (long long)sizeof(info);
     __asm__ volatile("int $0x80"
                      : "=a"(status)
-                     : "a"((long long)151), "D"((long long)kpath), "S"((long long)len), "d"((long long)info), "r"(r10)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)kpath), "S"((long long)len),
+                       "d"((long long)info), "r"(r10)
                      : "memory");
     return status == 0 ? 1 : 0;
 }

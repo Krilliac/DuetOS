@@ -603,11 +603,11 @@ bool HelpFeedArrow(duetos::u16 keycode)
     u32 wh = 302U; // default window client height
     if (g_state.handle != kWindowInvalid)
     {
-        duetos::u32 wx = 0, wy = 0, ww = 0, wh_raw = 0;
-        if (WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh_raw))
+        duetos::u32 client_h = 0;
+        if (duetos::drivers::video::WindowGetClientRect(g_state.handle, nullptr, nullptr, nullptr, &client_h) &&
+            client_h > 0)
         {
-            constexpr u32 kTitleH = 22U;
-            wh = (wh_raw > kTitleH) ? wh_raw - kTitleH : wh_raw;
+            wh = client_h;
         }
     }
     const u32 ch = (wh > top_band + bot_band) ? (wh - top_band - bot_band) : 0;
@@ -812,26 +812,21 @@ void HelpMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == kWindowInvalid)
         return;
-    duetos::u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
-    // Title bar is 22 px; client origin sits below it. The
-    // WidgetGroup dispatch path needs cursor coords in the
-    // same frame RebindHelpBounds anchors the chrome to.
-    constexpr duetos::u32 kTitleH = 22U;
-    if (wh <= kTitleH)
+    if (client_w == 0 || client_h == 0)
         return;
-    const duetos::u32 client_y = wy + kTitleH;
-    const duetos::u32 client_h = wh - kTitleH;
     BindHelpOnce();
-    RebindHelpBounds(wx, client_y, ww, client_h);
+    RebindHelpBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_help_prev_left_down;
     const bool release_edge = !left_down && g_help_prev_left_down;
     g_help_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const bool inside_window =
+        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};

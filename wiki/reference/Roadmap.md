@@ -900,13 +900,7 @@ README §10 CPU sparkline. The compositor reads the ring without taking
 
 What is still open:
 
-1. **START paints a solid accent tile, not the design's sheer mark.** The
-   reference's START is a dark cell carrying only the teal/amber arcs; the
-   implementation fills the whole 44-px cell with `taskbar_accent`, which
-   makes it the loudest object on the island. Surfaced while landing the
-   search pill next to it; not fixed because it is a separate cell with its
-   own hover/open states.
-2. **The pinned row is five buttons, not the design's nine.** Deliberate --
+1. **The pinned row is five buttons, not the design's nine.** Deliberate --
    see Design-Decisions "Pinned taskbar launchers are scaled by island
    budget, not transcribed from the 1920 canvas".
 
@@ -968,13 +962,20 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
    PE-compat battery (`ring3-pe32-window`), so every ring3 boot
    exercises it.
 
-   **Still open on this rung:** `msvcrt_32` stdio (`fopen`/`fread`) has
-   not been rebased onto the new file-I/O surface. The remaining
-   `gdi32_32` bitmap / blit / DIB STUBs are now unblocked but not yet
-   written: the 64-bit `gdi32` gained real off-screen surfaces on
-   2026-07-29 and the syscalls it uses (`SYS_GDI_SET_DIBITS` /
-   `_GET_DIBITS`) are register-argument only, so the i386 port can reach
-   them through `duet_syscall6` with no struct shape to mirror.
+   ~~`msvcrt_32` stdio (`fopen`/`fread`) and `gdi32_32` off-screen
+   bitmap / blit / DIB STUBs~~ **LANDED:**
+   `msvcrt_32` replaced its 64 KiB `.bss` bump allocator with
+   `SYS_HEAP_ALLOC`/`FREE`/`REALLOC` and rebased stdio (`fopen`,
+   `fclose`, `fread`, `fwrite`, `fseek`, `ftell`, `rewind`, `fgets`,
+   `fputs`, `fgetc`, `fputc`, `fflush`, `feof`, `ferror`) onto
+   `SYS_FILE_*` (converting negative relative seeks to `SEEK_SET` and
+   chunking around the 4 KiB kernel stage). `gdi32_32` wired MemDCs,
+   bitmaps, `CreateDIBSection`, `CreateDIBitmap`, `SetDIBits`,
+   `GetDIBits`, `BitBlt`, `StretchBlt`, and `CreateFont*` onto the
+   kernel off-screen GDI/DIB syscalls (`106..123`, `214`, `215`, `225`)
+   and `SYS_VIRTUAL_*` (`199`, `200`). Still open in `gdi32_32`: `Arc`,
+   `GetPixel`, `SetTextAlign`, `SetMapMode`, `GetObjectA/W`,
+   `CreateRectRgnIndirect`.
    ~~Icon and cursor resources~~ **LANDED 2026-07-29:**
    `SYS_GDI_CREATE_CURSOR_RGBA` (216) takes RGBA image bits + hotspot;
    `duet_res_pick_icon` / `duet_res_decode_icon` in `pe_resources.h`
@@ -1221,13 +1222,12 @@ rather than inherit the launch path's extension guess. See
 
 ### RBAC + elevation broker — v1 follow-ups
 
-- **v1 — Argon2id with lazy migration.** Blake2b primitive
-  (RFC 7693) is in tree and passes the Appendix-A vectors;
-  Argon2id (RFC 9106) sits on top. **Blocked on a record-format
-  extension** — the 56-byte `PasswordHashRecord` can't carry
-  Argon2id's memory/time/parallelism params; needs a V2 shape
-  sized for both old PBKDF2 + new Argon2id rows. See
-  [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
+- **v1 — Argon2id with lazy migration (done; hosted CTest added).** Blake2b primitive
+  (RFC 7693) and Argon2id (RFC 9106) back `PasswordHashRecordV2` (72 bytes,
+  algorithm-tagged with `(memory_kib, time_cost, parallelism)` params alongside
+  legacy PBKDF2 rows, hardened with strict parallelism/time/overflow bounds
+  and lazy migration on `AuthVerify`). Verified via `tests/host/test_auth_argon2_v2.cpp`.
+  See [`RBAC-and-Elevation`](../security/RBAC-and-Elevation.md#argon2id-rollout).
 - **v1 — Persistence.** `/system/secrets/` holds the account +
   role tables encrypted at rest; Argon2id-derived key wraps the
   table; TPM seals the wrap key when that driver lands. Until
@@ -1355,10 +1355,9 @@ are ABI — do not reuse retired numbers.
 | --- | --- | --- | --- | --- |
 | T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 | T5-03 | mm | P2 | Real KASLR in the UEFI loader (memory-map scan, random 2 MiB-aligned base in a 64 MiB window, boot-info handoff, boot-log report). **Same work as Linux-CVE Class II follow-up.** | Two cold boots show different kernel `.text` load addresses. |
-| T6-05 | win32 | complete — 2026-07-26 | MSVC x64 C++ EH now captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from the correct HandlerType metadata, and defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first. The `pe-runtime` QEMU profile passes scalar catch, class-reference catch, cross-frame destructor unwind, catch-all, TLS, SEH, and synchronization with 51/51 boot self-tests. Remaining extensions are non-trivial copy-ctor catch objects, FH4 compressed FuncInfo, ESTypeList, and rethrow (`throw;` — attempted 2026-07-28 and backed out: supplying the in-flight object is easy, but the re-raise's frame walk returns to the same function with `ControlPc` still inside the inner `try` and re-selects the catch it just left; needs the funclet-to-tryblock link threaded through the dispatch). | `cxxeh_pe` prints all four subtest PASS markers, `[cxxeh] RESULT PASS`, and exits 0. |
+| T6-05 | win32 | complete — 2026-07-26 | MSVC x64 C++ EH now captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from the correct HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), and defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first. The `pe-runtime` QEMU profile passes scalar catch, class-reference catch, cross-frame destructor unwind, catch-all, TLS, SEH, and synchronization with 51/51 boot self-tests. Remaining extensions are non-trivial copy-ctor catch objects, ESTypeList, and rethrow (`throw;` — attempted 2026-07-28 and backed out: supplying the in-flight object is easy, but the re-raise's frame walk returns to the same function with `ControlPc` still inside the inner `try` and re-selects the catch it just left; needs the funclet-to-tryblock link threaded through the dispatch). | `cxxeh_pe` prints all four subtest PASS markers, `[cxxeh] RESULT PASS`, and exits 0. |
 | T7-04 | fs | P2 | Scoped NTFS write: create, write, truncate, delete, rename with MFT/index/journal/bitmap updates; no compression/encryption/ADS for v0. | PEs can perform basic writes to NTFS volumes. |
 | T8-01-followon | sched | P3 | **Bands landed 2026-06-10** (4 MLFQ bands from `win32_priority_class`, band-0-first pop, wake-preempt, escape valve — acceptance met: high-prio preempts low within one tick). **Residual:** behavioural *aging/decay* (demote a quantum-hog, promote a starved task) — v0 fixes band by priority class, not behaviour; the escape valve is the only anti-starvation mechanism. Lower priority now (the user-visible preemption works); revisit if a workload shows fixed bands mis-schedule. | A CPU-bound band-2 task that never yields is demoted below a freshly-ready band-2 interactive task. |
-| T10-04 | build | P2 | Extend hosted `ctest` to mirror the PE-parser contract (Result / string / syscall_error / cvt / text_hash / d3dcompiler / damage_rect / wild_address / disk_path / vfs_resolve / registry_path already wired). PE parser is kernel-only — use the algorithmic-contract pattern (re-state the routine inline, assert canonical cases) as primitives grow self-contained. | Host `ctest` covers Result + PE parser + VFS + registry + string helpers without QEMU. |
 
 ---
 
@@ -1493,8 +1492,9 @@ done, it is merely written.
    Acceptance met: `pe-runtime` QEMU profile passes scalar catch,
    class-reference catch, cross-frame destructor unwind, catch-all, TLS,
    SEH, and synchronization with 51/51 boot self-tests. Remaining
-   extensions (copy-ctor catch objects, FH4, ESTypeList, rethrow) are
-   incremental — the core contract is delivered.
+   extensions (copy-ctor catch objects, ESTypeList, rethrow) are
+   incremental — the core contract is delivered (`__CxxFrameHandler4`
+   compressed FH4 metadata decoder landed 2026-12-01).
 2. ~~**`.rsrc` (PE resource) parser.**~~ **LANDED 2026-07-28.** The
    walker, `FindResource*` / `LoadResource` / `LockResource` /
    `SizeofResource` / `FreeResource` / `EnumResource*` and a real

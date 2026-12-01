@@ -1,6 +1,7 @@
 #include "web/js_dom.h"
 
 #include "util/string.h"
+#include "web/css.h"
 #include "web/html.h"
 #include "web/js/builtins.h"
 #include "web/js/engine.h"
@@ -53,8 +54,8 @@ struct NodeBind; // fwd
 // outermost→target, vs the default bubble-phase, target→outermost) and is
 // part of the listener's identity per the DOM spec — (type, fn, capture)
 // is the key removeEventListener matches on. `once` removes the listener
-// the first time it fires (in either phase). `passive` is recorded for
-// fidelity but only documented, not enforced (see the GAP in MAddEventListener).
+// the first time it fires (in either phase). `passive` suppresses
+// preventDefault() calls made while the listener is executing.
 struct Listener
 {
     Node* node = nullptr;
@@ -63,7 +64,7 @@ struct Listener
     bool live = false;    // false once removeEventListener clears the slot
     bool capture = false; // true: fire in the capture phase, not the bubble phase
     bool once = false;    // true: auto-remove after the first fire
-    bool passive = false; // recorded only; preventDefault still honored (see GAP)
+    bool passive = false; // true: ignore preventDefault() inside this listener
 };
 
 struct DomCtx
@@ -160,21 +161,33 @@ const char* JsCopyStr(js::Arena& a, const char* s, u32 n)
 // DOM tree manipulation (allocates out of the DOM arena).
 // ---------------------------------------------------------------------------
 
-// Recursive id search, depth-first.
-//
-// Depth here is bounded only by Arena::kMaxNodes (4096) -- NOT by the HTML
-// parser's 256-level Builder::kMaxDepth, because JS appendChild can build a
-// deeper chain than the parser ever would. 4096 frames do not fit the
-// 128 KiB kstack-arena slot, so every recursive walker in this file carries
-// the shared native-stack guard (web/stack_guard.h) plus a coarse logical
-// cap for boot-context threads, per the js/engine.h SEC-007 pattern.
-// GAP: a subtree below the depth guard is not searched -- the query reports
-// a miss rather than faulting the box.
-Node* FindById(Node* n, const char* id, u32 depth)
+// Advance `cur` to the next node in a pre-order walk of `root`'s strict
+// descendants. Pass `cur = root` to get the first descendant. Returns
+// nullptr once every descendant of `root` has been visited.
+Node* NextInSubtree(Node* root, Node* cur)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (!cur)
         return nullptr;
-    for (Node* c = n->firstChild; c; c = c->nextSibling)
+    if (cur->firstChild)
+        return cur->firstChild;
+    while (cur && cur != root)
+    {
+        if (cur->nextSibling)
+            return cur->nextSibling;
+        cur = cur->parent;
+    }
+    return nullptr;
+}
+
+// Iterative depth-first id search using intrusive firstChild/nextSibling/parent
+// links, bounded by Arena::kMaxNodes so deep JS-constructed trees never
+// consume native C++ stack frames per level.
+Node* FindById(Node* root, const char* id)
+{
+    if (!root || !id)
+        return nullptr;
+    u32 guard = 0;
+    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
         if (c->kind == NodeKind::Element)
         {
@@ -182,27 +195,25 @@ Node* FindById(Node* n, const char* id, u32 depth)
             if (cid && duetos::core::StrEqual(cid, id))
                 return c;
         }
-        Node* hit = FindById(c, id, depth + 1);
-        if (hit)
-            return hit;
     }
     return nullptr;
 }
 
-// Recursive tag collection into a flat list (snapshot, document order).
-void CollectByTag(Node* n, const char* tag, Node** out, u32 cap, u32& count, u32 depth)
+// Iterative tag collection into a flat list (snapshot, document order).
+void CollectByTag(Node* root, const char* tag, Node** out, u32 cap, u32& count)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (!root || !tag)
         return;
-    for (Node* c = n->firstChild; c; c = c->nextSibling)
+    const bool all = (tag[0] == '*' && tag[1] == '\0');
+    u32 guard = 0;
+    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
-        if (c->kind == NodeKind::Element && c->tag && duetos::core::StrEqual(c->tag, tag))
+        if (c->kind == NodeKind::Element && (all || (c->tag && duetos::core::StrEqual(c->tag, tag))))
         {
             if (count < cap)
                 out[count] = c;
             ++count;
         }
-        CollectByTag(c, tag, out, cap, count, depth + 1);
     }
 }
 
@@ -237,11 +248,14 @@ bool TokenListHas(const char* list, const char* tok, u32 tokLen)
     return false;
 }
 
-// Recursive class collection into a flat list (snapshot, document order).
-void CollectByClass(Node* n, const char* cls, Node** out, u32 cap, u32& count)
+// Iterative class collection into a flat list (snapshot, document order).
+void CollectByClass(Node* root, const char* cls, Node** out, u32 cap, u32& count)
 {
+    if (!root || !cls)
+        return;
     u32 ln = Slen(cls);
-    for (Node* c = n->firstChild; c; c = c->nextSibling)
+    u32 guard = 0;
+    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
         if (c->kind == NodeKind::Element && TokenListHas(c->GetAttr("class"), cls, ln))
         {
@@ -249,160 +263,89 @@ void CollectByClass(Node* n, const char* cls, Node** out, u32 cap, u32& count)
                 out[count] = c;
             ++count;
         }
-        CollectByClass(c, cls, out, cap, count);
     }
 }
 
 // ---------------------------------------------------------------------------
-// querySelector / querySelectorAll selector matching.
-//
-// GAP: the CSS selector engine (kernel/web/css.cpp) keeps its selector
-// PARSE + Matches()/MatchesCompound() entry points in an anonymous
-// namespace — they are NOT reachable through css.h's public API
-// (ParseStyleSheet / ComputeStyles / ParseColor / ParseLength only). So
-// these query methods cannot reuse it without a new public css entry
-// point (see js_dom.h GAP note + the final report). They support a
-// single compound of tag / .class / #id (in any combination, e.g.
-// `li.active`, `div#main`) and `*`; descendant combinators, attribute
-// selectors, pseudo-classes, and selector lists are GAP — revisit once
-// css.h exports a `ParseSelector` + `Matches(SimpleSelector*, Node*)`.
+// querySelector / querySelectorAll / matches / closest selector matching,
+// backed by the full CSS selector engine in kernel/web/css.{h,cpp}
+// (ParseSelector + MatchesSelector).
 // ---------------------------------------------------------------------------
 
-// One compound selector parsed out of a query string.
-struct LiteSelector
+// First descendant of `root` matching CSS selector list `sel` (document order), or null.
+Node* QueryFindFirst(Node* root, const char* sel, u32 selLen)
 {
-    bool universal = false;
-    char tag[64] = {}; // lowercased; empty == no type constraint
-    char id[64] = {};  // bare id (no '#'); empty == none
-    char cls[64] = {}; // bare class (no '.'); empty == none
-    bool valid = false;
-};
-
-void LiteCopyLower(char* dst, u32 cap, const char* src, u32 len)
-{
-    u32 m = len < cap - 1 ? len : cap - 1;
-    for (u32 i = 0; i < m; ++i)
-    {
-        char ch = src[i];
-        dst[i] = (ch >= 'A' && ch <= 'Z') ? char(ch + 32) : ch;
-    }
-    dst[m] = '\0';
-}
-
-// Parse one compound selector. Leading run is the type (or '*'); '.' and
-// '#' introduce class/id tokens. Whitespace ends parsing (no descendant
-// combinator support — only the first compound is honored). `id` keeps
-// the author's case (ids are case-sensitive); tag/class are lowercased
-// to match the parser's lowercased tags / the token compare.
-LiteSelector ParseLiteSelector(const char* sel, u32 len)
-{
-    LiteSelector ls{};
-    u32 i = 0;
-    while (i < len && (sel[i] == ' ' || sel[i] == '\t' || sel[i] == '\n'))
-        ++i;
-    // Leading type / universal (anything before the first . or #).
-    u32 typeStart = i;
-    while (i < len && sel[i] != '.' && sel[i] != '#' && sel[i] != ' ' && sel[i] != '\t' && sel[i] != '\n')
-        ++i;
-    u32 typeLen = i - typeStart;
-    if (typeLen == 1 && sel[typeStart] == '*')
-        ls.universal = true;
-    else if (typeLen > 0)
-        LiteCopyLower(ls.tag, sizeof(ls.tag), sel + typeStart, typeLen);
-    // Trailing .class / #id tokens (single of each supported).
-    while (i < len && sel[i] != ' ' && sel[i] != '\t' && sel[i] != '\n')
-    {
-        char kind = sel[i++];
-        u32 tokStart = i;
-        while (i < len && sel[i] != '.' && sel[i] != '#' && sel[i] != ' ' && sel[i] != '\t' && sel[i] != '\n')
-            ++i;
-        u32 tokLen = i - tokStart;
-        if (tokLen == 0)
-            return ls; // dangling '.'/'#' — invalid
-        if (kind == '#')
-        {
-            u32 m = tokLen < sizeof(ls.id) - 1 ? tokLen : u32(sizeof(ls.id) - 1);
-            for (u32 k = 0; k < m; ++k)
-                ls.id[k] = sel[tokStart + k];
-            ls.id[m] = '\0';
-        }
-        else // '.'
-        {
-            LiteCopyLower(ls.cls, sizeof(ls.cls), sel + tokStart, tokLen);
-        }
-    }
-    ls.valid = ls.universal || ls.tag[0] || ls.id[0] || ls.cls[0];
-    return ls;
-}
-
-// Test one element against a parsed compound selector.
-bool LiteMatch(const Node* el, const LiteSelector& ls)
-{
-    if (el->kind != NodeKind::Element)
-        return false;
-    if (!ls.universal && ls.tag[0])
-        if (!el->tag || !duetos::core::StrEqual(el->tag, ls.tag))
-            return false;
-    if (ls.id[0])
-    {
-        const char* elId = el->GetAttr("id");
-        if (!elId || !duetos::core::StrEqual(elId, ls.id))
-            return false;
-    }
-    if (ls.cls[0] && !TokenListHas(el->GetAttr("class"), ls.cls, Slen(ls.cls)))
-        return false;
-    return true;
-}
-
-// First descendant of `root` matching `ls` (document order), or null.
-Node* LiteFindFirst(Node* root, const LiteSelector& ls, u32 depth)
-{
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (!root || !sel || selLen == 0)
         return nullptr;
-    for (Node* c = root->firstChild; c; c = c->nextSibling)
+    u8 selBuf[2048];
+    Arena selArena(selBuf, sizeof(selBuf));
+    SimpleSelector* parsed = ParseSelector(sel, selLen, selArena);
+    if (!parsed)
+        return nullptr;
+    u32 guard = 0;
+    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
-        if (LiteMatch(c, ls))
+        if (c->kind == NodeKind::Element && MatchesSelector(parsed, c))
             return c;
-        Node* hit = LiteFindFirst(c, ls, depth + 1);
-        if (hit)
-            return hit;
     }
     return nullptr;
 }
 
-// Collect every descendant of `root` matching `ls` (snapshot, doc order).
-void LiteCollect(Node* root, const LiteSelector& ls, Node** out, u32 cap, u32& count, u32 depth)
+// Collect every descendant of `root` matching CSS selector list `sel` (snapshot, doc order).
+void QueryCollect(Node* root, const char* sel, u32 selLen, Node** out, u32 cap, u32& count)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (!root || !sel || selLen == 0)
         return;
-    for (Node* c = root->firstChild; c; c = c->nextSibling)
+    u8 selBuf[2048];
+    Arena selArena(selBuf, sizeof(selBuf));
+    SimpleSelector* parsed = ParseSelector(sel, selLen, selArena);
+    if (!parsed)
+        return;
+    u32 guard = 0;
+    for (Node* c = NextInSubtree(root, root); c && guard < Arena::kMaxNodes; c = NextInSubtree(root, c), ++guard)
     {
-        if (LiteMatch(c, ls))
+        if (c->kind == NodeKind::Element && MatchesSelector(parsed, c))
         {
             if (count < cap)
                 out[count] = c;
             ++count;
         }
-        LiteCollect(c, ls, out, cap, count, depth + 1);
     }
 }
 
-// Set or replace an attribute on an element (DOM-arena strings).
+// Set or replace an attribute on an element (DOM-arena strings). Reuses
+// the existing Attr node and overwrites `a->value` in place when the new
+// value fits within the existing allocation, avoiding arena growth across
+// repeated click/event updates.
 bool SetAttribute(DomCtx& ctx, Node* el, const char* name, u32 nameLen, const char* val, u32 valLen)
 {
-    const char* nameZ = ctx.dom->CopyString(name, nameLen);
-    const char* valZ = ctx.dom->CopyString(val, valLen);
-    if (!nameZ || !valZ)
-        return false;
     for (Attr* a = el->attrs; a; a = a->next)
     {
-        if (a->name && duetos::core::StrEqual(a->name, nameZ))
+        if (a->name && Slen(a->name) == nameLen && KeyIs(a->name, nameLen, name))
         {
+            const u32 oldLen = Slen(a->value);
+            if (a->value && valLen <= oldLen && (oldLen > 0 || valLen == 0))
+            {
+                char* dst = const_cast<char*>(a->value);
+                for (u32 i = 0; i < valLen; ++i)
+                    dst[i] = val[i];
+                if (oldLen > 0)
+                    dst[valLen] = '\0';
+                ctx.domMutated = true;
+                return true;
+            }
+            const char* valZ = ctx.dom->CopyString(val, valLen);
+            if (!valZ)
+                return false;
             a->value = valZ;
             ctx.domMutated = true;
             return true;
         }
     }
+    const char* nameZ = ctx.dom->CopyString(name, nameLen);
+    const char* valZ = ctx.dom->CopyString(val, valLen);
+    if (!nameZ || !valZ)
+        return false;
     Attr* a = ctx.dom->AllocAttr();
     if (!a)
         return false;
@@ -571,9 +514,33 @@ void ClearChildren(Node* el)
 }
 
 // Replace all children of `el` with a single Text node carrying `text`
-// (textContent setter).
+// (textContent setter). If `el` already has a single Text child, reuses
+// that node (and overwrites `t->text` in place when `len <= Slen(t->text)`).
 bool SetTextContent(DomCtx& ctx, Node* el, const char* text, u32 len)
 {
+    if (!el)
+        return false;
+    if (el->firstChild && el->firstChild == el->lastChild && el->firstChild->kind == NodeKind::Text)
+    {
+        Node* t = el->firstChild;
+        const u32 oldLen = Slen(t->text);
+        if (t->text && len <= oldLen && (oldLen > 0 || len == 0))
+        {
+            char* dst = const_cast<char*>(t->text);
+            for (u32 i = 0; i < len; ++i)
+                dst[i] = text[i];
+            if (oldLen > 0)
+                dst[len] = '\0';
+            ctx.domMutated = true;
+            return true;
+        }
+        const char* textZ = ctx.dom->CopyString(text, len);
+        if (!textZ)
+            return false;
+        t->text = textZ;
+        ctx.domMutated = true;
+        return true;
+    }
     Node* t = MakeTextNode(ctx, text, len);
     if (!t)
         return false;
@@ -626,53 +593,66 @@ void SerOut(char* out, u32 cap, u32& o, const char* s, u32 n)
         out[o++] = s[i];
 }
 
-void SerializeChildren(const Node* el, char* out, u32 cap, u32& o, u32 depth);
-
-// The `o < cap` truncation in SerOut bounds the OUTPUT, not the descent:
-// once the buffer is full SerOut silently drops bytes while this pair keeps
-// recursing to the bottom of the tree. Depth is bounded only by
-// Arena::kMaxNodes (4096) on a JS-built chain, so guard the native stack.
-// GAP: a subtree below the depth guard is omitted from the serialization —
-// innerHTML returns a truncated string rather than faulting the box.
-void SerializeNode(const Node* n, char* out, u32 cap, u32& o, u32 depth)
+// Iterative HTML serializer over `root`'s descendants using intrusive
+// firstChild / nextSibling / parent links. Consumes O(1) native stack
+// regardless of tree depth.
+void SerializeChildren(const Node* root, char* out, u32 cap, u32& o)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    if (!root || !root->firstChild)
         return;
-    if (n->kind == NodeKind::Text)
+    const Node* cur = root->firstChild;
+    u32 guard = 0;
+    while (cur && cur != root && guard < Arena::kMaxNodes * 2)
     {
-        SerOut(out, cap, o, n->text ? n->text : "", Slen(n->text));
-        return;
+        ++guard;
+        if (cur->kind == NodeKind::Text)
+        {
+            SerOut(out, cap, o, cur->text ? cur->text : "", Slen(cur->text));
+        }
+        else if (cur->kind == NodeKind::Comment)
+        {
+            SerOut(out, cap, o, "<!--", 4);
+            SerOut(out, cap, o, cur->text ? cur->text : "", Slen(cur->text));
+            SerOut(out, cap, o, "-->", 3);
+        }
+        else if (cur->kind == NodeKind::Element)
+        {
+            SerOut(out, cap, o, "<", 1);
+            SerOut(out, cap, o, cur->tag, Slen(cur->tag));
+            for (const Attr* a = cur->attrs; a; a = a->next)
+            {
+                SerOut(out, cap, o, " ", 1);
+                SerOut(out, cap, o, a->name, Slen(a->name));
+                SerOut(out, cap, o, "=\"", 2);
+                SerOut(out, cap, o, a->value ? a->value : "", Slen(a->value));
+                SerOut(out, cap, o, "\"", 1);
+            }
+            SerOut(out, cap, o, ">", 1);
+            if (cur->firstChild)
+            {
+                cur = cur->firstChild;
+                continue;
+            }
+            SerOut(out, cap, o, "</", 2);
+            SerOut(out, cap, o, cur->tag, Slen(cur->tag));
+            SerOut(out, cap, o, ">", 1);
+        }
+        while (cur && cur != root)
+        {
+            if (cur->nextSibling)
+            {
+                cur = cur->nextSibling;
+                break;
+            }
+            cur = cur->parent;
+            if (cur && cur != root && cur->kind == NodeKind::Element)
+            {
+                SerOut(out, cap, o, "</", 2);
+                SerOut(out, cap, o, cur->tag, Slen(cur->tag));
+                SerOut(out, cap, o, ">", 1);
+            }
+        }
     }
-    if (n->kind == NodeKind::Comment)
-    {
-        SerOut(out, cap, o, "<!--", 4);
-        SerOut(out, cap, o, n->text ? n->text : "", Slen(n->text));
-        SerOut(out, cap, o, "-->", 3);
-        return;
-    }
-    if (n->kind != NodeKind::Element)
-        return;
-    SerOut(out, cap, o, "<", 1);
-    SerOut(out, cap, o, n->tag, Slen(n->tag));
-    for (const Attr* a = n->attrs; a; a = a->next)
-    {
-        SerOut(out, cap, o, " ", 1);
-        SerOut(out, cap, o, a->name, Slen(a->name));
-        SerOut(out, cap, o, "=\"", 2);
-        SerOut(out, cap, o, a->value ? a->value : "", Slen(a->value));
-        SerOut(out, cap, o, "\"", 1);
-    }
-    SerOut(out, cap, o, ">", 1);
-    SerializeChildren(n, out, cap, o, depth + 1);
-    SerOut(out, cap, o, "</", 2);
-    SerOut(out, cap, o, n->tag, Slen(n->tag));
-    SerOut(out, cap, o, ">", 1);
-}
-
-void SerializeChildren(const Node* el, char* out, u32 cap, u32& o, u32 depth)
-{
-    for (const Node* c = el->firstChild; c; c = c->nextSibling)
-        SerializeNode(c, out, cap, o, depth);
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +786,7 @@ Result<JsValue> MAppendChild(Interp&, const JsValue& recv, const JsValue* args, 
     // JS error rather than silently no-op'ing, matching the spec's throw.
     if (!AppendChild(parent->node, child->node))
         return Err{ErrorCode::BadState};
+    parent->ctx->domMutated = true;
     return args[0]; // DOM appendChild returns the appended node
 }
 
@@ -817,7 +798,184 @@ Result<JsValue> MRemoveChild(Interp&, const JsValue& recv, const JsValue* args, 
         return Err{ErrorCode::BadState};
     if (!RemoveChild(parent->node, child->node))
         return Err{ErrorCode::NotFound};
+    parent->ctx->domMutated = true;
     return args[0];
+}
+
+bool InsertBefore(Node* parent, Node* child, Node* ref)
+{
+    if (!ref)
+        return AppendChild(parent, child);
+    if (!parent || !child || parent == child || ref->parent != parent)
+        return false;
+    if (child == ref)
+        return true;
+    u32 hops = 0;
+    for (Node* a = parent; a != nullptr; a = a->parent)
+    {
+        if (a == child || ++hops > Arena::kMaxNodes)
+            return false;
+    }
+    if (child->parent)
+        RemoveChild(child->parent, child);
+    Node* prev = nullptr;
+    for (Node* c = parent->firstChild; c; prev = c, c = c->nextSibling)
+    {
+        if (c == ref)
+        {
+            child->parent = parent;
+            child->nextSibling = ref;
+            if (prev)
+                prev->nextSibling = child;
+            else
+                parent->firstChild = child;
+            return true;
+        }
+    }
+    return false;
+}
+
+Result<JsValue> MInsertBefore(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* parent = BindOf(recv);
+    NodeBind* child = BindOf(ArgOr(args, argc, 0));
+    if (!parent || !child)
+        return Err{ErrorCode::BadState};
+    JsValue refVal = ArgOr(args, argc, 1);
+    Node* refNode = nullptr;
+    if (refVal.type != JsType::Null && refVal.type != JsType::Undefined)
+    {
+        NodeBind* rb = BindOf(refVal);
+        if (!rb)
+            return Err{ErrorCode::BadState};
+        refNode = rb->node;
+    }
+    if (!InsertBefore(parent->node, child->node, refNode))
+        return Err{ErrorCode::BadState};
+    parent->ctx->domMutated = true;
+    return args[0];
+}
+
+Result<JsValue> MReplaceChild(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* parent = BindOf(recv);
+    NodeBind* newChild = BindOf(ArgOr(args, argc, 0));
+    NodeBind* oldChild = BindOf(ArgOr(args, argc, 1));
+    if (!parent || !newChild || !oldChild)
+        return Err{ErrorCode::BadState};
+    if (oldChild->node->parent != parent->node)
+        return Err{ErrorCode::NotFound};
+    if (newChild->node == oldChild->node)
+        return args[1];
+    if (!InsertBefore(parent->node, newChild->node, oldChild->node))
+        return Err{ErrorCode::BadState};
+    RemoveChild(parent->node, oldChild->node);
+    parent->ctx->domMutated = true;
+    return args[1];
+}
+
+Result<JsValue> MRemove(Interp&, const JsValue& recv, const JsValue*, u32, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb || !nb->node->parent)
+        return JsValue::Undefined();
+    if (RemoveChild(nb->node->parent, nb->node))
+        nb->ctx->domMutated = true;
+    return JsValue::Undefined();
+}
+
+Node* CloneSingleNode(DomCtx& ctx, const Node* src)
+{
+    if (!src)
+        return nullptr;
+    if (src->kind == NodeKind::Text)
+        return MakeTextNode(ctx, src->text ? src->text : "", Slen(src->text));
+    if (src->kind == NodeKind::Comment)
+    {
+        Node* n = ctx.dom->AllocNode();
+        if (!n)
+            return nullptr;
+        n->kind = NodeKind::Comment;
+        n->text = ctx.dom->CopyString(src->text ? src->text : "", Slen(src->text));
+        return n->text ? n : nullptr;
+    }
+    if (src->kind != NodeKind::Element)
+        return nullptr;
+    Node* el = MakeElement(ctx, src->tag ? src->tag : "", Slen(src->tag));
+    if (!el)
+        return nullptr;
+    for (const Attr* a = src->attrs; a; a = a->next)
+    {
+        if (a->name)
+            SetAttribute(ctx, el, a->name, Slen(a->name), a->value ? a->value : "", Slen(a->value));
+    }
+    return el;
+}
+
+Result<JsValue> MCloneNode(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb)
+        return JsValue::Null();
+    const bool deep = js::ToBoolean(ArgOr(args, argc, 0));
+    const bool prevDirty = nb->ctx->domMutated;
+    Node* rootClone = CloneSingleNode(*nb->ctx, nb->node);
+    if (!rootClone)
+        return Err{ErrorCode::OutOfMemory};
+    if (deep && nb->node->firstChild)
+    {
+        // Iterative clone walk tracking current source node and current clone parent.
+        const Node* curSrc = nb->node->firstChild;
+        Node* curDstParent = rootClone;
+        u32 guard = 0;
+        while (curSrc && curSrc != nb->node && guard < Arena::kMaxNodes * 2)
+        {
+            ++guard;
+            Node* c = CloneSingleNode(*nb->ctx, curSrc);
+            if (!c)
+                break;
+            AppendChild(curDstParent, c);
+            if (curSrc->firstChild)
+            {
+                curSrc = curSrc->firstChild;
+                curDstParent = c;
+                continue;
+            }
+            while (curSrc && curSrc != nb->node)
+            {
+                if (curSrc->nextSibling)
+                {
+                    curSrc = curSrc->nextSibling;
+                    break;
+                }
+                curSrc = curSrc->parent;
+                if (curDstParent)
+                    curDstParent = curDstParent->parent;
+            }
+        }
+    }
+    nb->ctx->domMutated = prevDirty;
+    return WrapNode(*nb->ctx, rootClone);
+}
+
+Result<JsValue> MContains(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb)
+        return JsValue::Bool(false);
+    JsValue otherVal = ArgOr(args, argc, 0);
+    if (otherVal.type == JsType::Null || otherVal.type == JsType::Undefined)
+        return JsValue::Bool(false);
+    NodeBind* ob = BindOf(otherVal);
+    if (!ob)
+        return JsValue::Bool(false);
+    u32 hops = 0;
+    for (Node* cur = ob->node; cur && hops <= Arena::kMaxNodes; cur = cur->parent, ++hops)
+    {
+        if (cur == nb->node)
+            return JsValue::Bool(true);
+    }
+    return JsValue::Bool(false);
 }
 
 // ---- element-scoped query methods (subtree rooted at the receiver) ----
@@ -827,12 +985,9 @@ Result<JsValue> MQuerySelector(Interp&, const JsValue& recv, const JsValue* args
     NodeBind* nb = BindOf(recv);
     if (!nb)
         return JsValue::Null();
-    char sel[128];
+    char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    LiteSelector ls = ParseLiteSelector(sel, sl);
-    if (!ls.valid)
-        return JsValue::Null();
-    return WrapNode(*nb->ctx, LiteFindFirst(nb->node, ls, 0));
+    return WrapNode(*nb->ctx, QueryFindFirst(nb->node, sel, sl));
 }
 
 Result<JsValue> MQuerySelectorAll(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
@@ -840,15 +995,49 @@ Result<JsValue> MQuerySelectorAll(Interp&, const JsValue& recv, const JsValue* a
     NodeBind* nb = BindOf(recv);
     if (!nb)
         return JsValue::Undefined();
-    char sel[128];
+    char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    LiteSelector ls = ParseLiteSelector(sel, sl);
     Node* hits[256];
     u32 count = 0;
-    if (ls.valid)
-        LiteCollect(nb->node, ls, hits, 256, count, 0);
+    QueryCollect(nb->node, sel, sl, hits, 256, count);
     u32 n = count < 256 ? count : 256;
     return WrapNodeList(*nb->ctx, hits, n);
+}
+
+Result<JsValue> MMatches(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb || nb->node->kind != NodeKind::Element)
+        return JsValue::Bool(false);
+    char sel[256];
+    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    u8 selBuf[2048];
+    Arena selArena(selBuf, sizeof(selBuf));
+    return JsValue::Bool(MatchesSelectorList(sel, sl, nb->node, selArena));
+}
+
+Result<JsValue> MClosest(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb || nb->node->kind != NodeKind::Element)
+        return JsValue::Null();
+    char sel[256];
+    u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
+    if (sl == 0)
+        return JsValue::Null();
+    u8 selBuf[2048];
+    Arena selArena(selBuf, sizeof(selBuf));
+    SimpleSelector* parsed = ParseSelector(sel, sl, selArena);
+    if (!parsed)
+        return JsValue::Null();
+    u32 hops = 0;
+    for (Node* cur = nb->node; cur && cur->kind == NodeKind::Element && hops <= Arena::kMaxNodes;
+         cur = cur->parent, ++hops)
+    {
+        if (MatchesSelector(parsed, cur))
+            return WrapNode(*nb->ctx, cur);
+    }
+    return JsValue::Null();
 }
 
 Result<JsValue> MGetElementsByTagName(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
@@ -863,18 +1052,7 @@ Result<JsValue> MGetElementsByTagName(Interp&, const JsValue& recv, const JsValu
             tag[i] = char(tag[i] + 32);
     Node* hits[256];
     u32 count = 0;
-    // '*' collects all descendant elements (mirror querySelectorAll('*')).
-    if (tl == 1 && tag[0] == '*')
-    {
-        LiteSelector ls{};
-        ls.universal = true;
-        ls.valid = true;
-        LiteCollect(nb->node, ls, hits, 256, count, 0);
-    }
-    else
-    {
-        CollectByTag(nb->node, tag, hits, 256, count, 0);
-    }
+    CollectByTag(nb->node, tag, hits, 256, count);
     u32 n = count < 256 ? count : 256;
     return WrapNodeList(*nb->ctx, hits, n);
 }
@@ -894,13 +1072,8 @@ Result<JsValue> MGetElementsByClassName(Interp&, const JsValue& recv, const JsVa
 }
 
 // ---------------------------------------------------------------------------
-// element.classList — a small live token-list facade over the `class`
-// attribute. add/remove/toggle rewrite the attribute through SetAttribute
-// (DOM-arena copy); contains tests membership. The receiver of each
-// method is the classList object itself, whose hostData is the OWNING
-// element's NodeBind (set up in MakeClassList), so mutations land on the
-// real element. GAP: no `replace`, no `item(i)`, no iterable/length —
-// the three mutators + contains cover the scripting need here.
+// element.classList — live token-list facade over the `class` attribute.
+// Supports add / remove / contains / toggle / replace / item(i) / length.
 // ---------------------------------------------------------------------------
 
 // Rebuild a `class` attribute from the element's current tokens, with one
@@ -1003,9 +1176,118 @@ Result<JsValue> MClassListToggle(Interp&, const JsValue& recv, const JsValue* ar
     return JsValue::Bool(add);
 }
 
+Result<JsValue> MClassListReplace(Interp&, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb || nb->node->kind != NodeKind::Element)
+        return JsValue::Bool(false);
+    char oldTok[128];
+    char newTok[128];
+    u32 oldLen = ValToCStr(ArgOr(args, argc, 0), oldTok, sizeof(oldTok));
+    u32 newLen = ValToCStr(ArgOr(args, argc, 1), newTok, sizeof(newTok));
+    if (oldLen == 0 || newLen == 0)
+        return JsValue::Bool(false);
+
+    const char* cur = nb->node->GetAttr("class");
+    if (!TokenListHas(cur, oldTok, oldLen))
+        return JsValue::Bool(false);
+
+    char buf[1024];
+    u32 o = 0;
+    u32 total = Slen(cur);
+    u32 i = 0;
+    bool emittedNew = false;
+    while (i < total)
+    {
+        while (i < total && (cur[i] == ' ' || cur[i] == '\t' || cur[i] == '\n'))
+            ++i;
+        u32 s = i;
+        while (i < total && cur[i] != ' ' && cur[i] != '\t' && cur[i] != '\n')
+            ++i;
+        u32 wl = i - s;
+        if (wl == 0)
+            continue;
+        bool isOld = (wl == oldLen);
+        for (u32 k = 0; isOld && k < oldLen; ++k)
+            if (cur[s + k] != oldTok[k])
+                isOld = false;
+        bool isNew = (wl == newLen);
+        for (u32 k = 0; isNew && k < newLen; ++k)
+            if (cur[s + k] != newTok[k])
+                isNew = false;
+
+        if (isOld || isNew)
+        {
+            if (emittedNew)
+                continue;
+            emittedNew = true;
+            if (o > 0 && o < sizeof(buf))
+                buf[o++] = ' ';
+            for (u32 k = 0; k < newLen && o < sizeof(buf); ++k)
+                buf[o++] = newTok[k];
+        }
+        else
+        {
+            if (o > 0 && o < sizeof(buf))
+                buf[o++] = ' ';
+            for (u32 k = 0; k < wl && o < sizeof(buf); ++k)
+                buf[o++] = cur[s + k];
+        }
+    }
+    SetAttribute(*nb->ctx, nb->node, "class", 5, buf, o);
+    return JsValue::Bool(true);
+}
+
+Result<JsValue> MClassListItem(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, void*)
+{
+    NodeBind* nb = BindOf(recv);
+    if (!nb)
+        return JsValue::Null();
+    i64 idxI = 0;
+    if (!js::NumberAsI64(ArgOr(args, argc, 0), idxI) || idxI < 0)
+        return JsValue::Null();
+    u32 targetIdx = static_cast<u32>(idxI);
+    const char* cur = nb->node->GetAttr("class");
+    u32 total = Slen(cur);
+    u32 i = 0;
+    u32 curIdx = 0;
+    while (i < total)
+    {
+        while (i < total && (cur[i] == ' ' || cur[i] == '\t' || cur[i] == '\n'))
+            ++i;
+        u32 s = i;
+        while (i < total && cur[i] != ' ' && cur[i] != '\t' && cur[i] != '\n')
+            ++i;
+        u32 wl = i - s;
+        if (wl == 0)
+            continue;
+        if (curIdx == targetIdx)
+            return JsValue::Str(js::MakeString(I.arena, cur + s, wl));
+        ++curIdx;
+    }
+    return JsValue::Null();
+}
+
+u32 ClassListCount(const char* cur)
+{
+    u32 total = Slen(cur);
+    u32 i = 0;
+    u32 count = 0;
+    while (i < total)
+    {
+        while (i < total && (cur[i] == ' ' || cur[i] == '\t' || cur[i] == '\n'))
+            ++i;
+        u32 s = i;
+        while (i < total && cur[i] != ' ' && cur[i] != '\t' && cur[i] != '\n')
+            ++i;
+        if (i > s)
+            ++count;
+    }
+    return count;
+}
+
 // Build the classList host object. Its hostData is the SAME NodeBind as
-// the owning element (so its methods operate on that element); its
-// hostGet exposes only the four classList methods.
+// the owning element (so its methods operate on that element).
 Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 keyLen);
 
 JsValue MakeClassList(DomCtx& ctx, NodeBind* owner)
@@ -1032,6 +1314,12 @@ Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 k
         return Method(ctx, MClassListContains, "contains");
     if (KeyIs(key, keyLen, "toggle"))
         return Method(ctx, MClassListToggle, "toggle");
+    if (KeyIs(key, keyLen, "replace"))
+        return Method(ctx, MClassListReplace, "replace");
+    if (KeyIs(key, keyLen, "item"))
+        return Method(ctx, MClassListItem, "item");
+    if (KeyIs(key, keyLen, "length"))
+        return JsValue::Int(static_cast<i64>(ClassListCount(nb->node->GetAttr("class"))));
     return JsValue::Undefined();
 }
 
@@ -1051,24 +1339,13 @@ Result<JsValue> ClassListHostGet(Interp&, JsObject* self, const char* key, u32 k
 // runaway recursion; we add no C++ recursion per listener beyond that
 // single call.
 //
-// GAP: `passive: true` is accepted and stored but NOT enforced — a passive
-//   listener can still call preventDefault() and it takes effect (the spec
-//   says it must be ignored). Event delegation works through normal
-//   bubbling but matchesSelector-style delegation helpers and the full
-//   Event/UIEvent/MouseEvent property surface remain out of scope.
-// Real user input is routed: a window-manager mouse click reaches page
-//   listeners through the retained JsDomContext (see the retained-context
-//   section at the bottom of this file), which keeps the DomCtx + listeners
-//   alive across the run→dispatch gap. The browser app creates the context
-//   at render, RunScripts() each page <script> into it (registering
-//   listeners), and on a WM click translates the hit layout box back to its
-//   Node and calls JsDomContextDispatchClick(ctx, node) — the live path is
-//   boot_tasks.cpp (compositor) → BrowserMouseInput → ScreenToDoc →
-//   BrowserHitTestNode → JsDomContextDispatchClick.
-// GAP: only "click" is delivered to page listeners. mousedown/mouseup/
-//   mousemove and keyboard events (keydown/keyup) are not yet routed to the
-//   page DOM (mousemove reaches only the browser chrome); revisit when a
-//   page needs them.
+// `passive: true` is enforced: calling preventDefault() inside a passive
+//   listener is ignored per the DOM specification. Event delegation works
+//   through normal bubbling paired with element.matches() / element.closest().
+// Real user input is routed: window-manager mouse (mousedown/mouseup/click)
+//   and keyboard (keydown) events reach page listeners through the retained
+//   JsDomContext (JsDomContextDispatchClick / JsDomContextDispatchEvent /
+//   JsDomContextDispatchKey).
 // ---------------------------------------------------------------------------
 
 // Per-dispatch event state, backing the JS event host object. Lives on
@@ -1078,16 +1355,22 @@ struct EventState
 {
     DomCtx* ctx = nullptr;
     Node* target = nullptr;
+    Node* currentTarget = nullptr;
     const char* type = nullptr; // JS-arena copy
+    const char* key = nullptr;  // JS-arena copy for keyboard events
+    u32 keyCode = 0;
+    bool bubbles = true;
     bool defaultPrevented = false;
     bool propagationStopped = false;
+    bool inPassiveListener = false;
 };
 
 Result<JsValue> MEventPreventDefault(Interp&, const JsValue& recv, const JsValue*, u32, void*)
 {
     if (recv.type == JsType::Object && recv.as.obj)
         if (auto* ev = static_cast<EventState*>(recv.as.obj->hostData))
-            ev->defaultPrevented = true;
+            if (!ev->inPassiveListener)
+                ev->defaultPrevented = true;
     return JsValue::Undefined();
 }
 
@@ -1099,8 +1382,9 @@ Result<JsValue> MEventStopPropagation(Interp&, const JsValue& recv, const JsValu
     return JsValue::Undefined();
 }
 
-// hostGet for the event object: type / target / defaultPrevented as
-// properties, preventDefault / stopPropagation as bound methods.
+// hostGet for the event object: type / target / currentTarget /
+// defaultPrevented / bubbles / key / keyCode as properties,
+// preventDefault / stopPropagation as bound methods.
 Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen)
 {
     auto* ev = static_cast<EventState*>(self->hostData);
@@ -1110,8 +1394,16 @@ Result<JsValue> EventHostGet(Interp& I, JsObject* self, const char* key, u32 key
         return JsValue::Str(js::MakeString(I.arena, ev->type ? ev->type : "", Slen(ev->type)));
     if (KeyIs(key, keyLen, "target"))
         return WrapNode(*ev->ctx, ev->target);
+    if (KeyIs(key, keyLen, "currentTarget"))
+        return WrapNode(*ev->ctx, ev->currentTarget ? ev->currentTarget : ev->target);
     if (KeyIs(key, keyLen, "defaultPrevented"))
         return JsValue::Bool(ev->defaultPrevented);
+    if (KeyIs(key, keyLen, "bubbles"))
+        return JsValue::Bool(ev->bubbles);
+    if (KeyIs(key, keyLen, "key"))
+        return JsValue::Str(js::MakeString(I.arena, ev->key ? ev->key : "", Slen(ev->key)));
+    if (KeyIs(key, keyLen, "keyCode"))
+        return JsValue::Int(static_cast<i64>(ev->keyCode));
     if (KeyIs(key, keyLen, "preventDefault"))
         return Method(*ev->ctx, MEventPreventDefault, "preventDefault");
     if (KeyIs(key, keyLen, "stopPropagation"))
@@ -1183,6 +1475,7 @@ Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type,
                            const JsValue& eventVal, EventState* ev)
 {
     JsValue recv = WrapNode(ctx, node);
+    ev->currentTarget = node;
     u32 snap = ctx.listenerCount;
     for (u32 i = 0; i < snap; ++i)
     {
@@ -1190,33 +1483,22 @@ Result<void> FireNodePhase(Interp& I, DomCtx& ctx, Node* node, const char* type,
         if (!l.live || l.node != node || l.capture != wantCapture || !l.type || !duetos::core::StrEqual(l.type, type))
             continue;
         js::JsFunction* fn = l.fn;
+        const bool isPassive = l.passive;
         if (l.once)
             l.live = false; // remove-before-invoke: a once listener fires exactly once
-        JS_TRY(InvokeListener(I, fn, eventVal, recv));
+        const bool prevPassive = ev->inPassiveListener;
+        ev->inPassiveListener = isPassive;
+        Result<void> callRes = InvokeListener(I, fn, eventVal, recv);
+        ev->inPassiveListener = prevPassive;
+        JS_TRY(callRes);
         if (ev->propagationStopped)
             break;
     }
     return {};
 }
 
-// Dispatch `type` to `target` in two phases: a CAPTURE phase walking the
-// ancestor chain from the OUTERMOST ancestor down toward (but not
-// including) the target, then a BUBBLE phase from the target up to the
-// root. Capture-phase listeners fire only in the first walk; default
-// listeners fire only in the second. The target node itself participates in
-// the bubble walk (its non-capture listeners are the "target phase"; a
-// capture listener on the target also fires there per the DOM, which our
-// bubble walk picks up — see below). stopPropagation() halts BOTH phases.
-//
-// The ancestor chain is materialized once into a bounded buffer (the DOM
-// is shallow in practice; if it exceeds the buffer we cap the captured
-// ancestors — capture phase then starts from the deepest captured ancestor,
-// a graceful degradation rather than a fault).
-//
-// `defaultPrevented` (set by any listener calling preventDefault) is
-// reported back through the out-param so dispatchEvent can return the
-// DOM's "not cancelled" boolean.
-Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* type, bool& outPrevented)
+Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* type, bool& outPrevented,
+                           const char* key = nullptr, u32 keyCode = 0)
 {
     outPrevented = false;
     EventState* ev = ctx.js->New<EventState>();
@@ -1224,7 +1506,10 @@ Result<void> DispatchEvent(Interp& I, DomCtx& ctx, Node* target, const char* typ
         return Err{ErrorCode::OutOfMemory};
     ev->ctx = &ctx;
     ev->target = target;
+    ev->currentTarget = target;
     ev->type = type;
+    ev->key = key;
+    ev->keyCode = keyCode;
     JsValue eventVal = MakeEventObject(ctx, ev);
 
     // Materialize the strict ancestor chain (target's parent up to the
@@ -1323,8 +1608,6 @@ Result<JsValue> MAddEventListener(Interp&, const JsValue& recv, const JsValue* a
     l.live = true;
     l.capture = capture;
     l.once = once;
-    // GAP: passive is recorded but not enforced — preventDefault() from a
-    //   passive listener still takes effect (spec says it must be ignored).
     l.passive = passive;
     return JsValue::Undefined();
 }
@@ -1417,7 +1700,7 @@ Result<JsValue> DGetElementById(Interp&, const JsValue&, const JsValue* args, u3
     DomCtx* ctx = CtxOf(ctxp);
     char id[128];
     ValToCStr(ArgOr(args, argc, 0), id, sizeof(id));
-    Node* hit = FindById(ctx->doc, id, 0);
+    Node* hit = FindById(ctx->doc, id);
     return WrapNode(*ctx, hit); // Null when not found
 }
 
@@ -1431,7 +1714,7 @@ Result<JsValue> DGetElementsByTagName(Interp&, const JsValue&, const JsValue* ar
             tag[i] = char(tag[i] + 32);
     Node* hits[256];
     u32 count = 0;
-    CollectByTag(ctx->doc, tag, hits, 256, count, 0);
+    CollectByTag(ctx->doc, tag, hits, 256, count);
     u32 n = count < 256 ? count : 256;
     return WrapNodeList(*ctx, hits, n);
 }
@@ -1448,31 +1731,26 @@ Result<JsValue> DGetElementsByClassName(Interp&, const JsValue&, const JsValue* 
     return WrapNodeList(*ctx, hits, n);
 }
 
-// querySelector: first descendant matching a single compound selector
-// (tag / .class / #id / *, in combination). GAP: descendant combinators,
-// attribute / pseudo selectors, selector lists — see ParseLiteSelector.
+// querySelector: first descendant matching any CSS selector (including
+// combinators, multi-class, attribute, structural/relational pseudos, and
+// comma-separated selector lists).
 Result<JsValue> DQuerySelector(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
 {
     DomCtx* ctx = CtxOf(ctxp);
-    char sel[128];
+    char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    LiteSelector ls = ParseLiteSelector(sel, sl);
-    if (!ls.valid)
-        return JsValue::Null();
-    return WrapNode(*ctx, LiteFindFirst(ctx->doc, ls, 0));
+    return WrapNode(*ctx, QueryFindFirst(ctx->doc, sel, sl));
 }
 
 // querySelectorAll: a JS array of every descendant matching the selector.
 Result<JsValue> DQuerySelectorAll(Interp&, const JsValue&, const JsValue* args, u32 argc, void* ctxp)
 {
     DomCtx* ctx = CtxOf(ctxp);
-    char sel[128];
+    char sel[256];
     u32 sl = ValToCStr(ArgOr(args, argc, 0), sel, sizeof(sel));
-    LiteSelector ls = ParseLiteSelector(sel, sl);
     Node* hits[256];
     u32 count = 0;
-    if (ls.valid)
-        LiteCollect(ctx->doc, ls, hits, 256, count, 0);
+    QueryCollect(ctx->doc, sel, sl, hits, 256, count);
     u32 n = count < 256 ? count : 256;
     return WrapNodeList(*ctx, hits, n);
 }
@@ -1530,8 +1808,67 @@ Node* DocumentBody(Node* doc)
     }
     Node* hits[1];
     u32 count = 0;
-    CollectByTag(doc, "body", hits, 1, count, 0);
+    CollectByTag(doc, "body", hits, 1, count);
     return count > 0 ? hits[0] : nullptr;
+}
+
+Node* PrevSibling(Node* node)
+{
+    if (!node || !node->parent)
+        return nullptr;
+    Node* prev = nullptr;
+    for (Node* c = node->parent->firstChild; c; prev = c, c = c->nextSibling)
+    {
+        if (c == node)
+            return prev;
+    }
+    return nullptr;
+}
+
+Node* FirstElemChild(Node* node)
+{
+    if (!node)
+        return nullptr;
+    for (Node* c = node->firstChild; c; c = c->nextSibling)
+        if (c->kind == NodeKind::Element)
+            return c;
+    return nullptr;
+}
+
+Node* LastElemChild(Node* node)
+{
+    if (!node)
+        return nullptr;
+    Node* last = nullptr;
+    for (Node* c = node->firstChild; c; c = c->nextSibling)
+        if (c->kind == NodeKind::Element)
+            last = c;
+    return last;
+}
+
+Node* NextElemSibling(Node* node)
+{
+    if (!node)
+        return nullptr;
+    for (Node* c = node->nextSibling; c; c = c->nextSibling)
+        if (c->kind == NodeKind::Element)
+            return c;
+    return nullptr;
+}
+
+Node* PrevElemSibling(Node* node)
+{
+    if (!node || !node->parent)
+        return nullptr;
+    Node* prevEl = nullptr;
+    for (Node* c = node->parent->firstChild; c; c = c->nextSibling)
+    {
+        if (c == node)
+            return prevEl;
+        if (c->kind == NodeKind::Element)
+            prevEl = c;
+    }
+    return nullptr;
 }
 
 Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyLen)
@@ -1568,10 +1905,24 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
     // ---- shared Node surface ----
     if (KeyIs(key, keyLen, "parentNode"))
         return WrapNode(ctx, node->parent);
+    if (KeyIs(key, keyLen, "parentElement"))
+        return WrapNode(ctx, (node->parent && node->parent->kind == NodeKind::Element) ? node->parent : nullptr);
     if (KeyIs(key, keyLen, "firstChild"))
         return WrapNode(ctx, node->firstChild);
+    if (KeyIs(key, keyLen, "lastChild"))
+        return WrapNode(ctx, node->lastChild);
     if (KeyIs(key, keyLen, "nextSibling"))
         return WrapNode(ctx, node->nextSibling);
+    if (KeyIs(key, keyLen, "previousSibling"))
+        return WrapNode(ctx, PrevSibling(node));
+    if (KeyIs(key, keyLen, "firstElementChild"))
+        return WrapNode(ctx, FirstElemChild(node));
+    if (KeyIs(key, keyLen, "lastElementChild"))
+        return WrapNode(ctx, LastElemChild(node));
+    if (KeyIs(key, keyLen, "nextElementSibling"))
+        return WrapNode(ctx, NextElemSibling(node));
+    if (KeyIs(key, keyLen, "previousElementSibling"))
+        return WrapNode(ctx, PrevElemSibling(node));
     if (KeyIs(key, keyLen, "childNodes"))
     {
         // Snapshot of all child nodes (text + element).
@@ -1587,6 +1938,20 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         u32 n = web::CollectText(node, buf, sizeof(buf));
         return JsValue::Str(js::MakeString(I.arena, buf, n));
     }
+    if (KeyIs(key, keyLen, "cloneNode"))
+        return Method(ctx, MCloneNode, "cloneNode");
+    if (KeyIs(key, keyLen, "contains"))
+        return Method(ctx, MContains, "contains");
+    if (KeyIs(key, keyLen, "appendChild"))
+        return Method(ctx, MAppendChild, "appendChild");
+    if (KeyIs(key, keyLen, "removeChild"))
+        return Method(ctx, MRemoveChild, "removeChild");
+    if (KeyIs(key, keyLen, "insertBefore"))
+        return Method(ctx, MInsertBefore, "insertBefore");
+    if (KeyIs(key, keyLen, "replaceChild"))
+        return Method(ctx, MReplaceChild, "replaceChild");
+    if (KeyIs(key, keyLen, "remove"))
+        return Method(ctx, MRemove, "remove");
 
     // ---- element-only surface ----
     if (node->kind == NodeKind::Element)
@@ -1628,7 +1993,7 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
         {
             char buf[4096];
             u32 o = 0;
-            SerializeChildren(node, buf, sizeof(buf), o, 0);
+            SerializeChildren(node, buf, sizeof(buf), o);
             return JsValue::Str(js::MakeString(I.arena, buf, o));
         }
         if (KeyIs(key, keyLen, "getAttribute"))
@@ -1639,14 +2004,14 @@ Result<JsValue> ElemHostGet(Interp& I, JsObject* self, const char* key, u32 keyL
             return Method(ctx, MHasAttribute, "hasAttribute");
         if (KeyIs(key, keyLen, "removeAttribute"))
             return Method(ctx, MRemoveAttribute, "removeAttribute");
-        if (KeyIs(key, keyLen, "appendChild"))
-            return Method(ctx, MAppendChild, "appendChild");
-        if (KeyIs(key, keyLen, "removeChild"))
-            return Method(ctx, MRemoveChild, "removeChild");
         if (KeyIs(key, keyLen, "querySelector"))
             return Method(ctx, MQuerySelector, "querySelector");
         if (KeyIs(key, keyLen, "querySelectorAll"))
             return Method(ctx, MQuerySelectorAll, "querySelectorAll");
+        if (KeyIs(key, keyLen, "matches"))
+            return Method(ctx, MMatches, "matches");
+        if (KeyIs(key, keyLen, "closest"))
+            return Method(ctx, MClosest, "closest");
         if (KeyIs(key, keyLen, "getElementsByTagName"))
             return Method(ctx, MGetElementsByTagName, "getElementsByTagName");
         if (KeyIs(key, keyLen, "getElementsByClassName"))
@@ -1879,24 +2244,52 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
     return {};
 }
 
-bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target)
+bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type)
 {
-    if (!ctx || !ctx->live || !target)
+    if (!ctx || !ctx->live || !target || !type || !type[0])
         return false;
 
     Interp& I = ctx->interp;
-    // A dispatch may run listener closures, so give it a fresh budget and
-    // clean flow state (the same way RunScript primes each eval).
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
 
+    const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
+    if (!typeCopy)
+        return false;
     bool prevented = false;
-    Result<void> r = DispatchEvent(I, ctx->domCtx, target, "click", prevented);
+    Result<void> r = DispatchEvent(I, ctx->domCtx, target, typeCopy, prevented);
     if (!r)
-        return false; // a faulting listener does not count as preventDefault
+        return false;
     return prevented;
+}
+
+bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode)
+{
+    if (!ctx || !ctx->live || !target || !type || !type[0])
+        return false;
+
+    Interp& I = ctx->interp;
+    I.stepBudget = js::kDefaultStepBudget;
+    I.depth = 0;
+    I.flow = js::Flow::Normal;
+    I.returnValue = JsValue::Undefined();
+
+    const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
+    const char* keyCopy = key ? JsCopyStr(ctx->jsArena, key, Slen(key)) : "";
+    if (!typeCopy || !keyCopy)
+        return false;
+    bool prevented = false;
+    Result<void> r = DispatchEvent(I, ctx->domCtx, target, typeCopy, prevented, keyCopy, keyCode);
+    if (!r)
+        return false;
+    return prevented;
+}
+
+bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target)
+{
+    return JsDomContextDispatchEvent(ctx, target, "click");
 }
 
 bool JsDomContextConsumeDirty(JsDomContext* ctx)

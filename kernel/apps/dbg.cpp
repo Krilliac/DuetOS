@@ -29,7 +29,7 @@ void DbgInit()
     chrome.y = 60;
     chrome.w = 700;
     chrome.h = 500;
-    chrome.title_height = 20;
+    chrome.title_height = 0; // Follow active theme titlebar height (30 px on Duet/Aurora, 22 px on flat)
     // Slate-10-friendly chrome — the theme module overrides these
     // on first DesktopCompose if the active theme isn't Classic.
     chrome.colour_border = 0x202830;
@@ -144,7 +144,10 @@ bool DbgFeedChar(char c)
     case Tab::Processes:
         if (c == 'j' || c == 'J')
         {
-            ++g_state.proc_scroll_rows;
+            core::ProcInfo rows[64];
+            const usize n = core::EnumerateProcesses(rows, 64);
+            if (g_state.proc_scroll_rows < static_cast<u32>(n))
+                ++g_state.proc_scroll_rows;
             return true;
         }
         if ((c == 'k' || c == 'K') && g_state.proc_scroll_rows > 0)
@@ -155,6 +158,19 @@ bool DbgFeedChar(char c)
         if (c == '\r' || c == '\n')
         {
             PickCurrentProcess();
+            return true;
+        }
+        return false;
+
+    case Tab::Symbols:
+        if (c == 'j' || c == 'J')
+        {
+            ++g_state.disasm_scroll_rows;
+            return true;
+        }
+        if ((c == 'k' || c == 'K') && g_state.disasm_scroll_rows > 0)
+        {
+            --g_state.disasm_scroll_rows;
             return true;
         }
         return false;

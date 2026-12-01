@@ -77,10 +77,6 @@ AppLabel& DtFooter()
 
 void BindSettingsDateTimeOnce()
 {
-    if (g_settings_datetime_bound)
-        return;
-    g_settings_datetime_bound = true;
-
     const auto& th = ThemeCurrent();
     const u32 bg = th.role_client[static_cast<u32>(duetos::drivers::video::ThemeRole::Settings)];
     const u32 fg = th.console_fg;
@@ -101,6 +97,7 @@ void BindSettingsDateTimeOnce()
     f.fg_rgb = dim;
     f.bg_rgb = bg;
     f.align_left = true;
+    g_settings_datetime_bound = true;
 }
 
 // Re-anchor the header / footer to the supplied sub-panel content
@@ -270,7 +267,17 @@ bool ParseDateTime(const char* text, duetos::arch::RtcTime* out)
         if (!take_n(2, &se))
             return false;
     }
-    if (y4 < 2000 || y4 > 2099 || mo < 1 || mo > 12 || da < 1 || da > 31 || hr > 23 || mi > 59 || se > 59)
+    while (text[i] == ' ' || text[i] == '\t')
+        ++i;
+    if (text[i] != '\0')
+        return false;
+    if (y4 < 2000 || y4 > 2099 || mo < 1 || mo > 12 || da < 1 || hr > 23 || mi > 59 || se > 59)
+        return false;
+    static constexpr u32 kDaysInMonth[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    u32 max_day = kDaysInMonth[mo - 1];
+    if (mo == 2 && ((y4 % 4 == 0 && y4 % 100 != 0) || (y4 % 400 == 0)))
+        max_day = 29;
+    if (da > max_day)
         return false;
     out->year = static_cast<u16>(y4);
     out->month = static_cast<u8>(mo);

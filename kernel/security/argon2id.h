@@ -46,6 +46,8 @@ constexpr u32 kArgon2idTypeId = 2;     // 0=Argon2d, 1=Argon2i, 2=Argon2id
 constexpr u32 kArgon2idBlockBytes = 1024;
 constexpr u32 kArgon2idMaxTagBytes = 64;
 constexpr u32 kArgon2idMinMemKib = 8; // RFC 9106 floor: 8p KiB; we pin p>=1 below
+constexpr u32 kArgon2idMaxParallelism = 16;
+constexpr u32 kArgon2idMaxTimeCost = 64;
 
 // Sensible upper bound for kernel-mode use. 1024 KiB == 1 MiB.
 // Larger derivations need a bigger kheap (mm/kheap.h) or a direct

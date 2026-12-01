@@ -1,0 +1,112 @@
+/*
+ * Hosted unit test for kernel/shell/ pure path, parse, state, and line-slicing
+ * helpers (shell_pathutil.cpp, shell_state.cpp).
+ */
+
+#include <cstdio>
+
+#define DUETOS_HOST_TEST 1
+#include "shell/shell_internal.h"
+
+namespace duetos::drivers::video
+{
+void ConsoleWriteChar(char) {}
+} // namespace duetos::drivers::video
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::core::shell::internal;
+
+int g_failures = 0;
+
+void Check(bool cond, const char* name)
+{
+    if (!cond)
+    {
+        std::fprintf(stderr, "FAIL: %s\n", name);
+        ++g_failures;
+    }
+}
+
+void TestPathAndParseHelpers()
+{
+    // TmpLeaf & FatLeaf
+    Check(TmpLeaf("/tmp/foo.txt") != nullptr && StrEq(TmpLeaf("/tmp/foo.txt"), "foo.txt"), "TmpLeaf-basic");
+    Check(TmpLeaf("/tmp") != nullptr && StrEq(TmpLeaf("/tmp"), ""), "TmpLeaf-root");
+    Check(TmpLeaf("tmp/bar") == nullptr && TmpLeaf("/etc/passwd") == nullptr, "TmpLeaf-miss");
+    Check(FatLeaf("/fat/dir/file") != nullptr && StrEq(FatLeaf("/fat/dir/file"), "dir/file"), "FatLeaf-basic");
+    Check(FatLeaf("/fat") != nullptr && StrEq(FatLeaf("/fat"), ""), "FatLeaf-root");
+
+    // DiskAliasPath
+    char aliasBuf[128] = {};
+    Check(StrEq(DiskAliasPath("/fat", aliasBuf, sizeof(aliasBuf)), "/disk/0"), "DiskAliasPath-root");
+    Check(StrEq(DiskAliasPath("/fat/boot/kernel", aliasBuf, sizeof(aliasBuf)), "/disk/0/boot/kernel"),
+          "DiskAliasPath-subpath");
+    Check(StrEq(DiskAliasPath("/tmp/x", aliasBuf, sizeof(aliasBuf)), "/tmp/x"), "DiskAliasPath-passthrough");
+
+    // Numeric parsers
+    u64 uval = 0;
+    Check(ParseU64Str("12345", &uval) && uval == 12345ULL, "ParseU64Str-dec");
+    Check(ParseU64Str("0x1a2B", &uval) && uval == 0x1A2BULL, "ParseU64Str-hex");
+    Check(!ParseU64Str("", &uval) && !ParseU64Str("12x", &uval), "ParseU64Str-invalid");
+
+    i64 ival = 0;
+    Check(ParseI64("-42", &ival) && ival == -42 && ParseInt("99") == 99, "ParseI64-signed");
+
+    u16 port = 0;
+    Check(ParseU16Decimal("65535", &port) && port == 65535 && !ParseU16Decimal("65536", &port),
+          "ParseU16Decimal-bounds");
+
+    u32 hex32 = 0;
+    Check(ParseHex32("0xdeadbeef", &hex32) && hex32 == 0xDEADBEEFU, "ParseHex32");
+}
+
+void TestShellState()
+{
+    // Environment table
+    Check(EnvSet("PS1", "duet> ") && EnvFind("PS1") != nullptr && StrEq(EnvFind("PS1")->value, "duet> "),
+          "EnvSet-and-EnvFind");
+    Check(EnvSet("PS1", "$ ") && StrEq(EnvFind("PS1")->value, "$ "), "EnvSet-overwrite");
+    Check(EnvUnset("PS1") && EnvFind("PS1") == nullptr, "EnvUnset");
+
+    // Alias table
+    Check(AliasSet("ll", "ls /fat") && AliasFind("ll") != nullptr && StrEq(AliasFind("ll")->expansion, "ls /fat"),
+          "AliasSet-and-AliasFind");
+    Check(AliasUnset("ll") && AliasFind("ll") == nullptr, "AliasUnset");
+
+    // History ring & expansion
+    HistoryPush("uname -a");
+    HistoryPush("cpufreq");
+    Check(HistoryAt(1) != nullptr && StrEq(HistoryAt(1), "cpufreq"), "HistoryAt-most-recent");
+    Check(HistoryAt(2) != nullptr && StrEq(HistoryAt(2), "uname -a"), "HistoryAt-second");
+    Check(HistoryExpand("!!") != nullptr && StrEq(HistoryExpand("!!"), "cpufreq"), "HistoryExpand-bangbang");
+    Check(HistoryExpand("!1") != nullptr && StrEq(HistoryExpand("!1"), "uname -a"), "HistoryExpand-bang1-oldest");
+    Check(HistoryExpand("!2") != nullptr && StrEq(HistoryExpand("!2"), "cpufreq"), "HistoryExpand-bang2-newest");
+    ReplaceLine("help");
+    Check(g_len == 4 && StrEq(g_input, "help"), "ReplaceLine-load");
+    ReplaceLine(nullptr);
+    Check(g_len == 0 && g_input[0] == '\0', "ReplaceLine-clear");
+
+    // Exit status tracking
+    ShellSetExit(127);
+    Check(ShellLastExit() == 127, "ShellSetExit-127");
+    ShellSetExit(0);
+    Check(ShellLastExit() == 0, "ShellSetExit-0");
+}
+
+} // namespace
+
+int main()
+{
+    TestPathAndParseHelpers();
+    TestShellState();
+    if (g_failures != 0)
+    {
+        std::fprintf(stderr, "[test_shell_helpers] FAILED (%d failure(s))\n", g_failures);
+        return 1;
+    }
+    std::printf("[test_shell_helpers] PASS\n");
+    return 0;
+}

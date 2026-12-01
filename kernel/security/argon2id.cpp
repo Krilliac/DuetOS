@@ -442,15 +442,19 @@ bool Argon2idDerive(const u8* password, u32 password_len, const u8* salt, u32 sa
     // -------------- Parameter validation (RFC §3.1) --------------
     if (out == nullptr)
         return false;
-    if (params.parallelism == 0)
+    if ((password == nullptr && password_len > 0) || (salt == nullptr && salt_len > 0) ||
+        (secret == nullptr && secret_len > 0) || (ad == nullptr && ad_len > 0))
         return false;
-    if (params.time_cost == 0)
+    if (params.parallelism == 0 || params.parallelism > kArgon2idMaxParallelism)
+        return false;
+    if (params.time_cost == 0 || params.time_cost > kArgon2idMaxTimeCost)
         return false;
     if (params.tag_len < 4 || params.tag_len > kArgon2idMaxTagBytes)
         return false;
     if (salt_len < 8) // RFC floor; persistence layer always uses 16
         return false;
-    if (params.memory_kib < kArgon2idMinMemKib * params.parallelism)
+    const u64 min_mem_kib = static_cast<u64>(kArgon2idMinMemKib) * static_cast<u64>(params.parallelism);
+    if (static_cast<u64>(params.memory_kib) < min_mem_kib)
         return false;
     if (params.memory_kib > kArgon2idMaxMemKib)
         return false;

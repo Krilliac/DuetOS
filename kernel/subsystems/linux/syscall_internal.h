@@ -488,6 +488,7 @@ i64 DoLandlockRestrictSelf(u64 ruleset_fd, u64 flags);
 i64 DoAddKey(u64 user_type, u64 user_desc, u64 user_payload, u64 plen, u64 keyring);
 i64 DoRequestKey(u64 user_type, u64 user_desc, u64 user_callout, u64 dest_keyring);
 i64 DoKeyctl(u64 op, u64 a2, u64 a3, u64 a4, u64 a5);
+void LinuxKeyringReleaseProcess(u64 pid);
 
 // Modern pidfd signaling. pidfd_open allocates a LinuxFd state-12 slot
 // backed by a generation-checked KFile. The shared KFile owns exactly one

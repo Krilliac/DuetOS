@@ -157,21 +157,25 @@ AppLabel& TermFooter()
     return g_term_chrome.chain.tail.head;
 }
 
+// Resolve legible ink over the terminal's fixed near-black ground
+// (`0x00101020u`). Light themes (DuetLight / DuetClassic) set dark
+// `console_fg` / `banner_fg` for their light panels; if the channel
+// sum is too dark to read against `0x00101020u`, fall back to high-
+// contrast terminal ink.
+u32 ResolveTerminalInk(u32 theme_rgb, u32 fallback_rgb)
+{
+    const u32 r = (theme_rgb >> 16) & 0xFFu;
+    const u32 g = (theme_rgb >> 8) & 0xFFu;
+    const u32 b = theme_rgb & 0xFFu;
+    return (r + g + b >= 240u) ? theme_rgb : fallback_rgb;
+}
+
 void BindTerminalChromeOnce()
 {
-    if (g_term_chrome_bound)
-        return;
-    g_term_chrome_bound = true;
-
-    // Terminal client paints over its own near-black ground
-    // (`bg_default = 0x00101020u`) regardless of the active
-    // theme — the goal is xterm-grade contrast, not theme tint.
-    // Pull the chrome ink from the theme so a high-contrast
-    // theme stays readable on top of that ground.
     const auto& th = ThemeCurrent();
     const u32 bg = 0x00101020u; // matches DrawFn's bg_default
-    const u32 fg = th.console_fg;
-    const u32 dim = th.banner_fg;
+    const u32 fg = ResolveTerminalInk(th.console_fg, 0x00E8EDF2u);
+    const u32 dim = ResolveTerminalInk(th.banner_fg, 0x00AEB7C2u);
 
     AppLabel& h = TermHeader();
     h.text = g_term_header;
@@ -188,6 +192,7 @@ void BindTerminalChromeOnce()
     f.fg_rgb = dim;
     f.bg_rgb = bg;
     f.align_left = true;
+    g_term_chrome_bound = true;
 }
 
 void RebindTerminalChromeBounds(u32 cx, u32 cy, u32 cw, u32 ch)
@@ -640,7 +645,7 @@ char CpToAscii(u32 cp)
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 {
     const auto& t = ThemeCurrent();
-    const u32 ink_default = t.banner_fg;
+    const u32 ink_default = ResolveTerminalInk(t.banner_fg, 0x00E8EDF2u);
     const u32 ink_default_bold = 0x00FFFFFFu; // brightened theme ink for SGR bold
     const u32 bg_default = 0x00101020u;       // near-black terminal ground
     // Fill the client rect with the terminal ground so any

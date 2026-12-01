@@ -186,6 +186,13 @@ struct Theme
     // pre-spec behaviour.
     u32 title_button_width;
 
+    // Close-button width in pixels when asymmetric from the
+    // regular min/max buttons. Aurora palettes set this to 52 px
+    // against `title_button_width = 46` (docs/aurora-theme/README.md
+    // §2 and IMPLEMENTATION.md §7). 0 = "same width as min/max"
+    // (`title_button_width` or height-derived square).
+    u32 title_close_button_width;
+
     // Title-bar text scale factor for `FramebufferDrawStringScaled`
     // (1..8). 0 collapses to 1 (compact bitmap). Duet family
     // ships 2 so the larger 30-px title bar carries a readable

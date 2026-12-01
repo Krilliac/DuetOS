@@ -176,8 +176,8 @@ Output trees:
   the smoke PEs simply don't run. Install with
   `sudo apt-get install -y gcc-mingw-w64-x86-64` and re-run CMake
   configure (or `cmake --build --fresh`) to pick it up.
-- **Rust** via rustup nightly pinned in `rust-toolchain.toml` (when
-  Rust subsystems land — see [Roadmap > Rust bring-up](../reference/Roadmap.md#rust-bring-up))
+- **Rust** via rustup nightly pinned in `rust-toolchain.toml` (see
+  [Roadmap > Rust subsystems](../reference/Roadmap.md#rust-subsystems))
 
 ### Kernel warning floor
 

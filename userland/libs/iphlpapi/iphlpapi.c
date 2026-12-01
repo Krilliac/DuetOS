@@ -42,7 +42,7 @@ static long long iphlp_sock_op(long long op, long long a1, long long a2, long lo
                      "xor %%r9, %%r9\n\t"
                      "int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)153), "D"(op), "S"(a1), "d"(a2), [a3] "r"(a3)
+                     : "a"((long long)153) /* SYS_SOCKET_OP */, "D"(op), "S"(a1), "d"(a2), [a3] "r"(a3)
                      : "r10", "r8", "r9", "memory");
     return rv;
 }

@@ -50,6 +50,7 @@ constexpr u64 kIpcCreat = 0x200;
 constexpr u64 kIpcExcl = 0x400;
 constexpr u64 kIpcNowait = 0x800;
 constexpr u64 kIpcRmid = 0;
+constexpr u64 kIpcSet = 1;
 constexpr u64 kIpcStat = 2;
 constexpr i64 kSysvMqAllocBusy = -2;
 
@@ -71,6 +72,10 @@ struct SysvMq
     u32 pins;
     u64 incarnation;
     u64 wait_sequence;
+    // Creating process. Only the owner (or a kCapDebug holder) may
+    // IPC_RMID / IPC_SET the queue, and IPC_PRIVATE (key == 0) queues
+    // refuse cross-process sends/receives/stats, mirroring sysv_ipc.cpp.
+    u64 owner_pid;
     i32 key;
     u32 head;
     u32 tail;
@@ -98,6 +103,9 @@ struct PosixMq
     u32 refs;
     u32 pins;
     u64 wait_sequence;
+    // Creating process. Only the owner (or a kCapDebug holder) may
+    // mq_unlink the queue name, preventing cross-process queue removal DoS.
+    u64 owner_pid;
     char name[kPosixMqNameCap];
     u32 max_msgs; // current ring cap
     u32 max_msg_bytes;
@@ -252,7 +260,7 @@ i64 SysvMqFindByKey(i32 key)
     return -1;
 }
 
-i64 SysvMqAlloc(i32 key)
+i64 SysvMqAlloc(i32 key, u64 owner_pid)
 {
     auto flags = sync::SpinLockAcquire(g_sysv_lock);
     if (key != 0)
@@ -281,6 +289,7 @@ i64 SysvMqAlloc(i32 key)
         q.marked_destroy = false;
         q.closing = false;
         q.pins = 0;
+        q.owner_pid = owner_pid;
         q.key = key;
         q.head = 0;
         q.tail = 0;
@@ -360,6 +369,9 @@ void SysvDrainAt(SysvMq& q, u32 idx)
 
 i64 DoMsgget(u64 key, u64 msgflg)
 {
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINVAL;
     const i32 ikey = static_cast<i32>(key);
     const bool create = (msgflg & kIpcCreat) != 0;
     const bool excl = (msgflg & kIpcExcl) != 0;
@@ -387,7 +399,7 @@ i64 DoMsgget(u64 key, u64 msgflg)
                 return -2; // -ENOENT
         }
 
-        const i64 id = SysvMqAlloc(ikey);
+        const i64 id = SysvMqAlloc(ikey, p->pid);
         if (id == kSysvMqAllocBusy)
         {
             sched::SchedYield();
@@ -411,6 +423,9 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
         return -22; // -EINVAL
     if (msgsz > kMqMaxMsgBytes)
         return -22;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return -22;
     const u32 idx = decoded.index;
     const bool nowait = (msgflg & kIpcNowait) != 0;
 
@@ -425,6 +440,11 @@ i64 DoMsgsnd(u64 msqid, u64 user_msg, u64 msgsz, u64 msgflg)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return -22;
+        }
+        if (q.key == 0 && q.owner_pid != p->pid)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEACCES;
         }
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
     }
@@ -492,6 +512,9 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
         return -22;
     if (msgsz > kMqMaxMsgBytes)
         return -22;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return -22;
     const u32 idx = decoded.index;
     const bool nowait = (msgflg & kIpcNowait) != 0;
     const i64 filter = static_cast<i64>(mtype_filter);
@@ -504,6 +527,11 @@ i64 DoMsgrcv(u64 msqid, u64 user_msg, u64 msgsz, u64 mtype_filter, u64 msgflg)
         {
             sync::SpinLockRelease(g_sysv_lock, lock_flags);
             return -22;
+        }
+        if (q.key == 0 && q.owner_pid != p->pid)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEACCES;
         }
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
     }
@@ -559,13 +587,26 @@ i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
     SysvIpcDecodedId decoded{};
     if (!SysvIpcDecodeId(msqid, SysvIpcIdFamily::MessageQueue, &decoded))
         return -22;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return -22;
     const u32 idx = decoded.index;
+    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
     auto lock_flags = sync::SpinLockAcquire(g_sysv_lock);
     SysvMq& q = g_sysv_pool[idx];
-    if (!q.in_use || q.initializing || q.incarnation != decoded.generation)
+    if (!q.in_use || q.initializing || q.marked_destroy || q.incarnation != decoded.generation)
     {
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
         return -22;
+    }
+    // Mutating ops (IPC_RMID / IPC_SET) require ownership — a co-resident
+    // ELF must not destroy or alter another process's message queue merely
+    // by discovering its msqid. IPC_PRIVATE stats are likewise owner-scoped.
+    const bool is_owner = (q.owner_pid == p->pid) || has_debug;
+    if ((cmd == kIpcRmid || cmd == kIpcSet) && !is_owner)
+    {
+        sync::SpinLockRelease(g_sysv_lock, lock_flags);
+        return kEPERM;
     }
     if (cmd == kIpcRmid)
     {
@@ -593,8 +634,18 @@ i64 DoMsgctl(u64 msqid, u64 cmd, u64 user_buf)
     }
     if (cmd == kIpcStat)
     {
+        if (q.key == 0 && !is_owner)
+        {
+            sync::SpinLockRelease(g_sysv_lock, lock_flags);
+            return kEACCES;
+        }
         sync::SpinLockRelease(g_sysv_lock, lock_flags);
         return 0; // msqid_ds copy-out deferred (sub-GAP)
+    }
+    if (cmd == kIpcSet)
+    {
+        sync::SpinLockRelease(g_sysv_lock, lock_flags);
+        return 0; // msqid_ds copy-in deferred (sub-GAP)
     }
     sync::SpinLockRelease(g_sysv_lock, lock_flags);
     return -22;
@@ -707,7 +758,7 @@ i32 PosixMqFindByName(const char* name)
     return -1;
 }
 
-i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes)
+i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes, u64 owner_pid)
 {
     if (max_msgs == 0 || max_msgs > kMqMsgsPerQueue)
         max_msgs = kMqMsgsPerQueue;
@@ -724,6 +775,7 @@ i32 PosixMqAlloc(const char* name, u32 max_msgs, u32 max_bytes)
         q.closing = false;
         q.refs = 1;
         q.pins = 0;
+        q.owner_pid = owner_pid;
         q.max_msgs = max_msgs;
         q.max_msg_bytes = max_bytes;
         q.count = 0;
@@ -851,7 +903,7 @@ i64 DoMqOpen(u64 user_name, u64 oflag, u64 mode, u64 user_attr)
                 attr_max_bytes = attr[2];
             }
         }
-        idx = PosixMqAlloc(name, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes));
+        idx = PosixMqAlloc(name, static_cast<u32>(attr_max_msgs), static_cast<u32>(attr_max_bytes), p->pid);
         if (idx < 0)
             return -28;
     }
@@ -896,6 +948,10 @@ i64 DoMqUnlink(u64 user_name)
         return kEFAULT;
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
         return kENAMETOOLONG;
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEPERM;
+    const bool has_debug = core::ProcessHasCap(p, core::kCapDebug);
     auto lock_flags = sync::SpinLockAcquire(g_posix_lock);
     const i32 idx = PosixMqFindByName(name);
     if (idx < 0)
@@ -904,6 +960,14 @@ i64 DoMqUnlink(u64 user_name)
         return -2;
     }
     PosixMq& q = g_posix_pool[idx];
+    // Only the creating process (or a kCapDebug holder) may unlink a named
+    // POSIX message queue, preventing cross-process queue removal DoS.
+    const bool is_owner = (q.owner_pid == p->pid) || has_debug;
+    if (!is_owner)
+    {
+        sync::SpinLockRelease(g_posix_lock, lock_flags);
+        return kEPERM;
+    }
     // Mark the slot as anonymous so future mq_open(name) gets ENOENT.
     // Holders of the fd see in_use stay true via refcount.
     q.name[0] = '\0';

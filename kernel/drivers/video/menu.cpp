@@ -263,6 +263,20 @@ bool MenuIsOpen()
     return g_panel_depth > 0;
 }
 
+bool MenuIsStartMenuOpen()
+{
+    if (g_panel_depth == 0 || g_context != 0 || g_window_identity != 0)
+    {
+        return false;
+    }
+    if (g_panels[0].count == 0 || g_panels[0].items[0].label == nullptr)
+    {
+        return false;
+    }
+    const char* l = g_panels[0].items[0].label;
+    return l[0] == 'A' && l[1] == 'P' && l[2] == 'P' && l[3] == 'S' && l[4] == '\0';
+}
+
 void MenuRedraw()
 {
     if (g_panel_depth == 0)

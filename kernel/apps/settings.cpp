@@ -918,26 +918,21 @@ void SettingsMouseInput(u32 cx, u32 cy, u8 button_mask)
     using duetos::drivers::input::kMouseButtonLeft;
     if (g_state.handle == kWindowInvalid)
         return;
-    u32 wx = 0, wy = 0, ww = 0, wh = 0;
-    if (!duetos::drivers::video::WindowGetBounds(g_state.handle, &wx, &wy, &ww, &wh))
+    u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
+    if (!duetos::drivers::video::WindowGetClientRect(g_state.handle, &client_x, &client_y, &client_w, &client_h))
         return;
-    // Title bar is 22 px; client origin sits below it.
-    // RebindSettingsBounds works in client-relative coords so the
-    // widget dispatch path needs cursor coords in the same frame.
-    constexpr u32 kTitleH = 22U;
-    if (wh <= kTitleH)
+    if (client_w == 0 || client_h == 0)
         return;
-    const u32 client_y = wy + kTitleH;
-    const u32 client_h = wh - kTitleH;
     BindSettingsOnce();
-    RebindSettingsBounds(wx, client_y, ww, client_h);
+    RebindSettingsBounds(client_x, client_y, client_w, client_h);
 
     const bool left_down = (button_mask & kMouseButtonLeft) != 0;
     const bool press_edge = left_down && !g_prev_left_down;
     const bool release_edge = !left_down && g_prev_left_down;
     g_prev_left_down = left_down;
 
-    const bool inside_window = (cx >= wx && cx < wx + ww && cy >= client_y && cy < wy + wh);
+    const bool inside_window =
+        (cx >= client_x && cx < client_x + client_w && cy >= client_y && cy < client_y + client_h);
     if (inside_window)
     {
         const Event m{EventKind::MouseMove, cx, cy, 0U, 0U};
