@@ -5,7 +5,9 @@
 #include "arch/x86_64/timer.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/notify.h"
 #include "drivers/video/render_stats.h"
+#include "drivers/video/shadow.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
 #include "mm/frame_allocator.h"
@@ -185,22 +187,46 @@ void FormatFps(char* dst, u32 cap, RenderFps fps)
     dst[at] = '\0';
 }
 
-void DrawGlassPanel(u32 x, u32 y, u32 w, u32 h, const Theme& theme)
+OverlayFrostedThemeInput BuildGadgetThemeInput(const Theme& th)
 {
-    const u32 radius = theme.surface_radius;
-    FramebufferBlendRoundRect(x, y, w, h, radius, (theme.glass_alpha << 24) | (theme.taskbar_bg & 0x00FFFFFFU));
-    FramebufferDrawRoundRect(x, y, w, h, radius, theme.taskbar_border);
+    return OverlayFrostedThemeInput{
+        .tactility_enabled = ThemeTactilityEffective(),
+        .surface_radius = th.surface_radius,
+        .glass_alpha = th.glass_alpha,
+        .sheen_alpha = th.sheen_alpha,
+        .hover_lift_alpha = th.hover_lift_alpha,
+        .shadow_intensity_active = th.shadow_intensity_active,
+        .surface_bg = th.taskbar_bg,
+        .surface_border = th.taskbar_border,
+        .surface_fg = th.taskbar_fg,
+        .accent = th.taskbar_accent,
+        .accent_peer = th.accent_peer,
+    };
+}
+
+void DrawGlassPanel(u32 x, u32 y, u32 w, u32 h, const Theme& theme, const OverlayFrostedPalette& pal)
+{
+    const u32 radius = pal.corner_radius ? pal.corner_radius : theme.surface_radius;
+    const u8 shadow_op = static_cast<u8>(ThemeIntensityEffective(theme.shadow_intensity_active) / 2u);
+    if (shadow_op > 0u)
+    {
+        RenderSoftShadow(static_cast<i32>(x), static_cast<i32>(y), w, h, 10U, shadow_op, 0x00000000U);
+    }
+    const u8 gadget_alpha = pal.is_light ? u8{206u} : u8{168u};
+    const u32 gadget_argb = (static_cast<u32>(gadget_alpha) << 24) | (pal.surface_rgb & 0x00FFFFFFU);
+    FramebufferApplyBackdropBlur(x, y, w, h, 5u, 2u, gadget_argb, radius);
+    FramebufferDrawRoundRect(x, y, w, h, radius, pal.border_rgb);
     if (w > 2U * radius)
     {
-        FramebufferBlendFill(x + radius, y + 1U, w - 2U * radius, 1U, (theme.sheen_alpha << 24) | 0x00FFFFFFU);
+        FramebufferBlendFill(x + radius, y + 1U, w - 2U * radius, 1U, pal.sheen_argb);
     }
 }
 
-void DrawMetricRow(u32 x, u32 y, const char* label, const char* value, const Theme& theme, u32 value_ink)
+void DrawMetricRow(u32 x, u32 y, const char* label, const char* value, const OverlayFrostedPalette& pal, u32 value_ink)
 {
     constexpr u32 kLabelW = 58;
-    ChromeTextDraw(ChromeTextRole::Caption, x, y, label, theme.taskbar_tab_inactive, theme.taskbar_bg);
-    ChromeTextDraw(ChromeTextRole::Caption, x + kLabelW, y, value, value_ink, theme.taskbar_bg);
+    ChromeTextDraw(ChromeTextRole::Caption, x, y, label, pal.muted_ink_rgb, pal.surface_rgb);
+    ChromeTextDraw(ChromeTextRole::Caption, x + kLabelW, y, value, value_ink, pal.surface_rgb);
 }
 
 void DrawCpuSparkline(u32 x, u32 y, u32 w, u32 h, const sched::SchedStatsSampleSnapshot& samples, u32 ink, u32 dim)
@@ -280,18 +306,11 @@ void DesktopGadgetsPaint()
         return;
     }
 
-    const u32 accent = theme.taskbar_accent;
-    const u32 radius = theme.surface_radius;
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildGadgetThemeInput(theme));
+    const u32 accent = pal.accent_rgb;
 
-    // Glass body + border + the 1-px sheen along the top edge, mirroring
-    // the taskbar island so the two surfaces read as the same material.
-    FramebufferBlendRoundRect(px, py, kColW, kClockH, radius,
-                              (theme.glass_alpha << 24) | (theme.taskbar_bg & 0x00FFFFFFU));
-    FramebufferDrawRoundRect(px, py, kColW, kClockH, radius, theme.taskbar_border);
-    if (kColW > 2U * radius)
-    {
-        FramebufferBlendFill(px + radius, py + 1U, kColW - 2U * radius, 1U, (theme.sheen_alpha << 24) | 0x00FFFFFFU);
-    }
+    // Frosted glass clock panel matching Aurora Dark & Aurora Light material.
+    DrawGlassPanel(px, py, kColW, kClockH, theme, pal);
 
     arch::RtcTime rtc{};
     arch::RtcRead(&rtc);
@@ -306,11 +325,9 @@ void DesktopGadgetsPaint()
     clk[5] = '\0';
     const u32 clk_h = ChromeTextRoleHeight(ChromeTextRole::Title);
     const u32 clk_y = py + kClockH / 2U - clk_h;
-    ChromeTextDraw(ChromeTextRole::Title, px + kPadX, clk_y, clk, theme.taskbar_fg, theme.taskbar_bg,
-                   ChromeTextWeight::Bold);
+    ChromeTextDraw(ChromeTextRole::Title, px + kPadX, clk_y, clk, pal.ink_rgb, pal.surface_rgb, ChromeTextWeight::Bold);
 
-    // "Tuesday, July 28" underneath, in the muted inactive ink — the
-    // date is context for the time, not a second headline.
+    // "Tuesday, July 28" underneath, in contrast-safe muted ink.
     static const char* const kWeekday[7] = {"Sunday",   "Monday", "Tuesday", "Wednesday",
                                             "Thursday", "Friday", "Saturday"};
     static const char* const kMonth[12] = {"January", "February", "March",     "April",   "May",      "June",
@@ -323,27 +340,22 @@ void DesktopGadgetsPaint()
     Append(date, &at, sizeof(date), kMonth[((rtc.month >= 1U && rtc.month <= 12U) ? rtc.month : 1U) - 1U]);
     Append(date, &at, sizeof(date), " ");
     AppendU32(date, &at, sizeof(date), rtc.day);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, clk_y + clk_h + 6U, date, theme.taskbar_tab_inactive,
-                   theme.taskbar_bg);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, clk_y + clk_h + 6U, date, pal.muted_ink_rgb, pal.surface_rgb);
 
     // Analogue dial on the right: rim, hour hand, minute hand, and a
-    // glowing accent hub. There is no second hand — the compose pump
-    // runs at 1 Hz at best, so a second hand would lie about how fresh
-    // the reading is.
+    // glowing accent hub.
     const i32 dcx = static_cast<i32>(px + kColW - kPadX - kDialR);
     const i32 dcy = static_cast<i32>(py + kClockH / 2U);
-    FramebufferDrawCircle(dcx, dcy, kDialR, theme.taskbar_tab_inactive);
+    FramebufferDrawCircle(dcx, dcy, kDialR, pal.muted_ink_rgb);
     for (u32 tick = 0; tick < 12U; ++tick)
     {
         const i32 tx = dcx + (static_cast<i32>(kDialR - 3U) * Sin60(tick * 5U)) / 1024;
         const i32 ty = dcy - (static_cast<i32>(kDialR - 3U) * Cos60(tick * 5U)) / 1024;
-        FramebufferFillRect(static_cast<u32>(tx), static_cast<u32>(ty), 1U, 1U, theme.taskbar_tab_inactive);
+        FramebufferFillRect(static_cast<u32>(tx), static_cast<u32>(ty), 1U, 1U, pal.muted_ink_rgb);
     }
-    // Hour hand advances with the minutes, so 07:30 points half past
-    // seven rather than snapping to the hour mark.
     const u32 hour_pos = ((rtc.hour % 12U) * 5U + rtc.minute / 12U) % 60U;
-    DrawHand(dcx, dcy, hour_pos, static_cast<i32>(kDialR) - 9, theme.taskbar_fg);
-    DrawHand(dcx, dcy, rtc.minute % 60U, static_cast<i32>(kDialR) - 5, theme.taskbar_fg);
+    DrawHand(dcx, dcy, hour_pos, static_cast<i32>(kDialR) - 9, pal.ink_rgb);
+    DrawHand(dcx, dcy, rtc.minute % 60U, static_cast<i32>(kDialR) - 5, pal.ink_rgb);
     FramebufferBlendFill(static_cast<u32>(dcx) - 2U, static_cast<u32>(dcy) - 2U, 5U, 5U,
                          (110U << 24) | (accent & 0x00FFFFFFU));
     FramebufferFillRect(static_cast<u32>(dcx) - 1U, static_cast<u32>(dcy) - 1U, 2U, 2U, accent);
@@ -361,13 +373,13 @@ void DesktopGadgetsPaint()
     const u32 native = (latest != nullptr) ? latest->native_processes : 0U;
     const u32 win32 = (latest != nullptr) ? latest->win32_processes : 0U;
     const u32 linux = (latest != nullptr) ? latest->linux_processes : 0U;
-    const u32 peer_accent = (theme.accent_peer != 0) ? theme.accent_peer : 0x00F5B73A;
+    const u32 peer_accent = pal.accent_peer_rgb;
 
     const u32 kernel_y = py + kClockH + kPanelGap;
-    DrawGlassPanel(px, kernel_y, kColW, kKernelH, theme);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, kernel_y + 10U, "Kernel", accent, theme.taskbar_bg,
+    DrawGlassPanel(px, kernel_y, kColW, kKernelH, theme, pal);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, kernel_y + 10U, "Kernel", accent, pal.surface_rgb,
                    ChromeTextWeight::Bold);
-    DrawCpuSparkline(px + kPadX, kernel_y + 31U, kKernelSparkW, kKernelSparkH, samples, accent, theme.taskbar_border);
+    DrawCpuSparkline(px + kPadX, kernel_y + 31U, kKernelSparkW, kKernelSparkH, samples, accent, pal.divider_rgb);
 
     char cpu_val[8];
     char live_val[16];
@@ -386,24 +398,25 @@ void DesktopGadgetsPaint()
 
     const u32 row_step = ChromeTextRoleHeight(ChromeTextRole::Caption) + 3U;
     u32 row_y = kernel_y + 54U;
-    DrawMetricRow(px + kPadX, row_y, "cpu", cpu_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "cpu", cpu_val, pal, pal.ink_rgb);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "live", live_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "live", live_val, pal, pal.ink_rgb);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "sleep", sleep_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "sleep", sleep_val, pal, pal.ink_rgb);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "block", block_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "block", block_val, pal, pal.ink_rgb);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "ctx", ctx_val, theme, theme.taskbar_fg);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX + 118U, kernel_y + 32U, fps_val, peer_accent, theme.taskbar_bg);
+    DrawMetricRow(px + kPadX, row_y, "ctx", ctx_val, pal, pal.ink_rgb);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX + 118U, kernel_y + 32U, fps_val, peer_accent, pal.surface_rgb,
+                   ChromeTextWeight::Bold);
     ChromeTextDraw(ChromeTextRole::Caption,
-                   px + kPadX + 118U + ChromeTextMeasure(ChromeTextRole::Caption, fps_val) +
+                   px + kPadX + 118U + ChromeTextMeasure(ChromeTextRole::Caption, fps_val, ChromeTextWeight::Bold) +
                        ChromeTextMeasure(ChromeTextRole::Caption, " "),
-                   kernel_y + 32U, "FPS", theme.taskbar_fg, theme.taskbar_bg);
+                   kernel_y + 32U, "FPS", pal.ink_rgb, pal.surface_rgb);
 
     const u32 abi_y = kernel_y + kKernelH + kPanelGap;
-    DrawGlassPanel(px, abi_y, kColW, kAbiH, theme);
-    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, abi_y + 10U, "ABI peers", peer_accent, theme.taskbar_bg,
+    DrawGlassPanel(px, abi_y, kColW, kAbiH, theme, pal);
+    ChromeTextDraw(ChromeTextRole::Caption, px + kPadX, abi_y + 10U, "ABI peers", peer_accent, pal.surface_rgb,
                    ChromeTextWeight::Bold);
 
     char native_val[16];
@@ -415,13 +428,13 @@ void DesktopGadgetsPaint()
     FormatU64(linux_val, sizeof(linux_val), linux);
     FormatU64(total_val, sizeof(total_val), native + win32 + linux);
     row_y = abi_y + 31U;
-    DrawMetricRow(px + kPadX, row_y, "native", native_val, theme, accent);
+    DrawMetricRow(px + kPadX, row_y, "native", native_val, pal, accent);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "win32", win32_val, theme, peer_accent);
+    DrawMetricRow(px + kPadX, row_y, "win32", win32_val, pal, peer_accent);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "linux", linux_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "linux", linux_val, pal, pal.ink_rgb);
     row_y += row_step;
-    DrawMetricRow(px + kPadX, row_y, "total", total_val, theme, theme.taskbar_fg);
+    DrawMetricRow(px + kPadX, row_y, "total", total_val, pal, pal.ink_rgb);
 }
 
 void DesktopGadgetsSelfTest()
