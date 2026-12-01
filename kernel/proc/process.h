@@ -2394,6 +2394,14 @@ u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name);
 /// fails safe to "no function entry").
 u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va);
 
+/// Non-blocking, panic-safe snapshot of a process's published DLL ledger.
+/// Never waits: takes one `SpinLockTryGuard` attempt on `proc->dll_image_lock`
+/// and returns `false` if the lock is busy or self-held, or if the recorded
+/// count exceeds `Process::kDllImageCap`. Copies up to `capacity` entries into
+/// `out_images` and writes the copied count to `*out_count`. Safe from panic
+/// and crash-dump paths (no allocation, no blocking, no logging, no panic).
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count);
+
 /// Current count of live Process objects. Diagnostic-only; the
 /// scheduler's task counters remain the source of truth for thread
 /// counts, while this exposes the execution-lifetime counter incremented by

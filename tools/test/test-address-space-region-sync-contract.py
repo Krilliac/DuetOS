@@ -110,6 +110,8 @@ class AddressSpaceRegionSyncContractTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.header = read("kernel/mm/address_space.h")
         cls.address_space = read("kernel/mm/address_space.cpp")
+        cls.process_h = read("kernel/proc/process.h")
+        cls.process_cpp = read("kernel/proc/process.cpp")
         cls.panic = read("kernel/core/panic.cpp")
 
     def test_public_snapshot_is_summary_only_and_explicitly_fail_fast(self) -> None:
@@ -137,13 +139,28 @@ class AddressSpaceRegionSyncContractTests(unittest.TestCase):
         self.assertNotRegex(body, r"as\s*->\s*regions\s*\[")
         self.assertIn("region summary unavailable", self.panic)
 
-    def test_panic_dll_walk_clamps_one_count_read(self) -> None:
+    def test_panic_dll_snapshot_uses_one_nonblocking_try_acquire(self) -> None:
+        declaration = code_only(self.process_h)
+        self.assertRegex(declaration, r"bool\s+ProcessTrySnapshotDllImagesForPanic\s*\(")
+        self.assertIn("Never waits", self.process_h)
+
+        body = code_only(function_body(self.process_cpp, "ProcessTrySnapshotDllImagesForPanic"))
+        self.assertIn("SpinLockTryGuard guard(proc->dll_image_lock)", body)
+        self.assertIn("if (!guard)", body)
+        self.assertEqual(body.count("SpinLockTryGuard"), 1)
+        for forbidden in ("SpinLockGuard", "MutexLock", "KMalloc", "KFree", "Panic", "KASSERT"):
+            self.assertNotIn(forbidden, body)
+        self.assertIn("count > Process::kDllImageCap", body)
+        self.assertLess(body.index("SpinLockTryGuard"), body.index("proc->dll_image_count"))
+        self.assertLess(body.index("proc->dll_image_count"), body.index("proc->dll_images["))
+
+    def test_panic_dump_never_reads_dll_ledger_directly(self) -> None:
         body = code_only(function_body(self.panic, "DumpProcessVmInfo"))
-        self.assertEqual(body.count("proc->dll_image_count"), 1)
-        self.assertIn("dll_image_count > Process::kDllImageCap", body)
-        self.assertIn("dll_image_count = Process::kDllImageCap", body)
-        self.assertRegex(body, r"for\s*\([^;]+;\s*i\s*<\s*dll_image_count\s*;")
-        self.assertIn("GAP: the DLL ledger has no panic-safe try-snapshot API", self.panic)
+        self.assertIn("ProcessTrySnapshotDllImagesForPanic", body)
+        self.assertNotRegex(body, r"proc\s*->\s*dll_image_count")
+        self.assertNotRegex(body, r"proc\s*->\s*dll_images\s*\[")
+        self.assertIn("DLL ledger unavailable", self.panic)
+        self.assertNotIn("GAP: the DLL ledger has no panic-safe try-snapshot API", self.panic)
 
 
 if __name__ == "__main__":
