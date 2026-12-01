@@ -338,6 +338,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
 
     if (is_in)
     {
+        XhciSpinLockGuard guard(dev->bulk_in_lock);
         dev->bulk_in_ep_addr = ep_addr;
         dev->bulk_in_dci = dci;
         dev->bulk_in_mps = max_packet;
@@ -350,6 +351,7 @@ bool XhciConfigureBulkEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet)
     }
     else
     {
+        XhciSpinLockGuard guard(dev->bulk_out_lock);
         dev->bulk_out_ep_addr = ep_addr;
         dev->bulk_out_dci = dci;
         dev->bulk_out_mps = max_packet;
@@ -549,15 +551,18 @@ bool XhciConfigureInterruptInEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8
         return false;
     }
 
-    dev->evt_in_ep_addr = ep_addr;
-    dev->evt_in_dci = dci;
-    dev->evt_in_mps = max_packet;
-    dev->evt_in_ring_phys = ring_phys;
-    dev->evt_in_ring = ring;
-    dev->evt_in_ring_slots = slots;
-    dev->evt_in_ring_idx = 0;
-    dev->evt_in_ring_cycle = 1;
-    dev->evt_in_ready = true;
+    {
+        XhciSpinLockGuard guard(dev->evt_in_lock);
+        dev->evt_in_ep_addr = ep_addr;
+        dev->evt_in_dci = dci;
+        dev->evt_in_mps = max_packet;
+        dev->evt_in_ring_phys = ring_phys;
+        dev->evt_in_ring = ring;
+        dev->evt_in_ring_slots = slots;
+        dev->evt_in_ring_idx = 0;
+        dev->evt_in_ring_cycle = 1;
+        dev->evt_in_ready = true;
+    }
     return true;
 }
 
@@ -570,10 +575,10 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
         return 0;
     }
     DeviceState* dev = DeviceForSlot(slot_id);
-    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || !dev->evt_in_ready || ep_addr != dev->evt_in_ep_addr)
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInSubmit: endpoint not configured",
-                     static_cast<u64>(ep_addr));
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptInSubmit: unknown slot",
+                     static_cast<u64>(slot_id));
         return 0;
     }
     Runtime& rt = g_poll_rt[dev->ctrlr_idx];

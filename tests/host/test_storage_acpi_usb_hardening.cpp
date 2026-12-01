@@ -501,6 +501,8 @@ void TestUsbXhciHardening()
                     }
                     const u64 trb = XhciBulkSubmit(1, 0x81, 0x5000, 64u);
                     EXPECT_NE(trb, 0ULL);
+                    const u64 itrb = XhciInterruptInSubmit(1, 0x82, 0x6000, 16u);
+                    EXPECT_NE(itrb, 0ULL);
                 }
             });
     }

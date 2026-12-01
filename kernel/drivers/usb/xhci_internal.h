@@ -603,6 +603,10 @@ u64 HidEnqueueNormalTrb(HidEndpoint* ep, u64 buf_phys, u32 len);
 // the linker can't resolve.
 void ZeroBytes(void* p, u64 n);
 
+// Reset all payload/ring fields of `dev` safely while holding each endpoint
+// lock so concurrent submitters never observe zeroed locks or torn state.
+void ResetDeviceState(DeviceState& dev, bool keep_gone);
+
 // Allocate the next free entry in g_devices, mark it in_use, bump
 // g_device_count if we landed beyond the current high-water mark.
 DeviceState* AllocDeviceSlot();

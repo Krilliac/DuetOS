@@ -40,14 +40,48 @@ void ZeroBytes(void* p, u64 n)
         b[i] = 0;
 }
 
+void ResetDeviceState(DeviceState& dev, bool keep_gone)
+{
+    __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
+    {
+        XhciSpinLockGuard guard(dev.bulk_in_lock);
+        dev.bulk_in_ready = false;
+        dev.bulk_in_ring = nullptr;
+        dev.bulk_in_ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.bulk_out_lock);
+        dev.bulk_out_ready = false;
+        dev.bulk_out_ring = nullptr;
+        dev.bulk_out_ring_slots = 0;
+    }
+    {
+        XhciSpinLockGuard guard(dev.evt_in_lock);
+        dev.evt_in_ready = false;
+        dev.evt_in_ring = nullptr;
+        dev.evt_in_ring_slots = 0;
+    }
+    while (__atomic_exchange_n(&dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("pause" : : : "memory");
+#endif
+    }
+    ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
+    if (keep_gone)
+        __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
+}
+
 DeviceState* AllocDeviceSlot()
 {
     for (u32 i = 0; i < kMaxDevicesTotal; ++i)
     {
         if (!g_devices[i].in_use)
         {
-            ZeroBytes(&g_devices[i], sizeof(DeviceState));
-            g_devices[i].in_use = true;
+            ResetDeviceState(g_devices[i], /*keep_gone=*/false);
+            __atomic_store_n(&g_devices[i].in_use, true, __ATOMIC_RELEASE);
             if (i >= g_device_count)
                 g_device_count = i + 1;
             return &g_devices[i];

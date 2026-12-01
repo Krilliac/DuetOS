@@ -524,7 +524,7 @@ i32 AhciBlockRead(void* cookie, u64 lba, u32 count, void* buf)
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockRead", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!p->online)
+    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
         return -1;
@@ -560,7 +560,7 @@ i32 AhciBlockWrite(void* cookie, u64 lba, u32 count, const void* buf)
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockWrite", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!p->online)
+    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
         return -1;
     if (count == 0 || count > kMaxSectorsPerXfer)
         return -1;
@@ -629,7 +629,7 @@ i32 AhciBlockFlush(void* cookie)
     KDBG(Storage, "drivers/ahci", "AhciBlockFlush");
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!p->online)
+    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
         return -1;
     BuildNonDataCmd(*p, kAtaCmdFlushCacheExt);
     if (!IssueSlot0(p->regs))
@@ -663,7 +663,7 @@ i32 AhciBlockDiscard(void* cookie, u64 lba, u32 count)
     KDBG_2V(Storage, "drivers/ahci", "AhciBlockDiscard", "lba", lba, "count", count);
     auto* p = static_cast<Port*>(cookie);
     PortLockScope guard(p->lock);
-    if (!p->online)
+    if (!__atomic_load_n(&p->online, __ATOMIC_ACQUIRE))
         return -1;
     if (count == 0)
         return -1;
@@ -1093,17 +1093,19 @@ void AhciTeardown()
     // framebuffer / pci teardowns document for their MMIO
     // mappings; a future block-layer slice can wire in the
     // matching unregister hook here.
-    // Mark offline and stop controller port DMA BEFORE freeing scratch_dma
-    // so an active HBA cannot DMA into recycled physical memory.
+    // Pass 1: per port under p.lock, mark offline and stop port DMA.
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
+        PortLockScope guard(p.lock);
         __atomic_store_n(&p.online, false, __ATOMIC_RELEASE);
         if (p.regs != nullptr && Reg(p.regs, kPortRegSsts) != kMmioGone)
         {
             PortStop(p.regs);
         }
+        p.regs = nullptr;
     }
+    // Pass 2: disable PCI Bus Master Enable across active controllers.
     for (u32 c = 0; c < kMaxControllers; ++c)
     {
         if (!g_ctrls[c].active)
@@ -1122,14 +1124,15 @@ void AhciTeardown()
         }
         g_ctrls[c].active = false;
     }
+    // Pass 3: per port under p.lock, free scratch_dma and reset non-lock fields.
     for (u32 i = 0; i < g_port_count; ++i)
     {
         Port& p = g_ports[i];
+        PortLockScope guard(p.lock);
         if (p.scratch_dma.virt != nullptr)
         {
             mm::FreeDmaCoherent(p.scratch_dma);
         }
-        p.regs = nullptr;
         p.port_idx = 0;
         p.ctrl_idx = 0;
         p.scratch_dma = {};
@@ -1139,7 +1142,6 @@ void AhciTeardown()
         p.block_handle = kBlockHandleInvalid;
         p.name[0] = '\0';
         p.online = false;
-        p.lock = sched::Mutex{};
     }
     g_port_count = 0;
     g_init_done = false;

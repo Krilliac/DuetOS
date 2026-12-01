@@ -530,6 +530,12 @@ bool SubmitAndWait(Queue& q, SqEntry entry)
     // to another submitter or the queue state desynchronises.
     QueueSubmitScope guard(q.lock);
 
+    if (q.sq == nullptr || q.cq == nullptr || q.entries == 0 || g_ctrl.mmio == nullptr ||
+        (q.id != 0 && !__atomic_load_n(&g_ctrl.online, __ATOMIC_ACQUIRE)))
+    {
+        return false;
+    }
+
     const u16 cid = static_cast<u16>(__atomic_fetch_add(&g_ctrl.next_cid, 1u, __ATOMIC_RELAXED) & 0xFFFFu);
     // Preserve caller-supplied opcode; fuse = 0; CID in upper 16.
     entry.cdw0 = (entry.cdw0 & 0x0000FFFFu) | (static_cast<u32>(cid) << 16);
@@ -1601,6 +1607,13 @@ void NvmeTeardown()
     // we yank the queues.
     __atomic_store_n(&g_ctrl.online, false, __ATOMIC_RELEASE);
 
+    // Drain any in-flight I/O or admin callers in canonical lock order
+    // (staging_lock -> io.lock -> admin.lock) before quiescing HW and
+    // freeing DMA frames; keep the mutex structs intact on teardown.
+    QueueSubmitScope staging_guard(g_ctrl.staging_lock);
+    QueueSubmitScope io_guard(g_ctrl.io.lock);
+    QueueSubmitScope admin_guard(g_ctrl.admin.lock);
+
     // Quiesce controller DMA and interrupts BEFORE freeing queue / PRP /
     // staging frames so the hardware cannot DMA into recycled physical memory.
     if (g_ctrl.mmio != nullptr && Reg32(kRegCsts) != kMmioGone)
@@ -1663,12 +1676,44 @@ void NvmeTeardown()
     {
         mm::FreeFrame(g_ctrl.prp_list_phys);
     }
-    // The MMIO mapping on the controller's BAR0 leaks (same
-    // caveat ahci / pci / framebuffer document — kernel arena
-    // is a bump allocator). The block-layer handle leaks too
-    // until BlockDeviceUnregister lands. Reset everything else
-    // so the next NvmeInit re-walks PCI and re-binds MMIO + MSI-X.
-    g_ctrl = Controller{};
+
+    auto reset_queue_fields = [](Queue& q)
+    {
+        q.sq = nullptr;
+        q.cq = nullptr;
+        q.sq_phys = 0;
+        q.cq_phys = 0;
+        q.entries = 0;
+        q.sq_tail = 0;
+        q.cq_head = 0;
+        q.expected_phase = 0;
+        q.id = 0;
+    };
+    reset_queue_fields(g_ctrl.admin);
+    reset_queue_fields(g_ctrl.io);
+    g_ctrl.mmio = nullptr;
+    g_ctrl.cap = 0;
+    g_ctrl.doorbell_stride_bytes = 0;
+    g_ctrl.max_queue_entries = 0;
+    g_ctrl.cap_to_ms = 0;
+    g_ctrl.admin_queue_entries = 0;
+    g_ctrl.io_queue_entries = 0;
+    g_ctrl.mps_min = 0;
+    g_ctrl.mps_max = 0;
+    g_ctrl.mdts_max_bytes = 0;
+    g_ctrl.ns_sector_count = 0;
+    g_ctrl.ns_sector_size = 0;
+    g_ctrl.next_cid = 0;
+    g_ctrl.io_buf_phys = 0;
+    g_ctrl.io_buf_virt = nullptr;
+    g_ctrl.prp_list_phys = 0;
+    g_ctrl.prp_list_virt = nullptr;
+    g_ctrl.block_handle = 0;
+    g_ctrl.online = false;
+    g_ctrl.has_pci_addr = false;
+    g_ctrl.pci_addr = {};
+    g_ctrl.irq_vector = 0;
+    g_ctrl.cq_wait = {};
 }
 
 void NvmeSelfTest()

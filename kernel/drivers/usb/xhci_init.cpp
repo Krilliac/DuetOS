@@ -957,8 +957,6 @@ void XhciInit()
         WriteMmio64(intr0, /*kIntrErstBa=*/0x10, 0);
         c.init_ok = false;
         c.noop_ok = false;
-        __atomic_store_n(&g_poll_rt[i].gone, true, __ATOMIC_RELEASE);
-        duetos::sched::WaitQueueWakeOne(&g_poll_args[i].wait);
     }
     for (u32 i = 0; i < kMaxControllers; ++i)
     {
@@ -987,7 +985,7 @@ void XhciInit()
                     duetos::drivers::input::GamepadDisconnect(g_devices[i].hid_eps[e].gamepad_slot);
             }
         }
-        ZeroBytes(&g_devices[i], sizeof(DeviceState));
+        ResetDeviceState(g_devices[i], /*keep_gone=*/true);
     }
     g_device_count = 0;
     arch::SerialWrite(any_stuck ? "[xhci] shutdown partial (some controllers wouldn't halt)\n"
