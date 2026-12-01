@@ -709,7 +709,33 @@ GuiSendServicePumpResult GuiSendService::Pump(GuiSendTaskEndpointIdentity endpoi
         if (endpoint_row->top_dispatch_frame_biased != 0 && TopDispatchFrameLocked(endpoint, *endpoint_row) == nullptr)
             return GuiSendServicePumpResult::InvariantViolation;
         if (FindVacantDispatchFrameLocked() == nullptr)
+        {
+            // Even when dispatch frames are saturated, expire any already-due
+            // head call so timed-out callers are not left blocked behind
+            // DispatchContextFull.
+            const GuiSendTimeoutResult timeout =
+                m_transactions.TimeoutAt(GuiSendTransactionIdentity(candidate->call), now);
+            if (timeout == GuiSendTimeoutResult::TimedOut)
+            {
+                candidate->state = GuiSendServiceCallState::Terminal;
+                candidate->reason = GuiSendServiceCompletionReason::DeadlineExpired;
+                ReconcileTerminalLocked(GuiSendServiceCompletionReason::AncestorCancelled);
+                wake_changed = true;
+                continue;
+            }
+            if (timeout == GuiSendTimeoutResult::TooLate)
+            {
+                ReconcileTerminalLocked(GuiSendServiceCompletionReason::AncestorCancelled);
+                if (candidate->active && candidate->state == GuiSendServiceCallState::Terminal)
+                    continue;
+                return GuiSendServicePumpResult::InvariantViolation;
+            }
+            if (timeout != GuiSendTimeoutResult::NotDue)
+                return GuiSendServicePumpResult::InvariantViolation;
+            if (wake_changed)
+                PublishWakeLocked(&out->wake);
             return GuiSendServicePumpResult::DispatchContextFull;
+        }
 
         GuiSendDispatchClaim claim{};
         const GuiSendDispatchResult result =

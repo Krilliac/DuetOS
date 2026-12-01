@@ -214,6 +214,11 @@ debug::BpError RegsWrite(debug::BreakpointId id, const arch::TrapFrame* in);
 u32 WatchAdd(u64 pid, u64 va, u8 len, WatchType type, const char* name);
 bool WatchRemove(u32 slot);
 void WatchRefresh();
+/// Thread-safe by-value snapshot of watch slot `slot`. Returns true iff the
+/// slot is currently occupied and was copied into `*out`.
+bool WatchSnapshot(u32 slot, WatchEntry* out);
+/// Legacy unlocked pointer view (retained for single-threaded shell callers;
+/// prefer `WatchSnapshot` from concurrent or compositor contexts).
 const WatchEntry* WatchSlot(u32 slot);
 usize WatchCount();
 

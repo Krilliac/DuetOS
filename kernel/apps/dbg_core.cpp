@@ -7,6 +7,7 @@
 #include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/page.h"
+#include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -220,27 +221,27 @@ u64 ReadMem(u64 pid, u64 va, u8* out, u64 len)
     if (out == nullptr || len == 0)
         return 0;
 
-    // Kernel-mode read: walk the page directly via the higher-half
-    // mapping, gated by PlausibleKernelAddress so a wild VA can't
-    // nest a #PF inside the read. The plausibility check covers
-    // the higher-half direct map + MMIO arena; anything else is
-    // refused.
+    // Kernel-mode read: validate higher-half plausibility AND copy through the
+    // extable-protected SafeReadKernel path so unmapped higher-half holes or
+    // guard pages fail cleanly instead of kernel-#PF panicking.
     if (pid == kKernelPid)
     {
         u64 copied = 0;
         while (copied < len)
         {
-            const u64 page_va = (va + copied) & ~0xFFFULL;
+            if (copied > ~u64{0} - va)
+                break;
+            const u64 cur_va = va + copied;
+            const u64 page_va = cur_va & ~0xFFFULL;
             if (!::duetos::core::PlausibleKernelAddress(page_va))
                 break;
-            const u8* src = reinterpret_cast<const u8*>(va + copied);
-            const u64 page_off = (va + copied) & 0xFFFULL;
-            const u64 page_room = 0x1000 - page_off;
+            const u64 page_off = cur_va & 0xFFFULL;
+            const u64 page_room = 0x1000ULL - page_off;
             u64 chunk = len - copied;
             if (chunk > page_room)
                 chunk = page_room;
-            for (u64 i = 0; i < chunk; ++i)
-                out[copied + i] = src[i];
+            if (!mm::SafeReadKernel(out + copied, reinterpret_cast<const void*>(cur_va), chunk))
+                break;
             copied += chunk;
         }
         return copied;
@@ -256,12 +257,15 @@ u64 ReadMem(u64 pid, u64 va, u8* out, u64 len)
     u64 copied = 0;
     while (copied < len)
     {
-        const u64 page_off = (va + copied) & 0xFFFULL;
-        const u64 page_room = 0x1000 - page_off;
+        if (copied > ~u64{0} - va)
+            break;
+        const u64 cur_va = va + copied;
+        const u64 page_off = cur_va & 0xFFFULL;
+        const u64 page_room = 0x1000ULL - page_off;
         u64 chunk = len - copied;
         if (chunk > page_room)
             chunk = page_room;
-        if (!mm::AddressSpaceReadUserMemory(p->as, va + copied, out + copied, chunk))
+        if (!mm::AddressSpaceReadUserMemory(p->as, cur_va, out + copied, chunk))
             break;
         copied += chunk;
     }
@@ -290,12 +294,15 @@ u64 WriteMem(u64 pid, u64 va, const u8* in, u64 len)
     u64 copied = 0;
     while (copied < len)
     {
-        const u64 page_off = (va + copied) & 0xFFFULL;
-        const u64 page_room = 0x1000 - page_off;
+        if (copied > ~u64{0} - va)
+            break;
+        const u64 cur_va = va + copied;
+        const u64 page_off = cur_va & 0xFFFULL;
+        const u64 page_room = 0x1000ULL - page_off;
         u64 chunk = len - copied;
         if (chunk > page_room)
             chunk = page_room;
-        if (!mm::AddressSpaceWriteUserMemory(p->as, va + copied, in + copied, chunk))
+        if (!mm::AddressSpaceWriteUserMemory(p->as, cur_va, in + copied, chunk))
             break;
         copied += chunk;
     }
@@ -525,21 +532,48 @@ bool WatchRemove(u32 slot)
     sync::SpinLockGuard g(g_watch_lock);
     if (!g_watch[slot].used)
         return false;
-    g_watch[slot].used = false;
+    g_watch[slot] = WatchEntry{};
     return true;
 }
 
 void WatchRefresh()
 {
-    sync::SpinLockGuard g(g_watch_lock);
+    // Phase 1: snapshot active watch descriptors under g_watch_lock, then drop
+    // the spinlock BEFORE ReadMem(). ReadMem() acquires sleepable
+    // AddressSpace::mutation_lock and may release a Process refcount, neither
+    // of which is legal while holding an IRQ-off spinlock.
+    struct WatchJob
+    {
+        bool used;
+        u64 pid;
+        u64 va;
+        u8 len;
+        WatchType type;
+    };
+    WatchJob jobs[kWatchMax]{};
+    char values[kWatchMax][kWatchValueMax]{};
+    {
+        sync::SpinLockGuard g(g_watch_lock);
+        for (u32 i = 0; i < kWatchMax; ++i)
+        {
+            if (!g_watch[i].used)
+                continue;
+            jobs[i].used = true;
+            jobs[i].pid = g_watch[i].pid;
+            jobs[i].va = g_watch[i].va;
+            jobs[i].len = g_watch[i].len;
+            jobs[i].type = g_watch[i].type;
+        }
+    }
+
+    // Phase 2: unlocked cross-AS/kernel reads and formatting.
     for (u32 i = 0; i < kWatchMax; ++i)
     {
-        if (!g_watch[i].used)
+        if (!jobs[i].used)
             continue;
-        WatchEntry& e = g_watch[i];
-        u8 raw[16];
-        u8 want = e.len;
-        switch (e.type)
+        u8 raw[16]{};
+        u8 want = jobs[i].len;
+        switch (jobs[i].type)
         {
         case WatchType::U8:
             want = 1;
@@ -556,62 +590,91 @@ void WatchRefresh()
             want = 8;
             break;
         case WatchType::Bytes:
-            // already set
             break;
         }
         if (want > sizeof(raw))
             want = sizeof(raw);
-        const u64 got = ReadMem(e.pid, e.va, raw, want);
+        const u64 got = ReadMem(jobs[i].pid, jobs[i].va, raw, want);
         if (got != want)
         {
-            StrCopyTrunc(e.value, sizeof(e.value), "n/a");
+            StrCopyTrunc(values[i], sizeof(values[i]), "n/a");
             continue;
         }
         u64 vu = 0;
         for (u8 b = 0; b < want; ++b)
             vu |= (static_cast<u64>(raw[b])) << (b * 8);
-        switch (e.type)
+        switch (jobs[i].type)
         {
         case WatchType::U8:
         case WatchType::U16:
         case WatchType::U32:
         case WatchType::U64:
-            FormatHex(e.value, sizeof(e.value), vu);
+            FormatHex(values[i], sizeof(values[i]), vu);
             break;
         case WatchType::I32:
         case WatchType::I64:
         {
-            // Reformat as signed if MSB set.
-            i64 sv = (e.type == WatchType::I32) ? static_cast<i64>(static_cast<i32>(static_cast<u32>(vu)))
-                                                : static_cast<i64>(vu);
+            const i64 sv = (jobs[i].type == WatchType::I32) ? static_cast<i64>(static_cast<i32>(static_cast<u32>(vu)))
+                                                            : static_cast<i64>(vu);
             char tmp[32];
-            // Tiny signed decimal formatter.
             u32 w = 0;
+            u64 mag = 0;
             if (sv < 0)
             {
                 tmp[w++] = '-';
-                sv = -sv;
+                // Unsigned two's-complement negation avoids signed overflow UB
+                // when formatting INT64_MIN (-9223372036854775808).
+                mag = 0ULL - static_cast<u64>(sv);
+            }
+            else
+            {
+                mag = static_cast<u64>(sv);
             }
             char rev[24];
             u32 n = 0;
-            if (sv == 0)
+            if (mag == 0)
                 rev[n++] = '0';
-            while (sv != 0 && n < sizeof(rev))
+            while (mag != 0 && n < sizeof(rev))
             {
-                rev[n++] = static_cast<char>('0' + (sv % 10));
-                sv /= 10;
+                rev[n++] = static_cast<char>('0' + (mag % 10));
+                mag /= 10;
             }
             while (n > 0 && w + 1 < sizeof(tmp))
                 tmp[w++] = rev[--n];
             tmp[w] = 0;
-            StrCopyTrunc(e.value, sizeof(e.value), tmp);
+            StrCopyTrunc(values[i], sizeof(values[i]), tmp);
             break;
         }
         case WatchType::Bytes:
-            FormatBytesHex(e.value, sizeof(e.value), raw, want);
+            FormatBytesHex(values[i], sizeof(values[i]), raw, want);
             break;
         }
     }
+
+    // Phase 3: commit refreshed values only for slots whose descriptor still
+    // matches (so a concurrent remove+re-add never receives a stale reading).
+    sync::SpinLockGuard g(g_watch_lock);
+    for (u32 i = 0; i < kWatchMax; ++i)
+    {
+        if (!jobs[i].used || !g_watch[i].used)
+            continue;
+        if (g_watch[i].pid == jobs[i].pid && g_watch[i].va == jobs[i].va && g_watch[i].len == jobs[i].len &&
+            g_watch[i].type == jobs[i].type)
+        {
+            StrCopyTrunc(g_watch[i].value, sizeof(g_watch[i].value), values[i]);
+        }
+    }
+}
+
+bool WatchSnapshot(u32 slot, WatchEntry* out)
+{
+    if (out == nullptr || slot >= kWatchMax)
+        return false;
+    sync::SpinLockGuard g(g_watch_lock);
+    if (!g_watch[slot].used)
+        return false;
+    *out = g_watch[slot];
+    return true;
 }
 
 const WatchEntry* WatchSlot(u32 slot)
@@ -623,6 +686,7 @@ const WatchEntry* WatchSlot(u32 slot)
 
 usize WatchCount()
 {
+    sync::SpinLockGuard g(g_watch_lock);
     usize n = 0;
     for (u32 i = 0; i < kWatchMax; ++i)
         if (g_watch[i].used)

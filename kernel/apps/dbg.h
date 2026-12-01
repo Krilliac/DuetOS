@@ -77,6 +77,11 @@ bool DbgFeedChar(char c);
 /// the ID was claimed by the debugger.
 bool DbgOnWidgetEvent(u32 id);
 
+/// Screen-space mouse click handler for the debugger window. Selects tabs in
+/// the tab bar and rows in the Processes / Breakpoints tabs. Returns true iff
+/// the click landed inside the debugger client area and updated state.
+bool DbgMouseInput(u32 sx, u32 sy, bool pressed);
+
 /// Polling tick — called by the kernel timer at ~250 ms cadence
 /// to refresh the Watch tab's live values and to repaint the
 /// debugger window when its current target's state has changed.

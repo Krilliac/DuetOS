@@ -10,6 +10,7 @@
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/theme.h"
+#include "security/auth.h"
 #include "util/types.h"
 
 /*
@@ -37,9 +38,10 @@ using duetos::drivers::video::app_widgets::MakeWidgetGroup;
 using duetos::drivers::video::app_widgets::Rect;
 
 // 8x8 glyphs. The framebuffer renderer scales 1x by default.
-constexpr u32 kRowPx = 10; // glyph + 2px gutter for legibility
-constexpr u32 kTabBarH = 18;
-constexpr u32 kStatusBarH = 12;
+constexpr u32 kRowPx = internal::kDbgRowPx;
+constexpr u32 kTabBarH = internal::kDbgTabBarH;
+constexpr u32 kStatusBarH = internal::kDbgStatusBarH;
+constexpr u32 kDbgChromeHeaderH = internal::kDbgChromeHeaderH;
 
 // ---------------------------------------------------------------
 // Pass D chrome: DEBUGGER window. Header (Title Bold) label.
@@ -57,8 +59,6 @@ constexpr u32 kStatusBarH = 12;
 // strip above the tab bar that names the app so it's
 // recognisable at a glance + smoke-proves the AppLabel stack
 // can paint into the debugger's window without crashing.
-
-constexpr u32 kDbgChromeHeaderH = 12U;
 
 constinit char g_dbg_header[16] = "DBG";
 
@@ -149,12 +149,27 @@ void RenderTabBar(u32 x, u32 y, u32 w, Tab active)
     };
     constexpr u32 kTabCount = static_cast<u32>(Tab::Count);
     const u32 tab_w = w / kTabCount;
+    if (tab_w <= 1)
+        return;
+    const u32 max_chars = (tab_w > 4) ? ((tab_w - 4) / 8u) : 0u;
     for (u32 i = 0; i < kTabCount; ++i)
     {
         const u32 tx = x + i * tab_w;
         const u32 bg = (i == static_cast<u32>(active)) ? kBgTabActive : kBgTab;
         duetos::drivers::video::FramebufferFillRect(tx, y, tab_w - 1, kTabBarH, bg);
-        duetos::drivers::video::FramebufferDrawString(tx + 2, y + 5, kLabels[i], kFgText, bg);
+        if (max_chars > 0)
+        {
+            char clipped[12];
+            u32 len = 0;
+            const char* src = kLabels[i];
+            while (len < max_chars && len + 1 < sizeof(clipped) && src[len] != '\0')
+            {
+                clipped[len] = src[len];
+                ++len;
+            }
+            clipped[len] = '\0';
+            duetos::drivers::video::FramebufferDrawString(tx + 2, y + 5, clipped, kFgText, bg);
+        }
     }
 }
 
@@ -247,17 +262,32 @@ void RenderRegs(u32 x, u32 y, u32 w, u32 h)
 {
     (void)w;
     duetos::drivers::video::FramebufferDrawString(x, y, "TRAP FRAME (suspended task)", kFgAccent, kBgClient);
-    if (internal::g_state.active_bp.value == 0)
-    {
-        duetos::drivers::video::FramebufferDrawString(
-            x, y + kRowPx * 2, "No breakpoint suspended a task. Set one in the BP tab.", kFgWarn, kBgClient);
-        return;
-    }
+    debug::BreakpointId bp_id = internal::g_state.active_bp;
     arch::TrapFrame f{};
-    if (!core::RegsRead(internal::g_state.active_bp, &f))
+    bool have_frame = (bp_id.value != 0) && core::RegsRead(bp_id, &f);
+    if (!have_frame)
     {
-        duetos::drivers::video::FramebufferDrawString(x, y + kRowPx * 2, "Active BP has no parked task.", kFgWarn,
-                                                      kBgClient);
+        // Auto-select the first suspended breakpoint so the Regs tab works
+        // immediately whenever any breakpoint has parked a task.
+        debug::BpInfo infos[16];
+        const usize n = core::ListBp(infos, 16);
+        for (usize i = 0; i < n; ++i)
+        {
+            if (infos[i].is_stopped && core::RegsRead(infos[i].id, &f))
+            {
+                bp_id = infos[i].id;
+                have_frame = true;
+                break;
+            }
+        }
+    }
+    if (!have_frame)
+    {
+        duetos::drivers::video::FramebufferDrawString(x, y + kRowPx * 2,
+                                                      bp_id.value == 0
+                                                          ? "No breakpoint suspended a task. Set one in the BP tab."
+                                                          : "Active BP has no parked task.",
+                                                      kFgWarn, kBgClient);
         return;
     }
     struct R
@@ -329,16 +359,16 @@ void RenderWatch(u32 x, u32 y, u32 w, u32 h)
 {
     (void)w;
     duetos::drivers::video::FramebufferDrawString(x, y, "NAME              VALUE", kFgAccent, kBgClient);
-    const u32 max_visible = (h - kRowPx) / kRowPx;
+    const u32 max_visible = (h > kRowPx) ? (h - kRowPx) / kRowPx : 0;
     u32 visible = 0;
     for (u32 i = 0; i < core::kWatchMax && visible < max_visible; ++i)
     {
-        const core::WatchEntry* e = core::WatchSlot(i);
-        if (e == nullptr || !e->used)
+        core::WatchEntry e{};
+        if (!core::WatchSnapshot(i, &e))
             continue;
         const u32 ry = y + (visible + 1) * kRowPx;
-        duetos::drivers::video::FramebufferDrawString(x, ry, e->name, kFgText, kBgClient);
-        duetos::drivers::video::FramebufferDrawString(x + 144, ry, e->value, kFgAccent, kBgClient);
+        duetos::drivers::video::FramebufferDrawString(x, ry, e.name, kFgText, kBgClient);
+        duetos::drivers::video::FramebufferDrawString(x + 144, ry, e.value, kFgAccent, kBgClient);
         ++visible;
     }
     if (visible == 0)
@@ -393,44 +423,40 @@ void RenderSystem(u32 x, u32 y, u32 w, u32 h)
     {
         const char* label;
         u64 value;
+        bool hex;
     };
     const Row rows[] = {
-        {"heap.pool   ", kov.heap_pool_bytes},
-        {"heap.used   ", kov.heap_used_bytes},
-        {"heap.free   ", kov.heap_free_bytes},
-        {"heap.allocs ", kov.heap_alloc_count},
-        {"heap.frees  ", kov.heap_free_count},
-        {"heap.maxrun ", kov.heap_largest_free_run},
-        {"sched.cswch ", kov.sched_context_switches},
-        {"sched.live  ", kov.sched_tasks_live},
-        {"sched.sleep ", kov.sched_tasks_sleeping},
-        {"sched.block ", kov.sched_tasks_blocked},
-        {"sched.crted ", kov.sched_tasks_created},
-        {"sched.exit  ", kov.sched_tasks_exited},
-        {"sched.reap  ", kov.sched_tasks_reaped},
-        {"sched.ticks ", kov.sched_total_ticks},
-        {"sched.idle  ", kov.sched_idle_ticks},
-        {"sym.count   ", kov.symbol_count},
-        {"text.start  ", kov.text_start},
-        {"text.end    ", kov.text_end},
+        {"heap.pool   ", kov.heap_pool_bytes, true},
+        {"heap.used   ", kov.heap_used_bytes, true},
+        {"heap.free   ", kov.heap_free_bytes, true},
+        {"heap.allocs ", kov.heap_alloc_count, false},
+        {"heap.frees  ", kov.heap_free_count, false},
+        {"heap.maxrun ", kov.heap_largest_free_run, true},
+        {"sched.cswch ", kov.sched_context_switches, false},
+        {"sched.live  ", kov.sched_tasks_live, false},
+        {"sched.sleep ", kov.sched_tasks_sleeping, false},
+        {"sched.block ", kov.sched_tasks_blocked, false},
+        {"sched.crted ", kov.sched_tasks_created, false},
+        {"sched.exit  ", kov.sched_tasks_exited, false},
+        {"sched.reap  ", kov.sched_tasks_reaped, false},
+        {"sched.ticks ", kov.sched_total_ticks, false},
+        {"sched.idle  ", kov.sched_idle_ticks, false},
+        {"sym.count   ", kov.symbol_count, false},
+        {"text.start  ", kov.text_start, true},
+        {"text.end    ", kov.text_end, true},
     };
     const u32 max_rows = (h > kRowPx) ? (h - kRowPx) / kRowPx : 0;
     for (u32 i = 0; i < sizeof(rows) / sizeof(rows[0]) && i < max_rows; ++i)
     {
         const u32 ry = y + (i + 1) * kRowPx;
         duetos::drivers::video::FramebufferDrawString(x, ry, rows[i].label, kFgAccent, kBgClient);
-        // Heap byte counts + text VAs render as hex; counters as
-        // decimal. The label-prefix check is a cheap heuristic —
-        // anything starting with "heap.alloc"/"heap.free"/"sched."
-        // is a counter; everything else is bytes / VA.
-        if (rows[i].label[0] == 's' || (rows[i].label[0] == 'h' && rows[i].label[5] == 'a') ||
-            (rows[i].label[0] == 'h' && rows[i].label[5] == 'f' && rows[i].label[6] == 'r'))
+        if (rows[i].hex)
         {
-            DrawDecU64(x + 96, ry, rows[i].value, kFgText, kBgClient);
+            DrawHexU64(x + 96, ry, rows[i].value, kFgText, kBgClient);
         }
         else
         {
-            DrawHexU64(x + 96, ry, rows[i].value, kFgText, kBgClient);
+            DrawDecU64(x + 96, ry, rows[i].value, kFgText, kBgClient);
         }
     }
 }
@@ -516,6 +542,16 @@ void Paint(u32 x, u32 y, u32 w, u32 h, void* cookie)
     if (w < 80 || h < (kDbgChromeHeaderH + kTabBarH + kStatusBarH + kRowPx * 4))
         return;
     duetos::drivers::video::FramebufferFillRect(x, y, w, h, kBgClient);
+
+    // Defense-in-depth RBAC gate: never render KASLR bases, kernel .symtab,
+    // process/thread tables, or memory contents for a non-admin GUI session.
+    if (!duetos::core::AuthIsAdmin())
+    {
+        duetos::drivers::video::FramebufferDrawString(x + 8, y + 16, "ACCESS DENIED", kFgWarn, kBgClient);
+        duetos::drivers::video::FramebufferDrawString(
+            x + 8, y + 32, "DuetOS Debugger requires administrator privileges.", kFgText, kBgClient);
+        return;
+    }
 
     // Pass D chrome: header strip above the tab bar. Carve-out
     // anchors below (tab bar, status bar, per-tab content all
