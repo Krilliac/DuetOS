@@ -2170,8 +2170,8 @@ enum SyscallNumber : u64
     // SYS_VK_CALL — dispatch a Vulkan ICD call from userland into
     // the in-kernel Vulkan ICD. One generic syscall with an
     // opcode-based dispatch on the first argument: rdi selects the
-    // operation (VkOp enum below), rsi/rdx/r10/r8 carry per-op
-    // arguments, return is the per-op return value. This is the
+    // operation (VkOp enum below), rdx/r10/r8/r9 carry per-op
+    // arguments (rsi is unused and zero-padded by userland), return is the per-op return value. This is the
     // bridge that lets `userland/libs/vulkan_1/vulkan-1.dll`
     // implement the standard Vulkan entry points (vkCreateInstance,
     // vkGetInstanceProcAddr, vkCreateDevice, vkQueueSubmit, ...)
@@ -2442,9 +2442,7 @@ enum VkOp : u64
     // Bind / map / image-create — the next layer after
     // create-memory/buffer for a PE that wants to upload texture
     // data or vertex data through the ICD.
-    kVkOpBindBufferMemory = 20, // rdx = device, r10 = (buffer<<8)|0, r8 = (memory<<8)|0, r9-ish (offset packed
-                                // into hi-bits of r10); simpler form: rdx=device, r10=buffer, r8=memory, r9=offset.
-                                // Returns rax=1 on success.
+    kVkOpBindBufferMemory = 20, // rdx=device, r10=buffer, r8=memory, r9=offset; rax=1 on success.
     kVkOpMapMemory = 21,        // rdx = device, r10 = memory; rax = user pointer (kernel space-shared) or 0.
                                 // Since v0 has no per-process VM, the returned pointer is directly
                                 // dereferenceable by userland — the same address the kernel handed back
@@ -2469,27 +2467,27 @@ enum VkOp : u64
     // ladder. Together with the cmd-buffer ops above, a Vulkan PE
     // can build a complete graphics pipeline, bind a shader,
     // record a draw, and submit it.
-    kVkOpCreatePipelineLayout = 33, // rdx=device; rax = VkPipelineLayout
-    kVkOpDestroyPipelineLayout = 34,
-    kVkOpCreateRenderPass = 35, // rdx=device; rax = VkRenderPass (single-attachment v0)
-    kVkOpDestroyRenderPass = 36,
+    kVkOpCreatePipelineLayout = 33,   // rdx=device; rax = VkPipelineLayout
+    kVkOpDestroyPipelineLayout = 34,  // rdx=device, r10=layout
+    kVkOpCreateRenderPass = 35,       // rdx=device; rax = VkRenderPass (single-attachment v0)
+    kVkOpDestroyRenderPass = 36,      // rdx=device, r10=render_pass
     kVkOpCreateGraphicsPipeline = 37, // rdx=device, r10=layout, r8=vs, r9=fs; rax = VkPipeline
     kVkOpCreateComputePipeline = 38,  // rdx=device, r10=layout, r8=cs; rax = VkPipeline
-    kVkOpDestroyPipeline = 39,
-    kVkOpCmdBindPipeline = 40, // rdx=cb, r10=pipeline
-    kVkOpCmdDraw = 41,         // rdx=cb, r10=(vertex_count<<32)|first_vertex
-    kVkOpCmdDispatch = 42,     // rdx=cb, r10=group_x, r8=group_y, r9=group_z
+    kVkOpDestroyPipeline = 39,        // rdx=device, r10=pipeline
+    kVkOpCmdBindPipeline = 40,        // rdx=cb, r10=pipeline
+    kVkOpCmdDraw = 41,                // rdx=cb, r10=(vertex_count<<32)|first_vertex
+    kVkOpCmdDispatch = 42,            // rdx=cb, r10=group_x, r8=group_y, r9=group_z
     // Record-side bind ops + descriptor update.
     kVkOpCmdBindVertexBuffer = 43, // rdx=cb, r10=binding, r8=buffer, r9=offset
     kVkOpCmdBindIndexBuffer = 44,  // rdx=cb, r10=buffer, r8=offset, r9=index_type
     kVkOpUpdateDescriptorSet = 45, // rdx=set, r10=binding, r8=type, r9=resource_handle
     // Descriptor pool + set create/alloc.
-    kVkOpCreateDescriptorSetLayout = 46, // rdx=device; rax = VkDescriptorSetLayout
-    kVkOpDestroyDescriptorSetLayout = 47,
-    kVkOpCreateDescriptorPool = 48, // rdx=device, r10=max_sets; rax = VkDescriptorPool
-    kVkOpDestroyDescriptorPool = 49,
-    kVkOpAllocateDescriptorSet = 50, // rdx=device, r10=pool, r8=layout; rax = VkDescriptorSet
-    kVkOpCmdBindDescriptorSet = 51,  // rdx=cb, r10=layout, r8=first_set, r9=set
+    kVkOpCreateDescriptorSetLayout = 46,  // rdx=device; rax = VkDescriptorSetLayout
+    kVkOpDestroyDescriptorSetLayout = 47, // rdx=device, r10=layout
+    kVkOpCreateDescriptorPool = 48,       // rdx=device, r10=max_sets; rax = VkDescriptorPool
+    kVkOpDestroyDescriptorPool = 49,      // rdx=device, r10=pool
+    kVkOpAllocateDescriptorSet = 50,      // rdx=device, r10=pool, r8=layout; rax = VkDescriptorSet
+    kVkOpCmdBindDescriptorSet = 51,       // rdx=cb, r10=layout, r8=first_set, r9=set
     // Release the command-buffer slot a kVkOpAllocateCommandBuffer
     // call took. Without this op a userland ladder that tears down
     // (e.g. the D3D11 Vulkan backend on swap-chain destroy) leaks

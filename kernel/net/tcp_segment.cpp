@@ -802,6 +802,24 @@ DUETOS_NO_SANITIZE_WRAP bool AckInWindow(u32 ack, u32 snd_una, u32 snd_nxt)
     return una_to_ack <= una_to_nxt;
 }
 
+DUETOS_NO_SANITIZE_WRAP bool SegmentSeqAcceptable(const Tcb& t, u32 seq, u32 payload_len, u8 flags)
+{
+    // RFC 793 §3.9 / RFC 9293 §3.10.7.4 four-case acceptability test.
+    const u32 seg_len = payload_len + (((flags & kFlagSyn) != 0) ? 1u : 0u) + (((flags & kFlagFin) != 0) ? 1u : 0u);
+    if (seg_len == 0)
+    {
+        if (t.rcv_wnd == 0)
+            return seq == t.rcv_nxt;
+        return u32(seq - t.rcv_nxt) < t.rcv_wnd;
+    }
+    if (t.rcv_wnd == 0)
+        return false;
+    if (u32(seq - t.rcv_nxt) < t.rcv_wnd)
+        return true;
+    const u32 seg_end = seq + seg_len - 1u;
+    return u32(seg_end - t.rcv_nxt) < t.rcv_wnd;
+}
+
 // Drop segments from the retransmit queue that the peer's ACK has
 // covered. Returns the number of new bytes acked (for RTT sample).
 // `grow_cwnd = false` suppresses the congestion-avoidance growth —
@@ -809,6 +827,8 @@ DUETOS_NO_SANITIZE_WRAP bool AckInWindow(u32 ack, u32 snd_una, u32 snd_nxt)
 // at ssthresh and SetPipe meters transmission instead.
 u32 ProcessAck(Tcb& t, u32 ack, bool has_timestamp, u32 tsecr, bool grow_cwnd = true)
 {
+    if (t.rtx_queue == nullptr)
+        return 0;
     u32 acked = 0;
     for (u32 i = 0; i < kRtxQueueMax; ++i)
     {
@@ -1026,9 +1046,8 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
     const u8* payload = tcp + data_off_bytes;
     const u32 payload_len = u32(tcp_len - data_off_bytes);
     ParsedOptions po = ParseOptions(opts, opts_len);
-    if (po.has_timestamp)
+    if (po.has_timestamp && t.peer_supports_timestamps)
     {
-        t.peer_supports_timestamps = true;
         // PAWS (RFC 7323 §5.3): a synchronized-state segment whose TSval
         // is older than ts_recent is a stale duplicate (reordered old
         // segment or a ghost from a prior incarnation). Drop it, but
@@ -1040,8 +1059,6 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
             SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
             return;
         }
-        t.ts_recent = po.tsval;
-        t.ts_recent_age_ticks = NowTicks();
     }
     // RST processing — RFC 9293 §3.10.7.4 and RFC 5961 §3.2.
     //
@@ -1077,27 +1094,19 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         }
         return;
     }
-    // Refresh peer MAC (might've changed if the router learned a
-    // new neighbor entry while we were idle).
-    t.peer_mac = peer_mac;
-    // Sender-side SACK scoreboard (RFC 2018 receipt / RFC 6675).
-    // Parse any SACK blocks the peer attached, mark the matching
-    // rtx_queue segments, and refresh the hole list the recovery
-    // engine walks. Only meaningful once we have something in flight
-    // and the peer negotiated SACK-permitted on the handshake.
-    if (t.peer_supports_sack && (flags & kFlagAck) != 0 && t.rtx_count > 0)
-    {
-        SackBlock blocks[kMaxSackBlocks];
-        const u32 nblk = ParseSackBlocks(opts, opts_len, blocks);
-        if (nblk > 0 && ApplySackScoreboard(t, blocks, nblk))
-            SackScoreboardRebuild(t);
-    }
 
     // SYN_SENT → ESTABLISHED on SYN+ACK.
     if (t.state == State::SynSent)
     {
         if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) != 0 && AckInWindow(ack, t.snd_una, t.snd_nxt))
         {
+            t.peer_mac = peer_mac;
+            if (po.has_timestamp)
+            {
+                t.peer_supports_timestamps = true;
+                t.ts_recent = po.tsval;
+                t.ts_recent_age_ticks = NowTicks();
+            }
             t.irs = seq;
             t.rcv_nxt = seq + 1;
             t.peer_supports_wscale = po.has_wscale;
@@ -1132,12 +1141,43 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         else if ((flags & kFlagSyn) != 0 && (flags & kFlagAck) == 0)
         {
             // Simultaneous open. Move to SYN_RCVD.
+            t.peer_mac = peer_mac;
+            if (po.has_timestamp)
+            {
+                t.peer_supports_timestamps = true;
+                t.ts_recent = po.tsval;
+                t.ts_recent_age_ticks = NowTicks();
+            }
             t.irs = seq;
             t.rcv_nxt = seq + 1;
             t.state = State::SynRcvd;
             SendSegment(t, kFlagSyn | kFlagAck, t.iss, t.rcv_nxt, nullptr, 0);
         }
         return;
+    }
+
+    if (t.state == State::Closed || t.state == State::Listen)
+        return;
+
+    // RFC 793 §3.9 / RFC 9293 §3.10.7.4 Step 1 — sequence-number
+    // acceptability gate BEFORE updating timestamps, peer MAC, SACK
+    // scoreboard, send window, or ECN congestion state. Otherwise an
+    // off-path segment carrying an acceptable ACK (e.g. ack == snd_una)
+    // and ECE/CE outside the receive window can collapse cwnd or forge
+    // ECE-echo obligations.
+    if (!SegmentSeqAcceptable(t, seq, payload_len, flags))
+    {
+        SendSegment(t, kFlagAck, t.snd_nxt, t.rcv_nxt, nullptr, 0);
+        return;
+    }
+
+    // Refresh peer MAC and timestamp state only after acceptability.
+    t.peer_mac = peer_mac;
+    if (po.has_timestamp)
+    {
+        t.peer_supports_timestamps = true;
+        t.ts_recent = po.tsval;
+        t.ts_recent_age_ticks = NowTicks();
     }
 
     // SYN_RCVD: expect ACK for our SYN+ACK.
@@ -1163,22 +1203,33 @@ void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, co
         }
     }
 
+    // RFC 9293 §3.10.7.4 Step 5: in synchronized states, segments
+    // without ACK set are dropped.
+    if ((flags & kFlagAck) == 0)
+        return;
+
     // ESTABLISHED / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT / CLOSING /
-    // LAST_ACK / TIME_WAIT: process ACK + data + FIN.
-    if ((flags & kFlagAck) != 0)
+    // LAST_ACK / TIME_WAIT: process ACK + ECN + data + FIN.
     {
         if (AckInWindow(ack, t.snd_una, t.snd_nxt))
         {
+            // Sender-side SACK scoreboard (RFC 2018 receipt / RFC 6675).
+            // Only apply after both sequence acceptability and AckInWindow.
+            if (t.peer_supports_sack && t.rtx_count > 0)
+            {
+                SackBlock blocks[kMaxSackBlocks];
+                const u32 nblk = ParseSackBlocks(opts, opts_len, blocks);
+                if (nblk > 0 && ApplySackScoreboard(t, blocks, nblk))
+                    SackScoreboardRebuild(t);
+            }
             // A valid ACK may reopen a previously-zero peer window or free
             // congestion-window space.  Resume queued transmission here;
             // merely waking a writer is insufficient because a caller which
             // already queued bytes has no reason to call Send again.
             (void)UpdateSendWindow(t, seq, ack, win, flags);
             // ECN data plane (RFC 3168 §6.1.2-§6.1.5) — synchronized
-            // states only, AFTER segment acceptability (ACK in window).
-            // Processing ECN before the acceptability gate let a single
-            // spoofed ECE/CE segment in the 4-tuple repeatedly collapse
-            // cwnd — a throughput-DoS with no memory-safety impact.
+            // states only, AFTER both §3.9 sequence-number acceptability
+            // and ACK-in-window validation.
             if (t.ecn_ok && (flags & kFlagSyn) == 0)
             {
                 // §6.1.3: an IP-layer CE mark obliges us to echo ECE on

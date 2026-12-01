@@ -369,6 +369,10 @@ void SendStandaloneRst(const NetInterfaceSnapshot& interface, const MacAddress& 
 // Send / Recv on the public surface.
 bool AckInWindow(u32 ack, u32 snd_una, u32 snd_nxt);
 
+/// RFC 793 §3.9 / RFC 9293 §3.10.7.4 sequence-number acceptability
+/// test for synchronized / SYN_RCVD states (`rcv_nxt` / `rcv_wnd`).
+bool SegmentSeqAcceptable(const Tcb& t, u32 seq, u32 payload_len, u8 flags);
+
 /// Apply a peer advertised send window if this ACK is at least as fresh as
 /// the last accepted window update.  SYN windows are never scaled; every
 /// later segment uses the peer-negotiated RFC 7323 scale.  Exposed so the
