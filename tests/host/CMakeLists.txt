@@ -1772,6 +1772,11 @@ add_host_test(syscall_vk_win32_hardening)
 # and Aurora titlebar button hover visuals (drivers/video/backdrop_blur.h).
 add_host_test(backdrop_blur)
 
+# Phase 3 Aurora frosted shell overlays: Dark/Light Rec. 601 palettes, toast
+# layout, calendar month nav, volume slider/wheel math, tray origin clamp,
+# dialog hit-testing, and modal gesture HUD geometry.
+add_host_test(overlay_frosted_layout)
+
 # Aurora Alt+Tab window switcher HUD state machine and geometry
 # (drivers/video/alt_tab_hud_core.h).
 add_host_test(alt_tab_hud)

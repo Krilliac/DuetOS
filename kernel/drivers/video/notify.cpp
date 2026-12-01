@@ -6,6 +6,7 @@
 #include "drivers/video/app_widgets/widget_group.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/shadow.h"
 #include "drivers/video/sound_cue.h"
 #include "drivers/video/taskbar.h"
 #include "drivers/video/theme.h"
@@ -200,6 +201,65 @@ void RebindNotifyBounds(u32 box_x, u32 box_y, u32 box_w, u32 box_h, u32 text_x, 
     l.text = g_toast.text;
 }
 
+OverlayFrostedThemeInput BuildThemeInput(const Theme& th)
+{
+    return OverlayFrostedThemeInput{
+        .tactility_enabled = ThemeTactilityEffective(),
+        .surface_radius = th.surface_radius,
+        .glass_alpha = th.glass_alpha,
+        .sheen_alpha = th.sheen_alpha,
+        .hover_lift_alpha = th.hover_lift_alpha,
+        .shadow_intensity_active = th.shadow_intensity_active,
+        .surface_bg = th.taskbar_bg,
+        .surface_border = th.taskbar_border,
+        .surface_fg = th.taskbar_fg,
+        .accent = th.taskbar_accent,
+        .accent_peer = th.accent_peer,
+    };
+}
+
+void CopyToastEllipsis(char* dst, u32 cap, const char* src, u32 max_px)
+{
+    if (dst == nullptr || cap == 0u)
+    {
+        return;
+    }
+    if (src == nullptr || src[0] == '\0')
+    {
+        dst[0] = '\0';
+        return;
+    }
+    u32 len = 0u;
+    while (src[len] != '\0' && len + 1u < cap)
+    {
+        dst[len] = src[len];
+        ++len;
+    }
+    dst[len] = '\0';
+    if (max_px == 0u || ChromeTextMeasure(ChromeTextRole::Body, dst) <= max_px)
+    {
+        return;
+    }
+    while (len > 1u)
+    {
+        --len;
+        if (len + 3u < cap)
+        {
+            dst[len] = '.';
+            dst[len + 1u] = '.';
+            dst[len + 2u] = '\0';
+        }
+        else
+        {
+            dst[len] = '\0';
+        }
+        if (ChromeTextMeasure(ChromeTextRole::Body, dst) <= max_px)
+        {
+            return;
+        }
+    }
+}
+
 } // namespace
 
 void NotifyShow(const char* text)
@@ -221,8 +281,14 @@ void NotifyShowKindFor(const char* text, NotifyKind kind, u32 ttl_ticks)
 {
     if (text == nullptr || text[0] == '\0' || ttl_ticks == 0)
     {
+        const bool was_active = (g_toast.ttl > 0 && g_toast.len > 0);
         g_toast.len = 0;
         g_toast.ttl = 0;
+        g_toast.text[0] = '\0';
+        if (was_active)
+        {
+            FramebufferDropSnapshot();
+        }
         return;
     }
     const u32 n = StrLenCapped(text, kNotifyMaxText);
@@ -321,48 +387,95 @@ void NotifyRedraw()
     }
 
     const auto& th = ThemeCurrent();
+    const OverlayFrostedPalette pal = ComputeOverlayFrostedPalette(BuildThemeInput(th));
     const u32 tb_h = TaskbarHeight();
-    const u32 padding_x = 12;
-    const u32 padding_y = 6;
-    const u32 text_w = g_toast.len * 8;
-    const u32 box_w = text_w + 2 * padding_x;
-    const u32 box_h = 8 + 2 * padding_y;
-    const u32 margin = 8;
-    if (box_w + margin > fb.width)
+
+    if (pal.aurora_glass)
     {
-        --g_toast.ttl;
-        return;
+        const u32 measured_w = ChromeTextMeasure(ChromeTextRole::Body, g_toast.text);
+        const u32 text_w = (measured_w > 0u) ? measured_w : (g_toast.len * 8u);
+        const u32 text_h = ChromeTextRoleHeight(ChromeTextRole::Body);
+        const NotifyToastLayout layout = ComputeNotifyToastLayout(fb.width, fb.height, tb_h, text_w, text_h, true);
+        if (!layout.valid)
+        {
+            --g_toast.ttl;
+            return;
+        }
+
+        const u32 stripe_rgb = NotifyCategoryAccentRgb(g_toast.kind, pal);
+        const u32 max_r = ((layout.box_w < layout.box_h) ? layout.box_w : layout.box_h) / 2u;
+        const u32 radius = (pal.corner_radius > 10u ? 10u : pal.corner_radius);
+        const u32 eff_r = (radius > max_r) ? max_r : radius;
+
+        const u8 atlas_opacity = ThemeIntensityEffective(th.shadow_intensity_active);
+        if (atlas_opacity > 0u)
+        {
+            RenderSoftShadow(static_cast<i32>(layout.box_x), static_cast<i32>(layout.box_y), layout.box_w, layout.box_h,
+                             12U, atlas_opacity, 0x00000000U);
+        }
+
+        FramebufferApplyBackdropBlur(layout.box_x, layout.box_y, layout.box_w, layout.box_h, 5u, 2u, pal.glass_argb,
+                                     eff_r);
+        FramebufferDrawRoundRect(layout.box_x, layout.box_y, layout.box_w, layout.box_h, eff_r, pal.border_rgb);
+        if (layout.box_w > 2u * eff_r)
+        {
+            FramebufferBlendFill(layout.box_x + eff_r, layout.box_y + 1u, layout.box_w - 2u * eff_r, 1u,
+                                 pal.sheen_argb);
+        }
+
+        // Category accent stripe on the left edge of the frosted card.
+        if (layout.stripe_w > 0u && layout.stripe_h > 0u)
+        {
+            FramebufferFillRoundRect(layout.stripe_x, layout.stripe_y, layout.stripe_w, layout.stripe_h, 2u,
+                                     stripe_rgb);
+        }
+
+        char fitted[kNotifyMaxText + 1];
+        CopyToastEllipsis(fitted, sizeof(fitted), g_toast.text, layout.text_w);
+        ChromeTextDraw(ChromeTextRole::Body, layout.text_x, layout.text_y, fitted, pal.ink_rgb, pal.surface_rgb);
+
+        BindNotifyOnce();
+        RebindNotifyBounds(layout.box_x, layout.box_y, layout.box_w, layout.box_h, layout.text_x, layout.text_y,
+                           layout.text_w, layout.text_h, pal.surface_rgb, pal.border_rgb, pal.ink_rgb);
     }
-    const u32 box_x = fb.width - box_w - margin;
-    const u32 baseline = (fb.height > tb_h) ? fb.height - tb_h : 0;
-    const u32 box_y = (baseline > box_h + margin) ? baseline - box_h - margin : 0;
+    else
+    {
+        const u32 padding_x = 12;
+        const u32 padding_y = 6;
+        const u32 text_w = g_toast.len * 8;
+        const u32 box_w = text_w + 2 * padding_x;
+        const u32 box_h = 8 + 2 * padding_y;
+        const u32 margin = 8;
+        if (box_w + margin > fb.width)
+        {
+            --g_toast.ttl;
+            return;
+        }
+        const u32 box_x = fb.width - box_w - margin;
+        const u32 baseline = (fb.height > tb_h) ? fb.height - tb_h : 0;
+        const u32 box_y = (baseline > box_h + margin) ? baseline - box_h - margin : 0;
 
-    // Background panel: severity-driven (Info uses theme accent;
-    // Warning / Error / Success use fixed swatches that read as
-    // "system chrome" but visually distinct from neutral status).
-    // Border matches window_border for visual consistency with
-    // the rest of the chrome.
-    const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);
+        // Background panel: severity-driven (Info uses theme accent;
+        // Warning / Error / Success use fixed swatches that read as
+        // "system chrome" but visually distinct from neutral status).
+        const u32 panel_rgb = KindPanelRgb(g_toast.kind, th.taskbar_accent);
 
-    // Pass D chrome: bind the panel + label widgets once, anchor
-    // them to the just-computed box, then paint via the
-    // WidgetGroup. AppPanel handles tactility-on shadow internally,
-    // so a `tactility=on` theme now drops a soft drop-shadow under
-    // the toast — used to be a hard 1 px border only.
-    BindNotifyOnce();
-    const u32 text_x = box_x + padding_x;
-    const u32 text_y = box_y + padding_y;
-    RebindNotifyBounds(box_x, box_y, box_w, box_h, text_x, text_y, text_w, box_h - 2 * padding_y, panel_rgb,
-                       th.window_border, th.banner_fg);
+        BindNotifyOnce();
+        const u32 text_x = box_x + padding_x;
+        const u32 text_y = box_y + padding_y;
+        RebindNotifyBounds(box_x, box_y, box_w, box_h, text_x, text_y, text_w, box_h - 2 * padding_y, panel_rgb,
+                           th.window_border, th.banner_fg);
 
-    Compose compose_ctx{};
-    g_notify.PaintAll(compose_ctx);
+        Compose compose_ctx{};
+        g_notify.PaintAll(compose_ctx);
+    }
 
     --g_toast.ttl;
     if (g_toast.ttl == 0)
     {
         g_toast.len = 0;
         g_toast.text[0] = '\0';
+        FramebufferDropSnapshot();
     }
 }
 

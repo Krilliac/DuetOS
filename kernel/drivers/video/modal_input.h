@@ -30,6 +30,48 @@
 namespace duetos::drivers::video
 {
 
+struct ModalInputHudRect
+{
+    bool valid;
+    u32 x;
+    u32 y;
+    u32 w;
+    u32 h;
+};
+
+/// Compute centered floating pill coordinates above the taskbar for the
+/// modal Move / Size gesture HUD.
+constexpr ModalInputHudRect ModalInputComputeHudRect(u32 fb_w, u32 fb_h, u32 taskbar_h, u32 text_w, u32 text_h)
+{
+    ModalInputHudRect out{};
+    if (fb_w == 0u || fb_h == 0u)
+    {
+        return out;
+    }
+    constexpr u32 kPadX = 16u;
+    constexpr u32 kPadY = 8u;
+    constexpr u32 kMargin = 14u;
+    const u32 eff_text_w = (text_w > 0u) ? text_w : 180u;
+    const u32 eff_text_h = (text_h > 0u) ? text_h : 12u;
+    const u32 raw_w = eff_text_w + 2u * kPadX;
+    const u32 h = eff_text_h + 2u * kPadY;
+    if (fb_w <= 2u * kMargin || h + kMargin > fb_h)
+    {
+        return out;
+    }
+    const u32 max_w = fb_w - 2u * kMargin;
+    const u32 w = (raw_w > max_w) ? max_w : raw_w;
+    const u32 x = (fb_w - w) / 2u;
+    const u32 work_h = (fb_h > taskbar_h) ? (fb_h - taskbar_h) : fb_h;
+    const u32 y = (work_h > h + kMargin) ? (work_h - h - kMargin) : 0u;
+    out.valid = true;
+    out.x = x;
+    out.y = y;
+    out.w = w;
+    out.h = h;
+    return out;
+}
+
 using ModalMotionFn = void (*)(u32 cx, u32 cy, void* user);
 using ModalCommitFn = void (*)(u32 cx, u32 cy, void* user);
 using ModalCancelFn = void (*)(void* user);
@@ -65,5 +107,10 @@ void ModalInputOnPress(u32 cx, u32 cy);
 
 /// Keyboard Esc hook. Cancels the session without committing.
 void ModalInputOnCancel();
+
+/// Render the active modal-gesture indicator pill (Aurora frosted glass with
+/// focus glow on Aurora themes; compact framed banner on flat themes). No-op
+/// when no modal-input session is active.
+void ModalInputCompose();
 
 } // namespace duetos::drivers::video
