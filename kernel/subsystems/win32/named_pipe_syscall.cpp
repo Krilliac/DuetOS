@@ -58,6 +58,26 @@ bool CopyUserName(::duetos::core::Process* proc, const void* user_src, u64 cap_i
     return true;
 }
 
+bool AuthorizeNamedPipeName(::duetos::core::Process* proc, const char* raw_name, bool open_only,
+                            ::duetos::ipc::NamedKObjectAuthDecision* out_auth)
+{
+    using namespace ::duetos::ipc;
+    const ::duetos::core::CapSet caps = ::duetos::core::ProcessCapsSnapshot(proc);
+    const bool has_global_cap = ::duetos::core::CapSetHas(caps, ::duetos::core::kCapDebug);
+    const NamedKObjectScope caller_scope =
+        ::duetos::core::ResourceDomainKeyIsValid(proc->resource_domain)
+            ? MakeDomainNamedScope(proc->resource_domain.slot, proc->resource_domain.generation)
+            : MakeProcessFallbackNamedScope(proc->process_identity);
+    *out_auth = ParseAndAuthorizeNamedKObject(raw_name, caller_scope, /*is_mutex=*/false, open_only,
+                                              /*mutex_initial_owner=*/false, has_global_cap, /*has_signal_cap=*/true);
+    if (out_auth->status == NamedKObjectAuthStatus::DeniedGlobalCap)
+    {
+        ::duetos::core::RecordSandboxDenial(::duetos::core::kCapDebug);
+        return false;
+    }
+    return out_auth->status == NamedKObjectAuthStatus::Allowed;
+}
+
 } // namespace
 
 void DoNamedPipeCreate(arch::TrapFrame* frame)
@@ -87,9 +107,15 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Copy the name into a kernel buffer.
+    // Copy the name into a kernel buffer and enforce ResourceDomain / Global\ scope policy.
     char name[kNamedPipeMaxNameLen] = {};
     if (!CopyUserName(proc, reinterpret_cast<const void*>(frame->rdi), frame->rsi, name, sizeof(name)))
+    {
+        frame->rax = kBadResult;
+        return;
+    }
+    NamedKObjectAuthDecision auth{};
+    if (!AuthorizeNamedPipeName(proc, name, /*open_only=*/false, &auth))
     {
         frame->rax = kBadResult;
         return;
@@ -104,8 +130,9 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Allocate the pipe pool slot. read_refs = write_refs = 1.
-    const i32 pool_idx = ::duetos::ipc::PipeAlloc();
+    // Allocate the pipe pool slot attributed to this process (enforcing
+    // per-owner quota and kernel reserve). read_refs = write_refs = 1.
+    const i32 pool_idx = ::duetos::ipc::PipeAllocForOwner(proc->pid);
     if (pool_idx < 0)
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
@@ -113,11 +140,11 @@ void DoNamedPipeCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Register the name. On collision (name already in use), free
+    // Register the scoped name. On collision or per-scope cap exhaustion, free
     // both pool refs and bail out.
     u32 registry_gen = 0;
-    const i32 registry_slot =
-        NamedPipeRegisterServer(name, static_cast<u32>(pool_idx), server_is_writer, &registry_gen);
+    const i32 registry_slot = NamedPipeRegisterServerScoped(
+        auth.effective_scope, auth.canonical_name, static_cast<u32>(pool_idx), server_is_writer, &registry_gen);
     if (registry_slot < 0)
     {
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(pool_idx));
@@ -169,6 +196,12 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
         frame->rax = kBadResult;
         return;
     }
+    NamedKObjectAuthDecision auth{};
+    if (!AuthorizeNamedPipeName(proc, name, /*open_only=*/true, &auth))
+    {
+        frame->rax = kBadResult;
+        return;
+    }
 
     // Reserve the destination row before acquiring an opposite-end reference,
     // so a full table cannot consume a client retain.
@@ -179,11 +212,11 @@ void DoNamedPipeOpen(arch::TrapFrame* frame)
         return;
     }
 
-    // Lookup and opposite-end retain are one registry transaction. Exact
+    // Lookup and opposite-end retain are one scoped registry transaction. Exact
     // server close cannot recycle the pool slot between those steps.
     u32 pool_idx = 0;
     bool server_is_writer = false;
-    if (!NamedPipeConnectClient(name, &pool_idx, &server_is_writer))
+    if (!NamedPipeConnectClientScoped(auth.effective_scope, auth.canonical_name, &pool_idx, &server_is_writer))
     {
         ::duetos::core::ProcessAbortWin32FileHandle(proc, reservation);
         frame->rax = kBadResult;

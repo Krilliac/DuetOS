@@ -104,7 +104,7 @@ void KFileDestroy(KObject* obj)
 ::duetos::core::Result<KFile*> KFileCreateWithOwner(KFileKind kind, u32 pool_index, KFileProcessRelease release,
                                                     ::duetos::core::Process* owner, void* vnode, u32 flags)
 {
-    if (kind == KFileKind::Pidfd)
+    if (kind == KFileKind::Pidfd || (release != nullptr && owner == nullptr))
     {
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
@@ -367,6 +367,12 @@ void KFileSelfTest()
     if (g_selftest_owner_release_owner != owner_sentinel)
     {
         core::Panic("ipc/kfile", "self-test: owner release got wrong owner pointer");
+    }
+
+    auto bad_owner = KFileCreateWithOwner(KFileKind::DirSnapshot, 1, &SelfTestOwnerRelease, nullptr, nullptr, 0);
+    if (bad_owner.has_value())
+    {
+        core::Panic("ipc/kfile", "self-test: KFileCreateWithOwner accepted null owner with release callback");
     }
 
     arch::SerialWrite("[ipc] kfile self-test OK (Create + kind/pool round-trip + HandleTable cycle + "

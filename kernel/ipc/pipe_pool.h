@@ -46,6 +46,10 @@ namespace duetos::ipc
 
 inline constexpr u32 kPipeBufBytes = 4096;
 inline constexpr u32 kPipePoolCap = 16;
+// Per-process ceiling and kernel reserve so no single untrusted process can
+// exhaust all 16 pipe-pool slots (which also back loopback stream sockets).
+inline constexpr u32 kPipePoolPerOwnerCap = 8;
+inline constexpr u32 kPipePoolKernelReserve = 2;
 
 // Canonical negative error codes returned by pipe pool I/O operations.
 // These match the POSIX/Linux negative-errno encoding consumed directly
@@ -58,8 +62,13 @@ inline constexpr i64 kPipeErrBrokenPipe = -32; // -EPIPE (every reader closed)
 /// Claim a fresh pipe pool slot. Initialises both refcounts to 1 (one for
 /// the read end, one for the write end) so callers can hand each end off
 /// without further refcount bumps. Returns the pool index (>= 0) on success,
-/// -1 on pool exhaustion or OOM.
+/// -1 on pool exhaustion, per-owner quota exhaustion, or OOM.
+///
+/// In kernel builds, `PipeAlloc()` attributes the slot to `CurrentProcess()`
+/// (0 for kernel tasks); `PipeAllocForOwner(owner_id)` allows explicit owner
+/// attribution (owner_id == 0 is kernel/unscoped and may use reserved slots).
 i32 PipeAlloc();
+i32 PipeAllocForOwner(u64 owner_id);
 
 /// User-buffer read / write. Pin live pool entries across cancellable waits
 /// and user copies; pool teardown is deferred until pins drain.

@@ -237,6 +237,7 @@ constinit u8 g_custom_masks[kCustomCursorMax][kCursorHeight][kCursorWidth] = {};
 constinit u8 g_custom_x_hot[kCustomCursorMax] = {};
 constinit u8 g_custom_y_hot[kCustomCursorMax] = {};
 constinit bool g_custom_in_use[kCustomCursorMax] = {};
+constinit u64 g_custom_owner_pid[kCustomCursorMax] = {};
 constinit u32 g_active_custom_id = 0; // 0 = none; ≥ kCustomCursorIdBase = active
 
 // Active hotspot — the (x_hot, y_hot) the sprite is currently
@@ -632,12 +633,23 @@ void CursorPopWait()
     }
 }
 
-u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot)
+u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot, u64 owner_pid)
 {
     if (mask_240 == nullptr)
         return 0;
     if (x_hot >= kCursorWidth || y_hot >= kCursorHeight)
         return 0;
+    if (owner_pid != 0)
+    {
+        u32 owned = 0;
+        for (u32 i = 0; i < kCustomCursorMax; ++i)
+        {
+            if (g_custom_in_use[i] && g_custom_owner_pid[i] == owner_pid)
+                ++owned;
+        }
+        if (owned >= kCustomCursorPerProcessMax)
+            return 0;
+    }
     for (u32 i = 0; i < kCustomCursorMax; ++i)
     {
         if (g_custom_in_use[i])
@@ -654,10 +666,48 @@ u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot)
         }
         g_custom_x_hot[i] = x_hot;
         g_custom_y_hot[i] = y_hot;
+        g_custom_owner_pid[i] = owner_pid;
         g_custom_in_use[i] = true;
         return kCustomCursorIdBase + i;
     }
     return 0; // table full
+}
+
+bool CursorCustomOwnedBy(u32 custom_id, u64 pid)
+{
+    if (custom_id < kCustomCursorIdBase || custom_id >= kCustomCursorIdBase + kCustomCursorMax)
+        return false;
+    const u32 idx = custom_id - kCustomCursorIdBase;
+    if (!g_custom_in_use[idx])
+        return false;
+    return pid == 0 || g_custom_owner_pid[idx] == 0 || g_custom_owner_pid[idx] == pid;
+}
+
+u32 CursorReapByOwner(u64 pid)
+{
+    if (pid == 0)
+        return 0;
+    u32 reaped = 0;
+    for (u32 i = 0; i < kCustomCursorMax; ++i)
+    {
+        if (!g_custom_in_use[i] || g_custom_owner_pid[i] != pid)
+            continue;
+        if (g_active_custom_id == kCustomCursorIdBase + i)
+        {
+            CursorSetShape(CursorShape::Arrow);
+        }
+        g_custom_in_use[i] = false;
+        g_custom_owner_pid[i] = 0;
+        g_custom_x_hot[i] = 0;
+        g_custom_y_hot[i] = 0;
+        for (u32 y = 0; y < kCursorHeight; ++y)
+        {
+            for (u32 x = 0; x < kCursorWidth; ++x)
+                g_custom_masks[i][y][x] = 0;
+        }
+        ++reaped;
+    }
+    return reaped;
 }
 
 void CursorSetShapeCustom(u32 custom_id)
@@ -692,13 +742,22 @@ void CursorSetShapeCustom(u32 custom_id)
     }
 }
 
-u32 CursorRegisterCustomRgba(const u32* rgba, u32 w, u32 h, u8 x_hot, u8 y_hot)
+u32 CursorRegisterCustomRgba(const u32* rgba, u32 w, u32 h, u8 x_hot, u8 y_hot, u64 owner_pid)
 {
     if (rgba == nullptr || w == 0 || h == 0)
         return 0;
-    // Scale hotspot to 12x20 coordinate space.
-    const u8 scaled_xhot = static_cast<u8>((static_cast<u32>(x_hot) * kCursorWidth) / w);
-    const u8 scaled_yhot = static_cast<u8>((static_cast<u32>(y_hot) * kCursorHeight) / h);
+    // Clamp hotspot to source dimensions before scaling into 12x20 space so u8
+    // truncation cannot wrap an out-of-range hotspot back into bounds.
+    const u32 clamped_x = (static_cast<u32>(x_hot) < w) ? static_cast<u32>(x_hot) : (w - 1u);
+    const u32 clamped_y = (static_cast<u32>(y_hot) < h) ? static_cast<u32>(y_hot) : (h - 1u);
+    u32 scaled_x = (clamped_x * kCursorWidth) / w;
+    u32 scaled_y = (clamped_y * kCursorHeight) / h;
+    if (scaled_x >= kCursorWidth)
+        scaled_x = kCursorWidth - 1u;
+    if (scaled_y >= kCursorHeight)
+        scaled_y = kCursorHeight - 1u;
+    const u8 scaled_xhot = static_cast<u8>(scaled_x);
+    const u8 scaled_yhot = static_cast<u8>(scaled_y);
     // Nearest-neighbour resample to the fixed 12x20 mask format.
     u8 mask[kCursorHeight * kCursorWidth];
     for (u32 dy = 0; dy < kCursorHeight; ++dy)
@@ -736,7 +795,7 @@ u32 CursorRegisterCustomRgba(const u32* rgba, u32 w, u32 h, u8 x_hot, u8 y_hot)
                 outline[dy * kCursorWidth + dx] = 1;
         }
     }
-    return CursorRegisterCustom(outline, scaled_xhot, scaled_yhot);
+    return CursorRegisterCustom(outline, scaled_xhot, scaled_yhot, owner_pid);
 }
 
 } // namespace duetos::drivers::video

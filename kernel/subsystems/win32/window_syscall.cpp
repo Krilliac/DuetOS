@@ -60,12 +60,52 @@
 #include "subsystems/graphics/font.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 
 namespace duetos::subsystems::win32
 {
 
+// Internal GDI pinning & locked-snapshot helpers owned by gdi_objects.cpp.
+bool GdiPinMemDcBitmap(u64 hdc, MemDC* out_dc, Bitmap* out_bmp, u32* out_slot);
+void GdiUnpinBitmap(u32 slot);
+bool GdiLookupWindowDcTextColor(u32 public_hwnd, u32* out_rgb);
+u64 GdiLookupDcFontHandle(u64 hdc);
+
 namespace
 {
+
+struct WinGdiBitmapPinGuard
+{
+    u32 slot = kMaxBitmaps;
+    bool pinned = false;
+    WinGdiBitmapPinGuard() = default;
+    ~WinGdiBitmapPinGuard()
+    {
+        if (pinned)
+            GdiUnpinBitmap(slot);
+    }
+    WinGdiBitmapPinGuard(const WinGdiBitmapPinGuard&) = delete;
+    WinGdiBitmapPinGuard& operator=(const WinGdiBitmapPinGuard&) = delete;
+};
+
+i32 ClampI64ToI32(i64 v)
+{
+    constexpr i64 kMinI32 = -2147483647LL - 1LL;
+    constexpr i64 kMaxI32 = 2147483647LL;
+    if (v < kMinI32)
+        return static_cast<i32>(kMinI32);
+    if (v > kMaxI32)
+        return static_cast<i32>(kMaxI32);
+    return static_cast<i32>(v);
+}
+
+constinit duetos::sched::Mutex g_win_beep_lock{};
+constinit u64 g_win_beep_last_tick = 0;
+constinit bool g_win_beep_ever_called = false;
+constexpr u32 kWinBeepMinFreqHz = 37;
+constexpr u32 kWinBeepMaxFreqHz = 32767;
+constexpr u32 kWinBeepMaxDurationMs = 2000;
+constexpr u64 kWinBeepMinIntervalTicks = 5; // 50 ms at 100 Hz tick rate
 
 // SYS_WIN_POST_MSG reserves bit 31 as an internal task-target tag. Public HWND
 // values always keep bits 24..31 clear, so the two forms cannot alias.
@@ -213,11 +253,13 @@ void DoWinCreate(arch::TrapFrame* frame)
     // unrelated compose pass.
     DesktopCompose(theme.desktop_bg, nullptr);
 
+    // Capture the generation-tagged public handle BEFORE unlocking the
+    // compositor so a racing destroy/recycle on another CPU cannot alias it.
+    const u64 hwnd = WindowPublicHandle(h_comp);
     CompositorUnlock();
 
     // [win] create sentinel is emitted by WindowRegister (widget.cpp)
     // for all window creates — no duplicate needed here.
-    const u64 hwnd = WindowPublicHandle(h_comp);
     custom::OnHandleAlloc(proc, hwnd, static_cast<u32>(duetos::core::SYS_WIN_CREATE), frame->rip);
     frame->rax = hwnd;
 }
@@ -712,22 +754,21 @@ void DoGdiTextOut(arch::TrapFrame* frame)
     bool ok = false;
     if (tag == kGdiTagMemDC)
     {
-        MemDC* dc = GdiLookupMemDC(hdc);
-        if (dc != nullptr && dc->selected_bitmap != 0)
+        WinGdiBitmapPinGuard pin;
+        MemDC dc{};
+        Bitmap bmp{};
+        if (GdiPinMemDcBitmap(hdc, &dc, &bmp, &pin.slot))
         {
-            Bitmap* bmp = GdiLookupBitmap(dc->selected_bitmap);
-            if (bmp != nullptr)
-            {
-                // For memDC targets the syscall's r9 carries the
-                // TextOutA fallback colour (white from the IAT stub)
-                // which we ignore in favour of the DC's SetTextColor
-                // state. bk_mode=OPAQUE fills the glyph cell
-                // background with bk_color; TRANSPARENT leaves it
-                // unchanged.
-                const bool opaque = (dc->bk_mode == kBkModeOpaque);
-                GdiPaintTextOnBitmapWithFont(bmp, x, y, text, dc->text_color, dc->bk_color, opaque, dc->selected_font);
-                ok = true;
-            }
+            pin.pinned = true;
+            // For memDC targets the syscall's r9 carries the
+            // TextOutA fallback colour (white from the IAT stub)
+            // which we ignore in favour of the DC's SetTextColor
+            // state. bk_mode=OPAQUE fills the glyph cell
+            // background with bk_color; TRANSPARENT leaves it
+            // unchanged.
+            const bool opaque = (dc.bk_mode == kBkModeOpaque);
+            GdiPaintTextOnBitmapWithFont(&bmp, x, y, text, dc.text_color, dc.bk_color, opaque, dc.selected_font);
+            ok = true;
         }
     }
     else
@@ -738,9 +779,9 @@ void DoGdiTextOut(arch::TrapFrame* frame)
         // default-white for TextOutA, or the caller's explicit
         // COLORREF for the native SYS_GDI_TEXT_OUT path).
         u32 paint_rgb = rgb;
-        WindowDcState* s = GdiWindowDcState(static_cast<u32>(hdc));
-        if (s != nullptr && s->text_color_set)
-            paint_rgb = s->text_color;
+        u32 dc_text_rgb = 0;
+        if (GdiLookupWindowDcTextColor(static_cast<u32>(hdc), &dc_text_rgb))
+            paint_rgb = dc_text_rgb;
         CompositorLock();
         const u32 h_comp = HwndToCompositorHandleForCaller(hdc, proc->pid);
         if (h_comp != kWindowInvalid)
@@ -801,24 +842,23 @@ void DoGdiTextOutW(arch::TrapFrame* frame)
     bool ok = false;
     if (tag == kGdiTagMemDC)
     {
-        MemDC* dc = GdiLookupMemDC(hdc);
-        if (dc != nullptr && dc->selected_bitmap != 0)
+        WinGdiBitmapPinGuard pin;
+        MemDC dc{};
+        Bitmap bmp{};
+        if (GdiPinMemDcBitmap(hdc, &dc, &bmp, &pin.slot))
         {
-            Bitmap* bmp = GdiLookupBitmap(dc->selected_bitmap);
-            if (bmp != nullptr)
-            {
-                const bool opaque = (dc->bk_mode == kBkModeOpaque);
-                GdiPaintTextOnBitmapWithFont(bmp, x, y, text, dc->text_color, dc->bk_color, opaque, dc->selected_font);
-                ok = true;
-            }
+            pin.pinned = true;
+            const bool opaque = (dc.bk_mode == kBkModeOpaque);
+            GdiPaintTextOnBitmapWithFont(&bmp, x, y, text, dc.text_color, dc.bk_color, opaque, dc.selected_font);
+            ok = true;
         }
     }
     else
     {
         u32 paint_rgb = rgb;
-        WindowDcState* s = GdiWindowDcState(static_cast<u32>(hdc));
-        if (s != nullptr && s->text_color_set)
-            paint_rgb = s->text_color;
+        u32 dc_text_rgb = 0;
+        if (GdiLookupWindowDcTextColor(static_cast<u32>(hdc), &dc_text_rgb))
+            paint_rgb = dc_text_rgb;
         CompositorLock();
         const u32 h_comp = HwndToCompositorHandleForCaller(hdc, proc->pid);
         if (h_comp != kWindowInvalid)
@@ -1224,8 +1264,22 @@ void DoWinGetCursor(arch::TrapFrame* frame)
 void DoWinSetCursor(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
-    const u32 x = static_cast<u32>(frame->rdi);
-    const u32 y = static_cast<u32>(frame->rsi);
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+    {
+        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+        frame->rax = 0;
+        return;
+    }
+    // Interpret signed screen coordinates and clamp to framebuffer extents so
+    // extreme values (e.g. INT32_MIN / 0x80000000) cannot overflow i32 deltas.
+    const i32 raw_x = static_cast<i32>(static_cast<u32>(frame->rdi));
+    const i32 raw_y = static_cast<i32>(static_cast<u32>(frame->rsi));
+    const FramebufferInfo fb = FramebufferGet();
+    const u32 max_x = (fb.width > 0) ? (fb.width - 1u) : 1023u;
+    const u32 max_y = (fb.height > 0) ? (fb.height - 1u) : 767u;
+    const u32 x = (raw_x <= 0) ? 0u : ((static_cast<u32>(raw_x) > max_x) ? max_x : static_cast<u32>(raw_x));
+    const u32 y = (raw_y <= 0) ? 0u : ((static_cast<u32>(raw_y) > max_y) ? max_y : static_cast<u32>(raw_y));
     CompositorLock();
     WindowSetCursor(x, y);
     CompositorUnlock();
@@ -1342,9 +1396,44 @@ void DoWinSetCapture(arch::TrapFrame* frame)
         return;
     }
     CompositorLock();
+    const WindowHandle cur = WindowGetCapture();
+    const bool foreign_capture = (cur != kWindowInvalid && !WindowOwnedByProcess(cur, proc->pid));
+    if (frame->rdi == 0)
+    {
+        // Releasing capture via SetCapture(NULL) must never clear another process's capture.
+        if (foreign_capture)
+        {
+            CompositorUnlock();
+            frame->rax = 0;
+            return;
+        }
+        const WindowHandle prev = WindowSetCapture(kWindowInvalid);
+        const u64 prev_hwnd =
+            (prev != kWindowInvalid && WindowOwnedByProcess(prev, proc->pid)) ? WindowPublicHandle(prev) : 0;
+        CompositorUnlock();
+        frame->rax = prev_hwnd;
+        return;
+    }
     const u32 h_comp = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
+    if (h_comp == kWindowInvalid)
+    {
+        // Fail closed on foreign or stale HWND instead of clearing active capture.
+        CompositorUnlock();
+        frame->rax = 0;
+        return;
+    }
+    // A background process cannot steal capture from another process while that
+    // other process is active; only the active process may supersede foreign capture.
+    const WindowHandle active = WindowActive();
+    if (foreign_capture && (active == kWindowInvalid || !WindowOwnedByProcess(active, proc->pid)))
+    {
+        CompositorUnlock();
+        frame->rax = 0;
+        return;
+    }
     const WindowHandle prev = WindowSetCapture(h_comp);
-    const u64 prev_hwnd = WindowPublicHandle(prev);
+    const u64 prev_hwnd =
+        (prev != kWindowInvalid && WindowOwnedByProcess(prev, proc->pid)) ? WindowPublicHandle(prev) : 0;
     CompositorUnlock();
     frame->rax = prev_hwnd;
 }
@@ -1352,18 +1441,38 @@ void DoWinSetCapture(arch::TrapFrame* frame)
 void DoWinReleaseCapture(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
+    bool ok = true;
     CompositorLock();
-    WindowReleaseCapture();
+    const WindowHandle cur = WindowGetCapture();
+    if (cur != kWindowInvalid)
+    {
+        if (WindowOwnedByProcess(cur, proc->pid))
+            WindowReleaseCapture();
+        else
+            ok = false;
+    }
     CompositorUnlock();
-    frame->rax = 1;
+    frame->rax = ok ? 1 : 0;
 }
 
 void DoWinGetCapture(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     CompositorLock();
     const WindowHandle h = WindowGetCapture();
-    const u64 hwnd = WindowPublicHandle(h);
+    const u64 hwnd = (h != kWindowInvalid && WindowOwnedByProcess(h, proc->pid)) ? WindowPublicHandle(h) : 0;
     CompositorUnlock();
     frame->rax = hwnd;
 }
@@ -1373,6 +1482,13 @@ void DoWinGetCapture(arch::TrapFrame* frame)
 void DoWinClipSetText(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+    {
+        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+        frame->rax = 0;
+        return;
+    }
     char text[kWindowClipboardMax];
     if (!CopyUserString(text, sizeof(text), frame->rdi))
     {
@@ -1387,6 +1503,13 @@ void DoWinClipSetText(arch::TrapFrame* frame)
 void DoWinClipGetText(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+    {
+        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+        frame->rax = 0;
+        return;
+    }
     const u64 user_ptr = frame->rdi;
     const u64 cap = frame->rsi;
     if (user_ptr == 0 || cap == 0)
@@ -1622,8 +1745,8 @@ void DoGdiFillRectUser(arch::TrapFrame* frame)
         frame->rax = 1; // empty rect is a valid no-op
         return;
     }
-    const i32 w = r - x;
-    const i32 h = b - y;
+    const i32 w = ClampI64ToI32(static_cast<i64>(r) - static_cast<i64>(x));
+    const i32 h = ClampI64ToI32(static_cast<i64>(b) - static_cast<i64>(y));
     const u32 rgb = ColorRefToRgb(frame->rdx);
 
     // Dispatch by handle tag: memDC targets paint directly into
@@ -1634,15 +1757,14 @@ void DoGdiFillRectUser(arch::TrapFrame* frame)
     bool ok = false;
     if (tag == kGdiTagMemDC)
     {
-        MemDC* dc = GdiLookupMemDC(hdc);
-        if (dc != nullptr && dc->selected_bitmap != 0)
+        WinGdiBitmapPinGuard pin;
+        MemDC dc{};
+        Bitmap bmp{};
+        if (GdiPinMemDcBitmap(hdc, &dc, &bmp, &pin.slot))
         {
-            Bitmap* bmp = GdiLookupBitmap(dc->selected_bitmap);
-            if (bmp != nullptr)
-            {
-                GdiPaintRectOnBitmap(bmp, x, y, w, h, rgb);
-                ok = true;
-            }
+            pin.pinned = true;
+            GdiPaintRectOnBitmap(&bmp, x, y, w, h, rgb);
+            ok = true;
         }
     }
     else
@@ -1692,64 +1814,54 @@ static u64 DrawTextAsciiOnDc(u64 hdc, const char* text, u64 copy_len, u64 user_r
     const i32 rb = rect[3];
     if (rr <= rx || rb <= ry)
         return 0;
-    const i32 rw = rr - rx;
-    const i32 rh = rb - ry;
+    const i64 rw = static_cast<i64>(rr) - static_cast<i64>(rx);
+    const i64 rh = static_cast<i64>(rb) - static_cast<i64>(ry);
 
-    // Resolve the DC's font to compute text dimensions.
-    u64 font_handle = 0;
-    {
-        MemDC* mdc = GdiLookupMemDC(hdc);
-        if (mdc != nullptr)
-            font_handle = mdc->selected_font;
-        else
-        {
-            WindowDcState* ws = GdiWindowDcState(static_cast<u32>(hdc));
-            if (ws != nullptr)
-                font_handle = ws->selected_font;
-        }
-    }
+    // Resolve the DC's font under g_gdi_lock to compute text dimensions.
+    const u64 font_handle = GdiLookupDcFontHandle(hdc);
     const graphics::FontEntry* font = GdiResolveDcFont(font_handle);
-    const i32 glyph_w = font ? static_cast<i32>(font->glyph_width) : 8;
-    const i32 glyph_h = font ? static_cast<i32>(font->glyph_height) : 8;
-    const i32 text_w = static_cast<i32>(copy_len) * glyph_w;
-    const i32 text_h = glyph_h;
+    const i64 glyph_w = font ? static_cast<i64>(font->glyph_width) : 8;
+    const i64 glyph_h = font ? static_cast<i64>(font->glyph_height) : 8;
+    const i64 text_w = static_cast<i64>(copy_len) * glyph_w;
+    const i64 text_h = glyph_h;
     (void)kDtSingleLine;
 
-    i32 px = rx;
-    i32 py = ry;
+    i64 px64 = rx;
+    i64 py64 = ry;
     if (format & kDtCenter)
-        px = rx + (rw - text_w) / 2;
+        px64 = static_cast<i64>(rx) + (rw - text_w) / 2;
     else if (format & kDtRight)
-        px = rr - text_w;
+        px64 = static_cast<i64>(rr) - text_w;
     else
         (void)kDtLeft;
 
     if (format & kDtVCenter)
-        py = ry + (rh - text_h) / 2;
+        py64 = static_cast<i64>(ry) + (rh - text_h) / 2;
+
+    const i32 px = ClampI64ToI32(px64);
+    const i32 py = ClampI64ToI32(py64);
 
     const u64 tag = hdc & kGdiTagMask;
     bool ok = false;
     if (tag == kGdiTagMemDC)
     {
-        MemDC* dc = GdiLookupMemDC(hdc);
-        if (dc != nullptr && dc->selected_bitmap != 0)
+        WinGdiBitmapPinGuard pin;
+        MemDC dc{};
+        Bitmap bmp{};
+        if (GdiPinMemDcBitmap(hdc, &dc, &bmp, &pin.slot))
         {
-            Bitmap* bmp = GdiLookupBitmap(dc->selected_bitmap);
-            if (bmp != nullptr)
-            {
-                const bool opaque = (dc->bk_mode == kBkModeOpaque);
-                GdiPaintTextOnBitmapWithFont(bmp, px, py, text, dc->text_color, dc->bk_color, opaque,
-                                             dc->selected_font);
-                ok = true;
-            }
+            pin.pinned = true;
+            const bool opaque = (dc.bk_mode == kBkModeOpaque);
+            GdiPaintTextOnBitmapWithFont(&bmp, px, py, text, dc.text_color, dc.bk_color, opaque, dc.selected_font);
+            ok = true;
         }
     }
     else if (tag == 0)
     {
         u32 fg = 0x00FFFFFF;
-        WindowDcState* s = GdiWindowDcState(static_cast<u32>(hdc));
-        if (s != nullptr && s->text_color_set)
-            fg = s->text_color;
+        u32 dc_text_rgb = 0;
+        if (GdiLookupWindowDcTextColor(static_cast<u32>(hdc), &dc_text_rgb))
+            fg = dc_text_rgb;
         CompositorLock();
         const u32 h_comp = HwndToCompositorHandleForCaller(hdc, proc->pid);
         if (h_comp != kWindowInvalid)
@@ -1881,9 +1993,15 @@ void DoWinValidate(arch::TrapFrame* frame)
 void DoWinGetActive(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     CompositorLock();
     const WindowHandle h = WindowActive();
-    const u64 hwnd = WindowPublicHandle(h);
+    const u64 hwnd = (h != kWindowInvalid && WindowOwnedByProcess(h, proc->pid)) ? WindowPublicHandle(h) : 0;
     CompositorUnlock();
     frame->rax = hwnd;
 }
@@ -1900,13 +2018,14 @@ void DoWinSetActive(arch::TrapFrame* frame)
     CompositorLock();
     const WindowHandle prev = WindowActive();
     const u32 h_comp = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
+    u64 prev_hwnd = 0;
     if (h_comp != kWindowInvalid)
     {
         WindowRaise(h_comp); // raise also marks active
         const Theme& theme = ThemeCurrent();
         DesktopCompose(theme.desktop_bg, nullptr);
+        prev_hwnd = (prev != kWindowInvalid && WindowOwnedByProcess(prev, proc->pid)) ? WindowPublicHandle(prev) : 0;
     }
-    const u64 prev_hwnd = WindowPublicHandle(prev);
     CompositorUnlock();
     frame->rax = prev_hwnd;
 }
@@ -1973,9 +2092,10 @@ void DoWinGetMetric(arch::TrapFrame* frame)
 void DoWinEnum(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
     const u64 user_ptr = frame->rdi;
     const u64 cap = frame->rsi;
-    if (user_ptr == 0 || cap == 0)
+    if (proc == nullptr || user_ptr == 0 || cap == 0)
     {
         frame->rax = 0;
         return;
@@ -1986,7 +2106,7 @@ void DoWinEnum(arch::TrapFrame* frame)
     const u32 total = WindowRegistryCount();
     for (u32 i = 0; i < total && n < cap && n < kMaxWindows; ++i)
     {
-        if (WindowIsAlive(i) && WindowIsVisible(i))
+        if (WindowIsAlive(i) && WindowIsVisible(i) && WindowOwnedByProcess(i, proc->pid))
         {
             buf[n++] = WindowPublicHandle(i);
         }
@@ -2028,6 +2148,12 @@ bool AsciiEqualIcase(const char* a, const char* b, u64 cap)
 void DoWinFind(arch::TrapFrame* frame)
 {
     using namespace duetos::drivers::video;
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = 0;
+        return;
+    }
     char target[duetos::core::kWinTitleMax + 1];
     if (!CopyUserString(target, sizeof(target), frame->rdi))
     {
@@ -2039,7 +2165,7 @@ void DoWinFind(arch::TrapFrame* frame)
     const u32 total = WindowRegistryCount();
     for (u32 i = 0; i < total; ++i)
     {
-        if (!WindowIsAlive(i))
+        if (!WindowIsAlive(i) || !WindowOwnedByProcess(i, proc->pid))
             continue;
         const char* title = WindowTitle(i);
         if (title != nullptr && AsciiEqualIcase(title, target, duetos::core::kWinTitleMax))
@@ -2211,7 +2337,29 @@ void DoWinCaret(arch::TrapFrame* frame)
             ok = false;
             break;
         }
-        WindowCaretCreate(owner, static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx));
+        // Bound caret dimensions so a malicious caller cannot black out the
+        // desktop or overflow FramebufferFillRect's x+w / y+h bounds.
+        constexpr u32 kCaretMaxW = 64;
+        constexpr u32 kCaretMaxH = 256;
+        u32 cw = static_cast<u32>(frame->rsi);
+        u32 ch = static_cast<u32>(frame->rdx);
+        if (cw == 0)
+            cw = 1;
+        else if (cw > kCaretMaxW)
+            cw = kCaretMaxW;
+        if (ch == 0)
+            ch = 1;
+        else if (ch > kCaretMaxH)
+            ch = kCaretMaxH;
+        u32 rx = 0, ry = 0, rw = 0, rh = 0;
+        if (WindowGetClientRect(owner, &rx, &ry, &rw, &rh))
+        {
+            if (rw > 0 && cw > rw)
+                cw = rw;
+            if (rh > 0 && ch > rh)
+                ch = rh;
+        }
+        WindowCaretCreate(owner, cw, ch);
         break;
     }
     case 1: // Destroy
@@ -2223,13 +2371,39 @@ void DoWinCaret(arch::TrapFrame* frame)
         WindowCaretDestroy();
         break;
     case 2: // SetPos(x, y)
+    {
         if (!caller_owns_caret)
         {
             ok = false;
             break;
         }
-        WindowCaretSetPos(static_cast<u32>(frame->rsi), static_cast<u32>(frame->rdx));
+        u32 px = static_cast<u32>(frame->rsi);
+        u32 py = static_cast<u32>(frame->rdx);
+        u32 rx = 0, ry = 0, rw = 0, rh = 0;
+        if (WindowGetClientRect(cur.owner, &rx, &ry, &rw, &rh) && rw > 0 && rh > 0)
+        {
+            if (px < rx)
+                px = rx;
+            else if (px >= rx + rw)
+                px = rx + rw - 1u;
+            if (py < ry)
+                py = ry;
+            else if (py >= ry + rh)
+                py = ry + rh - 1u;
+        }
+        else
+        {
+            const FramebufferInfo fb = FramebufferGet();
+            const u32 max_x = (fb.width > 0) ? (fb.width - 1u) : 1023u;
+            const u32 max_y = (fb.height > 0) ? (fb.height - 1u) : 767u;
+            if (px > max_x)
+                px = max_x;
+            if (py > max_y)
+                py = max_y;
+        }
+        WindowCaretSetPos(px, py);
         break;
+    }
     case 3: // Show
         if (!caller_owns_caret)
         {
@@ -2256,9 +2430,38 @@ void DoWinCaret(arch::TrapFrame* frame)
 
 void DoWinBeep(arch::TrapFrame* frame)
 {
-    const u32 freq = (frame->rdi == 0) ? 800 : static_cast<u32>(frame->rdi);
-    const u32 dur = (frame->rsi == 0) ? 100 : static_cast<u32>(frame->rsi);
+    duetos::core::Process* proc = duetos::core::CurrentProcess();
+    if (proc == nullptr || !duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+    {
+        duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+        frame->rax = 0;
+        return;
+    }
+    if (frame->rsi > kWinBeepMaxDurationMs)
+    {
+        frame->rax = 0;
+        return;
+    }
+    u32 freq = (frame->rdi == 0) ? 800u : static_cast<u32>(frame->rdi);
+    if (freq < kWinBeepMinFreqHz)
+        freq = kWinBeepMinFreqHz;
+    else if (freq > kWinBeepMaxFreqHz)
+        freq = kWinBeepMaxFreqHz;
+    const u32 dur = (frame->rsi == 0) ? 100u : static_cast<u32>(frame->rsi);
+
+    duetos::sched::MutexLock(&g_win_beep_lock);
+    const u64 now = duetos::time::TickCount();
+    if (g_win_beep_ever_called && now >= g_win_beep_last_tick &&
+        (now - g_win_beep_last_tick) < kWinBeepMinIntervalTicks)
+    {
+        duetos::sched::MutexUnlock(&g_win_beep_lock);
+        frame->rax = 0;
+        return;
+    }
+    g_win_beep_last_tick = now;
+    g_win_beep_ever_called = true;
     const bool ok = duetos::drivers::audio::PcSpeakerBeep(freq, dur);
+    duetos::sched::MutexUnlock(&g_win_beep_lock);
     frame->rax = ok ? 1 : 0;
 }
 
@@ -2440,12 +2643,15 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
         return;
     }
 
-    // Pin the request to an exact live generation at admission. We retain only
-    // the opaque value and resolve it again before posting WM_COMMAND, so a
-    // destroy/reuse while the popup is open cannot redirect the notification.
+    // Pin the request to an exact live, visible, active/focused generation at
+    // admission so a background/hidden window cannot spoof a popup menu over
+    // foreground UI or monopolize the single global popup slot.
     CompositorLock();
     const u32 owner_window = HwndToCompositorHandleForCaller(req.hwnd_biased, proc->pid);
-    const u64 owner_hwnd = WindowPublicHandle(owner_window);
+    const bool owner_eligible = (owner_window != kWindowInvalid) && WindowIsAlive(owner_window) &&
+                                WindowIsVisible(owner_window) &&
+                                (WindowActive() == owner_window || WindowGetFocus() == owner_window);
+    const u64 owner_hwnd = owner_eligible ? WindowPublicHandle(owner_window) : 0;
     CompositorUnlock();
     if (owner_hwnd == 0 || owner_hwnd != req.hwnd_biased)
     {
@@ -2533,7 +2739,10 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
             }
             const u32 base = static_cast<u32>(w.child_index);
             for (u32 c = 0; c < w.child_count; ++c)
-                depth[base + c] = child_depth;
+            {
+                if (child_depth > depth[base + c])
+                    depth[base + c] = child_depth;
+            }
             if (child_depth > max_depth_reached)
                 max_depth_reached = child_depth;
         }
@@ -2640,23 +2849,30 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     // Anchor math uses the root panel's height — submenus open
     // adjacent to their parent rows and don't grow the root.
     const u32 menu_h = req.root_count * kMenuRowHeight + kMenuVPadding;
-    i32 ax = req.screen_x;
-    i32 ay = req.screen_y;
+    i64 ax = static_cast<i64>(req.screen_x);
+    i64 ay = static_cast<i64>(req.screen_y);
     if ((req.flags & kTpFlagCenterAlign) != 0)
-        ax -= static_cast<i32>(kMenuWidth / 2);
+        ax -= static_cast<i64>(kMenuWidth / 2);
     else if ((req.flags & kTpFlagRightAlign) != 0)
-        ax -= static_cast<i32>(kMenuWidth);
+        ax -= static_cast<i64>(kMenuWidth);
     if ((req.flags & kTpFlagVCenterAlign) != 0)
-        ay -= static_cast<i32>(menu_h / 2);
+        ay -= static_cast<i64>(menu_h / 2);
     else if ((req.flags & kTpFlagBottomAlign) != 0)
-        ay -= static_cast<i32>(menu_h);
+        ay -= static_cast<i64>(menu_h);
     // Clamp the anchor into the framebuffer to keep the panel on
     // screen even when the caller passes a negative or off-screen
     // origin (or alignment math pushed it off-screen).
+    const FramebufferInfo fb = FramebufferGet();
+    const i64 max_ax = (fb.width > 0) ? static_cast<i64>(fb.width - 1u) : 1023LL;
+    const i64 max_ay = (fb.height > 0) ? static_cast<i64>(fb.height - 1u) : 767LL;
     if (ax < 0)
         ax = 0;
+    else if (ax > max_ax)
+        ax = max_ax;
     if (ay < 0)
         ay = 0;
+    else if (ay > max_ay)
+        ay = max_ay;
     MenuOpen(g_tp_items, req.root_count, static_cast<u32>(ax), static_cast<u32>(ay), kTrackPopupSentinelCtx);
     DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
     CompositorUnlock();
@@ -2671,14 +2887,28 @@ void DoWinTrackPopup(arch::TrapFrame* frame)
     SerialWriteHex(req.flags);
     SerialWrite("\n");
 
-    // Wait for the dispatcher (mouse-reader / kbd-reader) to
-    // signal completion. A spurious wake re-checks g_tp_completed.
+    // Wait for the dispatcher (mouse-reader / kbd-reader) or owner-exit
+    // cancellation to signal completion. Keep g_tp_in_flight = true across
+    // the defensive MenuClose below so no second caller can overwrite static
+    // g_tp_items[] / g_tp_labels[] while g_panels[0] still references them
+    // (closes the cancel-before-MenuOpen SMP race).
     duetos::sched::MutexLock(&g_tp_lock);
     while (!g_tp_completed)
         duetos::sched::CondvarWait(&g_tp_done, &g_tp_lock);
     const u32 action = g_tp_result;
     const u32 caller_flags = g_tp_caller_flags;
     const u64 hwnd_biased = g_tp_hwnd_biased;
+    duetos::sched::MutexUnlock(&g_tp_lock);
+
+    CompositorLock();
+    if (MenuIsOpen() && MenuContext() == kTrackPopupSentinelCtx)
+    {
+        MenuClose();
+        DesktopCompose(ThemeCurrent().desktop_bg, nullptr);
+    }
+    CompositorUnlock();
+
+    duetos::sched::MutexLock(&g_tp_lock);
     g_tp_in_flight = false;
     g_tp_owner_pid = 0;
     duetos::sched::MutexUnlock(&g_tp_lock);

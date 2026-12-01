@@ -1517,3 +1517,28 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Audit #2 hardening regressions: owner-bound KFile export block (C2),
+# named-pipe domain isolation + pipe-pool quotas/reserve (H5), GDI/popup
+# boundary invariants (C3), and cursor RGBA hotspot clamp (#184 L1).
+add_host_test(gdi_ipc_hwnd_hardening)
+target_compile_definitions(test_gdi_ipc_hwnd_hardening PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_gdi_ipc_hwnd_hardening
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/syscall/service_endpoint_ingress.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_protocol_policy.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/core/service_endpoint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/channel_core.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/endpoint_request_ledger.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/kmessage_port.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_ring.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/message_abi.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/versioned_payload.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/object_transfer.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/handle_table.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/named_pipes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/ipc/pipe_pool.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/proc/credentials.cpp"
+)
+target_link_libraries(test_gdi_ipc_hwnd_hardening PRIVATE Threads::Threads)
