@@ -3053,6 +3053,41 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
     return 0;
 }
 
+bool ProcessTrySnapshotDllImagesForPanic(const Process* proc, DllImage* out_images, u64 capacity, u64* out_count)
+{
+    if (out_count != nullptr)
+    {
+        *out_count = 0;
+    }
+    if (proc == nullptr || out_count == nullptr || (capacity != 0 && out_images == nullptr))
+    {
+        return false;
+    }
+
+    // Panic/crash-dump paths must never spin-wait on dll_image_lock: this CPU
+    // or an unacknowledged peer may already own it. Fail fast rather than
+    // deadlocking or reading partially-published DllImage rows.
+    sync::SpinLockTryGuard guard(proc->dll_image_lock);
+    if (!guard)
+    {
+        return false;
+    }
+
+    const u64 count = proc->dll_image_count;
+    if (count > Process::kDllImageCap)
+    {
+        return false;
+    }
+
+    const u64 copy_count = (count < capacity) ? count : capacity;
+    for (u64 i = 0; i < copy_count; ++i)
+    {
+        out_images[i] = proc->dll_images[i];
+    }
+    *out_count = copy_count;
+    return true;
+}
+
 bool ProcessRegisterDllImage(Process* proc, const DllImage& image)
 {
     if (proc == nullptr)
@@ -3662,6 +3697,49 @@ void ProcessHandleLifetimeSelfTest()
            "saturated Section row generations are never reused");
 
     Expect(ResourceDomainRelease(section_test_domain), "Section selftest resource domain released");
+
+    // Panic-safe DLL ledger snapshot: unlocked copy, capacity clamp, fail-fast
+    // on held dll_image_lock, and fail-fast on out-of-range dll_image_count.
+    {
+        DllImage snap[2]{};
+        u64 snap_count = 99;
+        Expect(!ProcessTrySnapshotDllImagesForPanic(nullptr, snap, 2, &snap_count) && snap_count == 0,
+               "panic DLL snapshot rejects null proc");
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, nullptr, 1, &snap_count) && snap_count == 0,
+               "panic DLL snapshot rejects null buffer with non-zero cap");
+
+        DllImage img0{};
+        img0.base_va = 0x10000000ULL;
+        img0.size = 0x4000ULL;
+        DllImage img1{};
+        img1.base_va = 0x20000000ULL;
+        img1.size = 0x8000ULL;
+        Expect(ProcessRegisterDllImage(owner, img0) && ProcessRegisterDllImage(owner, img1),
+               "panic DLL snapshot fixture images registered");
+
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 2 &&
+                   snap[0].base_va == 0x10000000ULL && snap[1].base_va == 0x20000000ULL,
+               "panic DLL snapshot copies published rows");
+
+        snap_count = 99;
+        Expect(ProcessTrySnapshotDllImagesForPanic(owner, snap, 1, &snap_count) && snap_count == 1 &&
+                   snap[0].base_va == 0x10000000ULL,
+               "panic DLL snapshot respects caller capacity");
+
+        bool held_result = true;
+        u64 held_count = 99;
+        {
+            sync::SpinLockGuard hold_dll(owner->dll_image_lock);
+            held_result = ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &held_count);
+        }
+        Expect(!held_result && held_count == 0, "panic DLL snapshot fails fast when dll_image_lock is held");
+
+        owner->dll_image_count = Process::kDllImageCap + 1;
+        snap_count = 99;
+        Expect(!ProcessTrySnapshotDllImagesForPanic(owner, snap, 2, &snap_count) && snap_count == 0,
+               "panic DLL snapshot fails fast on corrupt dll_image_count");
+        owner->dll_image_count = 0;
+    }
 
     mm::KFree(target);
     mm::KFree(owner);
@@ -4905,19 +4983,30 @@ u32 LinuxFdDetachMatching(Process* p, LinuxFdDetached* detached, u32 capacity, b
         capacity = kLinuxFdHardCap;
 
     u32 count = 0;
-    sync::SpinLockGuard guard(p->linux_fd_lock);
-    for (u32 fd = 0; fd < kLinuxFdHardCap && count < capacity; ++fd)
+    bool detach_failed = false;
+    u32 failed_fd = 0;
     {
-        const Process::LinuxFd& slot = p->linux_fds[fd];
-        if (slot.state == 0 || (cloexec_only && (slot.flags & Process::kLinuxFdFlagCloexec) == 0))
-            continue;
-        detached[count] = {};
-        LinuxFdClearSnapshot(&detached[count].snapshot);
-        if (LinuxFdDetachSlotLocked(p, fd, &detached[count]))
-            ++count;
-        else
-            KLOG_ONCE_WARN_V("proc/linux-fd", "batch detach failed for live fd", fd);
+        sync::SpinLockGuard guard(p->linux_fd_lock);
+        for (u32 fd = 0; fd < kLinuxFdHardCap && count < capacity; ++fd)
+        {
+            const Process::LinuxFd& slot = p->linux_fds[fd];
+            if (slot.state == 0 || (cloexec_only && (slot.flags & Process::kLinuxFdFlagCloexec) == 0))
+                continue;
+            detached[count] = {};
+            LinuxFdClearSnapshot(&detached[count].snapshot);
+            if (LinuxFdDetachSlotLocked(p, fd, &detached[count]))
+            {
+                ++count;
+            }
+            else if (!detach_failed)
+            {
+                detach_failed = true;
+                failed_fd = fd;
+            }
+        }
     }
+    if (detach_failed)
+        KLOG_ONCE_WARN_V("proc/linux-fd", "batch detach failed for live fd", failed_fd);
     return count;
 }
 } // namespace
@@ -5379,36 +5468,45 @@ bool LinuxFdOpenDescription(Process* p, u32 fd, u64 initial_offset, u32 status_f
 {
     if (p == nullptr || fd >= 16)
         return false;
-    sync::SpinLockGuard fd_guard(p->linux_fd_lock);
-    Process::LinuxFd& lf = p->linux_fds[fd];
-    if (lf.state == 0)
-        return false;
-    if (lf.ofd != 0)
+    bool ofd_exhausted = false;
+    bool opened = false;
     {
-        // Already has a description — refresh the inline offset
-        // mirror and leave the shared object alone. (Re-opening a
-        // description over a live one would silently orphan dup
-        // siblings.)
-        sync::SpinLockGuard ofd_guard(g_ofd_lock);
-        if (lf.ofd > kOfdPoolCap || g_ofd_pool[lf.ofd - 1].refcount == 0)
+        sync::SpinLockGuard fd_guard(p->linux_fd_lock);
+        Process::LinuxFd& lf = p->linux_fds[fd];
+        if (lf.state == 0)
             return false;
-        LinuxFdOverlayOfdSnapshotLocked(g_ofd_pool[lf.ofd - 1], &lf);
-        return true;
+        if (lf.ofd != 0)
+        {
+            // Already has a description — refresh the inline offset
+            // mirror and leave the shared object alone. (Re-opening a
+            // description over a live one would silently orphan dup
+            // siblings.)
+            sync::SpinLockGuard ofd_guard(g_ofd_lock);
+            if (lf.ofd > kOfdPoolCap || g_ofd_pool[lf.ofd - 1].refcount == 0)
+                return false;
+            LinuxFdOverlayOfdSnapshotLocked(g_ofd_pool[lf.ofd - 1], &lf);
+            return true;
+        }
+        sync::SpinLockGuard g(g_ofd_lock);
+        u32 next_generation = 0;
+        if (!LinuxFdNextGeneration(lf.generation, &next_generation))
+            return false;
+        const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size);
+        if (ofd == 0)
+        {
+            ofd_exhausted = true;
+        }
+        else
+        {
+            lf.ofd = ofd;
+            lf.generation = next_generation;
+            lf.offset = initial_offset; // keep the inline mirror in step
+            opened = true;
+        }
     }
-    sync::SpinLockGuard g(g_ofd_lock);
-    u32 next_generation = 0;
-    if (!LinuxFdNextGeneration(lf.generation, &next_generation))
-        return false;
-    const u16 ofd = OfdAllocLocked(initial_offset, status_flags, lf.flags, lf.first_cluster, lf.size);
-    if (ofd == 0)
-    {
+    if (ofd_exhausted)
         KLOG_ONCE_WARN("proc/linux-fd", "OFD pool exhausted on open");
-        return false;
-    }
-    lf.ofd = ofd;
-    lf.generation = next_generation;
-    lf.offset = initial_offset; // keep the inline mirror in step
-    return true;
+    return opened;
 }
 
 u64 LinuxFdGetOffset(const Process* p, u32 fd)

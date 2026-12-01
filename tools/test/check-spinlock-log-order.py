@@ -32,7 +32,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[2]
 
-GUARD = re.compile(r"\bSpinLockGuard\s+(\w+)\s*\(\s*([\w:.\->]+)\s*\)")
+GUARD = re.compile(r"\bSpinLockGuard\s+(\w+)\s*\(")
 LOGGING = re.compile(r"\b(KLOG_\w+|SerialWrite|SerialWriteHex|KBP_PROBE\w*|ProbeFire)\s*\(")
 EXEMPT_FILES = {
     "kernel/core/panic.cpp",
@@ -107,10 +107,26 @@ def scan_text(rel: str, raw: str) -> list[dict]:
     findings: list[dict] = []
 
     for m in GUARD.finditer(clean):
+        paren_depth = 1
+        arg_end = -1
+        for pos in range(m.end(), len(clean)):
+            ch = clean[pos]
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")":
+                paren_depth -= 1
+                if paren_depth == 0:
+                    arg_end = pos
+                    break
+        if arg_end < 0:
+            continue
+        lock_expr = " ".join(clean[m.end() : arg_end].split())
+        if not lock_expr:
+            continue
         guard_line_idx = clean.count("\n", 0, m.start())
         depth = 0
         end_pos = len(clean)
-        for pos in range(m.end(), len(clean)):
+        for pos in range(arg_end + 1, len(clean)):
             ch = clean[pos]
             if ch == "{":
                 depth += 1
@@ -134,7 +150,7 @@ def scan_text(rel: str, raw: str) -> list[dict]:
                 {
                     "file": rel,
                     "guard_line": guard_line_idx + 1,
-                    "lock": m.group(2),
+                    "lock": lock_expr,
                     "hits": hits,
                 }
             )

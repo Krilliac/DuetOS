@@ -603,6 +603,10 @@ void DumpTask()
 // space" but not WHICH binary. With the DLL table, an rip in
 // the range of `kernel32.dll` reads as exactly that — even
 // before the operator runs an off-box symbolizer.
+// Single-CPU panic-serialized snapshot buffer so DumpProcessVmInfo never
+// places Process::kDllImageCap * sizeof(DllImage) on a tight panic stack.
+constinit DllImage g_panic_dll_snapshot[Process::kDllImageCap] = {};
+
 void DumpProcessVmInfo()
 {
     Process* proc = CurrentProcess();
@@ -660,22 +664,25 @@ void DumpProcessVmInfo()
         arch::SerialWrite("\n");
     }
 
-    // GAP: the DLL ledger has no panic-safe try-snapshot API. Clamp one
-    // count read so a peer that missed the panic stop cannot make this walk
-    // leave the fixed array; individual append-only rows may be inconsistent.
-    u64 dll_image_count = proc->dll_image_count;
-    if (dll_image_count > Process::kDllImageCap)
+    // Snapshot the DLL ledger through one fail-fast non-blocking try-acquire
+    // on proc->dll_image_lock. If the lock is busy or self-held (or the count
+    // is corrupt), print an explicit unavailable marker instead of deadlocking
+    // or reading partially-published rows.
+    u64 dll_image_count = 0;
+    const bool dll_snapshot_available =
+        ProcessTrySnapshotDllImagesForPanic(proc, g_panic_dll_snapshot, Process::kDllImageCap, &dll_image_count);
+    if (!dll_snapshot_available)
     {
-        dll_image_count = Process::kDllImageCap;
+        arch::SerialWrite("  loaded modules: <DLL ledger unavailable>\n");
     }
-    if (dll_image_count > 0)
+    else if (dll_image_count > 0)
     {
         arch::SerialWrite("  loaded modules (");
         arch::SerialWriteHex(dll_image_count);
         arch::SerialWrite(" DLLs):\n");
         for (u64 i = 0; i < dll_image_count; ++i)
         {
-            const DllImage& dll = proc->dll_images[i];
+            const DllImage& dll = g_panic_dll_snapshot[i];
             const char* name = dll.has_exports ? PeExportsDllName(dll.exports) : nullptr;
             arch::SerialWrite("    [");
             arch::SerialWriteHex(dll.base_va);
