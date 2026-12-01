@@ -191,24 +191,11 @@ isr_255:
  * so that a future handler which actually recovers doesn't have to touch
  * this file.
  * ------------------------------------------------------------------------- */
+.extern g_smap_enabled
+
 .align 16
 .global isr_common
 isr_common:
-    /* swapgs gate — restore the kernel's pcpu pointer into GSBASE if we
-     * entered from user mode. On entry the stack layout (from rsp) is:
-     *   vec (0), err (8), rip (16), cs (24), rflags, rsp, ss.
-     * The pushed CS's low two bits encode RPL: 0 for kernel entry,
-     * 3 for user entry. `test qword ptr [rsp+24], 3` is zero for
-     * ring-0 entry (no swapgs — GSBASE already correct) and non-zero
-     * for ring-3 entry (swapgs to retrieve the kernel pcpu pointer
-     * stashed in KERNEL_GS_BASE by EnterUserMode or by the previous
-     * iretq-to-user). Without this, any gs-relative read
-     * (cpu::CurrentCpu() etc.) from a trap handler that came from
-     * user mode would deref address 0. */
-    test    qword ptr [rsp + 24], 3
-    jz      1f
-    swapgs
-1:
     push    rax
     push    rbx
     push    rcx
@@ -224,6 +211,15 @@ isr_common:
     push    r13
     push    r14
     push    r15
+
+    /* SysV AMD64 ABI requires DF = 0 before entering any C++ call (or
+     * SafeReadKernelBytes's rep movsb), and SMAP requires AC = 0 on kernel
+     * trap/interrupt entry so user-mode AC=1 cannot disable SMAP. */
+    cld
+    cmp     byte ptr [rip + g_smap_enabled], 0
+    je      10f
+    clac
+10:
 
     /* --- DIAG (boot-tail wild-frame chase, 2026-06-04): record this trap's
      * entry shape into the fixed BSS ring (traps.cpp g_trap_ring) so a later
@@ -265,6 +261,31 @@ isr_common:
     mov     [rcx], rax             /* idx++ */
     /* --- end DIAG --- */
 
+    /* swapgs gate — restore the kernel's pcpu pointer into GSBASE. On
+     * ring-3 entry ([rsp+144] & 3 != 0) always swapgs. On ring-0 entry
+     * ([rsp+144] & 3 == 0), also verify GSBASE is already higher-half:
+     * a fault (#GP/#SS/#NP) or NMI firing between a return stub's swapgs
+     * and iretq arrives at CPL 0 with user GSBASE still live. If GSBASE
+     * lacks bit 63 while IA32_KERNEL_GS_BASE holds bit 63 (PerCpu*),
+     * swapgs back and record 1 in callee-saved r15d across TrapDispatch. */
+    xor     r15d, r15d
+    test    qword ptr [rsp + 144], 3
+    jz      11f
+    swapgs
+    jmp     12f
+11:
+    mov     ecx, 0xC0000101         /* IA32_GS_BASE */
+    rdmsr
+    test    edx, edx
+    js      12f
+    mov     ecx, 0xC0000102         /* IA32_KERNEL_GS_BASE */
+    rdmsr
+    test    edx, edx
+    jns     12f
+    swapgs
+    mov     r15d, 1
+12:
+
     /* 32-bit syscall ABI remap. Trap frame layout after the 15 pushes:
      *   [rsp+0]    r15
      *   [rsp+8]    r14
@@ -297,7 +318,10 @@ isr_common:
      * 64-bit slots before TrapDispatch reads them. Source-stable
      * order: snapshot every source via a kernel scratch register
      * BEFORE writing any target slot. */
+    /* Remap Linux int 0x80 compat syscalls (CS == 0x3B AND vector == 0x80) */
     cmp     word ptr [rsp + 144], 0x3B
+    jne     90f
+    cmp     qword ptr [rsp + 120], 0x80
     jne     90f
     /* Zero-extend every 32-bit compat GPR slot so dirty upper 32 bits never
      * cross into TrapDispatch or look like >4 GiB pointers/syscall numbers. */
@@ -345,11 +369,27 @@ isr_common:
      * the remap and the store at 0x10021111 page-faulted. */
     cmp     word ptr [rsp + 144], 0x3B
     jne     91f
+    cmp     qword ptr [rsp + 120], 0x80
+    jne     91f
     mov     r11, [rsp + 40]     /* target r10 still = user's orig rsi */
     mov     r12, [rsp + 56]     /* target r8  still = user's orig rdi */
     mov     [rsp + 80], r11     /* restore rsi slot */
     mov     [rsp + 72], r12     /* restore rdi slot */
 91:
+
+    /* Mirror of the entry swapgs gate. Do this before pop-all while
+     * callee-saved r15d still records whether Ring-0 entry performed a
+     * defensive swapgs recovery. Keep IF=0 across swapgs..iretq (iretq
+     * restores saved RFLAGS.IF). Check CS.RPL == 3 first because compat
+     * int 0x80 remap overwrites r15d (and CS == 0x3B always has RPL == 3). */
+    cli
+    test    qword ptr [rsp + 144], 3
+    jnz     21f
+    test    r15d, r15d
+    jz      22f
+21:
+    swapgs
+22:
 
     /* Unreachable today (TrapDispatch halts). Kept so the return path is
      * present when some future vector actually returns. */
@@ -370,16 +410,6 @@ isr_common:
     pop     rax
     add     rsp, 16             /* discard vector + error_code */
 
-    /* Mirror of the entry gate. Stack is now: rip (0), cs (8), rflags,
-     * rsp, ss. If we're returning to user mode (CS.RPL == 3), swapgs
-     * to restore user's GSBASE from KERNEL_GS_BASE and stash our pcpu
-     * pointer back into KERNEL_GS_BASE for the next entry. Skipped on
-     * kernel-mode returns (IRQ from kernel, kernel-side faults), where
-     * GSBASE is already what the resumed kernel context expects. */
-    test    qword ptr [rsp + 8], 3
-    jz      2f
-    swapgs
-2:
     /* Iretq-frame RIP validator (kernel-mode return only). For a
      * ring-0 → ring-0 return, the popped RIP must be inside kernel
      * `.text` or the CPU will execute random .bss / .data bytes —

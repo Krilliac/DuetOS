@@ -1724,3 +1724,12 @@ add_test(
             "${CMAKE_SOURCE_DIR}/../../tools/test/test-linux-sched-sync-security-contract.py"
             --root "${CMAKE_SOURCE_DIR}/../.."
 )
+
+# Audit #6 MM, x86_64 trap/SMAP/UMIP, KASLR, ME/PSP wraparound, and VM hardening.
+add_host_test(mm_arch_security_hardening)
+target_sources(test_mm_arch_security_hardening PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/me_psp_guard.cpp"
+)
+target_compile_definitions(test_mm_arch_security_hardening PRIVATE
+    DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)

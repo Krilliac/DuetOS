@@ -21,25 +21,41 @@ constinit bool g_activated = false;
 
 constexpr u64 kPageMask = 0xFFFULL;
 
-// Round `phys` down to a 4 KiB page boundary and `bytes` up so
-// the stored range covers every page any caller could touch.
+// Compute closed page-aligned bounds [out_first, out_last] covering `[phys, phys + bytes)`.
+// Uses saturating end-byte math so near-2^64 physical addresses and sizes never
+// wrap to 0 and bypass overlap detection.
+void NormalizeClosedRange(u64 phys, u64 bytes, u64& out_first, u64& out_last)
+{
+    out_first = phys & ~kPageMask;
+    if (bytes == 0)
+    {
+        out_last = out_first;
+        return;
+    }
+    const u64 max_u64 = ~u64(0);
+    const u64 raw_last = ((bytes - 1) <= (max_u64 - phys)) ? (phys + bytes - 1) : max_u64;
+    out_last = raw_last | kPageMask;
+}
+
+// Compute inclusive-exclusive end-clamped size for stored page-aligned BARs.
 void NormalizeRange(u64 phys, u64 bytes, u64& out_base, u64& out_size)
 {
     out_base = phys & ~kPageMask;
-    const u64 end = phys + bytes;
-    const u64 end_aligned = (end + kPageMask) & ~kPageMask;
-    out_size = end_aligned - out_base;
+    if (bytes == 0)
+    {
+        out_size = 0;
+        return;
+    }
+    u64 first = 0;
+    u64 last = 0;
+    NormalizeClosedRange(phys, bytes, first, last);
+    const u64 span_minus_1 = last - first;
+    out_size = (span_minus_1 == ~u64(0)) ? ~u64(0) : (span_minus_1 + 1);
 }
 
-// Inclusive-vs-exclusive overlap of two half-open ranges
-// [a, a+a_len) and [b, b+b_len).
-bool RangesOverlap(u64 a, u64 a_len, u64 b, u64 b_len)
+bool RangesOverlapClosed(u64 a_first, u64 a_last, u64 b_first, u64 b_last)
 {
-    if (a_len == 0 || b_len == 0)
-        return false;
-    const u64 a_end = a + a_len;
-    const u64 b_end = b + b_len;
-    return a < b_end && b < a_end;
+    return a_first <= b_last && b_first <= a_last;
 }
 
 // One firewall rule: drop everything matching (dir, proto, dst_port_lo..hi).
@@ -228,15 +244,17 @@ bool MePspGuardIsForbiddenMmio(u64 phys, u64 bytes)
 {
     if (!g_init_done || g_count == 0 || bytes == 0)
         return false;
-    u64 base = 0;
-    u64 size = 0;
-    NormalizeRange(phys, bytes, base, size);
+    u64 q_first = 0;
+    u64 q_last = 0;
+    NormalizeClosedRange(phys, bytes, q_first, q_last);
     for (u32 i = 0; i < g_count; ++i)
     {
         const auto& d = g_devices[i];
         if (!d.live || d.mmio_size == 0)
             continue;
-        if (RangesOverlap(base, size, d.mmio_phys, d.mmio_size))
+        const u64 max_u64 = ~u64(0);
+        const u64 d_last = ((d.mmio_size - 1) <= (max_u64 - d.mmio_phys)) ? (d.mmio_phys + d.mmio_size - 1) : max_u64;
+        if (RangesOverlapClosed(q_first, q_last, d.mmio_phys, d_last))
         {
             ++g_refused_calls;
             return true;

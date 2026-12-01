@@ -61,6 +61,13 @@ void DoFiberCreate(arch::TrapFrame* frame)
         return;
     }
 
+    if (!mm::IsUserAddressRangeForMode(start_address, 1, proc->user_is_pe32))
+    {
+        KLOG_WARN_V("win32/fiber", "DoFiberCreate: invalid user start address", start_address);
+        frame->rax = 0;
+        return;
+    }
+
     // Default stack: 16 pages = 64 KiB.
     constexpr u64 kDefaultFiberStackPages = 16;
     u64 pages = kDefaultFiberStackPages;

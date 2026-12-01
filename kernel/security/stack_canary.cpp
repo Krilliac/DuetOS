@@ -100,15 +100,46 @@ __attribute__((no_stack_protector)) void RandomizeStackCanary()
     duetos::u64 fresh = 0;
     unsigned char cf = 0;
 
-    // Try RDSEED up to 32 times. Falls through to RDRAND if the
-    // hardware doesn't have RDSEED or retries are exhausted.
-    for (int i = 0; i < 32; ++i)
+    duetos::u32 max_leaf = 0;
+    duetos::u32 cpuid_ebx = 0;
+    duetos::u32 cpuid_ecx = 0;
+    duetos::u32 cpuid_edx = 0;
+    asm volatile("cpuid" : "=a"(max_leaf), "=b"(cpuid_ebx), "=c"(cpuid_ecx), "=d"(cpuid_edx) : "a"(0u));
+
+    bool has_rdseed = false;
+    if (max_leaf >= 7)
     {
-        asm volatile("rdseed %0; setc %1" : "=r"(fresh), "=r"(cf));
-        if (cf)
-            break;
+        duetos::u32 eax7 = 7;
+        duetos::u32 ebx7 = 0;
+        duetos::u32 ecx7 = 0;
+        duetos::u32 edx7 = 0;
+        asm volatile("cpuid" : "+a"(eax7), "+c"(ecx7), "=b"(ebx7), "=d"(edx7));
+        has_rdseed = (ebx7 & (1u << 18)) != 0;
     }
-    if (!cf)
+
+    bool has_rdrand = false;
+    if (max_leaf >= 1)
+    {
+        duetos::u32 eax1 = 1;
+        duetos::u32 ebx1 = 0;
+        duetos::u32 ecx1 = 0;
+        duetos::u32 edx1 = 0;
+        asm volatile("cpuid" : "+a"(eax1), "+b"(ebx1), "+c"(ecx1), "=d"(edx1));
+        has_rdrand = (ecx1 & (1u << 30)) != 0;
+    }
+
+    // Try RDSEED up to 32 times if advertised by CPUID.7.0:EBX[18].
+    if (has_rdseed)
+    {
+        for (int i = 0; i < 32; ++i)
+        {
+            asm volatile("rdseed %0; setc %1" : "=r"(fresh), "=r"(cf));
+            if (cf)
+                break;
+        }
+    }
+    // Fall through to RDRAND if RDSEED was absent or exhausted and CPUID.1.0:ECX[30] is set.
+    if (!cf && has_rdrand)
     {
         for (int i = 0; i < 10; ++i)
         {
