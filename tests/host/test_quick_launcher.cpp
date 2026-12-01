@@ -220,7 +220,9 @@ void TestOpenWindowsAndCapacityBounds()
     // Empty query places active -> visible -> minimized windows ahead of apps.
     CHECK(s.MatchedItem(0)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(0)->title, "Notepad"));
     CHECK(s.MatchedItem(1)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(1)->title, "Browser"));
+    CHECK(StrEq(s.MatchedItem(1)->subtitle, "Open Window - Jump"));
     CHECK(s.MatchedItem(2)->kind == QuickLaunchKind::Window && StrEq(s.MatchedItem(2)->title, "Files"));
+    CHECK(StrEq(s.MatchedItem(2)->subtitle, "Minimized - Restore"));
     CHECK(s.MatchedItem(2)->window_minimized);
 
     // Search jumps directly to minimized PE window.
@@ -325,6 +327,11 @@ void TestMouseGeometryAndActions()
     // Small degenerate viewport returns zero rect safely.
     const QuickLauncherLayout tiny = ComputeQuickLauncherLayout(80U, 80U, 4U);
     CHECK(tiny.panel_w == 0U && tiny.panel_h == 0U);
+
+    // Short viewport clamps visible_count cleanly below requested rows.
+    const QuickLauncherLayout short_vp = ComputeQuickLauncherLayout(640U, 260U, 8U);
+    CHECK(short_vp.visible_count >= 1U && short_vp.visible_count < 8U);
+    CHECK(short_vp.panel_y + short_vp.panel_h <= 260U);
 
     const QuickLauncherLayout lay = ComputeQuickLauncherLayout(1024U, 768U, s.VisibleRowCount());
     CHECK(lay.panel_w == 540U);

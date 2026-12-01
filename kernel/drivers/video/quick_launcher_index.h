@@ -606,12 +606,12 @@ class QuickLauncherCoreState
         }
         else if (!visible)
         {
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Minimized · Restore");
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Minimized - Restore");
             detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "window minimized hidden restore jump");
         }
         else
         {
-            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Open Window · Jump");
+            detail::StrCopy(it.subtitle, kQuickLauncherSubtitleCap, "Open Window - Jump");
             detail::StrCopy(it.keywords, kQuickLauncherKeywordsCap, "window open switch focus jump");
         }
         return true;

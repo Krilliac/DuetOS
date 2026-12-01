@@ -952,16 +952,40 @@ void TaskbarRedraw()
         FramebufferDrawCircle(lens_cx, lens_cy, 4U, lens_rgb);
         FramebufferDrawLine(lens_cx + 3, lens_cy + 3, lens_cx + 6, lens_cy + 6, lens_rgb);
 
+        char typed_clipped[kQuickLauncherQueryCap + 2] = {};
         const char* prompt = "Search apps, windows...";
         const char* typed = QuickLauncherQuery();
+        constexpr u32 kMaxPromptTextW = kSearchW - 30U;
         if (launcher_open && typed != nullptr && typed[0] != '\0')
         {
-            prompt = typed;
+            u32 tlen = 0;
+            while (typed[tlen] != '\0' && tlen + 1U < kQuickLauncherQueryCap)
+            {
+                typed_clipped[tlen] = typed[tlen];
+                ++tlen;
+            }
+            typed_clipped[tlen] = '\0';
+            if (ChromeTextMeasure(ChromeTextRole::Caption, typed_clipped) > kMaxPromptTextW)
+            {
+                while (tlen > 1U)
+                {
+                    typed_clipped[tlen - 1U] = '.';
+                    typed_clipped[tlen] = '.';
+                    typed_clipped[tlen + 1U] = '\0';
+                    if (ChromeTextMeasure(ChromeTextRole::Caption, typed_clipped) <= kMaxPromptTextW)
+                    {
+                        break;
+                    }
+                    --tlen;
+                }
+            }
+            prompt = typed_clipped;
         }
-        else if (ChromeTextMeasure(ChromeTextRole::Caption, prompt) + 30U > kSearchW)
+        else if (ChromeTextMeasure(ChromeTextRole::Caption, prompt) > kMaxPromptTextW)
         {
-            prompt = (ChromeTextMeasure(ChromeTextRole::Caption, "Search apps...") + 30U <= kSearchW) ? "Search apps..."
-                                                                                                      : "Search";
+            prompt = (ChromeTextMeasure(ChromeTextRole::Caption, "Search apps...") <= kMaxPromptTextW)
+                         ? "Search apps..."
+                         : "Search";
         }
         const u32 prompt_fg = (launcher_open || search_hovered) ? g_fg : BlendOver(g_bg, g_fg, 175U);
         ChromeTextDraw(ChromeTextRole::Caption, sx + 24, text_y, prompt, prompt_fg, prompt_bg);

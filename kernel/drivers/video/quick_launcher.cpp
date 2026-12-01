@@ -343,10 +343,10 @@ void QuickLauncherRender()
     AppendStr(count_badge, sizeof(count_badge), (g_launcher.MatchCount() == 1U) ? " match" : " matches");
     const u32 badge_w = ChromeTextMeasure(ChromeTextRole::Caption, count_badge);
     const u32 badge_h = ChromeTextRoleHeight(ChromeTextRole::Caption);
-    const u32 badge_x =
-        (layout.input_w > badge_w + 16U) ? (layout.input_x + layout.input_w - badge_w - 10U) : layout.input_x;
+    const bool show_badge = (layout.input_w > badge_w + 52U);
+    const u32 badge_x = show_badge ? (layout.input_x + layout.input_w - badge_w - 10U) : 0U;
     const u32 badge_y = layout.input_y + (layout.input_h - badge_h) / 2U;
-    if (badge_x > layout.input_x + 36U)
+    if (show_badge)
     {
         ChromeTextDraw(ChromeTextRole::Caption, badge_x, badge_y, count_badge, muted_ink, well_bg_resolved);
     }
@@ -354,14 +354,18 @@ void QuickLauncherRender()
     const u32 body_h = ChromeTextRoleHeight(ChromeTextRole::Body);
     const u32 text_x = layout.input_x + 30U;
     const u32 text_y = layout.input_y + (layout.input_h > body_h ? (layout.input_h - body_h) / 2U : 2U);
-    const u32 avail_query_w = (badge_x > text_x + 14U) ? (badge_x - text_x - 10U) : 40U;
+    const u32 query_right = show_badge ? (badge_x - 8U) : (layout.input_x + layout.input_w - 8U);
+    const u32 avail_query_w = (query_right > text_x + 4U) ? (query_right - text_x - 4U) : 8U;
 
     const char* query = g_launcher.Query();
     if (query[0] == '\0')
     {
         DrawClippedText(ChromeTextRole::Body, text_x, text_y, avail_query_w,
                         "Type to search apps, windows, or actions...", muted_ink, well_bg_resolved);
-        FramebufferFillRect(text_x, layout.input_y + 7U, 2U, layout.input_h - 14U, accent);
+        if (text_x + 2U <= query_right)
+        {
+            FramebufferFillRect(text_x, layout.input_y + 7U, 2U, layout.input_h - 14U, accent);
+        }
     }
     else
     {
@@ -369,7 +373,7 @@ void QuickLauncherRender()
                         ChromeTextWeight::Bold);
         const u32 qw = ChromeTextMeasure(ChromeTextRole::Body, query, ChromeTextWeight::Bold);
         const u32 caret_x = text_x + ((qw < avail_query_w) ? qw : avail_query_w) + 2U;
-        if (caret_x + 2U < badge_x)
+        if (caret_x + 2U <= query_right)
         {
             FramebufferFillRect(caret_x, layout.input_y + 7U, 2U, layout.input_h - 14U, accent);
         }
@@ -378,9 +382,10 @@ void QuickLauncherRender()
     // Hairline separator above results.
     FramebufferFillRect(layout.list_x, layout.input_y + layout.input_h + 4U, layout.list_w, 1U, divider);
 
-    // Results list or empty message.
+    // Results list or empty message (bounded to layout.visible_count on short viewports).
     const u32 scroll = g_launcher.ScrollOffset();
-    if (g_launcher.MatchCount() == 0U || vis_rows == 0U)
+    const u32 draw_rows = layout.visible_count;
+    if (g_launcher.MatchCount() == 0U || draw_rows == 0U)
     {
         const u32 msg_y = layout.list_y + 16U;
         DrawClippedText(ChromeTextRole::Body, layout.list_x + 12U, msg_y,
@@ -392,7 +397,7 @@ void QuickLauncherRender()
         const u32 cap_h = ChromeTextRoleHeight(ChromeTextRole::Caption);
         const u32 row_radius = (panel_radius > 4U) ? 7U : 0U;
 
-        for (u32 r = 0; r < vis_rows; ++r)
+        for (u32 r = 0; r < draw_rows; ++r)
         {
             const u32 match_idx = scroll + r;
             const QuickLaunchItem* it = g_launcher.MatchedItem(match_idx);
@@ -495,13 +500,13 @@ void QuickLauncherRender()
     const u32 foot_text_y = layout.footer_y + ((layout.footer_h > foot_h) ? (layout.footer_h - foot_h) / 2U : 2U);
 
     u32 hint_max_w = layout.list_w;
-    if (g_launcher.MatchCount() > vis_rows && vis_rows > 0U)
+    if (g_launcher.MatchCount() > draw_rows && draw_rows > 0U)
     {
         char range_buf[32] = {};
         FormatUint(range_buf, sizeof(range_buf), scroll + 1U);
         AppendStr(range_buf, sizeof(range_buf), "-");
         char end_buf[16] = {};
-        FormatUint(end_buf, sizeof(end_buf), scroll + vis_rows);
+        FormatUint(end_buf, sizeof(end_buf), scroll + draw_rows);
         AppendStr(range_buf, sizeof(range_buf), end_buf);
         AppendStr(range_buf, sizeof(range_buf), " of ");
         char tot_buf[16] = {};
