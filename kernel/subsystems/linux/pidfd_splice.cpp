@@ -27,7 +27,6 @@
 
 #include "subsystems/linux/syscall_internal.h"
 
-#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/handle_table.h"
 #include "ipc/kfile.h"
@@ -82,12 +81,9 @@ void LinuxPollEventWake()
         __atomic_store_n(&g_linux_poll_event_sequence, previous + 1, __ATOMIC_RELEASE);
     sync::SpinLockRelease(g_linux_poll_event_lock, flags);
 
-    constexpr u64 kRflagsInterruptEnable = 1ULL << 9;
-    const bool interrupts_were_enabled = (arch::ReadRflags() & kRflagsInterruptEnable) != 0;
-    arch::Cli();
+    // WaitQueueWakeAll acquires g_sched_lock with IRQ-save internally and
+    // restores the caller's RFLAGS.IF on release.
     sched::WaitQueueWakeAll(&g_pidfd_exit_wq);
-    if (interrupts_were_enabled)
-        arch::Sti();
 }
 
 u64 LinuxPollEventSequenceSnapshot()
