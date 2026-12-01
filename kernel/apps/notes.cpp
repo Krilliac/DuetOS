@@ -857,6 +857,13 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     const u32 top_off = EditorTopOffset();
     const u32 ey0 = cy + top_off;
     const u32 eh0 = (ch > top_off + kFooterH) ? ch - top_off - kFooterH : 0U;
+    if (eh0 > 0U)
+    {
+        // Paint opaque editor paper so Aurora's translucent window fill keeps
+        // frosted glass on the titlebar without letting lower windows bleed
+        // through behind Notepad's text.
+        FramebufferFillRect(cx, ey0, cw, eh0, kPaperColour);
+    }
     if (cw <= 2 * kPad || eh0 <= 2 * kPad)
         return;
     const u32 x0 = cx + kPad;
