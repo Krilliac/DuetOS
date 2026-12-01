@@ -155,15 +155,23 @@ SchedTaskTrampoline:
      * reserved 8 bytes between RSP and the planted RA are dead —
      * never read, never written by trampoline code. */
     sub     rsp, 16
+    /* Stash the opaque task arg (planted in rbp by SchedCreate) in
+     * callee-saved r12 and zero rbp BEFORE calling any C++ helper or
+     * task entry. Without zeroing rbp, every kernel task's outermost
+     * `-fno-omit-frame-pointer` prologue saves `arg` as its previous
+     * RBP, so CheckTaskStackRips() / backtraces walk into `arg` (e.g.
+     * DrshClientSession* in drshd-session) and flag struct data at
+     * arg+8 as a corrupt saved RIP outside kernel .text. */
+    mov     r12, rbp
+    xor     ebp, ebp
     /* Drain this CPU's lock-pass slot. The Schedule() call that
      * switched INTO this fresh task left g_sched_lock held; we own
      * the release. A fresh task has no suspended ScheduleLockedHandoff
      * frame carrying its own pre-switch RFLAGS, so pass IF=0 and keep
      * the release masked until the explicit sti immediately below.
      * SchedFinishTaskSwitch is callee-saved-clean (extern "C"), so
-     * rbx (entry) and rbp (arg) survive
-     * the call and the existing first-run primer wiring still
-     * works. */
+     * rbx (entry) and r12 (arg) survive the call and the existing
+     * first-run primer wiring still works. */
     xor     edi, edi
     call    SchedFinishTaskSwitch
     /* The first time we run a fresh task we arrive here via ret from
@@ -177,17 +185,17 @@ SchedTaskTrampoline:
      * is the ONLY indirect call to rbx on the fresh-task path, so a
      * corrupted plant lands here. The validator (extern "C", no
      * return value, first arg in rdi) panics with a real banner if
-     * rbx fell out of [_text_start, _text_end). rbx is callee-saved
-     * by SysV ABI and the validator is `extern "C"`, so rbx survives
-     * the call and `call rbx` below still dispatches the same value
-     * the validator just inspected. rdi gets clobbered (caller-saved)
-     * — re-set from rbp on the next instruction. Observed
-     * 2026-05-22: ~1/10 SMP=8 boots faulted at a wild rip
+     * rbx fell out of [_text_start, _text_end). rbx and r12 are
+     * callee-saved by SysV ABI and the validator is `extern "C"`, so
+     * both survive the call and `call rbx` below still dispatches the
+     * same value the validator just inspected. rdi gets clobbered
+     * (caller-saved) — re-set from r12 on the next instruction.
+     * Observed 2026-05-22: ~1/10 SMP=8 boots faulted at a wild rip
      * (0x101e / 0xffffffff8132axxx) inside this trampoline path
      * before this gate was added. */
     mov     rdi, rbx
     call    SchedTaskTrampolineValidateEntry
-    mov     rdi, rbp
+    mov     rdi, r12
     call    rbx
     call    SchedExitC
     /* SchedExitC is [[noreturn]]; belt-and-braces if that's ever broken. */

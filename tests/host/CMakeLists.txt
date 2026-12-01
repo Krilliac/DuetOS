@@ -1982,11 +1982,20 @@ target_compile_definitions(test_wx_sticky_canary PRIVATE
     DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
 
+# Live x86_64-debug `--run-purple` hardening regressions: 2B/6B Jcc NOP patcher
+# and underflow/wrap-safe CR2 flanking hex dump bounds.
+add_host_test(purple_debug_hardening)
+
 if(Python3_Interpreter_FOUND)
     add_test(
         NAME live_os_ux_security_contract
         COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_SOURCE_DIR}/../../tools/test/test-live-os-ux-security-contract.py"
+    )
+    add_test(
+        NAME purple_debug_hardening_contract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-purple-debug-hardening-contract.py"
     )
 endif()
 

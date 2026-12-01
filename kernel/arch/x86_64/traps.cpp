@@ -2513,12 +2513,13 @@ extern "C" void TrapDispatch(TrapFrame* frame)
     // see <unreadable>).
     if (frame->vector == 14)
     {
-        // Align down 32 bytes + show 96, so a few lines before and
-        // after CR2 are dumped; the faulting page gets skipped
-        // automatically.
-        const u64 window_start = (cr2 - 32) & ~static_cast<u64>(0xF);
+        // Align down 32 bytes (saturating at 0 so cr2 < 32 never
+        // underflows into 0xFFFFFFFFFFFFFFE0) + show up to 96 bytes
+        // without wrapping past UINT64_MAX; the faulting page gets
+        // skipped automatically.
+        const core::HexDumpWindow win = core::ComputeFlankingDumpWindow(cr2, 32, 96);
         const u64 window_page = cr2 & ~static_cast<u64>(0xFFF);
-        core::DumpHexRegionSafe("cr2-window", window_start, 96, window_page);
+        core::DumpHexRegionSafe("cr2-window", win.start, win.len, window_page);
     }
 
     // Stack window starting at RSP. Distinct from the RBP backtrace
