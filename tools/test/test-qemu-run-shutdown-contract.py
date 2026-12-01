@@ -30,6 +30,9 @@ class QemuRunShutdownContract(unittest.TestCase):
         self.assertNotIn("--preserve-status", self.runner)
         self.assertIn("--kill-after=5", self.runner)
 
+    def test_honors_out_of_tree_duetos_build_dir_override(self) -> None:
+        self.assertIn('BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"', self.runner)
+
 
 if __name__ == "__main__":
     unittest.main()

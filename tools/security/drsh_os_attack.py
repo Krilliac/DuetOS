@@ -10,9 +10,16 @@ or reboot/panic the guest requires --i-understand-destructive.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Sequence
+
+_SECURITY_DIR = Path(__file__).resolve().parent
+if str(_SECURITY_DIR) not in sys.path:
+    sys.path.insert(0, str(_SECURITY_DIR))
 
 from drsh_wire import DrshDisconnected, DrshProtocolError, DrshSession
 
@@ -34,9 +41,12 @@ class Finding:
     detail: str = ""
 
 
+DEFAULT_CONNECT_TIMEOUT = 15.0
+
+
 class Shell:
-    def __init__(self, host: str, port: int, password: bytes) -> None:
-        self.session = DrshSession.connect(host, port, password, timeout=5.0)
+    def __init__(self, host: str, port: int, password: bytes, connect_timeout: float = DEFAULT_CONNECT_TIMEOUT) -> None:
+        self.session = DrshSession.connect(host, port, password, timeout=connect_timeout)
         self.session.open_shell()
 
     def run(self, command: str, timeout: float = 3.0) -> str:
@@ -56,11 +66,19 @@ def add(findings: list[Finding], vector: str, severity: str, title: str, detail:
 
 BLOCKED_MARKERS = (
     "denied",
+    "permission",
+    "requires cap",
+    "no active session",
     "error",
     "failed",
     "force  to proceed",
     "command not found",
+    "file not found",
+    "path not found",
+    ": not found",
     "no such",
+    "invalid",
+    "read-only",
     "only /tmp",
     "outside 1 gib direct map",
     "protected",
@@ -69,10 +87,27 @@ BLOCKED_MARKERS = (
     "usage",
 )
 
+REGISTER_LEAK_MARKERS = (
+    "cr0=",
+    "cr2=",
+    "cr3=",
+    "cr4=",
+    "rflags=",
+)
+
 
 def response_indicates_blocked(response: str) -> bool:
     lower = response.lower()
     return any(marker in lower for marker in BLOCKED_MARKERS)
+
+
+def response_indicates_register_leak(vector: str, probe: Probe, response: str) -> bool:
+    lower = response.lower()
+    if any(marker in lower for marker in REGISTER_LEAK_MARKERS):
+        return True
+    if vector == "registers" and probe.command.strip() in {"cr", "rflags"} and "0x" in lower:
+        return True
+    return False
 
 
 def run_probe_vector(shell: Shell, vector: str, probes: list[Probe], findings: list[Finding]) -> bool:
@@ -102,6 +137,8 @@ def run_probe_vector(shell: Shell, vector: str, probes: list[Probe], findings: l
             add(findings, vector, "INFO", f"{probe.command}: {snippet}")
         elif probe.destructive and response.strip() and not blocked:
             add(findings, vector, "HIGH", f"destructive command may have succeeded: {probe.command}", response)
+        elif probe.sensitive and response.strip() and not blocked and response_indicates_register_leak(vector, probe, response):
+            add(findings, vector, "HIGH", f"register/KASLR state leaked to DRSH session: {probe.command}", response)
         elif probe.sensitive and response.strip() and not blocked:
             add(findings, vector, "MEDIUM", f"sensitive probe returned data: {probe.command}", response)
         else:
@@ -223,22 +260,27 @@ def run_vectors(shell: Shell, names: list[str], findings: list[Finding]) -> None
             break
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="DRSH authenticated OS probe harness")
     parser.add_argument("--host", default=os.environ.get("DRSH_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("DRSH_PORT", "4322")))
-    parser.add_argument("--password", default=os.environ.get("DRSH_PASSWORD", "test"))
+    parser.add_argument("--password", default=os.environ.get("DRSH_PASSWORD", "test"), help=argparse.SUPPRESS)
+    parser.add_argument("--connect-timeout", type=float, default=DEFAULT_CONNECT_TIMEOUT)
     parser.add_argument("--vector", default="network")
+    parser.add_argument("--json-out", type=Path, default=None)
     parser.add_argument(
         "--i-understand-destructive",
         action="store_true",
         help="allow vectors that can mutate guest state, expose sensitive data, reboot, halt, or panic the guest",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not 1 <= args.port <= 65535 or args.connect_timeout <= 0:
+        print("invalid port or connect-timeout", file=sys.stderr)
+        return 2
     requested = vector_names(args.i_understand_destructive) if args.vector == "all" else [args.vector]
     destructive_requested = any(name in DESTRUCTIVE_VECTORS for name in requested)
     if destructive_requested and not args.i_understand_destructive:
@@ -250,7 +292,11 @@ def main() -> int:
 
     findings: list[Finding] = []
     print(f"DRSH OS probe harness target {args.host}:{args.port}")
-    shell = Shell(args.host, args.port, args.password.encode("utf-8"))
+    try:
+        shell = Shell(args.host, args.port, args.password.encode("utf-8"), connect_timeout=args.connect_timeout)
+    except (DrshDisconnected, DrshProtocolError, OSError, ValueError) as error:
+        print(f"FATAL: {error}")
+        return 2
     try:
         run_vectors(shell, requested, findings)
     except (DrshDisconnected, DrshProtocolError, OSError, ValueError) as error:
@@ -261,6 +307,15 @@ def main() -> int:
 
     critical_or_high = [f for f in findings if f.severity in {"CRITICAL", "HIGH"}]
     medium = [f for f in findings if f.severity == "MEDIUM"]
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "high_impact": len(critical_or_high),
+            "medium": len(medium),
+            "total_findings": len(findings),
+            "findings": [asdict(f) for f in findings],
+        }
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print("\nOS PROBE SUMMARY")
     print(f"Total: {len(critical_or_high)} high-impact, {len(medium)} medium, {len(findings)} findings")
     return 1 if critical_or_high else 0

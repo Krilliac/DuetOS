@@ -1541,3 +1541,15 @@ add_host_test(browser_tab_strip)
 target_sources(test_browser_tab_strip PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
 )
+
+# Red-team / purple-team / GUI-fuzz / auth-pentest harness contracts
+# (diag/runtime_checker.h, security/{attack_sim,purple_team,gui_fuzz,auth_pentest}.h).
+add_host_test(redteam_purple_contract)
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME live_os_ux_security_contract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-live-os-ux-security-contract.py"
+    )
+endif()

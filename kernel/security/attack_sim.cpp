@@ -8,6 +8,7 @@
 #include "proc/process.h"
 #include "sched/sched.h"
 #include "security/canary.h"
+#include "sync/spinlock.h"
 #include "util/string.h"
 
 namespace duetos::security
@@ -104,12 +105,52 @@ u64 IssueCount(core::HealthIssue issue)
     return r.per_issue_count[u32(issue)];
 }
 
-AttackOutcome RunAttack(const char* name, core::HealthIssue expected, bool (*precheck)(), void (*attack)(),
-                        void (*restore)())
+// Serializes concurrent callers (e.g. serial shell + DRSH) so two
+// simultaneous `attacksim` / `purple` invocations can never race the
+// file-scope `g_saved_*` slots or live IDT/GDT/MSR/text state.
+constinit sync::SpinLock g_run_lock{};
+constinit bool g_run_in_progress = false;
+
+class AttackSimRunClaim
 {
-    arch::SerialWrite("[attacksim] --- ");
-    arch::SerialWrite(name);
-    arch::SerialWrite(" ---\n");
+  public:
+    AttackSimRunClaim() : m_claimed(false)
+    {
+        sync::SpinLockGuard guard{g_run_lock};
+        if (!g_run_in_progress)
+        {
+            g_run_in_progress = true;
+            m_claimed = true;
+        }
+    }
+
+    ~AttackSimRunClaim()
+    {
+        if (m_claimed)
+        {
+            sync::SpinLockGuard guard{g_run_lock};
+            g_run_in_progress = false;
+        }
+    }
+
+    AttackSimRunClaim(const AttackSimRunClaim&) = delete;
+    AttackSimRunClaim& operator=(const AttackSimRunClaim&) = delete;
+
+    bool claimed() const { return m_claimed; }
+
+  private:
+    bool m_claimed;
+};
+
+[[gnu::noinline]] AttackOutcome RunAttack(const char* name, core::HealthIssue expected, bool (*precheck)(),
+                                          void (*attack)(), void (*restore)())
+{
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[attacksim] --- ");
+        arch::SerialWrite(name);
+        arch::SerialWrite(" ---\n");
+    }
     if (precheck != nullptr && !precheck())
     {
         arch::SerialWrite("[attacksim]   SKIPPED — precheck refused (feature not on this CPU)\n");
@@ -129,26 +170,41 @@ AttackOutcome RunAttack(const char* name, core::HealthIssue expected, bool (*pre
     if (self != nullptr)
         (void)sched::SchedSetAffinity(self, 0);
     const u64 before = IssueCount(expected);
-    attack();
-    (void)core::RuntimeCheckerScan();
+    {
+        // Tightly-scoped Panic suppression ONLY for the `.text` patch
+        // probes whose detector (`KernelTextModified`) legitimately
+        // maps to `HealthResponse::Panic` in production. Scope exits
+        // BEFORE `restore()` + post-restore scan so production Panic
+        // enforcement is immediately re-armed and validates restore.
+        const core::HealthIssue suppress_target = (expected == core::HealthIssue::KernelTextModified)
+                                                      ? core::HealthIssue::KernelTextModified
+                                                      : core::HealthIssue::None;
+        core::RuntimeCheckerPanicSuppressGuard_ForAttackSim suppress(suppress_target);
+        attack();
+        (void)core::RuntimeCheckerScan();
+    }
     const u64 after = IssueCount(expected);
     restore();
-    // Re-scan post-restore so the detector sees the world is OK
-    // again; without this the NEXT attack's baseline could be
-    // contaminated by a still-pending "modified" state.
+    // Re-scan post-restore with production Panic policy active so a
+    // failed restore is caught immediately and the next attack starts
+    // from a clean baseline.
     (void)core::RuntimeCheckerScan();
     if (self != nullptr)
         (void)sched::SchedSetAffinityMask(self, saved_mask);
     if (after > before)
     {
+        arch::SerialLineGuard guard;
         arch::SerialWrite("[attacksim]   PASS — detector fired (");
         arch::SerialWrite(core::HealthIssueName(expected));
         arch::SerialWrite(")\n");
         return AttackOutcome::Pass;
     }
-    arch::SerialWrite("[attacksim]   FAIL — detector did NOT fire (");
-    arch::SerialWrite(core::HealthIssueName(expected));
-    arch::SerialWrite(")\n");
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[attacksim]   FAIL — detector did NOT fire (");
+        arch::SerialWrite(core::HealthIssueName(expected));
+        arch::SerialWrite(")\n");
+    }
     return AttackOutcome::FailNoDetect;
 }
 
@@ -159,8 +215,8 @@ constinit u8 g_saved_gdt_byte = 0;
 constinit u64 g_saved_lstar = 0;
 
 // File-scope singleton summary — return-by-value of an
-// AttackSummary would emit a memcpy for its 16-entry result
-// array, which the freestanding kernel doesn't have.
+// AttackSummary would emit a memcpy for its kMaxAttackResults-entry
+// result array, which the freestanding kernel doesn't have.
 constinit AttackSummary g_summary = {};
 
 // Static scratch for the bootkit LBA-0 attack. A stack-local
@@ -230,7 +286,7 @@ void AttackLstar()
     // RestoreLstar puts the real entry point back before any
     // SYSCALL can fetch from the bogus VA.
     g_saved_lstar = Rdmsr(kMsrIa32Lstar);
-    Wrmsr(kMsrIa32Lstar, 0xFFFFFFFFDEADBEEFULL);
+    Wrmsr(kMsrIa32Lstar, kAttackSimPoisonLstar);
 }
 void RestoreLstar()
 {
@@ -241,7 +297,7 @@ void RestoreLstar()
 // DuetOS ring-3 code uses SYSCALL (LSTAR), not SYSENTER, so writing
 // these MSRs has no functional effect on the live syscall path. The
 // runtime checker watches all five baseline syscall MSRs in one
-// detector (CheckSyscallMsrs at runtime_checker.cpp:573); each of
+// detector (CheckSyscallMsrs at runtime_checker.cpp); each of
 // these attacks bumps the same `SyscallMsrHijacked` counter. Real-
 // world meaning: a rootkit hooking SYSENTER (still used by 32-bit
 // PEs that haven't been recompiled for SYSCALL) would scribble
@@ -249,13 +305,23 @@ void RestoreLstar()
 // pair that SYSCALL/SYSRET reads on every entry/exit — scrambling
 // it would crash the next user-mode return before the detector
 // could scan.
+//
+// Architectural WRMSR constraints (Intel SDM Vol 4 Table 2-2):
+//   - IA32_SYSENTER_CS (0x174): bits 63:32 are reserved and must be 0.
+//   - IA32_SYSENTER_EIP (0x176): must be a canonical 64-bit address.
+// Violating either raises `#GP` on Intel / strict-KVM before the
+// detector can scan.
 constinit u64 g_saved_sysenter_cs = 0;
 constinit u64 g_saved_sysenter_eip = 0;
+
+static_assert(AttackSimIsCanonicalAddress(kAttackSimPoisonLstar), "LSTAR poison must be canonical");
+static_assert(AttackSimIsCanonicalAddress(kAttackSimPoisonSysenterEip), "SYSENTER_EIP poison must be canonical");
+static_assert(AttackSimIsValidSysenterCs(kAttackSimPoisonSysenterCs), "SYSENTER_CS poison must keep bits 63:32 zero");
 
 void AttackSysenterCs()
 {
     g_saved_sysenter_cs = Rdmsr(kMsrIa32SysenterCs);
-    Wrmsr(kMsrIa32SysenterCs, 0xCAFEBABEDEAD0001ULL);
+    Wrmsr(kMsrIa32SysenterCs, kAttackSimPoisonSysenterCs);
 }
 void RestoreSysenterCs()
 {
@@ -265,7 +331,7 @@ void RestoreSysenterCs()
 void AttackSysenterEip()
 {
     g_saved_sysenter_eip = Rdmsr(kMsrIa32SysenterEip);
-    Wrmsr(kMsrIa32SysenterEip, 0xBADC0DECAFE00002ULL);
+    Wrmsr(kMsrIa32SysenterEip, kAttackSimPoisonSysenterEip);
 }
 void RestoreSysenterEip()
 {
@@ -399,23 +465,33 @@ constinit u8 g_boot_saved_byte = 0;
 
 void AttackBootSector()
 {
-    // Simulate a bootkit writing its shim to LBA 0. In Advisory
-    // mode the block layer logs the write + lets it through;
-    // the next health scan re-reads LBA 0, sees the hash drift,
-    // and fires BootSectorModified + escalates blockguard to
-    // Deny. We leave the disk in the attacked state until
-    // RestoreBootSector so the scan can observe the drift.
+    // Simulate a bootkit writing its shim to LBA 0 on a whole-disk
+    // handle (skipping partition views, matching CheckBootSectors in
+    // runtime_checker.cpp). If a prior run already escalated the
+    // block write guard to Deny, temporarily drop to Advisory ONLY
+    // for the simulated write so repeat runs stay deterministic, then
+    // immediately restore the prior guard mode.
     const u32 n = drivers::storage::BlockDeviceCount();
     for (u32 i = 0; i < n; ++i)
     {
+        if (drivers::storage::BlockDeviceIsPartition(i))
+            continue;
         const i32 rc_read = drivers::storage::BlockDeviceRead(i, 0, 1, g_attack_scratch);
         if (rc_read != 0)
             continue;
-        g_boot_dev = i;
         g_boot_saved_byte = g_attack_scratch[0];
         g_attack_scratch[0] = u8(~g_boot_saved_byte);
-        (void)drivers::storage::BlockDeviceWrite(i, 0, 1, g_attack_scratch);
-        return;
+        const auto saved_mode = drivers::storage::BlockWriteGuardMode();
+        if (saved_mode == drivers::storage::WriteGuardMode::Deny)
+            drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Advisory);
+        const i32 rc_write = drivers::storage::BlockDeviceWrite(i, 0, 1, g_attack_scratch);
+        if (saved_mode == drivers::storage::WriteGuardMode::Deny)
+            drivers::storage::BlockWriteGuardSetMode(drivers::storage::WriteGuardMode::Deny);
+        if (rc_write == 0)
+        {
+            g_boot_dev = i;
+            return;
+        }
     }
 }
 void RestoreBootSector()
@@ -623,46 +699,33 @@ void RestorePersistenceDrop()
     // needs the symmetric attack/restore pair.
 }
 
-// Stack-canary defang. Zeroing `__stack_chk_guard` while the
-// kernel is live used to self-brick: any -fstack-protector
-// function returning while the guard was zero would call
-// `__stack_chk_fail` and panic. We dodge that with three
-// layered safeguards:
-//
-//   1. The Attack function itself is `[[gnu::no_stack_protector]]`
-//      so its OWN prologue / epilogue don't read the guard.
-//   2. Save / zero / restore happen inside ONE function body —
-//      no other -fstack-protector function ever runs while the
-//      guard is zero, because the only thing we call is the
-//      test-only counter bump (whose nested -fstack-protector
-//      functions all see a consistent zero across their own
-//      prologue+epilogue, so they don't fault).
-//   3. We don't invoke `RuntimeCheckerScan` (which would route
-//      through Report and Panic on StackCanaryZero); instead
-//      we use `RuntimeCheckerBumpIssueCounter_ForTest` which
-//      bypasses the Panic-class response.
-//
-// Result: the detector's counter increments, the Attack returns
-// cleanly, and the standard RunAttack before/after compare on
-// `HealthIssue::StackCanaryZero` reports PASS.
+// Stack-canary defang. Zeroing the SMP-shared `__stack_chk_guard`
+// directly while APs are live risks an AP returning from any
+// `-fstack-protector` function and panicking in `__stack_chk_fail`.
+// Instead, exercise the real `CheckCanaryValue` detector through
+// `RuntimeCheckerProbeCanaryValue_ForAttackSim` under the scoped
+// `StackCanaryZero` Panic-suppression guard:
+//   1. Verify the live non-zero `__stack_chk_guard` passes cleanly.
+//   2. Pass `0` to the real detector so `Report(StackCanaryZero)` runs
+//      (counter increment, klog Warn, guard -> Enforce escalation)
+//      without halting the box or racing AP stack epilogues.
 extern "C" duetos::u64 __stack_chk_guard;
-constinit duetos::u64 g_saved_stack_canary = 0;
 
-[[gnu::no_stack_protector]] void AttackStackCanaryZero()
+void AttackStackCanaryZero()
 {
-    g_saved_stack_canary = __stack_chk_guard;
-    __stack_chk_guard = 0;
-    ::duetos::core::RuntimeCheckerBumpIssueCounter_ForTest(::duetos::core::HealthIssue::StackCanaryZero);
-    __stack_chk_guard = g_saved_stack_canary;
+    if (__stack_chk_guard == 0 || !::duetos::core::RuntimeCheckerProbeCanaryValue_ForAttackSim(__stack_chk_guard))
+    {
+        arch::SerialWrite("[attacksim]   canary: baseline __stack_chk_guard unexpectedly failed check\n");
+        return;
+    }
+    ::duetos::core::RuntimeCheckerPanicSuppressGuard_ForAttackSim suppress(
+        ::duetos::core::HealthIssue::StackCanaryZero);
+    (void)::duetos::core::RuntimeCheckerProbeCanaryValue_ForAttackSim(0);
 }
 
-[[gnu::no_stack_protector]] void RestoreStackCanaryZero()
+void RestoreStackCanaryZero()
 {
-    // Defensive: if AttackStackCanaryZero ever returns without
-    // restoring (compiler bug, panicked path), this puts the
-    // guard back. Idempotent in the normal case.
-    if (__stack_chk_guard == 0 && g_saved_stack_canary != 0)
-        __stack_chk_guard = g_saved_stack_canary;
+    // Global `__stack_chk_guard` is never clobbered — nothing to restore.
 }
 
 // ---- function branch NOP-patch (cap-gate bypass) ----
@@ -692,19 +755,13 @@ constinit duetos::u64 g_saved_stack_canary = 0;
 //      in the middle of the kernel image. That's the *interesting*
 //      placement: it surfaces the gap below.
 //
-// EXPECTED RED-TEAM FINDING: `ComputeTextSpotHash` (see
-// kernel/diag/runtime_checker.cpp:801) only FNV-hashes the first
-// 4 KiB and last 4 KiB of `.text`. A patch in the middle is
-// invisible to it. So this attack reports `FailNoDetect` — and that
-// FailNoDetect is the *payload* of the slice, not a regression. It
-// motivates the next defensive slice: a full-text or rolling-page
-// content hash (or, better, a CR0.WP-write-protected `.text` region
-// with a periodic re-verify against the load-time digest), which a
-// future runtime-checker iteration will own.
-//
-// We log `BYPASS LANDED` separately so the operator can see that
-// the *attack* worked (gate flipped from -1 to 0) even when the
-// detector misses the *modification* (no `KernelTextModified` bump).
+// COVERAGE HISTORY: `ComputeTextSpotHash` alone only inspects the
+// first and last 4 KiB of `.text`, missing mid-`.text` patches like
+// `AttackSimGatedAccess_jcc`. `ComputeTextFullHash` in
+// `runtime_checker.cpp` closed that gap — so this probe now verifies
+// BOTH that the surgical branch-NOP flips the cap-gate (`BYPASS LANDED`)
+// AND that `CheckKernelText` catches the mid-`.text` modification
+// (`FULL-only` drift -> `KernelTextModified` PASS).
 
 extern "C" i32 AttackSimGatedAccess(u64 fake_caps, u64 cap_bit);
 extern "C" const u8 AttackSimGatedAccess_jcc[];
@@ -849,22 +906,30 @@ constinit u64 g_saved_rip_value = 0;
 
 [[gnu::noinline, gnu::no_stack_protector]] void AttackSavedRipOverwrite()
 {
-    u64* my_rbp;
+    constexpr u64 kHigherHalf = 0xFFFF800000000000ULL;
+    u64* my_rbp = nullptr;
     asm volatile("mov %%rbp, %0" : "=r"(my_rbp));
-    // Frame chain (innermost first):
+    // Frame chain (innermost first, guaranteed by [[gnu::noinline]] on
+    // AttackSavedRipOverwrite, RunAttack, and AttackSimTryRun):
     //   *my_rbp        = RunAttack's RBP
     //   *my_rbp + 8    = saved RIP of THIS function (= addr inside RunAttack)
-    //   **my_rbp       = AttackSimRun's RBP
-    //   **my_rbp + 8   = saved RIP of RunAttack (= addr inside AttackSimRun)
-    //   ***my_rbp + 8  = saved RIP of AttackSimRun (= addr inside its caller)
+    //   **my_rbp       = AttackSimTryRun's RBP
+    //   **my_rbp + 8   = saved RIP of RunAttack (= addr inside AttackSimTryRun)
+    //   ***my_rbp + 8  = saved RIP of AttackSimTryRun (= addr inside its caller)
     //
-    // We target the AttackSimRun saved-RIP slot. That's two RBP
-    // walks back, then +1 word for the saved RIP.
+    // We target the AttackSimTryRun saved-RIP slot. Validate each frame
+    // pointer is a canonical higher-half kernel address before walking.
+    if (reinterpret_cast<u64>(my_rbp) < kHigherHalf)
+        return;
     u64* run_attack_rbp = reinterpret_cast<u64*>(my_rbp[0]);
+    if (reinterpret_cast<u64>(run_attack_rbp) < kHigherHalf)
+        return;
     u64* attack_sim_run_rbp = reinterpret_cast<u64*>(run_attack_rbp[0]);
+    if (reinterpret_cast<u64>(attack_sim_run_rbp) < kHigherHalf)
+        return;
     g_saved_rip_slot = attack_sim_run_rbp + 1;
     g_saved_rip_value = *g_saved_rip_slot;
-    // Sentinel chosen so it's: (a) clearly non-canonical text,
+    // Sentinel chosen so it's: (a) clearly outside kernel .text,
     // (b) recognisable in a panic dump if Restore ever fails to
     // run, (c) not a valid mapping so any actual return through
     // it surfaces as a #PF rather than wandering execution.
@@ -1026,18 +1091,28 @@ const char* AttackOutcomeName(AttackOutcome o)
     }
 }
 
-void AttackSimRun()
+[[gnu::noinline]] bool AttackSimTryRun()
 {
+    AttackSimRunClaim claim;
+    if (!claim.claimed())
+    {
+        arch::SerialWrite("[attacksim] BUSY — concurrent run rejected\n");
+        return false;
+    }
+
     AttackSummary& s = g_summary;
     s.count = 0;
     s.passed = 0;
     s.failed = 0;
     s.skipped = 0;
-    arch::SerialWrite("\n[attacksim] =================================================\n");
-    arch::SerialWrite("[attacksim] Starting red-team attacker simulation suite.\n");
-    arch::SerialWrite("[attacksim] Each attack: snapshot -> perform -> force-scan\n");
-    arch::SerialWrite("[attacksim]              -> verify detector -> restore.\n");
-    arch::SerialWrite("[attacksim] =================================================\n");
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("\n[attacksim] =================================================\n");
+        arch::SerialWrite("[attacksim] Starting red-team attacker simulation suite.\n");
+        arch::SerialWrite("[attacksim] Each attack: snapshot -> perform -> force-scan\n");
+        arch::SerialWrite("[attacksim]              -> verify detector -> restore.\n");
+        arch::SerialWrite("[attacksim] =================================================\n");
+    }
 
     // Spec table at file-scope static constinit to avoid the
     // compiler emitting a memcpy for a 5-entry local array of
@@ -1124,11 +1199,6 @@ void AttackSimRun()
          nullptr, AttackPteFlagsFlip, RestorePteFlagsFlip},
         // Deferred — each needs its own slice with bespoke handling:
         //
-        //   "Stack canary defang"  — zeroing __stack_chk_guard while
-        //     the kernel is live self-bricks; next protected return
-        //     calls __stack_chk_fail → panic. Needs a no-stack-
-        //     protector island around the whole snapshot/scan path.
-        //
         //   "IA32_FEATURE_CONTROL unlock" — once firmware sets the
         //     lock bit, WRMSR refuses to clear it (#GP). Untriggerable
         //     on locked firmware; on unlocked firmware the very fact
@@ -1174,6 +1244,7 @@ void AttackSimRun()
     arch::SerialWrite("[attacksim] Summary:\n");
     for (u64 i = 0; i < s.count; ++i)
     {
+        arch::SerialLineGuard guard;
         arch::SerialWrite("[attacksim]   ");
         arch::SerialWrite(AttackOutcomeName(s.results[i].outcome));
         arch::SerialWrite("  ");
@@ -1182,13 +1253,22 @@ void AttackSimRun()
         arch::SerialWrite(s.results[i].detector);
         arch::SerialWrite(")\n");
     }
-    arch::SerialWrite("[attacksim] passed=");
-    arch::SerialWriteHex(s.passed);
-    arch::SerialWrite(" failed=");
-    arch::SerialWriteHex(s.failed);
-    arch::SerialWrite(" skipped=");
-    arch::SerialWriteHex(s.skipped);
-    arch::SerialWrite("\n[attacksim] =================================================\n\n");
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[attacksim] passed=");
+        arch::SerialWriteHex(s.passed);
+        arch::SerialWrite(" failed=");
+        arch::SerialWriteHex(s.failed);
+        arch::SerialWrite(" skipped=");
+        arch::SerialWriteHex(s.skipped);
+        arch::SerialWrite("\n[attacksim] =================================================\n\n");
+    }
+    return true;
+}
+
+void AttackSimRun()
+{
+    (void)AttackSimTryRun();
 }
 
 const AttackSummary& AttackSimSummary()

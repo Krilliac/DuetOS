@@ -5,25 +5,28 @@ screendumps every meaningful state into EXPLORE_SHOT_DIR for vision
 grading. Never asserts PASS. Invoked: explore-app-driver.py <MON_SOCK> <SERIAL_LOG>.
 
 Launch mechanisms (EXPLORE_LAUNCH):
-  icon       (default) double-click the app's desktop icon at
-             (EXPLORE_ICON_X, EXPLORE_ICON_Y). Only ~9 apps have icons.
-  startmenu  keyboard-navigate the built-in Start menu. Works for EVERY
-             registered app — the menu is the launch surface of record.
-             The kernel start menu (kernel/core/boot_tasks.cpp) is a
-             nested submenu structure opened with Ctrl+Esc; arrow keys
-             move the highlight (wrapping, skipping separators/disabled
-             rows), Right opens a submenu, Enter activates. Pure sendkey,
-             no pixel-clicking menu rows -> far more robust than pointer
-             targeting of menu geometry. See LAUNCH_NAV for the per-app
-             root/submenu/row coordinates."""
+  startmenu  (default) keyboard-navigate the built-in Start menu. Works
+             for EVERY registered app — the menu is the launch surface
+             of record. The kernel start menu (kernel/core/boot_tasks.cpp)
+             is a nested submenu structure opened with Ctrl+Esc; arrow
+             keys move the highlight (wrapping, skipping separators /
+             disabled rows), Right opens a submenu, Enter activates. Pure
+             sendkey, no pixel-clicking menu rows -> far more robust than
+             pointer targeting of menu geometry. See LAUNCH_NAV for the
+             per-app root/submenu/row coordinates.
+  icon       double-click one of the 4 desktop icons registered in the
+             2x2 row-major grid (boot_bringup.cpp + desktop_icons.cpp):
+               0 Task Manager (62, 66)   1 Kernel Log (158, 66)
+               2 Inspect      (62, 158)  3 Files      (158, 158)"""
 import os, socket, sys, time
 
 mon_p, slog = sys.argv[1], sys.argv[2]
 APP = os.environ.get("EXPLORE_APP", "files")
 SHOT_DIR = os.environ.get("EXPLORE_SHOT_DIR", "/tmp")
-LAUNCH = os.environ.get("EXPLORE_LAUNCH", "icon")
-ICON_X = int(os.environ.get("EXPLORE_ICON_X", "62"))
-ICON_Y = int(os.environ.get("EXPLORE_ICON_Y", "66"))
+LAUNCH = os.environ.get("EXPLORE_LAUNCH", "startmenu")
+# Default icon coordinates match `files` (index 3 in the 2x2 row-major grid).
+ICON_X = int(os.environ.get("EXPLORE_ICON_X", "158"))
+ICON_Y = int(os.environ.get("EXPLORE_ICON_Y", "158"))
 # Optional app-specific interaction: a comma-separated list of QEMU HMP
 # sendkey names typed after the window opens (instead of the default
 # "t,e,s,t"). A literal "shot" token captures an intermediate screendump

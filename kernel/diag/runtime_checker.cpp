@@ -94,6 +94,12 @@ constinit u64 g_baseline_text_full_hash = 0;
 // to decide whether the emulator-side disk-read throttle applies.
 constinit bool g_scan_from_heartbeat = false;
 
+// Tightly-scoped AttackSim panic-suppression target. Always
+// HealthIssue::None during normal operation; mutated exclusively by
+// RuntimeCheckerPanicSuppressGuard_ForAttackSim for the two explicitly
+// allowlisted simulation probes (KernelTextModified, StackCanaryZero).
+constinit u32 g_attack_sim_suppressed_panic_issue = static_cast<u32>(HealthIssue::None);
+
 // Synthetic function-pointer table baseline. Captured at
 // `RuntimeCheckerInit`; checked every scan via the
 // `AttackSimVtableHash` helper exposed by attack_sim.cpp. The
@@ -514,7 +520,17 @@ void Report(HealthIssue issue)
     // counter increments and any future per-domain policy on
     // "kernel/health" gets a chance to react before the floor
     // takes over.
-    const HealthResponse policy = ResponseFor(issue);
+    const HealthResponse base_policy = ResponseFor(issue);
+    const HealthIssue suppressed =
+        static_cast<HealthIssue>(__atomic_load_n(&g_attack_sim_suppressed_panic_issue, __ATOMIC_ACQUIRE));
+    const HealthResponse policy = RuntimeCheckerEffectiveResponse(issue, base_policy, suppressed);
+    if (base_policy == HealthResponse::Panic && policy != HealthResponse::Panic)
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[health] attack-sim guard suppressed Panic for ");
+        arch::SerialWrite(HealthIssueName(issue));
+        arch::SerialWrite("\n");
+    }
     if (policy == HealthResponse::Heal)
     {
         if (AttemptHeal(issue))
@@ -667,14 +683,19 @@ bool CheckControlRegisters()
     return ok;
 }
 
-bool CheckCanary()
+bool CheckCanaryValue(u64 guard_value)
 {
-    if (__stack_chk_guard == 0)
+    if (guard_value == 0)
     {
         Report(HealthIssue::StackCanaryZero);
         return false;
     }
     return true;
+}
+
+bool CheckCanary()
+{
+    return CheckCanaryValue(__stack_chk_guard);
 }
 
 // Syscall-MSR baseline check. Catches the dominant rootkit
@@ -1892,6 +1913,25 @@ void RuntimeCheckerNotePersistenceDrop()
     // `security::PersistenceNote` based on the detector's mode
     // (Advisory vs. Deny). Counter bumps either way.
     Report(HealthIssue::PersistenceDropDetected);
+}
+
+RuntimeCheckerPanicSuppressGuard_ForAttackSim::RuntimeCheckerPanicSuppressGuard_ForAttackSim(HealthIssue issue)
+    : m_previous(HealthIssue::None)
+{
+    const HealthIssue effective_target = RuntimeCheckerIsSuppressibleForAttackSim(issue) ? issue : HealthIssue::None;
+    const u32 prev_raw =
+        __atomic_exchange_n(&g_attack_sim_suppressed_panic_issue, static_cast<u32>(effective_target), __ATOMIC_ACQ_REL);
+    m_previous = static_cast<HealthIssue>(prev_raw);
+}
+
+RuntimeCheckerPanicSuppressGuard_ForAttackSim::~RuntimeCheckerPanicSuppressGuard_ForAttackSim()
+{
+    __atomic_store_n(&g_attack_sim_suppressed_panic_issue, static_cast<u32>(m_previous), __ATOMIC_RELEASE);
+}
+
+bool RuntimeCheckerProbeCanaryValue_ForAttackSim(u64 guard_value)
+{
+    return CheckCanaryValue(guard_value);
 }
 
 void RuntimeCheckerBumpIssueCounter_ForTest(HealthIssue issue)

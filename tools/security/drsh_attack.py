@@ -11,11 +11,18 @@ destructive opt-in there.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import socket
 import struct
 import sys
 import time
+from pathlib import Path
+from typing import Sequence
+
+_SECURITY_DIR = Path(__file__).resolve().parent
+if str(_SECURITY_DIR) not in sys.path:
+    sys.path.insert(0, str(_SECURITY_DIR))
 
 from drsh_wire import (
     CH_CONTROL,
@@ -42,6 +49,7 @@ from drsh_wire import (
 
 SETTLE_SECONDS = 0.1
 SLOWLORIS_RETRY_TIMEOUT = 20.0
+DEFAULT_CONNECT_TIMEOUT = 15.0
 
 
 def record(results: list[tuple[str, bool, str]], name: str, ok: bool, detail: str = "") -> None:
@@ -49,7 +57,7 @@ def record(results: list[tuple[str, bool, str]], name: str, ok: bool, detail: st
     results.append((name, ok, detail))
 
 
-def connect_session(host: str, port: int, password: bytes, timeout: float) -> DrshSession:
+def connect_session(host: str, port: int, password: bytes, timeout: float = DEFAULT_CONNECT_TIMEOUT) -> DrshSession:
     last_error: BaseException | None = None
     for _attempt in range(3):
         try:
@@ -63,16 +71,23 @@ def connect_session(host: str, port: int, password: bytes, timeout: float) -> Dr
     raise last_error
 
 
-def health(results: list[tuple[str, bool, str]], name: str, host: str, port: int, password: bytes) -> None:
+def health(
+    results: list[tuple[str, bool, str]],
+    name: str,
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
     session: DrshSession | None = None
     output = ""
     try:
-        session = connect_session(host, port, password, timeout=5.0)
+        session = connect_session(host, port, password, timeout=connect_timeout)
         session.open_shell()
         # Keep the post-attack liveness canary intentionally small. `help`
         # can produce enough output on a slow TCG guest to consume the whole
         # timeout window and strand DRSH v0's single authenticated session.
-        output = session.run_shell_command("id", timeout=10.0)
+        output = session.run_shell_command("id", timeout=max(10.0, connect_timeout))
     finally:
         if session is not None:
             session.close()
@@ -80,11 +95,17 @@ def health(results: list[tuple[str, bool, str]], name: str, host: str, port: int
     record(results, name, len(output.strip()) > 0, f"bytes={len(output)}")
 
 
-def malformed_hello(results: list[tuple[str, bool, str]], host: str, port: int, password: bytes) -> None:
-    sock = tcp_connect(host, port, timeout=2.0)
-    sock.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, b"bad"))
-    sock.settimeout(2.5)
+def malformed_hello(
+    results: list[tuple[str, bool, str]],
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
+    sock = tcp_connect(host, port, timeout=connect_timeout)
     try:
+        sock.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, b"bad"))
+        sock.settimeout(2.5)
         frame_type, _channel, _payload, _mac, _header = recv_frame(sock)
         ok = frame_type in (FRAME_AUTH_FAIL, FRAME_DISCONNECT)
         detail = f"frame={frame_type}"
@@ -95,35 +116,51 @@ def malformed_hello(results: list[tuple[str, bool, str]], host: str, port: int, 
         sock.close()
         time.sleep(SETTLE_SECONDS)
     record(results, "malformed_hello_refused", ok, detail)
-    health(results, "health_after_malformed", host, port, password)
+    health(results, "health_after_malformed", host, port, password, connect_timeout)
 
 
-def replay_auth(results: list[tuple[str, bool, str]], host: str, port: int, password: bytes) -> None:
+def replay_auth(
+    results: list[tuple[str, bool, str]],
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
     nonce_c = os.urandom(DRSH_NONCE_BYTES)
-    first = tcp_connect(host, port, timeout=2.0)
-    first.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
-    _type, _channel, payload, _mac, _header = recv_frame(first)
-    nonce_s = payload[6:]
-    _type, _channel, challenge, _mac, _header = recv_frame(first)
-    pmk = derive_pmk(password, nonce_s)
-    auth = compute_auth_response(pmk, nonce_s, nonce_c, challenge)
-    first.close()
+    first = tcp_connect(host, port, timeout=connect_timeout)
+    try:
+        first.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
+        _type, _channel, payload, _mac, _header = recv_frame(first)
+        nonce_s = payload[6:]
+        _type, _channel, challenge, _mac, _header = recv_frame(first)
+        pmk = derive_pmk(password, nonce_s)
+        auth = compute_auth_response(pmk, nonce_s, nonce_c, challenge)
+    finally:
+        first.close()
     time.sleep(SETTLE_SECONDS)
 
-    second = tcp_connect(host, port, timeout=2.0)
-    second.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
-    _type, _channel, _payload, _mac, _header = recv_frame(second)
-    _type, _channel, challenge2, _mac, _header = recv_frame(second)
-    second.sendall(build_frame(FRAME_AUTH, CH_CONTROL, auth))
-    frame_type, _channel, _payload, _mac, _header = recv_frame(second)
-    second.close()
+    second = tcp_connect(host, port, timeout=connect_timeout)
+    try:
+        second.sendall(build_frame(FRAME_HELLO_C, CH_CONTROL, struct.pack(">IH", DRSH_MAGIC, DRSH_VERSION) + nonce_c))
+        _type, _channel, _payload, _mac, _header = recv_frame(second)
+        _type, _channel, challenge2, _mac, _header = recv_frame(second)
+        second.sendall(build_frame(FRAME_AUTH, CH_CONTROL, auth))
+        frame_type, _channel, _payload, _mac, _header = recv_frame(second)
+    finally:
+        second.close()
     time.sleep(SETTLE_SECONDS)
     record(results, "replay_auth_rejected", frame_type == FRAME_AUTH_FAIL and challenge2 != challenge)
-    health(results, "health_after_replay", host, port, password)
+    health(results, "health_after_replay", host, port, password, connect_timeout)
 
 
-def bad_mac(results: list[tuple[str, bool, str]], host: str, port: int, password: bytes) -> None:
-    session = connect_session(host, port, password, timeout=2.0)
+def bad_mac(
+    results: list[tuple[str, bool, str]],
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
+    session = connect_session(host, port, password, timeout=connect_timeout)
     session.sock.sendall(struct.pack(">BBH", FRAME_PING, CH_CONTROL, 0) + (b"X" * DRSH_HMAC_TAG_BYTES))
     session.sock.settimeout(2.0)
     ok = True
@@ -138,21 +175,33 @@ def bad_mac(results: list[tuple[str, bool, str]], host: str, port: int, password
         session.sock.close()
         time.sleep(SETTLE_SECONDS)
     record(results, "bad_mac_session_refused", ok, detail)
-    health(results, "health_after_bad_mac", host, port, password)
+    health(results, "health_after_bad_mac", host, port, password, connect_timeout)
 
 
-def unknown_frame(results: list[tuple[str, bool, str]], host: str, port: int, password: bytes) -> None:
-    session = connect_session(host, port, password, timeout=2.0)
+def unknown_frame(
+    results: list[tuple[str, bool, str]],
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
+    session = connect_session(host, port, password, timeout=connect_timeout)
     session.send_authenticated(99, CH_CONTROL, b"")
     ok = wait_for_clean_close(session, timeout=2.0)
     session.sock.close()
     time.sleep(SETTLE_SECONDS)
     record(results, "unknown_frame_disconnects", ok)
-    health(results, "health_after_unknown_frame", host, port, password)
+    health(results, "health_after_unknown_frame", host, port, password, connect_timeout)
 
 
-def slowloris(results: list[tuple[str, bool, str]], host: str, port: int, password: bytes) -> None:
-    holder = tcp_connect(host, port, timeout=2.0)
+def slowloris(
+    results: list[tuple[str, bool, str]],
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> None:
+    holder = tcp_connect(host, port, timeout=connect_timeout)
     try:
         start = time.time()
         try:
@@ -174,26 +223,52 @@ def slowloris(results: list[tuple[str, bool, str]], host: str, port: int, passwo
     finally:
         holder.close()
         time.sleep(SETTLE_SECONDS)
-    health(results, "health_after_slowloris_release", host, port, password)
+    health(results, "health_after_slowloris_release", host, port, password, connect_timeout)
 
 
-def main() -> int:
+def run_wire_suite(
+    host: str,
+    port: int,
+    password: bytes,
+    connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+) -> list[tuple[str, bool, str]]:
+    results: list[tuple[str, bool, str]] = []
+    health(results, "baseline_auth_shell", host, port, password, connect_timeout)
+    malformed_hello(results, host, port, password, connect_timeout)
+    replay_auth(results, host, port, password, connect_timeout)
+    bad_mac(results, host, port, password, connect_timeout)
+    unknown_frame(results, host, port, password, connect_timeout)
+    slowloris(results, host, port, password, connect_timeout)
+    return results
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Non-destructive DRSH wire attack smoke suite")
     parser.add_argument("--host", default=os.environ.get("DRSH_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("DRSH_PORT", "4322")))
-    parser.add_argument("--password", default=os.environ.get("DRSH_PASSWORD", "test"))
-    args = parser.parse_args()
+    parser.add_argument("--password", default=os.environ.get("DRSH_PASSWORD", "test"), help=argparse.SUPPRESS)
+    parser.add_argument("--connect-timeout", type=float, default=DEFAULT_CONNECT_TIMEOUT)
+    parser.add_argument("--json-out", type=Path, default=None)
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    if not 1 <= args.port <= 65535 or args.connect_timeout <= 0:
+        print("invalid port or connect-timeout", file=sys.stderr)
+        return 2
 
     password = args.password.encode("utf-8")
-    results: list[tuple[str, bool, str]] = []
-    health(results, "baseline_auth_shell", args.host, args.port, password)
-    malformed_hello(results, args.host, args.port, password)
-    replay_auth(results, args.host, args.port, password)
-    bad_mac(results, args.host, args.port, password)
-    unknown_frame(results, args.host, args.port, password)
-    slowloris(results, args.host, args.port, password)
-
+    results = run_wire_suite(args.host, args.port, password, connect_timeout=args.connect_timeout)
     failed = [result for result in results if not result[1]]
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "passed": len(results) - len(failed),
+            "failed": len(failed),
+            "checks": [{"name": n, "ok": ok, "detail": d} for n, ok, d in results],
+        }
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     print(f"SUMMARY passed={len(results) - len(failed)} failed={len(failed)}")
     return 1 if failed else 0
 
