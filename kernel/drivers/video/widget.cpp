@@ -813,11 +813,12 @@ void PaintSheenHairline(u32 x, u32 y, u32 w, u8 peak_alpha)
 // all `WindowDrawAllOrdered` calls hold `CompositorLock()`).
 constinit RoundedCornerUnderlay g_window_corner_underlay = {};
 
-// Paint one window's chrome with explicit active/hover/body-blur state.
-// `WindowDrawAllOrdered` calls this directly so covered windows cannot
-// light up phantom hover washes through translucent glass and unfocused
-// Aurora windows soften their titlebar specular per README §2.
-void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover, bool blur_body)
+// Paint one window's chrome with explicit active/hover/body-blur/maximized
+// state. `WindowDrawAllOrdered` calls this directly so covered windows cannot
+// light up phantom hover washes through translucent glass, unfocused Aurora
+// windows soften their titlebar specular per README §2, and maximized Aurora
+// windows consistently render crisp square corners (`radius = 0`).
+void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover, bool blur_body, bool maximized)
 {
     if (w.w == 0 || w.h == 0)
     {
@@ -839,9 +840,11 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
     const Theme& theme = ThemeCurrent();
     const bool glass = ThemeTactilityEffective();
     // Radius is clamped so a small window (or a short title bar)
-    // never gets corners that eat more than they round.
+    // never gets corners that eat more than they round; maximized
+    // windows always square off cleanly to fill the work area.
     const u32 radius_cap = ((w.w < w.h ? w.w : w.h) / 4U < tbh_eff / 2U) ? (w.w < w.h ? w.w : w.h) / 4U : tbh_eff / 2U;
-    const u32 radius = glass ? ((theme.window_radius < radius_cap) ? theme.window_radius : radius_cap) : 0U;
+    const u32 radius =
+        (glass && !maximized) ? ((theme.window_radius < radius_cap) ? theme.window_radius : radius_cap) : 0U;
 
     const u8 body_alpha = glass ? theme.glass_alpha : 0U;
     const bool body_translucent = body_alpha != 0U && body_alpha != 255U;
@@ -1079,7 +1082,7 @@ void WindowDrawInternal(const WindowChrome& w, bool is_active, bool allow_hover,
 
 void WindowDraw(const WindowChrome& w)
 {
-    WindowDrawInternal(w, /*is_active=*/true, /*allow_hover=*/true, /*blur_body=*/false);
+    WindowDrawInternal(w, /*is_active=*/true, /*allow_hover=*/true, /*blur_body=*/false, /*maximized=*/false);
 }
 
 void WindowPaintFocusGlow(u32 x, u32 y, u32 w, u32 h, bool is_pe_window)
@@ -2628,7 +2631,7 @@ void WindowDrawAllOrdered()
         CursorPosition(&hover_cur_x, &hover_cur_y);
         const bool allow_hover = (WindowTopmostAt(hover_cur_x, hover_cur_y) == h);
         const bool blur_body = (g_windows[h].content_fn == nullptr);
-        WindowDrawInternal(drawn, is_active, allow_hover, blur_body);
+        WindowDrawInternal(drawn, is_active, allow_hover, blur_body, g_windows[h].maximized);
 
         // Title text. White ink on flat palettes; luma-matched ink on dark and
         // light Aurora glass so active/inactive titles stay crisp on every theme.
@@ -2710,8 +2713,6 @@ void WindowDrawAllOrdered()
         const u32 client_w = client_rect.w;
         const u32 client_h = client_rect.h;
 
-        // Replay GDI display list. Ring-3 PEs record primitives
-        // via SYS_GDI_* syscalls; the compositor paints them here
         // Replay GDI display list. Ring-3 PEs record primitives via
         // SYS_GDI_* syscalls; the compositor replays them here in i64
         // geometry with analytical clipping and iteration caps so
@@ -4185,26 +4186,29 @@ WindowHandle WindowSetCapture(WindowHandle h)
     }
 
     const u64 caller_pid = g_windows[h].owner_pid;
-    if (caller_pid != 0 && !g_windows[h].visible)
+    if (caller_pid != 0)
     {
-        // Hidden background windows cannot seize global mouse capture.
-        return kWindowInvalid;
-    }
-
-    if (prev != kWindowInvalid)
-    {
-        const u64 prev_pid = g_windows[prev].owner_pid;
-        if (prev_pid != caller_pid)
+        if (!g_windows[h].visible)
         {
-            // Prevent non-foreground processes from stealing another
-            // process's capture, and never leak a foreign/kernel prev HWND.
-            if (caller_pid != 0 && h != g_active_window)
-            {
-                return kWindowInvalid;
-            }
-            g_mouse_capture = h;
+            // Hidden background windows cannot seize global mouse capture.
             return kWindowInvalid;
         }
+        // Only the foreground process may acquire or steal global mouse
+        // capture (permits its active window and its own visible child/popup
+        // windows while preventing background ring-3 capture hijacking).
+        const bool is_foreground_proc = (g_active_window != kWindowInvalid && WindowValid(g_active_window) &&
+                                         g_windows[g_active_window].owner_pid == caller_pid);
+        if (!is_foreground_proc)
+        {
+            return kWindowInvalid;
+        }
+    }
+
+    if (prev != kWindowInvalid && g_windows[prev].owner_pid != caller_pid)
+    {
+        // Never leak a foreign/kernel previous capture HWND across processes.
+        g_mouse_capture = h;
+        return kWindowInvalid;
     }
 
     g_mouse_capture = h;

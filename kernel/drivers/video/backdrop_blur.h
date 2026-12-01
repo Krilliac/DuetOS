@@ -248,8 +248,9 @@ inline bool CaptureRoundedCornerUnderlay(const u32* surface, u32 surf_w, u32 sur
 inline bool RestoreRoundedCornerUnderlay(u32* surface, u32 surf_w, u32 surf_h, u32 pitch_px,
                                          const RoundedCornerUnderlay& saved)
 {
-    if (!saved.active || saved.count == 0u || saved.radius <= 1u || surface == nullptr || surf_w == 0u ||
-        surf_h == 0u || pitch_px < surf_w || saved.w == 0u || saved.h == 0u)
+    if (!saved.active || saved.count == 0u || saved.count > kCornerUnderlayMaxPixels || saved.radius <= 1u ||
+        saved.radius > kCornerUnderlayMaxRadius || surface == nullptr || surf_w == 0u || surf_h == 0u ||
+        pitch_px < surf_w || saved.w < 2u * saved.radius || saved.h < 2u * saved.radius)
     {
         return false;
     }

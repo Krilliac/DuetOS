@@ -21,6 +21,7 @@ using duetos::i32;
 using duetos::i64;
 using duetos::i8;
 using duetos::u32;
+using duetos::u64;
 using duetos::u8;
 using duetos::drivers::video::BackdropBlurAndTintRect;
 using duetos::drivers::video::BackdropBlurClipRect;
@@ -37,6 +38,8 @@ using duetos::drivers::video::ClipSegmentToRectI64;
 using duetos::drivers::video::ComputeAuroraTitlebarButtonVisual;
 using duetos::drivers::video::ComputeTimerIntervalTicks;
 using duetos::drivers::video::kBackdropBlurMaxRadius;
+using duetos::drivers::video::kCornerUnderlayMaxPixels;
+using duetos::drivers::video::kCornerUnderlayMaxRadius;
 using duetos::drivers::video::kMaxTimerIntervalTicks;
 using duetos::drivers::video::kMaxTimersPerProcess;
 using duetos::drivers::video::kMaxWindowsPerProcess;
@@ -547,6 +550,58 @@ void TestAudit2CompositorHardening()
     EXPECT_EQ(ClampCursorDeltaI64(0u, 500u, 1024u), static_cast<i8>(-128));
     EXPECT_EQ(ClampCursorDeltaI64(490u, 500u, 1024u), static_cast<i8>(-10));
     EXPECT_EQ(ClampCursorDeltaI64(512u, 500u, 1024u), static_cast<i8>(12));
+
+    // 6. RestoreRoundedCornerUnderlay rejects forged counts/radii/undersized rects.
+    {
+        u32 fb[64 * 64];
+        for (u32 i = 0u; i < 64u * 64u; ++i)
+        {
+            fb[i] = 0x00112233u;
+        }
+        RoundedCornerUnderlay forged{};
+        forged.active = true;
+        forged.x = 4u;
+        forged.y = 4u;
+        forged.w = 32u;
+        forged.h = 32u;
+        forged.radius = 8u;
+        forged.count = kCornerUnderlayMaxPixels + 1u;
+        EXPECT_FALSE(RestoreRoundedCornerUnderlay(fb, 64u, 64u, 64u, forged));
+
+        forged.count = 16u;
+        forged.radius = kCornerUnderlayMaxRadius + 1u;
+        EXPECT_FALSE(RestoreRoundedCornerUnderlay(fb, 64u, 64u, 64u, forged));
+
+        forged.radius = 8u;
+        forged.w = 10u; // < 2 * radius
+        EXPECT_FALSE(RestoreRoundedCornerUnderlay(fb, 64u, 64u, 64u, forged));
+
+        // Verify O(radius) monotone corner-inset descent matches RoundedCornerRowInset bit-for-bit.
+        for (u32 radius = 2u; radius <= 64u; ++radius)
+        {
+            const u64 r1 = static_cast<u64>(radius - 1u);
+            const u64 r1_sq = r1 * r1;
+            u32 dx = radius - 1u;
+            for (u32 dy = 0u; dy < radius; ++dy)
+            {
+                const u64 vy = r1 - static_cast<u64>(dy);
+                const u64 vy_sq = vy * vy;
+                while (dx > 0u)
+                {
+                    const u64 next_vx = r1 - static_cast<u64>(dx - 1u);
+                    if (next_vx * next_vx + vy_sq <= r1_sq)
+                    {
+                        --dx;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                EXPECT_EQ(dx, RoundedCornerRowInset(radius, dy));
+            }
+        }
+    }
 }
 
 } // namespace
