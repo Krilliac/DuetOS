@@ -1517,3 +1517,32 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Phase 2 security audit #3 hardening: DRSH concurrent-safe framing/handshake &
+# transport deadlines, Persistence KDF bounds, RBAC decode NUL-clamp, and long
+# authentication passwords.
+add_host_test(security_pentest_hardening)
+target_sources(test_security_pentest_hardening PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_crypto.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_transport.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/persistence.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/rbac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/auth.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/password_hash.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/security/chacha20_poly1305.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+)
+target_compile_definitions(test_security_pentest_hardening PRIVATE
+    DUETOS_HOST_TEST=1
+    DUETOS_FIX_JOURNAL_OFF=1
+)
+if(NOT MSVC)
+    target_compile_options(test_security_pentest_hardening PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()

@@ -40,6 +40,8 @@
 #include "time/tick.h"
 #include "crypto/sha256.h"
 #include "log/klog.h"
+#include "sync/adaptive_mutex.h"
+#include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
 #include "drivers/input/ps2kbd.h"
@@ -101,6 +103,8 @@ constinit bool g_prompt_active = false;
 // 256 entries * 32 bytes = 8 KiB BSS.
 constexpr u32 kMaxAllowed = kMaxGuardAllowedDigests;
 constinit GuardAllowlist g_allowlist = {};
+constinit sync::SpinLock g_allowlist_lock = {};
+constinit sync::AdaptiveMutex g_persist_mutex = {};
 
 // True once a cmdline-seeded exception is in force. `guard status`
 // and the boot log surface this so an operator can never mistake a
@@ -423,6 +427,9 @@ Verdict CheckElfWx(const ImageDescriptor& desc, Report& r)
     constexpr u32 kPfX = 0x1;
     constexpr u32 kPfW = 0x2;
 
+    if (e_phentsize < 8)
+        return Verdict::Allow;
+
     for (u16 i = 0; i < e_phnum; ++i)
     {
         const u64 off = e_phoff + u64(i) * e_phentsize;
@@ -552,12 +559,18 @@ u8 SerialRxChar()
 
 bool IsHashAllowed(const u8 h[32])
 {
+    sync::SpinLockGuard guard(g_allowlist_lock);
     return g_allowlist.Contains(h);
 }
 
 bool AppendAllowedHash(const u8 h[32])
 {
-    if (!g_allowlist.Append(h))
+    bool appended = false;
+    {
+        sync::SpinLockGuard guard(g_allowlist_lock);
+        appended = g_allowlist.Append(h);
+    }
+    if (!appended)
     {
         // Code-image allowlist saturated — subsequent additions are
         // dropped, which means newly-baked binaries won't load
@@ -603,26 +616,31 @@ const fs::fat32::Volume* FindDuetOsVolume()
 /// the RamVol or cmdline path already installed.
 void LoadDiskExceptions()
 {
+    sync::AdaptiveMutexLock(g_persist_mutex);
     const auto* vol = FindDuetOsVolume();
     if (vol == nullptr)
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         arch::SerialWrite("[guard] no DuetOS-owned FAT32 volume — disk exceptions not loaded\n");
         return;
     }
     fs::fat32::DirEntry entry;
     if (!fs::fat32::Fat32LookupPath(vol, kDiskAllowlistFile, &entry))
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         arch::SerialWrite("[guard] GUARD.DAT not found on DuetOS volume — no disk exceptions\n");
         return;
     }
     if (entry.size_bytes == 0)
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         arch::SerialWrite("[guard] GUARD.DAT is empty — no disk exceptions\n");
         return;
     }
     // Validate file size is a multiple of 32.
     if (entry.size_bytes % kImageDigestBytes != 0)
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         KLOG_WARN_V("security/guard", "GUARD.DAT size not a multiple of 32 — skipping disk load", entry.size_bytes);
         return;
     }
@@ -637,6 +655,7 @@ void LoadDiskExceptions()
     const i64 got = fs::fat32::Fat32ReadFile(vol, &entry, disk_buf, to_read * kImageDigestBytes);
     if (got < 0 || static_cast<u64>(got) < to_read * kImageDigestBytes)
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         KLOG_WARN("security/guard", "GUARD.DAT read failed or short — disk exceptions not loaded");
         return;
     }
@@ -650,6 +669,7 @@ void LoadDiskExceptions()
             ++loaded;
         }
     }
+    sync::AdaptiveMutexUnlock(g_persist_mutex);
     arch::SerialWrite("[guard] loaded ");
     arch::SerialWriteHex(loaded);
     arch::SerialWrite(" disk exceptions from GUARD.DAT (");
@@ -669,20 +689,30 @@ void SaveDiskExceptions()
     const auto* vol = FindDuetOsVolume();
     if (vol == nullptr)
         return; // no volume — can't persist; RamVol is the fallback
-    if (g_allowlist.count == 0)
+    u32 snap_count = 0;
+    {
+        sync::SpinLockGuard guard(g_allowlist_lock);
+        snap_count = g_allowlist.count;
+    }
+    if (snap_count == 0)
     {
         // Empty list: delete the file if it exists so a reboot doesn't
         // reload stale entries.
         (void)fs::fat32::Fat32DeleteInRoot(vol, kDiskAllowlistFile);
         return;
     }
-    // Build the binary blob: kImageDigestBytes per entry.
+    // Build the binary blob: kImageDigestBytes per entry under allowlist lock.
     static u8 disk_buf[kMaxAllowed * kImageDigestBytes];
-    const u32 bytes = g_allowlist.count * kImageDigestBytes;
-    for (u32 i = 0; i < g_allowlist.count; ++i)
+    u32 bytes = 0;
     {
-        for (u32 k = 0; k < kImageDigestBytes; ++k)
-            disk_buf[i * kImageDigestBytes + k] = g_allowlist.digests[i][k];
+        sync::SpinLockGuard guard(g_allowlist_lock);
+        snap_count = g_allowlist.count;
+        bytes = snap_count * kImageDigestBytes;
+        for (u32 i = 0; i < snap_count; ++i)
+        {
+            for (u32 k = 0; k < kImageDigestBytes; ++k)
+                disk_buf[i * kImageDigestBytes + k] = g_allowlist.digests[i][k];
+        }
     }
     // Delete + create rather than in-place overwrite: the file size
     // may have changed (entries added or removed), and
@@ -709,6 +739,7 @@ constexpr u32 kAllowlistLineBytes = kImageDigestHexChars + 1;
 
 void LoadAllowlist()
 {
+    sync::AdaptiveMutexLock(g_persist_mutex);
     // Read the whole file. Sized for the full table so a saturated
     // list round-trips intact — the old tmpfs path silently truncated
     // at 512 bytes, dropping every entry past the seventh.
@@ -716,6 +747,7 @@ void LoadAllowlist()
     const i64 got = duetos::fs::RamVolRead(kAllowlistPath, 0, buf, sizeof(buf));
     if (got <= 0)
     {
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
         arch::SerialWrite("[guard] no stored exception list (first boot or cleared)\n");
         return;
     }
@@ -747,8 +779,10 @@ void LoadAllowlist()
         }
         i = j + 1;
     }
+    const u32 total_loaded = GuardExceptionCount();
+    sync::AdaptiveMutexUnlock(g_persist_mutex);
     arch::SerialWrite("[guard] loaded exception list: ");
-    arch::SerialWriteHex(g_allowlist.count);
+    arch::SerialWriteHex(total_loaded);
     arch::SerialWrite(" entries");
     if (malformed > 0)
     {
@@ -761,15 +795,19 @@ void LoadAllowlist()
 
 void SaveAllowlist()
 {
+    sync::AdaptiveMutexLock(g_persist_mutex);
     // Rewrite the whole list; RamVol writes are cheap and diff
     // tracking would buy nothing at this size.
     static char buf[kMaxAllowed * kAllowlistLineBytes];
     u32 w = 0;
-    for (u32 i = 0; i < g_allowlist.count; ++i)
     {
-        FormatHexDigest(g_allowlist.digests[i], buf + w);
-        w += kImageDigestHexChars;
-        buf[w++] = '\n';
+        sync::SpinLockGuard guard(g_allowlist_lock);
+        for (u32 i = 0; i < g_allowlist.count; ++i)
+        {
+            FormatHexDigest(g_allowlist.digests[i], buf + w);
+            w += kImageDigestHexChars;
+            buf[w++] = '\n';
+        }
     }
     duetos::fs::RamVolCreate(kAllowlistPath);
     // Truncate first: a shorter list must not leave a stale tail
@@ -791,6 +829,7 @@ void SaveAllowlist()
     {
         SaveDiskExceptions();
     }
+    sync::AdaptiveMutexUnlock(g_persist_mutex);
 }
 
 // ---------------------------------------------------------------
@@ -1196,7 +1235,12 @@ bool Gate(const ImageDescriptor& desc)
                 break;
             }
         }
-        if (GuardPreauthAllows(g_allowlist, h, true, hash_denied))
+        bool allowed = false;
+        {
+            sync::SpinLockGuard guard(g_allowlist_lock);
+            allowed = GuardPreauthAllows(g_allowlist, h, true, hash_denied);
+        }
+        if (allowed)
         {
             ++g_allow_count;
             arch::SerialWrite("[guard] allowlist hit (pre-approved): ");
@@ -1249,8 +1293,8 @@ bool Gate(const ImageDescriptor& desc)
         return PromptAndApply(desc, r);
 
     default:
-        // Verdict enum extension would land here; treat as advisory pass.
-        return true;
+        // Fail closed on any unexpected Verdict enum value.
+        return false;
     }
 }
 
@@ -1316,6 +1360,7 @@ void GuardSeedExceptionsFromCmdline(const char* cmdline)
 
 u32 GuardExceptionCount()
 {
+    sync::SpinLockGuard guard(g_allowlist_lock);
     return g_allowlist.count;
 }
 
@@ -1326,7 +1371,10 @@ u32 GuardCmdlineSeededCount()
 
 bool GuardExceptionGet(u32 index, u8 out[32])
 {
-    if (index >= g_allowlist.count || out == nullptr)
+    if (out == nullptr)
+        return false;
+    sync::SpinLockGuard guard(g_allowlist_lock);
+    if (index >= g_allowlist.count)
         return false;
     for (u32 i = 0; i < kImageDigestBytes; ++i)
         out[i] = g_allowlist.digests[index][i];
@@ -1335,7 +1383,12 @@ bool GuardExceptionGet(u32 index, u8 out[32])
 
 bool GuardForgetException(u32 index)
 {
-    if (!g_allowlist.RemoveAt(index))
+    bool removed = false;
+    {
+        sync::SpinLockGuard guard(g_allowlist_lock);
+        removed = g_allowlist.RemoveAt(index);
+    }
+    if (!removed)
         return false;
     SaveAllowlist();
     KLOG_WARN_V("security/guard", "operator removed an image exception (index)", index);
@@ -1414,9 +1467,11 @@ void GuardLoadDiskExceptions()
     // cmdline path already installed so a first-boot cmdline seed
     // survives into the on-disk file without the operator having to
     // re-approve on the next reboot.
-    if (g_allowlist.count > 0)
+    if (GuardExceptionCount() > 0)
     {
+        sync::AdaptiveMutexLock(g_persist_mutex);
         SaveDiskExceptions();
+        sync::AdaptiveMutexUnlock(g_persist_mutex);
     }
 }
 

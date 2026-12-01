@@ -141,12 +141,14 @@ void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceB
                        const u8 nonce_c[kDrshNonceBytes], DrshSession& out_session);
 
 // drsh_shell.cpp — service the shell channel. Reads frames until
-// the channel is closed or the transport drops. Returns false iff
-// the transport died (caller tears the whole session down).
-bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id);
+// the channel is closed, stop_requested is raised, or the transport
+// drops. Returns false iff the transport died (caller tears the whole
+// session down).
+bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volatile bool* stop_requested);
 
 // drsh_desktop.cpp — service the desktop channel.
-bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height);
+bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
+                           volatile bool* stop_requested);
 
 // drsh_server.cpp — accept loop, handshake invocation, channel demux.
 // Spawned as a kernel task by DrshServerStart. Returns when the
@@ -185,9 +187,12 @@ struct DrshGlobal
     u64 bytes_rx_total;
     u64 bytes_tx_total;
     // Brute-force throttle (see kDrshLockoutThreshold in drsh.h).
-    u32 failed_streak;   // consecutive bad-credential handshakes since last success / unlock
-    u64 locked_until_ns; // 0 = unlocked; else MonotonicNs at which the lockout expires
-    u64 throttled_total; // connections refused without crypto while locked out
+    u32 failed_streak;         // consecutive bad-credential handshakes since last success / unlock
+    u32 preauth_in_flight;     // concurrent pre-auth workers (caps parallel guessing <= threshold)
+    u64 locked_until_ns;       // 0 = unlocked; else MonotonicNs at which the lockout expires
+    u64 throttled_total;       // connections refused without crypto while locked out
+    bool shell_channel_active; // serializes ShellChannelService / ConsoleBeginCapture / Dispatch
+    u8 _pad_shell[7];
     DrshClientSession sessions[kDrshMaxSessions];
 };
 

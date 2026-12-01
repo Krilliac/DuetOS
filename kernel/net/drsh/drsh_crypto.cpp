@@ -35,6 +35,13 @@ namespace duetos::net::drsh::internal
 namespace
 {
 
+inline void VolatileZero(void* ptr, u32 len)
+{
+    volatile u8* p = reinterpret_cast<volatile u8*>(ptr);
+    for (u32 i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
 inline void IncrementCounterBlocks(u8 ctr[kDrshCtrBytes], u32 blocks)
 {
     // CTR counter is big-endian. We increment by `blocks` with carry.
@@ -98,19 +105,15 @@ void ApplyAesCtr(crypto::AesCtx& ctx, u8 ctr[kDrshCtrBytes], u8* buf, u32 len)
 void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], const u8 hdr[kDrshFrameHdrBytes], const u8* payload,
                      u32 payload_len, u8* out_tag, u32 tag_bytes)
 {
-    // HMAC-SHA256 over (hdr || ciphertext). Standard HMAC produces
-    // 32 bytes; we truncate to `tag_bytes` (typically 16) for the
-    // wire. Truncation to 128 bits is the same security level as
-    // AES-128 so we're not the weak link. The full 32 bytes are
-    // computed in a scratch buffer because the HMAC API only emits
-    // the full digest.
+    if (payload_len > kDrshMaxPayload)
+    {
+        VolatileZero(out_tag, tag_bytes);
+        return;
+    }
     u8 scratch[crypto::kSha256DigestBytes];
-    // HmacSha256 takes one contiguous data buffer; for our two-part
-    // input (header || payload) we materialise a small staging
-    // buffer. One static is safe because the DRSH service is single-
-    // task in v0 — DrshServerStart spawns exactly one server task
-    // and one session is active at a time.
-    static u8 staging[kDrshFrameHdrBytes + kDrshMaxPayload];
+    // Per-call stack buffer instead of static storage so up to kDrshMaxSessions
+    // concurrent DRSH worker tasks never race on each other's HMAC inputs.
+    u8 staging[kDrshFrameHdrBytes + kDrshMaxPayload];
     for (u32 i = 0; i < kDrshFrameHdrBytes; ++i)
         staging[i] = hdr[i];
     for (u32 i = 0; i < payload_len; ++i)
@@ -118,6 +121,8 @@ void ComputeFrameMac(const u8 mac_key[kDrshMacKeyBytes], const u8 hdr[kDrshFrame
     crypto::HmacSha256(mac_key, kDrshMacKeyBytes, staging, kDrshFrameHdrBytes + payload_len, scratch);
     for (u32 i = 0; i < tag_bytes && i < crypto::kSha256DigestBytes; ++i)
         out_tag[i] = scratch[i];
+    VolatileZero(staging, kDrshFrameHdrBytes + payload_len);
+    VolatileZero(scratch, sizeof(scratch));
 }
 
 bool ConstantTimeEquals(const u8* a, const u8* b, u32 len)
@@ -140,10 +145,9 @@ bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* 
     u8 hdr[kDrshFrameHdrBytes];
     BuildFrameHeader(type, channel, static_cast<u16>(payload_len), hdr);
 
-    // Copy plaintext into a buffer we encrypt in place. We can't
-    // mutate the caller's `payload` because some callers reuse the
-    // same buffer for retries / logging.
-    static u8 ct_buf[kDrshMaxPayload];
+    // Per-call stack buffer so concurrent DRSH worker tasks never mix or
+    // leak encrypted/plaintext payloads across sessions.
+    u8 ct_buf[kDrshMaxPayload];
     for (u32 i = 0; i < payload_len; ++i)
         ct_buf[i] = payload[i];
 
@@ -156,18 +160,17 @@ bool SendFrame(DrshTransport& t, DrshSession& s, u8 type, u8 channel, const u8* 
     else
         // Pre-auth frames (HELLO / CHALLENGE / AUTH) are unauthenticated:
         // before keys exist we cannot HMAC anything. Send a zero tag
-        // so the wire frame size is constant for the framer. The
-        // handshake script doesn't rely on the tag bytes for those
-        // frame types; their content is bound into the post-auth
-        // session keys via the KDF instead.
+        // so the wire frame size is constant for the framer.
         for (u32 i = 0; i < kDrshHmacTagBytes; ++i)
             mac[i] = 0;
 
-    if (!t.WriteAll(t.ctx, hdr, kDrshFrameHdrBytes))
-        return false;
-    if (payload_len > 0 && !t.WriteAll(t.ctx, ct_buf, payload_len))
-        return false;
-    if (!t.WriteAll(t.ctx, mac, kDrshHmacTagBytes))
+    bool sent_ok = t.WriteAll(t.ctx, hdr, kDrshFrameHdrBytes);
+    if (sent_ok && payload_len > 0)
+        sent_ok = t.WriteAll(t.ctx, ct_buf, payload_len);
+    if (sent_ok)
+        sent_ok = t.WriteAll(t.ctx, mac, kDrshHmacTagBytes);
+    VolatileZero(ct_buf, payload_len);
+    if (!sent_ok)
         return false;
 
     s.frames_tx += 1;
@@ -187,20 +190,29 @@ bool RecvFrame(DrshTransport& t, DrshSession& s, u8* out_type, u8* out_channel, 
     if (plen > kDrshMaxPayload)
         return false;
 
-    static u8 ct_buf[kDrshMaxPayload];
+    u8 ct_buf[kDrshMaxPayload];
     if (plen > 0 && !t.ReadExact(t.ctx, ct_buf, plen))
+    {
+        VolatileZero(ct_buf, plen);
         return false;
+    }
 
     u8 mac_recv[kDrshHmacTagBytes];
     if (!t.ReadExact(t.ctx, mac_recv, kDrshHmacTagBytes))
+    {
+        VolatileZero(ct_buf, plen);
         return false;
+    }
 
     if (s.authenticated)
     {
         u8 mac_expect[kDrshHmacTagBytes];
         ComputeFrameMac(s.mac_key, hdr, ct_buf, plen, mac_expect, kDrshHmacTagBytes);
         if (!ConstantTimeEquals(mac_recv, mac_expect, kDrshHmacTagBytes))
+        {
+            VolatileZero(ct_buf, plen);
             return false;
+        }
         if (plen > 0)
             ApplyAesCtr(s.aes_enc, s.ctr_c2s, ct_buf, plen);
     }
@@ -211,6 +223,7 @@ bool RecvFrame(DrshTransport& t, DrshSession& s, u8* out_type, u8* out_channel, 
     *out_payload_len = plen;
     for (u32 i = 0; i < plen; ++i)
         out_payload[i] = ct_buf[i];
+    VolatileZero(ct_buf, plen);
 
     s.frames_rx += 1;
     s.bytes_rx += kDrshFrameHdrBytes + plen + kDrshHmacTagBytes;

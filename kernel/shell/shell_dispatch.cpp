@@ -486,6 +486,14 @@ void CmdTime(u32 argc, char** argv)
 // CmdSource recurses via Dispatch (declared cross-TU above).
 void CmdSource(u32 argc, char** argv)
 {
+    static constinit u32 s_source_depth = 0;
+    constexpr u32 kMaxSourceDepth = 8;
+    if (s_source_depth >= kMaxSourceDepth)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SOURCE: MAX NESTING DEPTH EXCEEDED");
+        return;
+    }
     if (argc < 2)
     {
         ShellSetExit(2);
@@ -508,8 +516,15 @@ void CmdSource(u32 argc, char** argv)
     // Comments + blank lines are skipped inside the executor.
     //
     // Stack-allocated (~4 KiB) so nested `source` invocations get
-    // their own buffer — kernel stacks are 64 KiB so a few levels of
-    // recursion are fine.
+    // their own buffer — bounded at kMaxSourceDepth so self-sourcing
+    // scripts cannot overflow the kernel stack.
+    struct SourceDepthGuard
+    {
+        u32& depth;
+        explicit SourceDepthGuard(u32& d) : depth(d) { ++depth; }
+        ~SourceDepthGuard() { --depth; }
+    } depth_guard(s_source_depth);
+
     char script_lines[kScriptMaxLines][kScriptLineMax];
     const u32 lc = ScriptSplitLines(scratch, n, script_lines, kScriptMaxLines);
     if (lc == kScriptMaxLines)
@@ -812,6 +827,8 @@ void Dispatch(char* line)
     // only thing to skip. A whole-pipeline recursion keeps
     // the implementation self-contained.
     {
+        static constinit u32 s_pipe_depth = 0;
+        constexpr u32 kMaxPipeDepth = 8;
         u32 pipe_at = 0;
         bool have_pipe = false;
         for (u32 i = 0; line[i] != '\0'; ++i)
@@ -825,6 +842,18 @@ void Dispatch(char* line)
         }
         if (have_pipe)
         {
+            if (s_pipe_depth >= kMaxPipeDepth)
+            {
+                ShellSetExit(1);
+                ConsoleWriteln("SHELL: MAX PIPE DEPTH EXCEEDED");
+                return;
+            }
+            struct PipeDepthGuard
+            {
+                u32& depth;
+                explicit PipeDepthGuard(u32& d) : depth(d) { ++depth; }
+                ~PipeDepthGuard() { --depth; }
+            } pipe_guard(s_pipe_depth);
             // Split into left / right halves at the first pipe.
             // Recursion on the right side handles multi-stage.
             char left[kInputMax];
@@ -1205,11 +1234,15 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "cr"))
     {
+        if (!RequireAdmin("CR"))
+            return;
         CmdCr();
         return;
     }
     if (StrEq(cmd, "rflags"))
     {
+        if (!RequireAdmin("RFLAGS"))
+            return;
         CmdRflags();
         return;
     }
@@ -1268,6 +1301,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "lapic"))
     {
+        if (!RequireAdmin("LAPIC"))
+            return;
         CmdLapic();
         return;
     }
@@ -1283,16 +1318,22 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "heap"))
     {
+        if (!RequireAdmin("HEAP"))
+            return;
         CmdHeap(argc, argv);
         return;
     }
     if (StrEq(cmd, "leakcheck"))
     {
+        if (!RequireAdmin("LEAKCHECK"))
+            return;
         CmdLeakCheck(argc, argv);
         return;
     }
     if (StrEq(cmd, "paging"))
     {
+        if (!RequireAdmin("PAGING"))
+            return;
         CmdPaging();
         return;
     }
@@ -1307,6 +1348,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "fb"))
     {
+        if (!RequireAdmin("FB"))
+            return;
         CmdFb();
         return;
     }
@@ -1352,36 +1395,50 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "hw") || StrEq(cmd, "hardware"))
     {
+        if (!RequireAdmin("HW"))
+            return;
         CmdHw(argc, argv);
         return;
     }
     if (StrEq(cmd, "gpu") || StrEq(cmd, "lsgpu"))
     {
+        if (!RequireAdmin("GPU"))
+            return;
         CmdGpu();
         return;
     }
     if (StrEq(cmd, "gfx"))
     {
+        if (!RequireAdmin("GFX"))
+            return;
         CmdGfx(argc, argv);
         return;
     }
     if (StrEq(cmd, "vbe"))
     {
+        if (!RequireAdmin("VBE"))
+            return;
         CmdVbe(argc, argv);
         return;
     }
     if (StrEq(cmd, "dpms"))
     {
+        if (!RequireAdmin("DPMS"))
+            return;
         CmdDpms(argc, argv);
         return;
     }
     if (StrEq(cmd, "monitor"))
     {
+        if (!RequireAdmin("MONITOR"))
+            return;
         CmdMonitor(argc, argv);
         return;
     }
     if (StrEq(cmd, "fbdump"))
     {
+        if (!RequireAdmin("FBDUMP"))
+            return;
         CmdFbdump(argc, argv);
         return;
     }
@@ -1496,11 +1553,15 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "crtrace"))
     {
+        if (!RequireAdmin("CRTRACE"))
+            return;
         CmdCrTrace(argc, argv);
         return;
     }
     if (StrEq(cmd, "crprobe"))
     {
+        if (!RequireAdmin("CRPROBE"))
+            return;
         ConsoleWriteln("CRPROBE: firing wifi + fw-loader trace dispatch points");
         duetos::core::CrProbeRun();
         ConsoleWriteln("CRPROBE: done — try `crtrace show 32`");
@@ -1671,11 +1732,15 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "inspect"))
     {
+        if (!RequireAdmin("INSPECT"))
+            return;
         CmdInspect(argc, argv);
         return;
     }
     if (StrEq(cmd, "dumpstate"))
     {
+        if (!RequireAdmin("DUMPSTATE"))
+            return;
         CmdDumpState();
         return;
     }
@@ -1957,6 +2022,8 @@ void Dispatch(char* line)
     }
     if (StrEq(cmd, "trace"))
     {
+        if (!RequireAdmin("TRACE"))
+            return;
         CmdTrace(argc, argv);
         return;
     }

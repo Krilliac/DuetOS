@@ -43,12 +43,8 @@ namespace
 {
 
 // Per-command output buffer. Sized to a single DRSH frame so we can
-// flush in one ChannelData send without re-fragmenting. Long output
-// is chunked: capture fills, we send, we re-arm capture, the shell
-// keeps writing.
+// flush in one ChannelData send without re-fragmenting.
 constexpr u32 kShellChunkBytes = kDrshMaxPayload - 4; // leave space for in-band markers
-static char g_chunk_buf[kShellChunkBytes];
-static u32 g_chunk_len = 0;
 
 bool SendShellLine(DrshTransport& t, DrshSession& s, u8 channel_id, const char* data, u32 len)
 {
@@ -56,9 +52,7 @@ bool SendShellLine(DrshTransport& t, DrshSession& s, u8 channel_id, const char* 
 }
 
 // Best-effort prompt — emit a "$ " into the chunk so the client UI
-// can render it like a local terminal. The actual kernel shell's
-// $PS1 is a per-session concept the remote terminal isn't bound to,
-// so we keep this constant.
+// can render it like a local terminal.
 bool SendShellPrompt(DrshTransport& t, DrshSession& s, u8 channel_id)
 {
     const char prompt[] = "drsh$ ";
@@ -67,37 +61,44 @@ bool SendShellPrompt(DrshTransport& t, DrshSession& s, u8 channel_id)
 
 // Drain any captured output into a ChannelData frame back to the
 // client. Returns false on transport failure.
-bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id)
+bool FlushCapturedOutput(DrshTransport& t, DrshSession& s, u8 channel_id, char* chunk_buf, u32* chunk_len)
 {
-    if (g_chunk_len == 0)
+    if (*chunk_len == 0)
         return true;
-    const bool ok = SendShellLine(t, s, channel_id, g_chunk_buf, g_chunk_len);
-    g_chunk_len = 0;
+    const bool ok = SendShellLine(t, s, channel_id, chunk_buf, *chunk_len);
+    *chunk_len = 0;
     return ok;
 }
 
 } // namespace
 
-bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id)
+bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, volatile bool* stop_requested)
 {
     // Greet the client so it knows the channel is live.
     if (!SendShellPrompt(t, s, channel_id))
         return false;
 
-    // Per-command input line. Caps at one DRSH payload — any more
-    // than that on one line and the client should have submitted
-    // it as a separate command anyway.
-    static char line_buf[kDrshMaxPayload + 1];
+    // Session-local buffers (safe on 128 KiB kernel task stack; serialized by
+    // drsh_server.cpp's single active shell channel gate).
+    char chunk_buf[kShellChunkBytes];
+    u32 chunk_len = 0;
+    char line_buf[kDrshMaxPayload + 1];
 
     u8 payload[kDrshMaxPayload];
     u32 plen = 0;
     u8 type = 0;
     u8 chan = 0;
-    while (true)
+    while (stop_requested == nullptr || !*stop_requested)
     {
         if (!RecvFrame(t, s, &type, &chan, payload, &plen))
             return false;
 
+        if (type == kDrshFramePing && (chan == channel_id || chan == kDrshChannelControl))
+        {
+            if (!SendFrame(t, s, kDrshFramePong, kDrshChannelControl, nullptr, 0))
+                return false;
+            continue;
+        }
         if (chan != channel_id)
         {
             // Out-of-channel frames at this point are a protocol
@@ -108,12 +109,6 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id)
         {
             KLOG_INFO("net/drsh", "shell channel: close requested by client");
             return true;
-        }
-        if (type == kDrshFramePing)
-        {
-            if (!SendFrame(t, s, kDrshFramePong, kDrshChannelControl, nullptr, 0))
-                return false;
-            continue;
         }
         if (type != kDrshFrameChannelData)
         {
@@ -163,15 +158,16 @@ bool ShellChannelService(DrshTransport& t, DrshSession& s, u8 channel_id)
         }
 
         // Run the line under output capture; flush to client.
-        g_chunk_len = 0;
-        duetos::drivers::video::ConsoleBeginCapture(g_chunk_buf, kShellChunkBytes, &g_chunk_len);
+        chunk_len = 0;
+        duetos::drivers::video::ConsoleBeginCapture(chunk_buf, kShellChunkBytes, &chunk_len);
         duetos::core::shell::internal::Dispatch(line_buf);
         duetos::drivers::video::ConsoleEndCapture();
-        if (!FlushCapturedOutput(t, s, channel_id))
+        if (!FlushCapturedOutput(t, s, channel_id, chunk_buf, &chunk_len))
             return false;
         if (!SendShellPrompt(t, s, channel_id))
             return false;
     }
+    return false;
 }
 
 } // namespace duetos::net::drsh::internal

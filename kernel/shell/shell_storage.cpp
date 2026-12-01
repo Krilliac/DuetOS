@@ -152,6 +152,8 @@ void CmdLsblk()
 // after deleting a lot of files.
 void CmdFstrim(duetos::u32 argc, char** argv)
 {
+    if (!RequireAdmin("FSTRIM"))
+        return;
     namespace storage = duetos::drivers::storage;
     namespace fat32 = duetos::fs::fat32;
     if (argc < 2)
@@ -161,7 +163,7 @@ void CmdFstrim(duetos::u32 argc, char** argv)
         ConsoleWriteln("        and probed FAT32 mounts)");
         return;
     }
-    // Parse decimal volume index.
+    // Parse decimal volume index with overflow guard.
     duetos::u32 vol = 0;
     for (const char* p = argv[1]; *p != 0; ++p)
     {
@@ -170,7 +172,13 @@ void CmdFstrim(duetos::u32 argc, char** argv)
             ConsoleWriteln("fstrim: bad volume index");
             return;
         }
-        vol = vol * 10 + static_cast<duetos::u32>(*p - '0');
+        const duetos::u32 d = static_cast<duetos::u32>(*p - '0');
+        if (vol > (0xFFFFFFFFu - d) / 10u)
+        {
+            ConsoleWriteln("fstrim: volume index out of range");
+            return;
+        }
+        vol = vol * 10u + d;
     }
     if (vol >= fat32::Fat32VolumeCount())
     {
