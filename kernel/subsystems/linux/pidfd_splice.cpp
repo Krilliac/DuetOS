@@ -26,13 +26,13 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
-#include "subsystems/linux/syscall_pipe.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "ipc/handle_table.h"
 #include "ipc/kfile.h"
 #include "ipc/kobject.h"
+#include "ipc/pipe_pool.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -292,7 +292,7 @@ i64 DoPidfdGetfd(u64 pidfd, u64 target_fd, u64 flags)
 //
 // v0 covers the highest-leverage shape: pipe→pipe transfer
 // without leaving the kernel. PipeSpliceFromPipe / PipeTeeFromPipe
-// (kernel/subsystems/linux/syscall_pipe.cpp) walk the pool rings
+// (kernel/ipc/pipe_pool.cpp) walk the pool rings
 // directly — no CopyToUser/CopyFromUser bounce, no userland
 // scratch buffer, no read+write loop the caller has to drive.
 // The single-iteration shape matches Linux's contract: one call
@@ -333,7 +333,7 @@ i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, 
             return -29; // -ESPIPE
         const u32 src_idx = p->linux_fds[fd_in].first_cluster;
         const u32 dst_idx = p->linux_fds[fd_out].first_cluster;
-        return PipeSpliceFromPipe(dst_idx, src_idx, len);
+        return ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, len);
     }
     // file ↔ pipe paths — sub-GAP. Library fallbacks catch
     // -EINVAL and retry through read+write.
@@ -357,7 +357,7 @@ i64 DoTee(u64 fd_in, u64 fd_out, u64 len, u64 flags)
         return 0;
     const u32 src_idx = p->linux_fds[fd_in].first_cluster;
     const u32 dst_idx = p->linux_fds[fd_out].first_cluster;
-    return PipeTeeFromPipe(dst_idx, src_idx, len);
+    return ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, len);
 }
 
 i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
@@ -384,7 +384,7 @@ i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
         u64 segment_len = iov[1];
         while (segment_len > 0)
         {
-            const i64 wrote = PipeWrite(pidx, base + (iov[1] - segment_len), segment_len);
+            const i64 wrote = ::duetos::ipc::PipeWrite(pidx, base + (iov[1] - segment_len), segment_len);
             if (wrote < 0)
                 return (total > 0) ? static_cast<i64>(total) : wrote;
             if (wrote == 0)

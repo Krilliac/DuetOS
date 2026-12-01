@@ -16,10 +16,10 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "sched/sched.h"
-#include "subsystems/linux/syscall_pipe.h"
 #include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/defer.h"
@@ -268,9 +268,9 @@ void FinishSocketTeardown(const SocketTeardown& td)
     if (td.tcb != tcp::kInvalidTcbId)
         tcp::Release(td.tcb);
     if (td.loopback_pipe_recv_idx >= 0)
-        ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
     if (td.loopback_pipe_send_idx >= 0)
-        ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(td.loopback_pipe_send_idx));
+        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(td.loopback_pipe_send_idx));
 }
 
 // Caller holds g_sock_lock. Reserved slots are allocation transactions
@@ -737,17 +737,17 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         const i32 accepted_idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
         if (accepted_idx < 0)
             return false;
-        const i32 c2s_pipe = ::duetos::subsystems::linux::internal::PipeAlloc();
+        const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
         if (c2s_pipe < 0)
         {
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
-        const i32 s2c_pipe = ::duetos::subsystems::linux::internal::PipeAlloc();
+        const i32 s2c_pipe = ::duetos::ipc::PipeAlloc();
         if (s2c_pipe < 0)
         {
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
@@ -758,10 +758,10 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             // Either end went away (or another connector won the
             // listener's single pending slot) while the lock was down.
             sync::SpinLockRelease(g_sock_lock, flags);
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseRead(static_cast<u32>(s2c_pipe));
-            ::duetos::subsystems::linux::internal::PipeReleaseWrite(static_cast<u32>(s2c_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(s2c_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(s2c_pipe));
             SocketRelease(static_cast<u32>(accepted_idx));
             return false;
         }
@@ -1168,8 +1168,7 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
         // Kernel-buffer variant: `data` is the syscall handler's kernel
         // staging buffer, not a user pointer — the user-pointer PipeWrite
         // would CopyFromUser it and fail the user-range check (-EFAULT).
-        const i64 wrote = ::duetos::subsystems::linux::internal::PipeWriteKernel(
-            static_cast<u32>(state.loopback_pipe_send_idx), data, len);
+        const i64 wrote = ::duetos::ipc::PipeWriteKernel(static_cast<u32>(state.loopback_pipe_send_idx), data, len);
         if (wrote > 0)
         {
             sync::SpinLockGuard guard(g_sock_lock);
@@ -1240,8 +1239,7 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         // Kernel-buffer variant: `out` is the syscall handler's kernel
         // staging buffer (the handler CopyToUser's it afterwards), so the
         // user-pointer PipeRead would CopyToUser it and fail (-EFAULT).
-        const i64 got = ::duetos::subsystems::linux::internal::PipeReadKernel(
-            static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
+        const i64 got = ::duetos::ipc::PipeReadKernel(static_cast<u32>(state.loopback_pipe_recv_idx), out, cap);
         if (got > 0)
         {
             sync::SpinLockGuard guard(g_sock_lock);
@@ -1457,10 +1455,10 @@ u32 SocketPollEvents(u32 idx)
     if (state.loopback_paired)
     {
         if (state.loopback_pipe_recv_idx >= 0 &&
-            ::duetos::subsystems::linux::internal::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
+            ::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx)))
             events |= kFdRead;
         if (state.loopback_pipe_send_idx >= 0 &&
-            ::duetos::subsystems::linux::internal::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
+            ::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx)))
             events |= kFdWrite;
     }
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)

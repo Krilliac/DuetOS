@@ -801,12 +801,6 @@ choice, not a one-liner:
   messages while allowing benign ones), not a blanket cap gate that
   would break shell↔app messaging. Needs the integrity-level surface to
   exist first. Owner: `win32/window_syscall.cpp`.
-- **Win32 pipe pool calls `linux::internal::Pipe*` directly (Rule 5).**
-  `named_pipe_syscall.cpp` / `pipe_syscall.cpp` reach into the Linux
-  subsystem's pipe pool — a subsystem-to-subsystem coupling that shares
-  resource accounting across ABIs. Fix: extract the pool into a
-  kernel-owned `kernel/ipc/pipe_pool.{h,cpp}` both subsystems call. A
-  refactor, not a patch. Owner: `kernel/ipc/`, both pipe syscall TUs.
 - **TCP ECN reactions not gated on segment acceptability (Low).**
   `EcnOnEce` (`cwnd/2`) and `peer_ce_pending` (ECE-echo obligation) fire
   in `tcp_segment.cpp` *before* the in-window/ACK acceptability check, so
