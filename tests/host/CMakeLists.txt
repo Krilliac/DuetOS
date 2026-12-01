@@ -1134,3 +1134,12 @@ target_sources(test_font_registry PRIVATE
 # single process-context FAT32 persistence consumer. The TSan lane is the
 # authoritative publication/reuse race gate.
 add_host_test(klog_pending_ring)
+
+# Kernel-owned directory snapshot core logic shared between Linux getdents/open
+# and Win32 FindFirstFile/FindNextFile (kernel/fs/dir_snapshot_core.h).
+add_host_test(dir_snapshot)
+
+# Scoped named KObject policy, Global\/Local\ prefix canonicalization,
+# initial-owner/global capability gates, and per-domain quota isolation
+# (kernel/ipc/named_kobject_policy.h).
+add_host_test(named_kobj_isolation)

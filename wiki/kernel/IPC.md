@@ -112,15 +112,18 @@ matching the Win32 contract where `CreateMutexW(NULL, FALSE, L"Global\\Foo")`
 in process A and `OpenMutexW` in process B must return handles to the
 same kernel object.
 
-### Named kernel objects ([`named_kobjects.h`](../../kernel/ipc/named_kobjects.h))
+### Named kernel objects ([`named_kobjects.h`](../../kernel/ipc/named_kobjects.h), [`named_kobject_policy.h`](../../kernel/ipc/named_kobject_policy.h))
 
-- 32-slot, single-spinlock, type-aware table mapping
-  `(KObjectType, name) → KObject*`.
-- `NamedKObjectRegister` takes a reference on behalf of the table.
+- 32-slot, single-spinlock, scope- and type-aware table mapping
+  `(NamedKObjectScope, KObjectType, canonical_name) → KObject*`.
+- Unprefixed and `Local\` names canonicalize to the caller's
+  `ResourceDomainKey` (with `process_identity` fallback) and are bounded
+  to `kNamedKObjectPerDomainCap = 8` active slots per domain; `Global\`
+  names resolve in the shared global scope when `kCapDebug` is held.
+- `NamedKObjectRegister` takes a reference on behalf of the table and
+  refuses to let one domain evict another domain's or `Global\` slots.
 - `NamedKObjectFind` returns a fresh reference the caller is
   responsible for (typically handed straight to a `HandleTable`).
-- LRU eviction on capacity; no permission gating yet, no
-  hierarchical `Global\` vs `Local\` distinction yet.
 
 ### Named pipes ([`named_pipes.h`](../../kernel/ipc/named_pipes.h))
 
@@ -165,16 +168,20 @@ Adding a syscall is an ABI change — review the contract in
 
 ## Capability / Privilege Surface
 
-IPC objects themselves are not gated by capability — anyone can
-create a `KMutex`. **Cross-process reach** is gated:
+Unnamed IPC objects are not gated by capability — anyone can create a
+`KMutex`. **Cross-process reach** is gated:
 
 - `HandleTableDuplicate` requires `kCapDuplicateHandle` on the
   duplicating process (kernel-mediated; ABI front-ends consult
   `ProcessHasCap` before they call it).
-- `NamedKObjectFind` is currently ungated — a documented residual
-  on [`security/Capabilities.md`](../security/Capabilities.md). Any
-  process can probe any registered name. Real workloads can rely on
-  `Global\<random>` names until the gate lands.
+- `SYS_NAMED_KOBJ_OPEN_OR_CREATE` (`DoNamedKObjOpenOrCreate`) enforces:
+  - `Global\` namespace access requires `kCapDebug` (logged via
+    `RecordSandboxDenial(kCapDebug)` on denial); unprefixed and `Local\`
+    names resolve strictly within the caller's `ResourceDomainKey`
+    (or `process_identity` fallback).
+  - Creating a mutex with initial ownership (`bInitialOwner != 0`)
+    requires `kCapSpawnThread` (matching `kHandleRightSignal` in
+    `HandleRightsForProcess`).
 
 Crossing the ABI does **not** widen the surface. Win32
 `NtDuplicateHandle` and Linux `dup`/`dup2` both reach
@@ -184,12 +191,12 @@ shape.
 ## Refcount Semantics
 
 ```
-KObjectInit(obj, type, destroy)          refcount = 1, caller owns
-HandleTableInsert(table, obj)            table takes the +1 (no extra acquire)
-HandleTableDuplicate(src, dst, h)        KObjectAcquire (refcount += 1)
-HandleTableRemove(table, h)              KObjectRelease (refcount -= 1; destroy if 0)
-NamedKObjectRegister(type, name, obj)    KObjectAcquire on register; release on evict
-HandleTableLookupRef(table, h, type)     KObjectAcquire; caller must KObjectRelease
+KObjectInit(obj, type, destroy)                 refcount = 1, caller owns
+HandleTableInsert(table, obj)                   table takes the +1 (no extra acquire)
+HandleTableDuplicate(src, dst, h)               KObjectAcquire (refcount += 1)
+HandleTableRemove(table, h)                     KObjectRelease (refcount -= 1; destroy if 0)
+NamedKObjectRegister(scope, type, name, obj)    KObjectAcquire on register; release on evict
+HandleTableLookupRef(table, h, type)            KObjectAcquire; caller must KObjectRelease
 ```
 
 `destroy` runs **outside** the spinlock — concrete types free their

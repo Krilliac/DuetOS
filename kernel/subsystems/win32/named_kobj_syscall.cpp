@@ -155,12 +155,47 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
     const u64 init_state_or_owner = frame->r10;
     const bool open_only = (frame->r8 != 0);
 
-    // Hot path: lookup. On hit we hand the existing kobject
-    // off to the caller's handle table and return.
-    KObject* existing = NamedKObjectFind(type, name);
+    // Enforce capability and namespace-scope isolation before touching
+    // the shared named-kobject table:
+    //   - Unprefixed and Local\ names live inside the caller's spawn-tree
+    //     ResourceDomain (with process_identity fallback).
+    //   - Global\ names require kCapDebug so sandboxed / zero-cap processes
+    //     cannot hijack or exhaust cross-domain global names.
+    //   - CreateMutex(..., bInitialOwner != 0) requires kCapSpawnThread
+    //     (matching HandleRightsForProcess's kHandleRightSignal gate).
+    const ::duetos::core::CapSet caps = ::duetos::core::ProcessCapsSnapshot(proc);
+    const bool has_global_cap = ::duetos::core::CapSetHas(caps, ::duetos::core::kCapDebug);
+    const bool has_signal_cap = ::duetos::core::CapSetHas(caps, ::duetos::core::kCapSpawnThread);
+    const NamedKObjectScope caller_scope =
+        ::duetos::core::ResourceDomainKeyIsValid(proc->resource_domain)
+            ? MakeDomainNamedScope(proc->resource_domain.slot, proc->resource_domain.generation)
+            : MakeProcessFallbackNamedScope(proc->process_identity);
+    const NamedKObjectAuthDecision auth =
+        ParseAndAuthorizeNamedKObject(name, caller_scope, type == KObjectType::Mutex, open_only,
+                                      init_state_or_owner != 0, has_global_cap, has_signal_cap);
+    if (auth.status == NamedKObjectAuthStatus::DeniedGlobalCap)
+    {
+        ::duetos::core::RecordSandboxDenial(::duetos::core::kCapDebug);
+        frame->rax = kBadHandle;
+        return;
+    }
+    if (auth.status == NamedKObjectAuthStatus::DeniedInitialOwnerCap)
+    {
+        ::duetos::core::RecordSandboxDenial(::duetos::core::kCapSpawnThread);
+        frame->rax = kBadHandle;
+        return;
+    }
+    if (auth.status != NamedKObjectAuthStatus::Allowed)
+    {
+        frame->rax = kBadHandle;
+        return;
+    }
+
+    // Hot path: lookup within the caller's effective namespace scope.
+    KObject* existing = NamedKObjectFind(auth.effective_scope, type, auth.canonical_name);
     if (existing != nullptr)
     {
-        const u64 rights = HandleRightsForProcess(type, ::duetos::core::ProcessCapsSnapshot(proc));
+        const u64 rights = HandleRightsForProcess(type, caps);
         auto insert_r = HandleTableInsert(proc->kobj_handles, existing, rights);
         if (!insert_r.has_value())
         {
@@ -189,15 +224,15 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
     }
 
     // Create a fresh kobject of the requested type and register
-    // it under the name. The kobject's create-time refcount is
-    // held by us until we hand it off to the handle table.
+    // it under the scoped canonical name. The kobject's create-time
+    // refcount is held by us until we hand it off to the handle table.
     KObject* fresh = CreateKObjectByType(type, init_state_or_owner);
     if (fresh == nullptr)
     {
         frame->rax = kBadHandle;
         return;
     }
-    if (!NamedKObjectRegister(type, name, fresh))
+    if (!NamedKObjectRegister(auth.effective_scope, type, auth.canonical_name, fresh))
     {
         ReleaseFreshAfterFailure(type, fresh, init_state_or_owner);
         frame->rax = kBadHandle;
@@ -205,10 +240,10 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
     }
 
     // Register is deliberately idempotent: a concurrent creator may
-    // have installed the same (type,name) first. Resolve the registry
-    // winner after registration so this caller never publishes its
-    // private loser object under a name that resolves elsewhere.
-    KObject* registered = NamedKObjectFind(type, name);
+    // have installed the same (scope,type,name) first. Resolve the
+    // registry winner after registration so this caller never publishes
+    // its private loser object under a name that resolves elsewhere.
+    KObject* registered = NamedKObjectFind(auth.effective_scope, type, auth.canonical_name);
     if (registered == nullptr)
     {
         // The bounded LRU registry can evict between Register and
@@ -232,7 +267,7 @@ void DoNamedKObjOpenOrCreate(arch::TrapFrame* frame)
         fresh = registered;
     }
 
-    const u64 rights = HandleRightsForProcess(type, ::duetos::core::ProcessCapsSnapshot(proc));
+    const u64 rights = HandleRightsForProcess(type, caps);
     auto insert_r = HandleTableInsert(proc->kobj_handles, fresh, rights);
     if (!insert_r.has_value())
     {
