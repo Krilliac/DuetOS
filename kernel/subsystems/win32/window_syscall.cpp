@@ -1422,10 +1422,11 @@ void DoWinSetCapture(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    // A background process cannot steal capture from another process while that
-    // other process is active; only the active process may supersede foreign capture.
+    // Only the process owning the active foreground window may acquire mouse
+    // capture (prevents a background process from hijacking global capture
+    // even when no capture is currently held).
     const WindowHandle active = WindowActive();
-    if (foreign_capture && (active == kWindowInvalid || !WindowOwnedByProcess(active, proc->pid)))
+    if (active == kWindowInvalid || !WindowOwnedByProcess(active, proc->pid))
     {
         CompositorUnlock();
         frame->rax = 0;
@@ -2382,14 +2383,16 @@ void DoWinCaret(arch::TrapFrame* frame)
         u32 rx = 0, ry = 0, rw = 0, rh = 0;
         if (WindowGetClientRect(cur.owner, &rx, &ry, &rw, &rh) && rw > 0 && rh > 0)
         {
+            const u32 max_x = rx + ((rw > cur.w) ? (rw - cur.w) : 0u);
+            const u32 max_y = ry + ((rh > cur.h) ? (rh - cur.h) : 0u);
             if (px < rx)
                 px = rx;
-            else if (px >= rx + rw)
-                px = rx + rw - 1u;
+            else if (px > max_x)
+                px = max_x;
             if (py < ry)
                 py = ry;
-            else if (py >= ry + rh)
-                py = ry + rh - 1u;
+            else if (py > max_y)
+                py = max_y;
         }
         else
         {

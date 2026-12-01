@@ -4642,17 +4642,36 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     src.dir[di] = proc->sxs_dir[di];
                 src.dir[di] = '\0';
 
-                const u64 first_new_image = proc->dll_image_count;
-                const ::duetos::loader::DllSet set{proc->dll_images, &proc->dll_image_count, Process::kDllImageCap};
+                auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
+                if (staged == nullptr)
+                {
+                    frame->rax = 0;
+                    return;
+                }
+                DUETOS_DEFER(mm::KFree(staged));
+                for (u64 i = 0; i < Process::kDllImageCap; ++i)
+                    staged[i] = DllImage{};
+
+                u64 first_new_image = 0;
+                {
+                    sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+                    first_new_image = proc->dll_image_count;
+                    if (first_new_image > Process::kDllImageCap)
+                        first_new_image = Process::kDllImageCap;
+                    for (u64 i = 0; i < first_new_image; ++i)
+                        staged[i] = proc->dll_images[i];
+                }
+                u64 staged_count = first_new_image;
+                const ::duetos::loader::DllSet set{staged, &staged_count, Process::kDllImageCap};
                 const u64 base = ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set);
                 if (base != 0)
                 {
                     const DllImage* root_image = nullptr;
-                    for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
+                    for (u64 i = first_new_image; i < staged_count; ++i)
                     {
-                        if (proc->dll_images[i].base_va == base)
+                        if (staged[i].base_va == base)
                         {
-                            root_image = &proc->dll_images[i];
+                            root_image = &staged[i];
                             break;
                         }
                     }
@@ -4661,11 +4680,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     {
                         (void)::duetos::loader::SxsResolveImports(src, root_image->file, root_image->file_len, proc->as,
                                                                   set, 1);
-                        for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
+                        for (u64 i = first_new_image; i < staged_count; ++i)
                         {
-                            const DllImage& image = proc->dll_images[i];
+                            const DllImage& image = staged[i];
                             if (!PeResolveImportsForLoadedImage(image.file, image.file_len, proc->as, image.base_va,
-                                                                proc->dll_images, proc->dll_image_count))
+                                                                staged, staged_count))
                             {
                                 imports_ok = false;
                                 break;
@@ -4675,18 +4694,37 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     if (!imports_ok)
                     {
                         // GAP: DllLoad has already committed the address-space
-                        // mappings. Hide every tentative table row so no export
-                        // is callable; exact receipt-backed unmap belongs to the
-                        // pending-attach/rollback loader transaction.
+                        // mappings. Tentative SxS rows stayed isolated in
+                        // `staged` and were never published into
+                        // proc->dll_images[]; keep count pinned at
+                        // first_new_image so no export is callable.
                         {
                             sync::SpinLockGuard dll_guard(proc->dll_image_lock);
-                            for (u64 i = first_new_image; i < proc->dll_image_count; ++i)
-                                proc->dll_images[i] = DllImage{};
                             proc->dll_image_count = first_new_image;
                         }
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
                         arch::SerialWrite(kname);
                         arch::SerialWrite("\"\n");
+                        frame->rax = 0;
+                        return;
+                    }
+                    // Publish all fully bound SxS rows atomically under
+                    // proc->dll_image_lock so lock-only readers (such as
+                    // seh_dispatch / ProcessFindModuleBaseByVa) never observe
+                    // torn or unbound tentative entries.
+                    bool published = false;
+                    {
+                        sync::SpinLockGuard dll_guard(proc->dll_image_lock);
+                        if (proc->dll_image_count == first_new_image && staged_count <= Process::kDllImageCap)
+                        {
+                            for (u64 i = first_new_image; i < staged_count; ++i)
+                                proc->dll_images[i] = staged[i];
+                            proc->dll_image_count = staged_count;
+                            published = true;
+                        }
+                    }
+                    if (!published)
+                    {
                         frame->rax = 0;
                         return;
                     }
