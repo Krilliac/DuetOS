@@ -30,8 +30,9 @@
 #      DUETOS_BOOT_TIMEOUT (600)
 #      DUETOS_DISPLAY (vnc=127.0.0.1:0,to=99)
 set -euo pipefail
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR REPO_ROOT
 
 INSTANCE="${1:?usage: desktop-qmp-session.sh INSTANCE DRIVER_PY}"
 DRIVER_PY="${2:?usage: desktop-qmp-session.sh INSTANCE DRIVER_PY}"
@@ -45,8 +46,14 @@ PRESET="${DUETOS_PRESET:-x86_64-debug}"
 SETTLE="${DUETOS_SETTLE:-20}"
 BOOT_TIMEOUT="${DUETOS_BOOT_TIMEOUT:-600}"
 SMP="${DUETOS_SMP:-1}"
+THEME="${DUETOS_THEME:-duet}"
+ACCEL="tcg"
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    ACCEL="kvm:tcg"
+fi
+ACCEL="${DUETOS_ACCEL:-${ACCEL}}"
 DISPLAY_BACKEND="${DUETOS_DISPLAY:-vnc=127.0.0.1:0,to=99}"
-BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
+BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
 KERNEL_ELF="${BUILD_DIR}/kernel/duetos-kernel.elf"
 OVMF_CODE="${DUETOS_OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
 OVMF_VARS_TEMPLATE="${DUETOS_OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}"
@@ -66,7 +73,7 @@ SATA="${PFX}-sata.img"
 [[ -f "${KERNEL_ELF}" ]] || { echo "error: kernel not built: ${KERNEL_ELF}" >&2; exit 1; }
 rm -rf "${STAGE}"; mkdir -p "${STAGE}/boot/grub"
 cp "${KERNEL_ELF}" "${STAGE}/boot/duetos-kernel.elf"
-cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
+cat > "${STAGE}/boot/grub/grub.cfg" <<EOF
 # Mirror the canonical boot/grub/grub.cfg + run.sh video setup so GRUB
 # sets a gfx mode and the multiboot2 framebuffer-request tag reaches
 # the kernel. Without it the kernel logs "no framebuffer tag" and falls
@@ -74,7 +81,7 @@ cat > "${STAGE}/boot/grub/grub.cfg" <<'EOF'
 # self-test SKIPs and the boot looks displayless to a triage reader).
 if loadfont unicode ; then
     insmod gfxterm
-    if [ "${feature_all_video_module}" = "y" ] ; then
+    if [ "\${feature_all_video_module}" = "y" ] ; then
         insmod all_video
     else
         insmod vbe
@@ -89,7 +96,7 @@ fi
 set timeout=0
 set default=0
 menuentry "DuetOS qmp-session desktop" {
-    multiboot2 /boot/duetos-kernel.elf boot=desktop smoke=none autologin=1
+    multiboot2 /boot/duetos-kernel.elf boot=desktop theme=${THEME} smoke=none autologin=1
     boot
 }
 EOF
@@ -102,7 +109,7 @@ rm -f "${MON_SOCK}" "${SERIAL_LOG}"
 qemu-system-x86_64 \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${VARS}" \
-    -machine q35 -cpu max -m 512M -smp "${SMP}" -vga virtio -display "${DISPLAY_BACKEND}" \
+    -machine "q35,accel=${ACCEL}" -cpu max -m 512M -smp "${SMP}" -vga virtio -display "${DISPLAY_BACKEND}" \
     -serial "file:${SERIAL_LOG}" -monitor "unix:${MON_SOCK},server,nowait" \
     -no-reboot -no-shutdown \
     -drive "file=${NVME},if=none,id=nvme0,format=raw" -device "nvme,serial=cafebabe,drive=nvme0" \

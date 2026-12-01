@@ -52,14 +52,36 @@ enum class AttackOutcome : u8
 
 const char* AttackOutcomeName(AttackOutcome o);
 
+inline constexpr u64 kMaxAttackResults = 24;
+
+/// Poison values written to syscall MSRs during simulation.
+/// - `kAttackSimPoisonLstar` and `kAttackSimPoisonSysenterEip` MUST be
+///   canonical 64-bit addresses (bits 63:48 sign-extended from bit 47),
+///   otherwise `WRMSR` raises `#GP` on Intel / strict-KVM before the
+///   detector can scan.
+/// - `kAttackSimPoisonSysenterCs` MUST keep reserved bits 63:32 clear
+///   (Intel SDM Vol 4 Table 2-2), otherwise `WRMSR` raises `#GP`.
+inline constexpr u64 kAttackSimPoisonLstar = 0xFFFFFFFFDEADBEEFULL;
+inline constexpr u64 kAttackSimPoisonSysenterEip = 0xFFFFFFFFBADC0DE2ULL;
+inline constexpr u64 kAttackSimPoisonSysenterCs = 0x000000000000BEE8ULL;
+
+constexpr bool AttackSimIsCanonicalAddress(u64 addr)
+{
+    const u64 top17 = addr >> 47;
+    return top17 == 0ULL || top17 == 0x1FFFFULL;
+}
+
+constexpr bool AttackSimIsValidSysenterCs(u64 val)
+{
+    return val != 0ULL && (val >> 32) == 0ULL;
+}
+
 struct AttackResult
 {
     const char* name;     // e.g. "IDT hijack"
     const char* detector; // expected HealthIssue name
     AttackOutcome outcome;
 };
-
-inline constexpr u64 kMaxAttackResults = 24;
 
 struct AttackSummary
 {
@@ -70,15 +92,14 @@ struct AttackSummary
     AttackResult results[kMaxAttackResults];
 };
 
-/// Run the full attacker simulation suite. Runs all simulations
-/// even if an early one fails; failure of one detector does not
-/// prevent the others from running. The summary lives as a
-/// file-scope singleton (no return-by-value — avoids the
-/// freestanding-kernel memcpy).
-///
-/// Safe to call exactly once per boot — each attack is
-/// idempotent in its restore step, but the guard/blockguard
-/// escalation paths are one-way within a boot.
+/// Non-reentrant entry point: claims the exclusive AttackSim run slot and
+/// executes the full suite. Returns false immediately (without mutating
+/// `AttackSimSummary()` or any live descriptor/MSR state) if another caller
+/// is already running the suite concurrently.
+bool AttackSimTryRun();
+
+/// Run the full attacker simulation suite. Wrapper over `AttackSimTryRun()`
+/// for callers that do not need the busy-rejection status.
 void AttackSimRun();
 
 /// Read-only accessor for the last-completed suite's summary.

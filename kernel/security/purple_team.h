@@ -63,14 +63,29 @@ struct ScorecardSummary
     bool ran_to_completion;
 };
 
+/// Compute integer percentage `passed / max(1, run - skipped)` clamped to
+/// `[0, 100]`. Returns `0` when all attacks were skipped (`skipped >= run`).
+constexpr u32 PurpleTeamComputeCoveragePct(u64 attacks_run, u64 attacks_passed, u64 attacks_skipped)
+{
+    if (attacks_run <= attacks_skipped)
+    {
+        return 0u;
+    }
+    const u64 effective = attacks_run - attacks_skipped;
+    const u64 clamped_passed = (attacks_passed > effective) ? effective : attacks_passed;
+    return static_cast<u32>((clamped_passed * 100ULL) / effective);
+}
+
 /// Run the full attacker simulation suite under measurement and
-/// return the scorecard. Calls `AttackSimRun()` internally; the
-/// caller does not need to call it separately.
+/// return the scorecard. Calls `AttackSimTryRun()` internally; if a
+/// concurrent run is already in progress, returns a summary with
+/// `ran_to_completion = false` without overwriting the last summary.
 ScorecardSummary PurpleTeamRunAll();
 
-/// Read-only accessor for the last summary. Zero-initialised
-/// until PurpleTeamRunAll has completed.
-const ScorecardSummary& PurpleTeamLastSummary();
+/// Thread-safe snapshot of the last completed summary, returned by
+/// value under the scorecard lock so callers never observe a torn
+/// concurrent update. Zero-initialised until PurpleTeamRunAll completes.
+ScorecardSummary PurpleTeamLastSummary();
 
 /// Pretty-print the summary to the serial console.
 void PurpleTeamReport(const ScorecardSummary& s);
