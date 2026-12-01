@@ -27,11 +27,11 @@
 #include "diag/fix_journal.h"
 #include "ipc/kfile.h"
 #include "proc/process.h"
+#include "fs/dir_snapshot.h"
 #include "fs/fat32.h"
 #include "mm/address_space.h"
 #include "mm/paging.h"
 #include "security/canary.h"
-#include "subsystems/win32/dir_syscall.h"
 #include "util/nospec.h"
 #include "log/klog.h"
 
@@ -54,17 +54,14 @@ constexpr u32 LinuxOpenStatusFlags(u64 flags)
 
 // Owner-aware release callback for dirfd KFiles. Fires from
 // `KFileDestroy` when the last reference (close / process exit /
-// inherited-then-closed) drops; resolves `pool_index` to a
-// `win32_dirs[]` slot on the owning process and frees it via
-// `SysDirClose` (which KFrees the entries snapshot and marks the
-// slot unused). Owner is pinned at attach time and dirfd never
-// crosses processes (pidfd_splice refuses state 11; fork closes
-// the child's dirfd slots immediately) so the owner pointer is
-// always valid.
+// inherited-then-closed) drops; frees the directory-snapshot slot on
+// the owning process via `fs::DirSnapshotClose`. Owner is pinned at
+// attach time and dirfd never crosses processes (pidfd_splice refuses
+// state 11; fork closes the child's dirfd slots immediately) so the
+// owner pointer is always valid.
 void DirfdReleaseOwnerAware(::duetos::core::Process* owner, u32 pool_index)
 {
-    const u64 dh = static_cast<u64>(pool_index) + ::duetos::core::Process::kWin32DirBase;
-    ::duetos::subsystems::win32::SysDirClose(owner, dh);
+    ::duetos::fs::DirSnapshotClose(owner, pool_index);
 }
 
 // Fill a Linux struct stat from the given FAT32 directory entry.
@@ -217,11 +214,11 @@ i64 DoOpen(u64 user_path, u64 flags, u64 mode)
     // (`p` was resolved above for the O_CREAT cap gate.)
     if (entry.attributes & 0x10)
     {
-        // Directory open — allocate a snapshot via the win32 dir
-        // pool and bind a Linux fd (state 11). The path passed to
-        // SysDirOpenKernel must include the "/disk/0/" prefix that
-        // routes to FAT32; DoOpen has already stripped that prefix
-        // off `leaf`, so re-construct.
+        // Directory open — allocate a kernel directory snapshot and bind
+        // a Linux fd (state 11). The path passed to `DirSnapshotOpen`
+        // must include the "/disk/0/" prefix that routes to FAT32;
+        // DoOpen has already stripped that prefix off `leaf`, so
+        // re-construct.
         char dir_path[80];
         for (u32 i = 0; i < sizeof(dir_path); ++i)
             dir_path[i] = 0;
@@ -244,15 +241,15 @@ i64 DoOpen(u64 user_path, u64 flags, u64 mode)
             ++li;
         }
         dir_path[di] = '\0';
-        const i64 dh = ::duetos::subsystems::win32::SysDirOpenKernel(dir_path);
-        if (dh < 0)
+        const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_path);
+        if (dslot_res < 0)
             return kENOMEM;
-        const u32 dslot = static_cast<u32>(dh) - static_cast<u32>(core::Process::kWin32DirBase);
+        const u32 dslot = static_cast<u32>(dslot_res);
         auto kfile_result = ::duetos::ipc::KFileCreateWithOwner(::duetos::ipc::KFileKind::DirSnapshot, dslot,
                                                                 &DirfdReleaseOwnerAware, p, nullptr, 0);
         if (!kfile_result.has_value())
         {
-            ::duetos::subsystems::win32::SysDirClose(p, static_cast<u64>(dh));
+            ::duetos::fs::DirSnapshotClose(p, dslot);
             return kENOMEM;
         }
 

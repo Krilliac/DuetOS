@@ -1,0 +1,281 @@
+#pragma once
+
+#include "fs/fat32.h"
+#include "fs/ramfs.h"
+#include "util/types.h"
+
+/*
+ * DuetOS — freestanding directory-snapshot core logic.
+ *
+ * Pure operations over caller-supplied snapshot slot arrays, FAT32
+ * directory entries, and Ramfs nodes (no Process, SpinLock, MMIO, or
+ * heap globals). Shared verbatim between `kernel/fs/dir_snapshot.cpp`
+ * and `tests/host/test_dir_snapshot.cpp`.
+ */
+
+namespace duetos::fs
+{
+
+inline constexpr u32 kDirSnapshotEntryMax = 256;
+
+struct DirSnapshotEntry
+{
+    char name[64];
+    u32 attributes;
+    u64 size_bytes;
+};
+
+struct DirSnapshotSlot
+{
+    bool in_use;
+    u32 entry_count;
+    u32 next_index;
+    void* entries;
+    char path[64];
+};
+
+/// Strip a leading `/disk/<idx>/` prefix; on hit, set `*out_volume_idx`,
+/// `*out_is_disk = true`, and return a pointer past the prefix. On miss,
+/// `*out_is_disk = false` and `path` is returned unchanged.
+inline const char* StripDiskPrefix(const char* path, u32& out_volume_idx, bool& out_is_disk)
+{
+    out_is_disk = false;
+    if (path == nullptr)
+        return nullptr;
+    const char* p = path;
+    if (p[0] != '/' || p[1] != 'd' || p[2] != 'i' || p[3] != 's' || p[4] != 'k' || p[5] != '/')
+        return path;
+    p += 6;
+    u32 idx = 0;
+    bool any = false;
+    while (*p >= '0' && *p <= '9')
+    {
+        idx = idx * 10u + static_cast<u32>(*p - '0');
+        ++p;
+        any = true;
+    }
+    if (!any)
+        return path;
+    if (*p != '/' && *p != '\0')
+        return path;
+    out_volume_idx = idx;
+    out_is_disk = true;
+    return (*p == '\0') ? p : (p + 1);
+}
+
+/// Walk one path component against `dir`'s children.
+inline const RamfsNode* RamfsLookupChild(const RamfsNode* dir, const char* name, u32 name_len)
+{
+    if (dir == nullptr || dir->children == nullptr || name == nullptr)
+        return nullptr;
+    for (u32 i = 0; dir->children[i] != nullptr; ++i)
+    {
+        const RamfsNode* child = dir->children[i];
+        if (child->name == nullptr)
+            continue;
+        u32 j = 0;
+        while (j < name_len && child->name[j] == name[j] && child->name[j] != '\0')
+            ++j;
+        if (j == name_len && child->name[j] == '\0')
+            return child;
+    }
+    return nullptr;
+}
+
+/// Resolve a slash-delimited path against `root`. Empty or "/" returns `root`.
+inline const RamfsNode* RamfsResolvePath(const RamfsNode* root, const char* path)
+{
+    if (root == nullptr || path == nullptr)
+        return nullptr;
+    const RamfsNode* cur = root;
+    while (*path == '/')
+        ++path;
+    while (*path != '\0' && cur != nullptr)
+    {
+        const char* start = path;
+        while (*path != '\0' && *path != '/')
+            ++path;
+        const u32 len = static_cast<u32>(path - start);
+        if (len > 0)
+            cur = RamfsLookupChild(cur, start, len);
+        while (*path == '/')
+            ++path;
+    }
+    return cur;
+}
+
+/// Populate `buf[0..cap)` from a Ramfs directory node. Returns false if `dir`
+/// is null, not a directory, or `buf` is null.
+inline bool PopulateRamfsEntries(const RamfsNode* dir, fat32::DirEntry* buf, u32 cap, u32& out_count)
+{
+    if (dir == nullptr || dir->type != RamfsNodeType::kDir || buf == nullptr || cap == 0)
+        return false;
+    u32 n = 0;
+    if (dir->children != nullptr)
+    {
+        for (u32 i = 0; dir->children[i] != nullptr && n < cap; ++i)
+        {
+            const RamfsNode* child = dir->children[i];
+            fat32::DirEntry& slot = buf[n];
+            for (u32 j = 0; j < sizeof(slot.name); ++j)
+                slot.name[j] = 0;
+            if (child->name != nullptr)
+            {
+                u32 ci = 0;
+                while (child->name[ci] != '\0' && ci + 1 < sizeof(slot.name))
+                {
+                    slot.name[ci] = child->name[ci];
+                    ++ci;
+                }
+            }
+            slot.attributes = (child->type == RamfsNodeType::kDir) ? 0x10u : 0x20u;
+            slot.first_cluster = 0;
+            slot.size_bytes = static_cast<u32>(child->file_size);
+            slot.mtime_date = 0;
+            slot.mtime_time = 0;
+            ++n;
+        }
+    }
+    out_count = n;
+    return true;
+}
+
+inline void DirSnapshotCopyEntry(const fat32::DirEntry& e, DirSnapshotEntry& out_entry)
+{
+    for (u32 i = 0; i < sizeof(out_entry.name); ++i)
+        out_entry.name[i] = 0;
+    u32 ci = 0;
+    while (ci + 1 < sizeof(out_entry.name) && e.name[ci] != '\0')
+    {
+        out_entry.name[ci] = e.name[ci];
+        ++ci;
+    }
+    out_entry.attributes = static_cast<u32>(e.attributes);
+    out_entry.size_bytes = static_cast<u64>(e.size_bytes);
+}
+
+template <typename Slot> inline i32 DirSnapshotSlotReserve(Slot* slots, u32 cap)
+{
+    if (slots == nullptr)
+        return -1;
+    for (u32 i = 0; i < cap; ++i)
+    {
+        if (!slots[i].in_use)
+        {
+            slots[i].in_use = true;
+            slots[i].entry_count = 0;
+            slots[i].next_index = 0;
+            slots[i].entries = nullptr;
+            slots[i].path[0] = '\0';
+            return static_cast<i32>(i);
+        }
+    }
+    return -1;
+}
+
+template <typename Slot> inline void DirSnapshotSlotAbort(Slot* slots, u32 cap, u32 slot)
+{
+    if (slots == nullptr || slot >= cap)
+        return;
+    Slot& row = slots[slot];
+    if (row.in_use && row.entries == nullptr)
+    {
+        row.in_use = false;
+        row.entry_count = 0;
+        row.next_index = 0;
+        row.path[0] = '\0';
+    }
+}
+
+template <typename Slot>
+inline void DirSnapshotSlotPublish(Slot* slots, u32 cap, u32 slot, fat32::DirEntry* entries, u32 count,
+                                   const char* rel_path)
+{
+    if (slots == nullptr || slot >= cap)
+        return;
+    Slot& dh = slots[slot];
+    dh.entry_count = count;
+    dh.next_index = 0;
+    dh.entries = entries;
+    const char* rel = (rel_path != nullptr) ? rel_path : "/";
+    u32 pi = 0;
+    for (; pi + 1 < sizeof(dh.path) && rel[pi] != '\0'; ++pi)
+        dh.path[pi] = rel[pi];
+    dh.path[pi] = '\0';
+}
+
+template <typename Slot>
+inline i32 DirSnapshotSlotPeek(const Slot* slots, u32 cap, u32 slot, DirSnapshotEntry* out_entry,
+                               u32* out_expected_index, void** out_entries_token)
+{
+    if (slots == nullptr || slot >= cap || out_entry == nullptr)
+        return -1;
+    const Slot& dh = slots[slot];
+    if (!dh.in_use || dh.entries == nullptr)
+        return -1;
+    if (dh.next_index >= dh.entry_count)
+        return 0;
+
+    const auto* entries = static_cast<const fat32::DirEntry*>(dh.entries);
+    const u32 idx = dh.next_index;
+    DirSnapshotCopyEntry(entries[idx], *out_entry);
+    if (out_expected_index != nullptr)
+        *out_expected_index = idx;
+    if (out_entries_token != nullptr)
+        *out_entries_token = dh.entries;
+    return 1;
+}
+
+template <typename Slot>
+inline bool DirSnapshotSlotCommitAdvance(Slot* slots, u32 cap, u32 slot, u32 expected_index,
+                                         void* expected_entries_token)
+{
+    if (slots == nullptr || slot >= cap)
+        return false;
+    Slot& dh = slots[slot];
+    if (!dh.in_use || dh.entries != expected_entries_token || dh.next_index != expected_index)
+        return false;
+    ++dh.next_index;
+    return true;
+}
+
+template <typename Slot> inline i32 DirSnapshotSlotNext(Slot* slots, u32 cap, u32 slot, DirSnapshotEntry* out_entry)
+{
+    u32 expected_idx = 0;
+    void* entries_tok = nullptr;
+    const i32 peek = DirSnapshotSlotPeek(slots, cap, slot, out_entry, &expected_idx, &entries_tok);
+    if (peek <= 0)
+        return peek;
+    if (!DirSnapshotSlotCommitAdvance(slots, cap, slot, expected_idx, entries_tok))
+        return -1;
+    return 1;
+}
+
+template <typename Slot> inline i32 DirSnapshotSlotRewind(Slot* slots, u32 cap, u32 slot)
+{
+    if (slots == nullptr || slot >= cap)
+        return -1;
+    Slot& dh = slots[slot];
+    if (!dh.in_use)
+        return -1;
+    dh.next_index = 0;
+    return 0;
+}
+
+template <typename Slot> inline void* DirSnapshotSlotDetach(Slot* slots, u32 cap, u32 slot)
+{
+    if (slots == nullptr || slot >= cap)
+        return nullptr;
+    Slot& dh = slots[slot];
+    if (!dh.in_use)
+        return nullptr;
+    void* const detached = dh.entries;
+    dh.entries = nullptr;
+    dh.in_use = false;
+    dh.entry_count = 0;
+    dh.next_index = 0;
+    dh.path[0] = '\0';
+    return detached;
+}
+
+} // namespace duetos::fs

@@ -23,10 +23,8 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "fs/dir_snapshot.h"
 #include "log/klog.h"
-#include "fs/fat32.h"
-#include "fs/ramfs.h"
-#include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
@@ -48,176 +46,6 @@ constinit sync::SpinLock g_dir_notify_lock = {
 // sequences, and wakes them before returning.
 void CancelDirNotifyForHandleLocked(core::Process* proc, u32 dir_slot);
 
-// Strip a leading "/disk/<idx>/" prefix; on hit, set *out_volume_idx
-// and return a pointer past the prefix. On miss, *out_volume_idx is
-// untouched and the original pointer is returned.
-const char* StripDiskPrefix(const char* path, u32& out_volume_idx, bool& is_disk)
-{
-    is_disk = false;
-    if (path == nullptr)
-        return nullptr;
-    const char* p = path;
-    if (p[0] != '/' || p[1] != 'd' || p[2] != 'i' || p[3] != 's' || p[4] != 'k' || p[5] != '/')
-        return path;
-    p += 6;
-    u32 idx = 0;
-    bool any = false;
-    while (*p >= '0' && *p <= '9')
-    {
-        idx = idx * 10 + static_cast<u32>(*p - '0');
-        ++p;
-        any = true;
-    }
-    if (!any)
-        return path;
-    if (*p != '/' && *p != '\0')
-        return path;
-    out_volume_idx = idx;
-    is_disk = true;
-    return *p == '\0' ? p : p + 1; // skip the trailing '/'
-}
-
-i32 AllocDirSlot(core::Process* proc)
-{
-    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    for (u64 i = 0; i < core::Process::kWin32DirCap; ++i)
-    {
-        if (!proc->win32_dirs[i].in_use)
-        {
-            auto& row = proc->win32_dirs[i];
-            row.in_use = true; // private reservation; no handle is published yet
-            row.entry_count = 0;
-            row.next_index = 0;
-            row.entries = nullptr;
-            row.path[0] = '\0';
-            sync::SpinLockRelease(proc->win32_file_lock, flags);
-            return static_cast<i32>(i);
-        }
-    }
-    sync::SpinLockRelease(proc->win32_file_lock, flags);
-    // Per-process Win32 directory-handle table saturated. The thunk
-    // returns INVALID_HANDLE_VALUE; klog gets the first hit so the
-    // operator sees the saturation before subsequent FindFirstFile
-    // calls all start failing.
-    KLOG_ONCE_WARN("subsystems/win32/dir", "per-process directory handle table full");
-    return -1;
-}
-
-void AbortDirSlot(core::Process* proc, u32 slot)
-{
-    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& row = proc->win32_dirs[slot];
-    if (row.in_use && row.entries == nullptr)
-    {
-        row.in_use = false;
-        row.entry_count = 0;
-        row.next_index = 0;
-        row.path[0] = '\0';
-    }
-    sync::SpinLockRelease(proc->win32_file_lock, flags);
-}
-
-// Snapshot a FAT32 directory's entries into a fresh KMalloc'd array.
-// Returns 0 on success, -1 on lookup miss / OOM. On success
-// *out_entries / *out_count are filled.
-i64 SnapshotFat32(const fs::fat32::Volume* v, const char* rel_path, fs::fat32::DirEntry*& out_entries, u32& out_count)
-{
-    using fs::fat32::DirEntry;
-    fs::fat32::DirEntry probe;
-    if (!fs::fat32::Fat32LookupPath(v, rel_path, &probe))
-        return -1;
-    constexpr u64 kCap = core::Process::kWin32DirEntryMax;
-    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
-    if (buf == nullptr)
-        return -1;
-    const u32 n = fs::fat32::Fat32ListDirByCluster(v, probe.first_cluster, buf, static_cast<u32>(kCap));
-    out_entries = buf;
-    out_count = n;
-    return 0;
-}
-
-// Walk one path component against `dir`'s children. Returns the
-// matching child (case-sensitive — ramfs names are stable
-// constexpr strings) or nullptr.
-const fs::RamfsNode* RamfsLookupChild(const fs::RamfsNode* dir, const char* name, u32 name_len)
-{
-    if (dir == nullptr || dir->children == nullptr)
-        return nullptr;
-    for (u32 i = 0; dir->children[i] != nullptr; ++i)
-    {
-        const fs::RamfsNode* child = dir->children[i];
-        u32 j = 0;
-        while (j < name_len && child->name[j] == name[j] && child->name[j] != '\0')
-            ++j;
-        if (j == name_len && child->name[j] == '\0')
-            return child;
-    }
-    return nullptr;
-}
-
-// Resolve a slash-delimited path against `root`. Returns nullptr on
-// miss. Empty / "/" returns root itself.
-const fs::RamfsNode* RamfsResolvePath(const fs::RamfsNode* root, const char* path)
-{
-    if (root == nullptr || path == nullptr)
-        return nullptr;
-    const fs::RamfsNode* cur = root;
-    while (*path == '/')
-        ++path;
-    while (*path != '\0' && cur != nullptr)
-    {
-        const char* start = path;
-        while (*path != '\0' && *path != '/')
-            ++path;
-        const u32 len = static_cast<u32>(path - start);
-        if (len > 0)
-            cur = RamfsLookupChild(cur, start, len);
-        while (*path == '/')
-            ++path;
-    }
-    return cur;
-}
-
-// Snapshot a Ramfs directory. Walks the children pointer-array and
-// copies each child's name + attributes + size into FAT32-shaped
-// DirEntries (the userland thunks don't care which backing
-// populated them).
-i64 SnapshotRamfs(const fs::RamfsNode* dir, fs::fat32::DirEntry*& out_entries, u32& out_count)
-{
-    using fs::fat32::DirEntry;
-    if (dir == nullptr || dir->type != fs::RamfsNodeType::kDir)
-        return -1;
-    constexpr u64 kCap = core::Process::kWin32DirEntryMax;
-    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
-    if (buf == nullptr)
-        return -1;
-    u32 n = 0;
-    if (dir->children != nullptr)
-    {
-        for (u32 i = 0; dir->children[i] != nullptr && n < kCap; ++i)
-        {
-            const fs::RamfsNode* child = dir->children[i];
-            DirEntry& slot = buf[n];
-            for (u32 j = 0; j < sizeof(slot.name); ++j)
-                slot.name[j] = 0;
-            const char* src = child->name;
-            u32 ci = 0;
-            while (src[ci] != '\0' && ci < sizeof(slot.name) - 1)
-            {
-                slot.name[ci] = src[ci];
-                ++ci;
-            }
-            slot.attributes = (child->type == fs::RamfsNodeType::kDir) ? 0x10 : 0x20;
-            slot.first_cluster = 0;
-            slot.size_bytes = static_cast<u32>(child->file_size);
-            ++n;
-        }
-    }
-    out_entries = buf;
-    out_count = n;
-    return 0;
-}
-
 } // namespace
 
 i64 SysDirOpen(u64 user_path)
@@ -231,76 +59,9 @@ i64 SysDirOpen(u64 user_path)
     char path[64];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
         return -1;
-    return SysDirOpenKernel(path);
-}
-
-i64 SysDirOpenKernel(const char* path)
-{
-    if (path == nullptr)
-        return -1;
-    core::Process* proc = core::CurrentProcess();
-    if (proc == nullptr)
-        return -1;
-
-    const i32 slot = AllocDirSlot(proc);
+    const i32 slot = fs::DirSnapshotOpen(proc, path);
     if (slot < 0)
         return -1;
-
-    fs::fat32::DirEntry* entries = nullptr;
-    u32 count = 0;
-
-    bool is_disk = false;
-    u32 volume_idx = 0;
-    const char* rest = StripDiskPrefix(path, volume_idx, is_disk);
-    if (is_disk)
-    {
-        const auto* v = fs::fat32::Fat32Volume(volume_idx);
-        if (v == nullptr)
-        {
-            AbortDirSlot(proc, static_cast<u32>(slot));
-            return -1;
-        }
-        if (rest == nullptr || *rest == '\0')
-            rest = "/";
-        if (SnapshotFat32(v, rest, entries, count) < 0)
-        {
-            AbortDirSlot(proc, static_cast<u32>(slot));
-            return -1;
-        }
-    }
-    else
-    {
-        const fs::RamfsNode* node = RamfsResolvePath(proc->root, path);
-        if (SnapshotRamfs(node, entries, count) < 0)
-        {
-            AbortDirSlot(proc, static_cast<u32>(slot));
-            return -1;
-        }
-    }
-
-    const sync::IrqFlags publish_flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& dh = proc->win32_dirs[slot];
-    dh.entry_count = count;
-    dh.next_index = 0;
-    dh.entries = entries;
-    // Cache the volume-relative path for NtNotifyChangeDirectoryFile.
-    // For "/disk/<idx>/<rest>" we keep <rest>; for ramfs paths we
-    // keep `path` verbatim. NUL-terminated, capped at 63 + NUL.
-    const char* rel = is_disk ? (rest != nullptr ? rest : "/") : path;
-    u32 pi = 0;
-    for (; pi < sizeof(dh.path) - 1 && rel[pi] != '\0'; ++pi)
-        dh.path[pi] = rel[pi];
-    dh.path[pi] = '\0';
-    sync::SpinLockRelease(proc->win32_file_lock, publish_flags);
-
-    arch::SerialWrite("[win32/dir] open path=\"");
-    arch::SerialWrite(path);
-    arch::SerialWrite("\" handle=");
-    arch::SerialWriteHex(static_cast<u64>(slot) + core::Process::kWin32DirBase);
-    arch::SerialWrite(" entries=");
-    arch::SerialWriteHex(count);
-    arch::SerialWrite("\n");
-
     return static_cast<i64>(slot) + static_cast<i64>(core::Process::kWin32DirBase);
 }
 
@@ -312,51 +73,33 @@ i64 SysDirNext(u64 handle, u64 user_report)
     if (handle < core::Process::kWin32DirBase || handle >= core::Process::kWin32DirBase + core::Process::kWin32DirCap)
         return -1;
     const u32 slot = static_cast<u32>(handle - core::Process::kWin32DirBase);
-    const sync::IrqFlags snapshot_flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& dh = proc->win32_dirs[slot];
-    if (!dh.in_use || dh.entries == nullptr)
-    {
-        sync::SpinLockRelease(proc->win32_file_lock, snapshot_flags);
-        return -1;
-    }
-    if (dh.next_index >= dh.entry_count)
-    {
-        sync::SpinLockRelease(proc->win32_file_lock, snapshot_flags);
-        return 0; // end of iteration
-    }
 
-    auto* entries = static_cast<fs::fat32::DirEntry*>(dh.entries);
-    const u32 expected_index = dh.next_index;
-    void* const expected_entries = dh.entries;
-    const auto& e = entries[expected_index];
-    core::Win32DirEntryReport report;
+    fs::DirSnapshotEntry entry{};
+    u32 expected_index = 0;
+    void* expected_entries = nullptr;
+    const i32 peek = fs::DirSnapshotPeek(proc, slot, &entry, &expected_index, &expected_entries);
+    if (peek <= 0)
+        return peek;
+
+    core::Win32DirEntryReport report{};
     for (u32 i = 0; i < sizeof(report.name); ++i)
         report.name[i] = 0;
-    // Copy name (cap to 63 chars to leave room for NUL).
     u32 ci = 0;
-    while (e.name[ci] != '\0' && ci < sizeof(report.name) - 1)
+    while (entry.name[ci] != '\0' && ci + 1 < sizeof(report.name))
     {
-        report.name[ci] = e.name[ci];
+        report.name[ci] = entry.name[ci];
         ++ci;
     }
-    report.attributes = static_cast<u32>(e.attributes);
+    report.attributes = entry.attributes;
     report._pad = 0;
-    report.size_bytes = static_cast<u64>(e.size_bytes);
+    report.size_bytes = entry.size_bytes;
     for (u32 i = 0; i < sizeof(report._reserved); ++i)
         report._reserved[i] = 0;
-    sync::SpinLockRelease(proc->win32_file_lock, snapshot_flags);
+
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_report), &report, sizeof(report)))
         return -1;
-
-    const sync::IrqFlags commit_flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& commit_row = proc->win32_dirs[slot];
-    if (!commit_row.in_use || commit_row.entries != expected_entries || commit_row.next_index != expected_index)
-    {
-        sync::SpinLockRelease(proc->win32_file_lock, commit_flags);
+    if (!fs::DirSnapshotCommitAdvance(proc, slot, expected_index, expected_entries))
         return -1;
-    }
-    ++commit_row.next_index;
-    sync::SpinLockRelease(proc->win32_file_lock, commit_flags);
     return 1;
 }
 
@@ -368,16 +111,7 @@ i64 SysDirRewind(u64 handle)
     if (handle < core::Process::kWin32DirBase || handle >= core::Process::kWin32DirBase + core::Process::kWin32DirCap)
         return -1;
     const u32 slot = static_cast<u32>(handle - core::Process::kWin32DirBase);
-    const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& dh = proc->win32_dirs[slot];
-    if (!dh.in_use)
-    {
-        sync::SpinLockRelease(proc->win32_file_lock, flags);
-        return -1;
-    }
-    dh.next_index = 0;
-    sync::SpinLockRelease(proc->win32_file_lock, flags);
-    return 0;
+    return fs::DirSnapshotRewind(proc, slot);
 }
 
 void SysDirClose(core::Process* proc, u64 handle)
@@ -388,22 +122,10 @@ void SysDirClose(core::Process* proc, u64 handle)
         return;
     const u32 slot = static_cast<u32>(handle - core::Process::kWin32DirBase);
     const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_file_lock);
-    auto& dh = proc->win32_dirs[slot];
-    if (!dh.in_use)
-    {
-        sync::SpinLockRelease(proc->win32_file_lock, flags);
-        return;
-    }
-    void* const detached_entries = dh.entries;
-    dh.entries = nullptr;
-    dh.in_use = false;
-    dh.entry_count = 0;
-    dh.next_index = 0;
-    dh.path[0] = '\0';
+    void* const detached_entries = fs::DirSnapshotDetachLocked(proc, slot);
     CancelDirNotifyForHandleLocked(proc, slot);
     sync::SpinLockRelease(proc->win32_file_lock, flags);
-    if (detached_entries != nullptr)
-        mm::KFree(detached_entries);
+    fs::DirSnapshotFreeEntries(detached_entries);
 }
 
 // =====================================================

@@ -1,72 +1,53 @@
 #pragma once
 
 #include "ipc/kobject.h"
+#include "ipc/named_kobject_policy.h"
 #include "util/types.h"
 
 /*
- * DuetOS — cross-process named-kobject namespace.
+ * DuetOS — scoped cross-process named-kobject namespace.
  *
  * Win32 contract: CreateMutexW(NULL, FALSE, L"Global\\Foo") in
  * process A and OpenMutexW(0, FALSE, L"Global\\Foo") in process B
- * must return handles to the SAME kernel object. Same shape
- * for named events and semaphores.
- *
- * The userland kernel32 layer alone can't satisfy this — its
- * name table is process-local, so process B's lookup never
- * sees process A's registration. This file implements the
- * kernel-resident name table that both processes consult.
+ * return handles to the SAME kernel object (when authorised via
+ * `kCapDebug`), while unprefixed and `Local\` names resolve strictly
+ * inside the caller's `ResourceDomainKey` (or process-identity
+ * fallback) with a per-domain slot quota (`kNamedKObjectPerDomainCap`).
  *
  * Storage: a fixed-size table (kNamedKObjectSlots) of
- * (type, name, KObject*) triples guarded by a single
+ * (scope, type, name, KObject*) entries guarded by a single
  * spinlock. Lookup is a linear scan — fine at 32 slots; swap
  * for a hash table when the slot count grows.
  *
  * Lifetime: the table holds a refcount on every registered
  * KObject. The entry's refcount is released only when the
- * slot is LRU-evicted by another Register call. Callers of
+ * slot is LRU-evicted by an eligible Register call. Callers of
  * NamedKObjectFind receive a fresh refcount that they're
  * responsible for releasing (typically by handing the
  * kobject off to a HandleTable, which takes its own ref).
- *
- * Out of scope (residuals — keep this header narrow):
- *   - Hierarchical namespaces (`Global\` vs `Local\` prefix
- *     handling — both flatten into the same table today).
- *   - Permission gating (caller's caps aren't checked; any
- *     process can open any name).
- *   - Owner-pid tracking + process-exit cleanup. The table
- *     holds entries until LRU eviction; long-running boxes
- *     with many distinct names will see hot entries fight
- *     for slots. Bumping kNamedKObjectSlots is the v0 fix.
  */
 
 namespace duetos::ipc
 {
 
-constexpr u32 kNamedKObjectSlots = 32;
-constexpr u32 kNamedKObjectMaxNameLen = 64;
+/// Look up an already-registered object by (scope, type, name).
+/// On hit, returns a pointer with a freshly-acquired refcount
+/// that the caller owns; on miss (or refcount-saturated / dying
+/// target), returns nullptr. `name` must be canonical,
+/// NUL-terminated, non-empty, and < kNamedKObjectMaxNameLen.
+KObject* NamedKObjectFind(const NamedKObjectScope& scope, KObjectType type, const char* name);
 
-/// Look up an existing entry. Returns the registered KObject
-/// with a fresh refcount taken (caller must `KObjectRelease`
-/// when done, or hand it off to a `HandleTable`), or `nullptr`
-/// if no entry matches.
-///
-/// `name` must be NUL-terminated and < kNamedKObjectMaxNameLen.
-/// Type mismatch counts as a miss.
-KObject* NamedKObjectFind(KObjectType type, const char* name);
+/// Register `obj` under (scope, type, name). Idempotent if
+/// (scope, type, name) is already present (keeps existing slot's
+/// object and refreshes its LRU timestamp without taking an extra
+/// ref). On insert, acquires one table ref on `obj` and enforces
+/// per-domain quota + cross-domain eviction isolation via
+/// `NamedKObjectTable::PickSlotForScope`. Returns false on
+/// invalid args, refcount failure, or table saturation when no
+/// eligible slot exists without evicting another domain/global.
+bool NamedKObjectRegister(const NamedKObjectScope& scope, KObjectType type, const char* name, KObject* obj);
 
-/// Register `obj` under `name` for the given type. Takes a
-/// refcount on `obj` that the table releases on LRU eviction.
-/// Returns true on success.
-///
-/// If an entry for (type, name) already exists, returns true
-/// without modifying it — the caller's `obj` is NOT
-/// registered (the caller is expected to release the ref it
-/// allocated for its create path). This makes Register
-/// idempotent for the "Create returns existing" path.
-bool NamedKObjectRegister(KObjectType type, const char* name, KObject* obj);
-
-/// Boot-time self-test — register / find / refcount drift
-/// checks. Called from the early-init phase.
+/// Boot self-test exercising scoped Find/Register/refcount/isolation.
 void NamedKObjectSelfTest();
 
 } // namespace duetos::ipc
