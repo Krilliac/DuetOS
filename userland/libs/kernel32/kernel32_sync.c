@@ -1,9 +1,11 @@
+#include "../common/duet_srwlock.h"
 #include "kernel32_internal.h"
 
 typedef unsigned long NTSTATUS;
 
 #define STATUS_SUCCESS 0x00000000UL
 #define ERROR_INVALID_PARAMETER 87UL
+#define ERROR_TIMEOUT_ 1460UL
 
 extern NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, ULONG ProcessInformationClass, void* ProcessInformation,
                                           ULONG ProcessInformationLength, ULONG* ReturnLength);
@@ -1157,62 +1159,83 @@ __declspec(dllexport) BOOL TryEnterCriticalSection(void* cs)
 }
 
 /* ------------------------------------------------------------------
- * SRWLock — single 8-byte slot, exclusive only
+ * SRWLock — true multi-reader / single-writer 8-byte lock
  *
- * v0 collapses shared/exclusive to exclusive. Real Win32 SRW
- * locks are NOT reentrant — second acquire from the same thread
+ * State machine lives in ../common/duet_srwlock.h so hosted C++
+ * ASan+UBSan+TSan tests exercise the exact same code. Blocking
+ * waits park via WaitOnAddress (SYS_WAIT_ON_ADDRESS) and releases
+ * wake via WakeByAddressSingle / WakeByAddressAll
+ * (SYS_WAKE_BY_ADDRESS) with zero busy-yield spinning.
+ *
+ * Real Win32 SRW locks are NOT reentrant — a second exclusive
+ * acquire (or exclusive while holding shared) on the same thread
  * deadlocks. We preserve that contract.
  * ------------------------------------------------------------------ */
 
+__declspec(dllexport) BOOL WaitOnAddress(volatile void* Address, void* CompareAddress, SIZE_T AddressSize,
+                                         DWORD dwMilliseconds);
+__declspec(dllexport) void WakeByAddressSingle(void* Address);
+__declspec(dllexport) void WakeByAddressAll(void* Address);
+
+static int kernel32_srw_wait_cb(volatile void* address, const void* compare_address, size_t address_size,
+                                uint32_t timeout_ms, void* ctx)
+{
+    (void)ctx;
+    return WaitOnAddress(address, (void*)compare_address, (SIZE_T)address_size, (DWORD)timeout_ms) != 0 ? 1 : 0;
+}
+
+static void kernel32_srw_wake_single_cb(void* address, void* ctx)
+{
+    (void)ctx;
+    WakeByAddressSingle(address);
+}
+
+static void kernel32_srw_wake_all_cb(void* address, void* ctx)
+{
+    (void)ctx;
+    WakeByAddressAll(address);
+}
+
+static const DuetSrwOps g_kernel32_srw_ops = {
+    kernel32_srw_wait_cb,
+    kernel32_srw_wake_single_cb,
+    kernel32_srw_wake_all_cb,
+    (void*)0,
+};
+
 __declspec(dllexport) void InitializeSRWLock(void* lock)
 {
-    if (lock != (void*)0)
-        *(long long volatile*)lock = 0;
+    duet_srw_init((DuetSrwLock*)lock);
 }
 
 __declspec(dllexport) void AcquireSRWLockExclusive(void* lock)
 {
-    long long tid = syscall_get_tid();
-    long long volatile* p = (long long volatile*)lock;
-    for (;;)
-    {
-        long long expected = 0;
-        if (__atomic_compare_exchange_n(p, &expected, tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-            return;
-        syscall_yield();
-    }
+    duet_srw_acquire_exclusive((DuetSrwLock*)lock, &g_kernel32_srw_ops);
 }
 
 __declspec(dllexport) void ReleaseSRWLockExclusive(void* lock)
 {
-    if (lock != (void*)0)
-        *(long long volatile*)lock = 0;
+    duet_srw_release_exclusive((DuetSrwLock*)lock, &g_kernel32_srw_ops);
 }
 
 __declspec(dllexport) BOOL TryAcquireSRWLockExclusive(void* lock)
 {
-    long long tid = syscall_get_tid();
-    long long volatile* p = (long long volatile*)lock;
-    long long expected = 0;
-    if (__atomic_compare_exchange_n(p, &expected, tid, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
-        return 1;
-    return 0;
+    return duet_srw_try_acquire_exclusive((DuetSrwLock*)lock) ? 1 : 0;
 }
 
-/* SRW shared aliases collapse to exclusive in v0. */
 __declspec(dllexport) void AcquireSRWLockShared(void* lock)
 {
-    AcquireSRWLockExclusive(lock);
+    duet_srw_acquire_shared((DuetSrwLock*)lock, &g_kernel32_srw_ops);
 }
 
 __declspec(dllexport) void ReleaseSRWLockShared(void* lock)
 {
-    ReleaseSRWLockExclusive(lock);
+    duet_srw_release_shared((DuetSrwLock*)lock, &g_kernel32_srw_ops);
 }
 
 __declspec(dllexport) BOOL TryAcquireSRWLockShared(void* lock)
 {
-    return TryAcquireSRWLockExclusive(lock);
+    return duet_srw_try_acquire_shared((DuetSrwLock*)lock) ? 1 : 0;
 }
 
 /* ------------------------------------------------------------------
@@ -1319,71 +1342,61 @@ __declspec(dllexport) void WakeByAddressAll(void* Address)
  * Condition variables — the standard sequence-counter algorithm
  * over WaitOnAddress. CONDITION_VARIABLE is pointer-sized; we use
  * its low 32 bits as a wake sequence. A sleeper samples the
- * sequence WHILE holding the associated lock, drops the lock, then
- * WaitOnAddress(&seq, sampled): if a waker bumped the sequence in
- * the gap, WaitOnAddress returns immediately — no lost wakeup. The
- * lock is always re-acquired before returning, in the same mode.
- *
- * SRW shared-vs-exclusive is still aliased to exclusive in v0
- * (pre-existing), so SleepConditionVariableSRW re-takes exclusive
- * regardless of flags — correct, just not maximally concurrent.
+ * sequence atomically WHILE holding the associated lock, drops the
+ * lock, then WaitOnAddress(&seq, sampled): if a waker bumped the
+ * sequence in the gap, WaitOnAddress returns immediately — no lost
+ * wakeup. The lock is always re-acquired before returning, in the
+ * exact mode requested (exclusive or CONDITION_VARIABLE_LOCKMODE_SHARED
+ * for SRWLock).
  * ------------------------------------------------------------------ */
-
-/* EnterCriticalSection / LeaveCriticalSection / the SRW lock
- * helpers are all defined earlier in this TU, so they're already
- * in scope here — no forward declaration needed. */
 
 #define CONDITION_VARIABLE_LOCKMODE_SHARED 0x1u
 
 __declspec(dllexport) void InitializeConditionVariable(void* cv)
 {
-    if (cv != (void*)0)
-        *(volatile unsigned*)cv = 0;
+    duet_condvar_init((DuetCondVar*)cv);
 }
 
 __declspec(dllexport) BOOL SleepConditionVariableCS(void* cv, void* cs, DWORD dwMilliseconds)
 {
     if (cv == (void*)0 || cs == (void*)0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_PARAMETER);
         return 0;
-    unsigned seq = *(volatile unsigned*)cv;
+    }
+    unsigned seq = duet_srw_load32_seqcst_(&((DuetCondVar*)cv)->seq);
     LeaveCriticalSection(cs);
     BOOL woken = WaitOnAddress(cv, &seq, 4, dwMilliseconds);
     EnterCriticalSection(cs);
+    if (!woken)
+        SetLastError((DWORD)ERROR_TIMEOUT_);
     return woken;
 }
 
 __declspec(dllexport) BOOL SleepConditionVariableSRW(void* cv, void* srw, DWORD dwMilliseconds, unsigned long Flags)
 {
     if (cv == (void*)0 || srw == (void*)0)
+    {
+        SetLastError((DWORD)ERROR_INVALID_PARAMETER);
         return 0;
-    unsigned seq = *(volatile unsigned*)cv;
-    const int shared = (Flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0;
-    if (shared)
-        ReleaseSRWLockShared(srw);
-    else
-        ReleaseSRWLockExclusive(srw);
-    BOOL woken = WaitOnAddress(cv, &seq, 4, dwMilliseconds);
-    if (shared)
-        AcquireSRWLockShared(srw);
-    else
-        AcquireSRWLockExclusive(srw);
+    }
+    BOOL woken = duet_condvar_sleep_srw((DuetCondVar*)cv, (DuetSrwLock*)srw, (uint32_t)dwMilliseconds, (uint32_t)Flags,
+                                        &g_kernel32_srw_ops)
+                     ? 1
+                     : 0;
+    if (!woken)
+        SetLastError((DWORD)ERROR_TIMEOUT_);
     return woken;
 }
 
 __declspec(dllexport) void WakeConditionVariable(void* cv)
 {
-    if (cv == (void*)0)
-        return;
-    __atomic_add_fetch((volatile unsigned*)cv, 1u, __ATOMIC_SEQ_CST);
-    WakeByAddressSingle(cv);
+    duet_condvar_wake((DuetCondVar*)cv, &g_kernel32_srw_ops);
 }
 
 __declspec(dllexport) void WakeAllConditionVariable(void* cv)
 {
-    if (cv == (void*)0)
-        return;
-    __atomic_add_fetch((volatile unsigned*)cv, 1u, __ATOMIC_SEQ_CST);
-    WakeByAddressAll(cv);
+    duet_condvar_wake_all((DuetCondVar*)cv, &g_kernel32_srw_ops);
 }
 
 /* ------------------------------------------------------------------

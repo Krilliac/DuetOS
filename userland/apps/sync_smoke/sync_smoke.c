@@ -7,6 +7,9 @@
  *   B. WaitOnAddress / WakeByAddressSingle handshake — the kernel
  *      SYS_WAIT_ON_ADDRESS / SYS_WAKE_BY_ADDRESS futex.
  *   C. InitOnceBeginInitialize / InitOnceComplete two-call form.
+ *   D. SRWLOCK concurrent shared readers + TryAcquireSRWLock*.
+ *   E. SRWLOCK exclusive mutual exclusion across contending writers.
+ *   F. SleepConditionVariableSRW with CONDITION_VARIABLE_LOCKMODE_SHARED.
  *
  * All built on the kernel address-keyed wait. Exit 0 = full PASS.
  */
@@ -131,6 +134,271 @@ static int test_initonce(void)
     return 0;
 }
 
+/* ---- D. SRWLOCK concurrent shared readers ---- */
+static SRWLOCK g_srw_shared;
+static volatile LONG g_srw_readers_entered;
+static volatile LONG g_srw_readers_verified;
+static volatile LONG g_srw_shared_fail;
+
+static int wait_for_long_ge(volatile LONG* var, LONG target, ULONGLONG timeout_ms)
+{
+    ULONGLONG start = GetTickCount64();
+    while (InterlockedCompareExchange(var, 0, 0) < target)
+    {
+        if (GetTickCount64() - start >= timeout_ms)
+            return 0;
+        Sleep(1);
+    }
+    return 1;
+}
+
+static DWORD WINAPI srw_shared_reader(LPVOID arg)
+{
+    (void)arg;
+    AcquireSRWLockShared(&g_srw_shared);
+    InterlockedIncrement(&g_srw_readers_entered);
+
+    /* Both readers must be inside the shared lock simultaneously. */
+    if (!wait_for_long_ge(&g_srw_readers_entered, 2, 5000))
+        InterlockedExchange(&g_srw_shared_fail, 1);
+
+    /* Exclusive try-acquire must fail while readers hold the lock;
+     * a concurrent shared try-acquire must succeed. */
+    if (TryAcquireSRWLockExclusive(&g_srw_shared))
+    {
+        ReleaseSRWLockExclusive(&g_srw_shared);
+        InterlockedExchange(&g_srw_shared_fail, 1);
+    }
+    if (TryAcquireSRWLockShared(&g_srw_shared))
+        ReleaseSRWLockShared(&g_srw_shared);
+    else
+        InterlockedExchange(&g_srw_shared_fail, 1);
+
+    InterlockedIncrement(&g_srw_readers_verified);
+    if (!wait_for_long_ge(&g_srw_readers_verified, 2, 5000))
+        InterlockedExchange(&g_srw_shared_fail, 1);
+
+    ReleaseSRWLockShared(&g_srw_shared);
+    return 0;
+}
+
+static int test_srw_shared(void)
+{
+    InitializeSRWLock(&g_srw_shared);
+    g_srw_readers_entered = 0;
+    g_srw_readers_verified = 0;
+    g_srw_shared_fail = 0;
+
+    HANDLE t1 = CreateThread(0, 0, srw_shared_reader, 0, 0, 0);
+    HANDLE t2 = CreateThread(0, 0, srw_shared_reader, 0, 0, 0);
+    if (t1 == 0 || t2 == 0)
+    {
+        if (t1)
+        {
+            WaitForSingleObject(t1, INFINITE);
+            CloseHandle(t1);
+        }
+        if (t2)
+        {
+            WaitForSingleObject(t2, INFINITE);
+            CloseHandle(t2);
+        }
+        Out("[sync_smoke] srw_shared: FAIL (CreateThread)\r\n");
+        return 1;
+    }
+
+    WaitForSingleObject(t1, INFINITE);
+    WaitForSingleObject(t2, INFINITE);
+    CloseHandle(t1);
+    CloseHandle(t2);
+
+    /* After both readers release, exclusive acquire must succeed cleanly. */
+    if (!TryAcquireSRWLockExclusive(&g_srw_shared))
+    {
+        Out("[sync_smoke] srw_shared: FAIL (lock still held after release)\r\n");
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&g_srw_shared);
+
+    if (g_srw_shared_fail == 0 && g_srw_readers_verified == 2)
+    {
+        Out("[sync_smoke] srw_shared: PASS\r\n");
+        return 0;
+    }
+    Out("[sync_smoke] srw_shared: FAIL (readers did not overlap)\r\n");
+    return 1;
+}
+
+/* ---- E. SRWLOCK exclusive mutual exclusion ---- */
+static SRWLOCK g_srw_excl;
+static volatile LONG g_srw_writers_active;
+static volatile LONG g_srw_excl_violation;
+static int g_srw_excl_counter;
+
+static DWORD WINAPI srw_excl_writer(LPVOID arg)
+{
+    (void)arg;
+    for (int i = 0; i < 64; ++i)
+    {
+        AcquireSRWLockExclusive(&g_srw_excl);
+        if (InterlockedIncrement(&g_srw_writers_active) != 1)
+            InterlockedExchange(&g_srw_excl_violation, 1);
+        int v = g_srw_excl_counter;
+        if ((i & 7) == 0)
+            SwitchToThread();
+        g_srw_excl_counter = v + 1;
+        InterlockedDecrement(&g_srw_writers_active);
+        ReleaseSRWLockExclusive(&g_srw_excl);
+    }
+    return 0;
+}
+
+static int test_srw_exclusive(void)
+{
+    InitializeSRWLock(&g_srw_excl);
+    g_srw_writers_active = 0;
+    g_srw_excl_violation = 0;
+    g_srw_excl_counter = 0;
+
+    if (!TryAcquireSRWLockExclusive(&g_srw_excl))
+    {
+        Out("[sync_smoke] srw_exclusive: FAIL (initial try)\r\n");
+        return 1;
+    }
+    if (TryAcquireSRWLockExclusive(&g_srw_excl) || TryAcquireSRWLockShared(&g_srw_excl))
+    {
+        ReleaseSRWLockExclusive(&g_srw_excl);
+        Out("[sync_smoke] srw_exclusive: FAIL (contended try succeeded)\r\n");
+        return 1;
+    }
+    ReleaseSRWLockExclusive(&g_srw_excl);
+
+    HANDLE t1 = CreateThread(0, 0, srw_excl_writer, 0, 0, 0);
+    HANDLE t2 = CreateThread(0, 0, srw_excl_writer, 0, 0, 0);
+    if (t1 == 0 || t2 == 0)
+    {
+        if (t1)
+        {
+            WaitForSingleObject(t1, INFINITE);
+            CloseHandle(t1);
+        }
+        if (t2)
+        {
+            WaitForSingleObject(t2, INFINITE);
+            CloseHandle(t2);
+        }
+        Out("[sync_smoke] srw_exclusive: FAIL (CreateThread)\r\n");
+        return 1;
+    }
+
+    WaitForSingleObject(t1, INFINITE);
+    WaitForSingleObject(t2, INFINITE);
+    CloseHandle(t1);
+    CloseHandle(t2);
+
+    if (g_srw_excl_violation == 0 && g_srw_excl_counter == 128)
+    {
+        Out("[sync_smoke] srw_exclusive: PASS\r\n");
+        return 0;
+    }
+    Out("[sync_smoke] srw_exclusive: FAIL (exclusion violated)\r\n");
+    return 1;
+}
+
+/* ---- F. SleepConditionVariableSRW in shared mode ---- */
+static SRWLOCK g_srw_cv_lock;
+static CONDITION_VARIABLE g_srw_cv;
+static volatile int g_srw_cv_go;
+static volatile LONG g_srw_cv_waiters;
+static volatile LONG g_srw_cv_woken;
+static volatile LONG g_srw_cv_verified;
+static volatile LONG g_srw_cv_fail;
+
+static DWORD WINAPI srw_cv_shared_waiter(LPVOID arg)
+{
+    (void)arg;
+    AcquireSRWLockShared(&g_srw_cv_lock);
+    InterlockedIncrement(&g_srw_cv_waiters);
+    while (!g_srw_cv_go)
+    {
+        if (!SleepConditionVariableSRW(&g_srw_cv, &g_srw_cv_lock, INFINITE, CONDITION_VARIABLE_LOCKMODE_SHARED))
+        {
+            InterlockedExchange(&g_srw_cv_fail, 1);
+            break;
+        }
+    }
+
+    /* After waking in shared mode, both readers must overlap under the lock. */
+    InterlockedIncrement(&g_srw_cv_woken);
+    if (!wait_for_long_ge(&g_srw_cv_woken, 2, 5000))
+        InterlockedExchange(&g_srw_cv_fail, 1);
+
+    if (TryAcquireSRWLockExclusive(&g_srw_cv_lock))
+    {
+        ReleaseSRWLockExclusive(&g_srw_cv_lock);
+        InterlockedExchange(&g_srw_cv_fail, 1);
+    }
+
+    InterlockedIncrement(&g_srw_cv_verified);
+    if (!wait_for_long_ge(&g_srw_cv_verified, 2, 5000))
+        InterlockedExchange(&g_srw_cv_fail, 1);
+
+    ReleaseSRWLockShared(&g_srw_cv_lock);
+    return 0;
+}
+
+static int test_srw_condvar_shared(void)
+{
+    InitializeSRWLock(&g_srw_cv_lock);
+    InitializeConditionVariable(&g_srw_cv);
+    g_srw_cv_go = 0;
+    g_srw_cv_waiters = 0;
+    g_srw_cv_woken = 0;
+    g_srw_cv_verified = 0;
+    g_srw_cv_fail = 0;
+
+    HANDLE t1 = CreateThread(0, 0, srw_cv_shared_waiter, 0, 0, 0);
+    HANDLE t2 = CreateThread(0, 0, srw_cv_shared_waiter, 0, 0, 0);
+    if (t1 == 0 || t2 == 0)
+    {
+        if (t1)
+        {
+            WaitForSingleObject(t1, INFINITE);
+            CloseHandle(t1);
+        }
+        if (t2)
+        {
+            WaitForSingleObject(t2, INFINITE);
+            CloseHandle(t2);
+        }
+        Out("[sync_smoke] srw_condvar_shared: FAIL (CreateThread)\r\n");
+        return 1;
+    }
+
+    /* Wait until both readers hold the shared lock; AcquireSRWLockExclusive
+     * then naturally blocks until both have released inside SleepConditionVariableSRW. */
+    if (!wait_for_long_ge(&g_srw_cv_waiters, 2, 5000))
+        InterlockedExchange(&g_srw_cv_fail, 1);
+
+    AcquireSRWLockExclusive(&g_srw_cv_lock);
+    g_srw_cv_go = 1;
+    ReleaseSRWLockExclusive(&g_srw_cv_lock);
+    WakeAllConditionVariable(&g_srw_cv);
+
+    WaitForSingleObject(t1, INFINITE);
+    WaitForSingleObject(t2, INFINITE);
+    CloseHandle(t1);
+    CloseHandle(t2);
+
+    if (g_srw_cv_fail == 0 && g_srw_cv_verified == 2)
+    {
+        Out("[sync_smoke] srw_condvar_shared: PASS\r\n");
+        return 0;
+    }
+    Out("[sync_smoke] srw_condvar_shared: FAIL\r\n");
+    return 1;
+}
+
 void __cdecl mainCRTStartup(void)
 {
     Out("[sync_smoke] starting\r\n");
@@ -138,6 +406,9 @@ void __cdecl mainCRTStartup(void)
     fail |= test_condvar();
     fail |= test_waitonaddr();
     fail |= test_initonce();
+    fail |= test_srw_shared();
+    fail |= test_srw_exclusive();
+    fail |= test_srw_condvar_shared();
     Out(fail ? "[sync_smoke] RESULT FAIL\r\n" : "[sync_smoke] RESULT PASS\r\n");
     Out("[sync_smoke] done\r\n");
     ExitProcess(fail ? 1u : 0u);
