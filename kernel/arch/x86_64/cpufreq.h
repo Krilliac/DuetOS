@@ -191,6 +191,8 @@ struct CpuFreqControlCaps
     //                    it stays 0 there rather than repeating one.
     u32 guaranteed;
     u32 most_efficient;
+    bool epp_supported; // true when HWP is active and EPP (31:24) is readable
+    u8 current_epp;     // valid iff epp_supported (0=perf .. 255=power-save)
 };
 
 /// Outcome of a P-state request. Every non-Ok value names the gate
@@ -227,8 +229,9 @@ bool CpuFreqTuneEnabled();
 /// available before deciding to unlock it.
 CpuFreqControlCaps CpuFreqControlRead();
 
-/// Request an operating point. `target` is a bus ratio on Intel and a
-/// P-state index on AMD (see CpuFreqControlCaps::unit_is_ratio).
+/// Request an operating point across ALL online CPUs via `IpiCallEach`.
+/// `target` is a bus ratio on Intel and a P-state index on AMD (see
+/// CpuFreqControlCaps::unit_is_ratio). Preserves firmware EPP on HWP.
 ///
 /// CALLER OBLIGATION: this function enforces tune mode, the platform
 /// window and the safe-write path, but it does NOT check capabilities —
@@ -238,11 +241,16 @@ CpuFreqControlCaps CpuFreqControlRead();
 /// add a caller that skips it, and do not expose this through a
 /// syscall: no guest binary may drive the clock.
 ///
-/// Logs the transition (old value, new value, mechanism) on success at
-/// WARN, because changing the hardware's operating point is something
-/// a boot log should show without an operator having to raise the log
-/// level to find it.
+/// Logs the transition (old value, new value, mechanism, CPU count) on
+/// success at WARN, because changing the hardware's operating point is
+/// something a boot log should show without raising the log level.
 CpuFreqSetStatus CpuFreqSetTarget(u32 target);
+
+/// Same as `CpuFreqSetTarget`, plus writes a clamped Energy-Performance
+/// Preference (`0..255`) into `IA32_HWP_REQUEST` across all online CPUs.
+/// Refuses with `Unsupported` if firmware did not enable HWP (never writes
+/// `IA32_PM_ENABLE`, which is write-once until reset).
+CpuFreqSetStatus CpuFreqSetTargetWithEpp(u32 target, i32 epp);
 
 /// Boot self-test of the control half: the refuse-don't-clamp admission
 /// window, both MSR read-modify-write splices, the "unsupported caps

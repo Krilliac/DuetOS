@@ -2,14 +2,15 @@
  * userland/libs/dinput8/dinput8.c — DuetOS DirectInput 8 v0.
  *
  * Provides the IDirectInput8 + IDirectInputDevice8 COM surface so PEs
- * that initialise input via DirectInput don't crash, and routes
- * keyboard / mouse GetDeviceState through the same SYS_WIN_GET_KEYSTATE
- * / SYS_WIN_GET_CURSOR syscalls user32 uses, so DI-based apps see the
- * same input as GetAsyncKeyState/GetCursorPos callers. Joystick devices
- * still report zero connected (XInput is the modern path).
+ * that initialise input via DirectInput don't crash, routes keyboard /
+ * mouse GetDeviceState through SYS_WIN_GET_KEYSTATE /
+ * SYS_WIN_GET_MOUSE_DELTA, and routes joystick / gamepad enumeration,
+ * capabilities, polling, and GetDeviceState through SYS_GAMEPAD_STATE
+ * (230).
  *
  * Device kind is detected from the GUID passed to CreateDevice
- * (GUID_SysKeyboard / GUID_SysMouse). Unknown GUIDs zero-fill.
+ * (GUID_SysKeyboard / GUID_SysMouse / GUID_Joystick / per-slot gamepad
+ * instance GUID). Unknown GUIDs zero-fill.
  *
  * Exports:
  *   DirectInput8Create
@@ -18,6 +19,7 @@
  */
 
 #include "../dx_shared.h"
+#include "dinput8_gamepad.h"
 
 /* IID_IDirectInput8W = {bf798031-483a-4da2-aa99-5d64ed369700} */
 static const DxGuid kIID_IDirectInput8W = {
@@ -32,6 +34,33 @@ static const DxGuid kIID_IDirectInputDevice8W = {
 static const DxGuid kGUID_SysKeyboard = {0x6f1d2b61, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
 /* GUID_SysMouse = {6f1d2b60-d5a0-11cf-bfc7-444553540000} */
 static const DxGuid kGUID_SysMouse = {0x6f1d2b60, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+/* GUID_Joystick = {6f1d2b70-d5a0-11cf-bfc7-444553540000} */
+static const DxGuid kGUID_Joystick = {0x6f1d2b70, 0xd5a0, 0x11cf, {0xbf, 0xc7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00}};
+
+/* SYS_GAMEPAD_STATE = 230 — rdi = slot (0..3), rsi = wire ptr, rdx =
+ * sizeof(DuetGamepadWire). Returns 0 on success, -1 on error / missing
+ * kCapInput. */
+static inline long long di_gamepad_wire(DWORD slot, DuetGamepadWire* wire)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)230), "D"((long long)slot), "S"((long long)(unsigned long long)wire),
+                       "d"((long long)sizeof(DuetGamepadWire))
+                     : "memory");
+    return rv;
+}
+
+static int di_read_gamepad_slot(uint32_t slot, DuetGamepadWire* wire, void* ctx)
+{
+    (void)ctx;
+    duet_di8_zero_(wire, (uint32_t)sizeof(*wire));
+    if (slot >= DUET_XINPUT_MAX_SLOTS)
+        return 0;
+    if (di_gamepad_wire((DWORD)slot, wire) != 0)
+        return 0;
+    return 1;
+}
 
 /* SYS_WIN_GET_KEYSTATE = 77, SYS_WIN_GET_CURSOR = 78 — same numbers
  * user32.dll uses. Returning a real key state out of GetDeviceState is
@@ -194,15 +223,18 @@ static unsigned char DikToVk(unsigned dik)
 
 /* ---------------------------------------------------------------- *
  * IDirectInputDevice8 — IUnknown(3) + 28 device methods.           *
- * v0 implements:                                                    *
+ * Note: dinput8_smoke.c calls slots 9/10/12/13/25 directly, so     *
+ * existing slot indices are preserved ABI-compatibly:              *
  *   slot 0..2  IUnknown (QI / AddRef / Release)                     *
- *   slot 3   GetCapabilities (zero-fill)                            *
+ *   slot 3   GetCapabilities (real for kbd/mouse/gamepad)           *
+ *   slot 5   GetProperty / slot 6 SetProperty (DIPROP_RANGE)        *
  *   slot 9   SetDataFormat                                          *
- *   slot 10  GetDeviceState (real for keyboard/mouse)               *
+ *   slot 10  GetDeviceState (real for keyboard/mouse/gamepad)       *
  *   slot 11  GetDeviceData (no buffered events)                     *
  *   slot 12  Acquire / 13 Unacquire                                 *
  *   slot 14  SetCooperativeLevel                                    *
- *   slot 25  Poll                                                   *
+ *   slot 18..22 Force-feedback GAPs (no interrupt-OUT writer yet)   *
+ *   slot 25  Poll (real for gamepad connection check)               *
  * Most others → DX_HSTUB.                                           *
  * ---------------------------------------------------------------- */
 
@@ -213,6 +245,7 @@ typedef enum DiDeviceKind
     kDiKindUnknown = 0,
     kDiKindKeyboard = 1,
     kDiKindMouse = 2,
+    kDiKindGamepad = 3,
 } DiDeviceKind;
 
 typedef struct DiDeviceImpl
@@ -221,6 +254,9 @@ typedef struct DiDeviceImpl
     ULONG refcount;
     UINT format_size; /* size requested by SetDataFormat */
     UINT kind;        /* DiDeviceKind */
+    UINT gamepad_slot;
+    INT range_min;
+    INT range_max;
 } DiDeviceImpl;
 
 static HRESULT didev_QueryInterface(DiDeviceImpl* self, REFIID riid, void** out)
@@ -251,15 +287,86 @@ static ULONG didev_Release(DiDeviceImpl* self)
 }
 static HRESULT didev_GetCapabilities(DiDeviceImpl* self, void* caps)
 {
-    (void)self;
-    if (caps)
-        dx_memzero(caps, 24); /* DIDEVCAPS, leading dwSize is enough */
+    DWORD cap_size;
+    if (!caps)
+        return DX_E_POINTER;
+    cap_size = *(const DWORD*)caps;
+    if (cap_size != DUET_DIDEVCAPS_DX3_SIZE && cap_size < DUET_DIDEVCAPS_SIZE)
+        return DX_E_INVALIDARG;
+
+    if (self->kind == kDiKindGamepad)
+    {
+        DuetGamepadWire wire;
+        di_read_gamepad_slot((uint32_t)self->gamepad_slot, &wire, NULL);
+        return (HRESULT)duet_di8_fill_gamepad_caps(&wire, (uint32_t)cap_size, caps);
+    }
+
+    DuetDiDevCaps full;
+    duet_di8_zero_(&full, (uint32_t)sizeof(full));
+    full.dwSize = (uint32_t)cap_size;
+    if (self->kind == kDiKindKeyboard)
+    {
+        full.dwFlags = DUET_DIDC_ATTACHED;
+        full.dwDevType = DUET_DI8DEVTYPE_KEYBOARD;
+        full.dwButtons = 256u;
+    }
+    else if (self->kind == kDiKindMouse)
+    {
+        full.dwFlags = DUET_DIDC_ATTACHED;
+        full.dwDevType = DUET_DI8DEVTYPE_MOUSE;
+        full.dwAxes = 3u;
+        full.dwButtons = 8u;
+    }
+    dx_memcpy(caps, &full, cap_size < (DWORD)sizeof(full) ? cap_size : (DWORD)sizeof(full));
+    return DX_S_OK;
+}
+static HRESULT didev_GetProperty(DiDeviceImpl* self, const void* prop_guid, void* prop_header)
+{
+    if (!prop_header)
+        return DX_E_POINTER;
+    if ((UINT64)prop_guid == (UINT64)DUET_DIPROP_RANGE)
+    {
+        DuetDiPropRange* r = (DuetDiPropRange*)prop_header;
+        if (r->diph.dwSize < (uint32_t)sizeof(DuetDiPropRange) ||
+            r->diph.dwHeaderSize < (uint32_t)sizeof(DuetDiPropHeader))
+            return DX_E_INVALIDARG;
+        r->lMin = self->range_min;
+        r->lMax = self->range_max;
+        return DX_S_OK;
+    }
+    return DX_S_OK;
+}
+static HRESULT didev_SetProperty(DiDeviceImpl* self, const void* prop_guid, const void* prop_header)
+{
+    if (!prop_header)
+        return DX_E_POINTER;
+    if ((UINT64)prop_guid == (UINT64)DUET_DIPROP_RANGE)
+    {
+        const DuetDiPropRange* r = (const DuetDiPropRange*)prop_header;
+        if (r->diph.dwSize < (uint32_t)sizeof(DuetDiPropRange) ||
+            r->diph.dwHeaderSize < (uint32_t)sizeof(DuetDiPropHeader) || r->lMin > r->lMax)
+            return DX_E_INVALIDARG;
+        self->range_min = r->lMin;
+        self->range_max = r->lMax;
+        return DX_S_OK;
+    }
     return DX_S_OK;
 }
 static HRESULT didev_SetDataFormat(DiDeviceImpl* self, const void* fmt)
 {
-    (void)fmt;
-    self->format_size = 256; /* enough for keyboard/mouse buffer */
+    if (fmt)
+    {
+        const DWORD* hdr = (const DWORD*)fmt;
+        /* DIDATAFORMAT: dwSize (24), dwObjSize (16), dwFlags, dwDataSize, ... */
+        if (hdr[0] >= 16u && hdr[3] > 0u && hdr[3] <= 4096u)
+            self->format_size = hdr[3];
+        else
+            self->format_size = 256;
+    }
+    else
+    {
+        self->format_size = 256;
+    }
     return DX_S_OK;
 }
 static HRESULT didev_SetCooperativeLevel(DiDeviceImpl* self, HWND h, DWORD f)
@@ -356,6 +463,13 @@ static HRESULT didev_GetDeviceState(DiDeviceImpl* self, DWORD size, void* data)
         return DX_S_OK;
     }
 
+    if (self->kind == kDiKindGamepad)
+    {
+        DuetGamepadWire wire;
+        di_read_gamepad_slot((uint32_t)self->gamepad_slot, &wire, NULL);
+        return (HRESULT)duet_di8_wire_to_joystate(&wire, self->range_min, self->range_max, (uint32_t)size, data);
+    }
+
     /* Unknown device kind — buffer is already zero-filled. */
     return DX_S_OK;
 }
@@ -369,9 +483,41 @@ static HRESULT didev_GetDeviceData(DiDeviceImpl* self, DWORD obj_size, void* rg,
         *in_out = 0; /* no buffered events */
     return DX_S_OK;
 }
-static HRESULT didev_Poll(DiDeviceImpl* self)
+static HRESULT didev_CreateEffect(DiDeviceImpl* self, REFIID guid, const void* eff, void** out, void* unk)
 {
     (void)self;
+    (void)guid;
+    (void)eff;
+    (void)unk;
+    if (out)
+        *out = NULL;
+    // GAP: force-feedback effects unimplemented — hid_gamepad has no interrupt-OUT writer yet
+    return (HRESULT)DUET_DIERR_UNSUPPORTED;
+}
+static HRESULT didev_EnumEffects(DiDeviceImpl* self, void* cb, void* ctx, DWORD eff_type)
+{
+    (void)self;
+    (void)cb;
+    (void)ctx;
+    (void)eff_type;
+    // GAP: force-feedback effect enumeration unimplemented — hid_gamepad has no interrupt-OUT writer yet
+    return DX_S_OK;
+}
+static HRESULT didev_SendForceFeedbackCommand(DiDeviceImpl* self, DWORD flags)
+{
+    (void)self;
+    (void)flags;
+    // GAP: force-feedback commands unimplemented — hid_gamepad has no interrupt-OUT writer yet
+    return (HRESULT)DUET_DIERR_UNSUPPORTED;
+}
+static HRESULT didev_Poll(DiDeviceImpl* self)
+{
+    if (self->kind == kDiKindGamepad)
+    {
+        DuetGamepadWire wire;
+        if (!di_read_gamepad_slot((uint32_t)self->gamepad_slot, &wire, NULL) || wire.connected == 0)
+            return (HRESULT)DUET_DIERR_INPUTLOST;
+    }
     return DX_S_OK;
 }
 
@@ -388,16 +534,21 @@ static void didev_init_vtbl_once(void)
     g_didev_vtbl[1] = (void*)didev_AddRef;
     g_didev_vtbl[2] = (void*)didev_Release;
     g_didev_vtbl[3] = (void*)didev_GetCapabilities;
+    g_didev_vtbl[5] = (void*)didev_GetProperty;
+    g_didev_vtbl[6] = (void*)didev_SetProperty;
     g_didev_vtbl[9] = (void*)didev_SetDataFormat;
     g_didev_vtbl[10] = (void*)didev_GetDeviceState;
     g_didev_vtbl[11] = (void*)didev_GetDeviceData;
     g_didev_vtbl[12] = (void*)didev_Acquire;
     g_didev_vtbl[13] = (void*)didev_Unacquire;
     g_didev_vtbl[14] = (void*)didev_SetCooperativeLevel;
+    g_didev_vtbl[18] = (void*)didev_CreateEffect;
+    g_didev_vtbl[19] = (void*)didev_EnumEffects;
+    g_didev_vtbl[22] = (void*)didev_SendForceFeedbackCommand;
     g_didev_vtbl[25] = (void*)didev_Poll;
 }
 
-static DiDeviceImpl* didev_alloc(UINT kind)
+static DiDeviceImpl* didev_alloc(UINT kind, UINT gamepad_slot)
 {
     didev_init_vtbl_once();
     DiDeviceImpl* d = (DiDeviceImpl*)dx_heap_alloc(sizeof(*d));
@@ -407,6 +558,9 @@ static DiDeviceImpl* didev_alloc(UINT kind)
     d->lpVtbl = g_didev_vtbl;
     d->refcount = 1;
     d->kind = kind;
+    d->gamepad_slot = gamepad_slot;
+    d->range_min = DUET_DIPROP_DEFAULT_MIN;
+    d->range_max = DUET_DIPROP_DEFAULT_MAX;
     return d;
 }
 
@@ -425,6 +579,7 @@ typedef struct DiImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    int is_unicode;
 } DiImpl;
 
 static HRESULT di_QueryInterface(DiImpl* self, REFIID riid, void** out)
@@ -434,6 +589,10 @@ static HRESULT di_QueryInterface(DiImpl* self, REFIID riid, void** out)
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDirectInput8W) ||
         dx_guid_eq(riid, &kIID_IDirectInput8A))
     {
+        if (dx_guid_eq(riid, &kIID_IDirectInput8A))
+            self->is_unicode = 0;
+        else if (dx_guid_eq(riid, &kIID_IDirectInput8W))
+            self->is_unicode = 1;
         self->refcount++;
         *out = self;
         return DX_S_OK;
@@ -461,14 +620,35 @@ static HRESULT di_CreateDevice(DiImpl* self, REFIID guid, void** dev_out, void* 
     if (!dev_out)
         return DX_E_POINTER;
     UINT kind = kDiKindUnknown;
+    UINT slot = 0;
     if (guid)
     {
+        uint32_t matched_slot = 0;
         if (dx_guid_eq(guid, &kGUID_SysKeyboard))
             kind = kDiKindKeyboard;
         else if (dx_guid_eq(guid, &kGUID_SysMouse))
             kind = kDiKindMouse;
+        else if (duet_di8_slot_from_guid((const DuetDiGuid*)guid, &matched_slot))
+        {
+            kind = kDiKindGamepad;
+            slot = (UINT)matched_slot;
+        }
+        else if (dx_guid_eq(guid, &kGUID_Joystick))
+        {
+            kind = kDiKindGamepad;
+            slot = 0;
+            for (uint32_t s = 0; s < DUET_XINPUT_MAX_SLOTS; ++s)
+            {
+                DuetGamepadWire wire;
+                if (di_read_gamepad_slot(s, &wire, NULL) && wire.connected != 0)
+                {
+                    slot = (UINT)s;
+                    break;
+                }
+            }
+        }
     }
-    DiDeviceImpl* d = didev_alloc(kind);
+    DiDeviceImpl* d = didev_alloc(kind, slot);
     if (!d)
     {
         *dev_out = NULL;
@@ -479,18 +659,31 @@ static HRESULT di_CreateDevice(DiImpl* self, REFIID guid, void** dev_out, void* 
 }
 static HRESULT di_EnumDevices(DiImpl* self, DWORD type, void* cb, void* ctx, DWORD flags)
 {
-    (void)self;
-    (void)type;
-    (void)cb;
-    (void)ctx;
-    (void)flags;
-    /* No devices to enumerate. */
-    return DX_S_OK;
+    return (HRESULT)duet_di8_enum_devices_with_reader((uint32_t)type, (DuetDiEnumCallback)cb, ctx, (uint32_t)flags,
+                                                      self->is_unicode, di_read_gamepad_slot, NULL);
 }
 static HRESULT di_GetDeviceStatus(DiImpl* self, REFIID guid)
 {
     (void)self;
-    (void)guid;
+    if (!guid)
+        return DX_E_POINTER;
+    uint32_t slot = 0;
+    if (duet_di8_slot_from_guid((const DuetDiGuid*)guid, &slot))
+    {
+        DuetGamepadWire wire;
+        return (di_read_gamepad_slot(slot, &wire, NULL) && wire.connected != 0) ? DX_S_OK
+                                                                                : (HRESULT)DUET_DIERR_UNPLUGGED;
+    }
+    if (dx_guid_eq(guid, &kGUID_Joystick))
+    {
+        for (uint32_t s = 0; s < DUET_XINPUT_MAX_SLOTS; ++s)
+        {
+            DuetGamepadWire wire;
+            if (di_read_gamepad_slot(s, &wire, NULL) && wire.connected != 0)
+                return DX_S_OK;
+        }
+        return (HRESULT)DUET_DIERR_UNPLUGGED;
+    }
     return DX_S_OK;
 }
 static HRESULT di_Initialize(DiImpl* self, HMODULE inst, DWORD ver)
@@ -519,7 +712,7 @@ static void di_init_vtbl_once(void)
     g_di_vtbl[7] = (void*)di_Initialize;
 }
 
-static DiImpl* di_alloc(void)
+static DiImpl* di_alloc(int is_unicode)
 {
     di_init_vtbl_once();
     DiImpl* d = (DiImpl*)dx_heap_alloc(sizeof(*d));
@@ -528,6 +721,7 @@ static DiImpl* di_alloc(void)
     dx_memzero(d, sizeof(*d));
     d->lpVtbl = g_di_vtbl;
     d->refcount = 1;
+    d->is_unicode = is_unicode;
     return d;
 }
 
@@ -535,12 +729,14 @@ __declspec(dllexport) HRESULT DirectInput8Create(HMODULE inst, DWORD ver, REFIID
 {
     (void)inst;
     (void)ver;
-    (void)riid;
     (void)unk;
     dx_gfx_trace(5);
     if (!out)
         return DX_E_POINTER;
-    DiImpl* d = di_alloc();
+    int is_unicode = 1;
+    if (riid && dx_guid_eq(riid, &kIID_IDirectInput8A))
+        is_unicode = 0;
+    DiImpl* d = di_alloc(is_unicode);
     if (!d)
     {
         *out = NULL;

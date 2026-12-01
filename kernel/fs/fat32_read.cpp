@@ -17,6 +17,7 @@
 #include "fs/fat32.h"
 
 #include "drivers/storage/block.h"
+#include "fs/fat32_geometry.h"
 #include "fs/fat32_internal.h"
 #include "log/klog.h"
 
@@ -31,6 +32,11 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
     if (v == nullptr || e == nullptr || out == nullptr)
     {
         KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: null arg");
+        return -1;
+    }
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: invalid volume geometry");
         return -1;
     }
     if (max == 0 || e->size_bytes == 0 || e->first_cluster < 2)
@@ -103,13 +109,13 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
 
     const u64 max_readable = u64(e->size_bytes) - offset;
     const u64 want = (max_readable < len) ? max_readable : len;
-    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
-    if (cluster_bytes == 0 || v->sectors_per_cluster > sizeof(g_scratch) / 512)
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
     {
-        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: cluster too big or zero, sectors_per_cluster=",
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: invalid volume geometry, sectors_per_cluster=",
                       static_cast<u64>(v->sectors_per_cluster));
         return -1;
     }
+    const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
 
     // Walk the FAT chain forward to the cluster containing `offset`.
     // The skip loop is bounded by the same 65536 ceiling the bulk
@@ -163,6 +169,12 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
     }
     if (e->size_bytes == 0 || e->first_cluster < 2)
         return true;
+    if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
+    {
+        KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
+                      "ReadFileStream: invalid volume geometry; sectors=", static_cast<u64>(v->sectors_per_cluster));
+        return false;
+    }
 
     const u64 cluster_bytes = u64(v->sectors_per_cluster) * u64(v->bytes_per_sector);
     u64 remaining = e->size_bytes;
@@ -174,13 +186,6 @@ bool Fat32ReadFileStream(const Volume* v, const DirEntry* e, ReadChunkCb cb, voi
             break;
         if (remaining == 0)
             break;
-        if (v->sectors_per_cluster > sizeof(g_scratch) / 512)
-        {
-            KLOG_ERROR_AV(
-                ::duetos::core::LogArea::FS, "fs/fat32",
-                "ReadFileStream: cluster bigger than scratch page; sectors=", static_cast<u64>(v->sectors_per_cluster));
-            return false;
-        }
 
         const u64 lba = u64(v->data_start_sector) + u64(cluster - 2) * u64(v->sectors_per_cluster);
         if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)

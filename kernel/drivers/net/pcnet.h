@@ -27,6 +27,14 @@ inline constexpr u16 kCsr0InitDone = 0x0100;
 // CSR0 bits 14:9 are runtime W1C causes. IDON is deliberately excluded:
 // some 79C974-compatible parts have an IDON-clear erratum.
 inline constexpr u16 kCsr0RuntimeW1c = 0x7E00;
+inline constexpr u32 kIoGone = 0xFFFFFFFFu;
+
+/// True when a 32-bit DWIO RDP read of PCnet CSR0 returned the all-ones I/O
+/// decode sentinel or the mutually-exclusive STRT+STOP bits together (0xFFFF).
+constexpr bool Csr0IoGone(u32 raw_rdp)
+{
+    return raw_rdp == kIoGone || (static_cast<u16>(raw_rdp) & (kCsr0Start | kCsr0Stop)) == (kCsr0Start | kCsr0Stop);
+}
 
 inline constexpr u16 kDescriptorOwn = 0x8000;
 inline constexpr u16 kDescriptorError = 0x4000;
@@ -138,5 +146,6 @@ constexpr bool TxReclaimOne(TxCursor& cursor)
 
 bool PcnetBringUp(NicInfo& nic, u32 iface_index);
 bool PcnetQuiesceAll();
+void PcnetHealthPoll();
 
 } // namespace duetos::drivers::net

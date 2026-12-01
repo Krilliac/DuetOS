@@ -26,7 +26,9 @@ struct DuetosExt4Superblock
     u32 feature_ro_compat;
     u8 uuid[16];
     u16 inode_size;
-    u16 _pad0;
+    u16 desc_size;
+    u32 blocks_count_hi;
+    u32 hash_seed[4];
     u8 volume_name[16];
     u8 ok;
     u8 _pad[7];
@@ -37,6 +39,9 @@ struct DuetosExt4GroupDesc
     u32 block_bitmap_block;
     u32 inode_bitmap_block;
     u32 inode_table_block;
+    u32 block_bitmap_block_hi;
+    u32 inode_bitmap_block_hi;
+    u32 inode_table_block_hi;
     u16 free_blocks_count;
     u16 free_inodes_count;
     u16 used_dirs_count;

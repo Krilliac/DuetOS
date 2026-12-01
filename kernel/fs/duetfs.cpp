@@ -262,6 +262,11 @@ u32 DuetFsBoot()
         const auto pmid = duetos::fs::VfsMount(mp, duetos::fs::FsType::DuetFs, h);
         if (pmid != duetos::fs::kInvalidMountId)
         {
+            // ProbeBlockHandle verified DuetFS magic, superblock CRC32,
+            // and the DuetOS owner GUID; register the disk-backed volume
+            // with the block-layer write chokepoint so writes succeed
+            // under ownedwrite=advisory|deny.
+            drivers::storage::BlockOwnedRegionAdd(h, 0, drivers::storage::BlockDeviceSectorCount(h), "duetfs-disk");
             ++mounted;
             KLOG_INFO_V("duetfs/boot", "mounted on-disk DuetFS at /disks/duetfsN; handle", h);
         }

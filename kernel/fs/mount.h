@@ -56,6 +56,7 @@ struct MountEntry
     u32 block_handle; // block-layer handle, 0 for ramfs / synth
     u32 mount_seq;    // monotonic sequence id (mount events ever recorded)
     bool in_use;
+    bool read_only; // true for explicit read-only interop mounts (e.g. foreign FAT32)
 };
 
 /// Register a new mount. Validates the mount point (must start with
@@ -65,6 +66,16 @@ struct MountEntry
 /// VfsUmount first). Returns the assigned MountId or
 /// kInvalidMountId on failure.
 MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle);
+
+/// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
+/// block device (Windows ESP, Linux FAT, USB media). Probes the BPB
+/// through `fat32::Fat32MountForeignReadOnly` (running full
+/// `ValidateGeometry`, placing the volume at slot >= 1 — NEVER slot 0
+/// — with `Volume::read_only = true` and no `BlockOwnedRegionAdd`),
+/// then binds it into the VFS mount registry at `mount_point` with
+/// `MountEntry::read_only = true`. Returns `kInvalidMountId` on any
+/// validation, BPB, or registry failure without leaking a volume slot.
+MountId VfsMountForeignFat32ReadOnly(const char* mount_point, u32 block_handle, u32* out_volume_idx = nullptr);
 
 /// Drop a mount. Returns true on success, false if the id is
 /// unknown or already free.

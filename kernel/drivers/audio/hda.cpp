@@ -264,6 +264,7 @@ struct HdaState
     u32 codec_dac_count[15];
     u8 codec_first_dac_node[15];
     u32 codec_adc_count[15];
+    u8 codec_first_adc_node[15];
     u32 codec_pin_count[15];
     u32 codec_amp_widget_count[15];
     u32 codec_conn_total[15];
@@ -431,6 +432,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     u32 dac = 0;
     u8 first_dac_node = 0;
     u32 adc = 0;
+    u8 first_adc_node = 0;
     u32 pin = 0;
     u32 amp_widgets = 0;
     u32 conn_total = 0;
@@ -471,6 +473,8 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
                 ++dac;
                 break;
             case kHdaWidgetAudioInput:
+                if (adc == 0)
+                    first_adc_node = widget_node;
                 ++adc;
                 break;
             case kHdaWidgetPinComplex:
@@ -531,6 +535,7 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     g.codec_dac_count[slot] = dac;
     g.codec_first_dac_node[slot] = first_dac_node;
     g.codec_adc_count[slot] = adc;
+    g.codec_first_adc_node[slot] = first_adc_node;
     g.codec_pin_count[slot] = pin;
     g.codec_amp_widget_count[slot] = amp_widgets;
     g.codec_conn_total[slot] = conn_total;
@@ -650,16 +655,13 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     return {};
 }
 
-// GAP: input/capture streams are arm-able here (the SD-slot picker
-// handles StreamDirection::Input), but the codec-side capture wiring
-// (ADC converter format + SET_CONVERTER_STREAM on an input widget)
-// has no caller yet — the only live producer is the output path in
-// kernel/subsystems/audio/audio_backend.cpp. Revisit when a capture
-// source (mic/line-in) front-end lands.
-// GAP: multi-stream mixing is not done — each StreamArm() grabs its
-// own SD slot and the controller plays them independently; there is
-// no software mixer combining N PCM rings into one output SD.
-// Revisit when the audio server grows a mixer.
+// GAP: input/capture streams are arm-able here (`StreamDirection::Input`)
+// and codec-side ADC routing is available via `FindFirstInputPath` +
+// `ConfigureInputPath`, but no userland capture ring consumer is wired yet.
+// Revisit when a mic/line-in capture syscall front-end lands.
+// Note: multi-producer software mixing into a single output SD lives above
+// this layer in `kernel/subsystems/audio/audio_backend.{h,cpp}` via the
+// LPIB-anchored per-producer write-cursor table.
 ::duetos::core::Result<u8> StreamArm(const AudioControllerInfo& a, StreamDirection dir, const StreamFormat& fmt,
                                      u64 bdl_phys, u32 buffer_bytes, u8 last_valid_index)
 {
@@ -1031,6 +1033,76 @@ u32 IssueVerbAndPoll16(const AudioControllerInfo& a, u8 codec, u8 node, u32 verb
     KLOG_DEBUG_V("drivers/audio/hda", "ConfigureOutputPath: dac=", dac_node);
     KLOG_DEBUG_V("drivers/audio/hda", "ConfigureOutputPath: pin=", pin_node);
     KLOG_DEBUG_V("drivers/audio/hda", "ConfigureOutputPath: stream_tag=", stream_tag);
+    return {};
+}
+
+::duetos::core::Result<InputPath> FindFirstInputPath()
+{
+    if (!g.brought_up)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+
+    constexpr HdaDefaultDevice kPreference[] = {
+        HdaDefaultDevice::MicIn,
+        HdaDefaultDevice::LineIn,
+        HdaDefaultDevice::Aux,
+    };
+
+    const u32 jack_count = HdaJackInventoryCount();
+    for (u32 pref = 0; pref < sizeof(kPreference) / sizeof(kPreference[0]); ++pref)
+    {
+        for (u32 idx = 0; idx < jack_count; ++idx)
+        {
+            HdaJackRecord rec{};
+            if (!HdaJackInventoryRead(idx, &rec))
+                continue;
+            if (rec.config.default_device != kPreference[pref])
+                continue;
+            if (rec.config.port_connectivity == HdaPortConnectivity::NoPhysicalConn)
+                continue;
+            if (rec.codec_slot >= 15)
+                continue;
+            if (g.codec_adc_count[rec.codec_slot] == 0 || g.codec_first_adc_node[rec.codec_slot] == 0)
+                continue;
+
+            InputPath path{};
+            path.codec = rec.codec_slot;
+            path.adc_node = g.codec_first_adc_node[rec.codec_slot];
+            path.pin_node = rec.pin_node;
+            path.target = kPreference[pref];
+            return path;
+        }
+    }
+
+    return ::duetos::core::Err{::duetos::core::ErrorCode::NoDevice};
+}
+
+::duetos::core::Result<void> ConfigureInputPath(const AudioControllerInfo& a, u8 codec, u8 adc_node, u8 pin_node,
+                                                u8 stream_tag, u16 format)
+{
+    if (a.mmio_virt == nullptr || !g.live)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::NotReady};
+    if (codec >= 15 || adc_node == 0 || pin_node == 0 || stream_tag == 0 || stream_tag >= 16)
+        return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
+
+    auto r1 = CodecSetConverterFormat(a, codec, adc_node, format);
+    if (!r1.has_value())
+        return r1;
+    auto r2 = CodecSetAmpGainMute(a, codec, adc_node, kAmpPayloadSetInBothMid);
+    if (!r2.has_value())
+        return r2;
+    auto r3 = CodecSetAmpGainMute(a, codec, pin_node, kAmpPayloadSetInBothMid);
+    if (!r3.has_value())
+        return r3;
+    auto r4 = CodecSetPinWidgetControl(a, codec, pin_node, kPinPayloadInputEnable);
+    if (!r4.has_value())
+        return r4;
+    auto r5 = CodecSetConverterStream(a, codec, adc_node, stream_tag, /*channel=*/0);
+    if (!r5.has_value())
+        return r5;
+
+    KLOG_DEBUG_V("drivers/audio/hda", "ConfigureInputPath: adc=", adc_node);
+    KLOG_DEBUG_V("drivers/audio/hda", "ConfigureInputPath: pin=", pin_node);
+    KLOG_DEBUG_V("drivers/audio/hda", "ConfigureInputPath: stream_tag=", stream_tag);
     return {};
 }
 

@@ -27,7 +27,37 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     duetos::fuzz::g_fuzz_block_img = reinterpret_cast<const duetos::u8*>(data);
     duetos::fuzz::g_fuzz_block_len = static_cast<duetos::u64>(size);
 
-    (void)duetos::fs::ext4::Ext4Probe(0);
+    auto probed = duetos::fs::ext4::Ext4Probe(0);
+    if (probed)
+    {
+        const auto* v = duetos::fs::ext4::Ext4VolumeByIndex(probed.value());
+        if (v != nullptr)
+        {
+            duetos::fs::ext4::Ext4DirEntry de{};
+            (void)duetos::fs::ext4::Ext4FindInRoot(*v, "hello.txt", &de);
+            if (v->root_inode_valid)
+            {
+                (void)duetos::fs::ext4::Ext4FindInDir(*v, v->root_inode, "hello.txt", &de);
+                duetos::u8 buf[6144] = {};
+                duetos::u64 nread = 0;
+                (void)duetos::fs::ext4::Ext4ReadFile(*v, v->root_inode, 0, buf, sizeof(buf), &nread);
+            }
+            if (v->root_dir_entry_count > 0)
+            {
+                duetos::fs::ext4::InodeInfo ino{};
+                if (duetos::fs::ext4::Ext4ReadInode(*v, v->root_dir_entries[0].inode, &ino))
+                {
+                    duetos::u8 buf[6144] = {};
+                    duetos::u64 nread = 0;
+                    (void)duetos::fs::ext4::Ext4ReadFile(*v, ino, 0, buf, sizeof(buf), &nread);
+                    char sym[128] = {};
+                    duetos::u64 sym_len = 0;
+                    (void)duetos::fs::ext4::Ext4ReadSymlink(*v, ino, sym, sizeof(sym), &sym_len);
+                }
+            }
+        }
+    }
+    duetos::fs::ext4::Ext4ResetRegistry();
 
     duetos::fuzz::g_fuzz_block_img = nullptr;
     duetos::fuzz::g_fuzz_block_len = 0;

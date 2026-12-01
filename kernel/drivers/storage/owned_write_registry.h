@@ -1,0 +1,130 @@
+#pragma once
+
+#include "util/saturating.h"
+#include "util/types.h"
+
+/*
+ * DuetOS — freestanding owned-region write chokepoint registry.
+ *
+ * Pure state machine + containment predicate backing `BlockOwnedRegionAdd`,
+ * `DiskRegionIsOwned`, and the `BlockDeviceWrite` / `BlockDeviceDiscard`
+ * allow-list gate in `kernel/drivers/storage/block.cpp`.
+ *
+ * Kept freestanding (types.h + saturating.h only) so host unit tests
+ * (`tests/host/test_owned_write_registry.cpp`) exercise the exact same
+ * containment, straddle, overflow, deduplication, and Deny-mode logic
+ * that runs in the kernel block layer.
+ */
+
+namespace duetos::drivers::storage
+{
+
+inline constexpr u32 kOwnedWildcardHandle = 0xFFFFFFFFu;
+inline constexpr u64 kMaxOwnedRegions = 32;
+
+struct OwnedRegion
+{
+    u32 handle; // kOwnedWildcardHandle = match every device
+    u64 first_lba;
+    u64 count;
+    const char* tag;
+    bool valid;
+};
+
+enum class OwnedWriteVerdict : u8
+{
+    Allowed = 0,
+    AdvisoryUnowned,
+    DeniedUnowned,
+};
+
+struct OwnedWriteRegistry
+{
+    OwnedRegion regions[kMaxOwnedRegions] = {};
+    u64 region_count = 0;
+    u8 mode = 0; // 0 = Off, 1 = Advisory, 2 = Deny (matches WriteGuardMode)
+    util::SatU64 deny_count = 0;
+
+    /// Append one owned region `[first_lba, first_lba + count)`.
+    /// Rejects zero-length or u64-overflowing ranges. Deduplicates
+    /// regions already fully covered by an existing entry on the same
+    /// handle (or wildcard) so repeated registrations (e.g. installer +
+    /// post-format probe) do not exhaust table capacity.
+    /// Returns false only if the input is invalid or the table is full.
+    bool Add(u32 handle, u64 first_lba, u64 count, const char* tag)
+    {
+        if (count == 0u || first_lba > ~0ULL - count)
+            return false;
+
+        const u64 end = first_lba + count;
+        for (u64 i = 0; i < region_count; ++i)
+        {
+            const OwnedRegion& r = regions[i];
+            if (!r.valid)
+                continue;
+            if (r.handle == handle)
+            {
+                const u64 r_end = r.first_lba + r.count;
+                if (r.first_lba <= first_lba && end <= r_end)
+                    return true; // already fully covered for this handle
+            }
+        }
+
+        if (region_count >= kMaxOwnedRegions)
+            return false;
+        regions[region_count] = {handle, first_lba, count, (tag != nullptr) ? tag : "(untagged)", true};
+        ++region_count;
+        return true;
+    }
+
+    /// True iff `[lba, lba + count)` is non-empty, does not overflow u64,
+    /// and is FULLY contained in at least one registered owned region for
+    /// `handle` (or the wildcard handle).
+    [[nodiscard]] bool IsOwned(u32 handle, u64 lba, u64 count) const
+    {
+        if (count == 0u || lba > ~0ULL - count)
+            return false;
+        const u64 end = lba + count;
+        for (u64 i = 0; i < region_count; ++i)
+        {
+            const OwnedRegion& r = regions[i];
+            if (!r.valid)
+                continue;
+            if (r.handle != kOwnedWildcardHandle && r.handle != handle)
+                continue;
+            const u64 r_end = r.first_lba + r.count;
+            if (r.first_lba <= lba && end <= r_end)
+                return true;
+        }
+        return false;
+    }
+
+    /// Evaluate a write/discard against the current enforcement mode.
+    /// Increments `deny_count` (saturating) only on `DeniedUnowned`.
+    OwnedWriteVerdict CheckWrite(u32 handle, u64 lba, u64 count)
+    {
+        if (mode == 0u)
+            return OwnedWriteVerdict::Allowed;
+        if (IsOwned(handle, lba, count))
+            return OwnedWriteVerdict::Allowed;
+        if (mode == 2u)
+        {
+            ++deny_count;
+            return OwnedWriteVerdict::DeniedUnowned;
+        }
+        return OwnedWriteVerdict::AdvisoryUnowned;
+    }
+
+    /// Drop regions `[to, region_count)` — append-only rollback for
+    /// self-tests without clobbering prior production registrations.
+    void Truncate(u64 to)
+    {
+        if (to > region_count)
+            return;
+        for (u64 i = to; i < region_count; ++i)
+            regions[i].valid = false;
+        region_count = to;
+    }
+};
+
+} // namespace duetos::drivers::storage

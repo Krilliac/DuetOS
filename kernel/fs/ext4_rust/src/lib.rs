@@ -30,7 +30,9 @@ pub struct DuetosExt4Superblock {
     pub feature_ro_compat: u32,
     pub uuid: [u8; 16],
     pub inode_size: u16,
-    pub _pad0: u16,
+    pub desc_size: u16,
+    pub blocks_count_hi: u32,
+    pub hash_seed: [u32; 4],
     pub volume_name: [u8; 16],
     pub ok: u8,
     pub _pad: [u8; 7],
@@ -42,6 +44,9 @@ pub struct DuetosExt4GroupDesc {
     pub block_bitmap_block: u32,
     pub inode_bitmap_block: u32,
     pub inode_table_block: u32,
+    pub block_bitmap_block_hi: u32,
+    pub inode_bitmap_block_hi: u32,
+    pub inode_table_block_hi: u32,
     pub free_blocks_count: u16,
     pub free_inodes_count: u16,
     pub used_dirs_count: u16,
@@ -151,6 +156,7 @@ const EXT4_SB_OFFSET: usize = 1024;
 const EXT4_LOG_BLOCK_SIZE_MAX: u32 = 6;
 pub const EXT4_EXTENT_HEADER_MAGIC: u16 = 0xF30A;
 pub const EXT4_INODE_FLAG_EXTENTS: u32 = 0x80000;
+pub const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x80;
 pub const EXT4_FEATURE_RO_COMPAT_LARGE_FILE: u32 = 0x02;
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
@@ -210,6 +216,9 @@ fn parse_superblock(buf: &[u8], out: &mut DuetosExt4Superblock) -> bool {
     if out.inode_size == 0 {
         out.inode_size = 128;
     }
+    for i in 0..4 {
+        out.hash_seed[i] = load_u32_le(sb, 0xEC + i * 4);
+    }
     out.volume_name.copy_from_slice(&sb[0x78..0x88]);
     if out.log_block_size > EXT4_LOG_BLOCK_SIZE_MAX {
         return false;
@@ -220,6 +229,20 @@ fn parse_superblock(buf: &[u8], out: &mut DuetosExt4Superblock) -> bool {
     let block_size: u32 = 1024u32 << out.log_block_size;
     if u32::from(out.inode_size) > block_size {
         return false;
+    }
+    if (out.feature_incompat & EXT4_FEATURE_INCOMPAT_64BIT) != 0 {
+        let raw_desc_size = load_u16_le(sb, 0xFE);
+        if !(64..=1024).contains(&raw_desc_size)
+            || !raw_desc_size.is_power_of_two()
+            || u32::from(raw_desc_size) > block_size
+        {
+            return false;
+        }
+        out.desc_size = raw_desc_size;
+        out.blocks_count_hi = load_u32_le(sb, 0x150);
+    } else {
+        out.desc_size = 32;
+        out.blocks_count_hi = 0;
     }
     out.ok = 1;
     true
@@ -235,7 +258,16 @@ fn parse_group_desc0(buf: &[u8], out: &mut DuetosExt4GroupDesc) -> bool {
     out.free_blocks_count = load_u16_le(buf, 0x0C);
     out.free_inodes_count = load_u16_le(buf, 0x0E);
     out.used_dirs_count = load_u16_le(buf, 0x10);
-    if out.inode_table_block == 0 {
+    if buf.len() >= 64 {
+        out.block_bitmap_block_hi = load_u32_le(buf, 0x20);
+        out.inode_bitmap_block_hi = load_u32_le(buf, 0x24);
+        out.inode_table_block_hi = load_u32_le(buf, 0x28);
+    } else {
+        out.block_bitmap_block_hi = 0;
+        out.inode_bitmap_block_hi = 0;
+        out.inode_table_block_hi = 0;
+    }
+    if out.inode_table_block == 0 && out.inode_table_block_hi == 0 {
         return false;
     }
     out.ok = 1;
@@ -243,7 +275,7 @@ fn parse_group_desc0(buf: &[u8], out: &mut DuetosExt4GroupDesc) -> bool {
 }
 
 fn parse_inode(buf: &[u8], ino_size: u16, feature_ro_compat: u32, out: &mut DuetosExt4Inode) -> bool {
-    if ino_size < 0x80 || (buf.len() as u16) < ino_size {
+    if ino_size < 0x80 || buf.len() < usize::from(ino_size) {
         return false;
     }
     out.mode = load_u16_le(buf, 0x00);
@@ -795,5 +827,56 @@ mod tests {
         let mut e = DuetosExt4DirEntry::default();
         let consumed = parse_dirent(&buf, 0, &mut e);
         assert_eq!(consumed, 0);
+    }
+
+    #[test]
+    fn ext4_64bit_superblock_parses_desc_size_and_blocks_hi() {
+        let mut buf = make_ext4_disk();
+        let sb = &mut buf[EXT4_SB_OFFSET..EXT4_SB_OFFSET + 1024];
+        sb[0x60..0x64].copy_from_slice(&EXT4_FEATURE_INCOMPAT_64BIT.to_le_bytes());
+        sb[0xFE..0x100].copy_from_slice(&64u16.to_le_bytes());
+        sb[0x150..0x154].copy_from_slice(&3u32.to_le_bytes());
+        sb[0xEC..0xF0].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        let mut out = DuetosExt4Superblock::default();
+        assert!(parse_superblock(&buf, &mut out));
+        assert_eq!(out.desc_size, 64);
+        assert_eq!(out.blocks_count_hi, 3);
+        assert_eq!(out.hash_seed[0], 0x1122_3344);
+    }
+
+    #[test]
+    fn ext4_64bit_superblock_bad_desc_size_rejects() {
+        let mut buf = make_ext4_disk();
+        let sb = &mut buf[EXT4_SB_OFFSET..EXT4_SB_OFFSET + 1024];
+        sb[0x60..0x64].copy_from_slice(&EXT4_FEATURE_INCOMPAT_64BIT.to_le_bytes());
+        sb[0xFE..0x100].copy_from_slice(&48u16.to_le_bytes()); // < 64 and not power of two
+        let mut out = DuetosExt4Superblock::default();
+        assert!(!parse_superblock(&buf, &mut out));
+    }
+
+    #[test]
+    fn group_desc_64bit_populates_high_words() {
+        let mut buf = [0u8; 64];
+        buf[0x00..0x04].copy_from_slice(&10u32.to_le_bytes());
+        buf[0x04..0x08].copy_from_slice(&11u32.to_le_bytes());
+        buf[0x08..0x0C].copy_from_slice(&12u32.to_le_bytes());
+        buf[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+        buf[0x24..0x28].copy_from_slice(&2u32.to_le_bytes());
+        buf[0x28..0x2C].copy_from_slice(&3u32.to_le_bytes());
+        let mut out = DuetosExt4GroupDesc::default();
+        assert!(parse_group_desc0(&buf, &mut out));
+        assert_eq!(out.block_bitmap_block_hi, 1);
+        assert_eq!(out.inode_bitmap_block_hi, 2);
+        assert_eq!(out.inode_table_block_hi, 3);
+    }
+
+    #[test]
+    fn inode_decoder_handles_64k_buffer_without_u16_truncation() {
+        let mut big = [0u8; 65536];
+        let ino = make_inode_buf();
+        big[..256].copy_from_slice(&ino);
+        let mut out = DuetosExt4Inode::default();
+        assert!(parse_inode(&big, 256, 0, &mut out));
+        assert_eq!(out.mode, 0x41ED);
     }
 }

@@ -1,5 +1,6 @@
 #include "drivers/virtio/virtio_pci.h"
 
+#include "arch/x86_64/traps.h"
 #include "log/klog.h"
 #include "mm/frame_allocator.h"
 #include "mm/page.h"
@@ -157,7 +158,46 @@ bool VirtioQueueMsixVectorSet(VirtioPciLayout* L, VirtioQueue* q, u16 msix_entry
     Write16(L->common_cfg, kCcQueueSelect, q->queue_index);
     Write16(L->common_cfg, kCcQueueMsixVector, msix_entry);
     const u16 readback = Read16(L->common_cfg, kCcQueueMsixVector);
+    if (msix_entry == kVirtioMsiNoVector)
+        return readback == kVirtioMsiNoVector;
     return readback != kVirtioMsiNoVector;
+}
+
+u8 VirtioBindQueuesMsix(VirtioPciLayout* L, VirtioQueue* const* queues, u32 queue_count, void (*handler)())
+{
+    if (L == nullptr || !L->present || L->common_cfg == nullptr || queues == nullptr || queue_count == 0 ||
+        handler == nullptr)
+        return 0;
+
+    for (u32 i = 0; i < queue_count; ++i)
+    {
+        if (queues[i] == nullptr || !queues[i]->up)
+            return 0;
+    }
+
+    auto bind = pci::PciMsixBindSimple(L->addr, /*entry_index=*/0, handler, /*out_route=*/nullptr);
+    const bool msix_bound = bind.has_value();
+    const u8 bound_vec = msix_bound ? bind.value() : 0;
+
+    u32 routed = 0;
+    if (msix_bound)
+    {
+        for (; routed < queue_count; ++routed)
+        {
+            if (!VirtioQueueMsixVectorSet(L, queues[routed], /*msix_entry=*/0))
+                break;
+        }
+    }
+
+    const auto decision = virtio_irq_contract::EvaluateMsixBind(msix_bound, bound_vec, queue_count, routed);
+    if (decision.unroute_partial_queues)
+    {
+        for (u32 i = 0; i < routed; ++i)
+            (void)VirtioQueueMsixVectorSet(L, queues[i], kVirtioMsiNoVector);
+    }
+    if (decision.release_idt_vector)
+        duetos::arch::IrqInstall(bound_vec, nullptr);
+    return decision.active_vector;
 }
 
 void VirtioMarkDriverOk(VirtioPciLayout* L)
@@ -202,14 +242,31 @@ bool VirtioQueueTryPop(VirtioQueue* q, u32* out_desc_head, u32* out_used_len)
     const u16 dev_idx = q->used_hdr->idx;
     if (dev_idx == q->last_used_idx)
         return false;
+    // VirtIO 1.0 §2.6.14: enforce read ordering so used_ring[slot] is never
+    // speculatively loaded before observing the updated used_hdr->idx.
+    asm volatile("lfence" ::: "memory");
     const u16 slot = q->last_used_idx % q->queue_size;
-    const VirtqUsedElem e = const_cast<VirtqUsedElem&>(q->used_ring[slot]);
+    const u32 id = q->used_ring[slot].id;
+    const u32 len = q->used_ring[slot].len;
     q->last_used_idx = static_cast<u16>(q->last_used_idx + 1);
     if (out_desc_head != nullptr)
-        *out_desc_head = e.id;
+        *out_desc_head = id;
     if (out_used_len != nullptr)
-        *out_used_len = e.len;
+        *out_used_len = len;
     return true;
+}
+
+void VirtioQueueTeardown(VirtioQueue* q)
+{
+    if (q == nullptr)
+        return;
+    if (q->desc_phys != mm::kNullFrame)
+        mm::FreeFrame(q->desc_phys);
+    if (q->avail_phys != mm::kNullFrame)
+        mm::FreeFrame(q->avail_phys);
+    if (q->used_phys != mm::kNullFrame)
+        mm::FreeFrame(q->used_phys);
+    *q = {};
 }
 
 } // namespace duetos::drivers::virtio

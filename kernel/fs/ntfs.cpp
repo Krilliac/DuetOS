@@ -37,6 +37,27 @@ void ByteZero(void* dst, u64 n)
         d[i] = 0;
 }
 
+inline bool AddOverflowU64(u64 a, u64 b, u64* out)
+{
+    if (a > (~0ull) - b)
+        return true;
+    *out = a + b;
+    return false;
+}
+
+inline bool MulOverflowU64(u64 a, u64 b, u64* out)
+{
+    if (a != 0 && b > (~0ull) / a)
+        return true;
+    *out = a * b;
+    return false;
+}
+
+inline bool IsPowerOfTwoU32(u32 v)
+{
+    return v != 0 && (v & (v - 1)) == 0;
+}
+
 // Decode the resident $FILE_NAME UTF-16 name into the caller's
 // ASCII buffer using the project's safe-glyph filter. Returns true
 // if at least one code unit decoded into a printable ASCII glyph.
@@ -77,11 +98,17 @@ void WalkSystemRecords(Volume& v)
     const u32 sectors_per_record = v.mft_record_size / bps;
     if (sectors_per_record == 0 || (v.mft_record_size % bps) != 0)
         return;
-    const u64 mft_start_lba = v.mft_lcn * v.sectors_per_cluster;
+    u64 mft_start_lba = 0;
+    if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba))
+        return;
 
     for (u32 i = 0; i < kMaxMftRecords && v.system_record_count < kMaxMftRecords; ++i)
     {
-        const u64 rec_lba = mft_start_lba + u64(i) * sectors_per_record;
+        u64 rec_off_sectors = 0;
+        u64 rec_lba = 0;
+        if (MulOverflowU64(u64(i), sectors_per_record, &rec_off_sectors) ||
+            AddOverflowU64(mft_start_lba, rec_off_sectors, &rec_lba))
+            break;
         const i32 rc = drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, g_mft_scratch);
         if (rc < 0)
             break;
@@ -157,14 +184,19 @@ void WalkSystemRecords(Volume& v)
     // Volume so layout drift can't silently break callers.
     v.bytes_per_sector = bs.bytes_per_sector;
     v.sectors_per_cluster = bs.sectors_per_cluster;
-    if (v.bytes_per_sector == 0 || v.bytes_per_sector > 4096 || v.sectors_per_cluster == 0)
+    if (v.bytes_per_sector < 512 || v.bytes_per_sector > 4096 || !IsPowerOfTwoU32(v.bytes_per_sector) ||
+        v.sectors_per_cluster == 0 || !IsPowerOfTwoU32(v.sectors_per_cluster))
         return Err{ErrorCode::Corrupt};
     v.total_sectors = bs.total_sectors;
     v.mft_lcn = bs.mft_lcn;
+    u64 mft_start_lba = 0;
+    if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba))
+        return Err{ErrorCode::Corrupt};
     v.clusters_per_mft_record = bs.clusters_per_mft_record;
     const u32 bytes_per_cluster = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
     v.mft_record_size = duetos_ntfs_decode_mft_record_size(v.clusters_per_mft_record, bytes_per_cluster);
-    if (v.mft_record_size == 0)
+    if (v.mft_record_size == 0 || v.mft_record_size > kMaxMftRecordSize ||
+        (v.mft_record_size % v.bytes_per_sector) != 0)
         return Err{ErrorCode::Corrupt};
 
     arch::SerialWrite("[ntfs] probe OK handle=");
@@ -225,6 +257,12 @@ void NtfsScanAll()
     core::LogWithValue(core::LogLevel::Info, "fs/ntfs", "NTFS volumes found", g_volume_count);
 }
 
+void NtfsResetRegistry()
+{
+    g_volume_count = 0;
+    ByteZero(g_volumes, sizeof(g_volumes));
+}
+
 // ---------------------------------------------------------------------------
 // Read path: MFT record read + USA fixup, attribute walk, $DATA resolve,
 // $I30 directory-index walk ($INDEX_ROOT + $INDEX_ALLOCATION INDX blocks),
@@ -260,14 +298,15 @@ inline u64 LoadLe64(const u8* p)
     return v;
 }
 
-// Per-volume scratch for a single fixed-up MFT record, one file-data
-// run, and one $INDEX_ALLOCATION INDX block. Module-private,
-// single-threaded boot/probe context (same non-reentrancy contract as
-// the rest of the driver — no per-lookup heap allocation, and no
-// index_block_size buffer ever lands on the caller's stack).
+// Per-volume scratch for a single fixed-up MFT record, one streaming
+// file-data window, one $INDEX_ALLOCATION INDX block, and one
+// non-resident $BITMAP buffer. Module-private, single-threaded
+// boot/probe context (no per-lookup heap allocation, and no large
+// buffers ever land on the caller's stack).
 alignas(16) constinit u8 g_rec_scratch[kMaxMftRecordSize] = {};
 alignas(16) constinit u8 g_data_scratch[kMaxFileReadBytes] = {};
 alignas(16) constinit u8 g_indx_scratch[kMaxIndexBlockSize] = {};
+alignas(16) constinit u8 g_bitmap_scratch[kMaxIndexBitmapBytes] = {};
 
 // Apply the NTFS update-sequence-array fixup to a record read into
 // `rec` (length `rec_size`). The USA replaces the last 2 bytes of
@@ -278,18 +317,22 @@ alignas(16) constinit u8 g_indx_scratch[kMaxIndexBlockSize] = {};
 // usa_offset / usa_count header words.
 bool ApplyUsaFixup(u8* rec, u32 rec_size, u32 bytes_per_sector)
 {
+    if (rec_size < 0x18 || !IsPowerOfTwoU32(bytes_per_sector) || bytes_per_sector < 256)
+        return false;
     // Record header: usa_offset @ 4 (u16), usa_count @ 6 (u16).
     // usa_count includes the leading update-sequence-number word, so
     // there are (usa_count - 1) protected sectors.
     const u16 usa_off = LoadLe16(rec + 4);
     const u16 usa_count = LoadLe16(rec + 6);
-    if (usa_count < 2 || bytes_per_sector == 0)
+    if (usa_off < 0x08 || usa_count < 2)
         return false;
     const u32 sectors = u32(usa_count) - 1;
     // The protected region must exactly cover the record.
     if (u64(sectors) * bytes_per_sector != rec_size)
         return false;
-    if (u32(usa_off) + u32(usa_count) * 2 > rec_size)
+    const u64 usa_end = u64(usa_off) + u64(usa_count) * 2;
+    // USA must lie within sector 0 before its fixup tail word.
+    if (usa_end > rec_size || usa_end > bytes_per_sector - 2)
         return false;
     const u16 usn = LoadLe16(rec + usa_off);
     for (u32 s = 0; s < sectors; ++s)
@@ -297,7 +340,7 @@ bool ApplyUsaFixup(u8* rec, u32 rec_size, u32 bytes_per_sector)
         const u32 tail = (s + 1) * bytes_per_sector - 2; // last word of sector s
         if (LoadLe16(rec + tail) != usn)
             return false; // torn write — the check word didn't match the USN
-        const u32 usa_entry = usa_off + 2 * (s + 1);
+        const u32 usa_entry = u32(usa_off) + 2 * (s + 1);
         rec[tail] = rec[usa_entry];
         rec[tail + 1] = rec[usa_entry + 1];
     }
@@ -321,6 +364,44 @@ void DecodeUtf16Name(const u8* utf16, u32 units, char* out, u32 out_cap)
     out[w] = '\0';
 }
 
+inline u16 FoldAsciiUpper(u16 cp)
+{
+    if (cp >= u16('a') && cp <= u16('z'))
+        return u16(cp - u16('a') + u16('A'));
+    return cp;
+}
+
+// Compare an ASCII query `target` against a UTF-16LE `$FILE_NAME`
+// entry using NTFS `$UpCase` collation order (ASCII case-folding).
+// Returns <0 if target < entry, 0 if case-folded equal, >0 if target > entry.
+i32 CompareNtfsNameCollation(const char* target, const u8* utf16, u32 units)
+{
+    u32 i = 0;
+    while (target[i] != '\0' && i < units)
+    {
+        const u16 tc = FoldAsciiUpper(u16(u8(target[i])));
+        const u16 ec = FoldAsciiUpper(LoadLe16(utf16 + i * 2));
+        if (tc != ec)
+            return (tc < ec) ? -1 : 1;
+        ++i;
+    }
+    if (target[i] == '\0' && i == units)
+        return 0;
+    return (target[i] == '\0') ? -1 : 1;
+}
+
+bool StrEq(const char* a, const char* b)
+{
+    u32 i = 0;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
 // Shared attribute-list walk for FindAttribute / FindIndexAttribute.
 // Returns the byte offset of the first matching attribute header, or
 // 0 if absent / malformed (offset 0 is never a valid attribute start
@@ -330,6 +411,8 @@ void DecodeUtf16Name(const u8* utf16, u32 units, char* out, u32 out_cap)
 u32 FindAttributeImpl(const u8* rec, u32 rec_size, u32 want_type, bool match_i30)
 {
     static constexpr char kI30[] = "$I30";
+    if (rec_size < 0x18)
+        return 0;
     const u16 first = LoadLe16(rec + 0x14);
     if (first < 0x18 || first >= rec_size)
         return 0;
@@ -340,7 +423,7 @@ u32 FindAttributeImpl(const u8* rec, u32 rec_size, u32 want_type, bool match_i30
         if (ty == kAttrTypeEnd)
             return 0;
         const u32 len = LoadLe32(rec + off + 4);
-        if (len < 8 || u64(off) + len > rec_size)
+        if (len < 0x10 || u64(off) + len > rec_size)
             return 0;
         // name_length @ +9 (u8); 0 ⇒ unnamed. name_offset @ +0x0A
         // (u16) locates the UTF-16 name within the attribute.
@@ -352,7 +435,7 @@ u32 FindAttributeImpl(const u8* rec, u32 rec_size, u32 want_type, bool match_i30
             if (match_i30 && name_len == 4)
             {
                 const u16 name_off = LoadLe16(rec + off + 0x0A);
-                if (u64(off) + name_off + 8 <= rec_size)
+                if (u64(name_off) + 8 <= len && u64(off) + name_off + 8 <= rec_size)
                 {
                     bool is_i30 = true;
                     for (u32 i = 0; i < 4; ++i)
@@ -387,8 +470,14 @@ u32 FindIndexAttribute(const u8* rec, u32 rec_size, u32 want_type)
 
 // ---------------------------------------------------------------------------
 // $I30 directory-index walk: the resident $INDEX_ROOT slice plus the
-// non-resident $INDEX_ALLOCATION INDX blocks of a large directory.
+// non-resident $INDEX_ALLOCATION INDX blocks (B-tree VCN descent for
+// NtfsFindInDir; $BITMAP-gated enumeration for NtfsEnumerateDir).
 // ---------------------------------------------------------------------------
+
+constexpr u16 kIndexEntryHasSubNode = 0x0001;
+constexpr u16 kIndexEntryLast = 0x0002;
+// NTFS attribute header flags @ +0x0C: compressed (0x0001) | encrypted (0x4000).
+constexpr u16 kAttrFlagUnsupportedMask = 0x4001;
 
 // Visitor for one decoded $I30 index entry. Return true to stop the
 // walk early (e.g. on a name match); false to keep walking.
@@ -412,16 +501,17 @@ bool WalkEntryList(const u8* buf, u32 buf_size, u32 entry, u32 list_end, IndexEn
     while (entry + 0x10 <= list_end)
     {
         const u16 entry_len = LoadLe16(buf + entry + 0x08);
+        const u16 key_len = LoadLe16(buf + entry + 0x0A);
         const u16 flags = LoadLe16(buf + entry + 0x0C);
-        if (entry_len < 0x10 || u64(entry) + entry_len > buf_size)
+        if (entry_len < 0x10 || u64(entry) + entry_len > list_end)
             break;
-        if (flags & 0x02) // last entry — carries no key
+        if ((flags & kIndexEntryLast) != 0) // last entry — carries no key
+            break;
+        if (key_len < 0x42 || 0x10u + u32(key_len) > u32(entry_len))
             break;
         const u32 key = entry + 0x10;
-        if (u64(key) + 0x42 > buf_size)
-            break;
         const u8 name_len = buf[key + 0x40];
-        if (u64(key) + 0x42 + u64(name_len) * 2 > buf_size)
+        if (0x42u + u32(name_len) * 2u > u32(key_len))
             break;
         DirEntry de{};
         de.mft_reference = LoadLe64(buf + entry) & 0x0000FFFFFFFFFFFFull;
@@ -434,41 +524,49 @@ bool WalkEntryList(const u8* buf, u32 buf_size, u32 entry, u32 list_end, IndexEn
     return false;
 }
 
-// Decoded $INDEX_ALLOCATION stream geometry: cluster extents in VCN
-// order plus the stream's total mapped byte length.
-struct IndexRun
-{
-    u64 lcn;
-    u64 clusters;
-};
-
+// Decoded non-resident stream geometry: cluster extents in VCN order
+// (including sparse runs with `lcn == kSparseLcn`) plus total mapped
+// byte length. Stored in module-static scratch for $INDEX_ALLOCATION
+// so large runlists never live on the kernel stack.
 struct IndexStream
 {
     u32 run_count;
     u64 total_bytes;
-    IndexRun runs[kMaxIndexRuns];
+    DataRun runs[kMaxIndexRuns];
 };
 
-// Decode the $INDEX_ALLOCATION mapping-pairs runlist of the attribute
-// at `attr` into `out`. Reuses the Rust mapping-pair decoder one run
-// at a time (prev_lcn chaining), the same primitive NtfsResolveData
-// uses for $DATA — but walks ALL runs, not just the first.
-::duetos::core::Result<void> DecodeIndexRunlist(const u8* rec, u32 rec_size, u32 attr, u32 bytes_per_cluster,
-                                                IndexStream* out)
+constinit IndexStream g_index_stream = {};
+constinit IndexStream g_bitmap_stream = {};
+
+// Decode any non-resident attribute's mapping-pairs runlist into
+// `out_runs[0..max_runs)`. Preserves sparse runs (`lcn = kSparseLcn`)
+// without altering `prev_lcn` per the NTFS mapping-pairs spec.
+::duetos::core::Result<void> DecodeRunlist(const u8* rec, u32 rec_size, u32 attr, u32 bytes_per_cluster,
+                                           DataRun* out_runs, u32 max_runs, u32* out_run_count, u64* out_total_bytes)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
-    out->run_count = 0;
-    out->total_bytes = 0;
+    *out_run_count = 0;
+    *out_total_bytes = 0;
+    if (bytes_per_cluster == 0 || attr + 0x40 > rec_size)
+        return Err{ErrorCode::Corrupt};
     const u32 attr_len = LoadLe32(rec + attr + 4);
-    if (rec[attr + 8] != 1) // $INDEX_ALLOCATION is non-resident by definition
+    if (attr_len < 0x40 || u64(attr) + attr_len > rec_size)
         return Err{ErrorCode::Corrupt};
+    if (rec[attr + 8] != 1) // must be non-resident
+        return Err{ErrorCode::Corrupt};
+    const u16 attr_flags = LoadLe16(rec + attr + 0x0C);
+    if ((attr_flags & kAttrFlagUnsupportedMask) != 0)
+        return Err{ErrorCode::Corrupt}; // compressed or encrypted stream
     const u16 mp_off = LoadLe16(rec + attr + 0x20);
-    if (mp_off < 0x40 || u64(attr) + attr_len > rec_size || mp_off >= attr_len)
+    if (mp_off < 0x40 || mp_off >= attr_len)
         return Err{ErrorCode::Corrupt};
+
     u32 pos = attr + mp_off;
     const u32 end = attr + attr_len;
     u64 prev_lcn = 0;
+    u32 count = 0;
+    u64 total_bytes = 0;
     while (pos < end)
     {
         DuetosNtfsRunlistEntry e{};
@@ -476,168 +574,456 @@ struct IndexStream
             return Err{ErrorCode::Corrupt};
         if (e.ok == 0)
             break; // end-of-runlist terminator
-        if (e.is_sparse != 0)
-            return Err{ErrorCode::Corrupt}; // GAP: sparse index runs unsupported — revisit with b-tree descent
-        if (out->run_count >= kMaxIndexRuns)
-            return Err{ErrorCode::Corrupt}; // GAP: > kMaxIndexRuns extents — revisit if a real volume hits it
-        out->runs[out->run_count].lcn = e.lcn;
-        out->runs[out->run_count].clusters = e.length_clusters;
-        ++out->run_count;
-        out->total_bytes += e.length_clusters * bytes_per_cluster;
-        prev_lcn = e.lcn;
+        if (e.bytes_consumed == 0 || e.bytes_consumed > end - pos || e.length_clusters == 0)
+            return Err{ErrorCode::Corrupt};
+        if (count >= max_runs)
+            return Err{ErrorCode::Corrupt};
+        u64 run_bytes = 0;
+        u64 next_total = 0;
+        if (MulOverflowU64(e.length_clusters, bytes_per_cluster, &run_bytes) ||
+            AddOverflowU64(total_bytes, run_bytes, &next_total))
+            return Err{ErrorCode::Corrupt};
+        out_runs[count].lcn = (e.is_sparse != 0) ? kSparseLcn : e.lcn;
+        out_runs[count].clusters = e.length_clusters;
+        ++count;
+        total_bytes = next_total;
+        if (e.is_sparse == 0)
+            prev_lcn = e.lcn;
         pos += e.bytes_consumed;
     }
-    if (out->run_count == 0)
+    if (count == 0)
         return Err{ErrorCode::Corrupt};
+    *out_run_count = count;
+    *out_total_bytes = total_bytes;
     return {};
 }
 
-// Map index block `b` (stream byte offset b * block_size) onto a
-// device LBA via the decoded runs. Returns false if the block falls
-// outside the mapped extents or straddles a run boundary.
-//   GAP: a block straddling two runs is skipped — only possible when
-//   index_block_size > cluster size AND the runlist splits mid-block,
-//   which real formatters don't produce; revisit with b-tree descent.
-bool IndexBlockToLba(const IndexStream& s, const Volume& v, u32 block_size, u32 b, u64* out_lba)
-{
-    const u32 bytes_per_cluster = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
-    const u64 want = u64(b) * block_size;
-    u64 acc = 0;
-    for (u32 r = 0; r < s.run_count; ++r)
-    {
-        const u64 run_bytes = s.runs[r].clusters * bytes_per_cluster;
-        if (want >= acc && want + block_size <= acc + run_bytes)
-        {
-            const u64 off_in_run = want - acc;
-            *out_lba = s.runs[r].lcn * v.sectors_per_cluster + off_in_run / v.bytes_per_sector;
-            return true;
-        }
-        acc += run_bytes;
-    }
-    return false;
-}
-
-// Walk every $I30 entry of the directory at `dir_record_num`: the
-// resident $INDEX_ROOT slice first, then every in-use INDX block of
-// the non-resident $INDEX_ALLOCATION attribute (USA fixup per block;
-// $BITMAP gates which blocks are read — absent / non-resident $BITMAP
-// degrades to walking all blocks defensively behind the "INDX"
-// signature check). Stops early when the visitor returns true.
-//   GAP: linear INDX scan — b-tree (VCN sub-node) descent
-//   unimplemented; bounded by kMaxIndexBlocks blocks per directory.
-//   NOTE: non-reentrant (g_rec_scratch / g_indx_scratch); the visitor
-//   must not call back into the NTFS driver.
-::duetos::core::Result<void> WalkDirIndex(const Volume& v, u64 dir_record_num, IndexEntryVisitor visit, void* ctx)
+// Read `len` bytes starting at stream byte offset `stream_off` from
+// `runs[0..run_count)` into `dst`, seamlessly handling multi-run
+// boundaries (including blocks that straddle two runs) and sparse runs.
+// When `allow_sparse` is false (e.g. INDX blocks), hitting a sparse
+// run fails with Corrupt; when true ($DATA / $BITMAP), sparse ranges
+// zero-fill. Uses `g_data_scratch` as a bounded streaming window so
+// arbitrary offsets and lengths never overflow static scratch.
+::duetos::core::Result<void> ReadRunStreamBytes(const Volume& v, const DataRun* runs, u32 run_count, u64 stream_off,
+                                                u64 len, u8* dst, bool allow_sparse)
 {
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
+    if (len == 0)
+        return {};
+    if (dst == nullptr || !IsPowerOfTwoU32(v.bytes_per_sector) || v.bytes_per_sector < 256 ||
+        v.bytes_per_sector > sizeof(g_data_scratch) || v.sectors_per_cluster == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const u32 bps = v.bytes_per_sector;
+    const u32 bytes_per_cluster = u32(bps) * u32(v.sectors_per_cluster);
+    if (bytes_per_cluster == 0)
+        return Err{ErrorCode::InvalidArgument};
+
+    u64 stream_end = 0;
+    if (AddOverflowU64(stream_off, len, &stream_end))
+        return Err{ErrorCode::InvalidArgument};
+
+    const u32 max_window_sectors = u32(sizeof(g_data_scratch) / bps);
+    u64 produced = 0;
+    u64 run_start = 0;
+
+    for (u32 r = 0; r < run_count && produced < len; ++r)
+    {
+        u64 run_bytes = 0;
+        u64 run_end = 0;
+        if (MulOverflowU64(runs[r].clusters, bytes_per_cluster, &run_bytes) ||
+            AddOverflowU64(run_start, run_bytes, &run_end))
+            return Err{ErrorCode::Corrupt};
+
+        const u64 cur_pos = stream_off + produced;
+        if (cur_pos >= run_end)
+        {
+            run_start = run_end;
+            continue;
+        }
+        u64 take = run_end - cur_pos;
+        if (take > len - produced)
+            take = len - produced;
+
+        if (runs[r].lcn == kSparseLcn)
+        {
+            if (!allow_sparse)
+                return Err{ErrorCode::Corrupt};
+            for (u64 i = 0; i < take; ++i)
+                dst[produced + i] = 0;
+            produced += take;
+            run_start = run_end;
+            continue;
+        }
+
+        u64 run_base_lba = 0;
+        if (MulOverflowU64(runs[r].lcn, v.sectors_per_cluster, &run_base_lba))
+            return Err{ErrorCode::Corrupt};
+
+        u64 run_cursor = cur_pos - run_start;
+        u64 left = take;
+        while (left > 0)
+        {
+            const u64 sector_idx = run_cursor / bps;
+            const u32 in_sector = u32(run_cursor % bps);
+            const u64 need_bytes = u64(in_sector) + left;
+            u64 need_sectors = (need_bytes + bps - 1) / bps;
+            if (need_sectors > max_window_sectors)
+                need_sectors = max_window_sectors;
+
+            u64 lba = 0;
+            u64 lba_end = 0;
+            if (AddOverflowU64(run_base_lba, sector_idx, &lba) || AddOverflowU64(lba, need_sectors, &lba_end))
+                return Err{ErrorCode::Corrupt};
+            if (v.total_sectors != 0 && lba_end > v.total_sectors)
+                return Err{ErrorCode::IoError};
+
+            if (drivers::storage::BlockDeviceRead(v.block_handle, lba, u32(need_sectors), g_data_scratch) < 0)
+                return Err{ErrorCode::IoError};
+
+            u64 avail = need_sectors * bps - in_sector;
+            if (avail > left)
+                avail = left;
+            for (u64 i = 0; i < avail; ++i)
+                dst[produced + i] = g_data_scratch[in_sector + i];
+            produced += avail;
+            run_cursor += avail;
+            left -= avail;
+        }
+        run_start = run_end;
+    }
+
+    if (produced < len)
+        return Err{ErrorCode::IoError};
+    return {};
+}
+
+// Load the directory's `$BITMAP` ($I30) attribute into `out_bitmap`
+// / `out_len`. Supports both resident bitmaps (pointing straight into
+// `rec`) and non-resident bitmaps (decoded via `DecodeRunlist` into
+// `g_bitmap_scratch`, capped at `kMaxIndexBitmapBytes`).
+void LoadIndexBitmap(const Volume& v, const u8* rec, u32 rec_size, u32 bytes_per_cluster, const u8** out_bitmap,
+                     u32* out_len)
+{
+    *out_bitmap = nullptr;
+    *out_len = 0;
+    const u32 bm_off = FindIndexAttribute(rec, rec_size, kAttrTypeBitmap);
+    if (bm_off == 0)
+        return;
+    const u32 bm_attr_len = LoadLe32(rec + bm_off + 4);
+    if (u64(bm_off) + bm_attr_len > rec_size)
+        return;
+    if (rec[bm_off + 8] == 0)
+    {
+        if (bm_attr_len < 0x18)
+            return;
+        const u32 bm_len = LoadLe32(rec + bm_off + 0x10);
+        const u16 bm_val = LoadLe16(rec + bm_off + 0x14);
+        if (bm_val >= 0x18 && u64(bm_val) + bm_len <= bm_attr_len && u64(bm_off) + bm_val + bm_len <= rec_size)
+        {
+            *out_bitmap = rec + bm_off + bm_val;
+            *out_len = bm_len;
+        }
+        return;
+    }
+    if (rec[bm_off + 8] == 1 && bm_attr_len >= 0x40)
+    {
+        const u64 data_size = LoadLe64(rec + bm_off + 0x30);
+        const u64 init_size = LoadLe64(rec + bm_off + 0x38);
+        const u64 bm_size = (data_size != 0) ? data_size : init_size;
+        if (bm_size == 0)
+            return;
+        u64 load_len = bm_size;
+        if (load_len > kMaxIndexBitmapBytes)
+            load_len = kMaxIndexBitmapBytes;
+        ByteZero(&g_bitmap_stream, sizeof(g_bitmap_stream));
+        if (!DecodeRunlist(rec, rec_size, bm_off, bytes_per_cluster, g_bitmap_stream.runs, kMaxIndexRuns,
+                           &g_bitmap_stream.run_count, &g_bitmap_stream.total_bytes))
+            return;
+        if (load_len > g_bitmap_stream.total_bytes)
+            load_len = g_bitmap_stream.total_bytes;
+        if (load_len == 0)
+            return;
+        if (!ReadRunStreamBytes(v, g_bitmap_stream.runs, g_bitmap_stream.run_count, 0, load_len, g_bitmap_scratch,
+                                /*allow_sparse=*/true))
+            return;
+        *out_bitmap = g_bitmap_scratch;
+        *out_len = u32(load_len);
+    }
+}
+
+inline bool BitmapBlockInUse(const u8* bitmap, u32 bitmap_len, u64 block_idx)
+{
+    if (bitmap == nullptr)
+        return true;
+    const u64 byte_idx = block_idx / 8;
+    if (byte_idx >= bitmap_len)
+        return false;
+    return (bitmap[byte_idx] & (1u << (block_idx % 8))) != 0;
+}
+
+// Read and validate one INDX block at stream byte offset `block_byte_off`
+// into `g_indx_scratch`, returning its validated `[b_entry, b_list_end)`
+// span. When `check_vcn` is true, verifies the INDX block's self-VCN
+// header word at +0x10 matches `expected_vcn`.
+::duetos::core::Result<void> ReadAndValidateIndxBlock(const Volume& v, const IndexStream& stream, u32 block_size,
+                                                      u64 block_byte_off, bool check_vcn, u64 expected_vcn,
+                                                      u32* out_entry, u32* out_list_end)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    RESULT_TRY(ReadRunStreamBytes(v, stream.runs, stream.run_count, block_byte_off, block_size, g_indx_scratch,
+                                  /*allow_sparse=*/false));
+    if (LoadLe32(g_indx_scratch) != kIndxRecordMagic)
+        return Err{ErrorCode::Corrupt};
+    if (!ApplyUsaFixup(g_indx_scratch, block_size, v.bytes_per_sector))
+        return Err{ErrorCode::Corrupt};
+    if (check_vcn && LoadLe64(g_indx_scratch + 0x10) != expected_vcn)
+        return Err{ErrorCode::Corrupt};
+    constexpr u32 kIhdr = 0x18;
+    if (block_size < kIhdr + 0x10)
+        return Err{ErrorCode::Corrupt};
+    const u32 b_entries_off = LoadLe32(g_indx_scratch + kIhdr + 0x00);
+    const u32 b_index_used = LoadLe32(g_indx_scratch + kIhdr + 0x04);
+    u64 b_entry64 = 0;
+    u64 b_list_end64 = 0;
+    if (AddOverflowU64(kIhdr, b_entries_off, &b_entry64) || AddOverflowU64(kIhdr, b_index_used, &b_list_end64))
+        return Err{ErrorCode::Corrupt};
+    if (b_list_end64 > block_size || b_entry64 < kIhdr || b_entry64 > b_list_end64)
+        return Err{ErrorCode::Corrupt};
+    *out_entry = u32(b_entry64);
+    *out_list_end = u32(b_list_end64);
+    return {};
+}
+
+// Decoded directory index setup shared by WalkDirIndex and
+// FindInDirIndex (points into `g_rec_scratch` and `g_index_stream`).
+struct DirIndexContext
+{
+    u32 rec_size;
+    u32 root_entry;
+    u32 root_list_end;
+    bool has_alloc;
+    u32 block_size;
+    u32 vcn_unit_bytes;
+    const u8* bitmap;
+    u32 bitmap_len;
+};
+
+::duetos::core::Result<void> OpenDirIndex(const Volume& v, u64 dir_record_num, DirIndexContext* out)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    ByteZero(out, sizeof(*out));
     RESULT_TRY(NtfsReadMftRecord(v, dir_record_num, g_rec_scratch));
     const u32 rec_size = v.mft_record_size;
     const u32 ir_off = FindIndexAttribute(g_rec_scratch, rec_size, kAttrTypeIndexRoot);
     if (ir_off == 0)
         return Err{ErrorCode::NotFound};
+    const u32 ir_attr_len = LoadLe32(g_rec_scratch + ir_off + 4);
     // $INDEX_ROOT must be resident (it always is by definition).
-    if (g_rec_scratch[ir_off + 8] != 0)
+    if (g_rec_scratch[ir_off + 8] != 0 || ir_attr_len < 0x18 || u64(ir_off) + ir_attr_len > rec_size)
         return Err{ErrorCode::Corrupt};
     const u32 val_len = LoadLe32(g_rec_scratch + ir_off + 0x10);
     const u16 val_off = LoadLe16(g_rec_scratch + ir_off + 0x14);
+    if (val_off < 0x18 || u64(val_off) + val_len > ir_attr_len || val_len < 0x20)
+        return Err{ErrorCode::Corrupt};
     const u32 value = ir_off + val_off;
-    if (u64(value) + val_len > rec_size || val_len < 0x20)
+    if (u64(value) + val_len > rec_size)
         return Err{ErrorCode::Corrupt};
 
     // INDEX_ROOT layout:
     //   +0x00 attribute type indexed   +0x08 index_block_size (u32)
     //   +0x10 INDEX_HEADER { entries_offset(u32) @ +0, total_size(u32) @ +4 }
-    // The entry list starts at (value + 0x10 + entries_offset).
     const u32 hdr = value + 0x10;
-    if (u64(hdr) + 0x10 > rec_size)
+    const u32 val_end = value + val_len;
+    if (u64(hdr) + 0x10 > val_end)
         return Err{ErrorCode::Corrupt};
     const u32 entries_off = LoadLe32(g_rec_scratch + hdr + 0x00);
     const u32 index_used = LoadLe32(g_rec_scratch + hdr + 0x04);
-    const u32 entry = hdr + entries_off;
-    const u32 list_end = hdr + index_used;
-    if (list_end > rec_size || entry < hdr)
+    u64 entry64 = 0;
+    u64 list_end64 = 0;
+    if (AddOverflowU64(hdr, entries_off, &entry64) || AddOverflowU64(hdr, index_used, &list_end64))
         return Err{ErrorCode::Corrupt};
-    if (WalkEntryList(g_rec_scratch, rec_size, entry, list_end, visit, ctx))
-        return {};
+    if (list_end64 > val_end || entry64 < hdr || entry64 > list_end64)
+        return Err{ErrorCode::Corrupt};
 
-    // Small directory: the whole index is resident — done.
+    out->rec_size = rec_size;
+    out->root_entry = u32(entry64);
+    out->root_list_end = u32(list_end64);
+
     const u32 ia_off = FindIndexAttribute(g_rec_scratch, rec_size, kAttrTypeIndexAlloc);
     if (ia_off == 0)
         return {};
 
-    // Large directory: walk the INDX blocks. Block size comes from
-    // the INDEX_ROOT prefix; extents from the $INDEX_ALLOCATION runlist.
+    // Large directory: validate index_block_size (bounded power-of-two
+    // sector multiple) and decode the $INDEX_ALLOCATION runlist.
     const u32 block_size = LoadLe32(g_rec_scratch + value + 0x08);
     const u32 bps = v.bytes_per_sector;
-    if (block_size < bps || block_size > kMaxIndexBlockSize || (block_size % bps) != 0)
-        return Err{ErrorCode::Corrupt}; // GAP: index blocks > kMaxIndexBlockSize (4 KiB) unsupported
+    if (!IsPowerOfTwoU32(block_size) || block_size < bps || block_size > kMaxIndexBlockSize || (block_size % bps) != 0)
+        return Err{ErrorCode::Corrupt};
     const u32 bytes_per_cluster = u32(bps) * u32(v.sectors_per_cluster);
-    IndexStream stream{};
-    RESULT_TRY(DecodeIndexRunlist(g_rec_scratch, rec_size, ia_off, bytes_per_cluster, &stream));
+    if (bytes_per_cluster == 0)
+        return Err{ErrorCode::Corrupt};
 
-    // $BITMAP ($I30): bit b set ⇒ INDX block b is in use. Points into
-    // g_rec_scratch, which stays intact across the block loop (INDX
-    // reads land in g_indx_scratch).
-    const u8* bitmap = nullptr;
-    u32 bitmap_len = 0;
-    const u32 bm_off = FindIndexAttribute(g_rec_scratch, rec_size, kAttrTypeBitmap);
-    if (bm_off != 0 && g_rec_scratch[bm_off + 8] == 0) // GAP: non-resident $BITMAP treated as absent
+    ByteZero(&g_index_stream, sizeof(g_index_stream));
+    RESULT_TRY(DecodeRunlist(g_rec_scratch, rec_size, ia_off, bytes_per_cluster, g_index_stream.runs, kMaxIndexRuns,
+                             &g_index_stream.run_count, &g_index_stream.total_bytes));
+    LoadIndexBitmap(v, g_rec_scratch, rec_size, bytes_per_cluster, &out->bitmap, &out->bitmap_len);
+
+    out->has_alloc = true;
+    out->block_size = block_size;
+    // Per NTFS spec, VCN units in $I30 sub-node pointers are clusters when
+    // index_block_size >= bytes_per_cluster, and 512-byte sectors otherwise.
+    out->vcn_unit_bytes = (block_size >= bytes_per_cluster) ? bytes_per_cluster : 512u;
+    return {};
+}
+
+// Search one $I30 node's entry list for `target_name` using NTFS
+// collation order. Sets `found_match` if an exact name hit occurred;
+// otherwise sets `have_subnode` + `subnode_vcn` if the B-tree routes
+// `target_name` into a child INDX node. Also records `saw_real_key`
+// so the caller can distinguish a real B-tree from a flat synthetic
+// directory whose root carries only a bare sentinel sub-node pointer.
+void SearchIndexNodeForName(const u8* buf, u32 buf_size, u32 entry, u32 list_end, const char* target_name,
+                            DirEntry* out_match, bool* found_match, bool* have_subnode, u64* subnode_vcn,
+                            bool* saw_real_key)
+{
+    *found_match = false;
+    *have_subnode = false;
+    *subnode_vcn = 0;
+    *saw_real_key = false;
+    if (list_end > buf_size)
+        return;
+
+    bool have_deferred_subnode = false;
+    u64 deferred_subnode_vcn = 0;
+
+    while (entry + 0x10 <= list_end)
     {
-        const u32 bm_len = LoadLe32(g_rec_scratch + bm_off + 0x10);
-        const u16 bm_val = LoadLe16(g_rec_scratch + bm_off + 0x14);
-        if (u64(bm_off) + bm_val + bm_len <= rec_size)
-        {
-            bitmap = g_rec_scratch + bm_off + bm_val;
-            bitmap_len = bm_len;
-        }
-    }
+        const u16 entry_len = LoadLe16(buf + entry + 0x08);
+        const u16 key_len = LoadLe16(buf + entry + 0x0A);
+        const u16 flags = LoadLe16(buf + entry + 0x0C);
+        if (entry_len < 0x10 || u64(entry) + entry_len > list_end)
+            return;
 
-    u64 total_blocks64 = stream.total_bytes / block_size;
+        const bool has_sub = (flags & kIndexEntryHasSubNode) != 0 && entry_len >= 0x18;
+        const u64 child_vcn = has_sub ? LoadLe64(buf + entry + entry_len - 8) : 0;
+
+        if ((flags & kIndexEntryLast) != 0)
+        {
+            if (have_deferred_subnode)
+            {
+                *have_subnode = true;
+                *subnode_vcn = deferred_subnode_vcn;
+            }
+            else if (has_sub)
+            {
+                *have_subnode = true;
+                *subnode_vcn = child_vcn;
+            }
+            return;
+        }
+
+        const u32 min_entry = 0x10u + u32(key_len) + (has_sub ? 8u : 0u);
+        if (key_len < 0x42 || min_entry > u32(entry_len))
+            return;
+        const u32 key = entry + 0x10;
+        const u8 name_len = buf[key + 0x40];
+        if (0x42u + u32(name_len) * 2u > u32(key_len))
+            return;
+
+        *saw_real_key = true;
+        char decoded[sizeof(out_match->name)];
+        DecodeUtf16Name(buf + key + 0x42, name_len, decoded, sizeof(decoded));
+        if (StrEq(decoded, target_name))
+        {
+            out_match->mft_reference = LoadLe64(buf + entry) & 0x0000FFFFFFFFFFFFull;
+            out_match->is_directory = (LoadLe32(buf + key + 0x38) & 0x10000000u) != 0;
+            u32 j = 0;
+            while (decoded[j] != '\0' && j + 1 < sizeof(out_match->name))
+            {
+                out_match->name[j] = decoded[j];
+                ++j;
+            }
+            out_match->name[j] = '\0';
+            *found_match = true;
+            return;
+        }
+
+        const i32 cmp = CompareNtfsNameCollation(target_name, buf + key + 0x42, name_len);
+        if (cmp < 0)
+        {
+            if (have_deferred_subnode)
+            {
+                *have_subnode = true;
+                *subnode_vcn = deferred_subnode_vcn;
+            }
+            else if (has_sub)
+            {
+                *have_subnode = true;
+                *subnode_vcn = child_vcn;
+            }
+            return;
+        }
+        if (cmp == 0 && has_sub && !have_deferred_subnode)
+        {
+            // Case-folded tie with a different-case entry: keep scanning
+            // sibling entries at this level first, then descend if needed.
+            have_deferred_subnode = true;
+            deferred_subnode_vcn = child_vcn;
+        }
+
+        entry += entry_len;
+    }
+}
+
+// Walk every $I30 entry of the directory at `dir_record_num`: the
+// resident $INDEX_ROOT slice first, then every in-use INDX block of
+// the non-resident $INDEX_ALLOCATION attribute (USA fixup per block;
+// resident or non-resident $BITMAP gates which blocks are read).
+// Stops early when the visitor returns true.
+//   NOTE: non-reentrant (g_rec_scratch / g_indx_scratch / g_index_stream);
+//   the visitor must not call back into the NTFS driver.
+::duetos::core::Result<void> WalkDirIndex(const Volume& v, u64 dir_record_num, IndexEntryVisitor visit, void* ctx)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    DirIndexContext dctx{};
+    RESULT_TRY(OpenDirIndex(v, dir_record_num, &dctx));
+
+    if (WalkEntryList(g_rec_scratch, dctx.rec_size, dctx.root_entry, dctx.root_list_end, visit, ctx))
+        return {};
+
+    if (!dctx.has_alloc)
+        return {};
+
+    u64 total_blocks64 = g_index_stream.total_bytes / dctx.block_size;
     if (total_blocks64 > kMaxIndexBlocks)
         total_blocks64 = kMaxIndexBlocks; // scan cap against corrupt / hostile runlists
     const u32 total_blocks = u32(total_blocks64);
-    const u32 block_sectors = block_size / bps;
 
     for (u32 b = 0; b < total_blocks; ++b)
     {
-        if (bitmap != nullptr)
+        if (!BitmapBlockInUse(dctx.bitmap, dctx.bitmap_len, b))
+            continue;
+        u64 block_off = 0;
+        if (MulOverflowU64(u64(b), dctx.block_size, &block_off))
+            return Err{ErrorCode::Corrupt};
+        u32 b_entry = 0;
+        u32 b_list_end = 0;
+        auto br = ReadAndValidateIndxBlock(v, g_index_stream, dctx.block_size, block_off, /*check_vcn=*/false, 0,
+                                           &b_entry, &b_list_end);
+        if (!br)
         {
-            // Bits beyond the bitmap's byte length read as "not in use".
-            if ((b / 8) >= bitmap_len || (bitmap[b / 8] & (1u << (b % 8))) == 0)
-                continue;
-        }
-        u64 lba = 0;
-        if (!IndexBlockToLba(stream, v, block_size, b, &lba))
-            continue; // unmapped / run-straddling block — see IndexBlockToLba GAP
-        if (drivers::storage::BlockDeviceRead(v.block_handle, lba, block_sectors, g_indx_scratch) < 0)
-            return Err{ErrorCode::IoError};
-        if (LoadLe32(g_indx_scratch) != kIndxRecordMagic)
-        {
-            // An in-use block must carry the "INDX" signature; without
-            // a bitmap, a non-INDX block is just never-initialised.
-            if (bitmap != nullptr)
+            if (br.error() == ErrorCode::IoError)
+                return br;
+            if (dctx.bitmap != nullptr)
                 return Err{ErrorCode::Corrupt};
             continue;
         }
-        if (!ApplyUsaFixup(g_indx_scratch, block_size, bps))
-        {
-            if (bitmap != nullptr)
-                return Err{ErrorCode::Corrupt}; // torn write in an in-use block
-            continue;
-        }
-        // INDX block layout: "INDX" magic @ +0, USA fields @ +4, LSN
-        // @ +8, this block's VCN @ +0x10, then the INDEX_HEADER @
-        // +0x18 { entries_offset(u32), index_used(u32), allocated(u32),
-        // flags(u32) } with both offsets relative to +0x18.
-        const u32 ihdr = 0x18;
-        const u32 b_entries_off = LoadLe32(g_indx_scratch + ihdr + 0x00);
-        const u32 b_index_used = LoadLe32(g_indx_scratch + ihdr + 0x04);
-        const u32 b_entry = ihdr + b_entries_off;
-        const u32 b_list_end = ihdr + b_index_used;
-        if (b_list_end > block_size || b_entry < ihdr)
-            return Err{ErrorCode::Corrupt};
-        if (WalkEntryList(g_indx_scratch, block_size, b_entry, b_list_end, visit, ctx))
+        if (WalkEntryList(g_indx_scratch, dctx.block_size, b_entry, b_list_end, visit, ctx))
             return {};
     }
     return {};
@@ -668,10 +1054,7 @@ struct FindCtx
 bool FindVisitor(void* p, const DirEntry& e)
 {
     auto* c = static_cast<FindCtx*>(p);
-    u32 j = 0;
-    while (e.name[j] != '\0' && c->name[j] != '\0' && e.name[j] == c->name[j])
-        ++j;
-    if (e.name[j] != '\0' || c->name[j] != '\0')
+    if (!StrEq(e.name, c->name))
         return false;
     *c->out = e;
     c->found = true;
@@ -688,7 +1071,7 @@ bool FindVisitor(void* p, const DirEntry& e)
         return Err{ErrorCode::InvalidArgument};
     if (v.mft_record_size == 0 || v.mft_record_size > kMaxMftRecordSize)
         return Err{ErrorCode::InvalidArgument};
-    if (v.bytes_per_sector == 0 || v.sectors_per_cluster == 0)
+    if (!IsPowerOfTwoU32(v.bytes_per_sector) || v.bytes_per_sector < 256 || v.sectors_per_cluster == 0)
         return Err{ErrorCode::InvalidArgument};
     const u32 bps = v.bytes_per_sector;
     if ((v.mft_record_size % bps) != 0)
@@ -697,8 +1080,17 @@ bool FindVisitor(void* p, const DirEntry& e)
     if (sectors_per_record == 0)
         return Err{ErrorCode::InvalidArgument};
 
-    const u64 mft_start_lba = v.mft_lcn * v.sectors_per_cluster;
-    const u64 rec_lba = mft_start_lba + record_num * sectors_per_record;
+    u64 mft_start_lba = 0;
+    u64 rec_off_sectors = 0;
+    u64 rec_lba = 0;
+    u64 rec_end_lba = 0;
+    if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba) ||
+        MulOverflowU64(record_num, sectors_per_record, &rec_off_sectors) ||
+        AddOverflowU64(mft_start_lba, rec_off_sectors, &rec_lba) ||
+        AddOverflowU64(rec_lba, sectors_per_record, &rec_end_lba))
+        return Err{ErrorCode::InvalidArgument};
+    if (v.total_sectors != 0 && rec_end_lba > v.total_sectors)
+        return Err{ErrorCode::IoError};
     if (drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, out) < 0)
         return Err{ErrorCode::IoError};
 
@@ -716,44 +1108,63 @@ bool FindVisitor(void* p, const DirEntry& e)
     using ::duetos::core::ErrorCode;
     if (rec == nullptr || out == nullptr)
         return Err{ErrorCode::InvalidArgument};
-    *out = DataLocation{};
+    ByteZero(out, sizeof(*out));
     const u32 rec_size = v.mft_record_size;
+    if (rec_size < 0x18 || rec_size > kMaxMftRecordSize)
+        return Err{ErrorCode::InvalidArgument};
     const u32 off = FindAttribute(rec, rec_size, kAttrTypeData);
     if (off == 0)
         return Err{ErrorCode::NotFound};
 
     const u32 attr_len = LoadLe32(rec + off + 4);
+    if (u64(off) + attr_len > rec_size)
+        return Err{ErrorCode::Corrupt};
+    const u16 attr_flags = LoadLe16(rec + off + 0x0C);
+    if ((attr_flags & kAttrFlagUnsupportedMask) != 0)
+        return Err{ErrorCode::Corrupt}; // compressed or encrypted $DATA
     const u8 non_resident = rec[off + 8];
     if (non_resident == 0)
     {
+        if (attr_len < 0x18)
+            return Err{ErrorCode::Corrupt};
         // Resident value: length @ +0x10 (u32), offset @ +0x14 (u16).
         const u32 val_len = LoadLe32(rec + off + 0x10);
         const u16 val_off = LoadLe16(rec + off + 0x14);
-        if (u64(val_off) + val_len > attr_len || u64(off) + val_off + val_len > rec_size)
+        if (val_off < 0x18 || u64(val_off) + val_len > attr_len || u64(off) + val_off + val_len > rec_size)
             return Err{ErrorCode::Corrupt};
         out->valid = true;
         out->resident = true;
         out->size_bytes = val_len;
+        out->initialized_size = val_len;
         out->resident_offset = off + val_off;
         return {};
     }
+    if (non_resident != 1 || attr_len < 0x40)
+        return Err{ErrorCode::Corrupt};
 
-    // Non-resident value: mapping-pairs offset @ +0x20 (u16), real
-    // (initialised) size @ +0x38 (u64). We decode only the FIRST run.
-    const u16 mp_off = LoadLe16(rec + off + 0x20);
-    const u64 real_size = LoadLe64(rec + off + 0x38);
-    if (mp_off < 0x40 || u64(off) + mp_off >= u64(off) + attr_len)
-        return Err{ErrorCode::Corrupt};
-    const u32 run_start = off + mp_off;
-    const u32 run_avail = (u64(off) + attr_len <= rec_size) ? (off + attr_len - run_start) : (rec_size - run_start);
-    DuetosNtfsRunlistEntry e{};
-    if (!duetos_ntfs_parse_runlist_entry(rec + run_start, run_avail, 0, &e) || e.ok == 0 || e.is_sparse != 0)
-        return Err{ErrorCode::Corrupt};
+    // Non-resident value: allocated @ +0x28, real (data) size @ +0x30,
+    // initialised size @ +0x38. Decode ALL runs (including sparse runs)
+    // up to kMaxDataRuns.
+    const u32 bytes_per_cluster = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
+    if (bytes_per_cluster == 0)
+        return Err{ErrorCode::InvalidArgument};
+    const u64 data_size = LoadLe64(rec + off + 0x30);
+    const u64 init_size = LoadLe64(rec + off + 0x38);
+    const u64 real_size = (data_size != 0) ? data_size : init_size;
+    const u64 effective_init = (data_size != 0 && init_size < data_size) ? init_size : real_size;
+
+    u32 run_count = 0;
+    u64 total_run_bytes = 0;
+    RESULT_TRY(
+        DecodeRunlist(rec, rec_size, off, bytes_per_cluster, out->runs, kMaxDataRuns, &run_count, &total_run_bytes));
+
     out->valid = true;
     out->resident = false;
     out->size_bytes = real_size;
-    out->first_lcn = e.lcn;
-    out->run_clusters = e.length_clusters;
+    out->initialized_size = effective_init;
+    out->run_count = run_count;
+    out->first_lcn = (out->runs[0].lcn == kSparseLcn) ? 0 : out->runs[0].lcn;
+    out->run_clusters = out->runs[0].clusters;
     return {};
 }
 
@@ -786,14 +1197,114 @@ bool FindVisitor(void* p, const DirEntry& e)
     using ::duetos::core::ErrorCode;
     if (name == nullptr || out == nullptr)
         return Err{ErrorCode::InvalidArgument};
-    // Streams the walk through a match visitor (stops at the first hit)
-    // instead of materialising an entry array — a large directory's
-    // entry count never lands on the caller's stack.
-    FindCtx ctx{name, out, false};
-    RESULT_TRY(WalkDirIndex(v, dir_record_num, &FindVisitor, &ctx));
-    if (!ctx.found)
+
+    DirIndexContext dctx{};
+    RESULT_TRY(OpenDirIndex(v, dir_record_num, &dctx));
+
+    // Phase 1: check $INDEX_ROOT in collation order and capture any
+    // B-tree sub-node VCN for descent into $INDEX_ALLOCATION.
+    bool found = false;
+    bool have_subnode = false;
+    u64 subnode_vcn = 0;
+    bool root_had_keys = false;
+    SearchIndexNodeForName(g_rec_scratch, dctx.rec_size, dctx.root_entry, dctx.root_list_end, name, out, &found,
+                           &have_subnode, &subnode_vcn, &root_had_keys);
+    if (found)
+        return {};
+    if (!dctx.has_alloc)
         return Err{ErrorCode::NotFound};
-    return {};
+
+    // Phase 2: O(log n) B-tree VCN descent through $INDEX_ALLOCATION
+    // INDX blocks (cycle-guarded, $BITMAP-gated, self-VCN verified).
+    u64 visited_vcns[kMaxIndexBTreeDepth] = {};
+    u32 visited_count = 0;
+    bool saw_internal_subnode = false;
+
+    while (have_subnode && visited_count < kMaxIndexBTreeDepth)
+    {
+        for (u32 i = 0; i < visited_count; ++i)
+        {
+            if (visited_vcns[i] == subnode_vcn)
+                return Err{ErrorCode::Corrupt}; // cyclic B-tree VCN
+        }
+        visited_vcns[visited_count++] = subnode_vcn;
+
+        u64 block_byte_off = 0;
+        if (MulOverflowU64(subnode_vcn, dctx.vcn_unit_bytes, &block_byte_off))
+            return Err{ErrorCode::Corrupt};
+        if ((block_byte_off % dctx.block_size) != 0)
+            return Err{ErrorCode::Corrupt};
+        const u64 block_idx = block_byte_off / dctx.block_size;
+        if (block_byte_off >= g_index_stream.total_bytes ||
+            dctx.block_size > g_index_stream.total_bytes - block_byte_off)
+            return Err{ErrorCode::Corrupt};
+        if (!BitmapBlockInUse(dctx.bitmap, dctx.bitmap_len, block_idx))
+            return Err{ErrorCode::NotFound}; // freed/ghost INDX block
+
+        u32 b_entry = 0;
+        u32 b_list_end = 0;
+        RESULT_TRY(ReadAndValidateIndxBlock(v, g_index_stream, dctx.block_size, block_byte_off, /*check_vcn=*/true,
+                                            subnode_vcn, &b_entry, &b_list_end));
+
+        bool node_had_keys = false;
+        have_subnode = false;
+        SearchIndexNodeForName(g_indx_scratch, dctx.block_size, b_entry, b_list_end, name, out, &found, &have_subnode,
+                               &subnode_vcn, &node_had_keys);
+        if (found)
+            return {};
+        if (have_subnode)
+            saw_internal_subnode = true;
+    }
+
+    if (have_subnode)
+        return Err{ErrorCode::Corrupt}; // exceeded kMaxIndexBTreeDepth
+
+    // Phase 3: compatibility fallback for synthetic flat INDX directories
+    // whose $INDEX_ROOT carries 0 keys and points only at a leaf block 0
+    // while additional $BITMAP-allocated blocks exist (e.g. NtfsSelfTest).
+    // Real NTFS B-trees with root separator keys or internal sub-nodes
+    // return NotFound directly in O(log n) without scanning.
+    if (!root_had_keys && !saw_internal_subnode)
+    {
+        u64 total_blocks64 = g_index_stream.total_bytes / dctx.block_size;
+        if (total_blocks64 > kMaxIndexBlocks)
+            total_blocks64 = kMaxIndexBlocks;
+        const u32 total_blocks = u32(total_blocks64);
+        FindCtx fctx{name, out, false};
+        for (u32 b = 0; b < total_blocks; ++b)
+        {
+            if (!BitmapBlockInUse(dctx.bitmap, dctx.bitmap_len, b))
+                continue;
+            u64 block_off = 0;
+            if (MulOverflowU64(u64(b), dctx.block_size, &block_off))
+                return Err{ErrorCode::Corrupt};
+            const u64 block_vcn = block_off / dctx.vcn_unit_bytes;
+            bool already = false;
+            for (u32 i = 0; i < visited_count; ++i)
+            {
+                if (visited_vcns[i] == block_vcn)
+                    already = true;
+            }
+            if (already)
+                continue;
+            u32 b_entry = 0;
+            u32 b_list_end = 0;
+            auto br = ReadAndValidateIndxBlock(v, g_index_stream, dctx.block_size, block_off, /*check_vcn=*/false, 0,
+                                               &b_entry, &b_list_end);
+            if (!br)
+            {
+                if (br.error() == ErrorCode::IoError)
+                    return br;
+                if (dctx.bitmap != nullptr)
+                    return Err{ErrorCode::Corrupt};
+                continue;
+            }
+            if (WalkEntryList(g_indx_scratch, dctx.block_size, b_entry, b_list_end, &FindVisitor, &fctx) && fctx.found)
+                return {};
+        }
+    }
+
+    return Err{ErrorCode::NotFound};
 }
 
 ::duetos::core::Result<void> NtfsFindInRoot(const Volume& v, const char* name, DirEntry* out)
@@ -809,8 +1320,8 @@ bool FindVisitor(void* p, const DirEntry& e)
     if (buf == nullptr || out_read == nullptr || !data.valid)
         return Err{ErrorCode::InvalidArgument};
     *out_read = 0;
-    if (offset >= data.size_bytes)
-        return {}; // EOF
+    if (offset >= data.size_bytes || len == 0)
+        return {}; // EOF or empty read
     u64 remaining = data.size_bytes - offset;
     if (len < remaining)
         remaining = len;
@@ -820,6 +1331,10 @@ bool FindVisitor(void* p, const DirEntry& e)
     {
         if (rec == nullptr)
             return Err{ErrorCode::InvalidArgument};
+        u64 end_off = 0;
+        if (AddOverflowU64(data.resident_offset, offset, &end_off) || AddOverflowU64(end_off, remaining, &end_off) ||
+            end_off > v.mft_record_size)
+            return Err{ErrorCode::Corrupt};
         const u8* src = rec + data.resident_offset + offset;
         for (u64 i = 0; i < remaining; ++i)
             dst[i] = src[i];
@@ -827,21 +1342,32 @@ bool FindVisitor(void* p, const DirEntry& e)
         return {};
     }
 
-    // Non-resident single run. Read the run into scratch, then copy.
-    const u32 bytes_per_cluster = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
-    if (bytes_per_cluster == 0)
-        return Err{ErrorCode::InvalidArgument};
-    const u64 run_bytes = data.run_clusters * bytes_per_cluster;
-    if (run_bytes == 0 || run_bytes > sizeof(g_data_scratch))
-        return Err{ErrorCode::IoError}; // GAP: run larger than one scratch buffer.
-    const u64 run_lba = data.first_lcn * v.sectors_per_cluster;
-    const u32 run_sectors = u32(run_bytes / v.bytes_per_sector);
-    if (drivers::storage::BlockDeviceRead(v.block_handle, run_lba, run_sectors, g_data_scratch) < 0)
-        return Err{ErrorCode::IoError};
-    if (offset + remaining > run_bytes)
-        return Err{ErrorCode::IoError}; // GAP: read beyond the first run.
-    for (u64 i = 0; i < remaining; ++i)
-        dst[i] = g_data_scratch[offset + i];
+    // Non-resident multi-run streaming read. Supports callers that built
+    // DataLocation via NtfsResolveData (run_count > 0) as well as legacy
+    // callers that only populated (first_lcn, run_clusters).
+    DataRun fallback_run{data.first_lcn, data.run_clusters};
+    const DataRun* runs = (data.run_count > 0) ? data.runs : &fallback_run;
+    const u32 run_count = (data.run_count > 0) ? ((data.run_count <= kMaxDataRuns) ? data.run_count : kMaxDataRuns)
+                                               : ((data.run_clusters > 0) ? 1u : 0u);
+    if (run_count == 0)
+        return Err{ErrorCode::Corrupt};
+
+    const u64 init_limit = (data.initialized_size != 0 && data.initialized_size < data.size_bytes)
+                               ? data.initialized_size
+                               : data.size_bytes;
+
+    u64 read_from_runs = 0;
+    if (offset < init_limit)
+    {
+        read_from_runs = init_limit - offset;
+        if (read_from_runs > remaining)
+            read_from_runs = remaining;
+        RESULT_TRY(ReadRunStreamBytes(v, runs, run_count, offset, read_from_runs, dst, /*allow_sparse=*/true));
+    }
+    // Bytes past initialized_size (up to size_bytes) read as zeroes per NTFS spec.
+    for (u64 i = read_from_runs; i < remaining; ++i)
+        dst[i] = 0;
+
     *out_read = remaining;
     return {};
 }

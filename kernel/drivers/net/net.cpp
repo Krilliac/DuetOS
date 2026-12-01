@@ -28,11 +28,13 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/cleanroom_trace.h"
+#include "diag/fma/ereport.h"
 #include "drivers/net/bcm43xx.h"
 #include "drivers/net/iwlwifi.h"
 #include "drivers/net/mt76.h"
 #include "drivers/net/pcnet.h"
 #include "drivers/net/rtl8125.h"
+#include "drivers/net/rtl8125_contract.h"
 #include "drivers/net/rtl88xx.h"
 #include "drivers/net/wireless_watch.h"
 #include "drivers/pci/pci.h"
@@ -343,6 +345,7 @@ struct E1000Ctx
     bool dma_armed;
     bool stack_bound;
     bool quarantined;
+    bool gone;
     volatile u8* mmio; // BAR 0 kernel-virtual
     u64 mmio_bytes;
     mm::DmaBuffer rx_ring_dma;
@@ -459,6 +462,7 @@ void E1000ClearRuntimeFields(E1000Ctx& ctx)
     ctx.dma_armed = false;
     ctx.stack_bound = false;
     ctx.quarantined = false;
+    __atomic_store_n(&ctx.gone, false, __ATOMIC_RELEASE);
     ctx.mmio = nullptr;
     ctx.mmio_bytes = 0;
     ctx.rx_ring_dma = {};
@@ -508,8 +512,33 @@ void E1000Delay()
         asm volatile("pause" ::: "memory");
 }
 
+bool E1000IsGone(const E1000Ctx& ctx)
+{
+    return __atomic_load_n(&ctx.gone, __ATOMIC_ACQUIRE);
+}
+
+void E1000MarkGone(E1000Ctx& ctx, u32 status, const char* where)
+{
+    if (__atomic_exchange_n(&ctx.gone, true, __ATOMIC_ACQ_REL))
+        return;
+    (void)DriverOperationGateClose(&ctx.operations);
+    NetRegistryMarkOffline(ctx.iface_index);
+    KLOG_WARN_2V("drivers/net/e1000", "controller vanished — marking offline (surprise-removal)", "iface",
+                 ctx.iface_index, "status", status);
+    KLOG_DEBUG_S("drivers/net/e1000", "device-gone detected at", "where", where);
+    KBP_PROBE_V(::duetos::debug::ProbeId::kProbeFail, ctx.iface_index);
+    ::duetos::diag::fma::EreportPost(::duetos::diag::fma::EreportClass::DriverFault,
+                                     ::duetos::diag::fma::EreportSeverity::Critical, ctx.iface_index, status, 0,
+                                     "drv.e1000");
+}
+
 bool E1000Reset(E1000Ctx& ctx)
 {
+    if (E1000Read(ctx, kE1000RegCtrl) == kNicMmioGone)
+    {
+        E1000MarkGone(ctx, kNicMmioGone, "reset-pre");
+        return false;
+    }
     // Mask all interrupts, read ICR to clear any pending, then reset.
     E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
     (void)E1000Read(ctx, kE1000RegIcr);
@@ -518,7 +547,13 @@ bool E1000Reset(E1000Ctx& ctx)
     for (u32 i = 0; i < 100; ++i)
     {
         E1000Delay();
-        if ((E1000Read(ctx, kE1000RegCtrl) & kE1000CtrlRst) == 0)
+        const u32 ctrl = E1000Read(ctx, kE1000RegCtrl);
+        if (ctrl == kNicMmioGone)
+        {
+            E1000MarkGone(ctx, kNicMmioGone, "reset-poll");
+            return false;
+        }
+        if ((ctrl & kE1000CtrlRst) == 0)
         {
             // Mask IRQs again — reset may have re-enabled some.
             E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
@@ -634,7 +669,7 @@ bool E1000EnableDatapath(E1000Ctx& ctx)
 
 bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
 {
-    if (data == nullptr || len == 0)
+    if (E1000IsGone(ctx) || data == nullptr || len == 0)
         return false;
     if (len > kE1000RxBufBytes)
         return false;
@@ -655,8 +690,11 @@ bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
     // Reserve one descriptor so TDT never aliases TDH while work remains.
     if (ctx.tx_in_flight >= kE1000TxRingSlots - 1)
     {
+        const u32 status = E1000Read(ctx, kE1000RegStatus);
         sync::SpinLockRelease(ctx.tx_lock, flags);
         E1000ReleaseOperation(ctx);
+        if (E1000StatusGone(status))
+            E1000MarkGone(ctx, status, "tx-full");
         return false;
     }
 
@@ -695,7 +733,7 @@ bool E1000Send(E1000Ctx& ctx, const u8* data, u32 len)
 // slot rather than all feeding index 0.
 u32 E1000DrainRx(E1000Ctx& ctx, u32 budget_packets)
 {
-    if (!DriverOperationGateIsOpen(&ctx.operations))
+    if (E1000IsGone(ctx) || !DriverOperationGateIsOpen(&ctx.operations))
         return 0;
     u32 drained = 0;
     for (u32 checked = 0; checked < kE1000RxRingSlots; ++checked)
@@ -764,6 +802,8 @@ void E1000RxPollEntry(void* arg)
     constexpr u32 kRxPollBudget = 64;
     while (DriverWorkerLeaseShouldRun(&ctx->rx_worker, generation))
     {
+        if (E1000IsGone(*ctx))
+            break;
         const u32 drained = E1000DrainRx(*ctx, kRxPollBudget);
         if (drained == kRxPollBudget)
             continue;
@@ -849,10 +889,15 @@ bool E1000DisableHardware(E1000Ctx& ctx)
 {
     if (!ctx.pci_command_saved)
         return true;
-    if (ctx.mmio == nullptr)
+    if (ctx.mmio == nullptr || E1000IsGone(ctx))
         return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
     if (!ctx.dma_armed && !E1000UpdatePciCommand(ctx, kPciCommandMemorySpace, kPciCommandBusMaster))
         return false;
+    if (E1000StatusGone(E1000Read(ctx, kE1000RegStatus)))
+    {
+        E1000MarkGone(ctx, kNicMmioGone, "quiesce");
+        return E1000DisableBusMaster(ctx) && E1000RestorePciCommand(ctx);
+    }
     E1000Write(ctx, kE1000RegImc, 0xFFFFFFFFu);
     (void)E1000Read(ctx, kE1000RegIcr);
     E1000Write(ctx, kE1000RegRctl, 0);
@@ -1370,6 +1415,7 @@ bool NicRecordIsWireless(const NicInfo& nic)
         sync::SpinLockGuard guard(g_nic_registry_lock);
         g_nic_registry_state = NicRegistryState::Running;
     }
+    NetSurpriseRemovalSelfTest();
     return {};
 }
 
@@ -1467,6 +1513,25 @@ bool E1000QuiesceAll()
     return all_quiesced;
 }
 
+void E1000HealthPoll()
+{
+    for (u32 i = 0; i < g_e1000_count; ++i)
+    {
+        E1000Ctx& ctx = g_e1000s[i];
+        if (E1000IsGone(ctx) || !E1000AcquireOperation(ctx))
+            continue;
+        if (ctx.mmio != nullptr && ctx.stack_bound)
+        {
+            const u32 status = E1000Read(ctx, kE1000RegStatus);
+            if (E1000StatusGone(status))
+                E1000MarkGone(ctx, status, "poll");
+            else
+                NetRegistrySetLinkState(ctx.iface_index, E1000StatusLinkUp(status));
+        }
+        E1000ReleaseOperation(ctx);
+    }
+}
+
 bool HasOnlineBackendWithoutRestartContract()
 {
     for (u64 i = 0; i < g_nic_count; ++i)
@@ -1548,6 +1613,67 @@ bool NicSnapshot(u64 index, NicInfo* out)
         return false;
     *out = g_nics[index];
     return true;
+}
+
+void NetRegistryMarkOffline(u32 iface_index)
+{
+    sync::SpinLockGuard guard(g_nic_registry_lock);
+    if (iface_index >= g_nic_count)
+        return;
+    g_nics[iface_index].driver_online = false;
+    g_nics[iface_index].link_up = false;
+}
+
+void NetRegistrySetLinkState(u32 iface_index, bool link_up)
+{
+    bool changed = false;
+    {
+        sync::SpinLockGuard guard(g_nic_registry_lock);
+        if (g_nic_registry_state != NicRegistryState::Running || iface_index >= g_nic_count)
+            return;
+        if (g_nics[iface_index].link_up != link_up)
+        {
+            g_nics[iface_index].link_up = link_up;
+            changed = true;
+        }
+    }
+    if (changed)
+    {
+        KLOG_INFO_2V("drivers/net", link_up ? "NIC link up" : "NIC link down", "iface", iface_index, "link_up",
+                     link_up ? 1 : 0);
+    }
+}
+
+void NetHealthPoll()
+{
+    {
+        sync::SpinLockGuard guard(g_nic_registry_lock);
+        if (g_nic_registry_state != NicRegistryState::Running)
+            return;
+    }
+    E1000HealthPoll();
+    PcnetHealthPoll();
+    Rtl8125HealthPoll();
+}
+
+void NetSurpriseRemovalSelfTest()
+{
+    const bool ok = !E1000StatusGone(0x00000083u) && E1000StatusGone(kNicMmioGone) && E1000StatusLinkUp(0x00000082u) &&
+                    !E1000StatusLinkUp(0x00000080u) && !E1000StatusLinkUp(kNicMmioGone) &&
+                    !pcnet_contract::Csr0IoGone(0x00000133u) && pcnet_contract::Csr0IoGone(pcnet_contract::kIoGone) &&
+                    pcnet_contract::Csr0IoGone(0x0000FFFFu) && !rtl8125::contract::MmioWordGone(0x0000000Eu) &&
+                    rtl8125::contract::MmioWordGone(rtl8125::contract::kMmioGone) &&
+                    rtl8125::contract::PhyStatusLinkUp(0x02u) && !rtl8125::contract::PhyStatusLinkUp(0x00u) &&
+                    !rtl8125::contract::PhyStatusLinkUp(0xFFu);
+    if (!ok)
+    {
+        arch::SerialWrite("[net] self-test FAILED: surprise-removal predicate misclassified\n");
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, 0x4E49u);
+    }
+    else
+    {
+        arch::SerialWrite("[net-selftest] PASS (surprise-removal predicate)\n");
+    }
 }
 
 bool NicIsWireless(u64 index)

@@ -72,10 +72,12 @@ namespace duetos::security
 
 namespace duetos::util
 {
-// exFAT name filter. The fuzzer never inspects the rendered
-// string — a fixed safe glyph keeps the parser path exercised.
-char Utf16CpToSafeAscii(u32)
+// exFAT / NTFS name filter: pass printable ASCII through, preserve NUL
+// termination, and fold non-ASCII code points to '?'.
+char Utf16CpToSafeAscii(u32 cp)
 {
-    return '?';
+    if (cp == 0)
+        return '\0';
+    return (cp >= 0x20u && cp <= 0x7Eu) ? static_cast<char>(cp) : '?';
 }
 } // namespace duetos::util

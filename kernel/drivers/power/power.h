@@ -1,5 +1,7 @@
 #pragma once
 
+#include "drivers/power/thermal_battery_policy.h"
+#include "util/result.h"
 #include "util/types.h"
 
 /*
@@ -91,15 +93,25 @@ struct PowerSnapshot
     bool backend_is_stub; // true only when no live ACPI power data
     bool lid_present;     // firmware declared a _LID method
     bool lid_open;        // valid iff lid_present
+    ThermalBand thermal_band;
+    BatteryBand battery_band;
 };
 
-/// Probe SMBIOS + MSR thermal, build the initial snapshot, log
-/// a summary. Safe single-init.
+/// Probe SMBIOS + MSR thermal, build the initial snapshot, evaluate
+/// initial thermal/battery policy state, and log a summary. Safe
+/// single-init until `PowerShutdown`.
 void PowerInit();
 
-/// Refresh the snapshot (re-read thermal MSRs; AC/battery stay
-/// stubbed until AML lands). Returns a copy.
+/// Tear down the power domain so `RestartDriverDomain("drivers/power")`
+/// can cleanly re-initialize snapshot and policy hysteresis state.
+::duetos::core::Result<void> PowerShutdown();
+
+/// Refresh the snapshot (re-read thermal MSRs + live ACPI battery/AC/lid)
+/// and evaluate the thermal + battery hysteresis policy. Returns a copy.
 PowerSnapshot PowerSnapshotRead();
+
+/// Evaluate thermal/battery policy now and return the transition evaluation.
+PolicyEvaluation PowerPolicyEvaluate();
 
 const char* AcStateName(AcState s);
 const char* BatteryStateName(BatteryState s);

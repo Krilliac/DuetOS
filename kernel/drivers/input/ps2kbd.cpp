@@ -29,9 +29,12 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
-#include "log/klog.h"
+#include "core/init.h"
 #include "core/panic.h"
+#include "drivers/input/ps2mouse.h"
+#include "log/klog.h"
 #include "sched/sched.h"
+#include "security/driver_domain.h"
 #include "security/login.h"
 #include "util/saturating.h"
 
@@ -1255,5 +1258,46 @@ bool Ps2KeyboardSetTypematic(u8 rate_idx, u8 delay_idx)
         return false;
     return true;
 }
+
+::duetos::core::Result<void> Ps2KeyboardShutdown()
+{
+    if (!s_kbd_initialised)
+        return {};
+    const u32 gsi = acpi::IsaIrqToGsi(kKbdIsaIrq);
+    arch::IoApicMask(gsi);
+    arch::Cli();
+    g_ring_head = 0;
+    g_ring_tail = 0;
+    arch::Sti();
+    s_kbd_initialised = false;
+    return {};
+}
+
+namespace
+{
+
+::duetos::core::Result<void> RegisterInputModule()
+{
+    ::duetos::security::RegisterDriverDomain(
+        "drivers/input",
+        []() -> ::duetos::core::Result<void>
+        {
+            Ps2KeyboardInit();
+            Ps2MouseInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void>
+        {
+            auto mouse_res = Ps2MouseShutdown();
+            if (!mouse_res.has_value())
+                return mouse_res;
+            return Ps2KeyboardShutdown();
+        });
+    return {};
+}
+
+} // namespace
+
+KERNEL_INITCALL(Drivers, "drivers/input.module", RegisterInputModule)
 
 } // namespace duetos::drivers::input
