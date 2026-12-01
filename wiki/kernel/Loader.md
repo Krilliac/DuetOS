@@ -128,12 +128,14 @@ and bounded metadata/plan storage. The adapter:
 4. seals the image and exposes its normal `LoadPlan` bytes; and
 5. releases every acquired frame on any post-initialization failure.
 
-It deliberately stops before `ExecAdmission`, address-space mapping, Task
-creation, or scheduler publication. Activation readiness remains false until
-the boot package binds a separately trusted manifest-authority snapshot, stable
-memory-object identities, sealed serviced/execd plans, admission consumption,
-and the lifecycle publication transaction. A successful staging unit test is
-not an authority or a boot-ready service.
+The adapter is compiled and structurally tested
+(`tests/host/test_elf_load_image.cpp`, `add_host_test(elf_load_image)`).
+The generated package has `ActivationReady = true`: the process-publication
+adapter (via `CommitLifecyclePublication` in the scheduler's first-Task gate)
+and endpoint-readiness adapter (via the `MARK_READY` syscall op in each
+service binary's post-init path) are wired to truthful gates. The boot-time
+activation loop (`ServiceBootstrapLiveActivateAllV1`) activates each service
+in topological order, polling for dependency readiness between tiers.
 
 ## DLL Loader
 

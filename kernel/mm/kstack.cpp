@@ -283,19 +283,32 @@ void* AllocateKernelStack(u64 stack_bytes)
     }
 
     u32 slot_index = 0;
+    bool arena_full = false;
+    u64 in_use_snap = 0;
+    u64 ever_snap = 0;
     {
         sync::SpinLockGuard guard(g_kstack_lock);
         if (!FreelistPop(&slot_index))
         {
             if (g_next_unseen_slot >= kKernelStackMaxSlots)
             {
-                // Arena full. Return nullptr — SchedCreate already
-                // panics on a nullptr stack, preserving the prior
-                // KMalloc contract.
-                return nullptr;
+                arena_full = true;
+                in_use_snap = g_slots_in_use;
+                ever_snap = g_slots_ever_allocated;
             }
-            slot_index = g_next_unseen_slot++;
+            else
+            {
+                slot_index = g_next_unseen_slot++;
+            }
         }
+    }
+    if (arena_full)
+    {
+        // Arena full. Return nullptr — SchedCreate already panics on a
+        // nullptr stack, preserving the prior KMalloc contract. Log
+        // outside g_kstack_lock so klog never nests under the arena lock.
+        KLOG_WARN_2V("mm/kstack", "arena full (slot exhaustion)", "in_use", in_use_snap, "ever", ever_snap);
+        return nullptr;
     }
 
     // Install backing pages outside the lock. If InstallStackPages
@@ -304,8 +317,14 @@ void* AllocateKernelStack(u64 stack_bytes)
     // the user.
     if (!InstallStackPages(slot_index))
     {
-        sync::SpinLockGuard guard(g_kstack_lock);
-        FreelistPush(slot_index);
+        u64 oom_in_use = 0;
+        {
+            sync::SpinLockGuard guard(g_kstack_lock);
+            oom_in_use = g_slots_in_use;
+            FreelistPush(slot_index);
+        }
+        KLOG_WARN_2V("mm/kstack", "backing-frame allocation failed (physical OOM, not slot exhaustion)", "slot",
+                     slot_index, "in_use", oom_in_use);
         return nullptr;
     }
 
