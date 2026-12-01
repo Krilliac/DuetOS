@@ -1162,3 +1162,13 @@ add_host_test(user_stack_guard)
 # PE32 (32-bit compat) vs 64-bit canonical user address-range bounds
 # enforced by CopyFromUser/CopyToUser, section/VM syscalls, and context edits.
 add_host_test(uaccess_pe32_bounds)
+
+# `[boot-report]` summary + pass/fail verdict accounting (ensures
+# `kBootSelftestFail` probe fires always flip `[boot-report]` red).
+add_host_test(boot_report_verdict)
+
+add_test(
+    NAME iommu_vtd_init_contract
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-iommu-vtd-init-contract.py"
+)

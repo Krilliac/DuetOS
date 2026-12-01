@@ -72,6 +72,7 @@ constexpr ProbeRow kProbeTable[] = {
     {ProbeId::kHungTaskDetected, "diag.hung_task_detected", ProbeArm::ArmedLog},
     {ProbeId::kKernelStackDeepUsage, "mm.kernel_stack_deep_usage", ProbeArm::ArmedLog},
     {ProbeId::kUserStackGuardHit, "mm.user_stack_guard_hit", ProbeArm::ArmedLog},
+    {ProbeId::kElfUnwindSmpNoise, "loader.elf_unwind_smp_noise", ProbeArm::ArmedLog},
 };
 static_assert(sizeof(kProbeTable) / sizeof(kProbeTable[0]) == static_cast<u64>(ProbeId::kCount),
               "kProbeTable size must match ProbeId::kCount — add a row for every enum entry");
@@ -81,6 +82,7 @@ static_assert(sizeof(kProbeTable) / sizeof(kProbeTable[0]) == static_cast<u64>(P
 // per-probe fire count on SMP. The arm byte stays the disarmed fast path.
 u8 g_probe_arm[static_cast<u64>(ProbeId::kCount)] = {};
 u64 g_probe_fires[static_cast<u64>(ProbeId::kCount)] = {};
+constinit u64 g_boot_selftest_fail_count = 0;
 
 // Per-fire timeline ring. Tracks the LAST kProbeRingSlots fires
 // across all probes (not just per-probe-counter). Each panic dump
@@ -121,6 +123,10 @@ void ProbeFire(ProbeId id, u64 caller_rip, u64 value)
     const u64 idx = static_cast<u64>(id);
     if (idx >= static_cast<u64>(ProbeId::kCount))
         return;
+    if (id == ProbeId::kBootSelftestFail)
+    {
+        __atomic_fetch_add(&g_boot_selftest_fail_count, 1u, __ATOMIC_RELAXED);
+    }
     // Fast path: disarmed probe is a 1-byte load + compare + ret.
     // Before ProbeInit the zero-filled arm byte is Disarmed, so the same
     // atomic comparison remains the complete early-boot fast path.
@@ -237,6 +243,11 @@ u64 ProbeList(ProbeInfo* out, u64 cap)
         out[i].fire_count = __atomic_load_n(&g_probe_fires[i], __ATOMIC_RELAXED);
     }
     return lim;
+}
+
+u64 BootSelftestFailCount()
+{
+    return __atomic_load_n(&g_boot_selftest_fail_count, __ATOMIC_ACQUIRE);
 }
 
 } // namespace duetos::debug

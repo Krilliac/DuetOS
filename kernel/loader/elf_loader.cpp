@@ -684,7 +684,7 @@ void ElfLoaderUnwindSelfTest()
                         "unwind self-test: free-frame count dropped while APs are online — "
                         "not a valid leak signal under SMP, frames lost",
                         before - after);
-            KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, before - after);
+            KBP_PROBE_V(::duetos::debug::ProbeId::kElfUnwindSmpNoise, before - after);
             return;
         }
         SerialWrite("[elf-test] FAIL frame leak (");
