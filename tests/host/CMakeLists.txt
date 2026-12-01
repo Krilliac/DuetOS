@@ -2071,3 +2071,6 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
 )
 target_link_libraries(test_dbg_dnd_guiqueue_hardening PRIVATE Threads::Threads)
+
+# Phase 4 ACPI display backlight policy, snapping/stepping, and mock backend roundtrips.
+add_host_test(backlight_control)

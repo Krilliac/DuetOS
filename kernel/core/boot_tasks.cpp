@@ -36,6 +36,7 @@
 #include "drivers/input/ps2kbd.h"
 #include "drivers/input/ps2mouse.h"
 #include "drivers/net/net.h"
+#include "drivers/power/backlight.h"
 #include "drivers/usb/xhci.h"
 #include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/alt_tab_hud_core.h"
@@ -1861,6 +1862,43 @@ void KbdReaderTask(void*)
                 duetos::drivers::video::CursorShow();
             }
             duetos::drivers::video::CompositorUnlock();
+            continue;
+        }
+
+        // Ctrl+Alt+F5 (dim) / Ctrl+Alt+F6 (brighten) — hardware ACPI
+        // display backlight step. Runs ACPI AML outside CompositorLock()
+        // so firmware evaluation never nests under the compositor mutex,
+        // and reports honest status when ACPI _BCL is absent (e.g. QEMU).
+        if (ctrl && alt && !shift && (ev.code == kKeyF5 || ev.code == kKeyF6))
+        {
+            const bool up = (ev.code == kKeyF6);
+            duetos::u8 applied = duetos::drivers::power::kBacklightLevelUnknown;
+            const auto res = up ? duetos::drivers::power::BacklightStepUp(&applied)
+                                : duetos::drivers::power::BacklightStepDown(&applied);
+            char toast[64];
+            duetos::drivers::power::BacklightFormatActionMessage(res, applied, toast, sizeof(toast));
+            const auto kind = (res == duetos::drivers::power::BacklightOpResult::Ok)
+                                  ? duetos::drivers::video::NotifyKind::Info
+                                  : ((res == duetos::drivers::power::BacklightOpResult::Unavailable)
+                                         ? duetos::drivers::video::NotifyKind::Warning
+                                         : duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::CompositorLock();
+            duetos::drivers::video::NotifyShowKind(toast, kind);
+            const bool is_tty = (duetos::drivers::video::GetDisplayMode() == duetos::drivers::video::DisplayMode::Tty);
+            if (is_tty)
+            {
+                duetos::drivers::video::DesktopCompose(0x00000000, nullptr);
+            }
+            else
+            {
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+            }
+            duetos::drivers::video::CompositorUnlock();
+            SerialWrite("[ui] ");
+            SerialWrite(toast);
+            SerialWrite("\n");
             continue;
         }
 
