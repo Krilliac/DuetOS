@@ -1758,3 +1758,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/proc/credentials.cpp"
 )
 target_link_libraries(test_gdi_ipc_hwnd_hardening PRIVATE Threads::Threads)
+
+# Syscall capability gating, Vulkan memory/pool isolation, path traversal,
+# iovec overflow, registry fault-staging, and bounded disk path hardening.
+add_host_test(syscall_vk_win32_hardening)

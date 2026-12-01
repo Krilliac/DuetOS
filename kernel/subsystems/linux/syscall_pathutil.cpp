@@ -8,7 +8,7 @@
  *   CopyAndStripFatPath:   user pointer → kernel buffer + strip.
  *   AtFdCwdOnly:           the *at-family AT_FDCWD-only guard.
  *
- * These have no internal state and depend only on mm::CopyFromUser
+ * These have no internal state and depend only on mm::CopyFromUse
  * + serial logging, so they sit in their own TU rather than living
  * inside any per-domain handler file. Decls in syscall_internal.h.
  */
@@ -22,6 +22,25 @@
 
 namespace duetos::subsystems::linux::internal
 {
+
+bool HasDotDotSegment(const char* p)
+{
+    if (p == nullptr)
+        return true;
+    while (*p != '\0')
+    {
+        while (*p == '/' || *p == '\\')
+            ++p;
+        if (*p == '\0')
+            break;
+        const char* start = p;
+        while (*p != '\0' && *p != '/' && *p != '\\')
+            ++p;
+        if (static_cast<u64>(p - start) == 2u && start[0] == '.' && start[1] == '.')
+            return true;
+    }
+    return false;
+}
 
 const char* StripFatPrefix(const char* p)
 {
@@ -44,6 +63,11 @@ bool CopyAndStripFatPath(u64 user_path, char (&kbuf)[64], const char*& out_leaf)
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
     {
         KLOG_WARN("linux/pathutil", "CopyAndStripFatPath: path missing NUL terminator within buffer");
+        return false;
+    }
+    if (HasDotDotSegment(kbuf))
+    {
+        KLOG_WARN("linux/pathutil", "CopyAndStripFatPath: rejected '..' traversal component");
         return false;
     }
     out_leaf = StripFatPrefix(kbuf);

@@ -24,8 +24,10 @@
 #include "subsystems/win32/spawn_syscall.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/disk_path_policy.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/vfs.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -39,39 +41,20 @@ namespace duetos::subsystems::win32
 namespace
 {
 
-// Strip a "/disk/<idx>/" prefix; returns the volume index + a
-// pointer past the prefix on hit. Returns false on miss.
-bool ParseDiskPath(const char* path, u32& out_idx, const char*& out_rest)
+// Read a file's entire contents into a KMalloc'd buffer after enforcing
+// bounded disk-index parsing and caller mount visibility. Caller owns the
+// returned buffer and must KFree it. Returns nullptr on miss or jail violation.
+u8* ReadFileToHeap(const fs::RamfsNode* root, const char* path, u64& out_len)
 {
-    if (path == nullptr)
-        return false;
-    if (path[0] != '/' || path[1] != 'd' || path[2] != 'i' || path[3] != 's' || path[4] != 'k' || path[5] != '/')
-        return false;
-    const char* p = path + 6;
-    u32 idx = 0;
-    bool any = false;
-    while (*p >= '0' && *p <= '9')
-    {
-        idx = idx * 10 + static_cast<u32>(*p - '0');
-        any = true;
-        ++p;
-    }
-    if (!any)
-        return false;
-    if (*p != '/' && *p != '\0')
-        return false;
-    out_idx = idx;
-    out_rest = p;
-    return true;
-}
-
-// Read a file's entire contents into a KMalloc'd buffer. Caller
-// owns the buffer and must KFree it. Returns nullptr on miss.
-u8* ReadFileToHeap(const char* path, u64& out_len)
-{
+    if (root == nullptr)
+        return nullptr;
     u32 disk_idx = 0;
     const char* rest = nullptr;
-    if (!ParseDiskPath(path, disk_idx, rest))
+    if (!fs::ParseBoundedDiskPath(path, fs::fat32::kMaxVolumes, &disk_idx, &rest) || rest[0] != '/')
+        return nullptr;
+    char mount_point[16] = {};
+    if (!fs::VfsFormatDiskMountPoint(disk_idx, mount_point, sizeof(mount_point)) ||
+        !fs::VfsMountVisibleFromRoot(root, mount_point))
         return nullptr;
     const auto* v = fs::fat32::Fat32Volume(disk_idx);
     if (v == nullptr)
@@ -153,7 +136,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags)
         return -1;
 
     u64 file_len = 0;
-    u8* bytes = ReadFileToHeap(path, file_len);
+    u8* bytes = ReadFileToHeap(caller->root, path, file_len);
     if (bytes == nullptr)
     {
         arch::SerialWrite("[win32/spawn] read failed path=\"");
@@ -313,7 +296,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
     }
 
     // Pre-validate every supplied parent handle BEFORE spawning so
-    // a bad handle aborts cleanly (no half-spawned child to tear
+    // a bad handle aborts cleanly (no half-spawned child to tea
     // down). Pipe handles aren't refcounted yet — the retain only
     // happens after we know the child slot is reserved.
     if (have_bundle)
@@ -336,7 +319,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle)
     }
 
     u64 file_len = 0;
-    u8* bytes = ReadFileToHeap(path, file_len);
+    u8* bytes = ReadFileToHeap(caller->root, path, file_len);
     if (bytes == nullptr)
     {
         arch::SerialWrite("[win32/spawn-ex] read failed path=\"");

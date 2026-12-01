@@ -3032,10 +3032,12 @@
       "name": "SYS_WIN_SET_CURSOR",
       "status": "implemented",
       "authorization": {
-        "mode": "dynamic",
-        "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "mode": "static",
+        "capabilities": [
+          "kCapInput"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for cursor warping."
       },
       "object_rights": {
         "mode": "none",
@@ -3161,10 +3163,12 @@
       "name": "SYS_WIN_CLIP_SET_TEXT",
       "status": "implemented",
       "authorization": {
-        "mode": "dynamic",
-        "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "mode": "static",
+        "capabilities": [
+          "kCapInput"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for writing the global clipboard."
       },
       "object_rights": {
         "mode": "none",
@@ -3195,10 +3199,12 @@
       "name": "SYS_WIN_CLIP_GET_TEXT",
       "status": "implemented",
       "authorization": {
-        "mode": "dynamic",
-        "capabilities": [],
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "mode": "static",
+        "capabilities": [
+          "kCapInput"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for reading the global clipboard."
       },
       "object_rights": {
         "mode": "none",

@@ -3,6 +3,9 @@
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_spirv.h"
 
+#include "mm/address_space.h"
+#include "mm/frame_allocator.h"
+#include "sync/spinlock.h"
 #include "util/types.h"
 
 /*
@@ -51,9 +54,10 @@ struct Pool
     u32 created = 0;
     u32 destroyed = 0;
     u32 used_bitmap = 0; // bit N = slot N live
+    u64 owner_pid[kPoolCapacity] = {};
 };
 
-inline bool PoolAlloc(Pool& p, u32* slot_out)
+inline bool PoolAlloc(Pool& p, u32* slot_out, u64 owner_pid = 0)
 {
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
@@ -61,6 +65,7 @@ inline bool PoolAlloc(Pool& p, u32* slot_out)
         if ((p.used_bitmap & bit) == 0u)
         {
             p.used_bitmap |= bit;
+            p.owner_pid[i] = owner_pid;
             ++p.live;
             ++p.created;
             *slot_out = i;
@@ -78,6 +83,7 @@ inline bool PoolFree(Pool& p, u32 slot)
     if ((p.used_bitmap & bit) == 0u)
         return false;
     p.used_bitmap &= ~bit;
+    p.owner_pid[slot] = 0;
     --p.live;
     ++p.destroyed;
     return true;
@@ -88,6 +94,11 @@ inline bool PoolIsLive(const Pool& p, u32 slot)
     if (slot >= kPoolCapacity)
         return false;
     return (p.used_bitmap & (1u << slot)) != 0u;
+}
+
+inline bool PoolIsLiveForCaller(const Pool& p, u32 slot, u64 caller_pid)
+{
+    return PoolIsLive(p, slot) && (caller_pid == 0 || p.owner_pid[slot] == caller_pid);
 }
 
 inline constexpr u64 kInstanceBase = 0x1'0000;
@@ -155,6 +166,8 @@ struct ImageRecord
     // nullptr when no memory has been bound or the memory type
     // isn't host-visible.
     void* backing;
+    VkDeviceMemory bound_memory;
+    u64 backing_offset;
 };
 
 /// Bytes consumed per texel for each recognised DuetOS-internal
@@ -168,17 +181,19 @@ struct ShaderRecord
     u64 byte_size;
     ShaderModuleInfo info;
     // Owning copy of the SPIR-V word stream (we keep our own
-    // copy so the caller's pointer can go out of scope after
+    // copy so the caller's pointer can go out of scope afte
     // VkCreateShaderModule). Allocated via mm::KMalloc; freed by
     // VkDestroyShaderModule.
     u32* code_copy;
     u64 code_word_count;
     // Parsed program — also owned, lazily allocated when the
-    // module is first bound to a pipeline that the rasterizer
+    // module is first bound to a pipeline that the rasterize
     // can execute. nullptr if the module's structure doesn't
     // pass the v1 parser, in which case the rasterizer falls
     // back to the fixed-function path.
     spirv::Program* spirv_program;
+    u32 replay_pins;
+    bool pending_destroy;
 };
 
 struct BufferRecord
@@ -206,7 +221,20 @@ struct DeviceMemoryRecord
     void* host_ptr;
     u32 type_index;
     bool host_visible;
+    bool contiguous_frames_backed;
+    bool map_in_flight;
+    bool unmap_in_flight;
+    bool retiring;
     u32 map_count;
+    u32 replay_pins;
+    u64 generation;
+    mm::PhysAddr base_phys;
+    u64 page_count;
+    u64 charged_bytes;
+    mm::PhysAddr* frame_list;
+    mm::AddressSpace* mapped_as;
+    u64 user_mapped_va;
+    u64 owner_pid;
 };
 
 enum class CmdOp : u8
@@ -353,7 +381,7 @@ struct CmdBufferRecord
     CmdRecord ops[kCmdTapeCapacity];
 };
 
-/// Per-pipeline record. Today only tracks the bound shader
+/// Per-pipeline record. Today only tracks the bound shade
 /// handles so the rasterizer can find the SPIR-V Program at
 /// replay time. Future extensions: vertex input bindings,
 /// rasterization state, blend state — each layer lands here
@@ -492,8 +520,13 @@ struct QueueRecord
 };
 
 // -------------------------------------------------------------------
-// Per-kind storage.  Defined exactly once in graphics_vk.cpp.
+// Synchronization + per-kind storage. Defined once in graphics_vk.cpp.
 // -------------------------------------------------------------------
+
+extern sync::SpinLock g_vk_lock;
+u64 CurrentOwnerPid();
+bool SnapshotBufferRecord(VkBuffer buffer, u64 expected_owner_pid, BufferRecord* out);
+bool SnapshotImageRecord(VkImage image, u64 expected_owner_pid, ImageRecord* out);
 
 extern Pool g_instance_pool;
 extern Pool g_phys_pool;
@@ -584,7 +617,7 @@ extern u32 g_image_clear_pixels;
 // (per ExecuteEntryPoint call + per step) and in
 // graphics_vk_shaderraster.cpp (per draw routed through shaders).
 extern u32 g_spirv_programs_built;         // VkCreateShaderModule that produced a parseable Program
-extern u32 g_spirv_program_build_failures; // VkCreateShaderModule that rejected at the v1 parser
+extern u32 g_spirv_program_build_failures; // VkCreateShaderModule that rejected at the v1 parse
 extern u32 g_spirv_entry_point_executions; // total ExecuteEntryPoint successes
 extern u32 g_spirv_step_budget_exhausted;  // ExecuteEntryPoint runs that hit kStepBudget
 extern u32 g_shader_raster_draws_painted;  // ShaderRasterizeDraw calls that actually painted
@@ -701,10 +734,10 @@ enum class SamplerAddressMode : u8
 /// how out-of-range UV gets folded). `mode_u` selects the U-axis
 /// addressing mode; `mode_v` selects the V-axis mode (defaults
 /// to the same as U for legacy callers that don't care about the
-/// asymmetric case). Filtering is bilinear (the v0 sampler
+/// asymmetric case). Filtering is bilinear (the v0 sample
 /// doesn't expose a separate Vk_SAMPLER_FILTER_NEAREST option
 /// yet). Returns the packed BGRA8 word (0xAARRGGBB). Returns
-/// 0xFF000000 (opaque black) on any lookup failure — caller
+/// 0xFF000000 (opaque black) on any lookup failure — calle
 /// treats it as a fallback.
 /// `filter`: 0 = Nearest (single-texel fetch, no blend),
 /// 1 = Linear (bilinear blend). Default is Linear because the
@@ -716,22 +749,22 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits,
                      SamplerAddressMode mode_v = SamplerAddressMode::ClampToEdge, u8 filter = 1u);
 
 /// Look up the address-mode-U recorded by VkCreateSampler against
-/// a VkSampler handle. Returns `ClampToEdge` for handle == 0 or
+/// a VkSampler handle. Returns `ClampToEdge` for handle == 0 o
 /// an unrecognised handle so a binding without a sampler still
 /// produces a defined result.
 SamplerAddressMode SamplerAddressModeFor(u64 sampler_handle);
 
 /// V-axis counterpart of `SamplerAddressModeFor`. v0's
-/// `SamplerRecord` captures all three axes at VkCreateSampler
+/// `SamplerRecord` captures all three axes at VkCreateSample
 /// time; the executor reads U + V independently so a sampler with
 /// `(REPEAT, CLAMP_TO_EDGE)` produces tileable-X clamped-Y output
 /// (the right shape for a scrolling-strip background pattern).
 SamplerAddressMode SamplerAddressModeVFor(u64 sampler_handle);
 
 /// Return the magnification filter recorded by VkCreateSampler.
-/// 0 = Nearest (single-texel fetch, no blend), 1 = Linear
+/// 0 = Nearest (single-texel fetch, no blend), 1 = Linea
 /// (bilinear, the existing path). Used by `SampleImageRgba8` to
-/// pick the per-pixel sample shape. Falls back to Linear (1) for
+/// pick the per-pixel sample shape. Falls back to Linear (1) fo
 /// handle == 0 / unknown so a binding without a sampler keeps
 /// the previous filtered behaviour.
 u8 SamplerMagFilterFor(u64 sampler_handle);
@@ -747,7 +780,7 @@ u32 FetchTexelBgra8(u64 resource_handle, u32 x, u32 y);
 
 /// Unfiltered, integer-coordinate BGRA8 texel store to an image
 /// bound via descriptor. Used by the SPIR-V executor's
-/// OpImageWrite path. Silently no-ops on lookup failure or
+/// OpImageWrite path. Silently no-ops on lookup failure o
 /// out-of-bounds coordinate. Bit layout of `argb`: 0xAARRGGBB.
 void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb);
 
@@ -760,7 +793,7 @@ void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb);
 void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out_components[4]);
 
 /// Format-aware unfiltered texel store. Reads four Sf32 bit
-/// patterns from `in[4]` — (R, G, B, A) clamped to [0, 1] for
+/// patterns from `in[4]` — (R, G, B, A) clamped to [0, 1] fo
 /// UNORM formats; raw f32 for SFLOAT. Out-of-bounds coordinates
 /// drop the write silently per the Vulkan spec. Backing-format-
 /// dispatched: packs into the bytes_per_texel layout the image's
@@ -798,11 +831,11 @@ bool ShaderRasterizeDrawIndexed(const RasterState& st, u32 first_index, u32 inde
 /// Returns true if the bound pipeline carried an interpretable
 /// compute shader and at least one invocation ran. Returns false
 /// for graphics-only pipelines or when no shader is bound — the
-/// caller treats false as "no-op dispatch" (the cmd-buffer
+/// caller treats false as "no-op dispatch" (the cmd-buffe
 /// counter still bumps).
 ///
 /// Per-dispatch budget cap (kMaxInvocationsPerDispatch) bounds
-/// pathological 1024×1024×1024 dispatches; the CPU interpreter
+/// pathological 1024×1024×1024 dispatches; the CPU interprete
 /// would otherwise saturate for minutes.
 bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_count_y, u32 group_count_z);
 
@@ -810,7 +843,7 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
 ///
 /// Storage: 16-bit unorm depth, `width * height * 2` bytes, one
 /// entry per pixel. Lazily allocated by `DepthSurfaceGetOrAlloc`
-/// on the first Z-test draw and sized to the live framebuffer
+/// on the first Z-test draw and sized to the live framebuffe
 /// extent. Cleared to `0xFFFF` (far) on alloc.
 struct DepthSurface
 {
