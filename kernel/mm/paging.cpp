@@ -159,6 +159,15 @@ constexpr u64 kCetMsr_EndbrEn = 1ULL << 2; // enable IBT (endbr64 enforcement)
 
 inline void ReadCpuidLeaf7_0(u32& ebx_out, u32& ecx_out, u32& edx_out)
 {
+    u32 max_leaf = 0, cpuid_ebx = 0, cpuid_ecx = 0, cpuid_edx = 0;
+    asm volatile("cpuid" : "=a"(max_leaf), "=b"(cpuid_ebx), "=c"(cpuid_ecx), "=d"(cpuid_edx) : "a"(0u), "c"(0u));
+    if (max_leaf < 7)
+    {
+        ebx_out = 0;
+        ecx_out = 0;
+        edx_out = 0;
+        return;
+    }
     u32 eax = 7, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "+c"(ecx), "=b"(ebx), "=d"(edx));
     ebx_out = ebx;
@@ -1474,9 +1483,14 @@ void InstallBootStackGuard()
         if ((pd0_entry & kPagePresent) != 0 && (pd0_entry & kPageHugeOrPat) == 0)
         {
             u64* const pt = static_cast<u64*>(PhysToVirt(pd0_entry & kAddrMask));
+            const u64 text_start = reinterpret_cast<u64>(_text_start) & ~kPageMask;
+            const u64 text_end = (reinterpret_cast<u64>(_text_end) + kPageMask) & ~kPageMask;
             for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
             {
                 if ((pt[i1] & kPagePresent) == 0 || i1 == 8 || i1 == 9)
+                    continue;
+                const u64 va = kKernelVirtualBase + i1 * kPageSize;
+                if (va >= text_start && va < text_end)
                     continue;
                 pt[i1] |= kPageNoExecute;
             }

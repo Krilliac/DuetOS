@@ -305,7 +305,7 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     if ((prot & kProtExec) == 0)
         new_flags |= mm::kPageNoExecute;
 
-    // Two-pass: verify every target page is present and obeys W^X before
+    // Two-pass: verify every target page is present and obeys sticky W^X before
     // flipping any leaf PTE so a failing range cannot partially mutate state.
     for (u64 i = 0; i < pages; ++i)
     {
@@ -313,16 +313,22 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
         const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
         if ((pte & mm::kPagePresent) == 0)
             return kENOMEM;
-        if ((prot & kProtExec) != 0 && (pte & mm::kPageWritable) != 0)
+        if ((prot & kProtExec) != 0 && mm::UserPteEverWritable(pte))
         {
-            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mprotect: W->X transition refused -> EACCES", va);
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm",
+                         "mprotect: W->X / ever-writable->X refused -> EACCES", va);
             return kEACCES;
         }
     }
     for (u64 i = 0; i < pages; ++i)
     {
-        if (!mm::AddressSpaceProtectUserPage(p->as, addr + i * kPageSize, new_flags))
+        const u64 va = addr + i * kPageSize;
+        if (!mm::AddressSpaceProtectUserPage(p->as, va, new_flags))
+        {
+            if ((prot & kProtExec) != 0 && mm::UserPteEverWritable(mm::AddressSpaceProbePteRaw(p->as, va)))
+                return kEACCES;
             return kENOMEM;
+        }
     }
     return 0;
 }
