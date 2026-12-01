@@ -5,8 +5,9 @@
 > **Execution context:** Kernel — process context, polling-synchronous
 > block reads
 >
-> **Maturity:** Read-only — probe + USA fixup + $I30 root enumeration +
-> $DATA reads (resident + single-run non-resident)
+> **Maturity:** Read-only — probe + USA fixup + $I30 B-tree VCN descent
+> ($INDEX_ROOT + $INDEX_ALLOCATION + resident/non-resident $BITMAP) +
+> multi-run/sparse streaming $DATA reads
 
 ## Overview
 
@@ -42,41 +43,35 @@ filter.
   `$MFTMirr`, `$LogFile`, `$Volume`, `$AttrDef`, `.` (root dir),
   `$Bitmap`, `$Boot`, `$BadClus`, `$Secure`, `$UpCase`, `$Extend`,
   … — validating the `'FILE'` magic and decoding `$FILE_NAME`.
-- **Root-directory enumeration.** `NtfsEnumerateRoot` /
-  `NtfsFindInRoot` (`ntfs.cpp:413`) walk the root dir's `$I30`
-  `$INDEX_ROOT` index and decode each entry.
+- **Root- and sub-directory enumeration & B-tree lookup.** `NtfsEnumerateDir` /
+  `NtfsFindInDir` (`ntfs.cpp`) walk `$I30` `$INDEX_ROOT` and non-resident
+  `$INDEX_ALLOCATION` INDX blocks (up to `kMaxIndexRuns = 64` runs,
+  run-straddling block reads, USA fixups, and both resident and non-resident
+  `$BITMAP` gating). `NtfsFindInDir` performs O(log n) B-tree VCN sub-node
+  descent (capped at `kMaxIndexBTreeDepth = 16`, cycle-guarded, self-VCN
+  verified) with a bounded fallback for flat synthetic indexes.
 - **File-data reads.** `NtfsResolveData` + `NtfsReadFile`
-  (`ntfs.h:166`) resolve and read a regular file's `$DATA` —
-  resident values, plus a single-run non-resident value via the
-  Rust runlist decoder.
+  (`ntfs.h`) resolve and stream regular-file `$DATA` — resident values, plus
+  multi-run and sparse non-resident streams of arbitrary size (up to
+  `kMaxDataRuns = 32` runs, zero-filling sparse holes and uninitialized tails
+  past `initialized_size`). Compressed and encrypted streams are rejected
+  fail-closed.
 - **Per-volume registry.** Up to `kMaxVolumes = 8` volumes; look
   up by index via `NtfsVolumeByIndex`.
 
-## Known Limits / GAPs
+## Known Limits / Out of Scope
 
-- **Linear `$INDEX_ALLOCATION` scan, no b-tree descent.** Large
-  directories (index spilled into a non-resident
-  `$INDEX_ALLOCATION`) are walked since 2026-06-10: the runlist is
-  decoded (multi-run), `$BITMAP` gates which INDX blocks are read,
-  each block gets the "INDX" signature check + USA fixups (same
-  helper as FILE records), and entries stream through the shared
-  walker. The scan is a bounded LINEAR pass over allocated blocks
-  (cap `kMaxIndexBlocks = 16` runs / 256 blocks) — VCN b-tree
-  descent (O(log n) lookups) is the remaining GAP, marked in
-  `ntfs.cpp`. Boot-gated by the `[ntfs-selftest]` 105-entry,
-  2-run, bitmap-gated fixture (incl. a ghost block negative).
-- **Single-run non-resident `$DATA` only.** `ntfs.cpp:548` — the
-  non-resident reader follows only the FIRST data run, and
-  `ntfs.cpp:542` rejects a run larger than the single scratch
-  buffer. Resident values and one-run files read fully.
 - **No write path.** NTFS write is a multi-year project; we are
   not committing to it. Read-only NTFS for data import is the
   bar.
 - **No reparse-point handling** (junction points, symlinks).
 - **No alternate data streams** (`file.txt:hidden`).
-- **No compressed / sparse / encrypted attributes;** no $LogFile
-  replay; no USN journal.
-- **No EFS** (Encrypted File System).
+- **No compressed / encrypted `$DATA` streams** (rejected fail-closed);
+  no `$LogFile` replay; no USN journal; no EFS.
+- **Run/index bounds:** `$DATA` decodes up to `kMaxDataRuns = 32` runs,
+  `$INDEX_ALLOCATION` decodes up to `kMaxIndexRuns = 64` runs with index
+  blocks up to `kMaxIndexBlockSize = 8192` bytes, and non-resident `$BITMAP`
+  loads up to `kMaxIndexBitmapBytes = 512` bytes (4096 blocks).
 
 ## Capability / Privilege Surface
 
