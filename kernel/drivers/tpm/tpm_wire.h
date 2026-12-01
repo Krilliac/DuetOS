@@ -137,9 +137,39 @@ inline constexpr u32 kMaxResponseBytes = 1280;
 // data. Keeps every buffer in this path stack-sized.
 inline constexpr u32 kMaxSealedSecretBytes = 128;
 
+// Maximum TPM2B_PRIVATE / TPM2B_PUBLIC payload sizes for a sealed object.
+inline constexpr u32 kMaxPrivateBlobBytes = 512;
+inline constexpr u32 kMaxPublicBlobBytes = 256;
+
+// Minimum nonceCaller length required by TPM2_StartAuthSession (Part 3 §11.1).
+inline constexpr u16 kMinNonceBytes = 16;
+
 // PCR count for a TPM 2.0 platform profile: PCR 0..23.
 inline constexpr u32 kPcrCount = 24;
 inline constexpr u32 kPcrSelectBytes = 3; // ceil(24 / 8)
+inline constexpr u32 kPcrSelectionWireBytes = 4 + 2 + 1 + kPcrSelectBytes;
+
+// ---------------------------------------------------------------------------
+// Object attributes (TPMA_OBJECT, TPM 2.0 Part 2 §8.3)
+// ---------------------------------------------------------------------------
+
+inline constexpr u32 kObjFixedTpm = 1u << 1;
+inline constexpr u32 kObjFixedParent = 1u << 4;
+inline constexpr u32 kObjSensitiveDataOrigin = 1u << 5;
+inline constexpr u32 kObjUserWithAuth = 1u << 6;
+inline constexpr u32 kObjAdminWithPolicy = 1u << 7;
+inline constexpr u32 kObjNoDa = 1u << 10;
+inline constexpr u32 kObjRestricted = 1u << 16;
+inline constexpr u32 kObjDecrypt = 1u << 17;
+
+// Standard ECC NIST P-256 Storage Root Key (SRK) primary attributes.
+inline constexpr u32 kSrkObjectAttributes = kObjFixedTpm | kObjFixedParent | kObjSensitiveDataOrigin |
+                                            kObjUserWithAuth | kObjNoDa | kObjRestricted | kObjDecrypt;
+
+// PCR-policy-bound sealed data attributes.
+// Note: `kObjUserWithAuth` is deliberately omitted so password auth
+// (`TPM_RS_PW`) can never bypass the PCR policy on `TPM2_Unseal`.
+inline constexpr u32 kSealedObjectAttributes = kObjFixedTpm | kObjFixedParent | kObjNoDa;
 
 // ---------------------------------------------------------------------------
 // Command codes (TPM_CC) — THE ALLOW-LIST
@@ -219,7 +249,7 @@ class Writer
 
     constexpr void U8(u8 v)
     {
-        if (m_len + 1 > m_cap)
+        if (m_buf == nullptr || m_len >= m_cap || (m_cap - m_len) < 1)
         {
             m_overflow = true;
             return;
@@ -260,7 +290,7 @@ class Writer
     /// Patch the commandSize field once the body length is known.
     constexpr void PatchU32At(u32 offset, u32 v)
     {
-        if (offset + 4 > m_len)
+        if (m_buf == nullptr || offset > m_len || (m_len - offset) < 4)
         {
             m_overflow = true;
             return;
@@ -269,6 +299,31 @@ class Writer
         m_buf[offset + 1] = static_cast<u8>(v >> 16);
         m_buf[offset + 2] = static_cast<u8>(v >> 8);
         m_buf[offset + 3] = static_cast<u8>(v);
+    }
+
+    /// Reserve a u16 size prefix for a composite TPM2B_* structure and
+    /// return its offset for `EndSize16`.
+    constexpr u32 BeginSize16()
+    {
+        const u32 offset = m_len;
+        U16(0);
+        return offset;
+    }
+
+    /// Back-patch a u16 size prefix reserved by `BeginSize16` with the
+    /// number of bytes written after it.
+    constexpr void EndSize16(u32 size_offset)
+    {
+        if (m_overflow)
+            return;
+        if (m_buf == nullptr || m_len < size_offset + 2 || (m_len - size_offset - 2) > 0xFFFFu)
+        {
+            m_overflow = true;
+            return;
+        }
+        const u16 inner = static_cast<u16>(m_len - size_offset - 2);
+        m_buf[size_offset + 0] = static_cast<u8>(inner >> 8);
+        m_buf[size_offset + 1] = static_cast<u8>(inner);
     }
 
     constexpr u32 Length() const { return m_len; }
@@ -288,7 +343,7 @@ class Reader
 
     constexpr u8 U8()
     {
-        if (m_pos + 1 > m_len)
+        if (m_buf == nullptr || m_pos >= m_len)
         {
             m_overflow = true;
             return 0;
@@ -314,7 +369,7 @@ class Reader
     /// the source is short or the destination cannot hold them.
     constexpr bool Bytes(u8* out, u32 length, u32 out_capacity)
     {
-        if (out == nullptr || length > out_capacity || m_pos + length > m_len)
+        if (out == nullptr || m_buf == nullptr || m_pos > m_len || length > out_capacity || length > (m_len - m_pos))
         {
             m_overflow = true;
             return false;
@@ -342,13 +397,22 @@ class Reader
     /// Advance past `count` bytes without copying them.
     constexpr bool Skip(u32 count)
     {
-        if (m_pos + count > m_len)
+        if (m_pos > m_len || count > (m_len - m_pos))
         {
             m_overflow = true;
             return false;
         }
         m_pos += count;
         return true;
+    }
+
+    /// Skip a TPM2B length-prefixed field safely.
+    constexpr bool Skip2B()
+    {
+        const u16 length = U16();
+        if (m_overflow)
+            return false;
+        return Skip(length);
     }
 
     constexpr u32 Position() const { return m_pos; }
@@ -481,6 +545,171 @@ inline constexpr u32 BuildFlushContext(u8* out, u32 capacity, u32 handle)
     return FinishCommand(w);
 }
 
+/// TPM2_StartAuthSession (unsalted, unbound, SHA-256, null symmetric).
+/// `session_type` must be kSeHmac, kSePolicy, or kSeTrial; `nonce_len`
+/// must be in [kMinNonceBytes, kSha256DigestSize].
+inline constexpr u32 BuildStartAuthSession(u8* out, u32 capacity, u8 session_type, const u8* nonce_caller,
+                                           u16 nonce_len)
+{
+    if (session_type != kSeHmac && session_type != kSePolicy && session_type != kSeTrial)
+        return 0;
+    if (nonce_caller == nullptr || nonce_len < kMinNonceBytes || nonce_len > kSha256DigestSize)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStNoSessions, kCcStartAuthSession);
+    w.U32(kRhNull); // tpmKey (unsalted)
+    w.U32(kRhNull); // bind (unbound)
+    w.Buffer2B(nonce_caller, nonce_len);
+    w.U16(0);           // encryptedSalt (empty)
+    w.U8(session_type); // sessionType
+    w.U16(kAlgNull);    // TPMT_SYM_DEF.algorithm = TPM_ALG_NULL
+    w.U16(kAlgSha256);  // authHash
+    return FinishCommand(w);
+}
+
+/// TPM2_PolicyPCR over the SHA-256 PCR bank.
+/// Either `pcr_digest == nullptr && pcr_digest_len == 0` (live chip PCRs)
+/// or `pcr_digest != nullptr && pcr_digest_len == kSha256DigestSize`
+/// (explicit digest for trial policy computation).
+inline constexpr u32 BuildPolicyPcr(u8* out, u32 capacity, u32 policy_session, u32 pcr_mask, const u8* pcr_digest,
+                                    u16 pcr_digest_len)
+{
+    if (policy_session == 0 || pcr_mask == 0 || (pcr_mask >> kPcrCount) != 0)
+        return 0;
+    const bool empty_digest = (pcr_digest == nullptr && pcr_digest_len == 0);
+    const bool full_digest = (pcr_digest != nullptr && pcr_digest_len == kSha256DigestSize);
+    if (!empty_digest && !full_digest)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStNoSessions, kCcPolicyPcr);
+    w.U32(policy_session);
+    w.Buffer2B(pcr_digest, pcr_digest_len);
+    WritePcrSelection(w, pcr_mask);
+    return FinishCommand(w);
+}
+
+/// TPM2_PolicyGetDigest for an active policy/trial session.
+inline constexpr u32 BuildPolicyGetDigest(u8* out, u32 capacity, u32 policy_session)
+{
+    if (policy_session == 0)
+        return 0;
+    Writer w(out, capacity);
+    BeginCommand(w, kStNoSessions, kCcPolicyGetDigest);
+    w.U32(policy_session);
+    return FinishCommand(w);
+}
+
+/// TPM2_CreatePrimary: ECC NIST P-256 Storage Root Key (SRK) template
+/// under `primary_handle` (normally kRhOwner) with empty password auth.
+inline constexpr u32 BuildCreatePrimary(u8* out, u32 capacity, u32 primary_handle = kRhOwner)
+{
+    if (primary_handle == 0)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStSessions, kCcCreatePrimary);
+    w.U32(primary_handle);
+    WritePasswordAuth(w);
+
+    // inSensitive: TPM2B_SENSITIVE_CREATE { userAuth="", data="" }
+    const u32 sens_off = w.BeginSize16();
+    w.U16(0); // userAuth
+    w.U16(0); // data
+    w.EndSize16(sens_off);
+
+    // inPublic: TPM2B_PUBLIC (ECC NIST P-256 restricted decrypt storage parent)
+    const u32 pub_off = w.BeginSize16();
+    w.U16(kAlgEcc);
+    w.U16(kAlgSha256);
+    w.U32(kSrkObjectAttributes);
+    w.U16(0);        // authPolicy (empty)
+    w.U16(kAlgAes);  // symmetric.algorithm
+    w.U16(128);      // symmetric.keyBits.aes
+    w.U16(kAlgCfb);  // symmetric.mode.aes
+    w.U16(kAlgNull); // scheme.scheme
+    w.U16(kEccNistP256);
+    w.U16(kAlgNull); // kdf.scheme
+    w.U16(0);        // unique.x
+    w.U16(0);        // unique.y
+    w.EndSize16(pub_off);
+
+    w.U16(0); // outsideInfo
+    w.U32(0); // creationPCR (empty TPML_PCR_SELECTION)
+    return FinishCommand(w);
+}
+
+/// TPM2_Create for a PCR-policy-bound sealed data object
+/// (`TPM_ALG_KEYEDHASH` with `TPM_ALG_NULL` scheme).
+/// Requires a non-empty secret <= kMaxSealedSecretBytes and a 32-byte
+/// `auth_policy` digest; `userWithAuth` is cleared so password auth can
+/// never bypass the PCR policy.
+inline constexpr u32 BuildCreateSealed(u8* out, u32 capacity, u32 parent_handle, const u8* secret, u16 secret_len,
+                                       const u8 auth_policy[kSha256DigestSize])
+{
+    if (parent_handle == 0 || secret == nullptr || secret_len == 0 || secret_len > kMaxSealedSecretBytes ||
+        auth_policy == nullptr)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStSessions, kCcCreate);
+    w.U32(parent_handle);
+    WritePasswordAuth(w);
+
+    // inSensitive: TPM2B_SENSITIVE_CREATE
+    const u32 sens_off = w.BeginSize16();
+    w.U16(0); // userAuth (empty; policy-authorized on unseal)
+    w.Buffer2B(secret, secret_len);
+    w.EndSize16(sens_off);
+
+    // inPublic: TPM2B_PUBLIC (KEYEDHASH sealed object)
+    const u32 pub_off = w.BeginSize16();
+    w.U16(kAlgKeyedHash);
+    w.U16(kAlgSha256);
+    w.U32(kSealedObjectAttributes);
+    w.Buffer2B(auth_policy, kSha256DigestSize);
+    w.U16(kAlgNull); // TPMS_KEYEDHASH_PARMS.scheme = TPM_ALG_NULL (sealed data)
+    w.U16(0);        // unique (TPM2B_DIGEST, empty on create)
+    w.EndSize16(pub_off);
+
+    w.U16(0); // outsideInfo
+    w.U32(0); // creationPCR
+    return FinishCommand(w);
+}
+
+/// TPM2_Load: load a sealed child object under `parent_handle`.
+inline constexpr u32 BuildLoad(u8* out, u32 capacity, u32 parent_handle, const u8* in_private, u16 private_len,
+                               const u8* in_public, u16 public_len)
+{
+    if (parent_handle == 0 || in_private == nullptr || private_len == 0 || private_len > kMaxPrivateBlobBytes ||
+        in_public == nullptr || public_len == 0 || public_len > kMaxPublicBlobBytes)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStSessions, kCcLoad);
+    w.U32(parent_handle);
+    WritePasswordAuth(w);
+    w.Buffer2B(in_private, private_len);
+    w.Buffer2B(in_public, public_len);
+    return FinishCommand(w);
+}
+
+/// TPM2_Unseal authorized strictly by a live policy session handle.
+/// Refuses `kRsPw` so callers cannot accidentally attempt password auth
+/// on a policy-bound object.
+inline constexpr u32 BuildUnseal(u8* out, u32 capacity, u32 item_handle, u32 policy_session)
+{
+    if (item_handle == 0 || policy_session == 0 || policy_session == kRsPw)
+        return 0;
+
+    Writer w(out, capacity);
+    BeginCommand(w, kStSessions, kCcUnseal);
+    w.U32(item_handle);
+    WritePolicyAuth(w, policy_session);
+    return FinishCommand(w);
+}
+
 // ---------------------------------------------------------------------------
 // Response parsing
 // ---------------------------------------------------------------------------
@@ -564,6 +793,224 @@ inline constexpr bool ParsePcrReadSingle(const u8* data, u32 length, u8* out_dig
 
     if (out_update_counter != nullptr)
         *out_update_counter = update_counter;
+    return true;
+}
+
+/// Parse a bare 10-byte `TPM_ST_NO_SESSIONS` success response (e.g.
+/// TPM2_PolicyPCR, TPM2_FlushContext).
+inline constexpr bool ParseEmptySuccess(const u8* data, u32 length)
+{
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    return header.valid && header.tag == kStNoSessions && header.code == kRcSuccess &&
+           header.size == kResponseHeaderSize;
+}
+
+inline constexpr bool ParsePolicyPcr(const u8* data, u32 length)
+{
+    return ParseEmptySuccess(data, length);
+}
+
+inline constexpr bool ParseFlushContext(const u8* data, u32 length)
+{
+    return ParseEmptySuccess(data, length);
+}
+
+/// Parse TPM2_StartAuthSession response: sessionHandle + nonceTPM.
+inline constexpr bool ParseStartAuthSession(const u8* data, u32 length, u32* out_session_handle,
+                                            u8* out_nonce_tpm = nullptr, u32 out_nonce_cap = 0,
+                                            u16* out_nonce_len = nullptr)
+{
+    if (out_session_handle == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStNoSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    const u32 handle = r.U32();
+    const u16 nonce_len = r.U16();
+    if (r.Overflowed())
+        return false;
+
+    if (out_nonce_tpm != nullptr)
+    {
+        if (!r.Bytes(out_nonce_tpm, nonce_len, out_nonce_cap))
+            return false;
+    }
+    else
+    {
+        if (!r.Skip(nonce_len))
+            return false;
+    }
+
+    if (r.Overflowed() || r.Remaining() != 0)
+        return false;
+
+    *out_session_handle = handle;
+    if (out_nonce_len != nullptr)
+        *out_nonce_len = nonce_len;
+    return true;
+}
+
+/// Parse TPM2_PolicyGetDigest response: exact 32-byte SHA-256 policyDigest.
+inline constexpr bool ParsePolicyGetDigest(const u8* data, u32 length, u8 out_digest[kSha256DigestSize])
+{
+    if (out_digest == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStNoSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    u16 digest_len = 0;
+    if (!r.Buffer2B(out_digest, kSha256DigestSize, &digest_len))
+        return false;
+    return digest_len == kSha256DigestSize && !r.Overflowed() && r.Remaining() == 0;
+}
+
+/// Parse TPM2_CreatePrimary response: validates the bounded paramete
+/// area (`outPublic`, `creationData`, `creationHash`, `creationTicket`,
+/// `name`) and returns `objectHandle`.
+inline constexpr bool ParseCreatePrimary(const u8* data, u32 length, u32* out_object_handle)
+{
+    if (out_object_handle == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    const u32 handle = r.U32();
+    const u32 param_size = r.U32();
+    if (r.Overflowed() || param_size > r.Remaining())
+        return false;
+
+    Reader pr(data + r.Position(), param_size);
+    if (!pr.Skip2B() || !pr.Skip2B() || !pr.Skip2B()) // outPublic, creationData, creationHash
+        return false;
+    (void)pr.U16();   // creationTicket.tag
+    (void)pr.U32();   // creationTicket.hierarchy
+    if (!pr.Skip2B()) // creationTicket.digest
+        return false;
+    if (!pr.Skip2B()) // name
+        return false;
+    if (pr.Overflowed() || pr.Remaining() != 0)
+        return false;
+    if (!r.Skip(param_size))
+        return false;
+
+    *out_object_handle = handle;
+    return true;
+}
+
+/// Parse TPM2_Create response: extracts `outPrivate` and `outPublic`
+/// inside `parameterSize` and validates trailing creation metadata.
+inline constexpr bool ParseCreate(const u8* data, u32 length, u8* out_private, u32 priv_cap, u16* out_private_len,
+                                  u8* out_public, u32 pub_cap, u16* out_public_len)
+{
+    if (out_private == nullptr || out_private_len == nullptr || out_public == nullptr || out_public_len == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    const u32 param_size = r.U32();
+    if (r.Overflowed() || param_size > r.Remaining())
+        return false;
+
+    Reader pr(data + r.Position(), param_size);
+    u16 priv_len = 0;
+    u16 pub_len = 0;
+    if (!pr.Buffer2B(out_private, priv_cap, &priv_len))
+        return false;
+    if (!pr.Buffer2B(out_public, pub_cap, &pub_len))
+        return false;
+    if (!pr.Skip2B() || !pr.Skip2B()) // creationData, creationHash
+        return false;
+    (void)pr.U16();   // creationTicket.tag
+    (void)pr.U32();   // creationTicket.hierarchy
+    if (!pr.Skip2B()) // creationTicket.digest
+        return false;
+    if (pr.Overflowed() || pr.Remaining() != 0)
+        return false;
+    if (!r.Skip(param_size))
+        return false;
+
+    *out_private_len = priv_len;
+    *out_public_len = pub_len;
+    return true;
+}
+
+/// Parse TPM2_Load response: extracts `objectHandle` and validates the
+/// bounded `name` parameter.
+inline constexpr bool ParseLoad(const u8* data, u32 length, u32* out_object_handle)
+{
+    if (out_object_handle == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    const u32 handle = r.U32();
+    const u32 param_size = r.U32();
+    if (r.Overflowed() || param_size > r.Remaining())
+        return false;
+
+    Reader pr(data + r.Position(), param_size);
+    if (!pr.Skip2B() || pr.Overflowed() || pr.Remaining() != 0)
+        return false;
+    if (!r.Skip(param_size))
+        return false;
+
+    *out_object_handle = handle;
+    return true;
+}
+
+/// Parse TPM2_Unseal response: extracts `outData` (`TPM2B_SENSITIVE_DATA`)
+/// strictly within `parameterSize` and `secret_cap`.
+inline constexpr bool ParseUnseal(const u8* data, u32 length, u8* out_secret, u32 secret_cap, u16* out_secret_len)
+{
+    if (out_secret == nullptr || out_secret_len == nullptr)
+        return false;
+    const ResponseHeader header = ParseResponseHeader(data, length);
+    if (!header.valid || header.tag != kStSessions || header.code != kRcSuccess)
+        return false;
+
+    Reader r(data, header.size);
+    if (!r.Skip(kResponseHeaderSize))
+        return false;
+
+    const u32 param_size = r.U32();
+    if (r.Overflowed() || param_size > r.Remaining())
+        return false;
+
+    Reader pr(data + r.Position(), param_size);
+    u16 secret_len = 0;
+    if (!pr.Buffer2B(out_secret, secret_cap, &secret_len))
+        return false;
+    if (pr.Overflowed() || pr.Remaining() != 0)
+        return false;
+    if (!r.Skip(param_size))
+        return false;
+
+    *out_secret_len = secret_len;
     return true;
 }
 

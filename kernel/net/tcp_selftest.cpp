@@ -731,6 +731,127 @@ bool TestEcnDataPlane()
     return true;
 }
 
+// RFC 793 §3.9 / RFC 9293 §3.10.7.4 segment acceptability gating for ECN.
+// Out-of-window sequence numbers or out-of-window ACKs must not halve
+// cwnd or latch peer_ce_pending; valid in-window segments with valid ACKs do.
+bool TestEcnAcceptability()
+{
+    using namespace internal;
+    auto flags = sync::SpinLockAcquire(g_tcb_lock);
+    const u32 slot = AllocSlot();
+    if (slot == kTcbCap)
+    {
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+    Tcb& t = g_tcbs[slot];
+    ResetTcbStorage(t);
+    t.in_use = true;
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
+    if (!AllocTcbBuffers(t))
+    {
+        flags = sync::SpinLockAcquire(g_tcb_lock);
+        ResetTcbStorage(t);
+        sync::SpinLockRelease(g_tcb_lock, flags);
+        return false;
+    }
+
+    auto make_seg = [](u8(&seg)[20], u32 seg_seq, u32 seg_ack, u8 seg_flags)
+    {
+        for (u32 i = 0; i < 20; ++i)
+            seg[i] = 0;
+        seg[0] = 0x00;
+        seg[1] = 80;
+        seg[2] = 0x1F;
+        seg[3] = 0x90;
+        seg[4] = u8(seg_seq >> 24);
+        seg[5] = u8(seg_seq >> 16);
+        seg[6] = u8(seg_seq >> 8);
+        seg[7] = u8(seg_seq);
+        seg[8] = u8(seg_ack >> 24);
+        seg[9] = u8(seg_ack >> 16);
+        seg[10] = u8(seg_ack >> 8);
+        seg[11] = u8(seg_ack);
+        seg[12] = 0x50;
+        seg[13] = seg_flags;
+        seg[14] = 0xFF;
+        seg[15] = 0xFF;
+    };
+
+    u8 seg[20]{};
+    const MacAddress peer_mac{{0x52, 0x54, 0, 0, 0, 1}};
+    const Ipv4Address peer_ip{{10, 0, 0, 2}};
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    t.initializing = false;
+    t.state = State::Established;
+    t.ecn_ok = true;
+    t.mss_send = 1000;
+    t.cwnd = 10000;
+    t.ssthresh = 0x7FFFFFFFu;
+    t.snd_una = 5000;
+    t.snd_nxt = 9000;
+    t.ecn_react_seq = 5000;
+    t.rcv_nxt = 1000;
+    t.rcv_wnd = 4096;
+    t.cubic.enabled = false;
+
+    bool ok = true;
+    // Boundary checks on SegmentSeqAcceptable (including wraparound + zero window).
+    if (!SegmentSeqAcceptable(t, 1000, 0, kFlagAck) || !SegmentSeqAcceptable(t, 1000 + 4095, 0, kFlagAck) ||
+        SegmentSeqAcceptable(t, 1000 + 4096, 0, kFlagAck) || SegmentSeqAcceptable(t, 999, 0, kFlagAck) ||
+        !SegmentSeqAcceptable(t, 995, 10, kFlagAck))
+    {
+        ok = false;
+    }
+    t.rcv_wnd = 0;
+    if (!SegmentSeqAcceptable(t, 1000, 0, kFlagAck) || SegmentSeqAcceptable(t, 1001, 0, kFlagAck) ||
+        SegmentSeqAcceptable(t, 1000, 1, kFlagAck))
+    {
+        ok = false;
+    }
+    t.rcv_wnd = 4096;
+
+    // Out-of-window seq with valid ack == snd_una must NOT trigger ECN.
+    if (ok)
+    {
+        make_seg(seg, 1000 + 4096, 5000, u8(kFlagAck | kFlagEce));
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        if (t.cwnd != 10000 || t.peer_ce_pending)
+            ok = false;
+    }
+
+    // In-window seq with out-of-window ack must NOT trigger ECN.
+    if (ok)
+    {
+        make_seg(seg, 1000, 9001, u8(kFlagAck | kFlagEce));
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        if (t.cwnd != 10000 || t.peer_ce_pending)
+            ok = false;
+    }
+
+    // In-window seq + valid ack DOES trigger CE->peer_ce_pending and ECE->cwnd/2.
+    if (ok)
+    {
+        make_seg(seg, 1000, 5000, u8(kFlagAck | kFlagEce));
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), /*ip_ce=*/true);
+        if (t.cwnd != 5000 || !t.peer_ce_pending || !t.sent_cwr)
+            ok = false;
+    }
+
+    t.initializing = true;
+    sync::SpinLockRelease(g_tcb_lock, flags);
+
+    FreeTcbBuffers(t);
+
+    flags = sync::SpinLockAcquire(g_tcb_lock);
+    ResetTcbStorage(t);
+    sync::SpinLockRelease(g_tcb_lock, flags);
+    return ok;
+}
+
 bool TestEcnSynFlags()
 {
     using namespace internal;
@@ -990,10 +1111,10 @@ void SelfTest()
     bool all_ok = true;
 
     // Table-touching sub-tests (TestIdEncodeDecode, TestBucketRoundTrip,
-    // TestSynBacklogAccounting, TestReassembly) acquire g_tcb_lock internally
-    // and reserve free slots via AllocSlot() so they remain SMP-safe even
-    // after NetStackInit()/tcp-timer and APs are live. All EmitPass/EmitFail
-    // serial output runs strictly outside g_tcb_lock.
+    // TestSynBacklogAccounting, TestReassembly, TestEcnAcceptability) acquire
+    // g_tcb_lock internally and reserve free slots via AllocSlot() so they
+    // remain SMP-safe even after NetStackInit()/tcp-timer and APs are live.
+    // All EmitPass/EmitFail serial output runs strictly outside g_tcb_lock.
     if (!TestIdEncodeDecode())
     {
         EmitFail("id encode/decode");
@@ -1060,6 +1181,11 @@ void SelfTest()
     else
     {
         EmitFail("rfc3168 ecn data plane");
+        all_ok = false;
+    }
+    if (!TestEcnAcceptability())
+    {
+        EmitFail("rfc3168 ecn acceptability");
         all_ok = false;
     }
     if (!TestPersistTimer())

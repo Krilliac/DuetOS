@@ -174,7 +174,12 @@ reaction to once per window of data, and the next outbound data
 segment announces CWR. Outbound data segments carry ECT(0) in the IP
 TOS ECN field; an inbound CE mark schedules the ECE echo on every
 ACK until the peer's CWR arrives. AccECN (RFC 9768) is deliberately
-not implemented — classic feedback only.
+not implemented — classic feedback only. Inbound ECN reactions
+(`peer_ce_pending`, CWR retirement, and `EcnOnEce`) are gated behind
+both the RFC 793 §3.9 / RFC 9293 §3.10.7.4 sequence-number
+acceptability check (`SegmentSeqAcceptable`) and `AckInWindow` so
+spoofed out-of-window ECE/CE segments cannot collapse `cwnd` or forge
+ECE-echo obligations.
 
 ## Out-of-order reassembly
 

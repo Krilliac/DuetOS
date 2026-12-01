@@ -86,6 +86,17 @@ constexpr bool ParseHexDigest(const char* s, u64 len, u8 out[kImageDigestBytes])
     return true;
 }
 
+/// Strict exact-length variant of `ParseHexDigest`. Requires
+/// `len == kImageDigestHexChars`, rejecting trailing garbage even if
+/// byte 64 is non-hex (e.g. `<64hex>oops`). Callers that have already
+/// isolated a field or line should use this form.
+constexpr bool ParseExactHexDigest(const char* s, u64 len, u8 out[kImageDigestBytes])
+{
+    if (len != kImageDigestHexChars)
+        return false;
+    return ParseHexDigest(s, len, out);
+}
+
 /// Render a digest as `kImageDigestHexChars` lowercase hex
 /// characters. Does NOT NUL-terminate — callers that want a C
 /// string size the buffer at kImageDigestHexChars + 1 and set the
