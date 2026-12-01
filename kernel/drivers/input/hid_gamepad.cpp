@@ -129,12 +129,12 @@ i16 ScaleAxis(i32 value, i32 lo, i32 hi)
 {
     if (lo >= hi)
         return 0;
-    // Center the value around zero
-    i32 range = hi - lo;
-    i32 mid = lo + range / 2;
-    i32 centered = value - mid;
-    // Scale to [-32768, 32767]
-    i64 scaled = (static_cast<i64>(centered) * 65535) / range;
+    // Perform range/centering math in i64 so extreme HID logical ranges
+    // (e.g. INT32_MIN..INT32_MAX) cannot trigger signed i32 UB.
+    const i64 range = static_cast<i64>(hi) - static_cast<i64>(lo);
+    const i64 mid = static_cast<i64>(lo) + range / 2;
+    const i64 centered = static_cast<i64>(value) - mid;
+    i64 scaled = (centered * 65535) / range;
     if (scaled < -32768)
         scaled = -32768;
     if (scaled > 32767)
@@ -153,9 +153,10 @@ u8 ScaleTrigger(i32 value, i32 lo, i32 hi)
         clamped = lo;
     if (clamped > hi)
         clamped = hi;
-    i32 range = hi - lo;
-    u32 scaled = static_cast<u32>((clamped - lo) * 255) / static_cast<u32>(range);
-    return static_cast<u8>(scaled);
+    const u64 range = static_cast<u64>(static_cast<i64>(hi) - static_cast<i64>(lo));
+    const u64 delta = static_cast<u64>(static_cast<i64>(clamped) - static_cast<i64>(lo));
+    const u64 scaled = (delta * 255ULL) / range;
+    return static_cast<u8>(scaled > 255 ? 255 : scaled);
 }
 
 // Map a hat switch value (0-7 = N,NE,E,SE,S,SW,W,NW; 8+ = centered)

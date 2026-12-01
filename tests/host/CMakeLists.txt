@@ -1517,3 +1517,10 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Pentest Audit #7 driver bounds, DMA teardown/quiesce, HPET math, and HID scaling.
+add_host_test(driver_dma_bounds)
+target_compile_definitions(test_driver_dma_bounds PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(test_driver_dma_bounds PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp"
+)

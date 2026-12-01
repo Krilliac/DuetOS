@@ -91,6 +91,11 @@ inline constexpr u32 kHdaRirbBytes = kHdaRirbEntries * 8;
 inline constexpr u32 kHdaBdlEntries = 256;
 inline constexpr u32 kHdaBdlBytes = kHdaBdlEntries * 16;
 
+inline constexpr bool HdaTeardownQuiesced(bool streams_halted, bool corb_rirb_halted, bool bus_master_disabled)
+{
+    return streams_halted && corb_rirb_halted && bus_master_disabled;
+}
+
 /// Bring up the controller's CORB / RIRB rings and walk every
 /// codec slot the controller's STATESTS reports. Returns Ok on
 /// success, Unsupported if a previous BringUp already ran.

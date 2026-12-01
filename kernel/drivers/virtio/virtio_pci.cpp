@@ -47,7 +47,7 @@ constinit u32 g_cap_cache_count = 0;
 volatile u8* MapCapRegion(pci::DeviceAddress addr, u8 bir, u32 offset, u32 length, u64* out_phys)
 {
     const pci::Bar bar = pci::PciReadBar(addr, bir);
-    if (bar.size == 0 || bar.is_io || u64(offset) + u64(length) > bar.size)
+    if (bar.is_io || !VirtioCapRangeValid(bar.size, offset, length))
         return nullptr;
     const u64 region_phys = bar.address + offset;
     *out_phys = region_phys;
@@ -171,22 +171,32 @@ VirtioPciLayout VirtioPciProbe(pci::DeviceAddress addr)
                 switch (cfg_type)
                 {
                 case kCfgCommon:
-                    L.common_cfg = mapped;
-                    L.common_cfg_phys = phys;
+                    if (length >= 0x38u)
+                    {
+                        L.common_cfg = mapped;
+                        L.common_cfg_phys = phys;
+                        L.common_cfg_length = length;
+                    }
                     break;
                 case kCfgNotify:
-                    L.notify = mapped;
-                    L.notify_phys = phys;
-                    if (cap_len >= 20)
-                        L.notify_off_multiplier = pci::PciConfigRead32(addr, static_cast<u8>(cursor + 16));
+                    if (length >= sizeof(u16))
+                    {
+                        L.notify = mapped;
+                        L.notify_phys = phys;
+                        L.notify_length = length;
+                        if (cap_len >= 20)
+                            L.notify_off_multiplier = pci::PciConfigRead32(addr, static_cast<u8>(cursor + 16));
+                    }
                     break;
                 case kCfgIsr:
                     L.isr = mapped;
                     L.isr_phys = phys;
+                    L.isr_length = length;
                     break;
                 case kCfgDevice:
                     L.device_cfg = mapped;
                     L.device_cfg_phys = phys;
+                    L.device_cfg_length = length;
                     break;
                 default:
                     break;

@@ -13,6 +13,7 @@
 #include "core/panic.h"
 #include "drivers/audio/hda_jack.h"
 #include "drivers/audio/hda_jack_inventory.h"
+#include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/dma.h"
 #include "mm/paging.h"
@@ -256,6 +257,7 @@ u16 EncodeFormat(const StreamFormat& fmt)
 // need this to become a per-controller record.
 struct HdaState
 {
+    AudioControllerInfo controller;
     mm::DmaBuffer dma;
     bool live;
     bool use_ici; // sticky: CORB/RIRB stalled, use Immediate Command IF
@@ -566,6 +568,15 @@ void WalkCodec(const AudioControllerInfo& a, u8 slot)
     if (g.live)
         return ::duetos::core::Err{::duetos::core::ErrorCode::AlreadyExists};
 
+    // Ensure memory-space decode + PCI Bus Master Enable are set (Teardown clears BME).
+    const pci::DeviceAddress pci_addr{a.bus, a.device, a.function, 0};
+    const u16 pci_cmd = pci::PciConfigRead16(pci_addr, 0x04);
+    constexpr u16 kPciCmdMemAndBme = (1u << 1) | (1u << 2);
+    if ((pci_cmd & kPciCmdMemAndBme) != kPciCmdMemAndBme)
+        pci::PciConfigWrite32(pci_addr, 0x04, static_cast<u32>(pci_cmd | kPciCmdMemAndBme));
+
+    g.controller = a;
+
     Mmio32Write(a, kHdaRegGctl, kHdaGctlCrst);
     for (u32 spin = 0; spin < 1024; ++spin)
     {
@@ -764,6 +775,78 @@ void Teardown()
 {
     if (!g.live)
         return;
+
+    // Gate all new StreamArm/StreamRun/StreamPosition callers before halting DMA.
+    g.brought_up = false;
+
+    const AudioControllerInfo& a = g.controller;
+    bool streams_halted = true;
+    const u8 total_streams = static_cast<u8>(g.input_stream_count + g.output_stream_count);
+    const u8 clamped_streams = (total_streams > 30) ? 30 : total_streams;
+    for (u8 sd_idx = 0; sd_idx < clamped_streams; ++sd_idx)
+    {
+        const u64 sd_off = kHdaSdBase + static_cast<u64>(sd_idx) * kHdaSdStride;
+        const u8 ctl = Mmio8(a, sd_off + kHdaSdRegCtl);
+        if ((ctl & kHdaSdCtlRun) != 0)
+        {
+            Mmio8Write(a, sd_off + kHdaSdRegCtl, static_cast<u8>(ctl & ~kHdaSdCtlRun));
+            bool stopped = false;
+            for (u32 spin = 0; spin < 1024; ++spin)
+            {
+                if ((Mmio8(a, sd_off + kHdaSdRegCtl) & kHdaSdCtlRun) == 0)
+                {
+                    stopped = true;
+                    break;
+                }
+                asm volatile("pause" ::: "memory");
+            }
+            if (!stopped)
+                streams_halted = false;
+        }
+    }
+    g.armed_mask = 0;
+    g.streams_armed = 0;
+
+    // Halt CORB and RIRB DMA engines and wait for hardware acknowledgement.
+    Mmio8Write(a, kHdaRegCorbctl, 0);
+    Mmio8Write(a, kHdaRegRirbctl, 0);
+    bool corb_rirb_halted = false;
+    for (u32 spin = 0; spin < 1024; ++spin)
+    {
+        const bool corb_stopped = (Mmio8(a, kHdaRegCorbctl) & kHdaCorbctlRun) == 0;
+        const bool rirb_stopped = (Mmio8(a, kHdaRegRirbctl) & kHdaRirbctlDmaen) == 0;
+        if (corb_stopped && rirb_stopped)
+        {
+            corb_rirb_halted = true;
+            break;
+        }
+        asm volatile("pause" ::: "memory");
+    }
+
+    // Clear PCI Bus Master Enable so the HDA controller cannot issue DMA writes
+    // against the CORB/RIRB allocation after FreeDmaCoherent.
+    constexpr u16 kPciCmdBusMaster = 1u << 2;
+    const pci::DeviceAddress pci_addr{a.bus, a.device, a.function, 0};
+    const u16 cmd = pci::PciConfigRead16(pci_addr, 0x04);
+    pci::PciConfigWrite32(pci_addr, 0x04, static_cast<u32>(cmd & ~kPciCmdBusMaster));
+    const bool bus_master_disabled = (pci::PciConfigRead16(pci_addr, 0x04) & kPciCmdBusMaster) == 0;
+
+    // Assert controller reset (CRST=0) as belt-and-suspenders quiesce.
+    Mmio32Write(a, kHdaRegGctl, 0);
+    for (u32 spin = 0; spin < 1024; ++spin)
+    {
+        if ((Mmio32(a, kHdaRegGctl) & kHdaGctlCrst) == 0)
+            break;
+        asm volatile("pause" ::: "memory");
+    }
+
+    if (!HdaTeardownQuiesced(streams_halted, corb_rirb_halted, bus_master_disabled))
+    {
+        KLOG_WARN("drivers/audio/hda", "Teardown: HDA DMA quiesce incomplete; retaining DMA buffer");
+        g.live = false;
+        return;
+    }
+
     mm::FreeDmaCoherent(g.dma);
     g = {};
 }
