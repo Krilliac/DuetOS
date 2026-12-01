@@ -1177,16 +1177,26 @@ bool NotesOnDrop(const duetos::drivers::video::DndPayload& payload, u32 /*cx*/, 
     };
     if (!ends_with_ci(".TXT"))
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("notes: not a .TXT");
+        duetos::drivers::video::CompositorUnlock();
         return false;
     }
-    if (NotesLoadFile(name))
+    char staged[detail::kBufCap];
+    u32 staged_len = 0;
+    const bool ok = detail::StageLoadFromPath(name, staged, detail::kBufCap, &staged_len);
+    duetos::drivers::video::CompositorLock();
+    if (ok)
     {
+        detail::ApplyStagedDocument(staged, staged_len);
         duetos::drivers::video::NotifyShow("loaded into notes");
-        return true;
     }
-    duetos::drivers::video::NotifyShowKind("notes: load failed", duetos::drivers::video::NotifyKind::Error);
-    return false;
+    else
+    {
+        duetos::drivers::video::NotifyShowKind("notes: load failed", duetos::drivers::video::NotifyKind::Error);
+    }
+    duetos::drivers::video::CompositorUnlock();
+    return ok;
 }
 
 void NotesInit(duetos::drivers::video::WindowHandle handle)

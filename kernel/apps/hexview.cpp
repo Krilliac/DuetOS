@@ -258,84 +258,6 @@ bool LoadCurrent()
     return true;
 }
 
-// Load a file by an explicit path (e.g. "/HELLO.TXT" or
-// "/SUB/INNER.TXT"). Path is interpreted relative to the FAT32
-// volume root; a leading '/' is accepted but not required.
-// On success the bytes pane shows the new file's contents and the
-// index scan is unaffected. On failure a "not found" status line
-// is shown and no bytes are touched.
-bool LoadByPath(const char* path)
-{
-    namespace fat = fs::fat32;
-    FreeBytes();
-    StatusSet("");
-    if (path == nullptr || path[0] == '\0')
-    {
-        StatusSet("(empty path)");
-        return false;
-    }
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        StatusSet("(no FAT32 volume)");
-        return false;
-    }
-    fat::DirEntry e;
-    if (!fat::Fat32LookupPath(v, path, &e))
-    {
-        StatusSet("not found: ");
-        StatusAppendStr(path);
-        arch::SerialWrite("[hexview] open-by-path not found: ");
-        arch::SerialWrite(path);
-        arch::SerialWrite("\n");
-        return false;
-    }
-    if ((e.attributes & 0x10) != 0)
-    {
-        StatusSet("is a directory: ");
-        StatusAppendStr(path);
-        return false;
-    }
-    g_state.file_size = e.size_bytes;
-    const u32 want = (e.size_bytes < kHexViewMaxFileBytes) ? e.size_bytes : kHexViewMaxFileBytes;
-    if (want == 0)
-    {
-        StatusSet(path);
-        StatusAppendStr("  (empty file)");
-        arch::SerialWrite("[hexview] open-by-path empty: ");
-        arch::SerialWrite(path);
-        arch::SerialWrite("\n");
-        return true;
-    }
-    void* alloc = mm::KMalloc(want);
-    if (alloc == nullptr)
-    {
-        StatusSet("out of kheap memory");
-        return false;
-    }
-    const i64 got = fat::Fat32ReadFile(v, &e, alloc, want);
-    if (got <= 0)
-    {
-        mm::KFree(alloc);
-        StatusSet("read FAILED: ");
-        StatusAppendStr(path);
-        return false;
-    }
-    g_state.bytes = static_cast<u8*>(alloc);
-    g_state.bytes_len = static_cast<u32>(got);
-    g_state.row_offset = 0;
-    StatusSet(path);
-    StatusAppendStr("  ");
-    StatusAppendDec(g_state.file_size);
-    StatusAppendStr(" B");
-    if (e.size_bytes > kHexViewMaxFileBytes)
-        StatusAppendStr(" (truncated)");
-    arch::SerialWrite("[hexview] open-by-path ok: ");
-    arch::SerialWrite(path);
-    arch::SerialWrite("\n");
-    return true;
-}
-
 // Static strings for the Open and Go-To-Offset dialogs — must outlive
 // the dialog callback (which fires asynchronously from the kbd-reader
 // thread).
@@ -393,18 +315,143 @@ bool ParseHexOrDecOffset(const char* text, u32* out_offset)
 }
 
 // Callback fired by the dialog system once the user presses OK or
-// Cancel. Runs from the kbd-reader thread, outside compositor lock.
+// Cancel. Runs outside CompositorLock: stage FAT32 lookup + read
+// unlocked, then lock CompositorLock to commit g_state and invalidate.
 void OnOpenDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
 {
-    if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
+    if (r != duetos::drivers::video::DialogResult::Ok)
     {
-        if (r != duetos::drivers::video::DialogResult::Ok)
-            StatusSet("open cancelled");
+        duetos::drivers::video::CompositorLock();
+        StatusSet("open cancelled");
+        duetos::drivers::video::CompositorUnlock();
         return;
     }
-    LoadByPath(text);
-    // Request a repaint so the new bytes appear immediately.
-    duetos::drivers::video::WindowInvalidate(g_state.handle);
+    if (text == nullptr || text[0] == '\0')
+        return;
+
+    namespace fat = fs::fat32;
+    enum class StageOutcome : u8
+    {
+        NoVolume,
+        NotFound,
+        IsDir,
+        Oom,
+        ReadFailed,
+        EmptyOk,
+        LoadedOk,
+    };
+
+    StageOutcome outcome = StageOutcome::NoVolume;
+    u32 file_size = 0;
+    u8* new_bytes = nullptr;
+    u32 new_bytes_len = 0;
+    bool truncated = false;
+
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v != nullptr)
+    {
+        fat::DirEntry e;
+        if (!fat::Fat32LookupPath(v, text, &e))
+        {
+            outcome = StageOutcome::NotFound;
+            arch::SerialWrite("[hexview] open-by-path not found: ");
+            arch::SerialWrite(text);
+            arch::SerialWrite("\n");
+        }
+        else if ((e.attributes & 0x10) != 0)
+        {
+            outcome = StageOutcome::IsDir;
+        }
+        else
+        {
+            file_size = e.size_bytes;
+            const u32 want = (e.size_bytes < kHexViewMaxFileBytes) ? e.size_bytes : kHexViewMaxFileBytes;
+            if (want == 0)
+            {
+                outcome = StageOutcome::EmptyOk;
+                arch::SerialWrite("[hexview] open-by-path empty: ");
+                arch::SerialWrite(text);
+                arch::SerialWrite("\n");
+            }
+            else
+            {
+                void* alloc = mm::KMalloc(want);
+                if (alloc == nullptr)
+                {
+                    outcome = StageOutcome::Oom;
+                }
+                else
+                {
+                    const i64 got = fat::Fat32ReadFile(v, &e, alloc, want);
+                    if (got <= 0)
+                    {
+                        mm::KFree(alloc);
+                        outcome = StageOutcome::ReadFailed;
+                    }
+                    else
+                    {
+                        new_bytes = static_cast<u8*>(alloc);
+                        new_bytes_len = static_cast<u32>(got);
+                        truncated = (e.size_bytes > kHexViewMaxFileBytes);
+                        outcome = StageOutcome::LoadedOk;
+                        arch::SerialWrite("[hexview] open-by-path ok: ");
+                        arch::SerialWrite(text);
+                        arch::SerialWrite("\n");
+                    }
+                }
+            }
+        }
+    }
+
+    duetos::drivers::video::CompositorLock();
+    u8* old_bytes = g_state.bytes;
+    g_state.bytes = nullptr;
+    FreeBytes();
+    StatusSet("");
+    switch (outcome)
+    {
+    case StageOutcome::NoVolume:
+        StatusSet("(no FAT32 volume)");
+        break;
+    case StageOutcome::NotFound:
+        StatusSet("not found: ");
+        StatusAppendStr(text);
+        break;
+    case StageOutcome::IsDir:
+        StatusSet("is a directory: ");
+        StatusAppendStr(text);
+        break;
+    case StageOutcome::Oom:
+        StatusSet("out of kheap memory");
+        break;
+    case StageOutcome::ReadFailed:
+        StatusSet("read FAILED: ");
+        StatusAppendStr(text);
+        break;
+    case StageOutcome::EmptyOk:
+        g_state.file_size = file_size;
+        StatusSet(text);
+        StatusAppendStr("  (empty file)");
+        break;
+    case StageOutcome::LoadedOk:
+        g_state.file_size = file_size;
+        g_state.bytes = new_bytes;
+        g_state.bytes_len = new_bytes_len;
+        g_state.row_offset = 0;
+        StatusSet(text);
+        StatusAppendStr("  ");
+        StatusAppendDec(g_state.file_size);
+        StatusAppendStr(" B");
+        if (truncated)
+            StatusAppendStr(" (truncated)");
+        break;
+    }
+    if (outcome == StageOutcome::EmptyOk || outcome == StageOutcome::LoadedOk)
+        duetos::drivers::video::WindowInvalidate(g_state.handle);
+    duetos::drivers::video::CompositorUnlock();
+
+    if (old_bytes != nullptr)
+        mm::KFree(old_bytes);
 }
 
 void OnGotoDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
@@ -414,9 +461,12 @@ void OnGotoDialogResult(duetos::drivers::video::DialogResult r, const char* text
     u32 offset = 0;
     if (!ParseHexOrDecOffset(text, &offset))
     {
+        duetos::drivers::video::CompositorLock();
         duetos::drivers::video::NotifyShow("hexview: bad offset (use 0x... or decimal)");
+        duetos::drivers::video::CompositorUnlock();
         return;
     }
+    duetos::drivers::video::CompositorLock();
     const u32 total_rows = (g_state.bytes_len + kBytesPerRow - 1) / kBytesPerRow;
     if (total_rows == 0)
     {
@@ -428,6 +478,7 @@ void OnGotoDialogResult(duetos::drivers::video::DialogResult r, const char* text
         g_state.row_offset = (target_row < total_rows) ? target_row : (total_rows - 1);
     }
     duetos::drivers::video::WindowInvalidate(g_state.handle);
+    duetos::drivers::video::CompositorUnlock();
 }
 
 // ---------------------------------------------------------------

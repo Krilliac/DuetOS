@@ -260,13 +260,17 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
             {
                 if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
                 {
+                    duetos::drivers::video::CompositorLock();
                     duetos::drivers::video::NotifyShow("new file cancelled");
+                    duetos::drivers::video::CompositorUnlock();
                     return;
                 }
                 const duetos::fs::fat32::Volume* v = duetos::fs::fat32::Fat32Volume(0);
                 if (v == nullptr)
                 {
+                    duetos::drivers::video::CompositorLock();
                     duetos::drivers::video::NotifyShow("new file: no FAT32 volume");
+                    duetos::drivers::video::CompositorUnlock();
                     return;
                 }
                 char path[24];
@@ -276,7 +280,9 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                     path[pi++] = text[i];
                 path[pi] = '\0';
                 const bool ok = duetos::fs::fat32::Fat32CreateAtPath(v, path, nullptr, 0) >= 0;
+                duetos::drivers::video::CompositorLock();
                 duetos::drivers::video::NotifyShow(ok ? "file created" : "create failed");
+                duetos::drivers::video::CompositorUnlock();
                 duetos::arch::SerialWrite("[desktop] new text file ");
                 duetos::arch::SerialWrite(ok ? "ok: " : "FAILED: ");
                 duetos::arch::SerialWrite(path);

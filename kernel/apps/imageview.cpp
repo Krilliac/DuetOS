@@ -477,11 +477,40 @@ ImageFormat ClassifyByName(const char* name)
 }
 
 // Re-scan FAT32 root for *.BMP and *.TGA filenames into
-// g_state.names. Caps at kMaxFiles. Preserves the current
-// selection by name when possible; otherwise resets to 0.
-void RescanRoot()
+// Stage eligible image filenames from the FAT32 root without touching
+// g_state or acquiring CompositorLock.
+u32 StageRootImages(char out_names[kMaxFiles][kNameCap])
 {
     namespace fat = fs::fat32;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+        return 0;
+    fat::DirEntry entries[fat::kMaxDirEntries];
+    const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, entries, fat::kMaxDirEntries);
+    u32 count = 0;
+    for (u32 i = 0; i < n && count < kMaxFiles; ++i)
+    {
+        if ((entries[i].attributes & 0x10) != 0)
+            continue;
+        if (ClassifyByName(entries[i].name) == ImageFormat::Unknown)
+            continue;
+        const char* src = entries[i].name;
+        char* dst = out_names[count];
+        u32 j = 0;
+        for (; j + 1 < kNameCap && src[j] != '\0'; ++j)
+        {
+            dst[j] = src[j];
+        }
+        dst[j] = '\0';
+        ++count;
+    }
+    return count;
+}
+
+// Commit a staged root listing into g_state (caller MUST hold CompositorLock),
+// preserving the current selection by name when possible.
+void CommitRootImages(const char names[kMaxFiles][kNameCap], u32 count)
+{
     char prev_name[kNameCap];
     bool had_prev = false;
     if (g_state.index < g_state.count)
@@ -493,29 +522,14 @@ void RescanRoot()
         had_prev = (prev_name[0] != '\0');
     }
 
-    g_state.count = 0;
+    g_state.count = count;
     g_state.index = 0;
-
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-        return;
-    fat::DirEntry entries[fat::kMaxDirEntries];
-    const u32 n = fat::Fat32ListDirByCluster(v, v->root_cluster, entries, fat::kMaxDirEntries);
-    for (u32 i = 0; i < n && g_state.count < kMaxFiles; ++i)
+    for (u32 i = 0; i < count; ++i)
     {
-        if ((entries[i].attributes & 0x10) != 0)
-            continue;
-        if (ClassifyByName(entries[i].name) == ImageFormat::Unknown)
-            continue;
-        const char* src = entries[i].name;
-        char* dst = g_state.names[g_state.count];
-        u32 j = 0;
-        for (; j + 1 < kNameCap && src[j] != '\0'; ++j)
+        for (u32 j = 0; j < kNameCap; ++j)
         {
-            dst[j] = src[j];
+            g_state.names[i][j] = names[i][j];
         }
-        dst[j] = '\0';
-        ++g_state.count;
     }
 
     if (had_prev)
@@ -541,6 +555,42 @@ void RescanRoot()
             }
         }
     }
+}
+
+void ZoomReset();
+
+bool SelectByNameLocked(const char* name)
+{
+    if (name == nullptr || name[0] == '\0')
+        return false;
+    auto up = [](char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c; };
+    for (u32 i = 0; i < g_state.count; ++i)
+    {
+        const char* a = g_state.names[i];
+        u32 k = 0;
+        for (; a[k] != '\0' && name[k] != '\0'; ++k)
+        {
+            if (up(a[k]) != up(name[k]))
+                break;
+        }
+        if (a[k] == '\0' && name[k] == '\0')
+        {
+            g_state.index = i;
+            g_state.needs_decode = true;
+            ZoomReset();
+            return true;
+        }
+    }
+    return false;
+}
+
+// Walk the FAT32 root directory and refresh g_state.names.
+// Caller MUST hold CompositorLock (or run single-threaded at boot).
+void RescanRoot()
+{
+    char names[kMaxFiles][kNameCap];
+    const u32 count = StageRootImages(names);
+    CommitRootImages(names, count);
 }
 
 void FreePixels()
@@ -1479,22 +1529,32 @@ void ImageViewInit(WindowHandle handle)
     BindImageviewOnce();
     WindowSetContentDraw(handle, DrawFn, nullptr);
     duetos::drivers::video::WindowSetWheelHandler(handle, ImageViewOnWheel);
-    // Drop target — accept FileEntry payloads. Loads BMP / PNG /
-    // TGA via the same path the Files-app double-click uses.
+    // Drop target — accept FileEntry payloads. Stage FAT32 root
+    // enumeration strictly outside CompositorLock(), then acquire
+    // CompositorLock() only to commit g_state, raise the window, and notify.
     duetos::drivers::video::DndRegisterDropTarget(
         handle,
         [](const duetos::drivers::video::DndPayload& p, u32 /*cx*/, u32 /*cy*/) -> bool
         {
             if (p.kind != duetos::drivers::video::DndKind::FileEntry)
                 return false;
-            if (ImageViewSelectByName(p.text))
+            char names[kMaxFiles][kNameCap];
+            const u32 count = StageRootImages(names);
+            duetos::drivers::video::CompositorLock();
+            CommitRootImages(names, count);
+            const bool selected = SelectByNameLocked(p.text);
+            if (selected)
             {
                 duetos::drivers::video::WindowRaise(g_state.handle);
                 duetos::drivers::video::NotifyShow("loaded in image viewer");
-                return true;
             }
-            duetos::drivers::video::NotifyShowKind("imageview: load failed", duetos::drivers::video::NotifyKind::Error);
-            return false;
+            else
+            {
+                duetos::drivers::video::NotifyShowKind("imageview: load failed",
+                                                       duetos::drivers::video::NotifyKind::Error);
+            }
+            duetos::drivers::video::CompositorUnlock();
+            return selected;
         },
         1u << static_cast<u32>(duetos::drivers::video::DndKind::FileEntry));
 }
@@ -1612,25 +1672,7 @@ bool ImageViewSelectByName(const char* name)
     if (name == nullptr || name[0] == '\0')
         return false;
     RescanRoot();
-    auto up = [](char c) { return (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : c; };
-    for (u32 i = 0; i < g_state.count; ++i)
-    {
-        const char* a = g_state.names[i];
-        u32 k = 0;
-        for (; a[k] != '\0' && name[k] != '\0'; ++k)
-        {
-            if (up(a[k]) != up(name[k]))
-                break;
-        }
-        if (a[k] == '\0' && name[k] == '\0')
-        {
-            g_state.index = i;
-            g_state.needs_decode = true;
-            ZoomReset();
-            return true;
-        }
-    }
-    return false;
+    return SelectByNameLocked(name);
 }
 
 void ImageViewSelfTest()

@@ -821,8 +821,15 @@ bool CalendarFeedChar(char c)
             {
                 if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
                     return;
-                const bool ok = CalendarAddEventForSelected(text);
+                duetos::arch::RtcTime rtc{};
+                duetos::arch::RtcRead(&rtc);
+                duetos::drivers::video::CompositorLock();
+                const u32 y = (g_state.sel_year != 0) ? g_state.sel_year : rtc.year;
+                const u8 m = (g_state.sel_year != 0) ? static_cast<u8>(g_state.sel_month) : rtc.month;
+                const u8 d = (g_state.sel_year != 0) ? static_cast<u8>(g_state.sel_day) : rtc.day;
+                const bool ok = CalendarAddEvent(y, m, d, text);
                 duetos::drivers::video::NotifyShow(ok ? "calendar: event added" : "calendar: event store full");
+                duetos::drivers::video::CompositorUnlock();
             },
             nullptr);
         return true;

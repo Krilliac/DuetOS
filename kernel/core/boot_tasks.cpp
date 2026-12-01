@@ -1102,7 +1102,14 @@ void KbdReaderTask(void*)
             // compositor lock — it may do FAT32 I/O, and nesting
             // fat32 under compositor is the compositor<->fat32
             // lockdep cycle this defers to break.
-            duetos::drivers::video::DialogDrainResolved();
+            if (duetos::drivers::video::DialogDrainResolved())
+            {
+                duetos::drivers::video::CompositorLock();
+                duetos::drivers::video::CursorHide();
+                duetos::drivers::video::DesktopCompose(desktop_bg(), nullptr);
+                duetos::drivers::video::CursorShow();
+                duetos::drivers::video::CompositorUnlock();
+            }
             continue;
         }
 
@@ -1429,7 +1436,6 @@ void KbdReaderTask(void*)
             const auto active = duetos::drivers::video::WindowActive();
             const bool is_notes =
                 active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow();
-            duetos::drivers::video::CompositorUnlock();
             if (is_notes)
             {
                 duetos::drivers::video::InputBoxOpen(
@@ -1450,8 +1456,10 @@ void KbdReaderTask(void*)
                         duetos::drivers::video::CompositorUnlock();
                     },
                     nullptr);
+                duetos::drivers::video::CompositorUnlock();
                 continue;
             }
+            duetos::drivers::video::CompositorUnlock();
         }
 
         // Ctrl+F — toggle the inline non-blocking Find bar in Notes, or
@@ -1496,7 +1504,6 @@ void KbdReaderTask(void*)
             const auto active = duetos::drivers::video::WindowActive();
             const bool is_notes =
                 active != duetos::drivers::video::kWindowInvalid && active == duetos::apps::notes::NotesWindow();
-            duetos::drivers::video::CompositorUnlock();
             if (is_notes)
             {
                 static char pending_query[64];
@@ -1519,7 +1526,6 @@ void KbdReaderTask(void*)
                                     return;
                                 duetos::drivers::video::CompositorLock();
                                 const duetos::u32 n = duetos::apps::notes::NotesReplaceAll(pending_query, repl);
-                                duetos::drivers::video::CompositorUnlock();
                                 if (n == 0)
                                 {
                                     duetos::drivers::video::NotifyShow("replace: no matches");
@@ -1551,12 +1557,15 @@ void KbdReaderTask(void*)
                                     msg[o] = '\0';
                                     duetos::drivers::video::NotifyShow(msg);
                                 }
+                                duetos::drivers::video::CompositorUnlock();
                             },
                             nullptr);
                     },
                     nullptr);
+                duetos::drivers::video::CompositorUnlock();
                 continue;
             }
+            duetos::drivers::video::CompositorUnlock();
         }
 
         // F3 — step to the next Notes find match. Same
@@ -2286,19 +2295,24 @@ void KbdReaderTask(void*)
                         "Discard closes without saving.",
                         [](duetos::drivers::video::DialogResult r, const char* /*text*/, void* /*user*/)
                         {
-                            if (r == duetos::drivers::video::DialogResult::Ok &&
-                                s_close_target != duetos::drivers::video::kWindowInvalid)
+                            duetos::drivers::video::CompositorLock();
+                            const auto target = s_close_target;
+                            s_close_target = duetos::drivers::video::kWindowInvalid;
+                            const bool confirmed = (r == duetos::drivers::video::DialogResult::Ok &&
+                                                    target != duetos::drivers::video::kWindowInvalid);
+                            if (confirmed)
+                                duetos::drivers::video::WindowClose(target);
+                            duetos::drivers::video::CompositorUnlock();
+                            if (confirmed)
                             {
-                                duetos::drivers::video::WindowClose(s_close_target);
                                 SerialWrite("[ui] dirty-close confirmed window=");
-                                SerialWriteHex(s_close_target);
+                                SerialWriteHex(target);
                                 SerialWrite("\n");
                             }
                             else
                             {
                                 SerialWrite("[ui] dirty-close cancelled\n");
                             }
-                            s_close_target = duetos::drivers::video::kWindowInvalid;
                         },
                         nullptr, "Discard", "Cancel");
                     duetos::drivers::video::CursorHide();

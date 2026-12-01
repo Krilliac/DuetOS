@@ -1077,18 +1077,20 @@ void Fat32HistForward()
     KLOG_DEBUG("files", "fat32 history forward");
 }
 
-void RescanFat32()
+// Stage FAT32 directory entries into caller storage outside CompositorLock.
+u32 StageFat32Entries(u32 scan_cluster, u32 fat_depth, fs::fat32::DirEntry* out, u32 cap)
 {
     namespace fat = fs::fat32;
-    g_state.fat_count = 0;
+    if (out == nullptr || cap == 0)
+        return 0;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
-        return;
-    const u32 scan_cluster = Fat32CurrentCluster();
+        return 0;
     fat::DirEntry tmp[fat::kMaxDirEntries];
     const u32 n = fat::Fat32ListDirByCluster(v, scan_cluster, tmp, fat::kMaxDirEntries);
-    const bool at_root = (g_state.fat_depth == 0);
-    for (u32 i = 0; i < n && g_state.fat_count < kFatMax; ++i)
+    const bool at_root = (fat_depth == 0);
+    u32 count = 0;
+    for (u32 i = 0; i < n && count < cap && count < kFatMax; ++i)
     {
         const auto& e = tmp[i];
         // Hide the TRASH directory from the root Fat32 view — users
@@ -1101,21 +1103,121 @@ void RescanFat32()
                 name[5] == '\0')
                 continue;
         }
-        g_state.fat_entries[g_state.fat_count++] = e;
+        out[count++] = e;
     }
+    return count;
+}
+
+// Commit staged FAT32 entries into g_state (caller MUST hold CompositorLock).
+void CommitFat32Entries(const fs::fat32::DirEntry* entries, u32 count)
+{
+    const u32 clamped = (count <= kFatMax) ? count : kFatMax;
+    g_state.fat_count = clamped;
+    for (u32 i = 0; i < clamped; ++i)
+        g_state.fat_entries[i] = entries[i];
     SortFat32Entries();
+    const bool at_root = (g_state.fat_depth == 0);
     KLOG_DEBUG_S("files", "fat32 rescan", "path", at_root ? "DISK:/" : g_state.fat_path_names[g_state.fat_depth - 1]);
+}
+
+// Stage Trash entries into caller storage outside CompositorLock.
+u32 StageTrashEntries(fs::fat32::DirEntry* out, u32 cap)
+{
+    namespace fat = fs::fat32;
+    if (out == nullptr || cap == 0)
+        return 0;
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr)
+        return 0;
+    return duetos::apps::trash::TrashList(v, out, cap);
+}
+
+// Commit staged Trash entries into g_state (caller MUST hold CompositorLock).
+void CommitTrashEntries(const fs::fat32::DirEntry* entries, u32 count)
+{
+    const u32 clamped = (count <= kFatMax) ? count : kFatMax;
+    g_state.trash_count = clamped;
+    for (u32 i = 0; i < clamped; ++i)
+        g_state.trash_entries[i] = entries[i];
+    SortTrashEntries();
+}
+
+void RescanFat32()
+{
+    fs::fat32::DirEntry tmp[fs::fat32::kMaxDirEntries];
+    const u32 count = StageFat32Entries(Fat32CurrentCluster(), g_state.fat_depth, tmp, fs::fat32::kMaxDirEntries);
+    CommitFat32Entries(tmp, count);
 }
 
 void RescanTrash()
 {
-    namespace fat = fs::fat32;
-    g_state.trash_count = 0;
+    fs::fat32::DirEntry tmp[fs::fat32::kMaxDirEntries];
+    const u32 count = StageTrashEntries(tmp, fs::fat32::kMaxDirEntries);
+    CommitTrashEntries(tmp, count);
+}
+
+// Refresh FAT32 listing (and optionally notify) from an unlocked context.
+void RefreshFat32OutsideLock(const char* notify_msg)
+{
+    u32 scan_cluster = 0;
+    u32 scan_depth = 0;
+    {
+        duetos::drivers::video::CompositorLock();
+        scan_cluster = Fat32CurrentCluster();
+        scan_depth = g_state.fat_depth;
+        duetos::drivers::video::CompositorUnlock();
+    }
+    fs::fat32::DirEntry staged[fs::fat32::kMaxDirEntries];
+    const u32 staged_n = StageFat32Entries(scan_cluster, scan_depth, staged, fs::fat32::kMaxDirEntries);
+    duetos::drivers::video::CompositorLock();
+    if (Fat32CurrentCluster() == scan_cluster && g_state.fat_depth == scan_depth)
+        CommitFat32Entries(staged, staged_n);
+    if (notify_msg != nullptr)
+        duetos::drivers::video::NotifyShow(notify_msg);
+    duetos::drivers::video::CompositorUnlock();
+}
+
+void CreateFat32EntryFromDialog(duetos::drivers::video::DialogResult r, const char* text, bool is_dir)
+{
+    if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShow(is_dir ? "new folder cancelled" : "new file cancelled");
+        duetos::drivers::video::CompositorUnlock();
+        return;
+    }
+    namespace fat = duetos::fs::fat32;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShow(is_dir ? "new folder: no FAT32 volume" : "new file: no FAT32 volume");
+        duetos::drivers::video::CompositorUnlock();
         return;
-    g_state.trash_count = duetos::apps::trash::TrashList(v, g_state.trash_entries, kFatMax);
-    SortTrashEntries();
+    }
+    char path[24];
+    path[0] = '/';
+    u32 pi = 1;
+    for (u32 i = 0; text[i] != '\0' && pi + 1 < sizeof(path); ++i)
+        path[pi++] = text[i];
+    path[pi] = '\0';
+    const bool ok = is_dir ? fat::Fat32MkdirAtPath(v, path) : (fat::Fat32CreateAtPath(v, path, nullptr, 0) >= 0);
+    if (ok)
+    {
+        RefreshFat32OutsideLock(is_dir ? "folder created" : "file created");
+    }
+    else
+    {
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShowKind(is_dir ? "mkdir failed" : "create failed",
+                                               duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::SoundCueError();
+    }
+    duetos::arch::SerialWrite(is_dir ? "[files] new folder " : "[files] new file ");
+    duetos::arch::SerialWrite(ok ? "ok: " : "FAILED: ");
+    duetos::arch::SerialWrite(path);
+    duetos::arch::SerialWrite("\n");
 }
 
 // Page the current DuetFS directory (the node on top of the
@@ -2907,106 +3009,148 @@ constinit char g_rename_old_name[128] = {};
 
 void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const char* text, void* /*user*/)
 {
-    const bool was_active = g_rename_active;
-    g_rename_active = false;
-    if (!was_active || r != duetos::drivers::video::DialogResult::Ok || text == nullptr)
-    {
-        g_rename_old_name[0] = '\0';
-        duetos::drivers::video::NotifyShow("rename cancelled");
-        return;
-    }
-
-    const ux::RenameRejectReason syn = ux::ValidateNewFilename(text, ux::kFilesNameMaxLen);
-    if (syn != ux::RenameRejectReason::Ok)
-    {
-        g_rename_old_name[0] = '\0';
-        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(syn), duetos::drivers::video::NotifyKind::Error);
-        duetos::drivers::video::SoundCueError();
-        duetos::arch::SerialWrite("[files] rename rejected: ");
-        duetos::arch::SerialWrite(ux::RenameRejectMessage(syn));
-        duetos::arch::SerialWrite("\n");
-        return;
-    }
-
-    if (g_state.mode != Mode::Fat32 || Fat32CurrentCluster() != g_rename_cluster ||
-        g_rename_raw_row >= g_state.fat_count ||
-        !ux::StrEqCi(g_state.fat_entries[g_rename_raw_row].name, g_rename_old_name, sizeof(g_rename_old_name)))
-    {
-        g_rename_old_name[0] = '\0';
-        duetos::drivers::video::NotifyShowKind("rename: directory changed", duetos::drivers::video::NotifyKind::Error);
-        duetos::drivers::video::SoundCueError();
-        return;
-    }
-    g_rename_old_name[0] = '\0';
-
     namespace fat = duetos::fs::fat32;
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        duetos::drivers::video::NotifyShowKind("rename: no FAT32 volume", duetos::drivers::video::NotifyKind::Error);
-        duetos::drivers::video::SoundCueError();
-        return;
-    }
-
-    const auto& cur = g_state.fat_entries[g_rename_raw_row];
-    const bool is_dir = (cur.attributes & 0x10) != 0;
-
     char src[256];
     char dst[256];
-    if (!BuildFat32EntryPath(cur.name, src, sizeof(src)) || !BuildFat32EntryPath(text, dst, sizeof(dst)))
+    u32 scan_cluster = 0;
+    u32 scan_depth = 0;
+
     {
-        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::PathOverflow),
+        duetos::drivers::video::CompositorLock();
+        const bool was_active = g_rename_active;
+        g_rename_active = false;
+        if (!was_active || r != duetos::drivers::video::DialogResult::Ok || text == nullptr)
+        {
+            g_rename_old_name[0] = '\0';
+            duetos::drivers::video::NotifyShow("rename cancelled");
+            duetos::drivers::video::CompositorUnlock();
+            return;
+        }
+
+        const ux::RenameRejectReason syn = ux::ValidateNewFilename(text, ux::kFilesNameMaxLen);
+        if (syn != ux::RenameRejectReason::Ok)
+        {
+            g_rename_old_name[0] = '\0';
+            duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(syn),
+                                                   duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::CompositorUnlock();
+            duetos::drivers::video::SoundCueError();
+            duetos::arch::SerialWrite("[files] rename rejected: ");
+            duetos::arch::SerialWrite(ux::RenameRejectMessage(syn));
+            duetos::arch::SerialWrite("\n");
+            return;
+        }
+
+        if (g_state.mode != Mode::Fat32 || Fat32CurrentCluster() != g_rename_cluster ||
+            g_rename_raw_row >= g_state.fat_count ||
+            !ux::StrEqCi(g_state.fat_entries[g_rename_raw_row].name, g_rename_old_name, sizeof(g_rename_old_name)))
+        {
+            g_rename_old_name[0] = '\0';
+            duetos::drivers::video::NotifyShowKind("rename: directory changed",
+                                                   duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::CompositorUnlock();
+            duetos::drivers::video::SoundCueError();
+            return;
+        }
+        g_rename_old_name[0] = '\0';
+
+        const auto& cur = g_state.fat_entries[g_rename_raw_row];
+        const bool is_dir = (cur.attributes & 0x10) != 0;
+
+        if (!BuildFat32EntryPath(cur.name, src, sizeof(src)) || !BuildFat32EntryPath(text, dst, sizeof(dst)))
+        {
+            duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(ux::RenameRejectReason::PathOverflow),
+                                                   duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::CompositorUnlock();
+            duetos::drivers::video::SoundCueError();
+            return;
+        }
+
+        const char* siblings[kFatMax];
+        for (u32 i = 0; i < g_state.fat_count; ++i)
+            siblings[i] = g_state.fat_entries[i].name;
+
+        const bool canary_blocked =
+            duetos::security::CanaryMatchesPath(src) || duetos::security::CanaryMatchesSuspiciousExtension(src) ||
+            duetos::security::CanaryMatchesPath(dst) || duetos::security::CanaryMatchesSuspiciousExtension(dst);
+        const bool persist_deny =
+            (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny) &&
+            (duetos::security::PersistenceMatchesPath(src) || duetos::security::PersistenceMatchesPath(dst));
+
+        const ux::RenameRejectReason pre_reason =
+            ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, false, is_dir, canary_blocked,
+                                      persist_deny, false, ux::kFilesNameMaxLen);
+        if (pre_reason != ux::RenameRejectReason::Ok)
+        {
+            const duetos::drivers::video::NotifyKind kind = (pre_reason == ux::RenameRejectReason::SameName)
+                                                                ? duetos::drivers::video::NotifyKind::Info
+                                                                : duetos::drivers::video::NotifyKind::Error;
+            duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(pre_reason), kind);
+            duetos::drivers::video::CompositorUnlock();
+            if (pre_reason != ux::RenameRejectReason::SameName)
+                duetos::drivers::video::SoundCueError();
+            duetos::arch::SerialWrite("[files] rename rejected: ");
+            duetos::arch::SerialWrite(ux::RenameRejectMessage(pre_reason));
+            duetos::arch::SerialWrite("\n");
+            return;
+        }
+        scan_cluster = Fat32CurrentCluster();
+        scan_depth = g_state.fat_depth;
+        duetos::drivers::video::CompositorUnlock();
+    }
+
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v == nullptr || fat::Fat32VolumeIsReadOnly(v))
+    {
+        const ux::RenameRejectReason ro_reason = ux::RenameRejectReason::ReadOnlyFs;
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShowKind((v == nullptr) ? "rename: no FAT32 volume"
+                                                              : ux::RenameRejectMessage(ro_reason),
                                                duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::SoundCueError();
         return;
     }
 
-    const char* siblings[kFatMax];
-    for (u32 i = 0; i < g_state.fat_count; ++i)
-        siblings[i] = g_state.fat_entries[i].name;
-
-    const bool canary_blocked =
-        duetos::security::CanaryMatchesPath(src) || duetos::security::CanaryMatchesSuspiciousExtension(src) ||
-        duetos::security::CanaryMatchesPath(dst) || duetos::security::CanaryMatchesSuspiciousExtension(dst);
-    const bool persist_deny =
-        (duetos::security::PersistenceModeRead() == duetos::security::PersistenceMode::Deny) &&
-        (duetos::security::PersistenceMatchesPath(src) || duetos::security::PersistenceMatchesPath(dst));
-
     fat::DirEntry dst_probe{};
-    const bool dst_exists = fat::Fat32LookupPath(v, dst, &dst_probe);
-
-    const ux::RenameRejectReason reason =
-        ux::ValidateRenameRequest(cur.name, text, siblings, g_state.fat_count, fat::Fat32VolumeIsReadOnly(v), is_dir,
-                                  canary_blocked, persist_deny, dst_exists, ux::kFilesNameMaxLen);
-    if (reason != ux::RenameRejectReason::Ok)
+    if (fat::Fat32LookupPath(v, dst, &dst_probe))
     {
-        const duetos::drivers::video::NotifyKind kind = (reason == ux::RenameRejectReason::SameName)
-                                                            ? duetos::drivers::video::NotifyKind::Info
-                                                            : duetos::drivers::video::NotifyKind::Error;
-        duetos::drivers::video::NotifyShowKind(ux::RenameRejectMessage(reason), kind);
-        if (reason != ux::RenameRejectReason::SameName)
-            duetos::drivers::video::SoundCueError();
+        const char* dup_msg = ux::RenameRejectMessage(ux::RenameRejectReason::Collision);
+        duetos::drivers::video::CompositorLock();
+        duetos::drivers::video::NotifyShowKind(dup_msg, duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::CompositorUnlock();
+        duetos::drivers::video::SoundCueError();
         duetos::arch::SerialWrite("[files] rename rejected: ");
-        duetos::arch::SerialWrite(ux::RenameRejectMessage(reason));
+        duetos::arch::SerialWrite(dup_msg);
         duetos::arch::SerialWrite("\n");
         return;
     }
 
     const bool ok = fat::Fat32RenameAtPath(v, src, dst);
+    fat::DirEntry staged[fat::kMaxDirEntries];
+    u32 staged_n = 0;
+    if (ok)
+        staged_n = StageFat32Entries(scan_cluster, scan_depth, staged, fat::kMaxDirEntries);
+
+    duetos::drivers::video::CompositorLock();
     if (ok)
     {
-        RescanFat32();
-        for (u32 i = 0; i < g_state.fat_count; ++i)
+        if (Fat32CurrentCluster() == scan_cluster && g_state.fat_depth == scan_depth)
         {
-            if (ux::StrEqCi(g_state.fat_entries[i].name, text, sizeof(g_state.fat_entries[i].name)))
+            CommitFat32Entries(staged, staged_n);
+            for (u32 i = 0; i < g_state.fat_count; ++i)
             {
-                u32 vis_idx = 0;
-                if (RawToFiltered(i, &vis_idx))
-                    g_state.fat_selection = vis_idx;
-                break;
+                if (ux::StrEqCi(g_state.fat_entries[i].name, text, sizeof(g_state.fat_entries[i].name)))
+                {
+                    u32 vis_idx = 0;
+                    if (RawToFiltered(i, &vis_idx))
+                        g_state.fat_selection = vis_idx;
+                    break;
+                }
             }
         }
         duetos::drivers::video::NotifyShow("renamed");
+        duetos::drivers::video::CompositorUnlock();
         duetos::arch::SerialWrite("[files] rename ok: ");
         duetos::arch::SerialWrite(src);
         duetos::arch::SerialWrite(" -> ");
@@ -3016,6 +3160,7 @@ void OnFat32RenameDialogResult(duetos::drivers::video::DialogResult r, const cha
     else
     {
         duetos::drivers::video::NotifyShowKind("rename failed", duetos::drivers::video::NotifyKind::Error);
+        duetos::drivers::video::CompositorUnlock();
         duetos::drivers::video::SoundCueError();
         duetos::arch::SerialWrite("[files] rename FAILED: ");
         duetos::arch::SerialWrite(src);
@@ -3190,26 +3335,36 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
             const fat::Volume* v = fat::Fat32Volume(0);
             if (v == nullptr)
             {
+                duetos::drivers::video::CompositorLock();
                 duetos::drivers::video::NotifyShow("trash: no FAT32 volume");
+                duetos::drivers::video::CompositorUnlock();
                 duetos::drivers::video::SoundCueError();
                 return false;
             }
             const auto rc = duetos::apps::trash::TrashMove(v, p.text);
             if (rc == duetos::apps::trash::MoveResult::Ok)
             {
-                RescanFat32();
-                RescanTrash();
+                RefreshFat32OutsideLock(nullptr);
+                fat::DirEntry staged[fat::kMaxDirEntries];
+                const u32 trash_n = StageTrashEntries(staged, fat::kMaxDirEntries);
+                duetos::drivers::video::CompositorLock();
+                CommitTrashEntries(staged, trash_n);
                 duetos::drivers::video::NotifyShow("moved to trash");
+                duetos::drivers::video::CompositorUnlock();
                 return true;
             }
             if (rc == duetos::apps::trash::MoveResult::Collision)
             {
+                duetos::drivers::video::CompositorLock();
                 duetos::drivers::video::NotifyShowKind("trash: name collision",
                                                        duetos::drivers::video::NotifyKind::Warning);
+                duetos::drivers::video::CompositorUnlock();
                 duetos::drivers::video::SoundCueError();
                 return false;
             }
+            duetos::drivers::video::CompositorLock();
             duetos::drivers::video::NotifyShowKind("trash: failed", duetos::drivers::video::NotifyKind::Error);
+            duetos::drivers::video::CompositorUnlock();
             duetos::drivers::video::SoundCueError();
             return false;
         },
@@ -4719,42 +4874,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         duetos::drivers::video::InputBoxOpen(
             "NEW TEXT FILE", "Enter file name (8.3 form):", "NEW.TXT",
             [](duetos::drivers::video::DialogResult r, const char* text, void*)
-            {
-                if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
-                {
-                    duetos::drivers::video::NotifyShow("new file cancelled");
-                    return;
-                }
-                namespace fat = duetos::fs::fat32;
-                const fat::Volume* v = fat::Fat32Volume(0);
-                if (v == nullptr)
-                {
-                    duetos::drivers::video::NotifyShow("new file: no FAT32 volume");
-                    return;
-                }
-                char path[24];
-                path[0] = '/';
-                u32 pi = 1;
-                for (u32 i = 0; text[i] != '\0' && pi + 1 < sizeof(path); ++i)
-                    path[pi++] = text[i];
-                path[pi] = '\0';
-                const bool ok = fat::Fat32CreateAtPath(v, path, nullptr, 0) >= 0;
-                if (ok)
-                {
-                    RescanFat32();
-                    duetos::drivers::video::NotifyShow("file created");
-                }
-                else
-                {
-                    duetos::drivers::video::NotifyShowKind("create failed", duetos::drivers::video::NotifyKind::Error);
-                    duetos::drivers::video::SoundCueError();
-                }
-                duetos::arch::SerialWrite("[files] new file ");
-                duetos::arch::SerialWrite(ok ? "ok: " : "FAILED: ");
-                duetos::arch::SerialWrite(path);
-                duetos::arch::SerialWrite("\n");
-            },
-            nullptr);
+            { CreateFat32EntryFromDialog(r, text, false); }, nullptr);
         break;
     }
     case 36: // NEW FOLDER — prompt for a name, mkdir
@@ -4762,42 +4882,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         duetos::drivers::video::InputBoxOpen(
             "NEW FOLDER", "Enter folder name (8.3 form):", "NEWDIR",
             [](duetos::drivers::video::DialogResult r, const char* text, void*)
-            {
-                if (r != duetos::drivers::video::DialogResult::Ok || text == nullptr || text[0] == '\0')
-                {
-                    duetos::drivers::video::NotifyShow("new folder cancelled");
-                    return;
-                }
-                namespace fat = duetos::fs::fat32;
-                const fat::Volume* v = fat::Fat32Volume(0);
-                if (v == nullptr)
-                {
-                    duetos::drivers::video::NotifyShow("new folder: no FAT32 volume");
-                    return;
-                }
-                char path[24];
-                path[0] = '/';
-                u32 pi = 1;
-                for (u32 i = 0; text[i] != '\0' && pi + 1 < sizeof(path); ++i)
-                    path[pi++] = text[i];
-                path[pi] = '\0';
-                const bool ok = fat::Fat32MkdirAtPath(v, path);
-                if (ok)
-                {
-                    RescanFat32();
-                    duetos::drivers::video::NotifyShow("folder created");
-                }
-                else
-                {
-                    duetos::drivers::video::NotifyShowKind("mkdir failed", duetos::drivers::video::NotifyKind::Error);
-                    duetos::drivers::video::SoundCueError();
-                }
-                duetos::arch::SerialWrite("[files] new folder ");
-                duetos::arch::SerialWrite(ok ? "ok: " : "FAILED: ");
-                duetos::arch::SerialWrite(path);
-                duetos::arch::SerialWrite("\n");
-            },
-            nullptr);
+            { CreateFat32EntryFromDialog(r, text, true); }, nullptr);
         break;
     }
     case 34: // REFRESH — re-scan FAT32 root, clamp selection.
