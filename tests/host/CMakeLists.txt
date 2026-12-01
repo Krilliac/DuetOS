@@ -2071,3 +2071,15 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
 )
 target_link_libraries(test_dbg_dnd_guiqueue_hardening PRIVATE Threads::Threads)
+
+# Win32 true reader/writer SRWLOCK + CONDITION_VARIABLE (userland/libs/common/duet_srwlock.h)
+# and XInput 1.4 XInputEnable mute latch + XInputGetKeystroke VK_PAD_* queue
+# (userland/libs/common/duet_xinput.h).
+add_host_test(win32_srw_and_xinput)
+target_include_directories(
+    test_win32_srw_and_xinput
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/common"
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/xinput1_4"
+)
+target_link_libraries(test_win32_srw_and_xinput PRIVATE Threads::Threads)

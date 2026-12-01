@@ -325,9 +325,15 @@ syscall routing shows up immediately.
   `LeaveCriticalSection`, `InitializeCriticalSection`,
   `DeleteCriticalSection`, `TryEnterCriticalSection`,
   `InitializeSRWLock`, `AcquireSRWLockExclusive` /
-  `Shared`, `ReleaseSRWLockExclusive` / `Shared`.
-  Condition variables (`InitializeConditionVariable`,
-  `SleepConditionVariableCS` / `SRW`, `WakeConditionVariable`,
+  `Shared`, `ReleaseSRWLockExclusive` / `Shared`,
+  `TryAcquireSRWLockExclusive` / `Shared` (true multi-reader /
+  single-writer 8-byte bit-packed lock in
+  `userland/libs/common/duet_srwlock.h`, backed by
+  `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`
+  with writer-waiter starvation prevention; zero busy-yield
+  spinning). Condition variables (`InitializeConditionVariable`,
+  `SleepConditionVariableCS` / `SRW` including
+  `CONDITION_VARIABLE_LOCKMODE_SHARED`, `WakeConditionVariable`,
   `WakeAllConditionVariable`), address-keyed wait
   (`WaitOnAddress`, `WakeByAddressSingle` / `All`) and the
   explicit one-time-init form (`InitOnceBeginInitialize`,
@@ -336,8 +342,9 @@ syscall routing shows up immediately.
   (`kernel/subsystems/win32/waitaddr_syscall.cpp`,
   address-hashed wait queues; bucket collisions degrade to
   spurious wakeups, never lost ones). The condition-variable
-  sleep samples the sequence under the lock before releasing,
-  so a wake in the gap returns immediately — no lost wakeup.
+  sleep samples the sequence atomically under the lock before
+  releasing, so a wake in the gap returns immediately — no lost
+  wakeup.
   These bind via the api-set host resolver. The resolver is a
   two-tier lookup: a static curated contract→host table
   (`kernel/loader/apiset_static.cpp`, ~70 entries spanning the
@@ -347,10 +354,12 @@ syscall routing shows up immediately.
   log emits `via-apiset-table` vs `via-apiset-heuristic` so new
   contracts are grep-able and can be promoted into the table.
   Verified by
-  `userland/apps/sync_smoke` (`smoke=pe-hello`): a
-  cross-thread CV producer/consumer, a WaitOnAddress handshake
-  and the two-call InitOnce all PASS. SRW shared still aliases
-  exclusive in v0. Named
+  `userland/apps/sync_smoke` (`smoke=pe-hello`: CV
+  producer/consumer, WaitOnAddress handshake, two-call InitOnce,
+  concurrent SRW shared readers, exclusive SRW mutual exclusion,
+  and shared `SleepConditionVariableSRW` wake) and hosted
+  ASan+UBSan+TSan stress tests in
+  `tests/host/test_win32_srw_and_xinput.cpp`. Named
   Create with the same name returns the existing handle;
   Open* succeeds for names registered in this process and
   fails (NULL) otherwise. Cross-process named-namespace is
@@ -2860,21 +2869,28 @@ sides `static_assert` the 44-byte size, and the kernel rejects any
   real, but every connected pad is reported `BATTERY_TYPE_WIRED` /
   `BATTERY_LEVEL_FULL`. No battery level is plumbed through the
   HID driver. Revisit with wireless receivers.
-- `XInputGetKeystroke` — GAP: no `VK_PAD_*` keystroke queue. A
-  connected pad always returns `ERROR_EMPTY` (4306) with a zeroed
-  `XINPUT_KEYSTROKE`; a disconnected one returns
-  `ERROR_DEVICE_NOT_CONNECTED`.
-- `XInputEnable` — GAP: a no-op. The `enable=FALSE` "mute input
-  while unfocused" latch is not tracked, so state reads stay live
-  regardless of focus.
+- `XInputGetKeystroke` — REAL. Per-slot (`0..3`) digital edge
+  detection across all 14 buttons, 2 analog triggers (threshold
+  30), and 2x8-way analog thumbsticks into a bounded `VK_PAD_*`
+  ring queue (`userland/libs/common/duet_xinput.h`), with
+  `XUSER_INDEX_ANY` (`0xFF`) round-robin polling,
+  `ERROR_BAD_ARGUMENTS` rejection on invalid indices/NULL output,
+  disconnect queue flush, `ERROR_EMPTY` (4306) when idle, and
+  `ERROR_DEVICE_NOT_CONNECTED` (1167) when disconnected.
+- `XInputEnable` — REAL. Atomic process-local mute latch
+  (default enabled). While disabled (`enable == FALSE`),
+  `XInputGetState` returns `ERROR_SUCCESS` with zeroed
+  `XINPUT_GAMEPAD` fields while preserving `dwPacketNumber` and
+  connection status, and `XInputGetKeystroke` suppresses new
+  keydowns while cleanly releasing any held virtual keys.
 
 The kernel side is host-tested by `tests/host/test_hid_gamepad.cpp`
-and the gamepad arm of `XhciDescriptorSelfTest` at boot; the
-`xinput_smoke` PE fixture exercises the DLL in the ring-3 battery,
-where the codes it checks are the real connection state. GAP: the
-userland wire twin has no host test of its own pinning it against
-the kernel twin — the `static_assert` pair catches a size change
-but not a field reorder.
+and the gamepad arm of `XhciDescriptorSelfTest` at boot; the wire
+ABI is pinned by `tests/host/test_xinput_wire.cpp`, the mute latch
+and `VK_PAD_*` keystroke queue are host-tested by
+`tests/host/test_win32_srw_and_xinput.cpp`, and the `xinput_smoke`
+PE fixture exercises the DLL in the ring-3 battery, where the codes
+it checks are the real connection state.
 
 ### xaudio2_8.dll  (~315 LOC) — `XAudio2Create`, `CreateAudioReverb`, `CreateAudioVolumeMeter`
 
@@ -3186,8 +3202,11 @@ above and are deliberately absent from this list.
 - **APC delivery** — `QueueUserAPC` / `WaitForSingleObjectEx`
   alertable wait — STUB.
 - **CreateProcessAsUser** / `CreateProcessWithLogon` — STUB.
-- **Conditional variables** — `SleepConditionVariableSRW`
-  and `WakeConditionVariable` — STUB.
+- **Conditional variables** — `SleepConditionVariableSRW` (both
+  exclusive and `CONDITION_VARIABLE_LOCKMODE_SHARED`),
+  `SleepConditionVariableCS`, `WakeConditionVariable`, and
+  `WakeAllConditionVariable` — REAL (backed by `WaitOnAddress` /
+  `WakeByAddress*` in `userland/libs/common/duet_srwlock.h`).
 - **Thread pools** — `TpAllocPool`, `TpAllocWork`, the whole
   vista-era thread-pool API — STUB.
 

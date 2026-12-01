@@ -18,16 +18,19 @@
  * Build: tools/build/build-stub-dll.sh (base 0x10280000).
  */
 
+#include "../common/duet_xinput.h"
 #include "../dx_shared.h"
-#include "xinput_wire.h"
 
 #define ERROR_SUCCESS_ 0u
 #define ERROR_DEVICE_NOT_CONNECTED_ 1167u
-#define ERROR_EMPTY_ 4306u
 
 /* XINPUT_BATTERY_INFORMATION values. */
 #define BATTERY_TYPE_WIRED_ 0x01u
 #define BATTERY_LEVEL_FULL_ 0x03u
+
+/* Process-wide XInput state: mute latch (0 = enabled by default in BSS)
+ * plus per-slot previous digital state and bounded VK_PAD_* keystroke rings. */
+static DuetXInputContext g_xinput;
 
 /* SYS_GAMEPAD_STATE = 230 — rdi = slot, rsi = wire ptr, rdx = wire
  * size. Returns 0 on success, -1 on bad slot / size / missing
@@ -56,12 +59,18 @@ static int xi_query(DWORD user_index, DuetGamepadWire* wire)
     return wire->connected != 0;
 }
 
+static int xi_query_cb(uint32_t user_index, DuetGamepadWire* wire, void* fn_ctx)
+{
+    (void)fn_ctx;
+    return xi_query((DWORD)user_index, wire);
+}
+
 __declspec(dllexport) DWORD XInputGetState(DWORD user_index, void* state)
 {
     dx_gfx_trace(6);
     DuetGamepadWire wire;
     xi_query(user_index, &wire);
-    return duet_xinput_wire_to_state(&wire, (DuetXInputState*)state);
+    return (DWORD)duet_xinput_get_state(&g_xinput, &wire, (DuetXInputState*)state);
 }
 
 __declspec(dllexport) DWORD XInputGetCapabilities(DWORD user_index, DWORD flags, void* caps)
@@ -102,25 +111,19 @@ __declspec(dllexport) DWORD XInputGetBatteryInformation(DWORD user_index, BYTE d
     return ERROR_SUCCESS_;
 }
 
-/* XINPUT_KEYSTROKE = 8 bytes */
+/* XINPUT_KEYSTROKE = 8 bytes. Edge-detects buttons, triggers, and
+ * 8-way thumbsticks into a bounded per-slot VK_PAD_* ring buffer;
+ * supports XUSER_INDEX_ANY (0xFF). */
 __declspec(dllexport) DWORD XInputGetKeystroke(DWORD user_index, DWORD reserved, void* keystroke)
 {
-    (void)reserved;
-    if (keystroke)
-        dx_memzero(keystroke, 8);
-    DuetGamepadWire wire;
-    if (!xi_query(user_index, &wire))
-        return ERROR_DEVICE_NOT_CONNECTED_;
-    // GAP: no VK_PAD_* keystroke queue — connected pads report "no
-    // keystroke pending". Revisit if a game polls keystrokes for menus.
-    return ERROR_EMPTY_;
+    return (DWORD)duet_xinput_get_keystroke(&g_xinput, (uint32_t)user_index, (uint32_t)reserved,
+                                            (DuetXInputKeystroke*)keystroke, xi_query_cb, NULL);
 }
 
-/* XInputEnable returns void; toggles XInput's internal "ignore input"
- * flag. */
+/* XInputEnable returns void; toggles XInput's mute latch so unfocused
+ * apps receive neutral (zeroed) Gamepad data while connection status
+ * and dwPacketNumber remain intact. */
 __declspec(dllexport) void XInputEnable(BOOL enable)
 {
-    // GAP: the enable=FALSE "mute input while unfocused" latch is not
-    // tracked — state reads stay live. Revisit when focus loss matters.
-    (void)enable;
+    duet_xinput_enable(&g_xinput, enable != 0 ? 1 : 0);
 }
