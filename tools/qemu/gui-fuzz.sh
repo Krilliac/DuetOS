@@ -15,26 +15,28 @@
 #            re-pass the seed printed by a crashing run to repro.
 #
 # Env:
-#   DUETOS_PRESET   build preset (default x86_64-release)
-#   DUETOS_TIMEOUT  outer wallclock cap (default secs + 60)
-#   DUETOS_THEME    desktop theme (default classic)
+#   DUETOS_PRESET    build preset (default x86_64-debug)
+#   DUETOS_BUILD_DIR explicit build dir override (default build/<preset>)
+#   DUETOS_TIMEOUT   outer wallclock cap (default secs + 60)
+#   DUETOS_THEME     desktop theme (default duet)
 #
 # Serial transcript -> ${BUILD_DIR}/gui-fuzz.log
-# Exit 0 iff `[gui-fuzz] complete` appears AND the boot-log
-# regression scan finds no panic / oops / triple-fault; non-zero
-# otherwise. Doubles as a CI gate.
+# Exit 0 iff `[gui-fuzz] complete` appears, `[gui-fuzz] FAIL` does NOT
+# appear, AND the boot-log regression scan finds no panic / oops /
+# triple-fault; non-zero otherwise. Doubles as a CI gate.
 
 set -euo pipefail
 
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR REPO_ROOT
 
 SECS="${1:-25}"
 SEED="${2:-}"
-THEME="${DUETOS_THEME:-classic}"
+THEME="${DUETOS_THEME:-duet}"
 
-PRESET="${DUETOS_PRESET:-x86_64-release}"
-BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
+PRESET="${DUETOS_PRESET:-x86_64-debug}"
+BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
 ISO_OUT="${BUILD_DIR}/duetos-gui-fuzz.iso"
 ISO_STAGE="${BUILD_DIR}/duetos-gui-fuzz-stage"
 SERIAL_LOG="${BUILD_DIR}/gui-fuzz.log"
@@ -59,6 +61,22 @@ mkdir -p "${ISO_STAGE}/boot/grub"
 cp "${BUILD_DIR}/kernel/iso-stage/boot/duetos-kernel.elf" \
    "${ISO_STAGE}/boot/duetos-kernel.elf"
 cat > "${ISO_STAGE}/boot/grub/grub.cfg" <<EOF
+# Mirror boot/grub/grub.cfg + desktop-qmp-session.sh video setup so GRUB
+# hands off a Multiboot2 framebuffer tag to the kernel before GUI fuzzing.
+if loadfont unicode ; then
+    insmod gfxterm
+    if [ "\${feature_all_video_module}" = "y" ] ; then
+        insmod all_video
+    else
+        insmod vbe
+        insmod vga
+        insmod efi_gop
+        insmod efi_uga
+    fi
+    set gfxmode=1024x768x32
+    set gfxpayload=keep
+    terminal_output gfxterm
+fi
 set timeout=0
 set default=0
 menuentry "DuetOS — GUI fuzz" {
@@ -77,16 +95,23 @@ echo "[gui-fuzz] secs=${SECS} seed=${SEED:-<default>} theme=${THEME}"
 echo "[gui-fuzz] iso=${ISO_OUT}"
 echo "[gui-fuzz] timeout=${DUETOS_TIMEOUT}s  serial -> ${SERIAL_LOG}"
 
+QEMU_RC=0
 set +o pipefail
-"${SCRIPT_DIR}/run.sh" 2>&1 | tee "${SERIAL_LOG}" || true
+"${SCRIPT_DIR}/run.sh" 2>&1 | tee "${SERIAL_LOG}"
+QEMU_RC="${PIPESTATUS[0]}"
 set -o pipefail
 
 rc=0
+if grep -q "\[gui-fuzz\] FAIL" "${SERIAL_LOG}"; then
+    echo "[gui-fuzz] FAIL — explicit runner failure reported in serial log (qemu_rc=${QEMU_RC})" >&2
+    grep -n "\[gui-fuzz\] FAIL" "${SERIAL_LOG}" | head -10 >&2
+    rc=1
+fi
 # Not line-anchored: concurrent COM1 writers can prefix the
 # sentinel on its physical line. It is emitted exactly once, so
 # an unanchored match is unambiguous.
 if ! grep -q "\[gui-fuzz\] complete" "${SERIAL_LOG}"; then
-    echo "[gui-fuzz] FAIL — '[gui-fuzz] complete' sentinel not seen" >&2
+    echo "[gui-fuzz] FAIL — '[gui-fuzz] complete' sentinel not seen (qemu_rc=${QEMU_RC})" >&2
     rc=1
 fi
 # Unambiguous kernel-fault sentinels only. NOT a bare "#GP" — the

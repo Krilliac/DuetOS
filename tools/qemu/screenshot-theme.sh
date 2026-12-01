@@ -19,8 +19,9 @@
 # polling + PPM->PNG conversion; only the boot path differs.
 
 set -euo pipefail
-readonly SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+readonly SCRIPT_DIR REPO_ROOT
 
 if [[ $# -lt 2 ]]; then
     echo "usage: $0 <menu-entry-index> <output.png>" >&2
@@ -30,7 +31,13 @@ fi
 ENTRY_INDEX="$1"
 OUT_PNG="$2"
 PRESET="${DUETOS_PRESET:-x86_64-debug}"
-BUILD_DIR="${REPO_ROOT}/build/${PRESET}"
+BUILD_DIR="${DUETOS_BUILD_DIR:-${REPO_ROOT}/build/${PRESET}}"
+SMP="${DUETOS_SMP:-1}"
+ACCEL="tcg"
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then
+    ACCEL="kvm:tcg"
+fi
+ACCEL="${DUETOS_ACCEL:-${ACCEL}}"
 ISO_IMAGE="${BUILD_DIR}/duetos.iso"
 SERIAL_LOG="${BUILD_DIR}/screen.serial.log"
 PPM_OUT="${BUILD_DIR}/screen.ppm"
@@ -113,7 +120,7 @@ fi
 qemu-system-x86_64 \
     -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
     -drive "if=pflash,format=raw,file=${OVMF_VARS_COPY}" \
-    -machine q35 -cpu max -m 512M \
+    -machine "q35,accel=${ACCEL}" -cpu max -m 512M -smp "${SMP}" \
     -vga virtio \
     -display none \
     -serial "file:${SERIAL_LOG}" \
@@ -135,7 +142,8 @@ trap 'kill "${QEMU_PID}" 2>/dev/null || true; rm -f "${MON_SOCK}"' EXIT
 # painting). screenshot.sh uses the same marker — kheartbeat is a
 # scheduler-thread tick that fires AFTER the full ring-3 spawn
 # settles, which under TCG can push past the harness budget.
-readonly BOOT_MARKER="${DUETOS_BOOT_MARKER:-bringup-complete}"
+BOOT_MARKER="${DUETOS_BOOT_MARKER:-bringup-complete}"
+readonly BOOT_MARKER
 for _ in $(seq 1 "${DUETOS_BOOT_WAIT_SECS:-600}"); do
     if [[ -f "${SERIAL_LOG}" ]] && grep -q "${BOOT_MARKER}" "${SERIAL_LOG}"; then
         break
