@@ -1517,3 +1517,10 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Browser TabStrip model, active-index preservation, cycling, and horizontal
+# overflow scroll layout/hit-testing (apps/browser/tab_strip.{h,cpp}).
+add_host_test(browser_tab_strip)
+target_sources(test_browser_tab_strip PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/apps/browser/tab_strip.cpp"
+)
