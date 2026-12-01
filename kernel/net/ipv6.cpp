@@ -309,6 +309,19 @@ void SendNeighborAdvert(u32 iface_index, const u8* eth, const Ipv6Header& hdr, c
         Ipv6StatIncrement(&Ipv6Stats::tx_failures);
 }
 
+bool Ipv6IsUnspecified(const Ipv6Address& a)
+{
+    for (u32 i = 0; i < 16; ++i)
+        if (a.octets[i] != 0)
+            return false;
+    return true;
+}
+
+bool Ipv6IsMulticast(const Ipv6Address& a)
+{
+    return a.octets[0] == 0xFF;
+}
+
 // ICMPv6 demux: echo request -> reply; Neighbor Solicitation -> NA.
 void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u8* icmp, u64 icmp_len)
 {
@@ -320,6 +333,9 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
         return;
 
     if (!InterfaceIsBound(iface_index))
+        return;
+    // Never reflect replies to a multicast or unspecified source address.
+    if (Ipv6IsMulticast(hdr.src) || Ipv6IsUnspecified(hdr.src))
         return;
     const Ipv6Address our_ll = LinkLocalFromMac(InterfaceMac(iface_index));
 
@@ -333,12 +349,16 @@ void HandleIcmpv6(u32 iface_index, const u8* eth, const Ipv6Header& hdr, const u
     }
     else if (icmp[0] == kIcmpv6NeighborSolicit && icmp_len >= 24)
     {
+        // RFC 4861 §7.1.1: Neighbor Solicitations MUST have hop_limit == 255
+        // and ICMP code == 0 so off-link routers cannot spoof on-link ND.
+        if (hdr.hop_limit != 255 || icmp[1] != 0)
+            return;
         Ipv6StatIncrement(&Ipv6Stats::nd_solicit_rx);
         // Target address sits at bytes 8..23 of the NS message.
         Ipv6Address target = {};
         for (u32 i = 0; i < 16; ++i)
             target.octets[i] = icmp[8 + i];
-        if (!Ipv6Eq(target, our_ll))
+        if (Ipv6IsMulticast(target) || !Ipv6Eq(target, our_ll))
             return;
         // Accept the NS if destined to our LL or its solicited-node
         // multicast group.
@@ -386,48 +406,18 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
         HandleIcmpv6(iface_index, eth, hdr, l4, l4_len);
         break;
     case kIpProtoUdp:
-    {
+        // Fail closed: forwarding IPv6 UDP into the IPv4-keyed UDP demux
+        // without IPv6 firewall evaluation bypassed Ingress=Deny and
+        // per-port DENY rules (and fabricated peer 0.0.0.0). Drop until
+        // native IPv6 firewall rules and IPv6-keyed sockets exist.
         Ipv6StatIncrement(&Ipv6Stats::rx_udp);
-        if (l4_len < 8)
-            break;
-        // Validate the UDP checksum over the IPv6 pseudo-header
-        // (mandatory under IPv6 — RFC 8200 §8.1).
-        if (Ipv6PseudoChecksum(hdr.src, hdr.dst, kIpProtoUdp, l4, l4_len) != 0)
-            break;
-        const u16 src_port = (u16(l4[0]) << 8) | u16(l4[1]);
-        const u16 dst_port = (u16(l4[2]) << 8) | u16(l4[3]);
-        const u16 udp_len = (u16(l4[4]) << 8) | u16(l4[5]);
-        if (udp_len < 8 || udp_len > l4_len)
-            break;
-        // GAP: v6 peer address not threaded into the v4-keyed UDP
-        // demux — deliver with a zero v4 placeholder so the shared
-        // transport runs but can't misattribute an IPv4 peer. Revisit
-        // when the demux tables grow a v6 key.
-        const Ipv4Address placeholder = {};
-        NetUdpDispatch(iface_index, placeholder, src_port, dst_port, l4 + 8, udp_len - 8);
         break;
-    }
     case kIpProtoTcp:
-    {
+        // Fail closed: same ingress firewall bypass prevention as UDP above.
+        // Drop IPv6 TCP until native IPv6 firewall evaluation and IPv6-keyed
+        // TCBs exist.
         Ipv6StatIncrement(&Ipv6Stats::rx_tcp);
-        if (l4_len < 20)
-            break;
-        if (Ipv6PseudoChecksum(hdr.src, hdr.dst, kIpProtoTcp, l4, l4_len) != 0)
-            break;
-        MacAddress peer_mac = {};
-        for (u32 i = 0; i < 6; ++i)
-            peer_mac.octets[i] = eth[6 + i];
-        // GAP: same v4-keyed-demux limitation as UDP above — the TCB
-        // table is keyed on Ipv4Address, so a v6 segment is handed to
-        // OnSegment with a zero v4 peer. Real v6 TCBs need a tagged
-        // address key. Revisit with the v6 socket layer.
-        // GAP: IPv6 traffic-class ECN (CE) is not threaded — the ECN
-        // data plane is IPv4-only for now (ip_ce defaults to false);
-        // revisit with the v6 socket layer.
-        const Ipv4Address placeholder = {};
-        tcp::OnSegment(iface_index, peer_mac, placeholder, l4, l4_len);
         break;
-    }
     default:
         Ipv6StatIncrement(&Ipv6Stats::rx_other_proto);
         break;

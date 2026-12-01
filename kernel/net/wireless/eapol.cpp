@@ -170,16 +170,17 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
 
     u8* body = frame + kEapolHdrBytes;
     const u32 body_len = ReadBe16(frame, 2);
-    if (body_len > len - kEapolHdrBytes)
+    if (body_len < kEapolKeyFixedBytes || body_len > len - kEapolHdrBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    // Zero the MIC field in-place before computing.
+    // Zero the MIC field in-place before computing over the complete
+    // EAPOL frame (4-byte header + body) per IEEE 802.11-2020 §12.7.2.
     ZeroBytes(body + kMicOffsetInBody, kEapolMicBytes);
 
     if (kdv == kKdvHmacSha1)
     {
         u8 mac[20];
-        duetos::crypto::HmacSha1(kck, kck_len, body, body_len, mac);
+        duetos::crypto::HmacSha1(kck, kck_len, frame, kEapolHdrBytes + body_len, mac);
         // EAPOL-Key MIC for HMAC-SHA1 is the first 16 bytes.
         for (u32 i = 0; i < kEapolMicBytes; ++i)
             body[kMicOffsetInBody + i] = mac[i];
@@ -211,35 +212,31 @@ constexpr u32 kMicOffsetInBody = 1u + 2u + 2u + 8u + 32u + 16u + 8u + 8u;
         return ::duetos::core::Err{::duetos::core::ErrorCode::Unsupported};
     }
 
-    // Build a working copy of the body with the MIC field zeroed.
-    u8 work[kEapolKeyFixedBytes + kEapolKeyDataMaxBytes];
+    // Build a working copy of the entire EAPOL frame (header + body)
+    // with the MIC field zeroed per IEEE 802.11-2020 §12.7.2.
+    u8 work[kEapolHdrBytes + kEapolKeyFixedBytes + kEapolKeyDataMaxBytes];
     const u32 body_len = ReadBe16(frame, 2);
-    if (body_len > sizeof(work) || body_len > len - kEapolHdrBytes)
+    if (body_len < kEapolKeyFixedBytes || body_len > kEapolKeyFixedBytes + kEapolKeyDataMaxBytes ||
+        body_len > len - kEapolHdrBytes)
         return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
 
-    const u8* body = frame + kEapolHdrBytes;
-    for (u32 i = 0; i < body_len; ++i)
-        work[i] = body[i];
-    ZeroBytes(work + kMicOffsetInBody, kEapolMicBytes);
+    const u32 total_len = kEapolHdrBytes + body_len;
+    for (u32 i = 0; i < total_len; ++i)
+        work[i] = frame[i];
+    ZeroBytes(work + kEapolHdrBytes + kMicOffsetInBody, kEapolMicBytes);
 
     u8 expected[20];
-    duetos::crypto::HmacSha1(kck, kck_len, work, body_len, expected);
+    duetos::crypto::HmacSha1(kck, kck_len, work, total_len, expected);
+    const u8* body = frame + kEapolHdrBytes;
+    u8 diff = 0;
     for (u32 i = 0; i < kEapolMicBytes; ++i)
+        diff |= static_cast<u8>(body[kMicOffsetInBody + i] ^ expected[i]);
+    if (diff != 0)
     {
-        if (body[kMicOffsetInBody + i] != expected[i])
-        {
-            // Demoted to DEBUG: MIC mismatch is a legitimate per-frame
-            // outcome (wrong password, corrupted frame, tamper-detect
-            // self-test exercising the failure leg). The `RecordErr`
-            // below + the caller's `Err` return are the real notification
-            // channels; an unconditional WARN here flooded the boot log
-            // on every tamper-test run.
-            KLOG_DEBUG_AV(::duetos::core::LogArea::Wireless, "net/wireless/eapol",
-                          "mic-verify: byte mismatch at offset", static_cast<u64>(i));
-            diag::RecordErr(diag::Layer::Eapol, "mic-verify-fail", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
-                            i, body_len, 0);
-            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
-        }
+        KLOG_DEBUG_A(::duetos::core::LogArea::Wireless, "net/wireless/eapol", "mic-verify: MIC mismatch");
+        diag::RecordErr(diag::Layer::Eapol, "mic-verify-fail", static_cast<u32>(::duetos::core::ErrorCode::Corrupt), 0,
+                        body_len, 0);
+        return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
     }
     diag::RecordOk(diag::Layer::Eapol, "mic-verify-ok", body_len, 0, 0);
     return ::duetos::core::Result<void>{};
@@ -278,11 +275,17 @@ void EapolSelfTest()
     auto vr = EapolMicVerify(frame, frame_len, kck, 16, kKdvHmacSha1);
     KASSERT(vr.has_value(), "net/wireless/eapol", "EAPOL MIC verify failed");
 
-    // Tamper one byte → MIC must fail.
+    // Tamper one byte in body -> MIC must fail.
     frame[kEapolHdrBytes + 5] ^= 0x01;
     auto vr2 = EapolMicVerify(frame, frame_len, kck, 16, kKdvHmacSha1);
-    KASSERT(!vr2.has_value(), "net/wireless/eapol", "EAPOL MIC verify accepted tampered frame");
+    KASSERT(!vr2.has_value(), "net/wireless/eapol", "EAPOL MIC verify accepted tampered body");
     frame[kEapolHdrBytes + 5] ^= 0x01;
+
+    // Tamper EAPOL header version byte -> MIC must also cover the 4-byte header.
+    frame[0] ^= 0x01;
+    auto vr3 = EapolMicVerify(frame, frame_len, kck, 16, kKdvHmacSha1);
+    KASSERT(!vr3.has_value(), "net/wireless/eapol", "EAPOL MIC verify accepted tampered header");
+    frame[0] ^= 0x01;
 
     // Parse round-trip — recover the field values.
     EapolKeyFrame out{};

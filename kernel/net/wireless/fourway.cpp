@@ -1,11 +1,12 @@
 #include "net/wireless/fourway.h"
 
 #include "core/panic.h"
-#include "log/klog.h"
 #include "crypto/aes.h"
 #include "crypto/aes_keywrap.h"
 #include "crypto/prf.h"
+#include "log/klog.h"
 #include "net/wireless/wifi_diag.h"
+#include "util/random.h"
 
 namespace duetos::net::wireless
 {
@@ -91,14 +92,6 @@ void BuildPrfSeed(const u8 spa[6], const u8 aa[6], const u8 snonce[32], const u8
     }
 }
 
-bool IsAllZero(const u8* buf, u32 len)
-{
-    for (u32 i = 0; i < len; ++i)
-        if (buf[i] != 0)
-            return false;
-    return true;
-}
-
 // Walk an EAPOL key-data field looking for a GTK KDE.
 // KDE format: u8 type=0xDD, u8 len, u8 oui[3]={00:0F:AC},
 // u8 data_type=1 (GTK), u8 KeyId+TX, u8 reserved, u8 gtk[N].
@@ -109,10 +102,9 @@ bool IsAllZero(const u8* buf, u32 len)
 //                 KDE. Legitimate for early-WPA setups that ship
 //                 the GTK in a separate Group Key Handshake.
 //   Corrupt     — A KDE length advanced past `key_data_len`, or
-//                 the GTK payload exceeded `gtk_capacity`. Caller
-//                 must fail the handshake — silently treating
-//                 this as None used to leave the link "connected"
-//                 with no broadcast key, dropping all multicast.
+//                 the GTK payload is not a valid 16/32-byte key or
+//                 exceeded `gtk_capacity`. Caller must fail the
+//                 handshake.
 enum class GtkKdeResult : u8
 {
     None = 0,
@@ -133,11 +125,11 @@ GtkKdeResult ExtractGtkKde(const u8* key_data, u32 key_data_len, u8* gtk, u32 gt
         if (type == 0xDD && len >= 6 && key_data[off + 2] == 0x00 && key_data[off + 3] == 0x0F &&
             key_data[off + 4] == 0xAC && key_data[off + 5] == 0x01)
         {
-            // GTK KDE.
+            // GTK KDE: 6-byte header + 16-byte (CCMP/GCMP-128) or 32-byte (GCMP-256) GTK.
             const u8 key_id_tx = key_data[off + 6];
             // off+7 reserved
             const u32 gtk_bytes = static_cast<u32>(len) - 6u;
-            if (gtk_bytes > gtk_capacity)
+            if ((gtk_bytes != 16u && gtk_bytes != 32u) || gtk_bytes > gtk_capacity)
                 return GtkKdeResult::Corrupt;
             for (u32 i = 0; i < gtk_bytes; ++i)
                 gtk[i] = key_data[off + 8 + i];
@@ -195,10 +187,10 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
     if (!pr.has_value())
         return pr;
 
-    // Replay-counter check: incoming counter must be > last seen
-    // (after the first non-zero one). On first message we just
-    // record it.
-    if (!IsAllZero(ctx.last_replay, kEapolReplayBytes) && !ReplayGt(f.replay_counter, ctx.last_replay))
+    // Replay-counter check: once any message has been accepted, every
+    // subsequent incoming replay counter must be strictly greater
+    // (including when the initial replay counter was all-zero).
+    if (ctx.replay_seen && !ReplayGt(f.replay_counter, ctx.last_replay))
     {
         ++ctx.retries_seen;
         KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
@@ -234,12 +226,15 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
         }
         CopyBytes(ctx.anonce, f.key_nonce, 32);
         CopyBytes(ctx.last_replay, f.replay_counter, kEapolReplayBytes);
+        ctx.replay_seen = true;
         ++ctx.messages_processed;
-        // Generate SNonce. v0: deterministic from MAC + replay
-        // counter so the self-test can KAT against a known PTK.
-        // Real driver will replace with random.
-        for (u32 i = 0; i < 32; ++i)
-            ctx.snonce[i] = static_cast<u8>(0xC0u ^ ctx.sta_mac[i % 6] ^ ctx.last_replay[i % 8] ^ i);
+        // Generate fresh 256-bit SNonce from kernel CSPRNG.
+        for (u32 off = 0; off < 32; off += 8)
+        {
+            const u64 r = ::duetos::core::RandomU64();
+            for (u32 b = 0; b < 8; ++b)
+                ctx.snonce[off + b] = static_cast<u8>((r >> (b * 8u)) & 0xFFu);
+        }
 
         // Derive PTK.
         u8 seed[76];
@@ -267,29 +262,42 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
                             static_cast<u64>(ctx.state), 0, 0);
             return ::duetos::core::Err{::duetos::core::ErrorCode::BadState};
         }
-        // Verify MIC against KCK.
+        // Verify MIC against KCK first.
         const u16 kdv = ctx.aes_cmac ? kKdvAesCmac : kKdvHmacSha1;
         auto vr = EapolMicVerify(frame, len, FourWayKck(ctx), kKckBytes, kdv);
         if (!vr.has_value())
         {
             ++ctx.mic_failures;
             ctx.state = FourWayState::Failed;
-            // WARN, not ERROR: a failed M3 MIC is a normal
-            // remote-input protocol rejection (wrong PSK is the
-            // common case). The Err return + ctx.state=Failed +
-            // RecordErr are the real notification channels; an [E]
-            // sentinel here floods the error log on every wrong
-            // password and trips the boot-log [E] CI grep.
-            // DEBUG (not WARN): MIC verify failing is a legitimate
-            // per-handshake outcome — wrong PSK, AP-side bug, or the
-            // tamper-detect self-test deliberately corrupting M3. The
-            // RecordErr below + the caller's `Err` return propagate the
-            // failure; a WARN sentinel here floods the boot log on
-            // every tamper-test run with no actionable signal.
             KLOG_DEBUG_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
                          "M3 MIC verify FAILED — handshake aborted");
             diag::RecordErr(diag::Layer::Eapol, "4way-m3-mic", static_cast<u32>(vr.error()), 0, 0, 0);
             return vr;
+        }
+        // IEEE 802.11-2020 §12.7.6.4: M3 ANonce MUST match the ANonce from M1.
+        u8 anonce_diff = 0;
+        for (u32 i = 0; i < 32; ++i)
+            anonce_diff |= static_cast<u8>(f.key_nonce[i] ^ ctx.anonce[i]);
+        if (anonce_diff != 0)
+        {
+            ++ctx.mic_failures;
+            ctx.state = FourWayState::Failed;
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                        "M3 ANonce mismatch — handshake aborted");
+            diag::RecordErr(diag::Layer::Eapol, "4way-m3-anonce", static_cast<u32>(::duetos::core::ErrorCode::Corrupt),
+                            0, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
+        }
+        // RSN M3 carrying KeyData (GTK KDE) MUST be AES-KW encrypted under KEK.
+        if (f.key_data_len > 0 && !encrypted)
+        {
+            ++ctx.mic_failures;
+            ctx.state = FourWayState::Failed;
+            KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
+                        "M3 unencrypted KeyData rejected — handshake aborted");
+            diag::RecordErr(diag::Layer::Eapol, "4way-m3-plaintext-kd",
+                            static_cast<u32>(::duetos::core::ErrorCode::Corrupt), f.key_data_len, 0, 0);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::Corrupt};
         }
         // Decide which buffer + length we're walking for KDEs. If
         // KeyInfo.Encrypted is set, the KeyData is AES-KW-wrapped
@@ -375,6 +383,7 @@ void FourWayInit(FourWayContext& ctx, const u8 pmk[32], const u8 sta_mac[6], con
             }
         }
         CopyBytes(ctx.last_replay, f.replay_counter, kEapolReplayBytes);
+        ctx.replay_seen = true;
         ++ctx.messages_processed;
         ctx.state = FourWayState::AwaitingM4Ack;
         KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway", "M3 processed — awaiting M4 ack");
@@ -501,8 +510,8 @@ void FourWaySelfTest()
     auto vr = EapolMicVerify(m2_buf, m2_len, FourWayKck(ctx), kKckBytes, kKdvHmacSha1);
     KASSERT(vr.has_value(), "net/wireless/fourway", "M2 self-MIC verify failed");
 
-    // Build M3 with a GTK KDE; feed to supplicant; verify state +
-    // GTK extraction. M3 must include MIC over body keyed on KCK.
+    // Build M3 with a GTK KDE padded to 32 bytes and AES-KW wrapped
+    // under the KEK (RSN M3 requires kKiEncrypted for KeyData).
     u8 m3_keydata[32];
     u32 kd = 0;
     m3_keydata[kd++] = 0xDD; // KDE type
@@ -515,19 +524,31 @@ void FourWaySelfTest()
     m3_keydata[kd++] = 0x00;
     for (u32 i = 0; i < 16; ++i)
         m3_keydata[kd++] = static_cast<u8>(0xE0 + i);
+    // 802.11i KeyData pad: 0xDD then zeros to 8-byte boundary (32 bytes).
+    m3_keydata[kd++] = 0xDD;
+    while (kd < 32)
+        m3_keydata[kd++] = 0x00;
+
+    u8 m3_wrapped[40];
+    {
+        duetos::crypto::AesCtx wrap_ctx;
+        duetos::crypto::AesKeyExpand128(wrap_ctx, FourWayKek(ctx));
+        KASSERT(duetos::crypto::AesKeyWrap(wrap_ctx, m3_keydata, 32, m3_wrapped), "net/wireless/fourway",
+                "AES-KW wrap of M3 key data failed");
+    }
 
     EapolKeyFrame m3{};
     m3.version = 2;
     m3.packet_type = kEapolPacketTypeKey;
     m3.descriptor_type = kEapolKeyDescriptorRsn;
-    m3.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKdvHmacSha1;
+    m3.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKiEncrypted | kKdvHmacSha1;
     m3.key_length = 16;
     for (u32 i = 0; i < 32; ++i)
         m3.key_nonce[i] = m1.key_nonce[i];
     for (u32 i = 0; i < 8; ++i)
         m3.replay_counter[i] = static_cast<u8>(i + 2);
-    m3.key_data_len = static_cast<u16>(kd);
-    m3.key_data = m3_keydata;
+    m3.key_data_len = 40;
+    m3.key_data = m3_wrapped;
 
     u8 m3_buf[256] = {};
     u32 m3_len = 0;
@@ -552,86 +573,48 @@ void FourWaySelfTest()
     KASSERT(vr4.has_value(), "net/wireless/fourway", "M4 MIC verify failed");
 
     // ---------------------------------------------------------------
-    // Encrypted-M3 path: a real AP wraps M3 KeyData with AES-KW under
-    // the KEK before transmitting. Before AES-KW landed we rejected
-    // such M3s with Unsupported. Now we run a second handshake whose
-    // M3 ships the same GTK KDE wrapped under the freshly-derived
-    // KEK, asserting that:
-    //   1. AesKeyUnwrap succeeds on properly-wrapped data.
-    //   2. The GTK comes out byte-identical to the pre-wrap KDE.
-    //   3. A tampered ciphertext fails integrity, marks the context
-    //      Failed, and increments mic_failures.
+    // Negative M3 checks:
+    //   1. Plaintext M3 KeyData (missing kKiEncrypted) must be rejected.
+    //   2. Tampered AES-KW ciphertext fails integrity and bumps mic_failures.
     {
-        FourWayContext c2{};
-        FourWayInit(c2, pmk, spa, aa, /*sha256=*/false, /*aes_cmac=*/false);
-        auto pr_a = FourWayProcessIncoming(c2, m1_buf, m1_len);
-        KASSERT(pr_a.has_value(), "net/wireless/fourway", "encrypted M1 process failed");
-        KASSERT(c2.ptk_valid, "net/wireless/fourway", "encrypted PTK not derived after M1");
+        FourWayContext c_plain{};
+        FourWayInit(c_plain, pmk, spa, aa, /*sha256=*/false, /*aes_cmac=*/false);
+        KASSERT(FourWayProcessIncoming(c_plain, m1_buf, m1_len).has_value(), "net/wireless/fourway",
+                "plaintext-M3 prereq M1 failed");
+        EapolKeyFrame m3p = m3;
+        m3p.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKdvHmacSha1;
+        m3p.key_data = m3_keydata;
+        m3p.key_data_len = 24;
+        u8 m3p_buf[256] = {};
+        u32 m3p_len = 0;
+        KASSERT(EapolKeyBuild(m3p, m3p_buf, sizeof(m3p_buf), &m3p_len).has_value(), "net/wireless/fourway",
+                "plaintext M3 build failed");
+        KASSERT(EapolMicPatch(m3p_buf, m3p_len, FourWayKck(c_plain), kKckBytes, kKdvHmacSha1).has_value(),
+                "net/wireless/fourway", "plaintext M3 MIC patch failed");
+        KASSERT(!FourWayProcessIncoming(c_plain, m3p_buf, m3p_len).has_value(), "net/wireless/fourway",
+                "plaintext M3 KeyData was accepted");
+        KASSERT(c_plain.state == FourWayState::Failed, "net/wireless/fourway",
+                "plaintext M3 did not move state to Failed");
 
-        // Wrap the same plaintext key data we used in the plaintext
-        // M3 above. Wrap input must be a multiple of 8; m3_keydata
-        // is 30 bytes (KDE 24 + GTK 16 already aligned -> wait,
-        // 2 (header) + 6 (OUI/type/id/resv) + 16 (GTK) = 24 -> kd
-        // ends at 24). Pad with the 802.11i 0xDD/0x00 pad to make
-        // the input 32 bytes.
-        u8 plain_kd[32];
-        for (u32 i = 0; i < 24; ++i)
-            plain_kd[i] = m3_keydata[i];
-        // 802.11i KeyData pad: 0xDD then zeros.
-        plain_kd[24] = 0xDD;
-        for (u32 i = 25; i < 32; ++i)
-            plain_kd[i] = 0x00;
-
-        u8 wrapped_kd[40]; // 32 plaintext + 8 IV semi-block
-        duetos::crypto::AesCtx wrap_ctx;
-        duetos::crypto::AesKeyExpand128(wrap_ctx, FourWayKek(c2));
-        const bool wrap_ok = duetos::crypto::AesKeyWrap(wrap_ctx, plain_kd, 32, wrapped_kd);
-        KASSERT(wrap_ok, "net/wireless/fourway", "AES-KW wrap of synthetic key data failed");
-
-        EapolKeyFrame m3e{};
-        m3e.version = 2;
-        m3e.packet_type = kEapolPacketTypeKey;
-        m3e.descriptor_type = kEapolKeyDescriptorRsn;
-        m3e.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKiEncrypted | kKdvHmacSha1;
-        m3e.key_length = 16;
-        for (u32 i = 0; i < 32; ++i)
-            m3e.key_nonce[i] = m1.key_nonce[i];
-        for (u32 i = 0; i < 8; ++i)
-            m3e.replay_counter[i] = static_cast<u8>(i + 2);
-        m3e.key_data_len = 40;
-        m3e.key_data = wrapped_kd;
-
-        u8 m3e_buf[256] = {};
-        u32 m3e_len = 0;
-        auto br3e = EapolKeyBuild(m3e, m3e_buf, sizeof(m3e_buf), &m3e_len);
-        KASSERT(br3e.has_value(), "net/wireless/fourway", "encrypted M3 build failed");
-        auto pp_e = EapolMicPatch(m3e_buf, m3e_len, FourWayKck(c2), kKckBytes, kKdvHmacSha1);
-        KASSERT(pp_e.has_value(), "net/wireless/fourway", "encrypted M3 MIC patch failed");
-
-        auto pr_e = FourWayProcessIncoming(c2, m3e_buf, m3e_len);
-        KASSERT(pr_e.has_value(), "net/wireless/fourway", "encrypted M3 process failed");
-        KASSERT(c2.state == FourWayState::AwaitingM4Ack, "net/wireless/fourway",
-                "encrypted M3 didn't advance to AwaitingM4Ack");
-        KASSERT(c2.gtk_valid && c2.gtk_len == 16, "net/wireless/fourway", "encrypted M3 didn't extract GTK");
-        for (u32 i = 0; i < 16; ++i)
-            KASSERT(c2.gtk[i] == static_cast<u8>(0xE0 + i), "net/wireless/fourway",
-                    "encrypted M3 GTK bytes mismatch (unwrap output corrupt)");
-
-        // Tampered-M3 negative case — flip a byte in the wrapped IV
-        // and assert the unwrap integrity check rejects it. Use a
-        // FRESH context (the previous one already advanced past M3).
+        // Tampered-M3 negative case — wrap under c3's KEK, flip one
+        // bit in the wrapped IV, and assert AES-KW integrity rejects it.
         FourWayContext c3{};
         FourWayInit(c3, pmk, spa, aa, /*sha256=*/false, /*aes_cmac=*/false);
         auto pr_b = FourWayProcessIncoming(c3, m1_buf, m1_len);
         KASSERT(pr_b.has_value(), "net/wireless/fourway", "tampered-M3 prereq M1 failed");
 
         u8 wrapped_tamper[40];
-        for (u32 i = 0; i < 40; ++i)
-            wrapped_tamper[i] = wrapped_kd[i];
+        {
+            duetos::crypto::AesCtx wrap_ctx;
+            duetos::crypto::AesKeyExpand128(wrap_ctx, FourWayKek(c3));
+            KASSERT(duetos::crypto::AesKeyWrap(wrap_ctx, m3_keydata, 32, wrapped_tamper), "net/wireless/fourway",
+                    "AES-KW wrap for tampered M3 failed");
+        }
         wrapped_tamper[0] ^= 0x01; // flip a bit in the wrapped IV
 
-        EapolKeyFrame m3t = m3e;
+        EapolKeyFrame m3t = m3;
         m3t.key_data = wrapped_tamper;
+        m3t.key_data_len = 40;
         u8 m3t_buf[256] = {};
         u32 m3t_len = 0;
         auto br3t = EapolKeyBuild(m3t, m3t_buf, sizeof(m3t_buf), &m3t_len);
@@ -645,7 +628,7 @@ void FourWaySelfTest()
         KASSERT(c3.mic_failures == mic_before + 1u, "net/wireless/fourway", "tampered M3 didn't bump mic_failures");
     }
     KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/fourway",
-                "self-test OK (M1+M2+M3+M4 + GTK + MIC + encrypted M3 + tamper-detect verified)");
+                "self-test OK (M1+M2+encrypted M3+M4 + GTK + MIC + plaintext/tamper rejection verified)");
 }
 
 } // namespace duetos::net::wireless

@@ -1,6 +1,8 @@
 #include "net/wireless/test/fake_ap.h"
 
 #include "core/panic.h"
+#include "crypto/aes.h"
+#include "crypto/aes_keywrap.h"
 #include "crypto/pbkdf2.h"
 #include "crypto/prf.h"
 #include "net/wireless/wifi_diag.h"
@@ -331,7 +333,7 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     }
     ++ap->m2_received_ok;
 
-    // Build M3 with GTK KDE.
+    // Build M3 with GTK KDE padded to 32 bytes and AES-KW wrapped under KEK.
     u8 m3_keydata[32];
     u32 kd = 0;
     m3_keydata[kd++] = 0xDD;
@@ -344,18 +346,28 @@ u32 FakeApBuildAssocResponse(FakeAp* ap, const u8 sta_mac[6], u8* out, u32 cap)
     m3_keydata[kd++] = 0x00;
     for (u32 i = 0; i < 16; ++i)
         m3_keydata[kd++] = ap->gtk[i];
+    // 802.11i KeyData pad: 0xDD then zeros to 8-byte boundary (32 bytes).
+    m3_keydata[kd++] = 0xDD;
+    while (kd < 32)
+        m3_keydata[kd++] = 0x00;
+
+    u8 wrapped_kd[40];
+    duetos::crypto::AesCtx kek_ctx;
+    duetos::crypto::AesKeyExpand128(kek_ctx, ap->ptk + kKckBytes);
+    if (!duetos::crypto::AesKeyWrap(kek_ctx, m3_keydata, 32, wrapped_kd))
+        return ::duetos::core::Err{::duetos::core::ErrorCode::IoError};
 
     EapolKeyFrame f{};
     f.version = 2;
     f.packet_type = kEapolPacketTypeKey;
     f.descriptor_type = kEapolKeyDescriptorRsn;
-    f.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKdvHmacSha1;
+    f.key_info = kKiKeyType | kKiAck | kKiMic | kKiInstall | kKiSecure | kKiEncrypted | kKdvHmacSha1;
     f.key_length = 16;
     IncrementReplay(ap->replay_counter);
     CopyBytes(f.replay_counter, ap->replay_counter, 8);
     CopyBytes(f.key_nonce, ap->anonce, 32);
-    f.key_data = m3_keydata;
-    f.key_data_len = static_cast<u16>(kd);
+    f.key_data = wrapped_kd;
+    f.key_data_len = sizeof(wrapped_kd);
 
     u32 m3_len = 0;
     auto br = EapolKeyBuild(f, m3_out, m3_cap, &m3_len);

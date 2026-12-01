@@ -278,7 +278,7 @@ const char* WirelessSecurityName(WirelessSecurity s)
         {
         case kIeSsid:
             CopySanitizedSsid(parsed->ssid, payload, len);
-            parsed->ssid_length = len;
+            parsed->ssid_length = (len < kSsidMaxBytes) ? len : kSsidMaxBytes;
             parsed->hidden_ssid = (len == 0);
             break;
         case kIeSupportedRates:

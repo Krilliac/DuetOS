@@ -104,6 +104,7 @@ struct SocketTeardown
     tcp::TcbId tcb = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
     i32 loopback_pipe_send_idx = -1;
+    i32 loopback_pending_accept_idx = -1;
     SocketDgram* udp_rx = nullptr;
     bool taken = false;
 };
@@ -232,6 +233,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     out.tcb = s.tcb;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
     out.loopback_pipe_send_idx = s.loopback_pipe_send_idx;
+    out.loopback_pending_accept_idx = s.loopback_pending_accept_idx;
     out.udp_rx = s.udp_rx;
     out.taken = true;
     s.in_use = false;
@@ -271,6 +273,8 @@ void FinishSocketTeardown(const SocketTeardown& td)
         ::duetos::ipc::PipeReleaseRead(static_cast<u32>(td.loopback_pipe_recv_idx));
     if (td.loopback_pipe_send_idx >= 0)
         ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(td.loopback_pipe_send_idx));
+    if (td.loopback_pending_accept_idx >= 0)
+        SocketRelease(static_cast<u32>(td.loopback_pending_accept_idx));
 }
 
 // Caller holds g_sock_lock. Reserved slots are allocation transactions
@@ -572,11 +576,19 @@ bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port)
 {
     if (idx >= kSocketPoolCap)
         return false;
+    // Refuse unprivileged socket binds on well-known privileged ports (< 1024).
+    // Kernel services (DHCP :68) use stack.cpp's NetUdpBindRx directly rather
+    // than SocketBind, and DRSH/netd bind >= 1024.
+    if (local_port != 0 && local_port < 1024)
+        return false;
     u32 local_iface_index = kInvalidNetInterfaceIndex;
     if (!IpZero(local_ip))
         (void)InterfaceForLocalAddress(local_ip, &local_iface_index);
     SocketOperationPin pin(idx);
     if (!pin)
+        return false;
+    const u16 sock_type = SocketTypeOf(idx);
+    if (sock_type == kSocketTypeDgram && local_port != 0 && NetUdpPortBoundByKernel(local_port))
         return false;
     sync::SpinLockGuard guard(g_sock_lock);
     Socket& s = pin.mutable_socket();

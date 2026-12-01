@@ -60,6 +60,15 @@ constexpr duetos::u32 kCookiePathCap = 256;
 // -----------------------------------------------------------------
 void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix);
 
+// Transport-aware overload (RFC 6265bis §5.4 step 12): when `is_secure` is
+// false, the caller is an insecure (plain HTTP) origin and may neither create
+// a Secure cookie nor overwrite/delete an existing Secure cookie.
+void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                         bool is_secure);
+
+// Clear all entries from the in-memory cookie jar (thread-safe).
+void CookieJarClear();
+
 // -----------------------------------------------------------------
 // CookieBuildHeader
 //

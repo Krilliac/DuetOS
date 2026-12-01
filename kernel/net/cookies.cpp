@@ -33,6 +33,8 @@
 #include "fs/fat32.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "sync/lockdep.h"
+#include "sync/spinlock.h"
 #include "util/string.h"
 #include "util/types.h"
 
@@ -70,6 +72,8 @@ struct CookieEntry
 
 static CookieEntry g_jar[kCookieJarCap];
 static duetos::u32 g_next_seq = 1; // monotonic slot sequence counter
+static constinit sync::SpinLock g_jar_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
 // -----------------------------------------------------------------
 // Internal helpers
@@ -202,7 +206,48 @@ static void DefaultPath(const char* req_path, char* out, duetos::u32 cap)
     out[i] = '\0';
 }
 
-// Parse an ASCII decimal integer (possibly negative) from `s`.
+// Reject control characters (including HTAB, CR, LF, NUL) and DEL that would
+// corrupt tab-delimited COOKIES.TXT persistence or inject HTTP header breaks.
+static bool HasForbiddenCookieChars(const char* s, bool forbid_space)
+{
+    if (s == nullptr)
+        return true;
+    for (const char* p = s; *p != '\0'; ++p)
+    {
+        const auto c = static_cast<duetos::u8>(*p);
+        if (c < 0x20u || c == 0x7Fu)
+            return true;
+        if (forbid_space && c == ' ')
+            return true;
+    }
+    return false;
+}
+
+// Reject single-label domains (e.g. "com", "org") as well as leading/trailing
+// dots so an origin cannot plant a TLD-wide supercookie.
+static bool IsValidCookieDomainAttr(const char* domain)
+{
+    if (domain == nullptr || domain[0] == '\0' || domain[0] == '.')
+        return false;
+    bool has_dot = false;
+    duetos::u32 len = 0;
+    for (const char* p = domain; *p != '\0'; ++p, ++len)
+    {
+        const auto c = static_cast<duetos::u8>(*p);
+        if (c <= 0x20u || c >= 0x7Fu)
+            return false;
+        if (*p == '.')
+        {
+            if (p[1] == '.' || p[1] == '\0')
+                return false;
+            has_dot = true;
+        }
+    }
+    return has_dot && len > 0;
+}
+
+// Parse an ASCII decimal integer (possibly negative) from `s` with saturation
+// so arbitrary digit strings cannot trigger signed i64 overflow UB.
 static duetos::i64 ParseDecimal(const char* s, const char** end)
 {
     const char* p = TrimWs(s);
@@ -216,17 +261,32 @@ static duetos::i64 ParseDecimal(const char* s, const char** end)
     {
         ++p;
     }
-    duetos::i64 v = 0;
+    constexpr duetos::u64 kMaxPos = 0x7FFFFFFFFFFFFFFFULL;
+    constexpr duetos::u64 kMaxNeg = 0x8000000000000000ULL;
+    const duetos::u64 limit = neg ? kMaxNeg : kMaxPos;
+    duetos::u64 uv = 0;
     while (*p >= '0' && *p <= '9')
     {
-        v = v * 10 + static_cast<duetos::i64>(*p - '0');
+        const auto digit = static_cast<duetos::u64>(*p - '0');
+        if (uv > (limit - digit) / 10ULL)
+        {
+            uv = limit;
+            while (*p >= '0' && *p <= '9')
+                ++p;
+            break;
+        }
+        uv = uv * 10ULL + digit;
         ++p;
     }
     if (end != nullptr)
     {
         *end = p;
     }
-    return neg ? -v : v;
+    if (!neg)
+        return static_cast<duetos::i64>(uv);
+    if (uv == kMaxNeg)
+        return (-static_cast<duetos::i64>(kMaxPos)) - 1;
+    return -static_cast<duetos::i64>(uv);
 }
 
 // Parse a 3-char abbreviated month name to a 1-based month number.
@@ -262,24 +322,24 @@ static duetos::i64 DaysInMonth(duetos::i64 y, duetos::u32 m)
     return (m == 2 && IsLeapYear(y)) ? 29 : kDays[m];
 }
 
-// Convert Gregorian date+time to a UNIX timestamp (UTC, no TZ).
+// Convert Gregorian date+time to a UNIX timestamp (UTC, no TZ) in O(1) time.
+// Year is capped to [1970, 9999] so attacker-supplied Expires dates cannot
+// burn CPU or overflow timestamp arithmetic.
 static duetos::i64 DateToUnix(duetos::i64 year, duetos::u32 mon, duetos::u32 day, duetos::u32 hour, duetos::u32 min,
                               duetos::u32 sec)
 {
-    if (year < 1970 || mon < 1 || mon > 12 || day < 1 || day > 31 || hour > 23 || min > 59 || sec > 60)
+    if (year < 1970 || year > 9999 || mon < 1 || mon > 12 || day < 1 ||
+        static_cast<duetos::i64>(day) > DaysInMonth(year, mon) || hour > 23 || min > 59 || sec > 60)
     {
         return -1;
     }
-    duetos::i64 days = 0;
-    for (duetos::i64 y = 1970; y < year; ++y)
-    {
-        days += IsLeapYear(y) ? 366 : 365;
-    }
-    for (duetos::u32 m_idx = 1; m_idx < mon; ++m_idx)
-    {
-        days += DaysInMonth(year, m_idx);
-    }
-    days += static_cast<duetos::i64>(day) - 1;
+    const duetos::i64 y = year - (mon <= 2 ? 1 : 0);
+    const duetos::i64 era = (y >= 0 ? y : y - 399) / 400;
+    const duetos::i64 yoe = y - era * 400;
+    const duetos::i64 doy =
+        (153 * (static_cast<duetos::i64>(mon) + (mon > 2 ? -3 : 9)) + 2) / 5 + static_cast<duetos::i64>(day) - 1;
+    const duetos::i64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const duetos::i64 days = era * 146097 + doe - 719468;
     return days * 86400 + static_cast<duetos::i64>(hour) * 3600 + static_cast<duetos::i64>(min) * 60 +
            static_cast<duetos::i64>(sec);
 }
@@ -467,9 +527,27 @@ static void JarClear()
 // CookieSetFromHeader
 // -----------------------------------------------------------------
 
+void CookieJarClear()
+{
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+    JarClear();
+    sync::SpinLockRelease(g_jar_lock, flags);
+}
+
 void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix)
 {
+    CookieSetFromHeader(host, req_path, set_cookie_hv, now_unix, /*is_secure=*/true);
+}
+
+void CookieSetFromHeader(const char* host, const char* req_path, const char* set_cookie_hv, duetos::i64 now_unix,
+                         bool is_secure)
+{
     if (host == nullptr || req_path == nullptr || set_cookie_hv == nullptr)
+    {
+        return;
+    }
+    if (HasForbiddenCookieChars(host, /*forbid_space=*/true) ||
+        HasForbiddenCookieChars(req_path, /*forbid_space=*/false))
     {
         return;
     }
@@ -516,9 +594,10 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         }
     }
 
-    if (name[0] == '\0')
+    if (name[0] == '\0' || HasForbiddenCookieChars(name, /*forbid_space=*/true) ||
+        HasForbiddenCookieChars(value, /*forbid_space=*/false))
     {
-        return; // unnamed cookie — ignore per RFC 6265 §5.2
+        return; // unnamed cookie or control/tab/CRLF injection — drop
     }
 
     // Parse attributes.
@@ -552,7 +631,19 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         else if (StartsWithI(attr_key, "Max-Age") && StrLen(attr_key) == 7)
         {
             const duetos::i64 age = ParseDecimal(attr_val, nullptr);
-            expiry = (age <= 0) ? 0 : (now_unix + age);
+            constexpr duetos::i64 kMaxExpiry = 0x7FFFFFFFFFFFFFFFLL;
+            if (age <= 0)
+            {
+                expiry = 0;
+            }
+            else if (now_unix > kMaxExpiry - age)
+            {
+                expiry = kMaxExpiry;
+            }
+            else
+            {
+                expiry = now_unix + age;
+            }
             has_max_age = true;
         }
         else if (!has_max_age && StartsWithI(attr_key, "Expires") && StrLen(attr_key) == 7)
@@ -574,20 +665,22 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         // Unknown attributes silently ignored per RFC 6265 §5.2.6.
     }
 
-    // RFC 6265 §5.3 step 6: if the request host does not domain-match the
-    // Domain attribute, ignore the cookie entirely.
-    //
-    // This file already implements §5.1.3 matching and applies it on the READ
-    // path (DomainMatches, used by CookieBuildHeader), but the write path
-    // took attr_domain verbatim. So any origin could answer with
-    // `Set-Cookie: session=x; Domain=bank.com` and store an entry whose
-    // m_domain is bank.com and m_host_only is false — which CookieBuildHeader
-    // then attaches to genuine bank.com requests. That is cross-origin cookie
-    // planting / session fixation from any page the in-kernel browser loads,
-    // including a subresource.
-    if (has_domain && attr_domain[0] != '\0' && !DomainMatches(attr_domain, /*host_only=*/false, host))
+    // RFC 6265bis §5.4 step 12: an insecure (plain HTTP) response may never
+    // set a Secure cookie.
+    if (secure && !is_secure)
     {
         return;
+    }
+
+    // RFC 6265 §5.3 step 6 + TLD supercookie guard: reject Domain attributes
+    // that are single-label (e.g. "com"), contain control/space chars, or do
+    // not domain-match the request host.
+    if (has_domain && attr_domain[0] != '\0')
+    {
+        if (!IsValidCookieDomainAttr(attr_domain) || !DomainMatches(attr_domain, /*host_only=*/false, host))
+        {
+            return;
+        }
     }
 
     // Finalise domain.
@@ -599,41 +692,56 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     }
 
     // Finalise path.
-    if (attr_path[0] == '\0' || attr_path[0] != '/')
+    if (attr_path[0] == '\0' || attr_path[0] != '/' || HasForbiddenCookieChars(attr_path, /*forbid_space=*/false))
     {
         DefaultPath(req_path, attr_path, kCookiePathCap);
     }
 
-    // If expiry is in the past (or Max-Age=0), delete the matching entry and return.
-    if (expiry != kExpirySession && expiry <= now_unix)
+    bool upserted = false;
     {
-        CookieEntry* existing = FindEntry(name, attr_domain, attr_path);
-        if (existing != nullptr)
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        // If expiry is in the past (or Max-Age=0), delete the matching entry and return.
+        if (expiry != kExpirySession && expiry <= now_unix)
         {
-            existing->m_slot_seq = 0;
+            CookieEntry* existing = FindEntry(name, attr_domain, attr_path);
+            if (existing != nullptr && (is_secure || !existing->m_secure))
+            {
+                existing->m_slot_seq = 0;
+            }
+            sync::SpinLockRelease(g_jar_lock, flags);
+            return;
         }
-        return;
+
+        // Upsert (refusing insecure overwrite of an existing Secure cookie).
+        CookieEntry* slot = FindEntry(name, attr_domain, attr_path);
+        if (slot != nullptr && slot->m_secure && !is_secure)
+        {
+            sync::SpinLockRelease(g_jar_lock, flags);
+            return;
+        }
+        if (slot == nullptr)
+        {
+            const duetos::u32 idx = AllocSlot();
+            slot = &g_jar[idx];
+        }
+
+        StrCopyN(slot->m_name, name, kCookieNameCap);
+        StrCopyN(slot->m_value, value, kCookieValueCap);
+        StrCopyN(slot->m_domain, attr_domain, kCookieDomCap);
+        StrCopyN(slot->m_path, attr_path, kCookiePathCap);
+        slot->m_expiry_unix = expiry;
+        slot->m_slot_seq = g_next_seq++;
+        slot->m_secure = secure;
+        slot->m_host_only = host_only;
+        slot->m_http_only = http_only;
+        upserted = true;
+        sync::SpinLockRelease(g_jar_lock, flags);
     }
 
-    // Upsert.
-    CookieEntry* slot = FindEntry(name, attr_domain, attr_path);
-    if (slot == nullptr)
+    if (upserted)
     {
-        const duetos::u32 idx = AllocSlot();
-        slot = &g_jar[idx];
+        KLOG_DEBUG_S("net/cookies", "set-cookie upserted", "name", name);
     }
-
-    StrCopyN(slot->m_name, name, kCookieNameCap);
-    StrCopyN(slot->m_value, value, kCookieValueCap);
-    StrCopyN(slot->m_domain, attr_domain, kCookieDomCap);
-    StrCopyN(slot->m_path, attr_path, kCookiePathCap);
-    slot->m_expiry_unix = expiry;
-    slot->m_slot_seq = g_next_seq++;
-    slot->m_secure = secure;
-    slot->m_host_only = host_only;
-    slot->m_http_only = http_only;
-
-    KLOG_DEBUG_S("net/cookies", "set-cookie upserted", "name", name);
 }
 
 // -----------------------------------------------------------------
@@ -657,6 +765,7 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
     duetos::u32 idx_buf[kCookieJarCap];
     duetos::u32 idx_count = 0;
 
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
     for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
     {
         const CookieEntry& e = g_jar[i];
@@ -685,6 +794,7 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
 
     if (idx_count == 0)
     {
+        sync::SpinLockRelease(g_jar_lock, flags);
         return 0;
     }
 
@@ -724,6 +834,7 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
         AppendStr(out, &pos, cap, "=");
         AppendStr(out, &pos, cap, e.m_value);
     }
+    sync::SpinLockRelease(g_jar_lock, flags);
     if (pos < cap)
     {
         out[pos] = '\0';
@@ -756,7 +867,8 @@ static void AppendI64(char* buf, duetos::u32* pos, duetos::u32 cap, duetos::i64 
     char tmp[24];
     duetos::u32 ti = 0;
     const bool neg = (v < 0);
-    duetos::u64 uv = neg ? static_cast<duetos::u64>(-v) : static_cast<duetos::u64>(v);
+    // Overflow-safe magnitude even when v == INT64_MIN.
+    duetos::u64 uv = neg ? (static_cast<duetos::u64>(-(v + 1)) + 1ULL) : static_cast<duetos::u64>(v);
     if (uv == 0)
     {
         tmp[ti++] = '0';
@@ -813,29 +925,40 @@ void CookieJarSave()
     }
 
     duetos::u32 pos = 0;
-    for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
     {
-        const CookieEntry& e = g_jar[i];
-        if (e.m_slot_seq == 0)
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+        for (duetos::u32 i = 0; i < kCookieJarCap; ++i)
         {
-            continue;
+            const CookieEntry& e = g_jar[i];
+            if (e.m_slot_seq == 0)
+            {
+                continue;
+            }
+            if (HasForbiddenCookieChars(e.m_name, /*forbid_space=*/true) ||
+                HasForbiddenCookieChars(e.m_value, /*forbid_space=*/false) ||
+                HasForbiddenCookieChars(e.m_domain, /*forbid_space=*/true) ||
+                HasForbiddenCookieChars(e.m_path, /*forbid_space=*/false))
+            {
+                continue;
+            }
+            AppendStr(buf, &pos, kBufSize, e.m_name);
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendStr(buf, &pos, kBufSize, e.m_value);
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendStr(buf, &pos, kBufSize, e.m_domain);
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendStr(buf, &pos, kBufSize, e.m_path);
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendI64(buf, &pos, kBufSize, e.m_expiry_unix);
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendCh(buf, &pos, kBufSize, e.m_secure ? '1' : '0');
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendCh(buf, &pos, kBufSize, e.m_host_only ? '1' : '0');
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendCh(buf, &pos, kBufSize, e.m_http_only ? '1' : '0');
+            AppendCh(buf, &pos, kBufSize, '\n');
         }
-        AppendStr(buf, &pos, kBufSize, e.m_name);
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendStr(buf, &pos, kBufSize, e.m_value);
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendStr(buf, &pos, kBufSize, e.m_domain);
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendStr(buf, &pos, kBufSize, e.m_path);
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendI64(buf, &pos, kBufSize, e.m_expiry_unix);
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendCh(buf, &pos, kBufSize, e.m_secure ? '1' : '0');
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendCh(buf, &pos, kBufSize, e.m_host_only ? '1' : '0');
-        AppendCh(buf, &pos, kBufSize, '\t');
-        AppendCh(buf, &pos, kBufSize, e.m_http_only ? '1' : '0');
-        AppendCh(buf, &pos, kBufSize, '\n');
+        sync::SpinLockRelease(g_jar_lock, flags);
     }
 
     fat::DirEntry probe;
@@ -879,10 +1002,11 @@ void CookieJarLoad()
         return;
     }
 
-    JarClear();
-
     const auto nn = static_cast<duetos::u32>(n);
     duetos::u32 line_start = 0;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_jar_lock);
+    JarClear();
 
     for (duetos::u32 i = 0; i <= nn; ++i)
     {
@@ -892,15 +1016,23 @@ void CookieJarLoad()
         }
         const duetos::u32 end = i;
 
-        // Split tab-separated fields: name, value, domain, path, expiry, secure, host_only, http_only
+        // Split tab-separated fields: name, value, domain, path, expiry, secure, host_only, http_only.
+        // Require EXACTLY 8 fields so injected tabs can never shift columns or
+        // discard trailing real fields.
         const char* fields[8] = {};
         duetos::u32 f_len[8] = {};
         duetos::u32 fc = 0;
+        bool too_many_fields = false;
         duetos::u32 fs = line_start;
-        for (duetos::u32 j = line_start; j <= end && fc < 8; ++j)
+        for (duetos::u32 j = line_start; j <= end; ++j)
         {
             if (j == end || buf[j] == '\t')
             {
+                if (fc >= 8)
+                {
+                    too_many_fields = true;
+                    break;
+                }
                 f_len[fc] = j - fs;
                 fields[fc] = buf + fs;
                 ++fc;
@@ -908,7 +1040,7 @@ void CookieJarLoad()
             }
         }
 
-        if (fc >= 8 && f_len[0] > 0)
+        if (!too_many_fields && fc == 8 && f_len[0] > 0 && f_len[2] > 0 && f_len[3] > 0)
         {
             CookieEntry entry{};
             entry.m_expiry_unix = kExpirySession;
@@ -943,19 +1075,29 @@ void CookieJarLoad()
             entry.m_secure = (f_len[5] > 0 && fields[5][0] == '1');
             entry.m_host_only = (f_len[6] > 0 && fields[6][0] == '1');
             entry.m_http_only = (f_len[7] > 0 && fields[7][0] == '1');
-            entry.m_slot_seq = g_next_seq++;
 
-            for (duetos::u32 k = 0; k < kCookieJarCap; ++k)
+            const bool fields_clean = !HasForbiddenCookieChars(entry.m_name, /*forbid_space=*/true) &&
+                                      !HasForbiddenCookieChars(entry.m_value, /*forbid_space=*/false) &&
+                                      !HasForbiddenCookieChars(entry.m_domain, /*forbid_space=*/true) &&
+                                      !HasForbiddenCookieChars(entry.m_path, /*forbid_space=*/false) &&
+                                      entry.m_path[0] == '/' &&
+                                      (entry.m_host_only || IsValidCookieDomainAttr(entry.m_domain));
+            if (fields_clean)
             {
-                if (g_jar[k].m_slot_seq == 0)
+                entry.m_slot_seq = g_next_seq++;
+                for (duetos::u32 k = 0; k < kCookieJarCap; ++k)
                 {
-                    g_jar[k] = entry;
-                    break;
+                    if (g_jar[k].m_slot_seq == 0)
+                    {
+                        g_jar[k] = entry;
+                        break;
+                    }
                 }
             }
         }
         line_start = i + 1;
     }
+    sync::SpinLockRelease(g_jar_lock, flags);
 
     mm::KFree(buf);
     KLOG_DEBUG_S("net/cookies", "jar loaded", "path", kCookieFilePath);

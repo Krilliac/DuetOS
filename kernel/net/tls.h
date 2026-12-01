@@ -318,7 +318,16 @@ struct Connection
     // machine RSA-encrypts the pms under this key for the
     // ClientKeyExchange.
     crypto::RsaPublicKey server_rsa;
+    bool server_hello_seen;
     bool server_cert_seen;
+
+    // Optional certificate-body verifier invoked synchronously inside
+    // DispatchServerHandshake on the exact reassembled Certificate body
+    // whose leaf public key is about to populate `server_rsa` (before
+    // EmitClientKeyAndFinish can ever encrypt the PreMasterSecret).
+    using CertBodyVerifyFn = bool (*)(const u8* cert_body, u32 cert_body_len, const char* hostname, void* ctx);
+    CertBodyVerifyFn cert_verify_cb;
+    void* cert_verify_ctx;
 
     // True once ServerHelloDone has been absorbed. This — NOT
     // server_cert_seen — is what ends the server's first flight.

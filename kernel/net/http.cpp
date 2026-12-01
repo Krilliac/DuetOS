@@ -166,12 +166,50 @@ const char* HttpResult::FindHeader(const char* name) const
     return nullptr;
 }
 
+namespace
+{
+
+// Reject whitespace, CR, LF, NUL/CTLs, and non-ASCII bytes in URLs/hosts/paths
+// so request-line or header-injection smuggling (CRLF) is impossible.
+bool HasBadUrlChar(const char* s)
+{
+    if (s == nullptr)
+        return true;
+    for (const char* p = s; *p != '\0'; ++p)
+    {
+        const auto c = static_cast<u8>(*p);
+        if (c <= 0x20u || c >= 0x7Fu)
+            return true;
+    }
+    return false;
+}
+
+// Reject CR, LF, NUL/CTLs (except HTAB) and DEL in outbound HTTP header values.
+bool HasHeaderCtl(const char* s)
+{
+    if (s == nullptr)
+        return false;
+    for (const char* p = s; *p != '\0'; ++p)
+    {
+        const auto c = static_cast<u8>(*p);
+        if (c == '\r' || c == '\n' || (c < 0x20u && c != '\t') || c == 0x7Fu)
+            return true;
+    }
+    return false;
+}
+
+} // namespace
+
 // -----------------------------------------------------------------
 // ParseUrl — "http[s]://host[:port][/path]" or "host[:port][/path]".
 // -----------------------------------------------------------------
 bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16* port, char* path, u32 path_cap)
 {
     if (url == nullptr || host == nullptr || path == nullptr || host_cap == 0 || path_cap == 0)
+    {
+        return false;
+    }
+    if (HasBadUrlChar(url))
     {
         return false;
     }
@@ -272,7 +310,8 @@ bool ParseUrl(const char* url, bool* scheme_https, char* host, u32 host_cap, u16
 bool ResolveLocation(bool base_https, const char* base_host, u16 base_port, const char* base_path, const char* location,
                      char* out_url, u32 out_cap)
 {
-    if (location == nullptr || out_url == nullptr || out_cap == 0)
+    if (location == nullptr || out_url == nullptr || out_cap == 0 || HasBadUrlChar(location) ||
+        (base_host != nullptr && HasBadUrlChar(base_host)))
     {
         return false;
     }
@@ -346,6 +385,11 @@ namespace
 // -----------------------------------------------------------------
 u32 BuildRequest(const HttpRequestSpec& spec, const char* host, const char* path, char* buf, u32 cap)
 {
+    if (HasBadUrlChar(host) || HasBadUrlChar(path) || HasHeaderCtl(spec.user_agent) || HasHeaderCtl(spec.accept) ||
+        HasHeaderCtl(spec.cookie_header) || HasHeaderCtl(spec.content_type))
+    {
+        return 0;
+    }
     u32 pos = 0;
     Append(buf, &pos, cap, spec.method == HttpMethod::Post ? "POST " : "GET ");
     Append(buf, &pos, cap, path);
@@ -701,9 +745,11 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 
         if (size == 0)
         {
-            // Last chunk. Consume the trailing header block (we GAP
-            // trailers — just drain CRLF-terminated lines until empty).
-            for (;;)
+            // Last chunk. Consume the trailing header block up to a strict
+            // line cap so a hostile server streaming endless trailers cannot
+            // hang the HTTP client indefinitely.
+            constexpr u32 kMaxChunkTrailers = 64;
+            for (u32 trailers = 0; trailers < kMaxChunkTrailers; ++trailers)
             {
                 char trailer[256];
                 const int tl = ReadLine(r, trailer, sizeof(trailer));
@@ -717,6 +763,7 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
                 }
                 // GAP: trailers — drained, not surfaced.
             }
+            return HttpError::BadChunk;
         }
 
         // Read exactly `size` body bytes, then the trailing CRLF.
@@ -874,7 +921,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
     {
         CopyStr(host, sizeof(host), spec.host);
         CopyStr(path, sizeof(path), spec.path[0] != '\0' ? spec.path : "/");
-        if (host[0] == '\0')
+        if (host[0] == '\0' || HasBadUrlChar(host) || HasBadUrlChar(path))
         {
             out->error = HttpError::BadUrl;
             return false;
@@ -882,6 +929,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
     }
 
     const u32 max_redirects = spec.max_redirects;
+    HttpRequestSpec hop_spec = spec;
     HttpTransport* cur = transport;
     HttpTransport owned{}; // transport opened by on_connect for a redirect
 
@@ -907,7 +955,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         }
         Append(out->final_url, &fp, sizeof(out->final_url), path);
 
-        const HttpError e = DoOne(spec, host, path, cur, out);
+        const HttpError e = DoOne(hop_spec, host, path, cur, out);
         if (e != HttpError::None)
         {
             out->error = e;
@@ -933,6 +981,11 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             return false;
         }
 
+        const bool prev_https = https;
+        char prev_host[kMaxHostLen];
+        CopyStr(prev_host, sizeof(prev_host), host);
+        const u16 prev_port = port;
+
         char next_url[kMaxUrlLen];
         if (!ResolveLocation(https, host, port, path, loc, next_url, sizeof(next_url)))
         {
@@ -945,15 +998,51 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
             return false;
         }
 
+        // Refuse HTTPS -> HTTP scheme downgrades on redirect so credentials
+        // and session state are never silently transmitted in cleartext.
+        if (prev_https && !https)
+        {
+            out->error = HttpError::BadRedirect;
+            return false;
+        }
+
+        const bool same_origin =
+            (prev_https == https) && (prev_port == port) && StrEqualCaseInsensitive(prev_host, host);
+        if (!same_origin)
+        {
+            // Never forward the previous origin's Cookie header or attribute
+            // the new origin's Set-Cookie headers back to the original origin.
+            hop_spec.cookie_header = nullptr;
+            hop_spec.on_set_cookie = nullptr;
+        }
+
+        if (hop_spec.method == HttpMethod::Post)
+        {
+            if (out->status_code == 301 || out->status_code == 302 || out->status_code == 303)
+            {
+                // RFC 9110 §15.4.2-4: downgrade POST to GET and drop body.
+                hop_spec.method = HttpMethod::Get;
+                hop_spec.body = nullptr;
+                hop_spec.body_len = 0;
+                hop_spec.content_type = nullptr;
+            }
+            else if (!same_origin)
+            {
+                // Never replay a POST body (307/308) to a third-party origin.
+                out->error = HttpError::BadRedirect;
+                return false;
+            }
+        }
+
         // Open a fresh transport for the next hop. (v0 always opens
         // fresh — no connection reuse; see GAP in http.h.)
-        if (spec.on_connect == nullptr)
+        if (hop_spec.on_connect == nullptr)
         {
             out->error = HttpError::TransportConnect;
             return false;
         }
         owned = HttpTransport{};
-        if (!spec.on_connect(https, host, port, &owned, spec.connect_ctx))
+        if (!hop_spec.on_connect(https, host, port, &owned, hop_spec.connect_ctx))
         {
             out->error = HttpError::TransportConnect;
             return false;

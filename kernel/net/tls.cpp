@@ -404,7 +404,10 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
     crypto::BigIntZero(&c->server_rsa.n);
     crypto::BigIntZero(&c->server_rsa.e);
     c->server_rsa.n_bytes = 0;
+    c->server_hello_seen = false;
     c->server_cert_seen = false;
+    c->cert_verify_cb = nullptr;
+    c->cert_verify_ctx = nullptr;
     c->server_flight_done = false;
     c->hs_reasm_len = 0;
     c->server_flight_consumed = 0;
@@ -494,16 +497,31 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
     {
     case kHandshakeServerHello:
     {
+        if (c->server_hello_seen || c->server_cert_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "duplicate or out-of-order ServerHello");
+            return false;
+        }
         u16 cipher = 0;
         if (!TlsParseServerHello(hv.body, hv.length, c->server_random, &cipher))
         {
             ConnectionFail(c, "ServerHello parse failed");
             return false;
         }
+        c->server_hello_seen = true;
         return true;
     }
     case kHandshakeCertificate:
     {
+        // RFC 5246 §7.4.2: Certificate must arrive once, strictly after
+        // ServerHello and before ServerHelloDone. Rejecting duplicates closes
+        // the split-view MITM where a second Certificate overwrites server_rsa
+        // after an outer verifier validated the first one.
+        if (!c->server_hello_seen || c->server_cert_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "duplicate or out-of-order Certificate");
+            return false;
+        }
         const u8* leaf_der = nullptr;
         u32 leaf_len = 0;
         if (!TlsParseCertificateLeaf(hv.body, hv.length, &leaf_der, &leaf_len))
@@ -512,9 +530,6 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             return false;
         }
         // Pull the server's RSA public key out of the leaf cert.
-        // v0 does NOT validate the cert chain or hostname — see
-        // wiki/networking/TLS-Roadmap.md Tier 3 for the
-        // trust-store roadmap.
         crypto::x509::Certificate parsed{};
         if (crypto::x509::Parse(leaf_der, leaf_len, &parsed) != crypto::x509::Status::Ok)
         {
@@ -528,25 +543,26 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
             ConnectionFail(c, "leaf cert has no RSA SPKI");
             return false;
         }
-        // Hostname verification is NOT done here. It used to be a CN-only
-        // exact match, which rejected essentially every modern cert —
-        // real leaves carry the hostname in the Subject Alternative Name
-        // (SAN), not the CN, so the CN check failed before trust was even
-        // evaluated ("leaf cert CN does not match expected hostname").
-        // The authoritative check is the cert-verifier hook
-        // (net::x509::Verify, run from tls_socket once the server cert is
-        // seen): it is SAN-aware (dNSName + leftmost-'*.' wildcard, CN
-        // fallback), verifies the chain to a trusted root, AND fails
-        // closed when no verifier is installed (see tls_socket.cpp
-        // RunCertVerifier). Doing a second, weaker hostname match here
-        // only blocked the correct one — so this layer just extracts the
-        // server key and lets the verifier own authentication.
+        // Verify the exact reassembled Certificate body whose leaf RSA key is
+        // about to be committed to c->server_rsa before ClientKeyExchange can
+        // encrypt the PreMasterSecret under it.
+        if (c->cert_verify_cb != nullptr &&
+            !c->cert_verify_cb(hv.body, hv.length, c->expected_hostname, c->cert_verify_ctx))
+        {
+            ConnectionFail(c, "certificate verifier rejected chain");
+            return false;
+        }
         c->server_rsa = parsed.subject_rsa;
         c->server_cert_seen = true;
         return true;
     }
     case kHandshakeServerHelloDone:
     {
+        if (!c->server_hello_seen || !c->server_cert_seen || c->server_flight_done)
+        {
+            ConnectionFail(c, "out-of-order ServerHelloDone");
+            return false;
+        }
         if (!TlsParseServerHelloDone(hv.body, hv.length))
         {
             ConnectionFail(c, "malformed ServerHelloDone");
@@ -862,9 +878,20 @@ bool ConnectionDecryptApp(Connection* c, const u8* record_bytes, u32 record_len,
     u8 content_type = 0;
     if (!TlsDecryptRecord(c->server_write_key, c->server_iv_salt, c->server_seq, record_bytes, record_len, pt_out, cap,
                           pt_len_out, &content_type))
+    {
+        // RFC 5246 §6.2.3.3: record-layer AEAD failure (bad_record_mac) is
+        // fatal; transition to Failed so a live session cannot be probed
+        // repeatedly against the same sequence number and key.
+        ConnectionFail(c, "record decrypt failed (bad_record_mac)");
         return false;
+    }
     c->server_seq++;
-    return content_type == kContentApplicationData;
+    if (content_type != kContentApplicationData)
+    {
+        ConnectionFail(c, "unexpected record content type on established connection");
+        return false;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------------------

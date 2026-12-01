@@ -696,6 +696,12 @@ using UdpRxFn = void (*)(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 
 /// inside that port's handler.
 bool NetUdpBindRx(u16 local_port, UdpRxFn handler);
 
+/// Returns true if `local_port` is reserved for or currently bound by a
+/// kernel-resident UDP service (DHCP client :68, NTP client :32123, or an
+/// active NetUdpBindRx entry such as DNS). Used by SocketBind and
+/// NetUdpDispatch so unprivileged sockets cannot hijack kernel UDP services.
+bool NetUdpPortBoundByKernel(u16 local_port);
+
 /// Build + transmit a UDP datagram. Fills in ethernet, IPv4, UDP
 /// headers from interface state + caller args, computes
 /// checksums, pushes via the interface's TX trampoline. `dst_mac`
