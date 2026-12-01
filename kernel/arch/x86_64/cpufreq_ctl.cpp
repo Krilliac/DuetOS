@@ -6,6 +6,7 @@
 #include "arch/x86_64/msr_safe.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "cpu/ipi_call.h"
 #include "log/klog.h"
 
 /*
@@ -135,7 +136,11 @@ bool ControlCapsHwp(CpuFreqControlCaps& caps)
     // unknown rather than as an operating point of zero.
     u64 request = 0;
     if (ReadMsrSafe(msr::kIa32HwpRequest, &request))
+    {
         caps.current = csm::HwpRequestDesired(request);
+        caps.epp_supported = true;
+        caps.current_epp = static_cast<u8>(csm::HwpRequestEpp(request));
+    }
     caps.valid = true;
     return true;
 }
@@ -235,12 +240,89 @@ CpuFreqSetStatus WriteVerified(u32 msr_id, u64 composed, u32 want, u32 (*extract
     return CpuFreqSetStatus::Ok;
 }
 
-void LogTransition(const CpuFreqControlCaps& caps, u32 target)
+struct BroadcastApplyRequest
+{
+    CpuFreqMechanism mechanism;
+    u32 target;
+    bool set_epp;
+    u8 clamped_epp;
+    u32 ok_count;
+    u32 fail_count;
+    u8 first_error;
+};
+
+void RecordBroadcastResult(BroadcastApplyRequest& req, CpuFreqSetStatus status)
+{
+    if (status == CpuFreqSetStatus::Ok)
+    {
+        __atomic_fetch_add(&req.ok_count, 1, __ATOMIC_ACQ_REL);
+        return;
+    }
+    __atomic_fetch_add(&req.fail_count, 1, __ATOMIC_ACQ_REL);
+    u8 expected = static_cast<u8>(CpuFreqSetStatus::Ok);
+    __atomic_compare_exchange_n(&req.first_error, &expected, static_cast<u8>(status), false, __ATOMIC_ACQ_REL,
+                                __ATOMIC_ACQUIRE);
+}
+
+// Runs on every online CPU under IpiCallEach (IF=0): reads this core's own
+// operating-point MSR, performs the read-modify-write splice via
+// WriteMsrSafe, verifies readback, and never sleeps or allocates.
+void ApplyTargetOnCpu(void* raw_arg)
+{
+    auto* req = static_cast<BroadcastApplyRequest*>(raw_arg);
+    CpuFreqSetStatus status = CpuFreqSetStatus::Unsupported;
+    switch (req->mechanism)
+    {
+    case CpuFreqMechanism::Hwp:
+    {
+        u64 request = 0;
+        if (!ReadMsrSafe(msr::kIa32HwpRequest, &request))
+        {
+            status = CpuFreqSetStatus::Unsupported;
+            break;
+        }
+        const u64 composed = csm::HwpRequestWithPerfAndEpp(request, req->target, req->target, req->target, req->set_epp,
+                                                           req->clamped_epp);
+        status = WriteVerified(msr::kIa32HwpRequest, composed, req->target, csm::HwpRequestDesired);
+        if (status == CpuFreqSetStatus::Ok && req->set_epp)
+        {
+            u64 rb = 0;
+            if (!ReadMsrSafe(msr::kIa32HwpRequest, &rb) || csm::HwpRequestEpp(rb) != req->clamped_epp)
+                status = CpuFreqSetStatus::NotVerified;
+        }
+        break;
+    }
+    case CpuFreqMechanism::PerfCtl:
+    {
+        u64 perf_ctl = 0;
+        if (!ReadMsrSafe(msr::kIa32PerfCtl, &perf_ctl))
+        {
+            status = CpuFreqSetStatus::Unsupported;
+            break;
+        }
+        const u64 composed = csm::IntelPerfCtlWithRatio(perf_ctl, req->target);
+        status = WriteVerified(msr::kIa32PerfCtl, composed, req->target, csm::IntelPerfCtlRatio);
+        break;
+    }
+    case CpuFreqMechanism::AmdPstate:
+    {
+        status = WriteVerified(msr::kAmdPstateCtl, static_cast<u64>(req->target & csm::kAmdPstateCtlIndexMask),
+                               req->target, csm::AmdPstateCtlIndex);
+        break;
+    }
+    case CpuFreqMechanism::None:
+        status = CpuFreqSetStatus::Unsupported;
+        break;
+    }
+    RecordBroadcastResult(*req, status);
+}
+
+void LogTransition(const CpuFreqControlCaps& caps, u32 target, bool set_epp, u8 clamped_epp, u32 cpus)
 {
     // WARN, not DEBUG: the operating point of the CPU was changed by
     // software. A boot log must show that without anyone having to raise
     // the log level to find out.
-    KLOG_WARN("arch/cpufreq", "P-state written (operator tune mode)");
+    KLOG_WARN("arch/cpufreq", "P-state written across CPUs (operator tune mode)");
     SerialLineGuard guard;
     SerialWrite("[cpufreq] set mechanism=");
     SerialWrite(CpuFreqMechanismName(caps.mechanism));
@@ -248,6 +330,13 @@ void LogTransition(const CpuFreqControlCaps& caps, u32 target)
     SerialWriteHex(caps.current);
     SerialWrite(" new=");
     SerialWriteHex(target);
+    if (set_epp)
+    {
+        SerialWrite(" epp=");
+        SerialWriteHex(clamped_epp);
+    }
+    SerialWrite(" cpus=");
+    SerialWriteHex(cpus);
     SerialWrite(" window=");
     SerialWriteHex(caps.lowest);
     SerialWrite("..");
@@ -339,7 +428,10 @@ CpuFreqControlCaps CpuFreqControlRead()
     return CpuFreqControlCaps{};
 }
 
-CpuFreqSetStatus CpuFreqSetTarget(u32 target)
+namespace
+{
+
+CpuFreqSetStatus ApplyTargetInternal(u32 target, bool set_epp, i32 epp)
 {
     // Gate 1 — operator unlock. Checked before anything is even read, so
     // a locked boot leaves no trace of a control attempt on the hardware.
@@ -353,59 +445,59 @@ CpuFreqSetStatus CpuFreqSetTarget(u32 target)
     if (!caps.valid || caps.mechanism == CpuFreqMechanism::None)
         return CpuFreqSetStatus::Unsupported;
 
-    CpuFreqSetStatus status = CpuFreqSetStatus::Unsupported;
-    switch (caps.mechanism)
+    // Explicit EPP tuning requires firmware-enabled HWP; never write the
+    // write-once IA32_PM_ENABLE bit or silently drop an EPP request on legacy
+    // PERF_CTL / AMD P-state parts.
+    if (set_epp && caps.mechanism != CpuFreqMechanism::Hwp)
+        return CpuFreqSetStatus::Unsupported;
+
+    if (caps.mechanism == CpuFreqMechanism::AmdPstate)
     {
-    case CpuFreqMechanism::Hwp:
-    {
-        if (csm::RatioAdmit(target, caps.lowest, caps.highest) == 0)
-            return CpuFreqSetStatus::OutOfRange;
-        u64 request = 0;
-        if (!ReadMsrSafe(msr::kIa32HwpRequest, &request))
-            return CpuFreqSetStatus::Unsupported;
-        // min == max == desired pins the operating point. EPP and the
-        // activity window are preserved, not chosen by us.
-        const u64 composed = csm::HwpRequestWithPerf(request, target, target, target);
-        status = WriteVerified(msr::kIa32HwpRequest, composed, target, csm::HwpRequestDesired);
-        break;
-    }
-    case CpuFreqMechanism::PerfCtl:
-    {
-        if (csm::RatioAdmit(target, caps.lowest, caps.highest) == 0)
-            return CpuFreqSetStatus::OutOfRange;
-        u64 perf_ctl = 0;
-        if (!ReadMsrSafe(msr::kIa32PerfCtl, &perf_ctl))
-            return CpuFreqSetStatus::Unsupported;
-        // Bit 32 (IDA/turbo disengage) and every other bit firmware set
-        // survive; only the ratio field moves.
-        const u64 composed = csm::IntelPerfCtlWithRatio(perf_ctl, target);
-        status = WriteVerified(msr::kIa32PerfCtl, composed, target, csm::IntelPerfCtlRatio);
-        break;
-    }
-    case CpuFreqMechanism::AmdPstate:
-    {
-        // `highest` is the numerically SMALLEST enabled index, so the
-        // window test is inverted relative to Intel's ratios. Being in
-        // the window is necessary but not sufficient: the table can have
-        // disabled entries between the two ends.
         if (target < caps.highest || target > caps.lowest || !AmdPstateEnabled(target))
             return CpuFreqSetStatus::OutOfRange;
-        // Only PSTATE_CTL is written. MSR_PSTATE_DEF, which carries
-        // CpuVid, is never touched — the voltage that goes with this
-        // ratio stays the one AMD's firmware validated.
-        status = WriteVerified(msr::kAmdPstateCtl, static_cast<u64>(target & csm::kAmdPstateCtlIndexMask), target,
-                               csm::AmdPstateCtlIndex);
-        break;
     }
-    case CpuFreqMechanism::None:
-        return CpuFreqSetStatus::Unsupported;
+    else
+    {
+        if (csm::RatioAdmit(target, caps.lowest, caps.highest) == 0)
+            return CpuFreqSetStatus::OutOfRange;
     }
 
+    const u8 clamped_epp = set_epp ? csm::HwpClampEpp(epp) : 0;
+    BroadcastApplyRequest req{};
+    req.mechanism = caps.mechanism;
+    req.target = target;
+    req.set_epp = set_epp;
+    req.clamped_epp = clamped_epp;
+    req.ok_count = 0;
+    req.fail_count = 0;
+    req.first_error = static_cast<u8>(CpuFreqSetStatus::Ok);
+
+    const u32 dispatched = ::duetos::cpu::IpiCallEach(&ApplyTargetOnCpu, &req, /*wait=*/true);
+    const u32 ok = __atomic_load_n(&req.ok_count, __ATOMIC_ACQUIRE);
+    const u32 fail = __atomic_load_n(&req.fail_count, __ATOMIC_ACQUIRE);
+    CpuFreqSetStatus status = CpuFreqSetStatus::Ok;
+    if (fail != 0)
+        status = static_cast<CpuFreqSetStatus>(__atomic_load_n(&req.first_error, __ATOMIC_ACQUIRE));
+    else if (dispatched == 0 || ok == 0)
+        status = CpuFreqSetStatus::Unsupported;
+
     if (status == CpuFreqSetStatus::Ok)
-        LogTransition(caps, target);
+        LogTransition(caps, target, set_epp, clamped_epp, ok);
     else
-        KLOG_WARN("arch/cpufreq", "P-state write did not take effect");
+        KLOG_WARN("arch/cpufreq", "P-state SMP broadcast write did not take effect on all CPUs");
     return status;
+}
+
+} // namespace
+
+CpuFreqSetStatus CpuFreqSetTarget(u32 target)
+{
+    return ApplyTargetInternal(target, false, 0);
+}
+
+CpuFreqSetStatus CpuFreqSetTargetWithEpp(u32 target, i32 epp)
+{
+    return ApplyTargetInternal(target, true, epp);
 }
 
 void CpuFreqControlSelfTest()
@@ -431,10 +523,18 @@ void CpuFreqControlSelfTest()
     if (spliced != ((1ULL << 32) | 0x1C00ULL))
         PanicWithValue("arch/cpufreq", "PERF_CTL splice lost a firmware bit", static_cast<u32>(spliced));
 
-    // HWP splice must preserve EPP (31:24).
-    const u64 hwp = csm::HwpRequestWithPerf(0x80ULL << 24, 20, 20, 20);
-    if (csm::HwpRequestDesired(hwp) != 20u || ((hwp >> 24) & 0xFFu) != 0x80u)
-        PanicWithValue("arch/cpufreq", "HWP splice lost EPP", static_cast<u32>(hwp >> 24));
+    // HWP splice must preserve EPP (31:24) when unspecified, and clamp [0..255]
+    // while preserving activity window (41:32) / package control (42) when set.
+    const u64 base_hwp = (1ULL << 42) | (0x3AAULL << 32) | (0x80ULL << 24);
+    const u64 hwp = csm::HwpRequestWithPerf(base_hwp, 20, 20, 20);
+    if (csm::HwpRequestDesired(hwp) != 20u || csm::HwpRequestEpp(hwp) != 0x80u || (hwp >> 32) != (base_hwp >> 32))
+        PanicWithValue("arch/cpufreq", "HWP splice lost EPP or upper window bits", static_cast<u32>(hwp >> 24));
+    const u64 hwp_epp = csm::HwpRequestWithPerfAndEpp(base_hwp, 18, 28, 24, true, 500);
+    if (csm::HwpRequestDesired(hwp_epp) != 24u || csm::HwpRequestEpp(hwp_epp) != 255u ||
+        (hwp_epp >> 32) != (base_hwp >> 32))
+    {
+        PanicWithValue("arch/cpufreq", "HWP EPP override splice corrupted register", static_cast<u32>(hwp_epp >> 24));
+    }
 
     // Control-caps honesty: an unsupported window must be entirely
     // empty, and a valid one must name a mechanism and a coherent range.
@@ -455,7 +555,8 @@ void CpuFreqControlSelfTest()
     // boot this call would be a real hardware write, which a self-test
     // has no business performing. Boot order puts this self-test before
     // the cmdline is parsed, so the locked branch is the one CI takes.
-    if (!g_tune_enabled && CpuFreqSetTarget(1) != CpuFreqSetStatus::TuneModeOff)
+    if (!g_tune_enabled && (CpuFreqSetTarget(1) != CpuFreqSetStatus::TuneModeOff ||
+                            CpuFreqSetTargetWithEpp(1, 128) != CpuFreqSetStatus::TuneModeOff))
         PanicWithValue("arch/cpufreq", "P-state write not refused with tune mode off", 6);
 
     SerialWrite("[cpufreq-ctl-selftest] PASS (ratio admission + MSR splices + caps honesty + default-locked)\n");

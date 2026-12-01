@@ -1651,6 +1651,12 @@ static void PrintCpuFreqCaps(const duetos::arch::CpuFreqControlCaps& caps)
         WriteU64Dec(caps.most_efficient);
         ConsoleWriteln("  (best perf-per-watt point)");
     }
+    if (caps.epp_supported)
+    {
+        ConsoleWrite("EPP:          ");
+        WriteU64Dec(caps.current_epp);
+        ConsoleWriteln("  (0=performance .. 255=power-save)");
+    }
 
     ConsoleWrite("CURRENT:      ");
     if (caps.current != 0)
@@ -1691,7 +1697,7 @@ void CmdCpuFreq(u32 argc, char** argv)
 
     if (argc < 3 || !StrEq(argv[1], "set"))
     {
-        ConsoleWriteln("USAGE:        cpufreq set <value>   (requires cap PowerTune + cpufreq=tune)");
+        ConsoleWriteln("USAGE:        cpufreq set <value> [epp]   (requires cap PowerTune + cpufreq=tune)");
         return;
     }
 
@@ -1710,7 +1716,22 @@ void CmdCpuFreq(u32 argc, char** argv)
         return;
     }
 
-    const auto status = duetos::arch::CpuFreqSetTarget(static_cast<u32>(want));
+    bool have_epp = false;
+    u64 epp_want = 0;
+    if (argc >= 4)
+    {
+        if (!ParseU64Str(argv[3], &epp_want) || epp_want > 0xFF)
+        {
+            ConsoleWriteln("ERROR: epp must be 0..255");
+            ShellSetExit(1);
+            return;
+        }
+        have_epp = true;
+    }
+
+    const auto status =
+        have_epp ? duetos::arch::CpuFreqSetTargetWithEpp(static_cast<u32>(want), static_cast<duetos::i32>(epp_want))
+                 : duetos::arch::CpuFreqSetTarget(static_cast<u32>(want));
     ConsoleWrite("SET:          ");
     ConsoleWriteln(duetos::arch::CpuFreqSetStatusName(status));
     if (status != duetos::arch::CpuFreqSetStatus::Ok)

@@ -6,8 +6,11 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smbios.h"
 #include "arch/x86_64/thermal.h"
-#include "log/klog.h"
+#include "core/init.h"
 #include "core/panic.h"
+#include "log/klog.h"
+#include "security/driver_domain.h"
+#include "sync/spinlock.h"
 
 namespace duetos::drivers::power
 {
@@ -15,7 +18,81 @@ namespace duetos::drivers::power
 namespace
 {
 
+sync::SpinLock g_power_lock{};
+constinit bool g_initialized = false;
 PowerSnapshot g_snapshot = {};
+PolicyState g_policy_state = {};
+
+BatterySampleState ToPolicyBatteryState(BatteryState s)
+{
+    switch (s)
+    {
+    case kBatNotPresent:
+        return BatterySampleState::NotPresent;
+    case kBatCharging:
+        return BatterySampleState::Charging;
+    case kBatDischarging:
+        return BatterySampleState::Discharging;
+    case kBatFull:
+        return BatterySampleState::Full;
+    case kBatUnknown:
+        break;
+    }
+    return BatterySampleState::Unknown;
+}
+
+PolicyInput BuildPolicyInput(const PowerSnapshot& s)
+{
+    PolicyInput in{};
+    in.cpu_temp_valid = s.cpu_temp_valid;
+    in.cpu_temp_c = s.cpu_temp_c;
+    in.package_temp_valid = s.package_temp_valid;
+    in.package_temp_c = s.package_temp_c;
+    in.tj_max_valid = s.tj_max_valid;
+    in.tj_max_c = s.tj_max_c;
+    in.thermal_throttle_hit = s.thermal_throttle_hit;
+    in.ac_known = (s.ac != kAcUnknown);
+    in.ac_online = (s.ac == kAcOnline);
+    in.battery_state = ToPolicyBatteryState(s.battery.state);
+    in.battery_percent = s.battery.percent;
+    return in;
+}
+
+void LogPolicyTransitions(const PolicyEvaluation& ev, u8 bat_pct)
+{
+    if (ev.thermal_changed)
+    {
+        if (ev.thermal_band == ThermalBand::Critical)
+        {
+            KLOG_ERROR_V("drivers/power", "thermal policy band -> critical, temp_c", ev.effective_temp_c);
+        }
+        else if (ev.thermal_band == ThermalBand::Hot)
+        {
+            KLOG_WARN_V("drivers/power", "thermal policy band -> hot, temp_c", ev.effective_temp_c);
+        }
+        else if (ev.thermal_band != ThermalBand::Unknown)
+        {
+            KLOG_INFO_2V("drivers/power", "thermal policy band transition", "band", static_cast<u64>(ev.thermal_band),
+                         "temp_c", ev.effective_temp_c);
+        }
+    }
+    if (ev.battery_changed)
+    {
+        if (ev.battery_band == BatteryBand::Critical)
+        {
+            KLOG_ERROR_V("drivers/power", "battery policy band -> critical, percent", bat_pct);
+        }
+        else if (ev.battery_band == BatteryBand::Low)
+        {
+            KLOG_WARN_V("drivers/power", "battery policy band -> low, percent", bat_pct);
+        }
+        else if (ev.battery_band == BatteryBand::Healthy &&
+                 (ev.prev_battery_band == BatteryBand::Low || ev.prev_battery_band == BatteryBand::Critical))
+        {
+            KLOG_INFO_V("drivers/power", "battery policy recovered -> healthy, percent", bat_pct);
+        }
+    }
+}
 
 void PopulateThermal(PowerSnapshot& s)
 {
@@ -88,9 +165,8 @@ bool PopulateAcpiPower(PowerSnapshot& s)
 void PowerInit()
 {
     KLOG_TRACE_SCOPE("drivers/power", "PowerInit");
-    static constinit bool s_done = false;
-    KASSERT(!s_done, "drivers/power", "PowerInit called twice");
-    s_done = true;
+    KASSERT(!g_initialized, "drivers/power", "PowerInit called twice");
+    g_initialized = true;
 
     g_snapshot.chassis_is_laptop = arch::SmbiosIsLaptopChassis();
 
@@ -132,6 +208,9 @@ void PowerInit()
     g_snapshot.backend_is_stub = !acpi_live;
 
     PopulateThermal(g_snapshot);
+    const PolicyEvaluation init_ev = EvaluateThermalBatteryPolicy(&g_policy_state, BuildPolicyInput(g_snapshot));
+    g_snapshot.thermal_band = init_ev.thermal_band;
+    g_snapshot.battery_band = init_ev.battery_band;
 
     arch::SerialWrite("[power] chassis=");
     arch::SerialWrite(g_snapshot.chassis_is_laptop ? "laptop-like" : "desktop/server");
@@ -145,6 +224,10 @@ void PowerInit()
     arch::SerialWrite(BatteryStateName(g_snapshot.battery.state));
     arch::SerialWrite(" lid=");
     arch::SerialWrite(g_snapshot.lid_present ? (g_snapshot.lid_open ? "open" : "closed") : "n/a");
+    arch::SerialWrite(" thermal_band=");
+    arch::SerialWrite(ThermalBandName(g_snapshot.thermal_band));
+    arch::SerialWrite(" battery_band=");
+    arch::SerialWrite(BatteryBandName(g_snapshot.battery_band));
     arch::SerialWrite(" cpu_temp=");
     if (g_snapshot.cpu_temp_c != 0)
     {
@@ -164,13 +247,50 @@ void PowerInit()
         core::Log(core::LogLevel::Info, "drivers/power", "live ACPI power backend — battery/AC/lid from AML");
 }
 
+namespace
+{
+
+void SampleAndEvaluate(PowerSnapshot* out_snapshot, PolicyEvaluation* out_eval)
+{
+    PowerSnapshot sample{};
+    {
+        sync::SpinLockGuard guard(g_power_lock);
+        sample = g_snapshot;
+    }
+    PopulateThermal(sample);
+    // Re-poll ACPI so battery percent / AC / lid track changes.
+    if (!sample.backend_is_stub)
+        (void)PopulateAcpiPower(sample);
+
+    PolicyEvaluation ev{};
+    {
+        sync::SpinLockGuard guard(g_power_lock);
+        ev = EvaluateThermalBatteryPolicy(&g_policy_state, BuildPolicyInput(sample));
+        sample.thermal_band = ev.thermal_band;
+        sample.battery_band = ev.battery_band;
+        g_snapshot = sample;
+    }
+    LogPolicyTransitions(ev, sample.battery.percent);
+    if (out_snapshot != nullptr)
+        *out_snapshot = sample;
+    if (out_eval != nullptr)
+        *out_eval = ev;
+}
+
+} // namespace
+
 PowerSnapshot PowerSnapshotRead()
 {
-    PopulateThermal(g_snapshot);
-    // Re-poll ACPI so battery percent / AC / lid track changes.
-    if (!g_snapshot.backend_is_stub)
-        (void)PopulateAcpiPower(g_snapshot);
-    return g_snapshot;
+    PowerSnapshot sample{};
+    SampleAndEvaluate(&sample, nullptr);
+    return sample;
+}
+
+PolicyEvaluation PowerPolicyEvaluate()
+{
+    PolicyEvaluation ev{};
+    SampleAndEvaluate(nullptr, &ev);
+    return ev;
 }
 
 const char* AcStateName(AcState s)
@@ -202,5 +322,37 @@ const char* BatteryStateName(BatteryState s)
         return "not-present";
     }
 }
+
+::duetos::core::Result<void> PowerShutdown()
+{
+    {
+        sync::SpinLockGuard guard(g_power_lock);
+        g_policy_state = {};
+        g_snapshot = {};
+        g_initialized = false;
+    }
+    KLOG_INFO("drivers/power", "power fault domain torn down");
+    return {};
+}
+
+namespace
+{
+
+::duetos::core::Result<void> RegisterPowerModule()
+{
+    ::duetos::security::RegisterDriverDomain(
+        "drivers/power",
+        []() -> ::duetos::core::Result<void>
+        {
+            PowerInit();
+            return {};
+        },
+        []() -> ::duetos::core::Result<void> { return PowerShutdown(); });
+    return {};
+}
+
+} // namespace
+
+KERNEL_INITCALL(Drivers, "drivers/power.module", RegisterPowerModule)
 
 } // namespace duetos::drivers::power

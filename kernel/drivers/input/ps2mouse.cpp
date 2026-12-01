@@ -604,4 +604,19 @@ void MouseInjectPacket(const MousePacket& p)
     duetos::core::InputActivityStamp();
 }
 
+::duetos::core::Result<void> Ps2MouseShutdown()
+{
+    if (!s_mouse_initialised)
+        return {};
+    const u32 gsi = acpi::IsaIrqToGsi(kMouseIsaIrq);
+    arch::IoApicMask(gsi);
+    arch::Cli();
+    g_available = false;
+    g_ring_head = 0;
+    g_ring_tail = 0;
+    arch::Sti();
+    s_mouse_initialised = false;
+    return {};
+}
+
 } // namespace duetos::drivers::input
