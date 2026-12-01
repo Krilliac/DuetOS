@@ -64,12 +64,17 @@ static bool ChunkSet(PropChunk** head, u32* count, Arena& a, const char* key, u3
     Prop* slot = FindSlot(*head, key, keyLen, found);
     if (!found && !slot)
     {
-        // grow: prepend a new chunk
+        // grow: append a new chunk at the tail so chunk iteration
+        // (Object.keys, JSON.stringify) stays in strict insertion order
+        // even after an object spills past PropChunk::kSlots (8).
         PropChunk* nc = a.New<PropChunk>();
         if (!nc)
             return false;
-        nc->next = *head;
-        *head = nc;
+        nc->next = nullptr;
+        PropChunk** link = head;
+        while (*link)
+            link = &(*link)->next;
+        *link = nc;
         slot = &nc->slots[0];
     }
     if (!found)

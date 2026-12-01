@@ -25,39 +25,28 @@
  * REAL surface (see the per-method comments in js_dom.cpp):
  *   document.getElementById / getElementsByTagName /
  *           getElementsByClassName / querySelector / querySelectorAll
- *           (single compound: tag / .class / #id / * , in combination) /
+ *           (full CSS selector engine: combinators, multi-class, attrs,
+ *            structural pseudos, :empty, :not, :has, selector lists) /
  *           createElement / createTextNode / body / documentElement
  *   Element: tagName, id, className (get/set), getAttribute /
  *           setAttribute / hasAttribute / removeAttribute, textContent
- *           (get/set), children / childNodes, firstChild / parentNode /
- *           nextSibling, appendChild / removeChild, innerHTML
- *           (get = serialize, set = parse-and-replace),
- *           querySelector / querySelectorAll / getElementsByTagName /
- *           getElementsByClassName (subtree-scoped to the element),
- *           classList.add / remove / contains / toggle,
+ *           (get/set), children / childNodes, firstChild / lastChild /
+ *           parentNode / parentElement / nextSibling / previousSibling /
+ *           firstElementChild / lastElementChild / nextElementSibling /
+ *           previousElementSibling, appendChild / removeChild /
+ *           insertBefore / replaceChild / remove / cloneNode / contains,
+ *           innerHTML (get = serialize, set = parse-and-replace),
+ *           querySelector / querySelectorAll / matches / closest /
+ *           getElementsByTagName / getElementsByClassName,
+ *           classList.add / remove / contains / toggle / replace / item /
+ *           length,
  *           addEventListener / removeEventListener / dispatchEvent /
- *           click() — programmatic event dispatch with bubbling up the
- *           ancestor chain, stopPropagation / preventDefault, and an
- *           event object exposing type / target.
+ *           click() — capture + target + bubble phases, once + passive
+ *           listener options, stopPropagation / preventDefault, and an
+ *           event object exposing type / target / currentTarget /
+ *           defaultPrevented / bubbles / key / keyCode.
  *
  * GAP (deliberately out of scope for this slice):
- *   - Event model: programmatic dispatchEvent()/click() + bubbling are
- *     REAL; capture phase, the `once`/`passive` listener options, and
- *     event delegation edge cases are unimplemented. REAL user input
- *     (mouse/keyboard from the window manager) is not yet routed to these
- *     listeners — but the retained JsDomContext below (with
- *     JsDomContextDispatchClick) now provides the persistent listener
- *     table + dispatch entry point a WM click can call once apps/browser.cpp
- *     wires it (Create at render → RunScript per <script> → DispatchClick
- *     on a click). See the event-model block in js_dom.cpp.
- *   - querySelector/All: only a SINGLE compound selector is matched
- *     (tag, .class, #id, or universal). Descendant/child/sibling combinators, attribute
- *     and pseudo selectors, and comma selector-lists are unsupported —
- *     the CSS selector engine in kernel/web/css.cpp keeps its
- *     parse/Matches entry points in an anonymous namespace, so they are
- *     not reachable from here. Revisit once css.h exports a public
- *     `ParseSelector` + `Matches(SimpleSelector*, const Node*)`.
- *   - classList: no replace / item / length / iteration.
  *   - Live HTMLCollection semantics (children/childNodes/getElementsBy*
  *     and querySelectorAll all return snapshots, not live collections).
  *   - CSSOM / element.style.
@@ -171,6 +160,15 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
  * target, returns false.
  */
 bool JsDomContextDispatchClick(JsDomContext* ctx, Node* target);
+
+/*
+ * Dispatch an arbitrary mouse/UI event (e.g. "mousedown", "mouseup", "click")
+ * or keyboard event ("keydown", "keyup") to `target` through the retained
+ * listener table with capture + bubble phases. Returns true iff a non-passive
+ * listener called preventDefault().
+ */
+bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type);
+bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, const char* key, u32 keyCode);
 
 /*
  * Read-and-clear the context's "DOM was mutated" flag. Returns true iff a

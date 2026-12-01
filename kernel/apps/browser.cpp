@@ -170,6 +170,7 @@ struct State
     char history[kHistoryCap][kUrlCap];
     u32 history_count;
     u32 history_idx; // current position; 0..history_count
+    bool history_replay;
 
     // Bookmarks — persisted on FAT32 root.
     char bookmarks[kBookmarkCap][kUrlCap];
@@ -1855,59 +1856,245 @@ void FormatHttpStatus(char* buf, u32 cap, u16 code, bool truncated)
 // list outlives DoFetch (DrawBody paints it later, off the same state).
 // ---------------------------------------------------------------
 
+// Collapse "/./" and "/seg/../" dot segments in `path` in-place while
+// preserving any "?query" suffix. `path` must begin with '/'.
+void NormalizeUrlPath(char* path, u32 cap)
+{
+    if (path == nullptr || path[0] != '/')
+        return;
+
+    // Split off any "?query" suffix so dot-segment collapsing applies only
+    // to the path hierarchy.
+    char query[kUrlCap];
+    query[0] = '\0';
+    u32 pathEnd = 0;
+    while (path[pathEnd] != '\0' && path[pathEnd] != '?')
+        ++pathEnd;
+    if (path[pathEnd] == '?')
+    {
+        StrCopyCap(query, sizeof(query), path + pathEnd);
+    }
+
+    // Parse path segments between '/' delimiters.
+    u32 segStart[32];
+    u32 segLen[32];
+    u32 segCount = 0;
+    const bool trailingSlash = (pathEnd > 1 && path[pathEnd - 1] == '/');
+    bool trailingDotDir = false;
+
+    u32 i = 0;
+    while (i < pathEnd)
+    {
+        while (i < pathEnd && path[i] == '/')
+            ++i;
+        if (i >= pathEnd)
+            break;
+        const u32 s = i;
+        while (i < pathEnd && path[i] != '/')
+            ++i;
+        const u32 len = i - s;
+        if (len == 1 && path[s] == '.')
+        {
+            if (i == pathEnd)
+                trailingDotDir = true;
+            continue;
+        }
+        if (len == 2 && path[s] == '.' && path[s + 1] == '.')
+        {
+            if (segCount > 0)
+                --segCount;
+            if (i == pathEnd)
+                trailingDotDir = true;
+            continue;
+        }
+        if (segCount < 32)
+        {
+            segStart[segCount] = s;
+            segLen[segCount] = len;
+            ++segCount;
+        }
+        trailingDotDir = false;
+    }
+
+    char norm[kUrlCap];
+    u32 out = 0;
+    norm[out++] = '/';
+    for (u32 k = 0; k < segCount; ++k)
+    {
+        if (k > 0 && out + 1 < sizeof(norm))
+            norm[out++] = '/';
+        for (u32 j = 0; j < segLen[k] && out + 1 < sizeof(norm); ++j)
+            norm[out++] = path[segStart[k] + j];
+    }
+    if (segCount > 0 && (trailingSlash || trailingDotDir) && out + 1 < sizeof(norm))
+        norm[out++] = '/';
+    norm[out] = '\0';
+    StrAppend(norm, sizeof(norm), query);
+    StrCopyCap(path, cap, norm);
+}
+
+void AppendOrigin(const ParsedUrl& bp, char* out, u32 cap)
+{
+    StrCopyCap(out, cap, bp.scheme_https ? "https://" : "http://");
+    StrAppend(out, cap, bp.host);
+    const u16 defPort = bp.scheme_https ? 443 : 80;
+    if (bp.port != 0 && bp.port != defPort)
+    {
+        char pbuf[8];
+        u32 p = bp.port;
+        u32 n = 0;
+        char rev[6];
+        while (p > 0 && n < sizeof(rev))
+        {
+            rev[n++] = static_cast<char>('0' + (p % 10));
+            p /= 10;
+        }
+        u32 o = 0;
+        pbuf[o++] = ':';
+        while (n > 0)
+            pbuf[o++] = rev[--n];
+        pbuf[o] = '\0';
+        StrAppend(out, cap, pbuf);
+    }
+}
+
 // Resolve a (possibly relative) reference `ref` against `base` into
-// `out`. Handles: absolute http(s):// (copied as-is), scheme-relative
-// (//host/...), root-relative (/path), and same-directory relative
-// (path). GAP: no `..` collapsing, no query/fragment normalisation —
-// enough for the common <img src> shapes a v0 page ships.
+// `out`. Handles: absolute http(s)://, scheme-relative (//host/...),
+// root-relative (/path), query-relative (?k=v), and same-directory
+// relative (path, ./path, ../path) with RFC-3986 dot-segment collapsing,
+// non-default port preservation, fragment stripping, and non-HTTP scheme
+// rejection (javascript:, mailto:, data:, tel:).
 void ResolveUrl(const char* base, const char* ref, char* out, u32 cap)
 {
-    if (ref == nullptr || ref[0] == '\0')
+    if (out == nullptr || cap == 0)
+        return;
+    out[0] = '\0';
+    if (ref == nullptr)
+        return;
+    while (*ref == ' ' || *ref == '\t' || *ref == '\r' || *ref == '\n')
+        ++ref;
+    if (ref[0] == '\0' || ref[0] == '#')
+        return;
+
+    // Copy ref with any #fragment stripped and trailing whitespace trimmed.
+    char cleanRef[kUrlCap];
+    u32 cl = 0;
+    while (ref[cl] != '\0' && ref[cl] != '#' && cl + 1 < sizeof(cleanRef))
     {
-        out[0] = '\0';
+        cleanRef[cl] = ref[cl];
+        ++cl;
+    }
+    while (cl > 0 && (cleanRef[cl - 1] == ' ' || cleanRef[cl - 1] == '\t' || cleanRef[cl - 1] == '\r' ||
+                      cleanRef[cl - 1] == '\n'))
+    {
+        --cl;
+    }
+    cleanRef[cl] = '\0';
+    if (cl == 0)
+        return;
+
+    // Check for an explicit scheme prefix `scheme:`.
+    u32 colon = 0;
+    bool hasScheme = false;
+    for (u32 i = 0; cleanRef[i] != '\0'; ++i)
+    {
+        const char ch = cleanRef[i];
+        if (ch == ':')
+        {
+            hasScheme = (i > 0);
+            colon = i;
+            break;
+        }
+        const bool okChar = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                            (i > 0 && ((ch >= '0' && ch <= '9') || ch == '+' || ch == '-' || ch == '.'));
+        if (!okChar)
+            break;
+    }
+    if (hasScheme)
+    {
+        const bool isHttp = (colon == 4 && (cleanRef[0] == 'h' || cleanRef[0] == 'H') &&
+                             (cleanRef[1] == 't' || cleanRef[1] == 'T') && (cleanRef[2] == 't' || cleanRef[2] == 'T') &&
+                             (cleanRef[3] == 'p' || cleanRef[3] == 'P') && cleanRef[5] == '/' && cleanRef[6] == '/');
+        const bool isHttps =
+            (colon == 5 && (cleanRef[0] == 'h' || cleanRef[0] == 'H') && (cleanRef[1] == 't' || cleanRef[1] == 'T') &&
+             (cleanRef[2] == 't' || cleanRef[2] == 'T') && (cleanRef[3] == 'p' || cleanRef[3] == 'P') &&
+             (cleanRef[4] == 's' || cleanRef[4] == 'S') && cleanRef[6] == '/' && cleanRef[7] == '/');
+        if (!isHttp && !isHttps)
+        {
+            // Non-navigable scheme (javascript:, mailto:, data:, tel:, etc.).
+            out[0] = '\0';
+            return;
+        }
+        const auto rp = ParseUrl(cleanRef);
+        if (!rp.ok)
+        {
+            StrCopyCap(out, cap, cleanRef);
+            return;
+        }
+        AppendOrigin(rp, out, cap);
+        char normPath[kUrlCap];
+        StrCopyCap(normPath, sizeof(normPath), rp.path);
+        NormalizeUrlPath(normPath, sizeof(normPath));
+        StrAppend(out, cap, normPath);
         return;
     }
-    // Absolute.
-    if ((StrLen(ref) >= 7 && ref[0] == 'h' && ref[1] == 't' && ref[2] == 't' && ref[3] == 'p' &&
-         (ref[4] == ':' || (ref[4] == 's' && ref[5] == ':'))))
-    {
-        StrCopyCap(out, cap, ref);
-        return;
-    }
+
     const auto bp = ParseUrl(base);
     if (!bp.ok)
     {
-        StrCopyCap(out, cap, ref);
+        StrCopyCap(out, cap, cleanRef);
         return;
     }
     // Scheme-relative: //host/path.
-    if (ref[0] == '/' && ref[1] == '/')
+    if (cleanRef[0] == '/' && cleanRef[1] == '/')
     {
-        StrCopyCap(out, cap, bp.scheme_https ? "https:" : "http:");
-        StrAppend(out, cap, ref);
+        char tmp[kUrlCap];
+        StrCopyCap(tmp, sizeof(tmp), bp.scheme_https ? "https:" : "http:");
+        StrAppend(tmp, sizeof(tmp), cleanRef);
+        ResolveUrl(base, tmp, out, cap);
         return;
     }
-    // Build "scheme://host" prefix.
-    StrCopyCap(out, cap, bp.scheme_https ? "https://" : "http://");
-    StrAppend(out, cap, bp.host);
-    if (ref[0] == '/')
+
+    AppendOrigin(bp, out, cap);
+    char combinedPath[kUrlCap];
+    if (cleanRef[0] == '/')
     {
-        // Root-relative.
-        StrAppend(out, cap, ref);
-        return;
+        StrCopyCap(combinedPath, sizeof(combinedPath), cleanRef);
     }
-    // Same-directory relative: take base path up to the last '/'.
-    char dir[160];
-    StrCopyCap(dir, sizeof(dir), bp.path);
-    u32 cut = 0;
-    for (u32 i = 0; dir[i] != '\0'; ++i)
+    else if (cleanRef[0] == '?')
     {
-        if (dir[i] == '/')
-            cut = i + 1;
+        // Query-relative: keep base path up to any existing '?'.
+        StrCopyCap(combinedPath, sizeof(combinedPath), bp.path);
+        for (u32 i = 0; combinedPath[i] != '\0'; ++i)
+        {
+            if (combinedPath[i] == '?')
+            {
+                combinedPath[i] = '\0';
+                break;
+            }
+        }
+        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
     }
-    dir[cut] = '\0';
-    StrAppend(out, cap, dir);
-    StrAppend(out, cap, ref);
+    else
+    {
+        // Same-directory relative: take base path up to the last '/' before '?'.
+        StrCopyCap(combinedPath, sizeof(combinedPath), bp.path);
+        u32 cut = 0;
+        for (u32 i = 0; combinedPath[i] != '\0' && combinedPath[i] != '?'; ++i)
+        {
+            if (combinedPath[i] == '/')
+                cut = i + 1;
+        }
+        combinedPath[cut] = '\0';
+        if (combinedPath[0] == '\0')
+        {
+            combinedPath[0] = '/';
+            combinedPath[1] = '\0';
+        }
+        StrAppend(combinedPath, sizeof(combinedPath), cleanRef);
+    }
+    NormalizeUrlPath(combinedPath, sizeof(combinedPath));
+    StrAppend(out, cap, combinedPath);
 }
 
 // Fetch + decode the image at `url` into the image arena, returning its
@@ -2152,18 +2339,13 @@ void BuildLinkRects(const char* page_url)
 // rects. Called once by RenderPage after scripts run, and again by the
 // click path after a handler mutates the DOM (so the change reaches the
 // screen). Resets g_layout_arena each call, so re-layout never grows the
-// layout arena — only the DOM arena grows when a handler adds nodes.
-//
-// GAP: a click handler that mutates the DOM on every click (e.g. a
-// counter doing `el.textContent = n` each time) allocates a fresh DOM
-// node per mutation into g_render_arena, which the bump allocator never
-// frees (orphaned nodes persist). After ~thousands of mutations the DOM
-// arena exhausts and SetTextContent/SetInnerHtml start returning false
-// (the mutation is silently dropped, no fault). A real reclaiming DOM
-// allocator would lift this; for v0 the 1 MiB DOM budget covers ordinary
-// interactive pages. Uses g_images.page_url (set by RenderPage) for link
-// resolution, so the page URL need not be re-threaded. Returns false only
-// if layout itself fails (arena exhaustion).
+// layout arena. SetTextContent and SetAttribute in js_dom.cpp reuse the
+// existing Text child and Attr nodes (and overwrite string buffers in-place
+// when the new value fits), so repeated click mutations (`el.textContent = n`,
+// `classList.toggle(...)`, `setAttribute(...)`) do not grow the DOM arena.
+// Uses g_images.page_url (set by RenderPage) for link resolution, so the
+// page URL need not be re-threaded. Returns false only if layout itself
+// fails (arena exhaustion).
 bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
 {
     if (doc == nullptr)
@@ -2216,6 +2398,8 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
     return true;
 }
 
+bool UrlIsPrivilegedOrigin(const char* url);
+
 // RenderPage — UI-decoupled: parse, script, lay out one page and stash
 // the display list + height for DrawBody. The DOM goes in the persistent
 // render arena (so click-time handler mutations persist); styles + layout
@@ -2266,6 +2450,10 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     duetos::web::JsDomContext* ctx = duetos::web::JsDomContextCreate(doc, arena, console_buf, sizeof(console_buf));
     if (ctx != nullptr)
     {
+        if (g_priv.IsArmed() && UrlIsPrivilegedOrigin(page_url))
+        {
+            duetos::web::JsDomContextInstallPrivBinding(ctx, &g_priv_bind);
+        }
         RunScripts(ctx, doc);
         // Scripts may have mutated the DOM before first paint; the upcoming
         // layout reflects that, so consume the flag now (it must not survive
@@ -2284,6 +2472,8 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
 
 void DoFetch(const char* url)
 {
+    const bool is_history_replay = g_state.history_replay;
+    g_state.history_replay = false;
     g_state.body_len = 0;
     g_state.body[0] = '\0';
     g_state.truncated = false;
@@ -2387,7 +2577,8 @@ void DoFetch(const char* url)
         mm::KFree(raw);
         // Record the navigation; do NOT RenderPage (status already set
         // by SaveDownloadAs to "Downloaded: <name>").
-        HistoryPush(url);
+        if (!is_history_replay)
+            HistoryPush(url);
         return;
     }
 
@@ -2426,8 +2617,9 @@ void DoFetch(const char* url)
     }
 
     // Add to history if this was a fresh navigation (not a
-    // back/forward replay — those reuse the slot in-place).
-    HistoryPush(url);
+    // back/forward/reload replay — those reuse the slot in-place).
+    if (!is_history_replay)
+        HistoryPush(url);
 }
 
 // ---------------------------------------------------------------
@@ -2710,17 +2902,20 @@ void PrivArm()
     g_priv_bind.spawnExec = &PrivSpawnExec;
     g_priv_bind.fetchExec = &PrivFetchExec;
     g_priv_bind.execCtx = nullptr; // executors are stateless in v1
+    if (g_state.page_ctx == nullptr && g_state.page_doc != nullptr)
+    {
+        static char s_lazy_console[1024];
+        g_state.page_ctx =
+            duetos::web::JsDomContextCreate(g_state.page_doc, g_render_arena, s_lazy_console, sizeof(s_lazy_console));
+    }
     if (g_state.page_ctx != nullptr && duetos::web::JsDomContextInstallPrivBinding(g_state.page_ctx, &g_priv_bind))
     {
         arch::SerialWrite("[priv] armed: https://claude.ai/code (window.duetos.* installed)\n");
     }
     else
     {
-        // GAP: the active page has no live JS context (a script-less or failed
-        // render leaves page_ctx null), so there is no global env to install
-        // onto — window.duetos.* appears on the next render that builds one.
-        // The arm state + crimson chrome are live and the cap gates enforce
-        // regardless, so this degraded case grants nothing and hides nothing.
+        // If no document is rendered yet, RenderPage auto-installs g_priv_bind
+        // on the next load of the armed privileged origin.
         arch::SerialWrite("[priv] armed: https://claude.ai/code (no live JS context — binding deferred)\n");
     }
 }
@@ -3345,28 +3540,32 @@ void FocusCycleLink(bool forward)
 
 void Reload()
 {
-    if (g_state.history_idx == 0)
+    if (g_state.history_idx == 0 || g_state.fetch_in_flight)
         return;
     char tmp[kUrlCap];
     StrCopyCap(tmp, kUrlCap, g_state.history[g_state.history_idx - 1]);
-    // Pop the duplicate that DoFetch will push, by setting idx
-    // back so HistoryPush replaces the slot.
-    --g_state.history_idx;
-    g_state.history_count = g_state.history_idx;
+    g_state.history_replay = true;
     StartFetch(tmp);
 }
 
 void NavigateBackForward(bool forward)
 {
+    if (g_state.fetch_in_flight)
+        return;
     if (forward)
     {
         if (g_state.history_idx >= g_state.history_count)
+        {
+            StatusSet("at end of history");
             return;
+        }
         const char* u = g_state.history[g_state.history_idx];
         char tmp[kUrlCap];
         StrCopyCap(tmp, kUrlCap, u);
-        // Pop the slot that DoFetch will push so we don't duplicate.
-        g_state.history_count = g_state.history_idx;
+        ++g_state.history_idx;
+        StrCopyCap(g_state.url, kUrlCap, tmp);
+        g_state.url_len = StrLen(g_state.url);
+        g_state.history_replay = true;
         StartFetch(tmp);
     }
     else
@@ -3379,8 +3578,10 @@ void NavigateBackForward(bool forward)
         const char* u = g_state.history[g_state.history_idx - 2];
         char tmp[kUrlCap];
         StrCopyCap(tmp, kUrlCap, u);
-        g_state.history_idx -= 2;
-        g_state.history_count = g_state.history_idx;
+        --g_state.history_idx;
+        StrCopyCap(g_state.url, kUrlCap, tmp);
+        g_state.url_len = StrLen(g_state.url);
+        g_state.history_replay = true;
         StartFetch(tmp);
     }
 }
@@ -3998,8 +4199,25 @@ bool BrowserFeedArrow(u16 keycode)
         {
             g_state.scroll_y += kPageStep;
         }
+        else if (keycode == duetos::drivers::input::kKeyHome)
+        {
+            g_state.scroll_y = 0;
+        }
+        else if (keycode == duetos::drivers::input::kKeyEnd)
+        {
+            g_state.scroll_y = g_state.render_total_h;
+        }
         if (g_state.scroll_y < 0)
             g_state.scroll_y = 0;
+        const u32 view_h = ContentViewHeight();
+        if (view_h > 0)
+        {
+            i32 max_scroll = g_state.render_total_h - static_cast<i32>(view_h);
+            if (max_scroll < 0)
+                max_scroll = 0;
+            if (g_state.scroll_y > max_scroll)
+                g_state.scroll_y = max_scroll;
+        }
         return true;
     }
     if (g_state.mode == Mode::History || g_state.mode == Mode::Bookmarks)
@@ -4189,6 +4407,24 @@ void BrowserSelfTest()
     {
         const auto p = ParseUrl("");
         if (p.ok)
+            pass = false;
+    }
+
+    // ResolveUrl dot-segment collapsing, query/fragment handling, port
+    // preservation, and non-HTTP scheme rejection.
+    {
+        char resolved[kUrlCap];
+        ResolveUrl("http://example.com:8080/a/b/c.html?x=1", "../d/./e.html#sec", resolved, sizeof(resolved));
+        if (!StrEqI(resolved, "http://example.com:8080/a/d/e.html"))
+            pass = false;
+        ResolveUrl("https://example.com/dir/page.html?old=1", "?new=2", resolved, sizeof(resolved));
+        if (!StrEqI(resolved, "https://example.com/dir/page.html?new=2"))
+            pass = false;
+        ResolveUrl("http://example.com/dir/page.html", "javascript:void(0)", resolved, sizeof(resolved));
+        if (resolved[0] != '\0')
+            pass = false;
+        ResolveUrl("http://example.com/dir/page.html", "mailto:user@example.com", resolved, sizeof(resolved));
+        if (resolved[0] != '\0')
             pass = false;
     }
 
@@ -4908,11 +5144,6 @@ static duetos::web::Node* FindById(duetos::web::Node* node, const char* id)
 // rect centre back to the button node + the anchor's rect back to the
 // anchor node with its href. This proves retain->hit-test->dispatch
 // end-to-end WITHOUT a GUI.
-//
-// GAP: a REAL on-screen window-manager click (cursor -> BrowserMouseInput
-// -> ScreenToDoc -> BrowserHitTestNode -> dispatch) is verified only via
-// the GUI harness; this headless test exercises every link of that chain
-// except the live cursor->screen-coord leg.
 void BrowserClickSelfTest()
 {
     using arch::SerialWrite;
@@ -5357,10 +5588,11 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 bool prevented = false;
                 if (n != nullptr)
                 {
+                    duetos::web::Node* mutNode = const_cast<duetos::web::Node*>(n);
+                    duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, mutNode, "mousedown");
                     // DispatchClick takes a mutable Node*; the back-ref is
                     // const only to keep layout from mutating it.
-                    prevented =
-                        duetos::web::JsDomContextDispatchClick(g_state.page_ctx, const_cast<duetos::web::Node*>(n));
+                    prevented = duetos::web::JsDomContextDispatchClick(g_state.page_ctx, mutNode);
                     // If a listener mutated the DOM (textContent/innerHTML/
                     // setAttribute/classList), re-lay-out the retained doc so
                     // the change reaches the screen on the next compose. Safe
@@ -5391,6 +5623,22 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
         // the toolbar and dragged off clears its Pressed flag.
         const Event u{EventKind::MouseUp, cx, cy, 0U, 0U};
         g_browser.DispatchEvent(u);
+        if (inside_window && !g_state.fetch_in_flight && g_state.page_ctx != nullptr)
+        {
+            i32 doc_x = 0;
+            i32 doc_y = 0;
+            if (ScreenToDoc(cx, cy, &doc_x, &doc_y))
+            {
+                const duetos::web::Node* n = BrowserHitTestNode(doc_x, doc_y, nullptr);
+                if (n != nullptr)
+                {
+                    duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, const_cast<duetos::web::Node*>(n),
+                                                           "mouseup");
+                    if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
+                        RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+                }
+            }
+        }
     }
 }
 

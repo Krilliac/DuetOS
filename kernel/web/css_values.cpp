@@ -72,9 +72,7 @@ bool TokEq(const char* tok, const char* lit, bool exact)
     return true;
 }
 
-// The named-color table. A reasonable practical subset (the 16 base
-// HTML colors + a handful layout/UA sheets actually use). GAP: not the
-// full 140-name CSS3 set.
+// Named-color table covering the base HTML colors + common layout/UA colors.
 struct NamedColor
 {
     const char* name;
@@ -91,7 +89,9 @@ constexpr NamedColor kNamedColors[] = {
     {"purple", 128, 0, 128},      {"orange", 255, 165, 0},      {"pink", 255, 192, 203},
     {"brown", 165, 42, 42},       {"gold", 255, 215, 0},        {"darkgray", 169, 169, 169},
     {"darkgrey", 169, 169, 169},  {"lightgray", 211, 211, 211}, {"lightgrey", 211, 211, 211},
-    {"dodgerblue", 30, 144, 255}, {"steelblue", 70, 130, 180},
+    {"dodgerblue", 30, 144, 255}, {"steelblue", 70, 130, 180},  {"rebeccapurple", 102, 51, 153},
+    {"indigo", 75, 0, 130},       {"violet", 238, 130, 238},    {"coral", 255, 127, 80},
+    {"crimson", 220, 20, 60},     {"tomato", 255, 99, 71},
 };
 
 // Parse the unsigned integer at *p (advancing *p), clamped to 0..255
@@ -201,7 +201,7 @@ bool ParseColor(const char* s, Color& out)
         return false;
     }
 
-    // #rgb / #rrggbb
+    // #rgb / #rgba / #rrggbb / #rrggbbaa
     if (*s == '#')
     {
         const char* h = s + 1;
@@ -218,12 +218,31 @@ bool ParseColor(const char* s, Color& out)
             out = Color{static_cast<u8>(r * 17), static_cast<u8>(g * 17), static_cast<u8>(b * 17), 255};
             return true;
         }
+        if (n == 4)
+        {
+            int r = HexNibble(h[0]);
+            int g = HexNibble(h[1]);
+            int b = HexNibble(h[2]);
+            int a = HexNibble(h[3]);
+            out = Color{static_cast<u8>(r * 17), static_cast<u8>(g * 17), static_cast<u8>(b * 17),
+                        static_cast<u8>(a * 17)};
+            return true;
+        }
         if (n == 6)
         {
             int r = HexNibble(h[0]) * 16 + HexNibble(h[1]);
             int g = HexNibble(h[2]) * 16 + HexNibble(h[3]);
             int b = HexNibble(h[4]) * 16 + HexNibble(h[5]);
             out = Color{static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), 255};
+            return true;
+        }
+        if (n == 8)
+        {
+            int r = HexNibble(h[0]) * 16 + HexNibble(h[1]);
+            int g = HexNibble(h[2]) * 16 + HexNibble(h[3]);
+            int b = HexNibble(h[4]) * 16 + HexNibble(h[5]);
+            int a = HexNibble(h[6]) * 16 + HexNibble(h[7]);
+            out = Color{static_cast<u8>(r), static_cast<u8>(g), static_cast<u8>(b), static_cast<u8>(a)};
             return true;
         }
         return false;
@@ -292,18 +311,22 @@ bool ParseLength(const char* s, Length& out)
     }
 
     const char* p = s;
-    i32 v = static_cast<i32>(ScanUint(p));
-    if (*p == '.') // tolerate a fractional part; truncate toward zero
+    u32 whole = ScanUint(p);
+    u32 milli = 0;
+    if (*p == '.')
     {
         ++p;
+        u32 scale = 100;
+        while (IsDigit(*p) && scale > 0)
+        {
+            milli += static_cast<u32>(*p - '0') * scale;
+            scale /= 10;
+            ++p;
+        }
         while (IsDigit(*p))
         {
             ++p;
         }
-    }
-    if (neg)
-    {
-        v = -v;
     }
 
     while (IsSpace(*p))
@@ -312,12 +335,19 @@ bool ParseLength(const char* s, Length& out)
     }
     if (*p == '%')
     {
-        out = Length{LengthKind::Percent, v};
+        i32 v = static_cast<i32>(whole);
+        out = Length{LengthKind::Percent, neg ? -v : v};
         return true;
     }
-    // px or unitless (default to px). Any other unit (em/rem/vh) is a GAP
-    // — we still accept it as px so layout has a number to work with.
-    out = Length::Px(v);
+    if (TokEq(p, "em", true) || TokEq(p, "rem", true))
+    {
+        i32 px = static_cast<i32>(((whole * 1000u + milli) * 16u + 500u) / 1000u);
+        out = Length::Px(neg ? -px : px);
+        return true;
+    }
+    // px or unitless (default to px).
+    i32 v = static_cast<i32>(whole);
+    out = Length::Px(neg ? -v : v);
     return true;
 }
 

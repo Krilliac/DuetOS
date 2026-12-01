@@ -196,7 +196,8 @@ enum class StructuralPseudo : u8
     NthChildEven,    // :nth-child(even)
     NthChildOdd,     // :nth-child(odd)
     NthChildFormula, // :nth-child(an+b)  — match positions a*k + b (k >= 0)
-    OnlyChild        // :only-child / :only-of-type    (sole child of its set)
+    OnlyChild,       // :only-child / :only-of-type    (sole child of its set)
+    Empty            // :empty (no element children and no non-empty text)
 };
 //
 // The `ofType` and `fromEnd` flags on SimpleSelector modulate the pseudo
@@ -247,6 +248,15 @@ struct AttrSelector
     AttrSelector* next = nullptr;
 };
 
+/// One additional `.class` token on a multi-class compound selector
+/// (e.g. `li.item.active`). The first class sits in
+/// `SimpleSelector::className`; any extra classes chain via `next`.
+struct ClassSelector
+{
+    const char* name = nullptr;
+    ClassSelector* next = nullptr;
+};
+
 /// One simple compound selector, e.g. `div.note#x`. A complex selector
 /// chains several of these via `ancestor`; the `combinator` field on each
 /// compound describes how it relates to the compound on its left.
@@ -254,7 +264,8 @@ struct SimpleSelector
 {
     const char* tag = nullptr;                        // type selector; nullptr == universal/none
     const char* id = nullptr;                         // #id (one supported)
-    const char* className = nullptr;                  // .class (one supported)
+    const char* className = nullptr;                  // primary .class
+    ClassSelector* extraClasses = nullptr;            // additional .class tokens on this compound
     bool universal = false;                           // `*`
     StructuralPseudo pseudo = StructuralPseudo::None; // structural pseudo-class
     i32 nthChild = 0;                                 // literal N for NthChildLit
@@ -263,11 +274,15 @@ struct SimpleSelector
     bool ofType = false;                              // count only same-tag siblings (-of-type family)
     bool fromEnd = false;                             // count position from the last sibling (nth-last-*)
     AttrSelector* attrs = nullptr;                    // [attr...] clauses (linked list)
-    // :not(simple) arguments. Each entry is a one-component compound that
-    // the element must NOT match. Chained via `notNext`. GAP: a :not()
-    // whose argument is itself compound/complex is parsed but not honored.
+    // :not(...) arguments. Each entry is a compound/complex selector that
+    // the element must NOT match. Chained via `notNext`.
     SimpleSelector* negations = nullptr;
     SimpleSelector* notNext = nullptr;
+    // :has(...) arguments. Each entry is a relative/complex selector that
+    // must match inside (or relative to) the element. Chained via `notNext`.
+    SimpleSelector* hasSelectors = nullptr;
+    Combinator leadingCombinator = Combinator::Descendant;
+    bool hasLeadingCombinator = false;
     // Relationship to the compound to the left (`ancestor`). For the
     // rightmost / only compound this is Descendant and unused.
     Combinator combinator = Combinator::Descendant;
@@ -358,9 +373,25 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena);
 /// into `out`. Returns true on success. Exposed for the self-test.
 bool ParseColor(const char* s, Color& out);
 
-/// Parse a CSS length token ("12px", "50%", "auto", bare number) into
-/// `out`. Returns true on success. GAP: em/rem/vh accepted as px.
+/// Parse a CSS length token ("12px", "50%", "1.5em", "2rem", "auto", bare
+/// number) into `out`. Returns true on success.
 bool ParseLength(const char* s, Length& out);
+
+/// Parse a single complex CSS selector (`sel`..`sel+len`) into an
+/// arena-allocated right-anchored `SimpleSelector` chain, or nullptr if
+/// empty / malformed / out of arena.
+SimpleSelector* ParseSelector(const char* sel, u32 len, Arena& arena);
+
+/// Return true iff element `el` matches the parsed complex selector `sel`
+/// (combinator chain, attribute selectors, structural pseudos, `:not(...)`,
+/// `:has(...)`, `:empty`).
+bool MatchesSelector(const SimpleSelector* sel, const Node* el);
+
+/// Return true iff element `el` matches ANY comma-separated complex
+/// selector in the selector list `selList` (`len` bytes). Uses `arena` as
+/// transient scratch (rewound before returning so repeated DOM queries do
+/// not consume the arena).
+bool MatchesSelectorList(const char* selList, u32 len, const Node* el, Arena& arena);
 
 /// Boot self-test: builds a small DOM + author sheet, computes styles,
 /// and asserts specificity ordering, inline-over-sheet, inheritance, a

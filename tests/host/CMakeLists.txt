@@ -1146,3 +1146,54 @@ add_host_test(vcruntime_fh4)
 # Win32 VerifyVersionInfoW / VerSetConditionMask evaluator
 # (userland/libs/kernel32/kernel32_fs.c).
 add_host_test(win32_verify_version)
+
+# Web Engine (JS builtins, CSS selectors/cascade/shorthands/units/colors, and
+# JS<->DOM bindings).
+add_host_test(web_engine)
+target_sources(test_web_engine PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/entities.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/html.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_parse.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_apply.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_values.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_ua.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/css_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js_dom_selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_engine PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+# Kernel shell path, numeric parse, and state (env / alias / history / exit) helpers.
+add_host_test(shell_helpers)
+target_sources(test_shell_helpers PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_pathutil.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/shell/shell_state.cpp"
+)
+target_compile_definitions(test_shell_helpers PRIVATE DUETOS_HOST_TEST=1)
+if(NOT MSVC)
+    target_compile_options(test_shell_helpers PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME shell_dispatch_commandset_contract
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_SOURCE_DIR}/../../tools/test/test-shell-dispatch-commandset-contract.py"
+    )
+endif()

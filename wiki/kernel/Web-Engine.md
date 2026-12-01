@@ -44,9 +44,9 @@ RGBA canvas, then blits to the window.
 | Area | Files | What's REAL |
 |------|-------|-------------|
 | HTML | `html.cpp`, `entities.cpp`, `dom.{h,cpp}` | Tokeniser + tree builder, void elements, comments, named/numeric entities, `<p>`/`<li>` recovery. Fragment parse (`ParseHtmlFragment`) backs `innerHTML`. |
-| CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade, inheritance, the UA sheet, `display:none`, the common box/text/colour properties. **Structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(simple)`**. |
-| DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, `querySelector`/`querySelectorAll` (single-compound), `classList` (`add`/`remove`/`contains`/`toggle`), a **programmatic event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture-phase + bubbling, the `capture`/`once` options, and `stopPropagation`/`preventDefault`), `children`, `tagName`, `id`/`className`/`textContent` get+set, and `innerHTML` get **and set** (parse-and-replace). |
-| JavaScript | `js/*` | Lexer → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded so a hostile pattern can't smash the kernel stack or hang), `new` (native ctors). Built-ins: `Array` (`map`/`filter`/`forEach`/`slice`/`join`/…), `String` (incl. regex `match`/`replace`/`split`/`search`), `Number` (`toFixed`, `toString(radix)`), `Math` (incl. `random`/`sin`/`cos`/`tan`/`log`/`exp`/`sqrt`/`pow`), **`Date`** (`new Date()`/`(ms)`, `Date.now`, UTC getters, `toISOString`), `Object.keys`, `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. Step budget + native-stack guard bound a hostile script. |
+| CSS | `css*.cpp` (`parse`, `apply`, `values`, `ua`) | Selector parse, specificity cascade (incl. **`!important` cascade tier**), inheritance, the UA sheet, `display:none`, the common box/text/colour properties (incl. **1/2/3/4-value `margin`/`padding` shorthands**, **`#rgba`/`#rrggbbaa` hex colours**, and **`em`/`rem` length units**). **Multi-class compound selectors** (`li.item.active`), **structural pseudo-classes** — `:first-child`/`:last-child`/`:nth-child(an+b\|even\|odd)`/`:empty`, the **of-type family** (`:first-of-type`/`:last-of-type`/`:nth-of-type`/`:only-of-type`), the **from-end variants** (`:nth-last-child`/`:nth-last-of-type`), and `:only-child` — **attribute selectors** (`[attr]`, `[attr=]`, `~=`/`^=`/`$=`/`*=`), the **`>`/`+`/`~` combinators**, and **`:not(...)` + `:has(...)` with simple, compound, or complex selector arguments**. |
+| DOM bindings | `js_dom.cpp` | `document`/element host objects: `getElementById`, `getElementsByTagName`/`ClassName`, **`querySelector`/`querySelectorAll`/`matches`/`closest` backed by the full CSS selector engine** (combinators, multi-class, attribute, structural/relational pseudos, and comma selector lists), `classList` (`add`/`remove`/`contains`/`toggle`/`replace`/`item`/`length`), a **live event model** (`addEventListener`/`removeEventListener`/`dispatchEvent`/`click()` with capture + target + bubble phases, `capture`/`once`/`passive` options with **`passive: true` `preventDefault()` suppression**, `stopPropagation`/`preventDefault`, `currentTarget`/`bubbles`/`key`/`keyCode`, and `JsDomContextDispatchEvent`/`Key`), tree navigation & mutation (`children`, `firstElementChild`, `lastElementChild`, `nextElementSibling`, `previousElementSibling`, `parentElement`, `lastChild`, `previousSibling`, `insertBefore`, `replaceChild`, `remove`, `cloneNode`, `contains`), in-place `textContent`/`setAttribute` buffer reuse, and `innerHTML` get **and set**. |
+| JavaScript | `js/*` | Lexer (incl. `\xHH` and `\uXXXX` UTF-8 escapes) → Pratt parser → tree-walking interp. Closures, `for`/`while`, recursion, objects/arrays, **`++`/`--` (prefix + postfix)**, **`try`/`catch`/`finally`/`throw`**, **prototype chain** (`Object.prototype`), **template literals**, object-to-primitive coercion, `JSON.parse`/`stringify`, **a bounded RegExp engine** (`regexp*.cpp` — bytecode + explicit backtrack stack, step-budget-bounded), `new` (native ctors). Built-ins: `Array` (`isArray`, `map`/`filter`/`forEach`/`find`/`findIndex`/`some`/`every`/`reduce`/`slice`/`concat`/`reverse`/`shift`/`unshift`/`includes`/`indexOf`/`join`/…), `String` (incl. function-replacer `replace`/`replaceAll`, regex capture-splicing `split`, UTF-8 NBSP `trim`/`trimStart`/`trimEnd`, `startsWith`/`endsWith`/`includes`/`repeat`/`padStart`/`padEnd`/`substring`/`lastIndexOf`/`fromCharCode`), `Number` (`toFixed`, `toString(radix)` with fractional digits), `Math`, **`Date`** (`new Date(ms\|isoStr\|y,m,...)`, `Date.now`, `Date.parse`, `Date.UTC`, UTC getters + setters, `toISOString`), `Object.keys`/`values`/`entries`/`assign`/`hasOwnProperty` (strict insertion order across multi-chunk objects), `parseInt(radix)`/`parseFloat`/`isNaN`/`isFinite`. |
 | Layout | `layout*.cpp`, `display_list.h` | Block formatting (vertical stacking, margin/border/padding box, width/height), inline formatting (line boxes, word wrap, text-align), `<img>` boxes, **anonymous-block wrapping**, the **block-in-inline split**, and **vertical margin collapsing** (adjacent-sibling + parent-child + empty-block). |
 | Paint | `paint.cpp` | Fills, glyph runs, borders, image blits, clip rects, scroll offset → framebuffer. |
 | Images | `png.cpp`, `jpeg.cpp` | PNG: greyscale/palette/truecolour ±alpha, bit depths **1/2/4/8/16**, **Adam7 interlacing**, tRNS. JPEG: baseline + progressive, 4:2:0 / 4:2:2 / greyscale. Both reject corrupt/truncated input. |
@@ -102,12 +102,12 @@ stack is not an arena slot) and every one of those walkers uses it:
 
 | Walker | File | Bail |
 |---|---|---|
-| `ParseCompound` ⇄ `ParsePseudo` (`:not()` nesting) | `css_parse.cpp` | drop the negation (over-match) |
+| `ParseCompound` ⇄ `ParsePseudo` (`:not()`/`:has()` nesting) | `css_parse.cpp` | drop the negation/relational clause (over-match) |
 | `MatchFrom` (combinator chain) | `css.cpp` | report no-match |
-| `CountElements`, `StyleSubtree` | `css.cpp` | partial count / unstyled subtree |
+| `CountElements`, `StyleSubtree` | `css.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
 | `ContainsBlockDescendant`, `LayoutBlock` ⇄ `LayoutBlockInInline` | `layout.cpp` | no boxes for the subtree |
 | `CollectInlineRuns` | `layout_inline.cpp` | text not collected into runs |
-| `FindById`, `CollectByTag`, `LiteFindFirst`, `LiteCollect`, `SerializeNode`/`SerializeChildren` | `js_dom.cpp` | miss / truncated string |
+| `FindById`, `CollectByTag`, `CollectByClass`, `QueryFindFirst`, `QueryCollect`, `SerializeChildren` | `js_dom.cpp` | iterative pre-order walk via intrusive DOM links (`NextInSubtree`, O(1) stack) |
 
 Every bail is a **visual degradation, never a fault**.
 
@@ -227,8 +227,7 @@ live path.
 - **JS:** the prototype chain is read-only — no `__proto__` /
   `Object.create` / `getPrototypeOf`; `Array`/`String`/`Number` methods
   dispatch through a special-cased path rather than real
-  `Array.prototype` objects. `Number.toString(radix)` drops the fraction
-  for non-decimal radixes; `toFixed` rounds half-away and carries only
+  `Array.prototype` objects. `toFixed` rounds half-away and carries only
   binary32 precision. No `Symbol.toPrimitive`. `try`/`catch`/`finally`/
   `throw` work, including the ES2019 optional catch binding (`catch {}`
   without `(e)`), and only an explicit `throw` is catchable —
@@ -246,32 +245,29 @@ live path.
   `u`/`y` are not; ASCII-only; a backtrack/input-overflow safety valve may
   miss a match rather than hang.
   `Math` transcendentals carry soft-float (not double) precision;
-  `Math.random` draws kernel entropy. **`Date`** is UTC-only — no setters,
-  no date-string parsing (`Date.parse`/`new Date("…")` → Invalid-Date), no
-  locale; `new` works only for native ctors (e.g. `Date`).
+  `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports
+  ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
+  `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
+  tables); `new` works only for native ctors (e.g. `Date`).
 - **Layout:** no floats, positioning, flexbox/grid, or tables (CSS `float`
   is not yet parsed/laid out — a future slice).
-- **CSS:** `:not()` takes a SIMPLE arg only; the of-type / from-end / only
-  structural pseudo-classes are now supported, but there is still no
-  `:nth-col`/column combinator (`||`) and no dynamic/state pseudo-classes
-  (`:hover`/`:focus` parse but never match). Descendant/general-sibling
-  steps now backtrack across every candidate (child/adjacent stay
-  deterministic), so `a b a c`-shaped selectors resolve; `:has()` and other
-  relational pseudo-classes remain unparsed.
-- **DOM:** `querySelector`/`All` match a SINGLE compound (tag/`.class`/
-  `#id`/`*`) only — they use a self-contained matcher, not the full CSS
-  selector engine (whose parse/match entry points are file-private), so
-  combinators/attribute/pseudo selectors and selector-lists are
-  unsupported there. `getElementsBy*`/`querySelectorAll` return array
-  snapshots, not live collections. Event listeners are **programmatic
-  only** — `dispatchEvent`/`click()` fire them, but real WM mouse/keyboard
-  input is not yet routed to DOM dispatch (the browser app would need a
-  retained per-page script context + a click→Node hit-test). Dispatch runs
-  a real **capture phase** then bubble, `addEventListener` honours the
-  `capture`/`once` options (`once` auto-removes after the first fire), and
-  `removeEventListener` matches on `(type, fn, capture)`; `passive` is
-  recorded but not enforced (`preventDefault` from a passive listener still
-  takes effect).
+- **CSS:** compound/complex `:not(...)` and `:has(...)`, `:empty`,
+  multi-class compounds, `!important` cascade ordering, 1/2/3/4-value
+  `margin`/`padding` shorthands, `#rgba`/`#rrggbbaa` hex colours, and
+  `em`/`rem` length units are supported. Still out of scope: `:nth-col` /
+  column combinator (`||`) and dynamic/state pseudo-classes
+  (`:hover`/`:focus` parse without breaking the rule but never match
+  statically).
+- **DOM:** `querySelector`/`querySelectorAll`/`matches`/`closest` reuse the
+  full CSS selector engine (`ParseSelector` + `MatchesSelector`), and
+  `CountElements` / `StyleSubtree` / `FindById` / `CollectByTag` /
+  `CollectByClass` / `QueryFindFirst` / `QueryCollect` /
+  `SerializeChildren` walk the DOM iteratively in O(1) native stack space.
+  `getElementsBy*`/`querySelectorAll`/`children`/`childNodes` return array
+  snapshots, not live collections. Window-manager mouse
+  (`mousedown`/`mouseup`/`click`) and keyboard events route through the
+  retained `JsDomContext`, and `passive: true` listeners enforce
+  `preventDefault()` suppression.
 - **DOM:** `ParseHtmlFragment` seeds the element-specific *initial*
   insertion context (`table`/`tbody`/`thead`/`tfoot`/`tr`/`colgroup`/
   `select`), so `el.innerHTML = '<td>…'` on a `<tr>` parses correctly. It

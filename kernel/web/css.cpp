@@ -14,18 +14,15 @@
  * application lives in css_apply.cpp; this file owns selector matching,
  * inheritance, the cascade priority sort, and the tree walk.
  *
- * Matching honors type, .class, #id, universal, the descendant (space),
- * child (>), adjacent-sibling (+) and general-sibling (~) combinators,
- * the structural pseudo-classes :first-child / :last-child / :only-child,
- * the same -of-type family (:first-of-type / :last-of-type / :only-of-type),
- * :nth-child / :nth-last-child / :nth-of-type / :nth-last-of-type
- * (each taking N|even|odd|an+b), :not(simple), and attribute selectors
- * ([attr], [attr="v"], [attr~=], [attr^=], [attr$=], [attr*=]).
- *
- * GAP: :not() with a compound/complex argument, the column combinator (||),
- * and dynamic pseudo-classes (:hover, …) are not matched. !important is
- * parsed but not given its own cascade tier (best-effort). em/rem/vh resolve
- * as px.
+ * Matching honors type, .class (including multi-class compounds), #id,
+ * universal, the descendant (space), child (>), adjacent-sibling (+) and
+ * general-sibling (~) combinators, the structural pseudo-classes
+ * :first-child / :last-child / :only-child / :empty, the same -of-type family
+ * (:first-of-type / :last-of-type / :only-of-type), :nth-child /
+ * :nth-last-child / :nth-of-type / :nth-last-of-type (each taking
+ * N|even|odd|an+b), :not(...) and :has(...) with simple/compound/complex
+ * arguments, and attribute selectors ([attr], [attr="v"], [attr~=], [attr^=],
+ * [attr$=], [attr*=]).
  */
 
 #include "web/css.h"
@@ -191,6 +188,21 @@ bool MatchesPseudo(const SimpleSelector* sel, const Node* el)
 {
     if (sel->pseudo == StructuralPseudo::None)
     {
+        return true;
+    }
+    if (sel->pseudo == StructuralPseudo::Empty)
+    {
+        for (const Node* c = el->firstChild; c != nullptr; c = c->nextSibling)
+        {
+            if (c->kind == NodeKind::Element)
+            {
+                return false;
+            }
+            if (c->kind == NodeKind::Text && c->text != nullptr && c->text[0] != '\0')
+            {
+                return false;
+            }
+        }
         return true;
     }
     u32 pos = 0, total = 0;
@@ -379,9 +391,108 @@ bool MatchesAttrs(const SimpleSelector* sel, const Node* el)
     return true;
 }
 
-// Does one compound selector match this element (ignoring ancestry)?
-bool MatchesCompound(const SimpleSelector* sel, const Node* el)
+// Backtracking budget for ONE Matches() call. The Descendant and General
+// arms below each retry every candidate, so the explored state count for an
+// N-compound chain against a depth-D tree is C(D, N) — `q x x x … x p` with
+// D=200 and N=12 is ~1e18 states. Both halves of that input (the selector
+// text and the DOM shape) are page-supplied, and Matches() runs once per
+// rule per element inside RelayoutFromDoc on the browser worker, so an
+// unbudgeted matcher lets a page peg a CPU and never paint.
+struct MatchBudget
 {
+    u32 steps;
+};
+
+inline constexpr u32 kMaxMatchSteps = 20000;
+
+// Advance `cur` to the next node in a pre-order walk of `root`'s strict
+// descendants. Pass `cur = root` to get the first descendant. Returns
+// nullptr once every descendant of `root` has been visited.
+const Node* NextInSubtree(const Node* root, const Node* cur)
+{
+    if (cur == nullptr)
+    {
+        return nullptr;
+    }
+    if (cur->firstChild != nullptr)
+    {
+        return cur->firstChild;
+    }
+    while (cur != nullptr && cur != root)
+    {
+        if (cur->nextSibling != nullptr)
+        {
+            return cur->nextSibling;
+        }
+        cur = cur->parent;
+    }
+    return nullptr;
+}
+
+// The immediately-preceding *element* sibling of `el`, or nullptr. The
+// DOM has only firstChild/nextSibling, so we walk the parent's child list
+// and remember the last element seen before reaching `el`.
+const Node* PreviousElementSibling(const Node* el)
+{
+    const Node* parent = el->parent;
+    if (parent == nullptr)
+    {
+        return nullptr;
+    }
+    const Node* prevEl = nullptr;
+    for (const Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
+    {
+        if (c == el)
+        {
+            return prevEl;
+        }
+        if (c->kind == NodeKind::Element)
+        {
+            prevEl = c;
+        }
+    }
+    return nullptr; // el not found under its parent (shouldn't happen)
+}
+
+const Node* NextElementSibling(const Node* el)
+{
+    if (el == nullptr)
+    {
+        return nullptr;
+    }
+    for (const Node* c = el->nextSibling; c != nullptr; c = c->nextSibling)
+    {
+        if (c->kind == NodeKind::Element)
+        {
+            return c;
+        }
+    }
+    return nullptr;
+}
+
+// The direct parent element of `el`, or nullptr if its parent is not an
+// element (e.g. the Document root).
+const Node* ParentElement(const Node* el)
+{
+    const Node* p = el->parent;
+    if (p != nullptr && p->kind == NodeKind::Element)
+    {
+        return p;
+    }
+    return nullptr;
+}
+
+bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor, Combinator anchorCombo, MatchBudget& b,
+               u32 depth);
+
+// Does one compound selector match this element (ignoring leftward ancestry,
+// except for compound/complex :not() and :has() clauses attached to `sel`)?
+bool MatchesCompound(const SimpleSelector* sel, const Node* el, MatchBudget& b, u32 depth)
+{
+    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
+    {
+        return false;
+    }
     if (sel->tag != nullptr && !StrEq(sel->tag, el->tag))
     {
         return false;
@@ -416,6 +527,13 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el)
     {
         return false;
     }
+    for (const ClassSelector* ec = sel->extraClasses; ec != nullptr; ec = ec->next)
+    {
+        if (ec->name != nullptr && !HasClass(el, ec->name))
+        {
+            return false;
+        }
+    }
     if (sel->attrs != nullptr && !MatchesAttrs(sel, el))
     {
         return false;
@@ -424,12 +542,126 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el)
     {
         return false;
     }
-    // :not(simple) — the element must NOT match any negated simple
-    // selector. Each negation is a one-component compound (its own
-    // `negations` list is empty, so this does not recurse).
+    // :not(selector-list) — the element must NOT match any negated complex
+    // selector in the list.
     for (const SimpleSelector* neg = sel->negations; neg != nullptr; neg = neg->notNext)
     {
-        if (MatchesCompound(neg, el))
+        if (MatchesCompound(neg, el, b, depth + 1) && MatchFrom(neg, el, nullptr, Combinator::Descendant, b, depth + 1))
+        {
+            return false;
+        }
+    }
+    // :has(relative-selector-list) — at least one relative selector in the
+    // list must match a target element anchored at `el`.
+    if (sel->hasSelectors != nullptr)
+    {
+        bool anyHasMatched = false;
+        for (const SimpleSelector* hs = sel->hasSelectors; hs != nullptr && !anyHasMatched; hs = hs->notNext)
+        {
+            const SimpleSelector* leftmost = hs;
+            while (leftmost->ancestor != nullptr)
+            {
+                leftmost = leftmost->ancestor;
+            }
+            const Combinator lead =
+                leftmost->hasLeadingCombinator ? leftmost->leadingCombinator : Combinator::Descendant;
+
+            if (lead == Combinator::Child && hs->ancestor == nullptr)
+            {
+                for (const Node* c = el->firstChild; c != nullptr; c = c->nextSibling)
+                {
+                    if (c->kind != NodeKind::Element)
+                    {
+                        continue;
+                    }
+                    if (b.steps == 0)
+                    {
+                        return false;
+                    }
+                    --b.steps;
+                    if (MatchesCompound(hs, c, b, depth + 1))
+                    {
+                        anyHasMatched = true;
+                        break;
+                    }
+                }
+            }
+            else if (lead == Combinator::Descendant || lead == Combinator::Child)
+            {
+                u32 guard = 0;
+                for (const Node* c = NextInSubtree(el, el); c != nullptr && guard < Arena::kMaxNodes;
+                     c = NextInSubtree(el, c), ++guard)
+                {
+                    if (c->kind != NodeKind::Element)
+                    {
+                        continue;
+                    }
+                    if (b.steps == 0)
+                    {
+                        return false;
+                    }
+                    --b.steps;
+                    if (MatchesCompound(hs, c, b, depth + 1) && MatchFrom(hs, c, el, lead, b, depth + 1))
+                    {
+                        anyHasMatched = true;
+                        break;
+                    }
+                }
+            }
+            else if (lead == Combinator::Adjacent && hs->ancestor == nullptr)
+            {
+                const Node* nxt = NextElementSibling(el);
+                if (b.steps == 0)
+                {
+                    return false;
+                }
+                --b.steps;
+                if (nxt != nullptr && MatchesCompound(hs, nxt, b, depth + 1))
+                {
+                    anyHasMatched = true;
+                }
+            }
+            else
+            {
+                for (const Node* sib = NextElementSibling(el); sib != nullptr && !anyHasMatched;
+                     sib = NextElementSibling(sib))
+                {
+                    if (b.steps == 0)
+                    {
+                        return false;
+                    }
+                    --b.steps;
+                    if (MatchesCompound(hs, sib, b, depth + 1) && MatchFrom(hs, sib, el, lead, b, depth + 1))
+                    {
+                        anyHasMatched = true;
+                        break;
+                    }
+                    if (hs->ancestor != nullptr)
+                    {
+                        u32 guard = 0;
+                        for (const Node* c = NextInSubtree(sib, sib); c != nullptr && guard < Arena::kMaxNodes;
+                             c = NextInSubtree(sib, c), ++guard)
+                        {
+                            if (c->kind != NodeKind::Element)
+                            {
+                                continue;
+                            }
+                            if (b.steps == 0)
+                            {
+                                return false;
+                            }
+                            --b.steps;
+                            if (MatchesCompound(hs, c, b, depth + 1) && MatchFrom(hs, c, el, lead, b, depth + 1))
+                            {
+                                anyHasMatched = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!anyHasMatched)
         {
             return false;
         }
@@ -437,91 +669,52 @@ bool MatchesCompound(const SimpleSelector* sel, const Node* el)
     return true;
 }
 
-// The immediately-preceding *element* sibling of `el`, or nullptr. The
-// DOM has only firstChild/nextSibling, so we walk the parent's child list
-// and remember the last element seen before reaching `el`.
-const Node* PreviousElementSibling(const Node* el)
+bool SatisfiesAnchor(const Node* cur, const Node* anchor, Combinator anchorCombo)
 {
-    const Node* parent = el->parent;
-    if (parent == nullptr)
+    if (anchor == nullptr)
     {
-        return nullptr;
+        return true;
     }
-    const Node* prevEl = nullptr;
-    for (const Node* c = parent->firstChild; c != nullptr; c = c->nextSibling)
+    switch (anchorCombo)
     {
-        if (c == el)
+    case Combinator::Child:
+        return ParentElement(cur) == anchor;
+    case Combinator::Adjacent:
+        return PreviousElementSibling(cur) == anchor;
+    case Combinator::General:
+        for (const Node* p = PreviousElementSibling(cur); p != nullptr; p = PreviousElementSibling(p))
         {
-            return prevEl;
+            if (p == anchor)
+            {
+                return true;
+            }
         }
-        if (c->kind == NodeKind::Element)
+        return false;
+    case Combinator::Descendant:
+    default:
+        for (const Node* p = ParentElement(cur); p != nullptr; p = ParentElement(p))
         {
-            prevEl = c;
+            if (p == anchor)
+            {
+                return true;
+            }
         }
+        return false;
     }
-    return nullptr; // el not found under its parent (shouldn't happen)
 }
-
-// The direct parent element of `el`, or nullptr if its parent is not an
-// element (e.g. the Document root).
-const Node* ParentElement(const Node* el)
-{
-    const Node* p = el->parent;
-    if (p != nullptr && p->kind == NodeKind::Element)
-    {
-        return p;
-    }
-    return nullptr;
-}
-
-// Backtracking budget for ONE Matches() call. The Descendant and General
-// arms below each retry every candidate, so the explored state count for an
-// N-compound chain against a depth-D tree is C(D, N) — `q x x x … x p` with
-// D=200 and N=12 is ~1e18 states. Both halves of that input (the selector
-// text and the DOM shape) are page-supplied, and Matches() runs once per
-// rule per element inside RelayoutFromDoc on the browser worker, so an
-// unbudgeted matcher lets a page peg a CPU and never paint.
-struct MatchBudget
-{
-    u32 steps;
-};
-
-inline constexpr u32 kMaxMatchSteps = 20000;
 
 // Recursively satisfy the combinator chain to the LEFT of `right`, given
 // that `right` has already matched `cur`. Returns true when the whole chain
 // from `right->ancestor` leftward can be satisfied starting from `cur`.
-//
-// Child and Adjacent each have exactly one candidate node (the direct
-// parent / immediately-preceding element sibling), so they are
-// deterministic — no choice to backtrack over. Descendant and General each
-// admit MULTIPLE candidates (any ancestor / any preceding element sibling);
-// for those we try each candidate in turn and recurse, falling through to
-// the next candidate when a deeper step fails. This backtracking is what
-// makes "a b a c"-shaped selectors resolve correctly: a greedy walk that
-// committed to the first matching candidate could foreclose a valid match
-// further left, whereas the recursion re-tries the remaining candidates.
-//
-// Two independent bounds keep that safe against hostile input:
-//   * `b.steps` charges one step per CANDIDATE tried (not per call), so a
-//     single wide-fanout level is charged too. Exhaustion returns false —
-//     the rule simply does not apply.
-//   * `depth` + WebStackExhausted() bound the NATIVE recursion. Chain length
-//     is bounded only by stylesheet size (~8000 compounds in a 16 KiB
-//     css_buf) and the candidate chain only by Arena::kMaxNodes = 4096, so
-//     without this a page can recurse thousands of levels on the 128 KiB
-//     kstack-arena slot.
-//
-// GAP: a selector whose backtracking exceeds kMaxMatchSteps, or whose chain
-// is deeper than the stack guard allows, is treated as non-matching —
-// pathological selectors under-style rather than wedge the render.
-bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32 depth)
+// When `anchor != nullptr` (inside `:has(...)`), the leftmost compound must
+// also satisfy `anchorCombo` relative to `anchor`.
+bool MatchFrom(const SimpleSelector* right, const Node* cur, const Node* anchor, Combinator anchorCombo, MatchBudget& b,
+               u32 depth)
 {
     const SimpleSelector* left = right->ancestor;
     if (left == nullptr)
     {
-        // Reached the leftmost compound — the whole chain is satisfied.
-        return true;
+        return SatisfiesAnchor(cur, anchor, anchorCombo);
     }
     if (depth >= kWebMaxWalkDepth || WebStackExhausted())
     {
@@ -531,30 +724,28 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32
     {
     case Combinator::Child:
     {
-        // Exactly one candidate: the direct parent element.
         const Node* parent = ParentElement(cur);
         if (b.steps == 0)
         {
             return false;
         }
         --b.steps;
-        return parent != nullptr && MatchesCompound(left, parent) && MatchFrom(left, parent, b, depth + 1);
+        return parent != nullptr && MatchesCompound(left, parent, b, depth + 1) &&
+               MatchFrom(left, parent, anchor, anchorCombo, b, depth + 1);
     }
     case Combinator::Adjacent:
     {
-        // Exactly one candidate: the immediately-preceding element sibling.
         const Node* prev = PreviousElementSibling(cur);
         if (b.steps == 0)
         {
             return false;
         }
         --b.steps;
-        return prev != nullptr && MatchesCompound(left, prev) && MatchFrom(left, prev, b, depth + 1);
+        return prev != nullptr && MatchesCompound(left, prev, b, depth + 1) &&
+               MatchFrom(left, prev, anchor, anchorCombo, b, depth + 1);
     }
     case Combinator::General:
     {
-        // Any preceding element sibling that matches `left` AND lets the
-        // rest of the chain resolve satisfies it; try each in turn.
         for (const Node* prev = PreviousElementSibling(cur); prev != nullptr; prev = PreviousElementSibling(prev))
         {
             if (b.steps == 0)
@@ -562,7 +753,7 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32
                 return false;
             }
             --b.steps;
-            if (MatchesCompound(left, prev) && MatchFrom(left, prev, b, depth + 1))
+            if (MatchesCompound(left, prev, b, depth + 1) && MatchFrom(left, prev, anchor, anchorCombo, b, depth + 1))
             {
                 return true;
             }
@@ -572,8 +763,6 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32
     case Combinator::Descendant:
     default:
     {
-        // Any ancestor that matches `left` AND lets the rest of the chain
-        // resolve satisfies it; try each ancestor walking upward.
         for (const Node* anc = ParentElement(cur); anc != nullptr; anc = ParentElement(anc))
         {
             if (b.steps == 0)
@@ -581,7 +770,7 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32
                 return false;
             }
             --b.steps;
-            if (MatchesCompound(left, anc) && MatchFrom(left, anc, b, depth + 1))
+            if (MatchesCompound(left, anc, b, depth + 1) && MatchFrom(left, anc, anchor, anchorCombo, b, depth + 1))
             {
                 return true;
             }
@@ -594,29 +783,15 @@ bool MatchFrom(const SimpleSelector* right, const Node* cur, MatchBudget& b, u32
 // Full selector match across the combinator chain: the rightmost compound
 // (`sel`) must match `el`, and each compound to its left must match the
 // node reachable from the current node via that left compound's
-// combinator. The combinator lives on the *child* (right) compound and
-// describes its relationship to its `ancestor` (left) compound.
-//
-// Descendant and general-sibling steps backtrack across every candidate
-// (each ancestor / each preceding element sibling) via MatchFrom, so an
-// earlier greedy choice can no longer foreclose a valid leftward match —
-// "a b a c" shapes resolve correctly. Child and adjacent steps remain
-// deterministic (a single candidate each) and exact. That backtracking is
-// bounded per call — see MatchFrom's kMaxMatchSteps / depth guard; a
-// selector that exhausts either bound reports no-match.
-//
-// GAP: :has() and other relational pseudo-classes are not parsed, so the
-// matcher only ever looks leftward/upward — never at descendants of `el`.
+// combinator.
 bool Matches(const SimpleSelector* sel, const Node* el)
 {
-    if (!MatchesCompound(sel, el))
+    MatchBudget budget{kMaxMatchSteps};
+    if (!MatchesCompound(sel, el, budget, 0))
     {
         return false;
     }
-    // A fresh budget per selector: one pathological rule must not starve
-    // the rules that follow it in the same cascade.
-    MatchBudget budget{kMaxMatchSteps};
-    return MatchFrom(sel, el, budget, 0);
+    return MatchFrom(sel, el, nullptr, Combinator::Descendant, budget, 0);
 }
 
 // Seed a child's style from its parent's: copy ONLY the inherited
@@ -646,7 +821,8 @@ struct MatchEntry
     u64 key;
 };
 
-void CascadeInto(ComputedStyle& cs, const StyleSheet& sheet, const Node* el, MatchEntry* scratch, u32 scratchCap)
+void CascadeInto(ComputedStyle& cs, const StyleSheet& sheet, const Node* el, const Declaration* inlineDecls,
+                 MatchEntry* scratch, u32 scratchCap)
 {
     u32 nMatched = 0;
     for (const Rule* r = sheet.rules; r != nullptr; r = r->next)
@@ -666,48 +842,53 @@ void CascadeInto(ComputedStyle& cs, const StyleSheet& sheet, const Node* el, Mat
         ++nMatched;
     }
 
-    // Apply in ascending key order (low priority first, high last).
-    for (u32 applied = 0; applied < nMatched; ++applied)
+    // Sort scratch in ascending key order (low priority first, high last).
+    for (u32 i = 0; i < nMatched; ++i)
     {
-        u32 minIdx = u32(-1);
-        u64 minKey = ~0ull;
-        for (u32 i = 0; i < nMatched; ++i)
+        for (u32 j = i + 1; j < nMatched; ++j)
         {
-            if (scratch[i].rule != nullptr && scratch[i].key <= minKey)
+            if (scratch[j].key < scratch[i].key)
             {
-                // <= keeps source order stable for equal keys (impossible
-                // here since order is unique, but harmless).
-                minKey = scratch[i].key;
-                minIdx = i;
+                MatchEntry tmp = scratch[i];
+                scratch[i] = scratch[j];
+                scratch[j] = tmp;
             }
         }
-        if (minIdx == u32(-1))
-        {
-            break;
-        }
-        ApplyDeclList(cs, scratch[minIdx].rule->decls);
-        scratch[minIdx].rule = nullptr; // consumed
+    }
+
+    // Pass 1: normal declarations (UA -> Author -> Inline).
+    for (u32 i = 0; i < nMatched; ++i)
+    {
+        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/false);
+    }
+    if (inlineDecls != nullptr)
+    {
+        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/false);
+    }
+
+    // Pass 2: !important declarations (UA !important -> Author !important -> Inline !important).
+    for (u32 i = 0; i < nMatched; ++i)
+    {
+        ApplyDeclListFiltered(cs, scratch[i].rule->decls, /*importantPass=*/true);
+    }
+    if (inlineDecls != nullptr)
+    {
+        ApplyDeclListFiltered(cs, inlineDecls, /*importantPass=*/true);
     }
 }
 
-// Recursive walk; styles[*idx] is filled and *idx advanced for each
-// element. `parentStyle` carries the computed style to inherit from.
-//
-// The map-full check below bounds the total NODE count but not the tree's
-// DEPTH — a page can build a 4000-deep chain via JS appendChild (bounded
-// only by Arena::kMaxNodes, not by the HTML parser's 256-level cap), and
-// each level here carries a ComputedStyle. The native-stack guard is what
-// keeps that off the kstack-arena guard page.
-// GAP: a subtree below the depth guard is left unstyled (initial values)
-// rather than faulting the box.
-void StyleSubtree(const Node* node, const ComputedStyle& parentStyle, const StyleSheet& sheet, StyleMap& map,
-                  Arena& arena, MatchEntry* scratch, u32 scratchCap, u32 depth)
+// Iterative pre-order walk over `root`'s descendants using the DOM's
+// intrusive parent / firstChild / nextSibling links. Because every parent
+// element is visited before its children, its computed style is already
+// stored in `map` when its children are visited — zero native stack frames
+// per tree level, so even a 4096-deep JS-constructed DOM chain is styled
+// completely without recursion.
+void StyleSubtree(const Node* root, const ComputedStyle& rootInitial, const StyleSheet& sheet, StyleMap& map,
+                  Arena& arena, MatchEntry* scratch, u32 scratchCap)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
-    {
-        return;
-    }
-    for (const Node* child = node->firstChild; child != nullptr; child = child->nextSibling)
+    u32 guard = 0;
+    for (const Node* child = NextInSubtree(root, root); child != nullptr && guard < Arena::kMaxNodes;
+         child = NextInSubtree(root, child), ++guard)
     {
         if (child->kind != NodeKind::Element)
         {
@@ -718,54 +899,85 @@ void StyleSubtree(const Node* node, const ComputedStyle& parentStyle, const Styl
             return; // map full — stop styling (graceful)
         }
 
-        ComputedStyle cs = InheritFrom(parentStyle);
-        CascadeInto(cs, sheet, child, scratch, scratchCap);
+        const ComputedStyle* parentStyle = &rootInitial;
+        const Node* p = child->parent;
+        if (p != nullptr && p->kind == NodeKind::Element)
+        {
+            // In pre-order traversal, the parent is usually the most recent
+            // ancestor in `map`; scan backwards from map.count - 1.
+            for (u32 i = map.count; i > 0; --i)
+            {
+                if (map.keys[i - 1] == p)
+                {
+                    parentStyle = &map.styles[i - 1];
+                    break;
+                }
+            }
+        }
 
-        // Inline style="..." has the final word.
+        ComputedStyle cs = InheritFrom(*parentStyle);
+        Declaration* inl = nullptr;
         const char* inlineStyle = child->GetAttr("style");
         if (inlineStyle != nullptr)
         {
-            Declaration* inl =
-                ParseInlineStyle(inlineStyle, static_cast<u32>(duetos::core::StrLen(inlineStyle)), arena);
-            ApplyDeclList(cs, inl);
+            inl = ParseInlineStyle(inlineStyle, static_cast<u32>(duetos::core::StrLen(inlineStyle)), arena);
         }
+        CascadeInto(cs, sheet, child, inl, scratch, scratchCap);
 
         u32 slot = map.count;
         map.keys[slot] = child;
         map.styles[slot] = cs;
         ++map.count;
-
-        StyleSubtree(child, cs, sheet, map, arena, scratch, scratchCap, depth + 1);
     }
 }
 
-// Count elements in the subtree so we can size the StyleMap arrays.
-//
-// This runs BEFORE the StyleMap exists, so it has no map-full backstop at
-// all — on a JS-built deep chain it is the FIRST recursion to reach the
-// stack guard page. Bail to the partial count; a short count only sizes the
-// StyleMap small, which StyleSubtree already handles gracefully.
-// GAP: a tree deeper than the guard allows is under-counted, so its deepest
-// elements go unstyled — a visual degradation, never a fault.
-u32 CountElements(const Node* node, u32 depth)
+// Count elements in the subtree iteratively so we can size the StyleMap
+// arrays without recursing on deep DOM chains.
+u32 CountElements(const Node* root)
 {
-    if (depth >= kWebMaxWalkDepth || WebStackExhausted())
-    {
-        return 0;
-    }
     u32 n = 0;
-    for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
+    u32 guard = 0;
+    for (const Node* c = NextInSubtree(root, root); c != nullptr && guard < Arena::kMaxNodes;
+         c = NextInSubtree(root, c), ++guard)
     {
         if (c->kind == NodeKind::Element)
         {
             ++n;
-            n += CountElements(c, depth + 1);
         }
     }
     return n;
 }
 
 } // namespace
+
+bool MatchesSelector(const SimpleSelector* sel, const Node* el)
+{
+    if (sel == nullptr || el == nullptr || el->kind != NodeKind::Element)
+    {
+        return false;
+    }
+    for (const SimpleSelector* s = sel; s != nullptr; s = s->notNext)
+    {
+        if (Matches(s, el))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool MatchesSelectorList(const char* selList, u32 len, const Node* el, Arena& arena)
+{
+    if (selList == nullptr || len == 0 || el == nullptr || el->kind != NodeKind::Element)
+    {
+        return false;
+    }
+    const u32 mark = arena.BytesUsed();
+    SimpleSelector* sel = ParseSelector(selList, len, arena);
+    const bool matched = MatchesSelector(sel, el);
+    arena.Rewind(mark);
+    return matched;
+}
 
 const ComputedStyle* StyleMap::Get(const Node* n) const
 {
@@ -787,7 +999,7 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
         return map;
     }
 
-    u32 nEls = CountElements(doc, 0);
+    u32 nEls = CountElements(doc);
     if (nEls == 0)
     {
         return map;
@@ -817,7 +1029,7 @@ StyleMap ComputeStyles(const Node* doc, const StyleSheet& sheet, Arena& arena)
     // html/body UA rules will set the real document defaults as they
     // match.
     ComputedStyle rootInitial{};
-    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, kScratchCap, 0);
+    StyleSubtree(doc, rootInitial, sheet, map, arena, scratch, kScratchCap);
     return map;
 }
 

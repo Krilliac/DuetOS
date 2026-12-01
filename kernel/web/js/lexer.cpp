@@ -319,6 +319,32 @@ bool ScanString(Scanner& sc, Token& t, const char*& err)
                 buf[out++] = char((hi << 4) | lo);
                 break;
             }
+            case 'u':
+            {
+                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)) || !IsHex(sc.Peek(2)) || !IsHex(sc.Peek(3)))
+                {
+                    err = "invalid \\u escape";
+                    return false;
+                }
+                u32 cp = (static_cast<u32>(HexVal(sc.Adv())) << 12) | (static_cast<u32>(HexVal(sc.Adv())) << 8) |
+                         (static_cast<u32>(HexVal(sc.Adv())) << 4) | static_cast<u32>(HexVal(sc.Adv()));
+                if (cp < 0x80)
+                {
+                    buf[out++] = static_cast<char>(cp);
+                }
+                else if (cp < 0x800)
+                {
+                    buf[out++] = static_cast<char>(0xC0u | (cp >> 6));
+                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+                else
+                {
+                    buf[out++] = static_cast<char>(0xE0u | (cp >> 12));
+                    buf[out++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+                break;
+            }
             default:
                 buf[out++] = e; // unknown escape -> literal char
                 break;
@@ -426,6 +452,32 @@ TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
                 int hi = HexVal(sc.Adv());
                 int lo = HexVal(sc.Adv());
                 buf[out++] = char((hi << 4) | lo);
+                break;
+            }
+            case 'u':
+            {
+                if (!IsHex(sc.Peek()) || !IsHex(sc.Peek(1)) || !IsHex(sc.Peek(2)) || !IsHex(sc.Peek(3)))
+                {
+                    err = "invalid \\u escape";
+                    return TmplStop::Error;
+                }
+                u32 cp = (static_cast<u32>(HexVal(sc.Adv())) << 12) | (static_cast<u32>(HexVal(sc.Adv())) << 8) |
+                         (static_cast<u32>(HexVal(sc.Adv())) << 4) | static_cast<u32>(HexVal(sc.Adv()));
+                if (cp < 0x80)
+                {
+                    buf[out++] = static_cast<char>(cp);
+                }
+                else if (cp < 0x800)
+                {
+                    buf[out++] = static_cast<char>(0xC0u | (cp >> 6));
+                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
+                else
+                {
+                    buf[out++] = static_cast<char>(0xE0u | (cp >> 12));
+                    buf[out++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
+                    buf[out++] = static_cast<char>(0x80u | (cp & 0x3Fu));
+                }
                 break;
             }
             default:

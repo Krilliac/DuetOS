@@ -6,10 +6,6 @@
  * pair is matched by name and the parsed value folded into the
  * ComputedStyle. Unknown / unparseable properties are silently ignored
  * (the cascade simply keeps the inherited / initial value).
- *
- * GAP: 4-value margin/padding shorthands, the full border shorthand
- * grammar, and any property not in the practical subset declared in
- * css.h are not handled.
  */
 
 #include "web/css_internal.h"
@@ -178,16 +174,77 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         return;
     }
 
-    // Margin / padding: only the longhand single-edge and the all-edge
-    // shorthand-as-one-value forms (the common cases). A 4-value
-    // shorthand is a GAP.
+    // Margin / padding shorthands: 1-value (all), 2-value (v h),
+    // 3-value (top h bottom), and 4-value (top right bottom left).
     if (StrEq(prop, "margin") || StrEq(prop, "padding"))
     {
-        Length l;
-        if (ParseLength(val, l))
+        Length vals[4]{};
+        u32 count = 0;
+        const char* p = val;
+        bool ok = true;
+        while (*p != '\0')
+        {
+            while (*p != '\0' && IsSpace(*p))
+            {
+                ++p;
+            }
+            if (*p == '\0')
+            {
+                break;
+            }
+            const char* tb = p;
+            while (*p != '\0' && !IsSpace(*p))
+            {
+                ++p;
+            }
+            if (count >= 4)
+            {
+                ok = false;
+                break;
+            }
+            char tok[32];
+            u32 n = static_cast<u32>(p - tb);
+            if (n >= sizeof(tok))
+            {
+                n = sizeof(tok) - 1;
+            }
+            for (u32 i = 0; i < n; ++i)
+            {
+                tok[i] = tb[i];
+            }
+            tok[n] = '\0';
+            if (!ParseLength(tok, vals[count]))
+            {
+                ok = false;
+                break;
+            }
+            ++count;
+        }
+        if (ok && count >= 1)
         {
             EdgeLengths& edges = StrEq(prop, "margin") ? cs.margin : cs.padding;
-            edges.top = edges.right = edges.bottom = edges.left = l;
+            if (count == 1)
+            {
+                edges.top = edges.right = edges.bottom = edges.left = vals[0];
+            }
+            else if (count == 2)
+            {
+                edges.top = edges.bottom = vals[0];
+                edges.right = edges.left = vals[1];
+            }
+            else if (count == 3)
+            {
+                edges.top = vals[0];
+                edges.right = edges.left = vals[1];
+                edges.bottom = vals[2];
+            }
+            else
+            {
+                edges.top = vals[0];
+                edges.right = vals[1];
+                edges.bottom = vals[2];
+                edges.left = vals[3];
+            }
         }
         return;
     }
@@ -352,6 +409,17 @@ void ApplyDeclList(ComputedStyle& cs, const Declaration* d)
     for (; d != nullptr; d = d->next)
     {
         ApplyDeclaration(cs, d->property, d->value);
+    }
+}
+
+void ApplyDeclListFiltered(ComputedStyle& cs, const Declaration* d, bool importantPass)
+{
+    for (; d != nullptr; d = d->next)
+    {
+        if (d->important == importantPass)
+        {
+            ApplyDeclaration(cs, d->property, d->value);
+        }
     }
 }
 

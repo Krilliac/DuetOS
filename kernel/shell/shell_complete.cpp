@@ -313,9 +313,15 @@ void ShellTabComplete()
     const bool path_cmd =
         StrEq(g_input, "ls") || StrEq(g_input, "cat") || StrEq(g_input, "touch") || StrEq(g_input, "rm") ||
         StrEq(g_input, "cp") || StrEq(g_input, "mv") || StrEq(g_input, "wc") || StrEq(g_input, "head") ||
-        StrEq(g_input, "tail") || StrEq(g_input, "source") || StrEq(g_input, "grep") || StrEq(g_input, "sort") ||
-        StrEq(g_input, "uniq") || StrEq(g_input, "readelf") || StrEq(g_input, "hexdump") || StrEq(g_input, "stat") ||
-        StrEq(g_input, "tac") || StrEq(g_input, "nl") || StrEq(g_input, "rev") || StrEq(g_input, "checksum");
+        StrEq(g_input, "tail") || StrEq(g_input, "source") || StrEq(g_input, ".") || StrEq(g_input, "grep") ||
+        StrEq(g_input, "sort") || StrEq(g_input, "uniq") || StrEq(g_input, "readelf") || StrEq(g_input, "hexdump") ||
+        StrEq(g_input, "stat") || StrEq(g_input, "tac") || StrEq(g_input, "nl") || StrEq(g_input, "rev") ||
+        StrEq(g_input, "checksum") || StrEq(g_input, "basename") || StrEq(g_input, "dirname") || StrEq(g_input, "du") ||
+        StrEq(g_input, "mkdir") || StrEq(g_input, "rmdir") || StrEq(g_input, "truncate") ||
+        StrEq(g_input, "realpath") || StrEq(g_input, "exec") || StrEq(g_input, "linuxexec") ||
+        StrEq(g_input, "peexec") || StrEq(g_input, "unzip") || StrEq(g_input, "sha256sum") ||
+        StrEq(g_input, "shasum") || StrEq(g_input, "base64") || StrEq(g_input, "xxd") || StrEq(g_input, "crc32") ||
+        StrEq(g_input, "cmp") || StrEq(g_input, "tee") || StrEq(g_input, "script");
     g_input[first_ws] = saved;
 
     if (path_cmd)
