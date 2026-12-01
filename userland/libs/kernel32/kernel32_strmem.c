@@ -97,7 +97,12 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
                      : "a"((long long)201), /* SYS_VIRTUAL_PROTECT */
                        "D"((long long)lpAddress), "S"((long long)dwSize), "d"((long long)flNewProtect), "r"(_r10)
                      : "memory");
-    return rv != 0;
+    if (rv == 0)
+    {
+        SetLastError(487 /* ERROR_INVALID_ADDRESS */);
+        return 0;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL VirtualProtectEx(HANDLE hProcess, void* lpAddress, SIZE_T dwSize, DWORD flNewProtect,

@@ -103,6 +103,7 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         cls.range_read = function_body(SOURCE, "ReadUserRange")
         cls.frame_init = function_body(SOURCE, "AllocateInitializedFrame")
         cls.page_replace = function_body(SOURCE, "ReplaceOwnedUserPageFromKernel")
+        cls.teb_setup = function_body(SOURCE, "SetupPerThreadTebPage")
         cls.tls_setup = function_body(SOURCE, "SetupPerThreadTls")
         cls.thread_create = function_body(SOURCE, "DoThreadCreate")
 
@@ -177,18 +178,44 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
             "UserRangeIsValid(proc->tls_tmpl_src_va, proc->tls_tmpl_raw)",
             self.tls_setup,
         )
-        self.assertIn(
-            "ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize)",
-            self.tls_setup,
+        ordered(
+            self, self.teb_setup,
+            "if (!ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize))",
+            "return false", "write_u64(kTebOffStackBase, user_stack.top)",
+            "write_u64(kTebOffStackLimit, user_stack.commit_lo)", "write_u64(kTebOffSelf, teb_va)",
+            "if (optional_arr_va != 0)", "write_u64(kTebOffTlsPtr, optional_arr_va)",
+            "if (!ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image), pages))",
+            "return false", "*out_teb_va = teb_va", "return true",
+        )
+        ordered(
+            self, self.tls_setup, "u8 page_image[mm::kPageSize]", "if (!proc->tls_present)",
+            "return SetupPerThreadTebPage(proc, slot, user_stack, 0, page_image, pages, out_teb_va)",
+            "if (!SetupPerThreadTebPage(proc, slot, user_stack, arr_va, page_image, pages, &teb_va))",
+            "return false",
         )
         self.assertIn(
             "ReadUserRange(proc->as, proc->tls_tmpl_src_va + page_offset, page_image, raw_on_page)",
             self.tls_setup,
         )
-        self.assertGreaterEqual(self.tls_setup.count("ReplaceOwnedUserPageFromKernel"), 4)
+        for va in ("arr_va", "blk_va + page_offset", "tr_va"):
+            self.assertIn(f"!ReplaceOwnedUserPageFromKernel(proc->as, {va},", self.tls_setup)
         self.assertIn("if (n >= sizeof(page_image))", self.tls_setup)
         self.assertIn("!emit_ok", self.tls_setup)
         self.assertNotIn("PhysToVirt", self.tls_setup)
+
+    def test_private_teb_failure_unwinds_before_task_publication(self) -> None:
+        create = self.thread_create
+        self.assertNotIn("= proc->user_gs_base", create)
+        ordered(
+            self, create, "desc->user_gs_base = 0", "(proc->user_gs_base != 0 || proc->tls_present) &&",
+            "!SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va)",
+            "pages.Unmap(proc->as)", "mm::KFree(desc)", "unwind_stack()", "release_claimed_slot()",
+            "frame->rax = static_cast<u64>(-1)", "return;", "core::ProcessRetain(proc)",
+            "stack_reservation, desc->user_gs_base", "sched::SchedCreateUserPrepared", "if (!result.created)",
+            "pages.Unmap(proc->as)", "unwind_stack()", "mm::KFree(desc)", "release_claimed_slot()",
+        )
+        ordered(self, self.page_replace, "if (!mm::AddressSpaceMapUserPage", "mm::FreeFrame(frame)",
+                "return false", "pages.vas[pages.count++] = user_va", "return true")
 
     def test_stack_return_address_uses_vm_write_after_reserved_map(self) -> None:
         self.assertNotIn("PhysToVirt", self.thread_create)

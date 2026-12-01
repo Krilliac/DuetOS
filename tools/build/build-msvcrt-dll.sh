@@ -129,6 +129,7 @@ set +e
     /export:feof \
     /export:ferror \
     /export:__iob_func \
+    /export:_iob,DATA \
     /export:_fileno \
     /export:_get_osfhandle \
     /export:fprintf \
@@ -144,6 +145,80 @@ set +e
     /export:memcpy \
     /export:memmove \
     /export:memset \
+    /export:__getmainargs \
+    /export:__wgetmainargs \
+    /export:__p___argc \
+    /export:__p___argv \
+    /export:__p___wargv \
+    /export:__p__commode \
+    /export:__p__fmode \
+    /export:atexit \
+    /export:setvbuf \
+    /export:setbuf \
+    /export:clearerr \
+    /export:_lock_file \
+    /export:_unlock_file \
+    /export:putc \
+    /export:getc \
+    /export:fgetc \
+    /export:ungetc \
+    /export:fgets \
+    /export:fgetpos \
+    /export:fsetpos \
+    /export:tmpnam \
+    /export:tmpfile \
+    /export:remove \
+    /export:_unlink \
+    /export:_isatty \
+    /export:_setmode \
+    /export:_open_osfhandle \
+    /export:_open \
+    /export:_wopen \
+    /export:_read \
+    /export:_write \
+    /export:_close \
+    /export:_lseek \
+    /export:_lseeki64 \
+    /export:_fdopen \
+    /export:_filelengthi64 \
+    /export:_stat64 \
+    /export:_stat64i32 \
+    /export:_fstat64 \
+    /export:_fstat64i32 \
+    /export:_beginthread \
+    /export:_beginthreadex \
+    /export:_endthread \
+    /export:_endthreadex \
+    /export:_strdup \
+    /export:strnlen \
+    /export:wcsnlen \
+    /export:strerror \
+    /export:perror \
+    /export:strcpy_s \
+    /export:strcoll \
+    /export:_strncoll \
+    /export:_stricoll \
+    /export:_strnicoll \
+    /export:wcscoll \
+    /export:_wcsncoll \
+    /export:_wcsicoll \
+    /export:_wcsnicoll \
+    /export:setlocale \
+    /export:localeconv \
+    /export:___lc_codepage_func \
+    /export:_time32 \
+    /export:_time64 \
+    /export:_localtime64 \
+    /export:_mktime64 \
+    /export:_ctime64 \
+    /export:strftime \
+    /export:_vscwprintf \
+    /export:vswprintf_s \
+    /export:fwprintf \
+    /export:mbrtowc \
+    /export:mbrlen \
+    /export:mbsrtowcs \
+    /export:wcrtomb \
     `# C++ / SEH personality. A PE that imports these from msvcrt` \
     `# (mingw-w64 and older MSVC link lines do) used to get the` \
     `# ExceptionContinueSearch / terminate fallback thunks, so its` \
@@ -151,6 +226,7 @@ set +e
     `# already loaded. Forwarders bind those importers to the one` \
     `# implementation each: the MSVC C++ personality + throw entry` \
     `# live in vcruntime140, the SEH personality in ntdll.` \
+    /export:__CxxFrameHandler=vcruntime140.__CxxFrameHandler3 \
     /export:__CxxFrameHandler3=vcruntime140.__CxxFrameHandler3 \
     /export:__CxxFrameHandler4=vcruntime140.__CxxFrameHandler4 \
     /export:_CxxThrowException=vcruntime140._CxxThrowException \

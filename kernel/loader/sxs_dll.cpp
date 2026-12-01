@@ -219,32 +219,79 @@ u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::Addres
     core::DllLoadResult loaded{};
     loaded.status = core::DllLoadStatus::HeaderParseFailed;
     constexpr u32 kMaxRolls = 32;
-    for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
+    constexpr u64 kSubsysStart = 0x50000000ull; // Win32 heap/stubs/proc-env/TEB/stack block
+    constexpr u64 kSubsysEnd = 0x80000000ull;
+    const u64 limit = core::PeIsPe32(bytes, len) ? 0x100000000ull : 0x00007FFF00000000ull;
+    // Return base if the complete image fits, the next candidate on a
+    // collision, or limit if there is no room left in user space.
+    auto next_candidate = [&](u64 base) -> u64
     {
-        const u64 trial = dyn ? (core::RandomU64() & 0xFF) * 4096ull : 0ull;
-        if (size == 0 || pref == 0)
-        {
-            // Unparseable extents — let DllLoad re-detect and reject.
-            delta = trial;
-            loaded = core::DllLoad(bytes, len, as, delta);
-            break;
-        }
-        bool collides = false;
+        if (base >= limit || size > limit - base)
+            return limit;
+        const u64 end = base + size;
+        if (kSubsysStart < end && base < kSubsysEnd)
+            return kSubsysEnd;
         for (u64 j = 0; j < *set.count; ++j)
         {
             const u64 a_start = set.images[j].base_va;
+            if (a_start >= end)
+                continue;
+            if (set.images[j].size > limit - a_start)
+                return limit;
             const u64 a_end = a_start + set.images[j].size;
-            if (a_start < pref + trial + size && pref + trial < a_end)
+            if (base < a_end)
+                return (a_end + 0xFFFFull) & ~0xFFFFull; // limit is 64 KiB aligned
+        }
+        return base;
+    };
+    if (size == 0 || pref == 0)
+    {
+        // Unparseable extents — let DllLoad re-detect and reject.
+        delta = dyn ? (core::RandomU64() & 0x3FFu) * 0x10000ull : 0ull;
+        loaded = core::DllLoad(bytes, len, as, delta);
+    }
+    else if (!dyn)
+    {
+        delta = 0;
+        if (pref < limit && next_candidate(pref) == pref)
+            loaded = core::DllLoad(bytes, len, as, delta);
+        else
+            loaded.status = core::DllLoadStatus::MapFailed;
+    }
+    else
+    {
+        bool found = false;
+        const u64 span_mask = 0x3FFu; // up to 64 MiB in 64 KiB steps
+        for (u32 attempt = 0; attempt < kMaxRolls; ++attempt)
+        {
+            const u64 trial = (core::RandomU64() & span_mask) * 0x10000ull;
+            if (pref < limit && trial < limit - pref && next_candidate(pref + trial) == pref + trial)
             {
-                collides = true;
+                delta = trial;
+                found = true;
                 break;
             }
         }
-        if (collides && dyn && attempt + 1 < kMaxRolls)
-            continue;
-        delta = trial;
-        loaded = core::DllLoad(bytes, len, as, delta);
-        break;
+        if (!found)
+        {
+            // Deterministic fallback scan past occupied images & subsystem band.
+            u64 cand = pref;
+            while (cand < limit)
+            {
+                const u64 next_cand = next_candidate(cand);
+                if (next_cand == cand)
+                {
+                    delta = cand - pref;
+                    found = true;
+                    break;
+                }
+                cand = next_cand;
+            }
+        }
+        if (found)
+            loaded = core::DllLoad(bytes, len, as, delta);
+        else
+            loaded.status = core::DllLoadStatus::MapFailed;
     }
     if (loaded.status != core::DllLoadStatus::Ok)
     {

@@ -1204,7 +1204,7 @@
     // proc-env so the CRT's argv-parsing path doesn't deref NULL.
     // ReturnZero stub left a NULL argv in place and busybox-w32
     // faulted at the first cmdline-walk step (cr2=1).
-    {"msvcrt.dll", "__getmainargs", kOffGetMainArgs}, {"msvcrt.dll", "__wgetmainargs", kOffGetMainArgs},
+    {"msvcrt.dll", "__getmainargs", kOffGetMainArgs},
     {"ucrtbase.dll", "__getmainargs", kOffGetMainArgs},
     {"api-ms-win-crt-runtime-l1-1-0.dll", "__getmainargs", kOffGetMainArgs},
 

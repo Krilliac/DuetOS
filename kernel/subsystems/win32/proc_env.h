@@ -59,6 +59,9 @@ inline constexpr u64 kProcEnvStringBudget = 256;
 // _commode global — 4-byte int, value 0 for "default text mode".
 // UCRT's __p__commode returns a pointer to this location.
 inline constexpr u64 kProcEnvCommodeOff = 0x200;
+// _fmode global — 4-byte int, value 0 for _O_TEXT.
+// Shared between UCRT __p__fmode and MSVCRT _fmode data import.
+inline constexpr u64 kProcEnvFmodeOff = 0x204;
 
 // Wide command line. Win32 GetCommandLineW returns a LPCWSTR
 // pointing at this offset — a UTF-16LE NUL-terminated string
@@ -127,8 +130,10 @@ inline constexpr u64 kProcEnvUnhandledFilterOff = 0x600;
 // narrow argv[] array at 0x20.
 inline constexpr u64 kProcEnvWargvPtrOff = 0x700;
 inline constexpr u64 kProcEnvWenvironPtrOff = 0x710;
+inline constexpr u64 kProcEnvNarrowEnvPtrOff = 0x718;
 inline constexpr u64 kProcEnvWargvArrayOff = 0x720;
 inline constexpr u64 kProcEnvWenvironArrayOff = 0x740;
+inline constexpr u64 kProcEnvNarrowEnvArrayOff = 0x750;
 inline constexpr u64 kProcEnvNarrowEnvBlockOff = 0x760;
 
 /*
@@ -181,13 +186,21 @@ inline constexpr u64 kProcEnvAtexitSlotsOff = 0x910;
 inline constexpr u64 kProcEnvAtexitMax = 64;
 static_assert(kProcEnvAtexitSlotsOff + kProcEnvAtexitMax * 8 <= 0x1000, "atexit table must fit in proc-env page");
 
+// Extended pool [0xB10..0x1000) used when multi-arg command lines / long arg
+// strings are supplied at spawn time. When argc == 1 and no extended cmdline
+// is needed, legacy 0x20/0x720/0x300/0x380 offsets remain in use directly.
+inline constexpr u64 kProcEnvPoolOff = 0xB10;
+inline constexpr u64 kProcEnvPoolEnd = 0x1000;
+inline constexpr u64 kProcEnvMaxArgs = 24;
+
 /// Populate a freshly-zeroed proc-env page. `proc_env_page` is
 /// the kernel-visible direct-map pointer to the 4 KiB frame that
 /// will be mapped at `kProcEnvVa`. `program_name` is copied into
-/// the page as `argv[0]`; additional args are not supported in
-/// v0 (argc always = 1). Truncates `program_name` to
-/// `kProcEnvStringBudget - 1` bytes if too long.
-void Win32ProcEnvPopulate(u8* proc_env_page, const char* program_name, u64 module_base);
+/// `0x40` for GetModuleFileName* and as default `argv[0]`. When
+/// `cmdline` is non-null and non-empty, full wide/narrow command
+/// lines and tokenized `argv[]` / `wargv[]` (up to `kProcEnvMaxArgs`)
+/// are populated inside the extended pool.
+void Win32ProcEnvPopulate(u8* proc_env_page, const char* program_name, u64 module_base, const char* cmdline = nullptr);
 
 // KUSER_SHARED_DATA — the read-only system-data page Windows maps at
 // the fixed VA 0x7FFE0000 in every process. The MSVC CRT and many

@@ -18,7 +18,7 @@
 namespace duetos::subsystems::win32
 {
 
-i64 SysProcessSpawn(u64 user_path, u64 flags);
+i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline = 0);
 
 /*
  * SYS_PROCESS_SPAWN_EX — extended spawn carrying inheritable
@@ -41,6 +41,6 @@ i64 SysProcessSpawn(u64 user_path, u64 flags);
  *   - Any non-pipe / non-file kind in the bundle aborts the
  *     spawn with -1.
  */
-i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle);
+i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline = 0);
 
 } // namespace duetos::subsystems::win32

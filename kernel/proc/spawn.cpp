@@ -61,6 +61,7 @@
 #include "generated_advapi32_32_dll.h"
 #include "generated_bcrypt_dll.h"
 #include "generated_bcrypt_32_dll.h"
+#include "generated_bcryptprimitives_dll.h"
 #include "generated_comctl32_dll.h"
 #include "generated_comctl32_32_dll.h"
 #include "generated_comdlg32_dll.h"
@@ -581,6 +582,8 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/true},
     {"bcrypt.dll", fs::generated::kBinBcryptDllBytes, fs::generated::kBinBcryptDllBytes_len,
      /*essential=*/true},
+    {"bcryptprimitives.dll", fs::generated::kBinBcryptprimitivesDllBytes,
+     fs::generated::kBinBcryptprimitivesDllBytes_len, /*essential=*/false},
     {"psapi.dll", fs::generated::kBinPsapiDllBytes, fs::generated::kBinPsapiDllBytes_len,
      /*essential=*/true},
     // DirectX v0 — d3d9/d3d11/d3d12/dxgi all carry real
@@ -729,7 +732,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context)
+                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -822,6 +825,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // images get the i386 DLL set (currently just kernel32_32.dll);
     // PE32+ images get the existing 44-DLL preload list.
     const bool pe_is_pe32 = duetos::core::PeIsPe32(pe_bytes, pe_len);
+    const bool has_imports = vs == PeStatus::ImportsPresent; // ordinary or delay imports
     // Where this image came from, if anywhere. Callers that spawn an
     // embedded blob pass no origin and `sxs_src.valid` stays false —
     // no side-by-side search happens for them. Derived once here and
@@ -884,7 +888,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // just above the increment.
     DllImage preloaded_dlls[kPreloadSlotCap];
     u64 preloaded_count = 0;
-    if (vs == PeStatus::ImportsPresent)
+    if (has_imports)
     {
         for (u64 i = 0; i < active_count; ++i)
         {
@@ -899,7 +903,22 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             // off the post-bringup wall budget.
             if (emulator_pe_report && !active_set[i].essential)
             {
-                continue;
+                auto ci_eq = [](const char* a, const char* b) -> bool
+                {
+                    auto lower = [](char c) -> char
+                    { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+                    while (*a != '\0' && *b != '\0')
+                    {
+                        if (lower(*a++) != lower(*b++))
+                            return false;
+                    }
+                    return *a == '\0' && *b == '\0';
+                };
+                if (ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll") ||
+                    !PeImportsDll(pe_bytes, pe_len, active_set[i].name))
+                {
+                    continue;
+                }
             }
             // Per-DLL ASLR: gated on the DLL's own
             // IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE bit (every
@@ -1197,7 +1216,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         {
             (void)::duetos::loader::SxsLoadDirectory(/*volume=*/0, "/LIB", as, dll_set);
         }
-        if (sxs_src.valid && vs == PeStatus::ImportsPresent && preloaded_count < kPreloadSlotCap)
+        if (sxs_src.valid && has_imports && preloaded_count < kPreloadSlotCap)
         {
             const u32 n = ::duetos::loader::SxsResolveImports(sxs_src, pe_bytes, pe_len, as, dll_set, /*depth=*/0);
             arch::SerialLineGuard guard;
@@ -1239,7 +1258,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // valid freestanding executables. Imported PE32+ images must prove
     // that every retired thunk is callable through the real kernel32
     // EAT before the main image can bind its IAT.
-    if (vs == PeStatus::ImportsPresent && !pe_is_pe32)
+    if (has_imports && !pe_is_pe32)
     {
         for (const char* retired : win32::kRetiredKernel32Imports)
         {
@@ -1264,7 +1283,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
     const DllImage* dll_array = preloaded_count > 0 ? preloaded_dlls : nullptr;
     spawn_trace("dll-preloaded");
-    const PeLoadResult r = PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count);
+    const PeLoadResult r = PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {

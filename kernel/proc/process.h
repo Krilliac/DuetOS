@@ -1343,47 +1343,32 @@ struct Process
     static constexpr u64 kWin32VmapBase = 0x40000000ULL;
     static_assert(kCompatAutoVmLimit == kWin32VmapBase,
                   "automatic Win32 mappings must stop where the VirtualAlloc arena begins");
-    static constexpr u64 kWin32VmapCapPages = 128; // 512 KiB max per process
-    u64 vmap_base;                                 // = kWin32VmapBase after PE load
-    u64 vmap_pages_used;                           // bump cursor in pages
+    static constexpr u64 kWin32VmapCapPages = 65536; // 256 MiB VA window [0x40000000, 0x50000000)
+    u64 vmap_base;                                   // = kWin32VmapBase after PE load
+    u64 vmap_pages_used;                             // bump cursor in pages
 
-    // VirtualAlloc reserve/commit tracking (T5-01 partial). Each
-    // region records a contiguous VA range carved out of the
-    // vmap arena, the per-page commit state, and the Win32
-    // protection bits the caller asked for. RESERVE-only regions
-    // have `committed_bitmap == 0`; COMMIT-on-existing-RESERVE
-    // sets the matching bits and maps frames. RELEASE clears the
-    // slot and unmaps any committed pages; DECOMMIT clears the
-    // bits and unmaps but keeps the region.
-    //
-    // 16 slots × up to 32 pages per region (= 128 KiB max region)
-    // is plenty for v0 — typical CRT VirtualAlloc usage is two
-    // regions (heap fallback + TLS slot table) of a few pages
-    // each. Max region size matches the bitmap width (u32). Grow
-    // both when a workload demands.
+    // VirtualAlloc reserve/commit tracking (T5-01). Small regions
+    // (<= kWin32VmapRegionPagesMax = 32 pages) use exact per-page
+    // `committed_bits` and `guard_bits` bitmaps. Large reservations
+    // (up to kWin32VmapCapPages = 256 MiB, e.g. sort.exe reserving a
+    // large VA window and committing 4 KiB pages incrementally) track
+    // their committed subrange via [committed_lo_page, committed_hi_page)
+    // and probe live PTEs in the process AddressSpace.
     struct Win32VmapRegion
     {
         bool in_use;
         u8 _pad[3];
-        u32 protection;     // raw Win32 flProtect (PAGE_*) — last value set
-        u64 base_va;        // 0 = slot free
-        u32 pages;          // total pages in the reservation
-        u32 committed_bits; // bit i set = page i is committed (mapped to a frame)
-        // PAGE_GUARD per-page bitmap. Bit i set = page i is guard-armed
-        // (mapped no-Writable so the next write traps). The page-fault
-        // handler in `kernel/arch/x86_64/traps.cpp` consults this
-        // bitmap on every ring-3 #PF; on hit it clears the bit,
-        // restores the underlying protection encoded in
-        // `protection` (with PAGE_GUARD stripped), and returns so the
-        // faulting instruction retries — one-shot guard semantics
-        // matching the Win32 contract. Full STATUS_GUARD_PAGE_VIOLATION
-        // delivery is gated on T6-02 (x64 SEH); v0 silently re-arms
-        // the access, which still serves the common stack-grow probe
-        // use-case (the next push succeeds after the first fault).
-        u32 guard_bits;
+        u32 protection;        // raw Win32 flProtect (PAGE_*) — last value set
+        u64 base_va;           // 0 = slot free
+        u32 pages;             // total pages in the reservation
+        u32 committed_bits;    // small regions: bit i set = page i committed
+        u32 guard_bits;        // small regions: bit i set = page i guard-armed
+        u32 committed_lo_page; // large regions: lowest committed page index
+        u32 committed_hi_page; // large regions: one-past-last committed page index
     };
     static constexpr u64 kWin32VmapRegionCap = 16;
     static constexpr u32 kWin32VmapRegionPagesMax = 32;
+    static constexpr u32 kWin32VmapLargeCommitPagesMax = 4096; // 16 MiB per single commit call
     Win32VmapRegion vmap_regions[kWin32VmapRegionCap];
 
     // Linux signal-handler table — backs rt_sigaction. Each slot

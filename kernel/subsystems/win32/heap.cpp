@@ -24,7 +24,15 @@ struct BlockHeader
 };
 
 constexpr u64 kHeaderSize = sizeof(BlockHeader);
-constexpr u64 kMinSplitPayload = 16;
+constexpr u64 kAlignmentMask = kWin32HeapAlignment - 1;
+static_assert(kHeaderSize == kWin32HeapAlignment);
+
+constexpr bool IsHeapAligned(u64 value)
+{
+    return (value & kAlignmentMask) == 0;
+}
+
+constexpr u64 kMinBlockSize = kHeaderSize + kWin32HeapAlignment;
 constexpr u64 kReallocCopyChunk = 256;
 
 // Process::win32_heap_lock is a sleeping mutex because all heap operations
@@ -91,7 +99,7 @@ bool TryHeapEnd(const HeapView& view, u64* end_out)
 
 bool IsHeaderVaInHeap(const HeapView& view, u64 heap_end, u64 header_va)
 {
-    return header_va >= view.base_va && header_va <= heap_end - kHeaderSize && (header_va & 7) == 0;
+    return header_va >= view.base_va && header_va <= heap_end - kHeaderSize && IsHeapAligned(header_va);
 }
 
 bool IsFreeLinkInHeap(const HeapView& view, u64 heap_end, u64 link)
@@ -117,10 +125,12 @@ bool RoundRequestToBlockSize(u64 requested, u64* block_size_out)
 {
     if (block_size_out == nullptr)
         return false;
+    // Align payloads to 16 bytes (MEMORY_ALLOCATION_ALIGNMENT) so every
+    // user pointer is naturally aligned for SSE/XMM operations.
     u64 payload = requested < kHeaderSize ? kHeaderSize : requested;
-    if (payload > ~u64{0} - 7)
+    if (payload > ~u64{0} - kAlignmentMask)
         return false;
-    payload = (payload + 7) & ~u64{7};
+    payload = (payload + kAlignmentMask) & ~kAlignmentMask;
     if (payload > ~u64{0} - kHeaderSize)
         return false;
     *block_size_out = payload + kHeaderSize;
@@ -140,8 +150,8 @@ bool ResolveDefaultViewLocked(duetos::core::Process* proc, HeapView* view_out)
     return true;
 }
 
-// Requires proc->win32_heap_lock. Revalidates all receipt fields before
-// exposing the internal head pointer to a locked helper.
+// Requires proc->win32_heap_lock. The default arena can grow between
+// handle resolution and use. Extra heaps have fixed, recyclable extents.
 bool ResolveBindingLocked(duetos::core::Process* proc, const Win32HeapBinding& binding, HeapView* view_out)
 {
     if (proc == nullptr || view_out == nullptr)
@@ -149,7 +159,7 @@ bool ResolveBindingLocked(duetos::core::Process* proc, const Win32HeapBinding& b
 
     if (binding.slot == kWin32DefaultHeapBindingSlot)
     {
-        if (binding.base_va != proc->heap_base || binding.pages != proc->heap_pages || binding.generation != 1)
+        if (binding.base_va != proc->heap_base || binding.generation != 1)
             return false;
         return ResolveDefaultViewLocked(proc, view_out);
     }
@@ -196,21 +206,21 @@ bool ResolveHandleLocked(duetos::core::Process* proc, u64 heap_handle, Win32Heap
     return false;
 }
 
-// Requires proc->win32_heap_lock.
-u64 HeapAllocLocked(duetos::core::Process* proc, const HeapView& view, u64 size)
+enum class AllocStatus
 {
-    if (*view.free_head == 0)
-        return 0;
-    if (size == 0)
-        size = 1; // HeapAlloc(size=0) returns a unique non-null pointer.
+    Allocated,
+    Exhausted,
+    Fault,
+};
 
-    u64 needed = 0;
+// Requires proc->win32_heap_lock. Only reaching the null list terminator
+// without finding a fit permits the caller to grow the arena.
+AllocStatus HeapAllocLocked(duetos::core::Process* proc, const HeapView& view, u64 needed, u64* result)
+{
     u64 heap_end = 0;
-    if (!RoundRequestToBlockSize(size, &needed) || !TryHeapEnd(view, &heap_end))
-        return 0;
+    if (!TryHeapEnd(view, &heap_end))
+        return AllocStatus::Fault;
     const u64 heap_bytes = heap_end - view.base_va;
-    if (needed > heap_bytes)
-        return 0;
 
     u64 prev = 0;
     u64 cur = *view.free_head;
@@ -221,22 +231,22 @@ u64 HeapAllocLocked(duetos::core::Process* proc, const HeapView& view, u64 size)
     for (u64 hop = 0; cur != 0 && hop < max_hops; ++hop)
     {
         if (!IsHeaderVaInHeap(view, heap_end, cur))
-            break;
+            return AllocStatus::Fault;
 
         u64 block_size = 0;
         u64 block_next = 0;
         if (!ReadHeapU64(proc, cur, &block_size) || !ReadHeapU64(proc, cur + sizeof(u64), &block_next))
-            break;
-        if (block_size < kHeaderSize || block_size > heap_end - cur || (block_size & 7) != 0 ||
-            !IsFreeLinkInHeap(view, heap_end, block_next))
+            return AllocStatus::Fault;
+        if (block_size < kMinBlockSize || block_size > heap_end - cur || !IsHeapAligned(block_size) ||
+            !IsFreeLinkInHeap(view, heap_end, block_next) || (block_next >= cur && block_next - cur < block_size))
         {
-            break;
+            return AllocStatus::Fault;
         }
 
         if (block_size >= needed && !duetos::subsystems::win32::custom::IsQuarantined(proc, cur + kHeaderSize))
         {
             const u64 leftover = block_size - needed;
-            if (leftover >= kHeaderSize + kMinSplitPayload)
+            if (leftover >= kMinBlockSize)
             {
                 const u64 split_va = cur + needed;
                 // Publish the replacement link last. If a VM mutation makes
@@ -246,27 +256,28 @@ u64 HeapAllocLocked(duetos::core::Process* proc, const HeapView& view, u64 size)
                 if (!WriteHeapU64(proc, split_va, leftover) ||
                     !WriteHeapU64(proc, split_va + sizeof(u64), block_next) || !WriteHeapU64(proc, cur, needed))
                 {
-                    return 0;
+                    return AllocStatus::Fault;
                 }
                 if (prev == 0)
                     *view.free_head = split_va;
                 else if (!WriteHeapU64(proc, prev + sizeof(u64), split_va))
-                    return 0;
+                    return AllocStatus::Fault;
             }
             else
             {
                 if (prev == 0)
                     *view.free_head = block_next;
                 else if (!WriteHeapU64(proc, prev + sizeof(u64), block_next))
-                    return 0;
+                    return AllocStatus::Fault;
             }
-            return cur + kHeaderSize;
+            *result = cur + kHeaderSize;
+            return AllocStatus::Allocated;
         }
 
         prev = cur;
         cur = block_next;
     }
-    return 0;
+    return cur == 0 ? AllocStatus::Exhausted : AllocStatus::Fault;
 }
 
 // Requires proc->win32_heap_lock.
@@ -274,7 +285,7 @@ bool HeapFreeLocked(duetos::core::Process* proc, const HeapView& view, u64 user_
 {
     if (notice_out != nullptr)
         *notice_out = HeapFreeNotice{};
-    if (user_ptr == 0 || user_ptr < kHeaderSize || (user_ptr & 7) != 0)
+    if (user_ptr == 0 || user_ptr < kHeaderSize || !IsHeapAligned(user_ptr))
         return false;
 
     u64 heap_end = 0;
@@ -287,8 +298,8 @@ bool HeapFreeLocked(duetos::core::Process* proc, const HeapView& view, u64 user_
     }
 
     u64 block_size = 0;
-    if (!ReadHeapU64(proc, block_header, &block_size) || block_size < kHeaderSize ||
-        block_size > heap_end - block_header || (block_size & 7) != 0)
+    if (!ReadHeapU64(proc, block_header, &block_size) || block_size < kMinBlockSize ||
+        block_size > heap_end - block_header || !IsHeapAligned(block_size))
     {
         return false;
     }
@@ -304,7 +315,7 @@ bool HeapFreeLocked(duetos::core::Process* proc, const HeapView& view, u64 user_
 // Requires proc->win32_heap_lock.
 u64 HeapSizeLocked(duetos::core::Process* proc, const HeapView& view, u64 user_ptr)
 {
-    if (user_ptr == 0 || user_ptr < kHeaderSize || (user_ptr & 7) != 0)
+    if (user_ptr == 0 || user_ptr < kHeaderSize || !IsHeapAligned(user_ptr))
         return 0;
     u64 heap_end = 0;
     if (!TryHeapEnd(view, &heap_end))
@@ -314,8 +325,8 @@ u64 HeapSizeLocked(duetos::core::Process* proc, const HeapView& view, u64 user_p
         return 0;
 
     u64 block_size = 0;
-    if (!ReadHeapU64(proc, block_header, &block_size) || block_size < kHeaderSize ||
-        block_size > heap_end - block_header || (block_size & 7) != 0)
+    if (!ReadHeapU64(proc, block_header, &block_size) || block_size < kMinBlockSize ||
+        block_size > heap_end - block_header || !IsHeapAligned(block_size))
     {
         return 0;
     }
@@ -352,22 +363,118 @@ bool CopyHeapPayloadLocked(duetos::core::Process* proc, u64 source_va, u64 desti
     return true;
 }
 
+// Forward-declared so HeapAllocMaybeGrowLocked and HeapReallocLocked can expand
+// the default heap without reordering free/realloc helpers.
+void UnmapHeapPrefix(duetos::core::Process* proc, u64 base_va, u64 pages);
+
+bool MapHeapPages(duetos::core::Process* proc, u64 base_va, u64 pages)
+{
+    using namespace duetos::mm;
+    if (proc == nullptr || proc->as == nullptr || pages == 0)
+        return false;
+    u64 mapped = 0;
+    for (; mapped < pages; ++mapped)
+    {
+        auto frame_result = AllocateFrame();
+        if (!frame_result)
+            break;
+        const PhysAddr frame = frame_result.value();
+        if (!AddressSpaceMapUserPage(proc->as, base_va + mapped * kPageSize, frame,
+                                     kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
+        {
+            FreeFrame(frame);
+            break;
+        }
+    }
+    if (mapped != pages)
+    {
+        UnmapHeapPrefix(proc, base_va, mapped);
+        return false;
+    }
+    return true;
+}
+
+// Satisfy this allocation in the new extent before publishing any growth.
+// Requires proc->win32_heap_lock and a view backed by proc's default heap.
+u64 TryGrowDefaultHeapLocked(duetos::core::Process* proc, HeapView* view, u64 needed)
+{
+    using namespace duetos::mm;
+    using duetos::core::Process;
+    if (proc == nullptr || proc->as == nullptr || view == nullptr || view->base_va == 0 ||
+        view->base_va != proc->heap_base || view->free_head != &proc->heap_free_head)
+    {
+        return 0;
+    }
+
+    u64 old_end = 0;
+    if (!TryHeapEnd(*view, &old_end) || !IsFreeLinkInHeap(*view, old_end, *view->free_head))
+        return 0;
+
+    if (proc->heap_pages >= kWin32MaxDefaultHeapPages || needed == 0)
+        return 0;
+    const u64 min_pages = 1 + (needed - 1) / kPageSize;
+    const u64 grow_pages = min_pages < kWin32DefaultHeapGrowStepPages ? kWin32DefaultHeapGrowStepPages : min_pages;
+    if (grow_pages > kWin32MaxDefaultHeapPages - proc->heap_pages)
+        return 0;
+    if (old_end >= Process::kWin32ExtraHeapArenaBase ||
+        grow_pages > (Process::kWin32ExtraHeapArenaBase - old_end) / kPageSize)
+    {
+        return 0;
+    }
+
+    if (!MapHeapPages(proc, old_end, grow_pages))
+        return 0;
+
+    const u64 grow_bytes = grow_pages * kPageSize;
+    const u64 tail_bytes = grow_bytes - needed;
+    const bool split = tail_bytes >= kMinBlockSize;
+    const u64 tail = old_end + needed;
+    if (!WriteHeapU64(proc, old_end, split ? needed : grow_bytes) ||
+        (split && (!WriteHeapU64(proc, tail, tail_bytes) || !WriteHeapU64(proc, tail + sizeof(u64), *view->free_head))))
+    {
+        UnmapHeapPrefix(proc, old_end, grow_pages);
+        return 0;
+    }
+
+    proc->heap_pages += grow_pages;
+    if (split)
+        proc->heap_free_head = tail;
+    view->pages = proc->heap_pages;
+    return old_end + kHeaderSize;
+}
+
 // Requires proc->win32_heap_lock.
-HeapReallocOutcome HeapReallocLocked(duetos::core::Process* proc, const HeapView& view, u64 user_ptr, u64 new_size)
+u64 HeapAllocMaybeGrowLocked(duetos::core::Process* proc, HeapView* view, u64 size, bool allow_default_grow)
+{
+    u64 needed = 0;
+    if (view == nullptr || !RoundRequestToBlockSize(size, &needed))
+        return 0;
+    u64 ptr = 0;
+    const AllocStatus status = HeapAllocLocked(proc, *view, needed, &ptr);
+    if (status == AllocStatus::Exhausted && allow_default_grow)
+        return TryGrowDefaultHeapLocked(proc, view, needed);
+    return ptr;
+}
+
+// Requires proc->win32_heap_lock.
+HeapReallocOutcome HeapReallocLocked(duetos::core::Process* proc, HeapView* view, u64 user_ptr, u64 new_size,
+                                     bool allow_default_grow)
 {
     HeapReallocOutcome outcome{};
+    if (view == nullptr)
+        return outcome;
     if (user_ptr == 0)
     {
-        outcome.result = HeapAllocLocked(proc, view, new_size);
+        outcome.result = HeapAllocMaybeGrowLocked(proc, view, new_size, allow_default_grow);
         return outcome;
     }
     if (new_size == 0)
     {
-        (void)HeapFreeLocked(proc, view, user_ptr, &outcome.notice);
+        (void)HeapFreeLocked(proc, *view, user_ptr, &outcome.notice);
         return outcome;
     }
 
-    const u64 old_payload = HeapSizeLocked(proc, view, user_ptr);
+    const u64 old_payload = HeapSizeLocked(proc, *view, user_ptr);
     if (old_payload == 0)
         return outcome;
     if (new_size <= old_payload)
@@ -376,16 +483,16 @@ HeapReallocOutcome HeapReallocLocked(duetos::core::Process* proc, const HeapView
         return outcome;
     }
 
-    const u64 new_ptr = HeapAllocLocked(proc, view, new_size);
+    const u64 new_ptr = HeapAllocMaybeGrowLocked(proc, view, new_size, allow_default_grow);
     if (new_ptr == 0)
         return outcome;
     if (!CopyHeapPayloadLocked(proc, user_ptr, new_ptr, old_payload))
     {
-        (void)HeapFreeLocked(proc, view, new_ptr, &outcome.notice);
+        (void)HeapFreeLocked(proc, *view, new_ptr, &outcome.notice);
         return outcome;
     }
 
-    (void)HeapFreeLocked(proc, view, user_ptr, &outcome.notice);
+    (void)HeapFreeLocked(proc, *view, user_ptr, &outcome.notice);
     outcome.result = new_ptr;
     return outcome;
 }
@@ -417,25 +524,8 @@ bool Win32HeapInit(duetos::core::Process* proc)
         if (proc->heap_base != 0 || proc->heap_pages != 0 || proc->heap_free_head != 0)
             return false;
 
-        u64 mapped = 0;
-        for (; mapped < kWin32HeapPages; ++mapped)
-        {
-            auto frame_result = AllocateFrame();
-            if (!frame_result)
-                break;
-            const PhysAddr frame = frame_result.value();
-            if (!AddressSpaceMapUserPage(proc->as, kWin32HeapVa + mapped * kPageSize, frame,
-                                         kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
-            {
-                FreeFrame(frame);
-                break;
-            }
-        }
-        if (mapped != kWin32HeapPages)
-        {
-            UnmapHeapPrefix(proc, kWin32HeapVa, mapped);
+        if (!MapHeapPages(proc, kWin32HeapVa, kWin32HeapPages))
             return false;
-        }
 
         // Publish kernel metadata only after both hostile-user-memory writes
         // succeed. A failed seed is fully unmapped and remains invisible.
@@ -474,7 +564,7 @@ u64 Win32HeapAllocOnBinding(duetos::core::Process* proc, const Win32HeapBinding&
         HeapLockGuard guard(*proc);
         HeapView view{};
         if (ResolveBindingLocked(proc, binding, &view))
-            result = HeapAllocLocked(proc, view, size);
+            result = HeapAllocMaybeGrowLocked(proc, &view, size, binding.slot == kWin32DefaultHeapBindingSlot);
     }
     if (result == 0)
         KLOG_ONCE_WARN("win32/heap", "heap exhausted or corrupt (HeapAlloc returned NULL)");
@@ -489,7 +579,7 @@ u64 Win32HeapAlloc(duetos::core::Process* proc, u64 size)
         HeapLockGuard guard(*proc);
         HeapView view{};
         if (ResolveDefaultViewLocked(proc, &view))
-            result = HeapAllocLocked(proc, view, size);
+            result = HeapAllocMaybeGrowLocked(proc, &view, size, /*allow_default_grow=*/true);
     }
     if (result == 0)
         KLOG_ONCE_WARN("win32/heap", "heap exhausted or corrupt (HeapAlloc returned NULL)");
@@ -548,7 +638,9 @@ u64 Win32HeapReallocOnBinding(duetos::core::Process* proc, const Win32HeapBindin
     HeapView view{};
     HeapReallocOutcome outcome{};
     if (ResolveBindingLocked(proc, binding, &view))
-        outcome = HeapReallocLocked(proc, view, user_ptr, new_size);
+    {
+        outcome = HeapReallocLocked(proc, &view, user_ptr, new_size, binding.slot == kWin32DefaultHeapBindingSlot);
+    }
     PublishHeapFreeNotice(proc, outcome.notice);
     return outcome.result;
 }
@@ -561,7 +653,7 @@ u64 Win32HeapRealloc(duetos::core::Process* proc, u64 user_ptr, u64 new_size)
     HeapView view{};
     HeapReallocOutcome outcome{};
     if (ResolveDefaultViewLocked(proc, &view))
-        outcome = HeapReallocLocked(proc, view, user_ptr, new_size);
+        outcome = HeapReallocLocked(proc, &view, user_ptr, new_size, /*allow_default_grow=*/true);
     PublishHeapFreeNotice(proc, outcome.notice);
     return outcome.result;
 }
@@ -607,25 +699,7 @@ u64 Win32HeapExCreate(duetos::core::Process* proc, u64 pages)
         else
         {
             const u64 base_va = Process::kWin32ExtraHeapArenaBase + created_slot * Process::kWin32ExtraHeapStride;
-            u64 mapped = 0;
-            for (; mapped < pages; ++mapped)
-            {
-                auto frame_result = AllocateFrame();
-                if (!frame_result)
-                    break;
-                const PhysAddr frame = frame_result.value();
-                if (!AddressSpaceMapUserPage(proc->as, base_va + mapped * kPageSize, frame,
-                                             kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
-                {
-                    FreeFrame(frame);
-                    break;
-                }
-            }
-            if (mapped != pages)
-            {
-                UnmapHeapPrefix(proc, base_va, mapped);
-            }
-            else
+            if (MapHeapPages(proc, base_va, pages))
             {
                 const u64 heap_bytes = pages * kPageSize;
                 if (!WriteHeapU64(proc, base_va, heap_bytes) || !WriteHeapU64(proc, base_va + sizeof(u64), 0))

@@ -339,3 +339,46 @@ __declspec(dllexport) NTSTATUS RtlRunOnceExecuteOnce(void* RunOnce, RtlRunOnceFn
         ntdll_syscall_yield();
     return NTSTATUS_SUCCESS;
 }
+
+__declspec(dllexport) NTSTATUS RtlMultiByteToUnicodeN(wchar_t16* UnicodeString, ULONG MaxBytesInUnicodeString,
+                                                      ULONG* BytesInUnicodeString, const char* MultiByteString,
+                                                      ULONG BytesInMultiByteString)
+{
+    if (!MultiByteString)
+    {
+        if (BytesInUnicodeString)
+            *BytesInUnicodeString = 0;
+        return NTSTATUS_SUCCESS;
+    }
+    ULONG max_chars = MaxBytesInUnicodeString / 2;
+    ULONG n = BytesInMultiByteString < max_chars ? BytesInMultiByteString : max_chars;
+    if (UnicodeString)
+    {
+        for (ULONG i = 0; i < n; ++i)
+            UnicodeString[i] = (wchar_t16)(unsigned char)MultiByteString[i];
+    }
+    if (BytesInUnicodeString)
+        *BytesInUnicodeString = n * 2;
+    return NTSTATUS_SUCCESS;
+}
+
+__declspec(dllexport) NTSTATUS RtlUnicodeToOemN(char* OemString, ULONG MaxBytesInOemString, ULONG* BytesInOemString,
+                                                const wchar_t16* UnicodeString, ULONG BytesInUnicodeString)
+{
+    if (!UnicodeString)
+    {
+        if (BytesInOemString)
+            *BytesInOemString = 0;
+        return NTSTATUS_SUCCESS;
+    }
+    ULONG chars = BytesInUnicodeString / 2;
+    ULONG n = chars < MaxBytesInOemString ? chars : MaxBytesInOemString;
+    if (OemString)
+    {
+        for (ULONG i = 0; i < n; ++i)
+            OemString[i] = UnicodeString[i] <= 0xFFu ? (char)(unsigned char)UnicodeString[i] : '?';
+    }
+    if (BytesInOemString)
+        *BytesInOemString = n;
+    return NTSTATUS_SUCCESS;
+}

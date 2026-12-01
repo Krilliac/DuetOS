@@ -139,6 +139,54 @@ void FpuInit()
     SerialWrite("\n");
 }
 
+void FpuInitAp()
+{
+    if (!g_init_done)
+    {
+        return;
+    }
+    const CpuidRegs leaf1 = DoCpuid(1);
+    u64 cr4 = ReadCr4();
+    if ((leaf1.edx & (1u << 24)) != 0)
+    {
+        cr4 |= kCr4Osfxsr;
+    }
+    if ((leaf1.edx & (1u << 25)) != 0)
+    {
+        cr4 |= kCr4OsXmmExcpt;
+    }
+    if (g_xsave_enabled && (leaf1.ecx & (1u << 26)) != 0)
+    {
+        cr4 |= kCr4OsXsave;
+        WriteCr4(cr4);
+        WriteXcr0(g_feature_mask);
+    }
+    else
+    {
+        WriteCr4(cr4);
+    }
+}
+
+void FpuInitTaskArea(void* save_area)
+{
+    if (save_area == nullptr)
+    {
+        return;
+    }
+    auto* bytes = static_cast<u8*>(save_area);
+    for (u32 i = 0; i < g_save_area_size; ++i)
+    {
+        bytes[i] = 0;
+    }
+    // x87 architectural reset control word (0x037F) + MXCSR (0x1F80)
+    // work identically for both XRSTOR (when XSTATE_BV==0 falls back or
+    // initializes) and FXRSTOR when XSAVE is absent.
+    bytes[0x00] = 0x7Fu;
+    bytes[0x01] = 0x03u;
+    bytes[0x18] = 0x80u;
+    bytes[0x19] = 0x1Fu;
+}
+
 u32 FpuSaveAreaSize()
 {
     return g_save_area_size;

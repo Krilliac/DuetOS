@@ -51,8 +51,8 @@ RaiseException:
     .seh_stackalloc 8
     pushq   %r10
     .seh_stackalloc 8
-    subq    $0x518, %rsp
-    .seh_stackalloc 0x518
+    subq    $0x508, %rsp
+    .seh_stackalloc 0x508
     .seh_endprologue
 
     /* CONTEXT starts at rsp+0x30. Save all GPRs before using any
@@ -116,7 +116,7 @@ RaiseException:
     movq    %rax, 0x20(%rsp)
     call    RaiseExceptionImpl
 
-    addq    $0x518, %rsp
+    addq    $0x508, %rsp
     popq    %r10
     popfq
     retq

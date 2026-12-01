@@ -1,7 +1,9 @@
 #include "subsystems/win32/vmap_syscall.h"
 
+#include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
+#include "cpu/critical.h"
 #include "log/klog.h"
 #include "proc/process.h"
 #include "mm/address_space.h"
@@ -355,8 +357,24 @@ bool CommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32Vm
     return true;
 }
 
+struct ScopedIrqEnableForVmapUnmap
+{
+    bool was_enabled;
+    ScopedIrqEnableForVmapUnmap() : was_enabled((arch::ReadRflags() & (1ULL << 9)) != 0)
+    {
+        if (!was_enabled && cpu::CriticalNesting() == 0)
+            arch::Sti();
+    }
+    ~ScopedIrqEnableForVmapUnmap()
+    {
+        if (!was_enabled)
+            arch::Cli();
+    }
+};
+
 void DecommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32VmapRegion& r, u32 mask)
 {
+    ScopedIrqEnableForVmapUnmap irq_enable;
     for (u32 i = 0; i < r.pages; ++i)
     {
         if ((mask & (1u << i)) != 0 && (r.committed_bits & (1u << i)) != 0)
@@ -364,6 +382,65 @@ void DecommitPages(::duetos::core::Process* proc, ::duetos::core::Process::Win32
             ::duetos::mm::AddressSpaceUnmapUserPage(proc->as, r.base_va + i * ::duetos::mm::kPageSize);
             r.committed_bits &= ~(1u << i);
         }
+    }
+}
+
+bool CommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Win32VmapRegion& r, u32 first_page,
+                      u32 last_page, u64 page_flags)
+{
+    using namespace ::duetos::mm;
+    if (last_page < first_page || last_page > r.pages ||
+        (last_page - first_page) > ::duetos::core::Process::kWin32VmapLargeCommitPagesMax)
+        return false;
+    u32 mapped_end = first_page;
+    for (u32 i = first_page; i < last_page; ++i)
+    {
+        const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
+        if (AddressSpaceProbePteRaw(proc->as, va) != 0)
+            continue;
+        auto f_r = AllocateFrame();
+        if (!f_r)
+        {
+            for (u32 j = first_page; j < mapped_end; ++j)
+                (void)AddressSpaceUnmapUserPage(proc->as, r.base_va + static_cast<u64>(j) * kPageSize);
+            return false;
+        }
+        const PhysAddr f = f_r.value();
+        if (!AddressSpaceMapUserPage(proc->as, va, f, page_flags))
+        {
+            FreeFrame(f);
+            for (u32 j = first_page; j < mapped_end; ++j)
+                (void)AddressSpaceUnmapUserPage(proc->as, r.base_va + static_cast<u64>(j) * kPageSize);
+            return false;
+        }
+        mapped_end = i + 1;
+    }
+    if (r.committed_hi_page == 0 || first_page < r.committed_lo_page)
+        r.committed_lo_page = first_page;
+    if (last_page > r.committed_hi_page)
+        r.committed_hi_page = last_page;
+    return true;
+}
+
+void DecommitLargeRange(::duetos::core::Process* proc, ::duetos::core::Process::Win32VmapRegion& r, u32 first_page,
+                        u32 last_page)
+{
+    using namespace ::duetos::mm;
+    if (last_page <= first_page || r.committed_hi_page <= r.committed_lo_page)
+        return;
+    ScopedIrqEnableForVmapUnmap irq_enable;
+    const u32 lo = (first_page > r.committed_lo_page) ? first_page : r.committed_lo_page;
+    const u32 hi = (last_page < r.committed_hi_page) ? last_page : r.committed_hi_page;
+    for (u32 i = lo; i < hi; ++i)
+    {
+        const u64 va = r.base_va + static_cast<u64>(i) * kPageSize;
+        if (AddressSpaceProbePteRaw(proc->as, va) != 0)
+            (void)AddressSpaceUnmapUserPage(proc->as, va);
+    }
+    if (lo <= r.committed_lo_page && hi >= r.committed_hi_page)
+    {
+        r.committed_lo_page = 0;
+        r.committed_hi_page = 0;
     }
 }
 
@@ -396,7 +473,7 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
     }
 
     u64 pages64 = 0;
-    if (!TryCeilPagesForVmap(size_bytes, pages64) || pages64 > Process::kWin32VmapRegionPagesMax)
+    if (!TryCeilPagesForVmap(size_bytes, pages64) || pages64 > Process::kWin32VmapCapPages)
     {
         frame->rax = 0;
         return;
@@ -432,31 +509,52 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        // commit_mask is u32: the page index must stay < 32 or the
-        // shift is UB. kWin32VmapRegionPagesMax bounds last_page <= 32,
-        // so first_page..last_page-1 are all < 32. The static_assert
-        // pins that invariant against a future cap bump.
-        static_assert(Process::kWin32VmapRegionPagesMax <= 32, "commit_mask bit-shift requires region pages <= 32");
-        u32 commit_mask = 0;
-        for (u64 i = first_page; i < last_page; ++i)
-            commit_mask |= (1u << static_cast<u32>(i));
-        if (!CommitPages(proc, r, commit_mask, page_flags))
+        if (r.pages <= Process::kWin32VmapRegionPagesMax)
         {
-            frame->rax = 0;
-            return;
+            static_assert(Process::kWin32VmapRegionPagesMax <= 32, "commit_mask bit-shift requires region pages <= 32");
+            u32 commit_mask = 0;
+            for (u64 i = first_page; i < last_page; ++i)
+                commit_mask |= (1u << static_cast<u32>(i));
+            if (!CommitPages(proc, r, commit_mask, page_flags))
+            {
+                frame->rax = 0;
+                return;
+            }
+            r.protection = static_cast<u32>(protection);
+            if (is_guard)
+                r.guard_bits |= commit_mask;
+            else
+                r.guard_bits &= ~commit_mask;
         }
-        r.protection = static_cast<u32>(protection);
-        if (is_guard)
-            r.guard_bits |= commit_mask;
         else
-            r.guard_bits &= ~commit_mask;
-        frame->rax = r.base_va;
+        {
+            if (is_guard ||
+                !CommitLargeRange(proc, r, static_cast<u32>(first_page), static_cast<u32>(last_page), page_flags))
+            {
+                frame->rax = 0;
+                return;
+            }
+            r.protection = static_cast<u32>(protection);
+        }
+        frame->rax = r.base_va + first_page * mm::kPageSize;
         return;
     }
 
-    // Fresh reservation. Carve out a contiguous range from the
-    // bump cursor.
-    if (proc->vmap_pages_used + pages > Process::kWin32VmapCapPages)
+    if (pages > Process::kWin32VmapRegionPagesMax &&
+        (is_guard || (reserve_and_commit && pages > Process::kWin32VmapLargeCommitPagesMax)))
+    {
+        frame->rax = 0;
+        return;
+    }
+
+    // Fresh reservation. Align base VA to Windows' 64 KiB allocation
+    // granularity (dwAllocationGranularity = 65536 = 16 pages) so
+    // VirtualAlloc / MapViewOfFile callers that mask returned bases to
+    // dwAllocationGranularity (e.g. Rust memmap2's VirtualProtect path)
+    // always hit the exact start of their region.
+    constexpr u64 kAllocGranularityPages = 16;
+    const u64 aligned_start = (proc->vmap_pages_used + kAllocGranularityPages - 1) & ~(kAllocGranularityPages - 1);
+    if (aligned_start > Process::kWin32VmapCapPages || pages > Process::kWin32VmapCapPages - aligned_start)
     {
         frame->rax = 0;
         return;
@@ -470,19 +568,32 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
 
     auto& r = proc->vmap_regions[slot];
     r.in_use = true;
-    r.base_va = proc->vmap_base + proc->vmap_pages_used * mm::kPageSize;
+    r.base_va = proc->vmap_base + aligned_start * mm::kPageSize;
     r.pages = pages;
     r.protection = static_cast<u32>(protection);
     r.committed_bits = 0;
     r.guard_bits = 0;
-    proc->vmap_pages_used += pages;
+    r.committed_lo_page = 0;
+    r.committed_hi_page = 0;
+    proc->vmap_pages_used = aligned_start + pages;
 
     if (reserve_and_commit)
     {
-        u32 mask = 0;
-        for (u32 i = 0; i < pages; ++i)
-            mask |= (1u << i);
-        if (!CommitPages(proc, r, mask, page_flags))
+        bool ok = false;
+        if (pages <= Process::kWin32VmapRegionPagesMax)
+        {
+            u32 mask = 0;
+            for (u32 i = 0; i < pages; ++i)
+                mask |= (1u << i);
+            ok = CommitPages(proc, r, mask, page_flags);
+            if (ok && is_guard)
+                r.guard_bits = mask;
+        }
+        else
+        {
+            ok = CommitLargeRange(proc, r, 0, pages, page_flags);
+        }
+        if (!ok)
         {
             // Unwind the reservation. The bump cursor stays —
             // bump-only arena leaks on partial failure.
@@ -492,11 +603,11 @@ void DoVirtualAlloc(arch::TrapFrame* frame)
             r.protection = 0;
             r.committed_bits = 0;
             r.guard_bits = 0;
+            r.committed_lo_page = 0;
+            r.committed_hi_page = 0;
             frame->rax = 0;
             return;
         }
-        if (is_guard)
-            r.guard_bits = mask;
     }
     frame->rax = r.base_va;
 }
@@ -545,15 +656,25 @@ void DoVirtualFree(arch::TrapFrame* frame)
             frame->rax = 0;
             return;
         }
-        u32 mask = 0;
-        for (u32 i = 0; i < r.pages; ++i)
-            mask |= (1u << i);
-        DecommitPages(proc, r, mask);
+        if (r.pages <= Process::kWin32VmapRegionPagesMax)
+        {
+            u32 mask = 0;
+            for (u32 i = 0; i < r.pages; ++i)
+                mask |= (1u << i);
+            DecommitPages(proc, r, mask);
+        }
+        else
+        {
+            DecommitLargeRange(proc, r, 0, r.pages);
+        }
         r.in_use = false;
         r.base_va = 0;
         r.pages = 0;
         r.protection = 0;
         r.committed_bits = 0;
+        r.guard_bits = 0;
+        r.committed_lo_page = 0;
+        r.committed_hi_page = 0;
         frame->rax = 1;
         return;
     }
@@ -572,10 +693,17 @@ void DoVirtualFree(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    u32 mask = 0;
-    for (u64 i = first_page; i < first_page + pages; ++i)
-        mask |= (1u << i);
-    DecommitPages(proc, r, mask);
+    if (r.pages <= Process::kWin32VmapRegionPagesMax)
+    {
+        u32 mask = 0;
+        for (u64 i = first_page; i < first_page + pages; ++i)
+            mask |= (1u << i);
+        DecommitPages(proc, r, mask);
+    }
+    else
+    {
+        DecommitLargeRange(proc, r, static_cast<u32>(first_page), static_cast<u32>(first_page + pages));
+    }
     frame->rax = 1;
 }
 
@@ -632,6 +760,11 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
+    if (r.pages > Process::kWin32VmapRegionPagesMax && (is_guard || pages > Process::kWin32VmapLargeCommitPagesMax))
+    {
+        frame->rax = 0;
+        return;
+    }
 
     const u32 prev_prot = r.protection;
     if (user_old_prot != 0)
@@ -644,24 +777,34 @@ void DoVirtualProtect(arch::TrapFrame* frame)
         }
     }
 
-    u32 touched_mask = 0;
-    for (u32 i = 0; i < pages; ++i)
+    if (r.pages <= Process::kWin32VmapRegionPagesMax)
     {
-        const u32 page_idx = static_cast<u32>(first_page) + i;
-        if ((r.committed_bits & (1u << page_idx)) == 0)
-            continue; // not committed — protection is a future-on-commit hint
-        ::duetos::mm::AddressSpaceProtectUserPage(proc->as, r.base_va + page_idx * mm::kPageSize, new_flags);
-        touched_mask |= (1u << page_idx);
+        u32 touched_mask = 0;
+        for (u32 i = 0; i < pages; ++i)
+        {
+            const u32 page_idx = static_cast<u32>(first_page) + i;
+            if ((r.committed_bits & (1u << page_idx)) == 0)
+                continue; // not committed — protection is a future-on-commit hint
+            ::duetos::mm::AddressSpaceProtectUserPage(proc->as, r.base_va + page_idx * mm::kPageSize, new_flags);
+            touched_mask |= (1u << page_idx);
+        }
+        r.protection = static_cast<u32>(new_prot);
+        if (is_guard)
+            r.guard_bits |= touched_mask;
+        else
+            r.guard_bits &= ~touched_mask;
     }
-    r.protection = static_cast<u32>(new_prot);
-    // Guard bookkeeping: any page just touched gets its guard bit
-    // set or cleared in line with the new protection. Pages outside
-    // the touched range keep whatever guard state they had — the
-    // user only addressed a subrange, so their bits stay put.
-    if (is_guard)
-        r.guard_bits |= touched_mask;
     else
-        r.guard_bits &= ~touched_mask;
+    {
+        for (u64 i = 0; i < pages; ++i)
+        {
+            const u64 va = r.base_va + (first_page + i) * mm::kPageSize;
+            if (::duetos::mm::AddressSpaceProbePteRaw(proc->as, va) == 0)
+                continue;
+            ::duetos::mm::AddressSpaceProtectUserPage(proc->as, va, new_flags);
+        }
+        r.protection = static_cast<u32>(new_prot);
+    }
     frame->rax = 1;
 }
 
@@ -676,7 +819,7 @@ bool Win32VmapPageGuardClear(u64 cr2)
         return false;
     auto& r = proc->vmap_regions[idx];
     const u64 page_off = (cr2 - r.base_va) / mm::kPageSize;
-    if (page_off >= r.pages)
+    if (page_off >= r.pages || r.pages > Process::kWin32VmapRegionPagesMax)
         return false;
     const u32 page_idx = static_cast<u32>(page_off);
     if ((r.guard_bits & (1u << page_idx)) == 0)

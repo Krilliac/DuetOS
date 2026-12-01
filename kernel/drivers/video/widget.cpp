@@ -2811,7 +2811,7 @@ void WindowDrawAllOrdered()
                 clipped[n] = '\0';
                 if (n > 0)
                 {
-                    FramebufferDrawString(px, py, clipped, pr.colour_rgb, cc.colour_client);
+                    FramebufferDrawStringTransparent(px, py, clipped, pr.colour_rgb);
                 }
                 break;
             }

@@ -121,7 +121,9 @@ __declspec(dllexport) SIZE_T HeapSize(HANDLE hHeap, DWORD dwFlags, const void* l
 
 __declspec(dllexport) void* HeapReAlloc(HANDLE hHeap, DWORD dwFlags, void* lpMem, SIZE_T dwBytes)
 {
-    (void)dwFlags;
+    SIZE_T old_size = 0;
+    if ((dwFlags & HEAP_ZERO_MEMORY) != 0 && lpMem != (void*)0)
+        old_size = HeapSize(hHeap, 0, lpMem);
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -129,6 +131,12 @@ __declspec(dllexport) void* HeapReAlloc(HANDLE hHeap, DWORD dwFlags, void* lpMem
                        "D"((long long)(unsigned long long)(UINT_PTR)hHeap), "S"((long long)lpMem),
                        "d"((long long)dwBytes)
                      : "memory");
+    if (rv != 0 && (dwFlags & HEAP_ZERO_MEMORY) != 0 && dwBytes > old_size)
+    {
+        unsigned char* dst = (unsigned char*)(unsigned long long)rv;
+        for (SIZE_T i = old_size; i < dwBytes; ++i)
+            dst[i] = 0;
+    }
     return (void*)rv;
 }
 

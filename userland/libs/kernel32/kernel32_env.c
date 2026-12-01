@@ -213,15 +213,19 @@ __declspec(dllexport) BOOL SetEnvironmentVariableW(const WCHAR_t* name, const wc
  * the proc-env layout already reserves enough room. */
 #define DUETOS_PROC_ENV_CMDLINE_W_VA 0x0000000065000300ULL
 #define DUETOS_PROC_ENV_CMDLINE_A_VA 0x0000000065000380ULL
+#define DUETOS_PROC_ENV_ACMDLN_PTR_VA 0x0000000065000520ULL
+#define DUETOS_PROC_ENV_WCMDLN_PTR_VA 0x0000000065000528ULL
 
 __declspec(dllexport) const char* GetCommandLineA(void)
 {
-    return (const char*)(UINT_PTR)DUETOS_PROC_ENV_CMDLINE_A_VA;
+    const char* p = *(const char* const*)(UINT_PTR)DUETOS_PROC_ENV_ACMDLN_PTR_VA;
+    return p != (const char*)0 ? p : (const char*)(UINT_PTR)DUETOS_PROC_ENV_CMDLINE_A_VA;
 }
 
 __declspec(dllexport) const wchar_t16* GetCommandLineW(void)
 {
-    return (const wchar_t16*)(UINT_PTR)DUETOS_PROC_ENV_CMDLINE_W_VA;
+    const wchar_t16* p = *(const wchar_t16* const*)(UINT_PTR)DUETOS_PROC_ENV_WCMDLN_PTR_VA;
+    return p != (const wchar_t16*)0 ? p : (const wchar_t16*)(UINT_PTR)DUETOS_PROC_ENV_CMDLINE_W_VA;
 }
 
 __declspec(dllexport) DWORD GetEnvironmentVariableA(const char* name, char* buf, DWORD size)
@@ -527,4 +531,20 @@ __declspec(dllexport) DWORD GetModuleFileNameA(HANDLE hModule, char* buf, DWORD 
     if ((DWORD)len >= nSize)
         return nSize;
     return i;
+}
+
+__declspec(dllexport) DWORD GetLogicalDriveStringsW(DWORD nBufferLength, wchar_t16* lpBuffer)
+{
+    /* C:\<NUL>X:\<NUL><NUL> -> 8 UTF-16 units total, returns 8 without trailing extra NUL (or 9? Win32 returns chars copied NOT including trailing extra NUL = 8, or 9 needed if too small). */
+    static const wchar_t16 kDrives[] = {'C', ':', '\\', 0, 'X', ':', '\\', 0, 0};
+    if (lpBuffer == (wchar_t16*)0 || nBufferLength < 9)
+        return 9;
+    for (DWORD j = 0; j < 9; ++j)
+        lpBuffer[j] = kDrives[j];
+    return 8;
+}
+
+__declspec(dllexport) ULONGLONG GetLargePageMinimum(void)
+{
+    return 2ULL * 1024ULL * 1024ULL;
 }

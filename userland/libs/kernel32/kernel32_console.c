@@ -469,3 +469,14 @@ __declspec(dllexport) BOOL ReadConsoleW(HANDLE hConsoleInput, wchar_t16* lpBuffe
         *lpNumberOfCharsRead = got;
     return 1;
 }
+
+__declspec(dllexport) BOOL WriteConsoleOutputA(HANDLE hConsoleOutput, const void* lpBuffer, DWORD dwBufferSize,
+                                               DWORD dwBufferCoord, void* lpWriteRegion)
+{
+    (void)hConsoleOutput;
+    (void)lpBuffer;
+    (void)dwBufferSize;
+    (void)dwBufferCoord;
+    (void)lpWriteRegion;
+    return 1;
+}

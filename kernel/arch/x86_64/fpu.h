@@ -36,6 +36,15 @@ namespace duetos::arch
 /// `[cpu] fpu: fxsr=<y/n> xsave=<y/n> avx=<y/n> area=<bytes>`.
 void FpuInit();
 
+/// Mirror the BSP's FPU / SSE / XSAVE CR4 + XCR0 setup onto the
+/// current Application Processor. Safe to call after `FpuInit()`.
+void FpuInitAp();
+
+/// Zero and seed a `FpuSaveAreaSize()`-byte aligned XSAVE/FXSAVE buffer
+/// with architectural reset state (`FCW=0x037F`, `MXCSR=0x1F80`, zeroed
+/// XSTATE_BV/XCOMP_BV header) without disturbing live CPU FPU state.
+void FpuInitTaskArea(void* save_area);
+
 /// Bytes required for the per-task save area, aligned to 64.
 /// Returns 512 (legacy FXSAVE) when XSAVE is unavailable. Stable
 /// once `FpuInit` has run.

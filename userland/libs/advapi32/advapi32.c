@@ -2667,3 +2667,55 @@ __declspec(dllexport) DWORD EventSetInformation(unsigned long long RegHandle, in
     (void)InformationLength;
     return ERROR_SUCCESS;
 }
+
+__declspec(dllexport) BOOL GetFileSecurityW(const wchar_t16* lpFileName, DWORD RequestedInformation,
+                                            void* pSecurityDescriptor, DWORD nLength, DWORD* lpnLengthNeeded)
+{
+    (void)lpFileName;
+    (void)RequestedInformation;
+    (void)pSecurityDescriptor;
+    (void)nLength;
+    if (lpnLengthNeeded != (DWORD*)0)
+        *lpnLengthNeeded = 0;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL SetFileSecurityW(const wchar_t16* lpFileName, DWORD SecurityInformation,
+                                            void* pSecurityDescriptor)
+{
+    (void)lpFileName;
+    (void)SecurityInformation;
+    (void)pSecurityDescriptor;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL IsTextUnicode(const void* lpv, int iSize, int* lpiResult)
+{
+    int req = (lpiResult != (int*)0 && *lpiResult != 0) ? *lpiResult : 0xFFFF;
+    int res = 0;
+    if (lpv != (const void*)0 && iSize >= 2)
+    {
+        const unsigned char* b = (const unsigned char*)lpv;
+        if ((req & 0x0002) && (iSize % 2 == 0)) /* IS_TEXT_UNICODE_STATS */
+        {
+            int zero_hi = 0;
+            int pairs = iSize / 2;
+            if (pairs > 64)
+                pairs = 64;
+            for (int i = 0; i < pairs; ++i)
+            {
+                if (b[2 * i] != 0 && b[2 * i + 1] == 0)
+                    ++zero_hi;
+            }
+            if (pairs > 0 && zero_hi * 2 >= pairs)
+                res |= 0x0002;
+        }
+        if ((req & 0x0008) && b[0] == 0xFF && b[1] == 0xFE) /* IS_TEXT_UNICODE_SIGNATURE */
+            res |= 0x0008;
+    }
+    if (lpiResult != (int*)0)
+        *lpiResult = res;
+    return res != 0 ? 1 : 0;
+}

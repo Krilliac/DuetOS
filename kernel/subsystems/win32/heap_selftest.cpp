@@ -1,22 +1,15 @@
 /*
  * Boot self-test for the Win32 multi-heap allocator (T5-02).
  *
- * Drives the binding-based code path against a stand-in Process
- * with a small in-RAM heap region so any regression in the
- * Win32HeapAllocOnBinding / FreeOnBinding / SizeOnBinding /
- * ReallocOnBinding refactor surfaces in the boot log.
- *
- * The test bypasses the AS lookup used by PeekU64 / PokeU64 in
- * the production allocator — instead we use a contiguous u8
- * array as the "user heap" and stamp the (size, next) header
- * fields directly. The free-list walk + first-fit + split logic
- * are exercised end-to-end; only the user-VA-to-frame translation
- * is short-circuited.
+ * Exercises first-fit placement, aligned splits and free-list reuse in a
+ * small byte-array model. The production allocator accesses user pages
+ * through address-space transactions.
  */
 
 #include "subsystems/win32/heap_selftest.h"
 
 #include "arch/x86_64/serial.h"
+#include "subsystems/win32/heap.h"
 
 namespace duetos::subsystems::win32
 {
@@ -46,11 +39,7 @@ u64 HeapPeek(u64 off)
     return v;
 }
 
-// Mini first-fit walker mirroring heap.cpp's contract — the
-// production walker reads through PeekU64/PokeU64 (AS-backed)
-// and the bounds check uses base_va; we reuse the same algorithm
-// against a flat byte buffer so the regression scope is just
-// the algorithm, not the AS plumbing.
+// Model offsets relative to the start of g_heap_buf.
 u64 MiniAlloc(u64 size)
 {
     if (g_free_head == ~u64(0))
@@ -58,7 +47,10 @@ u64 MiniAlloc(u64 size)
     if (size == 0)
         size = 1;
     u64 payload = size < kHdrSize ? kHdrSize : size;
-    payload = (payload + 7) & ~u64(7);
+    constexpr u64 mask = ::duetos::win32::kWin32HeapAlignment - 1;
+    if (payload > kHeapBytes - kHdrSize)
+        return 0;
+    payload = (payload + mask) & ~mask;
     const u64 needed = payload + kHdrSize;
 
     u64 prev = ~u64(0);
@@ -118,6 +110,13 @@ void SeedHeap()
 
 void Win32HeapSelfTest()
 {
+    SeedHeap();
+
+    if (MiniAlloc(17) != kHdrSize || MiniAlloc(1) != kHdrSize + 32 + kHdrSize)
+    {
+        arch::SerialWrite("[selftest:w32-heap] FAIL split alignment\n");
+        return;
+    }
     SeedHeap();
 
     // 1. Single alloc + free + re-alloc returns the same address

@@ -225,6 +225,7 @@ set +e
     /export:GetStringTypeA \
     /export:GetStringTypeExW \
     /export:FormatMessageW \
+    /export:FormatMessageA \
     /export:GetUserDefaultLCID \
     /export:GetSystemDefaultLCID \
     /export:GetThreadLocale \
@@ -312,7 +313,7 @@ set +e
     /export:QueryProcessCycleTime \
     /export:QueryThreadCycleTime \
     /export:GetFileTime \
-    /export:GetFileInformationByHandle \
+    /export:GetFileInformationByHandle /export:GetFileInformationByHandleEx \
     /export:GetComputerNameExW \
     /export:GetLogicalDriveStringsA \
     /export:GetProcessHandleCount \
@@ -332,7 +333,7 @@ set +e
     /export:GetThreadPriorityBoost \
     /export:GetConsoleProcessList \
     /export:GetMaximumProcessorCount \
-    /export:GetFullPathNameW \
+    /export:GetFullPathNameA /export:GetFullPathNameW \
     /export:WriteFile \
     /export:WriteConsoleA \
     /export:WriteConsoleW \
@@ -344,6 +345,7 @@ set +e
     /export:ReadFile \
     /export:GetOverlappedResult \
     /export:GetOverlappedResultEx \
+    /export:SetFilePointer \
     /export:SetFilePointerEx \
     /export:GetFileSizeEx \
     /export:GetFileSize \
@@ -411,12 +413,14 @@ set +e
     /export:FreeLibraryAndExitThread \
     /export:GetExitCodeProcess \
     /export:FindFirstFileA /export:FindFirstFileW \
+    /export:FindFirstFileExA /export:FindFirstFileExW \
     /export:FindNextFileA /export:FindNextFileW /export:FindClose \
     /export:CreateProcessA /export:CreateProcessW \
     /export:CopyFileA /export:CopyFileW \
     /export:MoveFileA /export:MoveFileW \
     /export:DeleteFileA /export:DeleteFileW \
     /export:GetFileAttributesA /export:GetFileAttributesW \
+    /export:GetFileAttributesExA /export:GetFileAttributesExW \
     /export:SetFileAttributesA /export:SetFileAttributesW \
     /export:CreateDirectoryA /export:CreateDirectoryW \
     /export:RemoveDirectoryA /export:RemoveDirectoryW \
@@ -429,7 +433,7 @@ set +e
     /export:LockFile /export:UnlockFile \
     /export:LockFileEx /export:UnlockFileEx \
     /export:GetCommandLineA /export:GetCommandLineW \
-    /export:GetCurrentDirectoryA \
+    /export:GetCurrentDirectoryA /export:GetCurrentDirectoryW \
     /export:SetCurrentDirectoryA /export:SetCurrentDirectoryW \
     /export:CreateToolhelp32Snapshot \
     /export:Process32FirstW /export:Process32NextW \
@@ -444,6 +448,16 @@ set +e
     /export:IsThreadAFiber \
     /export:FlsAlloc /export:FlsFree \
     /export:FlsGetValue /export:FlsSetValue \
+    /export:GetLogicalDriveStringsW /export:GetLargePageMinimum \
+    /export:GetTempPath2A /export:GetTempPath2W \
+    /export:IsDBCSLeadByteEx /export:SetFileApisToOEM /export:SetFileApisToANSI \
+    /export:FileTimeToDosDateTime /export:DosDateTimeToFileTime \
+    /export:LocalFileTimeToFileTime \
+    /export:CreateHardLinkW /export:MoveFileWithProgressW \
+    /export:FindFirstStreamW /export:FindNextStreamW \
+    /export:GetFileType /export:GetFinalPathNameByHandleW \
+    /export:ReadFileEx /export:WriteFileEx \
+    /export:WriteConsoleOutputA \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

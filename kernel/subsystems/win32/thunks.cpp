@@ -959,6 +959,21 @@ bool Win32ThunksLookupDataNamed(const char* func, u64* out_va)
         *out_va = kProcEnvVa + kProcEnvCommodeOff;
         return true;
     }
+    if (strEq(func, "_fmode"))
+    {
+        *out_va = kProcEnvVa + kProcEnvFmodeOff;
+        return true;
+    }
+    if (strEq(func, "_environ") || strEq(func, "__initenv") || strEq(func, "_initenv"))
+    {
+        *out_va = kProcEnvVa + kProcEnvNarrowEnvPtrOff;
+        return true;
+    }
+    if (strEq(func, "__winitenv") || strEq(func, "_winitenv"))
+    {
+        *out_va = kProcEnvVa + kProcEnvWenvironPtrOff;
+        return true;
+    }
     // MSVCP140 well-known C++ stream globals. These are CLASS
     // objects with vtables, so the all-zeros catch-all pad is
     // already what we'd hand back if no implementation existed —
@@ -1003,12 +1018,13 @@ bool IsLikelyDataImport(const char* func)
     // PEs actually import. Add new names as live-test boots surface
     // them.
     static const char* const kCrtDataNames[] = {
-        "_commode",    "_fmode",     "_environ",       "_wenviron",       "__argc",       "__argv",        "__wargv",
-        "_acmdln",     "_wcmdln",    "_pgmptr",        "_wpgmptr",        "__mb_cur_max", "___mb_cur_max", "_iob",
-        "_osplatform", "_osver",     "_winver",        "_winmajor",       "_winminor",    "_aexit_rtn",    "__progname",
-        "_HUGE",       "__threadid", "__threadhandle", "__sys_errlist",   "__sys_nerr",   "_timezone",     "_daylight",
-        "_tzname",     "__timezone", "__daylight",     "__tzname",        "__initenv",    "_winitenv",     "_amblksiz",
-        "__badioinfo", "__pioinfo",  "__lc_codepage",  "__lc_collate_cp",
+        "_commode",      "_fmode",      "_environ",    "_wenviron",     "__argc",          "__argv",
+        "__wargv",       "_acmdln",     "_wcmdln",     "_pgmptr",       "_wpgmptr",        "__mb_cur_max",
+        "___mb_cur_max", "_iob",        "_osplatform", "_osver",        "_winver",         "_winmajor",
+        "_winminor",     "_aexit_rtn",  "__progname",  "_HUGE",         "__threadid",      "__threadhandle",
+        "__sys_errlist", "__sys_nerr",  "_timezone",   "_daylight",     "_tzname",         "__timezone",
+        "__daylight",    "__tzname",    "__initenv",   "__winitenv",    "_winitenv",       "_initenv",
+        "_amblksiz",     "__badioinfo", "__pioinfo",   "__lc_codepage", "__lc_collate_cp",
     };
     for (const char* name : kCrtDataNames)
     {

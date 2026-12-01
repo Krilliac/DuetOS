@@ -6,8 +6,8 @@
  * DuetOS Win32 process heap — v0.
  *
  * Per-process free-list allocator. Allocations are served out
- * of a fixed-size user-VA region mapped RW+NX when a PE with
- * imports is loaded. Every block has an 8-byte header with its
+ * of a user-VA region mapped RW+NX when a PE with
+ * imports is loaded. Every block has a 16-byte header with its
  * size; free blocks chain into a singly-linked free list whose
  * head is stored on the Process struct (kernel-side).
  *
@@ -24,10 +24,9 @@
  *   - First-fit allocation.
  *   - NO coalescing on free. Adjacent freed blocks stay
  *     separate; fragmentation is accepted.
- *   - NO heap growth: initial mapping is kWin32HeapPages pages
- *     (64 KiB), and if the free list can't satisfy a request
- *     the allocator returns 0 (Win32 semantics: HeapAlloc
- *     without HEAP_GENERATE_EXCEPTIONS returns NULL on OOM).
+ *   - The default heap starts at kWin32HeapPages pages and can grow
+ *     up to kWin32MaxDefaultHeapPages on exhaustion. Extra heaps
+ *     keep their original extent.
  *   - One default heap plus four bounded HeapCreate arenas.
  *   - HeapFree(ptr) is idempotent iff ptr == 0 (Win32 contract).
  *     Double-free on a valid ptr is undefined (we leak /
@@ -53,6 +52,7 @@ namespace duetos::win32
 // its heap mapped here; the two never conflict because they're
 // in separate address spaces.
 inline constexpr u64 kWin32HeapVa = 0x50000000ULL;
+inline constexpr u64 kWin32HeapAlignment = 16;
 
 // Pages mapped at process load. 64 × 4 KiB = 256 KiB total
 // heap. Was 16 pages (64 KiB) for the hello_winapi / windowed_hello
@@ -69,6 +69,8 @@ inline constexpr u64 kWin32HeapVa = 0x50000000ULL;
 // was widened to u16 in 2026-05-04 (the slice that landed
 // 7za.exe under DuetOS), removing the implicit cap.
 inline constexpr u64 kWin32HeapPages = 64;
+inline constexpr u64 kWin32DefaultHeapGrowStepPages = 64; // 256 KiB growth granularity
+inline constexpr u64 kWin32MaxDefaultHeapPages = 4096;    // 16 MiB cap below extra heap arena
 
 /// Stand up the per-process heap: allocate kWin32HeapPages
 /// frames, map them RW+NX at kWin32HeapVa, seed the free list
@@ -83,10 +85,8 @@ inline constexpr u64 kWin32HeapPages = 64;
 bool Win32HeapInit(duetos::core::Process* proc);
 
 /// Allocate `size` bytes from `proc`'s heap. Returns a user VA
-/// or 0 on failure. The returned VA is 8-byte aligned and the
-/// first 8 bytes of memory BEFORE the returned pointer hold
-/// the allocated block's header (size in bytes, including the
-/// header).
+/// or 0 on failure. The returned VA is 16-byte aligned. The header
+/// immediately before it records the size of the block including its header.
 u64 Win32HeapAlloc(duetos::core::Process* proc, u64 size);
 
 /// Free a pointer previously returned by Win32HeapAlloc.

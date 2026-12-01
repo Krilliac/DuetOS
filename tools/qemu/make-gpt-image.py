@@ -225,14 +225,19 @@ def lfn_entry(ordinal: int, name_chunk: str, is_last: bool, chksum: int) -> byte
     e[26] = 0                           # cluster must be 0 in LFN
     e[27] = 0
     # Fill 13 UTF-16 code units at offsets (1..10), (14..25), (28..31).
+    if isinstance(name_chunk, str):
+        raw_u16 = name_chunk.encode("utf-16-le")
+        units = [struct.unpack_from("<H", raw_u16, k)[0] for k in range(0, len(raw_u16), 2)]
+    else:
+        units = list(name_chunk)
     offsets = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
     padded = False
     for i, off in enumerate(offsets):
-        if i < len(name_chunk):
-            wc = ord(name_chunk[i])
+        if i < len(units):
+            wc = units[i]
             e[off] = wc & 0xFF
             e[off + 1] = (wc >> 8) & 0xFF
-        elif not padded and i == len(name_chunk):
+        elif not padded and i == len(units):
             e[off] = 0x00
             e[off + 1] = 0x00
             padded = True
@@ -248,10 +253,62 @@ def lfn_entry(ordinal: int, name_chunk: str, is_last: bool, chksum: int) -> byte
 FAT_FIRST_FREE_CLUSTER = 10
 FAT_FIRST_FREE_ROOT_OFFSET = 192  # 6 * 32
 # A single root-directory cluster (cluster 2, 4 KiB) holds 128 slots.
-# The seeds use 6, leaving 122 for staged files (each staged file is
-# one SFN slot — no LFN). The kernel's FAT32 self-test only depends on
-# the seeded entries; staged entries are appended after them.
+# The seeds use 6 (1 for HELLO, 1 for SUB, 2 for LongFile, 1 for BIG,
+# 1 for LINUX.ELF), leaving 122 slots for staged files and their VFAT
+# LFN entries when a staged name exceeds 8.3 or uses mixed case. The
+# kernel's FAT32 self-test only depends on the seeded entries; staged
+# entries are appended after them.
 FAT_ROOT_DIR_SLOTS = (FAT_SPC * SECTOR) // 32
+
+_SFN_EXTRA_CHARS = set("$%'-_@~`!(){}^#&")
+
+
+def _is_sfn_char(ch: str) -> bool:
+    return ("A" <= ch <= "Z") or ("0" <= ch <= "9") or (ch in _SFN_EXTRA_CHARS)
+
+
+def needs_lfn(name: str) -> bool:
+    """Return True if `name` cannot be represented losslessly by an 8.3 SFN."""
+    name = name.strip()
+    if not name or name != name.upper() or " " in name:
+        return True
+    if name.count(".") > 1:
+        return True
+    if "." in name:
+        base, _, ext = name.partition(".")
+        if not ext or len(ext) > 3:
+            return True
+    else:
+        base, ext = name, ""
+    if not (1 <= len(base) <= 8):
+        return True
+    return any((not _is_sfn_char(c)) for c in base + ext)
+
+
+def make_unique_sfn11(name: str, used: set[bytes]) -> bytes:
+    """Produce a unique 11-byte uppercase FAT SFN, synthesizing BASE~N.EXT when needed."""
+    clean = name.strip()
+    if not needs_lfn(clean):
+        cand = encode_sfn(clean)
+        if cand not in used:
+            used.add(cand)
+            return cand
+
+    upper = clean.upper()
+    if "." in upper:
+        raw_base, _, raw_ext = upper.rpartition(".")
+    else:
+        raw_base, raw_ext = upper, ""
+    stem = "".join(c for c in raw_base if _is_sfn_char(c)) or "FILE"
+    ext = "".join(c for c in raw_ext if _is_sfn_char(c))[:3].ljust(3)
+    for n in range(1, 100000):
+        suffix = f"~{n}"
+        base = (stem[: max(1, 8 - len(suffix))] + suffix)[:8].ljust(8)
+        cand = (base + ext).encode("ascii")
+        if cand not in used:
+            used.add(cand)
+            return cand
+    raise ValueError(f"exhausted 8.3 aliases for {name!r}")
 
 
 def encode_sfn(name: str) -> bytes:
@@ -331,9 +388,40 @@ def stage_files(buf: bytearray, part_sector_count: int, staged) -> None:
     next_cluster = FAT_FIRST_FREE_CLUSTER
     root_slot_off = root_off + FAT_FIRST_FREE_ROOT_OFFSET
     root_end_off = root_off + cluster_size  # one root cluster
+    used_sfn11 = {
+        FAT_FILE_NAME,
+        FAT_SUBDIR_NAME,
+        FAT_LONG_SFN,
+        FAT_BIG_SFN,
+        FAT_ELF_SFN,
+    }
+    used_visible_names = {
+        "hello.txt",
+        "sub",
+        FAT_LONG_LONGNAME.casefold(),
+        "longfi~1.txt",
+        "big.txt",
+        "linux.elf",
+    }
 
     for sfn, host_path in staged:
-        sfn11 = encode_sfn(sfn)
+        clean_name = sfn.strip()
+        vis_key = clean_name.casefold()
+        if vis_key in used_visible_names:
+            raise SystemExit(f"error: duplicate staged filename (case-insensitive): {clean_name}")
+        used_visible_names.add(vis_key)
+        emit_lfn = needs_lfn(clean_name)
+        sfn11 = make_unique_sfn11(clean_name, used_sfn11)
+        if not emit_lfn and sfn11 != encode_sfn(clean_name):
+            emit_lfn = True
+        if emit_lfn:
+            u16_bytes = clean_name.encode("utf-16-le")
+            u16_units = [struct.unpack_from("<H", u16_bytes, k)[0] for k in range(0, len(u16_bytes), 2)]
+            lfn_chunks = [u16_units[i:i + 13] for i in range(0, len(u16_units), 13)]
+        else:
+            lfn_chunks = []
+        slots_needed = len(lfn_chunks) + 1
+
         with open(host_path, "rb") as f:
             body = f.read()
         size = len(body)
@@ -356,10 +444,10 @@ def stage_files(buf: bytearray, part_sector_count: int, staged) -> None:
                 f"error: staged file {sfn} ({size} bytes, {clusters_needed} "
                 f"clusters) overflows the {total_clusters}-cluster partition"
             )
-        if root_slot_off + 32 > root_end_off:
+        if root_slot_off + slots_needed * 32 > root_end_off:
             raise SystemExit(
                 f"error: root directory full — cannot stage {sfn} "
-                f"(only {FAT_ROOT_DIR_SLOTS} slots in one root cluster)"
+                f"(needs {slots_needed} slots; only {FAT_ROOT_DIR_SLOTS} slots in one root cluster)"
             )
 
         # Chain the clusters in both FAT copies.
@@ -371,6 +459,15 @@ def stage_files(buf: bytearray, part_sector_count: int, staged) -> None:
         run_sector = data_start_sector + (first_cluster - 2) * FAT_SPC
         run_off = run_sector * SECTOR
         buf[run_off:run_off + size] = body
+
+        # Emit VFAT LFN entries first (highest ordinal down to 1), then SFN.
+        if lfn_chunks:
+            chk = sfn_checksum(sfn11)
+            for idx in range(len(lfn_chunks) - 1, -1, -1):
+                buf[root_slot_off:root_slot_off + 32] = lfn_entry(
+                    idx + 1, lfn_chunks[idx], idx == len(lfn_chunks) - 1, chk
+                )
+                root_slot_off += 32
 
         # SFN root-dir entry (same deterministic timestamp as seeded entries).
         STAGE_DATE = (46 << 9) | (6 << 5) | 8   # 2026-06-08

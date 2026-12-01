@@ -272,13 +272,44 @@ void CmdPeexec(u32 argc, char** argv)
     duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
     duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
     duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+
+    char cmdline_buf[384] = {0};
+    const char* opt_cmdline = nullptr;
+    if (argc > 2)
+    {
+        u32 cn = 0;
+        for (u32 ai = 1; ai < argc && cn < sizeof(cmdline_buf) - 1; ++ai)
+        {
+            if (ai > 1 && cn < sizeof(cmdline_buf) - 1)
+                cmdline_buf[cn++] = ' ';
+            const char* a = (ai == 1) ? path : argv[ai];
+            bool has_ws = false;
+            for (u32 k = 0; a[k] != '\0'; ++k)
+            {
+                if (a[k] == ' ' || a[k] == '\t')
+                {
+                    has_ws = true;
+                    break;
+                }
+            }
+            if (has_ws && cn < sizeof(cmdline_buf) - 1)
+                cmdline_buf[cn++] = '"';
+            for (u32 k = 0; a[k] != '\0' && cn < sizeof(cmdline_buf) - 1; ++k)
+                cmdline_buf[cn++] = a[k];
+            if (has_ws && cn < sizeof(cmdline_buf) - 1)
+                cmdline_buf[cn++] = '"';
+        }
+        cmdline_buf[cn] = '\0';
+        opt_cmdline = cmdline_buf;
+    }
+
     // Pass the on-disk origin (volume 0, `path` reduced to its leaf
     // above, so the search directory is the volume root) so a DLL
     // shipped beside the .exe resolves. Disk-sourced DLLs go through
     // the same security guard the .exe itself does.
     const u64 pid = duetos::core::SpawnPeFile(path, pe_buf, static_cast<u64>(n), caps, duetos::fs::RamfsSandboxRoot(),
-                                              /*frame_budget=*/512, duetos::core::kTickBudgetSandbox, caps,
-                                              /*origin_volume=*/0, path);
+                                              duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps,
+                                              /*origin_volume=*/0, path, nullptr, nullptr, opt_cmdline);
     // SpawnPeFile copied the image into the child's address space; the
     // read buffer is no longer needed.
     duetos::mm::KFree(pe_buf);

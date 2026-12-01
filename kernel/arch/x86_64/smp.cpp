@@ -3,6 +3,7 @@
 #include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/delay.h"
+#include "arch/x86_64/fpu.h"
 #include "arch/x86_64/gdt.h"
 #include "arch/x86_64/idt.h"
 #include "arch/x86_64/lapic.h"
@@ -1114,6 +1115,7 @@ namespace
     // suppresses the per-AP `[mm] CR4 protection bits:` summary;
     // BSP's PagingInit already emitted it once.
     mm::EnableKernelProtectionBitsForThisCpu(/*emit_log=*/false);
+    FpuInitAp();
     return {};
 }
 

@@ -7,6 +7,7 @@
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
 #include "arch/x86_64/usermode.h"
+#include "cpu/critical.h"
 #include "cpu/percpu.h"
 #include "log/klog.h"
 #include "core/panic.h"
@@ -36,7 +37,7 @@ struct ThreadDesc
     u64 start_va;     // ring-3 RIP
     u64 param;        // goes into rcx (Win32 x64 first arg)
     u64 user_rsp;     // ring-3 RSP (stack_top - 8 for shadow alignment)
-    u64 user_gs_base; // usually the Process's shared TEB VA (v0 scope)
+    u64 user_gs_base; // private TEB, or zero for a process without one
 };
 
 struct ThreadPrepareContext
@@ -158,6 +159,8 @@ constexpr u64 kPerThreadBlkOff = 0x02000;
 constexpr u64 kPerThreadTrampOff = 0x20000;
 constexpr u64 kPerThreadBlkMaxPages = 8; // 32 KiB static-TLS cap / thread
 constexpr u32 kDllThreadAttach = 2;
+constexpr u64 kTebOffStackBase = 0x08;
+constexpr u64 kTebOffStackLimit = 0x10;
 constexpr u64 kTebOffSelf = 0x30;
 constexpr u64 kTebOffTlsPtr = 0x58;
 
@@ -221,13 +224,48 @@ mm::PhysAddr AllocateInitializedFrame(const u8* initial, u64 initial_len)
     return frame;
 }
 
+// ConfirmedUserTlbShootdown requires IF=1 so peer CPUs running sibling
+// threads in the same AddressSpace can drain IPI-call mailboxes without
+// deadlocking. int 0x80 enters SyscallDispatch with IF=0, so unlocked
+// unmap paths temporarily enable interrupts and restore incoming IF.
+struct ScopedIrqEnableForUnmap
+{
+    bool was_enabled;
+    ScopedIrqEnableForUnmap() : was_enabled((arch::ReadRflags() & (1ULL << 9)) != 0)
+    {
+        if (!was_enabled && cpu::CriticalNesting() == 0)
+            arch::Sti();
+    }
+    ~ScopedIrqEnableForUnmap()
+    {
+        if (!was_enabled)
+            arch::Cli();
+    }
+};
+
+// Pages installed for this slot before its task is published. Record only
+// successful transfers so a failed create can unwind a partial TLS setup.
+struct ThreadSetupPages
+{
+    u64 vas[kPerThreadBlkMaxPages + 3]; // TEB, array, block pages, trampoline
+    u64 count;
+
+    void Unmap(mm::AddressSpace* as)
+    {
+        ScopedIrqEnableForUnmap irq_enable;
+        while (count != 0)
+            (void)mm::AddressSpaceUnmapUserPage(as, vas[--count]);
+    }
+};
+
 // Replace one subsystem-owned TLS page without ever retaining an AS frame
 // snapshot. The old per-slot page belongs to a completed thread;
 // borrowed/colliding mappings are not detached and make the new map fail
 // closed. Once mapping succeeds, ownership transfers to the AddressSpace.
-bool ReplaceOwnedUserPageFromKernel(mm::AddressSpace* as, u64 user_va, u64 flags, const u8* initial, u64 initial_len)
+bool ReplaceOwnedUserPageFromKernel(mm::AddressSpace* as, u64 user_va, u64 flags, const u8* initial, u64 initial_len,
+                                    ThreadSetupPages& pages)
 {
-    if (as == nullptr || (user_va & (mm::kPageSize - 1)) != 0)
+    if (as == nullptr || (user_va & (mm::kPageSize - 1)) != 0 || pages.count >= kPerThreadBlkMaxPages + 3)
         return false;
 
     const mm::PhysAddr frame = AllocateInitializedFrame(initial, initial_len);
@@ -236,12 +274,16 @@ bool ReplaceOwnedUserPageFromKernel(mm::AddressSpace* as, u64 user_va, u64 flags
 
     // Slots are recycled only after task death. Removing an old owned page
     // is therefore safe; a borrowed or absent page simply remains untouched.
-    (void)mm::AddressSpaceUnmapUserPage(as, user_va);
+    {
+        ScopedIrqEnableForUnmap irq_enable;
+        (void)mm::AddressSpaceUnmapUserPage(as, user_va);
+    }
     if (!mm::AddressSpaceMapUserPage(as, user_va, frame, flags))
     {
         mm::FreeFrame(frame);
         return false;
     }
+    pages.vas[pages.count++] = user_va;
     return true;
 }
 
@@ -251,6 +293,39 @@ void ZeroPage(u8* page)
         page[index] = 0;
 }
 
+/// Clone the process main TEB page into `slot`'s private TEB VA and update
+/// NT_TIB StackBase/StackLimit/Self (plus optional TLS slot-array pointer).
+bool SetupPerThreadTebPage(core::Process* proc, u32 slot, const core::UserStackRange& user_stack, u64 optional_arr_va,
+                           u8 (&page_image)[mm::kPageSize], ThreadSetupPages& pages, u64* out_teb_va)
+{
+    if (proc == nullptr || proc->as == nullptr || proc->user_gs_base == 0 || out_teb_va == nullptr)
+        return false;
+
+    const u64 region = kPerThreadTlsBase + static_cast<u64>(slot) * kPerThreadTlsStride;
+    const u64 teb_va = region + kPerThreadTebOff;
+    constexpr u64 rw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+    if (!ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize))
+    {
+        arch::SerialWrite("[thread-tls] FAIL main-TEB read\n");
+        return false;
+    }
+    auto write_u64 = [&](u64 off, u64 val)
+    {
+        for (u64 b = 0; b < 8; ++b)
+            page_image[off + b] = static_cast<u8>((val >> (b * 8)) & 0xFF);
+    };
+    write_u64(kTebOffStackBase, user_stack.top);
+    write_u64(kTebOffStackLimit, user_stack.commit_lo);
+    write_u64(kTebOffSelf, teb_va);
+    if (optional_arr_va != 0)
+        write_u64(kTebOffTlsPtr, optional_arr_va);
+
+    if (!ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image), pages))
+        return false;
+    *out_teb_va = teb_va;
+    return true;
+}
+
 // Give thread `slot` its own TEB + static-TLS block (a fresh copy
 // of the process template) and, if the image registers TLS
 // callbacks, an R-X trampoline that invokes each with
@@ -258,15 +333,20 @@ void ZeroPage(u8* page)
 // out_teb_va  -> the thread's GSBASE (TEB.ThreadLocalStoragePointer
 //                at +0x58 points at its private TLS slot array).
 // out_entry_va -> trampoline (callbacks) or real_start (none).
-bool SetupPerThreadTls(core::Process* proc, u32 slot, u64 real_start_va, u64 thread_param, u64* out_teb_va,
-                       u64* out_entry_va)
+bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange& user_stack, u64 real_start_va,
+                       ThreadSetupPages& pages, u64* out_teb_va, u64* out_entry_va)
 {
     if (proc == nullptr || proc->as == nullptr || out_teb_va == nullptr || out_entry_va == nullptr)
         return false;
 
     const u64 region = kPerThreadTlsBase + static_cast<u64>(slot) * kPerThreadTlsStride;
-    const u64 teb_va = region + kPerThreadTebOff;
     const u64 arr_va = region + kPerThreadArrOff;
+    u8 page_image[mm::kPageSize];
+    if (!proc->tls_present)
+    {
+        *out_entry_va = real_start_va;
+        return SetupPerThreadTebPage(proc, slot, user_stack, 0, page_image, pages, out_teb_va);
+    }
     const u64 blk_va = region + kPerThreadBlkOff;
     const u64 tr_va = region + kPerThreadTrampOff;
     constexpr u64 kTlsTemplateMaxBytes = kPerThreadBlkMaxPages * mm::kPageSize;
@@ -279,29 +359,19 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, u64 real_start_va, u64 thr
     }
     const u64 total = proc->tls_tmpl_raw + proc->tls_tmpl_zerofill;
     constexpr u64 rw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
-    u8 page_image[mm::kPageSize]{};
 
     // 1. TEB: clone the main-thread TEB page (inherits the PEB /
     //    PEB_LDR scaffold a CRT thread-attach may walk), then
-    //    repoint NT_TIB.Self and TLS pointer at this thread's.
-    if (!ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize))
-    {
-        arch::SerialWrite("[thread-tls] FAIL main-TEB read\n");
-        return false;
-    }
-    for (u64 b = 0; b < 8; ++b)
-    {
-        page_image[kTebOffSelf + b] = static_cast<u8>((teb_va >> (b * 8)) & 0xFF);
-        page_image[kTebOffTlsPtr + b] = static_cast<u8>((arr_va >> (b * 8)) & 0xFF);
-    }
-    if (!ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image)))
+    //    repoint NT_TIB StackBase/StackLimit/Self and TLS pointer.
+    u64 teb_va = 0;
+    if (!SetupPerThreadTebPage(proc, slot, user_stack, arr_va, page_image, pages, &teb_va))
         return false;
 
     // 2. Per-thread TLS slot array: slot[_tls_index(=0)] = block.
     ZeroPage(page_image);
     for (u64 b = 0; b < 8; ++b)
         page_image[b] = static_cast<u8>((blk_va >> (b * 8)) & 0xFF);
-    if (!ReplaceOwnedUserPageFromKernel(proc->as, arr_va, rw, page_image, sizeof(page_image)))
+    if (!ReplaceOwnedUserPageFromKernel(proc->as, arr_va, rw, page_image, sizeof(page_image), pages))
         return false;
 
     // 3. Per-thread TLS data block: fresh copy of the template +
@@ -324,7 +394,7 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, u64 real_start_va, u64 thr
             arch::SerialWrite("[thread-tls] FAIL template read\n");
             return false;
         }
-        if (!ReplaceOwnedUserPageFromKernel(proc->as, blk_va + page_offset, rw, page_image, sizeof(page_image)))
+        if (!ReplaceOwnedUserPageFromKernel(proc->as, blk_va + page_offset, rw, page_image, sizeof(page_image), pages))
             return false;
     }
 
@@ -394,11 +464,11 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, u64 real_start_va, u64 thr
     emit_u64(real_start_va); // mov rax, real thread proc
     emit(0xFF);
     emit(0xE0); // jmp rax
-    if (!emit_ok || !ReplaceOwnedUserPageFromKernel(proc->as, tr_va, mm::kPagePresent | mm::kPageUser, page_image, n))
+    if (!emit_ok ||
+        !ReplaceOwnedUserPageFromKernel(proc->as, tr_va, mm::kPagePresent | mm::kPageUser, page_image, n, pages))
     {
         return false;
     }
-    (void)thread_param;
     *out_entry_va = tr_va;
     arch::SerialWrite("[thread-tls] per-thread TLS armed slot=");
     arch::SerialWriteHex(slot);
@@ -608,7 +678,10 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     }
     auto unwind_stack = [&]()
     {
-        core::UserStackReleaseOwnedMappings(proc->as, user_stack, stack_reservation);
+        {
+            ScopedIrqEnableForUnmap irq_enable;
+            core::UserStackReleaseOwnedMappings(proc->as, user_stack, stack_reservation);
+        }
         const sync::IrqFlags flags = sync::SpinLockAcquire(proc->win32_thread_lock);
         (void)proc->thread_stack_arena.ReleaseUnusedAllocated(stack_slot_lo);
         sync::SpinLockRelease(proc->win32_thread_lock, flags);
@@ -697,29 +770,18 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     desc->start_va = start_va;
     desc->param = param;
     desc->user_rsp = user_rsp;
-    desc->user_gs_base = proc->user_gs_base;
-
-    // T6-01 per-thread half: a TLS-using PE's worker thread gets
-    // its OWN TEB + static-TLS block (independent
-    // __declspec(thread) storage) and DLL_THREAD_ATTACH callbacks
-    // before its proc. On any failure fall back to the shared-TEB
-    // path (callbacks skipped, shared TLS) rather than failing the
-    // create — degraded but not fatal.
-    u64 per_thread_teb = 0;
-    if (proc->tls_present)
+    desc->user_gs_base = 0;
+    ThreadSetupPages pages{};
+    if ((proc->user_gs_base != 0 || proc->tls_present) &&
+        !SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va))
     {
-        u64 teb_va = 0;
-        u64 entry_va = 0;
-        if (SetupPerThreadTls(proc, slot, start_va, param, &teb_va, &entry_va))
-        {
-            desc->user_gs_base = teb_va;
-            desc->start_va = entry_va;
-            per_thread_teb = teb_va;
-        }
-        else
-        {
-            SerialWrite("[thread] per-thread TLS setup failed — shared-TEB fallback\n");
-        }
+        SerialWrite("[thread] create FAIL private TEB/TLS setup\n");
+        pages.Unmap(proc->as);
+        mm::KFree(desc);
+        unwind_stack();
+        release_claimed_slot();
+        frame->rax = static_cast<u64>(-1);
+        return;
     }
 
     // Retain the process so the new Task can share it. The
@@ -754,12 +816,13 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     thread_name[nlen] = '\0';
 
     ThreadPrepareContext prepare_context{
-        proc, slot, claim_generation, user_stack, stack_reservation, per_thread_teb, stack_slot_lo, 0};
+        proc, slot, claim_generation, user_stack, stack_reservation, desc->user_gs_base, stack_slot_lo, 0};
     const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(&Ring3ThreadEntry, desc, thread_name, proc,
                                                                           &PrepareWin32ThreadTask, &prepare_context);
     if (!result.created)
     {
         SerialWrite("[thread] create FAIL SchedCreateUser\n");
+        pages.Unmap(proc->as);
         unwind_stack();
         mm::KFree(desc);
         // ProcessRetain was consumed by SchedCreateUser's

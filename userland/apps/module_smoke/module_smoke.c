@@ -110,6 +110,14 @@ void __cdecl mainCRTStartup(void)
             FreeLibrary(m);
     }
 
+    HMODULE system32 = LoadLibraryW(L"X:\\Windows\\System32\\kernel32.dll");
+    if (system32 == NULL || system32 != k32)
+    {
+        Out("[module_smoke] FAIL System32 kernel32.dll handle\r\n");
+        ExitProcess(1);
+    }
+    FreeLibrary(system32);
+
     /* LoadLibraryW("customdll2.dll") — exercises the
      * disk-load path via SYS_DLL_LOAD_FROM_PATH. Under emulator,
      * customdll2.dll is deliberately skipped by both the curated
@@ -128,11 +136,20 @@ void __cdecl mainCRTStartup(void)
         if (m == NULL)
         {
             Out("FAIL/null-handle\r\n");
+            ExitProcess(1);
         }
         else
         {
+            HMODULE drive = LoadLibraryW(L"X:\\customdll2.dll");
+            if (drive == NULL || drive != m)
+            {
+                Out("[module_smoke] FAIL drive-qualified customdll2.dll handle\r\n");
+                ExitProcess(1);
+            }
+            FreeLibrary(drive);
+
             typedef int(__stdcall * CustomDoubleFn)(int);
-            CustomDoubleFn fn = (CustomDoubleFn)GetProcAddress(m, "CustomDouble");
+            CustomDoubleFn fn = (CustomDoubleFn)(void (*)(void))GetProcAddress(m, "CustomDouble");
             if (fn == NULL)
             {
                 Out("FAIL/no-export\r\n");
@@ -144,7 +161,8 @@ void __cdecl mainCRTStartup(void)
             }
 
             typedef DWORD(__stdcall * CustomImportedTickFn)(void);
-            CustomImportedTickFn tick_fn = (CustomImportedTickFn)GetProcAddress(m, "CustomImportedTick");
+            CustomImportedTickFn tick_fn =
+                (CustomImportedTickFn)(void (*)(void))GetProcAddress(m, "CustomImportedTick");
             Out("[module_smoke] runtime DLL IAT        = ");
             if (tick_fn == NULL)
             {
@@ -185,6 +203,19 @@ void __cdecl mainCRTStartup(void)
             FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, 0, 0, buf, 256, NULL);
         Out("[module_smoke] FormatMessageW         = ");
         Out(n > 0 ? "PASS\r\n" : "FAIL/empty\r\n");
+    }
+
+    LPSTR message = NULL;
+    DWORD len =
+        FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_IGNORE_INSERTS,
+                       NULL, ERROR_FILE_NOT_FOUND, 0, (LPSTR)&message, 0, NULL);
+    int valid = len > 0 && message != NULL && message[len] == '\0';
+    if (message != NULL && LocalFree(message) != NULL)
+        valid = 0;
+    if (!valid)
+    {
+        Out("[module_smoke] FAIL FormatMessageA allocated buffer\r\n");
+        ExitProcess(1);
     }
 
     Out("[module_smoke] done\r\n");

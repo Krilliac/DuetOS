@@ -177,6 +177,12 @@ core::UserStackRange* SchedCurrentUserStack(mm::AddressSpace** out_as, mm::Addre
 /// shootdown and must not run under a scheduler or subsystem spinlock.
 void SchedDropCurrentOwnedUserStack();
 
+/// Return the current Task's active user TEB virtual address (per-task
+/// `user_gs_base_override` if set, else its owning Process's `user_gs_base`),
+/// or 0 when the task has no Win32 TEB. If non-null, `out_is_pe32` receives
+/// whether the owning process is 32-bit PE32 (FS-based TEB) vs PE32+ (GS-based).
+u64 SchedCurrentUserTebVa(bool* out_is_pe32 = nullptr);
+
 /// Accessor for the Task's owning process pointer. nullptr for
 /// kernel-only tasks (workers, reaper, idle). Used by syscall
 /// handlers via `core::CurrentProcess()` to cap-check.

@@ -14,6 +14,7 @@ typedef unsigned long NTSTATUS;
 #define ERROR_GEN_FAILURE 31UL
 #define ERROR_FILE_EXISTS 80UL
 #define ERROR_INVALID_PARAMETER 87UL
+#define ERROR_INSUFFICIENT_BUFFER 122UL
 #define ERROR_ALREADY_EXISTS 183UL
 #define ERROR_FILENAME_EXCED_RANGE 206UL
 #define ERROR_IO_INCOMPLETE 996UL
@@ -62,28 +63,71 @@ static BOOL kernel32_is_live_file_handle(HANDLE handle)
 /* GetFileAttributesA/W live further down — they use SYS_FILE_QUERY_ATTRIBUTES
  * directly. Skipping our placeholder definitions here avoids duplicates. */
 
-/* CreateFileMappingW — for v0 we treat unnamed file mappings
- * backed by the system pagefile (INVALID_HANDLE_VALUE handle)
- * as a heap allocation. The returned "mapping handle" is the
- * heap pointer with the low bit set as a sentinel; MapViewOfFile
- * just returns the same pointer (size 0 → use stored size).
- *
- * Named mappings still STUB. ipc_smoke uses the unnamed path.
- */
 typedef struct
 {
-    DWORD size;
+    int in_use;
+    HANDLE handle;
+    DWORD desired_access;
+    int refs;
+} DUETOS_FILE_META;
+
+#define DUETOS_FILE_META_MAX 64
+static DUETOS_FILE_META g_file_meta[DUETOS_FILE_META_MAX];
+
+static int file_meta_find(HANDLE h)
+{
+    for (int i = 0; i < DUETOS_FILE_META_MAX; ++i)
+    {
+        if (g_file_meta[i].in_use && g_file_meta[i].handle == h)
+            return i;
+    }
+    return -1;
+}
+
+static void file_meta_record(HANDLE h, DWORD desired_access)
+{
+    if (!kernel32_is_file_handle((unsigned long long)(UINT_PTR)h))
+        return;
+    int idx = file_meta_find(h);
+    if (idx < 0)
+    {
+        for (int i = 0; i < DUETOS_FILE_META_MAX; ++i)
+        {
+            if (!g_file_meta[i].in_use)
+            {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx >= 0)
+    {
+        g_file_meta[idx].in_use = 1;
+        g_file_meta[idx].handle = h;
+        g_file_meta[idx].desired_access = desired_access;
+        g_file_meta[idx].refs = 1;
+    }
+}
+
+/* CreateFileMappingW / OpenFileMappingW / MapViewOfFile / UnmapViewOfFile:
+ * Back each mapping with its own page-aligned VirtualAlloc allocation so
+ * VirtualProtect(..., PAGE_READONLY) on a mapped view never shares a 4 KiB
+ * page with the Win32 process heap. For real file handles, read the file's
+ * contents into the mapping (preserving the caller's file cursor). */
+typedef struct
+{
+    int in_use;
+    int handle_refs;
+    int view_refs;
+    unsigned long long size;
+    unsigned long long alloc_size;
     DWORD protect;
     void* base;
-    /* Optional name (UTF-16, low-byte stripped to ASCII for
-     * comparison). Empty → unnamed mapping; OpenFileMappingW
-     * walks the table for a matching non-empty name. */
     char name[64];
 } DUETOS_FILEMAPPING;
 
-#define DUETOS_FILEMAPPING_MAX 8
+#define DUETOS_FILEMAPPING_MAX 32
 static DUETOS_FILEMAPPING g_filemappings[DUETOS_FILEMAPPING_MAX];
-static int g_filemapping_count = 0;
 
 static int dfm_name_eq(const char* a, const char* b)
 {
@@ -97,43 +141,177 @@ static int dfm_name_eq(const char* a, const char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
+static void dfm_maybe_release(int slot)
+{
+    if (slot < 0 || slot >= DUETOS_FILEMAPPING_MAX || !g_filemappings[slot].in_use)
+        return;
+    if (g_filemappings[slot].handle_refs <= 0 && g_filemappings[slot].view_refs <= 0)
+    {
+        if (g_filemappings[slot].base != (void*)0)
+            (void)VirtualFree(g_filemappings[slot].base, 0, 0x8000u /* MEM_RELEASE */);
+        g_filemappings[slot].base = (void*)0;
+        g_filemappings[slot].size = 0;
+        g_filemappings[slot].alloc_size = 0;
+        g_filemappings[slot].name[0] = '\0';
+        g_filemappings[slot].in_use = 0;
+    }
+}
+
 __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh, DWORD sizeLow,
                                                 const WCHAR_t* name)
 {
-    (void)hFile;
     (void)sec;
-    (void)name;
-    if (g_filemapping_count >= DUETOS_FILEMAPPING_MAX)
+    /* Enforce W^X: reject executable section protections (matches
+     * DoVirtualAlloc W^X policy and tells callers like Rust memmap2 that
+     * execute-mapped views are not permitted). */
+    const DWORD base_prot = protect & 0xFFu;
+    if (base_prot == 0x10u || base_prot == 0x20u || base_prot == 0x40u || base_prot == 0x80u)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
         return (HANDLE)0;
+    }
+
+    int slot = -1;
+    for (int i = 0; i < DUETOS_FILEMAPPING_MAX; ++i)
+    {
+        if (!g_filemappings[i].in_use)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+
     unsigned long long total = ((unsigned long long)sizeHigh << 32) | sizeLow;
-    if (total == 0)
-        total = 0x1000; /* default 4K if caller passed 0 */
-    /* Cap at the per-process heap budget. The Win32 heap in v0 is
-     * 16 pages = 64 KiB total, so any single allocation has to
-     * leave room for the heap header and the slab's own footer.
-     * Cap at 32 KiB so a follow-up alloc within the same process
-     * still has room — that's enough for ipc_smoke (which just
-     * probes the round-trip) and most caller workflows that do
-     * one mapping at a time. Real cross-process shared memory
-     * needs a SYS_VM_* path; deferred. */
-    const unsigned long long kMappingMaxBytes = 0x8000ULL;
+    const unsigned long long fh_raw = (unsigned long long)(UINT_PTR)hFile;
+    const int is_file_backed =
+        (hFile != (HANDLE)0 && hFile != (HANDLE)(long long)-1 && kernel32_is_file_handle(fh_raw));
+    unsigned long long file_bytes = 0;
+
+    if (is_file_backed)
+    {
+        /* Reject PAGE_READWRITE on handles opened read-only. */
+        if (base_prot == 0x04u /* PAGE_READWRITE */)
+        {
+            int midx = file_meta_find(hFile);
+            if (midx >= 0)
+            {
+                const DWORD acc = g_file_meta[midx].desired_access;
+                /* GENERIC_WRITE (0x40000000) | GENERIC_ALL (0x10000000) |
+                 * MAXIMUM_ALLOWED (0x02000000) | FILE_WRITE_DATA (0x0002). */
+                if ((acc & 0x52000002u) == 0u)
+                {
+                    SetLastError(ERROR_ACCESS_DENIED);
+                    return (HANDLE)0;
+                }
+            }
+        }
+        long long fsize = 0;
+        long long fstat_rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(fstat_rv)
+                         : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"((long long)fh_raw), "S"((long long)&fsize)
+                         : "memory");
+        if (fstat_rv != 0 || fsize < 0)
+        {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return (HANDLE)0;
+        }
+        file_bytes = (unsigned long long)fsize;
+        if (total == 0)
+        {
+            if (file_bytes == 0)
+            {
+                /* Windows refuses CreateFileMapping with size=0 on a 0-byte file. */
+                SetLastError(1006 /* ERROR_FILE_INVALID */);
+                return (HANDLE)0;
+            }
+            total = file_bytes;
+        }
+    }
+    else if (total == 0)
+    {
+        total = 0x1000ULL;
+    }
+
+    /* Cap single mapping at 4 MiB so large files cleanly fail and fall back to
+     * ReadFile instead of exhausting the process frame budget. */
+    const unsigned long long kMappingMaxBytes = 0x400000ULL;
     if (total > kMappingMaxBytes)
-        total = kMappingMaxBytes;
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)total)
-                     : "memory");
-    if (rv == 0)
+    {
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
         return (HANDLE)0;
-    int slot = g_filemapping_count++;
-    g_filemappings[slot].size = (DWORD)total;
+    }
+    const unsigned long long alloc_size = (total + 0xFFFULL) & ~0xFFFULL;
+    void* mem = VirtualAlloc((void*)0, alloc_size, 0x3000u /* MEM_COMMIT | MEM_RESERVE */, 0x04u /* PAGE_READWRITE */);
+    if (mem == (void*)0)
+    {
+        SetLastError(8 /* ERROR_NOT_ENOUGH_MEMORY */);
+        return (HANDLE)0;
+    }
+
+    if (is_file_backed && file_bytes > 0)
+    {
+        long long saved_pos = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(saved_pos)
+                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
+                           "d"((long long)1) /* SEEK_CUR */
+                         : "memory");
+        long long seek0 = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(seek0)
+                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"((long long)0),
+                           "d"((long long)0) /* SEEK_SET */
+                         : "memory");
+        unsigned long long want = (file_bytes < total) ? file_bytes : total;
+        unsigned long long got = 0;
+        unsigned char* dst = (unsigned char*)mem;
+        while (got < want)
+        {
+            unsigned long long chunk = want - got;
+            if (chunk > 0x10000ULL)
+                chunk = 0x10000ULL;
+            long long rrv = 0;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rrv)
+                             : "a"((long long)21) /* SYS_FILE_READ */, "D"((long long)fh_raw),
+                               "S"((long long)(dst + got)), "d"((long long)chunk)
+                             : "memory");
+            if (rrv <= 0)
+                break;
+            got += (unsigned long long)rrv;
+        }
+        if (saved_pos >= 0)
+        {
+            long long restore_rv = 0;
+            __asm__ volatile("int $0x80"
+                             : "=a"(restore_rv)
+                             : "a"((long long)23) /* SYS_FILE_SEEK */, "D"((long long)fh_raw), "S"(saved_pos),
+                               "d"((long long)0) /* SEEK_SET */
+                             : "memory");
+            (void)restore_rv;
+        }
+        (void)seek0;
+    }
+
+    if ((protect & 0xFFu) == 0x02u /* PAGE_READONLY */)
+    {
+        DWORD old_prot = 0;
+        (void)VirtualProtect(mem, alloc_size, 0x02u /* PAGE_READONLY */, &old_prot);
+    }
+
+    g_filemappings[slot].in_use = 1;
+    g_filemappings[slot].handle_refs = 1;
+    g_filemappings[slot].view_refs = 0;
+    g_filemappings[slot].size = total;
+    g_filemappings[slot].alloc_size = alloc_size;
     g_filemappings[slot].protect = protect;
-    g_filemappings[slot].base = (void*)rv;
-    /* Capture the name (low-byte UTF-16 strip) so OpenFileMappingW
-     * can find the same mapping by name later. The slot is
-     * process-local; cross-process named-shm semantics are deferred
-     * (would need a kernel-side named-section table). */
+    g_filemappings[slot].base = mem;
     int ni = 0;
     if (name != (const WCHAR_t*)0)
     {
@@ -154,11 +332,6 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
     (void)inherit;
     if (name == (const WCHAR_t*)0)
         return (HANDLE)0;
-    /* UTF-16 → ASCII low-byte strip into a local scratch, then
-     * scan the per-process mapping table for a matching name.
-     * Cross-process lookup requires a kernel-mediated named-
-     * section registry; this v0 path covers the common in-
-     * process pattern (CreateFileMappingW → OpenFileMappingW). */
     char abuf[64];
     int i = 0;
     while (i < 63 && name[i] != 0)
@@ -169,10 +342,13 @@ __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const
     abuf[i] = 0;
     if (abuf[0] == 0)
         return (HANDLE)0;
-    for (int s = 0; s < g_filemapping_count; ++s)
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
     {
-        if (dfm_name_eq(g_filemappings[s].name, abuf))
+        if (g_filemappings[s].in_use && dfm_name_eq(g_filemappings[s].name, abuf))
+        {
+            g_filemappings[s].handle_refs += 1;
             return (HANDLE)(unsigned long long)(0x6000 + s);
+        }
     }
     return (HANDLE)0;
 }
@@ -181,20 +357,39 @@ __declspec(dllexport) void* MapViewOfFile(HANDLE h, DWORD desired, DWORD offHigh
                                           unsigned long long bytes)
 {
     (void)desired;
-    (void)offHigh;
-    (void)offLow;
     (void)bytes;
     unsigned long long handle_v = (unsigned long long)h;
     if (handle_v < 0x6000 || handle_v >= 0x6000 + DUETOS_FILEMAPPING_MAX)
         return (void*)0;
     int slot = (int)(handle_v - 0x6000);
-    return g_filemappings[slot].base;
+    if (!g_filemappings[slot].in_use || g_filemappings[slot].base == (void*)0)
+        return (void*)0;
+    unsigned long long offset = ((unsigned long long)offHigh << 32) | offLow;
+    if (offset > g_filemappings[slot].alloc_size)
+        return (void*)0;
+    g_filemappings[slot].view_refs += 1;
+    return (void*)((unsigned char*)g_filemappings[slot].base + offset);
 }
 
 __declspec(dllexport) BOOL UnmapViewOfFile(const void* base)
 {
-    (void)base;
-    /* Page is freed when CloseHandle of the mapping is called. */
+    if (base == (const void*)0)
+        return 0;
+    unsigned long long addr = (unsigned long long)(UINT_PTR)base;
+    for (int s = 0; s < DUETOS_FILEMAPPING_MAX; ++s)
+    {
+        if (!g_filemappings[s].in_use || g_filemappings[s].base == (void*)0)
+            continue;
+        unsigned long long lo = (unsigned long long)(UINT_PTR)g_filemappings[s].base;
+        unsigned long long hi = lo + g_filemappings[s].alloc_size;
+        if (addr >= lo && addr < hi)
+        {
+            if (g_filemappings[s].view_refs > 0)
+                g_filemappings[s].view_refs -= 1;
+            dfm_maybe_release(s);
+            return 1;
+        }
+    }
     return 1;
 }
 
@@ -1285,7 +1480,9 @@ __declspec(dllexport) DWORD GetProcessHeaps(DWORD count, HANDLE* heaps)
     return 1;
 }
 
-/* DuplicateHandle — for v0 we just alias the source. */
+/* DuplicateHandle — refcount intra-process duplicates of tracked file
+ * handles and file-mapping handles so closing one alias does not close
+ * the underlying kernel handle while another owner still holds it. */
 __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE dst_proc, HANDLE* dst, DWORD access,
                                            BOOL inherit, DWORD opts)
 {
@@ -1293,9 +1490,41 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
     (void)dst_proc;
     (void)access;
     (void)inherit;
-    (void)opts;
     if (dst == (HANDLE*)0)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    const int close_source = (opts & 0x1u /* DUPLICATE_CLOSE_SOURCE */) != 0;
+    const unsigned long long src_raw = (unsigned long long)(UINT_PTR)src;
+    if (!close_source)
+    {
+        if (src_raw >= 0x6000ULL && src_raw < 0x6000ULL + DUETOS_FILEMAPPING_MAX)
+        {
+            int slot = (int)(src_raw - 0x6000ULL);
+            if (!g_filemappings[slot].in_use)
+            {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            g_filemappings[slot].handle_refs += 1;
+        }
+        else if (kernel32_is_file_handle(src_raw))
+        {
+            int midx = file_meta_find(src);
+            if (midx >= 0)
+            {
+                g_file_meta[midx].refs += 1;
+            }
+            else
+            {
+                file_meta_record(src, 0x80000000u /* GENERIC_READ */);
+                midx = file_meta_find(src);
+                if (midx >= 0)
+                    g_file_meta[midx].refs += 1;
+            }
+        }
+    }
     *dst = src;
     return 1;
 }
@@ -1359,17 +1588,34 @@ __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, voi
 /* GetFileInformationByHandle — fill BY_HANDLE_FILE_INFORMATION. */
 __declspec(dllexport) BOOL GetFileInformationByHandle(HANDLE f, void* info)
 {
-    (void)f;
     if (info == (void*)0)
         return 0;
+    long long size = 0;
+    long long rv = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)24) /* SYS_FILE_FSTAT */, "D"((long long)f), "S"((long long)&size)
+                     : "memory");
+    if (rv != 0)
+        size = 0;
     /* 4 (attrs) + 24 (3 FILETIMEs) + 4 (volSerial) + 4 (sizeHi) +
      * 4 (sizeLo) + 4 (numLinks) + 4+4 (fileIdx). 52 bytes. */
     unsigned char* b = (unsigned char*)info;
     for (int i = 0; i < 52; ++i)
         b[i] = 0;
-    *(DWORD*)(b + 0) = 0x80;        /* FILE_ATTRIBUTE_NORMAL */
+    *(DWORD*)(b + 0) = 0x80; /* FILE_ATTRIBUTE_NORMAL */
+    /* 2026-01-01T00:00:00Z FILETIME (0x01DC7AD0A8000000ULL). */
+    *(DWORD*)(b + 4) = 0xA8000000u;
+    *(DWORD*)(b + 8) = 0x01DC7AD0u;
+    *(DWORD*)(b + 12) = 0xA8000000u;
+    *(DWORD*)(b + 16) = 0x01DC7AD0u;
+    *(DWORD*)(b + 20) = 0xA8000000u;
+    *(DWORD*)(b + 24) = 0x01DC7AD0u;
     *(DWORD*)(b + 28) = 0xCAFEBABE; /* volSerial */
-    *(DWORD*)(b + 40) = 1;          /* numLinks */
+    *(DWORD*)(b + 32) = (DWORD)((unsigned long long)size >> 32);
+    *(DWORD*)(b + 36) = (DWORD)((unsigned long long)size & 0xFFFFFFFFu);
+    *(DWORD*)(b + 40) = 1; /* numLinks */
+    *(DWORD*)(b + 48) = (DWORD)((unsigned long long)f & 0xFFFFFFFFu);
     return 1;
 }
 
@@ -1817,25 +2063,45 @@ __declspec(dllexport) DWORD GetProfileStringA(const char* section, const char* k
 __declspec(dllexport) DWORD GetFullPathNameW(const wchar_t16* lpFileName, DWORD nBufferLength, wchar_t16* lpBuffer,
                                              wchar_t16** lpFilePart)
 {
-    (void)lpFilePart;
-    if (lpFileName == (const WCHAR_t*)0 || lpBuffer == (wchar_t16*)0)
+    if (lpFileName == (const WCHAR_t*)0)
         return 0;
     int srclen = 0;
     while (lpFileName[srclen] != 0)
         ++srclen;
-    int add_drive = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/')) ? 2 : 0;
-    DWORD needed = (DWORD)(srclen + 1 + add_drive);
-    if (needed > nBufferLength)
+    const int has_drive =
+        (srclen >= 2 &&
+         ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')) &&
+         lpFileName[1] == ':');
+    const int starts_sep = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/'));
+    const int prefix_len = has_drive ? 0 : (starts_sep ? 2 : 3);
+    DWORD needed = (DWORD)(srclen + 1 + prefix_len);
+    if (lpBuffer == (wchar_t16*)0 || needed > nBufferLength)
         return needed;
     int j = 0;
-    if (add_drive)
+    if (prefix_len >= 2)
     {
-        lpBuffer[j++] = 'C';
+        lpBuffer[j++] = 'X';
         lpBuffer[j++] = ':';
+        if (prefix_len == 3)
+            lpBuffer[j++] = '\\';
     }
+    int last_sep = (prefix_len > 0) ? (j - 1) : -1;
     for (int i = 0; i < srclen; ++i)
+    {
+        if (lpFileName[i] == '\\' || lpFileName[i] == '/')
+            last_sep = j;
+        else if (has_drive && i == 1 && lpFileName[1] == ':')
+            last_sep = j;
         lpBuffer[j++] = lpFileName[i];
+    }
     lpBuffer[j] = 0;
+    if (lpFilePart != (wchar_t16**)0)
+    {
+        if (last_sep >= 0 && lpBuffer[last_sep + 1] != 0)
+            *lpFilePart = lpBuffer + last_sep + 1;
+        else
+            *lpFilePart = (wchar_t16*)0;
+    }
     return (DWORD)j;
 }
 
@@ -2132,36 +2398,104 @@ __declspec(dllexport) BOOL GetStringTypeExW(unsigned long Locale, DWORD dwInfoTy
     return GetStringTypeW(dwInfoType, lpSrcStr, cchSrc, lpCharType);
 }
 
-/* FormatMessageW — canned messages for FORMAT_MESSAGE_FROM_SYSTEM
- * with a few common error codes. Fully real localisation /
- * inserts deferred until we have a real ntdll error table. */
-__declspec(dllexport) DWORD FormatMessageW(DWORD dwFlags, const void* lpSource, DWORD dwMessageId, DWORD dwLanguageId,
-                                           wchar_t16* lpBuffer, DWORD nSize, void* Arguments)
+#define FORMAT_MESSAGE_ALLOCATE_BUFFER 0x00000100u
+
+static const wchar_t16* LookupFormatMessageText(DWORD dwMessageId)
 {
-    (void)dwFlags;
-    (void)lpSource;
-    (void)dwLanguageId;
-    (void)Arguments;
-    if (lpBuffer == (wchar_t16*)0 || nSize == 0)
-        return 0;
     static const wchar_t16 kOk[] = {'T', 'h', 'e', ' ', 'o', 'p', 'e', 'r', 'a', 't', 'i', 'o', 'n',
                                     ' ', 'c', 'o', 'm', 'p', 'l', 'e', 't', 'e', 'd', ' ', 's', 'u',
                                     'c', 'c', 'e', 's', 's', 'f', 'u', 'l', 'l', 'y', '.', 0};
-    static const wchar_t16 kGen[] = {'G', 'e', 'n', 'e', 'r', 'i', 'c', ' ', 'f', 'a', 'i', 'l', 'u', 'r', 'e', '.', 0};
+    static const wchar_t16 kFileNotFound[] = {'T', 'h', 'e', ' ', 's', 'y', 's', 't', 'e', 'm', ' ', 'c', 'a', 'n', 'n',
+                                              'o', 't', ' ', 'f', 'i', 'n', 'd', ' ', 't', 'h', 'e', ' ', 'f', 'i', 'l',
+                                              'e', ' ', 's', 'p', 'e', 'c', 'i', 'f', 'i', 'e', 'd', '.', 0};
     static const wchar_t16 kNotFound[] = {'T', 'h', 'e', ' ', 's', 'y', 's', 't', 'e', 'm', ' ',
                                           'c', 'a', 'n', 'n', 'o', 't', ' ', 'f', 'i', 'n', 'd',
                                           ' ', 't', 'h', 'e', ' ', 'p', 'a', 't', 'h', '.', 0};
-    const wchar_t16* msg;
+    static const wchar_t16 kAccessDenied[] = {'A', 'c', 'c', 'e', 's', 's', ' ', 'i', 's',
+                                              ' ', 'd', 'e', 'n', 'i', 'e', 'd', '.', 0};
+    static const wchar_t16 kGen[] = {'E', 'r', 'r', 'o', 'r', ' ', '(', 'g', 'e', 'n', 'e', 'r', 'i',
+                                     'c', ' ', 'f', 'a', 'i', 'l', 'u', 'r', 'e', ')', '.', 0};
     if (dwMessageId == 0)
-        msg = kOk;
-    else if (dwMessageId == 3)
-        msg = kNotFound; /* ERROR_PATH_NOT_FOUND */
-    else
-        msg = kGen;
+        return kOk;
+    if (dwMessageId == 2)
+        return kFileNotFound; /* ERROR_FILE_NOT_FOUND */
+    if (dwMessageId == 3)
+        return kNotFound; /* ERROR_PATH_NOT_FOUND */
+    if (dwMessageId == 5)
+        return kAccessDenied; /* ERROR_ACCESS_DENIED */
+    return kGen;
+}
+
+/* FormatMessageW / FormatMessageA — canned messages for
+ * FORMAT_MESSAGE_FROM_SYSTEM with optional FORMAT_MESSAGE_ALLOCATE_BUFFER. */
+__declspec(dllexport) DWORD FormatMessageW(DWORD dwFlags, const void* lpSource, DWORD dwMessageId, DWORD dwLanguageId,
+                                           wchar_t16* lpBuffer, DWORD nSize, void* Arguments)
+{
+    (void)lpSource;
+    (void)dwLanguageId;
+    (void)Arguments;
+    if (lpBuffer == (wchar_t16*)0)
+        return 0;
+    const wchar_t16* msg = LookupFormatMessageText(dwMessageId);
+    DWORD len = 0;
+    while (msg[len] != 0)
+        ++len;
+
+    if ((dwFlags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0)
+    {
+        DWORD chars = (nSize > len + 1) ? nSize : (len + 1);
+        wchar_t16* alloc_buf = (wchar_t16*)LocalAlloc(0, (SIZE_T)chars * sizeof(wchar_t16));
+        if (alloc_buf == (wchar_t16*)0)
+            return 0;
+        for (DWORD i = 0; i <= len; ++i)
+            alloc_buf[i] = msg[i];
+        *(wchar_t16**)lpBuffer = alloc_buf;
+        return len;
+    }
+
+    if (nSize == 0)
+        return 0;
     DWORD i = 0;
     while (msg[i] != 0 && i < nSize - 1)
     {
         lpBuffer[i] = msg[i];
+        ++i;
+    }
+    lpBuffer[i] = 0;
+    return i;
+}
+
+__declspec(dllexport) DWORD FormatMessageA(DWORD dwFlags, const void* lpSource, DWORD dwMessageId, DWORD dwLanguageId,
+                                           char* lpBuffer, DWORD nSize, void* Arguments)
+{
+    (void)lpSource;
+    (void)dwLanguageId;
+    (void)Arguments;
+    if (lpBuffer == (char*)0)
+        return 0;
+    const wchar_t16* msg = LookupFormatMessageText(dwMessageId);
+    DWORD len = 0;
+    while (msg[len] != 0)
+        ++len;
+
+    if ((dwFlags & FORMAT_MESSAGE_ALLOCATE_BUFFER) != 0)
+    {
+        DWORD chars = (nSize > len + 1) ? nSize : (len + 1);
+        char* alloc_buf = (char*)LocalAlloc(0, (SIZE_T)chars);
+        if (alloc_buf == (char*)0)
+            return 0;
+        for (DWORD i = 0; i <= len; ++i)
+            alloc_buf[i] = (char)(msg[i] & 0xFF);
+        *(char**)lpBuffer = alloc_buf;
+        return len;
+    }
+
+    if (nSize == 0)
+        return 0;
+    DWORD i = 0;
+    while (msg[i] != 0 && i < nSize - 1)
+    {
+        lpBuffer[i] = (char)(msg[i] & 0xFF);
         ++i;
     }
     lpBuffer[i] = 0;
@@ -2310,14 +2644,29 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
                 (void)seek_rv;
             }
         }
-        long long rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)43), /* SYS_FILE_WRITE */
-                           "D"((long long)h_raw), "S"((long long)buf), "d"((long long)n)
-                         : "memory");
-        const int ok = (rv >= 0 && (unsigned long long)rv != ~0ULL);
-        const DWORD bytes = ok ? (DWORD)rv : 0;
+        const unsigned char* src_bytes = (const unsigned char*)buf;
+        DWORD total_written = 0;
+        int ok = 1;
+        while (total_written < n)
+        {
+            DWORD chunk = n - total_written;
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)43), /* SYS_FILE_WRITE */
+                               "D"((long long)h_raw), "S"((long long)(src_bytes + total_written)), "d"((long long)chunk)
+                             : "memory");
+            if (rv < 0 || (unsigned long long)rv == ~0ULL)
+            {
+                if (total_written == 0)
+                    ok = 0;
+                break;
+            }
+            if (rv == 0)
+                break;
+            total_written += (DWORD)rv;
+        }
+        const DWORD bytes = ok ? total_written : 0;
         if (lpWritten != (DWORD*)0)
             *lpWritten = bytes;
         if (lpOverlapped != (void*)0)
@@ -2416,13 +2765,54 @@ __declspec(dllexport) BOOL WriteConsoleW(HANDLE hConsole, const wchar_t16* buf, 
  * handling, sharing the console-input byte carry with
  * ReadConsoleInput. */
 
+static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
+{
+    const unsigned long long handle_v = (unsigned long long)(UINT_PTR)h;
+    if (handle_v >= 0x6000ULL && handle_v < 0x6000ULL + DUETOS_FILEMAPPING_MAX)
+    {
+        int slot = (int)(handle_v - 0x6000ULL);
+        if (!g_filemappings[slot].in_use)
+        {
+            SetLastError(ERROR_INVALID_HANDLE);
+            *out_ok = 0;
+            return 1;
+        }
+        if (g_filemappings[slot].handle_refs > 0)
+            g_filemappings[slot].handle_refs -= 1;
+        dfm_maybe_release(slot);
+        *out_ok = 1;
+        return 1;
+    }
+    if (kernel32_is_file_handle(handle_v))
+    {
+        int midx = file_meta_find(h);
+        if (midx >= 0)
+        {
+            if (g_file_meta[midx].refs > 1)
+            {
+                g_file_meta[midx].refs -= 1;
+                *out_ok = 1;
+                return 1;
+            }
+            g_file_meta[midx].in_use = 0;
+            g_file_meta[midx].handle = (HANDLE)0;
+            g_file_meta[midx].desired_access = 0;
+            g_file_meta[midx].refs = 0;
+        }
+    }
+    return 0;
+}
+
 __declspec(dllexport) BOOL CloseHandle(HANDLE h)
 {
+    BOOL local_ok = 0;
+    if (kernel32_try_close_local(h, &local_ok))
+        return local_ok;
     const NTSTATUS status = NtClose(h);
     return status == STATUS_SUCCESS ? 1 : kernel32_job_fail(status);
 }
 
-static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition)
+static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive)
 {
     if (path_len == 0)
     {
@@ -2446,6 +2836,15 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         return (HANDLE)rv_pipe;
     }
 
+    char disk_path[300];
+    int disk_len = 0;
+    if (path[0] != '/')
+        disk_len = kernel32_make_disk0_fallback(path, path_len, disk_path, (int)sizeof(disk_path));
+    else if (had_c_drive && path_len > 1)
+        disk_len = kernel32_make_disk0_fallback(path + 1, path_len - 1, disk_path, (int)sizeof(disk_path));
+    const char* active_path = (disk_len > 0 && !had_c_drive) ? disk_path : path;
+    int active_len = (disk_len > 0 && !had_c_drive) ? disk_len : path_len;
+
     long long opened = -1;
     /* Every disposition probes once so CREATE_NEW can distinguish an
      * existing target and the create-or-open variants can report it. */
@@ -2456,6 +2855,19 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
                          : "a"((long long)20), /* SYS_FILE_OPEN */
                            "D"((long long)path), "S"((long long)path_len)
                          : "memory");
+        if (opened != -1)
+        {
+            active_path = path;
+            active_len = path_len;
+        }
+        else if (disk_len > 0)
+        {
+            __asm__ volatile("int $0x80"
+                             : "=a"(opened)
+                             : "a"((long long)20), /* SYS_FILE_OPEN */
+                               "D"((long long)disk_path), "S"((long long)disk_len)
+                             : "memory");
+        }
         if (disposition == 1UL && opened != -1) /* CREATE_NEW */
         {
             (void)NtClose((HANDLE)opened);
@@ -2495,7 +2907,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         __asm__ volatile("int $0x80"
                          : "=a"(unlink_status)
                          : "a"((long long)143), /* SYS_FILE_UNLINK */
-                           "D"((long long)path), "S"((long long)path_len)
+                           "D"((long long)active_path), "S"((long long)active_len)
                          : "memory");
         if (unlink_status != 0)
         {
@@ -2509,7 +2921,7 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     __asm__ volatile("int $0x80"
                      : "=a"(created)
                      : "a"((long long)44), /* SYS_FILE_CREATE */
-                       "D"((long long)path), "S"((long long)path_len), "d"((long long)0), "r"(init_len)
+                       "D"((long long)active_path), "S"((long long)active_len), "d"((long long)0), "r"(init_len)
                      : "memory");
     if (created == -1)
     {
@@ -2521,11 +2933,60 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
     return (HANDLE)created;
 }
 
+static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap, int* out_c_drive)
+{
+    int i = 0;
+    int j = 0;
+    *out_c_drive = 0;
+    /* Strip Win32 extended-length prefix ("\\?\" or "//?/"). Preserve "\\.\" for pipes. */
+    if ((raw[0] == '\\' || raw[0] == '/') && (raw[1] == '\\' || raw[1] == '/') && raw[2] == '?' &&
+        (raw[3] == '\\' || raw[3] == '/'))
+    {
+        i = 4;
+    }
+    if (raw[i] != '\0' && raw[i + 1] == ':')
+    {
+        const char d = raw[i];
+        if (d == 'X' || d == 'x')
+        {
+            static const char kDisk[] = "/disk/0";
+            if (7 >= out_cap)
+                return -1;
+            for (int k = 0; k < 7; ++k)
+                out[j++] = kDisk[k];
+            i += 2;
+            if (raw[i] != '\0' && raw[i] != '\\' && raw[i] != '/')
+            {
+                if (j + 1 >= out_cap)
+                    return -1;
+                out[j++] = '/';
+            }
+        }
+        else if (d == 'C' || d == 'c')
+        {
+            *out_c_drive = 1;
+            i += 2;
+        }
+        else if ((d >= 'A' && d <= 'Z') || (d >= 'a' && d <= 'z'))
+        {
+            i += 2;
+        }
+    }
+    while (j < out_cap - 1 && raw[i] != '\0')
+    {
+        const char c = raw[i++];
+        out[j++] = (c == '\\') ? '/' : c;
+    }
+    if (raw[i] != '\0')
+        return -1;
+    out[j] = '\0';
+    return j;
+}
+
 __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    (void)dwDesiredAccess;
     (void)dwShareMode;
     (void)lpSecurityAttributes;
     (void)dwFlagsAndAttributes;
@@ -2537,23 +2998,17 @@ __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesired
     }
 
     char ascii[256];
-    int i = 0;
-    int j = 0;
-    if (lpFileName[0] != 0 && lpFileName[1] == ':' &&
-        ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')))
-        i = 2;
-    while (j < 255 && lpFileName[i] != 0)
-    {
-        const char c = lpFileName[i++];
-        ascii[j++] = (c == '\\') ? '/' : c;
-    }
-    if (lpFileName[i] != 0)
+    int had_c_drive = 0;
+    const int j = win32_normalize_create_path_a(lpFileName, ascii, (int)sizeof(ascii), &had_c_drive);
+    if (j < 0)
     {
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return (HANDLE)(long long)-1;
     }
-    ascii[j] = '\0';
-    return win32_create_file_normalized(ascii, j, dwCreationDisposition);
+    HANDLE h = win32_create_file_normalized(ascii, j, dwCreationDisposition, had_c_drive);
+    if (h != (HANDLE)(long long)-1)
+        file_meta_record(h, dwDesiredAccess);
+    return h;
 }
 
 /* CreateFileW — UTF-16-to-ASCII facade over the same native open/create
@@ -2562,35 +3017,27 @@ __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDe
                                          void* lpSecurityAttributes, DWORD dwCreationDisposition,
                                          DWORD dwFlagsAndAttributes, HANDLE hTemplateFile)
 {
-    (void)dwDesiredAccess;
-    (void)dwShareMode;
-    (void)lpSecurityAttributes;
-    (void)dwFlagsAndAttributes;
-    (void)hTemplateFile;
     if (lpFileName == (const WCHAR_t*)0)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return (HANDLE)(long long)-1;
     }
 
-    char ascii[256];
+    char raw_ascii[256];
     int i = 0;
-    int j = 0;
-    if (lpFileName[0] != 0 && lpFileName[1] == ':' &&
-        ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')))
-        i = 2;
-    while (j < 255 && lpFileName[i] != 0)
+    while (i < 255 && lpFileName[i] != 0)
     {
-        const char c = (char)(lpFileName[i++] & 0xFF);
-        ascii[j++] = (c == '\\') ? '/' : c;
+        raw_ascii[i] = (char)(lpFileName[i] & 0xFF);
+        ++i;
     }
     if (lpFileName[i] != 0)
     {
         SetLastError(ERROR_FILENAME_EXCED_RANGE);
         return (HANDLE)(long long)-1;
     }
-    ascii[j] = '\0';
-    return win32_create_file_normalized(ascii, j, dwCreationDisposition);
+    raw_ascii[i] = '\0';
+    return CreateFileA(raw_ascii, dwDesiredAccess, dwShareMode, lpSecurityAttributes, dwCreationDisposition,
+                       dwFlagsAndAttributes, hTemplateFile);
 }
 
 __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpRead, void* lpOverlapped)
@@ -2648,14 +3095,44 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
             (void)seek_rv;
         }
     }
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)21), /* SYS_FILE_READ */
-                       "D"((long long)h_raw), "S"((long long)buf), "d"((long long)count)
-                     : "memory");
-    const int ok = (rv >= 0);
-    const DWORD bytes = ok ? (DWORD)rv : 0;
+    int ok = 1;
+    DWORD bytes = 0;
+    if (kernel32_is_file_handle(h_raw))
+    {
+        unsigned char* dst_bytes = (unsigned char*)buf;
+        DWORD total_read = 0;
+        while (total_read < count)
+        {
+            DWORD chunk = count - total_read;
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)21), /* SYS_FILE_READ */
+                               "D"((long long)h_raw), "S"((long long)(dst_bytes + total_read)), "d"((long long)chunk)
+                             : "memory");
+            if (rv < 0)
+            {
+                if (total_read == 0)
+                    ok = 0;
+                break;
+            }
+            if (rv == 0)
+                break;
+            total_read += (DWORD)rv;
+        }
+        bytes = ok ? total_read : 0;
+    }
+    else
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)21), /* SYS_FILE_READ */
+                           "D"((long long)h_raw), "S"((long long)buf), "d"((long long)count)
+                         : "memory");
+        ok = (rv >= 0);
+        bytes = ok ? (DWORD)rv : 0;
+    }
     if (lpRead != (DWORD*)0)
         *lpRead = bytes;
     if (lpOverlapped != (void*)0)
@@ -2670,6 +3147,35 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
         }
     }
     return ok ? 1 : 0;
+}
+
+__declspec(dllexport) DWORD SetFilePointer(HANDLE h, LONG lDistanceToMove, LONG* lpDistanceToMoveHigh,
+                                           DWORD dwMoveMethod)
+{
+    long long dist;
+    if (lpDistanceToMoveHigh != (LONG*)0)
+    {
+        dist = ((long long)(*lpDistanceToMoveHigh) << 32) | (unsigned long long)(unsigned int)lDistanceToMove;
+    }
+    else
+    {
+        dist = (long long)(int)lDistanceToMove;
+    }
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)23), /* SYS_FILE_SEEK */
+                       "D"((long long)h), "S"(dist), "d"((long long)dwMoveMethod)
+                     : "memory");
+    if (rv < 0)
+    {
+        SetLastError(131 /* ERROR_NEGATIVE_SEEK */);
+        return 0xFFFFFFFFu; /* INVALID_SET_FILE_POINTER */
+    }
+    if (lpDistanceToMoveHigh != (LONG*)0)
+        *lpDistanceToMoveHigh = (LONG)((unsigned long long)rv >> 32);
+    SetLastError(0);
+    return (DWORD)((unsigned long long)rv & 0xFFFFFFFFULL);
 }
 
 __declspec(dllexport) BOOL SetFilePointerEx(HANDLE h, long long liDistance, long long* lpNewPosition,
@@ -2715,4 +3221,66 @@ __declspec(dllexport) DWORD GetFileSize(HANDLE h, DWORD* lpFileSizeHigh)
     if (lpFileSizeHigh != (DWORD*)0)
         *lpFileSizeHigh = (DWORD)(size >> 32);
     return (DWORD)(size & 0xFFFFFFFFu);
+}
+
+__declspec(dllexport) DWORD GetFileType(HANDLE h)
+{
+    const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
+    if (h_raw == 0xFFFFFFF6ULL || h_raw == 0xFFFFFFF5ULL || h_raw == 0xFFFFFFF4ULL)
+        return 2; /* FILE_TYPE_CHAR */
+    if (h == DUETOS_PIPE_RD || h == DUETOS_PIPE_WR)
+        return 3; /* FILE_TYPE_PIPE */
+    if (kernel32_is_file_handle(h_raw))
+    {
+        /* Query inherited/pipe/file handle via SYS_FILE_FSTAT (24): files succeed, pipes fail -> check tag/type */
+        if (kernel32_is_live_file_handle(h))
+            return 1; /* FILE_TYPE_DISK */
+        return 3;
+    }
+    return 0; /* FILE_TYPE_UNKNOWN */
+}
+
+__declspec(dllexport) DWORD GetFinalPathNameByHandleW(HANDLE h, wchar_t16* lpszFilePath, DWORD cchFilePath,
+                                                      DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (!kernel32_is_live_file_handle(h))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    static const wchar_t16 kStubPath[] = {'\\', '\\', '?', '\\', 'C', ':', '\\', 'f', 'i', 'l', 'e', 0};
+    DWORD len = 11;
+    if (lpszFilePath == (wchar_t16*)0 || cchFilePath <= len)
+    {
+        if (lpszFilePath && cchFilePath > 0)
+            lpszFilePath[0] = 0;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return len + 1;
+    }
+    for (DWORD i = 0; i <= len; ++i)
+        lpszFilePath[i] = kStubPath[i];
+    return len;
+}
+
+typedef void (*FileIoCompletionRoutine_t)(DWORD dwErrorCode, DWORD dwNumberOfBytesTransfered, void* lpOverlapped);
+
+__declspec(dllexport) BOOL ReadFileEx(HANDLE hFile, void* lpBuffer, DWORD nNumberOfBytesToRead, void* lpOverlapped,
+                                      FileIoCompletionRoutine_t lpCompletionRoutine)
+{
+    DWORD bytes = 0;
+    BOOL ok = ReadFile(hFile, lpBuffer, nNumberOfBytesToRead, &bytes, lpOverlapped);
+    if (ok && lpCompletionRoutine != (FileIoCompletionRoutine_t)0)
+        lpCompletionRoutine(0, bytes, lpOverlapped);
+    return ok;
+}
+
+__declspec(dllexport) BOOL WriteFileEx(HANDLE hFile, const void* lpBuffer, DWORD nNumberOfBytesToWrite,
+                                       void* lpOverlapped, FileIoCompletionRoutine_t lpCompletionRoutine)
+{
+    DWORD bytes = 0;
+    BOOL ok = WriteFile(hFile, lpBuffer, nNumberOfBytesToWrite, &bytes, lpOverlapped);
+    if (ok && lpCompletionRoutine != (FileIoCompletionRoutine_t)0)
+        lpCompletionRoutine(0, bytes, lpOverlapped);
+    return ok;
 }

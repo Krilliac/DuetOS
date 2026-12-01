@@ -1543,6 +1543,39 @@ endif()
 add_host_test(wild_address)
 add_host_test(disk_path)
 add_host_test(createprocess_cmdline)
+target_sources(test_createprocess_cmdline PRIVATE "../../kernel/subsystems/win32/proc_env.cpp")
+
+add_host_test(crt_strftime)
+target_include_directories(test_crt_strftime PRIVATE "../..")
+
+# These kernel TUs mix pure decisions with hardware, the scheduler, and VM.
+# Compile the named production functions in hosted fixtures with controlled
+# dependencies. A top-level closing brace is flush left in the kernel style.
+function(host_kernel_function target source signature output)
+    set(path "${CMAKE_CURRENT_SOURCE_DIR}/../../kernel/${source}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+    file(READ "${path}" contents)
+    string(FIND "${contents}" "\n${signature}(" start)
+    if(start LESS 0)
+        message(FATAL_ERROR "Cannot find ${signature} in ${path}")
+    endif()
+    string(SUBSTRING "${contents}" ${start} -1 tail)
+    string(FIND "${tail}" "\n}" end)
+    if(end LESS 0)
+        message(FATAL_ERROR "Missing closing brace for ${signature} in ${path}")
+    endif()
+    math(EXPR length "${end} + 2")
+    string(SUBSTRING "${tail}" 0 ${length} body)
+    file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${output}.inc" CONTENT "${body}\n")
+    target_include_directories(test_${target} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+endfunction()
+
+add_host_test(fpu_task_area)
+host_kernel_function(fpu_task_area arch/x86_64/fpu.cpp "void FpuInitTaskArea" fpu_init_task_area)
+host_kernel_function(fpu_task_area sched/sched.cpp "bool AllocFpuState" alloc_fpu_state)
+
+add_host_test(sxs_reloc)
+host_kernel_function(sxs_reloc loader/sxs_dll.cpp "u64 MapAndAppend" sxs_map_and_append)
 add_host_test(fat32_write_bounds)
 add_host_test(fat32_geometry)
 add_host_test(owned_write_registry)
@@ -1612,6 +1645,9 @@ endif()
 # the directory-head bound, per-descriptor truncation, the all-zero
 # terminator, and every form the binder must refuse rather than trust.
 add_host_test(pe_delay_import)
+host_kernel_function(pe_delay_import loader/pe_loader.cpp "const char* BoundedCString" pe_bounded_cstring)
+host_kernel_function(pe_delay_import loader/pe_loader.cpp "u32 PeEnumImportDlls" pe_enum_import_dlls)
+host_kernel_function(pe_delay_import loader/pe_loader.cpp "bool PeImportsDll" pe_imports_dll)
 
 # Hosted PE32 / PE32+ parser contract (Roadmap T10-04): DOS/NT/OptionalHeader
 # validation, section-bounds and wrap rejection, data-directory bounds, EAT

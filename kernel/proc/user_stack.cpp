@@ -65,6 +65,28 @@ bool CommitOnePage(mm::AddressSpace* as, const mm::AddressSpaceReservationToken&
     return true;
 }
 
+/// Keep the current task's live TEB NT_TIB.StackLimit synced with the lowest
+/// committed stack page so MSVC/MinGW __chkstk probes cannot skip faulting
+/// pages on dynamic stack growth.
+void SyncTebStackLimit(mm::AddressSpace* as, u64 new_commit_lo)
+{
+    bool is_pe32 = false;
+    const u64 teb_va = sched::SchedCurrentUserTebVa(&is_pe32);
+    if (as == nullptr || teb_va == 0)
+    {
+        return;
+    }
+    if (is_pe32)
+    {
+        const u32 lim32 = static_cast<u32>(new_commit_lo);
+        (void)mm::AddressSpaceWriteUserMemory(as, teb_va + 0x08, &lim32, sizeof(lim32));
+    }
+    else
+    {
+        (void)mm::AddressSpaceWriteUserMemory(as, teb_va + 0x10, &new_commit_lo, sizeof(new_commit_lo));
+    }
+}
+
 } // namespace
 
 const char* UserStackFaultName(UserStackFault f)
@@ -114,6 +136,7 @@ UserStackFault UserStackServiceFault(u64 fault_va, u64 err_code, u64 rsp)
         if (!stack->guard_taken)
         {
             stack->guard_taken = true;
+            const u64 prev_commit_lo = stack->commit_lo;
             for (u64 va = stack->reserve_lo; va > stack->guard_lo; va -= kPageSize)
             {
                 const u64 page_va = va - kPageSize;
@@ -122,6 +145,10 @@ UserStackFault UserStackServiceFault(u64 fault_va, u64 err_code, u64 rsp)
                     break;
                 }
                 stack->commit_lo = page_va;
+            }
+            if (stack->commit_lo != prev_commit_lo)
+            {
+                SyncTebStackLimit(as, stack->commit_lo);
             }
         }
         return UserStackFault::Guard;
@@ -137,6 +164,7 @@ UserStackFault UserStackServiceFault(u64 fault_va, u64 err_code, u64 rsp)
         return UserStackFault::Failed;
     }
     stack->commit_lo = page_va;
+    SyncTebStackLimit(as, page_va);
 
     KLOG_DEBUG_V("mm/ustack", "stack grew to", page_va);
     return UserStackFault::Grew;
@@ -187,10 +215,15 @@ bool UserStackCommitRange(u64 lo, u64 hi)
         return false;
     }
 
+    const u64 prev_commit_lo = stack->commit_lo;
     for (u64 va = s.commit_lo - kPageSize; va >= lo_page; va -= kPageSize)
     {
         if (!CommitOnePage(as, token, va))
         {
+            if (stack->commit_lo != prev_commit_lo)
+            {
+                SyncTebStackLimit(as, stack->commit_lo);
+            }
             return false;
         }
         stack->commit_lo = va;
@@ -198,6 +231,10 @@ bool UserStackCommitRange(u64 lo, u64 hi)
         {
             break;
         }
+    }
+    if (stack->commit_lo != prev_commit_lo)
+    {
+        SyncTebStackLimit(as, stack->commit_lo);
     }
     return true;
 }

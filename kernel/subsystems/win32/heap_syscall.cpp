@@ -58,7 +58,7 @@ void DoHeapAlloc(arch::TrapFrame* frame)
     }
     else
     {
-        KLOG_DEBUG_V("win32/heap", "DoHeapAlloc: granted user VA", frame->rax);
+        KLOG_TRACE_V("win32/heap", "DoHeapAlloc: granted user VA", frame->rax);
     }
 }
 

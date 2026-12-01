@@ -21,7 +21,7 @@ inline void StoreLeU32(u8* dst, u32 value)
 }
 } // namespace
 
-void Win32ProcEnvPopulate(u8* proc_env_page, const char* program_name, u64 module_base)
+void Win32ProcEnvPopulate(u8* proc_env_page, const char* program_name, u64 module_base, const char* cmdline)
 {
     if (proc_env_page == nullptr)
         return;
@@ -31,132 +31,210 @@ void Win32ProcEnvPopulate(u8* proc_env_page, const char* program_name, u64 modul
     // leaving the rest at its incoming value.
     u8* const page = proc_env_page;
 
-    // EXE module base — what GetModuleHandleW(NULL) hands back.
-    // u64, little-endian. Read directly by the GetModuleHandleW
-    // stub; no syscall on the hot path.
     StoreLeU64(page + kProcEnvModuleBaseOff, module_base);
+    StoreLeU32(page + kProcEnvCommodeOff, 0);
+    StoreLeU32(page + kProcEnvFmodeOff, 0);
 
-    // argc = 1. Stored as a little-endian u32 at offset 0.
-    page[kProcEnvArgcOff + 0] = 0x01;
-    page[kProcEnvArgcOff + 1] = 0x00;
-    page[kProcEnvArgcOff + 2] = 0x00;
-    page[kProcEnvArgcOff + 3] = 0x00;
-
-    // argv = &proc_env_page[kProcEnvArgvArrayOff] expressed in
-    // user VA. Little-endian u64 at offset 0x08.
-    const u64 argv_user_va = kProcEnvVa + kProcEnvArgvArrayOff;
-    StoreLeU64(page + kProcEnvArgvPtrOff, argv_user_va);
-
-    // Copy program_name into the string area (offset 0x40). Cap
-    // at kProcEnvStringBudget - 1 to guarantee NUL termination.
-    // A null / empty name becomes "a.exe" — Windows convention
-    // for a program with no recorded argv[0].
     const char* name = (program_name != nullptr && program_name[0] != '\0') ? program_name : "a.exe";
     u64 copied = 0;
-    while (copied + 1 < kProcEnvStringBudget)
+    while (copied + 1 < kProcEnvStringBudget && name[copied] != '\0')
     {
-        const char c = name[copied];
-        if (c == '\0')
-            break;
-        page[kProcEnvStringOff + copied] = static_cast<u8>(c);
+        page[kProcEnvStringOff + copied] = static_cast<u8>(name[copied]);
         ++copied;
     }
     page[kProcEnvStringOff + copied] = 0;
 
-    // argv[0] = &proc_env_page[kProcEnvStringOff] in user VA.
-    const u64 argv0_user_va = kProcEnvVa + kProcEnvStringOff;
-    StoreLeU64(page + kProcEnvArgvArrayOff, argv0_user_va);
-    // argv[1] = NULL — already zero, but set explicitly so the
-    // contract is visible in the page dump. Any callers that
-    // walk argv until NULL (Win32 CRT + most Unix main())
-    // stop here.
-    StoreLeU64(page + kProcEnvArgvArrayOff + 8, 0);
+    const char* cmd_src = (cmdline != nullptr && cmdline[0] != '\0') ? cmdline : name;
+    u64 cmd_len = 0;
+    while (cmd_src[cmd_len] != '\0')
+        ++cmd_len;
 
-    // Wide + ANSI command line. Both forms hold just the
-    // program name; multi-arg cmdlines arrive when a real spawn
-    // API plumbs argv through. Wide form is UTF-16LE — every
-    // ASCII byte becomes the same byte followed by a 0x00
-    // high-half byte; that covers every name we'd plausibly
-    // emit for a v0 PE.
+    // Mirror short wide/ANSI command lines into legacy 0x300 / 0x380 slots
+    // while strictly staying within [0x300..0x380) and [0x380..0x400).
+    constexpr u64 kShortWCap = (kProcEnvCmdlineAOff - kProcEnvCmdlineWOff) / 2;
+    constexpr u64 kShortACap = kProcEnvEnvBlockWOff - kProcEnvCmdlineAOff;
     {
         u8* const w = page + kProcEnvCmdlineWOff;
         u8* const a = page + kProcEnvCmdlineAOff;
-        for (u64 i = 0; i < copied; ++i)
+        const u64 w_copy = (cmd_len + 1 < kShortWCap) ? cmd_len : (kShortWCap - 1);
+        const u64 a_copy = (cmd_len + 1 < kShortACap) ? cmd_len : (kShortACap - 1);
+        for (u64 i = 0; i < w_copy; ++i)
         {
-            // Both buffers fit comfortably (256 / 128 wide chars,
-            // 128 ascii); kProcEnvStringBudget already capped
-            // `copied` at 255 so neither overflows.
-            w[2 * i + 0] = static_cast<u8>(name[i]);
+            w[2 * i + 0] = static_cast<u8>(cmd_src[i]);
             w[2 * i + 1] = 0;
-            a[i] = static_cast<u8>(name[i]);
         }
-        // Wide NUL = 2 bytes of 0; ANSI NUL = 1 byte. Both
-        // already-zeroed by caller, but write explicitly for
-        // page-dump readability.
-        w[2 * copied + 0] = 0;
-        w[2 * copied + 1] = 0;
-        a[copied] = 0;
+        w[2 * w_copy + 0] = 0;
+        w[2 * w_copy + 1] = 0;
+        for (u64 i = 0; i < a_copy; ++i)
+            a[i] = static_cast<u8>(cmd_src[i]);
+        a[a_copy] = 0;
     }
 
-    // _acmdln / _wcmdln pointer-variable slots: store the VA of the
-    // command-line STRING (at 0x380 / 0x300). A PE importing _wcmdln
-    // by name reads the pointer from here, then walks the string the
-    // pointer addresses. (See the header note: pointing the IAT slot
-    // straight at the string buffer makes the CRT deref the string's
-    // first chars as an address and #PF.)
-    StoreLeU64(page + kProcEnvAcmdlnPtrOff, kProcEnvVa + kProcEnvCmdlineAOff);
-    StoreLeU64(page + kProcEnvWcmdlnPtrOff, kProcEnvVa + kProcEnvCmdlineWOff);
+    u64 acmdln_va = kProcEnvVa + kProcEnvCmdlineAOff;
+    u64 wcmdln_va = kProcEnvVa + kProcEnvCmdlineWOff;
+    u32 argc = 1;
+    u64 argv_array_va = kProcEnvVa + kProcEnvArgvArrayOff;
+    u64 wargv_array_va = kProcEnvVa + kProcEnvWargvArrayOff;
 
-    // Empty wide environment block. An env block is a
-    // contiguous run of UTF-16LE `KEY=VALUE\0` entries, plus a
-    // final extra NUL terminating the list. The minimum legal
-    // empty block is two zero bytes (`\0\0`). Already zeroed
-    // — touch nothing.
-    (void)kProcEnvEnvBlockWOff; // documented; no init needed for empty form
-
-    // Wide-CRT (wmainCRTStartup) startup data. Wide-entry exes
-    // read __wargv / _wenviron via accessors that the UCRT then
-    // dereferences; each must hand back a valid, non-NULL pointer
-    // chain. Mirror the narrow argv block above:
-    //   __wargv (0x700)   -> wargv[] (0x720) = { &cmdlineW, NULL }
-    //   _wenviron (0x710) -> wenviron[] (0x740) = { NULL }
-    // The wide cmdline at 0x300 already holds the program name as
-    // UTF-16LE, so wargv[0] points at it.
-    const u64 wargv_array_va = kProcEnvVa + kProcEnvWargvArrayOff;
-    const u64 wenviron_array_va = kProcEnvVa + kProcEnvWenvironArrayOff;
-    StoreLeU64(page + kProcEnvWargvPtrOff, wargv_array_va);
-    StoreLeU64(page + kProcEnvWenvironPtrOff, wenviron_array_va);
-    // wargv[0] = &cmdlineW (program name), wargv[1] = NULL.
+    // Populate fallback argc=1 slots so legacy readers see valid pointers.
+    const u64 argv0_user_va = kProcEnvVa + kProcEnvStringOff;
+    StoreLeU64(page + kProcEnvArgvArrayOff, argv0_user_va);
+    StoreLeU64(page + kProcEnvArgvArrayOff + 8, 0);
     StoreLeU64(page + kProcEnvWargvArrayOff, kProcEnvVa + kProcEnvCmdlineWOff);
     StoreLeU64(page + kProcEnvWargvArrayOff + 8, 0);
-    // wenviron[0] = NULL — empty environment. Already zeroed, but
-    // write explicitly so the contract is visible in a page dump.
+
+    // Tokenize multi-arg command line into the extended pool [0xB10..0x1000).
+    if (cmdline != nullptr && cmdline[0] != '\0')
+    {
+        auto is_ws = [](char c) { return c == ' ' || c == '\t'; };
+        u32 tok_count = 0;
+        for (const char* p = cmd_src; *p != '\0' && tok_count < kProcEnvMaxArgs;)
+        {
+            while (*p != '\0' && is_ws(*p))
+                ++p;
+            if (*p == '\0')
+                break;
+            ++tok_count;
+            bool in_q = false;
+            while (*p != '\0' && (in_q || !is_ws(*p)))
+            {
+                if (*p == '\\' && p[1] == '"')
+                    p += 2;
+                else if (*p == '"')
+                {
+                    in_q = !in_q;
+                    ++p;
+                }
+                else
+                    ++p;
+            }
+        }
+
+        if (tok_count >= 1)
+        {
+            u64 pool = kProcEnvPoolOff;
+            const u64 ptrs_bytes = static_cast<u64>(tok_count + 1) * 8ULL;
+            if (pool + ptrs_bytes * 2 <= kProcEnvPoolEnd)
+            {
+                const u64 ext_argv_off = pool;
+                pool += ptrs_bytes;
+                const u64 ext_wargv_off = pool;
+                pool += ptrs_bytes;
+
+                // Store full command lines in the pool if they overflow short buffers.
+                if (cmd_len + 1 > kShortWCap)
+                {
+                    if (pool + cmd_len + 1 <= kProcEnvPoolEnd)
+                    {
+                        const u64 ext_a_off = pool;
+                        for (u64 i = 0; i < cmd_len; ++i)
+                            page[ext_a_off + i] = static_cast<u8>(cmd_src[i]);
+                        page[ext_a_off + cmd_len] = 0;
+                        acmdln_va = kProcEnvVa + ext_a_off;
+                        pool += cmd_len + 1;
+                    }
+                    pool = (pool + 1ULL) & ~1ULL;
+                    const u64 wbytes = (cmd_len + 1) * 2ULL;
+                    if (pool + wbytes <= kProcEnvPoolEnd)
+                    {
+                        const u64 ext_w_off = pool;
+                        for (u64 i = 0; i < cmd_len; ++i)
+                        {
+                            page[ext_w_off + 2 * i + 0] = static_cast<u8>(cmd_src[i]);
+                            page[ext_w_off + 2 * i + 1] = 0;
+                        }
+                        page[ext_w_off + 2 * cmd_len + 0] = 0;
+                        page[ext_w_off + 2 * cmd_len + 1] = 0;
+                        wcmdln_va = kProcEnvVa + ext_w_off;
+                        pool += wbytes;
+                    }
+                }
+
+                u32 written = 0;
+                const char* p = cmd_src;
+                while (*p != '\0' && written < tok_count)
+                {
+                    while (*p != '\0' && is_ws(*p))
+                        ++p;
+                    if (*p == '\0')
+                        break;
+
+                    char tok[kProcEnvStringBudget];
+                    u64 tlen = 0;
+                    bool in_q = false;
+                    while (*p != '\0' && (in_q || !is_ws(*p)))
+                    {
+                        char ch = *p;
+                        if (ch == '\\' && p[1] == '"')
+                        {
+                            ch = '"';
+                            p += 2;
+                        }
+                        else if (ch == '"')
+                        {
+                            in_q = !in_q;
+                            ++p;
+                            continue;
+                        }
+                        else
+                        {
+                            ++p;
+                        }
+                        if (tlen + 1 < sizeof(tok))
+                            tok[tlen++] = ch;
+                    }
+                    tok[tlen] = '\0';
+
+                    const u64 aligned_w_start = (pool + tlen + 1ULL + 1ULL) & ~1ULL;
+                    const u64 need_end = aligned_w_start + (tlen + 1ULL) * 2ULL;
+                    if (need_end > kProcEnvPoolEnd)
+                        break;
+
+                    const u64 a_off = pool;
+                    for (u64 i = 0; i < tlen; ++i)
+                        page[a_off + i] = static_cast<u8>(tok[i]);
+                    page[a_off + tlen] = 0;
+
+                    const u64 w_off = aligned_w_start;
+                    for (u64 i = 0; i < tlen; ++i)
+                    {
+                        page[w_off + 2 * i + 0] = static_cast<u8>(tok[i]);
+                        page[w_off + 2 * i + 1] = 0;
+                    }
+                    page[w_off + 2 * tlen + 0] = 0;
+                    page[w_off + 2 * tlen + 1] = 0;
+
+                    StoreLeU64(page + ext_argv_off + u64(written) * 8ULL, kProcEnvVa + a_off);
+                    StoreLeU64(page + ext_wargv_off + u64(written) * 8ULL, kProcEnvVa + w_off);
+                    pool = need_end;
+                    ++written;
+                }
+
+                if (written >= 1)
+                {
+                    StoreLeU64(page + ext_argv_off + u64(written) * 8ULL, 0);
+                    StoreLeU64(page + ext_wargv_off + u64(written) * 8ULL, 0);
+                    argc = written;
+                    argv_array_va = kProcEnvVa + ext_argv_off;
+                    wargv_array_va = kProcEnvVa + ext_wargv_off;
+                }
+            }
+        }
+    }
+
+    StoreLeU32(page + kProcEnvArgcOff, argc);
+    StoreLeU64(page + kProcEnvArgvPtrOff, argv_array_va);
+    StoreLeU64(page + kProcEnvWargvPtrOff, wargv_array_va);
+    StoreLeU64(page + kProcEnvAcmdlnPtrOff, acmdln_va);
+    StoreLeU64(page + kProcEnvWcmdlnPtrOff, wcmdln_va);
+
+    (void)kProcEnvEnvBlockWOff;
+    StoreLeU64(page + kProcEnvWenvironPtrOff, kProcEnvVa + kProcEnvWenvironArrayOff);
     StoreLeU64(page + kProcEnvWenvironArrayOff, 0);
-    // Empty narrow env block ("\0\0") for _get_initial_environment.
-    // Already zeroed by the caller — documented; no init needed.
+    StoreLeU64(page + kProcEnvNarrowEnvPtrOff, kProcEnvVa + kProcEnvNarrowEnvArrayOff);
+    StoreLeU64(page + kProcEnvNarrowEnvArrayOff, 0);
     (void)kProcEnvNarrowEnvBlockOff;
 
-    // Data-miss "fake object". PE data imports whose names the
-    // stub table doesn't know (e.g. std::cout) get an IAT slot
-    // of `kProcEnvVa + kProcEnvDataMissOff`. Dereferenced as
-    // `mov rax, [cout_iat]`, the caller reads the u64 stored
-    // here — which we set to `kProcEnvVa + kProcEnvDataMissOff
-    // + 8`, a pointer into the same page, 8 bytes further in,
-    // where everything remains zero.
-    //
-    // The MSVC virtual-dispatch idiom (`mov rax, [this]; movslq
-    // rcx, [rax+4]; mov rdi, [rcx+this+0x48]; test rdi, rdi;
-    // jle ...`) then walks:
-    //
-    //   rax = [data_miss] = data_miss + 8     ; mapped
-    //   rcx = [rax + 4]   = 0                 ; zero-read
-    //   rdi = [this + 0x48] = 0               ; zero-read
-    //   test rdi, rdi -> jle TAKEN
-    //
-    // The caller takes its "uninitialised / empty-stream" error
-    // branch instead of faulting. Good enough for the first pass
-    // past an unstubbed `std::cout` — it doesn't print, but it
-    // stops crashing.
     const u64 fake_obj_va = kProcEnvVa + kProcEnvDataMissOff + 8;
     StoreLeU64(page + kProcEnvDataMissOff, fake_obj_va);
 }

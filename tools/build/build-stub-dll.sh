@@ -51,6 +51,7 @@ case "${DLL_NAME}" in
     oleaut32)  SYMBOL_NAME=kBinOleaut32DllBytes ;;
     winmm)     SYMBOL_NAME=kBinWinmmDllBytes ;;
     bcrypt)    SYMBOL_NAME=kBinBcryptDllBytes ;;
+    bcryptprimitives) SYMBOL_NAME=kBinBcryptprimitivesDllBytes ;;
     psapi)     SYMBOL_NAME=kBinPsapiDllBytes ;;
     d3d9)      SYMBOL_NAME=kBinD3d9DllBytes ;;
     d3d11)     SYMBOL_NAME=kBinD3d11DllBytes ;;

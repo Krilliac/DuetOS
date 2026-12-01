@@ -512,6 +512,17 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32Probe");
     using arch::SerialWrite;
 
+    Fat32Guard guard;
+    for (u32 i = 0; i < kMaxVolumes; ++i)
+    {
+        if (g_volume_used[i] && g_volumes[i].block_handle == block_handle && !g_volumes[i].read_only)
+        {
+            if (out_index != nullptr)
+                *out_index = i;
+            return true;
+        }
+    }
+
     const u32 slot = FindFreeVolumeSlot(/*min_slot=*/0);
     if (slot >= kMaxVolumes)
     {

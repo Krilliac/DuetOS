@@ -13,20 +13,9 @@
  * mode-agnostic code: memset / memcpy / strlen.
  */
 #include <windows.h>
-
-/* ntdll types we don't have a header for in freestanding mingw. */
-typedef long NTSTATUS;
-typedef struct
-{
-    unsigned short Length;
-    unsigned short MaximumLength;
-    wchar_t* Buffer;
-} UNICODE_STRING;
+#include <winternl.h>
 
 extern NTSTATUS NTAPI RtlGetVersion(OSVERSIONINFOEXW* lpVersionInformation);
-extern void NTAPI RtlInitUnicodeString(UNICODE_STRING* dst, const wchar_t* src);
-extern ULONG NTAPI RtlNtStatusToDosError(NTSTATUS s);
-/* RtlSecureZeroMemory is provided as a header-inline by mingw winnt.h. */
 
 static void Out(const char* s)
 {
@@ -78,6 +67,35 @@ void __cdecl mainCRTStartup(void)
         ULONG e = RtlNtStatusToDosError(0);
         Out("[ntdll_smoke] RtlNtStatusToDosError = ");
         Out(e == 0 ? "PASS\r\n" : "FAIL/STUB\r\n");
+    }
+
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    if (nt == NULL || GetProcAddress(nt, "__chkstk") == NULL)
+    {
+        Out("[ntdll_smoke] FAIL ntdll!__chkstk lookup\r\n");
+        ExitProcess(1);
+    }
+
+    typedef NTSTATUS(NTAPI * WriteFn)(HANDLE, HANDLE, PIO_APC_ROUTINE, PVOID, PIO_STATUS_BLOCK, PVOID, ULONG,
+                                      PLARGE_INTEGER, PULONG);
+    const char* names[] = {"NtWriteFile", "ZwWriteFile"};
+    char line[] = "[ntdll_smoke] stdout write\r\n";
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        WriteFn write_file = (WriteFn)(void (*)(void))GetProcAddress(nt, names[i]);
+        IO_STATUS_BLOCK io;
+        io.Information = (ULONG_PTR)-1;
+        ULONG len = sizeof(line) - 1;
+        if (!write_file || write_file(output, NULL, NULL, NULL, &io, line, len, NULL, NULL) != 0 ||
+            io.Information != len || write_file(output, NULL, NULL, NULL, &io, line, 0, NULL, NULL) != 0 ||
+            io.Information != 0)
+        {
+            Out("[ntdll_smoke] FAIL stdout status or byte count for ");
+            Out(names[i]);
+            Out("\r\n");
+            ExitProcess(1);
+        }
     }
 
     Out("[ntdll_smoke] done\r\n");

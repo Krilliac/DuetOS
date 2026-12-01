@@ -135,19 +135,20 @@ calls have backing.
   `RtlEnterCriticalSection`, `RtlLeaveCriticalSection`,
   `RtlInitializeCriticalSection`,
   `RtlGetVersion`, `RtlGetCurrentDirectory_U`
-- `__chkstk` (REAL — page-by-page probe in `userland/libs/ntdll/chkstk.S`; mirrors the kernel-side bytecode thunk `kOffChkStk`)
+- `NtWriteFile` / `ZwWriteFile` accept zero- or sign-extended stdout (`-11`) and stderr
+  (`-12`) handles. Both use `SYS_WRITE` on fd 1. Success, including a zero-length
+  write, returns `STATUS_SUCCESS` and fills the optional `IO_STATUS_BLOCK` with
+  success and the actual byte count in `Information`.
+- `RtlMultiByteToUnicodeN` widens unsigned bytes. `RtlUnicodeToOemN` narrows
+  code units through 0xFF and substitutes `?` above that range. Both respect the
+  destination byte limit and optionally report the output byte count.
+- `__chkstk` (REAL — page-by-page probe in `userland/libs/ntdll/chkstk.S`; mirrors the kernel-side bytecode thunk `kOffChkStk`).
+  The x64 ntdll build exports this spelling only.
 
-**STUB / NOT_IMPL (covered by `NtReturnNotImpl` alias chain):**
-the long tail of NT (NtCreateFile, NtReadFile, NtWriteFile,
-NtCreateSection, NtMapViewOfSection, the IoControl families,
-the LPC/ALPC families, NtCreateUserProcess, NtCreateThreadEx,
-the security-token families, NtAccessCheck, the WoW64 emulation
-calls, every Tdh* / Etw* event-tracing call). Imports resolve;
-calls return STATUS_NOT_IMPLEMENTED (0xC00000BB).
-
-**Zw* aliases:** every Nt* exports a Zw* twin via the build
-script's `/export:Zw…=Nt…` flag. PEs that import either name
-land on the same body.
+**Export routing:** The build script still aliases some NT entry points to
+`NtReturnNotImpl`. For create, open, read, write, device control, query
+information and set information on files, the stale duplicate aliases were
+removed. The Zw spellings bind to the corresponding Nt functions.
 
 **Cross-reference:** see `kernel/subsystems/win32/nt_coverage.cpp`
 for the kernel-side coverage table; the smoke test prints a final
@@ -480,8 +481,9 @@ syscall routing shows up immediately.
   validates existence and returns the path — correct on a
   filesystem with no 8.3 alias namespace (GAP: a short name
   authored on a Windows volume round-trips unchanged).
-- Local time: `FileTimeToLocalFileTime` and
-  `SystemTimeToTzSpecificLocalTime` apply `Bias + StandardBias`
+- `FileTimeToLocalFileTime` subtracts the active zone bias and
+  `LocalFileTimeToFileTime` adds it back.
+- `SystemTimeToTzSpecificLocalTime` applies `Bias + StandardBias`
   exactly, over the caller's `TIME_ZONE_INFORMATION` or the active
   one (GAP: DST transition rules are not evaluated, so the result
   is always the zone's *standard* time).
@@ -508,6 +510,39 @@ syscall routing shows up immediately.
   family now routes through the same source instead of returning
   three divergent canned strings (`C:\bin\ring3.exe` vs
   `X:\bin\ring3.exe` vs the bare base name `ring3`).
+- `SetFilePointer` and `SetFilePointerEx` use `SYS_FILE_SEEK`. The former accepts a
+  signed high/low offset or sign-extends the low word alone. Success updates the
+  optional high word, clears last error and returns the low word. Failure sets
+  `ERROR_NEGATIVE_SEEK` and returns `INVALID_SET_FILE_POINTER`.
+- `CreateFileMappingW` allocates 64-KiB-aligned `VirtualAlloc` backing outside the
+  Win32 heap, capped at 4 MiB, rejects `PAGE_EXECUTE*` protections (W^X), and
+  rejects `PAGE_READWRITE` on handles opened read-only. File-backed mappings copy
+  bytes from the start of the file and restore the cursor when its position was
+  available. `OpenFileMappingW` and `MapViewOfFile` acquire process-local handle
+  and view references. `DuplicateHandle` refcounts intra-process duplicates of
+  tracked file handles and file-mapping handles (honouring `DUPLICATE_CLOSE_SOURCE`),
+  and `CloseHandle`/`UnmapViewOfFile` release them independently. The backing is
+  freed after both counts reach zero. File changes are not written back.
+- Synchronous `ReadFile` and `WriteFile` on disk file handles loop over the
+  kernel's 4 KiB staging syscall so requests larger than 4 KiB complete in a
+  single call until EOF or error.
+- `FindFirstFileExA/W` delegate to `FindFirstFileA/W`, ignoring the extra filter,
+  search and flags arguments. `GetFileAttributesExA/W` support information level 0.
+  `GetFileInformationByHandle` fills the size words from `SYS_FILE_FSTAT` and
+  reports size zero if that query fails.
+- `GetCurrentDirectoryW` reports the fixed `X:\` root. `GetFullPathNameA/W` retain
+  drive-qualified input and expand unqualified paths on drive `X:`. A size probe includes
+  the terminator. Success returns the length excluding it and sets optional
+  `lpFilePart` to the final component, or NULL when there is none. Relative file
+  lookups such as `./name` resolve under `/disk/0`. DLL loading can retry a single
+  leaf under recognized drive-root or System32 prefixes, excluding traversal and nested
+  paths, and invokes `DllMain(hModule, DLL_PROCESS_ATTACH, NULL)` once on freshly
+  disk-loaded DLLs (skipping datafile/no-resolve `LoadLibraryEx` loads).
+- `FormatMessageA` supports `FORMAT_MESSAGE_ALLOCATE_BUFFER` for system messages
+  and returns the allocated string through the caller’s pointer.
+- `HeapReAlloc` with `HEAP_ZERO_MEMORY` clears the tail from the old heap size to
+  the requested size after successful growth.
+
 - `GetFileInformationByHandleEx` — `FileStandardInfo` (sizes from
   the real `GetFileSizeEx`) and `FileBasicInfo`. Every other
   `FILE_INFO_BY_HANDLE_CLASS` fails with
@@ -554,9 +589,12 @@ syscall routing shows up immediately.
   return success without locking (no FS write contention in v0)
 - Process: `CreateProcessA/W` extracts a bounded quoted or unquoted executable
   token when `lpApplicationName == NULL`, honours an explicit application name,
-  and normalizes Win32 drive/backslash paths before spawning. The v0 spawn ABI
-  still gives the child only its program name (no trailing command-line args,
-  environment block, current directory, or creation flags); `STARTUPINFO` is
+  and normalizes Win32 drive/backslash paths before spawning. The spawn path carries
+  a bounded command line (384-byte buffer). Boot-time
+  `peexec_args` uses a 256-byte argument buffer. In `proc_env.cpp` the child gets
+  narrow and wide command lines and null-terminated argument vectors, up to 24
+  arguments subject to proc-env page space. Caller-supplied environment, current
+  directory and creation flags remain gaps. `STARTUPINFO` is
   otherwise mostly ignored. `CreateProcessAsUserW` always fails (no token
   impersonation).
 - IPC: anonymous pipes (`CreatePipe`) + named pipes
@@ -642,8 +680,6 @@ syscall routing shows up immediately.
 | `CreateFiberEx` | REAL | `kOffPinFiberZero` |
 | `CreateFileA` | REAL | `kernel32.dll` export (open/create disposition aware) |
 | `CreateFileMappingA` | REAL | `kOffPinReturn0` |
-| `CreateFileMappingA` | REAL | `kOffPinReturn0` |
-| `CreateFileMappingW` | REAL | `kOffPinReturn0` |
 | `CreateFileMappingW` | REAL | `kOffPinReturn0` |
 | `CreateFileW` | REAL | `kernel32.dll` export (open/create disposition aware) |
 | `CreateMutexA` | REAL | `kOffCreateMutexW` |
@@ -739,7 +775,6 @@ syscall routing shows up immediately.
 | `GetExitCodeProcess` | REAL | `kernel32_sync.c` -> `NtQueryInformationProcess(0)` |
 | `GetFileAttributesA` | REAL | `kOffReturnMinus1` |
 | `GetFileAttributesExA` | REAL | `kOffPinReturn0` |
-| `GetFileAttributesExW` | REAL | `kOffPinReturn0` |
 | `GetFileAttributesExW` | REAL | `kOffPinReturn0` |
 | `GetFileAttributesW` | REAL | `kOffReturnMinus1` |
 | `GetFileSize` | REAL | `kOffGetFileSizeEx` |
@@ -877,7 +912,6 @@ syscall routing shows up immediately.
 | `MultiByteToWideChar` | REAL | `kOffMBtoWC` |
 | `OpenFileMappingA` | REAL | `kOffPinReturn0` |
 | `OpenFileMappingW` | REAL | `kOffPinReturn0` |
-| `OpenFileMappingW` | REAL | `kOffPinReturn0` |
 | `OpenProcess` | REAL | `kOffOpenProcess` |
 | `OpenThread` | REAL | `kOffPinReturn0` |
 | `OutputDebugStringA` | REAL | `kOffOutputDebugStringA` |
@@ -1004,6 +1038,10 @@ linker) or expose primitives the OS uses internally. Not the
 focus of any current slice.
 
 ### advapi32.dll  (~1 650 LOC, ~150 exports)
+
+`GetFileSecurityW` and `SetFileSecurityW` return FALSE with `ERROR_NOT_SUPPORTED`.
+The getter clears the optional required length. `IsTextUnicode` checks the
+requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
 
 > **Status:** real registry, real ACL bookkeeping, real services
 > facade. Auth crypto / LSA are stubs.
@@ -1186,6 +1224,26 @@ focus of any current slice.
 
 ### msvcrt.dll  (~860 LOC, ~150 exports)
 
+`_iob` is writable PE data with three 48-byte entries for stdin, stdout and
+stderr. `__iob_func` returns the first entry. The DLL implements `__getmainargs`
+and `__wgetmainargs` using the narrow and wide proc-env pointer chains.
+Both CRTs implement `strftime` through the freestanding `duet_strftime_format`
+in `userland/libs/common/crt_strftime.h`.
+
+Additional names in the msvcrt export script (including compatibility entry points) include
+`__p___argc`, `__p___argv`, `__p___wargv`, `__p__commode`, `__p__fmode`, `atexit`,
+`setvbuf`, `setbuf`, `clearerr`, `_lock_file`, `_unlock_file`, `putc`, `getc`, `fgetc`,
+`ungetc`, `fgets`, `fgetpos`, `fsetpos`, `tmpnam`, `tmpfile`, `remove`, `_unlink`,
+`_isatty`, `_setmode`, `_open_osfhandle`, `_open`, `_wopen`, `_read`, `_write`, `_close`,
+`_lseek`, `_lseeki64`, `_fdopen`, `_filelengthi64`, `_stat64`, `_stat64i32`, `_fstat64`,
+`_fstat64i32`, `_beginthread`, `_beginthreadex`, `_endthread`, `_endthreadex`, `_strdup`,
+`strnlen`, `wcsnlen`, `strerror`, `perror`, `strcpy_s`, `strcoll`, `_strncoll`,
+`_stricoll`, `_strnicoll`, `wcscoll`, `_wcsncoll`, `_wcsicoll`, `_wcsnicoll`,
+`setlocale`, `localeconv`, `___lc_codepage_func`, `_time32`, `_time64`, `_localtime64`,
+`_mktime64`, `_ctime64`, `_vscwprintf`, `vswprintf_s`, `fwprintf`, `mbrtowc`, `mbrlen`,
+`mbsrtowcs`, `wcrtomb`.
+`__CxxFrameHandler` forwards to `vcruntime140.__CxxFrameHandler3`.
+
 > **Status:** the C runtime functions PE binaries actually link
 > against. Exit / heap / stdio / string / time work; floating
 > point and locale are stubbed-or-minimal.
@@ -1282,7 +1340,6 @@ x64 CRT rows the honest split is:
 | `__p__wenviron` | REAL | `kOffPWenviron` |
 | `__set_app_type` | REAL | `kOffPinReturn0` |
 | `__setusermatherr` | REAL | `kOffSetUsermatherr` |
-| `__wgetmainargs` | REAL | `kOffGetMainArgs` |
 | `_amsg_exit` | REAL | `kOffTerminate` |
 | `_c_exit` | REAL | `kOffPinReturn0` |
 | `_callnewh` | REAL | `kOffCallnewhNoop` |
@@ -1470,6 +1527,22 @@ in the PE and don't actually call back here.
 
 ### ucrtbase.dll  (~1 480 LOC, ~250 exports)
 
+The UCRT startup accessors expose narrow and wide argument and environment
+pointer chains from proc-env. Its `strftime` shares the formatter used by msvcrt.
+The additional names in the UCRT export script include
+`putc`, `getc`, `ungetc`, `fgetpos`, `fsetpos`, `clearerr`, `setvbuf`, `setbuf`,
+`tmpfile`, `tmpnam`, `tmpnam_s`, `_lock_file`, `_unlock_file`, `strnlen`, `wcsnlen`,
+`_strdup`, `strcpy_s`, `_stricoll`, `strcoll`, `_strnicoll`, `_strncoll`, `_wcsicoll`,
+`wcscoll`, `_wcsnicoll`, `_wcsncoll`, `strerror`, `perror`, `__p__fmode`, `__p___wargv`,
+`__p__environ`, `__p__wenviron`, `_get_initial_wide_environment`,
+`_initialize_wide_environment`, `_configure_wide_argv`, `_get_wide_winmain_command_line`,
+`_get_narrow_winmain_command_line`, `_execute_onexit_table`, `_get_fmode`,
+`_get_osfhandle`, `_fileno`, `_isatty`, `_open`, `_wopen`, `_read`, `_write`, `_lseek`,
+`_lseeki64`, `_fdopen`, `_filelengthi64`, `_stat64`, `_stat64i32`, `_fstat64`,
+`_fstat64i32`, `remove`, `_unlink`, `_popen`, `localeconv`, `___lc_codepage_func`,
+`mbrtowc`, `mbsrtowcs`, `wcrtomb`, `mbrlen`, `_time64`, `_localtime64`, `_mktime64`,
+`_ctime64`, `_vscwprintf`, `vswprintf_s`, `fwprintf`.
+
 > **Status:** the modern UCRT split. Heap / stdio / formatting /
 > floating-point math implemented; locale / threading deferred.
 
@@ -1645,7 +1718,17 @@ WinDbg client API, `SymLoadModuleEx`.
   `ClipCursor`, `GetSysColor`,
   `GetSystemMetrics`
 - Timers: `SetTimer`, `KillTimer`
-- MessageBox: `MessageBoxA/W`, `MessageBoxExA/W`
+- `MessageBoxA/W` paint a modal compositor window and return the button ID
+  selected by mouse or keyboard. Enter selects the default. The wide entry
+  narrows text for drawing. `MessageBoxExA/W` delegate and ignore the language ID.
+- `CharLowerA/W` and `CharUpperA/W` also accept a single character encoded in
+  the low word of the pointer argument.
+- `MapDialogRect` scales x by 3/2 and y by 13/8. `GetMonitorInfoA` reports a
+  fixed 1024×768 primary monitor. `SystemParametersInfoA/W` supply a 1024×728
+  work area for `SPI_GETWORKAREA` and return success for other actions.
+- `GetWindowTextLengthA/W` return zero. `DestroyIcon`, `CheckDlgButton` and
+  `CheckRadioButton` return success without updating state. `IsDlgButtonChecked`
+  returns zero.
 - Caret: `CreateCaret`, `DestroyCaret`,
   `ShowCaret`, `HideCaret`, `SetCaretPos`,
   `SetCaretBlinkTime`, `GetCaretBlinkTime`
@@ -1694,14 +1777,14 @@ WinDbg client API, `SymLoadModuleEx`.
   `GetDlgItem`, `GetDlgCtrlID`, `GetDlgItemTextA/W`,
   `SetDlgItemTextA/W`, `GetDlgItemInt`, `SetDlgItemInt`,
   `SendDlgItemMessageA/W`, `DefDlgProcA/W` — REAL for in-memory
-  DLGTEMPLATE templates. Parses DLGTEMPLATE/DLGITEMTEMPLATE, creates
+  classic and extended templates. The parser creates
   the dialog window and child controls, runs a modal message loop
   (DialogBoxIndirectParam) or returns immediately (CreateDialogIndirect),
   and EndDialog unwinds the modal pump with the caller's result code.
   Standard control classes BUTTON (0x0080), EDIT (0x0081), STATIC
   (0x0082), LISTBOX (0x0083), SCROLLBAR (0x0084), COMBOBOX (0x0085)
-  are registered and create windows; BUTTON and STATIC paint labels
-  via WM_PAINT.
+  use lightweight user-mode `WS_CHILD` records. The dialog paints child
+  controls on its own surface.
   GAP: dialog units are approximated (2x multiplier, no font metrics);
   DS_SETFONT is accepted but font data is skipped; tab navigation
   in IsDialogMessage handles VK_TAB only (no mnemonics).
@@ -1709,10 +1792,10 @@ WinDbg client API, `SymLoadModuleEx`.
   `DialogBoxA/W`, `CreateDialogParamA/W`, `CreateDialogA/W` — REAL
   for numbered and named `RT_DIALOG` resources. The PE walker resolves
   either a MAKEINTRESOURCE ordinal or an A/W resource name before the
-  same bounds-validated normal-DLGTEMPLATE path creates the dialog.
-  GAP: DIALOGEX resources are deliberately rejected rather than
-  mis-decoded, and the Indirect APIs remain the supported path for
-  in-memory templates because a bare caller pointer carries no bound.
+  parser creates the dialog from `DLGTEMPLATE` or `DLGTEMPLATEEX`. For missing
+  main-executable dialog or string resources, x64 user32 also tries an executable
+  `.mui` satellite under `/disk/0/`, then `/disk/0/en-US/`, then the short
+  `/disk/0/<stem>.MUI` spelling. Its raw and mapped-image buffers are each 64 KiB.
 - Hooks: `SetWindowsHookExA/W`, `UnhookWindowsHookEx`,
   `CallNextHookEx` — STUB
 - Subclassing: `SetWindowSubclass` lives in comctl32 — STUB
@@ -1895,6 +1978,9 @@ WinDbg client API, `SymLoadModuleEx`.
 <!-- AUTO:thunks-by-dll END -->
 
 ### gdi32.dll  (~830 LOC, ~50 exports)
+
+On compositor windows, GDI `TextOut` uses `FramebufferDrawStringTransparent`.
+Only glyph foreground pixels are drawn, preserving the window contents between strokes.
 
 > **Status:** GDI primitives that show up in the compositor's
 > display list (FillRect, Rectangle, Ellipse, Line, TextOut,
@@ -2093,6 +2179,7 @@ WinDbg client API, `SymLoadModuleEx`.
 > the controls' existence (which most do at startup) succeed;
 > PEs that try to use them get nothing.
 
+`InitCommonControls` also has explicit ordinal 17.
 `InitCommonControls` / `InitCommonControlsEx` — return success.
 `ImageList_*` — return canned handles. `PropertySheetA/W`,
 `TaskDialog`, `TaskDialogIndirect` — STUB.
@@ -2174,6 +2261,9 @@ hosted test `tests/host/test_kernel32_nls.cpp`.
 <!-- AUTO:thunks-by-dll END -->
 
 ### shell32.dll  (~640 LOC, ~14 exports)
+
+`SHBrowseForFolderW` is a compatibility stub. It ignores the browse information
+and returns NULL without displaying a folder picker.
 
 `CommandLineToArgvW` — REAL. `SHGetFolderPathW` /
 `SHGetFolderPathA` / `SHGetSpecialFolderPathW` /
@@ -2500,6 +2590,13 @@ SSPI facade. `AcquireCredentialsHandleA/W`,
 ---
 
 ## 5. Crypto / RNG
+
+### bcryptprimitives.dll
+
+`ProcessPrng` succeeds for zero bytes (including a NULL buffer) and fails for a
+NULL buffer with a nonzero length. It tries RDRAND when available, then fills
+any remaining bytes with `SYS_RANDOM_BYTES` in chunks of at most 1 MiB. A
+short syscall result fails the request.
 
 ### bcrypt.dll  (~870 LOC, ~10 exports)
 
@@ -2988,8 +3085,25 @@ registrations.
 
 ### oleaut32.dll  (~190 LOC, ~10 exports)
 
+The export list in `kernel/CMakeLists.txt` fixes these import ordinals.
+
+| Ordinal | Export |
+| ---: | --- |
+| 2 | `SysAllocString` |
+| 3 | `SysReAllocString` |
+| 4 | `SysAllocStringLen` |
+| 6 | `SysFreeString` |
+| 7 | `SysStringLen` |
+| 8 | `VariantInit` |
+| 9 | `VariantClear` |
+| 10 | `VariantCopy` |
+| 149 | `SysStringByteLen` |
+| 150 | `SysAllocStringByteLen` |
+
 `VariantInit`, `VariantClear`, `VariantCopy` — REAL for
-basic variant types (VT_I4, VT_BSTR, VT_UI1).
+24-byte x86-64 `VARIANT` / `PROPVARIANT` values (handles `dst == src`
+self-copy, frees `VT_BSTR` in `VariantClear`, and deep-copies `VT_BSTR`
+in `VariantCopy`).
 `SysAllocString`, `SysAllocStringLen`,
 `SysAllocStringByteLen`, `SysReAllocString`, `SysFreeString`,
 `SysStringLen`, `SysStringByteLen` — REAL.
@@ -3248,11 +3362,9 @@ above and are deliberately absent from this list.
 
 ### Window manager / desktop
 
-- **Modal dialogs** — `DialogBoxParam`, `EndDialog`,
-  `CreateDialog`, `IsDialogMessage`, `GetDlgItem*`,
-  `SetDlgItem*` — STUB facades. EATs exist; bodies do not run
-  the user-supplied DLGPROC (no modal pump in v0). PEs that
-  import the family link and follow the affirmative branch.
+- **Modal dialogs** — x64 user32 invokes the dialog procedure and pumps messages
+  until dismissal. Dialog-unit scaling, tab navigation and child control behavior
+  remain limited (see the user32 section).
 - **Menus** — `CreatePopupMenu` / `AppendMenu` /
   `TrackPopupMenu` / `DestroyMenu` and the surrounding
   property/state queries are REAL. `GetMenu` / `SetMenu`
@@ -3295,6 +3407,21 @@ above and are deliberately absent from this list.
 ---
 
 ## 11. NT subsystem / kernel-side gaps
+
+The x64 Win32 runtime has the following memory and scheduling behavior.
+
+- The default heap starts at 64 pages (256 KiB), with 16-byte alignment. A
+  cleanly exhausted heap grows by at least 64 pages per expansion, up to
+  `kWin32MaxDefaultHeapPages` (4096 pages, 16 MiB). Corrupt metadata stops
+  allocation without growth. Extra heaps keep their fixed mappings.
+- `Win32Vmap` manages the 256 MiB window `[0x40000000, 0x50000000)`. A large
+  `MEM_RESERVE` can be populated by incremental sub-range `MEM_COMMIT` calls
+  of up to 16 MiB each. Regions of up to 32 pages retain exact per-page commit
+  and guard tracking.
+- Win32 threads have private TEBs. Stack growth updates the current TEB’s
+  `NT_TIB.StackLimit` to the lowest committed address. The scheduler saves and
+  restores per-task FPU state using XSAVE or FXSAVE. Application processors
+  initialize CR4 and, for XSAVE, XCR0 before running tasks.
 
 This doc focuses on the user-mode DLL surface. The kernel-side
 NT subsystem (`kernel/subsystems/win32/`) has its own gap list;
@@ -3596,13 +3723,9 @@ implementations:
   `GetDlgCtrlID`. GAP: the records are per-process, so a title set by
   another process reads back empty.
 
-  The dividing line for the dialog surface, stated once: **anything
-  that needs a resource TEMPLATE is stubbed; anything that needs only
-  a CONTROL ID is real.** `DialogBoxParam`, `CreateDialogParam`,
-  `EndDialog` and `TranslateAccelerator` are STUBs returning the
-  documented Win32 failure value, and `LoadStringW` / `LoadImageW` are
-  **not exported at all** rather than faked. All of them block on the
-  same missing thing — see the `.rsrc` note below.
+  The PE32 dialog manager resolves numbered and named dialog templates.
+  `DialogBoxParamA/W` run the modal path and `CreateDialogParamA/W` create
+  modeless dialogs. `EndDialog` records the result for the modal caller.
 
   `EnableWindow` / `IsWindowEnabled` round-trip a per-window flag and
   fire WM_ENABLE, but the compositor does not consult it: a disabled
@@ -3617,24 +3740,10 @@ implementations:
   colour. Handing an i386 caller a kernel-table handle would make
   `FillRect` decode a garbage colour. The brush is minted locally from
   the palette colour returned by SYS_GDI_GET_SYS_COLOR (127).
-- **No PE resource (`.rsrc`) parser exists anywhere in the tree** —
-  nothing under `kernel/loader/` or `userland/libs/` walks
-  `IMAGE_DIRECTORY_ENTRY_RESOURCE`. That single gap blocks, across
-  both the 32- and 64-bit surfaces: `LoadStringW` (the single
-  highest-demand user32 import measured across SysWOW64 binaries),
-  `LoadImageW`, `LoadIcon` / `LoadCursor` returning real pixels,
-  `TranslateAccelerator`, and the entire template half of the dialog
-  manager (`DialogBoxParam` / `CreateDialogParam`). The 64-bit
-  `user32.c` fakes `LoadStringW` with a `"DuetOS"` placeholder behind
-  a GAP marker; the 32-bit port does not, on the grounds that a
-  present-but-lying export is worse than a missing one.
-
-  The parser itself is tractable **entirely in user space** and needs
-  no kernel change: `pe_loader.cpp` maps the PE headers read-only at
-  ImageBase (`MapHeaders`) and maps every section, `.rsrc` included,
-  so a DLL can walk DOS header → PE header → data directory[2] →
-  `IMAGE_RESOURCE_DIRECTORY` with plain pointer arithmetic against a
-  base it gets from `GetModuleHandle`. That is the next rung.
+- Both user32 implementations read PE resources in user space with
+  `userland/libs/common/pe_resources.h`. The PE32 DLL implements
+  `LoadStringW`, `LoadImageW` and accelerator translation. The x64
+  satellite lookup and extended dialog-template support are described in §2.
 - `msvcrt_32` provides real string + memory intrinsics
   (memcpy / strlen / strcmp / etc.), kernel-heap `malloc` / `free` /
   `realloc` (`SYS_HEAP_ALLOC`/`FREE`/`REALLOC`), and real stdio
