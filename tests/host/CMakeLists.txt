@@ -1517,3 +1517,5 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+add_host_test(alt_tab_hud)

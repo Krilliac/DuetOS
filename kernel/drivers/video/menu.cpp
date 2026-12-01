@@ -1,6 +1,7 @@
 #include "drivers/video/menu.h"
 
 #include "drivers/input/ps2kbd.h"
+#include "drivers/video/alt_tab_hud.h"
 #include "drivers/video/chrome_text.h"
 #include "drivers/video/framebuffer.h"
 #include "drivers/video/shadow.h"
@@ -140,6 +141,12 @@ void MenuOpen(const MenuItem* items, u32 count, u32 ax, u32 ay, u32 context)
     for (u32 i = 0; i < count; ++i)
         root.items[i] = items[i];
     root.count = count;
+    const FramebufferInfo fb = FramebufferGet();
+    if (fb.width >= kMenuWidth && ax > fb.width - kMenuWidth)
+        ax = fb.width - kMenuWidth;
+    const u32 menu_h = PanelHeightFor(count);
+    if (fb.height >= menu_h && ay > fb.height - menu_h)
+        ay = (ay >= menu_h) ? (ay - menu_h) : (fb.height - menu_h);
     root.anchor_x = ax;
     root.anchor_y = ay;
     // Hover the first activatable row so a keyboard-opened menu
@@ -280,7 +287,10 @@ bool MenuIsStartMenuOpen()
 void MenuRedraw()
 {
     if (g_panel_depth == 0)
+    {
+        AltTabHudRedraw();
         return;
+    }
 
     const u32 disabled_rgb = BlendRgb(g_ink_rgb, g_body_rgb);
     const u32 separator_rgb = LightenRgb(g_border_rgb, 28);
@@ -377,6 +387,7 @@ void MenuRedraw()
             }
         }
     }
+    AltTabHudRedraw();
 }
 
 u32 MenuItemAt(u32 x, u32 y)
