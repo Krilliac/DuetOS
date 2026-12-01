@@ -7,10 +7,11 @@
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/traps.h"
-#include "log/klog.h"
 #include "core/panic.h"
-#include "security/login.h"
+#include "log/klog.h"
 #include "sched/sched.h"
+#include "security/login.h"
+#include "sync/spinlock.h"
 #include "util/saturating.h"
 
 // Vector 0x2C = IRQ 12. Stub lives in exceptions.S alongside
@@ -84,9 +85,14 @@ constexpr u64 kRingSize = 32;
 constexpr u64 kRingMask = kRingSize - 1;
 static_assert((kRingSize & kRingMask) == 0, "ring size must be power of two");
 
+constinit sync::SpinLock g_ring_lock{};
 constinit MousePacket g_ring[kRingSize] = {};
 constinit u64 g_ring_head = 0;
 constinit u64 g_ring_tail = 0;
+// Monotonic sequence bumped under g_ring_lock on every push so
+// WaitQueueBlockIfSequenceUnchanged bridges the empty check to
+// scheduler enqueue without SMP lost wakeups.
+constinit u64 g_ring_seq = 0;
 
 // Per-packet IRQ-side state. Three bytes come in; we assemble them
 // and only push a complete packet onto the ring.
@@ -336,24 +342,36 @@ MousePacket DecodePacket(const u8* b)
     return p;
 }
 
-void PushPacket(const MousePacket& p)
+// Push a decoded packet onto g_ring under g_ring_lock. Returns true if
+// the ring was full and an oldest packet was discarded (caller logs
+// outside g_ring_lock so logging never nests under an IRQ spinlock).
+bool PushPacketLocked(const MousePacket& p)
 {
+    bool dropped = false;
     if (g_ring_head - g_ring_tail >= kRingSize)
     {
-        // Once-warn: dropping mouse packets means the consumer (the
-        // window manager) is not draining fast enough.
-        KLOG_ONCE_WARN("drivers/ps2mouse", "mouse packet ring full — discarding OLDEST (consumer too slow)");
-        ++g_ring_tail; // drop oldest — mouse path remains Cli-bracketed
+        ++g_ring_tail; // drop oldest
         ++g_bytes_dropped;
+        dropped = true;
     }
     g_ring[g_ring_head & kRingMask] = p;
     ++g_ring_head;
     ++g_packets_decoded;
+    __atomic_store_n(&g_ring_seq, g_ring_seq + 1, __ATOMIC_RELEASE);
+    return dropped;
+}
+
+void WarnRingFullOnce()
+{
+    KLOG_ONCE_WARN("drivers/ps2mouse", "mouse packet ring full — discarding OLDEST (consumer too slow)");
 }
 
 void IrqHandler()
 {
     ++g_irqs_seen;
+
+    bool pushed_any = false;
+    bool dropped_any = false;
 
     while (true)
     {
@@ -394,12 +412,27 @@ void IrqHandler()
 
         if (g_packet_cursor >= g_packet_len)
         {
-            PushPacket(DecodePacket(g_packet_bytes));
+            const MousePacket pkt = DecodePacket(g_packet_bytes);
             g_packet_cursor = 0;
+            {
+                sync::SpinLockGuard guard{g_ring_lock};
+                if (PushPacketLocked(pkt))
+                {
+                    dropped_any = true;
+                }
+            }
+            pushed_any = true;
         }
     }
 
-    duetos::sched::WaitQueueWakeOne(&g_readers);
+    if (dropped_any)
+    {
+        WarnRingFullOnce();
+    }
+    if (pushed_any)
+    {
+        duetos::sched::WaitQueueWakeOne(&g_readers);
+    }
 }
 
 // Polled 8042 controller + aux-device bring-up (steps 1-5). Split
@@ -553,15 +586,21 @@ void Ps2MouseInit()
 
 MousePacket Ps2MouseReadPacket()
 {
-    arch::Cli();
-    while (g_ring_head == g_ring_tail)
+    for (;;)
     {
-        duetos::sched::WaitQueueBlock(&g_readers);
+        u64 observed_seq = 0;
+        {
+            sync::SpinLockGuard guard{g_ring_lock};
+            if (g_ring_head != g_ring_tail)
+            {
+                const MousePacket p = g_ring[g_ring_tail & kRingMask];
+                ++g_ring_tail;
+                return p;
+            }
+            observed_seq = __atomic_load_n(&g_ring_seq, __ATOMIC_ACQUIRE);
+        }
+        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_readers, &g_ring_seq, observed_seq);
     }
-    const MousePacket p = g_ring[g_ring_tail & kRingMask];
-    ++g_ring_tail;
-    arch::Sti();
-    return p;
 }
 
 bool Ps2MouseTryReadPacket(MousePacket* out)
@@ -570,15 +609,13 @@ bool Ps2MouseTryReadPacket(MousePacket* out)
     {
         return false;
     }
-    arch::Cli();
+    sync::SpinLockGuard guard{g_ring_lock};
     if (g_ring_head == g_ring_tail)
     {
-        arch::Sti();
         return false;
     }
     *out = g_ring[g_ring_tail & kRingMask];
     ++g_ring_tail;
-    arch::Sti();
     return true;
 }
 
@@ -593,15 +630,21 @@ Ps2MouseStats Ps2MouseStatsRead()
 
 void MouseInjectPacket(const MousePacket& p)
 {
-    // Bracket with Cli/Sti so the IRQ-time PushPacket can't
-    // race us on head/tail. The internal push handles the
-    // drop-oldest policy when the ring is full. Unlike the keyboard's
-    // SPSC scan-code ring, this path is Cli-bracketed for its IRQ/task
-    // producer sharing and deliberately retains the packet policy.
-    arch::Cli();
-    PushPacket(p);
-    arch::Sti();
+    bool dropped = false;
+    {
+        sync::SpinLockGuard guard{g_ring_lock};
+        dropped = PushPacketLocked(p);
+    }
+    if (dropped)
+    {
+        WarnRingFullOnce();
+    }
     duetos::core::InputActivityStamp();
+    // Wake the mouse-reader task (matching KeyboardInjectEvent in
+    // ps2kbd.cpp). Without this wake, headless / USB-HID / VirtIO /
+    // DRSH / gui-fuzz pointer injection stalls forever as soon as
+    // Ps2MouseReadPacket drains the ring once and blocks on g_readers.
+    duetos::sched::WaitQueueWakeOne(&g_readers);
 }
 
 ::duetos::core::Result<void> Ps2MouseShutdown()
@@ -610,11 +653,12 @@ void MouseInjectPacket(const MousePacket& p)
         return {};
     const u32 gsi = acpi::IsaIrqToGsi(kMouseIsaIrq);
     arch::IoApicMask(gsi);
-    arch::Cli();
-    g_available = false;
-    g_ring_head = 0;
-    g_ring_tail = 0;
-    arch::Sti();
+    {
+        sync::SpinLockGuard guard{g_ring_lock};
+        g_available = false;
+        g_ring_head = 0;
+        g_ring_tail = 0;
+    }
     s_mouse_initialised = false;
     return {};
 }

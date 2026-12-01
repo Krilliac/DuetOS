@@ -177,16 +177,27 @@ const duetos::u16 kKeyPool[] = {
 constexpr duetos::u32 kKeyPoolN = sizeof(kKeyPool) / sizeof(kKeyPool[0]);
 
 // Walk the cursor toward an absolute target with a few injected
-// relative packets, exercising the move path along the way.
+// relative packets, exercising the move path along the way. Distributes
+// any integer-division remainder on the final step so short moves
+// (`|dx| < 4`) are not silently truncated to zero.
 void MoveToward(duetos::u32 tx, duetos::u32 ty)
 {
     duetos::u32 cx = 0, cy = 0;
     duetos::drivers::video::CursorPosition(&cx, &cy);
-    duetos::i32 dx = static_cast<duetos::i32>(tx) - static_cast<duetos::i32>(cx);
-    duetos::i32 dy = static_cast<duetos::i32>(ty) - static_cast<duetos::i32>(cy);
+    const duetos::i32 dx = static_cast<duetos::i32>(tx) - static_cast<duetos::i32>(cx);
+    const duetos::i32 dy = static_cast<duetos::i32>(ty) - static_cast<duetos::i32>(cy);
+    const duetos::i32 qx = dx / 4;
+    const duetos::i32 qy = dy / 4;
+    const duetos::i32 rx = dx - qx * 4;
+    const duetos::i32 ry = dy - qy * 4;
     for (duetos::u32 step = 0; step < 4; ++step)
     {
-        InjectMouse(dx / 4, dy / 4, 0, 0);
+        const duetos::i32 sx = qx + ((step == 3) ? rx : 0);
+        const duetos::i32 sy = qy + ((step == 3) ? ry : 0);
+        if (sx != 0 || sy != 0)
+        {
+            InjectMouse(sx, sy, 0, 0);
+        }
     }
 }
 
@@ -258,7 +269,7 @@ void ClearLoginFieldsPaced()
     }
 
     const auto fb = duetos::drivers::video::FramebufferGet();
-    if (fb.width == 0 || fb.height == 0)
+    if (!duetos::drivers::video::FramebufferAvailable() || fb.width == 0 || fb.height == 0)
     {
         FailClosed("no framebuffer attached (missing GRUB gfxmode/gfxpayload)");
     }
