@@ -1,5 +1,6 @@
 #pragma once
 
+#include "util/result.h"
 #include "util/types.h"
 
 /*
@@ -88,6 +89,10 @@ struct MousePacket
 /// on modern laptops that only expose USB input. Callers should not
 /// assume packets will arrive.
 void Ps2MouseInit();
+
+/// Tear down the PS/2 mouse IRQ route and clear init state so
+/// `RestartDriverDomain("drivers/input")` can cleanly re-run bring-up.
+::duetos::core::Result<void> Ps2MouseShutdown();
 
 /// Re-run the full controller bring-up after an ACPI S3 resume. The
 /// platform reset powered the 8042 down and IoApicInit rebuilt the
