@@ -56,6 +56,18 @@ void WriteAsciiByte(u8 b)
     arch::SerialWrite(out);
 }
 
+// Panic-safe, allocation-free CR3 page-table check. Verifying page presence
+// BEFORE reading guarantees DumpHexRegionSafe / DumpInstructionBytes /
+// DumpStackWindow never fault on unmapped higher-half addresses (such as
+// 0xFFFFFFFFFFFFFFE0 or unmapped kstack/boot-stack/poison guard pages, whose
+// trap-path guard classifiers run before extable lookup).
+bool IsKernelPageMapped(u64 va)
+{
+    const auto walk = ::duetos::mm::SnapshotPageWalk(va);
+    return walk.stop == ::duetos::mm::PageWalkStop::FourKiB || walk.stop == ::duetos::mm::PageWalkStop::TwoMiB ||
+           walk.stop == ::duetos::mm::PageWalkStop::OneGiB;
+}
+
 } // namespace
 
 bool PlausibleKernelAddress(u64 va)
@@ -93,28 +105,36 @@ void DumpInstructionBytes(const char* tag, u64 addr, u32 len)
     // faulting on the dump even with SafeReadKernel's fixup
     // (we don't want the fixup path triggering for every
     // multi-byte dump that straddles a page).
-    const u64 page_of_start = addr & kPageMask;
-    const u64 end_of_page = (page_of_start + kPageSize) - addr;
+    const u64 end_of_page = kPageSize - (addr & (kPageSize - 1ULL));
     if (len > end_of_page)
         len = static_cast<u32>(end_of_page);
+    if (len > 0)
+    {
+        const u64 max_rem_m1 = ~u64{0} - addr;
+        if (static_cast<u64>(len - 1u) > max_rem_m1)
+            len = static_cast<u32>(max_rem_m1) + 1u;
+    }
 
     u8 buf[kMaxInstructionDumpBytes];
     const bool kernel_range = PlausibleKernelAddress(addr);
     if (kernel_range)
     {
-        // Direct read — kernel-mapped, no fault expected. The
-        // SafeReadKernel path would also work but adds a function
-        // call + extable scan overhead per byte; the direct read
-        // is what the panic dump used to do.
-        const auto* p = reinterpret_cast<const u8*>(addr);
-        for (u32 i = 0; i < len; ++i)
-            buf[i] = p[i];
+        if (!IsKernelPageMapped(addr))
+        {
+            arch::SerialWrite(" <unreadable: page not mapped>\n");
+            return;
+        }
+        if (!::duetos::mm::SafeReadKernel(buf, reinterpret_cast<const void*>(addr), len))
+        {
+            arch::SerialWrite(" <unreadable: faulted on read>\n");
+            return;
+        }
         for (u32 i = 0; i < len; ++i)
         {
             arch::SerialWrite(" ");
             WriteHexByte(buf[i]);
         }
-        if (len < kMaxInstructionDumpBytes && (addr + len) % kPageSize == 0)
+        if (len < kMaxInstructionDumpBytes && !HexDumpStepWraps(addr, len) && ((addr + len) % kPageSize) == 0)
             arch::SerialWrite(" ..");
         arch::SerialWrite("\n");
     }
@@ -166,7 +186,11 @@ void DumpHexRegionSafe(const char* tag, u64 addr, u32 len, u64 skip_page_va)
     while (offset < len)
     {
         const u64 line_va = addr + offset;
-        const u32 line_len = (len - offset < kBytesPerLine) ? (len - offset) : kBytesPerLine;
+        const u32 line_len = ClampHexDumpLineLength(line_va, len - offset, kBytesPerLine);
+        if (line_len == 0)
+        {
+            break;
+        }
 
         arch::SerialWrite("  [");
         arch::SerialWrite(tag);
@@ -185,27 +209,42 @@ void DumpHexRegionSafe(const char* tag, u64 addr, u32 len, u64 skip_page_va)
         {
             arch::SerialWrite(" <skipped: faulting page>\n");
         }
+        else if (!IsKernelPageMapped(line_va))
+        {
+            arch::SerialWrite(" <unreadable: page not mapped>\n");
+        }
         else
         {
-            const auto* p = reinterpret_cast<const u8*>(line_va);
-            // Hex column.
-            for (u32 i = 0; i < line_len; ++i)
+            u8 line_buf[kBytesPerLine];
+            if (!::duetos::mm::SafeReadKernel(line_buf, reinterpret_cast<const void*>(line_va), line_len))
             {
-                arch::SerialWrite(" ");
-                WriteHexByte(p[i]);
+                arch::SerialWrite(" <unreadable: faulted on read>\n");
             }
-            // Pad short final lines so ASCII column aligns.
-            for (u32 i = line_len; i < kBytesPerLine; ++i)
+            else
             {
-                arch::SerialWrite("   ");
+                // Hex column.
+                for (u32 i = 0; i < line_len; ++i)
+                {
+                    arch::SerialWrite(" ");
+                    WriteHexByte(line_buf[i]);
+                }
+                // Pad short final lines so ASCII column aligns.
+                for (u32 i = line_len; i < kBytesPerLine; ++i)
+                {
+                    arch::SerialWrite("   ");
+                }
+                // ASCII column.
+                arch::SerialWrite("  |");
+                for (u32 i = 0; i < line_len; ++i)
+                {
+                    WriteAsciiByte(line_buf[i]);
+                }
+                arch::SerialWrite("|\n");
             }
-            // ASCII column.
-            arch::SerialWrite("  |");
-            for (u32 i = 0; i < line_len; ++i)
-            {
-                WriteAsciiByte(p[i]);
-            }
-            arch::SerialWrite("|\n");
+        }
+        if (HexDumpStepWraps(line_va, line_len))
+        {
+            break;
         }
         offset += line_len;
     }
@@ -275,10 +314,17 @@ void HexdumpSelfTest()
     Expect(PlausibleKernelAddress(self_va), "self_va in kernel range");
     DumpInstructionBytes("hexdump-selftest", self_va, 8);
 
-    // ----- DumpHexRegionSafe against an unmapped low VA -----
-    // Should print "<unreadable>" rather than fault; the call below
-    // not panicking IS the assertion.
+    // ----- DumpHexRegionSafe against unmapped low & top-of-space VAs -----
+    // Should print "<unreadable>" rather than fault; the calls below
+    // not panicking ARE the assertions.
     DumpHexRegionSafe("hexdump-selftest", 0x1000, 16, /*skip_page_va=*/0);
+    DumpHexRegionSafe("hexdump-selftest", 0xFFFFFFFFFFFFFFE0ULL, 96, /*skip_page_va=*/0);
+    {
+        const HexDumpWindow zero_win = ComputeFlankingDumpWindow(0, 32, 96);
+        Expect(zero_win.start == 0 && zero_win.len == 96, "cr2=0 window saturates at 0");
+        const HexDumpWindow top_win = ComputeFlankingDumpWindow(0xFFFFFFFFFFFFFFF0ULL, 32, 96);
+        Expect(top_win.start == 0xFFFFFFFFFFFFFFD0ULL && top_win.len == 48, "top-of-space window clamps without wrap");
+    }
 
     arch::SerialWrite("[hexdump-selftest] PASS (PlausibleKernelAddress + dump formatters)\n");
 }
@@ -309,18 +355,18 @@ void DumpStackWindow(const char* tag, u64 rsp, u32 quad_count)
     // guard page), which is exactly cr2 the recursive guard-page
     // panic reported. Clamp to "stay in the starting page" — the
     // most diagnostic-rich bytes are the first few quads anyway.
-    constexpr u64 kPageMaskLocal = ~(kPageSize - 1ULL);
-    const u64 page_top = (rsp & kPageMaskLocal) + kPageSize;
+    const u64 offset_in_page = rsp & (kPageSize - 1ULL);
+    const u64 max_quads_in_page = (kPageSize - offset_in_page) / 8ULL;
     for (u32 i = 0; i < quad_count; ++i)
     {
-        const u64 va = rsp + static_cast<u64>(i) * 8;
-        if (va + 8 > page_top)
+        if (static_cast<u64>(i) >= max_quads_in_page)
         {
             arch::SerialWrite("    ");
-            arch::SerialWriteHex(va);
+            arch::SerialWriteHex(rsp + static_cast<u64>(i) * 8ULL);
             arch::SerialWrite(" : <page-boundary: clamping window to stay off the kstack guard page>\n");
             break;
         }
+        const u64 va = rsp + static_cast<u64>(i) * 8ULL;
         if (!PlausibleKernelAddress(va))
         {
             arch::SerialWrite("    ");
@@ -328,7 +374,21 @@ void DumpStackWindow(const char* tag, u64 rsp, u32 quad_count)
             arch::SerialWrite(" : <unreadable>\n");
             break;
         }
-        const u64 value = *reinterpret_cast<const u64*>(va);
+        if (!IsKernelPageMapped(va))
+        {
+            arch::SerialWrite("    ");
+            arch::SerialWriteHex(va);
+            arch::SerialWrite(" : <unreadable: page not mapped>\n");
+            break;
+        }
+        u64 value = 0;
+        if (!::duetos::mm::SafeReadKernel(&value, reinterpret_cast<const void*>(va), sizeof(value)))
+        {
+            arch::SerialWrite("    ");
+            arch::SerialWriteHex(va);
+            arch::SerialWrite(" : <unreadable: faulted on read>\n");
+            break;
+        }
         arch::SerialWrite("    ");
         arch::SerialWriteHex(va);
         arch::SerialWrite(" : ");
