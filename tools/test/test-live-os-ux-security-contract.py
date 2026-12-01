@@ -192,28 +192,38 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
             self.assertEqual((m1.width, m1.height), (16, 16))
             self.assertEqual(m1.unique_colors_sampled, 4)
             self.assertEqual(m1.non_black_ratio, 1.0)
+            self.assertGreater(m1.bright_pixel_ratio, 0.2)
             self.assertEqual(m1_same.pixel_delta_vs_prev, 0.0)
             self.assertAlmostEqual(m2.pixel_delta_vs_prev, 0.25, places=3)
 
-    def test_parse_purple_scorecard_handles_hex_and_decimal_formats(self) -> None:
+    def test_parse_purple_scorecard_handles_hex_decimal_and_require_full_20(self) -> None:
         hex_log = (
             "[purple] self-test PASS (phase1=5 phase2_persistence=1+ phase2_runbook=1+)\n"
-            "[purple] scorecard:\n"
+            "[purple] scorecard (complete=1):\n"
             "[purple]   attacks: run=0x14 passed=0x14 failed=0x0 skipped=0x0\n"
             "[purple]   events: observed=0x8 dropped=0x0 runbooks=0x2 policy_changes=0x0\n"
-            "[purple]   coverage: 0x64% (passed/effective)\n"
+            "[purple]   coverage: 100% (passed/effective)\n"
         )
-        parsed = suite_mod.parse_purple_scorecard(hex_log)
-        self.assertTrue(parsed["ok"])
+        parsed = suite_mod.parse_purple_scorecard(hex_log, require_full_20=True)
+        self.assertTrue(parsed["ok"], parsed)
+        self.assertTrue(parsed["scorecard"]["ran_to_completion"])
         self.assertEqual(parsed["scorecard"]["attacks_run"], 20)
         self.assertEqual(parsed["scorecard"]["coverage_pct"], 100)
 
+        # Self-test alone satisfies default boot check, NOT --run-purple require_full_20.
+        selftest_only = "[purple] self-test PASS (phase1=5)\n"
+        self.assertTrue(suite_mod.parse_purple_scorecard(selftest_only, require_full_20=False)["ok"])
+        self.assertFalse(suite_mod.parse_purple_scorecard(selftest_only, require_full_20=True)["ok"])
+
+        incomplete = hex_log.replace("complete=1", "complete=0")
+        self.assertFalse(suite_mod.parse_purple_scorecard(incomplete, require_full_20=True)["ok"])
+
         failing_dec = (
-            "[purple] scorecard:\n"
+            "[purple] scorecard (complete=1):\n"
             "[purple]   attacks: run=20 passed=19 failed=1 skipped=0\n"
             "[purple]   coverage: 95% (passed/effective)\n"
         )
-        parsed_fail = suite_mod.parse_purple_scorecard(failing_dec)
+        parsed_fail = suite_mod.parse_purple_scorecard(failing_dec, require_full_20=True)
         self.assertFalse(parsed_fail["ok"])
         self.assertEqual(parsed_fail["scorecard"]["attacks_failed"], 1)
 
@@ -222,6 +232,7 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
             "[smp] online=4/4\n"
             "[video/fb] online 1024x768\n"
             "[elf-test] deliberate PANIC sanity line in selftest\n"
+            "  LOCKDEP          LOCK-ORDER VALIDATOR STATUS / PANIC MODE\n"
             "boot : metrics bringup-complete\n"
         )
         ok_health = suite_mod.analyze_serial_health(clean_serial)
@@ -237,15 +248,20 @@ class LiveSuiteParserAndImageTests(unittest.TestCase):
 class _MockQmpServer:
     """Minimal loopback TCP QMP server for deterministic end-to-end runner tests."""
 
-    def __init__(self, serial_log: Path, mode: str = "normal") -> None:
+    def __init__(self, serial_log: Path, mode: str = "normal", purple_mode: str = "pass_20") -> None:
         self.serial_log = serial_log
         self.mode = mode
+        self.purple_mode = purple_mode
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(4)
         self.port = int(self.sock.getsockname()[1])
         self.commands: list[dict[str, object]] = []
+        self.key_chords: list[tuple[str, ...]] = []
+        self.hmp_lines: list[str] = []
         self._frame_seq = 0
+        self._light_theme = False
+        self._tty_line = ""
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._serve, daemon=True)
         self._thread.start()
@@ -258,13 +274,22 @@ class _MockQmpServer:
             return
         seq = 1 if self.mode == "frozen" else self._frame_seq
         seed = (seq * 37) & 0xFF
-        palette = (
-            bytes([20 + (seed % 80), 60, 120]),
-            bytes([210, 150, 40 + (seed % 60)]),
-            bytes([30, 180, 140]),
-            bytes([240, 240, 245]),
-            bytes([50, 55, 70]),
-        )
+        if self._light_theme and self.mode != "dark_stuck_on_light":
+            palette = (
+                bytes([235, 240, 248]),
+                bytes([220, 228, 240]),
+                bytes([200, 215, 232]),
+                bytes([248, 250, 252]),
+                bytes([40 + (seed % 50), 120, 180]),
+            )
+        else:
+            palette = (
+                bytes([20 + (seed % 80), 45, 75]),
+                bytes([35, 55, 40 + (seed % 60)]),
+                bytes([25, 80, 95]),
+                bytes([240, 240, 245]),
+                bytes([30, 35, 50]),
+            )
         tile = b"".join(palette)
         repeats = (w * h * 3) // len(tile) + 1
         rgb = (tile * repeats)[: w * h * 3]
@@ -293,23 +318,62 @@ class _MockQmpServer:
                     cmd = req.get("execute")
                     args = req.get("arguments", {})
                     if cmd == "send-key":
-                        keys = [k.get("data") for k in args.get("keys", [])]
-                        if keys == ["ctrl", "esc"]:
+                        keys = tuple(str(k.get("data")) for k in args.get("keys", []))
+                        self.key_chords.append(keys)
+                        if keys == ("ctrl", "esc"):
                             self._append_serial("[ui] ^Esc Start menu toggle")
-                        elif keys == ["alt", "tab"]:
+                        elif keys == ("alt", "tab"):
                             self._append_serial("[ui] alt-tab")
-                        elif keys == ["ctrl", "alt", "left"]:
+                        elif keys == ("ctrl", "alt", "left"):
                             self._append_serial("[ui] snap-left")
-                        elif keys == ["ctrl", "alt", "right"]:
+                        elif keys == ("ctrl", "alt", "right"):
                             self._append_serial("[ui] snap-right")
-                        elif keys == ["ctrl", "alt", "y"]:
+                        elif keys == ("ctrl", "alt", "y"):
                             self._append_serial("[ui] theme -> Slate10")
-                        elif keys == ["ctrl", "alt", "1"]:
-                            self._append_serial("[ui] theme set -> Classic")
+                        elif keys == ("ctrl", "alt", "1"):
+                            self._light_theme = False
+                            self._append_serial("[ui] theme set -> classic")
+                        elif keys == ("ctrl", "alt", "4"):
+                            self._light_theme = False
+                            self._append_serial("[ui] theme set -> duet")
+                        elif keys == ("ctrl", "alt", "5"):
+                            self._light_theme = True
+                            self._append_serial("[ui] theme set -> duetlight")
+                        elif keys == ("ctrl", "f"):
+                            self._append_serial("[ui] ^F notes toggle find bar")
+                        elif len(keys) == 1 and len(keys[0]) == 1 and keys[0].isalnum():
+                            self._tty_line += keys[0]
+                        elif keys == ("spc",):
+                            self._tty_line += " "
+                        elif keys == ("ret",):
+                            submitted = self._tty_line.strip()
+                            self._tty_line = ""
+                            if submitted == "purple":
+                                if self.purple_mode == "pass_20":
+                                    self._append_serial(
+                                        "[purple] scorecard (complete=1):\n"
+                                        "[purple]   attacks: run=0x14 passed=0x14 failed=0x0 skipped=0x0\n"
+                                        "[purple]   events: observed=0x7 dropped=0x0 runbooks=0x2 policy_changes=0x2\n"
+                                        "[purple]   coverage: 100% (passed/effective)"
+                                    )
+                                elif self.purple_mode == "fail_partial":
+                                    self._append_serial(
+                                        "[purple] scorecard (complete=1):\n"
+                                        "[purple]   attacks: run=0x14 passed=0x12 failed=0x2 skipped=0x0\n"
+                                        "[purple]   coverage: 90% (passed/effective)"
+                                    )
+                                elif self.purple_mode == "panic":
+                                    self._append_serial(
+                                        "** CPU EXCEPTION **\n"
+                                        '[panic-summary] subsystem=arch/traps msg="#PF Page fault" value=0x0'
+                                    )
                     elif cmd == "human-monitor-command":
                         cmdline = str(args.get("command-line", ""))
+                        self.hmp_lines.append(cmdline)
                         if cmdline == "mouse_button 1":
                             self._append_serial("[ui] show-desktop ON")
+                        elif cmdline == "mouse_button 2":
+                            self._append_serial("[ui] right-click target=taskbar\n[ui] right-click target=desktop")
                     elif cmd == "screendump":
                         self._write_ppm(Path(str(args["filename"])))
                     stream.write(b'{"return": {}}\r\n')
@@ -356,6 +420,7 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
 
             self.assertEqual(rc, 0, summary)
             self.assertTrue(summary["ok"], summary)
+            self.assertEqual(summary["schema_version"], 2)
             stage_names = [s["name"] for s in summary["stages"]]
             self.assertEqual(
                 stage_names,
@@ -367,10 +432,26 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
                     "window_drag_snap_resize",
                     "theme_cycling",
                     "show_desktop",
+                    "browser_tabs_library_and_light_theme",
+                    "files_live_filter",
+                    "notes_inline_find",
+                    "context_menus_taskbar_and_desktop",
                     "drsh_security_and_purple_scorecard",
                     "serial_health_gate",
                 ],
             )
+            for required_chord in (
+                ("ctrl", "t"),
+                ("ctrl", "tab"),
+                ("ctrl", "w"),
+                ("ctrl", "b"),
+                ("ctrl", "alt", "5"),
+                ("slash",),
+                ("ctrl", "f"),
+            ):
+                self.assertIn(required_chord, server.key_chords)
+            self.assertIn(f"mouse_button {suite_mod.MOUSE_BTN_RIGHT}", server.hmp_lines)
+            self.assertEqual(suite_mod.MOUSE_BTN_RIGHT, 2)
             self.assertTrue((out_dir / "summary.json").is_file())
             for png_name in (
                 "01-desktop-ready.png",
@@ -383,10 +464,138 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
                 "06-theme-cycled.png",
                 "07a-show-desktop-on.png",
                 "07b-show-desktop-restored.png",
+                "08b-browser-tabs-cycled.png",
+                "08d-browser-library.png",
+                "08e-aurora-light-theme.png",
+                "09b-files-filtered.png",
+                "09c-files-filter-cleared.png",
+                "10b-notes-find-open.png",
+                "10c-notes-find-closed.png",
+                "11b-context-menu-taskbar.png",
+                "11d-context-menu-desktop.png",
             ):
                 p = out_dir / "screenshots" / png_name
                 self.assertTrue(p.is_file(), png_name)
                 self.assertEqual(p.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+
+    def test_run_suite_with_run_purple_verifies_live_20_of_20_and_rejects_partial(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_ok = Path(tmp) / "purple_ok"
+            out_ok.mkdir(parents=True, exist_ok=True)
+            slog_ok = out_ok / "serial.log"
+            slog_ok.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            srv_ok = _MockQmpServer(slog_ok, purple_mode="pass_20")
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{srv_ok.port}",
+                        "--serial-log",
+                        str(slog_ok),
+                        "--out-dir",
+                        str(out_ok),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                        "--run-purple",
+                    ]
+                )
+                summary_ok, rc_ok = suite_mod.run_suite(args)
+            finally:
+                srv_ok.close()
+            self.assertEqual(rc_ok, 0, summary_ok)
+            self.assertTrue(summary_ok["ok"])
+            self.assertIn("live_admin_purple_scorecard", [s["name"] for s in summary_ok["stages"]])
+
+            out_bad = Path(tmp) / "purple_bad"
+            out_bad.mkdir(parents=True, exist_ok=True)
+            slog_bad = out_bad / "serial.log"
+            slog_bad.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            srv_bad = _MockQmpServer(slog_bad, purple_mode="fail_partial")
+            try:
+                args_bad = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{srv_bad.port}",
+                        "--serial-log",
+                        str(slog_bad),
+                        "--out-dir",
+                        str(out_bad),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                        "--run-purple",
+                    ]
+                )
+                summary_bad, rc_bad = suite_mod.run_suite(args_bad)
+            finally:
+                srv_bad.close()
+            self.assertEqual(rc_bad, 1)
+            self.assertFalse(summary_bad["ok"])
+            self.assertIn("live_admin_purple_scorecard", summary_bad["stages_failed"])
+
+            out_panic = Path(tmp) / "purple_panic"
+            out_panic.mkdir(parents=True, exist_ok=True)
+            slog_panic = out_panic / "serial.log"
+            slog_panic.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            srv_panic = _MockQmpServer(slog_panic, purple_mode="panic")
+            try:
+                args_panic = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{srv_panic.port}",
+                        "--serial-log",
+                        str(slog_panic),
+                        "--out-dir",
+                        str(out_panic),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                        "--run-purple",
+                    ]
+                )
+                summary_panic, rc_panic = suite_mod.run_suite(args_panic)
+            finally:
+                srv_panic.close()
+            self.assertEqual(rc_panic, 1)
+            self.assertIn("live_admin_purple_scorecard", summary_panic["stages_failed"])
+            self.assertIn("serial_health_gate", summary_panic["stages_failed"])
+
+    def test_run_suite_rejects_dark_canvas_when_aurora_light_theme_requested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "dark_stuck"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            serial_log = out_dir / "serial.log"
+            serial_log.write_text("[purple] self-test PASS\nboot : metrics bringup-complete\n", encoding="utf-8")
+            server = _MockQmpServer(serial_log, mode="dark_stuck_on_light")
+            try:
+                args = suite_mod.parse_args(
+                    [
+                        "--connect-only",
+                        "--qmp-endpoint",
+                        f"tcp:127.0.0.1:{server.port}",
+                        "--serial-log",
+                        str(serial_log),
+                        "--out-dir",
+                        str(out_dir),
+                        "--settle",
+                        "0",
+                        "--step-delay",
+                        "0.0005",
+                    ]
+                )
+                summary, rc = suite_mod.run_suite(args)
+            finally:
+                server.close()
+            self.assertEqual(rc, 1)
+            self.assertFalse(summary["ok"])
+            self.assertIn("browser_tabs_library_and_light_theme", summary["stages_failed"])
 
     def test_run_suite_rejects_frozen_frames_even_when_serial_markers_fire(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -422,8 +631,13 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
             self.assertFalse(summary["ok"])
             for must_fail in (
                 "start_menu",
+                "quick_search",
                 "app_launches_and_alt_tab",
                 "window_drag_snap_resize",
+                "browser_tabs_library_and_light_theme",
+                "files_live_filter",
+                "notes_inline_find",
+                "context_menus_taskbar_and_desktop",
                 "theme_cycling",
                 "show_desktop",
             ):
@@ -466,6 +680,10 @@ class LiveSuiteEndToEndMockQmpTests(unittest.TestCase):
                 "quick_search",
                 "app_launches_and_alt_tab",
                 "window_drag_snap_resize",
+                "browser_tabs_library_and_light_theme",
+                "files_live_filter",
+                "notes_inline_find",
+                "context_menus_taskbar_and_desktop",
                 "theme_cycling",
                 "show_desktop",
             ):
