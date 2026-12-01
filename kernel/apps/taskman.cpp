@@ -1,5 +1,6 @@
 #include "apps/taskman.h"
 
+#include "apps/files_filter.h"
 #include "arch/x86_64/serial.h"
 #include "debug/probes.h"
 #include "arch/x86_64/timer.h"
@@ -450,10 +451,12 @@ constinit SortMode g_sort = SortMode::Cpu;
 // for PID, NAME, STATE. Toggled when the user clicks the active
 // column header again or presses S on an already-active column.
 constinit bool g_sort_asc = false;
-constinit duetos::u32 g_selected = 0;         // index into g_rows
-constinit duetos::u32 g_first_visible = 0;    // top of viewport
-constinit duetos::u32 g_row_count = 0;        // valid rows in g_rows
-Row g_rows[kMaxRows];                         // last snapshot
+constinit duetos::u32 g_selected = 0;      // index into g_rows
+constinit duetos::u32 g_first_visible = 0; // top of viewport
+constinit duetos::u32 g_row_count = 0;     // valid rows in g_rows
+constinit duetos::u32 g_raw_row_count = 0; // pre-filter row count
+Row g_rows[kMaxRows];                      // last snapshot
+constinit ux::QueryBuffer<32> g_filter = {};
 constinit duetos::u64 g_total_ticks_snap = 1; // for CPU% denominator
 constinit duetos::u64 g_idle_ticks_snap = 0;
 constinit duetos::u64 g_kill_target_pid = 0; // pending kill-confirm
@@ -893,7 +896,20 @@ void RefreshTaskmanStatus()
     g_footer_text[0] = '\0';
     auto put = [&](const char* s) { StatusAppend(g_footer_text, sizeof(g_footer_text), &o, s); };
 
-    if (Pal().aurora)
+    if (g_filter.active || g_filter.focused || g_filter.len > 0)
+    {
+        put("FILTER \"");
+        put(g_filter.buf);
+        put("\" (");
+        char num[16];
+        FmtU64Plain(g_row_count, num, sizeof(num));
+        put(num);
+        put("/");
+        FmtU64Plain(g_raw_row_count, num, sizeof(num));
+        put(num);
+        put(")  ESC:CLEAR  ENTER:INFO");
+    }
+    else if (Pal().aurora)
     {
         // The reference's status bar: counts, aggregate CPU, memory.
         // These are the numbers the flat palettes carry in the stats
@@ -927,9 +943,9 @@ void RefreshTaskmanStatus()
     }
     else
     {
-        put("TAB:VIEW  UP/DN PGUP/PGDN  S:SORT-");
+        put("TAB:VIEW UP/DN /:FILTER ENTER:INFO S:SORT-");
         put(SortModeName(g_sort));
-        put("  K:KILL  R:REFRESH");
+        put(" K:KILL R:REF");
     }
 
     if (o < sizeof(g_footer_text))
@@ -1229,6 +1245,28 @@ void ComputeThreadCounts()
     }
 }
 
+void FilterRowsInPlace()
+{
+    g_raw_row_count = g_row_count;
+    if (g_filter.len == 0)
+        return;
+    duetos::u32 write = 0;
+    char pid_buf[16];
+    for (duetos::u32 i = 0; i < g_row_count; ++i)
+    {
+        const Row& r = g_rows[i];
+        bool match = ux::ContainsCi(r.name, g_filter.buf);
+        if (!match && r.has_process)
+        {
+            FmtU64Plain(r.owner_pid, pid_buf, sizeof(pid_buf));
+            match = ux::ContainsCi(pid_buf, g_filter.buf);
+        }
+        if (match)
+            g_rows[write++] = r;
+    }
+    g_row_count = write;
+}
+
 void RebuildSnapshot()
 {
     g_row_count = 0;
@@ -1238,8 +1276,8 @@ void RebuildSnapshot()
     g_total_ticks_snap = stats.total_ticks == 0 ? 1 : stats.total_ticks;
     g_idle_ticks_snap = stats.idle_ticks;
     SortRows();
-    if (g_selected >= g_row_count)
-        g_selected = g_row_count == 0 ? 0 : g_row_count - 1;
+    FilterRowsInPlace();
+    g_selected = ux::ClampSelection(g_selected, g_row_count);
 }
 
 // Append one HistorySample to the ring if at least
@@ -2323,6 +2361,54 @@ void OpenKillDialogForSelected()
     duetos::drivers::video::MessageBoxOpen("TASK MANAGER", body, OnKillConfirm, nullptr);
 }
 
+void OpenInspectDialogForSelected()
+{
+    if (g_row_count == 0 || g_selected >= g_row_count)
+        return;
+    const Row& r = g_rows[g_selected];
+    static char body[160];
+    duetos::u32 o = 0;
+    auto put = [&](const char* s) { ux::AppendLiteral(body, sizeof(body), &o, s); };
+    auto put_num = [&](duetos::u64 v)
+    {
+        char num[24];
+        FmtU64Plain(v, num, sizeof(num));
+        put(num);
+    };
+    body[0] = '\0';
+    put("Task: ");
+    put(r.name);
+    put("\nPID: ");
+    if (r.has_process)
+        put_num(r.owner_pid);
+    else
+        put("kernel");
+    put("  State: ");
+    put(StateLabel(r.state));
+    const char* abi = AbiBadge(r.abi);
+    if (abi != nullptr)
+    {
+        put("\nABI: ");
+        put(abi);
+    }
+    put("\nThreads: ");
+    put_num(r.threads);
+    put("  Mem: ");
+    if (r.has_process)
+    {
+        put_num(r.mapped_kib);
+        put(" KiB");
+    }
+    else
+    {
+        put("--");
+    }
+    put("\nTicks: ");
+    put_num(r.ticks_run);
+    duetos::drivers::video::MessageBoxOpen(
+        "TASK DETAILS", body, [](duetos::drivers::video::DialogResult, const char*, void*) {}, nullptr);
+}
+
 } // namespace
 
 void TaskmanInit(duetos::drivers::video::WindowHandle handle)
@@ -2337,8 +2423,53 @@ duetos::drivers::video::WindowHandle TaskmanWindow()
     return g_handle;
 }
 
+bool TaskmanClearFilter()
+{
+    const bool had = g_filter.active || g_filter.focused || (g_filter.len > 0);
+    g_filter.Clear();
+    g_selected = 0;
+    g_first_visible = 0;
+    return had;
+}
+
 bool TaskmanFeedChar(char c)
 {
+    if (c == '\n' || c == '\r')
+    {
+        g_filter.focused = false;
+        OpenInspectDialogForSelected();
+        return true;
+    }
+    if (c == '/')
+    {
+        if (g_filter.focused && g_filter.len == 0)
+            TaskmanClearFilter();
+        else
+        {
+            g_filter.active = true;
+            g_filter.focused = true;
+        }
+        return true;
+    }
+    if (g_filter.focused)
+    {
+        if (static_cast<duetos::u8>(c) == 0x08)
+        {
+            if (!g_filter.Backspace())
+                g_filter.Clear();
+            g_selected = 0;
+            g_first_visible = 0;
+            return true;
+        }
+        if (g_filter.Append(c))
+        {
+            g_selected = 0;
+            g_first_visible = 0;
+            return true;
+        }
+        if (ux::IsPrintableAscii(c))
+            return true;
+    }
     if (c == '\t')
     {
         // Cycle the tabs the active theme exposes: PROCESSES <->
@@ -2377,10 +2508,29 @@ bool TaskmanFeedChar(char c)
 
 bool TaskmanFeedKey(duetos::u16 keycode)
 {
+    if (keycode == duetos::drivers::input::kKeyEsc)
+        return TaskmanClearFilter();
+    if (keycode == duetos::drivers::input::kKeyArrowLeft)
+    {
+        const duetos::u32 count = TabCount();
+        const duetos::u32 cur = static_cast<duetos::u32>(g_tab);
+        g_tab = static_cast<Tab>((cur == 0) ? (count - 1U) : (cur - 1U));
+        return true;
+    }
+    if (keycode == duetos::drivers::input::kKeyArrowRight)
+    {
+        const duetos::u32 next = static_cast<duetos::u32>(g_tab) + 1U;
+        g_tab = (next >= TabCount()) ? Tab::Processes : static_cast<Tab>(next);
+        return true;
+    }
     if (g_row_count == 0)
         return false;
     switch (keycode)
     {
+    case duetos::drivers::input::kKeyEnter:
+        g_filter.focused = false;
+        OpenInspectDialogForSelected();
+        return true;
     case duetos::drivers::input::kKeyArrowUp:
         if (g_selected > 0)
             --g_selected;
@@ -2415,21 +2565,12 @@ bool TaskmanFeedKey(duetos::u16 keycode)
     }
 }
 
-void TaskmanOnWheel(duetos::i32 dz, duetos::u8 /*modifiers*/)
+void TaskmanOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    if (g_row_count == 0)
+    if (g_row_count == 0 || dz == 0)
         return;
-    if (dz > 0)
-    {
-        // Wheel up — step toward row 0.
-        const duetos::u32 step = static_cast<duetos::u32>(dz);
-        g_selected = (g_selected > step) ? g_selected - step : 0;
-    }
-    else if (dz < 0)
-    {
-        const duetos::u32 step = static_cast<duetos::u32>(-dz);
-        g_selected = (g_selected + step >= g_row_count) ? g_row_count - 1 : g_selected + step;
-    }
+    const duetos::u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    g_selected = ux::WheelStepSelection(g_selected, g_row_count, dz, step);
 }
 
 void TaskmanSelfTest()
@@ -2708,7 +2849,33 @@ void TaskmanSelfTest()
     if (g_footer_text[0] == '\0')
         fail(18);
 
+    // Filter + smooth wheel + Left/Right tab switch checks on synthetic table.
+    g_row_count = 4;
+    fill(g_rows[0], 1, 10, "boot", 5, static_cast<duetos::u8>(TaskState::Sleeping), 8u);
+    fill(g_rows[1], 2, 20, "alpha", 50, static_cast<duetos::u8>(TaskState::Running), 64u);
+    fill(g_rows[2], 3, 30, "beta", 1, static_cast<duetos::u8>(TaskState::Ready), 4u);
+    fill(g_rows[3], 4, 5, "Gamma", 100, static_cast<duetos::u8>(TaskState::Blocked), 128u);
+    g_selected = 0;
+    TaskmanOnWheel(-1, 0U);
+    if (g_selected != 3U)
+        fail(19);
+    TaskmanOnWheel(1, 0U);
+    if (g_selected != 0U)
+        fail(20);
+    if (!TaskmanFeedChar('/') || !TaskmanFeedChar('a') || !TaskmanFeedChar('m'))
+        fail(21);
+    FilterRowsInPlace();
+    if (g_row_count != 1U || CompareNamesCi(g_rows[0].name, "Gamma") != 0)
+        fail(22);
+    if (!TaskmanFeedKey(duetos::drivers::input::kKeyEsc) || g_filter.len != 0)
+        fail(23);
+
     g_tab = saved_tab;
+    g_row_count = saved_count;
+    for (duetos::u32 i = 0; i < kMaxRows; ++i)
+        g_rows[i] = saved[i];
+    g_sort = saved_mode;
+    g_sort_asc = saved_asc;
 
     g_self_test_passed = pass;
     if (pass)

@@ -1,5 +1,6 @@
 #include "apps/files.h"
 
+#include "apps/files_filter.h"
 #include "apps/imageview.h"
 #include "apps/notes.h"
 #include "apps/trash.h"
@@ -416,6 +417,12 @@ struct State
     char typeahead_buf[32];
     u32 typeahead_len;
     u64 typeahead_tick; // tick stamp of the last typeahead key press
+
+    // Live incremental directory filter (click Search box, press '/',
+    // or Ctrl+F). Case-insensitive substring match against entry names.
+    // Persists across selection/wheel/sort until cleared via Esc, [x],
+    // mode switch, or directory navigation.
+    ux::QueryBuffer<32> filter;
 };
 
 constinit State g_state = {};
@@ -1015,6 +1022,7 @@ bool Fat32DescendInto(const duetos::fs::fat32::DirEntry& e)
     g_state.fat_path_names[g_state.fat_depth][ni] = '\0';
     ++g_state.fat_depth;
     g_state.fat_selection = 0;
+    g_state.filter.Clear();
     KLOG_DEBUG_S("files", "fat32 descend into", "name", e.name);
     return true;
 }
@@ -1031,6 +1039,7 @@ bool Fat32AscendToParent()
     if (g_state.fat_hist_pos > 0)
         --g_state.fat_hist_pos;
     g_state.fat_selection = 0;
+    g_state.filter.Clear();
     KLOG_DEBUG("files", "fat32 ascend to parent");
     return true;
 }
@@ -1058,6 +1067,7 @@ void Fat32HistBack()
     if (g_state.fat_depth > 0)
         --g_state.fat_depth;
     g_state.fat_selection = 0;
+    g_state.filter.Clear();
     RescanFat32();
     duetos::drivers::video::NotifyShow("back");
     KLOG_DEBUG("files", "fat32 history back");
@@ -1094,6 +1104,7 @@ void Fat32HistForward()
         ++g_state.fat_hist_pos;
     }
     g_state.fat_selection = 0;
+    g_state.filter.Clear();
     RescanFat32();
     duetos::drivers::video::NotifyShow("forward");
     KLOG_DEBUG("files", "fat32 history forward");
@@ -1181,6 +1192,7 @@ void SwitchToRam()
     {
         g_state.mode = Mode::Ramfs;
         TypeaheadReset();
+        g_state.filter.Clear();
         duetos::drivers::video::NotifyShow("files: ram view");
     }
 }
@@ -1195,6 +1207,7 @@ void SwitchToDisk()
         g_state.fat_hist_len = 0;
         g_state.fat_hist_pos = 0;
         TypeaheadReset();
+        g_state.filter.Clear();
         RescanFat32();
         duetos::drivers::video::NotifyShow("files: disk view");
     }
@@ -1207,6 +1220,7 @@ void SwitchToTrash()
         g_state.mode = Mode::Trash;
         g_state.trash_selection = 0;
         TypeaheadReset();
+        g_state.filter.Clear();
         RescanTrash();
         duetos::drivers::video::NotifyShow("files: trash view");
     }
@@ -1220,6 +1234,7 @@ void SwitchToDrive()
         g_state.duet_selection = 0;
         g_state.duet_depth = 0;
         TypeaheadReset();
+        g_state.filter.Clear();
         RescanDuetFs();
         duetos::drivers::video::NotifyShow("files: main drive");
     }
@@ -1227,7 +1242,12 @@ void SwitchToDrive()
 
 // ---- End mode-switch helpers ------------------------------------------
 
-u32 ModeCount()
+bool FilterIsFiltering()
+{
+    return g_state.filter.len != 0;
+}
+
+u32 RawModeCount()
 {
     if (g_state.mode == Mode::Fat32)
         return g_state.fat_count;
@@ -1236,6 +1256,73 @@ u32 ModeCount()
     if (g_state.mode == Mode::DuetFs)
         return g_state.duet_count;
     return CountChildren(RamfsCur());
+}
+
+const char* RawModeEntryName(u32 raw_idx, char (&scratch)[65])
+{
+    if (g_state.mode == Mode::Fat32)
+        return (raw_idx < g_state.fat_count) ? g_state.fat_entries[raw_idx].name : nullptr;
+    if (g_state.mode == Mode::Trash)
+        return (raw_idx < g_state.trash_count) ? g_state.trash_entries[raw_idx].name : nullptr;
+    if (g_state.mode == Mode::DuetFs)
+    {
+        if (raw_idx >= g_state.duet_count)
+            return nullptr;
+        const auto& e = g_state.duet_entries[raw_idx];
+        const u32 nl = e.name_len < 64 ? e.name_len : 64;
+        for (u32 k = 0; k < nl; ++k)
+            scratch[k] = static_cast<char>(e.name[k]);
+        scratch[nl] = '\0';
+        return scratch;
+    }
+    const duetos::fs::RamfsNode* cur = RamfsCur();
+    if (cur == nullptr || cur->children == nullptr)
+        return nullptr;
+    const u32 total = CountChildren(cur);
+    if (raw_idx >= total || cur->children[raw_idx] == nullptr)
+        return nullptr;
+    return cur->children[raw_idx]->name;
+}
+
+u32 FilteredModeCount()
+{
+    const u32 total = RawModeCount();
+    if (!FilterIsFiltering())
+        return total;
+    u32 matches = 0;
+    char scratch[65];
+    for (u32 i = 0; i < total; ++i)
+    {
+        const char* nm = RawModeEntryName(i, scratch);
+        if (ux::ContainsCi(nm, g_state.filter.buf))
+            ++matches;
+    }
+    return matches;
+}
+
+u32 FilteredToRaw(u32 vis_idx)
+{
+    if (!FilterIsFiltering())
+        return vis_idx;
+    const u32 total = RawModeCount();
+    u32 seen = 0;
+    char scratch[65];
+    for (u32 i = 0; i < total; ++i)
+    {
+        const char* nm = RawModeEntryName(i, scratch);
+        if (ux::ContainsCi(nm, g_state.filter.buf))
+        {
+            if (seen == vis_idx)
+                return i;
+            ++seen;
+        }
+    }
+    return total;
+}
+
+u32 ModeCount()
+{
+    return FilteredModeCount();
 }
 
 u32 ModeSelection()
@@ -1341,7 +1428,17 @@ void DrawListHeaderWithCount(u32 cx, u32 cy, u32 cw, const char* path, u32 count
     char num[24];
     WriteU64Dec(num, sizeof(num), count);
     put(num);
-    put((count == 1) ? " item" : " items");
+    if (FilterIsFiltering())
+    {
+        put("/");
+        WriteU64Dec(num, sizeof(num), RawModeCount());
+        put(num);
+        put((count == 1) ? " match" : " matches");
+    }
+    else
+    {
+        put((count == 1) ? " item" : " items");
+    }
     if (sort_by != nullptr)
     {
         put(", by ");
@@ -1575,25 +1672,33 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
         }
     }
     header[h_off] = '\0';
-    DrawListHeaderWithCount(cx, cy, cw, header, CountChildren(RamfsCur()), 0x0080F088);
+    const u32 n = ModeCount();
+    DrawListHeaderWithCount(cx, cy, cw, header, n, 0x0080F088);
+
+    if (n == 0 && FilterIsFiltering())
+    {
+        FramebufferDrawString(cx + 4, cy + 2 + row_h + 4, "(no matching entries - Esc to clear)", ListDim(), ListBg());
+        return;
+    }
 
     const ListGeom geom = ListGeomFor(cy, ch);
     const u32 list_top = geom.top;
-    const u32 n = CountChildren(cur);
     const u32 max_rows = geom.max_rows;
-    const u32 first = ListFirstVisible(n, g_state.ramfs_selection, max_rows);
+    const u32 sel = ux::ClampSelection(g_state.ramfs_selection, n);
+    g_state.ramfs_selection = sel;
+    const u32 first = ListFirstVisible(n, sel, max_rows);
     for (u32 i = 0; i < max_rows && first + i < n; ++i)
     {
         const u32 idx = first + i;
-        const duetos::fs::RamfsNode* child = cur->children[idx];
+        const u32 raw_idx = FilteredToRaw(idx);
+        const duetos::fs::RamfsNode* child = cur->children[raw_idx];
         if (child == nullptr)
             break;
         const bool is_dir = (child->type == duetos::fs::RamfsNodeType::kDir);
         // ramfs payloads are already resident, so the ABI badge can be
         // read off the image header instead of guessed from the name.
-        DrawRowGeneric(cx, list_top + i * row_h, cw, i, is_dir, child->name, is_dir ? 0 : child->file_size,
-                       idx == g_state.ramfs_selection, 0, is_dir ? nullptr : child->file_bytes,
-                       is_dir ? 0 : child->file_size);
+        DrawRowGeneric(cx, list_top + i * row_h, cw, i, is_dir, child->name, is_dir ? 0 : child->file_size, idx == sel,
+                       0, is_dir ? nullptr : child->file_bytes, is_dir ? 0 : child->file_size);
     }
     // Footer hint line moved to the AppLabel painted by DrawFn —
     // RefreshFooterText composes the per-mode text + pending-prompt
@@ -1609,7 +1714,8 @@ void DrawFat32(u32 cx, u32 cy, u32 cw, u32 ch)
 
     char header[80];
     Fat32BuildPathHeader(header, sizeof(header));
-    DrawListHeaderWithCount(cx, cy, cw, header, g_state.fat_count, 0x0080F088, SortModeName(g_state.sort));
+    const u32 n = ModeCount();
+    DrawListHeaderWithCount(cx, cy, cw, header, n, 0x0080F088, SortModeName(g_state.sort));
 
     if (g_state.fat_count == 0)
     {
@@ -1617,21 +1723,27 @@ void DrawFat32(u32 cx, u32 cy, u32 cw, u32 ch)
         // Footer hint -> AppLabel (RefreshFooterText / DrawFn).
         return;
     }
+    if (n == 0)
+    {
+        FramebufferDrawString(cx + 4, cy + 2 + row_h + 4, "(no matching entries - Esc to clear)", ListDim(), ListBg());
+        return;
+    }
 
     const ListGeom geom = ListGeomFor(cy, ch);
     const u32 list_top = geom.top;
-    const u32 n = g_state.fat_count;
     const u32 max_rows = geom.max_rows;
-    const u32 first = ListFirstVisible(n, g_state.fat_selection, max_rows);
+    const u32 sel = ux::ClampSelection(g_state.fat_selection, n);
+    g_state.fat_selection = sel;
+    const u32 first = ListFirstVisible(n, sel, max_rows);
     const u32 list_w =
         (cw > duetos::drivers::video::kScrollbarWidth + 2) ? cw - duetos::drivers::video::kScrollbarWidth - 2 : cw;
     for (u32 i = 0; i < max_rows && first + i < n; ++i)
     {
         const u32 idx = first + i;
-        const auto& e = g_state.fat_entries[idx];
+        const u32 raw_idx = FilteredToRaw(idx);
+        const auto& e = g_state.fat_entries[raw_idx];
         const bool is_dir = (e.attributes & 0x10) != 0;
-        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, e.name, e.size_bytes, idx == g_state.fat_selection,
-                       e.mtime_date);
+        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, e.name, e.size_bytes, idx == sel, e.mtime_date);
     }
     // Scrollbar at the right edge of the row area.
     if (max_rows > 0 && cw > duetos::drivers::video::kScrollbarWidth)
@@ -1673,7 +1785,8 @@ void DrawTrash(u32 cx, u32 cy, u32 cw, u32 ch)
     using duetos::drivers::video::FramebufferDrawString;
     using duetos::drivers::video::FramebufferFillRect;
     FramebufferFillRect(cx, cy, cw, ch, ListBg());
-    DrawListHeaderWithCount(cx, cy, cw, "TRASH:/", g_state.trash_count, 0x00FFA060, SortModeName(g_state.sort));
+    const u32 n = ModeCount();
+    DrawListHeaderWithCount(cx, cy, cw, "TRASH:/", n, 0x00FFA060, SortModeName(g_state.sort));
 
     if (g_state.trash_count == 0)
     {
@@ -1681,17 +1794,24 @@ void DrawTrash(u32 cx, u32 cy, u32 cw, u32 ch)
         // Footer hint -> AppLabel (RefreshFooterText / DrawFn).
         return;
     }
+    if (n == 0)
+    {
+        FramebufferDrawString(cx + 4, cy + 2 + row_h + 4, "(no matching entries - Esc to clear)", ListDim(), ListBg());
+        return;
+    }
 
     const ListGeom geom = ListGeomFor(cy, ch);
     const u32 list_top = geom.top;
-    const u32 n = g_state.trash_count;
     const u32 max_rows = geom.max_rows;
-    const u32 first = ListFirstVisible(n, g_state.trash_selection, max_rows);
+    const u32 sel = ux::ClampSelection(g_state.trash_selection, n);
+    g_state.trash_selection = sel;
+    const u32 first = ListFirstVisible(n, sel, max_rows);
     for (u32 i = 0; i < max_rows && first + i < n; ++i)
     {
         const u32 idx = first + i;
-        const auto& e = g_state.trash_entries[idx];
-        DrawRowGeneric(cx, list_top + i * row_h, cw, i, false, e.name, e.size_bytes, idx == g_state.trash_selection);
+        const u32 raw_idx = FilteredToRaw(idx);
+        const auto& e = g_state.trash_entries[raw_idx];
+        DrawRowGeneric(cx, list_top + i * row_h, cw, i, false, e.name, e.size_bytes, idx == sel);
     }
 
     // Footer hint + pending-prompt overlays moved to the AppLabel
@@ -1721,7 +1841,8 @@ void DrawDuetFs(u32 cx, u32 cy, u32 cw, u32 ch)
             header[h++] = '/';
     }
     header[h] = '\0';
-    DrawListHeaderWithCount(cx, cy, cw, header, g_state.duet_count, 0x0080F088);
+    const u32 n = ModeCount();
+    DrawListHeaderWithCount(cx, cy, cw, header, n, 0x0080F088);
 
     if (g_state.duet_count == 0)
     {
@@ -1729,25 +1850,32 @@ void DrawDuetFs(u32 cx, u32 cy, u32 cw, u32 ch)
         // Footer hint -> AppLabel (RefreshFooterText / DrawFn).
         return;
     }
+    if (n == 0)
+    {
+        FramebufferDrawString(cx + 4, cy + 2 + row_h + 4, "(no matching entries - Esc to clear)", ListDim(), ListBg());
+        return;
+    }
 
     const ListGeom geom = ListGeomFor(cy, ch);
     const u32 list_top = geom.top;
-    const u32 n = g_state.duet_count;
     const u32 max_rows = geom.max_rows;
-    const u32 first = ListFirstVisible(n, g_state.duet_selection, max_rows);
+    const u32 sel = ux::ClampSelection(g_state.duet_selection, n);
+    g_state.duet_selection = sel;
+    const u32 first = ListFirstVisible(n, sel, max_rows);
     const u32 list_w =
         (cw > duetos::drivers::video::kScrollbarWidth + 2) ? cw - duetos::drivers::video::kScrollbarWidth - 2 : cw;
     for (u32 i = 0; i < max_rows && first + i < n; ++i)
     {
         const u32 idx = first + i;
-        const auto& e = g_state.duet_entries[idx];
+        const u32 raw_idx = FilteredToRaw(idx);
+        const auto& e = g_state.duet_entries[raw_idx];
         const bool is_dir = e.kind == duetos::fs::duetfs::kKindDir;
         char nm[65];
         const u32 nl = e.name_len < 64 ? e.name_len : 64;
         for (u32 k = 0; k < nl; ++k)
             nm[k] = static_cast<char>(e.name[k]);
         nm[nl] = '\0';
-        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, nm, e.size_bytes, idx == g_state.duet_selection);
+        DrawRowGeneric(cx, list_top + i * row_h, list_w, i, is_dir, nm, e.size_bytes, idx == sel);
     }
     if (max_rows > 0 && cw > duetos::drivers::video::kScrollbarWidth)
     {
@@ -1815,29 +1943,42 @@ void RefreshFooterText()
     {
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "EMPTY ALL? Y:CONFIRM ANY:CANCEL");
     }
+    else if (g_state.filter.focused || FilterIsFiltering())
+    {
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "FILTER \"");
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, g_state.filter.buf);
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "\" (");
+        char num[16];
+        WriteU64Dec(num, sizeof(num), ModeCount());
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, num);
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, "/");
+        WriteU64Dec(num, sizeof(num), RawModeCount());
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, num);
+        FooterAppend(g_footer_text, sizeof(g_footer_text), &o, ")  ESC:CLEAR  ENTER:OPEN");
+    }
     else
     {
         // Per-mode hint. Shows keyboard shortcuts still available
-        // (navigation, Enter, Backspace); view switches now use
-        // the toolbar buttons. Letters / digits do type-ahead;
+        // (navigation, Enter, Backspace, '/' live filter); view switches
+        // use the toolbar buttons. Letters / digits do type-ahead;
         // Del = delete/trash; F5 = empty trash.
-        const char* hint = "UP/DN ENTER:OPEN BKSP:BACK  TYPE:JUMP";
+        const char* hint = "UP/DN ENTER:OPEN BKSP:BACK  /:FILTER  TYPE:JUMP";
         if (g_state.mode == Mode::Fat32)
         {
             if (g_state.fat_count == 0)
-                hint = "TOOLBAR:VIEW  TYPE:JUMP";
+                hint = "TOOLBAR:VIEW  /:FILTER  TYPE:JUMP";
             else if (g_state.fat_depth > 0)
-                hint = "ENTER:OPEN BKSP:UP []:HIST DEL:TRASH TYPE:JUMP";
+                hint = "ENTER:OPEN BKSP:UP []:HIST DEL:TRASH /:FILTER";
             else
-                hint = "ENTER:OPEN/ENTER-DIR DEL:TRASH []:HIST TYPE:JUMP";
+                hint = "ENTER:OPEN DEL:TRASH []:HIST /:FILTER TYPE:JUMP";
         }
         else if (g_state.mode == Mode::Trash)
         {
-            hint = (g_state.trash_count == 0) ? "TOOLBAR:VIEW" : "F4:RESTORE  DEL:PERM-DEL  F5:EMPTY  TYPE:JUMP";
+            hint = (g_state.trash_count == 0) ? "TOOLBAR:VIEW" : "F4:RESTORE  DEL:PERM-DEL  F5:EMPTY  /:FILTER";
         }
         else if (g_state.mode == Mode::DuetFs)
         {
-            hint = (g_state.duet_count == 0) ? "BKSP:BACK  TYPE:JUMP" : "ENTER:OPEN BKSP:BACK  TYPE:JUMP";
+            hint = (g_state.duet_count == 0) ? "BKSP:BACK  /:FILTER" : "ENTER:OPEN BKSP:BACK  /:FILTER";
         }
         FooterAppend(g_footer_text, sizeof(g_footer_text), &o, hint);
     }
@@ -1924,7 +2065,18 @@ void DrawCrumbGround(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_w
     if (g.path.w != 0)
         FramebufferFillRoundRect(g.path.x, g.path.y, g.path.w, g.path.h, 6, p.recess);
     if (g.search.w != 0)
-        FramebufferFillRoundRect(g.search.x, g.search.y, g.search.w, g.search.h, 6, p.recess);
+    {
+        if (g_state.filter.focused)
+        {
+            FramebufferFillRoundRect(g.search.x, g.search.y, g.search.w, g.search.h, 6, p.accent);
+            if (g.search.w > 2 && g.search.h > 2)
+                FramebufferFillRoundRect(g.search.x + 1, g.search.y + 1, g.search.w - 2, g.search.h - 2, 5, p.recess);
+        }
+        else
+        {
+            FramebufferFillRoundRect(g.search.x, g.search.y, g.search.w, g.search.h, 6, p.recess);
+        }
+    }
 }
 
 // Breadcrumb bar, phase 2: the text. Runs AFTER the per-mode list
@@ -1934,6 +2086,7 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
     using duetos::drivers::video::ChromeTextRole;
     using duetos::drivers::video::ChromeTextWeight;
     using duetos::drivers::video::app_widgets::AppTextCell;
+    using duetos::drivers::video::app_widgets::AppTextCellRight;
     using duetos::drivers::video::app_widgets::AppTextFit;
     const CrumbGeom g = CrumbGeomFor(cx, cy, cw);
 
@@ -1948,18 +2101,61 @@ void DrawCrumbText(u32 cx, u32 cy, u32 cw, const duetos::drivers::video::app_wid
 
     if (g.search.w != 0)
     {
-        // Wired to the live type-ahead prefix rather than being inert
-        // chrome: typing a name jumps the selection to the first match
-        // and the field shows what has been typed so far.
-        // GAP: type-ahead jumps the selection, it does not filter the
-        // list the way the reference's field implies - revisit when
-        // Files grows a real filter.
+        // Live incremental filename filter (click Search, press '/',
+        // or Ctrl+F) plus match-count / clear badge; falls back to
+        // live type-ahead preview when type-ahead is active.
+        const bool filtering = FilterIsFiltering() || g_state.filter.focused;
         const bool typing = g_state.typeahead_len != 0;
+        char text[48];
+        u32 to = 0;
+        if (filtering)
+        {
+            ux::AppendLiteral(text, sizeof(text), &to, g_state.filter.buf);
+            if (g_state.filter.focused)
+                ux::AppendLiteral(text, sizeof(text), &to, "_");
+        }
+        else if (typing)
+        {
+            ux::AppendLiteral(text, sizeof(text), &to, g_state.typeahead_buf);
+        }
+        else
+        {
+            ux::AppendLiteral(text, sizeof(text), &to, "Search /");
+        }
+
+        char badge[20];
+        badge[0] = '\0';
+        u32 badge_reserve = 0;
+        if (filtering && g.search.w > 78U)
+        {
+            u32 bo = 0;
+            if (FilterIsFiltering())
+            {
+                ux::AppendU32Dec(badge, sizeof(badge), &bo, ModeCount());
+                ux::AppendLiteral(badge, sizeof(badge), &bo, "/");
+                ux::AppendU32Dec(badge, sizeof(badge), &bo, RawModeCount());
+                ux::AppendLiteral(badge, sizeof(badge), &bo, " x");
+            }
+            else
+            {
+                ux::AppendLiteral(badge, sizeof(badge), &bo, "Esc");
+            }
+            badge_reserve = 46U;
+        }
+
         char fitted[40];
-        const u32 budget = (g.search.w > 2 * kCrumbPad) ? g.search.w - 2 * kCrumbPad : 0;
-        AppTextFit(ChromeTextRole::Body, typing ? g_state.typeahead_buf : "Search", fitted, sizeof(fitted), budget);
-        AppTextCell(ChromeTextRole::Body, g.search.x + kCrumbPad, g.search.y, g.search.h, fitted,
-                    typing ? p.ink : p.ink_3, p.recess);
+        const u32 usable =
+            (g.search.w > 2 * kCrumbPad + badge_reserve) ? (g.search.w - 2 * kCrumbPad - badge_reserve) : 0;
+        AppTextFit(ChromeTextRole::Body, text, fitted, sizeof(fitted), usable);
+        const u32 fg = (filtering || typing) ? p.ink : p.ink_3;
+        AppTextCell(ChromeTextRole::Body, g.search.x + kCrumbPad, g.search.y, g.search.h, fitted, fg, p.recess);
+        if (badge[0] != '\0')
+        {
+            const u32 bx_min = g.search.x + kCrumbPad;
+            const u32 bx_right = g.search.x + g.search.w - kCrumbPad;
+            AppTextCellRight(ChromeTextRole::Caption, bx_right, bx_min, g.search.y, g.search.h, badge, p.accent,
+                             p.recess);
+        }
     }
 }
 
@@ -2167,11 +2363,11 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     return true;
 }
 
-bool OpenFat32Selected()
+bool OpenFat32Raw(u32 raw_idx)
 {
-    if (g_state.fat_selection >= g_state.fat_count)
+    if (raw_idx >= g_state.fat_count)
         return false;
-    const auto& e = g_state.fat_entries[g_state.fat_selection];
+    const auto& e = g_state.fat_entries[raw_idx];
     if ((e.attributes & 0x10) != 0)
     {
         // Directory entry — descend into it.
@@ -2243,6 +2439,12 @@ bool OpenFat32Selected()
     return true;
 }
 
+bool OpenFat32Selected()
+{
+    const u32 raw = (g_state.mode == Mode::Fat32) ? FilteredToRaw(g_state.fat_selection) : g_state.fat_selection;
+    return OpenFat32Raw(raw);
+}
+
 // Helper: copy a directory entry's name into a 16-byte buffer
 // safely. Avoids the previous `kMaxDirEntries > 0 ? 16 : 16`
 // expression that only existed to suppress an unused-constant
@@ -2263,9 +2465,11 @@ void CopyEntryName(char (&out)[16], const char* name)
 bool TrashSelectedFat32()
 {
     namespace fat = fs::fat32;
-    if (g_state.fat_selection >= g_state.fat_count)
+    const u32 raw_idx =
+        (g_state.pending_idx < g_state.fat_count) ? g_state.pending_idx : FilteredToRaw(g_state.fat_selection);
+    if (raw_idx >= g_state.fat_count)
         return false;
-    const auto& e = g_state.fat_entries[g_state.fat_selection];
+    const auto& e = g_state.fat_entries[raw_idx];
     if ((e.attributes & 0x10) != 0)
     {
         duetos::drivers::video::NotifyShow("cannot trash directories");
@@ -2282,10 +2486,8 @@ bool TrashSelectedFat32()
         duetos::drivers::video::NotifyShow("moved to trash");
         const u32 prev = g_state.fat_selection;
         RescanFat32();
-        if (prev >= g_state.fat_count)
-        {
-            g_state.fat_selection = (g_state.fat_count > 0) ? (g_state.fat_count - 1) : 0;
-        }
+        const u32 vis_n = ModeCount();
+        g_state.fat_selection = ux::ClampSelection(prev, vis_n);
     }
     else if (rc == duetos::apps::trash::MoveResult::Collision)
     {
@@ -2299,26 +2501,24 @@ bool TrashSelectedFat32()
     return true;
 }
 
-bool RestoreSelectedTrash()
+bool RestoreTrashRaw(u32 raw_idx)
 {
     namespace fat = fs::fat32;
-    if (g_state.trash_selection >= g_state.trash_count)
+    if (raw_idx >= g_state.trash_count)
         return false;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
     char saved_name[16];
-    CopyEntryName(saved_name, g_state.trash_entries[g_state.trash_selection].name);
+    CopyEntryName(saved_name, g_state.trash_entries[raw_idx].name);
     const bool ok = duetos::apps::trash::TrashRestore(v, saved_name);
     if (ok)
     {
         duetos::drivers::video::NotifyShow("restored");
         const u32 prev = g_state.trash_selection;
         RescanTrash();
-        if (prev >= g_state.trash_count)
-        {
-            g_state.trash_selection = (g_state.trash_count > 0) ? (g_state.trash_count - 1) : 0;
-        }
+        const u32 vis_n = ModeCount();
+        g_state.trash_selection = ux::ClampSelection(prev, vis_n);
         // The restored file is now back in the Fat32 view; refresh
         // it too so the user sees it on a subsequent T->D toggle.
         RescanFat32();
@@ -2330,26 +2530,32 @@ bool RestoreSelectedTrash()
     return true;
 }
 
+bool RestoreSelectedTrash()
+{
+    const u32 raw_idx = FilteredToRaw(g_state.trash_selection);
+    return RestoreTrashRaw(raw_idx);
+}
+
 bool PermDeleteSelectedTrash()
 {
     namespace fat = fs::fat32;
-    if (g_state.trash_selection >= g_state.trash_count)
+    const u32 raw_idx =
+        (g_state.pending_idx < g_state.trash_count) ? g_state.pending_idx : FilteredToRaw(g_state.trash_selection);
+    if (raw_idx >= g_state.trash_count)
         return false;
     const fat::Volume* v = fat::Fat32Volume(0);
     if (v == nullptr)
         return false;
     char saved_name[16];
-    CopyEntryName(saved_name, g_state.trash_entries[g_state.trash_selection].name);
+    CopyEntryName(saved_name, g_state.trash_entries[raw_idx].name);
     const bool ok = duetos::apps::trash::TrashPermDelete(v, saved_name);
     if (ok)
     {
         duetos::drivers::video::NotifyShow("permanently deleted");
         const u32 prev = g_state.trash_selection;
         RescanTrash();
-        if (prev >= g_state.trash_count)
-        {
-            g_state.trash_selection = (g_state.trash_count > 0) ? (g_state.trash_count - 1) : 0;
-        }
+        const u32 vis_n = ModeCount();
+        g_state.trash_selection = ux::ClampSelection(prev, vis_n);
     }
     else
     {
@@ -2543,15 +2749,12 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
     duetos::drivers::video::WindowSetScrollHandler(handle,
                                                    [](duetos::u32 first)
                                                    {
-                                                       // The list selection drives `first` in DrawFn —
-                                                       // setting `first` directly via the bar means
-                                                       // moving the selection so it lands at the new
-                                                       // top. Clamp to the listing.
-                                                       if (g_state.mode != Mode::Fat32)
+                                                       const u32 n = ModeCount();
+                                                       if (n == 0)
                                                            return;
-                                                       if (first >= g_state.fat_count)
-                                                           first = g_state.fat_count > 0 ? g_state.fat_count - 1 : 0;
-                                                       g_state.fat_selection = first;
+                                                       if (first >= n)
+                                                           first = n - 1;
+                                                       ModeSelectionSet(first);
                                                    });
     // Drop target: a FileEntry dropped onto Files moves the
     // file into the FAT32 trash. Useful for "drag a row out
@@ -2595,15 +2798,15 @@ void FilesInit(duetos::drivers::video::WindowHandle handle)
 
 void FilesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    (void)modifiers;
     if (dz == 0)
         return;
-    const bool up = (dz > 0);
-    const duetos::i32 steps = (dz > 0) ? dz : -dz;
-    for (duetos::i32 i = 0; i < steps; ++i)
-    {
-        FilesFeedArrow(up);
-    }
+    g_state.pending = Pending::None;
+    TypeaheadReset();
+    const u32 n = ModeCount();
+    if (n == 0)
+        return;
+    const u32 step_rows = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    ModeSelectionSet(ux::WheelStepSelection(ModeSelection(), n, dz, step_rows));
 }
 
 duetos::drivers::video::WindowHandle FilesWindow()
@@ -2698,23 +2901,31 @@ bool FilesFeedListKey(duetos::u16 code)
     // Delete — mode-sensitive destructive action (no navigation).
     if (code == duetos::drivers::input::kKeyDelete)
     {
-        if (g_state.mode == Mode::Fat32 && g_state.fat_selection < g_state.fat_count)
+        if (g_state.mode == Mode::Fat32 && g_state.fat_selection < ModeCount())
         {
-            const auto& e = g_state.fat_entries[g_state.fat_selection];
-            if ((e.attributes & 0x10) != 0)
+            const u32 raw_idx = FilteredToRaw(g_state.fat_selection);
+            if (raw_idx < g_state.fat_count)
             {
-                duetos::drivers::video::NotifyShow("cannot trash directories");
-                return true;
+                const auto& e = g_state.fat_entries[raw_idx];
+                if ((e.attributes & 0x10) != 0)
+                {
+                    duetos::drivers::video::NotifyShow("cannot trash directories");
+                    return true;
+                }
+                g_state.pending = Pending::DeleteToTrash;
+                g_state.pending_idx = raw_idx;
+                duetos::drivers::video::NotifyShow("press Y to move to trash");
             }
-            g_state.pending = Pending::DeleteToTrash;
-            g_state.pending_idx = g_state.fat_selection;
-            duetos::drivers::video::NotifyShow("press Y to move to trash");
         }
-        else if (g_state.mode == Mode::Trash && g_state.trash_selection < g_state.trash_count)
+        else if (g_state.mode == Mode::Trash && g_state.trash_selection < ModeCount())
         {
-            g_state.pending = Pending::PermDeleteFromTrash;
-            g_state.pending_idx = g_state.trash_selection;
-            duetos::drivers::video::NotifyShow("press Y to perm-delete");
+            const u32 raw_idx = FilteredToRaw(g_state.trash_selection);
+            if (raw_idx < g_state.trash_count)
+            {
+                g_state.pending = Pending::PermDeleteFromTrash;
+                g_state.pending_idx = raw_idx;
+                duetos::drivers::video::NotifyShow("press Y to perm-delete");
+            }
         }
         return true;
     }
@@ -2723,7 +2934,7 @@ bool FilesFeedListKey(duetos::u16 code)
     // back; the user can re-trash it if they change their mind).
     if (code == duetos::drivers::input::kKeyF4)
     {
-        if (g_state.mode == Mode::Trash && g_state.trash_selection < g_state.trash_count)
+        if (g_state.mode == Mode::Trash && g_state.trash_selection < ModeCount())
         {
             RestoreSelectedTrash();
         }
@@ -2762,6 +2973,46 @@ bool FilesFeedListKey(duetos::u16 code)
     return true;
 }
 
+void FilesFocusSearch()
+{
+    TypeaheadReset();
+    g_state.pending = Pending::None;
+    g_state.filter.active = true;
+    g_state.filter.focused = true;
+}
+
+bool FilesClearSearch()
+{
+    const bool was_active = g_state.filter.active || g_state.filter.focused || (g_state.filter.len > 0);
+    g_state.filter.Clear();
+    ModeSelectionSet(0);
+    return was_active;
+}
+
+bool FilesSearchIsActive()
+{
+    return g_state.filter.active || g_state.filter.focused || (g_state.filter.len > 0);
+}
+
+bool FilesFeedKey(duetos::u16 code)
+{
+    if (code == duetos::drivers::input::kKeyEsc)
+    {
+        if (FilesClearSearch())
+            return true;
+        if (g_state.pending != Pending::None)
+        {
+            g_state.pending = Pending::None;
+            duetos::drivers::video::NotifyShow("cancelled");
+            return true;
+        }
+        return false;
+    }
+    if (code == duetos::drivers::input::kKeyArrowUp || code == duetos::drivers::input::kKeyArrowDown)
+        return FilesFeedArrow(code == duetos::drivers::input::kKeyArrowUp);
+    return FilesFeedListKey(code);
+}
+
 bool FilesFeedChar(char c)
 {
     // Pending two-step prompts. 'Y' confirms whatever was armed,
@@ -2797,9 +3048,47 @@ bool FilesFeedChar(char c)
         }
         return true;
     }
+    // Live incremental Search filter handling when the Search box is
+    // focused (click Search, press '/', or Ctrl+F). Printable ASCII
+    // edits the query live; Backspace deletes (or closes when empty);
+    // Enter drops focus onto the matching list and opens the selection.
+    if (g_state.filter.focused)
+    {
+        if (static_cast<u8>(c) == 0x08)
+        {
+            if (g_state.filter.Backspace())
+                ModeSelectionSet(0);
+            else
+                g_state.filter.Clear();
+            return true;
+        }
+        if (static_cast<u8>(c) != 0x0A && c != '\r')
+        {
+            if (c == '/' && g_state.filter.len == 0)
+                return true;
+            if (g_state.filter.Append(c))
+            {
+                ModeSelectionSet(0);
+                return true;
+            }
+            if (ux::IsPrintableAscii(c))
+                return true;
+        }
+        g_state.filter.focused = false;
+        if (g_state.filter.len == 0)
+            g_state.filter.active = false;
+        if (ModeCount() == 0)
+            return true;
+    }
+    if (c == '/')
+    {
+        FilesFocusSearch();
+        return true;
+    }
     if (static_cast<u8>(c) == 0x08) // Backspace — navigate up (back to parent dir)
     {
         TypeaheadReset();
+        g_state.filter.Clear();
         if (g_state.mode == Mode::Ramfs)
         {
             if (g_state.ramfs_depth > 1)
@@ -2835,9 +3124,13 @@ bool FilesFeedChar(char c)
             const duetos::fs::RamfsNode* cur = RamfsCur();
             if (cur == nullptr || cur->children == nullptr)
                 return true;
-            if (g_state.ramfs_selection >= CountChildren(cur))
+            const u32 vis_n = ModeCount();
+            if (g_state.ramfs_selection >= vis_n)
                 return true;
-            const duetos::fs::RamfsNode* sel = cur->children[g_state.ramfs_selection];
+            const u32 raw_idx = FilteredToRaw(g_state.ramfs_selection);
+            if (raw_idx >= CountChildren(cur))
+                return true;
+            const duetos::fs::RamfsNode* sel = cur->children[raw_idx];
             if (sel == nullptr)
                 return true;
             if (sel->type == duetos::fs::RamfsNodeType::kDir)
@@ -2846,6 +3139,7 @@ bool FilesFeedChar(char c)
                 {
                     g_state.ramfs_stack[g_state.ramfs_depth++] = sel;
                     g_state.ramfs_selection = 0;
+                    g_state.filter.Clear();
                 }
             }
             else
@@ -2867,9 +3161,13 @@ bool FilesFeedChar(char c)
         }
         if (g_state.mode == Mode::DuetFs)
         {
-            if (g_state.duet_selection >= g_state.duet_count)
+            const u32 vis_n = ModeCount();
+            if (g_state.duet_selection >= vis_n)
                 return true;
-            const auto& e = g_state.duet_entries[g_state.duet_selection];
+            const u32 raw_idx = FilteredToRaw(g_state.duet_selection);
+            if (raw_idx >= g_state.duet_count)
+                return true;
+            const auto& e = g_state.duet_entries[raw_idx];
             const u32 nl = e.name_len < 63 ? e.name_len : 63;
             if (e.kind == duetos::fs::duetfs::kKindDir)
             {
@@ -2882,6 +3180,7 @@ bool FilesFeedChar(char c)
                     g_state.duet_names[g_state.duet_depth][k] = '\0';
                     ++g_state.duet_depth;
                     g_state.duet_selection = 0;
+                    g_state.filter.Clear();
                     RescanDuetFs();
                 }
             }
@@ -2902,31 +3201,36 @@ bool FilesFeedChar(char c)
         // Fat32 mode: descend into directories, open files.
         if (g_state.mode == Mode::Fat32)
         {
-            if (g_state.fat_selection < g_state.fat_count)
+            if (g_state.fat_selection < ModeCount())
             {
-                const auto& e = g_state.fat_entries[g_state.fat_selection];
-                if ((e.attributes & 0x10) != 0)
+                const u32 raw_idx = FilteredToRaw(g_state.fat_selection);
+                if (raw_idx < g_state.fat_count)
                 {
-                    // Directory entry — descend.
-                    if (Fat32DescendInto(e))
+                    const auto& e = g_state.fat_entries[raw_idx];
+                    if ((e.attributes & 0x10) != 0)
                     {
-                        RescanFat32();
-                        char msg[32];
-                        u32 mi = 0;
-                        const char* prefix = "entered: ";
-                        for (u32 i = 0; prefix[i] != '\0' && mi + 1 < sizeof(msg); ++i)
-                            msg[mi++] = prefix[i];
-                        for (u32 i = 0; e.name[i] != '\0' && mi + 1 < sizeof(msg); ++i)
-                            msg[mi++] = e.name[i];
-                        msg[mi] = '\0';
-                        duetos::drivers::video::NotifyShow(msg);
-                        duetos::arch::SerialWrite("[files] fat32 descend cluster=");
-                        duetos::arch::SerialWriteHex(e.first_cluster);
-                        duetos::arch::SerialWrite(" name=");
-                        duetos::arch::SerialWrite(e.name);
-                        duetos::arch::SerialWrite("\n");
+                        // Directory entry — descend.
+                        if (Fat32DescendInto(e))
+                        {
+                            RescanFat32();
+                            char msg[32];
+                            u32 mi = 0;
+                            const char* prefix = "entered: ";
+                            for (u32 i = 0; prefix[i] != '\0' && mi + 1 < sizeof(msg); ++i)
+                                msg[mi++] = prefix[i];
+                            for (u32 i = 0; e.name[i] != '\0' && mi + 1 < sizeof(msg); ++i)
+                                msg[mi++] = e.name[i];
+                            msg[mi] = '\0';
+                            duetos::drivers::video::NotifyShow(msg);
+                            duetos::arch::SerialWrite("[files] fat32 descend cluster=");
+                            duetos::arch::SerialWriteHex(e.first_cluster);
+                            duetos::arch::SerialWrite(" name=");
+                            duetos::arch::SerialWrite(e.name);
+                            duetos::arch::SerialWrite("\n");
+                        }
+                        return true;
                     }
-                    return true;
+                    return OpenFat32Raw(raw_idx);
                 }
             }
             return OpenFat32Selected();
@@ -3283,6 +3587,39 @@ void FilesSelfTest()
         TypeaheadReset();
     }
 
+    // Live directory filter unit tests: '/' activates search, typing filters
+    // case-insensitively, Esc clears and restores full listing, wheel scrolls smoothly.
+    {
+        SwitchToRam();
+        FilesClearSearch();
+        const u32 full_n = ModeCount();
+        FilesFeedChar('/');
+        if (!FilesSearchIsActive())
+            pass = false;
+        FilesFeedChar('e');
+        FilesFeedChar('t');
+        FilesFeedChar('c');
+        const u32 filt_n = ModeCount();
+        if (full_n > 0 && filt_n > full_n)
+            pass = false;
+        if (filt_n > 0 && FilteredToRaw(0) >= full_n)
+            pass = false;
+        if (!FilesFeedKey(duetos::drivers::input::kKeyEsc))
+            pass = false;
+        if (FilesSearchIsActive() || ModeCount() != full_n)
+            pass = false;
+        if (full_n > 3)
+        {
+            g_state.ramfs_selection = 0;
+            FilesOnWheel(-1, 0);
+            if (g_state.ramfs_selection != 3)
+                pass = false;
+            FilesOnWheel(1, 0);
+            if (g_state.ramfs_selection != 0)
+                pass = false;
+        }
+    }
+
     // List geometry round-trip: the invariant the whole column-model
     // refactor rests on. For a synthetic content slice, the vertical
     // centre of every visible row must map back to that row's index,
@@ -3375,6 +3712,24 @@ void FilesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
     if (press_edge && inside_window)
     {
+        const CrumbGeom crumb = CrumbGeomFor(client_x, client_y, client_w);
+        if (crumb.search.w != 0 && cx >= crumb.search.x && cx < crumb.search.x + crumb.search.w &&
+            cy >= crumb.search.y && cy < crumb.search.y + crumb.search.h)
+        {
+            const bool has_clear_x = (FilterIsFiltering() || g_state.filter.focused) && crumb.search.w > 78U;
+            if (has_clear_x && cx >= crumb.search.x + crumb.search.w - 22U)
+            {
+                FilesClearSearch();
+            }
+            else
+            {
+                FilesFocusSearch();
+            }
+            return;
+        }
+        g_state.filter.focused = false;
+        if (g_state.filter.len == 0)
+            g_state.filter.active = false;
         const Event d{EventKind::MouseDown, cx, cy, 0U, 0U};
         g_files.DispatchEvent(d);
     }
@@ -3541,9 +3896,12 @@ duetos::i32 FilesRowAt(duetos::u32 sx, duetos::u32 sy)
 
 bool FilesBeginDragSelection()
 {
-    if (g_state.mode != Mode::Fat32 || g_state.fat_selection >= g_state.fat_count)
+    if (g_state.mode != Mode::Fat32 || g_state.fat_selection >= ModeCount())
         return false;
-    const auto& e = g_state.fat_entries[g_state.fat_selection];
+    const u32 raw_idx = FilteredToRaw(g_state.fat_selection);
+    if (raw_idx >= g_state.fat_count)
+        return false;
+    const auto& e = g_state.fat_entries[raw_idx];
     duetos::drivers::video::DndPayload p{};
     p.kind = duetos::drivers::video::DndKind::FileEntry;
     u32 i = 0;
@@ -3594,7 +3952,8 @@ bool FilesOnRightClick(duetos::u32 sx, duetos::u32 sy)
     if (g_state.mode == Mode::DuetFs || g_state.mode == Mode::Ramfs || g_state.mode == Mode::Trash)
     {
         const duetos::i32 grow = FilesRowAt(sx, sy);
-        const duetos::u32 gctx = (grow < 0) ? ModeSelection() : static_cast<duetos::u32>(grow);
+        const duetos::u32 vis_ctx = (grow < 0) ? ModeSelection() : static_cast<duetos::u32>(grow);
+        const duetos::u32 gctx = FilteredToRaw(vis_ctx);
         const duetos::drivers::video::MenuItem* items = kFilesGenericMenuItems;
         duetos::u32 count = kFilesGenericMenuItemsN;
         if (g_state.mode == Mode::Trash)
@@ -3622,13 +3981,14 @@ bool FilesOnRightClick(duetos::u32 sx, duetos::u32 sy)
     // Empty space still gets the menu so NEW TEXT FILE / NEW FOLDER
     // are reachable without aiming at an existing entry — the
     // everyday "right-click to create" gesture.
-    const duetos::u32 ctx = (row < 0) ? kFilesNoRow : static_cast<duetos::u32>(row);
+    const duetos::u32 raw_row = (row < 0) ? kFilesNoRow : FilteredToRaw(static_cast<duetos::u32>(row));
+    const duetos::u32 ctx = (raw_row >= g_state.fat_count) ? kFilesNoRow : raw_row;
     duetos::drivers::video::MenuOpen(kFilesContextMenuItems, kFilesContextMenuItemsN, sx, sy, ctx);
     duetos::arch::SerialWrite("[files] context menu opened row=");
     duetos::arch::SerialWriteHex(static_cast<duetos::u64>(row));
     duetos::arch::SerialWrite(" name=");
-    if (static_cast<duetos::u32>(row) < g_state.fat_count)
-        duetos::arch::SerialWrite(g_state.fat_entries[row].name);
+    if (ctx < g_state.fat_count)
+        duetos::arch::SerialWrite(g_state.fat_entries[ctx].name);
     duetos::arch::SerialWrite("\n");
     return true;
 }
@@ -3667,7 +4027,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         }
         if (action == 45) // RESTORE — move /TRASH/<name> back to /<name>
         {
-            RestoreSelectedTrash();
+            RestoreTrashRaw(ctx);
             return;
         }
         // action == 46: DELETE FOREVER. Re-arm the existing
@@ -3710,15 +4070,18 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
             duetos::drivers::video::NotifyShow("refreshed");
             return;
         }
-        if (ctx >= ModeCount())
+        if (ctx >= RawModeCount())
             return;
         if (action == 37) // primary action: RESTORE in Trash, else OPEN
         {
-            ModeSelectionSet(ctx);
             if (g_state.mode == Mode::Trash)
-                RestoreSelectedTrash();
-            else
-                FilesFeedChar('\n');
+            {
+                RestoreTrashRaw(ctx);
+                return;
+            }
+            g_state.filter.Clear();
+            ModeSelectionSet(ctx);
+            FilesFeedChar('\n');
             return;
         }
         // action == 38: PROPERTIES. Pull (name, is_dir, size) from
@@ -3796,11 +4159,7 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
     {
     case 30: // OPEN
     {
-        // Restore selection to the right-clicked row so the
-        // existing OpenFat32Selected helper opens the correct
-        // file. Save + restore would be over-engineered for v0.
-        g_state.fat_selection = ctx;
-        OpenFat32Selected();
+        OpenFat32Raw(ctx);
         break;
     }
     case 31: // RENAME — InputBox prompt -> Fat32RenameAtPath

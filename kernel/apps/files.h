@@ -61,8 +61,26 @@ duetos::drivers::video::WindowHandle FilesWindow();
 ///                       shortcuts (d/m/t/f/r/s) are removed; use the
 ///                       toolbar buttons (RAM/DISK/TRASH/DRIVE/REFRESH/
 ///                       SORT) or Delete / F5 for destructive actions.
+///   - '/'             — focus & activate the live incremental filename
+///                       filter bar (or click Search / Ctrl+F).
 /// Returns true iff consumed.
 bool FilesFeedChar(char c);
+
+/// Focus and activate the live incremental filename filter bar.
+/// Safe to call with compositor lock held (e.g. Ctrl+F shortcut).
+void FilesFocusSearch();
+
+/// Clear any active filename filter and unfocus the search bar.
+/// Returns true iff a filter or focus state was cleared.
+bool FilesClearSearch();
+
+/// True iff a directory filename filter is active or the search bar
+/// currently holds keyboard focus.
+bool FilesSearchIsActive();
+
+/// Navigation / Escape key handler for Files. Handles VK codes that
+/// do not pass through FilesFeedChar (specifically kKeyEsc to clear filter).
+bool FilesFeedKey(duetos::u16 code);
 
 /// Arrow key handler. Called from kbd-reader for codes that
 /// aren't plain ASCII (kKeyArrowUp / kKeyArrowDown). Returns

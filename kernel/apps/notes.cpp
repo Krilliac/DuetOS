@@ -1,5 +1,6 @@
 #include "apps/notes.h"
 
+#include "apps/files_filter.h"
 #include "apps/notes_internal.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/timer.h"
@@ -194,12 +195,55 @@ constinit u32 g_last_max_row = 24;
 // middle band, then a 12 px status label at the bottom.
 
 constexpr u32 kToolbarH = 28U;
-constexpr u32 kToolbarBtnW = 64U;
+constexpr u32 kFindBarH = 22U;
+constexpr u32 kToolbarBtnW = 58U;
 constexpr u32 kToolbarBtnH = 22U;
 constexpr u32 kToolbarBtnGap = 6U;
 constexpr u32 kToolbarPadX = 6U;
 constexpr u32 kToolbarPadY = 3U;
 constexpr u32 kFooterH = 12U;
+
+constinit char g_find_query[64] = {};
+constinit u32 g_find_query_len = 0;
+constinit bool g_find_bar_open = false;
+constinit bool g_find_bar_focused = false;
+
+u32 EditorTopOffset()
+{
+    return kToolbarH + (g_find_bar_open ? kFindBarH : 0U);
+}
+
+struct FindBarGeom
+{
+    bool visible;
+    duetos::u32 bar_x, bar_y, bar_w, bar_h;
+    duetos::u32 box_x, box_y, box_w, box_h;
+    duetos::u32 next_x, next_w;
+    duetos::u32 close_x, close_w;
+};
+
+FindBarGeom ComputeFindBarGeom(u32 cx, u32 cy, u32 cw)
+{
+    FindBarGeom g{};
+    if (!g_find_bar_open || cw < 120U)
+        return g;
+    g.visible = true;
+    g.bar_x = cx;
+    g.bar_y = cy + kToolbarH;
+    g.bar_w = cw;
+    g.bar_h = kFindBarH;
+    g.close_w = 22U;
+    g.close_x = cx + cw - 6U - g.close_w;
+    g.next_w = 38U;
+    g.next_x = g.close_x - 4U - g.next_w;
+    const u32 label_w = 44U;
+    g.box_x = cx + 6U + label_w;
+    g.box_y = g.bar_y + 2U;
+    g.box_h = kFindBarH - 4U;
+    const u32 right_limit = (g.next_x > 8U) ? (g.next_x - 8U) : g.box_x;
+    g.box_w = (right_limit > g.box_x) ? (right_limit - g.box_x) : 0U;
+    return g;
+}
 
 // Forward decls for the toolbar callbacks (defined below;
 // have to live above the constinit g_notes that captures
@@ -207,6 +251,7 @@ constexpr u32 kFooterH = 12U;
 void ClickNew();
 void ClickOpen();
 void ClickSave();
+void ClickFind();
 
 // Status-footer text buffer. AppLabel stores text by pointer
 // so the buffer must outlive every Paint — file-static gives
@@ -225,11 +270,11 @@ using duetos::drivers::video::app_widgets::EventResult;
 using duetos::drivers::video::app_widgets::MakeWidgetGroup;
 using duetos::drivers::video::app_widgets::Rect;
 
-// Toolbar first (back), then the 3 buttons (front-of-toolbar),
+// Toolbar first (back), then the 4 buttons (front-of-toolbar),
 // then the status label (overlays the status band). Reverse
 // declaration order is the dispatch order, so buttons get
 // first refusal on the click — exactly what we want.
-constinit auto g_notes = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppButton{}, AppButton{}, AppLabel{});
+constinit auto g_notes = MakeWidgetGroup(AppToolbar{}, AppButton{}, AppButton{}, AppButton{}, AppButton{}, AppLabel{});
 
 constinit bool g_notes_bound = false;
 constinit bool g_prev_left_down = false;
@@ -244,15 +289,16 @@ void BindToolbarOnce()
     auto& toolbar = g_notes.chain.head;
     toolbar.bg_rgb = 0; // theme.taskbar_bg
 
-    AppButton* buttons[3] = {
+    AppButton* buttons[4] = {
         &g_notes.chain.tail.head,
         &g_notes.chain.tail.tail.head,
         &g_notes.chain.tail.tail.tail.head,
+        &g_notes.chain.tail.tail.tail.tail.head,
     };
-    static const char* const kLabels[3] = {"NEW", "OPEN", "SAVE"};
+    static const char* const kLabels[4] = {"NEW", "OPEN", "SAVE", "FIND"};
     using ClickFn = void (*)();
-    static constexpr ClickFn kClicks[3] = {ClickNew, ClickOpen, ClickSave};
-    for (u32 i = 0; i < 3; ++i)
+    static constexpr ClickFn kClicks[4] = {ClickNew, ClickOpen, ClickSave, ClickFind};
+    for (u32 i = 0; i < 4; ++i)
     {
         buttons[i]->label = kLabels[i];
         buttons[i]->on_click = kClicks[i];
@@ -261,7 +307,7 @@ void BindToolbarOnce()
         buttons[i]->fg_rgb = 0x00101828U;
     }
 
-    auto& label = g_notes.chain.tail.tail.tail.tail.head;
+    auto& label = g_notes.chain.tail.tail.tail.tail.tail.head;
     label.text = g_status_text;
     label.role = ChromeTextRole::Caption;
     label.weight = ChromeTextWeight::Regular;
@@ -279,18 +325,19 @@ void RebindToolbarBounds(u32 cx, u32 cy, u32 cw, u32 ch)
     auto& toolbar = g_notes.chain.head;
     toolbar.bounds = Rect{cx, cy, cw, kToolbarH};
 
-    AppButton* buttons[3] = {
+    AppButton* buttons[4] = {
         &g_notes.chain.tail.head,
         &g_notes.chain.tail.tail.head,
         &g_notes.chain.tail.tail.tail.head,
+        &g_notes.chain.tail.tail.tail.tail.head,
     };
-    for (u32 i = 0; i < 3; ++i)
+    for (u32 i = 0; i < 4; ++i)
     {
         buttons[i]->bounds = Rect{cx + kToolbarPadX + i * (kToolbarBtnW + kToolbarBtnGap), cy + kToolbarPadY,
                                   kToolbarBtnW, kToolbarBtnH};
     }
 
-    auto& label = g_notes.chain.tail.tail.tail.tail.head;
+    auto& label = g_notes.chain.tail.tail.tail.tail.tail.head;
     // Status band sits at the bottom of the client area. Width
     // shrunk on the right so the dynamic "*MOD" / find tag has
     // room to overlay without colliding with the centred text.
@@ -301,8 +348,8 @@ void RebindToolbarBounds(u32 cx, u32 cy, u32 cw, u32 ch)
 
 // Toolbar click trampolines — AppButton's on_click is a plain
 // `void (*)()`, so we route through file-scope wrappers that
-// call the public NotesNew / NotesLoad / NotesSave functions
-// defined later in this TU (outside the anonymous namespace).
+// call the public NotesNew / NotesLoad / NotesSave / NotesToggleFindBar
+// functions defined later in this TU (outside the anonymous namespace).
 void ClickNew()
 {
     duetos::apps::notes::NotesNew();
@@ -316,6 +363,11 @@ void ClickOpen()
 void ClickSave()
 {
     duetos::apps::notes::NotesSave();
+}
+
+void ClickFind()
+{
+    duetos::apps::notes::NotesToggleFindBar();
 }
 
 // Delete the char to the right of the cursor (forward delete).
@@ -665,9 +717,6 @@ LogicalPos LogicalCursor()
     return p;
 }
 
-// Total logical line count: newline count + 1 (an empty buffer
-// reports "1 line", same convention as VS Code / vim's `set
-// nonumber` status).
 u32 LogicalLineCount()
 {
     u32 n = 1;
@@ -679,10 +728,6 @@ u32 LogicalLineCount()
     return n;
 }
 
-// Whitespace-delimited word count. A "word" is a maximal run of
-// non-whitespace; transitions whitespace → non-whitespace
-// increment the counter. Newlines, spaces, and tabs all count
-// as separators.
 u32 WordCount()
 {
     u32 n = 0;
@@ -704,35 +749,84 @@ u32 WordCount()
     return n;
 }
 
-// Rebuild g_status_text from the live cursor / counts so the
-// AppLabel paints the same content the legacy raw-paint path
-// did. Called from DrawFn before PaintAll so the label sees
-// the current frame's numbers.
+// Rebuild g_status_text from the live cursor / char count:
+// "<filename>[*]  Ln X, Col Y | N chars"
 void RefreshStatusText()
 {
-    u32 o = 0;
-    // F-015: show filename (with dirty marker) first so the user
-    // always knows which file is open. kSaveFile is the FAT32 path
-    // defined in detail::kSaveFile ("NOTES.TXT").
-    AppendStr(g_status_text, sizeof(g_status_text), &o, detail::kSaveFile);
-    if (g_dirty)
-        AppendStr(g_status_text, sizeof(g_status_text), &o, "*");
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "  ");
     const LogicalPos lp = LogicalCursor();
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "L:");
-    AppendU32(g_status_text, sizeof(g_status_text), &o, lp.line);
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "/");
-    AppendU32(g_status_text, sizeof(g_status_text), &o, LogicalLineCount());
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "  C:");
-    AppendU32(g_status_text, sizeof(g_status_text), &o, lp.col);
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "  CHARS:");
-    AppendU32(g_status_text, sizeof(g_status_text), &o, g_len);
-    AppendStr(g_status_text, sizeof(g_status_text), &o, "  WORDS:");
-    AppendU32(g_status_text, sizeof(g_status_text), &o, WordCount());
-    if (o < sizeof(g_status_text))
-        g_status_text[o] = '\0';
-    else
-        g_status_text[sizeof(g_status_text) - 1] = '\0';
+    ux::FormatNotesStatus(g_status_text, sizeof(g_status_text), detail::kSaveFile, g_dirty, lp.line, lp.col, g_len);
+}
+
+void DrawFindBar(u32 cx, u32 cy, u32 cw)
+{
+    using duetos::drivers::video::FramebufferDrawString;
+    using duetos::drivers::video::FramebufferFillRect;
+    const FindBarGeom g = ComputeFindBarGeom(cx, cy, cw);
+    if (!g.visible)
+        return;
+
+    constexpr u32 kBarBg = 0x00D4D4C6U;
+    constexpr u32 kBarBorder = 0x009C9C90U;
+    constexpr u32 kBoxBg = 0x00F6F6EEU;
+    constexpr u32 kBoxFocus = 0x003070D0U;
+    constexpr u32 kBtnBg = 0x00C2C2B4U;
+    constexpr u32 kInk = 0x00181828U;
+    constexpr u32 kMuted = 0x00585868U;
+
+    FramebufferFillRect(g.bar_x, g.bar_y, g.bar_w, g.bar_h, kBarBg);
+    FramebufferFillRect(g.bar_x, g.bar_y + g.bar_h - 1U, g.bar_w, 1U, kBarBorder);
+    FramebufferDrawString(g.bar_x + 6U, g.bar_y + 7U, "Find:", kInk, kBarBg);
+
+    if (g.box_w > 12U)
+    {
+        FramebufferFillRect(g.box_x, g.box_y, g.box_w, g.box_h, g_find_bar_focused ? kBoxFocus : kBarBorder);
+        FramebufferFillRect(g.box_x + 1U, g.box_y + 1U, g.box_w - 2U, g.box_h - 2U, kBoxBg);
+
+        char shown[40];
+        u32 so = 0;
+        if (g_find_query_len > 0)
+            ux::AppendLiteral(shown, sizeof(shown), &so, g_find_query);
+        if (g_find_bar_focused)
+            ux::AppendLiteral(shown, sizeof(shown), &so, "_");
+        else if (g_find_query_len == 0)
+            ux::AppendLiteral(shown, sizeof(shown), &so, "Type to find...");
+        const u32 max_chars = (g.box_w > 10U) ? (g.box_w - 8U) / kGlyphW : 0U;
+        if (max_chars < sizeof(shown))
+            shown[max_chars] = '\0';
+        FramebufferDrawString(g.box_x + 4U, g.box_y + 5U, shown,
+                              (g_find_query_len > 0 || g_find_bar_focused) ? kInk : kMuted, kBoxBg);
+
+        // Match count badge inside right edge of the input box.
+        if (g_find_query_len > 0 && g.box_w > 120U)
+        {
+            u32 total = 0;
+            u32 current = 0;
+            duetos::apps::notes::NotesFindStats(&total, &current);
+            char cnt[20];
+            u32 co = 0;
+            if (total == 0)
+            {
+                ux::AppendLiteral(cnt, sizeof(cnt), &co, "0/0");
+            }
+            else
+            {
+                ux::AppendU32Dec(cnt, sizeof(cnt), &co, current);
+                ux::AppendLiteral(cnt, sizeof(cnt), &co, "/");
+                ux::AppendU32Dec(cnt, sizeof(cnt), &co, total);
+            }
+            const u32 cw_px = co * kGlyphW;
+            if (g.box_w > cw_px + 14U)
+            {
+                FramebufferDrawString(g.box_x + g.box_w - cw_px - 4U, g.box_y + 5U, cnt,
+                                      total == 0 ? 0x00B82020U : 0x002850A0U, kBoxBg);
+            }
+        }
+    }
+
+    FramebufferFillRect(g.next_x, g.box_y, g.next_w, g.box_h, kBtnBg);
+    FramebufferDrawString(g.next_x + 3U, g.box_y + 5U, "Next", kInk, kBtnBg);
+    FramebufferFillRect(g.close_x, g.box_y, g.close_w, g.box_h, kBtnBg);
+    FramebufferDrawString(g.close_x + 7U, g.box_y + 5U, "x", kInk, kBtnBg);
 }
 
 void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
@@ -759,8 +853,10 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     FramebufferFillRect(cx, cy + ch - kFooterH, cw, kFooterH, kStatusBg);
     Compose compose_ctx{};
     g_notes.PaintAll(compose_ctx);
-    const u32 ey0 = cy + kToolbarH;
-    const u32 eh0 = (ch > kToolbarH + kFooterH) ? ch - kToolbarH - kFooterH : 0U;
+    DrawFindBar(cx, cy, cw);
+    const u32 top_off = EditorTopOffset();
+    const u32 ey0 = cy + top_off;
+    const u32 eh0 = (ch > top_off + kFooterH) ? ch - top_off - kFooterH : 0U;
     if (cw <= 2 * kPad || eh0 <= 2 * kPad)
         return;
     const u32 x0 = cx + kPad;
@@ -802,6 +898,18 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         sel_hi = (a > g_cursor) ? a : g_cursor;
     }
     const u32 sel_paper = duetos::drivers::video::ThemeCurrent().taskbar_accent;
+    constexpr u32 kFindMatchPaper = 0x00F4E29CU;
+
+    // Incremental find-match span tracker [m_lo, m_hi) across g_buf.
+    // Every match paints with warm highlight, and the active match
+    // (selected via [sel_lo, sel_hi)) overrides with sel_paper.
+    u32 m_lo = g_len;
+    u32 m_hi = g_len;
+    if (g_find_query_len > 0 && g_find_query_len <= g_len)
+    {
+        m_lo = ux::FindForwardCi(g_buf, g_len, 0U, g_find_query, g_find_query_len);
+        m_hi = (m_lo != static_cast<u32>(-1)) ? (m_lo + g_find_query_len) : g_len;
+    }
 
     // Walk the buffer tracking the absolute visual row + col;
     // skip painting while row < g_view_top, paint into the
@@ -814,8 +922,14 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
     {
         if (row >= g_view_top + max_row)
             break;
+        if (g_find_query_len > 0 && i >= m_hi && m_lo != static_cast<u32>(-1))
+        {
+            m_lo = ux::FindForwardCi(g_buf, g_len, i, g_find_query, g_find_query_len);
+            m_hi = (m_lo != static_cast<u32>(-1)) ? (m_lo + g_find_query_len) : g_len;
+        }
         const char c = g_buf[i];
         const bool in_sel = (i >= sel_lo && i < sel_hi);
+        const bool in_match = (g_find_query_len > 0 && m_lo != static_cast<u32>(-1) && i >= m_lo && i < m_hi);
         if (c == '\n')
         {
             ++row;
@@ -831,7 +945,7 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         }
         if (row >= g_view_top)
         {
-            const u32 paper = in_sel ? sel_paper : kPaperColour;
+            const u32 paper = in_sel ? sel_paper : (in_match ? kFindMatchPaper : kPaperColour);
             const u32 vis_row = row - g_view_top;
             FramebufferDrawChar(x0 + col * kGlyphW, y0 + vis_row * kGlyphH, c, kInkColour, paper);
         }
@@ -916,32 +1030,16 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 
 void NotesOnWheel(duetos::i32 dz, duetos::u8 modifiers)
 {
-    (void)modifiers;
     // Real viewport scroll: dz > 0 (wheel up) moves the view
     // toward row 0; dz < 0 moves it toward end-of-buffer.
-    // Clamps against [0, total_rows - max_row]. The cursor
-    // stays where it is — only the visible band shifts.
+    // Smooth 3-line scroll per notch (1 line when Shift held).
     if (dz == 0)
         return;
     const u32 max_col = (g_last_max_col > 0) ? g_last_max_col : 80;
     const u32 max_row = (g_last_max_row > 0) ? g_last_max_row : 24;
     const u32 total_rows = TotalVisualRows(max_col);
-    if (total_rows <= max_row)
-    {
-        g_view_top = 0;
-        return;
-    }
-    const u32 max_top = total_rows - max_row;
-    if (dz > 0)
-    {
-        const u32 step = static_cast<u32>(dz);
-        g_view_top = (g_view_top > step) ? (g_view_top - step) : 0;
-    }
-    else
-    {
-        const u32 step = static_cast<u32>(-dz);
-        g_view_top = (g_view_top + step > max_top) ? max_top : (g_view_top + step);
-    }
+    const u32 step = (modifiers & duetos::drivers::input::kKeyModShift) ? 1U : ux::kSmoothWheelRowsPerNotch;
+    g_view_top = ux::WheelStepViewTop(g_view_top, total_rows, max_row, dz, step);
 }
 
 // Map screen (sx, sy) coordinates to a buffer index. Mirrors the
@@ -959,11 +1057,10 @@ u32 ClickToBufferIndex(u32 sx, u32 sy)
     if (!duetos::drivers::video::WindowGetClientRect(g_handle, &client_x, &client_y, nullptr, nullptr))
         return g_len;
     const u32 content_x = client_x;
-    // Pass D: editor area sits BELOW the toolbar; offset the
-    // content origin so screen clicks land on the right buffer
-    // row even after the toolbar has eaten the top kToolbarH
-    // pixels of the client area.
-    const u32 content_y = client_y + kToolbarH;
+    // Pass D: editor area sits BELOW the toolbar (and optional Find bar);
+    // offset the content origin so screen clicks land on the right buffer
+    // row even after chrome eats the top pixels of the client area.
+    const u32 content_y = client_y + EditorTopOffset();
     if (sx < content_x + kPad || sy < content_y + kPad)
         return 0;
     const u32 cx_in_content = sx - content_x - kPad;
@@ -1140,6 +1237,26 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
     if (press_edge && inside_window)
     {
+        const FindBarGeom fbg = ComputeFindBarGeom(client_x, client_y, client_w);
+        if (fbg.visible && cy >= fbg.bar_y && cy < fbg.bar_y + fbg.bar_h)
+        {
+            if (cx >= fbg.close_x && cx < fbg.close_x + fbg.close_w)
+            {
+                NotesCloseFindBar();
+            }
+            else if (cx >= fbg.next_x && cx < fbg.next_x + fbg.next_w)
+            {
+                g_find_bar_focused = true;
+                NotesFindNext();
+            }
+            else if (cx >= fbg.box_x && cx < fbg.box_x + fbg.box_w)
+            {
+                g_find_bar_focused = true;
+            }
+            return;
+        }
+        if (cy >= client_y + EditorTopOffset())
+            g_find_bar_focused = false;
         const Event d{EventKind::MouseDown, cx, cy, 0u, 0u};
         g_notes.DispatchEvent(d);
     }
@@ -1154,6 +1271,44 @@ void NotesMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
 
 bool NotesFeedChar(char c)
 {
+    if (g_find_bar_open && g_find_bar_focused)
+    {
+        const u8 uc = static_cast<u8>(c);
+        if (uc == 0x08)
+        {
+            if (g_find_query_len > 0)
+            {
+                g_find_query[--g_find_query_len] = '\0';
+                char qcopy[64];
+                u32 qi = 0;
+                for (; qi < g_find_query_len && qi + 1 < sizeof(qcopy); ++qi)
+                    qcopy[qi] = g_find_query[qi];
+                qcopy[qi] = '\0';
+                NotesFindSet(qcopy);
+            }
+            return true;
+        }
+        if (c == '\n' || c == '\r')
+        {
+            NotesFindNext();
+            return true;
+        }
+        if (uc >= 0x20U && uc <= 0x7EU)
+        {
+            if (g_find_query_len + 1U < sizeof(g_find_query))
+            {
+                char qcopy[64];
+                u32 qi = 0;
+                for (; qi < g_find_query_len && qi + 1 < sizeof(qcopy); ++qi)
+                    qcopy[qi] = g_find_query[qi];
+                qcopy[qi++] = c;
+                qcopy[qi] = '\0';
+                NotesFindSet(qcopy);
+            }
+            return true;
+        }
+        return false;
+    }
     bool consumed = false;
     if (static_cast<u8>(c) == 0x08)
     {
@@ -1209,6 +1364,14 @@ bool NotesFeedKey(u16 keycode, u8 modifiers)
     bool consumed = true;
     switch (keycode)
     {
+    case kKeyF3:
+        if (g_find_query_len > 0)
+            NotesFindNext();
+        return true;
+    case kKeyEsc:
+        if (NotesCloseFindBar())
+            return true;
+        return false;
     case kKeyArrowLeft:
         pre_motion();
         if (ctrl)
@@ -1567,6 +1730,33 @@ void NotesSelfTest()
     // NEW callback ran -> buffer cleared, dirty bit reset.
     check(g_len == 0 && !g_dirty); // 39
 
+    // Inline Find bar + status line + smooth wheel self-tests.
+    {
+        g_len = 0;
+        g_cursor = 0;
+        g_sel_anchor = kNoSelection;
+        for (const char* s = "alpha beta\nAlpha gamma\nalpha"; *s != '\0'; ++s)
+            InsertAtCursor(*s);
+        g_cursor = 0;
+        g_sel_anchor = kNoSelection;
+        RefreshStatusText();
+        check(ux::ContainsCi(g_status_text, "Ln 1, Col 1 | 28 chars"));
+        NotesOpenFindBar();
+        check(NotesFindBarIsOpen());
+        NotesFeedChar('a');
+        NotesFeedChar('l');
+        u32 total = 0;
+        u32 cur = 0;
+        check(NotesFindStats(&total, &cur) && total == 3U && cur == 1U);
+        NotesFeedChar('\n'); // Enter -> next match
+        check(NotesFindStats(&total, &cur) && cur == 2U);
+        check(NotesFeedKey(duetos::drivers::input::kKeyF3, 0U));
+        check(NotesFindStats(&total, &cur) && cur == 3U);
+        check(NotesFeedKey(duetos::drivers::input::kKeyEsc, 0U));
+        check(!NotesFindBarIsOpen());
+        NotesFindSet(nullptr);
+    }
+
     // Restore pre-test state.
     g_len = saved_len;
     g_cursor = saved_cursor;
@@ -1627,44 +1817,6 @@ bool NotesSelfTestPassed()
 namespace
 {
 
-constinit char g_find_query[64] = {};
-constinit u32 g_find_query_len = 0;
-
-char ToUpperAscii(char c)
-{
-    if (c >= 'a' && c <= 'z')
-        return static_cast<char>(c - 32);
-    return c;
-}
-
-// Case-insensitive forward substring search. Returns the byte
-// offset of the first match at or after `start` in g_buf, or
-// (u32)-1 if none. Empty / 0-length query returns -1.
-u32 FindForwardCi(u32 start)
-{
-    using detail::g_buf;
-    using detail::g_len;
-    if (g_find_query_len == 0 || g_len == 0 || g_find_query_len > g_len)
-        return static_cast<u32>(-1);
-    if (start > g_len - g_find_query_len)
-        return static_cast<u32>(-1);
-    for (u32 i = start; i + g_find_query_len <= g_len; ++i)
-    {
-        bool match = true;
-        for (u32 j = 0; j < g_find_query_len; ++j)
-        {
-            if (ToUpperAscii(g_buf[i + j]) != ToUpperAscii(g_find_query[j]))
-            {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-            return i;
-    }
-    return static_cast<u32>(-1);
-}
-
 // Highlight the match at [pos, pos + qlen): cursor lands at the
 // match's tail, selection anchor at the head. Mirrors the
 // pattern Shift+End / Shift+Home use for selections.
@@ -1672,6 +1824,7 @@ void SelectMatchAt(u32 pos)
 {
     detail::g_sel_anchor = static_cast<i32>(pos);
     detail::g_cursor = pos + g_find_query_len;
+    AutoScrollIntoView();
 }
 
 } // namespace
@@ -1701,14 +1854,19 @@ bool NotesFindSet(const char* query)
         g_sel_anchor = kNoSelection;
         return false;
     }
-    // Search forward from the current cursor; if no match,
-    // wrap once from byte 0. Skips an immediate-cursor false
-    // match by starting at min(cursor, g_len - qlen) so the
-    // current selection's tail doesn't trivially re-match.
-    const u32 start = (g_cursor <= g_len) ? g_cursor : 0;
-    u32 pos = FindForwardCi(start);
+    // Search forward from the anchor when incrementally typing inside
+    // the Find bar (so "a" -> "al" extends the current match in place),
+    // otherwise from the cursor; wrap once from byte 0 if needed.
+    u32 start = (g_cursor <= g_len) ? g_cursor : 0;
+    if (g_find_bar_focused && g_sel_anchor != kNoSelection)
+    {
+        const u32 anchor = static_cast<u32>(g_sel_anchor);
+        if (anchor <= g_len)
+            start = anchor;
+    }
+    u32 pos = ux::FindForwardCi(g_buf, g_len, start, g_find_query, g_find_query_len);
     if (pos == static_cast<u32>(-1) && start > 0)
-        pos = FindForwardCi(0);
+        pos = ux::FindForwardCi(g_buf, g_len, 0U, g_find_query, g_find_query_len);
     if (pos == static_cast<u32>(-1))
     {
         g_sel_anchor = kNoSelection;
@@ -1720,6 +1878,7 @@ bool NotesFindSet(const char* query)
 
 bool NotesFindNext()
 {
+    using detail::g_buf;
     using detail::g_cursor;
     using detail::g_len;
     using detail::g_sel_anchor;
@@ -1729,9 +1888,9 @@ bool NotesFindNext()
     // Step past the current cursor so an existing selection's
     // tail position doesn't trivially re-match.
     const u32 start = (g_cursor < g_len) ? g_cursor : 0;
-    u32 pos = FindForwardCi(start);
+    u32 pos = ux::FindForwardCi(g_buf, g_len, start, g_find_query, g_find_query_len);
     if (pos == static_cast<u32>(-1))
-        pos = FindForwardCi(0); // wrap to start
+        pos = ux::FindForwardCi(g_buf, g_len, 0U, g_find_query, g_find_query_len);
     if (pos == static_cast<u32>(-1))
     {
         g_sel_anchor = kNoSelection;
@@ -1746,52 +1905,47 @@ bool NotesFindStats(u32* total_out, u32* current_out)
     using detail::g_buf;
     using detail::g_cursor;
     using detail::g_len;
-    if (total_out)
-        *total_out = 0;
-    if (current_out)
-        *current_out = 0;
-    if (g_find_query_len == 0 || g_len == 0)
-        return false;
-    u32 total = 0;
-    u32 current = 0;
-    // Walk every position. Ordinal matches by checking which
-    // position equals (g_cursor - qlen) — that's where the
-    // SelectMatchAt landed.
     const u32 head_of_current = (g_cursor >= g_find_query_len) ? g_cursor - g_find_query_len : static_cast<u32>(-1);
-    if (g_find_query_len > g_len)
-        return false;
-    for (u32 i = 0; i + g_find_query_len <= g_len; ++i)
-    {
-        bool match = true;
-        for (u32 j = 0; j < g_find_query_len; ++j)
-        {
-            if (ToUpperAscii(g_buf[i + j]) != ToUpperAscii(g_find_query[j]))
-            {
-                match = false;
-                break;
-            }
-        }
-        if (match)
-        {
-            ++total;
-            if (i == head_of_current)
-                current = total;
-            // Skip past the match tail so overlapping matches
-            // don't double-count (mirrors `grep` and most
-            // editors' default behaviour).
-            i += g_find_query_len - 1;
-        }
-    }
-    if (total_out)
-        *total_out = total;
-    if (current_out)
-        *current_out = current;
-    return total > 0;
+    return ux::ComputeFindStats(g_buf, g_len, g_find_query, g_find_query_len, head_of_current, total_out, current_out);
 }
 
 const char* NotesFindQuery()
 {
     return g_find_query;
+}
+
+void NotesOpenFindBar()
+{
+    g_find_bar_open = true;
+    g_find_bar_focused = true;
+}
+
+void NotesToggleFindBar()
+{
+    if (!g_find_bar_open)
+    {
+        NotesOpenFindBar();
+        return;
+    }
+    if (!g_find_bar_focused)
+    {
+        g_find_bar_focused = true;
+        return;
+    }
+    NotesCloseFindBar();
+}
+
+bool NotesCloseFindBar()
+{
+    const bool was_open = g_find_bar_open || g_find_bar_focused;
+    g_find_bar_open = false;
+    g_find_bar_focused = false;
+    return was_open;
+}
+
+bool NotesFindBarIsOpen()
+{
+    return g_find_bar_open;
 }
 
 void NotesSelectAll()

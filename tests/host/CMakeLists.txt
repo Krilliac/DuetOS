@@ -1517,3 +1517,7 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Desktop daily-driver app search/filter, Notes inline find, status bar,
+# and smooth mouse-wheel scroll math (kernel/apps/files_filter.h).
+add_host_test(files_search_filter)
