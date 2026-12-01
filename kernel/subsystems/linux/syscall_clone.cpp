@@ -32,6 +32,7 @@
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/inotify.h"
+#include "subsystems/linux/signal_deliver.h"
 #include "subsystems/linux/syscall_async_io.h"
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
@@ -160,7 +161,7 @@ i64 DoFork()
         return kEAGAIN;
     sched::Task* current = sched::CurrentTask();
     arch::TrapFrame* parent_tf = sched::SchedFindUserTrapFrame(current);
-    if (parent_tf == nullptr)
+    if (parent_tf == nullptr || !LinuxIsCanonicalUserVa(parent_tf->rip) || !LinuxIsCanonicalUserVa(parent_tf->rsp))
         return kEINVAL;
 
     // Allocate child AS as a deep copy of the parent. Pages are
@@ -190,17 +191,10 @@ i64 DoFork()
     // directly.
     child->linux_mmap_cursor = ::duetos::core::ProcessMmapCursorSnapshot(parent);
     // POSIX fork(2): the child inherits the parent's signal mask
-    // and sigaction table; the pending-signal set is cleared. v0
-    // ProcessCreate zero-initialises these fields, so without the
-    // explicit copy below a parent that blocked SIGTERM would fork
-    // a child whose mask is empty — and a parent that installed a
-    // SIGCHLD handler would fork a child that silently uses the
-    // default action.
-    child->linux_signal_mask = parent->linux_signal_mask;
-    for (u32 i = 0; i < ::duetos::core::Process::kLinuxSignalCount; ++i)
-    {
-        child->linux_sigactions[i] = parent->linux_sigactions[i];
-    }
+    // and sigaction table; the pending-signal set is cleared. Snapshot under
+    // g_signal_deliver_lock so concurrent CLONE_THREAD sigaction/sigprocmask
+    // calls cannot produce a torn disposition in the child.
+    LinuxSignalInheritForFork(parent, child);
     // Pending signals MUST start empty per POSIX.
     child->linux_pending_signals = 0;
     // fd inheritance is one failure-atomic export/import transaction. Every
@@ -306,10 +300,12 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
         (void)child_stack;
         return DoFork();
     }
-    if (child_stack == 0)
-        return kEINVAL;
-    if ((child_stack & 0xF) != 0)
-        return kEINVAL; // x86_64 ABI requires 16-byte stack alignment
+    if (!LinuxValidateCloneStack(child_stack))
+        return kEINVAL; // must be non-zero, 16-byte aligned, and canonical user VA
+    // Honour zero RLIMIT_NPROC upfront; CreateUserTask also enforces the hard
+    // per-process live-task ceiling atomically under g_sched_lock.
+    if (__atomic_load_n(&proc->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE) == 0)
+        return kEAGAIN;
 
     // Parent's saved rip lives on the syscall trap frame.
     // SchedFindUserTrapFrame returns the outermost user→kernel
@@ -317,7 +313,7 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     // hijack uses to read another task's saved rip / rsp.
     sched::Task* current = sched::CurrentTask();
     arch::TrapFrame* parent_tf = sched::SchedFindUserTrapFrame(current);
-    if (parent_tf == nullptr)
+    if (parent_tf == nullptr || !LinuxIsCanonicalUserVa(parent_tf->rip))
         return kEINVAL;
 
     auto* desc = static_cast<LinuxCloneDesc*>(mm::KMalloc(sizeof(LinuxCloneDesc)));
@@ -341,8 +337,9 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     {
         mm::KFree(desc);
         // ProcessRetain consumed by SchedCreateUser's denial
-        // branch (ProcessRelease there) on nullptr return.
-        return kENOMEM;
+        // branch (ProcessRelease there) on failure. Return -EAGAIN
+        // per clone(2) when per-process task limits or OOM reject creation.
+        return kEAGAIN;
     }
 
     const u64 child_tid = result.tid;
@@ -418,9 +415,12 @@ i64 DoClone3(u64 user_args, u64 size)
         return kEFAULT;
 
     // Classic clone wants child_stack as the TOP of the new
-    // stack region. clone3 gives stack base + stack_size; the
-    // top is stack + stack_size by Linux convention.
-    const u64 child_stack = args.stack + args.stack_size;
+    // stack region. clone3 gives stack base + stack_size; compute
+    // the top with overflow and canonical lower-half validation so
+    // stack + stack_size can never wrap or enter non-canonical space.
+    u64 child_stack = 0;
+    if (!LinuxComputeClone3StackTop(args.stack, args.stack_size, &child_stack))
+        return kEINVAL;
     return DoClone(args.flags, child_stack, args.parent_tid, args.child_tid, args.tls);
 }
 

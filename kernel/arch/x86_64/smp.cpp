@@ -1,5 +1,6 @@
 #include "arch/x86_64/smp.h"
 
+#include "arch/x86_64/acpi_wakeup.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/delay.h"
 #include "arch/x86_64/gdt.h"
@@ -11,6 +12,7 @@
 
 #include "acpi/acpi.h"
 #include "cpu/cpuhp.h"
+#include "cpu/ipi_call.h"
 #include "cpu/percpu.h"
 #include "debug/probes.h"
 #include "diag/tlb_history.h"
@@ -19,6 +21,7 @@
 #include "cpu/percpu.h"
 #include "cpu/topology.h"
 #include "mm/address_space.h"
+#include "mm/frame_allocator.h"
 #include "mm/kheap.h"
 #include "mm/kstack.h"
 #include "mm/page.h"
@@ -205,7 +208,8 @@ inline void ProgramSyscallMsrsForCurrentCpu()
     const u32 lstar_hi = static_cast<u32>(lstar >> 32);
     asm volatile("wrmsr" : : "c"(kMsrLstar), "a"(lstar_lo), "d"(lstar_hi));
 
-    constexpr u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8);
+    // Clear IF (9), DF (10), TF (8), and AC (18) so user RFLAGS.AC cannot bypass SMAP.
+    constexpr u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 18);
     const u32 sfmask_lo = static_cast<u32>(sfmask & 0xFFFFFFFF);
     const u32 sfmask_hi = static_cast<u32>(sfmask >> 32);
     asm volatile("wrmsr" : : "c"(kMsrSfmask), "a"(sfmask_lo), "d"(sfmask_hi));
@@ -627,6 +631,71 @@ void TlbShootdownIpiHandler()
     // Ack — atomic increment via x86 LOCK XADD; the requestor spins
     // on this counter reaching the target count.
     asm volatile("lock incq %0" : "+m"(req->acks) : : "memory");
+}
+
+void FlushLocalCr3Callback(void*)
+{
+    arch::WriteCr3(arch::ReadCr3());
+}
+
+// Replace the shared boot identity mapping in BootPml4Virt()[0] with an
+// isolated S3-wake-only page-table chain mapping solely [0x9000, 0xA000) RO+X,
+// then mark higher-half direct-map aliases for 0x8000 and 0x9000 RW+NX.
+void LockDownBootLowIdentityMap()
+{
+    const mm::PhysAddr pdpt_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+    const mm::PhysAddr pd_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+    const mm::PhysAddr pt_phys = mm::AllocateFrame().value_or(mm::kNullFrame);
+    if (pdpt_phys == mm::kNullFrame || pd_phys == mm::kNullFrame || pt_phys == mm::kNullFrame)
+    {
+        if (pdpt_phys != mm::kNullFrame)
+            mm::FreeFrame(pdpt_phys);
+        if (pd_phys != mm::kNullFrame)
+            mm::FreeFrame(pd_phys);
+        if (pt_phys != mm::kNullFrame)
+            mm::FreeFrame(pt_phys);
+        KLOG_WARN("arch/smp", "OOM narrowing boot_pml4[0]; keeping early identity map");
+        return;
+    }
+
+    auto* pdpt = static_cast<u64*>(mm::PhysToVirt(pdpt_phys));
+    auto* pd = static_cast<u64*>(mm::PhysToVirt(pd_phys));
+    auto* pt = static_cast<u64*>(mm::PhysToVirt(pt_phys));
+    memset(pdpt, 0, mm::kPageSize);
+    memset(pd, 0, mm::kPageSize);
+    memset(pt, 0, mm::kPageSize);
+
+    constexpr u64 kS3PtIdx = kAcpiWakePhys >> 12;
+    pt[kS3PtIdx] = kAcpiWakePhys | mm::kPagePresent;
+    pd[0] = pt_phys | mm::kPagePresent;
+    pdpt[0] = pd_phys | mm::kPagePresent;
+
+    {
+        duetos::sync::SpinLockGuard guard(g_tlb_shootdown_lock);
+        __atomic_store_n(&mm::BootPml4Virt()[0], pdpt_phys | mm::kPagePresent, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        arch::WriteCr3(arch::ReadCr3());
+    }
+
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
+    const u32 limit = SmpCpuIdLimit();
+    for (u32 id = 0; id < limit; ++id)
+    {
+        if (id == self_id)
+            continue;
+        cpu::PerCpu* peer = SmpGetPercpu(id);
+        if (peer == nullptr || !__atomic_load_n(&peer->tlb_ipi_ready, __ATOMIC_ACQUIRE))
+            continue;
+        while (!cpu::IpiCallOne(id, &FlushLocalCr3Callback, nullptr, /*wait=*/true))
+            asm volatile("pause" ::: "memory");
+    }
+
+    const uptr hh_tramp = reinterpret_cast<uptr>(mm::PhysToVirt(kTrampolinePhys));
+    const uptr hh_s3 = reinterpret_cast<uptr>(mm::PhysToVirt(kAcpiWakePhys));
+    mm::SetPteFlags4K(hh_tramp, mm::kKernelData);
+    mm::SetPteFlags4K(hh_s3, mm::kKernelData);
+    mm::KernelTlbReclaimBarrier(hh_tramp, 2 * mm::kPageSize);
 }
 } // namespace
 
@@ -1675,6 +1744,8 @@ u64 SmpStartAps()
         buf[n] = '\0';
         SerialWrite(buf);
     }
+
+    LockDownBootLowIdentityMap();
 
     core::LogWithValue(core::LogLevel::Info, "arch/smp", "SMP bring-up complete, cpus_online", g_cpus_online);
     return aps_started;

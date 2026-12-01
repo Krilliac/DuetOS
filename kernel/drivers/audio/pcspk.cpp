@@ -2,7 +2,9 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/hpet.h"
+#include "cpu/critical.h"
 #include "log/klog.h"
+#include "sched/sched.h"
 
 namespace duetos::drivers::audio
 {
@@ -28,24 +30,38 @@ constexpr u8 kPitCmdCh2Squarewave = 0xB6;
 constexpr u8 kSpeakerGate = 0x01; // PIT ch2 gate enable
 constexpr u8 kSpeakerData = 0x02; // speaker data-line enable
 
-// Busy-wait for `ms` milliseconds using HPET when available,
-// pause-spin otherwise. HPET calibration is done at boot; the
-// fallback is deterministic-enough for a beep's duration.
+// Wait for `ms` milliseconds (clamped to `kPcSpeakerMaxDurationMs`).
+// Sleeps on the scheduler when running from an interruptible task
+// context, and uses overflow-safe HPET ticks (or pause-spin fallback)
+// for early boot or sub-tick remainders.
 void WaitMs(u32 ms)
 {
+    u32 remaining_ms = PcSpeakerClampDurationMs(ms);
+    if (remaining_ms == 0)
+        return;
+
+    constexpr u32 kMsPerTick = 10; // scheduler runs at 100 Hz
+    const bool irqs_on = (arch::ReadRflags() & (1ULL << 9)) != 0;
+    if (irqs_on && cpu::CriticalNesting() == 0 && sched::CurrentTask() != nullptr && remaining_ms >= kMsPerTick)
+    {
+        const u64 ticks = remaining_ms / kMsPerTick;
+        sched::SchedSleepTicks(ticks);
+        remaining_ms %= kMsPerTick;
+        if (remaining_ms == 0)
+            return;
+    }
+
     const u64 period_fs = arch::HpetPeriodFemtoseconds();
     if (period_fs != 0)
     {
-        const u64 ticks = (u64(ms) * 1'000'000'000'000ULL) / period_fs;
-        const u64 deadline = arch::HpetReadCounter() + ticks;
-        while (arch::HpetReadCounter() < deadline)
+        const u64 ticks = PcSpeakerComputeHpetTicks(remaining_ms, period_fs);
+        const u64 start = arch::HpetReadCounter();
+        while ((arch::HpetReadCounter() - start) < ticks)
             asm volatile("pause" ::: "memory");
         return;
     }
-    // Fallback: ~3 MHz pause-loop rate on modern CPUs. Off by
-    // a factor of 2-4 depending on microarch; good enough for a
-    // beep that's "about a tenth of a second."
-    for (u64 i = 0; i < u64(ms) * 300'000ULL; ++i)
+    // Fallback: ~3 MHz pause-loop rate on modern CPUs.
+    for (u64 i = 0; i < static_cast<u64>(remaining_ms) * 300'000ULL; ++i)
         asm volatile("pause" ::: "memory");
 }
 
@@ -54,9 +70,9 @@ void WaitMs(u32 ms)
 bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms)
 {
     KLOG_DEBUG_V("drivers/audio/pcspk", "PcSpeakerBeep: freq_hz", freq_hz);
-    if (freq_hz == 0)
+    if (!PcSpeakerFreqInRange(freq_hz))
     {
-        KLOG_WARN("drivers/audio/pcspk", "PcSpeakerBeep: rejected zero frequency");
+        KLOG_WARN_V("drivers/audio/pcspk", "PcSpeakerBeep: frequency out of range", freq_hz);
         return false;
     }
     const u32 divider = kPitBaseFreq / freq_hz;
@@ -65,6 +81,8 @@ bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms)
         KLOG_WARN_V("drivers/audio/pcspk", "PcSpeakerBeep: divider out of range", divider);
         return false; // frequency out of range
     }
+
+    const u32 clamped_duration_ms = PcSpeakerClampDurationMs(duration_ms);
 
     // Program PIT channel 2 for a square wave at the target
     // frequency. Mode + access pattern first, then lo-byte +
@@ -77,9 +95,9 @@ bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms)
     // gate + data bits without disturbing the other ISA state.
     const u8 prev = arch::Inb(kSpeakerPort);
     arch::Outb(kSpeakerPort, prev | kSpeakerGate | kSpeakerData);
-    KLOG_INFO_2V("drivers/audio/pcspk", "PcSpeakerBeep: gate on", "freq", freq_hz, "duration_ms", duration_ms);
+    KLOG_INFO_2V("drivers/audio/pcspk", "PcSpeakerBeep: gate on", "freq", freq_hz, "duration_ms", clamped_duration_ms);
 
-    WaitMs(duration_ms);
+    WaitMs(clamped_duration_ms);
 
     PcSpeakerStop();
     return true;

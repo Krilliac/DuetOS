@@ -2525,16 +2525,13 @@ bool PublishCreatedTask(Task* task)
         }
     }
 
-    bool has_existing_process_task = false;
+    u64 existing_process_tasks = 0;
     for (Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
     {
-        if (existing->process == task->process)
-        {
-            has_existing_process_task = task->process != nullptr;
-            if (has_existing_process_task)
-                break;
-        }
+        if (task->process != nullptr && existing->process == task->process)
+            ++existing_process_tasks;
     }
+    const bool has_existing_process_task = existing_process_tasks > 0;
     if (task->process != nullptr)
     {
         // Process-wide kill and Task publication share g_sched_lock. Closing
@@ -2546,6 +2543,16 @@ bool PublishCreatedTask(Task* task)
         if (has_existing_process_task)
         {
             if (ProcessLifecycleLoad(task->process) != ProcessLifecycleState::Published)
+                return false;
+            constexpr u64 kMaxTasksPerProcess = 32;
+            u64 task_limit = kMaxTasksPerProcess;
+            if (task->process->abi_flavor == core::kAbiLinux)
+            {
+                const u64 configured = __atomic_load_n(&task->process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE);
+                if (configured < task_limit)
+                    task_limit = configured;
+            }
+            if (existing_process_tasks >= task_limit)
                 return false;
         }
         else
@@ -2648,12 +2655,12 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     auto* t = static_cast<Task*>(mm::KMalloc(sizeof(Task)));
     if (t == nullptr)
     {
-        // Debug: panic — fail loud so the OOM is impossible to
-        // miss during development. Release: log it and return
-        // nullptr; SchedCreate's signature is already nullable
-        // and every existing caller fire-and-forgets the result.
-        // A failed worker thread is preferable to a halted box.
-        core::DebugPanicOrWarn("sched", "KMalloc failed for Task");
+        // User-triggered task creation (fork/clone/CreateThread) must fail
+        // closed cleanly instead of tripping DebugPanicOrWarn in Debug builds.
+        if (process != nullptr)
+            KLOG_WARN("sched", "KMalloc failed for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "KMalloc failed for Task");
         return TaskCreateResult{false, 0};
     }
     // Zero the struct first; explicit assignments below overwrite the
@@ -2670,10 +2677,10 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     auto* stack = static_cast<u8*>(mm::AllocateKernelStack(kKernelStackBytes));
     if (stack == nullptr)
     {
-        // Same shape as the Task-alloc failure above. The Task
-        // struct was just allocated; KFree it before returning so
-        // we don't leak on the release path.
-        core::DebugPanicOrWarn("sched", "AllocateKernelStack failed for kernel stack");
+        if (process != nullptr)
+            KLOG_WARN("sched", "AllocateKernelStack failed for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "AllocateKernelStack failed for kernel stack");
         mm::KFree(t);
         return TaskCreateResult{false, 0};
     }
@@ -2686,7 +2693,10 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
 
     if (!MintTaskId(&t->id))
     {
-        core::DebugPanicOrWarn("sched", "Task ID namespace exhausted");
+        if (process != nullptr)
+            KLOG_WARN("sched", "Task ID namespace exhausted for user Task");
+        else
+            core::DebugPanicOrWarn("sched", "Task ID namespace exhausted");
         mm::FreeKernelStack(stack, kKernelStackBytes);
         mm::KFree(t);
         return TaskCreateResult{false, 0};
@@ -2917,6 +2927,35 @@ TaskCreateResult CreateUserTask(TaskEntry entry, void* arg, const char* name, co
         KLOG_WARN_S("sched", "SchedCreateUser denied by image guard", "name", name);
         core::ProcessRelease(process);
         return TaskCreateResult{false, 0};
+    }
+
+    // Fast-path per-process task ceiling pre-check before acquiring the VM
+    // transaction or allocating a Task/kstack. PublishCreatedTask enforces the
+    // same ceiling atomically under g_sched_lock alongside AllTasksLink so
+    // concurrent CLONE_THREAD / CreateThread storms cannot race past it.
+    {
+        constexpr u64 kMaxTasksPerProcess = 32;
+        u64 task_limit = kMaxTasksPerProcess;
+        const u64 configured = (process->abi_flavor == core::kAbiLinux)
+                                   ? __atomic_load_n(&process->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE)
+                                   : kMaxTasksPerProcess;
+        u64 process_task_count = 0;
+        {
+            sync::SpinLockGuard sched_guard(g_sched_lock);
+            for (const Task* existing = g_all_tasks_head; existing != nullptr; existing = existing->all_next)
+            {
+                if (existing->process == process)
+                    ++process_task_count;
+            }
+        }
+        if (process_task_count > 0 && configured < task_limit)
+            task_limit = configured;
+        if (process_task_count >= task_limit)
+        {
+            KLOG_WARN_V("sched", "SchedCreateUser rejected: per-process task limit reached", process_task_count);
+            core::ProcessRelease(process);
+            return TaskCreateResult{false, 0};
+        }
     }
 
     // Serialize lifecycle admission, private Task preparation, and scheduler
@@ -4322,6 +4361,10 @@ void OnApTimerTick()
                 (void)PublishKillIntent(cur, KillReason::TickBudget, 1);
         }
     }
+    // Report this AP's quiescent state to per-CPU RCU grace-period tracking.
+    // Both LAPIC-timer ticks and PIT-fallback IPI ticks land here, so every
+    // online AP advances its own quiescent-state counter independently.
+    sync::RcuTick();
     // Request preemption on this CPU. The whole point of the AP tick:
     // tasks here are now time-sliced instead of running until they
     // block. The IRQ dispatcher's post-EOI check calls Schedule().

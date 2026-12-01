@@ -109,6 +109,17 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
         return false;
     }
 
+    const u16 notify_off = Read16(L->common_cfg, kCcQueueNotifyOff);
+    if (!VirtioNotifyOffsetValid(notify_off, L->notify_off_multiplier, L->notify_length))
+    {
+        KLOG_WARN_2V("drivers/virtio/queue", "notify offset exceeds notify cap bounds", "notify_off",
+                     static_cast<u64>(notify_off), "notify_len", static_cast<u64>(L->notify_length));
+        mm::FreeFrame(used_phys);
+        mm::FreeFrame(avail_phys);
+        mm::FreeFrame(desc_phys);
+        return false;
+    }
+
     q->desc_phys = desc_phys;
     q->avail_phys = avail_phys;
     q->used_phys = used_phys;
@@ -128,7 +139,7 @@ bool VirtioQueueSetup(VirtioPciLayout* L, VirtioQueue* q, u16 queue_index, u16 w
     Write64(L->common_cfg, kCcQueueDesc, q->desc_phys);
     Write64(L->common_cfg, kCcQueueDriver, q->avail_phys);
     Write64(L->common_cfg, kCcQueueDevice, q->used_phys);
-    q->notify_off = Read16(L->common_cfg, kCcQueueNotifyOff);
+    q->notify_off = notify_off;
     Write16(L->common_cfg, kCcQueueEnable, 1);
 
     q->up = true;
@@ -231,6 +242,8 @@ void VirtioQueuePublish(VirtioPciLayout* L, VirtioQueue* q, u16 desc_head)
     // Notify the device. The notify register address is:
     //   notify_addr = notify_base + (queue_notify_off * notify_off_multiplier)
     // We snapshotted notify_off during VirtioQueueSetup.
+    if (L->notify == nullptr || !VirtioNotifyOffsetValid(q->notify_off, L->notify_off_multiplier, L->notify_length))
+        return;
     const u64 off = static_cast<u64>(q->notify_off) * L->notify_off_multiplier;
     *reinterpret_cast<volatile u16*>(L->notify + off) = q->queue_index;
 }

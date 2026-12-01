@@ -48,6 +48,114 @@ namespace duetos::sync
 
 using RcuCallback = void (*)(void* arg);
 
+// Pure freestanding per-CPU quiescent-state grace-period tracker.
+// Shared directly between the kernel RCU engine (rcu.cpp) and hosted SMP
+// unit tests so grace-period semantics are tested on the exact production
+// state machine.
+//
+// Invariant: a callback queued at epoch E is eligible for reclamation ONLY
+// after EVERY CPU that was online when its grace period started has recorded
+// at least one quiescent tick strictly after the GP start snapshot. A single
+// CPU ticking rapidly can never prematurely reclaim callbacks while another
+// online CPU is still inside an RCU read-side critical section.
+template <u32 MaxCpus> struct RcuGraceTracker
+{
+    u64 cpu_qs_ticks[MaxCpus];
+    u64 gp_start_qs[MaxCpus];
+    bool gp_wait_cpu[MaxCpus];
+    u32 gp_wait_limit;
+    bool gp_active;
+    u64 gp_completed;
+    u64 gp_requested;
+
+    // Lock-free per-CPU quiescent-state bump (safe from IRQ context).
+    void RecordQuiescentTick(u32 cpu)
+    {
+        if (cpu < MaxCpus)
+            __atomic_add_fetch(&cpu_qs_ticks[cpu], 1, __ATOMIC_RELEASE);
+    }
+
+    // Caller holds the GP state lock. Returns the grace-period number that
+    // must complete before a callback enqueued right now may be reclaimed.
+    u64 RequestGracePeriodLocked(const bool* online_cpus, u32 cpu_limit)
+    {
+        const u32 limit = (cpu_limit == 0) ? 1u : (cpu_limit > MaxCpus ? MaxCpus : cpu_limit);
+        if (!gp_active)
+        {
+            SnapshotOnlineLocked(online_cpus, limit);
+            gp_active = true;
+            const u64 next_gp = gp_completed + 1;
+            if (gp_requested < next_gp)
+                gp_requested = next_gp;
+            return next_gp;
+        }
+        // A grace period was already in progress before this enqueue, so one
+        // or more online CPUs may already have passed their QS for that GP
+        // before the writer unpublished the pointer. Require the NEXT full GP.
+        const u64 target_gp = gp_completed + 2;
+        if (gp_requested < target_gp)
+            gp_requested = target_gp;
+        return target_gp;
+    }
+
+    // Caller holds the GP state lock. Completes the active grace period if
+    // every snapshotted online CPU has advanced past its start QS tick.
+    // Returns true if gp_completed advanced.
+    bool AdvanceGracePeriodLocked(const bool* online_cpus, u32 cpu_limit)
+    {
+        if (!gp_active)
+            return false;
+        const u32 check_limit = gp_wait_limit > MaxCpus ? MaxCpus : gp_wait_limit;
+        for (u32 c = 0; c < check_limit; ++c)
+        {
+            if (!gp_wait_cpu[c])
+                continue;
+            const u64 observed = __atomic_load_n(&cpu_qs_ticks[c], __ATOMIC_ACQUIRE);
+            if (observed <= gp_start_qs[c])
+                return false;
+        }
+
+        const u64 next_completed = gp_completed + 1;
+        __atomic_store_n(&gp_completed, next_completed, __ATOMIC_RELEASE);
+
+        if (gp_requested > next_completed)
+        {
+            const u32 limit = (cpu_limit == 0) ? 1u : (cpu_limit > MaxCpus ? MaxCpus : cpu_limit);
+            SnapshotOnlineLocked(online_cpus, limit);
+            gp_active = true;
+        }
+        else
+        {
+            gp_active = false;
+        }
+        return true;
+    }
+
+    bool IsGraceCompleted(u64 target_gp) const { return __atomic_load_n(&gp_completed, __ATOMIC_ACQUIRE) >= target_gp; }
+
+  private:
+    void SnapshotOnlineLocked(const bool* online_cpus, u32 limit)
+    {
+        gp_wait_limit = limit;
+        bool any = false;
+        for (u32 c = 0; c < limit; ++c)
+        {
+            const bool is_online = (online_cpus != nullptr) ? online_cpus[c] : (c == 0);
+            gp_wait_cpu[c] = is_online;
+            gp_start_qs[c] = is_online ? __atomic_load_n(&cpu_qs_ticks[c], __ATOMIC_ACQUIRE) : 0;
+            if (is_online)
+                any = true;
+        }
+        if (!any)
+        {
+            gp_wait_cpu[0] = true;
+            gp_start_qs[0] = __atomic_load_n(&cpu_qs_ticks[0], __ATOMIC_ACQUIRE);
+        }
+    }
+};
+
+#ifndef DUETOS_HOST_TEST
+
 /// Read-side delimiter. v0: compiler barrier so reads of the
 /// protected data don't get hoisted past the bracket. On x86
 /// with `volatile`-loaded pointers the barrier is sufficient.
@@ -98,5 +206,6 @@ u64 RcuCallsCompleted();
 /// drives N ticks + a reclaim cycle, asserts the flag fired
 /// exactly once. Panics on mismatch.
 void RcuSelfTest();
+#endif
 
 } // namespace duetos::sync

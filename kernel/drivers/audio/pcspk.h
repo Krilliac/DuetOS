@@ -30,10 +30,36 @@
 namespace duetos::drivers::audio
 {
 
-/// Emit a tone at `freq_hz` (10..20000 sensible) for
-/// `duration_ms` milliseconds. Busy-waits using the HPET (or
-/// pause-loop fallback). Returns false if frequency is outside
-/// the representable PIT divider range.
+inline constexpr u32 kPcSpeakerMinFreqHz = 20;
+inline constexpr u32 kPcSpeakerMaxFreqHz = 20000;
+inline constexpr u32 kPcSpeakerMaxDurationMs = 5000;
+
+constexpr bool PcSpeakerFreqInRange(u32 freq_hz)
+{
+    return freq_hz >= kPcSpeakerMinFreqHz && freq_hz <= kPcSpeakerMaxFreqHz;
+}
+
+constexpr u32 PcSpeakerClampDurationMs(u32 duration_ms)
+{
+    return (duration_ms > kPcSpeakerMaxDurationMs) ? kPcSpeakerMaxDurationMs : duration_ms;
+}
+
+constexpr u64 PcSpeakerComputeHpetTicks(u32 duration_ms, u64 period_fs)
+{
+    if (period_fs == 0)
+        return 0;
+    const u32 clamped_ms = PcSpeakerClampDurationMs(duration_ms);
+    if (clamped_ms == 0)
+        return 0;
+    // clamped_ms <= 5000, so clamped_ms * 10^12 <= 5e15 < UINT64_MAX (1.84e19).
+    constexpr u64 kFemtosecondsPerMs = 1'000'000'000'000ULL;
+    return (static_cast<u64>(clamped_ms) * kFemtosecondsPerMs) / period_fs;
+}
+
+/// Emit a tone at `freq_hz` (`kPcSpeakerMinFreqHz..kPcSpeakerMaxFreqHz`) for
+/// `duration_ms` milliseconds (clamped to `kPcSpeakerMaxDurationMs`). Sleeps
+/// via the scheduler when safe and busy-waits only sub-tick remainders using
+/// overflow-safe HPET ticks. Returns false if frequency is outside range.
 bool PcSpeakerBeep(u32 freq_hz, u32 duration_ms);
 
 /// Immediate stop — kills any in-progress beep by clearing the

@@ -33,6 +33,7 @@
 #include "diag/fix_journal.h"
 #include "log/klog.h"
 #include "proc/process.h"
+#include "sync/spinlock.h"
 #include "time/tick.h"
 #include "util/build_config.h"
 #include "util/types.h"
@@ -43,6 +44,7 @@ namespace duetos::security
 namespace
 {
 
+constinit ::duetos::sync::SpinLock g_cap_audit_lock{};
 constinit u64 g_call_count = 0;
 constinit u64 g_deny_count = 0;
 constinit u64 g_sample_cursor = 0;
@@ -51,13 +53,11 @@ constinit bool g_force_next_sample = false;
 // When true, the persistent fix-journal mirror in RingPushDenial is skipped.
 // Set by the cap-gate self-test around its table sweep so the EXPECTED
 // empty/nullptr-caps denials don't pollute KERNEL.FIX (and get mis-flagged
-// HIGH by the patch generator). Process-context only; the self-test runs once
-// at boot on the BSP, so a plain bool needs no synchronisation.
+// HIGH by the patch generator).
 constinit bool g_suppress_journal = false;
 
-// Denial-history ring. Fixed-capacity, newest-overwrites-oldest, all
-// access from the audit hook (which is called with IRQs already
-// inhibited by the gate path). `g_deny_seq` is the monotonic
+// Denial-history ring. Fixed-capacity, newest-overwrites-oldest, serialized
+// via `g_cap_audit_lock` (IRQ-safe). `g_deny_seq` is the monotonic
 // sequence number of the *next* denial slot; `(g_deny_seq - 1) %
 // kDenyRingCap` is therefore the most-recently-written index. The
 // `dropped` count records how many denials would have been
@@ -68,7 +68,7 @@ constinit CapAuditDenialRecord g_deny_ring[kDenyRingCap] = {};
 constinit u64 g_deny_seq = 0;
 constinit u64 g_deny_dropped = 0;
 
-void RingPushDenial(const CapAuditEvent& event)
+bool RingPushDenialLocked(const CapAuditEvent& event)
 {
     const u64 seq = g_deny_seq++;
     if (seq >= kDenyRingCap)
@@ -83,24 +83,11 @@ void RingPushDenial(const CapAuditEvent& event)
     for (u32 i = 0; i < sizeof(slot._pad); ++i)
         slot._pad[i] = 0;
 
-    // Mirror the denial into the fix journal so a recurring deny
-    // pattern survives across boots (the 256-slot RAM ring above
-    // does not — it's overwritten by the next deny storm). The
-    // journal dedups per (cap, syscall) so a 1000-call storm
-    // becomes one record with repeat=1000.
-    //
-    // ...unless the cap-gate self-test is mid-sweep: it deliberately denies
-    // every non-zero-mask row with empty/nullptr caps, and persisting those
-    // would flag the patch generator with spurious "proc 0" cap denials. The
-    // in-RAM ring above already captured this denial for live inspection.
-    if (g_suppress_journal)
-        return;
-    //
-    // The pin shape is `cap.<CapName>` — dedup keys on the missing
-    // cap kind (not the syscall) so the same cap denied across
-    // many syscalls collapses to one row keyed by "this cap is
-    // chronically missing"; ctx_a / ctx_b preserve the first hit's
-    // syscall + proc_id for triage.
+    return !g_suppress_journal;
+}
+
+void RecordDenialJournalOutsideLock(const CapAuditEvent& event)
+{
     char pin[40] = "cap.";
     const char* cap_name = duetos::core::CapName(event.missing);
     u64 w = 4;
@@ -123,15 +110,10 @@ void RingPushDenial(const CapAuditEvent& event)
 // behaves exactly as before.
 constinit duetos::core::CapAuditMode g_mode = duetos::core::kCapAuditMode;
 
-// Decide whether THIS call should emit a klog line. The compile-time
-// constexpr short-circuits the Off case so the function call vanishes
-// in Off-flavor builds; runtime mode handles the rest.
-bool ShouldEmit()
+// Decide whether THIS call should emit a klog line. Caller holds g_cap_audit_lock.
+[[maybe_unused]] bool ShouldEmitLocked()
 {
     using duetos::core::CapAuditMode;
-    // If the compile-time mode is Off, no caller can flip the runtime
-    // to Sample/Full because EmitLine isn't even linked in. Short-
-    // circuit here so the runtime branch below is dead code.
     if constexpr (duetos::core::kCapAuditMode == CapAuditMode::Off)
     {
         return false;
@@ -146,10 +128,6 @@ bool ShouldEmit()
     {
         return true;
     }
-    // Sample. The cursor is incremented every call; a line emits
-    // when the cursor crosses a stride boundary. The race under
-    // SMP is benign — at worst we miss or double-emit at the
-    // boundary, which the audit already tolerates as advisory.
     if (g_force_next_sample)
     {
         g_force_next_sample = false;
@@ -169,9 +147,9 @@ void EmitLine(const CapAuditEvent& event)
     }
     else
     {
-        // Use LogWithString to surface the missing-cap NAME rather
+        // Use LogWithString to surface the missing-cap NAME rathe
         // than its raw numeric value — operators care about
-        // "missing FsWrite", not "missing 0x4". The syscall number
+        // "missing FsWrite", not "missing 0x4". The syscall numbe
         // is hex-formatted via the V variant so the operator can
         // correlate with `inspect syscalls`.
         ::duetos::core::LogWithString(::duetos::core::LogLevel::Warn, "cap-audit", "syscall deny",
@@ -185,27 +163,31 @@ void EmitLine(const CapAuditEvent& event)
 void CapAuditTrace(const CapAuditEvent& event)
 {
     using duetos::core::CapAuditMode;
-    // Off is the static branch the optimizer is best-positioned to
-    // eliminate. We still bump the counters so a future shell
-    // toggle could surface "audit was off but cap-gate fired N
-    // times" — counters are cheap u64 increments.
-    ++g_call_count;
-    if (event.missing != duetos::core::kCapNone)
+    bool should_journal = false;
+    bool should_emit = false;
     {
-        ++g_deny_count;
-        // Push into the denial ring so `caplog` from the shell can
-        // see what just happened even if klog is filtered to WARN
-        // or the operator missed the burst. The ring is bounded so
-        // a deny storm doesn't unbounded-grow.
-        RingPushDenial(event);
+        ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
+        ++g_call_count;
+        if (event.missing != duetos::core::kCapNone)
+        {
+            ++g_deny_count;
+            should_journal = RingPushDenialLocked(event);
+        }
+        if constexpr (duetos::core::kCapAuditMode != CapAuditMode::Off)
+        {
+            should_emit = ShouldEmitLocked();
+        }
     }
+
+    if (should_journal)
+        RecordDenialJournalOutsideLock(event);
 
     if constexpr (duetos::core::kCapAuditMode == CapAuditMode::Off)
     {
         return;
     }
 
-    if (ShouldEmit())
+    if (should_emit)
     {
         EmitLine(event);
     }
@@ -213,16 +195,19 @@ void CapAuditTrace(const CapAuditEvent& event)
 
 u64 CapAuditCallCount()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     return g_call_count;
 }
 
 u64 CapAuditDenyCount()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     return g_deny_count;
 }
 
 void CapAuditResetCounters()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     g_call_count = 0;
     g_deny_count = 0;
     g_sample_cursor = 0;
@@ -231,34 +216,31 @@ void CapAuditResetCounters()
 
 void CapAuditForceNextSample()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     g_force_next_sample = true;
 }
 
 void CapAuditSuppressJournal(bool suppress)
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     g_suppress_journal = suppress;
 }
 
 duetos::core::CapAuditMode CapAuditGetMode()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     return g_mode;
 }
 
 bool CapAuditSetMode(duetos::core::CapAuditMode mode)
 {
     using duetos::core::CapAuditMode;
-    // An Off-at-compile-time build cannot honor a runtime flip — the
-    // EmitLine path was eliminated. Tell the caller so the shell can
-    // print a meaningful diagnostic instead of silently failing.
     if constexpr (duetos::core::kCapAuditMode == CapAuditMode::Off)
     {
         return false;
     }
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     g_mode = mode;
-    // Reset the sample cursor so the next stride starts fresh.
-    // Otherwise a flip from Full → Sample would carry an arbitrary
-    // cursor value and the first sample emit could happen at any
-    // call within the stride.
     g_sample_cursor = 0;
     g_force_next_sample = false;
     return true;
@@ -311,11 +293,9 @@ u64 CapAuditCopyRecentDenials(CapAuditDenialRecord* out, u64 out_cap)
 {
     if (out == nullptr || out_cap == 0)
         return 0;
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     const u64 live = (g_deny_seq < kDenyRingCap) ? g_deny_seq : kDenyRingCap;
     const u64 n = (live < out_cap) ? live : out_cap;
-    // Walk newest-first: index N-1 is the last written. We rebuild
-    // the index for each step rather than chase a cursor because
-    // the ring is small and the read is rare (operator-driven).
     for (u64 i = 0; i < n; ++i)
     {
         const u64 from_end = i + 1; // 1 = newest
@@ -327,6 +307,7 @@ u64 CapAuditCopyRecentDenials(CapAuditDenialRecord* out, u64 out_cap)
 
 u64 CapAuditDenialDropCount()
 {
+    ::duetos::sync::SpinLockGuard guard(g_cap_audit_lock);
     return g_deny_dropped;
 }
 

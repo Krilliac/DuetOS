@@ -139,12 +139,14 @@ inline void WriteMsr(u32 msr, u64 value)
 // CPUID.7.0 feature bits consulted by the SMEP / SMAP / CET gates below.
 // Bit positions per Intel SDM Vol. 2A "CPUID — CPU Identification".
 constexpr u32 kCpuidLeaf7Ebx_Smep = 1U << 7;
+constexpr u32 kCpuidLeaf7Ecx_Umip = 1U << 2;
 constexpr u32 kCpuidLeaf7Ebx_Smap = 1U << 20;
 #if defined(DUETOS_KERNEL_HAS_ENDBR)
 constexpr u32 kCpuidLeaf7Edx_CetIbt = 1U << 20; // Indirect Branch Tracking
 #endif
 
 // CR4 enable bits for the kernel-protection features.
+constexpr u64 kCr4_Umip = 1ULL << 11;
 constexpr u64 kCr4_Smep = 1ULL << 20;
 constexpr u64 kCr4_Smap = 1ULL << 21;
 #if defined(DUETOS_KERNEL_HAS_ENDBR)
@@ -155,11 +157,12 @@ constexpr u32 kIa32_S_Cet = 0x6A2;         // supervisor-mode CET config
 constexpr u64 kCetMsr_EndbrEn = 1ULL << 2; // enable IBT (endbr64 enforcement)
 #endif
 
-inline void ReadCpuidLeaf7_0(u32& ebx_out, u32& edx_out)
+inline void ReadCpuidLeaf7_0(u32& ebx_out, u32& ecx_out, u32& edx_out)
 {
     u32 eax = 7, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "+c"(ecx), "=b"(ebx), "=d"(edx));
     ebx_out = ebx;
+    ecx_out = ecx;
     edx_out = edx;
 }
 
@@ -205,8 +208,9 @@ namespace
 void EnableKernelProtectionBitsImpl(bool emit_log)
 {
     u32 leaf7_ebx = 0;
+    u32 leaf7_ecx = 0;
     u32 leaf7_edx = 0;
-    ReadCpuidLeaf7_0(leaf7_ebx, leaf7_edx);
+    ReadCpuidLeaf7_0(leaf7_ebx, leaf7_ecx, leaf7_edx);
 
     // CR0.WP (bit 16) — Write Protect. With WP=0 (default), ring-0
     // stores bypass the page-table W bit: the kernel can overwrite
@@ -236,6 +240,10 @@ void EnableKernelProtectionBitsImpl(bool emit_log)
     {
         cr4 |= kCr4_Smap;
         g_smap_enabled = true;
+    }
+    if ((leaf7_ecx & kCpuidLeaf7Ecx_Umip) != 0)
+    {
+        cr4 |= kCr4_Umip;
     }
 
     // CET / IBT — the hardware side of Control-Flow Integrity.
@@ -289,6 +297,8 @@ void EnableKernelProtectionBitsImpl(bool emit_log)
         SerialWrite((cr4 & kCr4_Smep) ? "on" : "off");
         SerialWrite(" SMAP=");
         SerialWrite((cr4 & kCr4_Smap) ? "on" : "off");
+        SerialWrite(" UMIP=");
+        SerialWrite((cr4 & kCr4_Umip) ? "on" : "off");
         SerialWrite(" CET/IBT=");
         SerialWrite(cet_ibt_on ? "on" : "off");
         SerialWrite(" CR0.WP=");
@@ -1377,6 +1387,47 @@ void ProtectKernelImage()
     ProtectRange(reinterpret_cast<u64>(_data_start), reinterpret_cast<u64>(_data_end), kDataBss, ".data");
     ProtectRange(reinterpret_cast<u64>(_bss_start), reinterpret_cast<u64>(_bss_end), kDataBss, ".bss");
 
+    // Lock down every non-.text entry in the direct map above 2 MiB (boot_pd[1..511])
+    // to NoExecute so kernel heap, frame aliases, and DMA buffers are never RWX.
+    // boot_pd[0] (0..2 MiB) is split and hardened in InstallBootStackGuard + SmpStartAps.
+    const u64 text_start = reinterpret_cast<u64>(_text_start) & ~kPageMask;
+    const u64 text_end = (reinterpret_cast<u64>(_text_end) + kPageMask) & ~kPageMask;
+    const u64 rodata_start = reinterpret_cast<u64>(_rodata_start) & ~kPageMask;
+    const u64 rodata_end = (reinterpret_cast<u64>(_rodata_end) + kPageMask) & ~kPageMask;
+    u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
+    const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
+    if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
+    {
+        u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
+        for (u64 i2 = 1; i2 < kEntriesPerTable; ++i2)
+        {
+            const u64 pd_entry = pd[i2];
+            if ((pd_entry & kPagePresent) == 0)
+                continue;
+            if ((pd_entry & kPageHugeOrPat) != 0)
+            {
+                pd[i2] = pd_entry | kPageNoExecute;
+                continue;
+            }
+            u64* const pt = static_cast<u64*>(PhysToVirt(pd_entry & kAddrMask));
+            const u64 chunk_va = kKernelVirtualBase + i2 * (2ULL * 1024 * 1024);
+            for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
+            {
+                const u64 pte = pt[i1];
+                if ((pte & kPagePresent) == 0)
+                    continue;
+                const u64 va = chunk_va + i1 * kPageSize;
+                if (va >= text_start && va < text_end)
+                    continue;
+                u64 updated = pte | kPageNoExecute;
+                if (va >= rodata_start && va < rodata_end)
+                    updated &= ~kPageWritable;
+                pt[i1] = updated;
+            }
+        }
+        arch::WriteCr3(ReadCr3());
+    }
+
     arch::SerialWrite("[mm/paging] kernel image W^X applied\n");
 }
 
@@ -1407,8 +1458,31 @@ void InstallBootStackGuard()
     // the guard. Because identity + higher-half share boot_pd, this also guards
     // the low alias — harmless, the boot stack is only used high post-jump.
     SplitPsPage(guard_va & ~0x1FFFFFULL);
+    SplitPsPage(kKernelVirtualBase);
     UnmapPage(guard_va);
     g_boot_stack_guard_va = guard_va;
+
+    // Mark every 4 KiB page in boot_pd[0] (0..2 MiB) NoExecute EXCEPT physical
+    // 0x8000 (AP SMP trampoline) and 0x9000 (ACPI S3 wake trampoline); those two
+    // are isolated after AP bring-up in SmpStartAps.
+    u64* const hh_pdpt = static_cast<u64*>(PhysToVirt(g_pml4[IndexPml4(kKernelVirtualBase)] & kAddrMask));
+    const u64 hh_pdpt_entry = hh_pdpt[IndexPdpt(kKernelVirtualBase)];
+    if ((hh_pdpt_entry & kPagePresent) != 0 && (hh_pdpt_entry & kPageHugeOrPat) == 0)
+    {
+        u64* const pd = static_cast<u64*>(PhysToVirt(hh_pdpt_entry & kAddrMask));
+        const u64 pd0_entry = pd[0];
+        if ((pd0_entry & kPagePresent) != 0 && (pd0_entry & kPageHugeOrPat) == 0)
+        {
+            u64* const pt = static_cast<u64*>(PhysToVirt(pd0_entry & kAddrMask));
+            for (u64 i1 = 0; i1 < kEntriesPerTable; ++i1)
+            {
+                if ((pt[i1] & kPagePresent) == 0 || i1 == 8 || i1 == 9)
+                    continue;
+                pt[i1] |= kPageNoExecute;
+            }
+            arch::WriteCr3(ReadCr3());
+        }
+    }
 
     // Self-verify the PTE reads back not-present (flags 0), so a silent
     // mis-split can't leave the guard live.

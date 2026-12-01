@@ -22,6 +22,7 @@
 #include "security/event_ring.h"
 #include "security/grace.h"
 #include "security/rbac.h"
+#include "sync/spinlock.h"
 #include "time/timekeeper.h"
 #include "util/types.h"
 
@@ -104,7 +105,7 @@ bool DefaultPromptGui(const char* reason, char* out_pw, u32 out_pw_cap)
 
     // Centered modal panel — same draw discipline as the boot login.
     // Lives above the desktop but below the cursor; the compositor's
-    // existing repaint flow renders other windows normally on either
+    // existing repaint flow renders other windows normally on eithe
     // side of each keypress (we re-take the lock per repaint).
 
     const auto fb = FramebufferGet();
@@ -239,28 +240,32 @@ struct DeferredSlot
     char password[kDeferredPasswordMax];
 };
 
+constinit duetos::sync::SpinLock g_deferred_lock{};
+constinit u64 g_deferred_seq = 0;
 DeferredSlot g_deferred{};
 duetos::sched::WaitQueue g_deferred_waiters{};
 u64 g_kbd_reader_tid = 0;
 
 bool RunPromptDeferred(const char* reason, char* out_pw, u32 buf_size)
 {
-    // Single-flight: a second concurrent request fails fast.
-    duetos::arch::Cli();
-    if (g_deferred.busy)
-    {
-        duetos::arch::Sti();
+    if (out_pw == nullptr || buf_size == 0)
         return false;
+
+    // Single-flight: a second concurrent request fails fast.
+    {
+        duetos::sync::SpinLockGuard guard(g_deferred_lock);
+        if (g_deferred.busy)
+            return false;
+        g_deferred.busy = true;
+        g_deferred.completed = false;
+        g_deferred.result_ok = false;
+        StrCopyBounded(g_deferred.reason, reason, sizeof(g_deferred.reason));
+        ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
+        __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
     }
-    g_deferred.busy = true;
-    g_deferred.completed = false;
-    g_deferred.result_ok = false;
-    StrCopyBounded(g_deferred.reason, reason, sizeof(g_deferred.reason));
-    ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
-    duetos::arch::Sti();
 
     // Wake the kbd reader if it's currently blocked on the input
-    // ring. kKeyNone is the modifier-only sentinel the reader
+    // ring. kKeyNone is the modifier-only sentinel the reade
     // already tolerates as a no-op, so injecting it costs nothing
     // when the pump path has nothing to do.
     duetos::drivers::input::KeyEvent wake{};
@@ -268,56 +273,69 @@ bool RunPromptDeferred(const char* reason, char* out_pw, u32 buf_size)
     wake.is_release = false;
     duetos::drivers::input::KeyboardInjectEvent(wake);
 
-    // Block on the wait queue. The kbd-reader pump fills in
-    // result_ok + password, sets completed = true, and wakes us.
-    duetos::arch::Cli();
-    while (!g_deferred.completed)
+    // Block on the wait queue using an atomic sequence handoff. The
+    // kbd-reader pump fills in result_ok + password, sets completed =
+    // true, advances g_deferred_seq under g_deferred_lock, and wakes
+    // us after dropping the lock.
+    while (true)
     {
-        duetos::sched::WaitQueueBlock(&g_deferred_waiters);
+        u64 observed_seq = 0;
+        {
+            duetos::sync::SpinLockGuard guard(g_deferred_lock);
+            if (g_deferred.completed)
+            {
+                const bool ok = g_deferred.result_ok;
+                if (ok)
+                    StrCopyBounded(out_pw, g_deferred.password, buf_size);
+                ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
+                g_deferred.busy = false;
+                g_deferred.completed = false;
+                g_deferred.result_ok = false;
+                __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+                return ok;
+            }
+            observed_seq = __atomic_load_n(&g_deferred_seq, __ATOMIC_ACQUIRE);
+        }
+        (void)duetos::sched::WaitQueueBlockIfSequenceUnchanged(&g_deferred_waiters, &g_deferred_seq, observed_seq);
     }
-    const bool ok = g_deferred.result_ok;
-    if (ok)
-        StrCopyBounded(out_pw, g_deferred.password, buf_size);
-    ZeroBuf(g_deferred.password, sizeof(g_deferred.password));
-    g_deferred.busy = false;
-    g_deferred.completed = false;
-    duetos::arch::Sti();
-    return ok;
 }
 
 } // namespace
 
 void BrokerSetKbdReaderTid(u64 tid)
 {
-    g_kbd_reader_tid = tid;
+    __atomic_store_n(&g_kbd_reader_tid, tid, __ATOMIC_RELEASE);
 }
 
 bool BrokerKbdReaderPumpDeferred()
 {
-    duetos::arch::Cli();
-    if (!g_deferred.busy || g_deferred.completed)
+    char reason_local[kDeferredReasonMax] = {};
     {
-        duetos::arch::Sti();
-        return false;
+        duetos::sync::SpinLockGuard guard(g_deferred_lock);
+        if (!g_deferred.busy || g_deferred.completed)
+            return false;
+        // Snapshot the reason so we can release g_deferred_lock across the prompt UI.
+        StrCopyBounded(reason_local, g_deferred.reason, sizeof(reason_local));
     }
-    // Snapshot the reason so we can release IRQs across the prompt UI.
-    char reason_local[kDeferredReasonMax];
-    StrCopyBounded(reason_local, g_deferred.reason, sizeof(reason_local));
-    duetos::arch::Sti();
 
     // Run the prompt — we're the legal Ps2KeyboardReadEvent consumer.
     char pw_local[kPwBufSize] = {};
     const bool ok = RunPrompt(reason_local, pw_local, sizeof(pw_local));
 
     // Hand the result back to the waiter.
-    duetos::arch::Cli();
-    if (ok)
-        StrCopyBounded(g_deferred.password, pw_local, sizeof(g_deferred.password));
+    {
+        duetos::sync::SpinLockGuard guard(g_deferred_lock);
+        if (g_deferred.busy && !g_deferred.completed)
+        {
+            if (ok)
+                StrCopyBounded(g_deferred.password, pw_local, sizeof(g_deferred.password));
+            g_deferred.result_ok = ok;
+            g_deferred.completed = true;
+            __atomic_store_n(&g_deferred_seq, g_deferred_seq + 1, __ATOMIC_RELEASE);
+        }
+    }
     ZeroBuf(pw_local, sizeof(pw_local));
-    g_deferred.result_ok = ok;
-    g_deferred.completed = true;
     duetos::sched::WaitQueueWakeOne(&g_deferred_waiters);
-    duetos::arch::Sti();
     return true;
 }
 

@@ -247,24 +247,38 @@ bool CdcEcmSendImpl(const u8* data, u32 len)
 bool TxTrampoline(u32 iface_index, const void* frame, u64 len)
 {
     (void)iface_index;
-    return CdcEcmSendImpl(static_cast<const u8*>(frame), u32(len));
+    if (len == 0 || len > kRxBufBytes)
+        return false;
+    return CdcEcmSendImpl(static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
 void RxPollEntry(void*)
 {
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    u64 pending_trb = 0;
     for (;;)
     {
-        const u64 trb_phys =
-            xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
-        if (trb_phys == 0)
+        if (!g_state.online)
         {
+            pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        u32 got = 0;
-        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, trb_phys, &got, /*timeout_us=*/100000))
+        if (pending_trb == 0)
         {
-            if (got >= 14)
+            pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
+            if (pending_trb == 0)
+            {
+                duetos::sched::SchedSleepTicks(10);
+                continue;
+            }
+        }
+        u32 got = kPollNoCompletion;
+        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+        {
+            // TRB retired — consume buffer before submitting the next TRB.
+            pending_trb = 0;
+            if (got >= 14 && got <= kRxBufBytes)
             {
                 ++g_state.stats.rx_packets;
                 g_state.stats.rx_bytes += got;
@@ -275,8 +289,17 @@ void RxPollEntry(void*)
                 ++g_state.stats.rx_dropped;
             }
         }
+        else if (got != kPollNoCompletion)
+        {
+            // Error completion consumed the cached TRB event; allow a fresh submit.
+            pending_trb = 0;
+            ++g_state.stats.rx_dropped;
+            duetos::sched::SchedSleepTicks(10);
+        }
         else
         {
+            // Timed out with pending_trb still active on the transfer ring;
+            // keep polling the same TRB instead of wrapping the ring or racing DMA.
             duetos::sched::SchedSleepTicks(1);
         }
     }

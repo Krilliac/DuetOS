@@ -2,6 +2,11 @@
 
 #include "util/types.h"
 
+namespace duetos::core
+{
+struct Process;
+}
+
 /*
  * DuetOS — Graphics subsystem, v0.
  *
@@ -63,7 +68,7 @@
  *     recorded but not blended).  Three consecutive vertices
  *     form one triangle (TriangleList only).  The rasterizer is
  *     skipped — but `vk_triangles_drawn` still ticks — when the
- *     render target isn't scanout-backed or the vertex buffer
+ *     render target isn't scanout-backed or the vertex buffe
  *     isn't host-visible, so the dispatch chain is observable
  *     without painting pixels.
  *   - Fence + semaphore create/destroy (signalling is a no-op,
@@ -75,12 +80,12 @@
  *     asserts every live handle counter returns to zero.
  *
  * Out of scope — deferred:
- *   - Real GPU command-ring submission (blocked on per-vendor
+ *   - Real GPU command-ring submission (blocked on per-vendo
  *     firmware bring-up: Intel GuC/HuC, AMD MEC/RLC, NVIDIA GSP).
  *   - SPIR-V execution / shader translation.
  *   - Multi-queue, multi-device, multi-pipeline.
  *   - Synchronization primitives that actually block.
- *   - WSI present modes other than Fifo, surface formats other
+ *   - WSI present modes other than Fifo, surface formats othe
  *     than B8G8R8A8_UNORM, multi-monitor swapchains.
  *   - VkUpdateDescriptorSets variants beyond the single-binding
  *     `VkUpdateDescriptorSet` we expose.
@@ -107,7 +112,7 @@ namespace duetos::subsystems::graphics
 // Vulkan ICD surface
 // -------------------------------------------------------------------
 //
-// Mirrors a subset of the Vulkan 1.3 spec.  Handles are u64 rather
+// Mirrors a subset of the Vulkan 1.3 spec.  Handles are u64 rathe
 // than the spec's dispatchable pointers — every handle this ICD
 // hands out lives in a fixed-size per-kind slot table indexed by
 // the low 8 bits of the handle so Destroy can validate cheaply.
@@ -245,7 +250,7 @@ struct VkRect2D
 // Spec-shaped union — a real ICD picks the field that matches
 // the image format.  The kernel ICD has no float runtime
 // (`-mno-sse -mgeneral-regs-only`) and reads only `uint32[]`,
-// where the low byte of each lane is the 0-255 colour
+// where the low byte of each lane is the 0-255 colou
 // component.  `float32[]` is kept for ABI compatibility so a
 // caller using the spec's float-init pattern still compiles.
 union VkClearColorValue
@@ -328,7 +333,7 @@ struct VkQueueFamilyProperties
 // -------------------------------------------------------------------
 
 /// Bring up the graphics ICD.  Logs "graphics ICD present (v0)"
-/// and reports physical devices + the active display.  No driver
+/// and reports physical devices + the active display.  No drive
 /// is loaded — this is a CPU-side ICD whose deepest visible op
 /// is a framebuffer-backed clear.
 void GraphicsIcdInit();
@@ -360,7 +365,7 @@ VkResult VkEnumerateDeviceExtensionProperties(VkPhysicalDevice phys, u32* count)
 
 /// Loader-style proc-address resolver.  Returns a stable opaque
 /// token (the entry-point id) that a caller can cross-reference
-/// against the kernel-side dispatch table.  Returns 0 for
+/// against the kernel-side dispatch table.  Returns 0 fo
 /// unrecognised names.
 VkResult VkEnumerateInstanceVersion(u32* api_version);
 u64 VkGetInstanceProcAddr(VkInstance inst, const char* name);
@@ -472,7 +477,7 @@ VkResult VkGetDeviceMemoryCommitment(VkDevice dev, VkDeviceMemory mem, u64* comm
 /// Vulkan 1.2 buffer device address.  Returns the kernel-side
 /// host pointer cast to u64 — in our v0 the "device" address
 /// space and the host address space are the same since memory
-/// is just kheap-backed.  Returns 0 for unbound or
+/// is just kheap-backed.  Returns 0 for unbound o
 /// device-local-only buffers.
 u64 VkGetBufferDeviceAddress(VkDevice dev, VkBuffer buffer);
 
@@ -496,7 +501,7 @@ VkResult VkCreateImageView(VkDevice dev, VkImage img, VkImageView* out);
 void VkDestroyImageView(VkDevice dev, VkImageView view);
 
 // -------------------------------------------------------------------
-// Render pass + framebuffer
+// Render pass + framebuffe
 // -------------------------------------------------------------------
 
 VkResult VkCreateRenderPass(VkDevice dev, VkRenderPass* out);
@@ -641,7 +646,7 @@ VkResult VkCmdFillBuffer(VkCommandBuffer cb, VkBuffer dst, u64 dst_offset, u64 s
 VkResult VkCmdPipelineBarrier(VkCommandBuffer cb, u32 src_stage_mask, u32 dst_stage_mask, u32 dependency_flags);
 
 // Push constants — small per-pipeline-layout payload that
-// shaders read.  Recorded into the cb's tape; replay never
+// shaders read.  Recorded into the cb's tape; replay neve
 // dispatches anywhere today.
 VkResult VkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, u32 stage_flags, u32 offset, u32 size,
                             const void* values);
@@ -740,7 +745,7 @@ VkResult VkCmdBindVertexBuffers2(VkCommandBuffer cb, u32 first_binding, u32 coun
 // -------------------------------------------------------------------
 //
 // Multi-subpass passes need a transition point between subpasses.
-// v0 has single-subpass passes today; the call is recorded for
+// v0 has single-subpass passes today; the call is recorded fo
 // stats and advances the cb's subpass counter so downstream
 // asserts don't trip.
 VkResult VkCmdNextSubpass(VkCommandBuffer cb, u32 contents);
@@ -793,7 +798,7 @@ VkResult VkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice phys, u
 // -------------------------------------------------------------------
 //
 // Dynamic rendering lets a caller submit a draw without going
-// through the heavyweight VkCreateRenderPass / VkCreateFramebuffer
+// through the heavyweight VkCreateRenderPass / VkCreateFramebuffe
 // dance.  Our v0 records the begin / end pair into the tape and,
 // for the begin call, paints the clear value across the
 // attachment image when the latter is scanout-backed (same
@@ -862,7 +867,7 @@ VkResult VkCmdSetVertexFormatDuet(VkCommandBuffer cb, u32 format);
 // Push descriptors (VK_KHR_push_descriptor).
 // -------------------------------------------------------------------
 //
-// Pushes a descriptor write straight onto the command buffer
+// Pushes a descriptor write straight onto the command buffe
 // without going through a descriptor pool — handy for "I just
 // want to bind one resource for one draw" cases.  Recorded only;
 // no shader to consume.
@@ -946,7 +951,7 @@ void VkDestroySemaphore(VkDevice dev, VkSemaphore sem);
 // shader pipeline.  Our v0 ICD records the layout + bindings as
 // stats only — there's no shader execution to feed yet.  The
 // surface is here so a downstream caller (DXVK, dxgi -> Vulkan
-// thunks, native compute path) finds a complete API ladder
+// thunks, native compute path) finds a complete API ladde
 // today, with rendering plumbed in by a later slice.
 
 enum class VkDescriptorType : u32
@@ -993,7 +998,7 @@ VkResult VkAllocateDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count
                                   VkDescriptorSet* out);
 VkResult VkFreeDescriptorSets(VkDevice dev, VkDescriptorPool pool, u32 count, const VkDescriptorSet* sets);
 
-/// Update a descriptor set's binding to point at a buffer or
+/// Update a descriptor set's binding to point at a buffer o
 /// image-view resource.  The resource handle is stored against
 /// the binding for stat purposes; no shader will ever read it
 /// in v0.
@@ -1266,7 +1271,7 @@ struct GraphicsStats
     u32 vk_command_replayed;             // total vkCmd* opcodes replayed in submit
     u32 vk_clear_pixels_painted;         // sum of pixels actually painted by scanout-backed clears
     u32 vk_invalid_spirv_rejections;     // VkCreateShaderModule rejections (bad magic / 0 size)
-    u32 vk_spirv_modules_parsed;         // shaders successfully parsed by the v1 walker
+    u32 vk_spirv_modules_parsed;         // shaders successfully parsed by the v1 walke
     u32 vk_spirv_entry_points_seen;      // sum across all parsed modules
     u32 vk_spirv_capabilities_seen;      // sum
     u32 vk_spirv_decorations_seen;       // sum
@@ -1277,7 +1282,7 @@ struct GraphicsStats
                                          // bump only signals the v1 interpreter won't run for it)
     u32 vk_spirv_entry_point_executions; // total ExecuteEntryPoint successes
     u32 vk_spirv_step_budget_exhausted;  // shader runs that hit the per-invocation step budget
-    u32 vk_shader_raster_draws_painted;  // vkCmdDraw routes that actually ran via the shader rasterizer
+    u32 vk_shader_raster_draws_painted;  // vkCmdDraw routes that actually ran via the shader rasterize
     u32 vk_shader_raster_draws_skipped;  // vkCmdDraw routes that fell back to the fixed-function path
     u32 d3d_create_calls;
     u32 dxgi_create_calls;
@@ -1291,5 +1296,20 @@ struct GraphicsStats
     u32 dwrite_create_calls;
 };
 GraphicsStats GraphicsStatsRead();
+
+/// Map a HOST_VISIBLE Vulkan device memory object owned by the calling
+/// user process into its own AddressSpace via a newly reserved mmap range
+/// (`RW | NX | User`), returning the user-half virtual address. Kernel
+/// callers must continue using `VkMapMemory`.
+VkResult VkMapMemoryUser(VkDevice dev, VkDeviceMemory mem, u64* out_user_va);
+
+/// Reap all live Vulkan handles and user-mapped device memory owned by
+/// `pid` (`pid != 0`). Safe during process teardown before `p->as` is
+/// destroyed; returns the count of reaped objects.
+u32 VkReapByOwner(u64 pid);
+
+/// Return true when `owner` currently holds any live user-mapped Vulkan
+/// device memory view (or an in-flight map/unmap transaction).
+bool VkHasBorrowedUserMappings(const core::Process* owner);
 
 } // namespace duetos::subsystems::graphics

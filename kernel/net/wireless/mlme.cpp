@@ -237,27 +237,45 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
 ::duetos::core::Result<void> MlmeConnect(WirelessDevice* wdev, const MlmeConnectRequest& req)
 {
     KLOG_TRACE_SCOPE("net/wireless/mlme", "MlmeConnect");
-    if (wdev == nullptr)
+    if (wdev == nullptr || req.ssid_len > kSsidMaxBytes)
     {
-        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "Connect: null wdev");
+        KLOG_WARN_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "Connect: invalid wdev or ssid_len");
         return ::duetos::core::Err{::duetos::core::ErrorCode::InvalidArgument};
     }
     KLOG_INFO_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect starting", "ssid", req.ssid);
     diag::RecordOk(diag::Layer::Mlme, "connect-start", req.ssid_len, req.desired_channel, wdev->wdev_id, req.ssid);
 
-    // Pick a target BSS.
+    // Pick a target BSS. When a passphrase is supplied, refuse Open
+    // networks so an evil-twin AP broadcasting the same SSID without
+    // RSN/WPA cannot silently downgrade a PSK connection.
+    const bool want_psk = req.passphrase[0] != '\0';
     BeaconParsed* target = nullptr;
+    bool saw_open_downgrade = false;
     for (u32 i = 0; i < wdev->scan_result_count; ++i)
     {
         if (!BeaconMatchesSsid(wdev->scan_results[i], req.ssid, req.ssid_len))
             continue;
         if (!MacIsZero(req.desired_bssid) && !MacEqual(wdev->scan_results[i].bssid, req.desired_bssid))
             continue;
+        if (want_psk && wdev->scan_results[i].security == WirelessSecurity::Open)
+        {
+            saw_open_downgrade = true;
+            continue;
+        }
         target = &wdev->scan_results[i];
         break;
     }
     if (target == nullptr)
     {
+        if (saw_open_downgrade)
+        {
+            KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
+                         "connect: refusing Open downgrade when passphrase was supplied", "ssid", req.ssid);
+            diag::RecordErr(diag::Layer::Mlme, "connect-open-downgrade",
+                            static_cast<u32>(::duetos::core::ErrorCode::PermissionDenied), req.ssid_len, 0, 0,
+                            req.ssid);
+            return ::duetos::core::Err{::duetos::core::ErrorCode::PermissionDenied};
+        }
         KLOG_WARN_AS(::duetos::core::LogArea::Wireless, "net/wireless/mlme", "connect: target SSID not in scan results",
                      "ssid", req.ssid);
         diag::RecordErr(diag::Layer::Mlme, "connect-no-bss", static_cast<u32>(::duetos::core::ErrorCode::NotFound),
@@ -334,6 +352,12 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
     // from AP; here we just prepare the supplicant side.
     if (psk_mode)
     {
+        CopyBytes(wdev->connected_bssid, target->bssid, 6);
+        wdev->connected_ssid_len = req.ssid_len;
+        for (u8 i = 0; i < req.ssid_len; ++i)
+            wdev->connected_ssid[i] = req.ssid[i];
+        wdev->connected_ssid[req.ssid_len] = '\0';
+        wdev->connected_security = target->security;
         FourWayInit(wdev->fw, pmk, wdev->mac, target->bssid, /*sha256=*/false, /*aes_cmac=*/false);
         WirelessSetState(wdev, WirelessOpState::Handshaking);
         KLOG_INFO_A(::duetos::core::LogArea::Wireless, "net/wireless/mlme",
@@ -367,7 +391,14 @@ u32 MlmeBuildDefaultRsnIe(u8* out, u32 cap)
     diag::RecordOk(diag::Layer::Mlme, "disconnect", reason, 0, wdev->wdev_id);
     WirelessSetState(wdev, WirelessOpState::Disconnecting);
     if (wdev->ops.Disconnect != nullptr)
+    {
+#if defined(DUETOS_HOST_TEST)
+        auto dr = wdev->ops.Disconnect(wdev, reason);
+        (void)dr;
+#else
         RESULT_LOG_AND_DROP(wdev->ops.Disconnect(wdev, reason), "net/wireless/mlme", "driver Disconnect op");
+#endif
+    }
     WirelessSetState(wdev, WirelessOpState::Idle);
     return ::duetos::core::Result<void>{};
 }

@@ -119,7 +119,7 @@ i64 DoPrlimit64(u64 pid, u64 resource, u64 user_new, u64 user_old);
 
 // Stub handlers (syscall_stub.cpp). Calls for subsystems v0 has
 // no machinery for: pipes, fork/wait, eventfd / timerfd /
-// signalfd, epoll, inotify, plus the page-cache hint pair
+// signalfd, epoll, inotify, plus the page-cache hint pai
 // (fadvise64 / readahead). Plus the "tracing / mount / link /
 // rename" compat group: ptrace / syslog / vhangup / acct /
 // mount / umount2 / sync / syncfs / rename / link / symlink /
@@ -261,6 +261,7 @@ inline constexpr u64 kAtRemoveDir = 0x200;
 //   string.
 // AtFdCwdOnly: the *at-family guard — returns 0 for AT_FDCWD,
 //   -EBADF (with a serial log line) otherwise.
+bool HasDotDotSegment(const char* p);
 const char* StripFatPrefix(const char* p);
 bool CopyAndStripFatPath(u64 user_path, char (&kbuf)[64], const char*& out_leaf);
 i64 AtFdCwdOnly(i64 dirfd);
@@ -493,7 +494,7 @@ void LinuxKeyringReleaseProcess(u64 pid);
 // Modern pidfd signaling. pidfd_open allocates a LinuxFd state-12 slot
 // backed by a generation-checked KFile. The shared KFile owns exactly one
 // strong immutable target Process reference; close of the last duplicate
-// drops it. Operations acquire that exact target through the KFile rather
+// drops it. Operations acquire that exact target through the KFile rathe
 // than re-resolving a numeric PID.
 i64 DoPidfdOpen(u64 pid, u64 flags);
 i64 DoPidfdSendSignal(u64 pidfd, u64 sig, u64 user_info, u64 flags);
@@ -523,7 +524,7 @@ sched::WaitQueue* LinuxPidfdExitWq();
 
 // Kernel-level zero-copy fd-to-fd I/O. v0 implementations bounce
 // through a 1 KiB on-stack buffer (no actual zero-copy yet, but
-// the syscall surface works so callers don't need to roll their
+// the syscall surface works so callers don't need to roll thei
 // own pipe-pumping loops). splice/tee share a 1 KiB chunk; vmsplice
 // handles only the iovec→pipe direction.
 i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, u64 flags);
@@ -588,7 +589,7 @@ i64 DoSettimeofday(u64 user_tv, u64 user_tz);
 i64 DoClockAdjtime(u64 clk_id, u64 user_buf);
 i64 DoAdjtimex(u64 user_buf);
 
-// Read the live realtime offset (signed ns). Exposed for any other
+// Read the live realtime offset (signed ns). Exposed for any othe
 // TU that needs to format a wall-clock time (e.g. uname-style date
 // printing, log timestamping). Monotonic readers should keep using
 // NowNs() directly.

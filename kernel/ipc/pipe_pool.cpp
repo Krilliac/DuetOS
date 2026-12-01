@@ -19,6 +19,7 @@
 #else
 #include "mm/kheap.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "sched/sched.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
@@ -211,6 +212,7 @@ struct Pipe
     u32 head;
     u32 tail;
     u32 count;
+    u64 owner_id;
     // Monotonic predicate epochs bridge g_pipe_lock to scheduler enqueue.
     // Producers publish the matching epoch before waking the queue; consumers
     // snapshot it while holding g_pipe_lock and revalidate under g_sched_lock.
@@ -253,6 +255,7 @@ u8* TakePipeFreeLocked(Pipe& p)
     p.head = 0;
     p.tail = 0;
     p.count = 0;
+    p.owner_id = 0;
     p.read_sequence = 0;
     p.write_sequence = 0;
     return b;
@@ -314,14 +317,53 @@ bool PipeWaitCancellable(WaitQueue* wq, const u64* sequence, u64 observed_sequen
            WaitQueueBlockResult::Cancelled;
 }
 
-} // namespace
-
-i32 PipeAlloc()
+namespace detail
 {
+
+i32 PipeAlloc(u64 owner_id)
+{
+    // Fast quota pre-check before touching the heap so a saturated caller
+    // cannot churn KMalloc/KFree on repeated failing syscalls.
+    if (owner_id != 0)
+    {
+        PipeLockGuard guard(g_pipe_lock);
+        u32 total_live = 0;
+        u32 owner_live = 0;
+        for (u32 i = 0; i < kPipePoolCap; ++i)
+        {
+            if (!g_pipe_pool[i].in_use)
+                continue;
+            ++total_live;
+            if (g_pipe_pool[i].owner_id == owner_id)
+                ++owner_live;
+        }
+        if (owner_live >= kPipePoolPerOwnerCap || total_live >= kPipePoolCap - kPipePoolKernelReserve)
+            return -1;
+    }
+
     u8* b = AllocPipeBuf();
     if (b == nullptr)
         return -1;
     auto flags = LockAcquire(g_pipe_lock);
+    if (owner_id != 0)
+    {
+        u32 total_live = 0;
+        u32 owner_live = 0;
+        for (u32 i = 0; i < kPipePoolCap; ++i)
+        {
+            if (!g_pipe_pool[i].in_use)
+                continue;
+            ++total_live;
+            if (g_pipe_pool[i].owner_id == owner_id)
+                ++owner_live;
+        }
+        if (owner_live >= kPipePoolPerOwnerCap || total_live >= kPipePoolCap - kPipePoolKernelReserve)
+        {
+            LockRelease(g_pipe_lock, flags);
+            FreePipeBuf(b);
+            return -1;
+        }
+    }
     for (u32 i = 0; i < kPipePoolCap; ++i)
     {
         if (g_pipe_pool[i].in_use)
@@ -336,6 +378,7 @@ i32 PipeAlloc()
         p.head = 0;
         p.tail = 0;
         p.count = 0;
+        p.owner_id = owner_id;
         p.read_sequence = 1;
         p.write_sequence = 1;
         WaitQueueInit(&p.read_wq);
@@ -346,6 +389,26 @@ i32 PipeAlloc()
     LockRelease(g_pipe_lock, flags);
     FreePipeBuf(b);
     return -1;
+}
+
+} // namespace detail
+
+} // namespace
+
+i32 PipeAllocForOwner(u64 owner_id)
+{
+    return detail::PipeAlloc(owner_id);
+}
+
+i32 PipeAlloc()
+{
+#if defined(DUETOS_HOST_TEST)
+    return detail::PipeAlloc(0);
+#else
+    const ::duetos::core::Process* proc = ::duetos::core::CurrentProcess();
+    const u64 owner_id = (proc != nullptr) ? proc->pid : 0u;
+    return detail::PipeAlloc(owner_id);
+#endif
 }
 
 bool PipeRetainRead(u32 idx)
@@ -760,6 +823,7 @@ void PipePoolHostReset()
             p.head = 0;
             p.tail = 0;
             p.count = 0;
+            p.owner_id = 0;
             p.read_sequence = 0;
             p.write_sequence = 0;
             p.buf = nullptr;

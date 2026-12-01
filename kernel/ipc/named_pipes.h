@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ipc/named_kobject_policy.h"
 #include "util/types.h"
 
 /*
@@ -50,29 +51,22 @@ namespace duetos::ipc
 
 constexpr u32 kNamedPipeSlots = 16;
 constexpr u32 kNamedPipeMaxNameLen = 64;
+constexpr u32 kNamedPipePerScopeCap = 4;
+constexpr u32 kNamedPipeGlobalCap = 8;
 
-/// Server side of CreateNamedPipe. Records the (name, pool_idx,
-/// server_is_writer) tuple. Caller has already allocated the
-/// pipe pool slot.
-///
-/// Writes the claimed slot's generation to `*out_generation` on
-/// success; the caller must keep it alongside the slot index and
-/// hand both back to NamedPipeOnServerClose. `out_generation` is
-/// mandatory — a null pointer is refused, because a caller with no
-/// generation cannot close its registration safely.
-///
-/// Returns the registry slot index (>= 0) on success, -1 if the
-/// table is full or the name is already registered.
+/// Scoped server-side registration: binds `(scope, name) -> (pool_idx, server_is_writer)`.
+/// Enforces namespace isolation (names in distinct ResourceDomain scopes do not
+/// collide or see each other) and per-scope slot caps (`kNamedPipePerScopeCap`
+/// for non-global scopes, `kNamedPipeGlobalCap` for global scopes).
+i32 NamedPipeRegisterServerScoped(const NamedKObjectScope& scope, const char* name, u32 pool_idx, bool server_is_writer,
+                                  u32* out_generation);
+
+/// Scoped client-side lookup + atomic opposite-end retain within `scope`.
+bool NamedPipeConnectClientScoped(const NamedKObjectScope& scope, const char* name, u32* out_pool_idx,
+                                  bool* out_server_is_writer);
+
+/// Legacy unscoped wrappers (Global scope) used by kernel self-tests.
 i32 NamedPipeRegisterServer(const char* name, u32 pool_idx, bool server_is_writer, u32* out_generation);
-
-/// Client side of CreateFile against `\\.\pipe\NAME`. Looks up an
-/// existing registration and atomically takes a fresh retain on the opposite
-/// end while the exact registry entry is still locked. On success, writes
-/// (pool_idx, server_is_writer) to the out pointers and transfers that retain
-/// to the caller. The registry keeps ownership of the original PipeAlloc
-/// reference until exact server close.
-///
-/// Returns true on hit, false on miss / not-yet-registered.
 bool NamedPipeConnectClient(const char* name, u32* out_pool_idx, bool* out_server_is_writer);
 
 /// Server-side close hook. Called from the file-close path when a
@@ -94,5 +88,9 @@ void NamedPipeOnServerClose(i32 slot, u32 generation);
 
 /// Boot-time self-test — register / lookup / lifecycle drift checks.
 void NamedPipeSelfTest();
+
+#if defined(DUETOS_HOST_TEST)
+void NamedPipeHostReset();
+#endif
 
 } // namespace duetos::ipc

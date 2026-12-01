@@ -76,15 +76,20 @@ u32 CubicRoot(u64 a)
 u32 CubicTarget(u32 origin_pkts, u32 bic_K, u64 tt)
 {
     const u64 offs = (tt < bic_K) ? (static_cast<u64>(bic_K) - tt) : (tt - static_cast<u64>(bic_K));
-    // cube_rtt_scale(410) * offs^3 >> (10 + 3*BICTCP_HZ). offs is bounded
-    // by K (~cube_root of a <2^53 product), so 410*offs^3 stays < 2^63.
-    const u64 delta = (static_cast<u64>(kCubeRttScale) * offs * offs * offs) >> (10 + 3 * kBictcpHz);
+    // cube_rtt_scale(410) * offs^3 overflows u64 once offs > 355,671
+    // (~347s idle epoch at 100 Hz). Saturate above kMaxSafeOffs so a
+    // long-idle connection cannot wrap delta and corrupt cwnd.
+    constexpr u64 kMaxSafeOffs = 350'000ull;
+    const u64 delta = (offs <= kMaxSafeOffs)
+                          ? ((static_cast<u64>(kCubeRttScale) * offs * offs * offs) >> (10 + 3 * kBictcpHz))
+                          : 0xFFFFFFFFull;
     if (tt < bic_K)
     {
         const u64 target = (delta < origin_pkts) ? (origin_pkts - delta) : 0u;
         return static_cast<u32>(target);
     }
-    return static_cast<u32>(static_cast<u64>(origin_pkts) + delta);
+    const u64 sum = static_cast<u64>(origin_pkts) + delta;
+    return (sum > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(sum);
 }
 
 // Per-ACK CA update: recompute cubic.cnt (ACKs needed per +1 packet),

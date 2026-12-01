@@ -16,6 +16,7 @@
 #include "arch/x86_64/serial.h"
 #include "mm/paging.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "sync/spinlock.h"
 
 namespace duetos::subsystems::linux::internal
@@ -110,25 +111,21 @@ constexpr u64 AlignDown16(u64 x)
 // Returns false when the stack is full. Deliver MUST honour that and
 // refuse the signal rather than proceed: dropping a signal is
 // recoverable, clobbering a live handler's return frame is not.
-bool SlotPush(::duetos::core::Process* p, u64 frame_va)
+// Each slot is tagged with the delivering thread's TID so sibling
+// CLONE_THREAD tasks cannot pop each other's saved signal frames.
+bool SlotPush(::duetos::core::Process* p, u64 tid, u64 frame_va)
 {
-    if (p->linux_signal_frame_depth >= ::duetos::core::Process::kLinuxSignalFrameDepth)
-        return false;
-    p->linux_signal_frame_va[p->linux_signal_frame_depth] = frame_va;
-    ++p->linux_signal_frame_depth;
-    return true;
+    return LinuxSignalFrameSlotPush(p->linux_signal_frame_va, p->linux_signal_frame_tid, &p->linux_signal_frame_depth,
+                                    ::duetos::core::Process::kLinuxSignalFrameDepth, tid, frame_va);
 }
 
-// Pops the MOST RECENT frame. Handlers unwind last-in-first-out, so the
-// rt_sigreturn now running always belongs to the innermost delivery.
-bool SlotTake(::duetos::core::Process* p, u64& out_frame_va)
+// Pops the MOST RECENT frame belonging to `tid`. Handlers unwind
+// last-in-first-out per thread, so rt_sigreturn consumes only the
+// calling thread's innermost delivery.
+bool SlotTake(::duetos::core::Process* p, u64 tid, u64& out_frame_va)
 {
-    if (p->linux_signal_frame_depth == 0)
-        return false;
-    --p->linux_signal_frame_depth;
-    out_frame_va = p->linux_signal_frame_va[p->linux_signal_frame_depth];
-    p->linux_signal_frame_va[p->linux_signal_frame_depth] = 0;
-    return true;
+    return LinuxSignalFrameSlotTake(p->linux_signal_frame_va, p->linux_signal_frame_tid, &p->linux_signal_frame_depth,
+                                    tid, &out_frame_va);
 }
 
 constinit ::duetos::sync::SpinLock g_signal_deliver_lock = {
@@ -255,11 +252,36 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     if (sig == 0)
         return false;
 
+    // Defense in depth: refuse non-canonical or kernel-half handler/restorer
+    // addresses even if a sigaction slot was somehow populated without going
+    // through DoRtSigaction. Returning to ring 3 with a non-canonical RIP
+    // faults #GP(0) on iretq after swapgs (kernel crash with user GS).
+    if (!LinuxIsCanonicalUserVa(handler_va) || !LinuxIsCanonicalUserVa(restorer_va))
+    {
+        const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+        p->linux_signal_mask = prev_mask;
+        ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
+        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
+        ::duetos::arch::SerialWrite("[linux/signal] non-canonical handler/restorer VA; deferring\n");
+        return false;
+    }
+
     // Lay out user-stack: skip the 128-byte red zone, then make
     // room for retaddr + frame, 16-byte aligned for the handler
     // entry. Handler sees rsp+8 == LinuxSignalFrame address.
+    // Guard against unsigned underflow wrapping caller_rsp into kernel space.
     const u64 caller_rsp = frame->rsp;
     constexpr u64 kRedZone = 128;
+    constexpr u64 kMinSignalRsp = kRedZone + sizeof(LinuxSignalFrame) + 16ULL;
+    if (caller_rsp < kMinSignalRsp || !LinuxIsCanonicalUserVa(caller_rsp))
+    {
+        const ::duetos::sync::IrqFlags rollback_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+        p->linux_signal_mask = prev_mask;
+        ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, rollback_flags);
+        ::duetos::core::ProcessLinuxSignalRestorePending(p, ::duetos::core::ProcessLinuxSignalBit(sig));
+        ::duetos::arch::SerialWrite("[linux/signal] invalid caller_rsp for signal frame; deferring\n");
+        return false;
+    }
     u64 frame_va = AlignDown16(caller_rsp - kRedZone - sizeof(LinuxSignalFrame));
     u64 retaddr_va = frame_va - 8;
 
@@ -323,8 +345,9 @@ bool LinuxSignalCheckAndDeliver(::duetos::arch::TrapFrame* frame)
     // The old code could not fail here — it overwrote whatever was
     // saved — which is precisely how an outer handler lost its return
     // frame and got the process killed.
+    const u64 tid = ::duetos::sched::CurrentTaskId();
     const ::duetos::sync::IrqFlags push_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const bool pushed = SlotPush(p, frame_va);
+    const bool pushed = SlotPush(p, tid, frame_va);
     if (!pushed)
         p->linux_signal_mask = prev_mask;
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, push_flags);
@@ -370,8 +393,9 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // misbehaving sa_restorer might have moved rsp; the recorded
     // value is what we wrote and what the magic guards.
     u64 frame_va = 0;
+    const u64 tid = ::duetos::sched::CurrentTaskId();
     const ::duetos::sync::IrqFlags pop_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    const bool taken = SlotTake(p, frame_va);
+    const bool taken = SlotTake(p, tid, frame_va);
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, pop_flags);
     if (!taken)
     {
@@ -387,6 +411,16 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     if (stage.magic != kSignalFrameMagic)
     {
         ::duetos::arch::SerialWrite("[linux/signal] sigreturn frame magic mismatch\n");
+        return false;
+    }
+
+    // Validate restored RIP and RSP BEFORE mutating the trap frame.
+    // `stage` came from user memory, so a malicious handler could overwrite
+    // saved_rip or saved_rsp with a non-canonical or kernel-half VA. Letting
+    // that reach iretq after swapgs faults #GP(0) in ring 0 with user GS.
+    if (!LinuxValidateSigreturnAddresses(stage.saved_rip, stage.saved_rsp))
+    {
+        ::duetos::arch::SerialWrite("[linux/signal] sigreturn non-canonical user rip/rsp rejected\n");
         return false;
     }
 
@@ -429,10 +463,85 @@ bool LinuxSignalRestoreFrame(::duetos::arch::TrapFrame* frame)
     // cs / ss intentionally not restored — they should already be
     // user selectors and re-loading user-controlled values into
     // them risks #GP if the user mutated the saved frame.
+    constexpr u64 kUnblockable =
+        ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
     const ::duetos::sync::IrqFlags mask_flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
-    p->linux_signal_mask = stage.saved_signal_mask;
+    p->linux_signal_mask = stage.saved_signal_mask & ~kUnblockable;
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, mask_flags);
     return true;
+}
+
+u64 LinuxSignalGetHandlerVa(const core::Process* p, u32 signum)
+{
+    if (p == nullptr || signum == 0 || signum >= core::Process::kLinuxSignalCount)
+        return kSigDfl;
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    const u64 handler = p->linux_sigactions[signum].handler_va;
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+    return handler;
+}
+
+void LinuxSignalExchangeAction(core::Process* p, u32 signum, const core::Process::LinuxSigAction* new_action,
+                               core::Process::LinuxSigAction* old_action_out)
+{
+    if (p == nullptr || signum == 0 || signum >= core::Process::kLinuxSignalCount)
+        return;
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    if (old_action_out != nullptr)
+        *old_action_out = p->linux_sigactions[signum];
+    if (new_action != nullptr)
+        p->linux_sigactions[signum] = *new_action;
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+}
+
+bool LinuxSignalUpdateMask(core::Process* p, u64 how, bool apply_new, u64 set, u64* old_mask_out)
+{
+    if (p == nullptr)
+        return false;
+    constexpr u64 kSigBlock = 0;
+    constexpr u64 kSigUnblock = 1;
+    constexpr u64 kSigSetMask = 2;
+    constexpr u64 kUnblockable =
+        ::duetos::core::ProcessLinuxSignalBit(kSIGKILL) | ::duetos::core::ProcessLinuxSignalBit(kSIGSTOP);
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    const u64 prev = p->linux_signal_mask;
+    if (old_mask_out != nullptr)
+        *old_mask_out = prev;
+    bool ok = true;
+    if (apply_new)
+    {
+        const u64 masked_set = set & ~kUnblockable;
+        switch (how)
+        {
+        case kSigBlock:
+            p->linux_signal_mask = prev | masked_set;
+            break;
+        case kSigUnblock:
+            p->linux_signal_mask = prev & ~masked_set;
+            break;
+        case kSigSetMask:
+            p->linux_signal_mask = masked_set;
+            break;
+        default:
+            ok = false;
+            break;
+        }
+    }
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+    return ok;
+}
+
+void LinuxSignalInheritForFork(const core::Process* parent, core::Process* child)
+{
+    if (parent == nullptr || child == nullptr)
+        return;
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    child->linux_signal_mask = parent->linux_signal_mask;
+    for (u32 i = 0; i < core::Process::kLinuxSignalCount; ++i)
+    {
+        child->linux_sigactions[i] = parent->linux_sigactions[i];
+    }
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
 }
 
 } // namespace duetos::subsystems::linux::internal

@@ -39,13 +39,23 @@ using namespace internal;
 
 VkResult VkCreateCommandPool(VkDevice dev, VkCommandPool* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_cmdpool_pool, &slot))
+    if (!PoolAlloc(g_cmdpool_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkCommandPool handle = HandleFor(kCmdPoolBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kCmdPoolBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -54,78 +64,134 @@ void VkDestroyCommandPool(VkDevice dev, VkCommandPool pool)
     (void)dev;
     if (pool == 0 || !HandleInRange(pool, kCmdPoolBase))
         return;
-    (void)PoolFree(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(pool, kCmdPoolBase);
+    if (PoolIsLiveForCaller(g_cmdpool_pool, slot, caller))
+        (void)PoolFree(g_cmdpool_pool, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, VkCommandBuffer* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (out == nullptr || count == 0 || !HandleInRange(dev, kDeviceBase) || !HandleInRange(pool, kCmdPoolBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(pool, kCmdPoolBase) || !PoolIsLive(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
+        !PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (out == nullptr || count == 0)
-        return VkResult::ErrorInitializationFailed;
+    }
     for (u32 i = 0; i < count; ++i)
     {
         u32 slot = 0;
-        if (!PoolAlloc(g_cmdbuf_pool, &slot))
+        if (!PoolAlloc(g_cmdbuf_pool, &slot, caller))
         {
-            // Roll back the partial allocation so the caller's
-            // count stays consistent with what it owns.
             for (u32 j = 0; j < i; ++j)
-                (void)PoolFree(g_cmdbuf_pool, SlotOf(out[j], kCmdBufBase));
+            {
+                const u32 rslot = SlotOf(out[j], kCmdBufBase);
+                g_cmdbuf_data[rslot].state = CbState::Initial;
+                g_cmdbuf_data[rslot].is_secondary = false;
+                g_cmdbuf_data[rslot].op_count = 0;
+                (void)PoolFree(g_cmdbuf_pool, rslot);
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorOutOfHostMemory;
         }
         g_cmdbuf_data[slot].state = CbState::Initial;
+        g_cmdbuf_data[slot].is_secondary = false;
         g_cmdbuf_data[slot].op_count = 0;
         out[i] = HandleFor(kCmdBufBase, slot);
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkFreeCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, const VkCommandBuffer* cbs)
 {
     (void)dev;
-    if (!HandleInRange(pool, kCmdPoolBase) || !PoolIsLive(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase)))
+    if (cbs == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
-    if (cbs == nullptr)
+    if (!HandleInRange(pool, kCmdPoolBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     for (u32 i = 0; i < count; ++i)
     {
         if (HandleInRange(cbs[i], kCmdBufBase))
-            (void)PoolFree(g_cmdbuf_pool, SlotOf(cbs[i], kCmdBufBase));
+        {
+            const u32 slot = SlotOf(cbs[i], kCmdBufBase);
+            if (PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+            {
+                g_cmdbuf_data[slot].state = CbState::Initial;
+                g_cmdbuf_data[slot].is_secondary = false;
+                g_cmdbuf_data[slot].op_count = 0;
+                (void)PoolFree(g_cmdbuf_pool, slot);
+            }
+        }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkBeginCommandBuffer(VkCommandBuffer cb)
 {
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(cb, kCmdBufBase);
+    if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    auto& rec = g_cmdbuf_data[slot];
     rec.state = CbState::Recording;
     rec.op_count = 0;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkEndCommandBuffer(VkCommandBuffer cb)
 {
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
-    if (rec.state != CbState::Recording)
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(cb, kCmdBufBase);
+    if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller) || g_cmdbuf_data[slot].state != CbState::Recording)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    rec.state = CbState::Executable;
+    }
+    g_cmdbuf_data[slot].state = CbState::Executable;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkResetCommandBuffer(VkCommandBuffer cb)
 {
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
-    rec.state = CbState::Initial;
-    rec.op_count = 0;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(cb, kCmdBufBase);
+    if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    g_cmdbuf_data[slot].state = CbState::Initial;
+    g_cmdbuf_data[slot].op_count = 0;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -133,18 +199,23 @@ VkResult VkResetCommandPool(VkDevice dev, VkCommandPool pool, u32 flags)
 {
     (void)dev;
     (void)flags;
-    if (!HandleInRange(pool, kCmdPoolBase) || !PoolIsLive(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase)))
+    if (!HandleInRange(pool, kCmdPoolBase))
         return VkResult::ErrorInitializationFailed;
-    // The pool itself doesn't track which command buffers it owns
-    // (the spec says caller must not free across pools), so reset
-    // walks every live cb.  Cheap — only kPoolCapacity slots.
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags lflags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, lflags);
+        return VkResult::ErrorInitializationFailed;
+    }
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
-        if (!PoolIsLive(g_cmdbuf_pool, i))
+        if (!PoolIsLiveForCaller(g_cmdbuf_pool, i, caller))
             continue;
         g_cmdbuf_data[i].state = CbState::Initial;
         g_cmdbuf_data[i].op_count = 0;
     }
+    sync::SpinLockRelease(g_vk_lock, lflags);
     return VkResult::Success;
 }
 
@@ -153,15 +224,30 @@ namespace internal
 
 VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
 {
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(cb, kCmdBufBase);
+    if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    auto& rec = g_cmdbuf_data[slot];
     if (rec.state != CbState::Recording)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
     if (rec.op_count >= kCmdTapeCapacity)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     rec.ops[rec.op_count++] = op;
     ++g_command_recorded;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -170,9 +256,14 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
 VkResult VkCmdBeginRenderPass(VkCommandBuffer cb, VkRenderPass rp, VkFramebuffer fb, VkRect2D area,
                               VkClearColorValue clear)
 {
-    if (!HandleInRange(rp, kRenderPassBase) || !PoolIsLive(g_renderpass_pool, SlotOf(rp, kRenderPassBase)))
+    if (!HandleInRange(rp, kRenderPassBase) || !HandleInRange(fb, kFramebufferBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(fb, kFramebufferBase) || !PoolIsLive(g_framebuffer_pool, SlotOf(fb, kFramebufferBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_renderpass_pool, SlotOf(rp, kRenderPassBase), caller) &&
+                    PoolIsLiveForCaller(g_framebuffer_pool, SlotOf(fb, kFramebufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::BeginRenderPass;
@@ -192,7 +283,13 @@ VkResult VkCmdEndRenderPass(VkCommandBuffer cb)
 
 VkResult VkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bind_point, VkPipeline pipe)
 {
-    if (!HandleInRange(pipe, kPipelineBase) || !PoolIsLive(g_pipeline_pool, SlotOf(pipe, kPipelineBase)))
+    if (!HandleInRange(pipe, kPipelineBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_pipeline_pool, SlotOf(pipe, kPipelineBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::BindPipeline;
@@ -204,7 +301,13 @@ VkResult VkCmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bind_point, V
 VkResult VkCmdClearColorImage(VkCommandBuffer cb, VkImage image, VkClearColorValue clear)
 {
     LogOnce(EpClearColorImage, "vkCmdClearColorImage");
-    if (!HandleInRange(image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(image, kImageBase)))
+    if (!HandleInRange(image, kImageBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::ClearColorImage;
@@ -270,13 +373,18 @@ VkResult VkCmdBindVertexBuffers(VkCommandBuffer cb, u32 first_binding, u32 count
         return VkResult::Success;
     if (buffers == nullptr)
         return VkResult::ErrorInitializationFailed;
-    // Spec lets the caller bind multiple in a single call; v0
-    // records the first binding only and validates each handle.
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     for (u32 i = 0; i < count; ++i)
     {
-        if (!HandleInRange(buffers[i], kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffers[i], kBufferBase)))
+        if (!HandleInRange(buffers[i], kBufferBase) ||
+            !PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffers[i], kBufferBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
+        }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     CmdRecord op{};
     op.op = CmdOp::BindVertexBuffer;
     op.vertex_buffer = buffers[0];
@@ -287,7 +395,13 @@ VkResult VkCmdBindVertexBuffers(VkCommandBuffer cb, u32 first_binding, u32 count
 
 VkResult VkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, u64 offset, VkIndexType type)
 {
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    if (!HandleInRange(buffer, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::BindIndexBuffer;
@@ -299,9 +413,14 @@ VkResult VkCmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, u64 offset, V
 
 VkResult VkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u64 src_offset, u64 dst_offset, u64 size)
 {
-    if (!HandleInRange(src, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(src, kBufferBase)))
+    if (!HandleInRange(src, kBufferBase) || !HandleInRange(dst, kBufferBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(dst, kBufferBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(src, kBufferBase), caller) &&
+                    PoolIsLiveForCaller(g_buffer_pool, SlotOf(dst, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::CopyBuffer;
@@ -315,7 +434,13 @@ VkResult VkCmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u64 src
 
 VkResult VkCmdFillBuffer(VkCommandBuffer cb, VkBuffer dst, u64 dst_offset, u64 size, u32 data)
 {
-    if (!HandleInRange(dst, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(dst, kBufferBase)))
+    if (!HandleInRange(dst, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(dst, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::FillBuffer;
@@ -340,12 +465,15 @@ VkResult VkCmdPushConstants(VkCommandBuffer cb, VkPipelineLayout layout, u32 sta
                             const void* values)
 {
     (void)stage_flags;
-    if (!HandleInRange(layout, kPipelineLayoutBase) ||
-        !PoolIsLive(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase)))
-        return VkResult::ErrorInitializationFailed;
     if (size > kMaxPushConstantBytes)
         return VkResult::ErrorTooManyObjects;
-    if (size > 0 && values == nullptr)
+    if ((size > 0 && values == nullptr) || !HandleInRange(layout, kPipelineLayoutBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::PushConstants;
@@ -373,9 +501,14 @@ VkResult VkCmdDispatch(VkCommandBuffer cb, u32 group_count_x, u32 group_count_y,
 VkResult VkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src_buffer, VkImage dst_image, u64 src_offset, u32 width,
                                 u32 height)
 {
-    if (!HandleInRange(src_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(src_buffer, kBufferBase)))
+    if (!HandleInRange(src_buffer, kBufferBase) || !HandleInRange(dst_image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(dst_image, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(src_buffer, kBufferBase), caller) &&
+                    PoolIsLiveForCaller(g_image_pool, SlotOf(dst_image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::CopyBufferToImage;
@@ -389,9 +522,14 @@ VkResult VkCmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src_buffer, VkImage
 
 VkResult VkCmdCopyImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image, u32 width, u32 height)
 {
-    if (!HandleInRange(src_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(src_image, kImageBase)))
+    if (!HandleInRange(src_image, kImageBase) || !HandleInRange(dst_image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(dst_image, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(src_image, kImageBase), caller) &&
+                    PoolIsLiveForCaller(g_image_pool, SlotOf(dst_image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::CopyImage;
@@ -405,9 +543,14 @@ VkResult VkCmdCopyImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image
 VkResult VkCmdBlitImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image, VkRect2D src_rect, VkRect2D dst_rect,
                         VkFilter filter)
 {
-    if (!HandleInRange(src_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(src_image, kImageBase)))
+    if (!HandleInRange(src_image, kImageBase) || !HandleInRange(dst_image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(dst_image, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(src_image, kImageBase), caller) &&
+                    PoolIsLiveForCaller(g_image_pool, SlotOf(dst_image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::BlitImage;
@@ -422,9 +565,14 @@ VkResult VkCmdBlitImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image
 VkResult VkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src_image, VkBuffer dst_buffer, u64 dst_offset, u32 width,
                                 u32 height)
 {
-    if (!HandleInRange(src_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(src_image, kImageBase)))
+    if (!HandleInRange(src_image, kImageBase) || !HandleInRange(dst_buffer, kBufferBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(dst_buffer, kBufferBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(src_image, kImageBase), caller) &&
+                    PoolIsLiveForCaller(g_buffer_pool, SlotOf(dst_buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::CopyImageToBuffer;
@@ -438,9 +586,14 @@ VkResult VkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src_image, VkBuffer 
 
 VkResult VkCmdResolveImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_image, u32 width, u32 height)
 {
-    if (!HandleInRange(src_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(src_image, kImageBase)))
+    if (!HandleInRange(src_image, kImageBase) || !HandleInRange(dst_image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dst_image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(dst_image, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(src_image, kImageBase), caller) &&
+                    PoolIsLiveForCaller(g_image_pool, SlotOf(dst_image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::ResolveImage;
@@ -453,14 +606,18 @@ VkResult VkCmdResolveImage(VkCommandBuffer cb, VkImage src_image, VkImage dst_im
 
 VkResult VkCmdUpdateBuffer(VkCommandBuffer cb, VkBuffer dst, u64 dst_offset, u64 size, const void* data)
 {
-    if (!HandleInRange(dst, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(dst, kBufferBase)))
-        return VkResult::ErrorInitializationFailed;
     if (size == 0)
         return VkResult::Success;
-    if (data == nullptr)
+    if (data == nullptr || !HandleInRange(dst, kBufferBase))
         return VkResult::ErrorInitializationFailed;
     if (size > kMaxPushConstantBytes)
         return VkResult::ErrorTooManyObjects; // v0 inline cap; spec allows 64 KiB
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(dst, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
+        return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::UpdateBuffer;
     op.dst_buffer = dst;
@@ -485,11 +642,14 @@ VkResult VkCmdClearAttachments(VkCommandBuffer cb, u32 attachment_count, u32 rec
 
 VkResult VkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage image, float depth, u32 stencil)
 {
-    if (!HandleInRange(image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(image, kImageBase)))
+    if (!HandleInRange(image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    // Kernel can't touch a `float` (no SSE / soft-float runtime),
-    // so capture the bit pattern through the union form to avoid
-    // ever reading the value as a float.
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, SlotOf(image, kImageBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
+        return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::ClearDepthStencilImage;
     op.image = image;
@@ -509,7 +669,13 @@ VkResult VkCmdClearDepthStencilImage(VkCommandBuffer cb, VkImage image, float de
 
 VkResult VkCmdDrawIndirect(VkCommandBuffer cb, VkBuffer buffer, u64 offset, u32 draw_count, u32 stride)
 {
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    if (!HandleInRange(buffer, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::DrawIndirect;
@@ -522,7 +688,13 @@ VkResult VkCmdDrawIndirect(VkCommandBuffer cb, VkBuffer buffer, u64 offset, u32 
 
 VkResult VkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, u64 offset, u32 draw_count, u32 stride)
 {
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    if (!HandleInRange(buffer, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::DrawIndexedIndirect;
@@ -535,7 +707,13 @@ VkResult VkCmdDrawIndexedIndirect(VkCommandBuffer cb, VkBuffer buffer, u64 offse
 
 VkResult VkCmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buffer, u64 offset)
 {
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    if (!HandleInRange(buffer, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::DispatchIndirect;
@@ -661,11 +839,18 @@ VkResult VkCmdBindVertexBuffers2(VkCommandBuffer cb, u32 first_binding, u32 coun
         return VkResult::Success;
     if (buffers == nullptr)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     for (u32 i = 0; i < count; ++i)
     {
-        if (!HandleInRange(buffers[i], kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffers[i], kBufferBase)))
+        if (!HandleInRange(buffers[i], kBufferBase) ||
+            !PoolIsLiveForCaller(g_buffer_pool, SlotOf(buffers[i], kBufferBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
+        }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     CmdRecord op{};
     op.op = CmdOp::BindVertexBuffers2;
     op.vertex_buffer = buffers[0];
@@ -693,7 +878,13 @@ VkResult VkCmdNextSubpass(VkCommandBuffer cb, u32 contents)
 VkResult VkCmdCopyQueryPoolResults(VkCommandBuffer cb, VkQueryPool pool, u32 first_query, u32 query_count,
                                    VkBuffer dst_buffer, u64 dst_offset, u64 stride, u32 flags)
 {
-    if (!HandleInRange(dst_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(dst_buffer, kBufferBase)))
+    if (!HandleInRange(dst_buffer, kBufferBase))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags lflags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, SlotOf(dst_buffer, kBufferBase), caller);
+    sync::SpinLockRelease(g_vk_lock, lflags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     CmdRecord op{};
     op.op = CmdOp::CopyQueryPoolResults;

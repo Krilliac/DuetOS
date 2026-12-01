@@ -385,26 +385,43 @@ bool RndisSendImpl(const u8* data, u32 len)
 bool TxTrampoline(u32 iface_index, const void* frame, u64 len)
 {
     (void)iface_index;
-    return RndisSendImpl(static_cast<const u8*>(frame), u32(len));
+    if (len == 0 || len > kRxBufBytes - sizeof(RndisPacketHeader))
+        return false;
+    return RndisSendImpl(static_cast<const u8*>(frame), static_cast<u32>(len));
 }
 
 void RxPollEntry(void*)
 {
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    u64 pending_trb = 0;
     for (;;)
     {
-        const u64 trb_phys =
-            xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
-        if (trb_phys == 0)
+        if (!g_state.online)
         {
+            pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        u32 got = 0;
+        if (pending_trb == 0)
+        {
+            pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.bulk_in_ep, g_state.rx_buf_phys, kRxBufBytes);
+            if (pending_trb == 0)
+            {
+                duetos::sched::SchedSleepTicks(10);
+                continue;
+            }
+        }
+        u32 got = kPollNoCompletion;
         // Short timeout per poll cycle so the bulk-poll lock is
         // released often — TX from the network stack uses the
         // same lock and would starve under a long RX hold.
-        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, trb_phys, &got, /*timeout_us=*/5000))
+        // Keep the same pending_trb across timeouts so the ring
+        // does not wrap or race DMA against rx_buf_virt parsing.
+        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.bulk_in_ep, pending_trb, &got, /*timeout_us=*/5000))
         {
+            pending_trb = 0;
+            if (got > kRxBufBytes)
+                got = kRxBufBytes;
             // Each transfer can carry one or more RNDIS_PACKET_MSG
             // records back to back. Walk them by `msg_len`,
             // delivering each one's data span to the net stack and
@@ -453,6 +470,12 @@ void RxPollEntry(void*)
                 }
                 cursor += msg_len;
             }
+        }
+        else if (got != kPollNoCompletion)
+        {
+            pending_trb = 0;
+            ++g_state.stats.rx_dropped;
+            duetos::sched::SchedSleepTicks(10);
         }
         else
         {

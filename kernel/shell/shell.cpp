@@ -237,42 +237,48 @@ void ShellBackspace()
     // Same reasoning as ShellFeedChar — no re-arm here.
 }
 
-// Returns true if the typed line starts with a verb whose
-// command line carries a plaintext password — `su`, `login`,
-// `passwd` all take the password as a positional argv. Pushing
-// those lines into the history ring would let `history` / `!N`
-// recall them verbatim. Skip the history-push for those lines
-// only; everything else is recorded normally.
+// Returns true if the typed line carries a plaintext password or
+// pre-shared key (`su`, `login`, `passwd`, `useradd`, `drshd passwd`)
+// so `history` / `!N` never recall credentials verbatim.
 static bool ShellLineHasSecret(const char* line)
 {
     if (line == nullptr)
         return false;
-    // Skip leading whitespace then match the first token (lowercase
-    // ASCII verbs). We compare a small fixed set; the dispatcher
-    // lower-cases internally before its own match, so anchoring to
-    // a single case here is consistent.
     u32 i = 0;
     while (line[i] == ' ' || line[i] == '\t')
         ++i;
-    auto starts_with = [&](const char* tok) -> bool
+    auto match_tok = [&](u32 pos, const char* tok, u32* next_pos) -> bool
     {
         u32 j = 0;
         while (tok[j] != '\0')
         {
-            const char a = line[i + j];
-            // Accept either case so an upper-case "SU" is also
-            // detected — the shell verb table matches case-
-            // insensitively at dispatch time.
+            const char a = line[pos + j];
             const char a_lo = (a >= 'A' && a <= 'Z') ? static_cast<char>(a - 'A' + 'a') : a;
             if (a_lo != tok[j])
                 return false;
             ++j;
         }
-        // Token boundary: next char must be whitespace or end.
-        const char after = line[i + j];
-        return after == '\0' || after == ' ' || after == '\t';
+        const char after = line[pos + j];
+        if (after != '\0' && after != ' ' && after != '\t')
+            return false;
+        if (next_pos != nullptr)
+            *next_pos = pos + j;
+        return true;
     };
-    return starts_with("su") || starts_with("login") || starts_with("passwd");
+    u32 after_cmd = i;
+    if (match_tok(i, "su", nullptr) || match_tok(i, "login", nullptr) || match_tok(i, "passwd", nullptr) ||
+        match_tok(i, "useradd", nullptr))
+    {
+        return true;
+    }
+    if (match_tok(i, "drshd", &after_cmd))
+    {
+        while (line[after_cmd] == ' ' || line[after_cmd] == '\t')
+            ++after_cmd;
+        if (match_tok(after_cmd, "passwd", nullptr) || match_tok(after_cmd, "password", nullptr))
+            return true;
+    }
+    return false;
 }
 
 void ShellSubmit()

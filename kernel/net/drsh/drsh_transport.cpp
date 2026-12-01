@@ -43,6 +43,11 @@ constexpr u32 kReadsInClientHelloFrame = 3; // header, payload, MAC.
 // loaded TCG and commodity-hardware scheduling. The pre-hello timeout remains
 // the listener's strict 50 ms boundary.
 constexpr u64 kPostClientHelloRecvTimeoutTicks = 200; // 2 s at the 100 Hz scheduler tick.
+// Bound transient -EAGAIN retries before authentication and zero-window /
+// stalled writes so a malicious peer cannot pin a DRSH worker slot forever
+// or stall `drshd stop`.
+constexpr u32 kPreAuthEagainMaxTicks = 250; // ~2.5 s
+constexpr u32 kWriteStallMaxTicks = 500;    // ~5.0 s without forward progress
 
 bool SocketReadExact(void* opaque, u8* buf, u32 len)
 {
@@ -50,8 +55,14 @@ bool SocketReadExact(void* opaque, u8* buf, u32 len)
     if (ctx == nullptr || ctx->closed)
         return false;
     u32 got = 0;
+    u32 eagain_ticks = 0;
     while (got < len)
     {
+        if (ctx->stop_requested != nullptr && *ctx->stop_requested)
+        {
+            ctx->closed = true;
+            return false;
+        }
         const i64 r = duetos::net::SocketRecvStream(ctx->socket_idx, buf + got, len - got);
         if (r == 0)
         {
@@ -64,10 +75,15 @@ bool SocketReadExact(void* opaque, u8* buf, u32 len)
         if (r < 0)
         {
             // -EAGAIN comes back during handshake startup; everything
-            // else is fatal. We yield a tick and retry on EAGAIN so
-            // the framer doesn't spin.
+            // else is fatal. Yield one tick and bound pre-auth retries
+            // so a half-open peer cannot bypass handshake timeouts.
             if (r == -11) // EAGAIN
             {
+                if (!ctx->authenticated && ++eagain_ticks > kPreAuthEagainMaxTicks)
+                {
+                    ctx->closed = true;
+                    return false;
+                }
                 duetos::sched::SchedSleepTicks(1);
                 continue;
             }
@@ -88,6 +104,7 @@ bool SocketReadExact(void* opaque, u8* buf, u32 len)
             ctx->closed = true;
             return false;
         }
+        eagain_ticks = 0;
         got += static_cast<u32>(r);
     }
     ++ctx->completed_exact_reads;
@@ -108,14 +125,22 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
     if (ctx == nullptr || ctx->closed)
         return false;
     u32 sent = 0;
+    u32 stall_ticks = 0;
     while (sent < len)
     {
+        if (ctx->stop_requested != nullptr && *ctx->stop_requested)
+        {
+            ctx->closed = true;
+            return false;
+        }
         const i64 w = duetos::net::SocketSendStream(ctx->socket_idx, buf + sent, len - sent);
         if (w == 0)
         {
-            // Zero-byte send on a non-zero request is an unusual
-            // socket-layer response; treat it as transient and
-            // yield once before retry.
+            if (++stall_ticks > kWriteStallMaxTicks)
+            {
+                ctx->closed = true;
+                return false;
+            }
             duetos::sched::SchedSleepTicks(1);
             continue;
         }
@@ -123,12 +148,18 @@ bool SocketWriteAll(void* opaque, const u8* buf, u32 len)
         {
             if (w == -11) // EAGAIN — handshake / window-full
             {
+                if (++stall_ticks > kWriteStallMaxTicks)
+                {
+                    ctx->closed = true;
+                    return false;
+                }
                 duetos::sched::SchedSleepTicks(1);
                 continue;
             }
             ctx->closed = true;
             return false;
         }
+        stall_ticks = 0;
         sent += static_cast<u32>(w);
     }
     return true;

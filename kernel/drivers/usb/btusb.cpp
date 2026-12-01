@@ -238,23 +238,41 @@ void ProcessHciEvent(const u8* buf, u32 len)
 }
 
 // HCI event pump: drain the interrupt-IN endpoint and feed each
-// event through ProcessHciEvent.
+// event through ProcessHciEvent. Retain any timed-out pending TRB
+// until completion so the ring cannot wrap onto live buffers.
 void EvtRxEntry(void*)
 {
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    u64 pending_trb = 0;
     for (;;)
     {
-        const u64 trb =
-            xhci::XhciInterruptInSubmit(g_state.slot_id, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
-        if (trb == 0)
+        if (!g_state.online)
         {
+            pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        u32 got = 0;
-        if (xhci::XhciInterruptInPoll(g_state.slot_id, g_state.event_in_ep, trb, &got, /*timeout_us=*/100000))
+        if (pending_trb == 0)
         {
-            if (got >= 2)
+            pending_trb =
+                xhci::XhciInterruptInSubmit(g_state.slot_id, g_state.event_in_ep, g_state.evt_buf_phys, kEvtRxBufBytes);
+            if (pending_trb == 0)
+            {
+                duetos::sched::SchedSleepTicks(10);
+                continue;
+            }
+        }
+        u32 got = kPollNoCompletion;
+        if (xhci::XhciInterruptInPoll(g_state.slot_id, g_state.event_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+        {
+            pending_trb = 0;
+            if (got >= 2 && got <= kEvtRxBufBytes)
                 ProcessHciEvent(g_state.evt_buf_virt, got);
+        }
+        else if (got != kPollNoCompletion)
+        {
+            pending_trb = 0;
+            duetos::sched::SchedSleepTicks(10);
         }
         else
         {
@@ -269,18 +287,30 @@ void EvtRxEntry(void*)
 void AclRxEntry(void*)
 {
     using namespace duetos::net::bluetooth;
+    constexpr u32 kPollNoCompletion = 0xFFFFFFFFu;
+    u64 pending_trb = 0;
     for (;;)
     {
-        const u64 trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
-        if (trb == 0)
+        if (!g_state.online)
         {
+            pending_trb = 0;
             duetos::sched::SchedSleepTicks(10);
             continue;
         }
-        u32 got = 0;
-        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_in_ep, trb, &got, /*timeout_us=*/100000))
+        if (pending_trb == 0)
         {
-            if (AclAcceptLen(got))
+            pending_trb = xhci::XhciBulkSubmit(g_state.slot_id, g_state.acl_in_ep, g_state.rx_buf_phys, kAclRxBufBytes);
+            if (pending_trb == 0)
+            {
+                duetos::sched::SchedSleepTicks(10);
+                continue;
+            }
+        }
+        u32 got = kPollNoCompletion;
+        if (xhci::XhciBulkPoll(g_state.slot_id, g_state.acl_in_ep, pending_trb, &got, /*timeout_us=*/100000))
+        {
+            pending_trb = 0;
+            if (got <= kAclRxBufBytes && AclAcceptLen(got))
             {
                 ++g_state.stats.acl_packets_rx;
                 g_state.stats.acl_bytes_rx += got;
@@ -290,6 +320,12 @@ void AclRxEntry(void*)
             {
                 ++g_state.stats.acl_short_drops;
             }
+        }
+        else if (got != kPollNoCompletion)
+        {
+            pending_trb = 0;
+            ++g_state.stats.acl_short_drops;
+            duetos::sched::SchedSleepTicks(10);
         }
         else
         {

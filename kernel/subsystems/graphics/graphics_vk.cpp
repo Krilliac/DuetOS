@@ -7,6 +7,9 @@
 #include "drivers/video/framebuffer.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
+#include "mm/page.h"
+#include "mm/paging.h"
+#include "proc/process.h"
 #include "time/timekeeper.h"
 #include "util/string.h"
 
@@ -54,6 +57,143 @@ namespace internal
 // _wsi.cpp, _misc.cpp) reaches the same storage through the
 // header without duplicating any of it.
 // -------------------------------------------------------------------
+
+constinit sync::SpinLock g_vk_lock{};
+u64 g_user_vk_bytes_used = 0;
+u64 g_memory_next_gen = 1;
+
+constexpr u64 kMaxUserDeviceMemoryBytes = mm::kMaxBorrowedRangePages * mm::kPageSize; // 4 MiB
+constexpr u64 kMaxUserVkBytesPerProcess = 16ull * 1024 * 1024;                        // 16 MiB
+constexpr u64 kMaxUserVkBytesGlobal = 32ull * 1024 * 1024;                            // 32 MiB
+constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapBytes;                     // 64 MiB
+
+struct MemoryTeardownPayload
+{
+    bool active;
+    bool contiguous_frames_backed;
+    bool skip_free_on_unmap_fail;
+    void* host_ptr;
+    mm::PhysAddr base_phys;
+    u64 page_count;
+    mm::PhysAddr* frame_list;
+    mm::AddressSpace* mapped_as;
+    u64 user_mapped_va;
+};
+
+struct ShaderTeardownPayload
+{
+    spirv::Program* prog;
+    u32* code_copy;
+};
+
+u64 CurrentOwnerPid()
+{
+    const core::Process* proc = core::CurrentProcess();
+    return (proc == nullptr) ? 0u : proc->pid;
+}
+
+bool SnapshotBufferRecord(VkBuffer buffer, u64 expected_owner_pid, BufferRecord* out)
+{
+    if (out == nullptr || buffer == 0 || !HandleInRange(buffer, kBufferBase))
+        return false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(buffer, kBufferBase);
+    const bool ok = PoolIsLiveForCaller(g_buffer_pool, slot, expected_owner_pid);
+    if (ok)
+        *out = g_buffer_data[slot];
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return ok;
+}
+
+bool SnapshotImageRecord(VkImage image, u64 expected_owner_pid, ImageRecord* out)
+{
+    if (out == nullptr || image == 0 || !HandleInRange(image, kImageBase))
+        return false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(image, kImageBase);
+    const bool ok = PoolIsLiveForCaller(g_image_pool, slot, expected_owner_pid);
+    if (ok)
+        *out = g_image_data[slot];
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return ok;
+}
+
+void ZeroBytes(u8* dst, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+        dst[i] = 0;
+}
+
+void UnbindMemoryDependenciesLocked(VkDeviceMemory mem)
+{
+    for (u32 s = 0; s < kPoolCapacity; ++s)
+    {
+        if (PoolIsLive(g_buffer_pool, s) && g_buffer_data[s].bound_memory == mem)
+        {
+            g_buffer_data[s].memory_bound = false;
+            g_buffer_data[s].bound_memory = 0;
+            g_buffer_data[s].backing = nullptr;
+            g_buffer_data[s].backing_offset = 0;
+        }
+        if (PoolIsLive(g_image_pool, s) && g_image_data[s].bound_memory == mem)
+        {
+            g_image_data[s].memory_bound = false;
+            g_image_data[s].bound_memory = 0;
+            g_image_data[s].backing = nullptr;
+            g_image_data[s].backing_offset = 0;
+        }
+    }
+}
+
+MemoryTeardownPayload ExtractMemoryTeardownLocked(u32 slot)
+{
+    auto& rec = g_memory_data[slot];
+    MemoryTeardownPayload td{};
+    td.active = true;
+    td.contiguous_frames_backed = rec.contiguous_frames_backed;
+    td.skip_free_on_unmap_fail = true;
+    td.host_ptr = rec.host_ptr;
+    td.base_phys = rec.base_phys;
+    td.page_count = rec.page_count;
+    td.frame_list = rec.frame_list;
+    td.mapped_as = rec.mapped_as;
+    td.user_mapped_va = rec.user_mapped_va;
+    if (rec.owner_pid != 0 && rec.charged_bytes > 0)
+    {
+        if (g_user_vk_bytes_used >= rec.charged_bytes)
+            g_user_vk_bytes_used -= rec.charged_bytes;
+        else
+            g_user_vk_bytes_used = 0;
+    }
+    rec = DeviceMemoryRecord{};
+    (void)PoolFree(g_memory_pool, slot);
+    return td;
+}
+
+void FinalizeMemoryTeardown(const MemoryTeardownPayload& td)
+{
+    if (!td.active)
+        return;
+    bool unmapped_ok = true;
+    if (td.mapped_as != nullptr && td.user_mapped_va != 0 && td.frame_list != nullptr && td.page_count > 0)
+    {
+        unmapped_ok =
+            mm::AddressSpaceUnmapBorrowedRangeExpected(td.mapped_as, td.user_mapped_va, td.frame_list, td.page_count);
+    }
+    if (!unmapped_ok && td.skip_free_on_unmap_fail)
+        return;
+    if (td.contiguous_frames_backed)
+    {
+        if (td.base_phys != mm::kNullFrame && td.page_count > 0)
+            mm::FreeContiguousFrames(td.base_phys, td.page_count);
+        if (td.frame_list != nullptr)
+            mm::KFree(td.frame_list);
+    }
+    else if (td.host_ptr != nullptr)
+    {
+        mm::KFree(td.host_ptr);
+    }
+}
 
 ImageRecord g_image_data[kPoolCapacity];
 ShaderRecord g_shader_data[kPoolCapacity];
@@ -149,6 +289,7 @@ constexpr u32 kMaxDebugLabels = 16;
 struct DebugLabelEntry
 {
     u64 handle;
+    u64 owner_pid;
     char name[kMaxDebugLabelLen];
 };
 DebugLabelEntry g_debug_label_table[kMaxDebugLabels] = {};
@@ -162,9 +303,8 @@ void LogOnce(EpId id, const char* name)
 {
     if (id < 0 || id >= EpCount)
         return;
-    if (g_logged[id])
+    if (__atomic_exchange_n(&g_logged[id], true, __ATOMIC_ACQ_REL))
         return;
-    g_logged[id] = true;
     // Hold the line guard across the 3-call chain so a concurrent
     // writer (net-smoke, a klog WARN) can't splice between the prefix,
     // the name, and the suffix — observed as
@@ -233,11 +373,18 @@ u32 ColorToRgb(const VkClearColorValue& c)
 VkResult VkCreateInstance(VkInstance* out)
 {
     LogOnce(EpCreateInstance, "vkCreateInstance");
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     u32 slot = 0;
-    if (!PoolAlloc(g_instance_pool, &slot))
+    if (!PoolAlloc(g_instance_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkInstance handle = HandleFor(kInstanceBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kInstanceBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -245,83 +392,101 @@ void VkDestroyInstance(VkInstance inst)
 {
     if (inst == 0 || !HandleInRange(inst, kInstanceBase))
         return;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 inst_slot = SlotOf(inst, kInstanceBase);
-    // Per Vulkan spec, destroying an instance invalidates every
-    // physical device enumerated from it. Walk g_phys_pool and
-    // free any handle whose owning_instance_slot matches.
-    // Without this, the boot self-test's leak walk reports a
-    // "physical-device" pool leak after teardown.
+    if (!PoolIsLiveForCaller(g_instance_pool, inst_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return;
+    }
     for (u32 s = 0; s < kPoolCapacity; ++s)
     {
-        if (PoolIsLive(g_phys_pool, s) && g_phys_data[s].owning_instance_slot == inst_slot)
+        if (PoolIsLiveForCaller(g_phys_pool, s, caller) && g_phys_data[s].owning_instance_slot == inst_slot)
+        {
+            g_phys_data[s] = PhysicalDeviceRecord{};
             (void)PoolFree(g_phys_pool, s);
+        }
     }
     (void)PoolFree(g_instance_pool, inst_slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkEnumeratePhysicalDevices(VkInstance inst, u32* count, VkPhysicalDevice* devs)
 {
     LogOnce(EpEnumeratePhysicalDevices, "vkEnumeratePhysicalDevices");
-    if (!HandleInRange(inst, kInstanceBase) || !PoolIsLive(g_instance_pool, SlotOf(inst, kInstanceBase)))
+    if (!HandleInRange(inst, kInstanceBase))
         return VkResult::ErrorInitializationFailed;
 
-    // Report at least one physical device so a caller's "find a
-    // GPU" path always has something to land on.  The handle pool
-    // tracks the count so destroy round-trips remain symmetric.
     u32 reported = static_cast<u32>(drivers::gpu::GpuCount());
     if (reported == 0)
         reported = 1; // virtual fallback so vkCreateDevice can always succeed
     if (reported > kPoolCapacity)
         reported = kPoolCapacity;
 
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 inst_slot = SlotOf(inst, kInstanceBase);
+    if (!PoolIsLiveForCaller(g_instance_pool, inst_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+
     if (count != nullptr && devs == nullptr)
     {
+        sync::SpinLockRelease(g_vk_lock, flags);
         *count = reported;
         return VkResult::Success;
     }
     if (count == nullptr)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
 
     const u32 want = *count;
     const u32 give = (want < reported) ? want : reported;
     for (u32 i = 0; i < give; ++i)
     {
         u32 slot = 0;
-        if (!PoolAlloc(g_phys_pool, &slot))
+        if (!PoolAlloc(g_phys_pool, &slot, caller))
         {
+            sync::SpinLockRelease(g_vk_lock, flags);
             *count = i;
             return VkResult::ErrorOutOfHostMemory;
         }
-        // Map the handle slot back to a real GPU index so the
-        // property queries can report per-device vendor/family
-        // (a multi-GPU host gets distinct VkPhysicalDevice
-        // properties per handle, not the same struct repeated).
         g_phys_data[slot].gpu_index = i;
-        // Pin the handle to the owning instance so VkDestroyInstance
-        // can walk g_phys_pool and release every phys this enumerate
-        // call produced (Vulkan spec: phys lifetime <= instance).
-        g_phys_data[slot].owning_instance_slot = SlotOf(inst, kInstanceBase);
+        g_phys_data[slot].owning_instance_slot = inst_slot;
         devs[i] = HandleFor(kPhysDevBase, slot);
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     *count = give;
     return (give < reported) ? VkResult::Incomplete : VkResult::Success;
 }
 
 VkResult VkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDeviceProperties* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
-        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    u32 gpu_index = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 pslot = SlotOf(phys, kPhysDevBase);
+        if (!PoolIsLiveForCaller(g_phys_pool, pslot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        gpu_index = g_phys_data[pslot].gpu_index;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
 
     *out = VkPhysicalDeviceProperties{};
     out->apiVersion = kApiVersion1_3;
     out->driverVersion = MakeApiVersion(0, 0, 1, 0); // DuetOS ICD epoch
 
-    // Source per-handle: pick the GPU this phys handle was
-    // allocated for, falling back to display_info when the GPU
-    // index is out of range (no display-class device discovered).
-    const u32 gpu_index = g_phys_data[SlotOf(phys, kPhysDevBase)].gpu_index;
     const auto di = drivers::video::Query();
     const char* vendor_str = nullptr;
     const char* family_str = nullptr;
@@ -341,9 +506,6 @@ VkResult VkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDevicePr
         out->deviceID = 0;
     }
 
-    // Device type: virtio-gpu / Bochs are virtual; Intel iGPU is
-    // integrated; AMD/NVIDIA are discrete.  CPU fallback when no
-    // display-class device was discovered.
     if (vendor_str == nullptr)
         out->deviceType = 4; // CPU
     else if (out->vendorID == 0x8086)
@@ -353,7 +515,6 @@ VkResult VkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDevicePr
     else
         out->deviceType = 3; // VirtualGpu
 
-    // Compose a deterministic device name from vendor + family.
     char buf[kMaxDeviceName];
     u32 i = 0;
     auto append = [&](const char* s)
@@ -387,27 +548,30 @@ VkResult VkGetPhysicalDeviceProperties(VkPhysicalDevice phys, VkPhysicalDevicePr
 
 VkResult VkGetPhysicalDeviceFeatures(VkPhysicalDevice phys, VkPhysicalDeviceFeatures* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
-    // No GPU-side features are supported by the v0 CPU ICD.
     *out = VkPhysicalDeviceFeatures{};
     return VkResult::Success;
 }
 
 VkResult VkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice phys, VkPhysicalDeviceMemoryProperties* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
 
     *out = VkPhysicalDeviceMemoryProperties{};
-    // One DEVICE_LOCAL heap (sized to the framebuffer if known —
-    // 64 MiB fallback) and one HOST_VISIBLE heap (small, 16 MiB)
-    // so the caller's heap-selection code finds two distinct
-    // entries.
     const auto di = drivers::video::Query();
     const u64 fb_bytes = di.available ? static_cast<u64>(di.height) * di.pitch : 0u;
     out->memoryHeapCount = 2;
@@ -426,9 +590,13 @@ VkResult VkGetPhysicalDeviceMemoryProperties(VkPhysicalDevice phys, VkPhysicalDe
 
 VkResult VkGetPhysicalDeviceQueueFamilyProperties(VkPhysicalDevice phys, u32* count, VkQueueFamilyProperties* out)
 {
-    if (count == nullptr)
+    if (count == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     if (out == nullptr)
     {
@@ -463,9 +631,13 @@ VkResult VkEnumerateInstanceLayerProperties(u32* count)
 
 VkResult VkEnumerateDeviceExtensionProperties(VkPhysicalDevice phys, u32* count)
 {
-    if (count == nullptr)
+    if (count == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     *count = 0;
     return VkResult::Success;
@@ -598,13 +770,25 @@ VkResult VkGetPhysicalDeviceMemoryProperties2(VkPhysicalDevice phys, VkPhysicalD
 VkResult VkCreateDevice(VkPhysicalDevice phys, VkDevice* out)
 {
     LogOnce(EpCreateDevice, "vkCreateDevice");
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    if (!HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_device_pool, &slot))
+    if (!PoolAlloc(g_device_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkDevice handle = HandleFor(kDeviceBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kDeviceBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -612,48 +796,72 @@ void VkDestroyDevice(VkDevice dev)
 {
     if (dev == 0 || !HandleInRange(dev, kDeviceBase))
         return;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 dev_slot = SlotOf(dev, kDeviceBase);
-    // Per Vulkan spec, queues retrieved from a device share the
-    // device's lifetime — destroying the device implicitly retires
-    // every queue handle from it. Without this walk the boot
-    // self-test's leak-checker reports a "queue" pool leak after
-    // every clean teardown.
+    if (!PoolIsLiveForCaller(g_device_pool, dev_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return;
+    }
     for (u32 s = 0; s < kPoolCapacity; ++s)
     {
-        if (PoolIsLive(g_queue_pool, s) && g_queue_data[s].owning_device_slot == dev_slot)
+        if (PoolIsLiveForCaller(g_queue_pool, s, caller) && g_queue_data[s].owning_device_slot == dev_slot)
+        {
+            g_queue_data[s] = QueueRecord{};
             (void)PoolFree(g_queue_pool, s);
+        }
     }
     (void)PoolFree(g_device_pool, dev_slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkGetDeviceQueue(VkDevice dev, VkQueue* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 dev_slot = SlotOf(dev, kDeviceBase);
+    if (!PoolIsLiveForCaller(g_device_pool, dev_slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_queue_pool, &slot))
+    if (!PoolAlloc(g_queue_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
-    // Pin the queue to its owning device so VkDestroyDevice can
-    // walk g_queue_pool and release every queue retrieved from
-    // this device (Vulkan spec: queue lifetime <= device).
-    g_queue_data[slot].owning_device_slot = SlotOf(dev, kDeviceBase);
+    }
+    g_queue_data[slot].owning_device_slot = dev_slot;
+    const VkQueue handle = HandleFor(kQueueBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kQueueBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
 VkResult VkQueueWaitIdle(VkQueue q)
 {
-    if (!HandleInRange(q, kQueueBase) || !PoolIsLive(g_queue_pool, SlotOf(q, kQueueBase)))
+    if (!HandleInRange(q, kQueueBase))
         return VkResult::ErrorInitializationFailed;
-    return VkResult::Success; // no real queue to drain
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_queue_pool, SlotOf(q, kQueueBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return ok ? VkResult::Success : VkResult::ErrorInitializationFailed;
 }
 
 VkResult VkDeviceWaitIdle(VkDevice dev)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
-    return VkResult::Success;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return ok ? VkResult::Success : VkResult::ErrorInitializationFailed;
 }
 
 // -------------------------------------------------------------------
@@ -662,45 +870,126 @@ VkResult VkDeviceWaitIdle(VkDevice dev)
 
 VkResult VkAllocateMemory(VkDevice dev, u64 size, u32 memory_type_index, VkDeviceMemory* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
     if (size == 0)
         return VkResult::ErrorOutOfDeviceMemory;
-    // Cap the guest-controlled allocation size. A host-visible request backs
-    // straight into the kernel heap (mm::KMalloc below); the largest legal
-    // image is 16384x16384x16B (~4 GiB), so anything past that can only be a
-    // heap-exhaustion attempt. KMalloc already null-returns gracefully, but
-    // rejecting up front avoids thrashing the allocator on absurd requests.
-    constexpr u64 kMaxDeviceMemoryBytes = 4ull * 1024 * 1024 * 1024 + (1ull << 20);
-    if (size > kMaxDeviceMemoryBytes)
-        return VkResult::ErrorOutOfDeviceMemory;
-    // Memory type 0 = DEVICE_LOCAL, 1 = HOST_VISIBLE+COHERENT.
-    // (See VkGetPhysicalDeviceMemoryProperties.)
     if (memory_type_index >= 2)
         return VkResult::ErrorInitializationFailed;
-    u32 slot = 0;
-    if (!PoolAlloc(g_memory_pool, &slot))
-        return VkResult::ErrorOutOfHostMemory;
-    auto& rec = g_memory_data[slot];
-    rec.size = size;
-    rec.type_index = memory_type_index;
-    rec.host_visible = (memory_type_index == 1);
-    rec.map_count = 0;
-    rec.host_ptr = nullptr;
-    if (rec.host_visible)
+
+    const u64 caller = CurrentOwnerPid();
+    const bool host_visible = (memory_type_index == 1);
+
+    void* host_ptr = nullptr;
+    mm::PhysAddr base_phys = mm::kNullFrame;
+    u64 page_count = 0;
+    u64 charged_bytes = 0;
+    mm::PhysAddr* frame_list = nullptr;
+    bool contiguous = false;
+
+    if (caller != 0)
     {
-        // Back host-visible memory with kheap so vkMapMemory can
-        // hand the caller a real pointer they can read/write.
-        // DEVICE_LOCAL stays nullptr — caller can't map it anyway.
-        rec.host_ptr = mm::KMalloc(size);
-        if (rec.host_ptr == nullptr)
+        if (size > kMaxUserDeviceMemoryBytes)
+            return VkResult::ErrorOutOfDeviceMemory;
+        if (host_visible)
         {
-            (void)PoolFree(g_memory_pool, slot);
+            page_count = (size + mm::kPageSize - 1u) / mm::kPageSize;
+            charged_bytes = page_count * mm::kPageSize;
+            if (charged_bytes > kMaxUserVkBytesPerProcess)
+                return VkResult::ErrorOutOfDeviceMemory;
+            auto phys_r = mm::AllocateContiguousFrames(page_count);
+            if (!phys_r.has_value())
+                return VkResult::ErrorOutOfDeviceMemory;
+            base_phys = phys_r.value();
+            frame_list = static_cast<mm::PhysAddr*>(mm::KMalloc(page_count * sizeof(mm::PhysAddr)));
+            if (frame_list == nullptr)
+            {
+                mm::FreeContiguousFrames(base_phys, page_count);
+                return VkResult::ErrorOutOfDeviceMemory;
+            }
+            host_ptr = mm::PhysToVirt(base_phys);
+            ZeroBytes(static_cast<u8*>(host_ptr), charged_bytes);
+            for (u64 i = 0; i < page_count; ++i)
+                frame_list[i] = base_phys + i * mm::kPageSize;
+            contiguous = true;
+        }
+    }
+    else
+    {
+        if (size > kMaxKernelDeviceMemoryBytes)
+            return VkResult::ErrorOutOfDeviceMemory;
+        if (host_visible)
+        {
+            host_ptr = mm::KMalloc(size);
+            if (host_ptr == nullptr)
+                return VkResult::ErrorOutOfDeviceMemory;
+            ZeroBytes(static_cast<u8*>(host_ptr), size);
+        }
+    }
+
+    const auto rollback_backing = [&]()
+    {
+        if (contiguous)
+        {
+            mm::FreeContiguousFrames(base_phys, page_count);
+            mm::KFree(frame_list);
+        }
+        else if (host_ptr != nullptr)
+        {
+            mm::KFree(host_ptr);
+        }
+    };
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        rollback_backing();
+        return VkResult::ErrorInitializationFailed;
+    }
+    if (caller != 0 && charged_bytes > 0)
+    {
+        u64 proc_bytes = 0;
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(g_memory_pool, s) && g_memory_data[s].owner_pid == caller)
+                proc_bytes += g_memory_data[s].charged_bytes;
+        }
+        if (proc_bytes + charged_bytes > kMaxUserVkBytesPerProcess ||
+            g_user_vk_bytes_used + charged_bytes > kMaxUserVkBytesGlobal)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            rollback_backing();
             return VkResult::ErrorOutOfDeviceMemory;
         }
     }
+    u32 slot = 0;
+    if (!PoolAlloc(g_memory_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        rollback_backing();
+        return VkResult::ErrorOutOfHostMemory;
+    }
+    auto& rec = g_memory_data[slot];
+    rec = DeviceMemoryRecord{};
+    rec.size = size;
+    rec.host_ptr = host_ptr;
+    rec.type_index = memory_type_index;
+    rec.host_visible = host_visible;
+    rec.contiguous_frames_backed = contiguous;
+    rec.generation = ++g_memory_next_gen;
+    rec.base_phys = base_phys;
+    rec.page_count = page_count;
+    rec.charged_bytes = charged_bytes;
+    rec.frame_list = frame_list;
+    rec.owner_pid = caller;
+    if (caller != 0 && charged_bytes > 0)
+        g_user_vk_bytes_used += charged_bytes;
+    const VkDeviceMemory handle = HandleFor(kMemoryBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
+
     if (out != nullptr)
-        *out = HandleFor(kMemoryBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -709,45 +998,252 @@ void VkFreeMemory(VkDevice dev, VkDeviceMemory mem)
     (void)dev;
     if (mem == 0 || !HandleInRange(mem, kMemoryBase))
         return;
-    const u32 slot = SlotOf(mem, kMemoryBase);
-    if (!PoolIsLive(g_memory_pool, slot))
-        return;
-    if (g_memory_data[slot].host_ptr != nullptr)
+    const u64 caller = CurrentOwnerPid();
+    MemoryTeardownPayload td{};
     {
-        mm::KFree(g_memory_data[slot].host_ptr);
-        g_memory_data[slot].host_ptr = nullptr;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 slot = SlotOf(mem, kMemoryBase);
+        if (!PoolIsLiveForCaller(g_memory_pool, slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        auto& rec = g_memory_data[slot];
+        UnbindMemoryDependenciesLocked(mem);
+        if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
+        {
+            rec.retiring = true;
+            g_memory_pool.owner_pid[slot] = 0;
+        }
+        else
+        {
+            td = ExtractMemoryTeardownLocked(slot);
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
-    (void)PoolFree(g_memory_pool, slot);
+    if (!td.active)
+        return;
+
+    core::Process* cur = core::CurrentProcess();
+    if (td.mapped_as != nullptr && td.user_mapped_va != 0 && cur != nullptr && cur->as == td.mapped_as)
+    {
+        core::ScopedProcessVmTransaction vm_tx(cur);
+        FinalizeMemoryTeardown(td);
+        return;
+    }
+    FinalizeMemoryTeardown(td);
 }
 
 VkResult VkMapMemory(VkDevice dev, VkDeviceMemory mem, u64 offset, u64 size, void** out_ptr)
 {
     (void)size;
-    if (out_ptr == nullptr)
+    if (out_ptr == nullptr || !HandleInRange(dev, kDeviceBase) || !HandleInRange(mem, kMemoryBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    const u64 caller = CurrentOwnerPid();
+    if (caller != 0)
+        return VkResult::ErrorMemoryMapFailed; // Ring-3 must map via VkMapMemoryUse
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(mem, kMemoryBase) || !PoolIsLive(g_memory_pool, SlotOf(mem, kMemoryBase)))
+    }
+    const u32 mslot = SlotOf(mem, kMemoryBase);
+    if (!PoolIsLiveForCaller(g_memory_pool, mslot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    auto& rec = g_memory_data[SlotOf(mem, kMemoryBase)];
-    if (!rec.host_visible || rec.host_ptr == nullptr)
+    }
+    auto& rec = g_memory_data[mslot];
+    if (rec.retiring || rec.owner_pid != 0 || !rec.host_visible || rec.host_ptr == nullptr || offset >= rec.size)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorMemoryMapFailed;
-    if (offset >= rec.size)
-        return VkResult::ErrorMemoryMapFailed;
+    }
     ++rec.map_count;
     ++g_memory_maps;
-    *out_ptr = static_cast<u8*>(rec.host_ptr) + offset;
+    void* ptr = static_cast<u8*>(rec.host_ptr) + offset;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    *out_ptr = ptr;
+    return VkResult::Success;
+}
+
+VkResult VkMapMemoryUser(VkDevice dev, VkDeviceMemory mem, u64* out_user_va)
+{
+    if (out_user_va == nullptr || !HandleInRange(dev, kDeviceBase) || !HandleInRange(mem, kMemoryBase))
+        return VkResult::ErrorInitializationFailed;
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr || caller->pid == 0 || caller->as == nullptr)
+        return VkResult::ErrorMemoryMapFailed;
+    const u64 pid = caller->pid;
+
+    mm::PhysAddr* frames = nullptr;
+    u64 page_count = 0;
+    u64 map_gen = 0;
+    u32 mslot = SlotOf(mem, kMemoryBase);
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        if (!PoolIsLiveForCaller(g_memory_pool, mslot, pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        auto& rec = g_memory_data[mslot];
+        if (rec.retiring || !rec.host_visible || !rec.contiguous_frames_backed || rec.frame_list == nullptr ||
+            rec.page_count == 0 || rec.page_count > mm::kMaxBorrowedRangePages)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorMemoryMapFailed;
+        }
+        if (rec.map_in_flight || rec.unmap_in_flight)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorMemoryMapFailed;
+        }
+        if (rec.mapped_as == caller->as && rec.user_mapped_va != 0)
+        {
+            ++rec.map_count;
+            ++g_memory_maps;
+            const u64 existing_va = rec.user_mapped_va;
+            sync::SpinLockRelease(g_vk_lock, flags);
+            *out_user_va = existing_va;
+            return VkResult::Success;
+        }
+        rec.map_in_flight = true;
+        frames = rec.frame_list;
+        page_count = rec.page_count;
+        map_gen = rec.generation;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    const u64 map_bytes = page_count * mm::kPageSize;
+    u64 base_va = 0;
+    bool mapped = false;
+    {
+        core::ScopedProcessVmTransaction vm_tx(caller);
+        if (core::ProcessReserveMmapRange(caller, map_bytes, &base_va) && mm::IsUserAddressRange(base_va, map_bytes))
+        {
+            constexpr u64 kUserMemFlags = mm::kPagePresent | mm::kPageWritable | mm::kPageUser | mm::kPageNoExecute;
+            mapped = mm::AddressSpaceMapBorrowedRange(caller->as, base_va, frames, page_count, kUserMemFlags);
+        }
+    }
+
+    MemoryTeardownPayload retired_td{};
+    bool ok = false;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        auto& rec = g_memory_data[mslot];
+        rec.map_in_flight = false;
+        if (mapped && PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen && !rec.retiring)
+        {
+            rec.mapped_as = caller->as;
+            rec.user_mapped_va = base_va;
+            ++rec.map_count;
+            ++g_memory_maps;
+            ok = true;
+        }
+        else
+        {
+            if (mapped && PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen)
+            {
+                rec.mapped_as = caller->as;
+                rec.user_mapped_va = base_va;
+            }
+            if (PoolIsLive(g_memory_pool, mslot) && rec.generation == map_gen && rec.retiring && rec.replay_pins == 0 &&
+                !rec.unmap_in_flight)
+            {
+                retired_td = ExtractMemoryTeardownLocked(mslot);
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    if (retired_td.active)
+    {
+        core::ScopedProcessVmTransaction vm_tx(caller);
+        FinalizeMemoryTeardown(retired_td);
+    }
+    if (!ok)
+        return VkResult::ErrorMemoryMapFailed;
+    *out_user_va = base_va;
     return VkResult::Success;
 }
 
 void VkUnmapMemory(VkDevice dev, VkDeviceMemory mem)
 {
     (void)dev;
-    if (!HandleInRange(mem, kMemoryBase) || !PoolIsLive(g_memory_pool, SlotOf(mem, kMemoryBase)))
+    if (mem == 0 || !HandleInRange(mem, kMemoryBase))
         return;
-    auto& rec = g_memory_data[SlotOf(mem, kMemoryBase)];
-    if (rec.map_count > 0)
-        --rec.map_count;
+    const u64 caller = CurrentOwnerPid();
+    const u32 slot = SlotOf(mem, kMemoryBase);
+
+    mm::AddressSpace* unmap_as = nullptr;
+    u64 unmap_va = 0;
+    mm::PhysAddr* frames = nullptr;
+    u64 pages = 0;
+    u64 gen = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!PoolIsLiveForCaller(g_memory_pool, slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        auto& rec = g_memory_data[slot];
+        if (rec.map_count > 0)
+            --rec.map_count;
+        if (rec.map_count == 0 && rec.mapped_as != nullptr && rec.user_mapped_va != 0 && !rec.unmap_in_flight &&
+            !rec.map_in_flight)
+        {
+            rec.unmap_in_flight = true;
+            unmap_as = rec.mapped_as;
+            unmap_va = rec.user_mapped_va;
+            frames = rec.frame_list;
+            pages = rec.page_count;
+            gen = rec.generation;
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    if (unmap_as == nullptr || unmap_va == 0 || frames == nullptr || pages == 0)
+        return;
+
+    bool unmapped = false;
+    core::Process* cur = core::CurrentProcess();
+    if (cur != nullptr && cur->as == unmap_as)
+    {
+        core::ScopedProcessVmTransaction vm_tx(cur);
+        unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(unmap_as, unmap_va, frames, pages);
+    }
+    else
+    {
+        unmapped = mm::AddressSpaceUnmapBorrowedRangeExpected(unmap_as, unmap_va, frames, pages);
+    }
+
+    MemoryTeardownPayload retired_td{};
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (PoolIsLive(g_memory_pool, slot) && g_memory_data[slot].generation == gen)
+        {
+            auto& rec = g_memory_data[slot];
+            rec.unmap_in_flight = false;
+            if (unmapped)
+            {
+                rec.mapped_as = nullptr;
+                rec.user_mapped_va = 0;
+            }
+            if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && unmapped)
+                retired_td = ExtractMemoryTeardownLocked(slot);
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (retired_td.active)
+        FinalizeMemoryTeardown(retired_td);
 }
 
 VkResult VkFlushMappedMemoryRanges(VkDevice dev, u32 count, const VkDeviceMemory* mems)
@@ -755,8 +1251,6 @@ VkResult VkFlushMappedMemoryRanges(VkDevice dev, u32 count, const VkDeviceMemory
     (void)dev;
     (void)count;
     (void)mems;
-    // Memory type 1 advertises HOST_COHERENT, so flushes are
-    // implicit; this entry is here for spec compatibility.
     return VkResult::Success;
 }
 
@@ -770,15 +1264,27 @@ VkResult VkInvalidateMappedMemoryRanges(VkDevice dev, u32 count, const VkDeviceM
 
 VkResult VkCreateBuffer(VkDevice dev, u64 size, VkBuffer* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_buffer_pool, &slot))
+    if (!PoolAlloc(g_buffer_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_buffer_data[slot] = BufferRecord{};
     g_buffer_data[slot].size = size;
+    const VkBuffer handle = HandleFor(kBufferBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kBufferBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -787,59 +1293,82 @@ void VkDestroyBuffer(VkDevice dev, VkBuffer buf)
     (void)dev;
     if (buf == 0 || !HandleInRange(buf, kBufferBase))
         return;
-    (void)PoolFree(g_buffer_pool, SlotOf(buf, kBufferBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(buf, kBufferBase);
+    if (PoolIsLiveForCaller(g_buffer_pool, slot, caller))
+    {
+        g_buffer_data[slot] = BufferRecord{};
+        (void)PoolFree(g_buffer_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkBindBufferMemory(VkDevice dev, VkBuffer buf, VkDeviceMemory mem, u64 offset)
 {
     (void)dev;
-    if (!HandleInRange(buf, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buf, kBufferBase)))
+    if (!HandleInRange(buf, kBufferBase) || !HandleInRange(mem, kMemoryBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(mem, kMemoryBase) || !PoolIsLive(g_memory_pool, SlotOf(mem, kMemoryBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 bslot = SlotOf(buf, kBufferBase);
+    const u32 mslot = SlotOf(mem, kMemoryBase);
+    if (!PoolIsLiveForCaller(g_buffer_pool, bslot, caller) || !PoolIsLiveForCaller(g_memory_pool, mslot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    auto& buf_rec = g_buffer_data[SlotOf(buf, kBufferBase)];
-    auto& mem_rec = g_memory_data[SlotOf(mem, kMemoryBase)];
-    if (offset > mem_rec.size || offset + buf_rec.size > mem_rec.size)
+    }
+    auto& buf_rec = g_buffer_data[bslot];
+    const auto& mem_rec = g_memory_data[mslot];
+    if (mem_rec.retiring || offset > mem_rec.size || buf_rec.size > mem_rec.size - offset)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
     buf_rec.memory_bound = true;
     buf_rec.bound_memory = mem;
     buf_rec.backing_offset = offset;
     buf_rec.backing = (mem_rec.host_ptr != nullptr) ? static_cast<u8*>(mem_rec.host_ptr) + offset : nullptr;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkCreateImageWithFormat(VkDevice dev, VkExtent3D extent, u32 format, u32 flags, VkImage* out)
 {
     LogOnce(EpCreateImage, "vkCreateImage");
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
-    // Bound the extent so `VkGetImageMemoryRequirements` can't be
-    // tricked into computing `width*height*4` past u64 — and so a
-    // future real-GPU bring-up doesn't try to back a 4 PB image.
-    // The advertised `maxExtent` from VkGetPhysicalDeviceImage-
-    // FormatProperties is {16384, 16384, 1}; enforce the same cap
-    // here at creation time.
     constexpr u32 kMaxImageDim = 16384;
     if (extent.width == 0 || extent.width > kMaxImageDim || extent.height == 0 || extent.height > kMaxImageDim ||
         extent.depth == 0 || extent.depth > 1)
     {
         return VkResult::ErrorInitializationFailed;
     }
-    // Refuse formats outside the recognised id set so a caller
-    // passing a stale Vulkan enum number can't quietly land an
-    // image the unpack/pack table can't decode.
     if (format > 5u)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    if (caller != 0)
+        flags &= ~kImageScanoutBacked;
+    const sync::IrqFlags lflags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, lflags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_image_pool, &slot))
+    if (!PoolAlloc(g_image_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, lflags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    g_image_data[slot] = ImageRecord{};
     g_image_data[slot].extent = extent;
     g_image_data[slot].format = format;
     g_image_data[slot].flags = flags;
-    g_image_data[slot].memory_bound = false;
-    g_image_data[slot].backing = nullptr;
+    const VkImage handle = HandleFor(kImageBase, slot);
+    sync::SpinLockRelease(g_vk_lock, lflags);
     if (out != nullptr)
-        *out = HandleFor(kImageBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -853,58 +1382,74 @@ void VkDestroyImage(VkDevice dev, VkImage img)
     (void)dev;
     if (img == 0 || !HandleInRange(img, kImageBase))
         return;
-    (void)PoolFree(g_image_pool, SlotOf(img, kImageBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(img, kImageBase);
+    if (PoolIsLiveForCaller(g_image_pool, slot, caller))
+    {
+        g_image_data[slot] = ImageRecord{};
+        (void)PoolFree(g_image_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkBindImageMemory(VkDevice dev, VkImage img, VkDeviceMemory mem, u64 offset)
 {
     (void)dev;
-    if (!HandleInRange(img, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(img, kImageBase)))
+    if (!HandleInRange(img, kImageBase) || !HandleInRange(mem, kMemoryBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(mem, kMemoryBase) || !PoolIsLive(g_memory_pool, SlotOf(mem, kMemoryBase)))
-        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 islot = SlotOf(img, kImageBase);
     const u32 mslot = SlotOf(mem, kMemoryBase);
-    const auto& img_rec = g_image_data[islot];
+    if (!PoolIsLiveForCaller(g_image_pool, islot, caller) || !PoolIsLiveForCaller(g_memory_pool, mslot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
+    auto& img_rec = g_image_data[islot];
     const auto& mem_rec = g_memory_data[mslot];
-    // The bound region must lie wholly within the device-memory object.
-    // Without this a guest can bind a large image into a small allocation
-    // and a subsequent OpImageWrite walks `backing` across the full extent,
-    // overrunning the KMalloc slab into adjacent kernel objects (controlled
-    // kernel-heap OOB write). Extent is capped to 16384x16384 at create time
-    // and BytesPerTexelForFormat() <= 16, so `required` is <= ~4.3 GiB and
-    // cannot overflow u64; the subtraction form avoids overflow on a
-    // guest-controlled `offset`. Mirrors VkBindBufferMemory.
     const u64 required =
         static_cast<u64>(img_rec.extent.width) * img_rec.extent.height * BytesPerTexelForFormat(img_rec.format);
-    if (offset > mem_rec.size || required > mem_rec.size - offset)
+    if (mem_rec.retiring || offset > mem_rec.size || required > mem_rec.size - offset)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    g_image_data[islot].memory_bound = true;
-    // Capture the backing pointer at bind time so the texture-
-    // sample path can fetch texels without walking the memory
-    // pool. The backing is offset-into the host-visible block
-    // bound; when the memory wasn't host-visible (host_ptr nullptr)
-    // we leave backing as null and the sampler falls back to the
-    // diagnostic checkerboard.
+    }
+    img_rec.memory_bound = true;
+    img_rec.bound_memory = mem;
+    img_rec.backing_offset = offset;
     if (mem_rec.host_visible && mem_rec.host_ptr != nullptr)
-        g_image_data[islot].backing = static_cast<u8*>(mem_rec.host_ptr) + offset;
+        img_rec.backing = static_cast<u8*>(mem_rec.host_ptr) + offset;
     else
-        g_image_data[islot].backing = nullptr;
+        img_rec.backing = nullptr;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkCreateImageView(VkDevice dev, VkImage img, VkImageView* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(img, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(img, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(img, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
+        !PoolIsLiveForCaller(g_image_pool, SlotOf(img, kImageBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_imageview_pool, &slot))
+    if (!PoolAlloc(g_imageview_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_imageview_data[slot].image = img;
+    const VkImageView handle = HandleFor(kImageViewBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kImageViewBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -913,7 +1458,15 @@ void VkDestroyImageView(VkDevice dev, VkImageView view)
     (void)dev;
     if (view == 0 || !HandleInRange(view, kImageViewBase))
         return;
-    (void)PoolFree(g_imageview_pool, SlotOf(view, kImageViewBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(view, kImageViewBase);
+    if (PoolIsLiveForCaller(g_imageview_pool, slot, caller))
+    {
+        g_imageview_data[slot] = ImageViewRecord{};
+        (void)PoolFree(g_imageview_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 // -------------------------------------------------------------------
@@ -922,13 +1475,25 @@ void VkDestroyImageView(VkDevice dev, VkImageView view)
 
 VkResult VkCreateRenderPass(VkDevice dev, VkRenderPass* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_renderpass_pool, &slot))
+    if (!PoolAlloc(g_renderpass_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkRenderPass handle = HandleFor(kRenderPassBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kRenderPassBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -937,25 +1502,41 @@ void VkDestroyRenderPass(VkDevice dev, VkRenderPass rp)
     (void)dev;
     if (rp == 0 || !HandleInRange(rp, kRenderPassBase))
         return;
-    (void)PoolFree(g_renderpass_pool, SlotOf(rp, kRenderPassBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(rp, kRenderPassBase);
+    if (PoolIsLiveForCaller(g_renderpass_pool, slot, caller))
+        (void)PoolFree(g_renderpass_pool, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkCreateFramebuffer(VkDevice dev, VkRenderPass rp, VkImageView attachment, VkExtent2D extent,
                              VkFramebuffer* out)
 {
     (void)extent;
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(rp, kRenderPassBase) ||
+        !HandleInRange(attachment, kImageViewBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(rp, kRenderPassBase) || !PoolIsLive(g_renderpass_pool, SlotOf(rp, kRenderPassBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
+        !PoolIsLiveForCaller(g_renderpass_pool, SlotOf(rp, kRenderPassBase), caller) ||
+        !PoolIsLiveForCaller(g_imageview_pool, SlotOf(attachment, kImageViewBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(attachment, kImageViewBase) || !PoolIsLive(g_imageview_pool, SlotOf(attachment, kImageViewBase)))
-        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_framebuffer_pool, &slot))
+    if (!PoolAlloc(g_framebuffer_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_framebuffer_data[slot].attachment = attachment;
+    const VkFramebuffer handle = HandleFor(kFramebufferBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kFramebufferBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -964,7 +1545,15 @@ void VkDestroyFramebuffer(VkDevice dev, VkFramebuffer fb)
     (void)dev;
     if (fb == 0 || !HandleInRange(fb, kFramebufferBase))
         return;
-    (void)PoolFree(g_framebuffer_pool, SlotOf(fb, kFramebufferBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(fb, kFramebufferBase);
+    if (PoolIsLiveForCaller(g_framebuffer_pool, slot, caller))
+    {
+        g_framebuffer_data[slot] = FramebufferRecord{};
+        (void)PoolFree(g_framebuffer_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 // -------------------------------------------------------------------
@@ -998,7 +1587,7 @@ ShaderModuleInfo ParseSpirv(const u32* code, u64 byte_size)
     info.generator = code[2];
     info.bound = code[3];
 
-    u32 i = 5; // skip 5-word header
+    u32 i = 5; // skip 5-word heade
     while (i < info.word_count)
     {
         const u32 instr = code[i];
@@ -1057,81 +1646,110 @@ ShaderModuleInfo ParseSpirv(const u32* code, u64 byte_size)
 VkResult VkCreateShaderModule(VkDevice dev, const u32* code, u64 code_size_bytes, VkShaderModule* out)
 {
     LogOnce(EpCreateShaderModule, "vkCreateShaderModule");
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
-    if (code == nullptr || code_size_bytes < 4 || (code_size_bytes & 3u) != 0)
+    constexpr u64 kMaxShaderModuleBytes = 1024ull * 1024;
+    if (code == nullptr || code_size_bytes < 4 || (code_size_bytes & 3u) != 0 ||
+        code_size_bytes > kMaxShaderModuleBytes || code[0] != 0x07230203u)
     {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_invalid_spirv_rejections;
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInvalidShaderNV;
     }
-    // SPIR-V magic word (little-endian): 0x07230203.  Spec requires
-    // it as the first word of every SPIR-V module.
-    if (code[0] != 0x07230203u)
-    {
-        ++g_invalid_spirv_rejections;
-        return VkResult::ErrorInvalidShaderNV;
-    }
-    u32 slot = 0;
-    if (!PoolAlloc(g_shader_pool, &slot))
-        return VkResult::ErrorOutOfHostMemory;
-    g_shader_data[slot].byte_size = code_size_bytes;
-    g_shader_data[slot].info = ParseSpirv(code, code_size_bytes);
-    g_shader_data[slot].code_copy = nullptr;
-    g_shader_data[slot].code_word_count = 0;
-    g_shader_data[slot].spirv_program = nullptr;
-    if (g_shader_data[slot].info.valid)
-    {
-        ++g_spirv_modules_parsed;
-        g_spirv_entry_points_seen += g_shader_data[slot].info.entry_point_count;
-        g_spirv_capabilities_seen += g_shader_data[slot].info.capability_count;
-        g_spirv_decorations_seen += g_shader_data[slot].info.decoration_count;
-        g_spirv_execution_modes_seen += g_shader_data[slot].info.execution_mode_count;
 
-        // Take an owning copy of the SPIR-V word stream and try to
-        // build a v1 interpreter program. The copy outlives the
-        // caller's pointer; the program is what the rasterizer hook
-        // executes when a graphics pipeline binds this module.
-        // Failures here leave `spirv_program = nullptr`, which the
-        // rasterizer treats as "no shader available — fall back to
-        // the fixed-function path" rather than refusing the module.
+    const ShaderModuleInfo info = ParseSpirv(code, code_size_bytes);
+    u32* code_copy = nullptr;
+    u64 code_words = 0;
+    spirv::Program* built_prog = nullptr;
+    bool build_failed = false;
+
+    if (info.valid)
+    {
         const u64 words = code_size_bytes / 4u;
         void* copy = mm::KMalloc(words * 4u);
         if (copy != nullptr)
         {
-            auto* dst = static_cast<u32*>(copy);
+            code_copy = static_cast<u32*>(copy);
             for (u64 i = 0; i < words; ++i)
-                dst[i] = code[i];
-            g_shader_data[slot].code_copy = dst;
-            g_shader_data[slot].code_word_count = words;
+                code_copy[i] = code[i];
+            code_words = words;
             void* prog_mem = mm::KMalloc(sizeof(spirv::Program));
             if (prog_mem != nullptr)
             {
                 auto* prog = static_cast<spirv::Program*>(prog_mem);
-                if (spirv::Parse(dst, static_cast<u32>(words), prog))
-                {
-                    g_shader_data[slot].spirv_program = prog;
-                    ++g_spirv_programs_built;
-                }
+                if (spirv::Parse(code_copy, static_cast<u32>(words), prog))
+                    built_prog = prog;
                 else
                 {
                     mm::KFree(prog_mem);
-                    ++g_spirv_program_build_failures;
+                    build_failed = true;
                 }
             }
         }
     }
+
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        if (built_prog != nullptr)
+            mm::KFree(built_prog);
+        if (code_copy != nullptr)
+            mm::KFree(code_copy);
+        return VkResult::ErrorInitializationFailed;
+    }
+    u32 slot = 0;
+    if (!PoolAlloc(g_shader_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        if (built_prog != nullptr)
+            mm::KFree(built_prog);
+        if (code_copy != nullptr)
+            mm::KFree(code_copy);
+        return VkResult::ErrorOutOfHostMemory;
+    }
+    g_shader_data[slot] = ShaderRecord{};
+    g_shader_data[slot].byte_size = code_size_bytes;
+    g_shader_data[slot].info = info;
+    g_shader_data[slot].code_copy = code_copy;
+    g_shader_data[slot].code_word_count = code_words;
+    g_shader_data[slot].spirv_program = built_prog;
+    if (info.valid)
+    {
+        ++g_spirv_modules_parsed;
+        g_spirv_entry_points_seen += info.entry_point_count;
+        g_spirv_capabilities_seen += info.capability_count;
+        g_spirv_decorations_seen += info.decoration_count;
+        g_spirv_execution_modes_seen += info.execution_mode_count;
+        if (built_prog != nullptr)
+            ++g_spirv_programs_built;
+        else if (build_failed)
+            ++g_spirv_program_build_failures;
+    }
+    const VkShaderModule handle = HandleFor(kShaderBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
+
     if (out != nullptr)
-        *out = HandleFor(kShaderBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
 VkResult VkGetShaderModuleInfoDuet(VkShaderModule module, ShaderModuleInfo* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(module, kShaderBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(module, kShaderBase) || !PoolIsLive(g_shader_pool, SlotOf(module, kShaderBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(module, kShaderBase);
+    if (!PoolIsLiveForCaller(g_shader_pool, slot, caller) || g_shader_data[slot].pending_destroy)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    *out = g_shader_data[SlotOf(module, kShaderBase)].info;
+    }
+    *out = g_shader_data[slot].info;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -1140,30 +1758,58 @@ void VkDestroyShaderModule(VkDevice dev, VkShaderModule module)
     (void)dev;
     if (module == 0 || !HandleInRange(module, kShaderBase))
         return;
-    const u32 slot = SlotOf(module, kShaderBase);
-    if (g_shader_data[slot].spirv_program != nullptr)
+    const u64 caller = CurrentOwnerPid();
+    ShaderTeardownPayload td{};
     {
-        mm::KFree(g_shader_data[slot].spirv_program);
-        g_shader_data[slot].spirv_program = nullptr;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 slot = SlotOf(module, kShaderBase);
+        if (!PoolIsLiveForCaller(g_shader_pool, slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        auto& rec = g_shader_data[slot];
+        if (rec.replay_pins > 0)
+        {
+            rec.pending_destroy = true;
+            g_shader_pool.owner_pid[slot] = 0;
+        }
+        else
+        {
+            td.prog = rec.spirv_program;
+            td.code_copy = rec.code_copy;
+            rec = ShaderRecord{};
+            (void)PoolFree(g_shader_pool, slot);
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
-    if (g_shader_data[slot].code_copy != nullptr)
-    {
-        mm::KFree(g_shader_data[slot].code_copy);
-        g_shader_data[slot].code_copy = nullptr;
-        g_shader_data[slot].code_word_count = 0;
-    }
-    (void)PoolFree(g_shader_pool, slot);
+    if (td.prog != nullptr)
+        mm::KFree(td.prog);
+    if (td.code_copy != nullptr)
+        mm::KFree(td.code_copy);
 }
 
 VkResult VkCreatePipelineLayout(VkDevice dev, VkPipelineLayout* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_pipelinelayout_pool, &slot))
+    if (!PoolAlloc(g_pipelinelayout_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
+    const VkPipelineLayout handle = HandleFor(kPipelineLayoutBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kPipelineLayoutBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -1172,63 +1818,96 @@ void VkDestroyPipelineLayout(VkDevice dev, VkPipelineLayout layout)
     (void)dev;
     if (layout == 0 || !HandleInRange(layout, kPipelineLayoutBase))
         return;
-    (void)PoolFree(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(layout, kPipelineLayoutBase);
+    if (PoolIsLiveForCaller(g_pipelinelayout_pool, slot, caller))
+        (void)PoolFree(g_pipelinelayout_pool, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShaderModule vs, VkShaderModule fs,
                                   VkPipeline* out)
 {
     LogOnce(EpCreateGraphicsPipeline, "vkCreateGraphicsPipelines");
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(layout, kPipelineLayoutBase) ||
+        !HandleInRange(vs, kShaderBase) || !HandleInRange(fs, kShaderBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(layout, kPipelineLayoutBase) ||
-        !PoolIsLive(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
+        !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
+        !PoolIsLiveForCaller(g_shader_pool, SlotOf(vs, kShaderBase), caller) ||
+        !PoolIsLiveForCaller(g_shader_pool, SlotOf(fs, kShaderBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(vs, kShaderBase) || !PoolIsLive(g_shader_pool, SlotOf(vs, kShaderBase)))
-        return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(fs, kShaderBase) || !PoolIsLive(g_shader_pool, SlotOf(fs, kShaderBase)))
-        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_pipeline_pool, &slot))
+    if (!PoolAlloc(g_pipeline_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_pipeline_data[slot].vertex_shader = vs;
     g_pipeline_data[slot].fragment_shader = fs;
     g_pipeline_data[slot].compute_shader = 0;
     g_pipeline_data[slot].vertex_binding_count = 0;
     g_pipeline_data[slot].vertex_attribute_count = 0;
+    const VkPipeline handle = HandleFor(kPipelineBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kPipelineBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
 VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShaderModule cs, VkPipeline* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase) || !HandleInRange(layout, kPipelineLayoutBase) ||
+        !HandleInRange(cs, kShaderBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(layout, kPipelineLayoutBase) ||
-        !PoolIsLive(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
+        !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
+        !PoolIsLiveForCaller(g_shader_pool, SlotOf(cs, kShaderBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(cs, kShaderBase) || !PoolIsLive(g_shader_pool, SlotOf(cs, kShaderBase)))
-        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_pipeline_pool, &slot))
+    if (!PoolAlloc(g_pipeline_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_pipeline_data[slot].vertex_shader = 0;
     g_pipeline_data[slot].fragment_shader = 0;
     g_pipeline_data[slot].compute_shader = cs;
     g_pipeline_data[slot].vertex_binding_count = 0;
     g_pipeline_data[slot].vertex_attribute_count = 0;
+    const VkPipeline handle = HandleFor(kPipelineBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kPipelineBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
 VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindings, u32 binding_count,
                               const VkVertexAttributeDuet* attributes, u32 attribute_count)
 {
-    if (!HandleInRange(pipe, kPipelineBase) || !PoolIsLive(g_pipeline_pool, SlotOf(pipe, kPipelineBase)))
+    if (!HandleInRange(pipe, kPipelineBase))
         return VkResult::ErrorInitializationFailed;
+    if ((binding_count > 0 && bindings == nullptr) || (attribute_count > 0 && attributes == nullptr))
+        return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(pipe, kPipelineBase);
+    if (!PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     const u32 nb = (binding_count < kMaxVertexBindings) ? binding_count : kMaxVertexBindings;
     const u32 na = (attribute_count < kMaxVertexAttributes) ? attribute_count : kMaxVertexAttributes;
     g_pipeline_data[slot].vertex_binding_count = nb;
@@ -1237,6 +1916,7 @@ VkResult VkSetVertexInputDuet(VkPipeline pipe, const VkVertexBindingDuet* bindin
         g_pipeline_data[slot].vertex_bindings[i] = bindings[i];
     for (u32 i = 0; i < na; ++i)
         g_pipeline_data[slot].vertex_attributes[i] = attributes[i];
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -1245,9 +1925,16 @@ void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
     (void)dev;
     if (pipe == 0 || !HandleInRange(pipe, kPipelineBase))
         return;
-    (void)PoolFree(g_pipeline_pool, SlotOf(pipe, kPipelineBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(pipe, kPipelineBase);
+    if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    {
+        g_pipeline_data[slot] = PipelineRecord{};
+        (void)PoolFree(g_pipeline_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
-
 
 // -------------------------------------------------------------------
 // Memory requirements + buffer device address.
@@ -1256,54 +1943,80 @@ void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
 VkResult VkGetBufferMemoryRequirements(VkDevice dev, VkBuffer buffer, VkMemoryRequirements* out)
 {
     (void)dev;
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(buffer, kBufferBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(buffer, kBufferBase);
+    if (!PoolIsLiveForCaller(g_buffer_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
+    }
+    const u64 bsize = g_buffer_data[slot].size;
+    sync::SpinLockRelease(g_vk_lock, flags);
     *out = VkMemoryRequirements{};
-    out->size = g_buffer_data[SlotOf(buffer, kBufferBase)].size;
-    out->alignment = 256;      // matches the spec's nonCoherentAtomSize floor
-    out->memoryTypeBits = 0x3; // both memory types are usable
+    out->size = bsize;
+    out->alignment = 256;
+    out->memoryTypeBits = 0x3;
     return VkResult::Success;
 }
 
 VkResult VkGetImageMemoryRequirements(VkDevice dev, VkImage image, VkMemoryRequirements* out)
 {
     (void)dev;
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(image, kImageBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(image, kImageBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(image, kImageBase);
+    if (!PoolIsLiveForCaller(g_image_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    const auto& img = g_image_data[SlotOf(image, kImageBase)];
+    }
+    const auto img = g_image_data[slot];
+    sync::SpinLockRelease(g_vk_lock, flags);
     *out = VkMemoryRequirements{};
-    // Report the format-correct stride (up to 16 B/texel for format 5), not a
-    // hardcoded 4 — otherwise a well-behaved guest under-allocates and the
-    // VkBindImageMemory bounds check correctly rejects its bind.
     out->size = static_cast<u64>(img.extent.width) * img.extent.height * BytesPerTexelForFormat(img.format);
     out->alignment = 4096;
-    out->memoryTypeBits = 0x1; // device-local only
+    out->memoryTypeBits = 0x1;
     return VkResult::Success;
 }
 
 VkResult VkGetDeviceMemoryCommitment(VkDevice dev, VkDeviceMemory mem, u64* committed)
 {
     (void)dev;
-    if (committed == nullptr)
+    if (committed == nullptr || !HandleInRange(mem, kMemoryBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(mem, kMemoryBase) || !PoolIsLive(g_memory_pool, SlotOf(mem, kMemoryBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(mem, kMemoryBase);
+    if (!PoolIsLiveForCaller(g_memory_pool, slot, caller) || g_memory_data[slot].retiring)
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    const auto& rec = g_memory_data[SlotOf(mem, kMemoryBase)];
-    *committed = (rec.host_ptr != nullptr) ? rec.size : 0;
+    }
+    const auto& rec = g_memory_data[slot];
+    const u64 bytes = (rec.host_ptr != nullptr) ? rec.size : 0;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    *committed = bytes;
     return VkResult::Success;
 }
 
 u64 VkGetBufferDeviceAddress(VkDevice dev, VkBuffer buffer)
 {
     (void)dev;
-    if (!HandleInRange(buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(buffer, kBufferBase)))
+    const u64 caller = CurrentOwnerPid();
+    if (caller != 0 || !HandleInRange(buffer, kBufferBase))
         return 0;
-    const auto& buf = g_buffer_data[SlotOf(buffer, kBufferBase)];
-    return reinterpret_cast<u64>(buf.backing); // 0 if unbound or device-local-only
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(buffer, kBufferBase);
+    u64 addr = 0;
+    if (PoolIsLiveForCaller(g_buffer_pool, slot, caller))
+        addr = reinterpret_cast<u64>(g_buffer_data[slot].backing);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return addr;
 }
 
 // -------------------------------------------------------------------
@@ -1320,20 +2033,16 @@ VkResult VkCmdBeginRendering(VkCommandBuffer cb, VkRect2D render_area, u32 color
     op.op = CmdOp::BeginRendering;
     if (color_attachment_count > 0)
     {
-        // Record the first attachment only — single-MRT v0.  Trace
-        // the image-view to its image so the replay can paint a
-        // clear into the framebuffer when scanout-backed.
         const auto& a = color_attachments[0];
+        const u64 caller = CurrentOwnerPid();
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         if (HandleInRange(a.imageView, kImageViewBase) &&
-            PoolIsLive(g_imageview_pool, SlotOf(a.imageView, kImageViewBase)))
+            PoolIsLiveForCaller(g_imageview_pool, SlotOf(a.imageView, kImageViewBase), caller))
         {
             op.image = g_imageview_data[SlotOf(a.imageView, kImageViewBase)].image;
         }
+        sync::SpinLockRelease(g_vk_lock, flags);
         op.color = a.clearValue;
-        // Stash loadOp in fill_pattern (unused for this opcode).
-        // Replay only paints when loadOp == 1 (Clear); Load /
-        // DontCare update rt_image without overwriting the
-        // attachment.
         op.fill_pattern = a.loadOp;
     }
     return AppendOp(cb, op);
@@ -1421,8 +2130,11 @@ VkResult VkSetDebugUtilsObjectNameEXT(VkDevice dev, const VkDebugUtilsObjectName
     (void)dev;
     if (info == nullptr || info->objectHandle == 0 || info->pObjectName == nullptr)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     auto& slot = g_debug_label_table[g_debug_label_head];
     slot.handle = info->objectHandle;
+    slot.owner_pid = caller;
     u32 i = 0;
     while (i + 1 < kMaxDebugLabelLen && info->pObjectName[i] != '\0')
     {
@@ -1432,6 +2144,7 @@ VkResult VkSetDebugUtilsObjectNameEXT(VkDevice dev, const VkDebugUtilsObjectName
     slot.name[i] = '\0';
     g_debug_label_head = (g_debug_label_head + 1) % kMaxDebugLabels;
     ++g_debug_labels;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -1439,9 +2152,11 @@ VkResult VkGetDebugUtilsObjectNameDuet(u64 object_handle, char* out_buf, u32 buf
 {
     if (out_buf == nullptr || buf_len == 0)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     for (const auto& e : g_debug_label_table)
     {
-        if (e.handle == object_handle)
+        if (e.handle == object_handle && (caller == 0 || e.owner_pid == caller))
         {
             u32 i = 0;
             while (i + 1 < buf_len && e.name[i] != '\0')
@@ -1450,9 +2165,11 @@ VkResult VkGetDebugUtilsObjectNameDuet(u64 object_handle, char* out_buf, u32 buf
                 ++i;
             }
             out_buf[i] = '\0';
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::Success;
         }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     out_buf[0] = '\0';
     return VkResult::Incomplete;
 }
@@ -1506,17 +2223,17 @@ VkResult VkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bind_
         return VkResult::Success;
     if (writes == nullptr)
         return VkResult::ErrorInitializationFailed;
-    // Each write is recorded as its own PushDescriptor op so the
-    // counter aggregates correctly.
     for (u32 i = 0; i < write_count; ++i)
     {
         CmdRecord op{};
         op.op = CmdOp::PushDescriptor;
-        op.dst_buffer = writes[i].resourceHandle; // store handle in any field
+        op.dst_buffer = writes[i].resourceHandle;
         const VkResult r = AppendOp(cb, op);
         if (r != VkResult::Success)
             return r;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_push_descriptor_writes;
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
     return VkResult::Success;
 }
@@ -1529,11 +2246,15 @@ VkResult VkAllocateCommandBuffers2(VkDevice dev, VkCommandPool pool, VkCommandBu
         return r;
     if (level == VkCommandBufferLevel::Secondary)
     {
+        const u64 caller = CurrentOwnerPid();
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         for (u32 i = 0; i < count; ++i)
         {
-            if (HandleInRange(out[i], kCmdBufBase))
+            if (HandleInRange(out[i], kCmdBufBase) &&
+                PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(out[i], kCmdBufBase), caller))
                 g_cmdbuf_data[SlotOf(out[i], kCmdBufBase)].is_secondary = true;
         }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
     return VkResult::Success;
 }
@@ -1544,16 +2265,24 @@ VkResult VkCmdExecuteCommands(VkCommandBuffer cb, u32 count, const VkCommandBuff
         return VkResult::Success;
     if (secondaries == nullptr)
         return VkResult::ErrorInitializationFailed;
-    // Validate every secondary up front so a partial record is
-    // never appended.  Spec lets a primary cb call execute on
-    // multiple secondaries; v0 records each as its own op.
-    for (u32 i = 0; i < count; ++i)
+    const u64 caller = CurrentOwnerPid();
     {
-        if (!HandleInRange(secondaries[i], kCmdBufBase) ||
-            !PoolIsLive(g_cmdbuf_pool, SlotOf(secondaries[i], kCmdBufBase)))
-            return VkResult::ErrorInitializationFailed;
-        if (!g_cmdbuf_data[SlotOf(secondaries[i], kCmdBufBase)].is_secondary)
-            return VkResult::ErrorInitializationFailed; // primary cbs can't be inlined
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (!HandleInRange(secondaries[i], kCmdBufBase) ||
+                !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(secondaries[i], kCmdBufBase), caller))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+            if (!g_cmdbuf_data[SlotOf(secondaries[i], kCmdBufBase)].is_secondary)
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
     for (u32 i = 0; i < count; ++i)
     {
@@ -1599,9 +2328,13 @@ VkResult VkBindImageMemory2(VkDevice dev, u32 count, const VkBindImageMemoryInfo
 
 VkResult VkGetPhysicalDeviceFormatProperties(VkPhysicalDevice phys, u32 format, VkFormatProperties* out)
 {
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, flags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     *out = VkFormatProperties{};
     // Recognised formats use a small DuetOS-internal numbering:
@@ -1645,9 +2378,13 @@ VkResult VkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice phys, u32 for
     (void)tiling;
     (void)usage;
     (void)flags;
-    if (out == nullptr)
+    if (out == nullptr || !HandleInRange(phys, kPhysDevBase))
         return VkResult::ErrorInitializationFailed;
-    if (!HandleInRange(phys, kPhysDevBase) || !PoolIsLive(g_phys_pool, SlotOf(phys, kPhysDevBase)))
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags lflags = sync::SpinLockAcquire(g_vk_lock);
+    const bool ok = PoolIsLiveForCaller(g_phys_pool, SlotOf(phys, kPhysDevBase), caller);
+    sync::SpinLockRelease(g_vk_lock, lflags);
+    if (!ok)
         return VkResult::ErrorInitializationFailed;
     // Accept the same internal format set as
     // VkGetPhysicalDeviceFormatProperties — 0..5 inclusive.
@@ -1669,20 +2406,13 @@ VkResult VkGetPhysicalDeviceImageFormatProperties(VkPhysicalDevice phys, u32 for
 namespace internal
 {
 
-void PaintClear(VkImage image, VkClearColorValue color)
+void PaintClearForOwner(VkImage image, VkClearColorValue color, u64 owner_pid)
 {
-    if (!HandleInRange(image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(image, kImageBase)))
+    ImageRecord img{};
+    if (!SnapshotImageRecord(image, owner_pid, &img))
         return;
-    const auto& img = g_image_data[SlotOf(image, kImageBase)];
     if ((img.flags & kImageScanoutBacked) == 0)
     {
-        // Image-backed clear: an off-screen render target whose
-        // storage is host-visible device memory (the D3D11→Vulkan
-        // back buffer). Fill the backing words directly with the
-        // packed 0xAARRGGBB color. Only the BGRA8 default format
-        // (0) has a defined u32-per-texel layout for this path.
-        // GAP: non-BGRA8 image-backed clears are dropped — revisit
-        // when a caller clears an R8/R16/SFLOAT render target.
         if (img.backing == nullptr || img.format != 0u)
             return;
         if ((reinterpret_cast<uptr>(img.backing) & 3u) != 0u)
@@ -1696,9 +2426,13 @@ void PaintClear(VkImage image, VkClearColorValue color)
         const u64 count = static_cast<u64>(w) * h;
         for (u64 i = 0; i < count; ++i)
             px[i] = argb;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         g_image_clear_pixels += w * h;
+        sync::SpinLockRelease(g_vk_lock, flags);
         return;
     }
+    if (owner_pid != 0)
+        return;
     const auto di = drivers::video::Query();
     if (!di.available)
         return;
@@ -1712,142 +2446,191 @@ void PaintClear(VkImage image, VkClearColorValue color)
         return;
     drivers::video::FramebufferFillRect(0, 0, w, h, ColorToRgb(color));
     drivers::video::FramebufferAddDamage(0, 0, w, h);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     g_clear_pixels_painted += w * h;
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayClear(const CmdRecord& op)
+void PaintClear(VkImage image, VkClearColorValue color)
 {
-    PaintClear(op.image, op.color);
+    PaintClearForOwner(image, color, CurrentOwnerPid());
 }
 
-// vkCmdBeginRenderPass replay: trace the framebuffer through its
-// image-view to the underlying image; if the image is scanout-
-// backed, paint the begin-rp clear color across it.  This is
-// what completes the v0 "render-pass clear actually clears"
-// loop that was a GAP at the original ICD landing.
-void ReplayBeginRenderPass(const CmdRecord& op)
+void ReplayClear(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.framebuffer, kFramebufferBase) ||
-        !PoolIsLive(g_framebuffer_pool, SlotOf(op.framebuffer, kFramebufferBase)))
-        return;
-    const auto& fb = g_framebuffer_data[SlotOf(op.framebuffer, kFramebufferBase)];
-    if (!HandleInRange(fb.attachment, kImageViewBase) ||
-        !PoolIsLive(g_imageview_pool, SlotOf(fb.attachment, kImageViewBase)))
-        return;
-    const auto& view = g_imageview_data[SlotOf(fb.attachment, kImageViewBase)];
-    PaintClear(view.image, op.color);
+    PaintClearForOwner(op.image, op.color, owner_pid);
 }
 
-void ReplayCopyBuffer(const CmdRecord& op)
+void ReplayBeginRenderPass(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.src_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(op.src_buffer, kBufferBase)))
+    VkImageView attachment = 0;
+    VkImage image = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!HandleInRange(op.framebuffer, kFramebufferBase) ||
+            !PoolIsLiveForCaller(g_framebuffer_pool, SlotOf(op.framebuffer, kFramebufferBase), owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        attachment = g_framebuffer_data[SlotOf(op.framebuffer, kFramebufferBase)].attachment;
+        if (!HandleInRange(attachment, kImageViewBase) ||
+            !PoolIsLiveForCaller(g_imageview_pool, SlotOf(attachment, kImageViewBase), owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        image = g_imageview_data[SlotOf(attachment, kImageViewBase)].image;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    PaintClearForOwner(image, op.color, owner_pid);
+}
+
+void ReplayCopyBuffer(const CmdRecord& op, u64 owner_pid)
+{
+    BufferRecord src{};
+    BufferRecord dst{};
+    if (!SnapshotBufferRecord(op.src_buffer, owner_pid, &src) || !SnapshotBufferRecord(op.dst_buffer, owner_pid, &dst))
         return;
-    if (!HandleInRange(op.dst_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(op.dst_buffer, kBufferBase)))
-        return;
-    const auto& src = g_buffer_data[SlotOf(op.src_buffer, kBufferBase)];
-    auto& dst = g_buffer_data[SlotOf(op.dst_buffer, kBufferBase)];
     if (src.backing == nullptr || dst.backing == nullptr)
-        return; // not host-visible — no real bytes to move
-    if (op.src_offset + op.region_size > src.size)
         return;
-    if (op.dst_offset + op.region_size > dst.size)
+    if (op.src_offset > src.size || op.region_size > src.size - op.src_offset)
+        return;
+    if (op.dst_offset > dst.size || op.region_size > dst.size - op.dst_offset)
         return;
     const u8* sp = static_cast<const u8*>(src.backing) + op.src_offset;
     u8* dp = static_cast<u8*>(dst.backing) + op.dst_offset;
-    for (u64 i = 0; i < op.region_size; ++i)
-        dp[i] = sp[i];
+    if (sp != dp && op.region_size > 0)
+    {
+        if (sp < dp && static_cast<u64>(dp - sp) < op.region_size)
+        {
+            for (u64 i = op.region_size; i > 0; --i)
+                dp[i - 1] = sp[i - 1];
+        }
+        else
+        {
+            for (u64 i = 0; i < op.region_size; ++i)
+                dp[i] = sp[i];
+        }
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     g_buffer_copy_bytes += static_cast<u32>(op.region_size);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayFillBuffer(const CmdRecord& op)
+void ReplayFillBuffer(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.dst_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(op.dst_buffer, kBufferBase)))
+    BufferRecord dst{};
+    if (!SnapshotBufferRecord(op.dst_buffer, owner_pid, &dst) || dst.backing == nullptr)
         return;
-    auto& dst = g_buffer_data[SlotOf(op.dst_buffer, kBufferBase)];
-    if (dst.backing == nullptr)
+    if (op.dst_offset > dst.size || op.region_size > dst.size - op.dst_offset)
         return;
-    if (op.dst_offset + op.region_size > dst.size)
+    u8* dp_bytes = static_cast<u8*>(dst.backing) + op.dst_offset;
+    if ((reinterpret_cast<uptr>(dp_bytes) & 3u) != 0u)
         return;
-    // vkCmdFillBuffer's region_size must be a multiple of 4
-    // and the pattern is a u32 broadcast across the range.
     const u64 words = op.region_size / 4u;
-    auto* dp = reinterpret_cast<u32*>(static_cast<u8*>(dst.backing) + op.dst_offset);
+    auto* dp = reinterpret_cast<u32*>(dp_bytes);
     for (u64 i = 0; i < words; ++i)
         dp[i] = op.fill_pattern;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     g_buffer_fill_bytes += static_cast<u32>(words * 4u);
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplaySetEvent(const CmdRecord& op)
+void ReplaySetEvent(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.event, kEventBase) || !PoolIsLive(g_event_pool, SlotOf(op.event, kEventBase)))
+    if (!HandleInRange(op.event, kEventBase))
         return;
-    g_event_data[SlotOf(op.event, kEventBase)].signalled = true;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(op.event, kEventBase);
+    if (PoolIsLiveForCaller(g_event_pool, slot, owner_pid))
+        g_event_data[slot].signalled = true;
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayResetEvent(const CmdRecord& op)
+void ReplayResetEvent(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.event, kEventBase) || !PoolIsLive(g_event_pool, SlotOf(op.event, kEventBase)))
+    if (!HandleInRange(op.event, kEventBase))
         return;
-    g_event_data[SlotOf(op.event, kEventBase)].signalled = false;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(op.event, kEventBase);
+    if (PoolIsLiveForCaller(g_event_pool, slot, owner_pid))
+        g_event_data[slot].signalled = false;
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayResetQueryPool(const CmdRecord& op)
+void ReplayResetQueryPool(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.query_pool, kQueryPoolBase) ||
-        !PoolIsLive(g_query_pool_pool, SlotOf(op.query_pool, kQueryPoolBase)))
+    if (!HandleInRange(op.query_pool, kQueryPoolBase))
         return;
-    auto& rec = g_query_pool_data[SlotOf(op.query_pool, kQueryPoolBase)];
-    if (op.query_first + op.query_count > rec.query_count)
-        return;
-    for (u32 i = 0; i < op.query_count; ++i)
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(op.query_pool, kQueryPoolBase);
+    if (PoolIsLiveForCaller(g_query_pool_pool, slot, owner_pid))
     {
-        rec.results[op.query_first + i] = 0;
-        rec.available[op.query_first + i] = false;
+        auto& rec = g_query_pool_data[slot];
+        if (op.query_first <= rec.query_count && op.query_count <= rec.query_count - op.query_first)
+        {
+            for (u32 i = 0; i < op.query_count; ++i)
+            {
+                rec.results[op.query_first + i] = 0;
+                rec.available[op.query_first + i] = false;
+            }
+        }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayCommandBuffer(VkCommandBuffer cb); // forward — recursion through ExecuteCommands
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid);
 
-void ReplayExecuteCommands(const CmdRecord& op)
+void ReplayExecuteCommands(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.secondary_cb, kCmdBufBase) ||
-        !PoolIsLive(g_cmdbuf_pool, SlotOf(op.secondary_cb, kCmdBufBase)))
-        return;
-    const auto& sec = g_cmdbuf_data[SlotOf(op.secondary_cb, kCmdBufBase)];
-    if (!sec.is_secondary || sec.state != CbState::Executable)
-        return;
-    ++g_secondary_executes;
-    g_secondary_ops_replayed += sec.op_count;
-    ReplayCommandBuffer(op.secondary_cb);
+    u32 sec_ops = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!HandleInRange(op.secondary_cb, kCmdBufBase) ||
+            !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(op.secondary_cb, kCmdBufBase), owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        const auto& sec = g_cmdbuf_data[SlotOf(op.secondary_cb, kCmdBufBase)];
+        if (!sec.is_secondary || sec.state != CbState::Executable)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        sec_ops = sec.op_count;
+        ++g_secondary_executes;
+        g_secondary_ops_replayed += sec_ops;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    (void)sec_ops;
+    ReplayCommandBufferWithOwner(op.secondary_cb, owner_pid);
 }
 
-void ReplayUpdateBuffer(const CmdRecord& op)
+void ReplayUpdateBuffer(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.dst_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(op.dst_buffer, kBufferBase)))
+    BufferRecord dst{};
+    if (!SnapshotBufferRecord(op.dst_buffer, owner_pid, &dst) || dst.backing == nullptr)
         return;
-    auto& dst = g_buffer_data[SlotOf(op.dst_buffer, kBufferBase)];
-    if (dst.backing == nullptr)
-        return;
-    if (op.dst_offset + op.push_size > dst.size)
+    if (op.dst_offset > dst.size || op.push_size > dst.size - op.dst_offset || op.push_size > kMaxPushConstantBytes)
         return;
     auto* dp = static_cast<u8*>(dst.backing) + op.dst_offset;
     for (u32 i = 0; i < op.push_size; ++i)
         dp[i] = op.push_data[i];
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     g_buffer_copy_bytes += op.push_size;
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayCopyBufferToImage(const CmdRecord& op)
+void ReplayCopyBufferToImage(const CmdRecord& op, u64 owner_pid)
 {
-    if (!HandleInRange(op.src_buffer, kBufferBase) || !PoolIsLive(g_buffer_pool, SlotOf(op.src_buffer, kBufferBase)))
+    BufferRecord src{};
+    ImageRecord img{};
+    if (!SnapshotBufferRecord(op.src_buffer, owner_pid, &src) || !SnapshotImageRecord(op.image, owner_pid, &img))
         return;
-    if (!HandleInRange(op.image, kImageBase) || !PoolIsLive(g_image_pool, SlotOf(op.image, kImageBase)))
+    if (src.backing == nullptr || (img.flags & kImageScanoutBacked) == 0 || owner_pid != 0)
         return;
-    const auto& src = g_buffer_data[SlotOf(op.src_buffer, kBufferBase)];
-    const auto& img = g_image_data[SlotOf(op.image, kImageBase)];
-    if (src.backing == nullptr)
-        return; // not host-visible — nothing to upload
-    if ((img.flags & kImageScanoutBacked) == 0)
-        return; // non-scanout images have no real storage in v0
     const auto di = drivers::video::Query();
     if (!di.available)
         return;
@@ -1856,78 +2639,86 @@ void ReplayCopyBufferToImage(const CmdRecord& op)
     if (region_w == 0 || region_h == 0)
         return;
     const u64 byte_count = static_cast<u64>(region_w) * region_h * 4u;
-    if (op.src_offset + byte_count > src.size)
+    if (op.src_offset > src.size || byte_count > src.size - op.src_offset)
         return;
-    // src.backing came from KMalloc (u64-aligned). The
-    // src_offset that lands `pixels` at a non-u32-aligned
-    // address would be a caller bug — UBSAN flags it as
-    // type-mismatch and FramebufferBlit's u32 stores would
-    // emit unaligned ops. Refuse rather than propagate.
     const u8* base = static_cast<const u8*>(src.backing) + op.src_offset;
     if ((reinterpret_cast<uptr>(base) & 3u) != 0)
         return;
     const u32* pixels = reinterpret_cast<const u32*>(base);
-    // FramebufferBlit expects a tightly packed src_pitch_px == width.
     drivers::video::FramebufferBlit(0, 0, pixels, region_w, region_h, region_w);
     drivers::video::FramebufferAddDamage(0, 0, region_w, region_h);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     g_image_upload_pixels += region_w * region_h;
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-void ReplayWriteQueryResult(const CmdRecord& op, bool is_timestamp)
+void ReplayWriteQueryResult(const CmdRecord& op, bool is_timestamp, u64 owner_pid)
 {
-    if (!HandleInRange(op.query_pool, kQueryPoolBase) ||
-        !PoolIsLive(g_query_pool_pool, SlotOf(op.query_pool, kQueryPoolBase)))
+    const u64 ts = is_timestamp ? duetos::time::MonotonicNs() : 0u;
+    if (!HandleInRange(op.query_pool, kQueryPoolBase))
         return;
-    auto& rec = g_query_pool_data[SlotOf(op.query_pool, kQueryPoolBase)];
-    if (op.query_index >= rec.query_count)
-        return;
-    // Timestamp queries write the kernel monotonic clock (ns).
-    // Occlusion / pipeline-statistics queries write a counter
-    // that increments per replay so the self-test can prove
-    // ordering.  Both go through the same slot.
-    if (is_timestamp)
-        rec.results[op.query_index] = duetos::time::MonotonicNs();
-    else
-        rec.results[op.query_index] = static_cast<u64>(g_queries_executed) + 1u;
-    rec.available[op.query_index] = true;
-    ++g_queries_executed;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(op.query_pool, kQueryPoolBase);
+    if (PoolIsLiveForCaller(g_query_pool_pool, slot, owner_pid))
+    {
+        auto& rec = g_query_pool_data[slot];
+        if (op.query_index < rec.query_count)
+        {
+            rec.results[op.query_index] = is_timestamp ? ts : (static_cast<u64>(g_queries_executed) + 1u);
+            rec.available[op.query_index] = true;
+            ++g_queries_executed;
+        }
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
-// Resolve a framebuffer handle to its underlying image (via the
-// single attached image view). Returns 0 when any link in the chain
-// is dead, which signals the rasterizer / clear paths to skip.
-static VkImage ResolveFramebufferImage(VkFramebuffer fb_handle)
+static VkImage ResolveFramebufferImage(VkFramebuffer fb_handle, u64 owner_pid)
 {
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     if (!HandleInRange(fb_handle, kFramebufferBase) ||
-        !PoolIsLive(g_framebuffer_pool, SlotOf(fb_handle, kFramebufferBase)))
+        !PoolIsLiveForCaller(g_framebuffer_pool, SlotOf(fb_handle, kFramebufferBase), owner_pid))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return 0;
+    }
     const auto& fb = g_framebuffer_data[SlotOf(fb_handle, kFramebufferBase)];
     if (!HandleInRange(fb.attachment, kImageViewBase) ||
-        !PoolIsLive(g_imageview_pool, SlotOf(fb.attachment, kImageViewBase)))
+        !PoolIsLiveForCaller(g_imageview_pool, SlotOf(fb.attachment, kImageViewBase), owner_pid))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return 0;
-    return g_imageview_data[SlotOf(fb.attachment, kImageViewBase)].image;
+    }
+    const VkImage img = g_imageview_data[SlotOf(fb.attachment, kImageViewBase)].image;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return img;
 }
 
-void ReplayCommandBuffer(VkCommandBuffer cb)
+void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
 {
-    if (!HandleInRange(cb, kCmdBufBase) || !PoolIsLive(g_cmdbuf_pool, SlotOf(cb, kCmdBufBase)))
+    if (!HandleInRange(cb, kCmdBufBase))
         return;
-    const auto& rec = g_cmdbuf_data[SlotOf(cb, kCmdBufBase)];
-    if (rec.state != CbState::Executable)
-        return;
+    const u32 cbslot = SlotOf(cb, kCmdBufBase);
+    u32 op_count = 0;
+    u64 owner_pid = expected_owner_pid;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!PoolIsLiveForCaller(g_cmdbuf_pool, cbslot, expected_owner_pid))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        const auto& rec = g_cmdbuf_data[cbslot];
+        if (rec.state != CbState::Executable)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return;
+        }
+        op_count = rec.op_count;
+        if (expected_owner_pid == 0)
+            owner_pid = g_cmdbuf_pool.owner_pid[cbslot];
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
 
-    // Per-replay state shadow. Tracks the bound state the v1
-    // rasterizer needs for Draw / DrawIndexed dispatch:
-    //   * render-target image (set by BeginRenderPass /
-    //     BeginRendering / ClearColorImage),
-    //   * binding-0 vertex buffer + offset (set by
-    //     BindVertexBuffer),
-    //   * index buffer + offset + type (set by BindIndexBuffer),
-    //   * primitive topology (set by SetPrimitiveTopology; defaults
-    //     to TriangleList = 3 per spec when never set),
-    //   * scissor rect (set by SetScissor).
-    // Reset per command-buffer; a secondary cb invoked via
-    // ExecuteCommands gets its own state via the recursive call.
     RasterState st{};
     st.topology = 3; // TriangleList
     {
@@ -1939,80 +2730,103 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
         }
     }
 
-    for (u32 i = 0; i < rec.op_count; ++i)
+    for (u32 i = 0; i < op_count; ++i)
     {
-        const auto& op = rec.ops[i];
-        ++g_command_replayed;
+        CmdRecord op{};
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            if (!PoolIsLiveForCaller(g_cmdbuf_pool, cbslot, expected_owner_pid))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return;
+            }
+            const auto& rec = g_cmdbuf_data[cbslot];
+            if (rec.state != CbState::Executable || i >= rec.op_count)
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return;
+            }
+            op = rec.ops[i];
+            ++g_command_replayed;
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+
         switch (op.op)
         {
         case CmdOp::ClearColorImage:
-            ReplayClear(op);
+            ReplayClear(op, owner_pid);
             st.rt_image = op.image;
             break;
         case CmdOp::BeginRenderPass:
-            ReplayBeginRenderPass(op);
-            st.rt_image = ResolveFramebufferImage(op.framebuffer);
+            ReplayBeginRenderPass(op, owner_pid);
+            st.rt_image = ResolveFramebufferImage(op.framebuffer, owner_pid);
             break;
         case CmdOp::CopyBuffer:
-            ReplayCopyBuffer(op);
+            ReplayCopyBuffer(op, owner_pid);
             break;
         case CmdOp::FillBuffer:
-            ReplayFillBuffer(op);
+            ReplayFillBuffer(op, owner_pid);
             break;
         case CmdOp::PipelineBarrier:
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             ++g_pipeline_barriers;
+            sync::SpinLockRelease(g_vk_lock, flags);
             break;
+        }
         case CmdOp::PushConstants:
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             ++g_push_constant_writes;
+            sync::SpinLockRelease(g_vk_lock, flags);
             break;
+        }
         case CmdOp::Dispatch:
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             ++g_dispatches;
-            // Route through the shader-rasterizer's compute path
-            // when a compute pipeline with parseable CS Program is
-            // bound. Returns true on actual execution; false on
-            // graphics-only / no-shader pipeline (counter still
-            // ticked so the dispatch is observable to tests).
+            sync::SpinLockRelease(g_vk_lock, flags);
             (void)ShaderDispatchCompute(st, op.dispatch_x, op.dispatch_y, op.dispatch_z);
             break;
+        }
         case CmdOp::SetEvent:
-            ReplaySetEvent(op);
+            ReplaySetEvent(op, owner_pid);
             break;
         case CmdOp::ResetEvent:
-            ReplayResetEvent(op);
+            ReplayResetEvent(op, owner_pid);
             break;
         case CmdOp::ResetQueryPool:
-            ReplayResetQueryPool(op);
+            ReplayResetQueryPool(op, owner_pid);
             break;
         case CmdOp::EndQuery:
-            ReplayWriteQueryResult(op, /*is_timestamp=*/false);
+            ReplayWriteQueryResult(op, /*is_timestamp=*/false, owner_pid);
             break;
         case CmdOp::WriteTimestamp:
-            ReplayWriteQueryResult(op, /*is_timestamp=*/true);
+            ReplayWriteQueryResult(op, /*is_timestamp=*/true, owner_pid);
             break;
         case CmdOp::CopyBufferToImage:
-            ReplayCopyBufferToImage(op);
+            ReplayCopyBufferToImage(op, owner_pid);
             break;
         case CmdOp::UpdateBuffer:
-            ReplayUpdateBuffer(op);
+            ReplayUpdateBuffer(op, owner_pid);
             break;
         case CmdOp::BeginRendering:
-            // Dynamic rendering's loadOp gates the clear paint —
-            // Clear (1) repaints the attachment, Load (0) and
-            // DontCare (2) leave existing pixels alone. Either way
-            // the attachment image becomes the active render
-            // target for subsequent Draw ops.
+        {
             if (op.fill_pattern == 1u)
-                PaintClear(op.image, op.color);
+                PaintClearForOwner(op.image, op.color, owner_pid);
             st.rt_image = op.image;
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             ++g_dynamic_renderings;
+            sync::SpinLockRelease(g_vk_lock, flags);
             break;
-        case CmdOp::CopyImage: // no real image storage in v0
+        }
+        case CmdOp::CopyImage:
         case CmdOp::BlitImage:
         case CmdOp::CopyImageToBuffer:
         case CmdOp::ResolveImage:
-        case CmdOp::ClearAttachments: // no concept of bound attachments outside RP begin
+        case CmdOp::ClearAttachments:
         case CmdOp::ExecuteCommands:
-            ReplayExecuteCommands(op);
+            ReplayExecuteCommands(op, owner_pid);
             break;
         case CmdOp::EndRendering:
         case CmdOp::SetLineWidth:
@@ -2026,9 +2840,6 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
         case CmdOp::PushDescriptor:
             break;
         case CmdOp::BindVertexBuffer:
-            // Always populate the per-binding slot; legacy
-            // bind-binding-0 callers keep working because the
-            // mirror to st.vertex_buffer happens at the same time.
             if (op.vertex_binding < RasterState::kMaxVbBindings)
             {
                 st.vb_per_binding[op.vertex_binding] = op.vertex_buffer;
@@ -2047,9 +2858,6 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
             st.has_index_buffer = true;
             break;
         case CmdOp::SetScissor:
-            // Recorder stashes the first scissor rect in `op.area`.
-            // A zero-extent rect means "scissor disabled" for the
-            // rasterizer's purposes.
             if (op.area.extent.width != 0 && op.area.extent.height != 0)
             {
                 st.scissor = op.area;
@@ -2061,7 +2869,6 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
             }
             break;
         case CmdOp::SetPrimitiveTopology:
-            // Recorder stashes the topology in `op.vertex_count`.
             st.topology = op.vertex_count;
             break;
         case CmdOp::SetDepthTestEnable:
@@ -2083,26 +2890,23 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
             st.front_face = op.vertex_count;
             break;
         case CmdOp::ClearDepthStencilImage:
-            // Spec: the depth float in `op.depth_bits` is in
-            // [0.0, 1.0]; we map it to the u16 unorm value. To
-            // avoid pulling in soft-float, recognise just the
-            // canonical 0.0 / 1.0 bit patterns plus a "treat
-            // anything else as 1.0" fallback — every real caller
-            // is going to clear to 0.0 (near) or 1.0 (far).
-            if (op.image == 0 ||
-                (HandleInRange(op.image, kImageBase) && PoolIsLive(g_image_pool, SlotOf(op.image, kImageBase))))
+        {
+            bool image_ok = (op.image == 0);
+            if (!image_ok && HandleInRange(op.image, kImageBase))
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+                image_ok = PoolIsLiveForCaller(g_image_pool, SlotOf(op.image, kImageBase), owner_pid);
+                sync::SpinLockRelease(g_vk_lock, flags);
+            }
+            if (image_ok)
             {
                 const u16 clear_val = (op.depth_bits == 0u) ? 0u : 0xFFFFu;
                 if (DepthSurfaceGetOrAlloc() != nullptr)
                     DepthSurfaceClear(clear_val);
             }
             break;
+        }
         case CmdOp::Draw:
-            // Try the SPIR-V shader-based rasterizer first; it
-            // returns true if the bound pipeline has VS+FS programs
-            // matching the supported v1 shape and the draw actually
-            // painted. On false the fixed-function fallback runs
-            // (DuetOS v0/v1 vertex format + Gouraud raster).
             if (!ShaderRasterizeDraw(st, op.first_vertex, op.vertex_count))
                 RasterizeDuetDraw(st, op.first_vertex, op.vertex_count);
             break;
@@ -2111,26 +2915,15 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
                 RasterizeDuetDrawIndexed(st, op.first_index, op.index_count, op.vertex_offset);
             break;
         case CmdOp::BindPipeline:
-            // Record the pipeline handle so the shader-rasterizer
-            // hook can fetch (vs, fs) and decide whether to take
-            // the SPIR-V path.
             st.bound_pipeline = op.pipeline;
             break;
         case CmdOp::BindDescriptorSets:
-            // Stash the first bound set for the next draw — the
-            // shader-rasterizer hook walks its bindings via
-            // DescriptorSetRecord to populate the SPIR-V
-            // program's descriptor table.
             st.bound_descriptor_set = op.descriptor_set;
             break;
-        case CmdOp::WaitEvents: // no-op replay (events already signalled)
-        case CmdOp::BeginQuery: // pairs with EndQuery — write happens at End
+        case CmdOp::WaitEvents:
+        case CmdOp::BeginQuery:
         case CmdOp::EndRenderPass:
         case CmdOp::SetViewport:
-        // Indirect / dynamic-state-2 / sync2 / subpass / extended-query
-        // recorded entries — no GPU side effect in v0; the AppendOp at
-        // record time already ticked the per-op counter, so the
-        // replay walk just acknowledges and moves on.
         case CmdOp::DrawIndirect:
         case CmdOp::DrawIndexedIndirect:
         case CmdOp::DispatchIndirect:
@@ -2154,29 +2947,104 @@ void ReplayCommandBuffer(VkCommandBuffer cb)
     }
 }
 
+void ReplayCommandBuffer(VkCommandBuffer cb)
+{
+    ReplayCommandBufferWithOwner(cb, CurrentOwnerPid());
+}
+
 } // namespace internal
 
 VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFence signal_fence)
 {
     LogOnce(EpQueueSubmit, "vkQueueSubmit");
-    if (!HandleInRange(q, kQueueBase) || !PoolIsLive(g_queue_pool, SlotOf(q, kQueueBase)))
+    if (!HandleInRange(q, kQueueBase) || (cbs == nullptr && cb_count != 0))
         return VkResult::ErrorInitializationFailed;
-    if (cbs == nullptr && cb_count != 0)
-        return VkResult::ErrorInitializationFailed;
-    ++g_queue_submits;
-    for (u32 i = 0; i < cb_count; ++i)
-        ReplayCommandBuffer(cbs[i]);
-    // The submit completed (synchronously, in v0). Drive the
-    // caller-supplied fence to signalled so VkWaitForFences /
-    // VkGetFenceStatus see the completion. A real-GPU back-end
-    // would defer this signal to the ring's completion IRQ; the
-    // FenceRecord shape is symmetric across the two paths.
-    if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
+    const u64 caller = CurrentOwnerPid();
+    u32 pinned_mem_mask = 0;
+    u32 pinned_shader_mask = 0;
     {
-        const u32 fslot = SlotOf(signal_fence, kFenceBase);
-        if (PoolIsLive(g_fence_pool, fslot))
-            g_fence_data[fslot].signalled = true;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!PoolIsLiveForCaller(g_queue_pool, SlotOf(q, kQueueBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
+        for (u32 i = 0; i < cb_count; ++i)
+        {
+            if (!HandleInRange(cbs[i], kCmdBufBase) ||
+                !PoolIsLiveForCaller(g_cmdbuf_pool, SlotOf(cbs[i], kCmdBufBase), caller))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+        }
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLiveForCaller(g_memory_pool, s, caller) && !g_memory_data[s].retiring)
+            {
+                ++g_memory_data[s].replay_pins;
+                pinned_mem_mask |= (1u << s);
+            }
+            if (PoolIsLiveForCaller(g_shader_pool, s, caller) && !g_shader_data[s].pending_destroy)
+            {
+                ++g_shader_data[s].replay_pins;
+                pinned_shader_mask |= (1u << s);
+            }
+        }
+        ++g_queue_submits;
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
+
+    for (u32 i = 0; i < cb_count; ++i)
+        ReplayCommandBufferWithOwner(cbs[i], caller);
+
+    MemoryTeardownPayload mem_teardowns[kPoolCapacity]{};
+    u32 mem_td_count = 0;
+    ShaderTeardownPayload shader_teardowns[kPoolCapacity]{};
+    u32 shader_td_count = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
+        {
+            const u32 fslot = SlotOf(signal_fence, kFenceBase);
+            if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
+                g_fence_data[fslot].signalled = true;
+        }
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if ((pinned_mem_mask & (1u << s)) != 0u && PoolIsLive(g_memory_pool, s))
+            {
+                auto& rec = g_memory_data[s];
+                if (rec.replay_pins > 0)
+                    --rec.replay_pins;
+                if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && !rec.unmap_in_flight)
+                    mem_teardowns[mem_td_count++] = ExtractMemoryTeardownLocked(s);
+            }
+            if ((pinned_shader_mask & (1u << s)) != 0u && PoolIsLive(g_shader_pool, s))
+            {
+                auto& rec = g_shader_data[s];
+                if (rec.replay_pins > 0)
+                    --rec.replay_pins;
+                if (rec.pending_destroy && rec.replay_pins == 0)
+                {
+                    shader_teardowns[shader_td_count++] = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
+                    rec = ShaderRecord{};
+                    (void)PoolFree(g_shader_pool, s);
+                }
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    for (u32 i = 0; i < shader_td_count; ++i)
+    {
+        if (shader_teardowns[i].prog != nullptr)
+            mm::KFree(shader_teardowns[i].prog);
+        if (shader_teardowns[i].code_copy != nullptr)
+            mm::KFree(shader_teardowns[i].code_copy);
+    }
+    for (u32 i = 0; i < mem_td_count; ++i)
+        FinalizeMemoryTeardown(mem_teardowns[i]);
     return VkResult::Success;
 }
 
@@ -2186,18 +3054,26 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
 
 VkResult VkCreateFence(VkDevice dev, bool signalled, VkFence* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_fence_pool, &slot))
+    if (!PoolAlloc(g_fence_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
-    // VK_FENCE_CREATE_SIGNALED_BIT — a caller that wants its
-    // first vkWaitForFences to not block configures the fence
-    // pre-signalled. The pre-fix path silently swallowed this
-    // flag.
+    }
     g_fence_data[slot].signalled = signalled;
+    const VkFence handle = HandleFor(kFenceBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kFenceBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
@@ -2206,7 +3082,15 @@ void VkDestroyFence(VkDevice dev, VkFence fence)
     (void)dev;
     if (fence == 0 || !HandleInRange(fence, kFenceBase))
         return;
-    (void)PoolFree(g_fence_pool, SlotOf(fence, kFenceBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(fence, kFenceBase);
+    if (PoolIsLiveForCaller(g_fence_pool, slot, caller))
+    {
+        g_fence_data[slot] = FenceRecord{};
+        (void)PoolFree(g_fence_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 VkResult VkResetFences(VkDevice dev, u32 count, const VkFence* fences)
@@ -2214,15 +3098,18 @@ VkResult VkResetFences(VkDevice dev, u32 count, const VkFence* fences)
     (void)dev;
     if (fences == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     for (u32 i = 0; i < count; ++i)
     {
         const VkFence f = fences[i];
         if (f == 0 || !HandleInRange(f, kFenceBase))
             continue;
         const u32 slot = SlotOf(f, kFenceBase);
-        if (PoolIsLive(g_fence_pool, slot))
+        if (PoolIsLiveForCaller(g_fence_pool, slot, caller))
             g_fence_data[slot].signalled = false;
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -2231,10 +3118,17 @@ VkResult VkGetFenceStatus(VkDevice dev, VkFence fence)
     (void)dev;
     if (fence == 0 || !HandleInRange(fence, kFenceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(fence, kFenceBase);
-    if (!PoolIsLive(g_fence_pool, slot))
+    if (!PoolIsLiveForCaller(g_fence_pool, slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
-    return g_fence_data[slot].signalled ? VkResult::Success : VkResult::NotReady;
+    }
+    const bool signalled = g_fence_data[slot].signalled;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return signalled ? VkResult::Success : VkResult::NotReady;
 }
 
 VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 timeout_ns)
@@ -2243,65 +3137,87 @@ VkResult VkWaitForFences(VkDevice dev, u32 count, const VkFence* fences, u64 tim
     (void)timeout_ns;
     if (fences == nullptr && count != 0)
         return VkResult::ErrorInitializationFailed;
-    // v0 submits complete synchronously, so by the time the
-    // caller reaches VkWaitForFences the matching VkQueueSubmit
-    // has already flipped each fence's bit. We honour the
-    // caller's array — every fence must already be signalled to
-    // succeed (waitAll semantics; v0 doesn't expose a
-    // waitAll=false form on the entry point). Returns Timeout if
-    // any fence is still unsignalled.
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     for (u32 i = 0; i < count; ++i)
     {
         const VkFence f = fences[i];
         if (f == 0 || !HandleInRange(f, kFenceBase))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
+        }
         const u32 slot = SlotOf(f, kFenceBase);
-        if (!PoolIsLive(g_fence_pool, slot))
+        if (!PoolIsLiveForCaller(g_fence_pool, slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorInitializationFailed;
+        }
         if (!g_fence_data[slot].signalled)
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::Timeout;
+        }
     }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
 VkResult VkCreateSemaphore(VkDevice dev, VkSemaphore* out)
 {
-    if (!HandleInRange(dev, kDeviceBase) || !PoolIsLive(g_device_pool, SlotOf(dev, kDeviceBase)))
+    if (!HandleInRange(dev, kDeviceBase))
         return VkResult::ErrorInitializationFailed;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return VkResult::ErrorInitializationFailed;
+    }
     u32 slot = 0;
-    if (!PoolAlloc(g_semaphore_pool, &slot))
+    if (!PoolAlloc(g_semaphore_pool, &slot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
+    }
     g_semaphore_data[slot].signalled = false;
+    const VkSemaphore handle = HandleFor(kSemaphoreBase, slot);
+    sync::SpinLockRelease(g_vk_lock, flags);
     if (out != nullptr)
-        *out = HandleFor(kSemaphoreBase, slot);
+        *out = handle;
     return VkResult::Success;
 }
 
-// Internal helpers used by WSI + QueueSubmit to flip the
-// signalled bit on a binary-semaphore handle. Returns false when
-// the handle is 0 or doesn't resolve.
 namespace internal
 {
 bool SignalSemaphoreInternal(VkSemaphore sem)
 {
     if (sem == 0 || !HandleInRange(sem, kSemaphoreBase))
         return false;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(sem, kSemaphoreBase);
-    if (!PoolIsLive(g_semaphore_pool, slot))
-        return false;
-    g_semaphore_data[slot].signalled = true;
-    return true;
+    const bool ok = PoolIsLiveForCaller(g_semaphore_pool, slot, caller);
+    if (ok)
+        g_semaphore_data[slot].signalled = true;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return ok;
 }
 
 bool ConsumeSemaphoreInternal(VkSemaphore sem)
 {
     if (sem == 0 || !HandleInRange(sem, kSemaphoreBase))
         return false;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(sem, kSemaphoreBase);
-    if (!PoolIsLive(g_semaphore_pool, slot))
-        return false;
-    const bool was_signalled = g_semaphore_data[slot].signalled;
-    g_semaphore_data[slot].signalled = false;
+    bool was_signalled = false;
+    if (PoolIsLiveForCaller(g_semaphore_pool, slot, caller))
+    {
+        was_signalled = g_semaphore_data[slot].signalled;
+        g_semaphore_data[slot].signalled = false;
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return was_signalled;
 }
 
@@ -2309,10 +3225,12 @@ bool SemaphoreIsSignalled(VkSemaphore sem)
 {
     if (sem == 0 || !HandleInRange(sem, kSemaphoreBase))
         return false;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(sem, kSemaphoreBase);
-    if (!PoolIsLive(g_semaphore_pool, slot))
-        return false;
-    return g_semaphore_data[slot].signalled;
+    const bool signalled = PoolIsLiveForCaller(g_semaphore_pool, slot, caller) && g_semaphore_data[slot].signalled;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return signalled;
 }
 } // namespace internal
 
@@ -2321,7 +3239,15 @@ void VkDestroySemaphore(VkDevice dev, VkSemaphore sem)
     (void)dev;
     if (sem == 0 || !HandleInRange(sem, kSemaphoreBase))
         return;
-    (void)PoolFree(g_semaphore_pool, SlotOf(sem, kSemaphoreBase));
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 slot = SlotOf(sem, kSemaphoreBase);
+    if (PoolIsLiveForCaller(g_semaphore_pool, slot, caller))
+    {
+        g_semaphore_data[slot] = SemaphoreRecord{};
+        (void)PoolFree(g_semaphore_pool, slot);
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
 }
 
 
@@ -2332,6 +3258,7 @@ void VkDestroySemaphore(VkDevice dev, VkSemaphore sem)
 
 GraphicsStats VkStatsSnapshot()
 {
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     GraphicsStats s{};
     s.vk_instances_live = g_instance_pool.live;
     s.vk_instances_created = g_instance_pool.created;
@@ -2394,7 +3321,174 @@ GraphicsStats VkStatsSnapshot()
     s.vk_spirv_step_budget_exhausted = g_spirv_step_budget_exhausted;
     s.vk_shader_raster_draws_painted = g_shader_raster_draws_painted;
     s.vk_shader_raster_draws_skipped = g_shader_raster_draws_skipped;
+    sync::SpinLockRelease(g_vk_lock, flags);
     return s;
+}
+
+u32 VkReapByOwner(u64 pid)
+{
+    if (pid == 0)
+        return 0;
+
+    u32 reaped = 0;
+    MemoryTeardownPayload mem_teardowns[kPoolCapacity]{};
+    u32 mem_td_count = 0;
+    ShaderTeardownPayload shader_teardowns[kPoolCapacity]{};
+    u32 shader_td_count = 0;
+
+    auto reap_simple_pool = [&](Pool& pool)
+    {
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(pool, s) && pool.owner_pid[s] == pid)
+            {
+                (void)PoolFree(pool, s);
+                ++reaped;
+            }
+        }
+    };
+    auto reap_zero_pool = [&](Pool& pool, auto& data)
+    {
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(pool, s) && pool.owner_pid[s] == pid)
+            {
+                data[s] = {};
+                (void)PoolFree(pool, s);
+                ++reaped;
+            }
+        }
+    };
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(g_swapchain_pool, s) && g_swapchain_pool.owner_pid[s] == pid)
+            {
+                auto& sc = g_swapchain_data[s];
+                for (u32 i = 0; i < sc.image_count; ++i)
+                {
+                    if (HandleInRange(sc.images[i], kImageBase))
+                    {
+                        const u32 islot = SlotOf(sc.images[i], kImageBase);
+                        g_image_data[islot] = ImageRecord{};
+                        if (PoolFree(g_image_pool, islot))
+                            ++reaped;
+                    }
+                }
+                sc = SwapchainRecord{};
+                (void)PoolFree(g_swapchain_pool, s);
+                ++reaped;
+            }
+        }
+
+        reap_zero_pool(g_cmdbuf_pool, g_cmdbuf_data);
+        reap_simple_pool(g_cmdpool_pool);
+        reap_zero_pool(g_framebuffer_pool, g_framebuffer_data);
+        reap_zero_pool(g_imageview_pool, g_imageview_data);
+        reap_zero_pool(g_image_pool, g_image_data);
+        reap_zero_pool(g_buffer_pool, g_buffer_data);
+        reap_zero_pool(g_pipeline_pool, g_pipeline_data);
+        reap_simple_pool(g_pipelinelayout_pool);
+        reap_simple_pool(g_renderpass_pool);
+        reap_zero_pool(g_desc_set_pool, g_desc_set_data);
+        reap_zero_pool(g_desc_pool_pool, g_desc_pool_data);
+        reap_zero_pool(g_desc_set_layout_pool, g_desc_set_layout_data);
+        reap_zero_pool(g_fence_pool, g_fence_data);
+        reap_zero_pool(g_semaphore_pool, g_semaphore_data);
+        reap_zero_pool(g_sampler_pool, g_sampler_data);
+        reap_zero_pool(g_event_pool, g_event_data);
+        reap_zero_pool(g_pipeline_cache_pool, g_pipeline_cache_data);
+        reap_zero_pool(g_query_pool_pool, g_query_pool_data);
+        reap_zero_pool(g_queue_pool, g_queue_data);
+        reap_simple_pool(g_device_pool);
+        reap_zero_pool(g_phys_pool, g_phys_data);
+        reap_simple_pool(g_surface_pool);
+        reap_simple_pool(g_instance_pool);
+
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(g_shader_pool, s) && g_shader_pool.owner_pid[s] == pid)
+            {
+                auto& rec = g_shader_data[s];
+                if (rec.replay_pins > 0)
+                {
+                    rec.pending_destroy = true;
+                    g_shader_pool.owner_pid[s] = 0;
+                }
+                else
+                {
+                    shader_teardowns[shader_td_count++] = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
+                    rec = ShaderRecord{};
+                    (void)PoolFree(g_shader_pool, s);
+                }
+                ++reaped;
+            }
+        }
+
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (PoolIsLive(g_memory_pool, s) && g_memory_data[s].owner_pid == pid)
+            {
+                UnbindMemoryDependenciesLocked(HandleFor(kMemoryBase, s));
+                auto& rec = g_memory_data[s];
+                if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
+                {
+                    rec.retiring = true;
+                    g_memory_pool.owner_pid[s] = 0;
+                }
+                else
+                {
+                    mem_teardowns[mem_td_count++] = ExtractMemoryTeardownLocked(s);
+                }
+                ++reaped;
+            }
+        }
+
+        for (u32 i = 0; i < kMaxDebugLabels; ++i)
+        {
+            if (g_debug_label_table[i].owner_pid == pid)
+                g_debug_label_table[i] = DebugLabelEntry{};
+        }
+
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+
+    for (u32 i = 0; i < shader_td_count; ++i)
+    {
+        if (shader_teardowns[i].prog != nullptr)
+            mm::KFree(shader_teardowns[i].prog);
+        if (shader_teardowns[i].code_copy != nullptr)
+            mm::KFree(shader_teardowns[i].code_copy);
+    }
+    for (u32 i = 0; i < mem_td_count; ++i)
+        FinalizeMemoryTeardown(mem_teardowns[i]);
+
+    return reaped;
+}
+
+bool VkHasBorrowedUserMappings(const core::Process* owner)
+{
+    if (owner == nullptr || owner->pid == 0)
+        return false;
+    const u64 pid = owner->pid;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    for (u32 s = 0; s < kPoolCapacity; ++s)
+    {
+        if (!PoolIsLive(g_memory_pool, s))
+            continue;
+        const auto& rec = g_memory_data[s];
+        if (rec.owner_pid == pid &&
+            ((rec.mapped_as != nullptr && rec.user_mapped_va != 0) || rec.map_in_flight || rec.unmap_in_flight))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return true;
+        }
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return false;
 }
 
 // -------------------------------------------------------------------
@@ -2416,51 +3510,87 @@ namespace duetos::subsystems::graphics::internal
 
 u32 DynamicRenderingsCount()
 {
-    return g_dynamic_renderings;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_dynamic_renderings;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 SecondaryExecutesCount()
 {
-    return g_secondary_executes;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_secondary_executes;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 SecondaryOpsReplayedCount()
 {
-    return g_secondary_ops_replayed;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_secondary_ops_replayed;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 PushDescriptorWritesCount()
 {
-    return g_push_descriptor_writes;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_push_descriptor_writes;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 InvalidSpirvRejectionsCount()
 {
-    return g_invalid_spirv_rejections;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_invalid_spirv_rejections;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 CommandRecordedCount()
 {
-    return g_command_recorded;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_command_recorded;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 CommandReplayedCount()
 {
-    return g_command_replayed;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_command_replayed;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 SpirvModulesParsedCount()
 {
-    return g_spirv_modules_parsed;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_spirv_modules_parsed;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 SpirvEntryPointsSeenCount()
 {
-    return g_spirv_entry_points_seen;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_spirv_entry_points_seen;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 SpirvCapabilitiesSeenCount()
 {
-    return g_spirv_capabilities_seen;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_spirv_capabilities_seen;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 TrianglesDrawnCount()
 {
-    return g_triangles_drawn;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_triangles_drawn;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 u32 ImageClearPixelsCount()
 {
-    return g_image_clear_pixels;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 v = g_image_clear_pixels;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return v;
 }
 
 bool LeakCheckHandlePools()
@@ -2479,14 +3609,26 @@ bool LeakCheckHandlePools()
         "descriptor-pool", "descriptor-set",  "surface",       "swapchain",   "sampler",      "event",
         "pipeline-cache",  "query-pool"};
     constexpr u32 n = sizeof(pools) / sizeof(pools[0]);
-    for (u32 i = 0; i < n; ++i)
+    u32 leaked_live = 0;
+    const char* leaked_name = nullptr;
     {
-        if (pools[i]->live != 0)
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        for (u32 i = 0; i < n; ++i)
         {
-            KLOG_WARN_V("subsystems/graphics", "[selftest:graphics] handle pool leaked after teardown", pools[i]->live);
-            KLOG_WARN(names[i], "  ^-- which pool");
-            return false;
+            if (pools[i]->live != 0)
+            {
+                leaked_live = pools[i]->live;
+                leaked_name = names[i];
+                break;
+            }
         }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (leaked_name != nullptr)
+    {
+        KLOG_WARN_V("subsystems/graphics", "[selftest:graphics] handle pool leaked after teardown", leaked_live);
+        KLOG_WARN(leaked_name, "  ^-- which pool");
+        return false;
     }
     return true;
 }

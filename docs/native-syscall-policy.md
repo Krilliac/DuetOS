@@ -83,12 +83,12 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 76 | `SYS_GDI_SET_PIXEL` | dynamic | none | graphics | scalar | `rdi` scalar; `rsi` scalar; `rdx` scalar; `r10` scalar |
 | 77 | `SYS_WIN_GET_KEYSTATE` | static: kCapInput | none | graphics | scalar | `rdi` scalar |
 | 78 | `SYS_WIN_GET_CURSOR` | static: kCapInput | none | graphics | pointer | `rdi` user_pointer |
-| 79 | `SYS_WIN_SET_CURSOR` | dynamic | none | graphics | buffer | `rdi` scalar; `rsi` user_buffer |
+| 79 | `SYS_WIN_SET_CURSOR` | static: kCapInput | none | graphics | buffer | `rdi` scalar; `rsi` user_buffer |
 | 80 | `SYS_WIN_SET_CAPTURE` | dynamic | none | graphics | scalar | `rdi` scalar |
 | 81 | `SYS_WIN_RELEASE_CAPTURE` | dynamic | none | graphics | scalar | none |
 | 82 | `SYS_WIN_GET_CAPTURE` | dynamic | none | graphics | scalar | none |
-| 83 | `SYS_WIN_CLIP_SET_TEXT` | dynamic | none | graphics | pointer | `rdi` user_pointer |
-| 84 | `SYS_WIN_CLIP_GET_TEXT` | dynamic | none | graphics | buffer | `rdi` user_buffer; `rsi` user_buffer |
+| 83 | `SYS_WIN_CLIP_SET_TEXT` | static: kCapInput | none | graphics | pointer | `rdi` user_pointer |
+| 84 | `SYS_WIN_CLIP_GET_TEXT` | static: kCapInput | none | graphics | buffer | `rdi` user_buffer; `rsi` user_buffer |
 | 85 | `SYS_WIN_GET_LONG` | dynamic | dynamic | graphics | handle | `rdi` scalar; `rsi` handle |
 | 86 | `SYS_WIN_SET_LONG` | dynamic | none | graphics | scalar | `rdi` scalar; `rsi` identifier; `rdx` scalar |
 | 87 | `SYS_WIN_INVALIDATE` | dynamic | none | graphics | scalar | `rdi` scalar; `rsi` scalar |

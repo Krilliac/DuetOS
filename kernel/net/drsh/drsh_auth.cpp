@@ -39,13 +39,21 @@ namespace duetos::net::drsh::internal
 namespace
 {
 
+inline void VolatileZero(void* ptr, u32 len)
+{
+    volatile u8* p = reinterpret_cast<volatile u8*>(ptr);
+    for (u32 i = 0; i < len; ++i)
+        p[i] = 0;
+}
+
 // HMAC-SHA256 single-shot wrapper that lets us prefix a literal
 // tag, a nonce, and (optionally) a body without juggling a context.
-// Inputs are concatenated.
+// Inputs are concatenated into a per-call stack buffer so concurrent
+// DRSH worker tasks never race on shared static scratch.
 void HmacConcat3(const u8* key, u32 key_len, const u8* a, u32 a_len, const u8* b, u32 b_len, const u8* c, u32 c_len,
                  u8 out[crypto::kSha256DigestBytes])
 {
-    static u8 staging[256 + kDrshNonceBytes * 2 + kDrshChallengeBytes];
+    u8 staging[256 + kDrshNonceBytes * 2 + kDrshChallengeBytes];
     u32 off = 0;
     for (u32 i = 0; i < a_len && off < sizeof(staging); ++i, ++off)
         staging[off] = a[i];
@@ -54,22 +62,21 @@ void HmacConcat3(const u8* key, u32 key_len, const u8* a, u32 a_len, const u8* b
     for (u32 i = 0; i < c_len && off < sizeof(staging); ++i, ++off)
         staging[off] = c[i];
     crypto::HmacSha256(key, key_len, staging, off, out);
+    VolatileZero(staging, off);
 }
 
 void DerivePmk(const u8* password, u32 password_len, const u8 nonce_s[kDrshNonceBytes], u8 out_pmk[kDrshPmkBytes])
 {
-    // Salt: "DRSH-PMK" || nonce_s. Server nonce is sufficient salt;
-    // including the client nonce here would force re-running the
-    // PBKDF2 4096-iter inner HMAC loop on every connection from the
-    // server's perspective, and the security gain is nil because the
-    // session keys already fold in BOTH nonces below.
-    static u8 salt[8 + kDrshNonceBytes];
+    // Salt: "DRSH-PMK" || nonce_s. Per-call stack buffer so concurrent
+    // handshakes do not corrupt each other's salt.
+    u8 salt[8 + kDrshNonceBytes];
     const char tag[8] = {'D', 'R', 'S', 'H', '-', 'P', 'M', 'K'};
     for (u32 i = 0; i < 8; ++i)
         salt[i] = static_cast<u8>(tag[i]);
     for (u32 i = 0; i < kDrshNonceBytes; ++i)
         salt[8 + i] = nonce_s[i];
     crypto::Pbkdf2HmacSha256(password, password_len, salt, sizeof(salt), kDrshPbkdfIters, out_pmk, kDrshPmkBytes);
+    VolatileZero(salt, sizeof(salt));
 }
 
 void ExpectedAuthResponse(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceBytes],
@@ -80,7 +87,7 @@ void ExpectedAuthResponse(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNon
     // context, so the same PMK can't be replayed against some other
     // HMAC-shaped construction in the kernel (e.g. WPA's PMK→PTK).
     const u8 prefix[9] = {'D', 'R', 'S', 'H', '-', 'A', 'U', 'T', 'H'};
-    static u8 staging[9 + kDrshNonceBytes * 2 + kDrshChallengeBytes];
+    u8 staging[9 + kDrshNonceBytes * 2 + kDrshChallengeBytes];
     u32 off = 0;
     for (u32 i = 0; i < 9; ++i, ++off)
         staging[off] = prefix[i];
@@ -91,6 +98,7 @@ void ExpectedAuthResponse(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNon
     for (u32 i = 0; i < kDrshChallengeBytes; ++i, ++off)
         staging[off] = challenge[i];
     crypto::HmacSha256(pmk, kDrshPmkBytes, staging, off, out_resp);
+    VolatileZero(staging, off);
 }
 
 // Send an unauthenticated pre-handshake frame (HELLO, CHALLENGE,
@@ -140,6 +148,7 @@ void DeriveSessionKeys(const u8 pmk[kDrshPmkBytes], const u8 nonce_s[kDrshNonceB
     u8 enc_key[kDrshEncKeyBytes];
     derive("DRSH-ENC", enc_key, kDrshEncKeyBytes);
     crypto::AesKeyExpand128(out_session.aes_enc, enc_key);
+    VolatileZero(enc_key, sizeof(enc_key));
 
     derive("DRSH-MAC", out_session.mac_key, kDrshMacKeyBytes);
     derive("DRSH-IVS", out_session.ctr_s2c, kDrshCtrBytes);
@@ -203,13 +212,11 @@ HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 passw
     DerivePmk(password, password_len, nonce_s, pmk);
     u8 expected[crypto::kSha256DigestBytes];
     ExpectedAuthResponse(pmk, nonce_s, nonce_c, challenge, expected);
-    if (!ConstantTimeEquals(buf, expected, crypto::kSha256DigestBytes))
+    const bool ok = ConstantTimeEquals(buf, expected, crypto::kSha256DigestBytes);
+    VolatileZero(expected, sizeof(expected));
+    if (!ok)
     {
-        // Burn one heartbeat so timing isn't dominated by the PBKDF2
-        // cost itself — a passive timer can still observe "AUTH_FAIL
-        // came back fast" vs "AUTH_OK came back slow," but the gap
-        // is bounded by HMAC-vs-AES-keysched, not by 4096 PBKDF2
-        // iterations.
+        VolatileZero(pmk, sizeof(pmk));
         (void)SendPlainFrame(t, out_session, kDrshFrameAuthFail, nullptr, 0);
         KLOG_WARN("net/drsh", "auth failed (bad response)");
         // Reached the AUTH step with a wrong response — this is a
@@ -220,6 +227,7 @@ HandshakeOutcome ServerHandshake(DrshTransport& t, const u8* password, u32 passw
 
     // ----------------------------- Promote to authenticated.
     DeriveSessionKeys(pmk, nonce_s, nonce_c, out_session);
+    VolatileZero(pmk, sizeof(pmk));
     out_session.authenticated = true;
     if (!SendPlainFrame(t, out_session, kDrshFrameAuthOk, nullptr, 0))
         return HandshakeOutcome::ProtocolError;

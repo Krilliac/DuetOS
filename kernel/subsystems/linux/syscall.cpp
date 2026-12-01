@@ -2020,9 +2020,10 @@ void SyscallInit()
 
     // SFMASK: RFLAGS bits cleared at syscall entry. Clear IF (bit 9)
     // so the entry stub runs with interrupts disabled, DF (bit 10)
-    // for SysV ABI "direction flag = 0", and TF (bit 8) so a stray
-    // trace flag from user mode doesn't single-step the kernel.
-    const u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8);
+    // for SysV ABI "direction flag = 0", TF (bit 8) so a stray trace
+    // flag doesn't single-step the kernel, and AC (bit 18) so user
+    // mode cannot leave SMAP bypassed across SYSCALL entry.
+    const u64 sfmask = (1u << 9) | (1u << 10) | (1u << 8) | (1u << 18);
     WriteMsr(kMsrSfmask, sfmask);
 
     // KERNEL_GS_BASE: what `swapgs` will install into GS_BASE on

@@ -3023,10 +3023,12 @@
         }
       ],
       "authorization": {
-        "capabilities": [],
-        "mode": "dynamic",
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "capabilities": [
+          "kCapInput"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for cursor warping."
       },
       "fuzz": {
         "enabled": true,
@@ -3147,10 +3149,12 @@
         }
       ],
       "authorization": {
-        "capabilities": [],
-        "mode": "dynamic",
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "capabilities": [
+          "kCapInput"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for writing the global clipboard."
       },
       "fuzz": {
         "enabled": true,
@@ -3186,10 +3190,12 @@
         }
       ],
       "authorization": {
-        "capabilities": [],
-        "mode": "dynamic",
-        "owner": "kernel/syscall/syscall.cpp",
-        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+        "capabilities": [
+          "kCapInput"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires kCapInput for reading the global clipboard."
       },
       "fuzz": {
         "enabled": true,

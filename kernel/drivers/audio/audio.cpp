@@ -34,6 +34,35 @@ AudioControllerInfo g_acs[kMaxAudioControllers] = {};
 u64 g_ac_count = 0;
 constinit bool g_init_done = false;
 
+struct AudioMmioCache
+{
+    u64 phys;
+    u64 size;
+    void* virt;
+};
+AudioMmioCache g_mmio_cache[kMaxAudioControllers] = {};
+
+void* MapOrReuseAudioMmio(u64 phys, u64 map_bytes)
+{
+    for (u64 i = 0; i < kMaxAudioControllers; ++i)
+    {
+        if (g_mmio_cache[i].virt != nullptr && g_mmio_cache[i].phys == phys && g_mmio_cache[i].size >= map_bytes)
+            return g_mmio_cache[i].virt;
+    }
+    void* virt = mm::MapMmio(phys, map_bytes);
+    if (virt == nullptr)
+        return nullptr;
+    for (u64 i = 0; i < kMaxAudioControllers; ++i)
+    {
+        if (g_mmio_cache[i].virt == nullptr)
+        {
+            g_mmio_cache[i] = {phys, map_bytes, virt};
+            break;
+        }
+    }
+    return virt;
+}
+
 AudioKind KindFromSubclass(u8 subclass)
 {
     switch (subclass)
@@ -130,7 +159,7 @@ void AudioInit()
             // HDA register files are tiny (~64 KiB). Cap at 256 KiB.
             constexpr u64 kMmioCap = 256ULL * 1024;
             const u64 map_bytes = (bar0.size > kMmioCap) ? kMmioCap : bar0.size;
-            a.mmio_virt = mm::MapMmio(bar0.address, map_bytes);
+            a.mmio_virt = MapOrReuseAudioMmio(bar0.address, map_bytes);
         }
 
         g_acs[g_ac_count++] = a;

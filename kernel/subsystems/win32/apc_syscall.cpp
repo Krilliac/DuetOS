@@ -9,8 +9,8 @@
  * (pfn, NormalContext, SystemArgument1, SystemArgument2) tuple so
  * the caller can call it from ring 3 after returning from
  * SYS_DRAIN_USER_APC. Single-argument PAPCFUNC callers leave the
- * SA1 / SA2 register inputs zeroed and the SA1 / SA2 user-pointer
- * outputs at NULL — the kernel stores and copies-back whatever
+ * SA1 / SA2 register inputs zeroed and the SA1 / SA2 user-pointe
+ * outputs at NULL — the kernel stores and copies-back whateve
  * was passed, so 1-arg and 3-arg shapes share the slot table
  * without an ABI fork.
  *
@@ -27,6 +27,7 @@
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 #include "syscall/syscall.h"
 
 namespace duetos::subsystems::win32
@@ -36,6 +37,13 @@ namespace
 {
 
 constexpr u64 kBadResult = static_cast<u64>(-1);
+constexpr u64 kApcLockShards = 16;
+constinit ::duetos::sync::SpinLock g_apc_locks[kApcLockShards] = {};
+
+inline ::duetos::sync::SpinLock& ApcLockFor(const core::Process* proc)
+{
+    return g_apc_locks[proc->pid % kApcLockShards];
+}
 
 // Win32 GetCurrentThread pseudo-handle (-2) and "no thread"
 // sentinels collapse to "self".
@@ -104,18 +112,21 @@ void DoQueueUserApc(arch::TrapFrame* frame)
     }
 
     // Find a free slot in the target process's queue.
-    for (u32 i = 0; i < Process::kApcSlotCap; ++i)
     {
-        if (caller->apc_slots[i].in_use == 0)
+        ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
+        for (u32 i = 0; i < Process::kApcSlotCap; ++i)
         {
-            caller->apc_slots[i].target_tid = target_tid;
-            caller->apc_slots[i].pfn = pfn;
-            caller->apc_slots[i].data = data;
-            caller->apc_slots[i].arg1 = arg1;
-            caller->apc_slots[i].arg2 = arg2;
-            caller->apc_slots[i].in_use = 1;
-            frame->rax = 0;
-            return;
+            if (caller->apc_slots[i].in_use == 0)
+            {
+                caller->apc_slots[i].target_tid = target_tid;
+                caller->apc_slots[i].pfn = pfn;
+                caller->apc_slots[i].data = data;
+                caller->apc_slots[i].arg1 = arg1;
+                caller->apc_slots[i].arg2 = arg2;
+                caller->apc_slots[i].in_use = 1;
+                frame->rax = 0;
+                return;
+            }
         }
     }
 
@@ -151,55 +162,61 @@ void DoDrainUserApc(arch::TrapFrame* frame)
 
     const u64 self_tid = ::duetos::sched::CurrentTaskId();
 
-    // Drain in registration order.
-    for (u32 i = 0; i < Process::kApcSlotCap; ++i)
+    bool found = false;
+    u64 pfn = 0;
+    u64 data = 0;
+    u64 arg1 = 0;
+    u64 arg2 = 0;
+    // Pop in registration order under the APC spinlock, then drop the lock
+    // before CopyToUser so a page fault never runs with a spinlock held.
     {
-        if (caller->apc_slots[i].in_use != 0 && caller->apc_slots[i].target_tid == self_tid)
+        ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
+        for (u32 i = 0; i < Process::kApcSlotCap; ++i)
         {
-            const u64 pfn = caller->apc_slots[i].pfn;
-            const u64 data = caller->apc_slots[i].data;
-            const u64 arg1 = caller->apc_slots[i].arg1;
-            const u64 arg2 = caller->apc_slots[i].arg2;
-            // Free the slot BEFORE copying out so a faulting copy
-            // doesn't strand the entry in the queue.
-            caller->apc_slots[i].in_use = 0;
-            caller->apc_slots[i].pfn = 0;
-            caller->apc_slots[i].data = 0;
-            caller->apc_slots[i].arg1 = 0;
-            caller->apc_slots[i].arg2 = 0;
-            caller->apc_slots[i].target_tid = 0;
-
-            if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_pfn_out), &pfn, sizeof(pfn)) ||
-                !::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_data_out), &data, sizeof(data)))
+            if (caller->apc_slots[i].in_use != 0 && caller->apc_slots[i].target_tid == self_tid)
             {
-                // Bad user pointer — entry is already lost. Surface
-                // the failure so the caller doesn't loop forever.
+                pfn = caller->apc_slots[i].pfn;
+                data = caller->apc_slots[i].data;
+                arg1 = caller->apc_slots[i].arg1;
+                arg2 = caller->apc_slots[i].arg2;
+                caller->apc_slots[i].in_use = 0;
+                caller->apc_slots[i].pfn = 0;
+                caller->apc_slots[i].data = 0;
+                caller->apc_slots[i].arg1 = 0;
+                caller->apc_slots[i].arg2 = 0;
+                caller->apc_slots[i].target_tid = 0;
+                found = true;
+                break;
+            }
+        }
+    }
+
+    if (found)
+    {
+        if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_pfn_out), &pfn, sizeof(pfn)) ||
+            !::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_data_out), &data, sizeof(data)))
+        {
+            frame->rax = kBadResult;
+            return;
+        }
+        if (user_arg1_out != 0)
+        {
+            if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_arg1_out), &arg1, sizeof(arg1)))
+            {
                 frame->rax = kBadResult;
                 return;
             }
-            // SA1 / SA2 are opt-in — only copy if the caller passed
-            // a non-NULL sink. A faulting write here mirrors the
-            // pfn/data failure semantics: surface kBadResult so the
-            // caller doesn't loop forever on a half-delivered APC.
-            if (user_arg1_out != 0)
-            {
-                if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_arg1_out), &arg1, sizeof(arg1)))
-                {
-                    frame->rax = kBadResult;
-                    return;
-                }
-            }
-            if (user_arg2_out != 0)
-            {
-                if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_arg2_out), &arg2, sizeof(arg2)))
-                {
-                    frame->rax = kBadResult;
-                    return;
-                }
-            }
-            frame->rax = 1;
-            return;
         }
+        if (user_arg2_out != 0)
+        {
+            if (!::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_arg2_out), &arg2, sizeof(arg2)))
+            {
+                frame->rax = kBadResult;
+                return;
+            }
+        }
+        frame->rax = 1;
+        return;
     }
 
     // Empty queue.

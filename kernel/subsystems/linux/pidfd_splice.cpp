@@ -26,6 +26,7 @@
  */
 
 #include "subsystems/linux/syscall_internal.h"
+#include "subsystems/linux/signal_deliver.h"
 
 #include "arch/x86_64/serial.h"
 #include "ipc/handle_table.h"
@@ -304,31 +305,63 @@ i64 DoPidfdGetfd(u64 pidfd, u64 target_fd, u64 flags)
 //     PipeRead, which is the practical "blocking" mode anyway).
 //   - splice with explicit offsets (for file ends only — fails
 //     -EINVAL with pipe ends as Linux does).
+namespace
+{
+
+struct ScopedLinuxFdAcquired
+{
+    core::LinuxFdAcquired* acquired;
+
+    explicit ScopedLinuxFdAcquired(core::LinuxFdAcquired* value) : acquired(value) {}
+
+    ~ScopedLinuxFdAcquired()
+    {
+        if (acquired != nullptr)
+            core::LinuxFdAcquiredRelease(acquired);
+    }
+
+    ScopedLinuxFdAcquired(const ScopedLinuxFdAcquired&) = delete;
+    ScopedLinuxFdAcquired& operator=(const ScopedLinuxFdAcquired&) = delete;
+};
+
+} // namespace
+
 i64 DoSplice(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u64 len, u64 flags)
 {
     (void)flags;
     core::Process* p = core::CurrentProcess();
-    if (p == nullptr || fd_in >= 16 || fd_out >= 16)
+    if (p == nullptr || fd_in >= kLinuxFdCap || fd_out >= kLinuxFdCap)
         return kEBADF;
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
-    fd_in = util::MaskedIndex(fd_in, 16);
-    fd_out = util::MaskedIndex(fd_out, 16);
-    if (p->linux_fds[fd_in].state == 0 || p->linux_fds[fd_out].state == 0)
+    fd_in = util::MaskedIndex(fd_in, kLinuxFdCap);
+    fd_out = util::MaskedIndex(fd_out, kLinuxFdCap);
+    // Retain both descriptor generations via LinuxFdAcquire so a concurrent
+    // CLONE_THREAD close(2) cannot retire or recycle either pipe slot across
+    // the blocking PipeSpliceFromPipe call.
+    core::LinuxFdAcquired in_acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_in), 0, &in_acquired))
         return kEBADF;
+    ScopedLinuxFdAcquired in_guard{&in_acquired};
+
+    core::LinuxFdAcquired out_acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_out), 0, &out_acquired))
+        return kEBADF;
+    ScopedLinuxFdAcquired out_guard{&out_acquired};
+
     if (len == 0)
         return 0;
     // pipe→pipe fast path: source is a pipe-read end (state 3),
     // destination is a pipe-write end (state 4). Linux requires
     // pipes don't take an offset — non-null user_off_* with a pipe
     // is -ESPIPE.
-    const u32 in_state = p->linux_fds[fd_in].state;
-    const u32 out_state = p->linux_fds[fd_out].state;
+    const u32 in_state = in_acquired.snapshot.state;
+    const u32 out_state = out_acquired.snapshot.state;
     if (in_state == 3 && out_state == 4)
     {
         if (user_off_in != 0 || user_off_out != 0)
-            return -29; // -ESPIPE
-        const u32 src_idx = p->linux_fds[fd_in].first_cluster;
-        const u32 dst_idx = p->linux_fds[fd_out].first_cluster;
+            return kESPIPE; // -ESPIPE
+        const u32 src_idx = in_acquired.snapshot.first_cluster;
+        const u32 dst_idx = out_acquired.snapshot.first_cluster;
         return ::duetos::ipc::PipeSpliceFromPipe(dst_idx, src_idx, len);
     }
     // file ↔ pipe paths — sub-GAP. Library fallbacks catch
@@ -340,53 +373,79 @@ i64 DoTee(u64 fd_in, u64 fd_out, u64 len, u64 flags)
 {
     (void)flags;
     core::Process* p = core::CurrentProcess();
-    if (p == nullptr || fd_in >= 16 || fd_out >= 16)
+    if (p == nullptr || fd_in >= kLinuxFdCap || fd_out >= kLinuxFdCap)
         return kEBADF;
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
-    fd_in = util::MaskedIndex(fd_in, 16);
-    fd_out = util::MaskedIndex(fd_out, 16);
+    fd_in = util::MaskedIndex(fd_in, kLinuxFdCap);
+    fd_out = util::MaskedIndex(fd_out, kLinuxFdCap);
+    core::LinuxFdAcquired in_acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_in), 0, &in_acquired))
+        return kEBADF;
+    ScopedLinuxFdAcquired in_guard{&in_acquired};
+
+    core::LinuxFdAcquired out_acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd_out), 0, &out_acquired))
+        return kEBADF;
+    ScopedLinuxFdAcquired out_guard{&out_acquired};
+
     // tee requires both ends to be pipes per Linux. Source is the
     // read end (state 3), destination is the write end (state 4).
-    if (p->linux_fds[fd_in].state != 3 || p->linux_fds[fd_out].state != 4)
+    if (in_acquired.snapshot.state != 3 || out_acquired.snapshot.state != 4)
         return kEINVAL;
     if (len == 0)
         return 0;
-    const u32 src_idx = p->linux_fds[fd_in].first_cluster;
-    const u32 dst_idx = p->linux_fds[fd_out].first_cluster;
+    const u32 src_idx = in_acquired.snapshot.first_cluster;
+    const u32 dst_idx = out_acquired.snapshot.first_cluster;
     return ::duetos::ipc::PipeTeeFromPipe(dst_idx, src_idx, len);
 }
 
 i64 DoVmsplice(u64 fd, u64 user_iov, u64 nr_segs, u64 flags)
 {
     (void)flags;
+    if (nr_segs > kLinuxVmspliceMaxSegs)
+        return kEINVAL;
     core::Process* p = core::CurrentProcess();
-    if (p == nullptr || fd >= 16)
+    if (p == nullptr || fd >= kLinuxFdCap)
         return kEBADF;
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
-    fd = util::MaskedIndex(fd, 16);
-    // vmsplice writes iovec → pipe. v0 collapses to "iterate the
-    // iovec and PipeWrite each segment." iovec layout: u64 base +
-    // u64 len repeated nr_segs times.
-    if (p->linux_fds[fd].state != 4)
+    fd = util::MaskedIndex(fd, kLinuxFdCap);
+    // vmsplice writes iovec → pipe. Retain the descriptor generation across
+    // every segment copy + PipeWrite so concurrent close(2) cannot recycle
+    // the underlying pipe pool index mid-transfer.
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 4, &acquired))
         return kEBADF;
-    const u32 pidx = p->linux_fds[fd].first_cluster;
+    ScopedLinuxFdAcquired guard{&acquired};
+    const u32 pidx = acquired.snapshot.first_cluster;
     u64 total = 0;
     for (u64 i = 0; i < nr_segs; ++i)
     {
+        u64 iov_va = 0;
+        if (!LinuxVmspliceIovAddress(user_iov, i, nr_segs, &iov_va))
+            return (total > 0) ? static_cast<i64>(total) : kEFAULT;
         u64 iov[2];
-        if (!mm::CopyFromUser(iov, reinterpret_cast<const void*>(user_iov + i * 16), sizeof(iov)))
-            return kEFAULT;
+        if (!mm::CopyFromUser(iov, reinterpret_cast<const void*>(iov_va), sizeof(iov)))
+            return (total > 0) ? static_cast<i64>(total) : kEFAULT;
         const u64 base = iov[0];
         u64 segment_len = iov[1];
+        if (segment_len > 0 && (!LinuxIsCanonicalUserVa(base) || segment_len > kLinuxUserHalfLimit - base))
+            return (total > 0) ? static_cast<i64>(total) : kEFAULT;
+        u64 seg_off = 0;
         while (segment_len > 0)
         {
-            const i64 wrote = ::duetos::ipc::PipeWrite(pidx, base + (iov[1] - segment_len), segment_len);
+            const u64 chunk = LinuxVmspliceClampChunk(total, segment_len);
+            if (chunk == 0)
+                return static_cast<i64>(total);
+            const i64 wrote = ::duetos::ipc::PipeWrite(pidx, base + seg_off, chunk);
             if (wrote < 0)
                 return (total > 0) ? static_cast<i64>(total) : wrote;
             if (wrote == 0)
                 return static_cast<i64>(total);
             total += static_cast<u64>(wrote);
+            seg_off += static_cast<u64>(wrote);
             segment_len -= static_cast<u64>(wrote);
+            if (total >= kLinuxVmspliceMaxBytes)
+                return static_cast<i64>(total);
         }
     }
     return static_cast<i64>(total);

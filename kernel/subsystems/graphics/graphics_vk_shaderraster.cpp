@@ -126,7 +126,7 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
     if (vs == nullptr || vb == nullptr || pos_out == nullptr)
         return false;
     const u64 base = static_cast<u64>(vertex_index) * stride;
-    if (base + stride > vb_size)
+    if (stride > vb_size || base > vb_size - stride)
         return false;
     spirv::ResetIO(vs);
 
@@ -136,7 +136,7 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
         // fetch each entry from its declared (binding, offset).
         // Now honours multi-binding: each attribute can reference
         // a different VkBuffer via its `binding` field; the
-        // per-binding slots in RasterState provide the buffer
+        // per-binding slots in RasterState provide the buffe
         // pointers.
         (void)vb;
         (void)vb_size;
@@ -170,18 +170,18 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
             }
             if (vb_handle == 0 || !HandleInRange(vb_handle, kBufferBase))
                 continue;
-            const u32 bslot = SlotOf(vb_handle, kBufferBase);
-            if (!PoolIsLive(g_buffer_pool, bslot))
+            BufferRecord brec{};
+            if (!SnapshotBufferRecord(vb_handle, CurrentOwnerPid(), &brec) || brec.backing == nullptr)
                 continue;
-            const BufferRecord& brec = g_buffer_data[bslot];
-            if (brec.backing == nullptr)
+            if (vb_off > brec.size)
                 continue;
-            const u8* buf_base = static_cast<const u8*>(brec.backing) + brec.backing_offset + vb_off;
-            const u64 buf_size = (brec.size > vb_off) ? brec.size - vb_off : 0u;
+            const u8* buf_base = static_cast<const u8*>(brec.backing) + vb_off;
+            const u64 buf_size = brec.size - vb_off;
             const u64 vbase = static_cast<u64>(vertex_index) * b_stride;
-            const u64 off = vbase + a.offset_bytes;
-            if (off + a.byte_size > buf_size)
+            if (a.byte_size > buf_size || a.offset_bytes > buf_size - a.byte_size ||
+                vbase > buf_size - a.byte_size - a.offset_bytes)
                 continue;
+            const u64 off = vbase + a.offset_bytes;
             (void)spirv::WriteInputLocation(vs, a.location, buf_base + off, a.byte_size);
         }
     }
@@ -190,10 +190,10 @@ bool RunVertexShader(spirv::Program* vs, const u8* vb, u64 vb_size, u64 stride, 
         // Fallback canonical layout: Location N at offset N * 16.
         for (u32 loc = 0; loc < 4; ++loc)
         {
-            const u64 off = base + static_cast<u64>(loc) * 16u;
-            if (off + 16u > vb_size)
+            const u64 attr_off = static_cast<u64>(loc) * 16u;
+            if (16u > vb_size || base > vb_size - 16u || attr_off > vb_size - 16u - base)
                 break;
-            (void)spirv::WriteInputLocation(vs, loc, vb + off, 16u);
+            (void)spirv::WriteInputLocation(vs, loc, vb + base + attr_off, 16u);
         }
     }
     // BuiltIn VertexIndex.
@@ -288,7 +288,7 @@ Sf32 BaryLerp(Sf32 a, Sf32 b, Sf32 c, Sf32 w0, Sf32 w1, Sf32 w2)
 // Convert a vec4 clip-space position into pixel coordinates by
 // applying the standard NDC -> viewport mapping. Returns false if
 // the position is degenerate (w == 0) or behind the eye. v1 uses
-// the full framebuffer as the viewport — no glViewport / scissor
+// the full framebuffer as the viewport — no glViewport / scisso
 // shrinking yet on this path.
 bool ClipToPixel(const u32 pos_bits[4], u32 fb_w, u32 fb_h, i32* px_out, i32* py_out)
 {
@@ -399,7 +399,7 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
     }
 
     // Perspective-correct interpolation precompute. When
-    // `inv_w_per_vertex_bits` is non-null, the rasterizer
+    // `inv_w_per_vertex_bits` is non-null, the rasterize
     // divides each varying by its vertex's w at vertex-fetch time
     // (here, just once before the per-pixel loop), interpolates
     // those `v/w` values linearly, interpolates `1/w` linearly,
@@ -503,7 +503,7 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
             // magnitudes opposite each vertex sum to |area2|; dividing
             // gives weights in [0, 1] that interpolate v0->v1->v2.
             // For a CW triangle the sign flips but the magnitudes are
-            // still correct; |w_i| / |area2| is the right weight either
+            // still correct; |w_i| / |area2| is the right weight eithe
             // way.
             const u64 aw0 = (w0 < 0) ? static_cast<u64>(-w0) : static_cast<u64>(w0);
             const u64 aw1 = (w1 < 0) ? static_cast<u64>(-w1) : static_cast<u64>(w1);
@@ -515,7 +515,7 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
             // Perspective-correct path: interpolate v/w by bary
             // weights, also interpolate 1/w, then per-pixel divide
             // to recover v. Mathematically equivalent to the
-            // textbook formula, packaged for a single Sf32Div per
+            // textbook formula, packaged for a single Sf32Div pe
             // pixel (which is the slow op).
             if (persp)
             {
@@ -595,17 +595,12 @@ bool ResolveExtent(const RasterState& st, u32* w, u32* h)
 
 bool ResolveVertexBuffer(const RasterState& st, const u8** base, u64* size)
 {
-    if (st.vertex_buffer == 0 || !HandleInRange(st.vertex_buffer, kBufferBase))
-        return false;
-    const u32 slot = SlotOf(st.vertex_buffer, kBufferBase);
-    if (!PoolIsLive(g_buffer_pool, slot))
-        return false;
-    const BufferRecord& vb = g_buffer_data[slot];
-    if (vb.backing == nullptr)
+    BufferRecord vb{};
+    if (!SnapshotBufferRecord(st.vertex_buffer, CurrentOwnerPid(), &vb) || vb.backing == nullptr)
         return false;
     if (st.vertex_offset >= vb.size)
         return false;
-    const auto* p = static_cast<const u8*>(vb.backing) + vb.backing_offset + st.vertex_offset;
+    const auto* p = static_cast<const u8*>(vb.backing) + st.vertex_offset;
     *base = p;
     *size = vb.size - st.vertex_offset;
     return true;
@@ -617,16 +612,23 @@ bool ResolveVertexBuffer(const RasterState& st, const u8** base, u64* size)
 // Public surface used by the executor + the cmd-buffer replay.
 // --------------------------------------------------------------
 
-bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
+namespace
 {
-    if (resource_handle == 0)
+bool ResolveImageRecordSnapshot(u64 resource_handle, ImageRecord* out)
+{
+    if (out == nullptr || resource_handle == 0)
         return false;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     VkImage img = 0;
     if (HandleInRange(resource_handle, kImageViewBase))
     {
         const u32 slot = SlotOf(resource_handle, kImageViewBase);
-        if (!PoolIsLive(g_imageview_pool, slot))
+        if (!PoolIsLiveForCaller(g_imageview_pool, slot, caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
             return false;
+        }
         img = g_imageview_data[slot].image;
     }
     else if (HandleInRange(resource_handle, kImageBase))
@@ -635,14 +637,31 @@ bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
     }
     else
     {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return false;
     }
     if (!HandleInRange(img, kImageBase))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return false;
+    }
     const u32 islot = SlotOf(img, kImageBase);
-    if (!PoolIsLive(g_image_pool, islot))
+    if (!PoolIsLiveForCaller(g_image_pool, islot, caller))
+    {
+        sync::SpinLockRelease(g_vk_lock, flags);
         return false;
-    const ImageRecord& rec = g_image_data[islot];
+    }
+    *out = g_image_data[islot];
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return true;
+}
+} // namespace
+
+bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
+{
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
+        return false;
     if (out_w)
         *out_w = rec.extent.width;
     if (out_h)
@@ -651,48 +670,6 @@ bool QueryImageSize(u64 resource_handle, u32* out_w, u32* out_h, u32* out_d)
         *out_d = rec.extent.depth;
     return true;
 }
-
-// Resolve a descriptor handle (VkImage or VkImageView) to the
-// underlying ImageRecord, returning nullptr on any lookup failure.
-// Both SampleImageRgba8 (filtered sampling) and FetchTexelBgra8 /
-// WriteTexelBgra8 (unfiltered storage-image access) share this.
-namespace
-{
-const ImageRecord* ResolveImageRecord(u64 resource_handle)
-{
-    if (resource_handle == 0)
-        return nullptr;
-    VkImage img = 0;
-    if (HandleInRange(resource_handle, kImageViewBase))
-    {
-        const u32 slot = SlotOf(resource_handle, kImageViewBase);
-        if (!PoolIsLive(g_imageview_pool, slot))
-            return nullptr;
-        img = g_imageview_data[slot].image;
-    }
-    else if (HandleInRange(resource_handle, kImageBase))
-    {
-        img = resource_handle;
-    }
-    else
-    {
-        return nullptr;
-    }
-    if (!HandleInRange(img, kImageBase))
-        return nullptr;
-    const u32 islot = SlotOf(img, kImageBase);
-    if (!PoolIsLive(g_image_pool, islot))
-        return nullptr;
-    return &g_image_data[islot];
-}
-ImageRecord* ResolveImageRecordMut(u64 resource_handle)
-{
-    // const_cast is fine: ResolveImageRecord only inspects pool
-    // bookkeeping. The caller takes responsibility for not racing
-    // against another mutator under the storage-image write lock.
-    return const_cast<ImageRecord*>(ResolveImageRecord(resource_handle));
-}
-} // namespace
 
 u32 BytesPerTexelForFormat(u32 format)
 {
@@ -791,21 +768,19 @@ void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
     out[1] = Sf32ToBits(Sf32Zero());
     out[2] = Sf32ToBits(Sf32Zero());
     out[3] = Sf32ToBits(Sf32One());
-    const ImageRecord* rec = ResolveImageRecord(resource_handle);
-    if (rec == nullptr || rec->backing == nullptr || rec->extent.width == 0 || rec->extent.height == 0)
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
+        rec.extent.height == 0)
         return;
-    if (x >= rec->extent.width || y >= rec->extent.height)
+    if (x >= rec.extent.width || y >= rec.extent.height)
         return;
-    const u32 bpt = BytesPerTexelForFormat(rec->format);
-    const u64 off = (static_cast<u64>(y) * rec->extent.width + x) * bpt;
-    const u8* p = static_cast<const u8*>(rec->backing) + off;
-    switch (rec->format)
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
+    const u8* p = static_cast<const u8*>(rec.backing) + off;
+    switch (rec.format)
     {
     case 0:
     case 1:
-        // Backing byte order is [R, G, B, A] regardless of the
-        // Vulkan enum name (the on-disk layout matches what
-        // SampleImageRgba8 expects).
         out[0] = Sf32ToBits(U8ToSf32Unorm(p[0]));
         out[1] = Sf32ToBits(U8ToSf32Unorm(p[1]));
         out[2] = Sf32ToBits(U8ToSf32Unorm(p[2]));
@@ -825,9 +800,6 @@ void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
         break;
     }
     case 5:
-        // Raw f32 round-trip — backing carries the Sf32 bit
-        // pattern in little-endian order; the executor's Sf32
-        // helpers operate on the same u32 bit pattern.
         out[0] = LeU32FromBytes(p + 0);
         out[1] = LeU32FromBytes(p + 4);
         out[2] = LeU32FromBytes(p + 8);
@@ -840,15 +812,16 @@ void FetchTexel(u64 resource_handle, u32 x, u32 y, u32 out[4])
 
 void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in[4])
 {
-    ImageRecord* rec = ResolveImageRecordMut(resource_handle);
-    if (rec == nullptr || rec->backing == nullptr || rec->extent.width == 0 || rec->extent.height == 0)
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
+        rec.extent.height == 0)
         return;
-    if (x >= rec->extent.width || y >= rec->extent.height)
+    if (x >= rec.extent.width || y >= rec.extent.height)
         return;
-    const u32 bpt = BytesPerTexelForFormat(rec->format);
-    const u64 off = (static_cast<u64>(y) * rec->extent.width + x) * bpt;
-    u8* p = static_cast<u8*>(rec->backing) + off;
-    switch (rec->format)
+    const u32 bpt = BytesPerTexelForFormat(rec.format);
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * bpt;
+    u8* p = static_cast<u8*>(rec.backing) + off;
+    switch (rec.format)
     {
     case 0:
     case 1:
@@ -884,33 +857,32 @@ void WriteTexel(u64 resource_handle, u32 x, u32 y, const u32 in[4])
 
 u32 FetchTexelBgra8(u64 resource_handle, u32 x, u32 y)
 {
-    const ImageRecord* rec = ResolveImageRecord(resource_handle);
-    if (rec == nullptr || rec->backing == nullptr || rec->extent.width == 0 || rec->extent.height == 0)
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
+        rec.extent.height == 0)
         return 0x00000000u;
-    if (x >= rec->extent.width || y >= rec->extent.height)
+    if (BytesPerTexelForFormat(rec.format) < 4u)
         return 0x00000000u;
-    const u64 off = (static_cast<u64>(y) * rec->extent.width + x) * 4u;
-    const u8* p = static_cast<const u8*>(rec->backing) + off;
-    // Match `SampleImageRgba8`'s convention: backing byte order is
-    // [R, G, B, A]; returned packed word is 0xAARRGGBB. The
-    // function is named "Bgra8" because the Vulkan format enum it
-    // serves is `VK_FORMAT_B8G8R8A8_UNORM`; the on-disk byte order
-    // is DuetOS's internal-RGBA8 layout regardless.
+    if (x >= rec.extent.width || y >= rec.extent.height)
+        return 0x00000000u;
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * 4u;
+    const u8* p = static_cast<const u8*>(rec.backing) + off;
     return (static_cast<u32>(p[3]) << 24) | (static_cast<u32>(p[0]) << 16) | (static_cast<u32>(p[1]) << 8) |
            static_cast<u32>(p[2]);
 }
 
 void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb)
 {
-    ImageRecord* rec = ResolveImageRecordMut(resource_handle);
-    if (rec == nullptr || rec->backing == nullptr || rec->extent.width == 0 || rec->extent.height == 0)
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec) || rec.backing == nullptr || rec.extent.width == 0 ||
+        rec.extent.height == 0)
         return;
-    if (x >= rec->extent.width || y >= rec->extent.height)
+    if (BytesPerTexelForFormat(rec.format) < 4u)
         return;
-    const u64 off = (static_cast<u64>(y) * rec->extent.width + x) * 4u;
-    u8* p = static_cast<u8*>(rec->backing) + off;
-    // Inverse of FetchTexelBgra8: argb=0xAARRGGBB packs into
-    // backing bytes [R, G, B, A].
+    if (x >= rec.extent.width || y >= rec.extent.height)
+        return;
+    const u64 off = (static_cast<u64>(y) * rec.extent.width + x) * 4u;
+    u8* p = static_cast<u8*>(rec.backing) + off;
     p[0] = static_cast<u8>((argb >> 16) & 0xFFu); // R
     p[1] = static_cast<u8>((argb >> 8) & 0xFFu);  // G
     p[2] = static_cast<u8>(argb & 0xFFu);         // B
@@ -920,33 +892,11 @@ void WriteTexelBgra8(u64 resource_handle, u32 x, u32 y, u32 argb)
 u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddressMode mode_u, SamplerAddressMode mode_v,
                      u8 filter)
 {
-    if (resource_handle == 0)
+    ImageRecord rec{};
+    if (!ResolveImageRecordSnapshot(resource_handle, &rec))
         return 0xFF000000u;
-    // The handle could be either a VkImage or a VkImageView.
-    // ImageView -> Image first; Image is what carries the backing.
-    VkImage img = 0;
-    if (HandleInRange(resource_handle, kImageViewBase))
-    {
-        const u32 slot = SlotOf(resource_handle, kImageViewBase);
-        if (!PoolIsLive(g_imageview_pool, slot))
-            return 0xFF000000u;
-        img = g_imageview_data[slot].image;
-    }
-    else if (HandleInRange(resource_handle, kImageBase))
-    {
-        img = resource_handle;
-    }
-    else
-    {
-        return 0xFF000000u;
-    }
-    if (!HandleInRange(img, kImageBase))
-        return 0xFF000000u;
-    const u32 islot = SlotOf(img, kImageBase);
-    if (!PoolIsLive(g_image_pool, islot))
-        return 0xFF000000u;
-    const ImageRecord& rec = g_image_data[islot];
-    if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0)
+    if (rec.backing == nullptr || rec.extent.width == 0 || rec.extent.height == 0 ||
+        BytesPerTexelForFormat(rec.format) < 4u)
         return 0xFF000000u;
     using ::duetos::core::Sf32;
     using ::duetos::core::Sf32Clamp;
@@ -958,7 +908,7 @@ u32 SampleImageRgba8(u64 resource_handle, u32 u_bits, u32 v_bits, SamplerAddress
     using ::duetos::core::Sf32Zero;
 
     // ClampToBorder is checked per-axis: only the axes whose
-    // mode is ClampToBorder return the border colour when their
+    // mode is ClampToBorder return the border colour when thei
     // UV component falls outside [0, 1]. A mixed sampler such as
     // (REPEAT_U, BORDER_V) correctly produces tiled-X /
     // border-stamped-Y output instead of border-everywhere. v0's
@@ -1092,10 +1042,14 @@ spirv::Program* ShaderProgram(VkShaderModule shader)
 {
     if (shader == 0 || !HandleInRange(shader, kShaderBase))
         return nullptr;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(shader, kShaderBase);
-    if (!PoolIsLive(g_shader_pool, slot))
-        return nullptr;
-    return g_shader_data[slot].spirv_program;
+    spirv::Program* prog = nullptr;
+    if (PoolIsLiveForCaller(g_shader_pool, slot, caller) && !g_shader_data[slot].pending_destroy)
+        prog = g_shader_data[slot].spirv_program;
+    sync::SpinLockRelease(g_vk_lock, flags);
+    return prog;
 }
 
 PipelineShaders PipelineShaderHandles(VkPipeline pipe)
@@ -1103,19 +1057,25 @@ PipelineShaders PipelineShaderHandles(VkPipeline pipe)
     PipelineShaders out{};
     if (pipe == 0 || !HandleInRange(pipe, kPipelineBase))
         return out;
+    const u64 caller = CurrentOwnerPid();
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(pipe, kPipelineBase);
-    if (!PoolIsLive(g_pipeline_pool, slot))
-        return out;
-    out.vs = g_pipeline_data[slot].vertex_shader;
-    out.fs = g_pipeline_data[slot].fragment_shader;
+    if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    {
+        out.vs = g_pipeline_data[slot].vertex_shader;
+        out.fs = g_pipeline_data[slot].fragment_shader;
+    }
+    sync::SpinLockRelease(g_vk_lock, flags);
     return out;
 }
 
 bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_count)
 {
-    if (st.bound_pipeline == 0)
+    if (st.bound_pipeline == 0 || !HandleInRange(st.bound_pipeline, kPipelineBase))
     {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_shader_raster_draws_skipped;
+        sync::SpinLockRelease(g_vk_lock, flags);
         return false;
     }
     const PipelineShaders ps = PipelineShaderHandles(st.bound_pipeline);
@@ -1123,31 +1083,45 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     spirv::Program* fs = ShaderProgram(ps.fs);
     if (vs == nullptr || fs == nullptr)
     {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         ++g_shader_raster_draws_skipped;
+        sync::SpinLockRelease(g_vk_lock, flags);
         return false;
     }
-    const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
-    const PipelineRecord* pipe_rec = PoolIsLive(g_pipeline_pool, pslot) ? &g_pipeline_data[pslot] : nullptr;
-
-    // Hand the bound descriptor set's bindings to the SPIR-V
-    // program's descriptor table so OpImageSample / Load on
-    // descriptor-set resources resolves to a real handle. v0
-    // routes every binding into set 0 (since the executor only
-    // looks at descriptor_bindings[0][*]); future slices can
-    // walk multiple sets when the executor distinguishes them.
-    if (st.bound_descriptor_set != 0 && HandleInRange(st.bound_descriptor_set, kDescSetBase))
+    const u64 caller = CurrentOwnerPid();
+    PipelineRecord pipe_copy{};
+    bool has_pipe = false;
+    DescriptorSetRecord dsr_copy{};
+    bool has_ds = false;
     {
-        const u32 dsslot = SlotOf(st.bound_descriptor_set, kDescSetBase);
-        if (PoolIsLive(g_desc_set_pool, dsslot))
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
+        if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
         {
-            const DescriptorSetRecord& dsr = g_desc_set_data[dsslot];
-            for (u32 b = 0; b < kMaxDescriptorBindings && b < spirv::Program::kMaxBindingsPerSet; ++b)
+            pipe_copy = g_pipeline_data[pslot];
+            has_pipe = true;
+        }
+        if (st.bound_descriptor_set != 0 && HandleInRange(st.bound_descriptor_set, kDescSetBase))
+        {
+            const u32 dsslot = SlotOf(st.bound_descriptor_set, kDescSetBase);
+            if (PoolIsLiveForCaller(g_desc_set_pool, dsslot, caller))
             {
-                spirv::BindDescriptor(vs, 0, b, dsr.bindings[b].handle);
-                spirv::BindDescriptor(fs, 0, b, dsr.bindings[b].handle);
-                spirv::BindSampler(vs, 0, b, dsr.bindings[b].sampler_handle);
-                spirv::BindSampler(fs, 0, b, dsr.bindings[b].sampler_handle);
+                dsr_copy = g_desc_set_data[dsslot];
+                has_ds = true;
             }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    const PipelineRecord* pipe_rec = has_pipe ? &pipe_copy : nullptr;
+
+    if (has_ds)
+    {
+        for (u32 b = 0; b < kMaxDescriptorBindings && b < spirv::Program::kMaxBindingsPerSet; ++b)
+        {
+            spirv::BindDescriptor(vs, 0, b, dsr_copy.bindings[b].handle);
+            spirv::BindDescriptor(fs, 0, b, dsr_copy.bindings[b].handle);
+            spirv::BindSampler(vs, 0, b, dsr_copy.bindings[b].sampler_handle);
+            spirv::BindSampler(fs, 0, b, dsr_copy.bindings[b].sampler_handle);
         }
     }
     u32 fb_w = 0, fb_h = 0;
@@ -1158,7 +1132,7 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
     if (!ResolveVertexBuffer(st, &vb_base, &vb_size))
         return false;
 
-    // v1 vertex stride: 16 bytes per Location, one Location per
+    // v1 vertex stride: 16 bytes per Location, one Location pe
     // vertex (caller's vertex buffer carries `position` only).
     const u64 stride = 16;
 
@@ -1172,7 +1146,7 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         return false;
     const u32 tri_count = vertex_count / 3u;
 
-    // Per-vertex varying snapshots: kMaxVaryings entries per
+    // Per-vertex varying snapshots: kMaxVaryings entries pe
     // vertex, 3 vertices per triangle. Packed `[vert][var]` so a
     // single base + (vert * varying_n + var) addresses the right
     // entry inside PaintTriangle's interpolation loop.
@@ -1215,7 +1189,7 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
                 packed[v * vary_n_use + i] = vary[v * kMaxVaryings + i];
         // Compute 1/w per vertex for perspective-correct
         // interpolation. pos[v][3] is gl_Position.w from the VS.
-        // If any w is non-positive (orthographic projection or
+        // If any w is non-positive (orthographic projection o
         // a degenerate output), skip the perspective path —
         // affine interpolation handles those cases without
         // introducing artefacts.
@@ -1242,7 +1216,11 @@ bool ShaderRasterizeDraw(const RasterState& st, u32 first_vertex, u32 vertex_cou
         PaintTriangle(px[0], py[0], px[1], py[1], px[2], py[2], fs, fb_w, fb_h, packed, vary_n_use,
                       ortho ? nullptr : inv_w_bits, ortho ? nullptr : z_bits);
     }
-    ++g_shader_raster_draws_painted;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        ++g_shader_raster_draws_painted;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
     return true;
 }
 
@@ -1252,15 +1230,19 @@ bool ShaderDispatchCompute(const RasterState& st, u32 group_count_x, u32 group_c
         return false;
     if (group_count_x == 0 || group_count_y == 0 || group_count_z == 0)
         return false;
-    // Look up the compute pipeline's CS shader. PipelineShaderHandles
-    // returns (vs, fs); compute pipelines stash their CS in
-    // g_pipeline_data[slot].compute_shader, so fetch directly.
     if (!HandleInRange(st.bound_pipeline, kPipelineBase))
         return false;
-    const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
-    if (!PoolIsLive(g_pipeline_pool, pslot))
+    const u64 caller = CurrentOwnerPid();
+    VkShaderModule cs_handle = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 pslot = SlotOf(st.bound_pipeline, kPipelineBase);
+        if (PoolIsLiveForCaller(g_pipeline_pool, pslot, caller))
+            cs_handle = g_pipeline_data[pslot].compute_shader;
+        sync::SpinLockRelease(g_vk_lock, flags);
+    }
+    if (cs_handle == 0)
         return false;
-    const VkShaderModule cs_handle = g_pipeline_data[pslot].compute_shader;
     spirv::Program* cs = ShaderProgram(cs_handle);
     if (cs == nullptr)
         return false;

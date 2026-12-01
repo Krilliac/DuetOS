@@ -771,7 +771,13 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
             matched = i;
             ++g_rules[i].hits;
             verdict = g_rules[i].action;
-            if (verdict == Action::Deny)
+            if (verdict == Action::Allow && dir == Direction::Egress)
+            {
+                // Explicitly allowed egress must also register conntrack so its
+                // return traffic is accepted under default-deny ingress.
+                ConntrackInsertOrRefreshLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
+            }
+            else if (verdict == Action::Deny)
             {
                 if (dir == Direction::Ingress)
                     ++g_stats.ingress_denied;
@@ -786,12 +792,12 @@ Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address ds
 
     if (!explicit_match)
     {
-        // Egress that no explicit rule matched registers a conntrack entry so
-        // the corresponding inbound reply is recognised under default-deny.
-        if (dir == Direction::Egress)
+        verdict = dir == Direction::Ingress ? g_default_in : g_default_out;
+        // Register conntrack ONLY for ALLOWED egress — never punch an ingress
+        // pinhole for an outbound packet that default-deny egress rejected.
+        if (dir == Direction::Egress && verdict == Action::Allow)
             ConntrackInsertOrRefreshLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now);
 
-        verdict = dir == Direction::Ingress ? g_default_in : g_default_out;
         if (dir == Direction::Ingress && verdict == Action::Deny &&
             ConntrackLookupReverseLocked(proto, src_ip, src_port, dst_ip, dst_port, tcp_flags, now))
         {

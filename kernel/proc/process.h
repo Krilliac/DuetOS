@@ -717,6 +717,13 @@ struct Process
     static constexpr u64 kDllImageCap = 48;
     DllImage dll_images[kDllImageCap];
     u64 dll_image_count;
+    // Leaf lock protecting dll_images[]/dll_image_count against concurrent
+    // readers/writers. Acquire inside dll_load_lock (never hold across I/O,
+    // paging, KMalloc, or SerialWrite).
+    mutable sync::SpinLock dll_image_lock;
+    // Sleepable per-process mutex serializing concurrent runtime DLL loads
+    // (SYS_DLL_LOAD_FROM_PATH) and table queries against tentative SxS rows.
+    sched::Mutex dll_load_lock;
 
     // Side-by-side DLL search directory: where this process's own
     // image was read from on disk, so a DLL that ships beside the
@@ -1458,6 +1465,7 @@ struct Process
     // handler's return path is not.
     static constexpr u32 kLinuxSignalFrameDepth = 8;
     u64 linux_signal_frame_va[kLinuxSignalFrameDepth];
+    u64 linux_signal_frame_tid[kLinuxSignalFrameDepth];
     u32 linux_signal_frame_depth;
     // Wait queue for signalfd readers. LinuxSignalDeliver wakes
     // every reader after pushing a pending bit so a blocked

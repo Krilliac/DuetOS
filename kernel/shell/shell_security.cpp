@@ -80,6 +80,13 @@ inline void EnsureShellProcInitialized()
                                                  duetos::core::kTickBudgetTrusted, &g_shell_proc.authorization);
 }
 
+inline void ClearShellElevation()
+{
+    EnsureShellProcInitialized();
+    duetos::security::GraceCacheExpirePid(kShellPseudoPid);
+    duetos::core::ProcessCapsDisableMask(&g_shell_proc, duetos::core::CapSetTrusted().bits);
+}
+
 } // namespace
 
 bool RequireCap(::duetos::core::Cap cap, const char* cmd)
@@ -130,14 +137,21 @@ bool RequireCap(::duetos::core::Cap cap, const char* cmd)
 
 bool RequireAdmin(const char* cmd)
 {
-    // Legacy admin gate — coarse "you have admin authority"
-    // predicate kept for sites that don't have a cleaner per-cap
-    // mapping yet. Maps onto kCapFsWrite as the canonical
-    // "mutates persistent state" cap — root, developer roles
-    // both grant it; auditor / sandbox don't. Specific
-    // subcommands that have a cleaner cap (NetAdmin etc.) should
-    // call RequireCap directly with that cap instead.
-    return RequireCap(::duetos::core::kCapFsWrite, cmd);
+    // Explicit administrator-role gate. Must NOT delegate to kCapFsWrite:
+    // non-admin roles such as developer may elevate kCapFsWrite for builds
+    // without acquiring hardware/kernel/exec/account privileges.
+    if (AuthIsAdmin())
+        return true;
+
+    ShellSetExit(1);
+    ConsoleWrite("DENIED: ");
+    ConsoleWrite(cmd);
+    ConsoleWriteln(" REQUIRES ADMIN");
+    duetos::core::Log(LogLevel::Warn, "shell", "admin-gated command denied");
+    duetos::arch::SerialWrite("[shell] denied (non-admin): ");
+    duetos::arch::SerialWrite(cmd);
+    duetos::arch::SerialWrite("\n");
+    return false;
 }
 
 void CmdUsers()
@@ -298,6 +312,7 @@ void CmdPasswd(u32 argc, char** argv)
 
 void CmdLogout()
 {
+    ClearShellElevation();
     if (!AuthIsAuthenticated())
     {
         ConsoleWriteln("LOGOUT: NO ACTIVE SESSION");
@@ -324,6 +339,7 @@ void CmdSu(u32 argc, char** argv)
         ConsoleWriteln("SU: AUTHENTICATION FAILED");
         return;
     }
+    ClearShellElevation();
     ConsoleWrite("SU: SWITCHED TO ");
     ConsoleWriteln(argv[1]);
 }
@@ -340,6 +356,7 @@ void CmdLoginCmd(u32 argc, char** argv)
         ConsoleWriteln("LOGIN: AUTHENTICATION FAILED");
         return;
     }
+    ClearShellElevation();
     ConsoleWrite("LOGIN: WELCOME, ");
     ConsoleWriteln(argv[1]);
 }

@@ -12,6 +12,7 @@
 #include "diag/log_names.h"
 #include "diag/runtime_checker.h"
 #include "debug/probes.h"
+#include "drivers/video/cursor.h"
 #include "drivers/video/theme.h"
 #include "drivers/video/widget.h"
 #include "fs/file_route.h"
@@ -22,6 +23,7 @@
 #include "net/socket.h"
 #include "proc/job.h"
 #include "util/string.h"
+#include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/section.h"
@@ -522,6 +524,12 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->dll_images[i].has_exports = false;
     }
     p->dll_image_count = 0;
+    p->dll_image_lock = {};
+    p->dll_load_lock.owner = nullptr;
+    p->dll_load_lock.waiters.head = nullptr;
+    p->dll_load_lock.waiters.tail = nullptr;
+    p->dll_load_lock.class_id = sync::kLockClassUnclassified;
+    p->dll_load_lock.ownership_class = sched::Mutex::OwnershipClass::Internal;
     p->win32_heap_lock.owner = nullptr;
     p->win32_heap_lock.waiters.head = nullptr;
     p->win32_heap_lock.waiters.tail = nullptr;
@@ -1574,6 +1582,8 @@ bool ProcessHasBorrowedUserMappings(const Process* owner)
         if (owner->linux_shm_attaches[slot].in_use)
             return true;
     }
+    if (duetos::subsystems::graphics::VkHasBorrowedUserMappings(owner))
+        return true;
     return false;
 }
 
@@ -1993,6 +2003,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         {
             duetos::drivers::video::CompositorLock();
             const u32 reaped = duetos::drivers::video::WindowReapByOwner(p->pid);
+            (void)duetos::drivers::video::CursorReapByOwner(p->pid);
             if (reaped > 0)
             {
                 const duetos::drivers::video::Theme& theme = duetos::drivers::video::ThemeCurrent();
@@ -2008,9 +2019,12 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
         }
 
         // These helpers run outside the compositor lock. TrackPopup takes its
-        // own locks in tp_lock -> compositor order; GDI owns a separate pool.
+        // own locks in tp_lock -> compositor order; GDI and Vulkan each own
+        // separate pools. Reaping Vulkan before AddressSpaceRelease unmaps any
+        // borrowed user memory cleanly while p->as is still live.
         duetos::subsystems::win32::TrackPopupCancelByOwner(p->pid);
         duetos::subsystems::win32::GdiReapByOwner(p->pid);
+        (void)duetos::subsystems::graphics::VkReapByOwner(p->pid);
 
         arch::SerialLineGuard guard;
         arch::SerialWrite("[proc] destroy pid=");
@@ -2972,6 +2986,7 @@ u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
             tail[0] = '\0';
         }
     }
+    sync::SpinLockGuard guard(proc->dll_image_lock);
     for (u64 j = 0; j < proc->dll_image_count; ++j)
     {
         const DllImage& img = proc->dll_images[j];
@@ -3011,16 +3026,19 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
         return 0;
     }
     // Preloaded DLLs first — they carry an exact mapped extent.
-    for (u64 j = 0; j < proc->dll_image_count; ++j)
     {
-        const DllImage& img = proc->dll_images[j];
-        if (img.base_va == 0 || img.size == 0)
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        for (u64 j = 0; j < proc->dll_image_count; ++j)
         {
-            continue;
-        }
-        if (va >= img.base_va && va < img.base_va + img.size)
-        {
-            return img.base_va;
+            const DllImage& img = proc->dll_images[j];
+            if (img.base_va == 0 || img.size == 0)
+            {
+                continue;
+            }
+            if (va >= img.base_va && va < img.base_va + img.size)
+            {
+                return img.base_va;
+            }
         }
     }
     // EXE fallback: no SizeOfImage is recorded for the main image,
@@ -3039,20 +3057,29 @@ bool ProcessRegisterDllImage(Process* proc, const DllImage& image)
 {
     if (proc == nullptr)
         return false;
-    if (proc->dll_image_count >= Process::kDllImageCap)
+    bool full = false;
     {
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        if (proc->dll_image_count >= Process::kDllImageCap)
         {
-            arch::SerialLineGuard guard;
-            arch::SerialWrite("[proc] dll-table FULL pid=");
-            arch::SerialWriteHex(proc->pid);
-            arch::SerialWrite(" cap=");
-            arch::SerialWriteHex(Process::kDllImageCap);
-            arch::SerialWrite("\n");
+            full = true;
         }
+        else
+        {
+            proc->dll_images[proc->dll_image_count] = image;
+            ++proc->dll_image_count;
+        }
+    }
+    if (full)
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[proc] dll-table FULL pid=");
+        arch::SerialWriteHex(proc->pid);
+        arch::SerialWrite(" cap=");
+        arch::SerialWriteHex(Process::kDllImageCap);
+        arch::SerialWrite("\n");
         return false;
     }
-    proc->dll_images[proc->dll_image_count] = image;
-    ++proc->dll_image_count;
     return true;
 }
 
@@ -3060,6 +3087,7 @@ u64 ProcessResolveDllExport(const Process* proc, const char* dll_name, const cha
 {
     if (proc == nullptr || func_name == nullptr)
         return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
     for (u64 i = 0; i < proc->dll_image_count; ++i)
     {
         const DllImage& img = proc->dll_images[i];
@@ -3094,6 +3122,7 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
 {
     if (proc == nullptr || func_name == nullptr)
         return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
     for (u64 i = 0; i < proc->dll_image_count; ++i)
     {
         const DllImage& img = proc->dll_images[i];
@@ -4032,6 +4061,35 @@ void OfdReleaseLocked(u16 ofd)
 
 constexpr u64 kLinuxFdKFileRights =
     ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightTransfer | ::duetos::ipc::kHandleRightDestroy;
+// Owner-bound KFiles (e.g. DirSnapshot whose destroy callback touches raw
+// `Process* owner->win32_dirs[]`) MUST NEVER carry kHandleRightTransfer so
+// ServiceEndpointIngress / ObjectTransferExport cannot outlive `owner`.
+constexpr u64 kLinuxFdOwnerBoundKFileRights = ::duetos::ipc::kHandleRightDuplicate | ::duetos::ipc::kHandleRightDestroy;
+
+bool LinuxFdKFileIsOwnerBound(const ::duetos::ipc::KObject* obj)
+{
+    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
+        return false;
+    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
+    return kf->owner != nullptr || kf->kind == ::duetos::ipc::KFileKind::DirSnapshot;
+}
+
+u64 LinuxFdRightsForKFile(const ::duetos::ipc::KObject* obj)
+{
+    return LinuxFdKFileIsOwnerBound(obj) ? kLinuxFdOwnerBoundKFileRights : kLinuxFdKFileRights;
+}
+
+bool LinuxFdKFileAllowedInProcess(const ::duetos::ipc::KObject* obj, const Process* destination)
+{
+    if (obj == nullptr || obj->type != ::duetos::ipc::KObjectType::File)
+        return true;
+    const auto* kf = reinterpret_cast<const ::duetos::ipc::KFile*>(obj);
+    if (kf->owner != nullptr && kf->owner != destination)
+        return false;
+    if (kf->kind == ::duetos::ipc::KFileKind::DirSnapshot && kf->owner != destination)
+        return false;
+    return true;
+}
 
 bool LinuxFdNextGeneration(u32 generation, u32* next_out)
 {
@@ -4362,12 +4420,19 @@ i32 LinuxFdBindLowest(Process* p, u32 lo, LinuxFdPrepared* prepared, bool cloexe
             bool can_publish = true;
             if (prepared->kfile_ref != nullptr)
             {
-                auto inserted =
-                    ::duetos::ipc::HandleTableInsert(p->kobj_handles, prepared->kfile_ref, kLinuxFdKFileRights);
-                if (!inserted.has_value())
+                if (!LinuxFdKFileAllowedInProcess(prepared->kfile_ref, p))
+                {
                     can_publish = false;
+                }
                 else
-                    handle = inserted.value();
+                {
+                    auto inserted = ::duetos::ipc::HandleTableInsert(p->kobj_handles, prepared->kfile_ref,
+                                                                     LinuxFdRightsForKFile(prepared->kfile_ref));
+                    if (!inserted.has_value())
+                        can_publish = false;
+                    else
+                        handle = inserted.value();
+                }
             }
             if (can_publish)
             {
@@ -4452,8 +4517,13 @@ bool LinuxFdBindPairLowest(Process* p, u32 lo, LinuxFdPrepared* first, LinuxFdPr
             {
                 if (receipts[i]->kfile_ref == nullptr)
                     continue;
-                auto inserted =
-                    ::duetos::ipc::HandleTableInsert(p->kobj_handles, receipts[i]->kfile_ref, kLinuxFdKFileRights);
+                if (!LinuxFdKFileAllowedInProcess(receipts[i]->kfile_ref, p))
+                {
+                    handles_ready = false;
+                    break;
+                }
+                auto inserted = ::duetos::ipc::HandleTableInsert(p->kobj_handles, receipts[i]->kfile_ref,
+                                                                 LinuxFdRightsForKFile(receipts[i]->kfile_ref));
                 if (!inserted.has_value())
                 {
                     handles_ready = false;
@@ -4906,7 +4976,8 @@ void LinuxFdTransferRelease(LinuxFdTransfer* transfer)
 i32 LinuxFdImportLowest(Process* destination, u32 lo, LinuxFdTransfer* transfer, bool cloexec)
 {
     if (destination == nullptr || transfer == nullptr ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref))
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return -1;
 
     sync::SpinLockGuard guard(destination->linux_fd_lock);
@@ -4917,8 +4988,8 @@ i32 LinuxFdImportLowest(Process* destination, u32 lo, LinuxFdTransfer* transfer,
     ::duetos::ipc::Handle handle = ::duetos::ipc::kHandleInvalid;
     if (transfer->kfile_ref != nullptr)
     {
-        auto inserted =
-            ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref, kLinuxFdKFileRights);
+        auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                         LinuxFdRightsForKFile(transfer->kfile_ref));
         if (!inserted.has_value())
             return -1;
         handle = inserted.value();
@@ -4942,7 +5013,8 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 {
     if (destination == nullptr || transfer == nullptr || destination_fd >= kLinuxFdHardCap ||
         destination_fd >= LinuxFdEffectiveMaxLocal(destination) ||
-        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref))
+        !LinuxFdReceiptValid(transfer->snapshot, transfer->kfile_ref, transfer->owns_ofd_ref) ||
+        !LinuxFdKFileAllowedInProcess(transfer->kfile_ref, destination))
         return false;
 
     ::duetos::ipc::KObject* displaced_object = nullptr;
@@ -4958,9 +5030,9 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 
         if (slot.kf_handle != ::duetos::ipc::kHandleInvalid && transfer->kfile_ref != nullptr)
         {
-            auto replaced =
-                ::duetos::ipc::HandleTableAdoptReplace(destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
-                                                       kLinuxFdKFileRights, ::duetos::ipc::KObjectType::File);
+            auto replaced = ::duetos::ipc::HandleTableAdoptReplace(
+                destination->kobj_handles, slot.kf_handle, transfer->kfile_ref,
+                LinuxFdRightsForKFile(transfer->kfile_ref), ::duetos::ipc::KObjectType::File);
             if (!replaced.has_value())
                 return false;
             replacement_handle = replaced.value().handle;
@@ -4976,8 +5048,8 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
         }
         else if (transfer->kfile_ref != nullptr)
         {
-            auto inserted =
-                ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref, kLinuxFdKFileRights);
+            auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfer->kfile_ref,
+                                                             LinuxFdRightsForKFile(transfer->kfile_ref));
             if (!inserted.has_value())
                 return false;
             replacement_handle = inserted.value();
@@ -5080,7 +5152,8 @@ bool LinuxFdImportTable(Process* destination, LinuxFdTransfer* transfers, u32 co
     {
         const u32 fd = transfers[i].source_fd;
         if (fd >= kLinuxFdHardCap || fd >= LinuxFdEffectiveMaxLocal(destination) ||
-            !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref))
+            !LinuxFdReceiptValid(transfers[i].snapshot, transfers[i].kfile_ref, transfers[i].owns_ofd_ref) ||
+            !LinuxFdKFileAllowedInProcess(transfers[i].kfile_ref, destination))
             return false;
         u32 next_generation = 0;
         if (!LinuxFdNextGeneration(destination->linux_fds[fd].generation, &next_generation))
@@ -5097,7 +5170,7 @@ bool LinuxFdImportTable(Process* destination, LinuxFdTransfer* transfers, u32 co
         if (transfers[inserted_count].kfile_ref == nullptr)
             continue;
         auto inserted = ::duetos::ipc::HandleTableInsert(destination->kobj_handles, transfers[inserted_count].kfile_ref,
-                                                         kLinuxFdKFileRights);
+                                                         LinuxFdRightsForKFile(transfers[inserted_count].kfile_ref));
         if (!inserted.has_value())
             break;
         handles[inserted_count] = inserted.value();
@@ -5196,8 +5269,8 @@ bool LinuxFdAttachKFile(Process* p, u32 fd, u8 kind, u32 pool_index, void (*rele
             u32 next_generation = 0;
             if (LinuxFdNextGeneration(slot.generation, &next_generation))
             {
-                auto inserted =
-                    ::duetos::ipc::HandleTableInsert(p->kobj_handles, &kf_r.value()->base, kLinuxFdKFileRights);
+                auto inserted = ::duetos::ipc::HandleTableInsert(p->kobj_handles, &kf_r.value()->base,
+                                                                 LinuxFdRightsForKFile(&kf_r.value()->base));
                 if (inserted.has_value())
                 {
                     slot.generation = next_generation;
@@ -5242,8 +5315,8 @@ bool LinuxFdAttachKFileOwned(Process* p, u32 fd, u8 kind, u32 pool_index, void (
             u32 next_generation = 0;
             if (LinuxFdNextGeneration(slot.generation, &next_generation))
             {
-                auto inserted =
-                    ::duetos::ipc::HandleTableInsert(p->kobj_handles, &kf_r.value()->base, kLinuxFdKFileRights);
+                auto inserted = ::duetos::ipc::HandleTableInsert(p->kobj_handles, &kf_r.value()->base,
+                                                                 LinuxFdRightsForKFile(&kf_r.value()->base));
                 if (inserted.has_value())
                 {
                     slot.generation = next_generation;
@@ -5412,6 +5485,14 @@ bool LinuxFdCopyAcrossProcesses(Process* dst, u32 dst_fd, Process* src, u32 src_
     LinuxFdTransfer transfer{};
     if (!LinuxFdExport(src, src_fd, &transfer))
         return false;
+    // Owner-bound KFiles (DirSnapshot) cannot cross into another Process.
+    constexpr u8 kDirSnapshotState = static_cast<u8>(::duetos::ipc::KFileKind::DirSnapshot);
+    if (dst != src &&
+        (transfer.snapshot.state == kDirSnapshotState || !LinuxFdKFileAllowedInProcess(transfer.kfile_ref, dst)))
+    {
+        LinuxFdTransferRelease(&transfer);
+        return false;
+    }
     const bool cloexec = (transfer.snapshot.flags & Process::kLinuxFdFlagCloexec) != 0;
     const bool imported = LinuxFdImportExact(dst, dst_fd, &transfer, cloexec);
     LinuxFdTransferRelease(&transfer);

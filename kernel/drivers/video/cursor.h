@@ -152,7 +152,8 @@ void CursorPopWait();
 /// rest of the boot.
 constexpr u32 kCustomCursorIdBase = 256;
 constexpr u32 kCustomCursorMax = 16;
-u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot);
+constexpr u32 kCustomCursorPerProcessMax = 4;
+u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot, u64 owner_pid = 0);
 
 /// Register a custom cursor from an RGBA pixel buffer of arbitrary
 /// dimensions. The image is nearest-neighbour sampled down to the
@@ -160,7 +161,16 @@ u32 CursorRegisterCustom(const u8* mask_240, u8 x_hot, u8 y_hot);
 /// format (alpha > 128 → fill, else transparent; outline is
 /// synthesised on edges). Returns a slot id (>= 256) or 0 on
 /// failure (table full / null pixels / zero dimensions).
-u32 CursorRegisterCustomRgba(const u32* rgba, u32 w, u32 h, u8 x_hot, u8 y_hot);
+u32 CursorRegisterCustomRgba(const u32* rgba, u32 w, u32 h, u8 x_hot, u8 y_hot, u64 owner_pid = 0);
+
+/// Returns true iff `custom_id` names a live custom cursor slot owned by
+/// `pid` (or shared kernel slot `owner_pid == 0`, or kernel caller `pid == 0`).
+bool CursorCustomOwnedBy(u32 custom_id, u64 pid);
+
+/// Reclaim every custom cursor slot owned by `pid` on process exit.
+/// If any reclaimed slot is currently active, falls back to Arrow first.
+/// Caller must hold `CompositorLock()`.
+u32 CursorReapByOwner(u64 pid);
 
 /// Switch to a custom sprite previously registered via
 /// CursorRegisterCustom. Out-of-range / unregistered ids fall

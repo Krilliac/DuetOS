@@ -101,6 +101,7 @@ struct Signalfd
     u8 _pad[2];
     u32 refs;
     u32 pins;
+    u64 owner_pid;
     u64 mask;
     u64 generation;
 };
@@ -313,6 +314,7 @@ struct SignalfdPin
         {
             s.in_use = false;
             s.closing = false;
+            s.owner_pid = 0;
             s.mask = 0;
         }
         generation = 0;
@@ -346,7 +348,7 @@ i32 TimerfdAlloc(u32 clock_id)
     return -1;
 }
 
-i32 SignalfdAlloc(u64 mask)
+i32 SignalfdAlloc(u64 mask, u64 owner_pid)
 {
     sync::SpinLockGuard guard(g_async_lock);
     for (u32 i = 0; i < kSignalfdPoolCap; ++i)
@@ -359,6 +361,7 @@ i32 SignalfdAlloc(u64 mask)
             s.closing = false;
             s.refs = 1;
             s.pins = 0;
+            s.owner_pid = owner_pid;
             s.mask = mask;
             return static_cast<i32>(i);
         }
@@ -728,22 +731,41 @@ void SignalfdRelease(u32 idx)
 {
     if (idx >= kSignalfdPoolCap)
         return;
-    sync::SpinLockGuard guard(g_async_lock);
-    Signalfd& s = g_signalfd_pool[idx];
-    if (!s.in_use || s.refs == 0)
+    bool wake = false;
+    u64 owner_pid = 0;
     {
-        return;
-    }
-    --s.refs;
-    if (s.refs == 0)
-    {
-        s.closing = true;
-        if (s.pins == 0)
+        sync::SpinLockGuard guard(g_async_lock);
+        Signalfd& s = g_signalfd_pool[idx];
+        if (!s.in_use || s.refs == 0)
         {
-            s.in_use = false;
-            s.closing = false;
-            s.mask = 0;
+            return;
         }
+        --s.refs;
+        if (s.refs == 0)
+        {
+            s.closing = true;
+            owner_pid = s.owner_pid;
+            wake = true;
+            if (s.pins == 0)
+            {
+                s.in_use = false;
+                s.closing = false;
+                s.owner_pid = 0;
+                s.mask = 0;
+            }
+        }
+    }
+    if (wake)
+    {
+        // Wake any blocked SignalfdRead or epoll_wait observing this signalfd
+        // outside g_async_lock so a closing fd never strands waiting threads.
+        core::ScopedProcessRef owner(owner_pid != 0 ? sched::SchedFindProcessByPidRetained(owner_pid) : nullptr);
+        if (owner)
+            core::ProcessLinuxSignalNotifyWaiters(owner.Get());
+        core::Process* current = core::CurrentProcess();
+        if (current != nullptr && (!owner || current != owner.Get()))
+            core::ProcessLinuxSignalNotifyWaiters(current);
+        LinuxPollEventWake();
     }
 }
 
@@ -885,7 +907,7 @@ i64 DoSignalfd(u64 fd, u64 user_mask, u64 sigsetsize, u64 flags)
         }
         return updated ? static_cast<i64>(fd) : kEINVAL;
     }
-    const i32 idx = SignalfdAlloc(mask);
+    const i32 idx = SignalfdAlloc(mask, p->pid);
     if (idx < 0)
         return kENFILE;
 

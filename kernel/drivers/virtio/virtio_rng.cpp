@@ -31,6 +31,9 @@ struct RngState
     VirtioPciLayout layout;
     VirtioQueue q;
     sync::SpinLock vq_lock;
+    mm::PhysAddr buf_phys;
+    void* buf_virt;
+    bool req_in_flight;
     u8 irq_vector;
     volatile u8 req_done;
     u32 completed_len;
@@ -65,16 +68,39 @@ void VirtioRngIrqHandler()
 
 bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
 {
-    auto buf_phys_r = mm::AllocateFrame();
-    if (!buf_phys_r)
-    {
-        KLOG_WARN("drivers/virtio/rng", "entropy buffer alloc failed");
-        return false;
-    }
-    const mm::PhysAddr buf_phys = buf_phys_r.value();
-    void* buf_virt = mm::PhysToVirt(buf_phys);
-    u8* buf = static_cast<u8*>(buf_virt);
     constexpr u32 kBufLen = 64;
+
+    if (g_rng.req_in_flight)
+    {
+        if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) == 0)
+            (void)DrainRngUsed(/*from_irq=*/false);
+        if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) == 0)
+        {
+            KLOG_WARN("drivers/virtio/rng", "previous entropy request still in flight; skipping resubmit");
+            return false;
+        }
+        g_rng.req_in_flight = false;
+        const u8* prev_buf = static_cast<const u8*>(g_rng.buf_virt);
+        const u32 used_len = g_rng.completed_len;
+        const u32 mix_len = (used_len < kBufLen) ? used_len : kBufLen;
+        if (prev_buf != nullptr && mix_len > 0)
+            ::duetos::core::RandomMix(prev_buf, mix_len);
+        return true;
+    }
+
+    if (g_rng.buf_phys == 0)
+    {
+        auto buf_phys_r = mm::AllocateFrame();
+        if (!buf_phys_r)
+        {
+            KLOG_WARN("drivers/virtio/rng", "entropy buffer alloc failed");
+            return false;
+        }
+        g_rng.buf_phys = buf_phys_r.value();
+        g_rng.buf_virt = mm::PhysToVirt(g_rng.buf_phys);
+    }
+
+    u8* buf = static_cast<u8*>(g_rng.buf_virt);
     for (u32 i = 0; i < kBufLen; ++i)
         buf[i] = 0;
 
@@ -82,7 +108,8 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
         auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
         __atomic_store_n(&g_rng.req_done, 0u, __ATOMIC_RELEASE);
         g_rng.completed_len = 0;
-        q->desc[0].addr = buf_phys;
+        g_rng.req_in_flight = true;
+        q->desc[0].addr = g_rng.buf_phys;
         q->desc[0].len = kBufLen;
         q->desc[0].flags = kVirtqDescWrite;
         q->desc[0].next = 0;
@@ -96,6 +123,7 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
             (void)DrainRngUsed(/*from_irq=*/false);
         if (__atomic_load_n(&g_rng.req_done, __ATOMIC_ACQUIRE) != 0)
         {
+            g_rng.req_in_flight = false;
             const u32 used_len = g_rng.completed_len;
             const u32 mix_len = (used_len < kBufLen) ? used_len : kBufLen;
             ::duetos::core::RandomMix(buf, mix_len);
@@ -104,13 +132,13 @@ bool PullEntropy(VirtioPciLayout* L, VirtioQueue* q)
                 sample = (sample << 8) | buf[i];
             KLOG_INFO_2V("drivers/virtio/rng", "entropy pulled + mixed", "bytes", static_cast<u64>(mix_len),
                          "sample-u64", sample);
-            mm::FreeFrame(buf_phys);
             return true;
         }
         asm volatile("pause" ::: "memory");
     }
-    KLOG_WARN("drivers/virtio/rng", "entropy poll timed out");
-    mm::FreeFrame(buf_phys);
+    // Leave buf_phys + desc[0] live while the device still owns the descriptor;
+    // freed only in VirtioRngQuiesce after BME clear + device reset.
+    KLOG_WARN("drivers/virtio/rng", "entropy poll timed out; retaining DMA frame until quiesce");
     return false;
 }
 } // namespace
@@ -171,6 +199,13 @@ void VirtioRngQuiesce()
     }
     auto flags = sync::SpinLockAcquire(g_rng.vq_lock);
     VirtioQueueTeardown(&g_rng.q);
+    if (g_rng.buf_phys != 0)
+    {
+        mm::FreeFrame(g_rng.buf_phys);
+        g_rng.buf_phys = 0;
+        g_rng.buf_virt = nullptr;
+    }
+    g_rng.req_in_flight = false;
     g_rng.layout = {};
     g_rng.req_done = 0;
     g_rng.completed_len = 0;

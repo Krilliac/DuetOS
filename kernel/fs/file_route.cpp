@@ -386,7 +386,7 @@ u64 HandleSize(const ::duetos::core::Process::Win32FileHandle& h)
 {
     using ::duetos::core::Process;
     if (h.kind == Process::FsBackingKind::Ramfs && h.ramfs_node != nullptr)
-        return h.ramfs_node->file_size;
+        return duetos::fs::RamfsFileSize(h.ramfs_node);
     if (h.kind == Process::FsBackingKind::Fat32)
         return h.fat32_entry.size_bytes;
     if (h.kind == Process::FsBackingKind::DuetFs)
@@ -477,7 +477,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
         h.duetfs_node_id = res.node_id;
         h.duetfs_size_bytes = static_cast<u64>(res.size_bytes);
         h.cursor = 0;
-        h.is_canary = false;
+        h.is_canary = ::duetos::security::CanaryMatchesPath(duet_sub);
         (void)CopyPathInto(h.fat32_path, nullptr);
         const u64 handle = reservation.Publish(h);
         if (handle == u64(-1))
@@ -563,10 +563,21 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
     }
 
     // RamVol (/run) — frame-backed writable RAM volume. Absolute
-    // paths under "/run" route here; the path itself is the stable
-    // handle (RamVol nodes are module-private).
-    if (path[0] == '/' && path[1] == 'r' && path[2] == 'u' && path[3] == 'n' && (path[4] == '\0' || path[4] == '/'))
+    // paths under "/run" route here ONLY when "/run" is visible from
+    // the caller's namespace root (sandboxed processes jailed to
+    // RamfsSandboxRoot cannot escape into global /run service state).
+    // Kernel-private RamVol files (e.g. /run/guard-allowed) are always
+    // denied to userland file-routing callers.
+    if (path[0] == '/' && path[1] == 'r' && path[2] == 'u' && path[3] == 'n' && (path[4] == '\0' || path[4] == '/') &&
+        duetos::fs::VfsMountVisibleFromRoot(proc->root, "/run"))
     {
+        if (IsKernelPrivateRamVolPath(path) || duetos::fs::VfsPathHasTraversal(path, kPathMax))
+        {
+            SerialWrite("[fs/route] open: ramvol denied kernel-private/traversal path=\"");
+            SerialWrite(path);
+            SerialWrite("\"\n");
+            return u64(-1);
+        }
         bool rv_dir = false;
         if (!duetos::fs::RamVolStat(path, nullptr, &rv_dir, nullptr))
         {
@@ -618,6 +629,18 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
         SerialWrite("\"\n");
         return u64(-1);
     }
+    // Sensitive kernel diagnostic /proc/* nodes (/proc/dumps, /proc/boottrace,
+    // /proc/fixjournal, /proc/kstat) expose kernel addresses, trap frames, and
+    // klog telemetry — require kCapDiag before issuing a readable handle.
+    if ((duetos::fs::RamfsNodeRequiresDiagCap(n) || duetos::fs::RamfsPathRequiresDiagCap(path)) &&
+        !::duetos::core::ProcessHasCap(proc, ::duetos::core::kCapDiag))
+    {
+        ::duetos::core::RecordSandboxDenial(::duetos::core::kCapDiag);
+        SerialWrite("[fs/route] open: ramfs diag node denied (missing kCapDiag) path=\"");
+        SerialWrite(path);
+        SerialWrite("\"\n");
+        return u64(-1);
+    }
     h.kind = Process::FsBackingKind::Ramfs;
     h.ramfs_node = n;
     h.fat32_volume_idx = 0;
@@ -634,7 +657,7 @@ u64 OpenForProcess(::duetos::core::Process* proc, const char* path)
     SerialWrite("\" backing=ramfs handle=");
     SerialWriteHex(handle);
     SerialWrite(" size=");
-    SerialWriteHex(n->file_size);
+    SerialWriteHex(duetos::fs::RamfsFileSize(n));
     SerialWrite("\n");
     return handle;
 }
@@ -683,13 +706,10 @@ static u64 ReadForProcessImpl(::duetos::core::Process* proc, u64 handle, void* d
 
     if (h.kind == Process::FsBackingKind::Ramfs)
     {
-        const u64 remaining = size - h.cursor;
-        const u64 take = (len < remaining) ? len : remaining;
-        const u8* src = h.ramfs_node->file_bytes + h.cursor;
-        auto* d = static_cast<u8*>(dst);
-        for (u64 i = 0; i < take; ++i)
-            d[i] = src[i];
-        return DeliverRegularRead(operation, h, dst, user_dst, take);
+        // Synchronised copy-out protects dynamic /proc/* snapshots against
+        // concurrent heartbeat refreshers (zero torn reads).
+        const u64 copied = duetos::fs::RamfsCopyFileBytes(h.ramfs_node, h.cursor, dst, len);
+        return DeliverRegularRead(operation, h, dst, user_dst, copied);
     }
 
     if (h.kind == Process::FsBackingKind::RamVol)
@@ -783,6 +803,8 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
 
     if (h.kind == Process::FsBackingKind::RamVol)
     {
+        if (IsKernelPrivateRamVolPath(h.ramvol_path))
+            return u64(-1);
         // Positioned write at the cursor; RamVolWrite grows the
         // file + charges the quota and rejects a sealed file
         // (-1 == EROFS/ENOSPC-equivalent, same shape as the other
@@ -898,6 +920,14 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
     const char* duet_sub = nullptr;
     if (ParseDuetFsPath(proc->root, path, &duet_handle, &duet_sub))
     {
+        // Canary wall + persistence-drop detector: mirror the FAT32 create
+        // path so a ransomware or persistence dropper cannot bypass either
+        // gate by targeting a DuetFS mount instead of /disk/*.
+        if (::duetos::security::CanaryCheck(duet_sub, "create"))
+            return u64(-1);
+        if (::duetos::security::PersistenceCheck(duet_sub, "create"))
+            return u64(-1);
+
         HandleReservation reservation(proc);
         if (!reservation.IsValid())
             return u64(-1);
@@ -933,7 +963,7 @@ u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void
         dh.duetfs_node_id = new_id;
         dh.duetfs_size_bytes = init_len;
         dh.cursor = 0;
-        dh.is_canary = false;
+        dh.is_canary = ::duetos::security::CanaryMatchesPath(duet_sub);
         (void)CopyPathInto(dh.fat32_path, nullptr);
         const u64 handle = reservation.Publish(dh);
         if (handle == u64(-1))

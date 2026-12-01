@@ -8,13 +8,14 @@
  * sees uncontended acquires while a cross-CPU `RcuReclaim` walks
  * peer queues without racing the peer's own `RcuCall`.
  *
- * Grace-period rule: a callback enqueued at tick T is reclaimable
- * once `g_ticks > T`. The tick counter is a single global atomic
- * advanced by every CPU's `RcuTick` call, so a callback enqueued
- * on any CPU sees a quiescent state as soon as any CPU completes
- * a scheduler tick. Once SMP demands strict per-CPU QS proof,
- * the rule generalises to "every CPU's local tick > T" — the
- * queue layout already supports it.
+ * Grace-period rule (SMP per-CPU quiescent-state tracking):
+ * every online CPU advances its own quiescent counter in `RcuTick`
+ * (BSP via `OnTimerTick`, APs via `OnApTimerTick`). A callback
+ * enqueued under grace period target `target_gp` is reclaimable
+ * ONLY after EVERY online CPU snapshotted for that grace period has
+ * passed at least one quiescent tick strictly after the GP began.
+ * A single CPU ticking rapidly can never prematurely free memory
+ * still being read by another online CPU.
  */
 
 #include "sync/rcu.h"
@@ -22,6 +23,7 @@
 #include "acpi/acpi.h"
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "debug/probes.h"
@@ -48,7 +50,7 @@ struct PendingCb
 {
     RcuCallback fn;
     void* arg;
-    u64 enqueue_tick;
+    u64 target_gp;
 };
 
 struct RcuPerCpuQueue
@@ -66,18 +68,56 @@ struct RcuPerCpuQueue
 };
 
 constinit RcuPerCpuQueue g_per_cpu[acpi::kMaxCpus] = {};
-constinit u64 g_ticks = 0; ///< Monotonic tick count fed by RcuTick.
+constinit RcuGraceTracker<static_cast<u32>(acpi::kMaxCpus)> g_grace = {};
+// Guards g_grace's GP snapshot/advance transitions. Never nested with any
+// per-CPU queue lock (q.lock). RcuTick uses SpinLockTryAcquire so IRQ context
+// never spins on contention; DrainQueue also advances the GP as a backstop.
+constinit SpinLock g_gp_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = kLockClassUnclassified,
+};
 constinit u64 g_calls_queued = 0;
 constinit u64 g_calls_completed = 0;
 constinit u64 g_calls_dropped = 0;
 
-// Drain `q` of every callback whose enqueue tick is now in the past.
+u32 BuildOnlineCpuMask(bool (&online)[acpi::kMaxCpus])
+{
+    u32 limit = arch::SmpCpuIdLimit();
+    if (limit == 0)
+        limit = 1;
+    if (limit > acpi::kMaxCpus)
+        limit = static_cast<u32>(acpi::kMaxCpus);
+    online[0] = true; // BSP is always online
+    for (u32 c = 1; c < limit; ++c)
+    {
+        const cpu::PerCpu* pcpu = arch::SmpGetPercpu(c);
+        online[c] = (pcpu != nullptr) && __atomic_load_n(&pcpu->online, __ATOMIC_ACQUIRE) &&
+                    __atomic_load_n(&pcpu->tlb_ipi_ready, __ATOMIC_ACQUIRE);
+    }
+    return limit;
+}
+
+void TryAdvanceGracePeriodFromTask()
+{
+    bool online[acpi::kMaxCpus] = {};
+    const u32 limit = BuildOnlineCpuMask(online);
+    SpinLockGuard guard(g_gp_lock);
+    (void)g_grace.AdvanceGracePeriodLocked(online, limit);
+}
+
+// Drain `q` of every callback whose target grace period has completed.
 // Pops one callback per loop iteration under the queue's spinlock,
 // releases the lock BEFORE invoking the callback (which may free
 // memory and is not safe to run with IRQs disabled), and counts the
 // invocation. Returns total invocations.
 u32 DrainQueue(RcuPerCpuQueue& q)
 {
+    // Advance grace period if all snapshotted online CPUs have reported QS
+    // ticks since the last try-lock tick check. Never nested with q.lock.
+    TryAdvanceGracePeriodFromTask();
+
     u32 invoked = 0;
     while (true)
     {
@@ -101,9 +141,8 @@ u32 DrainQueue(RcuPerCpuQueue& q)
                                    static_cast<u64>(q.tail));
                 KASSERT_WITH_VALUE(q.count <= kRcuPerCpuQueueDepth, "sync/rcu", "drain: count > depth",
                                    static_cast<u64>(q.count));
-                const u64 now = __atomic_load_n(&g_ticks, __ATOMIC_RELAXED);
                 const PendingCb& head = q.slots[q.tail];
-                if (now > head.enqueue_tick)
+                if (g_grace.IsGraceCompleted(head.target_gp))
                 {
                     cb = head;
                     q.tail = (q.tail + 1) % kRcuPerCpuQueueDepth;
@@ -152,8 +191,8 @@ u32 DrainQueue(RcuPerCpuQueue& q)
             arch::SerialWriteHex(fn_addr);
             arch::SerialWrite("  arg=");
             arch::SerialWriteHex(reinterpret_cast<u64>(cb.arg));
-            arch::SerialWrite("  enqueue_tick=");
-            arch::SerialWriteHex(cb.enqueue_tick);
+            arch::SerialWrite("  target_gp=");
+            arch::SerialWriteHex(cb.target_gp);
             arch::SerialWrite("  text_range=[");
             arch::SerialWriteHex(text_lo);
             arch::SerialWrite("..");
@@ -176,6 +215,16 @@ bool RcuCall(RcuCallback cb, void* arg)
     {
         KLOG_WARN("sync/rcu", "RcuCall: null callback rejected");
         return false;
+    }
+
+    // Request a target grace period BEFORE taking the per-CPU queue lock so
+    // g_gp_lock and q.lock are never nested.
+    bool online[acpi::kMaxCpus] = {};
+    const u32 limit = BuildOnlineCpuMask(online);
+    u64 target_gp = 0;
+    {
+        SpinLockGuard gp_guard(g_gp_lock);
+        target_gp = g_grace.RequestGracePeriodLocked(online, limit);
     }
 
     // Reading CurrentCpuId before the lock is fine: a migration
@@ -208,7 +257,7 @@ bool RcuCall(RcuCallback cb, void* arg)
             // the slot write below corrupt adjacent per-CPU structures.
             KASSERT_WITH_VALUE(q.head < kRcuPerCpuQueueDepth, "sync/rcu", "RcuCall: head oob",
                                static_cast<u64>(q.head));
-            q.slots[q.head] = {cb, arg, __atomic_load_n(&g_ticks, __ATOMIC_RELAXED)};
+            q.slots[q.head] = {cb, arg, target_gp};
             q.head = (q.head + 1) % kRcuPerCpuQueueDepth;
             ++q.count;
             __atomic_add_fetch(&g_calls_queued, 1, __ATOMIC_RELAXED);
@@ -224,9 +273,19 @@ bool RcuCall(RcuCallback cb, void* arg)
 
 void RcuTick()
 {
-    // Single store; safe from IRQ context. Advanced by any CPU,
-    // observed by every CPU as the grace-period clock.
-    __atomic_add_fetch(&g_ticks, 1, __ATOMIC_RELAXED);
+    // Per-CPU quiescent-state tick; safe from IRQ context.
+    const u32 cpu = cpu::CurrentCpuIdOrBsp();
+    g_grace.RecordQuiescentTick(cpu);
+
+    // Non-blocking try-advance so IRQ context never spins on g_gp_lock. If
+    // contended, the next tick or DrainQueue advances the grace period.
+    SpinLockTryGuard guard(g_gp_lock);
+    if (guard)
+    {
+        bool online[acpi::kMaxCpus] = {};
+        const u32 limit = BuildOnlineCpuMask(online);
+        (void)g_grace.AdvanceGracePeriodLocked(online, limit);
+    }
 }
 
 u32 RcuReclaim()

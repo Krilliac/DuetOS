@@ -445,6 +445,13 @@ const MountEntry* VfsMountResolveVisible(const RamfsNode* root, const char* path
     {
         return nullptr;
     }
+    // Reject any `..` traversal component BEFORE mount dispatch so mounted
+    // backends (ext4, FAT32, NTFS, exFAT, DuetFS, RamVol) never receive
+    // parent-directory escape components that bypass VfsLookup's check.
+    if (VfsPathHasTraversal(path, st.path_len))
+    {
+        return nullptr;
+    }
     VfsMountEnumerate(ConsiderVisibleMount, &st);
     if (st.best == nullptr)
     {
@@ -580,7 +587,7 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
 {
     VfsNode out{};
     out.backend = VfsBackend::Invalid;
-    if (path == nullptr || path_max == 0)
+    if (path == nullptr || path_max == 0 || VfsPathHasTraversal(path, path_max))
     {
         return out;
     }
