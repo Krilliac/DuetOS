@@ -4,6 +4,7 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "drivers/gpu/intel_gpu.h"
+#include "drivers/video/backdrop_blur.h"
 #include "drivers/video/blend_math.h"
 #include "drivers/video/font8x8.h"
 #include "drivers/video/render_stats.h"
@@ -156,6 +157,12 @@ constinit DamageBandSet g_bands = {};
 // Number of leading `g_bands.bands[]` entries the next
 // `FramebufferPresent` should flush. 0 ⇒ single-rect path (`g_damage`).
 constinit u32 g_damage_rect_count = 0;
+
+// Static compositor-only scratch buffers for `FramebufferApplyBackdropBlur`
+// (zero heap allocation, zero kernel stack pressure). All callers hold
+// `CompositorLock()` during `DesktopCompose`.
+constinit u32 g_blur_line_scratch[kBackdropBlurMaxLine] = {};
+constinit RoundedCornerUnderlay g_blur_corner_scratch = {};
 
 // Single source of truth for "where do pixel writes go". Called by
 // every primitive's inner loop; the cost is one dependent load +
@@ -994,6 +1001,97 @@ u32 FramebufferReadPixel(u32 x, u32 y)
     const auto* row = reinterpret_cast<const volatile u32*>(reinterpret_cast<const u8*>(g_info.virt) +
                                                             static_cast<u64>(y) * g_info.pitch);
     return row[x];
+}
+
+u32 FramebufferReadComposePixel(u32 x, u32 y)
+{
+    if (!g_available || x >= g_info.width || y >= g_info.height)
+    {
+        return 0;
+    }
+    const WriteTarget wt = GetWriteTarget();
+    if (wt.base == nullptr)
+    {
+        return 0;
+    }
+    const auto* row = reinterpret_cast<const volatile u32*>(wt.base + static_cast<u64>(y) * wt.pitch);
+    return row[x];
+}
+
+bool FramebufferApplyBackdropBlur(u32 x, u32 y, u32 w, u32 h, u32 radius, u32 passes, u32 tint_argb, u32 corner_radius)
+{
+    if (!g_available || w == 0u || h == 0u)
+    {
+        return false;
+    }
+
+    // Never stall reading uncached MMIO: if the RAM compose shadow is not
+    // active, degrade cleanly to a translucent tint blend without blur.
+    if (!g_compose_active || g_shadow_base == nullptr || g_shadow_pitch < g_info.width * 4U ||
+        (g_shadow_pitch & 3U) != 0U)
+    {
+        if (((tint_argb >> 24) & 0xFFU) != 0U)
+        {
+            FramebufferBlendRoundRect(x, y, w, h, corner_radius, tint_argb);
+        }
+        return false;
+    }
+
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    RoundedCornerUnderlay* corner_buf = (corner_radius > 1U) ? &g_blur_corner_scratch : nullptr;
+    const BackdropBlurRectResult res = BackdropBlurAndTintRect(
+        reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px, x, y, w, h, radius, passes,
+        tint_argb, g_blur_line_scratch, kBackdropBlurMaxLine, corner_radius, corner_buf);
+    if (!res.applied)
+    {
+        if (((tint_argb >> 24) & 0xFFU) != 0U)
+        {
+            FramebufferBlendRoundRect(x, y, w, h, corner_radius, tint_argb);
+        }
+        return false;
+    }
+
+    MarkDamage(res.clipped_x, res.clipped_y, res.clipped_w, res.clipped_h);
+    return true;
+}
+
+bool FramebufferCaptureCornerUnderlay(u32 x, u32 y, u32 w, u32 h, u32 radius, RoundedCornerUnderlay* out)
+{
+    if (out != nullptr)
+    {
+        out->active = false;
+        out->count = 0u;
+    }
+    if (!g_available || !g_compose_active || g_shadow_base == nullptr || g_shadow_pitch < g_info.width * 4U ||
+        (g_shadow_pitch & 3U) != 0U)
+    {
+        return false;
+    }
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    return CaptureRoundedCornerUnderlay(reinterpret_cast<const u32*>(g_shadow_base), g_info.width, g_info.height,
+                                        pitch_px, x, y, w, h, radius, out);
+}
+
+void FramebufferRestoreCornerUnderlay(const RoundedCornerUnderlay& saved)
+{
+    if (!saved.active || !g_available || !g_compose_active || g_shadow_base == nullptr ||
+        g_shadow_pitch < g_info.width * 4U || (g_shadow_pitch & 3U) != 0U)
+    {
+        return;
+    }
+    const u32 pitch_px = g_shadow_pitch / 4U;
+    if (RestoreRoundedCornerUnderlay(reinterpret_cast<u32*>(g_shadow_base), g_info.width, g_info.height, pitch_px,
+                                     saved))
+    {
+        u32 cx = 0u;
+        u32 cy = 0u;
+        u32 cw = 0u;
+        u32 ch = 0u;
+        if (BackdropBlurClipRect(g_info.width, g_info.height, saved.x, saved.y, saved.w, saved.h, &cx, &cy, &cw, &ch))
+        {
+            MarkDamage(cx, cy, cw, ch);
+        }
+    }
 }
 
 void FramebufferPutPixel(u32 x, u32 y, u32 rgb)

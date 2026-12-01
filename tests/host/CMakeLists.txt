@@ -1517,3 +1517,7 @@ target_sources(test_auth_argon2_v2 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
 )
+
+# Integer frosted-glass backdrop blur, rounded-corner underlay preservation,
+# and Aurora titlebar button hover visuals (drivers/video/backdrop_blur.h).
+add_host_test(backdrop_blur)

@@ -1,0 +1,456 @@
+// tests/host/test_backdrop_blur.cpp
+//
+// Hosted ASan+UBSan unit tests for:
+//   - kernel/drivers/video/backdrop_blur.h
+//   - kernel/drivers/video/blend_math.h
+//
+// Covers overflow-safe ROI clipping, exact fixed-point rounded division,
+// zero-allocation separable integer frosted-glass backdrop blur, edge/stride
+// safety, alpha tint fusion, rounded-corner lower-window underlay preservation
+// (regression test for the wallpaper_aurora.h:55 GAP), and Aurora vs flat
+// titlebar button hover visuals.
+
+#include "drivers/video/backdrop_blur.h"
+#include "drivers/video/blend_math.h"
+#include "host_test_helper.h"
+
+namespace
+{
+
+using duetos::u32;
+using duetos::u8;
+using duetos::drivers::video::BackdropBlurAndTintRect;
+using duetos::drivers::video::BackdropBlurClipRect;
+using duetos::drivers::video::BackdropBlurDivRound;
+using duetos::drivers::video::BackdropBlurRectResult;
+using duetos::drivers::video::BlendOver;
+using duetos::drivers::video::BlendOverArgb;
+using duetos::drivers::video::CaptureRoundedCornerUnderlay;
+using duetos::drivers::video::ChromeRgbLuma;
+using duetos::drivers::video::ComputeAuroraTitlebarButtonVisual;
+using duetos::drivers::video::kBackdropBlurMaxRadius;
+using duetos::drivers::video::RestoreRoundedCornerUnderlay;
+using duetos::drivers::video::RoundedCornerClampRadius;
+using duetos::drivers::video::RoundedCornerRowInset;
+using duetos::drivers::video::RoundedCornerUnderlay;
+using duetos::drivers::video::TitlebarButtonKind;
+using duetos::drivers::video::TitlebarButtonVisual;
+
+void TestClipRectBoundsAndOverflow()
+{
+    u32 cx = 99u;
+    u32 cy = 99u;
+    u32 cw = 99u;
+    u32 ch = 99u;
+
+    // Empty / off-screen rects return false and zero out-params.
+    EXPECT_FALSE(BackdropBlurClipRect(0u, 100u, 0u, 0u, 10u, 10u, &cx, &cy, &cw, &ch));
+    EXPECT_EQ(cw, 0u);
+    EXPECT_EQ(ch, 0u);
+    EXPECT_FALSE(BackdropBlurClipRect(100u, 100u, 100u, 0u, 10u, 10u, &cx, &cy, &cw, &ch));
+    EXPECT_FALSE(BackdropBlurClipRect(100u, 100u, 0u, 100u, 10u, 10u, &cx, &cy, &cw, &ch));
+    EXPECT_FALSE(BackdropBlurClipRect(100u, 100u, 10u, 10u, 0u, 10u, &cx, &cy, &cw, &ch));
+    EXPECT_FALSE(BackdropBlurClipRect(100u, 100u, 10u, 10u, 10u, 0u, &cx, &cy, &cw, &ch));
+
+    // Huge width/height that would wrap u32 on `x + w` must clamp cleanly without overflow.
+    EXPECT_TRUE(BackdropBlurClipRect(128u, 64u, 100u, 50u, 0xFFFFFFFFu, 0xFFFFFFFFu, &cx, &cy, &cw, &ch));
+    EXPECT_EQ(cx, 100u);
+    EXPECT_EQ(cy, 50u);
+    EXPECT_EQ(cw, 28u);
+    EXPECT_EQ(ch, 14u);
+
+    // Null out-params are safe.
+    EXPECT_TRUE(BackdropBlurClipRect(64u, 64u, 4u, 4u, 20u, 20u, nullptr, nullptr, nullptr, nullptr));
+}
+
+void TestDivRoundExhaustive()
+{
+    const u32 max_d = 2u * kBackdropBlurMaxRadius + 1u;
+    for (u32 d = 1u; d <= max_d; ++d)
+    {
+        for (u32 sum = 0u; sum <= 255u * d; ++sum)
+        {
+            const u32 expected = (sum + d / 2u) / d;
+            const u32 got = BackdropBlurDivRound(sum, d);
+            EXPECT_EQ(got, expected);
+        }
+        // Uniform-channel exactness invariant.
+        for (u32 c = 0u; c <= 255u; ++c)
+        {
+            EXPECT_EQ(BackdropBlurDivRound(c * d, d), c);
+        }
+    }
+}
+
+void TestSolidColorPreservation()
+{
+    constexpr u32 kW = 32u;
+    constexpr u32 kH = 24u;
+    u32 buf[kW * kH];
+    u32 scratch[64];
+
+    const u32 colours[] = {0x000000u, 0xFFFFFFu, 0x2DD4BFu, 0xFFC046u, 0x0E141Du, 0x808080u};
+    const u32 radii[] = {1u, 4u, 8u, 16u};
+
+    for (u32 colour : colours)
+    {
+        for (u32 r : radii)
+        {
+            for (u32 i = 0u; i < kW * kH; ++i)
+            {
+                buf[i] = colour;
+            }
+            const BackdropBlurRectResult res =
+                BackdropBlurAndTintRect(buf, kW, kH, kW, 2u, 2u, kW - 4u, kH - 4u, r, 2u, 0u, scratch, 64u);
+            EXPECT_TRUE(res.applied);
+            for (u32 i = 0u; i < kW * kH; ++i)
+            {
+                EXPECT_EQ(buf[i], colour);
+            }
+        }
+    }
+}
+
+void TestImpulseBlurAndStrictRoiIsolation()
+{
+    constexpr u32 kW = 32u;
+    constexpr u32 kH = 32u;
+    constexpr u32 kSentinel = 0x00DEADBEEFu & 0x00FFFFFFu;
+    u32 buf[kW * kH];
+    u32 scratch[64];
+
+    for (u32 i = 0u; i < kW * kH; ++i)
+    {
+        buf[i] = kSentinel;
+    }
+
+    // ROI [6, 26) x [6, 26): dark ground with a single bright impulse at (16, 16).
+    for (u32 y = 6u; y < 26u; ++y)
+    {
+        for (u32 x = 6u; x < 26u; ++x)
+        {
+            buf[y * kW + x] = 0x000000u;
+        }
+    }
+    buf[16u * kW + 16u] = 0x00FFFFFFu;
+
+    const BackdropBlurRectResult res =
+        BackdropBlurAndTintRect(buf, kW, kH, kW, 6u, 6u, 20u, 20u, 3u, 2u, 0u, scratch, 64u);
+    EXPECT_TRUE(res.applied);
+    EXPECT_EQ(res.clipped_x, 6u);
+    EXPECT_EQ(res.clipped_y, 6u);
+    EXPECT_EQ(res.clipped_w, 20u);
+    EXPECT_EQ(res.clipped_h, 20u);
+
+    // Every pixel strictly outside the ROI must remain bit-for-bit untouched.
+    for (u32 y = 0u; y < kH; ++y)
+    {
+        for (u32 x = 0u; x < kW; ++x)
+        {
+            if (x < 6u || x >= 26u || y < 6u || y >= 26u)
+            {
+                EXPECT_EQ(buf[y * kW + x], kSentinel);
+            }
+        }
+    }
+
+    // Impulse must spread symmetrically and decay monotonically from (16, 16).
+    const u32 c0 = buf[16u * kW + 16u] & 0xFFu;
+    const u32 c_right = buf[16u * kW + 17u] & 0xFFu;
+    const u32 c_left = buf[16u * kW + 15u] & 0xFFu;
+    const u32 c_down = buf[17u * kW + 16u] & 0xFFu;
+    const u32 c_up = buf[15u * kW + 16u] & 0xFFu;
+    const u32 c_far = buf[16u * kW + 22u] & 0xFFu;
+    EXPECT_TRUE(c0 > 0u && c0 < 255u);
+    EXPECT_EQ(c_right, c_left);
+    EXPECT_EQ(c_down, c_up);
+    EXPECT_EQ(c_right, c_down);
+    EXPECT_TRUE(c0 >= c_right);
+    EXPECT_TRUE(c_right >= c_far);
+}
+
+void TestEdgeClippingSmallRoisAndPaddedPitch()
+{
+    // Padded pitch: logical width = 16, pitch = 20 (4 guard columns per row).
+    constexpr u32 kW = 16u;
+    constexpr u32 kPitch = 20u;
+    constexpr u32 kH = 12u;
+    constexpr u32 kGuard = 0x00CAFE01u;
+    u32 buf[kPitch * kH];
+    u32 scratch[32];
+
+    for (u32 y = 0u; y < kH; ++y)
+    {
+        for (u32 x = 0u; x < kPitch; ++x)
+        {
+            buf[y * kPitch + x] = (x >= kW) ? kGuard : (((x + y) & 1u) ? 0x00FFFFFFu : 0x00000000u);
+        }
+    }
+
+    // Overhanging ROI starting at (13, 9) with w=50, h=50 -> clips to 3x3 with radius=8 > dim!
+    const BackdropBlurRectResult res =
+        BackdropBlurAndTintRect(buf, kW, kH, kPitch, 13u, 9u, 50u, 50u, 8u, 2u, 0u, scratch, 32u);
+    EXPECT_TRUE(res.applied);
+    EXPECT_EQ(res.clipped_x, 13u);
+    EXPECT_EQ(res.clipped_y, 9u);
+    EXPECT_EQ(res.clipped_w, 3u);
+    EXPECT_EQ(res.clipped_h, 3u);
+
+    // Guard pitch columns must never be touched.
+    for (u32 y = 0u; y < kH; ++y)
+    {
+        for (u32 x = kW; x < kPitch; ++x)
+        {
+            EXPECT_EQ(buf[y * kPitch + x], kGuard);
+        }
+    }
+
+    // 1x1 ROI with large radius stays valid and preserves pixel value.
+    buf[0] = 0x00123456u;
+    const BackdropBlurRectResult one =
+        BackdropBlurAndTintRect(buf, kW, kH, kPitch, 0u, 0u, 1u, 1u, 16u, 2u, 0u, scratch, 32u);
+    EXPECT_TRUE(one.applied);
+    EXPECT_EQ(buf[0], 0x00123456u);
+}
+
+void TestAlphaTintFusionAndValidation()
+{
+    constexpr u32 kW = 16u;
+    constexpr u32 kH = 16u;
+    u32 buf[kW * kH];
+    u32 scratch[32];
+
+    // BlendOverArgb matches BlendOver directly.
+    EXPECT_EQ(BlendOverArgb(0x00102030u, 0x802DD4BFu), BlendOver(0x00102030u, 0x002DD4BFu, 0x80u));
+
+    // Uniform surface + blur + 50% glass tint must match BlendOverArgb exactly.
+    for (u32 i = 0u; i < kW * kH; ++i)
+    {
+        buf[i] = 0x00204060u;
+    }
+    const u32 tint = 0x80131B25u;
+    const u32 expected = BlendOverArgb(0x00204060u, tint);
+    const BackdropBlurRectResult res =
+        BackdropBlurAndTintRect(buf, kW, kH, kW, 0u, 0u, kW, kH, 4u, 2u, tint, scratch, 32u);
+    EXPECT_TRUE(res.applied);
+    for (u32 i = 0u; i < kW * kH; ++i)
+    {
+        EXPECT_EQ(buf[i], expected);
+    }
+
+    // Radius == 0 with non-zero tint applies tint only (no scratch needed).
+    for (u32 i = 0u; i < kW * kH; ++i)
+    {
+        buf[i] = 0x00000000u;
+    }
+    const BackdropBlurRectResult tint_only =
+        BackdropBlurAndTintRect(buf, kW, kH, kW, 2u, 2u, 4u, 4u, 0u, 0u, 0xFF31E0C0u, nullptr, 0u);
+    EXPECT_TRUE(tint_only.applied);
+    EXPECT_EQ(buf[2u * kW + 2u], 0x0031E0C0u);
+    EXPECT_EQ(buf[0u], 0x00000000u);
+
+    // Invalid inputs fail closed cleanly.
+    EXPECT_FALSE(BackdropBlurAndTintRect(nullptr, kW, kH, kW, 0u, 0u, 4u, 4u, 4u, 1u, tint, scratch, 32u).applied);
+    EXPECT_FALSE(BackdropBlurAndTintRect(buf, kW, kH, kW - 1u, 0u, 0u, 4u, 4u, 4u, 1u, tint, scratch, 32u).applied);
+    EXPECT_FALSE(BackdropBlurAndTintRect(buf, kW, kH, kW, 0u, 0u, 10u, 10u, 4u, 1u, tint, scratch, 4u).applied);
+    EXPECT_FALSE(BackdropBlurAndTintRect(buf, kW, kH, kW, 0u, 0u, 4u, 4u, 0u, 0u, 0u, scratch, 32u).applied);
+}
+
+void TestRoundedCornerUnderlayPreservation()
+{
+    constexpr u32 kW = 64u;
+    constexpr u32 kH = 64u;
+    constexpr u32 kWallpaper = 0x00080C12u;
+    constexpr u32 kLowerWin = 0x00AA44CCu;
+    constexpr u32 kUpperWin = 0x00141A22u;
+    constexpr u32 kRadius = 8u;
+
+    u32 buf[kW * kH];
+    u32 before[kW * kH];
+    u32 scratch[64];
+
+    // Paint wallpaper, then paint a lower window covering [0, 36) x [0, 64)
+    // so the upper window's TL and BL corners overlap the lower window while
+    // its TR and BR corners sit over wallpaper.
+    for (u32 y = 0u; y < kH; ++y)
+    {
+        for (u32 x = 0u; x < kW; ++x)
+        {
+            const u32 px = (x < 36u) ? kLowerWin : (kWallpaper + ((x ^ y) & 0x0Fu));
+            buf[y * kW + x] = px;
+            before[y * kW + x] = px;
+        }
+    }
+
+    // Upper window rect [16, 56) x [12, 52) (40x40), radius 8.
+    constexpr u32 kUx = 16u;
+    constexpr u32 kUy = 12u;
+    constexpr u32 kUw = 40u;
+    constexpr u32 kUh = 40u;
+
+    RoundedCornerUnderlay saved{};
+    EXPECT_TRUE(CaptureRoundedCornerUnderlay(buf, kW, kH, kW, kUx, kUy, kUw, kUh, kRadius, &saved));
+    EXPECT_TRUE(saved.active);
+    EXPECT_EQ(saved.radius, kRadius);
+
+    // Simulate WindowDraw + square content_fn filling the entire bounding box.
+    for (u32 y = kUy; y < kUy + kUh; ++y)
+    {
+        for (u32 x = kUx; x < kUx + kUw; ++x)
+        {
+            buf[y * kW + x] = kUpperWin;
+        }
+    }
+
+    EXPECT_TRUE(RestoreRoundedCornerUnderlay(buf, kW, kH, kW, saved));
+
+    // Verify EVERY pixel in the upper window rect:
+    //   - Outside the 4 corner arcs -> exact pre-window underlay (kLowerWin on left corners,
+    //     exact wallpaper on right corners — NOT bare wallpaper over kLowerWin!).
+    //   - On or inside the rounded curve -> kUpperWin preserved intact!
+    for (u32 dy = 0u; dy < kUh; ++dy)
+    {
+        const u32 y = kUy + dy;
+        u32 row_inset = 0u;
+        if (dy < kRadius)
+        {
+            row_inset = RoundedCornerRowInset(kRadius, dy);
+        }
+        else if (dy >= kUh - kRadius)
+        {
+            row_inset = RoundedCornerRowInset(kRadius, kUh - 1u - dy);
+        }
+
+        for (u32 dx = 0u; dx < kUw; ++dx)
+        {
+            const u32 x = kUx + dx;
+            const bool outside_corner = (dx < row_inset) || (dx >= kUw - row_inset);
+            if (outside_corner)
+            {
+                EXPECT_EQ(buf[y * kW + x], before[y * kW + x]);
+                if (x < 36u)
+                {
+                    EXPECT_EQ(buf[y * kW + x], kLowerWin);
+                }
+            }
+            else
+            {
+                EXPECT_EQ(buf[y * kW + x], kUpperWin);
+            }
+        }
+    }
+
+    // Verify BackdropBlurAndTintRect with corner_radius also preserves corner underlays!
+    for (u32 i = 0u; i < kW * kH; ++i)
+    {
+        buf[i] = before[i];
+    }
+    RoundedCornerUnderlay blur_corners{};
+    const BackdropBlurRectResult bres = BackdropBlurAndTintRect(buf, kW, kH, kW, kUx, kUy, kUw, kUh, 4u, 2u,
+                                                                0xA0131B25u, scratch, 64u, kRadius, &blur_corners);
+    EXPECT_TRUE(bres.applied);
+    // Extreme TL corner (kUx, kUy) is outside the arc and overlaps kLowerWin -> preserved!
+    EXPECT_EQ(buf[kUy * kW + kUx], kLowerWin);
+    // Extreme TR corner (kUx + kUw - 1, kUy) is outside the arc -> exact wallpaper preserved!
+    EXPECT_EQ(buf[kUy * kW + (kUx + kUw - 1u)], before[kUy * kW + (kUx + kUw - 1u)]);
+    // Interior centre pixel was blurred + tinted, so it changed from raw kLowerWin.
+    EXPECT_TRUE(buf[(kUy + 20u) * kW + (kUx + 10u)] != kLowerWin);
+
+    // Clamping + partially off-screen corner capture/restore safety.
+    EXPECT_EQ(RoundedCornerClampRadius(12u, 12u, 99u), 6u);
+    RoundedCornerUnderlay edge_saved{};
+    EXPECT_TRUE(CaptureRoundedCornerUnderlay(buf, kW, kH, kW, 48u, 48u, 32u, 32u, 8u, &edge_saved));
+    EXPECT_TRUE(RestoreRoundedCornerUnderlay(buf, kW, kH, kW, edge_saved));
+
+    // Zero / radius=1 are clean no-ops.
+    RoundedCornerUnderlay noop{};
+    EXPECT_FALSE(CaptureRoundedCornerUnderlay(buf, kW, kH, kW, 8u, 8u, 20u, 20u, 0u, &noop));
+    EXPECT_FALSE(CaptureRoundedCornerUnderlay(buf, kW, kH, kW, 8u, 8u, 20u, 20u, 1u, &noop));
+}
+
+void TestAuroraTitlebarButtonHoverStates()
+{
+    constexpr u32 kDarkTitle = 0x0015181Du;
+    constexpr u32 kLightTitle = 0x00F7F9FCu;
+    constexpr u32 kDanger = 0x00E3413Cu;
+
+    // 1. Dark Aurora: idle buttons are transparent over frosted glass (no opaque box!).
+    const TitlebarButtonVisual dark_min_idle =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Minimize, true, false, kDarkTitle, kDanger, 255u);
+    const TitlebarButtonVisual dark_close_idle =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Close, true, false, kDarkTitle, kDanger, 255u);
+    EXPECT_FALSE(dark_min_idle.paint_fill);
+    EXPECT_FALSE(dark_min_idle.paint_border);
+    EXPECT_FALSE(dark_close_idle.paint_fill);
+    EXPECT_TRUE(ChromeRgbLuma(dark_min_idle.glyph_rgb) > 180u);
+
+    // 2. Dark Aurora hover: min/max get sheer white glass highlight; close gets vivid red wash + white glyph.
+    const TitlebarButtonVisual dark_max_hot =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Maximize, true, true, kDarkTitle, kDanger, 255u);
+    EXPECT_TRUE(dark_max_hot.paint_fill);
+    EXPECT_TRUE(dark_max_hot.alpha_blend_fill);
+    EXPECT_TRUE(dark_max_hot.paint_top_sheen);
+    EXPECT_FALSE(dark_max_hot.paint_border);
+    EXPECT_EQ(dark_max_hot.fill_color & 0x00FFFFFFu, 0x00FFFFFFu);
+    EXPECT_TRUE(((dark_max_hot.fill_color >> 24) & 0xFFu) >= 0x14u);
+    EXPECT_EQ(dark_max_hot.glyph_rgb, 0x00FFFFFFu);
+    EXPECT_EQ(dark_max_hot.hover_radius, 4u);
+
+    const TitlebarButtonVisual dark_close_hot =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Close, true, true, kDarkTitle, kDanger, 255u);
+    EXPECT_TRUE(dark_close_hot.paint_fill);
+    EXPECT_TRUE(dark_close_hot.alpha_blend_fill);
+    EXPECT_TRUE(dark_close_hot.paint_top_sheen);
+    EXPECT_EQ(dark_close_hot.fill_color & 0x00FFFFFFu, kDanger);
+    EXPECT_EQ((dark_close_hot.fill_color >> 24) & 0xFFu, 0xDCu);
+    EXPECT_EQ(dark_close_hot.glyph_rgb, 0x00FFFFFFu);
+
+    // 3. Light Aurora (DuetLight): dark legible glyphs at idle & min/max hover; white glyph on red close hover.
+    const TitlebarButtonVisual light_min_idle =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Minimize, true, false, kLightTitle, kDanger, 255u);
+    EXPECT_FALSE(light_min_idle.paint_fill);
+    EXPECT_TRUE(ChromeRgbLuma(light_min_idle.glyph_rgb) < 80u);
+
+    const TitlebarButtonVisual light_min_hot =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Minimize, true, true, kLightTitle, kDanger, 255u);
+    EXPECT_TRUE(light_min_hot.paint_fill);
+    EXPECT_TRUE(light_min_hot.alpha_blend_fill);
+    EXPECT_TRUE(ChromeRgbLuma(light_min_hot.glyph_rgb) < 40u);
+
+    const TitlebarButtonVisual light_close_hot =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Close, true, true, kLightTitle, kDanger, 255u);
+    EXPECT_EQ(light_close_hot.fill_color & 0x00FFFFFFu, kDanger);
+    EXPECT_EQ(light_close_hot.glyph_rgb, 0x00FFFFFFu);
+
+    // 4. Flat themes (Classic / Slate10 / Amber): opaque fill + border + standing red close box preserved.
+    const TitlebarButtonVisual flat_close_idle =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Close, false, false, 0x00205080u, 0x00C03030u, 100u);
+    EXPECT_TRUE(flat_close_idle.paint_fill);
+    EXPECT_FALSE(flat_close_idle.alpha_blend_fill);
+    EXPECT_TRUE(flat_close_idle.paint_border);
+    EXPECT_EQ(flat_close_idle.fill_color, 0x00C03030u);
+    EXPECT_EQ(flat_close_idle.glyph_rgb, 0x00FFFFFFu);
+    EXPECT_EQ(flat_close_idle.hover_radius, 0u);
+
+    const TitlebarButtonVisual flat_min_hot =
+        ComputeAuroraTitlebarButtonVisual(TitlebarButtonKind::Minimize, false, true, 0x00205080u, 0x00C03030u, 100u);
+    EXPECT_TRUE(flat_min_hot.paint_fill);
+    EXPECT_FALSE(flat_min_hot.alpha_blend_fill);
+    EXPECT_EQ(flat_min_hot.fill_color, 0x005080B0u);
+}
+
+} // namespace
+
+int main()
+{
+    TestClipRectBoundsAndOverflow();
+    TestDivRoundExhaustive();
+    TestSolidColorPreservation();
+    TestImpulseBlurAndStrictRoiIsolation();
+    TestEdgeClippingSmallRoisAndPaddedPitch();
+    TestAlphaTintFusionAndValidation();
+    TestRoundedCornerUnderlayPreservation();
+    TestAuroraTitlebarButtonHoverStates();
+
+    return ::duetos_host_test::finish_main(__FILE__);
+}
