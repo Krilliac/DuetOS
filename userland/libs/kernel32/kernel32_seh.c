@@ -75,3 +75,18 @@ void RaiseExceptionImpl(unsigned long dwExceptionCode, unsigned long dwException
 
     NtRaiseException(&rec, caller_context, 1 /* first chance — enter the dispatcher */);
 }
+
+/* RtlPcToFileHeader — reverse-map a code VA to its owning PE image base
+ * via SYS_MODULE_BASE_BY_VA (207), covering the EXE plus all preloaded and
+ * runtime/SxS DLLs. Required by MSVCR110/VC++ EH exception_ptr init. */
+__declspec(dllexport) void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage)
+{
+    long long base;
+    __asm__ volatile("int $0x80"
+                     : "=a"(base)
+                     : "a"((long long)207) /* SYS_MODULE_BASE_BY_VA */, "D"((unsigned long long)PcValue)
+                     : "memory");
+    if (BaseOfImage != (void**)0)
+        *BaseOfImage = (void*)(unsigned long long)base;
+    return (void*)(unsigned long long)base;
+}

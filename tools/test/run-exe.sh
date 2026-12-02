@@ -6,12 +6,14 @@
 #              imports, and ran it to exit.
 #
 # WHAT:
-#   1. Encodes the host .exe path into a DOS 8.3 short filename (SFN).
-#   2. Exports DUETOS_STAGE_FILES="$SFN=$hostexe" so tools/qemu/make-gpt-image.py
-#      injects the file into the FAT32 ROOT directory when run.sh regenerates
-#      nvme0.img on each boot.
-#   3. Exports DUETOS_EXTRA_CMDLINE="peexec=$SFN" so the kernel's boot path
-#      reads <SFN> off FAT32 vol 0 after mount and SpawnPeFile()s it.
+#   1. Resolves the guest FAT32 path (DOS 8.3 short name or relative subdir
+#      path such as `bin/Release_x64/ShaderTool.exe`).
+#   2. Exports DUETOS_STAGE_FILES="$GUEST=$hostexe" (plus DUETOS_STAGE_EXTRA
+#      and pass-through DUETOS_STAGE_DIRS) so tools/qemu/make-gpt-image.py
+#      injects the files and directory trees into the FAT32 volume when
+#      run.sh regenerates nvme0.img on each boot.
+#   3. Exports DUETOS_EXTRA_CMDLINE="peexec=$GUEST" so the kernel's boot path
+#      reads <GUEST> off FAT32 vol 0 after mount and SpawnPeFile()s it.
 #   4. Boots via tools/qemu/run.sh, capturing COM1 serial to a log.
 #   5. Greps the serial log and prints a concise load/run report.
 #
@@ -21,14 +23,28 @@
 #   kernel's [peexec]/[pe-load]/[dll-load] path execute it, with one command.
 #
 # USAGE:
-#   tools/test/run-exe.sh [--dry-run] <host-exe-path> [SFN]
-#     --dry-run        print resolved DUETOS_STAGE_FILES / DUETOS_EXTRA_CMDLINE
-#                      and exit 0 without booting QEMU.
+#   tools/test/run-exe.sh [--dry-run] <host-exe-path> [SFN|GUEST_PATH]
+#     --dry-run        print resolved DUETOS_STAGE_FILES / DUETOS_STAGE_DIRS /
+#                      DUETOS_EXTRA_CMDLINE and exit 0 without booting QEMU.
 #     <host-exe-path>  path to the .exe on the dev host (read by make-gpt-image)
-#     [SFN]            optional explicit DOS 8.3 name (e.g. HELLO.EXE).
-#                      Defaults to basename upper-cased + truncated to 8.3.
+#     [SFN|GUEST_PATH] optional guest FAT32 path: either an 8.3 root name
+#                      (e.g. HELLO.EXE) or a relative subdir path (e.g.
+#                      bin/Release_x64/ShaderTool.exe). Defaults to basename
+#                      upper-cased + truncated to 8.3 at the volume root.
 #
 # ENV:
+#   DUETOS_IMAGE_MB  disk image size in MiB (default 16; FAT size scales
+#                    dynamically above 32 MiB up to 512+ MiB).
+#   DUETOS_STAGE_EXTRA
+#                    ';'-separated 'guest_path=/host/path' companion files
+#                    (supports nested subpaths with '/').
+#   DUETOS_STAGE_DIRS
+#                    ';'-separated 'guest_prefix=/host/dir' host directory
+#                    trees recursively staged onto FAT32 (empty prefix, '.',
+#                    or '/' stages into the volume root). Passed through to
+#                    make-gpt-image.py; if it already maps <host-exe-path>
+#                    to <GUEST_PATH>, the exe is not duplicated in
+#                    DUETOS_STAGE_FILES.
 #   DUETOS_LOGDIR    where to write the serial log (default /tmp). Set this
 #                    to a persistent path on hosts where /tmp is volatile
 #                    (WSL wipes it once the instance goes idle).
@@ -41,16 +57,17 @@
 #                    known binary (e.g. UnityPlayer.dll) without weakening
 #                    Image Guard's default-deny gate.
 #   DUETOS_EXTRA_CMDLINE
-#                    preserved and appended after `peexec=<SFN>` (and any
-#                    `guard-allow=...` tokens).
+#                    preserved and appended after `peexec=<GUEST_PATH>` (and
+#                    any `guard-allow=...` tokens).
 #   Any other run.sh env var is honoured (DUETOS_SMP, DUETOS_ACCEL, ...).
 #
 # OUTPUT:
-#   Serial log at /tmp/run-exe-<SFN>.log (path printed at the end).
+#   Serial log at /tmp/run-exe-<TAG>.log (path printed at the end; '/' in a
+#   subdir guest path is sanitized to '_' in <TAG>).
 #
 # QUICK ANALYSIS (after a run):
-#   grep -nE '^\[peexec\]|\[pe-load\]|\[dll-load\]' /tmp/run-exe-<SFN>.log
-#   grep -nE 'unresolved|missing|thunk' /tmp/run-exe-<SFN>.log
+#   grep -nE '^\[peexec\]|\[pe-load\]|\[dll-load\]' /tmp/run-exe-<TAG>.log
+#   grep -nE 'unresolved|missing|thunk' /tmp/run-exe-<TAG>.log
 
 set -euo pipefail
 
@@ -65,7 +82,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 if [[ $# -lt 1 || $# -gt 2 ]]; then
-    echo "usage: $0 [--dry-run] <host-exe-path> [SFN]" >&2
+    echo "usage: $0 [--dry-run] <host-exe-path> [SFN|GUEST_PATH]" >&2
     exit 2
 fi
 
@@ -102,9 +119,27 @@ derive_sfn() {
 }
 
 if [[ $# -eq 2 ]]; then
-    SFN="$(printf '%s' "$2" | tr '[:lower:]' '[:upper:]')"
+    RAW_GUEST="${2//\\//}"
+    while [[ "${RAW_GUEST}" == /* ]]; do
+        RAW_GUEST="${RAW_GUEST#/}"
+    done
+    if [[ -z "${RAW_GUEST}" || "${RAW_GUEST}" == */ || "${RAW_GUEST}" == "." || "${RAW_GUEST}" == ".." || "${RAW_GUEST}" =~ (^|/)\.\.(/|$) ]]; then
+        echo "error: invalid guest exe path: $2" >&2
+        exit 2
+    fi
+    if [[ "${RAW_GUEST}" == */* ]]; then
+        # Subdirectory path: preserve case so VFAT LFN entries and companion
+        # DUETOS_STAGE_EXTRA / DUETOS_STAGE_DIRS paths stay consistent.
+        SFN="${RAW_GUEST}"
+    else
+        SFN="$(printf '%s' "${RAW_GUEST}" | tr '[:lower:]' '[:upper:]')"
+    fi
 else
     SFN="$(derive_sfn "${HOST_EXE}")"
+fi
+
+if [[ "${SFN}" =~ [[:space:]] ]]; then
+    echo "[run-exe] warning: guest path contains whitespace; kernel peexec= splits on spaces: ${SFN}" >&2
 fi
 
 # Serial logs default to /tmp, but on a Windows-hosted WSL dev box /tmp is
@@ -114,28 +149,71 @@ fi
 # persistent directory (e.g. ~/duet-logs) to keep logs across invocations.
 LOGDIR="${DUETOS_LOGDIR:-/tmp}"
 mkdir -p "${LOGDIR}"
-LOG="${LOGDIR}/run-exe-${SFN}.log"
+LOG_TAG="${SFN//\//_}"
+LOG="${LOGDIR}/run-exe-${LOG_TAG}.log"
 
 # run.sh regenerates nvme0.img via make-gpt-image.py each boot, so exporting
-# DUETOS_STAGE_FILES is all the staging that's needed.
+# DUETOS_STAGE_FILES / DUETOS_STAGE_DIRS is all the staging that's needed.
 #
-# DUETOS_STAGE_EXTRA stages COMPANION files next to the .exe (the FAT32
-# image builder writes to the volume root, so "next to" is literal). Real
-# applications ship their own DLLs, and the loader now resolves imports
-# against the .exe's own directory -- so a run without the companions
-# staged is not testing the same program. Format matches
-# DUETOS_STAGE_FILES: ';'-separated 'SFN=/host/path'.
+# DUETOS_STAGE_EXTRA stages COMPANION files (root or nested subpaths with '/').
+# DUETOS_STAGE_DIRS stages whole host directory trees recursively onto FAT32
+# (';'-separated 'guest_prefix=/host/dir'; empty prefix, '.', or '/' stages
+# into the volume root). Real applications ship their own DLLs and content
+# trees, and the loader resolves side-by-side imports against the .exe's own
+# directory:
 #
-#   DUETOS_IMAGE_MB=48 \
-#   DUETOS_STAGE_EXTRA="UNITYPLA.DLL=/path/UnityPlayer.dll" \
+#   DUETOS_IMAGE_MB=128 \
+#   DUETOS_STAGE_EXTRA="bin/Release_x64/SDL2.dll=/path/bin/Release_x64/SDL2.dll" \
+#   DUETOS_STAGE_DIRS="content=/path/content" \
 #   DUETOS_GUARD_ALLOW="<64-hex-sha256>" \
-#     tools/test/run-exe.sh /path/Game.exe GAME.EXE
+#     tools/test/run-exe.sh /path/bin/Release_x64/ShaderTool.exe bin/Release_x64/ShaderTool.exe
 #
 # Remember to raise DUETOS_IMAGE_MB: the default image is 16 MiB total,
 # which one engine DLL will not fit inside.
-export DUETOS_STAGE_FILES="${SFN}=${HOST_EXE}"
-if [[ -n "${DUETOS_STAGE_EXTRA:-}" ]]; then
-    export DUETOS_STAGE_FILES="${DUETOS_STAGE_FILES};${DUETOS_STAGE_EXTRA}"
+STAGE_EXE_SEPARATELY=1
+if [[ -n "${DUETOS_STAGE_DIRS:-}" ]]; then
+    export DUETOS_STAGE_DIRS
+    # If DUETOS_STAGE_DIRS already maps this exact host .exe to the same
+    # guest path, skip adding a duplicate entry to DUETOS_STAGE_FILES.
+    if python3 - "${HOST_EXE}" "${SFN}" "${DUETOS_STAGE_DIRS}" <<'PY'
+import os, sys
+host_exe, guest_path, dirs_spec = sys.argv[1], sys.argv[2], sys.argv[3]
+norm_guest = guest_path.replace("\\", "/").strip("/").casefold()
+real_exe = os.path.realpath(host_exe)
+for seg in dirs_spec.split(";"):
+    seg = seg.strip()
+    if not seg or "=" not in seg:
+        continue
+    prefix, _, host_dir = seg.partition("=")
+    prefix = prefix.strip().replace("\\", "/")
+    host_dir = host_dir.strip()
+    if not host_dir or not os.path.isdir(host_dir):
+        continue
+    prefix_norm = "" if prefix in ("", ".", "./", "/") else prefix.strip("/")
+    try:
+        rel = os.path.relpath(real_exe, os.path.realpath(host_dir))
+    except ValueError:
+        continue
+    if rel in (".", "..") or rel.startswith(".." + os.sep):
+        continue
+    rel_posix = rel.replace("\\", "/")
+    cand = f"{prefix_norm}/{rel_posix}" if prefix_norm else rel_posix
+    if cand.casefold() == norm_guest:
+        sys.exit(0)
+sys.exit(1)
+PY
+    then
+        STAGE_EXE_SEPARATELY=0
+    fi
+fi
+
+if [[ "${STAGE_EXE_SEPARATELY}" -eq 1 ]]; then
+    export DUETOS_STAGE_FILES="${SFN}=${HOST_EXE}"
+    if [[ -n "${DUETOS_STAGE_EXTRA:-}" ]]; then
+        export DUETOS_STAGE_FILES="${DUETOS_STAGE_FILES};${DUETOS_STAGE_EXTRA}"
+    fi
+else
+    export DUETOS_STAGE_FILES="${DUETOS_STAGE_EXTRA:-}"
 fi
 
 CALLER_EXTRA_CMDLINE="${DUETOS_EXTRA_CMDLINE:-}"
@@ -160,6 +238,9 @@ echo "[run-exe] cmdline  : ${DUETOS_EXTRA_CMDLINE}"
 if [[ -n "${DUETOS_STAGE_EXTRA:-}" ]]; then
     echo "[run-exe] companions: ${DUETOS_STAGE_EXTRA}"
 fi
+if [[ -n "${DUETOS_STAGE_DIRS:-}" ]]; then
+    echo "[run-exe] stage dirs: ${DUETOS_STAGE_DIRS}"
+fi
 if [[ -n "${DUETOS_GUARD_ALLOW:-}" ]]; then
     echo "[run-exe] guard-allow: ${DUETOS_GUARD_ALLOW}"
 fi
@@ -167,6 +248,9 @@ echo "[run-exe] log      : ${LOG}"
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
     echo "[run-exe] dry-run stage: ${DUETOS_STAGE_FILES}"
+    if [[ -n "${DUETOS_STAGE_DIRS:-}" ]]; then
+        echo "[run-exe] dry-run dirs : ${DUETOS_STAGE_DIRS}"
+    fi
     exit 0
 fi
 

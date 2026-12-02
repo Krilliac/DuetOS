@@ -55,6 +55,15 @@ set +e
     /export:GetFileSecurityW \
     /export:SetFileSecurityW \
     /export:IsTextUnicode \
+    /export:LsaOpenPolicy \
+    /export:LsaAddAccountRights \
+    /export:LsaClose \
+    /export:RegDeleteKeyExW \
+    /export:GetSecurityDescriptorLength \
+    /export:OpenServiceW \
+    /export:StartServiceW \
+    /export:QueryServiceStatusEx \
+    /export:ControlService \
     /out:"${DLL}" "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}
 set -e

@@ -251,8 +251,11 @@ struct ExecContext
     u32 composite_offset[kMaxIds];
     u8 heap[kSsaHeapBytes];
     u32 heap_used;
-    u32 type_of[kMaxIds]; // type_id per result-id; cached at first def
-    u32 prev_block_label; // for Phi resolution
+    u32 type_of[kMaxIds];         // type_id per result-id; cached at first def
+    u32 var_index[kMaxIds];       // 1-based Variable index for pointer results / params
+    u32 sampled_binding[kMaxIds]; // (set<<8)|binding|0x80000000 for UniformConstant loads
+    u32 input_loc[kMaxIds];       // 1-based Input location for OpDPdx/OpDPdy lookup
+    u32 prev_block_label;         // for Phi resolution
     u32 cur_block_label;
     u32 jump_target; // 0 = no jump
     bool returned;
@@ -324,6 +327,50 @@ u32 ComponentCount(const Program* p, u32 type_id)
         return 1;
     }
     return 0;
+}
+
+u32 TypeByteSize(const Program* p, u32 type_id, u32 depth = 0)
+{
+    if (depth >= 8)
+        return 4u;
+    const TypeRecord* t = TypeOf(p, type_id);
+    if (t == nullptr)
+        return 4u;
+    if (t->byte_size != 0)
+        return t->byte_size;
+    switch (t->kind)
+    {
+    case TypeKind::Bool:
+        return 4u;
+    case TypeKind::Int:
+    case TypeKind::Float:
+    {
+        const u32 b = (t->width + 7u) / 8u;
+        return (b < 4u) ? 4u : b;
+    }
+    case TypeKind::Vector:
+        return TypeByteSize(p, t->component_id, depth + 1) * t->component_count;
+    case TypeKind::Matrix:
+        return TypeByteSize(p, t->component_id, depth + 1) * t->component_count;
+    case TypeKind::Array:
+    {
+        const u32 es = (t->array_stride != 0) ? t->array_stride : TypeByteSize(p, t->component_id, depth + 1);
+        return es * t->component_count;
+    }
+    case TypeKind::Struct:
+    {
+        u32 sz = 0;
+        for (u32 i = 0; i < t->member_count; ++i)
+        {
+            const u32 ms = TypeByteSize(p, t->members[i], depth + 1);
+            const u32 end = (t->member_offsets[i] != 0) ? (t->member_offsets[i] + ms) : (sz + ms);
+            sz = (end > sz) ? end : (sz + ms);
+        }
+        return (sz + 3u) & ~3u;
+    }
+    default:
+        return 4u;
+    }
 }
 
 bool AllocComposite(ExecContext& ec, u32 id, u32 type_id, u32* out_offset, u32* out_count)
@@ -653,74 +700,78 @@ void DoLoad(ExecContext& ec, u32 type_id, u32 result_id, u32 ptr_id)
     // before indexing p->id_kinds[kMaxIds].
     if (ptr_id == 0 || ptr_id >= kMaxIds)
         return;
-    // Pointer is either an OpVariable id (direct) or an
-    // OpAccessChain result (we record the resolved storage offset
-    // there). For variables we read from the storage heap; for
-    // access-chain we read from the offset stored in ssa_value.
+    // Pointer is either an OpVariable id (direct), a Param aliasing a
+    // pointer argument, or an OpAccessChain result.
     const Program* p = ec.prog;
     u32 src_bytes_offset = 0;
+    u32 src_limit = kMaxStorageBytes;
     const u8* src_base = nullptr;
+    StorageClass sc = StorageClass::Private;
+    u32 var_plus1 = 0;
     if (p->id_kinds[ptr_id] == IdKind::Variable)
     {
+        var_plus1 = p->id_to_index[ptr_id] + 1u;
         const VariableRecord& v = p->variables[p->id_to_index[ptr_id]];
-        switch (v.storage)
-        {
-        case StorageClass::Input:
-            src_base = p->input.bytes;
-            break;
-        case StorageClass::Output:
-            src_base = p->output.bytes;
-            break;
-        case StorageClass::UniformConstant:
-            src_base = p->uniform_constant.bytes;
-            break;
-        case StorageClass::Uniform:
-            src_base = p->uniform.bytes;
-            break;
-        case StorageClass::PushConstant:
-            src_base = p->push_constant.bytes;
-            break;
-        default:
-            src_base = p->private_storage.bytes;
-            break;
-        }
+        sc = v.storage;
         src_bytes_offset = v.storage_offset;
     }
     else
     {
-        // AccessChain stashes (storage_class<<24 | offset) in the
-        // scalar value; resolve back via the high byte.
+        var_plus1 = ec.var_index[ptr_id];
         const u32 packed = ec.scalar[ptr_id].bits;
-        const u32 sc = (packed >> 24) & 0xFFu;
+        sc = static_cast<StorageClass>((packed >> 24) & 0xFFu);
         src_bytes_offset = packed & 0x00FFFFFFu;
-        switch (static_cast<StorageClass>(sc))
+    }
+    switch (sc)
+    {
+    case StorageClass::Input:
+        src_base = p->input.bytes;
+        if (var_plus1 != 0 && result_id != 0 && result_id < kMaxIds)
         {
-        case StorageClass::Input:
-            src_base = p->input.bytes;
-            break;
-        case StorageClass::Output:
-            src_base = p->output.bytes;
-            break;
-        case StorageClass::UniformConstant:
-            src_base = p->uniform_constant.bytes;
-            break;
-        case StorageClass::Uniform:
-            src_base = p->uniform.bytes;
-            break;
-        case StorageClass::PushConstant:
-            src_base = p->push_constant.bytes;
-            break;
-        default:
-            src_base = p->private_storage.bytes;
-            break;
+            const VariableRecord& v = p->variables[var_plus1 - 1u];
+            if (v.location < Program::kMaxInputLocations)
+                ec.input_loc[result_id] = v.location + 1u;
         }
+        break;
+    case StorageClass::Output:
+        src_base = p->output.bytes;
+        break;
+    case StorageClass::UniformConstant:
+        src_base = p->uniform_constant.bytes;
+        if (var_plus1 != 0 && result_id != 0 && result_id < kMaxIds)
+        {
+            const VariableRecord& v = p->variables[var_plus1 - 1u];
+            const u32 dset = (v.descriptor_set == 0xFFFFFFFFu) ? 0u : v.descriptor_set;
+            const u32 dbind = (v.descriptor_binding == 0xFFFFFFFFu) ? 0u : v.descriptor_binding;
+            ec.sampled_binding[result_id] = (dset << 8) | (dbind & 0xFFu) | 0x80000000u;
+        }
+        break;
+    case StorageClass::Uniform:
+        src_base = p->uniform.bytes;
+        if (var_plus1 != 0)
+        {
+            const VariableRecord& v = p->variables[var_plus1 - 1u];
+            if (v.descriptor_set < Program::kMaxDescriptorSets && v.descriptor_binding < Program::kMaxBindingsPerSet &&
+                p->descriptor_data[v.descriptor_set][v.descriptor_binding] != nullptr)
+            {
+                src_base = p->descriptor_data[v.descriptor_set][v.descriptor_binding];
+                src_limit = p->descriptor_data_size[v.descriptor_set][v.descriptor_binding];
+            }
+        }
+        break;
+    case StorageClass::PushConstant:
+        src_base = p->push_constant.bytes;
+        break;
+    default:
+        src_base = p->private_storage.bytes;
+        break;
     }
     const u32 n = ComponentCount(p, type_id);
     u32 buf[16]{};
     for (u32 i = 0; i < n && i < 16; ++i)
     {
         const u32 b = src_bytes_offset + i * 4u;
-        if (b + 4u > kMaxStorageBytes)
+        if (b + 4u > src_limit)
             break;
         buf[i] = (static_cast<u32>(src_base[b]) | (static_cast<u32>(src_base[b + 1]) << 8) |
                   (static_cast<u32>(src_base[b + 2]) << 16) | (static_cast<u32>(src_base[b + 3]) << 24));
@@ -797,23 +848,36 @@ void DoStore(ExecContext& ec, u32 ptr_id, u32 value_id)
 
 void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id, const u32* idx_ids, u32 idx_count)
 {
-    // Resolve a pointer to a base variable + chain of index ids
-    // (each pointing at an OpConstant of int type) into a byte
-    // offset within the variable's storage backing. Packs the
-    // result as (storage_class<<24 | byte_offset) into the scalar
-    // slot so subsequent Load / Store can unpack it without
-    // touching the pointer type system.
-    (void)type_id;
+    // Resolve a pointer (OpVariable, OpFunctionParameter, or prior
+    // OpAccessChain result) + chain of index ids into (storage<<24 | offset).
     Program* p = ec.prog;
-    // `base_ptr_id` is a raw operand from the untrusted module; bound
-    // it before indexing p->id_kinds[kMaxIds].
     if (base_ptr_id == 0 || base_ptr_id >= kMaxIds)
         return;
-    if (p->id_kinds[base_ptr_id] != IdKind::Variable)
+    StorageClass base_storage = StorageClass::Private;
+    u32 offset = 0;
+    u32 cur_type_id = 0;
+    u32 var_plus1 = 0;
+    if (p->id_kinds[base_ptr_id] == IdKind::Variable)
+    {
+        var_plus1 = p->id_to_index[base_ptr_id] + 1u;
+        const VariableRecord& v = p->variables[p->id_to_index[base_ptr_id]];
+        base_storage = v.storage;
+        offset = v.storage_offset;
+        cur_type_id = v.type_id;
+    }
+    else if (p->id_kinds[base_ptr_id] == IdKind::Param ||
+             (ec.composite_offset[base_ptr_id] == 0 && ec.type_of[base_ptr_id] != 0))
+    {
+        var_plus1 = ec.var_index[base_ptr_id];
+        const u32 packed_base = ec.scalar[base_ptr_id].bits;
+        base_storage = static_cast<StorageClass>((packed_base >> 24) & 0xFFu);
+        offset = packed_base & 0x00FFFFFFu;
+        cur_type_id = ec.type_of[base_ptr_id];
+    }
+    else
+    {
         return;
-    const VariableRecord& v = p->variables[p->id_to_index[base_ptr_id]];
-    u32 offset = v.storage_offset;
-    u32 cur_type_id = v.type_id;
+    }
     // Strip the outer Pointer.
     if (cur_type_id < kMaxIds && p->id_kinds[cur_type_id] == IdKind::Type)
     {
@@ -843,9 +907,15 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
             break;
         }
         case TypeKind::Vector:
-        case TypeKind::Array:
         {
             offset += idx * 4u; // 32-bit components
+            cur_type_id = ct->component_id;
+            break;
+        }
+        case TypeKind::Array:
+        {
+            const u32 elem_stride = (ct->array_stride != 0) ? ct->array_stride : TypeByteSize(p, ct->component_id);
+            offset += idx * elem_stride;
             cur_type_id = ct->component_id;
             break;
         }
@@ -861,8 +931,10 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
             return;
         }
     }
-    const u32 packed = (static_cast<u32>(v.storage) << 24) | (offset & 0x00FFFFFFu);
+    const u32 packed = (static_cast<u32>(base_storage) << 24) | (offset & 0x00FFFFFFu);
     SetScalar(ec, result_id, type_id, packed);
+    if (result_id != 0 && result_id < kMaxIds)
+        ec.var_index[result_id] = var_plus1;
 }
 
 void DoCompositeExtract(ExecContext& ec, u32 type_id, u32 result_id, u32 composite_id, const u32* idx_lits,
@@ -914,6 +986,24 @@ void DoVectorShuffle(ExecContext& ec, u32 type_id, u32 result_id, u32 v1_id, u32
             r[i] = b[idx - n1];
     }
     StoreResultComponents(ec, result_id, type_id, r, n);
+    if (result_id != 0 && result_id < kMaxIds && v1_id < kMaxIds && ec.input_loc[v1_id] != 0)
+    {
+        bool only_v1 = (v2_id == v1_id);
+        if (!only_v1)
+        {
+            only_v1 = true;
+            for (u32 i = 0; i < n; ++i)
+            {
+                if (idx_lits[i] != 0xFFFFFFFFu && idx_lits[i] >= n1)
+                {
+                    only_v1 = false;
+                    break;
+                }
+            }
+        }
+        if (only_v1)
+            ec.input_loc[result_id] = ec.input_loc[v1_id];
+    }
 }
 
 void DoVectorTimesScalar(ExecContext& ec, u32 type_id, u32 result_id, u32 vec_id, u32 scalar_id)
@@ -1148,6 +1238,9 @@ void BindParam(ExecContext& ec, u32 param_id, u32 arg_id)
         ec.scalar[param_id].bits = packed;
         ec.composite_offset[param_id] = 0u;
         ec.type_of[param_id] = v.type_id;
+        ec.var_index[param_id] = p->id_to_index[arg_id] + 1u;
+        ec.input_loc[param_id] = 0u;
+        ec.sampled_binding[param_id] = 0u;
         return;
     }
     // Value argument (scalar or composite) or an AccessChain pointer
@@ -1157,6 +1250,9 @@ void BindParam(ExecContext& ec, u32 param_id, u32 arg_id)
     ec.scalar[param_id] = ec.scalar[arg_id];
     ec.composite_offset[param_id] = ec.composite_offset[arg_id];
     ec.type_of[param_id] = ec.type_of[arg_id];
+    ec.var_index[param_id] = ec.var_index[arg_id];
+    ec.input_loc[param_id] = ec.input_loc[arg_id];
+    ec.sampled_binding[param_id] = ec.sampled_binding[arg_id];
 }
 
 // Bind all call arguments (the words after the function id) to the
@@ -1449,7 +1545,14 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
                 u32 coord_buf[4]{};
                 const u32 cn = LoadOperandComponents(ec, w[4], coord_buf, 4);
                 u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
-                const u64 bound = LookupDescriptor(ec.prog, 0, 0);
+                u32 dset = 0;
+                u32 dbind = 0;
+                if (w[3] < kMaxIds && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                {
+                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
+                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
+                }
+                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
                 if (bound != 0 && cn >= 2)
                 {
                     // Real texture fetch via the descriptor handle.
@@ -1461,7 +1564,7 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
                     // when no sampler is bound, falls back to
                     // ClampToEdge — a defined, undisruptive default
                     // for shaders that don't pin a sampler explicitly.
-                    const u64 sampler = LookupSampler(ec.prog, 0, 0);
+                    const u64 sampler = LookupSampler(ec.prog, dset, dbind);
                     const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_u =
                         ::duetos::subsystems::graphics::internal::SamplerAddressModeFor(sampler);
                     const ::duetos::subsystems::graphics::internal::SamplerAddressMode mode_v =
@@ -1516,7 +1619,14 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
                 u32 coord_buf[4]{};
                 const u32 cn = LoadOperandComponents(ec, w[4], coord_buf, 4);
                 u32 r4[4] = {0, 0, 0, Sf32ToBits(::duetos::core::Sf32One())};
-                const u64 bound = LookupDescriptor(ec.prog, 0, 0);
+                u32 dset = 0;
+                u32 dbind = 0;
+                if (w[3] < kMaxIds && (ec.sampled_binding[w[3]] & 0x80000000u) != 0u)
+                {
+                    dset = (ec.sampled_binding[w[3]] >> 8) & 0xFFu;
+                    dbind = ec.sampled_binding[w[3]] & 0xFFu;
+                }
+                const u64 bound = LookupDescriptor(ec.prog, dset, dbind);
                 if (bound != 0 && cn >= 1)
                 {
                     const i32 px = static_cast<i32>(coord_buf[0]);
@@ -1682,18 +1792,36 @@ void ExecuteBlock(ExecContext& ec, u32 block_index)
         case kOpDPdxCoarse:
         case kOpDPdyCoarse:
         case kOpFwidthCoarse:
-            // GAP: real partial derivatives need 2x2-quad fragment
-            // execution; the serial interpreter has one invocation
-            // active at a time. Return zero, matching the spec's
-            // permitted "implementation-defined" floor for shaders
-            // that read derivatives outside a derivative group.
             if (rid != 0 && wc >= 4)
             {
                 const u32 src_id = w[3];
                 u32 comp[16]{};
                 const u32 n = LoadOperandComponents(ec, src_id, comp, 16);
-                for (u32 c = 0; c < n; ++c)
-                    comp[c] = 0u;
+                u32 loc_plus1 = (src_id < kMaxIds) ? ec.input_loc[src_id] : 0u;
+                if (loc_plus1 != 0 && (loc_plus1 - 1u) < Program::kMaxInputLocations)
+                {
+                    const u32 loc = loc_plus1 - 1u;
+                    const bool is_dx = (op == kOpDPdx || op == kOpDPdxFine || op == kOpDPdxCoarse);
+                    const bool is_dy = (op == kOpDPdy || op == kOpDPdyFine || op == kOpDPdyCoarse);
+                    for (u32 c = 0; c < n && c < 4; ++c)
+                    {
+                        if (is_dx)
+                            comp[c] = ec.prog->input_ddx[loc][c];
+                        else if (is_dy)
+                            comp[c] = ec.prog->input_ddy[loc][c];
+                        else
+                            comp[c] = Sf32ToBits(::duetos::core::Sf32Add(
+                                ::duetos::core::Sf32Abs(Sf32FromBits(ec.prog->input_ddx[loc][c])),
+                                ::duetos::core::Sf32Abs(Sf32FromBits(ec.prog->input_ddy[loc][c]))));
+                    }
+                    for (u32 c = 4; c < n; ++c)
+                        comp[c] = 0u;
+                }
+                else
+                {
+                    for (u32 c = 0; c < n; ++c)
+                        comp[c] = 0u;
+                }
                 StoreResultComponents(ec, rid, tid, comp, (n > 0) ? n : 1u);
             }
             break;

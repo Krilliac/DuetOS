@@ -600,6 +600,16 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
     return true;
 }
 
+void Fat32ProbeAllBlockDevices()
+{
+    KLOG_TRACE_SCOPE("fs/fat32", "Fat32ProbeAllBlockDevices");
+    const u32 block_count = drivers::storage::BlockDeviceCount();
+    for (u32 h = 0; h < block_count; ++h)
+    {
+        (void)Fat32Probe(h, nullptr);
+    }
+}
+
 bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
 {
     KLOG_TRACE_SCOPE("fs/fat32", "Fat32MountForeignReadOnly");
@@ -725,9 +735,7 @@ namespace
         "fs/fat32",
         []() -> ::duetos::core::Result<void>
         {
-            const ::duetos::u32 handles = ::duetos::drivers::storage::BlockDeviceCount();
-            for (::duetos::u32 h = 0; h < handles; ++h)
-                (void)::duetos::fs::fat32::Fat32Probe(h, nullptr);
+            ::duetos::fs::fat32::Fat32ProbeAllBlockDevices();
             return {};
         },
         []() -> ::duetos::core::Result<void> { return ::duetos::fs::fat32::Fat32Shutdown(); });

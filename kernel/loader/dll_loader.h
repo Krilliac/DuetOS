@@ -72,6 +72,24 @@ enum class DllLoadStatus : u8
 
 const char* DllLoadStatusName(DllLoadStatus s);
 
+/// Multi-module static TLS capacity (x64 PE32+ IMAGE_DIRECTORY_ENTRY_TLS).
+/// Shared between `PeLoadResult` (spawn handoff), `Process` (per-process
+/// metadata for secondary threads + runtime LoadLibrary), and `pe_loader.cpp`.
+inline constexpr u64 kTlsMaxModules = 16;
+inline constexpr u64 kTlsMaxCallbacks = 16;
+
+struct TlsModuleDesc
+{
+    u64 module_base;                 // mapped load base (HINSTANCE for TLS callbacks)
+    u64 tmpl_src_va;                 // mapped (relocated) .tls template start VA
+    u64 tmpl_raw;                    // bytes to copy from tmpl_src_va
+    u64 tmpl_zerofill;               // zero tail bytes after raw template
+    u64 index_va;                    // *_tls_index VA inside module (patched to slot index)
+    u32 cb_count;                    // number of registered callbacks (<= kTlsMaxCallbacks)
+    u32 _pad;                        // explicit padding for 8-byte alignment
+    u64 callbacks[kTlsMaxCallbacks]; // absolute (relocated) callback VAs
+};
+
 /// A loaded DLL image. Held by the per-process DLL table (not
 /// yet implemented; stage-2 follow-up). Borrows ownership of
 /// the input file buffer — keep that alive for the lifetime of

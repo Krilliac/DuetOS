@@ -235,3 +235,15 @@ __declspec(dllexport) unsigned long VariantCopy(void* dst, const void* src)
     }
     return 0;
 }
+
+__declspec(dllexport) unsigned long VariantChangeType(void* pvargDest, const void* pvarSrc, unsigned short wFlags,
+                                                      unsigned short vt)
+{
+    (void)wFlags;
+    if (!pvargDest || !pvarSrc)
+        return 0x80070057UL; /* E_INVALIDARG */
+    unsigned short src_vt = *(const unsigned short*)pvarSrc;
+    if (src_vt == vt)
+        return VariantCopy(pvargDest, pvarSrc);
+    return 0x80020008UL; /* DISP_E_BADVARTYPE */
+}

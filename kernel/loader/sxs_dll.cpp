@@ -101,12 +101,12 @@ u64 FindInSet(const DllSet& set, const char* dll_name)
 // path lands with process-teardown DLL unmapping, which does not
 // exist yet. `kSxsCacheBudgetBytes` bounds the damage in the meantime.
 // ---------------------------------------------------------------
-constexpr u32 kCacheSlots = 16;
+constexpr u32 kCacheSlots = 48;
 
 struct CacheEntry
 {
     u32 volume;
-    char path[64];
+    char path[128];
     u8* bytes;
     u64 len;
 };
@@ -445,7 +445,7 @@ u64 SxsLoadNamed(const SxsSource& src, const char* dll_name, duetos::mm::Address
     if (core::IsApiSetContract(dll_name))
         return 0;
 
-    char path[104];
+    char path[128];
     if (!JoinPath(src.dir, dll_name, path, sizeof(path)))
         return 0;
 
@@ -561,10 +561,6 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     if (!fat::Fat32LookupPath(v, dir_path, &dir) || (dir.attributes & 0x10) == 0)
         return 0;
 
-    constexpr u32 kMaxListing = 32;
-    fat::DirEntry kids[kMaxListing];
-    const u32 count = fat::Fat32ListDirByCluster(v, dir.first_cluster, kids, kMaxListing);
-
     SxsSource src{};
     if (!SxsSourceFromPath(volume, dir_path, &src))
         return 0;
@@ -572,6 +568,21 @@ u32 SxsLoadDirectory(u32 volume, const char* dir_path, duetos::mm::AddressSpace*
     // want the directory itself plus a separator.
     if (!JoinPath(dir_path, "/", src.dir, sizeof(src.dir)))
         return 0;
+
+    constexpr u32 kMaxListing = 128;
+    auto* kids = static_cast<fat::DirEntry*>(mm::KMalloc(sizeof(fat::DirEntry) * kMaxListing));
+    if (kids == nullptr)
+        return 0;
+    struct KidsGuard
+    {
+        explicit KidsGuard(fat::DirEntry* ptr) : entries(ptr) {}
+        ~KidsGuard() { mm::KFree(entries); }
+        KidsGuard(const KidsGuard&) = delete;
+        KidsGuard& operator=(const KidsGuard&) = delete;
+        fat::DirEntry* entries;
+    };
+    KidsGuard kids_guard(kids);
+    const u32 count = fat::Fat32ListDirByCluster(v, dir.first_cluster, kids, kMaxListing);
 
     u32 loaded = 0;
     for (u32 i = 0; i < count && *set.count < set.cap && loaded < kSxsMaxLoads; ++i)
@@ -623,7 +634,7 @@ void SxsSelfTest()
     if (fail == nullptr && !NameCiEqual(sfn, "SXSLIB.DLL"))
         fail = "sfn-passthrough";
 
-    char joined[104];
+    char joined[128];
     if (fail == nullptr &&
         (!JoinPath("/GAMES/", "a.dll", joined, sizeof(joined)) || !NameCiEqual(joined, "/GAMES/a.dll")))
     {

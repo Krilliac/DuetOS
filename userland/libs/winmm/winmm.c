@@ -445,3 +445,125 @@ __declspec(dllexport) MMRESULT waveOutGetVolume(HANDLE h, DWORD* vol)
         *vol = 0xFFFFFFFFu; /* max volume */
     return MMSYSERR_NOERROR;
 }
+
+__declspec(dllexport) MMRESULT waveOutGetDevCapsA(unsigned long long uDeviceID, void* pwoc, UINT cbwoc)
+{
+    (void)uDeviceID;
+    if (!pwoc || cbwoc == 0u)
+        return 0x6; /* MMSYSERR_NODRIVER */
+    unsigned char* b = (unsigned char*)pwoc;
+    for (UINT i = 0; i < cbwoc; ++i)
+        b[i] = 0;
+    if (cbwoc >= 52u)
+    {
+        static const char kName[] = "DuetOS Audio";
+        for (int i = 0; kName[i]; ++i)
+            b[8 + i] = (unsigned char)kName[i];
+        *(unsigned short*)(b + 44) = 2u; /* wChannels = stereo */
+    }
+    return MMSYSERR_NOERROR;
+}
+
+__declspec(dllexport) MMRESULT waveOutGetDevCapsW(unsigned long long uDeviceID, void* pwoc, UINT cbwoc)
+{
+    (void)uDeviceID;
+    if (!pwoc || cbwoc == 0u)
+        return 0x6;
+    unsigned char* b = (unsigned char*)pwoc;
+    for (UINT i = 0; i < cbwoc; ++i)
+        b[i] = 0;
+    if (cbwoc >= 84u)
+    {
+        static const char kName[] = "DuetOS Audio";
+        unsigned short* w = (unsigned short*)(b + 8);
+        for (int i = 0; kName[i]; ++i)
+            w[i] = (unsigned short)(unsigned char)kName[i];
+        *(unsigned short*)(b + 76) = 2u; /* wChannels = stereo */
+    }
+    return MMSYSERR_NOERROR;
+}
+
+__declspec(dllexport) MMRESULT waveOutGetPosition(HANDLE hwo, void* pmmt, UINT cbmmt)
+{
+    (void)hwo;
+    if (pmmt && cbmmt >= 8u)
+        *(DWORD*)((unsigned char*)pmmt + 4) = 0u;
+    return MMSYSERR_NOERROR;
+}
+
+/* waveIn* — fail-closed (0 capture devices). */
+__declspec(dllexport) UINT waveInGetNumDevs(void)
+{
+    return 0u;
+}
+
+__declspec(dllexport) MMRESULT waveInGetDevCapsA(unsigned long long uDeviceID, void* pwic, UINT cbwic)
+{
+    (void)uDeviceID;
+    (void)pwic;
+    (void)cbwic;
+    return 0x2; /* MMSYSERR_BADDEVICEID */
+}
+
+__declspec(dllexport) MMRESULT waveInGetDevCapsW(unsigned long long uDeviceID, void* pwic, UINT cbwic)
+{
+    (void)uDeviceID;
+    (void)pwic;
+    (void)cbwic;
+    return 0x2; /* MMSYSERR_BADDEVICEID */
+}
+
+__declspec(dllexport) MMRESULT waveInOpen(HANDLE* phwi, UINT uDeviceID, const void* pwfx, unsigned long long dwCallback,
+                                          unsigned long long dwInstance, DWORD fdwOpen)
+{
+    (void)uDeviceID;
+    (void)pwfx;
+    (void)dwCallback;
+    (void)dwInstance;
+    (void)fdwOpen;
+    if (phwi)
+        *phwi = (HANDLE)0;
+    return 0x6; /* MMSYSERR_NODRIVER */
+}
+
+__declspec(dllexport) MMRESULT waveInClose(HANDLE hwi)
+{
+    (void)hwi;
+    return MMSYSERR_NOERROR;
+}
+
+__declspec(dllexport) MMRESULT waveInPrepareHeader(HANDLE hwi, void* pwh, UINT cbwh)
+{
+    (void)hwi;
+    (void)pwh;
+    (void)cbwh;
+    return MMSYSERR_NOERROR;
+}
+
+__declspec(dllexport) MMRESULT waveInUnprepareHeader(HANDLE hwi, void* pwh, UINT cbwh)
+{
+    (void)hwi;
+    (void)pwh;
+    (void)cbwh;
+    return MMSYSERR_NOERROR;
+}
+
+__declspec(dllexport) MMRESULT waveInAddBuffer(HANDLE hwi, void* pwh, UINT cbwh)
+{
+    (void)hwi;
+    (void)pwh;
+    (void)cbwh;
+    return 0x6; /* MMSYSERR_NODRIVER */
+}
+
+__declspec(dllexport) MMRESULT waveInStart(HANDLE hwi)
+{
+    (void)hwi;
+    return 0x6; /* MMSYSERR_NODRIVER */
+}
+
+__declspec(dllexport) MMRESULT waveInReset(HANDLE hwi)
+{
+    (void)hwi;
+    return MMSYSERR_NOERROR;
+}

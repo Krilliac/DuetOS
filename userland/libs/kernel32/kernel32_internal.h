@@ -104,3 +104,4 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
 /* Internal path helpers shared across kernel32 TUs (implemented in kernel32_fs.c). */
 int kernel32_path_has_dotdot(const char* s);
 int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);
+int kernel32_collapse_dot_segments(char* path);

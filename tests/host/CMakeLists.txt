@@ -2160,3 +2160,28 @@ target_link_libraries(test_pe_elf_interop_contract PRIVATE Threads::Threads)
 
 # Phase 4 ACPI display backlight policy, snapping/stepping, and mock backend roundtrips.
 add_host_test(backlight_control)
+
+# Complex apps Vulkan SPIR-V & shader pipeline-pin regressions:
+# ArrayStride + Uniform UBO descriptor_data reads, ReadOutputBuiltin with
+# Location 0 preceding gl_PerVertex, OpAccessChain on Param/chained pointers,
+# OpDPdx/OpDPdy/OpFwidth derivatives, and VkDestroyShaderModule pipeline_pins
+# retention + zero-leak teardown (ASan+UBSan and TSan).
+add_host_test(complex_apps_regression)
+target_compile_definitions(test_complex_apps_regression PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_complex_apps_regression
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_commands.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_parse.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_spirv_exec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/graphics/graphics_vk_shaderraster.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+endif()
+target_link_libraries(test_complex_apps_regression PRIVATE Threads::Threads)

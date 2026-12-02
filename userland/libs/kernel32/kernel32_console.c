@@ -480,3 +480,42 @@ __declspec(dllexport) BOOL WriteConsoleOutputA(HANDLE hConsoleOutput, const void
     (void)lpWriteRegion;
     return 1;
 }
+
+__declspec(dllexport) BOOL WriteConsoleOutputCharacterA(HANDLE hConsoleOutput, const char* lpCharacter, DWORD nLength,
+                                                        DWORD dwWriteCoord, DWORD* lpNumberOfCharsWritten)
+{
+    (void)hConsoleOutput;
+    (void)dwWriteCoord;
+    if (lpCharacter == (const char*)0)
+    {
+        if (lpNumberOfCharsWritten != (DWORD*)0)
+            *lpNumberOfCharsWritten = 0;
+        return 0;
+    }
+    if (nLength > 0)
+    {
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)2) /* SYS_WRITE */, "D"((long long)1), "S"((long long)(UINT_PTR)lpCharacter),
+                           "d"((long long)nLength)
+                         : "memory");
+        (void)rv;
+    }
+    if (lpNumberOfCharsWritten != (DWORD*)0)
+        *lpNumberOfCharsWritten = nLength;
+    return 1;
+}
+
+__declspec(dllexport) BOOL Beep(DWORD dwFreq, DWORD dwDuration)
+{
+    (void)dwFreq;
+    (void)dwDuration;
+    return 1;
+}
+
+__declspec(dllexport) BOOL AttachConsole(DWORD dwProcessId)
+{
+    (void)dwProcessId;
+    return 1;
+}

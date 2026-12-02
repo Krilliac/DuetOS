@@ -714,7 +714,7 @@ struct Process
     // arrays in the kernel ELF. LoadLibrary appends at runtime, so
     // foreign readers must first acquire ScopedProcessRuntimeAccess;
     // an Exited identity header is not an admitted DLL-table query.
-    static constexpr u64 kDllImageCap = 48;
+    static constexpr u64 kDllImageCap = 96;
     DllImage dll_images[kDllImageCap];
     u64 dll_image_count;
     // Leaf lock protecting dll_images[]/dll_image_count against concurrent
@@ -1310,18 +1310,45 @@ struct Process
     // tls_tmpl_src_va (mapped, post-reloc); tls_tmpl_raw is the
     // copied byte count, tls_tmpl_zerofill the zero tail. The
     // callback VAs are absolute (already relocated).
-    static constexpr u64 kTlsMaxCallbacks = 16;
+    static constexpr u64 kTlsMaxModules = duetos::core::kTlsMaxModules;
+    static constexpr u64 kTlsMaxCallbacks = duetos::core::kTlsMaxCallbacks;
+    // Per-thread secondary-thread TEB/TLS arena layout, shared between
+    // `thread_syscall.cpp` (thread creation) and `pe_loader.cpp` (runtime
+    // LoadLibrary static-TLS patching of live secondary threads).
+    // 8 threads × 5 MiB = 40 MiB inside [0x74000000, 0x76800000), well clear
+    // of main-thread TLS (0x70..0x73xxxxxx) and main stack (<= 0x7FBE0000).
+    static constexpr u64 kPerThreadTlsBase = 0x74000000ULL;
+    static constexpr u64 kPerThreadTlsStride = 0x500000ULL; // 5 MiB / thread slot
+    static constexpr u64 kPerThreadTebOff = 0x00000ULL;
+    static constexpr u64 kPerThreadArrOff = 0x01000ULL;
+    static constexpr u64 kPerThreadTrampOff = 0x02000ULL;
+    static constexpr u64 kPerThreadBlkOff = 0x10000ULL;       // slot 0 block start
+    static constexpr u64 kPerThreadBlkMaxPages = 64;          // 256 KiB / module
+    static constexpr u64 kPerThreadModuleStride = 0x40000ULL; // 256 KiB stride per TLS module
+    static_assert(kPerThreadBlkOff + kTlsMaxModules * kPerThreadModuleStride <= kPerThreadTlsStride,
+                  "per-thread multi-module TLS blocks exceed thread slot stride");
+    static_assert(kPerThreadTlsBase + kWin32ThreadCap * kPerThreadTlsStride < kUserStackTopVa - kUserStackReserveMax,
+                  "per-thread TLS arena collides with main-thread stack reservation");
     bool tls_present;
     u64 tls_tmpl_src_va;
     u64 tls_tmpl_raw;
     u64 tls_tmpl_zerofill;
-    u64 tls_index_va; // *_tls_index lives here (already 0 for v0)
+    u64 tls_index_va; // *_tls_index lives here (slot 0 mirror)
     u32 tls_cb_count;
     u64 tls_callbacks[kTlsMaxCallbacks];
     // Per-thread TEB/TLS region cursor. Thread N's TEB +
     // TLS-array + TLS-block are carved from a per-process window
     // so they never collide with the main thread's fixed VAs.
     u64 tls_thread_region_cursor;
+    // Multi-module static-TLS table (EXE + spawn-time SxS DLLs +
+    // runtime LoadLibrary DLLs). Slot 0 is mirrored into the
+    // legacy tls_present/tls_tmpl_* fields above for backward
+    // compatibility. Leaf spinlock serializes runtime LoadLibrary
+    // slot publication against concurrent SYS_THREAD_CREATE snapshots.
+    mutable sync::SpinLock static_tls_lock;
+    u32 tls_module_count;
+    u32 _static_tls_pad;
+    TlsModuleDesc tls_modules[kTlsMaxModules];
 
     // Win32 VirtualAlloc bump arena — backs VirtualAlloc /
     // VirtualFree / VirtualProtect. Each SYS_VMAP
@@ -1344,16 +1371,33 @@ struct Process
     static_assert(kCompatAutoVmLimit == kWin32VmapBase,
                   "automatic Win32 mappings must stop where the VirtualAlloc arena begins");
     static constexpr u64 kWin32VmapCapPages = 65536; // 256 MiB VA window [0x40000000, 0x50000000)
-    u64 vmap_base;                                   // = kWin32VmapBase after PE load
-    u64 vmap_pages_used;                             // bump cursor in pages
+    // 64-bit high canonical user VA arena for large VirtualAlloc reservations
+    // (e.g. UnityPlayer.dll 512 MiB MEM_RESERVE arenas, Mono GC heaps, Unreal
+    // allocators) and low-VA spillover. MEM_RESERVE only claims a region slot
+    // and advances `vmap_high_pages_used`; zero physical frames or page tables
+    // are allocated until MEM_COMMIT. Sits at 2 TiB — well above 32-bit space,
+    // Win32 fixed subsystem VAs [0x50000000, 0x80000000), and default PE32+
+    // image bases (0x140000000 / 0x180000000), and well below high Windows DLL
+    // bases (0x00007FF800000000+) and canonical user top (0x0000800000000000).
+    // Never handed to 32-bit PE32 processes (`user_is_pe32 == true`).
+    static constexpr u64 kWin32VmapHighVa = 0x0000020000000000ULL;
+    static constexpr u64 kWin32VmapHighCapPages = 4194304; // 16 GiB VA window [0x20000000000, 0x20400000000)
+    static_assert((kWin32VmapHighVa & 0xFFFFULL) == 0, "high VirtualAlloc arena must be 64 KiB aligned");
+    static_assert(kWin32VmapHighCapPages <= 0xFFFFFFFFULL, "high VirtualAlloc cap must fit Win32VmapRegion::pages u32");
+    static_assert(kWin32VmapHighVa + kWin32VmapHighCapPages * 4096ULL < 0x00007FFF00000000ULL,
+                  "high VirtualAlloc arena must stay inside canonical 64-bit user space");
+    u64 vmap_base;            // = kWin32VmapBase after PE load
+    u64 vmap_pages_used;      // low-VA bump cursor in pages
+    u64 vmap_high_pages_used; // 64-bit high-VA bump cursor in pages (zero-init by ProcessCreate)
 
     // VirtualAlloc reserve/commit tracking (T5-01). Small regions
     // (<= kWin32VmapRegionPagesMax = 32 pages) use exact per-page
     // `committed_bits` and `guard_bits` bitmaps. Large reservations
-    // (up to kWin32VmapCapPages = 256 MiB, e.g. sort.exe reserving a
-    // large VA window and committing 4 KiB pages incrementally) track
-    // their committed subrange via [committed_lo_page, committed_hi_page)
-    // and probe live PTEs in the process AddressSpace.
+    // (up to kWin32VmapCapPages for PE32 or kWin32VmapHighCapPages for
+    // 64-bit PE32+, e.g. UnityPlayer.dll reserving 512 MiB and committing
+    // chunks incrementally) track their committed subrange via
+    // [committed_lo_page, committed_hi_page) and probe live PTEs in the
+    // process AddressSpace.
     struct Win32VmapRegion
     {
         bool in_use;
@@ -1366,9 +1410,9 @@ struct Process
         u32 committed_lo_page; // large regions: lowest committed page index
         u32 committed_hi_page; // large regions: one-past-last committed page index
     };
-    static constexpr u64 kWin32VmapRegionCap = 16;
+    static constexpr u64 kWin32VmapRegionCap = 64;
     static constexpr u32 kWin32VmapRegionPagesMax = 32;
-    static constexpr u32 kWin32VmapLargeCommitPagesMax = 4096; // 16 MiB per single commit call
+    static constexpr u32 kWin32VmapLargeCommitPagesMax = 16384; // 64 MiB per single commit/protect call
     Win32VmapRegion vmap_regions[kWin32VmapRegionCap];
 
     // Linux signal-handler table — backs rt_sigaction. Each slot

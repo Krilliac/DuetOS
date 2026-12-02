@@ -2645,6 +2645,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::fs::RamVolSelfTest());
 
     SerialWrite("[boot] Probing GPT on block devices.\n");
+    duetos::fs::gpt::GptProbeAllBlockDevices();
     DUETOS_BOOT_SELFTEST(duetos::fs::gpt::GptSelfTest());
 
     // virtio-blk IRQ-completion + multi-in-flight self-test. Runs
@@ -2666,6 +2667,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::diag::minidump::DiskPersistSelfTest());
 
     SerialWrite("[boot] Probing FAT32 on block devices.\n");
+    duetos::fs::fat32::Fat32ProbeAllBlockDevices();
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::fat32::Fat32OwnershipSelfTest());
     // fs/fat32 fault domain self-registers via
@@ -2989,11 +2991,13 @@ void PeexecDeferredTask(void*)
     const fat::Volume* v = nullptr;
     for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
     {
-        const duetos::u32 bdc = duetos::drivers::storage::BlockDeviceCount();
-        for (duetos::u32 h = 0; h < bdc; ++h)
+        v = fat::Fat32Volume(0);
+        if (v != nullptr)
         {
-            (void)fat::Fat32Probe(h, nullptr);
+            break;
         }
+        duetos::fs::gpt::GptProbeAllBlockDevices();
+        fat::Fat32ProbeAllBlockDevices();
         v = fat::Fat32Volume(0);
         if (v != nullptr)
         {
@@ -3018,14 +3022,14 @@ void PeexecDeferredTask(void*)
     // the full size_bytes the dir entry advertises. This rides out the
     // selection race and the truncating-read flake without changing the
     // FS itself.
-    // Real apps are far larger than the old 1 MiB cap — e.g. a 2006-era
-    // game .exe is ~5 MiB on disk. The read buffer is sized to the dir
-    // entry and KMalloc'd from the 64 MiB kheap (then freed right after
-    // SpawnPeFile copies the image into the new address space), rather
-    // than reserving a permanent multi-MiB .bss buffer against the
-    // already-tight boot heap headroom. Capped so a corrupt size can't
+    // Real apps are far larger than the old 1 MiB / 8 MiB caps — e.g.
+    // Unreal/Unity executables like VNGame.exe are ~24 MiB on disk. The
+    // read buffer is sized to the dir entry and KMalloc'd from the kheap
+    // (then freed right after SpawnPeFile copies the image into the new
+    // address space), rather than reserving a permanent multi-MiB .bss
+    // buffer against boot heap headroom. Capped so a corrupt size can't
     // try to allocate the whole heap.
-    constexpr duetos::u64 kPeExecMaxBytes = 8u << 20; // 8 MiB
+    constexpr duetos::u64 kPeExecMaxBytes = 64u << 20; // 64 MiB
     duetos::u8* peexec_buf = nullptr;
     duetos::u64 peexec_cap = 0;
     duetos::i64 rn = 0;
@@ -3055,7 +3059,7 @@ void PeexecDeferredTask(void*)
             {
                 if (entry.size_bytes == 0 || entry.size_bytes > kPeExecMaxBytes)
                 {
-                    SerialWrite("[peexec] FAIL: file too large (>8 MiB) or empty\n");
+                    SerialWrite("[peexec] FAIL: file too large (>64 MiB) or empty\n");
                     return;
                 }
                 peexec_buf = static_cast<duetos::u8*>(duetos::mm::KMalloc(entry.size_bytes));

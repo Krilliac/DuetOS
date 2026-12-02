@@ -34,6 +34,7 @@
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "log/klog.h"
+#include "mm/kheap.h"
 #include "mm/slab.h"
 #include "util/types.h"
 
@@ -59,19 +60,18 @@ using ::duetos::core::Result;
 // arena) carves the region up.
 constexpr ::duetos::u64 kUnmappedKernelVa = 0xFFFFFFFFEDEAD000ULL;
 
-// Per-trigger guardrail for the slab drain. 1 << 20 objects of 64 B
-// is ~64 MiB of kheap-backed slab storage; on a CI machine with a
-// smaller kheap the cap is unreachable and we hit nullptr long
-// before it, which is the intended exit. The cap exists to bound a
-// misconfigured-slab regression that would loop indefinitely.
-constexpr ::duetos::u64 kOomDrainCap = 1u << 20;
-
 // Width of one slab object. 64 B is the smallest size that still
 // holds a void* freelist link with room for the slab's per-object
 // poison check; anything smaller would force a parallel tracking
 // array (which the brief forbids).
 constexpr ::duetos::u32 kOomSlabObjSize = 64;
 constexpr ::duetos::u32 kOomSlabAlign = 8;
+
+// Per-trigger guardrail for the slab drain. Derived from `kKernelHeapBytes`
+// with 2x headroom so raising the kheap pool never causes a false BadState
+// before `SlabAlloc` exhausts the heap, while still bounding a
+// misconfigured-slab regression that would loop indefinitely.
+constexpr ::duetos::u64 kOomDrainCap = (::duetos::mm::kKernelHeapBytes / kOomSlabObjSize) * 2;
 
 // Free every object on the intrusive freelist rooted at `head`. Used
 // by both the success and the cap-reached exit so the slab cache is

@@ -886,7 +886,7 @@ constinit RamfsNode k_proc_dir = {
 // spawn preload path knows about becomes findable by name at
 // runtime through SYS_DLL_LOAD_FROM_PATH / LoadLibraryW. The
 // firmware subdirectory entry is always slot 0.
-constexpr u32 kLibDllNodeCap = 64;
+constexpr u32 kLibDllNodeCap = 128;
 RamfsNode g_lib_dll_nodes[kLibDllNodeCap] = {};
 // +2: firmware node + nullptr terminator.
 const RamfsNode* g_lib_children[kLibDllNodeCap + 2] = {};

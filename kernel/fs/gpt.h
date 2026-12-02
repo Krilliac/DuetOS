@@ -106,9 +106,16 @@ u32 GptDiskCount();
 /// Accessor. Returns nullptr on out-of-range index.
 const Disk* GptDisk(u32 index);
 
-/// Boot-time self-test: walk every block device, call `GptProbe`
-/// on each, log the result. No PASS/FAIL since non-GPT disks are
-/// a legitimate state for ramtest0; the LOG is the signal.
+/// Probe every currently-registered block device (captured up front so
+/// registered `<parent>p<N>` partitions are not recursively probed) for
+/// a GPT layout, skipping handles already recorded in the disk
+/// registry. Must run unconditionally at boot (including Release builds)
+/// so GPT partitions are exposed as block devices before filesystem probing.
+void GptProbeAllBlockDevices();
+
+/// Boot-time self-test: ensures GPT block devices have been probed,
+/// then exercises `GptInitDisk` -> `GptProbe` on a transient RAM disk
+/// and verifies crash-dump reservation bounds math.
 void GptSelfTest();
 
 /// One partition's worth of input to `GptInitDisk`. Caller fills

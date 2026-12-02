@@ -39,22 +39,14 @@ namespace duetos::mm
 /// same 16-byte payload slot.
 inline constexpr u64 kHeapAlignment = 16;
 
-/// Kernel heap pool size. 64 MiB (= 16384 contiguous 4 KiB frames). The
-/// original 2 MiB sizing was a "boot-era data structures only" budget that
-/// the boot-time self-test battery (ring3-smoke, pe-compat, linux-smoke)
-/// outgrew once the kernel actually runs the full battery on a healthy
-/// boot — `AddressSpaceCreate` alone is 128 KiB per ring-3 task and the
-/// linux-smoke batch queues ~13 tasks (panic site: kernel/mm/kheap.cpp:446
-/// "KMalloc OOM - pool exhausted, request size 0x20080").
-///
-/// NOTE: 64 MiB is NOT comfortable headroom — the full non-emulator boot
-/// battery (the ~12 security probes + ring3 trio + PE smokes + Linux
-/// batch, all spawning 128 KiB address spaces concurrently before the
-/// reaper catches up) has been observed to reach this ceiling and OOM
-/// `AddressSpaceCreate`. The durable fix is to shrink the per-AS cost
-/// (lazy/grown region table — see mm/address_space.h), NOT to keep
-/// growing this number; raising the heap just moves the wall.
-inline constexpr u64 kKernelHeapBytes = 64ULL * 1024 * 1024;
+/// Kernel heap pool size. 128 MiB (= 32768 contiguous 4 KiB frames).
+/// Safely fits within the default 512 MiB QEMU/Bochs RAM budget (~285+
+/// MiB of physical frames remain free after kernel image + heap) while
+/// providing headroom for large Win32 PE read buffers (e.g. VNGame.exe
+/// ~24 MiB), the side-by-side DLL file cache (`kSxsCacheBudgetBytes` =
+/// 80 MiB), and on-demand `AddressSpace` region tables up to 32768
+/// entries without exhausting `KMalloc`.
+inline constexpr u64 kKernelHeapBytes = 128ULL * 1024 * 1024;
 
 struct KernelHeapStats
 {

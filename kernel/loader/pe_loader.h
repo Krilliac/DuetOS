@@ -250,17 +250,21 @@ struct PeLoadResult
                 // Non-zero value is the GSBASE to load before
                 // ring-3 entry.
 
-    // Static-TLS template descriptor (T6-01). Filled by
-    // SetupStaticTls when the image has a TLS directory; copied
-    // onto Process by the spawn path so SYS_THREAD_CREATE can
-    // replicate per-thread TEB + TLS block + DLL_THREAD_ATTACH.
+    // Static-TLS template descriptor (T6-01 + multi-module DLL TLS).
+    // Filled by SetupStaticTls when the EXE or any preloaded/SxS DLL has
+    // a TLS directory; copied onto Process by the spawn path so
+    // SYS_THREAD_CREATE can replicate per-thread TEB + TLS blocks +
+    // DLL_THREAD_ATTACH across all modules. Slot 0 is mirrored into the
+    // legacy `tls_present`/`tls_tmpl_*` fields for backward compatibility.
     bool tls_present;
-    u64 tls_tmpl_src_va;   // mapped (relocated) template start
-    u64 tls_tmpl_raw;      // bytes to copy
-    u64 tls_tmpl_zerofill; // zero tail bytes
-    u64 tls_index_va;      // *_tls_index VA (already 0 for v0)
+    u64 tls_tmpl_src_va;   // mapped (relocated) template start (slot 0)
+    u64 tls_tmpl_raw;      // bytes to copy (slot 0)
+    u64 tls_tmpl_zerofill; // zero tail bytes (slot 0)
+    u64 tls_index_va;      // *_tls_index VA (slot 0)
     u32 tls_cb_count;
-    u64 tls_callbacks[16]; // absolute (relocated) callback VAs
+    u64 tls_callbacks[16]; // absolute (relocated) callback VAs (slot 0)
+    u32 tls_module_count;
+    TlsModuleDesc tls_modules[kTlsMaxModules];
 };
 
 /// Load a validated PE into `as`. On failure, the AS may hold
@@ -303,6 +307,22 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
 /// into `proc->win32_iat_misses`. Call once right after
 /// ProcessCreate. Idempotent: drains the staging buffer to empty.
 void PeLoadDrainIatMisses(duetos::core::Process* proc);
+
+/// Inspect a freshly mapped & relocated PE32+ DLL (`img`) during runtime
+/// `LoadLibrary` (`SYS_DLL_LOAD_FROM_PATH`) and, if it carries a non-empty
+/// `IMAGE_DIRECTORY_ENTRY_TLS`, allocate the next static-TLS module slot,
+/// patch its `_tls_index`, map and initialize its TLS data block, wire
+/// `TEB->ThreadLocalStoragePointer[slot]` for the main thread, calling
+/// thread, and any already-running secondary threads (mapping the TLS
+/// pointer array page on demand if this is the process's first static-TLS
+/// module), and publish the `TlsModuleDesc` onto `proc->tls_modules[]` for
+/// future threads.
+///
+/// Caller must hold `ScopedProcessRuntimeAccess(proc)` and
+/// `proc->dll_load_lock`. Returns `true` if the DLL has no TLS directory
+/// or if TLS setup succeeded; returns `false` on malformed TLS metadata,
+/// slot exhaustion, or mapping OOM.
+bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img);
 
 /// Resolve `dll_name!fn_name` against an array of preloaded DLL
 /// images. Walks each image's EAT and chases forwarder exports

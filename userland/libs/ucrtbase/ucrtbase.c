@@ -35,6 +35,16 @@ typedef unsigned long long size_t;
 #define NO_BUILTIN_STR __attribute__((no_builtin("strlen", "strcmp", "strcpy", "strchr")))
 #define NO_BUILTIN_MEM __attribute__((no_builtin("memset", "memcpy")))
 
+/* Process-local errno / _doserrno slots shared across fopen/_open/_stat. */
+static int g_errno = 0;
+static unsigned long g_doserrno = 0;
+
+static inline void ucrt_set_errno(int err, unsigned long dos_err)
+{
+    g_errno = err;
+    g_doserrno = dos_err;
+}
+
 /* ------------------------------------------------------------------
  * Heap allocation
  * ------------------------------------------------------------------ */
@@ -1071,7 +1081,10 @@ static long long ucrt_open_or_create_path(const char* path, int want_create, int
 __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
 {
     if (!path)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u /* ERROR_INVALID_PARAMETER */);
         return (FILE*)0;
+    }
     int want_create = 0, want_trunc = 0, want_append = 0;
     if (mode)
     {
@@ -1091,7 +1104,10 @@ __declspec(dllexport) FILE* fopen(const char* path, const char* mode)
     }
     long long rv = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
     if (!duetos_is_file_handle(rv))
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
         return (FILE*)0;
+    }
     return alloc_FILE_wrapping(rv);
 }
 
@@ -1099,11 +1115,14 @@ typedef unsigned short _ucrt_wchar_t;
 __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar_t* mode)
 {
     if (!path)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return (FILE*)0;
-    char ascii[256];
+    }
+    char ascii[512];
     char amode[16];
     long long n = 0;
-    while (n < 255 && path[n])
+    while (n < 511 && path[n])
     {
         ascii[n] = (char)(path[n] & 0xFF);
         ++n;
@@ -2071,9 +2090,7 @@ __declspec(dllexport) int _putenv_s(const char* name, const char* value)
 }
 
 /* _errno() returns a pointer to the thread's errno slot.
- * Single-thread in v0; return the address of a global. */
-static int g_errno = 0;
-
+ * Single-thread in v0; return the address of g_errno (declared at top). */
 __declspec(dllexport) int* _errno(void)
 {
     return &g_errno;
@@ -2401,21 +2418,32 @@ __declspec(dllexport) int _isatty(int fd)
 __declspec(dllexport) int _open(const char* path, int oflag, ...)
 {
     if (!path)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     int want_create = (oflag & 0x0100) != 0; /* _O_CREAT */
     int want_trunc = (oflag & 0x0200) != 0;  /* _O_TRUNC */
     int want_append = (oflag & 0x0008) != 0; /* _O_APPEND */
     long long h = ucrt_open_or_create_path(path, want_create, want_trunc, want_append);
-    return duetos_is_file_handle(h) ? (int)h : -1;
+    if (!duetos_is_file_handle(h))
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
+        return -1;
+    }
+    return (int)h;
 }
 
 __declspec(dllexport) int _wopen(const _ucrt_wchar_t* path, int oflag, ...)
 {
     if (!path)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
-    char ascii[256];
+    }
+    char ascii[512];
     int i = 0;
-    while (i < 255 && path[i])
+    while (i < 511 && path[i])
     {
         ascii[i] = (char)(path[i] & 0xFF);
         ++i;
@@ -2428,7 +2456,12 @@ __declspec(dllexport) int _read(int fd, void* buf, unsigned int count)
 {
     long long h = ucrt_fd_to_handle(fd);
     if (!duetos_is_file_handle(h) || !buf || count == 0)
-        return count == 0 ? 0 : -1;
+    {
+        if (count == 0)
+            return 0;
+        ucrt_set_errno(!buf ? 22 : 9 /* EBADF */, !buf ? 87u : 6u);
+        return -1;
+    }
     unsigned char* dst = (unsigned char*)buf;
     unsigned int done = 0;
     while (done < count)
@@ -2977,12 +3010,18 @@ static long long ucrt_query_attrs_syscall(const char* p, long long len, unsigned
 static int ucrt_fill_stat64(const char* path, struct ucrt_stat64* st)
 {
     if (!path || !st)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     char norm[256];
     int rel = 0;
     long long n = ucrt_norm_path(path, norm, (int)sizeof(norm), &rel);
     if (n <= 0)
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
         return -1;
+    }
     unsigned char fni[56];
     long long status = ucrt_query_attrs_syscall(norm, n, fni);
     if (status != 0 && rel && n + 8 < 264)
@@ -2997,7 +3036,10 @@ static int ucrt_fill_stat64(const char* path, struct ucrt_stat64* st)
         status = ucrt_query_attrs_syscall(dp, n + 8, fni);
     }
     if (status != 0)
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u /* ERROR_FILE_NOT_FOUND */);
         return -1;
+    }
     unsigned long long eof_sz = 0;
     unsigned int attrs = 0;
     __builtin_memcpy(&eof_sz, fni + 40, sizeof(eof_sz));
@@ -3021,7 +3063,10 @@ __declspec(dllexport) int _stat64(const char* path, struct ucrt_stat64* st)
 __declspec(dllexport) int _stat64i32(const char* path, struct ucrt_stat64i32* st)
 {
     if (!st)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     struct ucrt_stat64 full;
     if (ucrt_fill_stat64(path, &full) != 0)
         return -1;
@@ -3038,7 +3083,10 @@ __declspec(dllexport) int _stat64i32(const char* path, struct ucrt_stat64i32* st
 __declspec(dllexport) int _fstat64(int fd, struct ucrt_stat64* st)
 {
     if (!st)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     __builtin_memset(st, 0, sizeof(*st));
     st->st_nlink = 1;
     if (fd >= 0 && fd <= 2)
@@ -3048,7 +3096,10 @@ __declspec(dllexport) int _fstat64(int fd, struct ucrt_stat64* st)
     }
     long long sz = _filelengthi64(fd);
     if (sz < 0)
+    {
+        ucrt_set_errno(9 /* EBADF */, 6u /* ERROR_INVALID_HANDLE */);
         return -1;
+    }
     st->st_mode = 0x81A4u; /* _S_IFREG */
     st->st_size = sz;
     st->st_atime = 1704067200LL;
@@ -3060,7 +3111,10 @@ __declspec(dllexport) int _fstat64(int fd, struct ucrt_stat64* st)
 __declspec(dllexport) int _fstat64i32(int fd, struct ucrt_stat64i32* st)
 {
     if (!st)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     struct ucrt_stat64 full;
     if (_fstat64(fd, &full) != 0)
         return -1;
@@ -3077,12 +3131,18 @@ __declspec(dllexport) int _fstat64i32(int fd, struct ucrt_stat64i32* st)
 __declspec(dllexport) int remove(const char* path)
 {
     if (!path)
+    {
+        ucrt_set_errno(22 /* EINVAL */, 87u);
         return -1;
+    }
     char norm[256];
     int rel = 0;
     long long n = ucrt_norm_path(path, norm, (int)sizeof(norm), &rel);
     if (n <= 0)
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u);
         return -1;
+    }
     long long rv = -1;
     if (rel && n + 8 < 264)
     {
@@ -3105,7 +3165,12 @@ __declspec(dllexport) int remove(const char* path)
                          : "a"((long long)143) /* SYS_FILE_UNLINK */, "D"((long long)norm), "S"(n)
                          : "memory");
     }
-    return rv == 0 ? 0 : -1;
+    if (rv != 0)
+    {
+        ucrt_set_errno(2 /* ENOENT */, 2u);
+        return -1;
+    }
+    return 0;
 }
 
 __declspec(dllexport) int _unlink(const char* path)
@@ -3400,4 +3465,695 @@ __declspec(dllexport) int fwprintf(FILE* stream, const _ucrt_wchar_t* format, ..
     int n = __stdio_common_vfwprintf(0ULL, stream, format, (void*)0, ap);
     va_end(ap);
     return n;
+}
+
+/* ------------------------------------------------------------------
+ * Additional UCRT string / runtime / env / time / math exports
+ * required by CPython 3.12 (python312.dll) and complex MSVC apps.
+ * ------------------------------------------------------------------ */
+
+__declspec(dllexport) int wcscmp(const _ucrt_wchar_t* a, const _ucrt_wchar_t* b)
+{
+    if (!a || !b)
+        return a == b ? 0 : (a ? 1 : -1);
+    while (*a && *a == *b)
+    {
+        ++a;
+        ++b;
+    }
+    return (int)*a - (int)*b;
+}
+
+__declspec(dllexport) int wcsncmp(const _ucrt_wchar_t* a, const _ucrt_wchar_t* b, size_t n)
+{
+    if (n == 0)
+        return 0;
+    if (!a || !b)
+        return a == b ? 0 : (a ? 1 : -1);
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (a[i] != b[i] || a[i] == 0)
+            return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+
+__declspec(dllexport) size_t strcspn(const char* s, const char* reject)
+{
+    if (!s)
+        return 0;
+    size_t i = 0;
+    while (s[i])
+    {
+        if (reject)
+        {
+            for (size_t j = 0; reject[j]; ++j)
+            {
+                if (s[i] == reject[j])
+                    return i;
+            }
+        }
+        ++i;
+    }
+    return i;
+}
+
+__declspec(dllexport) char* strpbrk(const char* s, const char* accept)
+{
+    if (!s || !accept)
+        return (char*)0;
+    for (; *s; ++s)
+    {
+        for (const char* a = accept; *a; ++a)
+        {
+            if (*s == *a)
+                return (char*)s;
+        }
+    }
+    return (char*)0;
+}
+
+__declspec(dllexport) int wcscat_s(_ucrt_wchar_t* dst, size_t dst_cap, const _ucrt_wchar_t* src)
+{
+    if (!dst || dst_cap == 0 || !src)
+        return 22; /* EINVAL */
+    size_t dlen = 0;
+    while (dlen < dst_cap && dst[dlen])
+        ++dlen;
+    if (dlen >= dst_cap)
+    {
+        dst[0] = 0;
+        return 22;
+    }
+    size_t i = 0;
+    while (src[i])
+    {
+        if (dlen + i + 1 >= dst_cap)
+        {
+            dst[0] = 0;
+            return 34; /* ERANGE */
+        }
+        dst[dlen + i] = src[i];
+        ++i;
+    }
+    dst[dlen + i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) int wcsncpy_s(_ucrt_wchar_t* dst, size_t dst_cap, const _ucrt_wchar_t* src, size_t count)
+{
+    if (!dst || dst_cap == 0)
+        return 22;
+    if (!src)
+    {
+        dst[0] = 0;
+        return count == 0 ? 0 : 22;
+    }
+    const size_t truncate = (count == (size_t)-1);
+    size_t limit = truncate ? (dst_cap - 1) : count;
+    if (limit >= dst_cap)
+        limit = dst_cap - 1;
+    size_t i = 0;
+    while (i < limit && src[i])
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    if (!truncate && i < count && src[i] && i + 1 >= dst_cap)
+    {
+        dst[0] = 0;
+        return 34;
+    }
+    dst[i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) _ucrt_wchar_t* wcstok_s(_ucrt_wchar_t* str, const _ucrt_wchar_t* delim, _ucrt_wchar_t** ctx)
+{
+    if (!delim || !ctx)
+        return (_ucrt_wchar_t*)0;
+    _ucrt_wchar_t* s = str ? str : *ctx;
+    if (!s)
+        return (_ucrt_wchar_t*)0;
+    while (*s)
+    {
+        int is_d = 0;
+        for (const _ucrt_wchar_t* d = delim; *d; ++d)
+        {
+            if (*s == *d)
+            {
+                is_d = 1;
+                break;
+            }
+        }
+        if (!is_d)
+            break;
+        ++s;
+    }
+    if (!*s)
+    {
+        *ctx = (_ucrt_wchar_t*)0;
+        return (_ucrt_wchar_t*)0;
+    }
+    _ucrt_wchar_t* tok = s;
+    while (*s)
+    {
+        int is_d = 0;
+        for (const _ucrt_wchar_t* d = delim; *d; ++d)
+        {
+            if (*s == *d)
+            {
+                is_d = 1;
+                break;
+            }
+        }
+        if (is_d)
+        {
+            *s = 0;
+            *ctx = s + 1;
+            return tok;
+        }
+        ++s;
+    }
+    *ctx = (_ucrt_wchar_t*)0;
+    return tok;
+}
+
+__declspec(dllexport) size_t wcsxfrm(_ucrt_wchar_t* dst, const _ucrt_wchar_t* src, size_t n)
+{
+    if (!src)
+        return 0;
+    size_t len = 0;
+    while (src[len])
+        ++len;
+    if (dst && n > 0)
+    {
+        size_t copy = (len < n - 1) ? len : (n - 1);
+        for (size_t i = 0; i < copy; ++i)
+            dst[i] = src[i];
+        dst[copy] = 0;
+    }
+    return len;
+}
+
+__declspec(dllexport) size_t mbstowcs(_ucrt_wchar_t* dst, const char* src, size_t max_count)
+{
+    if (!src)
+        return (size_t)-1;
+    size_t i = 0;
+    while (src[i] && (!dst || i < max_count))
+    {
+        if (dst)
+            dst[i] = (_ucrt_wchar_t)(unsigned char)src[i];
+        ++i;
+    }
+    if (dst && i < max_count)
+        dst[i] = 0;
+    return i;
+}
+
+__declspec(dllexport) size_t wcstombs(char* dst, const _ucrt_wchar_t* src, size_t max_count)
+{
+    if (!src)
+        return (size_t)-1;
+    size_t i = 0;
+    while (src[i] && (!dst || i < max_count))
+    {
+        if (dst)
+            dst[i] = (src[i] < 0x100u) ? (char)(unsigned char)src[i] : '?';
+        ++i;
+    }
+    if (dst && i < max_count)
+        dst[i] = 0;
+    return i;
+}
+
+/* Runtime / signal / errno / pid */
+static int g_sys_nerr = 1;
+static char g_sys_err_unknown[] = "Unknown error";
+static char* g_sys_errlist_arr[2] = {g_sys_err_unknown, (char*)0};
+static void* g_sig_handlers[32];
+static void* g_tl_inv_param_handler = (void*)0;
+
+__declspec(dllexport) unsigned long* __doserrno(void)
+{
+    return &g_doserrno;
+}
+
+__declspec(dllexport) char** __sys_errlist(void)
+{
+    return g_sys_errlist_arr;
+}
+
+__declspec(dllexport) int* __sys_nerr(void)
+{
+    return &g_sys_nerr;
+}
+
+__declspec(dllexport) int __fpe_flt_rounds(void)
+{
+    return 1; /* FE_TONEAREST */
+}
+
+__declspec(dllexport) int _getpid(void)
+{
+    long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long)8) /* SYS_GETPROCID */ : "memory");
+    return (int)rv;
+}
+
+__declspec(dllexport) int _seh_filter_dll(unsigned int code, void* ptrs)
+{
+    (void)code;
+    (void)ptrs;
+    return 0; /* EXCEPTION_CONTINUE_SEARCH */
+}
+
+__declspec(dllexport) unsigned int _set_abort_behavior(unsigned int flags, unsigned int mask)
+{
+    static unsigned int s_abort_flags = 1u;
+    unsigned int prev = s_abort_flags;
+    s_abort_flags = (s_abort_flags & ~mask) | (flags & mask);
+    return prev;
+}
+
+__declspec(dllexport) void* _set_thread_local_invalid_parameter_handler(void* handler)
+{
+    void* prev = g_tl_inv_param_handler;
+    g_tl_inv_param_handler = handler;
+    return prev;
+}
+
+__declspec(dllexport) void (*signal(int sig, void (*func)(int)))(int)
+{
+    if (sig < 0 || sig >= 32)
+    {
+        g_errno = 22;
+        return (void (*)(int))(long long)-1;
+    }
+    void (*prev)(int) = (void (*)(int))g_sig_handlers[sig];
+    g_sig_handlers[sig] = (void*)func;
+    return prev;
+}
+
+__declspec(dllexport) int raise(int sig)
+{
+    if (sig < 0 || sig >= 32)
+    {
+        g_errno = 22;
+        return -1;
+    }
+    void (*fn)(int) = (void (*)(int))g_sig_handlers[sig];
+    if (fn != (void (*)(int))0 && fn != (void (*)(int))1)
+    {
+        g_sig_handlers[sig] = (void*)0;
+        fn(sig);
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _wsystem(const _ucrt_wchar_t* command)
+{
+    if (!command)
+        return 1;
+    g_errno = 2; /* ENOENT */
+    return -1;
+}
+
+/* Environment / filesystem / heap / stdio / time */
+__declspec(dllexport) _ucrt_wchar_t* _wgetcwd(_ucrt_wchar_t* buf, int maxlen)
+{
+    static const _ucrt_wchar_t kCwd[] = {'X', ':', '\\', 0};
+    if (!buf)
+    {
+        int alloc_len = (maxlen > 4) ? maxlen : 4;
+        buf = (_ucrt_wchar_t*)malloc((size_t)alloc_len * sizeof(_ucrt_wchar_t));
+        if (!buf)
+            return (_ucrt_wchar_t*)0;
+        maxlen = alloc_len;
+    }
+    if (maxlen < 4)
+    {
+        g_errno = 34; /* ERANGE */
+        return (_ucrt_wchar_t*)0;
+    }
+    for (int i = 0; i < 4; ++i)
+        buf[i] = kCwd[i];
+    return buf;
+}
+
+__declspec(dllexport) int _wputenv(const _ucrt_wchar_t* entry)
+{
+    if (!entry)
+        return -1;
+    char buf[512];
+    int i = 0;
+    while (i < 511 && entry[i])
+    {
+        buf[i] = (char)(entry[i] & 0xFFu);
+        ++i;
+    }
+    buf[i] = 0;
+    return _putenv(buf);
+}
+
+__declspec(dllexport) int _wputenv_s(const _ucrt_wchar_t* name, const _ucrt_wchar_t* value)
+{
+    if (!name || !value)
+        return 22;
+    char nb[256];
+    char vb[512];
+    int i = 0;
+    while (i < 255 && name[i])
+    {
+        nb[i] = (char)(name[i] & 0xFFu);
+        ++i;
+    }
+    nb[i] = 0;
+    i = 0;
+    while (i < 511 && value[i])
+    {
+        vb[i] = (char)(value[i] & 0xFFu);
+        ++i;
+    }
+    vb[i] = 0;
+    return _putenv_s(nb, vb);
+}
+
+__declspec(dllexport) int _umask(int pmode)
+{
+    static int s_umask = 0;
+    int prev = s_umask;
+    s_umask = pmode & 0x180;
+    return prev;
+}
+
+__declspec(dllexport) int _wstat64i32(const _ucrt_wchar_t* path, struct ucrt_stat64i32* st)
+{
+    if (!path || !st)
+    {
+        g_errno = 22;
+        return -1;
+    }
+    char ascii[512];
+    int i = 0;
+    while (i < 511 && path[i])
+    {
+        ascii[i] = (char)(path[i] & 0xFFu);
+        ++i;
+    }
+    ascii[i] = 0;
+    return _stat64i32(ascii, st);
+}
+
+__declspec(dllexport) int _heapmin(void)
+{
+    return 0;
+}
+
+__declspec(dllexport) void rewind(FILE* stream)
+{
+    if (!stream)
+        return;
+    (void)fseek(stream, 0L, 0);
+    clearerr(stream);
+}
+
+__declspec(dllexport) int _commit(int fd)
+{
+    (void)fd;
+    return 0;
+}
+
+__declspec(dllexport) int _kbhit(void)
+{
+    return 0;
+}
+
+__declspec(dllexport) int _locking(int fd, int mode, long nbytes)
+{
+    (void)fd;
+    (void)mode;
+    (void)nbytes;
+    return 0;
+}
+
+static int g_daylight_val = 0;
+static long g_timezone_val = 0;
+
+__declspec(dllexport) int* __daylight(void)
+{
+    return &g_daylight_val;
+}
+
+__declspec(dllexport) long* __timezone(void)
+{
+    return &g_timezone_val;
+}
+
+__declspec(dllexport) int _localtime64_s(struct ucrt_tm* out, const long long* timer)
+{
+    if (!out || !timer || *timer < 0)
+        return 22;
+    const struct ucrt_tm* tmp = _localtime64(timer);
+    *out = *tmp;
+    return 0;
+}
+
+__declspec(dllexport) int _gmtime64_s(struct ucrt_tm* out, const long long* timer)
+{
+    return _localtime64_s(out, timer);
+}
+
+/* Console / process fail-closed stubs */
+__declspec(dllexport) int _getche(void)
+{
+    return -1;
+}
+
+__declspec(dllexport) unsigned short _getwch(void)
+{
+    return 0xFFFFu;
+}
+
+__declspec(dllexport) unsigned short _getwche(void)
+{
+    return 0xFFFFu;
+}
+
+__declspec(dllexport) int _putch(int c)
+{
+    char ch = (char)c;
+    sys_write_bytes(&ch, 1);
+    return c & 0xFF;
+}
+
+__declspec(dllexport) unsigned short _putwch(_ucrt_wchar_t c)
+{
+    char ch = (c < 0x100u) ? (char)(unsigned char)c : '?';
+    sys_write_bytes(&ch, 1);
+    return c;
+}
+
+__declspec(dllexport) int _ungetch(int c)
+{
+    (void)c;
+    return -1;
+}
+
+__declspec(dllexport) unsigned short _ungetwch(unsigned short c)
+{
+    (void)c;
+    return 0xFFFFu;
+}
+
+__declspec(dllexport) long long _cwait(int* termstat, long long proc_handle, int action)
+{
+    (void)termstat;
+    (void)proc_handle;
+    (void)action;
+    g_errno = 10; /* ECHILD */
+    return -1LL;
+}
+
+__declspec(dllexport) long long _wexecv(const _ucrt_wchar_t* cmd, const _ucrt_wchar_t* const* argv)
+{
+    (void)cmd;
+    (void)argv;
+    g_errno = 2;
+    return -1LL;
+}
+
+__declspec(dllexport) long long _wexecve(const _ucrt_wchar_t* cmd, const _ucrt_wchar_t* const* argv,
+                                         const _ucrt_wchar_t* const* envp)
+{
+    (void)cmd;
+    (void)argv;
+    (void)envp;
+    g_errno = 2;
+    return -1LL;
+}
+
+__declspec(dllexport) long long _wspawnv(int mode, const _ucrt_wchar_t* cmd, const _ucrt_wchar_t* const* argv)
+{
+    (void)mode;
+    (void)cmd;
+    (void)argv;
+    g_errno = 2;
+    return -1LL;
+}
+
+__declspec(dllexport) long long _wspawnve(int mode, const _ucrt_wchar_t* cmd, const _ucrt_wchar_t* const* argv,
+                                          const _ucrt_wchar_t* const* envp)
+{
+    (void)mode;
+    (void)cmd;
+    (void)argv;
+    (void)envp;
+    g_errno = 2;
+    return -1LL;
+}
+
+/* Core IEEE-754 double math helpers (freestanding, no libm) */
+int _fltused = 0x9875;
+
+union ucrt_f64_bits
+{
+    double d;
+    unsigned long long u;
+};
+
+__declspec(dllexport) double fabs(double x)
+{
+    union ucrt_f64_bits b;
+    b.d = x;
+    b.u &= 0x7FFFFFFFFFFFFFFFULL;
+    return b.d;
+}
+
+__declspec(dllexport) double copysign(double x, double y)
+{
+    union ucrt_f64_bits bx;
+    union ucrt_f64_bits by;
+    bx.d = x;
+    by.d = y;
+    bx.u = (bx.u & 0x7FFFFFFFFFFFFFFFULL) | (by.u & 0x8000000000000000ULL);
+    return bx.d;
+}
+
+__declspec(dllexport) double floor(double x)
+{
+    if (x != x)
+        return x;
+    if (x >= 4503599627370496.0 || x <= -4503599627370496.0)
+        return x;
+    long long i = (long long)x;
+    double d = (double)i;
+    return (d > x) ? (d - 1.0) : d;
+}
+
+__declspec(dllexport) double ceil(double x)
+{
+    if (x != x)
+        return x;
+    if (x >= 4503599627370496.0 || x <= -4503599627370496.0)
+        return x;
+    long long i = (long long)x;
+    double d = (double)i;
+    return (d < x) ? (d + 1.0) : d;
+}
+
+__declspec(dllexport) double round(double x)
+{
+    return (x >= 0.0) ? floor(x + 0.5) : ceil(x - 0.5);
+}
+
+__declspec(dllexport) double modf(double x, double* iptr)
+{
+    if (x != x)
+    {
+        if (iptr)
+            *iptr = x;
+        return x;
+    }
+    double ip = (x >= 0.0) ? floor(x) : ceil(x);
+    if (iptr)
+        *iptr = ip;
+    return x - ip;
+}
+
+__declspec(dllexport) double fmod(double x, double y)
+{
+    if (y == 0.0 || x != x || y != y)
+    {
+        union ucrt_f64_bits nan_b;
+        nan_b.u = 0x7FF8000000000000ULL;
+        return nan_b.d;
+    }
+    double q = x / y;
+    double iq = (q >= 0.0) ? floor(q) : ceil(q);
+    return x - iq * y;
+}
+
+__declspec(dllexport) double frexp(double x, int* exp)
+{
+    union ucrt_f64_bits b;
+    b.d = x;
+    unsigned long long abs_u = b.u & 0x7FFFFFFFFFFFFFFFULL;
+    if (abs_u == 0ULL)
+    {
+        if (exp)
+            *exp = 0;
+        return x;
+    }
+    int e = (int)((abs_u >> 52) & 0x7FFu);
+    if (e == 0x7FF)
+    {
+        if (exp)
+            *exp = 0;
+        return x;
+    }
+    if (e == 0)
+    {
+        b.d = x * 4503599627370496.0; /* 2^52 */
+        e = (int)((b.u >> 52) & 0x7FFu) - 52;
+    }
+    if (exp)
+        *exp = e - 1022;
+    b.u = (b.u & 0x800FFFFFFFFFFFFFULL) | (1022ULL << 52);
+    return b.d;
+}
+
+__declspec(dllexport) double ldexp(double x, int exp)
+{
+    if (x == 0.0 || x != x || exp == 0)
+        return x;
+    while (exp > 1023)
+    {
+        x *= 8.98846567431158e+307; /* 2^1023 */
+        exp -= 1023;
+    }
+    while (exp < -1022)
+    {
+        x *= 2.2250738585072014e-308; /* 2^-1022 */
+        exp += 1022;
+    }
+    union ucrt_f64_bits scale;
+    scale.u = (unsigned long long)(exp + 1023) << 52;
+    return x * scale.d;
+}
+
+__declspec(dllexport) double sqrt(double x)
+{
+    if (x < 0.0)
+    {
+        union ucrt_f64_bits nan_b;
+        nan_b.u = 0x7FF8000000000000ULL;
+        return nan_b.d;
+    }
+    if (x == 0.0 || x != x)
+        return x;
+    double r;
+    __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
+    return r;
 }

@@ -41,7 +41,8 @@ __asm__(".section .rdata,\"dr\"\n\t"
  * the loops as memset/memcpy and turning them into tail calls
  * to themselves. -fno-builtin in the build script does the same
  * at a coarser granularity; the attributes are belt + braces. */
-#define NO_BUILTIN_MEMOPS __attribute__((no_builtin("memset", "memcpy", "memmove")))
+#define NO_BUILTIN_MEMOPS                                                                                              \
+    __attribute__((no_builtin("memset", "memcpy", "memmove", "memcmp", "memchr", "strchr", "strrchr")))
 
 __declspec(dllexport) NO_BUILTIN_MEMOPS void* memset(void* dst, int c, size_t n)
 {
@@ -101,6 +102,85 @@ __declspec(dllexport) NO_BUILTIN_MEMOPS void* memchr(const void* ptr, int c, siz
         if (p[i] == ch)
             return (void*)(p + i);
     return (void*)0;
+}
+
+__declspec(dllexport) NO_BUILTIN_MEMOPS char* strchr(const char* s, int c)
+{
+    if (!s)
+        return (char*)0;
+    const char target = (char)c;
+    for (;;)
+    {
+        if (*s == target)
+            return (char*)s;
+        if (*s == '\0')
+            return (char*)0;
+        ++s;
+    }
+}
+
+__declspec(dllexport) NO_BUILTIN_MEMOPS char* strrchr(const char* s, int c)
+{
+    if (!s)
+        return (char*)0;
+    const char target = (char)c;
+    const char* last = (const char*)0;
+    for (;;)
+    {
+        if (*s == target)
+            last = s;
+        if (*s == '\0')
+            return (char*)last;
+        ++s;
+    }
+}
+
+__declspec(dllexport) NO_BUILTIN_MEMOPS unsigned short* wcschr(const unsigned short* s, unsigned short c)
+{
+    if (!s)
+        return (unsigned short*)0;
+    for (;;)
+    {
+        if (*s == c)
+            return (unsigned short*)s;
+        if (*s == 0u)
+            return (unsigned short*)0;
+        ++s;
+    }
+}
+
+__declspec(dllexport) NO_BUILTIN_MEMOPS unsigned short* wcsrchr(const unsigned short* s, unsigned short c)
+{
+    if (!s)
+        return (unsigned short*)0;
+    const unsigned short* last = (const unsigned short*)0;
+    for (;;)
+    {
+        if (*s == c)
+            last = s;
+        if (*s == 0u)
+            return (unsigned short*)last;
+        ++s;
+    }
+}
+
+static void* g_current_exception_slot = (void*)0;
+static void* g_current_exception_ctx_slot = (void*)0;
+
+__declspec(dllexport) void** __current_exception(void)
+{
+    return &g_current_exception_slot;
+}
+
+__declspec(dllexport) void** __current_exception_context(void)
+{
+    return &g_current_exception_ctx_slot;
+}
+
+__declspec(dllexport) void __std_type_info_destroy_list(void* root)
+{
+    if (root)
+        *(void**)root = (void*)0;
 }
 
 /* ------------------------------------------------------------------

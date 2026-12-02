@@ -219,6 +219,95 @@ int kernel32_path_has_dotdot(const char* s)
     return 0;
 }
 
+/* Collapse "." and ".." segments in-place on a forward-slash normalized path,
+ * clamped at the immutable root ("/disk/<N>", "/", or relative root) so ".."
+ * can never escape above the volume or filesystem root. Preserves "//./pipe/". */
+int kernel32_collapse_dot_segments(char* path)
+{
+    if (path == (char*)0 || path[0] == '\0')
+        return 0;
+    if (path[0] == '/' && path[1] == '/' && path[2] == '.' && path[3] == '/' && path[4] == 'p' && path[5] == 'i' &&
+        path[6] == 'p' && path[7] == 'e' && path[8] == '/')
+    {
+        int len = 0;
+        while (path[len] != '\0')
+            ++len;
+        return len;
+    }
+
+    int root_len = 0;
+    int anchored = 0;
+    if (path[0] == '/' && path[1] == 'd' && path[2] == 'i' && path[3] == 's' && path[4] == 'k' && path[5] == '/' &&
+        path[6] >= '0' && path[6] <= '9')
+    {
+        int k = 6;
+        while (path[k] >= '0' && path[k] <= '9')
+            ++k;
+        if (path[k] == '\0' || path[k] == '/')
+        {
+            root_len = k;
+            anchored = 1;
+        }
+    }
+    else if (path[0] == '/')
+    {
+        root_len = 1;
+        anchored = 1;
+    }
+
+    const char* seg_ptr[64];
+    int seg_len[64];
+    int seg_count = 0;
+    int i = root_len;
+    while (path[i] != '\0')
+    {
+        while (path[i] == '/')
+            ++i;
+        if (path[i] == '\0')
+            break;
+        int start = i;
+        while (path[i] != '\0' && path[i] != '/')
+            ++i;
+        int len = i - start;
+        if (len == 1 && path[start] == '.')
+            continue;
+        if (len == 2 && path[start] == '.' && path[start + 1] == '.')
+        {
+            if (seg_count > 0)
+                --seg_count;
+            continue;
+        }
+        if (seg_count >= 64)
+        {
+            int full = 0;
+            while (path[full] != '\0')
+                ++full;
+            return full;
+        }
+        seg_ptr[seg_count] = path + start;
+        seg_len[seg_count] = len;
+        ++seg_count;
+    }
+
+    int out = root_len;
+    for (int s = 0; s < seg_count; ++s)
+    {
+        if (out > 0 && path[out - 1] != '/')
+            path[out++] = '/';
+        const char* src = seg_ptr[s];
+        const int slen = seg_len[s];
+        for (int k = 0; k < slen; ++k)
+            path[out++] = src[k];
+    }
+    if (out == 0 && !anchored)
+    {
+        path[0] = '.';
+        out = 1;
+    }
+    path[out] = '\0';
+    return out;
+}
+
 int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap)
 {
     static const char kPrefix[] = "/disk/0/";
@@ -294,8 +383,10 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
             }
             out[last_sep] = '\0';
         }
+        const int was_dot_slash = (out[0] == '.' && out[1] == '/');
+        (void)kernel32_collapse_dot_segments(out);
         /* Relative current-dir forms (e.g. dot-backslash-star or dot-slash-sub)
-         * collapse to "." or "./sub"; map them to DuetOS's active FAT32 root
+         * collapse to "." or "sub"; map them to DuetOS's active FAT32 root
          * "/disk/0" so tools like Ninja can enumerate the working directory. */
         if (out[0] == '.' && out[1] == '\0' && out_cap >= 8)
         {
@@ -303,23 +394,17 @@ static int NormalizePathA(const char* in, char* out, unsigned long out_cap, char
             for (unsigned long k = 0; k < 8; ++k)
                 out[k] = kDiskRoot[k];
         }
-        else if (out[0] == '.' && out[1] == '/' && !kernel32_path_has_dotdot(out))
+        else if (was_dot_slash && out[0] != '/' && !kernel32_path_has_dotdot(out))
         {
             char tmp_rel[64];
             int rel_len = 0;
-            while (out[2 + rel_len] != '\0' && rel_len < 54)
+            while (out[rel_len] != '\0' && rel_len < 54)
             {
-                tmp_rel[rel_len] = out[2 + rel_len];
+                tmp_rel[rel_len] = out[rel_len];
                 ++rel_len;
             }
             tmp_rel[rel_len] = '\0';
-            if (rel_len == 0 && out_cap >= 8)
-            {
-                static const char kDiskRoot[] = "/disk/0";
-                for (unsigned long k = 0; k < 8; ++k)
-                    out[k] = kDiskRoot[k];
-            }
-            else if (rel_len > 0 && (unsigned long)(8 + rel_len + 1) <= out_cap)
+            if (rel_len > 0 && (unsigned long)(8 + rel_len + 1) <= out_cap)
             {
                 char joined[64];
                 int jlen = kernel32_make_disk0_fallback(tmp_rel, rel_len, joined, (int)sizeof(joined));
@@ -383,20 +468,31 @@ static int FindGlobMatch(const char* pattern, const char* name)
 {
     if (pattern == 0 || pattern[0] == '\0')
         return 1;
+    if (name == 0)
+        return 0;
+    /* Win32 FindFirstFile DOS-glob semantics: "*.*" matches any non-empty
+     * entry (including dotless directory names like "encodings"). */
+    if (pattern[0] == '*' && pattern[1] == '.' && pattern[2] == '*' && pattern[3] == '\0')
+        return name[0] != '\0';
     while (*pattern)
     {
+        /* Win32 trailing ".*" also matches end-of-name with no extension
+         * (e.g. "foo.*" matches "foo", "enc*.*" matches "encodings"). */
+        if (pattern[0] == '.' && pattern[1] == '*' && pattern[2] == '\0' && *name == '\0')
+            return 1;
         if (*pattern == '*')
         {
             ++pattern;
             if (*pattern == '\0')
                 return 1;
-            while (*name)
+            for (;;)
             {
                 if (FindGlobMatch(pattern, name))
                     return 1;
+                if (*name == '\0')
+                    return 0;
                 ++name;
             }
-            return 0;
         }
         if (*name == '\0')
             return 0;
@@ -583,7 +679,10 @@ static long long FindOpenFirstMatch(char* kpath, char* pattern, unsigned long pa
 __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
 {
     if (path == (const char*)0 || find_data == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)(long long)-1;
+    }
     char kpath[64];
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
@@ -592,7 +691,10 @@ __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
     struct Win32DirEntryReport_t r;
     long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
     if (h < 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)(long long)-1;
+    }
     FillFindDataA(&r, (struct Win32FindDataA_t*)find_data);
     FindSlotInstall(h, pattern);
     return (HANDLE)h;
@@ -601,7 +703,10 @@ __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
 __declspec(dllexport) HANDLE FindFirstFileW(const wchar_t16* path, void* find_data)
 {
     if (path == (const WCHAR_t*)0 || find_data == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)(long long)-1;
+    }
     char kpath[64];
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
@@ -610,7 +715,10 @@ __declspec(dllexport) HANDLE FindFirstFileW(const wchar_t16* path, void* find_da
     struct Win32DirEntryReport_t r;
     long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
     if (h < 0)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
         return (HANDLE)(long long)-1;
+    }
     FillFindDataW(&r, (struct Win32FindDataW_t*)find_data);
     FindSlotInstall(h, pattern);
     return (HANDLE)h;
@@ -639,11 +747,17 @@ __declspec(dllexport) HANDLE FindFirstFileExW(const wchar_t16* lpFileName, int f
 __declspec(dllexport) BOOL FindNextFileA(HANDLE h, void* find_data)
 {
     if (find_data == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
+    }
     struct Win32DirEntryReport_t r;
     long long rc = FindWalkUntilMatch((long long)h, FindSlotPattern((long long)h), &r);
     if (rc != 1)
+    {
+        SetLastError(18u /* ERROR_NO_MORE_FILES */);
         return 0;
+    }
     FillFindDataA(&r, (struct Win32FindDataA_t*)find_data);
     return 1;
 }
@@ -651,11 +765,17 @@ __declspec(dllexport) BOOL FindNextFileA(HANDLE h, void* find_data)
 __declspec(dllexport) BOOL FindNextFileW(HANDLE h, void* find_data)
 {
     if (find_data == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return 0;
+    }
     struct Win32DirEntryReport_t r;
     long long rc = FindWalkUntilMatch((long long)h, FindSlotPattern((long long)h), &r);
     if (rc != 1)
+    {
+        SetLastError(18u /* ERROR_NO_MORE_FILES */);
         return 0;
+    }
     FillFindDataW(&r, (struct Win32FindDataW_t*)find_data);
     return 1;
 }
@@ -894,6 +1014,28 @@ __declspec(dllexport) BOOL CopyFileW(const wchar_t16* src, const wchar_t16* dst,
     (void)src;
     (void)dst;
     (void)fail_if_exists;
+    return 0;
+}
+
+__declspec(dllexport) BOOL CopyFileExW(const wchar_t16* src, const wchar_t16* dst, void* progress_routine, void* data,
+                                       BOOL* cancel, DWORD flags)
+{
+    (void)progress_routine;
+    (void)data;
+    (void)cancel;
+    return CopyFileW(src, dst, (flags & 0x1u) ? 1 : 0);
+}
+
+__declspec(dllexport) BOOL ReplaceFileW(const wchar_t16* replaced, const wchar_t16* replacement,
+                                        const wchar_t16* backup, DWORD flags, void* exclude, void* reserved)
+{
+    (void)replaced;
+    (void)replacement;
+    (void)backup;
+    (void)flags;
+    (void)exclude;
+    (void)reserved;
+    SetLastError(2);
     return 0;
 }
 
@@ -1188,18 +1330,69 @@ __declspec(dllexport) BOOL UnlockFileEx(HANDLE h, DWORD reserved, DWORD len_lo, 
     return 1;
 }
 
+static int CreateDirectoryNormalized(const char* path)
+{
+    if (path == (const char*)0 || path[0] == '\0')
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    char kpath[256];
+    for (unsigned long i = 0; i < sizeof(kpath); ++i)
+        kpath[i] = 0;
+    NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0);
+    int len = 0;
+    while (kpath[len] != '\0' && len < 255)
+        ++len;
+    while (len > 1 && kpath[len - 1] == '/')
+        kpath[--len] = '\0';
+    if (len == 0)
+    {
+        SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+        return 0;
+    }
+    unsigned char info[56];
+    for (unsigned long i = 0; i < sizeof(info); ++i)
+        info[i] = 0;
+    if (QueryAttrsSyscall(kpath, len, info) == 0)
+    {
+        SetLastError(183 /* ERROR_ALREADY_EXISTS */);
+        return 0;
+    }
+    long long st = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(st)
+                     : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)kpath), "S"((long long)len)
+                     : "memory");
+    if (st == 0)
+    {
+        SetLastError(0);
+        return 1;
+    }
+    SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+    return 0;
+}
+
 __declspec(dllexport) BOOL CreateDirectoryA(const char* path, void* sec)
 {
-    (void)path;
     (void)sec;
-    return 0;
+    return CreateDirectoryNormalized(path);
 }
 
 __declspec(dllexport) BOOL CreateDirectoryW(const wchar_t16* path, void* sec)
 {
-    (void)path;
     (void)sec;
-    return 0;
+    if (path == (const wchar_t16*)0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    char apath[256];
+    int i = 0;
+    for (; i < 255 && path[i] != 0; ++i)
+        apath[i] = (char)(path[i] <= 0x7Fu ? path[i] : '_');
+    apath[i] = '\0';
+    return CreateDirectoryNormalized(apath);
 }
 
 __declspec(dllexport) BOOL RemoveDirectoryA(const char* path)
@@ -2704,6 +2897,63 @@ __declspec(dllexport) DWORD GetLongPathNameW(const wchar_t16* lpszShortPath, wch
     return pathw_return(lpszShortPath, pathw_len(lpszShortPath), lpszLongPath, cchBuffer);
 }
 
+__declspec(dllexport) DWORD GetShortPathNameW(const wchar_t16* lpszLongPath, wchar_t16* lpszShortPath, DWORD cchBuffer)
+{
+    return GetLongPathNameW(lpszLongPath, lpszShortPath, cchBuffer);
+}
+
+__declspec(dllexport) HANDLE FindFirstChangeNotificationW(const wchar_t16* lpPathName, BOOL bWatchSubtree,
+                                                          DWORD dwNotifyFilter)
+{
+    (void)lpPathName;
+    (void)bWatchSubtree;
+    (void)dwNotifyFilter;
+    SetLastError(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
+    return (HANDLE)(UINT_PTR)(-1LL); /* INVALID_HANDLE_VALUE */
+}
+
+__declspec(dllexport) BOOL FindNextChangeNotification(HANDLE hChangeHandle)
+{
+    (void)hChangeHandle;
+    return 0;
+}
+
+__declspec(dllexport) BOOL FindCloseChangeNotification(HANDLE hChangeHandle)
+{
+    (void)hChangeHandle;
+    return 1;
+}
+
+__declspec(dllexport) DWORD QueryDosDeviceW(const wchar_t16* lpDeviceName, wchar_t16* lpTargetPath, DWORD ucchMax)
+{
+    if (lpTargetPath == (wchar_t16*)0 || ucchMax < 4)
+    {
+        SetLastError(122);
+        return 0;
+    }
+    if (lpDeviceName == (const wchar_t16*)0)
+    {
+        /* Return "C:\0\0" */
+        lpTargetPath[0] = 'C';
+        lpTargetPath[1] = ':';
+        lpTargetPath[2] = 0;
+        lpTargetPath[3] = 0;
+        return 4;
+    }
+    static const wchar_t16 k_vol[] = {'\\', 'D', 'e', 'v', 'i', 'c', 'e', '\\', 'H', 'a', 'r', 'd',
+                                      'd',  'i', 's', 'k', 'V', 'o', 'l', 'u',  'm', 'e', '1', 0};
+    DWORD need = (DWORD)(sizeof(k_vol) / sizeof(k_vol[0]));
+    if (ucchMax < need + 1)
+    {
+        SetLastError(122);
+        return 0;
+    }
+    for (DWORD i = 0; i < need; ++i)
+        lpTargetPath[i] = k_vol[i];
+    lpTargetPath[need] = 0;
+    return need + 1;
+}
+
 /* GetVolumePathNameW — the mount point that owns `lpszFileName`.
  *
  * DuetOS mounts every volume at a drive letter and has no volume
@@ -2928,5 +3178,169 @@ __declspec(dllexport) BOOL FindNextStreamW(HANDLE hFindStream, void* lpFindStrea
     (void)lpFindStreamData;
     SetLastError(38 /* ERROR_HANDLE_EOF */);
     return 0;
+}
+
+__declspec(dllexport) BOOL SetDllDirectoryW(const wchar_t16* lpPathName)
+{
+    (void)lpPathName;
+    return 1;
+}
+
+__declspec(dllexport) BOOL NeedCurrentDirectoryForExePathW(const wchar_t16* ExeName)
+{
+    (void)ExeName;
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetNamedPipeHandleState(HANDLE hNamedPipe, DWORD* lpMode, DWORD* lpMaxCollectionCount,
+                                                   DWORD* lpCollectDataTimeout)
+{
+    (void)hNamedPipe;
+    (void)lpMode;
+    (void)lpMaxCollectionCount;
+    (void)lpCollectDataTimeout;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetNamedPipeHandleStateW(HANDLE hNamedPipe, DWORD* lpState, DWORD* lpCurInstances,
+                                                    DWORD* lpMaxCollectionCount, DWORD* lpCollectDataTimeout,
+                                                    wchar_t16* lpUserName, DWORD nMaxUserNameSize)
+{
+    (void)hNamedPipe;
+    if (lpState != (DWORD*)0)
+        *lpState = 0u;
+    if (lpCurInstances != (DWORD*)0)
+        *lpCurInstances = 1u;
+    if (lpMaxCollectionCount != (DWORD*)0)
+        *lpMaxCollectionCount = 0u;
+    if (lpCollectDataTimeout != (DWORD*)0)
+        *lpCollectDataTimeout = 0u;
+    if (lpUserName != (wchar_t16*)0 && nMaxUserNameSize > 0u)
+        lpUserName[0] = 0;
+    return 1;
+}
+
+__declspec(dllexport) long CopyFile2(const wchar_t16* pwszExistingFileName, const wchar_t16* pwszNewFileName,
+                                     void* pExtendedParameters)
+{
+    (void)pExtendedParameters;
+    return CopyFileW(pwszExistingFileName, pwszNewFileName, 0) ? 0L : (long)0x80004005UL;
+}
+
+__declspec(dllexport) unsigned char CreateSymbolicLinkW(const wchar_t16* lpSymlinkFileName,
+                                                        const wchar_t16* lpTargetFileName, DWORD dwFlags)
+{
+    (void)lpSymlinkFileName;
+    (void)lpTargetFileName;
+    (void)dwFlags;
+    SetLastError(1314u /* ERROR_PRIVILEGE_NOT_HELD */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL GetVolumePathNamesForVolumeNameW(const wchar_t16* lpszVolumeName, wchar_t16* lpszVolumePath,
+                                                            DWORD cchBufferLength, DWORD* lpcchReturnLength)
+{
+    (void)lpszVolumeName;
+    if (lpcchReturnLength != (DWORD*)0)
+        *lpcchReturnLength = 5u;
+    if (lpszVolumePath == (wchar_t16*)0 || cchBufferLength < 5u)
+    {
+        SetLastError(234u /* ERROR_MORE_DATA */);
+        return 0;
+    }
+    lpszVolumePath[0] = 'C';
+    lpszVolumePath[1] = ':';
+    lpszVolumePath[2] = '\\';
+    lpszVolumePath[3] = 0;
+    lpszVolumePath[4] = 0;
+    return 1;
+}
+
+__declspec(dllexport) BOOL AllocConsole(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) BOOL FreeConsole(void)
+{
+    return 1;
+}
+
+/* --- PathCch* helpers (api-ms-win-core-path-l1-1-0) --- */
+
+__declspec(dllexport) long PathCchSkipRoot(const wchar_t16* pszPath, const wchar_t16** ppszRootEnd)
+{
+    if (!pszPath || !ppszRootEnd)
+        return (long)0x80070057UL; /* E_INVALIDARG */
+    if (((pszPath[0] >= 'A' && pszPath[0] <= 'Z') || (pszPath[0] >= 'a' && pszPath[0] <= 'z')) && pszPath[1] == ':')
+    {
+        *ppszRootEnd = (pszPath[2] == '\\' || pszPath[2] == '/') ? (pszPath + 3) : (pszPath + 2);
+        return 0L; /* S_OK */
+    }
+    if (pszPath[0] == '\\' || pszPath[0] == '/')
+    {
+        if (pszPath[1] == '\\' || pszPath[1] == '/')
+        {
+            const wchar_t16* p = pszPath + 2;
+            while (*p && *p != '\\' && *p != '/')
+                ++p;
+            if (*p)
+                ++p;
+            while (*p && *p != '\\' && *p != '/')
+                ++p;
+            if (*p)
+                ++p;
+            *ppszRootEnd = p;
+            return 0L;
+        }
+        *ppszRootEnd = pszPath + 1;
+        return 0L;
+    }
+    *ppszRootEnd = pszPath;
+    return (long)0x80070057UL;
+}
+
+__declspec(dllexport) long PathCchCombineEx(wchar_t16* pszPathOut, unsigned long long cchPathOut,
+                                            const wchar_t16* pszPathIn, const wchar_t16* pszMore, unsigned long dwFlags)
+{
+    (void)dwFlags;
+    if (!pszPathOut || cchPathOut == 0)
+        return (long)0x80070057UL;
+    pszPathOut[0] = 0;
+    const int more_abs =
+        pszMore &&
+        (((pszMore[0] >= 'A' && pszMore[0] <= 'Z') || (pszMore[0] >= 'a' && pszMore[0] <= 'z')) && pszMore[1] == ':');
+    unsigned long long pos = 0;
+    if (!more_abs && pszPathIn && pszPathIn[0])
+    {
+        while (pszPathIn[pos] && pos + 1 < cchPathOut)
+        {
+            pszPathOut[pos] = pszPathIn[pos];
+            ++pos;
+        }
+        if (pszPathIn[pos])
+            return (long)0x8007007AUL; /* HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) */
+    }
+    if (pszMore && pszMore[0])
+    {
+        const wchar_t16* src = pszMore;
+        if (pos > 0 && pszPathOut[pos - 1] != '\\' && pszPathOut[pos - 1] != '/' && src[0] != '\\' && src[0] != '/')
+        {
+            if (pos + 1 >= cchPathOut)
+                return (long)0x8007007AUL;
+            pszPathOut[pos++] = '\\';
+        }
+        else if (pos > 0 && (pszPathOut[pos - 1] == '\\' || pszPathOut[pos - 1] == '/') &&
+                 (src[0] == '\\' || src[0] == '/'))
+        {
+            ++src;
+        }
+        while (*src && pos + 1 < cchPathOut)
+            pszPathOut[pos++] = *src++;
+        if (*src)
+            return (long)0x8007007AUL;
+    }
+    pszPathOut[pos] = 0;
+    return 0L;
 }
 #endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */

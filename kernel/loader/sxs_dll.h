@@ -80,27 +80,29 @@ struct DllSet
 };
 
 /// How deep a side-by-side dependency chain may go: the .exe is
-/// depth 0, a DLL it names directly is depth 1. Four levels covers
-/// every real launcher shape we have measured while keeping the
-/// worst-case work a hostile import table can request bounded.
-inline constexpr u32 kSxsMaxDepth = 4;
+/// depth 0, a DLL it names directly is depth 1. Six levels covers
+/// deep real-world engine dependency chains (Unreal/Unity/Steam)
+/// while keeping the worst-case work a hostile import table can
+/// request bounded.
+inline constexpr u32 kSxsMaxDepth = 6;
 
 /// Hard cap on side-by-side DLLs loaded for one spawn, independent
 /// of depth. Stops a wide (rather than deep) hostile import table
 /// from walking an entire volume into the address space.
-inline constexpr u32 kSxsMaxLoads = 16;
+inline constexpr u32 kSxsMaxLoads = 48;
 
 /// Largest single DLL this module will read off a volume. Real
-/// engine DLLs are big (UnityPlayer.dll is ~26 MiB), so the cap is
-/// generous — but it is a cap, and it is checked against the
-/// directory entry's advertised size BEFORE any allocation.
-inline constexpr u64 kSxsMaxDllBytes = 32ull * 1024 * 1024;
+/// engine DLLs are big (UnityPlayer.dll is ~28 MiB, steamclient64
+/// ~23 MiB), so the cap is generous — but it is a cap, and it is
+/// checked against the directory entry's advertised size BEFORE
+/// any allocation.
+inline constexpr u64 kSxsMaxDllBytes = 64ull * 1024 * 1024;
 
 /// Total bytes this module will hold in its never-freed file cache.
-/// Reached => further side-by-side loads fail closed. The kernel
-/// heap is finite and shared; a guest must not be able to exhaust
-/// it by shipping many large DLLs.
-inline constexpr u64 kSxsCacheBudgetBytes = 40ull * 1024 * 1024;
+/// Reached => further side-by-side loads fail closed. Bounded to
+/// 80 MiB inside the 128 MiB `kKernelHeapBytes` pool so boot state
+/// plus a concurrent ~24 MiB `peexec_buf` read never OOM `KMalloc`.
+inline constexpr u64 kSxsCacheBudgetBytes = 80ull * 1024 * 1024;
 
 /// Derive the search directory from the path an image was read
 /// from. `image_path` is a FAT32 path with either shape the

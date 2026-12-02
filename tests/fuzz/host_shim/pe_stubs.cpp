@@ -58,6 +58,18 @@ bool AddressSpaceReleaseUserReservation(AddressSpace*, const AddressSpaceReserva
 {
     Trap("AddressSpaceReleaseUserReservation");
 }
+bool AddressSpaceCommitUserReservation(AddressSpace*, const AddressSpaceReservationToken&, u64, u64)
+{
+    Trap("AddressSpaceCommitUserReservation");
+}
+bool AddressSpaceReadUserMemory(AddressSpace*, u64, void*, u64)
+{
+    Trap("AddressSpaceReadUserMemory");
+}
+bool AddressSpaceWriteUserMemory(AddressSpace*, u64, const void*, u64)
+{
+    Trap("AddressSpaceWriteUserMemory");
+}
 bool AddressSpaceUnmapUserPage(AddressSpace*, u64)
 {
     Trap("AddressSpaceUnmapUserPage");
@@ -166,6 +178,10 @@ namespace duetos::sched
 struct Mutex;
 void MutexLock(Mutex*) {}
 void MutexUnlock(Mutex*) {}
+u64 SchedCurrentUserTebVa(bool*)
+{
+    Trap("SchedCurrentUserTebVa");
+}
 } // namespace duetos::sched
 
 namespace duetos::debug

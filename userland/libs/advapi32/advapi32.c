@@ -2719,3 +2719,212 @@ __declspec(dllexport) BOOL IsTextUnicode(const void* lpv, int iSize, int* lpiRes
         *lpiResult = res;
     return res != 0 ? 1 : 0;
 }
+
+__declspec(dllexport) long LsaOpenPolicy(void* SystemName, void* ObjectAttributes, DWORD DesiredAccess,
+                                         void** PolicyHandle)
+{
+    (void)SystemName;
+    (void)ObjectAttributes;
+    (void)DesiredAccess;
+    if (PolicyHandle != (void**)0)
+        *PolicyHandle = (void*)(unsigned long long)0xCFE00010ULL;
+    return 0; /* STATUS_SUCCESS */
+}
+
+__declspec(dllexport) long LsaAddAccountRights(void* PolicyHandle, void* AccountSid, void* UserRights,
+                                               unsigned long CountOfRights)
+{
+    (void)PolicyHandle;
+    (void)AccountSid;
+    (void)UserRights;
+    (void)CountOfRights;
+    return 0; /* STATUS_SUCCESS */
+}
+
+__declspec(dllexport) long LsaClose(void* ObjectHandle)
+{
+    (void)ObjectHandle;
+    return 0;
+}
+
+__declspec(dllexport) LSTATUS RegDeleteKeyExW(HANDLE hKey, const wchar_t16* lpSubKey, DWORD samDesired, DWORD Reserved)
+{
+    (void)samDesired;
+    (void)Reserved;
+    return RegDeleteKeyW(hKey, lpSubKey);
+}
+
+__declspec(dllexport) DWORD GetSecurityDescriptorLength(const void* pSecurityDescriptor)
+{
+    (void)pSecurityDescriptor;
+    return (DWORD)sizeof(DUETOS_SECURITY_DESCRIPTOR);
+}
+
+__declspec(dllexport) HANDLE OpenServiceW(HANDLE hSCManager, const wchar_t16* lpServiceName, DWORD dwDesiredAccess)
+{
+    (void)hSCManager;
+    (void)lpServiceName;
+    (void)dwDesiredAccess;
+    adv_set_last_error(ERROR_FILE_NOT_FOUND);
+    return (HANDLE)0;
+}
+
+__declspec(dllexport) BOOL StartServiceW(HANDLE hService, DWORD dwNumServiceArgs, const wchar_t16** lpServiceArgVectors)
+{
+    (void)hService;
+    (void)dwNumServiceArgs;
+    (void)lpServiceArgVectors;
+    adv_set_last_error(6); /* ERROR_INVALID_HANDLE */
+    return 0;
+}
+
+__declspec(dllexport) BOOL QueryServiceStatusEx(HANDLE hService, int InfoLevel, unsigned char* lpBuffer,
+                                                DWORD cbBufSize, DWORD* pcbBytesNeeded)
+{
+    (void)hService;
+    (void)InfoLevel;
+    (void)lpBuffer;
+    (void)cbBufSize;
+    if (pcbBytesNeeded != (DWORD*)0)
+        *pcbBytesNeeded = 36;
+    adv_set_last_error(6);
+    return 0;
+}
+
+__declspec(dllexport) BOOL ControlService(HANDLE hService, DWORD dwControl, void* lpServiceStatus)
+{
+    (void)hService;
+    (void)dwControl;
+    (void)lpServiceStatus;
+    adv_set_last_error(6);
+    return 0;
+}
+
+/* --- CryptoAPI / Registry fail-closed helpers (UnityPlayer / Python) --- */
+
+__declspec(dllexport) BOOL CryptDecrypt(unsigned long long hKey, unsigned long long hHash, BOOL Final, DWORD dwFlags,
+                                        unsigned char* pbData, DWORD* pdwDataLen)
+{
+    (void)hKey;
+    (void)hHash;
+    (void)Final;
+    (void)dwFlags;
+    (void)pbData;
+    (void)pdwDataLen;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptDestroyKey(unsigned long long hKey)
+{
+    (void)hKey;
+    return 1;
+}
+
+__declspec(dllexport) BOOL CryptEnumProvidersW(DWORD dwIndex, DWORD* pdwReserved, DWORD dwFlags, DWORD* pdwProvType,
+                                               wchar_t16* pszProvName, DWORD* pcbProvName)
+{
+    (void)dwIndex;
+    (void)pdwReserved;
+    (void)dwFlags;
+    (void)pdwProvType;
+    (void)pszProvName;
+    if (pcbProvName)
+        *pcbProvName = 0;
+    adv_set_last_error(ERROR_NO_MORE_ITEMS);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptExportKey(unsigned long long hKey, unsigned long long hExpKey, DWORD dwBlobType,
+                                          DWORD dwFlags, unsigned char* pbData, DWORD* pdwDataLen)
+{
+    (void)hKey;
+    (void)hExpKey;
+    (void)dwBlobType;
+    (void)dwFlags;
+    (void)pbData;
+    if (pdwDataLen)
+        *pdwDataLen = 0;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptGetProvParam(unsigned long long hProv, DWORD dwParam, unsigned char* pbData,
+                                             DWORD* pdwDataLen, DWORD dwFlags)
+{
+    (void)hProv;
+    (void)dwParam;
+    (void)pbData;
+    (void)dwFlags;
+    if (pdwDataLen)
+        *pdwDataLen = 0;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptGetUserKey(unsigned long long hProv, DWORD dwKeySpec, unsigned long long* phUserKey)
+{
+    (void)hProv;
+    (void)dwKeySpec;
+    if (phUserKey)
+        *phUserKey = 0;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptSetHashParam(unsigned long long hHash, DWORD dwParam, const unsigned char* pbData,
+                                             DWORD dwFlags)
+{
+    (void)hHash;
+    (void)dwParam;
+    (void)pbData;
+    (void)dwFlags;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptSignHashW(unsigned long long hHash, DWORD dwKeySpec, const wchar_t16* sDescription,
+                                          DWORD dwFlags, unsigned char* pbSignature, DWORD* pdwSigLen)
+{
+    (void)hHash;
+    (void)dwKeySpec;
+    (void)sDescription;
+    (void)dwFlags;
+    (void)pbSignature;
+    if (pdwSigLen)
+        *pdwSigLen = 0;
+    adv_set_last_error(ERROR_NOT_SUPPORTED);
+    return 0;
+}
+
+__declspec(dllexport) LSTATUS RegDeleteValueA(HANDLE hKey, const char* lpValueName)
+{
+    (void)hKey;
+    (void)lpValueName;
+    return ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LSTATUS RegConnectRegistryW(const wchar_t16* lpMachineName, HANDLE hKey, HANDLE* phkResult)
+{
+    (void)lpMachineName;
+    (void)hKey;
+    if (phkResult)
+        *phkResult = (HANDLE)0;
+    return ERROR_NOT_SUPPORTED;
+}
+
+__declspec(dllexport) LSTATUS RegLoadKeyW(HANDLE hKey, const wchar_t16* lpSubKey, const wchar_t16* lpFile)
+{
+    (void)hKey;
+    (void)lpSubKey;
+    (void)lpFile;
+    return ERROR_NOT_SUPPORTED;
+}
+
+__declspec(dllexport) LSTATUS RegSaveKeyW(HANDLE hKey, const wchar_t16* lpFile, void* lpSecurityAttributes)
+{
+    (void)hKey;
+    (void)lpFile;
+    (void)lpSecurityAttributes;
+    return ERROR_NOT_SUPPORTED;
+}
