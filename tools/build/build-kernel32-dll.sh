@@ -130,6 +130,9 @@ set +e
     /export:RtlUnwindEx=ntdll.RtlUnwindEx \
     /export:RtlUnwind=ntdll.RtlUnwind \
     /export:RtlRestoreContext=ntdll.RtlRestoreContext \
+    /export:RtlAddFunctionTable=ntdll.RtlAddFunctionTable \
+    /export:RtlInstallFunctionTableCallback=ntdll.RtlInstallFunctionTableCallback \
+    /export:RtlDeleteFunctionTable=ntdll.RtlDeleteFunctionTable \
     `# RaiseException: real software-exception dispatch (see` \
     `# kernel32_seh.c + raise_exception.S). Replaces the v0 thunk` \
     `# that routed it to SYS_EXIT(dwExceptionCode).` \

@@ -583,17 +583,24 @@ static HWND dlg32_create(const void* raw, unsigned size, HWND parent, DLGPROC32 
     (void)DestroyWindow(hwnd);
     return hwnd;
 }
+int user32_32_mui_view(DUET_RES_VIEW* out_view);
+
 static const void* dlg32_resource(HINSTANCE inst, const DUET_RES_KEY* name, unsigned* size)
 {
     DUET_RES_VIEW v;
     DUET_RES_KEY t;
     unsigned rva;
-    if (!inst || !dlg32_res_key_usable(name) || !duet_res_init(inst, &v))
+    if (!dlg32_res_key_usable(name))
         return 0;
     t = duet_res_key_id(DUET_RES_TYPE_DIALOG);
-    if (!duet_res_find(&v, &t, name, 0, 0, &rva, size))
-        return 0;
-    return duet_res_at(&v, rva, *size);
+    const void* base = (const void*)inst;
+    if (base == (const void*)0)
+        base = user32_32_exe_base();
+    if (base != (const void*)0 && duet_res_init(base, &v) && duet_res_find(&v, &t, name, 0, 0, &rva, size))
+        return duet_res_at(&v, rva, *size);
+    if (user32_32_is_exe_module(inst) && user32_32_mui_view(&v) && duet_res_find(&v, &t, name, 0, 0, &rva, size))
+        return duet_res_at(&v, rva, *size);
+    return 0;
 }
 __declspec(dllexport) INT __stdcall DialogBoxParamA(HINSTANCE i, const char* t, HWND p, void* f, LPARAM a)
 {

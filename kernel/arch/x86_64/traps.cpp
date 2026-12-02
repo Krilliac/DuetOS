@@ -61,9 +61,11 @@
 #include "debug/breakpoints.h"
 #include "debug/extable.h"
 #include "debug/probes.h"
+#include "mm/address_space.h"
 #include "mm/kstack.h"
 #include "mm/paging.h"
 #include "mm/poison_alloc.h"
+#include "proc/process.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
 #include "subsystems/win32/vmap_syscall.h"
@@ -418,6 +420,42 @@ const char* ClassifyPageFault(u64 err, u64 cr2, u64 rsp, bool from_user)
         return "WRITE_TO_RO_PAGE";
     }
     return "PROTECTION_FAULT";
+}
+
+// Hardware temporal-W^X fault handler for capability-gated `jit=1` processes.
+// Flips an AS-owned `kPageUserJit` page strictly between RW+NX and RX on a
+// present instruction-fetch (#PF err bit 4) or write (#PF err bit 1) fault,
+// broadcasts SMP TLB shootdown, and lets iretq retry cleanly. Never fires for
+// non-JIT processes, non-JIT pages, not-present faults, or reserved-bit faults.
+bool TryHandleJitWxFault(u64 cr2, u64 error_code)
+{
+    // Must be a present-page protection fault without reserved-bit violations.
+    if ((error_code & 0x01ULL) == 0 || (error_code & 0x08ULL) != 0)
+        return false;
+    const bool is_instr_fetch = (error_code & 0x10ULL) != 0;
+    const bool is_write = (error_code & 0x02ULL) != 0;
+    if (is_instr_fetch == is_write)
+        return false;
+
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr || proc->as == nullptr || !proc->jit_wx_enabled ||
+        !core::ProcessHasCap(proc, core::kCapJitCode))
+    {
+        return false;
+    }
+    if (!mm::IsUserAddressRangeForMode(cr2, 1, proc->user_is_pe32))
+        return false;
+
+    const u64 page_va = cr2 & ~(mm::kPageSize - 1);
+    const u64 pte = mm::AddressSpaceProbePteRaw(proc->as, page_va);
+    if (!mm::UserPteIsJit(pte))
+        return false;
+
+    if (!mm::AddressSpaceFlipJitPage(proc->as, page_va, /*to_exec=*/is_instr_fetch))
+        return false;
+
+    __atomic_fetch_add(&proc->jit_wx_flip_count, 1ULL, __ATOMIC_RELAXED);
+    return true;
 }
 
 // Emit the raw #PF error-code bits as a human-readable flag
@@ -1992,6 +2030,12 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             const bool pf_write = (frame->error_code & 0x2) != 0;
             (void)::duetos::subsystems::win32::Win32DeliverException(
                 frame, ::duetos::subsystems::win32::kStatusGuardPageViolation, /*is_pf=*/true, pf_write, cr2);
+            return;
+        }
+        if (TryHandleJitWxFault(cr2, frame->error_code))
+        {
+            // Temporal-W^X flip completed (RW+NX <-> RX) with SMP TLB shootdown —
+            // iretq retries the faulting instruction fetch or write cleanly.
             return;
         }
 

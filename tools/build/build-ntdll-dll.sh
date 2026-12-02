@@ -761,6 +761,9 @@ set +e
     /export:RtlUnwind \
     /export:RtlUnwindEx \
     /export:RtlRestoreContext \
+    /export:RtlAddFunctionTable \
+    /export:RtlInstallFunctionTableCallback \
+    /export:RtlDeleteFunctionTable \
     /export:KiUserExceptionDispatcher \
     /export:KiUserApcDispatcher \
     /export:KiUserCallbackDispatcher \

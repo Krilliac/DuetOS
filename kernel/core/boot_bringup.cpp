@@ -2985,6 +2985,22 @@ using duetos::arch::SerialWriteHex;
 char g_peexec_path[128] = {0};
 char g_peexec_args[256] = {0};
 char g_peexec_cmdline[384] = {0};
+constinit bool g_jit_enabled = false;
+constinit bool g_steam_shim_enabled = false;
+
+bool PrepareEnableJitWx(duetos::core::Process* child, void*)
+{
+    if (child == nullptr)
+        return false;
+    child->jit_wx_enabled = true;
+    {
+        duetos::arch::SerialLineGuard guard;
+        SerialWrite("[jit] temporal-W^X enabled pid=");
+        SerialWriteHex(child->pid);
+        SerialWrite("\n");
+    }
+    return true;
+}
 
 void PeexecDeferredTask(void*)
 {
@@ -3108,10 +3124,21 @@ void PeexecDeferredTask(void*)
     SerialWrite("\n");
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
     const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
-    const auto pid = duetos::core::SpawnPeFile(
-        g_peexec_path, peexec_buf, static_cast<duetos::u64>(rn), duetos::core::CapSetTrusted(),
-        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted,
-        duetos::core::CapSetTrusted(), peexec_volume, g_peexec_path, nullptr, nullptr, opt_cmdline);
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
+    if (g_jit_enabled)
+    {
+        duetos::core::CapSetAdd(spawn_caps, duetos::core::kCapJitCode);
+        prepare_cb = &PrepareEnableJitWx;
+    }
+    else
+    {
+        duetos::core::CapSetRemove(spawn_caps, duetos::core::kCapJitCode);
+    }
+    const auto pid = duetos::core::SpawnPeFile(g_peexec_path, peexec_buf, static_cast<duetos::u64>(rn), spawn_caps,
+                                               duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
+                                               duetos::core::kTickBudgetTrusted, spawn_caps, peexec_volume,
+                                               g_peexec_path, prepare_cb, nullptr, opt_cmdline);
     // SpawnPeFile has copied the image into the child's address space;
     // the read buffer is no longer needed.
     duetos::mm::KFree(peexec_buf);
@@ -3311,10 +3338,21 @@ void ElfexecDeferredTask(void*)
     const char* argv_ptrs[32]{};
     const duetos::u32 argc = SplitElfexecArgs(args_copy, exec_path, argv_ptrs, 32);
 
-    const auto pid = duetos::core::SpawnElfLinux(
-        exec_path, elfexec_buf, static_cast<duetos::u64>(rn), duetos::core::CapSetTrusted(),
-        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted,
-        duetos::core::CapSetTrusted(), exec_path, argv_ptrs, static_cast<duetos::u64>(argc), nullptr, 0);
+    duetos::core::CapSet spawn_caps = duetos::core::CapSetTrusted();
+    duetos::core::SpawnPrepareCallback prepare_cb = nullptr;
+    if (g_jit_enabled)
+    {
+        duetos::core::CapSetAdd(spawn_caps, duetos::core::kCapJitCode);
+        prepare_cb = &PrepareEnableJitWx;
+    }
+    else
+    {
+        duetos::core::CapSetRemove(spawn_caps, duetos::core::kCapJitCode);
+    }
+    const auto pid = duetos::core::SpawnElfLinux(exec_path, elfexec_buf, static_cast<duetos::u64>(rn), spawn_caps,
+                                                 duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
+                                                 duetos::core::kTickBudgetTrusted, spawn_caps, exec_path, argv_ptrs,
+                                                 static_cast<duetos::u64>(argc), nullptr, 0, prepare_cb, nullptr);
     duetos::mm::KFree(elfexec_buf);
     SerialWrite("[elfexec] spawn pid=");
     SerialWriteHex(pid);
@@ -4425,6 +4463,24 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
     // query in the boot tail (ring3 spawn gate, Linux ABI gate, sleep-
     // and-exit sentinel) sees a stable answer.
     duetos::test::SmokeProfileInit(cmdline);
+    // Opt-in temporal-W^X JIT (`jit=1`, default off) scoped exclusively to the
+    // `peexec=` / `elfexec=` target process — never granted to kernel services,
+    // default desktop apps, or fork() children.
+    g_jit_enabled = CmdlineMatches(cmdline, "jit", "1");
+    if (g_jit_enabled)
+    {
+        SerialWrite("[boot] jit=1 enabled (temporal-W^X scoped to peexec=/elfexec= target)\n");
+    }
+    // Opt-in Steamworks clean-room offline shim override (`steam_shim=1`,
+    // default off). When off, side-by-side DLL search order is unchanged and
+    // DuetOS's built-in steam_api64/steam_api acts only as a fallback. When on,
+    // SpawnPeFile preloads the built-in shim ahead of SxS.
+    g_steam_shim_enabled = CmdlineMatches(cmdline, "steam_shim", "1");
+    duetos::core::SetSteamShimPreferred(g_steam_shim_enabled);
+    if (g_steam_shim_enabled)
+    {
+        SerialWrite("[boot] steam_shim=1 enabled (built-in steam_api64/steam_api preferred over SxS)\n");
+    }
     bool want_tty = false;
     if (CmdlineMatches(cmdline, "boot", "tty"))
     {

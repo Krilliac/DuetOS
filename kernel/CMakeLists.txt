@@ -1321,6 +1321,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
     COMMENT "Compiling + embedding kernel32_32.dll (i386 PE32 companion)")
 
 # 32-bit msvcrt companion — string / memory / CRT-startup intrinsics
@@ -1369,6 +1370,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_gdi32_32_helpers.h")
     elseif("${name}" STREQUAL "ucrtbase")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h")
+    elseif("${name}" STREQUAL "steam_api")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
     endif()
     add_custom_command(
         OUTPUT "${_hdr}"
@@ -1401,6 +1404,7 @@ duetos_embed_32bit_stub_dll(winmm        0x101F0000 kBinWinmm_32DllBytes)
 duetos_embed_32bit_stub_dll(version      0x10210000 kBinVersion_32DllBytes)
 duetos_embed_32bit_stub_dll(opengl32     0x10230000 kBinOpengl32_32DllBytes)
 duetos_embed_32bit_stub_dll(ucrtbase     0x10260000 kBinUcrtbase_32DllBytes)
+duetos_embed_32bit_stub_dll(steam_api    0x102A0000 kBinSteamApi_32DllBytes)
 
 duetos_embed_blob(generated_vcruntime140_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-vcruntime140-dll.sh"
@@ -1600,6 +1604,23 @@ duetos_stub_dll(rpcrt4 0x104D0000 "UuidCreate,UuidCreateSequential,UuidCreateNil
 duetos_stub_dll(d3dcompiler_47 0x104E0000 "D3DCompile,D3DCompile2,D3DCompileFromFile,D3DCreateBlob,D3DReflect,D3DDisassemble,D3DPreprocess,D3DStripShader,D3DGetBlobPart,DuetOS_D3DCompiler_PeekBlobMagic")
 duetos_stub_dll(mmdevapi 0x104F0000 "DllGetClassObject,DllCanUnloadNow,ActivateAudioInterfaceAsync")
 duetos_stub_dll(dnsapi 0x10500000 "DnsQuery_A,DnsQuery_W,DnsQuery_UTF8,DnsRecordListFree,DnsFree,DnsQueryConfig,DnsQueryConfigAllocEx,DnsValidateName_A,DnsValidateName_W,DnsNameCompare_A,DnsNameCompare_W")
+
+# Clean-room open-source Steamworks API PE64 DLL (steam_api64.dll) with
+# explicit .def aliases for Steamworks SDK v1.35..1.60 versioned exports.
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated_steam_api64_dll.h"
+    COMMAND bash "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/build.sh"
+            "${CMAKE_SOURCE_DIR}"
+            "${CMAKE_CURRENT_BINARY_DIR}/generated_steam_api64_dll.h"
+    DEPENDS
+        "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_api.c"
+        "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_api.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/build.sh"
+        "${DUETOS_EMBED_BLOB_SCRIPT}"
+    COMMENT "Compiling + embedding steam_api64.dll (clean-room offline Steamworks PE64)"
+    VERBATIM)
+list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/generated_steam_api64_dll.h")
 
 # DirectX peripheral DLLs v0 — input/audio/2D-blit/Direct2D/DirectWrite.
 # Each is a real COM-vtable implementation that satisfies game/runtime

@@ -529,6 +529,34 @@ constexpr u64 UserPteMergedFlagsForProtect(u64 current_pte, u64 new_flags)
     return sticky ? (new_flags | kPageUserEverWritable) : (new_flags & ~kPageUserEverWritable);
 }
 
+// x86-64 4-level leaf PTE software-available bit (Intel SDM Vol. 3A §4.5
+// Table 4-19 bit 10). Marks an explicitly capability-gated temporal-W^X
+// JIT page belonging to a `jit=1` + `kCapJitCode` process. Never set by
+// ordinary MapUserPage/ProtectUserPage, stripped on AddressSpaceFork, and
+// never permits simultaneous kPageWritable + !kPageNoExecute.
+inline constexpr u64 kPageUserJit = 1ULL << 10;
+
+constexpr bool UserPteIsJit(u64 pte)
+{
+    return (pte & (kPagePresent | kPageUser | kPageUserJit)) == (kPagePresent | kPageUser | kPageUserJit);
+}
+
+constexpr u64 UserPteFlagsForJitFlip(u64 frame_and_present_flags, bool to_exec)
+{
+    const u64 base = (frame_and_present_flags & ~kPageWritable & ~kPageNoExecute & ~kPageGlobal) | kPagePresent |
+                     kPageUser | kPageUserJit | kPageUserEverWritable;
+    return to_exec ? base : (base | kPageWritable | kPageNoExecute);
+}
+
+constexpr u64 UserPteFlagsForFork(u64 parent_flags)
+{
+    if ((parent_flags & kPageUserJit) != 0)
+    {
+        return (parent_flags & ~kPageUserJit) | kPageNoExecute | kPageUserEverWritable;
+    }
+    return parent_flags;
+}
+
 /// Rewrite the leaf-PTE flag bits at `virt` in `as` to
 /// `new_flags` (the same bit set MapUserPage / MapBorrowedPage
 /// take — kPagePresent | kPageUser | kPageWritable | kPageNoExecute
@@ -550,6 +578,22 @@ constexpr u64 UserPteMergedFlagsForProtect(u64 current_pte, u64 new_flags)
 /// W^X violation, kPageGlobal set on a user page, kPageUser
 /// missing.
 bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags);
+
+/// Mark an ordinary AS-owned, present, user RW+NX page with `kPageUserJit`
+/// (and sticky `kPageUserEverWritable`) so it may participate in strict
+/// temporal W^X transitions via `AddressSpaceFlipJitPage`. Refuses null AS,
+/// unaligned/non-user VAs, reserved/leased/borrowed pages, and any page not
+/// currently mapped Present + User + Writable + NoExecute. Callers must
+/// separately gate this on `proc->jit_wx_enabled && ProcessHasCap(proc, kCapJitCode)`.
+bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt);
+
+/// Atomically flip an AS-owned `kPageUserJit` page strictly between RW+NX
+/// (`to_exec == false`) and RX (`to_exec == true`), followed by a confirmed
+/// SMP TLB shootdown (`TlbShootdownAddr`). NEVER sets `kPageWritable` and
+/// clears `kPageNoExecute` simultaneously. Refuses any page missing
+/// `kPagePresent | kPageUser | kPageUserJit`, any borrowed/reserved/leased
+/// page, or any kernel-half/unaligned VA.
+bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec);
 
 /// Read the raw leaf PTE at `virt` in `as` (PML4 → PDPT → PD →
 /// PT walk). Returns 0 if the page is unmapped (PTE absent or

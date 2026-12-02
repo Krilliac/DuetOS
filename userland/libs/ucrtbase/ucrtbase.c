@@ -4902,13 +4902,15 @@ __declspec(dllexport) unsigned long wcstoul(const _ucrt_wchar_t* s, _ucrt_wchar_
     return (unsigned long)wcstol(s, endptr, base);
 }
 
-__declspec(dllexport) long long wcstoll(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+static unsigned long long ucrt_parse_w64(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base, int* neg_out)
 {
-    if (!s)
+    if (neg_out)
+        *neg_out = 0;
+    if (!s || (base != 0 && (base < 2 || base > 36)))
     {
         if (endptr)
-            *endptr = (_ucrt_wchar_t*)0;
-        return 0;
+            *endptr = (_ucrt_wchar_t*)s;
+        return 0ULL;
     }
     const _ucrt_wchar_t* p = s;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')
@@ -4923,36 +4925,136 @@ __declspec(dllexport) long long wcstoll(const _ucrt_wchar_t* s, _ucrt_wchar_t** 
         ++p;
     if (base == 0)
     {
-        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && p[2] < 0x80u && digit_value((int)p[2], 16) >= 0)
         {
             p += 2;
             base = 16;
         }
         else if (p[0] == '0')
         {
-            ++p;
             base = 8;
         }
         else
             base = 10;
     }
-    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && p[2] < 0x80u &&
+             digit_value((int)p[2], 16) >= 0)
         p += 2;
-    long long v = 0;
+    const _ucrt_wchar_t* start = p;
+    unsigned long long v = 0ULL;
     int dv;
     while (*p < 0x80u && (dv = digit_value((int)*p, base)) >= 0)
     {
-        v = v * base + dv;
+        v = v * (unsigned long long)base + (unsigned long long)dv;
         ++p;
     }
     if (endptr)
-        *endptr = (_ucrt_wchar_t*)p;
-    return neg ? -v : v;
+        *endptr = (_ucrt_wchar_t*)(p == start ? s : p);
+    if (neg_out)
+        *neg_out = neg;
+    return v;
+}
+
+static unsigned long long ucrt_parse_a64(const char* s, char** endptr, int base, int* neg_out)
+{
+    if (neg_out)
+        *neg_out = 0;
+    if (!s || (base != 0 && (base < 2 || base > 36)))
+    {
+        if (endptr)
+            *endptr = (char*)s;
+        return 0ULL;
+    }
+    const char* p = s;
+    while (is_space((unsigned char)*p))
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    if (base == 0)
+    {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && (unsigned char)p[2] < 0x80u &&
+            digit_value((int)(unsigned char)p[2], 16) >= 0)
+        {
+            p += 2;
+            base = 16;
+        }
+        else if (p[0] == '0')
+        {
+            base = 8;
+        }
+        else
+            base = 10;
+    }
+    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') && (unsigned char)p[2] < 0x80u &&
+             digit_value((int)(unsigned char)p[2], 16) >= 0)
+        p += 2;
+    const char* start = p;
+    unsigned long long v = 0ULL;
+    int dv;
+    while ((unsigned char)*p < 0x80u && (dv = digit_value((int)(unsigned char)*p, base)) >= 0)
+    {
+        v = v * (unsigned long long)base + (unsigned long long)dv;
+        ++p;
+    }
+    if (endptr)
+        *endptr = (char*)(p == start ? s : p);
+    if (neg_out)
+        *neg_out = neg;
+    return v;
+}
+
+__declspec(dllexport) long long wcstoll(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    int neg = 0;
+    unsigned long long v = ucrt_parse_w64(s, endptr, base, &neg);
+    return neg ? (long long)(0ULL - v) : (long long)v;
 }
 
 __declspec(dllexport) unsigned long long wcstoull(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
 {
-    return (unsigned long long)wcstoll(s, endptr, base);
+    int neg = 0;
+    unsigned long long v = ucrt_parse_w64(s, endptr, base, &neg);
+    return neg ? (0ULL - v) : v;
+}
+
+__declspec(dllexport) long long _wcstoi64(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    return wcstoll(s, endptr, base);
+}
+
+__declspec(dllexport) unsigned long long _wcstoui64(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    return wcstoull(s, endptr, base);
+}
+
+__declspec(dllexport) long long strtoll(const char* s, char** endptr, int base)
+{
+    int neg = 0;
+    unsigned long long v = ucrt_parse_a64(s, endptr, base, &neg);
+    return neg ? (long long)(0ULL - v) : (long long)v;
+}
+
+__declspec(dllexport) unsigned long long strtoull(const char* s, char** endptr, int base)
+{
+    int neg = 0;
+    unsigned long long v = ucrt_parse_a64(s, endptr, base, &neg);
+    return neg ? (0ULL - v) : v;
+}
+
+__declspec(dllexport) long long _strtoi64(const char* s, char** endptr, int base)
+{
+    return strtoll(s, endptr, base);
+}
+
+__declspec(dllexport) unsigned long long _strtoui64(const char* s, char** endptr, int base)
+{
+    return strtoull(s, endptr, base);
 }
 
 __declspec(dllexport) double strtod(const char* s, char** endptr)

@@ -50,6 +50,9 @@ struct RegKey
 // DWORD-immediate storage — values of REG_DWORD point at these.
 constexpr u32 kProxyEnableDword = 0;
 constexpr u32 kVersionMajorDword = 10;
+constexpr u32 kSteamRunningAppIdDword = 0;
+constexpr u32 kSteamActivePidDword = 1;
+constexpr u32 kSteamActiveUserDword = 1;
 
 // HKLM\Software\Microsoft\Windows NT\CurrentVersion mirror. The
 // values here MUST match advapi32.c's k_hklm_winnt_values. Adding
@@ -75,6 +78,26 @@ constexpr RegValue kHkcuInternetValues[] = {
 constexpr RegValue kHkcuVolatileEnvValues[] = {
     {"USERNAME", kRegSz, 5, "user\0", 0},
     {"USERDOMAIN", kRegSz, 7, "DUETOS\0", 0},
+};
+
+// Clean-room offline Steamworks registry seed. Real Steamworks games and
+// Unity/Unreal plugins probe HKCU\Software\Valve\Steam (SteamPath) and
+// HKCU\Software\Valve\Steam\ActiveProcess (pid / ActiveUser / Universe)
+// during SteamAPI_Init.
+constexpr RegValue kHkcuValveSteamValues[] = {
+    {"SteamPath", kRegSz, 9, "X:\\Steam\0", 0},
+    {"SteamExe", kRegSz, 19, "X:\\Steam\\steam.exe\0", 0},
+    {"AutoLoginUser", kRegSz, 7, "duetos\0", 0},
+    {"Language", kRegSz, 8, "english\0", 0},
+    {"RunningAppID", kRegDword, 4, &kSteamRunningAppIdDword, 0},
+};
+
+constexpr RegValue kHkcuValveSteamActiveProcessValues[] = {
+    {"pid", kRegDword, 4, &kSteamActivePidDword, 1},
+    {"ActiveUser", kRegDword, 4, &kSteamActiveUserDword, 1},
+    {"Universe", kRegSz, 7, "Public\0", 0},
+    {"SteamClientDll", kRegSz, 25, "X:\\Steam\\steamclient.dll\0", 0},
+    {"SteamClientDll64", kRegSz, 27, "X:\\Steam\\steamclient64.dll\0", 0},
 };
 
 // HKCR COM CLSID InProcServer32 entries. Each terminal key
@@ -128,6 +151,12 @@ constexpr RegKey kRegKeys[] = {
     {kHkeyCurrentUser, "Software\\Microsoft", nullptr, 0},
     {kHkeyCurrentUser, "Software\\Microsoft\\Windows", nullptr, 0},
     {kHkeyCurrentUser, "Software\\Microsoft\\Windows\\CurrentVersion", nullptr, 0},
+    // Clean-room Valve/Steam HKCU keys for Steamworks discovery.
+    {kHkeyCurrentUser, "Software\\Valve", nullptr, 0},
+    {kHkeyCurrentUser, "Software\\Valve\\Steam", kHkcuValveSteamValues,
+     static_cast<u32>(sizeof(kHkcuValveSteamValues) / sizeof(kHkcuValveSteamValues[0]))},
+    {kHkeyCurrentUser, "Software\\Valve\\Steam\\ActiveProcess", kHkcuValveSteamActiveProcessValues,
+     static_cast<u32>(sizeof(kHkcuValveSteamActiveProcessValues) / sizeof(kHkcuValveSteamActiveProcessValues[0]))},
     // HKCR COM CLSID entries — InProcServer32 terminal keys plus
     // their prefix chain. Mirror constraint: advapi32.c tracks
     // these as well.

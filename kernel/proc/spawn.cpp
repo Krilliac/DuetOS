@@ -121,6 +121,8 @@
 #include "generated_shell32_32_dll.h"
 #include "generated_shlwapi_dll.h"
 #include "generated_shlwapi_32_dll.h"
+#include "generated_steam_api64_dll.h"
+#include "generated_steam_api_32_dll.h"
 #include "generated_ucrtbase_dll.h"
 #include "generated_ucrtbase_32_dll.h"
 #include "generated_user32_dll.h"
@@ -229,6 +231,8 @@ namespace duetos::core
 
 namespace
 {
+
+constinit bool g_steam_shim_preferred = false;
 
 struct PrimaryUserStackPrepareContext
 {
@@ -1029,10 +1033,16 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/false},
     {"dnsapi.dll", fs::generated::kBinDnsapiDllBytes, fs::generated::kBinDnsapiDllBytes_len,
      /*essential=*/false},
+    // Clean-room offline Steamworks shim (PE64). Marked non-essential and
+    // governed by SteamShimPreferred() (`steam_shim=1`): skipped before SxS by
+    // default (fallback-only if imported and absent on disk), or eagerly
+    // preloaded before SxS when `steam_shim=1` is set on the kernel cmdline.
+    {"steam_api64.dll", fs::generated::kBinSteamApi64DllBytes, fs::generated::kBinSteamApi64DllBytes_len,
+     /*essential=*/false},
 };
 const u64 kPreloadTableCount = sizeof(kPreloadTable) / sizeof(kPreloadTable[0]);
 
-// 32-bit (PE32) preload set — 20 companion DLLs, each mapped at
+// 32-bit (PE32) preload set — 21 companion DLLs, each mapped at
 // the same ImageBase it was built with (low 4 GiB).
 const PreloadEntry kPreloadTablePe32[] = {
     {"kernel32.dll", fs::generated::kBinKernel32_32DllBytes, fs::generated::kBinKernel32_32DllBytes_len,
@@ -1043,7 +1053,7 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"gdi32.dll", fs::generated::kBinGdi32_32DllBytes, fs::generated::kBinGdi32_32DllBytes_len,
      /*essential=*/true},
-    /* All PE32 companions marked essential so PE32 IAT & api-ms-win-*
+    /* All PE32 system companions marked essential so PE32 IAT & api-ms-win-*
      * resolution always sees the full 32-bit surface. */
     {"advapi32.dll", fs::generated::kBinAdvapi32_32DllBytes, fs::generated::kBinAdvapi32_32DllBytes_len,
      /*essential=*/true},
@@ -1077,8 +1087,22 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"ucrtbase.dll", fs::generated::kBinUcrtbase_32DllBytes, fs::generated::kBinUcrtbase_32DllBytes_len,
      /*essential=*/true},
+    // Clean-room offline Steamworks shim (PE32). Same `steam_shim=1` policy
+    // as PE64 `steam_api64.dll` above.
+    {"steam_api.dll", fs::generated::kBinSteamApi_32DllBytes, fs::generated::kBinSteamApi_32DllBytes_len,
+     /*essential=*/false},
 };
 const u64 kPreloadTablePe32Count = sizeof(kPreloadTablePe32) / sizeof(kPreloadTablePe32[0]);
+
+void SetSteamShimPreferred(bool enabled)
+{
+    __atomic_store_n(&g_steam_shim_preferred, enabled, __ATOMIC_RELEASE);
+}
+
+bool SteamShimPreferred()
+{
+    return __atomic_load_n(&g_steam_shim_preferred, __ATOMIC_ACQUIRE);
+}
 
 // PE twin of SpawnElfFile. Parses a PE/COFF image with the
 // v0 loader, maps its sections + a stack page into a fresh
@@ -1288,10 +1312,10 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         return *a == '\0' && *b == '\0';
     };
 
-    auto load_curated_entry = [&](const PreloadEntry& entry)
+    auto load_curated_entry = [&](const PreloadEntry& entry) -> u64
     {
         if (preloaded_count >= kPreloadSlotCap)
-            return;
+            return 0;
         const bool dll_dynamic_base = duetos::core::PeIsDynamicBase(entry.data, entry.size);
         if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
         {
@@ -1373,6 +1397,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             SerialWrite(" aslr_delta=");
             SerialWriteHex(dll_aslr_delta);
             SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+            return dll.image.base_va;
         }
         else
         {
@@ -1384,30 +1409,44 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             SerialWrite("\" status=");
             SerialWrite(DllLoadStatusName(dll.status));
             SerialWrite(" — this DLL's exports won't be resolvable via-DLL\n");
+            return 0;
         }
     };
 
+    const bool steam_shim_preferred = SteamShimPreferred();
     if (has_imports)
     {
         for (u64 i = 0; i < active_count; ++i)
         {
-            // Under emulator: only preload entries marked
-            // essential (plus non-essential entries directly imported by
-            // the EXE; SxS-imported non-essential entries are demand-loaded
-            // right after SxsResolveImports below). Skipping unneeded stubs
-            // trims boot-smoke overhead without starving real apps.
-            if (emulator_pe_report && !active_set[i].essential)
+            // Under emulator: only preload entries marked essential (plus
+            // non-essential entries directly imported by the EXE; SxS-imported
+            // non-essential entries are demand-loaded right after
+            // SxsResolveImports below). Steamworks shims follow the explicit
+            // `steam_shim=1` toggle: preloaded before SxS when preferred, or
+            // deferred to post-SxS fallback by default.
+            const bool is_steam = IsSteamShimDllName(active_set[i].name);
+            bool directly_imported = false;
+            if (!is_steam && emulator_pe_report && !active_set[i].essential)
             {
-                const bool directly_imported =
+                directly_imported =
                     PeImportsDll(pe_bytes, pe_len, active_set[i].name) ||
                     (ci_eq(active_set[i].name, "secur32.dll") && PeImportsDll(pe_bytes, pe_len, "sspicli.dll"));
-                if (ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll") ||
-                    !directly_imported)
-                {
-                    continue;
-                }
             }
-            load_curated_entry(active_set[i]);
+            if (!ShouldPreloadCuratedEntryBeforeSxs(active_set[i].name, active_set[i].essential, emulator_pe_report,
+                                                    steam_shim_preferred, directly_imported))
+            {
+                continue;
+            }
+            const u64 loaded_base = load_curated_entry(active_set[i]);
+            if (is_steam && loaded_base != 0)
+            {
+                arch::SerialLineGuard guard;
+                SerialWrite("[steam-shim] preloaded built-in ");
+                SerialWrite(active_set[i].name);
+                SerialWrite(" (preferred over SxS) base=");
+                SerialWriteHex(loaded_base);
+                SerialWrite("\n");
+            }
         }
     }
 
@@ -1607,24 +1646,32 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
     // Demand-preload any non-essential built-in DLLs imported transitively by
     // SxS DLLs under emulator trim (e.g. UnityPlayer.dll -> opengl32/hid/imm32,
-    // SDL2.dll -> opengl32, 7z.dll -> oleaut32) before cross-reconciliation.
-    if (emulator_pe_report && has_imports && preloaded_count > pre_sxs_count && preloaded_count < kPreloadSlotCap)
+    // SDL2.dll -> opengl32, 7z.dll -> oleaut32), plus built-in Steamworks
+    // fallback (`steam_api64.dll` / `steam_api.dll`) when `steam_shim=0`
+    // (default), no on-disk copy was loaded by SxS, and either the EXE or an
+    // SxS DLL imports it.
+    if (has_imports && preloaded_count < kPreloadSlotCap)
     {
         const u64 sxs_end = preloaded_count;
+        const bool sxs_loaded_any = sxs_end > pre_sxs_count;
         for (u64 i = 0; i < active_count && preloaded_count < kPreloadSlotCap; ++i)
         {
-            if (active_set[i].essential || ci_eq(active_set[i].name, "customdll.dll") ||
-                ci_eq(active_set[i].name, "customdll2.dll"))
+            const bool is_steam = IsSteamShimDllName(active_set[i].name);
+            if (!is_steam &&
+                (!emulator_pe_report || !sxs_loaded_any || active_set[i].essential ||
+                 ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll")))
             {
                 continue;
             }
+            if (is_steam && steam_shim_preferred)
+                continue;
             bool already = false;
             for (u64 j = 0; j < preloaded_count; ++j)
             {
                 if (!preloaded_dlls[j].has_exports)
                     continue;
                 const char* ename = PeExportsDllName(preloaded_dlls[j].exports);
-                if (ename != nullptr && ci_eq(ename, active_set[i].name))
+                if (ename != nullptr && detail::DllNameStemEqCi(ename, active_set[i].name))
                 {
                     already = true;
                     break;
@@ -1632,18 +1679,34 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             }
             if (already)
                 continue;
-            bool needed_by_sxs = false;
-            for (u64 j = pre_sxs_count; j < sxs_end; ++j)
+            const bool imported_by_exe = is_steam && PeImportsDll(pe_bytes, pe_len, active_set[i].name);
+            bool imported_by_sxs = false;
+            if (!imported_by_exe && sxs_loaded_any)
             {
-                if (preloaded_dlls[j].file != nullptr && preloaded_dlls[j].file_len > 0 &&
-                    PeImportsDll(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
+                for (u64 j = pre_sxs_count; j < sxs_end; ++j)
                 {
-                    needed_by_sxs = true;
-                    break;
+                    if (preloaded_dlls[j].file != nullptr && preloaded_dlls[j].file_len > 0 &&
+                        PeImportsDll(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
+                    {
+                        imported_by_sxs = true;
+                        break;
+                    }
                 }
             }
-            if (needed_by_sxs)
-                load_curated_entry(active_set[i]);
+            if (ShouldDemandLoadCuratedEntryPostSxs(active_set[i].name, active_set[i].essential, emulator_pe_report,
+                                                    steam_shim_preferred, already, imported_by_exe, imported_by_sxs))
+            {
+                const u64 loaded_base = load_curated_entry(active_set[i]);
+                if (is_steam && loaded_base != 0)
+                {
+                    arch::SerialLineGuard guard;
+                    SerialWrite("[steam-shim] fallback-loaded built-in ");
+                    SerialWrite(active_set[i].name);
+                    SerialWrite(" (absent from SxS) base=");
+                    SerialWriteHex(loaded_base);
+                    SerialWrite("\n");
+                }
+            }
         }
     }
 
