@@ -35,8 +35,13 @@ namespace
 
 // Linux mmap flag bits we care about (asm-generic definitions,
 // matches x86_64 too).
+constexpr u64 kMapShared = 0x01;
 constexpr u64 kMapPrivate = 0x02;
+constexpr u64 kMapFixed = 0x10;
 constexpr u64 kMapAnonymous = 0x20;
+constexpr u64 kMapFixedNoreplace = 0x100000;
+
+constexpr i64 kMmapNotMemfdSentinel = 1;
 
 // Page-align `x` up. Our cluster size is 4 KiB, matching FAT32's
 // native page; the mmap / brk paths map 4 KiB frames directly,
@@ -46,6 +51,117 @@ u64 PageUp(u64 x)
     if (x > (~u64(0) - 0xFFFu))
         return 0; // caller treats an unrepresentable span as invalid
     return (x + 0xFFFu) & ~0xFFFull;
+}
+
+bool RangeHasAnyPresentPte(const mm::AddressSpace* as, u64 base, u64 aligned)
+{
+    if (as == nullptr || aligned == 0)
+        return false;
+    for (u64 off = 0; off < aligned; off += mm::kPageSize)
+    {
+        if ((mm::AddressSpaceProbePteRaw(as, base + off) & mm::kPagePresent) != 0)
+            return true;
+    }
+    return false;
+}
+
+u64 AdvanceMmapCursorPastOccupied(core::Process* p, u64 aligned)
+{
+    if (p == nullptr || p->as == nullptr || aligned == 0)
+        return 0;
+    u64 candidate = p->linux_mmap_cursor;
+    for (u32 hops = 0; hops < 256; ++hops)
+    {
+        if (!mm::IsUserAddressRangeForMode(candidate, aligned, p->user_is_pe32))
+            return 0;
+        u64 colliding_page = ~u64{0};
+        for (u64 off = 0; off < aligned; off += mm::kPageSize)
+        {
+            if ((mm::AddressSpaceProbePteRaw(p->as, candidate + off) & mm::kPagePresent) != 0)
+                colliding_page = candidate + off;
+        }
+        if (colliding_page == ~u64{0})
+        {
+            p->linux_mmap_cursor = candidate;
+            return candidate;
+        }
+        if (colliding_page > ~u64{0} - mm::kPageSize)
+            return 0;
+        candidate = colliding_page + mm::kPageSize;
+    }
+    return 0;
+}
+
+void PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned)
+{
+    if (p == nullptr || p->as == nullptr || aligned == 0)
+        return;
+    (void)MemfdUnmapRange(p, base, aligned);
+    for (u64 va = base; va < base + aligned; va += mm::kPageSize)
+        (void)mm::AddressSpaceUnmapUserPage(p->as, va);
+}
+
+i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags, u64 off, bool is_shared, bool is_fixed,
+                 bool is_fixed_noreplace)
+{
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, fd, 14, &acquired))
+        return kMmapNotMemfdSentinel;
+    DUETOS_DEFER(core::LinuxFdAcquiredRelease(&acquired));
+
+    core::LinuxFdIoGuard io_guard{};
+    if (!core::LinuxFdIoGuardEnter(&acquired, &io_guard))
+        return kEBADF;
+    DUETOS_DEFER(core::LinuxFdIoGuardExit(&io_guard));
+
+    const u32 memfd_idx = acquired.snapshot.first_cluster;
+    if (is_fixed && !is_fixed_noreplace)
+        PrepareFixedTargetRange(p, base, aligned);
+
+    if (is_shared)
+    {
+        const i64 rc = MemfdMapShared(p, memfd_idx, base, aligned, off, pte_flags);
+        if (rc < 0)
+            return rc;
+        if (!is_fixed)
+            p->linux_mmap_cursor += aligned;
+        return static_cast<i64>(base);
+    }
+
+    const u64 end = base + aligned;
+    mm::AddressSpaceReservationToken reservation{};
+    if (!mm::AddressSpaceReserveUserRange(p->as, base, end, &reservation))
+        return kENOMEM;
+    DUETOS_DEFER_NAMED(release_memfd_priv, (void)mm::AddressSpaceReleaseUserReservation(p->as, reservation, base, end));
+
+    const u64 memfd_size = MemfdSize(memfd_idx);
+    for (u64 page_idx = 0; page_idx * mm::kPageSize < aligned; ++page_idx)
+    {
+        const u64 va = base + page_idx * mm::kPageSize;
+        const mm::PhysAddr frame = mm::AllocateFrame().value_or(mm::kNullFrame);
+        if (frame == mm::kNullFrame)
+            return kENOMEM;
+        const u64 page_off = off + page_idx * mm::kPageSize;
+        if (page_off < memfd_size)
+        {
+            if (MemfdRead(memfd_idx, page_off, mm::PhysToVirt(frame), mm::kPageSize) < 0)
+            {
+                mm::FreeFrame(frame);
+                return kEIO;
+            }
+        }
+        if (!mm::AddressSpaceMapReservedUserPage(p->as, reservation, va, frame, pte_flags))
+        {
+            mm::FreeFrame(frame);
+            return kENOMEM;
+        }
+    }
+    if (!mm::AddressSpaceCommitUserReservation(p->as, reservation, base, end))
+        return kENOMEM;
+    release_memfd_priv.dismiss();
+    if (!is_fixed)
+        p->linux_mmap_cursor += aligned;
+    return static_cast<i64>(base);
 }
 
 // Copy one same-address-space byte range without allowing an unpinned
@@ -411,25 +527,29 @@ i64 DoBrk(u64 new_brk)
     return static_cast<i64>(p->linux_brk_current);
 }
 
-// Linux: mmap(addr, len, prot, flags, fd, offset). v0 supports
-// two cases:
-//   1. Anonymous + private (musl malloc, static CRT bss growth).
-//   2. File-backed + private (MAP_PRIVATE without MAP_ANONYMOUS,
-//      a regular fd). Loads the requested file extent into a
-//      private writable copy.
+// Linux: mmap(addr, len, prot, flags, fd, offset).
+// Supports:
+//   1. MAP_PRIVATE / MAP_SHARED + MAP_ANONYMOUS
+//   2. MAP_PRIVATE / MAP_SHARED + file-backed (FAT32 on any mounted volume,
+//      RamVol /tmp, Ramfs, DuetFs, virtual /dev & /proc, and memfd with true
+//      shared borrowed physical frames on MAP_SHARED)
+//   3. MAP_FIXED (replaces overlapping mappings) and MAP_FIXED_NOREPLACE
+//      (returns -EEXIST on any present PTE in [addr, addr + aligned)).
 i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 {
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap ENTRY; len", len);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  prot", prot);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  flags", flags);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/mm", "  fd", fd);
-    (void)addr;
-    if ((flags & kMapPrivate) == 0)
+    const u64 share_type = flags & 0x0Fu;
+    if (share_type != kMapPrivate && share_type != kMapShared && share_type != (kMapShared | kMapPrivate))
     {
-        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm",
-                     "mmap: MAP_SHARED rejected (v0 has no page cache); flags", flags);
+        KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap: invalid MAP_TYPE -> EINVAL; flags", flags);
         return kEINVAL;
     }
+    const bool is_shared = (share_type == kMapShared || share_type == (kMapShared | kMapPrivate));
+    const bool is_fixed_noreplace = (flags & kMapFixedNoreplace) != 0;
+    const bool is_fixed = (flags & kMapFixed) != 0 || is_fixed_noreplace;
     if (len == 0)
     {
         KLOG_WARN_A(::duetos::core::LogArea::Linux, "linux/mm", "mmap: len=0 -> EINVAL");
@@ -454,17 +574,30 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     }
 
     const u64 aligned = PageUp(len);
-    const u64 base = p->linux_mmap_cursor;
+    u64 base = p->linux_mmap_cursor;
+    if (is_fixed)
+    {
+        if (addr == 0 || (addr & (mm::kPageSize - 1)) != 0)
+            return kEINVAL;
+        base = addr;
+    }
+    else
+    {
+        base = AdvanceMmapCursorPastOccupied(p, aligned);
+    }
 
     // Defense-in-depth: refuse if the requested mapping would extend
     // beyond the active process ABI's user range (4 GiB for PE32 compat,
     // canonical low half for 64-bit).
-    if (aligned == 0 || !mm::IsUserAddressRangeForMode(base, aligned, p->user_is_pe32))
+    if (aligned == 0 || base == 0 || !mm::IsUserAddressRangeForMode(base, aligned, p->user_is_pe32))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap: span exits user range -> ENOMEM; aligned",
                      aligned);
         return kENOMEM;
     }
+
+    if (is_fixed_noreplace && RangeHasAnyPresentPte(p->as, base, aligned))
+        return kEEXIST;
 
     u64 pte_flags = mm::kPagePresent | mm::kPageUser;
     if ((prot & kProtWrite) != 0)
@@ -474,6 +607,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
 
     if ((flags & kMapAnonymous) != 0)
     {
+        if (is_fixed && !is_fixed_noreplace)
+            PrepareFixedTargetRange(p, base, aligned);
         const u64 anonymous_end = base + aligned;
         mm::AddressSpaceReservationToken anonymous_reservation{};
         if (!mm::AddressSpaceReserveUserRange(p->as, base, anonymous_end, &anonymous_reservation))
@@ -499,7 +634,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         if (!mm::AddressSpaceCommitUserReservation(p->as, anonymous_reservation, base, anonymous_end))
             return kENOMEM;
         release_anonymous_mapping.dismiss();
-        p->linux_mmap_cursor += aligned;
+        if (!is_fixed)
+            p->linux_mmap_cursor += aligned;
         KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon OK; base", base);
         KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  aligned len", aligned);
         return static_cast<i64>(base);
@@ -514,14 +650,13 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if ((off & (mm::kPageSize - 1)) != 0 || off > ~u64{0} - aligned)
         return kEINVAL;
 
-    const u64 file_mapping_end = base + aligned;
-    mm::AddressSpaceReservationToken file_mapping_reservation{};
-    if (!mm::AddressSpaceReserveUserRange(p->as, base, file_mapping_end, &file_mapping_reservation))
-        return kENOMEM;
-    DUETOS_DEFER_NAMED(release_file_mapping, (void)mm::AddressSpaceReleaseUserReservation(
-                                                 p->as, file_mapping_reservation, base, file_mapping_end));
     // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
     fd = util::MaskedIndex(fd, 16);
+
+    const i64 memfd_result =
+        TryMmapMemfd(p, static_cast<u32>(fd), base, aligned, pte_flags, off, is_shared, is_fixed, is_fixed_noreplace);
+    if (memfd_result != kMmapNotMemfdSentinel)
+        return memfd_result;
 
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 2, &acquired))
@@ -540,9 +675,20 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (!core::LinuxFdRefreshRetainedRegular(&acquired, &io_guard, &snapshot))
         return kEBADF;
 
-    const auto* v = fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
+    const bool is_fat32 = (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32);
+    const fs::fat32::Volume* v = is_fat32 ? fs::fat32::Fat32Volume(snapshot.vfs_volume) : nullptr;
+    if (is_fat32 && v == nullptr)
         return kEIO;
+
+    if (is_fixed && !is_fixed_noreplace)
+        PrepareFixedTargetRange(p, base, aligned);
+
+    const u64 file_mapping_end = base + aligned;
+    mm::AddressSpaceReservationToken file_mapping_reservation{};
+    if (!mm::AddressSpaceReserveUserRange(p->as, base, file_mapping_end, &file_mapping_reservation))
+        return kENOMEM;
+    DUETOS_DEFER_NAMED(release_file_mapping, (void)mm::AddressSpaceReleaseUserReservation(
+                                                 p->as, file_mapping_reservation, base, file_mapping_end));
 
     fs::fat32::DirEntry entry;
     for (u64 i = 0; i < sizeof(entry.name); ++i)
@@ -562,10 +708,22 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
             return kENOMEM;
         }
         const u64 page_off_in_file = off + page_idx * mm::kPageSize;
-        if (page_off_in_file < snapshot.size)
+        if (is_fat32)
+        {
+            if (page_off_in_file < snapshot.size)
+            {
+                void* destination = mm::PhysToVirt(frame);
+                if (fs::fat32::Fat32ReadAt(v, &entry, page_off_in_file, destination, mm::kPageSize) < 0)
+                {
+                    mm::FreeFrame(frame);
+                    return kEIO;
+                }
+            }
+        }
+        else
         {
             void* destination = mm::PhysToVirt(frame);
-            if (fs::fat32::Fat32ReadAt(v, &entry, page_off_in_file, destination, mm::kPageSize) < 0)
+            if (LinuxReadRegularVfsBytes(p, snapshot, page_off_in_file, destination, mm::kPageSize) < 0)
             {
                 mm::FreeFrame(frame);
                 return kEIO;
@@ -580,7 +738,8 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (!mm::AddressSpaceCommitUserReservation(p->as, file_mapping_reservation, base, file_mapping_end))
         return kENOMEM;
     release_file_mapping.dismiss();
-    p->linux_mmap_cursor += aligned;
+    if (!is_fixed)
+        p->linux_mmap_cursor += aligned;
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap file OK; base", base);
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  fd", fd);
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  aligned len", aligned);
@@ -614,6 +773,8 @@ i64 DoMunmap(u64 addr, u64 len)
     if (aligned_len == 0 || !mm::IsUserAddressRangeForMode(addr, aligned_len, p->user_is_pe32))
         return kEINVAL;
 
+    const u64 memfd_freed = MemfdUnmapRange(p, addr, aligned_len);
+
     u64 unmap_begin = addr;
     u64 unmap_end = addr + aligned_len;
     mm::AddressSpaceUserRegionSummary summary{};
@@ -622,7 +783,7 @@ i64 DoMunmap(u64 addr, u64 len)
         if (summary.page_count == 0 || unmap_end <= summary.min_vaddr || unmap_begin >= summary.max_vaddr_exclusive)
         {
             KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);
-            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", 0);
+            KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", memfd_freed);
             return 0;
         }
         if (summary.min_vaddr > unmap_begin)
@@ -639,7 +800,7 @@ i64 DoMunmap(u64 addr, u64 len)
         return kEINVAL;
     }
 
-    u64 freed = 0;
+    u64 freed = memfd_freed;
     for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
     {
         if (mm::AddressSpaceUnmapUserPage(p->as, va))

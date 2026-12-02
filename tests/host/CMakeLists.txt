@@ -2185,3 +2185,14 @@ if(NOT MSVC)
     )
 endif()
 target_link_libraries(test_complex_apps_regression PRIVATE Threads::Threads)
+
+# Broad Linux ABI loader, PIE / PT_INTERP / AT_PHDR inspection, SysV AMD64
+# initial stack layout, ForkUserFrame ABI offsets, and uname compatibility.
+add_host_test(linux_broad_abi)
+target_compile_definitions(
+    test_linux_broad_abi
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_link_libraries(test_linux_broad_abi PRIVATE Threads::Threads)

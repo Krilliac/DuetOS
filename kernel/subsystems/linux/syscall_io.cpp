@@ -29,7 +29,12 @@
 #include "subsystems/linux/syscall_socket.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/file_route.h"
+#include "fs/mount.h"
+#include "fs/tmpfs.h"
 #include "ipc/pipe_pool.h"
 #include "log/klog.h"
 #include "mm/address_space.h"
@@ -108,39 +113,53 @@ i64 ReadRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* a
     if (len == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
-    const auto* volume = fs::fat32::Fat32Volume(0);
-    if (volume == nullptr)
-        return FinishRegularIo(&guard, acquired, kEIO);
-
-    u8 scratch[kLinuxIoMax];
-    fs::fat32::DirEntry entry{};
-    entry.first_cluster = snapshot.first_cluster;
-    entry.size_bytes = snapshot.size;
-    const i64 total = fs::fat32::Fat32ReadFile(volume, &entry, scratch, sizeof(scratch));
-    if (total < 0)
-        return FinishRegularIo(&guard, acquired, kEIO);
-
     u64 offset = position;
     if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
         return FinishRegularIo(&guard, acquired, kEBADF);
-    const u64 size = static_cast<u64>(total);
-    if (offset >= size)
+
+    u64 to_read = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    u8 scratch[kLinuxIoMax];
+    i64 got = 0;
+
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32)
+    {
+        const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
+        if (volume == nullptr)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        if (offset >= snapshot.size)
+            return FinishRegularIo(&guard, acquired, 0);
+        if (to_read > snapshot.size - offset)
+            to_read = snapshot.size - offset;
+        fs::fat32::DirEntry entry{};
+        entry.first_cluster = snapshot.first_cluster;
+        entry.size_bytes = snapshot.size;
+        got = fs::fat32::Fat32ReadAt(volume, &entry, offset, scratch, to_read);
+        if (got < 0)
+            return FinishRegularIo(&guard, acquired, kEIO);
+    }
+    else
+    {
+        got = LinuxReadRegularVfsBytes(process, snapshot, offset, scratch, to_read);
+        if (got < 0)
+            return FinishRegularIo(&guard, acquired, got);
+    }
+
+    const u64 to_copy = static_cast<u64>(got);
+    if (to_copy == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
-    u64 to_copy = size - offset;
-    if (to_copy > len)
-        to_copy = len;
     if (kernel_dst != nullptr)
     {
         auto* dst = static_cast<u8*>(kernel_dst);
         for (u64 i = 0; i < to_copy; ++i)
-            dst[i] = scratch[offset + i];
+            dst[i] = scratch[i];
     }
-    else if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch + offset, to_copy))
+    else if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch, to_copy))
     {
         return FinishRegularIo(&guard, acquired, kEFAULT);
     }
-    if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + to_copy))
+    const bool advance_offset = !positioned && (snapshot.vfs_backing != core::Process::kLinuxFdBackingVirtualDev);
+    if (advance_offset && !core::LinuxFdIoGuardSetOffset(&guard, offset + to_copy))
         return FinishRegularIo(&guard, acquired, kEBADF);
     return FinishRegularIo(&guard, acquired, static_cast<i64>(to_copy));
 }
@@ -156,6 +175,49 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         core::LinuxFdAcquiredRelease(acquired);
         return kEACCES;
     }
+
+    // Virtual /dev/* devices (/dev/null, /dev/zero, /dev/tty, /dev/urandom)
+    // do not mutate any filesystem and do not require kCapFsWrite.
+    if (acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev)
+    {
+        core::LinuxFdIoGuard guard{};
+        if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+        {
+            core::LinuxFdAcquiredRelease(acquired);
+            return kEBADF;
+        }
+        core::Process::LinuxFd snapshot{};
+        u32 status_flags = 0;
+        if (!core::LinuxFdRefreshAcquired(process, fd, acquired, &guard, &snapshot) ||
+            !core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAccmode) == 0)
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if (len == 0)
+            return FinishRegularIo(&guard, acquired, 0);
+        const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+        u8 kbuf[kLinuxIoMax];
+        if (kernel_src != nullptr)
+        {
+            const auto* src = static_cast<const u8*>(kernel_src);
+            for (u64 i = 0; i < to_copy; ++i)
+                kbuf[i] = src[i];
+        }
+        else if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+        {
+            return FinishRegularIo(&guard, acquired, kEFAULT);
+        }
+        const i64 rc = LinuxWriteVirtualFile(process, snapshot, kbuf, to_copy);
+        return FinishRegularIo(&guard, acquired, rc);
+    }
+
+    if (acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualProc ||
+        acquired->snapshot.vfs_backing == core::Process::kLinuxFdBackingRamfs)
+    {
+        core::LinuxFdAcquiredRelease(acquired);
+        return kEROFS;
+    }
+
     if (!core::ProcessHasCap(process, core::kCapFsWrite))
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "write: kCapFsWrite gate REFUSED -> EACCES; fd", fd);
@@ -181,7 +243,15 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     if (len == 0)
         return FinishRegularIo(&guard, acquired, 0);
 
-    const u64 size = snapshot.size;
+    u64 size = snapshot.size;
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        u64 live_size = size;
+        bool is_dir = false;
+        bool sealed = false;
+        if (fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed))
+            size = live_size;
+    }
     u64 offset = position;
     if (!positioned)
     {
@@ -190,7 +260,7 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
         if ((status_flags & kOAppend) != 0)
             offset = size;
     }
-    if (offset > size)
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingFat32 && offset > size)
         return FinishRegularIo(&guard, acquired, kEINVAL);
 
     u64 to_copy = len;
@@ -211,9 +281,59 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     {
         return FinishRegularIo(&guard, acquired, kEFAULT);
     }
-    const auto* volume = fs::fat32::Fat32Volume(0);
+
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path))
+            return FinishRegularIo(&guard, acquired, kEACCES);
+        const i64 rc = fs::RamVolWrite(snapshot.path, offset, kbuf, to_copy);
+        if (rc < 0)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        const u64 written = static_cast<u64>(rc);
+        const u64 final_end = offset + written;
+        core::LinuxFdRegularMetadataCommit commit{};
+        commit.update_size = final_end > size;
+        commit.size = static_cast<u32>(commit.update_size ? final_end : size);
+        if (commit.update_size && !core::LinuxFdCommitRegularMetadataAcquired(process, fd, acquired, &guard, &commit))
+            return FinishRegularWrite(process, &guard, acquired, written,
+                                      written != 0 ? static_cast<i64>(written) : kEBADF);
+        if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, final_end))
+            return FinishRegularWrite(process, &guard, acquired, written,
+                                      written != 0 ? static_cast<i64>(written) : kEBADF);
+        return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
+    }
+
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingDuetFs)
+    {
+        const char* sub = nullptr;
+        const fs::MountEntry* me = fs::VfsMountResolve(snapshot.path, &sub);
+        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        usize duet_written = 0;
+        const u32 st = fs::duetfs::duetfs_write_at(&dev, snapshot.first_cluster, static_cast<u32>(offset), kbuf,
+                                                   static_cast<usize>(to_copy), &duet_written);
+        if (st != fs::duetfs::kStatusOk)
+            return FinishRegularIo(&guard, acquired, kEIO);
+        const u64 written = static_cast<u64>(duet_written);
+        const u64 final_end = offset + written;
+        core::LinuxFdRegularMetadataCommit commit{};
+        commit.update_size = final_end > size;
+        commit.size = static_cast<u32>(commit.update_size ? final_end : size);
+        if (commit.update_size && !core::LinuxFdCommitRegularMetadataAcquired(process, fd, acquired, &guard, &commit))
+            return FinishRegularWrite(process, &guard, acquired, written,
+                                      written != 0 ? static_cast<i64>(written) : kEBADF);
+        if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, final_end))
+            return FinishRegularWrite(process, &guard, acquired, written,
+                                      written != 0 ? static_cast<i64>(written) : kEBADF);
+        return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
+    }
+
+    const auto* volume = fs::fat32::Fat32Volume(snapshot.vfs_volume);
     if (volume == nullptr)
         return FinishRegularIo(&guard, acquired, kEIO);
+    if (fs::fat32::Fat32VolumeIsReadOnly(volume))
+        return FinishRegularIo(&guard, acquired, kEROFS);
 
     u64 written = 0;
     if (offset < size)
@@ -290,6 +410,64 @@ i64 WriteRegularAcquired(core::Process* process, u32 fd, core::LinuxFdAcquired* 
     return FinishRegularWrite(process, &guard, acquired, written, static_cast<i64>(written));
 }
 
+i64 ReadMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position)
+{
+    core::LinuxFdIoGuard guard{};
+    if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+    {
+        core::LinuxFdAcquiredRelease(acquired);
+        return kEBADF;
+    }
+    if (len == 0)
+        return FinishRegularIo(&guard, acquired, 0);
+    u64 offset = position;
+    if (!positioned && !core::LinuxFdIoGuardGetOffset(&guard, &offset))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    const u64 to_read = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    u8 scratch[kLinuxIoMax];
+    const i64 got = MemfdRead(acquired->snapshot.first_cluster, offset, scratch, to_read);
+    if (got <= 0)
+        return FinishRegularIo(&guard, acquired, got);
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), scratch, static_cast<u64>(got)))
+        return FinishRegularIo(&guard, acquired, kEFAULT);
+    if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + static_cast<u64>(got)))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    return FinishRegularIo(&guard, acquired, got);
+}
+
+i64 WriteMemfdAcquired(core::LinuxFdAcquired* acquired, u64 user_buf, u64 len, bool positioned, u64 position)
+{
+    core::LinuxFdIoGuard guard{};
+    if (!core::LinuxFdIoGuardEnter(acquired, &guard))
+    {
+        core::LinuxFdAcquiredRelease(acquired);
+        return kEBADF;
+    }
+    if (len == 0)
+        return FinishRegularIo(&guard, acquired, 0);
+    u32 status_flags = 0;
+    if (!core::LinuxFdIoGuardGetStatusFlags(&guard, &status_flags))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    u64 offset = position;
+    if (!positioned)
+    {
+        if (!core::LinuxFdIoGuardGetOffset(&guard, &offset))
+            return FinishRegularIo(&guard, acquired, kEBADF);
+        if ((status_flags & kOAppend) != 0)
+            offset = MemfdSize(acquired->snapshot.first_cluster);
+    }
+    const u64 to_copy = (len > kLinuxIoMax) ? kLinuxIoMax : len;
+    u8 kbuf[kLinuxIoMax];
+    if (!mm::CopyFromUser(kbuf, reinterpret_cast<const void*>(user_buf), to_copy))
+        return FinishRegularIo(&guard, acquired, kEFAULT);
+    const i64 wrote = MemfdWrite(acquired->snapshot.first_cluster, offset, kbuf, to_copy);
+    if (wrote < 0)
+        return FinishRegularIo(&guard, acquired, wrote);
+    if (!positioned && !core::LinuxFdIoGuardSetOffset(&guard, offset + static_cast<u64>(wrote)))
+        return FinishRegularIo(&guard, acquired, kEBADF);
+    return FinishRegularIo(&guard, acquired, wrote);
+}
+
 } // namespace
 
 // Linux: write(fd, buf, count).
@@ -352,6 +530,8 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
     {
         const i64 result = ::duetos::ipc::PipeWrite(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
     // Eventfd → dispatch to eventfd pool (counter add).
@@ -359,19 +539,32 @@ i64 DoWrite(u64 fd, u64 user_buf, u64 len)
     {
         const i64 result = EventfdWrite(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
     // Socket → dispatch to socket layer.
     if (state == 6)
     {
-        const i64 result = SocketFdWrite(acquired.snapshot.first_cluster, user_buf, len);
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 result = SocketFdWrite(acquired.snapshot.first_cluster, user_buf, len, nonblocking);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
+    // Memfd → writable anonymous memory file.
+    if (state == 14)
+        return WriteMemfdAcquired(&acquired, user_buf, len, false, 0);
     // Pipe-read end / timerfd / signalfd / epoll / inotify — all
     // read-only fd kinds reject writes with -EBADF, matching Linux.
     if (state == 3 || state == 7 || state == 8 || state == 9 || state == 10 || state == 12 || state == 13 ||
-        state == 14 || state == 15)
+        state == 15)
     {
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
@@ -425,6 +618,8 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     {
         const i64 result = ::duetos::ipc::PipeRead(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
     // Eventfd → dispatch to eventfd pool (counter read).
@@ -432,13 +627,23 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
     {
         const i64 result = EventfdRead(acquired.snapshot.first_cluster, user_buf, len);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
     // Socket → dispatch to socket layer.
     if (state == 6)
     {
-        const i64 result = SocketFdRead(acquired.snapshot.first_cluster, user_buf, len);
+        bool nonblocking = false;
+        if (!SnapshotAcquiredNonblocking(acquired, &nonblocking))
+        {
+            core::LinuxFdAcquiredRelease(&acquired);
+            return kEBADF;
+        }
+        const i64 result = SocketFdRead(acquired.snapshot.first_cluster, user_buf, len, nonblocking);
         core::LinuxFdAcquiredRelease(&acquired);
+        if (result > 0)
+            LinuxPollEventWake();
         return result;
     }
     // Timerfd / signalfd → dispatch to async-I/O pools.
@@ -504,12 +709,9 @@ i64 DoRead(u64 fd, u64 user_buf, u64 len)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEBADF;
     }
-    // memfd — read/write only via mmap in v0.
+    // memfd — readable anonymous memory file.
     if (state == 14)
-    {
-        core::LinuxFdAcquiredRelease(&acquired);
-        return kEBADF;
-    }
+        return ReadMemfdAcquired(&acquired, user_buf, len, false, 0);
     // fanotify instance — drain event ring.
     if (state == 15)
     {
@@ -628,13 +830,20 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
-    if (acquired.snapshot.state == 1)
+    if (acquired.snapshot.state == 1 || acquired.snapshot.state == 3 || acquired.snapshot.state == 4 ||
+        acquired.snapshot.state == 6)
     {
-        KLOG_DEBUG_AV(::duetos::core::LogArea::Linux, "linux/io", "lseek on tty -> ESPIPE; fd", fd);
+        KLOG_DEBUG_AV(::duetos::core::LogArea::Linux, "linux/io", "lseek on tty/pipe/sock -> ESPIPE; fd", fd);
         core::LinuxFdAcquiredRelease(&acquired);
-        return kESPIPE; // tty: can't seek
+        return kESPIPE;
     }
-    if (acquired.snapshot.state != 2)
+    if (acquired.snapshot.state == 2 && acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev)
+    {
+        const u8 subkind = acquired.snapshot.vfs_subkind;
+        core::LinuxFdAcquiredRelease(&acquired);
+        return (subkind == 5) ? kESPIPE : 0; // /dev/tty -> ESPIPE; null/zero/urandom -> 0
+    }
+    if (acquired.snapshot.state != 2 && acquired.snapshot.state != 14)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "lseek: fd not a regular file -> EBADF; fd", fd);
         core::LinuxFdAcquiredRelease(&acquired);
@@ -661,7 +870,22 @@ i64 DoLseek(u64 fd, i64 offset, u64 whence)
             return FinishRegularIo(&guard, &acquired, kEBADF);
         break;
     case 2:
-        base = snapshot.size;
+        if (snapshot.state == 14)
+        {
+            base = MemfdSize(snapshot.first_cluster);
+        }
+        else if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+        {
+            u64 live_size = snapshot.size;
+            bool is_dir = false;
+            bool sealed = false;
+            (void)fs::RamVolStat(snapshot.path, &live_size, &is_dir, &sealed);
+            base = live_size;
+        }
+        else
+        {
+            base = snapshot.size;
+        }
         break;
     default:
         return FinishRegularIo(&guard, &acquired, kEINVAL);
@@ -712,6 +936,8 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
     constexpr u64 kTCSETSF = 0x5404;
     constexpr u64 kTIOCGWINSZ = 0x5413;
     constexpr u64 kTIOCGPGRP = 0x540F;
+    constexpr u64 kTIOCSPGRP = 0x5410;
+    constexpr u64 kFIONREAD = 0x541B;
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl ENTRY; fd", fd);
     KLOG_TRACE_AV(::duetos::core::LogArea::Linux, "linux/io", "  cmd", cmd);
     core::Process* p = core::CurrentProcess();
@@ -723,7 +949,17 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
         KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl: fd not open -> EBADF; fd", fd);
         return kEBADF;
     }
-    const bool is_tty = (acquired.snapshot.state == 1);
+    if (cmd == kFIONREAD)
+    {
+        const i32 avail = 0;
+        const bool copied = mm::CopyToUser(reinterpret_cast<void*>(arg), &avail, sizeof(avail));
+        core::LinuxFdAcquiredRelease(&acquired);
+        return copied ? 0 : kEFAULT;
+    }
+    const bool is_tty =
+        (acquired.snapshot.state == 1) ||
+        (acquired.snapshot.state == 2 && acquired.snapshot.vfs_backing == core::Process::kLinuxFdBackingVirtualDev &&
+         acquired.snapshot.vfs_subkind == 5);
     if (!is_tty)
     {
         KLOG_DEBUG_AV(::duetos::core::LogArea::Linux, "linux/io", "ioctl: fd is not a tty -> ENOTTY; fd", fd);
@@ -802,6 +1038,10 @@ i64 DoIoctl(u64 fd, u64 cmd, u64 arg)
             return kEFAULT;
         return 0;
     }
+    case kTIOCSPGRP:
+        (void)arg;
+        core::LinuxFdAcquiredRelease(&acquired);
+        return 0;
     default:
         core::LinuxFdAcquiredRelease(&acquired);
         return kEINVAL;
@@ -849,6 +1089,8 @@ i64 DoPread64(u64 fd, u64 user_buf, u64 len, i64 offset)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEISDIR;
     }
+    if (acquired.snapshot.state == 14)
+        return ReadMemfdAcquired(&acquired, user_buf, len, true, static_cast<u64>(offset));
     if (acquired.snapshot.state != 2)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -876,6 +1118,8 @@ i64 DoPwrite64(u64 fd, u64 user_buf, u64 len, i64 offset)
         core::LinuxFdAcquiredRelease(&acquired);
         return kEISDIR;
     }
+    if (acquired.snapshot.state == 14)
+        return WriteMemfdAcquired(&acquired, user_buf, len, true, static_cast<u64>(offset));
     if (acquired.snapshot.state != 2)
     {
         core::LinuxFdAcquiredRelease(&acquired);
@@ -1206,12 +1450,20 @@ i64 DoFallocate(u64 fd, u64 mode, u64 offset, u64 len)
         return FinishRegularIo(&guard, &acquired, 0);
     if (want_end > static_cast<u64>(~u32(0)))
         return FinishRegularIo(&guard, &acquired, kEFBIG);
-    const auto* v = ::duetos::fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
-        return FinishRegularIo(&guard, &acquired, kENOENT);
-    const i64 rc = ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
-    if (rc < 0)
-        return FinishRegularIo(&guard, &acquired, kEIO);
+    if (snapshot.vfs_backing == core::Process::kLinuxFdBackingRamVol)
+    {
+        if (fs::routing::IsKernelPrivateRamVolPath(snapshot.path) || !fs::RamVolTruncate(snapshot.path, want_end))
+            return FinishRegularIo(&guard, &acquired, kEIO);
+    }
+    else
+    {
+        const auto* v = ::duetos::fs::fat32::Fat32Volume(snapshot.vfs_volume);
+        if (v == nullptr)
+            return FinishRegularIo(&guard, &acquired, kENOENT);
+        const i64 rc = ::duetos::fs::fat32::Fat32TruncateAtPath(v, snapshot.path, want_end);
+        if (rc < 0)
+            return FinishRegularIo(&guard, &acquired, kEIO);
+    }
 
     core::LinuxFdRegularMetadataCommit commit{};
     commit.update_size = true;

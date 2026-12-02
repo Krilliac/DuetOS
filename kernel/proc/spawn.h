@@ -8,9 +8,14 @@ namespace duetos::fs
 {
 struct RamfsNode;
 }
+namespace duetos::mm
+{
+struct AddressSpace;
+}
 namespace duetos::core
 {
 struct CapSet;
+struct ElfLoadResult;
 struct Process;
 } // namespace duetos::core
 
@@ -188,6 +193,41 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
 u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
                   u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, SpawnPrepareCallback prepare = nullptr,
                   void* prepare_context = nullptr);
+u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
+                  u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, const char* exec_path, const char* const* argv,
+                  u64 argc, const char* const* envp, u64 envc, SpawnPrepareCallback prepare = nullptr,
+                  void* prepare_context = nullptr);
+
+/// Canonical VA for the embedded 1-page Linux vDSO trampoline.
+inline constexpr u64 kLinuxVdsoBaseVa = 0x0000'0000'5000'0000ULL;
+
+/// Map the embedded Linux vDSO page into `as` at `base_va` and record the
+/// entry VAs onto `proc`. Shared by SpawnElfLinux and Linux DoExecve.
+bool MapLinuxVdso(mm::AddressSpace* as, Process* proc, u64 base_va = kLinuxVdsoBaseVa);
+
+/// Read a Linux executable/interpreter file visible from `root` (supporting
+/// ramfs, RamVol /tmp & /run, FAT32 /disk/<idx> and /fat, FAT32 vol 0 Linux
+/// root fallback when /disk/0 is visible, and ext4) into a KMalloc buffer.
+/// Caller owns `*out_buf` and frees it via mm::KFree.
+bool ReadLinuxElfFile(const fs::RamfsNode* root, const char* path, u8** out_buf, u64* out_len, u64 max_bytes);
+
+/// Load a PT_INTERP dynamic linker (e.g. /lib64/ld-linux-x86-64.so.2) with
+/// standard multiarch fallback search paths (/lib/x86_64-linux-gnu/..., etc.).
+/// Caller owns `*out_buf` and frees it via mm::KFree.
+bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8** out_buf, u64* out_len);
+
+/// Pick Linux user stack depth in 4 KiB pages for a given frame budget
+/// (512 KiB for real apps; scaled down for tight-budget boot smokes).
+u64 ComputeLinuxStackPagesForBudget(u64 frame_budget);
+
+/// Compute initial `linux_brk_base` above the loaded ELF's highest PT_LOAD.
+u64 ComputeLinuxBrkBase(const ElfLoadResult& r);
+
+/// Populate the SysV AMD64 Linux initial stack (argc/argv/envp/auxv/AT_RANDOM/
+/// AT_EXECFN) into `as` and write the 16-byte-aligned initial RSP to
+/// `*out_rsp_init`. Shared by SpawnElfLinux and Linux DoExecve.
+bool PopulateLinuxInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, const char* exec_path,
+                               const char* const* argv, u64 argc, const char* const* envp, u64 envc, u64* out_rsp_init);
 
 /// PE/COFF twin of `SpawnElfFile`. Loads via the v0 PE loader
 /// (freestanding, no imports, no relocations) and queues a

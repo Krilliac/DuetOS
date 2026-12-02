@@ -21,18 +21,29 @@
 #include "util/nospec.h"
 #include "util/random.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
 #include "mm/paging.h"
 #include "sched/sched.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::linux::internal
 {
 
+// Defined in pidfd_splice.cpp / syscall_file.cpp — forward-declared here so
+// this TU doesn't need to edit shared syscall_internal.h.
+u64 LinuxPollEventSequenceSnapshot();
+const u64* LinuxPollEventSequenceAddress();
+sched::WaitQueue* LinuxPollEventWq();
+i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap);
+
+i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset = 0xFFFFFFFFu);
+
 namespace
 {
 
-// MSR number for FS.base — the musl TLS anchor that arch_prctl
+// MSR number for FS.base — the musl/glibc TLS anchor that arch_prctl
 // (ARCH_SET_FS) writes. Duplicated here from syscall.cpp's anon
 // namespace so this TU is self-contained.
 constexpr u32 kMsrFsBase = 0xC0000100;
@@ -43,6 +54,9 @@ constexpr u64 kArchSetFs = 0x1002;
 constexpr u64 kArchGetFs = 0x1003;
 constexpr u64 kArchGetGs = 0x1004;
 
+constexpr i64 kFutexEtimedout = -110;
+constexpr u64 kMiscUserHalfMaxExclusive = 0x0000800000000000ULL;
+
 void WriteMsr(u32 msr, u64 value)
 {
     const u32 lo = static_cast<u32>(value & 0xFFFFFFFFu);
@@ -50,91 +64,605 @@ void WriteMsr(u32 msr, u64 value)
     asm volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
 }
 
+// Per-TID clear_child_tid ledger (CLONE_CHILD_CLEARTID + set_tid_address).
+// Written to 0 and futex-woken on thread exit so pthread_join unblocks.
+constexpr u64 kClearTidCap = 64;
+struct ClearTidSlot
+{
+    bool in_use;
+    u64 tid;
+    u64 pid;
+    u64 user_tid_ptr;
+};
+ClearTidSlot g_clear_tid_slots[kClearTidCap]{};
+constinit sync::SpinLock g_clear_tid_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassUnclassified,
+};
+
+// Futex waiter pool. Every blocked waiter owns a slot (`in_use == true`)
+// until it leaves DoFutex; wakers only match `in_use && active` slots,
+// clear `active`, set `woken`, advance `wake_seq` (monotonic forever so
+// recycled slots never ABA), and wake `slot.wq` AFTER releasing g_futex_lock.
+constexpr u64 kFutexMaxWaiters = 128;
+struct FutexWaiter
+{
+    bool in_use;
+    bool active;
+    bool woken;
+    u64 pid;
+    u64 uaddr;
+    u32 bitset;
+    u64 wake_seq;
+    sched::WaitQueue wq;
+};
+FutexWaiter g_futex_waiters[kFutexMaxWaiters]{};
+constinit sync::SpinLock g_futex_lock = {
+    .next_ticket = 0,
+    .now_serving = 0,
+    .owner_cpu = 0xFFFFFFFFu,
+    .class_id = sync::kLockClassUnclassified,
+};
+
+u64 MsToTicksCeil(u64 ms)
+{
+    if (ms == 0)
+        return 0;
+    const u64 q = ms / 10;
+    const u64 r = ms % 10;
+    return q + (r != 0 ? 1 : 0);
+}
+
+u64 NsToTicksCeil(u64 ns)
+{
+    if (ns == 0)
+        return 0;
+    constexpr u64 kNsPerTick = 10'000'000ULL; // 100 Hz timer tick
+    const u64 q = ns / kNsPerTick;
+    const u64 r = ns % kNsPerTick;
+    return q + (r != 0 ? 1 : 0);
+}
+
+bool MatchProcSelfOrPidExe(const char* path, u64 pid)
+{
+    if (path == nullptr)
+        return false;
+    const char kSelf[] = "/proc/self/exe";
+    bool self_match = true;
+    for (u64 i = 0; i < sizeof(kSelf); ++i)
+    {
+        if (path[i] != kSelf[i])
+        {
+            self_match = false;
+            break;
+        }
+    }
+    if (self_match)
+        return true;
+
+    const char kProc[] = "/proc/";
+    for (u64 i = 0; i < 6; ++i)
+    {
+        if (path[i] != kProc[i])
+            return false;
+    }
+    u64 idx = 6;
+    if (path[idx] < '0' || path[idx] > '9')
+        return false;
+    u64 parsed = 0;
+    while (path[idx] >= '0' && path[idx] <= '9')
+    {
+        const u64 digit = static_cast<u64>(path[idx] - '0');
+        if (parsed > (0xFFFFFFFFFFFFFFFFULL - digit) / 10)
+            return false;
+        parsed = parsed * 10 + digit;
+        ++idx;
+    }
+    if (parsed != pid)
+        return false;
+    return path[idx] == '/' && path[idx + 1] == 'e' && path[idx + 2] == 'x' && path[idx + 3] == 'e' &&
+           path[idx + 4] == '\0';
+}
+
+i32 SignExtend12(u32 v)
+{
+    v &= 0xFFFu;
+    if ((v & 0x800u) != 0)
+        return static_cast<i32>(v | 0xFFFFF000u);
+    return static_cast<i32>(v);
+}
+
 } // namespace
+
+void LinuxRegisterClearChildTid(u64 tid, core::Process* proc, u64 user_tid_ptr)
+{
+    if (tid == 0 || proc == nullptr)
+        return;
+    const u64 pid = proc->pid;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
+    u64 free_idx = kClearTidCap;
+    for (u64 i = 0; i < kClearTidCap; ++i)
+    {
+        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
+        {
+            if (user_tid_ptr == 0)
+            {
+                g_clear_tid_slots[i] = ClearTidSlot{};
+            }
+            else
+            {
+                g_clear_tid_slots[i].pid = pid;
+                g_clear_tid_slots[i].user_tid_ptr = user_tid_ptr;
+            }
+            sync::SpinLockRelease(g_clear_tid_lock, flags);
+            return;
+        }
+        if (!g_clear_tid_slots[i].in_use && free_idx == kClearTidCap)
+            free_idx = i;
+    }
+    if (user_tid_ptr != 0 && free_idx < kClearTidCap)
+    {
+        g_clear_tid_slots[free_idx].in_use = true;
+        g_clear_tid_slots[free_idx].tid = tid;
+        g_clear_tid_slots[free_idx].pid = pid;
+        g_clear_tid_slots[free_idx].user_tid_ptr = user_tid_ptr;
+    }
+    sync::SpinLockRelease(g_clear_tid_lock, flags);
+}
+
+void LinuxClearChildTidForExec(u64 tid)
+{
+    if (tid == 0)
+        return;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
+    for (u64 i = 0; i < kClearTidCap; ++i)
+    {
+        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
+        {
+            g_clear_tid_slots[i] = ClearTidSlot{};
+            break;
+        }
+    }
+    sync::SpinLockRelease(g_clear_tid_lock, flags);
+}
+
+void LinuxOnThreadExitClearTid()
+{
+    const u64 tid = sched::CurrentTaskId();
+    core::Process* proc = core::CurrentProcess();
+    u64 ctid_va = 0;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_clear_tid_lock);
+    for (u64 i = 0; i < kClearTidCap; ++i)
+    {
+        if (g_clear_tid_slots[i].in_use && g_clear_tid_slots[i].tid == tid)
+        {
+            if (proc != nullptr && g_clear_tid_slots[i].pid == proc->pid)
+                ctid_va = g_clear_tid_slots[i].user_tid_ptr;
+            g_clear_tid_slots[i] = ClearTidSlot{};
+            break;
+        }
+    }
+    sync::SpinLockRelease(g_clear_tid_lock, flags);
+
+    if (ctid_va != 0 && proc != nullptr && ctid_va < kMiscUserHalfMaxExclusive && (ctid_va & 3u) == 0)
+    {
+        const u32 zero = 0;
+        (void)mm::CopyToUser(reinterpret_cast<void*>(ctid_va), &zero, sizeof(zero));
+        (void)LinuxFutexWakeAddress(proc, ctid_va, 1);
+    }
+}
 
 i64 DoSetTidAddress(u64 user_tid_ptr)
 {
-    (void)user_tid_ptr;
-    return static_cast<i64>(sched::CurrentTaskId());
+    const u64 tid = sched::CurrentTaskId();
+    core::Process* p = core::CurrentProcess();
+    if (p != nullptr)
+        LinuxRegisterClearChildTid(tid, p, user_tid_ptr);
+    return static_cast<i64>(tid);
 }
 
-// Linux: readlink(path, buf, bufsiz). We don't have real symlinks
-// yet, but musl / glibc query /proc/self/exe (and /proc/PID/exe)
-// during CRT init to recover the program path. Special-case that
-// to return the current process's name with a leading "/", which
-// is enough for argv[0] / dlopen's relative-path resolution to
-// work. Everything else: -EINVAL ("not a symlink").
+// Linux: readlink(path, buf, bufsiz). Handles /proc/self/exe and
+// /proc/<pid>/exe directly, and delegates /proc/self/fd/<N> + VFS
+// symlinks to LinuxResolveReadlink (syscall_file.cpp).
 i64 DoReadlink(u64 user_path, u64 user_buf, u64 bufsiz)
 {
-    char path[64];
+    char path[256];
     const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
     if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
         return kEFAULT;
     if (copy.status == mm::UserStringCopyStatus::NoTerminator)
         return kENAMETOOLONG;
 
-    const char kSelf[] = "/proc/self/exe";
-    bool matches = true;
-    for (u32 i = 0; i < sizeof(kSelf); ++i)
-    {
-        if (path[i] != kSelf[i])
-        {
-            matches = false;
-            break;
-        }
-    }
-    if (!matches)
-        return kEINVAL;
-
     core::Process* p = core::CurrentProcess();
-    if (p == nullptr || p->name == nullptr)
+    if (p == nullptr)
         return kEINVAL;
 
-    char out[64];
+    char out[256];
     u64 out_len = 0;
-    out[out_len++] = '/';
-    const char* n = p->name;
-    while (*n != '\0' && out_len + 1 < sizeof(out))
+    if (MatchProcSelfOrPidExe(path, p->pid))
     {
-        out[out_len++] = *n++;
+        const char* label = (p->linux_task_name[0] != '\0') ? p->linux_task_name : p->name;
+        if (label == nullptr || label[0] == '\0')
+            return kEINVAL;
+        if (label[0] != '/')
+            out[out_len++] = '/';
+        const char* n = label;
+        while (*n != '\0' && out_len + 1 < sizeof(out))
+            out[out_len++] = *n++;
     }
+    else
+    {
+        const i64 resolved = LinuxResolveReadlink(p, path, out, sizeof(out));
+        if (resolved < 0)
+            return resolved;
+        out_len = static_cast<u64>(resolved);
+    }
+
     if (bufsiz == 0)
         return 0;
     const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
         return kEFAULT;
-    return i64(to_copy);
+    return static_cast<i64>(to_copy);
 }
 
-// Linux: futex(uaddr, op, val, ...).
-//   FUTEX_WAIT (0): if *uaddr != val, return -EAGAIN.
-//   FUTEX_WAKE (1): return 0 (no waiters, nothing to wake).
-// FUTEX_PRIVATE_FLAG (0x80) masks off (no shared-memory model).
+i64 LinuxFutexWakeAddress(core::Process* proc, u64 uaddr, u32 max_wake, u32 bitset)
+{
+    if (proc == nullptr || max_wake == 0 || bitset == 0)
+        return 0;
+    const u64 pid = proc->pid;
+    u32 to_wake[kFutexMaxWaiters];
+    u32 woken = 0;
+
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+    for (u64 i = 0; i < kFutexMaxWaiters && woken < max_wake; ++i)
+    {
+        FutexWaiter& w = g_futex_waiters[i];
+        if (!w.in_use || !w.active)
+            continue;
+        if (w.pid != pid || w.uaddr != uaddr || (w.bitset & bitset) == 0)
+            continue;
+        w.active = false;
+        w.woken = true;
+        const u64 prev = __atomic_load_n(&w.wake_seq, __ATOMIC_RELAXED);
+        __atomic_store_n(&w.wake_seq, prev + 1, __ATOMIC_RELEASE);
+        to_wake[woken++] = static_cast<u32>(i);
+    }
+    sync::SpinLockRelease(g_futex_lock, flags);
+
+    for (u32 i = 0; i < woken; ++i)
+        (void)sched::WaitQueueWakeAll(&g_futex_waiters[to_wake[i]].wq);
+    return static_cast<i64>(woken);
+}
+
+// Linux: futex(uaddr, op, val, timeout/val2, uaddr2, val3).
+// Real WaitQueue-backed blocking futex supporting WAIT, WAKE, REQUEUE,
+// CMP_REQUEUE, WAKE_OP, WAIT_BITSET, WAKE_BITSET with relative/absolute
+// timeouts, bitset filtering, and signal/task cancellation.
 i64 DoFutex(u64 uaddr, u64 op, u64 val, u64 timeout, u64 uaddr2, u64 val3)
 {
-    (void)timeout;
-    (void)uaddr2;
-    (void)val3;
     constexpr u64 kFutexWait = 0;
     constexpr u64 kFutexWake = 1;
+    constexpr u64 kFutexRequeue = 3;
+    constexpr u64 kFutexCmpRequeue = 4;
+    constexpr u64 kFutexWakeOp = 5;
+    constexpr u64 kFutexWaitBitset = 9;
+    constexpr u64 kFutexWakeBitset = 10;
     constexpr u64 kFutexOpMask = 0x7F;
+    constexpr u64 kFutexClockRealtime = 0x100;
+    constexpr u32 kFutexBitsetAny = 0xFFFFFFFFu;
+
+    if (uaddr == 0 || (uaddr & 3u) != 0 || uaddr >= kMiscUserHalfMaxExclusive)
+        return kEINVAL;
+
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEINVAL;
+
     const u64 base_op = op & kFutexOpMask;
-    if (base_op == kFutexWait)
+
+    if (base_op == kFutexWait || base_op == kFutexWaitBitset)
     {
+        const u32 bitset = (base_op == kFutexWaitBitset) ? static_cast<u32>(val3) : kFutexBitsetAny;
+        if (bitset == 0)
+            return kEINVAL;
+
+        bool has_timeout = false;
+        u64 deadline_tick = 0;
+        if (timeout != 0)
+        {
+            struct Timespec
+            {
+                i64 tv_sec;
+                i64 tv_nsec;
+            } ts{};
+            if (!mm::CopyFromUser(&ts, reinterpret_cast<const void*>(timeout), sizeof(ts)))
+                return kEFAULT;
+            if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1'000'000'000LL)
+                return kEINVAL;
+            has_timeout = true;
+            u64 rel_ticks = 0;
+            if (base_op == kFutexWait)
+            {
+                // Relative timeout.
+                const u64 sec_ticks = (static_cast<u64>(ts.tv_sec) > (0xFFFFFFFFFFFFFFFFULL / 100))
+                                          ? 0x7FFFFFFFFFFFFFFFULL
+                                          : static_cast<u64>(ts.tv_sec) * 100;
+                const u64 nsec_ticks = NsToTicksCeil(static_cast<u64>(ts.tv_nsec));
+                rel_ticks =
+                    (sec_ticks > 0x7FFFFFFFFFFFFFFFULL - nsec_ticks) ? 0x7FFFFFFFFFFFFFFFULL : sec_ticks + nsec_ticks;
+            }
+            else
+            {
+                // FUTEX_WAIT_BITSET uses an absolute deadline (CLOCK_MONOTONIC or CLOCK_REALTIME).
+                (void)kFutexClockRealtime;
+                const u64 now_ns = NowNs();
+                const u64 target_ns =
+                    (static_cast<u64>(ts.tv_sec) > (0xFFFFFFFFFFFFFFFFULL / 1'000'000'000ULL))
+                        ? 0xFFFFFFFFFFFFFFFFULL
+                        : static_cast<u64>(ts.tv_sec) * 1'000'000'000ULL + static_cast<u64>(ts.tv_nsec);
+                if (target_ns <= now_ns)
+                    rel_ticks = 0;
+                else
+                    rel_ticks = NsToTicksCeil(target_ns - now_ns);
+            }
+            const u64 now_tick = sched::SchedNowTicks();
+            deadline_tick =
+                (rel_ticks > 0xFFFFFFFFFFFFFFFFULL - now_tick) ? 0xFFFFFFFFFFFFFFFFULL : now_tick + rel_ticks;
+        }
+
+        // Fast check before claiming a waiter slot avoids lock traffic on
+        // the common uncontended mismatch path.
         u32 cur = 0;
         if (!mm::CopyFromUser(&cur, reinterpret_cast<const void*>(uaddr), sizeof(cur)))
             return kEFAULT;
-        if (cur != u32(val))
-            return -11; // -EAGAIN
-        return 0;
+        if (cur != static_cast<u32>(val))
+            return kEAGAIN;
+        if (has_timeout && deadline_tick <= sched::SchedNowTicks())
+            return kFutexEtimedout;
+
+        // Claim a waiter slot BEFORE re-reading *uaddr so a concurrent
+        // FUTEX_WAKE racing our CopyFromUser cannot be lost.
+        u64 slot_idx = kFutexMaxWaiters;
+        u64 observed = 0;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+            for (u64 i = 0; i < kFutexMaxWaiters; ++i)
+            {
+                if (!g_futex_waiters[i].in_use)
+                {
+                    FutexWaiter& w = g_futex_waiters[i];
+                    w.in_use = true;
+                    w.active = true;
+                    w.woken = false;
+                    w.pid = p->pid;
+                    w.uaddr = uaddr;
+                    w.bitset = bitset;
+                    observed = __atomic_load_n(&w.wake_seq, __ATOMIC_ACQUIRE);
+                    slot_idx = i;
+                    break;
+                }
+            }
+            sync::SpinLockRelease(g_futex_lock, flags);
+        }
+        if (slot_idx == kFutexMaxWaiters)
+            return kENOMEM;
+
+        // Authoritative value check after registration (outside spinlock).
+        if (!mm::CopyFromUser(&cur, reinterpret_cast<const void*>(uaddr), sizeof(cur)))
+        {
+            bool cascade_wake = false;
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+                cascade_wake = g_futex_waiters[slot_idx].woken;
+                g_futex_waiters[slot_idx].active = false;
+                g_futex_waiters[slot_idx].in_use = false;
+                sync::SpinLockRelease(g_futex_lock, flags);
+            }
+            if (cascade_wake)
+                (void)LinuxFutexWakeAddress(p, uaddr, 1, bitset);
+            return kEFAULT;
+        }
+        if (cur != static_cast<u32>(val))
+        {
+            bool cascade_wake = false;
+            {
+                const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+                cascade_wake = g_futex_waiters[slot_idx].woken;
+                g_futex_waiters[slot_idx].active = false;
+                g_futex_waiters[slot_idx].in_use = false;
+                sync::SpinLockRelease(g_futex_lock, flags);
+            }
+            if (cascade_wake)
+                (void)LinuxFutexWakeAddress(p, uaddr, 1, bitset);
+            return kEAGAIN;
+        }
+
+        // Block until explicitly woken, timed out, or cancelled.
+        FutexWaiter& slot = g_futex_waiters[slot_idx];
+        for (;;)
+        {
+            u64 step_ticks = 20; // 200 ms chunk for unbounded waits
+            if (has_timeout)
+            {
+                const u64 now_tick = sched::SchedNowTicks();
+                if (now_tick >= deadline_tick)
+                {
+                    bool was_woken = false;
+                    const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+                    was_woken = slot.woken;
+                    slot.active = false;
+                    slot.in_use = false;
+                    sync::SpinLockRelease(g_futex_lock, flags);
+                    return was_woken ? 0 : kFutexEtimedout;
+                }
+                const u64 remaining = deadline_tick - now_tick;
+                step_ticks = remaining < 20 ? remaining : 20;
+            }
+
+            const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+                &slot.wq, &slot.wake_seq, observed, step_ticks);
+
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+            if (slot.woken)
+            {
+                slot.active = false;
+                slot.in_use = false;
+                sync::SpinLockRelease(g_futex_lock, flags);
+                return 0;
+            }
+            if (wr == sched::WaitQueueBlockResult::Cancelled)
+            {
+                slot.active = false;
+                slot.in_use = false;
+                sync::SpinLockRelease(g_futex_lock, flags);
+                return kEINTR;
+            }
+            observed = __atomic_load_n(&slot.wake_seq, __ATOMIC_ACQUIRE);
+            sync::SpinLockRelease(g_futex_lock, flags);
+        }
     }
-    if (base_op == kFutexWake)
+
+    if (base_op == kFutexWake || base_op == kFutexWakeBitset)
     {
-        return 0;
+        const u32 bitset = (base_op == kFutexWakeBitset) ? static_cast<u32>(val3) : kFutexBitsetAny;
+        if (bitset == 0)
+            return kEINVAL;
+        const i32 count_signed = static_cast<i32>(val);
+        if (count_signed <= 0)
+            return 0;
+        return LinuxFutexWakeAddress(p, uaddr, static_cast<u32>(count_signed), bitset);
     }
-    (void)uaddr;
-    (void)val;
-    return kEINVAL;
+
+    if (base_op == kFutexRequeue || base_op == kFutexCmpRequeue)
+    {
+        if (uaddr2 == 0 || (uaddr2 & 3u) != 0 || uaddr2 >= kMiscUserHalfMaxExclusive)
+            return kEINVAL;
+        if (base_op == kFutexCmpRequeue)
+        {
+            u32 cur = 0;
+            if (!mm::CopyFromUser(&cur, reinterpret_cast<const void*>(uaddr), sizeof(cur)))
+                return kEFAULT;
+            if (cur != static_cast<u32>(val3))
+                return kEAGAIN;
+        }
+        const u32 max_wake = static_cast<i32>(val) > 0 ? static_cast<u32>(val) : 0u;
+        const u32 max_requeue = static_cast<i32>(timeout) > 0 ? static_cast<u32>(timeout) : 0u;
+        u32 to_wake[kFutexMaxWaiters];
+        u32 woken = 0;
+        u32 requeued = 0;
+        const u64 pid = p->pid;
+
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_futex_lock);
+        for (u64 i = 0; i < kFutexMaxWaiters; ++i)
+        {
+            FutexWaiter& w = g_futex_waiters[i];
+            if (!w.in_use || !w.active || w.pid != pid || w.uaddr != uaddr)
+                continue;
+            if (woken < max_wake)
+            {
+                w.active = false;
+                w.woken = true;
+                const u64 prev = __atomic_load_n(&w.wake_seq, __ATOMIC_RELAXED);
+                __atomic_store_n(&w.wake_seq, prev + 1, __ATOMIC_RELEASE);
+                to_wake[woken++] = static_cast<u32>(i);
+            }
+            else if (requeued < max_requeue)
+            {
+                w.uaddr = uaddr2;
+                ++requeued;
+            }
+            else
+            {
+                break;
+            }
+        }
+        sync::SpinLockRelease(g_futex_lock, flags);
+
+        for (u32 i = 0; i < woken; ++i)
+            (void)sched::WaitQueueWakeAll(&g_futex_waiters[to_wake[i]].wq);
+        return static_cast<i64>(base_op == kFutexCmpRequeue ? (woken + requeued) : woken);
+    }
+
+    if (base_op == kFutexWakeOp)
+    {
+        if (uaddr2 == 0 || (uaddr2 & 3u) != 0 || uaddr2 >= kMiscUserHalfMaxExclusive)
+            return kEINVAL;
+        const u32 encoded = static_cast<u32>(val3);
+        const u32 op_code = (encoded >> 28) & 0xFu;
+        const u32 cmp_code = (encoded >> 24) & 0xFu;
+        i32 oparg = SignExtend12((encoded >> 12) & 0xFFFu);
+        const i32 cmparg = SignExtend12(encoded & 0xFFFu);
+        if ((op_code & 0x8u) != 0)
+        {
+            const u32 shift = static_cast<u32>(oparg) & 31u;
+            oparg = static_cast<i32>(1u << shift);
+        }
+
+        u32 oldval = 0;
+        if (!mm::CopyFromUser(&oldval, reinterpret_cast<const void*>(uaddr2), sizeof(oldval)))
+            return kEFAULT;
+        u32 newval = oldval;
+        switch (op_code & 0x7u)
+        {
+        case 0: // FUTEX_OP_SET
+            newval = static_cast<u32>(oparg);
+            break;
+        case 1: // FUTEX_OP_ADD
+            newval = oldval + static_cast<u32>(oparg);
+            break;
+        case 2: // FUTEX_OP_OR
+            newval = oldval | static_cast<u32>(oparg);
+            break;
+        case 3: // FUTEX_OP_ANDN
+            newval = oldval & ~static_cast<u32>(oparg);
+            break;
+        case 4: // FUTEX_OP_XOR
+            newval = oldval ^ static_cast<u32>(oparg);
+            break;
+        default:
+            return kENOSYS;
+        }
+        if (!mm::CopyToUser(reinterpret_cast<void*>(uaddr2), &newval, sizeof(newval)))
+            return kEFAULT;
+
+        const u32 wake1 = static_cast<i32>(val) > 0 ? static_cast<u32>(val) : 0u;
+        const u32 wake2 = static_cast<i32>(timeout) > 0 ? static_cast<u32>(timeout) : 0u;
+        i64 total = LinuxFutexWakeAddress(p, uaddr, wake1, kFutexBitsetAny);
+
+        const i32 old_s = static_cast<i32>(oldval);
+        bool cmp_ok = false;
+        switch (cmp_code)
+        {
+        case 0:
+            cmp_ok = (old_s == cmparg);
+            break;
+        case 1:
+            cmp_ok = (old_s != cmparg);
+            break;
+        case 2:
+            cmp_ok = (old_s < cmparg);
+            break;
+        case 3:
+            cmp_ok = (old_s <= cmparg);
+            break;
+        case 4:
+            cmp_ok = (old_s > cmparg);
+            break;
+        case 5:
+            cmp_ok = (old_s >= cmparg);
+            break;
+        default:
+            return kENOSYS;
+        }
+        if (cmp_ok && wake2 > 0)
+            total += LinuxFutexWakeAddress(p, uaddr2, wake2, kFutexBitsetAny);
+        return total;
+    }
+
+    return kENOSYS;
 }
 
 // Linux: getrandom(buf, count, flags). Routes through the shared
@@ -247,23 +775,182 @@ i64 DoGetrusage(u64 who, u64 user_buf)
     return 0;
 }
 
-// Linux: poll(fds, nfds, timeout_ms). Returns count of fds that
-// are ready. v0 marks live fds as immediately ready for the
-// requested events (no real wait machinery yet).
+// Linux: poll(fds, nfds, timeout_ms). Real blocking poll over
+// LinuxFdEpollReady + the shared LinuxPollEventWq sequence waitqueue.
 namespace
 {
-constexpr i64 kPollIn = 0x0001;
-constexpr i64 kPollOut = 0x0004;
+constexpr u32 kPollIn = 0x0001u;
+constexpr u32 kPollOut = 0x0004u;
+constexpr u32 kPollErr = 0x0008u;
+constexpr u32 kPollHup = 0x0010u;
+constexpr i16 kPollNval = 0x0020;
+constexpr u64 kPollMaxFds = 64;
+
+i64 SleepPollTimeoutMs(i64 timeout_ms)
+{
+    if (timeout_ms <= 0)
+        return 0;
+    const u64 ticks = MsToTicksCeil(static_cast<u64>(timeout_ms));
+    const u64 now = sched::SchedNowTicks();
+    const u64 deadline = (ticks > 0xFFFFFFFFFFFFFFFFULL - now) ? 0xFFFFFFFFFFFFFFFFULL : now + ticks;
+    while (true)
+    {
+        const u64 cur = sched::SchedNowTicks();
+        if (cur >= deadline)
+            return 0;
+        const u64 rem = deadline - cur;
+        const u64 step = rem < 20 ? rem : 20;
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+            LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
+        if (wr == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
+    }
+}
+
+i64 DoSelectCommon(u64 nfds, u64 user_rfds, u64 user_wfds, u64 user_efds, i64 timeout_ms)
+{
+    constexpr u64 kSelectMaxFds = 1024;
+    if (nfds > kSelectMaxFds)
+        return kEINVAL;
+
+    if (nfds == 0)
+    {
+        return SleepPollTimeoutMs(timeout_ms);
+    }
+
+    const u64 word_count = (nfds + 63) / 64;
+    const u64 byte_count = word_count * sizeof(u64);
+    u64 r_in[16]{};
+    u64 w_in[16]{};
+    u64 e_in[16]{};
+    if (user_rfds != 0 && !mm::CopyFromUser(r_in, reinterpret_cast<const void*>(user_rfds), byte_count))
+        return kEFAULT;
+    if (user_wfds != 0 && !mm::CopyFromUser(w_in, reinterpret_cast<const void*>(user_wfds), byte_count))
+        return kEFAULT;
+    if (user_efds != 0 && !mm::CopyFromUser(e_in, reinterpret_cast<const void*>(user_efds), byte_count))
+        return kEFAULT;
+
+    core::Process* p = core::CurrentProcess();
+    constexpr u64 kFdCap = sizeof(core::Process::linux_fds) / sizeof(core::Process::LinuxFd);
+
+    const bool infinite = (timeout_ms < 0);
+    const bool nonblocking = (timeout_ms == 0);
+    u64 deadline_tick = 0;
+    if (!infinite && !nonblocking)
+    {
+        const u64 ticks = MsToTicksCeil(static_cast<u64>(timeout_ms));
+        const u64 now = sched::SchedNowTicks();
+        deadline_tick = (ticks > 0xFFFFFFFFFFFFFFFFULL - now) ? 0xFFFFFFFFFFFFFFFFULL : now + ticks;
+    }
+
+    u64 r_out[16]{};
+    u64 w_out[16]{};
+    u64 e_out[16]{};
+
+    while (true)
+    {
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        for (u64 i = 0; i < word_count; ++i)
+        {
+            r_out[i] = 0;
+            w_out[i] = 0;
+            e_out[i] = 0;
+        }
+        i64 ready_bits = 0;
+        for (u64 fd = 0; fd < nfds; ++fd)
+        {
+            const u64 w = fd / 64;
+            const u64 bit = 1ULL << (fd % 64);
+            const bool want_r = (user_rfds != 0) && ((r_in[w] & bit) != 0);
+            const bool want_w = (user_wfds != 0) && ((w_in[w] & bit) != 0);
+            const bool want_e = (user_efds != 0) && ((e_in[w] & bit) != 0);
+            if (!want_r && !want_w && !want_e)
+                continue;
+            if (p == nullptr || fd >= kFdCap)
+                return kEBADF;
+            const u64 masked_fd = util::MaskedIndex(fd, kFdCap);
+            core::LinuxFdAcquired acquired{};
+            if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+                return kEBADF;
+            u32 interest = 0;
+            if (want_r)
+                interest |= kPollIn;
+            if (want_w)
+                interest |= kPollOut;
+            if (want_e)
+                interest |= kPollErr | kPollHup;
+            const u32 got = LinuxFdEpollReady(acquired, interest, p);
+            core::LinuxFdAcquiredRelease(&acquired);
+            if (want_r && (got & (kPollIn | kPollHup | kPollErr)) != 0)
+            {
+                r_out[w] |= bit;
+                ++ready_bits;
+            }
+            if (want_w && (got & (kPollOut | kPollErr)) != 0)
+            {
+                w_out[w] |= bit;
+                ++ready_bits;
+            }
+            if (want_e && (got & (kPollErr | kPollHup)) != 0)
+            {
+                e_out[w] |= bit;
+                ++ready_bits;
+            }
+        }
+
+        if (ready_bits > 0 || nonblocking)
+        {
+            if (user_rfds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_rfds), r_out, byte_count))
+                return kEFAULT;
+            if (user_wfds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_wfds), w_out, byte_count))
+                return kEFAULT;
+            if (user_efds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_efds), e_out, byte_count))
+                return kEFAULT;
+            return ready_bits;
+        }
+
+        u64 step = 10;
+        if (!infinite)
+        {
+            const u64 now = sched::SchedNowTicks();
+            if (now >= deadline_tick)
+            {
+                if (user_rfds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_rfds), r_out, byte_count))
+                    return kEFAULT;
+                if (user_wfds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_wfds), w_out, byte_count))
+                    return kEFAULT;
+                if (user_efds != 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_efds), e_out, byte_count))
+                    return kEFAULT;
+                return 0;
+            }
+            const u64 remaining = deadline_tick - now;
+            step = remaining < 10 ? remaining : 10;
+        }
+
+        const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+            LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
+        if (wr == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
+    }
+}
+
 } // namespace
 
 i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
 {
-    (void)timeout_ms;
+    // Linux poll(2) passes timeout as a signed 32-bit int; sign-extend from
+    // 32 bits so callers passing -1 in edx (0xFFFFFFFF) are treated as infinite.
+    const i64 signed_timeout = static_cast<i64>(static_cast<i32>(timeout_ms));
     if (nfds == 0)
-        return 0;
+    {
+        // POSIX sleep idiom when timeout_ms > 0; immediate 0 when
+        // timeout_ms <= 0 (also preserves synxtest/synfull zero-arg probes).
+        return SleepPollTimeoutMs(signed_timeout);
+    }
     if (user_fds == 0)
         return kEFAULT;
-    if (nfds > 16)
+    if (nfds > kPollMaxFds)
         return kEINVAL;
 
     struct PollFd
@@ -271,61 +958,116 @@ i64 DoPoll(u64 user_fds, u64 nfds, i64 timeout_ms)
         i32 fd;
         i16 events;
         i16 revents;
-    } fds[16];
+    } fds[kPollMaxFds]{};
     if (!mm::CopyFromUser(&fds[0], reinterpret_cast<const void*>(user_fds), nfds * sizeof(PollFd)))
         return kEFAULT;
 
     core::Process* p = core::CurrentProcess();
-    i64 ready = 0;
-    for (u64 i = 0; i < nfds; ++i)
+    constexpr u64 kFdCap = sizeof(core::Process::linux_fds) / sizeof(core::Process::LinuxFd);
+
+    const bool infinite = (signed_timeout < 0);
+    const bool nonblocking = (signed_timeout == 0);
+    u64 deadline_tick = 0;
+    if (!infinite && !nonblocking)
     {
-        fds[i].revents = 0;
-        if (fds[i].fd < 0 || fds[i].fd >= 16)
-            continue;
-        if (p == nullptr)
-            continue;
-        // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
-        const u64 masked_fd = util::MaskedIndex(static_cast<u64>(fds[i].fd), 16);
-        core::LinuxFdAcquired acquired{};
-        if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+        const u64 ticks = MsToTicksCeil(static_cast<u64>(signed_timeout));
+        const u64 now = sched::SchedNowTicks();
+        deadline_tick = (ticks > 0xFFFFFFFFFFFFFFFFULL - now) ? 0xFFFFFFFFFFFFFFFFULL : now + ticks;
+    }
+
+    while (true)
+    {
+        const u64 observed = LinuxPollEventSequenceSnapshot();
+        i64 ready = 0;
+        for (u64 i = 0; i < nfds; ++i)
         {
-            fds[i].revents = 0x20; // POLLNVAL
-            ++ready;
-            continue;
-        }
-        // Reuse epoll's readiness predicate: poll's POLLIN /
-        // POLLOUT bit values match EPOLLIN / EPOLLOUT (0x1 /
-        // 0x4), so the result drops straight into revents.
-        // This makes poll() honor the same per-fd semantics
-        // epoll already exposes — most importantly, pidfd
-        // (state 12) reads as POLLIN only after the target
-        // exits, instead of always claiming ready.
-        const u32 want = static_cast<u32>(fds[i].events) & (kPollIn | kPollOut);
-        if (want != 0)
-        {
+            fds[i].revents = 0;
+            if (fds[i].fd < 0)
+                continue;
+            if (p == nullptr || static_cast<u64>(fds[i].fd) >= kFdCap)
+            {
+                fds[i].revents = kPollNval;
+                ++ready;
+                continue;
+            }
+            // Spectre v1 nospec — see syscall_io.cpp DoWrite for rationale.
+            const u64 masked_fd = util::MaskedIndex(static_cast<u64>(fds[i].fd), kFdCap);
+            core::LinuxFdAcquired acquired{};
+            if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+            {
+                fds[i].revents = kPollNval;
+                ++ready;
+                continue;
+            }
+            // Reuse epoll's readiness predicate: POLLIN / POLLOUT / POLLERR /
+            // POLLHUP match EPOLLIN / EPOLLOUT / EPOLLERR / EPOLLHUP.
+            const u32 want = (static_cast<u32>(fds[i].events) & (kPollIn | kPollOut)) | kPollErr | kPollHup;
             const u32 got = LinuxFdEpollReady(acquired, want, p);
             if (got != 0)
             {
                 fds[i].revents = static_cast<i16>(got);
                 ++ready;
             }
+            core::LinuxFdAcquiredRelease(&acquired);
         }
-        core::LinuxFdAcquiredRelease(&acquired);
+
+        if (ready > 0 || nonblocking)
+        {
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_fds), &fds[0], nfds * sizeof(PollFd)))
+                return kEFAULT;
+            return ready;
+        }
+
+        u64 step = 10; // 100 ms fallback chunk matching epoll_wait
+        if (!infinite)
+        {
+            const u64 now = sched::SchedNowTicks();
+            if (now >= deadline_tick)
+            {
+                if (!mm::CopyToUser(reinterpret_cast<void*>(user_fds), &fds[0], nfds * sizeof(PollFd)))
+                    return kEFAULT;
+                return 0;
+            }
+            const u64 remaining = deadline_tick - now;
+            step = remaining < 10 ? remaining : 10;
+        }
+
+        const sched::WaitQueueBlockResult wr = sched::WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(
+            LinuxPollEventWq(), LinuxPollEventSequenceAddress(), observed, step);
+        if (wr == sched::WaitQueueBlockResult::Cancelled)
+            return kEINTR;
     }
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_fds), &fds[0], nfds * sizeof(PollFd)))
-        return kEFAULT;
-    return ready;
 }
 
-// Linux: select. Boundary-probe stub.
+// Linux: select(nfds, rfds, wfds, efds, timeout).
 i64 DoSelect(u64 nfds, u64 rfds, u64 wfds, u64 efds, u64 timeout)
 {
-    (void)nfds;
-    (void)rfds;
-    (void)wfds;
-    (void)efds;
-    (void)timeout;
-    return 0;
+    i64 timeout_ms = -1;
+    if (timeout != 0)
+    {
+        struct Timeval
+        {
+            i64 tv_sec;
+            i64 tv_usec;
+        } tv{};
+        if (!mm::CopyFromUser(&tv, reinterpret_cast<const void*>(timeout), sizeof(tv)))
+            return kEFAULT;
+        if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1'000'000LL)
+            return kEINVAL;
+        if (tv.tv_sec == 0 && tv.tv_usec == 0)
+        {
+            timeout_ms = 0;
+        }
+        else if (tv.tv_sec > 0x0000'0000'7FFF'FFFFLL / 1000)
+        {
+            timeout_ms = 0x0000'0000'7FFF'FFFFLL;
+        }
+        else
+        {
+            timeout_ms = tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000;
+        }
+    }
+    return DoSelectCommon(nfds, rfds, wfds, efds, timeout_ms);
 }
 
 // Linux: getdents64(fd, buf, count). Reads as many linux_dirent64
@@ -508,12 +1250,12 @@ i64 DoUname(u64 user_buf)
             dst[i] = static_cast<u8>(s[i]);
         }
     };
-    set_field(0, "DuetOS");
+    set_field(0, "Linux");
     set_field(1, "duetos");
-    set_field(2, "0.1");
-    set_field(3, "duetos-v0 #1");
+    set_field(2, "6.6.0-duetos");
+    set_field(3, "#1 SMP DuetOS");
     set_field(4, "x86_64");
-    set_field(5, "localdomain");
+    set_field(5, "(none)");
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), kbuf, kTotalLen))
     {
         return kEFAULT;
@@ -615,9 +1357,7 @@ i64 DoGetcpu(u64 user_cpu, u64 user_node, u64 user_tcache)
     return 0;
 }
 
-// ppoll / pselect6: poll/select with a sigmask + timeout. Reuse
-// the existing poll/select handlers; the sigmask is silently
-// ignored.
+// ppoll / pselect6: poll/select with a sigmask + timespec timeout.
 i64 DoPpoll(u64 user_fds, u64 nfds, u64 user_ts, u64 user_sigmask, u64 sigsetsize)
 {
     (void)user_sigmask;
@@ -629,18 +1369,44 @@ i64 DoPpoll(u64 user_fds, u64 nfds, u64 user_ts, u64 user_sigmask, u64 sigsetsiz
         {
             i64 sec;
             i64 nsec;
-        } ts;
+        } ts{};
         if (!mm::CopyFromUser(&ts, reinterpret_cast<const void*>(user_ts), sizeof(ts)))
             return kEFAULT;
-        timeout_ms = ts.sec * 1000 + ts.nsec / 1'000'000;
+        if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1'000'000'000LL)
+            return kEINVAL;
+        if (ts.sec == 0 && ts.nsec == 0)
+            timeout_ms = 0;
+        else if (ts.sec > 0x0000'0000'7FFF'FFFFLL / 1000)
+            timeout_ms = 0x0000'0000'7FFF'FFFFLL;
+        else
+            timeout_ms = ts.sec * 1000 + (ts.nsec + 999'999LL) / 1'000'000LL;
     }
     return DoPoll(user_fds, nfds, timeout_ms);
 }
+
 i64 DoPselect6(u64 nfds, u64 r, u64 w, u64 e, u64 user_ts, u64 user_sigmask)
 {
     (void)user_sigmask;
-    (void)user_ts;
-    return DoSelect(nfds, r, w, e, 0);
+    i64 timeout_ms = -1;
+    if (user_ts != 0)
+    {
+        struct
+        {
+            i64 sec;
+            i64 nsec;
+        } ts{};
+        if (!mm::CopyFromUser(&ts, reinterpret_cast<const void*>(user_ts), sizeof(ts)))
+            return kEFAULT;
+        if (ts.sec < 0 || ts.nsec < 0 || ts.nsec >= 1'000'000'000LL)
+            return kEINVAL;
+        if (ts.sec == 0 && ts.nsec == 0)
+            timeout_ms = 0;
+        else if (ts.sec > 0x0000'0000'7FFF'FFFFLL / 1000)
+            timeout_ms = 0x0000'0000'7FFF'FFFFLL;
+        else
+            timeout_ms = ts.sec * 1000 + (ts.nsec + 999'999LL) / 1'000'000LL;
+    }
+    return DoSelectCommon(nfds, r, w, e, timeout_ms);
 }
 
 // prctl(option, arg2, arg3, arg4, arg5): wide multiplexed call.
@@ -830,13 +1596,77 @@ i64 DoPrctl(u64 option, u64 arg2, u64 arg3, u64 arg4, u64 arg5)
 // readlinkat + legacy getdents.
 // =============================================================
 
-// readlinkat(dirfd, path, buf, bufsiz) — readlink with a dirfd
-// prefix. v0 has no per-fd cwd, so non-AT_FDCWD is -EBADF.
+// readlinkat(dirfd, path, buf, bufsiz) — sign-extend 32-bit dirfd
+// (AT_FDCWD == -100 arrives zero-extended as 0xFFFFFF9C in rdi), ignore
+// dirfd for absolute paths per POSIX, and resolve relative paths against
+// a real open directory fd when dirfd != AT_FDCWD.
 i64 DoReadlinkat(i64 dirfd, u64 user_path, u64 user_buf, u64 bufsiz)
 {
-    if (dirfd != kAtFdCwd)
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    if (dirfd == kAtFdCwd)
+        return DoReadlink(user_path, user_buf, bufsiz);
+
+    char raw_path[256];
+    const auto copy = mm::CopyUserCString(raw_path, sizeof(raw_path), reinterpret_cast<const void*>(user_path));
+    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+        return kEFAULT;
+    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+        return kENAMETOOLONG;
+    if (raw_path[0] == '/')
+        return DoReadlink(user_path, user_buf, bufsiz);
+
+    core::Process* p = core::CurrentProcess();
+    constexpr u64 kFdCap = sizeof(core::Process::linux_fds) / sizeof(core::Process::LinuxFd);
+    if (p == nullptr || dirfd < 0 || static_cast<u64>(dirfd) >= kFdCap)
         return kEBADF;
-    return DoReadlink(user_path, user_buf, bufsiz);
+
+    const u64 masked_fd = util::MaskedIndex(static_cast<u64>(dirfd), kFdCap);
+    core::LinuxFdAcquired acquired{};
+    if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+        return kEBADF;
+    char base_dir[256]{};
+    u64 plen = 0;
+    while (plen + 1 < sizeof(base_dir) && plen < sizeof(acquired.snapshot.path) && acquired.snapshot.path[plen] != '\0')
+    {
+        base_dir[plen] = acquired.snapshot.path[plen];
+        ++plen;
+    }
+    base_dir[plen] = '\0';
+    core::LinuxFdAcquiredRelease(&acquired);
+    if (plen == 0)
+        return kEBADF;
+
+    char full_path[256]{};
+    if (!fs::VfsCanonicalizePath(base_dir, raw_path, full_path, sizeof(full_path)))
+        return kENAMETOOLONG;
+
+    char out[256];
+    u64 out_len = 0;
+    if (MatchProcSelfOrPidExe(full_path, p->pid))
+    {
+        const char* label = (p->linux_task_name[0] != '\0') ? p->linux_task_name : p->name;
+        if (label == nullptr || label[0] == '\0')
+            return kEINVAL;
+        if (label[0] != '/')
+            out[out_len++] = '/';
+        const char* n = label;
+        while (*n != '\0' && out_len + 1 < sizeof(out))
+            out[out_len++] = *n++;
+    }
+    else
+    {
+        const i64 resolved = LinuxResolveReadlink(p, full_path, out, sizeof(out));
+        if (resolved < 0)
+            return resolved;
+        out_len = static_cast<u64>(resolved);
+    }
+
+    if (bufsiz == 0)
+        return 0;
+    const u64 to_copy = (out_len < bufsiz) ? out_len : bufsiz;
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), out, to_copy))
+        return kEFAULT;
+    return static_cast<i64>(to_copy);
 }
 
 // getdents(fd, dirp, count) — pre-2.6.4 directory iteration.

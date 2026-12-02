@@ -553,12 +553,18 @@ struct Process
         // to pull in ipc/handle_table.h transitively.
         u32 kf_handle;
         u64 offset; // read cursor; only meaningful for state=file
-        // Volume-relative path as passed to sys_open, NUL-
-        // terminated. Needed so sys_write's extend path can call
-        // Fat32AppendAtPath — the FAT32 writer walks the parent
-        // directory by name to update the entry's size field.
-        // Cap matches the sys_open copy buffer (63 chars + NUL).
-        char path[64];
+        // Backing sub-type when state == 2 (regular VFS or virtual file).
+        // Zero-initialized payloads default to kLinuxFdBackingFat32 + volume 0,
+        // preserving full compatibility with legacy callers.
+        u8 vfs_backing;
+        u8 vfs_subkind;
+        u16 _vfs_pad;
+        u32 vfs_volume; // Fat32 volume index or DuetFs mount block handle
+
+        // Volume-relative or canonical VFS path as resolved at open,
+        // NUL-terminated. Widened from 64 to 256 bytes so real Linux library
+        // paths (/lib/x86_64-linux-gnu/..., /tmp/...) never truncate.
+        char path[256];
 
         // Per-slot identity epoch. Every publish and detach advances this
         // counter while `linux_fd_lock` is held; zero is never published and
@@ -566,6 +572,12 @@ struct Process
         // permanently retired so no stale receipt can become current again.
         u32 generation;
     };
+    static constexpr u8 kLinuxFdBackingFat32 = 0;
+    static constexpr u8 kLinuxFdBackingRamVol = 1;
+    static constexpr u8 kLinuxFdBackingRamfs = 2;
+    static constexpr u8 kLinuxFdBackingDuetFs = 3;
+    static constexpr u8 kLinuxFdBackingVirtualDev = 4;
+    static constexpr u8 kLinuxFdBackingVirtualProc = 5;
     static constexpr u32 kLinuxFdGenerationExhausted = static_cast<u32>(-1);
     static constexpr u8 kLinuxFdFlagPendingCreate = 0x01;
     // Canary flag: set at open / O_CREAT time when the path
@@ -823,13 +835,10 @@ struct Process
         // bounded in-place write.
         static constexpr u64 kFat32PathCap = 64;
         char fat32_path[kFat32PathCap];
-        // Absolute in-volume path (e.g. "/run/svc/state"), captured
-        // at open time when kind == RamVol. RamVol is path-addressed
-        // (its nodes are module-private), so every read/write
-        // re-resolves via fs::RamVolRead/RamVolWrite using this. 128
-        // covers /run/<service>/<file> depth; longer paths are
-        // refused at open.
-        static constexpr u64 kRamVolPathCap = 128;
+        // Absolute in-volume path (e.g. "/run/svc/state", "/tmp/..."),
+        // captured at open time when kind == RamVol. Widened to 256 bytes so
+        // nested /tmp paths match Linux PATH_MAX-light.
+        static constexpr u64 kRamVolPathCap = 256;
         char ramvol_path[kRamVolPathCap];
         // Pipe-backed handle. `pipe_pool_idx` indexes the kernel
         // pipe pool (kernel/subsystems/linux/syscall_pipe.cpp);

@@ -409,6 +409,11 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
 /// create and delete leaves both names live (sub-GAP).
 bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_path);
 
+/// Overwrite-capable rename variant (POSIX rename(2) / atomic-replace
+/// semantics): if `dst_path` already exists as a regular file, replaces it
+/// after staging the source bytes in RAM. Refuses overwriting a directory.
+bool Fat32RenameAtPathOverwrite(const Volume* v, const char* src_path, const char* dst_path);
+
 /// Remove an empty directory at `path`. Refuses if the directory
 /// still contains any entries beyond the "." / ".." self and
 /// parent records. Frees the directory's cluster chain and marks

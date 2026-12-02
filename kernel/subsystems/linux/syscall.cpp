@@ -71,12 +71,17 @@
 #include "util/random.h"
 #include "cpu/percpu.h"
 #include "fs/fat32.h"
+#include "fs/vfs.h"
+#include "loader/elf_loader.h"
 #include "mm/address_space.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
 #include "mm/page.h"
 #include "mm/paging.h"
+#include "proc/spawn.h"
 #include "sched/sched.h"
 #include "subsystems/linux/signal_deliver.h"
+#include "util/nospec.h"
 // translate.h removed — LinuxGapFill is dead now that primary
 // dispatch is dense across the Linux x86_64 spec surface. The
 // native + NT translation paths still use translate.h from
@@ -86,6 +91,13 @@ extern "C" void linux_syscall_entry();
 
 namespace duetos::subsystems::linux
 {
+
+namespace internal
+{
+void LinuxOnThreadExitClearTid();
+void LinuxClearChildTidForExec(u64 tid);
+void LinuxSignalResetForExec(core::Process* p);
+} // namespace internal
 
 // Hoist cross-TU primitives (errno constants, sibling-TU handler
 // declarations) into the subsystem's outer namespace so the
@@ -625,6 +637,455 @@ enum : u64
 // roster. The dispatch switch below calls them unqualified via the
 // `using namespace internal;` directive at the top of this TU.
 
+constexpr i64 kExecE2Big = -7;
+constexpr i64 kExecEnoexec = -8;
+constexpr i64 kExecEbusy = -16;
+constexpr u32 kExecMsrFsBase = 0xC0000100;
+constexpr u64 kExecAtEmptyPath = 0x1000;
+constexpr u64 kExecMaxImageBytes = 32ULL << 20; // 32 MiB
+
+struct ExecVecStorage
+{
+    static constexpr u64 kMaxEntries = 128;
+    static constexpr u64 kArenaBytes = 32768;
+
+    char* arena = nullptr;
+    u64 used = 0;
+    const char* argv[kMaxEntries]{};
+    u64 argc = 0;
+    const char* envp[kMaxEntries]{};
+    u64 envc = 0;
+
+    bool Init()
+    {
+        arena = static_cast<char*>(mm::KMalloc(kArenaBytes));
+        return arena != nullptr;
+    }
+
+    ~ExecVecStorage()
+    {
+        if (arena != nullptr)
+            mm::KFree(arena);
+    }
+
+    const char* PushString(const char* src, u64 len)
+    {
+        if (arena == nullptr || src == nullptr || len + 1 > kArenaBytes - used)
+            return nullptr;
+        char* dst = arena + used;
+        for (u64 i = 0; i < len; ++i)
+            dst[i] = src[i];
+        dst[len] = '\0';
+        used += len + 1;
+        return dst;
+    }
+
+    i64 CopyUserVector(u64 user_vec, const char** out_ptrs, u64* out_count)
+    {
+        *out_count = 0;
+        if (user_vec == 0)
+            return 0;
+        u64 count = 0;
+        while (true)
+        {
+            u64 str_va = 0;
+            if (!mm::CopyFromUser(&str_va, reinterpret_cast<const void*>(user_vec + count * sizeof(u64)),
+                                  sizeof(str_va)))
+            {
+                return kEFAULT;
+            }
+            if (str_va == 0)
+                break;
+            if (count >= kMaxEntries)
+                return kExecE2Big;
+            const u64 rem = kArenaBytes - used;
+            if (rem < 2)
+                return kExecE2Big;
+            const auto copy = mm::CopyUserCString(arena + used, rem, reinterpret_cast<const void*>(str_va));
+            if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+                return kEFAULT;
+            if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+                return kExecE2Big;
+            out_ptrs[count++] = arena + used;
+            used += copy.length + 1;
+        }
+        *out_count = count;
+        return 0;
+    }
+};
+
+u64 ExecStrLen(const char* s)
+{
+    u64 n = 0;
+    while (s != nullptr && s[n] != '\0')
+        ++n;
+    return n;
+}
+
+// Linux x86_64 `*at` syscalls pass `int dirfd` (32-bit signed, e.g. AT_FDCWD
+// == -100 == 0xFFFFFF9C zero-extended by `mov edi, -100` to 0x00000000FFFFFF9C).
+// Sign-extend from i32 at the dispatch boundary so every `*at` handler sees -100.
+inline i64 SignExtendDirFd(u64 raw)
+{
+    return static_cast<i64>(static_cast<i32>(raw));
+}
+
+// Linux x86_64 passes 32-bit signed `pid_t` in 64-bit registers, which GCC/glibc
+// emits via 32-bit `mov edi, -1` (zero-extended to 0x00000000FFFFFFFF).
+// Sign-extend from i32 so `wait4(-1, ...)`, `kill(-1, ...)`, etc. match -1.
+inline u64 SignExtendPid(u64 raw)
+{
+    return static_cast<u64>(static_cast<i64>(static_cast<i32>(raw)));
+}
+
+// Parse a `#!` shebang first line from `img[0..img_len)`. Extracts the
+// interpreter path and at most one optional argument (Linux binfmt_script
+// semantics). Returns true iff the file starts with `#!` and has a non-empty
+// interpreter path.
+bool ParseShebangLine(const u8* img, u64 img_len, char* interp_out, u64 interp_cap, char* arg_out, u64 arg_cap,
+                      bool* has_arg_out)
+{
+    *has_arg_out = false;
+    if (img == nullptr || img_len < 2 || img[0] != '#' || img[1] != '!')
+        return false;
+    const u64 limit = (img_len < 256) ? img_len : 256;
+    u64 i = 2;
+    while (i < limit && (img[i] == ' ' || img[i] == '\t'))
+        ++i;
+    const u64 prog_start = i;
+    while (i < limit && img[i] != ' ' && img[i] != '\t' && img[i] != '\n' && img[i] != '\r' && img[i] != '\0')
+        ++i;
+    const u64 prog_len = i - prog_start;
+    if (prog_len == 0 || prog_len >= interp_cap)
+        return false;
+    for (u64 k = 0; k < prog_len; ++k)
+        interp_out[k] = static_cast<char>(img[prog_start + k]);
+    interp_out[prog_len] = '\0';
+
+    while (i < limit && (img[i] == ' ' || img[i] == '\t'))
+        ++i;
+    const u64 arg_start = i;
+    while (i < limit && img[i] != '\n' && img[i] != '\r' && img[i] != '\0')
+        ++i;
+    u64 arg_end = i;
+    while (arg_end > arg_start && (img[arg_end - 1] == ' ' || img[arg_end - 1] == '\t'))
+        --arg_end;
+    if (arg_end > arg_start)
+    {
+        const u64 arg_len = arg_end - arg_start;
+        if (arg_len >= arg_cap)
+            return false;
+        for (u64 k = 0; k < arg_len; ++k)
+            arg_out[k] = static_cast<char>(img[arg_start + k]);
+        arg_out[arg_len] = '\0';
+        *has_arg_out = true;
+    }
+    return true;
+}
+
+i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_argv, u64 user_envp, u64 flags,
+                  bool* committed_out)
+{
+    *committed_out = false;
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr)
+        return kEPERM;
+
+    if (!core::ProcessHasCap(caller, core::kCapFsRead))
+    {
+        core::RecordSandboxDenial(core::kCapFsRead);
+        return kEACCES;
+    }
+    if (!core::ProcessHasCap(caller, core::kCapSpawnThread))
+    {
+        core::RecordSandboxDenial(core::kCapSpawnThread);
+        return kEACCES;
+    }
+
+    char raw_path[256]{};
+    if (user_path == 0)
+        return kEFAULT;
+    const auto pcopy = mm::CopyUserCString(raw_path, sizeof(raw_path), reinterpret_cast<const void*>(user_path));
+    if (pcopy.status == mm::UserStringCopyStatus::Fault || pcopy.status == mm::UserStringCopyStatus::BadArgument)
+        return kEFAULT;
+    if (pcopy.status == mm::UserStringCopyStatus::NoTerminator)
+        return kENAMETOOLONG;
+
+    char base_dir[256]{};
+    if (dirfd != kAtFdCwd)
+    {
+        constexpr u64 kFdCap = sizeof(core::Process::linux_fds) / sizeof(core::Process::LinuxFd);
+        if (dirfd < 0 || static_cast<u64>(dirfd) >= kFdCap)
+            return kEBADF;
+        const u64 masked_fd = util::MaskedIndex(static_cast<u64>(dirfd), kFdCap);
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(caller, static_cast<u32>(masked_fd), 0, &acquired))
+            return kEBADF;
+        u64 plen = 0;
+        while (plen + 1 < sizeof(base_dir) && plen < sizeof(acquired.snapshot.path) &&
+               acquired.snapshot.path[plen] != '\0')
+        {
+            base_dir[plen] = acquired.snapshot.path[plen];
+            ++plen;
+        }
+        base_dir[plen] = '\0';
+        core::LinuxFdAcquiredRelease(&acquired);
+        if (plen == 0)
+            return kENOENT;
+    }
+    else
+    {
+        core::LinuxCwdSnapshot cwd{};
+        if (core::ProcessSnapshotLinuxCwd(caller, &cwd) && cwd.length > 0)
+        {
+            for (u64 i = 0; i <= cwd.length && i < sizeof(base_dir); ++i)
+                base_dir[i] = cwd.path[i];
+        }
+        else
+        {
+            base_dir[0] = '/';
+            base_dir[1] = '\0';
+        }
+    }
+
+    char cur_path[256]{};
+    if (pcopy.length == 0)
+    {
+        if (dirfd == kAtFdCwd || (flags & kExecAtEmptyPath) == 0)
+            return kENOENT;
+        if (!fs::VfsCanonicalizePath("/", base_dir, cur_path, sizeof(cur_path)))
+            return kENOENT;
+    }
+    else
+    {
+        if (!fs::VfsCanonicalizePath(base_dir, raw_path, cur_path, sizeof(cur_path)))
+            return kENOENT;
+    }
+
+    ExecVecStorage vec{};
+    if (!vec.Init())
+        return kENOMEM;
+    i64 vrc = vec.CopyUserVector(user_argv, vec.argv, &vec.argc);
+    if (vrc < 0)
+        return vrc;
+    vrc = vec.CopyUserVector(user_envp, vec.envp, &vec.envc);
+    if (vrc < 0)
+        return vrc;
+    if (vec.argc == 0)
+    {
+        const char* saved_path = vec.PushString(cur_path, ExecStrLen(cur_path));
+        if (saved_path == nullptr)
+            return kExecE2Big;
+        vec.argv[0] = saved_path;
+        vec.argc = 1;
+    }
+
+    // Load executable bytes (with up to 4 levels of `#!` shebang expansion).
+    u8* img_buf = nullptr;
+    u64 img_len = 0;
+    constexpr u32 kMaxShebangDepth = 4;
+    for (u32 depth = 0; depth <= kMaxShebangDepth; ++depth)
+    {
+        if (!core::ReadLinuxElfFile(caller->root, cur_path, &img_buf, &img_len, kExecMaxImageBytes))
+            return kENOENT;
+
+        if (img_len >= 2 && img_buf[0] == '#' && img_buf[1] == '!')
+        {
+            if (depth == kMaxShebangDepth)
+            {
+                mm::KFree(img_buf);
+                return kELOOP;
+            }
+            char shebang_prog[256]{};
+            char shebang_arg[256]{};
+            bool has_arg = false;
+            const bool parsed = ParseShebangLine(img_buf, img_len, shebang_prog, sizeof(shebang_prog), shebang_arg,
+                                                 sizeof(shebang_arg), &has_arg);
+            mm::KFree(img_buf);
+            img_buf = nullptr;
+            img_len = 0;
+            if (!parsed)
+                return kExecEnoexec;
+
+            const char* prog_s = vec.PushString(shebang_prog, ExecStrLen(shebang_prog));
+            const char* arg_s = has_arg ? vec.PushString(shebang_arg, ExecStrLen(shebang_arg)) : nullptr;
+            const char* script_s = vec.PushString(cur_path, ExecStrLen(cur_path));
+            if (prog_s == nullptr || (has_arg && arg_s == nullptr) || script_s == nullptr)
+                return kExecE2Big;
+
+            const u64 tail_count = (vec.argc > 0) ? (vec.argc - 1) : 0;
+            const u64 new_argc = 1 + (has_arg ? 1ULL : 0ULL) + 1 + tail_count;
+            if (new_argc > ExecVecStorage::kMaxEntries)
+                return kExecE2Big;
+            const char* next_argv[ExecVecStorage::kMaxEntries]{};
+            u64 out_i = 0;
+            next_argv[out_i++] = prog_s;
+            if (has_arg)
+                next_argv[out_i++] = arg_s;
+            next_argv[out_i++] = script_s;
+            for (u64 k = 1; k < vec.argc; ++k)
+                next_argv[out_i++] = vec.argv[k];
+            for (u64 k = 0; k < new_argc; ++k)
+                vec.argv[k] = next_argv[k];
+            vec.argc = new_argc;
+
+            if (!fs::VfsCanonicalizePath("/", shebang_prog, cur_path, sizeof(cur_path)))
+                return kENOENT;
+            continue;
+        }
+        break;
+    }
+
+    if (img_buf == nullptr || core::ElfValidate(img_buf, img_len) != core::ElfStatus::Ok)
+    {
+        if (img_buf != nullptr)
+            mm::KFree(img_buf);
+        return kExecEnoexec;
+    }
+
+    // Load optional PT_INTERP dynamic linker BEFORE the point of no return.
+    char interp_path[core::kElfInterpPathMax]{};
+    u8* interp_buf = nullptr;
+    u64 interp_len = 0;
+    if (core::ElfReadInterp(img_buf, img_len, interp_path, sizeof(interp_path)))
+    {
+        if (!core::LoadLinuxInterpElf(caller->root, interp_path, &interp_buf, &interp_len))
+        {
+            KLOG_WARN_S("linux/execve", "PT_INTERP dynamic linker not found", "interp", interp_path);
+            mm::KFree(img_buf);
+            return kENOENT;
+        }
+    }
+
+    // Serialize against foreign VM/Section transactions and enforce
+    // single-task + no-borrowed-mapping invariants before commit.
+    core::ScopedProcessVmTransaction vm_transaction(caller);
+    if (!sched::SchedProcessReadyForExec(caller))
+    {
+        if (interp_buf != nullptr)
+            mm::KFree(interp_buf);
+        mm::KFree(img_buf);
+        return kEAGAIN;
+    }
+    if (core::ProcessHasBorrowedUserMappings(caller))
+    {
+        if (interp_buf != nullptr)
+            mm::KFree(interp_buf);
+        mm::KFree(img_buf);
+        return kExecEbusy;
+    }
+
+    // Point of no return — close FD_CLOEXEC descriptors, reset caught
+    // signal dispositions and clear_child_tid, tear down old AS mappings.
+    core::LinuxFdCloseOnExec(caller);
+    LinuxClearChildTidForExec(sched::CurrentTaskId());
+    LinuxSignalResetForExec(caller);
+    sched::SchedDropCurrentOwnedUserStack();
+    caller->stack = {};
+    mm::AddressSpaceClearUserMappings(caller->as);
+
+    core::ElfLoadOptions opts{};
+    opts.stack_pages = core::ComputeLinuxStackPagesForBudget(caller->as->frame_budget);
+    opts.pie_base = core::kElfPieDefaultBase;
+    opts.interp_bytes = interp_buf;
+    opts.interp_len = interp_len;
+    opts.interp_base = core::kElfInterpDefaultBase;
+
+    const core::ElfLoadResult r = core::ElfLoadEx(img_buf, img_len, caller->as, opts);
+    if (interp_buf != nullptr)
+        mm::KFree(interp_buf);
+    mm::KFree(img_buf);
+    if (!r.ok)
+    {
+        KLOG_ERROR_V("linux/execve", "ElfLoadEx failed past point of no return — terminating pid", caller->pid);
+        vm_transaction.Unlock();
+        *committed_out = true;
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+        return 0;
+    }
+
+    caller->linux_vdso_base = 0;
+    caller->linux_vdso_rt_sigreturn_va = 0;
+    caller->linux_vdso_clock_gettime_va = 0;
+    caller->linux_vdso_gettimeofday_va = 0;
+    caller->linux_vdso_time_va = 0;
+    caller->linux_vdso_getcpu_va = 0;
+    (void)core::MapLinuxVdso(caller->as, caller, core::kLinuxVdsoBaseVa);
+
+    u64 rsp_init = 0;
+    if (!core::PopulateLinuxInitialStack(caller->as, r, cur_path, vec.argv, vec.argc, vec.envp, vec.envc, &rsp_init))
+    {
+        KLOG_ERROR_V("linux/execve", "PopulateLinuxInitialStack failed past point of no return — terminating pid",
+                     caller->pid);
+        vm_transaction.Unlock();
+        *committed_out = true;
+        sched::SchedRequestCurrentExit(sched::KillReason::ProtocolViolation);
+        return 0;
+    }
+
+    caller->abi_flavor = core::kAbiLinux;
+    caller->user_code_va = r.entry_va;
+    caller->user_stack_va = r.stack_va;
+    caller->user_rsp_init = rsp_init;
+    caller->user_gs_base = 0;
+    caller->linux_brk_base = core::ComputeLinuxBrkBase(r);
+    caller->linux_brk_current = caller->linux_brk_base;
+    caller->linux_mmap_cursor = 0x0000'7000'0000'0000ULL;
+
+    // Update task name from basename of executed path.
+    const char* base = cur_path;
+    for (const char* q = cur_path; *q != '\0'; ++q)
+    {
+        if (*q == '/' && q[1] != '\0')
+            base = q + 1;
+    }
+    u64 w = 0;
+    while (w + 1 < core::Process::kLinuxTaskNameCap && base[w] != '\0')
+    {
+        caller->linux_task_name[w] = base[w];
+        ++w;
+    }
+    caller->linux_task_name[w] = '\0';
+
+    // Clear MSR_FS_BASE so the new executable starts with clean TLS.
+    WriteMsr(kExecMsrFsBase, 0);
+
+    // Reset trap frame for clean SysV AMD64 ring-3 entry into new image.
+    frame->rip = r.entry_va;
+    frame->rsp = rsp_init;
+    frame->rax = 0;
+    frame->rbx = 0;
+    frame->rcx = 0;
+    frame->rdx = 0;
+    frame->rsi = 0;
+    frame->rdi = 0;
+    frame->rbp = 0;
+    frame->r8 = 0;
+    frame->r9 = 0;
+    frame->r10 = 0;
+    frame->r11 = 0;
+    frame->r12 = 0;
+    frame->r13 = 0;
+    frame->r14 = 0;
+    frame->r15 = 0;
+    frame->cs = 0x2B;
+    frame->ss = 0x33;
+    frame->rflags = 0x202;
+
+    arch::SerialWrite("[linux/execve] pid=");
+    arch::SerialWriteHex(caller->pid);
+    arch::SerialWrite(" path=");
+    arch::SerialWrite(cur_path);
+    arch::SerialWrite(" entry=");
+    arch::SerialWriteHex(r.entry_va);
+    arch::SerialWrite(" rsp=");
+    arch::SerialWriteHex(rsp_init);
+    arch::SerialWrite("\n");
+
+    *committed_out = true;
+    return 0;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------
@@ -862,10 +1323,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoGetTid();
         break;
     case kSysTgkill:
-        rv = DoTgkill(frame->rdi, frame->rsi, frame->rdx);
+        rv = DoTgkill(SignExtendPid(frame->rdi), SignExtendPid(frame->rsi), frame->rdx);
         break;
     case kSysKill:
-        rv = DoKill(frame->rdi, frame->rsi);
+        rv = DoKill(SignExtendPid(frame->rdi), frame->rsi);
         break;
     case kSysGetPpid:
         rv = DoGetPpid();
@@ -874,19 +1335,19 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoGetpgrp();
         break;
     case kSysGetPgid:
-        rv = DoGetPgid(frame->rdi);
+        rv = DoGetPgid(SignExtendPid(frame->rdi));
         break;
     case kSysGetSid:
-        rv = DoGetSid(frame->rdi);
+        rv = DoGetSid(SignExtendPid(frame->rdi));
         break;
     case kSysSetPgid:
-        rv = DoSetPgid(frame->rdi, frame->rsi);
+        rv = DoSetPgid(SignExtendPid(frame->rdi), SignExtendPid(frame->rsi));
         break;
     case kSysOpenat:
-        rv = DoOpenat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoOpenat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysNewFstatat:
-        rv = DoNewFstatat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoNewFstatat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysDup3:
         rv = DoDup3(frame->rdi, frame->rsi, frame->rdx);
@@ -1089,7 +1550,7 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoLink(frame->rdi, frame->rsi);
         break;
     case kSysSymlink:
-        rv = DoSymlink(frame->rdi, frame->rsi);
+        rv = DoSymlinkat(frame->rdi, kAtFdCwd, frame->rsi);
         break;
     case kSysSetThreadArea:
         rv = DoSetThreadArea(frame->rdi);
@@ -1140,40 +1601,40 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoGetcpu(frame->rdi, frame->rsi, frame->rdx);
         break;
     case kSysMkdirat:
-        rv = DoMkdirat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx);
+        rv = DoMkdirat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx);
         break;
     case kSysUnlinkat:
-        rv = DoUnlinkat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx);
+        rv = DoUnlinkat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx);
         break;
     case kSysLinkat:
-        rv = DoLinkat(static_cast<i64>(frame->rdi), frame->rsi, static_cast<i64>(frame->rdx), frame->r10, frame->r8);
+        rv = DoLinkat(SignExtendDirFd(frame->rdi), frame->rsi, SignExtendDirFd(frame->rdx), frame->r10, frame->r8);
         break;
     case kSysSymlinkat:
-        rv = DoSymlinkat(frame->rdi, static_cast<i64>(frame->rsi), frame->rdx);
+        rv = DoSymlinkat(frame->rdi, SignExtendDirFd(frame->rsi), frame->rdx);
         break;
     case kSysRenameat:
-        rv = DoRenameat(static_cast<i64>(frame->rdi), frame->rsi, static_cast<i64>(frame->rdx), frame->r10);
+        rv = DoRenameat(SignExtendDirFd(frame->rdi), frame->rsi, SignExtendDirFd(frame->rdx), frame->r10);
         break;
     case kSysRenameat2:
-        rv = DoRenameat2(static_cast<i64>(frame->rdi), frame->rsi, static_cast<i64>(frame->rdx), frame->r10, frame->r8);
+        rv = DoRenameat2(SignExtendDirFd(frame->rdi), frame->rsi, SignExtendDirFd(frame->rdx), frame->r10, frame->r8);
         break;
     case kSysFchownat:
-        rv = DoFchownat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10, frame->r8);
+        rv = DoFchownat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10, frame->r8);
         break;
     case kSysFutimesat:
-        rv = DoFutimesat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx);
+        rv = DoFutimesat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx);
         break;
     case kSysFchmodat:
-        rv = DoFchmodat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoFchmodat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysFaccessat:
-        rv = DoFaccessat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoFaccessat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysFaccessat2:
-        rv = DoFaccessat2(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoFaccessat2(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysUtimensat:
-        rv = DoUtimensat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoUtimensat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
 
     // Batch 67 — common stubs.
@@ -1184,10 +1645,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoPipe2(frame->rdi, frame->rsi);
         break;
     case kSysWait4:
-        rv = DoWait4(frame->rdi, frame->rsi, frame->rdx, frame->r10);
+        rv = DoWait4(SignExtendPid(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysWaitid:
-        rv = DoWaitid(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        rv = DoWaitid(frame->rdi, SignExtendPid(frame->rsi), frame->rdx, frame->r10, frame->r8);
         break;
     case kSysRtSigpending:
         rv = DoRtSigpending(frame->rdi, frame->rsi);
@@ -1390,53 +1851,25 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     case kSysExecve:
     case kSysExecveat:
     {
-        // Forward to the native SYS_EXECVE handler. v0 ignores
-        // argv/envp (rsi/rdx) — static ELFs work; sub-GAP for
-        // anything that reads its argv/envp.
-        if (frame->rdi == 0)
+        bool exec_committed = false;
+        if (nr == kSysExecve)
         {
-            rv = kEFAULT;
-            break;
+            rv = DoLinuxExecve(frame, kAtFdCwd, frame->rdi, frame->rsi, frame->rdx, 0, &exec_committed);
         }
-        u32 path_len = 0;
-        bool path_ok = true;
-        for (; path_len < 255; ++path_len)
+        else
         {
-            char c = 0;
-            if (!mm::CopyFromUser(&c, reinterpret_cast<const void*>(frame->rdi + path_len), 1))
-            {
-                path_ok = false;
-                break;
-            }
-            if (c == 0)
-                break;
+            // Linux x86_64 execveat(dirfd=rdi, pathname=rsi, argv=rdx, envp=r10, flags=r8).
+            rv = DoLinuxExecve(frame, SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10, frame->r8,
+                               &exec_committed);
         }
-        if (!path_ok)
+        if (exec_committed)
         {
-            rv = kEFAULT;
-            break;
+            // Success (or fatal post-commit failure): frame already targets
+            // the new image or cooperative task exit is armed. Do not
+            // overwrite frame->rax with rv or deliver stale signals.
+            return;
         }
-        if (path_len == 0)
-        {
-            rv = kENOENT;
-            break;
-        }
-        // Repurpose the trap frame for the native SYS_EXECVE path.
-        // SYS_EXECVE = 152: rdi = user_path, rsi = path_len. The
-        // native handler doesn't return on success — iretq lands
-        // at the new entry. On failure we get -1 in rax.
-        frame->rsi = path_len;
-        frame->rax = static_cast<u64>(::duetos::core::SYS_EXECVE);
-        ::duetos::core::SyscallDispatch(frame);
-        if (frame->rax == static_cast<u64>(-1))
-        {
-            rv = kEACCES;
-            break;
-        }
-        // Success — frame is now the new program's entry frame.
-        // The Linux dispatcher's outer return path will iretq
-        // into the new image.
-        return;
+        break;
     }
     case kSysChroot:
     case kSysPivotRoot:
@@ -1512,7 +1945,7 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
 
     // Modern fs / mm / fd / numa / namespacing — extra_syscalls.cpp.
     case kSysStatx:
-        rv = DoStatx(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        rv = DoStatx(static_cast<u64>(SignExtendDirFd(frame->rdi)), frame->rsi, frame->rdx, frame->r10, frame->r8);
         break;
     case kSysCopyFileRange:
         rv = DoCopyFileRange(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
@@ -1575,7 +2008,8 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoPkeyMprotect(frame->rdi, frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysNameToHandleAt:
-        rv = DoNameToHandleAt(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8);
+        rv = DoNameToHandleAt(static_cast<u64>(SignExtendDirFd(frame->rdi)), frame->rsi, frame->rdx, frame->r10,
+                              frame->r8);
         break;
     case kSysOpenByHandleAt:
         rv = DoOpenByHandleAt(frame->rdi, frame->rsi, frame->rdx);
@@ -1711,13 +2145,13 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     // trivial-but-correct stubs that fill out the spec surface.
     // ============================================================
     case kSysTkill:
-        rv = DoTkill(frame->rdi, frame->rsi);
+        rv = DoTkill(SignExtendPid(frame->rdi), frame->rsi);
         break;
     case kSysMknodat:
-        rv = DoMknodat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoMknodat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysReadlinkat:
-        rv = DoReadlinkat(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoReadlinkat(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysUtimes:
         rv = DoUtimes(frame->rdi, frame->rsi);
@@ -1762,10 +2196,10 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
         rv = DoSyncFileRange(frame->rdi, frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysFchmodat2:
-        rv = DoFchmodat2(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoFchmodat2(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysOpenat2:
-        rv = DoOpenat2(static_cast<i64>(frame->rdi), frame->rsi, frame->rdx, frame->r10);
+        rv = DoOpenat2(SignExtendDirFd(frame->rdi), frame->rsi, frame->rdx, frame->r10);
         break;
     case kSysEpollPwait2:
         rv = DoEpollPwait2(frame->rdi, frame->rsi, frame->rdx, frame->r10, frame->r8, frame->r9);
@@ -1968,6 +2402,47 @@ extern "C" void LinuxSyscallDispatch(arch::TrapFrame* frame)
     }
     }
     frame->rax = static_cast<u64>(rv);
+
+    // Thread/process exit hooks placed post-switch so `case kSysExit` /
+    // `case kSysExitGroup` keep their exact cooperative-unwind shape:
+    //   1. Clear *clear_child_tid and futex-wake 1 waiter (pthread_join).
+    //   2. Raise SIGCHLD (17) on the parent process when the process exits
+    //      (unless parent set SIGCHLD to SIG_IGN).
+    if (nr == kSysExit || nr == kSysExitGroup)
+    {
+        LinuxOnThreadExitClearTid();
+        if (proc != nullptr && (nr == kSysExitGroup || sched::SchedProcessReadyForExec(proc)))
+        {
+            core::Process* parent = proc->linux_parent;
+            if (parent != nullptr)
+            {
+                constexpr u32 kSigChld = 17;
+                constexpr u64 kSigIgn = 1;
+                core::ScopedProcessRuntimeAccess parent_runtime(parent);
+                if (parent_runtime && LinuxSignalGetHandlerVa(parent, kSigChld) != kSigIgn)
+                {
+                    (void)core::ProcessLinuxSignalRaisePending(parent, kSigChld);
+                }
+            }
+        }
+    }
+
+    // POSIX SIGPIPE (13): deliver to self whenever a pipe/socket write or
+    // send returns -EPIPE (unless the caller passed MSG_NOSIGNAL).
+    if (rv == kEPIPE && proc != nullptr)
+    {
+        constexpr u64 kMsgNoSignal = 0x4000ULL;
+        constexpr u32 kSigPipe = 13;
+        const bool is_pipe_write = (nr == kSysWrite || nr == kSysWritev || nr == kSysPwrite || nr == kSysPwritev ||
+                                    nr == kSysPwritev2 || nr == kSysSplice || nr == kSysSendfile);
+        const bool is_sock_send = (nr == kSysSendto && (frame->r10 & kMsgNoSignal) == 0) ||
+                                  (nr == kSysSendmsg && (frame->rdx & kMsgNoSignal) == 0) ||
+                                  (nr == kSysSendmmsg && (frame->r10 & kMsgNoSignal) == 0);
+        if (is_pipe_write || is_sock_send)
+        {
+            (void)LinuxSignalDeliver(const_cast<core::Process*>(proc), kSigPipe);
+        }
+    }
 
     // Per-task syscall trail — captures (nr, args[4], ret, ts)
     // for the panic dump. Reads args from the current frame; the

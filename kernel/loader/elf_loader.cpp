@@ -169,8 +169,6 @@ u32 ElfForEachPtLoad(const u8* file, u64 file_len, ElfSegmentCb cb, void* cookie
 namespace
 {
 
-constexpr u64 kV0StackVa = 0x7FFFE000ULL;
-
 // Defensive per-segment span bound. ElfValidate (the Rust crate)
 // checks p_filesz against the file but a *valid* ELF may still
 // declare an enormous p_memsz (legitimate .bss is small; a malformed
@@ -181,9 +179,11 @@ constexpr u64 kV0StackVa = 0x7FFFE000ULL;
 // p_memsz driving a multi-megabyte unwind-tracker KMalloc before the
 // mapping walk ever runs.
 constexpr u64 kMaxSegmentSpanBytes = 256ULL * 1024 * 1024;
+constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
+constexpr u64 kMaxStackPages = 512; // 2 MiB hard cap
 
 // Allocation-ladder unwind for ElfLoad. PT_LOAD segments and the
-// stack page each AllocateFrame + map; a partial failure leaves the
+// stack pages each AllocateFrame + map; a partial failure leaves the
 // pages mapped before the failing leg leaked. Track every successful
 // map and unmap+free on early-return. Disarmed on full success.
 //
@@ -227,10 +227,10 @@ struct LoaderUnwindGuard
     void Track(u64 va)
     {
         // cap is sized from the image's own PT_LOAD page count plus
-        // fixed slack, so a well-formed image never exceeds it. If it
-        // ever does, fail closed: stop tracking rather than write past
-        // the array. The destructor still unwinds everything tracked
-        // so far.
+        // stack pages and fixed slack, so a well-formed image never
+        // exceeds it. If it ever does, fail closed: stop tracking
+        // rather than write past the array. The destructor still
+        // unwinds everything tracked so far.
         KASSERT(count < cap, "loader/elf", "LoaderUnwindGuard cap exceeded");
         if (count >= cap)
             return;
@@ -258,12 +258,15 @@ struct LoadCtx
     const u8* file;
     duetos::mm::AddressSpace* as;
     LoaderUnwindGuard* guard;
+    u64 load_bias;
+    u64 forbidden_lo;
+    u64 forbidden_hi;
     bool ok;
 };
 
-// Walk the pages covering one segment's [vaddr, vaddr+memsz) and
-// install them. Separate from the dispatcher so the OOM / partial-
-// failure path is one clear bail-out instead of nested loops.
+// Walk the pages covering one segment's [vaddr + load_bias, vaddr + load_bias + memsz)
+// and install them. Separate from the dispatcher so the OOM / partial-failure
+// path is one clear bail-out instead of nested loops.
 void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
 {
     using namespace duetos::mm;
@@ -275,17 +278,22 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
     // file[p_offset + filesz]) and leave the rest at 0 — frames
     // from AllocateFrame are zeroed-on-alloc already (see frame
     // allocator zero-frame path), so the .bss half is free.
-    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
     const u64 page_mask = kPageSize - 1;
     if (seg.memsz == 0)
         return; // zero-length memsz: nothing to do
-    if (seg.vaddr >= kUserTopExclusive || seg.memsz > kUserTopExclusive - seg.vaddr)
+    if (ctx.load_bias >= kUserTopExclusive || seg.vaddr >= kUserTopExclusive - ctx.load_bias)
     {
         ctx.ok = false;
         return;
     }
-    const u64 start = seg.vaddr & ~page_mask;
-    const u64 seg_end = seg.vaddr + seg.memsz;
+    const u64 biased_vaddr = seg.vaddr + ctx.load_bias;
+    if (seg.memsz > kUserTopExclusive - biased_vaddr)
+    {
+        ctx.ok = false;
+        return;
+    }
+    const u64 start = biased_vaddr & ~page_mask;
+    const u64 seg_end = biased_vaddr + seg.memsz;
     if (seg_end > (~u64(0)) - page_mask)
     {
         ctx.ok = false;
@@ -294,6 +302,13 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
     const u64 end = (seg_end + page_mask) & ~page_mask;
     if (end <= start || end > kUserTopExclusive)
     {
+        ctx.ok = false;
+        return;
+    }
+    if (ctx.forbidden_hi > ctx.forbidden_lo && start < ctx.forbidden_hi && end > ctx.forbidden_lo)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::Loader, "elf-loader",
+                     "PT_LOAD segment overlaps stack/guard region — rejecting load", start);
         ctx.ok = false;
         return;
     }
@@ -309,7 +324,7 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
     // image yet far below the frame pool, so a pathological segment
     // now takes the graceful ctx.ok=false bail the rest of the
     // loader already handles. (Constant hoisted to namespace scope —
-    // the page-counting pre-walk in ElfLoad applies the same bound.)
+    // the page-counting pre-walk in ElfLoadEx applies the same bound.)
     if (end - start > kMaxSegmentSpanBytes)
     {
         KLOG_WARN_AV(::duetos::core::LogArea::Loader, "elf-loader",
@@ -379,17 +394,17 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
         // earlier segment's bytes already live there — leave them.
         auto* frame_direct = static_cast<u8*>(PhysToVirt(frame));
 
-        // Intersect [seg.vaddr, seg.vaddr + seg.filesz) with this
+        // Intersect [biased_vaddr, biased_vaddr + seg.filesz) with this
         // page. Only the bytes inside the intersection are copied
         // from the file; everything else in the page remains zero.
         const u64 page_end = page_va + kPageSize;
-        const u64 seg_file_end = seg.vaddr + seg.filesz;
-        const u64 copy_lo = (seg.vaddr > page_va) ? seg.vaddr : page_va;
+        const u64 seg_file_end = biased_vaddr + seg.filesz;
+        const u64 copy_lo = (biased_vaddr > page_va) ? biased_vaddr : page_va;
         const u64 copy_hi = (seg_file_end < page_end) ? seg_file_end : page_end;
         if (copy_hi > copy_lo)
         {
             const u64 page_off = copy_lo - page_va;
-            const u64 file_off = seg.file_offset + (copy_lo - seg.vaddr);
+            const u64 file_off = seg.file_offset + (copy_lo - biased_vaddr);
             const u64 n = copy_hi - copy_lo;
             for (u64 i = 0; i < n; ++i)
             {
@@ -450,32 +465,84 @@ void LoadSegment(LoadCtx& ctx, const ElfSegment& seg)
     }
 }
 
+struct MinVaddrCtx
+{
+    u64 min_vaddr;
+    bool found;
+};
+
+bool ComputeImageLoadBias(const u8* img, u64 img_len, u64 requested_base, u64* bias_out)
+{
+    if (bias_out == nullptr)
+        return false;
+    if (!ElfIsPie(img, img_len))
+    {
+        *bias_out = 0;
+        return true;
+    }
+    MinVaddrCtx mv{~u64(0), false};
+    ElfForEachPtLoad(
+        img, img_len,
+        [](const ElfSegment& seg, void* cookie)
+        {
+            auto* c = static_cast<MinVaddrCtx*>(cookie);
+            if (seg.memsz == 0)
+                return;
+            if (!c->found || seg.vaddr < c->min_vaddr)
+            {
+                c->min_vaddr = seg.vaddr;
+                c->found = true;
+            }
+        },
+        &mv);
+    if (!mv.found)
+        return false;
+    const u64 page_mask = duetos::mm::kPageSize - 1;
+    const u64 min_page = mv.min_vaddr & ~page_mask;
+    const u64 base_page = requested_base & ~page_mask;
+    if (base_page < min_page || base_page >= kUserTopExclusive)
+        return false;
+    *bias_out = base_page - min_page;
+    return true;
+}
+
 // Page-count pre-walk. The unwind tracker is sized per-image, and the
 // PE loader gets that count free from SizeOfImage — ELF has no
 // equivalent header field, so count the PT_LOAD pages before the
 // mapping walk. Overlapping PT_LOADs are double-counted here, which
 // only over-allocates the tracker (safe). Applying kMaxSegmentSpanBytes
 // here too keeps a hostile p_memsz from inflating the count into a
-// multi-megabyte KMalloc; `over` makes ElfLoad reject before allocating.
+// multi-megabyte KMalloc; `over` makes ElfLoadEx reject before allocating.
 struct PageCountCtx
 {
+    u64 load_bias;
+    u64 forbidden_lo;
+    u64 forbidden_hi;
     u64 pages;
+    u64 min_vaddr_start;
+    u64 max_vaddr_end;
+    bool has_range;
     bool over;
 };
 
 void CountSegmentPages(PageCountCtx& ctx, const ElfSegment& seg)
 {
-    constexpr u64 kUserTopExclusive = 0x0000800000000000ULL;
     const u64 page_mask = duetos::mm::kPageSize - 1;
     if (seg.memsz == 0)
         return;
-    if (seg.vaddr >= kUserTopExclusive || seg.memsz > kUserTopExclusive - seg.vaddr)
+    if (ctx.load_bias >= kUserTopExclusive || seg.vaddr >= kUserTopExclusive - ctx.load_bias)
     {
         ctx.over = true;
         return;
     }
-    const u64 start = seg.vaddr & ~page_mask;
-    const u64 seg_end = seg.vaddr + seg.memsz;
+    const u64 biased_vaddr = seg.vaddr + ctx.load_bias;
+    if (seg.memsz > kUserTopExclusive - biased_vaddr)
+    {
+        ctx.over = true;
+        return;
+    }
+    const u64 start = biased_vaddr & ~page_mask;
+    const u64 seg_end = biased_vaddr + seg.memsz;
     if (seg_end > (~u64(0)) - page_mask)
     {
         ctx.over = true;
@@ -487,27 +554,43 @@ void CountSegmentPages(PageCountCtx& ctx, const ElfSegment& seg)
         ctx.over = true;
         return;
     }
+    if (ctx.forbidden_hi > ctx.forbidden_lo && start < ctx.forbidden_hi && end > ctx.forbidden_lo)
+    {
+        ctx.over = true;
+        return;
+    }
     if (end - start > kMaxSegmentSpanBytes)
     {
         ctx.over = true;
         return;
     }
+    if (!ctx.has_range || start < ctx.min_vaddr_start)
+        ctx.min_vaddr_start = start;
+    if (!ctx.has_range || end > ctx.max_vaddr_end)
+        ctx.max_vaddr_end = end;
+    ctx.has_range = true;
     ctx.pages += (end - start) / duetos::mm::kPageSize;
 }
 
 } // namespace
 
-ElfLoadResult ElfLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as)
+ElfLoadResult ElfLoadEx(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const ElfLoadOptions& opts)
 {
-    KLOG_TRACE_SCOPE("elf-loader", "ElfLoad");
-    ElfLoadResult r;
-    r.ok = false;
-    r.entry_va = 0;
-    r.stack_va = 0;
-    r.stack_top = 0;
+    KLOG_TRACE_SCOPE("elf-loader", "ElfLoadEx");
+    ElfLoadResult r{};
     if (as == nullptr)
     {
-        KLOG_WARN("elf-loader", "ElfLoad called with null AddressSpace");
+        KLOG_WARN("elf-loader", "ElfLoadEx called with null AddressSpace");
+        return r;
+    }
+    if (opts.stack_pages == 0 || opts.stack_pages > kMaxStackPages)
+    {
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "invalid stack_pages option", opts.stack_pages);
+        return r;
+    }
+    if (opts.interp_bytes != nullptr && opts.interp_len == 0)
+    {
+        KLOG_WARN("elf-loader", "ElfLoadEx called with empty PT_INTERP buffer");
         return r;
     }
     // Security guard. Every image goes through the guard before
@@ -526,27 +609,107 @@ ElfLoadResult ElfLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
         KLOG_WARN_S("elf-loader", "ElfValidate rejected file", "status", ElfStatusName(vs));
         return r;
     }
+    if (opts.interp_bytes != nullptr)
+    {
+        duetos::security::ImageDescriptor igd{duetos::security::ImageKind::NativeElf, "(elf-interp)", opts.interp_bytes,
+                                              opts.interp_len};
+        if (!duetos::security::Gate(igd))
+        {
+            KLOG_WARN("elf-loader", "security guard blocked PT_INTERP ELF load");
+            return r;
+        }
+        const ElfStatus ivs = ElfValidate(opts.interp_bytes, opts.interp_len);
+        if (ivs != ElfStatus::Ok)
+        {
+            KLOG_WARN_S("elf-loader", "ElfValidate rejected PT_INTERP image", "status", ElfStatusName(ivs));
+            return r;
+        }
+    }
+
+    u64 main_load_bias = 0;
+    if (!ComputeImageLoadBias(file, file_len, opts.pie_base, &main_load_bias))
+    {
+        KLOG_WARN("elf-loader", "unable to compute main ELF load bias");
+        return r;
+    }
+    u64 interp_load_bias = 0;
+    if (opts.interp_bytes != nullptr &&
+        !ComputeImageLoadBias(opts.interp_bytes, opts.interp_len, opts.interp_base, &interp_load_bias))
+    {
+        KLOG_WARN("elf-loader", "unable to compute PT_INTERP load bias");
+        return r;
+    }
+
+    // Validate entry VAs before mapping anything.
+    const u64 raw_main_entry = ElfEntry(file);
+    if (main_load_bias >= kUserTopExclusive || raw_main_entry >= kUserTopExclusive - main_load_bias)
+    {
+        KLOG_WARN("elf-loader", "main ELF entry VA out of user range");
+        return r;
+    }
+    const u64 main_entry_va = raw_main_entry + main_load_bias;
+    u64 initial_entry_va = main_entry_va;
+    if (opts.interp_bytes != nullptr)
+    {
+        const u64 raw_interp_entry = ElfEntry(opts.interp_bytes);
+        if (interp_load_bias >= kUserTopExclusive || raw_interp_entry >= kUserTopExclusive - interp_load_bias)
+        {
+            KLOG_WARN("elf-loader", "PT_INTERP entry VA out of user range");
+            return r;
+        }
+        initial_entry_va = raw_interp_entry + interp_load_bias;
+    }
+
+    using namespace duetos::mm;
+    const u64 stack_bytes = opts.stack_pages * kPageSize;
+    if (stack_bytes + kPageSize >= kElfStackTopVa)
+        return r;
+    const u64 stack_va = kElfStackTopVa - stack_bytes;
+    const u64 stack_guard_va = stack_va - kPageSize; // intentionally unmapped guard page
 
     LoaderUnwindGuard guard;
     guard.as = as;
-    // Size the unwind tracker to THIS image before mapping anything.
-    // 8 pages of slack covers the stack page with margin. Heap-backed,
-    // so a multi-MiB static binary no longer panics the kernel on the
-    // 1025th tracked page (the old inline `vas[1024]` + always-on
-    // KASSERT made 4 MiB a hard, box-halting image-size limit).
+    // Size the unwind tracker to THIS image (+ optional interpreter + stack)
+    // before mapping anything. Heap-backed, so multi-MiB binaries never hit
+    // a fixed tracker ceiling.
+    PageCountCtx main_pc{main_load_bias, stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    ElfForEachPtLoad(
+        file, file_len, [](const ElfSegment& seg, void* cookie)
+        { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); }, &main_pc);
+    if (main_pc.over)
     {
-        PageCountCtx pc{0, false};
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "main ELF segment bounds rejected in pre-walk", main_pc.pages);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, main_pc.pages);
+        return r;
+    }
+    PageCountCtx interp_pc{interp_load_bias, stack_guard_va, kElfStackTopVa, 0, 0, 0, false, false};
+    if (opts.interp_bytes != nullptr)
+    {
         ElfForEachPtLoad(
-            file, file_len, [](const ElfSegment& seg, void* cookie)
-            { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); }, &pc);
-        if (pc.over || !guard.Init(pc.pages + 8))
+            opts.interp_bytes, opts.interp_len, [](const ElfSegment& seg, void* cookie)
+            { CountSegmentPages(*static_cast<PageCountCtx*>(cookie), seg); }, &interp_pc);
+        if (interp_pc.over)
         {
-            KLOG_WARN_AV(LogArea::Loader, "elf-loader", "unwind-guard alloc failed (image too large or OOM)", pc.pages);
-            KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, pc.pages);
-            return r; // r.ok is already false
+            KLOG_WARN_AV(LogArea::Loader, "elf-loader", "PT_INTERP segment bounds rejected in pre-walk",
+                         interp_pc.pages);
+            return r;
+        }
+        if (main_pc.has_range && interp_pc.has_range && main_pc.min_vaddr_start < interp_pc.max_vaddr_end &&
+            interp_pc.min_vaddr_start < main_pc.max_vaddr_end)
+        {
+            KLOG_WARN("elf-loader", "PT_INTERP virtual range overlaps main ELF image");
+            return r;
         }
     }
-    LoadCtx ctx{file, as, &guard, true};
+    const u64 total_track = main_pc.pages + interp_pc.pages + opts.stack_pages + 8;
+    if (!guard.Init(total_track))
+    {
+        KLOG_WARN_AV(LogArea::Loader, "elf-loader", "unwind-guard alloc failed (image too large or OOM)", total_track);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, total_track);
+        return r;
+    }
+
+    LoadCtx ctx{file, as, &guard, main_load_bias, stack_guard_va, kElfStackTopVa, true};
     ElfForEachPtLoad(
         file, file_len, [](const ElfSegment& seg, void* cookie) { LoadSegment(*static_cast<LoadCtx*>(cookie), seg); },
         &ctx);
@@ -556,44 +719,80 @@ ElfLoadResult ElfLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
         return r;
     }
 
-    // Stack page. Writable + NX + User. Caller has already populated
-    // the code segment(s); the stack goes at the fixed v0 VA.
-    using namespace duetos::mm;
-    auto stack_frame_r = AllocateFrame();
-    if (!stack_frame_r)
+    if (opts.interp_bytes != nullptr)
     {
-        KLOG_ERROR("elf-loader", "stack frame allocation failed (OOM)");
-        KBP_PROBE(::duetos::debug::ProbeId::kElfLoaderOom);
-        return r;
-    }
-    const PhysAddr stack_frame = stack_frame_r.value();
-    if (!AddressSpaceMapUserPage(as, kV0StackVa, stack_frame,
-                                 kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
-        // Same unchecked-map/unconditional-Track shape as the segment loop
-        // above: MapUserPage can silently refuse (budget / OOM) without
-        // taking ownership of `stack_frame`. Probe before tracking so a
-        // refusal frees the frame instead of leaking it, and fails the load
-        // rather than handing back a stackless image. The guard is still
-        // armed here, so the destructor unwinds the segment pages.
-        if ((AddressSpaceProbePteRaw(as, kV0StackVa) & kPagePresent) == 0)
+        LoadCtx ictx{opts.interp_bytes, as, &guard, interp_load_bias, stack_guard_va, kElfStackTopVa, true};
+        ElfForEachPtLoad(
+            opts.interp_bytes, opts.interp_len,
+            [](const ElfSegment& seg, void* cookie) { LoadSegment(*static_cast<LoadCtx*>(cookie), seg); }, &ictx);
+        if (!ictx.ok)
         {
-            FreeFrame(stack_frame);
-            KLOG_WARN_AV(LogArea::Loader, "elf-loader", "stack-page MapUserPage refused (frame budget / OOM)",
-                         kV0StackVa);
-            KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, kV0StackVa);
+            KLOG_ERROR("elf-loader", "PT_INTERP PT_LOAD mapping failed mid-load");
             return r;
         }
-    guard.Track(kV0StackVa);
+    }
+
+    // Stack pages: [stack_va, kElfStackTopVa) writable + NX + User.
+    // The page at stack_guard_va (= stack_va - kPageSize) stays unmapped
+    // as a stack-overflow guard page.
+    for (u64 i = 0; i < opts.stack_pages; ++i)
+    {
+        const u64 page_va = stack_va + i * kPageSize;
+        auto stack_frame_r = AllocateFrame();
+        if (!stack_frame_r)
+        {
+            KLOG_ERROR("elf-loader", "stack frame allocation failed (OOM)");
+            KBP_PROBE(::duetos::debug::ProbeId::kElfLoaderOom);
+            return r;
+        }
+        const PhysAddr stack_frame = stack_frame_r.value();
+        if (!AddressSpaceMapUserPage(as, page_va, stack_frame,
+                                     kPagePresent | kPageUser | kPageWritable | kPageNoExecute))
+            // Same unchecked-map/unconditional-Track shape as the segment loop
+            // above: MapUserPage can silently refuse (budget / OOM) without
+            // taking ownership of `stack_frame`. Probe before tracking so a
+            // refusal frees the frame instead of leaking it, and fails the load
+            // rather than handing back a stackless image. The guard is still
+            // armed here, so the destructor unwinds the segment + earlier stack pages.
+            if ((AddressSpaceProbePteRaw(as, page_va) & kPagePresent) == 0)
+            {
+                FreeFrame(stack_frame);
+                KLOG_WARN_AV(LogArea::Loader, "elf-loader", "stack-page MapUserPage refused (frame budget / OOM)",
+                             page_va);
+                KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoaderOom, page_va);
+                return r;
+            }
+        guard.Track(page_va);
+    }
+
+    u64 phoff = 0;
+    u16 phnum = 0;
+    u16 phentsize = 0;
+    ElfProgramHeaderInfo(file, &phoff, &phnum, &phentsize);
+    (void)phoff;
 
     r.ok = true;
-    r.entry_va = ElfEntry(file);
-    r.stack_va = kV0StackVa;
-    r.stack_top = kV0StackVa + kPageSize;
+    r.entry_va = initial_entry_va;
+    r.stack_va = stack_va;
+    r.stack_top = kElfStackTopVa;
+    r.load_bias = main_load_bias;
+    r.phdr_va = ElfComputePhdrVa(file, file_len, main_load_bias);
+    r.phentsize = phentsize;
+    r.phnum = phnum;
+    r.max_vaddr_end = main_pc.max_vaddr_end;
+    r.interp_base = (opts.interp_bytes != nullptr) ? interp_load_bias : 0;
+    r.main_entry_va = main_entry_va;
     // Image now owned by the AddressSpace; suppress the unwind so
     // the destructor doesn't roll back what's now legitimately mapped.
     guard.Disarm();
     KBP_PROBE_V(::duetos::debug::ProbeId::kElfLoadOk, r.entry_va);
     return r;
+}
+
+ElfLoadResult ElfLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as)
+{
+    ElfLoadOptions opts{};
+    return ElfLoadEx(file, file_len, as, opts);
 }
 
 // ---------------------------------------------------------------

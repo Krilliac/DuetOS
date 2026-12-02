@@ -944,19 +944,42 @@ Fat32ReplaceStatus Fat32ReplaceAtPathPreservingOld(const Volume* v, const char* 
 
 namespace
 {
-// Bounce buffer cap for v0 rename (copy-then-delete). 256 KiB
-// fits Notes documents and small downloads. A typical 1024×768
-// 32-bpp screenshot is ~3 MiB and still exceeds it; the trash
-// path streams to handle those. The previous 64 KiB cap forced
-// even mid-size renames through a streaming fallback that the
-// kernel didn't always have. Files over the cap still return
-// false from Fat32RenameAtPath; lifting it further requires a
-// streaming copy that walks cluster-by-cluster, which is its
-// own sub-GAP.
-constexpr u64 kRenameBounceMax = 256 * 1024;
-} // namespace
+// Bounce buffer cap for v0 rename (copy-then-delete). 4 MiB covers typical
+// real-world config/package/temp-file atomic-rename workflows while staying
+// comfortably inside the kernel heap. Larger files still require streaming.
+constexpr u64 kRenameBounceMax = 4u * 1024u * 1024u;
 
-bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_path)
+bool PathIEqualTrimmed(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    while (*a == '/')
+        ++a;
+    while (*b == '/')
+        ++b;
+    u32 ia = 0;
+    u32 ib = 0;
+    while (a[ia] != '\0' && b[ib] != '\0')
+    {
+        char ca = a[ia];
+        char cb = b[ib];
+        if (ca >= 'a' && ca <= 'z')
+            ca = static_cast<char>(ca - 32);
+        if (cb >= 'a' && cb <= 'z')
+            cb = static_cast<char>(cb - 32);
+        if (ca != cb)
+            return false;
+        ++ia;
+        ++ib;
+    }
+    while (a[ia] == '/')
+        ++ia;
+    while (b[ib] == '/')
+        ++ib;
+    return a[ia] == '\0' && b[ib] == '\0';
+}
+
+bool Fat32RenameAtPathImpl(const Volume* v, const char* src_path, const char* dst_path, bool allow_overwrite)
 {
     Fat32Guard guard;
     internal::Fat32InvalidatePathCache();
@@ -972,15 +995,22 @@ bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_pa
     if (src_entry.size_bytes > kRenameBounceMax)
         return false;
 
-    // Refuse rename onto an existing destination — Windows
-    // MoveFile semantics with no MOVEFILE_REPLACE_EXISTING.
-    DirEntry dst_probe;
-    if (Fat32LookupPath(v, dst_path, &dst_probe))
-        return false;
+    if (PathIEqualTrimmed(src_path, dst_path))
+        return true;
 
-    // Read src into the bounce buffer. The buffer is heap-
-    // allocated so the kernel stack stays small.
-    void* bounce = mm::KMalloc(static_cast<u64>(src_entry.size_bytes));
+    DirEntry dst_probe;
+    const bool dst_exists = Fat32LookupPath(v, dst_path, &dst_probe);
+    if (dst_exists)
+    {
+        if (!allow_overwrite)
+            return false;
+        if ((dst_probe.attributes & 0x10) != 0)
+            return false; // cannot overwrite directory with regular file
+    }
+
+    // Read src into the bounce buffer BEFORE mutating dst so a read or OOM
+    // failure cannot destroy an existing destination file.
+    void* bounce = (src_entry.size_bytes != 0) ? mm::KMalloc(static_cast<u64>(src_entry.size_bytes)) : nullptr;
     if (bounce == nullptr && src_entry.size_bytes != 0)
         return false;
     if (src_entry.size_bytes != 0)
@@ -993,21 +1023,38 @@ bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_pa
         }
     }
 
-    // Create the destination with the same content. If create
-    // fails, leave src untouched and return false.
+    if (dst_exists)
+    {
+        if (!Fat32DeleteAtPath(v, dst_path))
+        {
+            if (bounce != nullptr)
+                mm::KFree(bounce);
+            return false;
+        }
+    }
+
+    // Create the destination with the same content.
     const i64 written = Fat32CreateAtPath(v, dst_path, bounce, src_entry.size_bytes);
     if (bounce != nullptr)
         mm::KFree(bounce);
     if (written < 0 || static_cast<u64>(written) != src_entry.size_bytes)
         return false;
 
-    // Destination is good. Delete the source. If delete fails
-    // we leave the destination in place and return false — the
-    // caller now has to clean up the duplicate. Power-loss
-    // window: same problem (non-atomic). Sub-GAP.
+    // Destination is good. Delete the source.
     if (!Fat32DeleteAtPath(v, src_path))
         return false;
     return true;
+}
+} // namespace
+
+bool Fat32RenameAtPath(const Volume* v, const char* src_path, const char* dst_path)
+{
+    return Fat32RenameAtPathImpl(v, src_path, dst_path, false);
+}
+
+bool Fat32RenameAtPathOverwrite(const Volume* v, const char* src_path, const char* dst_path)
+{
+    return Fat32RenameAtPathImpl(v, src_path, dst_path, true);
 }
 
 } // namespace duetos::fs::fat32

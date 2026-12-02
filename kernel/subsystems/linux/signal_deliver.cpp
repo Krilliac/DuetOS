@@ -544,4 +544,27 @@ void LinuxSignalInheritForFork(const core::Process* parent, core::Process* child
     ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
 }
 
+void LinuxSignalResetForExec(core::Process* p)
+{
+    if (p == nullptr)
+        return;
+    const ::duetos::sync::IrqFlags flags = ::duetos::sync::SpinLockAcquire(g_signal_deliver_lock);
+    for (u32 i = 0; i < core::Process::kLinuxSignalCount; ++i)
+    {
+        // POSIX execve(2): caught signal handlers reset to SIG_DFL;
+        // SIG_IGN dispositions and linux_signal_mask are preserved.
+        if (p->linux_sigactions[i].handler_va != kSigIgn)
+        {
+            p->linux_sigactions[i] = core::Process::LinuxSigAction{};
+        }
+    }
+    p->linux_signal_frame_depth = 0;
+    for (u64 i = 0; i < core::Process::kLinuxSignalFrameDepth; ++i)
+    {
+        p->linux_signal_frame_va[i] = 0;
+        p->linux_signal_frame_tid[i] = 0;
+    }
+    ::duetos::sync::SpinLockRelease(g_signal_deliver_lock, flags);
+}
+
 } // namespace duetos::subsystems::linux::internal

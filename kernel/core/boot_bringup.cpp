@@ -1409,11 +1409,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     // online by here; parses ramfs-mib= from the cmdline and builds
     // the /run, /run/lock, /tmp directory skeleton.
     duetos::fs::RamVolInit(multiboot_info);
-    // Make the volume reachable from the path namespace at /run so
-    // the shell + file_route can read service files. Mount-failure
-    // is non-fatal: the direct fs::RamVol* API still works, only
-    // path-based access is unavailable.
+    // Make the volume reachable from the path namespace at /run and /tmp so
+    // the shell, file_route, and Linux/Win32 apps have a writable hierarchical
+    // RAM tier (64 MiB quota). Mount-failure is non-fatal: the direct
+    // fs::RamVol* API still works, only path-based access is unavailable.
     (void)duetos::fs::VfsMount("/run", duetos::fs::FsType::RamVol, 0);
+    (void)duetos::fs::VfsMount("/tmp", duetos::fs::FsType::RamVol, 0);
     if constexpr (duetos::core::kBootSelfTests)
     {
         duetos::core::InitcallRegisterOrPanic(duetos::core::Phase::Vfs, "vfs-selftest",
@@ -3119,6 +3120,206 @@ void PeexecDeferredTask(void*)
     SerialWrite(pid != 0 ? "  spawned (see [pe-load]/[dll-load] for import resolution)\n"
                          : "  FAIL: SpawnPeFile returned 0 (load/import error)\n");
 }
+
+char g_elfexec_path[256] = {0};
+char g_elfexec_args[512] = {0};
+
+duetos::u32 SplitElfexecArgs(char* mutable_args, const char* exec_path, const char** out_argv, duetos::u32 max_argv)
+{
+    if (out_argv == nullptr || max_argv == 0)
+        return 0;
+    duetos::u32 argc = 0;
+    out_argv[argc++] = exec_path;
+    if (mutable_args == nullptr)
+        return argc;
+
+    char* p = mutable_args;
+    while (*p != '\0' && argc < max_argv)
+    {
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (*p == '\0')
+            break;
+        char* dst = p;
+        out_argv[argc++] = dst;
+        char quote = '\0';
+        while (*p != '\0')
+        {
+            if (quote == '\0')
+            {
+                if (*p == ' ' || *p == '\t')
+                {
+                    ++p;
+                    break;
+                }
+                if (*p == '"' || *p == '\'')
+                {
+                    quote = *p++;
+                    continue;
+                }
+                if (*p == '\\' && p[1] != '\0')
+                    ++p;
+                *dst++ = *p++;
+            }
+            else
+            {
+                if (*p == quote)
+                {
+                    quote = '\0';
+                    ++p;
+                    continue;
+                }
+                if (quote == '"' && *p == '\\' && p[1] != '\0')
+                    ++p;
+                *dst++ = *p++;
+            }
+        }
+        *dst = '\0';
+    }
+    return argc;
+}
+
+void ElfexecDeferredTask(void*)
+{
+    namespace fat = duetos::fs::fat32;
+    const fat::Volume* v = nullptr;
+    for (duetos::u32 tries = 0; tries < 400; ++tries) // ~40 s @ 100 ms
+    {
+        v = fat::Fat32Volume(0);
+        if (v == nullptr)
+        {
+            duetos::fs::gpt::GptProbeAllBlockDevices();
+            fat::Fat32ProbeAllBlockDevices();
+            v = fat::Fat32Volume(0);
+        }
+        const char* sub = nullptr;
+        const auto* m_disk = duetos::fs::VfsMountResolve("/disk/0", &sub);
+        const auto* m_tmp = duetos::fs::VfsMountResolve("/tmp", &sub);
+        if (v != nullptr && m_disk != nullptr && m_disk->fs_type == duetos::fs::FsType::Fat32 && m_tmp != nullptr &&
+            m_tmp->fs_type == duetos::fs::FsType::RamVol)
+            break;
+        duetos::sched::SchedSleepTicks(10);
+    }
+
+    constexpr duetos::u64 kElfExecMaxBytes = 64u << 20; // 64 MiB
+    duetos::u8* elfexec_buf = nullptr;
+    duetos::u64 elfexec_cap = 0;
+    duetos::i64 rn = 0;
+
+    // Strip optional leading "/", "/fat/", or "/disk/0/" for FAT32 lookup.
+    const char* fat_leaf = g_elfexec_path;
+    if (fat_leaf[0] == '/' && fat_leaf[1] == 'f' && fat_leaf[2] == 'a' && fat_leaf[3] == 't' && fat_leaf[4] == '/')
+        fat_leaf += 5;
+    else if (fat_leaf[0] == '/' && fat_leaf[1] == 'd' && fat_leaf[2] == 'i' && fat_leaf[3] == 's' &&
+             fat_leaf[4] == 'k' && fat_leaf[5] == '/' && fat_leaf[6] == '0' && fat_leaf[7] == '/')
+        fat_leaf += 8;
+    while (*fat_leaf == '/')
+        ++fat_leaf;
+
+    for (duetos::u32 attempt = 0; attempt < 12 && rn <= 0; ++attempt)
+    {
+        const duetos::u32 vc = fat::Fat32VolumeCount();
+        for (duetos::u32 vi = 0; vi < vc; ++vi)
+        {
+            const fat::Volume* vol = fat::Fat32Volume(vi);
+            if (vol == nullptr)
+                continue;
+            fat::DirEntry entry;
+            if (!fat::Fat32LookupPath(vol, fat_leaf, &entry))
+                continue;
+            if ((entry.attributes & 0x10) != 0)
+                continue;
+            if (elfexec_buf == nullptr)
+            {
+                if (entry.size_bytes == 0 || entry.size_bytes > kElfExecMaxBytes)
+                {
+                    SerialWrite("[elfexec] FAIL: file too large (>64 MiB) or empty\n");
+                    return;
+                }
+                elfexec_buf = static_cast<duetos::u8*>(duetos::mm::KMalloc(entry.size_bytes));
+                if (elfexec_buf == nullptr)
+                {
+                    SerialWrite("[elfexec] FAIL: KMalloc for read buffer failed (OOM)\n");
+                    return;
+                }
+                elfexec_cap = entry.size_bytes;
+            }
+            const duetos::i64 got = fat::Fat32ReadFile(vol, &entry, elfexec_buf, elfexec_cap);
+            if (got > 0 && static_cast<duetos::u64>(got) >= entry.size_bytes)
+            {
+                rn = got;
+                break;
+            }
+        }
+        if (rn <= 0)
+        {
+            // Fall back to embedded ramfs if present (e.g. /bin/...).
+            const auto* rn_node =
+                duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), g_elfexec_path, sizeof(g_elfexec_path));
+            if (rn_node != nullptr && !duetos::fs::RamfsIsDir(rn_node))
+            {
+                const duetos::u64 rsz = duetos::fs::RamfsFileSize(rn_node);
+                if (rsz > 0 && rsz <= kElfExecMaxBytes)
+                {
+                    if (elfexec_buf != nullptr)
+                    {
+                        duetos::mm::KFree(elfexec_buf);
+                        elfexec_buf = nullptr;
+                    }
+                    elfexec_buf = static_cast<duetos::u8*>(duetos::mm::KMalloc(rsz));
+                    if (elfexec_buf != nullptr)
+                    {
+                        const duetos::u64 copied = duetos::fs::RamfsCopyFileBytes(rn_node, 0, elfexec_buf, rsz);
+                        if (copied == rsz)
+                        {
+                            rn = static_cast<duetos::i64>(copied);
+                            break;
+                        }
+                    }
+                }
+            }
+            const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
+            for (duetos::u32 h = 0; h < bdc2; ++h)
+                (void)fat::Fat32Probe(h, nullptr);
+            duetos::sched::SchedSleepTicks(10);
+        }
+    }
+
+    if (rn <= 0)
+    {
+        if (elfexec_buf != nullptr)
+            duetos::mm::KFree(elfexec_buf);
+        SerialWrite("[elfexec] FAIL: file not found / unreadable on FAT32 or ramfs\n");
+        return;
+    }
+
+    SerialWrite("[elfexec] read bytes=");
+    SerialWriteHex(static_cast<duetos::u64>(rn));
+    SerialWrite("\n");
+
+    char exec_path[256] = {0};
+    duetos::u32 ep = 0;
+    if (g_elfexec_path[0] != '/')
+        exec_path[ep++] = '/';
+    for (duetos::u32 i = 0; g_elfexec_path[i] != '\0' && ep + 1 < sizeof(exec_path); ++i)
+        exec_path[ep++] = g_elfexec_path[i];
+    exec_path[ep] = '\0';
+
+    char args_copy[sizeof(g_elfexec_args)] = {0};
+    for (duetos::u32 i = 0; i < sizeof(args_copy) - 1 && g_elfexec_args[i] != '\0'; ++i)
+        args_copy[i] = g_elfexec_args[i];
+    const char* argv_ptrs[32]{};
+    const duetos::u32 argc = SplitElfexecArgs(args_copy, exec_path, argv_ptrs, 32);
+
+    const auto pid = duetos::core::SpawnElfLinux(
+        exec_path, elfexec_buf, static_cast<duetos::u64>(rn), duetos::core::CapSetTrusted(),
+        duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetTrusted,
+        duetos::core::CapSetTrusted(), exec_path, argv_ptrs, static_cast<duetos::u64>(argc), nullptr, 0);
+    duetos::mm::KFree(elfexec_buf);
+    SerialWrite("[elfexec] spawn pid=");
+    SerialWriteHex(pid);
+    SerialWrite(pid != 0 ? "  spawned\n" : "  FAIL: SpawnElfLinux returned 0\n");
+}
 } // namespace
 
 // Desktop / Phase::Drivers bring-up: framebuffer + chrome
@@ -4437,6 +4638,77 @@ void BootBringupDesktop(duetos::uptr multiboot_info)
             // thread would stall the boot (and never see a disk). Hand
             // off to a dedicated thread that polls + spawns concurrently.
             (void)duetos::sched::SchedCreate(PeexecDeferredTask, nullptr, "peexec-deferred");
+        }
+
+        // elfexec=<PATH> (+ optional elfexec_args=<ARGS>): deferred Linux ELF
+        // boot runner used by tools/test/run-elf.sh. Mirrors peexec= above.
+        const char* ehit = find_param("elfexec=");
+        if (ehit != nullptr)
+        {
+            duetos::u32 n = 0;
+            while (n < sizeof(g_elfexec_path) - 1 && ehit[n] != '\0' && ehit[n] != ' ' && ehit[n] != '\t')
+            {
+                g_elfexec_path[n] = ehit[n];
+                ++n;
+            }
+            g_elfexec_path[n] = '\0';
+
+            g_elfexec_args[0] = '\0';
+            const char* eahit = find_param("elfexec_args=");
+            if (eahit != nullptr && *eahit != '\0')
+            {
+                duetos::u32 an = 0;
+                if (*eahit == '"')
+                {
+                    ++eahit;
+                    while (*eahit != '\0' && *eahit != '"' && an < sizeof(g_elfexec_args) - 1)
+                    {
+                        if (*eahit == '\\' && eahit[1] == '"')
+                            ++eahit;
+                        g_elfexec_args[an++] = *eahit++;
+                    }
+                }
+                else
+                {
+                    auto hex_nibble = [](char c) -> int
+                    {
+                        if (c >= '0' && c <= '9')
+                            return c - '0';
+                        if (c >= 'a' && c <= 'f')
+                            return c - 'a' + 10;
+                        if (c >= 'A' && c <= 'F')
+                            return c - 'A' + 10;
+                        return -1;
+                    };
+                    while (*eahit != '\0' && *eahit != ' ' && *eahit != '\t' && an < sizeof(g_elfexec_args) - 1)
+                    {
+                        if (eahit[0] == '%' && eahit[1] != '\0' && eahit[2] != '\0')
+                        {
+                            const int hi = hex_nibble(eahit[1]);
+                            const int lo = hex_nibble(eahit[2]);
+                            if (hi >= 0 && lo >= 0 && ((hi << 4) | lo) != 0)
+                            {
+                                g_elfexec_args[an++] = static_cast<char>((hi << 4) | lo);
+                                eahit += 3;
+                                continue;
+                            }
+                        }
+                        g_elfexec_args[an++] = *eahit++;
+                    }
+                }
+                g_elfexec_args[an] = '\0';
+            }
+
+            SerialWrite("[elfexec] boot-run path=");
+            SerialWrite(g_elfexec_path);
+            if (g_elfexec_args[0] != '\0')
+            {
+                SerialWrite(" args=\"");
+                SerialWrite(g_elfexec_args);
+                SerialWrite("\"");
+            }
+            SerialWrite(" (deferred — waiting for async storage)\n");
+            (void)duetos::sched::SchedCreate(ElfexecDeferredTask, nullptr, "elfexec-deferred");
         }
     }
 
