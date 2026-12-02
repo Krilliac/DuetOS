@@ -22,9 +22,11 @@
 #include "core/panic.h"
 #include "cpu/percpu.h"
 #include "debug/inspect.h"
+#include "fs/ext4.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/ramfs.h"
+#include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "ipc/kfile.h"
 #include "ipc/pipe_pool.h"
@@ -229,6 +231,116 @@ void PreparePrimaryUserStackTask(sched::Task* task, void* raw_context)
     sched::SchedPrepareOwnedUserStack(task, context->stack, context->reservation);
 }
 
+bool WriteUserRangeToAddressSpace(mm::AddressSpace* as, u64 user_va, const u8* src, u64 len)
+{
+    u64 off = 0;
+    while (off < len)
+    {
+        const u64 cur_va = user_va + off;
+        const u64 page_rem = mm::kPageSize - (cur_va & (mm::kPageSize - 1));
+        const u64 chunk = (len - off < page_rem) ? (len - off) : page_rem;
+        if (!mm::AddressSpaceWriteUserMemory(as, cur_va, src + off, chunk))
+            return false;
+        off += chunk;
+    }
+    return true;
+}
+
+bool StrStartsWith(const char* s, const char* prefix)
+{
+    if (s == nullptr || prefix == nullptr)
+        return false;
+    while (*prefix != '\0')
+    {
+        if (*s != *prefix)
+            return false;
+        ++s;
+        ++prefix;
+    }
+    return true;
+}
+
+bool StrEndsWith(const char* s, const char* suffix)
+{
+    if (s == nullptr || suffix == nullptr)
+        return false;
+    u64 slen = 0;
+    while (s[slen] != '\0')
+        ++slen;
+    u64 suflen = 0;
+    while (suffix[suflen] != '\0')
+        ++suflen;
+    if (suflen > slen)
+        return false;
+    for (u64 i = 0; i < suflen; ++i)
+    {
+        if (s[slen - suflen + i] != suffix[i])
+            return false;
+    }
+    return true;
+}
+
+bool ReadResolvedVfsFile(const fs::VfsNode& v, u8** out_buf, u64* out_len, u64 max_bytes)
+{
+    using fs::VfsBackend;
+    if (!fs::VfsNodeIsValid(v) || !fs::VfsNodeIsFile(v))
+        return false;
+    const u64 sz = fs::VfsNodeSize(v);
+    if (sz == 0 || sz > max_bytes)
+        return false;
+    u8* buf = static_cast<u8*>(mm::KMalloc(sz));
+    if (buf == nullptr)
+        return false;
+
+    bool ok = false;
+    if (v.backend == VfsBackend::Ramfs)
+    {
+        if (v.ramfs != nullptr && v.ramfs->file_bytes != nullptr)
+        {
+            for (u64 i = 0; i < sz; ++i)
+                buf[i] = v.ramfs->file_bytes[i];
+            ok = true;
+        }
+    }
+    else if (v.backend == VfsBackend::Fat32)
+    {
+        const fs::fat32::Volume* vol = fs::fat32::Fat32Volume(v.fat32_volume_idx);
+        if (vol != nullptr)
+        {
+            ok = (fs::fat32::Fat32ReadFile(vol, &v.fat32_entry, buf, sz) == static_cast<i64>(sz));
+        }
+    }
+    else if (v.backend == VfsBackend::RamVol)
+    {
+        ok = (fs::RamVolRead(v.ramvol_path, 0, buf, sz) == static_cast<i64>(sz));
+    }
+    else if (v.backend == VfsBackend::Ext4)
+    {
+        const fs::ext4::Volume* vol = fs::ext4::Ext4VolumeByHandle(v.ext4_block_handle);
+        if (vol != nullptr)
+        {
+            fs::ext4::InodeInfo info{};
+            u64 got = 0;
+            if (fs::ext4::Ext4ReadInode(*vol, v.ext4_inode, &info) &&
+                fs::ext4::Ext4ReadFile(*vol, info, 0, buf, sz, &got) && got == sz)
+            {
+                ok = true;
+            }
+        }
+    }
+
+    if (!ok)
+    {
+        mm::KFree(buf);
+        return false;
+    }
+    *out_buf = buf;
+    *out_len = sz;
+    return true;
+}
+
+} // namespace
+
 // Map the embedded Linux vDSO blob (one page) into `as` at
 // `base_va`, copy the blob bytes into the freshly-allocated
 // frame, and record both the base and the absolute VA of
@@ -279,7 +391,179 @@ bool MapLinuxVdso(::duetos::mm::AddressSpace* as, Process* proc, u64 base_va)
     return true;
 }
 
-} // namespace
+bool ReadLinuxElfFile(const fs::RamfsNode* root, const char* path, u8** out_buf, u64* out_len, u64 max_bytes)
+{
+    if (root == nullptr || path == nullptr || path[0] == '\0' || out_buf == nullptr || out_len == nullptr ||
+        max_bytes == 0)
+    {
+        return false;
+    }
+    *out_buf = nullptr;
+    *out_len = 0;
+
+    char normalized[256]{};
+    bool sym_loop = false;
+    if (!fs::VfsResolvePathFollowingSymlinks(root, "/", path, normalized, sizeof(normalized), true, 8, &sym_loop) ||
+        sym_loop)
+    {
+        if (!fs::VfsCanonicalizePath("/", path, normalized, sizeof(normalized)))
+            return false;
+    }
+
+    // Rewrite legacy /fat/<rest> alias to /disk/0/<rest>.
+    char candidate[256]{};
+    if (StrStartsWith(normalized, "/fat/"))
+    {
+        const char* prefix = "/disk/0/";
+        u64 w = 0;
+        for (u64 i = 0; prefix[i] != '\0' && w + 1 < sizeof(candidate); ++i)
+            candidate[w++] = prefix[i];
+        const char* rest = normalized + 5;
+        for (u64 i = 0; rest[i] != '\0' && w + 1 < sizeof(candidate); ++i)
+            candidate[w++] = rest[i];
+        candidate[w] = '\0';
+    }
+    else
+    {
+        u64 w = 0;
+        for (u64 i = 0; normalized[i] != '\0' && w + 1 < sizeof(candidate); ++i)
+            candidate[w++] = normalized[i];
+        candidate[w] = '\0';
+    }
+
+    // Primary cross-mount resolve (ramfs, RamVol /tmp & /run, /disk/<idx>, ext4).
+    const fs::VfsNode primary = fs::VfsResolve(root, candidate, sizeof(candidate));
+    if (ReadResolvedVfsFile(primary, out_buf, out_len, max_bytes))
+        return true;
+
+    // Fallback for root-mounted Linux hierarchies stored on FAT32 vol 0
+    // (e.g. /lib64/ld-linux-x86-64.so.2, /usr/bin/python3, /bin/busybox)
+    // strictly gated on /disk/0 visibility from `root` to preserve jail bounds.
+    if (!StrStartsWith(candidate, "/disk/") && fs::VfsMountVisibleFromRoot(root, "/disk/0"))
+    {
+        char disk_path[256]{};
+        const char* prefix = "/disk/0";
+        u64 w = 0;
+        for (u64 i = 0; prefix[i] != '\0' && w + 1 < sizeof(disk_path); ++i)
+            disk_path[w++] = prefix[i];
+        if (candidate[0] != '/' && w + 1 < sizeof(disk_path))
+            disk_path[w++] = '/';
+        for (u64 i = 0; candidate[i] != '\0' && w + 1 < sizeof(disk_path); ++i)
+            disk_path[w++] = candidate[i];
+        disk_path[w] = '\0';
+        const fs::VfsNode disk_node = fs::VfsResolve(root, disk_path, sizeof(disk_path));
+        if (ReadResolvedVfsFile(disk_node, out_buf, out_len, max_bytes))
+            return true;
+    }
+
+    return false;
+}
+
+bool LoadLinuxInterpElf(const fs::RamfsNode* root, const char* interp_path, u8** out_buf, u64* out_len)
+{
+    constexpr u64 kMaxInterpBytes = 8ULL << 20; // 8 MiB ceiling for ld-linux/ld-musl
+    if (ReadLinuxElfFile(root, interp_path, out_buf, out_len, kMaxInterpBytes))
+        return true;
+
+    // Multiarch fallback locations for Debian/Ubuntu/Alpine sysroots hosted on disk.
+    if (StrEndsWith(interp_path, "/ld-linux-x86-64.so.2"))
+    {
+        static constexpr const char* kGlibcLdFallbacks[] = {
+            "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/lib/ld-linux-x86-64.so.2",
+            "/usr/lib64/ld-linux-x86-64.so.2",
+        };
+        for (u64 i = 0; i < sizeof(kGlibcLdFallbacks) / sizeof(kGlibcLdFallbacks[0]); ++i)
+        {
+            if (ReadLinuxElfFile(root, kGlibcLdFallbacks[i], out_buf, out_len, kMaxInterpBytes))
+                return true;
+        }
+    }
+    else if (StrEndsWith(interp_path, "/ld-musl-x86_64.so.1"))
+    {
+        static constexpr const char* kMuslLdFallbacks[] = {
+            "/lib64/ld-musl-x86_64.so.1",
+            "/usr/lib/ld-musl-x86_64.so.1",
+        };
+        for (u64 i = 0; i < sizeof(kMuslLdFallbacks) / sizeof(kMuslLdFallbacks[0]); ++i)
+        {
+            if (ReadLinuxElfFile(root, kMuslLdFallbacks[i], out_buf, out_len, kMaxInterpBytes))
+                return true;
+        }
+    }
+    return false;
+}
+
+u64 ComputeLinuxStackPagesForBudget(u64 frame_budget)
+{
+    if (frame_budget >= 512)
+        return kElfLinuxStackPages; // 512 KiB for real Linux apps
+    if (frame_budget >= 128)
+        return 16; // 64 KiB
+    if (frame_budget >= 64)
+        return 4; // 16 KiB (synfull)
+    return 1;     // 4 KiB (tight-budget boot smokes: linux-elf-smoke, synxtest, synfs, synet)
+}
+
+u64 ComputeLinuxBrkBase(const ElfLoadResult& r)
+{
+    constexpr u64 kDefaultStaticBrkBase = 0x0000'0000'1000'0000ULL; // 256 MiB
+    constexpr u64 kBrkAlign = 0x0000'0000'0010'0000ULL;             // 1 MiB
+    constexpr u64 kUserTopExclusive = 0x0000'8000'0000'0000ULL;
+    u64 brk = kDefaultStaticBrkBase;
+    if (r.max_vaddr_end != 0 && r.max_vaddr_end < kUserTopExclusive - kBrkAlign)
+    {
+        const u64 aligned_end = (r.max_vaddr_end + (kBrkAlign - 1)) & ~(kBrkAlign - 1);
+        if (r.load_bias != 0 || aligned_end > brk)
+            brk = aligned_end;
+    }
+    return brk;
+}
+
+bool PopulateLinuxInitialStack(mm::AddressSpace* as, const ElfLoadResult& r, const char* exec_path,
+                               const char* const* argv, u64 argc, const char* const* envp, u64 envc, u64* out_rsp_init)
+{
+    if (as == nullptr || !r.ok || r.stack_top <= r.stack_va || out_rsp_init == nullptr)
+        return false;
+
+    const u64 stack_span = r.stack_top - r.stack_va;
+    constexpr u64 kMaxStageCap = 64ULL * 1024;
+    const u64 stage_cap = (stack_span < kMaxStageCap) ? stack_span : kMaxStageCap;
+    u8* stage = static_cast<u8*>(mm::KMalloc(stage_cap));
+    if (stage == nullptr)
+        return false;
+
+    ElfLinuxStackSpec spec{};
+    spec.stack_va = r.stack_va;
+    spec.stack_top = r.stack_top;
+    spec.phdr_va = r.phdr_va;
+    spec.phentsize = r.phentsize;
+    spec.phnum = r.phnum;
+    spec.interp_base = r.interp_base;
+    spec.main_entry_va = r.main_entry_va;
+    spec.clktck = 100;
+    spec.execfn = exec_path;
+    spec.argv = argv;
+    spec.argc = argc;
+    spec.envp = envp;
+    spec.envc = envc;
+    RandomFillBytes(spec.random_bytes, sizeof(spec.random_bytes));
+
+    u64 rsp_init = 0;
+    u64 bytes_used = 0;
+    const bool built = ElfBuildLinuxInitialStack(spec, stage, stage_cap, &rsp_init, &bytes_used);
+    bool written = false;
+    if (built)
+    {
+        written = WriteUserRangeToAddressSpace(as, rsp_init, stage + (stage_cap - bytes_used), bytes_used);
+    }
+    mm::KFree(stage);
+    if (!written)
+        return false;
+    *out_rsp_init = rsp_init;
+    return true;
+}
 
 u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
                  u64 frame_budget, u64 tick_budget)
@@ -299,14 +583,11 @@ u64 SpawnElfFile(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps
     {
         return 0;
     }
-    // Auto-detect Linux-ABI binaries by EI_OSABI byte at ELF
-    // offset 7. ELFOSABI_LINUX = 3. Most gcc/clang output uses
-    // ELFOSABI_SYSV = 0 (which we treat as native); only binaries
-    // explicitly marked Linux route through SpawnElfLinux so the
-    // caller's intent is preserved for ambiguous inputs. When a
-    // richer discriminator lands (PT_INTERP sniffing,
-    // `.note.ABI-tag` parsing), add it here.
-    if (elf_len > 7 && elf_bytes[7] == 3)
+    // Auto-detect Linux-ABI binaries by EI_OSABI == ELFOSABI_LINUX (3)
+    // OR the presence of a PT_INTERP dynamic linker segment (most gcc/clang
+    // Linux ELFs emit EI_OSABI == ELFOSABI_SYSV (0) with PT_INTERP).
+    char interp_probe[kElfInterpPathMax]{};
+    if ((elf_len > 7 && elf_bytes[7] == 3) || ElfReadInterp(elf_bytes, elf_len, interp_probe, sizeof(interp_probe)))
     {
         return SpawnElfLinux(name, elf_bytes, elf_len, caps, root, frame_budget, tick_budget, cap_ceiling, prepare,
                              prepare_context);
@@ -368,6 +649,15 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
                   u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, SpawnPrepareCallback prepare,
                   void* prepare_context)
 {
+    return SpawnElfLinux(name, elf_bytes, elf_len, caps, root, frame_budget, tick_budget, cap_ceiling,
+                         /*exec_path=*/nullptr, /*argv=*/nullptr, /*argc=*/0, /*envp=*/nullptr, /*envc=*/0, prepare,
+                         prepare_context);
+}
+
+u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet caps, const fs::RamfsNode* root,
+                  u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, const char* exec_path, const char* const* argv,
+                  u64 argc, const char* const* envp, u64 envc, SpawnPrepareCallback prepare, void* prepare_context)
+{
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     using namespace duetos::mm;
@@ -377,13 +667,41 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         return 0;
     }
     duetos::debug::InspectOnSpawn(name, elf_bytes, elf_len);
+
+    // If the ELF requests a dynamic linker (PT_INTERP), load the interpreter
+    // image before creating the address space so a missing ld-linux fails
+    // early and cleanly.
+    char interp_path[kElfInterpPathMax]{};
+    u8* interp_buf = nullptr;
+    u64 interp_len = 0;
+    if (ElfReadInterp(elf_bytes, elf_len, interp_path, sizeof(interp_path)))
+    {
+        if (!LoadLinuxInterpElf(root, interp_path, &interp_buf, &interp_len))
+        {
+            KLOG_WARN_S("proc/spawn", "linux ELF PT_INTERP not found", "interp", interp_path);
+            return 0;
+        }
+    }
+
     auto as_r = AddressSpaceCreate(frame_budget);
     AddressSpace* as = as_r.has_value() ? as_r.value() : nullptr;
     if (as == nullptr)
     {
+        if (interp_buf != nullptr)
+            KFree(interp_buf);
         return 0;
     }
-    const ElfLoadResult r = ElfLoad(elf_bytes, elf_len, as);
+
+    ElfLoadOptions load_opts{};
+    load_opts.stack_pages = ComputeLinuxStackPagesForBudget(frame_budget);
+    load_opts.pie_base = kElfPieDefaultBase;
+    load_opts.interp_bytes = interp_buf;
+    load_opts.interp_len = interp_len;
+    load_opts.interp_base = kElfInterpDefaultBase;
+
+    const ElfLoadResult r = ElfLoadEx(elf_bytes, elf_len, as, load_opts);
+    if (interp_buf != nullptr)
+        KFree(interp_buf);
     if (!r.ok)
     {
         AddressSpaceRelease(as);
@@ -395,35 +713,33 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         AddressSpaceRelease(as);
         return 0;
     }
-    // Flip the ABI flavor + seed Linux heap/mmap anchors. The ELF
-    // loader doesn't know which ABI the image targets; we decide
-    // here. kAbiLinux steers this task's `syscall` instructions
-    // through subsystems::linux::LinuxSyscallDispatch instead of
-    // the native int-0x80 table.
-    //
-    // brk base: well past any reasonable static ELF's highest
-    // PT_LOAD. Our smokes load at 0x400078; 256 MiB past that is
-    // plenty of headroom without poking into the 0x7fffe000
-    // stack. A future loader pass will compute this from the
-    // max p_vaddr+p_memsz; v0 hard-codes.
-    //
-    // mmap cursor: 112 TiB up — well clear of everything else
-    // in the user half.
+
+    // Flip the ABI flavor + seed Linux heap/mmap anchors.
     proc->abi_flavor = kAbiLinux;
-    proc->linux_brk_base = 0x0000'0000'1000'0000ull; // 256 MiB
+    proc->linux_brk_base = ComputeLinuxBrkBase(r);
     proc->linux_brk_current = proc->linux_brk_base;
     proc->linux_mmap_cursor = 0x0000'7000'0000'0000ull;
 
-    // vDSO base sits between brk-end and mmap_cursor — well clear
-    // of both. Fixed VA today (no ASLR for the vDSO); randomising
-    // later requires aligning to an existing ASLR slot generator
-    // to keep the rest of the layout deterministic for the smoke
-    // probes. The 0x70000000 base is far enough below the v0
-    // PE32 TEB VA (0x70000000) to avoid colliding with anything
-    // a PE32 process would expect — but PE32 spawn never gets
-    // here (this is SpawnElfLinux), so the constant is safe.
-    constexpr u64 kLinuxVdsoBase = 0x0000'0000'5000'0000ull;
-    if (!MapLinuxVdso(as, proc, kLinuxVdsoBase))
+    // Populate linux_task_name from basename of exec_path (or name).
+    const char* task_label = (exec_path != nullptr && exec_path[0] != '\0') ? exec_path : name;
+    if (task_label != nullptr)
+    {
+        const char* base = task_label;
+        for (const char* q = task_label; *q != '\0'; ++q)
+        {
+            if (*q == '/' && q[1] != '\0')
+                base = q + 1;
+        }
+        u64 w = 0;
+        while (w + 1 < Process::kLinuxTaskNameCap && base[w] != '\0')
+        {
+            proc->linux_task_name[w] = base[w];
+            ++w;
+        }
+        proc->linux_task_name[w] = '\0';
+    }
+
+    if (!MapLinuxVdso(as, proc, kLinuxVdsoBaseVa))
     {
         // Frame OOM during vDSO mapping is non-fatal — the process
         // still launches, signal delivery still works for tasks
@@ -432,58 +748,36 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         KLOG_WARN("ring3", "linux: vdso mapping failed (frame budget?)");
     }
 
-    // Populate the top of the user stack with a Linux-ABI initial
-    // layout. Musl's _start reads from rsp; the layout is
-    // (rsp -> higher addresses):
-    //
-    //   [rsp_init +  0]: argc = 0
-    //   [rsp_init +  8]: argv[0] = NULL
-    //   [rsp_init + 16]: envp[0] = NULL
-    //   [rsp_init + 24]: AT_PAGESZ  = 6
-    //   [rsp_init + 32]: page size  = 4096
-    //   [rsp_init + 40]: AT_RANDOM  = 25
-    //   [rsp_init + 48]: rand_ptr   = rsp_init + 72
-    //   [rsp_init + 56]: AT_NULL    = 0
-    //   [rsp_init + 64]: auxv end   = 0
-    //   [rsp_init + 72]: 16 bytes of xorshift-mixed rdtsc entropy
-    //   [rsp_init + 88]: 8 bytes pad (keep rsp_init 16-aligned)
-    //
-    // 96 bytes total. musl uses AT_PAGESZ for mmap bookkeeping
-    // and AT_RANDOM as a stack-cookie / pointer-mangling seed.
-    // AT_PHDR / AT_EXECFN are not supplied; musl skips what it
-    // can't find and pulls program-header info from the ELF it
-    // loaded itself (works for static binaries).
-    const PhysAddr stack_frame = AddressSpaceLookupUserFrame(as, r.stack_va);
-    if (stack_frame != kNullFrame)
-    {
-        auto* stack_direct = static_cast<u8*>(PhysToVirt(stack_frame));
-        const u64 off = mm::kPageSize - 96;
-        for (u64 i = 0; i < 96; ++i)
-            stack_direct[off + i] = 0;
-        const u64 rsp_init = r.stack_top - 96;
+    // Populate full SysV AMD64 initial stack (argc, argv[], NULL, envp[],
+    // NULL, auxv: AT_PHDR..AT_EXECFN, AT_NULL, AT_RANDOM).
+    const char* eff_exec_path = (exec_path != nullptr && exec_path[0] != '\0')
+                                    ? exec_path
+                                    : ((name != nullptr && name[0] != '\0') ? name : "/linux");
+    const char* default_argv[1] = {eff_exec_path};
+    const char* const* eff_argv = (argc > 0 && argv != nullptr) ? argv : default_argv;
+    const u64 eff_argc = (argc > 0 && argv != nullptr) ? argc : 1;
 
-        auto put_u64 = [&](u64 at, u64 v)
-        {
-            for (u64 i = 0; i < 8; ++i)
-                stack_direct[off + at + i] = static_cast<u8>(v >> (i * 8));
-        };
-        // argc / argv[0] / envp[0] already zeroed.
-        // Aux vector.
-        put_u64(24, 6);             // AT_PAGESZ
-        put_u64(32, 4096);          // page size
-        put_u64(40, 25);            // AT_RANDOM
-        put_u64(48, rsp_init + 72); // pointer (user VA) to random block
-        put_u64(56, 0);             // AT_NULL
-        put_u64(64, 0);             // terminator value
-        // Fill the 16-byte AT_RANDOM block from the kernel
-        // entropy pool. Linux userland libc (glibc, musl)
-        // consumes these bytes for stack-cookie + pointer
-        // obfuscation at startup, so real entropy here gives
-        // a ported userland the same hardening it expects on
-        // bare Linux.
-        duetos::core::RandomFillBytes(stack_direct + off + 72, 16);
-        proc->user_rsp_init = rsp_init;
+    static constexpr const char* kDefaultLinuxEnvp[] = {
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+        "HOME=/root",
+        "TERM=xterm-256color",
+        "LANG=C.UTF-8",
+    };
+    const char* const* eff_envp = envp;
+    u64 eff_envc = envc;
+    if (envp == nullptr && envc == 0 && frame_budget >= 128)
+    {
+        eff_envp = kDefaultLinuxEnvp;
+        eff_envc = sizeof(kDefaultLinuxEnvp) / sizeof(kDefaultLinuxEnvp[0]);
     }
+
+    u64 rsp_init = 0;
+    if (!PopulateLinuxInitialStack(as, r, eff_exec_path, eff_argv, eff_argc, eff_envp, eff_envc, &rsp_init))
+    {
+        ProcessRelease(proc);
+        return 0;
+    }
+    proc->user_rsp_init = rsp_init;
 
     if (prepare != nullptr && !prepare(proc, prepare_context))
     {
@@ -501,6 +795,11 @@ u64 SpawnElfLinux(const char* name, const u8* elf_bytes, u64 elf_len, CapSet cap
         SerialWriteHex(r.entry_va);
         SerialWrite(" stack_top=");
         SerialWriteHex(r.stack_top);
+        if (r.interp_base != 0)
+        {
+            SerialWrite(" interp_base=");
+            SerialWriteHex(r.interp_base);
+        }
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;

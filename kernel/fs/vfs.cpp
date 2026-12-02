@@ -1,6 +1,8 @@
 #include "fs/vfs.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
 #include "fs/mount.h"
 #include "fs/tmpfs.h"
 #include "log/klog.h"
@@ -612,6 +614,46 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
         const MountEntry* me = VfsMountResolveVisible(root, path, path_max, &sub);
         if (me != nullptr && sub != nullptr)
         {
+            if (me->fs_type == FsType::RamVol)
+            {
+                // Multi-mount RamVol resolution (/run, /tmp, ...): build the
+                // in-volume absolute path from the matched mount_point + sub.
+                char abspath[sizeof(out.ramvol_path)];
+                u32 w = 0;
+                const char* mp = me->mount_point;
+                while (mp[w] != '\0' && w + 1 < sizeof(abspath))
+                {
+                    abspath[w] = mp[w];
+                    ++w;
+                }
+                if (mp[w] == '\0')
+                {
+                    bool sub_fit = true;
+                    if (!(sub[0] == '/' && sub[1] == '\0'))
+                    {
+                        u32 s = 0;
+                        while (sub[s] != '\0' && w + 1 < sizeof(abspath))
+                        {
+                            abspath[w++] = sub[s++];
+                        }
+                        sub_fit = (sub[s] == '\0');
+                    }
+                    abspath[w] = '\0';
+                    if (sub_fit && RamVolStat(abspath, nullptr, nullptr, nullptr))
+                    {
+                        out.backend = VfsBackend::RamVol;
+                        out.ramfs = nullptr;
+                        out.fat32_volume_idx = 0;
+                        for (u32 i = 0; i <= w; ++i)
+                        {
+                            out.ramvol_path[i] = abspath[i];
+                        }
+                        return out;
+                    }
+                }
+                out.backend = VfsBackend::Invalid;
+                return out;
+            }
             const VfsBackendOps* ops = VfsBackendForFsType(me->fs_type);
             if (ops != nullptr && ops->lookup != nullptr)
             {
@@ -637,6 +679,202 @@ VfsNode VfsResolve(const RamfsNode* root, const char* path, u64 path_max)
     out.backend = VfsBackend::Ramfs;
     out.ramfs = n;
     return out;
+}
+
+bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, const char* raw_path,
+                                     char* resolved_path_out, u64 resolved_path_cap, bool follow_final, u32 max_depth,
+                                     bool* out_loop)
+{
+    if (out_loop != nullptr)
+    {
+        *out_loop = false;
+    }
+    if (root == nullptr || raw_path == nullptr || resolved_path_out == nullptr || resolved_path_cap < 2)
+    {
+        return false;
+    }
+    if (max_depth == 0 || max_depth > 8)
+    {
+        max_depth = 8;
+    }
+
+    char cur[256];
+    if (!VfsCanonicalizePath(cwd, raw_path, cur, sizeof(cur)))
+    {
+        return false;
+    }
+
+    auto probe_symlink = [&](const char* candidate, char* target_out, u64 target_cap) -> bool
+    {
+        const char* sub = nullptr;
+        const MountEntry* me = VfsMountResolveVisible(root, candidate, 256, &sub);
+        if (me == nullptr || sub == nullptr)
+        {
+            return false;
+        }
+        if (me->fs_type == FsType::RamVol)
+        {
+            return RamVolReadlink(candidate, target_out, target_cap) >= 0;
+        }
+        if (me->fs_type == FsType::DuetFs)
+        {
+            const auto dev = duetfs::DeviceForMountHandle(me->block_handle);
+            if (dev.read == nullptr)
+            {
+                return false;
+            }
+            u64 sub_len = 0;
+            while (sub[sub_len] != '\0' && sub_len < 256)
+            {
+                ++sub_len;
+            }
+            duetfs::LookupResult res{};
+            if (duetfs_lookup(&dev, reinterpret_cast<const u8*>(sub), sub_len + 1, &res) != duetfs::kStatusOk)
+            {
+                return false;
+            }
+            if (res.kind != duetfs::kKindSymlink)
+            {
+                return false;
+            }
+            usize copied = 0;
+            if (duetfs_readlink(&dev, res.node_id, target_out, target_cap - 1, &copied) != duetfs::kStatusOk)
+            {
+                return false;
+            }
+            if (copied >= target_cap)
+            {
+                copied = target_cap - 1;
+            }
+            target_out[copied] = '\0';
+            return true;
+        }
+        return false;
+    };
+
+    u32 hops = 0;
+    while (true)
+    {
+        bool expanded = false;
+        u64 cur_len = 0;
+        while (cur[cur_len] != '\0' && cur_len < sizeof(cur))
+        {
+            ++cur_len;
+        }
+        // Walk each component prefix of `cur` (starting after leading '/').
+        u64 pos = 1;
+        while (pos < cur_len)
+        {
+            while (pos < cur_len && cur[pos] != '/')
+            {
+                ++pos;
+            }
+            const bool is_final = (pos == cur_len);
+            if (is_final && !follow_final)
+            {
+                break;
+            }
+            char prefix[256];
+            for (u64 k = 0; k < pos; ++k)
+            {
+                prefix[k] = cur[k];
+            }
+            prefix[pos] = '\0';
+
+            char target[256];
+            if (probe_symlink(prefix, target, sizeof(target)))
+            {
+                if (hops >= max_depth)
+                {
+                    if (out_loop != nullptr)
+                    {
+                        *out_loop = true;
+                    }
+                    return false;
+                }
+                ++hops;
+
+                // Determine parent directory of `prefix` for relative symlink targets.
+                char parent[256];
+                u64 last_slash = 0;
+                for (u64 k = 0; k < pos; ++k)
+                {
+                    if (prefix[k] == '/')
+                    {
+                        last_slash = k;
+                    }
+                }
+                if (last_slash == 0)
+                {
+                    parent[0] = '/';
+                    parent[1] = '\0';
+                }
+                else
+                {
+                    for (u64 k = 0; k < last_slash; ++k)
+                    {
+                        parent[k] = prefix[k];
+                    }
+                    parent[last_slash] = '\0';
+                }
+
+                // Combine target + remaining suffix of `cur`.
+                char combined[512];
+                u64 ci = 0;
+                for (u64 k = 0; target[k] != '\0' && ci + 1 < sizeof(combined); ++k)
+                {
+                    combined[ci++] = target[k];
+                }
+                for (u64 k = pos; k < cur_len && ci + 1 < sizeof(combined); ++k)
+                {
+                    combined[ci++] = cur[k];
+                }
+                if (ci + 1 >= sizeof(combined))
+                {
+                    return false;
+                }
+                combined[ci] = '\0';
+
+                char next[256];
+                if (!VfsCanonicalizePath((target[0] == '/') ? "/" : parent, combined, next, sizeof(next)))
+                {
+                    return false;
+                }
+                u64 ni = 0;
+                while (next[ni] != '\0' && ni + 1 < sizeof(cur))
+                {
+                    cur[ni] = next[ni];
+                    ++ni;
+                }
+                cur[ni] = '\0';
+                expanded = true;
+                break;
+            }
+            if (pos < cur_len && cur[pos] == '/')
+            {
+                ++pos;
+            }
+        }
+        if (!expanded)
+        {
+            break;
+        }
+    }
+
+    u64 final_len = 0;
+    while (cur[final_len] != '\0')
+    {
+        ++final_len;
+    }
+    if (final_len + 1 > resolved_path_cap)
+    {
+        return false;
+    }
+    for (u64 i = 0; i <= final_len; ++i)
+    {
+        resolved_path_out[i] = cur[i];
+    }
+    return true;
 }
 
 namespace

@@ -245,6 +245,28 @@ bool RamVolUnlink(const char* path);
 /// non-empty.
 bool RamVolRmdir(const char* path);
 
+/// Atomically rename/move a RamVol node from `src_path` to `dst_path`.
+/// If `dst_path` already exists:
+///   - refuses if `src` or `dst` is sealed, or if one is a directory and the
+///     other is not, or if `dst` is a non-empty directory.
+///   - otherwise atomically replaces `dst` under `g_ram_lock` (POSIX rename
+///     overwrite semantics).
+/// Returns true on success.
+bool RamVolRename(const char* src_path, const char* dst_path);
+
+/// Create a symbolic link at `path` pointing at `target` (stored verbatim).
+/// Fails if `path` already exists, parent is missing/not a directory, or
+/// `target` is empty / > 1023 bytes.
+bool RamVolSymlink(const char* path, const char* target);
+
+/// Read a RamVol symlink target into `out` (NUL-terminated; truncated to
+/// `out_cap - 1`). Returns byte length copied (excluding NUL) on success,
+/// or -1 if missing / not a symlink / bad arguments.
+i64 RamVolReadlink(const char* path, char* out, u64 out_cap);
+
+/// True iff `path` exists in RamVol and is a symbolic link.
+bool RamVolIsSymlink(const char* path);
+
 /// One-way seal: the file becomes permanently immutable (the
 /// "Static" mode). False if missing or a directory. Idempotent.
 bool RamVolSeal(const char* path);

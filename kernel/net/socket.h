@@ -66,16 +66,22 @@ inline constexpr u32 kSocketPoolCap = 256;
 inline constexpr u32 kSocketUdpRxQueueCap = 8;      // per-socket RX queue depth
 inline constexpr u32 kSocketDgramPayloadCap = 1500; // standard MTU
 
+inline constexpr u16 kSocketDomainUnix = 1;
 inline constexpr u16 kSocketDomainInet = 2;
 inline constexpr u32 kSocketTypeStream = 1;
 inline constexpr u32 kSocketTypeDgram = 2;
+inline constexpr u32 kSocketUnixPathCap = 108;
+
+using SocketPollWakeFn = void (*)();
+void SocketRegisterPollWakeCallback(SocketPollWakeFn fn);
 
 struct SocketDgram
 {
     Ipv4Address src_ip;
     u16 src_port;
-    u16 _pad;
+    u16 src_unix_path_len;
     u32 len;
+    char src_unix_path[kSocketUnixPathCap];
     u8 payload[kSocketDgramPayloadCap];
 };
 
@@ -86,7 +92,7 @@ struct Socket
     u8 _pad0[2];
     u32 refs;        // dup() bumps; close() drops
     u32 pins;        // transient operation pins; never exposed to userland
-    u16 family;      // AF_INET only in v0
+    u16 family;      // AF_INET or AF_UNIX
     u16 type;        // SOCK_DGRAM or SOCK_STREAM
     u32 iface_index; // selected interface slot (new sockets default to slot 0)
     // Owning userland PID, stamped by the SYS_SOCKET_OP handler on
@@ -104,6 +110,20 @@ struct Socket
     u16 peer_port;
     Ipv4Address local_ip;
     Ipv4Address peer_ip;
+
+    // AF_UNIX endpoint state (supports both filesystem paths and abstract
+    // namespace paths starting with NUL via explicit unix_path_len).
+    u32 unix_path_len;
+    i32 unix_peer_idx;
+    char unix_path[kSocketUnixPathCap];
+
+    // Socket option state (SO_REUSEADDR, TCP_NODELAY, SO_ERROR, SO_SNDBUF, SO_RCVBUF).
+    bool opt_reuseaddr;
+    bool opt_tcp_nodelay;
+    u8 _pad_opt[2];
+    i32 last_error;
+    u32 opt_sndbuf;
+    u32 opt_rcvbuf;
 
     // UDP RX queue (ring of inbound datagrams).
     u32 udp_head;
@@ -189,6 +209,40 @@ bool SocketIsConnected(u32 idx);
 bool SocketReadShutdown(u32 idx);
 bool SocketDgramReady(u32 idx);
 u16 SocketTypeOf(u32 idx);
+u16 SocketFamilyOf(u32 idx);
+bool SocketHasPendingAccept(u32 idx);
+bool SocketStreamReadReady(u32 idx);
+bool SocketStreamWriteReady(u32 idx);
+bool SocketPeerClosed(u32 idx);
+i32 SocketUnixPeerOf(u32 idx);
+i32 SocketFindUnixBound(const char* path, u32 path_len, u16 type);
+
+/// Create a connected AF_UNIX socketpair (SOCK_STREAM or SOCK_DGRAM).
+bool SocketPairUnix(u16 type, i32* out_a, i32* out_b);
+
+/// Bind / connect / send on AF_UNIX sockets.
+bool SocketBindUnix(u32 idx, const char* path, u32 path_len);
+bool SocketConnectUnix(u32 idx, const char* path, u32 path_len);
+i64 SocketSendUnixDgram(u32 idx, const char* dst_path, u32 dst_path_len, const u8* data, u32 len);
+void SocketGetUnixLocal(u32 idx, char* out, u32 cap, u32* out_len);
+void SocketGetUnixPeer(u32 idx, char* out, u32 cap, u32* out_len);
+
+/// Extended DGRAM recv (optional nonblocking and AF_UNIX source path).
+i64 SocketRecvDgramEx(u32 idx, u8* out, u32 cap, u32* out_len, Ipv4Address* out_src_ip, u16* out_src_port,
+                      char* out_unix_path, u32* out_unix_path_len, bool nonblocking);
+
+/// Non-blocking stream send/recv (returns -11 / -EAGAIN when would block).
+i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len);
+i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap);
+
+/// Socket option getters/setters.
+void SocketSetReuseAddr(u32 idx, bool enable);
+bool SocketGetReuseAddr(u32 idx);
+void SocketSetTcpNodelay(u32 idx, bool enable);
+bool SocketGetTcpNodelay(u32 idx);
+i32 SocketConsumeError(u32 idx);
+void SocketSetBufSizes(u32 idx, bool is_send, u32 bytes);
+u32 SocketGetBufSizes(u32 idx, bool is_send);
 
 /// Bind the socket to a local port. UDP: claims the port in the
 /// shared port table. TCP: records the port + ip; the TCB is built

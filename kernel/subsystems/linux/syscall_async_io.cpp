@@ -1020,8 +1020,10 @@ u32 LinuxFdEpollReady(const core::LinuxFdAcquired& acquired, u32 interest_mask, 
     case 6: // socket
         if ((interest_mask & kEPOLLIN) && SocketFdReadReady(slot.first_cluster))
             ready |= kEPOLLIN;
-        if (interest_mask & kEPOLLOUT) // sockets never block writes in v0 (saturating)
+        if ((interest_mask & kEPOLLOUT) && SocketFdWriteReady(slot.first_cluster))
             ready |= kEPOLLOUT;
+        if (SocketFdHangup(slot.first_cluster))
+            ready |= kEPOLLHUP;
         break;
     case 7: // timerfd
     {

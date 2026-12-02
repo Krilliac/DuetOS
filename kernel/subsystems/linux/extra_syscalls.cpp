@@ -56,32 +56,84 @@ namespace duetos::subsystems::linux::internal
 namespace
 {
 
-constexpr u32 kMemfdPoolCap = 8;
-constexpr u32 kMemfdMaxPages = 256; // 1 MiB / memfd cap
+constexpr u32 kMemfdPoolCap = 32;
+constexpr u32 kMemfdMaxPages = 1024; // 4 MiB / memfd cap (matches kMaxBorrowedRangePages)
+constexpr u32 kMemfdMapCap = 64;
 
 constexpr u64 kPage = 4096ull;
 
 // memfd: anonymous memory backed by physical frames. Creates land
-// in this pool; mmap on the fd installs borrowed PTEs into the
-// caller's AS via the same machinery shm uses.
+// in this pool; MAP_SHARED mmap on the fd installs borrowed PTEs
+// into the caller's AS via AddressSpaceMapBorrowedRange and pins
+// the backing frame vector immutable while map_count > 0.
 struct Memfd
 {
     bool in_use;
     u8 _pad[3];
     u32 refs;
     u32 page_count;
-    u32 _pad2;
+    u32 map_count;
     u64 size_bytes;
     mm::PhysAddr* frames; // KMalloc'd page_count entries
     char name[32];
 };
 
+struct MemfdSharedMap
+{
+    bool in_use;
+    bool publishing;
+    u8 _pad[2];
+    u32 memfd_idx;
+    u32 page_offset;
+    u32 page_count;
+    u64 base_va;
+    core::Process* owner;
+};
+
 Memfd g_memfd_pool[kMemfdPoolCap];
+MemfdSharedMap g_memfd_maps[kMemfdMapCap];
 constinit sync::SpinLock g_memfd_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 
+void MemfdReapExitedOwners()
+{
+    struct ReapItem
+    {
+        u32 memfd_idx;
+        core::Process* owner;
+    };
+    ReapItem items[kMemfdMapCap]{};
+    u32 item_count = 0;
+
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            MemfdSharedMap& entry = g_memfd_maps[i];
+            if (!entry.in_use || entry.publishing || entry.owner == nullptr)
+                continue;
+            if (core::ProcessLifecycleLoad(entry.owner) != core::ProcessLifecycleState::Exited)
+                continue;
+            const u32 midx = entry.memfd_idx;
+            items[item_count].memfd_idx = midx;
+            items[item_count].owner = entry.owner;
+            ++item_count;
+            if (midx < kMemfdPoolCap && g_memfd_pool[midx].map_count > 0)
+                --g_memfd_pool[midx].map_count;
+            entry = {};
+        }
+    }
+
+    for (u32 i = 0; i < item_count; ++i)
+    {
+        MemfdRelease(items[i].memfd_idx);
+        core::ProcessRelease(items[i].owner);
+    }
+}
+
 i32 MemfdAlloc(const char* name, u64 page_count)
 {
+    MemfdReapExitedOwners();
     if (page_count == 0)
         page_count = 1;
     if (page_count > kMemfdMaxPages)
@@ -98,6 +150,7 @@ i32 MemfdAlloc(const char* name, u64 page_count)
             m.in_use = true;
             m.refs = 1;
             m.page_count = 0;
+            m.map_count = 0;
             m.size_bytes = 0;
             m.frames = nullptr;
             for (u32 j = 0; j < sizeof(m.name); ++j)
@@ -181,6 +234,7 @@ void MemfdRelease(u32 idx)
             count = m.page_count;
             m.frames = nullptr;
             m.page_count = 0;
+            m.map_count = 0;
             m.size_bytes = 0;
             m.in_use = false;
         }
@@ -191,6 +245,364 @@ void MemfdRelease(u32 idx)
             mm::FreeFrame(frames[i]);
         mm::KFree(frames);
     }
+}
+
+bool MemfdSnapshotFrames(u32 idx, u64* out_frames, u32 max_pages, u32* out_page_count, u64* out_size)
+{
+    if (idx >= kMemfdPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    const Memfd& m = g_memfd_pool[idx];
+    if (!m.in_use || m.frames == nullptr)
+        return false;
+    if (out_page_count != nullptr)
+        *out_page_count = m.page_count;
+    if (out_size != nullptr)
+        *out_size = m.size_bytes;
+    if (out_frames != nullptr)
+    {
+        const u32 n = (m.page_count < max_pages) ? m.page_count : max_pages;
+        for (u32 i = 0; i < n; ++i)
+            out_frames[i] = m.frames[i];
+    }
+    return true;
+}
+
+u64 MemfdSize(u32 idx)
+{
+    if (idx >= kMemfdPoolCap)
+        return 0;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    const Memfd& m = g_memfd_pool[idx];
+    return m.in_use ? m.size_bytes : 0;
+}
+
+bool MemfdResize(u32 idx, u64 new_size)
+{
+    MemfdReapExitedOwners();
+    if (idx >= kMemfdPoolCap)
+        return false;
+    const u64 needed_pages_u64 = (new_size == 0) ? 1ull : ((new_size + kPage - 1) / kPage);
+    if (needed_pages_u64 > kMemfdMaxPages)
+        return false;
+    const u32 needed_pages = static_cast<u32>(needed_pages_u64);
+
+    u32 old_pages = 0;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.frames == nullptr)
+            return false;
+        if (needed_pages <= m.page_count)
+        {
+            if (new_size < m.size_bytes)
+            {
+                u64 pos = new_size;
+                while (pos < m.size_bytes)
+                {
+                    const u32 pg = static_cast<u32>(pos / kPage);
+                    if (pg >= m.page_count)
+                        break;
+                    const u64 pg_off = pos % kPage;
+                    u64 chunk = kPage - pg_off;
+                    if (chunk > m.size_bytes - pos)
+                        chunk = m.size_bytes - pos;
+                    auto* dst = reinterpret_cast<u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
+                    for (u64 b = 0; b < chunk; ++b)
+                        dst[b] = 0;
+                    pos += chunk;
+                }
+            }
+            m.size_bytes = new_size;
+            return true;
+        }
+        if (m.map_count > 0)
+            return false; // Frame vector is pinned immutable while borrowed mappings exist.
+        old_pages = m.page_count;
+        ++m.refs; // Pin slot across unlocked frame allocation.
+    }
+
+    auto* new_frames = static_cast<mm::PhysAddr*>(mm::KMalloc(sizeof(mm::PhysAddr) * needed_pages));
+    if (new_frames == nullptr)
+    {
+        MemfdRelease(idx);
+        return false;
+    }
+    const u32 extra = needed_pages - old_pages;
+    for (u32 i = 0; i < extra; ++i)
+    {
+        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+        if (f == mm::kNullFrame)
+        {
+            for (u32 q = 0; q < i; ++q)
+                mm::FreeFrame(new_frames[old_pages + q]);
+            mm::KFree(new_frames);
+            MemfdRelease(idx);
+            return false;
+        }
+        volatile u8* page = reinterpret_cast<u8*>(mm::PhysToVirt(f));
+        for (u32 b = 0; b < kPage; ++b)
+            page[b] = 0;
+        new_frames[old_pages + i] = f;
+    }
+
+    mm::PhysAddr* old_frames = nullptr;
+    bool ok = false;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        Memfd& m = g_memfd_pool[idx];
+        if (m.in_use && m.frames != nullptr && m.page_count == old_pages && m.map_count == 0)
+        {
+            for (u32 i = 0; i < old_pages; ++i)
+                new_frames[i] = m.frames[i];
+            old_frames = m.frames;
+            m.frames = new_frames;
+            m.page_count = needed_pages;
+            m.size_bytes = new_size;
+            ok = true;
+        }
+    }
+    if (!ok)
+    {
+        for (u32 i = 0; i < extra; ++i)
+            mm::FreeFrame(new_frames[old_pages + i]);
+        mm::KFree(new_frames);
+    }
+    else if (old_frames != nullptr)
+    {
+        mm::KFree(old_frames);
+    }
+    MemfdRelease(idx);
+    return ok;
+}
+
+i64 MemfdRead(u32 idx, u64 offset, void* dst, u64 len)
+{
+    if (idx >= kMemfdPoolCap || dst == nullptr)
+        return kEBADF;
+    if (len == 0)
+        return 0;
+    sync::SpinLockGuard guard(g_memfd_lock);
+    const Memfd& m = g_memfd_pool[idx];
+    if (!m.in_use || m.frames == nullptr)
+        return kEBADF;
+    if (offset >= m.size_bytes)
+        return 0;
+    u64 remain = m.size_bytes - offset;
+    if (remain > len)
+        remain = len;
+    u8* out = static_cast<u8*>(dst);
+    u64 copied = 0;
+    while (copied < remain)
+    {
+        const u64 pos = offset + copied;
+        const u32 pg = static_cast<u32>(pos / kPage);
+        if (pg >= m.page_count)
+            break;
+        const u64 pg_off = pos % kPage;
+        u64 chunk = kPage - pg_off;
+        if (chunk > remain - copied)
+            chunk = remain - copied;
+        const auto* src = reinterpret_cast<const u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
+        for (u64 b = 0; b < chunk; ++b)
+            out[copied + b] = src[b];
+        copied += chunk;
+    }
+    return static_cast<i64>(copied);
+}
+
+i64 MemfdWrite(u32 idx, u64 offset, const void* src, u64 len)
+{
+    if (idx >= kMemfdPoolCap || src == nullptr)
+        return kEBADF;
+    if (len == 0)
+        return 0;
+    if (offset > ~u64{0} - len)
+        return kEFBIG;
+    const u64 end_pos = offset + len;
+    if (end_pos > static_cast<u64>(kMemfdMaxPages) * kPage)
+        return kEFBIG;
+
+    // Grow backing pages if the write extends beyond the current allocation.
+    bool need_grow = false;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        const Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.frames == nullptr)
+            return kEBADF;
+        if (end_pos > static_cast<u64>(m.page_count) * kPage)
+            need_grow = true;
+    }
+    if (need_grow && !MemfdResize(idx, end_pos))
+        return kENOSPC;
+
+    sync::SpinLockGuard guard(g_memfd_lock);
+    Memfd& m = g_memfd_pool[idx];
+    if (!m.in_use || m.frames == nullptr)
+        return kEBADF;
+    if (end_pos > static_cast<u64>(m.page_count) * kPage)
+        return kENOSPC;
+    const auto* in = static_cast<const u8*>(src);
+    u64 written = 0;
+    while (written < len)
+    {
+        const u64 pos = offset + written;
+        const u32 pg = static_cast<u32>(pos / kPage);
+        if (pg >= m.page_count)
+            break;
+        const u64 pg_off = pos % kPage;
+        u64 chunk = kPage - pg_off;
+        if (chunk > len - written)
+            chunk = len - written;
+        auto* dst = reinterpret_cast<u8*>(mm::PhysToVirt(m.frames[pg])) + pg_off;
+        for (u64 b = 0; b < chunk; ++b)
+            dst[b] = in[written + b];
+        written += chunk;
+    }
+    if (offset + written > m.size_bytes)
+        m.size_bytes = offset + written;
+    return static_cast<i64>(written);
+}
+
+i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags)
+{
+    MemfdReapExitedOwners();
+    if (p == nullptr || p->as == nullptr || idx >= kMemfdPoolCap || aligned_len == 0)
+        return kEINVAL;
+    if ((file_off & (kPage - 1)) != 0 || (aligned_len & (kPage - 1)) != 0)
+        return kEINVAL;
+    const u64 page_off_u64 = file_off / kPage;
+    const u64 page_count_u64 = aligned_len / kPage;
+    if (page_count_u64 == 0 || page_count_u64 > mm::kMaxBorrowedRangePages || page_off_u64 > kMemfdMaxPages ||
+        page_count_u64 > kMemfdMaxPages - page_off_u64)
+    {
+        return kENOMEM;
+    }
+    const u32 page_off = static_cast<u32>(page_off_u64);
+    const u32 page_count = static_cast<u32>(page_count_u64);
+
+    // Ensure backing frames exist up to file_off + aligned_len before pinning.
+    bool need_grow = false;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        const Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.frames == nullptr)
+            return kEBADF;
+        if (page_off + page_count > m.page_count)
+            need_grow = true;
+    }
+    if (need_grow && !MemfdResize(idx, static_cast<u64>(page_off + page_count) * kPage))
+        return kENOMEM;
+
+    i32 map_slot = -1;
+    const mm::PhysAddr* frames_slice = nullptr;
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        Memfd& m = g_memfd_pool[idx];
+        if (!m.in_use || m.frames == nullptr || page_off + page_count > m.page_count)
+            return kENOMEM;
+        for (u32 i = 0; i < kMemfdMapCap; ++i)
+        {
+            if (!g_memfd_maps[i].in_use)
+            {
+                map_slot = static_cast<i32>(i);
+                g_memfd_maps[i].in_use = true;
+                g_memfd_maps[i].publishing = true;
+                g_memfd_maps[i].memfd_idx = idx;
+                g_memfd_maps[i].page_offset = page_off;
+                g_memfd_maps[i].page_count = page_count;
+                g_memfd_maps[i].base_va = base;
+                g_memfd_maps[i].owner = p;
+                break;
+            }
+        }
+        if (map_slot < 0)
+            return kENOMEM;
+        ++m.refs;
+        ++m.map_count;
+        frames_slice = m.frames + page_off;
+    }
+
+    core::ProcessRetain(p);
+    if (!mm::AddressSpaceMapBorrowedRange(p->as, base, frames_slice, page_count, pte_flags))
+    {
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            g_memfd_maps[map_slot] = {};
+            if (g_memfd_pool[idx].map_count > 0)
+                --g_memfd_pool[idx].map_count;
+        }
+        MemfdRelease(idx);
+        core::ProcessRelease(p);
+        return kENOMEM;
+    }
+
+    {
+        sync::SpinLockGuard guard(g_memfd_lock);
+        g_memfd_maps[map_slot].publishing = false;
+    }
+    return 0;
+}
+
+u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len)
+{
+    MemfdReapExitedOwners();
+    if (p == nullptr || p->as == nullptr || aligned_len == 0)
+        return 0;
+    const u64 req_end = addr + aligned_len;
+    u64 unmapped_pages = 0;
+
+    for (;;)
+    {
+        MemfdSharedMap claimed{};
+        const mm::PhysAddr* frames_slice = nullptr;
+        bool found_full = false;
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            for (u32 i = 0; i < kMemfdMapCap; ++i)
+            {
+                MemfdSharedMap& entry = g_memfd_maps[i];
+                if (!entry.in_use || entry.publishing || entry.owner != p)
+                    continue;
+                const u64 entry_end = entry.base_va + static_cast<u64>(entry.page_count) * kPage;
+                if (entry.base_va >= addr && entry_end <= req_end)
+                {
+                    claimed = entry;
+                    entry = {};
+                    if (claimed.memfd_idx < kMemfdPoolCap)
+                    {
+                        const Memfd& m = g_memfd_pool[claimed.memfd_idx];
+                        if (m.in_use && m.frames != nullptr && claimed.page_offset + claimed.page_count <= m.page_count)
+                            frames_slice = m.frames + claimed.page_offset;
+                    }
+                    found_full = true;
+                    break;
+                }
+            }
+        }
+        if (!found_full)
+            break;
+
+        bool unmapped = false;
+        if (frames_slice != nullptr)
+            unmapped =
+                mm::AddressSpaceUnmapBorrowedRangeExpected(p->as, claimed.base_va, frames_slice, claimed.page_count);
+        if (!unmapped)
+        {
+            for (u32 pg = 0; pg < claimed.page_count; ++pg)
+                (void)mm::AddressSpaceUnmapBorrowedPage(p->as, claimed.base_va + static_cast<u64>(pg) * kPage);
+        }
+        unmapped_pages += claimed.page_count;
+        {
+            sync::SpinLockGuard guard(g_memfd_lock);
+            if (claimed.memfd_idx < kMemfdPoolCap && g_memfd_pool[claimed.memfd_idx].map_count > 0)
+                --g_memfd_pool[claimed.memfd_idx].map_count;
+        }
+        MemfdRelease(claimed.memfd_idx);
+        core::ProcessRelease(claimed.owner);
+    }
+
+    return unmapped_pages;
 }
 
 i64 DoMemfdCreate(u64 user_name, u64 flags)
@@ -296,65 +708,123 @@ struct __attribute__((packed)) Statx
 };
 static_assert(sizeof(Statx) == 256, "Statx size drift");
 
+void Stat144ToStatx(const u8* sbuf, Statx* out)
+{
+    auto get_u64 = [&](u64 off) -> u64
+    {
+        u64 v = 0;
+        for (u64 i = 0; i < 8; ++i)
+            v |= static_cast<u64>(sbuf[off + i]) << (i * 8);
+        return v;
+    };
+    auto get_u32 = [&](u64 off) -> u32
+    {
+        u32 v = 0;
+        for (u64 i = 0; i < 4; ++i)
+            v |= static_cast<u32>(sbuf[off + i]) << (i * 8);
+        return v;
+    };
+    for (u64 i = 0; i < sizeof(*out); ++i)
+        reinterpret_cast<u8*>(out)[i] = 0;
+    out->stx_mask = 0x07ff; // STATX_BASIC_STATS
+    out->stx_blksize = static_cast<u32>(get_u64(56));
+    out->stx_nlink = static_cast<u32>(get_u64(16));
+    out->stx_mode = static_cast<u16>(get_u32(24));
+    out->stx_ino = get_u64(8);
+    out->stx_size = get_u64(48);
+    out->stx_blocks = get_u64(64);
+    const u64 rdev = get_u64(40);
+    out->stx_rdev_major = static_cast<u32>((rdev >> 8) & 0xFFFu);
+    out->stx_rdev_minor = static_cast<u32>(rdev & 0xFFu);
+    const u64 dev = get_u64(0);
+    out->stx_dev_major = static_cast<u32>((dev >> 8) & 0xFFFu);
+    out->stx_dev_minor = static_cast<u32>(dev & 0xFFu);
+}
+
 } // namespace
 
 i64 DoStatx(u64 dirfd, u64 user_path, u64 flags, u64 mask, u64 user_buf)
 {
     (void)mask; // we always populate STATX_BASIC_STATS
-    const i64 sdir = static_cast<i64>(dirfd);
-    if (sdir != kAtFdCwd)
-        return kEBADF;
+    constexpr u64 kAtSymlinkNofollow = 0x100;
     constexpr u64 kAtEmptyPath = 0x1000;
-    char path[64] = {};
-    if (user_path != 0 && (flags & kAtEmptyPath) == 0)
-    {
-        const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-        if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
-            return kEFAULT;
-        if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-            return kENAMETOOLONG;
-    }
+    const i64 sdir = static_cast<i64>(static_cast<i32>(dirfd));
     core::Process* p = core::CurrentProcess();
     if (p == nullptr)
         return kEPERM;
-    Statx out;
-    for (u64 i = 0; i < sizeof(out); ++i)
-        reinterpret_cast<u8*>(&out)[i] = 0;
-    out.stx_blksize = 4096;
-    out.stx_nlink = 1;
-    out.stx_dev_major = 0;
-    out.stx_dev_minor = 0;
-    // STATX_BASIC_STATS = 0x07ff
-    out.stx_mask = 0x07ff;
-    if (path[0] != '\0')
+
+    bool empty_path = (user_path == 0);
+    if (!empty_path && (flags & kAtEmptyPath) != 0)
+    {
+        char probe = '\0';
+        if (!mm::CopyFromUser(&probe, reinterpret_cast<const void*>(user_path), 1))
+            return kEFAULT;
+        empty_path = (probe == '\0');
+    }
+
+    Statx out{};
+    if (empty_path)
+    {
+        if (sdir == kAtFdCwd)
+        {
+            out.stx_mask = 0x07ff;
+            out.stx_blksize = 4096;
+            out.stx_nlink = 1;
+            out.stx_mode = 0x41ED;
+            out.stx_ino = 1;
+        }
+        else
+        {
+            if (sdir < 0 || sdir >= 16)
+                return kEBADF;
+            const u64 masked_fd = util::MaskedIndex(static_cast<u64>(sdir), 16);
+            core::LinuxFdAcquired acquired{};
+            if (!core::LinuxFdAcquire(p, static_cast<u32>(masked_fd), 0, &acquired))
+                return kEBADF;
+            u8 sbuf[144];
+            const bool ok = LinuxFillStatFromSnapshot(p, acquired.snapshot, sbuf);
+            core::LinuxFdAcquiredRelease(&acquired);
+            if (!ok)
+                return kEBADF;
+            Stat144ToStatx(sbuf, &out);
+        }
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &out, sizeof(out)))
+            return kEFAULT;
+        return 0;
+    }
+
+    const bool follow_final = (flags & kAtSymlinkNofollow) == 0;
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, sdir, user_path, canon, follow_final);
+    if (path_rc < 0)
+        return path_rc;
+
+    const bool is_virtual = (canon[0] == '/' && canon[1] == 'd' && canon[2] == 'e' && canon[3] == 'v' &&
+                             (canon[4] == '\0' || canon[4] == '/')) ||
+                            (canon[0] == '/' && canon[1] == 'p' && canon[2] == 'r' && canon[3] == 'o' &&
+                             canon[4] == 'c' && (canon[5] == '\0' || canon[5] == '/'));
+    if (!is_virtual)
     {
         if (!core::ProcessHasCap(p, core::kCapFsRead))
         {
             core::RecordSandboxDenial(core::kCapFsRead);
             return kEACCES;
         }
-        if (!fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
-            return kENOENT;
-        const auto* v = fs::fat32::Fat32Volume(0);
-        if (v == nullptr)
-            return kENOENT;
-        fs::fat32::DirEntry e;
-        const char* leaf = StripFatPrefix(path);
-        if (!fs::fat32::Fat32LookupPath(v, leaf, &e))
-            return kENOENT;
-        out.stx_ino = e.first_cluster;
-        out.stx_size = e.size_bytes;
-        out.stx_blocks = (e.size_bytes + 511) / 512;
-        out.stx_mode = (e.attributes & 0x10) ? 0x41ED  // S_IFDIR | 0755
-                                             : 0x81A4; // S_IFREG | 0644
+        const bool tmp_or_run = (canon[0] == '/' && canon[1] == 't' && canon[2] == 'm' && canon[3] == 'p' &&
+                                 (canon[4] == '\0' || canon[4] == '/')) ||
+                                (canon[0] == '/' && canon[1] == 'r' && canon[2] == 'u' && canon[3] == 'n' &&
+                                 (canon[4] == '\0' || canon[4] == '/'));
+        if (!tmp_or_run && !fs::VfsMountVisibleFromRoot(p->root, "/disk/0"))
+        {
+            // Still allow explicit visible mounts or ramfs via LinuxStatCanonicalPath.
+        }
     }
-    else
-    {
-        // AT_EMPTY_PATH or empty path → fstat-equivalent on dirfd
-        // (only AT_FDCWD here, so report the caller's CWD as a dir).
-        out.stx_mode = 0x41ED;
-        out.stx_ino = 1;
-    }
+
+    u8 sbuf[144];
+    const i64 stat_rc = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (stat_rc < 0)
+        return stat_rc;
+    Stat144ToStatx(sbuf, &out);
     if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), &out, sizeof(out)))
         return kEFAULT;
     return 0;
@@ -744,7 +1214,7 @@ i64 DoCloseRange(u64 first, u64 last, u64 flags)
 namespace
 {
 
-// struct statfs — 120 bytes on x86_64.
+// struct statfs — 120 bytes on x86_64 (f_fsid is __kernel_fsid_t = int[2] = 8 bytes).
 struct __attribute__((packed)) Statfs
 {
     u64 f_type;
@@ -754,18 +1224,13 @@ struct __attribute__((packed)) Statfs
     u64 f_bavail;
     u64 f_files;
     u64 f_ffree;
-    u64 f_fsid_a;
-    u64 f_fsid_b;
+    u32 f_fsid[2];
     u64 f_namelen;
     u64 f_frsize;
     u64 f_flags;
     u64 _spare[4];
 };
-// Size is whatever the packed layout produces — the kernel-side
-// struct only has to be big enough for the fields the caller
-// reads. Don't static_assert on byte count: the freestanding
-// build's __attribute__((packed)) doesn't always compose with u64
-// member packing the same way the userland sysroot does.
+static_assert(sizeof(Statfs) == 120, "Linux x86_64 struct statfs is 120 bytes");
 
 void FillStatfs(Statfs& s)
 {

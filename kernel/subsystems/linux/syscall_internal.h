@@ -42,16 +42,23 @@ inline constexpr i64 kEMFILE = -24;
 inline constexpr i64 kEAGAIN = -11;
 inline constexpr i64 kEEXIST = -17;
 inline constexpr i64 kEFBIG = -27;
+inline constexpr i64 kENOSPC = -28;
 inline constexpr i64 kENOTEMPTY = -39;
 inline constexpr i64 kEOVERFLOW = -75;
 inline constexpr i64 kEOPNOTSUPP = -95;
 inline constexpr i64 kESTALE = -116;
 inline constexpr i64 kENOTTY = -25;
 inline constexpr i64 kESPIPE = -29;
+inline constexpr i64 kEROFS = -30;
+inline constexpr i64 kEPIPE = -32;
 inline constexpr i64 kERANGE = -34;
 inline constexpr i64 kENAMETOOLONG = -36;
 inline constexpr i64 kENOSYS = -38;
+inline constexpr i64 kELOOP = -40;
 inline constexpr i64 kEIDRM = -43;
+inline constexpr i64 kENOTSOCK = -88;
+inline constexpr i64 kECONNREFUSED = -111;
+inline constexpr i64 kEINPROGRESS = -115;
 
 // SysV IPC identifiers retain Linux's positive signed-int ABI while binding a
 // public id to one exact static-pool incarnation. All three v0 pools have eight
@@ -264,7 +271,35 @@ inline constexpr u64 kAtRemoveDir = 0x200;
 bool HasDotDotSegment(const char* p);
 const char* StripFatPrefix(const char* p);
 bool CopyAndStripFatPath(u64 user_path, char (&kbuf)[64], const char*& out_leaf);
+bool CopyAndStripFatPath(u64 user_path, char (&kbuf)[256], const char*& out_leaf);
+i64 CopyAndCanonicalizeLinuxPath(core::Process* p, u64 user_path, char (&out)[256], bool follow_final_symlink = true);
+i64 CopyAndCanonicalizeLinuxPathAt(core::Process* p, i64 dirfd, u64 user_path, char (&out)[256],
+                                   bool follow_final_symlink = true);
 i64 AtFdCwdOnly(i64 dirfd);
+
+// Linux VFS + virtual (/dev/*, /proc/*) cross-TU helpers (defined in
+// syscall_file.cpp, consumed by syscall_io.cpp, syscall_mm.cpp,
+// extra_syscalls.cpp, syscall_fs_mut.cpp, and syscall_misc.cpp).
+i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap);
+i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& snap, u64 offset, void* kernel_dst,
+                             u64 len);
+i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, const void* kernel_src, u64 len);
+bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144);
+i64 LinuxStatCanonicalPath(core::Process* p, const char* canon_path, bool follow_final_symlink, u8* out_stat_144);
+
+// Memfd backing helpers (defined in extra_syscalls.cpp, consumed by
+// syscall_mm.cpp for MAP_SHARED/MAP_PRIVATE, syscall_io.cpp for read/write,
+// and syscall_fs_mut.cpp for ftruncate).
+bool MemfdSnapshotFrames(u32 idx, u64* out_frames, u32 max_pages, u32* out_page_count, u64* out_size);
+bool MemfdResize(u32 idx, u64 new_size);
+i64 MemfdRead(u32 idx, u64 offset, void* dst, u64 len);
+i64 MemfdWrite(u32 idx, u64 offset, const void* src, u64 len);
+u64 MemfdSize(u32 idx);
+i64 MemfdMapShared(core::Process* p, u32 idx, u64 base, u64 aligned_len, u64 file_off, u64 pte_flags);
+u64 MemfdUnmapRange(core::Process* p, u64 addr, u64 aligned_len);
+
+// Global Linux poll/epoll/select wake hub (defined in pidfd_splice.cpp).
+void LinuxPollEventWake();
 
 // FS-mutating handlers (syscall_fs_mut.cpp). truncate / ftruncate
 // / unlink / mkdir / rmdir route through the FAT32 *AtPath

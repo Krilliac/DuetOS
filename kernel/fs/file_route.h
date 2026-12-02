@@ -171,11 +171,17 @@ bool UnlinkForProcess(::duetos::core::Process* proc, const char* path);
 /// success.
 bool RenameForProcess(::duetos::core::Process* proc, const char* src, const char* dst);
 
-/// Create a directory at `path`. v0 routes DuetFS paths (via the
-/// VFS mount registry) through `duetfs_create_path` with kind = dir;
-/// non-DuetFS paths fail (ramfs is read-only, FAT32 directory
-/// creation hasn't landed). Returns true on success.
+/// Create a directory at `path`. Routes visible DuetFS, RamVol (/run, /tmp),
+/// and FAT32 mounts. Returns true on success.
 bool MkdirForProcess(::duetos::core::Process* proc, const char* path);
+
+/// Remove an empty directory at `path`. Routes visible RamVol (/run, /tmp),
+/// FAT32, and DuetFS mounts. Returns true on success.
+bool RmdirForProcess(::duetos::core::Process* proc, const char* path);
+
+/// Truncate/extend a regular file at `path` to `new_size` bytes. Routes
+/// visible RamVol (/run, /tmp) and FAT32 mounts. Returns true on success.
+bool TruncateForProcess(::duetos::core::Process* proc, const char* path, u64 new_size);
 
 /// Create a symbolic link at `path` pointing at `target`. DuetFS-
 /// only in v0 — other backends return false. The target is stored

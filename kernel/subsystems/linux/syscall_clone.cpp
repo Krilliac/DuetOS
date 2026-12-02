@@ -53,29 +53,92 @@
 namespace duetos::subsystems::linux::internal
 {
 
+// Defined in syscall_misc.cpp — avoids modifying shared syscall_internal.h.
+void LinuxRegisterClearChildTid(u64 tid, core::Process* proc, u64 user_tid_ptr);
+
 namespace
 {
 
 // Hot subset of the Linux clone flag bits we discriminate on.
-// CLONE_VM (0x100) + CLONE_THREAD (0x10000) are required;
-// CLONE_PARENT_SETTID (0x100000) toggles the *ptid write-back.
 constexpr u64 kCloneVm = 0x00000100;
 constexpr u64 kCloneFs = 0x00000200;
 constexpr u64 kCloneFiles = 0x00000400;
 constexpr u64 kCloneSighand = 0x00000800;
 constexpr u64 kCloneThread = 0x00010000;
+constexpr u64 kCloneSettls = 0x00080000;
 constexpr u64 kCloneParentSettid = 0x00100000;
+constexpr u64 kCloneChildCleartid = 0x00200000;
+constexpr u64 kCloneChildSettid = 0x01000000;
 
-// Heap-allocated descriptor handed from DoClone to the kernel-
-// side entry function. The entry function reads it, frees it,
-// and iretq's into ring 3 — there is no kernel-side return path
-// to free it on, so the entry function MUST free before iretq
-// (matching Ring3ThreadEntry's contract).
+constexpr u64 kUserHalfMaxExclusive = 0x0000800000000000ULL;
+
+u64 ReadMsrFsBase()
+{
+    constexpr u32 kMsrFsBase = 0xC0000100;
+    u32 lo = 0;
+    u32 hi = 0;
+    asm volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(kMsrFsBase));
+    return (static_cast<u64>(hi) << 32) | static_cast<u64>(lo);
+}
+
+arch::ForkUserFrame CaptureForkFrame(const arch::TrapFrame* parent_tf, u64 child_rsp, u64 fs_base, u64 gs_base)
+{
+    arch::ForkUserFrame f{};
+    f.rax = 0; // fork()/clone() returns 0 in child
+    f.rbx = parent_tf->rbx;
+    f.rcx = parent_tf->rcx;
+    f.rdx = parent_tf->rdx;
+    f.rsi = parent_tf->rsi;
+    f.rdi = parent_tf->rdi;
+    f.rbp = parent_tf->rbp;
+    f.r8 = parent_tf->r8;
+    f.r9 = parent_tf->r9;
+    f.r10 = parent_tf->r10;
+    f.r11 = parent_tf->r11;
+    f.r12 = parent_tf->r12;
+    f.r13 = parent_tf->r13;
+    f.r14 = parent_tf->r14;
+    f.r15 = parent_tf->r15;
+    f.rip = parent_tf->rip;
+    f.rsp = child_rsp;
+    f.rflags = parent_tf->rflags;
+    f.fs_base = fs_base;
+    f.gs_base = gs_base;
+    return f;
+}
+
+bool WriteU32ToAddressSpace(mm::AddressSpace* as, u64 user_va, u32 value)
+{
+    if (as == nullptr || user_va == 0 || user_va >= kUserHalfMaxExclusive - sizeof(value))
+        return false;
+    u8 bytes[4];
+    bytes[0] = static_cast<u8>(value & 0xFFu);
+    bytes[1] = static_cast<u8>((value >> 8) & 0xFFu);
+    bytes[2] = static_cast<u8>((value >> 16) & 0xFFu);
+    bytes[3] = static_cast<u8>((value >> 24) & 0xFFu);
+    u64 off = 0;
+    while (off < sizeof(bytes))
+    {
+        const u64 cur_va = user_va + off;
+        const u64 page_rem = mm::kPageSize - (cur_va & (mm::kPageSize - 1));
+        const u64 chunk = (sizeof(bytes) - off < page_rem) ? (sizeof(bytes) - off) : page_rem;
+        if (!mm::AddressSpaceWriteUserMemory(as, cur_va, bytes + off, chunk))
+            return false;
+        off += chunk;
+    }
+    return true;
+}
+
+// Heap-allocated descriptor handed from DoFork / DoClone to the
+// kernel-side entry function. The entry function copies it onto its
+// kernel stack, frees it, and iretq's into ring 3 — there is no
+// kernel-side return path to free it on, so the entry function MUST
+// free before iretq (matching Ring3ThreadEntry's contract).
 struct LinuxCloneDesc
 {
-    u64 user_rip; // parent's saved rip (instruction after int 0x80)
-    u64 user_rsp; // caller-supplied child_stack
-    u64 user_gs_base;
+    arch::ForkUserFrame frame;
+    u64 clear_child_tid_va; // non-zero iff CLONE_CHILD_CLEARTID
+    u64 child_settid_va;    // non-zero iff CLONE_CHILD_SETTID (thread clone)
 };
 
 [[noreturn]] void LinuxCloneEntry(void* arg)
@@ -110,28 +173,35 @@ struct LinuxCloneDesc
     LinuxCloneDesc d = *static_cast<LinuxCloneDesc*>(arg);
     mm::KFree(arg);
 
+    const u64 my_tid = sched::CurrentTaskId();
+    core::Process* my_proc = core::CurrentProcess();
+    if (d.child_settid_va != 0)
+    {
+        const u32 tid_u32 = static_cast<u32>(my_tid);
+        (void)mm::CopyToUser(reinterpret_cast<void*>(d.child_settid_va), &tid_u32, sizeof(tid_u32));
+    }
+    if (d.clear_child_tid_va != 0 && my_proc != nullptr)
+    {
+        LinuxRegisterClearChildTid(my_tid, my_proc, d.clear_child_tid_va);
+    }
+
     arch::SerialWrite("[linux/clone] task tid=");
-    arch::SerialWriteHex(sched::CurrentTaskId());
+    arch::SerialWriteHex(my_tid);
     arch::SerialWrite(" entering ring 3 rip=");
-    arch::SerialWriteHex(d.user_rip);
+    arch::SerialWriteHex(d.frame.rip);
     arch::SerialWrite(" rsp=");
-    arch::SerialWriteHex(d.user_rsp);
+    arch::SerialWriteHex(d.frame.rsp);
     arch::SerialWrite("\n");
 
-    // EnterUserModeThread zeroes every GPR before iretq except
-    // rcx (which it loads from the 4th arg). For Linux clone
-    // the child must see rax = 0; EnterUserModeThread's
-    // xor eax,eax already gives us that. We pass 0 for the
-    // rcx arg — Linux syscall ABI doesn't preserve registers
-    // across a syscall boundary, so the child sees a clean
-    // register file (matches glibc's clone wrapper, which
-    // restores any state it needs from the user stack).
-    arch::EnterUserModeThread(d.user_rip, d.user_rsp, d.user_gs_base, /*user_rcx=*/0);
+    // Restore full user register snapshot (all 15 GPRs with rax=0,
+    // sanitized RFLAGS, MSR_FS_BASE, MSR_GS_BASE) so both fork()
+    // children and clone() threads preserve callee-saved GPRs and TLS.
+    arch::EnterUserModeForkFrame(&d.frame);
 }
 
 } // namespace
 
-i64 DoFork()
+i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
 {
     using ::duetos::core::Process;
     Process* parent = core::CurrentProcess();
@@ -164,6 +234,22 @@ i64 DoFork()
     if (parent_tf == nullptr || !LinuxIsCanonicalUserVa(parent_tf->rip) || !LinuxIsCanonicalUserVa(parent_tf->rsp))
         return kEINVAL;
 
+    u64 effective_rsp = parent_tf->rsp;
+    if (child_stack != 0)
+    {
+        if (!LinuxValidateCloneStack(child_stack))
+            return kEINVAL;
+        effective_rsp = child_stack;
+    }
+
+    u64 child_fs_base = ReadMsrFsBase();
+    if ((clone_flags & kCloneSettls) != 0)
+    {
+        if (tls >= kUserHalfMaxExclusive)
+            return kEINVAL;
+        child_fs_base = tls;
+    }
+
     // Allocate child AS as a deep copy of the parent. Pages are
     // duplicated frame-by-frame with parent PTE flags preserved
     // (W^X stays intact). No COW yet — sub-GAP.
@@ -173,8 +259,7 @@ i64 DoFork()
         return kENOMEM;
 
     // Build the child Process. Inherit caps, root, code_va,
-    // stack_va, tick_budget. fd table + win32 handle tables
-    // start fresh — fd inheritance + CLOEXEC handling deferred.
+    // stack_va, tick_budget, CWD, vDSO, brk, mmap cursor, signals, and fds.
     Process* child = core::ProcessCreate(parent->name, child_as, child_caps, parent->root, parent->user_code_va,
                                          parent->user_stack_va, child_tick_budget, child_ceiling);
     if (child == nullptr)
@@ -186,6 +271,22 @@ i64 DoFork()
     child->user_gs_base = parent->user_gs_base;
     child->linux_brk_base = parent->linux_brk_base;
     child->linux_brk_current = parent->linux_brk_current;
+    // Preserve Linux vDSO metadata — AddressSpaceFork already duplicated the
+    // vDSO page at the identical VA in child_as.
+    child->linux_vdso_base = parent->linux_vdso_base;
+    child->linux_vdso_rt_sigreturn_va = parent->linux_vdso_rt_sigreturn_va;
+    child->linux_vdso_clock_gettime_va = parent->linux_vdso_clock_gettime_va;
+    child->linux_vdso_gettimeofday_va = parent->linux_vdso_gettimeofday_va;
+    child->linux_vdso_time_va = parent->linux_vdso_time_va;
+    child->linux_vdso_getcpu_va = parent->linux_vdso_getcpu_va;
+    // Preserve parent's Linux CWD coherently through the leaf-lock helpers.
+    core::LinuxCwdSnapshot cwd_snap{};
+    if (core::ProcessSnapshotLinuxCwd(parent, &cwd_snap) && cwd_snap.length > 0)
+    {
+        (void)core::ProcessReplaceLinuxCwd(child, cwd_snap.path, cwd_snap.length);
+    }
+    for (u64 i = 0; i < Process::kLinuxTaskNameCap; ++i)
+        child->linux_task_name[i] = parent->linux_task_name[i];
     // The parent may have sibling tasks claiming automatic VM/Section ranges.
     // Snapshot atomically; the child is still unpublished and may be assigned
     // directly.
@@ -208,10 +309,17 @@ i64 DoFork()
         core::ProcessRelease(child);
         return kENOMEM;
     }
-    // Hand a LinuxCloneDesc to the existing LinuxCloneEntry —
-    // it iretq's into ring-3 with rax = 0 (EnterUserModeThread's
-    // built-in scrub), exactly the contract Linux fork wants for
-    // the child.
+
+    // Honor CLONE_CHILD_SETTID into child_as before publication so glibc's
+    // fork() wrapper observes its updated child TID on first instruction.
+    if ((clone_flags & kCloneChildSettid) != 0 && ctid_user != 0 && LinuxIsCanonicalUserVa(ctid_user))
+    {
+        (void)WriteU32ToAddressSpace(child_as, ctid_user, static_cast<u32>(child->pid));
+    }
+
+    // Hand a full ForkUserFrame snapshot to LinuxCloneEntry so the child
+    // resumes with all callee-saved GPRs, RFLAGS, and MSR_FS_BASE intact and
+    // rax = 0.
     auto* desc = static_cast<LinuxCloneDesc*>(mm::KMalloc(sizeof(LinuxCloneDesc)));
     if (desc == nullptr)
     {
@@ -225,9 +333,11 @@ i64 DoFork()
     // ProcessCreate / SchedCreateInternal / AddressSpaceCreate.
     // See wiki/tooling/Coding-Standards.md (kmalloc zero-init).
     memset(desc, 0, sizeof(LinuxCloneDesc));
-    desc->user_rip = parent_tf->rip;
-    desc->user_rsp = parent_tf->rsp;
-    desc->user_gs_base = parent->user_gs_base;
+    desc->frame = CaptureForkFrame(parent_tf, effective_rsp, child_fs_base, parent->user_gs_base);
+    if ((clone_flags & kCloneChildCleartid) != 0 && ctid_user != 0 && LinuxIsCanonicalUserVa(ctid_user))
+    {
+        desc->clear_child_tid_va = ctid_user;
+    }
 
     // Reserve the durable parent-owned row before SchedCreateUser can publish
     // the child on another CPU. Capacity and RLIMIT_NPROC are fail-closed. If
@@ -251,6 +361,12 @@ i64 DoFork()
         return kENOMEM;
     }
 
+    if ((clone_flags & kCloneParentSettid) != 0 && ptid_user != 0)
+    {
+        const u32 pid_u32 = static_cast<u32>(child_pid);
+        (void)mm::CopyToUser(reinterpret_cast<void*>(ptid_user), &pid_u32, sizeof(pid_u32));
+    }
+
     arch::SerialWrite("[linux/fork] parent pid=");
     arch::SerialWriteHex(parent->pid);
     arch::SerialWrite(" -> child pid=");
@@ -259,11 +375,14 @@ i64 DoFork()
     return static_cast<i64>(child_pid);
 }
 
+i64 DoFork()
+{
+    return DoFork(0, 0, 0, 0, 0);
+}
+
 i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
 {
     using ::duetos::core::Process;
-    (void)ctid_user; // CLONE_CHILD_CLEARTID + futex wake-on-exit not wired in v0
-    (void)tls;       // CLONE_SETTLS not wired in v0 (no per-task fs_base ledger)
 
     Process* proc = core::CurrentProcess();
     if (proc == nullptr)
@@ -289,16 +408,12 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
             return kEINVAL;
     }
 
-    // CLONE_THREAD-not-set is the fork-style call: new AS, new
-    // process. DoFork already does that — route there. We
-    // discard ptid_user / child_stack / tls in the fork path
-    // (DoFork inherits the parent's values); a future slice can
-    // honour CLONE_PARENT_SETTID and the child_stack remap.
+    // CLONE_THREAD-not-set is the fork-style call (including glibc's
+    // fork() which passes SIGCHLD|CLONE_CHILD_SETTID|CLONE_CHILD_CLEARTID):
+    // new AS, new process. Route through DoFork honoring ptid/ctid/tls/stack.
     if ((flags & (kCloneThread | kCloneVm)) != (kCloneThread | kCloneVm))
     {
-        (void)ptid_user;
-        (void)child_stack;
-        return DoFork();
+        return DoFork(flags, child_stack, ptid_user, ctid_user, tls);
     }
     if (!LinuxValidateCloneStack(child_stack))
         return kEINVAL; // must be non-zero, 16-byte aligned, and canonical user VA
@@ -306,6 +421,15 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     // per-process live-task ceiling atomically under g_sched_lock.
     if (__atomic_load_n(&proc->linux_rlimit_nproc_cur, __ATOMIC_ACQUIRE) == 0)
         return kEAGAIN;
+
+    // Validate CLONE_SETTLS canonical user VA before creating any task.
+    u64 child_fs_base = ReadMsrFsBase();
+    if ((flags & kCloneSettls) != 0)
+    {
+        if (tls >= kUserHalfMaxExclusive)
+            return kEINVAL;
+        child_fs_base = tls;
+    }
 
     // Parent's saved rip lives on the syscall trap frame.
     // SchedFindUserTrapFrame returns the outermost user→kernel
@@ -322,9 +446,15 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     // Zero-init — KMalloc returns poisoned bytes (see
     // wiki/tooling/Coding-Standards.md).
     memset(desc, 0, sizeof(LinuxCloneDesc));
-    desc->user_rip = parent_tf->rip;
-    desc->user_rsp = child_stack;
-    desc->user_gs_base = proc->user_gs_base;
+    desc->frame = CaptureForkFrame(parent_tf, child_stack, child_fs_base, proc->user_gs_base);
+    if ((flags & kCloneChildCleartid) != 0 && ctid_user != 0 && LinuxIsCanonicalUserVa(ctid_user))
+    {
+        desc->clear_child_tid_va = ctid_user;
+    }
+    if ((flags & kCloneChildSettid) != 0 && ctid_user != 0 && LinuxIsCanonicalUserVa(ctid_user))
+    {
+        desc->child_settid_va = ctid_user;
+    }
 
     // Retain the process — the new Task shares the AS + caps +
     // handles. The scheduler's reaper drops the refcount when
@@ -352,12 +482,15 @@ i64 DoClone(u64 flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 tls)
     if ((flags & kCloneParentSettid) != 0 && ptid_user != 0)
     {
         u32 tid_u32 = static_cast<u32>(child_tid);
-        // ptid writeback failure is intentionally dropped — see the
-        // comment immediately above. A return-with-error here would
-        // leak the just-created child thread; the caller can still
-        // discover the tid through the syscall's positive return
-        // value (clone() returns the child tid to the parent).
         (void)mm::CopyToUser(reinterpret_cast<void*>(ptid_user), &tid_u32, sizeof(tid_u32));
+    }
+    // CLONE_CHILD_SETTID — also write from parent so the parent immediately
+    // observes *ctid even before the child task is scheduled (child entry
+    // performs the same idempotent write before iretq).
+    if ((flags & kCloneChildSettid) != 0 && ctid_user != 0 && ctid_user != ptid_user)
+    {
+        u32 tid_u32 = static_cast<u32>(child_tid);
+        (void)mm::CopyToUser(reinterpret_cast<void*>(ctid_user), &tid_u32, sizeof(tid_u32));
     }
 
     arch::SerialWrite("[linux/clone] parent pid=");

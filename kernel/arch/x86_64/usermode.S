@@ -361,5 +361,86 @@ EnterUserMode32:
     ud2
 .size EnterUserMode32, . - EnterUserMode32
 
+/* EnterUserModeForkFrame: enter ring 3 restoring a full ForkUserFrame
+ * (all 15 GPRs, sanitized RFLAGS, MSR_FS_BASE, MSR_GS_BASE, RIP, RSP).
+ * Used by Linux fork() and clone() so child processes/threads preserve
+ * callee-saved GPRs (rbx, rbp, r12-r15) and TLS (MSR_FS_BASE) across
+ * the syscall return while observing rax = 0.
+ *
+ *   rdi = const ForkUserFrame* frame (on caller's kernel stack)
+ *
+ * Offsets match `struct ForkUserFrame` static_asserts in usermode.h:
+ *   0x00..0x70: rax, rbx, rcx, rdx, rsi, rdi, rbp, r8..r15
+ *   0x78: rip, 0x80: rsp, 0x88: rflags, 0x90: fs_base, 0x98: gs_base
+ */
+.global EnterUserModeForkFrame
+.type EnterUserModeForkFrame, @function
+EnterUserModeForkFrame:
+    endbr64
+    /* Entry rsp%16==8; one push brings rsp%16==0 for the SysV call. */
+    push    rdi
+    call    SchedUserBootstrapComplete
+    pop     rdi
+
+    cli
+    swapgs
+
+    mov     ax, 0x33                /* kUserDataSelector */
+    mov     ds, ax
+    mov     es, ax
+    mov     fs, ax
+    mov     gs, ax
+
+    /* Restore user FS_BASE (Linux TLS) when non-zero. */
+    mov     rdx, [rdi + 0x90]
+    test    rdx, rdx
+    jz      1f
+    mov     rax, rdx
+    shr     rdx, 32
+    mov     ecx, 0xC0000100         /* MSR_FS_BASE */
+    wrmsr
+1:
+    /* Restore user GS_BASE when non-zero. */
+    mov     rdx, [rdi + 0x98]
+    test    rdx, rdx
+    jz      2f
+    mov     rax, rdx
+    shr     rdx, 32
+    mov     ecx, 0xC0000101         /* MSR_GS_BASE */
+    wrmsr
+2:
+    /* Build iretq frame with sanitized user RFLAGS (arithmetic + DF only,
+     * IF=1 + reserved bit 1 forced on; IOPL/TF/NT/AC/RF/VM stripped). */
+    push    0x33                    /* SS = kUserDataSelector */
+    push    qword ptr [rdi + 0x80]  /* user RSP */
+    mov     rax, [rdi + 0x88]       /* RFLAGS */
+    and     rax, 0x0CD5
+    or      rax, 0x0202
+    push    rax
+    push    0x2B                    /* CS = kUserCodeSelector */
+    push    qword ptr [rdi + 0x78]  /* user RIP */
+
+    /* Restore all 15 GPRs from the frame; load rdi last. */
+    mov     rax, [rdi + 0x00]
+    mov     rbx, [rdi + 0x08]
+    mov     rcx, [rdi + 0x10]
+    mov     rdx, [rdi + 0x18]
+    mov     rsi, [rdi + 0x20]
+    mov     rbp, [rdi + 0x30]
+    mov     r8,  [rdi + 0x38]
+    mov     r9,  [rdi + 0x40]
+    mov     r10, [rdi + 0x48]
+    mov     r11, [rdi + 0x50]
+    mov     r12, [rdi + 0x58]
+    mov     r13, [rdi + 0x60]
+    mov     r14, [rdi + 0x68]
+    mov     r15, [rdi + 0x70]
+    mov     rdi, [rdi + 0x28]
+
+    iretq
+
+    ud2
+.size EnterUserModeForkFrame, . - EnterUserModeForkFrame
+
 /* NX stack — silence lld's PT_GNU_STACK warning. */
 .section .note.GNU-stack, "", @progbits

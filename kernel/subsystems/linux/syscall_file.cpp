@@ -1,20 +1,18 @@
 /*
  * DuetOS — Linux ABI: file-table handlers.
  *
- * Sibling TU of syscall.cpp. Houses open / close / stat / fstat
- * / lstat / access / openat / newfstatat.
+ * Sibling TU of syscall.cpp. Houses open / openat / openat2 / creat /
+ * close / stat / fstat / lstat / newfstatat / access plus shared VFS
+ * and virtual (/dev and /proc) read/write/stat/readlink helpers used
+ * by syscall_io.cpp, syscall_mm.cpp, extra_syscalls.cpp, and
+ * syscall_misc.cpp.
  *
- * v0 backs every open file by an entry in core::Process::linux_fds
- * (16-slot table). open snapshots the FAT32 directory entry into
- * the slot at first use; close clears the slot. stat / fstat /
- * lstat fill a 144-byte Linux struct stat from the entry; lstat
- * aliases stat (no symlinks). openat / newfstatat enforce the
- * AT_FDCWD-only restriction via AtFdCwdOnly — per-fd directory
- * state is a future slice.
- *
- * Read / write / lseek / pread / pwrite / readv / writev /
- * fsync / ioctl live in their own io slice; this file is purely
- * the slot-table + metadata surface.
+ * Every open file is backed by core::Process::linux_fds (16-slot
+ * table) with explicit generation-checked receipts (LinuxFdPrepare /
+ * LinuxFdBindLowest / LinuxFdAcquire / LinuxFdUnbind). Path buffers
+ * are 256 bytes and canonicalized root-jailed with bounded symlink
+ * resolution across RamVol (/tmp, /run), FAT32 (/disk/N and legacy
+ * vol-0 fallback), DuetFS, Ramfs, and virtual /dev + /proc namespaces.
  */
 
 #include "subsystems/linux/syscall_internal.h"
@@ -24,23 +22,62 @@
 #include "subsystems/linux/syscall_pipe.h"
 #include "subsystems/linux/syscall_socket.h"
 
+#include "acpi/acpi.h"
+#include "arch/x86_64/serial.h"
 #include "diag/fix_journal.h"
-#include "ipc/kfile.h"
-#include "proc/process.h"
 #include "fs/dir_snapshot.h"
+#include "fs/duetfs.h"
+#include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
+#include "fs/file_route.h"
+#include "fs/mount.h"
+#include "fs/ramfs.h"
+#include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "ipc/kfile.h"
+#include "log/klog.h"
 #include "mm/address_space.h"
+#include "mm/frame_allocator.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "security/canary.h"
 #include "util/nospec.h"
-#include "log/klog.h"
+#include "util/random.h"
 
 namespace duetos::subsystems::linux::internal
 {
 
 namespace
 {
+
+// Virtual /dev/* subkinds (LinuxFd::vfs_subkind when vfs_backing == VirtualDev).
+constexpr u8 kDevNull = 1;
+constexpr u8 kDevZero = 2;
+constexpr u8 kDevUrandom = 3;
+constexpr u8 kDevRandom = 4;
+constexpr u8 kDevTty = 5;
+
+// Virtual /proc/* subkinds (LinuxFd::vfs_subkind when vfs_backing == VirtualProc).
+constexpr u8 kProcCpuinfo = 1;
+constexpr u8 kProcMeminfo = 2;
+constexpr u8 kProcUptime = 3;
+constexpr u8 kProcSelfCmdline = 4;
+constexpr u8 kProcSelfStatus = 5;
+constexpr u8 kProcSelfStat = 6;
+constexpr u8 kProcSelfMaps = 7;
+
+constexpr u64 kO_ACCMODE = 0x3;
+constexpr u64 kO_WRONLY = 0x1;
+constexpr u64 kO_RDWR = 0x2;
+constexpr u64 kO_CREAT = 0x40;
+constexpr u64 kO_EXCL = 0x80;
+constexpr u64 kO_TRUNC = 0x200;
+constexpr u64 kO_DIRECTORY = 0x10000;
+constexpr u64 kO_NOFOLLOW = 0x20000;
+constexpr u64 kO_CLOEXEC = 0x80000;
+
+constexpr u64 kAtSymlinkNofollow = 0x100;
+constexpr u64 kAtEmptyPath = 0x1000;
 
 constexpr u32 LinuxOpenStatusFlags(u64 flags)
 {
@@ -50,11 +87,148 @@ constexpr u32 LinuxOpenStatusFlags(u64 flags)
                                 0x1000 /* O_DSYNC */ | 0x2000 /* O_ASYNC */ | 0x4000 /* O_DIRECT */ |
                                 0x8000 /* O_LARGEFILE */ | 0x40000 /* O_NOATIME */ | 0x100000 /* __O_SYNC */ |
                                 0x200000; /* O_PATH */
-    // Unreachable for FAT32 unless explicitly mounted in caller's root, and
-    // callers MUST hold kCapFsRead before probing/opening files (mirrors
-    // native SYS_FILE_OPEN / SYS_FILE_STAT / SYS_FILE_EXISTS).
     return static_cast<u32>(flags & kStatusMask);
 }
+
+bool StrEq(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    u64 i = 0;
+    while (a[i] != '\0' && b[i] != '\0')
+    {
+        if (a[i] != b[i])
+            return false;
+        ++i;
+    }
+    return a[i] == b[i];
+}
+
+bool StrStartsWith(const char* s, const char* prefix)
+{
+    if (s == nullptr || prefix == nullptr)
+        return false;
+    u64 i = 0;
+    while (prefix[i] != '\0')
+    {
+        if (s[i] != prefix[i])
+            return false;
+        ++i;
+    }
+    return true;
+}
+
+u64 StrLen(const char* s)
+{
+    if (s == nullptr)
+        return 0;
+    u64 n = 0;
+    while (s[n] != '\0')
+        ++n;
+    return n;
+}
+
+void CopyCStringBounded(char* dst, u64 cap, const char* src)
+{
+    if (dst == nullptr || cap == 0)
+        return;
+    u64 i = 0;
+    if (src != nullptr)
+    {
+        while (src[i] != '\0' && i + 1 < cap)
+        {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+bool ParseUnsignedDecimal(const char* s, u64* out_val, const char** out_end = nullptr)
+{
+    if (s == nullptr || s[0] < '0' || s[0] > '9')
+        return false;
+    u64 val = 0;
+    u64 i = 0;
+    while (s[i] >= '0' && s[i] <= '9')
+    {
+        const u64 digit = static_cast<u64>(s[i] - '0');
+        if (val > (~u64{0} - digit) / 10ull)
+            return false;
+        val = val * 10ull + digit;
+        ++i;
+    }
+    if (out_val != nullptr)
+        *out_val = val;
+    if (out_end != nullptr)
+        *out_end = s + i;
+    return true;
+}
+
+struct StrBuilder
+{
+    char* buf;
+    u64 cap;
+    u64 len;
+
+    void PutChar(char c)
+    {
+        if (len + 1 < cap)
+            buf[len] = c;
+        ++len;
+    }
+
+    void PutStr(const char* s)
+    {
+        if (s == nullptr)
+            return;
+        while (*s != '\0')
+            PutChar(*s++);
+    }
+
+    void PutU64(u64 v)
+    {
+        char tmp[24];
+        u32 n = 0;
+        if (v == 0)
+        {
+            PutChar('0');
+            return;
+        }
+        while (v > 0 && n < sizeof(tmp))
+        {
+            tmp[n++] = static_cast<char>('0' + (v % 10ull));
+            v /= 10ull;
+        }
+        while (n > 0)
+            PutChar(tmp[--n]);
+    }
+
+    void PutHex(u64 v, u32 min_digits)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        char tmp[16];
+        u32 n = 0;
+        while (v > 0 && n < sizeof(tmp))
+        {
+            tmp[n++] = kHex[v & 0xFu];
+            v >>= 4;
+        }
+        while (n < min_digits && n < sizeof(tmp))
+            tmp[n++] = '0';
+        while (n > 0)
+            PutChar(tmp[--n]);
+    }
+
+    u64 Finish()
+    {
+        if (cap == 0)
+            return 0;
+        const u64 actual = (len < cap) ? len : (cap - 1);
+        buf[actual] = '\0';
+        return actual;
+    }
+};
 
 static inline bool RequireFsRead(core::Process* p)
 {
@@ -71,269 +245,349 @@ static inline bool LinuxFat32MountVisible(const core::Process* p)
     return p != nullptr && fs::VfsMountVisibleFromRoot(p->root, "/disk/0");
 }
 
-// Owner-aware release callback for dirfd KFiles. Fires from
-// `KFileDestroy` when the last reference (close / process exit /
-// inherited-then-closed) drops; frees the directory-snapshot slot on
-// the owning process via `fs::DirSnapshotClose`. Owner is pinned at
-// attach time and dirfd never crosses processes (pidfd_splice refuses
-// state 11; fork closes the child's dirfd slots immediately) so the
-// owner pointer is always valid.
 void DirfdReleaseOwnerAware(::duetos::core::Process* owner, u32 pool_index)
 {
     ::duetos::fs::DirSnapshotClose(owner, pool_index);
 }
 
-// Fill a Linux struct stat from the given FAT32 directory entry.
-// Layout matches uapi/asm-generic/stat.h for x86_64 (144 bytes).
-// Times are zeroed — no RTC integration yet.
-void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144)
+void PutStatU64(u8* out_144, u64 off, u64 v)
+{
+    for (u64 i = 0; i < 8; ++i)
+        out_144[off + i] = static_cast<u8>(v >> (i * 8));
+}
+
+void PutStatU32(u8* out_144, u64 off, u32 v)
+{
+    for (u64 i = 0; i < 4; ++i)
+        out_144[off + i] = static_cast<u8>(v >> (i * 8));
+}
+
+void FillStatRaw(u8* out_144, u64 st_ino, u32 st_mode, u64 st_size, u64 st_rdev = 0, u64 st_dev = 0)
 {
     for (u64 i = 0; i < 144; ++i)
         out_144[i] = 0;
-    auto put_u64 = [&](u64 off, u64 v)
-    {
-        for (u64 i = 0; i < 8; ++i)
-            out_144[off + i] = static_cast<u8>(v >> (i * 8));
-    };
-    auto put_u32 = [&](u64 off, u32 v)
-    {
-        for (u64 i = 0; i < 4; ++i)
-            out_144[off + i] = static_cast<u8>(v >> (i * 8));
-    };
-    // st_dev = 0 (no device namespace yet).
-    put_u64(0, 0);
-    // st_ino = first_cluster — stable identity per on-disk entry.
-    put_u64(8, e.first_cluster);
-    // st_nlink = 1 for files, 1 for dirs (no hard links).
-    put_u64(16, 1);
-    // st_mode: dir or regular file, default permissions rw-r--r-- / rwxr-xr-x.
-    const u32 mode = (e.attributes & 0x10) ? 0x41EDu  /* S_IFDIR | 0755 */
-                                           : 0x81A4u; /* S_IFREG | 0644 */
-    put_u32(24, mode);
-    // st_uid/gid/rdev = 0.
-    // st_size at offset 48.
-    put_u64(48, e.size_bytes);
-    // st_blksize at offset 56.
-    put_u64(56, 4096);
-    // st_blocks (in 512-byte units) at offset 64.
-    put_u64(64, (u64(e.size_bytes) + 511) / 512);
-    // times: all zero — RTC integration follows.
+    PutStatU64(out_144, 0, st_dev);
+    PutStatU64(out_144, 8, st_ino);
+    PutStatU64(out_144, 16, 1); // st_nlink
+    PutStatU32(out_144, 24, st_mode);
+    // st_uid (28) = 0, st_gid (32) = 0
+    PutStatU64(out_144, 40, st_rdev);
+    PutStatU64(out_144, 48, st_size);
+    PutStatU64(out_144, 56, 4096); // st_blksize
+    PutStatU64(out_144, 64, (st_size + 511ull) / 512ull);
 }
 
-} // namespace
-
-// Linux: open(path, flags, mode). v0 scope:
-//   - Read-only. Any write/create/truncate flag bits in `flags`
-//     are silently ignored; the FAT32 entry has to exist already.
-//   - Only FAT32 volume 0. Path may be absolute ("/HELLO.TXT"),
-//     mount-prefixed ("/fat/HELLO.TXT"), or bare ("HELLO.TXT").
-// Returns the new fd on success, -errno otherwise.
-//
-// GAP: mount-aware routing through `fs::routing::OpenForProcess`
-// — the routing facade currently returns a Win32 handle that
-// doesn't fit the Linux fd shape. Migration is a bigger slice
-// (introduce a Linux-side routing helper that shares the mount
-// table walk with file_route but returns a Linux fd state).
-i64 DoOpen(u64 user_path, u64 flags, u64 mode)
+void FillStatFromEntry(const fs::fat32::DirEntry& e, u8* out_144)
 {
-    (void)mode;
-    FIX_NOTE_GAP("subsystems/linux/syscall_file.cpp:DoOpen", "Linux fd via fs::routing mount-aware open");
-    KLOG_ONCE_WARN("subsystems/linux", "fix-journal hot: Linux fd via fs::routing mount-aware op");
-    // Linux open flags we care about for the FAT32-backed v0 path.
-    // kSysOpen and kSysOpenat both come through here, so the same
-    // bits mean the same thing.
-    constexpr u64 kO_CREAT = 0x40;
-    constexpr u64 kO_EXCL = 0x80;
-    constexpr u64 kO_CLOEXEC = 0x80000;
-    char path[64];
-    const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
+    const u32 mode = (e.attributes & 0x10) ? 0x41EDu : 0x81A4u;
+    FillStatRaw(out_144, e.first_cluster, mode, e.size_bytes, 0, 1);
+}
+
+u64 DevRdev(u8 dev_subkind)
+{
+    switch (dev_subkind)
     {
-        return kEFAULT;
+    case kDevNull:
+        return (1ull << 8) | 3ull;
+    case kDevZero:
+        return (1ull << 8) | 5ull;
+    case kDevRandom:
+        return (1ull << 8) | 8ull;
+    case kDevUrandom:
+        return (1ull << 8) | 9ull;
+    case kDevTty:
+        return (5ull << 8) | 0ull;
+    default:
+        return 0;
     }
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
+}
+
+// Match /dev/* virtual devices. Returns 0 if not a virtual device.
+u8 MatchVirtualDev(const char* canon)
+{
+    if (StrEq(canon, "/dev/null"))
+        return kDevNull;
+    if (StrEq(canon, "/dev/zero"))
+        return kDevZero;
+    if (StrEq(canon, "/dev/urandom"))
+        return kDevUrandom;
+    if (StrEq(canon, "/dev/random"))
+        return kDevRandom;
+    if (StrEq(canon, "/dev/tty"))
+        return kDevTty;
+    return 0;
+}
+
+// Match /proc/self/<tail> or /proc/<self_pid>/<tail>. Returns pointer to
+// <tail> (or "" for exact /proc/self or /proc/<self_pid>), or nullptr.
+const char* MatchProcSelfTail(const core::Process* p, const char* canon)
+{
+    if (p == nullptr || canon == nullptr)
+        return nullptr;
+    if (StrEq(canon, "/proc/self"))
+        return "";
+    if (StrStartsWith(canon, "/proc/self/"))
+        return canon + 11;
+    if (!StrStartsWith(canon, "/proc/"))
+        return nullptr;
+    u64 parsed_pid = 0;
+    const char* end = nullptr;
+    if (!ParseUnsignedDecimal(canon + 6, &parsed_pid, &end) || parsed_pid != p->pid)
+        return nullptr;
+    if (*end == '\0')
+        return "";
+    if (*end == '/')
+        return end + 1;
+    return nullptr;
+}
+
+// Match /proc/self/fd/<N>, /proc/<pid>/fd/<N>, or /dev/fd/<N>.
+bool MatchProcFdIndex(const core::Process* p, const char* canon, u32* out_fd)
+{
+    const char* num = nullptr;
+    if (StrStartsWith(canon, "/dev/fd/"))
     {
-        return kENAMETOOLONG;
+        num = canon + 8;
     }
-    if (HasDotDotSegment(path))
+    else
     {
-        return kEACCES;
+        const char* tail = MatchProcSelfTail(p, canon);
+        if (tail != nullptr && StrStartsWith(tail, "fd/"))
+            num = tail + 3;
+    }
+    if (num == nullptr || *num == '\0')
+        return false;
+    u64 val = 0;
+    const char* end = nullptr;
+    if (!ParseUnsignedDecimal(num, &val, &end) || *end != '\0' || val >= 16ull)
+        return false;
+    if (out_fd != nullptr)
+        *out_fd = static_cast<u32>(val);
+    return true;
+}
+
+// Match synthetic /proc/* regular files. Leaves /proc/{dumps,boottrace,
+// fixjournal,kstat} alone so they fall through to Ramfs with kCapDiag!
+u8 MatchVirtualProcFile(const core::Process* p, const char* canon)
+{
+    if (StrEq(canon, "/proc/cpuinfo"))
+        return kProcCpuinfo;
+    if (StrEq(canon, "/proc/meminfo"))
+        return kProcMeminfo;
+    if (StrEq(canon, "/proc/uptime"))
+        return kProcUptime;
+    const char* tail = MatchProcSelfTail(p, canon);
+    if (tail == nullptr)
+        return 0;
+    if (StrEq(tail, "cmdline"))
+        return kProcSelfCmdline;
+    if (StrEq(tail, "status"))
+        return kProcSelfStatus;
+    if (StrEq(tail, "stat"))
+        return kProcSelfStat;
+    if (StrEq(tail, "maps"))
+        return kProcSelfMaps;
+    return 0;
+}
+
+bool MatchVirtualDir(const core::Process* p, const char* canon)
+{
+    if (StrEq(canon, "/dev") || StrEq(canon, "/dev/fd") || StrEq(canon, "/proc"))
+        return true;
+    const char* tail = MatchProcSelfTail(p, canon);
+    if (tail != nullptr && (tail[0] == '\0' || StrEq(tail, "fd")))
+        return true;
+    return false;
+}
+
+u64 RenderVirtualProcBytes(const core::Process* p, u8 subkind, char* buf, u64 cap)
+{
+    StrBuilder sb{buf, cap, 0};
+    switch (subkind)
+    {
+    case kProcCpuinfo:
+    {
+        u64 ncpus = acpi::CpuCount();
+        if (ncpus == 0)
+            ncpus = 1;
+        if (ncpus > 16)
+            ncpus = 16;
+        for (u64 i = 0; i < ncpus; ++i)
+        {
+            sb.PutStr("processor\t: ");
+            sb.PutU64(i);
+            sb.PutStr("\nvendor_id\t: GenuineIntel\nmodel name\t: DuetOS x86_64 Virtual CPU\n"
+                      "cpu MHz\t\t: 2400.000\ncache size\t: 4096 KB\n"
+                      "flags\t\t: fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat "
+                      "clflush mmx fxsr sse sse2 syscall nx lm sse4_1 sse4_2 x2apic\n\n");
+        }
+        return sb.Finish();
+    }
+    case kProcMeminfo:
+    {
+        const u64 total_kb = mm::TotalFrames() * 4ull;
+        const u64 free_kb = mm::FreeFramesCount() * 4ull;
+        sb.PutStr("MemTotal:       ");
+        sb.PutU64(total_kb);
+        sb.PutStr(" kB\nMemFree:        ");
+        sb.PutU64(free_kb);
+        sb.PutStr(" kB\nMemAvailable:   ");
+        sb.PutU64(free_kb);
+        sb.PutStr(" kB\nBuffers:               0 kB\nCached:                0 kB\nSwapTotal:             0 kB\n"
+                  "SwapFree:              0 kB\n");
+        return sb.Finish();
+    }
+    case kProcUptime:
+    {
+        const u64 ns = NowNs();
+        const u64 secs = ns / 1000000000ull;
+        const u64 centis = (ns / 10000000ull) % 100ull;
+        sb.PutU64(secs);
+        sb.PutChar('.');
+        if (centis < 10)
+            sb.PutChar('0');
+        sb.PutU64(centis);
+        sb.PutChar(' ');
+        sb.PutU64(secs);
+        sb.PutChar('.');
+        if (centis < 10)
+            sb.PutChar('0');
+        sb.PutU64(centis);
+        sb.PutChar('\n');
+        return sb.Finish();
+    }
+    case kProcSelfCmdline:
+    {
+        const char* label = (p != nullptr && p->linux_task_name[0] != '\0') ? p->linux_task_name
+                                                                            : ((p != nullptr) ? p->name : "duetos");
+        sb.PutStr(label);
+        const u64 out_len = sb.Finish();
+        // /proc/self/cmdline is NUL-terminated (length includes trailing NUL).
+        return (out_len + 1 < cap) ? (out_len + 1) : out_len;
+    }
+    case kProcSelfStatus:
+    {
+        const char* label = (p != nullptr && p->linux_task_name[0] != '\0') ? p->linux_task_name
+                                                                            : ((p != nullptr) ? p->name : "duetos");
+        const u64 pid = (p != nullptr) ? p->pid : 0;
+        const u64 ppid = (p != nullptr) ? p->linux_parent_pid : 0;
+        const u64 rss_kb =
+            (p != nullptr && p->as != nullptr) ? (static_cast<u64>(mm::AddressSpaceUserPageCount(p->as)) * 4ull) : 0;
+        sb.PutStr("Name:\t");
+        sb.PutStr(label);
+        sb.PutStr("\nState:\tR (running)\nTgid:\t");
+        sb.PutU64(pid);
+        sb.PutStr("\nPid:\t");
+        sb.PutU64(pid);
+        sb.PutStr("\nPPid:\t");
+        sb.PutU64(ppid);
+        sb.PutStr("\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nFDSize:\t16\nVmRSS:\t");
+        sb.PutU64(rss_kb);
+        sb.PutStr(" kB\nThreads:\t1\n");
+        return sb.Finish();
+    }
+    case kProcSelfStat:
+    {
+        const char* label = (p != nullptr && p->linux_task_name[0] != '\0') ? p->linux_task_name
+                                                                            : ((p != nullptr) ? p->name : "duetos");
+        const u64 pid = (p != nullptr) ? p->pid : 0;
+        const u64 ppid = (p != nullptr) ? p->linux_parent_pid : 0;
+        const u64 pages =
+            (p != nullptr && p->as != nullptr) ? static_cast<u64>(mm::AddressSpaceUserPageCount(p->as)) : 0;
+        sb.PutU64(pid);
+        sb.PutStr(" (");
+        sb.PutStr(label);
+        sb.PutStr(") R ");
+        sb.PutU64(ppid);
+        sb.PutChar(' ');
+        sb.PutU64(pid);
+        sb.PutChar(' ');
+        sb.PutU64(pid);
+        sb.PutStr(" 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 0 ");
+        sb.PutU64(pages * 4096ull);
+        sb.PutChar(' ');
+        sb.PutU64(pages);
+        sb.PutChar('\n');
+        return sb.Finish();
+    }
+    case kProcSelfMaps:
+    {
+        mm::AddressSpaceUserRegionSummary summary{};
+        if (p != nullptr && p->as != nullptr && mm::AddressSpaceTrySnapshotUserRegionSummary(p->as, &summary) &&
+            summary.page_count > 0 && summary.min_vaddr < summary.max_vaddr_exclusive)
+        {
+            sb.PutHex(summary.min_vaddr, 8);
+            sb.PutChar('-');
+            sb.PutHex(summary.max_vaddr_exclusive, 8);
+            sb.PutStr(" rw-p 00000000 00:00 0          [process]\n");
+        }
+        if (p != nullptr && p->linux_brk_base != 0 && p->linux_brk_current >= p->linux_brk_base)
+        {
+            const u64 brk_end = (p->linux_brk_current + 0xFFFull) & ~0xFFFull;
+            sb.PutHex(p->linux_brk_base, 8);
+            sb.PutChar('-');
+            sb.PutHex(brk_end > p->linux_brk_base ? brk_end : (p->linux_brk_base + 4096ull), 8);
+            sb.PutStr(" rw-p 00000000 00:00 0          [heap]\n");
+        }
+        return sb.Finish();
+    }
+    default:
+        return 0;
+    }
+}
+
+bool FindFat32VolumeIndexByBlockHandle(u32 block_handle, u8* out_vol_idx)
+{
+    const u32 count = fs::fat32::Fat32VolumeCount();
+    for (u32 i = 0; i < count && i < 255u; ++i)
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(i);
+        if (v != nullptr && v->block_handle == block_handle)
+        {
+            if (out_vol_idx != nullptr)
+                *out_vol_idx = static_cast<u8>(i);
+            return true;
+        }
+    }
+    return false;
+}
+
+i64 OpenDirSnapshotFd(core::Process* p, const char* dir_snapshot_path, const char* canonical_dir_path, u64 flags)
+{
+    const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_snapshot_path);
+    if (dslot_res < 0)
+        return kENOMEM;
+    const u32 dslot = static_cast<u32>(dslot_res);
+    auto kfile_result = ::duetos::ipc::KFileCreateWithOwner(::duetos::ipc::KFileKind::DirSnapshot, dslot,
+                                                            &DirfdReleaseOwnerAware, p, nullptr, 0);
+    if (!kfile_result.has_value())
+    {
+        ::duetos::fs::DirSnapshotClose(p, dslot);
+        return kENOMEM;
     }
 
-    core::Process* p = core::CurrentProcess();
-    if (p == nullptr)
-    {
-        return kEIO;
-    }
-    if (!RequireFsRead(p))
-    {
-        return kEACCES;
-    }
-    if (!LinuxFat32MountVisible(p))
-    {
-        return kENOENT;
-    }
-    const auto* v = fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        return kENOENT;
-    }
-    fs::fat32::DirEntry entry;
-    const char* leaf = StripFatPrefix(path);
-    bool exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
-    bool pending_create = false;
-    if (!exists)
-    {
-        if ((flags & kO_CREAT) == 0)
-        {
-            return kENOENT;
-        }
-        // Subsystem isolation: O_CREAT mutates the filesystem, so
-        // it requires kCapFsWrite — the same gate the native ABI's
-        // SYS_FILE_CREATE enforces up front. A cap-less Linux ELF
-        // does not get to advance the create (consume an fd slot,
-        // run the persistence side-effect path, mark pending-create)
-        // by entering through its ABI front-end. Previously this was
-        // only enforced later in DoWrite, letting a cap-less guest
-        // get further than a native process would. See
-        // wiki/kernel/Subsystem-Isolation.md.
-        if (!core::ProcessHasCap(p, core::kCapFsWrite))
-        {
-            // RecordSandboxDenial is the structured denial channel
-            // (same one native SYS_FILE_CREATE and Linux write() use);
-            // this TU has no klog facility and the recorder is the
-            // signal a triage path consults — no extra log line.
-            core::RecordSandboxDenial(core::kCapFsWrite);
-            return kEACCES;
-        }
-        // Canary wall: O_CREAT means "create this path". Same
-        // policy as Win32 SYS_FILE_CREATE — refuse if the path
-        // is a canary or has a suspicious extension.
-        if (::duetos::security::CanaryCheck(leaf, "open-O_CREAT"))
-            return kEACCES;
-        // Persistence-drop detector. Advisory by default; the
-        // counter bumps even when the writer is allowed through.
-        if (::duetos::security::PersistenceCheck(leaf, "open-O_CREAT"))
-            return kEACCES;
-        // O_CREAT path: don't physically create the file yet —
-        // FAT32's AppendInDir explicitly refuses to grow zero-byte
-        // files (first_cluster<2 guards in fat32_write.cpp), so a
-        // 0-byte create followed by a write would fail with -EIO.
-        // Mark the fd as pending-create; DoWrite then routes the
-        // FIRST extending write through Fat32CreateAtPath, which
-        // allocates clusters as part of the create. kCapFsWrite was
-        // verified above (mirrors native SYS_FILE_CREATE); DoWrite
-        // re-checks it as defence in depth on the actual mutation.
-        pending_create = true;
-        // Synthesise a dir-entry shape so the fd-bind code below
-        // sees zero size + zero first_cluster.
-        for (u64 i = 0; i < sizeof(entry.name); ++i)
-            entry.name[i] = 0;
-        entry.attributes = 0;
-        entry.first_cluster = 0;
-        entry.size_bytes = 0;
-    }
-    else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
-    {
-        // O_CREAT|O_EXCL on an existing file is an error.
-        return -17 /*-EEXIST*/;
-    }
-    // O_TRUNC on an existing regular file is a sub-GAP — Fat32 has
-    // a TruncateAtPath but it can't shrink past first_cluster<2
-    // either. Real callers rarely combine O_TRUNC with non-empty
-    // existing files in synxtest/synfs scope; revisit when one does.
-    // (`p` was resolved above for the O_CREAT cap gate.)
-    if (entry.attributes & 0x10)
-    {
-        // Directory open — allocate a kernel directory snapshot and bind
-        // a Linux fd (state 11). The path passed to `DirSnapshotOpen`
-        // must include the "/disk/0/" prefix that routes to FAT32;
-        // DoOpen has already stripped that prefix off `leaf`, so
-        // re-construct.
-        char dir_path[80];
-        for (u32 i = 0; i < sizeof(dir_path); ++i)
-            dir_path[i] = 0;
-        constexpr char dprefix[] = "/disk/0/";
-        u32 di = 0;
-        while (di < sizeof(dprefix) - 1 && dprefix[di] != '\0')
-        {
-            dir_path[di] = dprefix[di];
-            ++di;
-        }
-        // Skip leading '/' on `leaf` to avoid doubling.
-        const char* lc = leaf;
-        if (lc[0] == '/')
-            ++lc;
-        u32 li = 0;
-        while (lc[li] != '\0' && di + 1 < sizeof(dir_path))
-        {
-            dir_path[di] = lc[li];
-            ++di;
-            ++li;
-        }
-        dir_path[di] = '\0';
-        const i32 dslot_res = ::duetos::fs::DirSnapshotOpen(p, dir_path);
-        if (dslot_res < 0)
-            return kENOMEM;
-        const u32 dslot = static_cast<u32>(dslot_res);
-        auto kfile_result = ::duetos::ipc::KFileCreateWithOwner(::duetos::ipc::KFileKind::DirSnapshot, dslot,
-                                                                &DirfdReleaseOwnerAware, p, nullptr, 0);
-        if (!kfile_result.has_value())
-        {
-            ::duetos::fs::DirSnapshotClose(p, dslot);
-            return kENOMEM;
-        }
-
-        core::Process::LinuxFd payload{};
-        payload.state = 11;
-        payload.first_cluster = dslot;
-        core::LinuxFdPrepared prepared{};
-        // Attach a KFile sidecar so close / fork-then-close /
-        // process-exit all route through the unified handle table.
-        // The owner-aware release fires `SysDirClose(p, ...)` once
-        // per dirfd lifetime — same shape as the legacy DoClose
-        // arm, but driven by KObject refcounting instead of an
-        // open-coded per-state branch.
-        if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, LinuxOpenStatusFlags(flags)))
-        {
-            // Prepare leaves ownership with the caller on failure. Dropping
-            // the KFile runs the owner-aware dir-snapshot cleanup exactly once.
-            ::duetos::ipc::KObjectRelease(&kfile_result.value()->base);
-            return kENFILE;
-        }
-        const i32 fd = core::LinuxFdBindLowest(p, 3, &prepared, (flags & kO_CLOEXEC) != 0);
-        if (fd < 0)
-        {
-            core::LinuxFdPreparedRelease(&prepared);
-            return kEMFILE;
-        }
-        return static_cast<i64>(fd);
-    }
-    // Stamp the canary flag at open time — same wall the Win32
-    // SYS_FILE_OPEN path uses (see file_route.cpp). Pending-
-    // create paths already failed the CanaryCheck above (the
-    // O_CREAT branch ran the matcher before falling here), so
-    // those handles are by-construction not canaries; existing
-    // files we just check.
-    const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
     core::Process::LinuxFd payload{};
-    payload.state = 2;
-    u8 fd_flags = pending_create ? core::Process::kLinuxFdFlagPendingCreate : 0;
-    if (open_canary)
-        fd_flags |= core::Process::kLinuxFdFlagCanary;
-    payload.flags = fd_flags;
-    payload.first_cluster = entry.first_cluster;
-    payload.size = entry.size_bytes;
-    // Remember the (stripped) volume-relative path so
-    // sys_write can call Fat32AppendAtPath on extend.
-    u32 pi = 0;
-    while (leaf[pi] != 0 && pi + 1 < sizeof(payload.path))
-    {
-        payload.path[pi] = leaf[pi];
-        ++pi;
-    }
-    payload.path[pi] = 0;
+    payload.state = 11;
+    payload.first_cluster = dslot;
+    CopyCStringBounded(payload.path, sizeof(payload.path), canonical_dir_path);
 
+    core::LinuxFdPrepared prepared{};
+    if (!core::LinuxFdPrepare(&prepared, payload, &kfile_result.value()->base, LinuxOpenStatusFlags(flags)))
+    {
+        ::duetos::ipc::KObjectRelease(&kfile_result.value()->base);
+        return kENFILE;
+    }
+    const i32 fd = core::LinuxFdBindLowest(p, 3, &prepared, (flags & kO_CLOEXEC) != 0);
+    if (fd < 0)
+    {
+        core::LinuxFdPreparedRelease(&prepared);
+        return kEMFILE;
+    }
+    return static_cast<i64>(fd);
+}
+
+i64 BindSimpleRegularFd(core::Process* p, const core::Process::LinuxFd& payload, u64 flags)
+{
     core::LinuxFdPrepared prepared{};
     if (!core::LinuxFdPrepare(&prepared, payload, nullptr, LinuxOpenStatusFlags(flags)))
         return kENFILE;
@@ -346,28 +600,901 @@ i64 DoOpen(u64 user_path, u64 flags, u64 mode)
     return static_cast<i64>(fd);
 }
 
-// Linux: close(fd). Marks the slot unused. No destructor work
-// for FAT32-backed regular files (snapshotted at open). Fo
-// pool-backed kinds the per-pool release is driven by the
-// slot's retained KFile receipt: `LinuxFdUnbind` detaches table
-// ownership, then `LinuxFdDetachedRelease` fires `KFileDestroy`
-// and its per-pool callback after all table locks are gone.
-//
-// Every state-kind that owns a per-pool ref (3..10, 11, 12..15)
-// is now on the KFile path — there are no legacy explicit
-// `*Release` arms left in this handler.
+void BuildFat32DirSnapshotPath(u8 vol_idx, const char* leaf, char* out, u64 cap)
+{
+    StrBuilder sb{out, cap, 0};
+    sb.PutStr("/disk/");
+    sb.PutU64(vol_idx);
+    sb.PutChar('/');
+    const char* lc = leaf;
+    while (lc != nullptr && *lc == '/')
+        ++lc;
+    if (lc != nullptr)
+        sb.PutStr(lc);
+    (void)sb.Finish();
+}
+
+i64 OpenOnFat32Volume(core::Process* p, u8 vol_idx, const char* leaf, const char* canon, u64 flags)
+{
+    const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
+    if (v == nullptr)
+        return kENOENT;
+
+    fs::fat32::DirEntry entry{};
+    const bool is_vol_root = (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'));
+    bool exists = false;
+    if (is_vol_root)
+    {
+        exists = true;
+        entry.attributes = 0x10;
+        entry.first_cluster = v->root_cluster;
+        entry.size_bytes = 0;
+    }
+    else
+    {
+        exists = fs::fat32::Fat32LookupPath(v, leaf, &entry);
+    }
+
+    bool pending_create = false;
+    if (!exists)
+    {
+        if ((flags & kO_CREAT) == 0)
+            return kENOENT;
+        if (fs::fat32::Fat32VolumeIsReadOnly(v))
+            return kEROFS;
+        if (!core::ProcessHasCap(p, core::kCapFsWrite))
+        {
+            core::RecordSandboxDenial(core::kCapFsWrite);
+            return kEACCES;
+        }
+        if (::duetos::security::CanaryCheck(leaf, "open-O_CREAT"))
+            return kEACCES;
+        if (::duetos::security::PersistenceCheck(leaf, "open-O_CREAT"))
+            return kEACCES;
+        pending_create = true;
+        entry = {};
+    }
+    else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+    {
+        return kEEXIST;
+    }
+
+    if ((entry.attributes & 0x10) != 0)
+    {
+        const u64 acc = flags & kO_ACCMODE;
+        if (acc == kO_WRONLY || acc == kO_RDWR)
+            return kEISDIR;
+        char dir_path[256];
+        BuildFat32DirSnapshotPath(vol_idx, is_vol_root ? "" : leaf, dir_path, sizeof(dir_path));
+        return OpenDirSnapshotFd(p, dir_path, canon, flags);
+    }
+
+    if ((flags & kO_DIRECTORY) != 0)
+        return kENOTDIR;
+
+    const bool open_canary = !pending_create && ::duetos::security::CanaryMatchesPath(leaf);
+    if (!pending_create && (flags & kO_TRUNC) != 0)
+    {
+        if (fs::fat32::Fat32VolumeIsReadOnly(v))
+            return kEROFS;
+        if (open_canary)
+        {
+            ::duetos::security::CanaryTrip(leaf, "open-O_TRUNC");
+            return kEACCES;
+        }
+        if (!core::ProcessHasCap(p, core::kCapFsWrite))
+        {
+            core::RecordSandboxDenial(core::kCapFsWrite);
+            return kEACCES;
+        }
+        if (::duetos::security::PersistenceCheck(leaf, "open-O_TRUNC"))
+            return kEACCES;
+        // FAT32 refuses extending a 0-cluster entry via AppendInDir; delete
+        // and mark pending_create so the subsequent write recreates cleanly.
+        if (fs::fat32::Fat32DeleteAtPath(v, leaf))
+        {
+            pending_create = true;
+            entry.first_cluster = 0;
+            entry.size_bytes = 0;
+        }
+    }
+
+    core::Process::LinuxFd payload{};
+    payload.state = 2;
+    payload.vfs_backing = core::Process::kLinuxFdBackingFat32;
+    payload.vfs_volume = vol_idx;
+    u8 fd_flags = pending_create ? core::Process::kLinuxFdFlagPendingCreate : 0;
+    if (open_canary)
+        fd_flags |= core::Process::kLinuxFdFlagCanary;
+    payload.flags = fd_flags;
+    payload.first_cluster = entry.first_cluster;
+    payload.size = entry.size_bytes;
+    CopyCStringBounded(payload.path, sizeof(payload.path), leaf);
+    return BindSimpleRegularFd(p, payload, flags);
+}
+
+i64 StatFat32Path(u8 vol_idx, const char* leaf, u8* out_stat_144)
+{
+    const fs::fat32::Volume* v = fs::fat32::Fat32Volume(vol_idx);
+    if (v == nullptr)
+        return kENOENT;
+    if (leaf == nullptr || leaf[0] == '\0' || (leaf[0] == '/' && leaf[1] == '\0'))
+    {
+        FillStatRaw(out_stat_144, v->root_cluster, 0x41EDu, 0, 0, static_cast<u64>(vol_idx) + 1);
+        return 0;
+    }
+    fs::fat32::DirEntry entry{};
+    if (!fs::fat32::Fat32LookupPath(v, leaf, &entry))
+        return kENOENT;
+    FillStatFromEntry(entry, out_stat_144);
+    return 0;
+}
+
+} // namespace
+
+// =====================================================================
+// Cross-TU VFS & virtual (/dev/*, /proc/*) helpers
+// =====================================================================
+
+i64 LinuxResolveReadlink(core::Process* p, const char* path, char* out, u64 cap)
+{
+    if (p == nullptr || path == nullptr || out == nullptr || cap == 0)
+        return kEINVAL;
+
+    char canon[256];
+    const char* cwd = (p->linux_cwd[0] == '/') ? p->linux_cwd : "/";
+    if (!fs::VfsCanonicalizePath(cwd, path, canon, sizeof(canon)))
+        return kENAMETOOLONG;
+
+    // 1. /proc/self -> decimal PID
+    if (StrEq(canon, "/proc/self"))
+    {
+        StrBuilder sb{out, cap, 0};
+        sb.PutU64(p->pid);
+        return static_cast<i64>(sb.Finish());
+    }
+
+    // 2. /proc/self/exe or /proc/<pid>/exe
+    const char* proc_tail = MatchProcSelfTail(p, canon);
+    if (proc_tail != nullptr && StrEq(proc_tail, "exe"))
+    {
+        const char* label = (p->linux_task_name[0] != '\0') ? p->linux_task_name : p->name;
+        if (label == nullptr || label[0] == '\0')
+            return kEINVAL;
+        StrBuilder sb{out, cap, 0};
+        if (label[0] != '/')
+            sb.PutChar('/');
+        sb.PutStr(label);
+        return static_cast<i64>(sb.Finish());
+    }
+
+    // 3. /dev/stdin, /dev/stdout, /dev/stderr
+    if (StrEq(canon, "/dev/stdin"))
+    {
+        CopyCStringBounded(out, cap, "/proc/self/fd/0");
+        return static_cast<i64>(StrLen(out));
+    }
+    if (StrEq(canon, "/dev/stdout"))
+    {
+        CopyCStringBounded(out, cap, "/proc/self/fd/1");
+        return static_cast<i64>(StrLen(out));
+    }
+    if (StrEq(canon, "/dev/stderr"))
+    {
+        CopyCStringBounded(out, cap, "/proc/self/fd/2");
+        return static_cast<i64>(StrLen(out));
+    }
+
+    // 4. /proc/self/fd/<N>, /proc/<pid>/fd/<N>, /dev/fd/<N>
+    u32 fd_idx = 0;
+    if (MatchProcFdIndex(p, canon, &fd_idx))
+    {
+        core::LinuxFdAcquired acquired{};
+        if (!core::LinuxFdAcquire(p, fd_idx, 0, &acquired))
+            return kENOENT;
+        const core::Process::LinuxFd snap = acquired.snapshot;
+        core::LinuxFdAcquiredRelease(&acquired);
+
+        StrBuilder sb{out, cap, 0};
+        switch (snap.state)
+        {
+        case 1:
+            sb.PutStr("/dev/tty");
+            break;
+        case 2:
+            if (snap.path[0] == '/')
+                sb.PutStr(snap.path);
+            else if (snap.path[0] != '\0')
+            {
+                sb.PutChar('/');
+                sb.PutStr(snap.path);
+            }
+            else
+                sb.PutStr("/dev/null");
+            break;
+        case 3:
+        case 4:
+            sb.PutStr("pipe:[");
+            sb.PutU64(snap.first_cluster);
+            sb.PutChar(']');
+            break;
+        case 6:
+            sb.PutStr("socket:[");
+            sb.PutU64(snap.first_cluster);
+            sb.PutChar(']');
+            break;
+        case 11:
+            sb.PutStr(snap.path[0] == '/' ? snap.path : "/");
+            break;
+        case 14:
+            sb.PutStr("/memfd:anon");
+            break;
+        default:
+            sb.PutStr("anon_inode:[duetos]");
+            break;
+        }
+        return static_cast<i64>(sb.Finish());
+    }
+
+    // 5. Mounted RamVol (/tmp, /run) and DuetFS symlinks.
+    const char* sub = nullptr;
+    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
+    if (me != nullptr && me->fs_type == fs::FsType::RamVol)
+    {
+        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point) || fs::routing::IsKernelPrivateRamVolPath(canon))
+            return kEACCES;
+        if (fs::RamVolIsSymlink(canon))
+        {
+            const i64 n = fs::RamVolReadlink(canon, out, cap);
+            return (n >= 0) ? n : kEIO;
+        }
+        u64 sz = 0;
+        bool is_dir = false;
+        bool sealed = false;
+        return fs::RamVolStat(canon, &sz, &is_dir, &sealed) ? kEINVAL : kENOENT;
+    }
+    if (me != nullptr && me->fs_type == fs::FsType::DuetFs)
+    {
+        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
+            return kENOENT;
+        const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
+        if (vnode.backend != fs::VfsBackend::DuetFs)
+            return kENOENT;
+        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        usize copied = 0;
+        const u32 st = fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, out, cap > 1 ? cap - 1 : 0, &copied);
+        if (st == fs::duetfs::kStatusOk)
+        {
+            out[copied] = '\0';
+            return static_cast<i64>(copied);
+        }
+        if (st == fs::duetfs::kStatusNotASymlink)
+            return kEINVAL;
+        return kENOENT;
+    }
+
+    // Check if target exists as a non-symlink (Linux returns -EINVAL).
+    u8 probe_stat[144];
+    if (LinuxStatCanonicalPath(p, canon, false, probe_stat) == 0)
+        return kEINVAL;
+    return kENOENT;
+}
+
+i64 LinuxReadRegularVfsBytes(core::Process* p, const core::Process::LinuxFd& snap, u64 offset, void* kernel_dst,
+                             u64 len)
+{
+    if (kernel_dst == nullptr)
+        return kEINVAL;
+    if (len == 0)
+        return 0;
+
+    switch (snap.vfs_backing)
+    {
+    case core::Process::kLinuxFdBackingVirtualDev:
+        switch (snap.vfs_subkind)
+        {
+        case kDevNull:
+        case kDevTty:
+            return 0;
+        case kDevZero:
+        {
+            auto* dst = static_cast<u8*>(kernel_dst);
+            for (u64 i = 0; i < len; ++i)
+                dst[i] = 0;
+            return static_cast<i64>(len);
+        }
+        case kDevUrandom:
+        case kDevRandom:
+            core::RandomFillBytes(kernel_dst, len);
+            return static_cast<i64>(len);
+        default:
+            return 0;
+        }
+
+    case core::Process::kLinuxFdBackingVirtualProc:
+    {
+        char rendered[2048];
+        const u64 total = RenderVirtualProcBytes(p, snap.vfs_subkind, rendered, sizeof(rendered));
+        if (offset >= total)
+            return 0;
+        u64 avail = total - offset;
+        if (avail > len)
+            avail = len;
+        auto* dst = static_cast<u8*>(kernel_dst);
+        for (u64 i = 0; i < avail; ++i)
+            dst[i] = static_cast<u8>(rendered[offset + i]);
+        return static_cast<i64>(avail);
+    }
+
+    case core::Process::kLinuxFdBackingRamVol:
+    {
+        if (fs::routing::IsKernelPrivateRamVolPath(snap.path))
+            return kEACCES;
+        const i64 got = fs::RamVolRead(snap.path, offset, kernel_dst, len);
+        return (got < 0) ? kEIO : got;
+    }
+
+    case core::Process::kLinuxFdBackingRamfs:
+    {
+        if (p == nullptr)
+            return kEIO;
+        const fs::RamfsNode* rn = fs::VfsLookup(p->root, snap.path, sizeof(snap.path));
+        if (rn == nullptr || fs::RamfsIsDir(rn))
+            return kEIO;
+        if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
+        {
+            core::RecordSandboxDenial(core::kCapDiag);
+            return kEACCES;
+        }
+        const u64 copied = fs::RamfsCopyFileBytes(rn, offset, kernel_dst, len);
+        return static_cast<i64>(copied);
+    }
+
+    case core::Process::kLinuxFdBackingDuetFs:
+    {
+        const char* sub = nullptr;
+        const fs::MountEntry* me = fs::VfsMountResolve(snap.path, &sub);
+        if (me == nullptr || me->fs_type != fs::FsType::DuetFs)
+            return kEIO;
+        fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+        usize copied = 0;
+        const u32 st = fs::duetfs::duetfs_read_file(&dev, snap.first_cluster, static_cast<u32>(offset), kernel_dst,
+                                                    static_cast<usize>(len), &copied);
+        if (st != fs::duetfs::kStatusOk)
+            return kEIO;
+        return static_cast<i64>(copied);
+    }
+
+    case core::Process::kLinuxFdBackingFat32:
+    default:
+    {
+        const fs::fat32::Volume* v = fs::fat32::Fat32Volume(snap.vfs_volume);
+        if (v == nullptr)
+            return kEIO;
+        if (offset >= snap.size)
+            return 0;
+        fs::fat32::DirEntry entry{};
+        entry.first_cluster = snap.first_cluster;
+        entry.size_bytes = snap.size;
+        const i64 got = fs::fat32::Fat32ReadAt(v, &entry, offset, kernel_dst, len);
+        return (got < 0) ? kEIO : got;
+    }
+    }
+}
+
+i64 LinuxWriteVirtualFile(core::Process* p, const core::Process::LinuxFd& snap, const void* kernel_src, u64 len)
+{
+    (void)p;
+    if (snap.vfs_backing != core::Process::kLinuxFdBackingVirtualDev)
+        return kEACCES;
+    switch (snap.vfs_subkind)
+    {
+    case kDevNull:
+    case kDevZero:
+    case kDevUrandom:
+    case kDevRandom:
+        return static_cast<i64>(len);
+    case kDevTty:
+        if (len > 0 && kernel_src != nullptr)
+            arch::SerialWriteN(static_cast<const char*>(kernel_src), len);
+        return static_cast<i64>(len);
+    default:
+        return kEACCES;
+    }
+}
+
+bool LinuxFillStatFromSnapshot(core::Process* p, const core::Process::LinuxFd& snap, u8* out_stat_144)
+{
+    (void)p;
+    if (out_stat_144 == nullptr)
+        return false;
+    switch (snap.state)
+    {
+    case 1:
+        FillStatRaw(out_stat_144, 1, 0x2180u /* S_IFCHR | 0600 */, 0, DevRdev(kDevTty), 0);
+        return true;
+    case 2:
+        switch (snap.vfs_backing)
+        {
+        case core::Process::kLinuxFdBackingVirtualDev:
+            FillStatRaw(out_stat_144, 0x100ull + snap.vfs_subkind, 0x21B6u /* S_IFCHR | 0666 */, 0,
+                        DevRdev(snap.vfs_subkind), 0);
+            return true;
+        case core::Process::kLinuxFdBackingVirtualProc:
+            FillStatRaw(out_stat_144, 0x200ull + snap.vfs_subkind, 0x8124u /* S_IFREG | 0444 */, 0, 0, 2);
+            return true;
+        case core::Process::kLinuxFdBackingRamVol:
+        {
+            u64 live_size = snap.size;
+            bool is_dir = false;
+            bool sealed = false;
+            (void)fs::RamVolStat(snap.path, &live_size, &is_dir, &sealed);
+            FillStatRaw(out_stat_144, 0x300ull, is_dir ? 0x41EDu : 0x81A4u, live_size, 0, 3);
+            return true;
+        }
+        case core::Process::kLinuxFdBackingRamfs:
+            FillStatRaw(out_stat_144, 0x400ull, 0x816Du /* S_IFREG | 0555 */, snap.size, 0, 4);
+            return true;
+        case core::Process::kLinuxFdBackingDuetFs:
+            FillStatRaw(out_stat_144, snap.first_cluster, 0x81A4u, snap.size, 0, 5);
+            return true;
+        case core::Process::kLinuxFdBackingFat32:
+        default:
+        {
+            fs::fat32::DirEntry e{};
+            e.first_cluster = snap.first_cluster;
+            e.size_bytes = snap.size;
+            FillStatFromEntry(e, out_stat_144);
+            return true;
+        }
+        }
+    case 3:
+    case 4:
+        FillStatRaw(out_stat_144, 0x5000ull + snap.first_cluster, 0x1180u /* S_IFIFO | 0600 */, 0, 0, 0);
+        return true;
+    case 6:
+        FillStatRaw(out_stat_144, 0x6000ull + snap.first_cluster, 0xC1FFu /* S_IFSOCK | 0777 */, 0, 0, 0);
+        return true;
+    case 11:
+        FillStatRaw(out_stat_144, 0xB000ull + snap.first_cluster, 0x41EDu /* S_IFDIR | 0755 */, 4096, 0, 0);
+        return true;
+    case 14:
+        FillStatRaw(out_stat_144, 0xE000ull + snap.first_cluster, 0x81A4u /* S_IFREG | 0644 */,
+                    MemfdSize(snap.first_cluster), 0, 0);
+        return true;
+    case 5:
+    case 7:
+    case 8:
+    case 9:
+    case 10:
+    case 12:
+    case 13:
+    case 15:
+        FillStatRaw(out_stat_144, 0xF000ull + snap.first_cluster, 0x8180u /* S_IFREG | 0600 */, 0, 0, 0);
+        return true;
+    default:
+        return false;
+    }
+}
+
+i64 LinuxStatCanonicalPath(core::Process* p, const char* canon, bool follow_final_symlink, u8* out_stat_144)
+{
+    if (p == nullptr || canon == nullptr || out_stat_144 == nullptr)
+        return kEINVAL;
+
+    // 1. Virtual /dev/* devices.
+    const u8 dev_kind = MatchVirtualDev(canon);
+    if (dev_kind != 0)
+    {
+        FillStatRaw(out_stat_144, 0x100ull + dev_kind, 0x21B6u /* S_IFCHR | 0666 */, 0, DevRdev(dev_kind), 0);
+        return 0;
+    }
+    if (StrEq(canon, "/dev/stdin") || StrEq(canon, "/dev/stdout") || StrEq(canon, "/dev/stderr"))
+    {
+        if (!follow_final_symlink)
+        {
+            FillStatRaw(out_stat_144, 0x110ull, 0xA1FFu /* S_IFLNK | 0777 */, 15, 0, 0);
+            return 0;
+        }
+        const u32 stdio_fd = StrEq(canon, "/dev/stdin") ? 0u : (StrEq(canon, "/dev/stdout") ? 1u : 2u);
+        core::LinuxFdAcquired acq{};
+        if (!core::LinuxFdAcquire(p, stdio_fd, 0, &acq))
+            return kENOENT;
+        const bool ok = LinuxFillStatFromSnapshot(p, acq.snapshot, out_stat_144);
+        core::LinuxFdAcquiredRelease(&acq);
+        return ok ? 0 : kENOENT;
+    }
+
+    // 2. Virtual /proc/* symlinks, dirs, and files.
+    if (!follow_final_symlink && StrEq(canon, "/proc/self"))
+    {
+        FillStatRaw(out_stat_144, 0x200ull, 0xA1FFu /* S_IFLNK | 0777 */, 4, 0, 2);
+        return 0;
+    }
+    const char* proc_tail = MatchProcSelfTail(p, canon);
+    if (proc_tail != nullptr && StrEq(proc_tail, "exe"))
+    {
+        FillStatRaw(out_stat_144, 0x208ull, follow_final_symlink ? 0x81EDu : 0xA1FFu, 0, 0, 2);
+        return 0;
+    }
+    u32 proc_fd = 0;
+    if (MatchProcFdIndex(p, canon, &proc_fd))
+    {
+        core::LinuxFdAcquired acq{};
+        if (!core::LinuxFdAcquire(p, proc_fd, 0, &acq))
+            return kENOENT;
+        if (!follow_final_symlink)
+        {
+            core::LinuxFdAcquiredRelease(&acq);
+            FillStatRaw(out_stat_144, 0x240ull + proc_fd, 0xA1FFu /* S_IFLNK | 0777 */, 16, 0, 2);
+            return 0;
+        }
+        const bool ok = LinuxFillStatFromSnapshot(p, acq.snapshot, out_stat_144);
+        core::LinuxFdAcquiredRelease(&acq);
+        return ok ? 0 : kENOENT;
+    }
+    const u8 proc_kind = MatchVirtualProcFile(p, canon);
+    if (proc_kind != 0)
+    {
+        FillStatRaw(out_stat_144, 0x200ull + proc_kind, 0x8124u /* S_IFREG | 0444 */, 0, 0, 2);
+        return 0;
+    }
+    if (MatchVirtualDir(p, canon))
+    {
+        FillStatRaw(out_stat_144, 0x280ull, 0x41EDu /* S_IFDIR | 0755 */, 0, 0, 2);
+        return 0;
+    }
+
+    // All real filesystem paths require kCapFsRead.
+    if (!RequireFsRead(p))
+        return kEACCES;
+
+    // 3. Explicit VFS mounts (RamVol /tmp & /run, Fat32 /disk/N, DuetFS).
+    const char* sub = nullptr;
+    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
+    if (me != nullptr)
+    {
+        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
+            return kENOENT;
+
+        if (me->fs_type == fs::FsType::RamVol)
+        {
+            if (fs::routing::IsKernelPrivateRamVolPath(canon))
+                return kEACCES;
+            if (!follow_final_symlink && fs::RamVolIsSymlink(canon))
+            {
+                char target[256];
+                const i64 tlen = fs::RamVolReadlink(canon, target, sizeof(target));
+                FillStatRaw(out_stat_144, 0x310ull, 0xA1FFu /* S_IFLNK | 0777 */, tlen > 0 ? static_cast<u64>(tlen) : 0,
+                            0, 3);
+                return 0;
+            }
+            u64 sz = 0;
+            bool is_dir = false;
+            bool sealed = false;
+            if (!fs::RamVolStat(canon, &sz, &is_dir, &sealed))
+                return kENOENT;
+            FillStatRaw(out_stat_144, 0x300ull, is_dir ? 0x41EDu : 0x81A4u, sz, 0, 3);
+            return 0;
+        }
+        if (me->fs_type == fs::FsType::Fat32)
+        {
+            u8 vol_idx = 0;
+            if (!FindFat32VolumeIndexByBlockHandle(me->block_handle, &vol_idx))
+                return kENOENT;
+            const char* leaf = (sub != nullptr && sub[0] == '/') ? (sub + 1) : sub;
+            return StatFat32Path(vol_idx, leaf, out_stat_144);
+        }
+        if (me->fs_type == fs::FsType::DuetFs)
+        {
+            const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
+            if (vnode.backend != fs::VfsBackend::DuetFs)
+                return kENOENT;
+            const u32 mode = (vnode.duetfs_kind == fs::duetfs::kKindDir) ? 0x41EDu : 0x81A4u;
+            if (!follow_final_symlink)
+            {
+                fs::duetfs::Device dev = fs::duetfs::DeviceForMountHandle(me->block_handle);
+                char target[256];
+                usize copied = 0;
+                if (fs::duetfs::duetfs_readlink(&dev, vnode.duetfs_node_id, target, sizeof(target) - 1, &copied) ==
+                    fs::duetfs::kStatusOk)
+                {
+                    FillStatRaw(out_stat_144, vnode.duetfs_node_id, 0xA1FFu, copied, 0, 5);
+                    return 0;
+                }
+            }
+            FillStatRaw(out_stat_144, vnode.duetfs_node_id, mode, vnode.duetfs_size_bytes, 0, 5);
+            return 0;
+        }
+    }
+
+    // 4. Embedded Ramfs (enforce kCapDiag on diagnostic /proc/* nodes).
+    if (const fs::RamfsNode* rn = fs::VfsLookup(p->root, canon, 256); rn != nullptr)
+    {
+        if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
+        {
+            core::RecordSandboxDenial(core::kCapDiag);
+            return kEACCES;
+        }
+        const bool is_dir = fs::RamfsIsDir(rn);
+        // For non-root directories, also check FAT32 vol 0 if present; for
+        // regular Ramfs files, report immediately.
+        if (!is_dir || !LinuxFat32MountVisible(p))
+        {
+            FillStatRaw(out_stat_144, 0x400ull, is_dir ? 0x41EDu : 0x816Du, is_dir ? 0 : fs::RamfsFileSize(rn), 0, 4);
+            return 0;
+        }
+        // Check if FAT32 vol 0 has the directory too; either way it is a dir.
+        FillStatRaw(out_stat_144, 0x400ull, 0x41EDu, 0, 0, 4);
+        return 0;
+    }
+
+    // 5. Fallback: FAT32 volume 0 (preserving legacy /HELLO.TXT and /fat/... paths).
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
+    return StatFat32Path(0, StripFatPrefix(canon), out_stat_144);
+}
+
+// =====================================================================
+// Linux syscalls: openat / open / creat / openat2 / close / stat /
+//                 fstat / lstat / newfstatat / access
+// =====================================================================
+
+i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
+{
+    (void)mode;
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEIO;
+
+    const bool follow_final = (flags & kO_NOFOLLOW) == 0;
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (path_rc < 0)
+        return path_rc;
+
+    // 1. Virtual /dev/* devices.
+    const u8 dev_kind = MatchVirtualDev(canon);
+    if (dev_kind != 0)
+    {
+        if ((flags & kO_DIRECTORY) != 0)
+            return kENOTDIR;
+        core::Process::LinuxFd payload{};
+        payload.state = 2;
+        payload.vfs_backing = core::Process::kLinuxFdBackingVirtualDev;
+        payload.vfs_subkind = dev_kind;
+        CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+        return BindSimpleRegularFd(p, payload, flags);
+    }
+    if (StrEq(canon, "/dev/stdin") || StrEq(canon, "/dev/stdout") || StrEq(canon, "/dev/stderr"))
+    {
+        if (!follow_final)
+            return kELOOP;
+        const u32 target_fd = StrEq(canon, "/dev/stdin") ? 0u : (StrEq(canon, "/dev/stdout") ? 1u : 2u);
+        const i32 dup = core::LinuxFdDuplicateLowest(p, target_fd, 3, (flags & kO_CLOEXEC) != 0);
+        return (dup < 0) ? kEMFILE : static_cast<i64>(dup);
+    }
+
+    // 2. Virtual /proc/self/fd/<N> & /dev/fd/<N> (duplicate the referenced fd).
+    u32 proc_fd = 0;
+    if (MatchProcFdIndex(p, canon, &proc_fd))
+    {
+        if (!follow_final)
+            return kELOOP;
+        const i32 dup = core::LinuxFdDuplicateLowest(p, proc_fd, 3, (flags & kO_CLOEXEC) != 0);
+        if (dup < 0)
+            return kEBADF;
+        return static_cast<i64>(dup);
+    }
+
+    // 3. Synthetic /proc/* regular files.
+    const u8 proc_kind = MatchVirtualProcFile(p, canon);
+    if (proc_kind != 0)
+    {
+        if ((flags & kO_DIRECTORY) != 0)
+            return kENOTDIR;
+        const u64 acc = flags & kO_ACCMODE;
+        if (acc == kO_WRONLY || acc == kO_RDWR)
+            return kEACCES;
+        core::Process::LinuxFd payload{};
+        payload.state = 2;
+        payload.vfs_backing = core::Process::kLinuxFdBackingVirtualProc;
+        payload.vfs_subkind = proc_kind;
+        CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+        return BindSimpleRegularFd(p, payload, flags);
+    }
+
+    // 4. All real filesystem paths require kCapFsRead.
+    if (!RequireFsRead(p))
+        return kEACCES;
+
+    // 5. Mounted VFS backends (RamVol /tmp & /run, Fat32 /disk/N, DuetFS).
+    const char* sub = nullptr;
+    const fs::MountEntry* me = fs::VfsMountResolve(canon, &sub);
+    if (me != nullptr)
+    {
+        if (!fs::VfsMountVisibleFromRoot(p->root, me->mount_point))
+            return kENOENT;
+
+        if (me->fs_type == fs::FsType::RamVol)
+        {
+            if (fs::routing::IsKernelPrivateRamVolPath(canon))
+                return kEACCES;
+            if (!follow_final && fs::RamVolIsSymlink(canon))
+                return kELOOP;
+
+            u64 sz = 0;
+            bool is_dir = false;
+            bool sealed = false;
+            bool exists = fs::RamVolStat(canon, &sz, &is_dir, &sealed);
+            if (!exists)
+            {
+                if ((flags & kO_CREAT) == 0)
+                    return kENOENT;
+                if ((flags & kO_DIRECTORY) != 0)
+                    return kENOTDIR;
+                if (!core::ProcessHasCap(p, core::kCapFsWrite))
+                {
+                    core::RecordSandboxDenial(core::kCapFsWrite);
+                    return kEACCES;
+                }
+                if (::duetos::security::CanaryCheck(canon, "open-O_CREAT"))
+                    return kEACCES;
+                if (::duetos::security::PersistenceCheck(canon, "open-O_CREAT"))
+                    return kEACCES;
+                if (!fs::RamVolCreate(canon))
+                    return kEIO;
+                sz = 0;
+                is_dir = false;
+                sealed = false;
+                InotifyPublish(canon, kInCreate);
+            }
+            else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+            {
+                return kEEXIST;
+            }
+
+            if (is_dir)
+            {
+                const u64 acc = flags & kO_ACCMODE;
+                if (acc == kO_WRONLY || acc == kO_RDWR)
+                    return kEISDIR;
+                return OpenDirSnapshotFd(p, canon, canon, flags);
+            }
+            if ((flags & kO_DIRECTORY) != 0)
+                return kENOTDIR;
+
+            const bool open_canary = ::duetos::security::CanaryMatchesPath(canon);
+            if ((flags & kO_TRUNC) != 0)
+            {
+                if (open_canary)
+                {
+                    ::duetos::security::CanaryTrip(canon, "open-O_TRUNC");
+                    return kEACCES;
+                }
+                if (!core::ProcessHasCap(p, core::kCapFsWrite))
+                {
+                    core::RecordSandboxDenial(core::kCapFsWrite);
+                    return kEACCES;
+                }
+                if (::duetos::security::PersistenceCheck(canon, "open-O_TRUNC"))
+                    return kEACCES;
+                if (!fs::RamVolTruncate(canon, 0))
+                    return kEIO;
+                sz = 0;
+            }
+
+            core::Process::LinuxFd payload{};
+            payload.state = 2;
+            payload.vfs_backing = core::Process::kLinuxFdBackingRamVol;
+            if (open_canary)
+                payload.flags = core::Process::kLinuxFdFlagCanary;
+            payload.size = static_cast<u32>(sz);
+            CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+            return BindSimpleRegularFd(p, payload, flags);
+        }
+
+        if (me->fs_type == fs::FsType::Fat32)
+        {
+            u8 vol_idx = 0;
+            if (!FindFat32VolumeIndexByBlockHandle(me->block_handle, &vol_idx))
+                return kENOENT;
+            const char* leaf = (sub != nullptr && sub[0] == '/') ? (sub + 1) : sub;
+            return OpenOnFat32Volume(p, vol_idx, leaf, canon, flags);
+        }
+
+        if (me->fs_type == fs::FsType::DuetFs)
+        {
+            const fs::VfsNode vnode = fs::VfsResolve(p->root, canon, 256);
+            if (vnode.backend != fs::VfsBackend::DuetFs)
+                return kENOENT;
+            if (vnode.duetfs_kind == fs::duetfs::kKindDir)
+            {
+                const u64 acc = flags & kO_ACCMODE;
+                if (acc == kO_WRONLY || acc == kO_RDWR)
+                    return kEISDIR;
+                return OpenDirSnapshotFd(p, canon, canon, flags);
+            }
+            if ((flags & kO_DIRECTORY) != 0)
+                return kENOTDIR;
+            core::Process::LinuxFd payload{};
+            payload.state = 2;
+            payload.vfs_backing = core::Process::kLinuxFdBackingDuetFs;
+            payload.first_cluster = vnode.duetfs_node_id;
+            payload.size = static_cast<u32>(vnode.duetfs_size_bytes);
+            CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+            return BindSimpleRegularFd(p, payload, flags);
+        }
+    }
+
+    // 6. Embedded Ramfs (non-directory files take precedence; directories fall
+    //    back to FAT32 volume 0 if FAT32 also has that directory, e.g. "/" or "/bin").
+    if (const fs::RamfsNode* rn = fs::VfsLookup(p->root, canon, 256); rn != nullptr)
+    {
+        if (fs::RamfsNodeRequiresDiagCap(rn) && !core::ProcessHasCap(p, core::kCapDiag))
+        {
+            core::RecordSandboxDenial(core::kCapDiag);
+            return kEACCES;
+        }
+        if (!fs::RamfsIsDir(rn))
+        {
+            if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
+                return kEEXIST;
+            if ((flags & kO_DIRECTORY) != 0)
+                return kENOTDIR;
+            const u64 acc = flags & kO_ACCMODE;
+            if (acc == kO_WRONLY || acc == kO_RDWR || (flags & kO_TRUNC) != 0)
+                return kEROFS;
+            core::Process::LinuxFd payload{};
+            payload.state = 2;
+            payload.vfs_backing = core::Process::kLinuxFdBackingRamfs;
+            payload.size = static_cast<u32>(fs::RamfsFileSize(rn));
+            CopyCStringBounded(payload.path, sizeof(payload.path), canon);
+            return BindSimpleRegularFd(p, payload, flags);
+        }
+        // Directory in Ramfs: if FAT32 vol 0 is mounted and has this directory
+        // (including "/"), prefer the FAT32 directory snapshot so staged ELFs
+        // and files are visible to `ls`. Otherwise open the Ramfs dir.
+        if (LinuxFat32MountVisible(p))
+        {
+            const fs::fat32::Volume* v0 = fs::fat32::Fat32Volume(0);
+            const char* leaf = StripFatPrefix(canon);
+            if (v0 != nullptr)
+            {
+                fs::fat32::DirEntry probe{};
+                const bool is_root = (leaf[0] == '\0');
+                if (is_root || (fs::fat32::Fat32LookupPath(v0, leaf, &probe) && (probe.attributes & 0x10) != 0))
+                    return OpenOnFat32Volume(p, 0, leaf, canon, flags);
+            }
+        }
+        const u64 acc = flags & kO_ACCMODE;
+        if (acc == kO_WRONLY || acc == kO_RDWR)
+            return kEISDIR;
+        return OpenDirSnapshotFd(p, canon, canon, flags);
+    }
+
+    // 7. Fallback: FAT32 volume 0 (handles "/HELLO.TXT", "/fat/...", "/lib64/...").
+    if (!LinuxFat32MountVisible(p))
+        return kENOENT;
+    return OpenOnFat32Volume(p, 0, StripFatPrefix(canon), canon, flags);
+}
+
+i64 DoOpen(u64 user_path, u64 flags, u64 mode)
+{
+    return DoOpenat(kAtFdCwd, user_path, flags, mode);
+}
+
+// Linux: close(fd). Centralised teardown detaches table ownership via
+// LinuxFdUnbind and runs KFile callbacks outside the fd-table lock, then
+// wakes poll/epoll/select waiters so EOF/HUP is observed immediately.
 i64 DoClose(u64 fd)
 {
     core::Process* p = core::CurrentProcess();
     if (p == nullptr || fd >= 16)
-    {
         return kEBADF;
-    }
     // Spectre v1 nospec — see DoWrite for the rationale.
     fd = util::MaskedIndex(fd, 16);
-    // Reserved-tty slots (state 1) on fd 0/1/2 stay pinned and refuse close.
-    // Redirected stdio slots (state != 1, e.g. dup2 or spawn-attached pipes)
-    // close normally so closing a redirected write end delivers EOF.
     if (fd < 3)
     {
         core::LinuxFdAcquired acquired{};
@@ -375,8 +1502,10 @@ i64 DoClose(u64 fd)
             return kEBADF;
         if (acquired.snapshot.state == 1)
         {
+            // Keep default reserved stdio slot intact while returning 0 so
+            // programs that close stdout/stderr on exit (e.g. mawk) succeed.
             core::LinuxFdAcquiredRelease(&acquired);
-            return kEBADF;
+            return 0;
         }
         core::LinuxFdDetached detached{};
         const bool unbound = core::LinuxFdUnbindAcquired(p, static_cast<u32>(fd), &acquired, &detached);
@@ -384,53 +1513,28 @@ i64 DoClose(u64 fd)
         if (!unbound)
             return kEBADF;
         core::LinuxFdDetachedRelease(&detached);
+        LinuxPollEventWake();
         return 0;
     }
 
-    // Centralised teardown returns ownership explicitly so pool
-    // callbacks cannot run beneath the fd-table lock.
     core::LinuxFdDetached detached{};
     if (!core::LinuxFdUnbind(p, static_cast<u32>(fd), &detached))
         return kEBADF;
     core::LinuxFdDetachedRelease(&detached);
+    LinuxPollEventWake();
     return 0;
 }
 
-// Linux: stat(path, buf) / lstat(path, buf).
-// Looks up the path in FAT32 volume 0, fills a struct stat, copies
-// it to user. Treats symlinks as regular files (we have none).
 i64 DoStat(u64 user_path, u64 user_buf)
 {
-    core::Process* p = core::CurrentProcess();
-    if (!RequireFsRead(p))
-        return kEACCES;
-    if (!LinuxFat32MountVisible(p))
-        return kENOENT;
-    char path[64];
-    const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
-        return kEFAULT;
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-        return kENAMETOOLONG;
-    if (HasDotDotSegment(path))
-        return kEACCES;
-
-    const auto* v = fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
-        return kENOENT;
-    fs::fat32::DirEntry entry;
-    if (!fs::fat32::Fat32LookupPath(v, StripFatPrefix(path), &entry))
-        return kENOENT;
-
-    u8 sbuf[144];
-    FillStatFromEntry(entry, sbuf);
-    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf)))
-        return kEFAULT;
-    return 0;
+    return DoNewFstatat(kAtFdCwd, user_path, user_buf, 0);
 }
 
-// Linux: fstat(fd, buf). Synthesises a DirEntry from the fd's
-// cached state; doesn't re-read the directory.
+i64 DoLstat(u64 user_path, u64 user_buf)
+{
+    return DoNewFstatat(kAtFdCwd, user_path, user_buf, kAtSymlinkNofollow);
+}
+
 i64 DoFstat(u64 fd, u64 user_buf)
 {
     core::Process* p = core::CurrentProcess();
@@ -441,133 +1545,75 @@ i64 DoFstat(u64 fd, u64 user_buf)
     core::LinuxFdAcquired acquired{};
     if (!core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired))
         return kEBADF;
-    const auto state = acquired.snapshot.state;
-    fs::fat32::DirEntry entry;
-    for (u64 i = 0; i < sizeof(entry.name); ++i)
-        entry.name[i] = 0;
-    if (state == 1)
-    {
-        // tty — character-device-ish. Mode S_IFCHR | 0600 = 020600 = 0x2180.
-        u8 sbuf[144];
-        for (u64 i = 0; i < sizeof(sbuf); ++i)
-            sbuf[i] = 0;
-        // st_mode at 24:
-        sbuf[24] = 0x80;
-        sbuf[25] = 0x21;
-        // st_nlink=1 at 16:
-        sbuf[16] = 1;
-        const bool copied = mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf));
-        core::LinuxFdAcquiredRelease(&acquired);
-        if (!copied)
-            return kEFAULT;
-        return 0;
-    }
-    if (state != 2)
-    {
-        core::LinuxFdAcquiredRelease(&acquired);
-        return kEBADF;
-    }
-    entry.attributes = 0;
-    entry.first_cluster = acquired.snapshot.first_cluster;
-    entry.size_bytes = acquired.snapshot.size;
+
     u8 sbuf[144];
-    FillStatFromEntry(entry, sbuf);
-    const bool copied = mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf));
+    const bool ok = LinuxFillStatFromSnapshot(p, acquired.snapshot, sbuf);
     core::LinuxFdAcquiredRelease(&acquired);
-    if (!copied)
+    if (!ok)
+        return kEBADF;
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf)))
         return kEFAULT;
     return 0;
 }
 
-// lstat is identical to stat in v0 — there are no symlinks.
-i64 DoLstat(u64 user_path, u64 user_buf)
-{
-    return DoStat(user_path, user_buf);
-}
-
-// Linux: access(path, mode). v0 implements as a presence probe —
-// if FAT32LookupPath finds the entry, return 0 (success); else
-// -ENOENT. The `mode` bits (R_OK, W_OK, X_OK, F_OK) are ignored:
-// everything in FAT32 is effectively rwx from the Linux task's
-// perspective.
 i64 DoAccess(u64 user_path, u64 mode)
 {
     (void)mode;
     core::Process* p = core::CurrentProcess();
-    if (!RequireFsRead(p))
-        return kEACCES;
-    if (!LinuxFat32MountVisible(p))
-        return kENOENT;
-    char path[64];
-    const auto copy = mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path));
-    if (copy.status == mm::UserStringCopyStatus::Fault || copy.status == mm::UserStringCopyStatus::BadArgument)
-        return kEFAULT;
-    if (copy.status == mm::UserStringCopyStatus::NoTerminator)
-        return kENAMETOOLONG;
-    if (HasDotDotSegment(path))
-        return kEACCES;
-    const auto* v = fs::fat32::Fat32Volume(0);
-    if (v == nullptr)
-        return kENOENT;
-    fs::fat32::DirEntry entry;
-    return fs::fat32::Fat32LookupPath(v, StripFatPrefix(path), &entry) ? 0 : kENOENT;
+    if (p == nullptr)
+        return kEIO;
+    char canon[256];
+    const i64 rc = CopyAndCanonicalizeLinuxPath(p, user_path, canon, true);
+    if (rc < 0)
+        return rc;
+    u8 sbuf[144];
+    return LinuxStatCanonicalPath(p, canon, true, sbuf);
 }
 
-// Linux: openat(dirfd, pathname, flags, mode). Modern glibc's
-// `open()` is usually `openat(AT_FDCWD, ...)` under the hood —
-// this handler is what real compiled-C binaries actually hit.
-// v0 only honours AT_FDCWD; any other dirfd is -EBADF until
-// per-fd directory state lands (same limitation fchdir has).
-i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
-{
-    if (dirfd != kAtFdCwd)
-        return kEBADF;
-    return DoOpen(user_path, flags, mode);
-}
-
-// Linux: newfstatat(dirfd, pathname, statbuf, flags).
-// Shape: if AT_EMPTY_PATH (0x1000) is set + dirfd is a valid fd,
-// stat the fd (≡ fstat). Else resolve `pathname` relative to
-// dirfd (we only accept AT_FDCWD for now). No-follow-symlink
-// flag (0x100) is accepted + ignored — we have no symlinks.
 i64 DoNewFstatat(i64 dirfd, u64 user_path, u64 user_buf, u64 flags)
 {
-    constexpr u64 kAtEmptyPath = 0x1000;
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     if ((flags & kAtEmptyPath) != 0)
     {
-        if (dirfd < 0)
-            return kEBADF;
-        return DoFstat(static_cast<u64>(dirfd), user_buf);
+        // Linux: when AT_EMPTY_PATH is set and pathname is "", stat dirfd.
+        char probe = '\0';
+        if (user_path != 0)
+        {
+            if (!mm::CopyFromUser(&probe, reinterpret_cast<const void*>(user_path), 1))
+                return kEFAULT;
+        }
+        if (probe == '\0')
+        {
+            if (dirfd < 0)
+                return kEBADF;
+            return DoFstat(static_cast<u64>(dirfd), user_buf);
+        }
     }
-    if (dirfd != kAtFdCwd)
-        return kEBADF;
-    return DoStat(user_path, user_buf);
+    core::Process* p = core::CurrentProcess();
+    if (p == nullptr)
+        return kEIO;
+    const bool follow_final = (flags & kAtSymlinkNofollow) == 0;
+    char canon[256];
+    const i64 path_rc = CopyAndCanonicalizeLinuxPathAt(p, dirfd, user_path, canon, follow_final);
+    if (path_rc < 0)
+        return path_rc;
+    u8 sbuf[144];
+    const i64 stat_rc = LinuxStatCanonicalPath(p, canon, follow_final, sbuf);
+    if (stat_rc < 0)
+        return stat_rc;
+    if (!mm::CopyToUser(reinterpret_cast<void*>(user_buf), sbuf, sizeof(sbuf)))
+        return kEFAULT;
+    return 0;
 }
 
-// =============================================================
-// creat + openat2 — re-shapes of open/openat for legacy and
-// extended-flags callers.
-// =============================================================
-
-// creat(path, mode) — equivalent to open(path,
-// O_CREAT|O_WRONLY|O_TRUNC, mode). Linux's libc stopped using
-// this ages ago but ld.so and a couple of legacy build tools
-// still reach for it on bootstrap.
 i64 DoCreat(u64 user_path, u64 mode)
 {
-    constexpr u64 kOCreat = 0x40;
-    constexpr u64 kOWrOnly = 0x1;
-    constexpr u64 kOTrunc = 0x200;
-    return DoOpen(user_path, kOCreat | kOWrOnly | kOTrunc, mode);
+    return DoOpenat(kAtFdCwd, user_path, kO_CREAT | kO_WRONLY | kO_TRUNC, mode);
 }
 
-// openat2(dirfd, path, how_struct, how_size) — extended openat
-// where the open arguments are bundled in a `struct open_how`
-// (flags, mode, resolve). v0 reads the first two fields and
-// passes them to DoOpenat; resolve flags (RESOLVE_NO_SYMLINKS,
-// RESOLVE_BENEATH, ...) are advisory and quietly ignored.
 i64 DoOpenat2(i64 dirfd, u64 user_path, u64 user_how, u64 how_size)
 {
+    dirfd = static_cast<i64>(static_cast<i32>(dirfd));
     if (how_size < 24)
         return kEINVAL;
     struct OpenHow

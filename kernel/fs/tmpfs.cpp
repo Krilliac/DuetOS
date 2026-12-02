@@ -480,6 +480,7 @@ enum class RamKind : u8
 {
     Dir,
     File,
+    Symlink,
 };
 
 struct RamNode
@@ -490,10 +491,11 @@ struct RamNode
     RamNode* parent;
     RamNode* sibling; // next child of `parent`
     RamNode* child;   // first child (Dir only)
-    u64 size;         // logical bytes (File only)
+    u64 size;         // logical bytes (File or Symlink length)
     mm::PhysAddr* frames;
-    u32 frame_count; // frames currently backing the file
-    u32 frame_cap;   // capacity of the `frames` array
+    u32 frame_count;      // frames currently backing the file
+    u32 frame_cap;        // capacity of the `frames` array
+    char* symlink_target; // KMalloc'd NUL-terminated target (Symlink only)
 };
 
 constinit RamNode* g_ram_root = nullptr;
@@ -575,6 +577,7 @@ RamNode* RamAllocNode(RamKind kind, const char* name, u64 name_len, RamNode* par
     n->frames = nullptr;
     n->frame_count = 0;
     n->frame_cap = 0;
+    n->symlink_target = nullptr;
     if (parent != nullptr)
     {
         n->sibling = parent->child;
@@ -714,9 +717,14 @@ void RamFreeFrames(RamNode* f)
     {
         mm::KFree(f->frames);
     }
+    if (f->symlink_target != nullptr)
+    {
+        mm::KFree(f->symlink_target);
+    }
     f->frames = nullptr;
     f->frame_count = 0;
     f->frame_cap = 0;
+    f->symlink_target = nullptr;
 }
 
 void RamUnlinkChild(RamNode* parent, RamNode* victim)
@@ -973,7 +981,7 @@ bool RamVolUnlink(const char* path)
 {
     sync::SpinLockRecursiveGuard g(g_ram_lock);
     RamNode* f = RamWalk(path, false, nullptr, nullptr);
-    if (f == nullptr || f->kind != RamKind::File || f->sealed)
+    if (f == nullptr || (f->kind != RamKind::File && f->kind != RamKind::Symlink) || f->sealed)
     {
         return false;
     }
@@ -1000,6 +1008,152 @@ bool RamVolRmdir(const char* path)
     }
     mm::KFree(d);
     return true;
+}
+
+bool RamVolRename(const char* src_path, const char* dst_path)
+{
+    if (src_path == nullptr || dst_path == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* src = RamWalk(src_path, false, nullptr, nullptr);
+    if (src == nullptr || src == g_ram_root || src->sealed)
+    {
+        return false;
+    }
+    RamNode* dst_existing = RamWalk(dst_path, false, nullptr, nullptr);
+    if (dst_existing == src)
+    {
+        return true;
+    }
+    const char* dst_leaf = nullptr;
+    u64 dst_leaf_len = 0;
+    RamNode* dst_parent = RamWalk(dst_path, true, &dst_leaf, &dst_leaf_len);
+    if (dst_parent == nullptr)
+    {
+        return false;
+    }
+    if (src->kind == RamKind::Dir)
+    {
+        for (RamNode* cur = dst_parent; cur != nullptr; cur = cur->parent)
+        {
+            if (cur == src)
+            {
+                return false; // cannot move directory into its own subtree
+            }
+        }
+    }
+    if (dst_existing != nullptr)
+    {
+        if (dst_existing == g_ram_root || dst_existing->sealed)
+        {
+            return false;
+        }
+        if (src->kind == RamKind::Dir)
+        {
+            if (dst_existing->kind != RamKind::Dir || dst_existing->child != nullptr)
+            {
+                return false;
+            }
+        }
+        else if (dst_existing->kind == RamKind::Dir)
+        {
+            return false;
+        }
+        RamFreeFrames(dst_existing);
+        if (dst_existing->parent != nullptr)
+        {
+            RamUnlinkChild(dst_existing->parent, dst_existing);
+        }
+        mm::KFree(dst_existing);
+    }
+    if (src->parent != nullptr)
+    {
+        RamUnlinkChild(src->parent, src);
+    }
+    RamCopyName(src->name, dst_leaf, dst_leaf_len);
+    src->parent = dst_parent;
+    src->sibling = dst_parent->child;
+    dst_parent->child = src;
+    return true;
+}
+
+bool RamVolSymlink(const char* path, const char* target)
+{
+    if (path == nullptr || target == nullptr || target[0] == '\0')
+    {
+        return false;
+    }
+    constexpr u64 kMaxTarget = 1023;
+    const u64 tlen = RamStrLen(target);
+    if (tlen == 0 || tlen > kMaxTarget)
+    {
+        return false;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    if (RamWalk(path, false, nullptr, nullptr) != nullptr)
+    {
+        return false;
+    }
+    const char* leaf = nullptr;
+    u64 leaf_len = 0;
+    RamNode* parent = RamWalk(path, true, &leaf, &leaf_len);
+    if (parent == nullptr)
+    {
+        return false;
+    }
+    auto* copy = static_cast<char*>(mm::KMalloc(tlen + 1));
+    if (copy == nullptr)
+    {
+        return false;
+    }
+    for (u64 i = 0; i < tlen; ++i)
+    {
+        copy[i] = target[i];
+    }
+    copy[tlen] = '\0';
+    RamNode* n = RamAllocNode(RamKind::Symlink, leaf, leaf_len, parent);
+    if (n == nullptr)
+    {
+        mm::KFree(copy);
+        return false;
+    }
+    n->symlink_target = copy;
+    n->size = tlen;
+    return true;
+}
+
+i64 RamVolReadlink(const char* path, char* out, u64 out_cap)
+{
+    if (path == nullptr || out == nullptr || out_cap == 0)
+    {
+        return -1;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    if (n == nullptr || n->kind != RamKind::Symlink || n->symlink_target == nullptr)
+    {
+        return -1;
+    }
+    const u64 to_copy = (n->size < out_cap - 1) ? n->size : (out_cap - 1);
+    for (u64 i = 0; i < to_copy; ++i)
+    {
+        out[i] = n->symlink_target[i];
+    }
+    out[to_copy] = '\0';
+    return static_cast<i64>(to_copy);
+}
+
+bool RamVolIsSymlink(const char* path)
+{
+    if (path == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockRecursiveGuard g(g_ram_lock);
+    RamNode* n = RamWalk(path, false, nullptr, nullptr);
+    return n != nullptr && n->kind == RamKind::Symlink;
 }
 
 bool RamVolSeal(const char* path)

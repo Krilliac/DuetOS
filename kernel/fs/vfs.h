@@ -149,10 +149,10 @@ struct VfsNode
     u32 duetfs_size_bytes;
     u32 duetfs_child_count;
     /// RamVol-backed nodes — the absolute in-volume path snapshot
-    /// (e.g. "/run/foo"). RamVol is path-addressed and its node
+    /// (e.g. "/run/foo" or "/tmp/bar"). RamVol is path-addressed and its node
     /// structs are module-private, so the path IS the stable
     /// handle; reads re-resolve via fs::RamVolRead/Stat. NUL-term.
-    char ramvol_path[192];
+    char ramvol_path[256];
     /// ext4-backed nodes — mount block_handle + on-disk inode number
     /// (a stable handle), plus a size / is-dir snapshot. Reads
     /// re-derive the InodeInfo via `ext4::Ext4ReadInode` then stream
@@ -224,6 +224,115 @@ inline bool VfsPathHasTraversal(const char* path, u64 path_max)
     }
     return false;
 }
+
+/// Root-jailed POSIX path canonicalizer.
+/// Resolves `raw_path` (anchored against `cwd` when relative) into an absolute
+/// NUL-terminated path in `out` (capacity `out_cap`):
+///   - collapses repeated '/'
+///   - drops '.' components
+///   - pops one component on '..', clamping at '/' so traversal can NEVER
+///     escape the caller's jail root (`Process::root`)
+/// Returns false on null/empty input, nesting overflow (>64 segments), or
+/// output buffer overflow.
+inline bool VfsCanonicalizePath(const char* cwd, const char* raw_path, char* out, u64 out_cap)
+{
+    if (raw_path == nullptr || raw_path[0] == '\0' || out == nullptr || out_cap < 2)
+    {
+        return false;
+    }
+
+    constexpr u32 kMaxDepth = 64;
+    u64 seg_pos[kMaxDepth];
+    u32 depth = 0;
+    u64 out_len = 0;
+
+    auto push_path = [&](const char* src) -> bool
+    {
+        if (src == nullptr)
+        {
+            return true;
+        }
+        u64 i = 0;
+        while (src[i] != '\0')
+        {
+            while (src[i] == '/')
+            {
+                ++i;
+            }
+            if (src[i] == '\0')
+            {
+                break;
+            }
+            const u64 start = i;
+            while (src[i] != '\0' && src[i] != '/')
+            {
+                ++i;
+            }
+            const u64 len = i - start;
+            if (len == 1 && src[start] == '.')
+            {
+                continue;
+            }
+            if (len == 2 && src[start] == '.' && src[start + 1] == '.')
+            {
+                if (depth > 0)
+                {
+                    --depth;
+                    out_len = seg_pos[depth];
+                }
+                continue;
+            }
+            if (depth >= kMaxDepth)
+            {
+                return false;
+            }
+            if (out_len + 1 + len >= out_cap)
+            {
+                return false;
+            }
+            seg_pos[depth++] = out_len;
+            out[out_len++] = '/';
+            for (u64 k = 0; k < len; ++k)
+            {
+                out[out_len++] = src[start + k];
+            }
+        }
+        return true;
+    };
+
+    if (raw_path[0] != '/')
+    {
+        if (cwd != nullptr && cwd[0] != '\0')
+        {
+            if (!push_path(cwd))
+            {
+                return false;
+            }
+        }
+    }
+    if (!push_path(raw_path))
+    {
+        return false;
+    }
+    if (out_len == 0)
+    {
+        out[0] = '/';
+        out[1] = '\0';
+    }
+    else
+    {
+        out[out_len] = '\0';
+    }
+    return true;
+}
+
+/// Canonicalize `raw_path` (against `cwd` when relative) and expand symlinks
+/// visible from `root` (RamVol + DuetFS) up to `max_depth` (clamped <= 8).
+/// Every symlink expansion is re-canonicalized root-jailed to `root`.
+/// Sets `*out_loop = true` when the symlink hop bound is exceeded.
+bool VfsResolvePathFollowingSymlinks(const RamfsNode* root, const char* cwd, const char* raw_path,
+                                     char* resolved_path_out, u64 resolved_path_cap, bool follow_final = true,
+                                     u32 max_depth = 8, bool* out_loop = nullptr);
 
 /// True when `mount_point` may be crossed from `root`. The trusted
 /// boot root owns the global mount namespace; sandbox/custom roots
