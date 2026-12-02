@@ -227,11 +227,94 @@ __declspec(dllexport) void RtlInitAnsiString(ANSI_STRING* dst, const char* src)
     dst->Buffer = (char*)src;
 }
 
+__declspec(dllexport) void RtlInitString(ANSI_STRING* dst, const char* src)
+{
+    RtlInitAnsiString(dst, src);
+}
+
 __declspec(dllexport) void RtlFreeUnicodeString(UNICODE_STRING* s)
 {
-    /* The flat stub is kOffReturnZero — caller-allocated
-     * string, nothing to free. Matches. */
-    (void)s;
+    if (s == (UNICODE_STRING*)0)
+        return;
+    const unsigned long long addr = (unsigned long long)(SIZE_T)s->Buffer;
+    if (addr >= 0x50000000ULL && addr < 0x60000000ULL)
+        RtlFreeHeap((HANDLE)0, 0, s->Buffer);
+    s->Length = 0;
+    s->MaximumLength = 0;
+    s->Buffer = (wchar_t16*)0;
+}
+
+__declspec(dllexport) void RtlFreeAnsiString(ANSI_STRING* s)
+{
+    if (s == (ANSI_STRING*)0)
+        return;
+    const unsigned long long addr = (unsigned long long)(SIZE_T)s->Buffer;
+    if (addr >= 0x50000000ULL && addr < 0x60000000ULL)
+        RtlFreeHeap((HANDLE)0, 0, s->Buffer);
+    s->Length = 0;
+    s->MaximumLength = 0;
+    s->Buffer = (char*)0;
+}
+
+__declspec(dllexport) NTSTATUS RtlAnsiStringToUnicodeString(UNICODE_STRING* dst, const ANSI_STRING* src,
+                                                            unsigned char alloc_dst)
+{
+    if (dst == (UNICODE_STRING*)0 || src == (const ANSI_STRING*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    const ULONG chars = (ULONG)src->Length;
+    const ULONG need_bytes = (chars + 1UL) * 2UL;
+    if (need_bytes > 0xFFFFUL)
+        return 0xC000000DUL; /* STATUS_INVALID_PARAMETER */
+    if (alloc_dst)
+    {
+        wchar_t16* buf = (wchar_t16*)RtlAllocateHeap((HANDLE)0, 0, (SIZE_T)need_bytes);
+        if (buf == (wchar_t16*)0)
+            return NTSTATUS_NO_MEMORY;
+        dst->Buffer = buf;
+        dst->MaximumLength = (unsigned short)need_bytes;
+    }
+    else
+    {
+        if (dst->Buffer == (wchar_t16*)0 || (ULONG)dst->MaximumLength < need_bytes)
+            return 0x80000005UL; /* STATUS_BUFFER_OVERFLOW */
+    }
+    for (ULONG i = 0; i < chars; ++i)
+        dst->Buffer[i] = src->Buffer ? (wchar_t16)(unsigned char)src->Buffer[i] : 0;
+    dst->Buffer[chars] = 0;
+    dst->Length = (unsigned short)(chars * 2UL);
+    return NTSTATUS_SUCCESS;
+}
+
+__declspec(dllexport) NTSTATUS RtlUnicodeStringToAnsiString(ANSI_STRING* dst, const UNICODE_STRING* src,
+                                                            unsigned char alloc_dst)
+{
+    if (dst == (ANSI_STRING*)0 || src == (const UNICODE_STRING*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    const ULONG chars = (ULONG)(src->Length / 2u);
+    const ULONG need_bytes = chars + 1UL;
+    if (need_bytes > 0xFFFFUL)
+        return NTSTATUS_INVALID_PARAMETER;
+    if (alloc_dst)
+    {
+        char* buf = (char*)RtlAllocateHeap((HANDLE)0, 0, (SIZE_T)need_bytes);
+        if (buf == (char*)0)
+            return NTSTATUS_NO_MEMORY;
+        dst->Buffer = buf;
+        dst->MaximumLength = (unsigned short)need_bytes;
+    }
+    else
+    {
+        if (dst->Buffer == (char*)0 || (ULONG)dst->MaximumLength < need_bytes)
+            return 0x80000005UL; /* STATUS_BUFFER_OVERFLOW */
+    }
+    for (ULONG i = 0; i < chars; ++i)
+    {
+        const wchar_t16 ch = src->Buffer ? src->Buffer[i] : 0;
+        dst->Buffer[i] = (ch <= 0xFFu) ? (char)(unsigned char)ch : '?';
+    }
+    dst->Buffer[chars] = '\0';
+    dst->Length = (unsigned short)chars;
+    return NTSTATUS_SUCCESS;
 }
 
 /* Rtl critical section — alias to the caller-owned atomic

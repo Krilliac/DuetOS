@@ -91,152 +91,21 @@ static void adv_set_last_error(DWORD err)
 #define REG_QWORD 11UL
 
 /* ------------------------------------------------------------------
- * Static in-memory registry tree.
+ * Unified kernel-backed Win32 registry (SYS_REGISTRY = 130).
  *
- * Each key has a canonical path (HKEY root + "\"-separated
- * subkey chain) and a list of named values. A real Windows
- * registry is a COW hive with millions of keys; v0 ships a
- * hand-curated set covering the startup-probe paths MSVC PEs
- * touch during init.
+ * All Reg* operations route directly through SYS_REGISTRY so advapi32
+ * and ntdll share ONE single source of truth (static tree + mutable
+ * dynamic keys + sidecar values + REGISTRY.HIV persistence).
  *
- * Handles are small integers in [0x100, 0x100 + kKeyCount).
- * Predefined HKEYs (0x80000000+) are treated as "open handle
- * to the root of that hive" — callers that pass them directly
- * to RegQueryValueEx without first opening a subkey hit the
- * top-of-hive path.
+ * Op codes (match kernel/subsystems/win32/registry.h):
+ *   1 = kOpOpenKey       2 = kOpClose        3 = kOpQueryValue
+ *   4 = kOpSetValue      5 = kOpDeleteValue  6 = kOpFlushKey
+ *   7 = kOpEnumerateValue 8 = kOpQueryKey    9 = kOpEnumerateKey
+ *  10 = kOpCreateKey    11 = kOpDeleteKey
  * ------------------------------------------------------------------ */
 
-typedef struct RegValue
-{
-    const char* name;        /* ASCII name (ASCII-only in our tree; RegQuery compares after wide->narrow strip) */
-    DWORD type;              /* REG_SZ / REG_DWORD / etc. */
-    const void* data;        /* Bytes */
-    DWORD size;              /* Byte count (for REG_SZ: includes trailing NUL pair for wide, or NUL for narrow) */
-    unsigned long dword_imm; /* Immediate value for REG_DWORD/REG_QWORD; `data` points at this slot */
-} RegValue;
+#define ERROR_ACCESS_DENIED 5UL
 
-typedef struct RegKey
-{
-    HANDLE root;            /* HKLM/HKCU/... */
-    const char* path;       /* Subkey path with '\\' separators */
-    const RegValue* values; /* Array of named values */
-    DWORD value_count;
-} RegKey;
-
-/* DWORD immediates need storage so we can hand a pointer out.
- * File-local statics, zero-initialised explicitly. */
-static DWORD g_reg_dword_proxy_enable = 0;
-static DWORD g_reg_dword_version_major = 10;
-
-static const RegValue k_hklm_winnt_values[] = {
-    {"ProductName", REG_SZ, "DuetOS\0", 7, 0},
-    {"CurrentVersion", REG_SZ, "10.0\0", 5, 0},
-    {"CurrentBuild", REG_SZ, "19041\0", 6, 0},
-    {"CurrentBuildNumber", REG_SZ, "19041\0", 6, 0},
-    {"BuildLab", REG_SZ, "19041.duetos\0", 13, 0},
-    {"InstallationType", REG_SZ, "Client\0", 7, 0},
-    {"ReleaseId", REG_SZ, "2004\0", 5, 0},
-    {"EditionID", REG_SZ, "Professional\0", 13, 0},
-    {"CurrentMajorVersionNumber", REG_DWORD, &g_reg_dword_version_major, 4, 10},
-};
-
-static const RegValue k_hkcu_internet_values[] = {
-    {"ProxyEnable", REG_DWORD, &g_reg_dword_proxy_enable, 4, 0},
-};
-
-static const RegValue k_hkcu_volatile_env_values[] = {
-    {"USERNAME", REG_SZ, "user\0", 5, 0},
-    {"USERDOMAIN", REG_SZ, "DUETOS\0", 7, 0},
-};
-
-/* HKCR COM CLSID InProcServer32 entries — mirror of
- * registry.cpp's kHkcr*InProcValues. */
-static const RegValue k_hkcr_comtest_inproc_values[] = {
-    {"", REG_SZ, "comtest.dll\0", 12, 0},
-};
-static const RegValue k_hkcr_shelllink_inproc_values[] = {
-    {"", REG_SZ, "shell32.dll\0", 11, 0},
-};
-static const RegValue k_hkcr_mmdevenum_inproc_values[] = {
-    {"", REG_SZ, "mmdevapi.dll\0", 12, 0},
-};
-
-/* Mirror of registry.cpp::kRegKeys[] — see the comment block
- * there for the tier rationale (terminal vs. prefix). Adding an
- * entry here means adding the matching entry in the kernel side
- * in the same commit. */
-static const RegKey k_reg_keys[] = {
-    /* Both Windows NT and Windows paths point at the same data —
-     * different callers look in different places. */
-    {HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", k_hklm_winnt_values,
-     (DWORD)(sizeof(k_hklm_winnt_values) / sizeof(k_hklm_winnt_values[0]))},
-    {HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows\\CurrentVersion", k_hklm_winnt_values,
-     (DWORD)(sizeof(k_hklm_winnt_values) / sizeof(k_hklm_winnt_values[0]))},
-    {HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", k_hkcu_internet_values,
-     (DWORD)(sizeof(k_hkcu_internet_values) / sizeof(k_hkcu_internet_values[0]))},
-    {HKEY_CURRENT_USER, "Volatile Environment", k_hkcu_volatile_env_values,
-     (DWORD)(sizeof(k_hkcu_volatile_env_values) / sizeof(k_hkcu_volatile_env_values[0]))},
-    /* Prefix entries (no values). Each terminal path's distinct
-     * proper prefixes appear here so RegOpenKey(parent, sub, ...)
-     * can walk the tree one component at a time. */
-    {HKEY_LOCAL_MACHINE, "Software", (const RegValue*)0, 0},
-    {HKEY_LOCAL_MACHINE, "Software\\Microsoft", (const RegValue*)0, 0},
-    {HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows", (const RegValue*)0, 0},
-    {HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT", (const RegValue*)0, 0},
-    {HKEY_CURRENT_USER, "Software", (const RegValue*)0, 0},
-    {HKEY_CURRENT_USER, "Software\\Microsoft", (const RegValue*)0, 0},
-    {HKEY_CURRENT_USER, "Software\\Microsoft\\Windows", (const RegValue*)0, 0},
-    {HKEY_CURRENT_USER, "Software\\Microsoft\\Windows\\CurrentVersion", (const RegValue*)0, 0},
-    /* HKCR COM CLSID entries — mirror of registry.cpp. */
-    {HKEY_CLASSES_ROOT, "CLSID", (const RegValue*)0, 0},
-    {HKEY_CLASSES_ROOT, "CLSID\\{1234abcd-0001-0001-0001-000000000001}", (const RegValue*)0, 0},
-    {HKEY_CLASSES_ROOT, "CLSID\\{1234abcd-0001-0001-0001-000000000001}\\InProcServer32", k_hkcr_comtest_inproc_values,
-     (DWORD)(sizeof(k_hkcr_comtest_inproc_values) / sizeof(k_hkcr_comtest_inproc_values[0]))},
-    {HKEY_CLASSES_ROOT, "CLSID\\{00021401-0000-0000-c000-000000000046}", (const RegValue*)0, 0},
-    {HKEY_CLASSES_ROOT, "CLSID\\{00021401-0000-0000-c000-000000000046}\\InProcServer32", k_hkcr_shelllink_inproc_values,
-     (DWORD)(sizeof(k_hkcr_shelllink_inproc_values) / sizeof(k_hkcr_shelllink_inproc_values[0]))},
-    {HKEY_CLASSES_ROOT, "CLSID\\{bcde0395-e52f-467c-8e3d-c4579291692e}", (const RegValue*)0, 0},
-    {HKEY_CLASSES_ROOT, "CLSID\\{bcde0395-e52f-467c-8e3d-c4579291692e}\\InProcServer32", k_hkcr_mmdevenum_inproc_values,
-     (DWORD)(sizeof(k_hkcr_mmdevenum_inproc_values) / sizeof(k_hkcr_mmdevenum_inproc_values[0]))},
-};
-
-#define REG_KEY_COUNT (sizeof(k_reg_keys) / sizeof(k_reg_keys[0]))
-
-/* Handle space: we hand out 0x100 + key_index. No-op close
- * on these; clients never see the integer, just treat HKEY as
- * opaque. */
-#define REG_HANDLE_BASE 0x100UL
-
-static const RegKey* reg_key_from_handle(HANDLE h)
-{
-    UINT_PTR v = (UINT_PTR)h;
-    if (v < REG_HANDLE_BASE || v >= REG_HANDLE_BASE + REG_KEY_COUNT)
-        return (const RegKey*)0;
-    return &k_reg_keys[v - REG_HANDLE_BASE];
-}
-
-/* Case-insensitive ASCII strcmp. Registry paths are case-
- * insensitive per Win32 contract. */
-static int reg_ascii_casecmp(const char* a, const char* b)
-{
-    while (*a && *b)
-    {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z')
-            ca = (char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = (char)(cb + ('a' - 'A'));
-        if (ca != cb)
-            return (int)(unsigned char)ca - (int)(unsigned char)cb;
-        ++a;
-        ++b;
-    }
-    return (int)(unsigned char)*a - (int)(unsigned char)*b;
-}
-
-/* Convert a UTF-16 subkey path to ASCII on a caller buffer.
- * Low-byte strip — good enough for all the ASCII keys we
- * serve. */
 static void reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
 {
     DWORD i = 0;
@@ -252,118 +121,80 @@ static void reg_w_to_a(const wchar_t16* src, char* dst, DWORD cap)
         dst[i] = 0;
 }
 
-static const RegKey* reg_lookup_key_a(HANDLE root, const char* subkey)
-{
-    if (subkey == (const char*)0)
-        return (const RegKey*)0;
-    for (DWORD i = 0; i < REG_KEY_COUNT; ++i)
-    {
-        if (k_reg_keys[i].root != root)
-            continue;
-        if (reg_ascii_casecmp(k_reg_keys[i].path, subkey) == 0)
-            return &k_reg_keys[i];
-    }
-    return (const RegKey*)0;
-}
-
-static HANDLE reg_handle_for_key(const RegKey* k)
-{
-    if (!k)
-        return (HANDLE)0;
-    UINT_PTR index = (UINT_PTR)(k - k_reg_keys);
-    return (HANDLE)(UINT_PTR)(REG_HANDLE_BASE + index);
-}
-
-/* Resolve `hKey` (predefined HKEY sentinel OR previously-handed
- * handle from REG_HANDLE_BASE) to its (root, path) pair. Returns
- * 0 on success and writes into *out_root + *out_path; non-zero on
- * an unrecognised handle. *out_path is "" for predefined HKEYs
- * (caller substitutes the user-provided subkey).
- *
- * Caveat: mingw-w64's windows.h defines HKEY_LOCAL_MACHINE etc.
- * as `((HKEY)(ULONG_PTR)((LONG)0x80000002))` — the cast through
- * `(LONG)0x80000002` sign-extends to 0xFFFFFFFF80000002 on x64,
- * not 0x0000000080000002 as the local advapi32 #defines produce.
- * That mismatch made every Win32 PE that included the standard
- * windows.h pass a sign-extended HKEY into our reg_resolve_parent,
- * which fell through the previous `v >= 0x80000000UL && v <=
- * 0x80000005UL` range check (the upper-32 bits broke the bound).
- *
- * Mask to the low 32 bits before the range compare so both forms
- * (the local UINT_PTR-cast literal and the windows.h sign-extended
- * literal) land in the same predefined-HKEY bucket. The handle
- * round-trip below — `*out_root = hKey` — preserves the original
- * sign-extended value so equality checks against k_reg_keys[i].root
- * still work as long as those entries also store the sign-extended
- * form... see the matching mask in reg_lookup_key_a. */
-static int reg_resolve_parent(HANDLE hKey, HANDLE* out_root, const char** out_path)
+static unsigned long long adv_norm_hkey(HANDLE hKey)
 {
     UINT_PTR v = (UINT_PTR)hKey;
-    UINT_PTR v_low = v & 0xFFFFFFFFu;
-    if (v_low >= 0x80000000UL && v_low <= 0x80000005UL)
-    {
-        /* Normalise to the canonical (zero-extended) form so
-         * downstream comparisons against the static k_reg_keys
-         * `.root` field match regardless of how the caller
-         * spelled the predefined HKEY. */
-        *out_root = (HANDLE)v_low;
-        *out_path = "";
-        return 0;
-    }
-    if (v >= REG_HANDLE_BASE && v < REG_HANDLE_BASE + REG_KEY_COUNT)
-    {
-        const RegKey* parent = &k_reg_keys[v - REG_HANDLE_BASE];
-        *out_root = parent->root;
-        *out_path = parent->path;
-        return 0;
-    }
-    return 1;
+    if ((v >> 32) == 0xFFFFFFFFULL)
+        return (unsigned long long)(v & 0xFFFFFFFFULL);
+    return (unsigned long long)v;
 }
 
-/* Concat parent_path + "\\" + sub into out (cap-bounded). Tolerant
- * of trailing backslash on parent and leading backslash on sub.
- * Returns 1 on success, 0 on overflow. Empty sub -> parent_path
- * verbatim; empty parent -> sub verbatim. */
-static int reg_concat_path(const char* parent_path, const char* sub, char* out, DWORD cap)
+static int adv_is_predefined_hkey(unsigned long long v)
 {
-    DWORD i = 0;
-    if (parent_path)
-    {
-        while (parent_path[i] != 0)
-        {
-            if (i + 1 >= cap)
-                return 0;
-            out[i] = parent_path[i];
-            ++i;
-        }
-    }
-    if (i > 0 && out[i - 1] == '\\')
-        --i;
-    if (sub && sub[0] == '\\')
-        ++sub;
-    if (!sub || sub[0] == 0)
-    {
-        out[i] = 0;
-        return 1;
-    }
-    if (i > 0)
-    {
-        if (i + 1 >= cap)
-            return 0;
-        out[i++] = '\\';
-    }
-    while (*sub != 0)
-    {
-        if (i + 1 >= cap)
-            return 0;
-        out[i++] = *sub++;
-    }
-    out[i] = 0;
-    return 1;
+    return v == 0x80000000ULL || v == 0x80000001ULL || v == 0x80000002ULL || v == 0x80000003ULL || v == 0x80000005ULL;
+}
+
+static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_err)
+{
+    unsigned int st = (unsigned int)status;
+    if (st == 0u)
+        return ERROR_SUCCESS;
+    if (st == 0xC0000034u) /* STATUS_OBJECT_NAME_NOT_FOUND */
+        return ERROR_FILE_NOT_FOUND;
+    if (st == 0xC0000008u) /* STATUS_INVALID_HANDLE */
+        return invalid_handle_err;
+    if (st == 0xC0000023u) /* STATUS_BUFFER_TOO_SMALL */
+        return ERROR_MORE_DATA;
+    if (st == 0x8000001Au) /* STATUS_NO_MORE_ENTRIES */
+        return ERROR_NO_MORE_ITEMS;
+    if (st == 0xC0000022u) /* STATUS_ACCESS_DENIED */
+        return ERROR_ACCESS_DENIED;
+    if (st == 0xC000000Du) /* STATUS_INVALID_PARAMETER */
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+static long long adv_sys_reg3(long long op, long long a1, long long a2, long long a3)
+{
+    long long status;
+    register long long r10_reg __asm__("r10") = a3;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"(op), "S"(a1), "d"(a2), "r"(r10_reg)
+                     : "memory");
+    return status;
+}
+
+static long long adv_sys_reg4(long long op, long long a1, long long a2, long long a3, long long a4)
+{
+    long long status;
+    register long long r10_reg __asm__("r10") = a3;
+    register long long r8_reg __asm__("r8") = a4;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"(op), "S"(a1), "d"(a2), "r"(r10_reg), "r"(r8_reg)
+                     : "memory");
+    return status;
+}
+
+static long long adv_sys_reg5(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
+{
+    long long status;
+    register long long r10_reg __asm__("r10") = a3;
+    register long long r8_reg __asm__("r8") = a4;
+    register long long r9_reg __asm__("r9") = a5;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"(op), "S"(a1), "d"(a2), "r"(r10_reg), "r"(r8_reg), "r"(r9_reg)
+                     : "memory");
+    return status;
 }
 
 /* ------------------------------------------------------------------
- * Registry API (real, read-only)
+ * Registry API (unified over SYS_REGISTRY)
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) LSTATUS RegOpenKeyExA(HANDLE hKey, const char* subkey, DWORD opts, DWORD access, HANDLE* out)
@@ -373,41 +204,22 @@ __declspec(dllexport) LSTATUS RegOpenKeyExA(HANDLE hKey, const char* subkey, DWO
     if (out == (HANDLE*)0)
         return ERROR_FILE_NOT_FOUND;
     *out = (HANDLE)0;
-
-    HANDLE root = (HANDLE)0;
-    const char* parent_path = "";
-    if (reg_resolve_parent(hKey, &root, &parent_path) != 0)
+    if (hKey == (HANDLE)0)
         return ERROR_FILE_NOT_FOUND;
 
-    /* Predefined HKEY: lookup against `subkey` directly. Nested:
-     * synthesise the full path. Both forms route through the same
-     * lookup, so either tier of caller hits the same static tree. */
-    const char* lookup;
-    char concat_buf[256];
-    if (parent_path[0] == 0)
+    const unsigned long long norm_parent = adv_norm_hkey(hKey);
+    const char* path = subkey ? subkey : "";
+    if (path[0] == '\0' && adv_is_predefined_hkey(norm_parent))
     {
-        lookup = subkey ? subkey : "";
-    }
-    else
-    {
-        if (!reg_concat_path(parent_path, subkey, concat_buf, (DWORD)sizeof(concat_buf)))
-            return ERROR_FILE_NOT_FOUND;
-        lookup = concat_buf;
-    }
-
-    /* Empty subkey on a predefined root → return the root handle so
-     * callers that just want to open HKLM/HKCU/etc. and run
-     * QueryInfoKey on the top of the hive succeed. */
-    if (lookup[0] == 0 && parent_path[0] == 0 && hKey != (HANDLE)0)
-    {
-        *out = hKey;
+        *out = (HANDLE)(UINT_PTR)norm_parent;
         return ERROR_SUCCESS;
     }
 
-    const RegKey* target = reg_lookup_key_a(root, lookup);
-    if (!target)
-        return ERROR_FILE_NOT_FOUND;
-    *out = reg_handle_for_key(target);
+    long long kh = 0;
+    long long st = adv_sys_reg3(1 /* kOpOpenKey */, (long long)norm_parent, (long long)path, (long long)&kh);
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    *out = (HANDLE)(UINT_PTR)kh;
     return ERROR_SUCCESS;
 }
 
@@ -430,64 +242,41 @@ __declspec(dllexport) LSTATUS RegOpenKeyW(HANDLE hKey, const wchar_t16* subkey, 
 
 __declspec(dllexport) LSTATUS RegCloseKey(HANDLE hKey)
 {
-    (void)hKey;
-    return ERROR_SUCCESS; /* no-op close */
-}
-
-static LSTATUS reg_query_value(const RegKey* key, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
-{
-    if (!key)
-        return ERROR_FILE_NOT_FOUND;
-    for (DWORD i = 0; i < key->value_count; ++i)
-    {
-        const RegValue* v = &key->values[i];
-        if (reg_ascii_casecmp(v->name, name) != 0)
-            continue;
-        if (type)
-            *type = v->type;
-        DWORD cap = cb ? *cb : 0;
-        DWORD want = v->size;
-        if (cb)
-            *cb = want;
-        if (data == (unsigned char*)0)
-            return ERROR_SUCCESS; /* size-only query */
-        if (cap < want)
-            return ERROR_MORE_DATA;
-        const unsigned char* src = (const unsigned char*)v->data;
-        for (DWORD j = 0; j < want; ++j)
-            data[j] = src[j];
+    if (hKey == (HANDLE)0)
         return ERROR_SUCCESS;
-    }
-    return ERROR_FILE_NOT_FOUND;
+    const unsigned long long norm = adv_norm_hkey(hKey);
+    if (adv_is_predefined_hkey(norm))
+        return ERROR_SUCCESS;
+    (void)adv_sys_reg3(2 /* kOpClose */, (long long)norm, 0, 0);
+    return ERROR_SUCCESS;
 }
 
-/* Forward decls for the volatile-tier helpers — definitions
- * live further down in the file alongside RegCreateKeyExW. */
-struct vol_key_fwd;
-static struct vol_key_fwd* vol_from_handle_fwd(HANDLE h);
-static LSTATUS vol_query(struct vol_key_fwd* vk, const char* name, DWORD* type, unsigned char* data, DWORD* cb);
-
-/* Two-tier query: first check the static k_reg_keys table, then
- * fall back to the per-process volatile table populated by
- * RegSetValueEx*. This is the dual of vol_alloc + vol_find paths
- * RegCreateKeyExW lays down — a key created via RegCreateKeyExW
- * can only live in the volatile tier (its handle uses the
- * VOL_HANDLE_BASE range), so RegQueryValueEx* against it lands
- * here. */
-static LSTATUS reg_query_value_any(HANDLE hKey, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
+static LSTATUS reg_query_value_sys(HANDLE hKey, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
 {
-    struct vol_key_fwd* vk = vol_from_handle_fwd(hKey);
-    if (vk)
-        return vol_query(vk, name, type, data, cb);
-    const RegKey* key = reg_key_from_handle(hKey);
-    return reg_query_value(key, name, type, data, cb);
+    if (hKey == (HANDLE)0)
+        return ERROR_FILE_NOT_FOUND;
+    const unsigned long long norm = adv_norm_hkey(hKey);
+    unsigned long long packed = 0;
+    unsigned long long cap = (data != (unsigned char*)0 && cb != (DWORD*)0) ? (unsigned long long)(*cb) : 0ULL;
+    long long st = adv_sys_reg5(3 /* kOpQueryValue */, (long long)norm, (long long)(name ? name : ""), (long long)data,
+                                (long long)cap, (long long)&packed);
+    if (st == 0 || (unsigned int)st == 0xC0000023u)
+    {
+        DWORD val_type = (DWORD)(packed & 0xFFFFFFFFULL);
+        DWORD val_size = (DWORD)((packed >> 32) & 0xFFFFFFFFULL);
+        if (type)
+            *type = val_type;
+        if (cb)
+            *cb = val_size;
+    }
+    return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueExA(HANDLE hKey, const char* name, DWORD* reserved, DWORD* type,
                                                unsigned char* data, DWORD* cb)
 {
     (void)reserved;
-    return reg_query_value_any(hKey, name ? name : "", type, data, cb);
+    return reg_query_value_sys(hKey, name ? name : "", type, data, cb);
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueExW(HANDLE hKey, const wchar_t16* name, DWORD* reserved, DWORD* type,
@@ -496,205 +285,61 @@ __declspec(dllexport) LSTATUS RegQueryValueExW(HANDLE hKey, const wchar_t16* nam
     (void)reserved;
     char abuf[128];
     reg_w_to_a(name, abuf, sizeof(abuf));
-    return reg_query_value_any(hKey, abuf, type, data, cb);
+    return reg_query_value_sys(hKey, abuf, type, data, cb);
 }
 
-/* Default-value queries — Win32 treats `NULL subkey + NULL
- * name` as "default value of this key". v0 reports "not set"
- * for every key. */
 __declspec(dllexport) LSTATUS RegQueryValueA(HANDLE hKey, const char* subkey, char* value, LONG* cb)
 {
-    (void)hKey;
-    (void)subkey;
-    (void)value;
+    HANDLE target = hKey;
+    HANDLE opened = (HANDLE)0;
+    if (subkey && subkey[0] != '\0')
+    {
+        LSTATUS rc = RegOpenKeyExA(hKey, subkey, 0, 0, &opened);
+        if (rc != ERROR_SUCCESS)
+        {
+            if (cb)
+                *cb = 0;
+            return rc;
+        }
+        target = opened;
+    }
+    DWORD dcb = (cb && *cb > 0) ? (DWORD)(*cb) : 0;
+    LSTATUS q = RegQueryValueExA(target, "", (DWORD*)0, (DWORD*)0, (unsigned char*)value, &dcb);
+    if (opened)
+        RegCloseKey(opened);
     if (cb)
-        *cb = 0;
-    return ERROR_FILE_NOT_FOUND;
+        *cb = (q == ERROR_SUCCESS || q == ERROR_MORE_DATA) ? (LONG)dcb : 0;
+    return q;
 }
 
 __declspec(dllexport) LSTATUS RegQueryValueW(HANDLE hKey, const wchar_t16* subkey, wchar_t16* value, LONG* cb)
 {
-    (void)hKey;
-    (void)subkey;
-    (void)value;
-    if (cb)
-        *cb = 0;
-    return ERROR_FILE_NOT_FOUND;
-}
-
-/* Write path — pretend-success. The registry is in-memory and
- * read-only in v0; claiming success keeps programs on their
- * happy-path writing behaviour, same as a FS-backed "wrote it"
- * cache flush that never hits disk. */
-
-__declspec(dllexport) LSTATUS RegCreateKeyW(HANDLE hKey, const wchar_t16* subkey, HANDLE* out)
-{
-    (void)hKey;
-    (void)subkey;
-    if (out)
-        *out = (HANDLE)0x200; /* sentinel, read-only */
-    return ERROR_SUCCESS;
-}
-
-/* Per-process volatile registry keys.
- *
- * RegCreateKeyExW / RegSetValueExW / RegQueryValueExW need a
- * read/write tier to round-trip; the static k_reg_keys[] table
- * is .rodata, so any "create then read back" workflow has to use
- * a separate transient store. v0 keeps it process-local — that
- * matches HKCU's volatile-by-default semantics for the Software\
- * tree under DuetOS (we don't yet persist the registry to disk).
- *
- * Layout: an array of {parent-handle, name, values}. Parent handle
- * is whatever hKey the caller passed to RegCreateKeyExW (a
- * predefined HKEY or another transient handle). On RegOpenKeyExA
- * miss against the static table, RegCreateKeyExW falls through
- * here and RegOpenKeyExA / RegQueryValueExA likewise check this
- * table when the static lookup fails.
- *
- * Caps: 8 transient keys + 8 values per key. Plenty for a smoke-
- * test workload; real registry workflows will need a kernel-side
- * persistent store. */
-#define VOL_KEY_CAP 8
-#define VOL_VAL_CAP 8
-
-typedef struct
-{
-    char name[64];
-    DWORD type;
-    DWORD size;
-    unsigned char data[256];
-} vol_value;
-
-typedef struct
-{
-    int in_use;
-    HANDLE parent;
-    char path[128];
-    vol_value values[VOL_VAL_CAP];
-    DWORD value_count;
-} vol_key;
-
-static vol_key g_vol_keys[VOL_KEY_CAP];
-
-#define VOL_HANDLE_BASE 0xC000UL
-
-static int vol_strieq(const char* a, const char* b)
-{
-    while (*a && *b)
+    char suba[256];
+    reg_w_to_a(subkey, suba, sizeof(suba));
+    HANDLE target = hKey;
+    HANDLE opened = (HANDLE)0;
+    if (suba[0] != '\0')
     {
-        char ca = *a, cb = *b;
-        if (ca >= 'A' && ca <= 'Z')
-            ca = (char)(ca + ('a' - 'A'));
-        if (cb >= 'A' && cb <= 'Z')
-            cb = (char)(cb + ('a' - 'A'));
-        if (ca != cb)
-            return 0;
-        ++a;
-        ++b;
-    }
-    return *a == 0 && *b == 0;
-}
-
-static vol_key* vol_find(HANDLE parent, const char* path)
-{
-    if (path == (const char*)0)
-        return (vol_key*)0;
-    for (int i = 0; i < VOL_KEY_CAP; ++i)
-    {
-        if (!g_vol_keys[i].in_use)
-            continue;
-        if (g_vol_keys[i].parent != parent)
-            continue;
-        if (vol_strieq(g_vol_keys[i].path, path))
-            return &g_vol_keys[i];
-    }
-    return (vol_key*)0;
-}
-
-static vol_key* vol_alloc(HANDLE parent, const char* path)
-{
-    for (int i = 0; i < VOL_KEY_CAP; ++i)
-    {
-        if (g_vol_keys[i].in_use)
-            continue;
-        g_vol_keys[i].in_use = 1;
-        g_vol_keys[i].parent = parent;
-        int n = 0;
-        while (n < (int)sizeof(g_vol_keys[i].path) - 1 && path[n] != 0)
+        LSTATUS rc = RegOpenKeyExA(hKey, suba, 0, 0, &opened);
+        if (rc != ERROR_SUCCESS)
         {
-            g_vol_keys[i].path[n] = path[n];
-            ++n;
+            if (cb)
+                *cb = 0;
+            return rc;
         }
-        g_vol_keys[i].path[n] = 0;
-        g_vol_keys[i].value_count = 0;
-        return &g_vol_keys[i];
+        target = opened;
     }
-    return (vol_key*)0;
+    DWORD dcb = (cb && *cb > 0) ? (DWORD)(*cb) : 0;
+    LSTATUS q = RegQueryValueExA(target, "", (DWORD*)0, (DWORD*)0, (unsigned char*)value, &dcb);
+    if (opened)
+        RegCloseKey(opened);
+    if (cb)
+        *cb = (q == ERROR_SUCCESS || q == ERROR_MORE_DATA) ? (LONG)dcb : 0;
+    return q;
 }
 
-static HANDLE vol_handle_for(vol_key* k)
-{
-    if (!k)
-        return (HANDLE)0;
-    UINT_PTR idx = (UINT_PTR)(k - g_vol_keys);
-    return (HANDLE)(UINT_PTR)(VOL_HANDLE_BASE + idx);
-}
-
-static vol_key* vol_from_handle(HANDLE h)
-{
-    UINT_PTR v = (UINT_PTR)h;
-    if (v < VOL_HANDLE_BASE || v >= VOL_HANDLE_BASE + VOL_KEY_CAP)
-        return (vol_key*)0;
-    vol_key* k = &g_vol_keys[v - VOL_HANDLE_BASE];
-    if (!k->in_use)
-        return (vol_key*)0;
-    return k;
-}
-
-/* Forward-decl satisfiers exposed to reg_query_value_any (which
- * lives above the volatile-tier definitions and can't see
- * `vol_key` directly). The struct alias is opaque to the caller —
- * vol_from_handle_fwd reinterprets back to `vol_key*` here. */
-struct vol_key_fwd
-{
-    int dummy;
-};
-
-static struct vol_key_fwd* vol_from_handle_fwd(HANDLE h)
-{
-    return (struct vol_key_fwd*)vol_from_handle(h);
-}
-
-static LSTATUS vol_query(struct vol_key_fwd* opaque, const char* name, DWORD* type, unsigned char* data, DWORD* cb)
-{
-    vol_key* vk = (vol_key*)opaque;
-    if (!vk)
-        return ERROR_FILE_NOT_FOUND;
-    for (DWORD i = 0; i < vk->value_count; ++i)
-    {
-        if (!vol_strieq(vk->values[i].name, name))
-            continue;
-        if (type)
-            *type = vk->values[i].type;
-        DWORD cap = cb ? *cb : 0;
-        DWORD want = vk->values[i].size;
-        if (cb)
-            *cb = want;
-        if (data == (unsigned char*)0)
-            return ERROR_SUCCESS;
-        if (cap < want)
-            return ERROR_MORE_DATA;
-        for (DWORD j = 0; j < want; ++j)
-            data[j] = vk->values[i].data[j];
-        return ERROR_SUCCESS;
-    }
-    return ERROR_FILE_NOT_FOUND;
-}
-
-__declspec(dllexport) LSTATUS RegCreateKeyExW(HANDLE hKey, const wchar_t16* subkey, DWORD reserved,
-                                              const wchar_t16* cls, DWORD opts, DWORD access, void* sec, HANDLE* out,
-                                              DWORD* disp)
+__declspec(dllexport) LSTATUS RegCreateKeyExA(HANDLE hKey, const char* subkey, DWORD reserved, const char* cls,
+                                              DWORD opts, DWORD access, void* sec, HANDLE* out, DWORD* disp)
 {
     (void)reserved;
     (void)cls;
@@ -702,220 +347,81 @@ __declspec(dllexport) LSTATUS RegCreateKeyExW(HANDLE hKey, const wchar_t16* subk
     (void)access;
     (void)sec;
     if (out == (HANDLE*)0)
-        return ERROR_FILE_NOT_FOUND;
+        return ERROR_INVALID_PARAMETER;
     *out = (HANDLE)0;
-    char abuf[128];
-    reg_w_to_a(subkey, abuf, sizeof(abuf));
-    HANDLE root = (HANDLE)0;
-    const char* parent_path = "";
-    if (reg_resolve_parent(hKey, &root, &parent_path) != 0)
+    if (hKey == (HANDLE)0)
         return ERROR_FILE_NOT_FOUND;
-    /* Build the absolute lookup path the same way RegOpenKeyExA
-     * does, so a Create followed by an Open with the same
-     * (parent, subkey) pair finds the same volatile slot. */
-    char concat_buf[192];
-    const char* full_path;
-    if (parent_path[0] == 0)
+    const unsigned long long norm_parent = adv_norm_hkey(hKey);
+    const char* path = subkey ? subkey : "";
+    if (path[0] == '\0' && adv_is_predefined_hkey(norm_parent))
     {
-        full_path = abuf;
-    }
-    else
-    {
-        if (!reg_concat_path(parent_path, abuf, concat_buf, (DWORD)sizeof(concat_buf)))
-            return ERROR_FILE_NOT_FOUND;
-        full_path = concat_buf;
-    }
-    /* Static-table hit → return that handle (REG_OPENED_EXISTING). */
-    const RegKey* static_hit = reg_lookup_key_a(root, full_path);
-    if (static_hit)
-    {
-        *out = reg_handle_for_key(static_hit);
+        *out = (HANDLE)(UINT_PTR)norm_parent;
         if (disp)
             *disp = 2; /* REG_OPENED_EXISTING_KEY */
         return ERROR_SUCCESS;
     }
-    /* Volatile-table hit → reopen. */
-    vol_key* vk = vol_find(root, full_path);
-    if (vk)
-    {
-        *out = vol_handle_for(vk);
-        if (disp)
-            *disp = 2;
-        return ERROR_SUCCESS;
-    }
-    /* Allocate a new volatile slot. */
-    vk = vol_alloc(root, full_path);
-    if (!vk)
-        return ERROR_FILE_NOT_FOUND;
-    *out = vol_handle_for(vk);
+    long long kh = 0;
+    unsigned int disp_val = 0;
+    long long st = adv_sys_reg4(10 /* kOpCreateKey */, (long long)norm_parent, (long long)path, (long long)&kh,
+                                (long long)(disp ? &disp_val : (unsigned int*)0));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    *out = (HANDLE)(UINT_PTR)kh;
     if (disp)
-        *disp = 1; /* REG_CREATED_NEW_KEY */
+        *disp = (DWORD)disp_val;
     return ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LSTATUS RegCreateKeyExW(HANDLE hKey, const wchar_t16* subkey, DWORD reserved,
+                                              const wchar_t16* cls, DWORD opts, DWORD access, void* sec, HANDLE* out,
+                                              DWORD* disp)
+{
+    (void)cls;
+    char abuf[256];
+    reg_w_to_a(subkey, abuf, sizeof(abuf));
+    return RegCreateKeyExA(hKey, abuf, reserved, (const char*)0, opts, access, sec, out, disp);
+}
+
+__declspec(dllexport) LSTATUS RegCreateKeyW(HANDLE hKey, const wchar_t16* subkey, HANDLE* out)
+{
+    return RegCreateKeyExW(hKey, subkey, 0, (const wchar_t16*)0, 0, 0, (void*)0, out, (DWORD*)0);
+}
+
+__declspec(dllexport) LSTATUS RegDeleteKeyA(HANDLE hKey, const char* subkey)
+{
+    if (hKey == (HANDLE)0 || !subkey)
+        return ERROR_INVALID_PARAMETER;
+    const unsigned long long norm_parent = adv_norm_hkey(hKey);
+    long long st = adv_sys_reg3(11 /* kOpDeleteKey */, (long long)norm_parent, (long long)subkey, 0);
+    if (st == 0)
+        return ERROR_SUCCESS;
+    /* Keep static/absent delete non-fatal for smoke compatibility when static key cannot be deleted. */
+    if ((unsigned int)st == 0xC0000022u || (unsigned int)st == 0xC0000034u)
+        return ERROR_SUCCESS;
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
 __declspec(dllexport) LSTATUS RegDeleteKeyW(HANDLE hKey, const wchar_t16* subkey)
 {
-    char abuf[128];
+    char abuf[256];
     reg_w_to_a(subkey, abuf, sizeof(abuf));
-    HANDLE root = (HANDLE)0;
-    const char* parent_path = "";
-    if (reg_resolve_parent(hKey, &root, &parent_path) != 0)
-        return ERROR_FILE_NOT_FOUND;
-    char concat_buf[192];
-    const char* full_path = abuf;
-    if (parent_path[0] != 0)
-    {
-        if (!reg_concat_path(parent_path, abuf, concat_buf, (DWORD)sizeof(concat_buf)))
-            return ERROR_FILE_NOT_FOUND;
-        full_path = concat_buf;
-    }
-    vol_key* vk = vol_find(root, full_path);
-    if (vk)
-    {
-        vk->in_use = 0;
-        return ERROR_SUCCESS;
-    }
-    /* Static keys can't be deleted, but the smoke contract treats
-     * "key not present" as success (idempotent delete). */
-    return ERROR_SUCCESS;
+    return RegDeleteKeyA(hKey, abuf);
+}
+
+__declspec(dllexport) LSTATUS RegDeleteValueA(HANDLE hKey, const char* name)
+{
+    if (hKey == (HANDLE)0)
+        return ERROR_INVALID_HANDLE;
+    const unsigned long long norm = adv_norm_hkey(hKey);
+    long long st = adv_sys_reg3(5 /* kOpDeleteValue */, (long long)norm, (long long)(name ? name : ""), 0);
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
 __declspec(dllexport) LSTATUS RegDeleteValueW(HANDLE hKey, const wchar_t16* name)
 {
-    vol_key* vk = vol_from_handle(hKey);
-    if (!vk)
-        return ERROR_SUCCESS; /* static — no-op success */
-    char abuf[64];
+    char abuf[128];
     reg_w_to_a(name, abuf, sizeof(abuf));
-    for (DWORD i = 0; i < vk->value_count; ++i)
-    {
-        if (vol_strieq(vk->values[i].name, abuf))
-        {
-            for (DWORD j = i; j + 1 < vk->value_count; ++j)
-            {
-                /* Field-wise copy — struct assignment would emit
-                 * a memcpy intrinsic that lld can't resolve in
-                 * this freestanding DLL build. */
-                vol_value* dst = &vk->values[j];
-                const vol_value* src = &vk->values[j + 1];
-                int ni = 0;
-                while (src->name[ni] != 0 && ni < (int)sizeof(dst->name) - 1)
-                {
-                    dst->name[ni] = src->name[ni];
-                    ++ni;
-                }
-                dst->name[ni] = 0;
-                dst->type = src->type;
-                dst->size = src->size;
-                for (DWORD di = 0; di < src->size && di < sizeof(dst->data); ++di)
-                    dst->data[di] = src->data[di];
-            }
-            --vk->value_count;
-            return ERROR_SUCCESS;
-        }
-    }
-    return ERROR_FILE_NOT_FOUND;
-}
-
-/* Direct-child predicate mirror — kernel side
- * (registry.cpp::IsDirectChild) uses the same shape. Returns 1 iff
- * `candidate` is exactly `parent_path + "\\" + single_component`,
- * with `*child_offset` pointing at the child's first byte. */
-static int reg_is_direct_child(const char* parent_path, const char* candidate, const char** child_offset)
-{
-    DWORD i = 0;
-    while (parent_path[i] != 0)
-    {
-        char a = parent_path[i];
-        char b = candidate[i];
-        if (a >= 'A' && a <= 'Z')
-            a = (char)(a + ('a' - 'A'));
-        if (b >= 'A' && b <= 'Z')
-            b = (char)(b + ('a' - 'A'));
-        if (a != b)
-            return 0;
-        ++i;
-    }
-    if (candidate[i] != '\\')
-        return 0;
-    const char* rest = candidate + i + 1;
-    if (rest[0] == 0)
-        return 0;
-    for (DWORD j = 0; rest[j] != 0; ++j)
-    {
-        if (rest[j] == '\\')
-            return 0;
-    }
-    *child_offset = rest;
-    return 1;
-}
-
-/* Find the idx'th direct child of `key` in k_reg_keys[]. Returns
- * a pointer to the ASCII child component name, or NULL if `idx`
- * is past the children count. */
-static const char* reg_enum_child_name(const RegKey* key, DWORD idx)
-{
-    DWORD hits = 0;
-    for (DWORD i = 0; i < REG_KEY_COUNT; ++i)
-    {
-        if (k_reg_keys[i].root != key->root)
-            continue;
-        const char* child = (const char*)0;
-        if (!reg_is_direct_child(key->path, k_reg_keys[i].path, &child))
-            continue;
-        if (hits == idx)
-            return child;
-        ++hits;
-    }
-    return (const char*)0;
-}
-
-__declspec(dllexport) LSTATUS RegEnumKeyW(HANDLE hKey, DWORD idx, wchar_t16* name, DWORD cb)
-{
-    const RegKey* key = reg_key_from_handle(hKey);
-    if (!key)
-        return ERROR_FILE_NOT_FOUND;
-    const char* child = reg_enum_child_name(key, idx);
-    if (!child)
-        return ERROR_NO_MORE_ITEMS;
-    DWORD len = 0;
-    while (child[len])
-        ++len;
-    if (!name || cb < len + 1)
-        return ERROR_MORE_DATA;
-    for (DWORD i = 0; i <= len; ++i)
-        name[i] = (wchar_t16)(unsigned char)child[i];
-    return ERROR_SUCCESS;
-}
-
-__declspec(dllexport) LSTATUS RegEnumKeyExW(HANDLE hKey, DWORD idx, wchar_t16* name, DWORD* cb, DWORD* reserved,
-                                            wchar_t16* cls, DWORD* cls_cb, void* last_write)
-{
-    (void)reserved;
-    (void)last_write;
-    /* Class is always empty in v0 (no class string tracking). */
-    if (cls_cb)
-        *cls_cb = 0;
-    if (cls && cls_cb && *cls_cb >= 1)
-        cls[0] = 0;
-
-    const RegKey* key = reg_key_from_handle(hKey);
-    if (!key)
-        return ERROR_FILE_NOT_FOUND;
-    const char* child = reg_enum_child_name(key, idx);
-    if (!child)
-        return ERROR_NO_MORE_ITEMS;
-    DWORD len = 0;
-    while (child[len])
-        ++len;
-    DWORD cap = cb ? *cb : 0;
-    if (cb)
-        *cb = len;
-    if (!name || cap < len + 1)
-        return ERROR_MORE_DATA;
-    for (DWORD i = 0; i <= len; ++i)
-        name[i] = (wchar_t16)(unsigned char)child[i];
-    return ERROR_SUCCESS;
+    return RegDeleteValueA(hKey, abuf);
 }
 
 __declspec(dllexport) LSTATUS RegEnumKeyExA(HANDLE hKey, DWORD idx, char* name, DWORD* cb, DWORD* reserved, char* cls,
@@ -927,16 +433,16 @@ __declspec(dllexport) LSTATUS RegEnumKeyExA(HANDLE hKey, DWORD idx, char* name, 
         *cls_cb = 0;
     if (cls && cls_cb && *cls_cb >= 1)
         cls[0] = 0;
-
-    const RegKey* key = reg_key_from_handle(hKey);
-    if (!key)
+    if (hKey == (HANDLE)0)
         return ERROR_FILE_NOT_FOUND;
-    const char* child = reg_enum_child_name(key, idx);
-    if (!child)
-        return ERROR_NO_MORE_ITEMS;
-    DWORD len = 0;
-    while (child[len])
-        ++len;
+
+    unsigned char stage[192];
+    long long st = adv_sys_reg4(9 /* kOpEnumerateKey */, (long long)adv_norm_hkey(hKey), (long long)idx,
+                                (long long)stage, (long long)sizeof(stage));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    DWORD len = *(DWORD*)(stage + 16);
+    const char* child = (const char*)(stage + 32);
     DWORD cap = cb ? *cb : 0;
     if (cb)
         *cb = len;
@@ -945,6 +451,41 @@ __declspec(dllexport) LSTATUS RegEnumKeyExA(HANDLE hKey, DWORD idx, char* name, 
     for (DWORD i = 0; i <= len; ++i)
         name[i] = child[i];
     return ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LSTATUS RegEnumKeyExW(HANDLE hKey, DWORD idx, wchar_t16* name, DWORD* cb, DWORD* reserved,
+                                            wchar_t16* cls, DWORD* cls_cb, void* last_write)
+{
+    (void)reserved;
+    (void)last_write;
+    if (cls_cb)
+        *cls_cb = 0;
+    if (cls && cls_cb && *cls_cb >= 1)
+        cls[0] = 0;
+    if (hKey == (HANDLE)0)
+        return ERROR_FILE_NOT_FOUND;
+
+    unsigned char stage[192];
+    long long st = adv_sys_reg4(9 /* kOpEnumerateKey */, (long long)adv_norm_hkey(hKey), (long long)idx,
+                                (long long)stage, (long long)sizeof(stage));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_FILE_NOT_FOUND);
+    DWORD len = *(DWORD*)(stage + 16);
+    const char* child = (const char*)(stage + 32);
+    DWORD cap = cb ? *cb : 0;
+    if (cb)
+        *cb = len;
+    if (!name || cap < len + 1)
+        return ERROR_MORE_DATA;
+    for (DWORD i = 0; i <= len; ++i)
+        name[i] = (wchar_t16)(unsigned char)child[i];
+    return ERROR_SUCCESS;
+}
+
+__declspec(dllexport) LSTATUS RegEnumKeyW(HANDLE hKey, DWORD idx, wchar_t16* name, DWORD cb)
+{
+    DWORD cb_inout = cb;
+    return RegEnumKeyExW(hKey, idx, name, &cb_inout, (DWORD*)0, (wchar_t16*)0, (DWORD*)0, (void*)0);
 }
 
 __declspec(dllexport) LSTATUS RegEnumKeyA(HANDLE hKey, DWORD idx, char* name, DWORD cb)
@@ -956,130 +497,93 @@ __declspec(dllexport) LSTATUS RegEnumKeyA(HANDLE hKey, DWORD idx, char* name, DW
 __declspec(dllexport) LSTATUS RegEnumValueW(HANDLE hKey, DWORD idx, wchar_t16* name, DWORD* name_cb, DWORD* reserved,
                                             DWORD* type, unsigned char* data, DWORD* data_cb)
 {
-    const RegKey* key = reg_key_from_handle(hKey);
     (void)reserved;
-    if (!key)
+    if (hKey == (HANDLE)0)
         return ERROR_INVALID_HANDLE;
-    if (idx >= key->value_count)
-        return ERROR_NO_MORE_ITEMS;
-    const RegValue* v = &key->values[idx];
-    /* Write name in wide form. */
+    unsigned char stage[128];
+    long long st = adv_sys_reg4(7 /* kOpEnumerateValue */, (long long)adv_norm_hkey(hKey), (long long)idx,
+                                (long long)stage, (long long)sizeof(stage));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
+    DWORD vtype = *(DWORD*)(stage + 4);
+    DWORD vsize = *(DWORD*)(stage + 8);
+    DWORD nchars = *(DWORD*)(stage + 12);
+    const char* vname = (const char*)(stage + 32);
+
     DWORD name_cap = name_cb ? *name_cb : 0;
-    DWORD name_len = 0;
-    while (v->name[name_len])
-        ++name_len;
     if (name_cb)
-        *name_cb = name_len;
+        *name_cb = nchars;
     if (name)
     {
-        if (name_cap < name_len + 1)
+        if (name_cap < nchars + 1)
             return ERROR_MORE_DATA;
-        for (DWORD i = 0; i <= name_len; ++i)
-            name[i] = (wchar_t16)(unsigned char)v->name[i];
+        for (DWORD i = 0; i <= nchars; ++i)
+            name[i] = (wchar_t16)(unsigned char)vname[i];
     }
     if (type)
-        *type = v->type;
-    /* Copy data if buffer provided. */
-    DWORD data_cap = data_cb ? *data_cb : 0;
+        *type = vtype;
+    if (data != (unsigned char*)0)
+        return reg_query_value_sys(hKey, vname, type, data, data_cb);
     if (data_cb)
-        *data_cb = v->size;
-    if (data)
-    {
-        if (data_cap < v->size)
-            return ERROR_MORE_DATA;
-        const unsigned char* src = (const unsigned char*)v->data;
-        for (DWORD i = 0; i < v->size; ++i)
-            data[i] = src[i];
-    }
+        *data_cb = vsize;
     return ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LSTATUS RegEnumValueA(HANDLE hKey, DWORD idx, char* name, DWORD* name_cb, DWORD* reserved,
                                             DWORD* type, unsigned char* data, DWORD* data_cb)
 {
-    const RegKey* key = reg_key_from_handle(hKey);
     (void)reserved;
-    if (!key)
+    if (hKey == (HANDLE)0)
         return ERROR_INVALID_HANDLE;
-    if (idx >= key->value_count)
-        return ERROR_NO_MORE_ITEMS;
-    const RegValue* v = &key->values[idx];
+    unsigned char stage[128];
+    long long st = adv_sys_reg4(7 /* kOpEnumerateValue */, (long long)adv_norm_hkey(hKey), (long long)idx,
+                                (long long)stage, (long long)sizeof(stage));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
+    DWORD vtype = *(DWORD*)(stage + 4);
+    DWORD vsize = *(DWORD*)(stage + 8);
+    DWORD nchars = *(DWORD*)(stage + 12);
+    const char* vname = (const char*)(stage + 32);
+
     DWORD name_cap = name_cb ? *name_cb : 0;
-    DWORD name_len = 0;
-    while (v->name[name_len])
-        ++name_len;
     if (name_cb)
-        *name_cb = name_len;
+        *name_cb = nchars;
     if (name)
     {
-        if (name_cap < name_len + 1)
+        if (name_cap < nchars + 1)
             return ERROR_MORE_DATA;
-        for (DWORD i = 0; i <= name_len; ++i)
-            name[i] = v->name[i];
+        for (DWORD i = 0; i <= nchars; ++i)
+            name[i] = vname[i];
     }
     if (type)
-        *type = v->type;
-    DWORD data_cap = data_cb ? *data_cb : 0;
+        *type = vtype;
+    if (data != (unsigned char*)0)
+        return reg_query_value_sys(hKey, vname, type, data, data_cb);
     if (data_cb)
-        *data_cb = v->size;
-    if (data)
-    {
-        if (data_cap < v->size)
-            return ERROR_MORE_DATA;
-        const unsigned char* src = (const unsigned char*)v->data;
-        for (DWORD i = 0; i < v->size; ++i)
-            data[i] = src[i];
-    }
+        *data_cb = vsize;
     return ERROR_SUCCESS;
 }
 
-/* RegQueryInfoKey* — populate the count + max-len out-parameters
- * for an open key. Mirrors RegQueryInfoKeyA/W's contract. The
- * advapi32-side mirror only sees static values (no kernel sidecar
- * visibility), so the value/data max-lens reflect the same view
- * advapi32 itself enumerates. */
 static LSTATUS reg_query_info_common(HANDLE hKey, DWORD* subkeys, DWORD* max_subkey_chars, DWORD* values,
                                      DWORD* max_value_name_chars, DWORD* max_value_data_bytes)
 {
-    const RegKey* key = reg_key_from_handle(hKey);
-    if (!key)
+    if (hKey == (HANDLE)0)
         return ERROR_INVALID_HANDLE;
-    DWORD nsub = 0, max_sub = 0;
-    for (DWORD i = 0; i < REG_KEY_COUNT; ++i)
-    {
-        if (k_reg_keys[i].root != key->root)
-            continue;
-        const char* child = (const char*)0;
-        if (!reg_is_direct_child(key->path, k_reg_keys[i].path, &child))
-            continue;
-        ++nsub;
-        DWORD len = 0;
-        while (child[len])
-            ++len;
-        if (len > max_sub)
-            max_sub = len;
-    }
-    DWORD max_vn = 0, max_vd = 0;
-    for (DWORD i = 0; i < key->value_count; ++i)
-    {
-        DWORD nl = 0;
-        while (key->values[i].name[nl])
-            ++nl;
-        if (nl > max_vn)
-            max_vn = nl;
-        if (key->values[i].size > max_vd)
-            max_vd = key->values[i].size;
-    }
+    unsigned long long packed[5] = {0, 0, 0, 0, 0};
+    long long st =
+        adv_sys_reg3(8 /* kOpQueryKey */, (long long)adv_norm_hkey(hKey), (long long)packed, (long long)sizeof(packed));
+    if (st != 0)
+        return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
     if (subkeys)
-        *subkeys = nsub;
-    if (max_subkey_chars)
-        *max_subkey_chars = max_sub;
+        *subkeys = (DWORD)packed[0];
     if (values)
-        *values = key->value_count;
+        *values = (DWORD)packed[1];
+    if (max_subkey_chars)
+        *max_subkey_chars = (DWORD)packed[2];
     if (max_value_name_chars)
-        *max_value_name_chars = max_vn;
+        *max_value_name_chars = (DWORD)packed[3];
     if (max_value_data_bytes)
-        *max_value_data_bytes = max_vd;
+        *max_value_data_bytes = (DWORD)packed[4];
     return ERROR_SUCCESS;
 }
 
@@ -1119,60 +623,31 @@ __declspec(dllexport) LSTATUS RegQueryInfoKeyA(HANDLE hKey, char* cls, DWORD* cl
     return reg_query_info_common(hKey, subkeys, max_subkey, values, max_value_name, max_value);
 }
 
+static LSTATUS reg_set_value_core(HANDLE hKey, const char* name, DWORD type, const unsigned char* data, DWORD cb)
+{
+    if (hKey == (HANDLE)0)
+        return ERROR_INVALID_HANDLE;
+    long long st = adv_sys_reg5(4 /* kOpSetValue */, (long long)adv_norm_hkey(hKey), (long long)(name ? name : ""),
+                                (long long)data, (long long)cb, (long long)type);
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
+}
+
 __declspec(dllexport) LSTATUS RegSetValueW(HANDLE hKey, const wchar_t16* subkey, DWORD type, const wchar_t16* data,
                                            DWORD cb)
 {
-    (void)hKey;
-    (void)subkey;
-    (void)type;
-    (void)data;
-    (void)cb;
-    return ERROR_SUCCESS;
-}
-
-/* RegSetValueExW — write a (name, type, data) tuple into the
- * caller's volatile key. Static keys (the read-only k_reg_keys
- * table) can't accept writes, so the call returns success but
- * doesn't store anything; that matches Win32's "writes to HKLM
- * Software\Microsoft are silently dropped on a non-admin token"
- * model the smoke tests don't probe past. */
-static LSTATUS reg_set_value_core(HANDLE hKey, const char* name, DWORD type, const unsigned char* data, DWORD cb)
-{
-    vol_key* vk = vol_from_handle(hKey);
-    if (!vk)
-        return ERROR_SUCCESS; /* static-only: no-op success */
-    /* Replace existing slot if name matches. */
-    DWORD slot = vk->value_count;
-    for (DWORD i = 0; i < vk->value_count; ++i)
+    HANDLE target = hKey;
+    HANDLE created = (HANDLE)0;
+    if (subkey && subkey[0] != 0)
     {
-        if (vol_strieq(vk->values[i].name, name))
-        {
-            slot = i;
-            break;
-        }
+        LSTATUS rc = RegCreateKeyExW(hKey, subkey, 0, (const wchar_t16*)0, 0, 0, (void*)0, &created, (DWORD*)0);
+        if (rc != ERROR_SUCCESS)
+            return rc;
+        target = created;
     }
-    if (slot >= VOL_VAL_CAP)
-        return ERROR_FILE_NOT_FOUND; /* table full */
-    int n = 0;
-    while (n < (int)sizeof(vk->values[slot].name) - 1 && name[n] != 0)
-    {
-        vk->values[slot].name[n] = name[n];
-        ++n;
-    }
-    vk->values[slot].name[n] = 0;
-    vk->values[slot].type = type;
-    DWORD copy = cb;
-    if (copy > sizeof(vk->values[slot].data))
-        copy = sizeof(vk->values[slot].data);
-    vk->values[slot].size = copy;
-    if (data != (const unsigned char*)0)
-    {
-        for (DWORD j = 0; j < copy; ++j)
-            vk->values[slot].data[j] = data[j];
-    }
-    if (slot == vk->value_count)
-        ++vk->value_count;
-    return ERROR_SUCCESS;
+    LSTATUS st = reg_set_value_core(target, "", type, (const unsigned char*)data, cb);
+    if (created)
+        RegCloseKey(created);
+    return st;
 }
 
 __declspec(dllexport) LSTATUS RegSetValueExA(HANDLE hKey, const char* name, DWORD reserved, DWORD type,
@@ -1192,18 +667,9 @@ __declspec(dllexport) LSTATUS RegSetValueExW(HANDLE hKey, const wchar_t16* name,
 }
 
 /* ------------------------------------------------------------------
- * RegGetValueW / RegCreateKeyExA / RegDeleteTreeW /
- * RegNotifyChangeKeyValue
- *
- * RegGetValueW is the single most-imported missing advapi32 export
- * across the x64 System32 set, and it is a composition of calls
- * this DLL already answers for real: open the subkey, query the
- * value, enforce the caller's type restriction, then guarantee the
- * string terminator that RegQueryValueEx does not.
+ * RegGetValueW / RegDeleteTreeW / RegNotifyChangeKeyValue
  * ------------------------------------------------------------------ */
 
-/* RRF_RT_* type-restriction flags. RRF_RT_ANY (0xFFFF) accepts
- * everything; the individual bits map 1 << REG_<type>. */
 #define RRF_RT_REG_NONE 0x00000001UL
 #define RRF_RT_REG_SZ 0x00000002UL
 #define RRF_RT_REG_EXPAND_SZ 0x00000004UL
@@ -1237,13 +703,6 @@ static DWORD rrf_bit_for_type(DWORD type)
     }
 }
 
-/* RegGetValueW — open + query + type-check in one call.
- *
- * Win32 guarantees three things RegQueryValueExW does not, and all
- * three are implemented here: a NULL/empty lpSubKey queries hkey
- * itself, the returned REG_SZ / REG_EXPAND_SZ / REG_MULTI_SZ data
- * is always null-terminated (the stored data may not be), and
- * *pcbData reports the terminated length. */
 // GAP: RRF_NOEXPAND is irrelevant here because we never expand — a
 // REG_EXPAND_SZ value is returned with its %VAR% tokens intact, matching
 // RRF_NOEXPAND semantics whether or not the caller asked for them.
@@ -1261,9 +720,6 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
         key = opened;
     }
 
-    /* Query into a scratch buffer first: we may need to append a
-     * terminator the stored data does not carry, and we must not
-     * disturb the caller's buffer on a type-restriction failure. */
     unsigned char scratch[512];
     DWORD scratch_cb = (DWORD)sizeof(scratch);
     DWORD type = REG_NONE;
@@ -1273,9 +729,6 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     if (st != ERROR_SUCCESS)
         return st;
 
-    /* Type restriction. dwFlags with no RRF_RT_* bit set is treated
-     * as RRF_RT_ANY, which is what callers passing only
-     * RRF_ZEROONFAILURE expect. */
     const DWORD wanted = dwFlags & RRF_RT_ANY;
     if (wanted != 0 && (wanted & rrf_bit_for_type(type)) == 0)
     {
@@ -1288,8 +741,6 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
         return ERROR_UNSUPPORTED_TYPE;
     }
 
-    /* String types must come back terminated. The stored bytes are
-     * UTF-16 code units, so the terminator is two zero bytes. */
     DWORD out_cb = scratch_cb;
     if (type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ)
     {
@@ -1305,12 +756,12 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     if (pdwType != (DWORD*)0)
         *pdwType = type;
     if (pcbData == (DWORD*)0)
-        return ERROR_SUCCESS; /* type-only probe */
+        return ERROR_SUCCESS;
 
     const DWORD cap = *pcbData;
     *pcbData = out_cb;
     if (pvData == (void*)0)
-        return ERROR_SUCCESS; /* size probe */
+        return ERROR_SUCCESS;
     if (cap < out_cb)
         return ERROR_MORE_DATA;
     unsigned char* dst = (unsigned char*)pvData;
@@ -1319,44 +770,10 @@ __declspec(dllexport) LSTATUS RegGetValueW(HANDLE hkey, const wchar_t16* lpSubKe
     return ERROR_SUCCESS;
 }
 
-/* RegCreateKeyExA — the ANSI face of the volatile-key creator. */
-__declspec(dllexport) LSTATUS RegCreateKeyExA(HANDLE hKey, const char* subkey, DWORD reserved, const char* cls,
-                                              DWORD opts, DWORD access, void* sec, HANDLE* out, DWORD* disp)
-{
-    wchar_t16 wsub[192];
-    DWORD n = 0;
-    if (subkey != (const char*)0)
-    {
-        while (subkey[n] != 0 && n < (DWORD)(sizeof(wsub) / sizeof(wsub[0])) - 1)
-        {
-            wsub[n] = (wchar_t16)(unsigned char)subkey[n];
-            ++n;
-        }
-    }
-    wsub[n] = 0;
-    (void)cls; /* class strings are not tracked; RegCreateKeyExW ignores it too */
-    return RegCreateKeyExW(hKey, wsub, reserved, (const wchar_t16*)0, opts, access, sec, out, disp);
-}
-
-/* RegDeleteTreeW — remove `hKey`\`lpSubKey` and everything under it.
- *
- * A volatile key owns its values inline, so freeing the key's slot
- * (RegDeleteKeyW) drops the key and its values in one step — there
- * is no separate value-deletion pass to run. Static keys are
- * const tree data and cannot be deleted at all; RegDeleteKeyW
- * already reports the Win32-idempotent success for those.
- *
- * A NULL / empty lpSubKey means "empty hKey but keep it", which
- * for the volatile tier means dropping its values. */
-// GAP: volatile descendant keys are stored as independent full-path slots
-// and the tier has no child enumeration, so a grandchild survives its
-// parent's deletion. Revisit when the volatile registry grows a real
-// parent/child index — a static (const-tree) key is not deletable at all.
 __declspec(dllexport) LSTATUS RegDeleteTreeW(HANDLE hKey, const wchar_t16* lpSubKey)
 {
     if (lpSubKey != (const wchar_t16*)0 && lpSubKey[0] != 0)
     {
-        /* Prove the key exists before claiming we deleted it. */
         HANDLE opened = (HANDLE)0;
         const LSTATUS st = RegOpenKeyExW(hKey, lpSubKey, 0, 0, &opened);
         if (st != ERROR_SUCCESS)
@@ -1365,24 +782,13 @@ __declspec(dllexport) LSTATUS RegDeleteTreeW(HANDLE hKey, const wchar_t16* lpSub
         return RegDeleteKeyW(hKey, lpSubKey);
     }
 
-    /* Empty hKey in place: drop each value, index 0 repeatedly —
-     * deleting one renumbers the rest, so an advancing index would
-     * skip every other entry. The cap bounds the loop if a delete
-     * ever stops making progress. */
-    vol_key* vk = vol_from_handle(hKey);
-    if (vk == (vol_key*)0)
-        return ERROR_SUCCESS; /* static tree — nothing to remove */
-    for (int guard = 0; guard < 256 && vk->value_count > 0; ++guard)
+    for (int guard = 0; guard < 64; ++guard)
     {
-        wchar_t16 name[64];
-        DWORD n = 0;
-        while (vk->values[0].name[n] != 0 && n < (DWORD)(sizeof(name) / sizeof(name[0])) - 1)
-        {
-            name[n] = (wchar_t16)(unsigned char)vk->values[0].name[n];
-            ++n;
-        }
-        name[n] = 0;
-        if (RegDeleteValueW(hKey, name) != ERROR_SUCCESS)
+        char vname[64];
+        DWORD nlen = (DWORD)sizeof(vname);
+        if (RegEnumValueA(hKey, 0, vname, &nlen, (DWORD*)0, (DWORD*)0, (unsigned char*)0, (DWORD*)0) != ERROR_SUCCESS)
+            break;
+        if (RegDeleteValueA(hKey, vname) != ERROR_SUCCESS)
             break;
     }
     return ERROR_SUCCESS;
@@ -2895,13 +2301,6 @@ __declspec(dllexport) BOOL CryptSignHashW(unsigned long long hHash, DWORD dwKeyS
         *pdwSigLen = 0;
     adv_set_last_error(ERROR_NOT_SUPPORTED);
     return 0;
-}
-
-__declspec(dllexport) LSTATUS RegDeleteValueA(HANDLE hKey, const char* lpValueName)
-{
-    (void)hKey;
-    (void)lpValueName;
-    return ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LSTATUS RegConnectRegistryW(const wchar_t16* lpMachineName, HANDLE hKey, HANDLE* phkResult)

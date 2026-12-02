@@ -77,6 +77,8 @@
 #include "generated_d3d12_dll.h"
 #include "generated_d3d9_dll.h"
 #include "generated_d3dcompiler_dll.h"
+#include "generated_d3dcompiler_47_dll.h"
+#include "generated_dnsapi_dll.h"
 #include "generated_vulkan_1_dll.h"
 #include "generated_dbghelp_dll.h"
 #include "generated_ddraw_dll.h"
@@ -96,18 +98,23 @@
 #include "generated_kernel32_dll.h"
 #include "generated_kernel32_32_dll.h"
 #include "generated_kernelbase_dll.h"
+#include "generated_mmdevapi_dll.h"
 #include "generated_msimg32_dll.h"
 #include "generated_msvcp140_dll.h"
 #include "generated_msvcrt_dll.h"
 #include "generated_mpr_dll.h"
 #include "generated_msvcrt_32_dll.h"
 #include "generated_ntdll_dll.h"
+#include "generated_ntdll_32_dll.h"
 #include "generated_ole32_dll.h"
+#include "generated_ole32_32_dll.h"
 #include "generated_oleaut32_dll.h"
 #include "generated_opengl32_dll.h"
+#include "generated_opengl32_32_dll.h"
 #include "generated_powrprof_dll.h"
 #include "generated_psapi_dll.h"
 #include "generated_riched32_dll.h"
+#include "generated_rpcrt4_dll.h"
 #include "generated_secur32_dll.h"
 #include "generated_setupapi_dll.h"
 #include "generated_shell32_dll.h"
@@ -115,15 +122,20 @@
 #include "generated_shlwapi_dll.h"
 #include "generated_shlwapi_32_dll.h"
 #include "generated_ucrtbase_dll.h"
+#include "generated_ucrtbase_32_dll.h"
 #include "generated_user32_dll.h"
 #include "generated_user32_32_dll.h"
 #include "generated_userenv_dll.h"
 #include "generated_uxtheme_dll.h"
 #include "generated_vcruntime140_dll.h"
+#include "generated_vcruntime140_1_dll.h"
+#include "generated_vcruntime140_32_dll.h"
 #include "generated_version_dll.h"
+#include "generated_version_32_dll.h"
 #include "generated_winhttp_dll.h"
 #include "generated_wininet_dll.h"
 #include "generated_winmm_dll.h"
+#include "generated_winmm_32_dll.h"
 #include "generated_wldap32_dll.h"
 #include "generated_ws2_32_dll.h"
 #include "generated_ws2_32_32_dll.h"
@@ -222,6 +234,8 @@ struct PrimaryUserStackPrepareContext
 {
     UserStackRange stack;
     mm::AddressSpaceReservationToken reservation;
+    bool start_suspended;
+    u64 primary_tid;
 };
 
 void PreparePrimaryUserStackTask(sched::Task* task, void* raw_context)
@@ -229,6 +243,9 @@ void PreparePrimaryUserStackTask(sched::Task* task, void* raw_context)
     auto* context = static_cast<PrimaryUserStackPrepareContext*>(raw_context);
     KASSERT(task != nullptr && context != nullptr, "proc/spawn", "invalid primary-stack prepare context");
     sched::SchedPrepareOwnedUserStack(task, context->stack, context->reservation);
+    if (context->start_suspended)
+        sched::SchedPrepareInitialSuspend(task);
+    context->primary_tid = sched::TaskId(task);
 }
 
 bool WriteUserRangeToAddressSpace(mm::AddressSpace* as, u64 user_va, const u8* src, u64 len)
@@ -1002,13 +1019,21 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/false},
     {"faultrep.dll", fs::generated::kBinFaultrepDllBytes, fs::generated::kBinFaultrepDllBytes_len,
      /*essential=*/false},
+    {"vcruntime140_1.dll", fs::generated::kBinVcruntime140_1DllBytes, fs::generated::kBinVcruntime140_1DllBytes_len,
+     /*essential=*/false},
+    {"rpcrt4.dll", fs::generated::kBinRpcrt4DllBytes, fs::generated::kBinRpcrt4DllBytes_len,
+     /*essential=*/false},
+    {"d3dcompiler_47.dll", fs::generated::kBinD3dcompiler47DllBytes, fs::generated::kBinD3dcompiler47DllBytes_len,
+     /*essential=*/false},
+    {"mmdevapi.dll", fs::generated::kBinMmdevapiDllBytes, fs::generated::kBinMmdevapiDllBytes_len,
+     /*essential=*/false},
+    {"dnsapi.dll", fs::generated::kBinDnsapiDllBytes, fs::generated::kBinDnsapiDllBytes_len,
+     /*essential=*/false},
 };
 const u64 kPreloadTableCount = sizeof(kPreloadTable) / sizeof(kPreloadTable[0]);
 
-// 32-bit (PE32) preload set — 13 companion DLLs, each mapped at
-// the same ImageBase it was built with (low 4 GiB). kernel32,
-// msvcrt, user32 and gdi32 carry real implementations; the rest
-// are still safe-ignore stubs. Grows as PE32 callers need more.
+// 32-bit (PE32) preload set — 20 companion DLLs, each mapped at
+// the same ImageBase it was built with (low 4 GiB).
 const PreloadEntry kPreloadTablePe32[] = {
     {"kernel32.dll", fs::generated::kBinKernel32_32DllBytes, fs::generated::kBinKernel32_32DllBytes_len,
      /*essential=*/true},
@@ -1018,12 +1043,8 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"gdi32.dll", fs::generated::kBinGdi32_32DllBytes, fs::generated::kBinGdi32_32DllBytes_len,
      /*essential=*/true},
-    /* All PE32 stubs marked essential — they're each ~2-3 KiB
-     * and DllLoad is microseconds. Skipping any of them under
-     * emulator would leave the PE32 IAT walker falling back to
-     * the (unmapped-for-PE32) Win32 thunks catch-all on every
-     * unresolved import, defeating the whole point of the
-     * 32-bit DLL set. */
+    /* All PE32 companions marked essential so PE32 IAT & api-ms-win-*
+     * resolution always sees the full 32-bit surface. */
     {"advapi32.dll", fs::generated::kBinAdvapi32_32DllBytes, fs::generated::kBinAdvapi32_32DllBytes_len,
      /*essential=*/true},
     {"comctl32.dll", fs::generated::kBinComctl32_32DllBytes, fs::generated::kBinComctl32_32DllBytes_len,
@@ -1041,6 +1062,20 @@ const PreloadEntry kPreloadTablePe32[] = {
     {"ws2_32.dll", fs::generated::kBinWs2_32_32DllBytes, fs::generated::kBinWs2_32_32DllBytes_len,
      /*essential=*/true},
     {"bcrypt.dll", fs::generated::kBinBcrypt_32DllBytes, fs::generated::kBinBcrypt_32DllBytes_len,
+     /*essential=*/true},
+    {"ntdll.dll", fs::generated::kBinNtdll_32DllBytes, fs::generated::kBinNtdll_32DllBytes_len,
+     /*essential=*/true},
+    {"vcruntime140.dll", fs::generated::kBinVcruntime140_32DllBytes, fs::generated::kBinVcruntime140_32DllBytes_len,
+     /*essential=*/true},
+    {"ole32.dll", fs::generated::kBinOle32_32DllBytes, fs::generated::kBinOle32_32DllBytes_len,
+     /*essential=*/true},
+    {"winmm.dll", fs::generated::kBinWinmm_32DllBytes, fs::generated::kBinWinmm_32DllBytes_len,
+     /*essential=*/true},
+    {"version.dll", fs::generated::kBinVersion_32DllBytes, fs::generated::kBinVersion_32DllBytes_len,
+     /*essential=*/true},
+    {"opengl32.dll", fs::generated::kBinOpengl32_32DllBytes, fs::generated::kBinOpengl32_32DllBytes_len,
+     /*essential=*/true},
+    {"ucrtbase.dll", fs::generated::kBinUcrtbase_32DllBytes, fs::generated::kBinUcrtbase_32DllBytes_len,
      /*essential=*/true},
 };
 const u64 kPreloadTablePe32Count = sizeof(kPreloadTablePe32) / sizeof(kPreloadTablePe32[0]);
@@ -1067,7 +1102,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline)
+                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
@@ -1363,8 +1398,11 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             // trims boot-smoke overhead without starving real apps.
             if (emulator_pe_report && !active_set[i].essential)
             {
+                const bool directly_imported =
+                    PeImportsDll(pe_bytes, pe_len, active_set[i].name) ||
+                    (ci_eq(active_set[i].name, "secur32.dll") && PeImportsDll(pe_bytes, pe_len, "sspicli.dll"));
                 if (ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll") ||
-                    !PeImportsDll(pe_bytes, pe_len, active_set[i].name))
+                    !directly_imported)
                 {
                     continue;
                 }
@@ -1839,10 +1877,12 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         SerialWrite("\n");
     }
     const u64 pid = proc->pid;
-    PrimaryUserStackPrepareContext stack_context{r.stack, r.stack_reservation};
+    PrimaryUserStackPrepareContext stack_context{r.stack, r.stack_reservation, proc->spawn_suspended, 0};
     if (sched::SchedCreateUserPrepared(&Ring3UserEntry, nullptr, proc->name, proc, &PreparePrimaryUserStackTask,
                                        &stack_context) == nullptr)
         return 0;
+    if (out_primary_tid != nullptr)
+        *out_primary_tid = stack_context.primary_tid;
     return pid;
 }
 

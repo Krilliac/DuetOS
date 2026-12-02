@@ -60,5 +60,6 @@ __declspec(dllexport) DWORD __stdcall GetModuleFileNameA(HANDLE hModule, char* l
 __declspec(dllexport) HANDLE __stdcall LoadLibraryA(const char* lpLibFileName);
 __declspec(dllexport) HANDLE __stdcall LoadLibraryW(const wchar_t16* lpLibFileName);
 __declspec(dllexport) void __stdcall OutputDebugStringA(const char* lpOutputString);
+__declspec(dllexport) void __stdcall SetLastError(DWORD dwErrCode);
 
 #endif /* DUETOS_KERNEL32_32_INTERNAL_H */

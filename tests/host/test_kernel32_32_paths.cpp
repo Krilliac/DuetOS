@@ -79,6 +79,9 @@ int main()
     // ---------------------------------------------------------------
     EXPECT_STREQ(norm("C:\\Foo\\bar.txt"), "/Foo/bar.txt");
     EXPECT_STREQ(norm("c:\\Foo\\bar.txt"), "/Foo/bar.txt");
+    EXPECT_STREQ(norm("X:\\unsorted.txt"), "/disk/0/unsorted.txt");
+    EXPECT_STREQ(norm("x:/sub\\file.bin"), "/disk/0/sub/file.bin");
+    EXPECT_STREQ(norm("X:rel.txt"), "/disk/0/rel.txt");
     EXPECT_STREQ(norm("\\Foo\\bar.txt"), "/Foo/bar.txt");
     EXPECT_STREQ(norm("/etc/version"), "/etc/version");
     // Mixed separators — a real Win32 caller emits both.

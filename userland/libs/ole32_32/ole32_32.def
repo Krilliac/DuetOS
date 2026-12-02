@@ -1,0 +1,27 @@
+LIBRARY ole32.dll
+
+EXPORTS
+    CoInitialize
+    CoInitializeEx
+    CoUninitialize
+    OleInitialize
+    OleUninitialize
+    CoInitializeSecurity
+    CoTaskMemAlloc
+    CoTaskMemFree
+    CoTaskMemRealloc
+    IIDFromString
+    CLSIDFromString
+    StringFromGUID2
+    StringFromIID
+    StringFromCLSID
+    CoCreateGuid
+    PropVariantClear
+    PropVariantCopy
+    CoCreateInstance
+    CoCreateInstanceEx
+    CoGetClassObject
+    CoRegisterClassObject
+    CoRevokeClassObject
+    CoFreeUnusedLibraries
+    CoWaitForMultipleHandles

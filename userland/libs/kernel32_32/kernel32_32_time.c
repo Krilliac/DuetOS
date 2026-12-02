@@ -129,3 +129,156 @@ __declspec(dllexport) BOOL __stdcall QueryPerformanceFrequency(DUET32_FILETIME* 
     }
     return 1;
 }
+
+/* Freestanding 64/32 shift-subtract division — avoids MSVC i386
+ * __aulldiv/__aullrem compiler-rt calls in -nostdlib builds. */
+static unsigned long long k32_u64_divmod32(unsigned long long num, unsigned int den, unsigned int* rem_out)
+{
+    unsigned long long q = 0;
+    unsigned long long r = 0;
+    for (int i = 63; i >= 0; --i)
+    {
+        r = (r << 1) | ((num >> i) & 1ULL);
+        if (r >= (unsigned long long)den)
+        {
+            r -= (unsigned long long)den;
+            q |= (1ULL << i);
+        }
+    }
+    if (rem_out)
+        *rem_out = (unsigned int)r;
+    return q;
+}
+
+__declspec(dllexport) BOOL __stdcall FileTimeToLocalFileTime(const DUET32_FILETIME* lpFileTime,
+                                                             DUET32_FILETIME* lpLocalFileTime)
+{
+    if (!lpFileTime || !lpLocalFileTime)
+        return 0;
+    /* DuetOS operates in UTC. */
+    lpLocalFileTime->dwLowDateTime = lpFileTime->dwLowDateTime;
+    lpLocalFileTime->dwHighDateTime = lpFileTime->dwHighDateTime;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall FileTimeToSystemTime(const DUET32_FILETIME* lpFileTime,
+                                                          DUET32_SYSTEMTIME* lpSystemTime)
+{
+    if (!lpFileTime || !lpSystemTime)
+        return 0;
+    const unsigned long long ticks =
+        ((unsigned long long)lpFileTime->dwHighDateTime << 32) | (unsigned long long)lpFileTime->dwLowDateTime;
+    unsigned int sub_100ns = 0;
+    const unsigned long long total_sec = k32_u64_divmod32(ticks, 10000000u, &sub_100ns);
+    unsigned int sec_of_day = 0;
+    unsigned long long days = k32_u64_divmod32(total_sec, 86400u, &sec_of_day);
+
+    lpSystemTime->wMilliseconds = (unsigned short)(sub_100ns / 10000u);
+    lpSystemTime->wHour = (unsigned short)(sec_of_day / 3600u);
+    sec_of_day %= 3600u;
+    lpSystemTime->wMinute = (unsigned short)(sec_of_day / 60u);
+    lpSystemTime->wSecond = (unsigned short)(sec_of_day % 60u);
+    /* 1601-01-01 was Monday (wDayOfWeek = 1). */
+    unsigned int dow_rem = 0;
+    (void)k32_u64_divmod32(days + 1ULL, 7u, &dow_rem);
+    lpSystemTime->wDayOfWeek = (unsigned short)dow_rem;
+
+    unsigned int year = 1601u;
+    for (;;)
+    {
+        const int leap = ((year % 4u == 0u && year % 100u != 0u) || (year % 400u == 0u));
+        const unsigned int yd = leap ? 366u : 365u;
+        if (days < (unsigned long long)yd)
+            break;
+        days -= (unsigned long long)yd;
+        ++year;
+        if (year > 9999u)
+            return 0;
+    }
+    static const unsigned char kMd[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const int leap = ((year % 4u == 0u && year % 100u != 0u) || (year % 400u == 0u));
+    unsigned int month = 0u;
+    while (month < 12u)
+    {
+        unsigned int md = kMd[month] + ((month == 1u && leap) ? 1u : 0u);
+        if (days < (unsigned long long)md)
+            break;
+        days -= (unsigned long long)md;
+        ++month;
+    }
+    lpSystemTime->wYear = (unsigned short)year;
+    lpSystemTime->wMonth = (unsigned short)(month + 1u);
+    lpSystemTime->wDay = (unsigned short)(days + 1u);
+    return 1;
+}
+
+static void k32_put_dec(wchar_t16* p, unsigned int v, int digits)
+{
+    for (int i = digits - 1; i >= 0; --i)
+    {
+        p[i] = (wchar_t16)('0' + (v % 10u));
+        v /= 10u;
+    }
+}
+
+__declspec(dllexport) int __stdcall GetDateFormatW(DWORD Locale, DWORD dwFlags, const DUET32_SYSTEMTIME* lpDate,
+                                                   const wchar_t16* lpFormat, wchar_t16* lpDateStr, int cchDate)
+{
+    (void)Locale;
+    (void)dwFlags;
+    (void)lpFormat;
+    DUET32_SYSTEMTIME st;
+    if (lpDate)
+        st = *lpDate;
+    else
+        GetSystemTime(&st);
+    wchar_t16 buf[16];
+    k32_put_dec(buf + 0, st.wYear, 4);
+    buf[4] = '-';
+    k32_put_dec(buf + 5, st.wMonth, 2);
+    buf[7] = '-';
+    k32_put_dec(buf + 8, st.wDay, 2);
+    buf[10] = 0;
+    const int need = 11; /* 10 chars + NUL */
+    if (cchDate == 0 || lpDateStr == (wchar_t16*)0)
+        return need;
+    if (cchDate < need)
+    {
+        SetLastError(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    for (int i = 0; i < need; ++i)
+        lpDateStr[i] = buf[i];
+    return need;
+}
+
+__declspec(dllexport) int __stdcall GetTimeFormatW(DWORD Locale, DWORD dwFlags, const DUET32_SYSTEMTIME* lpTime,
+                                                   const wchar_t16* lpFormat, wchar_t16* lpTimeStr, int cchTime)
+{
+    (void)Locale;
+    (void)dwFlags;
+    (void)lpFormat;
+    DUET32_SYSTEMTIME st;
+    if (lpTime)
+        st = *lpTime;
+    else
+        GetSystemTime(&st);
+    wchar_t16 buf[16];
+    k32_put_dec(buf + 0, st.wHour, 2);
+    buf[2] = ':';
+    k32_put_dec(buf + 3, st.wMinute, 2);
+    buf[5] = ':';
+    k32_put_dec(buf + 6, st.wSecond, 2);
+    buf[8] = 0;
+    const int need = 9; /* 8 chars + NUL */
+    if (cchTime == 0 || lpTimeStr == (wchar_t16*)0)
+        return need;
+    if (cchTime < need)
+    {
+        SetLastError(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    for (int i = 0; i < need; ++i)
+        lpTimeStr[i] = buf[i];
+    return need;
+}

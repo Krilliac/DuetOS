@@ -261,8 +261,40 @@ static HANDLE win32_get_inherited_std_handle(DWORD nStdHandle)
     return (HANDLE)(UINT_PTR)rv;
 }
 
+static HANDLE g_std_handle_override[3] = {(HANDLE)0, (HANDLE)0, (HANDLE)0};
+static int g_std_handle_override_set[3] = {0, 0, 0};
+
+__declspec(dllexport) BOOL SetStdHandle(DWORD nStdHandle, HANDLE hHandle)
+{
+    int idx = -1;
+    if (nStdHandle == 0xFFFFFFF6u)
+        idx = 0;
+    else if (nStdHandle == 0xFFFFFFF5u)
+        idx = 1;
+    else if (nStdHandle == 0xFFFFFFF4u)
+        idx = 2;
+    else
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    g_std_handle_override[idx] = hHandle;
+    g_std_handle_override_set[idx] = 1;
+    return 1;
+}
+
 __declspec(dllexport) HANDLE GetStdHandle(DWORD nStdHandle)
 {
+    int idx = -1;
+    if (nStdHandle == 0xFFFFFFF6u)
+        idx = 0;
+    else if (nStdHandle == 0xFFFFFFF5u)
+        idx = 1;
+    else if (nStdHandle == 0xFFFFFFF4u)
+        idx = 2;
+    if (idx >= 0 && g_std_handle_override_set[idx])
+        return g_std_handle_override[idx];
+
     /* If the parent supplied an inheritable handle for this
      * stream via CreateProcess(STARTF_USESTDHANDLES), return
      * that real handle so WriteFile / ReadFile route through
@@ -565,4 +597,88 @@ __declspec(dllexport) void CloseThreadpoolTimer(void* pti)
     t->callback = (DUETOS_TP_TIMER_CALLBACK)0;
     t->context = (void*)0;
     t->in_use = 0;
+}
+
+/* ------------------------------------------------------------------
+ * Direct kernel32 exports needed by kernelbase.dll / API-set
+ * forwarders (so api-ms-win-core-libraryloader / errorhandling /
+ * synch / util / apiquery forwarders resolve cleanly via-DLL).
+ * ------------------------------------------------------------------ */
+
+__declspec(dllexport) void* GetProcAddress(void* hModule, const char* lpProcName)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)57), /* SYS_DLL_PROC_ADDRESS */
+                       "D"((long long)(UINT_PTR)hModule), "S"((long long)(UINT_PTR)lpProcName)
+                     : "memory");
+    return (void*)(UINT_PTR)rv;
+}
+
+__declspec(dllexport) void* SetUnhandledExceptionFilter(void* lpTopLevelExceptionFilter)
+{
+    volatile unsigned long long* slot = (volatile unsigned long long*)0x65000600ULL;
+    unsigned long long prev =
+        __atomic_exchange_n(slot, (unsigned long long)(UINT_PTR)lpTopLevelExceptionFilter, __ATOMIC_SEQ_CST);
+    return (void*)(UINT_PTR)prev;
+}
+
+__declspec(dllexport) LONG UnhandledExceptionFilter(void* ExceptionInfo)
+{
+    volatile unsigned long long* slot = (volatile unsigned long long*)0x65000600ULL;
+    unsigned long long fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (fn != 0ULL)
+        return ((LONG(*)(void*))(UINT_PTR)fn)(ExceptionInfo);
+    return 1; /* EXCEPTION_EXECUTE_HANDLER */
+}
+
+__declspec(dllexport) void* EncodePointer(void* Ptr)
+{
+    return Ptr;
+}
+
+__declspec(dllexport) void* DecodePointer(void* Ptr)
+{
+    return Ptr;
+}
+
+__declspec(dllexport) DWORD WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                   DWORD dwMilliseconds)
+{
+    long long rv;
+    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)dwMilliseconds;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48), /* SYS_WAIT_MULTI */
+                       "D"((long long)(unsigned long long)nCount), "S"((long long)(UINT_PTR)lpHandles),
+                       "d"((long long)(unsigned long long)bWaitAll), "r"(r10_reg)
+                     : "memory");
+    return (DWORD)rv;
+}
+
+__declspec(dllexport) DWORD WaitForMultipleObjectsEx(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                     DWORD dwMilliseconds, BOOL bAlertable)
+{
+    (void)bAlertable;
+    return WaitForMultipleObjects(nCount, lpHandles, bWaitAll, dwMilliseconds);
+}
+
+__declspec(dllexport) LONG ApiSetQueryApiSetPresence(const void* Namespace, unsigned char* Present)
+{
+    (void)Namespace;
+    if (Present != (unsigned char*)0)
+        *Present = 1;
+    return 0; /* STATUS_SUCCESS */
+}
+
+__declspec(dllexport) LONG ApiSetQueryApiSetPresenceEx(const void* Namespace, unsigned char* IsInSchema,
+                                                       unsigned char* Present)
+{
+    (void)Namespace;
+    if (IsInSchema != (unsigned char*)0)
+        *IsInSchema = 1;
+    if (Present != (unsigned char*)0)
+        *Present = 1;
+    return 0; /* STATUS_SUCCESS */
 }

@@ -1,0 +1,965 @@
+/*
+ * userland/libs/msvcrt_32/msvcrt_32_ext.c
+ *
+ * Extended i386 msvcrt.dll exports required by real 32-bit Windows
+ * utilities (SysWOW64/sort.exe, zipalign.exe, SysWOW64/winver.exe):
+ * POSIX fd I/O (_open/_read/_write/_close/_lseeki64/_telli64/_fstati64),
+ * qsort/bsearch, printf/fprintf/sprintf/vsnprintf, strtol/strtoul/strtod,
+ * time/strftime/mktime/localtime/signal, ctype, and collation helpers.
+ */
+
+#include <stdarg.h>
+
+#include "../common/duet32_syscall.h"
+#include "msvcrt_32_stdio.h"
+
+int _fltused = 0;
+
+typedef unsigned int size_t;
+typedef unsigned short wchar_t16;
+typedef unsigned int ULONG;
+typedef long time_t32;
+
+/* Implemented in msvcrt_32.c / msvcrt_32_stdio.c */
+void* malloc(size_t sz);
+void* memcpy(void* dst, const void* src, size_t n);
+void* memset(void* dst, int v, size_t n);
+size_t strlen(const char* s);
+int _stricmp(const char* a, const char* b);
+int _wcsicmp(const wchar_t16* a, const wchar_t16* b);
+char* strchr(const char* s, int c);
+size_t fwrite(const void* buf, size_t sz, size_t n, void* fp);
+int fputc(int c, void* fp);
+int fgetc(void* fp);
+void* __iob_func(void);
+
+/* ------------------------------------------------------------------
+ * Low-level POSIX fd table (_open / _read / _write / _close / _lseeki64)
+ * ------------------------------------------------------------------ */
+
+static unsigned g_m32_fds[32] = {0, 0, 0};
+
+__declspec(dllexport) int _open(const char* path, int oflag, ...)
+{
+    char kpath[256];
+    if (!msvcrt32_normalize_path(path, kpath, sizeof(kpath)))
+        return -1;
+    /* Prepend /disk/0 if rooted with '/' */
+    char full[264];
+    size_t j = 0;
+    if (kpath[0] == '/')
+    {
+        const char* pfx = "/disk/0";
+        while (*pfx)
+            full[j++] = *pfx++;
+    }
+    for (size_t i = 0; kpath[i] && j + 1 < sizeof(full); ++i)
+        full[j++] = kpath[i];
+    full[j] = '\0';
+
+    int create = (oflag & 0x0100) != 0; /* _O_CREAT */
+    int h = create ? duet_syscall2(44 /* SYS_FILE_CREATE */, (ULONG)full, 0u)
+                   : duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, 0u);
+    if (h < 0 && create)
+        h = duet_syscall2(20 /* SYS_FILE_OPEN */, (ULONG)full, 0u);
+    if (h < 0)
+        return -1;
+    for (int fd = 3; fd < 32; ++fd)
+    {
+        if (g_m32_fds[fd] == 0)
+        {
+            g_m32_fds[fd] = (unsigned)h;
+            return fd;
+        }
+    }
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)h);
+    return -1;
+}
+
+__declspec(dllexport) int _read(int fd, void* buf, unsigned cnt)
+{
+    if (fd < 0 || fd >= 32 || !buf)
+        return -1;
+    if (fd == 0)
+        return 0;
+    if (g_m32_fds[fd] == 0)
+        return -1;
+    return duet_syscall3(21 /* SYS_FILE_READ */, g_m32_fds[fd], (ULONG)buf, cnt);
+}
+
+__declspec(dllexport) int _write(int fd, const void* buf, unsigned cnt)
+{
+    if (fd < 0 || fd >= 32 || !buf)
+        return -1;
+    if (fd == 1 || fd == 2)
+        return duet_syscall3(2 /* SYS_WRITE */, 1u, (ULONG)buf, cnt);
+    if (g_m32_fds[fd] == 0)
+        return -1;
+    return duet_syscall3(43 /* SYS_FILE_WRITE */, g_m32_fds[fd], (ULONG)buf, cnt);
+}
+
+__declspec(dllexport) int _close(int fd)
+{
+    if (fd < 3 || fd >= 32 || g_m32_fds[fd] == 0)
+        return -1;
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, g_m32_fds[fd]);
+    g_m32_fds[fd] = 0;
+    return 0;
+}
+
+__declspec(dllexport) long _lseek(int fd, long offset, int origin)
+{
+    if (fd < 3 || fd >= 32 || g_m32_fds[fd] == 0)
+        return -1L;
+    return (long)duet_syscall3(23 /* SYS_FILE_SEEK */, g_m32_fds[fd], (ULONG)offset, (ULONG)origin);
+}
+
+__declspec(dllexport) long long _lseeki64(int fd, long long offset, int origin)
+{
+    return (long long)_lseek(fd, (long)offset, origin);
+}
+
+__declspec(dllexport) long long _telli64(int fd)
+{
+    return (long long)_lseek(fd, 0L, 1 /* SEEK_CUR */);
+}
+
+__declspec(dllexport) int _fstati64(int fd, void* st)
+{
+    if (!st || fd < 0 || fd >= 32)
+        return -1;
+    memset(st, 0, 56);
+    if (fd >= 3 && g_m32_fds[fd] != 0)
+    {
+        unsigned sz_pair[2] = {0u, 0u};
+        (void)duet_syscall2(24 /* SYS_FILE_FSTAT */, g_m32_fds[fd], (ULONG)sz_pair);
+        *(unsigned short*)((unsigned char*)st + 6) = 0x81B6u; /* _S_IFREG */
+        *(unsigned*)((unsigned char*)st + 24) = sz_pair[0];
+        *(unsigned*)((unsigned char*)st + 28) = sz_pair[1];
+    }
+    else
+    {
+        *(unsigned short*)((unsigned char*)st + 6) = 0x21B6u; /* _S_IFCHR */
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _fstat(int fd, void* st)
+{
+    if (!st || fd < 0 || fd >= 32)
+        return -1;
+    memset(st, 0, 36);
+    if (fd >= 3 && g_m32_fds[fd] != 0)
+    {
+        unsigned sz_pair[2] = {0u, 0u};
+        (void)duet_syscall2(24 /* SYS_FILE_FSTAT */, g_m32_fds[fd], (ULONG)sz_pair);
+        *(unsigned short*)((unsigned char*)st + 6) = 0x81B6u;
+        *(unsigned*)((unsigned char*)st + 20) = sz_pair[0];
+    }
+    else
+    {
+        *(unsigned short*)((unsigned char*)st + 6) = 0x21B6u;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _stat(const char* path, void* st)
+{
+    if (!path || !st)
+        return -1;
+    char kpath[256];
+    if (!msvcrt32_normalize_path(path, kpath, sizeof(kpath)))
+        return -1;
+    char full[264];
+    size_t j = 0;
+    if (kpath[0] == '/')
+    {
+        const char* pfx = "/disk/0";
+        while (*pfx)
+            full[j++] = *pfx++;
+    }
+    for (size_t i = 0; kpath[i] && j + 1 < sizeof(full); ++i)
+        full[j++] = kpath[i];
+    full[j] = '\0';
+    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (ULONG)full);
+    if (attr < 0)
+        return -1;
+    memset(st, 0, 36);
+    *(unsigned short*)((unsigned char*)st + 6) = ((attr & 0x10) != 0) ? 0x41EDu : 0x81B6u;
+    return 0;
+}
+
+__declspec(dllexport) int _isatty(int fd)
+{
+    return (fd >= 0 && fd <= 2) ? 1 : 0;
+}
+__declspec(dllexport) int _setmode(int fd, int mode)
+{
+    (void)fd;
+    return mode;
+}
+__declspec(dllexport) int _fileno(void* fp)
+{
+    unsigned char* iob = (unsigned char*)__iob_func();
+    if (fp == (void*)(iob + 0))
+        return 0;
+    if (fp == (void*)(iob + 32))
+        return 1;
+    if (fp == (void*)(iob + 64))
+        return 2;
+    return 3;
+}
+
+/* ------------------------------------------------------------------
+ * Sorting, searching, ctype, strings, collation
+ * ------------------------------------------------------------------ */
+
+static void m32_swap(unsigned char* a, unsigned char* b, size_t sz)
+{
+    for (size_t i = 0; i < sz; ++i)
+    {
+        unsigned char t = a[i];
+        a[i] = b[i];
+        b[i] = t;
+    }
+}
+
+__declspec(dllexport) void qsort(void* base, size_t nmemb, size_t size, int(__cdecl* cmp)(const void*, const void*))
+{
+    if (!base || nmemb < 2 || size == 0 || !cmp)
+        return;
+    unsigned char* arr = (unsigned char*)base;
+    for (size_t start = nmemb / 2u; start > 0; --start)
+    {
+        size_t root = start - 1u;
+        for (;;)
+        {
+            size_t child = root * 2u + 1u;
+            if (child >= nmemb)
+                break;
+            if (child + 1u < nmemb && cmp(arr + child * size, arr + (child + 1u) * size) < 0)
+                ++child;
+            if (cmp(arr + root * size, arr + child * size) < 0)
+            {
+                m32_swap(arr + root * size, arr + child * size, size);
+                root = child;
+            }
+            else
+                break;
+        }
+    }
+    for (size_t end = nmemb - 1u; end > 0; --end)
+    {
+        m32_swap(arr, arr + end * size, size);
+        size_t root = 0;
+        for (;;)
+        {
+            size_t child = root * 2u + 1u;
+            if (child >= end)
+                break;
+            if (child + 1u < end && cmp(arr + child * size, arr + (child + 1u) * size) < 0)
+                ++child;
+            if (cmp(arr + root * size, arr + child * size) < 0)
+            {
+                m32_swap(arr + root * size, arr + child * size, size);
+                root = child;
+            }
+            else
+                break;
+        }
+    }
+}
+
+__declspec(dllexport) void* bsearch(const void* key, const void* base, size_t nmemb, size_t size,
+                                    int(__cdecl* cmp)(const void*, const void*))
+{
+    const unsigned char* arr = (const unsigned char*)base;
+    size_t lo = 0, hi = nmemb;
+    while (lo < hi)
+    {
+        size_t mid = lo + (hi - lo) / 2u;
+        int r = cmp(key, arr + mid * size);
+        if (r == 0)
+            return (void*)(arr + mid * size);
+        if (r < 0)
+            hi = mid;
+        else
+            lo = mid + 1u;
+    }
+    return (void*)0;
+}
+
+__declspec(dllexport) int isspace(int c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+__declspec(dllexport) int isdigit(int c)
+{
+    return c >= '0' && c <= '9';
+}
+__declspec(dllexport) int isupper(int c)
+{
+    return c >= 'A' && c <= 'Z';
+}
+__declspec(dllexport) int islower(int c)
+{
+    return c >= 'a' && c <= 'z';
+}
+__declspec(dllexport) int isalpha(int c)
+{
+    return isupper(c) || islower(c);
+}
+__declspec(dllexport) int isalnum(int c)
+{
+    return isalpha(c) || isdigit(c);
+}
+__declspec(dllexport) int tolower(int c)
+{
+    return isupper(c) ? (c - 'A' + 'a') : c;
+}
+__declspec(dllexport) int toupper(int c)
+{
+    return islower(c) ? (c - 'a' + 'A') : c;
+}
+
+__declspec(dllexport) int _stricoll(const char* a, const char* b)
+{
+    return _stricmp(a, b);
+}
+__declspec(dllexport) int _wcsicoll(const wchar_t16* a, const wchar_t16* b)
+{
+    return _wcsicmp(a, b);
+}
+
+__declspec(dllexport) void* memchr(const void* ptr, int val, size_t n)
+{
+    const unsigned char* p = (const unsigned char*)ptr;
+    unsigned char v = (unsigned char)val;
+    for (size_t i = 0; i < n; ++i)
+        if (p[i] == v)
+            return (void*)(p + i);
+    return (void*)0;
+}
+
+__declspec(dllexport) char* strncat(char* dst, const char* src, size_t n)
+{
+    char* p = dst;
+    while (*p)
+        ++p;
+    size_t i = 0;
+    for (; i < n && src[i]; ++i)
+        p[i] = src[i];
+    p[i] = '\0';
+    return dst;
+}
+
+__declspec(dllexport) size_t strspn(const char* s, const char* acc)
+{
+    size_t n = 0;
+    while (s[n] && strchr(acc, (unsigned char)s[n]))
+        ++n;
+    return n;
+}
+
+__declspec(dllexport) size_t strcspn(const char* s, const char* rej)
+{
+    size_t n = 0;
+    while (s[n] && !strchr(rej, (unsigned char)s[n]))
+        ++n;
+    return n;
+}
+
+__declspec(dllexport) char* strpbrk(const char* s, const char* acc)
+{
+    while (*s)
+    {
+        if (strchr(acc, (unsigned char)*s))
+            return (char*)s;
+        ++s;
+    }
+    return (char*)0;
+}
+
+static char* g_m32_tok = (char*)0;
+__declspec(dllexport) char* strtok(char* s, const char* delim)
+{
+    char* p = s ? s : g_m32_tok;
+    if (!p)
+        return (char*)0;
+    p += strspn(p, delim);
+    if (!*p)
+    {
+        g_m32_tok = (char*)0;
+        return (char*)0;
+    }
+    char* tok = p;
+    p += strcspn(p, delim);
+    if (*p)
+        *p++ = '\0';
+    g_m32_tok = p;
+    return tok;
+}
+
+__declspec(dllexport) char* _strdup(const char* s)
+{
+    if (!s)
+        return (char*)0;
+    size_t n = strlen(s) + 1u;
+    char* p = (char*)malloc(n);
+    if (p)
+        memcpy(p, s, n);
+    return p;
+}
+
+__declspec(dllexport) wchar_t16* wcscpy(wchar_t16* d, const wchar_t16* s)
+{
+    wchar_t16* p = d;
+    while ((*p++ = *s++) != 0)
+        ;
+    return d;
+}
+
+__declspec(dllexport) wchar_t16* wcsncpy(wchar_t16* d, const wchar_t16* s, size_t n)
+{
+    size_t i = 0;
+    for (; i < n && s[i]; ++i)
+        d[i] = s[i];
+    for (; i < n; ++i)
+        d[i] = 0;
+    return d;
+}
+
+__declspec(dllexport) wchar_t16* wcscat(wchar_t16* d, const wchar_t16* s)
+{
+    wchar_t16* p = d;
+    while (*p)
+        ++p;
+    while ((*p++ = *s++) != 0)
+        ;
+    return d;
+}
+
+__declspec(dllexport) int wcscmp(const wchar_t16* a, const wchar_t16* b)
+{
+    while (*a && *a == *b)
+    {
+        ++a;
+        ++b;
+    }
+    return (int)*a - (int)*b;
+}
+
+__declspec(dllexport) int wcsncmp(const wchar_t16* a, const wchar_t16* b, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (a[i] != b[i] || a[i] == 0)
+            return (int)a[i] - (int)b[i];
+    }
+    return 0;
+}
+
+__declspec(dllexport) unsigned long strtoul(const char* s, char** endp, int base)
+{
+    const char* p = s;
+    while (isspace((unsigned char)*p))
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    if (base == 0)
+    {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        {
+            base = 16;
+            p += 2;
+        }
+        else if (p[0] == '0')
+            base = 8;
+        else
+            base = 10;
+    }
+    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    unsigned long acc = 0;
+    while (*p)
+    {
+        int d = -1;
+        if (*p >= '0' && *p <= '9')
+            d = *p - '0';
+        else if (*p >= 'a' && *p <= 'z')
+            d = 10 + (*p - 'a');
+        else if (*p >= 'A' && *p <= 'Z')
+            d = 10 + (*p - 'A');
+        if (d < 0 || d >= base)
+            break;
+        acc = acc * (unsigned long)base + (unsigned long)d;
+        ++p;
+    }
+    if (endp)
+        *endp = (char*)p;
+    return neg ? (0UL - acc) : acc;
+}
+
+__declspec(dllexport) long strtol(const char* s, char** endp, int base)
+{
+    return (long)strtoul(s, endp, base);
+}
+
+__declspec(dllexport) double strtod(const char* s, char** endp)
+{
+    const char* p = s;
+    while (isspace((unsigned char)*p))
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    double v = 0.0;
+    while (*p >= '0' && *p <= '9')
+        v = v * 10.0 + (double)(*p++ - '0');
+    if (*p == '.')
+    {
+        ++p;
+        double sc = 0.1;
+        while (*p >= '0' && *p <= '9')
+        {
+            v += (double)(*p++ - '0') * sc;
+            sc *= 0.1;
+        }
+    }
+    if (endp)
+        *endp = (char*)p;
+    return neg ? -v : v;
+}
+
+/* ------------------------------------------------------------------
+ * Time & signal
+ * ------------------------------------------------------------------ */
+
+static int g_m32_tm[9] = {0, 0, 0, 1, 0, 125, 3, 0, 0};
+
+__declspec(dllexport) time_t32 time(time_t32* t)
+{
+    time_t32 now = 1735689600L + (time_t32)((unsigned)duet_syscall0(13 /* SYS_PERF_COUNTER */) / 100u);
+    if (t)
+        *t = now;
+    return now;
+}
+
+__declspec(dllexport) void* localtime(const time_t32* t)
+{
+    (void)t;
+    return (void*)g_m32_tm;
+}
+
+__declspec(dllexport) void* gmtime(const time_t32* t)
+{
+    (void)t;
+    return (void*)g_m32_tm;
+}
+
+__declspec(dllexport) time_t32 mktime(void* tm)
+{
+    (void)tm;
+    return 1735689600L;
+}
+
+__declspec(dllexport) size_t strftime(char* s, size_t maxn, const char* fmt, const void* tm)
+{
+    (void)fmt;
+    (void)tm;
+    if (!s || maxn == 0)
+        return 0;
+    const char* d = "2025-01-01 00:00:00";
+    size_t n = strlen(d);
+    if (n >= maxn)
+        n = maxn - 1u;
+    memcpy(s, d, n);
+    s[n] = '\0';
+    return n;
+}
+
+typedef void(__cdecl* sig_handler_t)(int);
+static sig_handler_t g_m32_sigs[32];
+
+__declspec(dllexport) sig_handler_t signal(int sig, sig_handler_t fn)
+{
+    if (sig < 0 || sig >= 32)
+        return (sig_handler_t)0;
+    sig_handler_t prev = g_m32_sigs[sig];
+    g_m32_sigs[sig] = fn;
+    return prev;
+}
+
+/* ------------------------------------------------------------------
+ * Formatted stdio (printf / fprintf / sprintf / vsnprintf / putchar)
+ * ------------------------------------------------------------------ */
+
+static int m32_vfmt(char* out, size_t cap, const char* fmt, va_list ap)
+{
+    size_t pos = 0;
+#define EMIT32(ch)                                                                                                     \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (out && pos + 1 < cap)                                                                                      \
+            out[pos] = (char)(ch);                                                                                     \
+        ++pos;                                                                                                         \
+    } while (0)
+    for (const char* p = fmt; *p; ++p)
+    {
+        if (*p != '%')
+        {
+            EMIT32(*p);
+            continue;
+        }
+        ++p;
+        if (*p == '%')
+        {
+            EMIT32('%');
+            continue;
+        }
+        int left = 0, zero = 0, width = 0;
+        while (*p == '-' || *p == '0' || *p == '+' || *p == ' ' || *p == '#')
+        {
+            if (*p == '-')
+                left = 1;
+            else if (*p == '0')
+                zero = 1;
+            ++p;
+        }
+        while (*p >= '0' && *p <= '9')
+            width = width * 10 + (*p++ - '0');
+        if (*p == '.')
+        {
+            ++p;
+            while (*p >= '0' && *p <= '9')
+                ++p;
+        }
+        while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 'I' || *p == '6' || *p == '4')
+            ++p;
+        char sp = *p;
+        if (!sp)
+            break;
+        if (sp == 's')
+        {
+            const char* s = va_arg(ap, const char*);
+            if (!s)
+                s = "(null)";
+            size_t len = strlen(s);
+            if (!left)
+                for (int k = (int)len; k < width; ++k)
+                    EMIT32(' ');
+            for (size_t k = 0; k < len; ++k)
+                EMIT32(s[k]);
+            if (left)
+                for (int k = (int)len; k < width; ++k)
+                    EMIT32(' ');
+        }
+        else if (sp == 'c')
+        {
+            EMIT32(va_arg(ap, int) & 0xFF);
+        }
+        else if (sp == 'd' || sp == 'i' || sp == 'u' || sp == 'x' || sp == 'X' || sp == 'p')
+        {
+            unsigned base = (sp == 'x' || sp == 'X' || sp == 'p') ? 16u : 10u;
+            const char* digs = (sp == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+            unsigned uv = 0;
+            int neg = 0;
+            if (sp == 'd' || sp == 'i')
+            {
+                int sv = va_arg(ap, int);
+                if (sv < 0)
+                {
+                    neg = 1;
+                    uv = (unsigned)(-sv);
+                }
+                else
+                    uv = (unsigned)sv;
+            }
+            else
+                uv = va_arg(ap, unsigned);
+            char tmp[16];
+            int n = 0;
+            if (uv == 0)
+                tmp[n++] = '0';
+            else
+                while (uv != 0)
+                {
+                    tmp[n++] = digs[uv % base];
+                    uv /= base;
+                }
+            int total = n + (neg ? 1 : 0);
+            char pad = (zero && !left) ? '0' : ' ';
+            if (neg && pad == '0')
+                EMIT32('-');
+            if (!left)
+                for (int k = total; k < width; ++k)
+                    EMIT32(pad);
+            if (neg && pad != '0')
+                EMIT32('-');
+            for (int k = n - 1; k >= 0; --k)
+                EMIT32(tmp[k]);
+            if (left)
+                for (int k = total; k < width; ++k)
+                    EMIT32(' ');
+        }
+    }
+    if (out && cap > 0)
+        out[pos < cap ? pos : cap - 1u] = '\0';
+#undef EMIT32
+    return (int)pos;
+}
+
+__declspec(dllexport) int _vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap)
+{
+    return m32_vfmt(buf, cap, fmt, ap);
+}
+
+__declspec(dllexport) int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap)
+{
+    return m32_vfmt(buf, cap, fmt, ap);
+}
+
+__declspec(dllexport) int sprintf(char* buf, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = m32_vfmt(buf, 4096u, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__declspec(dllexport) int vfprintf(void* stream, const char* fmt, va_list ap)
+{
+    char tmp[1024];
+    int n = m32_vfmt(tmp, sizeof(tmp), fmt, ap);
+    if (n > 0)
+    {
+        size_t w = (size_t)n < sizeof(tmp) - 1u ? (size_t)n : sizeof(tmp) - 1u;
+        fwrite(tmp, 1u, w, stream);
+    }
+    return n;
+}
+
+__declspec(dllexport) int fprintf(void* stream, const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vfprintf(stream, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__declspec(dllexport) int printf(const char* fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    unsigned char* iob = (unsigned char*)__iob_func();
+    int n = vfprintf((void*)(iob + 32), fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+__declspec(dllexport) int putchar(int c)
+{
+    unsigned char* iob = (unsigned char*)__iob_func();
+    return fputc(c, (void*)(iob + 32));
+}
+
+__declspec(dllexport) int getchar(void)
+{
+    return fgetc(__iob_func());
+}
+
+__declspec(dllexport) int getc(void* stream)
+{
+    return fgetc(stream);
+}
+
+/* ------------------------------------------------------------------
+ * Locale / env / error / process / POSIX helpers (zipalign, sort)
+ * ------------------------------------------------------------------ */
+
+struct m32_lconv
+{
+    char* decimal_point;
+    char* thousands_sep;
+    char* grouping;
+    char* int_curr_symbol;
+    char* currency_symbol;
+    char* mon_decimal_point;
+    char* mon_thousands_sep;
+    char* mon_grouping;
+    char* positive_sign;
+    char* negative_sign;
+    char int_frac_digits;
+    char frac_digits;
+    char p_cs_precedes;
+    char p_sep_by_space;
+    char n_cs_precedes;
+    char n_sep_by_space;
+    char p_sign_posn;
+    char n_sign_posn;
+};
+
+static char g_m32_dot[] = ".";
+static char g_m32_empty[] = "";
+static char g_m32_c_locale[] = "C";
+
+static struct m32_lconv g_m32_lconv = {
+    g_m32_dot,   g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty, g_m32_empty,
+    g_m32_empty, 127,         127,         127,         127,         127,         127,         127,         127,
+};
+
+__declspec(dllexport) int __lconv_init(void)
+{
+    return 0;
+}
+
+__declspec(dllexport) struct m32_lconv* localeconv(void)
+{
+    return &g_m32_lconv;
+}
+
+__declspec(dllexport) char* setlocale(int category, const char* locale)
+{
+    (void)category;
+    (void)locale;
+    return g_m32_c_locale;
+}
+
+__declspec(dllexport) char* getenv(const char* name)
+{
+    (void)name;
+    return (char*)0;
+}
+
+__declspec(dllexport) char* strerror(int errnum)
+{
+    static char kOk[] = "No error";
+    static char kNoEnt[] = "No such file or directory";
+    static char kAcces[] = "Permission denied";
+    static char kInval[] = "Invalid argument";
+    static char kOther[] = "Unknown error";
+    if (errnum == 0)
+        return kOk;
+    if (errnum == 2)
+        return kNoEnt;
+    if (errnum == 13)
+        return kAcces;
+    if (errnum == 22)
+        return kInval;
+    return kOther;
+}
+
+__declspec(dllexport) long _get_osfhandle(int fd)
+{
+    if (fd == 0)
+        return (long)0xFFFFFFF6u;
+    if (fd == 1)
+        return (long)0xFFFFFFF5u;
+    if (fd == 2)
+        return (long)0xFFFFFFF4u;
+    if (fd >= 3 && fd < 32 && g_m32_fds[fd] != 0u)
+        return (long)g_m32_fds[fd];
+    return -1L;
+}
+
+__declspec(dllexport) int _getpid(void)
+{
+    return duet_syscall0(8 /* SYS_GETPROCID */);
+}
+
+__declspec(dllexport) int _access(const char* path, int mode)
+{
+    (void)mode;
+    if (!path || !path[0])
+        return -1;
+    char kpath[256];
+    if (!msvcrt32_normalize_path(path, kpath, sizeof(kpath)))
+        return -1;
+    char full[264];
+    size_t j = 0;
+    if (kpath[0] == '/')
+    {
+        const char* pfx = "/disk/0";
+        while (*pfx)
+            full[j++] = *pfx++;
+    }
+    for (size_t i = 0; kpath[i] && j + 1 < sizeof(full); ++i)
+        full[j++] = kpath[i];
+    full[j] = '\0';
+    int attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (unsigned)(unsigned long)full);
+    if (attr < 0 || (unsigned)attr == 0xFFFFFFFFu)
+        attr = duet_syscall1(151 /* SYS_FILE_QUERY_ATTRIBUTES */, (unsigned)(unsigned long)kpath);
+    return (attr >= 0 && (unsigned)attr != 0xFFFFFFFFu) ? 0 : -1;
+}
+
+__declspec(dllexport) int strcpy_s(char* dst, size_t dstsz, const char* src)
+{
+    if (!dst || dstsz == 0)
+        return 22; /* EINVAL */
+    if (!src)
+    {
+        dst[0] = '\0';
+        return 22;
+    }
+    size_t i = 0;
+    while (src[i] != '\0')
+    {
+        if (i + 1u >= dstsz)
+        {
+            dst[0] = '\0';
+            return 34; /* ERANGE */
+        }
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return 0;
+}
+
+extern int strcmp(const char*, const char*);
+extern int strncmp(const char*, const char*, size_t);
+extern int _strnicmp(const char*, const char*, size_t);
+extern int _wcsnicmp(const wchar_t16*, const wchar_t16*, size_t);
+
+__declspec(dllexport) int strcoll(const char* a, const char* b)
+{
+    return strcmp(a, b);
+}
+
+__declspec(dllexport) int _strncoll(const char* a, const char* b, size_t n)
+{
+    return strncmp(a, b, n);
+}
+
+__declspec(dllexport) int _strnicoll(const char* a, const char* b, size_t n)
+{
+    return _strnicmp(a, b, n);
+}
+
+__declspec(dllexport) int wcscoll(const wchar_t16* a, const wchar_t16* b)
+{
+    return wcscmp(a, b);
+}
+
+__declspec(dllexport) int _wcsncoll(const wchar_t16* a, const wchar_t16* b, size_t n)
+{
+    return wcsncmp(a, b, n);
+}
+
+__declspec(dllexport) int _wcsnicoll(const wchar_t16* a, const wchar_t16* b, size_t n)
+{
+    return _wcsnicmp(a, b, n);
+}

@@ -424,7 +424,7 @@ set +e
     /export:SetFileAttributesA /export:SetFileAttributesW \
     /export:CreateDirectoryA /export:CreateDirectoryW \
     /export:RemoveDirectoryA /export:RemoveDirectoryW \
-    /export:FlushFileBuffers \
+    /export:FlushFileBuffers /export:SetEndOfFile \
     /export:GetTempPathA /export:GetTempPathW \
     /export:GetWindowsDirectoryA /export:GetWindowsDirectoryW \
     /export:GetSystemDirectoryA /export:GetSystemDirectoryW \
@@ -467,6 +467,10 @@ set +e
     /export:GetLocaleInfoEx /export:GetDateFormatW /export:GetDateFormatEx /export:GetTimeFormatW /export:GetTimeFormatEx \
     /export:EnumSystemLocalesEx /export:LCMapStringEx \
     /export:HeapLock /export:HeapUnlock /export:HeapWalk /export:HeapQueryInformation \
+    /export:GetProcAddress /export:SetUnhandledExceptionFilter /export:UnhandledExceptionFilter \
+    /export:EncodePointer /export:DecodePointer /export:SetStdHandle \
+    /export:WaitForMultipleObjects /export:WaitForMultipleObjectsEx /export:CreateFile2 \
+    /export:ApiSetQueryApiSetPresence /export:ApiSetQueryApiSetPresenceEx \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

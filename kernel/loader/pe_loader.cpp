@@ -960,18 +960,17 @@ bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 le
 bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u64 mod_base, u64 mod_size,
                              duetos::mm::AddressSpace* as, bool* out_present, TlsModuleDesc* out_desc)
 {
-    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    const u64 kUserTop = h.is_pe32 ? 0x100000000ULL : 0x0000800000000000ULL;
     *out_present = false;
     *out_desc = TlsModuleDesc{};
-    if (h.is_pe32)
-        return true;
 
     const PeDataDir tls_dir = ReadDataDir(file, file_len, h, kDirEntryTls);
     if (tls_dir.rva == 0 || tls_dir.size == 0)
         return true;
     *out_present = true;
 
-    if (!loader::ImageRangeInBounds(tls_dir.rva, 40, mod_size))
+    const u64 dir_bytes = h.is_pe32 ? 24ULL : 40ULL;
+    if (!loader::ImageRangeInBounds(tls_dir.rva, dir_bytes, mod_size))
     {
         arch::SerialWrite("[pe-tls] FAIL TLS directory outside image rva=");
         arch::SerialWriteHex(tls_dir.rva);
@@ -979,19 +978,19 @@ bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u
         return false;
     }
     const u64 dir_va = mod_base + tls_dir.rva;
-    u8 dir[40];
-    if (!ReadUserSpan(as, dir_va, dir, sizeof(dir)))
+    u8 dir[40] = {};
+    if (!ReadUserSpan(as, dir_va, dir, dir_bytes))
     {
         arch::SerialWrite("[pe-tls] FAIL TLS directory unmapped va=");
         arch::SerialWriteHex(dir_va);
         arch::SerialWrite("\n");
         return false;
     }
-    const u64 start_va = LeU64(dir + 0x00);
-    const u64 end_va = LeU64(dir + 0x08);
-    const u64 idx_va = LeU64(dir + 0x10);
-    const u64 cb_arr_va = LeU64(dir + 0x18);
-    const u32 zerofill = LeU32(dir + 0x20);
+    const u64 start_va = h.is_pe32 ? u64(LeU32(dir + 0x00)) : LeU64(dir + 0x00);
+    const u64 end_va = h.is_pe32 ? u64(LeU32(dir + 0x04)) : LeU64(dir + 0x08);
+    const u64 idx_va = h.is_pe32 ? u64(LeU32(dir + 0x08)) : LeU64(dir + 0x10);
+    const u64 cb_arr_va = h.is_pe32 ? u64(LeU32(dir + 0x0C)) : LeU64(dir + 0x18);
+    const u32 zerofill = h.is_pe32 ? LeU32(dir + 0x10) : LeU32(dir + 0x20);
     if (end_va < start_va)
     {
         arch::SerialWrite("[pe-tls] FAIL End<Start\n");
@@ -1017,11 +1016,22 @@ bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u
     u32 ncb = 0;
     if (cb_arr_va != 0)
     {
+        const u64 ptr_sz = h.is_pe32 ? 4ULL : 8ULL;
         for (u32 i = 0; i < kTlsMaxCallbacks; ++i)
         {
             u64 ent = 0;
-            if (!ReadUserSpan(as, cb_arr_va + u64(i) * 8, &ent, sizeof(ent)) || ent == 0)
-                break;
+            if (h.is_pe32)
+            {
+                u32 ent32 = 0;
+                if (!ReadUserSpan(as, cb_arr_va + u64(i) * ptr_sz, &ent32, sizeof(ent32)) || ent32 == 0)
+                    break;
+                ent = ent32;
+            }
+            else
+            {
+                if (!ReadUserSpan(as, cb_arr_va + u64(i) * ptr_sz, &ent, sizeof(ent)) || ent == 0)
+                    break;
+            }
             if (ent >= kUserTop)
             {
                 arch::SerialWrite("[pe-tls] FAIL TLS callback outside user range\n");
@@ -1290,7 +1300,8 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
                 continue;
             PeHeaders dh{};
             const PeStatus ds = ParseHeaders(dll.file, dll.file_len, dh);
-            if (dh.is_pe32 || (ds != PeStatus::Ok && ds != PeStatus::ImportsPresent && ds != PeStatus::TlsPresent))
+            if (dh.is_pe32 != h.is_pe32 ||
+                (ds != PeStatus::Ok && ds != PeStatus::ImportsPresent && ds != PeStatus::TlsPresent))
                 continue;
 
             i32 dll_tls_slot = -1;
@@ -1365,8 +1376,17 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             d[i] = 0;
         for (u32 m = 0; m < res.module_count; ++m)
         {
-            for (u64 b = 0; b < 8; ++b)
-                d[u64(m) * 8 + b] = static_cast<u8>((block_vas[m] >> (b * 8)) & 0xFF);
+            if (h.is_pe32)
+            {
+                const u32 va32 = static_cast<u32>(block_vas[m]);
+                for (u64 b = 0; b < 4; ++b)
+                    d[u64(m) * 4 + b] = static_cast<u8>((va32 >> (b * 8)) & 0xFF);
+            }
+            else
+            {
+                for (u64 b = 0; b < 8; ++b)
+                    d[u64(m) * 8 + b] = static_cast<u8>((block_vas[m] >> (b * 8)) & 0xFF);
+            }
         }
         duetos::mm::AddressSpaceMapUserPage(as, kV0TlsArrayVa, f,
                                             mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute);
@@ -1381,11 +1401,24 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         if (!guard.Track(kV0TlsArrayVa))
             return res;
 
-        const u64 ptr = kV0TlsArrayVa;
-        if (!WriteUserSpan(as, teb_va + kTebOffTlsPointer, &ptr, sizeof(ptr)))
+        if (h.is_pe32)
         {
-            arch::SerialWrite("[pe-tls] FAIL TEB+0x58 write\n");
-            return res;
+            constexpr u64 kTeb32OffTlsPointer = 0x2C;
+            const u32 ptr32 = static_cast<u32>(kV0TlsArrayVa);
+            if (!WriteUserSpan(as, teb_va + kTeb32OffTlsPointer, &ptr32, sizeof(ptr32)))
+            {
+                arch::SerialWrite("[pe-tls] FAIL TEB32+0x2C write\n");
+                return res;
+            }
+        }
+        else
+        {
+            const u64 ptr = kV0TlsArrayVa;
+            if (!WriteUserSpan(as, teb_va + kTebOffTlsPointer, &ptr, sizeof(ptr)))
+            {
+                arch::SerialWrite("[pe-tls] FAIL TEB+0x58 write\n");
+                return res;
+            }
         }
     }
 
@@ -1531,6 +1564,11 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             }
             code[n++] = b;
         };
+        auto emit_u32 = [&](u32 v)
+        {
+            for (int i = 0; i < 4; ++i)
+                emit(static_cast<u8>((v >> (i * 8)) & 0xFF));
+        };
         auto emit_u64 = [&](u64 v)
         {
             for (int i = 0; i < 8; ++i)
@@ -1538,6 +1576,21 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         };
         auto emit_attach_call = [&](u64 hinst_base, u64 target_va)
         {
+            if (h.is_pe32)
+            {
+                // i386 __stdcall(hinst_base, DLL_PROCESS_ATTACH=1, NULL=0)
+                emit(0x6A); // push 0
+                emit(0x00);
+                emit(0x6A); // push 1
+                emit(static_cast<u8>(kDllProcessAttach));
+                emit(0x68); // push imm32 (hinst_base)
+                emit_u32(static_cast<u32>(hinst_base));
+                emit(0xB8); // mov eax, target_va
+                emit_u32(static_cast<u32>(target_va));
+                emit(0xFF); // call eax
+                emit(0xD0);
+                return;
+            }
             emit(0x48); // mov rcx, hinst_base
             emit(0xB9);
             emit_u64(hinst_base);
@@ -1559,15 +1612,18 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             for (u32 c = 0; c < mod.cb_count && c < kTlsMaxCallbacks; ++c)
                 emit_attach_call(mod.module_base, mod.callbacks[c]);
         };
-        // sub rsp,0x28  (32B shadow + 8 to keep 16-byte alignment
-        // across the calls; entry rsp is 16n+8 per SpawnPeFile).
-        emit(0x48);
-        emit(0x81);
-        emit(0xEC);
-        emit(0x28);
-        emit(0x00);
-        emit(0x00);
-        emit(0x00);
+        if (!h.is_pe32)
+        {
+            // sub rsp,0x28  (32B shadow + 8 to keep 16-byte alignment
+            // across the calls; entry rsp is 16n+8 per SpawnPeFile).
+            emit(0x48);
+            emit(0x81);
+            emit(0xEC);
+            emit(0x28);
+            emit(0x00);
+            emit(0x00);
+            emit(0x00);
+        }
 
         bool tls_cb_emitted[kTlsMaxModules] = {};
         for (u32 k = 0; k < init_count; ++k)
@@ -1591,18 +1647,28 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         if (exe_has_tls)
             emit_module_callbacks(res.modules[0]);
 
-        emit(0x48); // add rsp,0x28
-        emit(0x81);
-        emit(0xC4);
-        emit(0x28);
-        emit(0x00);
-        emit(0x00);
-        emit(0x00);
-        emit(0x48); // mov rax, real_entry
-        emit(0xB8);
-        emit_u64(h.image_base + h.entry_rva);
-        emit(0xFF); // jmp rax
-        emit(0xE0);
+        if (h.is_pe32)
+        {
+            emit(0xB8); // mov eax, real_entry
+            emit_u32(static_cast<u32>(h.image_base + h.entry_rva));
+            emit(0xFF); // jmp eax
+            emit(0xE0);
+        }
+        else
+        {
+            emit(0x48); // add rsp,0x28
+            emit(0x81);
+            emit(0xC4);
+            emit(0x28);
+            emit(0x00);
+            emit(0x00);
+            emit(0x00);
+            emit(0x48); // mov rax, real_entry
+            emit(0xB8);
+            emit_u64(h.image_base + h.entry_rva);
+            emit(0xFF); // jmp rax
+            emit(0xE0);
+        }
         if (!emit_ok)
         {
             mm::FreeFrame(f);
@@ -2076,13 +2142,14 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
         return false;
     if (dll_name == nullptr || fn_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
+    const char* lookup_dll = DllNameEqCI(dll_name, "sspicli.dll") ? "secur32.dll" : dll_name;
     for (u64 i = 0; i < count; ++i)
     {
         const DllImage& img = dlls[i];
         if (!img.has_exports)
             continue;
         const char* img_dll_name = PeExportsDllName(img.exports);
-        if (!DllNameEqCI(img_dll_name, dll_name))
+        if (!DllNameEqCI(img_dll_name, lookup_dll))
             continue;
         PeExport e{};
         if (!PeExportLookupName(img.exports, fn_name, e))
@@ -2151,13 +2218,14 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
         return false;
     if (dll_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
+    const char* lookup_dll = DllNameEqCI(dll_name, "sspicli.dll") ? "secur32.dll" : dll_name;
     for (u64 i = 0; i < count; ++i)
     {
         const DllImage& img = dlls[i];
         if (!img.has_exports)
             continue;
         const char* img_dll_name = PeExportsDllName(img.exports);
-        if (!DllNameEqCI(img_dll_name, dll_name))
+        if (!DllNameEqCI(img_dll_name, lookup_dll))
             continue;
         PeExport e{};
         if (!PeExportLookupOrdinal(img.exports, ordinal, e))
@@ -3691,15 +3759,35 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
                 teb_direct[kTeb32OffStackBase + b] = static_cast<u8>((stack_top32 >> (b * 8)) & 0xFF);
                 teb_direct[kTeb32OffStackLimit + b] = static_cast<u8>((stack_va32 >> (b * 8)) & 0xFF);
             }
+            auto write_u32 = [&](u64 off, u32 val)
+            {
+                for (u64 b = 0; b < 4; ++b)
+                    teb_direct[off + b] = static_cast<u8>((val >> (b * 8)) & 0xFF);
+            };
             // Self pointer (u32) — TEB VA, low 32 bits.
             const u32 teb_va32 = static_cast<u32>(kV0TebVa);
-            for (u64 b = 0; b < 4; ++b)
-                teb_direct[kTeb32OffSelf + b] = static_cast<u8>((teb_va32 >> (b * 8)) & 0xFF);
-            // PEB pointer (u32) — for v0 we point at the TEB itself
-            // so `fs:[0x30]` is non-NULL and dereferences land in
-            // the (mostly zero) TEB page rather than #PFing.
-            for (u64 b = 0; b < 4; ++b)
-                teb_direct[kTeb32OffPeb + b] = static_cast<u8>((teb_va32 >> (b * 8)) & 0xFF);
+            write_u32(kTeb32OffSelf, teb_va32);
+            // Minimal PE32 PEB + PEB_LDR_DATA inside the same TEB page so
+            // 32-bit apps reading fs:[0x30] see ImageBaseAddress, ProcessHeap,
+            // self-linked LDR lists, and Windows 10 version fields.
+            constexpr u64 kPeb32OffInTeb = 0x800;
+            constexpr u64 kLdr32OffInTeb = 0xA00;
+            const u32 peb32_va = teb_va32 + static_cast<u32>(kPeb32OffInTeb);
+            const u32 ldr32_va = teb_va32 + static_cast<u32>(kLdr32OffInTeb);
+            write_u32(kTeb32OffPeb, peb32_va);
+            write_u32(kPeb32OffInTeb + 0x08, static_cast<u32>(h.image_base)); // ImageBaseAddress
+            write_u32(kPeb32OffInTeb + 0x0C, ldr32_va);                       // Ldr
+            write_u32(kPeb32OffInTeb + 0x18, 0x50000000u);                    // ProcessHeap
+            write_u32(kPeb32OffInTeb + 0xA4, 10u);                            // OSMajorVersion
+            write_u32(kPeb32OffInTeb + 0xA8, 0u);                             // OSMinorVersion
+            write_u32(kPeb32OffInTeb + 0xAC, 19045u);                         // OSBuildNumber
+            write_u32(kPeb32OffInTeb + 0xB0, 2u);                             // OSPlatformId
+            write_u32(kLdr32OffInTeb + 0x0C, ldr32_va + 0x0C);                // InLoadOrder.Flink
+            write_u32(kLdr32OffInTeb + 0x10, ldr32_va + 0x0C);                // InLoadOrder.Blink
+            write_u32(kLdr32OffInTeb + 0x14, ldr32_va + 0x14);                // InMemoryOrder.Flink
+            write_u32(kLdr32OffInTeb + 0x18, ldr32_va + 0x14);                // InMemoryOrder.Blink
+            write_u32(kLdr32OffInTeb + 0x1C, ldr32_va + 0x1C);                // InInitOrder.Flink
+            write_u32(kLdr32OffInTeb + 0x20, ldr32_va + 0x1C);                // InInitOrder.Blink
         }
         AddressSpaceMapUserPage(as, kV0TebVa, teb_frame, kPagePresent | kPageUser | kPageWritable | kPageNoExecute);
         if ((AddressSpaceProbePteRaw(as, kV0TebVa) & kPagePresent) == 0)
@@ -3720,14 +3808,11 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
         SerialWrite("\n");
     }
 
-    // 4c. Proc-env page (64-bit Win32 PEs only). MSVC CRT startup
-    //     reads argc/argv via `__p___argc()` / `__p___argv()`
-    //     accessor functions; their stubs return addresses inside
-    //     this page. One page, R-W + NX. Populated with argc=1,
-    //     argv=[program_name, NULL], program_name="a.exe". PE32
-    //     accessors live in a 32-bit kernel32 — gated alongside
-    //     Layer 4.
-    if (!h.is_pe32 && has_imports)
+    // 4c. Proc-env page + KUSER_SHARED_DATA (both PE32+ and PE32).
+    //     Both fixed VAs (0x65000000 and 0x7FFE0000) lie below 2 GiB so
+    //     32-bit compat tasks read the same real cmdline / module name /
+    //     cwd / KUSER_SHARED_DATA fields as 64-bit tasks.
+    if (has_imports)
     {
         auto env_frame_r = AllocateFrame();
         if (!env_frame_r)
@@ -3918,13 +4003,11 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
         }
     }
 
-    // 4b'. Static TLS + TLS callbacks (T6-01 + multi-module DLL TLS).
-    //      64-bit Win32 PEs only — the 32-bit TLS array lives at a
-    //      different TEB offset and the i386 user path isn't executable
-    //      yet. Runs after the TEB exists and imports are resolved
-    //      (a callback may call an imported DLL).
+    // 4b'. Static TLS + TLS callbacks + SxS DllMain startup trampoline
+    //      (both PE32+ and PE32). Runs after the TEB exists and imports
+    //      are resolved so callbacks / DllMain may call imported DLLs.
     u64 tls_entry_override = 0;
-    if (!h.is_pe32 && teb_va != 0)
+    if (teb_va != 0)
     {
         const TlsSetupResult tls =
             SetupStaticTls(file, file_len, h, as, teb_va, preloaded_dlls, preloaded_dll_count, guard);

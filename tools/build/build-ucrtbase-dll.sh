@@ -55,13 +55,15 @@ LLD_LINK="${LLD_LINK:-lld-link}"
 
 rm -f "${DLL}"
 
-# /base:0x10050000 — 1 MiB above msvcrt.dll.
+# /base:0x10480000 — moved out of 0x10050000 because ucrtbase with full
+# IEEE-754 transcendental math exceeds 64 KiB SizeOfImage and would
+# otherwise overlap ntdll.dll at 0x10060000. 256 KiB slot 0x10480000..0x104BFFFF.
 set +e
 "${LLD_LINK}" \
     /dll \
     /noentry \
     /nodefaultlib \
-    /base:0x10050000 \
+    /base:0x10480000 \
     /export:malloc \
     /export:free \
     /export:calloc \
@@ -130,9 +132,28 @@ set +e
     /export:iswalpha /export:iswdigit /export:iswspace /export:iswxdigit \
     /export:towlower /export:towupper /export:_time32 /export:_time64 /export:_localtime64 /export:_mktime64 /export:_ctime64 \
     /export:__stdio_common_vfprintf /export:__stdio_common_vfwprintf \
+    /export:__stdio_common_vsprintf /export:__stdio_common_vsprintf_s \
+    /export:__stdio_common_vsnprintf_s /export:__stdio_common_vsscanf \
     /export:__stdio_common_vswprintf \
-    /export:__stdio_common_vswprintf_s /export:__stdio_common_vswscanf \
+    /export:__stdio_common_vswprintf_s /export:__stdio_common_vsnwprintf_s \
+    /export:__stdio_common_vswscanf \
     /export:_vscwprintf /export:vswprintf_s /export:fwprintf \
+    /export:sin /export:cos /export:tan /export:asin /export:acos /export:atan /export:atan2 \
+    /export:sinh /export:cosh /export:tanh /export:asinh /export:acosh /export:atanh \
+    /export:exp /export:exp2 /export:expm1 /export:log /export:log2 /export:log10 /export:log1p \
+    /export:pow /export:hypot /export:cbrt /export:erf /export:erfc /export:fma /export:nextafter \
+    /export:trunc /export:rint /export:nearbyint \
+    /export:_dclass /export:_fdclass /export:_dsign /export:_fdsign \
+    /export:sinf /export:cosf /export:tanf /export:asinf /export:acosf /export:atanf /export:atan2f \
+    /export:sinhf /export:coshf /export:tanhf /export:expf /export:exp2f \
+    /export:logf /export:log2f /export:log10f /export:powf /export:hypotf \
+    /export:sqrtf /export:fabsf /export:floorf /export:ceilf /export:roundf /export:truncf \
+    /export:fmodf /export:copysignf /export:cbrtf /export:fmaf \
+    /export:abort /export:signal /export:raise /export:_wgetenv \
+    /export:wcstol /export:wcstoul /export:wcstoll /export:wcstoull /export:strtod /export:strtof /export:wcstod \
+    /export:wcscpy_s /export:wcsncpy_s /export:isxdigit /export:iscntrl /export:isgraph /export:ispunct \
+    /export:isupper /export:islower /export:strspn /export:strerror_s \
+    /export:_tzset /export:clock /export:_chsize_s /export:_chsize \
     /out:"${DLL}" \
     "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

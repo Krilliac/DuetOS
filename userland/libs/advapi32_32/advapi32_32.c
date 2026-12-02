@@ -227,3 +227,40 @@ __declspec(dllexport) BOOL __stdcall SystemFunction036(void* buf, unsigned len)
 {
     return duet32_csprng_fill(buf, len);
 }
+
+/* IsTextUnicode — inspect byte buffer for UTF-16LE BOM or alternating-NUL
+ * ASCII-in-UTF-16 pattern (used by Windows sort.exe to classify input). */
+__declspec(dllexport) BOOL __stdcall IsTextUnicode(const void* lpv, int iSize, int* lpiResult)
+{
+    const int mask = (lpiResult != (int*)0 && *lpiResult != 0) ? *lpiResult : 0xFFFF;
+    if (lpv == (const void*)0 || iSize < 2)
+    {
+        if (lpiResult != (int*)0)
+            *lpiResult = 0;
+        return 0;
+    }
+    const unsigned char* b = (const unsigned char*)lpv;
+    int flags = 0;
+    if (b[0] == 0xFFu && b[1] == 0xFEu)
+        flags |= 0x0008; /* IS_TEXT_UNICODE_SIGNATURE */
+    else if (b[0] == 0xFEu && b[1] == 0xFFu)
+        flags |= 0x0080; /* IS_TEXT_UNICODE_REVERSE_SIGNATURE */
+    else if ((iSize & 1) == 0)
+    {
+        int pairs = iSize / 2;
+        if (pairs > 64)
+            pairs = 64;
+        int ascii_le = 0;
+        for (int i = 0; i < pairs; ++i)
+        {
+            if (b[2 * i] >= 0x09u && b[2 * i] <= 0x7Eu && b[2 * i + 1] == 0u)
+                ++ascii_le;
+        }
+        if (pairs > 0 && ascii_le * 4 >= pairs * 3)
+            flags |= 0x0001; /* IS_TEXT_UNICODE_ASCII16 */
+    }
+    flags &= mask;
+    if (lpiResult != (int*)0)
+        *lpiResult = flags;
+    return flags != 0 ? 1 : 0;
+}

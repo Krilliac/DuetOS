@@ -41,6 +41,7 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline = 0);
  *   - Any non-pipe / non-file kind in the bundle aborts the
  *     spawn with -1.
  */
-i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline = 0);
+i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline = 0, u64 user_cwd = 0,
+                      u64 user_out_thread = 0);
 
 } // namespace duetos::subsystems::win32

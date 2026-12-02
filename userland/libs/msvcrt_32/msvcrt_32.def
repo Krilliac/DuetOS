@@ -28,11 +28,14 @@ EXPORTS
     __set_app_type
     __setusermatherr
     _iob DATA
+    _fmode DATA
+    __mb_cur_max DATA
     __p__commode
     __p__fmode
     __p__acmdln
+    __p__wcmdln
     __getmainargs
-    __initenv
+    __initenv DATA
     fopen
     fclose
     fread
@@ -77,6 +80,7 @@ EXPORTS
     _controlfp
     __wgetmainargs
     _wcmdln DATA
+    _acmdln DATA
 
 ; --- Wide strings / safe memory / wide formatting (msvcrt_32_wide.c)
     wcslen
@@ -89,3 +93,75 @@ EXPORTS
     memmove_s
     __iob_func
     _vsnwprintf
+
+; --- Extended POSIX fd / sort / stdio / time / collation (msvcrt_32_ext.c)
+    _open
+    _read
+    _write
+    _close
+    _lseek
+    _lseeki64
+    _telli64
+    _fstati64
+    _fstat
+    _stat
+    _isatty
+    _setmode
+    _fileno
+    qsort
+    bsearch
+    isspace
+    isdigit
+    isupper
+    islower
+    isalpha
+    isalnum
+    tolower
+    toupper
+    _stricoll
+    _wcsicoll
+    memchr
+    strncat
+    strspn
+    strcspn
+    strpbrk
+    strtok
+    _strdup
+    wcscpy
+    wcsncpy
+    wcscat
+    wcscmp
+    wcsncmp
+    strtoul
+    strtol
+    strtod
+    time
+    localtime
+    gmtime
+    mktime
+    strftime
+    signal
+    _vsnprintf
+    vsnprintf
+    sprintf
+    vfprintf
+    fprintf
+    printf
+    putchar
+    getchar
+    getc
+    __lconv_init
+    localeconv
+    setlocale
+    getenv
+    strerror
+    _get_osfhandle
+    _getpid
+    _access
+    strcpy_s
+    strcoll
+    _strncoll
+    _strnicoll
+    wcscoll
+    _wcsncoll
+    _wcsnicoll

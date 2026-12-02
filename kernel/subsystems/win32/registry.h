@@ -75,6 +75,8 @@ inline constexpr u64 kOpFlushKey = 6;
 inline constexpr u64 kOpEnumerateValue = 7;
 inline constexpr u64 kOpQueryKey = 8;
 inline constexpr u64 kOpEnumerateKey = 9;
+inline constexpr u64 kOpCreateKey = 10;
+inline constexpr u64 kOpDeleteKey = 11;
 
 /// SYS_REGISTRY entry point. Routes by op selector to the matching
 /// handler. Returns NTSTATUS through frame->rax. Per-op argument

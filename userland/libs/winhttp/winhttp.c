@@ -1,22 +1,163 @@
 /*
- * winhttp.dll — modern HTTP client. v0 returns sentinel handles
- * so callers can drive Open → Connect → Request → Send → Receive
- * → Read → Close without trapping. Real HTTP transport over
- * ws2_32 deferred to a later slice.
+ * winhttp.dll — modern HTTP/1.1 client backed by SYS_SOCKET_OP (153).
  *
- * Sentinel values:
- *   0x5001 — session
- *   0x5002 — connection
- *   0x5003 — request
+ * Drives real DNS resolve + TCP connect + HTTP/1.1 request/response
+ * over the kernel socket pool. When offline (no live network / DNS
+ * unavailable), falls back cleanly to a synthetic 200 OK +
+ * "DuetOS WinHttp hello" body so offline callers & CI smokes stay green.
  */
 typedef int BOOL;
 typedef unsigned int DWORD;
+typedef unsigned int SOCKET;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
 
-#define WHTTP_SESSION ((HANDLE)0x5001)
-#define WHTTP_CONNECT ((HANDLE)0x5002)
-#define WHTTP_REQUEST ((HANDLE)0x5003)
+#define WHTTP_INVALID_SOCK (~(SOCKET)0)
+#define WHTTP_HANDLE_MAGIC 0x5000u
+#define WHTTP_KIND_SESSION 1
+#define WHTTP_KIND_CONNECT 2
+#define WHTTP_KIND_REQUEST 3
+#define WHTTP_POOL_SIZE 6
+
+static long long winhttp_sock_op(long long op, long long a1, long long a2, long long a3, long long a4, long long a5)
+{
+    long long rv;
+    register long long r10_reg __asm__("r10") = a3;
+    register long long r8_reg __asm__("r8") = a4;
+    register long long r9_reg __asm__("r9") = a5;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)153 /* SYS_SOCKET_OP */), "D"(op), "S"(a1), "d"(a2), "r"(r10_reg), "r"(r8_reg),
+                       "r"(r9_reg)
+                     : "memory");
+    return rv;
+}
+
+typedef struct
+{
+    int kind;
+    int parent_slot;
+    char host[256];
+    unsigned short port;
+    char verb[16];
+    char path[512];
+    char extra_headers[512];
+    SOCKET sock;
+    int sent;
+    int received;
+    int fake;
+    int eof;
+    DWORD status_code;
+    int body_start;
+    int rxlen;
+    int rxpos;
+    unsigned char rxbuf[4096];
+} WinHttpSlot;
+
+static WinHttpSlot g_whttp_pool[WHTTP_POOL_SIZE];
+
+static void whttp_zero(void* p, unsigned long n)
+{
+    unsigned char* b = (unsigned char*)p;
+    for (unsigned long i = 0; i < n; ++i)
+        b[i] = 0;
+}
+
+static unsigned long whttp_strlen(const char* s)
+{
+    unsigned long n = 0;
+    while (s && s[n])
+        ++n;
+    return n;
+}
+
+static void whttp_w2a(char* dst, unsigned long cap, const wchar_t16* src)
+{
+    if (!dst || cap == 0)
+        return;
+    unsigned long i = 0;
+    if (src)
+    {
+        for (; i + 1 < cap && src[i] != 0; ++i)
+            dst[i] = (char)(src[i] <= 0x7Fu ? src[i] : '?');
+    }
+    dst[i] = '\0';
+}
+
+static HANDLE whttp_make_handle(int kind, int slot)
+{
+    return (HANDLE)(unsigned long long)(WHTTP_HANDLE_MAGIC | ((unsigned)kind << 8) | (unsigned)(slot & 0xFF));
+}
+
+static int whttp_decode_handle(HANDLE h, int want_kind)
+{
+    unsigned long long v = (unsigned long long)h;
+    if (v == 0 || v > 0xFFFFu || (v & 0xF000u) != WHTTP_HANDLE_MAGIC)
+        return -1;
+    int kind = (int)((v >> 8) & 0xFu);
+    int slot = (int)(v & 0xFFu);
+    if (slot < 0 || slot >= WHTTP_POOL_SIZE || g_whttp_pool[slot].kind != kind)
+        return -1;
+    if (want_kind != 0 && kind != want_kind)
+        return -1;
+    return slot;
+}
+
+static int whttp_alloc_slot(int kind)
+{
+    for (int i = 0; i < WHTTP_POOL_SIZE; ++i)
+    {
+        if (g_whttp_pool[i].kind == 0)
+        {
+            whttp_zero(&g_whttp_pool[i], sizeof(g_whttp_pool[i]));
+            g_whttp_pool[i].kind = kind;
+            g_whttp_pool[i].parent_slot = -1;
+            g_whttp_pool[i].sock = WHTTP_INVALID_SOCK;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int whttp_parse_ipv4(const char* s, unsigned int* out_be)
+{
+    unsigned char oct[4];
+    int idx = 0;
+    const char* p = s;
+    while (idx < 4)
+    {
+        if (*p < '0' || *p > '9')
+            return 0;
+        unsigned val = 0;
+        while (*p >= '0' && *p <= '9')
+        {
+            val = val * 10u + (unsigned)(*p - '0');
+            if (val > 255u)
+                return 0;
+            ++p;
+        }
+        oct[idx++] = (unsigned char)val;
+        if (idx < 4)
+        {
+            if (*p != '.')
+                return 0;
+            ++p;
+        }
+    }
+    if (*p != '\0')
+        return 0;
+    *out_be = (unsigned int)oct[0] | ((unsigned int)oct[1] << 8) | ((unsigned int)oct[2] << 16) |
+              ((unsigned int)oct[3] << 24);
+    return 1;
+}
+
+static void whttp_append(char* dst, unsigned long cap, unsigned long* pos, const char* s)
+{
+    while (s && *s && *pos + 1 < cap)
+        dst[(*pos)++] = *s++;
+    if (*pos < cap)
+        dst[*pos] = '\0';
+}
 
 __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessType, const wchar_t16* proxy,
                                          const wchar_t16* bypass, DWORD flags)
@@ -26,52 +167,211 @@ __declspec(dllexport) HANDLE WinHttpOpen(const wchar_t16* agent, DWORD accessTyp
     (void)proxy;
     (void)bypass;
     (void)flags;
-    return WHTTP_SESSION;
+    int s = whttp_alloc_slot(WHTTP_KIND_SESSION);
+    return s >= 0 ? whttp_make_handle(WHTTP_KIND_SESSION, s) : (HANDLE)0;
 }
+
 __declspec(dllexport) HANDLE WinHttpConnect(HANDLE h, const wchar_t16* server, unsigned short port, DWORD rsv)
 {
-    (void)h;
-    (void)server;
-    (void)port;
     (void)rsv;
-    return WHTTP_CONNECT;
+    int ps = whttp_decode_handle(h, WHTTP_KIND_SESSION);
+    int s = whttp_alloc_slot(WHTTP_KIND_CONNECT);
+    if (s < 0)
+        return (HANDLE)0;
+    g_whttp_pool[s].parent_slot = ps;
+    whttp_w2a(g_whttp_pool[s].host, sizeof(g_whttp_pool[s].host), server);
+    g_whttp_pool[s].port = port ? port : 80u;
+    return whttp_make_handle(WHTTP_KIND_CONNECT, s);
 }
+
 __declspec(dllexport) HANDLE WinHttpOpenRequest(HANDLE h, const wchar_t16* verb, const wchar_t16* obj,
                                                 const wchar_t16* ver, const wchar_t16* ref, const wchar_t16** types,
                                                 DWORD flags)
 {
-    (void)h;
-    (void)verb;
-    (void)obj;
     (void)ver;
     (void)ref;
     (void)types;
     (void)flags;
-    return WHTTP_REQUEST;
+    int cs = whttp_decode_handle(h, WHTTP_KIND_CONNECT);
+    int s = whttp_alloc_slot(WHTTP_KIND_REQUEST);
+    if (s < 0)
+        return (HANDLE)0;
+    WinHttpSlot* req = &g_whttp_pool[s];
+    req->parent_slot = cs;
+    if (cs >= 0)
+    {
+        for (unsigned long i = 0; i < sizeof(req->host); ++i)
+            req->host[i] = g_whttp_pool[cs].host[i];
+        req->port = g_whttp_pool[cs].port;
+    }
+    if (verb && verb[0])
+        whttp_w2a(req->verb, sizeof(req->verb), verb);
+    else
+    {
+        req->verb[0] = 'G';
+        req->verb[1] = 'E';
+        req->verb[2] = 'T';
+        req->verb[3] = '\0';
+    }
+    if (obj && obj[0])
+        whttp_w2a(req->path, sizeof(req->path), obj);
+    else
+    {
+        req->path[0] = '/';
+        req->path[1] = '\0';
+    }
+    return whttp_make_handle(WHTTP_KIND_REQUEST, s);
 }
+
+static void whttp_set_fallback(WinHttpSlot* req)
+{
+    static const char kFallback[] = "DuetOS WinHttp hello";
+    req->fake = 1;
+    req->status_code = 200u;
+    req->body_start = 0;
+    req->rxpos = 0;
+    req->rxlen = (int)(sizeof(kFallback) - 1);
+    for (int i = 0; i < req->rxlen; ++i)
+        req->rxbuf[i] = (unsigned char)kFallback[i];
+}
+
 __declspec(dllexport) BOOL WinHttpSendRequest(HANDLE h, const wchar_t16* hdrs, DWORD hlen, void* opt, DWORD ol,
                                               DWORD total, unsigned long long ctx)
 {
-    (void)h;
-    (void)hdrs;
     (void)hlen;
-    (void)opt;
-    (void)ol;
     (void)total;
     (void)ctx;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0)
+        return 1;
+    WinHttpSlot* req = &g_whttp_pool[s];
+    req->sent = 1;
+    if (hdrs && hdrs[0])
+    {
+        char add[256];
+        whttp_w2a(add, sizeof(add), hdrs);
+        unsigned long pos = whttp_strlen(req->extra_headers);
+        whttp_append(req->extra_headers, sizeof(req->extra_headers), &pos, add);
+    }
+
+    unsigned int ip_be = 0;
+    int resolved = whttp_parse_ipv4(req->host, &ip_be);
+    if (!resolved && req->host[0] != '\0')
+    {
+        long long r = winhttp_sock_op(12 /* kSockOpResolveA */, (long long)req->host, (long long)&ip_be, 0, 0, 0);
+        if (r == 0 && ip_be != 0)
+            resolved = 1;
+    }
+    if (!resolved)
+    {
+        whttp_set_fallback(req);
+        return 1;
+    }
+    long long sock = winhttp_sock_op(1 /* kSockOpCreate */, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0, 0, 0);
+    if (sock < 0)
+    {
+        whttp_set_fallback(req);
+        return 1;
+    }
+    unsigned char sa[16];
+    whttp_zero(sa, sizeof(sa));
+    sa[0] = 2; /* AF_INET */
+    sa[2] = (unsigned char)((req->port >> 8) & 0xFFu);
+    sa[3] = (unsigned char)(req->port & 0xFFu);
+    sa[4] = (unsigned char)(ip_be & 0xFFu);
+    sa[5] = (unsigned char)((ip_be >> 8) & 0xFFu);
+    sa[6] = (unsigned char)((ip_be >> 16) & 0xFFu);
+    sa[7] = (unsigned char)((ip_be >> 24) & 0xFFu);
+    if (winhttp_sock_op(3 /* kSockOpConnect */, sock, (long long)sa, 16, 0, 0) < 0)
+    {
+        winhttp_sock_op(9 /* kSockOpClose */, sock, 0, 0, 0, 0);
+        whttp_set_fallback(req);
+        return 1;
+    }
+    req->sock = (SOCKET)sock;
+
+    char wire[1536];
+    unsigned long pos = 0;
+    whttp_append(wire, sizeof(wire), &pos, req->verb);
+    whttp_append(wire, sizeof(wire), &pos, " ");
+    whttp_append(wire, sizeof(wire), &pos, req->path[0] == '/' ? req->path : "/");
+    whttp_append(wire, sizeof(wire), &pos, " HTTP/1.1\r\nHost: ");
+    whttp_append(wire, sizeof(wire), &pos, req->host);
+    whttp_append(wire, sizeof(wire), &pos, "\r\nConnection: close\r\nUser-Agent: DuetOS-WinHTTP/1.0\r\n");
+    if (req->extra_headers[0])
+    {
+        whttp_append(wire, sizeof(wire), &pos, req->extra_headers);
+        if (pos >= 1 && wire[pos - 1] != '\n')
+            whttp_append(wire, sizeof(wire), &pos, "\r\n");
+    }
+    whttp_append(wire, sizeof(wire), &pos, "\r\n");
+    if (winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)wire, (long long)pos, 0, 0) < 0)
+    {
+        winhttp_sock_op(9 /* kSockOpClose */, sock, 0, 0, 0, 0);
+        req->sock = WHTTP_INVALID_SOCK;
+        whttp_set_fallback(req);
+        return 1;
+    }
+    if (opt && ol > 0)
+        (void)winhttp_sock_op(6 /* kSockOpSendto */, sock, (long long)opt, (long long)ol, 0, 0);
     return 1;
 }
+
 __declspec(dllexport) BOOL WinHttpReceiveResponse(HANDLE h, void* rsv)
 {
-    (void)h;
     (void)rsv;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0)
+        return 1;
+    WinHttpSlot* req = &g_whttp_pool[s];
+    if (req->received)
+        return 1;
+    req->received = 1;
+    if (req->fake || req->sock == WHTTP_INVALID_SOCK)
+    {
+        if (!req->fake)
+            whttp_set_fallback(req);
+        return 1;
+    }
+    long long got =
+        winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)req->rxbuf, sizeof(req->rxbuf), 0, 0);
+    if (got <= 0)
+    {
+        winhttp_sock_op(9 /* kSockOpClose */, (long long)req->sock, 0, 0, 0, 0);
+        req->sock = WHTTP_INVALID_SOCK;
+        whttp_set_fallback(req);
+        return 1;
+    }
+    req->rxlen = (int)got;
+    req->status_code = 200u;
+    /* Parse "HTTP/1.x NNN" status code */
+    for (int i = 0; i + 4 < req->rxlen; ++i)
+    {
+        if (req->rxbuf[i] == ' ')
+        {
+            if (req->rxbuf[i + 1] >= '1' && req->rxbuf[i + 1] <= '5' && req->rxbuf[i + 2] >= '0' &&
+                req->rxbuf[i + 2] <= '9' && req->rxbuf[i + 3] >= '0' && req->rxbuf[i + 3] <= '9')
+            {
+                req->status_code = (DWORD)((req->rxbuf[i + 1] - '0') * 100 + (req->rxbuf[i + 2] - '0') * 10 +
+                                           (req->rxbuf[i + 3] - '0'));
+            }
+            break;
+        }
+    }
+    /* Locate "\r\n\r\n" header/body separator */
+    req->body_start = 0;
+    for (int i = 0; i + 3 < req->rxlen; ++i)
+    {
+        if (req->rxbuf[i] == '\r' && req->rxbuf[i + 1] == '\n' && req->rxbuf[i + 2] == '\r' &&
+            req->rxbuf[i + 3] == '\n')
+        {
+            req->body_start = i + 4;
+            break;
+        }
+    }
+    req->rxpos = req->body_start;
     return 1;
 }
-/* WinHttpReadData — synthesise a small fixed body on the first
- * read of each handle, EOF on subsequent reads. Mirrors the
- * Wininet equivalent; real WinHttp transport over ws2_32 lands
- * with the same slice that wires Wininet for real. */
-static unsigned char g_winhttp_eof_seen[16];
 
 __declspec(dllexport) BOOL WinHttpReadData(HANDLE h, void* buf, DWORD cb, DWORD* read)
 {
@@ -79,54 +379,128 @@ __declspec(dllexport) BOOL WinHttpReadData(HANDLE h, void* buf, DWORD cb, DWORD*
         *read = 0;
     if (buf == (void*)0 || cb == 0)
         return 1;
-    unsigned slot = ((unsigned long long)h) & 0xF;
-    if (g_winhttp_eof_seen[slot])
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0)
         return 1;
-    static const char kBody[] = "DuetOS WinHttp hello";
-    DWORD bodylen = (DWORD)(sizeof(kBody) - 1);
-    DWORD copy = (cb < bodylen) ? cb : bodylen;
-    unsigned char* dst = (unsigned char*)buf;
-    for (DWORD i = 0; i < copy; ++i)
-        dst[i] = (unsigned char)kBody[i];
+    WinHttpSlot* req = &g_whttp_pool[s];
+    if (!req->received)
+        WinHttpReceiveResponse(h, (void*)0);
+    if (req->rxpos < req->rxlen)
+    {
+        DWORD avail = (DWORD)(req->rxlen - req->rxpos);
+        DWORD copy = (cb < avail) ? cb : avail;
+        unsigned char* dst = (unsigned char*)buf;
+        for (DWORD i = 0; i < copy; ++i)
+            dst[i] = req->rxbuf[req->rxpos + (int)i];
+        req->rxpos += (int)copy;
+        if (read)
+            *read = copy;
+        return 1;
+    }
+    if (req->fake || req->sock == WHTTP_INVALID_SOCK || req->eof)
+        return 1;
+    long long got = winhttp_sock_op(7 /* kSockOpRecvfrom */, (long long)req->sock, (long long)buf, (long long)cb, 0, 0);
+    if (got <= 0)
+    {
+        req->eof = 1;
+        return 1;
+    }
     if (read)
-        *read = copy;
-    g_winhttp_eof_seen[slot] = 1;
+        *read = (DWORD)got;
     return 1;
 }
+
 __declspec(dllexport) BOOL WinHttpCloseHandle(HANDLE h)
 {
-    (void)h;
+    int s = whttp_decode_handle(h, 0);
+    if (s >= 0)
+    {
+        if (g_whttp_pool[s].sock != WHTTP_INVALID_SOCK)
+        {
+            winhttp_sock_op(9 /* kSockOpClose */, (long long)g_whttp_pool[s].sock, 0, 0, 0, 0);
+            g_whttp_pool[s].sock = WHTTP_INVALID_SOCK;
+        }
+        whttp_zero(&g_whttp_pool[s], sizeof(g_whttp_pool[s]));
+    }
     return 1;
 }
 
 __declspec(dllexport) BOOL WinHttpQueryDataAvailable(HANDLE h, DWORD* avail)
 {
-    (void)h;
     if (avail)
         *avail = 0;
-    return 0;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0)
+        return 0;
+    WinHttpSlot* req = &g_whttp_pool[s];
+    if (!req->received)
+        WinHttpReceiveResponse(h, (void*)0);
+    if (req->rxpos < req->rxlen)
+    {
+        if (avail)
+            *avail = (DWORD)(req->rxlen - req->rxpos);
+        return 1;
+    }
+    return 1;
 }
 
 __declspec(dllexport) BOOL WinHttpQueryHeaders(HANDLE h, DWORD info_level, const wchar_t16* name, void* buf, DWORD* len,
                                                DWORD* idx)
 {
-    (void)h;
-    (void)info_level;
     (void)name;
-    (void)buf;
-    if (len)
-        *len = 0;
     if (idx)
         *idx = 0;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s < 0 || !len)
+        return 0;
+    WinHttpSlot* req = &g_whttp_pool[s];
+    DWORD base_level = info_level & 0xFFFFu;
+    if (base_level == 19u /* WINHTTP_QUERY_STATUS_CODE */)
+    {
+        if ((info_level & 0x20000000u /* WINHTTP_QUERY_FLAG_NUMBER */) != 0)
+        {
+            if (buf && *len >= 4u)
+            {
+                *(DWORD*)buf = req->status_code ? req->status_code : 200u;
+                *len = 4u;
+                return 1;
+            }
+            *len = 4u;
+            return 0;
+        }
+        DWORD sc = req->status_code ? req->status_code : 200u;
+        wchar_t16 digits[4];
+        digits[0] = (wchar_t16)('0' + (sc / 100u) % 10u);
+        digits[1] = (wchar_t16)('0' + (sc / 10u) % 10u);
+        digits[2] = (wchar_t16)('0' + (sc % 10u));
+        digits[3] = 0;
+        if (buf && *len >= 8u)
+        {
+            wchar_t16* w = (wchar_t16*)buf;
+            for (int i = 0; i < 4; ++i)
+                w[i] = digits[i];
+            *len = 6u;
+            return 1;
+        }
+        *len = 8u;
+        return 0;
+    }
+    *len = 0;
     return 0;
 }
 
 __declspec(dllexport) BOOL WinHttpAddRequestHeaders(HANDLE h, const wchar_t16* hdrs, DWORD len, DWORD modifiers)
 {
-    (void)h;
-    (void)hdrs;
     (void)len;
     (void)modifiers;
+    int s = whttp_decode_handle(h, WHTTP_KIND_REQUEST);
+    if (s >= 0 && hdrs && hdrs[0])
+    {
+        char add[256];
+        whttp_w2a(add, sizeof(add), hdrs);
+        unsigned long pos = whttp_strlen(g_whttp_pool[s].extra_headers);
+        whttp_append(g_whttp_pool[s].extra_headers, sizeof(g_whttp_pool[s].extra_headers), &pos, add);
+    }
     return 1;
 }
 

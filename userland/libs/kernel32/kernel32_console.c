@@ -266,7 +266,13 @@ static void rec_copy_out(DUETOS_INPUT_RECORD* dst, DWORD max, DWORD* copied, int
 __declspec(dllexport) BOOL ReadConsoleInputW(HANDLE hConsoleInput, void* lpBuffer, DWORD nLength,
                                              DWORD* lpNumberOfEventsRead)
 {
-    (void)hConsoleInput;
+    if (!kernel32_is_std_in_raw((unsigned long long)(UINT_PTR)hConsoleInput))
+    {
+        if (lpNumberOfEventsRead != (DWORD*)0)
+            *lpNumberOfEventsRead = 0;
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     if (lpBuffer == (void*)0 || nLength == 0)
     {
         if (lpNumberOfEventsRead != (DWORD*)0)
@@ -303,7 +309,13 @@ __declspec(dllexport) BOOL ReadConsoleInputA(HANDLE hConsoleInput, void* lpBuffe
 __declspec(dllexport) BOOL PeekConsoleInputW(HANDLE hConsoleInput, void* lpBuffer, DWORD nLength,
                                              DWORD* lpNumberOfEventsRead)
 {
-    (void)hConsoleInput;
+    if (!kernel32_is_std_in_raw((unsigned long long)(UINT_PTR)hConsoleInput))
+    {
+        if (lpNumberOfEventsRead != (DWORD*)0)
+            *lpNumberOfEventsRead = 0;
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     if (lpBuffer == (void*)0 || nLength == 0)
     {
         if (lpNumberOfEventsRead != (DWORD*)0)
@@ -328,7 +340,13 @@ __declspec(dllexport) BOOL PeekConsoleInputA(HANDLE hConsoleInput, void* lpBuffe
 
 __declspec(dllexport) BOOL GetNumberOfConsoleInputEvents(HANDLE hConsoleInput, DWORD* lpNumberOfEvents)
 {
-    (void)hConsoleInput;
+    if (!kernel32_is_std_in_raw((unsigned long long)(UINT_PTR)hConsoleInput))
+    {
+        if (lpNumberOfEvents != (DWORD*)0)
+            *lpNumberOfEvents = 0;
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     if (lpNumberOfEvents == (DWORD*)0)
         return 0;
     /* Fold parked type-ahead and kernel-ring bytes into the visible
@@ -341,7 +359,11 @@ __declspec(dllexport) BOOL GetNumberOfConsoleInputEvents(HANDLE hConsoleInput, D
 
 __declspec(dllexport) BOOL FlushConsoleInputBuffer(HANDLE hConsoleInput)
 {
-    (void)hConsoleInput;
+    if (!kernel32_is_std_in_raw((unsigned long long)(UINT_PTR)hConsoleInput))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
     g_rec_tail = g_rec_head;
     g_carry_tail = g_carry_head;
     /* Discard bytes already parked in the kernel stdin ring: snapshot

@@ -139,8 +139,16 @@ set +e
     /export:NtQueryKey \
     /export:ZwQueryKey=NtQueryKey \
     /export:NtCreateKey \
+    /export:ZwCreateKey=NtCreateKey \
     /export:NtDeleteKey \
+    /export:ZwDeleteKey=NtDeleteKey \
     /export:NtEnumerateKey \
+    /export:ZwEnumerateKey=NtEnumerateKey \
+    /export:ZwCreateSemaphore=NtCreateSemaphore \
+    /export:ZwReleaseSemaphore=NtReleaseSemaphore \
+    /export:ZwDuplicateObject=NtDuplicateObject \
+    /export:ZwQuerySystemInformationEx=NtQuerySystemInformationEx \
+    /export:ZwWaitForMultipleObjects=NtWaitForMultipleObjects \
     /export:NtQueryInformationProcess \
     /export:ZwQueryInformationProcess=NtQueryInformationProcess \
     /export:ZwAllocateVirtualMemory=NtAllocateVirtualMemory \
@@ -675,11 +683,9 @@ set +e
     /export:ZwReleaseMutant=NtReleaseMutant \
     /export:NtWaitForSingleObject \
     /export:ZwWaitForSingleObject=NtWaitForSingleObject \
-    `# STATUS_NOT_IMPLEMENTED aliases — route every unimplemented Nt* here` \
+    `# STATUS_NOT_IMPLEMENTED aliases — route remaining unimplemented Nt*/Ldr* here` \
     /export:NtQueryVolumeInformationFile=NtReturnNotImpl \
     /export:ZwQueryVolumeInformationFile=NtReturnNotImpl \
-    /export:NtProtectVirtualMemory=NtReturnNotImpl \
-    /export:ZwProtectVirtualMemory=NtReturnNotImpl \
     `# Real cross-process VM read/write/query — back SYS_PROCESS_VM_*.` \
     `# Together with NtOpenProcess they form the v0 cross-AS VM` \
     `# triad: open a handle, then read/write/query inside that target's` \
@@ -690,44 +696,15 @@ set +e
     /export:ZwWriteVirtualMemory=NtWriteVirtualMemory \
     /export:NtQueryVirtualMemory \
     /export:ZwQueryVirtualMemory=NtQueryVirtualMemory \
-    /export:NtCreateEvent=NtReturnNotImpl \
-    /export:ZwCreateEvent=NtReturnNotImpl \
-    /export:NtCreateMutant=NtReturnNotImpl \
-    /export:ZwCreateMutant=NtReturnNotImpl \
-    /export:NtCreateSection=NtReturnNotImpl \
-    /export:ZwCreateSection=NtReturnNotImpl \
-    /export:NtMapViewOfSection=NtReturnNotImpl \
-    /export:ZwMapViewOfSection=NtReturnNotImpl \
-    /export:NtUnmapViewOfSection=NtReturnNotImpl \
-    /export:ZwUnmapViewOfSection=NtReturnNotImpl \
-    /export:NtWaitForMultipleObjects=NtReturnNotImpl \
-    /export:ZwWaitForMultipleObjects=NtReturnNotImpl \
     /export:NtOpenProcess \
     /export:ZwOpenProcess=NtOpenProcess \
-    /export:NtSetInformationProcess=NtReturnNotImpl \
-    /export:ZwSetInformationProcess=NtReturnNotImpl \
-    /export:NtQueryInformationThread=NtReturnNotImpl \
-    /export:ZwQueryInformationThread=NtReturnNotImpl \
-    /export:NtSetInformationThread=NtReturnNotImpl \
-    /export:ZwSetInformationThread=NtReturnNotImpl \
-    /export:NtQuerySystemInformation=NtReturnNotImpl \
-    /export:ZwQuerySystemInformation=NtReturnNotImpl \
-    `# Real registry-read primitives — back SYS_REGISTRY (op-multiplexed).` \
-    `# NtOpenKey + NtOpenKeyEx + NtQueryValueKey live here as real C` \
-    `# functions; NtCreateKey / NtEnumerateKey / NtQueryKey stay NotImpl` \
-    `# (registry is read-only in v0; subkey-children walker not implemented).` \
+    `# Real registry primitives — back SYS_REGISTRY (op-multiplexed).` \
     /export:NtOpenKey \
     /export:ZwOpenKey=NtOpenKey \
     /export:NtOpenKeyEx \
     /export:ZwOpenKeyEx=NtOpenKeyEx \
     /export:NtQueryValueKey \
     /export:ZwQueryValueKey=NtQueryValueKey \
-    /export:NtEnumerateKey=NtReturnNotImpl \
-    /export:ZwEnumerateKey=NtReturnNotImpl \
-    /export:NtQueryKey=NtReturnNotImpl \
-    /export:ZwQueryKey=NtReturnNotImpl \
-    /export:NtEnumerateValueKey=NtReturnNotImpl \
-    /export:ZwEnumerateValueKey=NtReturnNotImpl \
     /export:LdrGetDllHandle=NtReturnNotImpl \
     /export:LdrGetProcedureAddress=NtReturnNotImpl \
     /export:LdrLoadDll=NtReturnNotImpl \
@@ -748,7 +725,11 @@ set +e
     /export:RtlCompareMemory \
     /export:RtlInitUnicodeString \
     /export:RtlInitAnsiString \
+    /export:RtlInitString \
+    /export:RtlAnsiStringToUnicodeString \
+    /export:RtlUnicodeStringToAnsiString \
     /export:RtlFreeUnicodeString \
+    /export:RtlFreeAnsiString \
     /export:RtlInitializeCriticalSection \
     /export:RtlDeleteCriticalSection \
     /export:RtlEnterCriticalSection \

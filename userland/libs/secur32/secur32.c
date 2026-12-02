@@ -380,3 +380,104 @@ __declspec(dllexport) SECURITY_STATUS DecryptMessage(void* ctx, void* msg, DWORD
         *qop = 0;
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
+
+static SECURITY_STATUS sspi_unimpl_stub(void)
+{
+    return SEC_E_UNSUPPORTED_FUNCTION;
+}
+
+typedef struct
+{
+    DWORD dwVersion;
+    void* EnumerateSecurityPackagesFn;
+    void* QueryCredentialsAttributesFn;
+    void* AcquireCredentialsHandleFn;
+    void* FreeCredentialsHandleFn;
+    void* Reserved2;
+    void* InitializeSecurityContextFn;
+    void* AcceptSecurityContextFn;
+    void* CompleteAuthTokenFn;
+    void* DeleteSecurityContextFn;
+    void* ApplyControlTokenFn;
+    void* QueryContextAttributesFn;
+    void* ImpersonateSecurityContextFn;
+    void* RevertSecurityContextFn;
+    void* MakeSignatureFn;
+    void* VerifySignatureFn;
+    void* FreeContextBufferFn;
+    void* QuerySecurityPackageInfoFn;
+    void* Reserved3;
+    void* Reserved4;
+    void* ExportSecurityContextFn;
+    void* ImportSecurityContextFn;
+    void* AddCredentialsFn;
+    void* Reserved8;
+    void* QuerySecurityContextTokenFn;
+    void* EncryptMessageFn;
+    void* DecryptMessageFn;
+    void* SetContextAttributesFn;
+    void* SetCredentialsAttributesFn;
+} DUET_SSPI_FUNC_TABLE;
+
+static DUET_SSPI_FUNC_TABLE g_sspi_table_w;
+static DUET_SSPI_FUNC_TABLE g_sspi_table_a;
+
+__declspec(dllexport) void* InitSecurityInterfaceW(void)
+{
+    g_sspi_table_w.dwVersion = 1UL;
+    g_sspi_table_w.EnumerateSecurityPackagesFn = (void*)EnumerateSecurityPackagesW;
+    g_sspi_table_w.QueryCredentialsAttributesFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.AcquireCredentialsHandleFn = (void*)AcquireCredentialsHandleW;
+    g_sspi_table_w.FreeCredentialsHandleFn = (void*)FreeCredentialsHandle;
+    g_sspi_table_w.InitializeSecurityContextFn = (void*)InitializeSecurityContextW;
+    g_sspi_table_w.AcceptSecurityContextFn = (void*)AcceptSecurityContext;
+    g_sspi_table_w.CompleteAuthTokenFn = (void*)CompleteAuthToken;
+    g_sspi_table_w.DeleteSecurityContextFn = (void*)DeleteSecurityContext;
+    g_sspi_table_w.ApplyControlTokenFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.QueryContextAttributesFn = (void*)QueryContextAttributesW;
+    g_sspi_table_w.ImpersonateSecurityContextFn = (void*)ImpersonateSecurityContext;
+    g_sspi_table_w.RevertSecurityContextFn = (void*)RevertSecurityContext;
+    g_sspi_table_w.MakeSignatureFn = (void*)MakeSignature;
+    g_sspi_table_w.VerifySignatureFn = (void*)VerifySignature;
+    g_sspi_table_w.FreeContextBufferFn = (void*)FreeContextBuffer;
+    g_sspi_table_w.QuerySecurityPackageInfoFn = (void*)QuerySecurityPackageInfoW;
+    g_sspi_table_w.ExportSecurityContextFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.ImportSecurityContextFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.AddCredentialsFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.QuerySecurityContextTokenFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.EncryptMessageFn = (void*)EncryptMessage;
+    g_sspi_table_w.DecryptMessageFn = (void*)DecryptMessage;
+    g_sspi_table_w.SetContextAttributesFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_w.SetCredentialsAttributesFn = (void*)sspi_unimpl_stub;
+    return &g_sspi_table_w;
+}
+
+__declspec(dllexport) void* InitSecurityInterfaceA(void)
+{
+    g_sspi_table_a.dwVersion = 1UL;
+    g_sspi_table_a.EnumerateSecurityPackagesFn = (void*)EnumerateSecurityPackagesA;
+    g_sspi_table_a.QueryCredentialsAttributesFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.AcquireCredentialsHandleFn = (void*)AcquireCredentialsHandleA;
+    g_sspi_table_a.FreeCredentialsHandleFn = (void*)FreeCredentialsHandle;
+    g_sspi_table_a.InitializeSecurityContextFn = (void*)InitializeSecurityContextA;
+    g_sspi_table_a.AcceptSecurityContextFn = (void*)AcceptSecurityContext;
+    g_sspi_table_a.CompleteAuthTokenFn = (void*)CompleteAuthToken;
+    g_sspi_table_a.DeleteSecurityContextFn = (void*)DeleteSecurityContext;
+    g_sspi_table_a.ApplyControlTokenFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.QueryContextAttributesFn = (void*)QueryContextAttributesA;
+    g_sspi_table_a.ImpersonateSecurityContextFn = (void*)ImpersonateSecurityContext;
+    g_sspi_table_a.RevertSecurityContextFn = (void*)RevertSecurityContext;
+    g_sspi_table_a.MakeSignatureFn = (void*)MakeSignature;
+    g_sspi_table_a.VerifySignatureFn = (void*)VerifySignature;
+    g_sspi_table_a.FreeContextBufferFn = (void*)FreeContextBuffer;
+    g_sspi_table_a.QuerySecurityPackageInfoFn = (void*)QuerySecurityPackageInfoA;
+    g_sspi_table_a.ExportSecurityContextFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.ImportSecurityContextFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.AddCredentialsFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.QuerySecurityContextTokenFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.EncryptMessageFn = (void*)EncryptMessage;
+    g_sspi_table_a.DecryptMessageFn = (void*)DecryptMessage;
+    g_sspi_table_a.SetContextAttributesFn = (void*)sspi_unimpl_stub;
+    g_sspi_table_a.SetCredentialsAttributesFn = (void*)sspi_unimpl_stub;
+    return &g_sspi_table_a;
+}

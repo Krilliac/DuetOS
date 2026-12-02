@@ -147,14 +147,14 @@ __declspec(dllexport) NTSTATUS ZwQueryPerformanceCounter(long long* counter, lon
 __declspec(dllexport) NTSTATUS NtQuerySystemInformation(ULONG SystemInformationClass, void* SystemInformation,
                                                         ULONG SystemInformationLength, ULONG* ReturnLength)
 {
-    if (SystemInformation == (void*)0)
+    if (SystemInformation == (void*)0 && SystemInformationLength != 0)
         return NTSTATUS_INVALID_PARAMETER;
     if (SystemInformationClass == 0 /* SystemBasicInformation */)
     {
         const unsigned total = 56;
         if (ReturnLength != (ULONG*)0)
             *ReturnLength = total;
-        if (SystemInformationLength < total)
+        if (SystemInformationLength < total || SystemInformation == (void*)0)
             return (NTSTATUS)0xC0000004;
         unsigned char* out = (unsigned char*)SystemInformation;
         for (unsigned i = 0; i < total; ++i)
@@ -170,12 +170,29 @@ __declspec(dllexport) NTSTATUS NtQuerySystemInformation(ULONG SystemInformationC
         out[52] = 1;    /* NumberOfProcessors = 1 */
         return NTSTATUS_SUCCESS;
     }
+    if (SystemInformationClass == 1 /* SystemProcessorInformation */)
+    {
+        const unsigned total = 12;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = total;
+        if (SystemInformationLength < total || SystemInformation == (void*)0)
+            return (NTSTATUS)0xC0000004;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < total; ++i)
+            out[i] = 0;
+        *(unsigned short*)(out + 0) = 9u; /* PROCESSOR_ARCHITECTURE_AMD64 */
+        *(unsigned short*)(out + 2) = 6u; /* ProcessorLevel */
+        *(unsigned short*)(out + 4) = 0u; /* ProcessorRevision */
+        *(unsigned short*)(out + 6) = 1u; /* MaximumProcessors */
+        *(ULONG*)(out + 8) = 0x0000001Fu; /* ProcessorFeatureBits */
+        return NTSTATUS_SUCCESS;
+    }
     if (SystemInformationClass == 3 /* SystemTimeOfDayInformation */)
     {
         const unsigned total = 32;
         if (ReturnLength != (ULONG*)0)
             *ReturnLength = total;
-        if (SystemInformationLength < total)
+        if (SystemInformationLength < total || SystemInformation == (void*)0)
             return (NTSTATUS)0xC0000004;
         unsigned char* out = (unsigned char*)SystemInformation;
         for (unsigned i = 0; i < total; ++i)
@@ -190,13 +207,66 @@ __declspec(dllexport) NTSTATUS NtQuerySystemInformation(ULONG SystemInformationC
             out[8 + i] = (unsigned char)((ft >> (i * 8)) & 0xFF);
         return NTSTATUS_SUCCESS;
     }
+    if (SystemInformationClass == 5 /* SystemProcessInformation */)
+    {
+        /* Minimal valid SYSTEM_PROCESS_INFORMATION (x64 = 256 bytes) for current process. */
+        const unsigned total = 256;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = total;
+        if (SystemInformationLength < total || SystemInformation == (void*)0)
+            return (NTSTATUS)0xC0000004;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < total; ++i)
+            out[i] = 0;
+        long long pid = 0;
+        __asm__ volatile("int $0x80" : "=a"(pid) : "a"((long long)8 /* SYS_GETPROCID */) : "memory");
+        *(ULONG*)(out + 0) = 0u;                                    /* NextEntryOffset = 0 (last entry) */
+        *(ULONG*)(out + 4) = 1u;                                    /* NumberOfThreads = 1 */
+        *(unsigned long long*)(out + 80) = (unsigned long long)pid; /* UniqueProcessId */
+        *(ULONG*)(out + 96) = 16u;                                  /* HandleCount */
+        *(unsigned long long*)(out + 128) = 16ULL * 1024 * 1024;    /* WorkingSetSize */
+        *(unsigned long long*)(out + 168) = 16ULL * 1024 * 1024;    /* PagefileUsage */
+        return NTSTATUS_SUCCESS;
+    }
+    if (SystemInformationClass == 8 /* SystemProcessorPerformanceInformation */)
+    {
+        const unsigned entry_size = 48;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = entry_size;
+        if (SystemInformationLength < entry_size || SystemInformation == (void*)0)
+            return (NTSTATUS)0xC0000004;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < entry_size; ++i)
+            out[i] = 0;
+        long long ns = 0;
+        __asm__ volatile("int $0x80" : "=a"(ns) : "a"((long long)18) : "memory");
+        long long ticks_100ns = ns / 100;
+        *(long long*)(out + 0) = ticks_100ns / 2;  /* IdleTime */
+        *(long long*)(out + 8) = ticks_100ns / 4;  /* KernelTime */
+        *(long long*)(out + 16) = ticks_100ns / 4; /* UserTime */
+        return NTSTATUS_SUCCESS;
+    }
+    if (SystemInformationClass == 73 /* SystemLogicalProcessorInformation */)
+    {
+        const unsigned total = 32;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = total;
+        if (SystemInformationLength < total || SystemInformation == (void*)0)
+            return (NTSTATUS)0xC0000004;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < total; ++i)
+            out[i] = 0;
+        *(unsigned long long*)(out + 0) = 1ULL; /* ProcessorMask = CPU 0 */
+        *(ULONG*)(out + 8) = 0u;                /* RelationProcessorCore */
+        return NTSTATUS_SUCCESS;
+    }
     if (SystemInformationClass == 2 /* SystemPerformanceInformation */)
     {
         const unsigned min_total = 312;
         const unsigned full_total = 376;
         if (ReturnLength != (ULONG*)0)
             *ReturnLength = full_total;
-        if (SystemInformationLength < min_total)
+        if (SystemInformationLength < min_total || SystemInformation == (void*)0)
             return (NTSTATUS)0xC0000004;
         const unsigned copy_len = (SystemInformationLength < full_total) ? SystemInformationLength : full_total;
         unsigned char* out = (unsigned char*)SystemInformation;

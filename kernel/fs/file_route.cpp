@@ -934,6 +934,45 @@ u64 WriteForProcess(::duetos::core::Process* proc, u64 handle, const void* src, 
     return u64(wrote);
 }
 
+u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size)
+{
+    using ::duetos::core::Process;
+    if (proc == nullptr)
+        return u64(-1);
+    HandleOperation operation(proc, handle);
+    if (!operation.IsValid())
+        return u64(-1);
+    Process::Win32FileHandle h = operation.Snapshot();
+
+    if (h.is_canary)
+    {
+        ::duetos::security::CanaryTrip("<by-handle>", "truncate-existing");
+        return u64(-1);
+    }
+
+    if (h.kind != Process::FsBackingKind::Fat32)
+        return u64(-1);
+
+    const fat32::Volume* vol = fat32::Fat32Volume(h.fat32_volume_idx);
+    if (vol == nullptr || h.fat32_path[0] == '\0')
+        return u64(-1);
+
+    const u64 target_size = (new_size < 0) ? h.cursor : static_cast<u64>(new_size);
+    const i64 rc = fat32::Fat32TruncateAtPath(vol, h.fat32_path, target_size);
+    if (rc < 0)
+        return u64(-1);
+
+    fat32::DirEntry refreshed;
+    if (fat32::Fat32LookupPath(vol, h.fat32_path, &refreshed))
+        CopyDirEntry(h.fat32_entry, refreshed);
+    else
+        h.fat32_entry.size_bytes = static_cast<u32>(target_size);
+
+    if (!operation.CommitMutable(h))
+        return u64(-1);
+    return 0;
+}
+
 u64 CreateForProcess(::duetos::core::Process* proc, const char* path, const void* init_bytes, u64 init_len)
 {
     using arch::SerialWrite;

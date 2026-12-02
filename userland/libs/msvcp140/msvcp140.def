@@ -1,28 +1,32 @@
 ; msvcp140.def — export table for DuetOS's msvcp140.dll.
 ;
-; Maps 17 mangled C++ std:: names to the six plain-C internal
-; helpers in msvcp140.c. lld-link processes this via /def: and
-; emits each export under the mangled name but targeting the
-; internal symbol.
-;
-; Name = InternalName syntax creates an alias export — the
-; exported name is on the left, the resolution target is on
-; the right. The target must be a symbol that actually exists
-; in the linked object.
+; Maps mangled C++ std:: names + plain-C MSVC concurrency primitives
+; (_Mtx_*, _Cnd_*, _Thrd_*, _Query_perf_*, _Xtime_*) to msvcp140.c.
 
 LIBRARY msvcp140.dll
 
 EXPORTS
     ; Throw helpers -> terminate()
-    ?_Xbad_alloc@std@@YAXXZ           = msvcp_terminate
-    ?_Xlength_error@std@@YAXPEBD@Z    = msvcp_terminate
-    ?_Xout_of_range@std@@YAXPEBD@Z    = msvcp_terminate
+    ?_Xbad_alloc@std@@YAXXZ                       = msvcp_terminate
+    ?_Xbad_function_call@std@@YAXXZ               = msvcp_terminate
+    ?_Xlength_error@std@@YAXPEBD@Z                = msvcp_terminate
+    ?_Xout_of_range@std@@YAXPEBD@Z                = msvcp_terminate
+    ?_Xinvalid_argument@std@@YAXPEBD@Z            = msvcp_terminate
+    ?_Xoverflow_error@std@@YAXPEBD@Z              = msvcp_terminate
+    ?_Xruntime_error@std@@YAXPEBD@Z               = msvcp_terminate
+    ?_Throw_C_error@std@@YAXH@Z                   = msvcp_terminate
+    ?_Throw_Cpp_error@std@@YAXH@Z                 = msvcp_terminate
 
-    ; Err-map helpers -> return 0 / NULL
-    ?_Syserror_map@std@@YAPEBDH@Z     = msvcp_return_zero
-    ?_Winerror_map@std@@YAHH@Z        = msvcp_return_zero
-    ?_Winerror_message@std@@YAKKPEADK@Z = msvcp_return_zero
-    ?uncaught_exception@std@@YA_NXZ   = msvcp_return_zero
+    ; Err-map & exception-state helpers -> return 0 / NULL
+    ?_Syserror_map@std@@YAPEBDH@Z                 = msvcp_return_zero
+    ?_Winerror_map@std@@YAHH@Z                    = msvcp_return_zero
+    ?_Winerror_message@std@@YAKKPEADK@Z           = msvcp_return_zero
+    ?uncaught_exception@std@@YA_NXZ               = msvcp_return_zero
+    ?uncaught_exceptions@std@@YAHXZ               = msvcp_return_zero
+
+    ; std::_Lockit ctor/dtor
+    ??0_Lockit@std@@QEAA@H@Z                      = msvcp_return_this
+    ??1_Lockit@std@@QEAA@XZ                       = msvcp_void_nop
 
     ; basic_streambuf::sputn / sputc
     ?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z = msvcp_sputn
@@ -41,6 +45,46 @@ EXPORTS
 
     ; basic_ios::widen
     ?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z            = msvcp_widen
+
+    ; Real MSVC concurrency / threading / clock primitives
+    _Mtx_init
+    _Mtx_init_in_situ
+    _Mtx_destroy
+    _Mtx_destroy_in_situ
+    _Mtx_lock
+    _Mtx_trylock
+    _Mtx_timedlock
+    _Mtx_unlock
+    _Mtx_current_owns
+    _Mtx_getconcrtcs
+    _Mtx_clear_owner
+    _Mtx_reset_owner
+    _Cnd_init
+    _Cnd_init_in_situ
+    _Cnd_destroy
+    _Cnd_destroy_in_situ
+    _Cnd_wait
+    _Cnd_timedwait
+    _Cnd_signal
+    _Cnd_broadcast
+    _Cnd_register_at_thread_exit
+    _Cnd_unregister_at_thread_exit
+    _Cnd_do_broadcast_at_thread_exit
+    _Thrd_start
+    _Thrd_join
+    _Thrd_detach
+    _Thrd_id
+    _Thrd_current
+    _Thrd_equal
+    _Thrd_sleep
+    _Thrd_yield
+    _Thrd_hardware_concurrency
+    _Query_perf_counter
+    _Query_perf_frequency
+    _Xtime_get_ticks
+    xtime_get
+    _Xtime_diff_to_millis
+    _Xtime_diff_to_millis2
 
     ; Internal helpers (also exported so they resolve in the alias map)
     msvcp_terminate

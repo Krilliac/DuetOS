@@ -131,11 +131,11 @@ static DWORD g_console_mode[3] = {0x07, 0x03, 0x03};
 static int console_mode_index(HANDLE h)
 {
     unsigned long long v = (unsigned long long)(UINT_PTR)h;
-    if (v == 0xFFFFFFF6ULL)
+    if (kernel32_is_std_in_raw(v))
         return 0; /* STD_INPUT_HANDLE  = -10 */
-    if (v == 0xFFFFFFF5ULL)
+    if (kernel32_is_std_out_raw(v))
         return 1; /* STD_OUTPUT_HANDLE = -11 */
-    if (v == 0xFFFFFFF4ULL)
+    if (kernel32_is_std_err_raw(v))
         return 2; /* STD_ERROR_HANDLE  = -12 */
     return -1;
 }
@@ -156,9 +156,17 @@ __declspec(dllexport) BOOL GetConsoleMode(HANDLE hConsole, DWORD* lpMode)
         return 0;
     int idx = console_mode_index(hConsole);
     if (idx >= 0)
+    {
         *lpMode = g_console_mode[idx];
-    else
-        *lpMode = 0x03; /* default for unknown handles */
+        return 1;
+    }
+    const unsigned long long raw = (unsigned long long)(UINT_PTR)hConsole;
+    if (hConsole == (HANDLE)0 || hConsole == (HANDLE)(long long)-1 || kernel32_is_file_handle_raw(raw))
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    *lpMode = 0x03; /* default for legacy synthetic console handles */
     return 1;
 }
 

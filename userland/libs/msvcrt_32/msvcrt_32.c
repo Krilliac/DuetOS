@@ -309,43 +309,134 @@ __declspec(dllexport) int* __p__commode(void)
     return &commode;
 }
 
+__declspec(dllexport) int _fmode = 0;
+__declspec(dllexport) int __mb_cur_max = 1;
+
 __declspec(dllexport) int* __p__fmode(void)
 {
-    static int fmode = 0;
-    return &fmode;
+    return &_fmode;
 }
 
-/* __p__acmdln / __p__wcmdln return pointers to the command-line
- * string. v0 returns a fixed sentinel; kernel32's GetCommandLineA
- * carries the same v0 string. */
+#define DUET32_PROCENV_VA 0x65000000u
+
+static int g_msvcrt32_argc = 0;
+static char* g_msvcrt32_argv[25];
+static unsigned short* g_msvcrt32_wargv[25];
+static char g_msvcrt32_arg_buf[512];
+static unsigned short g_msvcrt32_warg_buf[512];
+static char* g_msvcrt32_envp[1] = {(char*)0};
+static unsigned short* g_msvcrt32_wenvp[1] = {(unsigned short*)0};
+static char* g_msvcrt32_acmdln_ptr = (char*)0;
+static unsigned short* g_msvcrt32_wcmdln_ptr = (unsigned short*)0;
+
+void msvcrt32_init_cmdline(void)
+{
+    if (g_msvcrt32_argc > 0)
+        return;
+    const unsigned char* env = (const unsigned char*)DUET32_PROCENV_VA;
+    unsigned a_va = *(const unsigned*)(env + 0x520u);
+    const char* cmd = (a_va >= DUET32_PROCENV_VA && a_va < DUET32_PROCENV_VA + 0x1000u && *(const char*)a_va != '\0')
+                          ? (const char*)a_va
+                          : (const char*)(env + 0x380u);
+    if (!cmd || cmd[0] == '\0')
+        cmd = "a.exe";
+    g_msvcrt32_acmdln_ptr = (char*)cmd;
+
+    unsigned w_va = *(const unsigned*)(env + 0x528u);
+    const unsigned short* wcmd =
+        (w_va >= DUET32_PROCENV_VA && w_va < DUET32_PROCENV_VA + 0x1000u && *(const unsigned short*)w_va != 0)
+            ? (const unsigned short*)w_va
+            : (const unsigned short*)(env + 0x300u);
+    if (!wcmd || wcmd[0] == 0)
+    {
+        static unsigned short kDefW[] = {'a', '.', 'e', 'x', 'e', 0};
+        wcmd = kDefW;
+    }
+    g_msvcrt32_wcmdln_ptr = (unsigned short*)wcmd;
+
+    size_t ap = 0, wp = 0;
+    int cnt = 0;
+    const char* p = cmd;
+    while (*p && cnt < 24)
+    {
+        while (*p == ' ' || *p == '\t')
+            ++p;
+        if (!*p)
+            break;
+        g_msvcrt32_argv[cnt] = g_msvcrt32_arg_buf + ap;
+        g_msvcrt32_wargv[cnt] = g_msvcrt32_warg_buf + wp;
+        int in_q = 0;
+        while (*p && (in_q || (*p != ' ' && *p != '\t')))
+        {
+            if (*p == '"')
+            {
+                in_q = !in_q;
+                ++p;
+                continue;
+            }
+            if (ap + 1 < sizeof(g_msvcrt32_arg_buf))
+                g_msvcrt32_arg_buf[ap++] = *p;
+            if (wp + 1 < 512)
+                g_msvcrt32_warg_buf[wp++] = (unsigned short)(unsigned char)*p;
+            ++p;
+        }
+        if (ap < sizeof(g_msvcrt32_arg_buf))
+            g_msvcrt32_arg_buf[ap++] = '\0';
+        if (wp < 512)
+            g_msvcrt32_warg_buf[wp++] = 0;
+        ++cnt;
+    }
+    if (cnt == 0)
+    {
+        g_msvcrt32_argv[0] = (char*)"a.exe";
+        static unsigned short kDefW2[] = {'a', '.', 'e', 'x', 'e', 0};
+        g_msvcrt32_wargv[0] = kDefW2;
+        cnt = 1;
+    }
+    g_msvcrt32_argv[cnt] = (char*)0;
+    g_msvcrt32_wargv[cnt] = (unsigned short*)0;
+    g_msvcrt32_argc = cnt;
+}
+
 __declspec(dllexport) char** __p__acmdln(void)
 {
-    static const char* cmdln = "a.exe";
-    return (char**)&cmdln;
+    msvcrt32_init_cmdline();
+    return &g_msvcrt32_acmdln_ptr;
 }
 
-/* __getmainargs: ancient MSVC entry-point setup. Fills out argc/argv/envp
- * via caller-provided pointers. v0 returns argc=1 / argv=[program, NULL]
- * / envp=NULL. The do_wildcard / new_mode params are ignored. */
+__declspec(dllexport) unsigned short** __p__wcmdln(void)
+{
+    msvcrt32_init_cmdline();
+    return &g_msvcrt32_wcmdln_ptr;
+}
+
 __declspec(dllexport) int __getmainargs(int* argc, char*** argv, char*** envp, int do_wildcard, void* new_mode)
 {
     (void)do_wildcard;
     (void)new_mode;
-    static char* g_argv[2] = {(char*)"a.exe", 0};
-    static char* g_envp[1] = {0};
+    msvcrt32_init_cmdline();
     if (argc)
-        *argc = 1;
+        *argc = g_msvcrt32_argc;
     if (argv)
-        *argv = g_argv;
+        *argv = g_msvcrt32_argv;
     if (envp)
-        *envp = g_envp;
+        *envp = g_msvcrt32_envp;
     return 0;
 }
 
-__declspec(dllexport) void __initenv(void)
+int msvcrt32_get_wmainargs(int* argc, unsigned short*** argv, unsigned short*** envp)
 {
-    /* v0 no-op. Real MSVC CRT populates the env-block pointer. */
+    msvcrt32_init_cmdline();
+    if (argc)
+        *argc = g_msvcrt32_argc;
+    if (argv)
+        *argv = g_msvcrt32_wargv;
+    if (envp)
+        *envp = g_msvcrt32_wenvp;
+    return 0;
 }
+
+__declspec(dllexport) char** __initenv = g_msvcrt32_envp;
 
 /* Stdio (fopen/fclose/fread/fwrite/fseek/ftell/fgets/fputs/fgetc/fputc/
  * fflush/feof/ferror/rewind) lives in msvcrt_32_stdio.c, backed by the

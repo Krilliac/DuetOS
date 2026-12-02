@@ -92,6 +92,11 @@ case "${DLL_NAME}" in
     gdiplus)   SYMBOL_NAME=kBinGdiplusDllBytes ;;
     wldap32)   SYMBOL_NAME=kBinWldap32DllBytes ;;
     faultrep)  SYMBOL_NAME=kBinFaultrepDllBytes ;;
+    vcruntime140_1) SYMBOL_NAME=kBinVcruntime140_1DllBytes ;;
+    rpcrt4)    SYMBOL_NAME=kBinRpcrt4DllBytes ;;
+    d3dcompiler_47) SYMBOL_NAME=kBinD3dcompiler47DllBytes ;;
+    mmdevapi)  SYMBOL_NAME=kBinMmdevapiDllBytes ;;
+    dnsapi)    SYMBOL_NAME=kBinDnsapiDllBytes ;;
     *)         ;; # leave whatever ${DLL_NAME^} produced
 esac
 

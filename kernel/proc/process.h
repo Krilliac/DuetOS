@@ -462,6 +462,11 @@ struct Process
     // SyscallDispatch expects.
     bool user_is_pe32;
 
+    // True when the parent requested CREATE_SUSPENDED on spawn. Consumed once
+    // by SpawnPeFile's task-prepare hook so the initial Task is published
+    // directly onto the scheduler's suspended list until ResumeThread runs.
+    bool spawn_suspended;
+
     // Capability, lease, tick, denial, and filesystem-write enforcement
     // state lives only in the exact `authorization` owner above. Keep this
     // compatibility count for callers that format the three policy windows;

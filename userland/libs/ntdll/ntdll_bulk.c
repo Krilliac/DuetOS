@@ -345,9 +345,23 @@ __declspec(dllexport) NTSTATUS NtCreateSectionEx(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtCreateSemaphore(void)
+__declspec(dllexport) NTSTATUS NtCreateSemaphore(HANDLE* SemaphoreHandle, ULONG DesiredAccess, void* ObjectAttributes,
+                                                 long InitialCount, long MaximumCount)
 {
-    return (NTSTATUS)0xC0000002;
+    (void)DesiredAccess;
+    (void)ObjectAttributes;
+    if (SemaphoreHandle == (HANDLE*)0 || MaximumCount <= 0 || InitialCount < 0 || InitialCount > MaximumCount)
+        return NTSTATUS_INVALID_PARAMETER;
+    long long h = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(h)
+                     : "a"((long long)51 /* SYS_SEM_CREATE */), "D"((long long)InitialCount),
+                       "S"((long long)MaximumCount)
+                     : "memory");
+    if (h < 0)
+        return (NTSTATUS)0xC0000017; /* STATUS_NO_MEMORY */
+    *SemaphoreHandle = (HANDLE)h;
+    return NTSTATUS_SUCCESS;
 }
 __declspec(dllexport) NTSTATUS NtCreateThread(void)
 {
@@ -429,8 +443,22 @@ __declspec(dllexport) NTSTATUS NtDrawText(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtDuplicateObject(void)
+__declspec(dllexport) NTSTATUS NtDuplicateObject(HANDLE SourceProcessHandle, HANDLE SourceHandle,
+                                                 HANDLE TargetProcessHandle, HANDLE* TargetHandle, ULONG DesiredAccess,
+                                                 ULONG HandleAttributes, ULONG Options)
 {
+    (void)DesiredAccess;
+    (void)HandleAttributes;
+    (void)Options;
+    if (TargetHandle == (HANDLE*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    const unsigned long long src_p = (unsigned long long)SourceProcessHandle;
+    const unsigned long long dst_p = (unsigned long long)TargetProcessHandle;
+    if ((src_p == (unsigned long long)-1LL || src_p == 0ULL) && (dst_p == (unsigned long long)-1LL || dst_p == 0ULL))
+    {
+        *TargetHandle = SourceHandle;
+        return NTSTATUS_SUCCESS;
+    }
     return (NTSTATUS)0xC0000002;
 }
 __declspec(dllexport) NTSTATUS NtEnableLastKnownGood(void)
@@ -1048,9 +1076,16 @@ __declspec(dllexport) NTSTATUS NtQuerySystemEnvironmentValueEx(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtQuerySystemInformationEx(void)
+__declspec(dllexport) NTSTATUS NtQuerySystemInformation(ULONG SystemInformationClass, void* SystemInformation,
+                                                        ULONG SystemInformationLength, ULONG* ReturnLength);
+
+__declspec(dllexport) NTSTATUS NtQuerySystemInformationEx(ULONG SystemInformationClass, void* InputBuffer,
+                                                          ULONG InputBufferLength, void* SystemInformation,
+                                                          ULONG SystemInformationLength, ULONG* ReturnLength)
 {
-    return (NTSTATUS)0xC0000002;
+    (void)InputBuffer;
+    (void)InputBufferLength;
+    return NtQuerySystemInformation(SystemInformationClass, SystemInformation, SystemInformationLength, ReturnLength);
 }
 __declspec(dllexport) NTSTATUS NtQueryTimer(void)
 {
@@ -1108,9 +1143,21 @@ __declspec(dllexport) NTSTATUS NtReleaseCMFViewOwnership(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtReleaseSemaphore(void)
+__declspec(dllexport) NTSTATUS NtReleaseSemaphore(HANDLE SemaphoreHandle, long ReleaseCount, long* PreviousCount)
 {
-    return (NTSTATUS)0xC0000002;
+    if (ReleaseCount <= 0)
+        return NTSTATUS_INVALID_PARAMETER;
+    long long prev = -1;
+    __asm__ volatile("int $0x80"
+                     : "=a"(prev)
+                     : "a"((long long)52 /* SYS_SEM_RELEASE */), "D"((long long)SemaphoreHandle),
+                       "S"((long long)ReleaseCount)
+                     : "memory");
+    if (prev < 0)
+        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+    if (PreviousCount != (long*)0)
+        *PreviousCount = (long)prev;
+    return NTSTATUS_SUCCESS;
 }
 __declspec(dllexport) NTSTATUS NtReleaseWorkerFactoryWorker(void)
 {
@@ -1424,9 +1471,36 @@ __declspec(dllexport) NTSTATUS NtWaitForAlertByThreadId(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtWaitForMultipleObjects(void)
+__declspec(dllexport) NTSTATUS NtWaitForMultipleObjects(ULONG Count, const HANDLE* Handles, ULONG WaitType,
+                                                        unsigned char Alertable, const long long* Timeout)
 {
-    return (NTSTATUS)0xC0000002;
+    (void)Alertable;
+    if (Count == 0 || Handles == (const HANDLE*)0)
+        return NTSTATUS_INVALID_PARAMETER;
+    long long wait_all = (WaitType == 0u) ? 1LL : 0LL; /* WaitAll == 0, WaitAny == 1 */
+    long long timeout_ms = (long long)0xFFFFFFFFULL;
+    if (Timeout != (const long long*)0)
+    {
+        long long t = *Timeout;
+        if (t == 0)
+            timeout_ms = 0;
+        else if (t < 0)
+            timeout_ms = (-t) / 10000LL;
+        else
+            timeout_ms = 0;
+    }
+    long long rv = -1;
+    register long long r10_reg __asm__("r10") = timeout_ms;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)48 /* SYS_WAIT_MULTI */), "D"((long long)Count), "S"((long long)Handles),
+                       "d"(wait_all), "r"(r10_reg)
+                     : "memory");
+    if (rv == (long long)0xFFFFFFFFULL || rv < 0)
+        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+    if (rv == 258LL)
+        return (NTSTATUS)0x00000102; /* STATUS_TIMEOUT */
+    return (NTSTATUS)rv;
 }
 __declspec(dllexport) NTSTATUS NtWaitForMultipleObjects32(void)
 {

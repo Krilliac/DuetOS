@@ -457,6 +457,20 @@ void DoFileWrite(arch::TrapFrame* frame)
     frame->rax = wrote;
 }
 
+void DoFileTruncate(arch::TrapFrame* frame)
+{
+    KDBG_2V(Win32Thunk, "win32/file", "DoFileTruncate", "handle", frame->rdi, "new_size", frame->rsi);
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+    {
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+    const u64 handle = frame->rdi;
+    const i64 new_size = static_cast<i64>(frame->rsi);
+    frame->rax = fs::routing::TruncateForProcess(proc, handle, new_size);
+}
+
 void DoFileCreate(arch::TrapFrame* frame)
 {
     // CreateFileW(CREATE_NEW). rdi = path, rsi = path_cap,

@@ -2196,3 +2196,7 @@ target_compile_definitions(
         DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
 )
 target_link_libraries(test_linux_broad_abi PRIVATE Threads::Threads)
+
+# Broad Win32 & WoW64 Core Parity (PR #3): IEEE-754 transcendental math,
+# SYS_FILE_TRUNCATE ABI, and non-overlapping PE64/PE32 DLL VA ranges.
+add_host_test(broad_win32_wow64)

@@ -345,28 +345,18 @@ __declspec(dllexport) unsigned _controlfp(unsigned newcw, unsigned mask)
  *
  * The out-pointers are written unconditionally when non-NULL because
  * the CRT dereferences *argv immediately after the call. */
-// GAP: fixed one-argument command line - the PE32 spawn path does not
-// plumb a real command line through yet, matching GetCommandLineW.
+int msvcrt32_get_wmainargs(int* argc, unsigned short*** argv, unsigned short*** envp);
+
 __declspec(dllexport) int __wgetmainargs(int* argc, unsigned short*** argv, unsigned short*** envp, int do_wildcard,
                                          void* new_mode)
 {
     (void)do_wildcard;
     (void)new_mode;
-    static unsigned short g_prog[] = {'a', '.', 'e', 'x', 'e', 0};
-    static unsigned short* g_wargv[2] = {g_prog, 0};
-    static unsigned short* g_wenvp[1] = {0};
-    if (argc != (int*)0)
-        *argc = 1;
-    if (argv != (unsigned short***)0)
-        *argv = g_wargv;
-    if (envp != (unsigned short***)0)
-        *envp = g_wenvp;
-    return 0;
+    return msvcrt32_get_wmainargs(argc, argv, envp);
 }
 
-/* _wcmdln is the wide command-line pointer, exported as DATA. It has
- * to be a live pointer at image load — a caller reads it directly
- * rather than through an accessor, so a lazily-filled NULL would
- * fault. Same "a.exe" sentinel as everything above. */
+/* _wcmdln is the wide command-line pointer, exported as DATA. */
 static unsigned short g_wcmdln_text[] = {'a', '.', 'e', 'x', 'e', 0};
 __declspec(dllexport) unsigned short* _wcmdln = g_wcmdln_text;
+static char g_acmdln_text[] = "a.exe";
+__declspec(dllexport) char* _acmdln = g_acmdln_text;

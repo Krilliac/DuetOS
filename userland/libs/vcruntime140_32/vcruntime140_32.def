@@ -1,0 +1,29 @@
+LIBRARY vcruntime140.dll
+
+EXPORTS
+    memcpy
+    memmove
+    memset
+    memcmp
+    memchr
+    strchr
+    strrchr
+    strstr
+    wcschr
+    wcsrchr
+    wcsstr
+    _except_handler3
+    _except_handler4_common
+    __CxxFrameHandler3
+    _CxxThrowException
+    _purecall
+    __report_gsfailure
+    __std_exception_copy
+    __std_exception_destroy
+    __std_type_info_destroy_list
+    __std_type_info_compare
+    __std_type_info_name
+    __current_exception
+    __current_exception_context
+    __uncaught_exceptions
+    __vcrt_InitializeCriticalSectionEx

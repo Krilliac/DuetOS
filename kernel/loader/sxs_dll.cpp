@@ -212,6 +212,14 @@ bool ReadCached(u32 volume, const char* path, const u8** out_bytes, u64* out_len
 // load silently overwrites the EARLIER one's pages.
 u64 MapAndAppend(const char* label, const u8* bytes, u64 len, duetos::mm::AddressSpace* as, const DllSet& set)
 {
+    // Refuse cross-bitness SxS loads (e.g. a 64-bit DLL in /LIB while
+    // spawning a 32-bit PE32, or vice-versa) using the already-preloaded
+    // set's bitness as ground truth.
+    if (*set.count > 0 && set.images[0].file != nullptr && set.images[0].file_len > 0)
+    {
+        if (core::PeIsPe32(bytes, len) != core::PeIsPe32(set.images[0].file, set.images[0].file_len))
+            return 0;
+    }
     const bool dyn = core::PeIsDynamicBase(bytes, len);
     const u64 size = core::PeImageSizeOf(bytes, len);
     const u64 pref = core::PePreferredBaseOf(bytes, len);

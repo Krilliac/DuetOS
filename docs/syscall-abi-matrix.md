@@ -497,6 +497,25 @@ _Auto-generated; do not edit by hand._
 | native | 211 | `SYS_VK_CALL` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
 | native | 212 | `SYS_RANDOM_BYTES` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
 | native | 213 | `SYS_IOCP_POST` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 214 | `SYS_GDI_SET_DIBITS` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 215 | `SYS_GDI_GET_DIBITS` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 216 | `SYS_FIBER_CONVERT` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 217 | `SYS_FIBER_CREATE` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 218 | `SYS_FIBER_SWITCH` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 219 | `SYS_FIBER_DELETE` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 220 | `SYS_FLS_ALLOC` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 221 | `SYS_FLS_FREE` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 222 | `SYS_FLS_GET` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 223 | `SYS_FLS_SET` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 224 | `SYS_GDI_CREATE_CURSOR_RGBA` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 225 | `SYS_GDI_CREATE_FONT` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 226 | `SYS_GDI_GET_TEXT_METRICS` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 227 | `SYS_SERVICE_ENDPOINT_OP` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 228 | `SYS_SERVICE_CONTROL` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 229 | `SYS_GDI_SET_ROP2` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 230 | `SYS_GAMEPAD_STATE` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 231 | `SYS_STDIN_PEEK` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
+| native | 232 | `SYS_FILE_TRUNCATE` | implemented | `kernel/syscall/syscall.h::SyscallNumber` | none (native syscall entry) |
 | native | 512 | `native_gapfill_0x200` | translated | `kernel/subsystems/translation/translate.cpp::NativeClockNs` | linux-self:NowNs |
 | native | 513 | `native_gapfill_0x201` | translated | `kernel/subsystems/translation/translate.cpp::NativeGetRandom` | synthetic:xorshift-from-rdtsc |
 | native | 528 | `native_gapfill_0x210` | translated | `kernel/subsystems/translation/translate.cpp::NativeWin32Alloc` | win32:HeapAlloc |
@@ -510,8 +529,8 @@ _Auto-generated; do not edit by hand._
 | nt | 6 | `NtReadFile` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_FILE_READ` | routes to native SYS_FILE_READ |
 | nt | 7 | `NtDeviceIoControlFile` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 8 | `NtWriteFile` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_FILE_WRITE` | routes to native SYS_FILE_WRITE |
-| nt | 9 | `NtRemoveIoCompletion` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 10 | `NtReleaseSemaphore` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 9 | `NtRemoveIoCompletion` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_REMOVE` | routes to native SYS_IOCP_REMOVE |
+| nt | 10 | `NtReleaseSemaphore` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_SEM_RELEASE` | routes to native SYS_SEM_RELEASE |
 | nt | 11 | `NtReplyWaitReceivePort` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 12 | `NtReplyPort` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 13 | `NtSetInformationThread` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -530,7 +549,7 @@ _Auto-generated; do not edit by hand._
 | nt | 26 | `NtWaitForMultipleObjects32` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 27 | `NtWriteFileGather` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 28 | `NtSetInformationProcess` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 29 | `NtCreateKey` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 29 | `NtCreateKey` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_REGISTRY` | routes to native SYS_REGISTRY |
 | nt | 30 | `NtFreeVirtualMemory` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_VM_FREE` | routes to native SYS_VM_FREE |
 | nt | 31 | `NtImpersonateClientOfPort` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 32 | `NtReleaseMutant` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_MUTEX_RELEASE` | routes to native SYS_MUTEX_RELEASE |
@@ -580,7 +599,7 @@ _Auto-generated; do not edit by hand._
 | nt | 76 | `NtApphelpCacheControl` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 77 | `NtCreateProcessEx` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 78 | `NtCreateThread` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 79 | `NtIsProcessInJob` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 79 | `NtIsProcessInJob` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_IS_IN` | routes to native SYS_JOB_IS_IN |
 | nt | 80 | `NtProtectVirtualMemory` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_VM_PROTECT` | routes to native SYS_VM_PROTECT |
 | nt | 81 | `NtQuerySection` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 82 | `NtResumeThread` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_THREAD_RESUME` | routes to native SYS_THREAD_RESUME |
@@ -592,7 +611,7 @@ _Auto-generated; do not edit by hand._
 | nt | 88 | `NtOpenDirectoryObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 89 | `NtAccessCheckByTypeAndAuditAlarm` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 90 | `NtQuerySystemTime` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_GETTIME_FT` | routes to native SYS_GETTIME_FT |
-| nt | 91 | `NtWaitForMultipleObjects` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_EVENT_WAIT` | routes to native SYS_EVENT_WAIT |
+| nt | 91 | `NtWaitForMultipleObjects` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_WAIT_MULTI` | routes to native SYS_WAIT_MULTI |
 | nt | 92 | `NtSetInformationObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 93 | `NtCancelIoFile` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 94 | `NtTraceEvent` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -646,7 +665,7 @@ _Auto-generated; do not edit by hand._
 | nt | 142 | `NtAlpcSendWaitReceivePort` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 143 | `NtAlpcSetInformation` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 144 | `NtAreMappedFilesTheSame` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 145 | `NtAssignProcessToJobObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 145 | `NtAssignProcessToJobObject` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_ASSIGN` | routes to native SYS_JOB_ASSIGN |
 | nt | 146 | `NtAssociateWaitCompletionPacket` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 147 | `NtCallEnclave` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 148 | `NtCancelIoFileEx` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -679,9 +698,9 @@ _Auto-generated; do not edit by hand._
 | nt | 175 | `NtCreateEnlistment` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 176 | `NtCreateEventPair` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 177 | `NtCreateIRTimer` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 178 | `NtCreateIoCompletion` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 178 | `NtCreateIoCompletion` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_CREATE` | routes to native SYS_IOCP_CREATE |
 | nt | 179 | `NtCreateIoRing` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 180 | `NtCreateJobObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 180 | `NtCreateJobObject` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_CREATE` | routes to native SYS_JOB_CREATE |
 | nt | 181 | `NtCreateJobSet` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 182 | `NtCreateKeyTransacted` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 183 | `NtCreateKeyedEvent` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -700,7 +719,7 @@ _Auto-generated; do not edit by hand._
 | nt | 196 | `NtCreateRegistryTransaction` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 197 | `NtCreateResourceManager` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 198 | `NtCreateSectionEx` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 199 | `NtCreateSemaphore` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 199 | `NtCreateSemaphore` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_SEM_CREATE` | routes to native SYS_SEM_CREATE |
 | nt | 200 | `NtCreateSymbolicLinkObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 201 | `NtCreateThreadEx` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_THREAD_CREATE` | routes to native SYS_THREAD_CREATE |
 | nt | 202 | `NtCreateThreadStateChange` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -721,7 +740,7 @@ _Auto-generated; do not edit by hand._
 | nt | 217 | `NtDeleteBootEntry` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 218 | `NtDeleteDriverEntry` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 219 | `NtDeleteFile` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_FILE_UNLINK` | routes to native SYS_FILE_UNLINK |
-| nt | 220 | `NtDeleteKey` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 220 | `NtDeleteKey` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_REGISTRY` | routes to native SYS_REGISTRY |
 | nt | 221 | `NtDeleteObjectAuditAlarm` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 222 | `NtDeletePrivateNamespace` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 223 | `NtDeleteValueKey` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_REGISTRY` | routes to native SYS_REGISTRY |
@@ -843,7 +862,7 @@ _Auto-generated; do not edit by hand._
 | nt | 339 | `NtQueryInformationByName` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 340 | `NtQueryInformationCpuPartition` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 341 | `NtQueryInformationEnlistment` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 342 | `NtQueryInformationJobObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 342 | `NtQueryInformationJobObject` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_QUERY` | routes to native SYS_JOB_QUERY |
 | nt | 343 | `NtQueryInformationPort` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 344 | `NtQueryInformationResourceManager` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 345 | `NtQueryInformationTransaction` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -936,7 +955,7 @@ _Auto-generated; do not edit by hand._
 | nt | 432 | `NtSetInformationVirtualMemory` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 433 | `NtSetInformationWorkerFactory` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 434 | `NtSetIntervalProfile` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 435 | `NtSetIoCompletion` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 435 | `NtSetIoCompletion` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_SET` | routes to native SYS_IOCP_SET |
 | nt | 436 | `NtSetIoCompletionEx` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 437 | `NtSetLdtEntries` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 438 | `NtSetLowEventPair` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
@@ -967,7 +986,7 @@ _Auto-generated; do not edit by hand._
 | nt | 463 | `NtSuspendThread` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_THREAD_SUSPEND` | routes to native SYS_THREAD_SUSPEND |
 | nt | 464 | `NtSystemDebugControl` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 465 | `NtTerminateEnclave` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
-| nt | 466 | `NtTerminateJobObject` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
+| nt | 466 | `NtTerminateJobObject` | translated | `kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_TERMINATE` | routes to native SYS_JOB_TERMINATE |
 | nt | 467 | `NtTestAlert` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 468 | `NtThawRegistry` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
 | nt | 469 | `NtThawTransactions` | unimplemented | `kernel/subsystems/win32/thunks.cpp::NtStubCatchAll` | STATUS_NOT_IMPLEMENTED |
