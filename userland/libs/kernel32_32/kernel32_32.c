@@ -429,18 +429,34 @@ __declspec(dllexport) void* __stdcall HeapReAlloc(HANDLE hHeap, DWORD dwFlags, v
  * CRT-startup helpers
  * ------------------------------------------------------------------ */
 
-/* GetCommandLineA returns a pointer to the process's command line.
- * v0 returns a fixed "a.exe" string until the spawn path plumbs a
- * real command line through. */
+#define DUET32_PROCENV_VA 0x65000000u
+
+/* GetCommandLineA / GetCommandLineW — read the real per-process
+ * command line populated by PeLoad in kProcEnvVa (0x65000000),
+ * falling back to "a.exe" if empty. */
 __declspec(dllexport) const char* __stdcall GetCommandLineA(void)
 {
     static const char kCmdline[] = "a.exe";
+    const unsigned char* env = (const unsigned char*)DUET32_PROCENV_VA;
+    unsigned ptr = *(const unsigned*)(env + 0x520u);
+    if (ptr >= DUET32_PROCENV_VA && ptr < DUET32_PROCENV_VA + 0x1000u && *(const char*)ptr != '\0')
+        return (const char*)ptr;
+    const char* s = (const char*)(env + 0x380u);
+    if (s[0] != '\0')
+        return s;
     return kCmdline;
 }
 
 __declspec(dllexport) const wchar_t16* __stdcall GetCommandLineW(void)
 {
     static const wchar_t16 kCmdlineW[] = {'a', '.', 'e', 'x', 'e', 0};
+    const unsigned char* env = (const unsigned char*)DUET32_PROCENV_VA;
+    unsigned ptr = *(const unsigned*)(env + 0x528u);
+    if (ptr >= DUET32_PROCENV_VA && ptr < DUET32_PROCENV_VA + 0x1000u && *(const wchar_t16*)ptr != 0)
+        return (const wchar_t16*)ptr;
+    const wchar_t16* s = (const wchar_t16*)(env + 0x300u);
+    if (s[0] != 0)
+        return s;
     return kCmdlineW;
 }
 
@@ -536,14 +552,25 @@ __declspec(dllexport) BOOL __stdcall IsProcessorFeaturePresent(DWORD ProcessorFe
     return 0;
 }
 
-__declspec(dllexport) void __stdcall SetUnhandledExceptionFilter(void* filter)
+typedef long(__stdcall* PTOP_LEVEL_EXCEPTION_FILTER32)(void*);
+
+__declspec(dllexport) void* __stdcall SetUnhandledExceptionFilter(void* filter)
 {
-    (void)filter;
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned prev = __atomic_exchange_n(slot, (unsigned)(unsigned long)filter, __ATOMIC_SEQ_CST);
+    return (void*)(unsigned long)prev;
 }
 
-__declspec(dllexport) void __stdcall UnhandledExceptionFilter(void* info)
+__declspec(dllexport) long __stdcall UnhandledExceptionFilter(void* info)
 {
-    (void)info;
+    unsigned* slot = (unsigned*)(DUET32_PROCENV_VA + 0x600u);
+    unsigned cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur != 0u)
+    {
+        PTOP_LEVEL_EXCEPTION_FILTER32 fn = (PTOP_LEVEL_EXCEPTION_FILTER32)(unsigned long)cur;
+        return fn(info);
+    }
+    return 1L; /* EXCEPTION_EXECUTE_HANDLER */
 }
 
 /* CloseHandle: kernel handles are per-process; the kernel32 path is a
@@ -786,23 +813,33 @@ __declspec(dllexport) DWORD __stdcall GetEnvironmentVariableA(const char* lpName
     return 0;
 }
 
-/* GetModuleFileNameA — v0 returns a fixed sentinel path, consistent
- * with the "X:\" drive and "a.exe" program-name sentinels the
- * GetCurrentDirectoryA / GetCommandLineA exports already use. A guest
- * CRT uses the result for _pgmptr and to derive its own directory. */
-// GAP: fixed sentinel module path — the real staged path needs the PE32
-// proc-env page (not yet wired); revisit when a guest derives a data
-// directory from its module path.
+/* GetModuleFileNameA — read the real module name populated in
+ * kProcEnvVa+0x40 (prepending "X:\\" when it has no drive prefix),
+ * falling back to "X:\\a.exe". */
 __declspec(dllexport) DWORD __stdcall GetModuleFileNameA(HANDLE hModule, char* lpFilename, DWORD nSize)
 {
     (void)hModule;
     if (lpFilename == (char*)0 || nSize == 0)
         return 0;
-    static const char path[] = "X:\\a.exe";
+    const char* name = (const char*)(DUET32_PROCENV_VA + 0x40u);
+    if (name[0] == '\0')
+        name = "a.exe";
+    const int has_drive =
+        (((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) && name[1] == ':');
     DWORD i = 0;
-    for (; i < nSize - 1 && path[i] != 0; ++i)
-        lpFilename[i] = path[i];
-    lpFilename[i] = 0;
+    if (!has_drive && nSize > 3)
+    {
+        lpFilename[i++] = 'X';
+        lpFilename[i++] = ':';
+        lpFilename[i++] = '\\';
+    }
+    DWORD s = 0;
+    while (i + 1 < nSize && name[s] != '\0')
+    {
+        lpFilename[i++] = (name[s] == '/') ? '\\' : name[s];
+        ++s;
+    }
+    lpFilename[i] = '\0';
     return i;
 }
 

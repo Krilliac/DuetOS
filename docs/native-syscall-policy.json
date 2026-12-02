@@ -8702,6 +8702,47 @@
         "category": "system",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "open writable Win32 file handle",
+          "kind": "handle",
+          "register": "rdi"
+        },
+        {
+          "description": "target byte size, or u64(-1) to truncate to the handle's current cursor",
+          "kind": "scalar",
+          "register": "rsi"
+        }
+      ],
+      "authorization": {
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "name": "SYS_FILE_TRUNCATE",
+      "number": 232,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Win32 file handles are validated by fs::routing::TruncateForProcess on the calling process.",
+        "rights": []
+      },
+      "returns": "0 on success, or u64(-1) on bad handle, read-only backing, or I/O error",
+      "status": "implemented",
+      "summary": "SYS_FILE_TRUNCATE - resize an open writable Win32 file handle. Backs kernel32 SetEndOfFile (rsi = u64(-1), truncating or extending to the current cursor) and UCRT _chsize/_chsize_s (rsi >= 0, setting an explicit byte size). Gated on kCapFsWrite.",
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      }
     }
   ]
 }

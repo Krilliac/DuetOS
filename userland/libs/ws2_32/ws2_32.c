@@ -1590,3 +1590,79 @@ __declspec(dllexport) INT WSAAsyncSelect(SOCKET s, void* hWnd, unsigned wMsg, lo
     }
     return 0;
 }
+
+/* WSAPoll — poll an array of WSAPOLLFD descriptors using kSockOpPollEvents (14)
+ * with a bounded SYS_SLEEP_MS (19) wait loop up to `timeout` ms.
+ *
+ * WSAPOLLFD (x64 = 16 bytes):
+ *   +0  SOCKET fd        (8 bytes on x64)
+ *   +8  SHORT  events    (2 bytes)
+ *   +10 SHORT  revents   (2 bytes)
+ *   +12 padding          (4 bytes)
+ */
+typedef struct _WSAPOLLFD64
+{
+    unsigned long long fd;
+    short events;
+    short revents;
+} WSAPOLLFD64;
+
+#define DUET_POLLRDNORM 0x0100
+#define DUET_POLLRDBAND 0x0200
+#define DUET_POLLIN (DUET_POLLRDNORM | DUET_POLLRDBAND)
+#define DUET_POLLWRNORM 0x0010
+#define DUET_POLLOUT DUET_POLLWRNORM
+#define DUET_POLLERR 0x0001
+#define DUET_POLLHUP 0x0002
+#define DUET_POLLNVAL 0x0004
+
+__declspec(dllexport) INT WSAPoll(WSAPOLLFD64* fdArray, DWORD fds, INT timeout)
+{
+    if (fds > 0 && fdArray == (WSAPOLLFD64*)0)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    for (DWORD i = 0; i < fds; ++i)
+        fdArray[i].revents = 0;
+
+    long long elapsed_ms = 0;
+    for (;;)
+    {
+        INT ready = 0;
+        for (DWORD i = 0; i < fds; ++i)
+        {
+            if (fdArray[i].fd == ~0ULL)
+            {
+                fdArray[i].revents = 0;
+                continue;
+            }
+            long mask = ws2_poll_events((SOCKET)fdArray[i].fd);
+            short rev = 0;
+            if ((mask & (0x01L /* FD_READ */ | 0x08L /* FD_ACCEPT */)) != 0 && (fdArray[i].events & DUET_POLLIN) != 0)
+            {
+                rev |= DUET_POLLRDNORM;
+            }
+            if ((mask & (0x02L /* FD_WRITE */ | 0x10L /* FD_CONNECT */)) != 0 &&
+                (fdArray[i].events & DUET_POLLOUT) != 0)
+            {
+                rev |= DUET_POLLWRNORM;
+            }
+            if ((mask & 0x20L /* FD_CLOSE */) != 0)
+                rev |= DUET_POLLHUP;
+            fdArray[i].revents = rev;
+            if (rev != 0)
+                ++ready;
+        }
+        if (ready > 0 || timeout == 0)
+            return ready;
+        if (timeout > 0 && elapsed_ms >= (long long)timeout)
+            return 0;
+        long long step =
+            (timeout > 0 && (long long)timeout - elapsed_ms < 10LL) ? ((long long)timeout - elapsed_ms) : 10LL;
+        long long rv;
+        __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19 /* SYS_SLEEP_MS */), "D"(step) : "memory");
+        (void)rv;
+        elapsed_ms += step;
+    }
+}

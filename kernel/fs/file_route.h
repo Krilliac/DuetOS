@@ -134,6 +134,12 @@ u64 SeekForProcess(::duetos::core::Process* proc, u64 handle, i64 offset, u32 wh
 /// to `*out_size`. Returns 0 on success, u64(-1) on bad handle.
 u64 FstatForProcess(::duetos::core::Process* proc, u64 handle, u64* out_size);
 
+/// Resize an open writable file handle. When `new_size < 0`, truncates
+/// or extends to the handle's current cursor (Win32 SetEndOfFile); when
+/// `new_size >= 0`, resizes to `static_cast<u64>(new_size)` (UCRT
+/// _chsize/_chsize_s). Returns 0 on success, u64(-1) on failure.
+u64 TruncateForProcess(::duetos::core::Process* proc, u64 handle, i64 new_size);
+
 /// Release the handle's slot. Idempotent — closing an already-
 /// free slot is a no-op. It waits for an in-flight operation on the
 /// same process/slot, atomically detaches the row, then releases the

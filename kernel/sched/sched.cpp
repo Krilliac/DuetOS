@@ -2670,7 +2670,15 @@ bool PublishCreatedTask(Task* task)
     }
 
     task->published = true;
-    RunqueuePush(task);
+    if (task->suspend_count != 0)
+    {
+        task->state = TaskState::Blocked;
+        SuspendedListPush(task);
+    }
+    else
+    {
+        RunqueuePush(task);
+    }
     // Add the new task to the global "all live tasks" list under
     // the same lock as the runqueue push. The hung-task detector
     // can observe it only after every caller-owned field is ready.
@@ -3085,6 +3093,13 @@ void SchedPrepareOwnedUserStack(Task* task, const core::UserStackRange& stack,
     task->user_stack = stack;
     task->user_stack_reservation = token;
     task->owns_user_stack_mappings = true;
+}
+
+void SchedPrepareInitialSuspend(Task* task)
+{
+    KASSERT(task != nullptr, "sched", "SchedPrepareInitialSuspend null task");
+    KASSERT(!task->published, "sched", "SchedPrepareInitialSuspend after publication");
+    task->suspend_count = 1;
 }
 
 core::UserStackRange* SchedCurrentUserStack(mm::AddressSpace** out_as, mm::AddressSpaceReservationToken* out_token)

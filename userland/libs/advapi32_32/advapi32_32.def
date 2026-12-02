@@ -71,3 +71,4 @@ EXPORTS
     RegisterEventSourceW
     ReportEventW
     SystemFunction036
+    IsTextUnicode

@@ -3929,6 +3929,158 @@
   },
   {
     "abi": "native",
+    "number": 214,
+    "name": "SYS_GDI_SET_DIBITS",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 215,
+    "name": "SYS_GDI_GET_DIBITS",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 216,
+    "name": "SYS_FIBER_CONVERT",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 217,
+    "name": "SYS_FIBER_CREATE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 218,
+    "name": "SYS_FIBER_SWITCH",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 219,
+    "name": "SYS_FIBER_DELETE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 220,
+    "name": "SYS_FLS_ALLOC",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 221,
+    "name": "SYS_FLS_FREE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 222,
+    "name": "SYS_FLS_GET",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 223,
+    "name": "SYS_FLS_SET",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 224,
+    "name": "SYS_GDI_CREATE_CURSOR_RGBA",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 225,
+    "name": "SYS_GDI_CREATE_FONT",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 226,
+    "name": "SYS_GDI_GET_TEXT_METRICS",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 227,
+    "name": "SYS_SERVICE_ENDPOINT_OP",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 228,
+    "name": "SYS_SERVICE_CONTROL",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 229,
+    "name": "SYS_GDI_SET_ROP2",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 230,
+    "name": "SYS_GAMEPAD_STATE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 231,
+    "name": "SYS_STDIN_PEEK",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
+    "number": 232,
+    "name": "SYS_FILE_TRUNCATE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
     "number": 512,
     "name": "native_gapfill_0x200",
     "status": "translated",
@@ -4035,17 +4187,17 @@
     "abi": "nt",
     "number": 9,
     "name": "NtRemoveIoCompletion",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_REMOVE",
+    "fallback": "routes to native SYS_IOCP_REMOVE"
   },
   {
     "abi": "nt",
     "number": 10,
     "name": "NtReleaseSemaphore",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_SEM_RELEASE",
+    "fallback": "routes to native SYS_SEM_RELEASE"
   },
   {
     "abi": "nt",
@@ -4195,9 +4347,9 @@
     "abi": "nt",
     "number": 29,
     "name": "NtCreateKey",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_REGISTRY",
+    "fallback": "routes to native SYS_REGISTRY"
   },
   {
     "abi": "nt",
@@ -4595,9 +4747,9 @@
     "abi": "nt",
     "number": 79,
     "name": "NtIsProcessInJob",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_IS_IN",
+    "fallback": "routes to native SYS_JOB_IS_IN"
   },
   {
     "abi": "nt",
@@ -4692,8 +4844,8 @@
     "number": 91,
     "name": "NtWaitForMultipleObjects",
     "status": "translated",
-    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_EVENT_WAIT",
-    "fallback": "routes to native SYS_EVENT_WAIT"
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_WAIT_MULTI",
+    "fallback": "routes to native SYS_WAIT_MULTI"
   },
   {
     "abi": "nt",
@@ -5123,9 +5275,9 @@
     "abi": "nt",
     "number": 145,
     "name": "NtAssignProcessToJobObject",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_ASSIGN",
+    "fallback": "routes to native SYS_JOB_ASSIGN"
   },
   {
     "abi": "nt",
@@ -5387,9 +5539,9 @@
     "abi": "nt",
     "number": 178,
     "name": "NtCreateIoCompletion",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_CREATE",
+    "fallback": "routes to native SYS_IOCP_CREATE"
   },
   {
     "abi": "nt",
@@ -5403,9 +5555,9 @@
     "abi": "nt",
     "number": 180,
     "name": "NtCreateJobObject",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_CREATE",
+    "fallback": "routes to native SYS_JOB_CREATE"
   },
   {
     "abi": "nt",
@@ -5555,9 +5707,9 @@
     "abi": "nt",
     "number": 199,
     "name": "NtCreateSemaphore",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_SEM_CREATE",
+    "fallback": "routes to native SYS_SEM_CREATE"
   },
   {
     "abi": "nt",
@@ -5723,9 +5875,9 @@
     "abi": "nt",
     "number": 220,
     "name": "NtDeleteKey",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_REGISTRY",
+    "fallback": "routes to native SYS_REGISTRY"
   },
   {
     "abi": "nt",
@@ -6699,9 +6851,9 @@
     "abi": "nt",
     "number": 342,
     "name": "NtQueryInformationJobObject",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_QUERY",
+    "fallback": "routes to native SYS_JOB_QUERY"
   },
   {
     "abi": "nt",
@@ -7443,9 +7595,9 @@
     "abi": "nt",
     "number": 435,
     "name": "NtSetIoCompletion",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_IOCP_SET",
+    "fallback": "routes to native SYS_IOCP_SET"
   },
   {
     "abi": "nt",
@@ -7691,9 +7843,9 @@
     "abi": "nt",
     "number": 466,
     "name": "NtTerminateJobObject",
-    "status": "unimplemented",
-    "owner": "kernel/subsystems/win32/thunks.cpp::NtStubCatchAll",
-    "fallback": "STATUS_NOT_IMPLEMENTED"
+    "status": "translated",
+    "owner": "kernel/subsystems/win32/nt_syscall_table_generated.h::SYS_JOB_TERMINATE",
+    "fallback": "routes to native SYS_JOB_TERMINATE"
   },
   {
     "abi": "nt",

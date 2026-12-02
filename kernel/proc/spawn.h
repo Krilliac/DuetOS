@@ -254,6 +254,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 /// binder did. See `loader/sxs_dll.h`.
 u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
                 u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr, const char* cmdline = nullptr);
+                SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr, const char* cmdline = nullptr,
+                u64* out_primary_tid = nullptr);
 
 } // namespace duetos::core

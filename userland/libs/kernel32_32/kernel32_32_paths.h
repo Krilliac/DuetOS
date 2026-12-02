@@ -37,9 +37,21 @@ static inline int Duet32NormalizePathA(const char* src, char* dst, int dst_cap)
     int j = 0;
     if (src == 0 || dst == 0 || dst_cap < 1)
         return 0;
-    /* Skip a leading drive-letter prefix if present. */
+    /* Map X:/x: onto the FAT32 disk mount (/disk/0) matching 64-bit
+     * kernel32_io.c; strip other single-letter drive prefixes (e.g. C:)
+     * onto the ramfs root. */
     if (src[0] != '\0' && src[1] == ':' && ((src[0] >= 'A' && src[0] <= 'Z') || (src[0] >= 'a' && src[0] <= 'z')))
+    {
+        if (src[0] == 'X' || src[0] == 'x')
+        {
+            static const char kDisk0[] = "/disk/0";
+            for (int k = 0; kDisk0[k] != '\0' && j < dst_cap - 1; ++k)
+                dst[j++] = kDisk0[k];
+            if (src[2] != '\0' && src[2] != '/' && src[2] != '\\' && j < dst_cap - 1)
+                dst[j++] = '/';
+        }
         i = 2;
+    }
     while (j < dst_cap - 1 && src[i] != '\0')
     {
         const char c = src[i];

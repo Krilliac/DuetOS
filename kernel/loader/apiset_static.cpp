@@ -34,6 +34,7 @@ struct ApiSetEntry
 };
 
 constexpr ApiSetEntry kApiSetTable[] = {
+    {"api-ms-win-core-apiquery-l1", "kernelbase.dll"},
     {"api-ms-win-core-com", "ole32.dll"},
     {"api-ms-win-core-console-l1", "kernel32.dll"},
     {"api-ms-win-core-datetime-l1", "kernelbase.dll"},

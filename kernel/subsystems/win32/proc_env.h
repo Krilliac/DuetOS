@@ -100,6 +100,13 @@ inline constexpr u64 kProcEnvModuleBaseOff = 0x500;
 inline constexpr u64 kProcEnvAcmdlnPtrOff = 0x520;
 inline constexpr u64 kProcEnvWcmdlnPtrOff = 0x528;
 
+// Initial ANSI current-working-directory string populated by
+// SYS_PROCESS_SPAWN_EX when the parent specifies lpCurrentDirectory.
+// Empty ("\0") when inherited default ("X:\\") applies.
+inline constexpr u64 kProcEnvCwdAOff = 0x580;
+inline constexpr u64 kProcEnvCwdCap = 128;
+static_assert(kProcEnvCwdAOff + kProcEnvCwdCap <= 0x600, "cwd slot must fit before unhandledFilter");
+
 // Unhandled-exception-filter pointer. Per-process top-level
 // filter set by SetUnhandledExceptionFilter and invoked (via
 // tail-call) by UnhandledExceptionFilter. Stored as a u64 so

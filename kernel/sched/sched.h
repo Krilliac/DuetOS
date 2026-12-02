@@ -163,6 +163,11 @@ TaskCreateResult SchedCreateUserPrepared(TaskEntry entry, void* arg, const char*
 void SchedPrepareOwnedUserStack(Task* task, const core::UserStackRange& stack,
                                 const mm::AddressSpaceReservationToken& token);
 
+/// Mark a private (pre-publication) Task to start suspended (`suspend_count = 1`)
+/// so PublishCreatedTask parks it on the suspended list until SchedResumeByTid
+/// decrements the count to 0. Backs Win32 CreateProcess(CREATE_SUSPENDED).
+void SchedPrepareInitialSuspend(Task* task);
+
 /// Return the current Task's mutable stack descriptor and its address
 /// space as one coherent snapshot. Returns nullptr (and writes nullptr to
 /// `out_as`, when provided) for kernel Tasks and Tasks using borrowed or

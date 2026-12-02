@@ -79,6 +79,10 @@ EXPORTS
 ; --- Wall clock / performance counter (kernel32_32_time.c) ---------
     GetSystemTime
     GetSystemTimeAsFileTime
+    FileTimeToLocalFileTime
+    FileTimeToSystemTime
+    GetDateFormatW
+    GetTimeFormatW
     QueryPerformanceCounter
     QueryPerformanceFrequency
 
@@ -144,3 +148,21 @@ EXPORTS
     EnumResourceNamesW
     FormatMessageA
     FormatMessageW
+    VirtualAlloc
+    VirtualFree
+    VirtualProtect
+    SetEndOfFile
+    GetFileInformationByHandle
+    GetDiskFreeSpaceExW
+    GetDiskFreeSpaceA
+    GetVolumeInformationW
+    IsDBCSLeadByteEx
+    FindFirstVolumeW
+    FindNextVolumeW
+    FindVolumeClose
+    GetSystemInfo
+    GlobalMemoryStatusEx
+    GetConsoleMode
+    GetTempPath2A
+    GetTempFileNameA
+    SetThreadUILanguage

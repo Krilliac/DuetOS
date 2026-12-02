@@ -28,10 +28,12 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/vfs.h"
+#include "mm/address_space.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "proc/spawn.h"
+#include "subsystems/win32/proc_env.h"
 #include "syscall/cap_gate.h"
 #include "syscall/syscall.h"
 
@@ -64,7 +66,7 @@ u8* ReadFileToHeap(const fs::RamfsNode* root, const char* path, u64& out_len)
         return nullptr;
     if (e.attributes & 0x10) // directory
         return nullptr;
-    if (e.size_bytes == 0 || e.size_bytes > 16ull * 1024 * 1024)
+    if (e.size_bytes == 0 || e.size_bytes > 64ull * 1024 * 1024)
         return nullptr; // refuse zero / oversized
     auto* buf = static_cast<u8*>(mm::KMalloc(e.size_bytes));
     if (buf == nullptr)
@@ -110,6 +112,15 @@ const char* LeafName(const char* path, char (&buf)[32])
 }
 
 constexpr u64 kProcessSpawnFlagHasCmdline = 1ULL << 0;
+constexpr u64 kProcessSpawnFlagSuspended = 1ULL << 1;
+constexpr u64 kProcessSpawnFlagHasCwd = 1ULL << 2;
+constexpr u64 kProcessSpawnFlagOutThread = 1ULL << 3;
+
+struct ProcessSpawnThreadOut
+{
+    u64 thread_handle;
+    u64 thread_id;
+};
 
 bool CopyOptionalCmdline(u64 flags, u64 user_cmdline, char (&cmdline)[384], const char** out_cmdline)
 {
@@ -121,6 +132,16 @@ bool CopyOptionalCmdline(u64 flags, u64 user_cmdline, char (&cmdline)[384], cons
         return false;
     if (cmdline[0] != '\0')
         *out_cmdline = cmdline;
+    return true;
+}
+
+bool CopyOptionalCwd(u64 flags, u64 user_cwd, char (&cwd)[::duetos::win32::kProcEnvCwdCap])
+{
+    cwd[0] = '\0';
+    if ((flags & kProcessSpawnFlagHasCwd) == 0 || user_cwd == 0)
+        return true;
+    if (!mm::CopyUserCString(cwd, sizeof(cwd), reinterpret_cast<const void*>(user_cwd)).ok())
+        return false;
     return true;
 }
 
@@ -145,13 +166,21 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
     const u64 child_tick_budget = core::ProcessTickBudgetSnapshot(caller);
     if (child_tick_budget == 0)
         return -1;
-    char path[128];
+    char path[256];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
         return -1;
     char cmdline[384];
     const char* opt_cmdline = nullptr;
     if (!CopyOptionalCmdline(flags, user_cmdline, cmdline, &opt_cmdline))
         return -1;
+
+    u32 origin_vol = 0;
+    const char* origin_rest = nullptr;
+    if (!fs::ParseBoundedDiskPath(path, fs::fat32::kMaxVolumes, &origin_vol, &origin_rest))
+    {
+        origin_vol = 0;
+        origin_rest = nullptr;
+    }
 
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
@@ -172,12 +201,11 @@ i64 SysProcessSpawn(u64 user_path, u64 flags, u64 user_cmdline)
     const char* name = LeafName(path, namebuf);
     // Inherit caller's caps + root + tick budget. Fresh process
     // gets its own PID and AS via the existing spawn helpers.
-    constexpr u64 kFrameBudget = 4096;
+    constexpr u64 kFrameBudget = 32768;
     u64 pid = 0;
     if (fmt == 1)
         pid = core::SpawnPeFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget, child_tick_budget,
-                                child_ceiling, /*origin_volume=*/0, /*origin_path=*/nullptr, nullptr, nullptr,
-                                opt_cmdline);
+                                child_ceiling, origin_vol, origin_rest, nullptr, nullptr, opt_cmdline);
     else
         pid = core::SpawnElfFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget, child_tick_budget,
                                  child_ceiling);
@@ -236,6 +264,9 @@ struct SpawnStdioPrepareContext
 {
     ::duetos::core::Process* parent;
     ::duetos::core::ProcessSpawnStdio bundle;
+    bool have_bundle;
+    bool start_suspended;
+    const char* cwd;
 };
 
 bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
@@ -245,36 +276,54 @@ bool PrepareChildStdio(::duetos::core::Process* child, void* raw_context)
     if (child == nullptr || context == nullptr || context->parent == nullptr)
         return false;
 
-    const u64 parent_std[3] = {context->bundle.stdin_handle, context->bundle.stdout_handle,
-                               context->bundle.stderr_handle};
-    u64 inherited[3] = {0, 0, 0};
-    for (u64 i = 0; i < 3; ++i)
+    if (context->have_bundle)
     {
-        bool aliased = false;
-        for (u64 j = 0; j < i && !aliased; ++j)
+        const u64 parent_std[3] = {context->bundle.stdin_handle, context->bundle.stdout_handle,
+                                   context->bundle.stderr_handle};
+        u64 inherited[3] = {0, 0, 0};
+        for (u64 i = 0; i < 3; ++i)
         {
-            if (parent_std[i] != 0 && parent_std[j] == parent_std[i])
+            bool aliased = false;
+            for (u64 j = 0; j < i && !aliased; ++j)
             {
-                inherited[i] = inherited[j];
-                aliased = true;
+                if (parent_std[i] != 0 && parent_std[j] == parent_std[i])
+                {
+                    inherited[i] = inherited[j];
+                    aliased = true;
+                }
+            }
+            if (!aliased)
+            {
+                inherited[i] = InheritOneStdHandle(context->parent, child, parent_std[i]);
+                if (parent_std[i] != 0 && inherited[i] == 0)
+                    return false;
             }
         }
-        if (!aliased)
-        {
-            inherited[i] = InheritOneStdHandle(context->parent, child, parent_std[i]);
-            if (parent_std[i] != 0 && inherited[i] == 0)
-                return false;
-        }
+        child->std_handles[0] = inherited[0];
+        child->std_handles[1] = inherited[1];
+        child->std_handles[2] = inherited[2];
     }
-    child->std_handles[0] = inherited[0];
-    child->std_handles[1] = inherited[1];
-    child->std_handles[2] = inherited[2];
+
+    if (context->start_suspended)
+        child->spawn_suspended = true;
+
+    if (context->cwd != nullptr && context->cwd[0] != '\0' && child->as != nullptr)
+    {
+        u64 cwd_len = 0;
+        while (cwd_len + 1 < ::duetos::win32::kProcEnvCwdCap && context->cwd[cwd_len] != '\0')
+            ++cwd_len;
+        // Best-effort write into the child's proc-env page; freestanding PEs
+        // or ELFs without a proc-env page simply ignore it.
+        (void)::duetos::mm::AddressSpaceWriteUserMemory(
+            child->as, ::duetos::win32::kProcEnvVa + ::duetos::win32::kProcEnvCwdAOff, context->cwd, cwd_len + 1);
+    }
     return true;
 }
 
 } // namespace
 
-i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline)
+i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_cmdline, u64 user_cwd,
+                      u64 user_out_thread)
 {
     using ::duetos::core::kCapFsRead;
     using ::duetos::core::kCapSpawnThread;
@@ -299,13 +348,17 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     if (child_tick_budget == 0)
         return -1;
 
-    char path[128];
+    char path[256];
     if (!::duetos::mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
         return -1;
     char cmdline[384];
     const char* opt_cmdline = nullptr;
     if (!CopyOptionalCmdline(flags, user_cmdline, cmdline, &opt_cmdline))
         return -1;
+    char cwd[::duetos::win32::kProcEnvCwdCap];
+    if (!CopyOptionalCwd(flags, user_cwd, cwd))
+        return -1;
+    const bool start_suspended = (flags & kProcessSpawnFlagSuspended) != 0;
 
     // Optionally copy the bundle. Zero pointer = no inheritance.
     ProcessSpawnStdio bundle{};
@@ -318,7 +371,7 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     }
 
     // Pre-validate every supplied parent handle BEFORE spawning so
-    // a bad handle aborts cleanly (no half-spawned child to tea
+    // a bad handle aborts cleanly (no half-spawned child to tear
     // down). Pipe handles aren't refcounted yet — the retain only
     // happens after we know the child slot is reserved.
     if (have_bundle)
@@ -340,6 +393,14 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
         }
     }
 
+    u32 origin_vol = 0;
+    const char* origin_rest = nullptr;
+    if (!fs::ParseBoundedDiskPath(path, fs::fat32::kMaxVolumes, &origin_vol, &origin_rest))
+    {
+        origin_vol = 0;
+        origin_rest = nullptr;
+    }
+
     u64 file_len = 0;
     u8* bytes = ReadFileToHeap(caller->root, path, file_len);
     if (bytes == nullptr)
@@ -357,15 +418,18 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
     }
     char namebuf[32];
     const char* name = LeafName(path, namebuf);
-    constexpr u64 kFrameBudget = 4096;
-    SpawnStdioPrepareContext prepare_context{caller, bundle};
-    const ::duetos::core::SpawnPrepareCallback prepare = have_bundle ? &PrepareChildStdio : nullptr;
-    void* const prepare_arg = have_bundle ? static_cast<void*>(&prepare_context) : nullptr;
+    constexpr u64 kFrameBudget = 32768;
+    const bool need_prepare = have_bundle || start_suspended || cwd[0] != '\0';
+    SpawnStdioPrepareContext prepare_context{caller, bundle, have_bundle, start_suspended,
+                                             cwd[0] != '\0' ? cwd : nullptr};
+    const ::duetos::core::SpawnPrepareCallback prepare = need_prepare ? &PrepareChildStdio : nullptr;
+    void* const prepare_arg = need_prepare ? static_cast<void*>(&prepare_context) : nullptr;
     u64 pid = 0;
+    u64 primary_tid = 0;
     if (fmt == 1)
         pid = ::duetos::core::SpawnPeFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget,
-                                          child_tick_budget, child_ceiling, /*origin_volume=*/0,
-                                          /*origin_path=*/nullptr, prepare, prepare_arg, opt_cmdline);
+                                          child_tick_budget, child_ceiling, origin_vol, origin_rest, prepare,
+                                          prepare_arg, opt_cmdline, &primary_tid);
     else
         pid = ::duetos::core::SpawnElfFile(name, bytes, file_len, child_caps, caller->root, kFrameBudget,
                                            child_tick_budget, child_ceiling, prepare, prepare_arg);
@@ -373,6 +437,32 @@ i64 SysProcessSpawnEx(u64 user_path, u64 flags, u64 user_stdio_bundle, u64 user_
 
     if (pid == 0 || pid == static_cast<u64>(-1))
         return -1;
+
+    if ((flags & kProcessSpawnFlagOutThread) != 0 && user_out_thread != 0)
+    {
+        ProcessSpawnThreadOut out_info{0, primary_tid};
+        if (primary_tid != 0)
+        {
+            u64 idx = Process::kWin32ForeignThreadCap;
+            {
+                const sync::IrqFlags lock_flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+                for (u64 i = 0; i < Process::kWin32ForeignThreadCap; ++i)
+                {
+                    if (!caller->win32_foreign_threads[i].in_use)
+                    {
+                        idx = i;
+                        caller->win32_foreign_threads[idx].in_use = true;
+                        caller->win32_foreign_threads[idx].tid = primary_tid;
+                        break;
+                    }
+                }
+                sync::SpinLockRelease(caller->win32_thread_lock, lock_flags);
+            }
+            if (idx < Process::kWin32ForeignThreadCap)
+                out_info.thread_handle = Process::kWin32ForeignThreadBase + idx;
+        }
+        (void)::duetos::mm::CopyToUser(reinterpret_cast<void*>(user_out_thread), &out_info, sizeof(out_info));
+    }
 
     arch::SerialWrite("[win32/spawn-ex] ok pid=");
     arch::SerialWriteHex(pid);

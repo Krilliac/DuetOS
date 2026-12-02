@@ -2488,6 +2488,129 @@ struct dv_vk_proc_entry
     PFN_vkVoidFunction fn;
 };
 
+VkResult vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance, UINT32* pPhysicalDeviceGroupCount,
+                                            void* pPhysicalDeviceGroupProperties)
+{
+    return vkEnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount, pPhysicalDeviceGroupProperties);
+}
+
+VkResult vkGetPhysicalDeviceToolProperties(VkPhysicalDevice physicalDevice, UINT32* pToolCount, void* pToolProperties)
+{
+    (void)physicalDevice;
+    (void)pToolProperties;
+    if (pToolCount == NULL)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *pToolCount = 0;
+    return VK_SUCCESS;
+}
+
+VkResult vkGetPhysicalDeviceToolPropertiesEXT(VkPhysicalDevice physicalDevice, UINT32* pToolCount,
+                                              void* pToolProperties)
+{
+    return vkGetPhysicalDeviceToolProperties(physicalDevice, pToolCount, pToolProperties);
+}
+
+void vkGetPhysicalDeviceExternalBufferProperties(VkPhysicalDevice physicalDevice, const void* pExternalBufferInfo,
+                                                 void* pExternalBufferProperties)
+{
+    (void)physicalDevice;
+    (void)pExternalBufferInfo;
+    if (pExternalBufferProperties != NULL)
+        dv_zero((BYTE*)pExternalBufferProperties + 16, 12);
+}
+
+void vkGetPhysicalDeviceExternalBufferPropertiesKHR(VkPhysicalDevice physicalDevice, const void* pExternalBufferInfo,
+                                                    void* pExternalBufferProperties)
+{
+    vkGetPhysicalDeviceExternalBufferProperties(physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
+}
+
+void vkGetPhysicalDeviceExternalFenceProperties(VkPhysicalDevice physicalDevice, const void* pExternalFenceInfo,
+                                                void* pExternalFenceProperties)
+{
+    (void)physicalDevice;
+    (void)pExternalFenceInfo;
+    if (pExternalFenceProperties != NULL)
+        dv_zero((BYTE*)pExternalFenceProperties + 16, 12);
+}
+
+void vkGetPhysicalDeviceExternalFencePropertiesKHR(VkPhysicalDevice physicalDevice, const void* pExternalFenceInfo,
+                                                   void* pExternalFenceProperties)
+{
+    vkGetPhysicalDeviceExternalFenceProperties(physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
+void vkGetPhysicalDeviceExternalSemaphoreProperties(VkPhysicalDevice physicalDevice, const void* pExternalSemaphoreInfo,
+                                                    void* pExternalSemaphoreProperties)
+{
+    (void)physicalDevice;
+    (void)pExternalSemaphoreInfo;
+    if (pExternalSemaphoreProperties != NULL)
+        dv_zero((BYTE*)pExternalSemaphoreProperties + 16, 12);
+}
+
+void vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(VkPhysicalDevice physicalDevice,
+                                                       const void* pExternalSemaphoreInfo,
+                                                       void* pExternalSemaphoreProperties)
+{
+    vkGetPhysicalDeviceExternalSemaphoreProperties(physicalDevice, pExternalSemaphoreInfo,
+                                                   pExternalSemaphoreProperties);
+}
+
+void vkGetPhysicalDeviceSparseImageFormatProperties(VkPhysicalDevice physicalDevice, DWORD format, DWORD type,
+                                                    DWORD samples, DWORD usage, DWORD tiling, UINT32* pPropertyCount,
+                                                    void* pProperties)
+{
+    (void)physicalDevice;
+    (void)format;
+    (void)type;
+    (void)samples;
+    (void)usage;
+    (void)tiling;
+    (void)pProperties;
+    if (pPropertyCount != NULL)
+        *pPropertyCount = 0;
+}
+
+void vkGetPhysicalDeviceSparseImageFormatProperties2(VkPhysicalDevice physicalDevice, const void* pFormatInfo,
+                                                     UINT32* pPropertyCount, void* pProperties)
+{
+    (void)physicalDevice;
+    (void)pFormatInfo;
+    (void)pProperties;
+    if (pPropertyCount != NULL)
+        *pPropertyCount = 0;
+}
+
+void vkGetPhysicalDeviceSparseImageFormatProperties2KHR(VkPhysicalDevice physicalDevice, const void* pFormatInfo,
+                                                        UINT32* pPropertyCount, void* pProperties)
+{
+    vkGetPhysicalDeviceSparseImageFormatProperties2(physicalDevice, pFormatInfo, pPropertyCount, pProperties);
+}
+
+VkResult vkGetPhysicalDevicePresentRectanglesKHR(VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
+                                                 UINT32* pRectCount, void* pRects)
+{
+    (void)physicalDevice;
+    (void)surface;
+    if (pRectCount == NULL)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pRects == NULL)
+    {
+        *pRectCount = 1u;
+        return VK_SUCCESS;
+    }
+    if (*pRectCount == 0u)
+        return VK_INCOMPLETE;
+    UINT32* r = (UINT32*)pRects;
+    r[0] = 0u;
+    r[1] = 0u;
+    r[2] = 640u;
+    r[3] = 480u;
+    *pRectCount = 1u;
+    return VK_SUCCESS;
+}
+
 static PFN_vkVoidFunction dv_lookup_vk_proc(const char* pName)
 {
     if (pName == NULL)
@@ -2497,6 +2620,27 @@ static PFN_vkVoidFunction dv_lookup_vk_proc(const char* pName)
         {"vkDestroyInstance", (PFN_vkVoidFunction)vkDestroyInstance},
         {"vkEnumeratePhysicalDevices", (PFN_vkVoidFunction)vkEnumeratePhysicalDevices},
         {"vkEnumeratePhysicalDeviceGroups", (PFN_vkVoidFunction)vkEnumeratePhysicalDeviceGroups},
+        {"vkEnumeratePhysicalDeviceGroupsKHR", (PFN_vkVoidFunction)vkEnumeratePhysicalDeviceGroupsKHR},
+        {"vkGetPhysicalDeviceToolProperties", (PFN_vkVoidFunction)vkGetPhysicalDeviceToolProperties},
+        {"vkGetPhysicalDeviceToolPropertiesEXT", (PFN_vkVoidFunction)vkGetPhysicalDeviceToolPropertiesEXT},
+        {"vkGetPhysicalDeviceExternalBufferProperties",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalBufferProperties},
+        {"vkGetPhysicalDeviceExternalBufferPropertiesKHR",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalBufferPropertiesKHR},
+        {"vkGetPhysicalDeviceExternalFenceProperties", (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalFenceProperties},
+        {"vkGetPhysicalDeviceExternalFencePropertiesKHR",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalFencePropertiesKHR},
+        {"vkGetPhysicalDeviceExternalSemaphoreProperties",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalSemaphoreProperties},
+        {"vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceExternalSemaphorePropertiesKHR},
+        {"vkGetPhysicalDeviceSparseImageFormatProperties",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceSparseImageFormatProperties},
+        {"vkGetPhysicalDeviceSparseImageFormatProperties2",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceSparseImageFormatProperties2},
+        {"vkGetPhysicalDeviceSparseImageFormatProperties2KHR",
+         (PFN_vkVoidFunction)vkGetPhysicalDeviceSparseImageFormatProperties2KHR},
+        {"vkGetPhysicalDevicePresentRectanglesKHR", (PFN_vkVoidFunction)vkGetPhysicalDevicePresentRectanglesKHR},
         {"vkCreateDevice", (PFN_vkVoidFunction)vkCreateDevice},
         {"vkDestroyDevice", (PFN_vkVoidFunction)vkDestroyDevice},
         {"vkGetDeviceQueue", (PFN_vkVoidFunction)vkGetDeviceQueue},

@@ -8720,6 +8720,47 @@
       ],
       "returns": "total bytes currently buffered (0 when empty), or u64(-1) on a bad user pointer",
       "summary": "SYS_STDIN_PEEK - non-blocking probe of the calling process's stdin ring. Backs kernel32's GetNumberOfConsoleInputEvents / PeekConsoleInput / FlushConsoleInputBuffer, which must see bytes still parked in the kernel ring without consuming them. When rdi/rsi are non-zero, up to min(rsi, available) bytes are copied WITHOUT advancing the ring tail - a subsequent SYS_STDIN_READ returns the same bytes. Never blocks. Claims stdin focus like SYS_STDIN_READ so a poll-before-read consumer starts receiving keyboard bytes."
+    },
+    {
+      "number": 232,
+      "name": "SYS_FILE_TRUNCATE",
+      "status": "implemented",
+      "authorization": {
+        "mode": "static",
+        "capabilities": [
+          "kCapFsWrite"
+        ],
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability."
+      },
+      "object_rights": {
+        "mode": "none",
+        "rights": [],
+        "owner": "none",
+        "rationale": "Win32 file handles are validated by fs::routing::TruncateForProcess on the calling process."
+      },
+      "trace": {
+        "category": "filesystem",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "handle",
+          "description": "open writable Win32 file handle"
+        },
+        {
+          "register": "rsi",
+          "kind": "scalar",
+          "description": "target byte size, or u64(-1) to truncate to the handle's current cursor"
+        }
+      ],
+      "returns": "0 on success, or u64(-1) on bad handle, read-only backing, or I/O error",
+      "summary": "SYS_FILE_TRUNCATE - resize an open writable Win32 file handle. Backs kernel32 SetEndOfFile (rsi = u64(-1), truncating or extending to the current cursor) and UCRT _chsize/_chsize_s (rsi >= 0, setting an explicit byte size). Gated on kCapFsWrite."
     }
   ]
 }

@@ -2778,12 +2778,9 @@ __declspec(dllexport) BOOL WriteFile(HANDLE hFile, const void* buf, DWORD n, DWO
         return ok ? 1 : 0;
     }
 
-    /* Std handles. GetStdHandle zero-extends DWORD into HANDLE,
-     * so STD_OUTPUT_HANDLE = (DWORD)-11 = 0xFFFFFFF5 surfaces as
-     * 0x00000000FFFFFFF5 here. STD_INPUT (-10) is invalid for a
-     * write but we silently route it the same way the flat-stub
-     * impl did. */
-    if (h_raw == 0xFFFFFFF5ULL || h_raw == 0xFFFFFFF4ULL || h_raw == 0xFFFFFFF6ULL)
+    /* Std handles. Accept both zero-extended (GetStdHandle: 0x00000000FFFFFFF5)
+     * and sign-extended (CRT / (HANDLE)-11: 0xFFFFFFFFFFFFFFF5) sentinels. */
+    if (kernel32_is_std_handle_raw(h_raw))
     {
         /* ENABLE_VIRTUAL_TERMINAL_PROCESSING: the bytes pass to the
          * VT-interpreting sink (host serial terminal / windowed
@@ -3171,6 +3168,36 @@ __declspec(dllexport) HANDLE CreateFileW(const wchar_t16* lpFileName, DWORD dwDe
                        dwFlagsAndAttributes, hTemplateFile);
 }
 
+typedef struct
+{
+    DWORD dwSize;
+    DWORD dwFileAttributes;
+    DWORD dwFileFlags;
+    DWORD dwSecurityQosFlags;
+    void* lpSecurityAttributes;
+    HANDLE hTemplateFile;
+} DUET_CREATEFILE2_EXTENDED_PARAMETERS;
+
+__declspec(dllexport) HANDLE CreateFile2(const wchar_t16* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
+                                         DWORD dwCreationDisposition,
+                                         DUET_CREATEFILE2_EXTENDED_PARAMETERS* pCreateExParams)
+{
+    DWORD flags_attrs = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+    void* sa = (void*)0;
+    HANDLE tmpl = (HANDLE)0;
+    if (pCreateExParams != (DUET_CREATEFILE2_EXTENDED_PARAMETERS*)0)
+    {
+        if (pCreateExParams->dwSize >= 16u)
+            flags_attrs =
+                pCreateExParams->dwFileAttributes | pCreateExParams->dwFileFlags | pCreateExParams->dwSecurityQosFlags;
+        if (pCreateExParams->dwSize >= 24u)
+            sa = pCreateExParams->lpSecurityAttributes;
+        if (pCreateExParams->dwSize >= 32u)
+            tmpl = pCreateExParams->hTemplateFile;
+    }
+    return CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, sa, dwCreationDisposition, flags_attrs, tmpl);
+}
+
 __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpRead, void* lpOverlapped)
 {
     /* Anonymous pipe: drain bytes from the in-process ring set up
@@ -3199,7 +3226,7 @@ __declspec(dllexport) BOOL ReadFile(HANDLE h, void* buf, DWORD count, DWORD* lpR
      * yet); STDOUT / STDERR are write-only — Win32 convention is to
      * return TRUE with *lpRead = 0 ("end of file") rather than
      * fall through to a failing SYS_FILE_READ. */
-    if (h_raw == 0xFFFFFFF6ULL || h_raw == 0xFFFFFFF5ULL || h_raw == 0xFFFFFFF4ULL)
+    if (kernel32_is_std_handle_raw(h_raw))
     {
         if (lpRead != (DWORD*)0)
             *lpRead = 0;
@@ -3357,7 +3384,7 @@ __declspec(dllexport) DWORD GetFileSize(HANDLE h, DWORD* lpFileSizeHigh)
 __declspec(dllexport) DWORD GetFileType(HANDLE h)
 {
     const unsigned long long h_raw = (unsigned long long)(UINT_PTR)h;
-    if (h_raw == 0xFFFFFFF6ULL || h_raw == 0xFFFFFFF5ULL || h_raw == 0xFFFFFFF4ULL)
+    if (kernel32_is_std_handle_raw(h_raw))
         return 2; /* FILE_TYPE_CHAR */
     if (h == DUETOS_PIPE_RD || h == DUETOS_PIPE_WR)
         return 3; /* FILE_TYPE_PIPE */
@@ -3414,4 +3441,25 @@ __declspec(dllexport) BOOL WriteFileEx(HANDLE hFile, const void* lpBuffer, DWORD
     if (ok && lpCompletionRoutine != (FileIoCompletionRoutine_t)0)
         lpCompletionRoutine(0, bytes, lpOverlapped);
     return ok;
+}
+
+__declspec(dllexport) BOOL SetEndOfFile(HANDLE hFile)
+{
+    if (!kernel32_is_file_handle((unsigned long long)(UINT_PTR)hFile))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                       "D"((long long)(UINT_PTR)hFile), "S"((long long)-1LL)
+                     : "memory");
+    if (rv != 0)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    return 1;
 }

@@ -601,7 +601,7 @@ static int g_console_cursor_size = 25; /* pct of cell */
 void kernel32_console_vt_observe(HANDLE h, const void* buf, DWORD len)
 {
     const unsigned long long raw = (unsigned long long)(UINT_PTR)h;
-    if (raw != 0xFFFFFFF5ULL && raw != 0xFFFFFFF4ULL) /* STD_OUTPUT / STD_ERROR only */
+    if (!kernel32_is_std_out_raw(raw) && !kernel32_is_std_err_raw(raw)) /* STD_OUTPUT / STD_ERROR only */
         return;
     if ((kernel32_console_mode_of(h) & 0x4u) == 0)
         return;

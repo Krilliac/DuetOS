@@ -231,4 +231,5 @@ enum duet_native_syscall_number
     DUET_SYS_GDI_SET_ROP2 = 229,
     DUET_SYS_GAMEPAD_STATE = 230,
     DUET_SYS_STDIN_PEEK = 231,
+    DUET_SYS_FILE_TRUNCATE = 232,
 };

@@ -576,9 +576,185 @@ static int fmt_int(char* tmp, unsigned long long v, int base, int upper)
 #define va_end __builtin_va_end
 #define va_arg_ptr(ap, type) (__builtin_va_arg(ap, type))
 
-static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
+static void emit_wstr(char* buf, size_t cap, size_t* pos, const unsigned short* ws, size_t n)
+{
+    for (size_t i = 0; i < n; ++i)
+    {
+        unsigned short wc = ws[i];
+        if (wc < 0x80u)
+            emit_char(buf, cap, pos, (char)wc);
+        else if (wc < 0x800u)
+        {
+            emit_char(buf, cap, pos, (char)(0xC0u | (wc >> 6)));
+            emit_char(buf, cap, pos, (char)(0x80u | (wc & 0x3Fu)));
+        }
+        else
+        {
+            emit_char(buf, cap, pos, (char)(0xE0u | (wc >> 12)));
+            emit_char(buf, cap, pos, (char)(0x80u | ((wc >> 6) & 0x3Fu)));
+            emit_char(buf, cap, pos, (char)(0x80u | (wc & 0x3Fu)));
+        }
+    }
+}
+
+static void fmt_float_emit(char* buf, size_t cap, size_t* pos, double val, char spec, int width, int prec, int left,
+                           char pad, int plus_sign, int space_sign, int alt_form)
+{
+    union
+    {
+        double d;
+        unsigned long long u;
+    } fb;
+    fb.d = val;
+    int neg = (int)((fb.u >> 63) & 1ULL);
+    unsigned long long abs_u = fb.u & 0x7FFFFFFFFFFFFFFFULL;
+    char sign_ch = neg ? '-' : (plus_sign ? '+' : (space_sign ? ' ' : 0));
+    int upper = (spec == 'F' || spec == 'E' || spec == 'G');
+
+    if ((abs_u >> 52) == 0x7FFULL)
+    {
+        const char* tag = ((abs_u & 0xFFFFFFFFFFFFFULL) != 0ULL) ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
+        int total = 3 + (sign_ch ? 1 : 0);
+        if (!left)
+            emit_pad(buf, cap, pos, width, total, ' ');
+        if (sign_ch)
+            emit_char(buf, cap, pos, sign_ch);
+        emit_str(buf, cap, pos, tag, 3);
+        if (left)
+            emit_pad(buf, cap, pos, width, total, ' ');
+        return;
+    }
+
+    if (neg)
+        val = -val;
+    if (prec < 0)
+        prec = 6;
+    if (prec > 18)
+        prec = 18;
+
+    int use_exp = (spec == 'e' || spec == 'E');
+    int is_g = (spec == 'g' || spec == 'G');
+    int exp10 = 0;
+    double scaled = val;
+    if (val > 0.0 && (use_exp || is_g || val >= 1e18))
+    {
+        while (scaled >= 10.0)
+        {
+            scaled *= 0.1;
+            ++exp10;
+        }
+        while (scaled > 0.0 && scaled < 1.0)
+        {
+            scaled *= 10.0;
+            --exp10;
+        }
+    }
+    if (is_g)
+    {
+        int p = (prec == 0) ? 1 : prec;
+        if (val == 0.0)
+        {
+            use_exp = 0;
+            prec = alt_form ? (p - 1) : 0;
+        }
+        else if (exp10 < -4 || exp10 >= p)
+        {
+            use_exp = 1;
+            prec = p - 1;
+        }
+        else
+        {
+            use_exp = 0;
+            prec = p - 1 - exp10;
+            if (prec < 0)
+                prec = 0;
+        }
+    }
+
+    char out[96];
+    int oi = 0;
+    if (sign_ch)
+        out[oi++] = sign_ch;
+
+    double work = use_exp ? scaled : val;
+    double round_inc = 0.5;
+    for (int i = 0; i < prec; ++i)
+        round_inc *= 0.1;
+    work += round_inc;
+    if (use_exp && work >= 10.0)
+    {
+        work *= 0.1;
+        ++exp10;
+    }
+
+    unsigned long long ipart = (unsigned long long)work;
+    double fpart = work - (double)ipart;
+    char itmp[32];
+    int in = fmt_int(itmp, ipart, 10, 0);
+    for (int i = in - 1; i >= 0 && oi < 70; --i)
+        out[oi++] = itmp[i];
+
+    int frac_start = oi;
+    if (prec > 0 || alt_form)
+    {
+        out[oi++] = '.';
+        for (int i = 0; i < prec && oi < 84; ++i)
+        {
+            fpart *= 10.0;
+            int d = (int)fpart;
+            if (d < 0)
+                d = 0;
+            if (d > 9)
+                d = 9;
+            out[oi++] = (char)('0' + d);
+            fpart -= (double)d;
+        }
+        if (is_g && !alt_form)
+        {
+            while (oi > frac_start + 1 && out[oi - 1] == '0')
+                --oi;
+            if (oi == frac_start + 1 && out[oi - 1] == '.')
+                --oi;
+        }
+    }
+
+    if (use_exp && oi < 88)
+    {
+        out[oi++] = upper ? 'E' : 'e';
+        int ae = exp10;
+        if (ae < 0)
+        {
+            out[oi++] = '-';
+            ae = -ae;
+        }
+        else
+        {
+            out[oi++] = '+';
+        }
+        if (ae < 10)
+            out[oi++] = '0';
+        char etmp[16];
+        int en = fmt_int(etmp, (unsigned long long)ae, 10, 0);
+        for (int i = en - 1; i >= 0 && oi < 95; --i)
+            out[oi++] = etmp[i];
+    }
+
+    if (!left)
+        emit_pad(buf, cap, pos, width, oi, pad);
+    emit_str(buf, cap, pos, out, (size_t)oi);
+    if (left)
+        emit_pad(buf, cap, pos, width, oi, ' ');
+}
+
+static int vfmt_ex(char* buf, size_t cap, const char* fmt, va_list ap, int wide_fmt)
 {
     size_t pos = 0;
+    if (!fmt)
+    {
+        if (buf && cap > 0)
+            buf[0] = 0;
+        return 0;
+    }
     while (*fmt)
     {
         if (*fmt != '%')
@@ -589,13 +765,22 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
         ++fmt;
         /* Flags */
         int left = 0;
+        int plus_sign = 0;
+        int space_sign = 0;
+        int alt_form = 0;
         char pad = ' ';
-        while (*fmt == '-' || *fmt == '0' || *fmt == '+' || *fmt == ' ')
+        while (*fmt == '-' || *fmt == '0' || *fmt == '+' || *fmt == ' ' || *fmt == '#')
         {
             if (*fmt == '-')
                 left = 1;
             else if (*fmt == '0')
                 pad = '0';
+            else if (*fmt == '+')
+                plus_sign = 1;
+            else if (*fmt == ' ')
+                space_sign = 1;
+            else if (*fmt == '#')
+                alt_form = 1;
             ++fmt;
         }
         if (left)
@@ -634,7 +819,8 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                     prec = prec * 10 + (*fmt++ - '0');
             }
         }
-        /* Length modifier. 0 = int, 1 = long (32 on MSVC), 2 = long long, 3 = size_t */
+        /* Length modifier:
+         * 0 = default, 1 = l, 2 = ll / I64 / j, 3 = z / t / I, 4 = h / hh */
         int mod = 0;
         if (*fmt == 'I')
         {
@@ -664,9 +850,25 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                 ++fmt;
             }
         }
-        else if (*fmt == 'z')
+        else if (*fmt == 'h')
+        {
+            mod = 4;
+            ++fmt;
+            if (*fmt == 'h')
+                ++fmt;
+        }
+        else if (*fmt == 'z' || *fmt == 't')
         {
             mod = 3;
+            ++fmt;
+        }
+        else if (*fmt == 'j')
+        {
+            mod = 2;
+            ++fmt;
+        }
+        else if (*fmt == 'L')
+        {
             ++fmt;
         }
         char spec = *fmt++;
@@ -676,28 +878,74 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
         switch (spec)
         {
         case 'c':
+        case 'C':
         {
-            char c = (char)va_arg_ptr(ap, int);
+            int c = va_arg_ptr(ap, int);
+            char ch = (char)(c & 0xFF);
             if (!left)
                 emit_pad(buf, cap, &pos, width, 1, pad);
-            emit_char(buf, cap, &pos, c);
+            emit_char(buf, cap, &pos, ch);
             if (left)
                 emit_pad(buf, cap, &pos, width, 1, ' ');
             break;
         }
         case 's':
+        case 'S':
         {
-            const char* s = va_arg_ptr(ap, const char*);
-            if (!s)
-                s = "(null)";
-            size_t n = 0;
-            while (s[n] && (prec < 0 || (int)n < prec))
-                ++n;
-            if (!left)
-                emit_pad(buf, cap, &pos, width, (int)n, pad);
-            emit_str(buf, cap, &pos, s, n);
-            if (left)
-                emit_pad(buf, cap, &pos, width, (int)n, ' ');
+            /* Windows printf convention:
+             *   narrow fmt: %s/%hs = char*, %ls/%S = wchar_t*
+             *   wide fmt:   %s/%ls = wchar_t*, %hs/%S = char* */
+            int is_wide_arg = 0;
+            if (spec == 'S')
+                is_wide_arg = !wide_fmt;
+            else if (mod == 1)
+                is_wide_arg = 1;
+            else if (mod == 4)
+                is_wide_arg = 0;
+            else
+                is_wide_arg = wide_fmt;
+
+            if (is_wide_arg)
+            {
+                const unsigned short* ws = va_arg_ptr(ap, const unsigned short*);
+                if (!ws)
+                {
+                    const char* null_s = "(null)";
+                    size_t n = 6;
+                    if (prec >= 0 && (size_t)prec < n)
+                        n = (size_t)prec;
+                    if (!left)
+                        emit_pad(buf, cap, &pos, width, (int)n, pad);
+                    emit_str(buf, cap, &pos, null_s, n);
+                    if (left)
+                        emit_pad(buf, cap, &pos, width, (int)n, ' ');
+                }
+                else
+                {
+                    size_t n = 0;
+                    while (ws[n] && (prec < 0 || (int)n < prec))
+                        ++n;
+                    if (!left)
+                        emit_pad(buf, cap, &pos, width, (int)n, pad);
+                    emit_wstr(buf, cap, &pos, ws, n);
+                    if (left)
+                        emit_pad(buf, cap, &pos, width, (int)n, ' ');
+                }
+            }
+            else
+            {
+                const char* s = va_arg_ptr(ap, const char*);
+                if (!s)
+                    s = "(null)";
+                size_t n = 0;
+                while (s[n] && (prec < 0 || (int)n < prec))
+                    ++n;
+                if (!left)
+                    emit_pad(buf, cap, &pos, width, (int)n, pad);
+                emit_str(buf, cap, &pos, s, n);
+                if (left)
+                    emit_pad(buf, cap, &pos, width, (int)n, ' ');
+            }
             break;
         }
         case 'd':
@@ -717,20 +965,33 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
             if (v < 0)
             {
                 neg = 1;
-                u = (unsigned long long)(-v);
+                u = 0ULL - (unsigned long long)v;
             }
             else
                 u = (unsigned long long)v;
+            char sign_ch = neg ? '-' : (plus_sign ? '+' : (space_sign ? ' ' : 0));
             int n = fmt_int(tmp, u, 10, 0);
-            int total = n + (neg ? 1 : 0);
-            emit_pad(buf, cap, &pos, width, total, pad);
-            if (neg)
-                emit_char(buf, cap, &pos, '-');
+            if (prec == 0 && u == 0)
+                n = 0;
+            int zpad = (prec > n) ? (prec - n) : 0;
+            int total = n + zpad + (sign_ch ? 1 : 0);
+            char use_pad = (prec >= 0) ? ' ' : pad;
+            if (!left && use_pad == ' ')
+                emit_pad(buf, cap, &pos, width, total, ' ');
+            if (sign_ch)
+                emit_char(buf, cap, &pos, sign_ch);
+            if (!left && use_pad == '0')
+                emit_pad(buf, cap, &pos, width, total, '0');
+            for (int i = 0; i < zpad; ++i)
+                emit_char(buf, cap, &pos, '0');
             for (int i = n - 1; i >= 0; --i)
                 emit_char(buf, cap, &pos, tmp[i]);
+            if (left)
+                emit_pad(buf, cap, &pos, width, total, ' ');
             break;
         }
         case 'u':
+        case 'o':
         case 'x':
         case 'X':
         {
@@ -743,21 +1004,78 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
                 v = va_arg_ptr(ap, unsigned long);
             else
                 v = va_arg_ptr(ap, unsigned int);
-            int base = (spec == 'u') ? 10 : 16;
+            int base = (spec == 'u') ? 10 : (spec == 'o' ? 8 : 16);
             int upper = (spec == 'X');
             int n = fmt_int(tmp, v, base, upper);
-            emit_pad(buf, cap, &pos, width, n, pad);
+            if (prec == 0 && v == 0)
+                n = 0;
+            int zpad = (prec > n) ? (prec - n) : 0;
+            const char* pfx = "";
+            int pfx_len = 0;
+            if (alt_form && v != 0)
+            {
+                if (spec == 'x')
+                {
+                    pfx = "0x";
+                    pfx_len = 2;
+                }
+                else if (spec == 'X')
+                {
+                    pfx = "0X";
+                    pfx_len = 2;
+                }
+                else if (spec == 'o' && zpad == 0)
+                {
+                    pfx = "0";
+                    pfx_len = 1;
+                }
+            }
+            int total = pfx_len + zpad + n;
+            char use_pad = (prec >= 0) ? ' ' : pad;
+            if (!left && use_pad == ' ')
+                emit_pad(buf, cap, &pos, width, total, ' ');
+            if (pfx_len)
+                emit_str(buf, cap, &pos, pfx, (size_t)pfx_len);
+            if (!left && use_pad == '0')
+                emit_pad(buf, cap, &pos, width, total, '0');
+            for (int i = 0; i < zpad; ++i)
+                emit_char(buf, cap, &pos, '0');
             for (int i = n - 1; i >= 0; --i)
                 emit_char(buf, cap, &pos, tmp[i]);
+            if (left)
+                emit_pad(buf, cap, &pos, width, total, ' ');
             break;
         }
         case 'p':
         {
             unsigned long long v = (unsigned long long)va_arg_ptr(ap, void*);
-            emit_str(buf, cap, &pos, "0x", 2);
             int n = fmt_int(tmp, v, 16, 0);
+            int total = 2 + n;
+            if (!left)
+                emit_pad(buf, cap, &pos, width, total, ' ');
+            emit_str(buf, cap, &pos, "0x", 2);
             for (int i = n - 1; i >= 0; --i)
                 emit_char(buf, cap, &pos, tmp[i]);
+            if (left)
+                emit_pad(buf, cap, &pos, width, total, ' ');
+            break;
+        }
+        case 'f':
+        case 'F':
+        case 'e':
+        case 'E':
+        case 'g':
+        case 'G':
+        {
+            double fv = va_arg_ptr(ap, double);
+            fmt_float_emit(buf, cap, &pos, fv, spec, width, prec, left, pad, plus_sign, space_sign, alt_form);
+            break;
+        }
+        case 'n':
+        {
+            int* np = va_arg_ptr(ap, int*);
+            if (np)
+                *np = (int)pos;
             break;
         }
         case '%':
@@ -773,6 +1091,11 @@ static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
     if (buf && cap > 0)
         buf[pos < cap ? pos : cap - 1] = 0;
     return (int)pos;
+}
+
+static int vfmt(char* buf, size_t cap, const char* fmt, va_list ap)
+{
+    return vfmt_ex(buf, cap, fmt, ap, 0);
 }
 
 __declspec(dllexport) int vsnprintf(char* buf, size_t cap, const char* fmt, va_list ap)
@@ -890,9 +1213,24 @@ typedef struct ucrt_FILE
     int _pad_unget;
 } FILE;
 
-static FILE g_stdin = {-10LL, 0, 0, 0, 0, 0};
-static FILE g_stdout = {-11LL, 0, 0, 0, 0, 0};
-static FILE g_stderr = {-12LL, 0, 0, 0, 0, 0};
+static FILE g_stdin = {0xFFFFFFF6LL, 0, 0, 0, 0, 0};
+static FILE g_stdout = {0xFFFFFFF5LL, 0, 0, 0, 0, 0};
+static FILE g_stderr = {0xFFFFFFF4LL, 0, 0, 0, 0, 0};
+
+static int ucrt_is_std_in(long long h)
+{
+    return h == -10LL || h == 0xFFFFFFF6LL;
+}
+
+static int ucrt_is_std_out(long long h)
+{
+    return h == -11LL || h == 0xFFFFFFF5LL;
+}
+
+static int ucrt_is_std_err(long long h)
+{
+    return h == -12LL || h == 0xFFFFFFF4LL;
+}
 
 /* MSVC exports stdin/stdout/stderr via accessor functions
  * (__acrt_iob_func, _iob_func) and via the symbols
@@ -1171,7 +1509,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, FI
     size_t total = sz * nmemb;
     /* stdout / stderr sentinels — route through SYS_WRITE(fd=1)
      * which the kernel sinks at the serial console. */
-    if (f->handle == -11LL || f->handle == -12LL)
+    if (ucrt_is_std_out(f->handle) || ucrt_is_std_err(f->handle))
     {
         sys_write_bytes((const char*)ptr, total);
         return nmemb;
@@ -2365,22 +2703,22 @@ __declspec(dllexport) void _purecall(void) {}
 static long long ucrt_fd_to_handle(int fd)
 {
     if (fd == 0)
-        return -10LL;
+        return 0xFFFFFFF6LL;
     if (fd == 1)
-        return -11LL;
+        return 0xFFFFFFF5LL;
     if (fd == 2)
-        return -12LL;
+        return 0xFFFFFFF4LL;
     return duetos_is_file_handle((long long)(unsigned int)fd) ? (long long)(unsigned int)fd : -1LL;
 }
 
 __declspec(dllexport) long long _open_osfhandle(long long osfhandle, int flags)
 {
     (void)flags;
-    if (osfhandle == -10LL)
+    if (ucrt_is_std_in(osfhandle))
         return 0;
-    if (osfhandle == -11LL)
+    if (ucrt_is_std_out(osfhandle))
         return 1;
-    if (osfhandle == -12LL)
+    if (ucrt_is_std_err(osfhandle))
         return 2;
     return duetos_is_file_handle(osfhandle) ? (long long)(unsigned int)osfhandle : -1LL;
 }
@@ -2394,11 +2732,11 @@ __declspec(dllexport) int _fileno(FILE* f)
 {
     if (!f)
         return -1;
-    if (f->handle == -10LL)
+    if (ucrt_is_std_in(f->handle))
         return 0;
-    if (f->handle == -11LL)
+    if (ucrt_is_std_out(f->handle))
         return 1;
-    if (f->handle == -12LL)
+    if (ucrt_is_std_err(f->handle))
         return 2;
     return duetos_is_file_handle(f->handle) ? (int)f->handle : -1;
 }
@@ -2862,19 +3200,73 @@ __declspec(dllexport) int __stdio_common_vfprintf(unsigned long long options, FI
 {
     (void)options;
     (void)locale;
-    char buf[1024];
-    int n = vfmt(buf, sizeof(buf), format, arglist);
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, stream);
+    char buf[2048];
+    int n = vfmt_ex(buf, sizeof(buf), format, arglist, 0);
+    if (n < 0)
+        return -1;
+    int emit = (n > (int)sizeof(buf) - 1) ? (int)sizeof(buf) - 1 : n;
+    fwrite(buf, 1, (size_t)emit, stream);
     return n;
 }
 
-/* Down-convert a UTF-16 format string to ASCII on the stack so the
- * narrow vfmt() can consume it. Truncates non-ASCII; fine for the
- * %s/%d/%x startup banner formats. */
+__declspec(dllexport) int __stdio_common_vsprintf(unsigned long long options, char* buffer, size_t count,
+                                                  const char* format, void* locale, va_list arglist)
+{
+    (void)locale;
+    if (!format)
+        return -1;
+    /* UCRT options bits:
+     *   0x02 = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR
+     *   0x04 = _CRT_INTERNAL_PRINTF_LEGACY_WIDE_SPECIFIERS */
+    const int std_snprintf = (options & 2ULL) != 0ULL;
+    if (buffer == (char*)0 || count == 0)
+        return vfmt_ex((char*)0, 0, format, arglist, 0);
+    int n = vfmt_ex(buffer, count, format, arglist, 0);
+    if (n < 0)
+        return -1;
+    if (!std_snprintf && (size_t)n >= count)
+        return -1;
+    return n;
+}
+
+__declspec(dllexport) int __stdio_common_vsprintf_s(unsigned long long options, char* buffer, size_t count,
+                                                    const char* format, void* locale, va_list arglist)
+{
+    if (buffer == (char*)0 || count == 0)
+        return -1;
+    return __stdio_common_vsprintf(options, buffer, count, format, locale, arglist);
+}
+
+__declspec(dllexport) int __stdio_common_vsnprintf_s(unsigned long long options, char* buffer, size_t buffer_count,
+                                                     size_t max_count, const char* format, void* locale,
+                                                     va_list arglist)
+{
+    if (buffer == (char*)0 || buffer_count == 0)
+        return -1;
+    size_t lim = buffer_count;
+    if (max_count != (size_t)-1 && max_count + 1 < lim)
+        lim = max_count + 1;
+    return __stdio_common_vsprintf(options | 2ULL, buffer, lim, format, locale, arglist);
+}
+
+__declspec(dllexport) int __stdio_common_vsscanf(unsigned long long options, const char* buffer, size_t count,
+                                                 const char* format, void* locale, va_list arglist)
+{
+    (void)options;
+    (void)count;
+    (void)locale;
+    if (!buffer || !format)
+        return -1;
+    return vsscanf_impl(buffer, format, arglist);
+}
+
+/* Down-convert a UTF-16 format string to ASCII on the stack so
+ * vfmt_ex(..., wide_fmt=1) can parse format directives while reading
+ * wide %s / %ls arguments as UTF-16LE. */
 static int wfmt_to_narrow(char* out, size_t out_cap, const _ucrt_wchar_t* wfmt)
 {
+    if (!wfmt || out_cap == 0)
+        return 0;
     size_t i = 0;
     for (; wfmt[i] && i + 1 < out_cap; ++i)
         out[i] = (char)(wfmt[i] & 0xFF);
@@ -2882,42 +3274,35 @@ static int wfmt_to_narrow(char* out, size_t out_cap, const _ucrt_wchar_t* wfmt)
     return (int)i;
 }
 
-/* __stdio_common_vfwprintf — wide formatted output to a stream. This
- * is the backend modern UCRT routes fwprintf / vfwprintf / fputws
- * through. ftp.exe prints its interactive "ftp> " prompt via this
- * path; without it the prompt vanished into the catch-all NO-OP and
- * ftp read EOF on an empty stdin and exited. Down-convert the wide
- * format to ASCII (matching the other wide variants here) and emit
- * through the same narrow stream-write path as __stdio_common_vfprintf
- * so the prompt reaches the console. */
+/* __stdio_common_vfwprintf — wide formatted output to a stream. */
 __declspec(dllexport) int __stdio_common_vfwprintf(unsigned long long options, FILE* stream,
                                                    const _ucrt_wchar_t* format, void* locale, va_list arglist)
 {
     (void)options;
     (void)locale;
-    char nfmt[512];
+    char nfmt[1024];
     wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    char buf[1024];
-    int n = vfmt(buf, sizeof(buf), nfmt, arglist);
+    char buf[2048];
+    int n = vfmt_ex(buf, sizeof(buf), nfmt, arglist, 1);
     if (n < 0)
         return -1;
-    if (n > (int)sizeof(buf) - 1)
-        n = (int)sizeof(buf) - 1;
-    fwrite(buf, 1, (size_t)n, stream);
+    int emit = (n > (int)sizeof(buf) - 1) ? (int)sizeof(buf) - 1 : n;
+    fwrite(buf, 1, (size_t)emit, stream);
     return n;
 }
 
 __declspec(dllexport) int __stdio_common_vswprintf(unsigned long long options, _ucrt_wchar_t* buffer, size_t count,
                                                    const _ucrt_wchar_t* format, void* locale, va_list arglist)
 {
-    (void)options;
     (void)locale;
-    if (buffer == (_ucrt_wchar_t*)0 || count == 0)
+    if (!format)
         return -1;
-    char nfmt[512];
+    char nfmt[1024];
     wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    char nbuf[1024];
-    int n = vfmt(nbuf, sizeof(nbuf), nfmt, arglist);
+    if (buffer == (_ucrt_wchar_t*)0 || count == 0)
+        return vfmt_ex((char*)0, 0, nfmt, arglist, 1);
+    char nbuf[2048];
+    int n = vfmt_ex(nbuf, sizeof(nbuf), nfmt, arglist, 1);
     if (n < 0)
         return -1;
     /* Widen the narrow result back into the caller's UTF-16 buffer. */
@@ -2925,13 +3310,30 @@ __declspec(dllexport) int __stdio_common_vswprintf(unsigned long long options, _
     for (; o + 1 < count && nbuf[o] != 0; ++o)
         buffer[o] = (_ucrt_wchar_t)(unsigned char)nbuf[o];
     buffer[o] = 0;
-    return (int)o;
+    const int std_snprintf = (options & 2ULL) != 0ULL;
+    if (!std_snprintf && (size_t)n >= count)
+        return -1;
+    return std_snprintf ? n : (int)o;
 }
 
 __declspec(dllexport) int __stdio_common_vswprintf_s(unsigned long long options, _ucrt_wchar_t* buffer, size_t count,
                                                      const _ucrt_wchar_t* format, void* locale, va_list arglist)
 {
+    if (buffer == (_ucrt_wchar_t*)0 || count == 0)
+        return -1;
     return __stdio_common_vswprintf(options, buffer, count, format, locale, arglist);
+}
+
+__declspec(dllexport) int __stdio_common_vsnwprintf_s(unsigned long long options, _ucrt_wchar_t* buffer,
+                                                      size_t buffer_count, size_t max_count,
+                                                      const _ucrt_wchar_t* format, void* locale, va_list arglist)
+{
+    if (buffer == (_ucrt_wchar_t*)0 || buffer_count == 0)
+        return -1;
+    size_t lim = buffer_count;
+    if (max_count != (size_t)-1 && max_count + 1 < lim)
+        lim = max_count + 1;
+    return __stdio_common_vswprintf(options | 2ULL, buffer, lim, format, locale, arglist);
 }
 
 /* __stdio_common_vswscanf — wide sscanf backend. Down-convert both
@@ -3448,9 +3850,9 @@ __declspec(dllexport) int _vscwprintf(const _ucrt_wchar_t* format, va_list argli
 {
     if (!format)
         return 0;
-    char nfmt[512];
+    char nfmt[1024];
     wfmt_to_narrow(nfmt, sizeof(nfmt), format);
-    return vfmt((char*)0, 0, nfmt, arglist);
+    return vfmt_ex((char*)0, 0, nfmt, arglist, 1);
 }
 
 __declspec(dllexport) int vswprintf_s(_ucrt_wchar_t* buffer, size_t count, const _ucrt_wchar_t* format, va_list arglist)
@@ -4156,4 +4558,637 @@ __declspec(dllexport) double sqrt(double x)
     double r;
     __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
     return r;
+}
+
+/* ------------------------------------------------------------------
+ * Full freestanding IEEE-754 transcendental math + float wrappers
+ * + remaining CPython 3.12 / MSVC UCRT exports.
+ * ------------------------------------------------------------------ */
+
+#include "../common/duet_math_ieee754.h"
+
+__declspec(dllexport) double sin(double x)
+{
+    return duet_m_sin(x);
+}
+__declspec(dllexport) double cos(double x)
+{
+    return duet_m_cos(x);
+}
+__declspec(dllexport) double tan(double x)
+{
+    return duet_m_tan(x);
+}
+__declspec(dllexport) double asin(double x)
+{
+    return duet_m_asin(x);
+}
+__declspec(dllexport) double acos(double x)
+{
+    return duet_m_acos(x);
+}
+__declspec(dllexport) double atan(double x)
+{
+    return duet_m_atan(x);
+}
+__declspec(dllexport) double atan2(double y, double x)
+{
+    return duet_m_atan2(y, x);
+}
+__declspec(dllexport) double sinh(double x)
+{
+    return duet_m_sinh(x);
+}
+__declspec(dllexport) double cosh(double x)
+{
+    return duet_m_cosh(x);
+}
+__declspec(dllexport) double tanh(double x)
+{
+    return duet_m_tanh(x);
+}
+__declspec(dllexport) double asinh(double x)
+{
+    return duet_m_asinh(x);
+}
+__declspec(dllexport) double acosh(double x)
+{
+    return duet_m_acosh(x);
+}
+__declspec(dllexport) double atanh(double x)
+{
+    return duet_m_atanh(x);
+}
+__declspec(dllexport) double exp(double x)
+{
+    return duet_m_exp(x);
+}
+__declspec(dllexport) double exp2(double x)
+{
+    return duet_m_exp2(x);
+}
+__declspec(dllexport) double expm1(double x)
+{
+    return duet_m_expm1(x);
+}
+__declspec(dllexport) double log(double x)
+{
+    return duet_m_log(x);
+}
+__declspec(dllexport) double log2(double x)
+{
+    return duet_m_log2(x);
+}
+__declspec(dllexport) double log10(double x)
+{
+    return duet_m_log10(x);
+}
+__declspec(dllexport) double log1p(double x)
+{
+    return duet_m_log1p(x);
+}
+__declspec(dllexport) double pow(double x, double y)
+{
+    return duet_m_pow(x, y);
+}
+__declspec(dllexport) double hypot(double x, double y)
+{
+    return duet_m_hypot(x, y);
+}
+__declspec(dllexport) double cbrt(double x)
+{
+    return duet_m_cbrt(x);
+}
+__declspec(dllexport) double erf(double x)
+{
+    return duet_m_erf(x);
+}
+__declspec(dllexport) double erfc(double x)
+{
+    return duet_m_erfc(x);
+}
+__declspec(dllexport) double fma(double x, double y, double z)
+{
+    return duet_m_fma(x, y, z);
+}
+__declspec(dllexport) double nextafter(double x, double y)
+{
+    return duet_m_nextafter(x, y);
+}
+__declspec(dllexport) double trunc(double x)
+{
+    return duet_m_trunc(x);
+}
+__declspec(dllexport) double rint(double x)
+{
+    return duet_m_rint(x);
+}
+__declspec(dllexport) double nearbyint(double x)
+{
+    return duet_m_rint(x);
+}
+
+__declspec(dllexport) short _dclass(double x)
+{
+    return duet_m_dclass(x);
+}
+__declspec(dllexport) short _fdclass(float x)
+{
+    return duet_m_fdclass(x);
+}
+__declspec(dllexport) int _dsign(double x)
+{
+    return duet_m_dsign(x);
+}
+__declspec(dllexport) int _fdsign(float x)
+{
+    return duet_m_fdsign(x);
+}
+
+__declspec(dllexport) float sinf(float x)
+{
+    return (float)duet_m_sin((double)x);
+}
+__declspec(dllexport) float cosf(float x)
+{
+    return (float)duet_m_cos((double)x);
+}
+__declspec(dllexport) float tanf(float x)
+{
+    return (float)duet_m_tan((double)x);
+}
+__declspec(dllexport) float asinf(float x)
+{
+    return (float)duet_m_asin((double)x);
+}
+__declspec(dllexport) float acosf(float x)
+{
+    return (float)duet_m_acos((double)x);
+}
+__declspec(dllexport) float atanf(float x)
+{
+    return (float)duet_m_atan((double)x);
+}
+__declspec(dllexport) float atan2f(float y, float x)
+{
+    return (float)duet_m_atan2((double)y, (double)x);
+}
+__declspec(dllexport) float sinhf(float x)
+{
+    return (float)duet_m_sinh((double)x);
+}
+__declspec(dllexport) float coshf(float x)
+{
+    return (float)duet_m_cosh((double)x);
+}
+__declspec(dllexport) float tanhf(float x)
+{
+    return (float)duet_m_tanh((double)x);
+}
+__declspec(dllexport) float expf(float x)
+{
+    return (float)duet_m_exp((double)x);
+}
+__declspec(dllexport) float exp2f(float x)
+{
+    return (float)duet_m_exp2((double)x);
+}
+__declspec(dllexport) float logf(float x)
+{
+    return (float)duet_m_log((double)x);
+}
+__declspec(dllexport) float log2f(float x)
+{
+    return (float)duet_m_log2((double)x);
+}
+__declspec(dllexport) float log10f(float x)
+{
+    return (float)duet_m_log10((double)x);
+}
+__declspec(dllexport) float powf(float x, float y)
+{
+    return (float)duet_m_pow((double)x, (double)y);
+}
+__declspec(dllexport) float hypotf(float x, float y)
+{
+    return (float)duet_m_hypot((double)x, (double)y);
+}
+__declspec(dllexport) float sqrtf(float x)
+{
+    return (float)duet_m_sqrt((double)x);
+}
+__declspec(dllexport) float fabsf(float x)
+{
+    return (float)duet_m_fabs((double)x);
+}
+__declspec(dllexport) float floorf(float x)
+{
+    return (float)duet_m_floor((double)x);
+}
+__declspec(dllexport) float ceilf(float x)
+{
+    return (float)duet_m_ceil((double)x);
+}
+__declspec(dllexport) float roundf(float x)
+{
+    return (float)duet_m_round((double)x);
+}
+__declspec(dllexport) float truncf(float x)
+{
+    return (float)duet_m_trunc((double)x);
+}
+__declspec(dllexport) float fmodf(float x, float y)
+{
+    return (float)duet_m_fmod((double)x, (double)y);
+}
+__declspec(dllexport) float copysignf(float x, float y)
+{
+    return (float)duet_m_copysign((double)x, (double)y);
+}
+__declspec(dllexport) float cbrtf(float x)
+{
+    return (float)duet_m_cbrt((double)x);
+}
+__declspec(dllexport) float fmaf(float x, float y, float z)
+{
+    return (float)duet_m_fma((double)x, (double)y, (double)z);
+}
+
+__declspec(dllexport) UCRT_NORETURN void abort(void)
+{
+    __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)3));
+    DUET_USER_TRAP_UNREACHABLE();
+}
+
+__declspec(dllexport) _ucrt_wchar_t* _wgetenv(const _ucrt_wchar_t* name)
+{
+    if (!name)
+        return (_ucrt_wchar_t*)0;
+    char narrow[UCRT_ENV_NAME_MAX];
+    int i = 0;
+    while (name[i] && i + 1 < UCRT_ENV_NAME_MAX)
+    {
+        narrow[i] = (char)(name[i] & 0xFF);
+        ++i;
+    }
+    narrow[i] = 0;
+    const char* val = getenv(narrow);
+    if (!val)
+        return (_ucrt_wchar_t*)0;
+    static _ucrt_wchar_t wbufs[4][UCRT_ENV_VAL_MAX];
+    static int wslot = 0;
+    _ucrt_wchar_t* out = wbufs[wslot];
+    wslot = (wslot + 1) & 3;
+    int j = 0;
+    while (val[j] && j + 1 < UCRT_ENV_VAL_MAX)
+    {
+        out[j] = (_ucrt_wchar_t)(unsigned char)val[j];
+        ++j;
+    }
+    out[j] = 0;
+    return out;
+}
+
+__declspec(dllexport) long wcstol(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (_ucrt_wchar_t*)0;
+        return 0;
+    }
+    const _ucrt_wchar_t* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    if (base == 0)
+    {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        {
+            p += 2;
+            base = 16;
+        }
+        else if (p[0] == '0')
+        {
+            ++p;
+            base = 8;
+        }
+        else
+            base = 10;
+    }
+    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    long v = 0;
+    int dv;
+    while (*p < 0x80u && (dv = digit_value((int)*p, base)) >= 0)
+    {
+        v = v * base + dv;
+        ++p;
+    }
+    if (endptr)
+        *endptr = (_ucrt_wchar_t*)p;
+    return neg ? -v : v;
+}
+
+__declspec(dllexport) unsigned long wcstoul(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    return (unsigned long)wcstol(s, endptr, base);
+}
+
+__declspec(dllexport) long long wcstoll(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (_ucrt_wchar_t*)0;
+        return 0;
+    }
+    const _ucrt_wchar_t* p = s;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == '\f' || *p == '\v')
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    if (base == 0)
+    {
+        if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        {
+            p += 2;
+            base = 16;
+        }
+        else if (p[0] == '0')
+        {
+            ++p;
+            base = 8;
+        }
+        else
+            base = 10;
+    }
+    else if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+        p += 2;
+    long long v = 0;
+    int dv;
+    while (*p < 0x80u && (dv = digit_value((int)*p, base)) >= 0)
+    {
+        v = v * base + dv;
+        ++p;
+    }
+    if (endptr)
+        *endptr = (_ucrt_wchar_t*)p;
+    return neg ? -v : v;
+}
+
+__declspec(dllexport) unsigned long long wcstoull(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr, int base)
+{
+    return (unsigned long long)wcstoll(s, endptr, base);
+}
+
+__declspec(dllexport) double strtod(const char* s, char** endptr)
+{
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (char*)0;
+        return 0.0;
+    }
+    const char* p = s;
+    while (is_space((unsigned char)*p))
+        ++p;
+    int neg = 0;
+    if (*p == '-')
+    {
+        neg = 1;
+        ++p;
+    }
+    else if (*p == '+')
+        ++p;
+    double val = 0.0;
+    int any = 0;
+    while (*p >= '0' && *p <= '9')
+    {
+        val = val * 10.0 + (double)(*p - '0');
+        ++p;
+        any = 1;
+    }
+    if (*p == '.')
+    {
+        ++p;
+        double frac = 0.1;
+        while (*p >= '0' && *p <= '9')
+        {
+            val += (double)(*p - '0') * frac;
+            frac *= 0.1;
+            ++p;
+            any = 1;
+        }
+    }
+    if (!any)
+    {
+        if (endptr)
+            *endptr = (char*)s;
+        return 0.0;
+    }
+    if (*p == 'e' || *p == 'E')
+    {
+        const char* ep = p + 1;
+        int eneg = 0;
+        if (*ep == '-')
+        {
+            eneg = 1;
+            ++ep;
+        }
+        else if (*ep == '+')
+            ++ep;
+        int eval = 0;
+        int eany = 0;
+        while (*ep >= '0' && *ep <= '9')
+        {
+            if (eval < 400)
+                eval = eval * 10 + (*ep - '0');
+            ++ep;
+            eany = 1;
+        }
+        if (eany)
+        {
+            p = ep;
+            if (eval > 0)
+                val *= duet_m_pow(10.0, eneg ? -(double)eval : (double)eval);
+        }
+    }
+    if (endptr)
+        *endptr = (char*)p;
+    return neg ? -val : val;
+}
+
+__declspec(dllexport) float strtof(const char* s, char** endptr)
+{
+    return (float)strtod(s, endptr);
+}
+
+__declspec(dllexport) double wcstod(const _ucrt_wchar_t* s, _ucrt_wchar_t** endptr)
+{
+    if (!s)
+    {
+        if (endptr)
+            *endptr = (_ucrt_wchar_t*)0;
+        return 0.0;
+    }
+    char narrow[128];
+    int i = 0;
+    while (s[i] && i + 1 < (int)sizeof(narrow))
+    {
+        narrow[i] = (s[i] < 0x80u) ? (char)s[i] : ' ';
+        ++i;
+    }
+    narrow[i] = 0;
+    char* nend = (char*)0;
+    double r = strtod(narrow, &nend);
+    if (endptr)
+        *endptr = (_ucrt_wchar_t*)(s + (nend ? (size_t)(nend - narrow) : 0));
+    return r;
+}
+
+__declspec(dllexport) int wcscpy_s(_ucrt_wchar_t* dst, size_t dst_cap, const _ucrt_wchar_t* src)
+{
+    if (!dst || dst_cap == 0 || !src)
+        return 22; /* EINVAL */
+    size_t i = 0;
+    while (src[i])
+    {
+        if (i + 1 >= dst_cap)
+        {
+            dst[0] = 0;
+            return 34; /* ERANGE */
+        }
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) int isxdigit(int c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+__declspec(dllexport) int iscntrl(int c)
+{
+    return (c >= 0 && c < 0x20) || c == 0x7F;
+}
+
+__declspec(dllexport) int isgraph(int c)
+{
+    return c > 0x20 && c < 0x7F;
+}
+
+__declspec(dllexport) int ispunct(int c)
+{
+    return isgraph(c) && !isalnum(c);
+}
+
+__declspec(dllexport) int isupper(int c)
+{
+    return c >= 'A' && c <= 'Z';
+}
+
+__declspec(dllexport) int islower(int c)
+{
+    return c >= 'a' && c <= 'z';
+}
+
+__declspec(dllexport) size_t strspn(const char* s, const char* accept)
+{
+    if (!s || !accept)
+        return 0;
+    size_t n = 0;
+    while (s[n])
+    {
+        int found = 0;
+        for (size_t j = 0; accept[j]; ++j)
+        {
+            if (s[n] == accept[j])
+            {
+                found = 1;
+                break;
+            }
+        }
+        if (!found)
+            break;
+        ++n;
+    }
+    return n;
+}
+
+__declspec(dllexport) int strerror_s(char* buf, size_t bufsz, int errnum)
+{
+    if (!buf || bufsz == 0)
+        return 22;
+    const char* msg = strerror(errnum);
+    if (!msg)
+        msg = "Unknown error";
+    size_t i = 0;
+    while (msg[i] && i + 1 < bufsz)
+    {
+        buf[i] = msg[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) void _tzset(void)
+{
+    g_daylight_val = 0;
+    g_timezone_val = 0;
+}
+
+__declspec(dllexport) long clock(void)
+{
+    const unsigned long long ms = *(const volatile unsigned long long*)(uintptr_t)0x7FFE0320ULL;
+    return (long)(ms & 0x7FFFFFFFULL);
+}
+
+__declspec(dllexport) int _chsize_s(int fd, long long size)
+{
+    if (size < 0)
+    {
+        g_errno = 22; /* EINVAL */
+        return 22;
+    }
+    long long h = ucrt_fd_to_handle(fd);
+    if (!duetos_is_file_handle(h))
+    {
+        g_errno = 9; /* EBADF */
+        return 9;
+    }
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                       "D"(h), "S"(size)
+                     : "memory");
+    if (rv != 0)
+    {
+        g_errno = 13; /* EACCES */
+        return 13;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _chsize(int fd, long size)
+{
+    return _chsize_s(fd, (long long)size) == 0 ? 0 : -1;
 }

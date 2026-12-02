@@ -33,6 +33,7 @@ void DoFileClose(arch::TrapFrame* frame);
 void DoFileSeek(arch::TrapFrame* frame);
 void DoFileFstat(arch::TrapFrame* frame);
 void DoFileWrite(arch::TrapFrame* frame);
+void DoFileTruncate(arch::TrapFrame* frame);
 void DoFileCreate(arch::TrapFrame* frame);
 void DoFileUnlink(arch::TrapFrame* frame);
 void DoFileRename(arch::TrapFrame* frame);

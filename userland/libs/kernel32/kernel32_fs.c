@@ -446,10 +446,14 @@ static void NormalizePathW(const wchar_t16* in, char* out, unsigned long out_cap
     }
     out[ci] = '\0';
     /* Reuse the A-variant glob extract by copying through. */
-    char tmp[64];
-    __builtin_memset(tmp, 0, sizeof(tmp));
-    NormalizePathA(out, tmp, sizeof(tmp), pattern_out, pat_cap);
-    __builtin_memcpy(out, tmp, sizeof(tmp));
+    char tmp[256];
+    const unsigned long use_cap = (out_cap < sizeof(tmp)) ? out_cap : sizeof(tmp);
+    for (unsigned long k = 0; k < use_cap; ++k)
+        tmp[k] = 0;
+    NormalizePathA(out, tmp, use_cap, pattern_out, pat_cap);
+    for (unsigned long k = 0; k < use_cap; ++k)
+        out[k] = tmp[k];
+    out[use_cap - 1] = '\0';
 }
 
 /* Case-insensitive Win32 glob matcher. Honours '*' (match any
@@ -625,29 +629,35 @@ static long long FindWalkUntilMatch(long long h, const char* pattern, struct Win
     }
 }
 
-static long long FindOpenFirstMatch(char* kpath, char* pattern, unsigned long pat_cap,
+static int FindPathIsRoot(const char* p)
+{
+    if (p == (const char*)0 || p[0] != '/')
+        return 0;
+    if (p[1] == '\0')
+        return 1;
+    if (p[1] == 'd' && p[2] == 'i' && p[3] == 's' && p[4] == 'k' && p[5] == '/' && p[6] >= '0' && p[6] <= '9')
+    {
+        int i = 6;
+        while (p[i] >= '0' && p[i] <= '9')
+            ++i;
+        if (p[i] == '\0')
+            return 1;
+    }
+    return 0;
+}
+
+static long long FindOpenFirstMatch(char* kpath, unsigned long kpath_cap, char* pattern, unsigned long pat_cap,
                                     struct Win32DirEntryReport_t* out_entry)
 {
-    long long h = DirOpenSyscall(kpath);
-    if (h < 0 && kpath[0] != '/' && !kernel32_path_has_dotdot(kpath))
+    /* Win32 FindFirstFile without a wildcard (e.g. "X:\\Lib\\encodings")
+     * queries the entry itself inside its parent directory, NOT the
+     * children inside that directory. Calling DirOpenSyscall on a target
+     * directory directly would return its first child (e.g. __init__.py
+     * with FILE_ATTRIBUTE_ARCHIVE), breaking CPython os.stat / _path_isdir. */
+    if (pattern[0] == '\0' && !kernel32_path_has_dotdot(kpath))
     {
-        int len = 0;
-        while (kpath[len] != '\0')
-            ++len;
-        char disk0_buf[64];
-        int dlen = kernel32_make_disk0_fallback(kpath, len, disk0_buf, (int)sizeof(disk0_buf));
-        if (dlen > 0)
-        {
-            h = DirOpenSyscall(disk0_buf);
-            if (h >= 0)
-            {
-                for (int i = 0; i <= dlen; ++i)
-                    kpath[i] = disk0_buf[i];
-            }
-        }
-    }
-    if (h < 0 && pattern[0] == '\0' && !kernel32_path_has_dotdot(kpath))
-    {
+        if (FindPathIsRoot(kpath))
+            return -1;
         int last_sep = -1;
         for (int i = 0; kpath[i] != '\0'; ++i)
         {
@@ -662,7 +672,25 @@ static long long FindOpenFirstMatch(char* kpath, char* pattern, unsigned long pa
                 pattern[pi] = tail[pi];
             pattern[pi] = '\0';
             kpath[last_sep == 0 ? 1 : last_sep] = '\0';
-            h = DirOpenSyscall(kpath);
+        }
+    }
+
+    long long h = DirOpenSyscall(kpath);
+    if (h < 0 && kpath[0] != '/' && !kernel32_path_has_dotdot(kpath))
+    {
+        int len = 0;
+        while (kpath[len] != '\0')
+            ++len;
+        char disk0_buf[256];
+        int dlen = kernel32_make_disk0_fallback(kpath, len, disk0_buf, (int)sizeof(disk0_buf));
+        if (dlen > 0 && (unsigned long)(dlen + 1) <= kpath_cap)
+        {
+            h = DirOpenSyscall(disk0_buf);
+            if (h >= 0)
+            {
+                for (int i = 0; i <= dlen; ++i)
+                    kpath[i] = disk0_buf[i];
+            }
         }
     }
     if (h < 0)
@@ -683,13 +711,13 @@ __declspec(dllexport) HANDLE FindFirstFileA(const char* path, void* find_data)
         SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)(long long)-1;
     }
-    char kpath[64];
+    char kpath[256];
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
     NormalizePathA(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
     struct Win32DirEntryReport_t r;
-    long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
+    long long h = FindOpenFirstMatch(kpath, sizeof(kpath), pattern, sizeof(pattern), &r);
     if (h < 0)
     {
         SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
@@ -707,13 +735,13 @@ __declspec(dllexport) HANDLE FindFirstFileW(const wchar_t16* path, void* find_da
         SetLastError(87u /* ERROR_INVALID_PARAMETER */);
         return (HANDLE)(long long)-1;
     }
-    char kpath[64];
+    char kpath[256];
     char pattern[64];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
     NormalizePathW(path, kpath, sizeof(kpath), pattern, sizeof(pattern));
     struct Win32DirEntryReport_t r;
-    long long h = FindOpenFirstMatch(kpath, pattern, sizeof(pattern), &r);
+    long long h = FindOpenFirstMatch(kpath, sizeof(kpath), pattern, sizeof(pattern), &r);
     if (h < 0)
     {
         SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
@@ -892,6 +920,35 @@ struct ProcessSpawnStdio_t
     unsigned long long stderr_handle;
 };
 
+struct ProcessSpawnThreadOut_t
+{
+    unsigned long long thread_handle;
+    unsigned long long thread_id;
+};
+
+static char g_win32_cwd[260];
+static int g_win32_cwd_init = 0;
+
+static void win32_cwd_ensure_init(void)
+{
+    if (g_win32_cwd_init)
+        return;
+    g_win32_cwd_init = 1;
+    const char* env_cwd = (const char*)(unsigned long long)(0x65000000ULL + 0x580ULL);
+    if (env_cwd[0] != '\0')
+    {
+        int i = 0;
+        for (; i < 127 && env_cwd[i] != '\0'; ++i)
+            g_win32_cwd[i] = env_cwd[i];
+        g_win32_cwd[i] = '\0';
+        return;
+    }
+    g_win32_cwd[0] = 'X';
+    g_win32_cwd[1] = ':';
+    g_win32_cwd[2] = '\\';
+    g_win32_cwd[3] = '\0';
+}
+
 static void win32_extract_stdio_bundle(const void* lpStartupInfo, BOOL bInheritHandles, struct ProcessSpawnStdio_t* out,
                                        int* have_bundle)
 {
@@ -925,13 +982,11 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
 {
     (void)lpProcessAttributes;
     (void)lpThreadAttributes;
-    (void)dwCreationFlags;
     (void)lpEnvironment;
-    (void)lpCurrentDirectory;
-    char executable[128];
+    char executable[256];
     if (!Win32ExtractCreateProcessExecutableA(lpApplicationName, lpCommandLine, executable, sizeof(executable)))
         return 0;
-    char path[128];
+    char path[256];
     if (!NormalizePathA(executable, path, sizeof(path), (char*)0, 0) || path[0] == '\0')
         return 0;
 
@@ -939,17 +994,32 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     int have_bundle = 0;
     win32_extract_stdio_bundle(lpStartupInfo, bInheritHandles, &bundle, &have_bundle);
 
+    win32_cwd_ensure_init();
+    const char* cwd_ptr =
+        (lpCurrentDirectory != (const char*)0 && lpCurrentDirectory[0] != '\0') ? lpCurrentDirectory : g_win32_cwd;
+
     long long has_cmdline = (lpCommandLine != (char*)0 && lpCommandLine[0] != '\0') ? 1LL : 0LL;
     long long cmdline_arg = has_cmdline ? (long long)lpCommandLine : 0LL;
+    long long create_suspended = (dwCreationFlags & 0x00000004u) ? 2LL : 0LL;
+    long long has_cwd = (cwd_ptr != (const char*)0 && cwd_ptr[0] != '\0') ? 4LL : 0LL;
+    long long want_thread = (lpProcessInformation != (void*)0) ? 8LL : 0LL;
+    long long spawn_flags = has_cmdline | create_suspended | has_cwd | want_thread;
+
+    struct ProcessSpawnThreadOut_t thread_out;
+    thread_out.thread_handle = 0;
+    thread_out.thread_id = 0;
 
     long long pid;
-    if (have_bundle)
+    if (have_bundle || create_suspended || has_cwd || want_thread)
     {
         register long long r10_reg __asm__("r10") = cmdline_arg;
+        register long long r8_reg __asm__("r8") = has_cwd ? (long long)cwd_ptr : 0LL;
+        register long long r9_reg __asm__("r9") = want_thread ? (long long)&thread_out : 0LL;
         __asm__ volatile("int $0x80"
                          : "=a"(pid)
                          : "a"((long long)190), /* SYS_PROCESS_SPAWN_EX */
-                           "D"((long long)path), "S"(has_cmdline), "d"((long long)&bundle), "r"(r10_reg)
+                           "D"((long long)path), "S"(spawn_flags), "d"(have_bundle ? (long long)&bundle : 0LL),
+                           "r"(r10_reg), "r"(r8_reg), "r"(r9_reg)
                          : "memory");
     }
     else
@@ -966,9 +1036,9 @@ __declspec(dllexport) BOOL CreateProcessA(const char* lpApplicationName, char* l
     {
         struct ProcessInformation_t* pi = (struct ProcessInformation_t*)lpProcessInformation;
         pi->hProcess = (HANDLE)(long long)pid;
-        pi->hThread = (HANDLE)0;
+        pi->hThread = (HANDLE)(unsigned long long)thread_out.thread_handle;
         pi->dwProcessId = (DWORD)pid;
-        pi->dwThreadId = (DWORD)pid; // single-thread process; tid == pid
+        pi->dwThreadId = (DWORD)(thread_out.thread_id != 0 ? thread_out.thread_id : (unsigned long long)pid);
     }
     return 1;
 }
@@ -979,11 +1049,7 @@ __declspec(dllexport) BOOL CreateProcessW(const wchar_t16* lpApplicationName, wc
                                           const wchar_t16* lpCurrentDirectory, void* lpStartupInfo,
                                           void* lpProcessInformation)
 {
-    (void)lpCurrentDirectory;
-    /* The v0 spawn ABI accepts an ASCII executable path only. Parse the
-     * module token without truncation; trailing arguments remain unsupported
-     * until that ABI carries a full command line. */
-    char path[128];
+    char path[256];
     if (!Win32ExtractCreateProcessExecutableW((const unsigned short*)lpApplicationName,
                                               (const unsigned short*)lpCommandLine, path, sizeof(path)))
         return 0;
@@ -996,9 +1062,18 @@ __declspec(dllexport) BOOL CreateProcessW(const wchar_t16* lpApplicationName, wc
             cmdline[i] = (char)(lpCommandLine[i] <= 0x7Fu ? lpCommandLine[i] : '?');
         cmdline[i] = '\0';
     }
+    char cwd[128];
+    cwd[0] = '\0';
+    if (lpCurrentDirectory != (const wchar_t16*)0)
+    {
+        int i = 0;
+        for (; i < 127 && lpCurrentDirectory[i] != 0; ++i)
+            cwd[i] = (char)(lpCurrentDirectory[i] <= 0x7Fu ? lpCurrentDirectory[i] : '?');
+        cwd[i] = '\0';
+    }
     return CreateProcessA(path, cmdline[0] != '\0' ? cmdline : (char*)0, lpProcessAttributes, lpThreadAttributes,
-                          bInheritHandles, dwCreationFlags, lpEnvironment, (const char*)0, lpStartupInfo,
-                          lpProcessInformation);
+                          bInheritHandles, dwCreationFlags, lpEnvironment, cwd[0] != '\0' ? cwd : (const char*)0,
+                          lpStartupInfo, lpProcessInformation);
 }
 
 __declspec(dllexport) BOOL CopyFileA(const char* src, const char* dst, BOOL fail_if_exists)
@@ -1598,43 +1673,60 @@ __declspec(dllexport) UINT GetTempFileNameW(const wchar_t16* dir, const wchar_t1
 
 __declspec(dllexport) DWORD GetCurrentDirectoryA(DWORD cb, char* out)
 {
-    /* "X:\" sentinel — see GetCurrentDirectoryW for rationale. */
-    static const char dir[] = "X:\\";
-    DWORD want = sizeof(dir);
+    win32_cwd_ensure_init();
+    DWORD len = 0;
+    while (g_win32_cwd[len] != '\0')
+        ++len;
+    DWORD want = len + 1;
     if (!out || cb < want)
         return want;
     for (DWORD i = 0; i < want; ++i)
-        out[i] = dir[i];
-    return want - 1;
+        out[i] = g_win32_cwd[i];
+    return len;
 }
 
 __declspec(dllexport) DWORD GetCurrentDirectoryW(DWORD cb, wchar_t16* out)
 {
-    /* "X:\" matches the v0 sentinel returned by the kernel
-     * thunk-table fallback for GetModuleFileNameW and is what
-     * userland/apps/hello_winapi probes for. The drive letter is
-     * deliberately not "C:" because DuetOS doesn't have a real
-     * drive-letter namespace; "X:" makes it visually distinct
-     * from a Windows-shaped path and signals "v0 placeholder". */
-    static const char dir[] = "X:\\";
-    DWORD want = (DWORD)sizeof(dir);
+    win32_cwd_ensure_init();
+    DWORD len = 0;
+    while (g_win32_cwd[len] != '\0')
+        ++len;
+    DWORD want = len + 1;
     if (!out || cb < want)
         return want;
     for (DWORD i = 0; i < want; ++i)
-        out[i] = (wchar_t16)(unsigned char)dir[i];
-    return want - 1;
+        out[i] = (wchar_t16)(unsigned char)g_win32_cwd[i];
+    return len;
 }
 
 __declspec(dllexport) BOOL SetCurrentDirectoryA(const char* path)
 {
-    (void)path;
+    if (path == (const char*)0 || path[0] == '\0')
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    win32_cwd_ensure_init();
+    int i = 0;
+    for (; i < 258 && path[i] != '\0'; ++i)
+        g_win32_cwd[i] = (path[i] == '/') ? '\\' : path[i];
+    g_win32_cwd[i] = '\0';
     return 1;
 }
 
 __declspec(dllexport) BOOL SetCurrentDirectoryW(const wchar_t16* path)
 {
-    (void)path;
-    return 1;
+    if (path == (const wchar_t16*)0 || path[0] == 0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    char abuf[260];
+    int i = 0;
+    for (; i < 258 && path[i] != 0; ++i)
+        abuf[i] = (char)(path[i] <= 0x7Fu ? path[i] : '?');
+    abuf[i] = '\0';
+    return SetCurrentDirectoryA(abuf);
 }
 
 /* GetFullPathNameA — A variant of GetFullPathNameW. Same logic

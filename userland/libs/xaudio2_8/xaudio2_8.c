@@ -29,12 +29,26 @@ static const DxGuid kIID_IXAudio2 = {0x60d8dac8, 0x5aa1, 0x4e8e, {0xb5, 0x97, 0x
 
 #define VOICE_VTBL_SLOTS 21
 
+static long long xa2_audio_write(const void* pcm, UINT byte_len)
+{
+    if (!pcm || byte_len == 0)
+        return 0;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)210 /* SYS_AUDIO_WRITE */), "D"((long long)pcm), "S"((long long)byte_len)
+                     : "memory");
+    return rv;
+}
+
 typedef struct VoiceImpl
 {
     void* const* lpVtbl;
     UINT kind; /* 0=source, 1=submix, 2=mastering */
     float volume;
     UINT sample_rate;
+    UINT block_align;
+    unsigned long long samples_played;
 } VoiceImpl;
 
 static void voice_GetVoiceDetails(VoiceImpl* self, void* details)
@@ -86,10 +100,19 @@ static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
 }
 static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, const void* wma)
 {
-    (void)self;
-    (void)buffer;
     (void)wma;
-    /* Audio dropped — no playback path yet. */
+    if (!buffer)
+        return DX_E_POINTER;
+    /* XAUDIO2_BUFFER (x64): +0 UINT Flags, +4 UINT AudioBytes, +8 const BYTE* pAudioData */
+    const BYTE* b = (const BYTE*)buffer;
+    UINT audio_bytes = *(const UINT*)(b + 4);
+    const void* audio_data = *(const void* const*)(b + 8);
+    if (audio_data && audio_bytes > 0)
+    {
+        (void)xa2_audio_write(audio_data, audio_bytes);
+        UINT align = self->block_align ? self->block_align : 4u;
+        self->samples_played += (unsigned long long)(audio_bytes / align);
+    }
     return DX_S_OK;
 }
 static HRESULT source_FlushSourceBuffers(VoiceImpl* self)
@@ -99,10 +122,13 @@ static HRESULT source_FlushSourceBuffers(VoiceImpl* self)
 }
 static void source_GetState(VoiceImpl* self, void* state, UINT flags)
 {
-    (void)self;
     (void)flags;
     if (state)
-        dx_memzero(state, 24); /* XAUDIO2_VOICE_STATE */
+    {
+        /* XAUDIO2_VOICE_STATE (x64): +0 void* pCurrentBufferContext, +8 UINT BuffersQueued, +16 UINT64 SamplesPlayed */
+        dx_memzero(state, 24);
+        *(unsigned long long*)((BYTE*)state + 16) = self->samples_played;
+    }
 }
 
 static void* g_source_vtbl[SOURCE_VTBL_SLOTS];

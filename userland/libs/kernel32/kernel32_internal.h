@@ -105,3 +105,33 @@ __declspec(dllexport) BOOL VirtualProtect(void* lpAddress, SIZE_T dwSize, DWORD 
 int kernel32_path_has_dotdot(const char* s);
 int kernel32_make_disk0_fallback(const char* path, int path_len, char* out, int out_cap);
 int kernel32_collapse_dot_segments(char* path);
+
+/* Std-handle and file-handle predicates shared across kernel32 TUs.
+ * Accept both zero-extended (GetStdHandle: 0x00000000FFFFFFF4..6) and
+ * sign-extended (CRT / (HANDLE)-11: 0xFFFFFFFFFFFFFFF4..6) sentinels. */
+static inline int kernel32_is_std_in_raw(unsigned long long raw)
+{
+    return raw == 0x00000000FFFFFFF6ULL || raw == 0xFFFFFFFFFFFFFFF6ULL;
+}
+
+static inline int kernel32_is_std_out_raw(unsigned long long raw)
+{
+    return raw == 0x00000000FFFFFFF5ULL || raw == 0xFFFFFFFFFFFFFFF5ULL;
+}
+
+static inline int kernel32_is_std_err_raw(unsigned long long raw)
+{
+    return raw == 0x00000000FFFFFFF4ULL || raw == 0xFFFFFFFFFFFFFFF4ULL;
+}
+
+static inline int kernel32_is_std_handle_raw(unsigned long long raw)
+{
+    return kernel32_is_std_in_raw(raw) || kernel32_is_std_out_raw(raw) || kernel32_is_std_err_raw(raw);
+}
+
+static inline int kernel32_is_file_handle_raw(unsigned long long raw)
+{
+    const unsigned long long tag = raw & 0xFFFULL;
+    const unsigned long long generation = raw >> 12;
+    return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0x100ULL && tag < 0x110ULL;
+}

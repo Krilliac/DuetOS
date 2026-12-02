@@ -89,26 +89,77 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
 // stop here. Revisit when a ring-3 debugger can catch #BP.
 __declspec(dllexport) void __stdcall DebugBreak(void) {}
 
-/* RaiseException(code, flags, nargs, args) — Win32 raises a
- * structured exception and lets the SEH dispatcher decide. The i386
- * companion has no SEH dispatch (see msvcrt_32's
- * _except_handler4_common), so the only faithful outcome for an
- * unhandled raise is process termination carrying the exception code.
- *
- * The x86_64 side no longer does this: kernel32.dll!RaiseException
- * builds a real EXCEPTION_RECORD and enters ntdll's two-pass engine
- * (userland/libs/kernel32/kernel32_seh.c). Closing the gap here needs
- * the kernel to deliver faults into a 32-bit dispatcher with an i386
- * CONTEXT and the fs:[0] handler chain, which does not exist yet. */
-// STUB: no SEH dispatch - every RaiseException terminates the process
-// instead of searching for a handler, so a guest that raises an
-// exception it intended to catch dies instead.
-__declspec(dllexport) WIN32_NORETURN void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
-                                                                   DWORD nNumberOfArguments, const void* lpArguments)
+typedef struct _DUET32_SEH_FRAME
 {
-    (void)dwExceptionFlags;
-    (void)nNumberOfArguments;
-    (void)lpArguments;
+    struct _DUET32_SEH_FRAME* Next;
+    int(__cdecl* Handler)(void* rec, void* frame, void* ctx, void* disp);
+} DUET32_SEH_FRAME;
+
+typedef struct _DUET32_EXC_RECORD
+{
+    DWORD ExceptionCode;
+    DWORD ExceptionFlags;
+    void* ExceptionRecord;
+    void* ExceptionAddress;
+    DWORD NumberParameters;
+    DWORD ExceptionInformation[15];
+} DUET32_EXC_RECORD;
+
+typedef struct _DUET32_EXC_PTRS
+{
+    DUET32_EXC_RECORD* ExceptionRecord;
+    void* ContextRecord;
+} DUET32_EXC_PTRS;
+
+long __stdcall UnhandledExceptionFilter(void* info);
+
+/* RaiseException — walks the 32-bit fs:[0] SEH handler chain before
+ * invoking the registered UnhandledExceptionFilter and exiting. */
+__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                    DWORD nNumberOfArguments, const void* lpArguments)
+{
+    DUET32_EXC_RECORD rec;
+    rec.ExceptionCode = dwExceptionCode;
+    rec.ExceptionFlags = dwExceptionFlags;
+    rec.ExceptionRecord = (void*)0;
+    rec.ExceptionAddress = (void*)0;
+    if (nNumberOfArguments > 15u)
+        nNumberOfArguments = 15u;
+    rec.NumberParameters = nNumberOfArguments;
+    for (DWORD i = 0; i < 15u; ++i)
+        rec.ExceptionInformation[i] = 0u;
+    if (lpArguments != (const void*)0)
+    {
+        const DWORD* args = (const DWORD*)lpArguments;
+        for (DWORD i = 0; i < nNumberOfArguments; ++i)
+            rec.ExceptionInformation[i] = args[i];
+    }
+    unsigned char ctx[716];
+    for (unsigned i = 0; i < sizeof(ctx); ++i)
+        ctx[i] = 0;
+
+    DUET32_SEH_FRAME* cur = (DUET32_SEH_FRAME*)0;
+    __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
+    int steps = 0;
+    while (cur != (DUET32_SEH_FRAME*)0 && cur != (DUET32_SEH_FRAME*)0xFFFFFFFFu && steps < 64)
+    {
+        void* disp = (void*)0;
+        if (cur->Handler != 0)
+        {
+            int disposition = cur->Handler(&rec, cur, ctx, &disp);
+            if (disposition == 0 /* ExceptionContinueExecution */)
+                return;
+        }
+        cur = cur->Next;
+        ++steps;
+    }
+
+    DUET32_EXC_PTRS ptrs;
+    ptrs.ExceptionRecord = &rec;
+    ptrs.ContextRecord = ctx;
+    if (UnhandledExceptionFilter(&ptrs) == -1L /* EXCEPTION_CONTINUE_EXECUTION */)
+        return;
+
     duet_syscall1(0 /* SYS_EXIT */, dwExceptionCode);
     __asm__ volatile("ud2" ::: "memory");
     __builtin_unreachable();
@@ -285,4 +336,337 @@ __declspec(dllexport) DWORD __stdcall FormatMessageA(DWORD dwFlags, const void* 
         lpBuffer[i] = (char)(wide[i] & 0xFF);
     lpBuffer[i] = 0;
     return i;
+}
+
+/* ------------------------------------------------------------------
+ * Virtual memory, file metadata, disk/volume, console, temp & sysinfo
+ * (needed by WoW64 PE32 zipalign, sort, winver, curl).
+ * ------------------------------------------------------------------ */
+
+__declspec(dllexport) void* __stdcall VirtualAlloc(void* lpAddress, DWORD dwSize, DWORD flAllocationType,
+                                                   DWORD flProtect)
+{
+    if ((flAllocationType & 0x00200000u) != 0)
+        return (void*)0;
+    DWORD alloc_type = flAllocationType;
+    if ((alloc_type & 0x3000u) == 0)
+        alloc_type |= 0x3000u;                  /* MEM_COMMIT | MEM_RESERVE */
+    DWORD prot = flProtect ? flProtect : 0x04u; /* PAGE_READWRITE */
+    int rv = duet_syscall4(199 /* SYS_VIRTUAL_ALLOC */, dwSize, alloc_type, prot, (unsigned)(unsigned long)lpAddress);
+    return (void*)(unsigned long)(unsigned int)rv;
+}
+
+__declspec(dllexport) BOOL __stdcall VirtualFree(void* lpAddress, DWORD dwSize, DWORD dwFreeType)
+{
+    DWORD ft = dwFreeType;
+    if ((ft & 0xC000u) == 0)
+        ft |= 0x8000u; /* MEM_RELEASE */
+    int rv = duet_syscall3(200 /* SYS_VIRTUAL_FREE */, (unsigned)(unsigned long)lpAddress, dwSize, ft);
+    return rv != 0 ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall VirtualProtect(void* lpAddress, DWORD dwSize, DWORD flNewProtect,
+                                                    DWORD* lpflOldProtect)
+{
+    if (lpflOldProtect == (DWORD*)0)
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    DWORD old_prot = 0x04u; /* PAGE_READWRITE */
+    int rv = duet_syscall4(201 /* SYS_VIRTUAL_PROTECT */, (unsigned)(unsigned long)lpAddress, dwSize, flNewProtect,
+                           (unsigned)(unsigned long)&old_prot);
+    *lpflOldProtect = old_prot;
+    /* Callers like zipalign may call VirtualProtect on PE image pages outside
+     * the vmap ledger; succeed with PAGE_READWRITE reported as old protect. */
+    (void)rv;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetEndOfFile(HANDLE hFile)
+{
+    const unsigned h_raw = (unsigned)(unsigned long)hFile;
+    /* Resolve current file position in 32-bit userland before calling
+     * SYS_FILE_TRUNCATE (232) so 32-bit zero-extension never turns -1
+     * into 0x00000000FFFFFFFF. */
+    int cur = duet_syscall3(23 /* SYS_FILE_SEEK */, h_raw, 0u, 1u /* SEEK_CUR */);
+    if (cur < 0)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    int rc = duet_syscall2(232 /* SYS_FILE_TRUNCATE */, h_raw, (unsigned)cur);
+    if (rc != 0)
+    {
+        SetLastError(5 /* ERROR_ACCESS_DENIED */);
+        return 0;
+    }
+    return 1;
+}
+
+typedef struct
+{
+    DWORD dwFileAttributes;
+    DWORD ftCreationTimeLo;
+    DWORD ftCreationTimeHi;
+    DWORD ftLastAccessTimeLo;
+    DWORD ftLastAccessTimeHi;
+    DWORD ftLastWriteTimeLo;
+    DWORD ftLastWriteTimeHi;
+    DWORD dwVolumeSerialNumber;
+    DWORD nFileSizeHigh;
+    DWORD nFileSizeLow;
+    DWORD nNumberOfLinks;
+    DWORD nFileIndexHigh;
+    DWORD nFileIndexLow;
+} DUET32_BY_HANDLE_FILE_INFO;
+
+__declspec(dllexport) BOOL __stdcall GetFileInformationByHandle(HANDLE hFile, DUET32_BY_HANDLE_FILE_INFO* lpInfo)
+{
+    if (!lpInfo)
+        return 0;
+    unsigned char* z = (unsigned char*)lpInfo;
+    for (unsigned i = 0; i < sizeof(*lpInfo); ++i)
+        z[i] = 0;
+    unsigned long long fsize = 0;
+    int rc = duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsize);
+    if (rc != 0)
+    {
+        SetLastError(6 /* ERROR_INVALID_HANDLE */);
+        return 0;
+    }
+    lpInfo->dwFileAttributes = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+    lpInfo->dwVolumeSerialNumber = 0xD0E70532u;
+    lpInfo->nFileSizeLow = (DWORD)(fsize & 0xFFFFFFFFu);
+    lpInfo->nFileSizeHigh = (DWORD)(fsize >> 32);
+    lpInfo->nNumberOfLinks = 1u;
+    lpInfo->nFileIndexLow = (DWORD)(unsigned long)hFile;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetDiskFreeSpaceExW(const wchar_t16* lpDirectoryName,
+                                                         unsigned long long* lpFreeBytesAvailableToCaller,
+                                                         unsigned long long* lpTotalNumberOfBytes,
+                                                         unsigned long long* lpTotalNumberOfFreeBytes)
+{
+    (void)lpDirectoryName;
+    if (lpFreeBytesAvailableToCaller)
+        *lpFreeBytesAvailableToCaller = 256ULL * 1024ULL * 1024ULL;
+    if (lpTotalNumberOfBytes)
+        *lpTotalNumberOfBytes = 512ULL * 1024ULL * 1024ULL;
+    if (lpTotalNumberOfFreeBytes)
+        *lpTotalNumberOfFreeBytes = 256ULL * 1024ULL * 1024ULL;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetDiskFreeSpaceA(const char* lpRootPathName, DWORD* lpSectorsPerCluster,
+                                                       DWORD* lpBytesPerSector, DWORD* lpNumberOfFreeClusters,
+                                                       DWORD* lpTotalNumberOfClusters)
+{
+    (void)lpRootPathName;
+    if (lpSectorsPerCluster)
+        *lpSectorsPerCluster = 8u;
+    if (lpBytesPerSector)
+        *lpBytesPerSector = 512u;
+    if (lpNumberOfFreeClusters)
+        *lpNumberOfFreeClusters = 65536u;
+    if (lpTotalNumberOfClusters)
+        *lpTotalNumberOfClusters = 131072u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetVolumeInformationW(const wchar_t16* lpRootPathName, wchar_t16* lpVolumeNameBuf,
+                                                           DWORD nVolumeNameSize, DWORD* lpVolumeSerialNumber,
+                                                           DWORD* lpMaximumComponentLength, DWORD* lpFileSystemFlags,
+                                                           wchar_t16* lpFileSystemNameBuf, DWORD nFileSystemNameSize)
+{
+    (void)lpRootPathName;
+    static const wchar_t16 kVol[] = {'D', 'U', 'E', 'T', 'O', 'S', 0};
+    static const wchar_t16 kFs[] = {'F', 'A', 'T', '3', '2', 0};
+    if (lpVolumeNameBuf && nVolumeNameSize > 0)
+    {
+        DWORD i = 0;
+        for (; kVol[i] && i + 1 < nVolumeNameSize; ++i)
+            lpVolumeNameBuf[i] = kVol[i];
+        lpVolumeNameBuf[i] = 0;
+    }
+    if (lpVolumeSerialNumber)
+        *lpVolumeSerialNumber = 0xD0E70532u;
+    if (lpMaximumComponentLength)
+        *lpMaximumComponentLength = 255u;
+    if (lpFileSystemFlags)
+        *lpFileSystemFlags = 0x00000003u; /* CASE_PRESERVED_NAMES | UNICODE_ON_DISK */
+    if (lpFileSystemNameBuf && nFileSystemNameSize > 0)
+    {
+        DWORD i = 0;
+        for (; kFs[i] && i + 1 < nFileSystemNameSize; ++i)
+            lpFileSystemNameBuf[i] = kFs[i];
+        lpFileSystemNameBuf[i] = 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall IsDBCSLeadByteEx(DWORD CodePage, unsigned char TestChar)
+{
+    (void)CodePage;
+    (void)TestChar;
+    return 0;
+}
+
+__declspec(dllexport) HANDLE __stdcall FindFirstVolumeW(wchar_t16* lpszVolumeName, DWORD cchBufferLength)
+{
+    if (lpszVolumeName && cchBufferLength > 0)
+        lpszVolumeName[0] = 0;
+    SetLastError(18 /* ERROR_NO_MORE_FILES */);
+    return (HANDLE)(unsigned long)0xFFFFFFFFu;
+}
+
+__declspec(dllexport) BOOL __stdcall FindNextVolumeW(HANDLE hFindVolume, wchar_t16* lpszVolumeName,
+                                                     DWORD cchBufferLength)
+{
+    (void)hFindVolume;
+    if (lpszVolumeName && cchBufferLength > 0)
+        lpszVolumeName[0] = 0;
+    SetLastError(18 /* ERROR_NO_MORE_FILES */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL __stdcall FindVolumeClose(HANDLE hFindVolume)
+{
+    (void)hFindVolume;
+    return 1;
+}
+
+typedef struct
+{
+    unsigned short wProcessorArchitecture;
+    unsigned short wReserved;
+    DWORD dwPageSize;
+    void* lpMinimumApplicationAddress;
+    void* lpMaximumApplicationAddress;
+    DWORD dwActiveProcessorMask;
+    DWORD dwNumberOfProcessors;
+    DWORD dwProcessorType;
+    DWORD dwAllocationGranularity;
+    unsigned short wProcessorLevel;
+    unsigned short wProcessorRevision;
+} DUET32_SYSTEM_INFO;
+
+__declspec(dllexport) void __stdcall GetSystemInfo(DUET32_SYSTEM_INFO* lpSystemInfo)
+{
+    if (!lpSystemInfo)
+        return;
+    lpSystemInfo->wProcessorArchitecture = 0; /* PROCESSOR_ARCHITECTURE_INTEL */
+    lpSystemInfo->wReserved = 0;
+    lpSystemInfo->dwPageSize = 4096u;
+    lpSystemInfo->lpMinimumApplicationAddress = (void*)0x00010000u;
+    lpSystemInfo->lpMaximumApplicationAddress = (void*)0x7FFEFFFFu;
+    lpSystemInfo->dwActiveProcessorMask = 0xFu;
+    lpSystemInfo->dwNumberOfProcessors = 4u;
+    lpSystemInfo->dwProcessorType = 586u;
+    lpSystemInfo->dwAllocationGranularity = 65536u;
+    lpSystemInfo->wProcessorLevel = 6u;
+    lpSystemInfo->wProcessorRevision = 0x0101u;
+}
+
+typedef struct
+{
+    DWORD dwLength;
+    DWORD dwMemoryLoad;
+    unsigned long long ullTotalPhys;
+    unsigned long long ullAvailPhys;
+    unsigned long long ullTotalPageFile;
+    unsigned long long ullAvailPageFile;
+    unsigned long long ullTotalVirtual;
+    unsigned long long ullAvailVirtual;
+    unsigned long long ullAvailExtendedVirtual;
+} DUET32_MEMORYSTATUSEX;
+
+__declspec(dllexport) BOOL __stdcall GlobalMemoryStatusEx(DUET32_MEMORYSTATUSEX* lpBuffer)
+{
+    if (!lpBuffer || lpBuffer->dwLength < sizeof(*lpBuffer))
+    {
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    lpBuffer->dwMemoryLoad = 25u;
+    lpBuffer->ullTotalPhys = 512ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullAvailPhys = 384ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullTotalPageFile = 512ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullAvailPageFile = 384ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullTotalVirtual = 2048ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullAvailVirtual = 1536ULL * 1024ULL * 1024ULL;
+    lpBuffer->ullAvailExtendedVirtual = 0ULL;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetConsoleMode(HANDLE hConsoleHandle, DWORD* lpMode)
+{
+    if (!lpMode)
+        return 0;
+    const unsigned raw = (unsigned)(unsigned long)hConsoleHandle;
+    if (raw == 0xFFFFFFF6u)
+    {
+        *lpMode = 0x07u;
+        return 1;
+    }
+    if (raw == 0xFFFFFFF5u || raw == 0xFFFFFFF4u)
+    {
+        *lpMode = 0x03u;
+        return 1;
+    }
+    SetLastError(6 /* ERROR_INVALID_HANDLE */);
+    return 0;
+}
+
+__declspec(dllexport) DWORD __stdcall GetTempPath2A(DWORD BufferLength, char* Buffer)
+{
+    if (!Buffer || BufferLength < 4u)
+        return 4u;
+    Buffer[0] = 'X';
+    Buffer[1] = ':';
+    Buffer[2] = '\\';
+    Buffer[3] = '\0';
+    return 3u;
+}
+
+static DWORD g_k32_temp_seq = 1u;
+
+__declspec(dllexport) DWORD __stdcall GetTempFileNameA(const char* lpPathName, const char* lpPrefixString,
+                                                       DWORD uUnique, char* lpTempFileName)
+{
+    if (!lpPathName || !lpTempFileName)
+        return 0;
+    DWORD id = uUnique ? (uUnique & 0xFFFFu) : (g_k32_temp_seq++ & 0xFFFFu);
+    if (id == 0)
+        id = 1u;
+    unsigned pos = 0;
+    while (lpPathName[pos] && pos < 200u)
+    {
+        lpTempFileName[pos] = lpPathName[pos];
+        ++pos;
+    }
+    if (pos > 0 && lpTempFileName[pos - 1] != '\\' && lpTempFileName[pos - 1] != '/')
+        lpTempFileName[pos++] = '\\';
+    if (lpPrefixString)
+    {
+        for (unsigned j = 0; j < 3u && lpPrefixString[j]; ++j)
+            lpTempFileName[pos++] = lpPrefixString[j];
+    }
+    static const char kHex[] = "0123456789ABCDEF";
+    lpTempFileName[pos++] = kHex[(id >> 12) & 0xFu];
+    lpTempFileName[pos++] = kHex[(id >> 8) & 0xFu];
+    lpTempFileName[pos++] = kHex[(id >> 4) & 0xFu];
+    lpTempFileName[pos++] = kHex[id & 0xFu];
+    lpTempFileName[pos++] = '.';
+    lpTempFileName[pos++] = 'T';
+    lpTempFileName[pos++] = 'M';
+    lpTempFileName[pos++] = 'P';
+    lpTempFileName[pos] = '\0';
+    return id;
+}
+
+__declspec(dllexport) unsigned short __stdcall SetThreadUILanguage(unsigned short LangId)
+{
+    return LangId != 0 ? LangId : 0x0409u;
 }

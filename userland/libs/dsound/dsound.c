@@ -33,6 +33,18 @@ static const DxGuid kIID_IDirectSoundBuffer = {
 
 #define DSB_VTBL_SLOTS 21
 
+static long long ds_audio_write(const void* pcm, DWORD byte_len)
+{
+    if (!pcm || byte_len == 0)
+        return 0;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)210 /* SYS_AUDIO_WRITE */), "D"((long long)pcm), "S"((long long)byte_len)
+                     : "memory");
+    return rv;
+}
+
 typedef struct DsBufferImpl
 {
     void* const* lpVtbl;
@@ -40,6 +52,7 @@ typedef struct DsBufferImpl
     UINT bytes;
     UINT freq; /* sample rate */
     DWORD play_cursor;
+    DWORD playing;
     BYTE* mem; /* primary mapping; Lock returns mem+offset */
 } DsBufferImpl;
 
@@ -99,26 +112,45 @@ static HRESULT dsb_Lock(DsBufferImpl* self, DWORD offset, DWORD bytes, void** pt
         *bytes2 = 0;
     return DX_S_OK;
 }
+static HRESULT dsb_GetStatus(DsBufferImpl* self, DWORD* status)
+{
+    if (status)
+        *status = self->playing ? 1u : 0u; /* DSBSTATUS_PLAYING */
+    return DX_S_OK;
+}
+static HRESULT dsb_SetCurrentPosition(DsBufferImpl* self, DWORD pos)
+{
+    if (self->bytes > 0)
+        self->play_cursor = pos % self->bytes;
+    return DX_S_OK;
+}
 static HRESULT dsb_Unlock(DsBufferImpl* self, void* p1, DWORD n1, void* p2, DWORD n2)
 {
-    (void)self;
-    (void)p1;
-    (void)n1;
-    (void)p2;
-    (void)n2;
+    if (self->playing)
+    {
+        if (p1 && n1 > 0)
+            (void)ds_audio_write(p1, n1);
+        if (p2 && n2 > 0)
+            (void)ds_audio_write(p2, n2);
+    }
     return DX_S_OK;
 }
 static HRESULT dsb_Play(DsBufferImpl* self, DWORD reserved, DWORD priority, DWORD flags)
 {
-    (void)self;
     (void)reserved;
     (void)priority;
     (void)flags;
+    self->playing = 1;
+    if (self->mem && self->bytes > self->play_cursor)
+    {
+        DWORD remain = self->bytes - self->play_cursor;
+        (void)ds_audio_write(self->mem + self->play_cursor, remain);
+    }
     return DX_S_OK;
 }
 static HRESULT dsb_Stop(DsBufferImpl* self)
 {
-    (void)self;
+    self->playing = 0;
     return DX_S_OK;
 }
 static HRESULT dsb_SetVolume(DsBufferImpl* self, LONG vol)
@@ -177,8 +209,10 @@ static void dsb_init_vtbl_once(void)
     g_dsb_vtbl[4] = (void*)dsb_GetCurrentPosition;
     g_dsb_vtbl[5] = (void*)dsb_GetFormat;
     g_dsb_vtbl[6] = (void*)dsb_GetVolume;
+    g_dsb_vtbl[9] = (void*)dsb_GetStatus;
     g_dsb_vtbl[11] = (void*)dsb_Lock;
     g_dsb_vtbl[12] = (void*)dsb_Play;
+    g_dsb_vtbl[13] = (void*)dsb_SetCurrentPosition;
     g_dsb_vtbl[15] = (void*)dsb_SetVolume;
     g_dsb_vtbl[18] = (void*)dsb_Stop;
     g_dsb_vtbl[19] = (void*)dsb_Unlock;

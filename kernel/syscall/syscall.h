@@ -2394,6 +2394,17 @@ enum SyscallNumber : u64
     // Never blocks. Claims stdin focus like SYS_STDIN_READ so a
     // poll-before-read consumer starts receiving keyboard bytes.
     SYS_STDIN_PEEK = 231,
+
+    // SYS_FILE_TRUNCATE — resize an open writable Win32 file handle.
+    // Backs kernel32 SetEndOfFile (rsi = -1, truncating/extending to
+    // the handle's current cursor) and UCRT _chsize/_chsize_s
+    // (rsi >= 0, setting explicit byte size).
+    //   rdi = Win32 file handle
+    //   rsi = target size in bytes, or (u64)-1 to use current cursor
+    //   rax = 0 on success, (u64)-1 on bad handle / read-only backing /
+    //         I/O error.
+    // Gated on kCapFsWrite (cap_table.def).
+    SYS_FILE_TRUNCATE = 232,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

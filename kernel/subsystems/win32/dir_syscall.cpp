@@ -56,7 +56,7 @@ i64 SysDirOpen(u64 user_path)
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
         return -1;
-    char path[64];
+    char path[256];
     if (!mm::CopyUserCString(path, sizeof(path), reinterpret_cast<const void*>(user_path)).ok())
         return -1;
     const i32 slot = fs::DirSnapshotOpen(proc, path);

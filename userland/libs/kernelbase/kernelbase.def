@@ -7,6 +7,8 @@ LIBRARY kernelbase.dll
 EXPORTS
     AcquireSRWLockExclusive         = kernel32.AcquireSRWLockExclusive
     AcquireSRWLockShared            = kernel32.AcquireSRWLockShared
+    ApiSetQueryApiSetPresence       = kernel32.ApiSetQueryApiSetPresence
+    ApiSetQueryApiSetPresenceEx     = kernel32.ApiSetQueryApiSetPresenceEx
     CloseHandle                     = kernel32.CloseHandle
     CompareStringA                  = kernel32.CompareStringA
     CompareStringEx                 = kernel32.CompareStringEx
@@ -18,6 +20,7 @@ EXPORTS
     CreateEventA                    = kernel32.CreateEventA
     CreateEventW                    = kernel32.CreateEventW
     CreateFileA                     = kernel32.CreateFileA
+    CreateFile2                     = kernel32.CreateFile2
     CreateFileMappingW              = kernel32.CreateFileMappingW
     CreateFileW                     = kernel32.CreateFileW
     CreateMutexA                    = kernel32.CreateMutexA
@@ -178,7 +181,7 @@ EXPORTS
     RtlCaptureContext               = kernel32.RtlCaptureContext
     RtlLookupFunctionEntry          = kernel32.RtlLookupFunctionEntry
     RtlPcToFileHeader               = kernel32.RtlPcToFileHeader
-    RtlUnwindEx                     = kernel32.RtlUnwindEx
+    RtlUnwindEx                     = ntdll.RtlUnwindEx
     SetConsoleCtrlHandler           = kernel32.SetConsoleCtrlHandler
     SetConsoleMode                  = kernel32.SetConsoleMode
     SetConsoleWindowInfo            = kernel32.SetConsoleWindowInfo
@@ -218,6 +221,7 @@ EXPORTS
     VirtualProtect                  = kernel32.VirtualProtect
     VirtualQuery                    = kernel32.VirtualQuery
     WaitForMultipleObjects          = kernel32.WaitForMultipleObjects
+    WaitForMultipleObjectsEx        = kernel32.WaitForMultipleObjectsEx
     WaitForSingleObject             = kernel32.WaitForSingleObject
     WaitForSingleObjectEx           = kernel32.WaitForSingleObjectEx
     WaitOnAddress                   = kernel32.WaitOnAddress

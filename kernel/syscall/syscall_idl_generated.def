@@ -230,3 +230,4 @@ DUETOS_NATIVE_SYSCALL(SYS_SERVICE_CONTROL, 228, Dynamic, 0ULL, None, Process, Mi
 DUETOS_NATIVE_SYSCALL(SYS_GDI_SET_ROP2, 229, Dynamic, 0ULL, None, Graphics, Scalar)
 DUETOS_NATIVE_SYSCALL(SYS_GAMEPAD_STATE, 230, Static, (1ULL << ::duetos::core::kCapInput), None, Graphics, Mixed)
 DUETOS_NATIVE_SYSCALL(SYS_STDIN_PEEK, 231, Static, (1ULL << ::duetos::core::kCapInput), None, System, Buffer)
+DUETOS_NATIVE_SYSCALL(SYS_FILE_TRUNCATE, 232, Static, (1ULL << ::duetos::core::kCapFsWrite), None, Filesystem, Mixed)

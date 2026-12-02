@@ -54,7 +54,7 @@ KNOWN_MAPPINGS = {
     "NtCreateEvent":               "SYS_EVENT_CREATE",
     "NtSetEvent":                  "SYS_EVENT_SET",
     "NtResetEvent":                "SYS_EVENT_RESET",
-    "NtWaitForMultipleObjects":    "SYS_EVENT_WAIT",       # best-effort: first wait target in v0
+    "NtWaitForMultipleObjects":    "SYS_WAIT_MULTI",
     "NtSetInformationFile":        "SYS_FILE_SEEK",        # FilePositionInformation-class shape
 
     # Registry read family — kernel-side static tree lives in
@@ -122,6 +122,18 @@ KNOWN_MAPPINGS = {
     "NtEnumerateValueKey":         "SYS_REGISTRY",
     "NtEnumerateKey":              "SYS_REGISTRY",
     "NtQueryKey":                  "SYS_REGISTRY",
+    "NtCreateKey":                 "SYS_REGISTRY",
+    "NtDeleteKey":                 "SYS_REGISTRY",
+    "NtCreateSemaphore":           "SYS_SEM_CREATE",
+    "NtReleaseSemaphore":          "SYS_SEM_RELEASE",
+    "NtCreateIoCompletion":        "SYS_IOCP_CREATE",
+    "NtSetIoCompletion":           "SYS_IOCP_SET",
+    "NtRemoveIoCompletion":        "SYS_IOCP_REMOVE",
+    "NtCreateJobObject":           "SYS_JOB_CREATE",
+    "NtAssignProcessToJobObject":  "SYS_JOB_ASSIGN",
+    "NtQueryInformationJobObject": "SYS_JOB_QUERY",
+    "NtTerminateJobObject":        "SYS_JOB_TERMINATE",
+    "NtIsProcessInJob":            "SYS_JOB_IS_IN",
     # NtFlushBuffersFile / NtFsControlFile / NtDeviceIoControlFile
     # are userland-only thunks (no kernel work needed); they don't
     # appear in KNOWN_MAPPINGS for the same reason the token family

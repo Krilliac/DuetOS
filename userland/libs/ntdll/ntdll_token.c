@@ -531,26 +531,120 @@ __declspec(dllexport) NTSTATUS ZwQueryKey(HANDLE KeyHandle, ULONG KeyInformation
     return NtQueryKey(KeyHandle, KeyInformationClass, KeyInformation, Length, ResultLength);
 }
 
-/* NtCreateKey / NtDeleteKey — NotImpl facades. v0 has no
- * mutable key tree; only mutable VALUES on existing static keys
- * (via NtSetValueKey). */
+/* Local OBJECT_ATTRIBUTES layout + ASCII path resolver for NtCreateKey. */
+typedef struct _TOK_OBJECT_ATTRIBUTES
+{
+    ULONG Length;
+    HANDLE RootDirectory;
+    UNICODE_STRING* ObjectName;
+    ULONG Attributes;
+    void* SecurityDescriptor;
+    void* SecurityQualityOfService;
+} TOK_OBJECT_ATTRIBUTES;
+
+static unsigned tok_w_prefix_ci(const wchar_t16* s, unsigned chars, const char* prefix)
+{
+    unsigned plen = 0;
+    while (prefix[plen])
+        ++plen;
+    if (chars < plen)
+        return 0;
+    for (unsigned i = 0; i < plen; ++i)
+    {
+        char a = (char)(s[i] & 0xFF);
+        char b = prefix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b + ('a' - 'A'));
+        if (a != b)
+            return 0;
+    }
+    return plen;
+}
+
+static HANDLE tok_reg_resolve(HANDLE root_dir, const UNICODE_STRING* name, char* dst, unsigned cap)
+{
+    if (cap == 0 || !dst || !name || !name->Buffer)
+        return (HANDLE)0;
+    const unsigned chars = (unsigned)(name->Length / 2);
+    const wchar_t16* s = name->Buffer;
+    unsigned skip = 0;
+    HANDLE parent = root_dir;
+    if (root_dir == (HANDLE)0)
+    {
+        unsigned p = tok_w_prefix_ci(s, chars, "\\Registry\\Machine\\");
+        if (p != 0)
+        {
+            parent = (HANDLE)(unsigned long long)0x80000002ULL;
+            skip = p;
+        }
+        else if ((p = tok_w_prefix_ci(s, chars, "\\Registry\\User\\")) != 0)
+        {
+            parent = (HANDLE)(unsigned long long)0x80000001ULL;
+            skip = p;
+        }
+        else
+        {
+            return (HANDLE)0;
+        }
+    }
+    unsigned o = 0;
+    for (unsigned i = skip; i < chars; ++i)
+    {
+        if (o + 1 >= cap)
+            return (HANDLE)0;
+        unsigned short w = s[i];
+        dst[o++] = (w <= 0x7Fu) ? (char)w : '?';
+    }
+    dst[o] = 0;
+    return parent;
+}
+
+/* NtCreateKey / NtDeleteKey — backed by SYS_REGISTRY (130) op=10 / op=11. */
 __declspec(dllexport) NTSTATUS NtCreateKey(HANDLE* KeyHandle, ULONG DesiredAccess, void* ObjectAttributes,
                                            ULONG TitleIndex, void* Class, ULONG CreateOptions, ULONG* Disposition)
 {
-    (void)KeyHandle;
     (void)DesiredAccess;
-    (void)ObjectAttributes;
     (void)TitleIndex;
     (void)Class;
     (void)CreateOptions;
-    (void)Disposition;
-    return (NTSTATUS)0xC0000002;
+    if (!KeyHandle || !ObjectAttributes)
+        return NTSTATUS_INVALID_PARAMETER;
+    const TOK_OBJECT_ATTRIBUTES* oa = (const TOK_OBJECT_ATTRIBUTES*)ObjectAttributes;
+    char path[256];
+    HANDLE parent = tok_reg_resolve(oa->RootDirectory, oa->ObjectName, path, sizeof(path));
+    if (parent == (HANDLE)0)
+        return (NTSTATUS)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+    long long out_handle = 0;
+    unsigned int disp_val = 0;
+    long long status;
+    register long long r10_reg __asm__("r10") = (long long)&out_handle;
+    register long long r8_reg __asm__("r8") = (long long)(Disposition ? &disp_val : (unsigned int*)0);
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"((long long)10), "S"((long long)parent), "d"((long long)path), "r"(r10_reg), "r"(r8_reg)
+                     : "memory");
+    if (status != 0)
+        return (NTSTATUS)status;
+    *KeyHandle = (HANDLE)out_handle;
+    if (Disposition)
+        *Disposition = (ULONG)disp_val;
+    return NTSTATUS_SUCCESS;
 }
 
 __declspec(dllexport) NTSTATUS NtDeleteKey(HANDLE KeyHandle)
 {
-    (void)KeyHandle;
-    return (NTSTATUS)0xC0000002;
+    if (KeyHandle == (HANDLE)0)
+        return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+    long long status;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"((long long)11), "S"((long long)KeyHandle), "d"((long long)0)
+                     : "memory");
+    return (NTSTATUS)status;
 }
 
 /* NtEnumerateKey — list direct children of an open key. v0 honours
