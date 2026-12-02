@@ -2495,6 +2495,40 @@ enum VkOp : u64
     // cycle — kVkOpDestroyCommandPool frees only the pool record,
     // not the buffers allocated from it.
     kVkOpFreeCommandBuffer = 52, // rdx=device, r10=pool, r8=cb; rax = 1 on success
+    // Physical-device property queries, sync primitives, views/framebuffers,
+    // render-pass/draw/copy recording, and multi-cb fence submit.
+    kVkOpGetPhysicalDeviceProperties = 53,       // rdx=phys, r10=user VkPhysicalDeviceProperties*; rax=1/0
+    kVkOpGetPhysicalDeviceMemoryProperties = 54, // rdx=phys, r10=user VkPhysicalDeviceMemoryProperties*; rax=1/0
+    kVkOpGetPhysicalDeviceQueueFamilyProperties =
+        55,                               // rdx=phys, r10=count*, r8=out*; rax=VkResult+1 (0=err,1=ok,6=incomp)
+    kVkOpCreateImageView = 56,            // rdx=dev, r10=image; rax=VkImageView
+    kVkOpDestroyImageView = 57,           // rdx=dev, r10=view
+    kVkOpCreateFramebuffer = 58,          // rdx=dev, r10=rp, r8=att, r9=(w<<32)|h; rax=VkFramebuffer
+    kVkOpDestroyFramebuffer = 59,         // rdx=dev, r10=fb
+    kVkOpCreateFence = 60,                // rdx=dev, r10=signalled; rax=VkFence
+    kVkOpDestroyFence = 61,               // rdx=dev, r10=fence
+    kVkOpWaitForFences = 62,              // rdx=dev, r10=count, r8=fences*, r9=timeout; rax=1/0
+    kVkOpResetFences = 63,                // rdx=dev, r10=fence; rax=1/0
+    kVkOpGetFenceStatus = 64,             // rdx=dev, r10=fence; rax=VkResult (0=signalled, 1=unsignalled, <0 err)
+    kVkOpCreateSemaphore = 65,            // rdx=dev; rax=VkSemaphore
+    kVkOpDestroySemaphore = 66,           // rdx=dev, r10=semaphore
+    kVkOpCreateSampler = 67,              // rdx=dev, r10=packed(addr_u|(addr_v<<8)|(mag_filter<<16)); rax=VkSampler
+    kVkOpDestroySampler = 68,             // rdx=dev, r10=sampler
+    kVkOpCmdBeginRenderPass = 69,         // rdx=cb, r10=user VkBeginRenderPassArgsDuet*; rax=1/0
+    kVkOpCmdEndRenderPass = 70,           // rdx=cb; rax=1/0
+    kVkOpCmdNextSubpass = 71,             // rdx=cb, r10=contents; rax=1/0
+    kVkOpCmdDrawIndexed = 72,             // rdx=cb, r10=(cnt<<32)|first, r8=(u32(voff)<<32)|inst, r9=first_inst
+    kVkOpCmdCopyBuffer = 73,              // rdx=cb, r10=user VkCopyBufferArgsDuet*; rax=1/0
+    kVkOpCmdCopyBufferToImage = 74,       // rdx=cb, r10=user VkCopyBufferToImageArgsDuet*; rax=1/0
+    kVkOpCmdPipelineBarrier = 75,         // rdx=cb, r10=src, r8=dst, r9=flags; rax=1/0
+    kVkOpCmdSetViewportScissor = 76,      // rdx=cb, r10=is_scissor, r8=(u32(x)<<32)|u32(y), r9=(w<<32)|h; rax=1/0
+    kVkOpResetCommandBuffer = 77,         // rdx=cb; rax=1/0
+    kVkOpResetCommandPool = 78,           // rdx=dev, r10=pool, r8=flags; rax=1/0
+    kVkOpQueueSubmitWithFence = 79,       // rdx=queue, r10=cb_count, r8=cbs*, r9=fence; rax=1/0
+    kVkOpCmdPushConstants = 80,           // rdx=cb, r10=layout, r8=(off<<32)|size, r9=values*; rax=1/0
+    kVkOpSetVertexInputDuet = 81,         // rdx=pipeline, r10=user VkSetVertexInputArgsDuet*; rax=1/0
+    kVkOpPresentClient = 82,              // rdx=HWND, r10=w, r8=h, r9=u32* pixels; rax=1/0
+    kVkOpUpdateDescriptorSetSampled = 83, // rdx=set, r10=(type<<32)|binding, r8=handle, r9=sampler; rax=1/0
 };
 
 // Diagnostic counter IDs for kVkOpGetStatsCounter. Exposes the

@@ -229,19 +229,15 @@ void DoWinCreate(arch::TrapFrame* frame)
         return;
     }
 
-    // Lifecycle messages. WM_CREATE (0x0001) + WM_SIZE (0x0005)
-    // + WM_SHOWWINDOW (0x0018) + WM_ACTIVATE (0x0006) +
-    // WM_SETFOCUS (0x0007) land in the queue so a pump sees the
-    // standard startup sequence. lParam/wParam follow the Win32
-    // shape where it makes sense (WM_SIZE lParam packs w/h;
-    // WM_ACTIVATE wParam = WA_ACTIVE = 1).
-    constexpr u32 kWmCreate = 0x0001;
+    // Lifecycle messages. WM_NCCREATE / WM_CREATE run synchronously inside
+    // user32's CreateWindowEx with CREATESTRUCT* before returning the HWND;
+    // WM_SIZE + WM_SHOWWINDOW + WM_ACTIVATE + WM_SETFOCUS land in the queue
+    // so a pump sees the standard startup sequence.
     constexpr u32 kWmSize = 0x0005;
     constexpr u32 kWmActivate = 0x0006;
     constexpr u32 kWmSetFocus = 0x0007;
     constexpr u32 kWmShowWindow = 0x0018;
     const u64 size_lp = (static_cast<u64>(cw) & 0xFFFF) | ((static_cast<u64>(ch) & 0xFFFF) << 16);
-    WindowPostMessage(h_comp, kWmCreate, 0, 0);
     WindowPostMessage(h_comp, kWmSize, 0 /* SIZE_RESTORED */, size_lp);
     WindowPostMessage(h_comp, kWmShowWindow, 1, 0);
     WindowPostMessage(h_comp, kWmActivate, 1 /* WA_ACTIVE */, 0);
@@ -1180,17 +1176,14 @@ void DoGdiBitBlt(arch::TrapFrame* frame)
         return;
     }
     const u64 bytes64 = static_cast<u64>(src_w) * static_cast<u64>(src_h) * 4;
-    if (bytes64 > kWinBlitPoolBytes)
+    if (bytes64 > kWinMaxPresentBytes)
     {
         frame->rax = 0;
         return;
     }
     const u32 bytes = static_cast<u32>(bytes64);
 
-    // Stage pixels in a kheap bounce buffer. Two copies (user →
-    // staging → blit pool) but bounded by pool size = 16 KiB, so
-    // cheap; avoids holding the compositor lock while we touch
-    // user memory.
+    // Stage pixels in a kheap bounce buffer before taking CompositorLock.
     u32* staging = static_cast<u32*>(duetos::mm::KMalloc(bytes));
     if (staging == nullptr)
     {
@@ -1207,16 +1200,25 @@ void DoGdiBitBlt(arch::TrapFrame* frame)
     CompositorLock();
     const u32 h_comp = HwndToCompositorHandleForCaller(frame->rdi, proc->pid);
     bool ok = false;
+    u32* to_free = staging;
     if (h_comp != kWindowInvalid)
     {
-        WindowClientBitBlt(h_comp, dst_x, dst_y, staging, src_w, src_h);
+        if (bytes64 > kWinBlitPoolBytes)
+        {
+            to_free = WindowSwapPresentBuffer(h_comp, staging, src_w, src_h);
+        }
+        else
+        {
+            WindowClientBitBlt(h_comp, dst_x, dst_y, staging, src_w, src_h);
+        }
         const Theme& theme = ThemeCurrent();
         DesktopCompose(theme.desktop_bg, nullptr);
         ok = true;
     }
     CompositorUnlock();
 
-    duetos::mm::KFree(staging);
+    if (to_free != nullptr)
+        duetos::mm::KFree(to_free);
     frame->rax = ok ? 1 : 0;
 }
 

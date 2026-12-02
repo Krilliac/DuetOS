@@ -1763,16 +1763,17 @@ void VkDestroyShaderModule(VkDevice dev, VkShaderModule module)
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         const u32 slot = SlotOf(module, kShaderBase);
-        if (!PoolIsLiveForCaller(g_shader_pool, slot, caller))
+        if (!PoolIsLiveForCaller(g_shader_pool, slot, caller) || g_shader_data[slot].pending_destroy)
         {
             sync::SpinLockRelease(g_vk_lock, flags);
             return;
         }
         auto& rec = g_shader_data[slot];
-        if (rec.replay_pins > 0)
+        if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
         {
             rec.pending_destroy = true;
-            g_shader_pool.owner_pid[slot] = 0;
+            if (rec.pipeline_pins == 0)
+                g_shader_pool.owner_pid[slot] = 0;
         }
         else
         {
@@ -1835,10 +1836,12 @@ VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShade
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 vs_slot = SlotOf(vs, kShaderBase);
+    const u32 fs_slot = SlotOf(fs, kShaderBase);
     if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
         !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
-        !PoolIsLiveForCaller(g_shader_pool, SlotOf(vs, kShaderBase), caller) ||
-        !PoolIsLiveForCaller(g_shader_pool, SlotOf(fs, kShaderBase), caller))
+        !PoolIsLiveForCaller(g_shader_pool, vs_slot, caller) || g_shader_data[vs_slot].pending_destroy ||
+        !PoolIsLiveForCaller(g_shader_pool, fs_slot, caller) || g_shader_data[fs_slot].pending_destroy)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -1849,6 +1852,8 @@ VkResult VkCreateGraphicsPipeline(VkDevice dev, VkPipelineLayout layout, VkShade
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
     }
+    ++g_shader_data[vs_slot].pipeline_pins;
+    ++g_shader_data[fs_slot].pipeline_pins;
     g_pipeline_data[slot].vertex_shader = vs;
     g_pipeline_data[slot].fragment_shader = fs;
     g_pipeline_data[slot].compute_shader = 0;
@@ -1868,9 +1873,10 @@ VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShader
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+    const u32 cs_slot = SlotOf(cs, kShaderBase);
     if (!PoolIsLiveForCaller(g_device_pool, SlotOf(dev, kDeviceBase), caller) ||
         !PoolIsLiveForCaller(g_pipelinelayout_pool, SlotOf(layout, kPipelineLayoutBase), caller) ||
-        !PoolIsLiveForCaller(g_shader_pool, SlotOf(cs, kShaderBase), caller))
+        !PoolIsLiveForCaller(g_shader_pool, cs_slot, caller) || g_shader_data[cs_slot].pending_destroy)
     {
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorInitializationFailed;
@@ -1881,6 +1887,7 @@ VkResult VkCreateComputePipeline(VkDevice dev, VkPipelineLayout layout, VkShader
         sync::SpinLockRelease(g_vk_lock, flags);
         return VkResult::ErrorOutOfHostMemory;
     }
+    ++g_shader_data[cs_slot].pipeline_pins;
     g_pipeline_data[slot].vertex_shader = 0;
     g_pipeline_data[slot].fragment_shader = 0;
     g_pipeline_data[slot].compute_shader = cs;
@@ -1926,14 +1933,51 @@ void VkDestroyPipeline(VkDevice dev, VkPipeline pipe)
     if (pipe == 0 || !HandleInRange(pipe, kPipelineBase))
         return;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    const u32 slot = SlotOf(pipe, kPipelineBase);
-    if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+    ShaderTeardownPayload tds[3]{};
+    u32 td_count = 0;
     {
-        g_pipeline_data[slot] = PipelineRecord{};
-        (void)PoolFree(g_pipeline_pool, slot);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        const u32 slot = SlotOf(pipe, kPipelineBase);
+        if (PoolIsLiveForCaller(g_pipeline_pool, slot, caller))
+        {
+            const VkShaderModule mods[3] = {g_pipeline_data[slot].vertex_shader, g_pipeline_data[slot].fragment_shader,
+                                            g_pipeline_data[slot].compute_shader};
+            g_pipeline_data[slot] = PipelineRecord{};
+            (void)PoolFree(g_pipeline_pool, slot);
+            for (u32 i = 0; i < 3; ++i)
+            {
+                if (mods[i] == 0 || !HandleInRange(mods[i], kShaderBase))
+                    continue;
+                const u32 s = SlotOf(mods[i], kShaderBase);
+                if (!PoolIsLive(g_shader_pool, s))
+                    continue;
+                auto& srec = g_shader_data[s];
+                if (srec.pipeline_pins > 0)
+                    --srec.pipeline_pins;
+                if (srec.pending_destroy && srec.pipeline_pins == 0)
+                {
+                    if (srec.replay_pins == 0)
+                    {
+                        tds[td_count++] = ShaderTeardownPayload{srec.spirv_program, srec.code_copy};
+                        srec = ShaderRecord{};
+                        (void)PoolFree(g_shader_pool, s);
+                    }
+                    else
+                    {
+                        g_shader_pool.owner_pid[s] = 0;
+                    }
+                }
+            }
+        }
+        sync::SpinLockRelease(g_vk_lock, flags);
     }
-    sync::SpinLockRelease(g_vk_lock, flags);
+    for (u32 i = 0; i < td_count; ++i)
+    {
+        if (tds[i].prog != nullptr)
+            mm::KFree(tds[i].prog);
+        if (tds[i].code_copy != nullptr)
+            mm::KFree(tds[i].code_copy);
+    }
 }
 
 // -------------------------------------------------------------------
@@ -1980,7 +2024,7 @@ VkResult VkGetImageMemoryRequirements(VkDevice dev, VkImage image, VkMemoryRequi
     *out = VkMemoryRequirements{};
     out->size = static_cast<u64>(img.extent.width) * img.extent.height * BytesPerTexelForFormat(img.format);
     out->alignment = 4096;
-    out->memoryTypeBits = 0x1;
+    out->memoryTypeBits = 0x3;
     return VkResult::Success;
 }
 
@@ -2484,6 +2528,7 @@ void ReplayBeginRenderPass(const CmdRecord& op, u64 owner_pid)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
     PaintClearForOwner(image, op.color, owner_pid);
+    internal::DepthSurfaceClear(0xFFFFu);
 }
 
 void ReplayCopyBuffer(const CmdRecord& op, u64 owner_pid)
@@ -2629,19 +2674,36 @@ void ReplayCopyBufferToImage(const CmdRecord& op, u64 owner_pid)
     ImageRecord img{};
     if (!SnapshotBufferRecord(op.src_buffer, owner_pid, &src) || !SnapshotImageRecord(op.image, owner_pid, &img))
         return;
-    if (src.backing == nullptr || (img.flags & kImageScanoutBacked) == 0 || owner_pid != 0)
-        return;
-    const auto di = drivers::video::Query();
-    if (!di.available)
+    if (src.backing == nullptr)
         return;
     const u32 region_w = op.region_width;
     const u32 region_h = op.region_height;
     if (region_w == 0 || region_h == 0)
         return;
-    const u64 byte_count = static_cast<u64>(region_w) * region_h * 4u;
+    const u64 bpt = BytesPerTexelForFormat(img.format);
+    const u64 byte_count = static_cast<u64>(region_w) * region_h * bpt;
     if (op.src_offset > src.size || byte_count > src.size - op.src_offset)
         return;
     const u8* base = static_cast<const u8*>(src.backing) + op.src_offset;
+    if ((img.flags & kImageScanoutBacked) == 0)
+    {
+        if (img.backing == nullptr || img.extent.width == 0 || img.extent.height == 0)
+            return;
+        const u64 img_cap = static_cast<u64>(img.extent.width) * img.extent.height * bpt;
+        const u64 copy_bytes = (byte_count <= img_cap) ? byte_count : img_cap;
+        auto* dst = static_cast<u8*>(img.backing);
+        for (u64 i = 0; i < copy_bytes; ++i)
+            dst[i] = base[i];
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        g_image_upload_pixels += region_w * region_h;
+        sync::SpinLockRelease(g_vk_lock, flags);
+        return;
+    }
+    if (owner_pid != 0)
+        return;
+    const auto di = drivers::video::Query();
+    if (!di.available)
+        return;
     if ((reinterpret_cast<uptr>(base) & 3u) != 0)
         return;
     const u32* pixels = reinterpret_cast<const u32*>(base);
@@ -2985,7 +3047,8 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
                 ++g_memory_data[s].replay_pins;
                 pinned_mem_mask |= (1u << s);
             }
-            if (PoolIsLiveForCaller(g_shader_pool, s, caller) && !g_shader_data[s].pending_destroy)
+            if (PoolIsLiveForCaller(g_shader_pool, s, caller) &&
+                (!g_shader_data[s].pending_destroy || g_shader_data[s].pipeline_pins > 0))
             {
                 ++g_shader_data[s].replay_pins;
                 pinned_shader_mask |= (1u << s);
@@ -3025,7 +3088,7 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
                 auto& rec = g_shader_data[s];
                 if (rec.replay_pins > 0)
                     --rec.replay_pins;
-                if (rec.pending_destroy && rec.replay_pins == 0)
+                if (rec.pending_destroy && rec.replay_pins == 0 && rec.pipeline_pins == 0)
                 {
                     shader_teardowns[shader_td_count++] = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
                     rec = ShaderRecord{};
@@ -3402,6 +3465,22 @@ u32 VkReapByOwner(u64 pid)
         reap_zero_pool(g_imageview_pool, g_imageview_data);
         reap_zero_pool(g_image_pool, g_image_data);
         reap_zero_pool(g_buffer_pool, g_buffer_data);
+        for (u32 s = 0; s < kPoolCapacity; ++s)
+        {
+            if (!PoolIsLive(g_pipeline_pool, s) || g_pipeline_pool.owner_pid[s] != pid)
+                continue;
+            const VkShaderModule mods[3] = {g_pipeline_data[s].vertex_shader, g_pipeline_data[s].fragment_shader,
+                                            g_pipeline_data[s].compute_shader};
+            for (u32 m = 0; m < 3; ++m)
+            {
+                if (mods[m] != 0 && HandleInRange(mods[m], kShaderBase))
+                {
+                    const u32 sh = SlotOf(mods[m], kShaderBase);
+                    if (PoolIsLive(g_shader_pool, sh) && g_shader_data[sh].pipeline_pins > 0)
+                        --g_shader_data[sh].pipeline_pins;
+                }
+            }
+        }
         reap_zero_pool(g_pipeline_pool, g_pipeline_data);
         reap_simple_pool(g_pipelinelayout_pool);
         reap_simple_pool(g_renderpass_pool);
@@ -3425,7 +3504,7 @@ u32 VkReapByOwner(u64 pid)
             if (PoolIsLive(g_shader_pool, s) && g_shader_pool.owner_pid[s] == pid)
             {
                 auto& rec = g_shader_data[s];
-                if (rec.replay_pins > 0)
+                if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
                 {
                     rec.pending_destroy = true;
                     g_shader_pool.owner_pid[s] = 0;

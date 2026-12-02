@@ -450,6 +450,21 @@ __declspec(dllexport) unsigned short GlobalAddAtomA(const char* name)
     return atom_add_internal(name);
 }
 
+__declspec(dllexport) unsigned short GlobalAddAtomW(const wchar_t16* name)
+{
+    if (name == (const wchar_t16*)0)
+        return 0;
+    char n[64];
+    int i = 0;
+    while (i < 63 && name[i] != 0)
+    {
+        n[i] = (char)(name[i] & 0xFF);
+        ++i;
+    }
+    n[i] = '\0';
+    return GlobalAddAtomA(n);
+}
+
 __declspec(dllexport) unsigned short FindAtomA(const char* name)
 {
     if (name == (const char*)0)
@@ -462,6 +477,21 @@ __declspec(dllexport) unsigned short FindAtomA(const char* name)
 __declspec(dllexport) unsigned short GlobalFindAtomA(const char* name)
 {
     return FindAtomA(name);
+}
+
+__declspec(dllexport) unsigned short GlobalFindAtomW(const wchar_t16* name)
+{
+    if (name == (const wchar_t16*)0)
+        return 0;
+    char n[64];
+    int i = 0;
+    while (i < 63 && name[i] != 0)
+    {
+        n[i] = (char)(name[i] & 0xFF);
+        ++i;
+    }
+    n[i] = '\0';
+    return FindAtomA(n);
 }
 
 __declspec(dllexport) unsigned int GlobalGetAtomNameA(unsigned short atom, char* buf, int cch)
@@ -483,6 +513,21 @@ __declspec(dllexport) unsigned int GlobalGetAtomNameA(unsigned short atom, char*
 __declspec(dllexport) unsigned int GetAtomNameA(unsigned short atom, char* buf, int cch)
 {
     return GlobalGetAtomNameA(atom, buf, cch);
+}
+
+__declspec(dllexport) unsigned int GlobalGetAtomNameW(unsigned short atom, wchar_t16* buf, int cch)
+{
+    if (buf == (wchar_t16*)0 || cch <= 0)
+        return 0;
+    char tmp[64];
+    unsigned int n = GlobalGetAtomNameA(atom, tmp, (int)sizeof(tmp));
+    if (n == 0)
+        return 0;
+    unsigned int copy = (n < (unsigned int)(cch - 1)) ? n : (unsigned int)(cch - 1);
+    for (unsigned int i = 0; i < copy; ++i)
+        buf[i] = (wchar_t16)(unsigned char)tmp[i];
+    buf[copy] = 0;
+    return copy;
 }
 
 __declspec(dllexport) unsigned short GlobalDeleteAtom(unsigned short atom)
@@ -649,6 +694,29 @@ __declspec(dllexport) BOOL SetConsoleCursorPosition(HANDLE h, DUETOS_COORD pos)
     p += console_itoa((unsigned)(pos.x + 1), esc + p);
     esc[p++] = 'H';
     console_emit_raw(esc, p);
+    return 1;
+}
+
+typedef struct
+{
+    short Left, Top, Right, Bottom;
+} DUETOS_SMALL_RECT;
+
+__declspec(dllexport) BOOL SetConsoleWindowInfo(HANDLE h, BOOL bAbsolute, const DUETOS_SMALL_RECT* lpConsoleWindow)
+{
+    (void)h;
+    (void)bAbsolute;
+    if (lpConsoleWindow == (const DUETOS_SMALL_RECT*)0)
+        return 0;
+    if (lpConsoleWindow->Right >= lpConsoleWindow->Left && lpConsoleWindow->Bottom >= lpConsoleWindow->Top)
+    {
+        short w = (short)(lpConsoleWindow->Right - lpConsoleWindow->Left + 1);
+        short r = (short)(lpConsoleWindow->Bottom - lpConsoleWindow->Top + 1);
+        if (w > 0 && w <= 256)
+            g_console_mirror.cols = w;
+        if (r > 0 && r <= 256)
+            g_console_mirror.rows = r;
+    }
     return 1;
 }
 
@@ -861,6 +929,28 @@ __declspec(dllexport) BOOL SystemTimeToTzSpecificLocalTime(const DUETOS_TZ_INFOR
     return FileTimeToSystemTime(&ticks, local);
 }
 
+__declspec(dllexport) BOOL TzSpecificLocalTimeToSystemTime(const DUETOS_TZ_INFORMATION* tzi,
+                                                           const DUETOS_SYSTEMTIME_TZ* local, DUETOS_SYSTEMTIME_TZ* utc)
+{
+    if (local == (const DUETOS_SYSTEMTIME_TZ*)0 || utc == (DUETOS_SYSTEMTIME_TZ*)0)
+        return 0;
+    DUETOS_TZ_INFORMATION active;
+    if (tzi == (const DUETOS_TZ_INFORMATION*)0)
+    {
+        if (GetTimeZoneInformation(&active) == 0xFFFFFFFFUL)
+            return 0;
+        tzi = &active;
+    }
+    long long ticks = 0;
+    if (!SystemTimeToFileTime(local, &ticks))
+        return 0;
+    const long long bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
+    ticks += bias_100ns;
+    if (ticks < 0)
+        return 0;
+    return FileTimeToSystemTime(&ticks, utc);
+}
+
 /* ------------------------------------------------------------------
  * Ordinal comparison + locale-name mapping
  * ------------------------------------------------------------------ */
@@ -1043,6 +1133,70 @@ __declspec(dllexport) int LCIDToLocaleName(unsigned long lcid, wchar_t16* name, 
         name[i] = pick[i];
     name[len] = 0;
     return len + 1;
+}
+
+static int locname_eq_ci_ascii(const wchar_t16* a, const char* b)
+{
+    if (!a)
+        return 0;
+    int i = 0;
+    while (b[i] != '\0')
+    {
+        unsigned short ca = a[i];
+        unsigned short cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z')
+            ca = (unsigned short)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z')
+            cb = (unsigned short)(cb + ('a' - 'A'));
+        if (ca != cb)
+            return 0;
+        ++i;
+    }
+    return a[i] == 0;
+}
+
+__declspec(dllexport) int GetUserDefaultLocaleName(wchar_t16* lpLocaleName, int cchLocaleName)
+{
+    return LCIDToLocaleName(DUETOS_LCID_EN_US, lpLocaleName, cchLocaleName, 0);
+}
+
+__declspec(dllexport) BOOL IsValidLocaleName(const wchar_t16* lpLocaleName)
+{
+    if (lpLocaleName == (const wchar_t16*)0)
+        return 0;
+    if (lpLocaleName[0] == 0 || locname_eq_ci_ascii(lpLocaleName, "en-US") || locname_eq_ci_ascii(lpLocaleName, "en"))
+        return 1;
+    return 0;
+}
+
+__declspec(dllexport) unsigned long LocaleNameToLCID(const wchar_t16* lpName, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (lpName == (const wchar_t16*)0)
+        return DUETOS_LCID_EN_US;
+    if (lpName[0] == 0)
+        return 0x007F; /* LOCALE_INVARIANT */
+    if (locname_eq_ci_ascii(lpName, "en-US") || locname_eq_ci_ascii(lpName, "en"))
+        return DUETOS_LCID_EN_US;
+    SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+    return 0;
+}
+
+__declspec(dllexport) int GetLocaleInfoEx(const wchar_t16* lpLocaleName, unsigned long LCType, wchar_t16* lpLCData,
+                                          int cchData)
+{
+    unsigned long lcid = DUETOS_LCID_EN_US;
+    if (lpLocaleName != (const wchar_t16*)0 && lpLocaleName[0] != 0)
+    {
+        lcid = LocaleNameToLCID(lpLocaleName, 0);
+        if (lcid == 0)
+            return 0;
+    }
+    else if (lpLocaleName != (const wchar_t16*)0 && lpLocaleName[0] == 0)
+    {
+        lcid = 0x007F;
+    }
+    return GetLocaleInfoW(lcid, LCType, lpLCData, cchData);
 }
 
 /* SetThreadUILanguage — Win32 returns the LANGID actually selected,

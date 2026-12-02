@@ -30,6 +30,7 @@
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
 #include "arch/x86_64/smp.h"
+#include "arch/x86_64/traps.h"
 #include "log/klog.h"
 #include "core/panic.h"
 #include "cpu/critical.h"
@@ -271,6 +272,63 @@ class AddressSpaceMutationGuard
 
   private:
     sched::Mutex& m_lock;
+};
+
+// ConfirmedUserTlbShootdown requires IF=1 so peer CPUs running sibling
+// threads in the same AddressSpace can drain IPI-call mailboxes without
+// deadlocking. Syscall and user #PF entry paths (int 0x80 interrupt gate,
+// SYSCALL via SFMASK, #PF guard-page recovery) enter with IF=0 even though
+// AddressSpace mutators run in unlocked, sleepable task context (enforced
+// by AddressSpaceMutationGuard). Re-enable interrupts strictly around the
+// unlocked shootdown barrier only when no spinlock, critical section, or
+// hardware IRQ frame is active, and restore incoming IF on scope exit so
+// callers' return stubs (e.g. syscall_entry.S swapgs+iretq) still see IF=0.
+class ScopedTaskIrqEnableForShootdown
+{
+  public:
+    ScopedTaskIrqEnableForShootdown()
+    {
+        const bool was_enabled = (arch::ReadRflags() & kRflagsIf) != 0;
+        if (!was_enabled && CanEnableInterrupts())
+        {
+            arch::Sti();
+            m_enabled_here = true;
+        }
+    }
+
+    ~ScopedTaskIrqEnableForShootdown()
+    {
+        if (m_enabled_here)
+        {
+            arch::Cli();
+        }
+    }
+
+    ScopedTaskIrqEnableForShootdown(const ScopedTaskIrqEnableForShootdown&) = delete;
+    ScopedTaskIrqEnableForShootdown& operator=(const ScopedTaskIrqEnableForShootdown&) = delete;
+
+  private:
+    static constexpr u64 kRflagsIf = 1ULL << 9;
+
+    static bool CanEnableInterrupts()
+    {
+        if (!cpu::BspInstalled() || sched::CurrentTask() == nullptr)
+        {
+            return false;
+        }
+        if (cpu::CriticalNesting() != 0 || arch::HardIrqNestDepth() != 0)
+        {
+            return false;
+        }
+        const cpu::PerCpu* self = cpu::CurrentCpu();
+        if (self == nullptr || self->held_locks_count != 0)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    bool m_enabled_here = false;
 };
 
 // A map transaction prepares every page-table frame before taking the
@@ -1360,68 +1418,103 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
     }
 
     constexpr u64 kSeenWordBits = 64;
-    constexpr u64 kSeenWordCount = (kMaxUserVmRegionsPerAs + kSeenWordBits - 1) / kSeenWordBits;
-    u64 destination_seen[kSeenWordCount]{};
-    u64 source_seen[kSeenWordCount]{};
     const u64 destination_pages = (destination_hi - destination_lo) / kPageSize;
     const u64 source_pages = (source_hi - source_lo) / kPageSize;
-    u64 destination_count = 0;
-    u64 source_count = 0;
+    const u64 destination_words = (destination_pages + kSeenWordBits - 1) / kSeenWordBits;
+    const u64 source_words = (source_pages + kSeenWordBits - 1) / kSeenWordBits;
+    const u64 destination_bytes = destination_words * sizeof(u64);
+    const u64 source_bytes = source_words * sizeof(u64);
+
+    struct SeenBitsetGuard
+    {
+        explicit SeenBitsetGuard(u64* ptr) : words(ptr) {}
+        ~SeenBitsetGuard()
+        {
+            if (words != nullptr)
+            {
+                KFree(words);
+            }
+        }
+        SeenBitsetGuard(const SeenBitsetGuard&) = delete;
+        SeenBitsetGuard& operator=(const SeenBitsetGuard&) = delete;
+
+        u64* words;
+    };
 
     // Validate both ledgers and every corresponding leaf before publishing or
-    // retiring anything. The bitsets make duplicate VA rows a refusal rather
-    // than allowing a matching row count to hide a hole.
+    // retiring anything. Heap-allocating the bitsets keeps up to 8 KiB off the
+    // kernel stack while making duplicate VA rows a refusal rather than
+    // allowing a matching row count to hide a hole.
     {
-        sync::SpinLockGuard guard(as->regions_lock);
-        for (u16 i = 0; i < as->region_count; ++i)
+        u64* const destination_seen = static_cast<u64*>(KMalloc(destination_bytes));
+        if (destination_seen == nullptr)
         {
-            const AddressSpaceUserRegion& region = as->regions[i];
-            const bool in_destination = region.vaddr >= destination_lo && region.vaddr < destination_hi;
-            const bool in_source = region.vaddr >= source_lo && region.vaddr < source_hi;
+            return false;
+        }
+        SeenBitsetGuard destination_seen_guard(destination_seen);
+        u64* const source_seen = static_cast<u64*>(KMalloc(source_bytes));
+        if (source_seen == nullptr)
+        {
+            return false;
+        }
+        SeenBitsetGuard source_seen_guard(source_seen);
+        memset(destination_seen, 0, destination_bytes);
+        memset(source_seen, 0, source_bytes);
 
-            if (!in_destination && !in_source)
+        u64 destination_count = 0;
+        u64 source_count = 0;
+        {
+            sync::SpinLockGuard guard(as->regions_lock);
+            for (u16 i = 0; i < as->region_count; ++i)
             {
-                if (region.reservation_token == destination_token.value_)
+                const AddressSpaceUserRegion& region = as->regions[i];
+                const bool in_destination = region.vaddr >= destination_lo && region.vaddr < destination_hi;
+                const bool in_source = region.vaddr >= source_lo && region.vaddr < source_hi;
+
+                if (!in_destination && !in_source)
+                {
+                    if (region.reservation_token == destination_token.value_)
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                const u64 page_index = in_destination ? (region.vaddr - destination_lo) / kPageSize
+                                                      : (region.vaddr - source_lo) / kPageSize;
+                u64* const seen = in_destination ? destination_seen : source_seen;
+                const u64 word = page_index / kSeenWordBits;
+                const u64 bit = u64{1} << (page_index % kSeenWordBits);
+                if ((seen[word] & bit) != 0)
                 {
                     return false;
                 }
-                continue;
-            }
+                seen[word] |= bit;
 
-            const u64 page_index =
-                in_destination ? (region.vaddr - destination_lo) / kPageSize : (region.vaddr - source_lo) / kPageSize;
-            u64* const seen = in_destination ? destination_seen : source_seen;
-            const u64 word = page_index / kSeenWordBits;
-            const u64 bit = u64{1} << (page_index % kSeenWordBits);
-            if ((seen[word] & bit) != 0)
-            {
-                return false;
-            }
-            seen[word] |= bit;
-
-            if ((in_destination && region.reservation_token != destination_token.value_) ||
-                (in_source && region.reservation_token != 0))
-            {
-                return false;
-            }
-            u64* pte = WalkToPteIn(as->pml4_virt, region.vaddr, nullptr);
-            if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kAddrMask) != region.frame)
-            {
-                return false;
-            }
-            if (in_destination)
-            {
-                ++destination_count;
-            }
-            else
-            {
-                ++source_count;
+                if ((in_destination && region.reservation_token != destination_token.value_) ||
+                    (in_source && region.reservation_token != 0))
+                {
+                    return false;
+                }
+                u64* pte = WalkToPteIn(as->pml4_virt, region.vaddr, nullptr);
+                if (pte == nullptr || (*pte & kPagePresent) == 0 || (*pte & kAddrMask) != region.frame)
+                {
+                    return false;
+                }
+                if (in_destination)
+                {
+                    ++destination_count;
+                }
+                else
+                {
+                    ++source_count;
+                }
             }
         }
-    }
-    if (destination_count != destination_pages || source_count != source_pages)
-    {
-        return false;
+        if (destination_count != destination_pages || source_count != source_pages)
+        {
+            return false;
+        }
     }
 
     // Validation succeeded under the same outer mutation transaction. Retire
@@ -1449,7 +1542,10 @@ bool AddressSpaceCommitUserReservationReplacingOwnedRange(AddressSpace* as,
             }
         }
         KASSERT(found, "mm/as", "validated replacement source page disappeared");
-        TlbShootdownAddr(as, retired.virt);
+        {
+            ScopedTaskIrqEnableForShootdown shootdown_irq;
+            TlbShootdownAddr(as, retired.virt);
+        }
         FreeFrame(retired.frame);
         ReleaseRetiredPageTables(retired.page_tables);
         ++retired_count;
@@ -1529,7 +1625,10 @@ bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
 
     // The transaction stays exclusive until every CPU has discarded the
     // old translation and only then returns the backing frame for reuse.
-    TlbShootdownAddr(as, retired.virt);
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownAddr(as, retired.virt);
+    }
     FreeFrame(retired.frame);
     ReleaseRetiredPageTables(retired.page_tables);
     return true;
@@ -1579,7 +1678,10 @@ bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceRese
         {
             break;
         }
-        TlbShootdownAddr(as, retired.virt);
+        {
+            ScopedTaskIrqEnableForShootdown shootdown_irq;
+            TlbShootdownAddr(as, retired.virt);
+        }
         FreeFrame(retired.frame);
         ReleaseRetiredPageTables(retired.page_tables);
     }
@@ -1681,7 +1783,10 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
     }
     KASSERT(reserve.next == reserve.count, "mm/as", "borrowed-range transaction left prepared tables unused");
     ReleasePageTableReserve(reserve);
-    TlbShootdownRange(as, virt, count * kPageSize);
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownRange(as, virt, count * kPageSize);
+    }
     return true;
 }
 
@@ -1820,7 +1925,10 @@ void AddressSpaceClearUserMappings(AddressSpace* as)
                         }
                         retired = DetachUserPageByIndexLocked(as, u16(as->region_count - 1));
                     }
-                    TlbShootdownAddr(as, retired.virt);
+                    {
+                        ScopedTaskIrqEnableForShootdown shootdown_irq;
+                        TlbShootdownAddr(as, retired.virt);
+                    }
                     FreeFrame(retired.frame);
                     ReleaseRetiredPageTables(retired.page_tables);
                 }
@@ -1895,7 +2003,10 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
     // Protect downgrades (e.g. RW→RO) leave stale RW entries in
     // peer-CPU TLBs that allow writes through after the PTE was
     // already narrowed. Broadcast the shootdown. See class FF.
-    TlbShootdownAddr(as, virt);
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownAddr(as, virt);
+    }
     return true;
 }
 
@@ -1967,7 +2078,10 @@ bool UnmapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* expected_fra
             AppendRetiredRangeTables(retired_tables, path);
         }
     }
-    TlbShootdownRange(as, virt, count * kPageSize);
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownRange(as, virt, count * kPageSize);
+    }
     ReleaseRetiredRangeTables(retired_tables);
     return true;
 }

@@ -190,6 +190,66 @@ __declspec(dllexport) NTSTATUS NtQuerySystemInformation(ULONG SystemInformationC
             out[8 + i] = (unsigned char)((ft >> (i * 8)) & 0xFF);
         return NTSTATUS_SUCCESS;
     }
+    if (SystemInformationClass == 2 /* SystemPerformanceInformation */)
+    {
+        const unsigned min_total = 312;
+        const unsigned full_total = 376;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = full_total;
+        if (SystemInformationLength < min_total)
+            return (NTSTATUS)0xC0000004;
+        const unsigned copy_len = (SystemInformationLength < full_total) ? SystemInformationLength : full_total;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < copy_len; ++i)
+            out[i] = 0;
+        long long ns = 0;
+        __asm__ volatile("int $0x80" : "=a"(ns) : "a"((long long)18) : "memory");
+        long long idle_100ns = ns / 100;
+        for (unsigned i = 0; i < 8; ++i)
+            out[i] = (unsigned char)((idle_100ns >> (i * 8)) & 0xFF);
+        out[74] = 0x02;  /* AvailablePages = 131072 */
+        out[78] = 0x40;  /* CommittedPages = 16384 */
+        out[82] = 0x04;  /* CommitLimit = 262144 */
+        out[113] = 0x04; /* PagedPoolPages = 1024 */
+        out[117] = 0x08; /* NonPagedPoolPages = 2048 */
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = copy_len;
+        return NTSTATUS_SUCCESS;
+    }
+    if (SystemInformationClass == 22 /* SystemPoolTagInformation */)
+    {
+        const unsigned tag_count = 4;
+        const unsigned total = 8 + tag_count * 40;
+        if (ReturnLength != (ULONG*)0)
+            *ReturnLength = total;
+        if (SystemInformationLength < total)
+            return (NTSTATUS)0xC0000004;
+        unsigned char* out = (unsigned char*)SystemInformation;
+        for (unsigned i = 0; i < total; ++i)
+            out[i] = 0;
+        *(ULONG*)out = tag_count;
+        static const char k_tags[4][4] = {
+            {'K', 'H', 'e', 'a'},
+            {'F', 'a', 't', '3'},
+            {'V', 'M', 'e', 'm'},
+            {'W', 'i', 'n', '3'},
+        };
+        for (unsigned t = 0; t < tag_count; ++t)
+        {
+            unsigned char* e = out + 8 + t * 40;
+            e[0] = (unsigned char)k_tags[t][0];
+            e[1] = (unsigned char)k_tags[t][1];
+            e[2] = (unsigned char)k_tags[t][2];
+            e[3] = (unsigned char)k_tags[t][3];
+            *(ULONG*)(e + 4) = 16 + t * 8;
+            *(ULONG*)(e + 8) = 4 + t;
+            *(unsigned long long*)(e + 16) = 4096ULL * (t + 1);
+            *(ULONG*)(e + 24) = 32 + t * 12;
+            *(ULONG*)(e + 28) = 8 + t * 2;
+            *(unsigned long long*)(e + 32) = 16384ULL * (t + 2);
+        }
+        return NTSTATUS_SUCCESS;
+    }
     return (NTSTATUS)0xC0000002;
 }
 

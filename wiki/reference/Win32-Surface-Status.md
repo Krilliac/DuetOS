@@ -3124,8 +3124,6 @@ above and are deliberately absent from this list.
 
 ### Graphics / media
 
-- **opengl32.dll** — OpenGL 1.1+. Common in older games and
-  CAD apps. Needs an ICD model + GLSL compiler.
 - **mfplat.dll** / **mf.dll** / **mfreadwrite.dll** — Media
   Foundation (video / audio playback, capture). Needed for
   any modern video app.
@@ -3149,8 +3147,6 @@ above and are deliberately absent from this list.
 - **dwmcore.dll** — DWM internal helpers (we have dwmapi
   but not dwmcore).
 - **opencl.dll** — OpenCL ICD loader.
-- **gdiplus.dll** — GDI+ (managed-style 2D). Lots of older
-  C# apps + System.Drawing back-end.
 - **printui.dll**, **winspool.drv**, **winspool.dll** —
   printing. Anyone calling PrintDocument loses.
 
@@ -3161,8 +3157,8 @@ above and are deliberately absent from this list.
 - **api-ms-win-mediafoundation-*.dll** — MF API set.
 - **dxva2.dll** / **dxgi1_2..6** — newer DXGI revisions
   beyond what we wrap.
-- **xinput9_1_0.dll**, **xinput1_3.dll**, **xinput1_2.dll**
-  — older XInput revisions; we ship 1_4 only.
+- **xinput9_1_0.dll**, **xinput1_2.dll** — older XInput
+  revisions; we ship `xinput1_4.dll` and `xinput1_3.dll` (see §11c).
 
 ### Networking
 
@@ -3218,8 +3214,7 @@ above and are deliberately absent from this list.
 
 - **sapi.dll** — SAPI5.
 - **oleacc.dll**, **uiautomationcore.dll** — accessibility.
-- **imm32.dll** — Input Method Manager (CJK IME).
-- **msctf.dll** — Text Services Framework.
+- **msctf.dll** — Text Services Framework. (`imm32.dll` is now shipped; see §11c.)
 
 ### Storage / removable / device
 
@@ -3966,6 +3961,39 @@ What's still GAP for the i386 set:
   user space and looping around the 4 KiB kernel I/O stage.
   Host ABI contracts for `gdi32_32_dib.h` and `msvcrt_32_stdio.h` are
   verified in `tests/host/test_pe32_surface_abi.cpp`.
+
+## 11c. Complex Windows Apps & Games Expansion (2026-12)
+
+The `feat/win32-complex-apps-games` branch expanded the shipped PE64 surface
+by 11 embedded DLLs (bringing total shipped PE64 DLLs from 44 to 55) along with
+loader, VM, SMP, and Vulkan SPIR-V upgrades validated against real Windows
+binaries (`vkcube.exe`, `7zFM.exe`, `WinRAR.exe`, `python.exe` 3.12,
+`UnityPlayer.dll` / `Black Ice.exe`, `UE3` `VNGame.exe` and `ShaderCompileWorker`).
+
+### New shipped PE64 DLLs
+
+- **`opengl32.dll`** (`0x10400000`, 110 exports + `wglGetProcAddress` GL 1.2..3.3 / WGL ARB/EXT resolver) — **REAL** WGL context lifecycle + software RGBA backbuffer rasterizer presenting via `SYS_VK_CALL` (`VkOp_PresentClient`), wired to `gdi32.dll` (`ChoosePixelFormat`, `DescribePixelFormat`, `GetPixelFormat`, `SetPixelFormat`, `SwapBuffers`).
+- **`xinput1_3.dll`** (`0x103A0000`, 11 exports) — **REAL** shared XInput surface with canonical Windows ordinals `@2..@8, @100..@103` (`XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputEnable`, `XInputGetStateEx`, etc.).
+- **`hid.dll`** (`0x10360000`, 26 exports) — **STUB** HID device/preparsed-data/caps API (`HidD_GetHidGuid` returns canonical HID GUID; device queries fail closed).
+- **`imm32.dll`** (`0x10370000`, 31 exports) — **STUB** IME context/composition/candidate API (clean non-IME defaults).
+- **`msimg32.dll`** (`0x10380000`, 5 exports) — **STUB** (`AlphaBlend`, `TransparentBlt`, `GradientFill`).
+- **`powrprof.dll`** (`0x10390000`, 13 exports) — **STUB** power scheme / suspend-resume notification / capabilities API.
+- **`gdiplus.dll`** (`0x103B0000`, 51 exports) — **STUB** GDI+ startup/shutdown, graphics, pen/brush/path, and bitmap lifecycle helpers.
+- **`wldap32.dll`** (`0x103C0000`, 16 canonical ordinal exports `@22..@301`) — **STUB** LDAP client entry points.
+- **`faultrep.dll`** (`0x103D0000`, 3 exports) — **STUB** (`ReportFault`, `AddERExcludedApplicationA/W`).
+- **`mpr.dll`** (`0x10320000`, 17 exports) — **STUB** `WNet*` network resource enumeration / connection helpers.
+- **`riched32.dll`** (`0x10330000`, 2 exports) — **STUB** (`REExtendedRegisterClass`, `CreateTextServices`).
+
+### Core DLL & runtime upgrades
+
+- **Loader & SxS DLL startup:** Multi-module static TLS (`_tls_index`, per-module TLS arrays, runtime TLS callbacks) plus topologically sorted spawn-time SxS `DllMain(DLL_PROCESS_ATTACH)` execution via the `kV0TlsTrampVa` startup trampoline (`kernel/loader/pe_loader.cpp`).
+- **Nested subdirectory `LoadLibrary`/`GetModuleHandle`:** `SYS_DLL_LOAD_FROM_PATH` (`kernel/syscall/syscall.cpp`) and `userland/libs/kernel32/kernel32_interlocked.c` accept safe normalized relative subpaths up to 127 bytes (e.g. `MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll`) on the process's SxS origin volume while keeping `/lib/` strictly flat leaf-only and rejecting `..`, `.`, `//`, `:`, leading/trailing `/`, and control characters.
+- **64-bit high-VA `MEM_RESERVE` arena & 4-vCPU SMP shootdown safety:** Added a 16 GiB lazy-reserve high canonical arena (`kWin32VmapHighVa = 0x0000020000000000`) consuming zero physical frames until `MEM_COMMIT` (`kernel/proc/process.h`, `kernel/subsystems/win32/vmap_syscall.cpp`), and scoped task-context IRQ enablement around `ConfirmedUserTlbShootdown` in `kernel/mm/address_space.cpp` + `vmap_syscall.cpp` so multithreaded `VirtualProtect`/`VirtualFree`/`munmap`/`mprotect` never panic on 4 vCPUs.
+- **Vulkan SPIR-V & pipeline shader retention:** SPIR-V executor (`ArrayStride` UBO reads, `Struct` member `BuiltIn::Position`, chained `OpAccessChain`, `OpDPdx`/`OpDPdy`) plus shader module retention across `vkDestroyShaderModule` while referenced by live `VkPipeline` objects.
+- **Foundation & GUI DLL coverage:**
+  - `ntdll.dll` / `kernel32.dll` / `kernelbase.dll`: `RtlPcToFileHeader` via `SYS_MODULE_BASE_BY_VA` (`207`), `InitializeProcThreadAttributeList` / `UpdateProcThreadAttribute` / `DeleteProcThreadAttributeList`, `CreateDirectoryA/W`, `CreateFileA/W` directory probing returning `ERROR_ACCESS_DENIED` (`5`), `FindFirstFileA/W` (`ERROR_FILE_NOT_FOUND`) & `FindNextFileA/W` (`ERROR_NO_MORE_FILES`), anchored in-place `.` / `..` path collapsing (`kernel32_collapse_dot_segments`), `PathCchSkipRoot` / `PathCchCombineEx`, and timer-queue/wait/thread/pipe/Pss helpers.
+  - `vcruntime140.dll` / `ucrtbase.dll` / `msvcrt.dll`: `strchr`/`strrchr`/`wcschr`/`wcsrchr`, `__current_exception*`, `__std_type_info_destroy_list`; `ucrtbase` `ENOENT`/`_doserrno` on open/stat/unlink failure plus CPython string/runtime/env/fs/time/core-math exports; `msvcrt` C++ `operator new`/`delete` (`??2@YAPEAX_K@Z`, `??_U@YAPEAX_K@Z`, `??3@YAXPEAX@Z`, `??_V@YAXPEAX@Z`) and freestanding `sqrt`/`sqrtf`/`pow`/`powf`.
+  - `user32.dll` / `gdi32.dll` / `comctl32.dll` / `advapi32.dll` / `ole32.dll` / `shlwapi.dll` / `winmm.dll` / `crypt32.dll`: child `WM_NCCREATE`/`WM_CREATE` dispatch & child paint chrome, `RT_MENU` `LoadMenuA/W`, real `CreateStatusWindowA/W`/`CreateToolbarEx`, `EnumDisplayDevicesA`/`EnumDisplaySettingsA`, `RawInput*`, `DisplayConfig*`, `MsgWaitForMultipleObjects`, `CoCreateGuid`, `PropVariantClear`/`Copy`, `waveIn*`/`waveOutGetDevCaps*`, and CryptoAPI/registry helpers.
 
 ## 12. Where to start filling things in
 

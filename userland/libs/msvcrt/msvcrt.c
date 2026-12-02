@@ -2555,3 +2555,255 @@ __declspec(dllexport) size_t wcrtomb(char* s, wchar_t16 wc, void* ps)
     *s = (char)(wc & 0xFF);
     return 1;
 }
+
+static unsigned int g_msvcrt_rand_state = 1u;
+
+__declspec(dllexport) void srand(unsigned int seed)
+{
+    g_msvcrt_rand_state = seed;
+}
+
+__declspec(dllexport) int rand(void)
+{
+    g_msvcrt_rand_state = g_msvcrt_rand_state * 214013u + 2531011u;
+    return (int)((g_msvcrt_rand_state >> 16) & 0x7FFFu);
+}
+
+__declspec(dllexport) long _filelength(int fd)
+{
+    return (long)_filelengthi64(fd);
+}
+
+__declspec(dllexport) int _snprintf_s(char* buf, size_t size_of_buffer, size_t count, const char* fmt, ...)
+{
+    if (!buf || size_of_buffer == 0 || !fmt)
+        return -1;
+    size_t lim = size_of_buffer;
+    if (count != (size_t)-1 && count + 1 < lim)
+        lim = count + 1;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = msvcrt_vfmt(buf, lim, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= lim)
+    {
+        buf[lim - 1] = '\0';
+        return (count == (size_t)-1) ? -1 : -1;
+    }
+    return n;
+}
+
+__declspec(dllexport) int strncpy_s(char* dst, size_t dstsz, const char* src, size_t count)
+{
+    if (!dst || dstsz == 0)
+        return 22; /* EINVAL */
+    if (!src)
+    {
+        dst[0] = '\0';
+        return 22;
+    }
+    size_t lim = dstsz - 1;
+    if (count != (size_t)-1 && count < lim)
+        lim = count;
+    size_t i = 0;
+    while (i < lim && src[i] != '\0')
+    {
+        dst[i] = src[i];
+        ++i;
+    }
+    dst[i] = '\0';
+    return 0;
+}
+
+__declspec(dllexport) int strncat_s(char* dst, size_t dstsz, const char* src, size_t count)
+{
+    if (!dst || dstsz == 0)
+        return 22;
+    if (!src)
+        return 22;
+    size_t pos = 0;
+    while (pos < dstsz && dst[pos] != '\0')
+        ++pos;
+    if (pos == dstsz)
+        return 22;
+    size_t avail = dstsz - 1 - pos;
+    if (count != (size_t)-1 && count < avail)
+        avail = count;
+    size_t i = 0;
+    while (i < avail && src[i] != '\0')
+    {
+        dst[pos + i] = src[i];
+        ++i;
+    }
+    dst[pos + i] = '\0';
+    return 0;
+}
+
+/* ------------------------------------------------------------------
+ * C++ operator new / delete exports (used by D3DCOMPILER_46.dll et al.)
+ * and freestanding math helpers (sqrt / sqrtf / pow / powf for d3dx9).
+ * ------------------------------------------------------------------ */
+
+int _fltused = 0x9875;
+
+__attribute__((used)) void* msvcrt_op_new(size_t sz)
+{
+    size_t req = (sz == 0) ? 1 : sz;
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)req) : "memory");
+    return (void*)rv;
+}
+
+__attribute__((used)) void msvcrt_op_delete(void* p)
+{
+    if (!p)
+        return;
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)p)
+                     : "memory");
+}
+
+__asm__(".section .drectve,\"yn\"\n\t"
+        ".ascii \" /EXPORT:??2@YAPEAX_K@Z=msvcrt_op_new\"\n\t"
+        ".ascii \" /EXPORT:??_U@YAPEAX_K@Z=msvcrt_op_new\"\n\t"
+        ".ascii \" /EXPORT:??3@YAXPEAX@Z=msvcrt_op_delete\"\n\t"
+        ".ascii \" /EXPORT:??_V@YAXPEAX@Z=msvcrt_op_delete\"\n\t"
+        ".text\n\t");
+
+union msvcrt_f64_bits
+{
+    double d;
+    unsigned long long u;
+};
+
+union msvcrt_f32_bits
+{
+    float f;
+    unsigned int u;
+};
+
+__declspec(dllexport) double sqrt(double x)
+{
+    if (x < 0.0)
+    {
+        union msvcrt_f64_bits nan_b;
+        nan_b.u = 0x7FF8000000000000ULL;
+        return nan_b.d;
+    }
+    if (x == 0.0 || x != x)
+        return x;
+    double r;
+    __asm__("sqrtsd %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+__declspec(dllexport) float sqrtf(float x)
+{
+    if (x < 0.0f)
+    {
+        union msvcrt_f32_bits nan_b;
+        nan_b.u = 0x7FC00000u;
+        return nan_b.f;
+    }
+    if (x == 0.0f || x != x)
+        return x;
+    float r;
+    __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+    return r;
+}
+
+static double msvcrt_log2_pos(double x)
+{
+    union msvcrt_f64_bits b;
+    b.d = x;
+    int e = (int)((b.u >> 52) & 0x7FFu) - 1023;
+    if (e == -1023)
+    {
+        b.d = x * 4503599627370496.0;
+        e = (int)((b.u >> 52) & 0x7FFu) - 1023 - 52;
+    }
+    b.u = (b.u & 0x000FFFFFFFFFFFFFULL) | (1023ULL << 52);
+    double m = b.d; /* [1.0, 2.0) */
+    if (m > 1.4142135623730951)
+    {
+        m *= 0.5;
+        e += 1;
+    }
+    /* ln(m) = 2 * (z + z^3/3 + z^5/5 + z^7/7 + z^9/9), z = (m-1)/(m+1) */
+    double z = (m - 1.0) / (m + 1.0);
+    double z2 = z * z;
+    double p = z * (2.0 + z2 * (2.0 / 3.0 + z2 * (2.0 / 5.0 + z2 * (2.0 / 7.0 + z2 * (2.0 / 9.0)))));
+    return (double)e + p * 1.44269504088896340736;
+}
+
+static double msvcrt_exp2_d(double x)
+{
+    if (x >= 1024.0)
+    {
+        union msvcrt_f64_bits inf_b;
+        inf_b.u = 0x7FF0000000000000ULL;
+        return inf_b.d;
+    }
+    if (x <= -1075.0)
+        return 0.0;
+    long long ki = (long long)(x >= 0.0 ? (x + 0.5) : (x - 0.5));
+    double f = (x - (double)ki) * 0.69314718055994530942; /* f in [-ln2/2, ln2/2] */
+    double ef =
+        1.0 + f * (1.0 + f * (0.5 + f * (1.0 / 6.0 + f * (1.0 / 24.0 + f * (1.0 / 120.0 + f * (1.0 / 720.0))))));
+    int exp_i = (int)ki;
+    while (exp_i > 1023)
+    {
+        ef *= 8.98846567431158e+307;
+        exp_i -= 1023;
+    }
+    while (exp_i < -1022)
+    {
+        ef *= 2.2250738585072014e-308;
+        exp_i += 1022;
+    }
+    union msvcrt_f64_bits sc;
+    sc.u = (unsigned long long)(exp_i + 1023) << 52;
+    return ef * sc.d;
+}
+
+__declspec(dllexport) double pow(double x, double y)
+{
+    if (y == 0.0 || x == 1.0)
+        return 1.0;
+    if (x != x || y != y)
+    {
+        union msvcrt_f64_bits nan_b;
+        nan_b.u = 0x7FF8000000000000ULL;
+        return nan_b.d;
+    }
+    if (x == 0.0)
+    {
+        if (y > 0.0)
+            return 0.0;
+        union msvcrt_f64_bits inf_b;
+        inf_b.u = 0x7FF0000000000000ULL;
+        return inf_b.d;
+    }
+    int neg = 0;
+    if (x < 0.0)
+    {
+        long long yi = (long long)y;
+        if ((double)yi != y)
+        {
+            union msvcrt_f64_bits nan_b;
+            nan_b.u = 0x7FF8000000000000ULL;
+            return nan_b.d;
+        }
+        neg = (int)(yi & 1LL);
+        x = -x;
+    }
+    double r = msvcrt_exp2_d(y * msvcrt_log2_pos(x));
+    return neg ? -r : r;
+}
+
+__declspec(dllexport) float powf(float x, float y)
+{
+    return (float)pow((double)x, (double)y);
+}

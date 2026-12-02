@@ -116,6 +116,12 @@ bool Fat32VolumeIsReadOnly(const Volume* v);
 /// volume, I/O error) returns false and logs a diagnostic.
 bool Fat32Probe(u32 block_handle, u32* out_index);
 
+/// Walk every currently registered block device (including GPT partition
+/// handles created by `gpt::GptProbeAllBlockDevices`) and call `Fat32Probe`
+/// on each. Safe and idempotent for already-mounted DuetOS volumes; runs
+/// unconditionally at boot (including Release builds).
+void Fat32ProbeAllBlockDevices();
+
 /// Explicit, opt-in, strictly READ-ONLY mount for a foreign FAT32
 /// volume (e.g. Windows ESP, Linux FAT, removable USB media) for
 /// interop reading. Deliberately bypasses the DuetOS ownership-marker

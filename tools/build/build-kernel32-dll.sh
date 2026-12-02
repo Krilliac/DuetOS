@@ -447,17 +447,26 @@ set +e
     /export:GetCurrentFiber /export:GetFiberData \
     /export:IsThreadAFiber \
     /export:FlsAlloc /export:FlsFree \
-    /export:FlsGetValue /export:FlsSetValue \
+    /export:FlsGetValue /export:FlsGetValue2 /export:FlsSetValue \
     /export:GetLogicalDriveStringsW /export:GetLargePageMinimum \
     /export:GetTempPath2A /export:GetTempPath2W \
     /export:IsDBCSLeadByteEx /export:SetFileApisToOEM /export:SetFileApisToANSI \
     /export:FileTimeToDosDateTime /export:DosDateTimeToFileTime \
-    /export:LocalFileTimeToFileTime \
+    /export:LocalFileTimeToFileTime /export:TzSpecificLocalTimeToSystemTime \
     /export:CreateHardLinkW /export:MoveFileWithProgressW \
+    /export:CopyFileExW /export:ReplaceFileW /export:GetShortPathNameW \
+    /export:FindFirstChangeNotificationW /export:FindNextChangeNotification /export:FindCloseChangeNotification \
+    /export:QueryDosDeviceW \
     /export:FindFirstStreamW /export:FindNextStreamW \
     /export:GetFileType /export:GetFinalPathNameByHandleW \
     /export:ReadFileEx /export:WriteFileEx \
-    /export:WriteConsoleOutputA \
+    /export:WriteConsoleOutputA /export:WriteConsoleOutputCharacterA \
+    /export:SetConsoleWindowInfo /export:Beep /export:AttachConsole \
+    /export:GlobalAddAtomW /export:GlobalFindAtomW /export:GlobalGetAtomNameW \
+    /export:GetUserDefaultLocaleName /export:IsValidLocaleName /export:LocaleNameToLCID /export:LCIDToLocaleName \
+    /export:GetLocaleInfoEx /export:GetDateFormatW /export:GetDateFormatEx /export:GetTimeFormatW /export:GetTimeFormatEx \
+    /export:EnumSystemLocalesEx /export:LCMapStringEx \
+    /export:HeapLock /export:HeapUnlock /export:HeapWalk /export:HeapQueryInformation \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

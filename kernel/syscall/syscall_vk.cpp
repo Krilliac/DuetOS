@@ -2,11 +2,14 @@
 
 #include "drivers/video/display_info.h"
 #include "drivers/video/framebuffer.h"
+#include "drivers/video/theme.h"
+#include "drivers/video/widget.h"
 #include "mm/kheap.h"
 #include "mm/paging.h"
 #include "proc/process.h"
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
+#include "subsystems/win32/window_syscall.h"
 #include "syscall/syscall.h"
 
 /*
@@ -483,6 +486,16 @@ u64 OpUpdateDescriptorSet(arch::TrapFrame* frame)
                : 0;
 }
 
+u64 OpUpdateDescriptorSetSampled(arch::TrapFrame* frame)
+{
+    const u64 packed = frame->r10;
+    const u32 binding = static_cast<u32>(packed & 0xFFFFFFFFull);
+    const auto type = static_cast<vk::VkDescriptorType>(packed >> 32);
+    return (vk::VkUpdateDescriptorSetSampled(frame->rdx, binding, type, frame->r8, frame->r9) == vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
 u64 OpCreateDescriptorSetLayout(arch::TrapFrame* frame)
 {
     vk::VkDescriptorSetLayout out = 0;
@@ -543,6 +556,362 @@ u64 OpQueueSubmit(arch::TrapFrame* frame)
     // are synchronous; the userland sees an immediately-signalled
     // result regardless).
     return (vk::VkQueueSubmit(frame->rdx, 1, &cb, 0) == vk::VkResult::Success) ? 1 : 0;
+}
+
+struct BeginRenderPassArgsDuet
+{
+    u64 rp;
+    u64 fb;
+    i32 x;
+    i32 y;
+    u32 w;
+    u32 h;
+    u32 argb;
+    u32 pad;
+};
+
+struct CopyBufferArgsDuet
+{
+    u64 src;
+    u64 dst;
+    u64 src_offset;
+    u64 dst_offset;
+    u64 size;
+};
+
+struct CopyBufferToImageArgsDuet
+{
+    u64 src_buffer;
+    u64 dst_image;
+    u64 src_offset;
+    u32 width;
+    u32 height;
+};
+
+struct SetVertexInputArgsDuet
+{
+    u32 binding;
+    u32 stride_bytes;
+    u32 attribute_count;
+    u32 pad;
+    vk::VkVertexAttributeDuet attrs[vk::kMaxVertexAttributes];
+};
+
+vk::VkClearColorValue UnpackArgbClear(u32 argb)
+{
+    vk::VkClearColorValue cv{};
+    cv.uint32[0] = (argb >> 16) & 0xFFu;
+    cv.uint32[1] = (argb >> 8) & 0xFFu;
+    cv.uint32[2] = argb & 0xFFu;
+    cv.uint32[3] = (argb >> 24) & 0xFFu;
+    return cv;
+}
+
+u64 OpGetPhysicalDeviceProperties(arch::TrapFrame* frame)
+{
+    if (frame->r10 == 0)
+        return 0;
+    vk::VkPhysicalDeviceProperties props{};
+    if (vk::VkGetPhysicalDeviceProperties(frame->rdx, &props) != vk::VkResult::Success)
+        return 0;
+    return mm::CopyToUser(reinterpret_cast<void*>(frame->r10), &props, sizeof(props)) ? 1 : 0;
+}
+
+u64 OpGetPhysicalDeviceMemoryProperties(arch::TrapFrame* frame)
+{
+    if (frame->r10 == 0)
+        return 0;
+    vk::VkPhysicalDeviceMemoryProperties mp{};
+    if (vk::VkGetPhysicalDeviceMemoryProperties(frame->rdx, &mp) != vk::VkResult::Success)
+        return 0;
+    return mm::CopyToUser(reinterpret_cast<void*>(frame->r10), &mp, sizeof(mp)) ? 1 : 0;
+}
+
+u64 OpGetPhysicalDeviceQueueFamilyProperties(arch::TrapFrame* frame)
+{
+    const u64 count_ptr = frame->r10;
+    const u64 array_ptr = frame->r8;
+    if (count_ptr == 0)
+        return 0;
+    u32 count = (array_ptr != 0) ? UserLoad<u32>(count_ptr, 0u) : 0u;
+    vk::VkQueueFamilyProperties qprops[4]{};
+    if (count > 4)
+        count = 4;
+    const vk::VkResult r =
+        vk::VkGetPhysicalDeviceQueueFamilyProperties(frame->rdx, &count, (array_ptr != 0) ? qprops : nullptr);
+    if (!UserStore<u32>(count_ptr, count))
+        return 0;
+    if (array_ptr != 0 && count > 0)
+    {
+        if (!mm::CopyToUser(reinterpret_cast<void*>(array_ptr), qprops, count * sizeof(vk::VkQueueFamilyProperties)))
+            return 0;
+    }
+    return (r == vk::VkResult::Success) ? 1 : (r == vk::VkResult::Incomplete ? 6 : 0);
+}
+
+u64 OpCreateImageView(arch::TrapFrame* frame)
+{
+    vk::VkImageView out = 0;
+    return (vk::VkCreateImageView(frame->rdx, frame->r10, &out) == vk::VkResult::Success) ? out : 0;
+}
+
+u64 OpDestroyImageView(arch::TrapFrame* frame)
+{
+    vk::VkDestroyImageView(frame->rdx, frame->r10);
+    return 1;
+}
+
+u64 OpCreateFramebuffer(arch::TrapFrame* frame)
+{
+    const vk::VkExtent2D ext{static_cast<u32>(frame->r9 >> 32), static_cast<u32>(frame->r9 & 0xFFFFFFFFull)};
+    vk::VkFramebuffer out = 0;
+    return (vk::VkCreateFramebuffer(frame->rdx, frame->r10, frame->r8, ext, &out) == vk::VkResult::Success) ? out : 0;
+}
+
+u64 OpDestroyFramebuffer(arch::TrapFrame* frame)
+{
+    vk::VkDestroyFramebuffer(frame->rdx, frame->r10);
+    return 1;
+}
+
+u64 OpCreateFence(arch::TrapFrame* frame)
+{
+    vk::VkFence out = 0;
+    return (vk::VkCreateFence(frame->rdx, frame->r10 != 0, &out) == vk::VkResult::Success) ? out : 0;
+}
+
+u64 OpDestroyFence(arch::TrapFrame* frame)
+{
+    vk::VkDestroyFence(frame->rdx, frame->r10);
+    return 1;
+}
+
+u64 OpWaitForFences(arch::TrapFrame* frame)
+{
+    const u32 count = static_cast<u32>(frame->r10);
+    if (count == 0 || count > 16 || frame->r8 == 0)
+        return 0;
+    vk::VkFence fences[16]{};
+    if (!mm::CopyFromUser(fences, reinterpret_cast<const void*>(frame->r8), count * sizeof(vk::VkFence)))
+        return 0;
+    return (vk::VkWaitForFences(frame->rdx, count, fences, frame->r9) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpResetFences(arch::TrapFrame* frame)
+{
+    const vk::VkFence f = frame->r10;
+    return (vk::VkResetFences(frame->rdx, 1, &f) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpGetFenceStatus(arch::TrapFrame* frame)
+{
+    const vk::VkResult r = vk::VkGetFenceStatus(frame->rdx, frame->r10);
+    return static_cast<u64>(static_cast<i64>(static_cast<i32>(r)));
+}
+
+u64 OpCreateSemaphore(arch::TrapFrame* frame)
+{
+    vk::VkSemaphore out = 0;
+    return (vk::VkCreateSemaphore(frame->rdx, &out) == vk::VkResult::Success) ? out : 0;
+}
+
+u64 OpDestroySemaphore(arch::TrapFrame* frame)
+{
+    vk::VkDestroySemaphore(frame->rdx, frame->r10);
+    return 1;
+}
+
+u64 OpCreateSampler(arch::TrapFrame* frame)
+{
+    const u32 packed = static_cast<u32>(frame->r10);
+    vk::VkSamplerCreateInfo info{};
+    info.magFilter = static_cast<vk::VkFilter>((packed >> 16) & 0x1u);
+    info.minFilter = info.magFilter;
+    info.addressModeU = static_cast<vk::VkSamplerAddressMode>(packed & 0x3u);
+    info.addressModeV = static_cast<vk::VkSamplerAddressMode>((packed >> 8) & 0x3u);
+    info.addressModeW = info.addressModeU;
+    vk::VkSampler out = 0;
+    return (vk::VkCreateSampler(frame->rdx, &info, &out) == vk::VkResult::Success) ? out : 0;
+}
+
+u64 OpDestroySampler(arch::TrapFrame* frame)
+{
+    vk::VkDestroySampler(frame->rdx, frame->r10);
+    return 1;
+}
+
+u64 OpCmdBeginRenderPass(arch::TrapFrame* frame)
+{
+    BeginRenderPassArgsDuet args{};
+    if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
+        return 0;
+    const vk::VkRect2D area{{args.x, args.y}, {args.w, args.h}};
+    const vk::VkClearColorValue cv = UnpackArgbClear(args.argb);
+    return (vk::VkCmdBeginRenderPass(frame->rdx, args.rp, args.fb, area, cv) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpCmdEndRenderPass(arch::TrapFrame* frame)
+{
+    return (vk::VkCmdEndRenderPass(frame->rdx) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpCmdNextSubpass(arch::TrapFrame* frame)
+{
+    return (vk::VkCmdNextSubpass(frame->rdx, static_cast<u32>(frame->r10)) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpCmdDrawIndexed(arch::TrapFrame* frame)
+{
+    const u32 index_count = static_cast<u32>(frame->r10 >> 32);
+    const u32 first_index = static_cast<u32>(frame->r10 & 0xFFFFFFFFull);
+    const i32 vertex_offset = static_cast<i32>(static_cast<u32>(frame->r8 >> 32));
+    const u32 instance_count = static_cast<u32>(frame->r8 & 0xFFFFFFFFull);
+    const u32 first_instance = static_cast<u32>(frame->r9 & 0xFFFFFFFFull);
+    return (vk::VkCmdDrawIndexed(frame->rdx, index_count, instance_count ? instance_count : 1u, first_index,
+                                 vertex_offset, first_instance) == vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpCmdCopyBuffer(arch::TrapFrame* frame)
+{
+    CopyBufferArgsDuet args{};
+    if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
+        return 0;
+    return (vk::VkCmdCopyBuffer(frame->rdx, args.src, args.dst, args.src_offset, args.dst_offset, args.size) ==
+            vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpCmdCopyBufferToImage(arch::TrapFrame* frame)
+{
+    CopyBufferToImageArgsDuet args{};
+    if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
+        return 0;
+    return (vk::VkCmdCopyBufferToImage(frame->rdx, args.src_buffer, args.dst_image, args.src_offset, args.width,
+                                       args.height) == vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpCmdPipelineBarrier(arch::TrapFrame* frame)
+{
+    return (vk::VkCmdPipelineBarrier(frame->rdx, static_cast<u32>(frame->r10), static_cast<u32>(frame->r8),
+                                     static_cast<u32>(frame->r9)) == vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpCmdSetViewportScissor(arch::TrapFrame* frame)
+{
+    const bool is_scissor = (frame->r10 != 0);
+    const i32 x = static_cast<i32>(static_cast<u32>(frame->r8 >> 32));
+    const i32 y = static_cast<i32>(static_cast<u32>(frame->r8 & 0xFFFFFFFFull));
+    const u32 w = static_cast<u32>(frame->r9 >> 32);
+    const u32 h = static_cast<u32>(frame->r9 & 0xFFFFFFFFull);
+    if (is_scissor)
+    {
+        const vk::VkRect2D sc{{x, y}, {w, h}};
+        return (vk::VkCmdSetScissor(frame->rdx, 0, 1, &sc) == vk::VkResult::Success) ? 1 : 0;
+    }
+    const vk::VkViewport vp{
+        static_cast<float>(x), static_cast<float>(y), static_cast<float>(w), static_cast<float>(h), 0.0f, 1.0f,
+    };
+    return (vk::VkCmdSetViewport(frame->rdx, 0, 1, &vp) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpResetCommandBuffer(arch::TrapFrame* frame)
+{
+    return (vk::VkResetCommandBuffer(frame->rdx) == vk::VkResult::Success) ? 1 : 0;
+}
+
+u64 OpResetCommandPool(arch::TrapFrame* frame)
+{
+    return (vk::VkResetCommandPool(frame->rdx, frame->r10, static_cast<u32>(frame->r8)) == vk::VkResult::Success) ? 1
+                                                                                                                  : 0;
+}
+
+u64 OpQueueSubmitWithFence(arch::TrapFrame* frame)
+{
+    const u32 cb_count = static_cast<u32>(frame->r10);
+    if (cb_count > 16 || (cb_count > 0 && frame->r8 == 0))
+        return 0;
+    vk::VkCommandBuffer cbs[16]{};
+    if (cb_count > 0 &&
+        !mm::CopyFromUser(cbs, reinterpret_cast<const void*>(frame->r8), cb_count * sizeof(vk::VkCommandBuffer)))
+        return 0;
+    return (vk::VkQueueSubmit(frame->rdx, cb_count, cb_count ? cbs : nullptr, frame->r9) == vk::VkResult::Success) ? 1
+                                                                                                                   : 0;
+}
+
+u64 OpCmdPushConstants(arch::TrapFrame* frame)
+{
+    const u32 offset = static_cast<u32>(frame->r8 >> 32);
+    const u32 size = static_cast<u32>(frame->r8 & 0xFFFFFFFFull);
+    if (size > vk::kMaxPushConstantBytes)
+        return 0;
+    u8 buf[vk::kMaxPushConstantBytes]{};
+    if (size > 0 && (frame->r9 == 0 || !mm::CopyFromUser(buf, reinterpret_cast<const void*>(frame->r9), size)))
+        return 0;
+    return (vk::VkCmdPushConstants(frame->rdx, frame->r10, 0x1Fu, offset, size, size ? buf : nullptr) ==
+            vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpSetVertexInputDuet(arch::TrapFrame* frame)
+{
+    SetVertexInputArgsDuet args{};
+    if (frame->r10 == 0 || !mm::CopyFromUser(&args, reinterpret_cast<const void*>(frame->r10), sizeof(args)))
+        return 0;
+    if (args.attribute_count > vk::kMaxVertexAttributes)
+        args.attribute_count = vk::kMaxVertexAttributes;
+    const vk::VkVertexBindingDuet b{args.binding, args.stride_bytes};
+    return (vk::VkSetVertexInputDuet(frame->rdx, &b, 1u, args.attrs, args.attribute_count) == vk::VkResult::Success)
+               ? 1
+               : 0;
+}
+
+u64 OpPresentClient(arch::TrapFrame* frame)
+{
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+        return 0;
+    const u64 hwnd = frame->rdx;
+    const u32 w = static_cast<u32>(frame->r10);
+    const u32 h = static_cast<u32>(frame->r8);
+    const u64 user_pixels = frame->r9;
+    if (hwnd == 0 || w == 0 || h == 0 || user_pixels == 0)
+        return 0;
+    const u64 bytes64 = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
+    if (bytes64 > drivers::video::kWinMaxPresentBytes)
+        return 0;
+    u32* staging = static_cast<u32*>(mm::KMalloc(bytes64));
+    if (staging == nullptr)
+        return 0;
+    if (!mm::CopyFromUser(staging, reinterpret_cast<const void*>(user_pixels), bytes64))
+    {
+        mm::KFree(staging);
+        return 0;
+    }
+    drivers::video::CompositorLock();
+    const u32 h_comp = subsystems::win32::HwndToCompositorHandleForCaller(hwnd, proc->pid);
+    bool ok = false;
+    u32* to_free = staging;
+    if (h_comp != drivers::video::kWindowInvalid)
+    {
+        to_free = drivers::video::WindowSwapPresentBuffer(h_comp, staging, w, h);
+        const drivers::video::Theme& theme = drivers::video::ThemeCurrent();
+        drivers::video::DesktopCompose(theme.desktop_bg, nullptr);
+        ok = true;
+    }
+    drivers::video::CompositorUnlock();
+    if (to_free != nullptr)
+        mm::KFree(to_free);
+    if (ok)
+        drivers::video::FramebufferPresent();
+    return ok ? 1 : 0;
 }
 
 u64 OpClearFramebufferRgba(arch::TrapFrame* frame)
@@ -624,24 +993,38 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpBindBufferMemory;
     using ::duetos::core::kVkOpBindImageMemory;
     using ::duetos::core::kVkOpClearFramebufferRgba;
+    using ::duetos::core::kVkOpCmdBeginRenderPass;
     using ::duetos::core::kVkOpCmdBindDescriptorSet;
     using ::duetos::core::kVkOpCmdBindIndexBuffer;
     using ::duetos::core::kVkOpCmdBindPipeline;
     using ::duetos::core::kVkOpCmdBindVertexBuffer;
     using ::duetos::core::kVkOpCmdClearColorImage;
+    using ::duetos::core::kVkOpCmdCopyBuffer;
+    using ::duetos::core::kVkOpCmdCopyBufferToImage;
     using ::duetos::core::kVkOpCmdDispatch;
     using ::duetos::core::kVkOpCmdDraw;
+    using ::duetos::core::kVkOpCmdDrawIndexed;
+    using ::duetos::core::kVkOpCmdEndRenderPass;
+    using ::duetos::core::kVkOpCmdNextSubpass;
+    using ::duetos::core::kVkOpCmdPipelineBarrier;
+    using ::duetos::core::kVkOpCmdPushConstants;
+    using ::duetos::core::kVkOpCmdSetViewportScissor;
     using ::duetos::core::kVkOpCreateBuffer;
     using ::duetos::core::kVkOpCreateCommandPool;
     using ::duetos::core::kVkOpCreateComputePipeline;
     using ::duetos::core::kVkOpCreateDescriptorPool;
     using ::duetos::core::kVkOpCreateDescriptorSetLayout;
     using ::duetos::core::kVkOpCreateDevice;
+    using ::duetos::core::kVkOpCreateFence;
+    using ::duetos::core::kVkOpCreateFramebuffer;
     using ::duetos::core::kVkOpCreateGraphicsPipeline;
     using ::duetos::core::kVkOpCreateImage;
+    using ::duetos::core::kVkOpCreateImageView;
     using ::duetos::core::kVkOpCreateInstance;
     using ::duetos::core::kVkOpCreatePipelineLayout;
     using ::duetos::core::kVkOpCreateRenderPass;
+    using ::duetos::core::kVkOpCreateSampler;
+    using ::duetos::core::kVkOpCreateSemaphore;
     using ::duetos::core::kVkOpCreateShaderModule;
     using ::duetos::core::kVkOpCreateSurfaceDuet;
     using ::duetos::core::kVkOpDestroyBuffer;
@@ -649,11 +1032,16 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpDestroyDescriptorPool;
     using ::duetos::core::kVkOpDestroyDescriptorSetLayout;
     using ::duetos::core::kVkOpDestroyDevice;
+    using ::duetos::core::kVkOpDestroyFence;
+    using ::duetos::core::kVkOpDestroyFramebuffer;
     using ::duetos::core::kVkOpDestroyImage;
+    using ::duetos::core::kVkOpDestroyImageView;
     using ::duetos::core::kVkOpDestroyInstance;
     using ::duetos::core::kVkOpDestroyPipeline;
     using ::duetos::core::kVkOpDestroyPipelineLayout;
     using ::duetos::core::kVkOpDestroyRenderPass;
+    using ::duetos::core::kVkOpDestroySampler;
+    using ::duetos::core::kVkOpDestroySemaphore;
     using ::duetos::core::kVkOpDestroyShaderModule;
     using ::duetos::core::kVkOpDestroySurface;
     using ::duetos::core::kVkOpDeviceWaitIdle;
@@ -662,14 +1050,26 @@ void DoVkCall(arch::TrapFrame* frame)
     using ::duetos::core::kVkOpFreeCommandBuffer;
     using ::duetos::core::kVkOpFreeMemory;
     using ::duetos::core::kVkOpGetDeviceQueue;
+    using ::duetos::core::kVkOpGetFenceStatus;
     using ::duetos::core::kVkOpGetInstanceVersion;
+    using ::duetos::core::kVkOpGetPhysicalDeviceMemoryProperties;
+    using ::duetos::core::kVkOpGetPhysicalDeviceProperties;
+    using ::duetos::core::kVkOpGetPhysicalDeviceQueueFamilyProperties;
     using ::duetos::core::kVkOpGetStatsCounter;
     using ::duetos::core::kVkOpMapMemory;
     using ::duetos::core::kVkOpPresent;
+    using ::duetos::core::kVkOpPresentClient;
     using ::duetos::core::kVkOpQueueSubmit;
+    using ::duetos::core::kVkOpQueueSubmitWithFence;
     using ::duetos::core::kVkOpQueueWaitIdle;
+    using ::duetos::core::kVkOpResetCommandBuffer;
+    using ::duetos::core::kVkOpResetCommandPool;
+    using ::duetos::core::kVkOpResetFences;
+    using ::duetos::core::kVkOpSetVertexInputDuet;
     using ::duetos::core::kVkOpUnmapMemory;
     using ::duetos::core::kVkOpUpdateDescriptorSet;
+    using ::duetos::core::kVkOpUpdateDescriptorSetSampled;
+    using ::duetos::core::kVkOpWaitForFences;
     core::Process* caller = core::CurrentProcess();
     if (caller == nullptr ||
         (!core::ProcessHasCap(caller, core::kCapSerialConsole) && !core::ProcessHasCap(caller, core::kCapDebug)))
@@ -840,6 +1240,99 @@ void DoVkCall(arch::TrapFrame* frame)
         return;
     case kVkOpCmdBindDescriptorSet:
         frame->rax = OpCmdBindDescriptorSet(frame);
+        return;
+    case kVkOpGetPhysicalDeviceProperties:
+        frame->rax = OpGetPhysicalDeviceProperties(frame);
+        return;
+    case kVkOpGetPhysicalDeviceMemoryProperties:
+        frame->rax = OpGetPhysicalDeviceMemoryProperties(frame);
+        return;
+    case kVkOpGetPhysicalDeviceQueueFamilyProperties:
+        frame->rax = OpGetPhysicalDeviceQueueFamilyProperties(frame);
+        return;
+    case kVkOpCreateImageView:
+        frame->rax = OpCreateImageView(frame);
+        return;
+    case kVkOpDestroyImageView:
+        frame->rax = OpDestroyImageView(frame);
+        return;
+    case kVkOpCreateFramebuffer:
+        frame->rax = OpCreateFramebuffer(frame);
+        return;
+    case kVkOpDestroyFramebuffer:
+        frame->rax = OpDestroyFramebuffer(frame);
+        return;
+    case kVkOpCreateFence:
+        frame->rax = OpCreateFence(frame);
+        return;
+    case kVkOpDestroyFence:
+        frame->rax = OpDestroyFence(frame);
+        return;
+    case kVkOpWaitForFences:
+        frame->rax = OpWaitForFences(frame);
+        return;
+    case kVkOpResetFences:
+        frame->rax = OpResetFences(frame);
+        return;
+    case kVkOpGetFenceStatus:
+        frame->rax = OpGetFenceStatus(frame);
+        return;
+    case kVkOpCreateSemaphore:
+        frame->rax = OpCreateSemaphore(frame);
+        return;
+    case kVkOpDestroySemaphore:
+        frame->rax = OpDestroySemaphore(frame);
+        return;
+    case kVkOpCreateSampler:
+        frame->rax = OpCreateSampler(frame);
+        return;
+    case kVkOpDestroySampler:
+        frame->rax = OpDestroySampler(frame);
+        return;
+    case kVkOpCmdBeginRenderPass:
+        frame->rax = OpCmdBeginRenderPass(frame);
+        return;
+    case kVkOpCmdEndRenderPass:
+        frame->rax = OpCmdEndRenderPass(frame);
+        return;
+    case kVkOpCmdNextSubpass:
+        frame->rax = OpCmdNextSubpass(frame);
+        return;
+    case kVkOpCmdDrawIndexed:
+        frame->rax = OpCmdDrawIndexed(frame);
+        return;
+    case kVkOpCmdCopyBuffer:
+        frame->rax = OpCmdCopyBuffer(frame);
+        return;
+    case kVkOpCmdCopyBufferToImage:
+        frame->rax = OpCmdCopyBufferToImage(frame);
+        return;
+    case kVkOpCmdPipelineBarrier:
+        frame->rax = OpCmdPipelineBarrier(frame);
+        return;
+    case kVkOpCmdSetViewportScissor:
+        frame->rax = OpCmdSetViewportScissor(frame);
+        return;
+    case kVkOpResetCommandBuffer:
+        frame->rax = OpResetCommandBuffer(frame);
+        return;
+    case kVkOpResetCommandPool:
+        frame->rax = OpResetCommandPool(frame);
+        return;
+    case kVkOpQueueSubmitWithFence:
+        frame->rax = OpQueueSubmitWithFence(frame);
+        return;
+    case kVkOpCmdPushConstants:
+        frame->rax = OpCmdPushConstants(frame);
+        return;
+    case kVkOpSetVertexInputDuet:
+        frame->rax = OpSetVertexInputDuet(frame);
+        return;
+    case kVkOpPresentClient:
+        frame->rax = OpPresentClient(frame);
+        return;
+    case kVkOpUpdateDescriptorSetSampled:
+        frame->rax = OpUpdateDescriptorSetSampled(frame);
         return;
     }
     frame->rax = kVkBadOp;

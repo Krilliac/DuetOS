@@ -32,8 +32,16 @@ static unsigned long long ntdll_exe_base(void)
 static unsigned long long ntdll_module_base_by_va(unsigned long long va)
 {
     long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)207), "D"(va) : "memory");
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)207) /* SYS_MODULE_BASE_BY_VA */, "D"(va) : "memory");
     return (unsigned long long)rv;
+}
+
+__declspec(dllexport) void* RtlPcToFileHeader(void* PcValue, void** BaseOfImage)
+{
+    const unsigned long long base = ntdll_module_base_by_va((unsigned long long)PcValue);
+    if (BaseOfImage != (void**)0)
+        *BaseOfImage = (void*)base;
+    return (void*)base;
 }
 
 /* x64 IMAGE_RUNTIME_FUNCTION_ENTRY — three RVAs. */

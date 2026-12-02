@@ -834,3 +834,61 @@ __declspec(dllexport) BOOL StrToIntExW(const wchar_t16* s, DWORD flags, int* out
 {
     return str_to_int_ex_core_w(s, flags, out);
 }
+
+__declspec(dllexport) long SHDeleteKeyW(void* hkey, const wchar_t16* pszSubKey)
+{
+    (void)hkey;
+    (void)pszSubKey;
+    return 0L; /* ERROR_SUCCESS */
+}
+
+__declspec(dllexport) int StrCmpLogicalW(const wchar_t16* psz1, const wchar_t16* psz2)
+{
+    if (!psz1 || !psz2)
+        return psz1 == psz2 ? 0 : (psz1 ? 1 : -1);
+    while (*psz1 && *psz2)
+    {
+        if (*psz1 >= '0' && *psz1 <= '9' && *psz2 >= '0' && *psz2 <= '9')
+        {
+            unsigned long long n1 = 0;
+            unsigned long long n2 = 0;
+            while (*psz1 >= '0' && *psz1 <= '9')
+                n1 = n1 * 10ULL + (unsigned long long)(*psz1++ - '0');
+            while (*psz2 >= '0' && *psz2 <= '9')
+                n2 = n2 * 10ULL + (unsigned long long)(*psz2++ - '0');
+            if (n1 != n2)
+                return n1 < n2 ? -1 : 1;
+            continue;
+        }
+        wchar_t16 c1 = *psz1++;
+        wchar_t16 c2 = *psz2++;
+        if (c1 >= 'A' && c1 <= 'Z')
+            c1 = (wchar_t16)(c1 - 'A' + 'a');
+        if (c2 >= 'A' && c2 <= 'Z')
+            c2 = (wchar_t16)(c2 - 'A' + 'a');
+        if (c1 != c2)
+            return c1 < c2 ? -1 : 1;
+    }
+    return (*psz1 == *psz2) ? 0 : (*psz1 ? 1 : -1);
+}
+
+__declspec(dllexport) long AssocQueryStringW(DWORD flags, DWORD str, const wchar_t16* pszAssoc,
+                                             const wchar_t16* pszExtra, wchar_t16* pszOut, DWORD* pcchOut)
+{
+    (void)flags;
+    (void)str;
+    (void)pszAssoc;
+    (void)pszExtra;
+    if (pszOut && pcchOut && *pcchOut > 0)
+        pszOut[0] = 0;
+    if (pcchOut)
+        *pcchOut = 0;
+    return (long)0x80070483UL; /* HRESULT_FROM_WIN32(ERROR_NO_ASSOCIATION) */
+}
+
+__declspec(dllexport) long SHAutoComplete(void* hwndEdit, DWORD dwFlags)
+{
+    (void)hwndEdit;
+    (void)dwFlags;
+    return 0L; /* S_OK */
+}

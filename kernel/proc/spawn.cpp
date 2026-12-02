@@ -83,20 +83,29 @@
 #include "generated_dwmapi_dll.h"
 #include "generated_dwrite_dll.h"
 #include "generated_dxgi_dll.h"
+#include "generated_faultrep_dll.h"
 #include "generated_gdi32_dll.h"
 #include "generated_gdi32_32_dll.h"
+#include "generated_gdiplus_dll.h"
+#include "generated_hid_dll.h"
+#include "generated_imm32_dll.h"
 #include "generated_iphlpapi_dll.h"
 #include "generated_iphlpapi_32_dll.h"
 #include "generated_kernel32_dll.h"
 #include "generated_kernel32_32_dll.h"
 #include "generated_kernelbase_dll.h"
+#include "generated_msimg32_dll.h"
 #include "generated_msvcp140_dll.h"
 #include "generated_msvcrt_dll.h"
+#include "generated_mpr_dll.h"
 #include "generated_msvcrt_32_dll.h"
 #include "generated_ntdll_dll.h"
 #include "generated_ole32_dll.h"
 #include "generated_oleaut32_dll.h"
+#include "generated_opengl32_dll.h"
+#include "generated_powrprof_dll.h"
 #include "generated_psapi_dll.h"
+#include "generated_riched32_dll.h"
 #include "generated_secur32_dll.h"
 #include "generated_setupapi_dll.h"
 #include "generated_shell32_dll.h"
@@ -113,10 +122,12 @@
 #include "generated_winhttp_dll.h"
 #include "generated_wininet_dll.h"
 #include "generated_winmm_dll.h"
+#include "generated_wldap32_dll.h"
 #include "generated_ws2_32_dll.h"
 #include "generated_ws2_32_32_dll.h"
 #include "generated_wtsapi32_dll.h"
 #include "generated_xaudio2_8_dll.h"
+#include "generated_xinput1_3_dll.h"
 #include "generated_xinput1_4_dll.h"
 
 namespace duetos::core
@@ -650,6 +661,10 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/true},
     {"secur32.dll", fs::generated::kBinSecur32DllBytes, fs::generated::kBinSecur32DllBytes_len,
      /*essential=*/false},
+    {"mpr.dll", fs::generated::kBinMprDllBytes, fs::generated::kBinMprDllBytes_len,
+     /*essential=*/false},
+    {"riched32.dll", fs::generated::kBinRiched32DllBytes, fs::generated::kBinRiched32DllBytes_len,
+     /*essential=*/false},
     // DirectX peripheral DLLs v0 — input/audio/2D-blit/Direct2D/
     // DirectWrite. Marked essential so the matching smoke PEs find
     // their exports under the emulator preload trim.
@@ -667,6 +682,27 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/true},
     {"dwrite.dll", fs::generated::kBinDwriteDllBytes, fs::generated::kBinDwriteDllBytes_len,
      /*essential=*/true},
+    // Real-world Win32 app & game support DLLs (OpenGL/WGL, HID, IME, GDI+,
+    // MSImg, Power, XInput 1.3, LDAP, FaultRep). Marked non-essential so boot
+    // smokes stay lean; loaded on demand when imported by the EXE or any SxS DLL.
+    {"opengl32.dll", fs::generated::kBinOpengl32DllBytes, fs::generated::kBinOpengl32DllBytes_len,
+     /*essential=*/false},
+    {"hid.dll", fs::generated::kBinHidDllBytes, fs::generated::kBinHidDllBytes_len,
+     /*essential=*/false},
+    {"imm32.dll", fs::generated::kBinImm32DllBytes, fs::generated::kBinImm32DllBytes_len,
+     /*essential=*/false},
+    {"msimg32.dll", fs::generated::kBinMsimg32DllBytes, fs::generated::kBinMsimg32DllBytes_len,
+     /*essential=*/false},
+    {"powrprof.dll", fs::generated::kBinPowrprofDllBytes, fs::generated::kBinPowrprofDllBytes_len,
+     /*essential=*/false},
+    {"xinput1_3.dll", fs::generated::kBinXinput1_3DllBytes, fs::generated::kBinXinput1_3DllBytes_len,
+     /*essential=*/false},
+    {"gdiplus.dll", fs::generated::kBinGdiplusDllBytes, fs::generated::kBinGdiplusDllBytes_len,
+     /*essential=*/false},
+    {"wldap32.dll", fs::generated::kBinWldap32DllBytes, fs::generated::kBinWldap32DllBytes_len,
+     /*essential=*/false},
+    {"faultrep.dll", fs::generated::kBinFaultrepDllBytes, fs::generated::kBinFaultrepDllBytes_len,
+     /*essential=*/false},
 };
 const u64 kPreloadTableCount = sizeof(kPreloadTable) / sizeof(kPreloadTable[0]);
 
@@ -858,6 +894,9 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     const bool dynamic_base = duetos::core::PeIsDynamicBase(pe_bytes, pe_len);
     const u64 entropy = duetos::core::RandomU64();
     const u64 aslr_delta = dynamic_base ? (entropy & 0x3FF) * (64ULL * 1024) : 0ULL;
+    const u64 pe_pref_base = duetos::core::PePreferredBaseOf(pe_bytes, pe_len);
+    const u64 pe_img_size = duetos::core::PeImageSizeOf(pe_bytes, pe_len);
+    const u64 pe_base_va = (pe_pref_base != 0) ? (pe_pref_base + aslr_delta) : 0ULL;
 
     // Pre-load the per-spawn DLL set into
     // `as` BEFORE PeLoad runs so ResolveImports can consult
@@ -873,165 +912,165 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // here is a one-line append once the blob is embedded via
     // CMake. `kPreloadSlotCap` caps the stack-local array size;
     // bump if the list grows past it.
-    constexpr u64 kPreloadSlotCap = 56;
-    static_assert(kPreloadTableCount <= kPreloadSlotCap, "Preload DLL list exceeds stack-local cap");
+    constexpr u64 kPreloadSlotCap = 96;
+    static_assert(kPreloadSlotCap <= Process::kDllImageCap, "Preload slot cap exceeds Process::kDllImageCap");
+    static_assert(kPreloadTableCount <= kPreloadSlotCap, "Preload DLL list exceeds slot cap");
     static_assert(kPreloadTablePe32Count <= kPreloadSlotCap, "PE32 preload list exceeds cap");
 
     // Pick the bitness-correct list.
     const PreloadEntry* active_set = pe_is_pe32 ? kPreloadTablePe32 : kPreloadTable;
     const u64 active_count = pe_is_pe32 ? kPreloadTablePe32Count : kPreloadTableCount;
 
-    // Intentionally NOT value-initialised: zero-init of a 4-entry
-    // DllImage array (~400 bytes) makes clang emit memset, which
-    // the kernel doesn't link. We only ever read entries
-    // [0..preloaded_count); each slot we read is fully assigned
-    // just above the increment.
-    DllImage preloaded_dlls[kPreloadSlotCap];
+    // Heap-allocate the preload ledger so raising kPreloadSlotCap to 96
+    // (~11.5 KiB) does not eat into the kernel boot/syscall stack.
+    struct ScopedPreloadArray
+    {
+        DllImage* ptr;
+        ~ScopedPreloadArray()
+        {
+            if (ptr != nullptr)
+                mm::KFree(ptr);
+        }
+    };
+    ScopedPreloadArray preloaded_guard{static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * kPreloadSlotCap))};
+    if (preloaded_guard.ptr == nullptr)
+    {
+        AddressSpaceRelease(as);
+        return 0;
+    }
+    DllImage* preloaded_dlls = preloaded_guard.ptr;
     u64 preloaded_count = 0;
+
+    auto ci_eq = [](const char* a, const char* b) -> bool
+    {
+        if (a == nullptr || b == nullptr)
+            return false;
+        auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
+        while (*a != '\0' && *b != '\0')
+        {
+            if (lower(*a++) != lower(*b++))
+                return false;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+
+    auto load_curated_entry = [&](const PreloadEntry& entry)
+    {
+        if (preloaded_count >= kPreloadSlotCap)
+            return;
+        const bool dll_dynamic_base = duetos::core::PeIsDynamicBase(entry.data, entry.size);
+        if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
+        {
+            arch::SerialLineGuard line;
+            SerialWrite("[ring3] spawn-trace name=\"");
+            SerialWrite(name);
+            SerialWrite("\" step=dll-attempt label=");
+            SerialWrite(entry.name);
+            SerialWrite("\n");
+        }
+        u64 dll_aslr_delta = 0;
+        DllLoadResult dll{};
+        dll.status = DllLoadStatus::HeaderParseFailed;
+        constexpr u32 kMaxRollAttempts = 32;
+        for (u32 attempt = 0; attempt < kMaxRollAttempts; ++attempt)
+        {
+            const u64 dll_entropy = duetos::core::RandomU64();
+            const u64 trial_delta = dll_dynamic_base ? (dll_entropy & 0xFF) * 4096ULL : 0ULL;
+            const u64 trial_size = duetos::core::PeImageSizeOf(entry.data, entry.size);
+            const u64 trial_pref = duetos::core::PePreferredBaseOf(entry.data, entry.size);
+            if (trial_size == 0 || trial_pref == 0)
+            {
+                dll_aslr_delta = trial_delta;
+                dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
+                break;
+            }
+            const u64 trial_base = trial_pref + trial_delta;
+            auto range_collides = [&](u64 start, u64 size) -> bool
+            {
+                const u64 end = start + size;
+                for (u64 j = 0; j < preloaded_count; ++j)
+                {
+                    const u64 a_start = preloaded_dlls[j].base_va;
+                    const u64 a_end = a_start + preloaded_dlls[j].size;
+                    if (a_start < end && start < a_end)
+                        return true;
+                }
+                if (pe_base_va != 0 && pe_img_size != 0 && pe_base_va < end && start < pe_base_va + pe_img_size)
+                    return true;
+                return false;
+            };
+            bool collides = range_collides(trial_base, trial_size);
+            if (collides && dll_dynamic_base)
+            {
+                if (attempt + 1 < kMaxRollAttempts)
+                    continue;
+                // All random rolls collided (e.g. densely packed preferred bases
+                // around 0x10160000..0x103D0000); scan deterministically above
+                // 0x10400000 in 64 KiB steps so preloads never fail MapFailed.
+                u64 scan = (trial_pref > 0x10400000ULL) ? trial_pref : 0x10400000ULL;
+                for (; scan + trial_size <= 0x3F000000ULL; scan += 0x10000ULL)
+                {
+                    if (!range_collides(scan, trial_size))
+                    {
+                        dll_aslr_delta = scan - trial_pref;
+                        dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
+                        collides = false;
+                        break;
+                    }
+                }
+                if (!collides)
+                    break;
+            }
+            dll_aslr_delta = trial_delta;
+            dll = DllLoad(entry.data, entry.size, as, dll_aslr_delta);
+            break;
+        }
+        if (dll.status == DllLoadStatus::Ok)
+        {
+            preloaded_dlls[preloaded_count] = dll.image;
+            ++preloaded_count;
+            (void)duetos::core::PeResolveImportsForLoadedImage(dll.image.file, dll.image.file_len, as,
+                                                               dll.image.base_va, preloaded_dlls, preloaded_count - 1);
+            arch::SerialLineGuard guard;
+            SerialWrite("[ring3] pre-loaded ");
+            SerialWrite(entry.name);
+            SerialWrite(" base=");
+            SerialWriteHex(dll.image.base_va);
+            SerialWrite(" aslr_delta=");
+            SerialWriteHex(dll_aslr_delta);
+            SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
+        }
+        else
+        {
+            arch::SerialLineGuard guard;
+            SerialWrite("[ring3] ");
+            SerialWrite(entry.name);
+            SerialWrite(" DllLoad failed for \"");
+            SerialWrite(name);
+            SerialWrite("\" status=");
+            SerialWrite(DllLoadStatusName(dll.status));
+            SerialWrite(" — this DLL's exports won't be resolvable via-DLL\n");
+        }
+    };
+
     if (has_imports)
     {
         for (u64 i = 0; i < active_count; ++i)
         {
             // Under emulator: only preload entries marked
-            // essential. The 3 PEs the boot smoke actually
-            // checks (hello-pe, hello-winapi, winkill) walk
-            // imports out of kernel32 / vcruntime140 / msvcrt /
-            // ucrtbase / ntdll / dbghelp / msvcp140 / kernelbase /
-            // advapi32 / winmm — every other DLL in the table is
-            // a stub that the runtime never reaches. Skipping
-            // them here trims ~26 DllLoads × 2 import-bearing PEs
-            // off the post-bringup wall budget.
+            // essential (plus non-essential entries directly imported by
+            // the EXE; SxS-imported non-essential entries are demand-loaded
+            // right after SxsResolveImports below). Skipping unneeded stubs
+            // trims boot-smoke overhead without starving real apps.
             if (emulator_pe_report && !active_set[i].essential)
             {
-                auto ci_eq = [](const char* a, const char* b) -> bool
-                {
-                    auto lower = [](char c) -> char
-                    { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };
-                    while (*a != '\0' && *b != '\0')
-                    {
-                        if (lower(*a++) != lower(*b++))
-                            return false;
-                    }
-                    return *a == '\0' && *b == '\0';
-                };
                 if (ci_eq(active_set[i].name, "customdll.dll") || ci_eq(active_set[i].name, "customdll2.dll") ||
                     !PeImportsDll(pe_bytes, pe_len, active_set[i].name))
                 {
                     continue;
                 }
             }
-            // Per-DLL ASLR: gated on the DLL's own
-            // IMAGE_DLL_CHARACTERISTICS_DYNAMIC_BASE bit (every
-            // modern MSVC-built DLL has it). 0..1 MiB jitter (8
-            // bits × 4 KiB) drawn from RandomU64. Collision check
-            // below ensures two DLLs with close preferred bases
-            // (e.g. vcruntime140 at 0x10300000, xinput1_4 at
-            // 0x10280000 — only 0.5 MiB apart) don't end up
-            // mapped on top of each other after the jitter shifts
-            // them. Without this, the second DllLoad silently
-            // overwrites the first's pages and any IAT slot that
-            // points into the first DLL's range now reads garbage
-            // — typically manifesting as a ring-3 #GP/#UD/#PF at a
-            // valid-looking RIP inside a previously-loaded DLL.
-            const bool dll_dynamic_base = duetos::core::PeIsDynamicBase(active_set[i].data, active_set[i].size);
-            // Per-DLL preload breadcrumb (smoke-profile-gated). The
-            // intermittent CI boot-wedge localized to "between as-ok and
-            // dll-preloaded" (the spawn-trace breadcrumbs) — i.e. inside
-            // this preload loop — but the existing `pre-loaded <label>`
-            // line below fires only AFTER a successful DllLoad, so a
-            // hang shows up as the ABSENCE of the next `pre-loaded`
-            // without naming the culprit. This "dll-attempt label=X"
-            // line, emitted BEFORE the roll loop + DllLoad, pins the
-            // exact DLL: the last `dll-attempt` with no matching
-            // `pre-loaded` is the one whose DllLoad/ResolveImports hung.
-            if (::duetos::test::SmokeProfileGet() != ::duetos::test::SmokeProfile::None)
-            {
-                arch::SerialLineGuard line;
-                SerialWrite("[ring3] spawn-trace name=\"");
-                SerialWrite(name);
-                SerialWrite("\" step=dll-attempt label=");
-                SerialWrite(active_set[i].name);
-                SerialWrite("\n");
-            }
-            u64 dll_aslr_delta = 0;
-            DllLoadResult dll{};
-            dll.status = DllLoadStatus::HeaderParseFailed;
-            constexpr u32 kMaxRollAttempts = 32;
-            for (u32 attempt = 0; attempt < kMaxRollAttempts; ++attempt)
-            {
-                const u64 dll_entropy = duetos::core::RandomU64();
-                const u64 trial_delta = dll_dynamic_base ? (dll_entropy & 0xFF) * 4096ULL : 0ULL;
-                // Peek at the would-be base+size so we can test
-                // for overlap with already-loaded DLLs without
-                // actually mapping pages. PeImageSizeOf returns 0
-                // on parse failure; let DllLoad re-detect that.
-                const u64 trial_size = duetos::core::PeImageSizeOf(active_set[i].data, active_set[i].size);
-                const u64 trial_pref = duetos::core::PePreferredBaseOf(active_set[i].data, active_set[i].size);
-                if (trial_size == 0 || trial_pref == 0)
-                {
-                    dll_aslr_delta = trial_delta;
-                    dll = DllLoad(active_set[i].data, active_set[i].size, as, dll_aslr_delta);
-                    break;
-                }
-                const u64 trial_base = trial_pref + trial_delta;
-                bool collides = false;
-                for (u64 j = 0; j < preloaded_count; ++j)
-                {
-                    const u64 a_start = preloaded_dlls[j].base_va;
-                    const u64 a_end = a_start + preloaded_dlls[j].size;
-                    const u64 b_start = trial_base;
-                    const u64 b_end = b_start + trial_size;
-                    if (a_start < b_end && b_start < a_end)
-                    {
-                        collides = true;
-                        break;
-                    }
-                }
-                if (collides && dll_dynamic_base)
-                {
-                    // Re-roll. Falls through to the no-jitter path
-                    // on the last attempt to avoid an infinite
-                    // wedge if 32 random pulls all collide.
-                    if (attempt + 1 < kMaxRollAttempts)
-                        continue;
-                }
-                dll_aslr_delta = trial_delta;
-                dll = DllLoad(active_set[i].data, active_set[i].size, as, dll_aslr_delta);
-                break;
-            }
-            if (dll.status == DllLoadStatus::Ok)
-            {
-                preloaded_dlls[preloaded_count] = dll.image;
-                ++preloaded_count;
-                // Resolve THIS DLL's own imports against every
-                // DLL preloaded so far. Catches the "vendored
-                // DLL chain" case where DLL N imports from
-                // kernel32 (preloaded earlier in this loop) —
-                // without this, N is loaded but its IAT is
-                // never patched and the first import call
-                // from N's exports crashes.
-                (void)duetos::core::PeResolveImportsForLoadedImage(
-                    dll.image.file, dll.image.file_len, as, dll.image.base_va, preloaded_dlls, preloaded_count - 1);
-                arch::SerialLineGuard guard;
-                SerialWrite("[ring3] pre-loaded ");
-                SerialWrite(active_set[i].name);
-                SerialWrite(" base=");
-                SerialWriteHex(dll.image.base_va);
-                SerialWrite(" aslr_delta=");
-                SerialWriteHex(dll_aslr_delta);
-                SerialWrite(" (pre-PeLoad — visible to ResolveImports)\n");
-            }
-            else
-            {
-                arch::SerialLineGuard guard;
-                SerialWrite("[ring3] ");
-                SerialWrite(active_set[i].name);
-                SerialWrite(" DllLoad failed for \"");
-                SerialWrite(name);
-                SerialWrite("\" status=");
-                SerialWrite(DllLoadStatusName(dll.status));
-                SerialWrite(" — this DLL's exports won't be resolvable via-DLL\n");
-            }
+            load_curated_entry(active_set[i]);
         }
     }
 
@@ -1210,6 +1249,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // and both go through the security guard on the way in — those
     // bytes are guest-writable and end up executing with the
     // process's authority.
+    const u64 pre_sxs_count = preloaded_count;
     {
         const ::duetos::loader::DllSet dll_set{preloaded_dlls, &preloaded_count, kPreloadSlotCap};
         if (preloaded_count < kPreloadSlotCap)
@@ -1225,6 +1265,48 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             SerialWrite("\" loaded=");
             SerialWriteHex(n);
             SerialWrite("\n");
+        }
+    }
+
+    // Demand-preload any non-essential built-in DLLs imported transitively by
+    // SxS DLLs under emulator trim (e.g. UnityPlayer.dll -> opengl32/hid/imm32,
+    // SDL2.dll -> opengl32, 7z.dll -> oleaut32) before cross-reconciliation.
+    if (emulator_pe_report && has_imports && preloaded_count > pre_sxs_count && preloaded_count < kPreloadSlotCap)
+    {
+        const u64 sxs_end = preloaded_count;
+        for (u64 i = 0; i < active_count && preloaded_count < kPreloadSlotCap; ++i)
+        {
+            if (active_set[i].essential || ci_eq(active_set[i].name, "customdll.dll") ||
+                ci_eq(active_set[i].name, "customdll2.dll"))
+            {
+                continue;
+            }
+            bool already = false;
+            for (u64 j = 0; j < preloaded_count; ++j)
+            {
+                if (!preloaded_dlls[j].has_exports)
+                    continue;
+                const char* ename = PeExportsDllName(preloaded_dlls[j].exports);
+                if (ename != nullptr && ci_eq(ename, active_set[i].name))
+                {
+                    already = true;
+                    break;
+                }
+            }
+            if (already)
+                continue;
+            bool needed_by_sxs = false;
+            for (u64 j = pre_sxs_count; j < sxs_end; ++j)
+            {
+                if (preloaded_dlls[j].file != nullptr && preloaded_dlls[j].file_len > 0 &&
+                    PeImportsDll(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
+                {
+                    needed_by_sxs = true;
+                    break;
+                }
+            }
+            if (needed_by_sxs)
+                load_curated_entry(active_set[i]);
         }
     }
 
@@ -1360,6 +1442,11 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         for (u32 i = 0; i < r.tls_cb_count && i < Process::kTlsMaxCallbacks; ++i)
             proc->tls_callbacks[i] = r.tls_callbacks[i];
         proc->tls_thread_region_cursor = 0;
+        const u32 mod_count = r.tls_module_count <= Process::kTlsMaxModules ? r.tls_module_count
+                                                                            : static_cast<u32>(Process::kTlsMaxModules);
+        proc->tls_module_count = mod_count;
+        for (u32 m = 0; m < mod_count; ++m)
+            proc->tls_modules[m] = r.tls_modules[m];
     }
     /* Record the post-ASLR EXE base so SYS_DLL_BASE_BY_NAME
      * with an empty / NULL name can return it for

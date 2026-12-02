@@ -1834,3 +1834,210 @@ __declspec(dllexport) BOOL GetExitCodeProcess(HANDLE hProcess, DWORD* lpExitCode
     *lpExitCode = (DWORD)info.exit_status;
     return 1;
 }
+
+/* --- ProcThreadAttributeList (Win32 two-call contract) --- */
+
+__declspec(dllexport) BOOL InitializeProcThreadAttributeList(void* lpAttributeList, DWORD dwAttributeCount,
+                                                             DWORD dwFlags, unsigned long long* lpSize)
+{
+    if (dwFlags != 0u || lpSize == (unsigned long long*)0)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    unsigned long long needed = 64ULL + (unsigned long long)dwAttributeCount * 32ULL;
+    if (lpAttributeList == (void*)0 || *lpSize < needed)
+    {
+        *lpSize = needed;
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    unsigned char* dst = (unsigned char*)lpAttributeList;
+    for (unsigned long long i = 0; i < needed; ++i)
+        dst[i] = 0;
+    *(DWORD*)dst = dwAttributeCount;
+    *lpSize = needed;
+    return 1;
+}
+
+__declspec(dllexport) BOOL UpdateProcThreadAttribute(void* lpAttributeList, DWORD dwFlags, unsigned long long Attribute,
+                                                     void* lpValue, unsigned long long cbSize, void* lpPreviousValue,
+                                                     unsigned long long* lpReturnSize)
+{
+    (void)Attribute;
+    (void)lpValue;
+    (void)cbSize;
+    (void)lpPreviousValue;
+    if (lpReturnSize != (unsigned long long*)0)
+        *lpReturnSize = 0;
+    if (lpAttributeList == (void*)0 || dwFlags != 0u)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) void DeleteProcThreadAttributeList(void* lpAttributeList)
+{
+    if (lpAttributeList != (void*)0)
+        *(DWORD*)lpAttributeList = 0u;
+}
+
+/* --- Additional thread / sync / timer-queue helpers --- */
+
+__declspec(dllexport) DWORD SuspendThread(HANDLE hThread)
+{
+    (void)hThread;
+    return 0u;
+}
+
+__declspec(dllexport) BOOL TerminateThread(HANDLE hThread, DWORD dwExitCode)
+{
+    (void)hThread;
+    (void)dwExitCode;
+    return 1;
+}
+
+__declspec(dllexport) DWORD SetCriticalSectionSpinCount(void* lpCriticalSection, DWORD dwSpinCount)
+{
+    (void)lpCriticalSection;
+    return dwSpinCount;
+}
+
+__declspec(dllexport) BOOL PulseEvent(HANDLE hEvent)
+{
+    (void)SetEvent(hEvent);
+    return ResetEvent(hEvent);
+}
+
+__declspec(dllexport) BOOL CreateTimerQueueTimer(HANDLE* phNewTimer, HANDLE TimerQueue, void* Callback, void* Parameter,
+                                                 DWORD DueTime, DWORD Period, ULONG Flags)
+{
+    (void)TimerQueue;
+    (void)Callback;
+    (void)Parameter;
+    (void)DueTime;
+    (void)Period;
+    (void)Flags;
+    if (phNewTimer != (HANDLE*)0)
+        *phNewTimer = (HANDLE)0x54515401ULL;
+    return 1;
+}
+
+__declspec(dllexport) BOOL ChangeTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, ULONG DueTime, ULONG Period)
+{
+    (void)TimerQueue;
+    (void)Timer;
+    (void)DueTime;
+    (void)Period;
+    return 1;
+}
+
+__declspec(dllexport) BOOL DeleteTimerQueueTimer(HANDLE TimerQueue, HANDLE Timer, HANDLE CompletionEvent)
+{
+    (void)TimerQueue;
+    (void)Timer;
+    (void)CompletionEvent;
+    return 1;
+}
+
+__declspec(dllexport) BOOL RegisterWaitForSingleObject(HANDLE* phNewWaitObject, HANDLE hObject, void* Callback,
+                                                       void* Context, ULONG dwMilliseconds, ULONG dwFlags)
+{
+    (void)hObject;
+    (void)Callback;
+    (void)Context;
+    (void)dwMilliseconds;
+    (void)dwFlags;
+    if (phNewWaitObject != (HANDLE*)0)
+        *phNewWaitObject = (HANDLE)0x57414901ULL;
+    return 1;
+}
+
+__declspec(dllexport) BOOL UnregisterWait(HANDLE WaitHandle)
+{
+    (void)WaitHandle;
+    return 1;
+}
+
+__declspec(dllexport) BOOL UnregisterWaitEx(HANDLE WaitHandle, HANDLE CompletionEvent)
+{
+    (void)WaitHandle;
+    (void)CompletionEvent;
+    return 1;
+}
+
+__declspec(dllexport) DWORD SignalObjectAndWait(HANDLE hObjectToSignal, HANDLE hObjectToWaitOn, DWORD dwMilliseconds,
+                                                BOOL bAlertable)
+{
+    (void)SetEvent(hObjectToSignal);
+    return WaitForSingleObjectEx(hObjectToWaitOn, dwMilliseconds, bAlertable);
+}
+
+__declspec(dllexport) BOOL GetThreadContext(HANDLE hThread, void* lpContext)
+{
+    (void)hThread;
+    if (lpContext == (void*)0)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL Thread32First(HANDLE hSnapshot, void* lpte)
+{
+    (void)hSnapshot;
+    (void)lpte;
+    SetLastError(18u /* ERROR_NO_MORE_FILES */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL Thread32Next(HANDLE hSnapshot, void* lpte)
+{
+    (void)hSnapshot;
+    (void)lpte;
+    SetLastError(18u /* ERROR_NO_MORE_FILES */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL GetSystemTimeAdjustment(DWORD* lpTimeAdjustment, DWORD* lpTimeIncrement,
+                                                   BOOL* lpTimeAdjustmentDisabled)
+{
+    if (lpTimeAdjustment != (DWORD*)0)
+        *lpTimeAdjustment = 156250u;
+    if (lpTimeIncrement != (DWORD*)0)
+        *lpTimeIncrement = 156250u;
+    if (lpTimeAdjustmentDisabled != (BOOL*)0)
+        *lpTimeAdjustmentDisabled = 1;
+    return 1;
+}
+
+__declspec(dllexport) DWORD PssCaptureSnapshot(HANDLE ProcessHandle, DWORD CaptureFlags, DWORD ThreadContextFlags,
+                                               HANDLE* SnapshotHandle)
+{
+    (void)ProcessHandle;
+    (void)CaptureFlags;
+    (void)ThreadContextFlags;
+    if (SnapshotHandle != (HANDLE*)0)
+        *SnapshotHandle = (HANDLE)0;
+    return 50u; /* ERROR_NOT_SUPPORTED */
+}
+
+__declspec(dllexport) DWORD PssFreeSnapshot(HANDLE ProcessHandle, HANDLE SnapshotHandle)
+{
+    (void)ProcessHandle;
+    (void)SnapshotHandle;
+    return 0u; /* ERROR_SUCCESS */
+}
+
+__declspec(dllexport) DWORD PssQuerySnapshot(HANDLE SnapshotHandle, DWORD InformationClass, void* Buffer,
+                                             DWORD BufferLength)
+{
+    (void)SnapshotHandle;
+    (void)InformationClass;
+    (void)Buffer;
+    (void)BufferLength;
+    return 50u; /* ERROR_NOT_SUPPORTED */
+}

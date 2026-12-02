@@ -81,6 +81,17 @@ case "${DLL_NAME}" in
     ddraw)     SYMBOL_NAME=kBinDdrawDllBytes ;;
     d2d1)      SYMBOL_NAME=kBinD2d1DllBytes ;;
     dwrite)    SYMBOL_NAME=kBinDwriteDllBytes ;;
+    mpr)       SYMBOL_NAME=kBinMprDllBytes ;;
+    riched32)  SYMBOL_NAME=kBinRiched32DllBytes ;;
+    opengl32)  SYMBOL_NAME=kBinOpengl32DllBytes ;;
+    hid)       SYMBOL_NAME=kBinHidDllBytes ;;
+    imm32)     SYMBOL_NAME=kBinImm32DllBytes ;;
+    msimg32)   SYMBOL_NAME=kBinMsimg32DllBytes ;;
+    powrprof)  SYMBOL_NAME=kBinPowrprofDllBytes ;;
+    xinput1_3) SYMBOL_NAME=kBinXinput1_3DllBytes ;;
+    gdiplus)   SYMBOL_NAME=kBinGdiplusDllBytes ;;
+    wldap32)   SYMBOL_NAME=kBinWldap32DllBytes ;;
+    faultrep)  SYMBOL_NAME=kBinFaultrepDllBytes ;;
     *)         ;; # leave whatever ${DLL_NAME^} produced
 esac
 

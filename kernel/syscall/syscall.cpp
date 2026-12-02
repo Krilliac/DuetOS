@@ -4526,27 +4526,66 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         const u64 user_name = frame->rdi;
         const u64 name_len = frame->rsi;
-        if (user_name == 0 || name_len == 0 || name_len >= 64)
+        constexpr u64 kMaxDllPathBuf = 128;
+        if (user_name == 0 || name_len == 0 || name_len >= kMaxDllPathBuf)
+        {
+            frame->rax = 0;
+            return;
+        }
+        char raw_path[kMaxDllPathBuf];
+        if (!mm::CopyUserCString(raw_path, name_len + 1, reinterpret_cast<const void*>(user_name)).ok())
+        {
+            frame->rax = 0;
+            return;
+        }
+        // Accept either a bare DLL filename ("customdll.dll") or a
+        // normalized relative subpath ("MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll")
+        // for side-by-side resolution on the process's origin volume.
+        // Reject backslashes, colons, control chars, leading/trailing '/',
+        // empty segments ("//"), and "." / ".." traversal components.
+        bool has_subdir = false;
+        u64 last_slash = 0;
+        u64 seg_start = 0;
+        u64 seg_len = 0;
+        for (u64 i = 0; i < sizeof(raw_path) && raw_path[i] != '\0'; ++i)
+        {
+            const char c = raw_path[i];
+            const u8 uc = static_cast<u8>(c);
+            if (uc < 0x20u || uc == 0x7Fu || c == '\\' || c == ':')
+            {
+                frame->rax = 0;
+                return;
+            }
+            if (c == '/')
+            {
+                const bool is_dot = (seg_len == 1 && raw_path[seg_start] == '.');
+                const bool is_dotdot = (seg_len == 2 && raw_path[seg_start] == '.' && raw_path[seg_start + 1] == '.');
+                if (seg_len == 0 || is_dot || is_dotdot)
+                {
+                    frame->rax = 0;
+                    return;
+                }
+                has_subdir = true;
+                last_slash = i;
+                seg_start = i + 1;
+                seg_len = 0;
+            }
+            else
+            {
+                ++seg_len;
+            }
+        }
+        const bool leaf_is_dot = (seg_len == 1 && raw_path[seg_start] == '.');
+        const bool leaf_is_dotdot = (seg_len == 2 && raw_path[seg_start] == '.' && raw_path[seg_start + 1] == '.');
+        if (seg_len == 0 || leaf_is_dot || leaf_is_dotdot || seg_len >= 64)
         {
             frame->rax = 0;
             return;
         }
         char kname[64];
-        if (!mm::CopyUserCString(kname, name_len + 1, reinterpret_cast<const void*>(user_name)).ok())
-        {
-            frame->rax = 0;
-            return;
-        }
-        // Reject path separators in the basename — the caller is
-        // supposed to pass "customdll.dll", not "../etc/passwd".
-        for (u64 i = 0; i < sizeof(kname) && kname[i] != '\0'; ++i)
-        {
-            if (kname[i] == '/' || kname[i] == '\\')
-            {
-                frame->rax = 0;
-                return;
-            }
-        }
+        for (u64 i = 0; i < seg_len; ++i)
+            kname[i] = raw_path[seg_start + i];
+        kname[seg_len] = '\0';
 
         // Runtime DLL loads mutate both the process address space and its
         // public DLL image table. Serialize the whole lookup/map/bind/publish
@@ -4592,55 +4631,83 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // Resolution order matches Windows: the literal name wins if
         // something by that name is genuinely loaded, and only then
         // does the contract get rewritten to its host.
-        const char* apiset_host = nullptr;
-        if (duetos::loader::ApiSetResolveStatic(kname, &apiset_host) && apiset_host != nullptr)
+        if (!has_subdir)
         {
-            const u64 host_base = ProcessFindDllBaseByName(proc, apiset_host);
-            if (host_base != 0)
+            const char* apiset_host = nullptr;
+            if (duetos::loader::ApiSetResolveStatic(kname, &apiset_host) && apiset_host != nullptr)
             {
-                // Windows returns the HOST module's handle for a
-                // contract, so a subsequent GetProcAddress on it
-                // resolves against the host's EAT. Matching that
-                // keeps the CRT's probe-then-GetProcAddress pattern
-                // working without a per-contract shim.
-                KLOG_DEBUG_S("dll-load", "api-set contract resolved", "host", apiset_host);
-                frame->rax = host_base;
-                return;
+                const u64 host_base = ProcessFindDllBaseByName(proc, apiset_host);
+                if (host_base != 0)
+                {
+                    // Windows returns the HOST module's handle for a
+                    // contract, so a subsequent GetProcAddress on it
+                    // resolves against the host's EAT. Matching that
+                    // keeps the CRT's probe-then-GetProcAddress pattern
+                    // working without a per-contract shim.
+                    KLOG_DEBUG_S("dll-load", "api-set contract resolved", "host", apiset_host);
+                    frame->rax = host_base;
+                    return;
+                }
             }
         }
 
         // Compose `/lib/<name>` and look it up in the trusted ramfs.
+        // Nested relative subpaths stay strictly off `/lib/` (flat
+        // leaf-only) and resolve only on the process's SxS origin volume.
         char kpath[80];
-        kpath[0] = '/';
-        kpath[1] = 'l';
-        kpath[2] = 'i';
-        kpath[3] = 'b';
-        kpath[4] = '/';
-        u64 p = 5;
-        for (u64 i = 0; kname[i] != '\0' && p < sizeof(kpath) - 1; ++i, ++p)
+        kpath[0] = '\0';
+        const fs::RamfsNode* n = nullptr;
+        if (!has_subdir)
         {
-            kpath[p] = kname[i];
+            kpath[0] = '/';
+            kpath[1] = 'l';
+            kpath[2] = 'i';
+            kpath[3] = 'b';
+            kpath[4] = '/';
+            u64 p = 5;
+            for (u64 i = 0; kname[i] != '\0' && p < sizeof(kpath) - 1; ++i, ++p)
+            {
+                kpath[p] = kname[i];
+            }
+            kpath[p] = '\0';
+            n = fs::VfsLookup(proc->root, kpath, sizeof(kpath));
         }
-        kpath[p] = '\0';
-
-        const fs::RamfsNode* n = fs::VfsLookup(proc->root, kpath, sizeof(kpath));
         if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr || n->file_size == 0)
         {
             // Side-by-side: a DLL shipped beside the process's own
-            // .exe. Same resolver, same security gate, and the SAME
-            // search directory the import binder used at spawn time
-            // (`Process::sxs_dir`) — a bind-time / run-time
-            // divergence here is exactly the bug class that has bitten
-            // this loader twice already.
+            // .exe (or in a safe normalized subdirectory beneath it).
+            // Same resolver, same security gate, and the SAME search
+            // directory the import binder used at spawn time
+            // (`Process::sxs_dir`) — a bind-time / run-time divergence
+            // here is exactly the bug class that has bitten this loader
+            // twice already.
             if (proc->sxs_dir[0] != '\0')
             {
-                ::duetos::loader::SxsSource src{};
-                src.volume = proc->sxs_volume;
-                src.valid = true;
+                ::duetos::loader::SxsSource exe_src{};
+                exe_src.volume = proc->sxs_volume;
+                exe_src.valid = true;
                 u64 di = 0;
-                for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(src.dir); ++di)
-                    src.dir[di] = proc->sxs_dir[di];
-                src.dir[di] = '\0';
+                for (; proc->sxs_dir[di] != '\0' && di + 1 < sizeof(exe_src.dir); ++di)
+                    exe_src.dir[di] = proc->sxs_dir[di];
+                exe_src.dir[di] = '\0';
+
+                ::duetos::loader::SxsSource src = exe_src;
+                bool subdir_in_src = false;
+                if (has_subdir)
+                {
+                    u64 dst_i = di;
+                    const bool need_sep = (dst_i > 0 && src.dir[dst_i - 1] != '/');
+                    const u64 rel_dir_len = last_slash + 1;
+                    if (dst_i + (need_sep ? 1u : 0u) + rel_dir_len < sizeof(src.dir))
+                    {
+                        if (need_sep)
+                            src.dir[dst_i++] = '/';
+                        for (u64 j = 0; j < rel_dir_len; ++j)
+                            src.dir[dst_i++] = raw_path[j];
+                        src.dir[dst_i] = '\0';
+                        subdir_in_src = true;
+                    }
+                }
 
                 auto* staged = static_cast<DllImage*>(mm::KMalloc(sizeof(DllImage) * Process::kDllImageCap));
                 if (staged == nullptr)
@@ -4663,7 +4730,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 }
                 u64 staged_count = first_new_image;
                 const ::duetos::loader::DllSet set{staged, &staged_count, Process::kDllImageCap};
-                const u64 base = ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set);
+                const u64 base = (!has_subdir || subdir_in_src)
+                                     ? ::duetos::loader::SxsLoadNamed(src, kname, proc->as, set)
+                                     : ::duetos::loader::SxsLoadNamed(exe_src, raw_path, proc->as, set);
                 if (base != 0)
                 {
                     const DllImage* root_image = nullptr;
@@ -4680,6 +4749,15 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     {
                         (void)::duetos::loader::SxsResolveImports(src, root_image->file, root_image->file_len, proc->as,
                                                                   set, 1);
+                        if (has_subdir && subdir_in_src)
+                        {
+                            const u64 after_sub = staged_count;
+                            for (u64 i = first_new_image; i < after_sub; ++i)
+                            {
+                                (void)::duetos::loader::SxsResolveImports(exe_src, staged[i].file, staged[i].file_len,
+                                                                          proc->as, set, 1);
+                            }
+                        }
                         for (u64 i = first_new_image; i < staged_count; ++i)
                         {
                             const DllImage& image = staged[i];
@@ -4688,6 +4766,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
                             {
                                 imports_ok = false;
                                 break;
+                            }
+                        }
+                        if (imports_ok)
+                        {
+                            for (u64 i = first_new_image; i < staged_count; ++i)
+                            {
+                                if (!PeSetupRuntimeDllTls(proc, staged[i]))
+                                {
+                                    imports_ok = false;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -4703,7 +4792,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                             proc->dll_image_count = first_new_image;
                         }
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
-                        arch::SerialWrite(kname);
+                        arch::SerialWrite(has_subdir ? raw_path : kname);
                         arch::SerialWrite("\"\n");
                         frame->rax = 0;
                         return;
@@ -4729,7 +4818,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         return;
                     }
                     arch::SerialWrite("[dll-load] OK (side-by-side) name=\"");
-                    arch::SerialWrite(kname);
+                    arch::SerialWrite(has_subdir ? raw_path : kname);
                     arch::SerialWrite("\" base=");
                     arch::SerialWriteHex(base);
                     arch::SerialWrite("\n");
@@ -4759,10 +4848,11 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // host DLL that does not export its functions would turn
             // this clean, correct refusal into a confusing
             // "function missing from a DLL that claims to exist".
-            const bool is_contract = (kname[0] == 'a' && kname[1] == 'p' && kname[2] == 'i' && kname[3] == '-' &&
-                                      kname[4] == 'm' && kname[5] == 's' && kname[6] == '-') ||
-                                     (kname[0] == 'e' && kname[1] == 'x' && kname[2] == 't' && kname[3] == '-' &&
-                                      kname[4] == 'm' && kname[5] == 's' && kname[6] == '-');
+            const bool is_contract =
+                !has_subdir && ((kname[0] == 'a' && kname[1] == 'p' && kname[2] == 'i' && kname[3] == '-' &&
+                                 kname[4] == 'm' && kname[5] == 's' && kname[6] == '-') ||
+                                (kname[0] == 'e' && kname[1] == 'x' && kname[2] == 't' && kname[3] == '-' &&
+                                 kname[4] == 'm' && kname[5] == 's' && kname[6] == '-'));
             if (is_contract)
             {
                 // GAP: no host implemented behind this contract — the
@@ -4776,7 +4866,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
             else
             {
                 arch::SerialWrite("[dll-load] miss path=\"");
-                arch::SerialWrite(kpath);
+                arch::SerialWrite(has_subdir ? raw_path : kpath);
                 arch::SerialWrite("\"\n");
             }
             frame->rax = 0;
@@ -4845,6 +4935,14 @@ void SyscallDispatch(arch::TrapFrame* frame)
             // published, so no caller can execute it; receipt-backed unmap is
             // part of the pending-attach/rollback loader transaction.
             arch::SerialWrite("[dll-load] import bind FAIL path=\"");
+            arch::SerialWrite(kpath);
+            arch::SerialWrite("\"\n");
+            frame->rax = 0;
+            return;
+        }
+        if (!PeSetupRuntimeDllTls(proc, dl.image))
+        {
+            arch::SerialWrite("[dll-load] static-TLS setup FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = 0;

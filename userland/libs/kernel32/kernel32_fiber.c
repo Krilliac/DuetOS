@@ -337,3 +337,8 @@ __declspec(dllexport) BOOL FlsSetValue(DWORD dwFlsIndex, void* lpFlsData)
                      : "memory");
     return (rv == 0) ? 1 : 0;
 }
+
+__declspec(dllexport) void* FlsGetValue2(DWORD dwFlsIndex)
+{
+    return FlsGetValue(dwFlsIndex);
+}

@@ -109,18 +109,20 @@ enum class StorageClass : u8
 struct TypeRecord
 {
     TypeKind kind;
-    u32 width;              // Int/Float: bit width (8/16/32/64). 32 only in v1.
-    u32 signedness;         // Int: 0=unsigned, 1=signed.
-    u32 component_id;       // Vector/Matrix/Array element type id. Pointer pointee id.
-    u32 component_count;    // Vector dim, Matrix column count, Array length (resolved from OpConstant).
-    StorageClass ptr_class; // Pointer storage class.
-    u32 member_count;       // Struct member count (max kMaxStructMembers).
-    u32 members[16];        // Struct member type ids.
-    u32 member_offsets[16]; // Decorated byte offsets (0 if undecorated).
-    u32 return_id;          // Function return type id (Function only).
-    u32 param_count;        // Function param count (max kMaxFnParams).
-    u32 params[8];          // Function param type ids.
-    u32 byte_size;          // Pre-computed total byte size for fast allocation.
+    u32 width;               // Int/Float: bit width (8/16/32/64). 32 only in v1.
+    u32 signedness;          // Int: 0=unsigned, 1=signed.
+    u32 component_id;        // Vector/Matrix/Array element type id. Pointer pointee id.
+    u32 component_count;     // Vector dim, Matrix column count, Array length (resolved from OpConstant).
+    u32 array_stride;        // Decorated OpDecorate ArrayStride for Array types (0 if undecorated).
+    StorageClass ptr_class;  // Pointer storage class.
+    u32 member_count;        // Struct member count (max kMaxStructMembers).
+    u32 members[16];         // Struct member type ids.
+    u32 member_offsets[16];  // Decorated byte offsets (0 if undecorated).
+    u32 member_builtins[16]; // Decorated BuiltIn enum per member (0xFFFFFFFF if none).
+    u32 return_id;           // Function return type id (Function only).
+    u32 param_count;         // Function param count (max kMaxFnParams).
+    u32 params[8];           // Function param type ids.
+    u32 byte_size;           // Pre-computed total byte size for fast allocation.
 };
 
 // A single scalar value in the interpreter — either a 32-bit int
@@ -281,8 +283,13 @@ struct Program
     // actually reaches the texel-fetch path.
     static constexpr u32 kMaxDescriptorSets = 2;
     static constexpr u32 kMaxBindingsPerSet = 8;
+    static constexpr u32 kMaxInputLocations = 16;
     u64 descriptor_bindings[kMaxDescriptorSets][kMaxBindingsPerSet];
     u64 sampler_bindings[kMaxDescriptorSets][kMaxBindingsPerSet];
+    const u8* descriptor_data[kMaxDescriptorSets][kMaxBindingsPerSet];
+    u32 descriptor_data_size[kMaxDescriptorSets][kMaxBindingsPerSet];
+    u32 input_ddx[kMaxInputLocations][4];
+    u32 input_ddy[kMaxInputLocations][4];
 };
 
 // Parse a SPIR-V module into Program form. Returns true if the
@@ -348,6 +355,14 @@ void BindSampler(Program* prog, u32 set, u32 binding, u64 sampler_handle);
 /// Look up the sampler handle bound to (set, binding); returns 0
 /// when no sampler was recorded.
 u64 LookupSampler(const Program* prog, u32 set, u32 binding);
+
+/// Bind a host-visible UBO / SSBO buffer backing slice to (set, binding)
+/// for direct StorageClass::Uniform reads during execution.
+void BindDescriptorBuffer(Program* prog, u32 set, u32 binding, const void* data, u32 byte_size);
+
+/// Record screen-space partial derivatives (dFdx/dFdy) for an Input location
+/// before executing the fragment shader.
+void WriteInputLocationDerivatives(Program* prog, u32 location, const u32 ddx_bits[4], const u32 ddy_bits[4]);
 
 /// Per-variable descriptor returned by `EnumerateLocationVars`:
 /// the Location number, the byte size of the variable's pointee,

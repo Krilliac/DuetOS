@@ -30,10 +30,12 @@ SECTOR = 512
 # the whole default image (UnityPlayer.dll is ~26 MiB), and staging
 # silently overflows the data region otherwise.
 #
-# Ceiling: FAT_FATSZ (64 sectors) gives 8192 FAT entries at 4 KiB per
-# cluster, so the data region tops out at 32 MiB. Past that the FAT
-# itself has to grow, which the fixed seed cluster numbers below assume
-# it does not.
+# For IMAGE_MB <= 32, FAT_FATSZ stays pinned at 64 sectors (8192 FAT
+# entries at 4 KiB per cluster) so default 16 MiB and <= 32 MiB images
+# remain byte-identical to the existing FAT32 self-test fixtures. For
+# IMAGE_MB > 32, FAT_FATSZ scales dynamically from the partition sector
+# count so every 4 KiB cluster in the data region has a valid 32-bit
+# FAT entry (supporting 512 MiB+ images cleanly).
 IMAGE_MB = int(os.environ.get("DUETOS_IMAGE_MB", "16"))
 TOTAL_SECTORS = (IMAGE_MB * 1024 * 1024) // SECTOR
 FIRST_LBA = 2048       # 1 MiB alignment, the conventional start
@@ -68,8 +70,30 @@ MARKER = b"DUETOS"
 
 FAT_RESERVED = 32
 FAT_NUM_FATS = 2
-FAT_FATSZ = 64  # sectors per FAT
+FAT_FATSZ_MIN = 64  # legacy sectors per FAT for IMAGE_MB <= 32
 FAT_SPC = 8     # sectors per cluster (4 KiB)
+
+
+def compute_fat_size(part_sectors: int) -> int:
+    """Compute FAT32 fat_size_32 (sectors per FAT) for `part_sectors`.
+
+    Keeps FAT_FATSZ = 64 for <= 32 MiB images so default 16 MiB and
+    <= 32 MiB images stay byte-identical to existing fixtures. For larger
+    partitions, sizes each FAT so every 4 KiB data cluster (clusters 2..N+1)
+    has a valid 32-bit FAT entry.
+    """
+    entries_per_sector = SECTOR // 4
+    denom = FAT_SPC * entries_per_sector + FAT_NUM_FATS
+    numer = max(0, part_sectors - FAT_RESERVED) + 2 * FAT_SPC
+    needed = (numer + denom - 1) // denom
+    return max(FAT_FATSZ_MIN, needed)
+
+
+FAT_FATSZ = (
+    FAT_FATSZ_MIN
+    if IMAGE_MB <= 32
+    else compute_fat_size(LAST_LBA - FIRST_LBA + 1)
+)
 FAT_ROOT_CLUSTER = 2
 FAT_FILE_CLUSTER = 3
 FAT_FILE_NAME = b"HELLO   TXT"  # 8.3, space-padded, no dot
@@ -247,18 +271,19 @@ def lfn_entry(ordinal: int, name_chunk: str, is_last: bool, chksum: int) -> byte
     return bytes(e)
 
 
-# ----- Arbitrary host-file staging (DUETOS_STAGE_FILES) --------------------
+# ----- Arbitrary host-file / directory staging -----------------------------
 # First cluster + root-dir slot available AFTER the fixed seeds.
 # Seeds occupy clusters 2..9 and root offsets 0,32,64,96,128,160.
 FAT_FIRST_FREE_CLUSTER = 10
 FAT_FIRST_FREE_ROOT_OFFSET = 192  # 6 * 32
-# A single root-directory cluster (cluster 2, 4 KiB) holds 128 slots.
-# The seeds use 6 (1 for HELLO, 1 for SUB, 2 for LongFile, 1 for BIG,
-# 1 for LINUX.ELF), leaving 122 slots for staged files and their VFAT
-# LFN entries when a staged name exceeds 8.3 or uses mixed case. The
-# kernel's FAT32 self-test only depends on the seeded entries; staged
-# entries are appended after them.
+# A single 4 KiB directory cluster holds 128 32-byte slots. Both the root
+# directory (starting at cluster 2, 6 seed slots used) and any subdirectory
+# grow dynamically by allocating and chaining additional 4 KiB clusters in
+# both FAT copies whenever staged entries (including VFAT LFN entries)
+# exceed the current cluster.
 FAT_ROOT_DIR_SLOTS = (FAT_SPC * SECTOR) // 32
+STAGE_DATE = (46 << 9) | (6 << 5) | 8   # 2026-06-08
+STAGE_TIME = (12 << 11) | 0 | 0          # 12:00:00
 
 _SFN_EXTRA_CHARS = set("$%'-_@~`!(){}^#&")
 
@@ -329,11 +354,53 @@ def encode_sfn(name: str) -> bytes:
     return encoded
 
 
-def parse_stage_spec(spec: str):
-    """Parse DUETOS_STAGE_FILES = ';'-separated 'SFN=/host/path' entries.
+def normalize_guest_path(raw: str, *, allow_empty: bool = False) -> tuple[str, ...]:
+    """Split a guest FAT32 path into clean path components.
 
-    Returns a list of (sfn_string, host_path) tuples in order. Blank
-    segments (trailing ';' etc.) are skipped."""
+    Normalizes '\\' to '/', strips leading slashes, rejects '..' traversal
+    and NUL bytes. For file paths (`allow_empty=False`), rejects empty paths,
+    trailing slashes, and '.' leaf names. For directory prefixes
+    (`allow_empty=True`), '', '.', '/', and './' resolve to () (volume root).
+    """
+    norm = raw.replace("\\", "/")
+    if not allow_empty and norm.endswith("/"):
+        raise ValueError(f"guest file path must not end with '/': {raw!r}")
+    norm = norm.lstrip("/")
+    if allow_empty:
+        norm = norm.rstrip("/")
+    if norm in ("", "."):
+        if allow_empty:
+            return ()
+        raise ValueError(f"guest file path is empty: {raw!r}")
+
+    raw_parts = norm.split("/")
+    if not allow_empty and raw_parts[-1] in ("", ".", ".."):
+        raise ValueError(f"invalid guest filename component in {raw!r}")
+
+    parts: list[str] = []
+    for part in raw_parts:
+        if "\x00" in part:
+            raise ValueError(f"guest path contains NUL byte: {raw!r}")
+        if part == "..":
+            raise ValueError(f"guest path must not contain '..': {raw!r}")
+        if part in ("", "."):
+            continue
+        parts.append(part)
+
+    if not parts:
+        if allow_empty:
+            return ()
+        raise ValueError(f"guest file path is empty: {raw!r}")
+    return tuple(parts)
+
+
+def parse_stage_spec(spec: str):
+    """Parse DUETOS_STAGE_FILES = ';'-separated 'guest_path=/host/path' entries.
+
+    `guest_path` may be a root filename (e.g. 'HELLO.EXE') or a relative
+    subpath with '/' (e.g. 'MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll').
+    Returns a list of (guest_path, host_path) tuples in order. Blank segments
+    (trailing ';' etc.) are skipped."""
     staged = []
     for segment in spec.split(";"):
         segment = segment.strip()
@@ -354,136 +421,390 @@ def parse_stage_spec(spec: str):
     return staged
 
 
-def stage_files(buf: bytearray, part_sector_count: int, staged) -> None:
-    """Inject each (sfn, host_path) into the FAT32 ROOT directory.
+def parse_stage_dirs_spec(spec: str) -> list[tuple[tuple[str, ...], str]]:
+    """Parse DUETOS_STAGE_DIRS = ';'-separated 'guest_prefix=/host/dir' entries.
 
-    Allocates contiguous 4 KiB clusters starting at the first free
-    cluster (10+), chains them in BOTH FAT copies, writes the file
-    bytes across the cluster data sectors, and adds a 32-byte SFN
-    root-dir entry. Refuses (raises) if a file needs more clusters
-    than fit in the partition / FAT entry count, or if the root dir
-    runs out of slots."""
-    if not staged:
-        return
+    An empty `guest_prefix`, '.', './', or '/' stages the host directory's
+    contents directly into the volume root. Returns a list of
+    (prefix_components, host_dir) tuples in order. Blank segments are skipped."""
+    staged_dirs: list[tuple[tuple[str, ...], str]] = []
+    for segment in spec.split(";"):
+        segment = segment.strip()
+        if not segment:
+            continue
+        if "=" not in segment:
+            raise ValueError(
+                f"DUETOS_STAGE_DIRS entry missing '=': {segment!r}"
+            )
+        prefix, _, host_dir = segment.partition("=")
+        prefix = prefix.strip()
+        host_dir = host_dir.strip()
+        if not host_dir:
+            raise ValueError(
+                f"DUETOS_STAGE_DIRS entry has empty host directory: {segment!r}"
+            )
+        prefix_parts = normalize_guest_path(prefix, allow_empty=True)
+        staged_dirs.append((prefix_parts, host_dir))
+    return staged_dirs
 
-    data_start_sector = FAT_RESERVED + FAT_NUM_FATS * FAT_FATSZ
-    root_off = data_start_sector * SECTOR
 
-    # FAT entry count = (FAT size in bytes) / 4. Cluster numbers must
-    # stay below this; cluster N's data must also fit in the partition.
-    fat_entry_count = (FAT_FATSZ * SECTOR) // 4
-    total_clusters = (part_sector_count - data_start_sector) // FAT_SPC
-    cluster_size = FAT_SPC * SECTOR
+class _DirState:
+    """Mutable allocation state for one FAT32 directory during staging."""
 
-    fat1_off = FAT_RESERVED * SECTOR
-    fat2_off = fat1_off + FAT_FATSZ * SECTOR
+    __slots__ = (
+        "first_cluster",
+        "clusters",
+        "slot_index",
+        "used_sfn11",
+        "used_visible_names",
+        "subdirs",
+        "display_path",
+    )
 
-    def set_fat(cluster: int, value: int) -> None:
-        struct.pack_into("<I", buf, fat1_off + cluster * 4, value & 0x0FFFFFFF)
-        struct.pack_into("<I", buf, fat2_off + cluster * 4, value & 0x0FFFFFFF)
+    def __init__(
+        self,
+        first_cluster: int,
+        slot_index: int,
+        used_sfn11: set[bytes],
+        used_visible_names: set[str],
+        display_path: str,
+    ) -> None:
+        self.first_cluster = first_cluster
+        self.clusters = [first_cluster]
+        self.slot_index = slot_index
+        self.used_sfn11 = used_sfn11
+        self.used_visible_names = used_visible_names
+        self.subdirs: dict[str, _DirState] = {}
+        self.display_path = display_path
 
-    # Absolute byte offset (into buf) of the next free root-dir slot.
-    # The root directory lives at root_off; the first free slot is
-    # FAT_FIRST_FREE_ROOT_OFFSET bytes into it (after the 6 seed slots).
-    next_cluster = FAT_FIRST_FREE_CLUSTER
-    root_slot_off = root_off + FAT_FIRST_FREE_ROOT_OFFSET
-    root_end_off = root_off + cluster_size  # one root cluster
-    used_sfn11 = {
-        FAT_FILE_NAME,
-        FAT_SUBDIR_NAME,
-        FAT_LONG_SFN,
-        FAT_BIG_SFN,
-        FAT_ELF_SFN,
-    }
-    used_visible_names = {
-        "hello.txt",
-        "sub",
-        FAT_LONG_LONGNAME.casefold(),
-        "longfi~1.txt",
-        "big.txt",
-        "linux.elf",
-    }
 
-    for sfn, host_path in staged:
-        clean_name = sfn.strip()
-        vis_key = clean_name.casefold()
-        if vis_key in used_visible_names:
-            raise SystemExit(f"error: duplicate staged filename (case-insensitive): {clean_name}")
-        used_visible_names.add(vis_key)
+class Fat32Stager:
+    """Inject host files and directory trees into a seeded FAT32 partition.
+
+    Supports dynamic FAT sizing, multi-cluster directory growth for both root
+    and subdirectories, automatic intermediate directory creation with '.' and
+    '..' entries + deterministic timestamps, and VFAT LFN generation."""
+
+    def __init__(self, buf: bytearray, part_sector_count: int) -> None:
+        self.buf = buf
+        self.part_sector_count = part_sector_count
+        bpb_fatsz = struct.unpack_from("<I", buf, 36)[0]
+        self.fat_fatsz = bpb_fatsz if bpb_fatsz > 0 else compute_fat_size(part_sector_count)
+        self.data_start_sector = FAT_RESERVED + FAT_NUM_FATS * self.fat_fatsz
+        self.cluster_size = FAT_SPC * SECTOR
+        self.slots_per_cluster = self.cluster_size // 32
+        self.fat_entry_count = (self.fat_fatsz * SECTOR) // 4
+        self.total_clusters = (part_sector_count - self.data_start_sector) // FAT_SPC
+        self.fat1_off = FAT_RESERVED * SECTOR
+        self.fat2_off = self.fat1_off + self.fat_fatsz * SECTOR
+        self.next_cluster = FAT_FIRST_FREE_CLUSTER
+
+        self.root = _DirState(
+            first_cluster=FAT_ROOT_CLUSTER,
+            slot_index=FAT_FIRST_FREE_ROOT_OFFSET // 32,
+            used_sfn11={
+                FAT_FILE_NAME,
+                FAT_SUBDIR_NAME,
+                FAT_LONG_SFN,
+                FAT_BIG_SFN,
+                FAT_ELF_SFN,
+            },
+            used_visible_names={
+                "hello.txt",
+                "sub",
+                FAT_LONG_LONGNAME.casefold(),
+                "longfi~1.txt",
+                "big.txt",
+                "linux.elf",
+            },
+            display_path="/",
+        )
+        # Register the seeded /SUB directory so staging into SUB/... extends it
+        # cleanly without colliding with or overwriting INNER.TXT.
+        self.root.subdirs["sub"] = _DirState(
+            first_cluster=FAT_SUBDIR_CLUSTER,
+            slot_index=3,  # ".", "..", "INNER.TXT"
+            used_sfn11={FAT_INNER_NAME},
+            used_visible_names={"inner.txt"},
+            display_path="/SUB",
+        )
+
+    def _set_fat(self, cluster: int, value: int) -> None:
+        masked = value & 0x0FFFFFFF
+        struct.pack_into("<I", self.buf, self.fat1_off + cluster * 4, masked)
+        struct.pack_into("<I", self.buf, self.fat2_off + cluster * 4, masked)
+
+    def _cluster_offset(self, cluster: int) -> int:
+        return (self.data_start_sector + (cluster - 2) * FAT_SPC) * SECTOR
+
+    def _extra_dir_clusters(self, dir_state: _DirState, slots_needed: int) -> int:
+        total_slots = dir_state.slot_index + slots_needed
+        clusters_needed = (total_slots + self.slots_per_cluster - 1) // self.slots_per_cluster
+        return max(0, clusters_needed - len(dir_state.clusters))
+
+    def _check_cluster_budget(self, clusters_needed: int, label: str, detail: str = "") -> None:
+        if clusters_needed <= 0:
+            return
+        last_cluster = self.next_cluster + clusters_needed - 1
+        if last_cluster >= self.fat_entry_count:
+            raise SystemExit(
+                f"error: staged entry {label} needs clusters up to {last_cluster}, "
+                f"exceeds FAT entry count {self.fat_entry_count}"
+            )
+        if (last_cluster - 2) >= self.total_clusters:
+            suffix = f" ({detail})" if detail else ""
+            raise SystemExit(
+                f"error: staged entry {label}{suffix} overflows the "
+                f"{self.total_clusters}-cluster partition (raise DUETOS_IMAGE_MB)"
+            )
+
+    def _alloc_chain(self, count: int) -> int:
+        first = self.next_cluster
+        last = first + count - 1
+        for c in range(first, last):
+            self._set_fat(c, c + 1)
+        self._set_fat(last, 0x0FFFFFFF)  # EOC
+        self.next_cluster = last + 1
+        return first
+
+    def _append_dir_record(self, dir_state: _DirState, record32: bytes) -> None:
+        chain_idx = dir_state.slot_index // self.slots_per_cluster
+        slot_in_cluster = dir_state.slot_index % self.slots_per_cluster
+        if chain_idx >= len(dir_state.clusters):
+            new_cluster = self._alloc_chain(1)
+            prev_cluster = dir_state.clusters[-1]
+            self._set_fat(prev_cluster, new_cluster)
+            dir_state.clusters.append(new_cluster)
+        cluster = dir_state.clusters[chain_idx]
+        off = self._cluster_offset(cluster) + slot_in_cluster * 32
+        self.buf[off:off + 32] = record32
+        dir_state.slot_index += 1
+
+    def _prepare_name_entries(self, dir_state: _DirState, clean_name: str):
+        u16_bytes = clean_name.encode("utf-16-le")
+        if len(u16_bytes) // 2 > 255:
+            raise SystemExit(
+                f"error: staged name exceeds FAT32 255-char LFN limit: {clean_name!r}"
+            )
         emit_lfn = needs_lfn(clean_name)
-        sfn11 = make_unique_sfn11(clean_name, used_sfn11)
+        sfn11 = make_unique_sfn11(clean_name, dir_state.used_sfn11)
         if not emit_lfn and sfn11 != encode_sfn(clean_name):
             emit_lfn = True
         if emit_lfn:
-            u16_bytes = clean_name.encode("utf-16-le")
-            u16_units = [struct.unpack_from("<H", u16_bytes, k)[0] for k in range(0, len(u16_bytes), 2)]
+            u16_units = [
+                struct.unpack_from("<H", u16_bytes, k)[0]
+                for k in range(0, len(u16_bytes), 2)
+            ]
             lfn_chunks = [u16_units[i:i + 13] for i in range(0, len(u16_units), 13)]
         else:
             lfn_chunks = []
+        return sfn11, lfn_chunks
+
+    def _write_dir_entry(
+        self,
+        dir_state: _DirState,
+        sfn11: bytes,
+        lfn_chunks: list,
+        attr: int,
+        first_cluster: int,
+        size: int,
+    ) -> None:
+        if lfn_chunks:
+            chk = sfn_checksum(sfn11)
+            for idx in range(len(lfn_chunks) - 1, -1, -1):
+                rec = lfn_entry(idx + 1, lfn_chunks[idx], idx == len(lfn_chunks) - 1, chk)
+                self._append_dir_record(dir_state, rec)
+
+        entry = bytearray(32)
+        entry[0:11] = sfn11
+        entry[11] = attr
+        struct.pack_into("<H", entry, 14, STAGE_TIME)  # creation time
+        struct.pack_into("<H", entry, 16, STAGE_DATE)  # creation date
+        struct.pack_into("<H", entry, 18, STAGE_DATE)  # last access date
+        struct.pack_into("<H", entry, 20, (first_cluster >> 16) & 0xFFFF)
+        struct.pack_into("<H", entry, 22, STAGE_TIME)  # write time
+        struct.pack_into("<H", entry, 24, STAGE_DATE)  # write date
+        struct.pack_into("<H", entry, 26, first_cluster & 0xFFFF)
+        struct.pack_into("<I", entry, 28, size)
+        self._append_dir_record(dir_state, bytes(entry))
+
+    def ensure_subdir(self, parent: _DirState, name: str) -> _DirState:
+        vis_key = name.casefold()
+        if vis_key in parent.subdirs:
+            return parent.subdirs[vis_key]
+        if vis_key in parent.used_visible_names:
+            raise SystemExit(
+                f"error: duplicate staged filename (case-insensitive): "
+                f"{name} in {parent.display_path} conflicts with existing file"
+            )
+
+        sfn11, lfn_chunks = self._prepare_name_entries(parent, name)
+        slots_needed = len(lfn_chunks) + 1
+        extra_parent = self._extra_dir_clusters(parent, slots_needed)
+        child_display = f"{parent.display_path.rstrip('/')}/{name}"
+        self._check_cluster_budget(1 + extra_parent, child_display, "directory")
+
+        new_cluster = self._alloc_chain(1)
+        dir_off = self._cluster_offset(new_cluster)
+
+        dot = bytearray(32)
+        dot[0:11] = b".          "
+        dot[11] = 0x10
+        struct.pack_into("<H", dot, 14, STAGE_TIME)
+        struct.pack_into("<H", dot, 16, STAGE_DATE)
+        struct.pack_into("<H", dot, 18, STAGE_DATE)
+        struct.pack_into("<H", dot, 20, (new_cluster >> 16) & 0xFFFF)
+        struct.pack_into("<H", dot, 22, STAGE_TIME)
+        struct.pack_into("<H", dot, 24, STAGE_DATE)
+        struct.pack_into("<H", dot, 26, new_cluster & 0xFFFF)
+        struct.pack_into("<I", dot, 28, 0)
+        self.buf[dir_off:dir_off + 32] = dot
+
+        # Per FAT32 spec, ".." points to 0 when parent is the root directory.
+        parent_dotdot = 0 if parent.first_cluster == FAT_ROOT_CLUSTER else parent.first_cluster
+        dotdot = bytearray(32)
+        dotdot[0:11] = b"..         "
+        dotdot[11] = 0x10
+        struct.pack_into("<H", dotdot, 14, STAGE_TIME)
+        struct.pack_into("<H", dotdot, 16, STAGE_DATE)
+        struct.pack_into("<H", dotdot, 18, STAGE_DATE)
+        struct.pack_into("<H", dotdot, 20, (parent_dotdot >> 16) & 0xFFFF)
+        struct.pack_into("<H", dotdot, 22, STAGE_TIME)
+        struct.pack_into("<H", dotdot, 24, STAGE_DATE)
+        struct.pack_into("<H", dotdot, 26, parent_dotdot & 0xFFFF)
+        struct.pack_into("<I", dotdot, 28, 0)
+        self.buf[dir_off + 32:dir_off + 64] = dotdot
+
+        self._write_dir_entry(parent, sfn11, lfn_chunks, 0x10, new_cluster, 0)
+
+        child = _DirState(
+            first_cluster=new_cluster,
+            slot_index=2,  # "." and ".."
+            used_sfn11=set(),
+            used_visible_names=set(),
+            display_path=child_display,
+        )
+        parent.used_visible_names.add(vis_key)
+        parent.subdirs[vis_key] = child
+        return child
+
+    def ensure_path_dirs(self, dir_parts: tuple[str, ...]) -> _DirState:
+        cur = self.root
+        for part in dir_parts:
+            cur = self.ensure_subdir(cur, part)
+        return cur
+
+    def stage_file_into(self, dir_state: _DirState, filename: str, host_path: str) -> None:
+        vis_key = filename.casefold()
+        if vis_key in dir_state.used_visible_names:
+            raise SystemExit(
+                f"error: duplicate staged filename (case-insensitive): "
+                f"{filename} in {dir_state.display_path}"
+            )
+        sfn11, lfn_chunks = self._prepare_name_entries(dir_state, filename)
         slots_needed = len(lfn_chunks) + 1
 
         with open(host_path, "rb") as f:
             body = f.read()
         size = len(body)
+        if size > 0xFFFFFFFF:
+            raise SystemExit(
+                f"error: staged file {filename} exceeds FAT32 4 GiB-1 file size limit"
+            )
 
         # Clusters needed (a 0-byte file still gets one cluster so the
         # entry has a valid first-cluster; matches how the seeds work).
-        clusters_needed = max(1, (size + cluster_size - 1) // cluster_size)
-        first_cluster = next_cluster
-        last_cluster = first_cluster + clusters_needed - 1
+        file_clusters = max(1, (size + self.cluster_size - 1) // self.cluster_size)
+        extra_dir = self._extra_dir_clusters(dir_state, slots_needed)
+        label = f"{dir_state.display_path.rstrip('/')}/{filename}"
+        self._check_cluster_budget(
+            file_clusters + extra_dir,
+            label,
+            f"{size} bytes, {file_clusters} clusters",
+        )
 
-        # Bounds: must not exceed the FAT entry count, the on-disk
-        # cluster count, or the partition itself.
-        if last_cluster >= fat_entry_count:
-            raise SystemExit(
-                f"error: staged file {sfn} needs clusters up to {last_cluster}, "
-                f"exceeds FAT entry count {fat_entry_count}"
-            )
-        if (last_cluster - 2) >= total_clusters:
-            raise SystemExit(
-                f"error: staged file {sfn} ({size} bytes, {clusters_needed} "
-                f"clusters) overflows the {total_clusters}-cluster partition"
-            )
-        if root_slot_off + slots_needed * 32 > root_end_off:
-            raise SystemExit(
-                f"error: root directory full — cannot stage {sfn} "
-                f"(needs {slots_needed} slots; only {FAT_ROOT_DIR_SLOTS} slots in one root cluster)"
-            )
+        first_cluster = self._alloc_chain(file_clusters)
+        run_off = self._cluster_offset(first_cluster)
+        self.buf[run_off:run_off + size] = body
 
-        # Chain the clusters in both FAT copies.
-        for c in range(first_cluster, last_cluster):
-            set_fat(c, c + 1)
-        set_fat(last_cluster, 0x0FFFFFFF)  # EOC
+        self._write_dir_entry(dir_state, sfn11, lfn_chunks, 0x20, first_cluster, size)
+        dir_state.used_visible_names.add(vis_key)
 
-        # Write the file bytes across the contiguous cluster run.
-        run_sector = data_start_sector + (first_cluster - 2) * FAT_SPC
-        run_off = run_sector * SECTOR
-        buf[run_off:run_off + size] = body
+    def stage_file(self, guest_path: str, host_path: str) -> None:
+        parts = normalize_guest_path(guest_path, allow_empty=False)
+        parent = self.ensure_path_dirs(parts[:-1])
+        self.stage_file_into(parent, parts[-1], host_path)
 
-        # Emit VFAT LFN entries first (highest ordinal down to 1), then SFN.
-        if lfn_chunks:
-            chk = sfn_checksum(sfn11)
-            for idx in range(len(lfn_chunks) - 1, -1, -1):
-                buf[root_slot_off:root_slot_off + 32] = lfn_entry(
-                    idx + 1, lfn_chunks[idx], idx == len(lfn_chunks) - 1, chk
+    def _walk_host_dir(
+        self,
+        dir_state: _DirState,
+        host_dir: str,
+        ancestor_reals: set[str],
+    ) -> None:
+        with os.scandir(host_dir) as it:
+            entries = sorted(it, key=lambda e: e.name)
+
+        seen_in_host_dir: dict[str, str] = {}
+        for entry in entries:
+            full_path = entry.path
+            # Skip broken or looping symlinks cleanly.
+            if entry.is_symlink() and not os.path.exists(full_path):
+                continue
+
+            name = entry.name
+            vis_key = name.casefold()
+            if vis_key in seen_in_host_dir:
+                raise SystemExit(
+                    f"error: duplicate staged filename (case-insensitive) in "
+                    f"{dir_state.display_path}: {name!r} collides with "
+                    f"{seen_in_host_dir[vis_key]!r}"
                 )
-                root_slot_off += 32
+            seen_in_host_dir[vis_key] = name
 
-        # SFN root-dir entry (same deterministic timestamp as seeded entries).
-        STAGE_DATE = (46 << 9) | (6 << 5) | 8   # 2026-06-08
-        STAGE_TIME = (12 << 11) | 0 | 0          # 12:00:00
-        entry = bytearray(32)
-        entry[0:11] = sfn11
-        entry[11] = 0x20  # ATTR_ARCHIVE
-        struct.pack_into("<H", entry, 20, (first_cluster >> 16) & 0xFFFF)
-        struct.pack_into("<H", entry, 22, STAGE_TIME)   # write time
-        struct.pack_into("<H", entry, 24, STAGE_DATE)   # write date
-        struct.pack_into("<H", entry, 26, first_cluster & 0xFFFF)
-        struct.pack_into("<I", entry, 28, size)
-        buf[root_slot_off:root_slot_off + 32] = entry
+            try:
+                is_dir = entry.is_dir(follow_symlinks=True)
+                is_file = (not is_dir) and entry.is_file(follow_symlinks=True)
+            except OSError:
+                continue
 
-        next_cluster = last_cluster + 1
-        root_slot_off += 32
+            if is_dir:
+                target_real = os.path.realpath(full_path)
+                if target_real in ancestor_reals:
+                    continue
+                child_dir = self.ensure_subdir(dir_state, name)
+                self._walk_host_dir(child_dir, full_path, ancestor_reals | {target_real})
+            elif is_file:
+                self.stage_file_into(dir_state, name, full_path)
+
+    def stage_dir(self, prefix_parts: tuple[str, ...], host_dir: str) -> None:
+        if not os.path.isdir(host_dir):
+            raise SystemExit(
+                f"error: DUETOS_STAGE_DIRS host path is not a directory: {host_dir}"
+            )
+        target_dir = self.ensure_path_dirs(prefix_parts)
+        self._walk_host_dir(target_dir, host_dir, {os.path.realpath(host_dir)})
+
+
+def stage_files(buf: bytearray, part_sector_count: int, staged, staged_dirs=None) -> None:
+    """Inject staged host files and directory trees into the FAT32 partition.
+
+    Allocates contiguous 4 KiB clusters for files, chains multi-cluster
+    directories in both FAT copies as needed, creates intermediate directories
+    with '.'/'..' entries and deterministic timestamps, and raises cleanly on
+    case-insensitive collisions or partition overflow."""
+    if not staged and not staged_dirs:
+        return
+
+    stager = Fat32Stager(buf, part_sector_count)
+    for guest_path, host_path in staged or ():
+        stager.stage_file(guest_path, host_path)
+    for prefix, host_dir in staged_dirs or ():
+        prefix_parts = (
+            normalize_guest_path(prefix, allow_empty=True)
+            if isinstance(prefix, str)
+            else prefix
+        )
+        stager.stage_dir(prefix_parts, host_dir)
 
 
 def build_pmbr() -> bytearray:
@@ -543,10 +864,11 @@ def build_fat32(part_sector_count: int) -> bytearray:
     Returns a bytearray exactly `part_sector_count * SECTOR` bytes. Writes:
       - Boot sector (BPB) at sector 0 (+ backup at sector 6)
       - FSInfo at sector 1
-      - FAT1 + FAT2 starting at sector 32
+      - FAT1 + FAT2 starting at sector 32 (sized dynamically via compute_fat_size)
       - Root directory in cluster 2 with ONE file entry (HELLO.TXT)
       - File data at cluster 3
     """
+    fat_fatsz = compute_fat_size(part_sector_count)
     buf = bytearray(part_sector_count * SECTOR)
 
     # BPB.
@@ -565,7 +887,7 @@ def build_fat32(part_sector_count: int) -> bytearray:
     struct.pack_into("<H", bs, 26, 64)              # num_heads (legacy)
     struct.pack_into("<I", bs, 28, 0)               # hidden_sectors
     struct.pack_into("<I", bs, 32, part_sector_count)   # total_sectors_32
-    struct.pack_into("<I", bs, 36, FAT_FATSZ)       # fat_size_32
+    struct.pack_into("<I", bs, 36, fat_fatsz)       # fat_size_32
     struct.pack_into("<H", bs, 40, 0)               # ext_flags
     struct.pack_into("<H", bs, 42, 0)               # fs_version
     struct.pack_into("<I", bs, 44, FAT_ROOT_CLUSTER)    # root_cluster
@@ -603,7 +925,7 @@ def build_fat32(part_sector_count: int) -> bytearray:
     # Entry 0 = media | 0x0FFFFF00, entry 1 = 0x0FFFFFFF (dirty/clean trailer),
     # entry 2 = 0x0FFFFFFF (EOC for the one-cluster root directory),
     # entry 3 = 0x0FFFFFFF (EOC for the one-cluster test file).
-    fat = bytearray(FAT_FATSZ * SECTOR)
+    fat = bytearray(fat_fatsz * SECTOR)
     struct.pack_into("<I", fat, 0 * 4, 0x0FFFFFF8)
     struct.pack_into("<I", fat, 1 * 4, 0x0FFFFFFF)
     struct.pack_into("<I", fat, 2 * 4, 0x0FFFFFFF)  # root dir EOC
@@ -615,7 +937,7 @@ def build_fat32(part_sector_count: int) -> bytearray:
     struct.pack_into("<I", fat, 8 * 4, 0x0FFFFFFF)  # /BIG.TXT EOC
     struct.pack_into("<I", fat, 9 * 4, 0x0FFFFFFF)  # /LINUX.ELF EOC
     fat1_off = FAT_RESERVED * SECTOR
-    fat2_off = fat1_off + FAT_FATSZ * SECTOR
+    fat2_off = fat1_off + fat_fatsz * SECTOR
     buf[fat1_off:fat1_off + len(fat)] = fat
     buf[fat2_off:fat2_off + len(fat)] = fat
 
@@ -626,7 +948,7 @@ def build_fat32(part_sector_count: int) -> bytearray:
     SEED_TIME = (12 << 11) | 0 | 0          # 12:00:00  → 0x6000
 
     # Root directory (cluster 2). One 32-byte SFN entry.
-    data_start_sector = FAT_RESERVED + FAT_NUM_FATS * FAT_FATSZ
+    data_start_sector = FAT_RESERVED + FAT_NUM_FATS * fat_fatsz
     root_off = data_start_sector * SECTOR
     entry = bytearray(32)
     entry[0:11] = FAT_FILE_NAME            # 8.3 short name
@@ -752,15 +1074,15 @@ def build_fat32(part_sector_count: int) -> bytearray:
 
 
 def main(out_path: str) -> None:
-    img = bytearray(TOTAL_SECTORS * SECTOR)
-    img[0:SECTOR] = build_pmbr()
+    header_area = bytearray(FIRST_LBA * SECTOR)
+    header_area[0:SECTOR] = build_pmbr()
 
     entries = build_entries()
     entries_crc = zlib.crc32(entries) & 0xFFFFFFFF
 
     hdr = build_header(entries_crc)
-    img[1 * SECTOR:1 * SECTOR + len(hdr)] = hdr
-    img[2 * SECTOR:2 * SECTOR + len(entries)] = entries
+    header_area[1 * SECTOR:1 * SECTOR + len(hdr)] = hdr
+    header_area[2 * SECTOR:2 * SECTOR + len(entries)] = entries
 
     # Format the data partition as FAT32. Blanks the DUETOS marker that
     # used to live at byte 0 of the partition — the BPB lives there now;
@@ -769,16 +1091,23 @@ def main(out_path: str) -> None:
     fat_region = build_fat32(part_sectors)
 
     # Inject any host files named by DUETOS_STAGE_FILES (';'-separated
-    # 'SFN=/host/path'). Unset => no staging => byte-identical image to
-    # the no-stage baseline (determinism for the FAT32 self-test).
+    # 'guest_path=/host/path') and/or directory trees named by
+    # DUETOS_STAGE_DIRS (';'-separated 'guest_prefix=/host/dir').
+    # Both unset => no staging => byte-identical image to the no-stage
+    # baseline for IMAGE_MB <= 32 (determinism for the FAT32 self-test).
     stage_spec = os.environ.get("DUETOS_STAGE_FILES", "")
-    if stage_spec.strip():
-        stage_files(fat_region, part_sectors, parse_stage_spec(stage_spec))
+    stage_dirs_spec = os.environ.get("DUETOS_STAGE_DIRS", "")
+    staged_files = parse_stage_spec(stage_spec) if stage_spec.strip() else []
+    staged_dirs = parse_stage_dirs_spec(stage_dirs_spec) if stage_dirs_spec.strip() else []
+    if staged_files or staged_dirs:
+        stage_files(fat_region, part_sectors, staged_files, staged_dirs)
 
-    img[FIRST_LBA * SECTOR:FIRST_LBA * SECTOR + len(fat_region)] = fat_region
-
+    tail_sectors = TOTAL_SECTORS - (FIRST_LBA + part_sectors)
     with open(out_path, "wb") as f:
-        f.write(img)
+        f.write(header_area)
+        f.write(fat_region)
+        if tail_sectors > 0:
+            f.write(bytes(tail_sectors * SECTOR))
 
 
 if __name__ == "__main__":

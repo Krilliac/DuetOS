@@ -72,6 +72,7 @@
 #include "drivers/video/tray_flyout.h"
 #include "drivers/video/volume_flyout.h"
 #include "drivers/video/wallpaper.h"
+#include "mm/kheap.h"
 
 namespace duetos::drivers::video
 {
@@ -572,6 +573,9 @@ struct RegisteredWindow
     // a single byte and the surrounding `_pad` accounts for it.
     u8 requested_cursor; // CursorShape value
     bool requested_cursor_set;
+    u32* present_pixels; // dynamically allocated BGRA8888 swapchain/present buffer
+    u32 present_w;
+    u32 present_h;
 };
 
 constinit RegisteredWindow g_windows[kMaxWindows] = {};
@@ -619,6 +623,20 @@ constinit duetos::u64 g_msg_event_sequence = 1;
 // lock graph. Record one pending broadcast and let CompositorUnlock perform it
 // only after dropping the compositor; repeated posts collapse to one wake.
 constinit bool g_msg_wake_pending = false;
+
+constexpr duetos::u32 kMaxPendingPresentFrees = 64;
+constinit void* g_pending_present_free[kMaxPendingPresentFrees] = {};
+constinit duetos::u32 g_pending_present_free_count = 0;
+
+void EnqueuePresentFreeLocked(duetos::u32* ptr)
+{
+    if (ptr == nullptr)
+        return;
+    if (g_pending_present_free_count < kMaxPendingPresentFrees)
+    {
+        g_pending_present_free[g_pending_present_free_count++] = ptr;
+    }
+}
 
 void PublishWindowMsgEvent()
 {
@@ -1293,6 +1311,10 @@ WindowHandle WindowRegister(const WindowChrome& chrome, const char* title)
     g_windows[h].ring3_generation = false;
     g_windows[h].prim_count = 0;
     g_windows[h].blit_pool_used = 0;
+    EnqueuePresentFreeLocked(g_windows[h].present_pixels);
+    g_windows[h].present_pixels = nullptr;
+    g_windows[h].present_w = 0;
+    g_windows[h].present_h = 0;
     g_windows[h].content_fn = nullptr;
     g_windows[h].content_cookie = nullptr;
     g_windows[h].wheel_fn = nullptr;
@@ -2388,6 +2410,10 @@ void WindowClose(WindowHandle h)
     // false-by-default for kernel-owned windows.
     window.requested_cursor_set = false;
     window.requested_cursor = 0;
+    EnqueuePresentFreeLocked(window.present_pixels);
+    window.present_pixels = nullptr;
+    window.present_w = 0;
+    window.present_h = 0;
 
     if (g_mouse_capture == h)
     {
@@ -2753,6 +2779,18 @@ void WindowDrawAllOrdered()
         const u32 client_w = client_rect.w;
         const u32 client_h = client_rect.h;
 
+        if (g_windows[h].present_pixels != nullptr && client_w > 0 && client_h > 0)
+        {
+            const u32 pw = g_windows[h].present_w;
+            const u32 ph = g_windows[h].present_h;
+            const u32 w_use = (pw > client_w) ? client_w : pw;
+            const u32 h_use = (ph > client_h) ? client_h : ph;
+            if (w_use > 0 && h_use > 0)
+            {
+                FramebufferBlit(client_x, client_y, g_windows[h].present_pixels, w_use, h_use, pw);
+            }
+        }
+
         // Replay GDI display list. Ring-3 PEs record primitives via
         // SYS_GDI_* syscalls; the compositor replays them here in i64
         // geometry with analytical clipping and iteration caps so
@@ -3085,11 +3123,37 @@ void CompositorUnlock()
 {
     const bool wake_messages = g_msg_wake_pending;
     g_msg_wake_pending = false;
+    void* to_free[kMaxPendingPresentFrees] = {};
+    const u32 free_count = g_pending_present_free_count;
+    for (u32 i = 0; i < free_count; ++i)
+    {
+        to_free[i] = g_pending_present_free[i];
+        g_pending_present_free[i] = nullptr;
+    }
+    g_pending_present_free_count = 0;
     duetos::sched::MutexUnlock(&g_compositor_mutex);
+    for (u32 i = 0; i < free_count; ++i)
+    {
+        duetos::mm::KFree(to_free[i]);
+    }
     if (wake_messages)
     {
         WakeWindowMsgWaitersNow();
     }
+}
+
+u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h)
+{
+    if (!WindowValid(h) || new_pixels == nullptr || src_w == 0 || src_h == 0)
+    {
+        return new_pixels;
+    }
+    RegisteredWindow& w = g_windows[h];
+    u32* old_pixels = w.present_pixels;
+    w.present_pixels = new_pixels;
+    w.present_w = src_w;
+    w.present_h = src_h;
+    return old_pixels;
 }
 
 void DesktopCompose(u32 desktop_rgb, const char* banner)

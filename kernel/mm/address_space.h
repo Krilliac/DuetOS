@@ -88,20 +88,23 @@ namespace duetos::mm
 {
 
 // Hard cap on user-page mappings per address space. Grew 32 → 128 →
-// 1024 → 8192 as the userland DLL preload set and real third-party
-// PE32 images grew (NetSurf 3.11 is ~20 MiB of sections + 13 preloaded
-// DLLs + stack + TEB + proc-env + Win32 thunks page).
+// 1024 → 8192 → 32768 (128 MiB per process) as the userland DLL preload
+// set and real third-party PE32+ images grew (UnityPlayer.dll 28 MiB +
+// mono-2.0-bdwgc.dll 7.5 MiB, Unreal VNGame.exe 24 MiB + 25 SxS DLLs,
+// stack + TEB + proc-env + Win32 thunks + heap).
 //
 // The region table is HEAP-ALLOCATED and grown on demand (see the
 // `regions` field below): it starts at kInitialRegionCapacity and
 // doubles up to the AS's frame_budget, never past this cap. So this
 // number bounds the MAXIMUM a single process may reach — NOT a fixed
 // per-process cost. A process that maps a handful of pages occupies a
-// handful of 24-byte entries, not all 8192. (The prior design stored a
+// handful of 24-byte entries, not all 32768. (The prior design stored a
 // flat inline 8192-entry array = 128 KiB on EVERY AddressSpace, which
-// exhausted the 64 MiB kheap when the boot battery spawned dozens of
-// ASes concurrently — see kernel/mm/kheap.h.)
-inline constexpr u64 kMaxUserVmRegionsPerAs = 8192;
+// exhausted the kheap when the boot battery spawned dozens of ASes
+// concurrently — see kernel/mm/kheap.h.)
+inline constexpr u64 kMaxUserVmRegionsPerAs = 32768;
+static_assert(kMaxUserVmRegionsPerAs <= 0xFFFEu,
+              "kMaxUserVmRegionsPerAs must fit u16 without colliding with u16(-1) sentinel");
 
 // Initial heap-allocated capacity of a fresh AS's region table, in
 // entries (16 × sizeof(AddressSpaceUserRegion) = 384 bytes). Together
@@ -281,8 +284,9 @@ struct AddressSpace
     // processes. Release walks the first `region_count` entries, then
     // frees the `regions` allocation.
     //
-    // u16 (not u8): kMaxUserVmRegionsPerAs is 8192 — well past
-    // 255. A 1.29 MiB PE like 7za.exe needs ~325 page mappings
+    // u16 (not u8): kMaxUserVmRegionsPerAs is 32768 — well past
+    // 255 and safely below 65535 (leaving u16(-1) as a sentinel).
+    // Even a 1.29 MiB PE like 7za.exe needs ~325 page mappings
     // for sections alone, plus per-process stack/TEB/heap/preloaded
     // DLLs. With a u8 counter the increment wrapped past 255 and
     // silently overwrote earlier rows; the page tables stayed

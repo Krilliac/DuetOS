@@ -147,17 +147,20 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
 namespace
 {
 
-// Per-thread static-TLS region (T6-01 per-thread half). Each
-// win32 thread slot gets a private 1 MiB window — well clear of
-// the thread-stack arena (0x68000000), the main-thread TEB/TLS
-// fixed VAs (0x70-0x73000000), and the main stack (0x7fff0000).
-constexpr u64 kPerThreadTlsBase = 0x74000000ULL;
-constexpr u64 kPerThreadTlsStride = 0x100000ULL; // 1 MiB / slot
-constexpr u64 kPerThreadTebOff = 0x00000;
-constexpr u64 kPerThreadArrOff = 0x01000;
-constexpr u64 kPerThreadBlkOff = 0x02000;
-constexpr u64 kPerThreadTrampOff = 0x20000;
-constexpr u64 kPerThreadBlkMaxPages = 8; // 32 KiB static-TLS cap / thread
+// Per-thread static-TLS region (T6-01 + multi-module DLL TLS). Each
+// win32 thread slot gets a private 5 MiB window shared via Process
+// constants — well clear of the thread-stack arena (0x68000000), the
+// main-thread TEB/TLS fixed VAs (0x70-0x73xxxxxx), and the main stack.
+constexpr u64 kPerThreadTlsBase = core::Process::kPerThreadTlsBase;
+constexpr u64 kPerThreadTlsStride = core::Process::kPerThreadTlsStride;
+constexpr u64 kPerThreadTebOff = core::Process::kPerThreadTebOff;
+constexpr u64 kPerThreadArrOff = core::Process::kPerThreadArrOff;
+constexpr u64 kPerThreadBlkOff = core::Process::kPerThreadBlkOff;
+constexpr u64 kPerThreadTrampOff = core::Process::kPerThreadTrampOff;
+constexpr u64 kPerThreadBlkMaxPages = core::Process::kPerThreadBlkMaxPages;
+constexpr u64 kPerThreadModuleStride = core::Process::kPerThreadModuleStride;
+// TEB + array + trampoline + up to 512 TLS block pages (2 MiB across modules).
+constexpr u64 kPerThreadSetupPagesCap = 515;
 constexpr u32 kDllThreadAttach = 2;
 constexpr u64 kTebOffStackBase = 0x08;
 constexpr u64 kTebOffStackLimit = 0x10;
@@ -247,7 +250,7 @@ struct ScopedIrqEnableForUnmap
 // successful transfers so a failed create can unwind a partial TLS setup.
 struct ThreadSetupPages
 {
-    u64 vas[kPerThreadBlkMaxPages + 3]; // TEB, array, block pages, trampoline
+    u64 vas[kPerThreadSetupPagesCap]; // TEB, array, block pages, trampoline
     u64 count;
 
     void Unmap(mm::AddressSpace* as)
@@ -265,7 +268,7 @@ struct ThreadSetupPages
 bool ReplaceOwnedUserPageFromKernel(mm::AddressSpace* as, u64 user_va, u64 flags, const u8* initial, u64 initial_len,
                                     ThreadSetupPages& pages)
 {
-    if (as == nullptr || (user_va & (mm::kPageSize - 1)) != 0 || pages.count >= kPerThreadBlkMaxPages + 3)
+    if (as == nullptr || (user_va & (mm::kPageSize - 1)) != 0 || pages.count >= kPerThreadSetupPagesCap)
         return false;
 
     const mm::PhysAddr frame = AllocateInitializedFrame(initial, initial_len);
@@ -326,6 +329,82 @@ bool SetupPerThreadTebPage(core::Process* proc, u32 slot, const core::UserStackR
     return true;
 }
 
+// Snapshot the process's published multi-module static-TLS descriptors under
+// `static_tls_lock` so concurrent runtime LoadLibrary cannot tear an entry.
+u32 SnapshotTlsModules(core::Process* proc, core::TlsModuleDesc (&out_modules)[core::Process::kTlsMaxModules])
+{
+    sync::SpinLockGuard guard(proc->static_tls_lock);
+    u32 count = proc->tls_module_count;
+    if (count > core::Process::kTlsMaxModules)
+        count = static_cast<u32>(core::Process::kTlsMaxModules);
+    for (u32 m = 0; m < count; ++m)
+        out_modules[m] = proc->tls_modules[m];
+    return count;
+}
+
+void FillExtraTlsSlotPointers(u8 (&page_image)[mm::kPageSize], u64 blk_va, u32 mod_count)
+{
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+    {
+        const u64 mod_blk_va = blk_va + static_cast<u64>(m) * kPerThreadModuleStride;
+        for (u64 b = 0; b < 8; ++b)
+            page_image[static_cast<u64>(m) * 8 + b] = static_cast<u8>((mod_blk_va >> (b * 8)) & 0xFF);
+    }
+}
+
+bool SetupPerThreadExtraTlsBlocks(core::Process* proc, u64 blk_va, const core::TlsModuleDesc* modules, u32 mod_count,
+                                  u8 (&page_image)[mm::kPageSize], ThreadSetupPages& pages)
+{
+    constexpr u64 kTlsTemplateMaxBytes = kPerThreadBlkMaxPages * mm::kPageSize;
+    constexpr u64 rw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+    {
+        const core::TlsModuleDesc& mod = modules[m];
+        if (mod.tmpl_raw > kTlsTemplateMaxBytes || mod.tmpl_zerofill > kTlsTemplateMaxBytes - mod.tmpl_raw ||
+            !UserRangeIsValid(mod.tmpl_src_va, mod.tmpl_raw))
+        {
+            arch::SerialWrite("[thread-tls] FAIL extra module template too large\n");
+            return false;
+        }
+        const u64 total = mod.tmpl_raw + mod.tmpl_zerofill;
+        const u64 npages = total == 0 ? 1 : ((total + mm::kPageSize - 1) / mm::kPageSize);
+        const u64 mod_blk_va = blk_va + static_cast<u64>(m) * kPerThreadModuleStride;
+        for (u64 p = 0; p < npages; ++p)
+        {
+            ZeroPage(page_image);
+            const u64 page_offset = p * mm::kPageSize;
+            u64 raw_on_page = 0;
+            if (page_offset < mod.tmpl_raw)
+            {
+                raw_on_page = mod.tmpl_raw - page_offset;
+                if (raw_on_page > mm::kPageSize)
+                    raw_on_page = mm::kPageSize;
+            }
+            if (raw_on_page != 0 && !ReadUserRange(proc->as, mod.tmpl_src_va + page_offset, page_image, raw_on_page))
+            {
+                arch::SerialWrite("[thread-tls] FAIL extra module template read\n");
+                return false;
+            }
+            if (!ReplaceOwnedUserPageFromKernel(proc->as, mod_blk_va + page_offset, rw, page_image, sizeof(page_image),
+                                                pages))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool HasExtraTlsCallbacks(const core::TlsModuleDesc* modules, u32 mod_count)
+{
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+    {
+        if (modules[m].cb_count != 0)
+            return true;
+    }
+    return false;
+}
+
 // Give thread `slot` its own TEB + static-TLS block (a fresh copy
 // of the process template) and, if the image registers TLS
 // callbacks, an R-X trampoline that invokes each with
@@ -347,6 +426,8 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
         *out_entry_va = real_start_va;
         return SetupPerThreadTebPage(proc, slot, user_stack, 0, page_image, pages, out_teb_va);
     }
+    core::TlsModuleDesc tls_modules[core::Process::kTlsMaxModules];
+    const u32 mod_count = SnapshotTlsModules(proc, tls_modules);
     const u64 blk_va = region + kPerThreadBlkOff;
     const u64 tr_va = region + kPerThreadTrampOff;
     constexpr u64 kTlsTemplateMaxBytes = kPerThreadBlkMaxPages * mm::kPageSize;
@@ -367,14 +448,15 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
     if (!SetupPerThreadTebPage(proc, slot, user_stack, arr_va, page_image, pages, &teb_va))
         return false;
 
-    // 2. Per-thread TLS slot array: slot[_tls_index(=0)] = block.
+    // 2. Per-thread TLS slot array: slot[0] = blk_va, slot[1..N-1] = extra modules.
     ZeroPage(page_image);
     for (u64 b = 0; b < 8; ++b)
         page_image[b] = static_cast<u8>((blk_va >> (b * 8)) & 0xFF);
+    FillExtraTlsSlotPointers(page_image, blk_va, mod_count);
     if (!ReplaceOwnedUserPageFromKernel(proc->as, arr_va, rw, page_image, sizeof(page_image), pages))
         return false;
 
-    // 3. Per-thread TLS data block: fresh copy of the template +
+    // 3. Per-thread TLS data block (slot 0): fresh copy of the template +
     //    zero-fill tail (so each thread's __declspec(thread) data
     //    is independent).
     const u64 npages = total == 0 ? 1 : ((total + mm::kPageSize - 1) / mm::kPageSize);
@@ -398,10 +480,15 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
             return false;
     }
 
+    // 3b. Per-thread TLS data blocks for additional static-TLS modules (slots 1..N-1).
+    if (mod_count > 1 && !SetupPerThreadExtraTlsBlocks(proc, blk_va, tls_modules, mod_count, page_image, pages))
+        return false;
+
     *out_teb_va = teb_va;
 
-    // 4. No callbacks -> run the real thread proc directly.
-    if (proc->tls_cb_count == 0)
+    // 4. No callbacks across any module -> run the real thread proc directly.
+    const bool extra_cbs = HasExtraTlsCallbacks(tls_modules, mod_count);
+    if (proc->tls_cb_count == 0 && !extra_cbs)
     {
         *out_entry_va = real_start_va;
         return true;
@@ -434,11 +521,14 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
     emit(0x83);
     emit(0xEC);
     emit(0x28); // sub rsp,0x28  (align for the Win64 calls)
+    const u64 slot0_hinst =
+        (mod_count > 0 && tls_modules[0].module_base != 0) ? tls_modules[0].module_base : proc->pe_image_base;
+    u32 total_cbs = 0;
     for (u32 i = 0; i < proc->tls_cb_count && i < core::Process::kTlsMaxCallbacks; ++i)
     {
         emit(0x48);
         emit(0xB9);
-        emit_u64(proc->pe_image_base); // mov rcx, hinstDLL
+        emit_u64(slot0_hinst); // mov rcx, hinstDLL
         emit(0x31);
         emit(0xD2); // xor edx,edx
         emit(0xB2);
@@ -451,6 +541,29 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
         emit_u64(proc->tls_callbacks[i]); // mov rax, cb
         emit(0xFF);
         emit(0xD0); // call rax
+        ++total_cbs;
+    }
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+    {
+        for (u32 i = 0; i < tls_modules[m].cb_count && i < core::Process::kTlsMaxCallbacks; ++i)
+        {
+            emit(0x48);
+            emit(0xB9);
+            emit_u64(tls_modules[m].module_base); // mov rcx, hinstDLL
+            emit(0x31);
+            emit(0xD2); // xor edx,edx
+            emit(0xB2);
+            emit(static_cast<u8>(kDllThreadAttach)); // mov dl,2
+            emit(0x45);
+            emit(0x31);
+            emit(0xC0); // xor r8d,r8d
+            emit(0x48);
+            emit(0xB8);
+            emit_u64(tls_modules[m].callbacks[i]); // mov rax, cb
+            emit(0xFF);
+            emit(0xD0); // call rax
+            ++total_cbs;
+        }
     }
     emit(0x48);
     emit(0x83);
@@ -475,7 +588,7 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
     arch::SerialWrite(" teb=");
     arch::SerialWriteHex(teb_va);
     arch::SerialWrite(" cbs=");
-    arch::SerialWriteHex(proc->tls_cb_count);
+    arch::SerialWriteHex(total_cbs);
     arch::SerialWrite("\n");
     return true;
 }

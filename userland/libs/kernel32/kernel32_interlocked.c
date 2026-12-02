@@ -282,50 +282,60 @@ static unsigned long long sys_dll_base_by_name(const char* name)
     return (unsigned long long)rv;
 }
 
+static const char* ExtractSafeDllLeaf(const char* name);
+static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_cap, const char** out_leaf);
+
 /* HMODULE GetModuleHandleW / GetModuleHandleA — return the base
  * VA of a loaded DLL, or the calling EXE's base when name is
  * NULL. The kernel handler maps an empty name to the Process's
  * pe_image_base field (recorded by SpawnPeFile post-ASLR), so a
  * single SYS_DLL_BASE_BY_NAME call covers both cases. */
+__declspec(dllexport) void* GetModuleHandleA(const char* name)
+{
+    if (name == (const char*)0)
+        return (void*)(unsigned long long)sys_dll_base_by_name("");
+    void* h = (void*)(unsigned long long)sys_dll_base_by_name(name);
+    if (h != (void*)0)
+        return h;
+    const char* leaf = ExtractSafeDllLeaf(name);
+    if (leaf != (const char*)0)
+        return (void*)(unsigned long long)sys_dll_base_by_name(leaf);
+    char subpath[128];
+    const char* sub_leaf = (const char*)0;
+    if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
+        return (void*)(unsigned long long)sys_dll_base_by_name(sub_leaf);
+    return (void*)0;
+}
+
 __declspec(dllexport) void* GetModuleHandleW(const WCHAR_t* name)
 {
     if (name == (const WCHAR_t*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
-    char abuf[64];
+    char abuf[260];
     int i = 0;
-    while (i < 63 && name[i] != 0)
+    while (i < 259 && name[i] != 0)
     {
         abuf[i] = (char)(name[i] & 0xFF);
         ++i;
     }
     abuf[i] = 0;
-    return (void*)(unsigned long long)sys_dll_base_by_name(abuf);
+    return GetModuleHandleA(abuf);
 }
 
-__declspec(dllexport) void* GetModuleHandleA(const char* name)
-{
-    if (name == (const char*)0)
-        return (void*)(unsigned long long)sys_dll_base_by_name("");
-    return (void*)(unsigned long long)sys_dll_base_by_name(name);
-}
-
-/* SYS_DLL_LOAD_FROM_PATH wrapper: ask the kernel to walk
- * `/lib/<name>` in the trusted ramfs, hand the bytes to DllLoad,
- * register the resulting image in the process's DLL table, and
- * return the base VA. Idempotent on the kernel side; safe to call
- * after a successful GetModuleHandleW miss.
- *
- * The name is ASCII (caller already widened/narrowed); kernel
- * caps length at 63 + NUL. Zero return = miss (no /lib/<name>
- * file, DllLoad failure, image table full). */
+/* SYS_DLL_LOAD_FROM_PATH wrapper: ask the kernel to load `<name>` from
+ * the process's SxS origin volume (flat leaf or safe normalized relative
+ * subpath, <= 127 bytes) or `/lib/<leaf>` in ramfs, map + bind imports,
+ * register under the leaf filename, and return the base VA. */
 static unsigned long long sys_dll_load_from_path(const char* name)
 {
     int len = 0;
     if (name != (const char*)0)
     {
-        while (name[len] != 0 && len < 63)
+        while (name[len] != 0 && len < 128)
             ++len;
     }
+    if (len == 0 || len >= 128)
+        return 0;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -424,6 +434,91 @@ static const char* ExtractSafeDllLeaf(const char* name)
     return (const char*)0;
 }
 
+/* Normalize a safe nested DLL subpath under the process's SxS drive root
+ * (e.g. "X:/MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll" ->
+ * "MonoBleedingEdge/EmbedRuntime/mono-2.0-bdwgc.dll", leaf
+ * "mono-2.0-bdwgc.dll"). Rejects System32 nested paths, "..", ":", "//",
+ * leading/trailing slashes, and control characters. Returns 1 iff a valid
+ * nested relative subpath (containing at least one '/') was written. */
+static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_cap, const char** out_leaf)
+{
+    if (name == (const char*)0 || out_subpath == (char*)0 || out_cap < 4 || out_leaf == (const char**)0)
+        return 0;
+    if (LoadLibraryHasTraversal(name))
+        return 0;
+    /* Keep System32 prefixes strictly leaf-only (handled by ExtractSafeDllLeaf). */
+    static const char* const kSys32Prefixes[] = {
+        "X:/Windows/System32/",
+        "C:/Windows/System32/",
+        "X:/System32/",
+        "C:/System32/",
+    };
+    for (unsigned long p = 0; p < sizeof(kSys32Prefixes) / sizeof(kSys32Prefixes[0]); ++p)
+    {
+        if (MatchCaseInsensitivePathPrefix(name, kSys32Prefixes[p]) != (const char*)0)
+            return 0;
+    }
+    const char* rest = (const char*)0;
+    static const char* const kDrivePrefixes[] = {"/disk/0/", "X:/", "C:/"};
+    for (unsigned long p = 0; p < sizeof(kDrivePrefixes) / sizeof(kDrivePrefixes[0]); ++p)
+    {
+        rest = MatchCaseInsensitivePathPrefix(name, kDrivePrefixes[p]);
+        if (rest != (const char*)0)
+            break;
+    }
+    if (rest == (const char*)0)
+    {
+        /* Reject rooted paths without an explicit Win32 drive alias (e.g. "/etc/..."). */
+        if (name[0] == '/' || name[0] == '\\')
+            return 0;
+        rest = name;
+    }
+    /* Strip optional leading "./" or ".\\" on relative paths. */
+    while (rest[0] == '.' && (rest[1] == '/' || rest[1] == '\\'))
+        rest += 2;
+    if (rest[0] == '\0' || rest[0] == '/' || rest[0] == '\\')
+        return 0;
+
+    int o = 0;
+    int last_slash = -1;
+    int prev_slash = 0;
+    for (int i = 0; rest[i] != '\0'; ++i)
+    {
+        unsigned char uc = (unsigned char)rest[i];
+        if (uc < 0x20u || uc >= 0x7Fu || uc == (unsigned char)':')
+            return 0;
+        char c = (uc == (unsigned char)'\\') ? '/' : (char)uc;
+        if (c == '/')
+        {
+            if (prev_slash)
+                return 0; /* Reject "//" */
+            prev_slash = 1;
+            last_slash = o;
+        }
+        else
+        {
+            prev_slash = 0;
+        }
+        if (o + 1 >= out_cap)
+            return 0;
+        out_subpath[o++] = c;
+    }
+    if (o == 0 || last_slash <= 0 || last_slash >= o - 1)
+        return 0; /* Must have >= 1 '/' and non-empty leaf */
+    out_subpath[o] = '\0';
+    if (LoadLibraryHasTraversal(out_subpath))
+        return 0;
+    /* Reject bare "." segments as well. */
+    for (int i = 0; out_subpath[i] != '\0'; ++i)
+    {
+        int at_seg = (i == 0 || out_subpath[i - 1] == '/');
+        if (at_seg && out_subpath[i] == '.' && (out_subpath[i + 1] == '\0' || out_subpath[i + 1] == '/'))
+            return 0;
+    }
+    *out_leaf = out_subpath + last_slash + 1;
+    return 1;
+}
+
 static void* s_attached_dlls[32];
 static int s_attached_dll_count = 0;
 
@@ -462,6 +557,42 @@ static void kernel32_invoke_dllmain_once(void* h, DWORD flags)
     unsigned short magic = (unsigned short)((unsigned int)opt[0] | ((unsigned int)opt[1] << 8));
     if (magic != 0x020Bu)
         return;
+    unsigned int size_of_image = (unsigned int)opt[56] | ((unsigned int)opt[57] << 8) | ((unsigned int)opt[58] << 16) |
+                                 ((unsigned int)opt[59] << 24);
+    unsigned int num_dd = (unsigned int)opt[108] | ((unsigned int)opt[109] << 8) | ((unsigned int)opt[110] << 16) |
+                          ((unsigned int)opt[111] << 24);
+    /* Invoke IMAGE_DIRECTORY_ENTRY_TLS (index 9) callbacks before DllMain, matching
+     * the Windows loader contract for runtime-loaded TLS-bearing DLLs. */
+    if (num_dd > 9u && size_of_image >= 0x1000u)
+    {
+        const unsigned char* tls_dd = opt + 112 + 9 * 8;
+        unsigned int tls_rva = (unsigned int)tls_dd[0] | ((unsigned int)tls_dd[1] << 8) |
+                               ((unsigned int)tls_dd[2] << 16) | ((unsigned int)tls_dd[3] << 24);
+        unsigned int tls_size = (unsigned int)tls_dd[4] | ((unsigned int)tls_dd[5] << 8) |
+                                ((unsigned int)tls_dd[6] << 16) | ((unsigned int)tls_dd[7] << 24);
+        if (tls_rva != 0u && tls_size >= 40u && tls_rva <= size_of_image && 40u <= size_of_image - tls_rva)
+        {
+            const unsigned char* tls_dir = base + tls_rva;
+            unsigned long long cb_arr_va = 0ULL;
+            for (int b = 0; b < 8; ++b)
+                cb_arr_va |= ((unsigned long long)tls_dir[24 + b]) << (b * 8);
+            unsigned long long base_va = (unsigned long long)base;
+            unsigned long long end_va = base_va + (unsigned long long)size_of_image;
+            if (cb_arr_va >= base_va && cb_arr_va + 8ULL <= end_va)
+            {
+                typedef void (*TlsCbFn)(void*, DWORD, void*);
+                const unsigned long long* cbs = (const unsigned long long*)cb_arr_va;
+                for (int ci = 0; ci < 16 && (unsigned long long)&cbs[ci + 1] <= end_va; ++ci)
+                {
+                    unsigned long long cb_va = cbs[ci];
+                    if (cb_va == 0ULL)
+                        break;
+                    if (cb_va >= base_va && cb_va < end_va)
+                        ((TlsCbFn)cb_va)(h, 1u /* DLL_PROCESS_ATTACH */, (void*)0);
+                }
+            }
+        }
+    }
     unsigned int entry_rva = (unsigned int)opt[16] | ((unsigned int)opt[17] << 8) | ((unsigned int)opt[18] << 16) |
                              ((unsigned int)opt[19] << 24);
     if (entry_rva == 0u)
@@ -492,6 +623,21 @@ static void* LoadLibraryA_Internal(const char* name, DWORD flags)
         if (h != (void*)0)
             return h;
         h = (void*)(unsigned long long)sys_dll_load_from_path(leaf);
+        if (h != (void*)0)
+        {
+            kernel32_invoke_dllmain_once(h, flags);
+            return h;
+        }
+        return (void*)0;
+    }
+    char subpath[128];
+    const char* sub_leaf = (const char*)0;
+    if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
+    {
+        h = (void*)(unsigned long long)sys_dll_base_by_name(sub_leaf);
+        if (h != (void*)0)
+            return h;
+        h = (void*)(unsigned long long)sys_dll_load_from_path(subpath);
         if (h != (void*)0)
         {
             kernel32_invoke_dllmain_once(h, flags);

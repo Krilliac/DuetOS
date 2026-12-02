@@ -768,15 +768,56 @@ bool GptInitDisk(u32 block_handle, u64 disk_sector_count, const u8 disk_guid[kGu
     return true;
 }
 
-void GptSelfTest()
+void GptProbeAllBlockDevices()
 {
-    KLOG_TRACE_SCOPE("fs/gpt", "GptSelfTest");
+    KLOG_TRACE_SCOPE("fs/gpt", "GptProbeAllBlockDevices");
     const u32 block_count = drivers::storage::BlockDeviceCount();
+    static u64 s_attempted_mask = 0;
+    bool any_new = false;
+    for (u32 h = 0; h < block_count; ++h)
+    {
+        if (h < 64u && (s_attempted_mask & (1ull << h)) != 0ull)
+            continue;
+        bool already_probed = false;
+        for (u32 d = 0; d < g_disk_count; ++d)
+        {
+            if (g_disks[d].block_handle == h)
+            {
+                already_probed = true;
+                break;
+            }
+        }
+        if (!already_probed)
+        {
+            any_new = true;
+            break;
+        }
+    }
+    if (!any_new)
+        return;
+
     arch::SerialWrite("[fs/gpt] probing ");
     arch::SerialWriteHex(block_count);
     arch::SerialWrite(" block devices\n");
     for (u32 h = 0; h < block_count; ++h)
     {
+        if (h < 64u && (s_attempted_mask & (1ull << h)) != 0ull)
+            continue;
+        bool already_probed = false;
+        for (u32 d = 0; d < g_disk_count; ++d)
+        {
+            if (g_disks[d].block_handle == h)
+            {
+                already_probed = true;
+                break;
+            }
+        }
+        if (already_probed)
+        {
+            continue;
+        }
+        if (h < 64u)
+            s_attempted_mask |= (1ull << h);
         arch::SerialWrite("[fs/gpt]  handle=");
         arch::SerialWriteHex(h);
         arch::SerialWrite(" name=");
@@ -794,6 +835,12 @@ void GptSelfTest()
             arch::SerialWrite("[fs/gpt]   -> not a GPT disk (or parse failed)\n");
         }
     }
+}
+
+void GptSelfTest()
+{
+    KLOG_TRACE_SCOPE("fs/gpt", "GptSelfTest");
+    GptProbeAllBlockDevices();
 
     // ---- Round-trip GptInitDisk → GptProbe on a fresh RAM disk.
     // The RAM-disk fixture is large enough to host a real GPT (67-

@@ -65,6 +65,7 @@
 #include "loader/pe_delay_import.h"
 #include "loader/pe_exports.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 #include "util/random.h"
 
 namespace duetos::core
@@ -119,7 +120,7 @@ constexpr u64 kDirEntryTls = 9;
 constexpr u64 kDirEntryLoadConfig = 10;
 constexpr u64 kDirEntryDelayImport = 13;
 constexpr u32 kImportDescriptorSize = 20;
-constexpr u32 kMaxImportDescriptors = 64;
+constexpr u32 kMaxImportDescriptors = 128;
 
 // IMAGE_LOAD_CONFIG_DIRECTORY64 field offsets used by the
 // /GS cookie-randomisation slice. The LoadConfig struct grows
@@ -174,7 +175,10 @@ constexpr u64 kV0TebVa = 0x70000000ULL;
 constexpr u64 kV0TlsArrayVa = 0x71000000ULL;
 constexpr u64 kV0TlsBlockVa = 0x72000000ULL;
 constexpr u64 kV0TlsTrampVa = 0x73000000ULL;
-constexpr u64 kV0TlsBlockMaxPages = 64; // 256 KiB template+zerofill cap
+constexpr u64 kV0TlsBlockMaxPages = 64; // 256 KiB template+zerofill cap per module
+constexpr u64 kV0TlsModuleStride = kV0TlsBlockMaxPages * duetos::mm::kPageSize; // 256 KiB per slot
+static_assert(kV0TlsBlockVa + kTlsMaxModules * kV0TlsModuleStride <= kV0TlsTrampVa,
+              "multi-module main-thread TLS blocks must stay clear of TLS trampoline VA");
 constexpr u64 kTebOffTlsPointer = 0x58; // TEB.ThreadLocalStoragePointer (x64)
 constexpr u32 kDllProcessAttach = 1;
 constexpr u64 kTebOffSelf = 0x30;
@@ -901,91 +905,87 @@ void StagedMissAppend(u64 slot_va, const char* name)
     ++g_staged_miss_count;
 }
 
-// Byte-wise read/write through an inactive AddressSpace's user
-// mappings (same frame-lookup + PhysToVirt round-trip
-// ApplyRelocations uses). Returns false if any page is unmapped.
-bool AsRead(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
+// Page-chunked user-memory read/write using AddressSpace mutation-locked
+// primitives so both spawn-time and published-AS runtime LoadLibrary TLS
+// setup avoid raw frame snapshots.
+bool ReadUserSpan(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
 {
-    auto* d = static_cast<u8*>(dst);
-    for (u64 i = 0; i < len; ++i)
+    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    if (len == 0)
+        return true;
+    if (as == nullptr || dst == nullptr || va >= kUserTop || len > kUserTop - va)
+        return false;
+    auto* out = static_cast<u8*>(dst);
+    while (len != 0)
     {
-        const u64 cur = va + i;
-        const duetos::mm::PhysAddr fr = duetos::mm::AddressSpaceLookupUserFrame(as, cur & ~0xFFFULL);
-        if (fr == duetos::mm::kNullFrame)
+        u64 chunk = duetos::mm::kPageSize - (va & (duetos::mm::kPageSize - 1));
+        if (chunk > len)
+            chunk = len;
+        if (!duetos::mm::AddressSpaceReadUserMemory(as, va, out, chunk))
             return false;
-        d[i] = static_cast<const u8*>(duetos::mm::PhysToVirt(fr))[cur & 0xFFFULL];
-    }
-    return true;
-}
-bool AsWrite(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 len)
-{
-    const auto* s = static_cast<const u8*>(src);
-    for (u64 i = 0; i < len; ++i)
-    {
-        const u64 cur = va + i;
-        const duetos::mm::PhysAddr fr = duetos::mm::AddressSpaceLookupUserFrame(as, cur & ~0xFFFULL);
-        if (fr == duetos::mm::kNullFrame)
-            return false;
-        static_cast<u8*>(duetos::mm::PhysToVirt(fr))[cur & 0xFFFULL] = s[i];
+        va += chunk;
+        out += chunk;
+        len -= chunk;
     }
     return true;
 }
 
-struct TlsSetupResult
+bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 len)
 {
-    bool ok = false;           // false => hard failure, fail the load
-    bool present = false;      // a TLS directory was present
-    u64 entry_override_va = 0; // non-zero => jump here first (callback trampoline)
-    // Template descriptor for per-thread replication (T6-01
-    // per-thread half). Mapped/relocated VAs.
-    u64 tmpl_src_va = 0;
-    u64 tmpl_raw = 0;
-    u64 tmpl_zerofill = 0;
-    u64 index_va = 0;
-    u32 cb_count = 0;
-    u64 callbacks[16] = {};
-};
+    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    if (len == 0)
+        return true;
+    if (as == nullptr || src == nullptr || va >= kUserTop || len > kUserTop - va)
+        return false;
+    const auto* in = static_cast<const u8*>(src);
+    while (len != 0)
+    {
+        u64 chunk = duetos::mm::kPageSize - (va & (duetos::mm::kPageSize - 1));
+        if (chunk > len)
+            chunk = len;
+        if (!duetos::mm::AddressSpaceWriteUserMemory(as, va, in, chunk))
+            return false;
+        va += chunk;
+        in += chunk;
+        len -= chunk;
+    }
+    return true;
+}
 
-// T6-01: static TLS + TLS-callback support.
-//
-// Builds the per-process main-thread TLS data block (a copy of the
-// .tls template Start..End plus SizeOfZeroFill zero bytes), points
-// TEB.ThreadLocalStoragePointer (gs:[0x58]) at a slot array whose
-// slot 0 is that block, writes the module's _tls_index (0), and —
-// if the image registers TLS callbacks — generates an R-X
-// trampoline that invokes each callback with the Win64
-// (rcx=image_base, rdx=DLL_PROCESS_ATTACH, r8=0) ABI before
-// jumping to the real entry point. Returns ok=false only on a
-// structural failure (malformed dir / OOM / unmapped template);
-// a PE with no TLS directory returns ok=true, present=false.
-TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
-                              u64 teb_va, LoaderUnwindGuard& guard)
+// Parse one mapped + relocated PE32+ image's IMAGE_DIRECTORY_ENTRY_TLS into
+// `out_desc`. Reading from `as` (not the raw file) yields post-ASLR VAs for
+// StartAddressOfRawData, EndAddressOfRawData, AddressOfIndex, and
+// AddressOfCallBacks. Sets `*out_present = false` and returns true when the
+// module has no TLS directory.
+bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u64 mod_base, u64 mod_size,
+                             duetos::mm::AddressSpace* as, bool* out_present, TlsModuleDesc* out_desc)
 {
-    TlsSetupResult res;
+    constexpr u64 kUserTop = 0x0000800000000000ULL;
+    *out_present = false;
+    *out_desc = TlsModuleDesc{};
+    if (h.is_pe32)
+        return true;
+
     const PeDataDir tls_dir = ReadDataDir(file, file_len, h, kDirEntryTls);
     if (tls_dir.rva == 0 || tls_dir.size == 0)
+        return true;
+    *out_present = true;
+
+    if (!loader::ImageRangeInBounds(tls_dir.rva, 40, mod_size))
     {
-        res.ok = true; // no TLS — nothing to do
-        return res;
+        arch::SerialWrite("[pe-tls] FAIL TLS directory outside image rva=");
+        arch::SerialWriteHex(tls_dir.rva);
+        arch::SerialWrite("\n");
+        return false;
     }
-    res.present = true;
-    (void)file;
-    (void)file_len;
-    // Read the IMAGE_TLS_DIRECTORY64 from the MAPPED image, not the
-    // file. The data-directory RVA is base-independent, but the
-    // dir's Start/End/Index/Callbacks fields are absolute VAs that
-    // base-relocation already fixed up in the mapped image (this
-    // runs after ApplyRelocations). Reading the file copy would
-    // yield preferred-base VAs and be wrong whenever the spawn
-    // applied an ASLR delta (it does — h.image_base = load base).
-    const u64 dir_va = h.image_base + tls_dir.rva;
+    const u64 dir_va = mod_base + tls_dir.rva;
     u8 dir[40];
-    if (!AsRead(as, dir_va, dir, sizeof(dir)))
+    if (!ReadUserSpan(as, dir_va, dir, sizeof(dir)))
     {
         arch::SerialWrite("[pe-tls] FAIL TLS directory unmapped va=");
         arch::SerialWriteHex(dir_va);
         arch::SerialWrite("\n");
-        return res;
+        return false;
     }
     const u64 start_va = LeU64(dir + 0x00);
     const u64 end_va = LeU64(dir + 0x08);
@@ -995,7 +995,7 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
     if (end_va < start_va)
     {
         arch::SerialWrite("[pe-tls] FAIL End<Start\n");
-        return res;
+        return false;
     }
     const u64 raw = end_va - start_va;
     constexpr u64 kMaxTlsBytes = kV0TlsBlockMaxPages * duetos::mm::kPageSize;
@@ -1006,61 +1006,353 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         arch::SerialWrite(" zerofill=");
         arch::SerialWriteHex(zerofill);
         arch::SerialWrite("\n");
-        return res;
+        return false;
     }
-    const u64 total = raw + zerofill;
+    if (raw != 0 && (start_va >= kUserTop || raw > kUserTop - start_va))
+    {
+        arch::SerialWrite("[pe-tls] FAIL TLS template range invalid\n");
+        return false;
+    }
 
-    // 1. Map a zeroed TLS data block, then copy the template.
-    const u64 npages = total == 0 ? 1 : ((total + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize);
+    u32 ncb = 0;
+    if (cb_arr_va != 0)
+    {
+        for (u32 i = 0; i < kTlsMaxCallbacks; ++i)
+        {
+            u64 ent = 0;
+            if (!ReadUserSpan(as, cb_arr_va + u64(i) * 8, &ent, sizeof(ent)) || ent == 0)
+                break;
+            if (ent >= kUserTop)
+            {
+                arch::SerialWrite("[pe-tls] FAIL TLS callback outside user range\n");
+                return false;
+            }
+            out_desc->callbacks[ncb++] = ent;
+        }
+    }
+
+    out_desc->module_base = mod_base;
+    out_desc->tmpl_src_va = start_va;
+    out_desc->tmpl_raw = raw;
+    out_desc->tmpl_zerofill = zerofill;
+    out_desc->index_va = idx_va;
+    out_desc->cb_count = ncb;
+    return true;
+}
+
+// Write `slot_idx` into the module's `_tls_index` variable (AddressOfIndex),
+// gated strictly to within the module's mapped image extent.
+void PatchModuleTlsIndex(duetos::mm::AddressSpace* as, u64 mod_base, u64 mod_size, u64 idx_va, u32 slot_idx)
+{
+    if (idx_va == 0)
+        return;
+    const bool in_image = idx_va >= mod_base && loader::ImageRangeInBounds(idx_va - mod_base, 4, mod_size);
+    if (!in_image)
+    {
+        arch::SerialWrite("[pe-tls] WARN _tls_index VA outside image — skipped\n");
+        return;
+    }
+    if (!loader::ImageDirectWriteLe(as, idx_va, 4, static_cast<u64>(slot_idx)))
+    {
+        arch::SerialWrite("[pe-tls] WARN _tls_index VA unmapped — skipped\n");
+    }
+}
+
+// Reserve and populate one TLS block in a published AddressSpace without
+// committing the reservation yet, so the caller can roll back cleanly if a
+// subsequent array/TEB update fails.
+bool ReserveAndPopulateTlsBlock(duetos::mm::AddressSpace* as, u64 block_va, const TlsModuleDesc& desc,
+                                duetos::mm::AddressSpaceReservationToken* out_token, u64* out_end)
+{
+    using namespace duetos::mm;
+    const u64 total = desc.tmpl_raw + desc.tmpl_zerofill;
+    const u64 npages = total == 0 ? 1 : ((total + kPageSize - 1) / kPageSize);
+    const u64 block_end = block_va + npages * kPageSize;
+    if (block_end <= block_va)
+        return false;
+
+    AddressSpaceReservationToken token{};
+    if (!AddressSpaceReserveUserRange(as, block_va, block_end, &token))
+        return false;
+
+    constexpr u64 rw = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
     for (u64 p = 0; p < npages; ++p)
     {
-        const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
-        if (f == mm::kNullFrame)
+        const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+        if (frame == kNullFrame)
         {
-            arch::SerialWrite("[pe-tls] FAIL block frame alloc\n");
-            return res;
+            (void)AddressSpaceReleaseUserReservation(as, token, block_va, block_end);
+            return false;
         }
-        auto* d = static_cast<u8*>(duetos::mm::PhysToVirt(f));
-        for (u64 i = 0; i < duetos::mm::kPageSize; ++i)
-            d[i] = 0;
-        const u64 va = kV0TlsBlockVa + p * duetos::mm::kPageSize;
-        duetos::mm::AddressSpaceMapUserPage(as, va, f,
-                                            mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute);
-        if ((duetos::mm::AddressSpaceProbePteRaw(as, va) & mm::kPagePresent) == 0)
+        auto* dst = static_cast<u8*>(PhysToVirt(frame));
+        for (u64 i = 0; i < kPageSize; ++i)
+            dst[i] = 0;
+        const u64 page_off = p * kPageSize;
+        if (page_off < desc.tmpl_raw)
         {
-            mm::FreeFrame(f);
-            KLOG_WARN_AV(::duetos::core::LogArea::Loader, "pe-loader",
-                         "MapUserPage refused (frame budget / OOM) — TLS block page", va);
-            KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, va);
-            return res;
+            u64 raw_on_page = desc.tmpl_raw - page_off;
+            if (raw_on_page > kPageSize)
+                raw_on_page = kPageSize;
+            if (!ReadUserSpan(as, desc.tmpl_src_va + page_off, dst, raw_on_page))
+            {
+                FreeFrame(frame);
+                (void)AddressSpaceReleaseUserReservation(as, token, block_va, block_end);
+                return false;
+            }
         }
-        if (!guard.Track(va))
-            return res;
-    }
-    if (raw != 0)
-    {
-        u8 buf[256];
-        u64 done = 0;
-        while (done < raw)
+        if (!AddressSpaceMapReservedUserPage(as, token, block_va + page_off, frame, rw))
         {
-            u64 chunk = raw - done;
-            if (chunk > sizeof(buf))
-                chunk = sizeof(buf);
-            if (!AsRead(as, start_va + done, buf, chunk))
-            {
-                arch::SerialWrite("[pe-tls] FAIL template read (unmapped .tls)\n");
-                return res;
-            }
-            if (!AsWrite(as, kV0TlsBlockVa + done, buf, chunk))
-            {
-                arch::SerialWrite("[pe-tls] FAIL block write\n");
-                return res;
-            }
-            done += chunk;
+            FreeFrame(frame);
+            (void)AddressSpaceReleaseUserReservation(as, token, block_va, block_end);
+            return false;
         }
     }
 
-    // 2. Slot array page; slot[0] -> block.
+    *out_token = token;
+    *out_end = block_end;
+    return true;
+}
+
+// Ensure `teb_va + 0x58` points to a mapped TLS pointer array page (creating
+// `default_arr_va` on demand if `TEB+0x58 == 0`) and set `arr[slot_idx] = block_va`.
+bool EnsureTlsArraySlotMapped(duetos::mm::AddressSpace* as, u64 teb_va, u64 default_arr_va, u32 slot_idx, u64 block_va)
+{
+    using namespace duetos::mm;
+    if (as == nullptr || teb_va == 0 || default_arr_va == 0 || slot_idx >= kTlsMaxModules)
+        return false;
+    u64 arr_va = 0;
+    if (!ReadUserSpan(as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va)))
+        return false;
+    if (arr_va == 0)
+    {
+        arr_va = default_arr_va;
+        if ((AddressSpaceProbePteRaw(as, arr_va) & kPagePresent) == 0)
+        {
+            AddressSpaceReservationToken token{};
+            if (!AddressSpaceReserveUserRange(as, arr_va, arr_va + kPageSize, &token))
+                return false;
+            const PhysAddr frame = AllocateFrame().value_or(kNullFrame);
+            if (frame == kNullFrame)
+            {
+                (void)AddressSpaceReleaseUserReservation(as, token, arr_va, arr_va + kPageSize);
+                return false;
+            }
+            auto* dst = static_cast<u8*>(PhysToVirt(frame));
+            for (u64 i = 0; i < kPageSize; ++i)
+                dst[i] = 0;
+            for (u64 b = 0; b < 8; ++b)
+                dst[u64(slot_idx) * 8 + b] = static_cast<u8>((block_va >> (b * 8)) & 0xFF);
+            constexpr u64 rw = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
+            if (!AddressSpaceMapReservedUserPage(as, token, arr_va, frame, rw))
+            {
+                FreeFrame(frame);
+                (void)AddressSpaceReleaseUserReservation(as, token, arr_va, arr_va + kPageSize);
+                return false;
+            }
+            if (!AddressSpaceCommitUserReservation(as, token, arr_va, arr_va + kPageSize))
+            {
+                (void)AddressSpaceReleaseUserReservation(as, token, arr_va, arr_va + kPageSize);
+                return false;
+            }
+            return WriteUserSpan(as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va));
+        }
+        if (!WriteUserSpan(as, arr_va + u64(slot_idx) * 8, &block_va, sizeof(block_va)))
+            return false;
+        return WriteUserSpan(as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va));
+    }
+    return WriteUserSpan(as, arr_va + u64(slot_idx) * 8, &block_va, sizeof(block_va));
+}
+
+struct TlsSetupResult
+{
+    bool ok = false;           // false => hard failure, fail the load
+    bool present = false;      // at least one module (EXE or DLL) had static TLS
+    u64 entry_override_va = 0; // non-zero => jump here first (callback trampoline)
+    // Slot-0 template descriptor mirror for backward compatibility.
+    u64 tmpl_src_va = 0;
+    u64 tmpl_raw = 0;
+    u64 tmpl_zerofill = 0;
+    u64 index_va = 0;
+    u32 cb_count = 0;
+    u64 callbacks[kTlsMaxCallbacks] = {};
+    // Full multi-module table (EXE + spawn-time preloaded/SxS DLLs).
+    u32 module_count = 0;
+    TlsModuleDesc modules[kTlsMaxModules] = {};
+};
+
+// T6-01 + multi-module DLL static TLS + TLS-callback support.
+//
+// Collects static-TLS directories from the main EXE (slot 0 if present) AND
+// every spawn-time preloaded/SxS PE32+ DLL (slots 0..N-1 when EXE has none,
+// or 1..N-1 when EXE owns slot 0). For each TLS-bearing module `i`:
+//   - maps a zeroed + template-copied main-thread block at
+//     `kV0TlsBlockVa + i * kV0TlsModuleStride`
+//   - writes `*(u32*)AddressOfIndex = i` (validated inside module image)
+//   - records `slot[i] = block_va_i` in `kV0TlsArrayVa` (`TEB+0x58`)
+// If any module registers TLS callbacks, generates an R-X trampoline at
+// `kV0TlsTrampVa` invoking DLL callbacks then EXE callbacks with each
+// module's own `(module_base, DLL_PROCESS_ATTACH, 0)` before jumping to
+// the real entry point.
+TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm::AddressSpace* as,
+                              u64 teb_va, const DllImage* preloaded_dlls, u64 preloaded_dll_count,
+                              LoaderUnwindGuard& guard)
+{
+    TlsSetupResult res;
+    u64 block_vas[kTlsMaxModules] = {};
+    bool exe_has_tls = false;
+
+    auto map_module_block = [&](u32 slot_idx, const TlsModuleDesc& desc, u64 mod_size, u64* out_block_va) -> bool
+    {
+        const u64 block_va = kV0TlsBlockVa + static_cast<u64>(slot_idx) * kV0TlsModuleStride;
+        const u64 total = desc.tmpl_raw + desc.tmpl_zerofill;
+        const u64 npages = total == 0 ? 1 : ((total + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize);
+        for (u64 p = 0; p < npages; ++p)
+        {
+            const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
+            if (f == mm::kNullFrame)
+            {
+                arch::SerialWrite("[pe-tls] FAIL block frame alloc\n");
+                return false;
+            }
+            auto* d = static_cast<u8*>(duetos::mm::PhysToVirt(f));
+            for (u64 i = 0; i < duetos::mm::kPageSize; ++i)
+                d[i] = 0;
+            const u64 page_off = p * duetos::mm::kPageSize;
+            if (page_off < desc.tmpl_raw)
+            {
+                u64 raw_on_page = desc.tmpl_raw - page_off;
+                if (raw_on_page > duetos::mm::kPageSize)
+                    raw_on_page = duetos::mm::kPageSize;
+                if (!ReadUserSpan(as, desc.tmpl_src_va + page_off, d, raw_on_page))
+                {
+                    mm::FreeFrame(f);
+                    arch::SerialWrite("[pe-tls] FAIL template read (unmapped .tls)\n");
+                    return false;
+                }
+            }
+            const u64 va = block_va + page_off;
+            duetos::mm::AddressSpaceMapUserPage(
+                as, va, f, mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute);
+            if ((duetos::mm::AddressSpaceProbePteRaw(as, va) & mm::kPagePresent) == 0)
+            {
+                mm::FreeFrame(f);
+                KLOG_WARN_AV(::duetos::core::LogArea::Loader, "pe-loader",
+                             "MapUserPage refused (frame budget / OOM) — TLS block page", va);
+                KBP_PROBE_V(::duetos::debug::ProbeId::kPeLoaderOom, va);
+                return false;
+            }
+            if (!guard.Track(va))
+                return false;
+        }
+        PatchModuleTlsIndex(as, desc.module_base, mod_size, desc.index_va, slot_idx);
+        *out_block_va = block_va;
+        return true;
+    };
+
+    // 1. Main EXE static TLS (slot 0 if present).
+    {
+        bool exe_present = false;
+        TlsModuleDesc exe_desc{};
+        if (!ParseMappedTlsDirectory(file, file_len, h, h.image_base, h.image_size, as, &exe_present, &exe_desc))
+            return res;
+        if (exe_present)
+        {
+            if (!map_module_block(0, exe_desc, h.image_size, &block_vas[0]))
+                return res;
+            res.modules[0] = exe_desc;
+            res.module_count = 1;
+            exe_has_tls = true;
+            arch::SerialWrite("[pe-tls] static TLS ready slot=0 raw=");
+            arch::SerialWriteHex(exe_desc.tmpl_raw);
+            arch::SerialWrite(" zerofill=");
+            arch::SerialWriteHex(exe_desc.tmpl_zerofill);
+            arch::SerialWrite(" idx_va=");
+            arch::SerialWriteHex(exe_desc.index_va);
+            arch::SerialWrite("\n");
+        }
+    }
+
+    // 2. Spawn-time preloaded / SxS PE32+ DLLs: set up static TLS slots and
+    //    collect every DLL with a non-zero AddressOfEntryPoint (DllMain).
+    //    Built-in kernel stub DLLs link with /noentry (entry_rva == 0), so
+    //    only real external / SxS DLLs enter the DllMain init list.
+    constexpr u32 kMaxDllMainInits = 64;
+    u64 cand_dll_idx[kMaxDllMainInits] = {};
+    i32 cand_tls_slot[kMaxDllMainInits] = {};
+    u32 cand_count = 0;
+
+    if (preloaded_dlls != nullptr)
+    {
+        for (u64 i = 0; i < preloaded_dll_count; ++i)
+        {
+            const DllImage& dll = preloaded_dlls[i];
+            if (dll.file == nullptr || dll.file_len == 0 || dll.base_va == 0 || dll.size == 0)
+                continue;
+            PeHeaders dh{};
+            const PeStatus ds = ParseHeaders(dll.file, dll.file_len, dh);
+            if (dh.is_pe32 || (ds != PeStatus::Ok && ds != PeStatus::ImportsPresent && ds != PeStatus::TlsPresent))
+                continue;
+
+            i32 dll_tls_slot = -1;
+            const PeDataDir dtd = ReadDataDir(dll.file, dll.file_len, dh, kDirEntryTls);
+            if (dtd.rva != 0 && dtd.size != 0)
+            {
+                if (res.module_count >= kTlsMaxModules)
+                {
+                    arch::SerialWrite("[pe-tls] FAIL static-TLS module cap exceeded\n");
+                    return res;
+                }
+                bool dll_present = false;
+                TlsModuleDesc dll_desc{};
+                if (!ParseMappedTlsDirectory(dll.file, dll.file_len, dh, dll.base_va, dll.size, as, &dll_present,
+                                             &dll_desc))
+                    return res;
+                if (dll_present)
+                {
+                    const u32 slot_idx = res.module_count;
+                    if (!map_module_block(slot_idx, dll_desc, dll.size, &block_vas[slot_idx]))
+                        return res;
+                    res.modules[slot_idx] = dll_desc;
+                    ++res.module_count;
+                    dll_tls_slot = static_cast<i32>(slot_idx);
+                    arch::SerialWrite("[pe-tls] dll static TLS ready slot=");
+                    arch::SerialWriteHex(slot_idx);
+                    arch::SerialWrite(" base=");
+                    arch::SerialWriteHex(dll.base_va);
+                    arch::SerialWrite(" raw=");
+                    arch::SerialWriteHex(dll_desc.tmpl_raw);
+                    arch::SerialWrite(" zerofill=");
+                    arch::SerialWriteHex(dll_desc.tmpl_zerofill);
+                    arch::SerialWrite(" cbs=");
+                    arch::SerialWriteHex(dll_desc.cb_count);
+                    arch::SerialWrite("\n");
+                }
+            }
+
+            if (dll.entry_rva != 0 && static_cast<u64>(dll.entry_rva) < dll.size)
+            {
+                if (cand_count < kMaxDllMainInits)
+                {
+                    cand_dll_idx[cand_count] = i;
+                    cand_tls_slot[cand_count] = dll_tls_slot;
+                    ++cand_count;
+                }
+                else
+                {
+                    arch::SerialWrite("[pe-tls] WARN DllMain init cap exceeded — skipping extra DLL\n");
+                }
+            }
+        }
+    }
+
+    if (res.module_count == 0 && cand_count == 0)
+    {
+        res.ok = true;
+        return res;
+    }
+
+    // 3 & 4. Map kV0TlsArrayVa and wire TEB+0x58 iff any module has static TLS.
+    if (res.module_count != 0)
     {
         const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
@@ -1071,8 +1363,11 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         auto* d = static_cast<u8*>(duetos::mm::PhysToVirt(f));
         for (u64 i = 0; i < duetos::mm::kPageSize; ++i)
             d[i] = 0;
-        for (u64 b = 0; b < 8; ++b)
-            d[b] = static_cast<u8>((kV0TlsBlockVa >> (b * 8)) & 0xFF);
+        for (u32 m = 0; m < res.module_count; ++m)
+        {
+            for (u64 b = 0; b < 8; ++b)
+                d[u64(m) * 8 + b] = static_cast<u8>((block_vas[m] >> (b * 8)) & 0xFF);
+        }
         duetos::mm::AddressSpaceMapUserPage(as, kV0TlsArrayVa, f,
                                             mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute);
         if ((duetos::mm::AddressSpaceProbePteRaw(as, kV0TlsArrayVa) & mm::kPagePresent) == 0)
@@ -1085,52 +1380,136 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         }
         if (!guard.Track(kV0TlsArrayVa))
             return res;
-    }
 
-    // 3. TEB.ThreadLocalStoragePointer = array VA.
-    {
         const u64 ptr = kV0TlsArrayVa;
-        if (!AsWrite(as, teb_va + kTebOffTlsPointer, &ptr, 8))
+        if (!WriteUserSpan(as, teb_va + kTebOffTlsPointer, &ptr, sizeof(ptr)))
         {
             arch::SerialWrite("[pe-tls] FAIL TEB+0x58 write\n");
             return res;
         }
     }
 
-    // 4. *_tls_index = 0 (single module). Best-effort: a stripped
-    //    image may point this outside a writable section.
-    //    AddressOfIndex is an absolute VA taken raw from the file;
-    //    gate it to within the declared image (like the reloc/IAT
-    //    writes) so a hostile TLS directory can't aim this 4-byte
-    //    zero-write at the image's own R-X .text / TEB / proc-env page.
-    if (idx_va != 0)
+    // 4b. Topologically order DllMain candidates by their import graph
+    //     (dependencies initialized before dependents, cycle-safe iterative DFS).
+    u32 init_order[kMaxDllMainInits] = {};
+    u32 init_count = 0;
+    if (cand_count != 0)
     {
-        const bool in_image =
-            idx_va >= h.image_base && loader::ImageRangeInBounds(idx_va - h.image_base, 4, h.image_size);
-        const u32 zero = 0;
-        if (!in_image)
-            arch::SerialWrite("[pe-tls] WARN _tls_index VA outside image — skipped\n");
-        else if (!AsWrite(as, idx_va, &zero, 4))
-            arch::SerialWrite("[pe-tls] WARN _tls_index VA unmapped — skipped\n");
-    }
-
-    // 5. Callbacks -> generated R-X trampoline. The callback array
-    //    is a NULL-terminated list of absolute VAs; read it from
-    //    the mapped image (relocated) at cb_arr_va. Cap the walk so
-    //    a missing terminator can't spin the loader.
-    u64 cbs[16];
-    u32 ncb = 0;
-    if (cb_arr_va != 0)
-    {
-        for (u32 i = 0; i < 16; ++i)
+        auto dll_stem_ci_eq = [](const char* a, const char* b) -> bool
         {
-            u64 ent = 0;
-            if (!AsRead(as, cb_arr_va + u64(i) * 8, &ent, 8) || ent == 0)
-                break;
-            cbs[ncb++] = ent;
+            if (a == nullptr || b == nullptr)
+                return false;
+            auto lo = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : c; };
+            auto stem_len = [&](const char* s) -> u64
+            {
+                u64 len = 0;
+                while (s[len] != '\0')
+                    ++len;
+                if (len >= 4 && s[len - 4] == '.' && lo(s[len - 3]) == 'd' && lo(s[len - 2]) == 'l' &&
+                    lo(s[len - 1]) == 'l')
+                {
+                    len -= 4;
+                }
+                return len;
+            };
+            const u64 na = stem_len(a);
+            const u64 nb = stem_len(b);
+            if (na != nb)
+                return false;
+            for (u64 k = 0; k < na; ++k)
+            {
+                if (lo(a[k]) != lo(b[k]))
+                    return false;
+            }
+            return true;
+        };
+
+        u64 dep_mask[kMaxDllMainInits] = {};
+        struct DepEdgeCtx
+        {
+            const DllImage* dlls;
+            const u64* cand_idx;
+            u32 cand_n;
+            u32 self_u;
+            u64* out_mask;
+            bool (*eq)(const char*, const char*);
+        };
+        for (u32 u = 0; u < cand_count; ++u)
+        {
+            const DllImage& dll_u = preloaded_dlls[cand_dll_idx[u]];
+            DepEdgeCtx edge_ctx{preloaded_dlls, cand_dll_idx, cand_count, u, &dep_mask[u], dll_stem_ci_eq};
+            (void)PeEnumImportDlls(
+                dll_u.file, dll_u.file_len,
+                [](const char* dep_name, void* raw_ctx) -> bool
+                {
+                    auto* c = static_cast<DepEdgeCtx*>(raw_ctx);
+                    for (u32 v = 0; v < c->cand_n; ++v)
+                    {
+                        if (v == c->self_u)
+                            continue;
+                        const DllImage& dll_v = c->dlls[c->cand_idx[v]];
+                        if (!dll_v.has_exports)
+                            continue;
+                        const char* v_name = PeExportsDllName(dll_v.exports);
+                        if (v_name != nullptr && c->eq(dep_name, v_name))
+                        {
+                            *c->out_mask |= (1ULL << v);
+                        }
+                    }
+                    return true;
+                },
+                &edge_ctx);
+        }
+
+        u8 visit_state[kMaxDllMainInits] = {}; // 0=unvisited, 1=visiting, 2=done
+        u32 stack_node[kMaxDllMainInits] = {};
+        u32 stack_next[kMaxDllMainInits] = {};
+        for (u32 start = 0; start < cand_count; ++start)
+        {
+            if (visit_state[start] != 0)
+                continue;
+            u32 sp = 0;
+            visit_state[start] = 1;
+            stack_node[sp] = start;
+            stack_next[sp] = 0;
+            ++sp;
+            while (sp != 0)
+            {
+                const u32 u = stack_node[sp - 1];
+                u32& next_v = stack_next[sp - 1];
+                bool pushed = false;
+                while (next_v < cand_count)
+                {
+                    const u32 v = next_v++;
+                    if ((dep_mask[u] & (1ULL << v)) != 0 && visit_state[v] == 0)
+                    {
+                        visit_state[v] = 1;
+                        stack_node[sp] = v;
+                        stack_next[sp] = 0;
+                        ++sp;
+                        pushed = true;
+                        break;
+                    }
+                }
+                if (!pushed)
+                {
+                    visit_state[u] = 2;
+                    init_order[init_count++] = u;
+                    --sp;
+                }
+            }
         }
     }
-    if (ncb != 0)
+
+    // 5. Startup trampoline at kV0TlsTrampVa (R-X): armed whenever ANY TLS
+    //    callback OR ANY spawn-time SxS DLL DllMain needs DLL_PROCESS_ATTACH
+    //    before entering the EXE. Walks DLLs in topological dependency order
+    //    (each DLL's TLS callbacks then its DllMain), then any remaining
+    //    no-entry TLS DLLs, then EXE TLS callbacks, then jumps to EXE entry.
+    u32 total_cbs = 0;
+    for (u32 m = 0; m < res.module_count; ++m)
+        total_cbs += res.modules[m].cb_count;
+    if (total_cbs != 0 || init_count != 0)
     {
         const mm::PhysAddr f = mm::AllocateFrame().value_or(mm::kNullFrame);
         if (f == mm::kNullFrame)
@@ -1142,26 +1521,26 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         for (u64 i = 0; i < duetos::mm::kPageSize; ++i)
             code[i] = 0;
         u64 n = 0;
-        auto emit = [&](u8 b) { code[n++] = b; };
+        bool emit_ok = true;
+        auto emit = [&](u8 b)
+        {
+            if (n >= duetos::mm::kPageSize)
+            {
+                emit_ok = false;
+                return;
+            }
+            code[n++] = b;
+        };
         auto emit_u64 = [&](u64 v)
         {
             for (int i = 0; i < 8; ++i)
                 emit(static_cast<u8>((v >> (i * 8)) & 0xFF));
         };
-        // sub rsp,0x28  (32B shadow + 8 to keep 16-byte alignment
-        // across the calls; entry rsp is 16-aligned per the kernel).
-        emit(0x48);
-        emit(0x81);
-        emit(0xEC);
-        emit(0x28);
-        emit(0x00);
-        emit(0x00);
-        emit(0x00);
-        for (u32 i = 0; i < ncb; ++i)
+        auto emit_attach_call = [&](u64 hinst_base, u64 target_va)
         {
-            emit(0x48); // mov rcx, image_base
+            emit(0x48); // mov rcx, hinst_base
             emit(0xB9);
-            emit_u64(h.image_base);
+            emit_u64(hinst_base);
             emit(0x31); // xor edx,edx
             emit(0xD2);
             emit(0xB2); // mov dl,1  (DLL_PROCESS_ATTACH)
@@ -1169,12 +1548,49 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             emit(0x45); // xor r8d,r8d
             emit(0x31);
             emit(0xC0);
-            emit(0x48); // mov rax, cb
+            emit(0x48); // mov rax, target_va
             emit(0xB8);
-            emit_u64(cbs[i]);
+            emit_u64(target_va);
             emit(0xFF); // call rax
             emit(0xD0);
+        };
+        auto emit_module_callbacks = [&](const TlsModuleDesc& mod)
+        {
+            for (u32 c = 0; c < mod.cb_count && c < kTlsMaxCallbacks; ++c)
+                emit_attach_call(mod.module_base, mod.callbacks[c]);
+        };
+        // sub rsp,0x28  (32B shadow + 8 to keep 16-byte alignment
+        // across the calls; entry rsp is 16n+8 per SpawnPeFile).
+        emit(0x48);
+        emit(0x81);
+        emit(0xEC);
+        emit(0x28);
+        emit(0x00);
+        emit(0x00);
+        emit(0x00);
+
+        bool tls_cb_emitted[kTlsMaxModules] = {};
+        for (u32 k = 0; k < init_count; ++k)
+        {
+            const u32 u = init_order[k];
+            const DllImage& dll = preloaded_dlls[cand_dll_idx[u]];
+            const i32 slot = cand_tls_slot[u];
+            if (slot >= 0 && static_cast<u32>(slot) < res.module_count && !tls_cb_emitted[slot])
+            {
+                emit_module_callbacks(res.modules[slot]);
+                tls_cb_emitted[slot] = true;
+            }
+            emit_attach_call(dll.base_va, dll.base_va + static_cast<u64>(dll.entry_rva));
         }
+        const u32 dll_start = exe_has_tls ? 1u : 0u;
+        for (u32 m = dll_start; m < res.module_count; ++m)
+        {
+            if (!tls_cb_emitted[m])
+                emit_module_callbacks(res.modules[m]);
+        }
+        if (exe_has_tls)
+            emit_module_callbacks(res.modules[0]);
+
         emit(0x48); // add rsp,0x28
         emit(0x81);
         emit(0xC4);
@@ -1187,6 +1603,12 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
         emit_u64(h.image_base + h.entry_rva);
         emit(0xFF); // jmp rax
         emit(0xE0);
+        if (!emit_ok)
+        {
+            mm::FreeFrame(f);
+            arch::SerialWrite("[pe-tls] FAIL trampoline overflow\n");
+            return res;
+        }
         // R-X (no writable, no NX) — W^X for generated code.
         duetos::mm::AddressSpaceMapUserPage(as, kV0TlsTrampVa, f, mm::kPagePresent | mm::kPageUser);
         if ((duetos::mm::AddressSpaceProbePteRaw(as, kV0TlsTrampVa) & mm::kPagePresent) == 0)
@@ -1201,28 +1623,29 @@ TlsSetupResult SetupStaticTls(const u8* file, u64 file_len, const PeHeaders& h, 
             return res;
         res.entry_override_va = kV0TlsTrampVa;
         arch::SerialWrite("[pe-tls] callbacks=");
-        arch::SerialWriteHex(ncb);
+        arch::SerialWriteHex(total_cbs);
+        arch::SerialWrite(" dllmain=");
+        arch::SerialWriteHex(init_count);
+        arch::SerialWrite(" modules=");
+        arch::SerialWriteHex(res.module_count);
         arch::SerialWrite(" trampoline armed va=");
         arch::SerialWriteHex(kV0TlsTrampVa);
         arch::SerialWrite("\n");
     }
-    arch::SerialWrite("[pe-tls] static TLS ready raw=");
-    arch::SerialWriteHex(raw);
-    arch::SerialWrite(" zerofill=");
-    arch::SerialWriteHex(zerofill);
-    arch::SerialWrite(" idx_va=");
-    arch::SerialWriteHex(idx_va);
-    arch::SerialWrite("\n");
-    // Hand the template out so SYS_THREAD_CREATE can replicate it
-    // per-thread (the source bytes are the same mapped, relocated
-    // template region the main-thread copy was taken from).
-    res.tmpl_src_va = start_va;
-    res.tmpl_raw = raw;
-    res.tmpl_zerofill = zerofill;
-    res.index_va = idx_va;
-    res.cb_count = ncb;
-    for (u32 i = 0; i < ncb && i < 16; ++i)
-        res.callbacks[i] = cbs[i];
+
+    // Mirror slot 0 into the legacy single-module fields for backward compatibility
+    // when at least one module carries static TLS.
+    if (res.module_count != 0)
+    {
+        res.present = true;
+        res.tmpl_src_va = res.modules[0].tmpl_src_va;
+        res.tmpl_raw = res.modules[0].tmpl_raw;
+        res.tmpl_zerofill = res.modules[0].tmpl_zerofill;
+        res.index_va = res.modules[0].index_va;
+        res.cb_count = res.modules[0].cb_count;
+        for (u32 i = 0; i < res.cb_count && i < kTlsMaxCallbacks; ++i)
+            res.callbacks[i] = res.modules[0].callbacks[i];
+    }
     res.ok = true;
     return res;
 }
@@ -2213,7 +2636,7 @@ bool ResolveImports(const u8* file, u64 file_len, const PeHeaders& h, duetos::mm
     }
     KDBG_2V(PeImport, "pe-resolve", "import table mapped", "tbl_off", tbl_off, "size", imp.size);
 
-    constexpr u32 kMaxFnPerDll = 256;
+    constexpr u32 kMaxFnPerDll = 2048;
     u32 resolved = 0;
 
     for (u32 d = 0; d < kMaxImportDescriptors && d < imp.size / kImportDescriptorSize; ++d)
@@ -2437,7 +2860,7 @@ bool ResolveDelayImports(const u8* file, u64 file_len, const PeHeaders& h, dueto
         return false;
     }
 
-    constexpr u32 kMaxFnPerDll = 256;
+    constexpr u32 kMaxFnPerDll = 2048;
     const u64 ent_bytes = h.is_pe32 ? u64(4) : u64(8);
     const u64 ordinal_flag = h.is_pe32 ? (u64(1) << 31) : (u64(1) << 63);
     u32 bound = 0;
@@ -2742,7 +3165,9 @@ bool PeResolveImportsForLoadedImage(const u8* file, u64 file_len, duetos::mm::Ad
     // `[cxxeh-dbg]` diagnostic in vcruntime140 never fires
     // because the fault precedes `__CxxFrameHandler3`).
     h.image_base = loaded_base;
-    return ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
+    if (!ResolveImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count))
+        return false;
+    return ResolveDelayImports(file, file_len, h, as, preloaded_dlls, preloaded_dll_count);
 }
 
 PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, const char* program_name,
@@ -2961,12 +3386,11 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
     guard.as = as;
     // Size the unwind tracker to this image: headers + every section
     // live within SizeOfImage, plus the fixed extras PeLoad maps later
-    // (TEB, proc-env, KUSD, 2 thunks pages, up to kV0TlsBlockMaxPages
-    // TLS block pages, TLS array, TLS trampoline). Add kV0TlsBlockMaxPages + 64
-    // slack so even a max-size static TLS block never overflows the tracker.
+    // (TEB, proc-env, KUSD, 2 thunks pages, up to kTlsMaxModules *
+    // kV0TlsBlockMaxPages TLS block pages, TLS array, TLS trampoline).
     {
         const u64 image_pages = (u64(h.image_size) + duetos::mm::kPageSize - 1) / duetos::mm::kPageSize;
-        if (!guard.Init(image_pages + kV0TlsBlockMaxPages + 64))
+        if (!guard.Init(image_pages + kTlsMaxModules * kV0TlsBlockMaxPages + 64))
         {
             SerialWrite("[pe-load] FAIL unwind-guard alloc (image too large or OOM)\n");
             return r;
@@ -3494,15 +3918,16 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
         }
     }
 
-    // 4b'. Static TLS + TLS callbacks (T6-01). 64-bit Win32 PEs
-    //      only — the 32-bit TLS array lives at a different TEB
-    //      offset and the i386 user path isn't executable yet.
-    //      Runs after the TEB exists and imports are resolved
+    // 4b'. Static TLS + TLS callbacks (T6-01 + multi-module DLL TLS).
+    //      64-bit Win32 PEs only — the 32-bit TLS array lives at a
+    //      different TEB offset and the i386 user path isn't executable
+    //      yet. Runs after the TEB exists and imports are resolved
     //      (a callback may call an imported DLL).
     u64 tls_entry_override = 0;
     if (!h.is_pe32 && teb_va != 0)
     {
-        const TlsSetupResult tls = SetupStaticTls(file, file_len, h, as, teb_va, guard);
+        const TlsSetupResult tls =
+            SetupStaticTls(file, file_len, h, as, teb_va, preloaded_dlls, preloaded_dll_count, guard);
         if (!tls.ok)
         {
             // present-but-failed is a hard error: the PE would run
@@ -3520,8 +3945,11 @@ PeLoadResult PeLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as, 
             r.tls_tmpl_zerofill = tls.tmpl_zerofill;
             r.tls_index_va = tls.index_va;
             r.tls_cb_count = tls.cb_count;
-            for (u32 i = 0; i < tls.cb_count && i < 16; ++i)
+            for (u32 i = 0; i < tls.cb_count && i < kTlsMaxCallbacks; ++i)
                 r.tls_callbacks[i] = tls.callbacks[i];
+            r.tls_module_count = tls.module_count;
+            for (u32 m = 0; m < tls.module_count && m < kTlsMaxModules; ++m)
+                r.tls_modules[m] = tls.modules[m];
         }
     }
 
@@ -3567,6 +3995,190 @@ void PeLoadDrainIatMisses(Process* proc)
                     static_cast<u64>(g_staged_miss_dropped));
     g_staged_miss_count = 0;
     g_staged_miss_dropped = 0;
+}
+
+bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img)
+{
+    using namespace duetos::mm;
+    if (proc == nullptr || proc->as == nullptr || proc->user_is_pe32)
+        return true;
+    if (img.file == nullptr || img.file_len == 0 || img.base_va == 0 || img.size == 0)
+        return true;
+
+    PeHeaders dh{};
+    const PeStatus ps = ParseHeaders(img.file, img.file_len, dh);
+    if (dh.is_pe32 || (ps != PeStatus::Ok && ps != PeStatus::ImportsPresent && ps != PeStatus::TlsPresent))
+        return true;
+    const PeDataDir dtd = ReadDataDir(img.file, img.file_len, dh, kDirEntryTls);
+    if (dtd.rva == 0 || dtd.size == 0)
+        return true;
+
+    bool present = false;
+    TlsModuleDesc desc{};
+    if (!ParseMappedTlsDirectory(img.file, img.file_len, dh, img.base_va, img.size, proc->as, &present, &desc))
+        return false;
+    if (!present)
+        return true;
+
+    // Caller holds `proc->dll_load_lock`, serializing runtime TLS slot
+    // allocation. Check idempotency and snapshot the next slot under
+    // `static_tls_lock`.
+    u32 slot_idx = 0;
+    {
+        sync::SpinLockGuard tls_guard(proc->static_tls_lock);
+        const u32 existing = proc->tls_module_count < Process::kTlsMaxModules
+                                 ? proc->tls_module_count
+                                 : static_cast<u32>(Process::kTlsMaxModules);
+        for (u32 k = 0; k < existing; ++k)
+        {
+            if (proc->tls_modules[k].module_base == img.base_va)
+                return true;
+        }
+        slot_idx = existing;
+    }
+    if (slot_idx >= Process::kTlsMaxModules)
+    {
+        arch::SerialWrite("[pe-tls] runtime FAIL static-TLS module cap reached\n");
+        return false;
+    }
+
+    // 1. Reserve & populate the main-thread TLS block for `slot_idx`, then
+    //    ensure `kV0TlsArrayVa` (`proc->user_gs_base + 0x58`) points at it.
+    const u64 main_block_va = kV0TlsBlockVa + static_cast<u64>(slot_idx) * kV0TlsModuleStride;
+    AddressSpaceReservationToken main_token{};
+    u64 main_block_end = 0;
+    if (!ReserveAndPopulateTlsBlock(proc->as, main_block_va, desc, &main_token, &main_block_end))
+    {
+        arch::SerialWrite("[pe-tls] runtime FAIL main TLS block map\n");
+        return false;
+    }
+    if (proc->user_gs_base != 0 &&
+        !EnsureTlsArraySlotMapped(proc->as, proc->user_gs_base, kV0TlsArrayVa, slot_idx, main_block_va))
+    {
+        (void)AddressSpaceReleaseUserReservation(proc->as, main_token, main_block_va, main_block_end);
+        arch::SerialWrite("[pe-tls] runtime FAIL main TEB TLS array wire\n");
+        return false;
+    }
+    if (!AddressSpaceCommitUserReservation(proc->as, main_token, main_block_va, main_block_end))
+    {
+        (void)AddressSpaceReleaseUserReservation(proc->as, main_token, main_block_va, main_block_end);
+        return false;
+    }
+
+    // 2. If called from a secondary thread, give the calling thread its own
+    //    private TLS block + array slot before returning to ring 3.
+    const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
+    if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
+    {
+        const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
+        const bool in_thread_arena = cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
+                                     ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
+        if (in_thread_arena)
+        {
+            const u64 cur_blk_va =
+                cur_teb_va + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+            AddressSpaceReservationToken cur_token{};
+            u64 cur_blk_end = 0;
+            if (!ReserveAndPopulateTlsBlock(proc->as, cur_blk_va, desc, &cur_token, &cur_blk_end))
+            {
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS block map\n");
+                return false;
+            }
+            if (!EnsureTlsArraySlotMapped(proc->as, cur_teb_va, cur_teb_va + Process::kPerThreadArrOff, slot_idx,
+                                          cur_blk_va))
+            {
+                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
+                arch::SerialWrite("[pe-tls] runtime FAIL caller-thread TLS array wire\n");
+                return false;
+            }
+            if (!AddressSpaceCommitUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end))
+            {
+                (void)AddressSpaceReleaseUserReservation(proc->as, cur_token, cur_blk_va, cur_blk_end);
+                return false;
+            }
+        }
+        else
+        {
+            u64 cur_arr_va = 0;
+            if (ReadUserSpan(proc->as, cur_teb_va + kTebOffTlsPointer, &cur_arr_va, sizeof(cur_arr_va)) &&
+                cur_arr_va != 0)
+            {
+                (void)WriteUserSpan(proc->as, cur_arr_va + static_cast<u64>(slot_idx) * 8, &main_block_va,
+                                    sizeof(main_block_va));
+            }
+        }
+    }
+
+    // 3. Patch the DLL's `_tls_index` variable to `slot_idx`.
+    PatchModuleTlsIndex(proc->as, img.base_va, img.size, desc.index_va, slot_idx);
+
+    // 4. Publish the descriptor onto `proc` so future threads allocate it.
+    {
+        sync::SpinLockGuard tls_guard(proc->static_tls_lock);
+        proc->tls_modules[slot_idx] = desc;
+        if (slot_idx == 0)
+        {
+            proc->tls_tmpl_src_va = desc.tmpl_src_va;
+            proc->tls_tmpl_raw = desc.tmpl_raw;
+            proc->tls_tmpl_zerofill = desc.tmpl_zerofill;
+            proc->tls_index_va = desc.index_va;
+            proc->tls_cb_count = desc.cb_count;
+            for (u32 i = 0; i < desc.cb_count && i < Process::kTlsMaxCallbacks; ++i)
+                proc->tls_callbacks[i] = desc.callbacks[i];
+            __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
+        }
+        else
+        {
+            __atomic_store_n(&proc->tls_module_count, slot_idx + 1u, __ATOMIC_RELEASE);
+        }
+    }
+
+    // 5. Backfill private TLS blocks for any other already-running secondary
+    //    threads spawned before this LoadLibrary call.
+    bool live_slots[Process::kWin32ThreadCap] = {};
+    {
+        sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
+        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        {
+            const auto& th = proc->win32_threads[s];
+            live_slots[s] = th.in_use && !th.creating && !th.exited;
+        }
+    }
+    for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+    {
+        if (!live_slots[s])
+            continue;
+        const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
+        if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
+            continue;
+        const u64 blk_s =
+            teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+        if ((AddressSpaceProbePteRaw(proc->as, blk_s) & kPagePresent) != 0)
+            continue;
+        AddressSpaceReservationToken th_token{};
+        u64 th_blk_end = 0;
+        if (!ReserveAndPopulateTlsBlock(proc->as, blk_s, desc, &th_token, &th_blk_end))
+            continue;
+        if (!EnsureTlsArraySlotMapped(proc->as, teb_s, teb_s + Process::kPerThreadArrOff, slot_idx, blk_s) ||
+            !AddressSpaceCommitUserReservation(proc->as, th_token, blk_s, th_blk_end))
+        {
+            (void)AddressSpaceReleaseUserReservation(proc->as, th_token, blk_s, th_blk_end);
+        }
+    }
+
+    arch::SerialWrite("[pe-tls] runtime dll static TLS ready slot=");
+    arch::SerialWriteHex(slot_idx);
+    arch::SerialWrite(" base=");
+    arch::SerialWriteHex(img.base_va);
+    arch::SerialWrite(" raw=");
+    arch::SerialWriteHex(desc.tmpl_raw);
+    arch::SerialWrite(" zerofill=");
+    arch::SerialWriteHex(desc.tmpl_zerofill);
+    arch::SerialWrite(" cbs=");
+    arch::SerialWriteHex(desc.cb_count);
+    arch::SerialWrite("\n");
+    return true;
 }
 
 // ---------------------------------------------------------------

@@ -729,31 +729,42 @@ __declspec(dllexport) HFONT CreateFontW(INT h, INT w, INT esc, INT orient, INT w
                                         DWORD strikeout, DWORD charset, DWORD out_prec, DWORD clip_prec, DWORD quality,
                                         DWORD pitch, const wchar_t16* face)
 {
-    (void)h;
-    (void)w;
-    (void)esc;
-    (void)orient;
-    (void)weight;
-    (void)italic;
-    (void)underline;
-    (void)strikeout;
-    (void)charset;
-    (void)out_prec;
-    (void)clip_prec;
-    (void)quality;
-    (void)pitch;
-    (void)face;
-    return (HFONT)0;
+    char face_a[32];
+    int i = 0;
+    if (face)
+    {
+        for (; i < 31 && face[i] != 0; ++i)
+            face_a[i] = (face[i] < 0x80u) ? (char)face[i] : '?';
+    }
+    face_a[i] = '\0';
+    return CreateFontA(h, w, esc, orient, weight, italic, underline, strikeout, charset, out_prec, clip_prec, quality,
+                       pitch, face_a);
 }
 __declspec(dllexport) HFONT CreateFontIndirectA(const void* lf)
 {
-    (void)lf;
-    return (HFONT)0;
+    if (!lf)
+        return (HFONT)0;
+    const unsigned char* b = (const unsigned char*)lf;
+    INT h = (INT)gdi32_rd32(b + 0);
+    INT w = (INT)gdi32_rd32(b + 4);
+    INT esc = (INT)gdi32_rd32(b + 8);
+    INT orient = (INT)gdi32_rd32(b + 12);
+    INT weight = (INT)gdi32_rd32(b + 16);
+    return CreateFontA(h, w, esc, orient, weight, b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27],
+                       (const char*)(b + 28));
 }
 __declspec(dllexport) HFONT CreateFontIndirectW(const void* lf)
 {
-    (void)lf;
-    return (HFONT)0;
+    if (!lf)
+        return (HFONT)0;
+    const unsigned char* b = (const unsigned char*)lf;
+    INT h = (INT)gdi32_rd32(b + 0);
+    INT w = (INT)gdi32_rd32(b + 4);
+    INT esc = (INT)gdi32_rd32(b + 8);
+    INT orient = (INT)gdi32_rd32(b + 12);
+    INT weight = (INT)gdi32_rd32(b + 16);
+    return CreateFontW(h, w, esc, orient, weight, b[20], b[21], b[22], b[23], b[24], b[25], b[26], b[27],
+                       (const wchar_t16*)(const void*)(b + 28));
 }
 
 __declspec(dllexport) HGDIOBJ GetStockObject(INT idx)
@@ -1584,11 +1595,21 @@ __declspec(dllexport) INT GetPolyFillMode(HDC dc)
     (void)dc;
     return g_poly_fill_mode;
 }
+static INT g_map_mode = 1; /* MM_TEXT */
+
 __declspec(dllexport) INT SetMapMode(HDC dc, INT mode)
 {
     (void)dc;
-    (void)mode;
-    return 0;
+    if (mode < 1 || mode > 8)
+        return 0;
+    INT prev = g_map_mode;
+    g_map_mode = mode;
+    return prev;
+}
+__declspec(dllexport) INT GetMapMode(HDC dc)
+{
+    (void)dc;
+    return g_map_mode;
 }
 __declspec(dllexport) UINT SetTextAlign(HDC dc, UINT align)
 {
@@ -3118,4 +3139,344 @@ __declspec(dllexport) HRGN PathToRegion(HDC dc)
     p->sub_count = 0;
 
     return gdi32_rgn_handle(idx);
+}
+
+__declspec(dllexport) int StartDocW(HDC hdc, const void* lpdi)
+{
+    (void)hdc;
+    (void)lpdi;
+    return 1;
+}
+
+__declspec(dllexport) int EndDoc(HDC hdc)
+{
+    (void)hdc;
+    return 1;
+}
+
+__declspec(dllexport) int StartPage(HDC hdc)
+{
+    (void)hdc;
+    return 1;
+}
+
+__declspec(dllexport) int EndPage(HDC hdc)
+{
+    (void)hdc;
+    return 1;
+}
+
+/* --- Device context, text face, coordinate & gamma helpers --- */
+
+__declspec(dllexport) HDC CreateDCA(const char* driver, const char* device, const char* port, const void* devmode)
+{
+    (void)driver;
+    (void)device;
+    (void)port;
+    (void)devmode;
+    HDC dc = CreateCompatibleDC((HDC)0);
+    if (dc)
+        return dc;
+    return gdi32_hdc_from_hwnd((HANDLE)1);
+}
+
+__declspec(dllexport) HDC CreateDCW(const wchar_t16* driver, const wchar_t16* device, const wchar_t16* port,
+                                    const void* devmode)
+{
+    (void)driver;
+    (void)device;
+    (void)port;
+    (void)devmode;
+    return CreateDCA((const char*)0, (const char*)0, (const char*)0, devmode);
+}
+
+__declspec(dllexport) BOOL DPtoLP(HDC dc, void* pts, INT count)
+{
+    (void)dc;
+    (void)pts;
+    (void)count;
+    return 1;
+}
+
+__declspec(dllexport) BOOL LPtoDP(HDC dc, void* pts, INT count)
+{
+    (void)dc;
+    (void)pts;
+    (void)count;
+    return 1;
+}
+
+__declspec(dllexport) INT GetTextFaceA(HDC dc, INT c, char* name)
+{
+    (void)dc;
+    static const char kFace[] = "Liberation Sans";
+    const INT len = 15;
+    if (!name || c <= 0)
+        return len + 1;
+    INT n = (c - 1 < len) ? (c - 1) : len;
+    for (INT i = 0; i < n; ++i)
+        name[i] = kFace[i];
+    name[n] = '\0';
+    return n + 1;
+}
+
+__declspec(dllexport) INT GetTextFaceW(HDC dc, INT c, wchar_t16* name)
+{
+    (void)dc;
+    static const char kFace[] = "Liberation Sans";
+    const INT len = 15;
+    if (!name || c <= 0)
+        return len + 1;
+    INT n = (c - 1 < len) ? (c - 1) : len;
+    for (INT i = 0; i < n; ++i)
+        name[i] = (wchar_t16)(unsigned char)kFace[i];
+    name[n] = 0;
+    return n + 1;
+}
+
+__declspec(dllexport) BOOL GetDeviceGammaRamp(HDC dc, void* ramp)
+{
+    (void)dc;
+    if (!ramp)
+        return 0;
+    unsigned short* r = (unsigned short*)ramp;
+    for (int ch = 0; ch < 3; ++ch)
+    {
+        for (int i = 0; i < 256; ++i)
+            r[ch * 256 + i] = (unsigned short)(i * 257);
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetDeviceGammaRamp(HDC dc, const void* ramp)
+{
+    (void)dc;
+    (void)ramp;
+    return 1;
+}
+
+/* --- WGL / OpenGL pixel-format plumbing & SwapBuffers --- */
+
+#define GDI32_PFD_DOUBLEBUFFER 0x00000001u
+#define GDI32_PFD_DRAW_TO_WINDOW 0x00000004u
+#define GDI32_PFD_SUPPORT_OPENGL 0x00000020u
+#define GDI32_PFD_DOUBLEBUFFER_DONTCARE 0x40000000u
+#define GDI32_PFD_TYPE_RGBA 0u
+#define GDI32_PFD_MAIN_PLANE 0u
+#define GDI32_PFD_FORMAT_COUNT 2
+
+typedef struct
+{
+    unsigned short nSize;
+    unsigned short nVersion;
+    DWORD dwFlags;
+    unsigned char iPixelType;
+    unsigned char cColorBits;
+    unsigned char cRedBits;
+    unsigned char cRedShift;
+    unsigned char cGreenBits;
+    unsigned char cGreenShift;
+    unsigned char cBlueBits;
+    unsigned char cBlueShift;
+    unsigned char cAlphaBits;
+    unsigned char cAlphaShift;
+    unsigned char cAccumBits;
+    unsigned char cAccumRedBits;
+    unsigned char cAccumGreenBits;
+    unsigned char cAccumBlueBits;
+    unsigned char cAccumAlphaBits;
+    unsigned char cDepthBits;
+    unsigned char cStencilBits;
+    unsigned char cAuxBuffers;
+    unsigned char iLayerType;
+    unsigned char bReserved;
+    DWORD dwLayerMask;
+    DWORD dwVisibleMask;
+    DWORD dwDamageMask;
+} GDI32_PIXELFORMATDESCRIPTOR;
+
+_Static_assert(sizeof(GDI32_PIXELFORMATDESCRIPTOR) == 40, "PIXELFORMATDESCRIPTOR must be 40 bytes");
+
+#define GDI32_PFD_SLOTS 32
+
+typedef struct
+{
+    unsigned long long key; /* raw HWND (or HDC if untagged); 0 == free */
+    INT format;
+} Gdi32DcPixelFormat;
+
+static Gdi32DcPixelFormat g_pfd_table[GDI32_PFD_SLOTS];
+static unsigned g_pfd_evict_cursor = 0;
+
+static unsigned long long gdi32_pfd_key(HDC dc)
+{
+    if (!dc)
+        return 0;
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    return hwnd ? (unsigned long long)hwnd : (unsigned long long)dc;
+}
+
+static void gdi32_fill_pfd(INT format, GDI32_PIXELFORMATDESCRIPTOR* out)
+{
+    unsigned char* raw = (unsigned char*)out;
+    for (unsigned i = 0; i < sizeof(*out); ++i)
+        raw[i] = 0;
+    out->nSize = (unsigned short)sizeof(*out);
+    out->nVersion = 1;
+    out->dwFlags = GDI32_PFD_DRAW_TO_WINDOW | GDI32_PFD_SUPPORT_OPENGL;
+    if (format == 1)
+        out->dwFlags |= GDI32_PFD_DOUBLEBUFFER;
+    out->iPixelType = GDI32_PFD_TYPE_RGBA;
+    out->cColorBits = 32;
+    out->cRedBits = 8;
+    out->cRedShift = 16;
+    out->cGreenBits = 8;
+    out->cGreenShift = 8;
+    out->cBlueBits = 8;
+    out->cBlueShift = 0;
+    out->cAlphaBits = 8;
+    out->cAlphaShift = 24;
+    out->cDepthBits = 24;
+    out->cStencilBits = 8;
+    out->iLayerType = GDI32_PFD_MAIN_PLANE;
+}
+
+__declspec(dllexport) INT ChoosePixelFormat(HDC dc, const void* ppfd)
+{
+    if (!dc || !ppfd)
+        return 0;
+    const GDI32_PIXELFORMATDESCRIPTOR* req = (const GDI32_PIXELFORMATDESCRIPTOR*)ppfd;
+    if ((req->dwFlags & GDI32_PFD_DOUBLEBUFFER) == 0u && (req->dwFlags & GDI32_PFD_DOUBLEBUFFER_DONTCARE) == 0u)
+        return 2;
+    return 1;
+}
+
+__declspec(dllexport) INT DescribePixelFormat(HDC dc, INT iPixelFormat, UINT nBytes, void* ppfd)
+{
+    (void)dc;
+    if (!ppfd)
+        return GDI32_PFD_FORMAT_COUNT;
+    if (iPixelFormat < 1 || iPixelFormat > GDI32_PFD_FORMAT_COUNT)
+        return 0;
+    if (nBytes < sizeof(GDI32_PIXELFORMATDESCRIPTOR))
+        return 0;
+    gdi32_fill_pfd(iPixelFormat, (GDI32_PIXELFORMATDESCRIPTOR*)ppfd);
+    return GDI32_PFD_FORMAT_COUNT;
+}
+
+__declspec(dllexport) INT GetPixelFormat(HDC dc)
+{
+    unsigned long long key = gdi32_pfd_key(dc);
+    if (!key)
+        return 0;
+    for (int i = 0; i < GDI32_PFD_SLOTS; ++i)
+    {
+        if (g_pfd_table[i].key == key)
+            return g_pfd_table[i].format;
+    }
+    return 0;
+}
+
+__declspec(dllexport) BOOL SetPixelFormat(HDC dc, INT format, const void* ppfd)
+{
+    (void)ppfd;
+    unsigned long long key = gdi32_pfd_key(dc);
+    if (!key || format < 1 || format > GDI32_PFD_FORMAT_COUNT)
+        return 0;
+    int empty = -1;
+    for (int i = 0; i < GDI32_PFD_SLOTS; ++i)
+    {
+        if (g_pfd_table[i].key == key)
+        {
+            g_pfd_table[i].format = format;
+            return 1;
+        }
+        if (empty < 0 && g_pfd_table[i].key == 0)
+            empty = i;
+    }
+    if (empty < 0)
+    {
+        empty = (int)(g_pfd_evict_cursor % GDI32_PFD_SLOTS);
+        ++g_pfd_evict_cursor;
+    }
+    g_pfd_table[empty].key = key;
+    g_pfd_table[empty].format = format;
+    return 1;
+}
+
+#define SYS_DLL_BASE_BY_NAME 172
+
+typedef BOOL (*gdi32_wgl_swap_fn)(HDC);
+static gdi32_wgl_swap_fn g_wgl_swap_buffers = (gdi32_wgl_swap_fn)0;
+
+static int gdi32_streq(const char* a, const char* b)
+{
+    if (!a || !b)
+        return 0;
+    while (*a && *b)
+    {
+        if (*a != *b)
+            return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void* gdi32_pe_find_export(const unsigned char* base, const char* want_name)
+{
+    if (!base || base[0] != 'M' || base[1] != 'Z')
+        return (void*)0;
+    unsigned e_lfanew = gdi32_rd32(base + 0x3Cu);
+    if (e_lfanew < 0x40u || e_lfanew > 0x1000u)
+        return (void*)0;
+    const unsigned char* nt = base + e_lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0)
+        return (void*)0;
+    const unsigned char* opt = nt + 24u;
+    unsigned magic = gdi32_rd16(opt);
+    unsigned dd_off = (magic == 0x20Bu) ? 112u : ((magic == 0x10Bu) ? 96u : 0u);
+    if (dd_off == 0u)
+        return (void*)0;
+    unsigned exp_rva = gdi32_rd32(opt + dd_off);
+    unsigned exp_sz = gdi32_rd32(opt + dd_off + 4u);
+    if (exp_rva == 0u || exp_sz < 40u)
+        return (void*)0;
+    const unsigned char* exp = base + exp_rva;
+    unsigned num_names = gdi32_rd32(exp + 24u);
+    unsigned addr_fns = gdi32_rd32(exp + 28u);
+    unsigned addr_names = gdi32_rd32(exp + 32u);
+    unsigned addr_ords = gdi32_rd32(exp + 36u);
+    if (num_names > 4096u || addr_fns == 0u || addr_names == 0u || addr_ords == 0u)
+        return (void*)0;
+    for (unsigned i = 0; i < num_names; ++i)
+    {
+        unsigned name_rva = gdi32_rd32(base + addr_names + i * 4u);
+        if (name_rva != 0u && gdi32_streq((const char*)(base + name_rva), want_name))
+        {
+            unsigned ord_idx = gdi32_rd16(base + addr_ords + i * 2u);
+            unsigned fn_rva = gdi32_rd32(base + addr_fns + ord_idx * 4u);
+            if (fn_rva != 0u)
+                return (void*)(base + fn_rva);
+        }
+    }
+    return (void*)0;
+}
+
+__declspec(dllexport) BOOL SwapBuffers(HDC dc)
+{
+    if (!g_wgl_swap_buffers)
+    {
+        static const char kOpengl32[] = "opengl32.dll";
+        long long base = gdi32_syscall2(SYS_DLL_BASE_BY_NAME, (long long)(unsigned long long)kOpengl32, 12);
+        if (base != 0)
+        {
+            void* fn = gdi32_pe_find_export((const unsigned char*)(unsigned long long)base, "wglSwapBuffers");
+            if (fn)
+                g_wgl_swap_buffers = (gdi32_wgl_swap_fn)fn;
+        }
+    }
+    if (g_wgl_swap_buffers)
+        return g_wgl_swap_buffers(dc);
+    return dc ? 1 : 0;
 }

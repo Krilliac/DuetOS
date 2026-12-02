@@ -1094,6 +1094,46 @@ __declspec(dllexport) int GetTimeFormatW(unsigned long lcid, DWORD flags, const 
     return needed;
 }
 
+__declspec(dllexport) BOOL FileTimeToSystemTime(const void* ft, DUETOS_SYSTEMTIME* st);
+
+static const DUETOS_SYSTEMTIME* duetos_resolve_st_or_now(const DUETOS_SYSTEMTIME* st, DUETOS_SYSTEMTIME* scratch)
+{
+    if (st != (const DUETOS_SYSTEMTIME*)0)
+        return st;
+    long long ft = 0;
+    __asm__ volatile("int $0x80" : "=a"(ft) : "a"((long long)17) : "memory");
+    if (!FileTimeToSystemTime(&ft, scratch))
+    {
+        scratch->y = 2026;
+        scratch->m = 12;
+        scratch->dow = 2;
+        scratch->d = 1;
+        scratch->h = (unsigned short)((ft / 36000000000LL) % 24LL);
+        scratch->min = (unsigned short)((ft / 600000000LL) % 60LL);
+        scratch->s = (unsigned short)((ft / 10000000LL) % 60LL);
+        scratch->ms = 0;
+    }
+    return scratch;
+}
+
+__declspec(dllexport) int GetDateFormatEx(const WCHAR_t* lpLocaleName, DWORD dwFlags, const DUETOS_SYSTEMTIME* lpDate,
+                                          const WCHAR_t* lpFormat, WCHAR_t* lpDateStr, int cchDate,
+                                          const WCHAR_t* lpCalendar)
+{
+    (void)lpLocaleName;
+    (void)lpCalendar;
+    DUETOS_SYSTEMTIME now;
+    return GetDateFormatW(0x0409, dwFlags, duetos_resolve_st_or_now(lpDate, &now), lpFormat, lpDateStr, cchDate);
+}
+
+__declspec(dllexport) int GetTimeFormatEx(const WCHAR_t* lpLocaleName, DWORD dwFlags, const DUETOS_SYSTEMTIME* lpTime,
+                                          const WCHAR_t* lpFormat, WCHAR_t* lpTimeStr, int cchTime)
+{
+    (void)lpLocaleName;
+    DUETOS_SYSTEMTIME now;
+    return GetTimeFormatW(0x0409, dwFlags, duetos_resolve_st_or_now(lpTime, &now), lpFormat, lpTimeStr, cchTime);
+}
+
 /* NUMBERFMT formatting core (DUETOS_NUMBERFMT_A + num_format_core_a)
  * lives in the freestanding header so the same code is exercised by a
  * fast hosted unit test (tests/host/test_kernel32_nls.cpp) as well as
@@ -1233,6 +1273,18 @@ __declspec(dllexport) BOOL EnumSystemLocalesA(BOOL(__stdcall* cb)(char*), DWORD 
         return 0;
     char id[] = "00000409";
     cb(id);
+    return 1;
+}
+
+__declspec(dllexport) BOOL EnumSystemLocalesEx(BOOL(__stdcall* cb)(WCHAR_t*, DWORD, long long), DWORD flags,
+                                               long long lparam, void* reserved)
+{
+    (void)flags;
+    (void)reserved;
+    if (cb == (BOOL(__stdcall*)(WCHAR_t*, DWORD, long long))0)
+        return 0;
+    WCHAR_t loc[] = {'e', 'n', '-', 'U', 'S', 0};
+    cb(loc, 0x00000001u /* LOCALE_ALL */, lparam);
     return 1;
 }
 
@@ -1478,6 +1530,40 @@ __declspec(dllexport) DWORD GetProcessHeaps(DWORD count, HANDLE* heaps)
     if (heaps != (HANDLE*)0 && count >= 1)
         heaps[0] = (HANDLE)1;
     return 1;
+}
+
+__declspec(dllexport) BOOL HeapLock(HANDLE heap)
+{
+    (void)heap;
+    return 1;
+}
+
+__declspec(dllexport) BOOL HeapUnlock(HANDLE heap)
+{
+    (void)heap;
+    return 1;
+}
+
+__declspec(dllexport) BOOL HeapWalk(HANDLE heap, void* entry)
+{
+    (void)heap;
+    (void)entry;
+    SetLastError(259 /* ERROR_NO_MORE_ITEMS */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL HeapQueryInformation(HANDLE heap, int info_class, void* info, SIZE_T len, SIZE_T* ret_len)
+{
+    (void)heap;
+    if (info_class == 0 /* HeapCompatibilityInformation */ && info != (void*)0 && len >= sizeof(DWORD))
+    {
+        *(DWORD*)info = 2; /* LFH */
+        if (ret_len != (SIZE_T*)0)
+            *ret_len = sizeof(DWORD);
+        return 1;
+    }
+    SetLastError(87);
+    return 0;
 }
 
 /* DuplicateHandle — refcount intra-process duplicates of tracked file
@@ -2190,8 +2276,18 @@ __declspec(dllexport) int LCMapStringW(unsigned long Locale, DWORD dwMapFlags, c
     return src_len;
 }
 
+__declspec(dllexport) int LCMapStringEx(const wchar_t16* lpLocaleName, DWORD dwMapFlags, const wchar_t16* lpSrcStr,
+                                        int cchSrc, wchar_t16* lpDestStr, int cchDest, void* lpVersionInformation,
+                                        void* lpReserved, void* sortHandle)
+{
+    (void)lpLocaleName;
+    (void)lpVersionInformation;
+    (void)lpReserved;
+    (void)sortHandle;
+    return LCMapStringW(0x0409, dwMapFlags, lpSrcStr, cchSrc, lpDestStr, cchDest);
+}
+
 /* CompareStringW / CompareStringA — ordinal compare with optional
- * case-fold (NORM_IGNORECASE = 0x0001). The kernel32 thunk fallback
  * (kOffReturnTwo) always returns 2 (CSTR_EQUAL), which mis-sorts any
  * non-equal strings. The real Win32 contract is to return one of:
  *   CSTR_LESS_THAN    = 1   (lhs <  rhs)
@@ -2812,6 +2908,31 @@ __declspec(dllexport) BOOL CloseHandle(HANDLE h)
     return status == STATUS_SUCCESS ? 1 : kernel32_job_fail(status);
 }
 
+/* Probe whether `path` names an existing directory via SYS_FILE_QUERY_ATTRIBUTES
+ * (151). Used when SYS_FILE_OPEN rejects a directory so CreateFileA/W reports
+ * ERROR_ACCESS_DENIED (5) instead of ERROR_FILE_NOT_FOUND (2), matching Windows
+ * and allowing CPython's win32_xstat_impl to fall back to GetFileAttributesExW. */
+static int win32_probe_is_directory(const char* path, int path_len)
+{
+    if (path == (const char*)0 || path_len <= 0)
+        return 0;
+    unsigned char fni[56];
+    for (int i = 0; i < 56; ++i)
+        fni[i] = 0;
+    long long status = -1;
+    register long long cap_reg __asm__("r10") = 56LL;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)151) /* SYS_FILE_QUERY_ATTRIBUTES */, "D"((long long)path),
+                       "S"((long long)path_len), "d"((long long)fni), "r"(cap_reg)
+                     : "memory");
+    if (status != 0)
+        return 0;
+    unsigned int attrs = 0;
+    __builtin_memcpy(&attrs, fni + 48, sizeof(attrs));
+    return (attrs & 0x10u) != 0u; /* FILE_ATTRIBUTE_DIRECTORY */
+}
+
 static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD disposition, int had_c_drive)
 {
     if (path_len == 0)
@@ -2877,7 +2998,13 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         if (disposition == 3UL) /* OPEN_EXISTING */
         {
             if (opened == -1)
-                SetLastError(ERROR_FILE_NOT_FOUND);
+            {
+                if (win32_probe_is_directory(path, path_len) ||
+                    (disk_len > 0 && win32_probe_is_directory(disk_path, disk_len)))
+                    SetLastError(ERROR_ACCESS_DENIED);
+                else
+                    SetLastError(ERROR_FILE_NOT_FOUND);
+            }
             return (HANDLE)opened;
         }
         if (disposition == 4UL && opened != -1) /* OPEN_ALWAYS */
@@ -2887,7 +3014,11 @@ static HANDLE win32_create_file_normalized(const char* path, int path_len, DWORD
         }
         if (disposition == 5UL && opened == -1) /* TRUNCATE_EXISTING */
         {
-            SetLastError(ERROR_FILE_NOT_FOUND);
+            if (win32_probe_is_directory(path, path_len) ||
+                (disk_len > 0 && win32_probe_is_directory(disk_path, disk_len)))
+                SetLastError(ERROR_ACCESS_DENIED);
+            else
+                SetLastError(ERROR_FILE_NOT_FOUND);
             return (HANDLE)(long long)-1;
         }
     }
@@ -2980,7 +3111,7 @@ static int win32_normalize_create_path_a(const char* raw, char* out, int out_cap
     if (raw[i] != '\0')
         return -1;
     out[j] = '\0';
-    return j;
+    return kernel32_collapse_dot_segments(out);
 }
 
 __declspec(dllexport) HANDLE CreateFileA(const char* lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,

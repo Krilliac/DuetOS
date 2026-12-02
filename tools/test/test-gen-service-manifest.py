@@ -851,7 +851,11 @@ class ManifestGeneratorTest(unittest.TestCase):
             ),
             "missing dependency": BASE_MANIFEST.replace('["alpha"]', '["missing"]', 1),
             "self dependency": BASE_MANIFEST.replace('["alpha"]', '["beta"]', 1),
-            "budget overflow": BASE_MANIFEST.replace("frame_budget_pages = 128", "frame_budget_pages = 8193", 1),
+            "budget overflow": BASE_MANIFEST.replace(
+                "frame_budget_pages = 128",
+                f"frame_budget_pages = {GENERATOR.MAX_FRAME_BUDGET + 1}",
+                1,
+            ),
             "missing required": BASE_MANIFEST.replace("tick_budget = 10000\n", "", 1),
         }
         for label, text in cases.items():

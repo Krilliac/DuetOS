@@ -1330,3 +1330,73 @@ __declspec(dllexport) int StringFromGUID2(const void* guid, wchar_t16* buf, int 
     buf[i] = 0;
     return 39;
 }
+
+__declspec(dllexport) void ReleaseStgMedium(void* pmedium)
+{
+    (void)pmedium;
+}
+
+__declspec(dllexport) HRESULT DoDragDrop(void* pDataObj, void* pDropSource, DWORD dwOKEffects, DWORD* pdwEffect)
+{
+    (void)pDataObj;
+    (void)pDropSource;
+    (void)dwOKEffects;
+    if (pdwEffect)
+        *pdwEffect = 0;
+    return 0x00040101UL; /* DRAGDROP_S_CANCEL */
+}
+
+__declspec(dllexport) HRESULT CoCreateGuid(struct Guid* pguid)
+{
+    if (!pguid)
+        return E_POINTER;
+    static unsigned long long s_guid_seq = 0x447565744F530001ULL;
+    long long ticks = 0;
+    __asm__ volatile("int $0x80" : "=a"(ticks) : "a"((long long)13) /* SYS_PERF_COUNTER */ : "memory");
+    s_guid_seq = s_guid_seq * 6364136223846793005ULL + (unsigned long long)ticks + 1442695040888963407ULL;
+    unsigned long long lo = s_guid_seq;
+    s_guid_seq = s_guid_seq * 6364136223846793005ULL + 1442695040888963407ULL;
+    unsigned long long hi = s_guid_seq;
+    pguid->data1 = (unsigned int)(lo & 0xFFFFFFFFu);
+    pguid->data2 = (unsigned short)((lo >> 32) & 0xFFFFu);
+    pguid->data3 = (unsigned short)(((lo >> 48) & 0x0FFFu) | 0x4000u); /* UUID v4 */
+    for (int i = 0; i < 8; ++i)
+        pguid->data4[i] = (unsigned char)((hi >> (i * 8)) & 0xFFu);
+    pguid->data4[0] = (unsigned char)((pguid->data4[0] & 0x3Fu) | 0x80u); /* RFC 4122 variant */
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT CoCreateFreeThreadedMarshaler(void* punkOuter, void** ppunkMarshal)
+{
+    (void)punkOuter;
+    if (ppunkMarshal)
+        *ppunkMarshal = (void*)0;
+    return E_NOTIMPL;
+}
+
+__declspec(dllexport) HRESULT PropVariantClear(void* pvar)
+{
+    if (!pvar)
+        return S_OK;
+    unsigned char* b = (unsigned char*)pvar;
+    for (int i = 0; i < 24; ++i)
+        b[i] = 0;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT PropVariantCopy(void* pvarDest, const void* pvarSrc)
+{
+    if (!pvarDest || !pvarSrc)
+        return E_INVALIDARG;
+    unsigned char* d = (unsigned char*)pvarDest;
+    const unsigned char* s = (const unsigned char*)pvarSrc;
+    for (int i = 0; i < 24; ++i)
+        d[i] = s[i];
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT OleSetClipboard(void* pDataObj)
+{
+    (void)pDataObj;
+    return S_OK;
+}

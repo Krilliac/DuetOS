@@ -1330,3 +1330,17 @@ __declspec(dllexport) BOOL CryptSignAndEncryptMessage(void* sign_para, void* enc
         *out_len = 0;
     return 0;
 }
+
+__declspec(dllexport) BOOL CertAddEncodedCertificateToStore(HANDLE hCertStore, DWORD dwCertEncodingType,
+                                                            const unsigned char* pbCertEncoded, DWORD cbCertEncoded,
+                                                            DWORD dwAddDisposition, const void** ppCertContext)
+{
+    (void)hCertStore;
+    (void)dwCertEncodingType;
+    (void)pbCertEncoded;
+    (void)cbCertEncoded;
+    (void)dwAddDisposition;
+    if (ppCertContext)
+        *ppCertContext = (const void*)0;
+    return 0;
+}

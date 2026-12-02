@@ -230,14 +230,15 @@ void CmdPeexec(u32 argc, char** argv)
         ConsoleWriteln("PEEXEC: PATH IS A DIRECTORY");
         return;
     }
-    // Real apps run from ~32 KB up to several MiB (a 2006-era game .exe
-    // is ~5 MiB). Size the read buffer to the dir entry and KMalloc it
-    // from the kheap (freed after SpawnPeFile copies the image), capped
-    // so a corrupt size can't try to allocate the whole heap.
-    constexpr u64 kPeExecMaxBytes = 8u << 20; // 8 MiB
+    // Real apps run from ~32 KB up to tens of MiB (e.g. Unreal/Unity
+    // game executables like VNGame.exe are ~24 MiB on disk). Size the
+    // read buffer to the dir entry and KMalloc it from the kheap (freed
+    // after SpawnPeFile copies the image), capped so a corrupt size
+    // can't try to allocate the whole heap.
+    constexpr u64 kPeExecMaxBytes = 64u << 20; // 64 MiB
     if (entry.size_bytes == 0 || entry.size_bytes > kPeExecMaxBytes)
     {
-        ConsoleWriteln("PEEXEC: FILE TOO LARGE (>8 MiB) OR EMPTY");
+        ConsoleWriteln("PEEXEC: FILE TOO LARGE (>64 MiB) OR EMPTY");
         return;
     }
     u8* pe_buf = static_cast<u8*>(duetos::mm::KMalloc(entry.size_bytes));

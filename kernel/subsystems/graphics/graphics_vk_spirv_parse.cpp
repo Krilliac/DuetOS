@@ -95,7 +95,7 @@ constexpr u16 kOpLabel = 248;
 // member Offset. Block / ArrayStride / Binding / DescriptorSet
 // matter when descriptor / UBO/SSBO loads land in a future slice.
 [[maybe_unused]] constexpr u32 kDecorationBlock = 2;
-[[maybe_unused]] constexpr u32 kDecorationArrayStride = 6;
+constexpr u32 kDecorationArrayStride = 6;
 [[maybe_unused]] constexpr u32 kDecorationMatrixStride = 7;
 constexpr u32 kDecorationBuiltIn = 11;
 constexpr u32 kDecorationLocation = 30;
@@ -201,8 +201,11 @@ u32 ComputeByteSize(Program* p, u32 type_id)
         break;
     }
     case TypeKind::Array:
-        t.byte_size = ComputeByteSize(p, t.component_id) * t.component_count;
+    {
+        const u32 elem_size = (t.array_stride != 0) ? t.array_stride : ComputeByteSize(p, t.component_id);
+        t.byte_size = elem_size * t.component_count;
         break;
+    }
     case TypeKind::Struct:
     {
         u32 sz = 0;
@@ -268,7 +271,18 @@ bool AssignStorage(Program* p, VariableRecord& var)
         return false;
     const u32 size = AlignUp4(var.byte_size);
     if (h->used + size > kMaxStorageBytes)
+    {
+        // UBOs bound via descriptor_data[] are read directly from their
+        // host-visible VkBuffer backing rather than copied into the fixed
+        // uniform heap, so large UBO declarations (e.g. uniform arrays)
+        // must still succeed parsing cleanly.
+        if (var.storage == StorageClass::Uniform)
+        {
+            var.storage_offset = 0;
+            return true;
+        }
         return false;
+    }
     var.storage_offset = h->used;
     h->used += size;
     // Zero-initialise the slot so undefined SPIR-V "default" reads
@@ -432,6 +446,8 @@ bool BuildTypesAndConstants(Program* p)
                 t.member_count = 16;
             for (u32 m = 0; m < t.member_count; ++m)
                 t.members[m] = p->words[i + 2 + m];
+            for (u32 m = 0; m < 16; ++m)
+                t.member_builtins[m] = 0xFFFFFFFFu;
             break;
         }
         case kOpTypePointer:
@@ -625,6 +641,42 @@ bool BuildVariablesAndEntries(Program* p)
     return true;
 }
 
+void ApplyTypeDecorations(Program* p)
+{
+    u32 i = 5;
+    while (i < p->word_count)
+    {
+        const u32 w0 = p->words[i];
+        const u32 wc = w0 >> 16;
+        const u16 op = static_cast<u16>(w0 & 0xFFFFu);
+        if (op == kOpDecorate && wc >= 4)
+        {
+            const u32 target = p->words[i + 1];
+            const u32 decoration = p->words[i + 2];
+            if (target < kMaxIds && p->id_kinds[target] == IdKind::Type && decoration == kDecorationArrayStride)
+            {
+                TypeRecord& t = p->types[p->id_to_index[target]];
+                t.array_stride = p->words[i + 3];
+            }
+        }
+        else if (op == kOpMemberDecorate && wc >= 5)
+        {
+            const u32 target = p->words[i + 1];
+            const u32 member = p->words[i + 2];
+            const u32 decoration = p->words[i + 3];
+            if (target < kMaxIds && p->id_kinds[target] == IdKind::Type && member < 16)
+            {
+                TypeRecord& t = p->types[p->id_to_index[target]];
+                if (decoration == kDecorationOffset)
+                    t.member_offsets[member] = p->words[i + 4];
+                else if (decoration == kDecorationBuiltIn)
+                    t.member_builtins[member] = p->words[i + 4];
+            }
+        }
+        i += wc;
+    }
+}
+
 void ApplyDecorations(Program* p)
 {
     u32 i = 5;
@@ -648,6 +700,12 @@ void ApplyDecorations(Program* p)
                     v.descriptor_set = p->words[i + 3];
                 else if (decoration == kDecorationBinding && wc >= 4)
                     v.descriptor_binding = p->words[i + 3];
+            }
+            else if (target < kMaxIds && p->id_kinds[target] == IdKind::Type && decoration == kDecorationArrayStride &&
+                     wc >= 4)
+            {
+                TypeRecord& t = p->types[p->id_to_index[target]];
+                t.array_stride = p->words[i + 3];
             }
         }
         else if (op == kOpMemberDecorate)
@@ -803,6 +861,7 @@ bool Parse(const u32* words, u32 word_count, Program* prog)
         return false;
     if (!BuildTypesAndConstants(prog))
         return false;
+    ApplyTypeDecorations(prog);
     if (!BuildVariablesAndEntries(prog))
         return false;
     ApplyDecorations(prog);
@@ -890,8 +949,10 @@ bool ReadOutputBuiltin(const Program* prog, u32 builtin, void* out, u32 byte_siz
                 dst[b] = prog->output.bytes[v.storage_offset + b];
             return true;
         }
-        // Block-wrapped builtin (gl_PerVertex.gl_Position). Walk
-        // the pointee type if it's a Struct and check member 0.
+        // Block-wrapped builtin (gl_PerVertex.gl_Position). Require a
+        // Struct pointee and match either an explicit OpMemberDecorate
+        // BuiltIn on member m OR (for undecorated synthetic Position blocks)
+        // member 0 when requesting kPosition.
         if (v.type_id < kMaxIds && prog->id_kinds[v.type_id] == IdKind::Type)
         {
             const TypeRecord& ptr = prog->types[prog->id_to_index[v.type_id]];
@@ -900,17 +961,24 @@ bool ReadOutputBuiltin(const Program* prog, u32 builtin, void* out, u32 byte_siz
             const u32 pointee_id = ptr.component_id;
             if (pointee_id >= kMaxIds || prog->id_kinds[pointee_id] != IdKind::Type)
                 continue;
-            // We can't see OpMemberDecorate BuiltIn directly without
-            // re-walking, but the typical glslang output places
-            // Position at member 0 with byte offset 0 — so for v1
-            // we satisfy the request by reading from offset 0 when
-            // the requested builtin is Position.
-            if (builtin == builtins::kPosition)
+            const TypeRecord& pointee = prog->types[prog->id_to_index[pointee_id]];
+            if (pointee.kind != TypeKind::Struct)
+                continue;
+            for (u32 m = 0; m < pointee.member_count && m < 16; ++m)
             {
-                const u32 n = (byte_size < v.byte_size) ? byte_size : v.byte_size;
+                const bool matched = (pointee.member_builtins[m] == builtin) ||
+                                     (builtin == builtins::kPosition && m == 0 &&
+                                      pointee.member_builtins[0] == 0xFFFFFFFFu && v.location == 0xFFFFFFFFu);
+                if (!matched)
+                    continue;
+                const u32 off = v.storage_offset + pointee.member_offsets[m];
+                if (off >= kMaxStorageBytes)
+                    break;
+                const u32 avail = kMaxStorageBytes - off;
+                const u32 n = (byte_size < avail) ? byte_size : avail;
                 auto* dst = static_cast<u8*>(out);
                 for (u32 b = 0; b < n; ++b)
-                    dst[b] = prog->output.bytes[v.storage_offset + b];
+                    dst[b] = prog->output.bytes[off + b];
                 return true;
             }
         }
@@ -926,6 +994,14 @@ void ResetIO(Program* prog)
         prog->input.bytes[i] = 0u;
     for (u32 i = 0; i < prog->output.used; ++i)
         prog->output.bytes[i] = 0u;
+    for (u32 loc = 0; loc < Program::kMaxInputLocations; ++loc)
+    {
+        for (u32 c = 0; c < 4; ++c)
+        {
+            prog->input_ddx[loc][c] = 0u;
+            prog->input_ddy[loc][c] = 0u;
+        }
+    }
 }
 
 void BindDescriptor(Program* prog, u32 set, u32 binding, u64 resource_handle)
@@ -962,6 +1038,27 @@ u64 LookupSampler(const Program* prog, u32 set, u32 binding)
     if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
         return 0;
     return prog->sampler_bindings[set][binding];
+}
+
+void BindDescriptorBuffer(Program* prog, u32 set, u32 binding, const void* data, u32 byte_size)
+{
+    if (prog == nullptr)
+        return;
+    if (set >= Program::kMaxDescriptorSets || binding >= Program::kMaxBindingsPerSet)
+        return;
+    prog->descriptor_data[set][binding] = static_cast<const u8*>(data);
+    prog->descriptor_data_size[set][binding] = (data != nullptr) ? byte_size : 0u;
+}
+
+void WriteInputLocationDerivatives(Program* prog, u32 location, const u32 ddx_bits[4], const u32 ddy_bits[4])
+{
+    if (prog == nullptr || location >= Program::kMaxInputLocations)
+        return;
+    for (u32 c = 0; c < 4; ++c)
+    {
+        prog->input_ddx[location][c] = (ddx_bits != nullptr) ? ddx_bits[c] : 0u;
+        prog->input_ddy[location][c] = (ddy_bits != nullptr) ? ddy_bits[c] : 0u;
+    }
 }
 
 u32 EnumerateLocationVars(const Program* prog, StorageClass storage, LocationVar* out, u32 cap)

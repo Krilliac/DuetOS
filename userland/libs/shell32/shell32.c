@@ -9,6 +9,8 @@ typedef unsigned int DWORD;
 typedef unsigned long HRESULT;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
+typedef unsigned long long SIZE_T;
+typedef unsigned long long UINT_PTR;
 
 #define S_OK 0UL
 #define E_FAIL 0x80004005UL
@@ -931,4 +933,133 @@ __declspec(dllexport) HANDLE SHBrowseForFolderW(void* lpbi)
 {
     (void)lpbi;
     return (HANDLE)0;
+}
+
+typedef struct
+{
+    HRESULT(__stdcall* QueryInterface)(void* self, const void* riid, void** ppv);
+    unsigned int(__stdcall* AddRef)(void* self);
+    unsigned int(__stdcall* Release)(void* self);
+    void*(__stdcall* Alloc)(void* self, SIZE_T cb);
+    void*(__stdcall* Realloc)(void* self, void* pv, SIZE_T cb);
+    void(__stdcall* Free)(void* self, void* pv);
+    SIZE_T(__stdcall* GetSize)(void* self, void* pv);
+    int(__stdcall* DidAlloc)(void* self, void* pv);
+    void(__stdcall* HeapMinimize)(void* self);
+} ShellMallocVtbl;
+
+static HRESULT __stdcall shm_qi(void* s, const void* r, void** ppv)
+{
+    (void)r;
+    if (ppv)
+        *ppv = s;
+    return S_OK;
+}
+static unsigned int __stdcall shm_ref(void* s)
+{
+    (void)s;
+    return 1;
+}
+static void* shell32_heap_alloc(SIZE_T cb)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)11), "D"((long long)(cb ? cb : 1)) : "memory");
+    return (void*)(UINT_PTR)rv;
+}
+static void shell32_heap_free(void* pv)
+{
+    if (!pv)
+        return;
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)12), "D"((long long)(UINT_PTR)pv) : "memory");
+    (void)rv;
+}
+static void* __stdcall shm_alloc(void* s, SIZE_T cb)
+{
+    (void)s;
+    return shell32_heap_alloc(cb);
+}
+static void* __stdcall shm_realloc(void* s, void* pv, SIZE_T cb)
+{
+    (void)s;
+    (void)pv;
+    return shell32_heap_alloc(cb);
+}
+static void __stdcall shm_free(void* s, void* pv)
+{
+    (void)s;
+    shell32_heap_free(pv);
+}
+static SIZE_T __stdcall shm_get_size(void* s, void* pv)
+{
+    (void)s;
+    (void)pv;
+    return (SIZE_T)-1;
+}
+static int __stdcall shm_did_alloc(void* s, void* pv)
+{
+    (void)s;
+    return pv ? 1 : 0;
+}
+static void __stdcall shm_min(void* s)
+{
+    (void)s;
+}
+
+static const ShellMallocVtbl g_shell_malloc_vtbl = {shm_qi,   shm_ref,      shm_ref,       shm_alloc, shm_realloc,
+                                                    shm_free, shm_get_size, shm_did_alloc, shm_min};
+static struct
+{
+    const ShellMallocVtbl* lpVtbl;
+} g_shell_malloc_obj = {&g_shell_malloc_vtbl};
+
+__declspec(dllexport) HRESULT SHGetMalloc(void** ppMalloc)
+{
+    if (!ppMalloc)
+        return E_FAIL;
+    *ppMalloc = &g_shell_malloc_obj;
+    return S_OK;
+}
+
+__declspec(dllexport) HRESULT SHGetSpecialFolderLocation(HANDLE hwndOwner, int nFolder, void** ppidl)
+{
+    if (!ppidl)
+        return E_FAIL;
+    wchar_t16 path[260];
+    if (!SHGetSpecialFolderPathW(hwndOwner, path, nFolder, 0))
+    {
+        *ppidl = (void*)0;
+        return E_FAIL;
+    }
+    SIZE_T len = 0;
+    while (path[len])
+        ++len;
+    SIZE_T body = (len + 1) * 2;
+    SIZE_T cb = 2 + body + 2;
+    unsigned char* p = (unsigned char*)shm_alloc((void*)0, cb);
+    if (!p)
+    {
+        *ppidl = (void*)0;
+        return E_FAIL;
+    }
+    unsigned short item_cb = (unsigned short)(2 + body);
+    p[0] = (unsigned char)(item_cb & 0xFF);
+    p[1] = (unsigned char)((item_cb >> 8) & 0xFF);
+    for (SIZE_T i = 0; i <= len; ++i)
+    {
+        p[2 + i * 2] = (unsigned char)(path[i] & 0xFF);
+        p[2 + i * 2 + 1] = (unsigned char)((path[i] >> 8) & 0xFF);
+    }
+    p[2 + body] = 0;
+    p[2 + body + 1] = 0;
+    *ppidl = p;
+    return S_OK;
+}
+
+__declspec(dllexport) void SHChangeNotify(long wEventId, UINT uFlags, const void* dwItem1, const void* dwItem2)
+{
+    (void)wEventId;
+    (void)uFlags;
+    (void)dwItem1;
+    (void)dwItem2;
 }

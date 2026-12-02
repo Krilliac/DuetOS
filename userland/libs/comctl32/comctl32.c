@@ -1,9 +1,132 @@
-/* comctl32.dll — common controls. No UI; all no-op success. */
+/* comctl32.dll — common controls. Creates real user32 child windows for
+ * statusbars and toolbars, tracks image-list metadata, and exports canonical
+ * WinSxS v6 ordinals (@17, @380, @381, @410, @412, @413). */
 typedef int BOOL;
 typedef unsigned int DWORD;
 typedef unsigned long HRESULT;
 typedef void* HANDLE;
 typedef unsigned short wchar_t16;
+
+#define SYS_DLL_BASE_BY_NAME 172
+#define COMCTL_WS_CHILD 0x40000000u
+#define COMCTL_WS_VISIBLE 0x10000000u
+
+typedef HANDLE (*cc_create_win_a_fn)(DWORD, const char*, const char*, DWORD, int, int, int, int, HANDLE, HANDLE, HANDLE,
+                                     void*);
+typedef HANDLE (*cc_create_win_w_fn)(DWORD, const wchar_t16*, const wchar_t16*, DWORD, int, int, int, int, HANDLE,
+                                     HANDLE, HANDLE, void*);
+typedef HANDLE (*cc_load_icon_w_fn)(HANDLE, const wchar_t16*);
+
+static cc_create_win_a_fn g_cc_create_win_a = (cc_create_win_a_fn)0;
+static cc_create_win_w_fn g_cc_create_win_w = (cc_create_win_w_fn)0;
+static cc_load_icon_w_fn g_cc_load_icon_w = (cc_load_icon_w_fn)0;
+
+static unsigned cc_rd16(const unsigned char* p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned cc_rd32(const unsigned char* p)
+{
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+
+static int cc_streq(const char* a, const char* b)
+{
+    if (!a || !b)
+        return 0;
+    while (*a && *b)
+    {
+        if (*a != *b)
+            return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void* cc_user32_export(const char* want)
+{
+    static const char kUser32[] = "user32.dll";
+    long long base_v;
+    __asm__ volatile("int $0x80"
+                     : "=a"(base_v)
+                     : "a"((long long)SYS_DLL_BASE_BY_NAME), "D"((long long)(unsigned long long)kUser32),
+                       "S"((long long)10)
+                     : "memory");
+    if (!base_v)
+        return (void*)0;
+    const unsigned char* base = (const unsigned char*)(unsigned long long)base_v;
+    if (base[0] != 'M' || base[1] != 'Z')
+        return (void*)0;
+    unsigned e_lfanew = cc_rd32(base + 0x3Cu);
+    if (e_lfanew < 0x40u || e_lfanew > 0x1000u)
+        return (void*)0;
+    const unsigned char* nt = base + e_lfanew;
+    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0)
+        return (void*)0;
+    const unsigned char* opt = nt + 24u;
+    unsigned magic = cc_rd16(opt);
+    unsigned dd_off = (magic == 0x20Bu) ? 112u : ((magic == 0x10Bu) ? 96u : 0u);
+    if (dd_off == 0u)
+        return (void*)0;
+    unsigned exp_rva = cc_rd32(opt + dd_off);
+    unsigned exp_sz = cc_rd32(opt + dd_off + 4u);
+    if (exp_rva == 0u || exp_sz < 40u)
+        return (void*)0;
+    const unsigned char* exp = base + exp_rva;
+    unsigned num_names = cc_rd32(exp + 24u);
+    unsigned addr_fns = cc_rd32(exp + 28u);
+    unsigned addr_names = cc_rd32(exp + 32u);
+    unsigned addr_ords = cc_rd32(exp + 36u);
+    if (num_names > 4096u || addr_fns == 0u || addr_names == 0u || addr_ords == 0u)
+        return (void*)0;
+    for (unsigned i = 0; i < num_names; ++i)
+    {
+        unsigned nr = cc_rd32(base + addr_names + i * 4u);
+        if (nr != 0u && cc_streq((const char*)(base + nr), want))
+        {
+            unsigned oi = cc_rd16(base + addr_ords + i * 2u);
+            unsigned fr = cc_rd32(base + addr_fns + oi * 4u);
+            if (fr != 0u)
+                return (void*)(base + fr);
+        }
+    }
+    return (void*)0;
+}
+
+static void cc_resolve_user32(void)
+{
+    if (!g_cc_create_win_a)
+        g_cc_create_win_a = (cc_create_win_a_fn)cc_user32_export("CreateWindowExA");
+    if (!g_cc_create_win_w)
+        g_cc_create_win_w = (cc_create_win_w_fn)cc_user32_export("CreateWindowExW");
+    if (!g_cc_load_icon_w)
+        g_cc_load_icon_w = (cc_load_icon_w_fn)cc_user32_export("LoadIconW");
+}
+
+#define COMCTL_IMAGELIST_BASE 0x494D4C00ULL
+#define COMCTL_IMAGELIST_CAP 32
+
+typedef struct
+{
+    int in_use;
+    int cx;
+    int cy;
+    int count;
+    DWORD bk_color;
+} ComctlImageList;
+
+static ComctlImageList g_imagelists[COMCTL_IMAGELIST_CAP];
+
+static ComctlImageList* cc_iml_resolve(HANDLE h)
+{
+    unsigned long long raw = (unsigned long long)h;
+    if (raw <= COMCTL_IMAGELIST_BASE || raw > COMCTL_IMAGELIST_BASE + COMCTL_IMAGELIST_CAP)
+        return (ComctlImageList*)0;
+    ComctlImageList* iml = &g_imagelists[raw - COMCTL_IMAGELIST_BASE - 1ULL];
+    return iml->in_use ? iml : (ComctlImageList*)0;
+}
 
 __declspec(dllexport) BOOL InitCommonControls(void)
 {
@@ -16,18 +139,26 @@ __declspec(dllexport) BOOL InitCommonControlsEx(const void* picce)
 }
 __declspec(dllexport) HANDLE CreateStatusWindowA(long style, const char* text, HANDLE parent, unsigned int id)
 {
-    (void)style;
-    (void)text;
-    (void)parent;
-    (void)id;
+    cc_resolve_user32();
+    if (g_cc_create_win_a && parent)
+    {
+        return g_cc_create_win_a(0u, "msctls_statusbar32", text ? text : "",
+                                 (DWORD)style | COMCTL_WS_CHILD | COMCTL_WS_VISIBLE, 0, 0, 640, 22, parent,
+                                 (HANDLE)(unsigned long long)id, (HANDLE)0, (void*)0);
+    }
     return (HANDLE)0;
 }
 __declspec(dllexport) HANDLE CreateStatusWindowW(long style, const wchar_t16* text, HANDLE parent, unsigned int id)
 {
-    (void)style;
-    (void)text;
-    (void)parent;
-    (void)id;
+    static const wchar_t16 kCls[] = {'m', 's', 'c', 't', 'l', 's', '_', 's', 't', 'a',
+                                     't', 'u', 's', 'b', 'a', 'r', '3', '2', 0};
+    static const wchar_t16 kEmpty[] = {0};
+    cc_resolve_user32();
+    if (g_cc_create_win_w && parent)
+    {
+        return g_cc_create_win_w(0u, kCls, text ? text : kEmpty, (DWORD)style | COMCTL_WS_CHILD | COMCTL_WS_VISIBLE, 0,
+                                 0, 640, 22, parent, (HANDLE)(unsigned long long)id, (HANDLE)0, (void*)0);
+    }
     return (HANDLE)0;
 }
 __declspec(dllexport) BOOL PropertySheetA(const void* hdr)
@@ -42,34 +173,49 @@ __declspec(dllexport) BOOL PropertySheetW(const void* hdr)
 }
 __declspec(dllexport) HANDLE ImageList_Create(int cx, int cy, unsigned int flags, int initial, int grow)
 {
-    (void)cx;
-    (void)cy;
     (void)flags;
     (void)initial;
     (void)grow;
+    for (int i = 0; i < COMCTL_IMAGELIST_CAP; ++i)
+    {
+        if (!g_imagelists[i].in_use)
+        {
+            g_imagelists[i].in_use = 1;
+            g_imagelists[i].cx = cx > 0 ? cx : 16;
+            g_imagelists[i].cy = cy > 0 ? cy : 16;
+            g_imagelists[i].count = 0;
+            g_imagelists[i].bk_color = 0xFFFFFFFFu;
+            return (HANDLE)(COMCTL_IMAGELIST_BASE + (unsigned long long)i + 1ULL);
+        }
+    }
     return (HANDLE)0;
 }
 __declspec(dllexport) BOOL ImageList_Destroy(HANDLE h)
 {
-    (void)h;
+    ComctlImageList* iml = cc_iml_resolve(h);
+    if (iml)
+        iml->in_use = 0;
     return 1;
 }
 
-/* ImageList_AddIcon / ImageList_ReplaceIcon: report -1 (failure)
- * since we have no real list to add to. */
 __declspec(dllexport) int ImageList_AddIcon(HANDLE list, HANDLE icon)
 {
-    (void)list;
     (void)icon;
-    return -1;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    if (!iml)
+        return -1;
+    return iml->count++;
 }
 
 __declspec(dllexport) int ImageList_ReplaceIcon(HANDLE list, int index, HANDLE icon)
 {
-    (void)list;
-    (void)index;
     (void)icon;
-    return -1;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    if (!iml)
+        return -1;
+    if (index < 0 || index >= iml->count)
+        return iml->count++;
+    return index;
 }
 
 __declspec(dllexport) BOOL ImageList_Draw(HANDLE list, int index, HANDLE dc, int x, int y, unsigned int style)
@@ -85,8 +231,8 @@ __declspec(dllexport) BOOL ImageList_Draw(HANDLE list, int index, HANDLE dc, int
 
 __declspec(dllexport) int ImageList_GetImageCount(HANDLE list)
 {
-    (void)list;
-    return 0;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    return iml ? iml->count : 0;
 }
 
 /* DefSubclassProc — passthrough. */
@@ -191,11 +337,7 @@ __declspec(dllexport) HANDLE CreateToolbarEx(HANDLE parent, DWORD style, unsigne
                                              unsigned long long bmp_id, const void* buttons, int btn_count, int dxbmp,
                                              int dybmp, int dxnbmp, int dynbmp, unsigned int struct_size)
 {
-    (void)parent;
-    (void)style;
-    (void)id;
     (void)bmp_count;
-    (void)inst;
     (void)bmp_id;
     (void)buttons;
     (void)btn_count;
@@ -204,6 +346,12 @@ __declspec(dllexport) HANDLE CreateToolbarEx(HANDLE parent, DWORD style, unsigne
     (void)dxnbmp;
     (void)dynbmp;
     (void)struct_size;
+    cc_resolve_user32();
+    if (g_cc_create_win_a && parent)
+    {
+        return g_cc_create_win_a(0u, "ToolbarWindow32", "", style | COMCTL_WS_CHILD | COMCTL_WS_VISIBLE, 0, 0, 640, 28,
+                                 parent, (HANDLE)(unsigned long long)id, inst, (void*)0);
+    }
     return (HANDLE)0;
 }
 
@@ -305,18 +453,19 @@ __declspec(dllexport) void InitMUILanguage(unsigned short lang)
  * _SetImageCount. */
 __declspec(dllexport) BOOL ImageList_GetIconSize(HANDLE list, int* cx, int* cy)
 {
-    (void)list;
+    ComctlImageList* iml = cc_iml_resolve(list);
     if (cx)
-        *cx = 0;
+        *cx = iml ? iml->cx : 16;
     if (cy)
-        *cy = 0;
+        *cy = iml ? iml->cy : 16;
     return 1;
 }
 
 __declspec(dllexport) BOOL ImageList_SetImageCount(HANDLE list, unsigned int count)
 {
-    (void)list;
-    (void)count;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    if (iml)
+        iml->count = (int)count;
     return 1;
 }
 
@@ -427,4 +576,72 @@ __declspec(dllexport) int LBItemFromPt(HANDLE wnd_lb, long ppt_packed, BOOL auto
     (void)ppt_packed;
     (void)auto_scroll;
     return -1; /* LB_ERR */
+}
+
+__declspec(dllexport) int ImageList_Add(HANDLE list, HANDLE bm_image, HANDLE bm_mask)
+{
+    (void)bm_image;
+    (void)bm_mask;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    return iml ? iml->count++ : 0;
+}
+
+__declspec(dllexport) int ImageList_AddMasked(HANDLE list, HANDLE bm_image, DWORD cr_mask)
+{
+    (void)bm_image;
+    (void)cr_mask;
+    ComctlImageList* iml = cc_iml_resolve(list);
+    return iml ? iml->count++ : 0;
+}
+
+__declspec(dllexport) BOOL ImageList_DrawEx(HANDLE list, int i, HANDLE hdc_dst, int x, int y, int dx, int dy,
+                                            DWORD rgb_bk, DWORD rgb_fg, unsigned int fStyle)
+{
+    (void)list;
+    (void)i;
+    (void)hdc_dst;
+    (void)x;
+    (void)y;
+    (void)dx;
+    (void)dy;
+    (void)rgb_bk;
+    (void)rgb_fg;
+    (void)fStyle;
+    return 1;
+}
+
+__declspec(dllexport) DWORD ImageList_SetBkColor(HANDLE list, DWORD clr_bk)
+{
+    ComctlImageList* iml = cc_iml_resolve(list);
+    if (!iml)
+        return 0xFFFFFFFFu;
+    DWORD prev = iml->bk_color;
+    iml->bk_color = clr_bk;
+    return prev;
+}
+
+__declspec(dllexport) HRESULT LoadIconWithScaleDown(HANDLE hinst, const wchar_t16* name, int cx, int cy, HANDLE* out)
+{
+    (void)cx;
+    (void)cy;
+    if (!out)
+        return 0x80070057UL; /* E_INVALIDARG */
+    *out = (HANDLE)0;
+    cc_resolve_user32();
+    if (g_cc_load_icon_w)
+    {
+        HANDLE icon = g_cc_load_icon_w(hinst, name);
+        if (icon)
+        {
+            *out = icon;
+            return 0UL; /* S_OK */
+        }
+    }
+    return 0x80004005UL; /* E_FAIL */
+}
+
+__declspec(dllexport) HRESULT LoadIconMetric(HANDLE hinst, const wchar_t16* name, int lims, HANDLE* out)
+{
+    int sz = (lims == 0) ? 16 : 32;
+    return LoadIconWithScaleDown(hinst, name, sz, sz, out);
 }

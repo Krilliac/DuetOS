@@ -181,6 +181,12 @@ set +e
     /export:_lseeki64 \
     /export:_fdopen \
     /export:_filelengthi64 \
+    /export:_filelength \
+    /export:srand \
+    /export:rand \
+    /export:_snprintf_s \
+    /export:strncpy_s \
+    /export:strncat_s \
     /export:_stat64 \
     /export:_stat64i32 \
     /export:_fstat64 \

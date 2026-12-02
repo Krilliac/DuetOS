@@ -193,6 +193,7 @@ struct ShaderRecord
     // back to the fixed-function path.
     spirv::Program* spirv_program;
     u32 replay_pins;
+    u32 pipeline_pins;
     bool pending_destroy;
 };
 

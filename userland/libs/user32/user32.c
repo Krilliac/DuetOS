@@ -145,30 +145,45 @@ static void win32_w_to_ascii(const wchar_t16* src, char* dst, unsigned cap)
 
 __declspec(dllexport) LRESULT CallWindowProcA(void* proc, HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
-    (void)proc;
-    (void)h;
-    (void)msg;
-    (void)w;
-    (void)l;
-    return 0;
+    if (!proc)
+        return 0;
+    typedef LRESULT(__stdcall * user32_callproc_t)(HANDLE, UINT, WPARAM, LPARAM);
+    return ((user32_callproc_t)proc)(h, msg, w, l);
 }
 __declspec(dllexport) LRESULT CallWindowProcW(void* proc, HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
-    (void)proc;
-    (void)h;
-    (void)msg;
-    (void)w;
-    (void)l;
-    return 0;
+    return CallWindowProcA(proc, h, msg, w, l);
 }
 __declspec(dllexport) BOOL DestroyWindow(HANDLE h);
 __declspec(dllexport) BOOL IsWindow(HANDLE h);
+__declspec(dllexport) BOOL ValidateRect(HANDLE h, const void* r);
+static int user32_child_slot(HANDLE h);
+static int user32_has_visible_children(HANDLE top_hwnd);
+static void user32_paint_window_chrome(HANDLE top_hwnd, int fill_bg);
 __declspec(dllexport) LRESULT DefWindowProcA(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
     (void)w;
     (void)l;
     if (msg == WM_CLOSE && h)
         (void)DestroyWindow(h);
+    if (msg == 0x0081u /* WM_NCCREATE */)
+        return 1;
+    if (msg == 0x0014u /* WM_ERASEBKGND */)
+    {
+        if (h && user32_child_slot(h) < 0 && user32_has_visible_children(h))
+            user32_paint_window_chrome(h, 1);
+        return 1;
+    }
+    if (msg == 0x000Fu /* WM_PAINT */)
+    {
+        if (h && user32_child_slot(h) < 0)
+        {
+            (void)ValidateRect(h, 0);
+            if (user32_has_visible_children(h))
+                user32_paint_window_chrome(h, 1);
+        }
+        return 0;
+    }
     return 0;
 }
 __declspec(dllexport) LRESULT DefWindowProcW(HANDLE h, UINT msg, WPARAM w, LPARAM l)
@@ -267,7 +282,7 @@ __declspec(dllexport) BOOL PeekMessageW(void* msg, HANDLE h, UINT min, UINT max,
 
 typedef LRESULT(__stdcall* WNDPROC)(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l);
 
-#define USER32_CLASS_CAP 32
+#define USER32_CLASS_CAP 64
 
 struct user32_wndclass
 {
@@ -330,10 +345,13 @@ static int user32_class_register(const char* name, WNDPROC proc)
     return 0; /* table full */
 }
 
+static void dlg_ensure_ctrl_classes(void);
+
 static WNDPROC user32_class_lookup(const char* name)
 {
     if (!name)
         return 0;
+    dlg_ensure_ctrl_classes();
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, 64))
@@ -539,6 +557,29 @@ __declspec(dllexport) BOOL PostThreadMessageW(DWORD tid, UINT msg, WPARAM w, LPA
 #define USER32_CHILD_KIND_EDIT 2
 #define USER32_CHILD_KIND_STATIC 3
 #define USER32_CHILD_KIND_PROGRESS 4
+#define USER32_CHILD_KIND_LISTVIEW 5
+#define USER32_CHILD_KIND_TOOLBAR 6
+#define USER32_CHILD_KIND_STATUSBAR 7
+#define USER32_CHILD_KIND_COMBO 8
+#define USER32_CHILD_KIND_HEADER 9
+
+struct user32_createstruct
+{
+    void* lpCreateParams;
+    HANDLE hInstance;
+    HANDLE hMenu;
+    HANDLE hwndParent;
+    int cy;
+    int cx;
+    int y;
+    int x;
+    int style;
+    int _pad0;
+    const void* lpszName;
+    const void* lpszClass;
+    DWORD dwExStyle;
+    DWORD _pad1;
+};
 
 struct user32_child_ctrl
 {
@@ -552,7 +593,8 @@ struct user32_child_ctrl
     long long userdata;
     HANDLE parent;
     WNDPROC wndproc;
-    char text[128];
+    char text[512];
+    char cls_name[32];
 };
 
 static struct user32_child_ctrl s_child_ctrls[USER32_CHILD_MAX];
@@ -579,12 +621,25 @@ static int user32_child_classify(const char* cls)
         return USER32_CHILD_KIND_OTHER;
     if (user32_child_ascii_ieq(cls, "BUTTON"))
         return USER32_CHILD_KIND_BUTTON;
-    if (user32_child_ascii_ieq(cls, "EDIT"))
+    if (user32_child_ascii_ieq(cls, "EDIT") || user32_child_ascii_ieq(cls, "RICHEDIT") ||
+        user32_child_ascii_ieq(cls, "RichEdit20A") || user32_child_ascii_ieq(cls, "RichEdit20W") ||
+        user32_child_ascii_ieq(cls, "RICHEDIT50W"))
         return USER32_CHILD_KIND_EDIT;
     if (user32_child_ascii_ieq(cls, "STATIC"))
         return USER32_CHILD_KIND_STATIC;
     if (user32_child_ascii_ieq(cls, "msctls_progress32"))
         return USER32_CHILD_KIND_PROGRESS;
+    if (user32_child_ascii_ieq(cls, "SysListView32") || user32_child_ascii_ieq(cls, "LISTBOX") ||
+        user32_child_ascii_ieq(cls, "SysTreeView32"))
+        return USER32_CHILD_KIND_LISTVIEW;
+    if (user32_child_ascii_ieq(cls, "ToolbarWindow32") || user32_child_ascii_ieq(cls, "ReBarWindow32"))
+        return USER32_CHILD_KIND_TOOLBAR;
+    if (user32_child_ascii_ieq(cls, "msctls_statusbar32"))
+        return USER32_CHILD_KIND_STATUSBAR;
+    if (user32_child_ascii_ieq(cls, "ComboBoxEx32") || user32_child_ascii_ieq(cls, "ComboBox"))
+        return USER32_CHILD_KIND_COMBO;
+    if (user32_child_ascii_ieq(cls, "SysHeader32"))
+        return USER32_CHILD_KIND_HEADER;
     return USER32_CHILD_KIND_OTHER;
 }
 
@@ -598,7 +653,8 @@ static int user32_child_slot(HANDLE h)
 }
 
 static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y, int w, int h,
-                                  HANDLE parent, HANDLE menu)
+                                  HANDLE parent, HANDLE menu, HANDLE hInst, const void* name_raw, const void* cls_raw,
+                                  void* param)
 {
     int slot = -1;
     for (int i = 0; i < USER32_CHILD_MAX; ++i)
@@ -625,6 +681,7 @@ static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, D
     c->userdata = 0;
     c->parent = parent;
     c->wndproc = cls ? user32_class_lookup(cls) : (WNDPROC)0;
+    user32_strcpy_ascii(c->cls_name, (unsigned)sizeof(c->cls_name), cls ? cls : "");
     unsigned ti = 0;
     if (name)
     {
@@ -635,7 +692,33 @@ static HANDLE user32_child_create(DWORD ex, const char* cls, const char* name, D
         }
     }
     c->text[ti] = '\0';
-    return (HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)slot);
+    HANDLE hwnd = (HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)slot);
+    if (c->wndproc)
+    {
+        struct user32_createstruct cs;
+        cs.lpCreateParams = param;
+        cs.hInstance = hInst;
+        cs.hMenu = menu;
+        cs.hwndParent = parent;
+        cs.cy = h;
+        cs.cx = w;
+        cs.y = y;
+        cs.x = x;
+        cs.style = (int)style;
+        cs._pad0 = 0;
+        cs.lpszName = name_raw;
+        cs.lpszClass = cls_raw;
+        cs.dwExStyle = ex;
+        cs._pad1 = 0;
+        (void)c->wndproc(hwnd, 0x0081u /* WM_NCCREATE */, 0, (LPARAM)(unsigned long long)&cs);
+        LRESULT r = c->wndproc(hwnd, 0x0001u /* WM_CREATE */, 0, (LPARAM)(unsigned long long)&cs);
+        if ((long long)r == -1LL)
+        {
+            c->in_use = 0;
+            return (HANDLE)0;
+        }
+    }
+    return hwnd;
 }
 
 static void user32_children_destroy_for_parent(HANDLE parent)
@@ -675,10 +758,43 @@ static LRESULT user32_send_core(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 }
 __declspec(dllexport) LRESULT SendMessageA(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
+    if (msg == 0x0401u /* SB_SETTEXTA */ && l != 0)
+    {
+        int cslot = user32_child_slot(h);
+        if (cslot >= 0 && s_child_ctrls[cslot].kind == USER32_CHILD_KIND_STATUSBAR)
+        {
+            user32_strcpy_ascii(s_child_ctrls[cslot].text, (unsigned)sizeof(s_child_ctrls[cslot].text),
+                                (const char*)(unsigned long long)l);
+            return 1;
+        }
+    }
     return user32_send_core(h, msg, w, l);
 }
 __declspec(dllexport) LRESULT SendMessageW(HANDLE h, UINT msg, WPARAM w, LPARAM l)
 {
+    if (msg == 0x040Bu /* SB_SETTEXTW */ && l != 0)
+    {
+        int cslot = user32_child_slot(h);
+        if (cslot >= 0 && s_child_ctrls[cslot].kind == USER32_CHILD_KIND_STATUSBAR)
+        {
+            win32_w_to_ascii((const wchar_t16*)(unsigned long long)l, s_child_ctrls[cslot].text,
+                             (unsigned)sizeof(s_child_ctrls[cslot].text));
+            return 1;
+        }
+    }
+    if (msg == 0x000Cu /* WM_SETTEXT */ && l != 0)
+    {
+        const wchar_t16* ws = (const wchar_t16*)(unsigned long long)l;
+        char ascii[512];
+        int i = 0;
+        for (; i < 511 && ws[i] != 0; ++i)
+            ascii[i] = (ws[i] <= 0x7Fu) ? (char)ws[i] : '?';
+        ascii[i] = '\0';
+        int cslot = user32_child_slot(h);
+        if (cslot >= 0)
+            user32_strcpy_ascii(s_child_ctrls[cslot].text, (unsigned)sizeof(s_child_ctrls[cslot].text), ascii);
+        return user32_send_core(h, msg, w, (LPARAM)(unsigned long long)ascii);
+    }
     return user32_send_core(h, msg, w, l);
 }
 /* SendNotifyMessage is Win32's "async to other threads but sync
@@ -720,6 +836,37 @@ static HANDLE win32_create_window_core(int x, int y, int w, int h, const char* t
     return (HANDLE)(unsigned long long)rv;
 }
 
+#define USER32_WIN_CLASS_CAP 64
+
+struct user32_win_class_rec
+{
+    HANDLE hwnd;
+    char name[32];
+};
+static struct user32_win_class_rec s_win_classes[USER32_WIN_CLASS_CAP];
+
+static void user32_win_class_record(HANDLE hwnd, const char* name)
+{
+    if (!hwnd || !name || !name[0])
+        return;
+    int empty = -1;
+    for (int i = 0; i < USER32_WIN_CLASS_CAP; ++i)
+    {
+        if (s_win_classes[i].hwnd == hwnd)
+        {
+            user32_strcpy_ascii(s_win_classes[i].name, (unsigned)sizeof(s_win_classes[i].name), name);
+            return;
+        }
+        if (empty < 0 && !s_win_classes[i].hwnd)
+            empty = i;
+    }
+    if (empty >= 0)
+    {
+        s_win_classes[empty].hwnd = hwnd;
+        user32_strcpy_ascii(s_win_classes[empty].name, (unsigned)sizeof(s_win_classes[empty].name), name);
+    }
+}
+
 /* Install the registered class's WNDPROC into the freshly-
  * created window's GWLP_WNDPROC slot so DispatchMessage can
  * recover it. No-op if the class has no registered proc. */
@@ -727,6 +874,7 @@ static void user32_install_wndproc(HANDLE hwnd, const char* class_name)
 {
     if (!hwnd || !class_name)
         return;
+    user32_win_class_record(hwnd, class_name);
     WNDPROC proc = user32_class_lookup(class_name);
     if (!proc)
         return;
@@ -760,33 +908,72 @@ static void user32_install_create_state(HANDLE hwnd, DWORD style, DWORD ex, HAND
     }
 }
 
+static BOOL user32_dispatch_create(HANDLE hwnd, const char* class_a, DWORD ex, const void* name_ptr,
+                                   const void* class_ptr, DWORD style, int x, int y, int w, int h, HANDLE parent,
+                                   HANDLE menu, HANDLE hInst, void* param)
+{
+    WNDPROC proc = class_a ? user32_class_lookup(class_a) : (WNDPROC)0;
+    if (!proc)
+        return 1;
+    struct user32_createstruct cs;
+    cs.lpCreateParams = param;
+    cs.hInstance = hInst;
+    cs.hMenu = menu;
+    cs.hwndParent = parent;
+    cs.cy = h;
+    cs.cx = w;
+    cs.y = y;
+    cs.x = x;
+    cs.style = (int)style;
+    cs._pad0 = 0;
+    cs.lpszName = name_ptr;
+    cs.lpszClass = class_ptr;
+    cs.dwExStyle = ex;
+    cs._pad1 = 0;
+    (void)proc(hwnd, 0x0081u /* WM_NCCREATE */, 0, (LPARAM)(unsigned long long)&cs);
+    LRESULT r = proc(hwnd, 0x0001u /* WM_CREATE */, 0, (LPARAM)(unsigned long long)&cs);
+    if ((long long)r == -1LL)
+        return 0;
+    return 1;
+}
+
 __declspec(dllexport) HANDLE CreateWindowExA(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y,
                                              int w, int h, HANDLE parent, HANDLE menu, HANDLE hInst, void* param)
 {
-    (void)hInst;
-    (void)param;
     if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
-        return user32_child_create(ex, cls, name, style, x, y, w, h, parent, menu);
+        return user32_child_create(ex, cls, name, style, x, y, w, h, parent, menu, hInst, name, cls, param);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, name);
+    if (!hwnd)
+        return (HANDLE)0;
     user32_install_wndproc(hwnd, cls);
     user32_install_create_state(hwnd, style, ex, parent);
+    if (!user32_dispatch_create(hwnd, cls, ex, name, cls, style, x, y, w, h, parent, menu, hInst, param))
+    {
+        DestroyWindow(hwnd);
+        return (HANDLE)0;
+    }
     return hwnd;
 }
 
 __declspec(dllexport) HANDLE CreateWindowExW(DWORD ex, const wchar_t16* cls, const wchar_t16* name, DWORD style, int x,
                                              int y, int w, int h, HANDLE parent, HANDLE menu, HANDLE hInst, void* param)
 {
-    (void)hInst;
-    (void)param;
     char title[WIN_TITLE_MAX];
     char class_a[WIN_TITLE_MAX];
     win32_w_to_ascii(name, title, WIN_TITLE_MAX);
     win32_w_to_ascii(cls, class_a, WIN_TITLE_MAX);
     if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
-        return user32_child_create(ex, class_a, title, style, x, y, w, h, parent, menu);
+        return user32_child_create(ex, class_a, title, style, x, y, w, h, parent, menu, hInst, name, cls, param);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, title);
+    if (!hwnd)
+        return (HANDLE)0;
     user32_install_wndproc(hwnd, class_a);
     user32_install_create_state(hwnd, style, ex, parent);
+    if (!user32_dispatch_create(hwnd, class_a, ex, name, cls, style, x, y, w, h, parent, menu, hInst, param))
+    {
+        DestroyWindow(hwnd);
+        return (HANDLE)0;
+    }
     return hwnd;
 }
 
@@ -837,6 +1024,8 @@ __declspec(dllexport) BOOL ShowWindow(HANDLE h, int cmd)
                      : "=a"(discard)
                      : "a"((long long)SYS_WIN_SHOW), "D"((long long)(unsigned long long)h), "S"((long long)cmd)
                      : "memory");
+    if (cmd != 0 && h && user32_has_visible_children(h))
+        user32_paint_window_chrome(h, 1);
     return 0;
 }
 
@@ -935,8 +1124,9 @@ __declspec(dllexport) HANDLE BeginPaint(HANDLE hwnd, void* ps)
 }
 __declspec(dllexport) BOOL EndPaint(HANDLE hwnd, const void* ps)
 {
-    (void)hwnd;
     (void)ps;
+    if (hwnd && user32_child_slot(hwnd) < 0 && user32_has_visible_children(hwnd))
+        user32_paint_window_chrome(hwnd, 0);
     return 1;
 }
 /* SYS_WIN_MOVE flags. Match the kernel-side enum used by
@@ -1505,6 +1695,220 @@ static void user32_sleep_ms(unsigned ms)
     (void)rv;
 }
 
+static int user32_child_top_offset(int slot, HANDLE* out_top, int* out_ox, int* out_oy)
+{
+    int ox = 0;
+    int oy = 0;
+    HANDLE p = s_child_ctrls[slot].parent;
+    for (int depth = 0; depth < 8 && p != (HANDLE)0; ++depth)
+    {
+        int pslot = user32_child_slot(p);
+        if (pslot < 0)
+        {
+            *out_top = p;
+            *out_ox = ox;
+            *out_oy = oy;
+            return 1;
+        }
+        if (!s_child_ctrls[pslot].visible)
+            return 0;
+        ox += s_child_ctrls[pslot].x;
+        oy += s_child_ctrls[pslot].y;
+        p = s_child_ctrls[pslot].parent;
+    }
+    return 0;
+}
+
+static int user32_has_visible_children(HANDLE top_hwnd)
+{
+    if (!top_hwnd)
+        return 0;
+    for (int i = 0; i < USER32_CHILD_MAX; ++i)
+    {
+        if (!s_child_ctrls[i].in_use || !s_child_ctrls[i].visible)
+            continue;
+        HANDLE top = (HANDLE)0;
+        int ox = 0, oy = 0;
+        if (user32_child_top_offset(i, &top, &ox, &oy) && top == top_hwnd)
+            return 1;
+    }
+    return 0;
+}
+
+static unsigned user32_strip_mnemonic(const char* src, char* dst, unsigned cap)
+{
+    unsigned n = 0;
+    if (!src || cap == 0)
+        return 0;
+    for (unsigned i = 0; src[i] != '\0' && n + 1 < cap; ++i)
+    {
+        if (src[i] == '&' && src[i + 1] != '\0')
+        {
+            if (src[i + 1] == '&')
+            {
+                dst[n++] = '&';
+                ++i;
+            }
+            continue;
+        }
+        dst[n++] = src[i];
+    }
+    dst[n] = '\0';
+    return n;
+}
+
+static void user32_paint_one_child(HANDLE top_hwnd, const struct user32_child_ctrl* c, int x, int y, int cw, int ch)
+{
+    int w = c->w;
+    int h = c->h;
+    if (c->kind == USER32_CHILD_KIND_TOOLBAR)
+    {
+        if (w <= 0)
+            w = cw;
+        if (h <= 0)
+            h = 28;
+    }
+    else if (c->kind == USER32_CHILD_KIND_STATUSBAR)
+    {
+        if (w <= 0)
+            w = cw;
+        if (h <= 0)
+            h = 22;
+        if (y == 0 && ch > h)
+            y = ch - h;
+    }
+    if (w <= 0 || h <= 0)
+        return;
+
+    char clean[128];
+    unsigned llen = user32_strip_mnemonic(c->text, clean, (unsigned)sizeof(clean));
+
+    if (c->kind == USER32_CHILD_KIND_TOOLBAR)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0xE8, 0xEC, 0xF2));
+        user32_gdi_fill_rect(top_hwnd, x, y + h - 1, w, 1, USER32_RGB(0xB8, 0xC0, 0xCC));
+        if (llen > 0)
+            user32_gdi_text_out(top_hwnd, x + 8, y + (h > 10 ? (h - 8) / 2 : 2), clean, llen,
+                                USER32_RGB(0x20, 0x24, 0x2C));
+    }
+    else if (c->kind == USER32_CHILD_KIND_STATUSBAR)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0xE6, 0xEA, 0xF0));
+        user32_gdi_fill_rect(top_hwnd, x, y, w, 1, USER32_RGB(0xB8, 0xC0, 0xCC));
+        const char* st = (llen > 0) ? clean : "Ready";
+        unsigned slen = (llen > 0) ? llen : 5u;
+        user32_gdi_text_out(top_hwnd, x + 8, y + (h > 10 ? (h - 8) / 2 : 2), st, slen, USER32_RGB(0x24, 0x28, 0x32));
+    }
+    else if (c->kind == USER32_CHILD_KIND_LISTVIEW)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x90, 0x98, 0xA8));
+        if (w > 2 && h > 2)
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xFF, 0xFF, 0xFF));
+        if (w > 40 && h > 28)
+        {
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, 20, USER32_RGB(0xEE, 0xF1, 0xF6));
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 21, w - 2, 1, USER32_RGB(0xCC, 0xD2, 0xDC));
+            user32_gdi_text_out(top_hwnd, x + 8, y + 7, "Name", 4, USER32_RGB(0x28, 0x2E, 0x3A));
+            if (w > 220)
+                user32_gdi_text_out(top_hwnd, x + (w / 2), y + 7, "Size", 4, USER32_RGB(0x28, 0x2E, 0x3A));
+        }
+        if (llen > 0 && h > 36)
+            user32_gdi_text_out(top_hwnd, x + 8, y + 28, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+    }
+    else if (c->kind == USER32_CHILD_KIND_COMBO)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x88, 0x90, 0x9E));
+        if (w > 2 && h > 2)
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xFF, 0xFF, 0xFF));
+        if (w > 20 && h > 4)
+            user32_gdi_fill_rect(top_hwnd, x + w - 18, y + 1, 17, h - 2, USER32_RGB(0xE2, 0xE6, 0xEC));
+        if (llen > 0)
+            user32_gdi_text_out(top_hwnd, x + 6, y + (h > 10 ? (h - 8) / 2 : 2), clean, llen,
+                                USER32_RGB(0x18, 0x1A, 0x20));
+    }
+    else if (c->kind == USER32_CHILD_KIND_HEADER)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0xEE, 0xF1, 0xF6));
+        user32_gdi_fill_rect(top_hwnd, x, y + h - 1, w, 1, USER32_RGB(0xCC, 0xD2, 0xDC));
+    }
+    else if (c->kind == USER32_CHILD_KIND_BUTTON)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x88, 0x90, 0x9E));
+        if (w > 2 && h > 2)
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xE2, 0xE6, 0xEC));
+        if (llen > 0)
+        {
+            int tx = x + (w - (int)llen * 8) / 2;
+            int ty = y + (h - 8) / 2;
+            if (tx < x + 3)
+                tx = x + 3;
+            user32_gdi_text_out(top_hwnd, tx, ty, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+        }
+    }
+    else if (c->kind == USER32_CHILD_KIND_EDIT)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0x68, 0x72, 0x82));
+        if (w > 2 && h > 2)
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xFF, 0xFF, 0xFF));
+        if (llen > 0)
+            user32_gdi_text_out(top_hwnd, x + 4, y + (h > 10 ? (h - 8) / 2 : 2), clean, llen,
+                                USER32_RGB(0x18, 0x1A, 0x20));
+    }
+    else if (c->kind == USER32_CHILD_KIND_PROGRESS)
+    {
+        user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0xD8, 0xDC, 0xE2));
+        if (w > 8 && h > 4)
+            user32_gdi_fill_rect(top_hwnd, x + 2, y + 2, w / 3, h - 4, USER32_RGB(0x20, 0x56, 0xC8));
+    }
+    else if (c->kind == USER32_CHILD_KIND_STATIC)
+    {
+        if (llen > 0)
+            user32_gdi_text_out(top_hwnd, x, y + 2, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+    }
+    else
+    {
+        if (w > 4 && h > 4 &&
+            ((c->style & 0x00800000u /* WS_BORDER */) != 0 || (c->exstyle & 0x00000200u /* WS_EX_CLIENTEDGE */) != 0))
+        {
+            user32_gdi_fill_rect(top_hwnd, x, y, w, h, USER32_RGB(0xC0, 0xC8, 0xD4));
+            user32_gdi_fill_rect(top_hwnd, x + 1, y + 1, w - 2, h - 2, USER32_RGB(0xF4, 0xF6, 0xF9));
+        }
+        if (llen > 0)
+            user32_gdi_text_out(top_hwnd, x + 4, y + 4, clean, llen, USER32_RGB(0x18, 0x1A, 0x20));
+    }
+}
+
+static void user32_paint_window_chrome(HANDLE top_hwnd, int fill_bg)
+{
+    int rect[4] = {0, 0, 0, 0};
+    if (!user32_getrect_core(top_hwnd, 1, rect))
+        return;
+    int cw = rect[2] - rect[0];
+    int ch = rect[3] - rect[1];
+    if (cw <= 0 || ch <= 0)
+        return;
+    if (fill_bg)
+        user32_gdi_fill_rect(top_hwnd, 0, 0, cw, ch, USER32_RGB(0xF0, 0xF2, 0xF5));
+    /* Pass 0: container panels; Pass 1: leaf controls on top. */
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (int i = 0; i < USER32_CHILD_MAX; ++i)
+        {
+            const struct user32_child_ctrl* c = &s_child_ctrls[i];
+            if (!c->in_use || !c->visible)
+                continue;
+            int is_container = (c->kind == USER32_CHILD_KIND_OTHER) ? 1 : 0;
+            if ((pass == 0 && !is_container) || (pass == 1 && is_container))
+                continue;
+            HANDLE top = (HANDLE)0;
+            int ox = 0, oy = 0;
+            if (!user32_child_top_offset(i, &top, &ox, &oy) || top != top_hwnd)
+                continue;
+            user32_paint_one_child(top_hwnd, c, ox + c->x, oy + c->y, cw, ch);
+        }
+    }
+}
+
 struct msgbox_btn
 {
     int id;
@@ -1831,7 +2235,7 @@ typedef INT_PTR(__stdcall* DLGPROC)(HANDLE, UINT, WPARAM, LPARAM);
 #define VK_ESCAPE 0x1B
 
 #define DLG_CHILD_MAX 16
-#define DLG_TEXT_MAX 64
+#define DLG_TEXT_MAX 512
 
 /* Per-dialog state for modal loop + EndDialog. Stored in
  * GWLP_USERDATA on the dialog's main window. Max 4 concurrent
@@ -2079,6 +2483,138 @@ static LRESULT __stdcall StaticWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l
     }
 }
 
+static int rtf_hex_val(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+static void edit_extract_plain(const char* src, int src_len, char* dst, int dst_cap)
+{
+    if (!dst || dst_cap <= 0)
+        return;
+    if (!src || src_len <= 0)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    int is_rtf = (src_len >= 5 && src[0] == '{' && src[1] == '\\' && src[2] == 'r' && src[3] == 't' && src[4] == 'f');
+    if (!is_rtf)
+    {
+        int out = 0;
+        for (int i = 0; i < src_len && src[i] != '\0' && out + 1 < dst_cap; ++i)
+            dst[out++] = src[i];
+        dst[out] = '\0';
+        return;
+    }
+    int out = 0;
+    int depth = 0;
+    int skip_depth = -1;
+    for (int i = 0; i < src_len && src[i] != '\0' && out + 1 < dst_cap; ++i)
+    {
+        char ch = src[i];
+        if (ch == '{')
+        {
+            ++depth;
+            if (skip_depth < 0 && i + 1 < src_len && src[i + 1] == '\\')
+            {
+                if ((i + 2 < src_len && src[i + 2] == '*') ||
+                    (i + 8 < src_len && src[i + 2] == 'f' && src[i + 3] == 'o' && src[i + 4] == 'n' &&
+                     src[i + 5] == 't' && src[i + 6] == 't' && src[i + 7] == 'b' && src[i + 8] == 'l') ||
+                    (i + 9 < src_len && src[i + 2] == 'c' && src[i + 3] == 'o' && src[i + 4] == 'l' &&
+                     src[i + 5] == 'o' && src[i + 6] == 'r' && src[i + 7] == 't' && src[i + 8] == 'b') ||
+                    (i + 11 < src_len && src[i + 2] == 's' && src[i + 3] == 't' && src[i + 4] == 'y' &&
+                     src[i + 5] == 'l' && src[i + 6] == 'e' && src[i + 7] == 's' && src[i + 8] == 'h'))
+                {
+                    skip_depth = depth;
+                }
+            }
+            continue;
+        }
+        if (ch == '}')
+        {
+            if (skip_depth == depth)
+                skip_depth = -1;
+            if (depth > 0)
+                --depth;
+            continue;
+        }
+        if (skip_depth >= 0)
+            continue;
+        if (ch == '\r' || ch == '\n')
+            continue;
+        if (ch == '\\' && i + 1 < src_len)
+        {
+            char nx = src[i + 1];
+            if (nx == '\\' || nx == '{' || nx == '}')
+            {
+                dst[out++] = nx;
+                ++i;
+                continue;
+            }
+            if (nx == '~')
+            {
+                dst[out++] = ' ';
+                ++i;
+                continue;
+            }
+            if (nx == '\'' && i + 3 < src_len)
+            {
+                int hi = rtf_hex_val(src[i + 2]);
+                int lo = rtf_hex_val(src[i + 3]);
+                if (hi >= 0 && lo >= 0)
+                {
+                    int bval = (hi << 4) | lo;
+                    if (bval == 0xB7 || bval == 0x95)
+                    {
+                        dst[out++] = '-';
+                        if (out + 1 < dst_cap)
+                            dst[out++] = ' ';
+                    }
+                    else if (bval >= 0x20 && bval <= 0x7E)
+                    {
+                        dst[out++] = (char)bval;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            int k = i + 1;
+            while (k < src_len && ((src[k] >= 'a' && src[k] <= 'z') || (src[k] >= 'A' && src[k] <= 'Z')))
+                ++k;
+            int wlen = k - (i + 1);
+            int is_par =
+                (wlen == 3 && src[i + 1] == 'p' && src[i + 2] == 'a' && src[i + 3] == 'r') ||
+                (wlen == 4 && src[i + 1] == 'l' && src[i + 2] == 'i' && src[i + 3] == 'n' && src[i + 4] == 'e');
+            if (k < src_len && src[k] == '-')
+                ++k;
+            while (k < src_len && src[k] >= '0' && src[k] <= '9')
+                ++k;
+            if (k < src_len && src[k] == ' ')
+                ++k;
+            if (is_par && out + 1 < dst_cap)
+                dst[out++] = '\n';
+            i = k - 1;
+            continue;
+        }
+        dst[out++] = ch;
+    }
+    dst[out] = '\0';
+}
+
+static void edit_sync_store(HANDLE hwnd, const char* plain)
+{
+    ctrl_text_set(hwnd, plain ? plain : "");
+    int cslot = user32_child_slot(hwnd);
+    if (cslot >= 0)
+        user32_strcpy_ascii(s_child_ctrls[cslot].text, (unsigned)sizeof(s_child_ctrls[cslot].text), plain ? plain : "");
+}
+
 static LRESULT __stdcall EditWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
 {
     switch (msg)
@@ -2086,7 +2622,80 @@ static LRESULT __stdcall EditWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
     case WM_SETTEXT:
     {
         const char* t = (const char*)(unsigned long long)l;
-        ctrl_text_set(hwnd, t ? t : "");
+        char plain[DLG_TEXT_MAX];
+        int len = 0;
+        if (t)
+        {
+            while (t[len] != '\0' && len < 4096)
+                ++len;
+        }
+        edit_extract_plain(t, len, plain, DLG_TEXT_MAX);
+        edit_sync_store(hwnd, plain);
+        return 1;
+    }
+    case 0x0449u /* EM_STREAMIN */:
+    {
+        if (!l)
+            return 0;
+        const unsigned char* es = (const unsigned char*)(unsigned long long)l;
+        unsigned long long cookie = 0;
+        unsigned long long cb_addr = 0;
+        for (int k = 0; k < 8; ++k)
+        {
+            cookie |= ((unsigned long long)es[k]) << (k * 8);
+            cb_addr |= ((unsigned long long)es[12 + k]) << (k * 8);
+        }
+        typedef DWORD (*edit_stream_cb_t)(unsigned long long, unsigned char*, long, long*);
+        edit_stream_cb_t cb = (edit_stream_cb_t)cb_addr;
+        if (!cb)
+            return 0;
+        char raw[2048];
+        int total = 0;
+        for (int iter = 0; iter < 8 && total + 1 < (int)sizeof(raw); ++iter)
+        {
+            long got = 0;
+            DWORD err = cb(cookie, (unsigned char*)(raw + total), (long)(sizeof(raw) - 1 - (unsigned)total), &got);
+            if (got <= 0)
+                break;
+            total += (int)got;
+            if (err != 0)
+                break;
+        }
+        raw[total] = '\0';
+        char plain[DLG_TEXT_MAX];
+        edit_extract_plain(raw, total, plain, DLG_TEXT_MAX);
+        edit_sync_store(hwnd, plain);
+        return (LRESULT)total;
+    }
+    case 0x0461u /* EM_SETTEXTEX */:
+    {
+        if (!l)
+            return 0;
+        unsigned int cp = 0;
+        if (w)
+        {
+            const unsigned int* stex = (const unsigned int*)(unsigned long long)w;
+            cp = stex[1];
+        }
+        char raw[DLG_TEXT_MAX];
+        int rlen = 0;
+        if (cp == 1200u)
+        {
+            const wchar_t16* wt = (const wchar_t16*)(unsigned long long)l;
+            for (; rlen + 1 < DLG_TEXT_MAX && wt[rlen] != 0; ++rlen)
+                raw[rlen] = (wt[rlen] <= 0x7Fu) ? (char)wt[rlen] : '?';
+            raw[rlen] = '\0';
+        }
+        else
+        {
+            const char* t = (const char*)(unsigned long long)l;
+            for (; rlen + 1 < DLG_TEXT_MAX && t[rlen] != '\0'; ++rlen)
+                raw[rlen] = t[rlen];
+            raw[rlen] = '\0';
+        }
+        char plain[DLG_TEXT_MAX];
+        edit_extract_plain(raw, rlen, plain, DLG_TEXT_MAX);
+        edit_sync_store(hwnd, plain);
         return 1;
     }
     case WM_GETTEXT:
@@ -2095,6 +2704,45 @@ static LRESULT __stdcall EditWndProc(HANDLE hwnd, UINT msg, WPARAM w, LPARAM l)
     {
         char tmp[DLG_TEXT_MAX];
         return ctrl_text_get(hwnd, tmp, DLG_TEXT_MAX);
+    }
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HANDLE hdc = BeginPaint(hwnd, &ps);
+        char text[DLG_TEXT_MAX];
+        int tlen = ctrl_text_get(hwnd, text, DLG_TEXT_MAX);
+        if (tlen > 0)
+        {
+            int row = 0;
+            int start = 0;
+            for (int idx = 0; idx <= tlen && row < 16; ++idx)
+            {
+                if (idx == tlen || text[idx] == '\n')
+                {
+                    int seg = idx - start;
+                    if (seg > 0)
+                    {
+                        long long rv;
+                        __asm__ volatile(
+                            "mov %[text], %%r10\n\t"
+                            "mov %[len], %%r8\n\t"
+                            "mov %[col], %%r9\n\t"
+                            "int $0x80"
+                            : "=a"(rv)
+                            : "a"((long long)SYS_GDI_TEXT_OUT), "D"((long long)(unsigned long long)hdc),
+                              "S"((long long)4),
+                              "d"((long long)(4 + row * 12)), [text] "r"((long long)(unsigned long long)(text + start)),
+                              [len] "r"((long long)seg), [col] "r"((long long)0x00FFFFFF)
+                            : "r10", "r8", "r9", "rcx", "r11", "memory");
+                        (void)rv;
+                    }
+                    ++row;
+                    start = idx + 1;
+                }
+            }
+        }
+        EndPaint(hwnd, &ps);
+        return 0;
     }
     default:
         return DefWindowProcA(hwnd, msg, w, l);
@@ -2111,11 +2759,25 @@ static void dlg_ensure_ctrl_classes(void)
     user32_class_register("BUTTON", ButtonWndProc);
     user32_class_register("STATIC", StaticWndProc);
     user32_class_register("EDIT", EditWndProc);
-    /* LISTBOX, SCROLLBAR, COMBOBOX — register with DefWindowProc
-     * so CreateWindowEx succeeds even though they don't paint. */
+    user32_class_register("RICHEDIT", EditWndProc);
+    user32_class_register("RichEdit", EditWndProc);
+    user32_class_register("RichEdit20A", EditWndProc);
+    user32_class_register("RichEdit20W", EditWndProc);
+    user32_class_register("RICHEDIT50W", EditWndProc);
+    /* Common/legacy controls — register with DefWindowProc
+     * so CreateWindowEx and Child lookups succeed. */
     user32_class_register("LISTBOX", (WNDPROC)DefWindowProcA);
     user32_class_register("SCROLLBAR", (WNDPROC)DefWindowProcA);
     user32_class_register("COMBOBOX", (WNDPROC)DefWindowProcA);
+    user32_class_register("SysListView32", (WNDPROC)DefWindowProcA);
+    user32_class_register("ToolbarWindow32", (WNDPROC)DefWindowProcA);
+    user32_class_register("ReBarWindow32", (WNDPROC)DefWindowProcA);
+    user32_class_register("ComboBoxEx32", (WNDPROC)DefWindowProcA);
+    user32_class_register("SysTabControl32", (WNDPROC)DefWindowProcA);
+    user32_class_register("SysTreeView32", (WNDPROC)DefWindowProcA);
+    user32_class_register("SysHeader32", (WNDPROC)DefWindowProcA);
+    user32_class_register("msctls_progress32", (WNDPROC)DefWindowProcA);
+    user32_class_register("msctls_statusbar32", (WNDPROC)DefWindowProcA);
 }
 
 /* --- Dialog child tracking ---
@@ -2324,7 +2986,8 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
     short dlg_cy = 0;
     if (is_ex)
     {
-        /* DLGTEMPLATEEX: dlgVer(2) sig(2) helpID(4) exStyle(4) style(4) cDlgItems(2) x(2) y(2) cx(2) cy(2) = 26 bytes */
+        /* DLGTEMPLATEEX: dlgVer(2) sig(2) helpID(4) exStyle(4) style(4) cDlgItems(2)
+         * x(2) y(2) cx(2) cy(2) = 26 bytes */
         off = 8;
         exstyle = dlg_read_dword(tmpl, off);
         off += 4;
@@ -2551,9 +3214,9 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
             if (!c->in_use || !c->visible || c->parent != dlg_hwnd)
                 continue;
             /* Strip single Win32 '&' accelerator mnemonics (preserve '&&'). */
-            char clean[64];
+            char clean[DLG_TEXT_MAX];
             unsigned llen = 0;
-            for (unsigned si = 0; c->text[si] && llen < 60; ++si)
+            for (unsigned si = 0; c->text[si] && llen + 1 < DLG_TEXT_MAX; ++si)
             {
                 if (c->text[si] == '&' && c->text[si + 1] != '\0')
                 {
@@ -2602,8 +3265,38 @@ static HANDLE dlg_create_from_template(const void* tmpl_raw, HANDLE hParent, DLG
                 user32_gdi_fill_rect(dlg_hwnd, c->x - 1, c->y - 1, c->w + 2, c->h + 2, USER32_RGB(0x68, 0x72, 0x82));
                 user32_gdi_fill_rect(dlg_hwnd, c->x, c->y, c->w, c->h, USER32_RGB(0xFF, 0xFF, 0xFF));
                 if (llen > 0)
-                    user32_gdi_text_out(dlg_hwnd, c->x + 4, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
-                                        USER32_RGB(0x18, 0x1A, 0x20));
+                {
+                    if (c->h > 28)
+                    {
+                        int cols = (c->w - 8) / 8;
+                        if (cols < 8)
+                            cols = 8;
+                        unsigned start = 0;
+                        int ry = c->y + 4;
+                        while (start < llen && ry + 10 <= c->y + c->h)
+                        {
+                            while (start < llen && clean[start] == '\n')
+                            {
+                                ++start;
+                                ry += 12;
+                            }
+                            if (start >= llen || ry + 10 > c->y + c->h)
+                                break;
+                            unsigned end = start;
+                            while (end < llen && clean[end] != '\n' && (int)(end - start) < cols)
+                                ++end;
+                            user32_gdi_text_out(dlg_hwnd, c->x + 4, ry, clean + start, end - start,
+                                                USER32_RGB(0x18, 0x1A, 0x20));
+                            ry += 12;
+                            start = (end < llen && clean[end] == '\n') ? (end + 1) : end;
+                        }
+                    }
+                    else
+                    {
+                        user32_gdi_text_out(dlg_hwnd, c->x + 4, c->y + (c->h > 10 ? (c->h - 8) / 2 : 2), clean, llen,
+                                            USER32_RGB(0x18, 0x1A, 0x20));
+                    }
+                }
             }
             else if (c->kind == USER32_CHILD_KIND_PROGRESS)
             {
@@ -3304,17 +3997,16 @@ __declspec(dllexport) HANDLE LoadImageW(HANDLE h, const wchar_t16* name, UINT t,
         return LoadCursorW(h, name);
     return LoadBitmapW(h, (const wchar_t16*)name);
 }
+static HANDLE user32_load_menu_a_impl(HANDLE h, const char* name);
+static HANDLE user32_load_menu_w_impl(HANDLE h, const wchar_t16* name);
+
 __declspec(dllexport) HANDLE LoadMenuA(HANDLE h, const char* name)
 {
-    (void)h;
-    (void)name;
-    return (HANDLE)0;
+    return user32_load_menu_a_impl(h, name);
 }
 __declspec(dllexport) HANDLE LoadMenuW(HANDLE h, const wchar_t16* name)
 {
-    (void)h;
-    (void)name;
-    return (HANDLE)0;
+    return user32_load_menu_w_impl(h, name);
 }
 /* LoadStringA/W — real RT_STRING lookup through the shared `.rsrc`
  * walker.
@@ -4523,8 +5215,8 @@ __declspec(dllexport) BOOL Beep(DWORD freq, DWORD dur)
  * LoadMenu remains a stub because resource-loaded menus are out of
  * scope. */
 
-#define USER32_MENU_CAP 32
-#define USER32_MENU_ITEM_CAP 16
+#define USER32_MENU_CAP 64
+#define USER32_MENU_ITEM_CAP 32
 #define USER32_MENU_LABEL_CAP 32
 #define USER32_MENU_MAGIC 0x756E4D48u /* 'HMnu' */
 
@@ -4609,6 +5301,193 @@ static HANDLE user32_menu_alloc(unsigned is_popup)
         }
     }
     return (HANDLE)0;
+}
+
+/* Parse standard (version 0) or MENUEX (version 1) RT_MENU resource bytes
+ * into a user32 HMENU tree. Bounds-checked against `size` at every read. */
+static unsigned user32_menu_parse_std(HANDLE hmenu, const unsigned char* data, unsigned size, unsigned pos, int depth)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    if (!m || depth > 4)
+        return size;
+    while (pos + 2u <= size)
+    {
+        unsigned flags = (unsigned)duet_res_u16(data + pos);
+        pos += 2u;
+        unsigned id = 0u;
+        int is_popup = ((flags & 0x0010u /* MF_POPUP */) != 0u) ? 1 : 0;
+        if (!is_popup)
+        {
+            if (pos + 2u > size)
+                break;
+            id = (unsigned)duet_res_u16(data + pos);
+            pos += 2u;
+        }
+        char label[USER32_MENU_LABEL_CAP];
+        unsigned li = 0u;
+        while (pos + 2u <= size)
+        {
+            unsigned short ch = duet_res_u16(data + pos);
+            pos += 2u;
+            if (ch == 0u)
+                break;
+            if (li + 1u < USER32_MENU_LABEL_CAP)
+                label[li++] = (ch < 0x80u) ? (char)ch : '?';
+        }
+        label[li] = '\0';
+        HANDLE sub = (HANDLE)0;
+        if (is_popup)
+        {
+            sub = user32_menu_alloc(1);
+            if (sub)
+                pos = user32_menu_parse_std(sub, data, size, pos, depth + 1);
+            else
+                break;
+        }
+        if (m->count < USER32_MENU_ITEM_CAP)
+        {
+            struct user32_menu_item* it = &m->items[m->count++];
+            it->action_id = is_popup ? 0u : id;
+            it->flags = 0u;
+            if ((flags & (USER32_MF_GRAYED | USER32_MF_DISABLED)) != 0u)
+                it->flags |= USER32_KMENU_FLAG_DISABLED;
+            if ((flags & USER32_MF_CHECKED) != 0u)
+                it->flags |= USER32_KMENU_FLAG_CHECKED;
+            if (is_popup)
+                it->flags |= USER32_KMENU_FLAG_SUBMENU;
+            if (!is_popup && id == 0u && li == 0u)
+                it->flags |= USER32_KMENU_FLAG_SEPARATOR;
+            user32_strcpy_ascii(it->label, USER32_MENU_LABEL_CAP, label);
+            it->submenu = sub;
+        }
+        if ((flags & 0x0080u /* MF_END */) != 0u)
+            break;
+    }
+    return pos;
+}
+
+static unsigned user32_menu_parse_ex(HANDLE hmenu, const unsigned char* data, unsigned size, unsigned pos, int depth)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    if (!m || depth > 4)
+        return size;
+    while (pos + 14u <= size)
+    {
+        unsigned dtype = duet_res_u32(data + pos);
+        unsigned dstate = duet_res_u32(data + pos + 4u);
+        unsigned id = duet_res_u32(data + pos + 8u);
+        unsigned res_info = (unsigned)duet_res_u16(data + pos + 12u);
+        pos += 14u;
+        char label[USER32_MENU_LABEL_CAP];
+        unsigned li = 0u;
+        while (pos + 2u <= size)
+        {
+            unsigned short ch = duet_res_u16(data + pos);
+            pos += 2u;
+            if (ch == 0u)
+                break;
+            if (li + 1u < USER32_MENU_LABEL_CAP)
+                label[li++] = (ch < 0x80u) ? (char)ch : '?';
+        }
+        label[li] = '\0';
+        pos = (pos + 3u) & ~3u;
+        int is_popup = ((res_info & 0x0001u) != 0u) ? 1 : 0;
+        HANDLE sub = (HANDLE)0;
+        if (is_popup)
+        {
+            if (pos + 4u > size)
+                break;
+            pos += 4u; /* dwHelpId */
+            sub = user32_menu_alloc(1);
+            if (sub)
+                pos = user32_menu_parse_ex(sub, data, size, pos, depth + 1);
+            else
+                break;
+        }
+        if (m->count < USER32_MENU_ITEM_CAP)
+        {
+            struct user32_menu_item* it = &m->items[m->count++];
+            it->action_id = is_popup ? 0u : id;
+            it->flags = 0u;
+            if ((dstate & 0x0003u) != 0u)
+                it->flags |= USER32_KMENU_FLAG_DISABLED;
+            if ((dstate & 0x0008u) != 0u)
+                it->flags |= USER32_KMENU_FLAG_CHECKED;
+            if (is_popup)
+                it->flags |= USER32_KMENU_FLAG_SUBMENU;
+            if ((dtype & 0x0800u) != 0u)
+                it->flags |= USER32_KMENU_FLAG_SEPARATOR;
+            user32_strcpy_ascii(it->label, USER32_MENU_LABEL_CAP, label);
+            it->submenu = sub;
+        }
+        if ((res_info & 0x0080u) != 0u)
+            break;
+    }
+    return pos;
+}
+
+static HANDLE user32_load_menu_key(HANDLE h, const DUET_RES_KEY* key)
+{
+    DUET_RES_VIEW view;
+    if (!user32_string_view(h, &view))
+        return (HANDLE)0;
+    DUET_RES_KEY type = duet_res_key_id(DUET_RES_TYPE_MENU);
+    unsigned int rva = 0u, size = 0u;
+    if (!duet_res_find(&view, &type, key, 0u, 0, &rva, &size))
+        return (HANDLE)0;
+    const unsigned char* data = duet_res_at(&view, rva, size);
+    if (!data || size < 4u)
+        return (HANDLE)0;
+    HANDLE hmenu = user32_menu_alloc(0);
+    if (!hmenu)
+        return (HANDLE)0;
+    unsigned ver = (unsigned)duet_res_u16(data);
+    unsigned hdr = (unsigned)duet_res_u16(data + 2u);
+    unsigned pos = 4u + hdr;
+    if (ver == 0u && pos <= size)
+    {
+        (void)user32_menu_parse_std(hmenu, data, size, pos, 0);
+    }
+    else if (ver == 1u && pos + 4u <= size)
+    {
+        (void)user32_menu_parse_ex(hmenu, data, size, pos + 4u, 0);
+    }
+    return hmenu;
+}
+
+static HANDLE user32_load_menu_a_impl(HANDLE h, const char* name)
+{
+    if (!name)
+        return (HANDLE)0;
+    unsigned long long raw = (unsigned long long)name;
+    if ((raw >> 16) == 0ULL)
+    {
+        DUET_RES_KEY key = duet_res_key_id((unsigned int)raw);
+        return user32_load_menu_key(h, &key);
+    }
+    unsigned short wbuf[64];
+    unsigned n = 0u;
+    while (name[n] != '\0' && n < 64u)
+    {
+        wbuf[n] = (unsigned short)(unsigned char)name[n];
+        ++n;
+    }
+    DUET_RES_KEY key = duet_res_key_name(wbuf, n);
+    return user32_load_menu_key(h, &key);
+}
+
+static HANDLE user32_load_menu_w_impl(HANDLE h, const wchar_t16* name)
+{
+    if (!name)
+        return (HANDLE)0;
+    unsigned long long raw = (unsigned long long)name;
+    if ((raw >> 16) == 0ULL)
+    {
+        DUET_RES_KEY key = duet_res_key_id((unsigned int)raw);
+        return user32_load_menu_key(h, &key);
+    }
+    DUET_RES_KEY key = duet_res_key_name((const unsigned short*)name, duet_res_name_len((const unsigned short*)name));
+    return user32_load_menu_key(h, &key);
 }
 
 /* Per-HWND menu association. The kernel owns the window object; this
@@ -5937,5 +6816,1523 @@ __declspec(dllexport) BOOL CheckRadioButton(HANDLE hDlg, int nIDFirstButton, int
 __declspec(dllexport) BOOL DestroyIcon(HANDLE hIcon)
 {
     (void)hIcon;
+    return 1;
+}
+
+/* ------------------------------------------------------------------
+ * Batch-1 Win32 additions: redraw/wait, MENUITEMINFOW, geometry/rects,
+ * GDI-in-User32 edges, scrollbars, properties, window tree/class query,
+ * DeferWindowPos, clipboard/window-message atoms, and OEM conversion.
+ * ------------------------------------------------------------------ */
+
+static int user32_is_window_visible_local(HANDLE hwnd)
+{
+    return (GetWindowLongPtrA(hwnd, -16 /* GWL_STYLE */) & 0x10000000LL /* WS_VISIBLE */) != 0;
+}
+
+__declspec(dllexport) BOOL RedrawWindow(HANDLE hwnd, const void* lprcUpdate, HANDLE hrgnUpdate, UINT flags)
+{
+    (void)hrgnUpdate;
+    if (flags & 0x0008u /* RDW_VALIDATE */)
+        return ValidateRect(hwnd, lprcUpdate);
+    if ((flags & (0x0001u /* RDW_INVALIDATE */ | 0x0002u /* RDW_INTERNALPAINT */)) || flags == 0u)
+        return InvalidateRect(hwnd, lprcUpdate, (flags & 0x0004u /* RDW_ERASE */) ? 1 : 0);
+    return 1;
+}
+
+__declspec(dllexport) BOOL WaitMessage(void)
+{
+    struct user32_msg_wire msg;
+    long long rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_PEEK_MSG), "D"((long long)(unsigned long long)&msg), "S"(0LL), "d"(0LL)
+                     : "memory");
+    if (rv != 1)
+    {
+        user32_sleep_ms(10);
+    }
+    return 1;
+}
+
+/* --- Extended menu item API (MENUITEMINFOW, x64 = 80 bytes) --- */
+struct user32_menuiteminfo_w
+{
+    UINT cbSize;
+    UINT fMask;
+    UINT fType;
+    UINT fState;
+    UINT wID;
+    UINT _pad0;
+    HANDLE hSubMenu;
+    HANDLE hbmpChecked;
+    HANDLE hbmpUnchecked;
+    unsigned long long dwItemData;
+    wchar_t16* dwTypeData;
+    UINT cch;
+    UINT _pad1;
+    HANDLE hbmpItem;
+};
+
+#define USER32_MIIM_STATE 0x00000001u
+#define USER32_MIIM_ID 0x00000002u
+#define USER32_MIIM_SUBMENU 0x00000004u
+#define USER32_MIIM_CHECKMARKS 0x00000008u
+#define USER32_MIIM_TYPE 0x00000010u
+#define USER32_MIIM_DATA 0x00000020u
+#define USER32_MIIM_STRING 0x00000040u
+#define USER32_MIIM_BITMAP 0x00000080u
+#define USER32_MIIM_FTYPE 0x00000100u
+
+#define USER32_MFS_GRAYED 0x00000003u
+#define USER32_MFS_CHECKED 0x00000008u
+#define USER32_MFT_SEPARATOR 0x00000800u
+
+#define USER32_MENU_EXTRA_CAP 128
+struct user32_menu_extra
+{
+    HANDLE menu;
+    UINT id;
+    unsigned long long item_data;
+    HANDLE hbmp_checked;
+    HANDLE hbmp_unchecked;
+    HANDLE hbmp_item;
+    int in_use;
+};
+static struct user32_menu_extra s_menu_extras[USER32_MENU_EXTRA_CAP];
+
+static struct user32_menu_extra* user32_menu_extra_slot(HANDLE menu, UINT id, int create)
+{
+    int empty = -1;
+    for (int i = 0; i < USER32_MENU_EXTRA_CAP; ++i)
+    {
+        if (s_menu_extras[i].in_use && s_menu_extras[i].menu == menu && s_menu_extras[i].id == id)
+            return &s_menu_extras[i];
+        if (empty < 0 && !s_menu_extras[i].in_use)
+            empty = i;
+    }
+    if (!create || empty < 0)
+        return (struct user32_menu_extra*)0;
+    s_menu_extras[empty].in_use = 1;
+    s_menu_extras[empty].menu = menu;
+    s_menu_extras[empty].id = id;
+    s_menu_extras[empty].item_data = 0;
+    s_menu_extras[empty].hbmp_checked = 0;
+    s_menu_extras[empty].hbmp_unchecked = 0;
+    s_menu_extras[empty].hbmp_item = 0;
+    return &s_menu_extras[empty];
+}
+
+static int user32_menu_find_idx(const struct user32_menu* m, UINT item, BOOL by_pos)
+{
+    if (!m)
+        return -1;
+    if (by_pos)
+        return (item < m->count) ? (int)item : -1;
+    for (unsigned i = 0; i < m->count; ++i)
+    {
+        if (m->items[i].action_id == item)
+            return (int)i;
+    }
+    return -1;
+}
+
+static void user32_menu_apply_mii(HANDLE hmenu, struct user32_menu_item* it, const struct user32_menuiteminfo_w* mii,
+                                  int is_insert)
+{
+    if (is_insert)
+    {
+        it->action_id = 0;
+        it->flags = 0;
+        it->submenu = 0;
+        it->label[0] = '\0';
+    }
+    if (mii->fMask & USER32_MIIM_ID)
+        it->action_id = mii->wID;
+    if (mii->fMask & USER32_MIIM_SUBMENU)
+    {
+        it->submenu = mii->hSubMenu;
+        if (mii->hSubMenu)
+            it->flags |= USER32_KMENU_FLAG_SUBMENU;
+        else
+            it->flags &= ~USER32_KMENU_FLAG_SUBMENU;
+    }
+    if (mii->fMask & (USER32_MIIM_TYPE | USER32_MIIM_FTYPE))
+    {
+        if (mii->fType & USER32_MFT_SEPARATOR)
+            it->flags |= USER32_KMENU_FLAG_SEPARATOR;
+        else
+            it->flags &= ~USER32_KMENU_FLAG_SEPARATOR;
+    }
+    if (mii->fMask & USER32_MIIM_STATE)
+    {
+        if (mii->fState & USER32_MFS_GRAYED)
+            it->flags |= USER32_KMENU_FLAG_DISABLED;
+        else
+            it->flags &= ~USER32_KMENU_FLAG_DISABLED;
+        if (mii->fState & USER32_MFS_CHECKED)
+            it->flags |= USER32_KMENU_FLAG_CHECKED;
+        else
+            it->flags &= ~USER32_KMENU_FLAG_CHECKED;
+    }
+    if ((mii->fMask & (USER32_MIIM_STRING | USER32_MIIM_TYPE)) && !(mii->fType & USER32_MFT_SEPARATOR))
+    {
+        if (mii->dwTypeData)
+            win32_w_to_ascii(mii->dwTypeData, it->label, USER32_MENU_LABEL_CAP);
+        else
+            it->label[0] = '\0';
+    }
+    if (mii->fMask & (USER32_MIIM_DATA | USER32_MIIM_CHECKMARKS | USER32_MIIM_BITMAP))
+    {
+        struct user32_menu_extra* ex = user32_menu_extra_slot(hmenu, it->action_id, 1);
+        if (ex)
+        {
+            if (mii->fMask & USER32_MIIM_DATA)
+                ex->item_data = mii->dwItemData;
+            if (mii->fMask & USER32_MIIM_CHECKMARKS)
+            {
+                ex->hbmp_checked = mii->hbmpChecked;
+                ex->hbmp_unchecked = mii->hbmpUnchecked;
+            }
+            if (mii->fMask & USER32_MIIM_BITMAP)
+                ex->hbmp_item = mii->hbmpItem;
+        }
+    }
+}
+
+__declspec(dllexport) BOOL InsertMenuItemW(HANDLE hmenu, UINT item, BOOL fByPosition, const void* lpmii)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    const struct user32_menuiteminfo_w* mii = (const struct user32_menuiteminfo_w*)lpmii;
+    if (!m || !mii || mii->cbSize < 48 || m->count >= USER32_MENU_ITEM_CAP)
+        return 0;
+    unsigned pos = m->count;
+    if (fByPosition)
+    {
+        pos = (item <= m->count) ? item : m->count;
+    }
+    else
+    {
+        int found = user32_menu_find_idx(m, item, 0);
+        if (found >= 0)
+            pos = (unsigned)found;
+    }
+    for (unsigned j = m->count; j > pos; --j)
+        m->items[j] = m->items[j - 1];
+    ++m->count;
+    user32_menu_apply_mii(hmenu, &m->items[pos], mii, 1);
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetMenuItemInfoW(HANDLE hmenu, UINT item, BOOL fByPosition, void* lpmii)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    struct user32_menuiteminfo_w* mii = (struct user32_menuiteminfo_w*)lpmii;
+    if (!m || !mii || mii->cbSize < 48)
+        return 0;
+    int idx = user32_menu_find_idx(m, item, fByPosition);
+    if (idx < 0)
+        return 0;
+    const struct user32_menu_item* it = &m->items[idx];
+    const struct user32_menu_extra* ex = user32_menu_extra_slot(hmenu, it->action_id, 0);
+    if (mii->fMask & (USER32_MIIM_TYPE | USER32_MIIM_FTYPE))
+        mii->fType = (it->flags & USER32_KMENU_FLAG_SEPARATOR) ? USER32_MFT_SEPARATOR : 0u;
+    if (mii->fMask & USER32_MIIM_STATE)
+    {
+        mii->fState = 0u;
+        if (it->flags & USER32_KMENU_FLAG_DISABLED)
+            mii->fState |= USER32_MFS_GRAYED;
+        if (it->flags & USER32_KMENU_FLAG_CHECKED)
+            mii->fState |= USER32_MFS_CHECKED;
+    }
+    if (mii->fMask & USER32_MIIM_ID)
+        mii->wID = it->action_id;
+    if (mii->fMask & USER32_MIIM_SUBMENU)
+        mii->hSubMenu = it->submenu;
+    if (mii->fMask & USER32_MIIM_CHECKMARKS)
+    {
+        mii->hbmpChecked = ex ? ex->hbmp_checked : 0;
+        mii->hbmpUnchecked = ex ? ex->hbmp_unchecked : 0;
+    }
+    if (mii->fMask & USER32_MIIM_DATA)
+        mii->dwItemData = ex ? ex->item_data : 0;
+    if ((mii->fMask & USER32_MIIM_BITMAP) && mii->cbSize >= 80)
+        mii->hbmpItem = ex ? ex->hbmp_item : 0;
+    if (mii->fMask & (USER32_MIIM_STRING | USER32_MIIM_TYPE))
+    {
+        UINT slen = 0;
+        while (it->label[slen] && slen < USER32_MENU_LABEL_CAP)
+            ++slen;
+        if (!mii->dwTypeData)
+        {
+            mii->cch = slen;
+        }
+        else if (mii->cch > 0)
+        {
+            UINT n = (slen < mii->cch - 1) ? slen : (mii->cch - 1);
+            for (UINT k = 0; k < n; ++k)
+                mii->dwTypeData[k] = (wchar_t16)(unsigned char)it->label[k];
+            mii->dwTypeData[n] = 0;
+            mii->cch = n;
+        }
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetMenuItemInfoW(HANDLE hmenu, UINT item, BOOL fByPosition, const void* lpmii)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    const struct user32_menuiteminfo_w* mii = (const struct user32_menuiteminfo_w*)lpmii;
+    if (!m || !mii || mii->cbSize < 48)
+        return 0;
+    int idx = user32_menu_find_idx(m, item, fByPosition);
+    if (idx < 0)
+        return 0;
+    user32_menu_apply_mii(hmenu, &m->items[idx], mii, 0);
+    return 1;
+}
+
+__declspec(dllexport) BOOL CheckMenuRadioItem(HANDLE hmenu, UINT first, UINT last, UINT check, UINT flags)
+{
+    struct user32_menu* m = user32_menu_resolve(hmenu);
+    if (!m)
+        return 0;
+    const unsigned by_pos = (flags & 0x400u) != 0;
+    for (unsigned i = 0; i < m->count; ++i)
+    {
+        const unsigned key = by_pos ? i : m->items[i].action_id;
+        if (key >= first && key <= last)
+        {
+            if (key == check)
+                m->items[i].flags |= USER32_KMENU_FLAG_CHECKED;
+            else
+                m->items[i].flags &= ~USER32_KMENU_FLAG_CHECKED;
+        }
+    }
+    return 1;
+}
+
+/* --- Point / Child / Ancestor / Enumeration / Class / Prop --- */
+
+static int user32_client_origin_screen(HANDLE hwnd, int* ox, int* oy)
+{
+    int acc_x = 0;
+    int acc_y = 0;
+    HANDLE cur = hwnd;
+    for (int hop = 0; hop < 32 && cur; ++hop)
+    {
+        int cslot = user32_child_slot(cur);
+        if (cslot >= 0)
+        {
+            acc_x += s_child_ctrls[cslot].x;
+            acc_y += s_child_ctrls[cslot].y;
+            cur = s_child_ctrls[cslot].parent;
+            continue;
+        }
+        int rect[4] = {0, 0, 0, 0};
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_WIN_GET_RECT), "D"((long long)(unsigned long long)cur), "S"(0LL),
+                           "d"((long long)(unsigned long long)rect)
+                         : "memory");
+        if (!rv)
+            return 0;
+        *ox = rect[0] + 2 + acc_x;
+        *oy = rect[1] + 24 + acc_y;
+        return 1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) HANDLE ChildWindowFromPointEx(HANDLE hwndParent, user32_POINT pt, UINT flags)
+{
+    if (!hwndParent || !IsWindow(hwndParent))
+        return 0;
+    for (int i = 0; i < USER32_CHILD_MAX; ++i)
+    {
+        if (!s_child_ctrls[i].in_use || s_child_ctrls[i].parent != hwndParent)
+            continue;
+        if ((flags & 0x0001u /* CWP_SKIPINVISIBLE */) && !s_child_ctrls[i].visible)
+            continue;
+        if ((flags & 0x0002u /* CWP_SKIPDISABLED */) && (s_child_ctrls[i].style & 0x08000000u))
+            continue;
+        if (pt.x >= s_child_ctrls[i].x && pt.x < s_child_ctrls[i].x + s_child_ctrls[i].w &&
+            pt.y >= s_child_ctrls[i].y && pt.y < s_child_ctrls[i].y + s_child_ctrls[i].h)
+        {
+            return (HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)i);
+        }
+    }
+    return hwndParent;
+}
+
+__declspec(dllexport) HANDLE ChildWindowFromPoint(HANDLE hwndParent, user32_POINT pt)
+{
+    return ChildWindowFromPointEx(hwndParent, pt, 0);
+}
+
+__declspec(dllexport) HANDLE WindowFromPoint(user32_POINT pt)
+{
+    unsigned long long buf[32];
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)SYS_WIN_ENUM), "D"((long long)(unsigned long long)buf),
+                       "S"((long long)(sizeof(buf) / sizeof(buf[0])))
+                     : "memory");
+    const unsigned n = (unsigned)rv;
+    HANDLE match = 0;
+    for (unsigned i = 0; i < n; ++i)
+    {
+        HANDLE h = (HANDLE)buf[i];
+        int rect[4] = {0, 0, 0, 0};
+        if (!GetWindowRect(h, rect))
+            continue;
+        if (!user32_is_window_visible_local(h))
+            continue;
+        if (pt.x >= rect[0] && pt.x < rect[2] && pt.y >= rect[1] && pt.y < rect[3])
+        {
+            match = h;
+            break;
+        }
+    }
+    if (!match)
+        return 0;
+    int ox = 0, oy = 0;
+    if (user32_client_origin_screen(match, &ox, &oy))
+    {
+        user32_POINT cpt;
+        cpt.x = pt.x - ox;
+        cpt.y = pt.y - oy;
+        return ChildWindowFromPointEx(match, cpt, 0x0001u);
+    }
+    return match;
+}
+
+/* WINDOWPLACEMENT (44B on x64): length@0, flags@4, showCmd@8,
+ * ptMinPosition@12, ptMaxPosition@20, rcNormalPosition@28. */
+struct user32_windowplacement
+{
+    UINT length;
+    UINT flags;
+    UINT showCmd;
+    int ptMinX;
+    int ptMinY;
+    int ptMaxX;
+    int ptMaxY;
+    int rcLeft;
+    int rcTop;
+    int rcRight;
+    int rcBottom;
+};
+
+__declspec(dllexport) BOOL GetWindowPlacement(HANDLE hwnd, void* lpwndpl)
+{
+    struct user32_windowplacement* wp = (struct user32_windowplacement*)lpwndpl;
+    int rect[4] = {0, 0, 0, 0};
+    if (!hwnd || !wp || !GetWindowRect(hwnd, rect))
+        return 0;
+    wp->length = (UINT)sizeof(*wp);
+    wp->flags = 0;
+    wp->showCmd = user32_is_window_visible_local(hwnd) ? 1u : 0u;
+    wp->ptMinX = 0;
+    wp->ptMinY = 0;
+    wp->ptMaxX = 0;
+    wp->ptMaxY = 0;
+    wp->rcLeft = rect[0];
+    wp->rcTop = rect[1];
+    wp->rcRight = rect[2];
+    wp->rcBottom = rect[3];
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetWindowPlacement(HANDLE hwnd, const void* lpwndpl)
+{
+    const struct user32_windowplacement* wp = (const struct user32_windowplacement*)lpwndpl;
+    if (!hwnd || !wp || wp->length < sizeof(*wp) || !IsWindow(hwnd))
+        return 0;
+    int w = wp->rcRight - wp->rcLeft;
+    int h = wp->rcBottom - wp->rcTop;
+    if (w > 0 && h > 0)
+        (void)SetWindowPos(hwnd, 0, wp->rcLeft, wp->rcTop, w, h, 0x0004u /* SWP_NOZORDER */ | 0x0010u);
+    (void)ShowWindow(hwnd, (int)wp->showCmd);
+    return 1;
+}
+
+__declspec(dllexport) long GetDialogBaseUnits(void)
+{
+    return (long)((16 << 16) | 8);
+}
+
+#define USER32_ATOM_STR_CAP 64
+struct user32_atom_str
+{
+    UINT atom;
+    char text[64];
+    int in_use;
+};
+static struct user32_atom_str s_clip_msgs[USER32_ATOM_STR_CAP];
+static UINT s_next_clip_msg_atom = 0xC000u;
+
+static UINT user32_register_string_atom(const wchar_t16* str)
+{
+    if (!str || !str[0])
+        return 0;
+    char ascii[64];
+    win32_w_to_ascii(str, ascii, sizeof(ascii));
+    if (!ascii[0])
+        return 0;
+    for (int i = 0; i < USER32_ATOM_STR_CAP; ++i)
+    {
+        if (s_clip_msgs[i].in_use && user32_strieq(s_clip_msgs[i].text, ascii, 64))
+            return s_clip_msgs[i].atom;
+    }
+    for (int i = 0; i < USER32_ATOM_STR_CAP; ++i)
+    {
+        if (!s_clip_msgs[i].in_use)
+        {
+            if (s_next_clip_msg_atom > 0xFFFFu)
+                return 0;
+            s_clip_msgs[i].in_use = 1;
+            s_clip_msgs[i].atom = s_next_clip_msg_atom++;
+            user32_strcpy_ascii(s_clip_msgs[i].text, 64, ascii);
+            return s_clip_msgs[i].atom;
+        }
+    }
+    return 0;
+}
+
+__declspec(dllexport) UINT RegisterClipboardFormatW(const wchar_t16* lpszFormat)
+{
+    return user32_register_string_atom(lpszFormat);
+}
+
+__declspec(dllexport) UINT RegisterWindowMessageW(const wchar_t16* lpString)
+{
+    return user32_register_string_atom(lpString);
+}
+
+/* --- Rect math & User32 frame drawing --- */
+
+__declspec(dllexport) BOOL InflateRect(int* lprc, int dx, int dy)
+{
+    if (!lprc)
+        return 0;
+    lprc[0] -= dx;
+    lprc[1] -= dy;
+    lprc[2] += dx;
+    lprc[3] += dy;
+    return 1;
+}
+
+__declspec(dllexport) BOOL OffsetRect(int* lprc, int dx, int dy)
+{
+    if (!lprc)
+        return 0;
+    lprc[0] += dx;
+    lprc[1] += dy;
+    lprc[2] += dx;
+    lprc[3] += dy;
+    return 1;
+}
+
+__declspec(dllexport) BOOL IntersectRect(int* lprcDst, const int* lprcSrc1, const int* lprcSrc2)
+{
+    if (!lprcDst || !lprcSrc1 || !lprcSrc2)
+        return 0;
+    int l = (lprcSrc1[0] > lprcSrc2[0]) ? lprcSrc1[0] : lprcSrc2[0];
+    int t = (lprcSrc1[1] > lprcSrc2[1]) ? lprcSrc1[1] : lprcSrc2[1];
+    int r = (lprcSrc1[2] < lprcSrc2[2]) ? lprcSrc1[2] : lprcSrc2[2];
+    int b = (lprcSrc1[3] < lprcSrc2[3]) ? lprcSrc1[3] : lprcSrc2[3];
+    if (l >= r || t >= b)
+    {
+        lprcDst[0] = 0;
+        lprcDst[1] = 0;
+        lprcDst[2] = 0;
+        lprcDst[3] = 0;
+        return 0;
+    }
+    lprcDst[0] = l;
+    lprcDst[1] = t;
+    lprcDst[2] = r;
+    lprcDst[3] = b;
+    return 1;
+}
+
+__declspec(dllexport) BOOL UnionRect(int* lprcDst, const int* lprcSrc1, const int* lprcSrc2)
+{
+    if (!lprcDst || !lprcSrc1 || !lprcSrc2)
+        return 0;
+    int e1 = (lprcSrc1[0] >= lprcSrc1[2] || lprcSrc1[1] >= lprcSrc1[3]);
+    int e2 = (lprcSrc2[0] >= lprcSrc2[2] || lprcSrc2[1] >= lprcSrc2[3]);
+    if (e1 && e2)
+    {
+        lprcDst[0] = 0;
+        lprcDst[1] = 0;
+        lprcDst[2] = 0;
+        lprcDst[3] = 0;
+        return 0;
+    }
+    if (e1)
+    {
+        for (int i = 0; i < 4; ++i)
+            lprcDst[i] = lprcSrc2[i];
+        return 1;
+    }
+    if (e2)
+    {
+        for (int i = 0; i < 4; ++i)
+            lprcDst[i] = lprcSrc1[i];
+        return 1;
+    }
+    lprcDst[0] = (lprcSrc1[0] < lprcSrc2[0]) ? lprcSrc1[0] : lprcSrc2[0];
+    lprcDst[1] = (lprcSrc1[1] < lprcSrc2[1]) ? lprcSrc1[1] : lprcSrc2[1];
+    lprcDst[2] = (lprcSrc1[2] > lprcSrc2[2]) ? lprcSrc1[2] : lprcSrc2[2];
+    lprcDst[3] = (lprcSrc1[3] > lprcSrc2[3]) ? lprcSrc1[3] : lprcSrc2[3];
+    return 1;
+}
+
+__declspec(dllexport) BOOL PtInRect(const int* lprc, user32_POINT pt)
+{
+    if (!lprc)
+        return 0;
+    return (pt.x >= lprc[0] && pt.x < lprc[2] && pt.y >= lprc[1] && pt.y < lprc[3]) ? 1 : 0;
+}
+
+static void user32_draw_rect_border(HANDLE hdc, int l, int t, int r, int b, unsigned tl_color, unsigned br_color)
+{
+    if (r <= l || b <= t)
+        return;
+    user32_gdi_fill_rect(hdc, l, t, r - l, 1, tl_color);
+    user32_gdi_fill_rect(hdc, l, t, 1, b - t, tl_color);
+    user32_gdi_fill_rect(hdc, l, b - 1, r - l, 1, br_color);
+    user32_gdi_fill_rect(hdc, r - 1, t, 1, b - t, br_color);
+}
+
+__declspec(dllexport) BOOL DrawEdge(HANDLE hdc, int* qrc, UINT edge, UINT grfFlags)
+{
+    (void)grfFlags;
+    if (!hdc || !qrc)
+        return 0;
+    const unsigned sunken = (edge & 0x0002u /* BDR_SUNKENOUTER */) != 0;
+    const unsigned hi = (unsigned)GetSysColor(20);
+    const unsigned sh = (unsigned)GetSysColor(16);
+    user32_draw_rect_border(hdc, qrc[0], qrc[1], qrc[2], qrc[3], sunken ? sh : hi, sunken ? hi : sh);
+    return 1;
+}
+
+__declspec(dllexport) BOOL DrawFrameControl(HANDLE hdc, int* lprc, UINT uType, UINT uState)
+{
+    (void)uType;
+    if (!hdc || !lprc || lprc[2] <= lprc[0] || lprc[3] <= lprc[1])
+        return 0;
+    const unsigned face = (unsigned)GetSysColor(15);
+    user32_gdi_fill_rect(hdc, lprc[0], lprc[1], lprc[2] - lprc[0], lprc[3] - lprc[1], face);
+    return DrawEdge(hdc, lprc, (uState & 0x0200u /* DFCS_PUSHED */) ? 0x0002u : 0x0001u, 0x000Fu);
+}
+
+__declspec(dllexport) BOOL DrawFocusRect(HANDLE hdc, const int* lprc)
+{
+    if (!hdc || !lprc)
+        return 0;
+    const unsigned col = (unsigned)GetSysColor(16);
+    user32_draw_rect_border(hdc, lprc[0], lprc[1], lprc[2], lprc[3], col, col);
+    return 1;
+}
+
+/* --- Scrollbar info --- */
+struct user32_scrollinfo
+{
+    UINT cbSize;
+    UINT fMask;
+    int nMin;
+    int nMax;
+    UINT nPage;
+    int nPos;
+    int nTrackPos;
+};
+
+#define USER32_SCROLL_CAP 64
+struct user32_scroll_rec
+{
+    HANDLE hwnd;
+    int nBar;
+    struct user32_scrollinfo si;
+    int in_use;
+};
+static struct user32_scroll_rec s_scrolls[USER32_SCROLL_CAP];
+
+static struct user32_scroll_rec* user32_scroll_slot(HANDLE hwnd, int nBar, int create)
+{
+    int empty = -1;
+    for (int i = 0; i < USER32_SCROLL_CAP; ++i)
+    {
+        if (s_scrolls[i].in_use && s_scrolls[i].hwnd == hwnd && s_scrolls[i].nBar == nBar)
+            return &s_scrolls[i];
+        if (empty < 0 && !s_scrolls[i].in_use)
+            empty = i;
+    }
+    if (!create || empty < 0)
+        return (struct user32_scroll_rec*)0;
+    s_scrolls[empty].in_use = 1;
+    s_scrolls[empty].hwnd = hwnd;
+    s_scrolls[empty].nBar = nBar;
+    s_scrolls[empty].si.cbSize = (UINT)sizeof(struct user32_scrollinfo);
+    s_scrolls[empty].si.fMask = 0;
+    s_scrolls[empty].si.nMin = 0;
+    s_scrolls[empty].si.nMax = 100;
+    s_scrolls[empty].si.nPage = 0;
+    s_scrolls[empty].si.nPos = 0;
+    s_scrolls[empty].si.nTrackPos = 0;
+    return &s_scrolls[empty];
+}
+
+__declspec(dllexport) BOOL GetScrollInfo(HANDLE hwnd, int nBar, void* lpsi)
+{
+    struct user32_scrollinfo* dst = (struct user32_scrollinfo*)lpsi;
+    if (!hwnd || !dst || dst->cbSize < sizeof(*dst))
+        return 0;
+    const struct user32_scroll_rec* rec = user32_scroll_slot(hwnd, nBar, 0);
+    struct user32_scrollinfo fallback = {(UINT)sizeof(fallback), 0, 0, 100, 0, 0, 0};
+    const struct user32_scrollinfo* src = rec ? &rec->si : &fallback;
+    if (dst->fMask & 0x01u /* SIF_RANGE */)
+    {
+        dst->nMin = src->nMin;
+        dst->nMax = src->nMax;
+    }
+    if (dst->fMask & 0x02u /* SIF_PAGE */)
+        dst->nPage = src->nPage;
+    if (dst->fMask & 0x04u /* SIF_POS */)
+        dst->nPos = src->nPos;
+    if (dst->fMask & 0x10u /* SIF_TRACKPOS */)
+        dst->nTrackPos = src->nTrackPos;
+    return 1;
+}
+
+__declspec(dllexport) int SetScrollInfo(HANDLE hwnd, int nBar, const void* lpsi, BOOL redraw)
+{
+    const struct user32_scrollinfo* src = (const struct user32_scrollinfo*)lpsi;
+    if (!hwnd || !src || src->cbSize < sizeof(*src))
+        return 0;
+    struct user32_scroll_rec* rec = user32_scroll_slot(hwnd, nBar, 1);
+    if (!rec)
+        return 0;
+    if (src->fMask & 0x01u)
+    {
+        rec->si.nMin = src->nMin;
+        rec->si.nMax = src->nMax;
+    }
+    if (src->fMask & 0x02u)
+        rec->si.nPage = src->nPage;
+    if (src->fMask & 0x04u)
+        rec->si.nPos = src->nPos;
+    if (rec->si.nPos < rec->si.nMin)
+        rec->si.nPos = rec->si.nMin;
+    if (rec->si.nPos > rec->si.nMax)
+        rec->si.nPos = rec->si.nMax;
+    rec->si.nTrackPos = rec->si.nPos;
+    if (redraw)
+        (void)InvalidateRect(hwnd, 0, 0);
+    return rec->si.nPos;
+}
+
+__declspec(dllexport) int ScrollWindowEx(HANDLE hwnd, int dx, int dy, const void* prcScroll, const void* prcClip,
+                                         HANDLE hrgnUpdate, void* prcUpdate, UINT flags)
+{
+    (void)dx;
+    (void)dy;
+    (void)prcScroll;
+    (void)prcClip;
+    (void)hrgnUpdate;
+    if (prcUpdate)
+        (void)GetClientRect(hwnd, prcUpdate);
+    if (flags & 0x0002u /* SW_INVALIDATE */)
+        (void)InvalidateRect(hwnd, 0, (flags & 0x0004u /* SW_ERASE */) ? 1 : 0);
+    return 2; /* SIMPLEREGION */
+}
+
+__declspec(dllexport) int GetUpdateRgn(HANDLE hwnd, HANDLE hrgn, BOOL bErase)
+{
+    (void)hrgn;
+    (void)bErase;
+    if (!hwnd || !IsWindow(hwnd))
+        return 0; /* ERROR */
+    return 1;     /* NULLREGION */
+}
+
+__declspec(dllexport) BOOL InvalidateRgn(HANDLE hwnd, HANDLE hrgn, BOOL bErase)
+{
+    (void)hrgn;
+    return InvalidateRect(hwnd, 0, bErase);
+}
+
+/* --- Window class / ancestor / child / coordinate / defer / prop queries --- */
+
+__declspec(dllexport) unsigned long long GetClassLongPtrW(HANDLE hwnd, int index)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return 0;
+    if (index == -24 /* GCLP_WNDPROC */)
+        return (unsigned long long)user32_wndproc_for_window(hwnd);
+    if (index == -26 /* GCL_STYLE */)
+        return 0x0003u; /* CS_VREDRAW | CS_HREDRAW */
+    return 0;
+}
+
+__declspec(dllexport) DWORD GetClassLongW(HANDLE hwnd, int index)
+{
+    return (DWORD)GetClassLongPtrW(hwnd, index);
+}
+
+__declspec(dllexport) HANDLE GetAncestor(HANDLE hwnd, UINT gaFlags)
+{
+    if (!hwnd || !IsWindow(hwnd))
+        return 0;
+    if (gaFlags == 1u /* GA_PARENT */)
+        return GetParent(hwnd);
+    if (gaFlags == 2u /* GA_ROOT */ || gaFlags == 3u /* GA_ROOTOWNER */)
+    {
+        HANDLE cur = hwnd;
+        for (int hop = 0; hop < 32; ++hop)
+        {
+            HANDLE p = GetParent(cur);
+            if (!p)
+                break;
+            cur = p;
+        }
+        return cur;
+    }
+    return 0;
+}
+
+__declspec(dllexport) int GetClassNameW(HANDLE hwnd, wchar_t16* lpClassName, int nMaxCount)
+{
+    if (!hwnd || !lpClassName || nMaxCount <= 0)
+        return 0;
+    const char* name = (const char*)0;
+    int cslot = user32_child_slot(hwnd);
+    if (cslot >= 0)
+    {
+        name = s_child_ctrls[cslot].cls_name[0] ? s_child_ctrls[cslot].cls_name : "Control";
+    }
+    else
+    {
+        if (!IsWindow(hwnd))
+            return 0;
+        for (int i = 0; i < USER32_WIN_CLASS_CAP; ++i)
+        {
+            if (s_win_classes[i].hwnd == hwnd && s_win_classes[i].name[0])
+            {
+                name = s_win_classes[i].name;
+                break;
+            }
+        }
+        if (!name)
+            name = "Window";
+    }
+    int n = 0;
+    while (name[n] && n + 1 < nMaxCount)
+    {
+        lpClassName[n] = (wchar_t16)(unsigned char)name[n];
+        ++n;
+    }
+    lpClassName[n] = 0;
+    return n;
+}
+
+__declspec(dllexport) BOOL EnumChildWindows(HANDLE hWndParent, WNDENUMPROC lpEnumFunc, LPARAM lParam)
+{
+    if (!lpEnumFunc)
+        return 0;
+    for (int i = 0; i < USER32_CHILD_MAX; ++i)
+    {
+        if (!s_child_ctrls[i].in_use)
+            continue;
+        if (hWndParent != 0 && s_child_ctrls[i].parent != hWndParent)
+            continue;
+        HANDLE ch = (HANDLE)(unsigned long long)(USER32_CHILD_HANDLE_BASE + (unsigned long long)i);
+        if (!lpEnumFunc(ch, lParam))
+            return 1;
+    }
+    if (hWndParent != 0)
+    {
+        unsigned long long buf[32];
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_WIN_ENUM), "D"((long long)(unsigned long long)buf),
+                           "S"((long long)(sizeof(buf) / sizeof(buf[0])))
+                         : "memory");
+        const unsigned n = (unsigned)rv;
+        for (unsigned i = 0; i < n; ++i)
+        {
+            HANDLE h = (HANDLE)buf[i];
+            if (GetParent(h) == hWndParent)
+            {
+                if (!lpEnumFunc(h, lParam))
+                    break;
+            }
+        }
+    }
+    return 1;
+}
+
+__declspec(dllexport) int MapWindowPoints(HANDLE hWndFrom, HANDLE hWndTo, void* lpPoints, UINT cPoints)
+{
+    if (!lpPoints)
+        return 0;
+    int from_x = 0, from_y = 0, to_x = 0, to_y = 0;
+    if (hWndFrom && !user32_client_origin_screen(hWndFrom, &from_x, &from_y))
+        return 0;
+    if (hWndTo && !user32_client_origin_screen(hWndTo, &to_x, &to_y))
+        return 0;
+    const int dx = from_x - to_x;
+    const int dy = from_y - to_y;
+    user32_POINT* pts = (user32_POINT*)lpPoints;
+    for (UINT i = 0; i < cPoints; ++i)
+    {
+        pts[i].x += dx;
+        pts[i].y += dy;
+    }
+    return (int)((((unsigned int)dy & 0xFFFFu) << 16) | ((unsigned int)dx & 0xFFFFu));
+}
+
+__declspec(dllexport) HANDLE BeginDeferWindowPos(int nNumWindows)
+{
+    (void)nNumWindows;
+    return (HANDLE)(unsigned long long)0xDEF00001ULL;
+}
+
+__declspec(dllexport) HANDLE DeferWindowPos(HANDLE hWinPosInfo, HANDLE hWnd, HANDLE hWndInsertAfter, int x, int y,
+                                            int cx, int cy, UINT uFlags)
+{
+    if (!hWinPosInfo)
+        return 0;
+    (void)SetWindowPos(hWnd, hWndInsertAfter, x, y, cx, cy, uFlags);
+    return hWinPosInfo;
+}
+
+__declspec(dllexport) BOOL EndDeferWindowPos(HANDLE hWinPosInfo)
+{
+    return hWinPosInfo ? 1 : 0;
+}
+
+#define USER32_PROP_CAP 64
+struct user32_prop_entry
+{
+    HANDLE hwnd;
+    unsigned long long atom;
+    char key[48];
+    HANDLE data;
+    int in_use;
+};
+static struct user32_prop_entry s_props[USER32_PROP_CAP];
+
+static int user32_prop_match(const struct user32_prop_entry* e, HANDLE hwnd, const wchar_t16* lpString)
+{
+    if (!e->in_use || e->hwnd != hwnd)
+        return 0;
+    unsigned long long raw = (unsigned long long)lpString;
+    if ((raw >> 16) == 0)
+        return e->atom == raw;
+    char ascii[48];
+    win32_w_to_ascii(lpString, ascii, sizeof(ascii));
+    return e->atom == 0 && user32_strieq(e->key, ascii, sizeof(e->key));
+}
+
+__declspec(dllexport) HANDLE GetPropW(HANDLE hwnd, const wchar_t16* lpString)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    for (int i = 0; i < USER32_PROP_CAP; ++i)
+    {
+        if (user32_prop_match(&s_props[i], hwnd, lpString))
+            return s_props[i].data;
+    }
+    return 0;
+}
+
+__declspec(dllexport) BOOL SetPropW(HANDLE hwnd, const wchar_t16* lpString, HANDLE hData)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    int empty = -1;
+    for (int i = 0; i < USER32_PROP_CAP; ++i)
+    {
+        if (user32_prop_match(&s_props[i], hwnd, lpString))
+        {
+            s_props[i].data = hData;
+            return 1;
+        }
+        if (empty < 0 && !s_props[i].in_use)
+            empty = i;
+    }
+    if (empty < 0)
+        return 0;
+    unsigned long long raw = (unsigned long long)lpString;
+    s_props[empty].in_use = 1;
+    s_props[empty].hwnd = hwnd;
+    s_props[empty].data = hData;
+    if ((raw >> 16) == 0)
+    {
+        s_props[empty].atom = raw;
+        s_props[empty].key[0] = '\0';
+    }
+    else
+    {
+        s_props[empty].atom = 0;
+        win32_w_to_ascii(lpString, s_props[empty].key, sizeof(s_props[empty].key));
+    }
+    return 1;
+}
+
+/* --- OEM / ANSI string helpers + ExitWindowsEx --- */
+
+__declspec(dllexport) BOOL OemToCharBuffA(const char* lpszSrc, char* lpszDst, DWORD cchDstLength)
+{
+    if (!lpszSrc || !lpszDst)
+        return 0;
+    if (lpszDst != lpszSrc)
+    {
+        for (DWORD i = 0; i < cchDstLength; ++i)
+            lpszDst[i] = lpszSrc[i];
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL OemToCharA(const char* pSrc, char* pDst)
+{
+    if (!pSrc || !pDst)
+        return 0;
+    DWORD i = 0;
+    while (pSrc[i])
+    {
+        pDst[i] = pSrc[i];
+        ++i;
+    }
+    pDst[i] = '\0';
+    return 1;
+}
+
+__declspec(dllexport) BOOL OemToCharBuffW(const char* lpszSrc, wchar_t16* lpszDst, DWORD cchDstLength)
+{
+    if (!lpszSrc || !lpszDst)
+        return 0;
+    for (DWORD i = 0; i < cchDstLength; ++i)
+        lpszDst[i] = (wchar_t16)(unsigned char)lpszSrc[i];
+    return 1;
+}
+
+__declspec(dllexport) BOOL CharToOemBuffA(const char* lpszSrc, char* lpszDst, DWORD cchDstLength)
+{
+    return OemToCharBuffA(lpszSrc, lpszDst, cchDstLength);
+}
+
+__declspec(dllexport) BOOL CharToOemA(const char* pSrc, char* pDst)
+{
+    return OemToCharA(pSrc, pDst);
+}
+
+__declspec(dllexport) BOOL CharToOemBuffW(const wchar_t16* lpszSrc, char* lpszDst, DWORD cchDstLength)
+{
+    if (!lpszSrc || !lpszDst)
+        return 0;
+    for (DWORD i = 0; i < cchDstLength; ++i)
+    {
+        wchar_t16 wc = lpszSrc[i];
+        lpszDst[i] = (wc < 0x100u) ? (char)(unsigned char)wc : '?';
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL ExitWindowsEx(UINT uFlags, DWORD dwReason)
+{
+    (void)uFlags;
+    (void)dwReason;
+    return 1;
+}
+
+__declspec(dllexport) char* CharPrevExA(unsigned short CodePage, const char* lpStart, const char* lpCurrentChar,
+                                        DWORD dwFlags)
+{
+    (void)CodePage;
+    (void)dwFlags;
+    if (!lpCurrentChar || !lpStart || lpCurrentChar <= lpStart)
+        return (char*)(unsigned long long)lpStart;
+    return (char*)(unsigned long long)(lpCurrentChar - 1);
+}
+
+/* --- Display, RawInput, Input/Hook, and Window helpers (Unity / UE3 / WinRAR) --- */
+
+__declspec(dllexport) BOOL AllowSetForegroundWindow(DWORD dwProcessId)
+{
+    (void)dwProcessId;
+    return 1;
+}
+
+__declspec(dllexport) BOOL BringWindowToTop(HANDLE hwnd)
+{
+    (void)hwnd;
+    return 1;
+}
+
+__declspec(dllexport) BOOL CopyRect(int* lprcDst, const int* lprcSrc)
+{
+    if (!lprcDst || !lprcSrc)
+        return 0;
+    lprcDst[0] = lprcSrc[0];
+    lprcDst[1] = lprcSrc[1];
+    lprcDst[2] = lprcSrc[2];
+    lprcDst[3] = lprcSrc[3];
+    return 1;
+}
+
+__declspec(dllexport) BOOL DestroyCursor(HANDLE hCursor)
+{
+    (void)hCursor;
+    return 1;
+}
+
+__declspec(dllexport) UINT GetDoubleClickTime(void)
+{
+    return 500u;
+}
+
+__declspec(dllexport) LPARAM GetMessageExtraInfo(void)
+{
+    return 0;
+}
+
+__declspec(dllexport) BOOL DragDetect(HANDLE hwnd, long long pt)
+{
+    (void)hwnd;
+    (void)pt;
+    return 0;
+}
+
+__declspec(dllexport) BOOL TrackMouseEvent(void* lpEventTrack)
+{
+    (void)lpEventTrack;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE GetThreadDesktop(DWORD dwThreadId)
+{
+    (void)dwThreadId;
+    return (HANDLE)0xDE500001ULL;
+}
+
+__declspec(dllexport) BOOL GetUserObjectInformationA(HANDLE hObj, int nIndex, void* pvInfo, DWORD nLength,
+                                                     DWORD* lpnLengthNeeded)
+{
+    (void)hObj;
+    if (nIndex == 2 /* UOI_NAME */)
+    {
+        static const char kName[] = "Default";
+        const DWORD need = (DWORD)sizeof(kName);
+        if (lpnLengthNeeded)
+            *lpnLengthNeeded = need;
+        if (!pvInfo || nLength < need)
+            return 0;
+        char* dst = (char*)pvInfo;
+        for (DWORD i = 0; i < need; ++i)
+            dst[i] = kName[i];
+        return 1;
+    }
+    if (lpnLengthNeeded)
+        *lpnLengthNeeded = 0;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetUserObjectInformationW(HANDLE hObj, int nIndex, void* pvInfo, DWORD nLength,
+                                                     DWORD* lpnLengthNeeded)
+{
+    (void)hObj;
+    if (nIndex == 2 /* UOI_NAME */)
+    {
+        static const wchar_t16 kName[] = {'D', 'e', 'f', 'a', 'u', 'l', 't', 0};
+        const DWORD need = (DWORD)sizeof(kName);
+        if (lpnLengthNeeded)
+            *lpnLengthNeeded = need;
+        if (!pvInfo || nLength < need)
+            return 0;
+        wchar_t16* dst = (wchar_t16*)pvInfo;
+        for (DWORD i = 0; i < 8u; ++i)
+            dst[i] = kName[i];
+        return 1;
+    }
+    if (lpnLengthNeeded)
+        *lpnLengthNeeded = 0;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE MonitorFromRect(const int* lprc, DWORD dwFlags)
+{
+    (void)lprc;
+    (void)dwFlags;
+    return (HANDLE)0x4D4F4E01ULL;
+}
+
+__declspec(dllexport) DWORD MsgWaitForMultipleObjects(DWORD nCount, const HANDLE* pHandles, BOOL fWaitAll,
+                                                      DWORD dwMilliseconds, DWORD dwWakeMask)
+{
+    (void)pHandles;
+    (void)fWaitAll;
+    (void)dwWakeMask;
+    if (dwMilliseconds > 0 && dwMilliseconds < 50u)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)19) /* SYS_SLEEP_MS */, "D"((long long)dwMilliseconds)
+                         : "memory");
+    }
+    return nCount; /* WAIT_OBJECT_0 + nCount: message queue ready */
+}
+
+__declspec(dllexport) UINT RegisterWindowMessageA(const char* lpString)
+{
+    if (!lpString)
+        return 0u;
+    wchar_t16 wbuf[128];
+    int i = 0;
+    while (i < 127 && lpString[i])
+    {
+        wbuf[i] = (wchar_t16)(unsigned char)lpString[i];
+        ++i;
+    }
+    wbuf[i] = 0;
+    return RegisterWindowMessageW(wbuf);
+}
+
+__declspec(dllexport) LRESULT SendMessageTimeoutA(HANDLE hWnd, UINT Msg, WPARAM wParam, LPARAM lParam, UINT fuFlags,
+                                                  UINT uTimeout, unsigned long long* lpdwResult)
+{
+    (void)fuFlags;
+    (void)uTimeout;
+    LRESULT r = SendMessageA(hWnd, Msg, wParam, lParam);
+    if (lpdwResult)
+        *lpdwResult = (unsigned long long)r;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE RegisterDeviceNotificationW(HANDLE hRecipient, void* NotificationFilter, DWORD Flags)
+{
+    (void)hRecipient;
+    (void)NotificationFilter;
+    (void)Flags;
+    return (HANDLE)0xDE010001ULL;
+}
+
+__declspec(dllexport) BOOL UnregisterDeviceNotification(HANDLE Handle)
+{
+    (void)Handle;
+    return 1;
+}
+
+__declspec(dllexport) int GetKeyNameTextW(long lParam, wchar_t16* lpString, int cchSize)
+{
+    (void)lParam;
+    if (!lpString || cchSize <= 0)
+        return 0;
+    lpString[0] = 0;
+    return 0;
+}
+
+__declspec(dllexport) BOOL GetKeyboardLayoutNameW(wchar_t16* pwszKLID)
+{
+    if (!pwszKLID)
+        return 0;
+    static const wchar_t16 kUs[] = {'0', '0', '0', '0', '0', '4', '0', '9', 0};
+    for (int i = 0; i < 9; ++i)
+        pwszKLID[i] = kUs[i];
+    return 1;
+}
+
+__declspec(dllexport) int ToUnicode(UINT wVirtKey, UINT wScanCode, const unsigned char* lpKeyState, wchar_t16* pwszBuff,
+                                    int cchBuff, UINT wFlags)
+{
+    (void)wScanCode;
+    (void)lpKeyState;
+    (void)wFlags;
+    if (!pwszBuff || cchBuff <= 0)
+        return 0;
+    if (wVirtKey >= 'A' && wVirtKey <= 'Z')
+    {
+        pwszBuff[0] = (wchar_t16)(wVirtKey - 'A' + 'a');
+        return 1;
+    }
+    if ((wVirtKey >= '0' && wVirtKey <= '9') || wVirtKey == ' ')
+    {
+        pwszBuff[0] = (wchar_t16)wVirtKey;
+        return 1;
+    }
+    return 0;
+}
+
+__declspec(dllexport) BOOL EnumDisplayDevicesA(const char* lpDevice, DWORD iDevNum, void* lpDisplayDevice,
+                                               DWORD dwFlags)
+{
+    (void)lpDevice;
+    (void)dwFlags;
+    if (!lpDisplayDevice || iDevNum > 0u)
+        return 0;
+    DWORD* p = (DWORD*)lpDisplayDevice;
+    if (p[0] < 4u)
+        return 0;
+    /* DISPLAY_DEVICEA: cb(0), DeviceName[32](4), DeviceString[128](36), StateFlags(164). */
+    char* dev_name = (char*)((unsigned char*)lpDisplayDevice + 4);
+    static const char kName[] = "\\\\.\\DISPLAY1";
+    for (int i = 0; kName[i]; ++i)
+        dev_name[i] = kName[i];
+    dev_name[12] = 0;
+    if (p[0] >= 168u)
+    {
+        char* dev_str = (char*)((unsigned char*)lpDisplayDevice + 36);
+        static const char kDesc[] = "DuetOS Display";
+        for (int i = 0; kDesc[i]; ++i)
+            dev_str[i] = kDesc[i];
+        dev_str[14] = 0;
+        *(DWORD*)((unsigned char*)lpDisplayDevice + 164) = 5u; /* ATTACHED_TO_DESKTOP | PRIMARY_DEVICE */
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL EnumDisplaySettingsA(const char* lpszDeviceName, DWORD iModeNum, void* lpDevMode)
+{
+    (void)lpszDeviceName;
+    if (!lpDevMode)
+        return 0;
+    if (iModeNum > 0u && iModeNum < 0xFFFFFFFEu)
+        return 0;
+    /* DEVMODEA offsets: dmFields @40, dmBitsPerPel @104, dmPelsWidth @108,
+     * dmPelsHeight @112, dmDisplayFlags @116, dmDisplayFrequency @120. */
+    unsigned char* b = (unsigned char*)lpDevMode;
+    *(DWORD*)(b + 40) = 0x005C0000u; /* DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY */
+    *(DWORD*)(b + 104) = 32u;
+    *(DWORD*)(b + 108) = 1280u;
+    *(DWORD*)(b + 112) = 720u;
+    *(DWORD*)(b + 116) = 0u;
+    *(DWORD*)(b + 120) = 60u;
+    return 1;
+}
+
+__declspec(dllexport) long GetDisplayConfigBufferSizes(DWORD flags, DWORD* numPathArrayElements,
+                                                       DWORD* numModeInfoArrayElements)
+{
+    (void)flags;
+    if (numPathArrayElements)
+        *numPathArrayElements = 0u;
+    if (numModeInfoArrayElements)
+        *numModeInfoArrayElements = 0u;
+    return 50L; /* ERROR_NOT_SUPPORTED */
+}
+
+__declspec(dllexport) long QueryDisplayConfig(DWORD flags, DWORD* numPathArrayElements, void* pathArray,
+                                              DWORD* numModeInfoArrayElements, void* modeInfoArray,
+                                              void* currentTopologyId)
+{
+    (void)flags;
+    (void)pathArray;
+    (void)modeInfoArray;
+    (void)currentTopologyId;
+    if (numPathArrayElements)
+        *numPathArrayElements = 0u;
+    if (numModeInfoArrayElements)
+        *numModeInfoArrayElements = 0u;
+    return 50L; /* ERROR_NOT_SUPPORTED */
+}
+
+__declspec(dllexport) long DisplayConfigGetDeviceInfo(void* requestPacket)
+{
+    (void)requestPacket;
+    return 50L; /* ERROR_NOT_SUPPORTED */
+}
+
+__declspec(dllexport) UINT GetRawInputDeviceList(void* pRawInputDeviceList, UINT* puiNumDevices, UINT cbSize)
+{
+    (void)pRawInputDeviceList;
+    (void)cbSize;
+    if (puiNumDevices)
+        *puiNumDevices = 0u;
+    return 0u;
+}
+
+__declspec(dllexport) UINT GetRawInputDeviceInfoW(HANDLE hDevice, UINT uiCommand, void* pData, UINT* pcbSize)
+{
+    (void)hDevice;
+    (void)uiCommand;
+    (void)pData;
+    if (pcbSize)
+        *pcbSize = 0u;
+    return (UINT)-1;
+}
+
+__declspec(dllexport) BOOL RegisterRawInputDevices(const void* pRawInputDevices, UINT uiNumDevices, UINT cbSize)
+{
+    (void)pRawInputDevices;
+    (void)uiNumDevices;
+    (void)cbSize;
+    return 1;
+}
+
+__declspec(dllexport) UINT GetRawInputData(HANDLE hRawInput, UINT uiCommand, void* pData, UINT* pcbSize,
+                                           UINT cbSizeHeader)
+{
+    (void)hRawInput;
+    (void)uiCommand;
+    (void)pData;
+    (void)cbSizeHeader;
+    if (pcbSize)
+        *pcbSize = 0u;
+    return 0u;
+}
+
+__declspec(dllexport) HANDLE SetWindowsHookExW(int idHook, void* lpfn, HANDLE hmod, DWORD dwThreadId)
+{
+    (void)idHook;
+    (void)lpfn;
+    (void)hmod;
+    (void)dwThreadId;
+    return (HANDLE)0x484F4B01ULL;
+}
+
+__declspec(dllexport) BOOL UnhookWindowsHookEx(HANDLE hhk)
+{
+    (void)hhk;
+    return 1;
+}
+
+__declspec(dllexport) LRESULT CallNextHookEx(HANDLE hhk, int nCode, WPARAM wParam, LPARAM lParam)
+{
+    (void)hhk;
+    (void)nCode;
+    (void)wParam;
+    (void)lParam;
+    return 0;
+}
+
+__declspec(dllexport) BOOL GetClipCursor(int* lpRect)
+{
+    if (!lpRect)
+        return 0;
+    lpRect[0] = 0;
+    lpRect[1] = 0;
+    lpRect[2] = 1280;
+    lpRect[3] = 720;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetCursorInfo(void* pci)
+{
+    if (!pci)
+        return 0;
+    unsigned char* b = (unsigned char*)pci;
+    DWORD cb = *(DWORD*)b;
+    if (cb >= 24u)
+    {
+        *(DWORD*)(b + 4) = 1u; /* CURSOR_SHOWING */
+        *(unsigned long long*)(b + 8) = 0x43555201ULL;
+        int pt[2] = {0, 0};
+        (void)GetCursorPos(pt);
+        *(int*)(b + 16) = pt[0];
+        *(int*)(b + 20) = pt[1];
+    }
+    return 1;
+}
+
+__declspec(dllexport) HANDLE GetTopWindow(HANDLE hWnd)
+{
+    (void)hWnd;
+    return 0;
+}
+
+__declspec(dllexport) BOOL RegisterHotKey(HANDLE hWnd, int id, UINT fsModifiers, UINT vk)
+{
+    (void)hWnd;
+    (void)id;
+    (void)fsModifiers;
+    (void)vk;
+    return 1;
+}
+
+__declspec(dllexport) BOOL UnregisterHotKey(HANDLE hWnd, int id)
+{
+    (void)hWnd;
+    (void)id;
+    return 1;
+}
+
+__declspec(dllexport) UINT SendInput(UINT cInputs, void* pInputs, int cbSize)
+{
+    (void)pInputs;
+    (void)cbSize;
+    return cInputs;
+}
+
+__declspec(dllexport) BOOL DrawStateW(HANDLE hdc, HANDLE hbrFore, void* qfnCallBack, LPARAM lData, WPARAM wData, int x,
+                                      int y, int cx, int cy, UINT uFlags)
+{
+    (void)hdc;
+    (void)hbrFore;
+    (void)qfnCallBack;
+    (void)lData;
+    (void)wData;
+    (void)x;
+    (void)y;
+    (void)cx;
+    (void)cy;
+    (void)uFlags;
+    return 1;
+}
+
+__declspec(dllexport) DWORD WaitForInputIdle(HANDLE hProcess, DWORD dwMilliseconds)
+{
+    (void)hProcess;
+    (void)dwMilliseconds;
+    return 0u;
+}
+
+__declspec(dllexport) HANDLE RemovePropW(HANDLE hwnd, const wchar_t16* lpString)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    for (int i = 0; i < USER32_PROP_CAP; ++i)
+    {
+        if (user32_prop_match(&s_props[i], hwnd, lpString))
+        {
+            HANDLE old = s_props[i].data;
+            s_props[i].in_use = 0;
+            s_props[i].data = 0;
+            return old;
+        }
+    }
+    return 0;
+}
+
+__declspec(dllexport) int SetScrollPos(HANDLE hWnd, int nBar, int nPos, BOOL bRedraw)
+{
+    (void)hWnd;
+    (void)nBar;
+    (void)bRedraw;
+    return nPos;
+}
+
+__declspec(dllexport) BOOL SetScrollRange(HANDLE hWnd, int nBar, int nMinPos, int nMaxPos, BOOL bRedraw)
+{
+    (void)hWnd;
+    (void)nBar;
+    (void)nMinPos;
+    (void)nMaxPos;
+    (void)bRedraw;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetScrollBarInfo(HANDLE hwnd, long idObject, void* psbi)
+{
+    (void)hwnd;
+    (void)idObject;
+    if (!psbi)
+        return 0;
     return 1;
 }

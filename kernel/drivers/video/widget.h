@@ -733,6 +733,16 @@ void WindowClientBitBlt(WindowHandle h, i32 dst_x, i32 dst_y, const u32* src_pix
 /// compositor and never shows.
 inline constexpr u32 kWinBlitMaxPx = kWinBlitPoolBytes / 4;
 
+/// Maximum per-window presented client pixel buffer (16 MiB = up to 2048x2048x4).
+inline constexpr u64 kWinMaxPresentBytes = 16ULL * 1024ULL * 1024ULL;
+
+/// Install a dynamically-allocated BGRA8888 client pixel surface (`src_w * src_h`)
+/// onto window `h` for compositor presentation (Vulkan swapchain / OpenGL / large BitBlt).
+/// Must be called under CompositorLock(). Returns the previous buffer pointer (or
+/// `new_pixels` unchanged if `h` is invalid) so the caller can KFree it AFTER
+/// dropping CompositorLock().
+u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h);
+
 /// Drop every recorded GDI primitive for `h` (and reset the blit
 /// pool). Issued by SYS_WIN_BEGIN_PAINT each paint cycle and by
 /// SYS_GDI_CLEAR.
