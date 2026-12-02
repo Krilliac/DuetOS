@@ -28,6 +28,37 @@ namespace duetos::cpu
 namespace
 {
 
+constexpr u64 kRflagsIf = 1ULL << 9;
+
+// Save and mask local IRQs across a short per-CPU pointer resolution +
+// update sequence so a timer tick cannot preempt and migrate the running
+// task between CurrentCpu() and the critnest/deferred_preempt access.
+class ScopedLocalIrqMask
+{
+  public:
+    ScopedLocalIrqMask() : had_if_((arch::ReadRflags() & kRflagsIf) != 0)
+    {
+        if (had_if_)
+        {
+            arch::Cli();
+        }
+    }
+
+    ~ScopedLocalIrqMask()
+    {
+        if (had_if_)
+        {
+            arch::Sti();
+        }
+    }
+
+    ScopedLocalIrqMask(const ScopedLocalIrqMask&) = delete;
+    ScopedLocalIrqMask& operator=(const ScopedLocalIrqMask&) = delete;
+
+  private:
+    bool had_if_;
+};
+
 // Preserve the old single-instruction, same-CPU read-modify-write semantics
 // without consulting GSBASE a second time. `counter` belongs to the PerCpu
 // pointer already resolved (and, if necessary, recovered) by CurrentCpu().
@@ -55,17 +86,15 @@ void CriticalEnter()
         return;
     }
 
+    // Mask local IRQs across CurrentCpu() + critnest update so a timer
+    // tick cannot preempt and migrate this task to another CPU between
+    // resolving PerCpu* and bumping critnest.
+    ScopedLocalIrqMask irq_mask;
     PerCpu* p = CurrentCpu();
-    // Single-CPU writer → no LOCK prefix. Migration is what this
-    // primitive is preventing, and a same-CPU IRQ taken between the
-    // load and the store can't observe a partial value (incl. an
-    // IRQ that also calls CriticalEnter — it would observe the new
-    // value or the old, never a torn value).
     const u32 new_nest = p->critnest + 1;
     p->critnest = new_nest;
 
-    // Track the high-water mark for the diagnostic sum-walk. Same
-    // single-CPU-writer rule applies.
+    // Track the high-water mark for the diagnostic sum-walk.
     if (new_nest > p->critical_max_nesting)
     {
         p->critical_max_nesting = new_nest;
@@ -81,40 +110,54 @@ void CriticalExit()
         return;
     }
 
-    PerCpu* p = CurrentCpu();
-    // Underflow guard — pairs MUST balance. A CriticalExit without a
-    // matching Enter is a contract violation; surfacing it here
-    // (instead of underflowing critnest to UINT32_MAX and silently
-    // disabling preemption forever) is essential for catching the
-    // RAII-bypass cases.
-    KASSERT_WITH_VALUE(p->critnest > 0, "cpu/critical", "CriticalExit with critnest == 0", p->critnest);
-
-    const u32 new_nest = p->critnest - 1;
-    p->critnest = new_nest;
-    IncrementResolvedCounter(&p->critical_exit_count);
-
-    if (new_nest != 0)
+    bool drain_preempt = false;
     {
-        return; // still nested — no preempt drain yet.
+        // Mask local IRQs across CurrentCpu(), the critnest decrement, the
+        // exit counter update, and reading/clearing deferred_preempt so a
+        // timer tick cannot migrate this task onto another CPU right after
+        // critnest drops to 0 while we still hold the old PerCpu*.
+        ScopedLocalIrqMask irq_mask;
+        PerCpu* p = CurrentCpu();
+        // Underflow guard — pairs MUST balance. A CriticalExit without a
+        // matching Enter is a contract violation; surfacing it here
+        // (instead of underflowing critnest to UINT32_MAX and silently
+        // disabling preemption forever) is essential for catching the
+        // RAII-bypass cases.
+        KASSERT_WITH_VALUE(p->critnest > 0, "cpu/critical", "CriticalExit with critnest == 0", p->critnest);
+
+        const u32 new_nest = p->critnest - 1;
+        p->critnest = new_nest;
+        IncrementResolvedCounter(&p->critical_exit_count);
+
+        if (new_nest != 0)
+        {
+            return; // still nested — no preempt drain yet.
+        }
+
+        // critnest just returned to zero. If a reschedule was deferred
+        // while we were inside the critical section, clear the flag before
+        // re-enabling IRQs and invoking Schedule() below.
+        //
+        // Important ordering: clear deferred_preempt BEFORE calling
+        // Schedule(). Schedule() may not return (this task could be
+        // descheduled), and even if it does, a peer-CPU's set of
+        // deferred_preempt while we were inside the section is the
+        // request to reschedule — once we've honoured it, the flag
+        // should be down. Re-arming during this CPU's next tick is the
+        // tick handler's job, not ours.
+        if (p->deferred_preempt != 0)
+        {
+            p->deferred_preempt = 0;
+            drain_preempt = true;
+        }
     }
 
-    // critnest just returned to zero. If a reschedule was deferred
-    // while we were inside the critical section, drain it now.
-    //
-    // Important ordering: clear deferred_preempt BEFORE calling
-    // Schedule(). Schedule() may not return (this task could be
-    // descheduled), and even if it does, a peer-CPU's set of
-    // deferred_preempt while we were inside the section is the
-    // request to reschedule — once we've honoured it, the flag
-    // should be down. Re-arming during this CPU's next tick is the
-    // tick handler's job, not ours.
-    if (p->deferred_preempt != 0)
+    if (drain_preempt)
     {
-        p->deferred_preempt = 0;
         // Mirror the existing TakeNeedResched + Schedule pattern in
-        // arch/x86_64/traps.cpp (post-IRQ handler). IRQs must be on
-        // here — we're back at preempt-OK, and the scheduler's lock
-        // acquire handles its own IRQ masking.
+        // arch/x86_64/traps.cpp (post-IRQ handler). The irq_mask scope
+        // above has already restored IF if the caller entered with IF=1,
+        // so we never hold IF=0 across Schedule().
         sched::Schedule();
     }
 }
@@ -134,6 +177,7 @@ bool DeferPreemptIfCritical()
     {
         return false;
     }
+    ScopedLocalIrqMask irq_mask;
     PerCpu* p = CurrentCpu();
     if (p->critnest == 0)
     {
