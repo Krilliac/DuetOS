@@ -152,6 +152,111 @@ extern const u64 kPreloadTableCount;
 extern const PreloadEntry kPreloadTablePe32[];
 extern const u64 kPreloadTablePe32Count;
 
+/// Set the boot-time `steam_shim=1` preference. Defaults to `false` (SxS
+/// search order unchanged; built-in `steam_api64.dll` / `steam_api.dll` acts
+/// only as a fallback when absent from SxS). When `true`, SpawnPeFile eagerly
+/// preloads DuetOS's built-in Steamworks shim before SxS so it overrides any
+/// on-disk proprietary Valve IPC DLL.
+void SetSteamShimPreferred(bool enabled);
+bool SteamShimPreferred();
+
+namespace detail
+{
+
+inline constexpr char AsciiLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline constexpr u64 DllStemLen(const char* s)
+{
+    u64 n = 0;
+    while (s[n] != '\0')
+        ++n;
+    if (n > 4 && s[n - 4] == '.' && AsciiLower(s[n - 3]) == 'd' && AsciiLower(s[n - 2]) == 'l' &&
+        AsciiLower(s[n - 1]) == 'l')
+    {
+        return n - 4;
+    }
+    return n;
+}
+
+inline constexpr bool DllNameStemEqCi(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    const u64 la = DllStemLen(a);
+    const u64 lb = DllStemLen(b);
+    if (la != lb)
+        return false;
+    for (u64 i = 0; i < la; ++i)
+    {
+        if (AsciiLower(a[i]) != AsciiLower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+/// Return true iff `name` identifies either built-in Steamworks shim
+/// (`steam_api64.dll` or `steam_api.dll`), case-insensitive and
+/// `.dll`-suffix-tolerant.
+inline constexpr bool IsSteamShimDllName(const char* name)
+{
+    return detail::DllNameStemEqCi(name, "steam_api64") || detail::DllNameStemEqCi(name, "steam_api");
+}
+
+/// Decide whether a curated built-in preload entry should be loaded BEFORE
+/// side-by-side (`SxsLoadDirectory` / `SxsResolveImports`) scanning.
+///
+/// For `steam_api64.dll` / `steam_api.dll`:
+///   - `steam_shim_preferred == true` (`steam_shim=1`): ALWAYS preload before
+///     SxS so DuetOS's clean-room shim wins over any on-disk proprietary Valve
+///     IPC DLL for both static imports and runtime `LoadLibrary` calls.
+///   - `steam_shim_preferred == false` (default): NEVER preload before SxS so
+///     the default SxS search order is unchanged (on-disk DLL loads first,
+///     built-in is fallback only).
+inline constexpr bool ShouldPreloadCuratedEntryBeforeSxs(const char* entry_name, bool essential, bool emulator_trim,
+                                                         bool steam_shim_preferred, bool directly_imported_by_exe)
+{
+    if (entry_name == nullptr)
+        return false;
+    if (IsSteamShimDllName(entry_name))
+        return steam_shim_preferred;
+    if (!emulator_trim || essential)
+        return true;
+    if (detail::DllNameStemEqCi(entry_name, "customdll") || detail::DllNameStemEqCi(entry_name, "customdll2"))
+        return false;
+    return directly_imported_by_exe;
+}
+
+/// Decide whether a curated built-in preload entry that was skipped pre-SxS
+/// should be demand-loaded AFTER side-by-side scanning completes.
+///
+/// For `steam_api64.dll` / `steam_api.dll` when `steam_shim_preferred == false`
+/// (default): if SxS did not already load an on-disk copy and either the main
+/// EXE or any SxS DLL imports it, demand-load DuetOS's built-in shim as a
+/// fallback.
+inline constexpr bool ShouldDemandLoadCuratedEntryPostSxs(const char* entry_name, bool essential, bool emulator_trim,
+                                                          bool steam_shim_preferred, bool already_loaded,
+                                                          bool imported_by_exe, bool imported_by_sxs)
+{
+    if (entry_name == nullptr || already_loaded)
+        return false;
+    if (IsSteamShimDllName(entry_name))
+    {
+        if (steam_shim_preferred)
+            return false;
+        return imported_by_exe || imported_by_sxs;
+    }
+    if (!emulator_trim || essential)
+        return false;
+    if (detail::DllNameStemEqCi(entry_name, "customdll") || detail::DllNameStemEqCi(entry_name, "customdll2"))
+        return false;
+    return imported_by_sxs;
+}
+
 /// Kernel-side entry trampoline for every ring-3 task created
 /// via `sched::SchedCreateUser`. Runs in ring 0 on a fresh
 /// kernel stack with the task's own AS already loaded in CR3.

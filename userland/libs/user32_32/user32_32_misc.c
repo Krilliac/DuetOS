@@ -566,6 +566,8 @@ __declspec(dllexport) INT __stdcall MessageBoxW(HWND owner, const wchar_t16* tex
 /* Forward-declare — pe_resources.h is included below for LoadString. */
 #include "../common/pe_resources.h"
 
+int user32_32_mui_view(DUET_RES_VIEW* out_view);
+
 #define SYS_GDI_CREATE_COMPAT_BITMAP 107
 #define SYS_GDI_SET_DIBITS 214
 #define SYS_GDI_CREATE_CURSOR_RGBA 224
@@ -636,22 +638,37 @@ static HICON __stdcall user32_32_load_icon_impl(HINSTANCE inst, const DUET_RES_K
         unsigned int icon_id = 0;
         unsigned int iw = 0, ih = 0;
         const void* base = (const void*)inst;
-        if (!duet_res_init(base, &view))
-            return (HICON)1;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+        int found = 0;
+        if (duet_res_init(base, &view) &&
+            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+            found = 1;
+        else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+            found = 1;
+        if (!found)
             return (HICON)1;
         if (iw == 0 || ih == 0 || iw > 64 || ih > 64)
             return (HICON)1;
         {
-            static unsigned char bgra[64 * 64 * 4];
+            unsigned char* bgra =
+                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 64u * 64u * 4u);
+            if (!bgra)
+                return (HICON)1;
             if (!duet_res_decode_icon(&view, DUET_RES_TYPE_ICON, icon_id, iw, ih, bgra, 64 * 64, (unsigned int*)0,
                                       (unsigned int*)0))
+            {
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                 return (HICON)1;
+            }
             {
                 int bmp_h = duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, 0, iw, ih);
                 if (bmp_h == 0)
+                {
+                    (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                     return (HICON)1;
+                }
                 duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)bmp_h, (unsigned)(unsigned long)bgra, iw, ih, 32, iw * 4);
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                 return (HICON)(unsigned long)bmp_h;
             }
         }
@@ -687,22 +704,34 @@ static HCURSOR __stdcall user32_32_load_cursor_impl(HINSTANCE inst, const DUET_R
         unsigned int cursor_id = 0;
         unsigned int cw = 0, ch = 0;
         const void* base = (const void*)inst;
-        if (!duet_res_init(base, &view))
-            return (HCURSOR)IDC_ARROW_32;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+        int found = 0;
+        if (duet_res_init(base, &view) &&
+            duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+            found = 1;
+        else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+                 duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+            found = 1;
+        if (!found)
             return (HCURSOR)IDC_ARROW_32;
         if (cw == 0 || ch == 0 || cw > 64 || ch > 64)
             return (HCURSOR)IDC_ARROW_32;
         {
-            static unsigned char bgra[64 * 64 * 4];
+            unsigned char* bgra =
+                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 64u * 64u * 4u);
             unsigned int x_hot = 0, y_hot = 0;
-            if (!duet_res_decode_icon(&view, DUET_RES_TYPE_CURSOR, cursor_id, cw, ch, bgra, 64 * 64, &x_hot, &y_hot))
+            if (!bgra)
                 return (HCURSOR)IDC_ARROW_32;
+            if (!duet_res_decode_icon(&view, DUET_RES_TYPE_CURSOR, cursor_id, cw, ch, bgra, 64 * 64, &x_hot, &y_hot))
+            {
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
+                return (HCURSOR)IDC_ARROW_32;
+            }
             {
                 unsigned packed_dim = cw | (ch << 16);
                 unsigned packed_hot = (x_hot & 0xFF) | ((y_hot & 0xFF) << 8);
                 int result =
                     duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, (unsigned)(unsigned long)bgra, packed_dim, packed_hot);
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                 if (result > 0)
                     return (HCURSOR)(unsigned long)result;
             }
@@ -746,25 +775,39 @@ static HANDLE __stdcall user32_32_load_bitmap_impl(HINSTANCE inst, const DUET_RE
         DUET_RES_VIEW view;
         unsigned int bw = 0, bh = 0, bpp = 0;
         const void* base = (const void*)inst;
-        if (!duet_res_init(base, &view))
+        int found = 0;
+        if (duet_res_init(base, &view) && duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
+            found = 1;
+        else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+                 duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
+            found = 1;
+        if (!found)
             return (HANDLE)0;
-        if (!duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
-            return (HANDLE)0;
-        /* GAP: bitmaps larger than 128x128 rejected (static decode
-         * buffer, 64 KiB) — revisit when a caller ships bigger art. */
+        /* GAP: bitmaps larger than 128x128 rejected (bounded 64 KiB
+         * heap decode buffer) — revisit when a caller ships bigger art. */
         if (bw == 0 || bh == 0 || bw > 128 || bh > 128)
             return (HANDLE)0;
         {
-            static unsigned char bgra[128 * 128 * 4];
-            if (!duet_res_decode_bitmap_key(&view, name, bgra, 128 * 128, (unsigned int*)0, (unsigned int*)0))
+            unsigned char* bgra =
+                (unsigned char*)(unsigned long)(unsigned)duet_syscall1(11 /* SYS_HEAP_ALLOC */, 128u * 128u * 4u);
+            if (!bgra)
                 return (HANDLE)0;
+            if (!duet_res_decode_bitmap_key(&view, name, bgra, 128 * 128, (unsigned int*)0, (unsigned int*)0))
+            {
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
+                return (HANDLE)0;
+            }
             /* Create a GDI bitmap and upload the decoded pixels — the
              * same two syscalls user32_32_load_icon_impl uses. */
             {
                 int bmp_h = duet_syscall3(SYS_GDI_CREATE_COMPAT_BITMAP, 0, bw, bh);
                 if (bmp_h == 0)
+                {
+                    (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                     return (HANDLE)0;
+                }
                 duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)bmp_h, (unsigned)(unsigned long)bgra, bw, bh, 32, bw * 4);
+                (void)duet_syscall1(12 /* SYS_HEAP_FREE */, (unsigned)(unsigned long)bgra);
                 return (HANDLE)(unsigned long)bmp_h;
             }
         }
@@ -849,11 +892,19 @@ static HANDLE user32_load_accelerators(HINSTANCE inst, const DUET_RES_KEY* name)
     unsigned int i;
     const unsigned char* data;
 
-    if (!user32_32_res_key_usable(name) || !user32_string_view(inst, &view))
+    if (!user32_32_res_key_usable(name))
         return (HANDLE)0;
     type = duet_res_key_id(DUET_RES_TYPE_ACCELERATOR);
-    if (!duet_res_find(&view, &type, name, 0u, 0, &rva, &size) || size == 0u || (size % USER32_ACCEL_ENTRY_SIZE) != 0u)
-        return (HANDLE)0;
+    {
+        int found = 0;
+        if (user32_string_view(inst, &view) && duet_res_find(&view, &type, name, 0u, 0, &rva, &size))
+            found = 1;
+        else if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+                 duet_res_find(&view, &type, name, 0u, 0, &rva, &size))
+            found = 1;
+        if (!found || size == 0u || (size % USER32_ACCEL_ENTRY_SIZE) != 0u)
+            return (HANDLE)0;
+    }
     count = size / USER32_ACCEL_ENTRY_SIZE;
     if (count > USER32_ACCEL_ENTRIES)
         return (HANDLE)0;
@@ -1000,23 +1051,26 @@ __declspec(dllexport) HANDLE __stdcall LoadImageW(HINSTANCE inst, const wchar_t1
 
 /* pe_resources.h already included above for LoadIcon/LoadCursor. */
 
-#define SYS_DLL_BASE_BY_NAME 172
-
-static const void* user32_exe_base(void)
-{
-    static const char kEmpty[1] = {0};
-    const unsigned rv = (unsigned)duet_syscall2(SYS_DLL_BASE_BY_NAME, (unsigned)(unsigned long)kEmpty, 0u);
-    return (const void*)(unsigned long)rv;
-}
-
 static int user32_string_view(HINSTANCE inst, DUET_RES_VIEW* view)
 {
     const void* base = (const void*)inst;
     if (base == (const void*)0)
-        base = user32_exe_base();
+        base = user32_32_exe_base();
     if (base == (const void*)0)
         return 0;
     return duet_res_init(base, view);
+}
+
+static int user32_32_find_string_with_mui(HINSTANCE inst, UINT id, const unsigned short** chars,
+                                          unsigned int* chars_len)
+{
+    DUET_RES_VIEW view;
+    if (user32_string_view(inst, &view) && duet_res_find_string(&view, id, 0, 0, chars, chars_len))
+        return 1;
+    if (user32_32_is_exe_module(inst) && user32_32_mui_view(&view) &&
+        duet_res_find_string(&view, id, 0, 0, chars, chars_len))
+        return 1;
+    return 0;
 }
 
 /* LoadStringW. cchBufferMax == 0 is the documented pointer-return
@@ -1024,16 +1078,13 @@ static int user32_string_view(HINSTANCE inst, DUET_RES_VIEW* view)
  * the (unterminated) resource string. */
 __declspec(dllexport) INT __stdcall LoadStringW(HINSTANCE inst, UINT id, wchar_t16* buf, INT len)
 {
-    DUET_RES_VIEW view;
     const unsigned short* chars;
     unsigned int chars_len;
     INT i;
 
     if (!buf || len < 0)
         return 0;
-    if (!user32_string_view(inst, &view))
-        return 0;
-    if (!duet_res_find_string(&view, id, 0, 0, &chars, &chars_len))
+    if (!user32_32_find_string_with_mui(inst, id, &chars, &chars_len))
         return 0;
 
     if (len == 0)
@@ -1052,16 +1103,13 @@ __declspec(dllexport) INT __stdcall LoadStringW(HINSTANCE inst, UINT id, wchar_t
  * shared WideCharToMultiByte. */
 __declspec(dllexport) INT __stdcall LoadStringA(HINSTANCE inst, UINT id, char* buf, INT len)
 {
-    DUET_RES_VIEW view;
     const unsigned short* chars;
     unsigned int chars_len;
     INT i;
 
     if (!buf || len <= 0)
         return 0;
-    if (!user32_string_view(inst, &view))
-        return 0;
-    if (!duet_res_find_string(&view, id, 0, 0, &chars, &chars_len))
+    if (!user32_32_find_string_with_mui(inst, id, &chars, &chars_len))
         return 0;
 
     for (i = 0; i < len - 1 && (unsigned int)i < chars_len; ++i)

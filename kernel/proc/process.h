@@ -230,6 +230,13 @@ enum Cap : u32
     // serviced; accepting bit 12 does not widen any other service profile.
     kCapServiceControl = 12,
 
+    // Allow opt-in hardware temporal-W^X JIT pages (strictly alternating
+    // RW+NX <-> RX via kPageUserJit; NEVER simultaneous W+X). Withheld from
+    // authenticated service manifests, default launches, sandboxed profiles,
+    // and forked children; active only when paired with Process::jit_wx_enabled
+    // on an explicit `jit=1` launch.
+    kCapJitCode = 13,
+
     // Sentinel: keep this as the last entry so kProfileTrusted can
     // be built by a loop that iterates [1 .. kCapCount). Do NOT
     // use kCapCount as a live cap — it's a boundary marker.
@@ -466,6 +473,17 @@ struct Process
     // by SpawnPeFile's task-prepare hook so the initial Task is published
     // directly onto the scheduler's suspended list until ResumeThread runs.
     bool spawn_suspended;
+
+    // Opt-in hardware temporal-W^X JIT state. Always defaults to false and is
+    // NEVER inherited across fork() / AddressSpaceFork(). Enabled solely at
+    // launch when the operator passes `jit=1` AND the process holds kCapJitCode.
+    // Every JIT page obeys strict temporal W^X (RW+NX <-> RX, never W+X) and
+    // is bounded by kMaxJitPagesPerProcess (64 MiB).
+    static constexpr u32 kMaxJitPagesPerProcess = 16384; // 64 MiB
+    bool jit_wx_enabled = false;
+    u8 _jit_pad[1]{};
+    u32 jit_pages_used = 0;
+    u64 jit_wx_flip_count = 0;
 
     // Capability, lease, tick, denial, and filesystem-write enforcement
     // state lives only in the exact `authorization` owner above. Keep this
@@ -1415,7 +1433,8 @@ struct Process
     struct Win32VmapRegion
     {
         bool in_use;
-        u8 _pad[3];
+        bool is_jit;
+        u8 _pad[2];
         u32 protection;        // raw Win32 flProtect (PAGE_*) — last value set
         u64 base_va;           // 0 = slot free
         u32 pages;             // total pages in the reservation

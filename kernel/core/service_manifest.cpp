@@ -60,7 +60,10 @@ static_assert(kServicePathOffset + kServiceManifestExecutablePathCapacity == kSe
               "manifest service offsets changed");
 static_assert(kDependencyTargetOffset + sizeof(u64) == kServiceManifestV1DependencyBytes,
               "manifest dependency offsets changed");
-static_assert(kServiceManifestCapabilityMaskV1 == CapSetTrusted().bits,
+// Manifest v1 decision: kCapJitCode (bit 13) is deliberately withheld from
+// authenticated services and reserved solely for explicit opt-in `jit=1`
+// user launches.
+static_assert(kServiceManifestCapabilityMaskV1 == (CapSetTrusted().bits & ~(1ULL << static_cast<u32>(kCapJitCode))),
               "process capabilities changed without a manifest v1 decision");
 static_assert(kServiceManifestFrameBudgetMaximum == mm::kFrameBudgetTrusted,
               "frame ceiling changed without a manifest v1 decision");

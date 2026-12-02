@@ -39,7 +39,65 @@ constexpr u64 kMapShared = 0x01;
 constexpr u64 kMapPrivate = 0x02;
 constexpr u64 kMapFixed = 0x10;
 constexpr u64 kMapAnonymous = 0x20;
+constexpr u64 kMapJit = 0x0800;
 constexpr u64 kMapFixedNoreplace = 0x100000;
+
+bool ProcessAllowsJitWx(const core::Process* p)
+{
+    return p != nullptr && p->jit_wx_enabled && core::ProcessHasCap(p, core::kCapJitCode);
+}
+
+bool TryReserveJitPages(core::Process* p, u32 count)
+{
+    if (p == nullptr || count == 0)
+        return true;
+    if (count > core::Process::kMaxJitPagesPerProcess)
+        return false;
+    u32 cur = __atomic_load_n(&p->jit_pages_used, __ATOMIC_RELAXED);
+    for (;;)
+    {
+        if (cur > core::Process::kMaxJitPagesPerProcess || count > core::Process::kMaxJitPagesPerProcess - cur)
+            return false;
+        const u32 next = cur + count;
+        if (__atomic_compare_exchange_n(&p->jit_pages_used, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return true;
+    }
+}
+
+void ReleaseJitPages(core::Process* p, u32 count)
+{
+    if (p == nullptr || count == 0)
+        return;
+    u32 cur = __atomic_load_n(&p->jit_pages_used, __ATOMIC_RELAXED);
+    for (;;)
+    {
+        const u32 next = (count >= cur) ? 0u : (cur - count);
+        if (__atomic_compare_exchange_n(&p->jit_pages_used, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+bool MarkCommittedJitRange(core::Process* p, u64 base, u64 aligned, bool initial_exec)
+{
+    for (u64 va = base; va < base + aligned; va += mm::kPageSize)
+    {
+        const bool marked = mm::AddressSpaceMarkJitPage(p->as, va);
+        const bool flipped = marked && (!initial_exec || mm::AddressSpaceFlipJitPage(p->as, va, true));
+        if (!flipped)
+        {
+            // Demote any prefix pages we tagged back to ordinary RW+NX without
+            // unmapping VAs that a concurrent thread may have already remapped.
+            constexpr u64 kOrdinaryRwNx = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+            for (u64 rollback_va = base; rollback_va <= va; rollback_va += mm::kPageSize)
+            {
+                if (mm::UserPteIsJit(mm::AddressSpaceProbePteRaw(p->as, rollback_va)))
+                    (void)mm::AddressSpaceProtectUserPage(p->as, rollback_va, kOrdinaryRwNx);
+            }
+            return false;
+        }
+    }
+    return true;
+}
 
 constexpr i64 kMmapNotMemfdSentinel = 1;
 
@@ -98,7 +156,11 @@ void PrepareFixedTargetRange(core::Process* p, u64 base, u64 aligned)
         return;
     (void)MemfdUnmapRange(p, base, aligned);
     for (u64 va = base; va < base + aligned; va += mm::kPageSize)
-        (void)mm::AddressSpaceUnmapUserPage(p->as, va);
+    {
+        const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
+        if (mm::AddressSpaceUnmapUserPage(p->as, va) && was_jit)
+            ReleaseJitPages(p, 1);
+    }
 }
 
 i64 TryMmapMemfd(core::Process* p, u32 fd, u64 base, u64 aligned, u64 pte_flags, u64 off, bool is_shared, bool is_fixed,
@@ -423,13 +485,18 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
 
     // Two-pass: verify every target page is present and obeys sticky W^X before
     // flipping any leaf PTE so a failing range cannot partially mutate state.
+    const bool jit_allowed = ProcessAllowsJitWx(p);
+    bool has_jit_pages = false;
     for (u64 i = 0; i < pages; ++i)
     {
         const u64 va = addr + i * kPageSize;
         const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
         if ((pte & mm::kPagePresent) == 0)
             return kENOMEM;
-        if ((prot & kProtExec) != 0 && mm::UserPteEverWritable(pte))
+        const bool is_jit_page = jit_allowed && mm::UserPteIsJit(pte);
+        if (is_jit_page)
+            has_jit_pages = true;
+        if (!is_jit_page && (prot & kProtExec) != 0 && mm::UserPteEverWritable(pte))
         {
             KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm",
                          "mprotect: W->X / ever-writable->X refused -> EACCES", va);
@@ -439,6 +506,23 @@ i64 DoMprotect(u64 addr, u64 len, u64 prot)
     for (u64 i = 0; i < pages; ++i)
     {
         const u64 va = addr + i * kPageSize;
+        if (has_jit_pages)
+        {
+            const u64 pte = mm::AddressSpaceProbePteRaw(p->as, va);
+            if (mm::UserPteIsJit(pte))
+            {
+                if ((prot & kProtExec) != 0 || (prot & kProtWrite) != 0)
+                {
+                    if (!mm::AddressSpaceFlipJitPage(p->as, va, (prot & kProtExec) != 0))
+                        return kEACCES;
+                    continue;
+                }
+                if (!mm::AddressSpaceProtectUserPage(p->as, va, new_flags))
+                    return kENOMEM;
+                ReleaseJitPages(p, 1);
+                continue;
+            }
+        }
         if (!mm::AddressSpaceProtectUserPage(p->as, va, new_flags))
         {
             if ((prot & kProtExec) != 0 && mm::UserPteEverWritable(mm::AddressSpaceProbePteRaw(p->as, va)))
@@ -563,13 +647,24 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         return kESRCH;
     // W^X enforcement — refuse PROT_WRITE|PROT_EXEC upfront instead of
     // panicking inside AddressSpaceMapReservedUserPage, and derive Writable
-    // only when PROT_WRITE is explicitly requested.
+    // only when PROT_WRITE is explicitly requested. Capability-gated `jit=1`
+    // processes may opt into strict hardware temporal-W^X (RW+NX + kPageUserJit,
+    // never simultaneous W+X) on private anonymous mappings only.
     constexpr u64 kProtWrite = 0x2;
     constexpr u64 kProtExec = 0x4;
-    if ((prot & kProtWrite) != 0 && (prot & kProtExec) != 0)
+    const bool jit_allowed = ProcessAllowsJitWx(p);
+    const bool wants_wx = (prot & kProtWrite) != 0 && (prot & kProtExec) != 0;
+    const bool wants_jit = wants_wx || ((flags & kMapJit) != 0);
+    if (wants_wx && !jit_allowed)
     {
         KLOG_WARN_A(::duetos::core::LogArea::Linux, "linux/mm",
                     "mmap: W^X violation (PROT_WRITE|PROT_EXEC) rejected -> EACCES");
+        return kEACCES;
+    }
+    if (wants_jit && (!jit_allowed || (flags & kMapAnonymous) == 0 || is_shared))
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::Linux, "linux/mm",
+                    "mmap: temporal-W^X JIT request rejected (requires jit=1, kCapJitCode, private anon) -> EACCES");
         return kEACCES;
     }
 
@@ -599,11 +694,35 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
     if (is_fixed_noreplace && RangeHasAnyPresentPte(p->as, base, aligned))
         return kEEXIST;
 
+    const u64 jit_pages = wants_jit ? (aligned / mm::kPageSize) : 0ULL;
+    if (wants_jit)
+    {
+        if (jit_pages == 0 || jit_pages > core::Process::kMaxJitPagesPerProcess ||
+            !TryReserveJitPages(p, static_cast<u32>(jit_pages)))
+        {
+            KLOG_WARN_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap: JIT page quota exceeded -> ENOMEM; pages",
+                         jit_pages);
+            return kENOMEM;
+        }
+    }
+    DUETOS_DEFER_NAMED(release_jit_quota, {
+        if (wants_jit)
+            ReleaseJitPages(p, static_cast<u32>(jit_pages));
+    });
+
     u64 pte_flags = mm::kPagePresent | mm::kPageUser;
-    if ((prot & kProtWrite) != 0)
-        pte_flags |= mm::kPageWritable;
-    if ((prot & kProtExec) == 0)
-        pte_flags |= mm::kPageNoExecute;
+    if (wants_jit)
+    {
+        // Temporal W^X: JIT pages always map initially RW+NX (never W+X).
+        pte_flags |= mm::kPageWritable | mm::kPageNoExecute;
+    }
+    else
+    {
+        if ((prot & kProtWrite) != 0)
+            pte_flags |= mm::kPageWritable;
+        if ((prot & kProtExec) == 0)
+            pte_flags |= mm::kPageNoExecute;
+    }
 
     if ((flags & kMapAnonymous) != 0)
     {
@@ -634,6 +753,13 @@ i64 DoMmap(u64 addr, u64 len, u64 prot, u64 flags, u64 fd, u64 off)
         if (!mm::AddressSpaceCommitUserReservation(p->as, anonymous_reservation, base, anonymous_end))
             return kENOMEM;
         release_anonymous_mapping.dismiss();
+        if (wants_jit)
+        {
+            const bool initial_exec = ((prot & kProtExec) != 0) && ((prot & kProtWrite) == 0);
+            if (!MarkCommittedJitRange(p, base, aligned, initial_exec))
+                return kENOMEM;
+            release_jit_quota.dismiss();
+        }
         if (!is_fixed)
             p->linux_mmap_cursor += aligned;
         KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "mmap anon OK; base", base);
@@ -803,8 +929,13 @@ i64 DoMunmap(u64 addr, u64 len)
     u64 freed = memfd_freed;
     for (u64 va = unmap_begin; va < unmap_end; va += mm::kPageSize)
     {
+        const bool was_jit = (mm::AddressSpaceProbePteRaw(p->as, va) & mm::kPageUserJit) != 0;
         if (mm::AddressSpaceUnmapUserPage(p->as, va))
+        {
+            if (was_jit)
+                ReleaseJitPages(p, 1);
             ++freed;
+        }
     }
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "munmap OK; addr", addr);
     KLOG_INFO_AV(::duetos::core::LogArea::Linux, "linux/mm", "  pages_released", freed);

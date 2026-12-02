@@ -27,6 +27,15 @@
 #include "kernel32_32_internal.h"
 
 #include "../common/pe_resources.h"
+#include "../user32_32/user32_32_mui_paths.h"
+
+#define K32_SYS_HEAP_ALLOC 11
+#define K32_SYS_HEAP_FREE 12
+#define K32_SYS_FILE_OPEN 20
+#define K32_SYS_FILE_READ 21
+#define K32_SYS_FILE_CLOSE 22
+#define K32_PROCENV_VA 0x65000000u
+#define K32_MUI_MAX_BYTES (256u * 1024u)
 
 typedef long LONG_PTR;
 
@@ -87,21 +96,159 @@ static int res_view_for(HANDLE hModule, DUET_RES_VIEW* view)
     return duet_res_init(base, view);
 }
 
-/* Validate a caller-supplied HRSRC: it must be a 4-byte-aligned
- * IMAGE_RESOURCE_DATA_ENTRY inside this module's resource directory.
- * A fabricated or cross-module handle is rejected undereferenced. */
-static int res_decode_hrsrc(HANDLE hModule, HANDLE hResInfo, DUET_RES_VIEW* view, unsigned int* out_rva,
-                            unsigned int* out_size)
+static unsigned char* g_k32_mui_img = (unsigned char*)0;
+static DUET_RES_VIEW g_k32_mui_view;
+static int g_k32_mui_state = 0; /* 0=untried, 1=loaded, -1=absent */
+
+static int k32_is_exe_module(HANDLE hModule)
+{
+    if (hModule == (HANDLE)0)
+        return 1;
+    HANDLE exe = GetModuleHandleW((const wchar_t16*)0);
+    return exe != (HANDLE)0 && hModule == exe;
+}
+
+static int k32_try_open_mui_path(const char* path)
+{
+    unsigned len = 0u;
+    while (path[len] != '\0')
+        ++len;
+    if (len == 0u)
+        return 0;
+
+    int h = duet_syscall2(K32_SYS_FILE_OPEN, (unsigned)(unsigned long)path, len);
+    if (h < 0)
+        return 0;
+
+    unsigned char* raw = (unsigned char*)(unsigned long)(unsigned)duet_syscall1(K32_SYS_HEAP_ALLOC, K32_MUI_MAX_BYTES);
+    if (raw == (unsigned char*)0)
+    {
+        (void)duet_syscall1(K32_SYS_FILE_CLOSE, (unsigned)h);
+        return 0;
+    }
+
+    unsigned total = 0u;
+    while (total < K32_MUI_MAX_BYTES)
+    {
+        int got = duet_syscall3(K32_SYS_FILE_READ, (unsigned)h, (unsigned)(unsigned long)(raw + total),
+                                K32_MUI_MAX_BYTES - total);
+        if (got <= 0)
+            break;
+        total += (unsigned)got;
+    }
+    (void)duet_syscall1(K32_SYS_FILE_CLOSE, (unsigned)h);
+
+    if (total < 0x80u || raw[0] != 'M' || raw[1] != 'Z')
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    unsigned int lfanew = duet_res_u32(raw + 0x3Cu);
+    if (lfanew + 24u + 96u > total || duet_res_u32(raw + lfanew) != 0x00004550u)
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    unsigned int nsec = duet_res_u16(raw + lfanew + 6u);
+    unsigned int opt_sz = duet_res_u16(raw + lfanew + 20u);
+    unsigned int opt_off = lfanew + 24u;
+    if (opt_sz < 96u || opt_off + opt_sz + nsec * 40u > total)
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    unsigned int magic = duet_res_u16(raw + opt_off);
+    if (magic != 0x010Bu && magic != 0x020Bu)
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    unsigned int size_of_image = duet_res_u32(raw + opt_off + 56u);
+    unsigned int size_of_headers = duet_res_u32(raw + opt_off + 60u);
+    if (size_of_image == 0u || size_of_image > K32_MUI_MAX_BYTES || size_of_headers > total ||
+        size_of_headers > size_of_image)
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    unsigned char* img = (unsigned char*)(unsigned long)(unsigned)duet_syscall1(K32_SYS_HEAP_ALLOC, size_of_image);
+    if (img == (unsigned char*)0)
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+        return 0;
+    }
+    for (unsigned int i = 0u; i < size_of_image; ++i)
+        img[i] = 0u;
+    for (unsigned int i = 0u; i < size_of_headers; ++i)
+        img[i] = raw[i];
+    unsigned int sec_off = opt_off + opt_sz;
+    int sec_ok = 1;
+    for (unsigned int s = 0u; s < nsec; ++s)
+    {
+        const unsigned char* sh = raw + sec_off + s * 40u;
+        unsigned int va = duet_res_u32(sh + 12u);
+        unsigned int raw_sz = duet_res_u32(sh + 16u);
+        unsigned int raw_ptr = duet_res_u32(sh + 20u);
+        if (raw_sz == 0u)
+            continue;
+        if (raw_ptr + raw_sz > total || va + raw_sz > size_of_image)
+        {
+            sec_ok = 0;
+            break;
+        }
+        for (unsigned int k = 0u; k < raw_sz; ++k)
+            img[va + k] = raw[raw_ptr + k];
+    }
+    (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)raw);
+    if (!sec_ok || !duet_res_init(img, &g_k32_mui_view))
+    {
+        (void)duet_syscall1(K32_SYS_HEAP_FREE, (unsigned)(unsigned long)img);
+        return 0;
+    }
+    g_k32_mui_img = img;
+    return 1;
+}
+
+static int k32_mui_view(DUET_RES_VIEW* out_view)
+{
+    if (!out_view)
+        return 0;
+    if (g_k32_mui_state == 1)
+    {
+        *out_view = g_k32_mui_view;
+        return 1;
+    }
+    if (g_k32_mui_state < 0)
+        return 0;
+    g_k32_mui_state = -1;
+
+    const char* argv0 = (const char*)(K32_PROCENV_VA + 0x40u);
+    if (argv0[0] == '\0')
+        argv0 = (const char*)(K32_PROCENV_VA + 0x380u);
+
+    char cands[DUET32_MUI_MAX_CANDIDATES][DUET32_MUI_PATH_CAP];
+    const unsigned n = Duet32BuildMuiCandidatePaths(argv0, cands);
+    for (unsigned i = 0u; i < n; ++i)
+    {
+        if (k32_try_open_mui_path(cands[i]))
+        {
+            g_k32_mui_state = 1;
+            *out_view = g_k32_mui_view;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int res_decode_hrsrc_in_view(const DUET_RES_VIEW* view, HANDLE hResInfo, unsigned int* out_rva,
+                                    unsigned int* out_size)
 {
     const unsigned char* entry = (const unsigned char*)hResInfo;
-    const unsigned char* dir_start;
+    const unsigned char* dir_start = view->base + view->dir_rva;
     unsigned int offset;
     unsigned int rva;
     unsigned int size;
 
-    if (entry == (const unsigned char*)0 || !res_view_for(hModule, view))
-        return 0;
-    dir_start = view->base + view->dir_rva;
     if (entry < dir_start)
         return 0;
     offset = (unsigned int)(entry - dir_start);
@@ -119,6 +266,54 @@ static int res_decode_hrsrc(HANDLE hModule, HANDLE hResInfo, DUET_RES_VIEW* view
     return 1;
 }
 
+/* Validate a caller-supplied HRSRC: it must be a 4-byte-aligned
+ * IMAGE_RESOURCE_DATA_ENTRY inside this module's resource directory
+ * (or the running EXE's loaded `.mui` satellite when hModule is 0 or
+ * exe_base). A fabricated or cross-module handle is rejected
+ * undereferenced. */
+static int res_decode_hrsrc(HANDLE hModule, HANDLE hResInfo, DUET_RES_VIEW* view, unsigned int* out_rva,
+                            unsigned int* out_size)
+{
+    if (hResInfo == (HANDLE)0)
+        return 0;
+    if (res_view_for(hModule, view) && res_decode_hrsrc_in_view(view, hResInfo, out_rva, out_size))
+        return 1;
+    if (k32_is_exe_module(hModule) && k32_mui_view(view) && res_decode_hrsrc_in_view(view, hResInfo, out_rva, out_size))
+        return 1;
+    return 0;
+}
+
+static HANDLE res_find_in_view(const DUET_RES_VIEW* view, const DUET_RES_KEY* type, const DUET_RES_KEY* name,
+                               unsigned short wLanguage, DWORD* out_err)
+{
+    unsigned int name_dir;
+    unsigned int lang_dir;
+    unsigned int data_off;
+    int is_dir;
+
+    if (!duet_res_lookup(view, 0u, type, &name_dir, &is_dir) || !is_dir)
+    {
+        *out_err = ERROR_RESOURCE_TYPE_NOT_FOUND;
+        return (HANDLE)0;
+    }
+    if (!duet_res_lookup(view, name_dir, name, &lang_dir, &is_dir) || !is_dir)
+    {
+        *out_err = ERROR_RESOURCE_NAME_NOT_FOUND;
+        return (HANDLE)0;
+    }
+    if (!duet_res_pick_language(view, lang_dir, wLanguage, wLanguage != 0, &data_off))
+    {
+        *out_err = ERROR_RESOURCE_NAME_NOT_FOUND;
+        return (HANDLE)0;
+    }
+    if (duet_res_dir_at(view, data_off, DUET_RES_DATA_ENTRY_SIZE) == (const unsigned char*)0)
+    {
+        *out_err = ERROR_RESOURCE_NAME_NOT_FOUND;
+        return (HANDLE)0;
+    }
+    return (HANDLE)(void*)(view->base + view->dir_rva + data_off);
+}
+
 /* --- FindResource family ------------------------------------------ */
 
 __declspec(dllexport) HANDLE __stdcall FindResourceExW(HANDLE hModule, const wchar_t16* lpType, const wchar_t16* lpName,
@@ -127,45 +322,32 @@ __declspec(dllexport) HANDLE __stdcall FindResourceExW(HANDLE hModule, const wch
     DUET_RES_VIEW view;
     DUET_RES_KEY type;
     DUET_RES_KEY name;
-    unsigned int name_dir;
-    unsigned int lang_dir;
-    unsigned int data_off;
-    int is_dir;
+    DWORD err = ERROR_RESOURCE_TYPE_NOT_FOUND;
 
     if (lpType == (const wchar_t16*)0 || lpName == (const wchar_t16*)0)
     {
         SetLastError(ERROR_INVALID_PARAMETER);
         return (HANDLE)0;
     }
-    if (!res_view_for(hModule, &view))
-    {
-        SetLastError(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return (HANDLE)0;
-    }
 
     type = res_key_from_wide(lpType);
     name = res_key_from_wide(lpName);
-    if (!duet_res_lookup(&view, 0u, &type, &name_dir, &is_dir) || !is_dir)
+
+    if (res_view_for(hModule, &view))
     {
-        SetLastError(ERROR_RESOURCE_TYPE_NOT_FOUND);
-        return (HANDLE)0;
+        HANDLE found = res_find_in_view(&view, &type, &name, wLanguage, &err);
+        if (found != (HANDLE)0)
+            return found;
     }
-    if (!duet_res_lookup(&view, name_dir, &name, &lang_dir, &is_dir) || !is_dir)
+    if (k32_is_exe_module(hModule) && k32_mui_view(&view))
     {
-        SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
-        return (HANDLE)0;
+        DWORD mui_err = ERROR_RESOURCE_NAME_NOT_FOUND;
+        HANDLE found = res_find_in_view(&view, &type, &name, wLanguage, &mui_err);
+        if (found != (HANDLE)0)
+            return found;
     }
-    if (!duet_res_pick_language(&view, lang_dir, wLanguage, wLanguage != 0, &data_off))
-    {
-        SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
-        return (HANDLE)0;
-    }
-    if (duet_res_dir_at(&view, data_off, DUET_RES_DATA_ENTRY_SIZE) == (const unsigned char*)0)
-    {
-        SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);
-        return (HANDLE)0;
-    }
-    return (HANDLE)(void*)(view.base + view.dir_rva + data_off);
+    SetLastError(err);
+    return (HANDLE)0;
 }
 
 /* FindResource takes (name, type); FindResourceEx takes (type, name). */

@@ -1,0 +1,191 @@
+; steam_api_32.def — clean-room PE32 Steamworks API exports (steam_api.dll)
+LIBRARY steam_api.dll
+
+EXPORTS
+    ; Lifecycle & callbacks
+    SteamAPI_Init
+    SteamAPI_InitSafe
+    SteamAPI_InitFlat
+    SteamAPI_Shutdown
+    SteamAPI_RunCallbacks
+    SteamAPI_RestartAppIfNecessary
+    SteamAPI_IsSteamRunning
+    SteamAPI_GetHSteamUser
+    SteamAPI_GetHSteamPipe
+    SteamAPI_GetSteamInstallPath
+    SteamAPI_ReleaseCurrentThreadMemory
+    SteamAPI_SetTryCatchCallbacks
+    SteamAPI_SetBreakpadAppID
+    SteamAPI_UseBreakpadCrashHandler
+    SteamAPI_SetMiniDumpComment
+    SteamAPI_WriteMiniDump
+    SteamAPI_RegisterCallback
+    SteamAPI_UnregisterCallback
+    SteamAPI_RegisterCallResult
+    SteamAPI_UnregisterCallResult
+    SteamAPI_ManualDispatch_Init
+    SteamAPI_ManualDispatch_RunFrame
+    SteamAPI_ManualDispatch_GetNextCallback
+    SteamAPI_ManualDispatch_FreeLastCallback
+    SteamAPI_ManualDispatch_GetAPICallResult
+
+    ; SteamInternal & GameServer lifecycle
+    SteamInternal_ContextInit
+    SteamInternal_CreateInterface
+    SteamInternal_FindOrCreateUserInterface
+    SteamInternal_FindOrCreateGameServerInterface
+    SteamInternal_SteamAPI_Init
+    SteamInternal_GameServer_Init
+    SteamInternal_GameServer_Init_V2
+    SteamGameServer_Init
+    SteamGameServer_Shutdown
+    SteamGameServer_RunCallbacks
+    SteamGameServer_BSecure
+    SteamGameServer_GetSteamID
+    SteamGameServer_GetHSteamPipe
+    SteamGameServer_GetHSteamUser
+
+    ; Global interface accessors
+    SteamClient
+    SteamUser
+    SteamFriends
+    SteamUtils
+    SteamMatchmaking
+    SteamMatchmakingServers
+    SteamUserStats
+    SteamApps
+    SteamNetworking
+    SteamRemoteStorage
+    SteamScreenshots
+    SteamHTTP
+    SteamController
+    SteamUGC
+    SteamInput
+    SteamInventory
+    SteamNetworkingSockets
+    SteamNetworkingUtils
+    SteamGameServer
+    SteamGameServerUtils
+    SteamGameServerNetworking
+    SteamGameServerStats
+    SteamGameServerHTTP
+    SteamGameServerInventory
+    SteamGameServerUGC
+    SteamGameServerApps
+    SteamMusic
+    SteamVideo
+    SteamHTMLSurface
+    SteamParties
+    SteamParentalSettings
+    SteamRemotePlay
+
+    ; Versioned SteamAPI_Steam*_v* flat accessors (Steamworks SDK 1.48..1.60)
+    SteamAPI_SteamClient_v019 = SteamClient
+    SteamAPI_SteamClient_v020 = SteamClient
+    SteamAPI_SteamClient_v021 = SteamClient
+    SteamAPI_SteamUser_v020 = SteamUser
+    SteamAPI_SteamUser_v021 = SteamUser
+    SteamAPI_SteamUser_v023 = SteamUser
+    SteamAPI_SteamFriends_v017 = SteamFriends
+    SteamAPI_SteamUtils_v009 = SteamUtils
+    SteamAPI_SteamUtils_v010 = SteamUtils
+    SteamAPI_SteamMatchmaking_v009 = SteamMatchmaking
+    SteamAPI_SteamMatchmakingServers_v002 = SteamMatchmakingServers
+    SteamAPI_SteamUserStats_v011 = SteamUserStats
+    SteamAPI_SteamUserStats_v012 = SteamUserStats
+    SteamAPI_SteamUserStats_v013 = SteamUserStats
+    SteamAPI_SteamApps_v008 = SteamApps
+    SteamAPI_SteamNetworking_v006 = SteamNetworking
+    SteamAPI_SteamRemoteStorage_v014 = SteamRemoteStorage
+    SteamAPI_SteamRemoteStorage_v016 = SteamRemoteStorage
+    SteamAPI_SteamScreenshots_v003 = SteamScreenshots
+    SteamAPI_SteamHTTP_v003 = SteamHTTP
+    SteamAPI_SteamController_v007 = SteamController
+    SteamAPI_SteamController_v008 = SteamController
+    SteamAPI_SteamUGC_v014 = SteamUGC
+    SteamAPI_SteamUGC_v016 = SteamUGC
+    SteamAPI_SteamUGC_v018 = SteamUGC
+    SteamAPI_SteamUGC_v020 = SteamUGC
+    SteamAPI_SteamInput_v002 = SteamInput
+    SteamAPI_SteamInput_v005 = SteamInput
+    SteamAPI_SteamInput_v006 = SteamInput
+    SteamAPI_SteamInventory_v003 = SteamInventory
+    SteamAPI_SteamNetworkingSockets_SteamAPI_v009 = SteamNetworkingSockets
+    SteamAPI_SteamNetworkingSockets_SteamAPI_v012 = SteamNetworkingSockets
+    SteamAPI_SteamNetworkingUtils_SteamAPI_v003 = SteamNetworkingUtils
+    SteamAPI_SteamNetworkingUtils_SteamAPI_v004 = SteamNetworkingUtils
+    SteamAPI_SteamGameServer_v013 = SteamGameServer
+    SteamAPI_SteamGameServer_v015 = SteamGameServer
+    SteamAPI_SteamMusic_v001 = SteamMusic
+    SteamAPI_SteamVideo_v002 = SteamVideo
+    SteamAPI_SteamHTMLSurface_v005 = SteamHTMLSurface
+    SteamAPI_SteamParties_v002 = SteamParties
+    SteamAPI_SteamParentalSettings_v001 = SteamParentalSettings
+    SteamAPI_SteamRemotePlay_v001 = SteamRemotePlay
+    SteamAPI_SteamRemotePlay_v002 = SteamRemotePlay
+
+    ; Flat SteamAPI_ISteam* entry points
+    SteamAPI_ISteamUser_BLoggedOn
+    SteamAPI_ISteamUser_GetSteamID
+    SteamAPI_ISteamUser_GetHSteamUser
+    SteamAPI_ISteamUser_GetUserDataFolder
+    SteamAPI_ISteamFriends_GetPersonaName
+    SteamAPI_ISteamFriends_GetPersonaState
+    SteamAPI_ISteamFriends_GetFriendCount
+    SteamAPI_ISteamUtils_GetAppID
+    SteamAPI_ISteamUtils_GetIPCountry
+    SteamAPI_ISteamUtils_GetServerRealTime
+    SteamAPI_ISteamUtils_GetSecondsSinceAppActive
+    SteamAPI_ISteamUtils_IsOverlayEnabled
+    SteamAPI_ISteamUtils_GetCurrentBatteryPower
+    SteamAPI_ISteamUtils_GetSteamUILanguage
+    SteamAPI_ISteamApps_BIsSubscribed
+    SteamAPI_ISteamApps_BIsLowViolence
+    SteamAPI_ISteamApps_BIsCybercafe
+    SteamAPI_ISteamApps_BIsVACBanned
+    SteamAPI_ISteamApps_BIsSubscribedApp
+    SteamAPI_ISteamApps_BIsDlcInstalled
+    SteamAPI_ISteamApps_GetCurrentGameLanguage
+    SteamAPI_ISteamApps_GetAvailableGameLanguages
+    SteamAPI_ISteamApps_GetAppOwner
+    SteamAPI_ISteamApps_GetAppBuildId
+    SteamAPI_ISteamApps_GetAppInstallDir
+    SteamAPI_ISteamUserStats_RequestCurrentStats
+    SteamAPI_ISteamUserStats_GetStatInt32
+    SteamAPI_ISteamUserStats_GetStatFloat
+    SteamAPI_ISteamUserStats_SetStatInt32
+    SteamAPI_ISteamUserStats_SetStatFloat
+    SteamAPI_ISteamUserStats_GetAchievement
+    SteamAPI_ISteamUserStats_SetAchievement
+    SteamAPI_ISteamUserStats_ClearAchievement
+    SteamAPI_ISteamUserStats_StoreStats
+    SteamAPI_ISteamRemoteStorage_FileWrite
+    SteamAPI_ISteamRemoteStorage_FileRead
+    SteamAPI_ISteamRemoteStorage_FileExists
+    SteamAPI_ISteamRemoteStorage_FileDelete
+    SteamAPI_ISteamRemoteStorage_GetFileSize
+    SteamAPI_ISteamRemoteStorage_GetFileTimestamp
+    SteamAPI_ISteamRemoteStorage_GetFileCount
+    SteamAPI_ISteamRemoteStorage_GetFileNameAndSize
+    SteamAPI_ISteamRemoteStorage_GetQuota
+    SteamAPI_ISteamRemoteStorage_IsCloudEnabledForAccount
+    SteamAPI_ISteamRemoteStorage_IsCloudEnabledForApp
+    SteamAPI_ISteamInput_Init
+    SteamAPI_ISteamInput_Shutdown
+    SteamAPI_ISteamInput_RunFrame
+    SteamAPI_ISteamInput_GetConnectedControllers
+    SteamAPI_ISteamController_Init
+    SteamAPI_ISteamController_Shutdown
+    SteamAPI_ISteamController_RunFrame
+    SteamAPI_ISteamController_GetConnectedControllers
+    SteamAPI_ISteamClient_CreateSteamPipe
+    SteamAPI_ISteamClient_BReleaseSteamPipe
+    SteamAPI_ISteamClient_ConnectToGlobalUser
+    SteamAPI_ISteamClient_ReleaseUser
+    SteamAPI_ISteamClient_GetISteamUser
+    SteamAPI_ISteamClient_GetISteamFriends
+    SteamAPI_ISteamClient_GetISteamUtils
+    SteamAPI_ISteamClient_GetISteamApps
+    SteamAPI_ISteamClient_GetISteamUserStats
+    SteamAPI_ISteamClient_GetISteamRemoteStorage
+    SteamAPI_ISteamClient_GetISteamGenericInterface

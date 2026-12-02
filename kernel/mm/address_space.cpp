@@ -1195,6 +1195,10 @@ bool MapOwnedUserPage(AddressSpace* as, u64 virt, PhysAddr frame, u64 flags, u64
     {
         PanicAs("AddressSpaceMapUserPage: kPageGlobal on user page", flags);
     }
+    if ((flags & kPageUserJit) != 0)
+    {
+        PanicAs("AddressSpaceMapUserPage: kPageUserJit must be stamped via AddressSpaceMarkJitPage", flags);
+    }
     AddressSpaceMutationGuard mutation(*as);
     if (reservation_token == 0)
     {
@@ -1869,8 +1873,9 @@ core::Result<AddressSpace*> AddressSpaceFork(const AddressSpace* parent)
             return core::Err{core::ErrorCode::InvalidArgument};
         }
         // Extract flags: mask out the address bits, keep the
-        // protection / present / user / NX flags.
-        const u64 flags = parent_pte & ~kAddrMask;
+        // protection / present / user / NX flags, and strip any temporal-W^X
+        // JIT bit so forked children inherit strict NX + sticky ever-writable.
+        const u64 flags = UserPteFlagsForFork(parent_pte & ~kAddrMask);
         auto child_frame_r = AllocateFrame();
         if (!child_frame_r)
         {
@@ -1954,6 +1959,8 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
         PanicAs("AddressSpaceProtectUserPage: W^X violation", new_flags);
     if ((new_flags & kPageGlobal) != 0)
         PanicAs("AddressSpaceProtectUserPage: kPageGlobal on user page", new_flags);
+    if ((new_flags & kPageUserJit) != 0)
+        PanicAs("AddressSpaceProtectUserPage: kPageUserJit forbidden", new_flags);
 
     AddressSpaceMutationGuard mutation(*as);
     if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
@@ -2003,6 +2010,91 @@ bool AddressSpaceProtectUserPage(AddressSpace* as, u64 virt, u64 new_flags)
     // Protect downgrades (e.g. RW→RO) leave stale RW entries in
     // peer-CPU TLBs that allow writes through after the PTE was
     // already narrowed. Broadcast the shootdown. See class FF.
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownAddr(as, virt);
+    }
+    return true;
+}
+
+bool AddressSpaceMarkJitPage(AddressSpace* as, u64 virt)
+{
+    if (as == nullptr || (virt & 0xFFF) != 0)
+        return false;
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    if (virt > kUserMax)
+        return false;
+
+    AddressSpaceMutationGuard mutation(*as);
+    if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
+    {
+        return false;
+    }
+
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        bool owned_mapping = false;
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            if (as->regions[i].vaddr == virt)
+            {
+                owned_mapping = true;
+                break;
+            }
+        }
+        if (!owned_mapping)
+            return false;
+        u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
+        constexpr u64 kRequiredRwNx = kPagePresent | kPageUser | kPageWritable | kPageNoExecute;
+        if (pte == nullptr || (*pte & kRequiredRwNx) != kRequiredRwNx || (*pte & kPageGlobal) != 0)
+            return false;
+        *pte = (*pte) | kPageUserJit | kPageUserEverWritable;
+    }
+
+    {
+        ScopedTaskIrqEnableForShootdown shootdown_irq;
+        TlbShootdownAddr(as, virt);
+    }
+    return true;
+}
+
+bool AddressSpaceFlipJitPage(AddressSpace* as, u64 virt, bool to_exec)
+{
+    if (as == nullptr || (virt & 0xFFF) != 0)
+        return false;
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    if (virt > kUserMax)
+        return false;
+
+    AddressSpaceMutationGuard mutation(*as);
+    if (RangeOverlapsReservation(as, virt, virt + kPageSize) || RangeOverlapsWriteLease(as, virt, virt + kPageSize))
+    {
+        return false;
+    }
+
+    {
+        sync::SpinLockGuard guard(as->regions_lock);
+        bool owned_mapping = false;
+        for (u16 i = 0; i < as->region_count; ++i)
+        {
+            if (as->regions[i].vaddr == virt)
+            {
+                owned_mapping = true;
+                break;
+            }
+        }
+        if (!owned_mapping)
+            return false;
+        u64* pte = WalkToPteIn(as->pml4_virt, virt, nullptr);
+        if (pte == nullptr || !UserPteIsJit(*pte) || (*pte & kPageGlobal) != 0)
+            return false;
+        const u64 frame = *pte & kAddrMask;
+        const u64 next_pte = UserPteFlagsForJitFlip(frame, to_exec);
+        KASSERT(((next_pte & kPageWritable) == 0) || ((next_pte & kPageNoExecute) != 0), "mm/as",
+                "AddressSpaceFlipJitPage: W^X invariant violated");
+        *pte = next_pte;
+    }
+
     {
         ScopedTaskIrqEnableForShootdown shootdown_irq;
         TlbShootdownAddr(as, virt);
@@ -2752,9 +2844,63 @@ void AddressSpaceSelfTest()
             (AddressSpaceProbePteRaw(a, kCleanRxVa) & kPageUserEverWritable) != 0 ||
             !AddressSpaceProtectUserPage(a, kCleanRxVa, kPagePresent | kPageUser | kPageNoExecute) ||
             !AddressSpaceProtectUserPage(a, kCleanRxVa, kPagePresent | kPageUser) ||
-            !AddressSpaceUnmapUserPage(a, kCleanRxVa))
+            AddressSpaceMarkJitPage(a, kCleanRxVa) || !AddressSpaceUnmapUserPage(a, kCleanRxVa))
         {
             PanicAs("self-test: never-writable RX->RO->RX transition regressed", kCleanRxVa);
+        }
+    }
+
+    // Hardware temporal-W^X JIT primitives: strict RW+NX <-> RX flipping,
+    // zero simultaneous W+X, ordinary AddressSpaceProtectUserPage remains
+    // blocked, and AddressSpaceFork strips kPageUserJit into NX + ever-writable.
+    constexpr u64 kJitTestVa = kTestVa + 2 * kPageSize;
+    if (auto jit_frame_r = AllocateFrame(); !jit_frame_r)
+    {
+        PanicAs("self-test: AllocateFrame failed for temporal-W^X JIT check", kJitTestVa);
+    }
+    else
+    {
+        const PhysAddr jit_frame = jit_frame_r.value();
+        if (!AddressSpaceMapUserPage(a, kJitTestVa, jit_frame,
+                                     kPagePresent | kPageUser | kPageWritable | kPageNoExecute) ||
+            !AddressSpaceMarkJitPage(a, kJitTestVa) || !UserPteIsJit(AddressSpaceProbePteRaw(a, kJitTestVa)) ||
+            AddressSpaceProtectUserPage(a, kJitTestVa, kPagePresent | kPageUser) ||
+            !AddressSpaceFlipJitPage(a, kJitTestVa, true))
+        {
+            PanicAs("self-test: temporal-W^X mark/flip-to-RX failed", kJitTestVa);
+        }
+        const u64 rx_pte = AddressSpaceProbePteRaw(a, kJitTestVa);
+        if (!UserPteIsJit(rx_pte) || (rx_pte & kPageWritable) != 0 || (rx_pte & kPageNoExecute) != 0 ||
+            (rx_pte & kPageUserEverWritable) == 0)
+        {
+            PanicAs("self-test: temporal-W^X RX PTE violated invariants", rx_pte);
+        }
+        {
+            auto jit_fork_r = AddressSpaceFork(a);
+            if (!jit_fork_r)
+            {
+                PanicAs("self-test: AddressSpaceFork failed during temporal-W^X check", kJitTestVa);
+            }
+            AddressSpace* jit_forked = jit_fork_r.value();
+            const u64 child_pte = AddressSpaceProbePteRaw(jit_forked, kJitTestVa);
+            if ((child_pte & kPageUserJit) != 0 || (child_pte & kPageNoExecute) == 0 ||
+                (child_pte & kPageUserEverWritable) == 0 || AddressSpaceFlipJitPage(jit_forked, kJitTestVa, true) ||
+                AddressSpaceProtectUserPage(jit_forked, kJitTestVa, kPagePresent | kPageUser))
+            {
+                AddressSpaceRelease(jit_forked);
+                PanicAs("self-test: forked child inherited temporal-W^X JIT privilege", child_pte);
+            }
+            AddressSpaceRelease(jit_forked);
+        }
+        if (!AddressSpaceFlipJitPage(a, kJitTestVa, false))
+        {
+            PanicAs("self-test: temporal-W^X flip-to-RW+NX failed", kJitTestVa);
+        }
+        const u64 rw_pte = AddressSpaceProbePteRaw(a, kJitTestVa);
+        if (!UserPteIsJit(rw_pte) || (rw_pte & kPageWritable) == 0 || (rw_pte & kPageNoExecute) == 0 ||
+            !AddressSpaceUnmapUserPage(a, kJitTestVa))
+        {
+            PanicAs("self-test: temporal-W^X RW+NX PTE violated invariants", rw_pte);
         }
     }
 

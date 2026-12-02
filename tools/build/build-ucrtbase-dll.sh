@@ -150,7 +150,9 @@ set +e
     /export:sqrtf /export:fabsf /export:floorf /export:ceilf /export:roundf /export:truncf \
     /export:fmodf /export:copysignf /export:cbrtf /export:fmaf \
     /export:abort /export:signal /export:raise /export:_wgetenv \
-    /export:wcstol /export:wcstoul /export:wcstoll /export:wcstoull /export:strtod /export:strtof /export:wcstod \
+    /export:wcstol /export:wcstoul /export:wcstoll /export:wcstoull \
+    /export:_wcstoi64 /export:_wcstoui64 /export:strtoll /export:strtoull /export:_strtoi64 /export:_strtoui64 \
+    /export:strtod /export:strtof /export:wcstod \
     /export:wcscpy_s /export:wcsncpy_s /export:isxdigit /export:iscntrl /export:isgraph /export:ispunct \
     /export:isupper /export:islower /export:strspn /export:strerror_s \
     /export:_tzset /export:clock /export:_chsize_s /export:_chsize \

@@ -2004,20 +2004,39 @@ inline char AsciiToLower(char c)
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-// Case-insensitive strcmp for DLL names (Win32 convention —
-// lld-link capitalises inconsistently across toolchains).
+// Strip one trailing ".dll" (case-insensitive) when computing effective
+// comparison length, leaving bare ".dll" intact so it never matches "".
+inline u64 DllNameBaseLen(const char* s)
+{
+    u64 n = 0;
+    while (s[n] != '\0')
+        ++n;
+    if (n > 4 && s[n - 4] == '.' && AsciiToLower(s[n - 3]) == 'd' && AsciiToLower(s[n - 2]) == 'l' &&
+        AsciiToLower(s[n - 1]) == 'l')
+    {
+        return n - 4;
+    }
+    return n;
+}
+
+// Case-insensitive, `.dll`-suffix-tolerant strcmp for DLL names (Win32
+// convention — lld-link / delay-import tables / third-party toolchains
+// capitalise inconsistently and occasionally omit the ".dll" extension,
+// matching ProcessFindDllBaseByName and sxs_dll FindInSet).
 bool DllNameEqCI(const char* a, const char* b)
 {
     if (a == nullptr || b == nullptr)
         return a == b;
-    while (*a && *b)
+    const u64 la = DllNameBaseLen(a);
+    const u64 lb = DllNameBaseLen(b);
+    if (la != lb)
+        return false;
+    for (u64 i = 0; i < la; ++i)
     {
-        if (AsciiToLower(*a) != AsciiToLower(*b))
+        if (AsciiToLower(a[i]) != AsciiToLower(b[i]))
             return false;
-        ++a;
-        ++b;
     }
-    return *a == *b;
+    return true;
 }
 
 // Parse a PE-style forwarder string ("DllBase.TargetFunc" or
@@ -3170,6 +3189,8 @@ bool PeImportsDll(const u8* file, u64 file_len, const char* target_dll)
     if (file == nullptr || file_len == 0 || target_dll == nullptr || target_dll[0] == '\0')
         return false;
 
+    // Self-contained exact case-insensitive matcher (extracted verbatim by
+    // tests/host/test_pe_delay_import.cpp, which pins exact filename matching).
     auto ci_eq = [](const char* a, const char* b) -> bool
     {
         auto lower = [](char c) -> char { return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c; };

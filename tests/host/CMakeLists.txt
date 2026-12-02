@@ -2200,3 +2200,21 @@ target_link_libraries(test_linux_broad_abi PRIVATE Threads::Threads)
 # Broad Win32 & WoW64 Core Parity (PR #3): IEEE-754 transcendental math,
 # SYS_FILE_TRUNCATE ABI, and non-overlapping PE64/PE32 DLL VA ranges.
 add_host_test(broad_win32_wow64)
+
+# Capability-gated temporal-W^X JIT (`jit=1`), Steamworks clean-room shim
+# (`steam_shim=1`) load policy & `steam_appid.txt` / Cloud path parsers, and
+# PE32 `.mui` satellite candidate path builder (PR #4).
+add_host_test(jit_wx_steam_mui)
+target_compile_definitions(
+    test_jit_wx_steam_mui
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_include_directories(
+    test_jit_wx_steam_mui
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/user32_32"
+        "${CMAKE_SOURCE_DIR}/../../userland/libs/steam_api"
+)
+target_link_libraries(test_jit_wx_steam_mui PRIVATE Threads::Threads)

@@ -52,6 +52,186 @@ typedef struct
     unsigned int UnwindInfoAddress;
 } RUNTIME_FUNCTION;
 
+/* Dynamic x64 unwind table registry (RtlAddFunctionTable /
+ * RtlInstallFunctionTableCallback / RtlDeleteFunctionTable).
+ * Required by x64 JIT runtimes (Mono, .NET CoreCLR, V8, LLVM MCJIT)
+ * so generated code ranges register SEH unwind info cleanly. */
+typedef RUNTIME_FUNCTION* (*PGET_RUNTIME_FUNCTION_CALLBACK)(unsigned long long ControlPc, void* Context);
+
+typedef struct
+{
+    unsigned char in_use;
+    unsigned char is_callback;
+    unsigned int entry_count_or_len;
+    unsigned long long key;
+    unsigned long long base_address;
+    void* table_or_callback;
+    void* context;
+} NTDLL_DYN_FUNC_TABLE;
+
+#define NTDLL_MAX_DYN_FUNC_TABLES 64u
+static NTDLL_DYN_FUNC_TABLE g_dyn_func_tables[NTDLL_MAX_DYN_FUNC_TABLES];
+static volatile int g_dyn_func_lock = 0;
+
+static void ntdll_seh_yield(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)3) /* SYS_YIELD */ : "memory");
+    (void)rv;
+}
+
+static void ntdll_dyn_lock(void)
+{
+    int expected = 0;
+    while (!__atomic_compare_exchange_n(&g_dyn_func_lock, &expected, 1, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+    {
+        expected = 0;
+        ntdll_seh_yield();
+    }
+}
+
+static void ntdll_dyn_unlock(void)
+{
+    __atomic_store_n(&g_dyn_func_lock, 0, __ATOMIC_RELEASE);
+}
+
+__declspec(dllexport) unsigned char RtlAddFunctionTable(void* FunctionTable, unsigned int EntryCount,
+                                                        unsigned long long BaseAddress)
+{
+    if (!FunctionTable || EntryCount == 0u)
+        return 0u;
+    const unsigned long long key = (unsigned long long)FunctionTable;
+    ntdll_dyn_lock();
+    int slot = -1;
+    for (unsigned int i = 0u; i < NTDLL_MAX_DYN_FUNC_TABLES; ++i)
+    {
+        if (g_dyn_func_tables[i].in_use && g_dyn_func_tables[i].key == key)
+        {
+            slot = (int)i;
+            break;
+        }
+        if (!g_dyn_func_tables[i].in_use && slot < 0)
+            slot = (int)i;
+    }
+    if (slot < 0)
+    {
+        ntdll_dyn_unlock();
+        return 0u;
+    }
+    g_dyn_func_tables[slot].in_use = 1u;
+    g_dyn_func_tables[slot].is_callback = 0u;
+    g_dyn_func_tables[slot].entry_count_or_len = EntryCount;
+    g_dyn_func_tables[slot].key = key;
+    g_dyn_func_tables[slot].base_address = BaseAddress;
+    g_dyn_func_tables[slot].table_or_callback = FunctionTable;
+    g_dyn_func_tables[slot].context = (void*)0;
+    ntdll_dyn_unlock();
+    return 1u;
+}
+
+__declspec(dllexport) unsigned char RtlInstallFunctionTableCallback(unsigned long long TableIdentifier,
+                                                                    unsigned long long BaseAddress, unsigned int Length,
+                                                                    void* Callback, void* Context,
+                                                                    const unsigned short* OutOfProcessCallbackDll)
+{
+    (void)OutOfProcessCallbackDll;
+    /* Per x64 Windows ABI, TableIdentifier MUST have low 2 bits == 0x3. */
+    if ((TableIdentifier & 0x3ULL) != 0x3ULL || !Callback || Length == 0u ||
+        (unsigned long long)Length > (~0ULL - BaseAddress))
+        return 0u;
+    ntdll_dyn_lock();
+    int slot = -1;
+    for (unsigned int i = 0u; i < NTDLL_MAX_DYN_FUNC_TABLES; ++i)
+    {
+        if (g_dyn_func_tables[i].in_use && g_dyn_func_tables[i].key == TableIdentifier)
+        {
+            slot = (int)i;
+            break;
+        }
+        if (!g_dyn_func_tables[i].in_use && slot < 0)
+            slot = (int)i;
+    }
+    if (slot < 0)
+    {
+        ntdll_dyn_unlock();
+        return 0u;
+    }
+    g_dyn_func_tables[slot].in_use = 1u;
+    g_dyn_func_tables[slot].is_callback = 1u;
+    g_dyn_func_tables[slot].entry_count_or_len = Length;
+    g_dyn_func_tables[slot].key = TableIdentifier;
+    g_dyn_func_tables[slot].base_address = BaseAddress;
+    g_dyn_func_tables[slot].table_or_callback = Callback;
+    g_dyn_func_tables[slot].context = Context;
+    ntdll_dyn_unlock();
+    return 1u;
+}
+
+__declspec(dllexport) unsigned char RtlDeleteFunctionTable(void* FunctionTable)
+{
+    if (!FunctionTable)
+        return 0u;
+    const unsigned long long key = (unsigned long long)FunctionTable;
+    unsigned char removed = 0u;
+    ntdll_dyn_lock();
+    for (unsigned int i = 0u; i < NTDLL_MAX_DYN_FUNC_TABLES; ++i)
+    {
+        if (g_dyn_func_tables[i].in_use && g_dyn_func_tables[i].key == key)
+        {
+            g_dyn_func_tables[i].in_use = 0u;
+            removed = 1u;
+            break;
+        }
+    }
+    ntdll_dyn_unlock();
+    return removed;
+}
+
+static void* ntdll_lookup_dynamic_function_entry(unsigned long long ControlPc, unsigned long long* ImageBase)
+{
+    for (unsigned int i = 0u; i < NTDLL_MAX_DYN_FUNC_TABLES; ++i)
+    {
+        ntdll_dyn_lock();
+        NTDLL_DYN_FUNC_TABLE snap = g_dyn_func_tables[i];
+        ntdll_dyn_unlock();
+        if (!snap.in_use)
+            continue;
+        if (snap.is_callback)
+        {
+            if (ControlPc >= snap.base_address &&
+                (ControlPc - snap.base_address) < (unsigned long long)snap.entry_count_or_len)
+            {
+                PGET_RUNTIME_FUNCTION_CALLBACK cb = (PGET_RUNTIME_FUNCTION_CALLBACK)snap.table_or_callback;
+                RUNTIME_FUNCTION* rf = cb ? cb(ControlPc, snap.context) : (RUNTIME_FUNCTION*)0;
+                if (rf != (RUNTIME_FUNCTION*)0)
+                {
+                    if (ImageBase != (unsigned long long*)0)
+                        *ImageBase = snap.base_address;
+                    return (void*)rf;
+                }
+            }
+        }
+        else if (ControlPc >= snap.base_address && (ControlPc - snap.base_address) <= 0xFFFFFFFFULL)
+        {
+            const unsigned int off = (unsigned int)(ControlPc - snap.base_address);
+            const RUNTIME_FUNCTION* fns = (const RUNTIME_FUNCTION*)snap.table_or_callback;
+            if (fns)
+            {
+                for (unsigned int j = 0u; j < snap.entry_count_or_len; ++j)
+                {
+                    if (off >= fns[j].BeginAddress && off < fns[j].EndAddress)
+                    {
+                        if (ImageBase != (unsigned long long*)0)
+                            *ImageBase = snap.base_address;
+                        return (void*)&fns[j];
+                    }
+                }
+            }
+        }
+    }
+    return (void*)0;
+}
+
 /* Real table-based RtlLookupFunctionEntry: find the
  * RUNTIME_FUNCTION whose [Begin,End) covers ControlPc by reading
  * the owning module's in-memory .pdata
@@ -60,8 +240,8 @@ typedef struct
  * so an SEH walk that crosses the EXE↔kernel32↔ntdll boundary
  * resolves every frame. Falls back to the EXE base when the
  * kernel can't classify the VA (keeps single-module PEs working
- * even pre-registration). Pure reads of the already-mapped
- * image — no control-flow effect. */
+ * even pre-registration), and finally consults the dynamic JIT
+ * function-table registry. Pure reads of already-mapped state. */
 __declspec(dllexport) void* RtlLookupFunctionEntry(unsigned long long ControlPc, unsigned long long* ImageBase,
                                                    void* HistoryTable)
 {
@@ -69,29 +249,31 @@ __declspec(dllexport) void* RtlLookupFunctionEntry(unsigned long long ControlPc,
     unsigned long long base = ntdll_module_base_by_va(ControlPc);
     if (base == 0)
         base = ntdll_exe_base();
-    if (base == 0 || ControlPc < base)
-        return (void*)0;
-    DUET_PE_VIEW view;
-    if (!duet_pe_parse((const void*)base, &view) || ControlPc - base >= view.size)
-        return (void*)0;
-    if (ImageBase != (unsigned long long*)0)
-        *ImageBase = base;
-    const RUNTIME_FUNCTION* fns = (const RUNTIME_FUNCTION*)(view.base + view.pdata_rva);
-    const unsigned int n = view.pdata_size / (unsigned int)sizeof(RUNTIME_FUNCTION);
-    const unsigned int off = (unsigned int)(ControlPc - base);
-    /* .pdata is sorted by BeginAddress — binary search. */
-    unsigned int lo = 0, hi = n;
-    while (lo < hi)
+    if (base != 0 && ControlPc >= base)
     {
-        const unsigned int mid = lo + (hi - lo) / 2;
-        if (off < fns[mid].BeginAddress)
-            hi = mid;
-        else if (off >= fns[mid].EndAddress)
-            lo = mid + 1;
-        else
-            return (void*)&fns[mid];
+        DUET_PE_VIEW view;
+        if (duet_pe_parse((const void*)base, &view) && ControlPc - base < view.size)
+        {
+            if (ImageBase != (unsigned long long*)0)
+                *ImageBase = base;
+            const RUNTIME_FUNCTION* fns = (const RUNTIME_FUNCTION*)(view.base + view.pdata_rva);
+            const unsigned int n = view.pdata_size / (unsigned int)sizeof(RUNTIME_FUNCTION);
+            const unsigned int off = (unsigned int)(ControlPc - base);
+            /* .pdata is sorted by BeginAddress — binary search. */
+            unsigned int lo = 0, hi = n;
+            while (lo < hi)
+            {
+                const unsigned int mid = lo + (hi - lo) / 2;
+                if (off < fns[mid].BeginAddress)
+                    hi = mid;
+                else if (off >= fns[mid].EndAddress)
+                    lo = mid + 1;
+                else
+                    return (void*)&fns[mid];
+            }
+        }
     }
-    return (void*)0;
+    return ntdll_lookup_dynamic_function_entry(ControlPc, ImageBase);
 }
 
 /* CONTEXT GPR offsets by x64 unwind register number (RSP=4). */

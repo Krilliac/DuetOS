@@ -2909,6 +2909,8 @@ const char* CapName(Cap c)
         return "PowerTune";
     case kCapServiceControl:
         return "ServiceControl";
+    case kCapJitCode:
+        return "JitCode";
     case kCapCount:
         return "<sentinel>";
     default:
@@ -3273,6 +3275,7 @@ void ProcessSelfTest()
     Expect(StrEqual(CapName(kCapSchedPriority), "SchedPriority"), "CapName(SchedPriority)");
     Expect(StrEqual(CapName(kCapPowerTune), "PowerTune"), "CapName(PowerTune)");
     Expect(StrEqual(CapName(kCapServiceControl), "ServiceControl"), "CapName(ServiceControl)");
+    Expect(StrEqual(CapName(kCapJitCode), "JitCode"), "CapName(JitCode)");
     Expect(StrEqual(CapName(kCapCount), "<sentinel>"), "CapName(kCapCount) == <sentinel>");
 
     // Catches "added an enum value, forgot the switch arm" — every

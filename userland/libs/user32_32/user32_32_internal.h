@@ -234,4 +234,8 @@ void user32_record_set_enabled(HWND hwnd, int enabled);
 unsigned user32_record_title(HWND hwnd, char* out, unsigned cap);
 unsigned user32_record_class(HWND hwnd, char* out, unsigned cap);
 
+/* Module-base & MUI satellite helpers (user32_32_mui.c). */
+const void* user32_32_exe_base(void);
+int user32_32_is_exe_module(HINSTANCE inst);
+
 #endif /* DUETOS_USER32_32_INTERNAL_H */
