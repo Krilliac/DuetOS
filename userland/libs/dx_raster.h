@@ -320,6 +320,112 @@ static DX_NO_BUILTIN inline void dxr_shade_tri(DxBackBuffer* bb, int x0, int y0,
     }
 }
 
+/* Z-buffered Gouraud-shaded triangle for 3D rendering. Supports optional
+ * backface culling (when cull_backface == 0, CW and CCW faces both render).
+ * Uses bb->depth (allocated lazily via dx_bb_ensure_depth) for <= depth test. */
+static DX_NO_BUILTIN inline void dxr_shade_tri_z(DxBackBuffer* bb, int x0, int y0, float z0, int x1, int y1, float z1,
+                                                 int x2, int y2, float z2, DWORD c0, DWORD c1, DWORD c2,
+                                                 int cull_backface)
+{
+    if (!bb || !bb->pixels)
+        return;
+    long long area = dxr_edge(x0, y0, x1, y1, x2, y2);
+    if (area == 0)
+        return;
+    if (area < 0)
+    {
+        if (cull_backface)
+            return;
+        int tx = x1;
+        x1 = x2;
+        x2 = tx;
+        int ty = y1;
+        y1 = y2;
+        y2 = ty;
+        float tz = z1;
+        z1 = z2;
+        z2 = tz;
+        DWORD tc = c1;
+        c1 = c2;
+        c2 = tc;
+        area = -area;
+    }
+
+    int min_x = x0;
+    if (x1 < min_x)
+        min_x = x1;
+    if (x2 < min_x)
+        min_x = x2;
+    int min_y = y0;
+    if (y1 < min_y)
+        min_y = y1;
+    if (y2 < min_y)
+        min_y = y2;
+    int max_x = x0;
+    if (x1 > max_x)
+        max_x = x1;
+    if (x2 > max_x)
+        max_x = x2;
+    int max_y = y0;
+    if (y1 > max_y)
+        max_y = y1;
+    if (y2 > max_y)
+        max_y = y2;
+    if (min_x < 0)
+        min_x = 0;
+    if (min_y < 0)
+        min_y = 0;
+    if (max_x >= (int)bb->width)
+        max_x = (int)bb->width - 1;
+    if (max_y >= (int)bb->height)
+        max_y = (int)bb->height - 1;
+    if (min_x > max_x || min_y > max_y)
+        return;
+
+    int bias0 = dxr_edge_is_top_left(x1, y1, x2, y2) ? 0 : -1;
+    int bias1 = dxr_edge_is_top_left(x2, y2, x0, y0) ? 0 : -1;
+    int bias2 = dxr_edge_is_top_left(x0, y0, x1, y1) ? 0 : -1;
+
+    DWORD* px = (DWORD*)bb->pixels;
+    float* zbuf = bb->depth;
+    UINT pitch = bb->width;
+    float inv_area = 1.0f / (float)area;
+
+    BYTE a0 = (BYTE)((c0 >> 24) & 0xFF), r0 = (BYTE)((c0 >> 16) & 0xFF);
+    BYTE g0 = (BYTE)((c0 >> 8) & 0xFF), b0 = (BYTE)(c0 & 0xFF);
+    BYTE a1 = (BYTE)((c1 >> 24) & 0xFF), r1 = (BYTE)((c1 >> 16) & 0xFF);
+    BYTE g1 = (BYTE)((c1 >> 8) & 0xFF), b1 = (BYTE)(c1 & 0xFF);
+    BYTE a2 = (BYTE)((c2 >> 24) & 0xFF), r2 = (BYTE)((c2 >> 16) & 0xFF);
+    BYTE g2 = (BYTE)((c2 >> 8) & 0xFF), b2 = (BYTE)(c2 & 0xFF);
+
+    for (int y = min_y; y <= max_y; ++y)
+    {
+        for (int x = min_x; x <= max_x; ++x)
+        {
+            long long w0 = dxr_edge(x1, y1, x2, y2, x, y) + bias0;
+            long long w1 = dxr_edge(x2, y2, x0, y0, x, y) + bias1;
+            long long w2 = dxr_edge(x0, y0, x1, y1, x, y) + bias2;
+            if (w0 < 0 || w1 < 0 || w2 < 0)
+                continue;
+            UINT idx = (UINT)y * pitch + (UINT)x;
+            if (zbuf)
+            {
+                float z = ((float)w0 * z0 + (float)w1 * z1 + (float)w2 * z2) * inv_area;
+                if (z < 0.0f || z > 1.0f || z > zbuf[idx])
+                    continue;
+                zbuf[idx] = z;
+            }
+            long long rr = (w0 * r0 + w1 * r1 + w2 * r2) / area;
+            long long gg = (w0 * g0 + w1 * g1 + w2 * g2) / area;
+            long long bb_ = (w0 * b0 + w1 * b1 + w2 * b2) / area;
+            long long aa = (w0 * a0 + w1 * a1 + w2 * a2) / area;
+            DWORD packed =
+                ((DWORD)(BYTE)aa << 24) | ((DWORD)(BYTE)rr << 16) | ((DWORD)(BYTE)gg << 8) | (DWORD)(BYTE)bb_;
+            px[idx] = packed;
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- *
  * 4x4 matrix math (row-major, D3D convention)                      *
  *                                                                  *
@@ -372,6 +478,17 @@ static DX_NO_BUILTIN inline DxVec4 dxr_vec_mul_mat(const DxVec4* v, const DxMat4
     return r;
 }
 
+/* Column-major / DirectXMath-transposed multiply: out = M_col * v (dot of each row with v). */
+static DX_NO_BUILTIN inline DxVec4 dxr_vec_mul_mat_col(const DxVec4* v, const DxMat4* m)
+{
+    DxVec4 r;
+    r.x = m->m[0] * v->x + m->m[1] * v->y + m->m[2] * v->z + m->m[3] * v->w;
+    r.y = m->m[4] * v->x + m->m[5] * v->y + m->m[6] * v->z + m->m[7] * v->w;
+    r.z = m->m[8] * v->x + m->m[9] * v->y + m->m[10] * v->z + m->m[11] * v->w;
+    r.w = m->m[12] * v->x + m->m[13] * v->y + m->m[14] * v->z + m->m[15] * v->w;
+    return r;
+}
+
 /* Apply perspective divide + viewport mapping. Returns 0 if the
  * vertex is behind the near plane (w <= 0); the caller drops the
  * triangle. NDC is [-1, 1] in x/y; viewport maps that to the back
@@ -388,6 +505,27 @@ static DX_NO_BUILTIN inline int dxr_project(const DxVec4* clip, int vp_x, int vp
         *out_x = vp_x + (int)((ndc_x * 0.5f + 0.5f) * (float)vp_w);
     if (out_y)
         *out_y = vp_y + (int)((1.0f - (ndc_y * 0.5f + 0.5f)) * (float)vp_h);
+    return 1;
+}
+
+/* 3D perspective divide + viewport mapping with NDC depth [0, 1]. Drops w <= 0.0001. */
+static DX_NO_BUILTIN inline int dxr_project_z(const DxVec4* clip, int vp_x, int vp_y, int vp_w, int vp_h, int* out_x,
+                                              int* out_y, float* out_z)
+{
+    if (clip->w <= 0.0001f)
+        return 0;
+    float inv_w = 1.0f / clip->w;
+    float ndc_x = clip->x * inv_w;
+    float ndc_y = clip->y * inv_w;
+    float ndc_z = clip->z * inv_w;
+    if (ndc_x < -8.0f || ndc_x > 8.0f || ndc_y < -8.0f || ndc_y > 8.0f)
+        return 0;
+    if (out_x)
+        *out_x = vp_x + (int)((ndc_x * 0.5f + 0.5f) * (float)vp_w);
+    if (out_y)
+        *out_y = vp_y + (int)((1.0f - (ndc_y * 0.5f + 0.5f)) * (float)vp_h);
+    if (out_z)
+        *out_z = ndc_z;
     return 1;
 }
 

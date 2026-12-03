@@ -31,6 +31,7 @@
  */
 
 #include "user32_32_internal.h"
+#include "../user32/user32_wsprintf_core.h"
 
 /* ------------------------------------------------------------------
  * Per-window record table
@@ -648,4 +649,13 @@ __declspec(dllexport) int __stdcall MapWindowPoints(HWND from, HWND to, struct u
         }
     }
     return (int)(((unsigned)(dy & 0xFFFF) << 16) | ((unsigned)dx & 0xFFFF));
+}
+
+__declspec(dllexport) int __cdecl wsprintfA(char* out, const char* fmt, ...)
+{
+    duetos_valist ap;
+    __builtin_va_start(ap, fmt);
+    int n = duetos_wvsnprintf_a(out, 1025, fmt, ap);
+    __builtin_va_end(ap);
+    return n < 0 ? 0 : n;
 }

@@ -224,6 +224,7 @@ constinit FatSectorCache g_fat_cache = {};
 void Fat32InvalidateFatCache()
 {
     g_fat_cache.valid = false;
+    Fat32InvalidateClusterCursorCache();
 }
 
 // Read the FAT entry for `cluster`. Returns 0x0FFFFFFF on I/O error
@@ -589,6 +590,7 @@ bool Fat32Probe(u32 block_handle, u32* out_index)
 
     g_volume_used[slot] = true;
     RecomputeVolumeHighWater();
+    Fat32InvalidateFatCache();
     if (out_index != nullptr)
         *out_index = slot;
     // Register the adopted (DuetOS-owned) volume's whole partition with
@@ -654,6 +656,7 @@ bool Fat32MountForeignReadOnly(u32 block_handle, u32* out_index)
 
     g_volume_used[slot] = true;
     RecomputeVolumeHighWater();
+    Fat32InvalidateFatCache();
     if (out_index != nullptr)
         *out_index = slot;
 
@@ -697,6 +700,8 @@ bool Fat32ForgetVolume(u32 block_handle)
         g_volume_used[i] = false;
         VZero(&g_volumes[i], sizeof(g_volumes[i]));
         RecomputeVolumeHighWater();
+        Fat32InvalidateFatCache();
+        Fat32InvalidatePathCache();
         return true;
     }
     return false;
@@ -715,6 +720,8 @@ bool Fat32ForgetVolume(u32 block_handle)
         VZero(&g_volumes[i], sizeof(g_volumes[i]));
     }
     g_volume_count = 0;
+    Fat32InvalidateFatCache();
+    Fat32InvalidatePathCache();
     arch::SerialWrite("[fs/fat32] shutdown: dropped ");
     arch::SerialWriteHex(static_cast<u64>(dropped));
     arch::SerialWrite(" volume snapshot(s)\n");

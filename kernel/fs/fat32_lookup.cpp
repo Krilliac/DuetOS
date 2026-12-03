@@ -398,6 +398,7 @@ void Fat32InvalidatePathCache()
     if (next == 0)
         next = 1; // skip the "never filled" sentinel on wrap
     __atomic_store_n(&g_path_cache_gen, next, __ATOMIC_RELEASE);
+    Fat32InvalidateClusterCursorCache();
 }
 } // namespace internal
 

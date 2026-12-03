@@ -739,9 +739,12 @@ inline constexpr u64 kWinMaxPresentBytes = 16ULL * 1024ULL * 1024ULL;
 /// Install a dynamically-allocated BGRA8888 client pixel surface (`src_w * src_h`)
 /// onto window `h` for compositor presentation (Vulkan swapchain / OpenGL / large BitBlt).
 /// Must be called under CompositorLock(). Returns the previous buffer pointer (or
-/// `new_pixels` unchanged if `h` is invalid) so the caller can KFree it AFTER
-/// dropping CompositorLock().
-u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h);
+/// `new_pixels` unchanged if `h` is invalid) so the caller can KFree or recycle it
+/// AFTER dropping CompositorLock(). When non-null, `old_w_out` and `old_h_out` receive
+/// the previous buffer's pixel dimensions (0 when there was no previous buffer or `h`
+/// was invalid).
+u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h, u32* old_w_out = nullptr,
+                             u32* old_h_out = nullptr);
 
 /// Drop every recorded GDI primitive for `h` (and reset the blit
 /// pool). Issued by SYS_WIN_BEGIN_PAINT each paint cycle and by

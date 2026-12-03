@@ -3480,3 +3480,104 @@ __declspec(dllexport) BOOL SwapBuffers(HDC dc)
         return g_wgl_swap_buffers(dc);
     return dc ? 1 : 0;
 }
+
+__declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWidth, INT DestHeight, INT xSrc, INT ySrc,
+                                        INT SrcWidth, INT SrcHeight, const void* lpBits, const void* lpbmi, UINT iUsage,
+                                        DWORD rop)
+{
+    (void)iUsage;
+    (void)rop;
+    if (!dc || !lpBits || !lpbmi || SrcWidth <= 0 || SrcHeight <= 0 || DestWidth <= 0 || DestHeight <= 0)
+        return 0;
+    const unsigned char* bmi = (const unsigned char*)lpbmi;
+    INT bi_w = (INT)gdi32_rd32(bmi + 4u);
+    INT bi_h_raw = (INT)gdi32_rd32(bmi + 8u);
+    UINT bpp = gdi32_rd16(bmi + 14u);
+    int top_down = (bi_h_raw < 0);
+    INT bi_h = top_down ? -bi_h_raw : bi_h_raw;
+    if (bi_w <= 0 || bi_h <= 0)
+        return 0;
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd || (bpp != 32u && bpp != 24u))
+        return SrcHeight;
+    INT dw = DestWidth > 2048 ? 2048 : DestWidth;
+    INT dh = DestHeight > 2048 ? 2048 : DestHeight;
+    unsigned long long bytes = (unsigned long long)(unsigned int)dw * (unsigned long long)(unsigned int)dh * 4ULL;
+    long long buf_addr =
+        gdi32_syscall4(SYS_VIRTUAL_ALLOC, (long long)bytes, (long long)(GDI_MEM_RESERVE | GDI_MEM_COMMIT),
+                       (long long)GDI_PAGE_READWRITE, 0);
+    if (!buf_addr)
+        return 0;
+    DWORD* dst = (DWORD*)(unsigned long long)buf_addr;
+    const unsigned char* src = (const unsigned char*)lpBits;
+    unsigned long long src_stride =
+        (((unsigned long long)(unsigned int)bi_w * (unsigned long long)bpp + 31ULL) / 32ULL) * 4ULL;
+    for (INT dy = 0; dy < dh; ++dy)
+    {
+        INT sy_rel = ySrc + (INT)(((long long)dy * (long long)SrcHeight) / (long long)dh);
+        if (sy_rel < 0)
+            sy_rel = 0;
+        else if (sy_rel >= bi_h)
+            sy_rel = bi_h - 1;
+        INT row = top_down ? sy_rel : (bi_h - 1 - sy_rel);
+        const unsigned char* srow = src + (unsigned long long)(unsigned int)row * src_stride;
+        DWORD* drow = dst + (unsigned long long)(unsigned int)dy * (unsigned long long)(unsigned int)dw;
+        for (INT dx = 0; dx < dw; ++dx)
+        {
+            INT sx = xSrc + (INT)(((long long)dx * (long long)SrcWidth) / (long long)dw);
+            if (sx < 0)
+                sx = 0;
+            else if (sx >= bi_w)
+                sx = bi_w - 1;
+            if (bpp == 32u)
+            {
+                const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 4ULL;
+                DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
+                drow[dx] = px;
+            }
+            else
+            {
+                const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 3ULL;
+                DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
+                drow[dx] = px;
+            }
+        }
+    }
+    (void)gdi32_syscall6(102 /* SYS_GDI_BITBLT */, (long long)(unsigned long long)hwnd, (long long)xDest,
+                         (long long)yDest, (long long)dw, (long long)dh, buf_addr);
+    (void)gdi32_syscall3(SYS_VIRTUAL_FREE, buf_addr, 0, (long long)GDI_MEM_RELEASE);
+    return SrcHeight;
+}
+
+__declspec(dllexport) INT SetDIBitsToDevice(HDC dc, INT xDest, INT yDest, DWORD w, DWORD h, INT xSrc, INT ySrc,
+                                            UINT StartScan, UINT cLines, const void* lpvBits, const void* lpbmi,
+                                            UINT ColorUse)
+{
+    (void)StartScan;
+    if (cLines == 0)
+        return 0;
+    return StretchDIBits(dc, xDest, yDest, (INT)w, (INT)h, xSrc, ySrc, (INT)w, (INT)h, lpvBits, lpbmi, ColorUse,
+                         0x00CC0020u);
+}
+
+__declspec(dllexport) HRGN CreatePolygonRgn(const void* pptl, INT cPoint, INT iMode)
+{
+    (void)iMode;
+    if (!pptl || cPoint <= 0)
+        return CreateRectRgn(0, 0, 0, 0);
+    const POINT* pts = (const POINT*)pptl;
+    INT min_x = pts[0].x, max_x = pts[0].x;
+    INT min_y = pts[0].y, max_y = pts[0].y;
+    for (INT i = 1; i < cPoint; ++i)
+    {
+        if (pts[i].x < min_x)
+            min_x = pts[i].x;
+        if (pts[i].x > max_x)
+            max_x = pts[i].x;
+        if (pts[i].y < min_y)
+            min_y = pts[i].y;
+        if (pts[i].y > max_y)
+            max_y = pts[i].y;
+    }
+    return CreateRectRgn(min_x, min_y, max_x, max_y);
+}

@@ -380,13 +380,10 @@ void PaintTriangle(i32 ax, i32 ay, i32 bx, i32 by, i32 cx, i32 cy, spirv::Progra
         return;
     const bool ccw = area2 > 0;
 
-    // Hard cap: with a CPU fragment shader the per-pixel cost is
-    // ~1000x a memcpy, so a 1080p fullscreen triangle would take
-    // many seconds. Cap the painted area so a runaway draw doesn't
-    // brick the boot; the cap is generous enough for hello-world
-    // shaders (256x256 ≈ 64k pixel invocations) but stops a
-    // pathological caller painting the desktop.
-    constexpr u64 kMaxPaintedPixels = 262144;
+    // Hard cap: bound per-triangle CPU fragment shader work so a
+    // pathological draw cannot wedge the kernel, while covering full
+    // 1920x1080 (2,073,600 px) fullscreen triangles for 3D engines.
+    constexpr u64 kMaxPaintedPixels = 2097152;
     u64 painted = 0;
     u32 pixel_xy[2];
     u32 argb = 0;

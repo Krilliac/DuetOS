@@ -267,9 +267,14 @@ __declspec(dllexport) HANDLE __stdcall LoadLibraryExA(const char* lpLibFileName,
  * enum has been 22 for as long as the range has existed. That path
  * leaks the snapshot. Fixed here; the 64-bit file is owned by
  * another lane. */
+static int k32_32_find_close_slot(unsigned raw);
+
 __declspec(dllexport) BOOL __stdcall FindClose(HANDLE hFindFile)
 {
-    duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)(unsigned long)hFindFile);
+    unsigned raw = (unsigned)(unsigned long)hFindFile;
+    if (k32_32_find_close_slot(raw))
+        return 1;
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, raw);
     return 1;
 }
 
@@ -669,4 +674,1043 @@ __declspec(dllexport) DWORD __stdcall GetTempFileNameA(const char* lpPathName, c
 __declspec(dllexport) unsigned short __stdcall SetThreadUILanguage(unsigned short LangId)
 {
     return LangId != 0 ? LangId : 0x0409u;
+}
+
+/* ------------------------------------------------------------------
+ * Wave 5 Classic WoW 1.12.1 / PE32 kernel32_32 completeness (63 exports)
+ * ------------------------------------------------------------------ */
+
+extern __declspec(dllexport) void __stdcall GetSystemTime(void* lpSystemTime);
+extern __declspec(dllexport) void __stdcall GetSystemTimeAsFileTime(void* lpFileTime);
+extern __declspec(dllexport) DWORD __stdcall WaitForSingleObject(HANDLE hHandle, DWORD dwMilliseconds);
+extern __declspec(dllexport) HANDLE __stdcall OpenMutexW(DWORD desired, BOOL inherit, const wchar_t16* name);
+
+static int k32_32_tolower(int c)
+{
+    return (c >= 'A' && c <= 'Z') ? (c + 32) : c;
+}
+
+static int k32_32_wildcard_match(const char* pat, const char* str)
+{
+    const char* star_p = (const char*)0;
+    const char* star_s = (const char*)0;
+    while (*str)
+    {
+        if (*pat == '*')
+        {
+            star_p = pat++;
+            star_s = str;
+        }
+        else if (*pat == '?' || k32_32_tolower((unsigned char)*pat) == k32_32_tolower((unsigned char)*str))
+        {
+            ++pat;
+            ++str;
+        }
+        else if (star_p)
+        {
+            pat = star_p + 1;
+            str = ++star_s;
+        }
+        else
+        {
+            return 0;
+        }
+    }
+    while (*pat == '*')
+        ++pat;
+    return *pat == '\0';
+}
+
+__declspec(dllexport) UINT __stdcall SetHandleCount(UINT uNumber)
+{
+    return uNumber;
+}
+
+__declspec(dllexport) BOOL __stdcall Beep(DWORD dwFreq, DWORD dwDuration)
+{
+    (void)dwFreq;
+    (void)dwDuration;
+    return 1;
+}
+
+__declspec(dllexport) void __stdcall FatalAppExitA(UINT uAction, const char* lpMessageText)
+{
+    (void)uAction;
+    if (lpMessageText)
+        OutputDebugStringA(lpMessageText);
+    (void)duet_syscall1(0 /* SYS_EXIT */, 1u);
+}
+
+__declspec(dllexport) int __stdcall CompareFileTime(const DWORD* ft1, const DWORD* ft2)
+{
+    if (!ft1 || !ft2)
+        return 0;
+    if (ft1[1] != ft2[1])
+        return (ft1[1] < ft2[1]) ? -1 : 1;
+    if (ft1[0] != ft2[0])
+        return (ft1[0] < ft2[0]) ? -1 : 1;
+    return 0;
+}
+
+__declspec(dllexport) int __stdcall CompareStringA(DWORD locale, DWORD flags, const char* s1, int c1, const char* s2,
+                                                   int c2)
+{
+    (void)locale;
+    if (!s1 || !s2)
+        return 0;
+    int ci = (flags & 1u) != 0;
+    int i = 0;
+    for (;;)
+    {
+        int e1 = (c1 >= 0) ? (i >= c1) : (s1[i] == '\0');
+        int e2 = (c2 >= 0) ? (i >= c2) : (s2[i] == '\0');
+        if (e1 && e2)
+            return 2; /* CSTR_EQUAL */
+        if (e1)
+            return 1; /* CSTR_LESS_THAN */
+        if (e2)
+            return 3; /* CSTR_GREATER_THAN */
+        int a = (unsigned char)s1[i];
+        int b = (unsigned char)s2[i];
+        if (ci)
+        {
+            a = k32_32_tolower(a);
+            b = k32_32_tolower(b);
+        }
+        if (a != b)
+            return (a < b) ? 1 : 3;
+        ++i;
+    }
+}
+
+static unsigned k32_32_norm_path(const char* src, char* dst, unsigned cap)
+{
+    unsigned pos = 0;
+    if (!src || cap < 2u)
+    {
+        if (dst && cap > 0u)
+            dst[0] = '\0';
+        return 0;
+    }
+    const char* p = src;
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
+    {
+        p += 2;
+        if (*p == '\\' || *p == '/')
+            ++p;
+        static const char kRoot[] = "/disk/0/";
+        for (unsigned i = 0; kRoot[i] && pos + 1u < cap; ++i)
+            dst[pos++] = kRoot[i];
+    }
+    while (*p && pos + 1u < cap)
+    {
+        dst[pos++] = (*p == '\\') ? '/' : *p;
+        ++p;
+    }
+    dst[pos] = '\0';
+    return pos;
+}
+
+__declspec(dllexport) BOOL __stdcall CreateDirectoryA(const char* lpPathName, void* lpSecurityAttributes)
+{
+    (void)lpSecurityAttributes;
+    if (!lpPathName)
+        return 0;
+    char norm[260];
+    unsigned len = k32_32_norm_path(lpPathName, norm, (unsigned)sizeof(norm));
+    int rc = duet_syscall2(180 /* SYS_FILE_MKDIR */, (unsigned)(unsigned long)norm, len);
+    return rc >= 0 ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall DeleteFileA(const char* lpFileName)
+{
+    if (!lpFileName)
+        return 0;
+    char norm[260];
+    unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
+    int rc = duet_syscall2(143 /* SYS_FILE_UNLINK */, (unsigned)(unsigned long)norm, len);
+    return rc >= 0 ? 1 : 0;
+}
+
+typedef struct
+{
+    char name[64];
+    unsigned attributes;
+    unsigned pad;
+    unsigned size_lo;
+    unsigned size_hi;
+    unsigned char reserved[16];
+} K32DirReport32;
+
+typedef struct
+{
+    int in_use;
+    int dir_h;
+    char pattern[64];
+} K32FindSlot32;
+
+static K32FindSlot32 s_find_slots[8];
+
+static int k32_32_find_close_slot(unsigned raw)
+{
+    if (raw < 0xF1000001u || raw >= 0xF1000009u)
+        return 0;
+    K32FindSlot32* sl = &s_find_slots[raw - 0xF1000001u];
+    if (sl->in_use)
+    {
+        (void)duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)sl->dir_h);
+        sl->in_use = 0;
+    }
+    return 1;
+}
+
+static void k32_32_fill_find_data(void* lpFindFileData, const K32DirReport32* rep)
+{
+    unsigned char* d = (unsigned char*)lpFindFileData;
+    for (unsigned i = 0; i < 320u; ++i)
+        d[i] = 0;
+    *(DWORD*)(d + 0) = rep->attributes ? rep->attributes : 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+    *(DWORD*)(d + 28) = rep->size_hi;
+    *(DWORD*)(d + 32) = rep->size_lo;
+    unsigned i = 0;
+    for (; i < 63u && rep->name[i]; ++i)
+        d[44u + i] = (unsigned char)rep->name[i];
+    d[44u + i] = 0;
+}
+
+__declspec(dllexport) BOOL __stdcall FindNextFileA(HANDLE hFindFile, void* lpFindFileData)
+{
+    if (!lpFindFileData)
+        return 0;
+    unsigned raw = (unsigned)(unsigned long)hFindFile;
+    if (raw < 0xF1000001u || raw >= 0xF1000009u)
+    {
+        SetLastError(18u /* ERROR_NO_MORE_FILES */);
+        return 0;
+    }
+    K32FindSlot32* sl = &s_find_slots[raw - 0xF1000001u];
+    if (!sl->in_use)
+    {
+        SetLastError(18u);
+        return 0;
+    }
+    K32DirReport32 rep;
+    for (;;)
+    {
+        int rc = duet_syscall2(155 /* SYS_DIR_NEXT */, (unsigned)sl->dir_h, (unsigned)(unsigned long)&rep);
+        if (rc <= 0)
+        {
+            SetLastError(18u /* ERROR_NO_MORE_FILES */);
+            return 0;
+        }
+        if (k32_32_wildcard_match(sl->pattern, rep.name))
+        {
+            k32_32_fill_find_data(lpFindFileData, &rep);
+            return 1;
+        }
+    }
+}
+
+__declspec(dllexport) HANDLE __stdcall FindFirstFileA(const char* lpFileName, void* lpFindFileData)
+{
+    if (!lpFileName || !lpFindFileData)
+    {
+        SetLastError(2u /* ERROR_FILE_NOT_FOUND */);
+        return (HANDLE)-1;
+    }
+    char norm[260];
+    unsigned len = k32_32_norm_path(lpFileName, norm, (unsigned)sizeof(norm));
+    int slash = -1;
+    for (int i = (int)len - 1; i >= 0; --i)
+    {
+        if (norm[i] == '/')
+        {
+            slash = i;
+            break;
+        }
+    }
+    char dir[260];
+    const char* pat = norm;
+    if (slash >= 0)
+    {
+        unsigned di = (slash == 0) ? 1u : (unsigned)slash;
+        for (unsigned i = 0; i < di; ++i)
+            dir[i] = norm[i];
+        dir[di] = '\0';
+        pat = norm + slash + 1;
+    }
+    else
+    {
+        dir[0] = '.';
+        dir[1] = '\0';
+    }
+    int dh = duet_syscall1(154 /* SYS_DIR_OPEN */, (unsigned)(unsigned long)dir);
+    if (dh < 0)
+    {
+        SetLastError(2u);
+        return (HANDLE)-1;
+    }
+    int slot = -1;
+    for (int i = 0; i < 8; ++i)
+    {
+        if (!s_find_slots[i].in_use)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0)
+    {
+        (void)duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)dh);
+        SetLastError(8u);
+        return (HANDLE)-1;
+    }
+    s_find_slots[slot].in_use = 1;
+    s_find_slots[slot].dir_h = dh;
+    unsigned pi = 0;
+    while (pat[pi] && pi < 63u)
+    {
+        s_find_slots[slot].pattern[pi] = pat[pi];
+        ++pi;
+    }
+    s_find_slots[slot].pattern[pi] = '\0';
+    HANDLE h = (HANDLE)(unsigned long)(0xF1000001u + (unsigned)slot);
+    if (!FindNextFileA(h, lpFindFileData))
+    {
+        (void)duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)dh);
+        s_find_slots[slot].in_use = 0;
+        SetLastError(2u);
+        return (HANDLE)-1;
+    }
+    return h;
+}
+
+typedef struct
+{
+    int in_use;
+    HANDLE hfile;
+    unsigned size;
+} K32MapSlot32;
+
+static K32MapSlot32 s_map_slots[16];
+
+void k32_32_close_mapping(unsigned raw)
+{
+    if (raw >= 0xD04A0001u && raw < 0xD04A0011u)
+        s_map_slots[raw - 0xD04A0001u].in_use = 0;
+}
+
+__declspec(dllexport) HANDLE __stdcall CreateFileMappingA(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh,
+                                                          DWORD sizeLow, const char* lpName)
+{
+    (void)sec;
+    (void)protect;
+    (void)sizeHigh;
+    (void)lpName;
+    unsigned sz = sizeLow;
+    if (sz == 0u && hFile != (HANDLE)-1 && Duet32IsFileHandle(hFile))
+    {
+        unsigned fsz = 0;
+        if (duet_syscall2(24 /* SYS_FILE_FSTAT */, (unsigned)(unsigned long)hFile, (unsigned)(unsigned long)&fsz) == 0)
+            sz = fsz;
+    }
+    if (sz == 0u)
+        sz = 4096u;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!s_map_slots[i].in_use)
+        {
+            s_map_slots[i].in_use = 1;
+            s_map_slots[i].hfile = hFile;
+            s_map_slots[i].size = sz;
+            return (HANDLE)(unsigned long)(0xD04A0001u + (unsigned)i);
+        }
+    }
+    return (HANDLE)0;
+}
+
+__declspec(dllexport) void* __stdcall MapViewOfFile(HANDLE hFileMappingObject, DWORD dwDesiredAccess,
+                                                    DWORD dwFileOffsetHigh, DWORD dwFileOffsetLow,
+                                                    unsigned dwNumberOfBytesToMap)
+{
+    (void)dwDesiredAccess;
+    (void)dwFileOffsetHigh;
+    unsigned raw = (unsigned)(unsigned long)hFileMappingObject;
+    if (raw < 0xD04A0001u || raw >= 0xD04A0011u)
+        return (void*)0;
+    K32MapSlot32* sl = &s_map_slots[raw - 0xD04A0001u];
+    if (!sl->in_use)
+        return (void*)0;
+    unsigned sz = dwNumberOfBytesToMap ? dwNumberOfBytesToMap : sl->size;
+    if (sz > 64u * 1024u * 1024u)
+        sz = 64u * 1024u * 1024u;
+    void* mem = VirtualAlloc((void*)0, sz, 0x3000u, 0x04u);
+    if (!mem)
+        return (void*)0;
+    if (sl->hfile != (HANDLE)-1 && Duet32IsFileHandle(sl->hfile))
+    {
+        (void)duet_syscall3(23 /* SYS_FILE_SEEK */, (unsigned)(unsigned long)sl->hfile, dwFileOffsetLow, 0u);
+        unsigned total = 0;
+        while (total < sz)
+        {
+            int n = duet_syscall3(21 /* SYS_FILE_READ */, (unsigned)(unsigned long)sl->hfile,
+                                  (unsigned)(unsigned long)((unsigned char*)mem + total), sz - total);
+            if (n <= 0)
+                break;
+            total += (unsigned)n;
+        }
+    }
+    return mem;
+}
+
+__declspec(dllexport) BOOL __stdcall UnmapViewOfFile(const void* lpBaseAddress)
+{
+    if (!lpBaseAddress)
+        return 0;
+    return VirtualFree((void*)lpBaseAddress, 0u, 0x8000u);
+}
+
+__declspec(dllexport) BOOL __stdcall FlushFileBuffers(HANDLE hFile)
+{
+    (void)hFile;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall DuplicateHandle(HANDLE hSrcProc, HANDLE hSrc, HANDLE hDstProc, HANDLE* lpDst,
+                                                     DWORD access, BOOL inherit, DWORD opts)
+{
+    (void)hSrcProc;
+    (void)hDstProc;
+    (void)access;
+    (void)inherit;
+    (void)opts;
+    if (!lpDst)
+        return 0;
+    *lpDst = hSrc;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE __stdcall CreateIoCompletionPort(HANDLE FileHandle, HANDLE ExistingCompletionPort,
+                                                              unsigned CompletionKey, DWORD NumberOfConcurrentThreads)
+{
+    (void)FileHandle;
+    (void)CompletionKey;
+    (void)NumberOfConcurrentThreads;
+    return ExistingCompletionPort ? ExistingCompletionPort : (HANDLE)0x10C00001u;
+}
+
+__declspec(dllexport) BOOL __stdcall PostQueuedCompletionStatus(HANDLE CompletionPort, DWORD dwNumberOfBytesTransferred,
+                                                                unsigned dwCompletionKey, void* lpOverlapped)
+{
+    (void)CompletionPort;
+    (void)dwNumberOfBytesTransferred;
+    (void)dwCompletionKey;
+    (void)lpOverlapped;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetQueuedCompletionStatus(HANDLE CompletionPort, DWORD* lpNumberOfBytesTransferred,
+                                                               unsigned* lpCompletionKey, void** lpOverlapped,
+                                                               DWORD dwMilliseconds)
+{
+    (void)CompletionPort;
+    (void)dwMilliseconds;
+    if (lpNumberOfBytesTransferred)
+        *lpNumberOfBytesTransferred = 0u;
+    if (lpCompletionKey)
+        *lpCompletionKey = 0u;
+    if (lpOverlapped)
+        *lpOverlapped = (void*)0;
+    SetLastError(258u /* WAIT_TIMEOUT */);
+    return 0;
+}
+
+static char s_cwd32[260] = "C:\\";
+
+__declspec(dllexport) DWORD __stdcall GetCurrentDirectoryA(DWORD nBufferLength, char* lpBuffer)
+{
+    unsigned len = 0;
+    while (s_cwd32[len])
+        ++len;
+    if (!lpBuffer || nBufferLength <= len)
+        return len + 1u;
+    for (unsigned i = 0; i <= len; ++i)
+        lpBuffer[i] = s_cwd32[i];
+    return len;
+}
+
+__declspec(dllexport) BOOL __stdcall SetCurrentDirectoryA(const char* lpPathName)
+{
+    if (!lpPathName || !lpPathName[0])
+        return 0;
+    unsigned i = 0;
+    while (lpPathName[i] && i + 1u < (unsigned)sizeof(s_cwd32))
+    {
+        s_cwd32[i] = lpPathName[i];
+        ++i;
+    }
+    s_cwd32[i] = '\0';
+    return 1;
+}
+
+__declspec(dllexport) UINT __stdcall GetDriveTypeA(const char* lpRootPathName)
+{
+    (void)lpRootPathName;
+    return 3u; /* DRIVE_FIXED */
+}
+
+__declspec(dllexport) char* __stdcall GetEnvironmentStrings(void)
+{
+    static char s_env[] = "OS=Windows_NT\0PATH=C:\\Windows\\System32\0";
+    return s_env;
+}
+
+__declspec(dllexport) char* __stdcall GetEnvironmentStringsA(void)
+{
+    return GetEnvironmentStrings();
+}
+
+__declspec(dllexport) wchar_t16* __stdcall GetEnvironmentStringsW(void)
+{
+    static wchar_t16 s_env_w[] = {'O', 'S',  '=', 'D', 'u', 'e',  't', 'O', 'S', 0,   'P', 'A',
+                                  'T', 'H',  '=', 'C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w',
+                                  's', '\\', 'S', 'y', 's', 't',  'e', 'm', '3', '2', 0,   0};
+    return s_env_w;
+}
+
+__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsA(char* penv)
+{
+    (void)penv;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsW(wchar_t16* penv)
+{
+    (void)penv;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetEnvironmentVariableA(const char* lpName, const char* lpValue)
+{
+    (void)lpName;
+    (void)lpValue;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetComputerNameA(char* lpBuffer, DWORD* nSize)
+{
+    static const char kHost[] = "DUETOS";
+    if (!nSize)
+        return 0;
+    if (!lpBuffer || *nSize < 7u)
+    {
+        *nSize = 7u;
+        return 0;
+    }
+    for (unsigned i = 0; i < 7u; ++i)
+        lpBuffer[i] = kHost[i];
+    *nSize = 6u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetExitCodeProcess(HANDLE hProcess, DWORD* lpExitCode)
+{
+    (void)hProcess;
+    if (lpExitCode)
+        *lpExitCode = 0u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetFileTime(HANDLE hFile, DWORD* lpCreation, DWORD* lpAccess, DWORD* lpWrite)
+{
+    (void)hFile;
+    if (lpCreation)
+    {
+        lpCreation[0] = 0xDC9E0000u;
+        lpCreation[1] = 0x01DA43B5u;
+    }
+    if (lpAccess)
+    {
+        lpAccess[0] = 0xDC9E0000u;
+        lpAccess[1] = 0x01DA43B5u;
+    }
+    if (lpWrite)
+    {
+        lpWrite[0] = 0xDC9E0000u;
+        lpWrite[1] = 0x01DA43B5u;
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetFileTime(HANDLE hFile, const void* c, const void* a, const void* w)
+{
+    (void)hFile;
+    (void)c;
+    (void)a;
+    (void)w;
+    return 1;
+}
+
+__declspec(dllexport) DWORD __stdcall GetFullPathNameA(const char* lpFileName, DWORD nBufferLength, char* lpBuffer,
+                                                       char** lpFilePart)
+{
+    if (!lpFileName)
+        return 0;
+    unsigned len = 0;
+    while (lpFileName[len])
+        ++len;
+    if (!lpBuffer || nBufferLength <= len)
+        return len + 1u;
+    char* last_sep = (char*)0;
+    for (unsigned i = 0; i <= len; ++i)
+    {
+        lpBuffer[i] = lpFileName[i];
+        if (lpBuffer[i] == '\\' || lpBuffer[i] == '/')
+            last_sep = lpBuffer + i + 1;
+    }
+    if (lpFilePart)
+        *lpFilePart = last_sep ? last_sep : lpBuffer;
+    return len;
+}
+
+__declspec(dllexport) void __stdcall GetLocalTime(void* lpSystemTime)
+{
+    GetSystemTime(lpSystemTime);
+}
+
+__declspec(dllexport) DWORD __stdcall GetTimeZoneInformation(void* lpTimeZoneInformation)
+{
+    if (!lpTimeZoneInformation)
+        return 0xFFFFFFFFu;
+    unsigned char* p = (unsigned char*)lpTimeZoneInformation;
+    for (unsigned i = 0; i < 172u; ++i)
+        p[i] = 0;
+    return 0u; /* TIME_ZONE_ID_UNKNOWN */
+}
+
+__declspec(dllexport) BOOL __stdcall SystemTimeToFileTime(const unsigned short* st, DWORD* ft)
+{
+    (void)st;
+    if (!ft)
+        return 0;
+    GetSystemTimeAsFileTime(ft);
+    return 1;
+}
+
+__declspec(dllexport) DWORD __stdcall GetUserDefaultLCID(void)
+{
+    return 0x0409u;
+}
+
+__declspec(dllexport) BOOL __stdcall IsValidLocale(DWORD locale, DWORD dwFlags)
+{
+    (void)locale;
+    (void)dwFlags;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall EnumSystemLocalesA(void* proc, DWORD flags)
+{
+    (void)proc;
+    (void)flags;
+    return 1;
+}
+
+__declspec(dllexport) int __stdcall GetLocaleInfoA(DWORD locale, DWORD lctype, char* lpLCData, int cchData)
+{
+    (void)locale;
+    const char* val = "en-US";
+    if ((lctype & 0xFFFFu) == 0x000Eu) /* LOCALE_SDECIMAL */
+        val = ".";
+    else if ((lctype & 0xFFFFu) == 0x000Fu) /* LOCALE_STHOUSAND */
+        val = ",";
+    else if ((lctype & 0xFFFFu) == 0x1004u) /* LOCALE_IDEFAULTANSICODEPAGE */
+        val = "1252";
+    int n = 0;
+    while (val[n])
+        ++n;
+    if (!lpLCData || cchData == 0)
+        return n + 1;
+    if (cchData < n + 1)
+        return 0;
+    for (int i = 0; i <= n; ++i)
+        lpLCData[i] = val[i];
+    return n + 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetStringTypeA(DWORD locale, DWORD dwInfoType, const char* lpSrcStr, int cchSrc,
+                                                    unsigned short* lpCharType)
+{
+    (void)locale;
+    (void)dwInfoType;
+    if (!lpSrcStr || !lpCharType)
+        return 0;
+    int len = cchSrc;
+    if (len < 0)
+    {
+        len = 0;
+        while (lpSrcStr[len])
+            ++len;
+        ++len;
+    }
+    for (int i = 0; i < len; ++i)
+    {
+        unsigned char c = (unsigned char)lpSrcStr[i];
+        unsigned short f = 0;
+        if (c >= 'A' && c <= 'Z')
+            f |= 0x01u | 0x100u;
+        if (c >= 'a' && c <= 'z')
+            f |= 0x02u | 0x100u;
+        if (c >= '0' && c <= '9')
+            f |= 0x04u | 0x80u;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n')
+            f |= 0x08u;
+        lpCharType[i] = f;
+    }
+    return 1;
+}
+
+__declspec(dllexport) int __stdcall LCMapStringA(DWORD locale, DWORD dwMapFlags, const char* lpSrcStr, int cchSrc,
+                                                 char* lpDestStr, int cchDest)
+{
+    (void)locale;
+    if (!lpSrcStr)
+        return 0;
+    int len = cchSrc;
+    if (len < 0)
+    {
+        len = 0;
+        while (lpSrcStr[len])
+            ++len;
+        ++len;
+    }
+    if (!lpDestStr || cchDest == 0)
+        return len;
+    if (cchDest < len)
+        return 0;
+    for (int i = 0; i < len; ++i)
+    {
+        char c = lpSrcStr[i];
+        if ((dwMapFlags & 0x100u) && c >= 'A' && c <= 'Z')
+            c = (char)(c + 32);
+        else if ((dwMapFlags & 0x200u) && c >= 'a' && c <= 'z')
+            c = (char)(c - 32);
+        lpDestStr[i] = c;
+    }
+    return len;
+}
+
+__declspec(dllexport) UINT __stdcall GetSystemDirectoryA(char* lpBuffer, UINT uSize)
+{
+    static const char kSys[] = "C:\\Windows\\System32";
+    unsigned len = 19u;
+    if (!lpBuffer || uSize <= len)
+        return len + 1u;
+    for (unsigned i = 0; i <= len; ++i)
+        lpBuffer[i] = kSys[i];
+    return len;
+}
+
+__declspec(dllexport) UINT __stdcall GetWindowsDirectoryA(char* lpBuffer, UINT uSize)
+{
+    static const char kWin[] = "C:\\Windows";
+    unsigned len = 10u;
+    if (!lpBuffer || uSize <= len)
+        return len + 1u;
+    for (unsigned i = 0; i <= len; ++i)
+        lpBuffer[i] = kWin[i];
+    return len;
+}
+
+__declspec(dllexport) DWORD __stdcall GetTempPathA(DWORD nBufferLength, char* lpBuffer)
+{
+    return GetTempPath2A(nBufferLength, lpBuffer);
+}
+
+__declspec(dllexport) BOOL __stdcall GetVolumeInformationA(const char* root, char* volName, DWORD volSize,
+                                                           DWORD* serial, DWORD* maxComp, DWORD* fsFlags, char* fsName,
+                                                           DWORD fsSize)
+{
+    (void)root;
+    if (volName && volSize > 6u)
+    {
+        static const char kVol[] = "DUETOS";
+        for (unsigned i = 0; i < 7u; ++i)
+            volName[i] = kVol[i];
+    }
+    if (serial)
+        *serial = 0xD0E50001u;
+    if (maxComp)
+        *maxComp = 255u;
+    if (fsFlags)
+        *fsFlags = 0x00000003u;
+    if (fsName && fsSize > 4u)
+    {
+        static const char kFs[] = "NTFS";
+        for (unsigned i = 0; i < 5u; ++i)
+            fsName[i] = kFs[i];
+    }
+    return 1;
+}
+
+__declspec(dllexport) HANDLE __stdcall GlobalAlloc(UINT uFlags, unsigned dwBytes)
+{
+    return LocalAlloc(uFlags, dwBytes);
+}
+
+__declspec(dllexport) HANDLE __stdcall GlobalFree(HANDLE hMem)
+{
+    return LocalFree(hMem);
+}
+
+__declspec(dllexport) void* __stdcall GlobalLock(HANDLE hMem)
+{
+    return hMem;
+}
+
+__declspec(dllexport) BOOL __stdcall GlobalUnlock(HANDLE hMem)
+{
+    (void)hMem;
+    return 1;
+}
+
+__declspec(dllexport) void __stdcall GlobalMemoryStatus(DWORD* lpBuffer)
+{
+    if (!lpBuffer)
+        return;
+    lpBuffer[0] = 32u;                   /* dwLength */
+    lpBuffer[1] = 20u;                   /* dwMemoryLoad */
+    lpBuffer[2] = 1024u * 1024u * 1024u; /* dwTotalPhys = 1 GiB */
+    lpBuffer[3] = 768u * 1024u * 1024u;  /* dwAvailPhys */
+    lpBuffer[4] = 1024u * 1024u * 1024u; /* dwTotalPageFile */
+    lpBuffer[5] = 768u * 1024u * 1024u;  /* dwAvailPageFile */
+    lpBuffer[6] = 2048u * 1024u * 1024u; /* dwTotalVirtual */
+    lpBuffer[7] = 1536u * 1024u * 1024u; /* dwAvailVirtual */
+}
+
+__declspec(dllexport) BOOL __stdcall IsBadCodePtr(const void* lpfn)
+{
+    return lpfn == (const void*)0 ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsBadReadPtr(const void* lp, unsigned ucb)
+{
+    (void)ucb;
+    return lp == (const void*)0 ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall IsBadWritePtr(void* lp, unsigned ucb)
+{
+    (void)ucb;
+    return lp == (void*)0 ? 1 : 0;
+}
+
+/* 32-bit safe MulDiv without 64-bit __aulldiv libcall. */
+__declspec(dllexport) int __stdcall MulDiv(int nNumber, int nNumerator, int nDenominator)
+{
+    if (nDenominator == 0)
+        return -1;
+    int neg = 0;
+    unsigned long long a =
+        (nNumber < 0) ? (neg ^= 1, (unsigned long long)(-(long long)nNumber)) : (unsigned long long)nNumber;
+    unsigned long long b =
+        (nNumerator < 0) ? (neg ^= 1, (unsigned long long)(-(long long)nNumerator)) : (unsigned long long)nNumerator;
+    unsigned long long d = (nDenominator < 0) ? (neg ^= 1, (unsigned long long)(-(long long)nDenominator))
+                                              : (unsigned long long)nDenominator;
+    unsigned long long num = a * b + (d >> 1);
+    unsigned long long q = 0;
+    unsigned long long rem = 0;
+    for (int bit = 63; bit >= 0; --bit)
+    {
+        rem = (rem << 1) | ((num >> bit) & 1ULL);
+        if (rem >= d)
+        {
+            rem -= d;
+            q |= (1ULL << bit);
+        }
+    }
+    return neg ? -(int)q : (int)q;
+}
+
+__declspec(dllexport) HANDLE __stdcall OpenMutexA(DWORD desired, BOOL inherit, const char* name)
+{
+    if (!name)
+        return OpenMutexW(desired, inherit, (const wchar_t16*)0);
+    wchar_t16 w[128];
+    unsigned i = 0;
+    while (name[i] && i < 127u)
+    {
+        w[i] = (wchar_t16)(unsigned char)name[i];
+        ++i;
+    }
+    w[i] = 0;
+    return OpenMutexW(desired, inherit, w);
+}
+
+__declspec(dllexport) BOOL __stdcall PeekNamedPipe(HANDLE hPipe, void* buf, DWORD sz, DWORD* read, DWORD* avail,
+                                                   DWORD* left)
+{
+    (void)hPipe;
+    (void)buf;
+    (void)sz;
+    if (read)
+        *read = 0u;
+    if (avail)
+        *avail = 0u;
+    if (left)
+        *left = 0u;
+    return 1;
+}
+
+__declspec(dllexport) int __stdcall GetThreadPriority(HANDLE hThread)
+{
+    (void)hThread;
+    return 0;
+}
+
+__declspec(dllexport) BOOL __stdcall SetThreadPriority(HANDLE hThread, int nPriority)
+{
+    (void)hThread;
+    (void)nPriority;
+    return 1;
+}
+
+__declspec(dllexport) unsigned __stdcall SetThreadAffinityMask(HANDLE hThread, unsigned mask)
+{
+    (void)hThread;
+    return mask ? mask : 1u;
+}
+
+__declspec(dllexport) DWORD __stdcall ResumeThread(HANDLE hThread)
+{
+    (void)hThread;
+    return 0u;
+}
+
+__declspec(dllexport) DWORD __stdcall SuspendThread(HANDLE hThread)
+{
+    (void)hThread;
+    return 0u;
+}
+
+__declspec(dllexport) BOOL __stdcall TerminateThread(HANDLE hThread, DWORD dwExitCode)
+{
+    (void)hThread;
+    (void)dwExitCode;
+    return 1;
+}
+
+__declspec(dllexport) DWORD __stdcall WaitForMultipleObjects(DWORD nCount, const HANDLE* lpHandles, BOOL bWaitAll,
+                                                             DWORD dwMilliseconds)
+{
+    (void)bWaitAll;
+    if (nCount == 0u || !lpHandles)
+        return 0xFFFFFFFFu;
+    return WaitForSingleObject(lpHandles[0], dwMilliseconds);
+}
+
+__declspec(dllexport) BOOL __stdcall SetConsoleCtrlHandler(void* HandlerRoutine, BOOL Add)
+{
+    (void)HandlerRoutine;
+    (void)Add;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetStdHandle(DWORD nStdHandle, HANDLE hHandle)
+{
+    (void)nStdHandle;
+    (void)hHandle;
+    return 1;
+}
+
+__declspec(dllexport) void __stdcall RtlUnwind(void* targetFrame, void* targetIp, void* excRecord, void* returnValue)
+{
+    (void)targetFrame;
+    (void)targetIp;
+    (void)excRecord;
+    (void)returnValue;
+}
+
+__declspec(dllexport) BOOL __stdcall GetStringTypeW(DWORD dwInfoType, const wchar_t16* lpSrcStr, int cchSrc,
+                                                    unsigned short* lpCharType)
+{
+    (void)dwInfoType;
+    if (!lpSrcStr || !lpCharType)
+        return 0;
+    int len = cchSrc;
+    if (len < 0)
+    {
+        len = 0;
+        while (lpSrcStr[len])
+            ++len;
+        ++len;
+    }
+    for (int i = 0; i < len; ++i)
+    {
+        wchar_t16 c = lpSrcStr[i];
+        unsigned short f = 0;
+        if (c >= 'A' && c <= 'Z')
+            f |= 0x01u | 0x100u;
+        if (c >= 'a' && c <= 'z')
+            f |= 0x02u | 0x100u;
+        if (c >= '0' && c <= '9')
+            f |= 0x04u | 0x80u;
+        if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))
+            f |= 0x80u;
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f')
+            f |= 0x08u;
+        if (c == ' ' || c == '\t')
+            f |= 0x40u;
+        if (c < 0x20u || c == 0x7Fu)
+            f |= 0x20u;
+        if ((c >= 0x21u && c <= 0x2Fu) || (c >= 0x3Au && c <= 0x40u) || (c >= 0x5Bu && c <= 0x60u) ||
+            (c >= 0x7Bu && c <= 0x7Eu))
+            f |= 0x10u;
+        lpCharType[i] = f;
+    }
+    return 1;
+}
+
+__declspec(dllexport) int __stdcall LCMapStringW(DWORD locale, DWORD dwMapFlags, const wchar_t16* lpSrcStr, int cchSrc,
+                                                 wchar_t16* lpDestStr, int cchDest)
+{
+    (void)locale;
+    if (!lpSrcStr)
+        return 0;
+    int len = cchSrc;
+    if (len < 0)
+    {
+        len = 0;
+        while (lpSrcStr[len])
+            ++len;
+        ++len;
+    }
+    if (!lpDestStr || cchDest == 0)
+        return len;
+    if (cchDest < len)
+        return 0;
+    for (int i = 0; i < len; ++i)
+    {
+        wchar_t16 c = lpSrcStr[i];
+        if ((dwMapFlags & 0x100u) && c >= 'A' && c <= 'Z')
+            c = (wchar_t16)(c + 32u);
+        else if ((dwMapFlags & 0x200u) && c >= 'a' && c <= 'z')
+            c = (wchar_t16)(c - 32u);
+        lpDestStr[i] = c;
+    }
+    return len;
+}
+
+__declspec(dllexport) char* __stdcall lstrcpynA(char* dst, const char* src, int iMaxLength)
+{
+    if (!dst || iMaxLength <= 0)
+        return dst;
+    int i = 0;
+    if (src)
+    {
+        for (; i + 1 < iMaxLength && src[i]; ++i)
+            dst[i] = src[i];
+    }
+    dst[i] = '\0';
+    return dst;
 }

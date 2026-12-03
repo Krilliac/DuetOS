@@ -383,8 +383,11 @@ pub struct DuetosPeImage {
     pub _pad2: u32,
 }
 
-fn pe_validate_image(buf: &[u8], out: &mut DuetosPeImage) -> DuetosPeImageStatus {
+fn pe_validate_image_with_len(buf: &[u8], total_file_len: u64, out: &mut DuetosPeImage) -> DuetosPeImageStatus {
     *out = DuetosPeImage::default();
+    if total_file_len < buf.len() as u64 {
+        return DuetosPeImageStatus::TooSmall;
+    }
     // Run the prefix walker first to share the bounds-check logic.
     let mut prefix = DuetosPePrefix::default();
     match pe_validate_prefix(buf, &mut prefix) {
@@ -509,17 +512,21 @@ fn pe_validate_image(buf: &[u8], out: &mut DuetosPeImage) -> DuetosPeImageStatus
     if section_table_end > buf.len() as u64 {
         return DuetosPeImageStatus::SectionOutOfBounds;
     }
-    // Cross-check every section's raw extent fits in the file.
+    // Cross-check every section's raw extent fits in the total file length.
     for i in 0..out.section_count {
         let sec = out.section_base as usize + (i as usize) * PE_SECTION_HEADER_SIZE;
         let raw_off = load_u32_le(buf, sec + PE_SECTION_OFF_POINTER_TO_RAW_DATA);
         let raw_sz = load_u32_le(buf, sec + PE_SECTION_OFF_SIZE_OF_RAW_DATA);
         let raw_end = (raw_off as u64).saturating_add(raw_sz as u64);
-        if raw_end > buf.len() as u64 {
+        if raw_end > total_file_len {
             return DuetosPeImageStatus::SectionOutOfBounds;
         }
     }
     DuetosPeImageStatus::Ok
+}
+
+fn pe_validate_image(buf: &[u8], out: &mut DuetosPeImage) -> DuetosPeImageStatus {
+    pe_validate_image_with_len(buf, buf.len() as u64, out)
 }
 
 /// Helper concentrating the only raw-pointer dereference the image
@@ -558,6 +565,34 @@ pub unsafe extern "C" fn duetos_exec_meta_pe_validate_image(
     let buf_scope = ();
     let status = match unsafe { slice_from_raw(buf, len, &buf_scope) } {
         Some(slice) => pe_validate_image(slice, &mut image),
+        None => DuetosPeImageStatus::TooSmall,
+    };
+    write_status_pe_image(out_status, status);
+    write_pe_image(out_image, image);
+    status == DuetosPeImageStatus::Ok
+}
+
+/// FFI: validate PE headers from a bounded header prefix buffer (`hdr[0..hdr_len)`)
+/// while validating each section's raw file range against `total_file_len`.
+/// Enables streaming loads of multi-hundred-MiB PE images without buffering the
+/// entire file in `KMalloc`.
+///
+/// # Safety
+///
+/// `hdr` must remain readable for `hdr_len` bytes when non-null, and every non-null
+/// output pointer must remain writable for its declared C type without aliasing.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_exec_meta_pe_validate_headers(
+    hdr: *const u8,
+    hdr_len: usize,
+    total_file_len: u64,
+    out_image: *mut DuetosPeImage,
+    out_status: *mut u32,
+) -> bool {
+    let mut image = DuetosPeImage::default();
+    let buf_scope = ();
+    let status = match unsafe { slice_from_raw(hdr, hdr_len, &buf_scope) } {
+        Some(slice) => pe_validate_image_with_len(slice, total_file_len, &mut image),
         None => DuetosPeImageStatus::TooSmall,
     };
     write_status_pe_image(out_status, status);
@@ -1001,5 +1036,37 @@ mod tests {
         append_pt_load(&mut buf, 0x0000_7FFF_FFFF_F000, 0x1001, 0x1000, 0x1000);
         buf.resize(0x1000 + 0x1001, 0);
         assert_eq!(elf_validate(&buf), DuetosElfStatus::SegmentOutOfBounds);
+    }
+
+    #[test]
+    fn pe_validate_headers_streaming_large_file_bounds() {
+        let mut hdr = make_min_pe_image();
+        let sec_base = 0xC8usize;
+        // Point section raw extent at 100 MiB..150 MiB (well past the 4 KiB header buffer).
+        hdr[sec_base + PE_SECTION_OFF_POINTER_TO_RAW_DATA..sec_base + PE_SECTION_OFF_POINTER_TO_RAW_DATA + 4]
+            .copy_from_slice(&0x0640_0000u32.to_le_bytes());
+        hdr[sec_base + PE_SECTION_OFF_SIZE_OF_RAW_DATA..sec_base + PE_SECTION_OFF_SIZE_OF_RAW_DATA + 4]
+            .copy_from_slice(&0x0320_0000u32.to_le_bytes());
+        let mut image = DuetosPeImage::default();
+        // Full-buffer validator rejects because hdr.len() < 150 MiB.
+        assert_eq!(
+            pe_validate_image(&hdr, &mut image),
+            DuetosPeImageStatus::SectionOutOfBounds
+        );
+        // Streaming validator accepts when total_file_len == 150 MiB.
+        assert_eq!(
+            pe_validate_image_with_len(&hdr, 0x0960_0000u64, &mut image),
+            DuetosPeImageStatus::Ok
+        );
+        // Rejects when raw extent exceeds total_file_len by 1 byte.
+        assert_eq!(
+            pe_validate_image_with_len(&hdr, 0x095F_FFFFu64, &mut image),
+            DuetosPeImageStatus::SectionOutOfBounds
+        );
+        // Rejects when total_file_len < hdr.len().
+        assert_eq!(
+            pe_validate_image_with_len(&hdr, (hdr.len() - 1) as u64, &mut image),
+            DuetosPeImageStatus::TooSmall
+        );
     }
 }

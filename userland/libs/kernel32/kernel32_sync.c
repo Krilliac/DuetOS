@@ -2041,3 +2041,347 @@ __declspec(dllexport) DWORD PssQuerySnapshot(HANDLE SnapshotHandle, DWORD Inform
     (void)BufferLength;
     return 50u; /* ERROR_NOT_SUPPORTED */
 }
+
+/* --- Wave 5 engine sync / system / CPU / memory exports --- */
+
+extern __declspec(dllexport) BOOL FileTimeToSystemTime(const void* ft, void* st);
+
+__declspec(dllexport) BOOL SetThreadPriority(HANDLE hThread, int nPriority)
+{
+    (void)hThread;
+    (void)nPriority;
+    return 1;
+}
+
+__declspec(dllexport) int GetThreadPriority(HANDLE hThread)
+{
+    (void)hThread;
+    return 0; /* THREAD_PRIORITY_NORMAL */
+}
+
+__declspec(dllexport) BOOL SetInformationJobObject(HANDLE hJob, int JobObjectInfoClass, void* lpJobObjectInfo,
+                                                   DWORD cbJobObjectInfoLength)
+{
+    (void)hJob;
+    (void)JobObjectInfoClass;
+    (void)lpJobObjectInfo;
+    (void)cbJobObjectInfoLength;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE CreateEventExW(void* lpEventAttributes, const WCHAR_t* lpName, DWORD dwFlags,
+                                            DWORD dwDesiredAccess)
+{
+    (void)dwDesiredAccess;
+    return CreateEventW(lpEventAttributes, (dwFlags & 1u) ? 1 : 0, (dwFlags & 2u) ? 1 : 0, lpName);
+}
+
+__declspec(dllexport) HANDLE CreateSemaphoreExW(void* lpSemaphoreAttributes, LONG lInitialCount, LONG lMaximumCount,
+                                                const WCHAR_t* lpName, DWORD dwFlags, DWORD dwDesiredAccess)
+{
+    (void)dwFlags;
+    (void)dwDesiredAccess;
+    return CreateSemaphoreW(lpSemaphoreAttributes, lInitialCount, lMaximumCount, lpName);
+}
+
+__declspec(dllexport) HANDLE CreateWaitableTimerExW(void* lpTimerAttributes, const WCHAR_t* lpTimerName, DWORD dwFlags,
+                                                    DWORD dwDesiredAccess)
+{
+    (void)dwDesiredAccess;
+    return CreateWaitableTimerW(lpTimerAttributes, (dwFlags & 1u) ? 1 : 0, lpTimerName);
+}
+
+__declspec(dllexport) void GetSystemTime(void* lpSystemTime)
+{
+    if (!lpSystemTime)
+        return;
+    long long ft = 0;
+    GetSystemTimeAsFileTime(&ft);
+    (void)FileTimeToSystemTime(&ft, lpSystemTime);
+}
+
+__declspec(dllexport) void GetLocalTime(void* lpSystemTime)
+{
+    GetSystemTime(lpSystemTime);
+}
+
+__declspec(dllexport) void GetSystemTimePreciseAsFileTime(long long* lpSystemTimeAsFileTime)
+{
+    GetSystemTimeAsFileTime(lpSystemTimeAsFileTime);
+}
+
+__declspec(dllexport) BOOL GlobalMemoryStatusEx(void* lpBuffer)
+{
+    if (!lpBuffer)
+        return 0;
+    unsigned char* b = (unsigned char*)lpBuffer;
+    DWORD sz = *(DWORD*)b;
+    if (sz < 64u)
+    {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    *(DWORD*)(b + 4) = 20u;                                     /* dwMemoryLoad */
+    *(ULONGLONG*)(b + 8) = 4ULL * 1024ULL * 1024ULL * 1024ULL;  /* ullTotalPhys = 4 GiB */
+    *(ULONGLONG*)(b + 16) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPhys = 3 GiB */
+    *(ULONGLONG*)(b + 24) = 4ULL * 1024ULL * 1024ULL * 1024ULL; /* ullTotalPageFile */
+    *(ULONGLONG*)(b + 32) = 3ULL * 1024ULL * 1024ULL * 1024ULL; /* ullAvailPageFile */
+    *(ULONGLONG*)(b + 40) = 128ULL * 1024ULL * 1024ULL * 1024ULL;
+    *(ULONGLONG*)(b + 48) = 127ULL * 1024ULL * 1024ULL * 1024ULL;
+    *(ULONGLONG*)(b + 56) = 0ULL;
+    return 1;
+}
+
+/* SYSTEM_LOGICAL_PROCESSOR_INFORMATION (x64 = 32 bytes):
+ *   +0  ULONG_PTR ProcessorMask (8)
+ *   +8  LOGICAL_PROCESSOR_RELATIONSHIP Relationship (4)
+ *   +12 padding (4)
+ *   +16 union (16) */
+__declspec(dllexport) BOOL GetLogicalProcessorInformation(void* Buffer, DWORD* ReturnedLength)
+{
+    if (!ReturnedLength)
+        return 0;
+    const DWORD need = 4u * 32u;
+    if (!Buffer || *ReturnedLength < need)
+    {
+        *ReturnedLength = need;
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    unsigned char* b = (unsigned char*)Buffer;
+    for (DWORD i = 0; i < need; ++i)
+        b[i] = 0;
+    for (DWORD c = 0; c < 4u; ++c)
+    {
+        unsigned char* e = b + c * 32u;
+        *(ULONGLONG*)(e + 0) = 1ULL << c;
+        *(DWORD*)(e + 8) = 0u; /* RelationProcessorCore */
+    }
+    *ReturnedLength = need;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetLogicalProcessorInformationEx(int RelationshipType, void* Buffer, DWORD* ReturnedLength)
+{
+    if (!ReturnedLength)
+        return 0;
+    /* Emit 1 ProcessorCore (48B) per core (4 cores) or 1 Group (72B) for RelationGroup(4). */
+    if (RelationshipType == 4 /* RelationGroup */)
+    {
+        const DWORD need = 72u;
+        if (!Buffer || *ReturnedLength < need)
+        {
+            *ReturnedLength = need;
+            SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+            return 0;
+        }
+        unsigned char* b = (unsigned char*)Buffer;
+        for (DWORD i = 0; i < need; ++i)
+            b[i] = 0;
+        *(DWORD*)(b + 0) = 4u;  /* RelationGroup */
+        *(DWORD*)(b + 4) = 72u; /* Size */
+        *(unsigned short*)(b + 8) = 1u;
+        *(unsigned short*)(b + 10) = 1u;
+        b[32] = 4u; /* MaximumProcessorCount */
+        b[33] = 4u; /* ActiveProcessorCount */
+        *(ULONGLONG*)(b + 64) = 0xFULL;
+        *ReturnedLength = need;
+        return 1;
+    }
+    if (RelationshipType == 0 /* RelationProcessorCore */ || RelationshipType == 0xFFFF /* RelationAll */)
+    {
+        const DWORD rec_sz = 48u;
+        const DWORD need = 4u * rec_sz;
+        if (!Buffer || *ReturnedLength < need)
+        {
+            *ReturnedLength = need;
+            SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+            return 0;
+        }
+        unsigned char* b = (unsigned char*)Buffer;
+        for (DWORD i = 0; i < need; ++i)
+            b[i] = 0;
+        for (DWORD c = 0; c < 4u; ++c)
+        {
+            unsigned char* e = b + c * rec_sz;
+            *(DWORD*)(e + 0) = 0u; /* RelationProcessorCore */
+            *(DWORD*)(e + 4) = rec_sz;
+            *(unsigned short*)(e + 30) = 1u; /* GroupCount = 1 */
+            *(ULONGLONG*)(e + 32) = 1ULL << c;
+        }
+        *ReturnedLength = need;
+        return 1;
+    }
+    *ReturnedLength = 0u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetProcessGroupAffinity(HANDLE hProcess, unsigned short* GroupCount,
+                                                   unsigned short* GroupArray)
+{
+    (void)hProcess;
+    if (!GroupCount)
+        return 0;
+    if (*GroupCount < 1u || !GroupArray)
+    {
+        *GroupCount = 1u;
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    *GroupCount = 1u;
+    GroupArray[0] = 0u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetNumaHighestNodeNumber(ULONG* HighestNodeNumber)
+{
+    if (!HighestNodeNumber)
+        return 0;
+    *HighestNodeNumber = 0u;
+    return 1;
+}
+
+__declspec(dllexport) DWORD GetCurrentProcessorNumber(void)
+{
+    return 0u;
+}
+
+__declspec(dllexport) unsigned short QueryDepthSList(const void* ListHead)
+{
+    if (!ListHead)
+        return 0u;
+    ULONGLONG alignment = *(const ULONGLONG*)ListHead;
+    return (unsigned short)(alignment & 0xFFFFu);
+}
+
+__declspec(dllexport) ULONGLONG GetEnabledXStateFeatures(void)
+{
+    return 0x3ULL; /* XSTATE_MASK_LEGACY_FLOATING_POINT | XSTATE_MASK_LEGACY_SSE */
+}
+
+__declspec(dllexport) long WerRegisterRuntimeExceptionModule(const WCHAR_t* pwszOutOfProcessCallbackDll, void* pContext)
+{
+    (void)pwszOutOfProcessCallbackDll;
+    (void)pContext;
+    return 0L; /* S_OK */
+}
+
+__declspec(dllexport) HANDLE CreateMemoryResourceNotification(int NotificationType)
+{
+    (void)NotificationType;
+    return CreateEventW((void*)0, 1, 0, (const WCHAR_t*)0);
+}
+
+__declspec(dllexport) BOOL FlushInstructionCache(HANDLE hProcess, const void* lpBaseAddress, SIZE_T dwSize)
+{
+    (void)hProcess;
+    (void)lpBaseAddress;
+    (void)dwSize;
+    return 1;
+}
+
+__declspec(dllexport) BOOL DisableThreadLibraryCalls(void* hLibModule)
+{
+    (void)hLibModule;
+    return 1;
+}
+
+__declspec(dllexport) BOOL ReadProcessMemory(HANDLE hProcess, const void* lpBaseAddress, void* lpBuffer, SIZE_T nSize,
+                                             SIZE_T* lpNumberOfBytesRead)
+{
+    if (lpNumberOfBytesRead)
+        *lpNumberOfBytesRead = 0u;
+    if (!lpBaseAddress || !lpBuffer)
+        return 0;
+    if (hProcess == (HANDLE)(long long)-1 || hProcess == GetCurrentProcess())
+    {
+        const unsigned char* s = (const unsigned char*)lpBaseAddress;
+        unsigned char* d = (unsigned char*)lpBuffer;
+        for (SIZE_T i = 0; i < nSize; ++i)
+            d[i] = s[i];
+        if (lpNumberOfBytesRead)
+            *lpNumberOfBytesRead = nSize;
+        return 1;
+    }
+    SetLastError(5u /* ERROR_ACCESS_DENIED */);
+    return 0;
+}
+
+__declspec(dllexport) void DebugBreak(void)
+{
+    /* No kernel debugger attached: return cleanly instead of trapping with int3. */
+}
+
+__declspec(dllexport) BOOL GetThreadTimes(HANDLE hThread, long long* lpCreationTime, long long* lpExitTime,
+                                          long long* lpKernelTime, long long* lpUserTime)
+{
+    (void)hThread;
+    long long now = 0;
+    GetSystemTimeAsFileTime(&now);
+    if (lpCreationTime)
+        *lpCreationTime = now;
+    if (lpExitTime)
+        *lpExitTime = 0;
+    if (lpKernelTime)
+        *lpKernelTime = 10000;
+    if (lpUserTime)
+        *lpUserTime = 10000;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetProcessTimes(HANDLE hProcess, long long* lpCreationTime, long long* lpExitTime,
+                                           long long* lpKernelTime, long long* lpUserTime)
+{
+    return GetThreadTimes(hProcess, lpCreationTime, lpExitTime, lpKernelTime, lpUserTime);
+}
+
+__declspec(dllexport) DWORD GetDynamicTimeZoneInformation(void* pTimeZoneInformation)
+{
+    if (!pTimeZoneInformation)
+        return 0xFFFFFFFFu;
+    unsigned char* b = (unsigned char*)pTimeZoneInformation;
+    for (int i = 0; i < 432; ++i)
+        b[i] = 0;
+    return 0u; /* TIME_ZONE_ID_UNKNOWN */
+}
+
+__declspec(dllexport) HANDLE PowerCreateRequest(void* Context)
+{
+    (void)Context;
+    return (HANDLE)0x50575201ULL;
+}
+
+__declspec(dllexport) BOOL PowerSetRequest(HANDLE PowerRequest, int RequestType)
+{
+    (void)PowerRequest;
+    (void)RequestType;
+    return 1;
+}
+
+__declspec(dllexport) BOOL PowerClearRequest(HANDLE PowerRequest, int RequestType)
+{
+    (void)PowerRequest;
+    (void)RequestType;
+    return 1;
+}
+
+__declspec(dllexport) HANDLE GetConsoleWindow(void)
+{
+    return (HANDLE)0;
+}
+
+__declspec(dllexport) BOOL Module32FirstW(HANDLE hSnapshot, void* lpme)
+{
+    (void)hSnapshot;
+    (void)lpme;
+    SetLastError(18u /* ERROR_NO_MORE_FILES */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL Module32NextW(HANDLE hSnapshot, void* lpme)
+{
+    (void)hSnapshot;
+    (void)lpme;
+    SetLastError(18u /* ERROR_NO_MORE_FILES */);
+    return 0;
+}

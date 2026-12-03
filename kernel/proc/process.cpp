@@ -2967,57 +2967,65 @@ u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
                       proc->pe_image_base);
         return proc->pe_image_base;
     }
-    // Strip any ".dll" / ".DLL" suffix from the lookup so callers
-    // that pass either form match. Win32 convention is "name with
-    // extension"; ld-link sometimes records the bare name in the
-    // export table.
-    char trimmed[64];
-    u32 i = 0;
-    while (i < sizeof(trimmed) - 1 && dll_name[i] != '\0')
+    auto find_locked = [&](const char* needle) -> u64
     {
-        trimmed[i] = dll_name[i];
-        ++i;
-    }
-    trimmed[i] = '\0';
-    if (i >= 4)
-    {
-        char* tail = trimmed + i - 4;
-        if ((tail[0] == '.') && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
-            AsciiToLower(tail[3]) == 'l')
+        char trimmed[64];
+        u32 i = 0;
+        while (i < sizeof(trimmed) - 1 && needle[i] != '\0')
         {
-            tail[0] = '\0';
+            trimmed[i] = needle[i];
+            ++i;
         }
-    }
-    sync::SpinLockGuard guard(proc->dll_image_lock);
-    for (u64 j = 0; j < proc->dll_image_count; ++j)
-    {
-        const DllImage& img = proc->dll_images[j];
-        if (!img.has_exports)
-            continue;
-        const char* name = PeExportsDllName(img.exports);
-        if (name == nullptr)
-            continue;
-        // Compare with the same suffix-tolerant rule on both sides.
-        char other[64];
-        u32 oi = 0;
-        while (oi < sizeof(other) - 1 && name[oi] != '\0')
+        trimmed[i] = '\0';
+        if (i >= 4)
         {
-            other[oi] = name[oi];
-            ++oi;
-        }
-        other[oi] = '\0';
-        if (oi >= 4)
-        {
-            char* tail = other + oi - 4;
+            char* tail = trimmed + i - 4;
             if ((tail[0] == '.') && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
                 AsciiToLower(tail[3]) == 'l')
             {
                 tail[0] = '\0';
             }
         }
-        if (DllNameEq(trimmed, other))
-            return img.base_va;
-    }
+        for (u64 j = 0; j < proc->dll_image_count; ++j)
+        {
+            const DllImage& img = proc->dll_images[j];
+            if (!img.has_exports)
+                continue;
+            const char* name = PeExportsDllName(img.exports);
+            if (name == nullptr)
+                continue;
+            // Compare with the same suffix-tolerant rule on both sides.
+            char other[64];
+            u32 oi = 0;
+            while (oi < sizeof(other) - 1 && name[oi] != '\0')
+            {
+                other[oi] = name[oi];
+                ++oi;
+            }
+            other[oi] = '\0';
+            if (oi >= 4)
+            {
+                char* tail = other + oi - 4;
+                if ((tail[0] == '.') && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
+                    AsciiToLower(tail[3]) == 'l')
+                {
+                    tail[0] = '\0';
+                }
+            }
+            if (DllNameEq(trimmed, other))
+                return img.base_va;
+        }
+        return 0;
+    };
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    if (const u64 exact = find_locked(dll_name); exact != 0)
+        return exact;
+    // Fallback to canonical alias (e.g. wsock32 -> ws2_32, ucrtbased -> ucrtbase,
+    // msvcp140d -> msvcp140, vcruntime140{,_1}d -> vcruntime140{,_1}, sspicli -> secur32)
+    // only when no literal DLL of the requested name is loaded.
+    const char* canon = CanonicalizeDllAlias(dll_name);
+    if (canon != nullptr && canon != dll_name)
+        return find_locked(canon);
     return 0;
 }
 

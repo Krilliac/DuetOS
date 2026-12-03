@@ -237,6 +237,31 @@ set +e
     /export:__CxxFrameHandler4=vcruntime140.__CxxFrameHandler4 \
     /export:_CxxThrowException=vcruntime140._CxxThrowException \
     /export:__C_specific_handler=ntdll.__C_specific_handler \
+    /export:_wfopen /export:_wfsopen /export:_wfopen_s /export:freopen_s \
+    /export:_wchdir /export:_wgetcwd /export:_setmaxstdio /export:_getmaxstdio \
+    /export:_fstat /export:_chsize \
+    /export:putchar /export:fputwc /export:putwc /export:getwc /export:ungetwc \
+    /export:__initenv,DATA /export:_commode,DATA /export:_fmode,DATA \
+    /export:_timezone,DATA /export:_tzname,DATA \
+    /export:_errno /export:___mb_cur_max_func /export:_getpid \
+    /export:_amsg_exit /export:_assert /export:_lock /export:_unlock /export:_set_error_mode \
+    /export:_vscprintf /export:_vsnprintf_s /export:_itoa_s /export:_memicmp \
+    /export:_gmtime64 /export:iswctype /export:strxfrm /export:wcsxfrm /export:wcsftime /export:ceil \
+    /export:_setjmp=msvcrt_setjmp_impl /export:longjmp=msvcrt_longjmp_impl \
+    /export:malloc=ucrtbase.malloc /export:calloc=ucrtbase.calloc \
+    /export:realloc=ucrtbase.realloc /export:free=ucrtbase.free \
+    /export:exit=ucrtbase.exit /export:abort=ucrtbase.abort \
+    /export:_initterm=ucrtbase._initterm /export:_cexit=ucrtbase._cexit \
+    /export:__set_app_type=ucrtbase._set_app_type /export:__setusermatherr=ucrtbase.__setusermatherr \
+    /export:getenv=ucrtbase.getenv /export:clock=ucrtbase.clock /export:_tzset=ucrtbase._tzset \
+    /export:acos=ucrtbase.acos /export:asin=ucrtbase.asin /export:atan=ucrtbase.atan \
+    /export:cosh=ucrtbase.cosh /export:log10=ucrtbase.log10 /export:sinh=ucrtbase.sinh \
+    /export:tan=ucrtbase.tan /export:tanh=ucrtbase.tanh \
+    /export:_hypot=ucrtbase.hypot /export:_nextafter=ucrtbase.nextafter /export:atof=ucrtbase.atof \
+    /export:strtol=ucrtbase.strtol /export:strtoul=ucrtbase.strtoul \
+    /export:_strtoi64=ucrtbase._strtoi64 /export:_strtoui64=ucrtbase._strtoui64 \
+    /export:iswspace=ucrtbase.iswspace /export:towlower=ucrtbase.towlower /export:towupper=ucrtbase.towupper \
+    /export:wcscpy_s=ucrtbase.wcscpy_s /export:strcat_s=ucrtbase.strcat_s \
     /out:"${DLL}" \
     "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

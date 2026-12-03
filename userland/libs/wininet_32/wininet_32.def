@@ -1,0 +1,23 @@
+; wininet_32.def — PE32 i386 wininet.dll exports
+LIBRARY wininet.dll
+
+EXPORTS
+    InternetOpenA
+    InternetOpenW
+    InternetConnectA
+    InternetConnectW
+    HttpOpenRequestA
+    HttpOpenRequestW
+    HttpSendRequestA
+    HttpSendRequestW
+    HttpQueryInfoA
+    HttpQueryInfoW
+    InternetReadFile
+    InternetReadFileExA
+    InternetCloseHandle
+    InternetCrackUrlA
+    InternetSetStatusCallback
+    InternetSetStatusCallbackA
+    InternetSetOptionA
+    InternetGetConnectedState
+    InternetQueryDataAvailable

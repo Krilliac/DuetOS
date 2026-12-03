@@ -1443,7 +1443,7 @@ struct Process
         u32 committed_lo_page; // large regions: lowest committed page index
         u32 committed_hi_page; // large regions: one-past-last committed page index
     };
-    static constexpr u64 kWin32VmapRegionCap = 64;
+    static constexpr u64 kWin32VmapRegionCap = 256;
     static constexpr u32 kWin32VmapRegionPagesMax = 32;
     static constexpr u32 kWin32VmapLargeCommitPagesMax = 16384; // 64 MiB per single commit/protect call
     Win32VmapRegion vmap_regions[kWin32VmapRegionCap];
@@ -1803,9 +1803,10 @@ struct Process
     // the slot. All fields are protected by `win32_heap_lock`; pointers into
     // these rows never escape the locked heap implementation.
     //
-    // 4 slots × up to 16 pages (64 KiB) per heap. Cap matches
-    // typical workloads (CRT keeps one private heap; most apps
-    // never call HeapCreate). Grow when a workload demands.
+    // 16 slots × up to 256 pages (1 MiB) per heap, matching the 1 MiB
+    // per-slot stride (`[0x55000000, 0x56000000)`, cleanly below Win32
+    // stubs at `0x60000000`). Sized for multi-DLL 3D engine runtimes
+    // (CRT + audio/graphics/physics DLL private heaps).
     struct Win32ExtraHeap
     {
         bool in_use;
@@ -1815,8 +1816,8 @@ struct Process
         u64 pages;      // page count actually mapped
         u64 free_head;  // user VA of first free block (0 = full)
     };
-    static constexpr u64 kWin32ExtraHeapCap = 4;
-    static constexpr u64 kWin32ExtraHeapPagesMax = 16;
+    static constexpr u64 kWin32ExtraHeapCap = 16;
+    static constexpr u64 kWin32ExtraHeapPagesMax = 256;
     static constexpr u64 kWin32ExtraHeapArenaBase = 0x55000000ULL;
     static constexpr u64 kWin32ExtraHeapStride = 0x100000ULL; // 1 MiB per slot
     Win32ExtraHeap extra_heaps[kWin32ExtraHeapCap];

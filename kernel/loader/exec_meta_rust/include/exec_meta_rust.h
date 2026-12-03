@@ -82,6 +82,13 @@ extern "C"
     /// The deeper data-directory walks (Imports / BaseReloc / TLS)
     /// still live in `kernel/loader/pe_loader.cpp` for now.
     bool duetos_exec_meta_pe_validate_image(const u8* buf, usize len, DuetosPeImage* out_image, u32* out_status);
+
+    /// Header-prefix twin of `duetos_exec_meta_pe_validate_image` for streaming
+    /// PE loads: validates DOS/COFF/Optional/DataDirectory/Section headers
+    /// inside `hdr[0..hdr_len)` while checking each section's raw extent
+    /// against `total_file_len` (`>= hdr_len`).
+    bool duetos_exec_meta_pe_validate_headers(const u8* hdr, usize hdr_len, u64 total_file_len,
+                                              DuetosPeImage* out_image, u32* out_status);
 }
 
 } // namespace duetos::loader::exec_meta

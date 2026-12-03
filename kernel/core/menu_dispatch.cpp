@@ -72,12 +72,12 @@ namespace duetos::core
 
 // SEC-008: frame budget for an /APPS shortcut launch.
 //
-// kFrameBudgetSandbox (8) is too tight for a PE — import preload pulls
-// in ~44 DLLs — so grant bounded headroom while staying far below the
-// trusted region table. Same value and rationale as
-// apps/files.cpp::kUserLaunchFrames, which covers the other path that
-// launches an operator-chosen binary off disk.
-constexpr duetos::u64 kAppsLaunchFrames = 512;
+// Real Win32 games/apps map preload + SxS DLLs plus their own code/data/heap
+// (far larger than 512 frames = 2 MiB), so grant 64 MiB (16384 frames) of
+// bounded headroom while staying well below the 256 MiB trusted region table.
+// Same value and rationale as apps/files.cpp::kUserLaunchFrames, preserving
+// CapSetUserLaunch() and RamfsSandboxRoot().
+constexpr duetos::u64 kAppsLaunchFrames = 16384;
 
 void PrintShortcutHelp()
 {
@@ -608,7 +608,10 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
         {
             duetos::drivers::video::ShortcutKind sk{};
             const char* spawn_path = nullptr;
-            if (duetos::drivers::video::StartMenuAppsResolveLaunch(action, &sk, &role, &spawn_path))
+            const char* spawn_label = nullptr;
+            const char* spawn_args = nullptr;
+            if (duetos::drivers::video::StartMenuAppsResolveLaunchEx(action, &sk, &role, &spawn_path, &spawn_label,
+                                                                     &spawn_args))
             {
                 if (sk == duetos::drivers::video::ShortcutKind::Role)
                 {
@@ -628,52 +631,73 @@ void DispatchMenuAction(duetos::u32 action, duetos::u32 ctx, duetos::u32 window_
                         ++pi;
                     }
                     path_buf[pi] = '\0';
+                    const char* launch_name =
+                        (spawn_label != nullptr && spawn_label[0] != '\0') ? spawn_label : path_buf;
                     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
-                    duetos::fs::fat32::DirEntry ent;
+                    duetos::fs::fat32::DirEntry ent{};
+                    const duetos::u64 max_bytes = (sk == duetos::drivers::video::ShortcutKind::Pe)
+                                                      ? duetos::core::kSpawnPeMaxFileBytes
+                                                      : (32ULL * 1024 * 1024);
                     if (vol != nullptr && duetos::fs::fat32::Fat32LookupPath(vol, path_buf, &ent) &&
-                        ent.size_bytes > 0 && ent.size_bytes <= 8 * 1024 * 1024)
+                        (ent.attributes & 0x10) == 0 && ent.size_bytes > 0 && ent.size_bytes <= max_bytes)
                     {
-                        auto* staging = reinterpret_cast<duetos::u8*>(duetos::mm::KMalloc(ent.size_bytes));
-                        if (staging != nullptr)
+                        duetos::u64 pid = 0;
+                        if (sk == duetos::drivers::video::ShortcutKind::Pe)
                         {
-                            const auto got = duetos::fs::fat32::Fat32ReadFile(vol, &ent, staging, ent.size_bytes);
-                            if (got == static_cast<duetos::i64>(ent.size_bytes))
+                            char cmdline_buf[256] = {};
+                            duetos::u32 ci = 0;
+                            for (duetos::u32 j = 0; path_buf[j] != '\0' && ci + 1 < sizeof(cmdline_buf); ++j)
+                                cmdline_buf[ci++] = path_buf[j];
+                            if (spawn_args != nullptr && spawn_args[0] != '\0' && ci + 2 < sizeof(cmdline_buf))
                             {
-                                const duetos::u64 pid =
-                                    (sk == duetos::drivers::video::ShortcutKind::Pe)
-                                        ? duetos::core::SpawnPeFile(
-                                              "/apps/launch", staging, static_cast<duetos::u64>(got),
-                                              duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(),
-                                              kAppsLaunchFrames, duetos::core::kTickBudgetTrusted)
-                                        : duetos::core::SpawnElfFile(
-                                              "/apps/launch", staging, static_cast<duetos::u64>(got),
-                                              duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(),
-                                              kAppsLaunchFrames, duetos::core::kTickBudgetTrusted);
-                                duetos::drivers::video::ConsoleWrite(pid != 0 ? "-> /APPS LAUNCH OK pid="
-                                                                              : "-> /APPS LAUNCH FAIL");
-                                if (pid != 0)
-                                {
-                                    char pidbuf[24];
-                                    duetos::u32 pi2 = 0;
-                                    duetos::u64 v = pid;
-                                    char tmp[24];
-                                    duetos::u32 ti = 0;
-                                    while (v != 0)
-                                    {
-                                        tmp[ti++] = static_cast<char>('0' + v % 10);
-                                        v /= 10;
-                                    }
-                                    while (ti > 0)
-                                        pidbuf[pi2++] = tmp[--ti];
-                                    pidbuf[pi2] = '\0';
-                                    duetos::drivers::video::ConsoleWriteln(pidbuf);
-                                }
-                                else
-                                {
-                                    duetos::drivers::video::ConsoleWriteln(path_buf);
-                                }
+                                cmdline_buf[ci++] = ' ';
+                                for (duetos::u32 j = 0; spawn_args[j] != '\0' && ci + 1 < sizeof(cmdline_buf); ++j)
+                                    cmdline_buf[ci++] = spawn_args[j];
                             }
-                            duetos::mm::KFree(staging);
+                            cmdline_buf[ci] = '\0';
+                            pid = duetos::core::SpawnPeFromFat32(
+                                launch_name, /*origin_volume=*/0, path_buf, duetos::core::CapSetUserLaunch(),
+                                duetos::fs::RamfsSandboxRoot(), kAppsLaunchFrames, duetos::core::kTickBudgetTrusted,
+                                duetos::core::CapSetUserLaunch(), nullptr, nullptr, cmdline_buf);
+                        }
+                        else
+                        {
+                            auto* staging = reinterpret_cast<duetos::u8*>(duetos::mm::KMalloc(ent.size_bytes));
+                            if (staging != nullptr)
+                            {
+                                const auto got = duetos::fs::fat32::Fat32ReadFile(vol, &ent, staging, ent.size_bytes);
+                                if (got == static_cast<duetos::i64>(ent.size_bytes))
+                                {
+                                    pid = duetos::core::SpawnElfFile(
+                                        launch_name, staging, static_cast<duetos::u64>(got),
+                                        duetos::core::CapSetUserLaunch(), duetos::fs::RamfsSandboxRoot(),
+                                        kAppsLaunchFrames, duetos::core::kTickBudgetTrusted);
+                                }
+                                duetos::mm::KFree(staging);
+                            }
+                        }
+                        duetos::drivers::video::ConsoleWrite(pid != 0 ? "-> /APPS LAUNCH OK pid="
+                                                                      : "-> /APPS LAUNCH FAIL ");
+                        if (pid != 0)
+                        {
+                            char pidbuf[24];
+                            duetos::u32 pi2 = 0;
+                            duetos::u64 v = pid;
+                            char tmp[24];
+                            duetos::u32 ti = 0;
+                            while (v != 0)
+                            {
+                                tmp[ti++] = static_cast<char>('0' + v % 10);
+                                v /= 10;
+                            }
+                            while (ti > 0)
+                                pidbuf[pi2++] = tmp[--ti];
+                            pidbuf[pi2] = '\0';
+                            duetos::drivers::video::ConsoleWriteln(pidbuf);
+                        }
+                        else
+                        {
+                            duetos::drivers::video::ConsoleWriteln(path_buf);
                         }
                     }
                     else

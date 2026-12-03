@@ -3142,14 +3142,22 @@ void CompositorUnlock()
     }
 }
 
-u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h)
+u32* WindowSwapPresentBuffer(WindowHandle h, u32* new_pixels, u32 src_w, u32 src_h, u32* old_w_out, u32* old_h_out)
 {
+    if (old_w_out != nullptr)
+        *old_w_out = 0;
+    if (old_h_out != nullptr)
+        *old_h_out = 0;
     if (!WindowValid(h) || new_pixels == nullptr || src_w == 0 || src_h == 0)
     {
         return new_pixels;
     }
     RegisteredWindow& w = g_windows[h];
     u32* old_pixels = w.present_pixels;
+    if (old_w_out != nullptr)
+        *old_w_out = w.present_w;
+    if (old_h_out != nullptr)
+        *old_h_out = w.present_h;
     w.present_pixels = new_pixels;
     w.present_w = src_w;
     w.present_h = src_h;

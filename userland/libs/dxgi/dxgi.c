@@ -21,13 +21,21 @@ static const DxGuid kIID_IDXGIObject = {0xaec22fb8, 0x76f1, 0x4780, {0xa5, 0xc6,
 static const DxGuid kIID_IDXGIFactory = {0x7b7166ec, 0x21c7, 0x44ae, {0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69}};
 static const DxGuid kIID_IDXGIFactory1 = {0x770aae78, 0xf26f, 0x4dba, {0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}};
 static const DxGuid kIID_IDXGIFactory2 = {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+static const DxGuid kIID_IDXGIFactory3 = {0x25483823, 0xcd46, 0x4c7d, {0x86, 0xca, 0x47, 0xaa, 0x95, 0xb8, 0x37, 0xbd}};
+static const DxGuid kIID_IDXGIFactory4 = {0x1bc6ea02, 0xef36, 0x464f, {0xbf, 0x0c, 0x21, 0xca, 0x39, 0xe5, 0x16, 0x8a}};
 static const DxGuid kIID_IDXGIAdapter = {0x2411e7e1, 0x12ac, 0x4ccf, {0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}};
 static const DxGuid kIID_IDXGIAdapter1 = {0x29038f61, 0x3839, 0x4626, {0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05}};
+static const DxGuid kIID_IDXGIAdapter2 = {0x0aa1ae0a, 0xfa0e, 0x4b84, {0x86, 0x44, 0xe0, 0x5f, 0xf8, 0xe5, 0xac, 0xb5}};
+static const DxGuid kIID_IDXGIAdapter3 = {0x645967a4, 0x1392, 0x4310, {0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd}};
 static const DxGuid kIID_IDXGIOutput = {0xae02eedb, 0xc735, 0x4690, {0x8d, 0x52, 0x5a, 0x8d, 0xc2, 0x02, 0x13, 0xaa}};
 static const DxGuid kIID_IDXGISwapChain = {
     0x310d36a0, 0xd2e7, 0x4c0a, {0xaa, 0x04, 0x6a, 0x9d, 0x23, 0xb8, 0x88, 0x6a}};
 static const DxGuid kIID_IDXGISwapChain1 = {
     0x790a45f7, 0x0d42, 0x4876, {0x98, 0x3a, 0x0a, 0x55, 0xcf, 0xe6, 0xf4, 0xaa}};
+static const DxGuid kIID_ID3D11Resource = {
+    0xdc8e63f3, 0xd12b, 0x4952, {0xb4, 0x7b, 0x5e, 0x45, 0x02, 0x6a, 0x86, 0x2d}};
+static const DxGuid kIID_ID3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
 
 /* ---------------------------------------------------------------- *
  * Forward vtables                                                  *
@@ -123,17 +131,138 @@ static HRESULT sc_Present(IDXGISwapChainImpl* self, UINT sync, UINT flags)
     return DX_S_OK;
 }
 
-static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, void** out)
+static struct IDXGIFactoryImpl* factory_alloc(void);
+static ULONG sc_AddRef(IDXGISwapChainImpl* self);
+static ULONG sc_Release(IDXGISwapChainImpl* self);
+
+/* Cross-DLL ID3D11Texture2D COM wrapper returned by sc_GetBuffer when
+ * the caller requests IID_ID3D11Texture2D / IID_ID3D11Resource. */
+typedef struct DxgiTex2DVtbl
 {
-    (void)idx;
+    HRESULT (*QueryInterface)(DxTex2DBridge*, REFIID, void**);
+    ULONG (*AddRef)(DxTex2DBridge*);
+    ULONG (*Release)(DxTex2DBridge*);
+    void* GetDevice;
+    void* GetPrivateData;
+    void* SetPrivateData;
+    void* SetPrivateDataInterface;
+    void (*GetType)(DxTex2DBridge*, UINT* type);
+    void (*SetEvictionPriority)(DxTex2DBridge*, UINT);
+    UINT (*GetEvictionPriority)(DxTex2DBridge*);
+    void (*GetDesc)(DxTex2DBridge*, void* desc);
+} DxgiTex2DVtbl;
+
+static HRESULT bridge_QueryInterface(DxTex2DBridge* self, REFIID riid, void** out)
+{
+    if (!out)
+        return DX_E_POINTER;
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_ID3D11Resource) ||
+        dx_guid_eq(riid, &kIID_ID3D11Texture2D))
+    {
+        self->refcount++;
+        *out = self;
+        return DX_S_OK;
+    }
+    *out = NULL;
+    return DX_E_NOINTERFACE;
+}
+static ULONG bridge_AddRef(DxTex2DBridge* self)
+{
+    return ++self->refcount;
+}
+static ULONG bridge_Release(DxTex2DBridge* self)
+{
+    if (--self->refcount == 0)
+    {
+        if (self->owner_sc)
+            sc_Release((IDXGISwapChainImpl*)self->owner_sc);
+        self->magic = 0;
+        dx_heap_free(self);
+        return 0;
+    }
+    return self->refcount;
+}
+static void bridge_GetType(DxTex2DBridge* self, UINT* type)
+{
+    (void)self;
+    if (type)
+        *type = 3; /* D3D11_RESOURCE_DIMENSION_TEXTURE2D */
+}
+static UINT bridge_GetEvictionPriority(DxTex2DBridge* self)
+{
+    (void)self;
+    return 0;
+}
+static void bridge_GetDesc(DxTex2DBridge* self, void* desc)
+{
+    if (!desc)
+        return;
+    BYTE* d = (BYTE*)desc;
+    dx_memzero(d, 44);
+    *(UINT*)(d + 0) = self->bb ? self->bb->width : 0;
+    *(UINT*)(d + 4) = self->bb ? self->bb->height : 0;
+    *(UINT*)(d + 8) = 1;
+    *(UINT*)(d + 12) = 1;
+    *(UINT*)(d + 16) = self->format;
+    *(UINT*)(d + 20) = 1;
+    *(UINT*)(d + 28) = 0;
+    *(UINT*)(d + 32) = 0x20;
+}
+
+static const DxgiTex2DVtbl g_bridge_vtbl = {
+    bridge_QueryInterface,
+    bridge_AddRef,
+    bridge_Release,
+    DX_HSTUB,
+    DX_HSTUB,
+    DX_HSTUB,
+    DX_HSTUB,
+    bridge_GetType,
+    (void (*)(DxTex2DBridge*, UINT))DX_VSTUB,
+    bridge_GetEvictionPriority,
+    bridge_GetDesc,
+};
+
+static HRESULT sc_GetParent(IDXGISwapChainImpl* self, REFIID riid, void** out)
+{
+    (void)self;
     (void)riid;
     if (!out)
         return DX_E_POINTER;
-    /* DXGI-only back buffer handle: return the raw DxBackBuffer* so
-     * a DXGI-savvy caller can cast + read it. D3D11/D3D12 apps
-     * expect a real ID3D11Texture2D / ID3D12Resource here; those
-     * paths bypass DXGI by going through D3D11CreateDeviceAndSwap-
-     * Chain / the D3D12 swap chain integration instead. */
+    *out = factory_alloc();
+    return *out ? DX_S_OK : DX_E_OUTOFMEMORY;
+}
+
+static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, void** out)
+{
+    (void)idx;
+    if (!out)
+        return DX_E_POINTER;
+    if (!self || !self->bb)
+    {
+        *out = NULL;
+        return DX_E_INVALIDARG;
+    }
+    if (riid && (dx_guid_eq(riid, &kIID_ID3D11Texture2D) || dx_guid_eq(riid, &kIID_ID3D11Resource)))
+    {
+        DxTex2DBridge* b = (DxTex2DBridge*)dx_heap_alloc(sizeof(*b));
+        if (!b)
+        {
+            *out = NULL;
+            return DX_E_OUTOFMEMORY;
+        }
+        dx_memzero(b, sizeof(*b));
+        b->lpVtbl = &g_bridge_vtbl;
+        b->refcount = 1;
+        b->magic = DX_TEX2D_BRIDGE_MAGIC;
+        b->format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+        b->bb = self->bb;
+        b->owner_sc = self;
+        sc_AddRef(self);
+        *out = b;
+        return DX_S_OK;
+    }
+    /* Raw DXGI back buffer handle for non-D3D11 callers. */
     *out = self->bb;
     self->refcount++;
     return DX_S_OK;
@@ -141,12 +270,22 @@ static HRESULT sc_GetBuffer(IDXGISwapChainImpl* self, UINT idx, REFIID riid, voi
 
 static HRESULT sc_GetDesc(IDXGISwapChainImpl* self, void* desc)
 {
-    (void)self;
-    (void)desc;
-    /* Descriptor layout differs between Desc/Desc1; v0 zero-fills
-     * a conservative 120-byte window (size of DXGI_SWAP_CHAIN_DESC1). */
     if (desc)
-        dx_memzero(desc, 120);
+    {
+        BYTE* d = (BYTE*)desc;
+        dx_memzero(d, 120);
+        if (self && self->bb)
+        {
+            *(UINT*)(d + 0) = self->bb->width;
+            *(UINT*)(d + 4) = self->bb->height;
+            *(UINT*)(d + 16) = 87; /* B8G8R8A8_UNORM */
+            *(UINT*)(d + 28) = 1;  /* SampleCount */
+            *(UINT*)(d + 36) = 0x20;
+            *(UINT*)(d + 40) = 2;
+            *(HWND*)(d + 48) = self->bb->hwnd;
+            *(BOOL*)(d + 56) = 1;
+        }
+    }
     return DX_S_OK;
 }
 
@@ -188,8 +327,8 @@ static const IDXGISwapChainVtbl g_sc_vtbl = {
     DX_HSTUB,
     DX_HSTUB,
     DX_HSTUB,
-    DX_HSTUB, /* IDXGIObject */
-    DX_HSTUB, /* GetDevice */
+    (void*)sc_GetParent, /* IDXGIObject::GetParent */
+    DX_HSTUB,            /* GetDevice */
     sc_Present,
     sc_GetBuffer,
     (HRESULT(*)(IDXGISwapChainImpl*, BOOL, void*))DX_HSTUB,
@@ -436,7 +575,8 @@ static HRESULT ad_QueryInterface(IDXGIAdapterImpl* self, REFIID riid, void** out
     if (!out)
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDXGIObject) ||
-        dx_guid_eq(riid, &kIID_IDXGIAdapter) || dx_guid_eq(riid, &kIID_IDXGIAdapter1))
+        dx_guid_eq(riid, &kIID_IDXGIAdapter) || dx_guid_eq(riid, &kIID_IDXGIAdapter1) ||
+        dx_guid_eq(riid, &kIID_IDXGIAdapter2) || dx_guid_eq(riid, &kIID_IDXGIAdapter3))
     {
         self->refcount++;
         *out = self;
@@ -457,6 +597,15 @@ static ULONG ad_Release(IDXGIAdapterImpl* self)
         return 0;
     }
     return self->refcount;
+}
+static HRESULT ad_GetParent(IDXGIAdapterImpl* self, REFIID riid, void** out)
+{
+    (void)self;
+    (void)riid;
+    if (!out)
+        return DX_E_POINTER;
+    *out = factory_alloc();
+    return *out ? DX_S_OK : DX_E_OUTOFMEMORY;
 }
 
 static HRESULT ad_EnumOutputs(IDXGIAdapterImpl* self, UINT idx, void** out)
@@ -501,13 +650,13 @@ static HRESULT ad_GetDesc(IDXGIAdapterImpl* self, void* desc)
     /* The Microsoft software-adapter PCI tuple. WARP / Basic Render
      * use 0x1414/0x008C; we reuse 0x1414 + a unique device id so apps
      * can distinguish a DuetOS-software adapter from a real GPU. */
-    *(UINT*)(d + 256) = 0x1414;      /* VendorId = Microsoft */
-    *(UINT*)(d + 260) = 0xD0E5;      /* DeviceId = "DuET-Software" tag */
-    *(UINT*)(d + 264) = 0;           /* SubSysId */
-    *(UINT*)(d + 268) = 0;           /* Revision */
-    *(SIZE_T*)(d + 272) = 0;         /* DedicatedVideoMemory */
-    *(SIZE_T*)(d + 280) = 0;         /* DedicatedSystemMemory */
-    *(SIZE_T*)(d + 288) = 64u << 20; /* SharedSystemMemory = 64 MiB */
+    *(UINT*)(d + 256) = 0x1414;       /* VendorId = Microsoft */
+    *(UINT*)(d + 260) = 0xD0E5;       /* DeviceId = "DuET-Software" tag */
+    *(UINT*)(d + 264) = 0;            /* SubSysId */
+    *(UINT*)(d + 268) = 0;            /* Revision */
+    *(SIZE_T*)(d + 272) = 256u << 20; /* DedicatedVideoMemory = 256 MiB */
+    *(SIZE_T*)(d + 280) = 0;          /* DedicatedSystemMemory */
+    *(SIZE_T*)(d + 288) = 512u << 20; /* SharedSystemMemory = 512 MiB */
     /* AdapterLuid: any nonzero pair is fine; some apps hash on it. */
     *(UINT*)(d + 296) = 0xD0E50001;
     *(UINT*)(d + 300) = 0;
@@ -521,8 +670,8 @@ static HRESULT ad_GetDesc1(IDXGIAdapterImpl* self, void* desc)
 }
 
 static const IDXGIAdapterVtbl g_ad_vtbl = {
-    ad_QueryInterface, ad_AddRef,      ad_Release, DX_HSTUB, DX_HSTUB,    DX_HSTUB,
-    DX_HSTUB,          ad_EnumOutputs, ad_GetDesc, DX_HSTUB, ad_GetDesc1,
+    ad_QueryInterface,   ad_AddRef,      ad_Release, DX_HSTUB, DX_HSTUB,    DX_HSTUB,
+    (void*)ad_GetParent, ad_EnumOutputs, ad_GetDesc, DX_HSTUB, ad_GetDesc1,
 };
 
 static IDXGIAdapterImpl* adapter_alloc(void)
@@ -587,7 +736,8 @@ static HRESULT fac_QueryInterface(IDXGIFactoryImpl* self, REFIID riid, void** ou
         return DX_E_POINTER;
     if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IDXGIObject) ||
         dx_guid_eq(riid, &kIID_IDXGIFactory) || dx_guid_eq(riid, &kIID_IDXGIFactory1) ||
-        dx_guid_eq(riid, &kIID_IDXGIFactory2))
+        dx_guid_eq(riid, &kIID_IDXGIFactory2) || dx_guid_eq(riid, &kIID_IDXGIFactory3) ||
+        dx_guid_eq(riid, &kIID_IDXGIFactory4))
     {
         self->refcount++;
         *out = self;

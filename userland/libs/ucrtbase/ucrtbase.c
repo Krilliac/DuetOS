@@ -1211,11 +1211,16 @@ typedef struct ucrt_FILE
     int has_unget;
     unsigned char unget_ch;
     int _pad_unget;
+    /* Backing fields returned by _get_stream_buffer_pointers for MSVC basic_filebuf. */
+    char* std_buf_base;
+    char* std_buf_ptr;
+    int std_buf_cnt;
+    int _pad_std_buf;
 } FILE;
 
-static FILE g_stdin = {0xFFFFFFF6LL, 0, 0, 0, 0, 0};
-static FILE g_stdout = {0xFFFFFFF5LL, 0, 0, 0, 0, 0};
-static FILE g_stderr = {0xFFFFFFF4LL, 0, 0, 0, 0, 0};
+static FILE g_stdin = {0xFFFFFFF6LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
+static FILE g_stdout = {0xFFFFFFF5LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
+static FILE g_stderr = {0xFFFFFFF4LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
 
 static int ucrt_is_std_in(long long h)
 {
@@ -1289,6 +1294,10 @@ static FILE* alloc_FILE_wrapping(long long handle)
     f->has_unget = 0;
     f->unget_ch = 0;
     f->_pad_unget = 0;
+    f->std_buf_base = (char*)0;
+    f->std_buf_ptr = (char*)0;
+    f->std_buf_cnt = 0;
+    f->_pad_std_buf = 0;
     return f;
 }
 
@@ -5293,4 +5302,452 @@ __declspec(dllexport) int _chsize_s(int fd, long long size)
 __declspec(dllexport) int _chsize(int fd, long size)
 {
     return _chsize_s(fd, (long long)size) == 0 ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------
+ * Wave 5 SparkEngine / WorldForge / Debug-CRT UCRT exports
+ * ------------------------------------------------------------------ */
+
+__declspec(dllexport) int _fseeki64(FILE* f, long long offset, int origin)
+{
+    return fseek(f, (long)offset, origin);
+}
+
+__declspec(dllexport) long long _ftelli64(FILE* f)
+{
+    return (long long)ftell(f);
+}
+
+__declspec(dllexport) int _get_stream_buffer_pointers(FILE* f, char*** base, char*** ptr, int** cnt)
+{
+    if (!f)
+    {
+        if (base)
+            *base = (char**)0;
+        if (ptr)
+            *ptr = (char**)0;
+        if (cnt)
+            *cnt = (int*)0;
+        return 22; /* EINVAL */
+    }
+    if (base)
+        *base = &f->std_buf_base;
+    if (ptr)
+        *ptr = &f->std_buf_ptr;
+    if (cnt)
+        *cnt = &f->std_buf_cnt;
+    return 0;
+}
+
+__declspec(dllexport) int _wfopen_s(FILE** pFile, const _ucrt_wchar_t* filename, const _ucrt_wchar_t* mode)
+{
+    if (!pFile || !filename || !mode)
+    {
+        if (pFile)
+            *pFile = (FILE*)0;
+        g_errno = 22;
+        return 22;
+    }
+    *pFile = _wfopen(filename, mode);
+    if (!*pFile)
+        return g_errno ? g_errno : 2;
+    return 0;
+}
+
+__declspec(dllexport) int freopen_s(FILE** pFile, const char* filename, const char* mode, FILE* stream)
+{
+    if (!pFile || !filename || !mode)
+    {
+        if (pFile)
+            *pFile = (FILE*)0;
+        g_errno = 22;
+        return 22;
+    }
+    if (stream)
+        (void)fclose(stream);
+    *pFile = fopen(filename, mode);
+    if (!*pFile)
+        return g_errno ? g_errno : 2;
+    return 0;
+}
+
+__declspec(dllexport) unsigned short fgetwc(FILE* f)
+{
+    int c = fgetc(f);
+    return (c < 0) ? 0xFFFFu : (unsigned short)(unsigned char)c;
+}
+
+__declspec(dllexport) unsigned short fputwc(_ucrt_wchar_t ch, FILE* f)
+{
+    int r = fputc((int)(ch & 0xFFu), f);
+    return (r < 0) ? 0xFFFFu : ch;
+}
+
+__declspec(dllexport) unsigned short ungetwc(unsigned short ch, FILE* f)
+{
+    if (ch == 0xFFFFu)
+        return 0xFFFFu;
+    int r = ungetc((int)(ch & 0xFFu), f);
+    return (r < 0) ? 0xFFFFu : ch;
+}
+
+__declspec(dllexport) UCRT_NORETURN void _Exit(int status)
+{
+    _exit(status);
+}
+
+__declspec(dllexport) UCRT_NORETURN void _invoke_watson(const _ucrt_wchar_t* expr, const _ucrt_wchar_t* func,
+                                                        const _ucrt_wchar_t* file, unsigned int line,
+                                                        uintptr_t reserved)
+{
+    (void)expr;
+    (void)func;
+    (void)file;
+    (void)line;
+    (void)reserved;
+    abort();
+}
+
+__declspec(dllexport) void _register_thread_local_exe_atexit_callback(void* callback)
+{
+    (void)callback;
+}
+
+__declspec(dllexport) int _crt_at_quick_exit(ucrt_onexit_fn fn)
+{
+    return _crt_atexit(fn);
+}
+
+__declspec(dllexport) int _CrtDbgReport(int reportType, const char* filename, int linenumber, const char* moduleName,
+                                        const char* format, ...)
+{
+    (void)reportType;
+    (void)filename;
+    (void)linenumber;
+    (void)moduleName;
+    (void)format;
+    return 0;
+}
+
+__declspec(dllexport) int _CrtDbgReportW(int reportType, const _ucrt_wchar_t* filename, int linenumber,
+                                         const _ucrt_wchar_t* moduleName, const _ucrt_wchar_t* format, ...)
+{
+    (void)reportType;
+    (void)filename;
+    (void)linenumber;
+    (void)moduleName;
+    (void)format;
+    return 0;
+}
+
+__declspec(dllexport) void _wassert(const _ucrt_wchar_t* expr, const _ucrt_wchar_t* file, unsigned int line)
+{
+    (void)expr;
+    (void)file;
+    (void)line;
+}
+
+__declspec(dllexport) void* _malloc_dbg(size_t sz, int blockType, const char* file, int line)
+{
+    (void)blockType;
+    (void)file;
+    (void)line;
+    return malloc(sz);
+}
+
+__declspec(dllexport) void* _calloc_dbg(size_t n, size_t sz, int blockType, const char* file, int line)
+{
+    (void)blockType;
+    (void)file;
+    (void)line;
+    return calloc(n, sz);
+}
+
+__declspec(dllexport) void* _realloc_dbg(void* p, size_t sz, int blockType, const char* file, int line)
+{
+    (void)blockType;
+    (void)file;
+    (void)line;
+    return realloc(p, sz);
+}
+
+__declspec(dllexport) void _free_dbg(void* p, int blockType)
+{
+    (void)blockType;
+    free(p);
+}
+
+__declspec(dllexport) short _ldclass(double x)
+{
+    return _dclass(x);
+}
+
+__declspec(dllexport) int _ldsign(double x)
+{
+    return _dsign(x);
+}
+
+__declspec(dllexport) short _fdtest(float* px)
+{
+    return px ? _fdclass(*px) : 0;
+}
+
+__declspec(dllexport) double atof(const char* s)
+{
+    return strtod(s, (char**)0);
+}
+
+__declspec(dllexport) float fmaxf(float x, float y)
+{
+    if (x != x)
+        return y;
+    if (y != y)
+        return x;
+    return (x > y) ? x : y;
+}
+
+__declspec(dllexport) float fminf(float x, float y)
+{
+    if (x != x)
+        return y;
+    if (y != y)
+        return x;
+    return (x < y) ? x : y;
+}
+
+__declspec(dllexport) long lround(double x)
+{
+    return (long)round(x);
+}
+
+__declspec(dllexport) long long llround(double x)
+{
+    return (long long)round(x);
+}
+
+__declspec(dllexport) long lroundf(float x)
+{
+    return (long)roundf(x);
+}
+
+unsigned int ucrt_rotl(unsigned int val, int shift)
+{
+    unsigned int s = (unsigned int)(shift & 31);
+    return s ? ((val << s) | (val >> (32u - s))) : val;
+}
+
+__declspec(dllexport) int _wstat64(const _ucrt_wchar_t* path, struct ucrt_stat64* st)
+{
+    if (!path || !st)
+    {
+        g_errno = 22;
+        return -1;
+    }
+    char ascii[512];
+    int i = 0;
+    while (i < 511 && path[i])
+    {
+        ascii[i] = (char)(path[i] & 0xFFu);
+        ++i;
+    }
+    ascii[i] = 0;
+    return _stat64(ascii, st);
+}
+
+__declspec(dllexport) struct ucrt_tm* _gmtime64(const long long* timer)
+{
+    return _localtime64(timer);
+}
+
+__declspec(dllexport) int strcat_s(char* dst, size_t dstsz, const char* src)
+{
+    if (!dst || dstsz == 0 || !src)
+        return 22;
+    size_t dlen = 0;
+    while (dlen < dstsz && dst[dlen])
+        ++dlen;
+    if (dlen >= dstsz)
+        return 22;
+    size_t i = 0;
+    while (src[i])
+    {
+        if (dlen + i + 1 >= dstsz)
+        {
+            dst[0] = 0;
+            return 34;
+        }
+        dst[dlen + i] = src[i];
+        ++i;
+    }
+    dst[dlen + i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) char* strtok(char* str, const char* delim)
+{
+    static char* s_next = (char*)0;
+    if (str)
+        s_next = str;
+    if (!s_next || !delim)
+        return (char*)0;
+    while (*s_next && strchr(delim, *s_next) != (char*)0)
+        ++s_next;
+    if (*s_next == '\0')
+    {
+        s_next = (char*)0;
+        return (char*)0;
+    }
+    char* tok = s_next;
+    while (*s_next && strchr(delim, *s_next) == (char*)0)
+        ++s_next;
+    if (*s_next)
+    {
+        *s_next = '\0';
+        ++s_next;
+    }
+    else
+    {
+        s_next = (char*)0;
+    }
+    return tok;
+}
+
+__declspec(dllexport) _ucrt_wchar_t* wcscpy(_ucrt_wchar_t* dst, const _ucrt_wchar_t* src)
+{
+    if (!dst || !src)
+        return dst;
+    size_t i = 0;
+    while ((dst[i] = src[i]) != 0)
+        ++i;
+    return dst;
+}
+
+__declspec(dllexport) size_t wcslen(const _ucrt_wchar_t* s)
+{
+    if (!s)
+        return 0;
+    size_t n = 0;
+    while (s[n])
+        ++n;
+    return n;
+}
+
+__declspec(dllexport) unsigned char* _mbschr(const unsigned char* s, unsigned int c)
+{
+    return (unsigned char*)strchr((const char*)s, (int)(c & 0xFFu));
+}
+
+__declspec(dllexport) unsigned char* _mbsrchr(const unsigned char* s, unsigned int c)
+{
+    if (!s)
+        return (unsigned char*)0;
+    const unsigned char* last = (const unsigned char*)0;
+    unsigned char ch = (unsigned char)(c & 0xFFu);
+    for (;; ++s)
+    {
+        if (*s == ch)
+            last = s;
+        if (*s == 0)
+            break;
+    }
+    return (unsigned char*)last;
+}
+
+__declspec(dllexport) int _mbscmp(const unsigned char* a, const unsigned char* b)
+{
+    return strcmp((const char*)a, (const char*)b);
+}
+
+__declspec(dllexport) int _mbsicmp(const unsigned char* a, const unsigned char* b)
+{
+    return _stricmp((const char*)a, (const char*)b);
+}
+
+__declspec(dllexport) int _mbsnbicmp(const unsigned char* a, const unsigned char* b, size_t n)
+{
+    return _strnicmp((const char*)a, (const char*)b, n);
+}
+
+static void ucrt_wcopy_n(_ucrt_wchar_t* dst, size_t cap, const _ucrt_wchar_t* src, size_t len)
+{
+    if (!dst || cap == 0)
+        return;
+    size_t n = len < (cap - 1) ? len : (cap - 1);
+    for (size_t i = 0; i < n; ++i)
+        dst[i] = src[i];
+    dst[n] = 0;
+}
+
+__declspec(dllexport) int _wsplitpath_s(const _ucrt_wchar_t* path, _ucrt_wchar_t* drive, size_t drive_n,
+                                        _ucrt_wchar_t* dir, size_t dir_n, _ucrt_wchar_t* fname, size_t fname_n,
+                                        _ucrt_wchar_t* ext, size_t ext_n)
+{
+    if (drive && drive_n)
+        drive[0] = 0;
+    if (dir && dir_n)
+        dir[0] = 0;
+    if (fname && fname_n)
+        fname[0] = 0;
+    if (ext && ext_n)
+        ext[0] = 0;
+    if (!path)
+        return 22;
+    const _ucrt_wchar_t* p = path;
+    if (p[0] && p[1] == ':')
+    {
+        ucrt_wcopy_n(drive, drive_n, p, 2);
+        p += 2;
+    }
+    const _ucrt_wchar_t* last_slash = (const _ucrt_wchar_t*)0;
+    const _ucrt_wchar_t* last_dot = (const _ucrt_wchar_t*)0;
+    const _ucrt_wchar_t* q = p;
+    while (*q)
+    {
+        if (*q == '\\' || *q == '/')
+            last_slash = q;
+        else if (*q == '.')
+            last_dot = q;
+        ++q;
+    }
+    const _ucrt_wchar_t* name_start = p;
+    if (last_slash)
+    {
+        ucrt_wcopy_n(dir, dir_n, p, (size_t)(last_slash - p + 1));
+        name_start = last_slash + 1;
+    }
+    if (last_dot && last_dot >= name_start)
+    {
+        ucrt_wcopy_n(fname, fname_n, name_start, (size_t)(last_dot - name_start));
+        ucrt_wcopy_n(ext, ext_n, last_dot, (size_t)(q - last_dot));
+    }
+    else
+    {
+        ucrt_wcopy_n(fname, fname_n, name_start, (size_t)(q - name_start));
+    }
+    return 0;
+}
+
+__declspec(dllexport) int _wmakepath_s(_ucrt_wchar_t* out, size_t out_n, const _ucrt_wchar_t* drive,
+                                       const _ucrt_wchar_t* dir, const _ucrt_wchar_t* fname, const _ucrt_wchar_t* ext)
+{
+    if (!out || out_n == 0)
+        return 22;
+    size_t pos = 0;
+    const _ucrt_wchar_t* parts[4] = {drive, dir, fname, ext};
+    for (int k = 0; k < 4; ++k)
+    {
+        const _ucrt_wchar_t* s = parts[k];
+        if (!s || !s[0])
+            continue;
+        if (k == 3 && s[0] != '.' && pos + 1 < out_n)
+            out[pos++] = '.';
+        for (size_t i = 0; s[i] && pos + 1 < out_n; ++i)
+            out[pos++] = s[i];
+        if (k == 0 && pos > 0 && out[pos - 1] != ':' && pos + 1 < out_n)
+            out[pos++] = ':';
+        if (k == 1 && pos > 0 && out[pos - 1] != '\\' && out[pos - 1] != '/' && pos + 1 < out_n)
+            out[pos++] = '\\';
+    }
+    out[pos] = 0;
+    return 0;
 }

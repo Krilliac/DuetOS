@@ -166,3 +166,4 @@ EXPORTS
     DestroyAcceleratorTable
     LoadBitmapA
     LoadBitmapW
+    wsprintfA

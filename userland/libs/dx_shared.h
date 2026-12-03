@@ -282,6 +282,9 @@ __attribute__((used)) static void dx_stub_void(void* self)
  * BGRA8 pixels to the owning HWND.                                *
  * ---------------------------------------------------------------- */
 
+#define DX_BB_MAGIC 0x44584242u           /* 'DXBB' */
+#define DX_TEX2D_BRIDGE_MAGIC 0x44585432u /* 'DXT2' */
+
 typedef struct DxBackBuffer
 {
     UINT width;
@@ -290,7 +293,23 @@ typedef struct DxBackBuffer
     UINT buffer_bytes; /* width * height * 4 */
     BYTE* pixels;      /* BGRA8 row-major */
     HWND hwnd;         /* present target; may be NULL for offscreen */
+    DWORD magic;       /* DX_BB_MAGIC */
+    UINT depth_count;  /* width * height when depth != NULL */
+    float* depth;      /* lazily allocated Z-buffer (1.0f = far) */
 } DxBackBuffer;
+
+/* Cross-DLL ID3D11Texture2D wrapper handed out by dxgi.dll::SwapChain::GetBuffer
+ * when riid == IID_ID3D11Texture2D / IID_ID3D11Resource so d3d11.dll can accept
+ * back buffers from a DXGI-created swap chain (CreateDXGIFactory -> CreateSwapChain). */
+typedef struct DxTex2DBridge
+{
+    const void* lpVtbl;
+    ULONG refcount;
+    DWORD magic;      /* DX_TEX2D_BRIDGE_MAGIC */
+    UINT format;      /* DXGI_FORMAT (default 87 = B8G8R8A8_UNORM) */
+    DxBackBuffer* bb; /* borrowed from owning IDXGISwapChain */
+    void* owner_sc;   /* owning swap chain (AddRef'd on create, Released on dtor) */
+} DxTex2DBridge;
 
 static inline DxBackBuffer* dx_bb_create(HWND hwnd, UINT w, UINT h)
 {
@@ -312,15 +331,51 @@ static inline DxBackBuffer* dx_bb_create(HWND hwnd, UINT w, UINT h)
     }
     dx_memzero(bb->pixels, bb->buffer_bytes);
     bb->hwnd = hwnd;
+    bb->magic = DX_BB_MAGIC;
+    bb->depth_count = 0;
+    bb->depth = NULL;
     return bb;
+}
+
+static inline int dx_bb_ensure_depth(DxBackBuffer* bb)
+{
+    if (!bb || bb->width == 0 || bb->height == 0)
+        return 0;
+    UINT count = bb->width * bb->height;
+    if (bb->depth && bb->depth_count == count)
+        return 1;
+    if (bb->depth)
+    {
+        dx_heap_free(bb->depth);
+        bb->depth = NULL;
+        bb->depth_count = 0;
+    }
+    bb->depth = (float*)dx_heap_alloc((SIZE_T)count * sizeof(float));
+    if (!bb->depth)
+        return 0;
+    bb->depth_count = count;
+    for (UINT i = 0; i < count; ++i)
+        bb->depth[i] = 1.0f;
+    return 1;
+}
+
+static inline void dx_bb_clear_depth(DxBackBuffer* bb, float z)
+{
+    if (!dx_bb_ensure_depth(bb))
+        return;
+    for (UINT i = 0; i < bb->depth_count; ++i)
+        bb->depth[i] = z;
 }
 
 static inline void dx_bb_destroy(DxBackBuffer* bb)
 {
     if (!bb)
         return;
+    if (bb->depth)
+        dx_heap_free(bb->depth);
     if (bb->pixels)
         dx_heap_free(bb->pixels);
+    bb->magic = 0;
     dx_heap_free(bb);
 }
 

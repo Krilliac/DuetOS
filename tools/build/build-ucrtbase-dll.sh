@@ -156,6 +156,16 @@ set +e
     /export:wcscpy_s /export:wcsncpy_s /export:isxdigit /export:iscntrl /export:isgraph /export:ispunct \
     /export:isupper /export:islower /export:strspn /export:strerror_s \
     /export:_tzset /export:clock /export:_chsize_s /export:_chsize \
+    /export:_fseeki64 /export:_ftelli64 /export:_get_stream_buffer_pointers \
+    /export:_wfopen_s /export:freopen_s /export:fgetwc /export:fputwc /export:ungetwc \
+    /export:_Exit /export:_invoke_watson /export:_register_thread_local_exe_atexit_callback \
+    /export:_crt_at_quick_exit /export:_CrtDbgReport /export:_CrtDbgReportW /export:_wassert \
+    /export:_malloc_dbg /export:_calloc_dbg /export:_realloc_dbg /export:_free_dbg \
+    /export:_ldclass /export:_ldsign /export:_fdtest /export:atof /export:fmaxf /export:fminf \
+    /export:lround /export:llround /export:lroundf /export:_rotl=ucrt_rotl \
+    /export:_wstat64 /export:_gmtime64 /export:strcat_s /export:strtok /export:wcscpy /export:wcslen \
+    /export:_mbschr /export:_mbsrchr /export:_mbscmp /export:_mbsicmp /export:_mbsnbicmp \
+    /export:_wsplitpath_s /export:_wmakepath_s \
     /out:"${DLL}" \
     "${OBJ}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

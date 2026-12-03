@@ -324,7 +324,7 @@ bool FirstPassScan(Program* p)
         case kOpTypeImage:
         case kOpTypeSampler:
         case kOpTypeSampledImage:
-            if (next_type_idx >= kMaxIds)
+            if (next_type_idx >= kMaxTypes)
                 return false;
             RegisterId(p, p->words[i + 1], IdKind::Type, next_type_idx++);
             break;

@@ -62,10 +62,10 @@ constinit sync::SpinLock g_vk_lock{};
 u64 g_user_vk_bytes_used = 0;
 u64 g_memory_next_gen = 1;
 
-constexpr u64 kMaxUserDeviceMemoryBytes = mm::kMaxBorrowedRangePages * mm::kPageSize; // 4 MiB
-constexpr u64 kMaxUserVkBytesPerProcess = 16ull * 1024 * 1024;                        // 16 MiB
-constexpr u64 kMaxUserVkBytesGlobal = 32ull * 1024 * 1024;                            // 32 MiB
-constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapBytes;                     // 64 MiB
+constexpr u64 kMaxUserDeviceMemoryBytes = mm::kMaxBorrowedRangePages * mm::kPageSize; // 16 MiB
+constexpr u64 kMaxUserVkBytesPerProcess = 64ull * 1024 * 1024;                        // 64 MiB
+constexpr u64 kMaxUserVkBytesGlobal = 128ull * 1024 * 1024;                           // 128 MiB
+constexpr u64 kMaxKernelDeviceMemoryBytes = mm::kKernelHeapBytes;                     // 128 MiB
 
 struct MemoryTeardownPayload
 {
@@ -2803,7 +2803,7 @@ void ReplayCommandBufferWithOwner(VkCommandBuffer cb, u64 expected_owner_pid)
                 return;
             }
             const auto& rec = g_cmdbuf_data[cbslot];
-            if (rec.state != CbState::Executable || i >= rec.op_count)
+            if (rec.state != CbState::Executable || rec.ops == nullptr || i >= rec.op_count || i >= rec.op_capacity)
             {
                 sync::SpinLockRelease(g_vk_lock, flags);
                 return;
@@ -3022,8 +3022,8 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     if (!HandleInRange(q, kQueueBase) || (cbs == nullptr && cb_count != 0))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
-    u32 pinned_mem_mask = 0;
-    u32 pinned_shader_mask = 0;
+    u64 pinned_mem_mask[kPoolBitmapWords]{};
+    u64 pinned_shader_mask[kPoolBitmapWords]{};
     {
         const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
         if (!PoolIsLiveForCaller(g_queue_pool, SlotOf(q, kQueueBase), caller))
@@ -3042,16 +3042,18 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
         }
         for (u32 s = 0; s < kPoolCapacity; ++s)
         {
+            const u32 word = s >> 6;
+            const u64 bit = 1ULL << (s & 63u);
             if (PoolIsLiveForCaller(g_memory_pool, s, caller) && !g_memory_data[s].retiring)
             {
                 ++g_memory_data[s].replay_pins;
-                pinned_mem_mask |= (1u << s);
+                pinned_mem_mask[word] |= bit;
             }
             if (PoolIsLiveForCaller(g_shader_pool, s, caller) &&
                 (!g_shader_data[s].pending_destroy || g_shader_data[s].pipeline_pins > 0))
             {
                 ++g_shader_data[s].replay_pins;
-                pinned_shader_mask |= (1u << s);
+                pinned_shader_mask[word] |= bit;
             }
         }
         ++g_queue_submits;
@@ -3061,63 +3063,83 @@ VkResult VkQueueSubmit(VkQueue q, u32 cb_count, const VkCommandBuffer* cbs, VkFe
     for (u32 i = 0; i < cb_count; ++i)
         ReplayCommandBufferWithOwner(cbs[i], caller);
 
-    MemoryTeardownPayload mem_teardowns[kPoolCapacity]{};
-    u32 mem_td_count = 0;
-    ShaderTeardownPayload shader_teardowns[kPoolCapacity]{};
-    u32 shader_td_count = 0;
+    // Unpin all slots and drain any deferred teardowns iteratively so
+    // the 16 KiB kernel stack never holds kPoolCapacity-sized arrays.
+    core::Process* cur = core::CurrentProcess();
+    bool fence_signalled = false;
+    for (u32 s = 0; s < kPoolCapacity;)
     {
-        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-        if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
+        MemoryTeardownPayload mem_td{};
+        bool has_mem_td = false;
+        ShaderTeardownPayload sh_td{};
+        bool has_sh_td = false;
         {
-            const u32 fslot = SlotOf(signal_fence, kFenceBase);
-            if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
-                g_fence_data[fslot].signalled = true;
-        }
-        for (u32 s = 0; s < kPoolCapacity; ++s)
-        {
-            if ((pinned_mem_mask & (1u << s)) != 0u && PoolIsLive(g_memory_pool, s))
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            if (!fence_signalled)
             {
-                auto& rec = g_memory_data[s];
-                if (rec.replay_pins > 0)
-                    --rec.replay_pins;
-                if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && !rec.unmap_in_flight)
-                    mem_teardowns[mem_td_count++] = ExtractMemoryTeardownLocked(s);
-            }
-            if ((pinned_shader_mask & (1u << s)) != 0u && PoolIsLive(g_shader_pool, s))
-            {
-                auto& rec = g_shader_data[s];
-                if (rec.replay_pins > 0)
-                    --rec.replay_pins;
-                if (rec.pending_destroy && rec.replay_pins == 0 && rec.pipeline_pins == 0)
+                if (signal_fence != 0 && HandleInRange(signal_fence, kFenceBase))
                 {
-                    shader_teardowns[shader_td_count++] = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
-                    rec = ShaderRecord{};
-                    (void)PoolFree(g_shader_pool, s);
+                    const u32 fslot = SlotOf(signal_fence, kFenceBase);
+                    if (PoolIsLiveForCaller(g_fence_pool, fslot, caller))
+                        g_fence_data[fslot].signalled = true;
+                }
+                fence_signalled = true;
+            }
+            for (; s < kPoolCapacity; ++s)
+            {
+                const u32 word = s >> 6;
+                const u64 bit = 1ULL << (s & 63u);
+                if ((pinned_mem_mask[word] & bit) != 0ULL && PoolIsLive(g_memory_pool, s))
+                {
+                    auto& rec = g_memory_data[s];
+                    if (rec.replay_pins > 0)
+                        --rec.replay_pins;
+                    if (rec.retiring && rec.replay_pins == 0 && !rec.map_in_flight && !rec.unmap_in_flight)
+                    {
+                        mem_td = ExtractMemoryTeardownLocked(s);
+                        has_mem_td = true;
+                    }
+                }
+                if ((pinned_shader_mask[word] & bit) != 0ULL && PoolIsLive(g_shader_pool, s))
+                {
+                    auto& rec = g_shader_data[s];
+                    if (rec.replay_pins > 0)
+                        --rec.replay_pins;
+                    if (rec.pending_destroy && rec.replay_pins == 0 && rec.pipeline_pins == 0)
+                    {
+                        sh_td = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
+                        rec = ShaderRecord{};
+                        (void)PoolFree(g_shader_pool, s);
+                        has_sh_td = true;
+                    }
+                }
+                if (has_mem_td || has_sh_td)
+                {
+                    ++s;
+                    break;
                 }
             }
+            sync::SpinLockRelease(g_vk_lock, flags);
         }
-        sync::SpinLockRelease(g_vk_lock, flags);
-    }
-
-    for (u32 i = 0; i < shader_td_count; ++i)
-    {
-        if (shader_teardowns[i].prog != nullptr)
-            mm::KFree(shader_teardowns[i].prog);
-        if (shader_teardowns[i].code_copy != nullptr)
-            mm::KFree(shader_teardowns[i].code_copy);
-    }
-    core::Process* cur = core::CurrentProcess();
-    for (u32 i = 0; i < mem_td_count; ++i)
-    {
-        const auto& td = mem_teardowns[i];
-        if (td.mapped_as != nullptr && td.user_mapped_va != 0 && cur != nullptr && cur->as == td.mapped_as)
+        if (has_sh_td)
         {
-            core::ScopedProcessVmTransaction vm_tx(cur);
-            FinalizeMemoryTeardown(td);
+            if (sh_td.prog != nullptr)
+                mm::KFree(sh_td.prog);
+            if (sh_td.code_copy != nullptr)
+                mm::KFree(sh_td.code_copy);
         }
-        else
+        if (has_mem_td)
         {
-            FinalizeMemoryTeardown(td);
+            if (mem_td.mapped_as != nullptr && mem_td.user_mapped_va != 0 && cur != nullptr &&
+                cur->as == mem_td.mapped_as)
+            {
+                core::ScopedProcessVmTransaction vm_tx(cur);
+                FinalizeMemoryTeardown(mem_td);
+            }
+            else
+            {
+                FinalizeMemoryTeardown(mem_td);
+            }
         }
     }
     return VkResult::Success;
@@ -3406,10 +3428,6 @@ u32 VkReapByOwner(u64 pid)
         return 0;
 
     u32 reaped = 0;
-    MemoryTeardownPayload mem_teardowns[kPoolCapacity]{};
-    u32 mem_td_count = 0;
-    ShaderTeardownPayload shader_teardowns[kPoolCapacity]{};
-    u32 shader_td_count = 0;
 
     auto reap_simple_pool = [&](Pool& pool)
     {
@@ -3459,7 +3477,6 @@ u32 VkReapByOwner(u64 pid)
             }
         }
 
-        reap_zero_pool(g_cmdbuf_pool, g_cmdbuf_data);
         reap_simple_pool(g_cmdpool_pool);
         reap_zero_pool(g_framebuffer_pool, g_framebuffer_data);
         reap_zero_pool(g_imageview_pool, g_imageview_data);
@@ -3499,45 +3516,6 @@ u32 VkReapByOwner(u64 pid)
         reap_simple_pool(g_surface_pool);
         reap_simple_pool(g_instance_pool);
 
-        for (u32 s = 0; s < kPoolCapacity; ++s)
-        {
-            if (PoolIsLive(g_shader_pool, s) && g_shader_pool.owner_pid[s] == pid)
-            {
-                auto& rec = g_shader_data[s];
-                if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
-                {
-                    rec.pending_destroy = true;
-                    g_shader_pool.owner_pid[s] = 0;
-                }
-                else
-                {
-                    shader_teardowns[shader_td_count++] = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
-                    rec = ShaderRecord{};
-                    (void)PoolFree(g_shader_pool, s);
-                }
-                ++reaped;
-            }
-        }
-
-        for (u32 s = 0; s < kPoolCapacity; ++s)
-        {
-            if (PoolIsLive(g_memory_pool, s) && g_memory_data[s].owner_pid == pid)
-            {
-                UnbindMemoryDependenciesLocked(HandleFor(kMemoryBase, s));
-                auto& rec = g_memory_data[s];
-                if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
-                {
-                    rec.retiring = true;
-                    g_memory_pool.owner_pid[s] = 0;
-                }
-                else
-                {
-                    mem_teardowns[mem_td_count++] = ExtractMemoryTeardownLocked(s);
-                }
-                ++reaped;
-            }
-        }
-
         for (u32 i = 0; i < kMaxDebugLabels; ++i)
         {
             if (g_debug_label_table[i].owner_pid == pid)
@@ -3547,15 +3525,111 @@ u32 VkReapByOwner(u64 pid)
         sync::SpinLockRelease(g_vk_lock, flags);
     }
 
-    for (u32 i = 0; i < shader_td_count; ++i)
+    // Drain heap-backed command buffers, shader modules, and device memory
+    // iteratively outside g_vk_lock to avoid kPoolCapacity-sized stack frames.
+    for (u32 s = 0; s < kPoolCapacity;)
     {
-        if (shader_teardowns[i].prog != nullptr)
-            mm::KFree(shader_teardowns[i].prog);
-        if (shader_teardowns[i].code_copy != nullptr)
-            mm::KFree(shader_teardowns[i].code_copy);
+        CmdRecord* ops_to_free = nullptr;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            for (; s < kPoolCapacity; ++s)
+            {
+                if (PoolIsLive(g_cmdbuf_pool, s) && g_cmdbuf_pool.owner_pid[s] == pid)
+                {
+                    auto& rec = g_cmdbuf_data[s];
+                    ops_to_free = rec.ops;
+                    rec.state = CbState::Initial;
+                    rec.is_secondary = false;
+                    rec.op_count = 0;
+                    rec.op_capacity = 0;
+                    rec.ops = nullptr;
+                    ++rec.generation;
+                    (void)PoolFree(g_cmdbuf_pool, s);
+                    ++reaped;
+                    if (ops_to_free != nullptr)
+                    {
+                        ++s;
+                        break;
+                    }
+                }
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        if (ops_to_free != nullptr)
+            mm::KFree(ops_to_free);
     }
-    for (u32 i = 0; i < mem_td_count; ++i)
-        FinalizeMemoryTeardown(mem_teardowns[i]);
+
+    for (u32 s = 0; s < kPoolCapacity;)
+    {
+        ShaderTeardownPayload sh_td{};
+        bool has_sh_td = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            for (; s < kPoolCapacity; ++s)
+            {
+                if (PoolIsLive(g_shader_pool, s) && g_shader_pool.owner_pid[s] == pid)
+                {
+                    auto& rec = g_shader_data[s];
+                    ++reaped;
+                    if (rec.replay_pins > 0 || rec.pipeline_pins > 0)
+                    {
+                        rec.pending_destroy = true;
+                        g_shader_pool.owner_pid[s] = 0;
+                    }
+                    else
+                    {
+                        sh_td = ShaderTeardownPayload{rec.spirv_program, rec.code_copy};
+                        rec = ShaderRecord{};
+                        (void)PoolFree(g_shader_pool, s);
+                        has_sh_td = true;
+                        ++s;
+                        break;
+                    }
+                }
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        if (has_sh_td)
+        {
+            if (sh_td.prog != nullptr)
+                mm::KFree(sh_td.prog);
+            if (sh_td.code_copy != nullptr)
+                mm::KFree(sh_td.code_copy);
+        }
+    }
+
+    for (u32 s = 0; s < kPoolCapacity;)
+    {
+        MemoryTeardownPayload mem_td{};
+        bool has_mem_td = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            for (; s < kPoolCapacity; ++s)
+            {
+                if (PoolIsLive(g_memory_pool, s) && g_memory_data[s].owner_pid == pid)
+                {
+                    UnbindMemoryDependenciesLocked(HandleFor(kMemoryBase, s));
+                    auto& rec = g_memory_data[s];
+                    ++reaped;
+                    if (rec.replay_pins > 0 || rec.map_in_flight || rec.unmap_in_flight)
+                    {
+                        rec.retiring = true;
+                        g_memory_pool.owner_pid[s] = 0;
+                    }
+                    else
+                    {
+                        mem_td = ExtractMemoryTeardownLocked(s);
+                        has_mem_td = true;
+                        ++s;
+                        break;
+                    }
+                }
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+        if (has_mem_td)
+            FinalizeMemoryTeardown(mem_td);
+    }
 
     return reaped;
 }

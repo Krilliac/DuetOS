@@ -23,7 +23,7 @@ __declspec(dllexport) HRESULT D3DCompileFromFile(const unsigned short* pFileName
     if (!pFileName)
         return DX_E_INVALIDARG;
     /* Read file via SYS_FILE_OPEN (20) + SYS_FILE_READ (21) + SYS_FILE_CLOSE (22). */
-    char path[256];
+    char path[512];
     int pi = 0;
     while (pFileName[pi] && pi + 1 < (int)sizeof(path))
     {

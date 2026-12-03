@@ -1,0 +1,24 @@
+; imm32_32.def — PE32 i386 imm32.dll exports
+LIBRARY imm32.dll
+
+EXPORTS
+    ImmGetContext
+    ImmReleaseContext
+    ImmAssociateContext
+    ImmAssociateContextEx
+    ImmGetCompositionStringA
+    ImmGetCompositionStringW
+    ImmGetCandidateListA
+    ImmGetCandidateListW
+    ImmGetConversionStatus
+    ImmSetConversionStatus
+    ImmNotifyIME
+    ImmSetCompositionWindow
+    ImmSetCandidateWindow
+    ImmGetOpenStatus
+    ImmSetOpenStatus
+    ImmGetDefaultIMEWnd
+    ImmIsIME
+    ImmGetProperty
+    ImmGetDescriptionA
+    ImmGetDescriptionW

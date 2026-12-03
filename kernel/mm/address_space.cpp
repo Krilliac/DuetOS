@@ -53,9 +53,13 @@ namespace
 constexpr u64 kEntriesPerTable = 512;
 constexpr u64 kAddrMask = 0x000FFFFFFFFFF000ULL;
 constexpr u64 kKernelHalfFirstIndex = 256;
-// A consecutive 1024-page range spans at most three PTs, two PDs, and two
-// PDPTs, so seven prepared/retired intermediate frames are sufficient.
-constexpr u8 kMaxBorrowedRangePageTables = 7;
+// A consecutive kMaxBorrowedRangePages range spans at most
+// ceil(kMaxBorrowedRangePages / 512) + 1 PTs, two PDs, and two PDPTs
+// (13 prepared/retired intermediate frames at 4096 pages = 16 MiB).
+static_assert(kMaxBorrowedRangePages <= kEntriesPerTable * kEntriesPerTable,
+              "kMaxBorrowedRangePageTables formula assumes range <= 1 GiB (<= 2 PDs)");
+constexpr u8 kMaxBorrowedRangePageTables =
+    static_cast<u8>((kMaxBorrowedRangePages + kEntriesPerTable - 1) / kEntriesPerTable + 1 + 2 + 2);
 
 // Lifetime counters — maintained inside the public release/create
 // paths. Plain globals because v0 has no AS allocator concurrency.

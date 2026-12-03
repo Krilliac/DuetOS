@@ -10,6 +10,7 @@
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/graphics/graphics_vk_internal.h"
 #include "subsystems/win32/window_syscall.h"
+#include "sync/spinlock.h"
 #include "syscall/syscall.h"
 
 /*
@@ -873,6 +874,85 @@ u64 OpSetVertexInputDuet(arch::TrapFrame* frame)
                : 0;
 }
 
+struct PresentRecycleSlot
+{
+    u32* ptr;
+    u64 bytes;
+};
+
+constexpr u32 kPresentRecycleSlots = 4;
+constexpr u64 kPresentRecycleMaxTotalBytes = 16ULL * 1024ULL * 1024ULL;
+constinit sync::SpinLock g_present_recycle_lock{};
+PresentRecycleSlot g_present_recycle[kPresentRecycleSlots]{};
+u64 g_present_recycle_total_bytes = 0;
+
+u32* AcquirePresentStagingBuffer(u64 bytes)
+{
+    if (bytes == 0 || bytes > drivers::video::kWinMaxPresentBytes)
+        return nullptr;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_present_recycle_lock);
+        for (u32 i = 0; i < kPresentRecycleSlots; ++i)
+        {
+            if (g_present_recycle[i].ptr != nullptr && g_present_recycle[i].bytes == bytes)
+            {
+                u32* reused = g_present_recycle[i].ptr;
+                g_present_recycle_total_bytes -= g_present_recycle[i].bytes;
+                g_present_recycle[i] = PresentRecycleSlot{};
+                sync::SpinLockRelease(g_present_recycle_lock, flags);
+                return reused;
+            }
+        }
+        sync::SpinLockRelease(g_present_recycle_lock, flags);
+    }
+    return static_cast<u32*>(mm::KMalloc(bytes));
+}
+
+void RecycleOrFreePresentBuffer(u32* ptr, u64 bytes)
+{
+    if (ptr == nullptr)
+        return;
+    if (bytes == 0 || bytes > kPresentRecycleMaxTotalBytes || bytes > drivers::video::kWinMaxPresentBytes)
+    {
+        mm::KFree(ptr);
+        return;
+    }
+    u32* evicted[kPresentRecycleSlots]{};
+    u32 evicted_count = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_present_recycle_lock);
+        // Compact live slots toward index 0 so FIFO eviction always pops slot 0.
+        u32 live = 0;
+        for (u32 i = 0; i < kPresentRecycleSlots; ++i)
+        {
+            if (g_present_recycle[i].ptr != nullptr)
+            {
+                if (live != i)
+                {
+                    g_present_recycle[live] = g_present_recycle[i];
+                    g_present_recycle[i] = PresentRecycleSlot{};
+                }
+                ++live;
+            }
+        }
+        while (live > 0 &&
+               (live >= kPresentRecycleSlots || g_present_recycle_total_bytes + bytes > kPresentRecycleMaxTotalBytes))
+        {
+            evicted[evicted_count++] = g_present_recycle[0].ptr;
+            g_present_recycle_total_bytes -= g_present_recycle[0].bytes;
+            for (u32 i = 0; i + 1 < live; ++i)
+                g_present_recycle[i] = g_present_recycle[i + 1];
+            g_present_recycle[live - 1] = PresentRecycleSlot{};
+            --live;
+        }
+        g_present_recycle[live] = PresentRecycleSlot{ptr, bytes};
+        g_present_recycle_total_bytes += bytes;
+        sync::SpinLockRelease(g_present_recycle_lock, flags);
+    }
+    for (u32 i = 0; i < evicted_count; ++i)
+        mm::KFree(evicted[i]);
+}
+
 u64 OpPresentClient(arch::TrapFrame* frame)
 {
     core::Process* proc = core::CurrentProcess();
@@ -887,28 +967,39 @@ u64 OpPresentClient(arch::TrapFrame* frame)
     const u64 bytes64 = static_cast<u64>(w) * static_cast<u64>(h) * 4ULL;
     if (bytes64 > drivers::video::kWinMaxPresentBytes)
         return 0;
-    u32* staging = static_cast<u32*>(mm::KMalloc(bytes64));
+    u32* staging = AcquirePresentStagingBuffer(bytes64);
     if (staging == nullptr)
         return 0;
     if (!mm::CopyFromUser(staging, reinterpret_cast<const void*>(user_pixels), bytes64))
     {
-        mm::KFree(staging);
+        RecycleOrFreePresentBuffer(staging, bytes64);
         return 0;
     }
     drivers::video::CompositorLock();
     const u32 h_comp = subsystems::win32::HwndToCompositorHandleForCaller(hwnd, proc->pid);
     bool ok = false;
     u32* to_free = staging;
+    u64 to_free_bytes = bytes64;
     if (h_comp != drivers::video::kWindowInvalid)
     {
-        to_free = drivers::video::WindowSwapPresentBuffer(h_comp, staging, w, h);
+        u32 old_w = 0;
+        u32 old_h = 0;
+        to_free = drivers::video::WindowSwapPresentBuffer(h_comp, staging, w, h, &old_w, &old_h);
+        to_free_bytes = (to_free != nullptr && old_w > 0 && old_h > 0)
+                            ? (static_cast<u64>(old_w) * static_cast<u64>(old_h) * 4ULL)
+                            : 0ULL;
         const drivers::video::Theme& theme = drivers::video::ThemeCurrent();
         drivers::video::DesktopCompose(theme.desktop_bg, nullptr);
         ok = true;
     }
     drivers::video::CompositorUnlock();
     if (to_free != nullptr)
-        mm::KFree(to_free);
+    {
+        if (to_free_bytes == bytes64)
+            RecycleOrFreePresentBuffer(to_free, to_free_bytes);
+        else
+            mm::KFree(to_free);
+    }
     if (ok)
         drivers::video::FramebufferPresent();
     return ok ? 1 : 0;

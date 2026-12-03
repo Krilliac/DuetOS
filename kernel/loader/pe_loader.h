@@ -216,6 +216,117 @@ u32 PeEnumImportDlls(const u8* file, u64 file_len, PeImportDllFn fn, void* ctx);
 /// bounds-checked; safe on arbitrary buffers.
 bool PeImportsDll(const u8* file, u64 file_len, const char* target_dll);
 
+namespace detail
+{
+
+inline constexpr char PeAsciiLower(char c)
+{
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline constexpr u64 PeDllStemLen(const char* s)
+{
+    u64 n = 0;
+    while (s[n] != '\0')
+        ++n;
+    if (n > 4 && s[n - 4] == '.' && PeAsciiLower(s[n - 3]) == 'd' && PeAsciiLower(s[n - 2]) == 'l' &&
+        PeAsciiLower(s[n - 1]) == 'l')
+    {
+        return n - 4;
+    }
+    return n;
+}
+
+inline constexpr bool PeDllStemEqCi(const char* a, const char* b)
+{
+    if (a == nullptr || b == nullptr)
+        return false;
+    const u64 la = PeDllStemLen(a);
+    const u64 lb = PeDllStemLen(b);
+    if (la != lb)
+        return false;
+    for (u64 i = 0; i < la; ++i)
+    {
+        if (PeAsciiLower(a[i]) != PeAsciiLower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+} // namespace detail
+
+/// Single-source canonical DLL alias map (case-insensitive, `.dll`-suffix-
+/// tolerant). Maps MSVC debug-CRT & legacy Winsock/SSPI names onto DuetOS's
+/// canonical built-in host DLLs; returns `dll_name` unchanged when no alias
+/// applies. Shared across pe_loader, spawn, process, and syscall paths.
+inline constexpr const char* CanonicalizeDllAlias(const char* dll_name)
+{
+    if (dll_name == nullptr)
+        return nullptr;
+    if (detail::PeDllStemEqCi(dll_name, "msvcp140d"))
+        return "msvcp140.dll";
+    if (detail::PeDllStemEqCi(dll_name, "vcruntime140d"))
+        return "vcruntime140.dll";
+    if (detail::PeDllStemEqCi(dll_name, "vcruntime140_1d"))
+        return "vcruntime140_1.dll";
+    if (detail::PeDllStemEqCi(dll_name, "ucrtbased"))
+        return "ucrtbase.dll";
+    if (detail::PeDllStemEqCi(dll_name, "wsock32"))
+        return "ws2_32.dll";
+    if (detail::PeDllStemEqCi(dll_name, "sspicli"))
+        return "secur32.dll";
+    return dll_name;
+}
+
+/// Compute the in-memory virtual span of a PE section per the PE/COFF spec:
+///   - When VirtualSize > 0, only VirtualSize bytes are mapped (even when
+///     SizeOfRawData is much larger, e.g. Godot 4's embedded `pck` section
+///     with VirtualSize=8 and SizeOfRawData=45.76 MiB).
+///   - When VirtualSize == 0 (legacy section), map SizeOfRawData only if the
+///     section begins strictly inside `image_size`; skip unmapped trailing
+///     payload sections at or past `image_size`.
+inline constexpr u64 PeSectionMappedBytes(u32 virt_size, u32 raw_size, u32 virt_addr, u64 image_size)
+{
+    if (virt_size != 0)
+        return u64(virt_size);
+    if (raw_size == 0 || u64(virt_addr) >= image_size)
+        return 0;
+    return u64(raw_size);
+}
+
+/// Compute how many raw file bytes to copy into a section's mapped virtual
+/// span (`min(raw_size, mapped_bytes)`). Any tail `[copy_bytes..mapped_bytes)`
+/// remains zero-filled (`.bss` / padding).
+inline constexpr u64 PeSectionCopyBytes(u32 raw_size, u64 mapped_bytes)
+{
+    return u64(raw_size) < mapped_bytes ? u64(raw_size) : mapped_bytes;
+}
+
+/// Like `PeImportsDll`, but also matches when any static or delay-load import
+/// canonicalises via `CanonicalizeDllAlias` or `ApiSetResolveStatic` to
+/// `canonical_target` (case-insensitive, `.dll`-suffix-tolerant).
+bool PeImportsDllOrAlias(const u8* file, u64 file_len, const char* canonical_target);
+
+/// Maximum PE header prefix read into kernel memory for streaming PE loads.
+/// Covers DOS stub + NT headers + Optional Header + >1,500 section headers.
+inline constexpr u64 kPeStreamHeaderMaxBytes = 64ULL * 1024;
+
+/// Byte source for streaming large PE images (e.g. 150 MiB Godot
+/// `material_maker.exe`) directly from FAT32 into user frames with <320 KiB
+/// peak kheap instead of buffering the entire file in `KMalloc`.
+///   - `read_at`: read exactly `len` bytes at `offset` into `dst` (for headers
+///     and small directory slices).
+///   - `stream_file`: optional single-pass sequential stream from offset 0 up
+///     to `file_len` (stops early when `cb` returns false). Falls back to
+///     chunked `read_at` if null.
+struct PeByteSource
+{
+    u64 file_len = 0;
+    bool (*read_at)(void* ctx, u64 offset, void* dst, u64 len) = nullptr;
+    bool (*stream_file)(void* ctx, bool (*cb)(const u8* data, u64 len, void* cb_ctx), void* cb_ctx) = nullptr;
+    void* ctx = nullptr;
+};
+
 struct PeLoadResult
 {
     bool ok;
@@ -266,6 +377,16 @@ struct PeLoadResult
     u32 tls_module_count;
     TlsModuleDesc tls_modules[kTlsMaxModules];
 };
+
+PeStatus PeStreamValidate(const u8* hdr, u64 hdr_len, u64 total_file_len);
+bool PeStreamIsDynamicBase(const u8* hdr, u64 hdr_len, u64 total_file_len);
+bool PeStreamIsPe32(const u8* hdr, u64 hdr_len, u64 total_file_len);
+u64 PeStreamPreferredBaseOf(const u8* hdr, u64 hdr_len, u64 total_file_len);
+u64 PeStreamImageSizeOf(const u8* hdr, u64 hdr_len, u64 total_file_len);
+u32 PeStreamEnumImportDlls(const PeByteSource& src, const u8* hdr, u64 hdr_len, PeImportDllFn fn, void* ctx);
+PeLoadResult PeLoadStream(const PeByteSource& src, const u8* hdr, u64 hdr_len, duetos::mm::AddressSpace* as,
+                          const char* program_name, u64 aslr_delta, const DllImage* preloaded_dlls = nullptr,
+                          u64 preloaded_dll_count = 0, const char* cmdline = nullptr);
 
 /// Load a validated PE into `as`. On failure, the AS may hold
 /// partial mappings — caller must AddressSpaceRelease. Mirror
