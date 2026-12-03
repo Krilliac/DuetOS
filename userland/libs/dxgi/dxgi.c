@@ -76,7 +76,7 @@ struct IDXGISwapChainVtbl
     void* GetParent;
     /* IDXGIDeviceSubObject (7) */
     void* GetDevice;
-    /* IDXGISwapChain (8..16) */
+    /* IDXGISwapChain (8..17) */
     HRESULT (*Present)(IDXGISwapChainImpl*, UINT sync, UINT flags);
     HRESULT (*GetBuffer)(IDXGISwapChainImpl*, UINT idx, REFIID riid, void** out);
     HRESULT (*SetFullscreenState)(IDXGISwapChainImpl*, BOOL, void*);
@@ -87,6 +87,18 @@ struct IDXGISwapChainVtbl
     HRESULT (*GetContainingOutput)(IDXGISwapChainImpl*, void**);
     HRESULT (*GetFrameStatistics)(IDXGISwapChainImpl*, void*);
     HRESULT (*GetLastPresentCount)(IDXGISwapChainImpl*, UINT*);
+    /* IDXGISwapChain1 (18..28) */
+    HRESULT (*GetDesc1)(IDXGISwapChainImpl*, void* desc);
+    HRESULT (*GetFullscreenDesc)(IDXGISwapChainImpl*, void* desc);
+    HRESULT (*GetHwnd)(IDXGISwapChainImpl*, HWND* out_hwnd);
+    void* GetCoreWindow;
+    HRESULT (*Present1)(IDXGISwapChainImpl*, UINT sync, UINT flags, const void* params);
+    BOOL (*IsTemporaryMonoSupported)(IDXGISwapChainImpl*);
+    void* GetRestrictToOutput;
+    void* SetBackgroundColor;
+    void* GetBackgroundColor;
+    void* SetRotation;
+    void* GetRotation;
 };
 
 static HRESULT sc_QueryInterface(IDXGISwapChainImpl* self, REFIID riid, void** out)
@@ -315,9 +327,69 @@ static HRESULT sc_ResizeBuffers(IDXGISwapChainImpl* self, UINT bufs, UINT w, UIN
         if (h == 0)
             h = self->bb->height;
     }
+    if (w == self->bb->width && h == self->bb->height)
+        return DX_S_OK;
+    DxBackBuffer* new_bb = dx_bb_create(hwnd, w, h);
+    if (!new_bb)
+        return DX_E_OUTOFMEMORY;
     dx_bb_destroy(self->bb);
-    self->bb = dx_bb_create(hwnd, w, h);
-    return self->bb ? DX_S_OK : DX_E_OUTOFMEMORY;
+    self->bb = new_bb;
+    return DX_S_OK;
+}
+
+static HRESULT sc_GetDesc1(IDXGISwapChainImpl* self, void* desc)
+{
+    if (!desc)
+        return DX_E_POINTER;
+    /* DXGI_SWAP_CHAIN_DESC1 (48 bytes):
+     *   +0 Width, +4 Height, +8 Format, +12 Stereo, +16 SampleDesc(Count=1,Quality=0),
+     *   +24 BufferUsage, +28 BufferCount, +32 Scaling, +36 SwapEffect, +40 AlphaMode, +44 Flags. */
+    BYTE* d = (BYTE*)desc;
+    dx_memzero(d, 48);
+    if (self && self->bb)
+    {
+        *(UINT*)(d + 0) = self->bb->width;
+        *(UINT*)(d + 4) = self->bb->height;
+    }
+    *(UINT*)(d + 8) = 87;    /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    *(UINT*)(d + 16) = 1;    /* SampleDesc.Count */
+    *(UINT*)(d + 24) = 0x20; /* DXGI_USAGE_RENDER_TARGET_OUTPUT */
+    *(UINT*)(d + 28) = 2;    /* BufferCount */
+    return DX_S_OK;
+}
+
+static HRESULT sc_GetFullscreenDesc(IDXGISwapChainImpl* self, void* desc)
+{
+    (void)self;
+    if (!desc)
+        return DX_E_POINTER;
+    /* DXGI_SWAP_CHAIN_FULLSCREEN_DESC (24 bytes): Windowed at +20. */
+    BYTE* d = (BYTE*)desc;
+    dx_memzero(d, 24);
+    *(UINT*)(d + 0) = 60;
+    *(UINT*)(d + 4) = 1;
+    *(BOOL*)(d + 20) = 1;
+    return DX_S_OK;
+}
+
+static HRESULT sc_GetHwnd(IDXGISwapChainImpl* self, HWND* out_hwnd)
+{
+    if (!out_hwnd)
+        return DX_E_POINTER;
+    *out_hwnd = (self && self->bb) ? self->bb->hwnd : NULL;
+    return DX_S_OK;
+}
+
+static HRESULT sc_Present1(IDXGISwapChainImpl* self, UINT sync, UINT flags, const void* params)
+{
+    (void)params;
+    return sc_Present(self, sync, flags);
+}
+
+static BOOL sc_IsTemporaryMonoSupported(IDXGISwapChainImpl* self)
+{
+    (void)self;
+    return 0;
 }
 
 static const IDXGISwapChainVtbl g_sc_vtbl = {
@@ -339,6 +411,17 @@ static const IDXGISwapChainVtbl g_sc_vtbl = {
     (HRESULT(*)(IDXGISwapChainImpl*, void**))DX_HSTUB,
     (HRESULT(*)(IDXGISwapChainImpl*, void*))DX_HSTUB,
     (HRESULT(*)(IDXGISwapChainImpl*, UINT*))DX_HSTUB,
+    sc_GetDesc1,
+    sc_GetFullscreenDesc,
+    sc_GetHwnd,
+    DX_HSTUB,
+    sc_Present1,
+    sc_IsTemporaryMonoSupported,
+    DX_HSTUB,
+    DX_HSTUB,
+    DX_HSTUB,
+    DX_HSTUB,
+    DX_HSTUB,
 };
 
 static IDXGISwapChainImpl* swap_chain_alloc(HWND hwnd, UINT w, UINT h)
@@ -557,17 +640,30 @@ typedef struct IDXGIAdapterImpl
 
 struct IDXGIAdapterVtbl
 {
+    /* IUnknown (0..2) */
     HRESULT (*QueryInterface)(IDXGIAdapterImpl*, REFIID, void**);
     ULONG (*AddRef)(IDXGIAdapterImpl*);
     ULONG (*Release)(IDXGIAdapterImpl*);
+    /* IDXGIObject (3..6) */
     void* SetPrivateData;
     void* SetPrivateDataInterface;
     void* GetPrivateData;
     void* GetParent;
+    /* IDXGIAdapter (7..9) */
     HRESULT (*EnumOutputs)(IDXGIAdapterImpl*, UINT idx, void** out);
     HRESULT (*GetDesc)(IDXGIAdapterImpl*, void* desc);
     void* CheckInterfaceSupport;
+    /* IDXGIAdapter1 (10) */
     HRESULT (*GetDesc1)(IDXGIAdapterImpl*, void* desc);
+    /* IDXGIAdapter2 (11) */
+    HRESULT (*GetDesc2)(IDXGIAdapterImpl*, void* desc);
+    /* IDXGIAdapter3 (12..17) */
+    void* RegisterHardwareContentProtectionTeardownStatusEvent;
+    void* UnregisterHardwareContentProtectionTeardownStatus;
+    HRESULT (*QueryVideoMemoryInfo)(IDXGIAdapterImpl*, UINT node_idx, UINT seg_group, void* info);
+    void* SetVideoMemoryReservation;
+    void* RegisterVideoMemoryBudgetChangeNotificationEvent;
+    void* UnregisterVideoMemoryBudgetChangeNotification;
 };
 
 static HRESULT ad_QueryInterface(IDXGIAdapterImpl* self, REFIID riid, void** out)
@@ -665,13 +761,44 @@ static HRESULT ad_GetDesc(IDXGIAdapterImpl* self, void* desc)
 
 static HRESULT ad_GetDesc1(IDXGIAdapterImpl* self, void* desc)
 {
-    /* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC + UINT Flags (4 B). */
+    /* DXGI_ADAPTER_DESC1 = DXGI_ADAPTER_DESC (304 B) + UINT Flags (4 B, padded to 312 B). */
+    if (!desc)
+        return DX_E_POINTER;
+    dx_memzero(desc, 312);
     return ad_GetDesc(self, desc);
 }
 
+static HRESULT ad_GetDesc2(IDXGIAdapterImpl* self, void* desc)
+{
+    /* DXGI_ADAPTER_DESC2 = DXGI_ADAPTER_DESC1 + 2 preemption enums (320 B). */
+    if (!desc)
+        return DX_E_POINTER;
+    dx_memzero(desc, 320);
+    return ad_GetDesc(self, desc);
+}
+
+static HRESULT ad_QueryVideoMemoryInfo(IDXGIAdapterImpl* self, UINT node_idx, UINT seg_group, void* info)
+{
+    (void)self;
+    (void)node_idx;
+    (void)seg_group;
+    if (!info)
+        return DX_E_POINTER;
+    /* DXGI_QUERY_VIDEO_MEMORY_INFO (32 bytes):
+     *   +0 UINT64 Budget, +8 UINT64 CurrentUsage,
+     *   +16 UINT64 AvailableForReservation, +24 UINT64 CurrentReservation. */
+    BYTE* p = (BYTE*)info;
+    *(UINT64*)(p + 0) = (UINT64)(256u << 20);
+    *(UINT64*)(p + 8) = (UINT64)(16u << 20);
+    *(UINT64*)(p + 16) = (UINT64)(128u << 20);
+    *(UINT64*)(p + 24) = 0;
+    return DX_S_OK;
+}
+
 static const IDXGIAdapterVtbl g_ad_vtbl = {
-    ad_QueryInterface,   ad_AddRef,      ad_Release, DX_HSTUB, DX_HSTUB,    DX_HSTUB,
-    (void*)ad_GetParent, ad_EnumOutputs, ad_GetDesc, DX_HSTUB, ad_GetDesc1,
+    ad_QueryInterface,       ad_AddRef,  ad_Release, DX_HSTUB,    DX_HSTUB,    DX_HSTUB, (void*)ad_GetParent,
+    ad_EnumOutputs,          ad_GetDesc, DX_HSTUB,   ad_GetDesc1, ad_GetDesc2, DX_HSTUB, DX_VSTUB,
+    ad_QueryVideoMemoryInfo, DX_HSTUB,   DX_HSTUB,   DX_VSTUB,
 };
 
 static IDXGIAdapterImpl* adapter_alloc(void)
@@ -728,6 +855,11 @@ struct IDXGIFactoryVtbl
     void* RegisterOcclusionStatusEvent;
     void* UnregisterOcclusionStatus;
     void* CreateSwapChainForComposition;
+    /* IDXGIFactory3 (25) */
+    UINT (*GetCreationFlags)(IDXGIFactoryImpl*);
+    /* IDXGIFactory4 (26..27) */
+    HRESULT (*EnumAdapterByLuid)(IDXGIFactoryImpl*, UINT64 luid, REFIID riid, void** out);
+    HRESULT (*EnumWarpAdapter)(IDXGIFactoryImpl*, REFIID riid, void** out);
 };
 
 static HRESULT fac_QueryInterface(IDXGIFactoryImpl* self, REFIID riid, void** out)
@@ -853,6 +985,34 @@ static BOOL fac_IsWindowedStereoEnabled(IDXGIFactoryImpl* self)
     return 0;
 }
 
+static UINT fac_GetCreationFlags(IDXGIFactoryImpl* self)
+{
+    (void)self;
+    return 0;
+}
+
+static HRESULT fac_EnumAdapterByLuid(IDXGIFactoryImpl* self, UINT64 luid, REFIID riid, void** out)
+{
+    (void)self;
+    (void)luid;
+    (void)riid;
+    if (!out)
+        return DX_E_POINTER;
+    IDXGIAdapterImpl* a = adapter_alloc();
+    if (!a)
+    {
+        *out = NULL;
+        return DX_E_OUTOFMEMORY;
+    }
+    *out = a;
+    return DX_S_OK;
+}
+
+static HRESULT fac_EnumWarpAdapter(IDXGIFactoryImpl* self, REFIID riid, void** out)
+{
+    return fac_EnumAdapterByLuid(self, 0, riid, out);
+}
+
 static const IDXGIFactoryVtbl g_fac_vtbl = {
     fac_QueryInterface,
     fac_AddRef,
@@ -879,6 +1039,9 @@ static const IDXGIFactoryVtbl g_fac_vtbl = {
     DX_HSTUB,
     DX_HSTUB,
     DX_HSTUB,
+    fac_GetCreationFlags, /* Factory3 */
+    fac_EnumAdapterByLuid,
+    fac_EnumWarpAdapter, /* Factory4 */
 };
 
 static IDXGIFactoryImpl* factory_alloc(void)

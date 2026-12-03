@@ -2237,3 +2237,36 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
 )
 target_link_libraries(test_engine_loader_launchers PRIVATE Threads::Threads)
+
+# Wave 6 FAT32 LFN mkdir/create, raw-SFN collision avoidance (1..999 tails),
+# >64-char basenames / >128-char nested paths, 0xE5 interior slot reuse,
+# directory cluster-chain growth, and concurrent seqlock lookup vs writer TSan.
+# Uses GCC/Clang atomic builtins in fat32_lookup.cpp / fat32_read.cpp, so
+# register on the Unix/Clang host lanes (ASan+UBSan and TSan).
+if(NOT MSVC)
+    add_host_test(fat32_lfn_mkdir)
+    target_compile_definitions(
+        test_fat32_lfn_mkdir
+        PRIVATE
+            DUETOS_HOST_TEST=1
+            DUETOS_KDBG_OFF=1
+    )
+    target_sources(
+        test_fat32_lfn_mkdir
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+    )
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_dir.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_lookup.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_read.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_write.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fat32_create.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+    target_link_libraries(test_fat32_lfn_mkdir PRIVATE Threads::Threads)
+endif()

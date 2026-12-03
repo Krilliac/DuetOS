@@ -39,6 +39,7 @@ constexpr duetos::u8 kCodecChannel = 0; // lower channel of a stereo stream pair
 struct State
 {
     bool active;
+    bool running;        // true iff HDA stream RUN bit is asserted
     bool codec_routed;   // true iff a DAC→pin speaker path was configured
     duetos::u8 sd_idx;   // HDA stream descriptor index armed by Init
     duetos::u8 codec;    // codec slot selected by FindFirstOutputPath
@@ -49,7 +50,7 @@ struct State
     mm::DmaBuffer pcm; // kBufferPages * 4 KiB; the audio ring
 };
 
-constinit State g = {false, false, 0, 0, 0, 0, {}, {}};
+constinit State g = {false, false, false, 0, 0, 0, 0, {}, {}};
 constinit sync::SpinLock g_mixer_lock = {};
 constinit AudioCursorTable g_cursor_table = {};
 
@@ -214,6 +215,7 @@ void LogPhase(const char* msg)
     }
     WriteSilence();
 
+    __atomic_store_n(&g.running, false, __ATOMIC_RELEASE);
     g.active = true;
     LogPhase(g.codec_routed ? "init complete — stream armed, codec routed, RUN=0"
                             : "init complete — stream armed, codec NOT routed, RUN=0");
@@ -254,9 +256,17 @@ duetos::u32 BufferFrames()
     const auto* ac = FindHdaController();
     if (ac == nullptr)
         return Err{ErrorCode::NotReady};
+    // Streaming producers (WASAPI / waveOutWrite) invoke Start() on every
+    // buffer submit; skip redundant HDA MMIO + COM1 serial logs when the
+    // stream is already running.
+    if (__atomic_load_n(&g.running, __ATOMIC_ACQUIRE))
+        return {};
     auto r = drivers::audio::hda::StreamRun(*ac, g.sd_idx, true);
     if (r.has_value())
-        LogPhase("RUN=1");
+    {
+        if (!__atomic_exchange_n(&g.running, true, __ATOMIC_ACQ_REL))
+            LogPhase("RUN=1");
+    }
     return r;
 }
 
@@ -269,9 +279,14 @@ duetos::u32 BufferFrames()
     const auto* ac = FindHdaController();
     if (ac == nullptr)
         return Err{ErrorCode::NotReady};
+    if (!__atomic_load_n(&g.running, __ATOMIC_ACQUIRE))
+        return {};
     auto r = drivers::audio::hda::StreamRun(*ac, g.sd_idx, false);
     if (r.has_value())
-        LogPhase("RUN=0");
+    {
+        if (__atomic_exchange_n(&g.running, false, __ATOMIC_ACQ_REL))
+            LogPhase("RUN=0");
+    }
     return r;
 }
 
@@ -542,6 +557,7 @@ void WriteSine(duetos::u32 freq_hz, duetos::u16 amplitude_q15)
         (void)Stop();
     }
     FreeDma();
+    __atomic_store_n(&g.running, false, __ATOMIC_RELEASE);
     g.active = false;
     g.sd_idx = 0;
     g.codec = 0;

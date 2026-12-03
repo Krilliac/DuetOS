@@ -1227,6 +1227,174 @@ static long long QueryAttrsSyscall(const char* kpath, int len, unsigned char* in
     return status;
 }
 
+static int Win32IsPrimaryRootKpath(const char* kpath)
+{
+    if (kpath == (const char*)0)
+        return 0;
+    if (kpath[0] == '/' && kpath[1] == '\0')
+        return 1;
+    if (kpath[0] == '/' && kpath[1] == 'd' && kpath[2] == 'i' && kpath[3] == 's' && kpath[4] == 'k' &&
+        kpath[5] == '/' && kpath[6] == '0' && kpath[7] == '\0')
+        return 1;
+    return 0;
+}
+
+static int Win32PathIsRelativeA(const char* p)
+{
+    if (p == (const char*)0 || p[0] == '\0')
+        return 0;
+    if (p[0] == '/' || p[0] == '\\')
+        return 0;
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
+        return 0;
+    return 1;
+}
+
+/* Resolve a Win32 or POSIX path (stripping \\?\ prefixes and resolving relative
+ * paths against g_win32_cwd) into a canonical Win32 path ("X:\\", "X:\\a\\b") or
+ * canonical POSIX path ("/", "/etc"). */
+static int Win32ResolveCanonicalPathA(const char* raw, char* out, int out_cap)
+{
+    if (raw == (const char*)0 || raw[0] == '\0' || out == (char*)0 || out_cap < 4)
+        return 0;
+    win32_cwd_ensure_init();
+
+    const char* p = raw;
+    int had_ext_prefix = 0;
+    for (;;)
+    {
+        if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') && p[2] == '?' &&
+            (p[3] == '\\' || p[3] == '/'))
+        {
+            p += 4;
+            had_ext_prefix = 1;
+        }
+        else
+            break;
+    }
+    if (p[0] == '\0')
+        return 0;
+
+    char drive = '\0';
+    int posix_root = 0;
+    const char* seg_ptr[64];
+    int seg_len[64];
+    int seg_count = 0;
+
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':')
+    {
+        drive = (p[0] >= 'a' && p[0] <= 'z') ? (char)(p[0] - 'a' + 'A') : p[0];
+        p += 2;
+    }
+    else if (p[0] == '/' && !had_ext_prefix)
+    {
+        posix_root = 1;
+        ++p;
+    }
+    else if (p[0] == '\\')
+    {
+        drive = (g_win32_cwd[0] >= 'A' && g_win32_cwd[0] <= 'Z' && g_win32_cwd[1] == ':') ? g_win32_cwd[0] : 'X';
+        ++p;
+    }
+    else
+    {
+        /* Relative path: seed from g_win32_cwd first. */
+        const char* c = g_win32_cwd;
+        if (((c[0] >= 'A' && c[0] <= 'Z') || (c[0] >= 'a' && c[0] <= 'z')) && c[1] == ':')
+        {
+            drive = (c[0] >= 'a' && c[0] <= 'z') ? (char)(c[0] - 'a' + 'A') : c[0];
+            c += 2;
+        }
+        else
+        {
+            posix_root = 1;
+        }
+        while (*c != '\0')
+        {
+            while (*c == '\\' || *c == '/')
+                ++c;
+            if (*c == '\0')
+                break;
+            const char* st = c;
+            while (*c != '\0' && *c != '\\' && *c != '/')
+                ++c;
+            int sl = (int)(c - st);
+            if (sl == 1 && st[0] == '.')
+                continue;
+            if (sl == 2 && st[0] == '.' && st[1] == '.')
+            {
+                if (seg_count > 0)
+                    --seg_count;
+                continue;
+            }
+            if (seg_count < 64)
+            {
+                seg_ptr[seg_count] = st;
+                seg_len[seg_count] = sl;
+                ++seg_count;
+            }
+        }
+    }
+
+    while (*p != '\0')
+    {
+        while (*p == '\\' || *p == '/')
+            ++p;
+        if (*p == '\0')
+            break;
+        const char* st = p;
+        while (*p != '\0' && *p != '\\' && *p != '/')
+            ++p;
+        int sl = (int)(p - st);
+        if (sl == 1 && st[0] == '.')
+            continue;
+        if (sl == 2 && st[0] == '.' && st[1] == '.')
+        {
+            if (seg_count > 0)
+                --seg_count;
+            continue;
+        }
+        if (seg_count >= 64)
+            return 0;
+        seg_ptr[seg_count] = st;
+        seg_len[seg_count] = sl;
+        ++seg_count;
+    }
+
+    int o = 0;
+    const char sep = posix_root ? '/' : '\\';
+    if (!posix_root)
+    {
+        if (o + 3 >= out_cap)
+            return 0;
+        out[o++] = drive ? drive : 'X';
+        out[o++] = ':';
+        out[o++] = '\\';
+    }
+    else
+    {
+        out[o++] = '/';
+    }
+
+    for (int s = 0; s < seg_count; ++s)
+    {
+        if (s > 0)
+        {
+            if (o + 1 >= out_cap)
+                return 0;
+            out[o++] = sep;
+        }
+        for (int k = 0; k < seg_len[s]; ++k)
+        {
+            if (o + 1 >= out_cap)
+                return 0;
+            out[o++] = seg_ptr[s][k];
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
+
 static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
 {
     if (path == (const char*)0)
@@ -1244,6 +1412,38 @@ static int QueryNetworkOpenInfoA(const char* path, unsigned char info[56])
         info[i] = 0;
     if (QueryAttrsSyscall(kpath, len, info) == 0)
         return 1;
+    /* Drive roots ("/", "/disk/0" from "X:\\" / "C:\\") are always directories
+     * even before/without a mounted FAT32 volume or trailing-slash root lookup. */
+    if (Win32IsPrimaryRootKpath(kpath))
+    {
+        *(unsigned*)(info + 48) = 0x10u; /* FILE_ATTRIBUTE_DIRECTORY */
+        return 1;
+    }
+    /* Relative paths resolve against g_win32_cwd first when CWD is a subdir. */
+    if (Win32PathIsRelativeA(path))
+    {
+        char abs_cwd[260];
+        if (Win32ResolveCanonicalPathA(path, abs_cwd, (int)sizeof(abs_cwd)) > 0)
+        {
+            char cwd_kpath[256];
+            for (unsigned long i = 0; i < sizeof(cwd_kpath); ++i)
+                cwd_kpath[i] = 0;
+            NormalizePathA(abs_cwd, cwd_kpath, sizeof(cwd_kpath), (char*)0, 0);
+            int clen = 0;
+            while (cwd_kpath[clen] != '\0' && clen < 255)
+                ++clen;
+            if (clen > 0)
+            {
+                if (QueryAttrsSyscall(cwd_kpath, clen, info) == 0)
+                    return 1;
+                if (Win32IsPrimaryRootKpath(cwd_kpath))
+                {
+                    *(unsigned*)(info + 48) = 0x10u;
+                    return 1;
+                }
+            }
+        }
+    }
     char disk_path[256];
     const int dlen = kernel32_make_disk0_fallback(kpath, len, disk_path, (int)sizeof(disk_path));
     if (dlen > 0 && QueryAttrsSyscall(disk_path, dlen, info) == 0)
@@ -1255,7 +1455,10 @@ __declspec(dllexport) DWORD GetFileAttributesA(const char* path)
 {
     unsigned char info[56];
     if (!QueryNetworkOpenInfoA(path, info))
+    {
+        SetLastError(2 /* ERROR_FILE_NOT_FOUND */);
         return 0xFFFFFFFFu; /* not found / no read permission */
+    }
     return *(unsigned*)(info + 48);
 }
 
@@ -1412,10 +1615,14 @@ static int CreateDirectoryNormalized(const char* path)
         SetLastError(87 /* ERROR_INVALID_PARAMETER */);
         return 0;
     }
+    char abs_path[260];
+    const char* use_path = path;
+    if (Win32PathIsRelativeA(path) && Win32ResolveCanonicalPathA(path, abs_path, (int)sizeof(abs_path)) > 0)
+        use_path = abs_path;
     char kpath[256];
     for (unsigned long i = 0; i < sizeof(kpath); ++i)
         kpath[i] = 0;
-    NormalizePathA(path, kpath, sizeof(kpath), (char*)0, 0);
+    NormalizePathA(use_path, kpath, sizeof(kpath), (char*)0, 0);
     int len = 0;
     while (kpath[len] != '\0' && len < 255)
         ++len;
@@ -1424,6 +1631,11 @@ static int CreateDirectoryNormalized(const char* path)
     if (len == 0)
     {
         SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+        return 0;
+    }
+    if (FindPathIsRoot(kpath))
+    {
+        SetLastError(183 /* ERROR_ALREADY_EXISTS */);
         return 0;
     }
     char disk_kpath[272];
@@ -1731,10 +1943,28 @@ __declspec(dllexport) BOOL SetCurrentDirectoryA(const char* path)
         return 0;
     }
     win32_cwd_ensure_init();
-    int i = 0;
-    for (; i < 258 && path[i] != '\0'; ++i)
-        g_win32_cwd[i] = (path[i] == '/') ? '\\' : path[i];
-    g_win32_cwd[i] = '\0';
+    char resolved[260];
+    int rlen = Win32ResolveCanonicalPathA(path, resolved, (int)sizeof(resolved));
+    if (rlen <= 0)
+    {
+        SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+        return 0;
+    }
+    DWORD attrs = GetFileAttributesA(resolved);
+    if (attrs == 0xFFFFFFFFu)
+    {
+        SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
+        return 0;
+    }
+    if ((attrs & 0x10u /* FILE_ATTRIBUTE_DIRECTORY */) == 0u)
+    {
+        SetLastError(267 /* ERROR_DIRECTORY */);
+        return 0;
+    }
+    for (int i = 0; i <= rlen && i < 259; ++i)
+        g_win32_cwd[i] = resolved[i];
+    g_win32_cwd[259] = '\0';
+    SetLastError(0);
     return 1;
 }
 
@@ -1754,7 +1984,7 @@ __declspec(dllexport) BOOL SetCurrentDirectoryW(const wchar_t16* path)
 }
 
 /* GetFullPathNameA — A variant of GetFullPathNameW. Same logic
- * (prepend "C:" to drive-less paths), one byte per char. */
+ * (prepend "X:" to drive-less paths; preserve \\?\ and \\.\ prefixes). */
 __declspec(dllexport) DWORD GetFullPathNameA(const char* lpFileName, DWORD nBufferLength, char* lpBuffer,
                                              char** lpFilePart)
 {
@@ -1763,12 +1993,16 @@ __declspec(dllexport) DWORD GetFullPathNameA(const char* lpFileName, DWORD nBuff
     int srclen = 0;
     while (lpFileName[srclen] != 0)
         ++srclen;
+    const int is_extended =
+        (srclen >= 4 && (lpFileName[0] == '\\' || lpFileName[0] == '/') &&
+         (lpFileName[1] == '\\' || lpFileName[1] == '/') && (lpFileName[2] == '?' || lpFileName[2] == '.') &&
+         (lpFileName[3] == '\\' || lpFileName[3] == '/'));
     const int has_drive =
         (srclen >= 2 &&
          ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')) &&
          lpFileName[1] == ':');
     const int starts_sep = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/'));
-    const int prefix_len = has_drive ? 0 : (starts_sep ? 2 : 3);
+    const int prefix_len = (is_extended || has_drive) ? 0 : (starts_sep ? 2 : 3);
     DWORD needed = (DWORD)(srclen + 1 + prefix_len);
     if (lpBuffer == (char*)0 || needed > nBufferLength)
         return needed;

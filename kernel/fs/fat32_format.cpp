@@ -149,7 +149,9 @@ void BuildFsInfo(u8 sec[kSectorSize], u32 free_count)
 
 bool Fat32Format(u32 block_handle, u64 partition_sector_count)
 {
+    internal::Fat32Guard guard;
     internal::Fat32InvalidatePathCache(); // every prior path resolution is now void
+    internal::Fat32InvalidateFatCache();
     if (!drivers::storage::BlockDeviceIsWritable(block_handle))
     {
         core::Log(core::LogLevel::Warn, "fs/fat32", "Fat32Format: handle not writable");
@@ -177,8 +179,11 @@ bool Fat32Format(u32 block_handle, u64 partition_sector_count)
         return false;
     }
 
+    // Stage all sector writes through direct-mapped `g_scratch` (never a
+    // kernel-stack buffer on `k.stack-arena`, which sits outside the 1 GiB
+    // direct map and would panic `mm::VirtToPhys` on AHCI/NVMe DMA).
+    u8* const sec = internal::g_scratch;
     // ---- Boot sector (LBA 0).
-    u8 sec[kSectorSize];
     BuildBootSector(sec, spc, fat_size, partition_sector_count);
     if (drivers::storage::BlockDeviceWrite(block_handle, 0, 1, sec) < 0)
     {

@@ -1091,3 +1091,19 @@ __declspec(dllexport) void SHChangeNotify(long wEventId, UINT uFlags, const void
     (void)dwItem1;
     (void)dwItem2;
 }
+
+static wchar_t16 g_shell32_app_user_model_id[129];
+
+__declspec(dllexport) HRESULT SetCurrentProcessExplicitAppUserModelID(const wchar_t16* app_id)
+{
+    if (!app_id)
+        return 0x80070057UL; /* E_INVALIDARG */
+    unsigned i = 0;
+    while (app_id[i] != 0 && i < 128u)
+    {
+        g_shell32_app_user_model_id[i] = app_id[i];
+        ++i;
+    }
+    g_shell32_app_user_model_id[i] = 0;
+    return S_OK;
+}

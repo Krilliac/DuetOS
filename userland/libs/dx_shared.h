@@ -159,6 +159,34 @@ static inline void dx_heap_free(void* p)
     (void)discard;
 }
 
+/* SYS_VIRTUAL_ALLOC = 199: rdi=size, rsi=MEM_RESERVE|MEM_COMMIT (0x3000),
+ * rdx=PAGE_READWRITE (0x04), r10=hint (0). Keeps multi-MiB back buffers and
+ * depth buffers off the 64 MiB default Win32 heap and returns pages cleanly
+ * on SYS_VIRTUAL_FREE. */
+static inline void* dx_valloc(SIZE_T n)
+{
+    register long long r10_hint __asm__("r10") = 0;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)199) /* SYS_VIRTUAL_ALLOC */, "D"((long long)n), "S"((long long)0x3000),
+                       "d"((long long)0x04), "r"(r10_hint)
+                     : "memory");
+    return (void*)rv;
+}
+
+/* SYS_VIRTUAL_FREE = 200: rdi=base_va, rsi=0, rdx=MEM_RELEASE (0x8000). */
+static inline void dx_vfree(void* p)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)200) /* SYS_VIRTUAL_FREE */, "D"((long long)(unsigned long long)p),
+                       "S"((long long)0), "d"((long long)0x8000)
+                     : "memory");
+    (void)discard;
+}
+
 /* SYS_DEBUG_PRINT = 46 — short trace string. */
 static inline void dx_dbg(const char* s)
 {
@@ -284,6 +312,7 @@ __attribute__((used)) static void dx_stub_void(void* self)
 
 #define DX_BB_MAGIC 0x44584242u           /* 'DXBB' */
 #define DX_TEX2D_BRIDGE_MAGIC 0x44585432u /* 'DXT2' */
+#define DX_BB_VALLOC_THRESHOLD 16384u     /* >= 16 KiB surfaces use SYS_VIRTUAL_ALLOC */
 
 typedef struct DxBackBuffer
 {
@@ -296,6 +325,8 @@ typedef struct DxBackBuffer
     DWORD magic;       /* DX_BB_MAGIC */
     UINT depth_count;  /* width * height when depth != NULL */
     float* depth;      /* lazily allocated Z-buffer (1.0f = far) */
+    BYTE pixels_valloc;
+    BYTE depth_valloc;
 } DxBackBuffer;
 
 /* Cross-DLL ID3D11Texture2D wrapper handed out by dxgi.dll::SwapChain::GetBuffer
@@ -313,27 +344,42 @@ typedef struct DxTex2DBridge
 
 static inline DxBackBuffer* dx_bb_create(HWND hwnd, UINT w, UINT h)
 {
-    if (w == 0 || h == 0)
+    if (w == 0 || h == 0 || (SIZE_T)w * (SIZE_T)h > 0x10000000ULL)
         return NULL;
     DxBackBuffer* bb = (DxBackBuffer*)dx_heap_alloc(sizeof(DxBackBuffer));
     if (!bb)
         return NULL;
-    dx_memzero(bb, sizeof(*bb));
     bb->width = w;
     bb->height = h;
     bb->pitch_bytes = w * 4;
     bb->buffer_bytes = w * h * 4;
-    bb->pixels = (BYTE*)dx_heap_alloc(bb->buffer_bytes);
+    if (bb->buffer_bytes >= DX_BB_VALLOC_THRESHOLD)
+    {
+        bb->pixels = (BYTE*)dx_valloc(bb->buffer_bytes);
+        bb->pixels_valloc = 1;
+    }
+    else
+    {
+        bb->pixels = (BYTE*)dx_heap_alloc(bb->buffer_bytes);
+        bb->pixels_valloc = 0;
+    }
     if (!bb->pixels)
     {
         dx_heap_free(bb);
         return NULL;
     }
-    dx_memzero(bb->pixels, bb->buffer_bytes);
+    if (!bb->pixels_valloc)
+    {
+        BYTE* dst = bb->pixels;
+        SIZE_T n = bb->buffer_bytes;
+        while (n--)
+            *dst++ = 0;
+    }
     bb->hwnd = hwnd;
     bb->magic = DX_BB_MAGIC;
     bb->depth_count = 0;
     bb->depth = NULL;
+    bb->depth_valloc = 0;
     return bb;
 }
 
@@ -346,13 +392,30 @@ static inline int dx_bb_ensure_depth(DxBackBuffer* bb)
         return 1;
     if (bb->depth)
     {
-        dx_heap_free(bb->depth);
+        if (bb->depth_valloc)
+            dx_vfree(bb->depth);
+        else
+            dx_heap_free(bb->depth);
         bb->depth = NULL;
         bb->depth_count = 0;
+        bb->depth_valloc = 0;
     }
-    bb->depth = (float*)dx_heap_alloc((SIZE_T)count * sizeof(float));
+    SIZE_T depth_bytes = (SIZE_T)count * sizeof(float);
+    if (depth_bytes >= DX_BB_VALLOC_THRESHOLD)
+    {
+        bb->depth = (float*)dx_valloc(depth_bytes);
+        bb->depth_valloc = 1;
+    }
+    else
+    {
+        bb->depth = (float*)dx_heap_alloc(depth_bytes);
+        bb->depth_valloc = 0;
+    }
     if (!bb->depth)
+    {
+        bb->depth_valloc = 0;
         return 0;
+    }
     bb->depth_count = count;
     for (UINT i = 0; i < count; ++i)
         bb->depth[i] = 1.0f;
@@ -372,9 +435,19 @@ static inline void dx_bb_destroy(DxBackBuffer* bb)
     if (!bb)
         return;
     if (bb->depth)
-        dx_heap_free(bb->depth);
+    {
+        if (bb->depth_valloc)
+            dx_vfree(bb->depth);
+        else
+            dx_heap_free(bb->depth);
+    }
     if (bb->pixels)
-        dx_heap_free(bb->pixels);
+    {
+        if (bb->pixels_valloc)
+            dx_vfree(bb->pixels);
+        else
+            dx_heap_free(bb->pixels);
+    }
     bb->magic = 0;
     dx_heap_free(bb);
 }

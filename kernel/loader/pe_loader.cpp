@@ -2158,66 +2158,78 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
         return false;
     if (dll_name == nullptr || fn_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
-    const char* lookup_dll = CanonicalizeDllAlias(dll_name);
-    for (u64 i = 0; i < count; ++i)
+    auto try_target = [&](const char* target_dll) -> bool
     {
-        const DllImage& img = dlls[i];
-        if (!img.has_exports)
-            continue;
-        const char* img_dll_name = PeExportsDllName(img.exports);
-        if (!DllNameEqCI(img_dll_name, lookup_dll))
-            continue;
-        PeExport e{};
-        if (!PeExportLookupName(img.exports, fn_name, e))
+        for (u64 i = 0; i < count; ++i)
         {
-            // `_o_`-prefix downlevel-forwarder alias. Modern
-            // statically-linked UCRT exes import the CRT family
-            // as `_o_<name>` (the "old" / downlevel-forwarder
-            // alias ucrtbase publishes for back-compat — e.g.
-            // ucrtbase's `_o_calloc` literally tail-calls
-            // `calloc`). Our freestanding ucrtbase.dll exports the
-            // BASE names only, so an `_o_`-prefixed import misses
-            // the exact lookup. Strip the `_o_` and retry the same
-            // DLL's export table; on hit the IAT slot binds to the
-            // base implementation, which is exactly what the
-            // forwarder alias would have reached anyway.
-            const bool has_o_prefix = fn_name[0] == '_' && fn_name[1] == 'o' && fn_name[2] == '_' && fn_name[3] != '\0';
-            if (!has_o_prefix || !PeExportLookupName(img.exports, fn_name + 3, e))
+            const DllImage& img = dlls[i];
+            if (!img.has_exports)
                 continue;
-        }
-        if (e.is_forwarder)
-        {
-            char fwd_dll[kMaxForwarderDllLen];
-            ParsedForwarder parsed{};
-            if (!ParseForwarder(e.forwarder, fwd_dll, parsed))
+            const char* img_dll_name = PeExportsDllName(img.exports);
+            if (!DllNameEqCI(img_dll_name, target_dll))
+                continue;
+            PeExport e{};
+            if (!PeExportLookupName(img.exports, fn_name, e))
             {
-                arch::SerialWrite("[pe-resolve] forwarder unparseable: \"");
-                arch::SerialWrite(e.forwarder ? e.forwarder : "<null>");
-                arch::SerialWrite("\"\n");
-                continue; // fall through to next DLL match / flat stubs
+                // `_o_`-prefix downlevel-forwarder alias. Modern
+                // statically-linked UCRT exes import the CRT family
+                // as `_o_<name>` (the "old" / downlevel-forwarder
+                // alias ucrtbase publishes for back-compat — e.g.
+                // ucrtbase's `_o_calloc` literally tail-calls
+                // `calloc`). Our freestanding ucrtbase.dll exports the
+                // BASE names only, so an `_o_`-prefixed import misses
+                // the exact lookup. Strip the `_o_` and retry the same
+                // DLL's export table; on hit the IAT slot binds to the
+                // base implementation, which is exactly what the
+                // forwarder alias would have reached anyway.
+                const bool has_o_prefix =
+                    fn_name[0] == '_' && fn_name[1] == 'o' && fn_name[2] == '_' && fn_name[3] != '\0';
+                if (!has_o_prefix || !PeExportLookupName(img.exports, fn_name + 3, e))
+                    continue;
             }
-            u64 target_va = 0;
-            const bool ok = parsed.is_ordinal ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls,
-                                                                                        count, depth + 1, &target_va)
-                                              : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count,
-                                                                               depth + 1, &target_va);
-            if (!ok)
-                continue; // target unknown; fall through
-            arch::SerialWrite("[pe-resolve] via-dll-fwd ");
-            arch::SerialWrite(dll_name);
-            arch::SerialWrite("!");
-            arch::SerialWrite(fn_name);
-            arch::SerialWrite(" -> ");
-            arch::SerialWrite(e.forwarder);
-            arch::SerialWrite(" -> ");
-            arch::SerialWriteHex(target_va);
-            arch::SerialWrite("\n");
-            *out_va = target_va;
+            if (e.is_forwarder)
+            {
+                char fwd_dll[kMaxForwarderDllLen];
+                ParsedForwarder parsed{};
+                if (!ParseForwarder(e.forwarder, fwd_dll, parsed))
+                {
+                    arch::SerialWrite("[pe-resolve] forwarder unparseable: \"");
+                    arch::SerialWrite(e.forwarder ? e.forwarder : "<null>");
+                    arch::SerialWrite("\"\n");
+                    continue; // fall through to next DLL match / flat stubs
+                }
+                u64 target_va = 0;
+                const bool ok =
+                    parsed.is_ordinal
+                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
+                                                                  &target_va)
+                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                if (!ok)
+                    continue; // target unknown; fall through
+                arch::SerialWrite("[pe-resolve] via-dll-fwd ");
+                arch::SerialWrite(dll_name);
+                arch::SerialWrite("!");
+                arch::SerialWrite(fn_name);
+                arch::SerialWrite(" -> ");
+                arch::SerialWrite(e.forwarder);
+                arch::SerialWrite(" -> ");
+                arch::SerialWriteHex(target_va);
+                arch::SerialWrite("\n");
+                *out_va = target_va;
+                return true;
+            }
+            *out_va = img.base_va + static_cast<u64>(e.rva);
             return true;
         }
-        *out_va = img.base_va + static_cast<u64>(e.rva);
+        return false;
+    };
+    // Exact literal match first so an app-supplied side-by-side DLL (e.g.
+    // xaudio2_9redist.dll or d3dcompiler_43.dll) wins over the built-in alias.
+    if (try_target(dll_name))
         return true;
-    }
+    const char* canon = CanonicalizeDllAlias(dll_name);
+    if (canon != nullptr && canon != dll_name)
+        return try_target(canon);
     return false;
 }
 
@@ -2234,51 +2246,60 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
         return false;
     if (dll_name == nullptr || dlls == nullptr || count == 0 || out_va == nullptr)
         return false;
-    const char* lookup_dll = CanonicalizeDllAlias(dll_name);
-    for (u64 i = 0; i < count; ++i)
+    auto try_target = [&](const char* target_dll) -> bool
     {
-        const DllImage& img = dlls[i];
-        if (!img.has_exports)
-            continue;
-        const char* img_dll_name = PeExportsDllName(img.exports);
-        if (!DllNameEqCI(img_dll_name, lookup_dll))
-            continue;
-        PeExport e{};
-        if (!PeExportLookupOrdinal(img.exports, ordinal, e))
-            continue;
-        if (e.is_forwarder)
+        for (u64 i = 0; i < count; ++i)
         {
-            char fwd_dll[kMaxForwarderDllLen];
-            ParsedForwarder parsed{};
-            if (!ParseForwarder(e.forwarder, fwd_dll, parsed))
+            const DllImage& img = dlls[i];
+            if (!img.has_exports)
+                continue;
+            const char* img_dll_name = PeExportsDllName(img.exports);
+            if (!DllNameEqCI(img_dll_name, target_dll))
+                continue;
+            PeExport e{};
+            if (!PeExportLookupOrdinal(img.exports, ordinal, e))
+                continue;
+            if (e.is_forwarder)
             {
-                arch::SerialWrite("[pe-resolve] forwarder unparseable: \"");
-                arch::SerialWrite(e.forwarder ? e.forwarder : "<null>");
-                arch::SerialWrite("\"\n");
-                continue;
+                char fwd_dll[kMaxForwarderDllLen];
+                ParsedForwarder parsed{};
+                if (!ParseForwarder(e.forwarder, fwd_dll, parsed))
+                {
+                    arch::SerialWrite("[pe-resolve] forwarder unparseable: \"");
+                    arch::SerialWrite(e.forwarder ? e.forwarder : "<null>");
+                    arch::SerialWrite("\"\n");
+                    continue;
+                }
+                u64 target_va = 0;
+                const bool ok =
+                    parsed.is_ordinal
+                        ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls, count, depth + 1,
+                                                                  &target_va)
+                        : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count, depth + 1, &target_va);
+                if (!ok)
+                    continue;
+                arch::SerialWrite("[pe-resolve] via-dll-fwd ");
+                arch::SerialWrite(dll_name);
+                arch::SerialWrite("!#");
+                arch::SerialWriteHex(ordinal);
+                arch::SerialWrite(" -> ");
+                arch::SerialWrite(e.forwarder);
+                arch::SerialWrite(" -> ");
+                arch::SerialWriteHex(target_va);
+                arch::SerialWrite("\n");
+                *out_va = target_va;
+                return true;
             }
-            u64 target_va = 0;
-            const bool ok = parsed.is_ordinal ? TryResolveViaPreloadedDllsByOrdinalImpl(fwd_dll, parsed.ordinal, dlls,
-                                                                                        count, depth + 1, &target_va)
-                                              : TryResolveViaPreloadedDllsImpl(fwd_dll, parsed.func, dlls, count,
-                                                                               depth + 1, &target_va);
-            if (!ok)
-                continue;
-            arch::SerialWrite("[pe-resolve] via-dll-fwd ");
-            arch::SerialWrite(dll_name);
-            arch::SerialWrite("!#");
-            arch::SerialWriteHex(ordinal);
-            arch::SerialWrite(" -> ");
-            arch::SerialWrite(e.forwarder);
-            arch::SerialWrite(" -> ");
-            arch::SerialWriteHex(target_va);
-            arch::SerialWrite("\n");
-            *out_va = target_va;
+            *out_va = img.base_va + static_cast<u64>(e.rva);
             return true;
         }
-        *out_va = img.base_va + static_cast<u64>(e.rva);
+        return false;
+    };
+    if (try_target(dll_name))
         return true;
-    }
+    const char* canon = CanonicalizeDllAlias(dll_name);
+    if (canon != nullptr && canon != dll_name)
+        return try_target(canon);
     return false;
 }
 

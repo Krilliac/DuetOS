@@ -1203,6 +1203,8 @@ static int duetos_is_file_handle(long long handle)
     return raw <= 0x7FFFFFFFULL && generation != 0 && tag >= 0x100ULL && tag < 0x110ULL;
 }
 
+#define UCRT_READ_BUF_SIZE 4096
+
 typedef struct ucrt_FILE
 {
     long long handle; /* Win32 handle (kernel32 file-handle range, or stdio sentinel) */
@@ -1216,11 +1218,15 @@ typedef struct ucrt_FILE
     char* std_buf_ptr;
     int std_buf_cnt;
     int _pad_std_buf;
+    /* Lazily allocated 4 KiB read-ahead buffer for fgetc/fgets/small fread calls. */
+    unsigned char* rbuf;
+    size_t rbuf_pos;
+    size_t rbuf_len;
 } FILE;
 
-static FILE g_stdin = {0xFFFFFFF6LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
-static FILE g_stdout = {0xFFFFFFF5LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
-static FILE g_stderr = {0xFFFFFFF4LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0};
+static FILE g_stdin = {0xFFFFFFF6LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0, (unsigned char*)0, 0, 0};
+static FILE g_stdout = {0xFFFFFFF5LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0, (unsigned char*)0, 0, 0};
+static FILE g_stderr = {0xFFFFFFF4LL, 0, 0, 0, 0, 0, (char*)0, (char*)0, 0, 0, (unsigned char*)0, 0, 0};
 
 static int ucrt_is_std_in(long long h)
 {
@@ -1298,6 +1304,9 @@ static FILE* alloc_FILE_wrapping(long long handle)
     f->std_buf_ptr = (char*)0;
     f->std_buf_cnt = 0;
     f->_pad_std_buf = 0;
+    f->rbuf = (unsigned char*)0;
+    f->rbuf_pos = 0;
+    f->rbuf_len = 0;
     return f;
 }
 
@@ -1488,10 +1497,44 @@ __declspec(dllexport) FILE* _wfopen(const _ucrt_wchar_t* path, const _ucrt_wchar
     return fopen(ascii, amode[0] ? amode : "rb");
 }
 
+static void ucrt_file_sync_read_buf(FILE* f)
+{
+    if (!f)
+        return;
+    size_t unread = (f->rbuf_len > f->rbuf_pos) ? (f->rbuf_len - f->rbuf_pos) : 0;
+    long long rewind_bytes = (long long)unread + (f->has_unget ? 1LL : 0LL);
+    f->rbuf_pos = 0;
+    f->rbuf_len = 0;
+    f->has_unget = 0;
+    if (rewind_bytes > 0 && duetos_is_file_handle(f->handle))
+    {
+        long long discard;
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)23) /* SYS_FILE_SEEK */, "D"(f->handle), "S"(-rewind_bytes),
+                           "d"((long long)1) /* SEEK_CUR */
+                         : "memory");
+        (void)discard;
+    }
+}
+
 __declspec(dllexport) int fclose(FILE* f)
 {
     if (!f)
         return -1;
+    f->rbuf_pos = 0;
+    f->rbuf_len = 0;
+    f->has_unget = 0;
+    if (f->rbuf)
+    {
+        long long discard_buf;
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard_buf)
+                         : "a"((long long)12) /* SYS_HEAP_FREE */, "D"((long long)f->rbuf)
+                         : "memory");
+        (void)discard_buf;
+        f->rbuf = (unsigned char*)0;
+    }
     /* Close kernel handle if this is a real file (not a stdio
      * sentinel -10/-11/-12). SYS_FILE_CLOSE = 22. */
     if (duetos_is_file_handle(f->handle))
@@ -1528,6 +1571,7 @@ __declspec(dllexport) size_t fwrite(const void* ptr, size_t sz, size_t nmemb, FI
      * Returns bytes written, or negative on error. */
     if (duetos_is_file_handle(f->handle))
     {
+        ucrt_file_sync_read_buf(f);
         const unsigned char* p = (const unsigned char*)ptr;
         size_t done = 0;
         while (done < total)
@@ -1568,27 +1612,90 @@ __declspec(dllexport) size_t fread(void* ptr, size_t sz, size_t nmemb, FILE* f)
         dst[done++] = f->unget_ch;
         f->has_unget = 0;
     }
+    if (f->rbuf && f->rbuf_pos < f->rbuf_len && done < total)
+    {
+        size_t avail = f->rbuf_len - f->rbuf_pos;
+        size_t take = (total - done < avail) ? (total - done) : avail;
+        for (size_t i = 0; i < take; ++i)
+            dst[done + i] = f->rbuf[f->rbuf_pos + i];
+        f->rbuf_pos += take;
+        done += take;
+    }
     while (done < total)
     {
-        long long rv;
-        __asm__ volatile("int $0x80"
-                         : "=a"(rv)
-                         : "a"((long long)21), /* SYS_FILE_READ */
-                           "D"(f->handle), "S"((long long)(dst + done)), "d"((long long)(total - done))
-                         : "memory");
-        if (rv <= 0)
+        size_t rem = total - done;
+        if (rem >= UCRT_READ_BUF_SIZE)
         {
-            f->eof = 1;
-            break;
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)21), /* SYS_FILE_READ */
+                               "D"(f->handle), "S"((long long)(dst + done)), "d"((long long)rem)
+                             : "memory");
+            if (rv <= 0)
+            {
+                f->eof = 1;
+                break;
+            }
+            done += (size_t)rv;
+            continue;
         }
-        done += (size_t)rv;
+        if (!f->rbuf)
+        {
+            long long buf_va = 0;
+            __asm__ volatile("int $0x80"
+                             : "=a"(buf_va)
+                             : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)UCRT_READ_BUF_SIZE)
+                             : "memory");
+            if (buf_va != 0)
+                f->rbuf = (unsigned char*)buf_va;
+        }
+        if (f->rbuf)
+        {
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)21), /* SYS_FILE_READ */
+                               "D"(f->handle), "S"((long long)f->rbuf), "d"((long long)UCRT_READ_BUF_SIZE)
+                             : "memory");
+            if (rv <= 0)
+            {
+                f->rbuf_pos = 0;
+                f->rbuf_len = 0;
+                f->eof = 1;
+                break;
+            }
+            f->rbuf_pos = 0;
+            f->rbuf_len = (size_t)rv;
+            size_t take = (rem < f->rbuf_len) ? rem : f->rbuf_len;
+            for (size_t i = 0; i < take; ++i)
+                dst[done + i] = f->rbuf[i];
+            f->rbuf_pos = take;
+            done += take;
+        }
+        else
+        {
+            long long rv;
+            __asm__ volatile("int $0x80"
+                             : "=a"(rv)
+                             : "a"((long long)21), /* SYS_FILE_READ */
+                               "D"(f->handle), "S"((long long)(dst + done)), "d"((long long)rem)
+                             : "memory");
+            if (rv <= 0)
+            {
+                f->eof = 1;
+                break;
+            }
+            done += (size_t)rv;
+        }
     }
     return done / sz;
 }
 
 __declspec(dllexport) int fflush(FILE* f)
 {
-    (void)f;
+    if (f)
+        ucrt_file_sync_read_buf(f);
     return 0;
 }
 
@@ -1700,10 +1807,12 @@ __declspec(dllexport) int putc(int c, FILE* f)
     return fputc(c, f);
 }
 
-/* fgets: read one byte at a time via fread, stop at \n or EOF.
+/* fgets: read one byte at a time via buffered fgetc, stop at \n or EOF.
  * Returns buf on success, NULL on immediate EOF. Consistent
  * with the C standard: if we hit EOF with no bytes read, NULL;
  * otherwise buf is returned even if the line has no '\n'. */
+__declspec(dllexport) int fgetc(FILE* f);
+
 __declspec(dllexport) char* fgets(char* buf, int n, FILE* f)
 {
     if (!buf || n <= 1 || !f)
@@ -1711,10 +1820,10 @@ __declspec(dllexport) char* fgets(char* buf, int n, FILE* f)
     int i = 0;
     while (i < n - 1)
     {
-        char c;
-        size_t got = fread(&c, 1, 1, f);
-        if (got == 0)
+        int ch = fgetc(f);
+        if (ch < 0)
             break;
+        char c = (char)(unsigned char)ch;
         buf[i++] = c;
         if (c == '\n')
             break;
@@ -1727,6 +1836,15 @@ __declspec(dllexport) char* fgets(char* buf, int n, FILE* f)
 
 __declspec(dllexport) int fgetc(FILE* f)
 {
+    if (!f)
+        return -1;
+    if (f->has_unget)
+    {
+        f->has_unget = 0;
+        return (int)f->unget_ch;
+    }
+    if (f->rbuf && f->rbuf_pos < f->rbuf_len)
+        return (int)f->rbuf[f->rbuf_pos++];
     unsigned char c;
     size_t got = fread(&c, 1, 1, f);
     if (got == 0)
@@ -1768,21 +1886,27 @@ __declspec(dllexport) void _unlock_file(FILE* f)
     (void)f;
 }
 
-/* fseek: SYS_FILE_SEEK = 23, rdi=handle, rsi=offset, rdx=whence.
- * Whence 0/1/2 match SEEK_SET/CUR/END in both worlds.
- * Returns 0 on success (matches C stdlib contract). */
-__declspec(dllexport) int fseek(FILE* f, long off, int whence)
+/* fseek / _fseeki64 shared 64-bit core: SYS_FILE_SEEK = 23, rdi=handle,
+ * rsi=offset, rdx=whence. Whence 0/1/2 match SEEK_SET/CUR/END in both worlds.
+ * Adjusts SEEK_CUR for unread read-ahead + ungetc bytes and invalidates the
+ * read buffer on every seek. Returns 0 on success. */
+static int ucrt_fseek64_core(FILE* f, long long off, int whence)
 {
     if (!f || !duetos_is_file_handle(f->handle))
         return -1;
-    if (whence == 1 && f->has_unget)
-        --off;
+    if (whence == 1)
+    {
+        size_t unread = (f->rbuf_len > f->rbuf_pos) ? (f->rbuf_len - f->rbuf_pos) : 0;
+        off -= (long long)unread + (f->has_unget ? 1LL : 0LL);
+    }
+    f->rbuf_pos = 0;
+    f->rbuf_len = 0;
     f->has_unget = 0;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)23), /* SYS_FILE_SEEK */
-                       "D"(f->handle), "S"((long long)off), "d"((long long)whence)
+                       "D"(f->handle), "S"(off), "d"((long long)whence)
                      : "memory");
     if (rv < 0)
         return -1;
@@ -1791,13 +1915,10 @@ __declspec(dllexport) int fseek(FILE* f, long off, int whence)
     return 0;
 }
 
-/* ftell: use SEEK_CUR with offset=0 to query the current cursor
- * without moving. Kernel SYS_FILE_SEEK returns the new position
- * in rax. */
-__declspec(dllexport) long ftell(FILE* f)
+static long long ucrt_ftell64_core(FILE* f)
 {
     if (!f || !duetos_is_file_handle(f->handle))
-        return -1L;
+        return -1LL;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -1806,20 +1927,31 @@ __declspec(dllexport) long ftell(FILE* f)
                        "d"((long long)1)                  /* SEEK_CUR */
                      : "memory");
     if (rv < 0)
-        return -1L;
-    if (f->has_unget && rv > 0)
-        --rv;
-    return (long)rv;
+        return -1LL;
+    size_t unread = (f->rbuf_len > f->rbuf_pos) ? (f->rbuf_len - f->rbuf_pos) : 0;
+    long long adj = (long long)unread + (f->has_unget ? 1LL : 0LL);
+    return (rv > adj) ? (rv - adj) : 0LL;
+}
+
+__declspec(dllexport) int fseek(FILE* f, long off, int whence)
+{
+    return ucrt_fseek64_core(f, (long long)off, whence);
+}
+
+/* ftell: query logical cursor position accounting for read-ahead + ungetc. */
+__declspec(dllexport) long ftell(FILE* f)
+{
+    return (long)ucrt_ftell64_core(f);
 }
 
 __declspec(dllexport) int fgetpos(FILE* f, long long* pos)
 {
     if (!f || !pos)
         return -1;
-    long p = ftell(f);
+    long long p = ucrt_ftell64_core(f);
     if (p < 0)
         return -1;
-    *pos = (long long)p;
+    *pos = p;
     return 0;
 }
 
@@ -1827,7 +1959,7 @@ __declspec(dllexport) int fsetpos(FILE* f, const long long* pos)
 {
     if (!f || !pos)
         return -1;
-    return fseek(f, (long)*pos, 0);
+    return ucrt_fseek64_core(f, *pos, 0);
 }
 
 __declspec(dllexport) int feof(FILE* f)
@@ -5310,12 +5442,12 @@ __declspec(dllexport) int _chsize(int fd, long size)
 
 __declspec(dllexport) int _fseeki64(FILE* f, long long offset, int origin)
 {
-    return fseek(f, (long)offset, origin);
+    return ucrt_fseek64_core(f, offset, origin);
 }
 
 __declspec(dllexport) long long _ftelli64(FILE* f)
 {
-    return (long long)ftell(f);
+    return ucrt_ftell64_core(f);
 }
 
 __declspec(dllexport) int _get_stream_buffer_pointers(FILE* f, char*** base, char*** ptr, int** cnt)

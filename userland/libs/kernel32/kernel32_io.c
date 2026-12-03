@@ -2154,12 +2154,16 @@ __declspec(dllexport) DWORD GetFullPathNameW(const wchar_t16* lpFileName, DWORD 
     int srclen = 0;
     while (lpFileName[srclen] != 0)
         ++srclen;
+    const int is_extended =
+        (srclen >= 4 && (lpFileName[0] == '\\' || lpFileName[0] == '/') &&
+         (lpFileName[1] == '\\' || lpFileName[1] == '/') && (lpFileName[2] == '?' || lpFileName[2] == '.') &&
+         (lpFileName[3] == '\\' || lpFileName[3] == '/'));
     const int has_drive =
         (srclen >= 2 &&
          ((lpFileName[0] >= 'A' && lpFileName[0] <= 'Z') || (lpFileName[0] >= 'a' && lpFileName[0] <= 'z')) &&
          lpFileName[1] == ':');
     const int starts_sep = (srclen > 0 && (lpFileName[0] == '\\' || lpFileName[0] == '/'));
-    const int prefix_len = has_drive ? 0 : (starts_sep ? 2 : 3);
+    const int prefix_len = (is_extended || has_drive) ? 0 : (starts_sep ? 2 : 3);
     DWORD needed = (DWORD)(srclen + 1 + prefix_len);
     if (lpBuffer == (wchar_t16*)0 || needed > nBufferLength)
         return needed;

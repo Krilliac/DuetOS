@@ -247,9 +247,12 @@ bool WalkDirOnDisk(const Volume& v, u32 first_cluster, OnDiskSfnVisitor visit, v
                         pending_checksum_consistent = true;
                         continue;
                     }
+                    const bool is_last_frag = (e[0] & 0x40) != 0;
                     const u8 frag_chk = e[13];
-                    if (!pending_checksum_set)
+                    if (is_last_frag || !pending_checksum_set)
                     {
+                        if (is_last_frag)
+                            VZero(pending_long, sizeof(pending_long));
                         pending_checksum = frag_chk;
                         pending_checksum_set = true;
                         pending_checksum_consistent = true;
@@ -484,7 +487,7 @@ bool SplitPath(const char* path, char* parent_out, u32 parent_cap, char* base_ou
 
 bool ResolveParentDir(const Volume& v, const char* path, u32* out_parent_cluster, char* base_out, u32 base_cap)
 {
-    char parent_path[128];
+    char parent_path[256];
     if (!SplitPath(path, parent_path, sizeof(parent_path), base_out, base_cap))
         return false;
     DirEntry parent;
@@ -558,16 +561,15 @@ DUETOS_NO_SANITIZE_WRAP bool SplitPath(const char* path, char* parent_out, u32 p
     return true;
 }
 
-// Find `count` consecutive unused entry slots in `dir_cluster`.
-// v0 only looks at the 0x00 end-of-dir marker and its trailing
-// 0x00 space; 0xE5 deleted slots in the middle are skipped. For
-// a test image with plenty of slack after the seeded entries,
-// this is a non-issue. Returns true + fills
-// `out_first_lba` / `out_first_off`; `count` slots are known to
-// be contiguous starting from that position. Caller is
-// responsible for not running off the end of the cluster.
+// Find `count` consecutive unused entry slots inside a single sector of
+// `dir_cluster`. Reuses contiguous runs of 0xE5 deleted slots (including an
+// 0xE5 prefix that runs into the 0x00 end-of-dir tail) as well as pure 0x00
+// tail space. Returns true + fills `out_first_lba` / `out_first_off`; `count`
+// slots are guaranteed to fit within that single sector.
 bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_first_lba, u32* out_first_off)
 {
+    if (count == 0u || !internal::DirRunFitsInSector(0u, count, v.bytes_per_sector))
+        return false;
     u32 cluster = dir_cluster;
     for (u32 step = 0; step < 64; ++step)
     {
@@ -579,18 +581,42 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
             if (drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, g_scratch) != 0)
                 return false;
             u32 first_zero = 0xFFFFFFFFu;
+            u32 run_start = 0xFFFFFFFFu;
+            u32 run_slots = 0;
             for (u32 off = 0; off + 32 <= v.bytes_per_sector; off += 32)
             {
-                if (g_scratch[off] != 0x00)
+                if (g_scratch[off] == 0xE5)
+                {
+                    if (run_slots == 0)
+                        run_start = off;
+                    ++run_slots;
+                    if (run_slots >= count && internal::DirRunFitsInSector(run_start, count, v.bytes_per_sector))
+                    {
+                        *out_first_lba = lba;
+                        *out_first_off = run_start;
+                        return true;
+                    }
                     continue;
-                if (first_zero == 0xFFFFFFFFu)
-                    first_zero = off;
-                // Require the run to fit inside THIS single sector (overflow-safe).
-                if (!internal::DirRunFitsInSector(off, count, v.bytes_per_sector))
-                    continue;
-                *out_first_lba = lba;
-                *out_first_off = off;
-                return true;
+                }
+                if (g_scratch[off] == 0x00)
+                {
+                    if (first_zero == 0xFFFFFFFFu)
+                        first_zero = off;
+                    // Every slot from `off` to end-of-sector is logically free
+                    // (0x00 terminates traversal); combine any immediately
+                    // preceding contiguous 0xE5 slots with this tail.
+                    const u32 candidate = (run_slots > 0) ? run_start : off;
+                    if (internal::DirRunFitsInSector(candidate, count, v.bytes_per_sector))
+                    {
+                        *out_first_lba = lba;
+                        *out_first_off = candidate;
+                        return true;
+                    }
+                    break;
+                }
+                // Live entry — breaks any contiguous deleted run.
+                run_start = 0xFFFFFFFFu;
+                run_slots = 0;
             }
             // Reached end-of-sector without placing the run, but
             // there WAS a 0x00 slot in this sector. Walker treats
@@ -604,7 +630,7 @@ bool FindFreeRunInDir(const Volume& v, u32 dir_cluster, u32 count, u64* out_firs
                 bool dirtied = false;
                 for (u32 off = first_zero; off + 32 <= v.bytes_per_sector; off += 32)
                 {
-                    if (g_scratch[off] == 0x00)
+                    if (g_scratch[off] != 0xE5)
                     {
                         g_scratch[off] = 0xE5;
                         dirtied = true;
@@ -1340,7 +1366,10 @@ i64 Fat32AppendInRoot(const Volume* v, const char* name, const void* buf, u64 le
     internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return -1;
-    return AppendInDir(v, v->root_cluster, name, buf, len);
+    const i64 rc = AppendInDir(v, v->root_cluster, name, buf, len);
+    if (rc >= 0)
+        internal::Fat32InvalidatePathCache();
+    return rc;
 }
 
 i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 len)
@@ -1350,10 +1379,13 @@ i64 Fat32AppendAtPath(const Volume* v, const char* path, const void* buf, u64 le
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
-    return AppendInDir(v, parent_cluster, basename, buf, len);
+    const i64 rc = AppendInDir(v, parent_cluster, basename, buf, len);
+    if (rc >= 0)
+        internal::Fat32InvalidatePathCache();
+    return rc;
 }
 
 // Public path-resolved write that grows the cluster chain when the
@@ -1367,10 +1399,13 @@ i64 Fat32WriteAtPath(const Volume* v, const char* path, u64 offset, const void* 
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
-    return WriteInDir(v, parent_cluster, basename, offset, buf, len);
+    const i64 rc = WriteInDir(v, parent_cluster, basename, offset, buf, len);
+    if (rc >= 0)
+        internal::Fat32InvalidatePathCache();
+    return rc;
 }
 
 i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
@@ -1381,7 +1416,10 @@ i64 Fat32TruncateInRoot(const Volume* v, const char* name, u64 new_size)
         return -1;
     const i64 rc = TruncateInDir(v, v->root_cluster, name, new_size);
     if (rc >= 0)
+    {
+        internal::Fat32InvalidatePathCache();
         (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    }
     return rc;
 }
 
@@ -1392,12 +1430,15 @@ i64 Fat32TruncateAtPath(const Volume* v, const char* path, u64 new_size)
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
     const i64 rc = TruncateInDir(v, parent_cluster, basename, new_size);
     if (rc >= 0)
+    {
+        internal::Fat32InvalidatePathCache();
         (void)drivers::storage::BlockDeviceFlush(v->block_handle);
+    }
     return rc;
 }
 

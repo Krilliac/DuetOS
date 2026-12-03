@@ -153,16 +153,19 @@ bool ParseDiskPath(const RamfsNode* root, const char* path, u32* out_idx, const 
     if (!ParseBoundedDiskPath(path, fat32::kMaxVolumes, &idx, &rest))
         return false;
     // The shared grammar also accepts a bare "/disk/<idx>", which names
-    // the volume itself and leaves `rest` empty. This caller hands
-    // `rest` to Fat32LookupPath, which needs an absolute in-volume
-    // path, so the router keeps requiring the separator.
-    if (rest[0] != '/')
+    // the volume root itself and leaves `rest` empty. Map an empty tail
+    // to "/" — matching Step (1) `VfsMountResolveVisible` above — so
+    // StatPathForProcess("/disk/0") (e.g. Win32 GetFileAttributes("X:\\"))
+    // resolves the volume root directory consistently whether or not the
+    // mount registry is populated. Mutators (Create/Mkdir/Delete/Rmdir)
+    // reject "/" cleanly in FAT32 SplitPath.
+    if (rest[0] != '\0' && rest[0] != '/')
         return false;
     char mount_point[16] = {};
     if (!VfsFormatDiskMountPoint(idx, mount_point, sizeof(mount_point)) || !VfsMountVisibleFromRoot(root, mount_point))
         return false;
     *out_idx = idx;
-    *out_rest = rest; // includes the leading '/' so Fat32LookupPath sees an absolute path
+    *out_rest = (rest[0] == '\0') ? "/" : rest; // always starts with '/' for Fat32LookupPath
     return true;
 }
 
@@ -1579,8 +1582,14 @@ bool MkdirForProcess(::duetos::core::Process* proc, const char* path)
     if (vol == nullptr)
         return false;
     if (!fat32::Fat32MkdirAtPath(vol, disk_rest))
+    {
+        arch::SerialWrite("[fs/route] mkdir: Fat32MkdirAtPath failed path=\"");
+        arch::SerialWrite(disk_rest);
+        arch::SerialWrite("\"\n");
         return false;
-    ::duetos::subsystems::linux::internal::InotifyPublish(disk_rest, ::duetos::subsystems::linux::internal::kInCreate);
+    }
+    ::duetos::subsystems::linux::internal::InotifyPublish(
+        disk_rest, ::duetos::subsystems::linux::internal::kInCreate | ::duetos::subsystems::linux::internal::kInIsDir);
     return true;
 }
 

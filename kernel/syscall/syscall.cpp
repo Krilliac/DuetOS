@@ -4678,8 +4678,38 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 kpath[p] = '\0';
                 return fs::VfsLookup(proc->root, kpath, sizeof(kpath));
             };
+            auto is_valid_lib_file = [](const fs::RamfsNode* node) -> bool
+            {
+                return node != nullptr && node->type == fs::RamfsNodeType::kFile && node->file_bytes != nullptr &&
+                       node->file_size != 0;
+            };
             n = lookup_lib(kname);
-            if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr || n->file_size == 0)
+            if (!is_valid_lib_file(n))
+            {
+                // Ramfs `/lib/` entries are stored lowercase with `.dll` (e.g.
+                // `d3dcompiler_47.dll`, `shcore.dll`), while Win32 callers pass
+                // mixed-case or suffix-less names (`D3DCompiler_47.dll`, `Shcore`).
+                char lower_leaf[72];
+                u64 li = 0;
+                bool has_dot = false;
+                for (; kname[li] != '\0' && li + 5 < sizeof(lower_leaf); ++li)
+                {
+                    const char ch = kname[li];
+                    if (ch == '.')
+                        has_dot = true;
+                    lower_leaf[li] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+                }
+                if (!has_dot && li + 4 < sizeof(lower_leaf))
+                {
+                    lower_leaf[li++] = '.';
+                    lower_leaf[li++] = 'd';
+                    lower_leaf[li++] = 'l';
+                    lower_leaf[li++] = 'l';
+                }
+                lower_leaf[li] = '\0';
+                n = lookup_lib(lower_leaf);
+            }
+            if (!is_valid_lib_file(n))
             {
                 const char* canon = core::CanonicalizeDllAlias(kname);
                 if (canon != nullptr && canon != kname)

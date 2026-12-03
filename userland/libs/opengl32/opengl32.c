@@ -1868,7 +1868,34 @@ __declspec(dllexport) void glGetIntegerv(GLenum pname, GLint* params)
         break;
     case GL_MAX_TEXTURE_SIZE:
     case GL_MAX_RENDERBUFFER_SIZE:
+    case 0x851Cu: /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */
         params[0] = 2048;
+        break;
+    case 0x8073u: /* GL_MAX_3D_TEXTURE_SIZE */
+    case 0x88FFu: /* GL_MAX_ARRAY_TEXTURE_LAYERS */
+    case 0x8A34u: /* GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT */
+    case 0x8DFBu: /* GL_MAX_VERTEX_UNIFORM_VECTORS */
+    case 0x8DFDu: /* GL_MAX_FRAGMENT_UNIFORM_VECTORS */
+        params[0] = 256;
+        break;
+    case 0x8A2Bu: /* GL_MAX_VERTEX_UNIFORM_BLOCKS */
+    case 0x8A2Du: /* GL_MAX_FRAGMENT_UNIFORM_BLOCKS */
+        params[0] = 12;
+        break;
+    case 0x8A2Eu: /* GL_MAX_COMBINED_UNIFORM_BLOCKS */
+        params[0] = 24;
+        break;
+    case 0x8B4Bu: /* GL_MAX_VARYING_COMPONENTS */
+    case 0x8C8Au: /* GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS */
+        params[0] = 64;
+        break;
+    case 0x8DFCu: /* GL_MAX_VARYING_VECTORS */
+    case 0x8B4Cu: /* GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS */
+        params[0] = 16;
+        break;
+    case 0x8C8Bu: /* GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS */
+    case 0x8C80u: /* GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS */
+        params[0] = 4;
         break;
     case GL_MAX_VIEWPORT_DIMS:
         params[0] = 2048;
@@ -3829,6 +3856,186 @@ static void glGetIntegeri_v_impl(GLenum target, GLuint index, GLint* data)
     glGetIntegerv(target, data);
 }
 
+static void glGetInteger64v_impl(GLenum pname, GLint64* data)
+{
+    if (!data)
+        return;
+    GLint tmp[4] = {0, 0, 0, 0};
+    glGetIntegerv(pname, tmp);
+    *data = (GLint64)tmp[0];
+}
+
+static void glGetInteger64i_v_impl(GLenum target, GLuint index, GLint64* data)
+{
+    (void)index;
+    glGetInteger64v_impl(target, data);
+}
+
+static void glGetSynciv_impl(GLsync sync, GLenum pname, GLsizei count, GLsizei* length, GLint* values)
+{
+    (void)sync;
+    if (length)
+        *length = (count > 0) ? 1 : 0;
+    if (values && count > 0)
+        values[0] = (pname == 0x9114u /* GL_SYNC_STATUS */) ? 0x9119 /* GL_SIGNALED */ : 0;
+}
+
+static void glGetQueryObjecti64v_impl(GLuint id, GLenum pname, GLint64* params)
+{
+    (void)id;
+    (void)pname;
+    if (params)
+        *params = 1;
+}
+
+static void glGetQueryObjectui64v_impl(GLuint id, GLenum pname, GLuint64* params)
+{
+    (void)id;
+    (void)pname;
+    if (params)
+        *params = 1;
+}
+
+static void glGetQueryiv_impl(GLenum target, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)pname;
+    if (params)
+        *params = 32;
+}
+
+static void glGetBufferParameteriv_impl(GLenum target, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)pname;
+    if (params)
+        *params = 0;
+}
+
+static void glGetFramebufferAttachmentParameteriv_impl(GLenum target, GLenum att, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)att;
+    (void)pname;
+    if (params)
+        *params = 0;
+}
+
+static void glGetRenderbufferParameteriv_impl(GLenum target, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)pname;
+    if (params)
+        *params = 0;
+}
+
+static void glGetActiveUniformBlockiv_impl(GLuint program, GLuint idx, GLenum pname, GLint* params)
+{
+    (void)program;
+    (void)idx;
+    if (!params)
+        return;
+    if (pname == 0x8A40u /* GL_UNIFORM_BLOCK_DATA_SIZE */)
+        *params = 256;
+    else
+        *params = 0;
+}
+
+static void glGetActiveUniformBlockName_impl(GLuint program, GLuint idx, GLsizei bufSize, GLsizei* length,
+                                             GLchar* uniformBlockName)
+{
+    (void)program;
+    (void)idx;
+    if (length)
+        *length = 0;
+    if (uniformBlockName && bufSize > 0)
+        uniformBlockName[0] = '\0';
+}
+
+static void glGetActiveUniformsiv_impl(GLuint program, GLsizei count, const GLuint* indices, GLenum pname,
+                                       GLint* params)
+{
+    (void)program;
+    (void)indices;
+    (void)pname;
+    if (!params)
+        return;
+    for (GLsizei i = 0; i < count; ++i)
+        params[i] = 0;
+}
+
+static void glGetUniformIndices_impl(GLuint program, GLsizei count, const GLchar* const* names, GLuint* indices)
+{
+    (void)program;
+    (void)names;
+    if (!indices)
+        return;
+    for (GLsizei i = 0; i < count; ++i)
+        indices[i] = 0xFFFFFFFFu; /* GL_INVALID_INDEX */
+}
+
+static GLint glGetFragDataLocation_impl(GLuint program, const GLchar* name)
+{
+    (void)program;
+    (void)name;
+    return 0;
+}
+
+static void glGetProgramBinary_impl(GLuint program, GLsizei bufSize, GLsizei* length, GLenum* binaryFormat,
+                                    void* binary)
+{
+    (void)program;
+    (void)bufSize;
+    (void)binary;
+    if (length)
+        *length = 0;
+    if (binaryFormat)
+        *binaryFormat = 0;
+}
+
+static void glGetAttachedShaders_impl(GLuint program, GLsizei maxCount, GLsizei* count, GLuint* shaders)
+{
+    (void)program;
+    (void)maxCount;
+    (void)shaders;
+    if (count)
+        *count = 0;
+}
+
+static void glGetShaderSource_impl(GLuint shader, GLsizei bufSize, GLsizei* length, GLchar* source)
+{
+    (void)shader;
+    if (length)
+        *length = 0;
+    if (source && bufSize > 0)
+        source[0] = '\0';
+}
+
+static void glGetTexParam_zero(GLenum target, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)pname;
+    if (params)
+        *params = 0;
+}
+
+static void glGetTexLevelParam_zero(GLenum target, GLint level, GLenum pname, GLint* params)
+{
+    (void)target;
+    (void)level;
+    (void)pname;
+    if (params)
+        *params = 0;
+}
+
+static void glGetUniform_zero(GLuint program, GLint location, GLint* params)
+{
+    (void)program;
+    (void)location;
+    if (params)
+        *params = 0;
+}
+
 static void gl_void_nop(void) {}
 
 static GLboolean gl_bool_true(void)
@@ -4017,6 +4224,75 @@ static const WglProcEntry kWglProcs[] = {
     {"glObjectLabel", (PROC)gl_void_nop},
     {"glPushDebugGroup", (PROC)gl_void_nop},
     {"glPopDebugGroup", (PROC)gl_void_nop},
+    /* OpenGL 3.3 Core completeness (Godot 4 GLES3 / GLAD) */
+    {"glBeginTransformFeedback", (PROC)gl_void_nop},
+    {"glEndTransformFeedback", (PROC)gl_void_nop},
+    {"glTransformFeedbackVaryings", (PROC)gl_void_nop},
+    {"glCompressedTexImage3D", (PROC)gl_void_nop},
+    {"glCompressedTexSubImage3D", (PROC)gl_void_nop},
+    {"glCopyTexImage2D", (PROC)gl_void_nop},
+    {"glCopyTexSubImage2D", (PROC)glCopyTexSubImage2D},
+    {"glCopyTexSubImage3D", (PROC)gl_void_nop},
+    {"glTexImage2DMultisample", (PROC)gl_void_nop},
+    {"glInvalidateFramebuffer", (PROC)gl_void_nop},
+    {"glSampleCoverage", (PROC)gl_void_nop},
+    {"glSamplerParameteriv", (PROC)gl_void_nop},
+    {"glStencilFuncSeparate", (PROC)gl_void_nop},
+    {"glStencilMaskSeparate", (PROC)gl_void_nop},
+    {"glStencilOpSeparate", (PROC)gl_void_nop},
+    {"glQueryCounter", (PROC)gl_void_nop},
+    {"glProgramBinary", (PROC)gl_void_nop},
+    {"glProgramParameteri", (PROC)gl_void_nop},
+    {"glGetProgramBinary", (PROC)glGetProgramBinary_impl},
+    {"glGetInteger64v", (PROC)glGetInteger64v_impl},
+    {"glGetInteger64i_v", (PROC)glGetInteger64i_v_impl},
+    {"glGetSynciv", (PROC)glGetSynciv_impl},
+    {"glGetQueryObjecti64v", (PROC)glGetQueryObjecti64v_impl},
+    {"glGetQueryObjectui64v", (PROC)glGetQueryObjectui64v_impl},
+    {"glGetQueryiv", (PROC)glGetQueryiv_impl},
+    {"glGetBufferParameteriv", (PROC)glGetBufferParameteriv_impl},
+    {"glGetFramebufferAttachmentParameteriv", (PROC)glGetFramebufferAttachmentParameteriv_impl},
+    {"glGetRenderbufferParameteriv", (PROC)glGetRenderbufferParameteriv_impl},
+    {"glGetActiveUniformBlockiv", (PROC)glGetActiveUniformBlockiv_impl},
+    {"glGetActiveUniformBlockName", (PROC)glGetActiveUniformBlockName_impl},
+    {"glGetActiveUniformsiv", (PROC)glGetActiveUniformsiv_impl},
+    {"glGetUniformIndices", (PROC)glGetUniformIndices_impl},
+    {"glGetFragDataLocation", (PROC)glGetFragDataLocation_impl},
+    {"glGetAttachedShaders", (PROC)glGetAttachedShaders_impl},
+    {"glGetShaderSource", (PROC)glGetShaderSource_impl},
+    {"glGetTexImage", (PROC)gl_void_nop},
+    {"glGetTexLevelParameteriv", (PROC)glGetTexLevelParam_zero},
+    {"glGetTexParameterfv", (PROC)glGetTexParam_zero},
+    {"glGetTexParameteriv", (PROC)glGetTexParam_zero},
+    {"glGetUniformfv", (PROC)glGetUniform_zero},
+    {"glGetUniformiv", (PROC)glGetUniform_zero},
+    {"glGetUniformuiv", (PROC)glGetUniform_zero},
+    {"glIsBuffer", (PROC)gl_bool_true},
+    {"glIsFramebuffer", (PROC)gl_bool_true},
+    {"glIsProgram", (PROC)gl_bool_true},
+    {"glIsQuery", (PROC)gl_bool_true},
+    {"glIsRenderbuffer", (PROC)gl_bool_true},
+    {"glIsSampler", (PROC)gl_bool_true},
+    {"glIsShader", (PROC)gl_bool_true},
+    {"glIsSync", (PROC)gl_bool_true},
+    {"glUniform1uiv", (PROC)glUniform_nop},
+    {"glUniform2ui", (PROC)glUniform_nop},
+    {"glUniform2uiv", (PROC)glUniform_nop},
+    {"glUniform3ui", (PROC)glUniform_nop},
+    {"glUniform3uiv", (PROC)glUniform_nop},
+    {"glUniform4ui", (PROC)glUniform_nop},
+    {"glUniform4uiv", (PROC)glUniform_nop},
+    {"glUniformMatrix2x3fv", (PROC)glUniform_nop},
+    {"glUniformMatrix2x4fv", (PROC)glUniform_nop},
+    {"glUniformMatrix3x2fv", (PROC)glUniform_nop},
+    {"glUniformMatrix3x4fv", (PROC)glUniform_nop},
+    {"glUniformMatrix4x2fv", (PROC)glUniform_nop},
+    {"glUniformMatrix4x3fv", (PROC)glUniform_nop},
+    {"glVertexAttrib1f", (PROC)gl_void_nop},
+    {"glVertexAttrib2f", (PROC)gl_void_nop},
+    {"glVertexAttrib3f", (PROC)gl_void_nop},
+    {"glVertexAttribI4i", (PROC)gl_void_nop},
+    {"glVertexAttribI4ui", (PROC)gl_void_nop},
     /* Core GL 1.1 fallbacks (some loaders ask wglGetProcAddress for core funcs too) */
     {"glClear", (PROC)glClear},
     {"glClearColor", (PROC)glClearColor},

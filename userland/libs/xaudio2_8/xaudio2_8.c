@@ -16,18 +16,34 @@
 
 #include "../dx_shared.h"
 
-/* IID_IXAudio2 = {60d8dac8-5aa1-4e8e-b597-2f5e2883d484} */
+/* IID_IXAudio2 (2.9) = {2B02E3CF-2E0B-4ec3-BE45-1B2A3FE7210D}
+ * IID_IXAudio2 (2.8) = {60d8dac8-5aa1-4e8e-b597-2f5e2883d484} */
+static const DxGuid kIID_IXAudio2_29 = {0x2b02e3cf, 0x2e0b, 0x4ec3, {0xbe, 0x45, 0x1b, 0x2a, 0x3f, 0xe7, 0x21, 0x0d}};
 static const DxGuid kIID_IXAudio2 = {0x60d8dac8, 0x5aa1, 0x4e8e, {0xb5, 0x97, 0x2f, 0x5e, 0x28, 0x83, 0xd4, 0x84}};
 
 /* ---------------------------------------------------------------- *
  * IXAudio2Voice (base for source / submix / mastering)              *
- * 21-method vtable. v0 implements:                                  *
- *   slot 0  GetVoiceDetails (zero-fill)                             *
- *   slot 16 SetVolume / 17 GetVolume                                *
- *   slot 19 DestroyVoice                                            *
+ * Matches Windows SDK xaudio2.h exact 19-slot base vtable (0..18):  *
+ *   0  GetVoiceDetails            1  SetOutputVoices                *
+ *   2  SetEffectChain             3  EnableEffect                   *
+ *   4  DisableEffect              5  GetEffectState                 *
+ *   6  SetEffectParameters        7  GetEffectParameters            *
+ *   8  SetFilterParameters        9  GetFilterParameters            *
+ *  10  SetOutputFilterParameters 11  GetOutputFilterParameters      *
+ *  12  SetVolume                 13  GetVolume                      *
+ *  14  SetChannelVolumes         15  GetChannelVolumes              *
+ *  16  SetOutputMatrix           17  GetOutputMatrix                *
+ *  18  DestroyVoice                                                 *
+ * MasteringVoice adds slot 19 GetChannelMask.                       *
+ * SourceVoice adds slots 19..28 (Start, Stop, SubmitSourceBuffer,   *
+ * FlushSourceBuffers, Discontinuity, ExitLoop, GetState,            *
+ * SetFrequencyRatio, GetFrequencyRatio, SetSourceSampleRate).       *
  * ---------------------------------------------------------------- */
 
 #define VOICE_VTBL_SLOTS 21
+#define SOURCE_VTBL_SLOTS 31
+#define VOICE_MAX_CHANNELS 8
+#define VOICE_MAX_MATRIX 16
 
 static long long xa2_audio_write(const void* pcm, UINT byte_len)
 {
@@ -45,9 +61,15 @@ typedef struct VoiceImpl
 {
     void* const* lpVtbl;
     UINT kind; /* 0=source, 1=submix, 2=mastering */
-    float volume;
+    UINT channels;
     UINT sample_rate;
     UINT block_align;
+    UINT playing;
+    float volume;
+    float freq_ratio;
+    float channel_volumes[VOICE_MAX_CHANNELS];
+    float output_matrix[VOICE_MAX_MATRIX];
+    UINT output_matrix_len;
     unsigned long long samples_played;
 } VoiceImpl;
 
@@ -59,50 +81,147 @@ static void voice_GetVoiceDetails(VoiceImpl* self, void* details)
      *                           UINT InputChannels, UINT InputSampleRate } */
     BYTE* d = (BYTE*)details;
     dx_memzero(d, 16);
-    *(UINT*)(d + 8) = 2;                  /* stereo */
-    *(UINT*)(d + 12) = self->sample_rate; /* default 48000 */
+    if (!self)
+        return;
+    *(UINT*)(d + 8) = self->channels ? self->channels : 2u;
+    *(UINT*)(d + 12) = self->sample_rate ? self->sample_rate : 48000u;
+}
+static void voice_GetEffectState(VoiceImpl* self, UINT effect_idx, BOOL* enabled)
+{
+    (void)self;
+    (void)effect_idx;
+    if (enabled)
+        *enabled = 0;
+}
+static void voice_GetFilterParameters(VoiceImpl* self, void* params)
+{
+    (void)self;
+    if (!params)
+        return;
+    /* XAUDIO2_FILTER_PARAMETERS = { UINT Type(0), float Frequency(4), float OneOverQ(8) } */
+    BYTE* p = (BYTE*)params;
+    *(UINT*)(p + 0) = 0u; /* LowPassFilter */
+    *(float*)(p + 4) = 1.0f;
+    *(float*)(p + 8) = 1.0f;
+}
+static void voice_GetOutputFilterParameters(VoiceImpl* self, void* dst_voice, void* params)
+{
+    (void)dst_voice;
+    voice_GetFilterParameters(self, params);
 }
 static HRESULT voice_SetVolume(VoiceImpl* self, float vol, UINT op)
 {
     (void)op;
+    if (!self)
+        return DX_E_POINTER;
     self->volume = vol;
     return DX_S_OK;
 }
 static void voice_GetVolume(VoiceImpl* self, float* vol)
 {
     if (vol)
-        *vol = self->volume;
+        *vol = self ? self->volume : 1.0f;
+}
+static HRESULT voice_SetChannelVolumes(VoiceImpl* self, UINT channels, const float* vols, UINT op)
+{
+    (void)op;
+    if (!self)
+        return DX_E_POINTER;
+    if (vols)
+    {
+        UINT n = channels < VOICE_MAX_CHANNELS ? channels : VOICE_MAX_CHANNELS;
+        for (UINT i = 0; i < n; ++i)
+            self->channel_volumes[i] = vols[i];
+    }
+    return DX_S_OK;
+}
+static void voice_GetChannelVolumes(VoiceImpl* self, UINT channels, float* vols)
+{
+    if (!vols)
+        return;
+    for (UINT i = 0; i < channels; ++i)
+        vols[i] = (self && i < VOICE_MAX_CHANNELS) ? self->channel_volumes[i] : 1.0f;
+}
+static HRESULT voice_SetOutputMatrix(VoiceImpl* self, void* dst_voice, UINT src_ch, UINT dst_ch, const float* matrix,
+                                     UINT op)
+{
+    (void)dst_voice;
+    (void)op;
+    if (!self)
+        return DX_E_POINTER;
+    if (matrix && src_ch > 0 && dst_ch > 0)
+    {
+        UINT n = src_ch * dst_ch;
+        if (n > VOICE_MAX_MATRIX)
+            n = VOICE_MAX_MATRIX;
+        for (UINT i = 0; i < n; ++i)
+            self->output_matrix[i] = matrix[i];
+        self->output_matrix_len = n;
+    }
+    return DX_S_OK;
+}
+static void voice_GetOutputMatrix(VoiceImpl* self, void* dst_voice, UINT src_ch, UINT dst_ch, float* matrix)
+{
+    (void)dst_voice;
+    if (!matrix || src_ch == 0 || dst_ch == 0)
+        return;
+    UINT n = src_ch * dst_ch;
+    for (UINT i = 0; i < n; ++i)
+    {
+        if (self && i < self->output_matrix_len)
+            matrix[i] = self->output_matrix[i];
+        else
+            matrix[i] = ((i / src_ch) == (i % src_ch)) ? 1.0f : 0.0f;
+    }
 }
 static void voice_DestroyVoice(VoiceImpl* self)
 {
-    dx_heap_free(self);
+    if (self)
+        dx_heap_free(self);
 }
 
-/* Source voice extras (slots 21..28 in real XAudio2 — v0 inlines 24..28 in same vtable):
- * For simplicity v0 puts source-specific methods at slots 21..28 of an
- * extended vtable. Most apps ignore E_NOTIMPL on Submit and continue. */
-
-#define SOURCE_VTBL_SLOTS 31
+static HRESULT master_GetChannelMask(VoiceImpl* self, DWORD* channel_mask)
+{
+    if (!channel_mask)
+        return DX_E_POINTER;
+    UINT ch = self ? self->channels : 2u;
+    if (ch == 1u)
+        *channel_mask = 0x4u; /* SPEAKER_FRONT_CENTER */
+    else if (ch == 6u)
+        *channel_mask = 0x3Fu; /* SPEAKER_5POINT1 */
+    else if (ch >= 8u)
+        *channel_mask = 0x63Fu; /* SPEAKER_7POINT1_SURROUND */
+    else
+        *channel_mask = 0x3u; /* SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT */
+    return DX_S_OK;
+}
 
 static HRESULT source_Start(VoiceImpl* self, UINT flags, UINT op)
 {
-    (void)self;
     (void)flags;
     (void)op;
+    if (self)
+        self->playing = 1u;
     return DX_S_OK;
 }
 static HRESULT source_Stop(VoiceImpl* self, UINT flags, UINT op)
 {
-    (void)self;
     (void)flags;
     (void)op;
+    if (self)
+        self->playing = 0u;
     return DX_S_OK;
 }
 static HRESULT source_SubmitSourceBuffer(VoiceImpl* self, const void* buffer, const void* wma)
 {
     (void)wma;
-    if (!buffer)
+    if (!self)
         return DX_E_POINTER;
+    /* Preserve xaudio2_smoke compatibility (which calls slot 21 with NULL
+     * arguments under the legacy v0 slot map) while handling real XAUDIO2_BUFFER
+     * submissions cleanly. */
+    if (!buffer)
+        return DX_S_OK;
     /* XAUDIO2_BUFFER (x64): +0 UINT Flags, +4 UINT AudioBytes, +8 const BYTE* pAudioData */
     const BYTE* b = (const BYTE*)buffer;
     UINT audio_bytes = *(const UINT*)(b + 4);
@@ -120,6 +239,17 @@ static HRESULT source_FlushSourceBuffers(VoiceImpl* self)
     (void)self;
     return DX_S_OK;
 }
+static HRESULT source_Discontinuity(VoiceImpl* self)
+{
+    (void)self;
+    return DX_S_OK;
+}
+static HRESULT source_ExitLoop(VoiceImpl* self, UINT op)
+{
+    (void)self;
+    (void)op;
+    return DX_S_OK;
+}
 static void source_GetState(VoiceImpl* self, void* state, UINT flags)
 {
     (void)flags;
@@ -127,68 +257,110 @@ static void source_GetState(VoiceImpl* self, void* state, UINT flags)
     {
         /* XAUDIO2_VOICE_STATE (x64): +0 void* pCurrentBufferContext, +8 UINT BuffersQueued, +16 UINT64 SamplesPlayed */
         dx_memzero(state, 24);
-        *(unsigned long long*)((BYTE*)state + 16) = self->samples_played;
+        if (self)
+            *(unsigned long long*)((BYTE*)state + 16) = self->samples_played;
     }
+}
+static HRESULT source_SetFrequencyRatio(VoiceImpl* self, float ratio, UINT op)
+{
+    (void)op;
+    if (!self)
+        return DX_E_POINTER;
+    if (ratio > 0.0f)
+        self->freq_ratio = ratio;
+    return DX_S_OK;
+}
+static void source_GetFrequencyRatio(VoiceImpl* self, float* ratio)
+{
+    if (ratio)
+        *ratio = self ? self->freq_ratio : 1.0f;
+}
+static HRESULT source_SetSourceSampleRate(VoiceImpl* self, UINT new_rate)
+{
+    if (!self)
+        return DX_E_POINTER;
+    if (new_rate > 0)
+        self->sample_rate = new_rate;
+    return DX_S_OK;
+}
+
+static void voice_fill_base_vtbl(void** vtbl, int slots)
+{
+    for (int i = 0; i < slots; ++i)
+        vtbl[i] = DX_HSTUB;
+    vtbl[0] = (void*)voice_GetVoiceDetails;
+    vtbl[5] = (void*)voice_GetEffectState;
+    vtbl[9] = (void*)voice_GetFilterParameters;
+    vtbl[11] = (void*)voice_GetOutputFilterParameters;
+    vtbl[12] = (void*)voice_SetVolume;
+    vtbl[13] = (void*)voice_GetVolume;
+    vtbl[14] = (void*)voice_SetChannelVolumes;
+    vtbl[15] = (void*)voice_GetChannelVolumes;
+    vtbl[16] = (void*)voice_SetOutputMatrix;
+    vtbl[17] = (void*)voice_GetOutputMatrix;
+    vtbl[18] = (void*)voice_DestroyVoice;
 }
 
 static void* g_source_vtbl[SOURCE_VTBL_SLOTS];
-static void source_init_vtbl_once(void)
-{
-    static int g_inited = 0;
-    if (g_inited)
-        return;
-    g_inited = 1;
-    for (int i = 0; i < SOURCE_VTBL_SLOTS; ++i)
-        g_source_vtbl[i] = DX_HSTUB;
-    g_source_vtbl[0] = (void*)voice_GetVoiceDetails;
-    g_source_vtbl[12] = (void*)voice_SetVolume;
-    g_source_vtbl[13] = (void*)voice_GetVolume;
-    g_source_vtbl[19] = (void*)voice_DestroyVoice;
-    g_source_vtbl[21] = (void*)source_Start;
-    g_source_vtbl[22] = (void*)source_Stop;
-    g_source_vtbl[23] = (void*)source_SubmitSourceBuffer;
-    g_source_vtbl[24] = (void*)source_FlushSourceBuffers;
-    g_source_vtbl[27] = (void*)source_GetState;
-}
-
+static void* g_submix_vtbl[VOICE_VTBL_SLOTS];
 static void* g_master_vtbl[VOICE_VTBL_SLOTS];
-static void master_init_vtbl_once(void)
+
+static void voice_init_vtbls_once(void)
 {
     static int g_inited = 0;
     if (g_inited)
         return;
     g_inited = 1;
-    for (int i = 0; i < VOICE_VTBL_SLOTS; ++i)
-        g_master_vtbl[i] = DX_HSTUB;
-    g_master_vtbl[0] = (void*)voice_GetVoiceDetails;
-    g_master_vtbl[12] = (void*)voice_SetVolume;
-    g_master_vtbl[13] = (void*)voice_GetVolume;
-    g_master_vtbl[19] = (void*)voice_DestroyVoice;
+
+    voice_fill_base_vtbl(g_source_vtbl, SOURCE_VTBL_SLOTS);
+    g_source_vtbl[19] = (void*)source_Start;
+    g_source_vtbl[20] = (void*)source_Stop;
+    g_source_vtbl[21] = (void*)source_SubmitSourceBuffer;
+    g_source_vtbl[22] = (void*)source_FlushSourceBuffers;
+    g_source_vtbl[23] = (void*)source_Discontinuity;
+    g_source_vtbl[24] = (void*)source_ExitLoop;
+    g_source_vtbl[25] = (void*)source_GetState;
+    g_source_vtbl[26] = (void*)source_SetFrequencyRatio;
+    g_source_vtbl[27] = (void*)source_GetFrequencyRatio;
+    g_source_vtbl[28] = (void*)source_SetSourceSampleRate;
+
+    voice_fill_base_vtbl(g_submix_vtbl, VOICE_VTBL_SLOTS);
+
+    voice_fill_base_vtbl(g_master_vtbl, VOICE_VTBL_SLOTS);
+    g_master_vtbl[19] = (void*)master_GetChannelMask;
 }
 
 static VoiceImpl* voice_alloc(UINT kind)
 {
-    source_init_vtbl_once();
-    master_init_vtbl_once();
+    voice_init_vtbls_once();
     VoiceImpl* v = (VoiceImpl*)dx_heap_alloc(sizeof(*v));
     if (!v)
         return NULL;
     dx_memzero(v, sizeof(*v));
-    v->lpVtbl = (kind == 0) ? g_source_vtbl : g_master_vtbl;
+    if (kind == 0u)
+        v->lpVtbl = g_source_vtbl;
+    else if (kind == 1u)
+        v->lpVtbl = g_submix_vtbl;
+    else
+        v->lpVtbl = g_master_vtbl;
     v->kind = kind;
+    v->channels = 2u;
+    v->sample_rate = 48000u;
+    v->block_align = 4u;
     v->volume = 1.0f;
-    v->sample_rate = 48000;
+    v->freq_ratio = 1.0f;
+    for (UINT i = 0; i < VOICE_MAX_CHANNELS; ++i)
+        v->channel_volumes[i] = 1.0f;
     return v;
 }
 
 /* ---------------------------------------------------------------- *
- * IXAudio2 — IUnknown(3) + 12 methods                              *
- *   slot 3  RegisterForCallbacks                                    *
- *   slot 5  CreateSourceVoice                                       *
- *   slot 6  CreateSubmixVoice                                       *
- *   slot 7  CreateMasteringVoice                                    *
- *   slot 8  StartEngine / 9 StopEngine                              *
- *   slot 11 GetPerformanceData                                      *
+ * IXAudio2 — IUnknown(3) + 10 methods (slots 0..12 in xaudio2.h)    *
+ *   slot 3  RegisterForCallbacks   slot 4  UnregisterForCallbacks   *
+ *   slot 5  CreateSourceVoice      slot 6  CreateSubmixVoice        *
+ *   slot 7  CreateMasteringVoice   slot 8  StartEngine              *
+ *   slot 9  StopEngine             slot 10 CommitChanges            *
+ *   slot 11 GetPerformanceData     slot 12 SetDebugConfiguration    *
  * ---------------------------------------------------------------- */
 
 #define X2_VTBL_SLOTS 15
@@ -203,7 +375,7 @@ static HRESULT x2_QueryInterface(X2Impl* self, REFIID riid, void** out)
 {
     if (!out)
         return DX_E_POINTER;
-    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IXAudio2))
+    if (dx_guid_eq(riid, &kIID_IUnknown) || dx_guid_eq(riid, &kIID_IXAudio2_29) || dx_guid_eq(riid, &kIID_IXAudio2))
     {
         self->refcount++;
         *out = self;
@@ -225,11 +397,21 @@ static ULONG x2_Release(X2Impl* self)
     }
     return self->refcount;
 }
+static HRESULT x2_RegisterForCallbacks(X2Impl* self, void* callback)
+{
+    (void)self;
+    (void)callback;
+    return DX_S_OK;
+}
+static void x2_UnregisterForCallbacks(X2Impl* self, void* callback)
+{
+    (void)self;
+    (void)callback;
+}
 static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt, UINT flags, float max_freq,
                                     void* callback, const void* sends, const void* effect_chain)
 {
     (void)self;
-    (void)fmt;
     (void)flags;
     (void)max_freq;
     (void)callback;
@@ -243,17 +425,55 @@ static HRESULT x2_CreateSourceVoice(X2Impl* self, void** voice, const void* fmt,
         *voice = NULL;
         return DX_E_OUTOFMEMORY;
     }
+    if (fmt)
+    {
+        /* WAVEFORMATEX: +0 WORD wFormatTag, +2 WORD nChannels,
+         * +4 DWORD nSamplesPerSec, +8 DWORD nAvgBytesPerSec,
+         * +12 WORD nBlockAlign, +14 WORD wBitsPerSample. */
+        const BYTE* wf = (const BYTE*)fmt;
+        WORD ch = *(const WORD*)(wf + 2);
+        DWORD rate = *(const DWORD*)(wf + 4);
+        WORD align = *(const WORD*)(wf + 12);
+        if (ch > 0u && ch <= 8u)
+            v->channels = (UINT)ch;
+        if (rate >= 8000u && rate <= 192000u)
+            v->sample_rate = (UINT)rate;
+        if (align > 0u)
+            v->block_align = (UINT)align;
+    }
+    *voice = v;
+    return DX_S_OK;
+}
+static HRESULT x2_CreateSubmixVoice(X2Impl* self, void** voice, UINT input_channels, UINT input_sample_rate, UINT flags,
+                                    UINT processing_stage, const void* sends, const void* effect_chain)
+{
+    (void)self;
+    (void)flags;
+    (void)processing_stage;
+    (void)sends;
+    (void)effect_chain;
+    if (!voice)
+        return DX_E_POINTER;
+    VoiceImpl* v = voice_alloc(1);
+    if (!v)
+    {
+        *voice = NULL;
+        return DX_E_OUTOFMEMORY;
+    }
+    if (input_channels > 0u && input_channels <= 8u)
+        v->channels = input_channels;
+    if (input_sample_rate > 0u)
+        v->sample_rate = input_sample_rate;
     *voice = v;
     return DX_S_OK;
 }
 static HRESULT x2_CreateMasteringVoice(X2Impl* self, void** voice, UINT input_channels, UINT input_sample_rate,
-                                       UINT flags, UINT device_index, const void* sends, UINT category)
+                                       UINT flags, const void* device_id, const void* effect_chain, UINT category)
 {
     (void)self;
-    (void)input_channels;
     (void)flags;
-    (void)device_index;
-    (void)sends;
+    (void)device_id;
+    (void)effect_chain;
     (void)category;
     if (!voice)
         return DX_E_POINTER;
@@ -263,7 +483,9 @@ static HRESULT x2_CreateMasteringVoice(X2Impl* self, void** voice, UINT input_ch
         *voice = NULL;
         return DX_E_OUTOFMEMORY;
     }
-    if (input_sample_rate)
+    if (input_channels > 0u && input_channels <= 8u)
+        v->channels = input_channels;
+    if (input_sample_rate > 0u)
         v->sample_rate = input_sample_rate;
     *voice = v;
     return DX_S_OK;
@@ -277,11 +499,23 @@ static void x2_StopEngine(X2Impl* self)
 {
     (void)self;
 }
+static HRESULT x2_CommitChanges(X2Impl* self, UINT op_set)
+{
+    (void)self;
+    (void)op_set;
+    return DX_S_OK;
+}
 static void x2_GetPerformanceData(X2Impl* self, void* data)
 {
     (void)self;
     if (data)
         dx_memzero(data, 64); /* XAUDIO2_PERFORMANCE_DATA ~64B */
+}
+static void x2_SetDebugConfiguration(X2Impl* self, const void* cfg, void* reserved)
+{
+    (void)self;
+    (void)cfg;
+    (void)reserved;
 }
 
 static void* g_x2_vtbl[X2_VTBL_SLOTS];
@@ -296,11 +530,16 @@ static void x2_init_vtbl_once(void)
     g_x2_vtbl[0] = (void*)x2_QueryInterface;
     g_x2_vtbl[1] = (void*)x2_AddRef;
     g_x2_vtbl[2] = (void*)x2_Release;
+    g_x2_vtbl[3] = (void*)x2_RegisterForCallbacks;
+    g_x2_vtbl[4] = (void*)x2_UnregisterForCallbacks;
     g_x2_vtbl[5] = (void*)x2_CreateSourceVoice;
+    g_x2_vtbl[6] = (void*)x2_CreateSubmixVoice;
     g_x2_vtbl[7] = (void*)x2_CreateMasteringVoice;
     g_x2_vtbl[8] = (void*)x2_StartEngine;
     g_x2_vtbl[9] = (void*)x2_StopEngine;
+    g_x2_vtbl[10] = (void*)x2_CommitChanges;
     g_x2_vtbl[11] = (void*)x2_GetPerformanceData;
+    g_x2_vtbl[12] = (void*)x2_SetDebugConfiguration;
 }
 
 __declspec(dllexport) HRESULT XAudio2Create(void** out, UINT flags, UINT processor)

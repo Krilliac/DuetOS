@@ -231,9 +231,12 @@ bool WalkDirChain(const Volume& v, u32 first_cluster, DirVisitor visit, void* ct
                     pending_checksum_consistent = true;
                     continue;
                 }
+                const bool is_last_frag = (e[0] & 0x40) != 0;
                 const u8 frag_chk = e[13];
-                if (!pending_checksum_set)
+                if (is_last_frag || !pending_checksum_set)
                 {
+                    if (is_last_frag)
+                        VZero(pending_long, sizeof(pending_long));
                     pending_checksum = frag_chk;
                     pending_checksum_set = true;
                     pending_checksum_consistent = true;
