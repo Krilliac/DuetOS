@@ -72,11 +72,17 @@ bool ReadCluster(const Volume& v, u32 cluster);
 // per entry.
 u32 ReadFatEntry(const Volume& v, u32 cluster);
 
-// Invalidate the FAT sector cache. Any path that mutates an
-// on-disk FAT sector (WriteFatEntry, format) MUST call this so
-// the next ReadFatEntry sees the new bits instead of a stale
-// pre-write copy.
+// Invalidate the FAT sector cache (and the Fat32ReadAt cluster-cursor
+// cache). Any path that mutates an on-disk FAT sector (WriteFatEntry,
+// format, mount/unmount, shutdown) MUST call this so the next
+// ReadFatEntry / Fat32ReadAt sees the new chain instead of stale state.
 void Fat32InvalidateFatCache();
+
+// Invalidate the Fat32ReadAt sequential cluster-cursor cache. O(1)
+// atomic generation bump — safe even from paths that don't hold
+// Fat32Guard (such as Fat32Format). Called automatically by
+// Fat32InvalidateFatCache() and Fat32InvalidatePathCache().
+void Fat32InvalidateClusterCursorCache();
 
 // Path-lookup result cache. Fat32LookupPath walks a directory's
 // cluster chain per component (uncached sector reads); a boot

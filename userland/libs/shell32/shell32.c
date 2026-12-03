@@ -282,17 +282,33 @@ __declspec(dllexport) HRESULT SHGetFolderPathW(HANDLE hWnd, int folder, HANDLE h
     return S_OK;
 }
 
-/* SHGetKnownFolderPath: Vista+ replacement. v0 doesn't allocate
- * memory across the API boundary, so still fail — callers that
- * need a real folder path should use SHGetFolderPathW. */
+/* SHGetKnownFolderPath: allocate UTF-16 path via SYS_HEAP_ALLOC (11)
+ * matching ole32!CoTaskMemFree -> SYS_HEAP_FREE (12). Returns L"X:\\"
+ * so apps (e.g. Godot user://) resolve onto the live FAT32 volume
+ * without needing deep missing parent directories. */
 __declspec(dllexport) HRESULT SHGetKnownFolderPath(const void* rfid, DWORD flags, HANDLE hToken, wchar_t16** out)
 {
     (void)rfid;
     (void)flags;
     (void)hToken;
-    if (out)
+    if (!out)
+        return E_FAIL;
+    static const wchar_t16 kRoot[] = {'X', ':', '\\', 0};
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)11) /* SYS_HEAP_ALLOC */, "D"((long long)sizeof(kRoot))
+                     : "memory");
+    if (rv == 0)
+    {
         *out = (wchar_t16*)0;
-    return E_FAIL;
+        return E_FAIL;
+    }
+    wchar_t16* buf = (wchar_t16*)rv;
+    for (unsigned long i = 0; i < 4; ++i)
+        buf[i] = kRoot[i];
+    *out = buf;
+    return S_OK;
 }
 
 __declspec(dllexport) BOOL SHGetPathFromIDListW(const void* pidl, wchar_t16* path)
@@ -653,6 +669,18 @@ __declspec(dllexport) void DragAcceptFiles(HANDLE hWnd, BOOL accept)
 __declspec(dllexport) void DragFinish(HANDLE hDrop)
 {
     (void)hDrop;
+}
+
+__declspec(dllexport) BOOL DragQueryPoint(HANDLE hDrop, void* ppt)
+{
+    (void)hDrop;
+    if (ppt)
+    {
+        int* p = (int*)ppt;
+        p[0] = 0;
+        p[1] = 0;
+    }
+    return 0;
 }
 
 /* --- ShellAboutW / ShellAboutA — the classic "About Windows" box ---

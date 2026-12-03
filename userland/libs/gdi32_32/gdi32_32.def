@@ -53,3 +53,18 @@ EXPORTS
     GetRgnBox
     SaveDC
     RestoreDC
+    ChoosePixelFormat
+    DescribePixelFormat
+    GetPixelFormat
+    SetPixelFormat
+    SwapBuffers
+    GdiFlush
+    GetBkColor
+    GetDeviceGammaRamp
+    SetDeviceGammaRamp
+    GetTextExtentPoint32A
+    CombineRgn
+    SelectClipRgn
+    FillRgn
+    SetViewportOrgEx
+    OffsetViewportOrgEx

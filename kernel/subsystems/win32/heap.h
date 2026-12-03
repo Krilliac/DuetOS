@@ -27,7 +27,7 @@
  *   - The default heap starts at kWin32HeapPages pages and can grow
  *     up to kWin32MaxDefaultHeapPages on exhaustion. Extra heaps
  *     keep their original extent.
- *   - One default heap plus four bounded HeapCreate arenas.
+ *   - One default heap plus bounded HeapCreate arenas (Process::kWin32ExtraHeapCap).
  *   - HeapFree(ptr) is idempotent iff ptr == 0 (Win32 contract).
  *     Double-free on a valid ptr is undefined (we leak /
  *     corrupt; same as a typical Win32 allocator in debug-off
@@ -70,7 +70,7 @@ inline constexpr u64 kWin32HeapAlignment = 16;
 // 7za.exe under DuetOS), removing the implicit cap.
 inline constexpr u64 kWin32HeapPages = 64;
 inline constexpr u64 kWin32DefaultHeapGrowStepPages = 64; // 256 KiB growth granularity
-inline constexpr u64 kWin32MaxDefaultHeapPages = 4096;    // 16 MiB cap below extra heap arena
+inline constexpr u64 kWin32MaxDefaultHeapPages = 16384;   // 64 MiB cap below extra heap arena (0x55000000)
 
 /// Stand up the per-process heap: allocate kWin32HeapPages
 /// frames, map them RW+NX at kWin32HeapVa, seed the free list
@@ -123,7 +123,7 @@ u64 Win32HeapRealloc(duetos::core::Process* proc, u64 user_ptr, u64 new_size);
 
 /// HeapCreate — allocate a fresh secondary heap inside the
 /// process's extra-heap arena. `pages` is clamped to
-/// kWin32ExtraHeapPagesMax (16 pages = 64 KiB). Returns a
+/// kWin32ExtraHeapPagesMax (256 pages = 1 MiB). Returns a
 /// non-zero base VA on success (also serves as the heap
 /// handle) or 0 on table-full / OOM. The returned handle is
 /// disjoint from the default heap sentinel

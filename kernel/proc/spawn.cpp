@@ -31,6 +31,7 @@
 #include "ipc/kfile.h"
 #include "ipc/pipe_pool.h"
 #include "mm/kheap.h"
+#include "loader/apiset_static.h"
 #include "loader/dll_loader.h"
 #include "loader/elf_loader.h"
 #include "loader/manifest.h"
@@ -61,6 +62,7 @@
 // CMake.
 #include "generated_advapi32_dll.h"
 #include "generated_advapi32_32_dll.h"
+#include "generated_avrt_dll.h"
 #include "generated_bcrypt_dll.h"
 #include "generated_bcrypt_32_dll.h"
 #include "generated_bcryptprimitives_dll.h"
@@ -93,6 +95,7 @@
 #include "generated_gdiplus_dll.h"
 #include "generated_hid_dll.h"
 #include "generated_imm32_dll.h"
+#include "generated_imm32_32_dll.h"
 #include "generated_iphlpapi_dll.h"
 #include "generated_iphlpapi_32_dll.h"
 #include "generated_kernel32_dll.h"
@@ -117,6 +120,7 @@
 #include "generated_rpcrt4_dll.h"
 #include "generated_secur32_dll.h"
 #include "generated_setupapi_dll.h"
+#include "generated_shcore_dll.h"
 #include "generated_shell32_dll.h"
 #include "generated_shell32_32_dll.h"
 #include "generated_shlwapi_dll.h"
@@ -125,6 +129,7 @@
 #include "generated_steam_api_32_dll.h"
 #include "generated_ucrtbase_dll.h"
 #include "generated_ucrtbase_32_dll.h"
+#include "generated_uiautomationcore_dll.h"
 #include "generated_user32_dll.h"
 #include "generated_user32_32_dll.h"
 #include "generated_userenv_dll.h"
@@ -136,6 +141,7 @@
 #include "generated_version_32_dll.h"
 #include "generated_winhttp_dll.h"
 #include "generated_wininet_dll.h"
+#include "generated_wininet_32_dll.h"
 #include "generated_winmm_dll.h"
 #include "generated_winmm_32_dll.h"
 #include "generated_wldap32_dll.h"
@@ -1033,6 +1039,15 @@ const PreloadEntry kPreloadTable[] = {
      /*essential=*/false},
     {"dnsapi.dll", fs::generated::kBinDnsapiDllBytes, fs::generated::kBinDnsapiDllBytes_len,
      /*essential=*/false},
+    // Wave-5 engine support DLLs (Godot 4 DPI scaling, multimedia thread class,
+    // UI Automation accessibility). Demand-loaded when imported directly or via
+    // api-ms-win-shcore-scaling-l1*.
+    {"shcore.dll", fs::generated::kBinShcoreDllBytes, fs::generated::kBinShcoreDllBytes_len,
+     /*essential=*/false},
+    {"avrt.dll", fs::generated::kBinAvrtDllBytes, fs::generated::kBinAvrtDllBytes_len,
+     /*essential=*/false},
+    {"uiautomationcore.dll", fs::generated::kBinUiautomationcoreDllBytes,
+     fs::generated::kBinUiautomationcoreDllBytes_len, /*essential=*/false},
     // Clean-room offline Steamworks shim (PE64). Marked non-essential and
     // governed by SteamShimPreferred() (`steam_shim=1`): skipped before SxS by
     // default (fallback-only if imported and absent on disk), or eagerly
@@ -1087,6 +1102,10 @@ const PreloadEntry kPreloadTablePe32[] = {
      /*essential=*/true},
     {"ucrtbase.dll", fs::generated::kBinUcrtbase_32DllBytes, fs::generated::kBinUcrtbase_32DllBytes_len,
      /*essential=*/true},
+    {"imm32.dll", fs::generated::kBinImm32_32DllBytes, fs::generated::kBinImm32_32DllBytes_len,
+     /*essential=*/true},
+    {"wininet.dll", fs::generated::kBinWininet_32DllBytes, fs::generated::kBinWininet_32DllBytes_len,
+     /*essential=*/true},
     // Clean-room offline Steamworks shim (PE32). Same `steam_shim=1` policy
     // as PE64 `steam_api64.dll` above.
     {"steam_api.dll", fs::generated::kBinSteamApi_32DllBytes, fs::generated::kBinSteamApi_32DllBytes_len,
@@ -1111,28 +1130,21 @@ bool SteamShimPreferred()
 // does NOT care whether the image came from an ELF or a PE —
 // once the entry_va + stack_top are set, the ring-3 transition
 // is identical.
-u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
-                u64 frame_budget, u64 tick_budget)
+namespace
 {
-    return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, caps);
-}
 
-u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
-                u64 frame_budget, u64 tick_budget, CapSet cap_ceiling)
-{
-    return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, cap_ceiling,
-                       /*origin_volume=*/0, /*origin_path=*/nullptr);
-}
-
-u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
-                u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
-                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
+u64 SpawnPeCommon(const char* name, const u8* pe_bytes, u64 pe_len, const PeByteSource* stream_src, CapSet caps,
+                  const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume,
+                  const char* origin_path, SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline,
+                  u64* out_primary_tid)
 {
     using arch::SerialWrite;
     using arch::SerialWriteHex;
     using namespace duetos::mm;
 
-    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr)
+    const bool streaming = (stream_src != nullptr);
+    const u64 total_file_len = streaming ? stream_src->file_len : pe_len;
+    if (pe_bytes == nullptr || pe_len == 0 || root == nullptr || total_file_len < pe_len)
     {
         return 0;
     }
@@ -1166,24 +1178,11 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
     duetos::debug::InspectOnSpawn(name, pe_bytes, pe_len);
     // Diagnostic pre-pass — sections, imports, relocs, TLS. Skip
-    // under a hypervisor: every line is N port-IO writes that
-    // trap out of KVM (or, on TCG, runs at TCG speed). For
-    // ring3-winkill alone this is ~500-1000 lines; the qemu-smoke
-    // CI doesn't check any [pe-report] output, so paying the cost
-    // there directly squeezes the wall-clock budget for no signal.
-    // Bare metal still gets the full diagnostic dump.
-    // The full PeReport dump (sections + every import name + relocs + TLS)
-    // is a bring-up diagnostic, not a per-spawn need. It's raw SerialWrite,
-    // so on every PE spawn it floods the log with hundreds of import-name
-    // lines (the "<bad name rva>" blocks an operator sees). The old gate
-    // was "!IsEmulator() => bare metal => dump", but a VM that doesn't set
-    // the CPUID hypervisor bit (some VirtualBox configs) reads as
-    // non-emulator and floods just like real hardware would. Cap the dump
-    // to the first few PE spawns: enough to diagnose initial bring-up,
-    // without burying the rest of the boot/session in import dumps.
+    // under a hypervisor and under streaming mode (which holds only
+    // the <= 64 KiB header prefix rather than a full contiguous buffer).
     static constinit u32 s_pe_reports = 0;
     const bool emulator_pe_report = ::duetos::arch::IsEmulator();
-    if (!emulator_pe_report && s_pe_reports < 3)
+    if (!streaming && !emulator_pe_report && s_pe_reports < 3)
     {
         ++s_pe_reports;
         {
@@ -1202,7 +1201,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // still fail if a specific import isn't in the stub
     // table, at which point ok=false and we fall through to
     // the generic "load failed" cleanup below.
-    const PeStatus vs = PeValidate(pe_bytes, pe_len);
+    const PeStatus vs = streaming ? PeStreamValidate(pe_bytes, pe_len, total_file_len) : PeValidate(pe_bytes, pe_len);
     if (vs != PeStatus::Ok && vs != PeStatus::ImportsPresent && vs != PeStatus::TlsPresent)
     {
         {
@@ -1216,9 +1215,9 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         return 0;
     }
     // Bitness probe: drives the preload-set pick below. PE32 (i386)
-    // images get the i386 DLL set (currently just kernel32_32.dll);
-    // PE32+ images get the existing 44-DLL preload list.
-    const bool pe_is_pe32 = duetos::core::PeIsPe32(pe_bytes, pe_len);
+    // images get the i386 DLL set; PE32+ images get the 64-bit preload list.
+    const bool pe_is_pe32 = streaming ? duetos::core::PeStreamIsPe32(pe_bytes, pe_len, total_file_len)
+                                      : duetos::core::PeIsPe32(pe_bytes, pe_len);
     const bool has_imports = vs == PeStatus::ImportsPresent; // ordinary or delay imports
     // Where this image came from, if anywhere. Callers that spawn an
     // embedded blob pass no origin and `sxs_src.valid` stays false —
@@ -1249,12 +1248,94 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // base — the assumption being that they may have hard-coded
     // addresses they expect to find populated). PEs built with
     // modern MSVC defaults all set this flag.
-    const bool dynamic_base = duetos::core::PeIsDynamicBase(pe_bytes, pe_len);
+    const bool dynamic_base = streaming ? duetos::core::PeStreamIsDynamicBase(pe_bytes, pe_len, total_file_len)
+                                        : duetos::core::PeIsDynamicBase(pe_bytes, pe_len);
     const u64 entropy = duetos::core::RandomU64();
     const u64 aslr_delta = dynamic_base ? (entropy & 0x3FF) * (64ULL * 1024) : 0ULL;
-    const u64 pe_pref_base = duetos::core::PePreferredBaseOf(pe_bytes, pe_len);
-    const u64 pe_img_size = duetos::core::PeImageSizeOf(pe_bytes, pe_len);
+    const u64 pe_pref_base = streaming ? duetos::core::PeStreamPreferredBaseOf(pe_bytes, pe_len, total_file_len)
+                                       : duetos::core::PePreferredBaseOf(pe_bytes, pe_len);
+    const u64 pe_img_size = streaming ? duetos::core::PeStreamImageSizeOf(pe_bytes, pe_len, total_file_len)
+                                      : duetos::core::PeImageSizeOf(pe_bytes, pe_len);
     const u64 pe_base_va = (pe_pref_base != 0) ? (pe_pref_base + aslr_delta) : 0ULL;
+
+    // When streaming a large PE, collect its imported DLL names once via
+    // PeStreamEnumImportDlls (~15 KiB transient kheap) so pre-SxS demand-load,
+    // SxS lookup, and post-SxS Steamworks fallback do not re-walk FAT32.
+    constexpr u32 kMaxStreamImports = 160;
+    constexpr u32 kMaxStreamImportName = 96;
+    struct StreamImportList
+    {
+        u32 count = 0;
+        char names[kMaxStreamImports][kMaxStreamImportName]{};
+    };
+    struct ScopedImportList
+    {
+        StreamImportList* ptr;
+        ~ScopedImportList()
+        {
+            if (ptr != nullptr)
+                mm::KFree(ptr);
+        }
+    };
+    ScopedImportList stream_imports_guard{nullptr};
+    if (streaming && has_imports)
+    {
+        stream_imports_guard.ptr = static_cast<StreamImportList*>(mm::KMalloc(sizeof(StreamImportList)));
+        if (stream_imports_guard.ptr == nullptr)
+        {
+            AddressSpaceRelease(as);
+            return 0;
+        }
+        stream_imports_guard.ptr->count = 0;
+        auto collect_cb = [](const char* dll_name, void* raw_ctx) -> bool
+        {
+            auto* list = static_cast<StreamImportList*>(raw_ctx);
+            if (list == nullptr || dll_name == nullptr || list->count >= kMaxStreamImports)
+                return false;
+            for (u32 idx = 0; idx < list->count; ++idx)
+            {
+                if (detail::DllNameStemEqCi(list->names[idx], dll_name))
+                    return true;
+            }
+            u32 w = 0;
+            while (dll_name[w] != '\0' && w + 1 < kMaxStreamImportName)
+            {
+                list->names[list->count][w] = dll_name[w];
+                ++w;
+            }
+            list->names[list->count][w] = '\0';
+            ++list->count;
+            return true;
+        };
+        (void)PeStreamEnumImportDlls(*stream_src, pe_bytes, pe_len, collect_cb, stream_imports_guard.ptr);
+    }
+
+    auto exe_imports_or_alias = [&](const char* canonical_target) -> bool
+    {
+        if (canonical_target == nullptr)
+            return false;
+        if (!streaming)
+            return PeImportsDllOrAlias(pe_bytes, pe_len, canonical_target);
+        const StreamImportList* list = stream_imports_guard.ptr;
+        if (list == nullptr)
+            return false;
+        for (u32 idx = 0; idx < list->count; ++idx)
+        {
+            const char* imp = list->names[idx];
+            if (detail::DllNameStemEqCi(imp, canonical_target))
+                return true;
+            const char* aliased = CanonicalizeDllAlias(imp);
+            if (aliased != nullptr && aliased != imp && detail::DllNameStemEqCi(aliased, canonical_target))
+                return true;
+            const char* apiset_host = nullptr;
+            if (::duetos::loader::ApiSetResolveStatic(imp, &apiset_host) && apiset_host != nullptr &&
+                detail::DllNameStemEqCi(apiset_host, canonical_target))
+            {
+                return true;
+            }
+        }
+        return false;
+    };
 
     // Pre-load the per-spawn DLL set into
     // `as` BEFORE PeLoad runs so ResolveImports can consult
@@ -1428,9 +1509,7 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             bool directly_imported = false;
             if (!is_steam && emulator_pe_report && !active_set[i].essential)
             {
-                directly_imported =
-                    PeImportsDll(pe_bytes, pe_len, active_set[i].name) ||
-                    (ci_eq(active_set[i].name, "secur32.dll") && PeImportsDll(pe_bytes, pe_len, "sspicli.dll"));
+                directly_imported = exe_imports_or_alias(active_set[i].name);
             }
             if (!ShouldPreloadCuratedEntryBeforeSxs(active_set[i].name, active_set[i].essential, emulator_pe_report,
                                                     steam_shim_preferred, directly_imported))
@@ -1634,7 +1713,30 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         }
         if (sxs_src.valid && has_imports && preloaded_count < kPreloadSlotCap)
         {
-            const u32 n = ::duetos::loader::SxsResolveImports(sxs_src, pe_bytes, pe_len, as, dll_set, /*depth=*/0);
+            u32 n = 0;
+            if (!streaming)
+            {
+                n = ::duetos::loader::SxsResolveImports(sxs_src, pe_bytes, pe_len, as, dll_set, /*depth=*/0);
+            }
+            else if (stream_imports_guard.ptr != nullptr)
+            {
+                const StreamImportList* list = stream_imports_guard.ptr;
+                for (u32 idx = 0; idx < list->count && preloaded_count < kPreloadSlotCap; ++idx)
+                {
+                    const u64 before = preloaded_count;
+                    const u64 base = ::duetos::loader::SxsLoadNamed(sxs_src, list->names[idx], as, dll_set);
+                    if (base != 0 && preloaded_count > before)
+                    {
+                        ++n;
+                        const DllImage& loaded_img = preloaded_dlls[before];
+                        if (loaded_img.file != nullptr && loaded_img.file_len > 0)
+                        {
+                            n += ::duetos::loader::SxsResolveImports(sxs_src, loaded_img.file, loaded_img.file_len, as,
+                                                                     dll_set, /*depth=*/1);
+                        }
+                    }
+                }
+            }
             arch::SerialLineGuard guard;
             SerialWrite("[ring3] side-by-side scan dir=\"");
             SerialWrite(sxs_src.dir);
@@ -1679,14 +1781,14 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
             }
             if (already)
                 continue;
-            const bool imported_by_exe = is_steam && PeImportsDll(pe_bytes, pe_len, active_set[i].name);
+            const bool imported_by_exe = is_steam && exe_imports_or_alias(active_set[i].name);
             bool imported_by_sxs = false;
             if (!imported_by_exe && sxs_loaded_any)
             {
                 for (u64 j = pre_sxs_count; j < sxs_end; ++j)
                 {
                     if (preloaded_dlls[j].file != nullptr && preloaded_dlls[j].file_len > 0 &&
-                        PeImportsDll(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
+                        PeImportsDllOrAlias(preloaded_dlls[j].file, preloaded_dlls[j].file_len, active_set[i].name))
                     {
                         imported_by_sxs = true;
                         break;
@@ -1765,7 +1867,10 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
 
     const DllImage* dll_array = preloaded_count > 0 ? preloaded_dlls : nullptr;
     spawn_trace("dll-preloaded");
-    const PeLoadResult r = PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline);
+    const PeLoadResult r =
+        streaming
+            ? PeLoadStream(*stream_src, pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline)
+            : PeLoad(pe_bytes, pe_len, as, name, aslr_delta, dll_array, preloaded_count, cmdline);
     spawn_trace("pe-loaded");
     if (!r.ok)
     {
@@ -1865,12 +1970,13 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
     // before app-compat existed."
     duetos::core::compat::ApplySidecar(proc, root, name);
     // Parse the RT_MANIFEST resource from the raw PE bytes (still
-    // in kernel memory). Extracts requested execution level, DPI
-    // awareness, long-path awareness, and SxS dependency names.
-    // No-op when the PE has no resource directory or no RT_MANIFEST
-    // entry — the default ManifestInfo is all-zero (AsInvoker,
+    // in kernel memory). In streaming mode only the <= 64 KiB header
+    // prefix is buffered, so leave the default ManifestInfo (AsInvoker,
     // DPI-unaware, no SxS deps).
-    proc->manifest = duetos::core::ParseManifestFromPe(pe_bytes, pe_len);
+    if (!streaming)
+    {
+        proc->manifest = duetos::core::ParseManifestFromPe(pe_bytes, pe_len);
+    }
     // Per-process Win32 heap. Only initialised for PEs that
     // actually imported anything — a freestanding PE like
     // /bin/hello.exe doesn't call HeapAlloc and shouldn't burn
@@ -1946,6 +2052,138 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
         return 0;
     if (out_primary_tid != nullptr)
         *out_primary_tid = stack_context.primary_tid;
+    return pid;
+}
+
+} // namespace
+
+u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
+                u64 frame_budget, u64 tick_budget)
+{
+    return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, caps);
+}
+
+u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
+                u64 frame_budget, u64 tick_budget, CapSet cap_ceiling)
+{
+    return SpawnPeFile(name, pe_bytes, pe_len, caps, root, frame_budget, tick_budget, cap_ceiling,
+                       /*origin_volume=*/0, /*origin_path=*/nullptr);
+}
+
+u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, const fs::RamfsNode* root,
+                u64 frame_budget, u64 tick_budget, CapSet cap_ceiling, u32 origin_volume, const char* origin_path,
+                SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
+{
+    return SpawnPeCommon(name, pe_bytes, pe_len, /*stream_src=*/nullptr, caps, root, frame_budget, tick_budget,
+                         cap_ceiling, origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+}
+
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+                     const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
+                     SpawnPrepareCallback prepare, void* prepare_context, const char* cmdline, u64* out_primary_tid)
+{
+    namespace fat = fs::fat32;
+    if (name == nullptr || origin_path == nullptr || origin_path[0] == '\0' || root == nullptr)
+        return 0;
+
+    const fat::Volume* vol = fat::Fat32Volume(origin_volume);
+    if (vol == nullptr)
+        return 0;
+
+    fat::DirEntry entry{};
+    if (!fat::Fat32LookupPath(vol, origin_path, &entry))
+        return 0;
+    if ((entry.attributes & 0x10) != 0)
+        return 0; // directory
+
+    const u64 file_bytes = entry.size_bytes;
+    if (file_bytes == 0 || file_bytes > kSpawnPeMaxFileBytes)
+    {
+        KLOG_WARN_AV(LogArea::Loader, "proc/spawn", "FAT32 PE size out of bounds", file_bytes);
+        return 0;
+    }
+
+    // Small/medium PEs (<= 16 MiB): prefer in-RAM read so PeReport and
+    // RT_MANIFEST parsing stay active; transparently fall back to streaming
+    // if kheap is pressured.
+    if (!ShouldStreamPeFromFat32(file_bytes))
+    {
+        auto* buf = static_cast<u8*>(mm::KMalloc(file_bytes));
+        if (buf != nullptr)
+        {
+            const i64 got = fat::Fat32ReadFile(vol, &entry, buf, file_bytes);
+            if (got == static_cast<i64>(file_bytes))
+            {
+                const u64 pid = SpawnPeCommon(name, buf, file_bytes, /*stream_src=*/nullptr, caps, root, frame_budget,
+                                              tick_budget, cap_ceiling, origin_volume, origin_path, prepare,
+                                              prepare_context, cmdline, out_primary_tid);
+                mm::KFree(buf);
+                return pid;
+            }
+            mm::KFree(buf);
+            // A short read on a small file indicates an underlying storage/FAT
+            // error rather than kheap pressure; fail closed instead of streaming
+            // a torn file.
+            return 0;
+        }
+        // KMalloc OOM under heap pressure -> fall through to streaming path.
+    }
+
+    // Streaming path (> 16 MiB, or KMalloc fallback): read only the PE header
+    // prefix (<= 64 KiB) and stream sections directly from FAT32 into mapped
+    // user frames via Fat32ReadFileStream (<320 KiB peak kheap).
+    const u64 hdr_len = (file_bytes < kPeStreamHeaderMaxBytes) ? file_bytes : kPeStreamHeaderMaxBytes;
+    auto* hdr_buf = static_cast<u8*>(mm::KMalloc(hdr_len));
+    if (hdr_buf == nullptr)
+        return 0;
+
+    const i64 hdr_got = fat::Fat32ReadAt(vol, &entry, 0, hdr_buf, hdr_len);
+    if (hdr_got != static_cast<i64>(hdr_len))
+    {
+        mm::KFree(hdr_buf);
+        return 0;
+    }
+
+    struct Fat32StreamCtx
+    {
+        const fat::Volume* vol;
+        fat::DirEntry entry;
+    };
+    Fat32StreamCtx fctx{vol, entry};
+
+    PeByteSource src{};
+    src.file_len = file_bytes;
+    src.ctx = &fctx;
+    src.read_at = [](void* raw_ctx, u64 offset, void* dst, u64 len) -> bool
+    {
+        const auto* c = static_cast<const Fat32StreamCtx*>(raw_ctx);
+        if (c == nullptr || c->vol == nullptr || dst == nullptr)
+            return false;
+        if (len == 0)
+            return true;
+        const i64 n = fat::Fat32ReadAt(c->vol, &c->entry, offset, dst, len);
+        return n == static_cast<i64>(len);
+    };
+    src.stream_file = [](void* raw_ctx, bool (*cb)(const u8* data, u64 len, void* cb_ctx), void* cb_ctx) -> bool
+    {
+        const auto* c = static_cast<const Fat32StreamCtx*>(raw_ctx);
+        if (c == nullptr || c->vol == nullptr || cb == nullptr)
+            return false;
+        return fat::Fat32ReadFileStream(c->vol, &c->entry, cb, cb_ctx);
+    };
+
+    {
+        arch::SerialLineGuard guard;
+        arch::SerialWrite("[ring3] pe stream-spawn name=\"");
+        arch::SerialWrite(name);
+        arch::SerialWrite("\" file_bytes=");
+        arch::SerialWriteHex(file_bytes);
+        arch::SerialWrite("\n");
+    }
+
+    const u64 pid = SpawnPeCommon(name, hdr_buf, hdr_len, &src, caps, root, frame_budget, tick_budget, cap_ceiling,
+                                  origin_volume, origin_path, prepare, prepare_context, cmdline, out_primary_tid);
+    mm::KFree(hdr_buf);
     return pid;
 }
 

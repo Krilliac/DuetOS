@@ -11,7 +11,7 @@
  * surfaces each one as an extra Start-menu item so a user can
  * add launchers without rebuilding the kernel.
  *
- * Manifest format (line-oriented ASCII, ≤ 256 bytes):
+ * Manifest format (line-oriented ASCII, ≤ 512 bytes):
  *   name=My Calculator       ; display label (≤ 30 chars)
  *
  *   ; pick exactly ONE of:
@@ -19,16 +19,20 @@
  *   kind=pe path=APPS/foo.exe  ; FAT32 path under APPS/ (single-line or multi-line)
  *   kind=elf path=APPS/bar
  *
+ *   ; optional (for kind=pe / kind=elf):
+ *   args=-opengl -windowed   ; printable ASCII arguments (≤ 127 chars)
+ *
  * Recognised targets: calculator, notes, files, clock, settings,
  * gfxdemo, taskmanager, logview, imageview, about, help, browser,
  * calendar, sysmon, hexview, charmap, terminal. Unknown targets are
  * skipped (manifest ignored entirely; logged once).
  *
- * `kind=pe` / `kind=elf` invoke `SpawnPeFile` / `SpawnElfFile` on
- * the bytes read from the validated `APPS/` FAT32 path using
- * `CapSetUserLaunch()` and `RamfsSandboxRoot()` (see `menu_dispatch.cpp`).
+ * `kind=pe` / `kind=elf` invoke `SpawnPeFromFat32` / `SpawnElfFile` on
+ * the validated `APPS/` FAT32 path using `CapSetUserLaunch()` and
+ * `RamfsSandboxRoot()` (see `menu_dispatch.cpp`).
  * Paths containing traversal (`..`), backslashes, control characters,
- * leading slashes, or targets outside `APPS/` are rejected.
+ * leading slashes, or targets outside `APPS/` are rejected. `args=`
+ * containing control characters is likewise rejected.
  *
  * Action-id range: kStartMenuAppsActionBase + slot. Resolution
  * goes through StartMenuAppsResolveLaunch(action, *out_kind, ...).
@@ -73,6 +77,13 @@ bool StartMenuAppsResolve(u32 action_id, ThemeRole* out);
 /// next StartMenuAppsScan). Returns false on out-of-band ids
 /// or unfilled slots.
 bool StartMenuAppsResolveLaunch(u32 action_id, ShortcutKind* out_kind, ThemeRole* out_role, const char** out_path);
+
+/// Extended action-id resolver returning the shortcut's display label and
+/// optional `args=` string alongside kind/role/path. All out pointers are
+/// optional (`nullptr` ignored) and borrow the slot's static buffers until
+/// the next `StartMenuAppsScan`.
+bool StartMenuAppsResolveLaunchEx(u32 action_id, ShortcutKind* out_kind, ThemeRole* out_role, const char** out_path,
+                                  const char** out_label, const char** out_args);
 
 /// Boot self-test. Builds a synthetic manifest in memory,
 /// parses it, asserts the resulting role matches. Skipped if

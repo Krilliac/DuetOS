@@ -1666,3 +1666,173 @@ __declspec(dllexport) INT WSAPoll(WSAPOLLFD64* fdArray, DWORD fds, INT timeout)
         elapsed_ms += step;
     }
 }
+
+/* --- Wave 5 Winsock2 ordinal & async/extended helpers (UnityPlayer / Godot4) --- */
+
+__declspec(dllexport) void* gethostbyaddr(const char* addr, INT len, INT type)
+{
+    (void)addr;
+    (void)len;
+    (void)type;
+    g_wsa_last_error = WSAHOST_NOT_FOUND;
+    return (void*)0;
+}
+
+static struct
+{
+    char* p_name;
+    char** p_aliases;
+    short p_proto;
+} g_protoent;
+static char g_proto_tcp[] = "tcp";
+static char g_proto_udp[] = "udp";
+static char* g_proto_aliases[1] = {(char*)0};
+
+__declspec(dllexport) void* getprotobyname(const char* name)
+{
+    if (!name)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return (void*)0;
+    }
+    g_protoent.p_aliases = g_proto_aliases;
+    if ((name[0] == 'u' || name[0] == 'U') && (name[1] == 'd' || name[1] == 'D') &&
+        (name[2] == 'p' || name[2] == 'P') && name[3] == '\0')
+    {
+        g_protoent.p_name = g_proto_udp;
+        g_protoent.p_proto = 17;
+        return &g_protoent;
+    }
+    g_protoent.p_name = g_proto_tcp;
+    g_protoent.p_proto = 6;
+    return &g_protoent;
+}
+
+__declspec(dllexport) void* getprotobynumber(INT proto)
+{
+    g_protoent.p_aliases = g_proto_aliases;
+    g_protoent.p_name = (proto == 17) ? g_proto_udp : g_proto_tcp;
+    g_protoent.p_proto = (short)proto;
+    return &g_protoent;
+}
+
+__declspec(dllexport) void* getservbyname(const char* name, const char* proto)
+{
+    (void)name;
+    (void)proto;
+    g_wsa_last_error = WSAHOST_NOT_FOUND;
+    return (void*)0;
+}
+
+__declspec(dllexport) void* getservbyport(INT port, const char* proto)
+{
+    (void)port;
+    (void)proto;
+    g_wsa_last_error = WSAHOST_NOT_FOUND;
+    return (void*)0;
+}
+
+__declspec(dllexport) void* WSAAsyncGetHostByName(void* hWnd, unsigned int wMsg, const char* name, char* buf,
+                                                  INT buflen)
+{
+    (void)hWnd;
+    (void)wMsg;
+    (void)name;
+    (void)buf;
+    (void)buflen;
+    g_wsa_last_error = WSAHOST_NOT_FOUND;
+    return (void*)0;
+}
+
+__declspec(dllexport) INT WSACancelAsyncRequest(void* hAsyncTaskHandle)
+{
+    (void)hAsyncTaskHandle;
+    return 0;
+}
+
+__declspec(dllexport) SOCKET WSASocketA(INT af, INT type, INT protocol, void* lpProtocolInfo, unsigned int g,
+                                        DWORD dwFlags)
+{
+    (void)lpProtocolInfo;
+    (void)g;
+    (void)dwFlags;
+    return socket(af, type, protocol);
+}
+
+__declspec(dllexport) SOCKET WSASocketW(INT af, INT type, INT protocol, void* lpProtocolInfo, unsigned int g,
+                                        DWORD dwFlags)
+{
+    (void)lpProtocolInfo;
+    (void)g;
+    (void)dwFlags;
+    return socket(af, type, protocol);
+}
+
+__declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferCount, DWORD* lpNumberOfBytesRecvd,
+                                      DWORD* lpFlags, void* lpFrom, INT* lpFromlen, void* lpOverlapped,
+                                      void* lpCompletionRoutine)
+{
+    (void)lpOverlapped;
+    (void)lpCompletionRoutine;
+    if (lpNumberOfBytesRecvd)
+        *lpNumberOfBytesRecvd = 0;
+    if (!lpBuffers || dwBufferCount == 0)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    struct
+    {
+        unsigned long len;
+        char* buf;
+    }* bufs = lpBuffers;
+    INT flags = lpFlags ? (INT)*lpFlags : 0;
+    INT n = recvfrom(s, bufs[0].buf, (INT)bufs[0].len, flags, lpFrom, lpFromlen);
+    if (n == SOCKET_ERROR)
+        return SOCKET_ERROR;
+    if (lpNumberOfBytesRecvd)
+        *lpNumberOfBytesRecvd = (DWORD)n;
+    return 0;
+}
+
+__declspec(dllexport) INT WSASendDisconnect(SOCKET s, void* lpOutboundDisconnectData)
+{
+    (void)lpOutboundDisconnectData;
+    return shutdown(s, 1 /* SD_SEND */);
+}
+
+__declspec(dllexport) INT WSAConnect(SOCKET s, const void* name, INT namelen, void* lpCallerData, void* lpCalleeData,
+                                     void* lpSQOS, void* lpGQOS)
+{
+    (void)lpCallerData;
+    (void)lpCalleeData;
+    (void)lpSQOS;
+    (void)lpGQOS;
+    return connect(s, name, namelen);
+}
+
+__declspec(dllexport) INT GetAddrInfoExW(const unsigned short* pName, const unsigned short* pServiceName,
+                                         DWORD dwNameSpace, void* lpNspId, const void* hints, void** ppResult,
+                                         void* timeout, void* lpOverlapped, void* lpCompletionRoutine,
+                                         void** lpNameHandle)
+{
+    (void)dwNameSpace;
+    (void)lpNspId;
+    (void)timeout;
+    (void)lpOverlapped;
+    (void)lpCompletionRoutine;
+    if (lpNameHandle)
+        *lpNameHandle = (void*)0;
+    return GetAddrInfoW(pName, pServiceName, hints, ppResult);
+}
+
+__declspec(dllexport) void FreeAddrInfoExW(void* pAddrInfoEx)
+{
+    FreeAddrInfoW(pAddrInfoEx);
+}
+
+__declspec(dllexport) INT GetAddrInfoExCancel(void** lpHandle)
+{
+    (void)lpHandle;
+    return 0;
+}

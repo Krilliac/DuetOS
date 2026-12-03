@@ -8,6 +8,7 @@ EXPORTS
     wglGetCurrentDC
     wglShareLists
     wglSwapBuffers
+    wglSwapLayerBuffers
     wglGetProcAddress
     glClearColor
     glClear
@@ -21,12 +22,17 @@ EXPORTS
     glVertex3f
     glColor3f
     glColor4f
+    glColor4fv
     glTexCoord2f
     glDrawArrays
+    glDrawElements
     glGenTextures
     glBindTexture
     glDeleteTextures
     glTexImage2D
+    glTexSubImage2D
+    glCopyTexImage2D
+    glCopyTexSubImage2D
     glTexParameteri
     glGetString
     glGetError
@@ -37,6 +43,7 @@ EXPORTS
     glFinish
     glMatrixMode
     glLoadIdentity
+    glLoadMatrixf
     glPushMatrix
     glPopMatrix
     glOrtho
@@ -46,7 +53,39 @@ EXPORTS
     glRotatef
     glBlendFunc
     glDepthFunc
+    glDepthMask
+    glDepthRange
+    glColorMask
     glCullFace
     glFrontFace
     glPixelStorei
     glReadPixels
+    glVertexPointer
+    glColorPointer
+    glTexCoordPointer
+    glNormalPointer
+    glEnableClientState
+    glDisableClientState
+    glAlphaFunc
+    glClipPlane
+    glColorMaterial
+    glFogf
+    glFogfv
+    glFogi
+    glHint
+    glLightModelfv
+    glLightModeli
+    glLightf
+    glLightfv
+    glLineWidth
+    glPointSize
+    glMaterialf
+    glMaterialfv
+    glPolygonMode
+    glPolygonOffset
+    glTexEnvf
+    glTexEnvfv
+    glTexEnvi
+    glTexEnviv
+    glTexGenfv
+    glTexGeni

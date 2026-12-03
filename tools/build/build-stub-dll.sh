@@ -97,6 +97,9 @@ case "${DLL_NAME}" in
     d3dcompiler_47) SYMBOL_NAME=kBinD3dcompiler47DllBytes ;;
     mmdevapi)  SYMBOL_NAME=kBinMmdevapiDllBytes ;;
     dnsapi)    SYMBOL_NAME=kBinDnsapiDllBytes ;;
+    shcore)    SYMBOL_NAME=kBinShcoreDllBytes ;;
+    avrt)      SYMBOL_NAME=kBinAvrtDllBytes ;;
+    uiautomationcore) SYMBOL_NAME=kBinUiautomationcoreDllBytes ;;
     *)         ;; # leave whatever ${DLL_NAME^} produced
 esac
 

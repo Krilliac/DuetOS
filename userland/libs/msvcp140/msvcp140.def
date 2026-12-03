@@ -1,7 +1,8 @@
 ; msvcp140.def — export table for DuetOS's msvcp140.dll.
 ;
 ; Maps mangled C++ std:: names + plain-C MSVC concurrency primitives
-; (_Mtx_*, _Cnd_*, _Thrd_*, _Query_perf_*, _Xtime_*) to msvcp140.c.
+; (_Mtx_*, _Cnd_*, _Thrd_*, _Query_perf_*, _Xtime_*, _Strcoll, _Strxfrm)
+; to msvcp140.c.
 
 LIBRARY msvcp140.dll
 
@@ -14,6 +15,7 @@ EXPORTS
     ?_Xinvalid_argument@std@@YAXPEBD@Z            = msvcp_terminate
     ?_Xoverflow_error@std@@YAXPEBD@Z              = msvcp_terminate
     ?_Xruntime_error@std@@YAXPEBD@Z               = msvcp_terminate
+    ?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z = msvcp_terminate
     ?_Throw_C_error@std@@YAXH@Z                   = msvcp_terminate
     ?_Throw_Cpp_error@std@@YAXH@Z                 = msvcp_terminate
 
@@ -23,30 +25,200 @@ EXPORTS
     ?_Winerror_message@std@@YAKKPEADK@Z           = msvcp_return_zero
     ?uncaught_exception@std@@YA_NXZ               = msvcp_return_zero
     ?uncaught_exceptions@std@@YAHXZ               = msvcp_return_zero
+    ?_Random_device@std@@YAIXZ                    = msvcp_random_device
 
-    ; std::_Lockit ctor/dtor
+    ; _Crt_new_delete
+    ??2_Crt_new_delete@std@@SAPEAX_K@Z            = msvcp_crt_new
+    ??3_Crt_new_delete@std@@SAXPEAX@Z             = msvcp_crt_delete
+
+    ; exception_ptr runtime
+    ?__ExceptionPtrCreate@@YAXPEAX@Z              = msvcp_eptr_create
+    ?__ExceptionPtrDestroy@@YAXPEAX@Z             = msvcp_eptr_create
+    ?__ExceptionPtrCopy@@YAXPEAXPEBX@Z            = msvcp_eptr_copy
+    ?__ExceptionPtrAssign@@YAXPEAXPEBX@Z          = msvcp_eptr_copy
+    ?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z  = msvcp_eptr_create
+    ?__ExceptionPtrCurrentException@@YAXPEAX@Z    = msvcp_eptr_create
+    ?__ExceptionPtrRethrow@@YAXPEBX@Z             = msvcp_terminate
+    ?__ExceptionPtrToBool@@YA_NPEBX@Z             = msvcp_eptr_to_bool
+
+    ; std::_Lockit / std::_Locinfo / std::locale::facet
     ??0_Lockit@std@@QEAA@H@Z                      = msvcp_return_this
     ??1_Lockit@std@@QEAA@XZ                       = msvcp_void_nop
+    ??0_Locinfo@std@@QEAA@PEBD@Z                  = msvcp_return_this
+    ??1_Locinfo@std@@QEAA@XZ                      = msvcp_void_nop
+    ??0facet@locale@std@@IEAA@_K@Z                = msvcp_return_this
+    ??1facet@locale@std@@MEAA@XZ                  = msvcp_void_nop
+    ?_Incref@facet@locale@std@@UEAAXXZ            = msvcp_void_nop
+    ?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ = msvcp_return_zero
+    ?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z      = msvcp_locale_init
+    ?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ = msvcp_locale_getglobal
+    ?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z = msvcp_facet_getcat
+    ?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z = msvcp_facet_getcat
+    ?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z = msvcp_facet_getcat
+    ?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z = msvcp_facet_getcat
+    ?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ   = msvcp_loc_getcoll
+    ?_Getctype@_Locinfo@std@@QEBA?AU_Ctypevec@@XZ = msvcp_loc_getctype
+    ?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ     = msvcp_loc_getcvt
+    ?_Getfalse@_Locinfo@std@@QEBAPEBDXZ           = msvcp_loc_getfalse
+    ?_Gettrue@_Locinfo@std@@QEBAPEBDXZ            = msvcp_loc_gettrue
+    ?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ    = msvcp_loc_getlconv
+    ?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ          = msvcp_loc_w_getdays
+    ?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ        = msvcp_loc_w_getmonths
+    ?c_str@?$_Yarn@D@std@@QEBAPEBDXZ              = msvcp_yarn_cstr
+    ?is@?$ctype@D@std@@QEBA_NFD@Z                 = msvcp_ctype_is
+    ?tolower@?$ctype@D@std@@QEBADD@Z              = msvcp_ctype_tolower_ch
+    ?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z    = msvcp_ctype_tolower_range
+    ?widen@?$ctype@_W@std@@QEBA_WD@Z              = msvcp_ctype_w_widen
+    ?always_noconv@codecvt_base@std@@QEBA_NXZ     = msvcp_return_one
+    ?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z = msvcp_codecvt_a_conv
+    ?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z = msvcp_codecvt_a_conv
+    ?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z = msvcp_codecvt_w_in
+    ?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z = msvcp_codecvt_w_out
+    ?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z = msvcp_codecvt_unshift
+    ?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z = msvcp_codecvt_unshift
 
-    ; basic_streambuf::sputn / sputc
-    ?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z = msvcp_sputn
-    ?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z       = msvcp_return_zero
+    ; DATA exports (locale ids + std::cerr / std::cout)
+    ?_Id_cnt@id@locale@std@@0HA                   = g_msvcp_id_cnt DATA
+    ?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A = g_msvcp_id_codecvt_a DATA
+    ?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A = g_msvcp_id_codecvt_w DATA
+    ?id@?$collate@D@std@@2V0locale@2@A            = g_msvcp_id_collate_a DATA
+    ?id@?$ctype@D@std@@2V0locale@2@A              = g_msvcp_id_ctype_a DATA
+    ?id@?$ctype@_W@std@@2V0locale@2@A             = g_msvcp_id_ctype_w DATA
+    ?id@?$numpunct@D@std@@2V0locale@2@A           = g_msvcp_id_numpunct_a DATA
+    ?cerr@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A = g_msvcp_cerr DATA
+    ?cout@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A = g_msvcp_cout DATA
 
-    ; basic_ostream helpers -> return *this
-    ?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z    = msvcp_return_this
-    ?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ   = msvcp_return_this
-    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z      = msvcp_return_this
-    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z      = msvcp_return_this
-    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z = msvcp_return_this
+    ; _Fiopen
+    ?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z          = msvcp_fiopen_a
+    ?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z         = msvcp_fiopen_w
 
-    ; void-returning stream methods
-    ?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ         = msvcp_void_nop
-    ?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z       = msvcp_void_nop
+    ; basic_streambuf<char>
+    ??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ = msvcp_sb_a_ctor
+    ??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ = msvcp_sb_a_init0
+    ?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z = msvcp_sb_a_init6
+    ?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ = msvcp_void_nop
+    ?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ = msvcp_void_nop
+    ?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_eback
+    ?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_gptr
+    ?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_egptr
+    ?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_pbase
+    ?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_pptr
+    ?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ = msvcp_sb_a_epptr
+    ?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ = msvcp_sb_a_gnavail
+    ?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ = msvcp_sb_a_pnavail
+    ?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z = msvcp_sb_a_gbump
+    ?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z = msvcp_sb_a_pbump
+    ?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ = msvcp_sb_a_gninc
+    ?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ = msvcp_sb_a_gndec
+    ?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ = msvcp_sb_a_pninc
+    ?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z = msvcp_sb_a_setg
+    ?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z = msvcp_sb_a_setp2
+    ?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z = msvcp_sb_a_setp3
+    ?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z = msvcp_sb_a_sputn
+    ?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z = msvcp_sb_a_sputc
+    ?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ = msvcp_sb_a_sgetc
+    ?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ = msvcp_sb_a_sbumpc
+    ?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ = msvcp_sb_a_snextc
+    ?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ = msvcp_sb_a_uflow
+    ?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z = msvcp_sb_a_xsgetn
+    ?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z = msvcp_sb_a_xsputn
+    ?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ = msvcp_return_zero
+    ?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z = msvcp_return_this
+    ?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ = msvcp_return_zero
+    ?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z = msvcp_void_nop
+    ?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ = msvcp_getloc_sret
 
-    ; basic_ios::widen
-    ?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z            = msvcp_widen
+    ; basic_streambuf<wchar_t>
+    ??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ = msvcp_sb_w_ctor
+    ??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ?_Init@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXXZ = msvcp_sb_w_init0
+    ?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ = msvcp_void_nop
+    ?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ = msvcp_void_nop
+    ?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z = msvcp_sb_w_sputc
+    ?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z = msvcp_sb_w_sputn
+    ?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z = msvcp_sb_w_xsputn
+    ?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z = msvcp_return_zero
+    ?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ = msvcp_return_weof
+    ?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ = msvcp_return_zero
+    ?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z = msvcp_return_this
+    ?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ = msvcp_return_zero
+    ?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z = msvcp_void_nop
+    ?getloc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEBA?AVlocale@2@XZ = msvcp_getloc_sret
 
-    ; Real MSVC concurrency / threading / clock primitives
+    ; ios_base / basic_ios
+    ??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ = msvcp_ios_ctor
+    ??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ = msvcp_ios_ctor
+    ??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ = msvcp_ios_rdbuf
+    ?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ = msvcp_ios_tie
+    ?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ = msvcp_ios_fill
+    ?flags@ios_base@std@@QEBAHXZ = msvcp_ios_flags
+    ?width@ios_base@std@@QEBA_JXZ = msvcp_ios_width_get
+    ?width@ios_base@std@@QEAA_J_J@Z = msvcp_ios_width_set
+    ?precision@ios_base@std@@QEAA_J_J@Z = msvcp_ios_prec_set
+    ?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z = msvcp_ios_clear
+    ?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z = msvcp_ios_setstate
+    ?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z = msvcp_ios_setstate
+    ?good@ios_base@std@@QEBA_NXZ = msvcp_ios_good
+    ?eof@ios_base@std@@QEBA_NXZ = msvcp_ios_eof
+    ?fail@ios_base@std@@QEBA_NXZ = msvcp_ios_fail
+    ??7ios_base@std@@QEBA_NXZ = msvcp_ios_fail
+    ??Bios_base@std@@QEBA_NXZ = msvcp_ios_bool
+    ?getloc@ios_base@std@@QEBA?AVlocale@2@XZ = msvcp_getloc_sret
+    ?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z = msvcp_widen
+
+    ; basic_ostream / basic_istream / basic_iostream ctors & dtors
+    ??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z = msvcp_stream_ctor_sb
+    ??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z = msvcp_stream_ctor_sb
+    ??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z = msvcp_stream_ctor_sb
+    ??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z = msvcp_stream_ctor_sb
+    ??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z = msvcp_stream_ctor_sb
+    ??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ = msvcp_void_nop
+    ??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ = msvcp_void_nop
+
+    ; basic_ostream methods & inserters
+    ?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z = msvcp_os_put
+    ?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z = msvcp_os_write
+    ?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ = msvcp_return_this
+    ?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ = msvcp_return_this
+    ?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ = msvcp_void_nop
+    ?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ = msvcp_void_nop
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z = msvcp_os_ins_u16
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z = msvcp_os_ins_i32
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z = msvcp_os_ins_u32
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z = msvcp_os_ins_u32
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z = msvcp_os_ins_i64
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z = msvcp_os_ins_u64
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z = msvcp_os_ins_f32
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z = msvcp_os_ins_f64
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z = msvcp_os_ins_manip_os
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z = msvcp_os_ins_manip_ios
+    ??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z = msvcp_os_ins_sb
+    ??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@K@Z = msvcp_wos_ins_u32
+    ??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_K@Z = msvcp_wos_ins_u64
+    ??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z = msvcp_os_ins_manip_ios
+
+    ; basic_istream methods & extractors
+    ?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z = msvcp_is_ipfx
+    ?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ = msvcp_is_peek
+    ?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z = msvcp_is_read
+    ?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ = msvcp_is_tellg
+    ?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z = msvcp_is_seekg_off
+    ?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z = msvcp_is_seekg_pos
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z = msvcp_is_ext_i32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z = msvcp_is_ext_f32
+    ??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z = msvcp_is_ext_u64
+
+    ; iomanip
+    ?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z = msvcp_setw
+    ?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z = msvcp_setprecision
+
+    ; Real MSVC concurrency / threading / clock / collate primitives
     _Mtx_init
     _Mtx_init_in_situ
     _Mtx_destroy
@@ -85,11 +257,126 @@ EXPORTS
     xtime_get
     _Xtime_diff_to_millis
     _Xtime_diff_to_millis2
+    _Strcoll
+    _Strxfrm
 
-    ; Internal helpers (also exported so they resolve in the alias map)
+    ; Internal helpers (exported so check-dll-def-exports stays clean)
     msvcp_terminate
     msvcp_return_zero
+    msvcp_return_one
+    msvcp_return_eof
+    msvcp_return_weof
     msvcp_return_this
     msvcp_void_nop
     msvcp_widen
     msvcp_sputn
+    msvcp_crt_new
+    msvcp_crt_delete
+    msvcp_random_device
+    msvcp_sb_a_init0
+    msvcp_sb_a_init6
+    msvcp_sb_a_ctor
+    msvcp_sb_a_eback
+    msvcp_sb_a_gptr
+    msvcp_sb_a_egptr
+    msvcp_sb_a_pbase
+    msvcp_sb_a_pptr
+    msvcp_sb_a_epptr
+    msvcp_sb_a_gnavail
+    msvcp_sb_a_pnavail
+    msvcp_sb_a_gbump
+    msvcp_sb_a_pbump
+    msvcp_sb_a_gninc
+    msvcp_sb_a_gndec
+    msvcp_sb_a_pninc
+    msvcp_sb_a_setg
+    msvcp_sb_a_setp2
+    msvcp_sb_a_setp3
+    msvcp_sb_a_sputc
+    msvcp_sb_a_xsputn
+    msvcp_sb_a_sputn
+    msvcp_sb_a_sgetc
+    msvcp_sb_a_uflow
+    msvcp_sb_a_sbumpc
+    msvcp_sb_a_snextc
+    msvcp_sb_a_xsgetn
+    msvcp_sb_w_init0
+    msvcp_sb_w_ctor
+    msvcp_sb_w_sputc
+    msvcp_sb_w_xsputn
+    msvcp_sb_w_sputn
+    msvcp_ios_ctor
+    msvcp_stream_ctor_sb
+    msvcp_ios_rdbuf
+    msvcp_ios_tie
+    msvcp_ios_fill
+    msvcp_ios_flags
+    msvcp_ios_width_get
+    msvcp_ios_width_set
+    msvcp_ios_prec_set
+    msvcp_ios_clear
+    msvcp_ios_setstate
+    msvcp_ios_good
+    msvcp_ios_eof
+    msvcp_ios_fail
+    msvcp_ios_bool
+    msvcp_os_write
+    msvcp_os_put
+    msvcp_os_ins_u16
+    msvcp_os_ins_i32
+    msvcp_os_ins_u32
+    msvcp_os_ins_i64
+    msvcp_os_ins_u64
+    msvcp_os_ins_f64
+    msvcp_os_ins_f32
+    msvcp_os_ins_manip_os
+    msvcp_os_ins_manip_ios
+    msvcp_os_ins_sb
+    msvcp_wos_ins_u32
+    msvcp_wos_ins_u64
+    msvcp_is_ipfx
+    msvcp_is_peek
+    msvcp_is_read
+    msvcp_is_ext_i32
+    msvcp_is_ext_u64
+    msvcp_is_ext_f32
+    msvcp_is_tellg
+    msvcp_is_seekg_off
+    msvcp_is_seekg_pos
+    msvcp_setw
+    msvcp_setprecision
+    msvcp_fiopen_a
+    msvcp_fiopen_w
+    msvcp_locale_init
+    msvcp_locale_getglobal
+    msvcp_getloc_sret
+    msvcp_facet_getcat
+    msvcp_loc_getcoll
+    msvcp_loc_getcvt
+    msvcp_loc_getctype
+    msvcp_loc_getfalse
+    msvcp_loc_gettrue
+    msvcp_yarn_cstr
+    msvcp_loc_w_getdays
+    msvcp_loc_w_getmonths
+    msvcp_loc_getlconv
+    msvcp_ctype_is
+    msvcp_ctype_tolower_ch
+    msvcp_ctype_tolower_range
+    msvcp_ctype_w_widen
+    msvcp_codecvt_a_conv
+    msvcp_codecvt_w_in
+    msvcp_codecvt_w_out
+    msvcp_codecvt_unshift
+    msvcp_eptr_create
+    msvcp_eptr_copy
+    msvcp_eptr_to_bool
+    g_msvcp_id_cnt DATA
+    g_msvcp_id_codecvt_a DATA
+    g_msvcp_id_codecvt_w DATA
+    g_msvcp_id_collate_a DATA
+    g_msvcp_id_ctype_a DATA
+    g_msvcp_id_ctype_w DATA
+    g_msvcp_id_numpunct_a DATA
+    g_msvcp_cerr DATA
+    g_msvcp_cout DATA

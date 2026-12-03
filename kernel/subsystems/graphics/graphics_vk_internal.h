@@ -46,14 +46,16 @@ namespace duetos::subsystems::graphics::internal
 // Capacity is sized for the canonical self-test path plus a
 // comfortable headroom; this is a v0 ICD, not a benchmark.
 
-inline constexpr u32 kPoolCapacity = 32;
+inline constexpr u32 kPoolCapacity = 256;
+inline constexpr u32 kPoolBitmapWords = (kPoolCapacity + 63u) / 64u;
+static_assert(kPoolCapacity <= kPoolBitmapWords * 64u, "kPoolBitmapWords must cover kPoolCapacity");
 
 struct Pool
 {
     u32 live = 0;
     u32 created = 0;
     u32 destroyed = 0;
-    u32 used_bitmap = 0; // bit N = slot N live
+    u64 used_bitmap[kPoolBitmapWords] = {}; // bit (slot & 63) of word (slot >> 6) = slot live
     u64 owner_pid[kPoolCapacity] = {};
 };
 
@@ -61,10 +63,11 @@ inline bool PoolAlloc(Pool& p, u32* slot_out, u64 owner_pid = 0)
 {
     for (u32 i = 0; i < kPoolCapacity; ++i)
     {
-        const u32 bit = 1u << i;
-        if ((p.used_bitmap & bit) == 0u)
+        const u32 word = i >> 6;
+        const u64 bit = 1ULL << (i & 63u);
+        if ((p.used_bitmap[word] & bit) == 0ULL)
         {
-            p.used_bitmap |= bit;
+            p.used_bitmap[word] |= bit;
             p.owner_pid[i] = owner_pid;
             ++p.live;
             ++p.created;
@@ -79,10 +82,11 @@ inline bool PoolFree(Pool& p, u32 slot)
 {
     if (slot >= kPoolCapacity)
         return false;
-    const u32 bit = 1u << slot;
-    if ((p.used_bitmap & bit) == 0u)
+    const u32 word = slot >> 6;
+    const u64 bit = 1ULL << (slot & 63u);
+    if ((p.used_bitmap[word] & bit) == 0ULL)
         return false;
-    p.used_bitmap &= ~bit;
+    p.used_bitmap[word] &= ~bit;
     p.owner_pid[slot] = 0;
     --p.live;
     ++p.destroyed;
@@ -93,7 +97,7 @@ inline bool PoolIsLive(const Pool& p, u32 slot)
 {
     if (slot >= kPoolCapacity)
         return false;
-    return (p.used_bitmap & (1u << slot)) != 0u;
+    return (p.used_bitmap[slot >> 6] & (1ULL << (slot & 63u))) != 0ULL;
 }
 
 inline bool PoolIsLiveForCaller(const Pool& p, u32 slot, u64 caller_pid)
@@ -365,7 +369,8 @@ struct CmdRecord
     VkDescriptorSet descriptor_set; // first set on the BindDescriptorSets op
 };
 
-inline constexpr u32 kCmdTapeCapacity = 32;
+inline constexpr u32 kCmdTapeInitialCapacity = 32;
+inline constexpr u32 kCmdTapeCapacity = 1024;
 
 enum class CbState : u8
 {
@@ -379,7 +384,9 @@ struct CmdBufferRecord
     CbState state;
     bool is_secondary;
     u32 op_count;
-    CmdRecord ops[kCmdTapeCapacity];
+    u32 op_capacity;
+    u64 generation; // bumped on alloc/free/reap so AppendOp unlock/relock detects slot reuse
+    CmdRecord* ops; // KMalloc-backed growable tape (kCmdTapeInitialCapacity .. kCmdTapeCapacity)
 };
 
 /// Per-pipeline record. Today only tracks the bound shade

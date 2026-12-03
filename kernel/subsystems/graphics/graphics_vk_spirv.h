@@ -102,10 +102,10 @@ enum class StorageClass : u8
     PushConstant = 9,
 };
 
-// Per-type record. Compact — the type table is fixed-size at
-// `kMaxIds`. For composite types (Vector, Matrix, Array, Struct,
-// Pointer, Function) the row holds component types as id refs
-// into the same table.
+// Per-type record. Compact — the type table is densely indexed via
+// `Program::id_to_index` and bounded by `kMaxTypes`. For composite
+// types (Vector, Matrix, Array, Struct, Pointer, Function) the row
+// holds component types as id refs into the id table.
 struct TypeRecord
 {
     TypeKind kind;
@@ -208,16 +208,18 @@ struct EntryPointRecord
     u32 local_size_z;
 };
 
-// Fixed-size capacity for the parser. SPIR-V modules from a
-// glslangValidator pass of a trivial shader top out around
-// ~200 ids and ~150 instructions; we round up.
-inline constexpr u32 kMaxIds = 512;
-inline constexpr u32 kMaxInstructions = 1024;
-inline constexpr u32 kMaxBasicBlocks = 64;
-inline constexpr u32 kMaxFunctions = 16;
+// Fixed-size capacity for the parser. Sized for real 3D game-engine
+// PBR/lighting SPIR-V shaders (Raylib / SparkEngine / Unity / Godot
+// glslang/DXC output) while keeping Program compact via dense type
+// indexing (`kMaxTypes`).
+inline constexpr u32 kMaxIds = 2048;
+inline constexpr u32 kMaxTypes = 256;
+inline constexpr u32 kMaxInstructions = 4096;
+inline constexpr u32 kMaxBasicBlocks = 256;
+inline constexpr u32 kMaxFunctions = 32;
 inline constexpr u32 kMaxEntryPoints = 4;
-inline constexpr u32 kMaxConstants = 128;
-inline constexpr u32 kMaxVariables = 64;
+inline constexpr u32 kMaxConstants = 512;
+inline constexpr u32 kMaxVariables = 128;
 inline constexpr u32 kMaxStorageBytes = 4096; // per storage-class backing buffer
 
 // Per-storage-class heap. Variables get assigned an offset at
@@ -245,7 +247,7 @@ struct Program
     IdKind id_kinds[kMaxIds];
     u32 id_to_index[kMaxIds]; // index into the matching table for the id's kind
 
-    TypeRecord types[kMaxIds];
+    TypeRecord types[kMaxTypes];
     ConstantRecord constants[kMaxConstants];
     VariableRecord variables[kMaxVariables];
     BasicBlockRecord blocks[kMaxBasicBlocks];

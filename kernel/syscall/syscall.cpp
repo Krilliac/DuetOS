@@ -4663,18 +4663,30 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const fs::RamfsNode* n = nullptr;
         if (!has_subdir)
         {
-            kpath[0] = '/';
-            kpath[1] = 'l';
-            kpath[2] = 'i';
-            kpath[3] = 'b';
-            kpath[4] = '/';
-            u64 p = 5;
-            for (u64 i = 0; kname[i] != '\0' && p < sizeof(kpath) - 1; ++i, ++p)
+            auto lookup_lib = [&](const char* leaf_name) -> const fs::RamfsNode*
             {
-                kpath[p] = kname[i];
+                kpath[0] = '/';
+                kpath[1] = 'l';
+                kpath[2] = 'i';
+                kpath[3] = 'b';
+                kpath[4] = '/';
+                u64 p = 5;
+                for (u64 i = 0; leaf_name[i] != '\0' && p < sizeof(kpath) - 1; ++i, ++p)
+                {
+                    kpath[p] = leaf_name[i];
+                }
+                kpath[p] = '\0';
+                return fs::VfsLookup(proc->root, kpath, sizeof(kpath));
+            };
+            n = lookup_lib(kname);
+            if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr || n->file_size == 0)
+            {
+                const char* canon = core::CanonicalizeDllAlias(kname);
+                if (canon != nullptr && canon != kname)
+                {
+                    n = lookup_lib(canon);
+                }
             }
-            kpath[p] = '\0';
-            n = fs::VfsLookup(proc->root, kpath, sizeof(kpath));
         }
         if (n == nullptr || n->type != fs::RamfsNodeType::kFile || n->file_bytes == nullptr || n->file_size == 0)
         {

@@ -82,8 +82,8 @@ using ::duetos::core::Sf32;
 using ::duetos::core::Sf32FromBits;
 using ::duetos::core::Sf32ToBits;
 
-constexpr u32 kStepBudget = 8192; // max instructions per ExecuteEntryPoint call
-constexpr u32 kSsaHeapBytes = 8192;
+constexpr u32 kStepBudget = 32768; // max instructions per ExecuteEntryPoint call
+constexpr u32 kSsaHeapBytes = 16384;
 // Max native recursion depth of OpFunctionCall. Real shader call
 // graphs are shallow; this only bounds a malicious self-/mutually-
 // recursive module so it can't overflow the kernel stack.
@@ -288,7 +288,10 @@ const TypeRecord* TypeOf(const Program* p, u32 type_id)
 {
     if (type_id == 0 || type_id >= kMaxIds || p->id_kinds[type_id] != IdKind::Type)
         return nullptr;
-    return &p->types[p->id_to_index[type_id]];
+    const u32 idx = p->id_to_index[type_id];
+    if (idx >= kMaxTypes)
+        return nullptr;
+    return &p->types[idx];
 }
 
 // Decompose any composite type into its scalar-component count
@@ -879,12 +882,8 @@ void DoAccessChain(ExecContext& ec, u32 type_id, u32 result_id, u32 base_ptr_id,
         return;
     }
     // Strip the outer Pointer.
-    if (cur_type_id < kMaxIds && p->id_kinds[cur_type_id] == IdKind::Type)
-    {
-        const TypeRecord& tr = p->types[p->id_to_index[cur_type_id]];
-        if (tr.kind == TypeKind::Pointer)
-            cur_type_id = tr.component_id;
-    }
+    if (const TypeRecord* tr = TypeOf(p, cur_type_id); tr != nullptr && tr->kind == TypeKind::Pointer)
+        cur_type_id = tr->component_id;
     for (u32 k = 0; k < idx_count; ++k)
     {
         const TypeRecord* ct = TypeOf(p, cur_type_id);
@@ -2077,12 +2076,10 @@ bool ExecuteEntryPoint(Program* prog, const char* name)
     if (f.bb_begin >= prog->block_count)
         return false;
 
-    // Allocate the per-invocation context on the kernel stack —
-    // ~70 KiB which is bigger than the typical 16 KiB kstack. To
-    // stay within the kstack, the SSA scalar / type_of arrays are
-    // sized to `kMaxIds` (512 * 8 bytes = 4 KiB each) and the heap
-    // adds 8 KiB. That's ~16 KiB total before the small misc
-    // counters — fits inside a 32 KiB kstack with room to spare.
+    // Keep the per-invocation ExecContext in static .bss rather than
+    // the 16 KiB kernel stack: at kMaxIds=2048 + kSsaHeapBytes=16384
+    // ExecContext is ~64 KiB, and the CPU rasterizer executes shaders
+    // serially one invocation at a time.
     static ExecContext ec_storage; // single-threaded interpreter; share storage to keep kstack lean
     ExecContext& ec = ec_storage;
     auto* bytes = reinterpret_cast<u8*>(&ec);

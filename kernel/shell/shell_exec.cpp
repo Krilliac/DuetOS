@@ -262,25 +262,32 @@ void CmdLinuxexec(u32 argc, char** argv)
     ConsoleWriteln(exec_path);
 }
 
-// PEEXEC <path> — the PE/.exe twin of LINUXEXEC. Reads a Windows
-// executable off FAT32 vol 0, validates it, and spawns it as a ring-3
-// Win32 process via SpawnPeFile (imports resolve against the preloaded
-// Win32 DLL set). This is the path for running EXTERNAL .exe files
-// staged onto the disk image — everything else runs build-time-embedded
-// blobs. Trusted caps (like the live-update PE path) so the program can
-// actually do console / file I/O.
+// PEEXEC <path> [args...] — the PE/.exe twin of LINUXEXEC. Validates and
+// spawns a Windows executable off FAT32 vol 0 via SpawnPeFromFat32 (buffering
+// <= 16 MiB in RAM or streaming > 16 MiB up to 512 MiB directly into user
+// frames). Preserves nested directory prefixes (e.g. /fat/GAMES/APP/FOO.EXE
+// or /disk/0/APPS/FOO.EXE -> GAMES/APP/FOO.EXE) so SxS DLLs resolve beside
+// the binary.
 void CmdPeexec(u32 argc, char** argv)
 {
     namespace fat = duetos::fs::fat32;
     if (argc < 2)
     {
-        ConsoleWriteln("PEEXEC: USAGE: PEEXEC PATH");
+        ConsoleWriteln("PEEXEC: USAGE: PEEXEC PATH [ARGS...]");
         return;
     }
     const char* path = argv[1];
+    // Strip only explicit mount prefixes (/fat/ or /disk/0/) or a single
+    // leading '/', preserving subdirectories so SxS DLL lookup finds the
+    // binary's real folder.
     if (const char* leaf = FatLeaf(path); leaf != nullptr && *leaf != '\0')
     {
         path = leaf;
+    }
+    else if (path[0] == '/' && path[1] == 'd' && path[2] == 'i' && path[3] == 's' && path[4] == 'k' && path[5] == '/' &&
+             path[6] == '0' && path[7] == '/' && path[8] != '\0')
+    {
+        path = path + 8;
     }
     else if (path[0] == '/')
     {
@@ -292,46 +299,48 @@ void CmdPeexec(u32 argc, char** argv)
         ConsoleWriteln("PEEXEC: FAT32 NOT MOUNTED");
         return;
     }
-    fat::DirEntry entry;
+    fat::DirEntry entry{};
     if (!fat::Fat32LookupPath(v, path, &entry))
     {
         ConsoleWrite("PEEXEC: NO SUCH FILE: ");
         ConsoleWriteln(path);
         return;
     }
-    if (entry.attributes & 0x10)
+    if ((entry.attributes & 0x10) != 0)
     {
         ConsoleWriteln("PEEXEC: PATH IS A DIRECTORY");
         return;
     }
-    // Real apps run from ~32 KB up to tens of MiB (e.g. Unreal/Unity
-    // game executables like VNGame.exe are ~24 MiB on disk). Size the
-    // read buffer to the dir entry and KMalloc it from the kheap (freed
-    // after SpawnPeFile copies the image), capped so a corrupt size
-    // can't try to allocate the whole heap.
-    constexpr u64 kPeExecMaxBytes = 64u << 20; // 64 MiB
-    if (entry.size_bytes == 0 || entry.size_bytes > kPeExecMaxBytes)
+    if (entry.size_bytes == 0 || entry.size_bytes > duetos::core::kSpawnPeMaxFileBytes)
     {
-        ConsoleWriteln("PEEXEC: FILE TOO LARGE (>64 MiB) OR EMPTY");
+        ConsoleWriteln("PEEXEC: FILE TOO LARGE (>512 MiB) OR EMPTY");
         return;
     }
-    u8* pe_buf = static_cast<u8*>(duetos::mm::KMalloc(entry.size_bytes));
-    if (pe_buf == nullptr)
+    // Header-only pre-validation (<= 64 KiB) so malformed non-PE files print
+    // a clear diagnostic without reading 150 MiB into kheap. Accept Ok,
+    // ImportsPresent, and TlsPresent — every real Win32 PE carries imports
+    // and/or static TLS.
+    const u64 hdr_len = (entry.size_bytes < duetos::core::kPeStreamHeaderMaxBytes)
+                            ? entry.size_bytes
+                            : duetos::core::kPeStreamHeaderMaxBytes;
+    u8* hdr_buf = static_cast<u8*>(duetos::mm::KMalloc(hdr_len));
+    if (hdr_buf == nullptr)
     {
-        ConsoleWriteln("PEEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
+        ConsoleWriteln("PEEXEC: OUT OF MEMORY ALLOCATING HEADER BUFFER");
         return;
     }
-    const i64 n = fat::Fat32ReadFile(v, &entry, pe_buf, entry.size_bytes);
-    if (n <= 0)
+    const i64 hdr_n = fat::Fat32ReadAt(v, &entry, 0, hdr_buf, hdr_len);
+    if (hdr_n != static_cast<i64>(hdr_len))
     {
-        duetos::mm::KFree(pe_buf);
+        duetos::mm::KFree(hdr_buf);
         ConsoleWriteln("PEEXEC: READ ERROR OR EMPTY");
         return;
     }
-    const auto st = duetos::core::PeValidate(pe_buf, static_cast<u64>(n));
-    if (st != duetos::core::PeStatus::Ok)
+    const auto st = duetos::core::PeStreamValidate(hdr_buf, hdr_len, entry.size_bytes);
+    duetos::mm::KFree(hdr_buf);
+    if (st != duetos::core::PeStatus::Ok && st != duetos::core::PeStatus::ImportsPresent &&
+        st != duetos::core::PeStatus::TlsPresent)
     {
-        duetos::mm::KFree(pe_buf);
         ConsoleWrite("PEEXEC: NOT A VALID PE: ");
         ConsoleWriteln(duetos::core::PeStatusName(st));
         return;
@@ -339,58 +348,42 @@ void CmdPeexec(u32 argc, char** argv)
     // SEC-008: PEEXEC runs an operator-chosen FAT32 .exe — an UNTRUSTED
     // binary. It must NOT inherit CapSetTrusted() (every bit, incl.
     // kCapDebug cross-proc VM r/w and kCapDiag = SYS_DIAG_FAULT_INJECT,
-    // a guest-reachable kernel panic). Grant a least-privilege set
-    // (SerialConsole + FsRead + SpawnThread only) into the SANDBOX
-    // namespace with sandbox-class budgets, matching the browser broker
-    // model (kernel/apps/browser/priv_exec.cpp::DeriveChildCaps).
-    duetos::core::CapSet caps = duetos::core::CapSetEmpty();
-    duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
-    duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
-    duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+    // a guest-reachable kernel panic). Grant the canonical least-privilege
+    // CapSetUserLaunch() (SerialConsole + FsRead + SpawnThread only) into the
+    // SANDBOX namespace.
+    const duetos::core::CapSet caps = duetos::core::CapSetUserLaunch();
 
     char cmdline_buf[384] = {0};
-    const char* opt_cmdline = nullptr;
-    if (argc > 2)
+    u32 cn = 0;
+    for (u32 ai = 1; ai < argc && cn < sizeof(cmdline_buf) - 1; ++ai)
     {
-        u32 cn = 0;
-        for (u32 ai = 1; ai < argc && cn < sizeof(cmdline_buf) - 1; ++ai)
+        if (ai > 1 && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = ' ';
+        const char* a = (ai == 1) ? path : argv[ai];
+        bool has_ws = false;
+        for (u32 k = 0; a[k] != '\0'; ++k)
         {
-            if (ai > 1 && cn < sizeof(cmdline_buf) - 1)
-                cmdline_buf[cn++] = ' ';
-            const char* a = (ai == 1) ? path : argv[ai];
-            bool has_ws = false;
-            for (u32 k = 0; a[k] != '\0'; ++k)
+            if (a[k] == ' ' || a[k] == '\t')
             {
-                if (a[k] == ' ' || a[k] == '\t')
-                {
-                    has_ws = true;
-                    break;
-                }
+                has_ws = true;
+                break;
             }
-            if (has_ws && cn < sizeof(cmdline_buf) - 1)
-                cmdline_buf[cn++] = '"';
-            for (u32 k = 0; a[k] != '\0' && cn < sizeof(cmdline_buf) - 1; ++k)
-                cmdline_buf[cn++] = a[k];
-            if (has_ws && cn < sizeof(cmdline_buf) - 1)
-                cmdline_buf[cn++] = '"';
         }
-        cmdline_buf[cn] = '\0';
-        opt_cmdline = cmdline_buf;
+        if (has_ws && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = '"';
+        for (u32 k = 0; a[k] != '\0' && cn < sizeof(cmdline_buf) - 1; ++k)
+            cmdline_buf[cn++] = a[k];
+        if (has_ws && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = '"';
     }
+    cmdline_buf[cn] = '\0';
 
-    // Pass the on-disk origin (volume 0, `path` reduced to its leaf
-    // above, so the search directory is the volume root) so a DLL
-    // shipped beside the .exe resolves. Disk-sourced DLLs go through
-    // the same security guard the .exe itself does.
-    const u64 pid = duetos::core::SpawnPeFile(path, pe_buf, static_cast<u64>(n), caps, duetos::fs::RamfsSandboxRoot(),
-                                              duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps,
-                                              /*origin_volume=*/0, path, nullptr, nullptr, opt_cmdline);
-    // SpawnPeFile copied the image into the child's address space; the
-    // read buffer is no longer needed.
-    duetos::mm::KFree(pe_buf);
+    const u64 pid = duetos::core::SpawnPeFromFat32(
+        path, /*origin_volume=*/0, path, caps, duetos::fs::RamfsSandboxRoot(), duetos::mm::kFrameBudgetTrusted,
+        duetos::core::kTickBudgetSandbox, caps, nullptr, nullptr, cmdline_buf);
     if (pid == 0)
     {
-        ConsoleWriteln("PEEXEC: SPAWNPEFILE FAILED (load/import-resolution error — see serial log)");
+        ConsoleWriteln("PEEXEC: SPAWNPEFROMFAT32 FAILED (load/import-resolution error — see serial log)");
         return;
     }
     ConsoleWrite("PEEXEC: SPAWNED PID=");

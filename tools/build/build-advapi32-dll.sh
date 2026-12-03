@@ -50,8 +50,15 @@ set +e
     /export:IsValidSid \
     /export:AllocateAndInitializeSid \
     /export:FreeSid \
+    /export:CryptAcquireContextA \
     /export:CryptAcquireContextW \
+    /export:CryptReleaseContext \
+    /export:CryptCreateHash \
+    /export:CryptHashData \
+    /export:CryptGetHashParam \
+    /export:CryptDestroyHash \
     /export:CryptGenRandom \
+    /export:GetCurrentHwProfileA \
     /export:GetFileSecurityW \
     /export:SetFileSecurityW \
     /export:IsTextUnicode \

@@ -1015,6 +1015,10 @@ void TestVkShaderPipelinePinRetentionAndZeroLeak()
     };
 
     submit_draw(pipe1);
+    // First command recording lazily allocates cb's growable heap command tape (1 KMalloc),
+    // retained across VkResetCommandBuffer/VkBeginCommandBuffer and freed in VkFreeCommandBuffers.
+    const int64_t cb_allocs = g_live_kmallocs.load(std::memory_order_relaxed) - (pre_shader_allocs + 4);
+    EXPECT_EQ(cb_allocs, 1);
     EXPECT_EQ(g_fixed_fn_fallback_draws.load(std::memory_order_relaxed), 0u);
     EXPECT_TRUE(g_fb_pixels_written.load(std::memory_order_relaxed) > 0u);
     // Center pixel painted by BuildConstColorFragShader (0.25, 0.5, 0.75, 1.0).
@@ -1029,7 +1033,7 @@ void TestVkShaderPipelinePinRetentionAndZeroLeak()
 
     // Destroy pipe1 (pipeline_pins: 2 -> 1): shaders STILL pinned & executable via pipe2!
     gfx::VkDestroyPipeline(dev, pipe1);
-    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + 4);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + cb_allocs + 4);
     EXPECT_NE(gfx::internal::ShaderProgram(vs), nullptr);
     EXPECT_NE(gfx::internal::ShaderProgram(fs), nullptr);
 
@@ -1041,17 +1045,17 @@ void TestVkShaderPipelinePinRetentionAndZeroLeak()
     gfx::VkDestroyPipeline(dev, pipe2);
     EXPECT_EQ(gfx::internal::ShaderProgram(vs), nullptr);
     EXPECT_EQ(gfx::internal::ShaderProgram(fs), nullptr);
-    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + cb_allocs);
 
     // Compute pipeline retention: destroy CS before VkCmdDispatch + VkQueueSubmit.
     gfx::VkShaderModule cs = 0;
     EXPECT_EQ(gfx::VkCreateShaderModule(dev, cs_words.data(), cs_words.size() * 4u, &cs), gfx::VkResult::Success);
-    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + 2);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + cb_allocs + 2);
     gfx::VkPipeline cpipe = 0;
     EXPECT_EQ(gfx::VkCreateComputePipeline(dev, layout, cs, &cpipe), gfx::VkResult::Success);
     gfx::VkDestroyShaderModule(dev, cs);
     EXPECT_NE(gfx::internal::ShaderProgram(cs), nullptr);
-    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + 2);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + cb_allocs + 2);
 
     const u32 exec_before = gfx::internal::g_spirv_entry_point_executions;
     EXPECT_EQ(gfx::VkResetCommandBuffer(cb), gfx::VkResult::Success);
@@ -1064,10 +1068,11 @@ void TestVkShaderPipelinePinRetentionAndZeroLeak()
 
     gfx::VkDestroyPipeline(dev, cpipe);
     EXPECT_EQ(gfx::internal::ShaderProgram(cs), nullptr);
-    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs + cb_allocs);
 
     // Clean up all handles and verify zero handle/memory leaks.
     EXPECT_EQ(gfx::VkFreeCommandBuffers(dev, cpool, 1u, &cb), gfx::VkResult::Success);
+    EXPECT_EQ(g_live_kmallocs.load(std::memory_order_relaxed), pre_shader_allocs);
     gfx::VkDestroyBuffer(dev, vb);
     gfx::VkFreeMemory(dev, vb_mem);
     gfx::VkDestroyFramebuffer(dev, fb);

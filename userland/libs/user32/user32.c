@@ -319,17 +319,68 @@ static int user32_strieq(const char* a, const char* b, unsigned cap)
     return 1;
 }
 
-/* Register (or update) a class record. Returns 1 on success. */
-static int user32_class_register(const char* name, WNDPROC proc)
+static void dlg_ensure_ctrl_classes(void);
+
+#define USER32_CLASS_ATOM_BASE 0xC000u
+
+static int user32_is_intatom(const void* p)
 {
-    if (!name)
+    unsigned long long v = (unsigned long long)p;
+    return v != 0ULL && v <= 0xFFFFULL;
+}
+
+static const char* user32_resolve_atom_name(unsigned long long atom)
+{
+    dlg_ensure_ctrl_classes();
+    if (atom >= (unsigned long long)USER32_CLASS_ATOM_BASE &&
+        atom < (unsigned long long)(USER32_CLASS_ATOM_BASE + USER32_CLASS_CAP))
+    {
+        unsigned idx = (unsigned)(atom - (unsigned long long)USER32_CLASS_ATOM_BASE);
+        if (s_classes[idx].in_use)
+            return s_classes[idx].name;
+    }
+    return (const char*)0;
+}
+
+static const char* user32_resolve_class_a(const char* cls)
+{
+    if (!cls)
+        return (const char*)0;
+    if (user32_is_intatom(cls))
+        return user32_resolve_atom_name((unsigned long long)cls);
+    return cls;
+}
+
+static void user32_resolve_class_w(const wchar_t16* cls, char* dst, unsigned cap)
+{
+    if (cap == 0)
+        return;
+    if (!cls)
+    {
+        dst[0] = '\0';
+        return;
+    }
+    if (user32_is_intatom(cls))
+    {
+        const char* resolved = user32_resolve_atom_name((unsigned long long)cls);
+        user32_strcpy_ascii(dst, cap, resolved ? resolved : "");
+        return;
+    }
+    win32_w_to_ascii(cls, dst, cap);
+}
+
+/* Register (or update) a class record. Returns unique per-slot Win32
+ * string atom (0xC000 + slot) on success, or 0 on failure. */
+static unsigned short user32_class_register(const char* name, WNDPROC proc)
+{
+    if (!name || user32_is_intatom(name))
         return 0;
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, 64))
         {
             s_classes[i].wndproc = proc;
-            return 1;
+            return (unsigned short)(USER32_CLASS_ATOM_BASE + i);
         }
     }
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
@@ -339,19 +390,23 @@ static int user32_class_register(const char* name, WNDPROC proc)
             user32_strcpy_ascii(s_classes[i].name, 64, name);
             s_classes[i].wndproc = proc;
             s_classes[i].in_use = 1;
-            return 1;
+            return (unsigned short)(USER32_CLASS_ATOM_BASE + i);
         }
     }
     return 0; /* table full */
 }
-
-static void dlg_ensure_ctrl_classes(void);
 
 static WNDPROC user32_class_lookup(const char* name)
 {
     if (!name)
         return 0;
     dlg_ensure_ctrl_classes();
+    if (user32_is_intatom(name))
+    {
+        name = user32_resolve_atom_name((unsigned long long)name);
+        if (!name)
+            return 0;
+    }
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, 64))
@@ -940,14 +995,15 @@ static BOOL user32_dispatch_create(HANDLE hwnd, const char* class_a, DWORD ex, c
 __declspec(dllexport) HANDLE CreateWindowExA(DWORD ex, const char* cls, const char* name, DWORD style, int x, int y,
                                              int w, int h, HANDLE parent, HANDLE menu, HANDLE hInst, void* param)
 {
+    const char* cls_name = user32_resolve_class_a(cls);
     if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
-        return user32_child_create(ex, cls, name, style, x, y, w, h, parent, menu, hInst, name, cls, param);
+        return user32_child_create(ex, cls_name, name, style, x, y, w, h, parent, menu, hInst, name, cls, param);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, name);
     if (!hwnd)
         return (HANDLE)0;
-    user32_install_wndproc(hwnd, cls);
+    user32_install_wndproc(hwnd, cls_name);
     user32_install_create_state(hwnd, style, ex, parent);
-    if (!user32_dispatch_create(hwnd, cls, ex, name, cls, style, x, y, w, h, parent, menu, hInst, param))
+    if (!user32_dispatch_create(hwnd, cls_name, ex, name, cls, style, x, y, w, h, parent, menu, hInst, param))
     {
         DestroyWindow(hwnd);
         return (HANDLE)0;
@@ -961,7 +1017,7 @@ __declspec(dllexport) HANDLE CreateWindowExW(DWORD ex, const wchar_t16* cls, con
     char title[WIN_TITLE_MAX];
     char class_a[WIN_TITLE_MAX];
     win32_w_to_ascii(name, title, WIN_TITLE_MAX);
-    win32_w_to_ascii(cls, class_a, WIN_TITLE_MAX);
+    user32_resolve_class_w(cls, class_a, WIN_TITLE_MAX);
     if ((style & 0x40000000u /* WS_CHILD */) != 0 && parent != (HANDLE)0)
         return user32_child_create(ex, class_a, title, style, x, y, w, h, parent, menu, hInst, name, cls, param);
     HANDLE hwnd = win32_create_window_core(x, y, w, h, title);
@@ -1515,9 +1571,9 @@ __declspec(dllexport) ATOM RegisterClassA(const void* wc)
     if (!wc)
         return 0;
     const struct user32_wndclass_a* c = (const struct user32_wndclass_a*)wc;
-    if (!c->lpszClassName)
+    if (!c->lpszClassName || user32_is_intatom(c->lpszClassName))
         return 0;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc) ? 1 : 0;
+    return (ATOM)user32_class_register(c->lpszClassName, c->lpfnWndProc);
 }
 __declspec(dllexport) ATOM RegisterClassW(const void* wc)
 {
@@ -1534,6 +1590,8 @@ __declspec(dllexport) ATOM RegisterClassW(const void* wc)
     if (!wc)
         return 0;
     const struct user32_wndclass_a* c = (const struct user32_wndclass_a*)wc;
+    if (user32_is_intatom(c->lpszClassName))
+        return 0;
     char flat[64];
     int fi = 0;
     if (c->lpszClassName != 0)
@@ -1559,16 +1617,16 @@ __declspec(dllexport) ATOM RegisterClassW(const void* wc)
         }
         flat[15] = '\0';
     }
-    return user32_class_register(flat, c->lpfnWndProc) ? 1 : 0;
+    return (ATOM)user32_class_register(flat, c->lpfnWndProc);
 }
 __declspec(dllexport) ATOM RegisterClassExA(const void* wcex)
 {
     if (!wcex)
         return 0;
     const struct user32_wndclassex_a* c = (const struct user32_wndclassex_a*)wcex;
-    if (!c->lpszClassName)
+    if (!c->lpszClassName || user32_is_intatom(c->lpszClassName))
         return 0;
-    return user32_class_register(c->lpszClassName, c->lpfnWndProc) ? 1 : 0;
+    return (ATOM)user32_class_register(c->lpszClassName, c->lpfnWndProc);
 }
 __declspec(dllexport) ATOM RegisterClassExW(const void* wcex)
 {
@@ -1579,6 +1637,22 @@ __declspec(dllexport) BOOL UnregisterClassA(const char* name, HANDLE hInst)
     (void)hInst;
     if (!name)
         return 0;
+    if (user32_is_intatom(name))
+    {
+        unsigned long long atom = (unsigned long long)name;
+        if (atom >= (unsigned long long)USER32_CLASS_ATOM_BASE &&
+            atom < (unsigned long long)(USER32_CLASS_ATOM_BASE + USER32_CLASS_CAP))
+        {
+            unsigned idx = (unsigned)(atom - (unsigned long long)USER32_CLASS_ATOM_BASE);
+            if (s_classes[idx].in_use)
+            {
+                s_classes[idx].in_use = 0;
+                s_classes[idx].wndproc = 0;
+                return 1;
+            }
+        }
+        return 0;
+    }
     for (unsigned i = 0; i < USER32_CLASS_CAP; ++i)
     {
         if (s_classes[i].in_use && user32_strieq(s_classes[i].name, name, 64))
@@ -1592,9 +1666,13 @@ __declspec(dllexport) BOOL UnregisterClassA(const char* name, HANDLE hInst)
 }
 __declspec(dllexport) BOOL UnregisterClassW(const wchar_t16* name, HANDLE hInst)
 {
-    (void)name;
-    (void)hInst;
-    return 1;
+    if (!name)
+        return 0;
+    if (user32_is_intatom(name))
+        return UnregisterClassA((const char*)name, hInst);
+    char flat[64];
+    win32_w_to_ascii(name, flat, (unsigned)sizeof(flat));
+    return UnregisterClassA(flat, hInst);
 }
 
 /* --- MessageBox --- */
@@ -6476,39 +6554,94 @@ __declspec(dllexport) BOOL GetMonitorInfoW(void* m, void* info)
     l[5] = 0;
     l[6] = 1024;
     l[7] = 768;
-    p[9] = 1;
+    p[9] = 1; /* MONITORINFOF_PRIMARY */
+    if (p[0] >= 104u)
+    {
+        wchar_t16* dev = (wchar_t16*)((unsigned char*)info + 40);
+        static const wchar_t16 kName[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0};
+        for (int j = 0; kName[j] != 0; ++j)
+            dev[j] = kName[j];
+        dev[12] = 0;
+    }
     return 1;
 }
 
 __declspec(dllexport) BOOL EnumDisplayDevicesW(const wchar_t16* dev, DWORD idx, void* info, DWORD flags)
 {
-    (void)dev;
     (void)flags;
-    if (info == (void*)0)
-        return 0;
-    if (idx > 0)
+    if (info == (void*)0 || idx > 0u)
         return 0;
     DWORD* p = (DWORD*)info;
-    if (p[0] < 4)
+    DWORD cb = p[0];
+    if (cb < 4u)
         return 0;
-    wchar_t16* name = (wchar_t16*)((unsigned char*)info + 4);
-    static const wchar_t16 kName[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0};
-    int j = 0;
-    while (kName[j] != 0)
+    unsigned char* raw = (unsigned char*)info;
+    /* DISPLAY_DEVICEW: cb(0), DeviceName[32](4), DeviceString[128](68),
+     * StateFlags(324), DeviceID[128](328), DeviceKey[128](584) [total 840]. */
+    DWORD clear_end = cb < 840u ? cb : 840u;
+    for (DWORD k = 4u; k < clear_end; ++k)
+        raw[k] = 0;
+    if (cb >= 68u)
     {
-        name[j] = kName[j];
-        ++j;
+        wchar_t16* name = (wchar_t16*)(raw + 4);
+        static const wchar_t16 kAdapter[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y', '1', 0};
+        static const wchar_t16 kMonitor[] = {'\\', '\\', '.', '\\', 'D', 'I', 'S', 'P', 'L', 'A', 'Y',
+                                             '1',  '\\', 'M', 'o',  'n', 'i', 't', 'o', 'r', '0', 0};
+        const wchar_t16* src = dev ? kMonitor : kAdapter;
+        int j = 0;
+        while (src[j] != 0 && j < 31)
+        {
+            name[j] = src[j];
+            ++j;
+        }
+        name[j] = 0;
     }
-    name[j] = 0;
+    if (cb >= 324u)
+    {
+        wchar_t16* desc = (wchar_t16*)(raw + 68);
+        static const wchar_t16 kAdapterDesc[] = {'D', 'u', 'e', 't', 'O', 'S', ' ', 'D',
+                                                 'i', 's', 'p', 'l', 'a', 'y', 0};
+        static const wchar_t16 kMonitorDesc[] = {'D', 'u', 'e', 't', 'O', 'S', ' ', 'M',
+                                                 'o', 'n', 'i', 't', 'o', 'r', 0};
+        const wchar_t16* dsrc = dev ? kMonitorDesc : kAdapterDesc;
+        int j = 0;
+        while (dsrc[j] != 0 && j < 127)
+        {
+            desc[j] = dsrc[j];
+            ++j;
+        }
+        desc[j] = 0;
+    }
+    if (cb >= 328u)
+    {
+        /* Adapter: ATTACHED_TO_DESKTOP (0x1) | PRIMARY_DEVICE (0x4) = 0x5.
+         * Monitor: DISPLAY_DEVICE_ACTIVE (0x1). */
+        *(DWORD*)(raw + 324) = dev ? 1u : 5u;
+    }
     return 1;
 }
 
 __declspec(dllexport) BOOL EnumDisplaySettingsW(const wchar_t16* dev, DWORD mode, void* dm)
 {
     (void)dev;
-    (void)mode;
     if (dm == (void*)0)
         return 0;
+    /* Support ENUM_CURRENT_SETTINGS (-1), ENUM_REGISTRY_SETTINGS (-2), and mode 0 only
+     * so mode-enumeration loops (mode = 0, 1, 2, ...) terminate cleanly. */
+    if (mode > 0u && mode < 0xFFFFFFFEu)
+        return 0;
+    /* DEVMODEW offsets: dmSize @68, dmFields @72, dmPosition @76,
+     * dmBitsPerPel @168, dmPelsWidth @172, dmPelsHeight @176,
+     * dmDisplayFlags @180, dmDisplayFrequency @184 (total sizeof == 220). */
+    unsigned char* b = (unsigned char*)dm;
+    *(DWORD*)(b + 72) = 0x005C0020u; /* DM_POSITION|DM_BITSPERPEL|DM_PELSWIDTH|DM_PELSHEIGHT|DM_DISPLAYFREQUENCY */
+    *(long*)(b + 76) = 0;
+    *(long*)(b + 80) = 0;
+    *(DWORD*)(b + 168) = 32u;
+    *(DWORD*)(b + 172) = 1024u;
+    *(DWORD*)(b + 176) = 768u;
+    *(DWORD*)(b + 180) = 0u;
+    *(DWORD*)(b + 184) = 60u;
     return 1;
 }
 
@@ -6603,38 +6736,33 @@ __declspec(dllexport) BOOL GetClassInfoW(void* hInst, const wchar_t16* class_nam
     (void)hInst;
     if (class_name == (const wchar_t16*)0 || wcw == (void*)0)
         return 0;
-    if (class_name[0] == 0)
-        return 0;
-    /* Flatten the wide name with low-byte strip — same convention
-     * RegisterClassW uses to populate s_classes, so a register +
-     * lookup pair against the same wide name canonicalises. */
     char flat[64];
-    int i = 0;
-    while (i < (int)sizeof(flat) - 1 && class_name[i] != 0)
-    {
-        flat[i] = (char)(class_name[i] & 0xFF);
-        ++i;
-    }
-    flat[i] = '\0';
+    user32_resolve_class_w(class_name, flat, (unsigned)sizeof(flat));
+    if (flat[0] == '\0')
+        return 0;
     WNDPROC proc = user32_class_lookup(flat);
     if (proc == 0)
         return 0;
-    /* Zero-fill the WNDCLASSW + copy the resolved WNDPROC. The
-     * struct is ~64 bytes (WNDCLASSEXW is ~80); zeroing 80 covers
-     * either form. The first slot is `style`; lpfnWndProc lives
-     * at offset 8 (after the 4-byte style + 4-byte alignment). */
+    /* WNDCLASSW is 72 bytes on x64; lpfnWndProc sits at offset 8. */
     unsigned char* b = (unsigned char*)wcw;
-    for (int j = 0; j < 80; ++j)
+    for (int j = 0; j < 72; ++j)
         b[j] = 0;
-    /* WNDCLASSW layout: { UINT style; WNDPROC lpfnWndProc; ... }.
-     * lpfnWndProc is at offset 8 on x64 (struct alignment). */
     *(WNDPROC*)(b + 8) = proc;
     return 1;
 }
 
 __declspec(dllexport) BOOL GetClassInfoExW(void* hInst, const wchar_t16* class_name, void* wcx)
 {
-    return GetClassInfoW(hInst, class_name, wcx);
+    if (!wcx)
+        return 0;
+    unsigned int saved_cb = *(unsigned int*)wcx;
+    if (!GetClassInfoW(hInst, class_name, wcx))
+        return 0;
+    unsigned char* b = (unsigned char*)wcx;
+    for (int j = 72; j < 80; ++j)
+        b[j] = 0;
+    *(unsigned int*)wcx = saved_cb ? saved_cb : 80u;
+    return 1;
 }
 
 /* CreateAcceleratorTableW — sentinel handle. */
@@ -8335,4 +8463,306 @@ __declspec(dllexport) BOOL GetScrollBarInfo(HANDLE hwnd, long idObject, void* ps
     if (!psbi)
         return 0;
     return 1;
+}
+
+/* --- Wave 5 engine/GLFW/Spark/Unity/WorldForge exports --- */
+
+__declspec(dllexport) BOOL SetProcessDpiAwarenessContext(HANDLE value)
+{
+    (void)value;
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetProcessDPIAware(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) BOOL IsProcessDPIAware(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) BOOL ChangeWindowMessageFilterEx(HANDLE hwnd, UINT message, DWORD action,
+                                                       void* pChangeFilterStruct)
+{
+    (void)hwnd;
+    (void)message;
+    (void)action;
+    (void)pChangeFilterStruct;
+    return 1;
+}
+
+__declspec(dllexport) BOOL EnableNonClientDpiScaling(HANDLE hwnd)
+{
+    (void)hwnd;
+    return 1;
+}
+
+__declspec(dllexport) int GetSystemMetricsForDpi(int nIndex, UINT dpi)
+{
+    (void)dpi;
+    return GetSystemMetrics(nIndex);
+}
+
+__declspec(dllexport) BOOL EnumDisplaySettingsExW(const wchar_t16* dev, DWORD mode, void* dm, DWORD flags)
+{
+    (void)flags;
+    return EnumDisplaySettingsW(dev, mode, dm);
+}
+
+__declspec(dllexport) long ChangeDisplaySettingsExW(const wchar_t16* dev, void* dm, HANDLE hwnd, DWORD flags,
+                                                    void* lParam)
+{
+    (void)dev;
+    (void)dm;
+    (void)hwnd;
+    (void)flags;
+    (void)lParam;
+    return 0; /* DISP_CHANGE_SUCCESSFUL */
+}
+
+__declspec(dllexport) HANDLE CreateIconIndirect(const void* piconinfo)
+{
+    if (!piconinfo)
+        return 0;
+    return (HANDLE)0x49434E01ULL;
+}
+
+__declspec(dllexport) BOOL FlashWindow(HANDLE hwnd, BOOL bInvert)
+{
+    (void)hwnd;
+    (void)bInvert;
+    return 0;
+}
+
+__declspec(dllexport) BOOL FlashWindowEx(const void* pfwi)
+{
+    (void)pfwi;
+    return 0;
+}
+
+__declspec(dllexport) BOOL GetLayeredWindowAttributes(HANDLE hwnd, DWORD* pcrKey, unsigned char* pbAlpha,
+                                                      DWORD* pdwFlags)
+{
+    (void)hwnd;
+    if (pcrKey)
+        *pcrKey = 0;
+    if (pbAlpha)
+        *pbAlpha = 255;
+    if (pdwFlags)
+        *pdwFlags = 2u; /* LWA_ALPHA */
+    return 1;
+}
+
+__declspec(dllexport) BOOL SetLayeredWindowAttributes(HANDLE hwnd, DWORD crKey, unsigned char bAlpha, DWORD dwFlags)
+{
+    (void)hwnd;
+    (void)crKey;
+    (void)bAlpha;
+    (void)dwFlags;
+    return 1;
+}
+
+__declspec(dllexport) long GetMessageTime(void)
+{
+    long long ns = 0;
+    __asm__ volatile("int $0x80" : "=a"(ns) : "a"((long long)18) /* SYS_NOW_NS */ : "memory");
+    return (long)(unsigned long)((unsigned long long)ns / 1000000ULL);
+}
+
+__declspec(dllexport) UINT GetRawInputDeviceInfoA(HANDLE hDevice, UINT uiCommand, void* pData, UINT* pcbSize)
+{
+    return GetRawInputDeviceInfoW(hDevice, uiCommand, pData, pcbSize);
+}
+
+__declspec(dllexport) UINT GetRawInputBuffer(void* pData, UINT* pcbSize, UINT cbSizeHeader)
+{
+    (void)pData;
+    (void)cbSizeHeader;
+    if (pcbSize)
+        *pcbSize = 0u;
+    return 0u;
+}
+
+__declspec(dllexport) BOOL IsWindowVisible(HANDLE hwnd)
+{
+    return IsWindow(hwnd);
+}
+
+__declspec(dllexport) BOOL IsWindowUnicode(HANDLE hwnd)
+{
+    return IsWindow(hwnd);
+}
+
+__declspec(dllexport) BOOL SetRect(int* lprc, int xLeft, int yTop, int xRight, int yBottom)
+{
+    if (!lprc)
+        return 0;
+    lprc[0] = xLeft;
+    lprc[1] = yTop;
+    lprc[2] = xRight;
+    lprc[3] = yBottom;
+    return 1;
+}
+
+__declspec(dllexport) BOOL IsClipboardFormatAvailable(UINT format)
+{
+    (void)format;
+    return 0;
+}
+
+__declspec(dllexport) HANDLE GetPropA(HANDLE hwnd, const char* lpString)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    if (((unsigned long long)lpString & ~0xFFFFULL) == 0ULL)
+        return GetPropW(hwnd, (const wchar_t16*)lpString);
+    wchar_t16 w[64];
+    int i = 0;
+    while (lpString[i] && i < 63)
+    {
+        w[i] = (wchar_t16)(unsigned char)lpString[i];
+        ++i;
+    }
+    w[i] = 0;
+    return GetPropW(hwnd, w);
+}
+
+__declspec(dllexport) BOOL SetPropA(HANDLE hwnd, const char* lpString, HANDLE hData)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    if (((unsigned long long)lpString & ~0xFFFFULL) == 0ULL)
+        return SetPropW(hwnd, (const wchar_t16*)lpString, hData);
+    wchar_t16 w[64];
+    int i = 0;
+    while (lpString[i] && i < 63)
+    {
+        w[i] = (wchar_t16)(unsigned char)lpString[i];
+        ++i;
+    }
+    w[i] = 0;
+    return SetPropW(hwnd, w, hData);
+}
+
+__declspec(dllexport) HANDLE RemovePropA(HANDLE hwnd, const char* lpString)
+{
+    if (!hwnd || !lpString)
+        return 0;
+    if (((unsigned long long)lpString & ~0xFFFFULL) == 0ULL)
+        return RemovePropW(hwnd, (const wchar_t16*)lpString);
+    wchar_t16 w[64];
+    int i = 0;
+    while (lpString[i] && i < 63)
+    {
+        w[i] = (wchar_t16)(unsigned char)lpString[i];
+        ++i;
+    }
+    w[i] = 0;
+    return RemovePropW(hwnd, w);
+}
+
+__declspec(dllexport) DWORD CharLowerBuffW(wchar_t16* lpsz, DWORD cchLength)
+{
+    if (!lpsz)
+        return 0;
+    for (DWORD i = 0; i < cchLength; ++i)
+    {
+        wchar_t16 c = lpsz[i];
+        if ((c >= 'A' && c <= 'Z') || (c >= 0x00C0 && c <= 0x00DE && c != 0x00D7))
+            lpsz[i] = (wchar_t16)(c + 32);
+    }
+    return cchLength;
+}
+
+__declspec(dllexport) int FillRect(HANDLE hdc, const int* lprc, HANDLE hbr)
+{
+    if (!hdc || !lprc)
+        return 0;
+    int w = lprc[2] - lprc[0];
+    int h = lprc[3] - lprc[1];
+    if (w <= 0 || h <= 0)
+        return 1;
+    unsigned long long hdc_v = (unsigned long long)hdc;
+    unsigned long long hwnd_v = hdc_v & ~0x47440000ULL;
+    DWORD colour = 0x00FFFFFFu;
+    unsigned long long br_v = (unsigned long long)hbr;
+    if (br_v > 0 && br_v <= 32)
+        colour = GetSysColor((int)(br_v - 1));
+    else if ((br_v & 0xFFFF000000000000ULL) == 0x0001000000000000ULL)
+        colour = (DWORD)(br_v & 0x00FFFFFFu);
+    if (hwnd_v != 0)
+    {
+        register long long r10 __asm__("r10") = (long long)w;
+        register long long r8 __asm__("r8") = (long long)h;
+        register long long r9 __asm__("r9") = (long long)(unsigned long long)colour;
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)USER32_SYS_GDI_FILL_RECT), "D"((long long)hwnd_v), "S"((long long)lprc[0]),
+                           "d"((long long)lprc[1]), "r"(r10), "r"(r8), "r"(r9)
+                         : "memory");
+        (void)rv;
+    }
+    return 1;
+}
+
+/* Pointer input stubs for modern UnityPlayer / Godot4 (no touch/pen hardware). */
+__declspec(dllexport) BOOL EnableMouseInPointer(BOOL fEnable)
+{
+    (void)fEnable;
+    return 0;
+}
+__declspec(dllexport) BOOL IsMouseInPointerEnabled(void)
+{
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerDevices(UINT* deviceCount, void* pointerDevices)
+{
+    (void)pointerDevices;
+    if (deviceCount)
+        *deviceCount = 0u;
+    return 1;
+}
+__declspec(dllexport) BOOL GetPointerType(UINT pointerId, UINT* pointerType)
+{
+    (void)pointerId;
+    if (pointerType)
+        *pointerType = 0u;
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerInfo(UINT pointerId, void* pointerInfo)
+{
+    (void)pointerId;
+    (void)pointerInfo;
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerTouchInfo(UINT pointerId, void* touchInfo)
+{
+    (void)pointerId;
+    (void)touchInfo;
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerTouchInfoHistory(UINT pointerId, UINT* entriesCount, void* touchInfo)
+{
+    (void)pointerId;
+    (void)touchInfo;
+    if (entriesCount)
+        *entriesCount = 0u;
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerPenInfo(UINT pointerId, void* penInfo)
+{
+    (void)pointerId;
+    (void)penInfo;
+    return 0;
+}
+__declspec(dllexport) BOOL GetPointerPenInfoHistory(UINT pointerId, UINT* entriesCount, void* penInfo)
+{
+    (void)pointerId;
+    (void)penInfo;
+    if (entriesCount)
+        *entriesCount = 0u;
+    return 0;
 }

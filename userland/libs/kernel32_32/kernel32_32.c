@@ -586,7 +586,13 @@ __declspec(dllexport) long __stdcall UnhandledExceptionFilter(void* info)
  * 64-bit kernel32 has always used 22.) */
 __declspec(dllexport) BOOL __stdcall CloseHandle(HANDLE hObject)
 {
-    duet_syscall1(22 /* SYS_FILE_CLOSE */, (unsigned)(unsigned long)hObject);
+    unsigned raw = (unsigned)(unsigned long)hObject;
+    if (raw >= 0xD04A0001u && raw < 0xD04A0011u)
+    {
+        k32_32_close_mapping(raw);
+        return 1;
+    }
+    duet_syscall1(22 /* SYS_FILE_CLOSE */, raw);
     /* Match the 64-bit kernel32 and the flat-stub contract: always
      * TRUE. The kernel handles unknown handles as a no-op, and Win32
      * callers routinely close pseudo-handles. */

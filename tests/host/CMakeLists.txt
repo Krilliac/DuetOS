@@ -2218,3 +2218,22 @@ target_include_directories(
         "${CMAKE_SOURCE_DIR}/../../userland/libs/steam_api"
 )
 target_link_libraries(test_jit_wx_steam_mui PRIVATE Threads::Threads)
+
+# Wave 5 game engines & native launchers: Godot `pck` section bounds,
+# streaming FAT32 PE threshold policy, canonical DLL alias table, `/APPS`
+# `.MNF` `args=` parsing & `StartMenuAppsResolveLaunchEx`, and SEC-008
+# launcher invariants.
+add_host_test(engine_loader_launchers)
+target_compile_definitions(
+    test_engine_loader_launchers
+    PRIVATE
+        DUETOS_HOST_TEST=1
+        DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../.."
+)
+target_sources(
+    test_engine_loader_launchers
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/video/start_menu_apps.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+target_link_libraries(test_engine_loader_launchers PRIVATE Threads::Threads)

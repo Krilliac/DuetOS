@@ -362,4 +362,37 @@ u64 SpawnPeFile(const char* name, const u8* pe_bytes, u64 pe_len, CapSet caps, c
                 SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr, const char* cmdline = nullptr,
                 u64* out_primary_tid = nullptr);
 
+/// Upper bound on FAT32 PE file size supported by `SpawnPeFromFat32` (512 MiB).
+/// Covers self-contained game engine binaries (e.g. 150 MiB Godot executables)
+/// while still rejecting corrupt/hostile directory sizes.
+inline constexpr u64 kSpawnPeMaxFileBytes = 512ULL * 1024 * 1024;
+
+/// Threshold above which `SpawnPeFromFat32` streams directly from FAT32 into
+/// user frames (<320 KiB peak kheap) rather than allocating a full-file
+/// `KMalloc` buffer. Files `<= 16 MiB` try in-RAM read first (preserving
+/// `PeReport` and `RT_MANIFEST` parsing) and transparently fall back to
+/// streaming on `KMalloc` OOM.
+inline constexpr u64 kSpawnPeStreamThresholdBytes = 16ULL * 1024 * 1024;
+
+/// Pure policy predicate: true iff a FAT32 PE of `file_bytes` should take the
+/// streaming loader path directly instead of full-file `KMalloc`.
+inline constexpr bool ShouldStreamPeFromFat32(u64 file_bytes)
+{
+    return file_bytes > kSpawnPeStreamThresholdBytes && file_bytes <= kSpawnPeMaxFileBytes;
+}
+
+/// Spawn a PE/COFF image directly from a FAT32 volume without requiring a
+/// full-file `KMalloc` buffer. Files `<= kSpawnPeStreamThresholdBytes` read
+/// into kheap (falling back to streaming on OOM); larger files up to
+/// `kSpawnPeMaxFileBytes` stream cluster-by-cluster directly into mapped user
+/// frames (`PeLoadStream`, <320 KiB peak kheap).
+///
+/// Records `(origin_volume, origin_path)` onto the child Process for SxS DLL
+/// resolution and `LoadLibraryW`, and enforces the caller's `caps`, `root`,
+/// `frame_budget`, `tick_budget`, and `cap_ceiling` verbatim.
+u64 SpawnPeFromFat32(const char* name, u32 origin_volume, const char* origin_path, CapSet caps,
+                     const fs::RamfsNode* root, u64 frame_budget, u64 tick_budget, CapSet cap_ceiling,
+                     SpawnPrepareCallback prepare = nullptr, void* prepare_context = nullptr,
+                     const char* cmdline = nullptr, u64* out_primary_tid = nullptr);
+
 } // namespace duetos::core

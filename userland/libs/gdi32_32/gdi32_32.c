@@ -1429,3 +1429,293 @@ __declspec(dllexport) BOOL __stdcall RestoreDC(HDC dc, int saved)
     s_save_count = dst;
     return 1;
 }
+
+/* ------------------------------------------------------------------
+ * Wave 5 WGL pixel format + gamma + region/viewport helpers (Wow.exe)
+ * ------------------------------------------------------------------ */
+
+#define GDI32_SYS_DLL_BASE_BY_NAME 172
+
+typedef struct
+{
+    unsigned short nSize;
+    unsigned short nVersion;
+    DWORD dwFlags;
+    unsigned char iPixelType;
+    unsigned char cColorBits;
+    unsigned char cRedBits;
+    unsigned char cRedShift;
+    unsigned char cGreenBits;
+    unsigned char cGreenShift;
+    unsigned char cBlueBits;
+    unsigned char cBlueShift;
+    unsigned char cAlphaBits;
+    unsigned char cAlphaShift;
+    unsigned char cAccumBits;
+    unsigned char cAccumRedBits;
+    unsigned char cAccumGreenBits;
+    unsigned char cAccumBlueBits;
+    unsigned char cAccumAlphaBits;
+    unsigned char cDepthBits;
+    unsigned char cStencilBits;
+    unsigned char cAuxBuffers;
+    unsigned char iLayerType;
+    unsigned char bReserved;
+    DWORD dwLayerMask;
+    DWORD dwVisibleMask;
+    DWORD dwDamageMask;
+} GDI32_PFD32;
+
+static struct
+{
+    unsigned key;
+    int fmt;
+} s_pfd32[16];
+static unsigned short s_gamma_ramp[3][256];
+static int s_gamma_inited = 0;
+static int s_vp_org_x = 0;
+static int s_vp_org_y = 0;
+
+static void gdi32_fill_pfd32(int idx, GDI32_PFD32* p)
+{
+    duet_gdi32_zero_bytes(p, (unsigned)sizeof(*p));
+    p->nSize = (unsigned short)sizeof(*p);
+    p->nVersion = 1;
+    p->dwFlags = 0x00000004u /* PFD_DRAW_TO_WINDOW */ | 0x00000020u /* PFD_SUPPORT_OPENGL */ |
+                 ((idx == 1) ? 0x00000001u /* PFD_DOUBLEBUFFER */ : 0u);
+    p->iPixelType = 0; /* PFD_TYPE_RGBA */
+    p->cColorBits = 32;
+    p->cRedBits = 8;
+    p->cRedShift = 16;
+    p->cGreenBits = 8;
+    p->cGreenShift = 8;
+    p->cBlueBits = 8;
+    p->cBlueShift = 0;
+    p->cAlphaBits = 8;
+    p->cAlphaShift = 24;
+    p->cDepthBits = 24;
+    p->cStencilBits = 8;
+}
+
+__declspec(dllexport) int __stdcall ChoosePixelFormat(HDC dc, const void* ppfd)
+{
+    (void)dc;
+    if (!ppfd)
+        return 1;
+    const GDI32_PFD32* p = (const GDI32_PFD32*)ppfd;
+    return (p->dwFlags & 1u) ? 1 : 2;
+}
+
+__declspec(dllexport) int __stdcall DescribePixelFormat(HDC dc, int iPixelFormat, UINT nBytes, void* ppfd)
+{
+    (void)dc;
+    if (!ppfd)
+        return 2;
+    if (iPixelFormat < 1 || iPixelFormat > 2 || nBytes < (UINT)sizeof(GDI32_PFD32))
+        return 0;
+    gdi32_fill_pfd32(iPixelFormat, (GDI32_PFD32*)ppfd);
+    return 2;
+}
+
+__declspec(dllexport) int __stdcall GetPixelFormat(HDC dc)
+{
+    unsigned key = gdi32_handle_u32(dc);
+    if (!key)
+        return 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (s_pfd32[i].key == key)
+            return s_pfd32[i].fmt;
+    }
+    return 0;
+}
+
+__declspec(dllexport) BOOL __stdcall SetPixelFormat(HDC dc, int format, const void* ppfd)
+{
+    (void)ppfd;
+    unsigned key = gdi32_handle_u32(dc);
+    if (!key || format < 1 || format > 2)
+        return 0;
+    int empty = -1;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (s_pfd32[i].key == key)
+        {
+            s_pfd32[i].fmt = format;
+            return 1;
+        }
+        if (empty < 0 && s_pfd32[i].key == 0u)
+            empty = i;
+    }
+    if (empty < 0)
+        empty = 0;
+    s_pfd32[empty].key = key;
+    s_pfd32[empty].fmt = format;
+    return 1;
+}
+
+typedef BOOL(__stdcall* gdi32_wgl_swap_fn)(HDC);
+static gdi32_wgl_swap_fn s_wgl_swap = (gdi32_wgl_swap_fn)0;
+
+static int gdi32_32_streq(const char* a, const char* b)
+{
+    while (*a && *b)
+    {
+        if (*a != *b)
+            return 0;
+        ++a;
+        ++b;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static void* gdi32_32_find_export(const unsigned char* base, const char* name)
+{
+    if (!base || base[0] != 'M' || base[1] != 'Z')
+        return (void*)0;
+    unsigned lfa = gdi32_rd32(base + 0x3Cu);
+    if (lfa < 0x40u || lfa > 0x1000u)
+        return (void*)0;
+    const unsigned char* opt = base + lfa + 24u;
+    unsigned magic = gdi32_rd16(opt);
+    unsigned dd_off = (magic == 0x10Bu) ? 96u : ((magic == 0x20Bu) ? 112u : 0u);
+    if (!dd_off)
+        return (void*)0;
+    unsigned exp_rva = gdi32_rd32(opt + dd_off);
+    if (!exp_rva)
+        return (void*)0;
+    const unsigned char* exp = base + exp_rva;
+    unsigned num = gdi32_rd32(exp + 24u);
+    unsigned fns = gdi32_rd32(exp + 28u);
+    unsigned nms = gdi32_rd32(exp + 32u);
+    unsigned ord = gdi32_rd32(exp + 36u);
+    for (unsigned i = 0; i < num && i < 4096u; ++i)
+    {
+        unsigned nr = gdi32_rd32(base + nms + i * 4u);
+        if (nr && gdi32_32_streq((const char*)(base + nr), name))
+        {
+            unsigned oi = gdi32_rd16(base + ord + i * 2u);
+            unsigned fr = gdi32_rd32(base + fns + oi * 4u);
+            if (fr)
+                return (void*)(base + fr);
+        }
+    }
+    return (void*)0;
+}
+
+__declspec(dllexport) BOOL __stdcall SwapBuffers(HDC dc)
+{
+    if (!s_wgl_swap)
+    {
+        static const char kDll[] = "opengl32.dll";
+        unsigned base = (unsigned)duet_syscall2(GDI32_SYS_DLL_BASE_BY_NAME, (unsigned)(unsigned long)kDll, 12u);
+        if (base != 0u)
+            s_wgl_swap =
+                (gdi32_wgl_swap_fn)gdi32_32_find_export((const unsigned char*)(unsigned long)base, "wglSwapBuffers");
+    }
+    if (s_wgl_swap)
+        return s_wgl_swap(dc);
+    return dc ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall GdiFlush(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) COLORREF __stdcall GetBkColor(HDC dc)
+{
+    (void)dc;
+    return s_bk_colour;
+}
+
+__declspec(dllexport) BOOL __stdcall GetDeviceGammaRamp(HDC dc, void* lpRamp)
+{
+    (void)dc;
+    if (!lpRamp)
+        return 0;
+    if (!s_gamma_inited)
+    {
+        for (int i = 0; i < 256; ++i)
+        {
+            unsigned short v = (unsigned short)(i * 257);
+            s_gamma_ramp[0][i] = v;
+            s_gamma_ramp[1][i] = v;
+            s_gamma_ramp[2][i] = v;
+        }
+        s_gamma_inited = 1;
+    }
+    unsigned short* dst = (unsigned short*)lpRamp;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 256; ++i)
+            dst[c * 256 + i] = s_gamma_ramp[c][i];
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall SetDeviceGammaRamp(HDC dc, const void* lpRamp)
+{
+    (void)dc;
+    if (!lpRamp)
+        return 0;
+    const unsigned short* src = (const unsigned short*)lpRamp;
+    for (int c = 0; c < 3; ++c)
+        for (int i = 0; i < 256; ++i)
+            s_gamma_ramp[c][i] = src[c * 256 + i];
+    s_gamma_inited = 1;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall GetTextExtentPoint32A(HDC dc, const char* str, int cnt, void* lpsz)
+{
+    (void)dc;
+    (void)str;
+    if (!lpsz)
+        return 0;
+    int* sz = (int*)lpsz;
+    sz[0] = (cnt > 0 ? cnt : 0) * 8;
+    sz[1] = 16;
+    return 1;
+}
+
+__declspec(dllexport) int __stdcall CombineRgn(void* hrgnDst, void* hrgnSrc1, void* hrgnSrc2, int iMode)
+{
+    (void)hrgnDst;
+    (void)hrgnSrc1;
+    (void)hrgnSrc2;
+    (void)iMode;
+    return 2; /* SIMPLEREGION */
+}
+
+__declspec(dllexport) int __stdcall SelectClipRgn(HDC dc, void* hrgn)
+{
+    (void)dc;
+    (void)hrgn;
+    return 2; /* SIMPLEREGION */
+}
+
+__declspec(dllexport) BOOL __stdcall FillRgn(HDC dc, void* hrgn, HBRUSH hbr)
+{
+    RECT rc = {0, 0, 0, 0};
+    if (!hrgn || GetRgnBox(hrgn, &rc) <= 1)
+        return 1;
+    return FillRect(dc, &rc, hbr) ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL __stdcall SetViewportOrgEx(HDC dc, int x, int y, void* lppt)
+{
+    (void)dc;
+    if (lppt)
+    {
+        POINT* pt = (POINT*)lppt;
+        pt->x = s_vp_org_x;
+        pt->y = s_vp_org_y;
+    }
+    s_vp_org_x = x;
+    s_vp_org_y = y;
+    return 1;
+}
+
+__declspec(dllexport) BOOL __stdcall OffsetViewportOrgEx(HDC dc, int x, int y, void* lppt)
+{
+    return SetViewportOrgEx(dc, s_vp_org_x + x, s_vp_org_y + y, lppt);
+}

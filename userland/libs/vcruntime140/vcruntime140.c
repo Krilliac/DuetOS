@@ -1089,3 +1089,211 @@ __declspec(dllexport) void _guard_xfg_check_icall(void* target)
 {
     (void)target;
 }
+
+/* ------------------------------------------------------------------
+ * Wave 5 RTTI, type_info, strstr, and __vcrt_* helpers
+ * (SparkGame.exe, Blank3D.dll, wforge-editor-app.exe)
+ * ------------------------------------------------------------------ */
+
+typedef struct
+{
+    const char* undecorated;
+    char decorated[1];
+} VcrtTypeInfoData;
+
+static int vcrt_strcmp(const char* a, const char* b)
+{
+    if (a == b)
+        return 0;
+    if (!a)
+        return -1;
+    if (!b)
+        return 1;
+    while (*a && *a == *b)
+    {
+        ++a;
+        ++b;
+    }
+    return (int)(unsigned char)*a - (int)(unsigned char)*b;
+}
+
+__declspec(dllexport) int __std_type_info_compare(const VcrtTypeInfoData* lhs, const VcrtTypeInfoData* rhs)
+{
+    if (lhs == rhs)
+        return 0;
+    if (!lhs)
+        return -1;
+    if (!rhs)
+        return 1;
+    return vcrt_strcmp(lhs->decorated + 1, rhs->decorated + 1);
+}
+
+__declspec(dllexport) size_t __std_type_info_hash(const VcrtTypeInfoData* data)
+{
+    if (!data)
+        return 0;
+    size_t h = 14695981039346656037ULL;
+    const unsigned char* p = (const unsigned char*)(data->decorated + 1);
+    while (*p)
+    {
+        h ^= (size_t)(*p++);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+__declspec(dllexport) const char* __std_type_info_name(VcrtTypeInfoData* data, void* head)
+{
+    (void)head;
+    if (!data)
+        return "";
+    return data->undecorated ? data->undecorated : (data->decorated + 1);
+}
+
+/* Real MSVC x64 RTTI dynamic_cast using CompleteObjectLocator ->
+ * ClassHierarchyDescriptor -> BaseClassArray -> TypeDescriptor name match. */
+typedef struct
+{
+    u32_ signature;
+    u32_ offset;
+    u32_ cd_offset;
+    u32_ p_type_desc;
+    u32_ p_class_desc;
+    u32_ p_self;
+} VcrtCompleteObjectLocator;
+
+typedef struct
+{
+    u32_ signature;
+    u32_ attributes;
+    u32_ num_base_classes;
+    u32_ p_base_class_array;
+} VcrtClassHierarchyDesc;
+
+typedef struct
+{
+    u32_ p_type_desc;
+    u32_ num_contained_bases;
+    i32_ mdisp;
+    i32_ pdisp;
+    i32_ vdisp;
+    u32_ attributes;
+} VcrtBaseClassDesc;
+
+__declspec(dllexport) void* __RTDynamicCast(void* inptr, long vf_delta, void* src_type, void* target_type,
+                                            int is_reference)
+{
+    (void)vf_delta;
+    (void)is_reference;
+    if (!inptr || !target_type)
+        return (void*)0;
+    if (src_type == target_type)
+        return inptr;
+    const char* want_name = ((const char*)target_type) + 16;
+    void* const* vtbl = *(void* const* const*)inptr;
+    if (!vtbl)
+        return (void*)0;
+    const VcrtCompleteObjectLocator* col = (const VcrtCompleteObjectLocator*)vtbl[-1];
+    if (!col || col->signature != 1u || col->p_self == 0u)
+        return (void*)0;
+    u64_ base = (u64_)col - (u64_)col->p_self;
+    char* complete_obj = (char*)inptr - (u64_)col->offset;
+    if (col->p_type_desc != 0u)
+    {
+        const char* own_name = (const char*)(base + col->p_type_desc + 16u);
+        if (vcrt_strcmp(own_name, want_name) == 0)
+            return complete_obj;
+    }
+    if (col->p_class_desc != 0u)
+    {
+        const VcrtClassHierarchyDesc* chd = (const VcrtClassHierarchyDesc*)(base + col->p_class_desc);
+        u32_ count = chd->num_base_classes;
+        if (count > 256u)
+            count = 256u;
+        if (chd->p_base_class_array != 0u)
+        {
+            const u32_* bca = (const u32_*)(base + chd->p_base_class_array);
+            for (u32_ i = 0; i < count; ++i)
+            {
+                if (bca[i] == 0u)
+                    continue;
+                const VcrtBaseClassDesc* bcd = (const VcrtBaseClassDesc*)(base + bca[i]);
+                if (bcd->p_type_desc == 0u)
+                    continue;
+                const char* cand_name = (const char*)(base + bcd->p_type_desc + 16u);
+                if (vcrt_strcmp(cand_name, want_name) == 0)
+                {
+                    if (bcd->pdisp < 0)
+                        return complete_obj + bcd->mdisp;
+                    return complete_obj;
+                }
+            }
+        }
+    }
+    return (void*)0;
+}
+
+__declspec(dllexport) const char* strstr(const char* haystack, const char* needle)
+{
+    if (!haystack || !needle)
+        return (const char*)0;
+    if (*needle == '\0')
+        return haystack;
+    for (; *haystack; ++haystack)
+    {
+        const char* h = haystack;
+        const char* n = needle;
+        while (*h && *n && *h == *n)
+        {
+            ++h;
+            ++n;
+        }
+        if (*n == '\0')
+            return haystack;
+    }
+    return (const char*)0;
+}
+
+__declspec(dllexport) void* __vcrt_GetModuleHandleW(const unsigned short* name)
+{
+    char narrow[128];
+    long long len = 0;
+    if (name)
+    {
+        while (name[len] && len < 127)
+        {
+            narrow[len] = (char)(name[len] & 0xFFu);
+            ++len;
+        }
+    }
+    narrow[len] = '\0';
+    long long rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)172) /* SYS_DLL_BASE_BY_NAME */, "D"((long long)(u64_)narrow), "S"(len)
+                     : "memory");
+    return (void*)(u64_)rv;
+}
+
+__declspec(dllexport) unsigned int __vcrt_GetModuleFileNameW(void* mod, unsigned short* buf, unsigned int sz)
+{
+    (void)mod;
+    static const char kMod[] = "C:\\app.exe";
+    if (!buf || sz == 0u)
+        return 0u;
+    unsigned int i = 0;
+    while (kMod[i] && i + 1u < sz)
+    {
+        buf[i] = (unsigned short)(unsigned char)kMod[i];
+        ++i;
+    }
+    buf[i] = 0;
+    return i;
+}
+
+__declspec(dllexport) void* __vcrt_LoadLibraryExW(const unsigned short* name, void* file, unsigned int flags)
+{
+    (void)file;
+    (void)flags;
+    return __vcrt_GetModuleHandleW(name);
+}

@@ -764,12 +764,12 @@ static long long msvcrt_sys_open_raw(const char* p, long long len)
 
 static long long msvcrt_open_or_create_path(const char* path, int want_create, int want_trunc, int want_append)
 {
-    char norm[256];
+    char norm[512];
     int rel = 0;
     long long n = msvcrt_norm_path(path, norm, (int)sizeof(norm), &rel);
     if (n <= 0)
         return -1;
-    char disk_path[272];
+    char disk_path[528];
     const char* create_path = norm;
     long long create_len = n;
     if (rel && n + 8 < (long long)sizeof(disk_path))
@@ -2806,4 +2806,494 @@ __declspec(dllexport) double pow(double x, double y)
 __declspec(dllexport) float powf(float x, float y)
 {
     return (float)pow((double)x, (double)y);
+}
+
+/* ------------------------------------------------------------------
+ * Godot 4 / MinGW msvcrt.dll extensions: wide file open (_wfsopen,
+ * _wfopen, _wfopen_s, freopen_s), CWD (_wchdir, _wgetcwd), stdio
+ * limits & wide char I/O, DATA globals (__initenv, _commode, _fmode,
+ * _timezone, _tzname), _fstat/_chsize, Win64 _setjmp/longjmp, format
+ * & time helpers (_vscprintf, _vsnprintf_s, _itoa_s, _memicmp,
+ * _gmtime64, wcsftime, strxfrm, wcsxfrm, iswctype, ceil).
+ * ------------------------------------------------------------------ */
+
+static void msvcrt_w_to_utf8(const wchar_t16* src, char* dst, size_t cap)
+{
+    if (!dst || cap == 0)
+        return;
+    size_t o = 0;
+    if (src)
+    {
+        for (size_t i = 0; src[i] != 0 && o + 1 < cap; ++i)
+        {
+            unsigned int ch = (unsigned int)src[i];
+            if (ch < 0x80u)
+            {
+                dst[o++] = (char)ch;
+            }
+            else if (ch < 0x800u && o + 2 < cap)
+            {
+                dst[o++] = (char)(0xC0u | (ch >> 6));
+                dst[o++] = (char)(0x80u | (ch & 0x3Fu));
+            }
+            else if (o + 3 < cap)
+            {
+                dst[o++] = (char)(0xE0u | (ch >> 12));
+                dst[o++] = (char)(0x80u | ((ch >> 6) & 0x3Fu));
+                dst[o++] = (char)(0x80u | (ch & 0x3Fu));
+            }
+            else
+            {
+                break;
+            }
+        }
+    }
+    dst[o] = '\0';
+}
+
+__declspec(dllexport) DUETOS_FILE* _wfopen(const wchar_t16* wpath, const wchar_t16* wmode)
+{
+    if (!wpath)
+        return (DUETOS_FILE*)0;
+    char apath[512];
+    char amode[32];
+    msvcrt_w_to_utf8(wpath, apath, sizeof(apath));
+    msvcrt_w_to_utf8(wmode, amode, sizeof(amode));
+    return fopen(apath, amode);
+}
+
+__declspec(dllexport) DUETOS_FILE* _wfsopen(const wchar_t16* filename, const wchar_t16* mode, int shflag)
+{
+    (void)shflag;
+    return _wfopen(filename, mode);
+}
+
+__declspec(dllexport) int _wfopen_s(DUETOS_FILE** pFile, const wchar_t16* filename, const wchar_t16* mode)
+{
+    if (!pFile)
+        return 22; /* EINVAL */
+    *pFile = _wfopen(filename, mode);
+    return *pFile ? 0 : 2; /* ENOENT */
+}
+
+__declspec(dllexport) int freopen_s(DUETOS_FILE** pFile, const char* path, const char* mode, DUETOS_FILE* stream)
+{
+    if (!pFile)
+        return 22;
+    if (stream && !iob_is_std(stream))
+        fclose(stream);
+    *pFile = fopen(path, mode);
+    return *pFile ? 0 : 2;
+}
+
+static wchar_t16 g_msvcrt_cwd_w[512] = {'X', ':', '\\', 0};
+
+__declspec(dllexport) int _wchdir(const wchar_t16* path)
+{
+    if (!path || !path[0])
+        return -1;
+    size_t i = 0;
+    while (path[i] && i + 1 < 512)
+    {
+        g_msvcrt_cwd_w[i] = (path[i] == '/') ? (wchar_t16)'\\' : path[i];
+        ++i;
+    }
+    g_msvcrt_cwd_w[i] = 0;
+    return 0;
+}
+
+__declspec(dllexport) wchar_t16* _wgetcwd(wchar_t16* buf, int maxlen)
+{
+    size_t len = wcslen(g_msvcrt_cwd_w);
+    if (!buf)
+    {
+        size_t alloc_chars = (maxlen > 0 && (size_t)maxlen > len + 1) ? (size_t)maxlen : (len + 1);
+        buf = (wchar_t16*)msvcrt_op_new(alloc_chars * sizeof(wchar_t16));
+        if (!buf)
+            return (wchar_t16*)0;
+        maxlen = (int)alloc_chars;
+    }
+    if (maxlen <= 0 || (size_t)maxlen <= len)
+        return (wchar_t16*)0;
+    for (size_t i = 0; i <= len; ++i)
+        buf[i] = g_msvcrt_cwd_w[i];
+    return buf;
+}
+
+static int g_msvcrt_maxstdio = 512;
+
+__declspec(dllexport) int _setmaxstdio(int newmax)
+{
+    if (newmax < 20 || newmax > 8192)
+        return -1;
+    g_msvcrt_maxstdio = newmax;
+    return g_msvcrt_maxstdio;
+}
+
+__declspec(dllexport) int _getmaxstdio(void)
+{
+    return g_msvcrt_maxstdio;
+}
+
+__declspec(dllexport) int _fstat(int fd, struct msvcrt_stat64i32* st)
+{
+    return _fstat64i32(fd, st);
+}
+
+__declspec(dllexport) int _chsize(int fd, long size)
+{
+    (void)size;
+    return fd < 0 ? -1 : 0;
+}
+
+__declspec(dllexport) int putchar(int c)
+{
+    return fputc(c, &__iob_func()[1]);
+}
+
+__declspec(dllexport) int fputwc(wchar_t16 wc, void* f)
+{
+    return fputc((int)(wc & 0xFFu), f) < 0 ? 0xFFFF : (int)wc;
+}
+
+__declspec(dllexport) int putwc(wchar_t16 wc, void* f)
+{
+    return fputwc(wc, f);
+}
+
+__declspec(dllexport) int getwc(void* f)
+{
+    int c = fgetc(f);
+    return c < 0 ? 0xFFFF : c;
+}
+
+__declspec(dllexport) int ungetwc(wchar_t16 wc, void* f)
+{
+    if (wc == 0xFFFFu)
+        return 0xFFFF;
+    return ungetc((int)(wc & 0xFFu), f) < 0 ? 0xFFFF : (int)wc;
+}
+
+/* DATA globals exported via /export:...,DATA */
+static char* g_msvcrt_empty_env[1] = {(char*)0};
+__declspec(dllexport) char** __initenv = g_msvcrt_empty_env;
+__declspec(dllexport) int _commode = 0;
+__declspec(dllexport) int _fmode = 0;
+__declspec(dllexport) long _timezone = 0;
+static char g_msvcrt_tz_utc[] = "UTC";
+static char g_msvcrt_tz_empty[] = "";
+__declspec(dllexport) char* _tzname[2] = {g_msvcrt_tz_utc, g_msvcrt_tz_empty};
+
+static int g_msvcrt_errno = 0;
+
+__declspec(dllexport) int* _errno(void)
+{
+    return &g_msvcrt_errno;
+}
+
+__declspec(dllexport) int ___mb_cur_max_func(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) int _getpid(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID */ : "memory");
+    return (int)rv;
+}
+
+__declspec(dllexport) void _amsg_exit(int rterrnum)
+{
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)0) /* SYS_EXIT */, "D"((long long)rterrnum)
+                     : "memory");
+    for (;;)
+    {
+    }
+}
+
+__declspec(dllexport) void _assert(const char* msg, const char* file, unsigned int line)
+{
+    (void)msg;
+    (void)file;
+    (void)line;
+}
+
+__declspec(dllexport) void _lock(int locknum)
+{
+    (void)locknum;
+}
+
+__declspec(dllexport) void _unlock(int locknum)
+{
+    (void)locknum;
+}
+
+__declspec(dllexport) int _set_error_mode(int mode)
+{
+    static int g_err_mode = 0;
+    if (mode != 3 /* _REPORT_ERRMODE */)
+        g_err_mode = mode;
+    return g_err_mode;
+}
+
+__declspec(dllexport) int _vscprintf(const char* fmt, va_list ap)
+{
+    if (!fmt)
+        return -1;
+    return msvcrt_vfmt((char*)0, 0, fmt, ap);
+}
+
+__declspec(dllexport) int _vsnprintf_s(char* buf, size_t size_of_buffer, size_t count, const char* fmt, va_list ap)
+{
+    if (!buf || size_of_buffer == 0 || !fmt)
+        return -1;
+    size_t lim = size_of_buffer;
+    if (count != (size_t)-1 && count + 1 < lim)
+        lim = count + 1;
+    int n = msvcrt_vfmt(buf, lim, fmt, ap);
+    if (n < 0 || (size_t)n >= lim)
+    {
+        buf[lim - 1] = '\0';
+        return -1;
+    }
+    return n;
+}
+
+__declspec(dllexport) int _itoa_s(int val, char* buf, size_t bufsz, int radix)
+{
+    if (!buf || bufsz == 0 || radix < 2 || radix > 36)
+        return 22; /* EINVAL */
+    char tmp[40];
+    size_t n = 0;
+    int neg = 0;
+    unsigned int u;
+    if (radix == 10 && val < 0)
+    {
+        neg = 1;
+        u = (unsigned int)(-(long long)val);
+    }
+    else
+    {
+        u = (unsigned int)val;
+    }
+    do
+    {
+        unsigned int d = u % (unsigned int)radix;
+        tmp[n++] = (d < 10u) ? (char)('0' + d) : (char)('a' + (d - 10u));
+        u /= (unsigned int)radix;
+    } while (u != 0u && n < sizeof(tmp));
+    if (neg)
+        tmp[n++] = '-';
+    if (n + 1 > bufsz)
+    {
+        buf[0] = '\0';
+        return 34; /* ERANGE */
+    }
+    for (size_t i = 0; i < n; ++i)
+        buf[i] = tmp[n - 1 - i];
+    buf[n] = '\0';
+    return 0;
+}
+
+__declspec(dllexport) int _memicmp(const void* a, const void* b, size_t n)
+{
+    const unsigned char* pa = (const unsigned char*)a;
+    const unsigned char* pb = (const unsigned char*)b;
+    for (size_t i = 0; i < n; ++i)
+    {
+        int ca = (pa[i] >= 'A' && pa[i] <= 'Z') ? (int)(pa[i] + 32) : (int)pa[i];
+        int cb = (pb[i] >= 'A' && pb[i] <= 'Z') ? (int)(pb[i] + 32) : (int)pb[i];
+        if (ca != cb)
+            return ca - cb;
+    }
+    return 0;
+}
+
+__declspec(dllexport) struct msvcrt_tm* _gmtime64(const long long* timer)
+{
+    static struct msvcrt_tm g_tm;
+    long long t = timer ? *timer : 0LL;
+    if (t < 0)
+        t = 0;
+    long long days = t / 86400LL;
+    long long rem = t % 86400LL;
+    g_tm.tm_hour = (int)(rem / 3600LL);
+    g_tm.tm_min = (int)((rem % 3600LL) / 60LL);
+    g_tm.tm_sec = (int)(rem % 60LL);
+    g_tm.tm_wday = (int)((days + 4LL) % 7LL);
+    long long z = days + 719468LL;
+    long long era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    long long doe = z - era * 146097LL;
+    long long yoe = (doe - doe / 1460LL + doe / 36524LL - doe / 146096LL) / 365LL;
+    long long y = yoe + era * 400LL;
+    long long doy = doe - (365LL * yoe + yoe / 4LL - yoe / 100LL);
+    long long mp = (5LL * doy + 2LL) / 153LL;
+    long long d = doy - (153LL * mp + 2LL) / 5LL + 1LL;
+    long long m = mp + (mp < 10LL ? 3LL : -9LL);
+    y += (m <= 2LL);
+    g_tm.tm_year = (int)(y - 1900LL);
+    g_tm.tm_mon = (int)(m - 1LL);
+    g_tm.tm_mday = (int)d;
+    g_tm.tm_yday = (int)((doy + 59LL) % 365LL);
+    g_tm.tm_isdst = 0;
+    return &g_tm;
+}
+
+__declspec(dllexport) int iswctype(wchar_t16 c, unsigned short desc)
+{
+    unsigned short mask = 0;
+    if (c >= 'A' && c <= 'Z')
+        mask |= 0x0001u | 0x0100u; /* UPPER | ALPHA */
+    if (c >= 'a' && c <= 'z')
+        mask |= 0x0002u | 0x0100u; /* LOWER | ALPHA */
+    if (c >= '0' && c <= '9')
+        mask |= 0x0004u | 0x0080u; /* DIGIT | XDIGIT */
+    if ((c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))
+        mask |= 0x0080u; /* XDIGIT */
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f')
+        mask |= 0x0008u; /* SPACE */
+    if (c == ' ' || c == '\t')
+        mask |= 0x0040u; /* BLANK */
+    if (c < 0x20u || c == 0x7Fu)
+        mask |= 0x0020u; /* CNTRL */
+    if ((c >= 0x21u && c <= 0x2Fu) || (c >= 0x3Au && c <= 0x40u) || (c >= 0x5Bu && c <= 0x60u) ||
+        (c >= 0x7Bu && c <= 0x7Eu))
+        mask |= 0x0010u; /* PUNCT */
+    return (mask & desc) ? 1 : 0;
+}
+
+__declspec(dllexport) size_t strxfrm(char* dst, const char* src, size_t n)
+{
+    if (!src)
+        return 0;
+    size_t len = strlen(src);
+    if (dst && n > 0)
+    {
+        size_t cp = len < n ? len : (n - 1);
+        for (size_t i = 0; i < cp; ++i)
+            dst[i] = src[i];
+        dst[cp] = '\0';
+    }
+    return len;
+}
+
+__declspec(dllexport) size_t wcsxfrm(wchar_t16* dst, const wchar_t16* src, size_t n)
+{
+    if (!src)
+        return 0;
+    size_t len = wcslen(src);
+    if (dst && n > 0)
+    {
+        size_t cp = len < n ? len : (n - 1);
+        for (size_t i = 0; i < cp; ++i)
+            dst[i] = src[i];
+        dst[cp] = 0;
+    }
+    return len;
+}
+
+__declspec(dllexport) size_t wcsftime(wchar_t16* dst, size_t maxsize, const wchar_t16* wfmt, const struct msvcrt_tm* tm)
+{
+    if (!dst || maxsize == 0 || !wfmt)
+        return 0;
+    char afmt[256];
+    char out[256];
+    msvcrt_w_to_utf8(wfmt, afmt, sizeof(afmt));
+    size_t n = strftime(out, sizeof(out), afmt, tm);
+    if (n == 0 || n >= maxsize)
+        return 0;
+    for (size_t i = 0; i <= n; ++i)
+        dst[i] = (wchar_t16)(unsigned char)out[i];
+    return n;
+}
+
+__declspec(dllexport) double ceil(double x)
+{
+    union msvcrt_f64_bits b;
+    b.d = x;
+    int exp = (int)((b.u >> 52) & 0x7FFu) - 1023;
+    if (exp >= 52)
+        return x;
+    if (exp < 0)
+    {
+        if (x > 0.0)
+            return 1.0;
+        if (x == 0.0)
+            return x;
+        return -0.0;
+    }
+    unsigned long long frac_mask = (1ULL << (52 - exp)) - 1ULL;
+    if ((b.u & frac_mask) == 0ULL)
+        return x;
+    int neg = (int)(b.u >> 63);
+    b.u &= ~frac_mask;
+    return neg ? b.d : (b.d + 1.0);
+}
+
+/* Win64 _setjmp / longjmp saving/restoring Windows _JUMP_BUFFER (256 bytes). */
+__attribute__((naked, used)) int msvcrt_setjmp_impl(void* buf, void* frame)
+{
+    __asm__("movq %rdx, 0x00(%rcx)\n\t"
+            "movq %rbx, 0x08(%rcx)\n\t"
+            "leaq 8(%rsp), %rax\n\t"
+            "movq %rax, 0x10(%rcx)\n\t"
+            "movq %rbp, 0x18(%rcx)\n\t"
+            "movq %rsi, 0x20(%rcx)\n\t"
+            "movq %rdi, 0x28(%rcx)\n\t"
+            "movq %r12, 0x30(%rcx)\n\t"
+            "movq %r13, 0x38(%rcx)\n\t"
+            "movq %r14, 0x40(%rcx)\n\t"
+            "movq %r15, 0x48(%rcx)\n\t"
+            "movq (%rsp), %rax\n\t"
+            "movq %rax, 0x50(%rcx)\n\t"
+            "stmxcsr 0x58(%rcx)\n\t"
+            "fnstcw 0x5C(%rcx)\n\t"
+            "movups %xmm6, 0x60(%rcx)\n\t"
+            "movups %xmm7, 0x70(%rcx)\n\t"
+            "movups %xmm8, 0x80(%rcx)\n\t"
+            "movups %xmm9, 0x90(%rcx)\n\t"
+            "movups %xmm10, 0xA0(%rcx)\n\t"
+            "movups %xmm11, 0xB0(%rcx)\n\t"
+            "movups %xmm12, 0xC0(%rcx)\n\t"
+            "movups %xmm13, 0xD0(%rcx)\n\t"
+            "movups %xmm14, 0xE0(%rcx)\n\t"
+            "movups %xmm15, 0xF0(%rcx)\n\t"
+            "xorl %eax, %eax\n\t"
+            "ret\n\t");
+}
+
+__attribute__((naked, used)) void msvcrt_longjmp_impl(void* buf, int val)
+{
+    __asm__("movl %edx, %eax\n\t"
+            "testl %eax, %eax\n\t"
+            "jnz 1f\n\t"
+            "movl $1, %eax\n\t"
+            "1:\n\t"
+            "movq 0x08(%rcx), %rbx\n\t"
+            "movq 0x18(%rcx), %rbp\n\t"
+            "movq 0x20(%rcx), %rsi\n\t"
+            "movq 0x28(%rcx), %rdi\n\t"
+            "movq 0x30(%rcx), %r12\n\t"
+            "movq 0x38(%rcx), %r13\n\t"
+            "movq 0x40(%rcx), %r14\n\t"
+            "movq 0x48(%rcx), %r15\n\t"
+            "ldmxcsr 0x58(%rcx)\n\t"
+            "fldcw 0x5C(%rcx)\n\t"
+            "movups 0x60(%rcx), %xmm6\n\t"
+            "movups 0x70(%rcx), %xmm7\n\t"
+            "movups 0x80(%rcx), %xmm8\n\t"
+            "movups 0x90(%rcx), %xmm9\n\t"
+            "movups 0xA0(%rcx), %xmm10\n\t"
+            "movups 0xB0(%rcx), %xmm11\n\t"
+            "movups 0xC0(%rcx), %xmm12\n\t"
+            "movups 0xD0(%rcx), %xmm13\n\t"
+            "movups 0xE0(%rcx), %xmm14\n\t"
+            "movups 0xF0(%rcx), %xmm15\n\t"
+            "movq 0x50(%rcx), %rdx\n\t"
+            "movq 0x10(%rcx), %rsp\n\t"
+            "jmpq *%rdx\n\t");
 }

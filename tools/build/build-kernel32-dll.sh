@@ -474,6 +474,20 @@ set +e
     /export:EncodePointer /export:DecodePointer /export:SetStdHandle \
     /export:WaitForMultipleObjects /export:WaitForMultipleObjectsEx /export:CreateFile2 \
     /export:ApiSetQueryApiSetPresence /export:ApiSetQueryApiSetPresenceEx \
+    /export:MoveFileExW /export:MoveFileExA /export:CreateDirectoryExW /export:PeekNamedPipe \
+    /export:AreFileApisANSI /export:IsDBCSLeadByte /export:SetFileTime /export:CancelIo \
+    /export:DeviceIoControl /export:CreateFileMappingA /export:OpenFileMappingA \
+    /export:GetComputerNameW /export:GetLocaleInfoA /export:EnumSystemLocalesW /export:AddDllDirectory \
+    /export:SetThreadPriority /export:GetThreadPriority /export:SetInformationJobObject \
+    /export:CreateEventExW /export:CreateSemaphoreExW /export:CreateWaitableTimerExW \
+    /export:GetSystemTime /export:GetLocalTime /export:GetSystemTimePreciseAsFileTime \
+    /export:GlobalMemoryStatusEx /export:GetLogicalProcessorInformation /export:GetLogicalProcessorInformationEx \
+    /export:GetProcessGroupAffinity /export:GetNumaHighestNodeNumber /export:GetCurrentProcessorNumber \
+    /export:QueryDepthSList /export:GetEnabledXStateFeatures /export:WerRegisterRuntimeExceptionModule \
+    /export:CreateMemoryResourceNotification /export:FlushInstructionCache /export:DisableThreadLibraryCalls \
+    /export:ReadProcessMemory /export:DebugBreak /export:GetThreadTimes /export:GetProcessTimes \
+    /export:GetDynamicTimeZoneInformation /export:PowerCreateRequest /export:PowerSetRequest \
+    /export:PowerClearRequest /export:GetConsoleWindow /export:Module32FirstW /export:Module32NextW \
     /out:"${DLL}" \
     "${OBJS[@]}" \
     "${NTDLL_LIB}" 2>&1 | grep -v "align specified without /driver"

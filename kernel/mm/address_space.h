@@ -88,21 +88,21 @@ namespace duetos::mm
 {
 
 // Hard cap on user-page mappings per address space. Grew 32 → 128 →
-// 1024 → 8192 → 32768 (128 MiB per process) as the userland DLL preload
-// set and real third-party PE32+ images grew (UnityPlayer.dll 28 MiB +
-// mono-2.0-bdwgc.dll 7.5 MiB, Unreal VNGame.exe 24 MiB + 25 SxS DLLs,
-// stack + TEB + proc-env + Win32 thunks + heap).
+// 1024 → 8192 → 32768 → 65534 (~256 MiB per process) as real 3D game
+// engines and multi-DLL workloads grew (UnityPlayer.dll + mono-2.0-bdwgc,
+// Unreal VNGame.exe + SxS DLLs, SparkEngine / Raylib / .NET 10 / Godot 4
+// scenes, stack + TEB + proc-env + Win32 thunks + heap).
 //
 // The region table is HEAP-ALLOCATED and grown on demand (see the
 // `regions` field below): it starts at kInitialRegionCapacity and
 // doubles up to the AS's frame_budget, never past this cap. So this
 // number bounds the MAXIMUM a single process may reach — NOT a fixed
 // per-process cost. A process that maps a handful of pages occupies a
-// handful of 24-byte entries, not all 32768. (The prior design stored a
+// handful of 24-byte entries, not all 65534. (The prior design stored a
 // flat inline 8192-entry array = 128 KiB on EVERY AddressSpace, which
 // exhausted the kheap when the boot battery spawned dozens of ASes
 // concurrently — see kernel/mm/kheap.h.)
-inline constexpr u64 kMaxUserVmRegionsPerAs = 32768;
+inline constexpr u64 kMaxUserVmRegionsPerAs = 65534;
 static_assert(kMaxUserVmRegionsPerAs <= 0xFFFEu,
               "kMaxUserVmRegionsPerAs must fit u16 without colliding with u16(-1) sentinel");
 
@@ -134,9 +134,10 @@ inline constexpr u64 kFrameBudgetSandbox = 8;
 inline constexpr u64 kFrameBudgetTrusted = kMaxUserVmRegionsPerAs;
 
 // Borrowed mappings are committed as one bounded page-table transaction.
-// A 1024-page cap keeps the IRQ-disabled structural commit finite while
-// covering the largest v0 Win32 Section (4 MiB).
-inline constexpr u64 kMaxBorrowedRangePages = 1024;
+// A 4096-page (16 MiB) cap keeps the IRQ-disabled structural commit finite
+// while covering full-resolution 3D swapchain/texture VkDeviceMemory
+// allocations and Win32 Sections.
+inline constexpr u64 kMaxBorrowedRangePages = 4096;
 
 // User-VA reservations are sparse ownership capabilities rather than
 // mappings. The current consumer is a task-owned guarded stack: reserving

@@ -60,10 +60,11 @@ inline duetos::core::CapSet UserLaunchCaps()
     return duetos::core::CapSetUserLaunch();
 }
 
-// SEC-008: PE import preload pulls in ~44 DLLs, so kFrameBudgetSandbox (8)
-// is too tight — grant bounded headroom (same rationale as priv_exec's
-// kBrokeredSpawnFrames) while staying far below the trusted region table.
-constexpr duetos::u64 kUserLaunchFrames = 512;
+// SEC-008: real Win32 games/apps map preload + SxS DLLs plus their own
+// code/data/heap (far larger than 512 frames = 2 MiB), so grant 64 MiB
+// (16384 frames) of bounded headroom while staying well below the 256 MiB
+// trusted region table and preserving CapSetUserLaunch() + RamfsSandboxRoot().
+constexpr duetos::u64 kUserLaunchFrames = 16384;
 
 constexpr u32 kMaxDepth = 8;
 constexpr u32 kFatMax = 64;
@@ -2560,40 +2561,21 @@ bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
     return true;
 }
 
-// FAT32 counterpart: read the selected file into a heap buffer,
-// hand it to SpawnPeFile / SpawnElfFile. Same end-to-end shape
-// the start-menu launcher already uses (kernel/core/menu_dispatch.cpp).
-// Returns true iff the entry was an executable and a spawn was
-// attempted.
+// FAT32 counterpart: launch an operator-selected .EXE via SpawnPeFromFat32
+// (streaming large binaries directly into user frames with no 8 MiB staging
+// cap) or an .ELF via SpawnElfFile. Preserves SEC-008 UserLaunchCaps() and
+// RamfsSandboxRoot(). Returns true iff the entry was an executable and a
+// spawn was attempted.
 bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
 {
     const bool is_exe = EndsWithCi(e.name, ".EXE");
     const bool is_elf = EndsWithCi(e.name, ".ELF");
     if (!is_exe && !is_elf)
         return false;
-    constexpr duetos::u64 kMaxLaunchSize = 8 * 1024 * 1024;
-    if (e.size_bytes == 0 || e.size_bytes > kMaxLaunchSize)
-    {
-        duetos::drivers::video::NotifyShow("file too large to launch");
-        return true;
-    }
     const auto* vol = duetos::fs::fat32::Fat32Volume(0);
     if (vol == nullptr)
     {
         duetos::drivers::video::NotifyShow("no fat32 volume");
-        return true;
-    }
-    auto* staging = static_cast<duetos::u8*>(duetos::mm::KMalloc(e.size_bytes));
-    if (staging == nullptr)
-    {
-        duetos::drivers::video::NotifyShow("OOM staging exe");
-        return true;
-    }
-    const auto got = duetos::fs::fat32::Fat32ReadFile(vol, &e, staging, e.size_bytes);
-    if (got != static_cast<duetos::i64>(e.size_bytes))
-    {
-        duetos::mm::KFree(staging);
-        duetos::drivers::video::NotifyShow("read failed");
         return true;
     }
     char tag[40];
@@ -2607,10 +2589,11 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
     for (duetos::u32 i = 0; ti < sizeof(tag) - 1 && e.name[i] != '\0'; ++i)
         tag[ti++] = e.name[i];
     tag[ti] = '\0';
-    // Build the volume-relative path so SpawnPeFile can derive the
-    // side-by-side DLL search directory from where the .exe lives.
-    // Shape: "FILE.EXE" at root, "/SUBDIR/FILE.EXE" when nested.
-    char origin_path[80];
+    // Build the volume-relative path so SpawnPeFromFat32 can derive the
+    // side-by-side DLL search directory and populate argv[0]/cmdline for .mui
+    // & relative asset lookups. Shape: "FILE.EXE" at root, "/SUBDIR/FILE.EXE"
+    // when nested.
+    char origin_path[128];
     duetos::u32 op = 0;
     if (g_state.fat_depth > 0)
     {
@@ -2627,18 +2610,43 @@ bool MaybeLaunchFat32Entry(const duetos::fs::fat32::DirEntry& e)
         origin_path[op++] = e.name[i];
     origin_path[op] = '\0';
 
-    const duetos::u64 pid =
-        is_exe
-            ? duetos::core::SpawnPeFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
-                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox, UserLaunchCaps(),
-                                        /*origin_volume=*/0, origin_path)
-            : duetos::core::SpawnElfFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
+    duetos::u64 pid = 0;
+    if (is_exe)
+    {
+        if (e.size_bytes == 0 || e.size_bytes > duetos::core::kSpawnPeMaxFileBytes)
+        {
+            duetos::drivers::video::NotifyShow("file too large to launch");
+            return true;
+        }
+        pid = duetos::core::SpawnPeFromFat32(
+            tag, /*origin_volume=*/0, origin_path, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
+            duetos::core::kTickBudgetSandbox, UserLaunchCaps(), nullptr, nullptr, origin_path);
+    }
+    else
+    {
+        constexpr duetos::u64 kMaxElfLaunchSize = 32 * 1024 * 1024;
+        if (e.size_bytes == 0 || e.size_bytes > kMaxElfLaunchSize)
+        {
+            duetos::drivers::video::NotifyShow("file too large to launch");
+            return true;
+        }
+        auto* staging = static_cast<duetos::u8*>(duetos::mm::KMalloc(e.size_bytes));
+        if (staging == nullptr)
+        {
+            duetos::drivers::video::NotifyShow("OOM staging elf");
+            return true;
+        }
+        const auto got = duetos::fs::fat32::Fat32ReadFile(vol, &e, staging, e.size_bytes);
+        if (got != static_cast<duetos::i64>(e.size_bytes))
+        {
+            duetos::mm::KFree(staging);
+            duetos::drivers::video::NotifyShow("read failed");
+            return true;
+        }
+        pid = duetos::core::SpawnElfFile(tag, staging, e.size_bytes, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
                                          kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
-    // SpawnPeFile/SpawnElfFile copies the bytes into the new
-    // process's AS during PeLoad / ElfLoad, so the staging buffer
-    // can be freed immediately after the call returns regardless
-    // of whether the spawn succeeded.
-    duetos::mm::KFree(staging);
+        duetos::mm::KFree(staging);
+    }
     duetos::arch::SerialWrite("[files] launch ");
     duetos::arch::SerialWrite(is_exe ? "PE" : "ELF");
     duetos::arch::SerialWrite(" name=");

@@ -2,6 +2,7 @@
 #include "subsystems/graphics/graphics_vk_internal.h"
 
 #include "log/klog.h"
+#include "mm/kheap.h"
 
 /*
  * DuetOS — Vulkan ICD: command pool + command buffer surface
@@ -92,17 +93,25 @@ VkResult VkAllocateCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, V
             for (u32 j = 0; j < i; ++j)
             {
                 const u32 rslot = SlotOf(out[j], kCmdBufBase);
-                g_cmdbuf_data[rslot].state = CbState::Initial;
-                g_cmdbuf_data[rslot].is_secondary = false;
-                g_cmdbuf_data[rslot].op_count = 0;
+                auto& rrec = g_cmdbuf_data[rslot];
+                rrec.state = CbState::Initial;
+                rrec.is_secondary = false;
+                rrec.op_count = 0;
+                rrec.op_capacity = 0;
+                rrec.ops = nullptr;
+                ++rrec.generation;
                 (void)PoolFree(g_cmdbuf_pool, rslot);
             }
             sync::SpinLockRelease(g_vk_lock, flags);
             return VkResult::ErrorOutOfHostMemory;
         }
-        g_cmdbuf_data[slot].state = CbState::Initial;
-        g_cmdbuf_data[slot].is_secondary = false;
-        g_cmdbuf_data[slot].op_count = 0;
+        auto& rec = g_cmdbuf_data[slot];
+        rec.state = CbState::Initial;
+        rec.is_secondary = false;
+        rec.op_count = 0;
+        rec.op_capacity = 0;
+        rec.ops = nullptr;
+        ++rec.generation;
         out[i] = HandleFor(kCmdBufBase, slot);
     }
     sync::SpinLockRelease(g_vk_lock, flags);
@@ -117,27 +126,40 @@ VkResult VkFreeCommandBuffers(VkDevice dev, VkCommandPool pool, u32 count, const
     if (!HandleInRange(pool, kCmdPoolBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
-    if (!PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
     {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+        if (!PoolIsLiveForCaller(g_cmdpool_pool, SlotOf(pool, kCmdPoolBase), caller))
+        {
+            sync::SpinLockRelease(g_vk_lock, flags);
+            return VkResult::ErrorInitializationFailed;
+        }
         sync::SpinLockRelease(g_vk_lock, flags);
-        return VkResult::ErrorInitializationFailed;
     }
     for (u32 i = 0; i < count; ++i)
     {
-        if (HandleInRange(cbs[i], kCmdBufBase))
+        if (!HandleInRange(cbs[i], kCmdBufBase))
+            continue;
+        CmdRecord* ops_to_free = nullptr;
         {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
             const u32 slot = SlotOf(cbs[i], kCmdBufBase);
             if (PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
             {
-                g_cmdbuf_data[slot].state = CbState::Initial;
-                g_cmdbuf_data[slot].is_secondary = false;
-                g_cmdbuf_data[slot].op_count = 0;
+                auto& rec = g_cmdbuf_data[slot];
+                ops_to_free = rec.ops;
+                rec.state = CbState::Initial;
+                rec.is_secondary = false;
+                rec.op_count = 0;
+                rec.op_capacity = 0;
+                rec.ops = nullptr;
+                ++rec.generation;
                 (void)PoolFree(g_cmdbuf_pool, slot);
             }
+            sync::SpinLockRelease(g_vk_lock, flags);
         }
+        if (ops_to_free != nullptr)
+            mm::KFree(ops_to_free);
     }
-    sync::SpinLockRelease(g_vk_lock, flags);
     return VkResult::Success;
 }
 
@@ -227,28 +249,96 @@ VkResult AppendOp(VkCommandBuffer cb, const CmdRecord& op)
     if (!HandleInRange(cb, kCmdBufBase))
         return VkResult::ErrorInitializationFailed;
     const u64 caller = CurrentOwnerPid();
-    const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
     const u32 slot = SlotOf(cb, kCmdBufBase);
-    if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+
+    for (;;)
     {
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return VkResult::ErrorInitializationFailed;
+        u32 needed_cap = 0;
+        u64 expected_gen = 0;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller))
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+            auto& rec = g_cmdbuf_data[slot];
+            if (rec.state != CbState::Recording)
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorInitializationFailed;
+            }
+            if (rec.op_count >= kCmdTapeCapacity)
+            {
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::ErrorOutOfHostMemory;
+            }
+            if (rec.ops != nullptr && rec.op_count < rec.op_capacity)
+            {
+                rec.ops[rec.op_count++] = op;
+                ++g_command_recorded;
+                sync::SpinLockRelease(g_vk_lock, flags);
+                return VkResult::Success;
+            }
+            needed_cap = (rec.op_capacity == 0) ? kCmdTapeInitialCapacity : (rec.op_capacity * 4u);
+            if (needed_cap > kCmdTapeCapacity)
+                needed_cap = kCmdTapeCapacity;
+            expected_gen = rec.generation;
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+
+        // Allocate grown command tape strictly outside g_vk_lock.
+        auto* new_ops = static_cast<CmdRecord*>(mm::KMalloc(static_cast<u64>(needed_cap) * sizeof(CmdRecord)));
+        if (new_ops == nullptr)
+            return VkResult::ErrorOutOfHostMemory;
+
+        CmdRecord* to_free = nullptr;
+        VkResult result = VkResult::Success;
+        bool retry = false;
+        {
+            const sync::IrqFlags flags = sync::SpinLockAcquire(g_vk_lock);
+            auto& rec = g_cmdbuf_data[slot];
+            if (!PoolIsLiveForCaller(g_cmdbuf_pool, slot, caller) || rec.generation != expected_gen ||
+                rec.state != CbState::Recording)
+            {
+                to_free = new_ops;
+                result = VkResult::ErrorInitializationFailed;
+            }
+            else if (rec.op_count >= kCmdTapeCapacity)
+            {
+                to_free = new_ops;
+                result = VkResult::ErrorOutOfHostMemory;
+            }
+            else if (rec.ops != nullptr && rec.op_count < rec.op_capacity)
+            {
+                // Another thread already grew the tape while unlocked.
+                rec.ops[rec.op_count++] = op;
+                ++g_command_recorded;
+                to_free = new_ops;
+            }
+            else if (needed_cap <= rec.op_count)
+            {
+                to_free = new_ops;
+                retry = true;
+            }
+            else
+            {
+                for (u32 i = 0; i < rec.op_count; ++i)
+                    new_ops[i] = rec.ops[i];
+                to_free = rec.ops;
+                rec.ops = new_ops;
+                rec.op_capacity = needed_cap;
+                rec.ops[rec.op_count++] = op;
+                ++g_command_recorded;
+            }
+            sync::SpinLockRelease(g_vk_lock, flags);
+        }
+
+        if (to_free != nullptr)
+            mm::KFree(to_free);
+        if (!retry)
+            return result;
     }
-    auto& rec = g_cmdbuf_data[slot];
-    if (rec.state != CbState::Recording)
-    {
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return VkResult::ErrorInitializationFailed;
-    }
-    if (rec.op_count >= kCmdTapeCapacity)
-    {
-        sync::SpinLockRelease(g_vk_lock, flags);
-        return VkResult::ErrorOutOfHostMemory;
-    }
-    rec.ops[rec.op_count++] = op;
-    ++g_command_recorded;
-    sync::SpinLockRelease(g_vk_lock, flags);
-    return VkResult::Success;
 }
 
 } // namespace internal

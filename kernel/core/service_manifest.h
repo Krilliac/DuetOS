@@ -60,7 +60,7 @@ inline constexpr u32 kServiceManifestAuthorityKnownFlags = kServiceManifestAutho
 // grant it to every authenticated service; each row must request it and the
 // independent build authority must allow it. Only serviced does so.
 inline constexpr u64 kServiceManifestCapabilityMaskV1 = 0x1FFEULL;
-inline constexpr u64 kServiceManifestFrameBudgetMaximum = 32768;
+inline constexpr u64 kServiceManifestFrameBudgetMaximum = 65534;
 inline constexpr u64 kServiceManifestTickBudgetMaximum = 1ULL << 40;
 inline constexpr u32 kServiceManifestSectionObjectMaximum = 4;
 inline constexpr u32 kServiceManifestSectionPageMaximum = 2048;

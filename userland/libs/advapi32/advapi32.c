@@ -2327,3 +2327,160 @@ __declspec(dllexport) LSTATUS RegSaveKeyW(HANDLE hKey, const wchar_t16* lpFile, 
     (void)lpSecurityAttributes;
     return ERROR_NOT_SUPPORTED;
 }
+
+/* --- Legacy CryptoAPI hash & provider exports (UnityPlayer / Godot4) --- */
+
+__declspec(dllexport) BOOL CryptAcquireContextA(unsigned long long* h, const char* ct, const char* prov, DWORD type,
+                                                DWORD flags)
+{
+    return CryptAcquireContextA_real(h, ct, prov, type, flags);
+}
+
+__declspec(dllexport) BOOL CryptReleaseContext(unsigned long long h, DWORD flags)
+{
+    return CryptReleaseContext_real(h, flags);
+}
+
+typedef struct
+{
+    int in_use;
+    DWORD alg_id;
+    DWORD hash_len;
+    unsigned long long h0, h1, h2, h3;
+} AdvHashState;
+
+static AdvHashState g_adv_hashes[16];
+
+__declspec(dllexport) BOOL CryptCreateHash(unsigned long long hProv, DWORD algid, unsigned long long hKey,
+                                           DWORD dwFlags, unsigned long long* phHash)
+{
+    (void)hProv;
+    (void)hKey;
+    (void)dwFlags;
+    if (!phHash)
+        return 0;
+    for (int i = 0; i < 16; ++i)
+    {
+        if (!g_adv_hashes[i].in_use)
+        {
+            g_adv_hashes[i].in_use = 1;
+            g_adv_hashes[i].alg_id = algid;
+            /* CALG_MD5=0x8003 (16B), CALG_SHA1=0x8004 (20B), CALG_SHA_256=0x800C (32B) */
+            g_adv_hashes[i].hash_len = (algid == 0x8003u) ? 16u : ((algid == 0x8004u) ? 20u : 32u);
+            g_adv_hashes[i].h0 = 0xCBF29CE484222325ULL ^ (unsigned long long)algid;
+            g_adv_hashes[i].h1 = 0x84222325CBF29CE4ULL;
+            g_adv_hashes[i].h2 = 0x9E3779B97F4A7C15ULL;
+            g_adv_hashes[i].h3 = 0xD1B54A32D192ED03ULL;
+            *phHash = 0xA5000001ULL + (unsigned long long)i;
+            return 1;
+        }
+    }
+    adv_set_last_error(8UL /* ERROR_NOT_ENOUGH_MEMORY */);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptHashData(unsigned long long hHash, const unsigned char* pbData, DWORD dwDataLen,
+                                         DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (hHash < 0xA5000001ULL || hHash >= 0xA5000011ULL)
+        return 0;
+    AdvHashState* st = &g_adv_hashes[hHash - 0xA5000001ULL];
+    if (!st->in_use)
+        return 0;
+    if (pbData)
+    {
+        for (DWORD i = 0; i < dwDataLen; ++i)
+        {
+            unsigned long long b = pbData[i];
+            st->h0 = (st->h0 ^ b) * 0x100000001B3ULL;
+            st->h1 = (st->h1 ^ (b + i)) * 0x100000001B3ULL;
+            st->h2 = (st->h2 + (b << (i & 7u))) * 0x9E3779B97F4A7C15ULL;
+            st->h3 ^= st->h0 ^ (st->h1 >> 7);
+        }
+    }
+    return 1;
+}
+
+__declspec(dllexport) BOOL CryptGetHashParam(unsigned long long hHash, DWORD dwParam, unsigned char* pbData,
+                                             DWORD* pdwDataLen, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (hHash < 0xA5000001ULL || hHash >= 0xA5000011ULL || !pdwDataLen)
+        return 0;
+    AdvHashState* st = &g_adv_hashes[hHash - 0xA5000001ULL];
+    if (!st->in_use)
+        return 0;
+    if (dwParam == 4u /* HP_HASHSIZE */)
+    {
+        if (!pbData)
+        {
+            *pdwDataLen = 4u;
+            return 1;
+        }
+        if (*pdwDataLen < 4u)
+        {
+            *pdwDataLen = 4u;
+            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        *(DWORD*)pbData = st->hash_len;
+        *pdwDataLen = 4u;
+        return 1;
+    }
+    if (dwParam == 2u /* HP_HASHVAL */)
+    {
+        DWORD n = st->hash_len;
+        if (!pbData)
+        {
+            *pdwDataLen = n;
+            return 1;
+        }
+        if (*pdwDataLen < n)
+        {
+            *pdwDataLen = n;
+            adv_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return 0;
+        }
+        unsigned long long lanes[4] = {st->h0, st->h1, st->h2, st->h3};
+        const unsigned char* src = (const unsigned char*)lanes;
+        for (DWORD i = 0; i < n; ++i)
+            pbData[i] = src[i];
+        *pdwDataLen = n;
+        return 1;
+    }
+    if (dwParam == 1u /* HP_ALGID */)
+    {
+        if (pbData && *pdwDataLen >= 4u)
+            *(DWORD*)pbData = st->alg_id;
+        *pdwDataLen = 4u;
+        return 1;
+    }
+    adv_set_last_error(ERROR_INVALID_PARAMETER);
+    return 0;
+}
+
+__declspec(dllexport) BOOL CryptDestroyHash(unsigned long long hHash)
+{
+    if (hHash >= 0xA5000001ULL && hHash < 0xA5000011ULL)
+        g_adv_hashes[hHash - 0xA5000001ULL].in_use = 0;
+    return 1;
+}
+
+__declspec(dllexport) BOOL GetCurrentHwProfileA(void* lpHwProfileInfo)
+{
+    if (!lpHwProfileInfo)
+        return 0;
+    unsigned char* p = (unsigned char*)lpHwProfileInfo;
+    /* HW_PROFILE_INFOA: DWORD dwDockInfo(4) + char szHwProfileGuid[39] + char szHwProfileName[80] = 124B */
+    for (int i = 0; i < 124; ++i)
+        p[i] = 0;
+    *(DWORD*)p = 3u; /* DOCKINFO_DOCKED | DOCKINFO_USER_SUPPLIED */
+    static const char kGuid[] = "{D0E50000-0000-0000-0000-000000000001}";
+    for (int i = 0; kGuid[i]; ++i)
+        p[4 + i] = (unsigned char)kGuid[i];
+    static const char kProf[] = "DuetOS";
+    for (int i = 0; kProf[i]; ++i)
+        p[43 + i] = (unsigned char)kProf[i];
+    return 1;
+}

@@ -103,6 +103,7 @@ set +e
     /export:memcmp \
     /export:memchr \
     /export:__C_specific_handler=ntdll.__C_specific_handler \
+    /export:__C_specific_handler_noexcept=ntdll.__C_specific_handler \
     /export:__CxxFrameHandler3 \
     /export:__CxxFrameHandler4 \
     /export:_CxxThrowException \
@@ -110,7 +111,15 @@ set +e
     /export:__std_terminate \
     /export:__std_exception_copy \
     /export:__std_exception_destroy \
+    /export:__std_type_info_compare \
+    /export:__std_type_info_hash \
+    /export:__std_type_info_name \
+    /export:__RTDynamicCast \
+    /export:strstr \
     /export:__vcrt_InitializeCriticalSectionEx \
+    /export:__vcrt_GetModuleHandleW \
+    /export:__vcrt_GetModuleFileNameW \
+    /export:__vcrt_LoadLibraryExW \
     /export:__CxxUnwind \
     /export:_fltused \
     /export:__chkstk \

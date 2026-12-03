@@ -1426,10 +1426,26 @@ static int CreateDirectoryNormalized(const char* path)
         SetLastError(3 /* ERROR_PATH_NOT_FOUND */);
         return 0;
     }
+    char disk_kpath[272];
+    int disk_len = 0;
+    int has_disk_fallback = 0;
+    if (!(len >= 6 && kpath[0] == '/' && kpath[1] == 'd' && kpath[2] == 'i' && kpath[3] == 's' && kpath[4] == 'k' &&
+          kpath[5] == '/'))
+    {
+        const char* pfx = (kpath[0] == '/') ? "/disk/0" : "/disk/0/";
+        int p = 0;
+        while (pfx[p] != '\0' && disk_len < (int)sizeof(disk_kpath) - 1)
+            disk_kpath[disk_len++] = pfx[p++];
+        for (int j = 0; j < len && disk_len < (int)sizeof(disk_kpath) - 1; ++j)
+            disk_kpath[disk_len++] = kpath[j];
+        disk_kpath[disk_len] = '\0';
+        has_disk_fallback = 1;
+    }
     unsigned char info[56];
     for (unsigned long i = 0; i < sizeof(info); ++i)
         info[i] = 0;
-    if (QueryAttrsSyscall(kpath, len, info) == 0)
+    if (QueryAttrsSyscall(kpath, len, info) == 0 ||
+        (has_disk_fallback && QueryAttrsSyscall(disk_kpath, disk_len, info) == 0))
     {
         SetLastError(183 /* ERROR_ALREADY_EXISTS */);
         return 0;
@@ -1439,6 +1455,14 @@ static int CreateDirectoryNormalized(const char* path)
                      : "=a"(st)
                      : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)kpath), "S"((long long)len)
                      : "memory");
+    if (st != 0 && has_disk_fallback)
+    {
+        __asm__ volatile("int $0x80"
+                         : "=a"(st)
+                         : "a"((long long)180 /* SYS_FILE_MKDIR */), "D"((long long)disk_kpath),
+                           "S"((long long)disk_len)
+                         : "memory");
+    }
     if (st == 0)
     {
         SetLastError(0);
@@ -3434,5 +3458,169 @@ __declspec(dllexport) long PathCchCombineEx(wchar_t16* pszPathOut, unsigned long
     }
     pszPathOut[pos] = 0;
     return 0L;
+}
+
+/* --- Wave 5 engine FS / pipe / mapping / locale exports --- */
+
+extern __declspec(dllexport) HANDLE CreateFileMappingW(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh,
+                                                       DWORD sizeLow, const WCHAR_t* name);
+extern __declspec(dllexport) HANDLE OpenFileMappingW(DWORD desired, BOOL inherit, const WCHAR_t* name);
+extern __declspec(dllexport) int GetLocaleInfoW(unsigned long lcid, unsigned long lctype, wchar_t16* buf, int cchData);
+
+__declspec(dllexport) BOOL MoveFileExW(const wchar_t16* lpExistingFileName, const wchar_t16* lpNewFileName,
+                                       DWORD dwFlags)
+{
+    (void)dwFlags;
+    return MoveFileW(lpExistingFileName, lpNewFileName);
+}
+
+__declspec(dllexport) BOOL MoveFileExA(const char* lpExistingFileName, const char* lpNewFileName, DWORD dwFlags)
+{
+    (void)dwFlags;
+    return MoveFileA(lpExistingFileName, lpNewFileName);
+}
+
+__declspec(dllexport) BOOL CreateDirectoryExW(const wchar_t16* lpTemplateDirectory, const wchar_t16* lpNewDirectory,
+                                              void* lpSecurityAttributes)
+{
+    (void)lpTemplateDirectory;
+    return CreateDirectoryW(lpNewDirectory, lpSecurityAttributes);
+}
+
+__declspec(dllexport) BOOL PeekNamedPipe(HANDLE hNamedPipe, void* lpBuffer, DWORD nBufferSize, DWORD* lpBytesRead,
+                                         DWORD* lpTotalBytesAvail, DWORD* lpBytesLeftThisMessage)
+{
+    (void)hNamedPipe;
+    (void)lpBuffer;
+    (void)nBufferSize;
+    if (lpBytesRead != (DWORD*)0)
+        *lpBytesRead = 0u;
+    if (lpTotalBytesAvail != (DWORD*)0)
+        *lpTotalBytesAvail = 0u;
+    if (lpBytesLeftThisMessage != (DWORD*)0)
+        *lpBytesLeftThisMessage = 0u;
+    return 1;
+}
+
+__declspec(dllexport) BOOL AreFileApisANSI(void)
+{
+    return 1;
+}
+
+__declspec(dllexport) BOOL IsDBCSLeadByte(unsigned char TestChar)
+{
+    (void)TestChar;
+    return 0;
+}
+
+__declspec(dllexport) BOOL SetFileTime(HANDLE hFile, const void* lpCreationTime, const void* lpLastAccessTime,
+                                       const void* lpLastWriteTime)
+{
+    (void)lpCreationTime;
+    (void)lpLastAccessTime;
+    (void)lpLastWriteTime;
+    return (hFile != (HANDLE)0 && hFile != (HANDLE)(long long)-1) ? 1 : 0;
+}
+
+__declspec(dllexport) BOOL CancelIo(HANDLE hFile)
+{
+    (void)hFile;
+    return 1;
+}
+
+__declspec(dllexport) BOOL DeviceIoControl(HANDLE hDevice, DWORD dwIoControlCode, void* lpInBuffer, DWORD nInBufferSize,
+                                           void* lpOutBuffer, DWORD nOutBufferSize, DWORD* lpBytesReturned,
+                                           void* lpOverlapped)
+{
+    (void)hDevice;
+    (void)dwIoControlCode;
+    (void)lpInBuffer;
+    (void)nInBufferSize;
+    (void)lpOutBuffer;
+    (void)nOutBufferSize;
+    (void)lpOverlapped;
+    if (lpBytesReturned != (DWORD*)0)
+        *lpBytesReturned = 0u;
+    SetLastError(1u /* ERROR_INVALID_FUNCTION */);
+    return 0;
+}
+
+__declspec(dllexport) HANDLE CreateFileMappingA(HANDLE hFile, void* sec, DWORD protect, DWORD sizeHigh, DWORD sizeLow,
+                                                const char* name)
+{
+    if (!name)
+        return CreateFileMappingW(hFile, sec, protect, sizeHigh, sizeLow, (const WCHAR_t*)0);
+    WCHAR_t w[260];
+    int i = 0;
+    while (name[i] && i < 259)
+    {
+        w[i] = (WCHAR_t)(unsigned char)name[i];
+        ++i;
+    }
+    w[i] = 0;
+    return CreateFileMappingW(hFile, sec, protect, sizeHigh, sizeLow, w);
+}
+
+__declspec(dllexport) HANDLE OpenFileMappingA(DWORD desired, BOOL inherit, const char* name)
+{
+    if (!name)
+        return OpenFileMappingW(desired, inherit, (const WCHAR_t*)0);
+    WCHAR_t w[260];
+    int i = 0;
+    while (name[i] && i < 259)
+    {
+        w[i] = (WCHAR_t)(unsigned char)name[i];
+        ++i;
+    }
+    w[i] = 0;
+    return OpenFileMappingW(desired, inherit, w);
+}
+
+__declspec(dllexport) BOOL GetComputerNameW(wchar_t16* lpBuffer, DWORD* nSize)
+{
+    static const wchar_t16 kName[] = {'D', 'U', 'E', 'T', 'O', 'S', 0};
+    if (!nSize)
+        return 0;
+    if (!lpBuffer || *nSize < 7u)
+    {
+        *nSize = 7u;
+        SetLastError(111u /* ERROR_BUFFER_OVERFLOW */);
+        return 0;
+    }
+    for (DWORD i = 0; i < 7u; ++i)
+        lpBuffer[i] = kName[i];
+    *nSize = 6u;
+    return 1;
+}
+
+__declspec(dllexport) int GetLocaleInfoA(unsigned long lcid, unsigned long lctype, char* lpLCData, int cchData)
+{
+    wchar_t16 wbuf[128];
+    int n = GetLocaleInfoW(lcid, lctype, wbuf, 128);
+    if (n <= 0)
+        return 0;
+    if (!lpLCData || cchData == 0)
+        return n;
+    if (cchData < n)
+    {
+        SetLastError(122u /* ERROR_INSUFFICIENT_BUFFER */);
+        return 0;
+    }
+    for (int i = 0; i < n; ++i)
+        lpLCData[i] = (wbuf[i] < 0x80u) ? (char)wbuf[i] : '?';
+    return n;
+}
+
+__declspec(dllexport) BOOL EnumSystemLocalesW(void* lpLocaleEnumProc, DWORD dwFlags)
+{
+    (void)lpLocaleEnumProc;
+    (void)dwFlags;
+    return 1;
+}
+
+__declspec(dllexport) void* AddDllDirectory(const wchar_t16* NewDirectory)
+{
+    (void)NewDirectory;
+    return (void*)0xD11D0001ULL;
 }
 #endif /* !DUETOS_VERIFY_VERSION_IMPL_ONLY */

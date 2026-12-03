@@ -3029,33 +3029,19 @@ void PeexecDeferredTask(void*)
     }
     // The file may live on any mounted FAT volume — Fat32Volume(0) is
     // whichever probed first, not necessarily the one carrying the
-    // staged .exe. Worse, the emulated block path occasionally drops a
-    // FAT-sector read mid-chain (kernel/fs/fat32.cpp ReadFatEntry warns
-    // "sector read failed; treating chain as EOC"), which silently
-    // truncates a multi-cluster file to its first cluster and trips a
-    // BadDosMagic reject. Both failure modes are transient/volume-
-    // dependent, so: scan EVERY volume for the file, and retry the
-    // lookup+read a few times, accepting the read only when it returns
-    // the full size_bytes the dir entry advertises. This rides out the
-    // selection race and the truncating-read flake without changing the
-    // FS itself.
-    // Real apps are far larger than the old 1 MiB / 8 MiB caps — e.g.
-    // Unreal/Unity executables like VNGame.exe are ~24 MiB on disk. The
-    // read buffer is sized to the dir entry and KMalloc'd from the kheap
-    // (then freed right after SpawnPeFile copies the image into the new
-    // address space), rather than reserving a permanent multi-MiB .bss
-    // buffer against boot heap headroom. Capped so a corrupt size can't
-    // try to allocate the whole heap.
-    constexpr duetos::u64 kPeExecMaxBytes = 64u << 20; // 64 MiB
-    duetos::u8* peexec_buf = nullptr;
-    duetos::u64 peexec_cap = 0;
-    duetos::i64 rn = 0;
+    // staged .exe. Scan EVERY mounted volume (re-probing late-arriving
+    // block devices) to find the file, then hand it to SpawnPeFromFat32
+    // which buffers <= 16 MiB in RAM or streams > 16 MiB (up to 512 MiB,
+    // e.g. 150 MiB Godot self-contained binaries) directly from FAT32
+    // into user frames with <320 KiB peak kheap.
+    bool found = false;
+    duetos::u64 file_bytes = 0;
     // Which volume the image actually came off. The scan below tries
     // every mounted FAT volume, and the winner is the one whose
     // directory a side-by-side DLL has to be looked up in — searching
     // volume 0 unconditionally would look in the wrong place.
     duetos::u32 peexec_volume = 0;
-    for (duetos::u32 attempt = 0; attempt < 12 && rn <= 0; ++attempt)
+    for (duetos::u32 attempt = 0; attempt < 12 && !found; ++attempt)
     {
         const duetos::u32 vc = fat::Fat32VolumeCount();
         for (duetos::u32 vi = 0; vi < vc; ++vi)
@@ -3065,43 +3051,30 @@ void PeexecDeferredTask(void*)
             {
                 continue;
             }
-            fat::DirEntry entry;
+            fat::DirEntry entry{};
             if (!fat::Fat32LookupPath(vol, g_peexec_path, &entry))
             {
                 continue;
             }
-            // Lazily size + allocate the read buffer to the file the
-            // first time we locate it on any volume.
-            if (peexec_buf == nullptr)
+            if ((entry.attributes & 0x10) != 0)
             {
-                if (entry.size_bytes == 0 || entry.size_bytes > kPeExecMaxBytes)
-                {
-                    SerialWrite("[peexec] FAIL: file too large (>64 MiB) or empty\n");
-                    return;
-                }
-                peexec_buf = static_cast<duetos::u8*>(duetos::mm::KMalloc(entry.size_bytes));
-                if (peexec_buf == nullptr)
-                {
-                    SerialWrite("[peexec] FAIL: KMalloc for read buffer failed (OOM)\n");
-                    return;
-                }
-                peexec_cap = entry.size_bytes;
+                SerialWrite("[peexec] FAIL: path is a directory\n");
+                return;
             }
-            const duetos::i64 got = fat::Fat32ReadFile(vol, &entry, peexec_buf, peexec_cap);
-            // Accept only a complete read. A short read means a FAT
-            // chain-walk hiccup truncated the file — retry rather than
-            // hand a torn image to the PE loader.
-            if (got > 0 && static_cast<duetos::u64>(got) >= entry.size_bytes)
+            if (entry.size_bytes == 0 || entry.size_bytes > duetos::core::kSpawnPeMaxFileBytes)
             {
-                rn = got;
-                peexec_volume = vi;
-                break;
+                SerialWrite("[peexec] FAIL: file too large (>512 MiB) or empty\n");
+                return;
             }
+            file_bytes = entry.size_bytes;
+            peexec_volume = vi;
+            found = true;
+            break;
         }
-        if (rn <= 0)
+        if (!found)
         {
-            // Re-probe (a late-mounting volume / a transient read may
-            // succeed on the next pass) and back off one tick.
+            // Re-probe (a late-mounting volume may succeed on the next pass)
+            // and back off briefly.
             const duetos::u32 bdc2 = duetos::drivers::storage::BlockDeviceCount();
             for (duetos::u32 h = 0; h < bdc2; ++h)
             {
@@ -3110,17 +3083,13 @@ void PeexecDeferredTask(void*)
             duetos::sched::SchedSleepTicks(10);
         }
     }
-    if (rn <= 0)
+    if (!found)
     {
-        if (peexec_buf != nullptr)
-        {
-            duetos::mm::KFree(peexec_buf);
-        }
         SerialWrite("[peexec] FAIL: file not found / unreadable on any FAT volume\n");
         return;
     }
     SerialWrite("[peexec] read bytes=");
-    SerialWriteHex(static_cast<duetos::u64>(rn));
+    SerialWriteHex(file_bytes);
     SerialWrite("\n");
     // Pass the on-disk origin so DLLs shipped beside the .exe resolve.
     const char* opt_cmdline = (g_peexec_cmdline[0] != '\0') ? g_peexec_cmdline : nullptr;
@@ -3135,17 +3104,14 @@ void PeexecDeferredTask(void*)
     {
         duetos::core::CapSetRemove(spawn_caps, duetos::core::kCapJitCode);
     }
-    const auto pid = duetos::core::SpawnPeFile(g_peexec_path, peexec_buf, static_cast<duetos::u64>(rn), spawn_caps,
-                                               duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
-                                               duetos::core::kTickBudgetTrusted, spawn_caps, peexec_volume,
-                                               g_peexec_path, prepare_cb, nullptr, opt_cmdline);
-    // SpawnPeFile has copied the image into the child's address space;
-    // the read buffer is no longer needed.
-    duetos::mm::KFree(peexec_buf);
+    const auto pid =
+        duetos::core::SpawnPeFromFat32(g_peexec_path, peexec_volume, g_peexec_path, spawn_caps,
+                                       duetos::fs::RamfsTrustedRoot(), duetos::mm::kFrameBudgetTrusted,
+                                       duetos::core::kTickBudgetTrusted, spawn_caps, prepare_cb, nullptr, opt_cmdline);
     SerialWrite("[peexec] spawn pid=");
     SerialWriteHex(pid);
     SerialWrite(pid != 0 ? "  spawned (see [pe-load]/[dll-load] for import resolution)\n"
-                         : "  FAIL: SpawnPeFile returned 0 (load/import error)\n");
+                         : "  FAIL: SpawnPeFromFat32 returned 0 (load/import error)\n");
 }
 
 char g_elfexec_path[256] = {0};

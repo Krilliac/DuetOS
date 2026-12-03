@@ -33,6 +33,8 @@ namespace
 
 constexpr u32 kLabelCap = 32;
 constexpr u32 kPathCap = 96;
+constexpr u32 kArgsCap = 128;
+constexpr u32 kManifestMaxBytes = 512;
 constexpr const char kAppsDir[] = "APPS";
 constexpr const char kSamplePath[] = "APPS/SAMPLE.MNF";
 constexpr const char kSampleBody[] = "; sample shortcut — copy as APPS/<NAME>.MNF\n"
@@ -40,7 +42,8 @@ constexpr const char kSampleBody[] = "; sample shortcut — copy as APPS/<NAME>.
                                      "target=notes\n"
                                      "; alternative form for a PE binary on disk:\n"
                                      ";   name=My PE App\n"
-                                     ";   kind=pe path=APPS/MYAPP.EXE\n";
+                                     ";   kind=pe path=APPS/MYAPP.EXE\n"
+                                     ";   args=-windowed\n";
 
 struct Slot
 {
@@ -48,6 +51,7 @@ struct Slot
     ShortcutKind kind;
     ThemeRole role;      // valid iff kind == Role
     char path[kPathCap]; // valid iff kind == Pe / Elf — FAT32 path, NUL-terminated
+    char args[kArgsCap]; // optional printable ASCII arguments for Pe / Elf
     bool used;
 };
 
@@ -185,6 +189,7 @@ struct ParsedManifest
     ShortcutKind kind;
     ThemeRole role;      // valid iff kind == Role
     char path[kPathCap]; // valid iff kind == Pe / Elf
+    char args[kArgsCap]; // optional printable ASCII arguments for Pe / Elf
 };
 
 // Copy a value into a destination buffer, truncating at cap-1 chars
@@ -214,6 +219,19 @@ bool IsSafeLabel(const char* s)
             has_non_space = true;
     }
     return has_non_space;
+}
+
+bool IsSafeArgs(const char* s)
+{
+    if (s == nullptr)
+        return false;
+    for (u32 i = 0; s[i] != '\0'; ++i)
+    {
+        const unsigned char ch = static_cast<unsigned char>(s[i]);
+        if (ch < 0x20u || ch >= 0x7Fu)
+            return false;
+    }
+    return true;
 }
 
 // Validate a PE/ELF shortcut path: must live strictly under `APPS/` with no
@@ -275,6 +293,7 @@ void TrimLineInPlace(char* line, u64* len)
 //   target=<role>          (Role kind)
 //   kind=pe|elf
 //   path=<fat32 path>      (Pe / Elf kinds; also accepts `kind=pe path=...` on one line)
+//   args=<printable args>  (optional, for Pe / Elf kinds)
 // Returns true if name + (target | (kind + path)) all resolved and passed safety checks.
 bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
 {
@@ -284,12 +303,14 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
     char target[kLabelCap] = {};
     char kind_str[kLabelCap] = {};
     char path[kPathCap] = {};
+    char args[kArgsCap] = {};
     bool have_name = false;
     bool have_target = false;
     bool have_kind = false;
     bool have_path = false;
+    bool have_args = false;
     bool malformed_line = false;
-    char line[160];
+    char line[256];
     u64 lpos = 0;
     for (u64 i = 0; i <= len; ++i)
     {
@@ -360,6 +381,11 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
                     CopyTo(path, kPathCap, val);
                     have_path = true;
                 }
+                else if (StrEqualCaseInsensitive(k, "args"))
+                {
+                    CopyTo(args, kArgsCap, val);
+                    have_args = true;
+                }
             }
             lpos = 0;
             continue;
@@ -370,6 +396,10 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
         }
     }
     if (malformed_line || !have_name || !IsSafeLabel(name))
+    {
+        return false;
+    }
+    if (have_args && !IsSafeArgs(args))
     {
         return false;
     }
@@ -385,6 +415,10 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
             return false;
         out->role = ThemeRole::Notes; // unused for PE/ELF; sentinel
         CopyTo(out->path, kPathCap, path);
+        if (have_args)
+            CopyTo(out->args, kArgsCap, args);
+        else
+            out->args[0] = 0;
     }
     else if (have_target)
     {
@@ -392,6 +426,7 @@ bool ParseManifest(const char* buf, u64 len, ParsedManifest* out)
             return false;
         out->kind = ShortcutKind::Role;
         out->path[0] = 0;
+        out->args[0] = 0;
     }
     else
     {
@@ -425,6 +460,7 @@ void ResetSlots()
         g_slots[i].used = false;
         g_slots[i].label[0] = 0;
         g_slots[i].path[0] = 0;
+        g_slots[i].args[0] = 0;
         g_slots[i].kind = ShortcutKind::Role;
     }
     g_slot_count = 0;
@@ -478,11 +514,11 @@ void StartMenuAppsScan()
         {
             continue;
         }
-        if (e.size_bytes == 0 || e.size_bytes > 256)
+        if (e.size_bytes == 0 || e.size_bytes > kManifestMaxBytes)
         {
             continue;
         }
-        char buf[256];
+        char buf[kManifestMaxBytes];
         const i64 n = fat::Fat32ReadAt(v, &e, 0, buf, e.size_bytes);
         if (n <= 0)
         {
@@ -506,6 +542,8 @@ void StartMenuAppsScan()
         s.role = pm.role;
         for (u32 j = 0; j < kPathCap; ++j)
             s.path[j] = pm.path[j];
+        for (u32 j = 0; j < kArgsCap; ++j)
+            s.args[j] = pm.args[j];
         s.used = true;
         ++g_slot_count;
     }
@@ -573,6 +611,12 @@ bool StartMenuAppsResolve(u32 action_id, ThemeRole* out)
 
 bool StartMenuAppsResolveLaunch(u32 action_id, ShortcutKind* out_kind, ThemeRole* out_role, const char** out_path)
 {
+    return StartMenuAppsResolveLaunchEx(action_id, out_kind, out_role, out_path, nullptr, nullptr);
+}
+
+bool StartMenuAppsResolveLaunchEx(u32 action_id, ShortcutKind* out_kind, ThemeRole* out_role, const char** out_path,
+                                  const char** out_label, const char** out_args)
+{
     if (action_id < kStartMenuAppsActionBase || action_id >= kStartMenuAppsActionBase + kStartMenuAppsMax)
     {
         return false;
@@ -588,6 +632,10 @@ bool StartMenuAppsResolveLaunch(u32 action_id, ShortcutKind* out_kind, ThemeRole
         *out_role = g_slots[slot].role;
     if (out_path != nullptr)
         *out_path = g_slots[slot].path;
+    if (out_label != nullptr)
+        *out_label = g_slots[slot].label;
+    if (out_args != nullptr)
+        *out_args = g_slots[slot].args;
     return true;
 }
 

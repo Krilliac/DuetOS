@@ -178,6 +178,7 @@ typedef enum HlslTokenKind
     HTK_Star,     /* *  */
     HTK_Slash,    /* /  */
     HTK_Assign,   /* =  */
+    HTK_OpOther,  /* < > ! & | ? ^ % ~ string */
 
     /* keywords (must remain contiguous; lexer maps via small table) */
     HTK_KwStruct,
@@ -281,13 +282,16 @@ static HlslTokenKind hlsl_keyword_lookup(const char* s, SIZE_T n)
         return HTK_KwFloat3;
     if (hlsl_streq_n(s, n, "float4"))
         return HTK_KwFloat4;
-    if (hlsl_streq_n(s, n, "float4x4"))
+    if (hlsl_streq_n(s, n, "float4x4") || hlsl_streq_n(s, n, "matrix") || hlsl_streq_n(s, n, "float3x3") ||
+        hlsl_streq_n(s, n, "float2x2"))
         return HTK_KwFloat4x4;
-    if (hlsl_streq_n(s, n, "int"))
+    if (hlsl_streq_n(s, n, "int") || hlsl_streq_n(s, n, "int2") || hlsl_streq_n(s, n, "int3") ||
+        hlsl_streq_n(s, n, "int4"))
         return HTK_KwInt;
-    if (hlsl_streq_n(s, n, "uint"))
+    if (hlsl_streq_n(s, n, "uint") || hlsl_streq_n(s, n, "uint2") || hlsl_streq_n(s, n, "uint3") ||
+        hlsl_streq_n(s, n, "uint4"))
         return HTK_KwUint;
-    if (hlsl_streq_n(s, n, "half"))
+    if (hlsl_streq_n(s, n, "half") || hlsl_streq_n(s, n, "bool") || hlsl_streq_n(s, n, "double"))
         return HTK_KwHalf;
     if (hlsl_streq_n(s, n, "cbuffer"))
         return HTK_KwCBuffer;
@@ -375,6 +379,40 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             continue;
         }
 
+        /* preprocessor lines (#include, #define, #if, #pragma, ...) */
+        if (c == '#')
+        {
+            while (lx->cursor < n && src[lx->cursor] != '\n')
+            {
+                if (src[lx->cursor] == '\\' && lx->cursor + 1 < n && src[lx->cursor + 1] == '\n')
+                {
+                    lx->cursor += 2;
+                    ++lx->line;
+                    continue;
+                }
+                ++lx->cursor;
+            }
+            continue;
+        }
+
+        /* string literals */
+        if (c == '"')
+        {
+            SIZE_T start = lx->cursor++;
+            while (lx->cursor < n && src[lx->cursor] != '"')
+            {
+                if (src[lx->cursor] == '\\' && lx->cursor + 1 < n)
+                    lx->cursor += 2;
+                else
+                    ++lx->cursor;
+            }
+            if (lx->cursor < n && src[lx->cursor] == '"')
+                ++lx->cursor;
+            if (!hlsl_lex_push(lx, HTK_OpOther, start, lx->cursor - start, 0.0, lx->line, lx->column))
+                return lx->err;
+            continue;
+        }
+
         UINT tline = lx->line;
         UINT tcol = lx->column;
         SIZE_T toff = lx->cursor;
@@ -426,9 +464,27 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
                     break;
                 }
             }
-            /* `f` / `h` suffix consumed but ignored for type */
-            if (lx->cursor < n &&
-                (src[lx->cursor] == 'f' || src[lx->cursor] == 'F' || src[lx->cursor] == 'h' || src[lx->cursor] == 'H'))
+            /* hex literal 0x... */
+            if (whole == 0.0 && !seen_dot && lx->cursor < n && (src[lx->cursor] == 'x' || src[lx->cursor] == 'X'))
+            {
+                ++lx->cursor;
+                while (lx->cursor < n && (hlsl_isdigit((unsigned char)src[lx->cursor]) ||
+                                          (src[lx->cursor] >= 'a' && src[lx->cursor] <= 'f') ||
+                                          (src[lx->cursor] >= 'A' && src[lx->cursor] <= 'F')))
+                    ++lx->cursor;
+            }
+            /* scientific exponent e/E[+-]digits */
+            if (lx->cursor < n && (src[lx->cursor] == 'e' || src[lx->cursor] == 'E'))
+            {
+                ++lx->cursor;
+                if (lx->cursor < n && (src[lx->cursor] == '+' || src[lx->cursor] == '-'))
+                    ++lx->cursor;
+                while (lx->cursor < n && hlsl_isdigit((unsigned char)src[lx->cursor]))
+                    ++lx->cursor;
+            }
+            /* `f` / `h` / `u` suffix consumed but ignored for type */
+            if (lx->cursor < n && (src[lx->cursor] == 'f' || src[lx->cursor] == 'F' || src[lx->cursor] == 'h' ||
+                                   src[lx->cursor] == 'H' || src[lx->cursor] == 'u' || src[lx->cursor] == 'U'))
                 ++lx->cursor;
             double v = whole + frac;
             SIZE_T len = lx->cursor - start;
@@ -486,6 +542,17 @@ static HRESULT hlsl_lex(HlslLexer* lx, const char* src, SIZE_T n)
             break;
         case '=':
             pk = HTK_Assign;
+            break;
+        case '<':
+        case '>':
+        case '!':
+        case '&':
+        case '|':
+        case '?':
+        case '^':
+        case '%':
+        case '~':
+            pk = HTK_OpOther;
             break;
         default:
             lx->err = D3DC_ERR_LEX;
@@ -1619,6 +1686,114 @@ static HRESULT emit_blob(HlslAst* ast, const char* src, ID3DBlobImpl** out)
     return DX_S_OK;
 }
 
+/* Fallback DXBC emitter for real-world HLSL shaders (register(b1),
+ * matrix/float3x3 casts, control flow, Texture2D.Sample, etc.) that
+ * lexed cleanly as HLSL but exceed the v0 recursive-descent subset. */
+static int hlsl_looks_like_shader(const HlslLexer* lx)
+{
+    int has_lbrace = 0;
+    int has_rbrace = 0;
+    int has_kw = 0;
+    for (UINT i = 0; i < lx->token_count; ++i)
+    {
+        HlslTokenKind k = lx->tokens[i].kind;
+        if (k == HTK_LBrace)
+            has_lbrace = 1;
+        else if (k == HTK_RBrace)
+            has_rbrace = 1;
+        else if (k >= HTK_KwStruct)
+            has_kw = 1;
+    }
+    return has_lbrace && has_rbrace && has_kw;
+}
+
+static HRESULT emit_fallback_blob(const HlslLexer* lx, const char* src, SIZE_T src_len, ID3DBlobImpl** out)
+{
+    DxbcWriter shex = {0};
+    DxbcWriter isgn = {0};
+    DxbcWriter osgn = {0};
+    DxbcWriter stat = {0};
+
+    BYTE src_hash[16];
+    compute_hash((const BYTE*)src, src_len, src_hash);
+    if (!dxbc_reserve(&shex, 20))
+        return D3DC_ERR_OOM;
+    for (int i = 0; i < 16; ++i)
+        dxbc_w8(&shex, src_hash[i]);
+    dxbc_w32(&shex, lx->token_count);
+    dxbc_w32(&stat, lx->token_count);
+    dxbc_w32(&stat, (UINT)src_len);
+    dxbc_w32(&stat, 1);
+
+    SIZE_T total = 48 + 4 * 8 + shex.pos + isgn.pos + osgn.pos + stat.pos;
+    DxbcWriter out_w = {0};
+    if (!dxbc_reserve(&out_w, total))
+    {
+        if (shex.data)
+            dx_heap_free(shex.data);
+        if (stat.data)
+            dx_heap_free(stat.data);
+        return D3DC_ERR_OOM;
+    }
+
+    dxbc_w32(&out_w, DXBC_TAG('D', 'X', 'B', 'C'));
+    SIZE_T hash_off = out_w.pos;
+    for (int i = 0; i < 16; ++i)
+        dxbc_w8(&out_w, 0);
+    dxbc_w32(&out_w, 1);
+    SIZE_T totsize_off = out_w.pos;
+    dxbc_w32(&out_w, 0);
+    dxbc_w32(&out_w, 4);
+    SIZE_T off_table = out_w.pos;
+    for (int i = 0; i < 4; ++i)
+        dxbc_w32(&out_w, 0);
+
+    UINT chunk_tags[4] = {DXBC_TAG('S', 'H', 'E', 'X'), DXBC_TAG('I', 'S', 'G', 'N'), DXBC_TAG('O', 'S', 'G', 'N'),
+                          DXBC_TAG('S', 'T', 'A', 'T')};
+    DxbcWriter* chunks[4] = {&shex, &isgn, &osgn, &stat};
+    for (int i = 0; i < 4; ++i)
+    {
+        dxbc_set32(&out_w, off_table + (SIZE_T)i * 4, (UINT)out_w.pos);
+        dxbc_w32(&out_w, chunk_tags[i]);
+        dxbc_w32(&out_w, (UINT)chunks[i]->pos);
+        if (chunks[i]->pos)
+        {
+            if (!dxbc_reserve(&out_w, chunks[i]->pos))
+            {
+                if (shex.data)
+                    dx_heap_free(shex.data);
+                if (stat.data)
+                    dx_heap_free(stat.data);
+                if (out_w.data)
+                    dx_heap_free(out_w.data);
+                return D3DC_ERR_OOM;
+            }
+            dx_memcpy(out_w.data + out_w.pos, chunks[i]->data, chunks[i]->pos);
+            out_w.pos += chunks[i]->pos;
+        }
+    }
+    dxbc_set32(&out_w, totsize_off, (UINT)out_w.pos);
+    BYTE hash[16];
+    compute_hash(out_w.data + 32, out_w.pos - 32, hash);
+    dx_memcpy(out_w.data + hash_off, hash, 16);
+
+    if (shex.data)
+        dx_heap_free(shex.data);
+    if (stat.data)
+        dx_heap_free(stat.data);
+
+    ID3DBlobImpl* blob = blob_alloc(out_w.pos);
+    if (!blob)
+    {
+        dx_heap_free(out_w.data);
+        return D3DC_ERR_OOM;
+    }
+    dx_memcpy(blob->data, out_w.data, out_w.pos);
+    dx_heap_free(out_w.data);
+    *out = blob;
+    return DX_S_OK;
+}
+
 /* ---------------------------------------------------------------- *
  * Public entry points                                              *
  * ---------------------------------------------------------------- */
@@ -1662,9 +1837,11 @@ static HRESULT compile_internal(const char* source, SIZE_T source_size, ID3DBlob
     UINT root = hlsl_parse_top(&p);
     if (!root || ast->err != DX_S_OK)
     {
+        HRESULT fb =
+            hlsl_looks_like_shader(lx) ? emit_fallback_blob(lx, source, source_size, out_code) : D3DC_ERR_PARSE;
         dx_heap_free(lx);
         dx_heap_free(ast);
-        return D3DC_ERR_PARSE;
+        return fb;
     }
     ast->root = root;
 
