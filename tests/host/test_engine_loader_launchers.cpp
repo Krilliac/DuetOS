@@ -201,6 +201,26 @@ void TestCanonicalDllAliases()
     EXPECT_EQ(std::string(CanonicalizeDllAlias("SSPICLI.DLL")), "secur32.dll");
     EXPECT_EQ(std::string(CanonicalizeDllAlias("sspicli")), "secur32.dll");
 
+    // Wave-6 DirectX / XAudio2 / XInput / D3DCompiler runtime version aliases.
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xaudio2_9.dll")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("XAudio2_9.DLL")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xaudio2_9")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xaudio2_9redist.dll")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("XAUDIO2_9REDIST")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xaudio2_7.dll")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("XAUDIO2_7.DLL")), "xaudio2_8.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xaudio2_7")), "xaudio2_8.dll");
+
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xinput9_1_0.dll")), "xinput1_4.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("XINPUT9_1_0.DLL")), "xinput1_4.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("xinput9_1_0")), "xinput1_4.dll");
+
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("d3dcompiler_43.dll")), "d3dcompiler_47.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("D3DCOMPILER_43.DLL")), "d3dcompiler_47.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("d3dcompiler_43")), "d3dcompiler_47.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("d3dcompiler_46.dll")), "d3dcompiler_47.dll");
+    EXPECT_EQ(std::string(CanonicalizeDllAlias("D3DCompiler_46")), "d3dcompiler_47.dll");
+
     // Non-aliased names must pass through verbatim without mutation.
     const char* unchanged[] = {
         "kernel32.dll",
@@ -210,6 +230,11 @@ void TestCanonicalDllAliases()
         "ucrtbase.dll",
         "ws2_32.dll",
         "secur32.dll",
+        "xaudio2_8.dll",
+        "xinput1_4.dll",
+        "xinput1_3.dll",
+        "d3dcompiler_47.dll",
+        "d3dcompiler.dll",
         "shcore.dll",
         "avrt.dll",
         "imm32.dll",
@@ -406,9 +431,12 @@ void TestSourceWiringAndSec008Contracts()
     EXPECT_TRUE(spawn_cpp.find("PeLoadStream(") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("u64 SpawnPeFromFat32(") != std::string::npos);
 
-    // Runtime DLL lookup & LoadLibrary alias wiring.
+    // Runtime DLL lookup & LoadLibrary alias wiring (literal-first, case-folded
+    // /lib/ lookup, then canonical alias fallback across pe_loader/process/syscall).
+    EXPECT_TRUE(pe_loader.find("if (try_target(dll_name))") != std::string::npos);
     EXPECT_TRUE(proc_cpp.find("CanonicalizeDllAlias(") != std::string::npos);
     EXPECT_TRUE(syscall_cpp.find("CanonicalizeDllAlias(") != std::string::npos);
+    EXPECT_TRUE(syscall_cpp.find("lookup_lib(lower_leaf)") != std::string::npos);
 
     // All 4 launchers use SpawnPeFromFat32.
     EXPECT_TRUE(boot_cpp.find("SpawnPeFromFat32(") != std::string::npos);
@@ -451,12 +479,19 @@ void TestConcurrentPureHelpersTsan()
         workers.emplace_back(
             [&failed, t]()
             {
+                static constexpr const char* kInputs[] = {
+                    "VCRUNTIME140_1D.DLL", "WSOCK32.dll",     "XAudio2_9.dll",      "xaudio2_9redist",
+                    "XAUDIO2_7.DLL",       "xinput9_1_0.dll", "D3DCompiler_43.dll", "d3dcompiler_46",
+                };
+                static constexpr const char* kExpected[] = {
+                    "vcruntime140_1.dll", "ws2_32.dll",    "xaudio2_8.dll",      "xaudio2_8.dll",
+                    "xaudio2_8.dll",      "xinput1_4.dll", "d3dcompiler_47.dll", "d3dcompiler_47.dll",
+                };
                 for (int iter = 0; iter < 5000; ++iter)
                 {
-                    const char* alias =
-                        duetos::core::CanonicalizeDllAlias((iter + t) % 2 == 0 ? "VCRUNTIME140_1D.DLL" : "WSOCK32.dll");
-                    const char* expected = ((iter + t) % 2 == 0) ? "vcruntime140_1.dll" : "ws2_32.dll";
-                    if (std::strcmp(alias, expected) != 0)
+                    const int slot = (iter + t) & 7;
+                    const char* alias = duetos::core::CanonicalizeDllAlias(kInputs[slot]);
+                    if (std::strcmp(alias, kExpected[slot]) != 0)
                         failed.store(true, std::memory_order_relaxed);
                     if (duetos::core::PeSectionMappedBytes(8u, 0x02dc3408u, 0x06996000u, 0x06997000u) != 8ULL)
                         failed.store(true, std::memory_order_relaxed);

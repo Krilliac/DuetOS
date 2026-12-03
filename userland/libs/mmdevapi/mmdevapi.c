@@ -37,6 +37,20 @@ static long long mmdev_audio_write(const void* pcm, DWORD byte_len)
     return rv;
 }
 
+static unsigned long long mmdev_now_ns(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18 /* SYS_NOW_NS */) : "memory");
+    return (unsigned long long)rv;
+}
+
+static void mmdev_sleep_ms(unsigned long long ms)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)19 /* SYS_SLEEP_MS */), "D"((long long)ms) : "memory");
+    (void)rv;
+}
+
 /* Well-known WASAPI / MMDevice GUIDs */
 static const DxGuid kIID_IClassFactory = {0x00000001, 0x0000, 0x0000, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 static const DxGuid kCLSID_MMDeviceEnumerator = {
@@ -54,10 +68,18 @@ static const DxGuid kIID_IAudioRenderClient = {
  * IAudioRenderClient (IUnknown + GetBuffer / ReleaseBuffer)        *
  * ---------------------------------------------------------------- */
 
+typedef struct AudioClientImpl AudioClientImpl;
+static ULONG ac_AddRef(AudioClientImpl* self);
+static ULONG ac_Release(AudioClientImpl* self);
+static void ac_advance_clock(AudioClientImpl* ac);
+static void ac_record_submit(AudioClientImpl* ac, UINT num_frames);
+static void ac_pace_after_submit(AudioClientImpl* ac, UINT num_frames);
+
 typedef struct AudioRenderClientImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
+    AudioClientImpl* client;
     UINT block_align;
     UINT buffer_frames;
     BYTE* staging;
@@ -87,6 +109,8 @@ static ULONG arc_Release(AudioRenderClientImpl* self)
 {
     if (--self->refcount == 0)
     {
+        if (self->client)
+            ac_Release(self->client);
         if (self->staging)
             dx_heap_free(self->staging);
         dx_heap_free(self);
@@ -122,6 +146,7 @@ static HRESULT arc_GetBuffer(AudioRenderClientImpl* self, UINT num_frames, BYTE*
 
 static HRESULT arc_ReleaseBuffer(AudioRenderClientImpl* self, UINT num_frames, DWORD flags)
 {
+    ac_record_submit(self->client, num_frames);
     if ((flags & 2u /* AUDCLNT_BUFFERFLAGS_SILENT */) == 0 && self->staging && num_frames > 0)
     {
         UINT bytes = num_frames * (self->block_align ? self->block_align : 4u);
@@ -129,6 +154,7 @@ static HRESULT arc_ReleaseBuffer(AudioRenderClientImpl* self, UINT num_frames, D
             bytes = self->staging_bytes;
         (void)mmdev_audio_write(self->staging, bytes);
     }
+    ac_pace_after_submit(self->client, num_frames);
     return DX_S_OK;
 }
 
@@ -140,7 +166,7 @@ static void* const g_arc_vtbl[5] = {
  * IAudioClient (IUnknown(3) + 12 methods)                          *
  * ---------------------------------------------------------------- */
 
-typedef struct AudioClientImpl
+struct AudioClientImpl
 {
     void* const* lpVtbl;
     ULONG refcount;
@@ -149,7 +175,68 @@ typedef struct AudioClientImpl
     UINT bits;
     UINT buffer_frames;
     int started;
-} AudioClientImpl;
+    UINT queued_frames;
+    unsigned long long last_ns;
+};
+
+static void ac_advance_clock(AudioClientImpl* ac)
+{
+    if (!ac)
+        return;
+    unsigned long long now = mmdev_now_ns();
+    if (!ac->started || ac->last_ns == 0ULL)
+    {
+        ac->last_ns = now;
+        return;
+    }
+    if (now <= ac->last_ns)
+        return;
+    unsigned long long dt_ns = now - ac->last_ns;
+    UINT sr = ac->sample_rate ? ac->sample_rate : 48000u;
+    if (dt_ns > 2000000000ULL)
+    {
+        ac->queued_frames = 0u;
+        ac->last_ns = now;
+        return;
+    }
+    unsigned long long drained = (dt_ns * (unsigned long long)sr) / 1000000000ULL;
+    if (drained > 0ULL)
+    {
+        unsigned long long consumed_ns = (drained * 1000000000ULL) / (unsigned long long)sr;
+        ac->last_ns += consumed_ns;
+        if (drained >= (unsigned long long)ac->queued_frames)
+            ac->queued_frames = 0u;
+        else
+            ac->queued_frames -= (UINT)drained;
+    }
+}
+
+static void ac_record_submit(AudioClientImpl* ac, UINT num_frames)
+{
+    if (!ac)
+        return;
+    ac_advance_clock(ac);
+    ac->queued_frames += num_frames;
+    if (ac->buffer_frames > 0u && ac->queued_frames > ac->buffer_frames)
+        ac->queued_frames = ac->buffer_frames;
+}
+
+static void ac_pace_after_submit(AudioClientImpl* ac, UINT num_frames)
+{
+    if (!ac || !ac->started || ac->buffer_frames == 0u)
+        return;
+    if (ac->queued_frames * 4u >= ac->buffer_frames * 3u)
+    {
+        UINT sr = ac->sample_rate ? ac->sample_rate : 48000u;
+        unsigned long long pace_ms = ((unsigned long long)num_frames * 1000ULL) / (unsigned long long)sr;
+        if (pace_ms < 5ULL)
+            pace_ms = 5ULL;
+        if (pace_ms > 20ULL)
+            pace_ms = 20ULL;
+        mmdev_sleep_ms(pace_ms);
+        ac_advance_clock(ac);
+    }
+}
 
 static HRESULT ac_QueryInterface(AudioClientImpl* self, REFIID riid, void** out)
 {
@@ -223,10 +310,15 @@ static HRESULT ac_GetStreamLatency(AudioClientImpl* self, REFERENCE_TIME* out_la
 
 static HRESULT ac_GetCurrentPadding(AudioClientImpl* self, UINT* out_pad)
 {
-    (void)self;
     if (!out_pad)
         return DX_E_POINTER;
-    *out_pad = 0u;
+    ac_advance_clock(self);
+    if (self->started && self->buffer_frames > 0u && self->queued_frames * 4u >= self->buffer_frames * 3u)
+    {
+        mmdev_sleep_ms(5ULL);
+        ac_advance_clock(self);
+    }
+    *out_pad = self->queued_frames;
     return DX_S_OK;
 }
 
@@ -279,11 +371,13 @@ static HRESULT ac_GetDevicePeriod(AudioClientImpl* self, REFERENCE_TIME* def_per
 static HRESULT ac_Start(AudioClientImpl* self)
 {
     self->started = 1;
+    self->last_ns = mmdev_now_ns();
     return DX_S_OK;
 }
 
 static HRESULT ac_Stop(AudioClientImpl* self)
 {
+    ac_advance_clock(self);
     self->started = 0;
     return DX_S_OK;
 }
@@ -291,6 +385,8 @@ static HRESULT ac_Stop(AudioClientImpl* self)
 static HRESULT ac_Reset(AudioClientImpl* self)
 {
     self->started = 0;
+    self->queued_frames = 0u;
+    self->last_ns = 0ULL;
     return DX_S_OK;
 }
 
@@ -316,6 +412,8 @@ static HRESULT ac_GetService(AudioClientImpl* self, REFIID riid, void** ppv)
         dx_memzero(rc, sizeof(*rc));
         rc->lpVtbl = g_arc_vtbl;
         rc->refcount = 1;
+        rc->client = self;
+        ac_AddRef(self);
         rc->block_align = (self->channels ? self->channels : 2u) * ((self->bits ? self->bits : 16u) / 8u);
         rc->buffer_frames = self->buffer_frames;
         *ppv = rc;

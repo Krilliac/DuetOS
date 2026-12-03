@@ -532,6 +532,50 @@ typedef struct DuetThrdState
     volatile unsigned int detached;
 } DuetThrdState;
 
+#define MSVCP_THRD_PTR_CAP 64
+static void* g_msvcp_thrd_ptrs[MSVCP_THRD_PTR_CAP];
+
+static void msvcp_thrd_ptr_register(void* p)
+{
+    for (int i = 0; i < MSVCP_THRD_PTR_CAP; ++i)
+    {
+        void* expect = (void*)0;
+        if (__atomic_compare_exchange_n(&g_msvcp_thrd_ptrs[i], &expect, p, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return;
+    }
+}
+
+static int msvcp_thrd_ptr_contains(void* p)
+{
+    for (int i = 0; i < MSVCP_THRD_PTR_CAP; ++i)
+    {
+        if (__atomic_load_n(&g_msvcp_thrd_ptrs[i], __ATOMIC_ACQUIRE) == p)
+            return 1;
+    }
+    return 0;
+}
+
+static int msvcp_thrd_ptr_unregister(void* p)
+{
+    for (int i = 0; i < MSVCP_THRD_PTR_CAP; ++i)
+    {
+        if (__atomic_load_n(&g_msvcp_thrd_ptrs[i], __ATOMIC_ACQUIRE) == p)
+        {
+            void* expect = p;
+            if (__atomic_compare_exchange_n(&g_msvcp_thrd_ptrs[i], &expect, (void*)0, 0, __ATOMIC_ACQ_REL,
+                                            __ATOMIC_RELAXED))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+static int msvcp_is_kernel_thread_handle(unsigned long long raw)
+{
+    const unsigned long long tag = raw & 0xFFFULL;
+    return raw <= 0x7FFFFFFFULL && tag >= 0x400ULL && tag < 0x500ULL;
+}
+
 static unsigned int msvcp_thrd_trampoline(void* raw)
 {
     DuetThrdState* st = (DuetThrdState*)raw;
@@ -540,7 +584,10 @@ static unsigned int msvcp_thrd_trampoline(void* raw)
     __atomic_store_n(&st->done, 1u, __ATOMIC_RELEASE);
     msvcp_wake_addr(&st->done, 1);
     if (__atomic_load_n(&st->detached, __ATOMIC_ACQUIRE))
+    {
+        (void)msvcp_thrd_ptr_unregister(st);
         msvcp_free(st);
+    }
     return (unsigned int)rc;
 }
 
@@ -556,6 +603,7 @@ __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void
     st->done = 0;
     st->result = 0;
     st->detached = 0;
+    msvcp_thrd_ptr_register(st);
     long long h = -1;
     __asm__ volatile("int $0x80"
                      : "=a"(h)
@@ -564,6 +612,7 @@ __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void
                      : "memory");
     if (h < 0)
     {
+        (void)msvcp_thrd_ptr_unregister(st);
         msvcp_free(st);
         return THRD_ERROR;
     }
@@ -574,9 +623,39 @@ __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void
 
 __declspec(dllexport) int _Thrd_join(DuetThrdT thr, int* res)
 {
-    DuetThrdState* st = (DuetThrdState*)thr.hnd;
-    if (!st)
+    if (!thr.hnd)
         return THRD_ERROR;
+    const unsigned long long raw = (unsigned long long)thr.hnd;
+    if (!msvcp_thrd_ptr_unregister(thr.hnd) && (raw < 0x10000ULL || msvcp_is_kernel_thread_handle(raw)))
+    {
+        /* MSVC std::thread creates threads via ucrtbase!_beginthreadex, which
+         * stores a kernel Win32 thread handle (0x400..0x4FF) directly in
+         * thr.hnd instead of a DuetThrdState*. Wait + query exit code via
+         * kernel syscalls and never dereference or free the handle. */
+        long long wait_rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(wait_rv)
+                         : "a"((long long)54) /* SYS_THREAD_WAIT */, "D"((long long)raw), "S"((long long)0xFFFFFFFFu)
+                         : "memory");
+        (void)wait_rv;
+        if (res)
+        {
+            long long ec = 0;
+            __asm__ volatile("int $0x80"
+                             : "=a"(ec)
+                             : "a"((long long)55) /* SYS_THREAD_EXIT_CODE */, "D"((long long)raw)
+                             : "memory");
+            *res = (ec >= 0) ? (int)(ec & 0xFFFFFFFFLL) : 0;
+        }
+        long long close_rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(close_rv)
+                         : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"((long long)raw)
+                         : "memory");
+        (void)close_rv;
+        return THRD_SUCCESS;
+    }
+    DuetThrdState* st = (DuetThrdState*)thr.hnd;
     while (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE) == 0u)
     {
         unsigned int zero = 0u;
@@ -590,12 +669,18 @@ __declspec(dllexport) int _Thrd_join(DuetThrdT thr, int* res)
 
 __declspec(dllexport) int _Thrd_detach(DuetThrdT thr)
 {
-    DuetThrdState* st = (DuetThrdState*)thr.hnd;
-    if (!st)
+    if (!thr.hnd)
         return THRD_ERROR;
+    const unsigned long long raw = (unsigned long long)thr.hnd;
+    if (raw < 0x10000ULL || (msvcp_is_kernel_thread_handle(raw) && !msvcp_thrd_ptr_contains(thr.hnd)))
+        return THRD_SUCCESS;
+    DuetThrdState* st = (DuetThrdState*)thr.hnd;
     __atomic_store_n(&st->detached, 1u, __ATOMIC_RELEASE);
     if (__atomic_load_n(&st->done, __ATOMIC_ACQUIRE) != 0u)
+    {
+        (void)msvcp_thrd_ptr_unregister(st);
         msvcp_free(st);
+    }
     return THRD_SUCCESS;
 }
 
@@ -1213,15 +1298,39 @@ __declspec(dllexport) long long msvcp_sb_a_xsgetn(MsvcStreambufA* sb, char* dst,
 {
     if (!sb || !dst || count <= 0)
         return 0;
+    msvcp_sb_a_ensure_ptrs(sb);
     long long got = 0;
     while (got < count)
     {
-        int c = msvcp_sb_a_sbumpc(sb);
-        if (c == -1)
-            break;
-        dst[got++] = (char)c;
+        if (*sb->ignext && *sb->igcount > 0)
+        {
+            long long avail = (long long)*sb->igcount;
+            long long chunk = (count - got < avail) ? (count - got) : avail;
+            const char* src = *sb->ignext;
+            for (long long i = 0; i < chunk; ++i)
+                dst[got + i] = src[i];
+            *sb->ignext += chunk;
+            *sb->igcount -= (int)chunk;
+            got += chunk;
+        }
+        else
+        {
+            int c = msvcp_sb_a_sbumpc(sb);
+            if (c == -1)
+                break;
+            dst[got++] = (char)c;
+        }
     }
     return got;
+}
+
+static long long msvcp_sb_a_sgetn_virt(MsvcStreambufA* sb, char* dst, long long count)
+{
+    if (!sb || !dst || count <= 0)
+        return 0;
+    if (sb->vtbl && sb->vtbl[8] && sb->vtbl[8] != (void*)msvcp_sb_a_xsgetn)
+        return ((MsvcSbXsgetnFn)sb->vtbl[8])(sb, dst, count);
+    return msvcp_sb_a_xsgetn(sb, dst, count);
 }
 
 static void* const g_msvcp_sb_vtbl[16] = {
@@ -1336,8 +1445,18 @@ __declspec(dllexport) MsvcBasicIos* msvcp_ios_ctor(MsvcBasicIos* ios)
     return ios;
 }
 
+static void msvcp_is_set_chcount(void* self, long long count)
+{
+    if (!self)
+        return;
+    const int* vb = *(const int* const*)self;
+    if (vb && vb[1] >= 16 && vb[1] <= 4096)
+        *(long long*)((char*)self + 8) = count;
+}
+
 __declspec(dllexport) void* msvcp_stream_ctor_sb(void* self, void* sb)
 {
+    msvcp_is_set_chcount(self, 0);
     MsvcBasicIos* ios = msvcp_ios_from_stream(self);
     if (ios)
     {
@@ -1639,6 +1758,7 @@ __declspec(dllexport) unsigned char msvcp_is_ipfx(void* self, unsigned char nosk
 
 __declspec(dllexport) int msvcp_is_peek(void* self)
 {
+    msvcp_is_set_chcount(self, 0);
     MsvcBasicIos* ios = msvcp_ios_from_stream(self);
     if (!ios || !ios->mystrbuf || (ios->mystate & 6))
         return -1;
@@ -1650,10 +1770,23 @@ __declspec(dllexport) int msvcp_is_peek(void* self)
 
 __declspec(dllexport) void* msvcp_is_read(void* self, char* dst, long long n)
 {
+    msvcp_is_set_chcount(self, 0);
     MsvcBasicIos* ios = msvcp_ios_from_stream(self);
     if (!ios || !ios->mystrbuf)
+    {
+        if (ios)
+            ios->mystate |= 2; /* failbit */
         return self;
-    long long got = msvcp_sb_a_xsgetn((MsvcStreambufA*)ios->mystrbuf, dst, n);
+    }
+    if (ios->mystate != 0)
+    {
+        ios->mystate |= 2; /* failbit */
+        return self;
+    }
+    if (n <= 0)
+        return self;
+    long long got = msvcp_sb_a_sgetn_virt((MsvcStreambufA*)ios->mystrbuf, dst, n);
+    msvcp_is_set_chcount(self, got);
     if (got < n)
         ios->mystate |= 3; /* eofbit | failbit */
     return self;

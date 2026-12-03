@@ -94,6 +94,31 @@ bool PathStrEqual(const char* a, const char* b)
     return false; // key longer than the cap — treat as miss
 }
 
+// Relaxed atomic word-copy helpers for seqlock-protected DirEntry slots.
+// C++20/23 requires both sides of a seqlock payload to use atomic accesses so
+// concurrent speculative reads by `PathCacheGetSeqlock` are formally race-free
+// (and TSan-clean) while lowering to plain loads/stores on x86_64.
+static_assert(alignof(DirEntry) >= sizeof(u32) && (sizeof(DirEntry) % sizeof(u32)) == 0,
+              "DirEntry must be 4-byte aligned and sized for atomic seqlock copies");
+
+void AtomicLoadDirEntry(DirEntry& dst, const DirEntry& src)
+{
+    constexpr u32 kWords = static_cast<u32>(sizeof(DirEntry) / sizeof(u32));
+    auto* d = reinterpret_cast<u32*>(&dst);
+    const auto* s = reinterpret_cast<const u32*>(&src);
+    for (u32 i = 0; i < kWords; ++i)
+        d[i] = __atomic_load_n(&s[i], __ATOMIC_RELAXED);
+}
+
+void AtomicStoreDirEntry(DirEntry& dst, const DirEntry& src)
+{
+    constexpr u32 kWords = static_cast<u32>(sizeof(DirEntry) / sizeof(u32));
+    auto* d = reinterpret_cast<u32*>(&dst);
+    const auto* s = reinterpret_cast<const u32*>(&src);
+    for (u32 i = 0; i < kWords; ++i)
+        __atomic_store_n(&d[i], s[i], __ATOMIC_RELAXED);
+}
+
 // Returns true and fills *out / *found_out on a live cache hit.
 // CALLER MUST HOLD `Fat32Guard`. The mutex-free fast path lives in
 // `PathCacheGetSeqlock` below — this slow variant exists for code
@@ -103,11 +128,26 @@ bool PathStrEqual(const char* a, const char* b)
 bool PathCacheGet(const Volume* v, const char* path, DirEntry* out, bool* found_out)
 {
     const PathCacheEntry& e = g_path_cache[PathHash(v, path) % kPathCacheSlots];
-    if (!e.valid || e.gen != g_path_cache_gen || e.v != v || !PathStrEqual(e.path, path))
+    const u64 cur_gen = __atomic_load_n(&g_path_cache_gen, __ATOMIC_RELAXED);
+    if (!__atomic_load_n(&e.valid, __ATOMIC_RELAXED) || __atomic_load_n(&e.gen, __ATOMIC_RELAXED) != cur_gen ||
+        __atomic_load_n(&e.v, __ATOMIC_RELAXED) != v)
+    {
         return false;
-    *found_out = e.found;
-    if (e.found)
-        CopyEntry(*out, e.entry);
+    }
+    char snap_path[kPathCacheKeyMax];
+    for (u32 i = 0; i < kPathCacheKeyMax; ++i)
+    {
+        snap_path[i] = __atomic_load_n(&e.path[i], __ATOMIC_RELAXED);
+        if (snap_path[i] == 0)
+            break;
+    }
+    snap_path[kPathCacheKeyMax - 1] = 0;
+    if (!PathStrEqual(snap_path, path))
+        return false;
+    const bool found = __atomic_load_n(&e.found, __ATOMIC_RELAXED);
+    *found_out = found;
+    if (found)
+        AtomicLoadDirEntry(*out, e.entry);
     return true;
 }
 
@@ -130,11 +170,12 @@ bool PathCacheGet(const Volume* v, const char* path, DirEntry* out, bool* found_
 // (`Fat32InvalidatePathCache`, called from every mutating API)
 // downgrades to a miss instead of returning a stale entry.
 //
-// Memory ordering: ACQUIRE on both seq loads pairs with the
-// RELEASE writes in `PathCachePut`. ACQUIRE on the gen load
-// pairs with the RELEASE in `Fat32InvalidatePathCache` so an
-// invalidation that landed BEFORE this reader started observes
-// as a generation mismatch.
+// Memory ordering: ACQUIRE on `seq_before` + relaxed atomic payload
+// loads + ACQUIRE fence before `seq_after` pair with the RELEASE
+// writes + fence in `PathCachePut`. ACQUIRE on the gen load pairs
+// with the RELEASE in `Fat32InvalidatePathCache` so an invalidation
+// that landed BEFORE this reader started observes as a generation
+// mismatch.
 //
 // Returns true (with `*found_out`/`*out` filled) on a clean hit;
 // false otherwise — caller proceeds under the guard.
@@ -149,23 +190,26 @@ bool PathCacheGetSeqlock(const Volume* v, const char* path, DirEntry* out, bool*
         return false;
     }
 
-    // Snapshot the entry fields into stack locals so a concurrent
-    // writer can't tear our values mid-read.
-    const Volume* snap_v = e.v;
-    const u64 snap_gen = e.gen;
-    const bool snap_valid = e.valid;
-    const bool snap_found = e.found;
+    // Snapshot the entry fields via relaxed atomic loads so a concurrent
+    // writer cannot cause a C++ data race; torn snapshots are discarded
+    // by the seq_after check below.
+    const Volume* snap_v = __atomic_load_n(&e.v, __ATOMIC_RELAXED);
+    const u64 snap_gen = __atomic_load_n(&e.gen, __ATOMIC_RELAXED);
+    const bool snap_valid = __atomic_load_n(&e.valid, __ATOMIC_RELAXED);
+    const bool snap_found = __atomic_load_n(&e.found, __ATOMIC_RELAXED);
     char snap_path[kPathCacheKeyMax];
     for (u32 i = 0; i < kPathCacheKeyMax; ++i)
     {
-        snap_path[i] = e.path[i];
+        snap_path[i] = __atomic_load_n(&e.path[i], __ATOMIC_RELAXED);
         if (snap_path[i] == 0)
             break;
     }
+    snap_path[kPathCacheKeyMax - 1] = 0;
     DirEntry snap_entry;
     if (snap_valid && snap_found)
-        CopyEntry(snap_entry, e.entry);
+        AtomicLoadDirEntry(snap_entry, e.entry);
 
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const u64 seq_after = __atomic_load_n(&e.write_seq, __ATOMIC_ACQUIRE);
     if (seq_after != seq_before)
     {
@@ -203,20 +247,22 @@ void PathCachePut(const Volume* v, const char* path, bool found, const DirEntry*
     PathCacheEntry& e = g_path_cache[PathHash(v, path) % kPathCacheSlots];
 
     // Seqlock write: bump to odd FIRST so a concurrent reader sees
-    // the in-flight write and bails. Release-store pairs with the
-    // reader's acquire-load above.
+    // the in-flight write and bails. Release-store + fence pairs with
+    // the reader's acquire-load above.
     const u64 prev_seq = __atomic_load_n(&e.write_seq, __ATOMIC_RELAXED);
     const u64 odd_seq = (prev_seq | 1u);
     __atomic_store_n(&e.write_seq, odd_seq, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    e.v = v;
-    e.gen = g_path_cache_gen;
-    e.valid = true;
-    e.found = found;
+    const u64 cur_gen = __atomic_load_n(&g_path_cache_gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.v, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.gen, cur_gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.valid, true, __ATOMIC_RELAXED);
+    __atomic_store_n(&e.found, found, __ATOMIC_RELAXED);
     for (u32 i = 0; i <= n; ++i)
-        e.path[i] = path[i];
+        __atomic_store_n(&e.path[i], path[i], __ATOMIC_RELAXED);
     if (found && entry != nullptr)
-        CopyEntry(e.entry, *entry);
+        AtomicStoreDirEntry(e.entry, *entry);
 
     // Bump to next even — reader that started before this update
     // either saw odd (bailed) or sees a different even (bails on
@@ -394,7 +440,7 @@ void Fat32InvalidatePathCache()
     // (every mutating API does), so the read-modify-write doesn't
     // race a peer writer; the atomic is only for the publish edge
     // against fast-path readers.
-    u64 next = g_path_cache_gen + 1;
+    u64 next = __atomic_load_n(&g_path_cache_gen, __ATOMIC_RELAXED) + 1;
     if (next == 0)
         next = 1; // skip the "never filled" sentinel on wrap
     __atomic_store_n(&g_path_cache_gen, next, __ATOMIC_RELEASE);

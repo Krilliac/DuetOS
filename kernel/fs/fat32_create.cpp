@@ -108,93 +108,171 @@ bool MakeSfn(const char* name, u8* out_11)
     return true;
 }
 
-// Detects whether an input name requires an LFN sequence to
-// round-trip losslessly: any lowercase, any multi-dot, any
-// length > 8 base or > 3 ext, or any char outside the narrow SFN
-// character set. If this returns false, MakeSfn succeeds and the
-// input equals its 8.3 form (case-lost but spec-compliant).
-bool NeedsLfn(const char* name)
+bool IsSfnSafeUpperChar(char c)
+{
+    if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+        return true;
+    const char kExtra[] = "!#$%&'()-@^_`{}~";
+    for (u32 i = 0; kExtra[i] != 0; ++i)
+    {
+        if (c == kExtra[i])
+            return true;
+    }
+    return false;
+}
+
+// Validate a single FAT32 directory-entry basename before attempting SFN or
+// LFN emission. Rejects empty, oversized (> 127 chars), dot-only / space-only
+// names (including "." and ".."), control bytes (< 0x20), and FAT-reserved
+// path/wildcard characters.
+bool IsValidFatName(const char* name)
 {
     if (name == nullptr || name[0] == 0)
         return false;
     u32 n = 0;
+    bool has_non_dot_space = false;
     while (name[n] != 0)
-        ++n;
-    u32 dot_count = 0;
-    for (u32 i = 0; i < n; ++i)
-        if (name[i] == '.')
-            ++dot_count;
-    if (dot_count > 1)
-        return true;
-
-    // Any lowercase -> need LFN for case preservation.
-    for (u32 i = 0; i < n; ++i)
-        if (name[i] >= 'a' && name[i] <= 'z')
-            return true;
-
-    // Length check 8.3.
-    u32 dot_pos = 0xFFFFFFFFu;
-    for (u32 i = 0; i < n; ++i)
-        if (name[i] == '.')
+    {
+        if (n >= sizeof(DirEntry::name) - 1)
+            return false;
+        const char c = name[n];
+        const u8 uc = static_cast<u8>(c);
+        if (uc < 0x20 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' ||
+            c == '>' || c == '|')
         {
-            dot_pos = i;
-            break;
+            return false;
         }
+        if (c != '.' && c != ' ')
+            has_non_dot_space = true;
+        ++n;
+    }
+    return has_non_dot_space;
+}
+
+// Detects whether an input name requires an LFN sequence to
+// round-trip losslessly: any lowercase, any multi-dot, leading or
+// trailing dot, any length > 8 base or > 3 ext, or any char outside
+// the strict uppercase SFN character set. If this returns false (on
+// a name that passed IsValidFatName), MakeSfn succeeds and the input
+// round-trips identically in 8.3 form.
+bool NeedsLfn(const char* name)
+{
+    if (name == nullptr || name[0] == 0)
+        return false;
+    if (static_cast<u8>(name[0]) == 0xE5)
+        return true;
+    u32 n = 0;
+    u32 dot_count = 0;
+    u32 dot_pos = 0xFFFFFFFFu;
+    while (name[n] != 0)
+    {
+        const char c = name[n];
+        if (c >= 'a' && c <= 'z')
+            return true;
+        if (c == '.')
+        {
+            ++dot_count;
+            if (dot_count > 1)
+                return true;
+            dot_pos = n;
+        }
+        else if (!IsSfnSafeUpperChar(c))
+        {
+            return true;
+        }
+        ++n;
+    }
     const u32 base_len = (dot_pos == 0xFFFFFFFFu) ? n : dot_pos;
     const u32 ext_len = (dot_pos == 0xFFFFFFFFu) ? 0 : (n - dot_pos - 1);
-    if (base_len > 8 || ext_len > 3)
+    if (base_len == 0 || base_len > 8 || ext_len > 3)
         return true;
+    if (dot_pos != 0xFFFFFFFFu && ext_len == 0)
+        return true; // trailing dot ("FOO.") needs LFN to preserve the dot
     return false;
 }
 
-// FAT LFN checksum of the 11-byte SFN. Spec algorithm — rotates
-// right then adds the byte.
+// FAT LFN checksum of the 11-byte SFN — delegates to the shared
+// directory-side helper so reader and writer can never drift.
 u8 SfnChecksum(const u8* sfn11)
 {
-    u8 sum = 0;
-    for (u32 i = 0; i < 11; ++i)
+    return ComputeLfnChecksum(sfn11);
+}
+
+// True via `*out_exists` iff `dir_cluster` already contains a live
+// on-disk directory entry whose raw 11-byte SFN equals `sfn11`.
+// Compares raw on-disk SFN bytes rather than LFN-decoded DirEntry::name
+// so sibling LFN entries cannot collide on the same short alias (e.g.
+// two siblings both receiving "MATERI~1"). Returns false on I/O error.
+bool SfnExistsInDir(const Volume& v, u32 dir_cluster, const u8 sfn11[11], bool* out_exists)
+{
+    if (out_exists == nullptr)
+        return false;
+    struct Ctx
     {
-        sum = static_cast<u8>((((sum & 1) ? 0x80 : 0) + (sum >> 1) + sfn11[i]) & 0xFF);
+        const u8* want;
+        bool found;
+    };
+    Ctx ctx{sfn11, false};
+    if (!WalkDirOnDisk(
+            v, dir_cluster,
+            [](u64 /*lba*/, u32 /*off*/, const u8* raw, const DirEntry& /*e*/, void* cx) -> bool
+            {
+                auto* c = static_cast<Ctx*>(cx);
+                for (u32 i = 0; i < 11; ++i)
+                {
+                    if (raw[i] != c->want[i])
+                        return true;
+                }
+                c->found = true;
+                return false;
+            },
+            &ctx))
+    {
+        return false;
     }
-    return sum;
+    *out_exists = ctx.found;
+    return true;
 }
 
 // Generate a unique "BASE~N.EXT" short name for the given long
 // name within `dir_cluster`. Picks up to 6 SFN-legal characters
 // of the base and up to 3 of the extension, then tries numeric
-// tails 1..9. Returns false if no free tail in that range.
+// tails 1..999 checking raw on-disk 11-byte SFN uniqueness.
+// Returns false on I/O error or if all 999 tails are exhausted.
 DUETOS_NO_SANITIZE_WRAP bool GenerateUniqueSfn(const Volume& v, u32 dir_cluster, const char* long_name, u8* out_sfn_11)
 {
     auto sfn_safe = [](char c) -> int
     {
         if (c >= 'a' && c <= 'z')
             c = static_cast<char>(c - 32);
-        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+        if (IsSfnSafeUpperChar(c))
             return static_cast<u8>(c);
-        const char kExtra[] = "!#$%&'()-@^_`{}~";
-        for (u32 i = 0; kExtra[i] != 0; ++i)
-            if (c == kExtra[i])
-                return static_cast<u8>(c);
         return -1;
     };
 
-    // Split long_name at the LAST '.'.
     u32 n = 0;
     while (long_name[n] != 0)
         ++n;
+    // Skip leading dots when separating base and extension so dotfiles
+    // like ".godot" derive base="GODOT" instead of empty base + ext="GOD".
+    u32 name_start = 0;
+    while (name_start < n && long_name[name_start] == '.')
+        ++name_start;
     u32 last_dot = 0xFFFFFFFFu;
-    for (u32 i = n; i-- > 0;)
+    for (u32 i = n; i-- > name_start;)
+    {
         if (long_name[i] == '.')
         {
             last_dot = i;
             break;
         }
+    }
     const u32 base_end = (last_dot == 0xFFFFFFFFu) ? n : last_dot;
 
-    // Pack first 6 safe chars of base into out_sfn_11[0..5].
+    // Pack first 6 safe chars of base.
     u8 base_chars[6];
     u32 bi = 0;
-    for (u32 i = 0; i < base_end && bi < 6; ++i)
+    for (u32 i = name_start; i < base_end && bi < 6; ++i)
     {
         const int c = sfn_safe(long_name[i]);
         if (c < 0)
@@ -214,26 +292,37 @@ DUETOS_NO_SANITIZE_WRAP bool GenerateUniqueSfn(const Volume& v, u32 dir_cluster,
             ext_chars[ei++] = static_cast<u8>(c);
         }
     }
-    if (bi == 0 && ei == 0)
-        return false; // nothing left after filtering — reject.
+    // Guarantee a valid non-empty SFN base even for valid LFNs made solely
+    // of non-SFN characters (e.g. "+++" or spaces).
+    if (bi == 0)
+    {
+        base_chars[0] = '_';
+        bi = 1;
+    }
 
-    for (u32 tail = 1; tail <= 9; ++tail)
+    for (u32 tail = 1; tail <= 999; ++tail)
     {
         for (u32 i = 0; i < 11; ++i)
             out_sfn_11[i] = ' ';
-        for (u32 i = 0; i < bi; ++i)
+        const u32 max_base = (tail < 10) ? 6u : ((tail < 100) ? 5u : 4u);
+        const u32 use_base = (bi < max_base) ? bi : max_base;
+        for (u32 i = 0; i < use_base; ++i)
             out_sfn_11[i] = base_chars[i];
-        out_sfn_11[bi] = '~';
-        out_sfn_11[bi + 1] = static_cast<u8>('0' + tail);
+        u32 pos = use_base;
+        out_sfn_11[pos++] = '~';
+        if (tail >= 100)
+            out_sfn_11[pos++] = static_cast<u8>('0' + (tail / 100));
+        if (tail >= 10)
+            out_sfn_11[pos++] = static_cast<u8>('0' + ((tail / 10) % 10));
+        out_sfn_11[pos++] = static_cast<u8>('0' + (tail % 10));
         for (u32 i = 0; i < 3; ++i)
             out_sfn_11[8 + i] = ext_chars[i];
-        // Check for duplicate. Render to human form for case-insensitive
-        // compare — the existing FindInDirByName wants that form.
-        char human[13];
-        FormatShortName(out_sfn_11, human);
-        DirEntry tmp;
-        if (!FindInDirByName(v, dir_cluster, human, &tmp))
-            return true; // unused tail found
+
+        bool exists = false;
+        if (!SfnExistsInDir(v, dir_cluster, out_sfn_11, &exists))
+            return false; // I/O error — fail closed
+        if (!exists)
+            return true; // unused on-disk SFN tail found
     }
     return false;
 }
@@ -277,7 +366,7 @@ void EncodeLfnFragment(const char* chunk, u32 chunk_len, u8 ordinal, bool is_las
 
 i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* buf, u64 len)
 {
-    if (v == nullptr || v->read_only || name == nullptr)
+    if (v == nullptr || v->read_only || !IsValidFatName(name))
         return -1;
     if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return -1;
@@ -303,7 +392,10 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
         FormatShortName(sfn, human);
         DirEntry tmp;
         if (FindInDirByName(*v, dir_cluster, human, &tmp))
-            return -1; // duplicate
+            return -1; // duplicate visible name
+        bool sfn_exists = false;
+        if (!SfnExistsInDir(*v, dir_cluster, sfn, &sfn_exists) || sfn_exists)
+            return -1; // duplicate on-disk SFN or I/O error
     }
     else
     {
@@ -323,21 +415,14 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
             return -1;
     }
 
-    // Reserve (lfn_frag_count + 1) consecutive slots. For pure
-    // SFN path, one slot suffices.
+    // Reserve (lfn_frag_count + 1) consecutive slots — ReserveRunInDir
+    // reuses contiguous 0xE5 runs, uses 0x00 tail space, and grows the
+    // directory cluster chain when full (for both SFN and LFN entries).
     u64 slot_lba = 0;
     u32 slot_off = 0;
     const u32 slots_needed = lfn_frag_count + 1;
-    if (slots_needed == 1)
-    {
-        if (!FindFreeSlotInDir(*v, dir_cluster, &slot_lba, &slot_off))
-            return -1;
-    }
-    else
-    {
-        if (!ReserveRunInDir(*v, dir_cluster, slots_needed, &slot_lba, &slot_off))
-            return -1;
-    }
+    if (!ReserveRunInDir(*v, dir_cluster, slots_needed, &slot_lba, &slot_off))
+        return -1;
 
     // Allocate + populate content clusters.
     u32 first_cluster = 0;
@@ -414,7 +499,15 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
             FreeClusterChain(*v, first_cluster);
         return -1;
     }
-    const bool was_eod = (g_scratch[slot_off] == 0x00);
+    bool consumed_eod = false;
+    for (u32 s = 0; s < slots_needed; ++s)
+    {
+        if (g_scratch[slot_off + s * 32] == 0x00)
+        {
+            consumed_eod = true;
+            break;
+        }
+    }
     if (use_lfn)
     {
         const u8 chk = SfnChecksum(sfn);
@@ -447,10 +540,11 @@ i64 CreateInDir(const Volume* v, u32 dir_cluster, const char* name, const void* 
     rec[29] = static_cast<u8>((size32 >> 8) & 0xFF);
     rec[30] = static_cast<u8>((size32 >> 16) & 0xFF);
     rec[31] = static_cast<u8>((size32 >> 24) & 0xFF);
-    // If we consumed the end-of-dir slot, the next 32 B (if any)
-    // must still read as 0x00 to keep the enumerator honest.
+    // If we consumed the end-of-dir marker, the next 32 B slot (if any)
+    // must read as 0x00 to keep the enumerator honest. If we reused a
+    // pure 0xE5 interior run, never clobber the live entry that follows.
     const u32 past_end = slot_off + slots_needed * 32;
-    if (was_eod && past_end + 32 <= v->bytes_per_sector)
+    if (consumed_eod && past_end + 32 <= v->bytes_per_sector)
     {
         g_scratch[past_end] = 0x00;
     }
@@ -530,6 +624,7 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
     // test image.
     if (drivers::storage::BlockDeviceRead(v->block_handle, fc.lba, 1, g_scratch) != 0)
         return false;
+    const u8 sfn_chk = SfnChecksum(g_scratch + fc.off);
     g_scratch[fc.off] = 0xE5;
     {
         u32 probe = fc.off;
@@ -537,7 +632,7 @@ bool DeleteInDir(const Volume* v, u32 dir_cluster, const char* name)
         {
             probe -= 32;
             const u8* e = g_scratch + probe;
-            if (e[11] != 0x0F)
+            if (e[0] == 0xE5 || e[11] != 0x0F || e[13] != sfn_chk)
                 break;
             g_scratch[probe] = 0xE5;
         }
@@ -603,6 +698,8 @@ bool SeedDotEntries(const Volume& v, u32 new_dir_cluster, u32 parent_cluster)
 // attribute byte.
 bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first_cluster, u32 size, u8 attributes)
 {
+    if (!IsValidFatName(name))
+        return false;
     const bool use_lfn = NeedsLfn(name);
     u8 sfn[11];
     u32 lfn_frag_count = 0;
@@ -615,6 +712,9 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
         FormatShortName(sfn, human);
         DirEntry tmp;
         if (FindInDirByName(v, dir_cluster, human, &tmp))
+            return false;
+        bool sfn_exists = false;
+        if (!SfnExistsInDir(v, dir_cluster, sfn, &sfn_exists) || sfn_exists)
             return false;
     }
     else
@@ -636,19 +736,19 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     u64 slot_lba = 0;
     u32 slot_off = 0;
     const u32 slots_needed = lfn_frag_count + 1;
-    if (slots_needed == 1)
-    {
-        if (!FindFreeSlotInDir(v, dir_cluster, &slot_lba, &slot_off))
-            return false;
-    }
-    else
-    {
-        if (!ReserveRunInDir(v, dir_cluster, slots_needed, &slot_lba, &slot_off))
-            return false;
-    }
+    if (!ReserveRunInDir(v, dir_cluster, slots_needed, &slot_lba, &slot_off))
+        return false;
     if (drivers::storage::BlockDeviceRead(v.block_handle, slot_lba, 1, g_scratch) != 0)
         return false;
-    const bool was_eod = (g_scratch[slot_off] == 0x00);
+    bool consumed_eod = false;
+    for (u32 s = 0; s < slots_needed; ++s)
+    {
+        if (g_scratch[slot_off + s * 32] == 0x00)
+        {
+            consumed_eod = true;
+            break;
+        }
+    }
     if (use_lfn)
     {
         const u8 chk = SfnChecksum(sfn);
@@ -678,7 +778,7 @@ bool PlantDirEntry(const Volume& v, u32 dir_cluster, const char* name, u32 first
     rec[30] = static_cast<u8>((size >> 16) & 0xFF);
     rec[31] = static_cast<u8>((size >> 24) & 0xFF);
     const u32 past_end = slot_off + slots_needed * 32;
-    if (was_eod && past_end + 32 <= v.bytes_per_sector)
+    if (consumed_eod && past_end + 32 <= v.bytes_per_sector)
     {
         g_scratch[past_end] = 0x00;
     }
@@ -718,7 +818,10 @@ i64 Fat32CreateInRoot(const Volume* v, const char* name, const void* buf, u64 le
     internal::Fat32InvalidatePathCache();
     if (v == nullptr || v->read_only)
         return -1;
-    return CreateInDir(v, v->root_cluster, name, buf, len);
+    const i64 rc = CreateInDir(v, v->root_cluster, name, buf, len);
+    if (rc >= 0)
+        internal::Fat32InvalidatePathCache();
+    return rc;
 }
 
 i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 len)
@@ -728,10 +831,13 @@ i64 Fat32CreateAtPath(const Volume* v, const char* path, const void* buf, u64 le
     if (v == nullptr || v->read_only || path == nullptr)
         return -1;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return -1;
-    return CreateInDir(v, parent_cluster, basename, buf, len);
+    const i64 rc = CreateInDir(v, parent_cluster, basename, buf, len);
+    if (rc >= 0)
+        internal::Fat32InvalidatePathCache();
+    return rc;
 }
 
 bool Fat32DeleteInRoot(const Volume* v, const char* name)
@@ -742,6 +848,7 @@ bool Fat32DeleteInRoot(const Volume* v, const char* name)
         return false;
     if (!DeleteInDir(v, v->root_cluster, name))
         return false;
+    internal::Fat32InvalidatePathCache();
     // Flush the underlying device. Unlink is metadata-only but
     // also frees a cluster chain — if the device's volatile write
     // cache loses the FAT update but keeps the dir-entry deletion,
@@ -761,11 +868,12 @@ bool Fat32DeleteAtPath(const Volume* v, const char* path)
     if (v == nullptr || v->read_only || path == nullptr)
         return false;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
+    internal::Fat32InvalidatePathCache();
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
@@ -779,7 +887,7 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
     if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
 
@@ -806,6 +914,8 @@ bool Fat32MkdirAtPath(const Volume* v, const char* path)
         Volume* vm = const_cast<Volume*>(v);
         WalkRootIntoSnapshot(*vm, vm->root_cluster);
     }
+    internal::Fat32InvalidatePathCache();
+    (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }
 
@@ -818,7 +928,7 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     if (!ValidateGeometry(*v, static_cast<u32>(sizeof(g_scratch))))
         return false;
     u32 parent_cluster = 0;
-    char basename[64];
+    char basename[128];
     if (!ResolveParentDir(*v, path, &parent_cluster, basename, sizeof(basename)))
         return false;
     DirEntry target;
@@ -832,6 +942,7 @@ bool Fat32RmdirAtPath(const Volume* v, const char* path)
     // preceding LFN fragments, which is exactly what we need.
     if (!DeleteInDir(v, parent_cluster, basename))
         return false;
+    internal::Fat32InvalidatePathCache();
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     return true;
 }

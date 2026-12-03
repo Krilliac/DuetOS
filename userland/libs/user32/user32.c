@@ -867,14 +867,36 @@ __declspec(dllexport) BOOL SendNotifyMessageW(HANDLE h, UINT msg, WPARAM w, LPAR
 
 /* --- Window creation / destruction --- */
 
+__declspec(dllexport) int GetSystemMetrics(int index);
+
 /* Shared core for A and W variants. `title` is an ASCII pointer
- * (caller-owned, NUL-terminated); width/height are clamped by
- * the kernel. Returns a generation-tagged compositor handle (or 0). */
+ * (caller-owned, NUL-terminated); width/height are clamped against
+ * the active screen dimensions so landscape requests > fb_w (e.g.
+ * 1280x720 on a 1024x768 framebuffer) fit cleanly instead of falling
+ * back to the kernel's fb_w/3 default. Returns a generation-tagged
+ * compositor handle (or 0). */
 static HANDLE win32_create_window_core(int x, int y, int w, int h, const char* title)
 {
-    /* Coerce signed Win32 ints (possibly CW_USEDEFAULT = (int)0x80000000)
-     * into u32 — the kernel clamps negatives-as-huge-u32 against the
-     * framebuffer. No point splitting the signed branch here. */
+    int scr_w = GetSystemMetrics(0 /* SM_CXSCREEN */);
+    int scr_h = GetSystemMetrics(1 /* SM_CYSCREEN */);
+    if (scr_w <= 0)
+        scr_w = 1024;
+    if (scr_h <= 0)
+        scr_h = 768;
+    const int cw_default = (int)0x80000000u;
+    if (w == cw_default || (w > scr_w && w <= 8192))
+        w = (scr_w > 64) ? (scr_w - 64) : scr_w;
+    if (h == cw_default || (h > scr_h && h <= 8192))
+        h = (scr_h > 64) ? (scr_h - 64) : scr_h;
+    if (x == cw_default)
+        x = (w > 0 && w < scr_w) ? ((scr_w - w) / 2) : 32;
+    if (y == cw_default)
+        y = 24;
+    if (w > 0 && w <= scr_w && x >= 0 && x + w > scr_w)
+        x = (scr_w - w) / 2;
+    if (h > 0 && h <= scr_h && y >= 0 && y + h > scr_h)
+        y = (scr_h > h + 24) ? 24 : 0;
+
     long long lx = (unsigned int)x;
     long long ly = (unsigned int)y;
     long long lw = (unsigned int)w;
@@ -942,8 +964,9 @@ static void user32_install_wndproc(HANDLE hwnd, const char* class_name)
     (void)rv;
 }
 
-/* Forward decls so user32_install_create_state can use them
+/* Forward decls so user32_install_create_state and ShowWindow can use them
  * before the full definitions appear below. */
+__declspec(dllexport) long long GetWindowLongPtrA(HANDLE h, int index);
 __declspec(dllexport) long long SetWindowLongPtrA(HANDLE h, int index, long long value);
 __declspec(dllexport) HANDLE SetParent(HANDLE child, HANDLE parent);
 
@@ -960,6 +983,18 @@ static void user32_install_create_state(HANDLE hwnd, DWORD style, DWORD ex, HAND
     if (parent)
     {
         (void)SetParent(hwnd, parent);
+    }
+    /* Kernel DoWinCreate starts compositor windows visible by default;
+     * hide immediately when WS_VISIBLE was omitted so helper windows
+     * (e.g. SDLHelperWindowInputMsgWindow) never cover main viewports. */
+    if ((style & 0x10000000u /* WS_VISIBLE */) == 0)
+    {
+        long long discard;
+        __asm__ volatile("int $0x80"
+                         : "=a"(discard)
+                         : "a"((long long)SYS_WIN_SHOW), "D"((long long)(unsigned long long)hwnd), "S"(0LL)
+                         : "memory");
+        (void)discard;
     }
 }
 
@@ -1073,16 +1108,28 @@ __declspec(dllexport) BOOL ShowWindow(HANDLE h, int cmd)
     {
         int prev = s_child_ctrls[cslot].visible;
         s_child_ctrls[cslot].visible = (cmd != 0) ? 1 : 0;
+        if (cmd != 0)
+            s_child_ctrls[cslot].style |= 0x10000000u /* WS_VISIBLE */;
+        else
+            s_child_ctrls[cslot].style &= ~0x10000000u /* WS_VISIBLE */;
         return prev;
     }
+    if (!h || !IsWindow(h))
+        return 0;
+    long long style = GetWindowLongPtrA(h, -16 /* GWL_STYLE */);
+    int prev = ((style & 0x10000000LL /* WS_VISIBLE */) != 0) ? 1 : 0;
+    long long next_style = (cmd != 0) ? (style | 0x10000000LL) : (style & ~0x10000000LL);
+    if (next_style != style)
+        (void)SetWindowLongPtrA(h, -16 /* GWL_STYLE */, next_style);
     long long discard;
     __asm__ volatile("int $0x80"
                      : "=a"(discard)
                      : "a"((long long)SYS_WIN_SHOW), "D"((long long)(unsigned long long)h), "S"((long long)cmd)
                      : "memory");
-    if (cmd != 0 && h && user32_has_visible_children(h))
+    (void)discard;
+    if (cmd != 0 && user32_has_visible_children(h))
         user32_paint_window_chrome(h, 1);
-    return 0;
+    return prev;
 }
 
 static BOOL user32_destroy_child_ctrl(HANDLE h, int cslot)
@@ -1226,8 +1273,11 @@ __declspec(dllexport) BOOL MoveWindow(HANDLE h, int x, int y, int w, int ht, BOO
 }
 
 /* Common SetWindowPos flags (subset). */
-#define SWP_NOMOVE 0x0002
 #define SWP_NOSIZE 0x0001
+#define SWP_NOMOVE 0x0002
+#define SWP_NOACTIVATE 0x0010
+#define SWP_SHOWWINDOW 0x0040
+#define SWP_HIDEWINDOW 0x0080
 
 __declspec(dllexport) BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, int w, int ht, UINT flags)
 {
@@ -1237,7 +1287,13 @@ __declspec(dllexport) BOOL SetWindowPos(HANDLE h, HANDLE after, int x, int y, in
         k_flags |= WIN_MOVE_NOMOVE;
     if (flags & SWP_NOSIZE)
         k_flags |= WIN_MOVE_NOSIZE;
-    return user32_move_core(h, x, y, w, ht, k_flags);
+    if (!user32_move_core(h, x, y, w, ht, k_flags))
+        return 0;
+    if (flags & SWP_SHOWWINDOW)
+        (void)ShowWindow(h, (flags & SWP_NOACTIVATE) ? 4 /* SW_SHOWNOACTIVATE */ : 5 /* SW_SHOW */);
+    else if (flags & SWP_HIDEWINDOW)
+        (void)ShowWindow(h, 0 /* SW_HIDE */);
+    return 1;
 }
 static BOOL user32_getrect_core(HANDLE h, unsigned selector, void* r);
 
@@ -4969,6 +5025,7 @@ __declspec(dllexport) long long SetWindowLongPtrA(HANDLE h, int index, long long
             break;
         case -16:
             s_child_ctrls[cslot].style = (DWORD)(unsigned long long)value;
+            s_child_ctrls[cslot].visible = ((s_child_ctrls[cslot].style & 0x10000000u) != 0) ? 1 : 0;
             break;
         case -20:
             s_child_ctrls[cslot].exstyle = (DWORD)(unsigned long long)value;
@@ -6723,6 +6780,15 @@ __declspec(dllexport) int ReleaseDC(HANDLE hwnd, HANDLE dc)
     return 1;
 }
 
+__declspec(dllexport) HANDLE WindowFromDC(HANDLE hdc)
+{
+    unsigned long long v = (unsigned long long)hdc;
+    if ((v & 0xDC00000000ULL) != 0xDC00000000ULL)
+        return (HANDLE)0;
+    HANDLE hwnd = (HANDLE)(v & ~0xDC00000000ULL);
+    return (hwnd && IsWindow(hwnd)) ? hwnd : (HANDLE)0;
+}
+
 /* GetClassInfoW — succeed iff `class_name` matches a class
  * previously registered via RegisterClass* (looked up against the
  * shared `s_classes[]` table that RegisterClassA / RegisterClassW
@@ -8325,6 +8391,11 @@ __declspec(dllexport) HANDLE SetWindowsHookExW(int idHook, void* lpfn, HANDLE hm
     return (HANDLE)0x484F4B01ULL;
 }
 
+__declspec(dllexport) HANDLE SetWindowsHookExA(int idHook, void* lpfn, HANDLE hmod, DWORD dwThreadId)
+{
+    return SetWindowsHookExW(idHook, lpfn, hmod, dwThreadId);
+}
+
 __declspec(dllexport) BOOL UnhookWindowsHookEx(HANDLE hhk)
 {
     (void)hhk;
@@ -8587,7 +8658,21 @@ __declspec(dllexport) UINT GetRawInputBuffer(void* pData, UINT* pcbSize, UINT cb
 
 __declspec(dllexport) BOOL IsWindowVisible(HANDLE hwnd)
 {
-    return IsWindow(hwnd);
+    if (!hwnd)
+        return 0;
+    for (int depth = 0; depth < 16; ++depth)
+    {
+        int cslot = user32_child_slot(hwnd);
+        if (cslot < 0)
+            return (IsWindow(hwnd) && user32_is_window_visible_local(hwnd)) ? 1 : 0;
+        if (!s_child_ctrls[cslot].visible)
+            return 0;
+        HANDLE parent = s_child_ctrls[cslot].parent;
+        if (!parent || parent == hwnd)
+            return 1;
+        hwnd = parent;
+    }
+    return 0;
 }
 
 __declspec(dllexport) BOOL IsWindowUnicode(HANDLE hwnd)

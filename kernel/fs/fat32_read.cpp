@@ -61,35 +61,22 @@ i64 Fat32ReadFile(const Volume* v, const DirEntry* e, void* out, u64 max)
         if (need == 0)
             break;
 
-        if (need >= cluster_bytes)
+        // Always stage DMA through direct-mapped `g_scratch` rather than
+        // passing the caller's `dst` directly to BlockDeviceRead: callers
+        // frequently pass buffers on task stacks (`k.stack-arena`), which
+        // live outside the 1 GiB direct map and would panic `mm::VirtToPhys`
+        // inside AHCI/NVMe DMA setup.
+        const u64 take = (need < cluster_bytes) ? need : cluster_bytes;
+        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
         {
-            // Full-cluster transfer direct into caller's buffer —
-            // no staging copy. Block-layer bounds-checks lba+count
-            // against the partition's sector_count before dispatch.
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, dst + written) != 0)
-            {
-                KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
-                              "ReadFile: BlockDeviceRead (full-cluster) failed at lba", lba);
-                return -1;
-            }
-            written += cluster_bytes;
+            KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadFile: BlockDeviceRead failed at lba", lba);
+            return -1;
         }
-        else
-        {
-            // Partial last cluster — read into the shared scratch
-            // page, then copy exactly `need` bytes out so the
-            // caller's buffer is never over-filled.
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
-            {
-                KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32",
-                              "ReadFile: BlockDeviceRead (partial) failed at lba", lba);
-                return -1;
-            }
-            for (u64 i = 0; i < need; ++i)
-                dst[written + i] = g_scratch[i];
-            written += need;
+        for (u64 i = 0; i < take; ++i)
+            dst[written + i] = g_scratch[i];
+        written += take;
+        if (take < cluster_bytes)
             break;
-        }
         cluster = ReadFatEntry(*v, cluster);
     }
     return static_cast<i64>(written);
@@ -295,24 +282,18 @@ i64 Fat32ReadAt(const Volume* v, const DirEntry* e, u64 offset, void* out, u64 l
         const u64 need = want - written;
         const u64 take = (avail_in_cluster < need) ? avail_in_cluster : need;
 
-        if (in_cluster_off == 0 && take == cluster_bytes)
+        // Always stage DMA through direct-mapped `g_scratch` (never pass
+        // caller `dst` to BlockDeviceRead): syscall paths such as
+        // `ReadToUserForProcess` pass a kernel-stack staging buffer on
+        // `k.stack-arena`, which sits outside the 1 GiB direct map and
+        // panics `mm::VirtToPhys` in AHCI/NVMe DMA setup.
+        if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
         {
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, dst + written) != 0)
-            {
-                KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: BlockDeviceRead failed at lba", lba);
-                return -1;
-            }
+            KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: BlockDeviceRead failed at lba", lba);
+            return -1;
         }
-        else
-        {
-            if (drivers::storage::BlockDeviceRead(v->block_handle, lba, v->sectors_per_cluster, g_scratch) != 0)
-            {
-                KLOG_ERROR_AV(::duetos::core::LogArea::FS, "fs/fat32", "ReadAt: BlockDeviceRead failed at lba", lba);
-                return -1;
-            }
-            for (u64 i = 0; i < take; ++i)
-                dst[written + i] = g_scratch[in_cluster_off + i];
-        }
+        for (u64 i = 0; i < take; ++i)
+            dst[written + i] = g_scratch[in_cluster_off + i];
         written += take;
         in_cluster_off = 0;
         if (written < want)

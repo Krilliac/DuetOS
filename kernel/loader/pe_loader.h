@@ -256,9 +256,10 @@ inline constexpr bool PeDllStemEqCi(const char* a, const char* b)
 } // namespace detail
 
 /// Single-source canonical DLL alias map (case-insensitive, `.dll`-suffix-
-/// tolerant). Maps MSVC debug-CRT & legacy Winsock/SSPI names onto DuetOS's
-/// canonical built-in host DLLs; returns `dll_name` unchanged when no alias
-/// applies. Shared across pe_loader, spawn, process, and syscall paths.
+/// tolerant). Maps MSVC debug-CRT, legacy Winsock/SSPI, and DirectX/XAudio2/
+/// XInput/D3DCompiler runtime version names onto DuetOS's canonical built-in
+/// host DLLs; returns `dll_name` unchanged when no alias applies. Shared
+/// across pe_loader, spawn, process, and syscall paths.
 inline constexpr const char* CanonicalizeDllAlias(const char* dll_name)
 {
     if (dll_name == nullptr)
@@ -275,6 +276,13 @@ inline constexpr const char* CanonicalizeDllAlias(const char* dll_name)
         return "ws2_32.dll";
     if (detail::PeDllStemEqCi(dll_name, "sspicli"))
         return "secur32.dll";
+    if (detail::PeDllStemEqCi(dll_name, "xaudio2_9") || detail::PeDllStemEqCi(dll_name, "xaudio2_9redist") ||
+        detail::PeDllStemEqCi(dll_name, "xaudio2_7"))
+        return "xaudio2_8.dll";
+    if (detail::PeDllStemEqCi(dll_name, "xinput9_1_0"))
+        return "xinput1_4.dll";
+    if (detail::PeDllStemEqCi(dll_name, "d3dcompiler_43") || detail::PeDllStemEqCi(dll_name, "d3dcompiler_46"))
+        return "d3dcompiler_47.dll";
     return dll_name;
 }
 

@@ -3020,9 +3020,10 @@ u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
     sync::SpinLockGuard guard(proc->dll_image_lock);
     if (const u64 exact = find_locked(dll_name); exact != 0)
         return exact;
-    // Fallback to canonical alias (e.g. wsock32 -> ws2_32, ucrtbased -> ucrtbase,
-    // msvcp140d -> msvcp140, vcruntime140{,_1}d -> vcruntime140{,_1}, sspicli -> secur32)
-    // only when no literal DLL of the requested name is loaded.
+    // Fallback to canonical alias (debug-CRT, wsock32 -> ws2_32, sspicli ->
+    // secur32, xaudio2_{9,9redist,7} -> xaudio2_8, xinput9_1_0 -> xinput1_4,
+    // d3dcompiler_{43,46} -> d3dcompiler_47) only when no literal DLL of the
+    // requested name is loaded.
     const char* canon = CanonicalizeDllAlias(dll_name);
     if (canon != nullptr && canon != dll_name)
         return find_locked(canon);
