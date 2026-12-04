@@ -5313,6 +5313,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
         return;
     case SYS_GDI_CREATE_CURSOR_RGBA:
     {
+        // Destroy mode: rdi == 0 && rsi == 0 && rdx != 0 unregisters a
+        // custom cursor slot owned by the calling process.
+        if (frame->rdi == 0 && frame->rsi == 0 && frame->rdx != 0)
+        {
+            const Process* proc = CurrentProcess();
+            if (proc == nullptr || frame->rdx > 0xFFFFFFFFULL)
+            {
+                frame->rax = 0;
+                return;
+            }
+            const u32 custom_id = static_cast<u32>(frame->rdx);
+            duetos::drivers::video::CompositorLock();
+            const bool ok = duetos::drivers::video::CursorUnregisterCustom(custom_id, proc->pid);
+            duetos::drivers::video::CompositorUnlock();
+            frame->rax = ok ? 1ULL : 0ULL;
+            return;
+        }
+
         // PE registers a custom cursor from an RGBA pixel buffer.
         // rdi = rgba_ptr (u32* user), rsi = (width | height<<16),
         // rdx = (x_hot | y_hot<<8).

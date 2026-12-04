@@ -172,6 +172,19 @@ bool CursorCustomOwnedBy(u32 custom_id, u64 pid);
 /// Caller must hold `CompositorLock()`.
 u32 CursorReapByOwner(u64 pid);
 
+/// Unregister a single custom cursor slot previously registered via
+/// CursorRegisterCustom / CursorRegisterCustomRgba.
+/// Returns false if `custom_id` is outside the custom cursor range,
+/// the slot is unused, or the slot is owned by a different process
+/// (`slot_owner != owner_pid`). If the slot is currently active,
+/// resets the active cursor to `CursorShape::Arrow` before clearing
+/// the slot. Caller must hold `CompositorLock()`.
+bool CursorUnregisterCustom(u32 custom_id, u64 owner_pid);
+
+/// Returns the active custom cursor slot id (>= kCustomCursorIdBase)
+/// when a custom cursor is active, or 0 when a built-in shape is active.
+u32 CursorGetActiveCustomId();
+
 /// Switch to a custom sprite previously registered via
 /// CursorRegisterCustom. Out-of-range / unregistered ids fall
 /// back to Arrow. Same change-gate semantics as CursorSetShape.

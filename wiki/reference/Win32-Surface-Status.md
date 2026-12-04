@@ -2104,12 +2104,16 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
   through the fill rule instead of each filling independently.
   Sampling is half-open (`ytop <= y < ybot`, pixel centre at
   `y + 0.5`), so a vertex shared by two edges counts once.
-  Host-tested by `tests/host/test_gdi32_fill.cpp`. GAP: no curve
-  segments — arcs and béziers are not recorded inside the bracket,
-  so `FlattenPath` has nothing to flatten and simply succeeds on a
-  closed path. `WidenPath` — STUB (no pen-width tracking, no
-  outline offsetting). GAP: fixed pools (`GDI_PATH_SLOTS` open
-  paths, `GDI_PATH_MAX_PTS` points) fail the call on exhaustion.
+  Host-tested by `tests/host/test_gdi32_fill.cpp`. Curve recording
+  (`PolyBezier`, `PolyBezierTo`, `Arc`, `ArcTo` emitting
+  `PT_BEZIERTO`), adaptive de Casteljau `FlattenPath`, and
+  pen-width-tracked stroke-ribbon `WidenPath` are REAL via pure
+  freestanding geometry in `userland/libs/gdi32/gdi32_path_geom.h`
+  (host-tested by `tests/host/test_gdi32_path_geom.cpp` and live in
+  `gdi_smoke`; `StrokePath`/`FillPath`/`StrokeAndFillPath`/`PathToRegion`
+  implicitly flatten recorded curves). GAP: fixed pools
+  (`GDI_PATH_SLOTS` open paths, `GDI_PATH_MAX_PTS` points) fail the
+  call on exhaustion.
 - Shape regions: `CreateRoundRectRgn`, `CreatePolygonRgn` — STUB
   (`CreateEllipticRgn` is REAL, see above).
 - Metafiles: `CreateMetaFile`, `PlayMetaFile` — STUB

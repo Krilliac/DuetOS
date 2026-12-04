@@ -15076,3 +15076,62 @@ _2026-08-13_
 - **Revisit when:** DuetFS lifts its 4 MiB per-call FFI offset cap or adds
   multi-block free bitmaps (> 128 MiB), or MSVC C++ EH adds non-trivial
   copy-ctor catch objects / `ESTypeList` / exception-object destructors.
+
+## 077 — DuetFS CoW writes, TCP AccECN (RFC 9768), GDI curve/widen paths, and DestroyCursor / msvcrt CRT
+
+- **Date:** 2026-12-04
+- **Scope:** `kernel/fs/duetfs/src/{ops,ops_dir,fs,alloc_bitmap,snapshot,lib,cow_tests}.rs`,
+  `kernel/net/{tcp_accecn.h,tcp.h,tcp_internal.h,tcp.cpp,tcp_segment.cpp,tcp_selftest.cpp,stack.cpp}`,
+  `kernel/net/parsers_rust/{src/lib.rs,include/parsers_rust.h}`,
+  `userland/libs/gdi32/{gdi32_path_geom.h,gdi32.c}`, `userland/apps/gdi_smoke/gdi_smoke.c`,
+  `kernel/drivers/video/cursor.{h,cpp}`, `kernel/syscall/syscall.{h,cpp}`,
+  `kernel/security/exploit_regression.cpp`, `userland/libs/user32/user32.c`,
+  `userland/libs/user32_32/user32_32_dlg.c`,
+  `userland/libs/msvcrt/{msvcrt_exc.h,msvcrt.c}`, `tools/build/build-msvcrt-dll.sh`,
+  `kernel/subsystems/win32/{thunks.cpp,thunks_table.inc}`,
+  `tests/host/{CMakeLists.txt,test_tcp_accecn.cpp,test_gdi32_path_geom.cpp,test_crt_cursor.cpp}`
+- **Decision:**
+  1. **DuetFS journaled Copy-on-Write (`ops.rs`, `ops_dir.rs`, `fs.rs`, `snapshot.rs`):**
+     Replace in-place file-block overwrites (`write_at`, `zero_file_range`,
+     `truncate`) and snapshot-pinned directory block writes with a 3-phase
+     journaled CoW pipeline (`mutate_file_cow` + `commit_node_and_bitmap`) that
+     never overwrites live or snapshot-pinned LBAs, escalates from minimal CoW
+     to extent-aligned / tight-space compaction to stay within
+     `MAX_INLINE_EXTENTS = 8`, splits multi-CRC-block pre-commits to stay
+     strictly within `MAX_JOURNAL_OPS = 7`, rolls back cleanly on allocation or
+     I/O errors, and fixes `snapshot::create`'s CRC-table entry 0 sync for
+     `SUPERBLOCK_LBA`.
+  2. **TCP Accurate ECN (RFC 9768, `tcp_accecn.h`, `tcp_segment.cpp`, `parsers_rust`):**
+     Thread the 2-bit IPv4 ECN codepoint from `stack.cpp` into `tcp::OnSegment`,
+     wire the 9th TCP header flag bit (`AE`, `tcp[12] & 0x01`), RFC 9768 §3.1.2
+     Table 2 handshake negotiation with seamless fallback to classic RFC 3168
+     ECN, 3-bit `ACE` counter packing/wrap-safe CE reaction, and Kind 172/174
+     AccECN TCP option parsing in `duetos_net_parsers` (`parsers_rust`) +
+     emission within the 40-byte TCP option cap.
+  3. **GDI curve path recording, `FlattenPath`, and `WidenPath` (`gdi32_path_geom.h`, `gdi32.c`):**
+     Add pure-integer/fixed-point (CORDIC + Q8 de Casteljau + Q16 `isqrt64`,
+     zero `libm`, zero `__chkstk`) elliptical-arc-to-Bezier, Bezier flattening,
+     and stroke-ribbon polygon offsetting (miter joins + miter-limit bevel
+     fallback, butt end-caps, opposite-winding hollow closed loops), wire
+     `PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` + pen-width tracking into
+     `gdi32.c`, and retire the `WidenPath` `// STUB:`.
+  4. **Real `DestroyCursor` teardown & `msvcrt.dll` `_lock` / `std::exception`:**
+     Add `CursorUnregisterCustom(id, owner_pid)` enforcing owner-PID checks and
+     active-cursor reset to Arrow, exposed via `SYS_GDI_CREATE_CURSOR_RGBA (224)`
+     destroy mode (`rdi == 0 && rsi == 0 && rdx == id`, zero new syscall numbers)
+     and wired into both `user32` and `user32_32` (`user32_32_dlg.c` `// STUB:`
+     retired). Implement real 64-slot recursive atomic `_lock`/`_unlock` and
+     canonical 24-byte MSVC x64 `std::exception` (2-slot vtable, all 4 ctors,
+     `operator=`, dtor, never-NULL `what()`) in `msvcrt.dll` (`msvcrt_exc.h`),
+     retiring the 3 `// STUB:` fallback rows in `thunks_table.inc`.
+- **Why:** Closes snapshot data corruption in DuetFS, ships RFC 9768 AccECN
+  alongside classic ECN, finishes GDI path curve/widening semantics without
+  pulling in `libm` or `__chkstk`, and retires 5 more `// STUB:` markers
+  (36 → 31) without growing the syscall table.
+- **Rules out:** In-place overwrites of snapshot-pinned DuetFS blocks, C++
+  bypassing `parsers_rust` for TCP option ingress, `libm`/`__chkstk` usage in
+  freestanding `gdi32.dll`, cross-process custom cursor destruction, and
+  uninitialized `msvcrt` `std::exception` objects.
+- **Revisit when:** DuetFS adds separate dirent tables or indirect extents, TCP
+  adds L4S/Prague congestion control on top of AccECN feedback, or GDI adds
+  round/square geometric pen end-caps (`PS_ENDCAP_ROUND`/`SQUARE`).

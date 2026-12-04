@@ -763,10 +763,11 @@ __declspec(dllexport) BOOL __stdcall DestroyIcon(HICON icon)
     return 0;
 }
 
-/* Shared/system cursor sentinels (IDC_* >= 32512) succeed as no-ops per Win32.
- * Custom cursor slots (>= 256, < 32512) allocated by SYS_GDI_CREATE_CURSOR_RGBA
- * have no kernel free-cursor syscall yet, so fail honestly rather than lying. */
-// STUB: custom cursor slot teardown lacks a kernel SYS_GDI_DESTROY_CURSOR op.
+/* DestroyCursor frees GDI bitmap handles (kGdiTagBitmap = 0x02000000),
+ * treats shared/system cursor sentinels (32512..0xFFFF) as Win32 no-ops,
+ * and unregisters custom cursor slots (256..32511) via
+ * SYS_GDI_CREATE_CURSOR_RGBA destroy mode (0, 0, custom_id). */
+#define SYS_GDI_CREATE_CURSOR_RGBA 224
 __declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
 {
     const unsigned v = (unsigned)(unsigned long)cursor;
@@ -776,6 +777,8 @@ __declspec(dllexport) BOOL __stdcall DestroyCursor(HCURSOR cursor)
         return duet_syscall1(SYS_GDI_DELETE_OBJECT, v) ? 1 : 0;
     if (v >= 32512u && v <= 0xFFFFu)
         return 1;
+    if (v >= 256u && v < 32512u)
+        return duet_syscall3(SYS_GDI_CREATE_CURSOR_RGBA, 0u, 0u, v) ? 1 : 0;
     return 0;
 }
 

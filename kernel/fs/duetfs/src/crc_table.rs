@@ -187,6 +187,17 @@ impl CrcTable {
         self.dirty_mask = 0;
     }
 
+    /// Reload every CRC-table block from disk in place (zero allocation)
+    /// and clear the dirty mask, used to restore in-memory state after a
+    /// failed commit transaction.
+    pub fn reload_from_disk<D: BlockDevice + ?Sized>(&mut self, dev: &D) -> BlockResult<()> {
+        for (i, chunk) in self.bytes.chunks_exact_mut(BLOCK_SIZE).enumerate() {
+            dev.read_block(CRC_TABLE_LBA + i as u32, chunk)?;
+        }
+        self.dirty_mask = 0;
+        Ok(())
+    }
+
     /// Raw bytes of table block `idx` (for snapshot / fsck tooling).
     #[allow(dead_code)]
     pub fn block_bytes(&self, idx: u32) -> Option<&[u8]> {

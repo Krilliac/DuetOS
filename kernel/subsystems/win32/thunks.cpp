@@ -492,9 +492,10 @@ constexpr u32 kOffGetInitialEnv = 0x1343;     // 6 bytes — narrow env block (v
 // kOffMemmove / kOffLstrcpyW would read the size argument as a
 // pointer. See thunks_bytecode.inc for the per-instruction
 // listing and the documented GAPs.
-constexpr u32 kOffPinEmptyCStr = 0x1349; // 6 bytes  — const char* "" (proc-env zero pad)
-constexpr u32 kOffMemcpyS = 0x134F;      // 66 bytes — memcpy_s / memmove_s (overlap-safe, bounded)
-constexpr u32 kOffWcscpyS = 0x1391;      // 63 bytes — wcscpy_s (bounded wide copy)
+[[maybe_unused]] constexpr u32 kOffPinEmptyCStr =
+    0x1349;                         // 6 bytes  — const char* "" (retired by msvcrt.dll std::exception)
+constexpr u32 kOffMemcpyS = 0x134F; // 66 bytes — memcpy_s / memmove_s (overlap-safe, bounded)
+constexpr u32 kOffWcscpyS = 0x1391; // 63 bytes — wcscpy_s (bounded wide copy)
 
 constexpr u8 kThunksBytes[] = {
 #include "subsystems/win32/thunks_bytecode.inc"

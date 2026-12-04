@@ -75,6 +75,13 @@ extern "C"
     u32 duetos_parsers_tcp_walk_options(const u8* opts, usize opts_len, DuetosTcpOptionCallback cb, void* cookie);
 }
 
+/// Bitmask flags for `DuetosTcpParsedOptions::accecn_fields` indicating
+/// which 24-bit RFC 9768 §3.2.3 AccECN byte counters were present in the
+/// parsed Kind 172 / Kind 174 option.
+inline constexpr u8 kTcpAccEcnFieldE0b = 0x01u;
+inline constexpr u8 kTcpAccEcnFieldCeb = 0x02u;
+inline constexpr u8 kTcpAccEcnFieldE1b = 0x04u;
+
 /// Aggregated TCP options the v1 receiver recognises. Mirrors the
 /// internal `ParsedOptions` struct in
 /// kernel/net/tcp_segment.cpp. Use `duetos_parsers_tcp_parse_options`
@@ -86,10 +93,18 @@ struct DuetosTcpParsedOptions
     bool has_wscale;
     bool sack_permitted;
     bool has_timestamp;
-    u8 _pad0[2];
+    bool has_accecn;
+    bool accecn_order1;
     u32 tsval;
     u32 tsecr;
+    u8 accecn_fields;
+    u8 _pad1[3];
+    u32 accecn_e0b;
+    u32 accecn_ceb;
+    u32 accecn_e1b;
 };
+static_assert(sizeof(DuetosTcpParsedOptions) == 32, "DuetosTcpParsedOptions ABI size");
+static_assert(alignof(DuetosTcpParsedOptions) == 4, "DuetosTcpParsedOptions ABI align");
 
 extern "C"
 {

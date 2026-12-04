@@ -2375,3 +2375,15 @@ add_host_test(wow64_parity)
 # Wave 3: MSVC x64 C++ EH active-catch model — rethrow / throw-from-catch
 # (userland/libs/vcruntime140/cxx_rethrow.h).
 add_host_test(cxxeh_rethrow)
+
+# Wave 4: TCP Accurate ECN (RFC 9768) pure state machine + wire codecs
+# (kernel/net/tcp_accecn.h).
+add_host_test(tcp_accecn)
+
+# Wave 4: GDI curve path recording, de Casteljau FlattenPath, and stroke-ribbon
+# WidenPath pure geometry (userland/libs/gdi32/gdi32_path_geom.h).
+add_host_test(gdi32_path_geom)
+
+# Wave 4: msvcrt std::exception ABI + recursive CRT _lock/_unlock table
+# (userland/libs/msvcrt/msvcrt_exc.h).
+add_host_test(crt_cursor)

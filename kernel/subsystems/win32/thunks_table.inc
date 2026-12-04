@@ -1875,31 +1875,12 @@
     // continue past the throw site with invariants already broken.
     {"msvcrt.dll", "_CxxThrowException", kOffTerminate},
 
-    // std::exception / type_info members. kOffReturnThis leaves the
-    // object's bytes untouched and hands `this` back, which is what
-    // the MSVC x64 ctor/dtor convention expects in rax.
-    //
-    // STUB: the constructors do NOT store the message pointer or
-    // the vtable, so the object is left uninitialised. Anything
-    // that virtual-dispatches through such an object (rather than
-    // calling ?what@ through the IAT) reads a garbage vptr. This is
-    // still strictly better than the catch-all, which returns NULL
-    // and faults the caller immediately. Real construction needs a
-    // proc-env-backed exception object + vtable — its own slice.
-    {"msvcrt.dll", "??0exception@@QEAA@XZ", kOffReturnThis},
-    {"msvcrt.dll", "??0exception@@QEAA@AEBV0@@Z", kOffReturnThis},
-    {"msvcrt.dll", "??0exception@@QEAA@AEBQEBD@Z", kOffReturnThis},
-    {"msvcrt.dll", "??0exception@@QEAA@AEBQEBDH@Z", kOffReturnThis},
-    // GAP: the destructors skip the message-buffer free the real
-    // CRT does. Nothing was allocated by our ctors, so there is
-    // nothing to leak today; revisit together with real ctors.
-    {"msvcrt.dll", "??1exception@@UEAA@XZ", kOffReturnThis},
+    // std::exception ctors/copy-assign/dtor/what() are now exported
+    // directly by userland/libs/msvcrt/msvcrt.c (24-byte layout + real
+    // 2-slot vtable + heap-owned message copies). The legacy kernel
+    // fallback rows were retired rather than kept as silent no-ops.
+    // type_info::~type_info() remains here until type_info moves to the DLL.
     {"msvcrt.dll", "??1type_info@@UEAA@XZ", kOffReturnThis},
-    // STUB: what() reports "" for every exception. Real msvcrt
-    // returns the ctor-supplied message (or "Unknown exception"),
-    // never NULL — hence the empty-string pin rather than
-    // kOffPinReturn0, whose NULL would fault a caller's printf.
-    {"msvcrt.dll", "?what@exception@@UEBAPEBDXZ", kOffPinEmptyCStr},
 
     // operator delete(void*) — a real implementation: the argument
     // shape is identical to free(ptr=rcx) and our operator-new path
@@ -1918,13 +1899,9 @@
     // above (ordinal compare, no folding; _wcsnicmp ignores its n).
     {"msvcrt.dll", "_wcsicmp", kOffLstrcmpW}, {"msvcrt.dll", "_wcsnicmp", kOffLstrcmpW},
 
-    // STUB: _lock / _unlock are the CRT's internal per-subsystem
-    // locks (stdio, heap, locale). A void no-op is correct only
-    // while a process is single-threaded; with SYS_THREAD_CREATE
-    // live, concurrent CRT calls race on that shared state. Wiring
-    // these to a real lock needs a per-process array of CRT lock
-    // slots in the proc-env page.
-    {"msvcrt.dll", "_lock", kOffPinVoidNop}, {"msvcrt.dll", "_unlock", kOffPinVoidNop},
+    // _lock / _unlock are now exported by userland/libs/msvcrt/msvcrt.c
+    // backed by a 64-slot recursive atomic lock table + SYS_YIELD. The
+    // legacy no-op kernel fallback rows were retired.
 
     // GAP: _ismbblead reports "not a lead byte" unconditionally.
     // That is the CORRECT answer for every single-byte code page,

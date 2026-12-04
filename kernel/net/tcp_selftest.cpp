@@ -892,6 +892,222 @@ bool TestEcnSynFlags()
     return true;
 }
 
+// RFC 9768 Accurate ECN (AccECN): 3-way negotiation, classic RFC 3168
+// fallback, 3-bit ACE increment + wrap-around, AccECN option round-trip,
+// and CE congestion reaction through the live DeliverSegment path.
+bool TestAccEcn()
+{
+    using namespace internal;
+
+    // (1) 3-way AccECN negotiation + fallback to classic RFC 3168 ECN.
+    {
+        AccEcnState client{};
+        AccEcnInitClientSyn(client);
+        const u8 syn_ace = AccEcnSynFlags();
+        if (syn_ace != 0x07u)
+            return false;
+
+        // Server receives AccECN SYN arriving with ECT(0) -> Table 2 SYN-ACK 100.
+        AccEcnState server{};
+        AccEcnInitServerOnSyn(server, syn_ace, kIpEcnEct0);
+        if (server.mode != AccEcnMode::Accurate || server.synack_ace != kAceFeedbackEct0)
+            return false;
+
+        // Client completes handshake on SYN-ACK arriving Not-ECT -> final ACK 010.
+        if (AccEcnCompleteClientHandshake(client, server.synack_ace, kIpEcnNotEct) != AccEcnMode::Accurate)
+            return false;
+        if (client.final_ack_ace != kAceFeedbackNotEct || client.handshake != AccEcnHandshake::ClientAckPending)
+            return false;
+
+        // Server completes handshake on client's 3WHS final ACK.
+        AccEcnOption empty_opt{};
+        if (!AccEcnCompleteServerHandshake(server, client.final_ack_ace, false, empty_opt))
+            return false;
+        if (server.mode != AccEcnMode::Accurate || server.handshake != AccEcnHandshake::Established)
+            return false;
+
+        // Classic ECN fallback: client receives classic (0,0,1) SYN-ACK.
+        AccEcnState fb_client{};
+        AccEcnInitClientSyn(fb_client);
+        if (AccEcnCompleteClientHandshake(fb_client, kAceClassicSynAck, kIpEcnNotEct) != AccEcnMode::Classic)
+            return false;
+
+        // Classic ECN fallback: server receives classic (0,1,1) SYN -> (0,0,1).
+        AccEcnState fb_server{};
+        AccEcnInitServerOnSyn(fb_server, kAceClassicSyn, kIpEcnNotEct);
+        if (fb_server.mode != AccEcnMode::Classic || fb_server.synack_ace != kAceClassicSynAck)
+            return false;
+    }
+
+    // (2) 3-bit ACE pack/unpack, increment + wrap-around, and EcnApplyTx.
+    {
+        Tcb t{};
+        ResetTcbStorage(t);
+        t.state = State::Established;
+        t.ecn_ok = true;
+        t.accecn.mode = AccEcnMode::Accurate;
+        t.accecn.handshake = AccEcnHandshake::Established;
+
+        // Receive 4 CE packets: r_cep 5 -> 6 -> 7 -> 8 (0) -> 9 (1).
+        const u8 expected_ace[] = {6u, 7u, 0u, 1u};
+        for (u32 i = 0; i < 4u; ++i)
+        {
+            AccEcnOnRxPacket(t.accecn, kIpEcnCe, 500u);
+            u8 b12 = 0x50u;
+            u8 fl = kFlagAck;
+            const u8 tos = EcnApplyTx(t, b12, fl, 500u);
+            if (tos != kIpEcnEct0)
+                return false;
+            if ((b12 & 0xF0u) != 0x50u)
+                return false;
+            if (AccEcnUnpackAce(b12, fl) != expected_ace[i])
+                return false;
+        }
+        if (t.accecn.r_cep != 9u || t.accecn.r_ceb != kAccEcnInitialCeb + 2000u)
+            return false;
+    }
+
+    // (3) AccECN option round-trip via BuildOptions -> AccEcnParseOption.
+    {
+        Tcb t{};
+        ResetTcbStorage(t);
+        t.state = State::Established;
+        t.ecn_ok = true;
+        t.peer_supports_timestamps = true;
+        t.accecn.mode = AccEcnMode::Accurate;
+        t.accecn.handshake = AccEcnHandshake::Established;
+        AccEcnOnRxPacket(t.accecn, kIpEcnEct0, 1460u);
+        AccEcnOnRxPacket(t.accecn, kIpEcnCe, 730u);
+
+        u8 opts[40]{};
+        const u32 opt_len = BuildOptions(t, kFlagAck, opts);
+        if (opt_len < 24u || opt_len > 40u || (opt_len & 3u) != 0u)
+            return false;
+        AccEcnOption parsed{};
+        if (!AccEcnParseOption(opts, opt_len, parsed))
+            return false;
+        if (parsed.order1 || !parsed.has_e0b || !parsed.has_ceb || !parsed.has_e1b)
+            return false;
+        if (parsed.e0b != kAccEcnInitialE0b + 1460u || parsed.ceb != kAccEcnInitialCeb + 730u ||
+            parsed.e1b != kAccEcnInitialE1b)
+            return false;
+    }
+
+    // (4) Live DeliverSegment CE congestion reaction + acceptability gating.
+    {
+        auto lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        const u32 slot = AllocSlot();
+        if (slot == kTcbCap)
+        {
+            sync::SpinLockRelease(g_tcb_lock, lock_flags);
+            return false;
+        }
+        Tcb& t = g_tcbs[slot];
+        ResetTcbStorage(t);
+        t.in_use = true;
+        t.initializing = true;
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+
+        if (!AllocTcbBuffers(t))
+        {
+            lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+            ResetTcbStorage(t);
+            sync::SpinLockRelease(g_tcb_lock, lock_flags);
+            return false;
+        }
+
+        auto make_ace_seg = [](u8(&seg)[20], u32 seg_seq, u32 seg_ack, u8 seg_flags, u8 ace3)
+        {
+            for (u32 i = 0; i < 20u; ++i)
+                seg[i] = 0;
+            seg[0] = 0x00;
+            seg[1] = 80;
+            seg[2] = 0x1F;
+            seg[3] = 0x90;
+            seg[4] = u8(seg_seq >> 24);
+            seg[5] = u8(seg_seq >> 16);
+            seg[6] = u8(seg_seq >> 8);
+            seg[7] = u8(seg_seq);
+            seg[8] = u8(seg_ack >> 24);
+            seg[9] = u8(seg_ack >> 16);
+            seg[10] = u8(seg_ack >> 8);
+            seg[11] = u8(seg_ack);
+            seg[12] = 0x50;
+            seg[13] = seg_flags;
+            AccEcnPackFlags(seg[12], seg[13], ace3);
+            seg[14] = 0xFF;
+            seg[15] = 0xFF;
+        };
+
+        u8 seg[20]{};
+        const MacAddress peer_mac{{0x52, 0x54, 0, 0, 0, 2}};
+        const Ipv4Address peer_ip{{10, 0, 0, 3}};
+
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        t.initializing = false;
+        t.state = State::Established;
+        t.ecn_ok = true;
+        t.accecn.mode = AccEcnMode::Accurate;
+        t.accecn.handshake = AccEcnHandshake::Established;
+        t.mss_send = 1000;
+        t.cwnd = 12000;
+        t.ssthresh = 0x7FFFFFFFu;
+        t.snd_una = 5000;
+        t.snd_nxt = 9000;
+        t.ecn_react_seq = 5000;
+        t.rcv_nxt = 2000;
+        t.rcv_wnd = 4096;
+        t.cubic.enabled = false;
+
+        bool ok = true;
+        // Out-of-window segment must NOT trigger AccECN reaction or r_cep bump.
+        make_ace_seg(seg, 2000 + 4096, 5000, kFlagAck, 6u);
+        DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), kIpEcnCe);
+        if (t.cwnd != 12000u || t.accecn.r_cep != kAccEcnInitialCep || t.accecn.s_cep != kAccEcnInitialCep)
+            ok = false;
+
+        // Valid segment with ACE=7 (delta_cep=2 from s_cep=5) + IP CE halves cwnd once.
+        if (ok)
+        {
+            make_ace_seg(seg, 2000, 5000, kFlagAck, 7u);
+            DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), kIpEcnCe);
+            if (t.cwnd != 6000u || t.accecn.r_cep != 6u || t.accecn.s_cep != 7u || t.ecn_react_seq != 9000u)
+                ok = false;
+        }
+
+        // Second CE in same window (wrap 7 -> 1, delta=2) updates s_cep but suppresses second halving.
+        if (ok)
+        {
+            make_ace_seg(seg, 2000, 5000, kFlagAck, 1u);
+            DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), kIpEcnNotEct);
+            if (t.cwnd != 6000u || t.accecn.s_cep != 9u)
+                ok = false;
+        }
+
+        // Advancing snd_una past ecn_react_seq re-arms CE congestion reaction.
+        if (ok)
+        {
+            t.snd_una = 9000;
+            t.snd_nxt = 13000;
+            make_ace_seg(seg, 2000, 9000, kFlagAck, 2u);
+            DeliverSegment(slot, peer_mac, peer_ip, seg, sizeof(seg), kIpEcnNotEct);
+            if (t.cwnd != 3000u || t.accecn.s_cep != 10u)
+                ok = false;
+        }
+
+        t.initializing = true;
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        FreeTcbBuffers(t);
+        lock_flags = sync::SpinLockAcquire(g_tcb_lock);
+        ResetTcbStorage(t);
+        sync::SpinLockRelease(g_tcb_lock, lock_flags);
+        if (!ok)
+            return false;
+    }
+
+    return true;
+}
+
 bool TestRtoBackoff()
 {
     using namespace internal;
@@ -1186,6 +1402,15 @@ void SelfTest()
     if (!TestEcnAcceptability())
     {
         EmitFail("rfc3168 ecn acceptability");
+        all_ok = false;
+    }
+    if (TestAccEcn())
+    {
+        EmitPass("rfc9768 accecn");
+    }
+    else
+    {
+        EmitFail("rfc9768 accecn");
         all_ok = false;
     }
     if (!TestPersistTimer())

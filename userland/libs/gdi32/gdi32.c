@@ -153,6 +153,7 @@ static int gdi32_clip_rect_visible(HDC dc, INT l, INT t, INT r, INT b);
  * original rect unclipped). */
 static int gdi32_clip_fill_pieces(HDC dc, INT l, INT t, INT r, INT b, RECT* out, int cap);
 static void gdi32_clip_release(HDC dc);
+static void gdi32_dc_release_pen(HDC dc);
 
 /* --- ROP2 shadow -------------------------------------------------
  *
@@ -196,9 +197,10 @@ __declspec(dllexport) HDC GetWindowDC(HANDLE hWnd)
 __declspec(dllexport) INT ReleaseDC(HANDLE hWnd, HDC dc)
 {
     (void)hWnd;
-    /* Common-DC semantics: attributes (incl. the clip region) reset
-     * between GetDC / ReleaseDC pairs. */
+    /* Common-DC semantics: attributes (incl. the clip region and selected
+     * pen width) reset between GetDC / ReleaseDC pairs. */
     gdi32_clip_release(dc);
+    gdi32_dc_release_pen(dc);
     return 1;
 }
 /* CreateCompatibleDC — allocates a kernel-side MemDC (no pixel
@@ -217,8 +219,9 @@ __declspec(dllexport) BOOL DeleteDC(HDC dc)
 {
     if (dc == (HDC)0)
         return 0;
-    /* A recycled kernel DC handle must not inherit this DC's clip. */
+    /* A recycled kernel DC handle must not inherit this DC's clip or pen. */
     gdi32_clip_release(dc);
+    gdi32_dc_release_pen(dc);
     /* GDI_TAG-wrapped HDCs (window DCs) are not kernel-tracked;
      * succeed silently. Real memory DCs get released. */
     if (((unsigned long long)dc & GDI_TAG) == GDI_TAG)
@@ -303,6 +306,148 @@ static void gdi32_brush_forget(HBRUSH h)
         {
             g_brush_colours[i].h = (HBRUSH)0;
             g_brush_colours[i].c = 0;
+            return;
+        }
+    }
+}
+
+/* Pen width side table + per-DC selected pen-width table.
+ *
+ * The kernel stores pen width internally with no query syscall, and
+ * WidenPath runs on the user side, so we mirror created HPEN widths and
+ * per-DC selections here. Stock pens (WHITE_PEN=6, BLACK_PEN=7,
+ * NULL_PEN=8 -> 0xD006..0xD008) default to width 1. */
+#define GDI32_MAX_PENS 32
+#define GDI32_MAX_DC_PENS 16
+
+typedef struct
+{
+    HPEN h; /* 0 == free slot */
+    INT width;
+} GDI32_PENWIDTH;
+
+typedef struct
+{
+    HDC dc; /* 0 == free slot */
+    INT width;
+} GDI32_DCPEN;
+
+static GDI32_PENWIDTH g_pen_widths[GDI32_MAX_PENS];
+static GDI32_DCPEN g_dc_pens[GDI32_MAX_DC_PENS];
+
+static void gdi32_pen_remember(HPEN h, INT width)
+{
+    int i;
+    int free_slot = -1;
+    if (!h)
+        return;
+    if (width <= 0)
+        width = 1;
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            g_pen_widths[i].width = width;
+            return;
+        }
+        if (free_slot < 0 && !g_pen_widths[i].h)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+    {
+        g_pen_widths[free_slot].h = h;
+        g_pen_widths[free_slot].width = width;
+    }
+}
+
+static int gdi32_pen_lookup(HPEN h, INT* out_width)
+{
+    int i;
+    unsigned long long v;
+    if (!h)
+        return 0;
+    v = (unsigned long long)h;
+    if (v == 0xD006ULL || v == 0xD007ULL || v == 0xD008ULL)
+    {
+        *out_width = 1;
+        return 1;
+    }
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            *out_width = g_pen_widths[i].width;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void gdi32_pen_forget(HPEN h)
+{
+    int i;
+    if (!h)
+        return;
+    for (i = 0; i < GDI32_MAX_PENS; ++i)
+    {
+        if (g_pen_widths[i].h == h)
+        {
+            g_pen_widths[i].h = (HPEN)0;
+            g_pen_widths[i].width = 0;
+            return;
+        }
+    }
+}
+
+static void gdi32_dc_set_pen_width(HDC dc, INT width)
+{
+    int i;
+    int free_slot = -1;
+    if (!dc)
+        return;
+    if (width <= 0)
+        width = 1;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+        {
+            g_dc_pens[i].width = width;
+            return;
+        }
+        if (free_slot < 0 && !g_dc_pens[i].dc)
+            free_slot = i;
+    }
+    if (free_slot >= 0)
+    {
+        g_dc_pens[free_slot].dc = dc;
+        g_dc_pens[free_slot].width = width;
+    }
+}
+
+static INT gdi32_dc_get_pen_width(HDC dc)
+{
+    int i;
+    if (!dc)
+        return 1;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+            return g_dc_pens[i].width > 0 ? g_dc_pens[i].width : 1;
+    }
+    return 1;
+}
+
+static void gdi32_dc_release_pen(HDC dc)
+{
+    int i;
+    if (!dc)
+        return;
+    for (i = 0; i < GDI32_MAX_DC_PENS; ++i)
+    {
+        if (g_dc_pens[i].dc == dc)
+        {
+            g_dc_pens[i].dc = (HDC)0;
+            g_dc_pens[i].width = 0;
             return;
         }
     }
@@ -684,7 +829,38 @@ __declspec(dllexport) HPEN CreatePen(INT style, INT width, COLORREF clr)
 {
     long long h =
         gdi32_syscall3(SYS_GDI_CREATE_PEN, (long long)style, (long long)width, (long long)(unsigned long long)clr);
+    if (h != 0)
+        gdi32_pen_remember((HPEN)(unsigned long long)h, width);
     return (HPEN)(unsigned long long)h;
+}
+
+/* CreatePenIndirect — create a logical pen from a LOGPEN struct:
+ *   offset 0: UINT     lopnStyle
+ *   offset 4: POINT    lopnWidth  (LONG x, LONG y — x is width)
+ *   offset 12: COLORREF lopnColor */
+__declspec(dllexport) HPEN CreatePenIndirect(const void* lplgpn)
+{
+    if (!lplgpn)
+        return (HPEN)0;
+    const unsigned char* b = (const unsigned char*)lplgpn;
+    const INT style = (INT)gdi32_rd32(b + 0);
+    const INT width = (INT)gdi32_rd32(b + 4);
+    const COLORREF clr = (COLORREF)gdi32_rd32(b + 12);
+    return CreatePen(style, width, clr);
+}
+
+/* ExtCreatePen — create a cosmetic or geometric pen from a LOGBRUSH.
+ *   LOGBRUSH: offset 0 lbStyle(u32), offset 4 lbColor(COLORREF). */
+__declspec(dllexport) HPEN ExtCreatePen(DWORD iPenStyle, DWORD cWidth, const void* plbrush, DWORD cStyle,
+                                        const DWORD* pstyle)
+{
+    (void)cStyle;
+    (void)pstyle;
+    if (!plbrush)
+        return (HPEN)0;
+    const unsigned char* b = (const unsigned char*)plbrush;
+    const COLORREF clr = (COLORREF)gdi32_rd32(b + 4);
+    return CreatePen((INT)(iPenStyle & 0x000000FFu), (INT)cWidth, clr);
 }
 __declspec(dllexport) HFONT CreateFontA(INT h, INT w, INT esc, INT orient, INT weight, DWORD italic, DWORD underline,
                                         DWORD strikeout, DWORD charset, DWORD out_prec, DWORD clip_prec, DWORD quality,
@@ -813,6 +989,12 @@ __declspec(dllexport) HGDIOBJ SelectObject(HDC dc, HGDIOBJ obj)
             g_cur_brush = (HBRUSH)obj;
         (void)brush_col;
     }
+    /* Track selected pen width per DC for WidenPath. */
+    {
+        INT pen_w = 1;
+        if (gdi32_pen_lookup((HPEN)obj, &pen_w))
+            gdi32_dc_set_pen_width(dc, pen_w);
+    }
     /* GDI_TAG-wrapped HDCs (window DCs) don't have an in-kernel DC
      * table entry for most object types — return a sentinel. But font
      * handles (tag 0x05) must route through the kernel so the per-
@@ -871,9 +1053,10 @@ __declspec(dllexport) BOOL DeleteObject(HGDIOBJ obj)
      * kernel surface. Release the mapping first, then fall through
      * so the surface itself is deleted exactly once. */
     (void)gdi32_release_dibsection((HBITMAP)obj);
-    /* Drop the brush colour record too, so a recycled kernel handle
-     * cannot inherit the previous brush's colour. */
+    /* Drop the brush colour and pen width records too, so recycled
+     * kernel handles cannot inherit a previous object's attributes. */
     gdi32_brush_forget((HBRUSH)obj);
+    gdi32_pen_forget((HPEN)obj);
     return gdi32_syscall1(SYS_GDI_DELETE_OBJECT, (long long)v) ? 1 : 0;
 }
 __declspec(dllexport) INT GetObjectA(HGDIOBJ obj, INT cb, void* buf)
@@ -1266,37 +1449,37 @@ static BOOL gdi32_line_core(HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, COLORRE
  * Real GDI keeps a "path bracket" per DC: between BeginPath and
  * EndPath every drawing primitive that would have painted instead
  * appends to the DC's current path. After EndPath the path is
- * "closed for recording" and StrokePath / FillPath replay it.
+ * "closed for recording" and FlattenPath / WidenPath / StrokePath /
+ * FillPath / PathToRegion transform or replay it.
  *
  * The DLL is freestanding (no malloc), so the path lives in a
- * small fixed pool of slots keyed by HDC — mirroring the
- * module-global current-point pattern above. Each slot stores a
- * flat point list plus per-subpath start indices (a MoveToEx
- * starts a new subpath). Polyline / Polygon are already line
- * lists, so flattening on record needs no curve handling.
+ * small fixed pool of slots keyed by HDC. Each slot stores a flat
+ * point list with per-point Win32 types (PT_MOVETO / PT_LINETO /
+ * PT_BEZIERTO, plus PT_CLOSEFIGURE on the last point of a closed
+ * subpath) alongside cached per-subpath start indices for scanline
+ * filling. Pure curve flattening, arc-to-Bezier conversion, and
+ * stroke-ribbon widening live in gdi32_path_geom.h.
  *
  * GAP: fixed GDI_PATH_SLOTS open paths / GDI_PATH_MAX_PTS points /
- * GDI_PATH_MAX_SUBPATHS subpaths — overflow drops the excess
- * (Stroke/Fill still replay what fit). Revisit if a real PE drives
- * a path larger than this.
- * GAP: no curve recording — only the straight-line primitives wired
- * to the recorder (MoveTo/LineTo/Polyline/Polygon) are path-aware;
- * PolyBezier is not. A path slot therefore always holds flat data,
- * which is why FlattenPath is the identity (see below).
+ * GDI_PATH_MAX_SUBPATHS subpaths — curve/widen operations fail closed
+ * without corrupting the existing path if they would exceed capacity.
  */
+#include "gdi32_path_geom.h"
+
 #define GDI_PATH_SLOTS 4
-#define GDI_PATH_MAX_PTS 256
-#define GDI_PATH_MAX_SUBPATHS 16
+#define GDI_PATH_MAX_PTS 512
+#define GDI_PATH_MAX_SUBPATHS 32
 
 typedef struct
 {
     HDC dc;         /* owning DC; 0 == free slot */
     BOOL recording; /* inside BeginPath..EndPath */
-    BOOL closed;    /* EndPath seen — ready for Stroke/Fill */
+    BOOL closed;    /* EndPath seen — ready for Stroke/Fill/Flatten/Widen */
     INT pt_count;   /* points recorded */
     INT sub_count;  /* subpaths recorded */
     INT pts_x[GDI_PATH_MAX_PTS];
     INT pts_y[GDI_PATH_MAX_PTS];
+    unsigned char pt_type[GDI_PATH_MAX_PTS];
     INT sub_start[GDI_PATH_MAX_SUBPATHS]; /* index into pts_* of each subpath start */
     BOOL sub_closed[GDI_PATH_MAX_SUBPATHS];
 } GdiPath;
@@ -1335,14 +1518,15 @@ static void gdi32_path_open_subpath(GdiPath* p, INT x, INT y)
     {
         p->pts_x[p->pt_count] = x;
         p->pts_y[p->pt_count] = y;
+        p->pt_type[p->pt_count] = (unsigned char)GDI_PT_MOVETO;
         ++p->pt_count;
     }
 }
 
-static void gdi32_path_add_point(GdiPath* p, INT x, INT y)
+static void gdi32_path_add_point_typed(GdiPath* p, INT x, INT y, unsigned char type)
 {
-    /* A LineTo before any MoveTo opens an implicit subpath at the
-     * DC's current point; otherwise extend the current subpath. */
+    /* A LineTo/Bezier before any MoveTo opens an implicit subpath;
+     * otherwise extend the current subpath with the requested type. */
     if (p->sub_count == 0)
     {
         gdi32_path_open_subpath(p, x, y);
@@ -1352,8 +1536,68 @@ static void gdi32_path_add_point(GdiPath* p, INT x, INT y)
     {
         p->pts_x[p->pt_count] = x;
         p->pts_y[p->pt_count] = y;
+        p->pt_type[p->pt_count] = type;
         ++p->pt_count;
     }
+}
+
+static void gdi32_path_add_point(GdiPath* p, INT x, INT y)
+{
+    gdi32_path_add_point_typed(p, x, y, (unsigned char)GDI_PT_LINETO);
+}
+
+/* Reconstruct sub_start[] and sub_closed[] from pt_type[0..pt_count-1].
+ * Keeps subpath metadata strictly in sync after FlattenPath / WidenPath. */
+static void gdi32_path_rebuild_subpaths(GdiPath* p)
+{
+    p->sub_count = 0;
+    for (INT i = 0; i < p->pt_count; ++i)
+    {
+        const unsigned char base = GdiPtBaseType(p->pt_type[i]);
+        if ((base == GDI_PT_MOVETO || p->sub_count == 0) && p->sub_count < GDI_PATH_MAX_SUBPATHS)
+        {
+            p->sub_start[p->sub_count] = i;
+            p->sub_closed[p->sub_count] = 0;
+            ++p->sub_count;
+        }
+        if ((p->pt_type[i] & GDI_PT_CLOSEFIGURE) && p->sub_count > 0)
+            p->sub_closed[p->sub_count - 1] = 1;
+    }
+}
+
+static int gdi32_path_has_curves(const GdiPath* p)
+{
+    for (INT i = 0; i < p->pt_count; ++i)
+    {
+        if (GdiPtBaseType(p->pt_type[i]) == GDI_PT_BEZIERTO)
+            return 1;
+    }
+    return 0;
+}
+
+/* Flatten any PT_BEZIERTO curves in `p` in place using static scratch
+ * buffers (kept out of the stack frame so __chkstk is never emitted).
+ * Fails closed without modifying `p` if flattening overflows capacity. */
+static BOOL gdi32_path_flatten_in_place(GdiPath* p)
+{
+    static INT s_flat_x[GDI_PATH_MAX_PTS];
+    static INT s_flat_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_flat_t[GDI_PATH_MAX_PTS];
+    if (!gdi32_path_has_curves(p))
+        return 1;
+    INT new_count = 0;
+    if (!GdiPathFlatten(p->pts_x, p->pts_y, p->pt_type, p->pt_count, GDI_BEZIER_DEFAULT_TOL_Q8, s_flat_x, s_flat_y,
+                        s_flat_t, GDI_PATH_MAX_PTS, &new_count))
+        return 0;
+    for (INT i = 0; i < new_count; ++i)
+    {
+        p->pts_x[i] = s_flat_x[i];
+        p->pts_y[i] = s_flat_y[i];
+        p->pt_type[i] = s_flat_t[i];
+    }
+    p->pt_count = new_count;
+    gdi32_path_rebuild_subpaths(p);
+    return 1;
 }
 
 __declspec(dllexport) BOOL MoveToEx(HDC dc, INT x, INT y, void* prev)
@@ -1448,7 +1692,11 @@ __declspec(dllexport) BOOL Polygon(HDC dc, const void* pts, INT n)
         for (INT i = 1; i < n; ++i)
             gdi32_path_add_point(path, p[i].x, p[i].y);
         if (path->sub_count > 0)
+        {
             path->sub_closed[path->sub_count - 1] = 1;
+            if (path->pt_count > 0)
+                path->pt_type[path->pt_count - 1] |= (unsigned char)GDI_PT_CLOSEFIGURE;
+        }
         return 1;
     }
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
@@ -1494,6 +1742,183 @@ __declspec(dllexport) BOOL Ellipse(HDC dc, INT l, INT t, INT r, INT b)
     if (!gdi32_clip_rect_visible(dc, l, t, r, b))
         return 1;
     return gdi32_rect_core(SYS_GDI_ELLIPSE, hwnd, l, t, w, h, 0);
+}
+
+/* Helper: stroke one cubic Bezier segment directly onto a window DC by
+ * flattening it into a small static buffer (no stack pressure). */
+static void gdi32_draw_clipped_line(HDC dc, HANDLE hwnd, INT x0, INT y0, INT x1, INT y1)
+{
+    INT bl = x0 < x1 ? x0 : x1;
+    INT br2 = x0 > x1 ? x0 : x1;
+    INT bt = y0 < y1 ? y0 : y1;
+    INT bb = y0 > y1 ? y0 : y1;
+    if (gdi32_clip_rect_visible(dc, bl, bt, br2 + 1, bb + 1))
+        (void)gdi32_line_core(hwnd, x0, y0, x1, y1, 0);
+}
+
+static void gdi32_stroke_cubic_direct(HDC dc, HANDLE hwnd, INT x0, INT y0, INT x1, INT y1, INT x2, INT y2, INT x3,
+                                      INT y3)
+{
+    static INT s_cb_x[65];
+    static INT s_cb_y[65];
+    static unsigned char s_cb_t[65];
+    INT cnt = 0;
+    if (!GdiFlattenCubic(x0, y0, x1, y1, x2, y2, x3, y3, 0, GDI_BEZIER_DEFAULT_TOL_Q8, s_cb_x, s_cb_y, s_cb_t, 65,
+                         &cnt))
+        return;
+    INT px = x0;
+    INT py = y0;
+    for (INT i = 0; i < cnt; ++i)
+    {
+        gdi32_draw_clipped_line(dc, hwnd, px, py, s_cb_x[i], s_cb_y[i]);
+        px = s_cb_x[i];
+        py = s_cb_y[i];
+    }
+}
+
+/* PolyBezier — draw or record one or more connected cubic Bezier curves.
+ * `count` must be 3*n + 1 (at least 4). Does not use or update the DC's
+ * current position. */
+__declspec(dllexport) BOOL PolyBezier(HDC dc, const void* pts, DWORD count)
+{
+    if (!pts || count < 4u || ((count - 1u) % 3u) != 0u)
+        return 0;
+    const POINT* apt = (const POINT*)pts;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || path->pt_count >= GDI_PATH_MAX_PTS ||
+            count > (DWORD)(GDI_PATH_MAX_PTS - path->pt_count))
+            return 0;
+        gdi32_path_open_subpath(path, apt[0].x, apt[0].y);
+        for (DWORD i = 1u; i < count; ++i)
+            gdi32_path_add_point_typed(path, apt[i].x, apt[i].y, (unsigned char)GDI_PT_BEZIERTO);
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    for (DWORD i = 1u; i + 2u < count; i += 3u)
+    {
+        gdi32_stroke_cubic_direct(dc, hwnd, apt[i - 1u].x, apt[i - 1u].y, apt[i].x, apt[i].y, apt[i + 1u].x,
+                                  apt[i + 1u].y, apt[i + 2u].x, apt[i + 2u].y);
+    }
+    return 1;
+}
+
+/* PolyBezierTo — draw or record cubic Bezier curves starting from the
+ * DC's current position and updating current position to the final
+ * endpoint. `count` must be a non-zero multiple of 3. */
+__declspec(dllexport) BOOL PolyBezierTo(HDC dc, const void* pts, DWORD count)
+{
+    if (!pts || count < 3u || (count % 3u) != 0u)
+        return 0;
+    const POINT* apt = (const POINT*)pts;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        const INT need_open = (path->sub_count == 0 || path->sub_closed[path->sub_count - 1]) ? 1 : 0;
+        if (need_open && path->sub_count >= GDI_PATH_MAX_SUBPATHS)
+            return 0;
+        if (path->pt_count + need_open > GDI_PATH_MAX_PTS ||
+            count > (DWORD)(GDI_PATH_MAX_PTS - path->pt_count - need_open))
+            return 0;
+        if (need_open)
+            gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
+        for (DWORD i = 0u; i < count; ++i)
+            gdi32_path_add_point_typed(path, apt[i].x, apt[i].y, (unsigned char)GDI_PT_BEZIERTO);
+        g_cur_x = apt[count - 1u].x;
+        g_cur_y = apt[count - 1u].y;
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    INT px = g_cur_x;
+    INT py = g_cur_y;
+    for (DWORD i = 0u; i + 2u < count; i += 3u)
+    {
+        gdi32_stroke_cubic_direct(dc, hwnd, px, py, apt[i].x, apt[i].y, apt[i + 1u].x, apt[i + 1u].y, apt[i + 2u].x,
+                                  apt[i + 2u].y);
+        px = apt[i + 2u].x;
+        py = apt[i + 2u].y;
+    }
+    g_cur_x = px;
+    g_cur_y = py;
+    return 1;
+}
+
+/* Arc — draw or record an elliptical arc (Win32 AD_COUNTERCLOCKWISE
+ * default). Inside a path bracket, opens a new subpath and appends the
+ * 1..4 cubic Bezier segments approximating the arc. Does not update
+ * the current position. */
+__declspec(dllexport) BOOL Arc(HDC dc, INT l, INT t, INT r, INT b, INT x1, INT y1, INT x2, INT y2)
+{
+    INT ax[13];
+    INT ay[13];
+    const INT n = GdiArcToBeziers(l, t, r, b, x1, y1, x2, y2, 0, ax, ay, 13);
+    if (n < 4)
+        return 0;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        if (path->sub_count >= GDI_PATH_MAX_SUBPATHS || path->pt_count + n > GDI_PATH_MAX_PTS)
+            return 0;
+        gdi32_path_open_subpath(path, ax[0], ay[0]);
+        for (INT i = 1; i < n; ++i)
+            gdi32_path_add_point_typed(path, ax[i], ay[i], (unsigned char)GDI_PT_BEZIERTO);
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    for (INT i = 1; i + 2 < n; i += 3)
+        gdi32_stroke_cubic_direct(dc, hwnd, ax[i - 1], ay[i - 1], ax[i], ay[i], ax[i + 1], ay[i + 1], ax[i + 2],
+                                  ay[i + 2]);
+    return 1;
+}
+
+/* ArcTo — like Arc, but connects the current position to the arc start
+ * point with a line segment and updates the current position to the arc
+ * end point. */
+__declspec(dllexport) BOOL ArcTo(HDC dc, INT l, INT t, INT r, INT b, INT x1, INT y1, INT x2, INT y2)
+{
+    INT ax[13];
+    INT ay[13];
+    const INT n = GdiArcToBeziers(l, t, r, b, x1, y1, x2, y2, 0, ax, ay, 13);
+    if (n < 4)
+        return 0;
+    GdiPath* path = gdi32_path_recording(dc);
+    if (path)
+    {
+        const INT need_open = (path->sub_count == 0 || path->sub_closed[path->sub_count - 1]) ? 1 : 0;
+        const INT need_line = (g_cur_x != ax[0] || g_cur_y != ay[0]) ? 1 : 0;
+        const INT need_pts = need_open + need_line + (n - 1);
+        if (need_open && path->sub_count >= GDI_PATH_MAX_SUBPATHS)
+            return 0;
+        if (path->pt_count + need_pts > GDI_PATH_MAX_PTS)
+            return 0;
+        if (need_open)
+            gdi32_path_open_subpath(path, g_cur_x, g_cur_y);
+        if (need_line)
+            gdi32_path_add_point(path, ax[0], ay[0]);
+        for (INT i = 1; i < n; ++i)
+            gdi32_path_add_point_typed(path, ax[i], ay[i], (unsigned char)GDI_PT_BEZIERTO);
+        g_cur_x = ax[n - 1];
+        g_cur_y = ay[n - 1];
+        return 1;
+    }
+    HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
+    if (!hwnd)
+        return 0;
+    if (g_cur_x != ax[0] || g_cur_y != ay[0])
+        gdi32_draw_clipped_line(dc, hwnd, g_cur_x, g_cur_y, ax[0], ay[0]);
+    for (INT i = 1; i + 2 < n; i += 3)
+        gdi32_stroke_cubic_direct(dc, hwnd, ax[i - 1], ay[i - 1], ax[i], ay[i], ax[i + 1], ay[i + 1], ax[i + 2],
+                                  ay[i + 2]);
+    g_cur_x = ax[n - 1];
+    g_cur_y = ay[n - 1];
+    return 1;
 }
 
 __declspec(dllexport) COLORREF SetPixel(HDC dc, INT x, INT y, COLORREF col)
@@ -2029,6 +2454,8 @@ __declspec(dllexport) BOOL CloseFigure(HDC dc)
     /* Mark the current (last) subpath closed; the next MoveTo opens
      * a fresh one, matching GDI's CloseFigure semantics. */
     p->sub_closed[p->sub_count - 1] = 1;
+    if (p->pt_count > 0)
+        p->pt_type[p->pt_count - 1] |= (unsigned char)GDI_PT_CLOSEFIGURE;
     return 1;
 }
 
@@ -2043,6 +2470,11 @@ __declspec(dllexport) BOOL StrokePath(HDC dc)
         /* Non-window DC has no line primitive — discard and report
          * success (the path was consumed). */
         return gdi32_path_discard(p);
+    }
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
     }
     return gdi32_path_replay(hwnd, p, 0);
 }
@@ -2063,6 +2495,11 @@ __declspec(dllexport) BOOL FillPath(HDC dc)
          * success (the path was consumed). */
         return gdi32_path_discard(p);
     }
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
+    }
     const BOOL ok = gdi32_path_fill_interior(dc, hwnd, p);
     (void)gdi32_path_discard(p);
     return ok;
@@ -2081,51 +2518,77 @@ __declspec(dllexport) BOOL StrokeAndFillPath(HDC dc)
     {
         return gdi32_path_discard(p);
     }
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
+        return 0;
+    }
     const BOOL ok = gdi32_path_fill_interior(dc, hwnd, p);
     /* gdi32_path_replay resets the slot on its way out. */
     (void)gdi32_path_replay(hwnd, p, 1);
     return ok;
 }
 
-/* FlattenPath — convert every curve in the path to a sequence of line
- * segments.
- *
- * The recorder only ever stores straight-line data: the primitives
- * wired into the path bracket (MoveToEx / LineTo / Polyline /
- * Polygon) are all line lists, and PolyBezier is not path-aware, so
- * no curve record can reach a path slot. Flattening an already-flat
- * path is the identity, which is exactly what GDI's FlattenPath does
- * to a curve-free path — so this is REAL, not a stub: the point list
- * it leaves behind is the correct flattened path, and GetPath after
- * FlattenPath returns what Windows would return.
- *
- * GAP: when curve recording lands (PolyBezier / Arc / ArcTo inside a
- * path bracket), this must grow the actual subdivision. The pin is
- * the curve recorder, not this call. */
+/* FlattenPath — convert every cubic Bezier curve in the closed path
+ * into adaptive PT_LINETO segments via GdiPathFlatten. Preserves
+ * PT_CLOSEFIGURE flags and fails closed without mutating the path if
+ * capacity is exceeded. */
 __declspec(dllexport) BOOL FlattenPath(HDC dc)
 {
     GdiPath* p = gdi32_path_find(dc);
-    return p && p->closed ? 1 : 0;
+    if (!p || !p->closed)
+        return 0;
+    return gdi32_path_flatten_in_place(p);
 }
 
-/* WidenPath — replace the path with the outline that StrokePath
- * would paint with the currently selected pen, so a subsequent
- * FillPath paints the stroke as an area.
- *
- * Unlike FlattenPath this is a genuine omission, not an identity:
- * a correct implementation needs two things this DLL does not have
- * yet — a user-side record of the selected pen's width (CreatePen
- * hands its width straight to the kernel and keeps nothing, so
- * there is no width to widen BY), and polygon offsetting with join
- * and cap handling to turn each subpath into a closed ribbon. Both
- * are more than a marker's worth of work; until they land the path
- * is left exactly as recorded, so FillPath after WidenPath fills the
- * path's interior rather than its stroke. */
+/* WidenPath — replace the closed path with the closed outline polygon
+ * that StrokePath would paint with the DC's currently selected pen
+ * width, so a subsequent FillPath paints the stroke ribbon as an area.
+ * Uses static scratch buffers to stay well under the 4 KB __chkstk
+ * stack-probe threshold and fails closed without corrupting the path
+ * on capacity overflow. */
 __declspec(dllexport) BOOL WidenPath(HDC dc)
 {
-    // STUB: path data unchanged — no pen-width tracking, no outline offsetting.
+    static INT s_widen_flat_x[GDI_PATH_MAX_PTS];
+    static INT s_widen_flat_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_widen_flat_t[GDI_PATH_MAX_PTS];
+    static INT s_widen_out_x[GDI_PATH_MAX_PTS];
+    static INT s_widen_out_y[GDI_PATH_MAX_PTS];
+    static unsigned char s_widen_out_t[GDI_PATH_MAX_PTS];
+
     GdiPath* p = gdi32_path_find(dc);
-    return p && p->closed ? 1 : 0;
+    if (!p || !p->closed)
+        return 0;
+
+    INT flat_count = 0;
+    if (!GdiPathFlatten(p->pts_x, p->pts_y, p->pt_type, p->pt_count, GDI_BEZIER_DEFAULT_TOL_Q8, s_widen_flat_x,
+                        s_widen_flat_y, s_widen_flat_t, GDI_PATH_MAX_PTS, &flat_count))
+        return 0;
+
+    const INT pen_w = gdi32_dc_get_pen_width(dc);
+    INT wide_count = 0;
+    if (!GdiPathWiden(s_widen_flat_x, s_widen_flat_y, s_widen_flat_t, flat_count, pen_w, GDI_WIDEN_DEFAULT_MITER_LIMIT,
+                      s_widen_out_x, s_widen_out_y, s_widen_out_t, GDI_PATH_MAX_PTS, &wide_count))
+        return 0;
+
+    INT out_subs = 0;
+    for (INT i = 0; i < wide_count; ++i)
+    {
+        if (GdiPtBaseType(s_widen_out_t[i]) == GDI_PT_MOVETO)
+            ++out_subs;
+    }
+    if (out_subs > GDI_PATH_MAX_SUBPATHS)
+        return 0;
+
+    for (INT i = 0; i < wide_count; ++i)
+    {
+        p->pts_x[i] = s_widen_out_x[i];
+        p->pts_y[i] = s_widen_out_y[i];
+        p->pt_type[i] = s_widen_out_t[i];
+    }
+    p->pt_count = wide_count;
+    gdi32_path_rebuild_subpaths(p);
+    return 1;
 }
 
 /* AbortPath — discard a path (recording or closed) without replaying.
@@ -2142,11 +2605,13 @@ __declspec(dllexport) BOOL AbortPath(HDC dc)
  *
  * If `pts` is NULL, returns the point count (so the caller can
  * allocate). Otherwise fills `pts` (array of POINT) and `types`
- * (array of BYTE: PT_MOVETO=6, PT_LINETO=2, PT_CLOSEFIGURE=1 flag).
- * `buf_count` is the size of both arrays; if the path has more
- * points than that, the call fails. Returns -1 on error. */
+ * (array of BYTE: PT_MOVETO=6, PT_LINETO=2, PT_BEZIERTO=4,
+ * PT_CLOSEFIGURE=1 flag). `buf_count` is the size of both arrays; if
+ * the path has more points than that, the call fails. Returns -1 on
+ * error. */
 #define PT_MOVETO 0x06
 #define PT_LINETO 0x02
+#define PT_BEZIERTO 0x04
 #define PT_CLOSEFIGURE 0x01
 
 __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT buf_count)
@@ -2164,27 +2629,7 @@ __declspec(dllexport) INT GetPath(HDC dc, void* pts, unsigned char* types, INT b
     {
         out[i].x = p->pts_x[i];
         out[i].y = p->pts_y[i];
-        /* Determine the type: is this point the start of a subpath? */
-        int is_moveto = 0;
-        for (INT s = 0; s < p->sub_count; ++s)
-        {
-            if (p->sub_start[s] == i)
-            {
-                is_moveto = 1;
-                break;
-            }
-        }
-        types[i] = is_moveto ? PT_MOVETO : PT_LINETO;
-    }
-    /* Mark the last point of each closed subpath with PT_CLOSEFIGURE. */
-    for (INT s = 0; s < p->sub_count; ++s)
-    {
-        if (p->sub_closed[s])
-        {
-            INT end = (s + 1 < p->sub_count) ? p->sub_start[s + 1] - 1 : p->pt_count - 1;
-            if (end >= 0 && end < p->pt_count)
-                types[end] |= PT_CLOSEFIGURE;
-        }
+        types[i] = p->pt_type[i];
     }
     return p->pt_count;
 }
@@ -3082,12 +3527,13 @@ __declspec(dllexport) HRGN PathToRegion(HDC dc)
     if (!p || !p->closed || p->sub_count == 0)
     {
         if (p)
-        {
-            p->dc = (HDC)0;
-            p->closed = 0;
-            p->pt_count = 0;
-            p->sub_count = 0;
-        }
+            (void)gdi32_path_discard(p);
+        return (HRGN)0;
+    }
+
+    if (!gdi32_path_flatten_in_place(p))
+    {
+        (void)gdi32_path_discard(p);
         return (HRGN)0;
     }
 

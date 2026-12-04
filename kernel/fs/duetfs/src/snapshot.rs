@@ -28,6 +28,7 @@
 // prove the single-slot save / pin / restore round-trip works.
 
 use crate::block_dev::BlockDevice;
+use crate::crc32::crc32;
 use crate::format::{
     DiskLayout, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, JOURNAL_BLOCKS, MAX_CRC_TABLE_BLOCKS,
     MAX_TOTAL_BLOCKS, NODE_TABLE_BLOCKS, SNAPSHOT_BITMAP_OFFSET, SNAPSHOT_CRC_OFFSET, SNAPSHOT_SB_OFFSET,
@@ -85,8 +86,18 @@ pub fn create<D: BlockDevice + ?Sized>(dev: &mut D, ts_ns: u64) -> FsResult<()> 
         )
     };
     new_sb_block[..raw.len()].copy_from_slice(raw);
+    // Keep entry [SUPERBLOCK_LBA] in both the snapshot CRC table and live CRC
+    // table block 0 aligned with the updated superblock block so fsck(false)
+    // stays 0-mismatch both right after snapshot::create and after restore.
+    let new_sb_block_crc = crc32(&new_sb_block);
+    let mut crc0 = [0u8; BLOCK_SIZE];
+    dev.read_block(CRC_TABLE_LBA, &mut crc0).map_err(|_| FsError::Io)?;
+    crc0[0..4].copy_from_slice(&new_sb_block_crc.to_le_bytes());
+    dev.write_block(slot + SNAPSHOT_CRC_OFFSET, &crc0)
+        .map_err(|_| FsError::Io)?;
     dev.write_block(slot + SNAPSHOT_SB_OFFSET, &new_sb_block)
         .map_err(|_| FsError::Io)?;
+    dev.write_block(CRC_TABLE_LBA, &crc0).map_err(|_| FsError::Io)?;
     dev.write_block(SUPERBLOCK_LBA, &new_sb_block)
         .map_err(|_| FsError::Io)?;
     Ok(())

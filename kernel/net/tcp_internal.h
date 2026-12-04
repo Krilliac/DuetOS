@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/tcp.h"
+#include "net/tcp_accecn.h"
 #include "net/tcp_sack.h"
 #include "sched/sched.h"
 #include "sync/spinlock.h"
@@ -170,25 +171,30 @@ struct Tcb
     u32 sack_high;
     SackScoreboard sack;
 
-    // ECN (RFC 3168). Negotiated on the SYN handshake (`ecn_ok`); the
-    // data plane threads IP-layer ECT/CE through stack.cpp's IPv4 recv
-    // path and SendSegment's TOS byte (EcnApplyTx).
+    // ECN (RFC 3168 classic fallback + RFC 9768 Accurate ECN).
+    // Negotiated on the SYN handshake (`ecn_ok`, `accecn.mode`); the
+    // data plane threads the 2-bit IP-layer ECN codepoint through
+    // stack.cpp's IPv4 recv path and SendSegment's TOS/TCP header
+    // (EcnApplyTx).
     //
-    // ecn_ok       — peer's SYN-ACK echoed (ECE=1, CWR=0) so ECN-
-    //                marked IP packets are in play on this connection.
-    // peer_ce_pending — RX side: an IP-layer CE-marked segment
-    //                   arrived; every outgoing ACK carries ECE until
-    //                   the peer's CWR retires the obligation (§6.1.3).
-    // sent_cwr     — TX side: cwnd was reduced for the most recent
-    //                ECE; the next outgoing data segment emits CWR=1
-    //                and clears this (§6.1.5).
+    // ecn_ok       — ECN (either AccECN or classic RFC 3168) is active
+    //                on this connection.
+    // peer_ce_pending — Classic ECN RX side: an IP-layer CE-marked
+    //                   segment arrived; every outgoing ACK carries ECE
+    //                   until the peer's CWR retires it (§6.1.3).
+    // sent_cwr     — Classic ECN TX side: cwnd was reduced for the most
+    //                recent ECE; the next outgoing data segment emits
+    //                CWR=1 and clears this (§6.1.5).
     // ecn_react_seq — one cwnd reduction per window of data (§6.1.2):
-    //                 further ECEs are ignored until snd_una passes
-    //                 this mark. Seeded to ISS at connection setup.
+    //                 further ECN congestion signals are ignored until
+    //                 snd_una passes this mark. Seeded to ISS at setup.
+    // accecn       — RFC 9768 Accurate ECN mode, handshake feedback,
+    //                3-bit ACE + 24-bit byte counters, and option state.
     bool ecn_ok;
     bool peer_ce_pending;
     bool sent_cwr;
     u32 ecn_react_seq;
+    AccEcnState accecn;
 
     // Congestion control (simplified Reno, RFC-5681).
     u32 cwnd;
@@ -354,10 +360,18 @@ bool PawsReject(const Tcb& t, u32 seg_tsval, u8 flags, bool has_timestamp);
 void ArmRtxTimer(Tcb& t);
 
 // Process an inbound segment. Called from OnSegment after the TCB
-// lookup. `peer_mac`/`peer_ip` come from the L2/L3 headers; `ip_ce`
-// is the IP-layer ECN CE mark (RFC 3168); the rest is parsed inline.
-// Drops the TCB on Closed.
-void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, bool ip_ce);
+// lookup. `peer_mac`/`peer_ip` come from the L2/L3 headers; `ip_ecn`
+// is the 2-bit IP-layer ECN codepoint (RFC 3168 / RFC 9768); the rest
+// is parsed inline. Drops the TCB on Closed.
+void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len, u8 ip_ecn);
+
+// Classic RFC 3168 bool-CE compatibility overload for callers/tests
+// that pass `ip_ce = true/false` directly.
+inline void DeliverSegment(u32 idx, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
+                           bool ip_ce)
+{
+    DeliverSegment(idx, peer_mac, peer_ip, tcp, tcp_len, ip_ce ? kIpEcnCe : kIpEcnNotEct);
+}
 
 // Send a one-shot RST in response to a segment that didn't match
 // any TCB. Used as the default reject path.
@@ -424,6 +438,13 @@ bool ApplySackScoreboard(Tcb& t, const SackBlock* blocks, u32 count);
 /// otherwise). SYN-carrying and RST segments are exempt — their ECN
 /// bits are negotiation-owned. Exposed for the boot self-test.
 u8 EcnApplyTx(Tcb& t, u8& flags, u32 payload_len);
+
+/// RFC 9768 + RFC 3168 TX-side ECN transform including the 9th TCP
+/// header flag bit (`AE` in `byte12_off` bit 0). Packs AccECN SYN,
+/// SYN-ACK, 3WHS final ACK, or established `r_cep & 7` ACE flags when
+/// AccECN is active; otherwise clears `AE` and delegates to classic
+/// RFC 3168 `EcnApplyTx`. Exposed for the boot self-test.
+u8 EcnApplyTx(Tcb& t, u8& byte12_off, u8& flags, u32 payload_len);
 
 /// RFC 3168 §6.1.2 inbound-ECE congestion response: one cwnd
 /// reduction per window of data, routed through the same CA hooks as

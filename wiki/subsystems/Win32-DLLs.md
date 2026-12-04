@@ -210,7 +210,7 @@ named export is real. Page-level limits:
 | `dxgi` | 6 | `userland/libs/dxgi/` |
 | `faultrep` | 3 | `userland/libs/faultrep/` |
 | `gdi32_32` | 66 | `userland/libs/gdi32_32/` |
-| `gdi32` | 119 | `userland/libs/gdi32/` |
+| `gdi32` | 125 | `userland/libs/gdi32/` |
 | `gdiplus` | 51 | `userland/libs/gdiplus/` |
 | `hid` | 26 | `userland/libs/hid/` |
 | `imm32_32` | 20 | `userland/libs/imm32_32/` |

@@ -505,15 +505,35 @@ pub struct DuetosTcpParsedOptions {
     pub has_wscale: bool,
     pub sack_permitted: bool,
     pub has_timestamp: bool,
-    pub _pad0: [u8; 2],
+    pub has_accecn: bool,
+    pub accecn_order1: bool,
     pub tsval: u32,
     pub tsecr: u32,
+    pub accecn_fields: u8,
+    pub _pad1: [u8; 3],
+    pub accecn_e0b: u32,
+    pub accecn_ceb: u32,
+    pub accecn_e1b: u32,
 }
+
+const _: () = assert!(core::mem::size_of::<DuetosTcpParsedOptions>() == 32);
+const _: () = assert!(core::mem::align_of::<DuetosTcpParsedOptions>() == 4);
 
 const TCP_OPT_KIND_MSS: u8 = 2;
 const TCP_OPT_KIND_WINDOW_SCALE: u8 = 3;
 const TCP_OPT_KIND_SACK_PERMITTED: u8 = 4;
 const TCP_OPT_KIND_TIMESTAMP: u8 = 8;
+const TCP_OPT_KIND_ACCECN0: u8 = 172;
+const TCP_OPT_KIND_ACCECN1: u8 = 174;
+
+const ACCECN_FIELD_E0B: u8 = 0x01;
+const ACCECN_FIELD_CEB: u8 = 0x02;
+const ACCECN_FIELD_E1B: u8 = 0x04;
+
+#[inline]
+fn read_be24(bytes: &[u8]) -> u32 {
+    (u32::from(bytes[0]) << 16) | (u32::from(bytes[1]) << 8) | u32::from(bytes[2])
+}
 
 fn parse_tcp_options(opts: &[u8], out: &mut DuetosTcpParsedOptions) {
     let mut i: usize = 0;
@@ -573,6 +593,43 @@ fn parse_tcp_options(opts: &[u8], out: &mut DuetosTcpParsedOptions) {
                     | (u32::from(opts[i + 7]) << 16)
                     | (u32::from(opts[i + 8]) << 8)
                     | u32::from(opts[i + 9]);
+            }
+            TCP_OPT_KIND_ACCECN0 | TCP_OPT_KIND_ACCECN1 if matches!(opt_len, 2 | 5 | 8 | 11) => {
+                // RFC 9768 §3.2.3: Kind 172 (Order 0: EE0B, ECEB, EE1B) and
+                // Kind 174 (Order 1: EE1B, ECEB, EE0B). Valid lengths are
+                // strictly 2, 5, 8, or 11; any other length falls through to
+                // the ignored arm without corrupting the option walk.
+                let order1 = kind == TCP_OPT_KIND_ACCECN1;
+                out.has_accecn = true;
+                out.accecn_order1 = order1;
+                out.accecn_fields = 0;
+                out.accecn_e0b = 0;
+                out.accecn_ceb = 0;
+                out.accecn_e1b = 0;
+                if opt_len >= 5 {
+                    let f0 = read_be24(&opts[i + 2..i + 5]);
+                    if order1 {
+                        out.accecn_e1b = f0;
+                        out.accecn_fields |= ACCECN_FIELD_E1B;
+                    } else {
+                        out.accecn_e0b = f0;
+                        out.accecn_fields |= ACCECN_FIELD_E0B;
+                    }
+                }
+                if opt_len >= 8 {
+                    out.accecn_ceb = read_be24(&opts[i + 5..i + 8]);
+                    out.accecn_fields |= ACCECN_FIELD_CEB;
+                }
+                if opt_len == 11 {
+                    let f2 = read_be24(&opts[i + 8..i + 11]);
+                    if order1 {
+                        out.accecn_e0b = f2;
+                        out.accecn_fields |= ACCECN_FIELD_E0B;
+                    } else {
+                        out.accecn_e1b = f2;
+                        out.accecn_fields |= ACCECN_FIELD_E1B;
+                    }
+                }
             }
             _ => {
                 // Ignore unknown / unsupported kinds + malformed
@@ -1294,5 +1351,121 @@ mod tests {
         let ok = unsafe { duetos_parsers_tcp_parse_options(opts.as_ptr(), 0, &mut p) };
         assert!(ok);
         assert_eq!(p.mss, 0);
+    }
+
+    #[test]
+    fn tcp_parse_accecn_order0_full() {
+        // Kind 172 (Order 0), len=11: EE0B=0x010203, ECEB=0x040506, EE1B=0x070809.
+        let opts = [
+            TCP_OPT_KIND_ACCECN0,
+            11,
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+            0x06,
+            0x07,
+            0x08,
+            0x09,
+        ];
+        let p = parse_opts(&opts);
+        assert!(p.has_accecn);
+        assert!(!p.accecn_order1);
+        assert_eq!(p.accecn_fields, ACCECN_FIELD_E0B | ACCECN_FIELD_CEB | ACCECN_FIELD_E1B);
+        assert_eq!(p.accecn_e0b, 0x010203);
+        assert_eq!(p.accecn_ceb, 0x040506);
+        assert_eq!(p.accecn_e1b, 0x070809);
+    }
+
+    #[test]
+    fn tcp_parse_accecn_order1_full() {
+        // Kind 174 (Order 1), len=11: EE1B=0xAABBCC, ECEB=0xDDEEFF, EE0B=0x112233.
+        let opts = [
+            TCP_OPT_NOP,
+            TCP_OPT_KIND_ACCECN1,
+            11,
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
+            0xEE,
+            0xFF,
+            0x11,
+            0x22,
+            0x33,
+        ];
+        let p = parse_opts(&opts);
+        assert!(p.has_accecn);
+        assert!(p.accecn_order1);
+        assert_eq!(p.accecn_fields, ACCECN_FIELD_E0B | ACCECN_FIELD_CEB | ACCECN_FIELD_E1B);
+        assert_eq!(p.accecn_e1b, 0xAABBCC);
+        assert_eq!(p.accecn_ceb, 0xDDEEFF);
+        assert_eq!(p.accecn_e0b, 0x112233);
+    }
+
+    #[test]
+    fn tcp_parse_accecn_partial_lengths() {
+        // len=2 (empty AccECN option)
+        let opt2 = [TCP_OPT_KIND_ACCECN0, 2];
+        let p2 = parse_opts(&opt2);
+        assert!(p2.has_accecn);
+        assert!(!p2.accecn_order1);
+        assert_eq!(p2.accecn_fields, 0);
+
+        // len=5 Order 0 (EE0B only)
+        let opt5_0 = [TCP_OPT_KIND_ACCECN0, 5, 0x00, 0x12, 0x34];
+        let p5_0 = parse_opts(&opt5_0);
+        assert!(p5_0.has_accecn);
+        assert!(!p5_0.accecn_order1);
+        assert_eq!(p5_0.accecn_fields, ACCECN_FIELD_E0B);
+        assert_eq!(p5_0.accecn_e0b, 0x001234);
+
+        // len=5 Order 1 (EE1B only)
+        let opt5_1 = [TCP_OPT_KIND_ACCECN1, 5, 0x00, 0x56, 0x78];
+        let p5_1 = parse_opts(&opt5_1);
+        assert!(p5_1.has_accecn);
+        assert!(p5_1.accecn_order1);
+        assert_eq!(p5_1.accecn_fields, ACCECN_FIELD_E1B);
+        assert_eq!(p5_1.accecn_e1b, 0x005678);
+
+        // len=8 Order 0 (EE0B + ECEB)
+        let opt8 = [TCP_OPT_KIND_ACCECN0, 8, 0x01, 0x00, 0x01, 0x00, 0x00, 0x09];
+        let p8 = parse_opts(&opt8);
+        assert!(p8.has_accecn);
+        assert_eq!(p8.accecn_fields, ACCECN_FIELD_E0B | ACCECN_FIELD_CEB);
+        assert_eq!(p8.accecn_e0b, 0x010001);
+        assert_eq!(p8.accecn_ceb, 0x000009);
+        assert_eq!(p8.accecn_e1b, 0);
+    }
+
+    #[test]
+    fn tcp_parse_accecn_malformed_and_truncated_rejected() {
+        // Invalid RFC 9768 §3.2.3 lengths (3, 4, 6, 7, 9, 10, 12) must be
+        // ignored while still allowing subsequent valid options to parse.
+        for bad_len in [3u8, 4, 6, 7, 9, 10, 12] {
+            let mut opts = [0u8; 20];
+            opts[0] = TCP_OPT_KIND_ACCECN0;
+            opts[1] = bad_len;
+            let next = bad_len as usize;
+            opts[next] = TCP_OPT_KIND_MSS;
+            opts[next + 1] = 4;
+            opts[next + 2] = 0x05;
+            opts[next + 3] = 0xB4;
+            let p = parse_opts(&opts[..next + 4]);
+            assert!(!p.has_accecn);
+            assert_eq!(p.mss, 1460);
+        }
+
+        // Truncated AccECN option (declares len=11 but only 6 bytes remain).
+        let truncated = [TCP_OPT_KIND_ACCECN1, 11, 0x01, 0x02, 0x03, 0x04];
+        let pt = parse_opts(&truncated);
+        assert!(!pt.has_accecn);
+
+        // Zero-length AccECN TLV must terminate walk immediately.
+        let zero_len = [TCP_OPT_KIND_ACCECN0, 0, TCP_OPT_KIND_MSS, 4, 0x05, 0xB4];
+        let pz = parse_opts(&zero_len);
+        assert!(!pz.has_accecn);
+        assert_eq!(pz.mss, 0);
     }
 }

@@ -19,6 +19,8 @@
 typedef unsigned long long size_t;
 typedef unsigned short wchar_t16; /* Win32 wchar_t is UTF-16, 16 bits */
 
+#include "msvcrt_exc.h"
+
 /* Clang recognises a subset of the str* builtins but not every
  * wcs* name (wcscpy / wcschr aren't in its builtin list). Only
  * list the names clang actually knows; -fno-builtin on the
@@ -3020,14 +3022,86 @@ __declspec(dllexport) void _assert(const char* msg, const char* file, unsigned i
     (void)line;
 }
 
+static MsvcrtLockTable g_msvcrt_lock_table;
+
+static unsigned long long msvcrt_current_tid(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID */ : "memory");
+    return (unsigned long long)rv;
+}
+
+static void msvcrt_yield_cpu(void)
+{
+    long long discard;
+    __asm__ volatile("int $0x80" : "=a"(discard) : "a"((long long)3) /* SYS_YIELD */ : "memory");
+}
+
 __declspec(dllexport) void _lock(int locknum)
 {
-    (void)locknum;
+    msvcrt_lock_acquire(&g_msvcrt_lock_table, locknum, msvcrt_current_tid(), msvcrt_yield_cpu);
 }
 
 __declspec(dllexport) void _unlock(int locknum)
 {
-    (void)locknum;
+    msvcrt_lock_release(&g_msvcrt_lock_table, locknum, msvcrt_current_tid());
+}
+
+/* ------------------------------------------------------------------
+ * Real MSVC x64 std::exception (24-byte layout + 2-slot vtable)
+ * ------------------------------------------------------------------ */
+
+static void* msvcrt_exception_scalar_dtor(MsvcrtException* self, unsigned int flags);
+__attribute__((used)) const char* msvcrt_exception_what(const MsvcrtException* self);
+
+static const void* const g_msvcrt_exception_vtable[2] = {
+    (const void*)msvcrt_exception_scalar_dtor,
+    (const void*)msvcrt_exception_what,
+};
+
+static void* msvcrt_exception_scalar_dtor(MsvcrtException* self, unsigned int flags)
+{
+    if (self)
+        self->vptr = g_msvcrt_exception_vtable;
+    return msvcrt_exc_scalar_dtor(self, flags, msvcrt_op_delete);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_default(MsvcrtException* self)
+{
+    return msvcrt_exc_ctor_default(self, g_msvcrt_exception_vtable);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_copy(MsvcrtException* self, const MsvcrtException* other)
+{
+    return msvcrt_exc_ctor_copy(self, g_msvcrt_exception_vtable, other, msvcrt_op_new);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_cstr(MsvcrtException* self, const char* const* msg)
+{
+    return msvcrt_exc_ctor_cstr(self, g_msvcrt_exception_vtable, msg, msvcrt_op_new);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_ctor_cstr_nocopy(MsvcrtException* self, const char* const* msg,
+                                                                         int nocopy_tag)
+{
+    return msvcrt_exc_ctor_cstr_nocopy(self, g_msvcrt_exception_vtable, msg, nocopy_tag);
+}
+
+__attribute__((used)) MsvcrtException* msvcrt_exception_copy_assign(MsvcrtException* self, const MsvcrtException* other)
+{
+    return msvcrt_exc_copy_assign(self, other, msvcrt_op_new, msvcrt_op_delete);
+}
+
+__attribute__((used)) void msvcrt_exception_dtor(MsvcrtException* self)
+{
+    if (self)
+        self->vptr = g_msvcrt_exception_vtable;
+    msvcrt_exc_dtor(self, msvcrt_op_delete);
+}
+
+__attribute__((used)) const char* msvcrt_exception_what(const MsvcrtException* self)
+{
+    return msvcrt_exc_what(self);
 }
 
 __declspec(dllexport) int _set_error_mode(int mode)

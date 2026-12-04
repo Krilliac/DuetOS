@@ -1846,6 +1846,32 @@ Four parallel slices landed together, retiring 7 `// STUB:` markers (43 → 36):
   initializing `Task::active_fiber = kFiberNone` across all task creation sites
   and reserving 32-byte Win64 shadow space in `CurrentTaskFiberCreate`).
 
+### 2026-12-04 — Wave 4: DuetFS CoW writes, TCP AccECN (RFC 9768), GDI curves/WidenPath, and DestroyCursor / msvcrt CRT
+
+Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
+- **DuetFS journaled Copy-on-Write:** Replaced in-place file-data and
+  snapshot-pinned directory overwrites (`ops.rs`, `ops_dir.rs`, `fs.rs`) with
+  a 3-phase journaled CoW pipeline (`<= MAX_INLINE_EXTENTS`, `<= MAX_JOURNAL_OPS`,
+  clean rollback on error), fixed `snapshot::create` CRC-entry-0 sync, and grew
+  hosted `duetfs` coverage to 45 Rust tests (`cow_tests.rs`).
+- **TCP Accurate ECN (RFC 9768):** Added freestanding `kernel/net/tcp_accecn.h`,
+  threaded 2-bit IPv4 ECN codepoints from `stack.cpp`, wired the `AE` TCP flag,
+  Table 2 handshake with classic RFC 3168 ECN fallback, Kind 172/174 AccECN
+  options in `parsers_rust` (50 tests) + `tcp_segment.cpp`, `[net/tcp-selftest]`
+  AccECN checks, and `tests/host/test_tcp_accecn.cpp`.
+- **GDI curves, `FlattenPath`, and `WidenPath`:** Added pure-integer/fixed-point
+  `userland/libs/gdi32/gdi32_path_geom.h` (CORDIC arcs, adaptive de Casteljau
+  Bezier flattening, miter/bevel stroke-ribbon widening), wired
+  `PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` + pen-width tracking in `gdi32.c`
+  (retiring `WidenPath` `// STUB:`), `tests/host/test_gdi32_path_geom.cpp`, and
+  live `gdi_smoke` probes.
+- **Real `DestroyCursor` & `msvcrt.dll` CRT:** Added owner-checked
+  `CursorUnregisterCustom` over `SYS_GDI_CREATE_CURSOR_RGBA (224)` destroy mode
+  in `user32` + `user32_32` (retiring `user32_32_dlg.c` `// STUB:`), plus real
+  recursive `_lock`/`_unlock` and 24-byte MSVC x64 `std::exception`
+  vtable/ctors/dtor/`what()` in `msvcrt.dll` (`msvcrt_exc.h`, retiring 3
+  `thunks_table.inc` `// STUB:` rows, pinned by `tests/host/test_crt_cursor.cpp`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

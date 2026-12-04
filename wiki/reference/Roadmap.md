@@ -775,17 +775,6 @@ Re-derive the full inventory with `git grep -nE "// (STUB|GAP):"`.
   interactive Move/Size via `modal_input.{h,cpp}`, Files-app
   rename UI, Trash + ramfs Files per-row context menus landed.)
 
-### TCP AccECN (RFC 9768)
-
-- **Lands:** 4 ECN counters per direction for L4S / DOCSIS
-  prioritisation, on top of the now-complete classic ECN plumbing.
-- **State:** classic RFC 3168 ECN is done — SYN-time negotiation
-  plus the data plane (ECT(0) marking on outbound data, inbound
-  CE → ECE echo, inbound ECE → cwnd halve + CWR) landed
-  2026-06-12, alongside the RFC 6675 sender-side SACK scoreboard
-  (`kernel/net/tcp_sack.{h,cpp}`).
-- **Owner:** `kernel/net/stack.cpp`, `kernel/net/tcp_segment.cpp`.
-
 ### TCP BBR congestion control
 
 - **Deferred indefinitely.** CUBIC (RFC 9438) is the default CA
@@ -1253,18 +1242,18 @@ crate-authoring rules also live in that page.
 
 ### DuetFS follow-ups
 
-DuetFS v3..v9 ships per-block CRCs (now multi-block up to 32 CRC blocks =
+DuetFS v3..v9 ships per-block CRCs (multi-block up to 32 CRC blocks =
 128 MiB / 32,768 blocks via `DiskLayout::for_total_blocks`, with bit-identical
 `<= 4 MiB` compatibility, dirty-block journal staging, and hosted Rust tests),
+journaled Copy-on-Write file-data and snapshot-pinned directory writes
+(protecting active snapshots and crash atomicity within `MAX_INLINE_EXTENTS`),
 sym/hard links, fsck, on-disk auto-mount, userland syscall surface,
 auto-symlink resolution, and `mkfs.duetfs`. Pending, in rough priority:
 
-1. **CoW** — copy-on-write file-data writes on top of the existing
-   journal (journal already lands per `journal.rs`).
-2. **Separate dirent table** — decouple hard-link names from the
+1. **Separate dirent table** — decouple hard-link names from the
    inode's `name` (today's v3 caveat).
-3. **Indirect extents** — files needing > 8 extents.
-4. **Multi-block dirs + B-tree directory index** — bump the
+2. **Indirect extents** — files needing > 8 extents.
+3. **Multi-block dirs + B-tree directory index** — bump the
    1024-child cap.
 
 (AES-XTS + Argon2 KDF encryption tier in `crypto.rs`, LZ4
@@ -1515,7 +1504,13 @@ done, it is merely written.
     `StrokeAndFillPath` scan-convert the recorded path and emit
     horizontal spans, with ALTERNATE (even-odd) and WINDING
     (nonzero) rules, in `userland/libs/gdi32/gdi32_fill.h`
-    (host-tested by `tests/host/test_gdi32_fill.cpp`). Residue:
+    (host-tested by `tests/host/test_gdi32_fill.cpp`). Curve path
+    recording (`PolyBezier`/`PolyBezierTo`/`Arc`/`ArcTo` recording
+    `PT_BEZIERTO`), adaptive de Casteljau `FlattenPath`, and
+    pen-width-tracked stroke-ribbon `WidenPath` landed in
+    `userland/libs/gdi32/gdi32_path_geom.h` (host-tested by
+    `tests/host/test_gdi32_path_geom.cpp`, live in `gdi_smoke`).
+    Residue:
     - Window-DC ROP2 honours only `R2_BLACK` / `R2_WHITE`, applied
       as a colour transform — the compositor display list carries
       a colour but no raster-op channel.
@@ -1523,10 +1518,6 @@ done, it is merely written.
       / whole-run bounding-box reject rather than per-pixel; a
       partially clipped segment draws in full. `FillRect` is the
       exception and does clip per-piece.
-    - No curve recording: `PolyBezier` / `Arc` / `ArcTo` are not
-      path-aware, so `FlattenPath` has nothing to flatten and
-      succeeds trivially on a closed path. `WidenPath` remains a
-      STUB — no pen-width tracking, no outline offsetting.
     - Fixed pools bound the surface: `GDI_PATH_SLOTS` open paths,
       `GDI_PATH_MAX_PTS` points, `GDI_RGN_SLOTS` regions and
       `GDI_RGN_MAX_RECTS` rects each, with exhaustion surfacing as

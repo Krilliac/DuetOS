@@ -13,12 +13,20 @@ use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
-    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID,
-    MAGIC, MAX_INLINE_EXTENTS, MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE,
-    NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, OWNER_GUID_BYTES, ROOT_NODE_ID, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX,
-    VERSION,
+    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
+    DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID, MAGIC, MAX_CRC_TABLE_BLOCKS, MAX_INLINE_EXTENTS,
+    MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
+    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES, SUPERBLOCK_LBA,
+    SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
+
+// Invariant relied upon by `commit_node_and_bitmap`: BITMAP_LBA and every
+// node-table block always fall inside CRC-table block 0 (LBAs 0..1023),
+// leaving all higher CRC-table blocks strictly for data LBAs >= 1024.
+const _: () = assert!(BITMAP_LBA < CRC_ENTRIES_PER_BLOCK);
+const _: () = assert!(CRC_TABLE_LBA + MAX_CRC_TABLE_BLOCKS + NODE_TABLE_BLOCKS <= CRC_ENTRIES_PER_BLOCK);
+const _: () = assert!(MAX_JOURNAL_OPS >= 4);
 
 #[derive(Clone, Copy)]
 #[cfg_attr(test, derive(Debug))]
@@ -326,6 +334,165 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         journal::apply(self.dev, &self.layout, txn_id, &ops[..1 + crc_ops])?;
         self.crc_table.mark_clean();
         Ok(())
+    }
+
+    /// Atomically commit an updated node block, the in-memory live bitmap, and
+    /// all dirty CRC-table blocks through the journal (strictly respecting
+    /// `MAX_JOURNAL_OPS = 7`).
+    ///
+    /// Used by Copy-on-Write file and directory updates after new data blocks
+    /// have already been written to unreferenced LBAs and their CRCs staged in
+    /// `self.crc_table`, and after replaced old LBAs have been freed in
+    /// `self.bitmap`.
+    ///
+    /// If a large write dirtied more high CRC-table blocks (`idx >= 1`, data
+    /// LBAs >= 1024) than fit alongside `(node_block, bitmap_block, crc_block_0)`
+    /// in a single 7-op journal transaction, the overflow high CRC blocks are
+    /// pre-committed in journaled batches of up to `MAX_JOURNAL_OPS` first.
+    /// Because those blocks only gained entries for newly allocated,
+    /// not-yet-referenced LBAs (never touching `BITMAP_LBA`, node-table LBAs,
+    /// or any live block's CRC), a power loss before the final commit still
+    /// leaves the pre-write filesystem 100% consistent and `fsck`-clean.
+    pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        let res = self.commit_node_and_bitmap_inner(id, node);
+        if res.is_err() {
+            // Reload on-disk bitmap and CRC table in place so a failed commit
+            // never leaves live `Fs` with uncommitted bitmap frees or dirty
+            // CRC entries that a later mutation could act on or flush.
+            if let Ok(reloaded_bm) = BitmapAllocator::load(self.dev, self.sb.total_blocks) {
+                self.bitmap = reloaded_bm;
+            }
+            let _ = self.crc_table.reload_from_disk(self.dev);
+        }
+        res
+    }
+
+    fn commit_node_and_bitmap_inner(&mut self, id: u32, node: &Node) -> FsResult<()> {
+        if id >= self.sb.node_count {
+            return Err(FsError::Invalid);
+        }
+        if !node_semantics_are_valid(
+            id,
+            node,
+            self.sb.root_node,
+            self.sb.node_count,
+            self.sb.data_lba,
+            self.sb.total_blocks,
+        ) {
+            return Err(FsError::Invalid);
+        }
+        let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+        let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+        let mut node_block = [0u8; BLOCK_SIZE];
+        self.dev
+            .read_block(node_lba, &mut node_block)
+            .map_err(|_| FsError::Io)?;
+        node_block[off..off + NODE_SIZE]
+            .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+
+        self.crc_table.set(node_lba, crc32(&node_block));
+        self.crc_table.set(BITMAP_LBA, crc32(self.bitmap.as_bytes()));
+
+        let dev = &mut *self.dev;
+        let layout = self.layout;
+        let next_txn_id = &mut self.next_txn_id;
+        let bitmap_bytes = self.bitmap.as_bytes();
+
+        let empty: &[u8] = &[];
+        let mut all_dirty: [(u32, &[u8]); MAX_CRC_TABLE_BLOCKS as usize] = [(0, empty); MAX_CRC_TABLE_BLOCKS as usize];
+        let dirty_n = self
+            .crc_table
+            .materialise_dirty(&mut all_dirty)
+            .ok_or(FsError::Invalid)?;
+
+        let (crc0_op, high_ops) = if dirty_n > 0 && all_dirty[0].0 == CRC_TABLE_LBA {
+            (Some(all_dirty[0]), &all_dirty[1..dirty_n])
+        } else {
+            (None, &all_dirty[..dirty_n])
+        };
+
+        let max_final_high = MAX_JOURNAL_OPS - 2 - usize::from(crc0_op.is_some());
+        let tail_high = if high_ops.len() > max_final_high {
+            let pre_len = high_ops.len() - max_final_high;
+            let mut cursor = 0usize;
+            while cursor < pre_len {
+                let end = (cursor + MAX_JOURNAL_OPS).min(pre_len);
+                let txn_id = *next_txn_id;
+                *next_txn_id = txn_id.saturating_add(1).max(1);
+                journal::apply(dev, &layout, txn_id, &high_ops[cursor..end])?;
+                cursor = end;
+            }
+            &high_ops[pre_len..]
+        } else {
+            high_ops
+        };
+
+        let mut final_ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        final_ops[0] = (node_lba, &node_block);
+        final_ops[1] = (BITMAP_LBA, bitmap_bytes);
+        let mut op_count = 2usize;
+        if let Some(op) = crc0_op {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        for &op in tail_high {
+            final_ops[op_count] = op;
+            op_count += 1;
+        }
+        debug_assert!(op_count <= MAX_JOURNAL_OPS);
+
+        let txn_id = *next_txn_id;
+        *next_txn_id = txn_id.saturating_add(1).max(1);
+        journal::apply(dev, &layout, txn_id, &final_ops[..op_count])?;
+
+        self.bitmap.mark_clean();
+        self.crc_table.mark_clean();
+        Ok(())
+    }
+
+    /// Restore in-memory CRC entries for every LBA in `runs` back to the
+    /// on-disk CRC table values and clear the dirty mask (allocation-free).
+    pub(crate) fn rollback_crc_for_runs(&mut self, runs: &[Extent]) {
+        let mut cached_idx: Option<u32> = None;
+        let mut blk = [0u8; BLOCK_SIZE];
+        for ext in runs {
+            for k in 0..ext.blocks {
+                let lba = ext.block + k;
+                let idx = lba / CRC_ENTRIES_PER_BLOCK;
+                if idx >= self.layout.crc_table_blocks {
+                    continue;
+                }
+                if cached_idx != Some(idx) {
+                    if self.dev.read_block(CRC_TABLE_LBA + idx, &mut blk).is_err() {
+                        return;
+                    }
+                    cached_idx = Some(idx);
+                }
+                let off = ((lba % CRC_ENTRIES_PER_BLOCK) as usize) * 4;
+                let orig = u32::from_le_bytes([blk[off], blk[off + 1], blk[off + 2], blk[off + 3]]);
+                self.crc_table.set(lba, orig);
+            }
+        }
+        self.crc_table.mark_clean();
+    }
+
+    /// Read the active snapshot's pinned-block bitmap if a snapshot is present.
+    pub(crate) fn read_pinned_bitmap_opt(&self) -> FsResult<Option<[u8; BLOCK_SIZE]>> {
+        if self.sb.snapshot_present == SNAPSHOT_PRESENT_YES {
+            Ok(Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// True if an active snapshot pins `lba` (so modifying it in-place would
+    /// corrupt the frozen snapshot).
+    pub(crate) fn is_block_pinned_by_snapshot(&self, lba: u32) -> FsResult<bool> {
+        if self.sb.snapshot_present != SNAPSHOT_PRESENT_YES {
+            return Ok(false);
+        }
+        let pinned = crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?;
+        Ok(BitmapAllocator::is_pinned_bit(&pinned, lba))
     }
 
     pub(crate) fn alloc_node(&mut self) -> FsResult<u32> {

@@ -248,6 +248,13 @@ set +e
     /export:_vscprintf /export:_vsnprintf_s /export:_itoa_s /export:_memicmp \
     /export:_gmtime64 /export:iswctype /export:strxfrm /export:wcsxfrm /export:wcsftime /export:ceil \
     /export:_setjmp=msvcrt_setjmp_impl /export:longjmp=msvcrt_longjmp_impl \
+    '/export:??0exception@@QEAA@XZ=msvcrt_exception_ctor_default' \
+    '/export:??0exception@@QEAA@AEBV0@@Z=msvcrt_exception_ctor_copy' \
+    '/export:??0exception@@QEAA@AEBQEBD@Z=msvcrt_exception_ctor_cstr' \
+    '/export:??0exception@@QEAA@AEBQEBDH@Z=msvcrt_exception_ctor_cstr_nocopy' \
+    '/export:??4exception@@QEAAAEAV0@AEBV0@@Z=msvcrt_exception_copy_assign' \
+    '/export:??1exception@@UEAA@XZ=msvcrt_exception_dtor' \
+    '/export:?what@exception@@UEBAPEBDXZ=msvcrt_exception_what' \
     /export:malloc=ucrtbase.malloc /export:calloc=ucrtbase.calloc \
     /export:realloc=ucrtbase.realloc /export:free=ucrtbase.free \
     /export:exit=ucrtbase.exit /export:abort=ucrtbase.abort \

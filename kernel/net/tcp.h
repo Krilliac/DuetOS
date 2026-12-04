@@ -220,14 +220,15 @@ bool SetKeepAlive(TcbId id, bool on);
 // segment to the matching TCB (or LISTEN parent), runs the state
 // machine, and reschedules the timer task as needed.
 //
-// `ip_ce` is the IP-layer ECN Congestion Experienced mark (TOS ECN
-// field == 0b11, RFC 3168): the IPv4 recv path threads it through so
-// ecn_ok connections can schedule the ECE echo. Callers without an
-// ECN-capable network layer (IPv6 today) leave the default.
+// `ip_ecn` is the 2-bit IP-layer ECN codepoint (TOS bits 0..1:
+// 0=Not-ECT, 1=ECT(1), 2=ECT(0), 3=CE per RFC 3168 / RFC 9768): the
+// IPv4 recv path threads it through so AccECN and classic ECN
+// connections observe every ECN marking. Callers without an ECN-capable
+// network layer leave the default (0 = Not-ECT).
 // -------------------------------------------------------------------
 
 void OnSegment(u32 iface_index, const MacAddress& peer_mac, Ipv4Address peer_ip, const u8* tcp, u64 tcp_len,
-               bool ip_ce = false);
+               u8 ip_ecn = 0);
 
 // -------------------------------------------------------------------
 // Timer tick. The tcp-timer kernel task calls this every kTimerTickMs

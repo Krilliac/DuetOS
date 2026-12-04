@@ -286,6 +286,7 @@ void ResetTcbStorage(Tcb& t)
     t.peer_ce_pending = false;
     t.sent_cwr = false;
     t.ecn_react_seq = 0;
+    AccEcnReset(t.accecn);
     t.ts_recent = 0;
     t.ts_recent_age_ticks = 0;
     t.mss_send = kDefaultMss;
@@ -611,11 +612,11 @@ TcbId Connect(u32 iface_index, Ipv4Address dst_ip, u16 dst_port, u16 local_port)
     BucketInsert(idx);
     ++g_stats.connects;
     // Send the SYN with options (MSS, WS, TS, SACK-Permitted) +
-    // RFC-3168 ECN-Setup-SYN flags (ECE=1, CWR=1). The peer's
-    // SYN-ACK confirms ECN by echoing ECE=1, CWR=0; a peer that
-    // doesn't know ECN clears both bits and the connection runs
-    // as classic TCP. Either way the protocol negotiation is
-    // backward-compatible.
+    // RFC-9768 AccECN SYN flags (AE=1, CWR=1, ECE=1). An AccECN peer
+    // replies with Table 2 feedback (010/011/100/110); a classic RFC
+    // 3168 ECN peer ignores AE and echoes ECE=1, CWR=0 (seamless
+    // classic fallback); a non-ECN peer clears all three bits.
+    AccEcnInitClientSyn(t.accecn);
     SendSegment(t, kFlagSyn | kFlagEce | kFlagCwr, t.iss, 0, nullptr, 0);
     // Arm retransmit.
     t.rtx_deadline = NowTicks() + t.rto_ticks;

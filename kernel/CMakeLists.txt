@@ -1425,7 +1425,9 @@ duetos_embed_blob(generated_vcruntime140_dll.h
 duetos_embed_blob(generated_msvcrt_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-msvcrt-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt.c"
-    COMMENT "Compiling + embedding msvcrt.dll (string intrinsics retirement)")
+    EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt/msvcrt_exc.h"
+    COMMENT "Compiling + embedding msvcrt.dll (string intrinsics, CRT locks, std::exception)")
 
 duetos_embed_blob(generated_ntdll_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-ntdll-dll.sh"
@@ -1536,6 +1538,10 @@ macro(duetos_stub_dll name base_va exports)
             "${CMAKE_SOURCE_DIR}/userland/libs/dx_raster.h")
     elseif("${name}" MATCHES "^(dxgi|d3dcompiler|ddraw|dinput8|dsound|dwrite|mmdevapi|xaudio2_8)$")
         list(APPEND _extra_stub_deps "${CMAKE_SOURCE_DIR}/userland/libs/dx_shared.h")
+    elseif("${name}" STREQUAL "gdi32")
+        list(APPEND _extra_stub_deps
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_fill.h"
+            "${CMAKE_SOURCE_DIR}/userland/libs/gdi32/gdi32_path_geom.h")
     endif()
     add_custom_command(
         OUTPUT "${_header}"

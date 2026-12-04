@@ -710,6 +710,36 @@ u32 CursorReapByOwner(u64 pid)
     return reaped;
 }
 
+bool CursorUnregisterCustom(u32 custom_id, u64 owner_pid)
+{
+    if (custom_id < kCustomCursorIdBase || custom_id >= kCustomCursorIdBase + kCustomCursorMax)
+        return false;
+    const u32 idx = custom_id - kCustomCursorIdBase;
+    if (!g_custom_in_use[idx])
+        return false;
+    if (g_custom_owner_pid[idx] != owner_pid)
+        return false;
+    if (g_active_custom_id == custom_id)
+    {
+        CursorSetShape(CursorShape::Arrow);
+    }
+    g_custom_in_use[idx] = false;
+    g_custom_owner_pid[idx] = 0;
+    g_custom_x_hot[idx] = 0;
+    g_custom_y_hot[idx] = 0;
+    for (u32 y = 0; y < kCursorHeight; ++y)
+    {
+        for (u32 x = 0; x < kCursorWidth; ++x)
+            g_custom_masks[idx][y][x] = 0;
+    }
+    return true;
+}
+
+u32 CursorGetActiveCustomId()
+{
+    return g_active_custom_id;
+}
+
 void CursorSetShapeCustom(u32 custom_id)
 {
     if (custom_id < kCustomCursorIdBase || custom_id >= kCustomCursorIdBase + kCustomCursorMax)

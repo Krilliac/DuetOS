@@ -2,18 +2,20 @@
 //
 // Builds on `Fs` from fs.rs. Same path-shape rules as kernel/fs/vfs.h.
 //
-// File data is held in up to MAX_INLINE_EXTENTS extents. Read /
-// write walk the extent list to find which extent contains the
-// byte at a given offset; grow_file (in ops_dir.rs) appends a new
-// extent when the current set is full.
-//
-// v3: every block write to the data region goes through
-// `write_data_block` (fs.rs) so the per-block CRC table updates in
-// lockstep.
+// File data is held in up to MAX_INLINE_EXTENTS extents. Read walks
+// the extent list to find which extent contains the byte at a given
+// offset. File-data mutations (`write_at`, sparse-gap zeroing, and
+// `truncate`) use journaled Copy-on-Write: modified or grown logical
+// blocks are always written to freshly allocated unpinned LBAs before
+// the inode, live bitmap, and CRC table commit atomically through the
+// journal. Replaced old blocks are freed in the live bitmap on commit
+// while remaining pinned by any active snapshot bitmap.
 
+use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
+use crate::crc32::crc32;
 use crate::format::{
-    blocks_for_bytes, Node, BLOCK_SIZE, INVALID_NODE_ID, MAX_INLINE_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE,
+    blocks_for_bytes, Extent, Node, BLOCK_SIZE, INVALID_NODE_ID, MAX_INLINE_EXTENTS, NODE_KIND_DIR, NODE_KIND_FILE,
     NODE_KIND_SYMLINK, ROOT_NODE_ID, SYMLINK_TARGET_MAX,
 };
 use crate::fs::{Fs, FsError, FsResult};
@@ -52,14 +54,523 @@ fn locate(node: &Node, offset: u32) -> Option<(usize, u32)> {
     None
 }
 
-fn last_extent_count(node: &Node) -> u32 {
-    let mut n: u32 = 0;
-    for i in 0..MAX_INLINE_EXTENTS {
-        if node.extents[i].blocks != 0 {
-            n = (i as u32) + 1;
+/// Map a logical block index to its on-disk LBA using `extents`.
+fn locate_block(extents: &[Extent], logical_blk: u32) -> Option<u32> {
+    let mut walked: u32 = 0;
+    for &ext in extents {
+        if ext.blocks == 0 {
+            continue;
+        }
+        let end = walked.saturating_add(ext.blocks);
+        if logical_blk < end {
+            return Some(ext.block + (logical_blk - walked));
+        }
+        walked = end;
+    }
+    None
+}
+
+/// Append `ext` to `out[..*count]`, coalescing with the previous entry if
+/// physically contiguous. Returns `false` if appending would exceed
+/// `MAX_INLINE_EXTENTS`.
+fn push_extent(out: &mut [Extent; MAX_INLINE_EXTENTS], count: &mut usize, ext: Extent) -> bool {
+    if ext.blocks == 0 {
+        return true;
+    }
+    if *count > 0 {
+        let prev = &mut out[*count - 1];
+        if prev.block.checked_add(prev.blocks) == Some(ext.block) {
+            prev.blocks += ext.blocks;
+            return true;
         }
     }
-    n
+    if *count >= MAX_INLINE_EXTENTS {
+        return false;
+    }
+    out[*count] = ext;
+    *count += 1;
+    true
+}
+
+/// Slice `src` extents to the logical block sub-range `[lo..hi)`.
+fn slice_extents(src: &[Extent], lo: u32, hi: u32, out: &mut [Extent; MAX_INLINE_EXTENTS]) -> usize {
+    if lo >= hi {
+        return 0;
+    }
+    let mut out_n = 0usize;
+    let mut walked = 0u32;
+    for &e in src {
+        if e.blocks == 0 {
+            continue;
+        }
+        let e_start = walked;
+        let e_end = walked.saturating_add(e.blocks);
+        walked = e_end;
+        let ov_start = e_start.max(lo);
+        let ov_end = e_end.min(hi);
+        if ov_start < ov_end {
+            let sliced = Extent {
+                block: e.block + (ov_start - e_start),
+                blocks: ov_end - ov_start,
+            };
+            let ok = push_extent(out, &mut out_n, sliced);
+            debug_assert!(ok);
+        }
+    }
+    out_n
+}
+
+fn combine_extents(
+    prefix: &[Extent],
+    middle: &[Extent],
+    suffix: &[Extent],
+) -> Option<([Extent; MAX_INLINE_EXTENTS], usize)> {
+    let mut out = [Extent::default(); MAX_INLINE_EXTENTS];
+    let mut n = 0usize;
+    for &e in prefix.iter().chain(middle.iter()).chain(suffix.iter()) {
+        if !push_extent(&mut out, &mut n, e) {
+            return None;
+        }
+    }
+    Some((out, n))
+}
+
+fn undo_alloc_runs(bitmap: &mut BitmapAllocator, runs: &[Extent]) {
+    for &r in runs {
+        if r.blocks > 0 {
+            bitmap.free_run(r.block, r.blocks);
+        }
+    }
+}
+
+struct CowPlan {
+    new_extents: [Extent; MAX_INLINE_EXTENTS],
+    new_extent_count: usize,
+    alloc_runs: [Extent; MAX_INLINE_EXTENTS],
+    alloc_run_count: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanFail {
+    NeedMoreSlots,
+    NoSpaceData,
+}
+
+/// Try to plan a CoW replacement for the single logical block window
+/// `[win_start..win_end)`, keeping `[0..win_start)` and `[win_end..target_blocks)`
+/// from `old_exts`. On error, leaves `bitmap` unchanged.
+fn try_plan_single_window(
+    old_exts: &[Extent],
+    target_blocks: u32,
+    win_start: u32,
+    win_end: u32,
+    pinned: Option<&[u8; BLOCK_SIZE]>,
+    bitmap: &mut BitmapAllocator,
+) -> Result<CowPlan, PlanFail> {
+    let mut prefix = [Extent::default(); MAX_INLINE_EXTENTS];
+    let p_n = slice_extents(old_exts, 0, win_start, &mut prefix);
+    let mut suffix = [Extent::default(); MAX_INLINE_EXTENTS];
+    let s_n = slice_extents(old_exts, win_end, target_blocks, &mut suffix);
+
+    let win_len = win_end.saturating_sub(win_start);
+    if win_len == 0 {
+        let (new_extents, new_extent_count) =
+            combine_extents(&prefix[..p_n], &[], &suffix[..s_n]).ok_or(PlanFail::NeedMoreSlots)?;
+        return Ok(CowPlan {
+            new_extents,
+            new_extent_count,
+            alloc_runs: [Extent::default(); MAX_INLINE_EXTENTS],
+            alloc_run_count: 0,
+        });
+    }
+
+    if bitmap.free_count_with_pinned(pinned) < win_len {
+        return Err(PlanFail::NoSpaceData);
+    }
+
+    if p_n + s_n > MAX_INLINE_EXTENTS {
+        return Err(PlanFail::NeedMoreSlots);
+    }
+
+    // 1. Prefer extending contiguously right after prefix.last() so it
+    //    coalesces into prefix without spending a new extent slot.
+    if p_n > 0 {
+        let last = prefix[p_n - 1];
+        if let Some(next_lba) = last.block.checked_add(last.blocks) {
+            if bitmap.alloc_specific_run_with_pinned(next_lba, win_len, pinned) {
+                let run = Extent {
+                    block: next_lba,
+                    blocks: win_len,
+                };
+                if let Some((new_extents, new_extent_count)) = combine_extents(&prefix[..p_n], &[run], &suffix[..s_n]) {
+                    let mut alloc_runs = [Extent::default(); MAX_INLINE_EXTENTS];
+                    alloc_runs[0] = run;
+                    return Ok(CowPlan {
+                        new_extents,
+                        new_extent_count,
+                        alloc_runs,
+                        alloc_run_count: 1,
+                    });
+                }
+                bitmap.free_run(next_lba, win_len);
+            }
+        }
+    }
+
+    // 2. When no spare slot remains, check if prepending immediately before
+    //    suffix[0] succeeds and coalesces into suffix[0].
+    if s_n > 0 && p_n + s_n == MAX_INLINE_EXTENTS {
+        if let Some(prev_lba) = suffix[0].block.checked_sub(win_len) {
+            if bitmap.alloc_specific_run_with_pinned(prev_lba, win_len, pinned) {
+                let run = Extent {
+                    block: prev_lba,
+                    blocks: win_len,
+                };
+                if let Some((new_extents, new_extent_count)) = combine_extents(&prefix[..p_n], &[run], &suffix[..s_n]) {
+                    let mut alloc_runs = [Extent::default(); MAX_INLINE_EXTENTS];
+                    alloc_runs[0] = run;
+                    return Ok(CowPlan {
+                        new_extents,
+                        new_extent_count,
+                        alloc_runs,
+                        alloc_run_count: 1,
+                    });
+                }
+                bitmap.free_run(prev_lba, win_len);
+            }
+        }
+    }
+
+    if p_n + s_n >= MAX_INLINE_EXTENTS {
+        return Err(PlanFail::NeedMoreSlots);
+    }
+
+    // 3. Allocate a single contiguous run anywhere in free+unpinned space.
+    if let Some(lba) = bitmap.alloc_run_with_pinned(win_len, pinned) {
+        let run = Extent {
+            block: lba,
+            blocks: win_len,
+        };
+        if let Some((new_extents, new_extent_count)) = combine_extents(&prefix[..p_n], &[run], &suffix[..s_n]) {
+            let mut alloc_runs = [Extent::default(); MAX_INLINE_EXTENTS];
+            alloc_runs[0] = run;
+            return Ok(CowPlan {
+                new_extents,
+                new_extent_count,
+                alloc_runs,
+                alloc_run_count: 1,
+            });
+        }
+        bitmap.free_run(lba, win_len);
+        return Err(PlanFail::NeedMoreSlots);
+    }
+
+    // 4. Fragmented free space: greedily pack the largest available runs
+    //    within the remaining extent-slot budget.
+    let mut alloc_runs = [Extent::default(); MAX_INLINE_EXTENTS];
+    let mut alloc_n = 0usize;
+    let mut remaining = win_len;
+
+    if p_n > 0 {
+        let last = prefix[p_n - 1];
+        if let Some(next_lba) = last.block.checked_add(last.blocks) {
+            let k = bitmap.contiguous_free_from_with_pinned(next_lba, remaining, pinned);
+            if k > 0 {
+                for i in 0..k {
+                    bitmap.mark_used(next_lba + i);
+                }
+                alloc_runs[alloc_n] = Extent {
+                    block: next_lba,
+                    blocks: k,
+                };
+                alloc_n += 1;
+                remaining -= k;
+            }
+        }
+    }
+
+    while remaining > 0 {
+        if alloc_n >= MAX_INLINE_EXTENTS {
+            undo_alloc_runs(bitmap, &alloc_runs[..alloc_n]);
+            return Err(PlanFail::NeedMoreSlots);
+        }
+        let Some((lba, got)) = bitmap.alloc_run_up_to_with_pinned(remaining, pinned) else {
+            undo_alloc_runs(bitmap, &alloc_runs[..alloc_n]);
+            return Err(PlanFail::NoSpaceData);
+        };
+        alloc_runs[alloc_n] = Extent {
+            block: lba,
+            blocks: got,
+        };
+        alloc_n += 1;
+        remaining -= got;
+        if combine_extents(&prefix[..p_n], &alloc_runs[..alloc_n], &suffix[..s_n]).is_none() {
+            undo_alloc_runs(bitmap, &alloc_runs[..alloc_n]);
+            return Err(PlanFail::NeedMoreSlots);
+        }
+    }
+
+    match combine_extents(&prefix[..p_n], &alloc_runs[..alloc_n], &suffix[..s_n]) {
+        Some((new_extents, new_extent_count)) => Ok(CowPlan {
+            new_extents,
+            new_extent_count,
+            alloc_runs,
+            alloc_run_count: alloc_n,
+        }),
+        None => {
+            undo_alloc_runs(bitmap, &alloc_runs[..alloc_n]);
+            Err(PlanFail::NeedMoreSlots)
+        }
+    }
+}
+
+/// Tight-space fallback when a mid-extent split exceeds `MAX_INLINE_EXTENTS`
+/// and free space is too small to CoW the entire split extent: coalesce the
+/// cheapest adjacent pair/triple of untouched extents in `prefix` or `suffix`
+/// to reclaim the needed 1-2 extent slots.
+fn try_plan_side_compaction(
+    old_exts: &[Extent],
+    target_blocks: u32,
+    cow_start: u32,
+    cow_end: u32,
+    pinned: Option<&[u8; BLOCK_SIZE]>,
+    bitmap: &mut BitmapAllocator,
+) -> Option<CowPlan> {
+    let cow_len = cow_end.saturating_sub(cow_start);
+    if cow_len == 0 {
+        return None;
+    }
+    let mut prefix = [Extent::default(); MAX_INLINE_EXTENTS];
+    let p_n = slice_extents(old_exts, 0, cow_start, &mut prefix);
+    let mut suffix = [Extent::default(); MAX_INLINE_EXTENTS];
+    let s_n = slice_extents(old_exts, cow_end, target_blocks, &mut suffix);
+
+    let total_needed = p_n + 1 + s_n;
+    if total_needed <= MAX_INLINE_EXTENTS {
+        return None;
+    }
+    let deficit = total_needed - MAX_INLINE_EXTENTS;
+    let win_exts = deficit + 1;
+
+    let mut best: Option<(bool, usize, u32)> = None;
+    let mut scan = |slice: &[Extent], in_suffix: bool| {
+        if slice.len() < win_exts {
+            return;
+        }
+        for i in 0..=(slice.len() - win_exts) {
+            let mut sum = 0u32;
+            let mut ok = true;
+            for e in &slice[i..i + win_exts] {
+                match sum.checked_add(e.blocks) {
+                    Some(v) => sum = v,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && best.is_none_or(|(_, _, b)| sum < b) {
+                best = Some((in_suffix, i, sum));
+            }
+        }
+    };
+    scan(&prefix[..p_n], false);
+    scan(&suffix[..s_n], true);
+
+    let (in_suffix, start_idx, merge_blocks) = best?;
+    let total_alloc = cow_len.checked_add(merge_blocks)?;
+    if bitmap.free_count_with_pinned(pinned) < total_alloc {
+        return None;
+    }
+
+    let cow_lba = bitmap.alloc_run_with_pinned(cow_len, pinned)?;
+    let Some(merge_lba) = bitmap.alloc_run_with_pinned(merge_blocks, pinned) else {
+        bitmap.free_run(cow_lba, cow_len);
+        return None;
+    };
+
+    let cow_run = Extent {
+        block: cow_lba,
+        blocks: cow_len,
+    };
+    let merge_run = Extent {
+        block: merge_lba,
+        blocks: merge_blocks,
+    };
+
+    let mut new_extents = [Extent::default(); MAX_INLINE_EXTENTS];
+    let mut new_n = 0usize;
+    let emit_side =
+        |slice: &[Extent], is_target_side: bool, out: &mut [Extent; MAX_INLINE_EXTENTS], out_n: &mut usize| -> bool {
+            let mut i = 0usize;
+            while i < slice.len() {
+                if is_target_side && i == start_idx {
+                    if !push_extent(out, out_n, merge_run) {
+                        return false;
+                    }
+                    i += win_exts;
+                } else {
+                    if !push_extent(out, out_n, slice[i]) {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            true
+        };
+
+    let push_all_ok = emit_side(&prefix[..p_n], !in_suffix, &mut new_extents, &mut new_n)
+        && push_extent(&mut new_extents, &mut new_n, cow_run)
+        && emit_side(&suffix[..s_n], in_suffix, &mut new_extents, &mut new_n);
+
+    if !push_all_ok {
+        bitmap.free_run(cow_lba, cow_len);
+        bitmap.free_run(merge_lba, merge_blocks);
+        return None;
+    }
+
+    let mut alloc_runs = [Extent::default(); MAX_INLINE_EXTENTS];
+    alloc_runs[0] = cow_run;
+    alloc_runs[1] = merge_run;
+    Some(CowPlan {
+        new_extents,
+        new_extent_count: new_n,
+        alloc_runs,
+        alloc_run_count: 2,
+    })
+}
+
+/// Plan fresh unpinned allocations for logical blocks `[cow_start..cow_end)`
+/// while maintaining `new_extent_count <= MAX_INLINE_EXTENTS`.
+///
+/// Strategy ladder:
+/// 1. Exact minimal window `[cow_start..cow_end)` (fast path).
+/// 2. Extent-aligned window widening to absorb split/adjacent extents (up to
+///    full-file compaction `[0..target_blocks)`).
+/// 3. Tight-space side-compaction of 2-3 small adjacent untouched extents.
+fn plan_cow_extents(
+    old_exts: &[Extent],
+    target_blocks: u32,
+    cow_start: u32,
+    cow_end: u32,
+    pinned: Option<&[u8; BLOCK_SIZE]>,
+    bitmap: &mut BitmapAllocator,
+) -> FsResult<CowPlan> {
+    // Strategy 1: exact minimal CoW window.
+    match try_plan_single_window(old_exts, target_blocks, cow_start, cow_end, pinned, bitmap) {
+        Ok(plan) => return Ok(plan),
+        Err(PlanFail::NoSpaceData) => return Err(FsError::NoSpaceData),
+        Err(PlanFail::NeedMoreSlots) => {}
+    }
+
+    // Strategy 2: snap to extent boundaries and widen by absorbing the smaller
+    // adjacent extent until the result fits in MAX_INLINE_EXTENTS.
+    let mut bounds = [0u32; MAX_INLINE_EXTENTS + 2];
+    let mut b_len = 1usize;
+    let mut walked = 0u32;
+    for &e in old_exts {
+        if e.blocks == 0 {
+            continue;
+        }
+        walked = walked.saturating_add(e.blocks);
+        let clamped = walked.min(target_blocks);
+        if clamped > bounds[b_len - 1] {
+            bounds[b_len] = clamped;
+            b_len += 1;
+        }
+    }
+    if target_blocks > bounds[b_len - 1] {
+        bounds[b_len] = target_blocks;
+        b_len += 1;
+    }
+
+    let mut lo_idx = 0usize;
+    for (i, &b) in bounds[..b_len].iter().enumerate() {
+        if b <= cow_start {
+            lo_idx = i;
+        }
+    }
+    let mut hi_idx = b_len - 1;
+    for (i, &b) in bounds[..b_len].iter().enumerate() {
+        if b >= cow_end {
+            hi_idx = i;
+            break;
+        }
+    }
+
+    // If Strategy 1 already tried this exact aligned window, widen once immediately.
+    let mut saw_nospace = false;
+    let widen = |lo: &mut usize, hi: &mut usize| -> bool {
+        let left_cost = if *lo > 0 {
+            Some(bounds[*lo] - bounds[*lo - 1])
+        } else {
+            None
+        };
+        let right_cost = if *hi + 1 < b_len {
+            Some(bounds[*hi + 1] - bounds[*hi])
+        } else {
+            None
+        };
+        match (left_cost, right_cost) {
+            (Some(l), Some(r)) => {
+                if l <= r {
+                    *lo -= 1;
+                } else {
+                    *hi += 1;
+                }
+                true
+            }
+            (Some(_), None) => {
+                *lo -= 1;
+                true
+            }
+            (None, Some(_)) => {
+                *hi += 1;
+                true
+            }
+            (None, None) => false,
+        }
+    };
+
+    if bounds[lo_idx] == cow_start && bounds[hi_idx] == cow_end && !widen(&mut lo_idx, &mut hi_idx) {
+        return Err(FsError::NoSpaceExtents);
+    }
+
+    loop {
+        match try_plan_single_window(old_exts, target_blocks, bounds[lo_idx], bounds[hi_idx], pinned, bitmap) {
+            Ok(plan) => return Ok(plan),
+            Err(PlanFail::NoSpaceData) => {
+                saw_nospace = true;
+                break;
+            }
+            Err(PlanFail::NeedMoreSlots) => {
+                if !widen(&mut lo_idx, &mut hi_idx) {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Strategy 3: tight-space side-compaction fallback.
+    if saw_nospace {
+        if let Some(plan) = try_plan_side_compaction(old_exts, target_blocks, cow_start, cow_end, pinned, bitmap) {
+            return Ok(plan);
+        }
+        return Err(FsError::NoSpaceData);
+    }
+
+    Err(FsError::NoSpaceExtents)
+}
+
+struct FileMutation<'a> {
+    new_size: u32,
+    target_blocks: u32,
+    cow_start: u32,
+    cow_end: u32,
+    zero_start: u32,
+    zero_end: u32,
+    write_offset: u32,
+    write_data: &'a [u8],
 }
 
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
@@ -240,43 +751,39 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let mut node = self.read_node(node_id)?;
+        let node = self.read_node(node_id)?;
         if node.kind != NODE_KIND_FILE {
             return Err(FsError::NotAFile);
         }
         let src_len = u32::try_from(src.len()).map_err(|_| FsError::Invalid)?;
         let need_size = offset.checked_add(src_len).ok_or(FsError::Invalid)?;
         let old_size = node.size_bytes;
-        let need_blocks = blocks_for_bytes(need_size);
-        if need_blocks > node.total_blocks() {
-            self.grow_file(&mut node, need_blocks)?;
+        if src_len == 0 && offset <= old_size {
+            return Ok(0);
         }
-        // Zero any sparse gap between old EOF and write offset so stale slack
-        // bytes inside previously retained blocks are never exposed.
-        if offset > old_size {
-            self.zero_file_range(&node, old_size, offset)?;
-        }
-        let mut written: u32 = 0;
-        let mut block_buf = [0u8; BLOCK_SIZE];
-        while written < src_len {
-            let cur = offset + written;
-            let (ext_idx, in_ext) = locate(&node, cur).ok_or(FsError::Corrupt)?;
-            let lba = node.extents[ext_idx].block + in_ext / (BLOCK_SIZE as u32);
-            let in_block = (in_ext as usize) % BLOCK_SIZE;
-            let chunk = ((BLOCK_SIZE - in_block) as u32).min(src_len - written);
-            if in_block != 0 || chunk != BLOCK_SIZE as u32 {
-                self.read_data_block(lba, &mut block_buf)?;
-            }
-            let s = written as usize;
-            block_buf[in_block..in_block + chunk as usize].copy_from_slice(&src[s..s + chunk as usize]);
-            self.write_data_block(lba, &block_buf)?;
-            written += chunk;
-        }
-        if need_size > node.size_bytes {
-            node.size_bytes = need_size;
-        }
-        self.write_node(node_id, &node)?;
-        Ok(written)
+        let new_size = old_size.max(need_size);
+        let old_blocks = node.total_blocks();
+        let target_blocks = old_blocks.max(blocks_for_bytes(new_size));
+        let (zero_start, zero_end) = if offset > old_size { (old_size, offset) } else { (0, 0) };
+        let mod_byte_start = if offset > old_size { old_size } else { offset };
+        let cow_start = mod_byte_start / (BLOCK_SIZE as u32);
+        let cow_end = blocks_for_bytes(need_size);
+
+        self.mutate_file_cow(
+            node_id,
+            &node,
+            FileMutation {
+                new_size,
+                target_blocks,
+                cow_start,
+                cow_end,
+                zero_start,
+                zero_end,
+                write_offset: offset,
+                write_data: src,
+            },
+        )?;
+        Ok(src_len)
     }
 
     pub fn create_file(&mut self, parent_id: u32, name: &[u8]) -> FsResult<u32> {
@@ -393,77 +900,173 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let mut node = self.read_node(node_id)?;
+        let node = self.read_node(node_id)?;
         if node.kind != NODE_KIND_FILE {
             return Err(FsError::NotAFile);
         }
 
         let old_size = node.size_bytes;
-        let need_blocks = blocks_for_bytes(new_size);
-        if need_blocks > node.total_blocks() {
-            self.grow_file(&mut node, need_blocks)?;
-        }
-
-        // POSIX-style truncate semantics: bytes exposed by a later
-        // grow must read as zero, not as stale contents from before
-        // a shrink. Zero the affected retained blocks before freeing
-        // any whole-block tail extents. Newly allocated grow blocks
-        // are already zeroed by alloc_run / try_extend_extent, but
-        // this also fixes growth inside previously retained capacity.
-        if new_size < old_size {
-            let zero_end = old_size.min(need_blocks.saturating_mul(BLOCK_SIZE as u32));
-            self.zero_file_range(&node, new_size, zero_end)?;
-            self.shrink_file_extents(&mut node, need_blocks)?;
-        } else if new_size > old_size {
-            self.zero_file_range(&node, old_size, new_size)?;
-        }
-
-        node.size_bytes = new_size;
-        self.write_node(node_id, &node)?;
-        Ok(())
-    }
-
-    fn zero_file_range(&mut self, node: &Node, start: u32, end: u32) -> FsResult<()> {
-        if start >= end {
+        if new_size == old_size {
             return Ok(());
         }
-        let mut cur = start;
-        let mut block_buf = [0u8; BLOCK_SIZE];
-        while cur < end {
-            let (ext_idx, in_ext) = locate(node, cur).ok_or(FsError::Corrupt)?;
-            let lba = node.extents[ext_idx].block + in_ext / (BLOCK_SIZE as u32);
-            let in_block = (in_ext as usize) % BLOCK_SIZE;
-            let chunk = ((BLOCK_SIZE - in_block) as u32).min(end - cur);
-            self.read_data_block(lba, &mut block_buf)?;
-            block_buf[in_block..in_block + chunk as usize].fill(0);
-            self.write_data_block(lba, &block_buf)?;
-            cur += chunk;
-        }
-        Ok(())
+
+        let old_blocks = node.total_blocks();
+        let need_blocks = blocks_for_bytes(new_size);
+
+        // POSIX-style truncate semantics with journaled CoW:
+        // - Shrink: CoW-zero any partial tail block `[new_size .. block_end)`
+        //   and free all blocks >= `need_blocks` atomically on commit.
+        // - Grow: CoW-zero any existing slack `[old_size .. new_size)` and
+        //   allocate fresh zeroed blocks up to `need_blocks`.
+        let (target_blocks, zero_start, zero_end, cow_start, cow_end) = if new_size < old_size {
+            let rem = new_size % (BLOCK_SIZE as u32);
+            if rem != 0 {
+                let block_end = new_size.saturating_add((BLOCK_SIZE as u32) - rem);
+                let tail_blk = new_size / (BLOCK_SIZE as u32);
+                (need_blocks, new_size, block_end, tail_blk, need_blocks)
+            } else {
+                (need_blocks, 0, 0, 0, 0)
+            }
+        } else {
+            let start_blk = old_size / (BLOCK_SIZE as u32);
+            (old_blocks.max(need_blocks), old_size, new_size, start_blk, need_blocks)
+        };
+
+        self.mutate_file_cow(
+            node_id,
+            &node,
+            FileMutation {
+                new_size,
+                target_blocks,
+                cow_start,
+                cow_end,
+                zero_start,
+                zero_end,
+                write_offset: 0,
+                write_data: &[],
+            },
+        )
     }
 
-    fn shrink_file_extents(&mut self, node: &mut Node, keep_blocks: u32) -> FsResult<()> {
-        let mut walked: u32 = 0;
-        let n = (node.extent_count as usize).min(MAX_INLINE_EXTENTS);
-        for i in 0..n {
-            let ext = node.extents[i];
-            if ext.blocks == 0 {
-                continue;
-            }
+    /// Execute a file-data mutation (`write_at` or `truncate`) using journaled
+    /// Copy-on-Write:
+    ///
+    /// 1. Plan & allocate fresh unpinned blocks in-memory (no disk writes yet,
+    ///    so `NoSpaceData` / `NoSpaceExtents` leaves on-disk state untouched).
+    /// 2. Populate every newly allocated LBA on disk and stage its CRC in
+    ///    `self.crc_table` (rolling back in-memory bitmap + CRCs on error).
+    /// 3. Free replaced/shrunk old LBAs in the live bitmap (they remain pinned
+    ///    by any active snapshot) and atomically commit `node_block +
+    ///    bitmap_block + dirty CRC blocks` through the journal.
+    fn mutate_file_cow(&mut self, node_id: u32, old_node: &Node, m: FileMutation<'_>) -> FsResult<()> {
+        // Ensure any pre-existing dirty metadata starts clean so Phase-2
+        // rollback restores exact pre-call disk state.
+        self.sync()?;
 
-            if walked >= keep_blocks {
-                self.free_run(ext.block, ext.blocks)?;
-                node.extents[i].block = 0;
-                node.extents[i].blocks = 0;
-            } else if walked + ext.blocks > keep_blocks {
-                let keep_in_extent = keep_blocks - walked;
-                let free_blocks = ext.blocks - keep_in_extent;
-                self.free_run(ext.block + keep_in_extent, free_blocks)?;
-                node.extents[i].blocks = keep_in_extent;
+        let old_n = (old_node.extent_count as usize).min(MAX_INLINE_EXTENTS);
+        let old_exts = &old_node.extents[..old_n];
+        let old_total_blocks = old_node.total_blocks();
+
+        let plan = {
+            let pinned_buf = self.read_pinned_bitmap_opt()?;
+            plan_cow_extents(
+                old_exts,
+                m.target_blocks,
+                m.cow_start,
+                m.cow_end,
+                pinned_buf.as_ref(),
+                &mut self.bitmap,
+            )?
+        };
+
+        // Phase 2: write every newly allocated CoW / growth block on disk and
+        // stage its CRC in memory. Never mutates any old LBA.
+        let new_exts = &plan.new_extents[..plan.new_extent_count];
+        let write_start = m.write_offset as u64;
+        let write_end = write_start + m.write_data.len() as u64;
+        let zero_start = m.zero_start as u64;
+        let zero_end = m.zero_end as u64;
+
+        let phase2: FsResult<()> = (|| {
+            let mut block_buf = [0u8; BLOCK_SIZE];
+            for lb in 0..m.target_blocks {
+                let new_lba = locate_block(new_exts, lb).ok_or(FsError::Corrupt)?;
+                let old_lba = if lb < old_total_blocks {
+                    Some(locate_block(old_exts, lb).ok_or(FsError::Corrupt)?)
+                } else {
+                    None
+                };
+                if old_lba == Some(new_lba) {
+                    continue;
+                }
+
+                let blk_start = (lb as u64) * (BLOCK_SIZE as u64);
+                let blk_end = blk_start + (BLOCK_SIZE as u64);
+
+                let z_lo = blk_start.max(zero_start);
+                let z_hi = blk_end.min(zero_end);
+                let has_zero = z_lo < z_hi;
+
+                let w_lo = blk_start.max(write_start);
+                let w_hi = blk_end.min(write_end);
+                let has_write = w_lo < w_hi;
+
+                let full_overwrite = (has_write && w_lo == blk_start && w_hi == blk_end)
+                    || (has_zero && z_lo == blk_start && z_hi == blk_end)
+                    || (has_zero && has_write && z_hi == w_lo && z_lo == blk_start && w_hi == blk_end);
+
+                if let Some(src_lba) = old_lba {
+                    if !full_overwrite {
+                        self.read_data_block(src_lba, &mut block_buf)?;
+                    } else {
+                        block_buf.fill(0);
+                    }
+                } else {
+                    block_buf.fill(0);
+                }
+
+                if has_zero {
+                    let off0 = (z_lo - blk_start) as usize;
+                    let off1 = (z_hi - blk_start) as usize;
+                    block_buf[off0..off1].fill(0);
+                }
+                if has_write {
+                    let off0 = (w_lo - blk_start) as usize;
+                    let off1 = (w_hi - blk_start) as usize;
+                    let src0 = (w_lo - write_start) as usize;
+                    let src1 = (w_hi - write_start) as usize;
+                    block_buf[off0..off1].copy_from_slice(&m.write_data[src0..src1]);
+                }
+
+                self.dev.write_block(new_lba, &block_buf).map_err(|_| FsError::Io)?;
+                self.crc_table.set(new_lba, crc32(&block_buf));
             }
-            walked = walked.saturating_add(ext.blocks);
+            Ok(())
+        })();
+
+        if let Err(e) = phase2 {
+            undo_alloc_runs(&mut self.bitmap, &plan.alloc_runs[..plan.alloc_run_count]);
+            self.bitmap.mark_clean();
+            self.rollback_crc_for_runs(&plan.alloc_runs[..plan.alloc_run_count]);
+            return Err(e);
         }
-        node.extent_count = last_extent_count(node);
-        Ok(())
+
+        // Phase 3: free replaced/shrunk old blocks in the live bitmap (any
+        // active snapshot still pins them via its own bitmap copy) and commit
+        // inode + bitmap + CRCs atomically via the journal.
+        for lb in 0..old_total_blocks {
+            let old_lba = locate_block(old_exts, lb).ok_or(FsError::Corrupt)?;
+            let retained = lb < m.target_blocks && locate_block(new_exts, lb) == Some(old_lba);
+            if !retained {
+                self.bitmap.mark_free(old_lba);
+            }
+        }
+
+        let mut new_node = *old_node;
+        new_node.extents = plan.new_extents;
+        new_node.extent_count = plan.new_extent_count as u32;
+        new_node.size_bytes = m.new_size;
+
+        self.commit_node_and_bitmap(node_id, &new_node)
     }
 }

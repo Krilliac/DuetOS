@@ -53,6 +53,7 @@ typedef void* HANDLE;
 #define SYS_WIN_GET_CURSOR 78
 #define SYS_WIN_SET_CURSOR 79
 #define SYS_GDI_CREATE_COMPAT_BITMAP 107
+#define SYS_GDI_DELETE_OBJECT 112
 #define SYS_GDI_SET_CURSOR 174
 #define SYS_GDI_CREATE_CURSOR 175
 #define SYS_GDI_SET_DIBITS 214
@@ -8083,8 +8084,32 @@ __declspec(dllexport) BOOL CopyRect(int* lprcDst, const int* lprcSrc)
 
 __declspec(dllexport) BOOL DestroyCursor(HANDLE hCursor)
 {
-    (void)hCursor;
-    return 1;
+    const unsigned long long raw = (unsigned long long)hCursor;
+    if (raw == 0ULL || raw > 0xFFFFFFFFULL)
+        return 0;
+    const unsigned int v = (unsigned int)raw;
+    if ((v & 0xF0000000u) == 0u && (v & 0x0F000000u) == 0x02000000u)
+    {
+        long long rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_GDI_DELETE_OBJECT) /* SYS_GDI_DELETE_OBJECT */, "D"((long long)v)
+                         : "memory");
+        return rv ? 1 : 0;
+    }
+    if (v >= 32512u && v <= 0xFFFFu)
+        return 1;
+    if (v >= 256u && v < 32512u)
+    {
+        long long rv = 0;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)SYS_GDI_CREATE_CURSOR_RGBA) /* SYS_GDI_CREATE_CURSOR_RGBA */, "D"(0LL),
+                           "S"(0LL), "d"((long long)v)
+                         : "memory");
+        return rv ? 1 : 0;
+    }
+    return 0;
 }
 
 __declspec(dllexport) UINT GetDoubleClickTime(void)
