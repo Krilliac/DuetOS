@@ -821,8 +821,11 @@ static void DrainIrqTailResched(const TrapFrame* frame)
     if (g_timer_nest_defer_enabled && frame->vector == kTimerVector && HardIrqNestDepth() > 1)
     {
         sched::SetNeedResched();
-        __atomic_fetch_add(&g_timer_nest_defer_count, 1, __ATOMIC_RELAXED);
-        KLOG_DEBUG_V("sched", "timer preempt deferred (nested IRQ)", HardIrqNestDepth());
+        const u64 defer_n = __atomic_fetch_add(&g_timer_nest_defer_count, 1, __ATOMIC_RELAXED) + 1;
+        if (defer_n <= 8 || (defer_n & 0x3FFULL) == 0)
+        {
+            KLOG_DEBUG_V("sched", "timer preempt deferred (nested IRQ)", HardIrqNestDepth());
+        }
         return;
     }
 

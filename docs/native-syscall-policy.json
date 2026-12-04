@@ -8748,6 +8748,55 @@
         "category": "filesystem",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "DllLifecycleOp selector (0..8)",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "operation-specific batch id or module HMODULE base VA",
+          "kind": "scalar",
+          "register": "rsi"
+        },
+        {
+          "description": "operation-specific user output buffer or Win32 flags",
+          "kind": "user_pointer",
+          "register": "rdx"
+        },
+        {
+          "description": "maximum entry/callback count for user output buffer",
+          "kind": "size",
+          "register": "r10"
+        }
+      ],
+      "authorization": {
+        "capabilities": [],
+        "mode": "dynamic",
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "name": "SYS_DLL_LIFECYCLE",
+      "number": 233,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "Operates solely on the calling process's own loaded-DLL table after ScopedProcessRuntimeAccess admission.",
+        "rights": []
+      },
+      "returns": "operation-specific non-zero scalar/count/VA on success, or 0 on error/miss",
+      "status": "implemented",
+      "summary": "SYS_DLL_LIFECYCLE - per-process dynamic DLL attach/detach batch, TLS callback query, refcount/pin, DisableThreadLibraryCalls, and unload/rollback state machine.",
+      "trace": {
+        "category": "system",
+        "sensitive": false
+      }
     }
   ]
 }

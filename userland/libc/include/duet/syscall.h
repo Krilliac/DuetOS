@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duet/syscall_numbers_generated.h"
+#include <stddef.h>
 
 /*
  * DuetOS — userland-side syscall numbers + raw int 0x80 ABI.
@@ -52,6 +53,50 @@ long duet_socket_op(long op, long a1, long a2, long a3, long a4, long a5);
 /* Block the calling task for `ms` milliseconds (SYS_SLEEP_MS).
  * Implemented in userland/libc/src/syscall.c. */
 void duet_sleep_ms(unsigned long ms);
+
+/* SYS_PROCESS_SPAWN_EX flags (must match kernel/subsystems/win32/spawn_syscall.h). */
+#define DUET_SPAWN_FLAG_HAS_CMDLINE (1UL << 0)
+#define DUET_SPAWN_FLAG_SUSPENDED (1UL << 1)
+#define DUET_SPAWN_FLAG_HAS_CWD (1UL << 2)
+#define DUET_SPAWN_FLAG_OUT_THREAD (1UL << 3)
+#define DUET_SPAWN_FLAG_OUT_PROCESS (1UL << 4)
+#define DUET_SPAWN_FLAG_LEAST_PRIV (1UL << 5)
+#define DUET_SPAWN_FLAG_LINUX_ABI (1UL << 6)
+
+/* Stdio handle bundle passed to `duet_spawn_ex` (matches ProcessSpawnStdio).
+ * Zero in any slot leaves that stream unredirected (console/default). */
+typedef struct duet_spawn_stdio
+{
+    unsigned long stdin_handle;
+    unsigned long stdout_handle;
+    unsigned long stderr_handle;
+} duet_spawn_stdio_t;
+
+/* Query an inherited stdio handle (idx: 0=stdin, 1=stdout, 2=stderr) via
+ * DUET_SYS_GET_INHERITED_STD (191). Returns 0 when unredirected. */
+unsigned long duet_get_inherited_std(int idx);
+
+/* Anonymous kernel pipe + opaque Win32-band handle I/O wrappers for native
+ * userland shells and utilities (backed by DUET_SYS_WIN32_CREATE_PIPE,
+ * DUET_SYS_FILE_READ, DUET_SYS_FILE_WRITE, DUET_SYS_FILE_CLOSE). */
+int duet_pipe_create(unsigned long* out_read_handle, unsigned long* out_write_handle);
+long duet_handle_read(unsigned long handle, void* buf, size_t len);
+long duet_handle_write(unsigned long handle, const void* buf, size_t len);
+int duet_handle_close(unsigned long handle);
+
+/* Spawn an ELF64 (Linux or Native) or PE32+/PE32 executable with optional
+ * inherited pipe/file stdio handles, command line, least-privilege cap mask,
+ * and pre-publication retained process handle (`out_proc_handle`).
+ * Returns child PID (> 0) on success, -1 on failure. */
+long duet_spawn_ex(const char* path, unsigned long flags, const duet_spawn_stdio_t* stdio, const char* cmdline,
+                   unsigned long* out_proc_handle);
+
+/* Block until `proc_handle` transitions out of STILL_ACTIVE (259) via
+ * DUET_SYS_PROCESS_QUERY_INFO (147) + `duet_sleep_ms`, writing the child's
+ * exit code into `*out_exit_code` when non-NULL. Returns 0 on success, -1 on
+ * invalid handle. Caller still owns `proc_handle` and must close it via
+ * `duet_handle_close`. */
+int duet_process_wait(unsigned long proc_handle, unsigned int* out_exit_code);
 
 /* Native syscall ABI errno values returned as negative rax payloads.
  * Keep these in sync with kernel/syscall/error.h. */

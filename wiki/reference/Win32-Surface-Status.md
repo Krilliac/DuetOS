@@ -534,10 +534,14 @@ syscall routing shows up immediately.
   drive-qualified input and expand unqualified paths on drive `X:`. A size probe includes
   the terminator. Success returns the length excluding it and sets optional
   `lpFilePart` to the final component, or NULL when there is none. Relative file
-  lookups such as `./name` resolve under `/disk/0`. DLL loading can retry a single
-  leaf under recognized drive-root or System32 prefixes, excluding traversal and nested
-  paths, and invokes `DllMain(hModule, DLL_PROCESS_ATTACH, NULL)` once on freshly
-  disk-loaded DLLs (skipping datafile/no-resolve `LoadLibraryEx` loads).
+  lookups such as `./name` resolve under `/disk/0`. Runtime DLL loading
+  (`LoadLibraryA/W`, `LoadLibraryExA/W`, `FreeLibrary`, `GetModuleHandleExA/W`,
+  `DisableThreadLibraryCalls`) runs the full `SYS_DLL_LIFECYCLE` (`233`)
+  lifecycle under userland recursive `g_loader_cs` (zero kernel locks held
+  during TLS callbacks or `DllMain`), handling nested/transitive SxS loads,
+  `DLL_PROCESS_ATTACH`/`DETACH`, `DllMain == FALSE` rollback + `DllUnload`
+  unmapping, per-module refcounting, and static-TLS pinning (skipping
+  datafile/no-resolve `LoadLibraryEx` loads).
 - `FormatMessageA` supports `FORMAT_MESSAGE_ALLOCATE_BUFFER` for system messages
   and returns the allocated string through the caller’s pointer.
 - `HeapReAlloc` with `HEAP_ZERO_MEMORY` clears the tail from the old heap size to

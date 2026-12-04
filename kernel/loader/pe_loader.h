@@ -449,9 +449,15 @@ void PeLoadDrainIatMisses(duetos::core::Process* proc);
 ///
 /// Caller must hold `ScopedProcessRuntimeAccess(proc)` and
 /// `proc->dll_load_lock`. Returns `true` if the DLL has no TLS directory
-/// or if TLS setup succeeded; returns `false` on malformed TLS metadata,
+/// or if TLS setup succeeded (updating `img.has_static_tls`, `img.pinned`,
+/// and `img.tls_slot`); returns `false` on malformed TLS metadata,
 /// slot exhaustion, or mapping OOM.
-bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img);
+bool PeSetupRuntimeDllTls(Process* proc, DllImage& img);
+
+/// Undo `PeSetupRuntimeDllTls` for a runtime DLL whose initial
+/// `DllMain(DLL_PROCESS_ATTACH)` failed before commit. Releases the TLS slot
+/// and unmaps the per-thread TLS data blocks before `DllUnload` unmaps `img`.
+void PeRollbackRuntimeDllTls(Process* proc, DllImage& img);
 
 /// Resolve `dll_name!fn_name` against an array of preloaded DLL
 /// images. Walks each image's EAT and chases forwarder exports

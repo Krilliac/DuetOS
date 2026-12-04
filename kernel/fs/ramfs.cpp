@@ -58,6 +58,10 @@
 #include "generated_nat_sysinfo_native.h"
 #include "generated_netd_native.h"
 #include "generated_netd_probe_native.h"
+#include "generated_interop_elf_consumer.h"
+#include "generated_interop_elf_producer.h"
+#include "generated_interop_pe_consumer.h"
+#include "generated_interop_pe_producer.h"
 
 /*
  * Seed trees are declared at file scope as constinit data so the
@@ -578,6 +582,62 @@ constinit RamfsNode k_trusted_bin_usershell = {
     .file_size = sizeof(kBinUsershellElfBytes),
 };
 
+constinit RamfsNode k_trusted_bin_hello_native = {
+    .name = "hello_native",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinHelloNativeBytes,
+    .file_size = generated::kBinHelloNativeBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_nat_calc = {
+    .name = "nat_calc",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinNatCalcBytes,
+    .file_size = generated::kBinNatCalcBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_nat_sysinfo = {
+    .name = "nat_sysinfo",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinNatSysinfoBytes,
+    .file_size = generated::kBinNatSysinfoBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_interop_elf_producer = {
+    .name = "interop_elf_producer",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinInteropElfProducerBytes,
+    .file_size = generated::kBinInteropElfProducerBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_interop_pe_consumer = {
+    .name = "interop_pe_consumer.exe",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinInteropPeConsumerBytes,
+    .file_size = generated::kBinInteropPeConsumerBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_interop_pe_producer = {
+    .name = "interop_pe_producer.exe",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinInteropPeProducerBytes,
+    .file_size = generated::kBinInteropPeProducerBytes_len,
+};
+
+constinit RamfsNode k_trusted_bin_interop_elf_consumer = {
+    .name = "interop_elf_consumer",
+    .type = RamfsNodeType::kFile,
+    .children = nullptr,
+    .file_bytes = generated::kBinInteropElfConsumerBytes,
+    .file_size = generated::kBinInteropElfConsumerBytes_len,
+};
+
 constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_hello,
     &k_trusted_bin_exit_elf,
@@ -589,6 +649,13 @@ constinit const RamfsNode* const k_trusted_bin_children[] = {
     &k_trusted_bin_customdll_test,
     &k_trusted_bin_windowed_hello,
     &k_trusted_bin_usershell,
+    &k_trusted_bin_hello_native,
+    &k_trusted_bin_nat_calc,
+    &k_trusted_bin_nat_sysinfo,
+    &k_trusted_bin_interop_elf_producer,
+    &k_trusted_bin_interop_pe_consumer,
+    &k_trusted_bin_interop_pe_producer,
+    &k_trusted_bin_interop_elf_consumer,
     nullptr,
 };
 

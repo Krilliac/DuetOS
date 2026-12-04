@@ -235,13 +235,22 @@ int sendto_broken(int s, int b, int n, int addr, int cb) {
             )
             self.assertEqual(proc_empty.returncode, 2)
 
+        proc_strict = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--root", str(ROOT)],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc_strict.returncode, 0, proc_strict.stdout + proc_strict.stderr)
+
         proc_live = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), "--root", str(ROOT), "--ratchet"],
             capture_output=True,
             text=True,
         )
         self.assertEqual(proc_live.returncode, 0, proc_live.stdout + proc_live.stderr)
+        self.assertEqual(CHECKER.BASELINE, {})
         live = CHECKER.audit_repo(ROOT)
+        self.assertEqual(live.findings, [])
         self.assertGreaterEqual(live.asm_sites_checked, 350)
         self.assertGreaterEqual(live.vk_calls_checked, 70)
         self.assertGreaterEqual(live.sock_calls_checked, 30)
@@ -251,8 +260,38 @@ int sendto_broken(int s, int b, int n, int addr, int cb) {
             "userland/libs/dx_vk.h",
             "userland/libs/iphlpapi/iphlpapi.c",
             "userland/libs/ws2_32/ws2_32.c",
+            "userland/libs/ntdll/ntdll_facades.c",
+            "userland/libs/ntdll/ntdll_info.c",
+            "userland/libs/ntdll/ntdll_token.c",
+            "userland/libs/user32/user32.c",
+            "userland/libs/ws2_32_32/ws2_32_32.c",
         ):
             self.assertNotIn(clean_file, flagged_files)
+
+    def test_zero_baseline_ratchet_rejects_regression_in_former_baseline_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = write_fixture_repo(
+                td,
+                {
+                    "userland/libs/ntdll/ntdll_facades.c": """
+long long bad_iocp(long long h, long long k, long long v, long long st) {
+    long long rv;
+    __asm__ volatile("mov %4, %%r10\\n\\tint $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)213), "D"(h), "S"(k), "d"(v), "r"(st)
+                     : "r10", "memory");
+    return rv;
+}
+"""
+                },
+            )
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--root", str(repo), "--ratchet"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("RATCHET-FAIL", proc.stdout)
 
 
 if __name__ == "__main__":

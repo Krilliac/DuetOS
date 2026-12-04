@@ -2279,9 +2279,22 @@ __declspec(dllexport) BOOL FlushInstructionCache(HANDLE hProcess, const void* lp
     return 1;
 }
 
+long long kernel32_dll_lifecycle(unsigned long long op, unsigned long long arg1, unsigned long long arg2,
+                                 unsigned long long arg3);
+
 __declspec(dllexport) BOOL DisableThreadLibraryCalls(void* hLibModule)
 {
-    (void)hLibModule;
+    if (hLibModule == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if (kernel32_dll_lifecycle(6ULL /* DisableThreadLibraryCalls */, (unsigned long long)(UINT_PTR)hLibModule, 0ULL,
+                               0ULL) == 0)
+    {
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return 0;
+    }
     return 1;
 }
 

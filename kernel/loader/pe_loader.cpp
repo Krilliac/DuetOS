@@ -1044,6 +1044,7 @@ bool ParseMappedTlsDirectory(const u8* file, u64 file_len, const PeHeaders& h, u
     out_desc->tmpl_zerofill = zerofill;
     out_desc->index_va = idx_va;
     out_desc->cb_count = ncb;
+    out_desc->active = 1;
     return true;
 }
 
@@ -2163,7 +2164,7 @@ bool TryResolveViaPreloadedDllsImpl(const char* dll_name, const char* fn_name, c
         for (u64 i = 0; i < count; ++i)
         {
             const DllImage& img = dlls[i];
-            if (!img.has_exports)
+            if (!img.has_exports || img.state == DllLifecycleState::Unloading)
                 continue;
             const char* img_dll_name = PeExportsDllName(img.exports);
             if (!DllNameEqCI(img_dll_name, target_dll))
@@ -2251,7 +2252,7 @@ bool TryResolveViaPreloadedDllsByOrdinalImpl(const char* dll_name, u32 ordinal, 
         for (u64 i = 0; i < count; ++i)
         {
             const DllImage& img = dlls[i];
-            if (!img.has_exports)
+            if (!img.has_exports || img.state == DllLifecycleState::Unloading)
                 continue;
             const char* img_dll_name = PeExportsDllName(img.exports);
             if (!DllNameEqCI(img_dll_name, target_dll))
@@ -4956,7 +4957,7 @@ void PeLoadDrainIatMisses(Process* proc)
     g_staged_miss_dropped = 0;
 }
 
-bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img)
+bool PeSetupRuntimeDllTls(Process* proc, DllImage& img)
 {
     using namespace duetos::mm;
     if (proc == nullptr || proc->as == nullptr || proc->user_is_pe32)
@@ -4978,22 +4979,35 @@ bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img)
         return false;
     if (!present)
         return true;
+    desc.active = 1;
 
     // Caller holds `proc->dll_load_lock`, serializing runtime TLS slot
-    // allocation. Check idempotency and snapshot the next slot under
-    // `static_tls_lock`.
+    // allocation. Check idempotency and pick either an inactive hole or the
+    // next slot under `static_tls_lock`.
     u32 slot_idx = 0;
     {
         sync::SpinLockGuard tls_guard(proc->static_tls_lock);
         const u32 existing = proc->tls_module_count < Process::kTlsMaxModules
                                  ? proc->tls_module_count
                                  : static_cast<u32>(Process::kTlsMaxModules);
+        u32 free_slot = existing;
         for (u32 k = 0; k < existing; ++k)
         {
+            if (proc->tls_modules[k].active == 0)
+            {
+                if (free_slot == existing)
+                    free_slot = k;
+                continue;
+            }
             if (proc->tls_modules[k].module_base == img.base_va)
+            {
+                img.has_static_tls = true;
+                img.pinned = true;
+                img.tls_slot = static_cast<i16>(k);
                 return true;
+            }
         }
-        slot_idx = existing;
+        slot_idx = free_slot;
     }
     if (slot_idx >= Process::kTlsMaxModules)
     {
@@ -5084,13 +5098,17 @@ bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img)
             proc->tls_cb_count = desc.cb_count;
             for (u32 i = 0; i < desc.cb_count && i < Process::kTlsMaxCallbacks; ++i)
                 proc->tls_callbacks[i] = desc.callbacks[i];
-            __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
+            if (proc->tls_module_count == 0)
+                __atomic_store_n(&proc->tls_module_count, 1u, __ATOMIC_RELEASE);
             __atomic_store_n(&proc->tls_present, true, __ATOMIC_RELEASE);
         }
-        else
+        else if (slot_idx >= proc->tls_module_count)
         {
             __atomic_store_n(&proc->tls_module_count, slot_idx + 1u, __ATOMIC_RELEASE);
         }
+        img.has_static_tls = true;
+        img.pinned = true;
+        img.tls_slot = static_cast<i16>(slot_idx);
     }
 
     // 5. Backfill private TLS blocks for any other already-running secondary
@@ -5138,6 +5156,134 @@ bool PeSetupRuntimeDllTls(Process* proc, const DllImage& img)
     arch::SerialWriteHex(desc.cb_count);
     arch::SerialWrite("\n");
     return true;
+}
+
+void PeRollbackRuntimeDllTls(Process* proc, DllImage& img)
+{
+    using namespace duetos::mm;
+    if (proc == nullptr || !img.has_static_tls)
+        return;
+
+    TlsModuleDesc removed{};
+    u32 slot_idx = static_cast<u32>(Process::kTlsMaxModules);
+    {
+        sync::SpinLockGuard tls_guard(proc->static_tls_lock);
+        const u32 existing = proc->tls_module_count < Process::kTlsMaxModules
+                                 ? proc->tls_module_count
+                                 : static_cast<u32>(Process::kTlsMaxModules);
+        if (img.tls_slot >= 0 && static_cast<u32>(img.tls_slot) < existing &&
+            proc->tls_modules[img.tls_slot].active != 0 && proc->tls_modules[img.tls_slot].module_base == img.base_va)
+        {
+            slot_idx = static_cast<u32>(img.tls_slot);
+        }
+        else
+        {
+            for (u32 k = 0; k < existing; ++k)
+            {
+                if (proc->tls_modules[k].active != 0 && proc->tls_modules[k].module_base == img.base_va)
+                {
+                    slot_idx = k;
+                    break;
+                }
+            }
+        }
+        if (slot_idx >= existing)
+        {
+            img.has_static_tls = false;
+            img.tls_slot = -1;
+            img.pinned = !img.runtime_loaded;
+            return;
+        }
+        removed = proc->tls_modules[slot_idx];
+        proc->tls_modules[slot_idx] = TlsModuleDesc{};
+        if (slot_idx == 0)
+        {
+            proc->tls_tmpl_src_va = 0;
+            proc->tls_tmpl_raw = 0;
+            proc->tls_tmpl_zerofill = 0;
+            proc->tls_index_va = 0;
+            proc->tls_cb_count = 0;
+            for (u32 i = 0; i < Process::kTlsMaxCallbacks; ++i)
+                proc->tls_callbacks[i] = 0;
+            __atomic_store_n(&proc->tls_present, false, __ATOMIC_RELEASE);
+        }
+        u32 trimmed = existing;
+        while (trimmed > 0 && proc->tls_modules[trimmed - 1].active == 0)
+            --trimmed;
+        __atomic_store_n(&proc->tls_module_count, trimmed, __ATOMIC_RELEASE);
+    }
+
+    if (proc->as != nullptr)
+    {
+        const u64 total = removed.tmpl_raw + removed.tmpl_zerofill;
+        const u64 npages = total == 0 ? 1 : ((total + kPageSize - 1) / kPageSize);
+        const u64 zero_ptr = 0;
+        auto clear_slot_ptr = [&](u64 teb_va, u64 default_arr_va)
+        {
+            u64 arr_va = 0;
+            if (teb_va != 0 && ReadUserSpan(proc->as, teb_va + kTebOffTlsPointer, &arr_va, sizeof(arr_va)) &&
+                arr_va != 0)
+            {
+                (void)WriteUserSpan(proc->as, arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr, sizeof(zero_ptr));
+            }
+            else if (default_arr_va != 0 && (AddressSpaceProbePteRaw(proc->as, default_arr_va) & kPagePresent) != 0)
+            {
+                (void)WriteUserSpan(proc->as, default_arr_va + static_cast<u64>(slot_idx) * 8, &zero_ptr,
+                                    sizeof(zero_ptr));
+            }
+        };
+        auto unmap_block = [&](u64 blk_va)
+        {
+            for (u64 p = 0; p < npages; ++p)
+                (void)AddressSpaceUnmapUserPage(proc->as, blk_va + p * kPageSize);
+        };
+
+        const u64 main_block_va = kV0TlsBlockVa + static_cast<u64>(slot_idx) * kV0TlsModuleStride;
+        clear_slot_ptr(proc->user_gs_base, kV0TlsArrayVa);
+        unmap_block(main_block_va);
+
+        const u64 cur_teb_va = sched::SchedCurrentUserTebVa(nullptr);
+        if (cur_teb_va != 0 && cur_teb_va != proc->user_gs_base)
+        {
+            const u64 arena_end = Process::kPerThreadTlsBase + Process::kWin32ThreadCap * Process::kPerThreadTlsStride;
+            const bool in_thread_arena =
+                cur_teb_va >= Process::kPerThreadTlsBase && cur_teb_va < arena_end &&
+                ((cur_teb_va - Process::kPerThreadTlsBase) % Process::kPerThreadTlsStride) == 0;
+            clear_slot_ptr(cur_teb_va, in_thread_arena ? (cur_teb_va + Process::kPerThreadArrOff) : 0);
+            if (in_thread_arena)
+            {
+                const u64 cur_blk_va = cur_teb_va + Process::kPerThreadBlkOff +
+                                       static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+                unmap_block(cur_blk_va);
+            }
+        }
+
+        bool live_slots[Process::kWin32ThreadCap] = {};
+        {
+            sync::SpinLockGuard thread_guard(proc->win32_thread_lock);
+            for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+            {
+                const auto& th = proc->win32_threads[s];
+                live_slots[s] = th.in_use && !th.creating && !th.exited;
+            }
+        }
+        for (u64 s = 0; s < Process::kWin32ThreadCap; ++s)
+        {
+            if (!live_slots[s])
+                continue;
+            const u64 teb_s = Process::kPerThreadTlsBase + s * Process::kPerThreadTlsStride;
+            if (teb_s == cur_teb_va || (AddressSpaceProbePteRaw(proc->as, teb_s) & kPagePresent) == 0)
+                continue;
+            clear_slot_ptr(teb_s, teb_s + Process::kPerThreadArrOff);
+            const u64 blk_s =
+                teb_s + Process::kPerThreadBlkOff + static_cast<u64>(slot_idx) * Process::kPerThreadModuleStride;
+            unmap_block(blk_s);
+        }
+    }
+
+    img.has_static_tls = false;
+    img.tls_slot = -1;
+    img.pinned = !img.runtime_loaded;
 }
 
 // ---------------------------------------------------------------

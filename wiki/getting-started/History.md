@@ -1792,6 +1792,28 @@ across the kernel, IDL, and all x64/i386 DLL callers, and WoW64 PE32
 `TEB32` (`fs:[0]`), 32-bit TLS slots, and `kernel32_32` `GetExitCodeThread` /
 `ExitThread` exports.
 
+### 2026-12-03 — Runtime `LoadLibrary`/`FreeLibrary` lifecycle, multi-ABI shell pipes, nested-IRQ log rate-limit, and zero-baseline syscall contracts
+
+Four Wave 2 slices landed together:
+- **Runtime DLL lifecycle (`SYS_DLL_LIFECYCLE = 233`):** `LoadLibrary*`,
+  `FreeLibrary`, `GetModuleHandleEx*`, and `DisableThreadLibraryCalls` now run
+  lock-free ring-3 TLS callbacks and `DllMain` (`DLL_PROCESS_ATTACH`/`DETACH`)
+  under userland recursive `g_loader_cs`, with `PendingAttach`/`Attached`/`Unloading`
+  states, nested SxS dependency tracking, `DllMain == FALSE` rollback +
+  `DllUnload` unmapping (`AddressSpaceUnmapUserPage`), `PeRollbackRuntimeDllTls`,
+  and static-TLS pinning.
+- **Multi-ABI shell `|` pipelines:** Both `kernel/shell/` (`kInputMax = 256`,
+  `kScriptLineMax = 64`) and `userland/shell/shell.c` now execute 2..8 stage `|`
+  pipelines across builtins, Linux ELFs, Native ELFs, and Win32 PEs via
+  `SysProcessSpawnEx` (`kProcessSpawnFlagOutProcess`,
+  `kProcessSpawnFlagLeastPriv`, `/bin/*` ramfs exposure) and `userland/libc`
+  inherited stdio (`SYS_GET_INHERITED_STD`), keeping strict Rule-5 subsystem
+  isolation.
+- **Nested-IRQ log rate-limit & zero-baseline syscall contracts:** `DrainIrqTailResched`
+  (`kernel/arch/x86_64/traps.cpp`) rate-limits nested-IRQ deferral debug logs,
+  and `tools/test/check-syscall-arg-contracts.py` retired its `BASELINE` to `{}`
+  with 0 findings across all 540 inline-asm sites.
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

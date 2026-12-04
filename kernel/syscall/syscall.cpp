@@ -4602,6 +4602,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         sched::MutexLock(&proc->dll_load_lock);
         DUETOS_DEFER(sched::MutexUnlock(&proc->dll_load_lock));
+        const u64 caller_tid = sched::CurrentTaskId();
+        const u64 active_batch_id = ProcessCurrentLoadBatchId(proc, caller_tid);
 
         // Idempotent: if the DLL is already in the process's image
         // table (matched by its EAT-stamped DLL name vs the
@@ -4611,6 +4613,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
         const u64 existing = ProcessFindDllBaseByName(proc, kname);
         if (existing != 0)
         {
+            if (active_batch_id == 0)
+                (void)ProcessAddRefOrPinDll(proc, existing, 0u, caller_tid);
             frame->rax = existing;
             return;
         }
@@ -4828,20 +4832,33 @@ void SyscallDispatch(arch::TrapFrame* frame)
                     }
                     if (!imports_ok)
                     {
-                        // GAP: DllLoad has already committed the address-space
-                        // mappings. Tentative SxS rows stayed isolated in
-                        // `staged` and were never published into
-                        // proc->dll_images[]; keep count pinned at
-                        // first_new_image so no export is callable.
                         {
                             sync::SpinLockGuard dll_guard(proc->dll_image_lock);
                             proc->dll_image_count = first_new_image;
+                        }
+                        for (u64 i = staged_count; i > first_new_image; --i)
+                        {
+                            DllImage& bad = staged[i - 1];
+                            if (bad.has_static_tls)
+                                PeRollbackRuntimeDllTls(proc, bad);
+                            (void)DllUnload(proc->as, bad);
                         }
                         arch::SerialWrite("[dll-load] side-by-side import bind FAIL name=\"");
                         arch::SerialWrite(has_subdir ? raw_path : kname);
                         arch::SerialWrite("\"\n");
                         frame->rax = 0;
                         return;
+                    }
+                    for (u64 i = first_new_image; i < staged_count; ++i)
+                    {
+                        staged[i].runtime_loaded = true;
+                        staged[i].state =
+                            (active_batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
+                        staged[i].load_batch_id = active_batch_id;
+                        staged[i].owner_tid = (active_batch_id != 0) ? caller_tid : 0;
+                        staged[i].ref_count = (active_batch_id != 0) ? 0u : 1u;
+                        if (staged[i].has_static_tls)
+                            staged[i].pinned = true;
                     }
                     // Publish all fully bound SxS rows atomically under
                     // proc->dll_image_lock so lock-only readers (such as
@@ -4853,16 +4870,35 @@ void SyscallDispatch(arch::TrapFrame* frame)
                         if (proc->dll_image_count == first_new_image && staged_count <= Process::kDllImageCap)
                         {
                             for (u64 i = first_new_image; i < staged_count; ++i)
+                            {
+                                u32 id = proc->dll_next_module_id == 0 ? 1u : proc->dll_next_module_id;
+                                u32 next = id + 1u;
+                                if (next == 0)
+                                    next = 1u;
+                                proc->dll_next_module_id = next;
+                                staged[i].module_id = id;
                                 proc->dll_images[i] = staged[i];
+                            }
                             proc->dll_image_count = staged_count;
                             published = true;
                         }
                     }
                     if (!published)
                     {
+                        for (u64 i = staged_count; i > first_new_image; --i)
+                        {
+                            DllImage& bad = staged[i - 1];
+                            if (bad.has_static_tls)
+                                PeRollbackRuntimeDllTls(proc, bad);
+                            (void)DllUnload(proc->as, bad);
+                        }
                         frame->rax = 0;
                         return;
                     }
+                    for (u64 i = first_new_image; i < staged_count; ++i)
+                        (void)ProcessRecordDllDependencies(proc, staged[i].base_va);
+                    if (active_batch_id != 0)
+                        ProcessFinalizeBatchDependencyRefcounts(proc, active_batch_id, base);
                     arch::SerialWrite("[dll-load] OK (side-by-side) name=\"");
                     arch::SerialWrite(has_subdir ? raw_path : kname);
                     arch::SerialWrite("\" base=");
@@ -4977,9 +5013,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         if (!PeResolveImportsForLoadedImage(dl.image.file, dl.image.file_len, proc->as, dl.image.base_va,
                                             proc->dll_images, proc->dll_image_count))
         {
-            // GAP: DllLoad has committed the hidden mapping. The image is not
-            // published, so no caller can execute it; receipt-backed unmap is
-            // part of the pending-attach/rollback loader transaction.
+            (void)DllUnload(proc->as, dl.image);
             arch::SerialWrite("[dll-load] import bind FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
@@ -4988,20 +5022,30 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         if (!PeSetupRuntimeDllTls(proc, dl.image))
         {
+            (void)DllUnload(proc->as, dl.image);
             arch::SerialWrite("[dll-load] static-TLS setup FAIL path=\"");
             arch::SerialWrite(kpath);
             arch::SerialWrite("\"\n");
             frame->rax = 0;
             return;
         }
+        dl.image.runtime_loaded = true;
+        dl.image.state = (active_batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
+        dl.image.load_batch_id = active_batch_id;
+        dl.image.owner_tid = (active_batch_id != 0) ? caller_tid : 0;
+        dl.image.ref_count = 1;
         if (!ProcessRegisterDllImage(proc, dl.image))
         {
+            if (dl.image.has_static_tls)
+                PeRollbackRuntimeDllTls(proc, dl.image);
+            (void)DllUnload(proc->as, dl.image);
             arch::SerialWrite("[dll-load] image-table FULL pid=");
             arch::SerialWriteHex(proc->pid);
             arch::SerialWrite("\n");
             frame->rax = 0;
             return;
         }
+        (void)ProcessRecordDllDependencies(proc, dl.image.base_va);
         // Atomic scenario oracle: the strict VM profile combines this with
         // module_smoke's imported-export call, proving the slow path actually
         // mapped, bound, and published a DLL instead of taking the preloaded
@@ -5607,6 +5651,144 @@ void SyscallDispatch(arch::TrapFrame* frame)
         // map onto the standard native-errno space.
         frame->rax = r.has_value() ? 0ULL : ErrorCodeToNativeSyscallReturn(r.error());
         return;
+    }
+
+    case SYS_DLL_LIFECYCLE:
+    {
+        Process* proc = CurrentProcess();
+        if (proc == nullptr)
+        {
+            frame->rax = 0;
+            return;
+        }
+        ScopedProcessRuntimeAccess runtime_access(proc);
+        if (!runtime_access)
+        {
+            frame->rax = 0;
+            return;
+        }
+        const u64 op_raw = frame->rdi;
+        const u64 arg1 = frame->rsi;
+        const u64 arg2 = frame->rdx;
+        const u64 arg3 = frame->r10;
+        const u64 caller_tid = sched::CurrentTaskId();
+
+        switch (static_cast<DllLifecycleOp>(op_raw))
+        {
+        case DllLifecycleOp::BeginLoadBatch:
+        {
+            frame->rax = ProcessBeginDllLoadBatch(proc, caller_tid);
+            return;
+        }
+        case DllLifecycleOp::QueryPendingBatch:
+        {
+            const u64 batch_id = arg1;
+            const u64 user_out = arg2;
+            const u64 max_entries = arg3;
+            if (batch_id == 0 || user_out == 0 || max_entries == 0 || max_entries > kDllLifecycleMaxBatchEntries)
+            {
+                frame->rax = 0;
+                return;
+            }
+            DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
+            const u64 count = ProcessQueryPendingDllBatch(proc, batch_id, caller_tid, entries, max_entries);
+            if (count == 0)
+            {
+                frame->rax = 0;
+                return;
+            }
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), entries, count * sizeof(DllLifecycleEntry)))
+            {
+                frame->rax = 0;
+                return;
+            }
+            frame->rax = count;
+            return;
+        }
+        case DllLifecycleOp::QueryTlsCallbacks:
+        {
+            const u64 base_va = arg1;
+            const u64 user_out = arg2;
+            const u64 max_cbs = arg3;
+            if (base_va == 0 || user_out == 0 || max_cbs == 0 || max_cbs > kTlsMaxCallbacks)
+            {
+                frame->rax = 0;
+                return;
+            }
+            u64 cbs[kTlsMaxCallbacks]{};
+            const u64 count = ProcessQueryDllTlsCallbacks(proc, base_va, cbs, max_cbs);
+            if (count == 0)
+            {
+                frame->rax = 0;
+                return;
+            }
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), cbs, count * sizeof(u64)))
+            {
+                frame->rax = 0;
+                return;
+            }
+            frame->rax = count;
+            return;
+        }
+        case DllLifecycleOp::CommitBatch:
+        {
+            frame->rax = ProcessCommitDllBatch(proc, arg1, caller_tid) ? 1ULL : 0ULL;
+            return;
+        }
+        case DllLifecycleOp::RollbackBatch:
+        {
+            sched::MutexLock(&proc->dll_load_lock);
+            DUETOS_DEFER(sched::MutexUnlock(&proc->dll_load_lock));
+            frame->rax = ProcessRollbackDllBatch(proc, arg1, arg2, caller_tid) ? 1ULL : 0ULL;
+            return;
+        }
+        case DllLifecycleOp::AddRefOrPin:
+        {
+            frame->rax = ProcessAddRefOrPinDll(proc, arg1, static_cast<u32>(arg2), caller_tid);
+            return;
+        }
+        case DllLifecycleOp::DisableThreadLibraryCalls:
+        {
+            frame->rax = ProcessDisableDllThreadCalls(proc, arg1, caller_tid) ? 1ULL : 0ULL;
+            return;
+        }
+        case DllLifecycleOp::BeginUnload:
+        {
+            const u64 base_va = arg1;
+            const u64 user_out = arg2;
+            const u64 max_entries = arg3;
+            if (base_va == 0 || user_out == 0 || max_entries == 0 || max_entries > kDllLifecycleMaxBatchEntries)
+            {
+                frame->rax = 0;
+                return;
+            }
+            DllLifecycleEntry entries[kDllLifecycleMaxBatchEntries]{};
+            u64 count = 0;
+            if (!ProcessBeginDllUnload(proc, base_va, caller_tid, entries, max_entries, &count))
+            {
+                frame->rax = 0;
+                return;
+            }
+            const u64 copy_count = count > 0 ? count : 1;
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_out), entries, copy_count * sizeof(DllLifecycleEntry)))
+            {
+                frame->rax = 0;
+                return;
+            }
+            frame->rax = count > 0 ? count : 1ULL;
+            return;
+        }
+        case DllLifecycleOp::CompleteUnload:
+        {
+            sched::MutexLock(&proc->dll_load_lock);
+            DUETOS_DEFER(sched::MutexUnlock(&proc->dll_load_lock));
+            frame->rax = ProcessCompleteDllUnload(proc, arg1, caller_tid) ? 1ULL : 0ULL;
+            return;
+        }
+        default:
+            frame->rax = 0;
+            return;
+        }
     }
 
     default:

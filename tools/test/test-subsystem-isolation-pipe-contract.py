@@ -204,6 +204,53 @@ class SubsystemIsolationPipeContract(unittest.TestCase):
         self.assertIn("kLockClassPipePool", lockdep_h)
         self.assertIn('LockdepRegisterClass(kLockClassPipePool, "pipe-pool", LockKind::Spin)', lockdep_cpp)
 
+    def test_shell_and_spawn_syscall_route_pipes_through_kernel_ipc_only(self) -> None:
+        spawn_sys = read_code("kernel/subsystems/win32/spawn_syscall.cpp")
+        self.assertIn('#include "ipc/pipe_pool.h"', spawn_sys)
+        self.assertIn('#include "proc/spawn.h"', spawn_sys)
+        self.assertIn("::duetos::core::SpawnAttachPipeStdio", spawn_sys)
+        self.assertIn("::duetos::ipc::PipeRetainRead", spawn_sys)
+        self.assertIn("::duetos::ipc::PipeRetainWrite", spawn_sys)
+        self.assertIn("::duetos::ipc::PipeReleaseRead", spawn_sys)
+        self.assertIn("::duetos::ipc::PipeReleaseWrite", spawn_sys)
+        self.assertNotIn("subsystems/linux/", spawn_sys)
+
+        shell_dispatch = read_code("kernel/shell/shell_dispatch.cpp")
+        self.assertIn('#include "ipc/pipe_pool.h"', shell_dispatch)
+        self.assertIn("::duetos::ipc::PipeAlloc", shell_dispatch)
+        self.assertIn("::duetos::ipc::PipeReleaseRead", shell_dispatch)
+        self.assertIn("::duetos::ipc::PipeReleaseWrite", shell_dispatch)
+
+        shell_exec = read_code("kernel/shell/shell_exec.cpp")
+        self.assertIn("SpawnAttachPipeStdio", shell_exec)
+        self.assertIn("kProcessSpawnFlagLinuxAbi", read_code("kernel/subsystems/win32/spawn_syscall.h"))
+        self.assertIn("kProcessSpawnFlagLinuxAbi", spawn_sys)
+        self.assertIn("DUET_SPAWN_FLAG_LINUX_ABI", read_code("userland/libc/include/duet/syscall.h"))
+        self.assertIn("DUET_SPAWN_FLAG_LINUX_ABI", read_code("userland/shell/shell.c"))
+
+        shell_dir = ROOT / "kernel/shell"
+        for path in sorted(shell_dir.rglob("*")):
+            if path.suffix not in (".h", ".hpp", ".c", ".cpp"):
+                continue
+            code = code_only(path.read_text(encoding="utf-8"))
+            rel = path.relative_to(ROOT).as_posix()
+            self.assertNotIn('subsystems/linux/', code, f"kernel/shell must not include linux subsystem: {rel}")
+            self.assertNotIn('subsystems/win32/pipe_syscall', code, f"kernel/shell must not call win32 pipe_syscall: {rel}")
+
+    def test_userland_libc_and_shell_remain_wx_stateless(self) -> None:
+        # Native ELFs linked with userland/libc/usershell.lds map a single R+X
+        # PT_LOAD segment (W^X enforced, no writable .data/.bss mapping).
+        for rel in ("userland/libc/src/syscall.c", "userland/shell/shell.c"):
+            code = read_code(rel)
+            for line_no, raw_line in enumerate(code.splitlines(), start=1):
+                stripped = raw_line.strip()
+                if stripped.startswith("static ") and "(" not in stripped and ";" in stripped:
+                    self.assertIn(
+                        "const ",
+                        stripped,
+                        f"{rel}:{line_no} introduces mutable static storage under R+X usershell.lds: {stripped}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8766,6 +8766,55 @@
       ],
       "returns": "0 on success, or u64(-1) on bad handle, read-only backing, or I/O error",
       "summary": "SYS_FILE_TRUNCATE - resize an open writable Win32 file handle. Backs kernel32 SetEndOfFile (rsi = u64(-1), truncating or extending to the current cursor) and UCRT _chsize/_chsize_s (rsi >= 0, setting an explicit byte size). Gated on kCapFsWrite."
+    },
+    {
+      "number": 233,
+      "name": "SYS_DLL_LIFECYCLE",
+      "status": "implemented",
+      "authorization": {
+        "mode": "dynamic",
+        "capabilities": [],
+        "owner": "kernel/syscall/syscall.cpp",
+        "rationale": "The dispatcher or delegated handler owns argument-dependent or intentionally open policy."
+      },
+      "object_rights": {
+        "mode": "none",
+        "rights": [],
+        "owner": "none",
+        "rationale": "Operates solely on the calling process's own loaded-DLL table after ScopedProcessRuntimeAccess admission."
+      },
+      "trace": {
+        "category": "system",
+        "sensitive": false
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "mixed"
+      },
+      "arguments": [
+        {
+          "register": "rdi",
+          "kind": "scalar",
+          "description": "DllLifecycleOp selector (0..8)"
+        },
+        {
+          "register": "rsi",
+          "kind": "scalar",
+          "description": "operation-specific batch id or module HMODULE base VA"
+        },
+        {
+          "register": "rdx",
+          "kind": "user_pointer",
+          "description": "operation-specific user output buffer or Win32 flags"
+        },
+        {
+          "register": "r10",
+          "kind": "size",
+          "description": "maximum entry/callback count for user output buffer"
+        }
+      ],
+      "returns": "operation-specific non-zero scalar/count/VA on success, or 0 on error/miss",
+      "summary": "SYS_DLL_LIFECYCLE - per-process dynamic DLL attach/detach batch, TLS callback query, refcount/pin, DisableThreadLibraryCalls, and unload/rollback state machine."
     }
   ]
 }

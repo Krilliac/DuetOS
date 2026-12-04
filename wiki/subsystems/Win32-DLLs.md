@@ -192,7 +192,7 @@ named export is real. Page-level limits:
 | `comtest` | 2 | `userland/libs/comtest/` |
 | `crypt32_32` | 10 | `userland/libs/crypt32_32/` |
 | `crypt32` | 49 | `userland/libs/crypt32/` |
-| `customdll2` | 2 | `userland/libs/customdll2/` |
+| `customdll2` | 4 | `userland/libs/customdll2/` |
 | `customdll` | 3 | `userland/libs/customdll/` |
 | `d2d1` | 1 | `userland/libs/d2d1/` |
 | `d3d11` | 5 | `userland/libs/d3d11/` |

@@ -61,11 +61,13 @@ set +e
 "${LLD_LINK}" \
     /dll \
     /dynamicbase \
-    /noentry \
+    /entry:DllMain \
     /nodefaultlib \
     /base:0x10010000 \
     /export:CustomDouble \
     /export:CustomImportedTick \
+    /export:CustomAttachCount \
+    /export:CustomAttachTick \
     /out:"${DLL}" \
     "${OBJ}" "${KERNEL32_LIB}" 2>&1 | grep -v "align specified without /driver"
 LINK_RC=${PIPESTATUS[0]}

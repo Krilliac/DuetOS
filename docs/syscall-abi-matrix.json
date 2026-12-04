@@ -4081,6 +4081,14 @@
   },
   {
     "abi": "native",
+    "number": 233,
+    "name": "SYS_DLL_LIFECYCLE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
     "number": 512,
     "name": "native_gapfill_0x200",
     "status": "translated",

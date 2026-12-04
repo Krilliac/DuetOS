@@ -18,12 +18,12 @@ static long long ntdll_job_query_syscall(HANDLE JobHandle, ULONG JobObjectInform
                                          ULONG JobObjectInformationLength)
 {
     long long rv;
-    __asm__ volatile("mov %5, %%r10\n\t"
+    __asm__ volatile("mov %[len], %%r10\n\t"
                      "int $0x80"
                      : "=a"(rv)
                      : "a"((long long)167), /* SYS_JOB_QUERY */
                        "D"((long long)JobHandle), "S"((long long)JobObjectInformationClass),
-                       "d"((long long)JobObjectInformation), "r"((long long)JobObjectInformationLength)
+                       "d"((long long)JobObjectInformation), [len] "r"((long long)JobObjectInformationLength)
                      : "r10", "memory");
     return rv;
 }
@@ -391,14 +391,15 @@ __declspec(dllexport) NTSTATUS NtAdjustPrivilegesToken(HANDLE TokenHandle, BOOL 
 {
     (void)TokenHandle;
     long long rv;
-    __asm__ volatile("mov %5, %%r10\n\t"
-                     "mov %6, %%r8\n\t"
-                     "int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)169), /* SYS_TOKEN_ADJUST */
-                       "D"((long long)(DisableAllPrivileges ? 1 : 0)), "S"((long long)NewState),
-                       "d"((long long)BufferLength), "r"((long long)PreviousState), "r"((long long)BufferLength)
-                     : "r10", "r8", "memory");
+    __asm__ volatile(
+        "mov %[prev], %%r10\n\t"
+        "mov %[prev_len], %%r8\n\t"
+        "int $0x80"
+        : "=a"(rv)
+        : "a"((long long)169), /* SYS_TOKEN_ADJUST */
+          "D"((long long)(DisableAllPrivileges ? 1 : 0)), "S"((long long)NewState),
+          "d"((long long)BufferLength), [prev] "r"((long long)PreviousState), [prev_len] "r"((long long)BufferLength)
+        : "r10", "r8", "memory");
     if (rv < 0)
         return NTSTATUS_INVALID_PARAMETER;
     if (ReturnLength != (ULONG*)0)
@@ -1425,13 +1426,13 @@ __declspec(dllexport) NTSTATUS NtQueryInformationProcess(HANDLE ProcessHandle, U
     long long status;
     /* SYS_PROCESS_QUERY_INFO = 147.
      * Args: rdi=handle, rsi=class, rdx=buf, r10=cap, r8=&retlen. */
-    __asm__ volatile("mov %4, %%r10\n\t"
-                     "mov %5, %%r8\n\t"
+    __asm__ volatile("mov %[cap], %%r10\n\t"
+                     "mov %[ret_len], %%r8\n\t"
                      "int $0x80"
                      : "=a"(status)
                      : "a"((long long)147), "D"((long long)ProcessHandle), "S"((long long)ProcessInformationClass),
-                       "r"((long long)ProcessInformationLength), "r"((long long)ReturnLength),
-                       "d"((long long)ProcessInformation)
+                       "d"((long long)ProcessInformation), [cap] "r"((long long)ProcessInformationLength),
+                       [ret_len] "r"((long long)ReturnLength)
                      : "r10", "r8", "memory");
     return (NTSTATUS)status;
 }

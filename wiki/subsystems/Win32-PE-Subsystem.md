@@ -249,7 +249,11 @@ When a PE spawns:
    hardware. Under `arch::IsEmulator()` the 9 entries flagged
    `essential=false` (7 production DLLs + 2 fixtures) are skipped to
    keep CI runs short; the 37 essential production entries always
-   map. No on-demand `LoadLibraryA/W` path is wired today.
+   map. On-demand `LoadLibraryA/W/Ex` and `FreeLibrary` run via
+   `SYS_DLL_LIFECYCLE` (`233`) + `SYS_DLL_LOAD_FROM_PATH` (`205`) with
+   ring-3 `DllMain` (`DLL_PROCESS_ATTACH`/`DETACH`), refcounting,
+   `FALSE` rollback + `DllUnload` unmapping, and static-TLS pinning
+   serialized in userland by recursive `g_loader_cs`.
 4. PE sections mapped with characteristic-driven flags (W^X enforced).
 5. DIR64 base relocations applied.
 6. Imports walked: each `(dll, name)` resolved against the preloaded
