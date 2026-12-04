@@ -51,12 +51,14 @@ typedef unsigned long LSTATUS; /* 32-bit Win32 error code */
 #define ERROR_SUCCESS 0UL
 #define ERROR_FILE_NOT_FOUND 2UL
 #define ERROR_INVALID_HANDLE 6UL
+#define ERROR_NOT_ENOUGH_MEMORY 8UL
 #define ERROR_INVALID_FUNCTION 1UL
 #define ERROR_INVALID_PARAMETER 87UL
 #define ERROR_INSUFFICIENT_BUFFER 122UL
 #define ERROR_UNSUPPORTED_TYPE 1630UL
 #define ERROR_NONE_MAPPED 1332UL
 #define ERROR_NO_TOKEN 1008UL
+#define ERROR_OPERATION_ABORTED 995UL
 #define ERROR_NOT_SUPPORTED 50UL
 #define ERROR_MORE_DATA 234UL
 #define ERROR_NO_MORE_ITEMS 259UL
@@ -101,7 +103,7 @@ static void adv_set_last_error(DWORD err)
  *   1 = kOpOpenKey       2 = kOpClose        3 = kOpQueryValue
  *   4 = kOpSetValue      5 = kOpDeleteValue  6 = kOpFlushKey
  *   7 = kOpEnumerateValue 8 = kOpQueryKey    9 = kOpEnumerateKey
- *  10 = kOpCreateKey    11 = kOpDeleteKey
+ *  10 = kOpCreateKey    11 = kOpDeleteKey   12 = kOpNotifyChangeKey
  * ------------------------------------------------------------------ */
 
 #define ERROR_ACCESS_DENIED 5UL
@@ -151,6 +153,10 @@ static LSTATUS adv_ntstatus_to_win32(long long status, LSTATUS invalid_handle_er
         return ERROR_ACCESS_DENIED;
     if (st == 0xC000000Du) /* STATUS_INVALID_PARAMETER */
         return ERROR_INVALID_PARAMETER;
+    if (st == 0xC000009Au) /* STATUS_INSUFFICIENT_RESOURCES */
+        return ERROR_NOT_ENOUGH_MEMORY;
+    if (st == 0xC0000120u) /* STATUS_CANCELLED */
+        return ERROR_OPERATION_ABORTED;
     return ERROR_FILE_NOT_FOUND;
 }
 
@@ -794,20 +800,17 @@ __declspec(dllexport) LSTATUS RegDeleteTreeW(HANDLE hKey, const wchar_t16* lpSub
     return ERROR_SUCCESS;
 }
 
-// STUB: DuetOS has no registry change-notification channel, so there is no
-// way to ever signal hEvent or return from a blocking wait. Reporting
-// ERROR_INVALID_FUNCTION lets a caller fall back to polling; returning
-// success would strand it waiting on an event that never fires. The marker
-// stays until the registry grows a watch list.
 __declspec(dllexport) LSTATUS RegNotifyChangeKeyValue(HANDLE hKey, BOOL bWatchSubtree, DWORD dwNotifyFilter,
                                                       HANDLE hEvent, BOOL fAsynchronous)
 {
-    (void)hKey;
-    (void)bWatchSubtree;
-    (void)dwNotifyFilter;
-    (void)hEvent;
-    (void)fAsynchronous;
-    return ERROR_INVALID_FUNCTION;
+    if (hKey == (HANDLE)0)
+        return ERROR_INVALID_HANDLE;
+    if (fAsynchronous && hEvent == (HANDLE)0)
+        return ERROR_INVALID_PARAMETER;
+    const long long flags = (bWatchSubtree ? 1LL : 0LL) | (fAsynchronous ? 2LL : 0LL);
+    const long long st = adv_sys_reg4(12 /* kOpNotifyChangeKey */, (long long)adv_norm_hkey(hKey), flags,
+                                      (long long)(unsigned long long)dwNotifyFilter, (long long)(UINT_PTR)hEvent);
+    return adv_ntstatus_to_win32(st, ERROR_INVALID_HANDLE);
 }
 
 /* ------------------------------------------------------------------

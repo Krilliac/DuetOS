@@ -15,11 +15,12 @@ use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
-    DiskLayout, Extent, IndirectExtentBlock, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK,
-    CRC_TABLE_LBA, DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID, MAGIC, MAX_CRC_TABLE_BLOCKS,
-    MAX_INLINE_EXTENTS, MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK,
-    NODE_KIND_UNUSED, NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES,
-    SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
+    is_valid_dirent_name, DiskLayout, Extent, IndirectExtentBlock, Node, Superblock, BITMAP_LBA, BLOCK_SIZE,
+    CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA, DIRENT_SLOTS_PER_BLOCK, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
+    DUETOS_OWNER_GUID, INVALID_NODE_ID, LEGACY_DIR_MAX_CHILDREN, MAGIC, MAX_CRC_TABLE_BLOCKS, MAX_INLINE_EXTENTS,
+    MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
+    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES, SUPERBLOCK_LBA,
+    SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
 
@@ -174,7 +175,7 @@ fn node_semantics_are_valid(
         || (id == root_node && node.kind != NODE_KIND_DIR)
         || (id != root_node && node.name_len == 0)
         || (node.kind != NODE_KIND_DIR && node.child_count != 0)
-        || (node.kind != NODE_KIND_FILE && node.indirect_extent_block != 0)
+        || (!matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) && node.indirect_extent_block != 0)
     {
         return false;
     }
@@ -205,6 +206,7 @@ fn node_semantics_are_valid(
     }
 
     let inline_n = node.extent_count as usize;
+    let mut total_inline_blocks = 0u64;
     let mut capacity_bytes = 0u64;
     for i in 0..inline_n {
         let extent = node.extents[i];
@@ -222,6 +224,10 @@ fn node_semantics_are_valid(
                 return false;
             }
         }
+        total_inline_blocks = match total_inline_blocks.checked_add(extent.blocks as u64) {
+            Some(blocks) => blocks,
+            None => return false,
+        };
         capacity_bytes = match capacity_bytes.checked_add((extent.blocks as u64) * (BLOCK_SIZE as u64)) {
             Some(capacity) => capacity,
             None => return false,
@@ -232,10 +238,29 @@ fn node_semantics_are_valid(
         return false;
     }
 
-    if node.kind == NODE_KIND_DIR
-        && (node.extent_count == 0 || node.size_bytes != node.child_count * core::mem::size_of::<u32>() as u32)
-    {
-        return false;
+    if node.kind == NODE_KIND_DIR {
+        if node.extent_count == 0 {
+            return false;
+        }
+        let ddir_size = node.child_count.checked_mul(DIRENT_SLOT_BYTES as u32);
+        let legacy_size = node.child_count.checked_mul(core::mem::size_of::<u32>() as u32);
+        let single_block = node.extent_count == 1 && node.extents[0].blocks == 1 && node.indirect_extent_block == 0;
+        if single_block {
+            let valid_ddir = node.child_count <= DIRENT_SLOTS_PER_BLOCK as u32 && ddir_size == Some(node.size_bytes);
+            let valid_legacy = node.child_count <= LEGACY_DIR_MAX_CHILDREN && legacy_size == Some(node.size_bytes);
+            if !valid_ddir && !valid_legacy {
+                return false;
+            }
+        } else {
+            if ddir_size != Some(node.size_bytes) {
+                return false;
+            }
+            if node.indirect_extent_block == 0
+                && (node.child_count as u64) > total_inline_blocks.saturating_mul(DIRENT_SLOTS_PER_BLOCK as u64)
+            {
+                return false;
+            }
+        }
     }
     if node.kind == NODE_KIND_SYMLINK && node.size_bytes > SYMLINK_TARGET_MAX {
         return false;
@@ -502,6 +527,92 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         Ok(())
     }
 
+    /// Atomically commit up to 2 unpinned in-place data block writes alongside
+    /// an updated node block and all affected CRC-table blocks through a single
+    /// journal transaction. Used by the unpinned directory update fast path so
+    /// unpinned directory blocks stay in place (preserving root's initial LBA)
+    /// while still being atomic against torn writes.
+    pub(crate) fn commit_blocks_and_node(
+        &mut self,
+        id: u32,
+        node: &Node,
+        data_writes: &[(u32, &[u8; BLOCK_SIZE])],
+    ) -> FsResult<()> {
+        let res = self.commit_blocks_and_node_inner(id, node, data_writes);
+        if res.is_err() {
+            if !self.dev.is_read_only() {
+                if let Ok(next) = journal::replay(self.dev, &self.layout) {
+                    self.next_txn_id = next;
+                }
+            }
+            let _ = self.crc_table.reload_from_disk(self.dev);
+        }
+        res
+    }
+
+    fn commit_blocks_and_node_inner(
+        &mut self,
+        id: u32,
+        node: &Node,
+        data_writes: &[(u32, &[u8; BLOCK_SIZE])],
+    ) -> FsResult<()> {
+        if id >= self.sb.node_count || data_writes.len() > 2 {
+            return Err(FsError::Invalid);
+        }
+        if !node_semantics_are_valid(
+            id,
+            node,
+            self.sb.root_node,
+            self.sb.node_count,
+            self.sb.data_lba,
+            self.sb.total_blocks,
+        ) {
+            return Err(FsError::Invalid);
+        }
+        for &(lba, _) in data_writes {
+            if lba < self.sb.data_lba || lba >= self.sb.total_blocks {
+                return Err(FsError::Invalid);
+            }
+        }
+        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
+
+        let node_lba = self.sb.node_table_lba + id / (NODES_PER_BLOCK as u32);
+        let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
+        let mut node_block = [0u8; BLOCK_SIZE];
+        self.dev
+            .read_block(node_lba, &mut node_block)
+            .map_err(|_| FsError::Io)?;
+        node_block[off..off + NODE_SIZE]
+            .copy_from_slice(unsafe { core::slice::from_raw_parts((node as *const Node) as *const u8, NODE_SIZE) });
+
+        self.crc_table.set(node_lba, crc32(&node_block));
+        for &(lba, buf) in data_writes {
+            self.crc_table.set(lba, crc32(buf.as_slice()));
+        }
+
+        let empty: &[u8] = &[];
+        let mut ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        let mut op_count = 0usize;
+        for &(lba, buf) in data_writes {
+            ops[op_count] = (lba, buf.as_slice());
+            op_count += 1;
+        }
+        ops[op_count] = (node_lba, &node_block);
+        op_count += 1;
+        let crc_ops = self
+            .crc_table
+            .materialise_dirty(&mut ops[op_count..])
+            .ok_or(FsError::Invalid)?;
+        op_count += crc_ops;
+        debug_assert!(op_count <= MAX_JOURNAL_OPS);
+
+        let txn_id = self.next_txn_id;
+        self.next_txn_id = txn_id.saturating_add(1).max(1);
+        journal::apply(self.dev, &self.layout, txn_id, &ops[..op_count])?;
+        self.crc_table.mark_clean();
+        Ok(())
+    }
+
     /// Restore in-memory CRC entries for every LBA in `runs` back to the
     /// on-disk CRC table values (allocation-free). Returns `true` iff every
     /// CRC-table block read succeeded; caller marks the CRC table clean only
@@ -660,7 +771,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Ok(exts);
         }
 
-        if node.kind != NODE_KIND_FILE
+        if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR)
             || inline_n != MAX_INLINE_EXTENTS
             || xattr_lba == Some(node.indirect_extent_block)
         {
@@ -720,6 +831,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
 
         if (node.size_bytes as u64) > capacity_bytes {
+            return Err(FsError::Corrupt);
+        }
+        if node.kind == NODE_KIND_DIR
+            && (node.child_count as u64) > (total_blocks as u64).saturating_mul(DIRENT_SLOTS_PER_BLOCK as u64)
+        {
             return Err(FsError::Corrupt);
         }
 
@@ -805,10 +921,8 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if name.is_empty() || name.len() > NAME_MAX {
             return Err(FsError::NameTooLong);
         }
-        for &b in name {
-            if b == 0 || b == b'/' || b == b':' {
-                return Err(FsError::Invalid);
-            }
+        if !is_valid_dirent_name(name) {
+            return Err(FsError::Invalid);
         }
         Ok(())
     }

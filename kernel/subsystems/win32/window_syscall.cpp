@@ -2324,6 +2324,18 @@ void DoWinCaret(arch::TrapFrame* frame)
         return;
     }
     const u64 op = frame->rdi;
+    if (op == 6)
+    {
+        // SetCaretBlinkTime mutates the global desktop caret cadence; gate on
+        // kCapInput before taking CompositorLock (matching DoWinClipSetText /
+        // DoWinBeep).
+        if (!duetos::core::ProcessHasCap(proc, duetos::core::kCapInput))
+        {
+            duetos::core::RecordSandboxDenial(duetos::core::kCapInput);
+            frame->rax = 0;
+            return;
+        }
+    }
     bool ok = true;
     CompositorLock();
     const Caret& cur = WindowCaretGet();
@@ -2425,6 +2437,23 @@ void DoWinCaret(arch::TrapFrame* frame)
         }
         WindowCaretShow(false);
         break;
+    case 5: // GetBlinkTime
+    {
+        const u32 blink_ms = WindowCaretGetBlinkTime();
+        CompositorUnlock();
+        frame->rax = blink_ms;
+        return;
+    }
+    case 6: // SetBlinkTime(msec)
+    {
+        if ((frame->rsi >> 32) != 0u)
+        {
+            ok = false;
+            break;
+        }
+        ok = WindowCaretSetBlinkTime(static_cast<u32>(frame->rsi));
+        break;
+    }
     default:
         ok = false;
         break;

@@ -28,7 +28,11 @@
 
 static inline int gdi32_is_kernel_tag(const void* h, unsigned tag)
 {
+#ifdef _WIN64
+    const unsigned v = (unsigned)(unsigned long long)h;
+#else
     const unsigned v = (unsigned)(unsigned long)h;
+#endif
     return v != 0u && (v & GDI32_KTAG_UPPER_MASK) == 0u && (v & GDI32_KTAG_MASK) == tag;
 }
 
@@ -126,11 +130,16 @@ static inline unsigned gdi32_dib_byte_size(int w, int h, unsigned bpp)
     return stride * (unsigned)rows;
 }
 
-/* Extract width / signed height / bpp from a BITMAPINFOHEADER.
- * Preserves the sign of biHeight (negative = top-down, positive = bottom-up). */
-static inline int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp)
+#define GDI32_BI_RGB 0u
+#define GDI32_BI_BITFIELDS 3u
+#define GDI32_DIB_FMT_RGB565 0x10000u
+
+/* Validate only the 40-byte BITMAPINFOHEADER geometry/bpp/compression without
+ * reading past byte 39. Safe for bare BITMAPINFOHEADER* arguments such as
+ * CreateDIBitmap's `header` when CBM_INIT is unset or `bmi` is NULL. */
+static inline int gdi32_dib_header_geometry(const void* hdr, int* out_w, int* out_h, unsigned* out_bpp)
 {
-    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned char* p = (const unsigned char*)hdr;
     if (!p || !out_w || !out_h || !out_bpp)
         return 0;
     if (gdi32_rd32(p) < 40u)
@@ -138,12 +147,68 @@ static inline int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsig
     const int w = (int)gdi32_rd32(p + 4);
     const int h = (int)gdi32_rd32(p + 8);
     const unsigned bpp = gdi32_rd16(p + 14);
+    const unsigned comp = gdi32_rd32(p + 16);
     if (gdi32_dib_byte_size(w, h, bpp) == 0u)
         return 0;
+    if (comp == GDI32_BI_RGB)
+    {
+        /* 16/24/32bpp validated by gdi32_dib_byte_size above. */
+    }
+    else if (comp == GDI32_BI_BITFIELDS)
+    {
+        if (bpp != 16u)
+            return 0;
+    }
+    else
+    {
+        return 0;
+    }
     *out_w = w;
     *out_h = h;
     *out_bpp = bpp;
     return 1;
+}
+
+/* Extract width / signed height / bpp / format-flags from a BITMAPINFO.
+ * Preserves the sign of biHeight (negative = top-down, positive = bottom-up).
+ * Accepts BI_RGB (16/24/32bpp) and 16bpp BI_BITFIELDS with {0xF800, 0x07E0,
+ * 0x001F} (RGB565) or {0x7C00, 0x03E0, 0x001F} (RGB555); fails closed on any
+ * other compression or arbitrary bitfields mask. */
+static inline int gdi32_dib_header_ex(const void* bi, int* out_w, int* out_h, unsigned* out_bpp, unsigned* out_flags)
+{
+    int w = 0;
+    int h = 0;
+    unsigned bpp = 0u;
+    unsigned flags = 0u;
+    if (!gdi32_dib_header_geometry(bi, &w, &h, &bpp))
+        return 0;
+    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned comp = gdi32_rd32(p + 16);
+    if (comp == GDI32_BI_BITFIELDS)
+    {
+        const unsigned rm = gdi32_rd32(p + 40);
+        const unsigned gm = gdi32_rd32(p + 44);
+        const unsigned bm = gdi32_rd32(p + 48);
+        if (rm == 0xF800u && gm == 0x07E0u && bm == 0x001Fu)
+            flags = GDI32_DIB_FMT_RGB565;
+        else if (rm == 0x7C00u && gm == 0x03E0u && bm == 0x001Fu)
+            flags = 0u;
+        else
+            return 0;
+    }
+    *out_w = w;
+    *out_h = h;
+    *out_bpp = bpp;
+    if (out_flags)
+        *out_flags = flags;
+    return 1;
+}
+
+/* Backwards-compatible wrapper for callers that only need geometry + bpp. */
+static inline int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp)
+{
+    unsigned ignored_flags = 0u;
+    return gdi32_dib_header_ex(bi, out_w, out_h, out_bpp, &ignored_flags);
 }
 
 #endif /* DUETOS_GDI32_32_DIB_H */

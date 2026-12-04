@@ -1898,6 +1898,34 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
   and `dinput8` `IDirectInputEffect` force-feedback (retiring 3 GAPs;
   `tests/host/test_hid_rumble_ffb.cpp`, `xinput_smoke`).
 
+### Wave 6 — DuetFS separate dirents & multi-block dirs, TLS 1.2 ECDHE + compressed EC, MLFQ behavioral aging, and Win32 RegNotify/Caret/DIB 5-6-5 (2026-12-04)
+
+- **DuetFS separate dirent table & multi-block directories:** Added CRC-checked
+  `DDIR` named dirent blocks (56 × 72-byte slots per 4 KiB block across inline
+  + indirect extents = up to 29,008 entries/dir) decoupling hard-link names
+  from `Node::name`, POSIX `rename` / `duetfs_rename`, transparent CoW upgrade
+  of legacy `[u32]` dirs, and full `fsck`/snapshot/journal coverage
+  (`dirent_tests.rs`, 76/76 `duetfs` Rust tests), closing all remaining DuetFS
+  roadmap follow-ups.
+- **Compressed EC points & TLS 1.2 ECDHE (X25519):** Added SEC1 `0x02`/`0x03`
+  compressed P-256 / P-384 decompression in `kernel/net/ec.cpp` (retiring
+  `ec.cpp:415` GAP) and full TLS 1.2 `0xC02B` (ECDHE-ECDSA) + `0xC02F`
+  (ECDHE-RSA) over X25519 with Rust `duetos_tls_parse_server_key_exchange`
+  (87/87 `tls_rust` tests, `fuzz_tls` selectors 10–11, `test_tls12_ecdhe.cpp`),
+  retiring `tls.cpp:615` GAP and unblocking ECDSA-leaf TLS 1.2 servers.
+- **Scheduler `T8-01-followon` MLFQ behavioral aging & decay:** Added
+  `kernel/sched/mlfq_policy.h` + `sched.cpp` wiring for CPU-bound decay
+  (`kBandDemoteTicks = {2, 4, 6, 0}`), yield non-gaming, voluntary-wake
+  interactive boost, and bounded O(1) per-CPU starvation aging
+  (`[mlfq-aging-selftest] PASS`, `tests/host/test_mlfq_aging.cpp`).
+- **Win32 RegNotifyChangeKeyValue, CaretBlinkTime & GDI DIB 5-6-5:** Added
+  kernel-backed `SYS_REGISTRY` `kOpNotifyChangeKey = 12` (async `KEvent` + sync
+  wait, subtree/filter matcher `registry_watch.h`, process-exit & close-handle
+  teardown, retiring `advapi32.c:797` STUB), `SYS_WIN_CARET` ops 5–6 synced
+  across 64-bit `user32` & 32-bit `user32_32` (retiring `user32_32_misc.c:473`
+  STUB), and 16bpp `BI_BITFIELDS` R5-G6-B5 DIB unpack/pack across `gdi_dib`,
+  `gdi32`, and `gdi32_32` (retiring `gdi_dib.cpp:96` GAP; `test_win32_wave6.cpp`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

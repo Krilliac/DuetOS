@@ -83,6 +83,9 @@ inline constexpr u32 kMaxInlineExtents = 8;
 inline constexpr u32 kIndirectExtentMagic = 0x54584544u; // "DEXT" little-endian
 inline constexpr u32 kMaxIndirectExtents = 510;
 inline constexpr u32 kMaxTotalExtents = kMaxInlineExtents + kMaxIndirectExtents;
+inline constexpr u32 kDirentBlockMagic = 0x52494444u; // "DDIR" little-endian
+inline constexpr u32 kDirentSlotsPerBlock = 56;
+inline constexpr u32 kDirMaxChildren = kMaxTotalExtents * kDirentSlotsPerBlock;
 inline constexpr u32 kSymlinkTargetMax = 1024;
 
 // ----------------------------------------------------------------
@@ -260,11 +263,15 @@ extern "C"
     /// node isn't a symlink.
     u32 duetfs_readlink(const Device* dev, u32 node_id, void* dst, usize dst_max, usize* out_copied);
 
-    /// Create a hard link at `new_path` to the inode at
-    /// `existing_path`. v3 caveat: the new dirent shares the
-    /// target's existing name (its last component MUST equal
-    /// the target's name); a separate dirent table lands later.
+    /// Create a hard link at `new_path` to the inode at `existing_path`.
+    /// Stores an independent dirent name in the target directory without
+    /// mutating the inode's `name` field.
     u32 duetfs_link(const Device* dev, const u8* existing_path, usize existing_max, const u8* new_path, usize new_max);
+
+    /// Rename / move `old_path` to `new_path` (same-dir or cross-dir).
+    /// Updates only the moved dirent without mutating sibling hard links'
+    /// names; follows POSIX replacement rules when `new_path` exists.
+    u32 duetfs_rename(const Device* dev, const u8* old_path, usize old_max, const u8* new_path, usize new_max);
 
     /// Read a raw 4096-byte block at `lba` from the device. Bypasses
     /// the FS layer — used by the journal self-test to verify

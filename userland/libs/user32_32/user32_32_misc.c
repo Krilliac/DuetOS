@@ -461,19 +461,14 @@ __declspec(dllexport) BOOL __stdcall HideCaret(HWND h)
     return user32_caret_op(4, 0, 0, 0);
 }
 
-/* The caret blink rate is a fixed compositor property; there is no
- * per-process setting to read back or change. */
 __declspec(dllexport) UINT __stdcall GetCaretBlinkTime(void)
 {
-    return 500;
+    return (UINT)duet_syscall4(SYS_WIN_CARET, 5u, 0u, 0u, 0u);
 }
 
 __declspec(dllexport) BOOL __stdcall SetCaretBlinkTime(UINT msec)
 {
-    // STUB: the compositor's blink period is fixed; the request is
-    // accepted and discarded.
-    (void)msec;
-    return 1;
+    return user32_caret_op(6u, msec, 0u, 0u);
 }
 
 /* ------------------------------------------------------------------

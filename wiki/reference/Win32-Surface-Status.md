@@ -1174,10 +1174,13 @@ requested UTF-16LE BOM and zero-high-byte heuristics, sampling at most 64 pairs.
   NULL ACL. Deliberately the loud answer: a caller that checks the
   return value learns its ACL was not built, rather than attaching
   an empty ACL it believes carries its entries.
-- `RegNotifyChangeKeyValue` — STUB. Returns
-  `ERROR_INVALID_FUNCTION`; there is no registry change-
-  notification channel, so signalling `hEvent` is impossible and
-  reporting success would strand the caller waiting forever.
+- `RegNotifyChangeKeyValue` — REAL. Wired to `SYS_REGISTRY`
+  `kOpNotifyChangeKey` (`12`), supporting both asynchronous `KEvent`
+  signalling (`fAsynchronous = TRUE`) and synchronous waiting
+  (`fAsynchronous = FALSE`), `bWatchSubtree`, and
+  `REG_NOTIFY_CHANGE_NAME` / `ATTRIBUTES` / `LAST_SET` / `SECURITY`
+  filters; pending watches are cancelled and signalled on key close or
+  process exit (`tests/host/test_win32_wave6.cpp`).
 
 **Thunked imports (auto-generated from `kernel/subsystems/win32/thunks_table.inc`):**
 
@@ -1750,7 +1753,10 @@ WinDbg client API, `SymLoadModuleEx`.
   returns zero.
 - Caret: `CreateCaret`, `DestroyCaret`,
   `ShowCaret`, `HideCaret`, `SetCaretPos`,
-  `SetCaretBlinkTime`, `GetCaretBlinkTime`
+  `SetCaretBlinkTime`, `GetCaretBlinkTime` (kernel-backed via
+  `SYS_WIN_CARET` ops 0–6 across both 64-bit `user32` and 32-bit
+  `user32_32`, with compositor blink cadence clamping and `INFINITE`
+  solid-caret support)
 - Multimon: `EnumDisplayMonitors`, `MonitorFromWindow`,
   `MonitorFromPoint`, `GetMonitorInfoW`,
   `EnumDisplayDevicesW`, `EnumDisplaySettingsW`
@@ -2081,8 +2087,10 @@ Only glyph foreground pixels are drawn, preserving the window contents between s
 
 **STUB / GAP:**
 - DIB depths: 16 / 24 / 32bpp only. Palettised (<= 8bpp) DIBs are
-  refused rather than mis-rendered — GAP. 16bpp is read as
-  X1-R5-G5-B5; `BI_BITFIELDS` 5-6-5 is not parsed — GAP.
+  refused rather than mis-rendered — GAP. 16bpp supports both
+  `BI_RGB` X1-R5-G5-B5 and `BI_BITFIELDS` R5-G6-B5 (`0xF800` /
+  `0x07E0` / `0x001F`); arbitrary non-555/565 bitfield masks fail
+  closed.
 - `SetDIBits` / `GetDIBits` transfer whole images only; a partial
   scanline band (`start != 0`, or `scans` short of the height) is
   refused — GAP.

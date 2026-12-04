@@ -18,7 +18,9 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/bigint.h"
 #include "crypto/rsa.h"
+#include "crypto/sha256.h"
 #include "crypto/wipe.h"
+#include "crypto/x25519.h"
 #include "crypto/x509.h"
 #include "debug/probes.h"
 #include "log/klog.h"
@@ -397,6 +399,7 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
         KLOG_WARN("net/tls-sock", "handshake: ClientHello record build failed");
         return HandshakeFail(s, "ClientHello record build failed");
     }
+    ConnectionSetEcdheKey(&s->conn, x25519_private);
     s->conn.cert_verify_cb = VerifyCertificateBody;
     s->conn.cert_verify_ctx = &verify_ctx;
     if (transport.write(transport.ctx, out, ch_len) != static_cast<i64>(ch_len))
@@ -578,7 +581,7 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
         return true;
     }
 
-    // ---- TLS 1.2 (RSA key exchange) ----
+    // ---- TLS 1.2 (ECDHE-ECDSA / ECDHE-RSA / RSA) ----
     // The TLS 1.3 context is unused from here; scrub it immediately.
     Tls13ClientWipe(c13);
 
@@ -653,8 +656,11 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     }
     s->conn.cert_verify_cb = nullptr;
     s->conn.cert_verify_ctx = nullptr;
-    // The pre-master secret is spent once the master secret exists.
+    // The pre-master secret and ephemeral X25519 private key are spent once
+    // the master secret exists.
     crypto::VolatileZero(s->conn.pre_master_secret, sizeof(s->conn.pre_master_secret));
+    crypto::VolatileZero(s->conn.client_x25519_priv, sizeof(s->conn.client_x25519_priv));
+    s->conn.client_x25519_priv_set = false;
     s->version = kVersionTls12;
     return true;
 }
@@ -1031,6 +1037,118 @@ constexpr u8 kServerCertDer[] = {
     0xf5, 0x2d, 0x62, 0xa0, 0xde, 0x65, 0x18, 0x09, 0xfe, 0x2b, 0xcd, 0x8c, 0xce, 0x3b, 0xef, 0x68, 0x31, 0xb0, 0x44,
     0x6d, 0x64, 0x66, 0x4c, 0x6e, 0xf1, 0x02, 0x85, 0x2c, 0xfb, 0x2b, 0xb2, 0xf6, 0xd7, 0x46, 0xc2, 0x3a};
 
+// Throwaway P-256 test certificate + private scalar + fixed test nonce for the
+// loopback ECDHE-ECDSA (0xC02B) self-test. Test-only material — never used on
+// real connections.
+constexpr u8 kLoopbackEcCertDer[] = {
+    0x30, 0x82, 0x01, 0x3e, 0x30, 0x81, 0xe6, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x04, 0x01, 0x23, 0x45, 0x67, 0x30,
+    0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30, 0x1f, 0x31, 0x1d, 0x30, 0x1b, 0x06, 0x03,
+    0x55, 0x04, 0x03, 0x0c, 0x14, 0x74, 0x6c, 0x73, 0x31, 0x33, 0x2d, 0x65, 0x63, 0x2e, 0x64, 0x75, 0x65, 0x74, 0x6f,
+    0x73, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x1e, 0x17, 0x0d, 0x32, 0x36, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30,
+    0x30, 0x30, 0x30, 0x5a, 0x17, 0x0d, 0x34, 0x36, 0x30, 0x31, 0x30, 0x31, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x5a,
+    0x30, 0x1f, 0x31, 0x1d, 0x30, 0x1b, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x14, 0x74, 0x6c, 0x73, 0x31, 0x33, 0x2d,
+    0x65, 0x63, 0x2e, 0x64, 0x75, 0x65, 0x74, 0x6f, 0x73, 0x2e, 0x74, 0x65, 0x73, 0x74, 0x30, 0x59, 0x30, 0x13, 0x06,
+    0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03,
+    0x42, 0x00, 0x04, 0x94, 0xf3, 0x45, 0xf3, 0xd3, 0x6d, 0xca, 0xda, 0x73, 0x5f, 0x82, 0x0d, 0x22, 0x59, 0x6d, 0xf5,
+    0x64, 0xa6, 0x26, 0x82, 0xc6, 0x29, 0xb9, 0xfa, 0x0d, 0xb9, 0x02, 0xbf, 0x8b, 0x9c, 0x72, 0x04, 0x42, 0xb3, 0x45,
+    0xbe, 0xb2, 0xc5, 0xc6, 0x66, 0x53, 0x3a, 0x05, 0xdf, 0x28, 0x9c, 0xbc, 0x13, 0x0e, 0x1f, 0xe8, 0x15, 0x3a, 0xd8,
+    0x89, 0x5c, 0x46, 0x5d, 0x66, 0xe1, 0xb3, 0x3d, 0x46, 0x0c, 0xa3, 0x10, 0x30, 0x0e, 0x30, 0x0c, 0x06, 0x03, 0x55,
+    0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x02, 0x30, 0x00, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04,
+    0x03, 0x02, 0x03, 0x47, 0x00, 0x30, 0x44, 0x02, 0x20, 0x2e, 0x5d, 0xfd, 0xaa, 0x26, 0x4d, 0x7a, 0xaf, 0xd8, 0xad,
+    0xe9, 0xbc, 0xcc, 0x5b, 0x0d, 0x45, 0x38, 0x8a, 0x93, 0x69, 0x83, 0xad, 0xdb, 0x4e, 0xd4, 0xa7, 0xda, 0xae, 0x66,
+    0xf1, 0x14, 0x44, 0x02, 0x20, 0x25, 0x4d, 0xa2, 0x9f, 0xd0, 0x14, 0x3e, 0x1e, 0xbf, 0x77, 0x3b, 0xc9, 0xd5, 0xb3,
+    0x72, 0xbe, 0x5b, 0x8e, 0x6f, 0x86, 0x9e, 0x38, 0xb2, 0x1b, 0x4f, 0xaa, 0xe1, 0xad, 0x22, 0x42, 0xb8, 0x78};
+constexpr u8 kLoopbackEcPriv[32] = {0x82, 0xfb, 0x38, 0x09, 0x96, 0xfb, 0xb9, 0xb7, 0x47, 0x4d, 0xfe,
+                                    0x3b, 0x50, 0x7b, 0xed, 0x26, 0x39, 0x7e, 0x51, 0xa8, 0x06, 0x5f,
+                                    0xe5, 0x94, 0x3f, 0x8f, 0xc1, 0x70, 0xef, 0x96, 0x3a, 0xb3};
+constexpr u8 kLoopbackEcNonceR[32] = {0x9a, 0xd0, 0x5e, 0xb8, 0x07, 0xc2, 0x4c, 0xc7, 0xf5, 0xba, 0x50,
+                                      0x4a, 0x6f, 0x49, 0xa9, 0x9a, 0x3c, 0x43, 0xe1, 0xd0, 0xb0, 0xd9,
+                                      0x51, 0xe3, 0xd2, 0xc9, 0xf1, 0xb5, 0xc2, 0x3a, 0x03, 0x33};
+constexpr u8 kLoopbackEcNonceKInv[32] = {0xbe, 0xff, 0xd3, 0x71, 0x94, 0x02, 0xed, 0xee, 0x7f, 0x54, 0x00,
+                                         0x0a, 0x6d, 0x39, 0x42, 0x6b, 0x53, 0x4a, 0x56, 0x46, 0xa9, 0xcf,
+                                         0xed, 0x10, 0x9b, 0xbb, 0xd2, 0x3f, 0x26, 0xe0, 0x17, 0x61};
+constexpr u8 kLoopbackEcOrder[32] = {0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff,
+                                     0xff, 0xff, 0xff, 0xff, 0xff, 0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17,
+                                     0x9e, 0x84, 0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51};
+
+// DER-encode an unsigned 32-byte big-endian integer into `dst`. Returns length.
+u32 LoopbackDerInt(const u8 be[32], u8* dst)
+{
+    u32 start = 0;
+    while (start < 31 && be[start] == 0)
+        ++start;
+    const u32 n = 32 - start;
+    const bool need_zero = (be[start] & 0x80) != 0;
+    u32 o = 0;
+    dst[o++] = 0x02;
+    dst[o++] = static_cast<u8>(n + (need_zero ? 1u : 0u));
+    if (need_zero)
+        dst[o++] = 0x00;
+    for (u32 i = 0; i < n; ++i)
+        dst[o++] = be[start + i];
+    return o;
+}
+
+// Fixed-nonce P-256 ECDSA sign for loopback test-only use. Returns DER length.
+u32 LoopbackEcdsaSign(const u8 digest[32], u8* dst, u32 cap)
+{
+    if (cap < 80)
+        return 0;
+    crypto::BigInt n{}, r{}, d{}, kinv{}, e{}, t{}, t2{}, s{};
+    crypto::BigIntFromBytesBE(&n, kLoopbackEcOrder, 32);
+    crypto::BigIntFromBytesBE(&r, kLoopbackEcNonceR, 32);
+    crypto::BigIntFromBytesBE(&d, kLoopbackEcPriv, 32);
+    crypto::BigIntFromBytesBE(&kinv, kLoopbackEcNonceKInv, 32);
+    crypto::BigIntFromBytesBE(&e, digest, 32);
+    crypto::BigIntMod(&e, e, n);
+    crypto::BigIntMul(&t, r, d);
+    crypto::BigIntAdd(&t2, t, e);
+    crypto::BigIntMod(&t2, t2, n);
+    crypto::BigIntMul(&t, kinv, t2);
+    crypto::BigIntMod(&s, t, n);
+    u8 sb[32];
+    crypto::BigIntToBytesBE(s, sb, 32);
+    u8 ri[36];
+    u8 si[36];
+    const u32 rlen = LoopbackDerInt(kLoopbackEcNonceR, ri);
+    const u32 slen = LoopbackDerInt(sb, si);
+    u32 o = 0;
+    dst[o++] = 0x30;
+    dst[o++] = static_cast<u8>(rlen + slen);
+    for (u32 i = 0; i < rlen; ++i)
+        dst[o++] = ri[i];
+    for (u32 i = 0; i < slen; ++i)
+        dst[o++] = si[i];
+    return o;
+}
+
+// RSA-512 PKCS#1 v1.5 SHA-256 sign for loopback test-only use. Returns 64.
+u32 LoopbackRsaPkcs1Sign(const crypto::BigInt& n, const crypto::BigInt& d, const u8 digest[32], u8* dst, u32 cap)
+{
+    constexpr u32 kModBytes = sizeof(kServerModulus);
+    if (cap < kModBytes)
+        return 0;
+    // EM = 0x00 || 0x01 || PS(0xFF * 10) || 0x00 || prefix(19) || digest(32)
+    u8 em[kModBytes];
+    const u32 t_len = crypto::kPkcs1Sha256DigestPrefixLen + 32u;
+    const u32 ps_len = kModBytes - 3u - t_len;
+    u32 o = 0;
+    em[o++] = 0x00;
+    em[o++] = 0x01;
+    for (u32 i = 0; i < ps_len; ++i)
+        em[o++] = 0xFF;
+    em[o++] = 0x00;
+    for (u32 i = 0; i < crypto::kPkcs1Sha256DigestPrefixLen; ++i)
+        em[o++] = crypto::kPkcs1Sha256DigestPrefix[i];
+    for (u32 i = 0; i < 32u; ++i)
+        em[o++] = digest[i];
+    crypto::BigInt m{}, s{};
+    crypto::BigIntFromBytesBE(&m, em, kModBytes);
+    crypto::BigIntModExp(&s, m, d, n);
+    crypto::BigIntToBytesBE(s, dst, kModBytes);
+    return kModBytes;
+}
+
 void EmitFail(const char* label)
 {
     arch::SerialWrite("[tls-socket-selftest] FAIL (");
@@ -1047,8 +1165,12 @@ void EmitFail(const char* label)
 struct LoopbackServer
 {
     Transcript transcript;
+    u16 cipher;
+    bool tamper_ske_sig;
     u8 server_random[kServerRandomBytes];
     u8 client_random[kClientRandomBytes];
+    u8 x25519_priv[kX25519KeyBytes];
+    u8 x25519_pub[kX25519KeyBytes];
     u8 master_secret[kMasterSecretBytes];
     u8 client_key[kAesGcmKeyBytes];
     u8 server_key[kAesGcmKeyBytes];
@@ -1064,11 +1186,16 @@ struct LoopbackServer
     const char* err;
 };
 
-void ServerInit(LoopbackServer* sv)
+void ServerInit(LoopbackServer* sv, u16 cipher = kCipherTlsRsaAes128GcmSha256, bool tamper_ske_sig = false)
 {
     TranscriptInit(&sv->transcript);
+    sv->cipher = cipher;
+    sv->tamper_ske_sig = tamper_ske_sig;
     for (u32 i = 0; i < kServerRandomBytes; ++i)
         sv->server_random[i] = static_cast<u8>(0xA0 + i);
+    for (u32 i = 0; i < kX25519KeyBytes; ++i)
+        sv->x25519_priv[i] = static_cast<u8>(0x55 + i);
+    crypto::X25519Base(sv->x25519_pub, sv->x25519_priv);
     sv->out_len = 0;
     sv->out_consumed = 0;
     sv->flight = 0;
@@ -1140,7 +1267,7 @@ bool ServerHandleClientHello(LoopbackServer* sv, const u8* rec, u32 rec_len)
         sv->client_random[i] = hv.body[2 + i];
 
     // ServerHello body (38 bytes): version || random || sid_len(0) ||
-    // cipher(0x009C) || compression(0).
+    // cipher || compression(0).
     u8 sh_body[2 + kServerRandomBytes + 1 + 2 + 1];
     u32 o = 0;
     sh_body[o++] = 0x03;
@@ -1148,14 +1275,18 @@ bool ServerHandleClientHello(LoopbackServer* sv, const u8* rec, u32 rec_len)
     for (u32 i = 0; i < kServerRandomBytes; ++i)
         sh_body[o++] = sv->server_random[i];
     sh_body[o++] = 0x00; // session_id length
-    sh_body[o++] = 0x00; // cipher hi
-    sh_body[o++] = 0x9C; // cipher lo
+    sh_body[o++] = static_cast<u8>((sv->cipher >> 8) & 0xFF);
+    sh_body[o++] = static_cast<u8>(sv->cipher & 0xFF);
     sh_body[o++] = 0x00; // compression
     const u32 sh_body_len = o;
 
     // Certificate body: 3-byte list_len || 3-byte cert_len || DER.
+    const bool use_ec_cert = (sv->cipher == kCipherTlsEcdheEcdsaAes128GcmSha256);
+    const u8* cert_der = use_ec_cert ? kLoopbackEcCertDer : kServerCertDer;
+    const u32 cert_len =
+        use_ec_cert ? static_cast<u32>(sizeof(kLoopbackEcCertDer)) : static_cast<u32>(sizeof(kServerCertDer));
+    static_assert(sizeof(kLoopbackEcCertDer) <= sizeof(kServerCertDer), "cert_body buffer sizing");
     u8 cert_body[16 + sizeof(kServerCertDer)];
-    const u32 cert_len = static_cast<u32>(sizeof(kServerCertDer));
     const u32 list_len = 3 + cert_len;
     cert_body[0] = static_cast<u8>((list_len >> 16) & 0xFF);
     cert_body[1] = static_cast<u8>((list_len >> 8) & 0xFF);
@@ -1164,8 +1295,56 @@ bool ServerHandleClientHello(LoopbackServer* sv, const u8* rec, u32 rec_len)
     cert_body[4] = static_cast<u8>((cert_len >> 8) & 0xFF);
     cert_body[5] = static_cast<u8>(cert_len & 0xFF);
     for (u32 i = 0; i < cert_len; ++i)
-        cert_body[6 + i] = kServerCertDer[i];
+        cert_body[6 + i] = cert_der[i];
     const u32 cert_body_len = 6 + cert_len;
+
+    // Optional ServerKeyExchange body for ECDHE suites (0xC02B / 0xC02F).
+    u8 ske_body[36 + 4 + 96];
+    u32 ske_body_len = 0;
+    if (IsEcdheCipher(sv->cipher))
+    {
+        ske_body[0] = 0x03; // named_curve
+        ske_body[1] = 0x00;
+        ske_body[2] = 0x1D; // x25519
+        ske_body[3] = static_cast<u8>(kX25519KeyBytes);
+        for (u32 i = 0; i < kX25519KeyBytes; ++i)
+            ske_body[4 + i] = sv->x25519_pub[i];
+        u8 to_sign[kClientRandomBytes + kServerRandomBytes + 36];
+        u32 so = 0;
+        for (u32 i = 0; i < kClientRandomBytes; ++i)
+            to_sign[so++] = sv->client_random[i];
+        for (u32 i = 0; i < kServerRandomBytes; ++i)
+            to_sign[so++] = sv->server_random[i];
+        for (u32 i = 0; i < 36; ++i)
+            to_sign[so++] = ske_body[i];
+        u8 digest[32];
+        crypto::Sha256Hash(to_sign, so, digest);
+
+        u8 sig[96];
+        u32 sig_len = 0;
+        u16 scheme = 0;
+        if (use_ec_cert)
+        {
+            scheme = kSigSchemeEcdsaSecp256r1Sha256;
+            sig_len = LoopbackEcdsaSign(digest, sig, sizeof(sig));
+        }
+        else
+        {
+            scheme = kSigSchemeRsaPkcs1Sha256;
+            sig_len = LoopbackRsaPkcs1Sign(sv->n, sv->d, digest, sig, sizeof(sig));
+        }
+        if (sig_len == 0)
+            return false;
+        if (sv->tamper_ske_sig)
+            sig[sig_len / 2] ^= 0x01;
+        ske_body[36] = static_cast<u8>((scheme >> 8) & 0xFF);
+        ske_body[37] = static_cast<u8>(scheme & 0xFF);
+        ske_body[38] = static_cast<u8>((sig_len >> 8) & 0xFF);
+        ske_body[39] = static_cast<u8>(sig_len & 0xFF);
+        for (u32 i = 0; i < sig_len; ++i)
+            ske_body[40 + i] = sig[i];
+        ske_body_len = 40 + sig_len;
+    }
 
     // Mix each server handshake message (header+body) into the
     // transcript exactly as the client's ConsumeServerHandshakes does.
@@ -1181,19 +1360,10 @@ bool ServerHandleClientHello(LoopbackServer* sv, const u8* rec, u32 rec_len)
     };
     mixHs(kHandshakeServerHello, sh_body, sh_body_len);
     mixHs(kHandshakeCertificate, cert_body, cert_body_len);
+    if (ske_body_len > 0)
+        mixHs(kHandshakeServerKeyExchange, ske_body, ske_body_len);
     mixHs(kHandshakeServerHelloDone, nullptr, 0);
 
-    // Emit the first server flight as ONE coalesced handshake record:
-    // [ServerHello | Certificate | ServerHelloDone] concatenated inside
-    // a single TLS record payload. Real TLS servers commonly pack the
-    // whole flight into one record, and the client's ConnectionFeed
-    // completes its SentClientHello -> RecvServerHelloBundle transition
-    // off server_cert_seen, which only mixes the trailing
-    // ServerHelloDone into the transcript when it rides in the SAME
-    // record as the Certificate. Emitting three separate records here
-    // (the previous behaviour) dropped the SHD from the client's
-    // transcript, diverging it from the server's and breaking the
-    // Finished verify. One record mirrors the production happy path.
     auto appendHs = [&](u8 type, const u8* body, u32 blen, u8* dst, u32 dst_off) -> u32
     {
         dst[dst_off + 0] = type;
@@ -1204,11 +1374,13 @@ bool ServerHandleClientHello(LoopbackServer* sv, const u8* rec, u32 rec_len)
             dst[dst_off + 4 + i] = body[i];
         return 4 + blen;
     };
-    // Bound: 3 handshake headers + ServerHello body + Certificate body.
-    u8 flight[3 * 4 + sizeof(sh_body) + sizeof(cert_body)];
+    // Bound: 4 handshake headers + SH + Cert + SKE.
+    u8 flight[4 * 4 + sizeof(sh_body) + sizeof(cert_body) + sizeof(ske_body)];
     u32 hs_len = 0;
     hs_len += appendHs(kHandshakeServerHello, sh_body, sh_body_len, flight, hs_len);
     hs_len += appendHs(kHandshakeCertificate, cert_body, cert_body_len, flight, hs_len);
+    if (ske_body_len > 0)
+        hs_len += appendHs(kHandshakeServerKeyExchange, ske_body, ske_body_len, flight, hs_len);
     hs_len += appendHs(kHandshakeServerHelloDone, nullptr, 0, flight, hs_len);
     const u32 off = TlsWrapRecord(kContentHandshake, flight, hs_len, sv->out, sizeof(sv->out));
     sv->out_len = off;
@@ -1230,15 +1402,26 @@ bool ServerHandleClientKeyAndFinish(LoopbackServer* sv, const u8* buf, u32 len)
     if (!TlsPeekHandshake(cke_rv.payload, cke_rv.length, &cke_hv) || cke_hv.type != kHandshakeClientKeyExchange)
         return false;
 
-    u8 pms[kPreMasterSecretBytes];
-    if (!ServerRecoverPms(sv, cke_hv.body, cke_hv.length, pms))
-        return false;
-
-    // Mix the CKE handshake message (header+body) into the transcript.
-    TranscriptUpdate(&sv->transcript, cke_rv.payload, cke_rv.length);
-
-    // Derive master_secret + key_block (same call order as the client).
-    TlsMasterSecret(pms, sv->client_random, sv->server_random, sv->master_secret);
+    if (IsEcdheCipher(sv->cipher))
+    {
+        if (cke_hv.length != 1u + kX25519KeyBytes || cke_hv.body[0] != kX25519KeyBytes)
+            return false;
+        u8 shared_pms[kX25519KeyBytes];
+        crypto::X25519(shared_pms, sv->x25519_priv, cke_hv.body + 1);
+        TranscriptUpdate(&sv->transcript, cke_rv.payload, cke_rv.length);
+        TlsMasterSecretEx(shared_pms, sizeof(shared_pms), sv->client_random, sv->server_random, sv->master_secret);
+        crypto::VolatileZero(shared_pms, sizeof(shared_pms));
+    }
+    else
+    {
+        u8 pms[kPreMasterSecretBytes];
+        if (!ServerRecoverPms(sv, cke_hv.body, cke_hv.length, pms))
+            return false;
+        // Mix the CKE handshake message (header+body) into the transcript.
+        TranscriptUpdate(&sv->transcript, cke_rv.payload, cke_rv.length);
+        // Derive master_secret + key_block (same call order as the client).
+        TlsMasterSecret(pms, sv->client_random, sv->server_random, sv->master_secret);
+    }
     u8 kb[kKeyBlockBytes];
     TlsKeyBlock(sv->master_secret, sv->server_random, sv->client_random, kb);
     u32 o = 0;
@@ -1572,8 +1755,58 @@ void TlsSocketSelfTest()
         }
     }
 
-    arch::SerialWrite(
-        "[tls-socket-selftest] PASS (loopback handshake established + app-data round-trip both ways + chain-parse)\n");
+    // 5. TLS 1.2 ECDHE-ECDSA (0xC02B) + ECDHE-RSA (0xC02F) loopback handshakes:
+    //    both establish + round-trip encrypted app-data both ways, and forged
+    //    ServerKeyExchange signatures fail closed before sending CKE.
+    const u16 ecdhe_suites[2] = {kCipherTlsEcdheEcdsaAes128GcmSha256, kCipherTlsEcdheRsaAes128GcmSha256};
+    for (u32 si = 0; si < 2; ++si)
+    {
+        const u16 suite = ecdhe_suites[si];
+        // 5a. Valid ECDHE handshake + bidirectional app-data round-trip.
+        ServerInit(&sv, suite, /*tamper_ske_sig=*/false);
+        SeedHandshakeMaterial(client_random, pms);
+        if (!TlsSocketHandshake(&client, t, "", client_random, pms) || !ConnectionIsEstablished(&client.conn) ||
+            sv.failed || client.conn.negotiated_cipher != suite)
+        {
+            EmitFail(si == 0 ? "ecdhe-ecdsa-handshake" : "ecdhe-rsa-handshake");
+            return;
+        }
+        const u8 msg_c2s[] = {'E', 'C', 'D', 'H', 'E', '-', 'C', '2', 'S'};
+        const u32 c2s_n = ConnectionEncryptApp(&client.conn, msg_c2s, sizeof(msg_c2s), rec, sizeof(rec));
+        u8 pt[256];
+        u32 pt_len = 0;
+        u8 ctype = 0;
+        if (c2s_n == 0 ||
+            !TlsDecryptRecord(sv.client_key, sv.client_iv, 1, rec, c2s_n, pt, sizeof(pt), &pt_len, &ctype) ||
+            ctype != kContentApplicationData || pt_len != sizeof(msg_c2s) || !BytesEqual(pt, msg_c2s, pt_len))
+        {
+            EmitFail(si == 0 ? "ecdhe-ecdsa-c2s" : "ecdhe-rsa-c2s");
+            return;
+        }
+        const u8 msg_s2c[] = {'E', 'C', 'D', 'H', 'E', '-', 'S', '2', 'C'};
+        const u32 s2c_n = TlsEncryptRecord(sv.server_key, sv.server_iv, 1, kContentApplicationData, msg_s2c,
+                                           sizeof(msg_s2c), rec, sizeof(rec));
+        if (s2c_n == 0 || !ConnectionDecryptApp(&client.conn, rec, s2c_n, pt, sizeof(pt), &pt_len) ||
+            pt_len != sizeof(msg_s2c) || !BytesEqual(pt, msg_s2c, pt_len))
+        {
+            EmitFail(si == 0 ? "ecdhe-ecdsa-s2c" : "ecdhe-rsa-s2c");
+            return;
+        }
+        TlsSocketClose(&client);
+
+        // 5b. Forged ServerKeyExchange signature must be rejected fail-closed.
+        ServerInit(&sv, suite, /*tamper_ske_sig=*/true);
+        SeedHandshakeMaterial(client_random, pms);
+        if (TlsSocketHandshake(&client, t, "", client_random, pms) || client.conn.state != State::Failed ||
+            sv.flight != 1)
+        {
+            EmitFail(si == 0 ? "ecdhe-ecdsa-forged-ske-accepted" : "ecdhe-rsa-forged-ske-accepted");
+            return;
+        }
+    }
+
+    arch::SerialWrite("[tls-socket-selftest] PASS (loopback RSA+ECDHE-ECDSA+ECDHE-RSA established + app-data both ways "
+                      "+ forged-SKE rejected + chain-parse)\n");
 }
 
 } // namespace duetos::net::tls

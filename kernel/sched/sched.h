@@ -693,7 +693,20 @@ void HybridPlacementSelfTest();
 /// kLowBandEscapeValve-th pop services the lowest non-empty band.
 /// Non-panicking; emits one `[mlfq-preempt-selftest] PASS`/`FAIL` line
 /// (+ a kBootSelftestFail probe on failure) so CI can grep for it.
+/// Also invokes `MlfqAgingSelfTest()` to validate behavioral decay/aging.
 void MlfqPreemptSelfTest();
+
+/// MLFQ behavioral aging & decay acceptance test (T8-01-followon).
+/// Structural (not timing-based): proves both pure `mlfq::MlfqState`
+/// transitions (CPU-bound demotion, yield non-boost, interactive block/sleep
+/// wake boost, starvation wait-time aging, runtime SetPriorityClass snap)
+/// AND scratch-runqueue ordering + aging sweep (`RunqSelectPopBand`,
+/// `RunqUnlinkBandHead`, `AgeRunqueueBandsOn`) so a demoted band-2 CPU hog
+/// lands in band 3 below a freshly-ready band-2 interactive task and later
+/// ages back to band 2 without violating priority-class ceilings.
+/// Non-panicking; emits one `[mlfq-aging-selftest] PASS`/`FAIL` line
+/// (+ a kBootSelftestFail probe on failure).
+void MlfqAgingSelfTest();
 
 /// Boot self-test for OnApTimerTick. Runs the per-CPU tick with
 /// interrupts off and asserts the per-CPU + global tick counters

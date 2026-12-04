@@ -23,11 +23,11 @@
  *     telemetry probes hit during startup.
  *   - NtClose on a registry handle returns the slot to the pool.
  *
- * What's stubbed (kSysNtNotImpl):
- *   - NtCreateKey / NtDeleteKey (no mutable key tree — only
- *     mutable VALUES on existing static keys via NtSetValueKey /
- *     NtDeleteValueKey).
- *   - NtNotifyChangeKey (no-op tier; no change notifications).
+ * What works for change notification:
+ *   - NtNotifyChangeKey / RegNotifyChangeKeyValue (SYS_REGISTRY op=12)
+ *     registers one-shot sync or async (KEvent-signaled) watches on
+ *     open keys or predefined hive roots, firing on key/value mutations,
+ *     key-handle close, and process exit.
  *
  * What works for enumeration:
  *   - NtEnumerateKey walks the static tree's prefix + terminal
@@ -77,6 +77,7 @@ inline constexpr u64 kOpQueryKey = 8;
 inline constexpr u64 kOpEnumerateKey = 9;
 inline constexpr u64 kOpCreateKey = 10;
 inline constexpr u64 kOpDeleteKey = 11;
+inline constexpr u64 kOpNotifyChangeKey = 12;
 
 /// SYS_REGISTRY entry point. Routes by op selector to the matching
 /// handler. Returns NTSTATUS through frame->rax. Per-op argument
@@ -90,6 +91,10 @@ void DoRegistry(arch::TrapFrame* frame);
 /// hits the registry handle range. Returns true on a real release
 /// (slot was in use), false otherwise.
 bool ReleaseHandleForCurrentProcess(u64 handle);
+
+/// Cancel and signal any registry change-notification watches owned by `pid`
+/// and release their held KEvent references. Called from ProcessRelease.
+void ReleaseWatchesForProcess(u64 pid);
 
 /// Compile-time consistency probes for the static tree —
 /// well-known keys can be looked up, value lookups produce the
@@ -117,6 +122,12 @@ void RegistryHiveSave();
 /// path is exercised without touching the operator's hive.
 /// Prints PASS / FAIL / SKIP to COM1.
 void RegistryHiveSelfTest();
+
+/// Post-heap boot self-test for the registry change-notification
+/// watch pool (requires KHeap + ipc::KEventCreate). Exercises exact,
+/// subtree, prefix-collision rejection, close-handle cancellation,
+/// and process-exit teardown without leaking KObject refs.
+void RegistryWatchSelfTest();
 
 /// Read-only introspection accessor for the debug `monitor`
 /// surface (kernel/diag/gdb_monitor). Renders the static key at

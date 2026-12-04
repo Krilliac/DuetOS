@@ -665,9 +665,47 @@ __declspec(dllexport) NTSTATUS NtNotifyChangeDirectoryFileEx(void)
 {
     return (NTSTATUS)0xC0000002;
 }
-__declspec(dllexport) NTSTATUS NtNotifyChangeKey(void)
+typedef struct _NTDLL_NOTIFY_IO_STATUS_BLOCK
 {
-    return (NTSTATUS)0xC0000002;
+    NTSTATUS Status;
+    ULONG _pad;
+    unsigned long long Information;
+} NTDLL_NOTIFY_IO_STATUS_BLOCK;
+
+__declspec(dllexport) NTSTATUS NtNotifyChangeKey(HANDLE KeyHandle, HANDLE Event, void* ApcRoutine, void* ApcContext,
+                                                 void* IoStatusBlock, ULONG CompletionFilter, unsigned char WatchTree,
+                                                 void* Buffer, ULONG BufferSize, unsigned char Asynchronous)
+{
+    (void)ApcRoutine;
+    (void)ApcContext;
+    (void)Buffer;
+    (void)BufferSize;
+    if (KeyHandle == (HANDLE)0)
+        return NTSTATUS_INVALID_HANDLE;
+    if (Asynchronous && Event == (HANDLE)0)
+        return NTSTATUS_INVALID_PARAMETER;
+
+    const long long flags = (WatchTree ? 1LL : 0LL) | (Asynchronous ? 2LL : 0LL);
+    long long status;
+    register long long r10_reg __asm__("r10") = (long long)(unsigned long long)CompletionFilter;
+    register long long r8_reg __asm__("r8") = (long long)(unsigned long long)Event;
+    __asm__ volatile("int $0x80"
+                     : "=a"(status)
+                     : "a"((long long)130), /* SYS_REGISTRY */
+                       "D"((long long)12),  /* kOpNotifyChangeKey */
+                       "S"((long long)(unsigned long long)KeyHandle), "d"(flags), "r"(r10_reg), "r"(r8_reg)
+                     : "memory");
+
+    NTSTATUS nt = (NTSTATUS)(unsigned int)status;
+    if (nt == NTSTATUS_SUCCESS && Asynchronous)
+        nt = (NTSTATUS)0x00000103UL; /* STATUS_PENDING */
+    if (IoStatusBlock != (void*)0)
+    {
+        NTDLL_NOTIFY_IO_STATUS_BLOCK* iosb = (NTDLL_NOTIFY_IO_STATUS_BLOCK*)IoStatusBlock;
+        iosb->Status = nt;
+        iosb->Information = 0ULL;
+    }
+    return nt;
 }
 __declspec(dllexport) NTSTATUS NtNotifyChangeMultipleKeys(void)
 {

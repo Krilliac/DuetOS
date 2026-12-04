@@ -960,13 +960,16 @@ enum SyscallNumber : u64
     SYS_WIN_GET_FOCUS = 98,
 
     // SYS_WIN_CARET — combined caret control.
-    //   rdi = op (0=Create, 1=Destroy, 2=SetPos, 3=Show, 4=Hide)
-    //   rsi = arg1 (Create: width; SetPos: x; Show/Hide: 0)
+    //   rdi = op (0=Create, 1=Destroy, 2=SetPos, 3=Show, 4=Hide,
+    //             5=GetBlinkTime, 6=SetBlinkTime)
+    //   rsi = arg1 (Create: width; SetPos: x; SetBlinkTime: msec [1..0xFFFFFFFF];
+    //               Destroy/Show/Hide/GetBlinkTime: 0)
     //   rdx = arg2 (Create: height; SetPos: y)
     //   r10 = arg3 (Create: HWND owner; else unused)
-    //   rax = 1 on success, 0 on bad op. Backs Win32
-    //         CreateCaret / DestroyCaret / SetCaretPos /
-    //         ShowCaret / HideCaret.
+    //   rax = op 5: blink period in ms (default 500, 0xFFFFFFFF = solid);
+    //         ops 0..4, 6: 1 on success, 0 on bad op / missing kCapInput (op 6) /
+    //         non-owner. Backs Win32 CreateCaret / DestroyCaret / SetCaretPos /
+    //         ShowCaret / HideCaret / GetCaretBlinkTime / SetCaretBlinkTime.
     SYS_WIN_CARET = 99,
 
     // SYS_WIN_BEEP — sound the PC speaker (blocking).
@@ -1202,21 +1205,22 @@ enum SyscallNumber : u64
 
     // SYS_REGISTRY — multiplexed entry point for the kernel-side
     // Win32 registry. Sub-op in rdi (see
-    // duetos::subsystems::win32::registry::kOp*); the rest of the
-    // arg layout is per-op (registry.h documents each op).
+    // duetos::subsystems::win32::registry::kOp*: 1=OpenKey, 2=Close,
+    // 3=QueryValue, 4=SetValue, 5=DeleteValue, 6=FlushKey,
+    // 7=EnumerateValue, 8=QueryKey, 9=EnumerateKey, 10=CreateKey,
+    // 11=DeleteKey, 12=NotifyChangeKey); the rest of the arg layout is
+    // per-op (registry.h documents each op).
     //
-    // Backs ntdll.dll's NtOpenKey / NtQueryValueKey direct
-    // syscalls — the Reg* family in advapi32.dll is unaffected
-    // (advapi32 still serves its own well-known tree without
-    // crossing the syscall boundary). The two trees are kept in
-    // sync by hand, see kernel/subsystems/win32/registry.cpp's
-    // header comment.
+    // Backs both ntdll.dll's Nt*Key syscalls and advapi32.dll's Reg*
+    // family as one kernel-authoritative store (static well-known keys +
+    // dynamic keys + mutable sidecar persisted to REGISTRY.HIV + change-
+    // notification watch table).
     //
     // Returns NTSTATUS in rax (kNtStatusSuccess = 0,
     // STATUS_OBJECT_NAME_NOT_FOUND = 0xC0000034, etc.) — the
     // registry surface is the only kernel syscall today that
     // reports NTSTATUS rather than -errno or 0/1, because every
-    // caller (NtOpenKey, NtQueryValueKey) is bound to that
+    // caller (NtOpenKey, NtQueryValueKey, Reg*) is bound to that
     // contract on the Win32 side.
     SYS_REGISTRY = 130,
 
@@ -2226,7 +2230,10 @@ enum SyscallNumber : u64
     //   rsi = user pointer to the DIB pixel array
     //   rdx = width in pixels
     //   r10 = height; NEGATIVE means top-down, positive bottom-up
-    //   r8  = bits per pixel (16 / 24 / 32 only)
+    //   r8  = bits per pixel (16 / 24 / 32 only) in low 16 bits, optionally
+    //         OR'd with kDibFormatRgb565Flag (0x10000) when bpp == 16 to
+    //         select BI_BITFIELDS R5-G6-B5 instead of BI_RGB X1-R5-G5-B5;
+    //         unknown high bits or flag on non-16bpp fail closed
     //   r9  = size in bytes of the buffer at rsi, per the caller
     //   rax = rows transferred, 0 on refusal
     // Rows are DWORD-padded per the Win32 DIB convention. The r9

@@ -49,9 +49,11 @@ the PE either falls back to "use default" (best case) or refuses to
 run (worst case). The registry exists to make the best case the
 default.
 
-We intentionally **do not** implement the full registry semantics —
-no notification, no transactions, no security descriptors per key.
-That stays explicit in the GAPs list below.
+We intentionally **do not** implement registry transactions (`KTM`) or
+per-key security descriptors. Dynamic subkey creation/deletion and
+one-shot key/subtree change notifications (`RegNotifyChangeKeyValue` /
+`NtNotifyChangeKey`) are implemented in-kernel; remaining limits stay
+explicit in the GAPs list below.
 
 ## Static Well-Known Keys
 
@@ -191,6 +193,9 @@ operation sub-selector. Operations:
 | `QueryKey` | `RegQueryInfoKeyW` |
 | `SetValue` | `RegSetValueExW` |
 | `DeleteValue` | `RegDeleteValueW` |
+| `CreateKey` | `RegCreateKeyExW` |
+| `DeleteKey` | `RegDeleteKeyW` |
+| `NotifyChangeKey` (`12`) | `RegNotifyChangeKeyValue` / `NtNotifyChangeKey` (async `KEvent` signal or sync wait; subtree + `NAME`/`ATTRIBUTES`/`LAST_SET`/`SECURITY` filters; auto-cancelled & signalled on key close or process exit) |
 
 The dispatcher lives in `registry.cpp`'s `DoRegistry(TrapFrame*)`. The
 Win32 thunks ([`userland/libs/advapi32/`](../../userland/libs/advapi32/))
@@ -207,10 +212,10 @@ issue this syscall.
 
 ## Known Limits / GAPs
 
-- **`RegCreateKeyEx`** — return `ERROR_NOT_SUPPORTED`. Keys are
-  fixed; only values can be added. The mainstream PE startup paths
-  do not need this; the few that do are documented compat shims.
-- **`RegNotifyChangeKey`** — no-op. v0 doesn't notify on changes.
+- **Watch table cap** — 32 concurrent `RegNotifyChangeKeyValue` /
+  `NtNotifyChangeKey` watches across the system (per-process cap of 8
+  to prevent cross-process DoS; `ERROR_NOT_ENOUGH_MEMORY` when full);
+  one-shot delivery per Win32 contract.
 - **Per-key security descriptors** not modelled. Win32 always sees
   "anyone can read."
 - **Transactions** (`KTM`) not modelled.

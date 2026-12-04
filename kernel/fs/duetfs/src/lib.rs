@@ -47,6 +47,8 @@ mod xattr;
 #[cfg(test)]
 mod cow_tests;
 #[cfg(test)]
+mod dirent_tests;
+#[cfg(test)]
 mod indirect_tests;
 #[cfg(test)]
 mod layout_tests;

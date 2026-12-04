@@ -1084,6 +1084,43 @@ void WindowSetFocus(WindowHandle h);
 WindowHandle WindowGetFocus();
 
 // --- Caret ---
+inline constexpr u32 kCaretBlinkDefaultMs = 500u;
+inline constexpr u32 kCaretBlinkInfiniteMs = 0xFFFFFFFFu;
+inline constexpr u32 kCaretBlinkMinTimerMs = 50u;
+inline constexpr u32 kCaretBlinkMaxTimerMs = 5000u;
+
+/// Win32 SetCaretBlinkTime accepts any non-zero millisecond period (including
+/// INFINITE = 0xFFFFFFFF for a non-blinking solid caret) and rejects 0.
+constexpr bool CaretBlinkTimeValid(u32 msec)
+{
+    return msec != 0u;
+}
+
+/// Convert a validated blink period (ms) to a compositor blink half-period (ms)
+/// clamped safely against divide-by-zero / starvation. Returns 0 for INFINITE
+/// (solid caret, never blinks off).
+constexpr u32 CaretBlinkCompositorIntervalMs(u32 msec)
+{
+    if (msec == kCaretBlinkInfiniteMs)
+        return 0u;
+    if (msec < kCaretBlinkMinTimerMs)
+        return kCaretBlinkMinTimerMs;
+    if (msec > kCaretBlinkMaxTimerMs)
+        return kCaretBlinkMaxTimerMs;
+    return msec;
+}
+
+/// Compute whether the caret should be rendered on at `now_ms` relative to
+/// `phase_start_ms` for configured period `blink_ms`.
+constexpr bool CaretBlinkVisibleAt(u64 now_ms, u64 phase_start_ms, u32 blink_ms)
+{
+    const u32 interval = CaretBlinkCompositorIntervalMs(blink_ms);
+    if (interval == 0u)
+        return true;
+    const u64 elapsed = (now_ms >= phase_start_ms) ? (now_ms - phase_start_ms) : 0u;
+    return ((elapsed / interval) & 1u) == 0u;
+}
+
 struct Caret
 {
     u32 x, y;
@@ -1108,6 +1145,14 @@ void WindowCaretSetPos(u32 x, u32 y);
 /// Toggle visibility. Show/Hide in Win32 are refcounted but
 /// v1 collapses to a boolean.
 void WindowCaretShow(bool shown);
+
+/// Read the global caret blink period in milliseconds (default 500 ms).
+u32 WindowCaretGetBlinkTime();
+
+/// Update the global caret blink period in milliseconds. Rejects 0 (returns
+/// false); stores the exact requested 1..0xFFFFFFFF value so GetCaretBlinkTime
+/// round-trips it cleanly.
+bool WindowCaretSetBlinkTime(u32 msec);
 
 /// Read the caret state for the compositor's paint path.
 const Caret& WindowCaretGet();

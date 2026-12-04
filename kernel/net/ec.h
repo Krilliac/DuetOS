@@ -36,9 +36,9 @@
  * fails, so every ambiguous shape fails closed.
  *
  * GAP (out of scope — fail closed): P-521, brainpool, Ed25519/Ed448
- * (those are not short-Weierstrass), and compressed point encodings
- * (the SPKI parser in x509_verify only accepts the 0x04 uncompressed
- * form).
+ * (those are not short-Weierstrass). Both uncompressed (0x04) and
+ * compressed (0x02/0x03) SEC1 point encodings are supported for P-256
+ * and P-384.
  */
 
 namespace duetos::net::ec
@@ -78,11 +78,13 @@ struct Curve
 /// caller honest).
 bool GetCurve(CurveId id, Curve* out);
 
-/// Parse an uncompressed EC point (SEC1 0x04 || X || Y) of the curve's
-/// field width into an affine Point AND verify it lies on the curve and
-/// is not the identity. Returns false on a bad length, a non-0x04
-/// prefix, an out-of-range coordinate, or a point not on the curve.
-/// `len` is the full length including the 0x04 prefix byte.
+/// Parse a SEC1 EC point — either uncompressed (0x04 || X || Y, length
+/// 1 + 2*field_bytes) or compressed (0x02/0x03 || X, length 1 +
+/// field_bytes) — of the curve's field width into an affine Point AND
+/// verify it lies on the curve and is not the identity. Returns false on
+/// a bad length, an unsupported prefix byte, an out-of-range coordinate,
+/// a quadratic non-residue X, or a point not on the curve.
+/// `len` is the full length including the leading form byte.
 bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out);
 
 /// ECDSA signature verification (FIPS 186-4 §4.1.4 / SEC1 §4.1.4).

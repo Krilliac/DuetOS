@@ -52,6 +52,7 @@
 #include "diag/kpath.h"
 #include "diag/soft_lockup.h"
 #include "sched/loadavg.h"
+#include "sched/mlfq_policy.h"
 #include "sync/rcu.h"
 #include "time/cyclic.h"
 #include "log/klog.h"
@@ -165,12 +166,14 @@ struct Task
     TaskPriority priority;
 
     // MLFQ band index for Normal-class tasks (0 = highest, kSchedBands-1
-    // = lowest). Derived from the owning process's win32_priority_class
-    // via SchedBandForProcess: it is set at SchedCreate and RECOMPUTED
-    // at the top of RunqueuePushOn, so a runtime SetPriorityClass takes
-    // effect at the task's next wake/preemption. Meaningless for
-    // TaskPriority::Idle tasks (they bypass banding entirely).
+    // = lowest). Mirrors `mlfq.effective_band` — initialized from the
+    // owning process's win32_priority_class via SchedBandForProcess and
+    // dynamically adjusted by behavioral CPU decay, interactive wake boost,
+    // runqueue starvation aging, and runtime SetPriorityClass changes.
+    // Meaningless for TaskPriority::Idle tasks (they bypass banding and
+    // MLFQ completely).
     u8 band;
+    mlfq::MlfqState mlfq;
 
     // Per-process address space. nullptr means "kernel AS" (the
     // boot PML4) — used by every kernel-only thread (workers,
@@ -594,6 +597,30 @@ inline Task*& RunqTailIdle(cpu::PerCpu* p)
     return reinterpret_cast<Task*&>(p->runq_tail_idle);
 }
 
+// Relaxed-atomic helpers for `PerCpu::runq_band_len`. All mutations hold
+// `g_sched_lock` + `RunqLockFor(p)`, so there is at most one writer at a time,
+// while `OnApTimerTick` performs an unlocked fast-skip read before acquiring
+// the locks; pairing relaxed atomic stores with relaxed atomic loads avoids
+// any C++ data-race UB with zero extra instructions on x86-64.
+inline u32 RunqBandLenLoadRelaxed(const cpu::PerCpu* p, u8 band)
+{
+    return __atomic_load_n(&p->runq_band_len[band], __ATOMIC_RELAXED);
+}
+inline void RunqBandLenIncLocked(cpu::PerCpu* p, u8 band)
+{
+    const u32 next = __atomic_load_n(&p->runq_band_len[band], __ATOMIC_RELAXED) + 1u;
+    __atomic_store_n(&p->runq_band_len[band], next, __ATOMIC_RELAXED);
+}
+inline void RunqBandLenDecLocked(cpu::PerCpu* p, u8 band)
+{
+    const u32 cur = __atomic_load_n(&p->runq_band_len[band], __ATOMIC_RELAXED);
+    __atomic_store_n(&p->runq_band_len[band], cur - 1u, __ATOMIC_RELAXED);
+}
+inline bool RunqHasDemotableWorkRelaxed(const cpu::PerCpu* p)
+{
+    return (RunqBandLenLoadRelaxed(p, 1) | RunqBandLenLoadRelaxed(p, 2) | RunqBandLenLoadRelaxed(p, 3)) != 0u;
+}
+
 // MLFQ band identifiers. Band 0 is the highest priority, band 3 the
 // lowest. The aggregate runq_normal_len stays Σ bands 0..kSchedBands-1.
 inline constexpr u8 kSchedBandHigh = 0;        // REALTIME / HIGH
@@ -601,6 +628,11 @@ inline constexpr u8 kSchedBandAboveNormal = 1; // ABOVE_NORMAL
 inline constexpr u8 kSchedBandNormal = 2;      // NORMAL / default / all kernel tasks
 inline constexpr u8 kSchedBandLow = 3;         // BELOW_NORMAL / IDLE_PRIORITY_CLASS
 static_assert(kSchedBandLow + 1 == cpu::kSchedBands, "band ids must cover [0, kSchedBands)");
+static_assert(mlfq::kBandCount == cpu::kSchedBands, "mlfq::kBandCount must match cpu::kSchedBands");
+static_assert(mlfq::kBandHigh == kSchedBandHigh, "mlfq::kBandHigh mismatch");
+static_assert(mlfq::kBandAboveNormal == kSchedBandAboveNormal, "mlfq::kBandAboveNormal mismatch");
+static_assert(mlfq::kBandNormal == kSchedBandNormal, "mlfq::kBandNormal mismatch");
+static_assert(mlfq::kBandLow == kSchedBandLow, "mlfq::kBandLow mismatch");
 
 // Anti-starvation escape valve: every kLowBandEscapeValve-th Normal-band
 // pop services the LOWEST non-empty band instead of the highest, so each
@@ -930,6 +962,43 @@ inline bool& NeedResched()
     return cpu::CurrentCpu()->need_resched;
 }
 
+// Charge one timer tick of on-CPU execution to the currently-running
+// Normal-class task (called from both OnTimerTick on the BSP and
+// OnApTimerTick on APs). Runs on the CPU executing `cur` while `cur` is
+// Running (not on any runqueue), so no lock is required. Idle tasks and
+// AP boot sentinels bypass MLFQ completely.
+inline void MlfqChargeRunningTick(Task* cur)
+{
+    if (cur == nullptr || cur->priority == TaskPriority::Idle || cur->no_requeue)
+    {
+        return;
+    }
+    const u8 base_band = SchedBandForProcess(cur->process);
+    const bool base_changed = mlfq::SyncBaseBand(cur->mlfq, base_band);
+    const bool demoted = mlfq::OnTickRunning(cur->mlfq);
+    cur->band = cur->mlfq.effective_band;
+    if (demoted || base_changed)
+    {
+        NeedResched() = true;
+    }
+}
+
+// Grant interactive wake boost when a Normal task wakes after genuinely
+// blocking on a WaitQueue or sleeping via SchedSleepTicks / SchedSleepUntil.
+// Caller holds g_sched_lock. Never called on SchedYield or preemptive
+// re-enqueue. Syncs base_band first so a priority-class change that happened
+// while the task was blocked/sleeping is respected immediately.
+inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
+{
+    if (t == nullptr || t->priority == TaskPriority::Idle)
+    {
+        return;
+    }
+    (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForProcess(t->process));
+    (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
+    t->band = t->mlfq.effective_band;
+}
+
 [[noreturn]] void PanicSched(const char* message)
 {
     core::Panic("sched", message);
@@ -1020,7 +1089,7 @@ cpu::PerCpu* TargetPerCpuFor(Task* t)
     return p;
 }
 
-void RunqueuePushOn(cpu::PerCpu* target, Task* t)
+void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false)
 {
     // Documented-but-unchecked precondition (see the "Caller holds
     // g_sched_lock" block above): every enqueue funnels here, so a
@@ -1041,12 +1110,19 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t)
     sync::SpinLockGuard rq(RunqLockFor(target));
     t->next = nullptr;
     const bool is_idle = (t->priority == TaskPriority::Idle);
-    // Recompute the band on every enqueue so a runtime SetPriorityClass
-    // takes effect at the task's next wake/preemption (it doesn't have
-    // to wait for the task to be re-created). Idle tasks bypass banding.
+    // Reconcile the task's base band against its owning process's
+    // win32_priority_class: if SetPriorityClass changed the class, snap
+    // effective_band immediately; otherwise preserve behavioral demotion
+    // across preemptive re-enqueues and yields. Idle tasks bypass banding.
     if (!is_idle)
     {
-        t->band = SchedBandForProcess(t->process);
+        const u8 base_band = SchedBandForProcess(t->process);
+        const bool base_changed = mlfq::SyncBaseBand(t->mlfq, base_band);
+        t->band = t->mlfq.effective_band;
+        if (!preserve_wait_age || base_changed)
+        {
+            mlfq::OnEnqueued(t->mlfq, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+        }
     }
     Task*& head = is_idle ? RunqHeadIdle(target) : RunqHead(target, t->band);
     Task*& tail = is_idle ? RunqTailIdle(target) : RunqTail(target, t->band);
@@ -1070,7 +1146,7 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t)
     {
         // Aggregate AND per-band counters move together so the two
         // always agree (runq_normal_len == Σ runq_band_len).
-        ++target->runq_band_len[t->band];
+        RunqBandLenIncLocked(target, t->band);
         ++target->runq_normal_len;
     }
 }
@@ -1303,15 +1379,14 @@ void RunqueuePush(Task* t)
     else if (self != nullptr && target == self && t->priority != TaskPriority::Idle)
     {
         // Local wake: if the freshly-enqueued task outranks the task
-        // currently running on this CPU (lower band number = higher
-        // priority), flag a reschedule so the next tick's Schedule()
-        // — which pops band 0 first — dispatches the higher-priority
-        // task within one 10 ms tick instead of waiting for the
-        // running task to exhaust its slice. RunqueuePushOn just
-        // recomputed t->band; the running task's band was set the
-        // same way on its own last enqueue.
+        // currently running on this CPU (lower effective band number =
+        // higher priority), flag a reschedule so the next reschedule point
+        // — which pops highest band first — dispatches the higher-priority
+        // or freshly-interactive task ahead of a lower-band or demoted CPU
+        // hog. RunqueuePushOn just synced t->band == t->mlfq.effective_band;
+        // the running task's band tracks its live effective_band.
         const Task* cur = self->current_task;
-        if (cur != nullptr && cur->priority != TaskPriority::Idle && t->band < cur->band)
+        if (cur != nullptr && cur->priority != TaskPriority::Idle && mlfq::Outranks(t->band, cur->band))
         {
             self->need_resched = true;
         }
@@ -1474,10 +1549,116 @@ Task* RunqUnlinkBandHead(cpu::PerCpu* p, u8 band)
     // double-pop / leak: a non-zero counter should never go negative.
     KASSERT(p->runq_band_len[band] > 0, "sched", "RunqueuePop: band_len underflow");
     KASSERT(p->runq_normal_len > 0, "sched", "RunqueuePop: normal_len underflow");
-    --p->runq_band_len[band];
+    RunqBandLenDecLocked(p, band);
     --p->runq_normal_len;
     ++p->runq_pop_counter;
     return t;
+}
+
+// Bounded starvation-aging sweep over a single CPU's demotable Normal bands
+// (bands 1..kSchedBandLow). Caller must either hold `g_sched_lock` +
+// `RunqLockFor(p)` (live runqueue) or own `p` exclusively (scratch self-test).
+//
+// Inspects at most `mlfq::kAgeSweepMaxPerBand` tasks from the head of each
+// demotable band (FIFO head = longest-waiting tasks), so IRQ-off work is
+// strictly O(1)-bounded and a deep upper band cannot starve aging checks on
+// lower bands. Returns the number of tasks moved to a higher-priority band.
+// Preserves all runqueue invariants: `runq_normal_len == Σ runq_band_len`,
+// head/tail nullness, and `t->band == t->mlfq.effective_band == list band`.
+u32 AgeRunqueueBandsOn(cpu::PerCpu* p, u64 now_tick)
+{
+    u32 promoted_count = 0;
+    for (u8 band = 1; band < cpu::kSchedBands; ++band)
+    {
+        if (p->runq_band_len[band] == 0)
+        {
+            continue;
+        }
+        Task* prev = nullptr;
+        Task* t = RunqHead(p, band);
+        u32 scanned = 0;
+        while (t != nullptr && scanned < mlfq::kAgeSweepMaxPerBand)
+        {
+            ++scanned;
+            Task* next = t->next;
+            u8 dst_band = band;
+            bool move = false;
+
+            // If a process-backed task's win32_priority_class changed via
+            // SetPriorityClass while queued, reconcile immediately so aging
+            // never promotes above the new base class (or leaves a raised
+            // class stuck below its new base).
+            if (t->process != nullptr)
+            {
+                const u8 live_base = SchedBandForProcess(t->process);
+                if (live_base != t->mlfq.base_band)
+                {
+                    (void)mlfq::SyncBaseBand(t->mlfq, live_base);
+                    mlfq::OnEnqueued(t->mlfq, now_tick);
+                    if (t->mlfq.effective_band != band)
+                    {
+                        dst_band = t->mlfq.effective_band;
+                        move = true;
+                    }
+                }
+            }
+
+            if (!move && mlfq::TryAgePromote(t->mlfq, now_tick))
+            {
+                dst_band = t->mlfq.effective_band;
+                KASSERT(dst_band < band, "sched", "AgeRunqueueBandsOn: aging did not raise band");
+                move = true;
+            }
+
+            if (move)
+            {
+                // Unlink `t` from `band`.
+                if (prev == nullptr)
+                {
+                    RunqHead(p, band) = next;
+                }
+                else
+                {
+                    prev->next = next;
+                }
+                if (RunqTail(p, band) == t)
+                {
+                    RunqTail(p, band) = prev;
+                }
+                t->next = nullptr;
+                KASSERT(p->runq_band_len[band] > 0, "sched", "AgeRunqueueBandsOn: band_len underflow");
+                RunqBandLenDecLocked(p, band);
+
+                // Append `t` to `dst_band` tail. Aggregate runq_normal_len
+                // is unchanged because the task stays on this CPU's Normal
+                // runqueue.
+                t->band = dst_band;
+                if (RunqTail(p, dst_band) == nullptr)
+                {
+                    RunqHead(p, dst_band) = t;
+                    RunqTail(p, dst_band) = t;
+                }
+                else
+                {
+                    RunqTail(p, dst_band)->next = t;
+                    RunqTail(p, dst_band) = t;
+                }
+                RunqBandLenIncLocked(p, dst_band);
+                if (dst_band < band)
+                {
+                    ++promoted_count;
+                }
+                // `prev` is unchanged because `t` was unlinked.
+                t = next;
+            }
+            else
+            {
+                prev = t;
+                t = next;
+            }
+        }
+    }
+    return promoted_count;
 }
 
 Task* RunqueuePop()
@@ -1639,7 +1820,7 @@ Task* LiftHighestBandTaskFrom(cpu::PerCpu* src, u32 dest_cpu, u32 scan_cap)
         victim->next = nullptr;
         KASSERT(src->runq_band_len[band] > 0, "sched", "Lift: src band_len underflow");
         KASSERT(src->runq_normal_len > 0, "sched", "Lift: src normal_len underflow");
-        --src->runq_band_len[band];
+        RunqBandLenDecLocked(src, band);
         --src->runq_normal_len;
         // Update affinity so the next wake routes to dest — keeps hot
         // tasks on whichever CPU is actually running them.
@@ -1930,7 +2111,7 @@ Task* BalancePullOnce(cpu::PerCpu* self)
             return nullptr;
         }
     }
-    RunqueuePushOn(self, victim_task);
+    RunqueuePushOn(self, victim_task, /*preserve_wait_age=*/true);
     return victim_task;
 }
 
@@ -2013,7 +2194,7 @@ Task* RunqueuePopRunnable()
             if (tgt != nullptr && tgt != self)
             {
                 t->last_cpu = tgt->cpu_id;
-                RunqueuePushOn(tgt, t);
+                RunqueuePushOn(tgt, t, /*preserve_wait_age=*/true);
                 arch::SmpSendReschedIpi(tgt->cpu_id);
                 continue;
             }
@@ -2431,10 +2612,14 @@ void SchedInit()
     boot_task->wake_by_cancel = false;
     boot_task->wake_by_timeout = false;
     boot_task->priority = TaskPriority::Normal;
-    boot_task->band = SchedBandForProcess(nullptr); // kernel task → Normal band
-    boot_task->as = nullptr;                        // kernel AS — boot PML4
-    boot_task->process = nullptr;                   // kernel-only — no owning process
-    boot_task->kill_ticket = 0;                     // kernel tasks never accept public cancellation
+    {
+        const u8 boot_band = SchedBandForProcess(nullptr); // kernel task → Normal band
+        boot_task->mlfq = mlfq::MakeInitialState(boot_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+        boot_task->band = boot_task->mlfq.effective_band;
+    }
+    boot_task->as = nullptr;      // kernel AS — boot PML4
+    boot_task->process = nullptr; // kernel-only — no owning process
+    boot_task->kill_ticket = 0;   // kernel tasks never accept public cancellation
     boot_task->cancellation_defer_depth = 0;
     boot_task->bootstrap_pending = false;
     boot_task->cancellation_finalizing = false;
@@ -2775,11 +2960,15 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     t->user_stack = core::UserStackRange{};
     t->user_stack_reservation = mm::AddressSpaceReservationToken{};
     t->owns_user_stack_mappings = false;
-    // Seed the MLFQ band from the owning process's priority class.
-    // RunqueuePushOn recomputes this on every enqueue so a later
-    // SetPriorityClass takes effect — this just gives the first
-    // enqueue (the one inside the locked block below) a valid band.
-    t->band = SchedBandForProcess(process);
+    // Seed the MLFQ base/effective band from the owning process's priority
+    // class. RunqueuePushOn reconciles base_band on every enqueue so a later
+    // SetPriorityClass takes effect immediately while preserving behavioral
+    // demotion when the class is unchanged.
+    {
+        const u8 initial_band = SchedBandForProcess(process);
+        t->mlfq = mlfq::MakeInitialState(initial_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+        t->band = t->mlfq.effective_band;
+    }
     t->kill_ticket = 0;
     t->cancellation_defer_depth = process != nullptr ? 1u : 0u;
     t->bootstrap_pending = process != nullptr;
@@ -4169,6 +4358,12 @@ void SchedYield()
     KASSERT_WITH_VALUE(cpu::CriticalNesting() == 0, "sched", "SchedYield from inside critical section",
                        cpu::CriticalNesting());
     arch::Cli();
+    if (Task* cur = Current(); cur != nullptr && cur->priority != TaskPriority::Idle)
+    {
+        // Yielding is NOT voluntary I/O blocking: preserve behavioral demotion
+        // and ticks_in_band so a yield-spinning CPU hog cannot dodge decay.
+        mlfq::OnYield(cur->mlfq);
+    }
     Schedule();
     arch::Sti();
 }
@@ -4436,6 +4631,8 @@ void OnApTimerTick()
                 ++self_pcpu->sched_idle_ticks;
             }
         }
+        // MLFQ behavioral decay: charge 1 tick of on-CPU burn on this AP.
+        MlfqChargeRunningTick(cur);
         // Per-process CPU-time budget — publish cancellation intent from
         // IRQ context. The interrupted task consumes it only after its
         // outermost user-origin trap/syscall boundary unwinds.
@@ -4451,6 +4648,20 @@ void OnApTimerTick()
     // Both LAPIC-timer ticks and PIT-fallback IPI ticks land here, so every
     // online AP advances its own quiescent-state counter independently.
     sync::RcuTick();
+    // Bounded per-CPU starvation-aging sweep on this AP's demotable bands
+    // (bands 1..3), phase-shifted by cpu_id. Lock-free fast-skip when no
+    // demotable band holds queued work.
+    {
+        cpu::PerCpu* age_cpu = cpu::CurrentCpu();
+        const u64 now_ticks = __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED);
+        if (age_cpu != nullptr && mlfq::ShouldRunAgeSweep(now_ticks, age_cpu->cpu_id) &&
+            RunqHasDemotableWorkRelaxed(age_cpu))
+        {
+            sync::SpinLockGuard guard(g_sched_lock);
+            sync::SpinLockGuard rq(RunqLockFor(age_cpu));
+            (void)AgeRunqueueBandsOn(age_cpu, now_ticks);
+        }
+    }
     // Request preemption on this CPU. The whole point of the AP tick:
     // tasks here are now time-sliced instead of running until they
     // block. The IRQ dispatcher's post-EOI check calls Schedule().
@@ -4510,7 +4721,7 @@ void SchedApTickSelfTest()
 
 void OnTimerTick(u64 now_ticks)
 {
-    g_tick_now = now_ticks;
+    __atomic_store_n(&g_tick_now, now_ticks, __ATOMIC_RELAXED);
 
     // Tick-budget accounting for the currently-running task's Process.
     // Every tick this task is Running counts against the shared CPU budget.
@@ -4545,6 +4756,8 @@ void OnTimerTick(u64 now_ticks)
                 ++self_pcpu->sched_idle_ticks;
             }
         }
+        // MLFQ behavioral decay: charge 1 tick of on-CPU burn on this CPU.
+        MlfqChargeRunningTick(cur);
     }
     // Soft-lockup detector (plan D4). Cheap (load + compare).
     // Idle / kernel-boot tasks pass TID=0 which the detector
@@ -4628,8 +4841,23 @@ void OnTimerTick(u64 now_ticks)
             // would otherwise wake them — RunqueueOrSuspendPush
             // routes to g_suspended_head in that case and sets
             // state = Blocked instead of Ready.
+            // Genuine voluntary sleep/timed-wait wakeup: grant MLFQ
+            // interactive boost back to the task's base priority band.
+            MlfqBoostOnVoluntaryWakeLocked(woken);
             RunqueueOrSuspendPush(woken);
             woke_any = true;
+        }
+        // Bounded per-CPU starvation-aging sweep on the BSP's demotable bands
+        // (bands 1..3), reusing this g_sched_lock hold.
+        cpu::PerCpu* age_cpu = cpu::CurrentCpu();
+        if (age_cpu != nullptr && mlfq::ShouldRunAgeSweep(now_ticks, age_cpu->cpu_id) &&
+            RunqHasDemotableWorkRelaxed(age_cpu))
+        {
+            sync::SpinLockGuard rq(RunqLockFor(age_cpu));
+            if (AgeRunqueueBandsOn(age_cpu, now_ticks) != 0)
+            {
+                woke_any = true;
+            }
         }
     }
 
@@ -6206,6 +6434,234 @@ void MlfqPreemptSelfTest()
         const u64 fail_value = (ordering_ok ? 0u : 0x1u) | (valve_fired ? 0u : 0x2u) | (drained_ok ? 0u : 0x4u);
         KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_value);
     }
+
+    // Exercise MLFQ behavioral decay, interactive boost, and starvation aging
+    // alongside the static band-ordering check (T8-01-followon).
+    MlfqAgingSelfTest();
+}
+
+void MlfqAgingSelfTest()
+{
+    bool state_ok = true;
+    bool runq_ok = true;
+    bool aging_ok = true;
+    bool drained_ok = true;
+
+    // 1. Pure MLFQ state-machine transitions.
+    {
+        // (a) Band-2 CPU hog demotes to band 3 after kBandDemoteTicks[2] ticks
+        //     without blocking and remains pinned at floor band 3 thereafter.
+        mlfq::MlfqState hog = mlfq::MakeInitialState(mlfq::kBandNormal, 100);
+        for (u16 i = 0; i + 1 < mlfq::kBandDemoteTicks[mlfq::kBandNormal]; ++i)
+        {
+            if (mlfq::OnTickRunning(hog) || hog.effective_band != mlfq::kBandNormal)
+            {
+                state_ok = false;
+            }
+        }
+        if (!mlfq::OnTickRunning(hog) || hog.effective_band != mlfq::kBandLow || hog.ticks_in_band != 0)
+        {
+            state_ok = false;
+        }
+        if (mlfq::OnTickRunning(hog) || hog.effective_band != mlfq::kBandLow)
+        {
+            state_ok = false;
+        }
+        // (b) SchedYield does NOT restore band or clear accumulated ticks.
+        const u16 ticks_before_yield = hog.ticks_in_band;
+        mlfq::OnYield(hog);
+        if (hog.effective_band != mlfq::kBandLow || hog.ticks_in_band != ticks_before_yield)
+        {
+            state_ok = false;
+        }
+        // (c) Voluntary block/sleep wake boosts demoted hog back to base_band.
+        if (!mlfq::OnVoluntaryBlockWake(hog) || hog.effective_band != mlfq::kBandNormal || hog.ticks_in_band != 0)
+        {
+            state_ok = false;
+        }
+        // (d) Runtime SetPriorityClass immediately updates base & effective band.
+        if (!mlfq::SyncBaseBand(hog, mlfq::kBandHigh) || hog.base_band != mlfq::kBandHigh ||
+            hog.effective_band != mlfq::kBandHigh || hog.ticks_in_band != 0)
+        {
+            state_ok = false;
+        }
+        // (e) Band-0 sustained CPU burn demotes 0 -> 1 -> 2 -> 3 monotonically.
+        for (u8 expected = mlfq::kBandHigh; expected < mlfq::kBandLow; ++expected)
+        {
+            const u16 limit = mlfq::kBandDemoteTicks[expected];
+            for (u16 t = 0; t + 1 < limit; ++t)
+            {
+                if (mlfq::OnTickRunning(hog))
+                {
+                    state_ok = false;
+                }
+            }
+            if (!mlfq::OnTickRunning(hog) || hog.effective_band != static_cast<u8>(expected + 1u))
+            {
+                state_ok = false;
+            }
+        }
+        // (f) SyncBaseBand with unchanged base preserves demotion.
+        if (mlfq::SyncBaseBand(hog, mlfq::kBandHigh) || hog.effective_band != mlfq::kBandLow)
+        {
+            state_ok = false;
+        }
+    }
+
+    // 2. Scratch-runqueue check: demoted band-2 CPU hog vs freshly-ready band-2
+    //    interactive task, followed by starvation wait-time aging back to band 2
+    //    and verification that BELOW_NORMAL (base_band == 3) never promotes.
+    cpu::PerCpu scratch;
+    memset(&scratch, 0, sizeof(scratch));
+
+    constexpr u32 kTaskCount = 3;
+    auto* tasks = static_cast<Task*>(mm::KMalloc(sizeof(Task) * kTaskCount));
+    if (tasks == nullptr)
+    {
+        arch::SerialWrite("[mlfq-aging-selftest] SKIP (KMalloc failed)\n");
+        return;
+    }
+    memset(tasks, 0, sizeof(Task) * kTaskCount);
+
+    auto push_scratch = [&](Task* t, u64 now_tick)
+    {
+        t->band = t->mlfq.effective_band;
+        mlfq::OnEnqueued(t->mlfq, now_tick);
+        t->next = nullptr;
+        const u8 b = t->band;
+        if (RunqTail(&scratch, b) == nullptr)
+        {
+            RunqHead(&scratch, b) = t;
+            RunqTail(&scratch, b) = t;
+        }
+        else
+        {
+            RunqTail(&scratch, b)->next = t;
+            RunqTail(&scratch, b) = t;
+        }
+        ++scratch.runq_band_len[b];
+        ++scratch.runq_normal_len;
+    };
+
+    Task* hog = &tasks[0];
+    Task* interactive = &tasks[1];
+    Task* below_normal = &tasks[2];
+
+    hog->id = 0x1001;
+    hog->priority = TaskPriority::Normal;
+    hog->mlfq = mlfq::MakeInitialState(mlfq::kBandNormal, 100);
+    for (u16 i = 0; i < mlfq::kBandDemoteTicks[mlfq::kBandNormal]; ++i)
+    {
+        (void)mlfq::OnTickRunning(hog->mlfq);
+    }
+
+    interactive->id = 0x1002;
+    interactive->priority = TaskPriority::Normal;
+    interactive->mlfq = mlfq::MakeInitialState(mlfq::kBandNormal, 100);
+    (void)mlfq::OnVoluntaryBlockWake(interactive->mlfq);
+
+    below_normal->id = 0x1003;
+    below_normal->priority = TaskPriority::Normal;
+    below_normal->mlfq = mlfq::MakeInitialState(mlfq::kBandLow, 100);
+
+    // Enqueue demoted hog FIRST (band 3), then freshly-ready interactive (band 2).
+    push_scratch(hog, 100);
+    push_scratch(interactive, 100);
+    push_scratch(below_normal, 100);
+
+    if (hog->band != mlfq::kBandLow || interactive->band != mlfq::kBandNormal || below_normal->band != mlfq::kBandLow ||
+        scratch.runq_band_len[mlfq::kBandNormal] != 1 || scratch.runq_band_len[mlfq::kBandLow] != 2 ||
+        scratch.runq_normal_len != 3)
+    {
+        runq_ok = false;
+    }
+
+    // Pop path MUST select the freshly-ready band-2 interactive task ahead of
+    // the demoted band-2 -> band-3 CPU hog.
+    const u8 first_band = RunqSelectPopBand(&scratch);
+    if (first_band != mlfq::kBandNormal)
+    {
+        runq_ok = false;
+    }
+    else
+    {
+        Task* first_popped = RunqUnlinkBandHead(&scratch, first_band);
+        if (first_popped != interactive)
+        {
+            runq_ok = false;
+        }
+    }
+
+    // Before kAgePromoteTicks elapse, aging sweep must be a no-op.
+    if (AgeRunqueueBandsOn(&scratch, 100 + mlfq::kAgePromoteTicks - 1) != 0 || hog->band != mlfq::kBandLow)
+    {
+        aging_ok = false;
+    }
+
+    // At kAgePromoteTicks, hog promotes from band 3 -> band 2, while
+    // below_normal (base_band == 3) stays pinned in band 3.
+    const u32 promoted = AgeRunqueueBandsOn(&scratch, 100 + mlfq::kAgePromoteTicks);
+    if (promoted != 1 || hog->band != mlfq::kBandNormal || hog->mlfq.effective_band != mlfq::kBandNormal ||
+        below_normal->band != mlfq::kBandLow || scratch.runq_band_len[mlfq::kBandNormal] != 1 ||
+        scratch.runq_band_len[mlfq::kBandLow] != 1 || scratch.runq_normal_len != 2)
+    {
+        aging_ok = false;
+    }
+
+    // Even after another 2 * kAgePromoteTicks, neither hog (already at base 2)
+    // nor below_normal (base 3) promotes further.
+    if (AgeRunqueueBandsOn(&scratch, 100 + 3 * mlfq::kAgePromoteTicks) != 0 || hog->band != mlfq::kBandNormal ||
+        below_normal->band != mlfq::kBandLow)
+    {
+        aging_ok = false;
+    }
+
+    // Drain remaining tasks: aged hog (band 2) pops before below_normal (band 3).
+    const u8 second_band = RunqSelectPopBand(&scratch);
+    Task* second_popped = (second_band != kRunqNoBand) ? RunqUnlinkBandHead(&scratch, second_band) : nullptr;
+    const u8 third_band = RunqSelectPopBand(&scratch);
+    Task* third_popped = (third_band != kRunqNoBand) ? RunqUnlinkBandHead(&scratch, third_band) : nullptr;
+    if (second_band != mlfq::kBandNormal || second_popped != hog || third_band != mlfq::kBandLow ||
+        third_popped != below_normal)
+    {
+        aging_ok = false;
+    }
+
+    if (scratch.runq_normal_len != 0)
+    {
+        drained_ok = false;
+    }
+    for (u8 band = 0; band < cpu::kSchedBands; ++band)
+    {
+        if (scratch.runq_band_len[band] != 0 || RunqHead(&scratch, band) != nullptr ||
+            RunqTail(&scratch, band) != nullptr)
+        {
+            drained_ok = false;
+        }
+    }
+
+    mm::KFree(tasks);
+
+    if (state_ok && runq_ok && aging_ok && drained_ok)
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[mlfq-aging-selftest] PASS (decay + interactive-boost + starvation-aging)\n");
+    }
+    else
+    {
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[mlfq-aging-selftest] FAIL");
+            arch::SerialWrite(state_ok ? "" : " [state-machine]");
+            arch::SerialWrite(runq_ok ? "" : " [runq-order]");
+            arch::SerialWrite(aging_ok ? "" : " [starvation-aging]");
+            arch::SerialWrite(drained_ok ? "" : " [counter-leak]");
+            arch::SerialWrite("\n");
+        }
+        const u64 fail_value =
+            (state_ok ? 0u : 0x1u) | (runq_ok ? 0u : 0x2u) | (aging_ok ? 0u : 0x4u) | (drained_ok ? 0u : 0x8u);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_value);
+    }
 }
 
 void IdlePowerSelfTest()
@@ -6785,6 +7241,7 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
                 target->wake_by_cancel = true;
                 target->wait_cancellable = false;
                 target->state = TaskState::Ready;
+                MlfqBoostOnVoluntaryWakeLocked(target);
                 RunqueuePush(target);
                 return KillResult::Signaled;
             }
@@ -6820,6 +7277,7 @@ KillResult SignalTaskLocked(Task* target, KillReason reason, u32 exit_code)
         target->wake_tick = 0;
         target->block_start_tick = 0;
         target->state = TaskState::Ready;
+        MlfqBoostOnVoluntaryWakeLocked(target);
         RunqueuePush(target);
     }
 
@@ -8322,7 +8780,11 @@ Task* CreateApBootSentinel(u32 cpu_id)
     t->stack_size = 0;
     t->name = "ap-boot";
     t->priority = TaskPriority::Normal;
-    t->band = SchedBandForProcess(nullptr); // kernel sentinel → Normal band
+    {
+        const u8 ap_band = SchedBandForProcess(nullptr); // kernel sentinel → Normal band
+        t->mlfq = mlfq::MakeInitialState(ap_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+        t->band = t->mlfq.effective_band;
+    }
     t->last_cpu = cpu_id;
     t->affinity_mask = kAffinityAll;
     return t;
@@ -8893,6 +9355,9 @@ Task* WaitQueueWakeOneLocked(WaitQueue* wq)
     // back to the runqueue (or the suspended list), the previous
     // "stuck on a wait queue since…" measurement is meaningless.
     t->block_start_tick = 0;
+    // Genuine voluntary wait-queue wakeup: grant MLFQ interactive boost back
+    // to the task's base priority band before runqueue/suspend routing.
+    MlfqBoostOnVoluntaryWakeLocked(t);
     // Suspended waiters get reparked instead of unblocked.
     RunqueueOrSuspendPush(t);
     SchedCpuDecBlocked();

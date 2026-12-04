@@ -327,12 +327,155 @@ pub const NODE_KIND_SYMLINK: u32 = 3;
 
 pub const ROOT_NODE_ID: u32 = 0;
 pub const INVALID_NODE_ID: u32 = 0xFFFFFFFFu32;
-pub const DIR_MAX_CHILDREN: u32 = (BLOCK_SIZE / core::mem::size_of::<u32>()) as u32;
+
+// Legacy v1..v9 single-block directory format: flat `[u32; 1024]` child node
+// IDs, with names taken from each child's `Node::name`. Read-only compatible;
+// transparently migrated to `DDIR` on first mutation.
+pub const LEGACY_DIR_MAX_CHILDREN: u32 = (BLOCK_SIZE / core::mem::size_of::<u32>()) as u32; // 1024
+
+// Separate dirent table (`DDIR`) multi-block directory format.
+// Each 4 KiB directory block carries a 16-byte header followed by 56 fixed
+// 72-byte `DirentSlot` entries (`16 + 56 * 72 = 4048 <= 4096`). Across
+// `MAX_TOTAL_EXTENTS = 518` extents (8 inline + 510 indirect), a directory
+// holds up to `518 * 56 = 29,008` named dirents.
+pub const DIRENT_BLOCK_MAGIC: u32 = u32::from_le_bytes(*b"DDIR");
+pub const DIRENT_BLOCK_HEADER_BYTES: usize = 16;
+pub const DIRENT_SLOT_BYTES: usize = 72;
+pub const DIRENT_SLOTS_PER_BLOCK: usize = (BLOCK_SIZE - DIRENT_BLOCK_HEADER_BYTES) / DIRENT_SLOT_BYTES; // 56
+pub const DIR_MAX_CHILDREN: u32 = (MAX_TOTAL_EXTENTS as u32) * (DIRENT_SLOTS_PER_BLOCK as u32); // 29008
 
 /// Maximum symlink target length. Stored inline in the symlink
 /// node's first extent's first block; bounded so a target fits
 /// without ever needing a multi-block read on resolve.
 pub const SYMLINK_TARGET_MAX: u32 = 1024;
+
+/// Validate a directory entry component name (`1..=NAME_MAX`, no NUL, `/`,
+/// `:`, `.`, or `..`). Shared across create/link/rename, `DDIR` parsing,
+/// and `fsck`.
+pub fn is_valid_dirent_name(name: &[u8]) -> bool {
+    if name.is_empty() || name.len() > NAME_MAX || name == b"." || name == b".." {
+        return false;
+    }
+    !name.iter().any(|&b| b == 0 || b == b'/' || b == b':')
+}
+
+/// Fixed 72-byte on-disk directory entry slot inside a `DDIR` block.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct DirentSlot {
+    pub node_id: u32,
+    pub name_len: u16,
+    pub flags: u16, // must be 0
+    pub name: [u8; NAME_MAX],
+}
+
+impl DirentSlot {
+    pub fn name_bytes(&self) -> &[u8] {
+        let n = (self.name_len as usize).min(NAME_MAX);
+        &self.name[..n]
+    }
+
+    pub fn is_valid(&self, node_count: u32) -> bool {
+        let n = self.name_len as usize;
+        if self.flags != 0 || self.node_id >= node_count || n == 0 || n > NAME_MAX {
+            return false;
+        }
+        is_valid_dirent_name(&self.name[..n])
+    }
+}
+
+/// 16-byte header at offset 0 of every `DDIR` directory block.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct DirentBlockHeader {
+    pub magic: u32,
+    pub entry_count: u32, // 0..=DIRENT_SLOTS_PER_BLOCK
+    pub reserved: [u32; 2],
+}
+
+const _: () = assert!(core::mem::size_of::<DirentBlockHeader>() == DIRENT_BLOCK_HEADER_BYTES);
+const _: () = assert!(core::mem::size_of::<DirentSlot>() == DIRENT_SLOT_BYTES);
+const _: () = assert!(DIRENT_SLOTS_PER_BLOCK == 56);
+const _: () = assert!(DIRENT_BLOCK_HEADER_BYTES + DIRENT_SLOTS_PER_BLOCK * DIRENT_SLOT_BYTES == 4048);
+const _: () = assert!(DIRENT_BLOCK_HEADER_BYTES + DIRENT_SLOTS_PER_BLOCK * DIRENT_SLOT_BYTES <= BLOCK_SIZE);
+const _: () = assert!(DIR_MAX_CHILDREN == 29_008);
+// `DDIR` magic (0x52494444) can never collide with a valid legacy child ID (< NODE_COUNT).
+const _: () = assert!(DIRENT_BLOCK_MAGIC >= NODE_COUNT);
+
+/// Canonical LE encode/decode helpers for a 4 KiB `DDIR` directory block.
+pub struct DirentBlock;
+
+impl DirentBlock {
+    /// Zero `dst` and stamp a valid empty `DDIR` header (`entry_count = 0`).
+    pub fn init_empty(dst: &mut [u8; BLOCK_SIZE]) {
+        dst.fill(0);
+        dst[0..4].copy_from_slice(&DIRENT_BLOCK_MAGIC.to_le_bytes());
+    }
+
+    /// True iff offset 0..4 equals `DIRENT_BLOCK_MAGIC` (`"DDIR"` LE).
+    pub fn has_magic(block: &[u8; BLOCK_SIZE]) -> bool {
+        u32::from_le_bytes([block[0], block[1], block[2], block[3]]) == DIRENT_BLOCK_MAGIC
+    }
+
+    /// Validate header bytes (`"DDIR"` magic, `reserved == [0, 0]`,
+    /// `entry_count <= DIRENT_SLOTS_PER_BLOCK`) and return `entry_count`.
+    pub fn parse_header(block: &[u8; BLOCK_SIZE]) -> Option<u32> {
+        let magic = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let entry_count = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let res0 = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        let res1 = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+        if magic != DIRENT_BLOCK_MAGIC || res0 != 0 || res1 != 0 || (entry_count as usize) > DIRENT_SLOTS_PER_BLOCK {
+            return None;
+        }
+        Some(entry_count)
+    }
+
+    /// Write `entry_count` (`0..=DIRENT_SLOTS_PER_BLOCK`) into header offset 4..8.
+    pub fn set_entry_count(block: &mut [u8; BLOCK_SIZE], count: u32) {
+        debug_assert!((count as usize) <= DIRENT_SLOTS_PER_BLOCK);
+        block[4..8].copy_from_slice(&count.to_le_bytes());
+    }
+
+    /// Decode slot `idx` (`idx < DIRENT_SLOTS_PER_BLOCK`) from a raw block.
+    pub fn read_slot(block: &[u8; BLOCK_SIZE], idx: usize) -> DirentSlot {
+        debug_assert!(idx < DIRENT_SLOTS_PER_BLOCK);
+        let off = DIRENT_BLOCK_HEADER_BYTES + idx * DIRENT_SLOT_BYTES;
+        let node_id = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        let name_len = u16::from_le_bytes([block[off + 4], block[off + 5]]);
+        let flags = u16::from_le_bytes([block[off + 6], block[off + 7]]);
+        let mut name = [0u8; NAME_MAX];
+        name.copy_from_slice(&block[off + 8..off + 8 + NAME_MAX]);
+        DirentSlot {
+            node_id,
+            name_len,
+            flags,
+            name,
+        }
+    }
+
+    /// Encode `(node_id, name)` into slot `idx`, zeroing trailing name padding.
+    pub fn write_slot(block: &mut [u8; BLOCK_SIZE], idx: usize, node_id: u32, name: &[u8]) -> bool {
+        if idx >= DIRENT_SLOTS_PER_BLOCK || !is_valid_dirent_name(name) {
+            return false;
+        }
+        let off = DIRENT_BLOCK_HEADER_BYTES + idx * DIRENT_SLOT_BYTES;
+        block[off..off + DIRENT_SLOT_BYTES].fill(0);
+        block[off..off + 4].copy_from_slice(&node_id.to_le_bytes());
+        block[off + 4..off + 6].copy_from_slice(&(name.len() as u16).to_le_bytes());
+        // flags at off + 6..8 stay 0
+        block[off + 8..off + 8 + name.len()].copy_from_slice(name);
+        true
+    }
+
+    /// Zero out slot `idx`.
+    pub fn clear_slot(block: &mut [u8; BLOCK_SIZE], idx: usize) {
+        debug_assert!(idx < DIRENT_SLOTS_PER_BLOCK);
+        let off = DIRENT_BLOCK_HEADER_BYTES + idx * DIRENT_SLOT_BYTES;
+        block[off..off + DIRENT_SLOT_BYTES].fill(0);
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -468,8 +611,9 @@ pub struct Node {
     /// Optional single-level indirect extent block LBA (`0` = inline extents
     /// only). Carved from the start of the zeroed `pad` tail so existing
     /// v3..v9 images remain bit-for-bit compatible. Canonical packing:
-    /// non-zero only on `NODE_KIND_FILE` when `extent_count == MAX_INLINE_EXTENTS`
-    /// and the indirect block holds `1..=MAX_INDIRECT_EXTENTS` overflow extents.
+    /// non-zero only on `NODE_KIND_FILE` or `NODE_KIND_DIR` when
+    /// `extent_count == MAX_INLINE_EXTENTS` and the indirect block holds
+    /// `1..=MAX_INDIRECT_EXTENTS` overflow extents.
     pub indirect_extent_block: u32,
     pub pad: [u8; NODE_SIZE - 32 - NAME_MAX - 8 * MAX_INLINE_EXTENTS - 8 - 4],
 }

@@ -2895,6 +2895,7 @@ void BootBringupDevices(bool force_net_smoke)
     // REGISTRY.HIV and are restored here). Self-test runs first so
     // a regression surfaces before the live load mutates the pool.
     DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryHiveSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::subsystems::win32::registry::RegistryWatchSelfTest());
     duetos::subsystems::win32::registry::RegistryHiveLoad();
     SerialWrite("[bringup-tail] registry-hive done\n");
 

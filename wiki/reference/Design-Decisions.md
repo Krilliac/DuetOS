@@ -15189,3 +15189,58 @@ _2026-08-13_
 - **Revisit when:** DuetFS adds separate dirent tables or multi-block dirs, TLS
   1.3 adds PSK/0-RTT resumption or HRR round-trip, or gamepad drivers add
   process-exit motor auto-stop and battery telemetry.
+
+### Wave 6: DuetFS Named Multi-Block Dirents, Compressed EC + TLS 1.2 ECDHE, MLFQ Behavioral Aging, and Win32 RegNotify / Caret / DIB 5-6-5 (2026-12-04)
+
+- **Decision:** Deliver four file-disjoint slices closing the remaining DuetFS
+  follow-ups, `T8-01-followon`, 2 `// STUB:` markers (24 → 22), and 3
+  `// GAP:` markers:
+  1. **DuetFS `DDIR` named dirent blocks & multi-block directories (`kernel/fs/duetfs/`):**
+     Store fixed 72-byte named dirent slots (56 per 4 KiB `DDIR`-magic block)
+     across inline and indirect directory extents (up to 518 blocks / 29,008
+     entries/dir), decoupling hard-link names from `Node::name` and enabling
+     distinct-name hard links + POSIX `rename` (`duetfs_rename`). Preserve full
+     backward compatibility with legacy `[u32]` directory blocks (detected
+     unambiguously because valid legacy `node_id < 64` never collides with
+     `"DDIR"`) and CoW-migrate legacy dirs on first mutation; validate all
+     cross-block duplicates, `child_count`, `link_count`, and indirect extents
+     in `fsck` (76/76 hosted Rust tests).
+  2. **Compressed EC points (`0x02`/`0x03`) & TLS 1.2 ECDHE (`0xC02B` / `0xC02F` over X25519):**
+     Decompress SEC1 `0x02`/`0x03` P-256 & P-384 points via
+     `y = (x^3 + ax + b)^((p+1)/4) mod p` with strict quadratic-residue and
+     parity verification (`ec.cpp:415` GAP retired). Parse TLS 1.2
+     `ServerKeyExchange` in `#![no_std]` Rust (`duetos_tls_parse_server_key_exchange`,
+     87/87 `tls_rust` tests, `fuzz_tls` selectors 10–11), verify cipher-bound
+     ECDSA/RSA signatures over `client_random || server_random || params`,
+     derive PMS via X25519 (rejecting all-zero shared secrets), scrub secrets
+     via `VolatileZero`, and advertise `{0x1301, 0xC02B, 0xC02F, 0x009C}` in
+     the unified ClientHello (`tls.cpp:615` GAP retired, `test_tls12_ecdhe.cpp`).
+  3. **MLFQ behavioral aging & decay (`T8-01-followon`, `kernel/sched/mlfq_policy.h`, `sched.cpp`):**
+     Embed `mlfq::MlfqState` on `Task` (`base_band`, `effective_band`,
+     `ticks_in_band`, `enqueued_at_tick`), demoting sustained CPU hogs
+     (`kBandDemoteTicks = {2, 4, 6, 0}`) without letting `SchedYield` reset
+     decay, restoring `base_band` on voluntary sleep/block wakes, and running
+     O(1) bounded per-CPU aging sweeps (`kAgePromoteTicks = 25`, capped at 6
+     head tasks per demotable band) while keeping `kLowBandEscapeValve = 8`
+     and immediate runtime `SetPriorityClass` sync (`[mlfq-aging-selftest] PASS`,
+     `tests/host/test_mlfq_aging.cpp`).
+  4. **Win32 `RegNotifyChangeKeyValue` / `NtNotifyChangeKey`, `SetCaretBlinkTime`, and GDI DIB 5-6-5:**
+     Add `SYS_REGISTRY` `kOpNotifyChangeKey = 12` with a 32-slot spinlock-guarded
+     watch table (ref-counted `KEvent` signalling and sync waiting strictly
+     outside locks, subtree/filter matcher `registry_watch.h`, and cancellation
+     on key close + `TeardownProcessRuntimeResources`), add `SYS_WIN_CARET` ops
+     5–6 backed by compositor `Caret` blink period across both `user32` and
+     `user32_32`, and encode 16bpp `BI_BITFIELDS` R5-G6-B5 via
+     `kDibFormatRgb565Flag = 0x10000u` on `SYS_GDI_{SET,GET}DIBITS`
+     (`tests/host/test_win32_wave6.cpp`).
+- **Why:** Closes every remaining DuetFS v3..v9 follow-up and `T8-01-followon`,
+  unblocks ECDSA-leaf TLS 1.2 servers with forward-secret X25519 key exchange,
+  and replaces high-visibility Win32 registry/caret/DIB stubs with single-source
+  kernel implementations.
+- **Rules out:** Breaking v3..v9 legacy DuetFS images, accepting invalid or
+  non-residue compressed EC points or cross-suite TLS 1.2 SKE signatures,
+  unbounded O(N) aging walks under `g_sched_lock`, or holding `g_watch_lock`
+  across `KEventSet`/`KEventWait`/`KObjectRelease`.
+- **Revisit when:** DuetFS workloads warrant a B-tree directory index, TLS 1.2
+  adds P-256/P-384 ECDHE curves beyond X25519, or GDI needs arbitrary non-555/565
+  `BI_BITFIELDS` masks.

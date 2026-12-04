@@ -30,6 +30,16 @@ extern "C"
         const uint8_t* body;
     } DuetosTlsHandshakeView;
 
+    typedef struct DuetosTlsServerKeyExchangeView
+    {
+        uint16_t named_curve;
+        uint16_t sig_scheme;
+        uint32_t params_len;
+        uint16_t sig_len;
+        uint8_t server_pubkey[32];
+        const uint8_t* signature;
+    } DuetosTlsServerKeyExchangeView;
+
     bool duetos_tls_peek_record(const uint8_t* buf, uint32_t len, DuetosTlsRecordView* out);
     bool duetos_tls_peek_handshake(const uint8_t* buf, uint32_t len, DuetosTlsHandshakeView* out);
     bool duetos_tls_parse_server_hello(const uint8_t* body, uint32_t len, uint8_t server_random[32],
@@ -37,6 +47,7 @@ extern "C"
     bool duetos_tls_parse_certificate_leaf(const uint8_t* body, uint32_t len, const uint8_t** out_leaf_der,
                                            uint32_t* out_leaf_len);
     bool duetos_tls_parse_server_hello_done(const uint8_t* body, uint32_t len);
+    bool duetos_tls_parse_server_key_exchange(const uint8_t* body, uint32_t len, DuetosTlsServerKeyExchangeView* out);
 
     // ---- TLS 1.3 (RFC 8446) ingress parsers --------------------------
     // Mirror `DuetosTls13ServerHello` / `DuetosTls13Certificate` in

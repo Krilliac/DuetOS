@@ -15,8 +15,8 @@ use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::crc_table::CrcTable;
 use crate::format::{
-    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, MAGIC, MAX_TOTAL_BLOCKS, NODES_PER_BLOCK, NODE_COUNT,
-    NODE_KIND_DIR, NODE_SIZE, ROOT_NODE_ID, SUPERBLOCK_LBA, VERSION,
+    DirentBlock, DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, MAGIC, MAX_TOTAL_BLOCKS,
+    NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_SIZE, ROOT_NODE_ID, SUPERBLOCK_LBA, VERSION,
 };
 use crate::fs::{compute_sb_crc, crc_table_err, FsError, FsResult};
 
@@ -69,7 +69,9 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         dev.write_block(layout.snapshot_lba + i, &zero)
             .map_err(|_| FsError::Io)?;
     }
-    dev.write_block(root_extent, &zero).map_err(|_| FsError::Io)?;
+    let mut root_dir_block = [0u8; BLOCK_SIZE];
+    DirentBlock::init_empty(&mut root_dir_block);
+    dev.write_block(root_extent, &root_dir_block).map_err(|_| FsError::Io)?;
 
     // 3. Write the root node — one extent, no children, link_count=1
     //    (a directory's "link" is its self-reference).
@@ -109,7 +111,7 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     for i in 0..layout.snapshot_blocks {
         crc_table.set(layout.snapshot_lba + i, zero_crc);
     }
-    crc_table.set(root_extent, crc32(&zero));
+    crc_table.set(root_extent, crc32(&root_dir_block));
 
     // 6. Build superblock with CRC.
     let mut sb = Superblock {

@@ -118,22 +118,29 @@ previous task (if still `Ready`) on its `last_cpu` runqueue before
 popping the local head. Dead tasks are reaped by a reaper thread
 (`g_reaper_wq`) that frees the stack + Task struct.
 
-**MLFQ band mapping (`SchedBandForProcess`).** Band is derived from the
-owning process's `win32_priority_class` and recomputed on every enqueue
-(so a runtime `SetPriorityClass` takes effect at the task's next
-wake/preemption): REALTIME/HIGH → band 0, ABOVE_NORMAL → band 1,
-NORMAL/default + **every kernel task** (`process == nullptr`) → band 2,
-BELOW_NORMAL/IDLE_PRIORITY_CLASS → band 3. `TaskPriority::Idle` tasks
-bypass banding entirely (Idle band, pinned per-CPU, never stolen, never
-counted in load). `RunqueuePop` scans band 0→3 (then Idle); the wake
-path sets `need_resched` when a woken task outranks the running task's
-band, so a high-priority thread preempts a lower one within one tick.
-**Anti-starvation valve:** every `kLowBandEscapeValve = 8`th pop on a
-CPU with a lower non-empty band dispatches from the lowest non-empty
-band instead — this is also the only mitigation today for the
-priority-inversion hazard (no priority inheritance on `sched::Mutex`,
-GAP-marked). Placement/steal stay band-blind on the aggregate length
-for v0 (steal/balance lift the *highest* band's eligible task).
+**MLFQ band mapping & behavioural aging (`mlfq_policy.h`, `SchedBandForProcess`).**
+Each Normal task carries an `mlfq::MlfqState` with a `base_band` derived from
+its owning process's `win32_priority_class` (REALTIME/HIGH → band 0,
+ABOVE_NORMAL → band 1, NORMAL/default + **every kernel task** → band 2,
+BELOW_NORMAL/IDLE_PRIORITY_CLASS → band 3) and a dynamic `effective_band` in
+`[base_band, 3]`. Runtime `SetPriorityClass` updates `base_band` and snaps
+`effective_band = base_band` on the next enqueue/sweep. **CPU-bound decay:**
+sustained running ticks without voluntary blocking demote a task across bands
+(`kBandDemoteTicks = {2, 4, 6, 0}` — a band-2 hog drops to band 3 after 6
+ticks); `SchedYield` preserves `effective_band` and `ticks_in_band` so yield-
+spinning hogs cannot game the queue. **Interactive boost:** waking from a
+voluntary sleep or wait queue restores `effective_band = base_band` and resets
+`ticks_in_band`, preempting demoted hogs immediately. **Starvation aging:** a
+bounded per-CPU sweep every `kAgeSweepIntervalTicks = 5` ticks inspects up to
+6 head tasks per demotable band (`<= 18` total, O(1)) and promotes tasks
+waiting `>= kAgePromoteTicks = 25` ticks one band toward `base_band` (never
+above `base_band`). `TaskPriority::Idle` tasks bypass banding entirely (Idle
+band, pinned per-CPU, never stolen, never counted in load). **Anti-starvation
+valve:** every `kLowBandEscapeValve = 8`th pop on a CPU with a lower non-empty
+band dispatches from the lowest non-empty band instead — preserving cross-class
+progress and priority-inversion mitigation. Verified at boot by
+`MlfqAgingSelfTest()` (`[mlfq-aging-selftest] PASS`) and on host by
+`tests/host/test_mlfq_aging.cpp`.
 
 **Deferred-zombie handoff (the reaper UAF invariant).** A dying task is
 **never** published to the global zombie list while a CPU is still

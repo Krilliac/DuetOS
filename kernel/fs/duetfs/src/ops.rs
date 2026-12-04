@@ -46,13 +46,13 @@ const MAX_SYMLINK_HOPS: u32 = 8;
 /// can't drive a stack blow-up.
 const PATH_SCRATCH_BYTES: usize = 4096;
 
-fn try_vec_with_capacity<T>(cap: usize) -> FsResult<Vec<T>> {
+pub(crate) fn try_vec_with_capacity<T>(cap: usize) -> FsResult<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(cap).map_err(|_| FsError::Io)?;
     Ok(v)
 }
 
-fn try_push<T>(v: &mut Vec<T>, item: T) -> FsResult<()> {
+pub(crate) fn try_push<T>(v: &mut Vec<T>, item: T) -> FsResult<()> {
     if v.len() == v.capacity() {
         v.try_reserve(1).map_err(|_| FsError::Io)?;
     }
@@ -76,7 +76,7 @@ fn locate_in_extents(extents: &[Extent], offset: u32) -> Option<(usize, u32)> {
     None
 }
 
-fn total_blocks_of(extents: &[Extent]) -> FsResult<u32> {
+pub(crate) fn total_blocks_of(extents: &[Extent]) -> FsResult<u32> {
     let mut total = 0u32;
     for ext in extents {
         total = total.checked_add(ext.blocks).ok_or(FsError::Corrupt)?;
@@ -85,18 +85,18 @@ fn total_blocks_of(extents: &[Extent]) -> FsResult<u32> {
 }
 
 /// Linear cursor over an extent slice so Phase 2/3 walks stay O(total_blocks).
-struct ExtentCursor<'a> {
+pub(crate) struct ExtentCursor<'a> {
     exts: &'a [Extent],
     idx: usize,
     off: u32,
 }
 
 impl<'a> ExtentCursor<'a> {
-    fn new(exts: &'a [Extent]) -> Self {
+    pub(crate) fn new(exts: &'a [Extent]) -> Self {
         Self { exts, idx: 0, off: 0 }
     }
 
-    fn next_lba(&mut self) -> Option<u32> {
+    pub(crate) fn next_lba(&mut self) -> Option<u32> {
         while self.idx < self.exts.len() {
             let e = self.exts[self.idx];
             if self.off < e.blocks {
@@ -174,7 +174,7 @@ fn combine_extents(
     Ok(Some(out))
 }
 
-fn undo_alloc_runs(bitmap: &mut BitmapAllocator, runs: &[Extent]) {
+pub(crate) fn undo_alloc_runs(bitmap: &mut BitmapAllocator, runs: &[Extent]) {
     for &r in runs {
         if r.blocks > 0 {
             bitmap.free_run(r.block, r.blocks);
@@ -182,9 +182,9 @@ fn undo_alloc_runs(bitmap: &mut BitmapAllocator, runs: &[Extent]) {
     }
 }
 
-struct CowPlan {
-    new_extents: Vec<Extent>,
-    alloc_runs: Vec<Extent>,
+pub(crate) struct CowPlan {
+    pub(crate) new_extents: Vec<Extent>,
+    pub(crate) alloc_runs: Vec<Extent>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -564,7 +564,7 @@ fn try_plan_side_compaction(
 /// 2. Extent-aligned window widening to absorb split/adjacent extents (up to
 ///    full-file compaction `[0..target_blocks)`).
 /// 3. Tight-space side-compaction of 2-3 small adjacent untouched extents.
-fn plan_cow_extents(
+pub(crate) fn plan_cow_extents(
     old_exts: &[Extent],
     target_blocks: u32,
     cow_start: u32,
@@ -965,10 +965,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         self.read_at(node_id, 0, dst)
     }
 
-    /// Add a hard link at parent/new_name to an existing file. The
-    /// target must be a file (not a dir — directory hard-links would
-    /// allow cycles). Increments link_count; the node is not freed
-    /// until link_count reaches 0.
+    /// Add a hard link at `parent/new_name` to an existing file or symlink.
+    /// The target must not be a directory (directory hard links would allow
+    /// cycles). Inserts a distinct dirent `(target_id, new_name)` into `parent`
+    /// without mutating `target.name` and increments `link_count`; the inode is
+    /// reclaimed only when `link_count` reaches 0.
     pub fn link(&mut self, target_id: u32, parent_id: u32, new_name: &[u8]) -> FsResult<()> {
         if self.dev.is_read_only() {
             return Err(FsError::ReadOnly);
@@ -978,37 +979,22 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         if parent.kind != NODE_KIND_DIR {
             return Err(FsError::NotADir);
         }
-        if self.find_in_dir(&parent, new_name).is_ok() {
-            return Err(FsError::NameExists);
+        match self.find_in_dir(&parent, new_name) {
+            Ok(_) => return Err(FsError::NameExists),
+            Err(FsError::NotFound) => {}
+            Err(e) => return Err(e),
         }
         let mut target = self.read_node(target_id)?;
         if target.kind != NODE_KIND_FILE && target.kind != NODE_KIND_SYMLINK {
             return Err(FsError::Invalid);
         }
-        target.link_count += 1;
-        self.write_node(target_id, &target)?;
-        // Append the same node id to the parent's child list — but
-        // we need the directory entry to use a *different* visible
-        // name. v3's dir-entry shape is just a u32 child id; the
-        // child's `name` field holds its name. So a "hard link"
-        // here means `target_id` appears more than once in the
-        // dir-children block, and the most recent name wins for
-        // lookup. That matches POSIX where link(2) creates a new
-        // dirent pointing at the same inode but doesn't rename
-        // the inode itself.
-        //
-        // To avoid the name collision we record the new name in a
-        // copy of the target — but storing two names per node
-        // doesn't fit in a fixed Node. v3's compromise: hard links
-        // share both the inode AND the name. Renaming via link(2)
-        // is therefore not supported; the name passed in must
-        // equal target's existing name. Future slice: dirent table.
-        if new_name != target.name_bytes() {
-            target.link_count -= 1;
-            self.write_node(target_id, &target)?;
-            return Err(FsError::Invalid);
+        let next_links = target.link_count.checked_add(1).ok_or(FsError::Invalid)?;
+        self.dir_add_child(parent_id, target_id, new_name)?;
+        target.link_count = next_links;
+        if let Err(e) = self.write_node(target_id, &target) {
+            let _ = self.dir_remove_child_by_name(parent_id, new_name);
+            return Err(e);
         }
-        self.dir_add_child(parent_id, target_id)?;
         Ok(())
     }
 
@@ -1030,12 +1016,173 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         } else {
             None
         };
-        self.dir_remove_child(parent_id, target.node_id)?;
+        let removed_id = self.dir_remove_child_by_name(parent_id, name)?;
+        debug_assert_eq!(removed_id, target.node_id);
         if let Some(exts) = extents_to_free {
             self.free_node_and_extents(target.node_id, &node, &exts)?;
         } else {
             node.link_count -= 1;
+            if node.parent_id == parent_id {
+                if let Some(live_parent) = self.find_any_parent_dir_for(target.node_id, parent_id)? {
+                    node.parent_id = live_parent;
+                }
+            }
             self.write_node(target.node_id, &node)?;
+        }
+        Ok(())
+    }
+
+    /// Rename / move a directory entry from `(old_parent_id, old_name)` to
+    /// `(new_parent_id, new_name)` following POSIX semantics:
+    /// - Updates only the moved dirent without overwriting `Node::name` so
+    ///   sibling hard links keep their own names and `link_count` stays exact.
+    /// - Rejects moving a directory into itself or any descendant.
+    /// - When `(new_parent_id, new_name)` already exists:
+    ///   - Same inode -> no-op (`Ok(())`, POSIX `rename(2)`).
+    ///   - Dir replacing non-dir -> `NotADir`; non-dir replacing dir -> `NotAFile`;
+    ///     dir replacing non-empty dir -> `DirNotEmpty`.
+    ///   - Otherwise atomically replaces target dirent and decrements / frees
+    ///     the replaced inode cleanly.
+    pub fn rename(&mut self, old_parent_id: u32, old_name: &[u8], new_parent_id: u32, new_name: &[u8]) -> FsResult<()> {
+        if self.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        self.validate_name(old_name)?;
+        self.validate_name(new_name)?;
+
+        let old_parent = self.read_node(old_parent_id)?;
+        if old_parent.kind != NODE_KIND_DIR {
+            return Err(FsError::NotADir);
+        }
+        let new_parent = self.read_node(new_parent_id)?;
+        if new_parent.kind != NODE_KIND_DIR {
+            return Err(FsError::NotADir);
+        }
+
+        let src = self.find_in_dir(&old_parent, old_name)?;
+        if src.node_id == ROOT_NODE_ID {
+            return Err(FsError::Invalid);
+        }
+        if old_parent_id == new_parent_id && old_name == new_name {
+            return Ok(());
+        }
+
+        // Prevent moving a directory into itself or any of its descendants,
+        // and fail closed if the destination parent chain contains a cycle.
+        if src.node.kind == NODE_KIND_DIR && old_parent_id != new_parent_id {
+            let mut cur = new_parent_id;
+            let mut reached_root = false;
+            for _ in 0..self.sb.node_count {
+                if cur == src.node_id {
+                    return Err(FsError::Invalid);
+                }
+                if cur == ROOT_NODE_ID {
+                    reached_root = true;
+                    break;
+                }
+                let anc = self.read_node(cur)?;
+                if anc.kind != NODE_KIND_DIR {
+                    return Err(FsError::Corrupt);
+                }
+                cur = anc.parent_id;
+            }
+            if !reached_root {
+                return Err(FsError::Corrupt);
+            }
+        }
+
+        let dst_opt = match self.find_in_dir(&new_parent, new_name) {
+            Ok(r) => Some(r),
+            Err(FsError::NotFound) => None,
+            Err(e) => return Err(e),
+        };
+
+        let dst_exts_to_free = if let Some(dst) = dst_opt {
+            if dst.node_id == src.node_id {
+                return Ok(());
+            }
+            if dst.node_id == ROOT_NODE_ID {
+                return Err(FsError::Invalid);
+            }
+            if src.node.kind == NODE_KIND_DIR {
+                if dst.node.kind != NODE_KIND_DIR {
+                    return Err(FsError::NotADir);
+                }
+                if dst.node.child_count > 0 {
+                    return Err(FsError::DirNotEmpty);
+                }
+            } else if dst.node.kind == NODE_KIND_DIR {
+                return Err(FsError::NotAFile);
+            }
+            if dst.node.link_count <= 1 {
+                Some(self.load_node_extents(&dst.node)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if old_parent_id == new_parent_id {
+            match dst_opt {
+                None => self.dir_rename_entry_in_place(old_parent_id, old_name, new_name)?,
+                Some(dst) => {
+                    self.dir_same_dir_replace(old_parent_id, old_name, new_name)?;
+                    if let Some(exts) = dst_exts_to_free {
+                        self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
+                    } else {
+                        let mut dnode = dst.node;
+                        dnode.link_count -= 1;
+                        if dnode.parent_id == new_parent_id {
+                            if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
+                                dnode.parent_id = live_parent;
+                            }
+                        }
+                        self.write_node(dst.node_id, &dnode)?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+
+        // Cross-directory rename.
+        match dst_opt {
+            None => {
+                self.dir_add_child(new_parent_id, src.node_id, new_name)?;
+                if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
+                    let _ = self.dir_remove_child_by_name(new_parent_id, new_name);
+                    return Err(e);
+                }
+                if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
+                    let mut snode = self.read_node(src.node_id)?;
+                    snode.parent_id = new_parent_id;
+                    self.write_node(src.node_id, &snode)?;
+                }
+            }
+            Some(dst) => {
+                self.dir_replace_entry_target(new_parent_id, new_name, src.node_id)?;
+                if let Err(e) = self.dir_remove_child_by_name(old_parent_id, old_name) {
+                    let _ = self.dir_replace_entry_target(new_parent_id, new_name, dst.node_id);
+                    return Err(e);
+                }
+                if src.node.kind == NODE_KIND_DIR || src.node.parent_id == old_parent_id {
+                    let mut snode = self.read_node(src.node_id)?;
+                    snode.parent_id = new_parent_id;
+                    self.write_node(src.node_id, &snode)?;
+                }
+                if let Some(exts) = dst_exts_to_free {
+                    self.free_node_and_extents(dst.node_id, &dst.node, &exts)?;
+                } else {
+                    let mut dnode = dst.node;
+                    dnode.link_count -= 1;
+                    if dnode.parent_id == new_parent_id {
+                        if let Some(live_parent) = self.find_any_parent_dir_for(dst.node_id, new_parent_id)? {
+                            dnode.parent_id = live_parent;
+                        }
+                    }
+                    self.write_node(dst.node_id, &dnode)?;
+                }
+            }
         }
         Ok(())
     }

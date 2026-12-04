@@ -411,39 +411,128 @@ bool GetCurve(CurveId id, Curve* out)
 
 bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out)
 {
-    // SEC1 uncompressed: 0x04 || X(field_bytes) || Y(field_bytes).
-    // GAP: compressed forms (0x02/0x03) are not accepted — fail closed.
-    if (point == nullptr || len != 1u + 2u * curve.field_bytes)
-        return false;
-    if (point[0] != 0x04)
+    if (point == nullptr || out == nullptr || len == 0 || curve.field_bytes == 0)
         return false;
 
-    const u8* xb = point + 1;
-    const u8* yb = point + 1 + curve.field_bytes;
-    if (!duetos::crypto::BigIntFromBytesBE(&out->x, xb, curve.field_bytes))
-        return false;
-    if (!duetos::crypto::BigIntFromBytesBE(&out->y, yb, curve.field_bytes))
-        return false;
-    out->infinity = false;
+    const u8 form = point[0];
+    if (form == 0x04)
+    {
+        // SEC1 uncompressed: 0x04 || X(field_bytes) || Y(field_bytes).
+        if (len != 1u + 2u * curve.field_bytes)
+            return false;
 
-    // Coordinates must be in [0, p).
-    if (duetos::crypto::BigIntCompare(out->x, curve.p) >= 0)
-        return false;
-    if (duetos::crypto::BigIntCompare(out->y, curve.p) >= 0)
-        return false;
+        const u8* xb = point + 1;
+        const u8* yb = point + 1 + curve.field_bytes;
+        BigInt x{};
+        BigInt y{};
+        if (!duetos::crypto::BigIntFromBytesBE(&x, xb, curve.field_bytes))
+            return false;
+        if (!duetos::crypto::BigIntFromBytesBE(&y, yb, curve.field_bytes))
+            return false;
 
-    // On-curve check: y^2 == x^3 + a*x + b (mod p).
-    BigInt lhs{}, x2{}, x3{}, ax{}, rhs{};
-    FpMul(&lhs, out->y, out->y, curve.p);
-    FpMul(&x2, out->x, out->x, curve.p);
-    FpMul(&x3, x2, out->x, curve.p);
-    FpMul(&ax, curve.a, out->x, curve.p);
-    FpAdd(&rhs, x3, ax, curve.p);
-    FpAdd(&rhs, rhs, curve.b, curve.p);
-    if (duetos::crypto::BigIntCompare(lhs, rhs) != 0)
-        return false;
+        // Coordinates must be in [0, p).
+        if (duetos::crypto::BigIntCompare(x, curve.p) >= 0)
+            return false;
+        if (duetos::crypto::BigIntCompare(y, curve.p) >= 0)
+            return false;
 
-    return true;
+        // On-curve check: y^2 == x^3 + a*x + b (mod p).
+        BigInt lhs{}, x2{}, x3{}, ax{}, rhs{};
+        FpMul(&lhs, y, y, curve.p);
+        FpMul(&x2, x, x, curve.p);
+        FpMul(&x3, x2, x, curve.p);
+        FpMul(&ax, curve.a, x, curve.p);
+        FpAdd(&rhs, x3, ax, curve.p);
+        FpAdd(&rhs, rhs, curve.b, curve.p);
+        if (duetos::crypto::BigIntCompare(lhs, rhs) != 0)
+            return false;
+
+        duetos::crypto::BigIntCopy(&out->x, x);
+        duetos::crypto::BigIntCopy(&out->y, y);
+        out->infinity = false;
+        return true;
+    }
+
+    if (form == 0x02 || form == 0x03)
+    {
+        // SEC1 compressed: 0x02 (even Y) or 0x03 (odd Y) || X(field_bytes).
+        if (len != 1u + curve.field_bytes)
+            return false;
+
+        // Both NIST P-256 and P-384 satisfy p == 3 (mod 4), so the modular
+        // square root of a quadratic residue rhs is rhs^((p + 1) / 4) mod p.
+        if (curve.p.used == 0 || (curve.p.limbs[0] & 3u) != 3u)
+            return false;
+
+        BigInt x{};
+        if (!duetos::crypto::BigIntFromBytesBE(&x, point + 1, curve.field_bytes))
+            return false;
+        if (duetos::crypto::BigIntCompare(x, curve.p) >= 0)
+            return false;
+
+        // Compute rhs = x^3 + a*x + b (mod p).
+        BigInt x2{}, x3{}, ax{}, rhs{};
+        FpMul(&x2, x, x, curve.p);
+        FpMul(&x3, x2, x, curve.p);
+        FpMul(&ax, curve.a, x, curve.p);
+        FpAdd(&rhs, x3, ax, curve.p);
+        FpAdd(&rhs, rhs, curve.b, curve.p);
+
+        // Compute exp = (p + 1) / 4.
+        BigInt one{};
+        duetos::crypto::BigIntZero(&one);
+        one.limbs[0] = 1;
+        one.used = 1;
+        BigInt p_plus_1{};
+        duetos::crypto::BigIntAdd(&p_plus_1, curve.p, one);
+        BigInt exp{};
+        duetos::crypto::BigIntZero(&exp);
+        for (u32 i = 0; i < p_plus_1.used; ++i)
+        {
+            u32 limb = p_plus_1.limbs[i] >> 2;
+            if (i + 1 < p_plus_1.used)
+                limb |= (p_plus_1.limbs[i + 1] & 3u) << 30;
+            exp.limbs[i] = limb;
+        }
+        exp.used = p_plus_1.used;
+        while (exp.used > 0 && exp.limbs[exp.used - 1] == 0)
+            --exp.used;
+
+        // Candidate square root: y = rhs^((p + 1) / 4) mod p.
+        BigInt y{};
+        duetos::crypto::BigIntModExp(&y, rhs, exp, curve.p);
+
+        // Verify y^2 == rhs (mod p) — fails closed for quadratic non-residues.
+        BigInt y2{};
+        FpMul(&y2, y, y, curve.p);
+        if (duetos::crypto::BigIntCompare(y2, rhs) != 0)
+            return false;
+
+        // Neither P-256 nor P-384 has a point with y == 0 (prime group order);
+        // fail closed rather than allowing p - 0 == p out-of-range underflow.
+        if (duetos::crypto::BigIntIsZero(y))
+            return false;
+
+        // Adjust parity to match prefix byte (0x02 = even, 0x03 = odd).
+        const bool want_odd = (form == 0x03);
+        const bool is_odd = (y.limbs[0] & 1u) != 0;
+        if (is_odd != want_odd)
+        {
+            BigInt neg_y{};
+            duetos::crypto::BigIntSub(&neg_y, curve.p, y);
+            duetos::crypto::BigIntCopy(&y, neg_y);
+        }
+        if (((y.limbs[0] & 1u) != 0) != want_odd)
+            return false;
+
+        duetos::crypto::BigIntCopy(&out->x, x);
+        duetos::crypto::BigIntCopy(&out->y, y);
+        out->infinity = false;
+        return true;
+    }
+
+    // All other SEC1 form prefixes (0x00, 0x01, 0x05, 0x06, 0x07, ...) fail closed.
+    return false;
 }
 
 bool EcdsaVerify(const Curve& curve, const Point& pubkey, const u8* hash, u32 hlen, const u8* r_be, u32 r_len,
@@ -615,6 +704,85 @@ void EcSelfTest()
         }
     }
 
+    // --- P-256 compressed positive: 0x03 matches KAT (Y ends in 0xb7, odd),
+    //     0x02 recovers -Q (even Y = p - q256.y).
+    {
+        u8 comp256[1 + 32];
+        comp256[0] = 0x03;
+        for (u32 i = 0; i < 32; ++i)
+            comp256[1 + i] = kEcK256Pub[1 + i];
+        Point q256_c{};
+        if (!ParsePublicKey(c256, comp256, sizeof(comp256), &q256_c) ||
+            duetos::crypto::BigIntCompare(q256_c.x, q256.x) != 0 ||
+            duetos::crypto::BigIntCompare(q256_c.y, q256.y) != 0)
+        {
+            EcSelfTestFail("p256-compressed-03", 0xEC'07u);
+            return;
+        }
+        if (!EcdsaVerify(c256, q256_c, kEcK256Hash, sizeof(kEcK256Hash), kEcK256R, sizeof(kEcK256R), kEcK256S,
+                         sizeof(kEcK256S)))
+        {
+            EcSelfTestFail("p256-compressed-verify", 0xEC'08u);
+            return;
+        }
+        comp256[0] = 0x02;
+        Point q256_even{};
+        BigInt want_even_y{};
+        duetos::crypto::BigIntSub(&want_even_y, c256.p, q256.y);
+        if (!ParsePublicKey(c256, comp256, sizeof(comp256), &q256_even) ||
+            duetos::crypto::BigIntCompare(q256_even.x, q256.x) != 0 ||
+            duetos::crypto::BigIntCompare(q256_even.y, want_even_y) != 0 || (q256_even.y.limbs[0] & 1u) != 0)
+        {
+            EcSelfTestFail("p256-compressed-02", 0xEC'09u);
+            return;
+        }
+    }
+
+    // --- P-256 compressed negatives: non-residue x, x >= p, wrong len, bad prefix.
+    {
+        Point junk{};
+        // x = 1 is a quadratic non-residue on P-256.
+        u8 nonres[1 + 32] = {0};
+        nonres[0] = 0x02;
+        nonres[32] = 0x01;
+        if (ParsePublicKey(c256, nonres, sizeof(nonres), &junk))
+        {
+            EcSelfTestFail("p256-neg-nonresidue", 0xEC'0Au);
+            return;
+        }
+        // x == p (out of range).
+        u8 x_ge_p[1 + 32];
+        x_ge_p[0] = 0x02;
+        for (u32 i = 0; i < 32; ++i)
+            x_ge_p[1 + i] = kEcP256P[i];
+        if (ParsePublicKey(c256, x_ge_p, sizeof(x_ge_p), &junk))
+        {
+            EcSelfTestFail("p256-neg-x-ge-p", 0xEC'0Bu);
+            return;
+        }
+        // Wrong length (compressed prefix with uncompressed length or truncated).
+        u8 bad_len[1 + 64] = {0};
+        bad_len[0] = 0x03;
+        for (u32 i = 0; i < 32; ++i)
+            bad_len[1 + i] = kEcK256Pub[1 + i];
+        if (ParsePublicKey(c256, bad_len, sizeof(bad_len), &junk) || ParsePublicKey(c256, bad_len, 32, &junk))
+        {
+            EcSelfTestFail("p256-neg-bad-len", 0xEC'0Cu);
+            return;
+        }
+        // Bad prefix bytes (0x00, 0x01, 0x05, 0x06, 0x07).
+        const u8 bad_prefixes[] = {0x00, 0x01, 0x05, 0x06, 0x07};
+        for (u8 pfx : bad_prefixes)
+        {
+            bad_len[0] = pfx;
+            if (ParsePublicKey(c256, bad_len, 33, &junk) || ParsePublicKey(c256, bad_len, 65, &junk))
+            {
+                EcSelfTestFail("p256-neg-bad-prefix", 0xEC'0Du);
+                return;
+            }
+        }
+    }
+
     // --- P-384 positive: the KAT signature must verify.
     Curve c384{};
     if (!GetCurve(CurveId::P384, &c384))
@@ -635,6 +803,50 @@ void EcSelfTest()
         return;
     }
 
+    // --- P-384 compressed positive: 0x03 matches KAT (Y ends in 0x6d, odd),
+    //     0x02 recovers -Q (even Y = p - q384.y).
+    {
+        u8 comp384[1 + 48];
+        comp384[0] = 0x03;
+        for (u32 i = 0; i < 48; ++i)
+            comp384[1 + i] = kEcK384Pub[1 + i];
+        Point q384_c{};
+        if (!ParsePublicKey(c384, comp384, sizeof(comp384), &q384_c) ||
+            duetos::crypto::BigIntCompare(q384_c.x, q384.x) != 0 ||
+            duetos::crypto::BigIntCompare(q384_c.y, q384.y) != 0)
+        {
+            EcSelfTestFail("p384-compressed-03", 0xEC'14u);
+            return;
+        }
+        if (!EcdsaVerify(c384, q384_c, kEcK384Hash, sizeof(kEcK384Hash), kEcK384R, sizeof(kEcK384R), kEcK384S,
+                         sizeof(kEcK384S)))
+        {
+            EcSelfTestFail("p384-compressed-verify", 0xEC'15u);
+            return;
+        }
+        comp384[0] = 0x02;
+        Point q384_even{};
+        BigInt want_even_y{};
+        duetos::crypto::BigIntSub(&want_even_y, c384.p, q384.y);
+        if (!ParsePublicKey(c384, comp384, sizeof(comp384), &q384_even) ||
+            duetos::crypto::BigIntCompare(q384_even.x, q384.x) != 0 ||
+            duetos::crypto::BigIntCompare(q384_even.y, want_even_y) != 0 || (q384_even.y.limbs[0] & 1u) != 0)
+        {
+            EcSelfTestFail("p384-compressed-02", 0xEC'16u);
+            return;
+        }
+        // Negative: x = 1 is also a quadratic non-residue on P-384.
+        u8 nonres384[1 + 48] = {0};
+        nonres384[0] = 0x03;
+        nonres384[48] = 0x01;
+        Point junk{};
+        if (ParsePublicKey(c384, nonres384, sizeof(nonres384), &junk))
+        {
+            EcSelfTestFail("p384-neg-nonresidue", 0xEC'17u);
+            return;
+        }
+    }
+
     // --- P-384 negative: a tampered hash byte must fail.
     {
         u8 bad_h[sizeof(kEcK384Hash)];
@@ -648,8 +860,7 @@ void EcSelfTest()
         }
     }
 
-    arch::SerialWrite("[ec-selftest] PASS (P-256+P-384 ECDSA verify; "
-                      "4 positive checks / 4 negative: tampered-r, s-range, off-curve, tampered-hash)\n");
+    arch::SerialWrite("[ec-selftest] PASS (P-256+P-384 ECDSA verify + SEC1 compressed 0x02/0x03 decompression)\n");
 }
 
 } // namespace duetos::net::ec

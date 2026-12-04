@@ -1248,15 +1248,17 @@ DuetFS v3..v9 ships per-block CRCs (multi-block up to 32 CRC blocks =
 journaled Copy-on-Write file-data and snapshot-pinned directory writes,
 single-level indirect extent blocks (`Node::indirect_extent_block`, 4 KiB
 `DEXT` block holding up to 510 additional extents -> 518 total extents per
-file, full CoW/journal/snapshot/CRC/`fsck` coverage, and automatic reclamation
-when shrinking `<= 8` extents), sym/hard links, fsck, on-disk auto-mount,
-userland syscall surface, auto-symlink resolution, and `mkfs.duetfs`.
-Pending, in rough priority:
-
-1. **Separate dirent table** — decouple hard-link names from the
-   inode's `name` (today's v3 caveat).
-2. **Multi-block dirs + B-tree directory index** — bump the
-   1024-child cap.
+file/directory, full CoW/journal/snapshot/CRC/`fsck` coverage, and automatic
+reclamation when shrinking `<= 8` extents), separate named dirent blocks
+(`DDIR` magic, 56 × 72-byte named slots per 4 KiB block across inline +
+indirect directory extents up to 29,008 entries/dir, decoupling hard-link
+names from `Node::name`, POSIX `rename`, and transparent CoW upgrade of
+legacy `[u32]` directory blocks; 76/76 hosted `duetfs` Rust tests), sym/hard
+links, fsck, on-disk auto-mount, userland syscall surface, auto-symlink
+resolution, and `mkfs.duetfs`.
+All planned DuetFS v3..v9 follow-ups have landed (a future B-tree directory
+index is only warranted if real workloads exceed linear multi-block scan
+latency).
 
 (AES-XTS + Argon2 KDF encryption tier in `crypto.rs`, LZ4
 compression in `compress.rs`, and snapshots in `snapshot.rs`
@@ -1278,7 +1280,7 @@ are ABI — do not reuse retired numbers.
 | T5-03 | mm | P2 | Real KASLR in the UEFI loader (memory-map scan, random 2 MiB-aligned base in a 64 MiB window, boot-info handoff, boot-log report). **Same work as Linux-CVE Class II follow-up.** | Two cold boots show different kernel `.text` load addresses. |
 | T6-05 | win32 | complete — 2026-12-04 | MSVC x64 C++ EH captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first, and supports `throw;` rethrow plus throwing a new exception from inside a catch funclet across both FH3 and FH4 via the per-thread active-catch stack (`userland/libs/vcruntime140/cxx_rethrow.h`, pinned by `tests/host/test_cxxeh_rethrow.cpp`). Remaining incremental extensions are non-trivial copy-ctor catch objects and ESTypeList. | `cxxeh_pe` prints all eight subtest PASS markers (`int-catch`, `class-ref-catch`, `destructor-unwind`, `catch-all`, `nested-rethrow`, `cross-function-rethrow`, `throw-from-catch`, `rethrow-caught-in-catch`), `[cxxeh] RESULT PASS`, and exits 0. |
 | T7-04 | fs | P2 | Scoped NTFS write: create, write, truncate, delete, rename with MFT/index/journal/bitmap updates; no compression/encryption/ADS for v0. | PEs can perform basic writes to NTFS volumes. |
-| T8-01-followon | sched | P3 | **Bands landed 2026-06-10** (4 MLFQ bands from `win32_priority_class`, band-0-first pop, wake-preempt, escape valve — acceptance met: high-prio preempts low within one tick). **Residual:** behavioural *aging/decay* (demote a quantum-hog, promote a starved task) — v0 fixes band by priority class, not behaviour; the escape valve is the only anti-starvation mechanism. Lower priority now (the user-visible preemption works); revisit if a workload shows fixed bands mis-schedule. | A CPU-bound band-2 task that never yields is demoted below a freshly-ready band-2 interactive task. |
+| T8-01-followon | sched | complete — 2026-12-04 | 4 MLFQ bands from `win32_priority_class` plus behavioural aging/decay (`kernel/sched/mlfq_policy.h` + `sched.cpp`): sustained CPU burn demotes across bands (`kBandDemoteTicks = {2, 4, 6, 0}`), `SchedYield` does not reset decay, voluntary sleep/block wakes restore `base_band`, and bounded per-CPU aging sweeps (`kAgePromoteTicks = 25`) promote starved demoted tasks step-by-step back toward `base_band` while preserving `kLowBandEscapeValve` and immediate runtime `SetPriorityClass` sync. | `[mlfq-aging-selftest] PASS (decay + interactive-boost + starvation-aging)` at boot + `tests/host/test_mlfq_aging.cpp` PASS. |
 
 ---
 

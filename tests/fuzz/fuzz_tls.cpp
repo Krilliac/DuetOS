@@ -22,10 +22,18 @@
 // coverage-guided mutator distributes input among them.
 
 #include "net/tls.h"
+#include "debug/probes.h"
 #include "duetos_tls.h"
 
 #include <cstddef>
 #include <cstdint>
+
+// ec.cpp's boot self-test fires KBP_PROBE_V on a failed sub-check; the
+// harness never runs the self-test, so a no-op ProbeFire satisfies the link.
+namespace duetos::debug
+{
+void ProbeFire(ProbeId, u64, u64) {}
+} // namespace duetos::debug
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
@@ -36,7 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     const duetos::u8* body = reinterpret_cast<const duetos::u8*>(data) + 1;
     const duetos::u32 body_len = static_cast<duetos::u32>(size - 1);
 
-    // Ten parsers, dispatched by the low nibble of the selector.
+    // Twelve targets, dispatched by the low nibble of the selector.
     switch (sel & 0xF)
     {
     case 0:
@@ -98,6 +106,32 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         (void)duetos_tls13_strip_inner_plaintext(body, body_len, &content_type, &payload_len);
         break;
     }
+    case 10:
+    {
+        DuetosTlsServerKeyExchangeView raw{};
+        (void)duetos_tls_parse_server_key_exchange(body, body_len, &raw);
+        duetos::net::tls::ServerKeyExchangeView ske{};
+        (void)duetos::net::tls::TlsParseServerKeyExchange(body, body_len, &ske);
+        break;
+    }
+    case 11:
+    {
+        // Drive the TLS 1.2 ECDHE/RSA state machine directly on fuzzed server
+        // records (keep Connection static so the ~19 KiB struct stays off stack).
+        static duetos::net::tls::Connection conn{};
+        static constexpr duetos::u8 kClientRand[duetos::net::tls::kClientRandomBytes] = {1};
+        static constexpr duetos::u8 kPms[duetos::net::tls::kPreMasterSecretBytes] = {0x03, 0x03, 0x42};
+        static constexpr duetos::u8 kPriv[duetos::net::tls::kX25519KeyBytes] = {0x55};
+        duetos::u8 out[1024];
+        if (duetos::net::tls::ConnectionStart(&conn, kClientRand, kPms, "fuzz.duetos.test", out, sizeof(out)) > 0)
+        {
+            duetos::net::tls::ConnectionSetEcdheKey(&conn, kPriv);
+            auto nz = []() -> duetos::u8 { return 0x42; };
+            (void)duetos::net::tls::ConnectionFeed(&conn, body, body_len, out, sizeof(out), nz);
+            duetos::net::tls::ConnectionWipeSecrets(&conn);
+        }
+        break;
+    }
     default:
     {
         // Run them all so a chained-record-then-handshake-then-cert
@@ -107,6 +141,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         (void)duetos::net::tls::TlsPeekRecord(body, body_len, &rv);
         duetos::net::tls::HandshakeView hv{};
         (void)duetos::net::tls::TlsPeekHandshake(body, body_len, &hv);
+        duetos::net::tls::ServerKeyExchangeView ske{};
+        (void)duetos::net::tls::TlsParseServerKeyExchange(body, body_len, &ske);
         break;
     }
     }

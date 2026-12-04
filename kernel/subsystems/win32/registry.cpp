@@ -12,9 +12,13 @@
  */
 
 #include "subsystems/win32/registry.h"
+#include "subsystems/win32/registry_watch.h"
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
+#include "ipc/handle_table.h"
+#include "ipc/kevent.h"
+#include "ipc/kobject.h"
 #include "log/klog.h"
 #include "mm/paging.h"
 #include "proc/process.h"
@@ -183,6 +187,7 @@ constexpr i64 kNtStatusInvalidHandle = static_cast<i64>(static_cast<u32>(0xC0000
 constexpr i64 kNtStatusInvalidParameter = static_cast<i64>(static_cast<u32>(0xC000000D));
 constexpr i64 kNtStatusBufferTooSmall = static_cast<i64>(static_cast<u32>(0xC0000023));
 constexpr i64 kNtStatusInsufficientResources = static_cast<i64>(static_cast<u32>(0xC000009A));
+constexpr i64 kNtStatusCancelled = static_cast<i64>(static_cast<u32>(0xC0000120));
 
 // Sidecar mutable-value pool. The static tree is constexpr;
 // NtSetValueKey / NtDeleteValueKey land their writes into the
@@ -205,6 +210,22 @@ constexpr u32 kSidecarNameMax = 64;
 constexpr u32 kSidecarDataMax = 256;
 constexpr u32 kDynKeyCap = 64;
 constexpr u32 kDynPathMax = 128;
+constexpr u32 kMaxRegWatches = 32;
+constexpr u32 kMaxRegWatchesPerProcess = 8;
+
+struct RegWatch
+{
+    bool in_use;
+    bool watch_subtree;
+    bool is_sync;
+    u8 _pad;
+    u32 notify_filter;
+    u64 owner_pid;
+    u64 key_handle; // open registry handle, or 0 for predefined HKEY_* sentinel
+    u64 root;       // normalized kHkey* sentinel
+    char path[kDynPathMax];
+    ipc::KObject* event_obj; // owned KObject* ref to KEvent
+};
 
 struct SidecarValue
 {
@@ -227,10 +248,199 @@ struct DynRegKey
 };
 
 constinit sync::SpinLock g_sidecar_lock{};
+constinit sync::SpinLock g_watch_lock{};
 constexpr u64 kRegHandleLockShards = 16;
 constinit sync::SpinLock g_reg_handle_locks[kRegHandleLockShards] = {};
 SidecarValue g_sidecar[kSidecarValueCap];
 DynRegKey g_dyn_keys[kDynKeyCap];
+RegWatch g_watches[kMaxRegWatches] = {};
+
+void CopyRegPathCapped(char* dst, u32 cap, const char* src)
+{
+    if (cap == 0u)
+        return;
+    u32 i = 0u;
+    if (src != nullptr)
+    {
+        for (; i + 1u < cap && src[i] != '\0'; ++i)
+            dst[i] = src[i];
+    }
+    dst[i] = '\0';
+}
+
+void ClearWatchSlotLocked(RegWatch& w)
+{
+    w.in_use = false;
+    w.watch_subtree = false;
+    w.is_sync = false;
+    w._pad = 0;
+    w.notify_filter = 0;
+    w.owner_pid = 0;
+    w.key_handle = 0;
+    w.root = 0;
+    w.path[0] = '\0';
+    w.event_obj = nullptr;
+}
+
+void SignalAndReleaseWatchEvents(ipc::KObject** events, u32 count)
+{
+    for (u32 i = 0u; i < count; ++i)
+    {
+        if (events[i] != nullptr)
+        {
+            ipc::KEventSet(reinterpret_cast<ipc::KEvent*>(events[i]));
+            ipc::KObjectRelease(events[i]);
+        }
+    }
+}
+
+bool RegisterWatchSlot(u64 owner_pid, u64 key_handle, u64 root, const char* path, bool watch_subtree, u32 notify_filter,
+                       bool is_sync, ipc::KObject* event_obj, u32* out_slot)
+{
+    sync::SpinLockGuard guard(g_watch_lock);
+    u32 owned_count = 0u;
+    u32 free_idx = kMaxRegWatches;
+    for (u32 i = 0u; i < kMaxRegWatches; ++i)
+    {
+        if (g_watches[i].in_use)
+        {
+            if (g_watches[i].owner_pid == owner_pid)
+                ++owned_count;
+        }
+        else if (free_idx == kMaxRegWatches)
+        {
+            free_idx = i;
+        }
+    }
+    if (owned_count >= kMaxRegWatchesPerProcess || free_idx == kMaxRegWatches)
+        return false;
+
+    g_watches[free_idx].in_use = true;
+    g_watches[free_idx].watch_subtree = watch_subtree;
+    g_watches[free_idx].is_sync = is_sync;
+    g_watches[free_idx]._pad = 0;
+    g_watches[free_idx].notify_filter = notify_filter;
+    g_watches[free_idx].owner_pid = owner_pid;
+    g_watches[free_idx].key_handle = key_handle;
+    g_watches[free_idx].root = root;
+    CopyRegPathCapped(g_watches[free_idx].path, sizeof(g_watches[free_idx].path), path);
+    g_watches[free_idx].event_obj = event_obj;
+    if (out_slot != nullptr)
+        *out_slot = free_idx;
+    return true;
+}
+
+void NotifyWatches(u64 event_root, const char* event_path, u32 event_mask)
+{
+    ipc::KObject* to_signal[kMaxRegWatches] = {};
+    u32 count = 0u;
+    {
+        sync::SpinLockGuard guard(g_watch_lock);
+        for (u32 i = 0u; i < kMaxRegWatches; ++i)
+        {
+            if (!g_watches[i].in_use)
+                continue;
+            if (!RegistryWatchMatches(g_watches[i].root, g_watches[i].path, g_watches[i].watch_subtree,
+                                      g_watches[i].notify_filter, event_root, event_path, event_mask))
+            {
+                continue;
+            }
+            to_signal[count++] = g_watches[i].event_obj;
+            ClearWatchSlotLocked(g_watches[i]);
+        }
+    }
+    SignalAndReleaseWatchEvents(to_signal, count);
+}
+
+void NotifyWatchesForKeyTreeMutation(u64 event_root, const char* full_path)
+{
+    NotifyWatches(event_root, full_path, kRegNotifyChangeName);
+    if (full_path == nullptr || full_path[0] == '\0')
+        return;
+
+    // Also notify direct-parent non-subtree watches (Win32 REG_NOTIFY_CHANGE_NAME
+    // fires on the parent key when a direct subkey is added or deleted).
+    u32 len = 0u;
+    while (full_path[len] != '\0')
+        ++len;
+    while (len > 0u && full_path[len - 1u] == '\\')
+        --len;
+    if (len == 0u)
+        return;
+
+    u32 last_sep = len;
+    for (u32 i = 0u; i < len; ++i)
+    {
+        if (full_path[i] == '\\')
+            last_sep = i;
+    }
+
+    char parent_path[kDynPathMax] = {};
+    if (last_sep < len)
+    {
+        const u32 copy_len = (last_sep < kDynPathMax - 1u) ? last_sep : (kDynPathMax - 1u);
+        for (u32 i = 0u; i < copy_len; ++i)
+            parent_path[i] = full_path[i];
+        parent_path[copy_len] = '\0';
+    }
+    NotifyWatches(event_root, parent_path, kRegNotifyChangeName);
+}
+
+void CancelWatchesForHandle(u64 pid, u64 handle)
+{
+    if (handle == 0u)
+        return;
+    ipc::KObject* to_signal[kMaxRegWatches] = {};
+    u32 count = 0u;
+    {
+        sync::SpinLockGuard guard(g_watch_lock);
+        for (u32 i = 0u; i < kMaxRegWatches; ++i)
+        {
+            if (g_watches[i].in_use && g_watches[i].owner_pid == pid && g_watches[i].key_handle == handle)
+            {
+                to_signal[count++] = g_watches[i].event_obj;
+                ClearWatchSlotLocked(g_watches[i]);
+            }
+        }
+    }
+    SignalAndReleaseWatchEvents(to_signal, count);
+}
+
+bool SnapshotKeyRootPathLocked(const RegKey* key, u64* out_root, char* out_path, u32 cap)
+{
+    if (key == nullptr)
+        return false;
+    if (key >= &kRegKeys[0] && key < &kRegKeys[kRegKeyCount])
+    {
+        *out_root = key->root;
+        CopyRegPathCapped(out_path, cap, key->path);
+        return true;
+    }
+    for (u32 i = 0u; i < kDynKeyCap; ++i)
+    {
+        if (g_dyn_keys[i].in_use && &g_dyn_keys[i].key == key)
+        {
+            *out_root = g_dyn_keys[i].key.root;
+            CopyRegPathCapped(out_path, cap, g_dyn_keys[i].path_buf);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool SnapshotKeyRootPath(const RegKey* key, u64* out_root, char* out_path, u32 cap)
+{
+    if (key == nullptr)
+        return false;
+    if (key >= &kRegKeys[0] && key < &kRegKeys[kRegKeyCount])
+    {
+        *out_root = key->root;
+        CopyRegPathCapped(out_path, cap, key->path);
+        return true;
+    }
+    sync::SpinLockGuard guard(g_sidecar_lock);
+    return SnapshotKeyRootPathLocked(key, out_root, out_path, cap);
+}
 
 inline sync::SpinLock& RegHandleLock(const core::Process* proc)
 {
@@ -821,6 +1031,9 @@ i64 DoSetValue(arch::TrapFrame* frame)
         }
     }
 
+    u64 event_root = 0u;
+    char event_path[kDynPathMax] = {};
+    bool have_event_key = false;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
         SidecarValue* sv = SidecarFind(key, name_buf);
@@ -845,9 +1058,12 @@ i64 DoSetValue(arch::TrapFrame* frame)
         for (u32 i = 0; i < size; ++i)
             sv->data[i] = staged[i];
         ZeroRegBytes(sv->data + size, kSidecarDataMax - size);
+        have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
     }
     ZeroRegBytes(staged, sizeof(staged));
     RegistryHiveSave();
+    if (have_event_key)
+        NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
     return kNtStatusSuccess;
 }
 
@@ -884,6 +1100,9 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
     }
 
     bool mutated = false;
+    u64 event_root = 0u;
+    char event_path[kDynPathMax] = {};
+    bool have_event_key = false;
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
         SidecarValue* sv = SidecarFind(key, name_buf);
@@ -925,10 +1144,14 @@ i64 DoDeleteValue(arch::TrapFrame* frame)
             ZeroRegBytes(tomb->data, kSidecarDataMax);
             mutated = true;
         }
+        if (mutated)
+            have_event_key = SnapshotKeyRootPathLocked(key, &event_root, event_path, sizeof(event_path));
     }
     if (mutated)
     {
         RegistryHiveSave();
+        if (have_event_key)
+            NotifyWatches(event_root, event_path, kRegNotifyChangeLastSet);
         return kNtStatusSuccess;
     }
     return kNtStatusObjectNameNotFound;
@@ -1431,6 +1654,8 @@ i64 DoCreateKey(arch::TrapFrame* frame)
         const u32 disp = created_new ? 1u : 2u; // REG_CREATED_NEW_KEY / REG_OPENED_EXISTING_KEY
         (void)duetos::mm::CopyToUser(reinterpret_cast<void*>(disp_va), &disp, sizeof(disp));
     }
+    if (created_new)
+        NotifyWatchesForKeyTreeMutation(root_sentinel, full_path);
     return kNtStatusSuccess;
 }
 
@@ -1488,6 +1713,8 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
 
     bool deleted = false;
     bool hit_static = false;
+    u64 del_root = 0u;
+    char del_path[kDynPathMax] = {};
     {
         sync::SpinLockGuard guard(g_sidecar_lock);
         if (target_key == nullptr)
@@ -1508,6 +1735,8 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
             {
                 if (g_dyn_keys[i].in_use && &g_dyn_keys[i].key == target_key)
                 {
+                    del_root = g_dyn_keys[i].key.root;
+                    CopyRegPathCapped(del_path, sizeof(del_path), g_dyn_keys[i].path_buf);
                     for (u32 s = 0; s < kSidecarValueCap; ++s)
                     {
                         if (g_sidecar[s].in_use && g_sidecar[s].key == target_key)
@@ -1534,7 +1763,118 @@ i64 DoDeleteKey(arch::TrapFrame* frame)
     if (!deleted)
         return kNtStatusObjectNameNotFound;
     RegistryHiveSave();
+    NotifyWatchesForKeyTreeMutation(del_root, del_path);
     return kNtStatusSuccess;
+}
+
+// Register a one-shot registry change watch (sync or async).
+//   rsi = hKey (open registry handle OR predefined HKEY_* sentinel)
+//   rdx = flags (bit 0 = watch_subtree, bit 1 = asynchronous)
+//   r10 = notify_filter (REG_NOTIFY_CHANGE_* bitmask, 0x1..0xF)
+//   r8  = hEvent (Win32 event handle for async mode; ignored in sync mode)
+i64 DoNotifyChangeKey(arch::TrapFrame* frame)
+{
+    core::Process* proc = core::CurrentProcess();
+    if (proc == nullptr)
+        return kNtStatusInvalidParameter;
+
+    const u64 raw_key = frame->rsi;
+    const u64 flags = frame->rdx;
+    const u64 raw_filter = frame->r10;
+    const u64 event_handle = frame->r8;
+
+    if (!RegistryNotifyFlagsValid(flags) || raw_filter > 0xFFFFFFFFULL ||
+        !RegistryNotifyFilterValid(static_cast<u32>(raw_filter)))
+    {
+        return kNtStatusInvalidParameter;
+    }
+
+    const bool watch_subtree = (flags & kRegNotifyFlagWatchSubtree) != 0u;
+    const bool asynchronous = (flags & kRegNotifyFlagAsync) != 0u;
+    const u32 notify_filter = static_cast<u32>(raw_filter);
+
+    u64 watch_root = 0u;
+    u64 watch_key_handle = 0u;
+    char watch_path[kDynPathMax] = {};
+    const u64 norm_key = NormalizePredefinedRoot(raw_key);
+    if (IsPredefinedRoot(norm_key))
+    {
+        watch_root = norm_key;
+        watch_path[0] = '\0';
+        watch_key_handle = 0u;
+    }
+    else
+    {
+        const RegKey* key = SlotForHandle(proc, raw_key);
+        if (key == nullptr)
+            return kNtStatusInvalidHandle;
+        if (!SnapshotKeyRootPath(key, &watch_root, watch_path, sizeof(watch_path)))
+            return kNtStatusInvalidHandle;
+        watch_key_handle = raw_key;
+    }
+
+    if (asynchronous)
+    {
+        if (event_handle == 0u)
+            return kNtStatusInvalidParameter;
+        ipc::Handle ipc_h = ipc::kHandleInvalid;
+        if (!ipc::HandleDecodeTagged(event_handle, static_cast<u32>(core::Process::kWin32EventBase), &ipc_h))
+            return kNtStatusInvalidHandle;
+        ipc::KObject* event_obj =
+            ipc::HandleTableLookupRef(proc->kobj_handles, ipc_h, ipc::KObjectType::Event, ipc::kHandleRightSignal);
+        if (event_obj == nullptr)
+            return kNtStatusInvalidHandle;
+
+        u32 slot_idx = 0u;
+        if (!RegisterWatchSlot(proc->pid, watch_key_handle, watch_root, watch_path, watch_subtree, notify_filter,
+                               /*is_sync=*/false, event_obj, &slot_idx))
+        {
+            ipc::KObjectRelease(event_obj);
+            return kNtStatusInsufficientResources;
+        }
+        // Close SMP race where the key handle was closed right before registration.
+        if (watch_key_handle != 0u && SlotForHandle(proc, watch_key_handle) == nullptr)
+            CancelWatchesForHandle(proc->pid, watch_key_handle);
+        return kNtStatusSuccess;
+    }
+
+    auto ev_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+    if (!ev_r.has_value())
+        return kNtStatusInsufficientResources;
+    ipc::KEvent* ev = ev_r.value();
+    if (!ipc::KObjectAcquire(&ev->base))
+    {
+        ipc::KObjectRelease(&ev->base);
+        return kNtStatusInsufficientResources;
+    }
+
+    u32 slot_idx = 0u;
+    if (!RegisterWatchSlot(proc->pid, watch_key_handle, watch_root, watch_path, watch_subtree, notify_filter,
+                           /*is_sync=*/true, &ev->base, &slot_idx))
+    {
+        ipc::KObjectRelease(&ev->base);
+        ipc::KObjectRelease(&ev->base);
+        return kNtStatusInsufficientResources;
+    }
+    if (watch_key_handle != 0u && SlotForHandle(proc, watch_key_handle) == nullptr)
+        CancelWatchesForHandle(proc->pid, watch_key_handle);
+
+    const ipc::KEventWaitResult wr = ipc::KEventWait(ev);
+
+    ipc::KObject* leftover = nullptr;
+    {
+        sync::SpinLockGuard guard(g_watch_lock);
+        if (g_watches[slot_idx].in_use && g_watches[slot_idx].is_sync && g_watches[slot_idx].event_obj == &ev->base)
+        {
+            leftover = g_watches[slot_idx].event_obj;
+            ClearWatchSlotLocked(g_watches[slot_idx]);
+        }
+    }
+    if (leftover != nullptr)
+        ipc::KObjectRelease(leftover);
+    ipc::KObjectRelease(&ev->base);
+
+    return (wr == ipc::KEventWaitResult::Signaled) ? kNtStatusSuccess : kNtStatusCancelled;
 }
 
 } // namespace
@@ -1641,14 +1981,35 @@ bool ReleaseHandleForCurrentProcess(u64 handle)
         return false;
     }
     const u64 idx = handle - core::Process::kWin32RegistryBase;
-    sync::SpinLockGuard guard(RegHandleLock(proc));
-    if (!proc->win32_reg_handles[idx].in_use)
     {
-        return false;
+        sync::SpinLockGuard guard(RegHandleLock(proc));
+        if (!proc->win32_reg_handles[idx].in_use)
+        {
+            return false;
+        }
+        proc->win32_reg_handles[idx].in_use = false;
+        proc->win32_reg_handles[idx].reg_key = nullptr;
     }
-    proc->win32_reg_handles[idx].in_use = false;
-    proc->win32_reg_handles[idx].reg_key = nullptr;
+    CancelWatchesForHandle(proc->pid, handle);
     return true;
+}
+
+void ReleaseWatchesForProcess(u64 pid)
+{
+    ipc::KObject* to_signal[kMaxRegWatches] = {};
+    u32 count = 0u;
+    {
+        sync::SpinLockGuard guard(g_watch_lock);
+        for (u32 i = 0u; i < kMaxRegWatches; ++i)
+        {
+            if (g_watches[i].in_use && g_watches[i].owner_pid == pid)
+            {
+                to_signal[count++] = g_watches[i].event_obj;
+                ClearWatchSlotLocked(g_watches[i]);
+            }
+        }
+    }
+    SignalAndReleaseWatchEvents(to_signal, count);
 }
 
 void DoRegistry(arch::TrapFrame* frame)
@@ -1689,6 +2050,9 @@ void DoRegistry(arch::TrapFrame* frame)
         break;
     case kOpDeleteKey:
         status = DoDeleteKey(frame);
+        break;
+    case kOpNotifyChangeKey:
+        status = DoNotifyChangeKey(frame);
         break;
     default:
         // Unknown / unsupported op. Every op a userland DLL ships
@@ -1825,6 +2189,123 @@ void RegistrySelfTest()
 
     arch::SerialWrite("[registry-selftest] PASS (4 terminal + 8 prefix + 8 HKCR keys, ci-lookup, concat-path, "
                       "child walker, max-lens)\n");
+}
+
+void RegistryWatchSelfTest()
+{
+    KLOG_TRACE_SCOPE("subsystems/win32/registry", "RegistryWatchSelfTest");
+    auto fail = [](const char* what) { core::Panic("subsystems/win32/registry", what); };
+
+    // Registry change-notification watch table self-test (runs post-KHeapInit):
+    //   1. Non-subtree watch ignores child mutations, fires once on exact match.
+    //   2. Subtree watch ignores prefix collision ("Software2"), fires on descendant.
+    //   3. Closing a watched handle cancels and signals pending watch without leaking refs.
+    //   4. Process exit cancels and signals remaining watches without leaking refs.
+    auto ev1_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+    auto ev2_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+    auto ev3_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+    auto ev4_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+    if (!ev1_r.has_value() || !ev2_r.has_value() || !ev3_r.has_value() || !ev4_r.has_value())
+        fail("watch selftest: KEventCreate failed");
+
+    ipc::KEvent* ev1 = ev1_r.value();
+    ipc::KEvent* ev2 = ev2_r.value();
+    ipc::KEvent* ev3 = ev3_r.value();
+    ipc::KEvent* ev4 = ev4_r.value();
+
+    if (!ipc::KObjectAcquire(&ev1->base) || !ipc::KObjectAcquire(&ev2->base) || !ipc::KObjectAcquire(&ev3->base) ||
+        !ipc::KObjectAcquire(&ev4->base))
+        fail("watch selftest: KObjectAcquire failed");
+
+    constexpr u64 kTestPidA = 0xFFFF0001ULL;
+    constexpr u64 kTestPidB = 0xFFFF0002ULL;
+    constexpr u64 kTestHandle = 0x5555ULL;
+
+    if (!RegisterWatchSlot(kTestPidA, 0u, kHkeyLocalMachine, "Software", /*watch_subtree=*/false,
+                           kRegNotifyChangeLastSet, /*is_sync=*/false, &ev1->base, nullptr))
+        fail("watch selftest: register non-subtree watch failed");
+    if (!RegisterWatchSlot(kTestPidA, 0u, kHkeyLocalMachine, "Software", /*watch_subtree=*/true, kRegNotifyChangeName,
+                           /*is_sync=*/false, &ev2->base, nullptr))
+        fail("watch selftest: register subtree watch failed");
+    if (!RegisterWatchSlot(kTestPidA, kTestHandle, kHkeyCurrentUser, "Volatile Environment", /*watch_subtree=*/false,
+                           kRegNotifyChangeLastSet, /*is_sync=*/false, &ev3->base, nullptr))
+        fail("watch selftest: register handle-cancel watch failed");
+    if (!RegisterWatchSlot(kTestPidB, 0u, kHkeyCurrentUser, "", /*watch_subtree=*/true, kRegNotifyChangeLastSet,
+                           /*is_sync=*/false, &ev4->base, nullptr))
+        fail("watch selftest: register process-exit watch failed");
+
+    // Child mutation must NOT wake non-subtree watch; prefix collision must NOT wake subtree watch.
+    NotifyWatches(kHkeyLocalMachine, "Software\\Microsoft", kRegNotifyChangeLastSet);
+    NotifyWatches(kHkeyLocalMachine, "Software2\\Evil", kRegNotifyChangeName);
+    if (ipc::KEventIsSignaled(ev1))
+        fail("watch selftest: non-subtree watch falsely fired on child");
+    if (ipc::KEventIsSignaled(ev2))
+        fail("watch selftest: subtree watch falsely fired on Software2 prefix");
+
+    // Exact match wakes ev1 (one-shot); descendant wakes ev2 (one-shot).
+    NotifyWatches(kHkeyLocalMachine, "SOFTWARE", kRegNotifyChangeLastSet);
+    NotifyWatches(kHkeyLocalMachine, "Software\\Microsoft\\Sub", kRegNotifyChangeName);
+    if (!ipc::KEventIsSignaled(ev1) || ipc::KObjectRefcount(&ev1->base) != 1u)
+        fail("watch selftest: non-subtree watch did not fire/release cleanly");
+    if (!ipc::KEventIsSignaled(ev2) || ipc::KObjectRefcount(&ev2->base) != 1u)
+        fail("watch selftest: subtree watch did not fire/release cleanly");
+
+    // Close-handle cancellation signals ev3 and releases slot ref.
+    CancelWatchesForHandle(kTestPidA, kTestHandle);
+    if (!ipc::KEventIsSignaled(ev3) || ipc::KObjectRefcount(&ev3->base) != 1u)
+        fail("watch selftest: close-handle cancel did not signal/release cleanly");
+
+    // Process-exit teardown signals ev4 and releases slot ref.
+    ReleaseWatchesForProcess(kTestPidB);
+    if (!ipc::KEventIsSignaled(ev4) || ipc::KObjectRefcount(&ev4->base) != 1u)
+        fail("watch selftest: process-exit release did not signal/release cleanly");
+
+    // 5. Per-PID quota isolation: one PID cannot hold more than
+    //    kMaxRegWatchesPerProcess slots, and hitting its quota must not starve
+    //    a distinct PID from registering a watch.
+    {
+        auto qev_a_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+        auto qev_b_r = ipc::KEventCreate(/*manual_reset=*/true, /*initially_signaled=*/false);
+        if (!qev_a_r.has_value() || !qev_b_r.has_value())
+            fail("watch selftest: quota KEventCreate failed");
+        ipc::KEvent* qev_a = qev_a_r.value();
+        ipc::KEvent* qev_b = qev_b_r.value();
+
+        constexpr u64 kQuotaPidA = 0xFFFF0011ULL;
+        constexpr u64 kQuotaPidB = 0xFFFF0012ULL;
+        for (u32 i = 0u; i < kMaxRegWatchesPerProcess; ++i)
+        {
+            if (!ipc::KObjectAcquire(&qev_a->base))
+                fail("watch selftest: quota KObjectAcquire failed");
+            if (!RegisterWatchSlot(kQuotaPidA, 0u, kHkeyLocalMachine, "Software", /*watch_subtree=*/true,
+                                   kRegNotifyChangeLastSet, /*is_sync=*/false, &qev_a->base, nullptr))
+                fail("watch selftest: quota registration within limit failed");
+        }
+        if (RegisterWatchSlot(kQuotaPidA, 0u, kHkeyLocalMachine, "Software", /*watch_subtree=*/true,
+                              kRegNotifyChangeLastSet, /*is_sync=*/false, &qev_a->base, nullptr))
+            fail("watch selftest: per-PID watch quota failed to reject excess watch");
+
+        if (!ipc::KObjectAcquire(&qev_b->base))
+            fail("watch selftest: peer KObjectAcquire failed");
+        if (!RegisterWatchSlot(kQuotaPidB, 0u, kHkeyCurrentUser, "Volatile Environment", /*watch_subtree=*/false,
+                               kRegNotifyChangeLastSet, /*is_sync=*/false, &qev_b->base, nullptr))
+            fail("watch selftest: peer PID starved by another PID's watch quota");
+
+        ReleaseWatchesForProcess(kQuotaPidA);
+        ReleaseWatchesForProcess(kQuotaPidB);
+        if (ipc::KObjectRefcount(&qev_a->base) != 1u || ipc::KObjectRefcount(&qev_b->base) != 1u)
+            fail("watch selftest: quota cleanup leaked KEvent ref");
+        ipc::KObjectRelease(&qev_a->base);
+        ipc::KObjectRelease(&qev_b->base);
+    }
+
+    ipc::KObjectRelease(&ev1->base);
+    ipc::KObjectRelease(&ev2->base);
+    ipc::KObjectRelease(&ev3->base);
+    ipc::KObjectRelease(&ev4->base);
+
+    arch::SerialWrite("[registry-watch-selftest] PASS (exact + subtree + close-cancel + process-exit + "
+                      "per-pid-quota)\n");
 }
 
 namespace detail

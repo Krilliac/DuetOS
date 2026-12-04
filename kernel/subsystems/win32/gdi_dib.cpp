@@ -59,97 +59,6 @@ u64 RowOffset(u64 y, u64 rows, bool top_down)
     return top_down ? y : (rows - 1u - y);
 }
 
-// Unpack one DIB row into 0x00RRGGBB surface pixels.
-//
-// `count` is already clipped to what BOTH the source row and the
-// destination row can hold, so this loop does no bounds work of its
-// own — that decision lives in the caller, once.
-void UnpackRow(const u8* src, u32* dst, u32 count, u32 bpp)
-{
-    if (bpp == 32)
-    {
-        // DIB 32bpp is B,G,R,A in memory. Read the little-endian u32
-        // and drop the alpha byte: surfaces carry colour only, and
-        // the blend path supplies alpha separately.
-        for (u32 i = 0; i < count; ++i)
-        {
-            const u32 b = src[i * 4u + 0u];
-            const u32 g = src[i * 4u + 1u];
-            const u32 r = src[i * 4u + 2u];
-            dst[i] = (r << 16) | (g << 8) | b;
-        }
-        return;
-    }
-    if (bpp == 24)
-    {
-        for (u32 i = 0; i < count; ++i)
-        {
-            const u32 b = src[i * 3u + 0u];
-            const u32 g = src[i * 3u + 1u];
-            const u32 r = src[i * 3u + 2u];
-            dst[i] = (r << 16) | (g << 8) | b;
-        }
-        return;
-    }
-    // 16bpp. BI_RGB at 16bpp is X1-R5-G5-B5 — the 5-6-5 layout needs
-    // a BI_BITFIELDS header, which the DIB paths do not parse.
-    // GAP: no BI_BITFIELDS 5-6-5 — revisit when a PE ships one.
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 v = static_cast<u32>(src[i * 2u + 0u]) | (static_cast<u32>(src[i * 2u + 1u]) << 8);
-        // Replicate the high bits into the low ones so 0x1F maps to
-        // 0xFF rather than 0xF8 (otherwise white is not quite white).
-        const u32 r5 = (v >> 10) & 0x1Fu;
-        const u32 g5 = (v >> 5) & 0x1Fu;
-        const u32 b5 = v & 0x1Fu;
-        const u32 r = (r5 << 3) | (r5 >> 2);
-        const u32 g = (g5 << 3) | (g5 >> 2);
-        const u32 b = (b5 << 3) | (b5 >> 2);
-        dst[i] = (r << 16) | (g << 8) | b;
-    }
-}
-
-// Pack surface pixels back into one DIB row. The inverse of
-// UnpackRow; 32bpp writes an opaque alpha because a surface has none
-// to give and callers that read it (icon compositing, screenshot
-// paths) expect 0xFF rather than 0.
-void PackRow(const u32* src, u8* dst, u32 count, u32 bpp)
-{
-    if (bpp == 32)
-    {
-        for (u32 i = 0; i < count; ++i)
-        {
-            const u32 v = src[i];
-            dst[i * 4u + 0u] = static_cast<u8>(v & 0xFFu);
-            dst[i * 4u + 1u] = static_cast<u8>((v >> 8) & 0xFFu);
-            dst[i * 4u + 2u] = static_cast<u8>((v >> 16) & 0xFFu);
-            dst[i * 4u + 3u] = 0xFFu;
-        }
-        return;
-    }
-    if (bpp == 24)
-    {
-        for (u32 i = 0; i < count; ++i)
-        {
-            const u32 v = src[i];
-            dst[i * 3u + 0u] = static_cast<u8>(v & 0xFFu);
-            dst[i * 3u + 1u] = static_cast<u8>((v >> 8) & 0xFFu);
-            dst[i * 3u + 2u] = static_cast<u8>((v >> 16) & 0xFFu);
-        }
-        return;
-    }
-    for (u32 i = 0; i < count; ++i)
-    {
-        const u32 v = src[i];
-        const u32 r5 = ((v >> 16) & 0xFFu) >> 3;
-        const u32 g5 = ((v >> 8) & 0xFFu) >> 3;
-        const u32 b5 = (v & 0xFFu) >> 3;
-        const u32 packed = (r5 << 10) | (g5 << 5) | b5;
-        dst[i * 2u + 0u] = static_cast<u8>(packed & 0xFFu);
-        dst[i * 2u + 1u] = static_cast<u8>((packed >> 8) & 0xFFu);
-    }
-}
-
 // Everything both directions need to agree on before a byte moves.
 // Returns false — with nothing allocated and nothing copied — for
 // any request that does not describe a transfer we can perform
@@ -228,12 +137,14 @@ void DoGdiSetDiBits(arch::TrapFrame* frame)
 
     const u32 width = static_cast<u32>(frame->rdx);
     const i32 height = static_cast<i32>(static_cast<u32>(frame->r10));
-    const u32 bpp = static_cast<u32>(frame->r8);
+    DibPixelFormat fmt{};
+    if (!DibDecodeFormatWord(frame->r8, &fmt))
+        return;
     const u64 user_bytes = frame->r9;
 
     DibBitmapPinGuard pin_guard;
     DibPlan plan{};
-    if (!PlanTransfer(frame->rdi, user_bits, width, height, bpp, user_bytes, &plan, &pin_guard))
+    if (!PlanTransfer(frame->rdi, user_bits, width, height, fmt.bpp, user_bytes, &plan, &pin_guard))
         return;
 
     // One row of staging rather than the whole image: the peak extra
@@ -253,7 +164,7 @@ void DoGdiSetDiBits(arch::TrapFrame* frame)
         const u8* src = reinterpret_cast<const u8*>(user_bits + src_row * plan.stride);
         if (!duetos::mm::CopyFromUser(row, src, plan.stride))
             break;
-        UnpackRow(row, plan.bmp.pixels + y * dst_stride_px, plan.copy_px, bpp);
+        DibUnpackRow(row, plan.bmp.pixels + y * dst_stride_px, plan.copy_px, fmt.bpp, fmt.rgb565);
         ++done;
     }
 
@@ -274,12 +185,14 @@ void DoGdiGetDiBits(arch::TrapFrame* frame)
 
     const u32 width = static_cast<u32>(frame->rdx);
     const i32 height = static_cast<i32>(static_cast<u32>(frame->r10));
-    const u32 bpp = static_cast<u32>(frame->r8);
+    DibPixelFormat fmt{};
+    if (!DibDecodeFormatWord(frame->r8, &fmt))
+        return;
     const u64 user_bytes = frame->r9;
 
     DibBitmapPinGuard pin_guard;
     DibPlan plan{};
-    if (!PlanTransfer(frame->rdi, user_bits, width, height, bpp, user_bytes, &plan, &pin_guard))
+    if (!PlanTransfer(frame->rdi, user_bits, width, height, fmt.bpp, user_bytes, &plan, &pin_guard))
         return;
 
     u8* row = static_cast<u8*>(duetos::mm::KMalloc(plan.stride));
@@ -295,7 +208,7 @@ void DoGdiGetDiBits(arch::TrapFrame* frame)
         // the guest whatever the staging buffer held last.
         for (u32 i = 0; i < plan.stride; ++i)
             row[i] = 0;
-        PackRow(plan.bmp.pixels + y * src_stride_px, row, plan.copy_px, bpp);
+        DibPackRow(plan.bmp.pixels + y * src_stride_px, row, plan.copy_px, fmt.bpp, fmt.rgb565);
 
         const u64 dst_row = RowOffset(y, plan.rows, plan.top_down);
         u8* dst = reinterpret_cast<u8*>(user_bits + dst_row * plan.stride);

@@ -471,53 +471,23 @@ pub unsafe extern "C" fn duetfs_readdir(
         Ok(f) => f,
         Err(e) => return err_to_status(e),
     };
-    let dir = match fs.read_node(dir_node_id) {
-        Ok(n) => n,
-        Err(e) => return err_to_status(e),
-    };
-    if dir.kind != NODE_KIND_DIR {
-        return STATUS_NOT_A_DIR;
-    }
-    if start_index >= dir.child_count {
-        return STATUS_OK; // past the end — count stays 0
-    }
-    let lba = match fs.dir_block(&dir) {
-        Ok(l) => l,
-        Err(e) => return err_to_status(e),
-    };
-    let mut block = [0u8; BLOCK_SIZE];
-    if let Err(e) = fs.read_data_block(lba, &mut block) {
-        return err_to_status(e);
-    }
-    let available = (dir.child_count - start_index) as usize;
-    let produce = core::cmp::min(available, bounded_out_max);
-    if ffi_range(out, produce).is_none() {
-        return STATUS_INVALID;
-    }
     let mut written = 0usize;
-    for relative in 0..produce {
-        let i = start_index + relative as u32;
-        let off = (i as usize) * 4;
-        let id = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        let child = match fs.read_node(id) {
-            Ok(n) => n,
-            Err(e) => return err_to_status(e),
-        };
-        let nb = child.name_bytes();
-        let mut name = [0u8; NAME_MAX];
-        name[..nb.len()].copy_from_slice(nb);
+    let res = fs.readdir(dir_node_id, start_index, bounded_out_max, |info| {
         let entry = DuetFsDirEntry {
-            node_id: id,
-            kind: child.kind,
-            size_bytes: child.size_bytes,
-            name_len: nb.len() as u32,
-            name,
+            node_id: info.node_id,
+            kind: info.kind,
+            size_bytes: info.size_bytes,
+            name_len: info.name_len,
+            name: info.name,
         };
-        // SAFETY: the complete output range was validated above and
-        // `written < produce`; raw construction permits C callers to
+        // SAFETY: `ffi_range(out, bounded_out_max)` was validated above and
+        // `written < bounded_out_max`; raw construction permits C callers to
         // provide uninitialized DirEntry storage.
         unsafe { core::ptr::write(out.add(written), entry) };
         written += 1;
+    });
+    if let Err(e) = res {
+        return err_to_status(e);
     }
     if !unsafe { ffi_write_optional(out_count, written) } {
         return STATUS_INVALID;
@@ -846,10 +816,8 @@ pub unsafe extern "C" fn duetfs_readlink(
 }
 
 /// Create a hard link at `new_path` pointing at the same inode as
-/// `existing_path`. v3 caveat: the new dirent shares the target's
-/// existing name; passing a `new_path` whose last component
-/// differs from the target's name returns STATUS_INVALID until a
-/// future slice introduces a separate dirent table.
+/// `existing_path`. Stores an independent dirent name in the target
+/// directory without mutating the inode's `name` field.
 /// # Safety
 /// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
 /// for the duration of the call; DuetFS never retains them after returning.
@@ -888,6 +856,54 @@ pub unsafe extern "C" fn duetfs_link(
         Err(e) => return err_to_status(e),
     };
     match fs.link(target.node_id, parent.node_id, name) {
+        Ok(()) => STATUS_OK,
+        Err(e) => err_to_status(e),
+    }
+}
+
+/// Rename / move `old_path` to `new_path` (same-dir or cross-dir).
+/// Updates only the moved dirent without mutating sibling hard links' names.
+/// # Safety
+/// Raw pointer arguments must satisfy the C ABI contract in `include/duetfs.h`
+/// for the duration of the call; DuetFS never retains them after returning.
+#[no_mangle]
+pub unsafe extern "C" fn duetfs_rename(
+    desc: *const DuetFsDevice,
+    old_path: *const c_uchar,
+    old_max: usize,
+    new_path: *const c_uchar,
+    new_max: usize,
+) -> c_uint {
+    let Some(mut dev) = (unsafe { make_dev(desc) }) else {
+        return STATUS_INVALID;
+    };
+    let old_path_scope = ();
+    let Some(old_bytes) = (unsafe { cstr_to_slice(old_path, old_max, &old_path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let new_path_scope = ();
+    let Some(new_bytes) = (unsafe { cstr_to_slice(new_path, new_max, &new_path_scope) }) else {
+        return STATUS_INVALID;
+    };
+    let Some((old_parent_path, old_name)) = split_parent_and_name(old_bytes) else {
+        return STATUS_INVALID;
+    };
+    let Some((new_parent_path, new_name)) = split_parent_and_name(new_bytes) else {
+        return STATUS_INVALID;
+    };
+    let mut fs = match Fs::open(&mut dev) {
+        Ok(f) => f,
+        Err(e) => return err_to_status(e),
+    };
+    let old_parent = match fs.lookup_path(old_parent_path) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    let new_parent = match fs.lookup_path(new_parent_path) {
+        Ok(r) => r,
+        Err(e) => return err_to_status(e),
+    };
+    match fs.rename(old_parent.node_id, old_name, new_parent.node_id, new_name) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }

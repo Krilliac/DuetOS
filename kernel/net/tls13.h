@@ -16,8 +16,9 @@
  *   - Record layer   RFC 8446 §5.2 AEAD protection (TLSInnerPlaintext,
  *                    per-record nonce = iv XOR seq, 5-byte AAD)
  *   - Server auth    CertificateVerify (§4.4.3) with rsa_pss_rsae_sha256
- *                    (0x0804) or ecdsa_secp256r1_sha256 (0x0403); chain
- *                    trust is decided by the caller-supplied verifier hook
+ *                    (0x0804), ecdsa_secp256r1_sha256 (0x0403), or
+ *                    ecdsa_secp384r1_sha384 (0x0503); chain trust is decided
+ *                    by the caller-supplied verifier hook
  *   - Finished       §4.4.4 HMAC-SHA-256 with a constant-time compare
  *   - Downgrade      §4.1.3 sentinel detection for TLS 1.2 / 1.1 fallbacks
  *   - HelloRetryRequest is rejected cleanly (fail-closed; stateless cookies
@@ -41,6 +42,7 @@ inline constexpr u16 kCipherTlsAes128GcmSha256 = 0x1301; // RFC 8446 Appendix B.
 inline constexpr u16 kGroupX25519 = 0x001D;
 inline constexpr u16 kSigRsaPssRsaeSha256 = 0x0804;
 inline constexpr u16 kSigEcdsaSecp256r1Sha256 = 0x0403;
+inline constexpr u16 kSigEcdsaSecp384r1Sha384 = 0x0503;
 
 inline constexpr u8 kHandshakeNewSessionTicket = 4;
 inline constexpr u8 kHandshakeEncryptedExtensions = 8;
@@ -175,6 +177,7 @@ enum class LeafKeyType : u8
     None = 0,
     Rsa,
     EcP256,
+    EcP384,
 };
 
 /// A server leaf public key, parsed from the certificate's SPKI.
@@ -186,15 +189,18 @@ struct Tls13LeafKey
 };
 
 /// Parse the SubjectPublicKeyInfo of a DER leaf certificate: rsaEncryption
-/// -> Rsa, id-ecPublicKey/prime256v1 (uncompressed point, on-curve) ->
-/// EcP256. Anything else (P-384, Ed25519, ...) returns false.
+/// -> Rsa, id-ecPublicKey/prime256v1 -> EcP256, id-ecPublicKey/secp384r1 ->
+/// EcP384 (uncompressed 0x04 or compressed 0x02/0x03 point, verified on-curve).
+/// Anything else (P-521, Ed25519, ...) returns false.
 bool Tls13ParseLeafKey(const u8* leaf_der, u32 leaf_len, Tls13LeafKey* out);
 
 /// Verify a CertificateVerify signature over `transcript_hash` (the hash of
 /// the transcript up to, but excluding, the CertificateVerify message).
 /// `sig_alg` 0x0804 requires an RSA key (RSASSA-PSS, SHA-256, salt 32);
-/// 0x0403 requires an EC P-256 key (DER ECDSA-Sig-Value). A mismatched key
-/// type, unsupported scheme, malformed or bad signature all return false.
+/// 0x0403 requires an EC P-256 key (SHA-256, DER ECDSA-Sig-Value);
+/// 0x0503 requires an EC P-384 key (SHA-384, DER ECDSA-Sig-Value). A
+/// mismatched key type, unsupported scheme, malformed or bad signature all
+/// return false.
 bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
                           const u8 transcript_hash[kTls13HashBytes]);
 
@@ -254,13 +260,16 @@ bool Tls13StripInnerPlaintext(const u8* pt, u32 len, u8* out_content_type, u32* 
 // ---- ClientHello --------------------------------------------------
 
 /// Build a complete ClientHello HANDSHAKE MESSAGE (4-byte header + body)
-/// offering TLS_AES_128_GCM_SHA256 (0x1301) AND TLS_RSA_WITH_AES_128_GCM_
-/// SHA256 (0x009C) so a TLS 1.2-only server can still answer, with
-/// supported_versions {1.3, 1.2}, supported_groups {x25519}, key_share
-/// {x25519}, signature_algorithms {rsa_pss_rsae_sha256, ecdsa_secp256r1_
-/// sha256, rsa_pkcs1_sha256} and SNI when `hostname` is non-empty.
-/// `session_id_len` is 0 or 32 (32 = middlebox-compat mode). Returns the
-/// message length, or 0 on a bad argument / insufficient `cap`.
+/// offering TLS_AES_128_GCM_SHA256 (0x1301) AND TLS 1.2 fallback suites
+/// {TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B),
+///  TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (0xC02F),
+///  TLS_RSA_WITH_AES_128_GCM_SHA256 (0x009C)} so a TLS 1.2-only server can
+/// negotiate PFS ECDHE (or RSA fallback), with supported_versions {1.3, 1.2},
+/// supported_groups {x25519}, ec_point_formats {uncompressed}, key_share
+/// {x25519}, signature_algorithms {rsa_pss_rsae_sha256, ecdsa_secp256r1_sha256,
+/// ecdsa_secp384r1_sha384, rsa_pkcs1_sha256, rsa_pkcs1_sha384}, and SNI when
+/// `hostname` is non-empty. `session_id_len` is 0 or 32 (32 = middlebox-compat
+/// mode). Returns the message length, or 0 on a bad argument / insufficient `cap`.
 u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
                           const u8 x25519_public[kTls13X25519Bytes], const char* hostname, u8* dst, u32 cap);
 

@@ -406,17 +406,18 @@ typedef struct
     int w;
     int h;
     unsigned bpp;
+    unsigned fmt_flags;
 } GDI32_DIBSECTION;
 
 static GDI32_DIBSECTION g_dibsections[GDI32_MAX_DIBSECTIONS];
 
-static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp)
+static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp, unsigned fmt_flags)
 {
     const unsigned bytes = gdi32_dib_byte_size(w, h, bpp);
     if (!bmp || !bits || bytes == 0u)
         return 0;
     return duet_syscall6(SYS_GDI_SET_DIBITS, (unsigned)(unsigned long)bmp, (unsigned)(unsigned long)bits, (unsigned)w,
-                         (unsigned)h, bpp, bytes);
+                         (unsigned)h, bpp | fmt_flags, bytes);
 }
 
 static void gdi32_flush_dibsections(void)
@@ -425,7 +426,7 @@ static void gdi32_flush_dibsections(void)
     {
         GDI32_DIBSECTION* s = &g_dibsections[i];
         if (s->bmp && s->bits)
-            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp);
+            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp, s->fmt_flags);
     }
 }
 
@@ -446,6 +447,7 @@ static int gdi32_release_dibsection(HBITMAP bmp)
         s->w = 0;
         s->h = 0;
         s->bpp = 0u;
+        s->fmt_flags = 0u;
         return 1;
     }
     return 0;
@@ -489,7 +491,7 @@ __declspec(dllexport) HBITMAP __stdcall CreateBitmap(int w, int h, UINT planes, 
         return (HBITMAP)0;
     (void)duet_gdi32_obj_put_bitmap(&s_obj_table, gdi32_handle_u32(bmp), w, h, planes, bpp ? bpp : 32u);
     if (bits && bpp == 32u)
-        (void)gdi32_push_dibits(bmp, bits, w, -h, 32u);
+        (void)gdi32_push_dibits(bmp, bits, w, -h, 32u, 0u);
     return bmp;
 }
 
@@ -1153,14 +1155,14 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBSection(HDC dc, const void* bmi
                                                          HANDLE section, DWORD offset)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0u;
+    unsigned bpp = 0u, fmt_flags = 0u;
     (void)dc;
     (void)usage;
     (void)section;
     (void)offset;
     if (bits)
         *bits = (void*)0;
-    if (!gdi32_dib_header(bmi, &w, &h, &bpp))
+    if (!gdi32_dib_header_ex(bmi, &w, &h, &bpp, &fmt_flags))
         return (HBITMAP)0;
     const unsigned need = gdi32_dib_byte_size(w, h, bpp);
     if (need == 0u)
@@ -1197,6 +1199,7 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBSection(HDC dc, const void* bmi
     slot->w = w;
     slot->h = h;
     slot->bpp = bpp;
+    slot->fmt_flags = fmt_flags;
     {
         const unsigned char* hdr = (const unsigned char*)bmi;
         const unsigned comp = gdi32_rd32(hdr + 16);
@@ -1218,16 +1221,37 @@ __declspec(dllexport) HBITMAP __stdcall CreateDIBitmap(HDC dc, const void* heade
 {
     int w = 0, h = 0;
     unsigned bpp = 0u;
+    int src_w = 0, src_h = 0;
+    unsigned src_bpp = 0u, fmt_flags = 0u;
+    const int want_init = ((init & 0x04u) != 0u && bits != (const void*)0);
     (void)dc;
-    (void)bmi;
     (void)usage;
-    if (!gdi32_dib_header(header, &w, &h, &bpp))
+    /* Parse `header` strictly within its 40-byte BITMAPINFOHEADER bounds;
+     * never read BI_BITFIELDS mask DWORDs past byte 39 of `header`. */
+    if (!gdi32_dib_header_geometry(header, &w, &h, &bpp))
         return (HBITMAP)0;
+    if (want_init)
+    {
+        if (bmi != (const void*)0)
+        {
+            if (!gdi32_dib_header_ex(bmi, &src_w, &src_h, &src_bpp, &fmt_flags))
+                return (HBITMAP)0;
+        }
+        else
+        {
+            if (gdi32_rd32((const unsigned char*)header + 16) != GDI32_BI_RGB)
+                return (HBITMAP)0;
+            src_w = w;
+            src_h = h;
+            src_bpp = bpp;
+            fmt_flags = 0u;
+        }
+    }
     HBITMAP bmp = CreateCompatibleBitmap((HDC)0, w, gdi32_dib_rows(h));
     if (!bmp)
         return (HBITMAP)0;
-    if ((init & 0x04u) && bits)
-        (void)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    if (want_init)
+        (void)gdi32_push_dibits(bmp, bits, src_w, src_h, src_bpp, fmt_flags);
     return bmp;
 }
 
@@ -1237,24 +1261,24 @@ __declspec(dllexport) INT __stdcall SetDIBits(HDC dc, HBITMAP bmp, UINT start, U
                                               const void* bi, UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0u;
+    unsigned bpp = 0u, fmt_flags = 0u;
     (void)dc;
     (void)usage;
-    if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !bits || !gdi32_dib_header_ex(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
     if (start != 0u || scans != (UINT)gdi32_dib_rows(h))
         return 0;
-    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
 }
 
 __declspec(dllexport) INT __stdcall GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, void* bits, void* bi,
                                               UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0u;
+    unsigned bpp = 0u, fmt_flags = 0u;
     (void)dc;
     (void)usage;
-    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !gdi32_dib_header_ex(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
     const int rows = gdi32_dib_rows(h);
     if (!bits)
@@ -1265,7 +1289,7 @@ __declspec(dllexport) INT __stdcall GetDIBits(HDC dc, HBITMAP bmp, UINT start, U
     if (bytes == 0u)
         return 0;
     return (INT)duet_syscall6(SYS_GDI_GET_DIBITS, (unsigned)(unsigned long)bmp, (unsigned)(unsigned long)bits,
-                              (unsigned)w, (unsigned)h, bpp, bytes);
+                              (unsigned)w, (unsigned)h, bpp | fmt_flags, bytes);
 }
 
 __declspec(dllexport) HPEN __stdcall ExtCreatePen(DWORD style, DWORD width, const void* lb, DWORD style_count,

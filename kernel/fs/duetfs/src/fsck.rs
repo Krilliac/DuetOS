@@ -9,15 +9,20 @@
 //      and compare to the stored CRC table entry.
 //   4. Optionally repair (rewrite the bitmap + CRC table + SB).
 
+use alloc::vec::Vec;
+
 use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::format::{
-    IndirectExtentBlock, BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, NODE_COUNT, NODE_KIND_DIR,
-    NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, SUPERBLOCK_LBA,
+    DirentBlock, IndirectExtentBlock, Node, BITMAP_LBA, BLOCK_SIZE, DIRENT_SLOT_BYTES, DIR_MAX_CHILDREN,
+    LEGACY_DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK,
+    NODE_KIND_UNUSED, SUPERBLOCK_LBA,
 };
 use crate::fs::{compute_sb_crc, Fs, FsError, FsResult};
 use crate::mkfs;
+use crate::ops::{try_push, try_vec_with_capacity};
+use crate::ops_dir::{count_duplicate_dirent_names, DirentDupKey};
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -75,37 +80,68 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             if node.kind != NODE_KIND_DIR || node.child_count == 0 {
                 continue;
             }
-            if node.child_count > DIR_MAX_CHILDREN {
-                report.bad_extents += 1;
-            }
-            if node.extent_count == 0
-                || node.extents[0].blocks == 0
-                || node.extents[0].block < self.sb.data_lba
-                || node.extents[0].block >= self.sb.total_blocks
-            {
-                report.bad_extents += 1;
+            let dir_lbas = self.fsck_collect_dir_lbas_raw(&node)?;
+            if dir_lbas.is_empty() {
                 continue;
             }
-            let lba = node.extents[0].block;
-            let mut block = [0u8; BLOCK_SIZE];
-            self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
-            let child_count = node.child_count.min(DIR_MAX_CHILDREN);
-            for i in 0..child_count {
-                let off = (i as usize) * 4;
-                let cid = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-                if cid >= self.sb.node_count || (cid as usize) >= reachable.len() {
-                    report.bad_extents += 1;
-                    continue;
+            let mut block0 = [0u8; BLOCK_SIZE];
+            self.dev.read_block(dir_lbas[0], &mut block0).map_err(|_| FsError::Io)?;
+            let single_block = node.extent_count == 1
+                && node.extents[0].blocks == 1
+                && node.indirect_extent_block == 0
+                && dir_lbas.len() == 1;
+            if single_block && !DirentBlock::has_magic(&block0) {
+                let child_count = node.child_count.min(LEGACY_DIR_MAX_CHILDREN);
+                for i in 0..child_count {
+                    let off = (i as usize) * 4;
+                    let cid = u32::from_le_bytes([block0[off], block0[off + 1], block0[off + 2], block0[off + 3]]);
+                    if cid >= self.sb.node_count || (cid as usize) >= reachable.len() {
+                        continue;
+                    }
+                    let child = self.read_node_raw(cid)?;
+                    if child.kind != NODE_KIND_FILE && child.kind != NODE_KIND_DIR && child.kind != NODE_KIND_SYMLINK {
+                        continue;
+                    }
+                    if !reachable[cid as usize] {
+                        reachable[cid as usize] = true;
+                        if top < stack.len() {
+                            stack[top] = cid;
+                            top += 1;
+                        }
+                    }
                 }
-                let child = self.read_node_raw(cid)?;
-                if child.kind != NODE_KIND_FILE && child.kind != NODE_KIND_DIR && child.kind != NODE_KIND_SYMLINK {
-                    continue;
-                }
-                if !reachable[cid as usize] {
-                    reachable[cid as usize] = true;
-                    if top < stack.len() {
-                        stack[top] = cid;
-                        top += 1;
+            } else {
+                let mut block = [0u8; BLOCK_SIZE];
+                for (blk_idx, &lba) in dir_lbas.iter().enumerate() {
+                    let blk_ref = if blk_idx == 0 {
+                        &block0
+                    } else {
+                        self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+                        &block
+                    };
+                    let Some(entry_count) = DirentBlock::parse_header(blk_ref) else {
+                        continue;
+                    };
+                    for s in 0..(entry_count as usize) {
+                        let slot = DirentBlock::read_slot(blk_ref, s);
+                        let cid = slot.node_id;
+                        if cid >= self.sb.node_count || (cid as usize) >= reachable.len() {
+                            continue;
+                        }
+                        let child = self.read_node_raw(cid)?;
+                        if child.kind != NODE_KIND_FILE
+                            && child.kind != NODE_KIND_DIR
+                            && child.kind != NODE_KIND_SYMLINK
+                        {
+                            continue;
+                        }
+                        if !reachable[cid as usize] {
+                            reachable[cid as usize] = true;
+                            if top < stack.len() {
+                                stack[top] = cid;
+                                top += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -151,11 +187,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 for k in 0..e.blocks {
                     let b = e.block + k;
                     if want.is_set(b) {
-                        // Hard links share extents — if the same
-                        // block is reachable from multiple nodes
-                        // that's fine for symlinks/files, only
-                        // problematic for unrelated nodes. v3 fsck
-                        // doesn't dedupe shares; counts as leaked.
+                        // Two extents aliasing the same LBA (either within
+                        // one node or across distinct inodes — hard links
+                        // share an inode, never two separate inodes).
+                        report.bad_extents += 1;
                         report.leaked_blocks += 1;
                     } else {
                         want.mark_used(b);
@@ -165,7 +200,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
             // Validate single-level indirect extent block (when present).
             if node.indirect_extent_block != 0 {
-                if node.kind != NODE_KIND_FILE {
+                if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) {
                     report.bad_extents += 1;
                 } else {
                     if node.extent_count as usize != MAX_INLINE_EXTENTS {
@@ -217,7 +252,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                         }
                     }
                 }
-            } else if node.kind == NODE_KIND_FILE && (node.size_bytes as u64) > capacity_bytes {
+            } else if matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR) && (node.size_bytes as u64) > capacity_bytes {
                 report.bad_extents += 1;
             }
 
@@ -232,36 +267,111 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 {
                     report.bad_extents += 1;
                 } else if want.is_set(xe.block) {
+                    report.bad_extents += 1;
                     report.leaked_blocks += 1;
                 } else {
                     want.mark_used(xe.block);
                 }
             }
 
-            // For dirs, walk the child list and bump the children's
-            // ref counters.
-            if node.kind == NODE_KIND_DIR && node.child_count > 0 {
+            // For dirs, validate every directory block (both DDIR multi-block
+            // directories and legacy single-block [u32] directories) and bump
+            // referenced children's ref counters.
+            if node.kind == NODE_KIND_DIR {
                 if node.child_count > DIR_MAX_CHILDREN {
                     report.bad_extents += 1;
                 }
-                if node.extent_count == 0
-                    || node.extents[0].blocks == 0
-                    || node.extents[0].block < self.sb.data_lba
-                    || node.extents[0].block >= self.sb.total_blocks
-                {
+                let dir_lbas = self.fsck_collect_dir_lbas_raw(&node)?;
+                if node.extent_count == 0 || dir_lbas.is_empty() {
                     report.bad_extents += 1;
                     continue;
                 }
-                let lba = node.extents[0].block;
-                let mut block = [0u8; BLOCK_SIZE];
-                self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
-                let child_count = node.child_count.min(DIR_MAX_CHILDREN);
-                for i in 0..child_count {
-                    let off = (i as usize) * 4;
-                    let cid = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-                    if (cid as usize) < ref_count.len() {
+                let mut block0 = [0u8; BLOCK_SIZE];
+                self.dev.read_block(dir_lbas[0], &mut block0).map_err(|_| FsError::Io)?;
+                let single_block = node.extent_count == 1
+                    && node.extents[0].blocks == 1
+                    && node.indirect_extent_block == 0
+                    && dir_lbas.len() == 1;
+                if single_block && !DirentBlock::has_magic(&block0) {
+                    let word0 = u32::from_le_bytes([block0[0], block0[1], block0[2], block0[3]]);
+                    let legacy_size_ok = node.child_count <= LEGACY_DIR_MAX_CHILDREN
+                        && Some(node.size_bytes) == node.child_count.checked_mul(4);
+                    let empty_magic_ok = node.child_count > 0 || word0 < self.sb.node_count;
+                    if !legacy_size_ok || !empty_magic_ok {
+                        report.bad_extents += 1;
+                        continue;
+                    }
+                    for i in 0..node.child_count {
+                        let off = (i as usize) * 4;
+                        let cid = u32::from_le_bytes([block0[off], block0[off + 1], block0[off + 2], block0[off + 3]]);
+                        if cid >= self.sb.node_count || (cid as usize) >= ref_count.len() {
+                            report.bad_extents += 1;
+                            continue;
+                        }
+                        let child = self.read_node_raw(cid)?;
+                        if !matches!(child.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK) {
+                            report.bad_extents += 1;
+                            continue;
+                        }
                         ref_count[cid as usize] += 1;
                     }
+                } else {
+                    if Some(node.size_bytes) != node.child_count.checked_mul(DIRENT_SLOT_BYTES as u32) {
+                        report.bad_extents += 1;
+                    }
+                    let mut sum_entries = 0u32;
+                    let mut keys: Vec<DirentDupKey> =
+                        try_vec_with_capacity((node.child_count as usize).min(DIR_MAX_CHILDREN as usize))?;
+                    let mut block = [0u8; BLOCK_SIZE];
+                    for (blk_idx, &lba) in dir_lbas.iter().enumerate() {
+                        let blk_ref = if blk_idx == 0 {
+                            &block0
+                        } else {
+                            self.dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;
+                            &block
+                        };
+                        let Some(entry_count) = DirentBlock::parse_header(blk_ref) else {
+                            report.bad_extents += 1;
+                            continue;
+                        };
+                        sum_entries = sum_entries.saturating_add(entry_count);
+                        let blk_u16 = u16::try_from(blk_idx).ok();
+                        for s in 0..(entry_count as usize) {
+                            let slot = DirentBlock::read_slot(blk_ref, s);
+                            if !slot.is_valid(self.sb.node_count) {
+                                report.bad_extents += 1;
+                                continue;
+                            }
+                            let cid = slot.node_id;
+                            let child = self.read_node_raw(cid)?;
+                            if !matches!(child.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK) {
+                                report.bad_extents += 1;
+                                continue;
+                            }
+                            if (cid as usize) < ref_count.len() {
+                                ref_count[cid as usize] += 1;
+                            }
+                            if let Some(b16) = blk_u16 {
+                                let nb = slot.name_bytes();
+                                try_push(
+                                    &mut keys,
+                                    DirentDupKey {
+                                        hash: crc32(nb),
+                                        blk_idx: b16,
+                                        slot_idx: s as u8,
+                                        name_len: nb.len() as u8,
+                                    },
+                                )?;
+                            }
+                        }
+                    }
+                    if sum_entries != node.child_count {
+                        report.bad_extents += 1;
+                    }
+                    let dups = count_duplicate_dirent_names(&mut keys, |b, dst| {
+                        self.dev.read_block(dir_lbas[b as usize], dst).map_err(|_| FsError::Io)
+                    })?;
+                    report.bad_extents = report.bad_extents.saturating_add(dups);
                 }
             }
         }
@@ -391,5 +501,59 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         }
 
         Ok(report)
+    }
+
+    /// Collect all in-range physical data block LBAs belonging to directory
+    /// `node` across inline + valid indirect extents (raw reads, bounded by
+    /// volume data blocks so corrupt extents never DoS `fsck`).
+    fn fsck_collect_dir_lbas_raw(&self, node: &Node) -> FsResult<Vec<u32>> {
+        let max_data = self.sb.total_blocks.saturating_sub(self.sb.data_lba) as usize;
+        let mut lbas: Vec<u32> = Vec::new();
+        let n_ext = (node.extent_count as usize).min(MAX_INLINE_EXTENTS);
+        for i in 0..n_ext {
+            let e = node.extents[i];
+            if e.blocks == 0
+                || e.block < self.sb.data_lba
+                || e.block.checked_add(e.blocks).is_none()
+                || e.block + e.blocks > self.sb.total_blocks
+            {
+                continue;
+            }
+            for k in 0..e.blocks {
+                if lbas.len() >= max_data {
+                    return Ok(lbas);
+                }
+                try_push(&mut lbas, e.block + k)?;
+            }
+        }
+        if node.indirect_extent_block != 0
+            && node.extent_count as usize == MAX_INLINE_EXTENTS
+            && node.indirect_extent_block >= self.sb.data_lba
+            && node.indirect_extent_block < self.sb.total_blocks
+        {
+            let mut ib_buf = [0u8; BLOCK_SIZE];
+            self.dev
+                .read_block(node.indirect_extent_block, &mut ib_buf)
+                .map_err(|_| FsError::Io)?;
+            if let Some(ind_count) = IndirectExtentBlock::parse_header(&ib_buf) {
+                for i in 0..(ind_count as usize) {
+                    let e = IndirectExtentBlock::read_extent(&ib_buf, i);
+                    if e.blocks == 0
+                        || e.block < self.sb.data_lba
+                        || e.block.checked_add(e.blocks).is_none()
+                        || e.block + e.blocks > self.sb.total_blocks
+                    {
+                        continue;
+                    }
+                    for k in 0..e.blocks {
+                        if lbas.len() >= max_data {
+                            return Ok(lbas);
+                        }
+                        try_push(&mut lbas, e.block + k)?;
+                    }
+                }
+            }
+        }
+        Ok(lbas)
     }
 }

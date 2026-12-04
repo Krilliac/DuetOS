@@ -6,6 +6,7 @@
 #include "crypto/hkdf.h"
 #include "crypto/hmac.h"
 #include "crypto/sha256.h"
+#include "crypto/sha384.h"
 #include "crypto/wipe.h"
 #include "crypto/x25519.h"
 #include "crypto/x509.h"
@@ -419,6 +420,7 @@ namespace asn1 = crypto::asn1;
 
 constexpr u8 kOidEcPublicKey[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
 constexpr u8 kOidPrime256v1[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
+constexpr u8 kOidSecp384r1[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
 
 // Read the next TLV child of the constructed region [base, base+total) at
 // `*off`, advancing `*off` past it.
@@ -518,20 +520,36 @@ bool Tls13ParseLeafKey(const u8* leaf_der, u32 leaf_len, Tls13LeafKey* out)
     }
     if (asn1::OidEquals(oid, kOidEcPublicKey, sizeof(kOidEcPublicKey)))
     {
-        // ECParameters ::= namedCurve OID; only prime256v1 is supported.
+        // ECParameters ::= namedCurve OID (prime256v1 or secp384r1).
         asn1::Element curve_oid{};
-        if (!NextChild(alg.value, alg.len, &aoff, &curve_oid) || curve_oid.tag != asn1::kTagOid || aoff != alg.len ||
-            !asn1::OidEquals(curve_oid, kOidPrime256v1, sizeof(kOidPrime256v1)))
+        if (!NextChild(alg.value, alg.len, &aoff, &curve_oid) || curve_oid.tag != asn1::kTagOid || aoff != alg.len)
             return false;
-        // BIT STRING: 0 unused bits, then 0x04 || X || Y (65 bytes).
-        if (bits.len != 66 || bits.value[0] != 0x00)
+        ec::CurveId cid = ec::CurveId::P256;
+        LeafKeyType ktype = LeafKeyType::None;
+        if (asn1::OidEquals(curve_oid, kOidPrime256v1, sizeof(kOidPrime256v1)))
+        {
+            cid = ec::CurveId::P256;
+            ktype = LeafKeyType::EcP256;
+        }
+        else if (asn1::OidEquals(curve_oid, kOidSecp384r1, sizeof(kOidSecp384r1)))
+        {
+            cid = ec::CurveId::P384;
+            ktype = LeafKeyType::EcP384;
+        }
+        else
+        {
+            return false;
+        }
+        // BIT STRING: 0 unused bits, then SEC1 point (uncompressed 0x04 or
+        // compressed 0x02/0x03 — validated by ec::ParsePublicKey).
+        if (bits.len < 2 || bits.value[0] != 0x00)
             return false;
         ec::Curve curve{};
-        if (!ec::GetCurve(ec::CurveId::P256, &curve))
+        if (!ec::GetCurve(cid, &curve))
             return false;
         if (!ec::ParsePublicKey(curve, bits.value + 1, bits.len - 1, &out->ec))
             return false;
-        out->type = LeafKeyType::EcP256;
+        out->type = ktype;
         return true;
     }
     return false;
@@ -544,18 +562,19 @@ bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u
         return false;
     u8 content[kTls13CertVerifyContentBytes];
     Tls13CertVerifyContent(transcript_hash, /*server=*/true, content);
-    u8 digest[kTls13HashBytes];
-    crypto::Sha256Hash(content, sizeof(content), digest);
 
     if (sig_alg == kSigRsaPssRsaeSha256)
     {
         if (key.type != LeafKeyType::Rsa || key.rsa.n_bytes == 0 || sig_len != key.rsa.n_bytes)
             return false;
+        u8 digest[kTls13HashBytes];
+        crypto::Sha256Hash(content, sizeof(content), digest);
         return crypto::RsaPssSha256Verify(key.rsa, sig, sig_len, digest, sizeof(digest));
     }
-    if (sig_alg == kSigEcdsaSecp256r1Sha256)
+    if (sig_alg == kSigEcdsaSecp256r1Sha256 || sig_alg == kSigEcdsaSecp384r1Sha384)
     {
-        if (key.type != LeafKeyType::EcP256)
+        const bool is_p384 = (sig_alg == kSigEcdsaSecp384r1Sha384);
+        if (key.type != (is_p384 ? LeafKeyType::EcP384 : LeafKeyType::EcP256))
             return false;
         // ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
         asn1::Element seq{};
@@ -574,9 +593,17 @@ bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u
         if (!UnsignedIntegerBytes(re, &r, &r_len) || !UnsignedIntegerBytes(se, &s, &s_len))
             return false;
         ec::Curve curve{};
-        if (!ec::GetCurve(ec::CurveId::P256, &curve))
+        if (!ec::GetCurve(is_p384 ? ec::CurveId::P384 : ec::CurveId::P256, &curve))
             return false;
-        return ec::EcdsaVerify(curve, key.ec, digest, sizeof(digest), r, r_len, s, s_len);
+        if (is_p384)
+        {
+            u8 digest48[crypto::kSha384DigestBytes];
+            crypto::Sha384Hash(content, sizeof(content), digest48);
+            return ec::EcdsaVerify(curve, key.ec, digest48, sizeof(digest48), r, r_len, s, s_len);
+        }
+        u8 digest32[kTls13HashBytes];
+        crypto::Sha256Hash(content, sizeof(content), digest32);
+        return ec::EcdsaVerify(curve, key.ec, digest32, sizeof(digest32), r, r_len, s, s_len);
     }
     return false; // unsupported / forbidden scheme (incl. rsa_pkcs1, which TLS 1.3 forbids here)
 }
@@ -697,8 +724,10 @@ u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* 
     w.U8(static_cast<u8>(session_id_len)); // legacy_session_id
     if (session_id_len > 0)
         w.Bytes(session_id, session_id_len);
-    w.U16(4); // cipher_suites: TLS_AES_128_GCM_SHA256, TLS_RSA_WITH_AES_128_GCM_SHA256
+    w.U16(8); // cipher_suites: TLS 1.3 + TLS 1.2 ECDHE-ECDSA / ECDHE-RSA / RSA
     w.U16(kCipherTlsAes128GcmSha256);
+    w.U16(kCipherTlsEcdheEcdsaAes128GcmSha256);
+    w.U16(kCipherTlsEcdheRsaAes128GcmSha256);
     w.U16(kCipherTlsRsaAes128GcmSha256);
     w.U8(1); // legacy_compression_methods = { null }
     w.U8(0);
@@ -720,12 +749,18 @@ u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* 
     w.U16(4);
     w.U16(2);
     w.U16(kGroupX25519);
+    w.U16(0x000B); // ec_point_formats = { uncompressed } (RFC 4492 / TLS 1.2 ECDHE)
+    w.U16(2);
+    w.U8(1);
+    w.U8(0);
     w.U16(0x000D); // signature_algorithms
-    w.U16(8);
-    w.U16(6);
+    w.U16(12);
+    w.U16(10);
     w.U16(kSigRsaPssRsaeSha256);
     w.U16(kSigEcdsaSecp256r1Sha256);
-    w.U16(0x0401); // rsa_pkcs1_sha256 (certificate-chain signatures / TLS 1.2 fallback)
+    w.U16(kSigSchemeEcdsaSecp384r1Sha384);
+    w.U16(kSigSchemeRsaPkcs1Sha256);
+    w.U16(kSigSchemeRsaPkcs1Sha384);
     w.U16(0x002B); // supported_versions = { 1.3, 1.2 }
     w.U16(5);
     w.U8(4);

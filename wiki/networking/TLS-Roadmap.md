@@ -6,20 +6,25 @@
 > on top of a TCP socket; never on the IRQ RX path
 >
 > **Maturity:** active — TLS 1.3 (RFC 8446, `TLS_AES_128_GCM_SHA256` + X25519)
-> and TLS 1.2 RSA fallback land end-to-end; `wget https://` and the browser
-> negotiate TLS 1.3 automatically via `TlsSocketConnect`
+> and TLS 1.2 ECDHE-ECDSA (`0xC02B`) / ECDHE-RSA (`0xC02F`) over X25519 + RSA
+> (`0x009C`) fallback land end-to-end, with uncompressed & compressed P-256 /
+> P-384 EC point support; `wget https://` and the browser negotiate TLS 1.3
+> automatically via `TlsSocketConnect`
 
 ## Overview
 
 `kernel/net/tls13.{h,cpp}` + `kernel/net/tls.{h,cpp}` + `kernel/net/tls_socket.{h,cpp}`
 implement the in-kernel TLS 1.3 (RFC 8446) client with transparent TLS 1.2
-fallback. A single `ClientHello` offers `TLS_AES_128_GCM_SHA256` (`0x1301`) +
-`supported_versions {1.3, 1.2}` + X25519 `key_share` + SNI + `TLS_RSA_WITH_AES_128_GCM_SHA256`
-(`0x009C`); `TlsSocketHandshake` selects TLS 1.3 when the server negotiates
-`0x0304`, runs the RFC 8446 HKDF-SHA-256 key schedule, verifies `CertificateVerify`
-(`rsa_pss_rsae_sha256` or `ecdsa_secp256r1_sha256`) and server `Finished`,
-enforces RFC 8446 §4.1.3 downgrade sentinels, validates the certificate chain
-against the embedded root store, and exposes encrypted stream I/O to HTTP callers.
+ECDHE/RSA fallback. A single `ClientHello` offers `TLS_AES_128_GCM_SHA256` (`0x1301`) +
+`supported_versions {1.3, 1.2}` + X25519 `key_share` + SNI + TLS 1.2
+`TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256` (`0xC02B`),
+`TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256` (`0xC02F`), and
+`TLS_RSA_WITH_AES_128_GCM_SHA256` (`0x009C`) fallback; `TlsSocketHandshake`
+selects TLS 1.3 when the server negotiates `0x0304` (or falls back to TLS 1.2
+ECDHE-ECDSA / ECDHE-RSA / RSA with X25519 `ServerKeyExchange` parsed in
+`tls_rust`), verifies `CertificateVerify` / `ServerKeyExchange`, enforces RFC
+8446 §4.1.3 downgrade sentinels, validates the certificate chain against the
+embedded root store, and exposes encrypted stream I/O to HTTP callers.
 
 This page was originally a roadmap for work that has since landed; it now
 documents the shipped client and its known limits.
@@ -251,16 +256,20 @@ Sourced from live `// GAP:` markers — re-derive with
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.
-- **Compressed EC points rejected** (`ec.cpp:415`) — SEC1 0x02/0x03
-  forms fail closed; only 0x04 uncompressed is accepted.
+- **Compressed EC points supported** (`ec.cpp`) — SEC1 `0x02`/`0x03`
+  compressed and `0x04` uncompressed forms are accepted for NIST P-256 and
+  P-384 via `y = (x^3 + ax + b)^((p+1)/4) mod p` with strict quadratic-residue
+  and parity verification (non-residues, `x >= p`, and unknown prefixes fail
+  closed).
 - **No cert verifier installed by default for non-browser callers**
-  (`tls_socket.cpp:174`) — a caller that never calls
-  `TlsSocketSetVerifier` gets a connection whose chain is **not**
-  validated. Browser / `wget` callers install the verifier; embed-it-and-
-  forget callers must do the same.
-- **TLS 1.2 only; RSA + ECDHE-ECDSA web suites.** No TLS 1.3, no session
-  resumption, no OCSP / CRL revocation, no constant-time hardening of the
-  asymmetric paths. The hostname check is exact CN / SAN match.
+  (`tls_socket.cpp:165`) — a caller that never calls
+  `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
+  `wget` callers install `net::x509::Verify`; loopback self-tests install an
+  explicit test verifier.
+- **TLS 1.3 + TLS 1.2 ECDHE/RSA suites.** No session resumption / 0-RTT PSK,
+  no HelloRetryRequest round-trip, no OCSP / CRL revocation, no constant-time
+  hardening of the asymmetric paths. Hosted tests: `tests/host/test_tls13.cpp`
+  and `tests/host/test_tls12_ecdhe.cpp`.
 
 ## Troubleshooting
 

@@ -26,6 +26,7 @@
 #include "subsystems/graphics/graphics.h"
 #include "subsystems/linux/syscall_internal.h"
 #include "subsystems/win32/custom.h"
+#include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/window_syscall.h"
@@ -2200,6 +2201,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // the 32-slot side-table does not exhaust across process lifetimes and
     // residual key material cannot outlive the owning process.
     ::duetos::subsystems::linux::internal::LinuxKeyringReleaseProcess(p->pid);
+
+    // Cancel and release any pending Win32 registry change-notification
+    // watches owned by this PID so their KEvent refs do not leak.
+    ::duetos::subsystems::win32::registry::ReleaseWatchesForProcess(p->pid);
 
     // Atomically detach every Section handle and view row before touching the
     // global pool or this address space. The Published -> Exiting transition

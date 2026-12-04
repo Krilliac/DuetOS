@@ -487,27 +487,79 @@ static unsigned gdi32_dib_stride(int w, unsigned bpp)
     return (unsigned)((((long long)w * (long long)bpp + 31) / 32) * 4);
 }
 
-/* Pull width / height / bpp out of a BITMAPINFOHEADER. Returns 0 if
- * the header is absent, too small, or describes a format the kernel
- * side will refuse anyway. `out_h` keeps its SIGN — negative means a
- * top-down DIB and the kernel needs that, not its magnitude. */
-static int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp)
+#define GDI32_BI_RGB 0u
+#define GDI32_BI_BITFIELDS 3u
+#define GDI32_DIB_FMT_RGB565 0x10000u
+
+/* Validate only the 40-byte BITMAPINFOHEADER geometry/bpp/compression without
+ * reading past byte 39. Used by CreateDIBitmap on its bare BITMAPINFOHEADER*
+ * parameter so a 40-byte BI_BITFIELDS header without trailing masks never
+ * reads out of bounds. */
+static int gdi32_dib_header_geometry(const void* hdr, int* out_w, int* out_h, unsigned* out_bpp)
 {
-    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned char* p = (const unsigned char*)hdr;
     if (!p)
         return 0;
-    if (gdi32_rd32(p) < 40)
+    if (gdi32_rd32(p) < 40u)
         return 0; /* BITMAPCOREHEADER (12 bytes) is not supported */
     const int w = (int)gdi32_rd32(p + 4);
     const int h = (int)gdi32_rd32(p + 8);
     const unsigned bpp = gdi32_rd16(p + 14);
-    if (w <= 0 || h == 0)
+    const unsigned comp = gdi32_rd32(p + 16);
+    if (w <= 0 || h == 0 || h == (-2147483647 - 1))
         return 0;
-    if (bpp != 16 && bpp != 24 && bpp != 32)
+    if (comp == GDI32_BI_RGB)
+    {
+        if (bpp != 16u && bpp != 24u && bpp != 32u)
+            return 0;
+    }
+    else if (comp == GDI32_BI_BITFIELDS)
+    {
+        if (bpp != 16u)
+            return 0;
+    }
+    else
+    {
         return 0;
+    }
     *out_w = w;
     *out_h = h;
     *out_bpp = bpp;
+    return 1;
+}
+
+/* Pull width / height / bpp / format-flags out of a BITMAPINFOHEADER. Returns 0
+ * if the header is absent, too small, or describes a format the kernel side
+ * will refuse anyway. `out_h` keeps its SIGN — negative means a top-down DIB
+ * and the kernel needs that, not its magnitude. For 16bpp BI_BITFIELDS, validates
+ * the 3 DWORD masks at offsets 40/44/48: {0xF800, 0x07E0, 0x001F} selects RGB565
+ * (`GDI32_DIB_FMT_RGB565`), {0x7C00, 0x03E0, 0x001F} selects RGB555 (`0`), and
+ * any other mask or unsupported compression fails closed. */
+static int gdi32_dib_header(const void* bi, int* out_w, int* out_h, unsigned* out_bpp, unsigned* out_flags)
+{
+    int w = 0, h = 0;
+    unsigned bpp = 0u, flags = 0u;
+    if (!gdi32_dib_header_geometry(bi, &w, &h, &bpp))
+        return 0;
+    const unsigned char* p = (const unsigned char*)bi;
+    const unsigned comp = gdi32_rd32(p + 16);
+    if (comp == GDI32_BI_BITFIELDS)
+    {
+        const unsigned rm = gdi32_rd32(p + 40);
+        const unsigned gm = gdi32_rd32(p + 44);
+        const unsigned bm = gdi32_rd32(p + 48);
+        if (rm == 0xF800u && gm == 0x07E0u && bm == 0x001Fu)
+            flags = GDI32_DIB_FMT_RGB565;
+        else if (rm == 0x7C00u && gm == 0x03E0u && bm == 0x001Fu)
+            flags = 0u;
+        else
+            return 0;
+    }
+    *out_w = w;
+    *out_h = h;
+    *out_bpp = bpp;
+    if (out_flags)
+        *out_flags = flags;
     return 1;
 }
 
@@ -525,7 +577,7 @@ static int gdi32_dib_rows(int h)
  * requested: if the caller's buffer ends before the header says it
  * should, the kernel stops at the edge of the mapping rather than
  * reading on, and the short count is how the caller finds out. */
-static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp)
+static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsigned bpp, unsigned fmt_flags)
 {
     unsigned stride = gdi32_dib_stride(w, bpp);
     unsigned long long bytes;
@@ -533,8 +585,8 @@ static int gdi32_push_dibits(HBITMAP bmp, const void* bits, int w, int h, unsign
         return 0;
     bytes = (unsigned long long)stride * (unsigned long long)gdi32_dib_rows(h);
     return (int)gdi32_syscall6(SYS_GDI_SET_DIBITS, (long long)(unsigned long long)bmp,
-                               (long long)(unsigned long long)bits, (long long)w, (long long)h, (long long)bpp,
-                               (long long)bytes);
+                               (long long)(unsigned long long)bits, (long long)w, (long long)h,
+                               (long long)(bpp | fmt_flags), (long long)bytes);
 }
 
 /* DIB sections the process owns. A section's defining property is
@@ -555,6 +607,7 @@ typedef struct
     int w;
     int h; /* signed: keeps the origin convention */
     unsigned bpp;
+    unsigned fmt_flags;
 } GDI32_DIBSECTION;
 
 static GDI32_DIBSECTION g_dibsections[GDI32_MAX_DIBSECTIONS];
@@ -585,7 +638,7 @@ static void gdi32_flush_dibsections(void)
     {
         GDI32_DIBSECTION* s = &g_dibsections[i];
         if (s->bmp && s->bits)
-            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp);
+            (void)gdi32_push_dibits(s->bmp, s->bits, s->w, s->h, s->bpp, s->fmt_flags);
     }
 }
 
@@ -606,6 +659,7 @@ static int gdi32_release_dibsection(HBITMAP bmp)
     s->w = 0;
     s->h = 0;
     s->bpp = 0;
+    s->fmt_flags = 0u;
     return 1;
 }
 
@@ -641,7 +695,7 @@ __declspec(dllexport) HBITMAP CreateBitmap(INT w, INT h, UINT planes, UINT bits_
     if (bits && bits_per_pel == 32)
     {
         /* Negative height: a DDB's first scanline is its top one. */
-        (void)gdi32_push_dibits(bmp, bits, w, -h, 32);
+        (void)gdi32_push_dibits(bmp, bits, w, -h, 32, 0u);
     }
     return bmp;
 }
@@ -657,7 +711,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
                                                DWORD offset)
 {
     int w = 0, h = 0, i;
-    unsigned bpp = 0, stride;
+    unsigned bpp = 0, fmt_flags = 0u, stride;
     unsigned long long need;
     long long base;
     HBITMAP bmp;
@@ -669,7 +723,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
     (void)offset;
     if (bits)
         *bits = (void*)0;
-    if (!gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return (HBITMAP)0;
     stride = gdi32_dib_stride(w, bpp);
     if (!stride)
@@ -705,6 +759,7 @@ __declspec(dllexport) HBITMAP CreateDIBSection(HDC dc, const void* bi, UINT usag
     slot->w = w;
     slot->h = h;
     slot->bpp = bpp;
+    slot->fmt_flags = fmt_flags;
     if (bits)
         *bits = slot->bits;
     return bmp;
@@ -718,19 +773,42 @@ __declspec(dllexport) HBITMAP CreateDIBitmap(HDC dc, const void* header, DWORD i
                                              UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0;
+    unsigned bpp = 0u;
+    int src_w = 0, src_h = 0;
+    unsigned src_bpp = 0u, fmt_flags = 0u;
+    const int want_init = ((init & 0x04u) != 0u && bits != (const void*)0);
     HBITMAP bmp;
 
     (void)dc;
-    (void)bi;
     (void)usage;
-    if (!gdi32_dib_header(header, &w, &h, &bpp))
+    /* Parse `header` strictly within its 40-byte BITMAPINFOHEADER bounds;
+     * never read BI_BITFIELDS mask DWORDs past byte 39 of `header`. */
+    if (!gdi32_dib_header_geometry(header, &w, &h, &bpp))
         return (HBITMAP)0;
+    if (want_init)
+    {
+        if (bi != (const void*)0)
+        {
+            if (!gdi32_dib_header(bi, &src_w, &src_h, &src_bpp, &fmt_flags))
+                return (HBITMAP)0;
+        }
+        else
+        {
+            /* No BITMAPINFO supplied: BI_RGB needs no mask table, while
+             * BI_BITFIELDS cannot be unpacked without `bi` masks. */
+            if (gdi32_rd32((const unsigned char*)header + 16) != GDI32_BI_RGB)
+                return (HBITMAP)0;
+            src_w = w;
+            src_h = h;
+            src_bpp = bpp;
+            fmt_flags = 0u;
+        }
+    }
     bmp = CreateCompatibleBitmap((HDC)0, w, gdi32_dib_rows(h));
     if (!bmp)
         return (HBITMAP)0;
-    if ((init & 0x04u) && bits)
-        (void)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    if (want_init)
+        (void)gdi32_push_dibits(bmp, bits, src_w, src_h, src_bpp, fmt_flags);
     return bmp;
 }
 
@@ -746,28 +824,28 @@ __declspec(dllexport) INT SetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans,
                                     UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0;
+    unsigned bpp = 0, fmt_flags = 0u;
 
     (void)dc;
     (void)usage;
-    if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !bits || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
     if (start != 0 || scans != (UINT)gdi32_dib_rows(h))
         return 0;
     /* Report what actually moved, not what was asked for. */
-    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp);
+    return (INT)gdi32_push_dibits(bmp, bits, w, h, bpp, fmt_flags);
 }
 
 __declspec(dllexport) INT GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans, void* bits, void* bi, UINT usage)
 {
     int w = 0, h = 0;
-    unsigned bpp = 0, stride;
+    unsigned bpp = 0, fmt_flags = 0u, stride;
     unsigned long long bytes;
     long long moved;
 
     (void)dc;
     (void)usage;
-    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp))
+    if (!bmp || !gdi32_dib_header(bi, &w, &h, &bpp, &fmt_flags))
         return 0;
     /* Win32 contract: a NULL `bits` means "just fill in the header",
      * which our caller already supplied in full. Report the height. */
@@ -780,7 +858,7 @@ __declspec(dllexport) INT GetDIBits(HDC dc, HBITMAP bmp, UINT start, UINT scans,
         return 0;
     bytes = (unsigned long long)stride * (unsigned long long)gdi32_dib_rows(h);
     moved = gdi32_syscall6(SYS_GDI_GET_DIBITS, (long long)(unsigned long long)bmp, (long long)(unsigned long long)bits,
-                           (long long)w, (long long)h, (long long)bpp, (long long)bytes);
+                           (long long)w, (long long)h, (long long)(bpp | fmt_flags), (long long)bytes);
     return (INT)moved;
 }
 __declspec(dllexport) HBRUSH CreateBrushIndirect(const void* lb)
@@ -3935,16 +4013,16 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
     (void)rop;
     if (!dc || !lpBits || !lpbmi || SrcWidth <= 0 || SrcHeight <= 0 || DestWidth <= 0 || DestHeight <= 0)
         return 0;
-    const unsigned char* bmi = (const unsigned char*)lpbmi;
-    INT bi_w = (INT)gdi32_rd32(bmi + 4u);
-    INT bi_h_raw = (INT)gdi32_rd32(bmi + 8u);
-    UINT bpp = gdi32_rd16(bmi + 14u);
+    int bi_w = 0;
+    int bi_h_raw = 0;
+    unsigned bpp = 0u;
+    unsigned fmt_flags = 0u;
+    if (!gdi32_dib_header(lpbmi, &bi_w, &bi_h_raw, &bpp, &fmt_flags))
+        return 0;
     int top_down = (bi_h_raw < 0);
     INT bi_h = top_down ? -bi_h_raw : bi_h_raw;
-    if (bi_w <= 0 || bi_h <= 0)
-        return 0;
     HANDLE hwnd = gdi32_hwnd_from_hdc(dc);
-    if (!hwnd || (bpp != 32u && bpp != 24u))
+    if (!hwnd)
         return SrcHeight;
     INT dw = DestWidth > 2048 ? 2048 : DestWidth;
     INT dh = DestHeight > 2048 ? 2048 : DestHeight;
@@ -3981,11 +4059,36 @@ __declspec(dllexport) INT StretchDIBits(HDC dc, INT xDest, INT yDest, INT DestWi
                 DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
                 drow[dx] = px;
             }
-            else
+            else if (bpp == 24u)
             {
                 const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 3ULL;
                 DWORD px = ((DWORD)p[0]) | ((DWORD)p[1] << 8) | ((DWORD)p[2] << 16) | 0xFF000000u;
                 drow[dx] = px;
+            }
+            else
+            {
+                const unsigned char* p = srow + (unsigned long long)(unsigned int)sx * 2ULL;
+                unsigned v = (unsigned)p[0] | ((unsigned)p[1] << 8);
+                unsigned r, g, b;
+                if (fmt_flags & GDI32_DIB_FMT_RGB565)
+                {
+                    unsigned r5 = (v >> 11) & 0x1Fu;
+                    unsigned g6 = (v >> 5) & 0x3Fu;
+                    unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g6 << 2) | (g6 >> 4);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                else
+                {
+                    unsigned r5 = (v >> 10) & 0x1Fu;
+                    unsigned g5 = (v >> 5) & 0x1Fu;
+                    unsigned b5 = v & 0x1Fu;
+                    r = (r5 << 3) | (r5 >> 2);
+                    g = (g5 << 3) | (g5 >> 2);
+                    b = (b5 << 3) | (b5 >> 2);
+                }
+                drow[dx] = (DWORD)(b | (g << 8) | (r << 16) | 0xFF000000u);
             }
         }
     }

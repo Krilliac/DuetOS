@@ -5261,7 +5261,7 @@ __declspec(dllexport) HANDLE GetFocus(void)
 }
 
 /* --- Caret --- */
-static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long long arg3)
+static long long user32_caret_op_raw(unsigned op, long long arg1, long long arg2, long long arg3)
 {
     register long long r10_a3 asm("r10") = arg3;
     long long rv;
@@ -5269,7 +5269,11 @@ static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long lo
                      : "=a"(rv)
                      : "a"((long long)SYS_WIN_CARET), "D"((long long)op), "S"(arg1), "d"(arg2), "r"(r10_a3)
                      : "memory");
-    return rv ? 1 : 0;
+    return rv;
+}
+static BOOL user32_caret_op(unsigned op, long long arg1, long long arg2, long long arg3)
+{
+    return user32_caret_op_raw(op, arg1, arg2, arg3) ? 1 : 0;
 }
 __declspec(dllexport) BOOL CreateCaret(HANDLE hwnd, HANDLE bitmap, int width, int height)
 {
@@ -5297,14 +5301,11 @@ __declspec(dllexport) BOOL HideCaret(HANDLE hwnd)
 }
 __declspec(dllexport) UINT GetCaretBlinkTime(void)
 {
-    /* Win32 returns the full period in ms. v1 caret blinks
-     * with the 1 Hz ui-ticker, so period = 1000 ms. */
-    return 1000;
+    return (UINT)user32_caret_op_raw(5, 0, 0, 0);
 }
 __declspec(dllexport) BOOL SetCaretBlinkTime(UINT period)
 {
-    (void)period;
-    return 1;
+    return user32_caret_op(6, (long long)(unsigned long long)period, 0, 0);
 }
 
 /* --- MessageBeep / Beep --- */

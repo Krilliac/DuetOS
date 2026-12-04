@@ -1188,6 +1188,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
@@ -1271,6 +1272,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
 )
@@ -1282,6 +1284,53 @@ target_link_libraries(
 )
 set_property(
     TARGET test_tls13
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+
+# ---------------------------------------------------------------------------
+# Wave 6: Compressed EC point decompression (0x02/0x03 P-256 & P-384) +
+# TLS 1.2 ECDHE (0xC02B ECDHE-ECDSA & 0xC02F ECDHE-RSA over X25519) +
+# Rust ServerKeyExchange parser & loopback/security rejection tests.
+# ---------------------------------------------------------------------------
+add_host_test(tls12_ecdhe)
+target_compile_definitions(test_tls12_ecdhe PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_tls12_ecdhe
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_tls12_ecdhe
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+)
+target_sources(
+    test_tls12_ecdhe
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+)
+add_dependencies(test_tls12_ecdhe duetos_tls13_host_rust)
+target_link_libraries(
+    test_tls12_ecdhe
+    PRIVATE
+        "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tls12_ecdhe
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
 )
 
@@ -2482,3 +2531,11 @@ add_host_test(crt_cursor)
 # immutability, no_new_privs, ambient capabilities, and DuetOS cap mapping
 # (kernel/subsystems/linux/linux_caps.h).
 add_host_test(linux_prctl_caps)
+
+# Wave 6: T8-01-followon MLFQ behavioral aging, CPU-bound decay, interactive
+# wake boost, and starvation promotion (kernel/sched/mlfq_policy.h).
+add_host_test(mlfq_aging)
+
+# Wave 6: Win32 registry watch matcher, caret blink time validation/clamping,
+# and GDI DIB 16bpp BI_RGB (5-5-5) + BI_BITFIELDS (5-6-5) codecs.
+add_host_test(win32_wave6)

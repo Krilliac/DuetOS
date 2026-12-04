@@ -8,6 +8,7 @@
 //! * `duetos_tls_peek_handshake` — 4-byte handshake header
 //! * `duetos_tls_parse_server_hello` — ServerHello body
 //! * `duetos_tls_parse_certificate_leaf` — Certificate-message body
+//! * `duetos_tls_parse_server_key_exchange` — ServerKeyExchange (ECDHE X25519)
 //! * `duetos_tls_parse_server_hello_done` — ServerHelloDone body
 //!
 //! TLS 1.3 (RFC 8446) ingress parsers sit alongside them:
@@ -35,9 +36,12 @@
 use core::{ptr, slice};
 
 // TLS 1.2 protocol constants. Mirrors kVersionTls12 +
-// kCipherTlsRsaAes128GcmSha256 + kServerRandomBytes in tls.h.
+// kCipherTls{EcdheEcdsa,EcdheRsa,Rsa}Aes128GcmSha256 + kServerRandomBytes in tls.h.
 const VERSION_TLS12: u16 = 0x0303;
 const CIPHER_TLS_RSA_AES128_GCM_SHA256: u16 = 0x009C;
+const CIPHER_TLS_ECDHE_ECDSA_AES128_GCM_SHA256: u16 = 0xC02B;
+const CIPHER_TLS_ECDHE_RSA_AES128_GCM_SHA256: u16 = 0xC02F;
+const CURVE_TYPE_NAMED_CURVE: u8 = 3;
 const SERVER_RANDOM_BYTES: usize = 32;
 
 /// Record-layer header. C++ caller copies this into its own
@@ -62,6 +66,22 @@ pub struct DuetosTlsHandshakeView {
     pub length: u32,
     /// Points at the first byte AFTER the 4-byte handshake header.
     pub body: *const u8,
+}
+
+/// Parsed TLS 1.2 ServerKeyExchange body (RFC 4492 / RFC 8422, X25519).
+/// `signature` points into the caller's `body` buffer and is valid only while
+/// that buffer is live. `params_len` is the byte length of `ServerECDHParams`
+/// at `body[0..params_len]` (always 36 for X25519: 1 curve_type + 2 named_curve
+/// + 1 point_len + 32 pubkey) over which the signature is computed.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosTlsServerKeyExchangeView {
+    pub named_curve: u16,
+    pub sig_scheme: u16,
+    pub params_len: u32,
+    pub sig_len: u16,
+    pub server_pubkey: [u8; 32],
+    pub signature: *const u8,
 }
 
 // SAFETY: Convert a (ptr, len) pair from the C ABI into a Rust
@@ -174,7 +194,8 @@ pub unsafe extern "C" fn duetos_tls_peek_handshake(buf: *const u8, len: u32, out
 ///   CompressionMethod compression_method; // 1 byte
 ///   Extension       extensions<0..2^16-1>; // optional, 2-byte len + body
 ///
-/// Rejects any cipher other than TLS_RSA_WITH_AES_128_GCM_SHA256.
+/// Rejects any cipher other than the three supported AES-128-GCM suites
+/// (0xC02B ECDHE-ECDSA, 0xC02F ECDHE-RSA, 0x009C RSA).
 /// Rejects any compression other than null.
 ///
 /// # Safety
@@ -214,7 +235,12 @@ pub unsafe extern "C" fn duetos_tls_parse_server_hello(
     off += sid_len;
     let cipher = load_u16_be(s, off);
     off += 2;
-    if cipher != CIPHER_TLS_RSA_AES128_GCM_SHA256 {
+    if !matches!(
+        cipher,
+        CIPHER_TLS_ECDHE_ECDSA_AES128_GCM_SHA256
+            | CIPHER_TLS_ECDHE_RSA_AES128_GCM_SHA256
+            | CIPHER_TLS_RSA_AES128_GCM_SHA256
+    ) {
         return false;
     }
     let compression = s[off];
@@ -313,6 +339,82 @@ pub unsafe extern "C" fn duetos_tls_parse_certificate_leaf(
 #[no_mangle]
 pub unsafe extern "C" fn duetos_tls_parse_server_hello_done(_body: *const u8, len: u32) -> bool {
     len == 0
+}
+
+fn parse_server_key_exchange_core(s: &[u8]) -> Option<DuetosTlsServerKeyExchangeView> {
+    let mut c = Cursor::new(s);
+    // ServerECDHParams (RFC 4492 §5.4 / RFC 8422 §5.4):
+    //   ECCurveType curve_type (3 = named_curve)
+    //   NamedCurve  namedcurve (0x001D = x25519)
+    //   opaque      public<1..2^8-1> (32 bytes for x25519)
+    if c.u8()? != CURVE_TYPE_NAMED_CURVE {
+        return None;
+    }
+    let named_curve = c.u16()?;
+    if named_curve != GROUP_X25519 {
+        return None;
+    }
+    let point_len = usize::from(c.u8()?);
+    if point_len != X25519_KEY_BYTES {
+        return None;
+    }
+    let pubkey = c.take(point_len)?;
+    let params_len = u32::try_from(c.off).ok()?;
+
+    // digitally-signed (RFC 5246 §4.7):
+    //   SignatureAndHashAlgorithm algorithm (u16 BE)
+    //   opaque signature<0..2^16-1> (u16 len > 0, exact fit to end of body)
+    let sig_scheme = c.u16()?;
+    let sig_len = c.u16()?;
+    if sig_len == 0 {
+        return None;
+    }
+    let sig = c.take(usize::from(sig_len))?;
+    if c.remaining() != 0 {
+        return None;
+    }
+
+    let mut out = DuetosTlsServerKeyExchangeView {
+        named_curve,
+        sig_scheme,
+        params_len,
+        sig_len,
+        server_pubkey: [0u8; 32],
+        signature: sig.as_ptr(),
+    };
+    out.server_pubkey.copy_from_slice(pubkey);
+    Some(out)
+}
+
+/// Parse a TLS 1.2 ServerKeyExchange body for ECDHE over X25519
+/// (RFC 4492 §5.4 / RFC 8422 §5.4). Enforces `curve_type == 3`,
+/// `named_curve == 0x001D`, `point_len == 32`, `sig_len > 0`, and
+/// exact fit to end of `body` (no trailing bytes). `*out` is written
+/// only on success.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out` writable for a
+/// `DuetosTlsServerKeyExchangeView`.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls_parse_server_key_exchange(
+    body: *const u8,
+    len: u32,
+    out: *mut DuetosTlsServerKeyExchangeView,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some(parsed) = parse_server_key_exchange_core(s) else {
+        return false;
+    };
+    // SAFETY: `out` is non-null and writable per the FFI contract.
+    unsafe { ptr::write(out, parsed) };
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1923,5 +2025,133 @@ mod tests {
         let z = [0u8; 4];
         assert!(!unsafe { duetos_tls13_strip_inner_plaintext(z.as_ptr(), 4, &mut ct, &mut n) });
         assert_eq!((ct, n), (0x55, 0x99));
+    }
+
+    // ---- TLS 1.2 ECDHE cipher suites & ServerKeyExchange parser tests ----
+
+    #[test]
+    fn parse_server_hello_ecdhe_suites_ok() {
+        for &suite in &[0xC02Bu16, 0xC02Fu16, 0x009Cu16] {
+            let mut body = build_server_hello();
+            body[35] = (suite >> 8) as u8;
+            body[36] = (suite & 0xFF) as u8;
+            let mut sr = [0u8; 32];
+            let mut cipher = 0u16;
+            let ok = unsafe {
+                duetos_tls_parse_server_hello(body.as_ptr(), body.len() as u32, sr.as_mut_ptr(), &mut cipher)
+            };
+            assert!(ok, "suite 0x{suite:04X} should be accepted");
+            assert_eq!(cipher, suite);
+        }
+        // Other ECDHE suites we don't implement must still fail closed.
+        for &bad_suite in &[0xC02Cu16, 0xC030u16, 0xCCA8u16, 0x1301u16, 0x009Du16] {
+            let mut body = build_server_hello();
+            body[35] = (bad_suite >> 8) as u8;
+            body[36] = (bad_suite & 0xFF) as u8;
+            let mut sr = [0u8; 32];
+            let mut cipher = 0u16;
+            let ok = unsafe {
+                duetos_tls_parse_server_hello(body.as_ptr(), body.len() as u32, sr.as_mut_ptr(), &mut cipher)
+            };
+            assert!(!ok, "unsupported suite 0x{bad_suite:04X} must reject");
+        }
+    }
+
+    fn build_ske(curve_type: u8, named_curve: u16, pubkey: &[u8], sig_scheme: u16, sig: &[u8]) -> Vec<u8> {
+        let mut b = vec![
+            curve_type,
+            (named_curve >> 8) as u8,
+            (named_curve & 0xFF) as u8,
+            pubkey.len() as u8,
+        ];
+        b.extend_from_slice(pubkey);
+        b.push((sig_scheme >> 8) as u8);
+        b.push((sig_scheme & 0xFF) as u8);
+        b.push((sig.len() >> 8) as u8);
+        b.push((sig.len() & 0xFF) as u8);
+        b.extend_from_slice(sig);
+        b
+    }
+
+    fn parse_ske(b: &[u8]) -> Option<DuetosTlsServerKeyExchangeView> {
+        let mut out = DuetosTlsServerKeyExchangeView::default();
+        let ok = unsafe { duetos_tls_parse_server_key_exchange(b.as_ptr(), b.len() as u32, &mut out) };
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn ske_valid_x25519_ok() {
+        let mut pubkey = [0u8; 32];
+        for (i, p) in pubkey.iter_mut().enumerate() {
+            *p = (0x30 + i) as u8;
+        }
+        let sig = [0xAAu8, 0xBB, 0xCC, 0xDD, 0xEE];
+        let body = build_ske(3, 0x001D, &pubkey, 0x0403, &sig);
+        let view = parse_ske(&body).expect("valid SKE");
+        assert_eq!(view.named_curve, 0x001D);
+        assert_eq!(view.sig_scheme, 0x0403);
+        assert_eq!(view.params_len, 36);
+        assert_eq!(view.sig_len, sig.len() as u16);
+        assert_eq!(view.server_pubkey, pubkey);
+        assert_eq!(view.signature, unsafe { body.as_ptr().add(40) });
+    }
+
+    #[test]
+    fn ske_truncated_every_prefix_rejects() {
+        let body = build_ske(3, 0x001D, &[0x11u8; 32], 0x0804, &[0x22u8; 16]);
+        assert!(parse_ske(&body).is_some());
+        for p in 0..body.len() {
+            assert!(parse_ske(&body[..p]).is_none(), "prefix {p} must reject");
+        }
+    }
+
+    #[test]
+    fn ske_bad_fields_and_trailing_reject() {
+        let pk = [0x55u8; 32];
+        let sig = [0x77u8; 8];
+        // Bad curve_type (explicit_prime = 1, explicit_char2 = 2, unknown = 0/4)
+        for &ct in &[0u8, 1, 2, 4, 255] {
+            assert!(parse_ske(&build_ske(ct, 0x001D, &pk, 0x0403, &sig)).is_none());
+        }
+        // Non-x25519 named_curve (secp256r1 = 0x0017, secp384r1 = 0x0018, x448 = 0x001E)
+        for &nc in &[0x0000u16, 0x0017, 0x0018, 0x001E] {
+            assert!(parse_ske(&build_ske(3, nc, &pk, 0x0403, &sig)).is_none());
+        }
+        // Wrong pubkey length (0, 31, 33, 65)
+        for &len in &[0usize, 31, 33, 65] {
+            let bad_pk = vec![0x55u8; len];
+            assert!(parse_ske(&build_ske(3, 0x001D, &bad_pk, 0x0403, &sig)).is_none());
+        }
+        // Zero signature length
+        assert!(parse_ske(&build_ske(3, 0x001D, &pk, 0x0403, &[])).is_none());
+        // Trailing garbage byte
+        let mut trailing = build_ske(3, 0x001D, &pk, 0x0403, &sig);
+        trailing.push(0x00);
+        assert!(parse_ske(&trailing).is_none());
+        // Declared sig_len exceeds remaining bytes
+        let mut short_sig = build_ske(3, 0x001D, &pk, 0x0403, &sig);
+        short_sig[38] = 0x00;
+        short_sig[39] = 0xFF;
+        assert!(parse_ske(&short_sig).is_none());
+    }
+
+    #[test]
+    fn ske_null_and_failure_leave_out_untouched() {
+        let body = build_ske(3, 0x001D, &[0x11u8; 32], 0x0403, &[0x22u8; 4]);
+        assert!(!unsafe { duetos_tls_parse_server_key_exchange(body.as_ptr(), body.len() as u32, ptr::null_mut()) });
+        let mut out = DuetosTlsServerKeyExchangeView {
+            named_curve: 0x1234,
+            sig_scheme: 0x5678,
+            params_len: 99,
+            sig_len: 7,
+            server_pubkey: [0x99u8; 32],
+            signature: ptr::null(),
+        };
+        assert!(!unsafe { duetos_tls_parse_server_key_exchange(ptr::null(), 44, &mut out) });
+        assert!(!unsafe { duetos_tls_parse_server_key_exchange(body.as_ptr(), 10, &mut out) });
+        assert_eq!(out.named_curve, 0x1234);
+        assert_eq!(out.sig_scheme, 0x5678);
+        assert_eq!(out.params_len, 99);
+        assert_eq!(out.sig_len, 7);
     }
 }

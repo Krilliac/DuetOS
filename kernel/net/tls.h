@@ -3,6 +3,7 @@
 #include "crypto/aes_gcm.h"
 #include "crypto/sha256.h"
 #include "crypto/x509.h"
+#include "net/ec.h"
 #include "util/types.h"
 
 /*
@@ -14,13 +15,14 @@
  * also owns the shared record/handshake framing helpers and the Rust-backed
  * ingress parsers' C++ wrappers.
  *
- * Single-cipher-suite TLS 1.2 client per RFC 5246, narrowed to:
- *   - TLS_RSA_WITH_AES_128_GCM_SHA256 (RFC 5288)
+ * TLS 1.2 client per RFC 5246 / RFC 5288 / RFC 5289 / RFC 8422, supporting:
+ *   - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 (0xC02B, X25519)
+ *   - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256   (0xC02F, X25519)
+ *   - TLS_RSA_WITH_AES_128_GCM_SHA256         (0x009C, fallback)
  *   - 96-bit explicit IV (TLS 1.2 GCM record-layer convention)
  *   - 128-bit AEAD tag
  *   - No client certificate
- *   - No SNI extension (yet — easy follow-on once a server we
- *     care about demands it)
+ *   - SNI + supported_groups + ec_point_formats + signature_algorithms
  *
  * Trust model: v0 accepts ANY server certificate without
  * validation. The roadmap (wiki/networking/TLS-Roadmap.md)
@@ -43,7 +45,22 @@ namespace duetos::net::tls
 {
 
 inline constexpr u16 kVersionTls12 = 0x0303;
-inline constexpr u16 kCipherTlsRsaAes128GcmSha256 = 0x009C; // RFC 5288
+inline constexpr u16 kCipherTlsRsaAes128GcmSha256 = 0x009C;        // RFC 5288
+inline constexpr u16 kCipherTlsEcdheEcdsaAes128GcmSha256 = 0xC02B; // RFC 5289
+inline constexpr u16 kCipherTlsEcdheRsaAes128GcmSha256 = 0xC02F;   // RFC 5289
+
+inline constexpr u16 kSigSchemeRsaPkcs1Sha256 = 0x0401;
+inline constexpr u16 kSigSchemeEcdsaSecp256r1Sha256 = 0x0403;
+inline constexpr u16 kSigSchemeRsaPkcs1Sha384 = 0x0501;
+inline constexpr u16 kSigSchemeEcdsaSecp384r1Sha384 = 0x0503;
+inline constexpr u16 kSigSchemeRsaPssRsaeSha256 = 0x0804;
+
+inline constexpr u32 kX25519KeyBytes = 32;
+
+inline constexpr bool IsEcdheCipher(u16 cipher)
+{
+    return cipher == kCipherTlsEcdheEcdsaAes128GcmSha256 || cipher == kCipherTlsEcdheRsaAes128GcmSha256;
+}
 
 inline constexpr u8 kContentChangeCipherSpec = 20;
 inline constexpr u8 kContentAlert = 21;
@@ -53,6 +70,7 @@ inline constexpr u8 kContentApplicationData = 23;
 inline constexpr u8 kHandshakeClientHello = 1;
 inline constexpr u8 kHandshakeServerHello = 2;
 inline constexpr u8 kHandshakeCertificate = 11;
+inline constexpr u8 kHandshakeServerKeyExchange = 12;
 inline constexpr u8 kHandshakeServerHelloDone = 14;
 inline constexpr u8 kHandshakeClientKeyExchange = 16;
 inline constexpr u8 kHandshakeFinished = 20;
@@ -86,10 +104,15 @@ void TlsPrfSha256(const u8* secret, u32 secret_len, const char* label, const u8*
 void TlsKeyBlock(const u8 master_secret[kMasterSecretBytes], const u8 server_random[kServerRandomBytes],
                  const u8 client_random[kClientRandomBytes], u8 key_block[kKeyBlockBytes]);
 
-/// Compute the master secret from a pre-master secret and the
+/// Compute the master secret from a 48-byte RSA pre-master secret and the
 /// two nonces. RFC 5246 §8.1.
 void TlsMasterSecret(const u8 pms[kPreMasterSecretBytes], const u8 client_random[kClientRandomBytes],
                      const u8 server_random[kServerRandomBytes], u8 master_secret[kMasterSecretBytes]);
+
+/// Compute the master secret from an arbitrary-length pre-master secret
+/// (48 bytes for RSA key exchange, 32 bytes for X25519 ECDHE per RFC 8422 §5.10).
+void TlsMasterSecretEx(const u8* pms, u32 pms_len, const u8 client_random[kClientRandomBytes],
+                       const u8 server_random[kServerRandomBytes], u8 master_secret[kMasterSecretBytes]);
 
 /// Compute the Finished message's verify_data per RFC 5246 §7.4.9.
 ///   verify_data = PRF(master_secret, finished_label,
@@ -170,18 +193,43 @@ bool TlsPeekHandshake(const u8* buf, u32 len, HandshakeView* out);
 /// AFTER the handshake header (HandshakeView::body). Extracts
 /// the server_random and the selected cipher suite. Returns
 /// true on a well-formed message + a cipher suite we
-/// recognise (we only support kCipherTlsRsaAes128GcmSha256).
+/// recognise (0xC02B ECDHE-ECDSA, 0xC02F ECDHE-RSA, or 0x009C RSA).
 bool TlsParseServerHello(const u8* body, u32 len, u8 server_random[kServerRandomBytes], u16* out_cipher);
+
+/// Parsed TLS 1.2 ServerKeyExchange body (RFC 4492 §5.4 / RFC 8422 §5.4)
+/// for ephemeral X25519 key exchange. `signature` aliases the caller's
+/// `body` buffer; `params_len` is the byte length of `ServerECDHParams`
+/// at `body[0..params_len]` (always 36 for X25519).
+struct ServerKeyExchangeView
+{
+    u16 named_curve;
+    u16 sig_scheme;
+    u32 params_len;
+    u16 sig_len;
+    u8 server_pubkey[kX25519KeyBytes];
+    const u8* signature;
+};
+
+/// Parse a ServerKeyExchange message body via the bounds-checked Rust
+/// ingress parser (`duetos_tls_parse_server_key_exchange`). Accepts only
+/// `curve_type == 3`, `named_curve == 0x001D` (x25519), 32-byte public key,
+/// non-zero signature length, and exact fit to end of `body`.
+bool TlsParseServerKeyExchange(const u8* body, u32 len, ServerKeyExchangeView* out);
 
 /// Parse a Certificate message body (RFC 5246 §7.4.2). Returns
 /// a slice over the LEAF certificate's DER bytes (the first
 /// cert in the chain). The DER blob can be handed to
-/// crypto::x509::Parse to extract the server's RSA public key.
+/// crypto::x509::Parse to extract the server's public key.
 bool TlsParseCertificateLeaf(const u8* body, u32 len, const u8** out_leaf_der, u32* out_leaf_len);
 
 /// Confirm a ServerHelloDone message body is well-formed.
 /// Body must be exactly 0 bytes; the only check is `len == 0`.
 bool TlsParseServerHelloDone(const u8* body, u32 len);
+
+/// Build the ClientKeyExchange body for TLS 1.2 ECDHE over X25519
+/// (RFC 8422 §5.7): 1-byte length (0x20) followed by the 32-byte client
+/// ephemeral X25519 public key (33 bytes total). Returns 33 or 0.
+u32 TlsBuildClientKeyExchangeEcdheBody(const u8 client_x25519_pub[kX25519KeyBytes], u8* dst, u32 cap);
 
 // ---- client outbound: ClientKeyExchange ------------------------
 
@@ -320,12 +368,20 @@ struct Connection
     // 4-byte handshake header but no record framing).
     Transcript transcript;
 
-    // Pulled from the server's leaf certificate. The state
-    // machine RSA-encrypts the pms under this key for the
-    // ClientKeyExchange.
+    // Pulled from the server's leaf certificate. RSA suites use `server_rsa`
+    // (PMS encryption for 0x009C; SKE signature verify for 0xC02F); ECDHE-ECDSA
+    // (0xC02B) uses `server_ec_curve` / `server_ec_point` for SKE verification.
+    u16 negotiated_cipher;
     crypto::RsaPublicKey server_rsa;
+    bool server_ec_present;
+    ec::CurveId server_ec_curve;
+    ec::Point server_ec_point;
     bool server_hello_seen;
     bool server_cert_seen;
+    bool server_key_exchange_seen;
+    u8 server_x25519_pub[kX25519KeyBytes];
+    u8 client_x25519_priv[kX25519KeyBytes];
+    bool client_x25519_priv_set;
     // Set by ConnectionStartWithClientHello (the TLS 1.3-capable path) so
     // DispatchServerHandshake enforces RFC 8446 §4.1.3 downgrade-sentinel
     // rejection even when a hostile peer splits ServerHello across records.
@@ -411,6 +467,13 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
 u32 ConnectionStartWithClientHello(Connection* c, const u8 client_random[kClientRandomBytes],
                                    const u8 pms[kPreMasterSecretBytes], const char* hostname, const u8* ch_msg,
                                    u32 ch_msg_len, u8* out, u32 cap);
+
+/// Seed the client's ephemeral X25519 private key for TLS 1.2 ECDHE suites
+/// (0xC02B / 0xC02F). Must be called after ConnectionStart /
+/// ConnectionStartWithClientHello before feeding an ECDHE server flight;
+/// wiped immediately after deriving the master secret and in
+/// ConnectionWipeSecrets.
+void ConnectionSetEcdheKey(Connection* c, const u8 x25519_private[kX25519KeyBytes]);
 
 /// Scrub every secret held by `c` (pre-master, master, write keys / IV
 /// salts) and the handshake reassembly buffer. Leaves `state` and `err`

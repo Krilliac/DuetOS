@@ -2532,13 +2532,21 @@ constexpr u32 kPeCompatBatteryCount = sizeof(kPeCompatBattery) / sizeof(kPeCompa
 /// can't drag it across the whole chunk.
 constexpr u64 kPeCompatLabelMax = 48;
 
-/// Per-row aggregation state. Written by the spawn loop (boot
-/// context), by PeCompatSmokeObserve (any CPU, inside a PE's own
-/// SYS_WRITE), and by the watchdog. Every transition is a single
-/// idempotent byte store, and the only cross-CPU handoff (Awaiting →
-/// FailSilent) happens strictly after the PE's process is dead — its
-/// last write has already completed — so plain volatile bytes are
-/// sufficient: no lock, no atomics.
+/// Per-row aggregation state. Written by the spawn loop / disk loader
+/// task, by PeCompatSmokeObserve (any CPU, inside a PE's own SYS_WRITE),
+/// and by the watchdog. A freshly spawned PE can print its verdict and
+/// exit before SpawnPeFile returns on a busy/demoted loader task (SMP or
+/// MLFQ preemption), so every state publication uses release/acquire
+/// atomics and CAS:
+///   - Spawn sets Pending before SpawnPeFile, publishes pid with release,
+///     and CAS-transitions Pending -> Awaiting|NoVerdict|FailSilent so an
+///     early Pass/FailReported verdict from PeCompatSmokeObserve is never
+///     dropped or overwritten.
+///   - PeCompatSmokeObserve accepts verdicts in Pending or Awaiting via
+///     CAS -> Pass|FailReported.
+///   - PeCompatReportTask reads state with acquire (ordering pid visibility)
+///     and CAS-transitions Awaiting|Pending -> FailSilent only after exit
+///     or ceiling.
 enum class PeCompatState : u8
 {
     Skipped = 0,  // gate off / blob not built — never spawned
@@ -2547,20 +2555,19 @@ enum class PeCompatState : u8
     Pass,         // "[label] PASS" observed
     FailReported, // "[label] FAIL ..." observed
     FailSilent,   // spawn failed, or died / timed out without a verdict
-    // A disk-sourced row whose loader task is still waiting for storage
-    // to enumerate. Distinct from Awaiting because there is no pid yet
-    // — the watchdog's "process dead => verdict will never come" rule
-    // would otherwise fail the row instantly against pid 0.
+    // Spawn in flight (or disk loader waiting for storage): no pid yet,
+    // so the watchdog waits rather than failing against pid 0, while
+    // PeCompatSmokeObserve can still latch an early Pass/FailReported.
     Pending,
 };
 
-volatile u8 g_pe_compat_state[kPeCompatBatteryCount];
+u8 g_pe_compat_state[kPeCompatBatteryCount];
 u64 g_pe_compat_pid[kPeCompatBatteryCount];
 
 /// Arms the SYS_WRITE tap. Set when the battery spawns its first
 /// row, cleared by the watchdog once the summary is out, so the
 /// steady-state per-write cost is a single predictable branch.
-volatile bool g_pe_compat_armed = false;
+bool g_pe_compat_armed = false;
 
 /// Decimal writer for the summary counts (serial.h only carries a
 /// hex writer; the sentinel is parsed by shell scripts that want
@@ -2593,7 +2600,7 @@ void PeCompatEmitSummary()
     u32 skipped = 0;
     for (u32 i = 0; i < kPeCompatBatteryCount; ++i)
     {
-        switch (static_cast<PeCompatState>(g_pe_compat_state[i]))
+        switch (static_cast<PeCompatState>(__atomic_load_n(&g_pe_compat_state[i], __ATOMIC_ACQUIRE)))
         {
         case PeCompatState::Pass:
             ++passed;
@@ -2622,7 +2629,7 @@ void PeCompatEmitSummary()
     }
     for (u32 i = 0; i < kPeCompatBatteryCount; ++i)
     {
-        const PeCompatState st = static_cast<PeCompatState>(g_pe_compat_state[i]);
+        const PeCompatState st = static_cast<PeCompatState>(__atomic_load_n(&g_pe_compat_state[i], __ATOMIC_ACQUIRE));
         if (st != PeCompatState::FailReported && st != PeCompatState::FailSilent)
         {
             continue;
@@ -2683,7 +2690,7 @@ void PeCompatDiskTask(void* arg)
         arch::SerialWrite("[pe-compat-smoke] disk fixture absent name=");
         arch::SerialWrite(entry.label);
         arch::SerialWrite(" (row skipped)\n");
-        g_pe_compat_state[index] = static_cast<u8>(PeCompatState::Skipped);
+        __atomic_store_n(&g_pe_compat_state[index], static_cast<u8>(PeCompatState::Skipped), __ATOMIC_RELEASE);
         sched::SchedExit();
         return;
     }
@@ -2693,14 +2700,14 @@ void PeCompatDiskTask(void* arg)
     constexpr u64 kMaxBytes = 8u << 20;
     if (found_entry.size_bytes > kMaxBytes)
     {
-        g_pe_compat_state[index] = static_cast<u8>(PeCompatState::FailSilent);
+        __atomic_store_n(&g_pe_compat_state[index], static_cast<u8>(PeCompatState::FailSilent), __ATOMIC_RELEASE);
         sched::SchedExit();
         return;
     }
     auto* buf = static_cast<u8*>(mm::KMalloc(found_entry.size_bytes));
     if (buf == nullptr)
     {
-        g_pe_compat_state[index] = static_cast<u8>(PeCompatState::FailSilent);
+        __atomic_store_n(&g_pe_compat_state[index], static_cast<u8>(PeCompatState::FailSilent), __ATOMIC_RELEASE);
         sched::SchedExit();
         return;
     }
@@ -2708,20 +2715,23 @@ void PeCompatDiskTask(void* arg)
     if (got <= 0 || static_cast<u64>(got) < found_entry.size_bytes)
     {
         mm::KFree(buf);
-        g_pe_compat_state[index] = static_cast<u8>(PeCompatState::FailSilent);
+        __atomic_store_n(&g_pe_compat_state[index], static_cast<u8>(PeCompatState::FailSilent), __ATOMIC_RELEASE);
         sched::SchedExit();
         return;
     }
 
-    g_pe_compat_armed = true;
+    __atomic_store_n(&g_pe_compat_armed, true, __ATOMIC_RELEASE);
     const u64 pid =
         SpawnPeFile(entry.label, buf, static_cast<u64>(got), CapSetTrusted(), fs::RamfsTrustedRoot(),
                     mm::kFrameBudgetTrusted, kTickBudgetTrusted, CapSetTrusted(), found_index, entry.fat_path);
     mm::KFree(buf); // SpawnPeFile copied the image into the child's AS
-    g_pe_compat_pid[index] = pid;
-    g_pe_compat_state[index] =
+    __atomic_store_n(&g_pe_compat_pid[index], pid, __ATOMIC_RELEASE);
+    u8 expected = static_cast<u8>(PeCompatState::Pending);
+    const u8 next_state =
         static_cast<u8>(pid == 0 ? PeCompatState::FailSilent
                                  : (entry.expects_verdict ? PeCompatState::Awaiting : PeCompatState::NoVerdict));
+    (void)__atomic_compare_exchange_n(&g_pe_compat_state[index], &expected, next_state, false, __ATOMIC_ACQ_REL,
+                                      __ATOMIC_ACQUIRE);
     sched::SchedExit();
 }
 
@@ -2741,12 +2751,12 @@ void PeCompatReportTask(void*)
         bool outstanding = false;
         for (u32 i = 0; i < kPeCompatBatteryCount; ++i)
         {
-            const PeCompatState st = static_cast<PeCompatState>(g_pe_compat_state[i]);
+            const PeCompatState st =
+                static_cast<PeCompatState>(__atomic_load_n(&g_pe_compat_state[i], __ATOMIC_ACQUIRE));
             if (st == PeCompatState::Pending)
             {
-                // A disk-sourced row still waiting on storage. There is
-                // no pid to liveness-check; its loader task owns the
-                // transition out of this state (or the ceiling does).
+                // A disk-sourced row still waiting on storage (or a spawn in
+                // flight). There is no pid yet — wait for its transition.
                 outstanding = true;
                 continue;
             }
@@ -2754,12 +2764,15 @@ void PeCompatReportTask(void*)
             {
                 continue;
             }
-            if (sched::SchedProcessAlive(g_pe_compat_pid[i]))
+            if (sched::SchedProcessAlive(__atomic_load_n(&g_pe_compat_pid[i], __ATOMIC_ACQUIRE)))
             {
                 outstanding = true;
                 continue;
             }
-            g_pe_compat_state[i] = static_cast<u8>(PeCompatState::FailSilent);
+            u8 expected = static_cast<u8>(PeCompatState::Awaiting);
+            (void)__atomic_compare_exchange_n(&g_pe_compat_state[i], &expected,
+                                              static_cast<u8>(PeCompatState::FailSilent), false, __ATOMIC_ACQ_REL,
+                                              __ATOMIC_ACQUIRE);
         }
         if (!outstanding || waited >= kCeilingTicks)
         {
@@ -2772,13 +2785,17 @@ void PeCompatReportTask(void*)
     // resolved): they count as failed.
     for (u32 i = 0; i < kPeCompatBatteryCount; ++i)
     {
-        const PeCompatState st = static_cast<PeCompatState>(g_pe_compat_state[i]);
-        if (st == PeCompatState::Awaiting || st == PeCompatState::Pending)
+        u8 cur = __atomic_load_n(&g_pe_compat_state[i], __ATOMIC_ACQUIRE);
+        while (cur == static_cast<u8>(PeCompatState::Awaiting) || cur == static_cast<u8>(PeCompatState::Pending))
         {
-            g_pe_compat_state[i] = static_cast<u8>(PeCompatState::FailSilent);
+            if (__atomic_compare_exchange_n(&g_pe_compat_state[i], &cur, static_cast<u8>(PeCompatState::FailSilent),
+                                            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            {
+                break;
+            }
         }
     }
-    g_pe_compat_armed = false;
+    __atomic_store_n(&g_pe_compat_armed, false, __ATOMIC_RELEASE);
     PeCompatEmitSummary();
     sched::SchedExit();
 }
@@ -3085,7 +3102,7 @@ void PeElfInteropReportTask(void*)
 
 void PeCompatSmokeObserve(const char* buf, u64 len)
 {
-    if (!g_pe_compat_armed || buf == nullptr)
+    if (!__atomic_load_n(&g_pe_compat_armed, __ATOMIC_ACQUIRE) || buf == nullptr)
     {
         return;
     }
@@ -3121,7 +3138,8 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
         }
         for (u32 e = 0; e < kPeCompatBatteryCount; ++e)
         {
-            if (static_cast<PeCompatState>(g_pe_compat_state[e]) != PeCompatState::Awaiting)
+            u8 cur = __atomic_load_n(&g_pe_compat_state[e], __ATOMIC_ACQUIRE);
+            if (cur != static_cast<u8>(PeCompatState::Awaiting) && cur != static_cast<u8>(PeCompatState::Pending))
             {
                 continue;
             }
@@ -3135,7 +3153,15 @@ void PeCompatSmokeObserve(const char* buf, u64 len)
             {
                 continue;
             }
-            g_pe_compat_state[e] = static_cast<u8>(is_pass ? PeCompatState::Pass : PeCompatState::FailReported);
+            const u8 verdict = static_cast<u8>(is_pass ? PeCompatState::Pass : PeCompatState::FailReported);
+            while (cur == static_cast<u8>(PeCompatState::Awaiting) || cur == static_cast<u8>(PeCompatState::Pending))
+            {
+                if (__atomic_compare_exchange_n(&g_pe_compat_state[e], &cur, verdict, false, __ATOMIC_ACQ_REL,
+                                                __ATOMIC_ACQUIRE))
+                {
+                    break;
+                }
+            }
             break;
         }
         pos = close;
@@ -3488,7 +3514,7 @@ void StartRing3SmokeTask()
             }
             if (!gate_on || (entry.fat_path == nullptr && entry.len == 0))
             {
-                g_pe_compat_state[i] = static_cast<u8>(PeCompatState::Skipped);
+                __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Skipped), __ATOMIC_RELEASE);
                 continue;
             }
             if (entry.fat_path != nullptr)
@@ -3497,30 +3523,26 @@ void StartRing3SmokeTask()
                 // storage. Mark Pending so the watchdog keeps the
                 // summary open until that task decides.
                 battery_ran = true;
-                g_pe_compat_state[i] = static_cast<u8>(PeCompatState::Pending);
+                __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Pending), __ATOMIC_RELEASE);
                 (void)sched::SchedCreate(PeCompatDiskTask, reinterpret_cast<void*>(static_cast<u64>(i)),
                                          "pe-compat-disk");
                 continue;
             }
             battery_ran = true;
-            // Arm the SYS_WRITE tap before the first PE can run so no
-            // early verdict line slips past the scanner.
-            g_pe_compat_armed = true;
+            // Arm the SYS_WRITE tap and publish Pending BEFORE spawning so
+            // an early verdict emitted before SpawnPeFile returns is captured
+            // and never overwritten by the post-spawn CAS below.
+            __atomic_store_n(&g_pe_compat_state[i], static_cast<u8>(PeCompatState::Pending), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_pe_compat_armed, true, __ATOMIC_RELEASE);
             const u64 pid = SpawnPeFile(entry.label, entry.bytes, entry.len, CapSetTrusted(), fs::RamfsTrustedRoot(),
                                         mm::kFrameBudgetTrusted, kTickBudgetTrusted);
-            g_pe_compat_pid[i] = pid;
-            if (!entry.expects_verdict)
-            {
-                g_pe_compat_state[i] = static_cast<u8>(PeCompatState::NoVerdict);
-            }
-            else if (pid == 0)
-            {
-                g_pe_compat_state[i] = static_cast<u8>(PeCompatState::FailSilent);
-            }
-            else
-            {
-                g_pe_compat_state[i] = static_cast<u8>(PeCompatState::Awaiting);
-            }
+            __atomic_store_n(&g_pe_compat_pid[i], pid, __ATOMIC_RELEASE);
+            u8 expected = static_cast<u8>(PeCompatState::Pending);
+            const u8 next_state = static_cast<u8>(
+                !entry.expects_verdict ? PeCompatState::NoVerdict
+                                       : (pid == 0 ? PeCompatState::FailSilent : PeCompatState::Awaiting));
+            (void)__atomic_compare_exchange_n(&g_pe_compat_state[i], &expected, next_state, false, __ATOMIC_ACQ_REL,
+                                              __ATOMIC_ACQUIRE);
         }
     } // end SmokeProfileShouldSpawn(Ring3) gate
     Log(LogLevel::Info, "core/ring3",

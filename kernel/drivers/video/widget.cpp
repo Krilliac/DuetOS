@@ -705,11 +705,13 @@ constinit WindowHandle g_mouse_capture = kWindowInvalid;
 constinit WindowHandle g_focus_hwnd = kWindowInvalid;
 
 // Caret — a single global blinking rectangle. The compositor
-// paints it at every DesktopCompose; the ui-ticker's 1 Hz
-// compose flips `g_caret_on` between compositions to produce
-// the blink.
+// paints it at every DesktopCompose using the kernel-configured
+// blink period (`g_caret_blink_ms`, default 500 ms; 0xFFFFFFFF =
+// INFINITE solid caret).
 constinit Caret g_caret = {};
 constinit bool g_caret_on = false; // current blink phase
+constinit u32 g_caret_blink_ms = kCaretBlinkDefaultMs;
+constinit u64 g_caret_phase_start_ms = 0;
 
 // Text clipboard — CF_TEXT only for v1. Not split per-process:
 // matches Win32 in that the clipboard is a system singleton.
@@ -3346,7 +3348,8 @@ void DesktopCompose(u32 desktop_rgb, const char* banner)
         WindowValid(g_caret.owner) && g_windows[g_caret.owner].visible && g_caret.owner == g_active_window;
     if (g_caret.visible && g_caret.shown && g_caret.w > 0 && g_caret.h > 0 && caret_owner_live)
     {
-        g_caret_on = !g_caret_on;
+        const u64 now_ms = arch::TimerTicks() * 10ULL;
+        g_caret_on = CaretBlinkVisibleAt(now_ms, g_caret_phase_start_ms, g_caret_blink_ms);
         if (g_caret_on)
         {
             // Clip the caret strictly to its owning window's client rect so
@@ -4793,6 +4796,7 @@ void WindowCaretCreate(WindowHandle owner, u32 w, u32 h)
     g_caret.h = (h == 0) ? 12 : h;
     g_caret.visible = true;
     g_caret.shown = false;
+    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
 }
 
 void WindowCaretDestroy()
@@ -4806,11 +4810,28 @@ void WindowCaretSetPos(u32 x, u32 y)
 {
     g_caret.x = x;
     g_caret.y = y;
+    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
 }
 
 void WindowCaretShow(bool shown)
 {
     g_caret.shown = shown;
+    if (shown)
+        g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+}
+
+u32 WindowCaretGetBlinkTime()
+{
+    return g_caret_blink_ms;
+}
+
+bool WindowCaretSetBlinkTime(u32 msec)
+{
+    if (!CaretBlinkTimeValid(msec))
+        return false;
+    g_caret_blink_ms = msec;
+    g_caret_phase_start_ms = arch::TimerTicks() * 10ULL;
+    return true;
 }
 
 const Caret& WindowCaretGet()
