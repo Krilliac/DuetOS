@@ -18,6 +18,7 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/bigint.h"
 #include "crypto/rsa.h"
+#include "crypto/wipe.h"
 #include "crypto/x509.h"
 #include "debug/probes.h"
 #include "log/klog.h"
@@ -188,6 +189,103 @@ bool VerifyCertificateBody(const u8* cert_body, u32 cert_body_len, const char* h
     return ok;
 }
 
+// TLS 1.3 flavour: tls13.cpp has already parsed the (encrypted) Certificate
+// message through the Rust parser and hands over the leaf + intermediates.
+bool VerifyCertificateChain13(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                              u32 chain_count, const char* hostname, void* ctx)
+{
+    auto* vctx = static_cast<HandshakeVerifyCtx*>(ctx);
+    if (vctx == nullptr || vctx->ran)
+        return false; // never allow verifying twice on the same handshake
+    vctx->ran = true;
+    if (leaf_der == nullptr || leaf_len == 0 || chain_count > kMaxIntermediates)
+        return false;
+    ServerChain chain{};
+    chain.leaf = leaf_der;
+    chain.leaf_len = leaf_len;
+    chain.inter_count = chain_count;
+    for (u32 i = 0; i < chain_count; ++i)
+    {
+        chain.inter[i] = chain_ders[i];
+        chain.inter_len[i] = chain_lens[i];
+    }
+    const bool ok = RunCertVerifier(&chain, hostname);
+    vctx->accepted = ok;
+    return ok;
+}
+
+// Read exactly one complete TLS record off the transport into `rec`.
+// Returns the total record length (>0), 0 on orderly EOF at a record
+// boundary (0 bytes read), or <0 on transport error / truncated record.
+i64 ReadOneRecord(const TlsTransport& t, u8* rec, u32 cap)
+{
+    if (cap < 5)
+        return -1;
+    u32 got = 0;
+    while (got < 5)
+    {
+        const i64 n = t.read(t.ctx, rec + got, 5 - got);
+        if (n == 0)
+            return (got == 0) ? 0 : -1;
+        if (n < 0)
+            return -1;
+        got += static_cast<u32>(n);
+    }
+    const u32 payload_len = (static_cast<u32>(rec[3]) << 8) | rec[4];
+    const u32 total = 5 + payload_len;
+    if (total > cap)
+        return -1;
+    while (got < total)
+    {
+        const i64 n = t.read(t.ctx, rec + got, total - got);
+        if (n <= 0)
+            return -1; // EOF mid-payload is a truncated record, never clean EOF
+        got += static_cast<u32>(n);
+    }
+    return static_cast<i64>(total);
+}
+
+// Fill `dst[0..n)` from the kernel CSPRNG.
+void FillRandomBytes(u8* dst, u32 n)
+{
+    u32 i = 0;
+    while (i < n)
+    {
+        u64 r = core::RandomU64();
+        for (u32 b = 0; b < 8 && i < n; ++b, ++i)
+        {
+            dst[i] = static_cast<u8>(r & 0xFF);
+            r >>= 8;
+        }
+    }
+}
+
+// Everything one handshake needs, off the stack: the TLS 1.3 client context
+// (~24 KiB), a record-sized inbound buffer (a TLS 1.3 server flight is
+// commonly ONE record of up to 16 KiB + 256), a small reassembly buffer for
+// an initial fragmented ServerHello, and the outbound buffer.
+struct HandshakeScratch
+{
+    Tls13Client c13;
+    u8 in[kTls13RecordMax];
+    u8 sh_reasm[1024];
+    u8 out[kRecordBufBytes];
+};
+
+// Mark the handshake failed the way the TLS 1.2 state machine does, and
+// scrub every secret held in `s` (TLS 1.2 pre-master/master/keys and TLS 1.3
+// traffic secrets/keys) so no failure path can leak key material.
+bool HandshakeFail(TlsSocketState* s, const char* why)
+{
+    s->conn.state = State::Failed;
+    if (why != nullptr)
+        s->conn.err = why;
+    s->version = 0;
+    ConnectionWipeSecrets(&s->conn);
+    Tls13SessionWipe(&s->t13);
+    return false;
+}
+
 } // namespace
 
 void TlsSocketSetVerifier(CertVerifyFn fn, void* ctx)
@@ -205,15 +303,37 @@ void TlsSocketClose(TlsSocketState* s)
     // transport (socket) lifetime is the caller's.
     s->conn.state = State::Failed;
     s->conn.err = "closed by TlsSocketClose";
+    s->version = 0;
+    // Scrub every traffic secret / key — TLS 1.2 (master secret, write
+    // keys, IV salts) and TLS 1.3 (traffic secrets, keys, IVs).
+    ConnectionWipeSecrets(&s->conn);
+    Tls13SessionWipe(&s->t13);
 }
 
 bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
                         const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes])
 {
-    if (s == nullptr || transport.read == nullptr || transport.write == nullptr)
+    u8 x25519_private[kTls13X25519Bytes];
+    u8 session_id[kTls13MaxSessionIdBytes];
+    FillRandomBytes(x25519_private, sizeof(x25519_private));
+    FillRandomBytes(session_id, sizeof(session_id));
+    const bool ok = TlsSocketHandshakeWithKeys(s, transport, hostname, client_random, pms, x25519_private, session_id);
+    crypto::VolatileZero(x25519_private, sizeof(x25519_private));
+    return ok;
+}
+
+bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
+                                const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                                const u8 x25519_private[kTls13X25519Bytes],
+                                const u8 session_id[kTls13MaxSessionIdBytes])
+{
+    if (s == nullptr || transport.read == nullptr || transport.write == nullptr || client_random == nullptr ||
+        pms == nullptr || x25519_private == nullptr || session_id == nullptr)
         return false;
 
     s->transport = transport;
+    s->version = 0;
+    Tls13SessionWipe(&s->t13);
     s->hostname[0] = '\0';
     if (hostname != nullptr)
     {
@@ -226,28 +346,23 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
         s->hostname[i] = '\0';
     }
 
-    // The two 8 KiB TLS record buffers (`in` + `out`) live on the heap, not
-    // the stack. TlsSocketHandshake sits at the head of the deep
-    // handshake -> x509 -> ASN.1 -> RSA/EC verify chain; a 16 KiB stack frame
-    // here is what would push that chain past a 64 KiB scheduler-thread stack
-    // (boot ran it on the 512 KiB boot stack, but a real TLS handshake on a
-    // net worker thread has only 64 KiB). Off-stack, the chain fits a worker
-    // stack with comfortable margin. The local guard frees on EVERY exit path
-    // — this function has many early returns — so there is no per-return KFree.
-    struct RecordScratch
-    {
-        u8 in[kRecordBufBytes];
-        u8 out[kRecordBufBytes];
-    };
-    auto* scratch = static_cast<RecordScratch*>(mm::KMalloc(sizeof(RecordScratch)));
+    // The handshake buffers (TLS 1.3 client context + one max-size inbound
+    // record + the outbound flight) live on the heap, not the stack.
+    // TlsSocketHandshake sits at the head of the deep handshake -> x509 ->
+    // ASN.1 -> RSA/EC verify chain; keeping ~50 KiB off the 128 KiB
+    // scheduler-thread stack (`kKernelStackUsableBytes`) leaves generous
+    // headroom for X.509/RSA/ECDSA verification. The local guard frees (and
+    // wipes the TLS 1.3 secrets) on EVERY exit path — this function has many
+    // early returns.
+    auto* scratch = static_cast<HandshakeScratch*>(mm::KMalloc(sizeof(HandshakeScratch)));
     if (scratch == nullptr)
     {
-        KLOG_WARN("net/tls-sock", "handshake: record-buffer alloc failed");
-        return false;
+        KLOG_WARN("net/tls-sock", "handshake: scratch alloc failed");
+        return HandshakeFail(s, "scratch alloc failed");
     }
     struct ScratchGuard
     {
-        RecordScratch* p;
+        HandshakeScratch* p;
         Connection* conn;
         ~ScratchGuard()
         {
@@ -256,31 +371,222 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
                 conn->cert_verify_cb = nullptr;
                 conn->cert_verify_ctx = nullptr;
             }
+            Tls13ClientWipe(&p->c13);
             mm::KFree(p);
         }
     } scratch_guard{scratch, &s->conn};
+    Tls13Client* const c13 = &scratch->c13;
     u8* const out = scratch->out;
     u8* const in = scratch->in;
 
-    // 1. ClientHello (SNI = hostname).
-    const u32 ch_len = ConnectionStart(&s->conn, client_random, pms, s->hostname, out, kRecordBufBytes);
-    if (ch_len == 0)
+    // 1. ClientHello offering TLS 1.3 + TLS 1.2 (SNI = hostname). The same
+    //    handshake message seeds BOTH state machines' transcripts, so
+    //    whichever one the server picks hashes the exact bytes on the wire.
+    HandshakeVerifyCtx verify_ctx{false, false};
+    const u32 ch_msg_len = Tls13ClientStart(c13, client_random, session_id, kTls13MaxSessionIdBytes, x25519_private,
+                                            s->hostname, VerifyCertificateChain13, &verify_ctx, in, kRecordBufBytes);
+    if (ch_msg_len == 0)
     {
         KLOG_WARN("net/tls-sock", "handshake: ClientHello build failed");
-        return false;
+        return HandshakeFail(s, "ClientHello build failed");
     }
-    HandshakeVerifyCtx verify_ctx{false, false};
+    const u32 ch_len =
+        ConnectionStartWithClientHello(&s->conn, client_random, pms, s->hostname, in, ch_msg_len, out, kRecordBufBytes);
+    if (ch_len == 0)
+    {
+        KLOG_WARN("net/tls-sock", "handshake: ClientHello record build failed");
+        return HandshakeFail(s, "ClientHello record build failed");
+    }
     s->conn.cert_verify_cb = VerifyCertificateBody;
     s->conn.cert_verify_ctx = &verify_ctx;
     if (transport.write(transport.ctx, out, ch_len) != static_cast<i64>(ch_len))
     {
         KLOG_WARN("net/tls-sock", "handshake: ClientHello write failed");
-        return false;
+        return HandshakeFail(s, "ClientHello write failed");
     }
 
-    // 2. Drive the state machine: read a flight, feed it, write what
-    //    the connection emits, until Established or Failed.
-    u32 in_len = 0;
+    // 2. Read the server's first record (plus any continuation records if the
+    //    initial ServerHello is fragmented across TLS records) and decide the
+    //    protocol version before dispatching.
+    const i64 first = ReadOneRecord(transport, in, kTls13RecordMax);
+    if (first <= 0)
+    {
+        KLOG_WARN("net/tls-sock", "handshake: transport EOF/error mid-handshake");
+        return HandshakeFail(s, "transport EOF/error mid-handshake");
+    }
+    u32 initial_in_len = static_cast<u32>(first);
+    bool is_tls13 = false;
+    {
+        RecordView rv{};
+        if (!TlsPeekRecord(in, initial_in_len, &rv) || rv.type != kContentHandshake)
+        {
+            KLOG_WARN("net/tls-sock", "handshake: expected handshake record from server");
+            return HandshakeFail(s, "expected handshake record from server");
+        }
+        const u8* sh_msg = nullptr;
+        u32 sh_msg_len = 0;
+        u32 sh_reasm_len = 0;
+        bool fragmented_sh = false;
+        HandshakeView hv{};
+        if (TlsPeekHandshake(rv.payload, rv.length, &hv))
+        {
+            sh_msg = rv.payload;
+            sh_msg_len = 4u + hv.length;
+            sh_reasm_len = rv.length;
+        }
+        else
+        {
+            // Fragmented first handshake message: reassemble into scratch->sh_reasm
+            // while keeping the raw wire records intact in `in[0..initial_in_len)`
+            // in case the server negotiated TLS 1.2.
+            fragmented_sh = true;
+            u8* const sh_reasm = scratch->sh_reasm;
+            if (rv.length == 0 || rv.length > sizeof(scratch->sh_reasm))
+                return HandshakeFail(s, "malformed fragmented ServerHello");
+            for (u32 i = 0; i < rv.length; ++i)
+                sh_reasm[i] = rv.payload[i];
+            sh_reasm_len = rv.length;
+            u32 frag_guard = 0;
+            for (;;)
+            {
+                if (sh_reasm_len >= 4)
+                {
+                    const u32 need = 4u + ((static_cast<u32>(sh_reasm[1]) << 16) |
+                                           (static_cast<u32>(sh_reasm[2]) << 8) | sh_reasm[3]);
+                    if (need > sizeof(scratch->sh_reasm))
+                        return HandshakeFail(s, "ServerHello exceeds reassembly limit");
+                    if (sh_reasm_len >= need)
+                    {
+                        sh_msg = sh_reasm;
+                        sh_msg_len = need;
+                        break;
+                    }
+                }
+                if (++frag_guard > 16 || initial_in_len >= kRecordBufBytes)
+                    return HandshakeFail(s, "fragmented ServerHello exceeded limit");
+                const i64 next = ReadOneRecord(transport, in + initial_in_len, kRecordBufBytes - initial_in_len);
+                if (next <= 0)
+                    return HandshakeFail(s, "transport EOF/error mid-ServerHello");
+                RecordView rv2{};
+                if (!TlsPeekRecord(in + initial_in_len, static_cast<u32>(next), &rv2) ||
+                    rv2.type != kContentHandshake || rv2.length == 0)
+                    return HandshakeFail(s, "unexpected record mid-ServerHello");
+                initial_in_len += static_cast<u32>(next);
+                if (rv2.length > sizeof(scratch->sh_reasm) - sh_reasm_len)
+                    return HandshakeFail(s, "ServerHello exceeds reassembly limit");
+                for (u32 i = 0; i < rv2.length; ++i)
+                    sh_reasm[sh_reasm_len + i] = rv2.payload[i];
+                sh_reasm_len += rv2.length;
+            }
+        }
+
+        if (sh_msg[0] != kHandshakeServerHello)
+            return HandshakeFail(s, "expected ServerHello");
+        Tls13ServerHello sh{};
+        if (!Tls13ParseServerHello(sh_msg + 4, sh_msg_len - 4, &sh))
+        {
+            KLOG_WARN("net/tls-sock", "handshake: malformed ServerHello");
+            return HandshakeFail(s, "malformed ServerHello");
+        }
+        if (sh.is_hrr)
+        {
+            KLOG_WARN("net/tls-sock", "handshake: HelloRetryRequest unsupported");
+            return HandshakeFail(s, "HelloRetryRequest unsupported");
+        }
+        if (sh.selected_version == kVersionTls13)
+        {
+            // RFC 8446 §5.1: ServerHello precedes a key change and MUST align
+            // with a record boundary (no trailing bytes in the final record).
+            if (sh_reasm_len != sh_msg_len)
+                return HandshakeFail(s, "ServerHello record carries trailing data");
+            if (fragmented_sh)
+            {
+                const u32 wrapped = TlsWrapRecord(kContentHandshake, sh_msg, sh_msg_len, in, kTls13RecordMax);
+                if (wrapped == 0)
+                    return HandshakeFail(s, "ServerHello rewrap failed");
+                initial_in_len = wrapped;
+            }
+            is_tls13 = true;
+        }
+        else if (Tls13HasDowngradeSentinel(sh.random))
+        {
+            KLOG_WARN("net/tls-sock", "handshake: TLS downgrade sentinel in ServerHello");
+            return HandshakeFail(s, "downgrade sentinel in ServerHello");
+        }
+    }
+
+    if (is_tls13)
+    {
+        // ---- TLS 1.3 ----
+        u32 rec_len = initial_in_len;
+        bool established = false;
+        for (u32 guard = 0; guard < 64; ++guard)
+        {
+            u32 wrote = 0;
+            const Tls13Result r = Tls13ClientFeedRecord(c13, in, rec_len, out, kRecordBufBytes, &wrote);
+            if (r == Tls13Result::Failed)
+            {
+                KLOG_WARN("net/tls-sock", "handshake: TLS 1.3 state machine failed");
+                if (c13->err != nullptr)
+                {
+                    arch::SerialWrite("[tls-sock] tls13: ");
+                    arch::SerialWrite(c13->err);
+                    arch::SerialWrite("\n");
+                }
+                return HandshakeFail(s, c13->err != nullptr ? c13->err : "TLS 1.3 handshake failed");
+            }
+            if (wrote > 0)
+            {
+                // Defense-in-depth: never transmit our Finished unless the
+                // certificate verifier ran and accepted this exact chain.
+                if (!verify_ctx.ran || !verify_ctx.accepted)
+                {
+                    KLOG_WARN("net/tls-sock",
+                              "handshake: refusing to send Finished without accepted cert verification");
+                    return HandshakeFail(s, "certificate not verified");
+                }
+                if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
+                {
+                    KLOG_WARN("net/tls-sock", "handshake: client flight write failed");
+                    return HandshakeFail(s, "client flight write failed");
+                }
+            }
+            if (r == Tls13Result::Established)
+            {
+                established = true;
+                break;
+            }
+            const i64 n = ReadOneRecord(transport, in, kTls13RecordMax);
+            if (n <= 0)
+            {
+                KLOG_WARN("net/tls-sock", "handshake: transport EOF/error mid-handshake");
+                return HandshakeFail(s, "transport EOF/error mid-handshake");
+            }
+            rec_len = static_cast<u32>(n);
+        }
+        if (!established || !c13->session.active)
+            return HandshakeFail(s, "TLS 1.3 handshake did not complete");
+        s->t13 = c13->session;
+        // The TLS 1.2 half of the connection is dead weight now: scrub it,
+        // but flag Established so `ConnectionIsEstablished(&s->conn)` holds.
+        ConnectionWipeSecrets(&s->conn);
+        s->conn.state = State::Established;
+        s->conn.err = nullptr;
+        s->version = kVersionTls13;
+        s->conn.cert_verify_cb = nullptr;
+        s->conn.cert_verify_ctx = nullptr;
+        return true;
+    }
+
+    // ---- TLS 1.2 (RSA key exchange) ----
+    // The TLS 1.3 context is unused from here; scrub it immediately.
+    Tls13ClientWipe(c13);
+
+    // Drive the state machine: feed the buffered first record(s), then read a
+    // flight, feed it, write what the connection emits, until Established or
+    // Failed.
+    u32 in_len = initial_in_len;
+    bool pending = true; // `in` already holds the initial server record(s)
     u32 guard = 0;
     while (!ConnectionIsEstablished(&s->conn))
     {
@@ -291,26 +597,29 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
             arch::SerialWrite(" in_len=");
             arch::SerialWriteHex(in_len);
             arch::SerialWrite("\n");
-            return false;
+            return HandshakeFail(s, "handshake loop-guard exceeded");
         }
         if (s->conn.state == State::Failed)
         {
             KLOG_WARN("net/tls-sock", "handshake: connection entered Failed");
-            return false;
+            return HandshakeFail(s, nullptr);
         }
-        if (in_len >= kRecordBufBytes)
+        if (!pending)
         {
-            KLOG_WARN("net/tls-sock", "handshake: server flight exceeds record buffer");
-            TlsSocketClose(s);
-            return false;
+            if (in_len >= kRecordBufBytes)
+            {
+                KLOG_WARN("net/tls-sock", "handshake: server flight exceeds record buffer");
+                return HandshakeFail(s, "server flight exceeds record buffer");
+            }
+            const i64 n = transport.read(transport.ctx, in + in_len, kRecordBufBytes - in_len);
+            if (n <= 0)
+            {
+                KLOG_WARN("net/tls-sock", "handshake: transport EOF/error mid-handshake");
+                return HandshakeFail(s, "transport EOF/error mid-handshake");
+            }
+            in_len += static_cast<u32>(n);
         }
-        const i64 n = transport.read(transport.ctx, in + in_len, kRecordBufBytes - in_len);
-        if (n <= 0)
-        {
-            KLOG_WARN("net/tls-sock", "handshake: transport EOF/error mid-handshake");
-            return false;
-        }
-        in_len += static_cast<u32>(n);
+        pending = false;
 
         const u32 wrote = ConnectionFeed(&s->conn, in, in_len, out, kRecordBufBytes, RandomNonzeroByte);
         if (s->conn.state == State::Failed)
@@ -319,7 +628,7 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
             if (s->conn.err != nullptr)
                 arch::SerialWrite(s->conn.err);
             arch::SerialWrite("\n");
-            return false;
+            return HandshakeFail(s, nullptr);
         }
 
         if (wrote > 0)
@@ -330,13 +639,12 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
             if (!verify_ctx.ran || !verify_ctx.accepted)
             {
                 KLOG_WARN("net/tls-sock", "handshake: refusing to send CKE without accepted cert verification");
-                TlsSocketClose(s);
-                return false;
+                return HandshakeFail(s, "refusing to send CKE without accepted cert verification");
             }
             if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
             {
                 KLOG_WARN("net/tls-sock", "handshake: client flight write failed");
-                return false;
+                return HandshakeFail(s, "client flight write failed");
             }
             // The emitted flight consumed the buffered server bytes;
             // reset for the next flight (server CCS + Finished).
@@ -345,6 +653,9 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
     }
     s->conn.cert_verify_cb = nullptr;
     s->conn.cert_verify_ctx = nullptr;
+    // The pre-master secret is spent once the master secret exists.
+    crypto::VolatileZero(s->conn.pre_master_secret, sizeof(s->conn.pre_master_secret));
+    s->version = kVersionTls12;
     return true;
 }
 
@@ -353,6 +664,29 @@ i64 TlsSocketSend(TlsSocketState* s, const u8* pt, u32 len)
     if (s == nullptr || pt == nullptr || !ConnectionIsEstablished(&s->conn))
         return -1;
     u8 rec[kRecordBufBytes];
+    crypto::ScopeWipe wipe_rec{rec, sizeof(rec)};
+    if (s->version == kVersionTls13)
+    {
+        if (!s->t13.active)
+            return -1;
+        // Chunk plaintext larger than one stack-staged record (8170 B max
+        // plaintext inside an 8192 B record buffer: 5 hdr + 1 type + 16 tag).
+        constexpr u32 kMaxChunk13 = kRecordBufBytes - 5u - 1u - kTls13TagBytes;
+        u32 sent = 0;
+        do
+        {
+            const u32 rem = len - sent;
+            const u32 chunk = rem > kMaxChunk13 ? kMaxChunk13 : rem;
+            const u32 rec_len13 =
+                Tls13EncryptRecord(&s->t13.write, kContentApplicationData, pt + sent, chunk, rec, sizeof(rec));
+            if (rec_len13 == 0)
+                return -1;
+            if (s->transport.write(s->transport.ctx, rec, rec_len13) != static_cast<i64>(rec_len13))
+                return -1;
+            sent += chunk;
+        } while (sent < len);
+        return static_cast<i64>(len);
+    }
     const u32 rec_len = ConnectionEncryptApp(&s->conn, pt, len, rec, sizeof(rec));
     if (rec_len == 0)
         return -1;
@@ -364,36 +698,185 @@ i64 TlsSocketSend(TlsSocketState* s, const u8* pt, u32 len)
 namespace
 {
 
-// Read exactly one complete TLS record off the transport into `rec`.
-// Returns the total record length (>0), 0 on EOF, <0 on error.
-i64 ReadOneRecord(const TlsTransport& t, u8* rec, u32 cap)
+// A fatal TLS 1.3 record-layer / protocol error on an established
+// connection: scrub the keys (and any buffered plaintext) and refuse all
+// further traffic.
+i64 Fail13(TlsSocketState* s, const char* why)
 {
-    if (cap < 5)
-        return -1;
-    u32 got = 0;
-    while (got < 5)
+    s->conn.state = State::Failed;
+    s->conn.err = why;
+    Tls13SessionWipe(&s->t13);
+    ConnectionWipeSecrets(&s->conn);
+    s->conn.server_flight_consumed = 0;
+    s->version = 0;
+    return -1;
+}
+
+// TLS 1.3 stream semantics: a record's plaintext (up to 16 KiB) may exceed the
+// caller's buffer. The unread tail is parked in `conn.hs_reasm` — the TLS 1.2
+// handshake reassembly buffer, dead weight once a TLS 1.3 handshake finishes,
+// and exactly kTls13MaxPlaintext bytes — with `conn.hs_reasm_len` as the
+// buffered length and `conn.server_flight_consumed` as the read offset.
+static_assert(Connection::kHsReasmMax >= kTls13MaxPlaintext, "pending-plaintext buffer must hold one record");
+
+u32 PendingBytes13(const TlsSocketState* s)
+{
+    return s->conn.hs_reasm_len - s->conn.server_flight_consumed;
+}
+
+// Copy up to `cap` buffered plaintext bytes into `buf`.
+u32 TakePending13(TlsSocketState* s, u8* buf, u32 cap)
+{
+    const u32 avail = PendingBytes13(s);
+    const u32 n = avail < cap ? avail : cap;
+    for (u32 i = 0; i < n; ++i)
+        buf[i] = s->conn.hs_reasm[s->conn.server_flight_consumed + i];
+    s->conn.server_flight_consumed += n;
+    if (s->conn.server_flight_consumed == s->conn.hs_reasm_len)
     {
-        const i64 n = t.read(t.ctx, rec + got, 5 - got);
-        if (n == 0)
-            return 0;
-        if (n < 0)
-            return -1;
-        got += static_cast<u32>(n);
+        crypto::VolatileZero(s->conn.hs_reasm, s->conn.hs_reasm_len); // plaintext: scrub as soon as drained
+        s->conn.hs_reasm_len = 0;
+        s->conn.server_flight_consumed = 0;
     }
-    const u32 payload_len = (static_cast<u32>(rec[3]) << 8) | rec[4];
-    const u32 total = 5 + payload_len;
-    if (total > cap)
-        return -1;
-    while (got < total)
+    return n;
+}
+
+// Handle the post-handshake handshake messages inside one decrypted
+// handshake-type record (RFC 8446 §4.6). NewSessionTicket is ignored (no
+// resumption); KeyUpdate rotates the receive keys and, when the peer asks,
+// ours too. Anything else is a protocol error. Returns false on error.
+bool HandlePostHandshake13(TlsSocketState* s, const u8* msgs, u32 len)
+{
+    // RFC 8446 §5.1: zero-length Handshake fragments MUST NOT be sent.
+    if (len == 0)
+        return false;
+    u32 off = 0;
+    while (off < len)
     {
-        const i64 n = t.read(t.ctx, rec + got, total - got);
-        if (n == 0)
-            return 0;
-        if (n < 0)
-            return -1;
-        got += static_cast<u32>(n);
+        if (len - off < 4)
+            return false;
+        const u8 type = msgs[off];
+        const u32 body_len =
+            (static_cast<u32>(msgs[off + 1]) << 16) | (static_cast<u32>(msgs[off + 2]) << 8) | msgs[off + 3];
+        if (body_len > len - off - 4)
+            return false;
+        const u8* body = msgs + off + 4;
+        off += 4 + body_len;
+        if (type == kHandshakeNewSessionTicket)
+            continue;
+        if (type != kHandshakeKeyUpdate || body_len != 1 || body[0] > 1)
+            return false;
+        // RFC 8446 §5.1: KeyUpdate precedes a key change and MUST align with
+        // a record boundary; trailing bytes in the same record are fatal.
+        if (off != len)
+            return false;
+        if (!Tls13SessionRotateRead(&s->t13))
+            return false;
+        if (body[0] == 1) // update_requested: answer with update_not_requested
+        {
+            static constexpr u8 kKeyUpdateNotRequested[5] = {kHandshakeKeyUpdate, 0, 0, 1, 0};
+            u8 rec[64];
+            const u32 n = Tls13EncryptRecord(&s->t13.write, kContentHandshake, kKeyUpdateNotRequested,
+                                             sizeof(kKeyUpdateNotRequested), rec, sizeof(rec));
+            if (n == 0 || s->transport.write(s->transport.ctx, rec, n) != static_cast<i64>(n))
+                return false;
+            if (!Tls13SessionRotateWrite(&s->t13))
+                return false;
+        }
     }
-    return static_cast<i64>(total);
+    return true;
+}
+
+i64 Recv13(TlsSocketState* s, u8* buf, u32 cap)
+{
+    if (!s->t13.active || cap == 0)
+        return -1;
+    // Plaintext left over from a previous record that did not fit `cap`.
+    if (PendingBytes13(s) > 0)
+        return static_cast<i64>(TakePending13(s, buf, cap));
+    // A TLS 1.3 record can be up to 16 KiB + 256; keep it off the stack. The
+    // decrypted plaintext (application data) is scrubbed before the free.
+    auto* rec = static_cast<u8*>(mm::KMalloc(kTls13RecordMax));
+    if (rec == nullptr)
+        return -1;
+    struct RecGuard
+    {
+        u8* p;
+        ~RecGuard()
+        {
+            crypto::VolatileZero(p, kTls13RecordMax);
+            mm::KFree(p);
+        }
+    } rec_guard{rec};
+
+    for (u32 iter = 0; iter < 1024; ++iter)
+    {
+        const i64 n = ReadOneRecord(s->transport, rec, kTls13RecordMax);
+        if (n <= 0)
+            return n; // 0 = clean EOF at record boundary, <0 = error / truncated record
+        const u32 rec_len = static_cast<u32>(n);
+        u32 plen = 0;
+        u8 ctype = 0;
+        // RFC 8446 §5: post-handshake plaintext ChangeCipherSpec (or any other
+        // non-ApplicationData outer record) is illegal and fails closed here.
+        // Decrypt in place: the AAD (record header) stays untouched.
+        if (!Tls13DecryptRecord(&s->t13.read, rec, rec_len, rec + 5, kTls13RecordMax - 5, &plen, &ctype))
+            return Fail13(s, "record decrypt failed (bad_record_mac)");
+        const u8* payload = rec + 5;
+        switch (ctype)
+        {
+        case kContentApplicationData:
+            if (plen == 0)
+                continue; // empty application_data record: nothing to deliver
+            {
+                // Park the whole plaintext, then hand out as much as fits;
+                // the remainder is returned by the next TlsSocketRecv calls.
+                for (u32 i = 0; i < plen; ++i)
+                    s->conn.hs_reasm[i] = payload[i];
+                s->conn.hs_reasm_len = plen;
+                s->conn.server_flight_consumed = 0;
+                return static_cast<i64>(TakePending13(s, buf, cap));
+            }
+        case kContentAlert:
+            if (plen != 2)
+                return Fail13(s, "malformed alert");
+            if (payload[1] == 0) // close_notify
+            {
+                s->conn.state = State::Failed;
+                s->conn.err = "peer sent close_notify";
+                Tls13SessionWipe(&s->t13);
+                ConnectionWipeSecrets(&s->conn);
+                s->conn.server_flight_consumed = 0;
+                s->version = 0;
+                return 0;
+            }
+            return Fail13(s, "fatal alert from peer");
+        case kContentHandshake:
+            if (!HandlePostHandshake13(s, payload, plen))
+                return Fail13(s, "unexpected post-handshake message");
+            continue;
+        default:
+            return Fail13(s, "unexpected inner content type");
+        }
+    }
+    return Fail13(s, "too many non-application records");
+}
+
+// Keep TLS 1.2's 8 KiB stack record buffer out of TlsSocketRecv's frame so
+// the TLS 1.3 path (which heap-allocates kTls13RecordMax) never pays for it.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+i64 Recv12(TlsSocketState* s, u8* buf, u32 cap)
+{
+    u8 rec[kRecordBufBytes];
+    const i64 rec_len = ReadOneRecord(s->transport, rec, sizeof(rec));
+    if (rec_len <= 0)
+        return rec_len; // 0 = clean EOF, <0 = error / truncated record
+    u32 pt_len = 0;
+    if (!ConnectionDecryptApp(&s->conn, rec, static_cast<u32>(rec_len), buf, cap, &pt_len))
+        return -1;
+    return static_cast<i64>(pt_len);
 }
 
 } // namespace
@@ -402,14 +885,9 @@ i64 TlsSocketRecv(TlsSocketState* s, u8* buf, u32 cap)
 {
     if (s == nullptr || buf == nullptr || !ConnectionIsEstablished(&s->conn))
         return -1;
-    u8 rec[kRecordBufBytes];
-    const i64 rec_len = ReadOneRecord(s->transport, rec, sizeof(rec));
-    if (rec_len <= 0)
-        return rec_len; // 0 = EOF, <0 = error
-    u32 pt_len = 0;
-    if (!ConnectionDecryptApp(&s->conn, rec, static_cast<u32>(rec_len), buf, cap, &pt_len))
-        return -1;
-    return static_cast<i64>(pt_len);
+    if (s->version == kVersionTls13)
+        return Recv13(s, buf, cap);
+    return Recv12(s, buf, cap);
 }
 
 // ---------------------------------------------------------------------------
@@ -493,6 +971,7 @@ i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port)
 
     u8 client_random[kClientRandomBytes];
     u8 pms[kPreMasterSecretBytes];
+    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
     SeedHandshakeMaterial(client_random, pms);
 
     if (!TlsSocketHandshake(s, t, host, client_random, pms))
@@ -964,8 +1443,14 @@ void TlsSocketSelfTest()
         ~VerifierRestore() { TlsSocketSetVerifier(fn, ctx); }
     } verifier_restore{saved_fn, saved_ctx};
 
+    // 0. TLS 1.3 key schedule / record layer / state-machine self-test
+    //    ("[net/tls-selftest] PASS (rfc8446 tls13)"). Fast + deterministic.
+    Tls13SelfTest();
+
     // 1. In-memory loopback handshake: client driver vs. a server
-    //    built from the same tls.h primitives.
+    //    built from the same tls.h primitives. The ClientHello offers TLS
+    //    1.3 AND 1.2; this server answers TLS 1.2, so the TLS 1.2 fallback
+    //    path is what runs here.
     static LoopbackServer sv;
     ServerInit(&sv);
 
@@ -977,6 +1462,7 @@ void TlsSocketSelfTest()
     static TlsSocketState client;
     u8 client_random[kClientRandomBytes];
     u8 pms[kPreMasterSecretBytes];
+    crypto::ScopeWipe wipe_pms{pms, sizeof(pms)};
     SeedHandshakeMaterial(client_random, pms);
 
     // SNI empty so the server's CN-less expectation doesn't force a

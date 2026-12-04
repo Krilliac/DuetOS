@@ -10,6 +10,14 @@
 //! * `duetos_tls_parse_certificate_leaf` — Certificate-message body
 //! * `duetos_tls_parse_server_hello_done` — ServerHelloDone body
 //!
+//! TLS 1.3 (RFC 8446) ingress parsers sit alongside them:
+//!
+//! * `duetos_tls13_parse_server_hello` — ServerHello / HelloRetryRequest
+//! * `duetos_tls13_parse_certificate` — Certificate (leaf + intermediates)
+//! * `duetos_tls13_parse_encrypted_extensions` — EncryptedExtensions
+//! * `duetos_tls13_parse_cert_verify` — CertificateVerify
+//! * `duetos_tls13_strip_inner_plaintext` — inner-plaintext padding strip
+//!
 //! The parser core uses bounds-checked slice traversal with no
 //! unchecked indexing; the `unsafe` blocks are confined to the FFI
 //! wall where a `*const u8 + len` is converted to a `&[u8]`. Every
@@ -308,6 +316,515 @@ pub unsafe extern "C" fn duetos_tls_parse_server_hello_done(_body: *const u8, le
 }
 
 // ---------------------------------------------------------------------------
+// TLS 1.3 (RFC 8446) ingress parsers.
+//
+// Every parser below is strict and fails closed: exact-fit framing (no
+// trailing bytes), duplicate extensions rejected, every length checked
+// before it is used. The walkers go through `Cursor`, whose accessors
+// return `Option` instead of indexing, so no hostile input can panic.
+// ---------------------------------------------------------------------------
+
+const VERSION_TLS13: u16 = 0x0304;
+const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
+const GROUP_X25519: u16 = 0x001D;
+const EXT_SERVER_NAME: u16 = 0;
+const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+const EXT_SUPPORTED_VERSIONS: u16 = 43;
+const EXT_COOKIE: u16 = 44;
+const EXT_KEY_SHARE: u16 = 51;
+const EE_SERVER_NAME: u32 = 1 << 0;
+const EE_SUPPORTED_GROUPS: u32 = 1 << 1;
+const EE_RECORD_SIZE_LIMIT: u32 = 1 << 2;
+const EE_ALL_KNOWN: u32 = EE_SERVER_NAME | EE_SUPPORTED_GROUPS | EE_RECORD_SIZE_LIMIT;
+const MAX_EXTENSIONS: usize = 64;
+const X25519_KEY_BYTES: usize = 32;
+const SESSION_ID_MAX: usize = 32;
+const MAX_INTERMEDIATES: usize = 8;
+
+/// RFC 8446 §4.1.3: ServerHello.random value that marks a
+/// HelloRetryRequest (SHA-256 of "HelloRetryRequest").
+const HRR_RANDOM: [u8; SERVER_RANDOM_BYTES] = [
+    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
+    0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
+];
+
+/// Parsed TLS 1.3 ServerHello / HelloRetryRequest. Field order and
+/// layout mirror `DuetosTls13ServerHello` in `duetos_tls.h`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosTls13ServerHello {
+    pub random: [u8; 32],
+    pub legacy_version: u16,
+    pub selected_version: u16,
+    pub cipher: u16,
+    pub key_share_group: u16,
+    pub key_share: [u8; 32],
+    pub has_key_share: u8,
+    pub is_hrr: u8,
+    pub session_id_len: u8,
+    pub session_id: [u8; 32],
+}
+
+/// Parsed TLS 1.3 Certificate message. Every pointer aliases the
+/// caller's `body` buffer. Layout mirrors `DuetosTls13Certificate`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosTls13Certificate {
+    pub leaf: *const u8,
+    pub leaf_len: u32,
+    pub inter: [*const u8; 8],
+    pub inter_len: [u32; 8],
+    pub inter_count: u32,
+}
+
+/// Bounds-checked forward reader over a byte slice. Every accessor
+/// returns `None` on underrun; none can panic or overflow.
+struct Cursor<'a> {
+    buf: &'a [u8],
+    off: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, off: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.off)
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.off.checked_add(n)?;
+        let s = self.buf.get(self.off..end)?;
+        self.off = end;
+        Some(s)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1).map(|s| s[0])
+    }
+
+    fn u16(&mut self) -> Option<u16> {
+        let s = self.take(2)?;
+        Some((u16::from(s[0]) << 8) | u16::from(s[1]))
+    }
+
+    fn u24(&mut self) -> Option<usize> {
+        let s = self.take(3)?;
+        Some((usize::from(s[0]) << 16) | (usize::from(s[1]) << 8) | usize::from(s[2]))
+    }
+}
+
+/// Walk an extension list that must fit `list` exactly. Each extension
+/// is `type u16 | len u16 | data`. A duplicate type, more than
+/// `MAX_EXTENSIONS` entries, a length that runs past the list, or a
+/// `false` from `visit` fails the walk.
+fn walk_extensions<F: FnMut(u16, &[u8]) -> bool>(list: &[u8], mut visit: F) -> bool {
+    let mut seen = [0u16; MAX_EXTENSIONS];
+    let mut seen_count: usize = 0;
+    let mut c = Cursor::new(list);
+    while c.remaining() > 0 {
+        let Some(ty) = c.u16() else {
+            return false;
+        };
+        let Some(len) = c.u16() else {
+            return false;
+        };
+        let Some(data) = c.take(usize::from(len)) else {
+            return false;
+        };
+        if seen[..seen_count].contains(&ty) {
+            return false;
+        }
+        if seen_count >= MAX_EXTENSIONS {
+            return false;
+        }
+        seen[seen_count] = ty;
+        seen_count += 1;
+        if !visit(ty, data) {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
+    let mut c = Cursor::new(s);
+    let mut out = DuetosTls13ServerHello::default();
+    let legacy_version = c.u16()?;
+    if legacy_version != VERSION_TLS12 {
+        return None;
+    }
+    out.legacy_version = legacy_version;
+    out.random.copy_from_slice(c.take(SERVER_RANDOM_BYTES)?);
+    out.is_hrr = u8::from(out.random == HRR_RANDOM);
+    let sid_len = usize::from(c.u8()?);
+    if sid_len > SESSION_ID_MAX {
+        return None;
+    }
+    out.session_id_len = sid_len as u8;
+    out.session_id[..sid_len].copy_from_slice(c.take(sid_len)?);
+    out.cipher = c.u16()?;
+    if c.u8()? != 0 {
+        return None;
+    }
+    let is_hrr = out.is_hrr != 0;
+
+    // No extension block at all: TLS 1.2-style hello. An HRR magic
+    // random cannot be legitimate without supported_versions.
+    if c.remaining() == 0 {
+        if is_hrr {
+            return None;
+        }
+        out.selected_version = legacy_version;
+        return Some(out);
+    }
+
+    let ext_len = usize::from(c.u16()?);
+    let exts = c.take(ext_len)?;
+    if c.remaining() != 0 {
+        return None;
+    }
+
+    let mut saw_supported_versions = false;
+    let mut saw_key_share = false;
+    let mut saw_cookie = false;
+    let mut saw_other_ext = false;
+    let ok = walk_extensions(exts, |ty, data| match ty {
+        EXT_SUPPORTED_VERSIONS => {
+            let mut d = Cursor::new(data);
+            match (d.u16(), d.remaining()) {
+                (Some(VERSION_TLS13), 0) => {
+                    saw_supported_versions = true;
+                    true
+                }
+                _ => false,
+            }
+        }
+        EXT_KEY_SHARE => {
+            saw_key_share = true;
+            let mut d = Cursor::new(data);
+            let Some(group) = d.u16() else {
+                return false;
+            };
+            if is_hrr {
+                // HelloRetryRequest: selected_group only.
+                if d.remaining() != 0 {
+                    return false;
+                }
+                out.key_share_group = group;
+                return true;
+            }
+            let Some(kx_len) = d.u16() else {
+                return false;
+            };
+            let Some(kx) = d.take(usize::from(kx_len)) else {
+                return false;
+            };
+            if d.remaining() != 0 || group != GROUP_X25519 || kx.len() != X25519_KEY_BYTES {
+                return false;
+            }
+            out.key_share_group = group;
+            out.key_share.copy_from_slice(kx);
+            out.has_key_share = 1;
+            true
+        }
+        EXT_COOKIE => {
+            if is_hrr {
+                // RFC 8446 §4.2.2: opaque cookie<1..2^16-1>.
+                let mut d = Cursor::new(data);
+                let Some(cookie_len) = d.u16() else {
+                    return false;
+                };
+                if cookie_len == 0 || d.remaining() != usize::from(cookie_len) {
+                    return false;
+                }
+                saw_cookie = true;
+                true
+            } else {
+                // Cookie is never permitted in a normal TLS 1.3 ServerHello.
+                saw_other_ext = true;
+                true
+            }
+        }
+        _ => {
+            saw_other_ext = true;
+            true
+        }
+    });
+    if !ok {
+        return None;
+    }
+
+    if saw_supported_versions {
+        // RFC 8446 §4.2: only supported_versions + key_share are allowed in
+        // a TLS 1.3 ServerHello (plus cookie in a HelloRetryRequest).
+        if saw_other_ext {
+            return None;
+        }
+        out.selected_version = VERSION_TLS13;
+        if out.cipher != CIPHER_TLS_AES_128_GCM_SHA256 {
+            return None;
+        }
+        if !is_hrr && out.has_key_share == 0 {
+            return None;
+        }
+    } else {
+        // TLS 1.2-style hello: must not carry HRR random or TLS 1.3-only extensions.
+        if is_hrr || saw_key_share || saw_cookie {
+            return None;
+        }
+        out.selected_version = legacy_version;
+    }
+    Some(out)
+}
+
+/// Parse a TLS 1.3 ServerHello / HelloRetryRequest body (RFC 8446
+/// §4.1.3). A hello with no `supported_versions` extension is accepted
+/// as a TLS 1.2-style hello (`selected_version == legacy_version`);
+/// the caller re-validates it with `duetos_tls_parse_server_hello`.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out` writable for a
+/// `DuetosTls13ServerHello`. `*out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_server_hello(
+    body: *const u8,
+    len: u32,
+    out: *mut DuetosTls13ServerHello,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some(parsed) = parse_server_hello13_core(s) else {
+        return false;
+    };
+    // SAFETY: `out` is non-null and writable per the FFI contract.
+    unsafe { ptr::write(out, parsed) };
+    true
+}
+
+fn parse_certificate13_core(s: &[u8]) -> Option<DuetosTls13Certificate> {
+    let mut c = Cursor::new(s);
+    // certificate_request_context must be empty in a server Certificate.
+    if c.u8()? != 0 {
+        return None;
+    }
+    let list_len = c.u24()?;
+    if c.remaining() != list_len {
+        return None;
+    }
+    let list = c.take(list_len)?;
+    let mut out = DuetosTls13Certificate::default();
+    let mut count: usize = 0;
+    let mut l = Cursor::new(list);
+    while l.remaining() > 0 {
+        let cert_len = l.u24()?;
+        if cert_len == 0 {
+            return None;
+        }
+        let cert = l.take(cert_len)?;
+        let ext_len = usize::from(l.u16()?);
+        // RFC 8446 §4.2 / §4.4.2: we never offer CertificateEntry extensions
+        // (status_request / signed_certificate_timestamp), so any unsolicited
+        // extension in a server CertificateEntry MUST abort.
+        if ext_len != 0 {
+            return None;
+        }
+        if count == 0 {
+            out.leaf = cert.as_ptr();
+            out.leaf_len = u32::try_from(cert.len()).ok()?;
+        } else if let Some(idx) = count.checked_sub(1).filter(|i| *i < MAX_INTERMEDIATES) {
+            out.inter[idx] = cert.as_ptr();
+            out.inter_len[idx] = u32::try_from(cert.len()).ok()?;
+            out.inter_count = (idx as u32).checked_add(1)?;
+        }
+        count = count.checked_add(1)?;
+    }
+    if count == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parse a TLS 1.3 Certificate message body (RFC 8446 §4.4.2). The
+/// first entry is the leaf; up to 8 further entries are reported as
+/// intermediates and any beyond that are silently dropped. Output
+/// pointers alias `body`.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out` writable for a
+/// `DuetosTls13Certificate`. `*out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_certificate(
+    body: *const u8,
+    len: u32,
+    out: *mut DuetosTls13Certificate,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some(parsed) = parse_certificate13_core(s) else {
+        return false;
+    };
+    // SAFETY: `out` is non-null and writable per the FFI contract.
+    unsafe { ptr::write(out, parsed) };
+    true
+}
+
+/// Validate an EncryptedExtensions body (RFC 8446 §4.3.1): a u16
+/// extension list that fits the body exactly, with bounded extensions,
+/// no duplicate types, and ONLY extensions permitted by `allowed_mask`
+/// (the subset of EE-legal extensions our ClientHello actually offered).
+///
+/// # Safety
+/// `body` readable for `len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_encrypted_extensions(body: *const u8, len: u32, allowed_mask: u32) -> bool {
+    if (allowed_mask & !EE_ALL_KNOWN) != 0 {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let mut c = Cursor::new(s);
+    let Some(ext_len) = c.u16() else {
+        return false;
+    };
+    let Some(list) = c.take(usize::from(ext_len)) else {
+        return false;
+    };
+    if c.remaining() != 0 {
+        return false;
+    }
+    walk_extensions(list, |ty, data| match ty {
+        EXT_SERVER_NAME => (allowed_mask & EE_SERVER_NAME) != 0 && data.is_empty(),
+        EXT_SUPPORTED_GROUPS => {
+            if (allowed_mask & EE_SUPPORTED_GROUPS) == 0 {
+                return false;
+            }
+            let mut d = Cursor::new(data);
+            let Some(list_len) = d.u16() else {
+                return false;
+            };
+            let list_len = usize::from(list_len);
+            list_len >= 2 && (list_len % 2) == 0 && d.remaining() == list_len
+        }
+        EXT_RECORD_SIZE_LIMIT => {
+            if (allowed_mask & EE_RECORD_SIZE_LIMIT) == 0 {
+                return false;
+            }
+            let mut d = Cursor::new(data);
+            match (d.u16(), d.remaining()) {
+                (Some(limit), 0) => limit >= 64,
+                _ => false,
+            }
+        }
+        _ => false,
+    })
+}
+
+/// Parse a CertificateVerify body (RFC 8446 §4.4.3): u16 algorithm,
+/// u16 signature length (non-zero), signature bytes, exact fit. The
+/// signature pointer aliases `body`.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out_algorithm`, `out_sig`,
+/// `out_sig_len` writable. They are written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_cert_verify(
+    body: *const u8,
+    len: u32,
+    out_algorithm: *mut u16,
+    out_sig: *mut *const u8,
+    out_sig_len: *mut u32,
+) -> bool {
+    if out_algorithm.is_null() || out_sig.is_null() || out_sig_len.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let mut c = Cursor::new(s);
+    let Some(algorithm) = c.u16() else {
+        return false;
+    };
+    let Some(sig_len) = c.u16() else {
+        return false;
+    };
+    if sig_len == 0 {
+        return false;
+    }
+    let Some(sig) = c.take(usize::from(sig_len)) else {
+        return false;
+    };
+    if c.remaining() != 0 {
+        return false;
+    }
+    // SAFETY: all three out-pointers are non-null and writable per the
+    // FFI contract; `sig` aliases the caller's `body`.
+    unsafe {
+        ptr::write(out_algorithm, algorithm);
+        ptr::write(out_sig, sig.as_ptr());
+        ptr::write(out_sig_len, u32::from(sig_len));
+    }
+    true
+}
+
+/// Strip TLS 1.3 inner-plaintext padding (RFC 8446 §5.4): scan back
+/// from the end over zero bytes; the last non-zero byte is the real
+/// content type and its index is the payload length. Empty or
+/// all-zero input is rejected.
+///
+/// # Safety
+/// `pt` readable for `len` bytes; `out_content_type` and
+/// `out_payload_len` writable. They are written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_strip_inner_plaintext(
+    pt: *const u8,
+    len: u32,
+    out_content_type: *mut u8,
+    out_payload_len: *mut u32,
+) -> bool {
+    if out_content_type.is_null() || out_payload_len.is_null() {
+        return false;
+    }
+    let pt_scope = ();
+    // SAFETY: caller guarantees `pt .. pt + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(pt, len, &pt_scope) }) else {
+        return false;
+    };
+    let Some(idx) = s.iter().rposition(|b| *b != 0) else {
+        return false;
+    };
+    let Ok(payload_len) = u32::try_from(idx) else {
+        return false;
+    };
+    // SAFETY: both out-pointers are non-null and writable per the FFI
+    // contract; `idx < s.len()` by construction of `rposition`.
+    unsafe {
+        ptr::write(out_content_type, s[idx]);
+        ptr::write(out_payload_len, payload_len);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // Host-only unit tests. Run via tools/dev/cargo-host-test.sh, which
 // compiles this lib.rs with `rustc --test` against the host's libcore
 // + libstd (the kernel build uses x86_64-unknown-none which can't host
@@ -552,5 +1069,859 @@ mod tests {
         let buf = [0x00u8];
         let ok = unsafe { duetos_tls_parse_server_hello_done(buf.as_ptr(), 1) };
         assert!(!ok);
+    }
+
+    // ---- TLS 1.3 parser tests ------------------------------------------
+
+    fn ext(ty: u16, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![(ty >> 8) as u8, ty as u8, (data.len() >> 8) as u8, data.len() as u8];
+        v.extend_from_slice(data);
+        v
+    }
+
+    fn sv_ext() -> Vec<u8> {
+        ext(43, &[0x03, 0x04])
+    }
+
+    fn ks_data(group: u16, kx: &[u8]) -> Vec<u8> {
+        let mut v = vec![(group >> 8) as u8, group as u8, (kx.len() >> 8) as u8, kx.len() as u8];
+        v.extend_from_slice(kx);
+        v
+    }
+
+    fn ks_ext() -> Vec<u8> {
+        ext(51, &ks_data(0x001D, &[0xA5u8; 32]))
+    }
+
+    /// ServerHello body with an explicit extension block.
+    fn sh13(random: [u8; 32], sid: &[u8], cipher: u16, exts: &[u8]) -> Vec<u8> {
+        let mut b = vec![0x03, 0x03];
+        b.extend_from_slice(&random);
+        b.push(sid.len() as u8);
+        b.extend_from_slice(sid);
+        b.extend_from_slice(&[(cipher >> 8) as u8, cipher as u8, 0x00]);
+        b.extend_from_slice(&[(exts.len() >> 8) as u8, exts.len() as u8]);
+        b.extend_from_slice(exts);
+        b
+    }
+
+    fn rnd() -> [u8; 32] {
+        let mut r = [0u8; 32];
+        for (i, b) in r.iter_mut().enumerate() {
+            *b = i as u8 + 1;
+        }
+        r
+    }
+
+    fn valid_sh13() -> Vec<u8> {
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        sh13(rnd(), &[], 0x1301, &e)
+    }
+
+    fn hrr_sh13(group: u16) -> Vec<u8> {
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &[(group >> 8) as u8, group as u8]));
+        sh13(HRR_RANDOM, &[], 0x1301, &e)
+    }
+
+    fn parse_sh13(b: &[u8]) -> Option<DuetosTls13ServerHello> {
+        let mut out = DuetosTls13ServerHello::default();
+        let ok = unsafe { duetos_tls13_parse_server_hello(b.as_ptr(), b.len() as u32, &mut out) };
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn sh13_valid_ok() {
+        let o = parse_sh13(&valid_sh13()).expect("valid hello");
+        assert_eq!(o.random, rnd());
+        assert_eq!(o.legacy_version, 0x0303);
+        assert_eq!(o.selected_version, 0x0304);
+        assert_eq!(o.cipher, 0x1301);
+        assert_eq!(o.key_share_group, 0x001D);
+        assert_eq!(o.key_share, [0xA5u8; 32]);
+        assert_eq!(o.has_key_share, 1);
+        assert_eq!(o.is_hrr, 0);
+        assert_eq!(o.session_id_len, 0);
+    }
+
+    #[test]
+    fn sh13_key_share_before_supported_versions_ok() {
+        let mut e = ks_ext();
+        e.extend_from_slice(&sv_ext());
+        let o = parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).expect("order independent");
+        assert_eq!(o.selected_version, 0x0304);
+        assert_eq!(o.has_key_share, 1);
+    }
+
+    #[test]
+    fn sh13_truncated_every_prefix_rejects() {
+        let full = valid_sh13();
+        for p in 0..full.len() {
+            // The one prefix that ends right after `compression` is a
+            // legitimate TLS 1.2-style hello; everything else must fail.
+            let expect_ok = p == 38;
+            assert_eq!(parse_sh13(&full[..p]).is_some(), expect_ok, "prefix {p}");
+        }
+        assert!(parse_sh13(&full).is_some());
+    }
+
+    #[test]
+    fn sh13_hrr_truncated_every_prefix_rejects() {
+        let full = hrr_sh13(0x001D);
+        assert!(parse_sh13(&full).is_some());
+        for p in 0..full.len() {
+            assert!(parse_sh13(&full[..p]).is_none(), "prefix {p}");
+        }
+    }
+
+    #[test]
+    fn sh13_tls12_style_no_extensions_ok() {
+        let mut b = vec![0x03, 0x03];
+        b.extend_from_slice(&rnd());
+        b.push(0);
+        b.extend_from_slice(&[0x00, 0x9C, 0x00]);
+        let o = parse_sh13(&b).expect("tls1.2 style");
+        assert_eq!(o.selected_version, 0x0303);
+        assert_eq!(o.cipher, 0x009C);
+        assert_eq!(o.has_key_share, 0);
+        assert_eq!(o.key_share_group, 0);
+        assert_eq!(o.is_hrr, 0);
+    }
+
+    #[test]
+    fn sh13_tls12_style_empty_extension_list_ok() {
+        let o = parse_sh13(&sh13(rnd(), &[], 0x009C, &[])).expect("empty ext list");
+        assert_eq!(o.selected_version, 0x0303);
+    }
+
+    #[test]
+    fn sh13_tls12_style_other_extensions_ok() {
+        let o = parse_sh13(&sh13(rnd(), &[], 0x009C, &ext(0xFF01, &[0x00]))).expect("renegotiation_info");
+        assert_eq!(o.selected_version, 0x0303);
+        assert_eq!(o.has_key_share, 0);
+    }
+
+    #[test]
+    fn sh13_hrr_ok() {
+        let o = parse_sh13(&hrr_sh13(0x0017)).expect("hrr");
+        assert_eq!(o.is_hrr, 1);
+        assert_eq!(o.selected_version, 0x0304);
+        assert_eq!(o.key_share_group, 0x0017);
+        assert_eq!(o.has_key_share, 0);
+        assert_eq!(o.key_share, [0u8; 32]);
+    }
+
+    #[test]
+    fn sh13_hrr_without_supported_versions_rejects() {
+        assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &ext(51, &[0x00, 0x1D]))).is_none());
+        assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &[])).is_none());
+        // No extension block at all, TLS 1.2 style.
+        let mut b = vec![0x03, 0x03];
+        b.extend_from_slice(&HRR_RANDOM);
+        b.push(0);
+        b.extend_from_slice(&[0x13, 0x01, 0x00]);
+        assert!(parse_sh13(&b).is_none());
+    }
+
+    #[test]
+    fn sh13_hrr_key_share_wrong_length_rejects() {
+        for data in [
+            &[][..],
+            &[0x00][..],
+            &[0x00, 0x1D, 0x00][..],
+            &ks_data(0x001D, &[0u8; 32])[..],
+        ] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ext(51, data));
+            assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &e)).is_none());
+        }
+    }
+
+    #[test]
+    fn sh13_hrr_bad_cipher_rejects() {
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &[0x00, 0x1D]));
+        assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1302, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_hrr_magic_off_by_one_is_not_hrr() {
+        let mut r = HRR_RANDOM;
+        r[31] ^= 1;
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        let o = parse_sh13(&sh13(r, &[], 0x1301, &e)).expect("normal hello");
+        assert_eq!(o.is_hrr, 0);
+    }
+
+    #[test]
+    fn sh13_bad_cipher_rejects() {
+        for cipher in [0x1302u16, 0x1303, 0x009C, 0x0000, 0xFFFF] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ks_ext());
+            assert!(
+                parse_sh13(&sh13(rnd(), &[], cipher, &e)).is_none(),
+                "cipher {cipher:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn sh13_bad_group_rejects() {
+        for group in [0x0017u16, 0x0018, 0x001E, 0x0000] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ext(51, &ks_data(group, &[1u8; 32])));
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none(), "group {group:#x}");
+        }
+    }
+
+    #[test]
+    fn sh13_bad_key_exchange_length_rejects() {
+        for n in [0usize, 1, 31, 33, 65] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ext(51, &ks_data(0x001D, &vec![7u8; n])));
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none(), "kx len {n}");
+        }
+    }
+
+    #[test]
+    fn sh13_key_share_trailing_bytes_rejects() {
+        let mut d = ks_data(0x001D, &[3u8; 32]);
+        d.push(0x00);
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &d));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_key_exchange_length_lies_rejects() {
+        // Inner key_exchange length claims more than the ext carries.
+        let mut d = ks_data(0x001D, &[3u8; 32]);
+        d[3] = 0xFF;
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &d));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_missing_key_share_rejects() {
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &sv_ext())).is_none());
+    }
+
+    #[test]
+    fn sh13_wrong_supported_versions_rejects() {
+        for v in [[0x03u8, 0x03], [0x03, 0x05], [0x00, 0x00], [0x7F, 0x1C]] {
+            let mut e = ext(43, &v);
+            e.extend_from_slice(&ks_ext());
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+        }
+    }
+
+    #[test]
+    fn sh13_supported_versions_bad_length_rejects() {
+        for data in [
+            &[][..],
+            &[0x03][..],
+            &[0x03, 0x04, 0x03][..],
+            &[0x00, 0x02, 0x03, 0x04][..],
+        ] {
+            let mut e = ext(43, data);
+            e.extend_from_slice(&ks_ext());
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+        }
+    }
+
+    #[test]
+    fn sh13_duplicate_extensions_reject() {
+        let mut e = sv_ext();
+        e.extend_from_slice(&sv_ext());
+        e.extend_from_slice(&ks_ext());
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        e.extend_from_slice(&ks_ext());
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+
+        // Duplicate of an extension we otherwise ignore.
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        e.extend_from_slice(&ext(0x1234, &[1]));
+        e.extend_from_slice(&ext(0x1234, &[2]));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+
+        // Duplicates in a TLS 1.2-style hello too.
+        let mut e = ext(0xFF01, &[0]);
+        e.extend_from_slice(&ext(0xFF01, &[0]));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x009C, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_unsolicited_extensions_reject() {
+        // RFC 8446 §4.2: TLS 1.3 ServerHello allows ONLY supported_versions (43) + key_share (51).
+        for bad_ext in [
+            ext(0x0A0A, &[1, 2, 3]),
+            ext(0x0000, &[]),        // server_name belongs in EncryptedExtensions, not SH
+            ext(0x002C, &[0, 1, 9]), // cookie belongs in HRR only
+            ext(0x0010, &[0]),       // ALPN belongs in EE
+        ] {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ks_ext());
+            e.extend_from_slice(&bad_ext);
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+        }
+        // Unsolicited extension before supported_versions must also reject.
+        let mut e = ext(0x0A0A, &[1, 2, 3]);
+        e.extend_from_slice(&sv_ext());
+        e.extend_from_slice(&ks_ext());
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_hrr_cookie_allowed_other_extensions_reject() {
+        // HRR allows supported_versions (43), key_share (51), and cookie (44).
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &[0x00, 0x1D]));
+        e.extend_from_slice(&ext(44, &[0x00, 0x04, 1, 2, 3, 4]));
+        let o = parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &e)).expect("hrr with cookie");
+        assert_eq!(o.is_hrr, 1);
+
+        // Empty or length-mismatched cookie in HRR must reject.
+        for bad_cookie in [&[][..], &[0x00, 0x00][..], &[0x00, 0x05, 1, 2][..]] {
+            let mut bad = sv_ext();
+            bad.extend_from_slice(&ext(44, bad_cookie));
+            assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &bad)).is_none());
+        }
+
+        // Unsolicited extension in HRR must reject.
+        let mut bad = sv_ext();
+        bad.extend_from_slice(&ext(51, &[0x00, 0x1D]));
+        bad.extend_from_slice(&ext(0x0000, &[]));
+        assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &bad)).is_none());
+    }
+
+    #[test]
+    fn sh13_tls12_rejects_key_share_and_excess_extensions() {
+        // TLS 1.2 hello (no supported_versions) must not carry key_share.
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x009C, &ks_ext())).is_none());
+        // 64 unique TLS 1.2 extensions are accepted; 65 hit MAX_EXTENSIONS cap.
+        let mut ok_exts = Vec::new();
+        for ty in 0x1000u16..(0x1000u16 + MAX_EXTENSIONS as u16) {
+            ok_exts.extend_from_slice(&ext(ty, &[]));
+        }
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x009C, &ok_exts)).is_some());
+        ok_exts.extend_from_slice(&ext(0x2000, &[]));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x009C, &ok_exts)).is_none());
+    }
+
+    #[test]
+    fn sh13_trailing_bytes_reject() {
+        let mut b = valid_sh13();
+        b.push(0x00);
+        assert!(parse_sh13(&b).is_none());
+        let mut b = valid_sh13();
+        b.extend_from_slice(&[0u8; 8]);
+        assert!(parse_sh13(&b).is_none());
+    }
+
+    #[test]
+    fn sh13_extension_list_length_overflow_rejects() {
+        let mut b = valid_sh13();
+        let off = 2 + 32 + 1 + 2 + 1;
+        b[off] = 0xFF;
+        b[off + 1] = 0xFF;
+        assert!(parse_sh13(&b).is_none());
+        // One byte too long / too short.
+        let mut b = valid_sh13();
+        b[off + 1] = b[off + 1].wrapping_add(1);
+        assert!(parse_sh13(&b).is_none());
+        let mut b = valid_sh13();
+        b[off + 1] = b[off + 1].wrapping_sub(1);
+        assert!(parse_sh13(&b).is_none());
+    }
+
+    #[test]
+    fn sh13_extension_data_length_overflow_rejects() {
+        let mut e = vec![0x00, 0x2B, 0xFF, 0xFF, 0x03, 0x04];
+        e.extend_from_slice(&ks_ext());
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none());
+    }
+
+    #[test]
+    fn sh13_dangling_extension_header_rejects() {
+        // 1-3 stray bytes after the last whole extension.
+        for n in 1..4usize {
+            let mut e = sv_ext();
+            e.extend_from_slice(&ks_ext());
+            e.extend_from_slice(&vec![0u8; n]);
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).is_none(), "stray {n}");
+        }
+    }
+
+    #[test]
+    fn sh13_bad_legacy_version_rejects() {
+        for v in [[0x03u8, 0x04], [0x03, 0x02], [0x03, 0x01], [0x00, 0x00]] {
+            let mut b = valid_sh13();
+            b[0] = v[0];
+            b[1] = v[1];
+            assert!(parse_sh13(&b).is_none());
+        }
+    }
+
+    #[test]
+    fn sh13_bad_compression_rejects() {
+        let mut b = valid_sh13();
+        b[37] = 0x01;
+        assert!(parse_sh13(&b).is_none());
+    }
+
+    #[test]
+    fn sh13_session_id_handling() {
+        let sid = [0x11u8; 32];
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        let o = parse_sh13(&sh13(rnd(), &sid, 0x1301, &e)).expect("sid 32");
+        assert_eq!(o.session_id_len, 32);
+        assert_eq!(o.session_id, sid);
+
+        let o = parse_sh13(&sh13(rnd(), &sid[..5], 0x1301, &e)).expect("sid 5");
+        assert_eq!(o.session_id_len, 5);
+        assert_eq!(&o.session_id[..5], &sid[..5]);
+        assert_eq!(&o.session_id[5..], &[0u8; 27][..]);
+
+        // 33-byte session id is out of range.
+        assert!(parse_sh13(&sh13(rnd(), &[0x22u8; 33], 0x1301, &e)).is_none());
+        // Declared session id longer than the body.
+        let mut b = valid_sh13();
+        b[34] = 0xFF;
+        assert!(parse_sh13(&b).is_none());
+    }
+
+    #[test]
+    fn sh13_null_args_reject_and_failure_leaves_out_untouched() {
+        let b = valid_sh13();
+        let mut out = DuetosTls13ServerHello::default();
+        assert!(!unsafe { duetos_tls13_parse_server_hello(b.as_ptr(), b.len() as u32, ptr::null_mut()) });
+        assert!(!unsafe { duetos_tls13_parse_server_hello(ptr::null(), b.len() as u32, &mut out) });
+        assert!(!unsafe { duetos_tls13_parse_server_hello(ptr::null(), 0, &mut out) });
+        let mut bad = b.clone();
+        bad[0] = 0x04;
+        out.cipher = 0xBEEF;
+        assert!(!unsafe { duetos_tls13_parse_server_hello(bad.as_ptr(), bad.len() as u32, &mut out) });
+        assert_eq!(out.cipher, 0xBEEF);
+    }
+
+    #[test]
+    fn sh13_struct_layout_matches_c_header() {
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, legacy_version), 32);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, key_share), 40);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_key_share), 72);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, session_id), 75);
+        assert_eq!(core::mem::size_of::<DuetosTls13ServerHello>(), 108);
+    }
+
+    // -- EncryptedExtensions --
+
+    fn ee_body(list: &[u8]) -> Vec<u8> {
+        let mut b = vec![(list.len() >> 8) as u8, list.len() as u8];
+        b.extend_from_slice(list);
+        b
+    }
+
+    fn parse_ee(b: &[u8]) -> bool {
+        unsafe {
+            duetos_tls13_parse_encrypted_extensions(b.as_ptr(), b.len() as u32, EE_SERVER_NAME | EE_SUPPORTED_GROUPS)
+        }
+    }
+
+    fn parse_ee_mask(b: &[u8], mask: u32) -> bool {
+        unsafe { duetos_tls13_parse_encrypted_extensions(b.as_ptr(), b.len() as u32, mask) }
+    }
+
+    #[test]
+    fn ee_empty_list_ok() {
+        assert!(parse_ee(&[0x00, 0x00]));
+        assert!(parse_ee_mask(&[0x00, 0x00], 0));
+    }
+
+    #[test]
+    fn ee_with_allowed_extensions_ok() {
+        let mut l = ext(0x000A, &[0x00, 0x02, 0x00, 0x1D]);
+        l.extend_from_slice(&ext(0x0000, &[]));
+        assert!(parse_ee(&ee_body(&l)));
+
+        // record_size_limit accepted only when EE_RECORD_SIZE_LIMIT is set.
+        l.extend_from_slice(&ext(0x001C, &[0x40, 0x01]));
+        assert!(!parse_ee(&ee_body(&l)));
+        assert!(parse_ee_mask(&ee_body(&l), EE_ALL_KNOWN));
+    }
+
+    #[test]
+    fn ee_unsolicited_or_malformed_extensions_reject() {
+        // ALPN (0x0010), supported_versions (0x002B), key_share (0x0033), unknown (0x1234)
+        for bad in [
+            ext(0x0010, &[0x00, 0x03, 0x02, b'h', b'2']),
+            ext(0x002B, &[0x03, 0x04]),
+            ext(0x0033, &[0x00, 0x1D]),
+            ext(0x1234, &[0x01]),
+        ] {
+            assert!(!parse_ee_mask(&ee_body(&bad), EE_ALL_KNOWN));
+        }
+        // server_name rejected if not offered (mask == 0) or if data is non-empty.
+        assert!(!parse_ee_mask(&ee_body(&ext(0x0000, &[])), 0));
+        assert!(!parse_ee(&ee_body(&ext(0x0000, &[0x00]))));
+        // supported_groups rejected if not offered or if malformed.
+        assert!(!parse_ee_mask(
+            &ee_body(&ext(0x000A, &[0x00, 0x02, 0x00, 0x1D])),
+            EE_SERVER_NAME
+        ));
+        assert!(!parse_ee(&ee_body(&ext(0x000A, &[0x00, 0x00])))); // empty list
+        assert!(!parse_ee(&ee_body(&ext(0x000A, &[0x00, 0x03, 0x00, 0x1D, 0x00])))); // odd length
+                                                                                     // record_size_limit < 64 or wrong length rejected.
+        assert!(!parse_ee_mask(&ee_body(&ext(0x001C, &[0x00, 0x3F])), EE_ALL_KNOWN));
+        assert!(!parse_ee_mask(&ee_body(&ext(0x001C, &[0x40])), EE_ALL_KNOWN));
+        // Unknown bit in allowed_mask fails closed.
+        assert!(!parse_ee_mask(&[0x00, 0x00], 0x80));
+    }
+
+    #[test]
+    fn ee_truncated_every_prefix_rejects() {
+        let mut l = ext(0x000A, &[0x00, 0x02, 0x00, 0x1D]);
+        l.extend_from_slice(&ext(0x0000, &[]));
+        let full = ee_body(&l);
+        assert!(parse_ee(&full));
+        for p in 0..full.len() {
+            assert!(!parse_ee(&full[..p]), "prefix {p}");
+        }
+    }
+
+    #[test]
+    fn ee_trailing_bytes_reject() {
+        let mut b = ee_body(&ext(0x0000, &[]));
+        b.push(0);
+        assert!(!parse_ee(&b));
+        assert!(!parse_ee(&[0x00, 0x00, 0x00]));
+    }
+
+    #[test]
+    fn ee_duplicate_extensions_reject() {
+        let mut l = ext(0x0000, &[]);
+        l.extend_from_slice(&ext(0x0000, &[]));
+        assert!(!parse_ee(&ee_body(&l)));
+    }
+
+    #[test]
+    fn ee_length_overflow_rejects() {
+        assert!(!parse_ee(&[0xFF, 0xFF, 0x00, 0x00]));
+        // Extension data length overruns the list.
+        assert!(!parse_ee(&ee_body(&[0x00, 0x00, 0xFF, 0xFF, 0x00])));
+        // Dangling partial extension header.
+        assert!(!parse_ee(&ee_body(&[0x00, 0x00, 0x00])));
+        assert!(!parse_ee(&ee_body(&[0x00, 0x00, 0x00, 0x01])));
+    }
+
+    #[test]
+    fn ee_null_and_empty_reject() {
+        assert!(!unsafe { duetos_tls13_parse_encrypted_extensions(ptr::null(), 2, EE_ALL_KNOWN) });
+        assert!(!unsafe { duetos_tls13_parse_encrypted_extensions(ptr::null(), 0, EE_ALL_KNOWN) });
+        assert!(!parse_ee(&[]));
+    }
+
+    // -- Certificate --
+
+    fn u24(n: usize) -> [u8; 3] {
+        [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+    }
+
+    fn cert_entry(cert: &[u8], exts: &[u8]) -> Vec<u8> {
+        let mut v = u24(cert.len()).to_vec();
+        v.extend_from_slice(cert);
+        v.extend_from_slice(&[(exts.len() >> 8) as u8, exts.len() as u8]);
+        v.extend_from_slice(exts);
+        v
+    }
+
+    fn cert_body(ctx: &[u8], entries: &[Vec<u8>]) -> Vec<u8> {
+        let list: Vec<u8> = entries.iter().flatten().copied().collect();
+        let mut b = vec![ctx.len() as u8];
+        b.extend_from_slice(ctx);
+        b.extend_from_slice(&u24(list.len()));
+        b.extend_from_slice(&list);
+        b
+    }
+
+    fn parse_cert(b: &[u8]) -> Option<DuetosTls13Certificate> {
+        let mut out = DuetosTls13Certificate::default();
+        let ok = unsafe { duetos_tls13_parse_certificate(b.as_ptr(), b.len() as u32, &mut out) };
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn cert13_single_leaf_ok() {
+        let leaf = [0x30u8, 0x03, 1, 2, 3];
+        let body = cert_body(&[], &[cert_entry(&leaf, &[])]);
+        let o = parse_cert(&body).expect("leaf");
+        assert_eq!(o.leaf_len, 5);
+        assert_eq!(o.leaf, unsafe { body.as_ptr().add(1 + 3 + 3) });
+        assert_eq!(unsafe { slice::from_raw_parts(o.leaf, 5) }, &leaf);
+        assert_eq!(o.inter_count, 0);
+    }
+
+    #[test]
+    fn cert13_leaf_and_intermediates_ok() {
+        let certs: Vec<Vec<u8>> = (0..3u8).map(|i| vec![0x30, i, i, i, i + 1]).collect();
+        let entries: Vec<Vec<u8>> = certs.iter().map(|c| cert_entry(c, &[])).collect();
+        let body = cert_body(&[], &entries);
+        let o = parse_cert(&body).expect("chain of 3");
+        assert_eq!(o.leaf_len as usize, certs[0].len());
+        assert_eq!(o.inter_count, 2);
+        for i in 0..2 {
+            assert_eq!(o.inter_len[i] as usize, certs[i + 1].len());
+            assert_eq!(
+                unsafe { slice::from_raw_parts(o.inter[i], o.inter_len[i] as usize) },
+                &certs[i + 1][..]
+            );
+        }
+        assert!(o.inter[2].is_null());
+    }
+
+    #[test]
+    fn cert13_ten_certs_drops_beyond_eight_intermediates() {
+        let certs: Vec<Vec<u8>> = (0..10u8).map(|i| vec![0x30, 0x01, i]).collect();
+        let entries: Vec<Vec<u8>> = certs.iter().map(|c| cert_entry(c, &[])).collect();
+        let body = cert_body(&[], &entries);
+        let o = parse_cert(&body).expect("chain of 10");
+        assert_eq!(o.inter_count, 8);
+        assert_eq!(unsafe { *o.leaf.add(2) }, 0);
+        for i in 0..8 {
+            assert_eq!(unsafe { *o.inter[i].add(2) } as usize, i + 1);
+        }
+    }
+
+    #[test]
+    fn cert13_extra_certs_still_framing_checked() {
+        // The 10th entry is dropped but a malformed one must still fail.
+        let certs: Vec<Vec<u8>> = (0..9u8).map(|i| vec![0x30, 0x01, i]).collect();
+        let mut entries: Vec<Vec<u8>> = certs.iter().map(|c| cert_entry(c, &[])).collect();
+        entries.push(cert_entry(&[0x30, 0x01, 9], &[0x00, 0x01]));
+        assert!(parse_cert(&cert_body(&[], &entries)).is_none());
+    }
+
+    #[test]
+    fn cert13_nonzero_context_rejects() {
+        let body = cert_body(&[0xAA], &[cert_entry(&[1, 2, 3], &[])]);
+        assert!(parse_cert(&body).is_none());
+    }
+
+    #[test]
+    fn cert13_truncated_every_prefix_rejects() {
+        let body = cert_body(&[], &[cert_entry(&[9, 8, 7, 6], &[]), cert_entry(&[5, 5], &[])]);
+        assert!(parse_cert(&body).is_some());
+        for p in 0..body.len() {
+            assert!(parse_cert(&body[..p]).is_none(), "prefix {p}");
+        }
+    }
+
+    #[test]
+    fn cert13_list_length_mismatch_rejects() {
+        let good = cert_body(&[], &[cert_entry(&[1, 2, 3], &[])]);
+        // Too long.
+        let mut b = good.clone();
+        b[3] = b[3].wrapping_add(1);
+        assert!(parse_cert(&b).is_none());
+        // Too short (leaves trailing bytes outside the list).
+        let mut b = good.clone();
+        b[3] = b[3].wrapping_sub(1);
+        assert!(parse_cert(&b).is_none());
+        // Trailing byte after an exact list.
+        let mut b = good.clone();
+        b.push(0);
+        assert!(parse_cert(&b).is_none());
+    }
+
+    #[test]
+    fn cert13_u24_overflow_lengths_reject() {
+        // list_len = 0xFFFFFF.
+        assert!(parse_cert(&[0x00, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x05]).is_none());
+        // cert_len = 0xFFFFFF inside a tiny list.
+        let mut b = vec![0x00, 0x00, 0x00, 0x08, 0xFF, 0xFF, 0xFF];
+        b.extend_from_slice(&[0x00; 5]);
+        assert!(parse_cert(&b).is_none());
+        // cert_len one past the list.
+        let mut body = cert_body(&[], &[cert_entry(&[1, 2, 3], &[])]);
+        body[6] = 4;
+        assert!(parse_cert(&body).is_none());
+    }
+
+    #[test]
+    fn cert13_zero_length_cert_rejects() {
+        assert!(parse_cert(&cert_body(&[], &[cert_entry(&[], &[])])).is_none());
+        let entries = [cert_entry(&[1, 2], &[]), cert_entry(&[], &[])];
+        assert!(parse_cert(&cert_body(&[], &entries)).is_none());
+    }
+
+    #[test]
+    fn cert13_empty_list_rejects() {
+        assert!(parse_cert(&[0x00, 0x00, 0x00, 0x00]).is_none());
+        assert!(parse_cert(&[]).is_none());
+        assert!(parse_cert(&[0x00]).is_none());
+    }
+
+    #[test]
+    fn cert13_entry_extensions_rejected() {
+        // RFC 8446 §4.2: we never offer CertificateEntry extensions, so ANY
+        // non-empty extension list in a CertificateEntry must be rejected.
+        let exts = ext(0x0005, &[1, 2, 3]);
+        assert!(parse_cert(&cert_body(&[], &[cert_entry(&[1, 2, 3], &exts)])).is_none());
+        assert!(parse_cert(&cert_body(&[], &[cert_entry(&[1, 2, 3], &ext(0x0012, &[]))])).is_none());
+        // Malformed / overflowing extension lengths also reject.
+        let bad = [0x00, 0x05, 0x00, 0x09, 0x01];
+        assert!(parse_cert(&cert_body(&[], &[cert_entry(&[1, 2, 3], &bad)])).is_none());
+        assert!(parse_cert(&cert_body(&[], &[cert_entry(&[1, 2, 3], &[0x00, 0x05])])).is_none());
+        let mut body = cert_body(&[], &[cert_entry(&[1, 2, 3], &[])]);
+        let n = body.len();
+        body[n - 1] = 0x10;
+        assert!(parse_cert(&body).is_none());
+        // Even on an intermediate entry beyond index 0.
+        let entries = [cert_entry(&[1, 2, 3], &[]), cert_entry(&[4, 5], &exts)];
+        assert!(parse_cert(&cert_body(&[], &entries)).is_none());
+    }
+
+    #[test]
+    fn cert13_null_args_reject() {
+        let body = cert_body(&[], &[cert_entry(&[1, 2, 3], &[])]);
+        let mut out = DuetosTls13Certificate::default();
+        assert!(!unsafe { duetos_tls13_parse_certificate(body.as_ptr(), body.len() as u32, ptr::null_mut()) });
+        assert!(!unsafe { duetos_tls13_parse_certificate(ptr::null(), body.len() as u32, &mut out) });
+        assert!(out.leaf.is_null());
+    }
+
+    // -- CertificateVerify --
+
+    fn cv_body(alg: u16, sig: &[u8]) -> Vec<u8> {
+        let mut b = vec![(alg >> 8) as u8, alg as u8, (sig.len() >> 8) as u8, sig.len() as u8];
+        b.extend_from_slice(sig);
+        b
+    }
+
+    fn parse_cv(b: &[u8]) -> Option<(u16, usize, u32)> {
+        let mut alg = 0u16;
+        let mut sig: *const u8 = ptr::null();
+        let mut sig_len = 0u32;
+        let ok =
+            unsafe { duetos_tls13_parse_cert_verify(b.as_ptr(), b.len() as u32, &mut alg, &mut sig, &mut sig_len) };
+        ok.then(|| (alg, sig as usize - b.as_ptr() as usize, sig_len))
+    }
+
+    #[test]
+    fn cv_exact_ok() {
+        let b = cv_body(0x0804, &[0xAB; 64]);
+        assert_eq!(parse_cv(&b), Some((0x0804, 4, 64)));
+    }
+
+    #[test]
+    fn cv_max_signature_ok() {
+        let b = cv_body(0x0403, &vec![1u8; 0xFFFF]);
+        assert_eq!(parse_cv(&b), Some((0x0403, 4, 0xFFFF)));
+    }
+
+    #[test]
+    fn cv_short_and_long_reject() {
+        let b = cv_body(0x0804, &[0xAB; 64]);
+        for p in 0..b.len() {
+            assert!(parse_cv(&b[..p]).is_none(), "prefix {p}");
+        }
+        let mut long = b.clone();
+        long.push(0);
+        assert!(parse_cv(&long).is_none());
+    }
+
+    #[test]
+    fn cv_zero_sig_len_rejects() {
+        assert!(parse_cv(&cv_body(0x0804, &[])).is_none());
+    }
+
+    #[test]
+    fn cv_length_overflow_rejects() {
+        assert!(parse_cv(&[0x08, 0x04, 0xFF, 0xFF, 0x00]).is_none());
+    }
+
+    #[test]
+    fn cv_null_args_reject_and_out_untouched_on_failure() {
+        let b = cv_body(0x0804, &[1, 2, 3]);
+        let mut alg = 0x1111u16;
+        let mut sig: *const u8 = ptr::null();
+        let mut sig_len = 0u32;
+        assert!(!unsafe {
+            duetos_tls13_parse_cert_verify(b.as_ptr(), b.len() as u32, ptr::null_mut(), &mut sig, &mut sig_len)
+        });
+        assert!(!unsafe {
+            duetos_tls13_parse_cert_verify(b.as_ptr(), b.len() as u32, &mut alg, ptr::null_mut(), &mut sig_len)
+        });
+        assert!(!unsafe {
+            duetos_tls13_parse_cert_verify(b.as_ptr(), b.len() as u32, &mut alg, &mut sig, ptr::null_mut())
+        });
+        assert!(!unsafe { duetos_tls13_parse_cert_verify(ptr::null(), 4, &mut alg, &mut sig, &mut sig_len) });
+        assert!(!unsafe { duetos_tls13_parse_cert_verify(b.as_ptr(), 3, &mut alg, &mut sig, &mut sig_len) });
+        assert_eq!(alg, 0x1111);
+        assert!(sig.is_null());
+        assert_eq!(sig_len, 0);
+    }
+
+    // -- inner plaintext --
+
+    fn strip(b: &[u8]) -> Option<(u8, u32)> {
+        let mut ct = 0u8;
+        let mut n = 0u32;
+        let ok = unsafe { duetos_tls13_strip_inner_plaintext(b.as_ptr(), b.len() as u32, &mut ct, &mut n) };
+        ok.then_some((ct, n))
+    }
+
+    #[test]
+    fn strip_no_padding() {
+        assert_eq!(strip(&[b'a', b'b', b'c', 0x17]), Some((0x17, 3)));
+    }
+
+    #[test]
+    fn strip_with_padding() {
+        assert_eq!(strip(&[b'a', b'b', 0x16, 0, 0, 0, 0]), Some((0x16, 2)));
+    }
+
+    #[test]
+    fn strip_zero_bytes_inside_payload_preserved() {
+        assert_eq!(strip(&[0, 1, 0, 0, 2, 0x17, 0, 0]), Some((0x17, 5)));
+    }
+
+    #[test]
+    fn strip_content_type_only() {
+        assert_eq!(strip(&[0x15]), Some((0x15, 0)));
+        assert_eq!(strip(&[0x15, 0, 0]), Some((0x15, 0)));
+    }
+
+    #[test]
+    fn strip_all_zero_rejects() {
+        assert_eq!(strip(&[0]), None);
+        assert_eq!(strip(&[0u8; 64]), None);
+    }
+
+    #[test]
+    fn strip_empty_and_null_reject() {
+        assert_eq!(strip(&[]), None);
+        let mut ct = 0u8;
+        let mut n = 0u32;
+        assert!(!unsafe { duetos_tls13_strip_inner_plaintext(ptr::null(), 4, &mut ct, &mut n) });
+        let b = [1u8];
+        assert!(!unsafe { duetos_tls13_strip_inner_plaintext(b.as_ptr(), 1, ptr::null_mut(), &mut n) });
+        assert!(!unsafe { duetos_tls13_strip_inner_plaintext(b.as_ptr(), 1, &mut ct, ptr::null_mut()) });
+    }
+
+    #[test]
+    fn strip_failure_leaves_out_untouched() {
+        let mut ct = 0x55u8;
+        let mut n = 0x99u32;
+        let z = [0u8; 4];
+        assert!(!unsafe { duetos_tls13_strip_inner_plaintext(z.as_ptr(), 4, &mut ct, &mut n) });
+        assert_eq!((ct, n), (0x55, 0x99));
     }
 }

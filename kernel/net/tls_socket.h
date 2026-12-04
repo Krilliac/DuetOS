@@ -1,6 +1,7 @@
 #pragma once
 
 #include "net/tls.h"
+#include "net/tls13.h"
 #include "util/types.h"
 
 /*
@@ -8,11 +9,15 @@
  * bytes actually flow).
  *
  * kernel/net/tls.h provides a COMPLETE but pure-functional TLS 1.2
- * client state machine: it tells the caller which bytes to send and
- * consumes the bytes the server sent, but it never touches a socket.
- * This module is the missing I/O loop: it drives a tls::Connection
- * to Established over a caller-supplied byte transport, then exposes
- * a simple send / recv / close surface for application data.
+ * client state machine, and kernel/net/tls13.h a TLS 1.3 (RFC 8446)
+ * one: they tell the caller which bytes to send and consume the bytes
+ * the server sent, but never touch a socket. This module is the
+ * missing I/O loop: it offers TLS 1.3 and TLS 1.2 in ONE ClientHello,
+ * looks at the server's ServerHello, and drives whichever protocol the
+ * server picked (TLS 1.2 RSA key exchange stays the fallback, with the
+ * RFC 8446 §4.1.3 downgrade sentinel checked) to Established over a
+ * caller-supplied byte transport, then exposes a simple send / recv /
+ * close surface for application data.
  *
  * The transport is abstracted (TlsTransport) so the SAME driver runs
  * over:
@@ -24,8 +29,8 @@
  * server Certificate message (leaf + intermediates) and hands it to a
  * decoupled verifier hook (CertVerifyFn) so the x509 chain-validation
  * module can be wired in without this file depending on it. Until a
- * verifier is installed, a permissive default accepts any chain and
- * logs one warning — see the GAP marker in tls_socket.cpp.
+ * verifier is installed the driver FAILS CLOSED (refuses the chain) —
+ * see RunCertVerifier in tls_socket.cpp.
  *
  * Threading: TlsSocketState is caller-owned. No global mutable state
  * except the process-wide verifier hook (set once at init). Safe from
@@ -84,20 +89,47 @@ struct TlsSocketState
     Connection conn;
     TlsTransport transport;
     char hostname[256];
+    /// Negotiated protocol: kVersionTls12 / kVersionTls13 once Established, 0
+    /// before / after a failed handshake or TlsSocketClose.
+    u16 version;
+    /// Record-layer keys of an established TLS 1.3 connection (`t13.active`).
+    /// For TLS 1.3 `conn.state` is also set to Established so legacy
+    /// `ConnectionIsEstablished(&s.conn)` checks keep working, but the
+    /// TLS 1.2 key fields of `conn` are wiped and unused.
+    Tls13Session t13;
 };
 
-/// Run the full TLS 1.2 handshake over `transport` to completion:
-/// emit ClientHello (with SNI = hostname), then loop reading server
-/// records, feeding them through the connection state machine, and
-/// writing the bytes it emits, until the connection reaches
-/// Established (server Finished verified) or fails.
+/// Run the full handshake over `transport` to completion. The ClientHello
+/// offers TLS 1.3 (TLS_AES_128_GCM_SHA256 / x25519) AND TLS 1.2
+/// (TLS_RSA_WITH_AES_128_GCM_SHA256); the driver then follows the server's
+/// choice:
+///   - TLS 1.3 (supported_versions == 0x0304): encrypted EncryptedExtensions
+///     / Certificate / CertificateVerify / Finished, verified through the
+///     installed CertVerifyFn, then application keys. `pms` is unused.
+///   - TLS 1.2: the existing RSA key-exchange path, unchanged. A TLS 1.2 /
+///     1.1 ServerHello carrying the RFC 8446 §4.1.3 downgrade sentinel
+///     aborts the handshake.
+///   - HelloRetryRequest and anything else unrecognised fail closed.
+/// Emits the ClientHello (with SNI = hostname), loops reading server
+/// records and writing what the state machine emits until Established
+/// (server Finished verified) or failure.
 ///
 /// `client_random` (32 bytes) and `pms` (48 bytes, first two = 0x03
 /// 0x03) are caller-supplied CSPRNG material — same contract as
-/// ConnectionStart. Returns true on Established, false on any
-/// handshake / transport / verify failure (state ends Failed).
+/// ConnectionStart. The x25519 ephemeral key and the 32-byte
+/// legacy_session_id are drawn from the kernel CSPRNG here. Returns true
+/// on Established, false on any handshake / transport / verify failure
+/// (state ends Failed).
 bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
                         const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes]);
+
+/// As TlsSocketHandshake, but with caller-supplied (deterministic, for
+/// tests) x25519 private key and 32-byte legacy_session_id. Production
+/// callers use TlsSocketHandshake.
+bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
+                                const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                                const u8 x25519_private[kTls13X25519Bytes],
+                                const u8 session_id[kTls13MaxSessionIdBytes]);
 
 /// Encrypt + transmit one application-data payload. Only valid after
 /// a successful handshake. Returns bytes of plaintext sent (== len)
@@ -105,13 +137,18 @@ bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const 
 i64 TlsSocketSend(TlsSocketState* s, const u8* pt, u32 len);
 
 /// Read + decrypt one inbound application-data record into `buf`.
-/// Returns plaintext bytes written (>0), 0 on orderly EOF, or <0 on
-/// error. v0: one record per call (the record must fit in `cap`).
+/// Returns plaintext bytes written (>0), 0 on orderly EOF (TCP EOF or a
+/// TLS close_notify), or <0 on error. TLS 1.2: one record per call (the
+/// record must fit in `cap`). TLS 1.3: stream semantics — handshake-type
+/// records (NewSessionTicket, KeyUpdate) are consumed transparently, and a
+/// record whose plaintext exceeds `cap` is delivered across successive calls
+/// (nothing is lost; the tail is buffered inside `s`).
 i64 TlsSocketRecv(TlsSocketState* s, u8* buf, u32 cap);
 
-/// Tear the connection down. v0: marks the state machine Failed so a
-/// stale state can't be reused; the underlying transport (socket) is
-/// owned and closed by the caller.
+/// Tear the connection down: marks the state machine Failed so a stale
+/// state can't be reused and wipes every traffic secret / key (TLS 1.2
+/// master secret + write keys, TLS 1.3 traffic secrets + keys); the
+/// underlying transport (socket) is owned and closed by the caller.
 void TlsSocketClose(TlsSocketState* s);
 
 /// net::Socket-backed convenience: open a TCP socket to (ip, port),
@@ -122,9 +159,10 @@ void TlsSocketClose(TlsSocketState* s);
 /// SocketRelease it after TlsSocketClose.
 i32 TlsSocketConnect(TlsSocketState* s, const char* host, u32 ip_be, u16 port);
 
-/// Boot self-test: an in-memory loopback handshake (client driver vs.
-/// a server half built from the same tls.h primitives) plus an
-/// app-data round-trip both directions. Emits
+/// Boot self-test: the fast TLS 1.3 self-test (Tls13SelfTest), then an
+/// in-memory TLS 1.2 loopback handshake (client driver vs. a server half
+/// built from the same tls.h primitives) plus an app-data round-trip both
+/// directions. Emits "[net/tls-selftest] PASS (rfc8446 tls13)" and
 /// "[tls-socket-selftest] PASS (...)" on success.
 void TlsSocketSelfTest();
 

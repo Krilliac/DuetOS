@@ -8,16 +8,18 @@
 // Block buffers are on the stack; the only heap allocation is the
 // CRC table (<= 32 × 4 KiB), allocated fallibly in `Fs::open`.
 
+use alloc::vec::Vec;
+
 use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
-    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, CRC_TABLE_LBA,
-    DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID, MAGIC, MAX_CRC_TABLE_BLOCKS, MAX_INLINE_EXTENTS,
-    MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED,
-    NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES, SUPERBLOCK_LBA,
-    SYMLINK_TARGET_MAX, VERSION,
+    DiskLayout, Extent, IndirectExtentBlock, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK,
+    CRC_TABLE_LBA, DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID, MAGIC, MAX_CRC_TABLE_BLOCKS,
+    MAX_INLINE_EXTENTS, MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK,
+    NODE_KIND_UNUSED, NODE_SIZE, NODE_TABLE_BLOCKS, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_PRESENT_YES,
+    SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, VERSION,
 };
 use crate::journal;
 
@@ -115,13 +117,23 @@ pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     pub(crate) next_txn_id: u32,
 }
 
-fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
+pub(crate) fn extent_is_valid(extent: Extent, data_lba: u32, total_blocks: u32) -> bool {
     extent.blocks != 0
         && extent.block >= data_lba
         && extent
             .block
             .checked_add(extent.blocks)
             .is_some_and(|end| end <= total_blocks)
+}
+
+fn extent_covers_lba(extent: Extent, lba: u32) -> bool {
+    lba >= extent.block && lba < extent.block.saturating_add(extent.blocks)
+}
+
+fn extents_overlap(a: Extent, b: Extent) -> bool {
+    let a_end = a.block.saturating_add(a.blocks);
+    let b_end = b.block.saturating_add(b.blocks);
+    a.block < b_end && b.block < a_end
 }
 
 fn node_semantics_are_valid(
@@ -152,7 +164,8 @@ fn node_semantics_are_valid(
                 .iter()
                 .all(|extent| extent.block == 0 && extent.blocks == 0)
             && node.xattr_extent.block == 0
-            && node.xattr_extent.blocks == 0;
+            && node.xattr_extent.blocks == 0
+            && node.indirect_extent_block == 0;
     }
 
     if !matches!(node.kind, NODE_KIND_FILE | NODE_KIND_DIR | NODE_KIND_SYMLINK)
@@ -161,6 +174,7 @@ fn node_semantics_are_valid(
         || (id == root_node && node.kind != NODE_KIND_DIR)
         || (id != root_node && node.name_len == 0)
         || (node.kind != NODE_KIND_DIR && node.child_count != 0)
+        || (node.kind != NODE_KIND_FILE && node.indirect_extent_block != 0)
     {
         return false;
     }
@@ -170,17 +184,51 @@ fn node_semantics_are_valid(
         return false;
     }
 
-    let mut capacity_bytes = 0u64;
-    for extent in &node.extents[..node.extent_count as usize] {
-        if !extent_is_valid(*extent, data_lba, total_blocks) {
+    let xattr_lba = if node.xattr_extent.blocks == 0 {
+        if node.xattr_extent.block != 0 {
             return false;
+        }
+        None
+    } else if node.xattr_extent.blocks == 1 && extent_is_valid(node.xattr_extent, data_lba, total_blocks) {
+        Some(node.xattr_extent.block)
+    } else {
+        return false;
+    };
+
+    if node.indirect_extent_block != 0
+        && (node.extent_count as usize != MAX_INLINE_EXTENTS
+            || node.indirect_extent_block < data_lba
+            || node.indirect_extent_block >= total_blocks
+            || xattr_lba == Some(node.indirect_extent_block))
+    {
+        return false;
+    }
+
+    let inline_n = node.extent_count as usize;
+    let mut capacity_bytes = 0u64;
+    for i in 0..inline_n {
+        let extent = node.extents[i];
+        if !extent_is_valid(extent, data_lba, total_blocks) {
+            return false;
+        }
+        if node.indirect_extent_block != 0 && extent_covers_lba(extent, node.indirect_extent_block) {
+            return false;
+        }
+        if xattr_lba.is_some_and(|xl| extent_covers_lba(extent, xl)) {
+            return false;
+        }
+        for prev in &node.extents[..i] {
+            if extents_overlap(*prev, extent) {
+                return false;
+            }
         }
         capacity_bytes = match capacity_bytes.checked_add((extent.blocks as u64) * (BLOCK_SIZE as u64)) {
             Some(capacity) => capacity,
             None => return false,
         };
     }
-    if node.size_bytes as u64 > capacity_bytes {
+
+    if node.indirect_extent_block == 0 && (node.size_bytes as u64) > capacity_bytes {
         return false;
     }
 
@@ -193,11 +241,7 @@ fn node_semantics_are_valid(
         return false;
     }
 
-    if node.xattr_extent.blocks == 0 {
-        node.xattr_extent.block == 0
-    } else {
-        node.xattr_extent.blocks == 1 && extent_is_valid(node.xattr_extent, data_lba, total_blocks)
-    }
+    true
 }
 
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
@@ -356,6 +400,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub(crate) fn commit_node_and_bitmap(&mut self, id: u32, node: &Node) -> FsResult<()> {
         let res = self.commit_node_and_bitmap_inner(id, node);
         if res.is_err() {
+            // Replay any committed-but-unapplied journal transaction first so
+            // the reloaded bitmap and CRC table match the post-commit disk
+            // state rather than a partially applied transaction.
+            if !self.dev.is_read_only() {
+                if let Ok(next) = journal::replay(self.dev, &self.layout) {
+                    self.next_txn_id = next;
+                }
+            }
             // Reload on-disk bitmap and CRC table in place so a failed commit
             // never leaves live `Fs` with uncommitted bitmap frees or dirty
             // CRC entries that a later mutation could act on or flush.
@@ -451,8 +503,10 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     }
 
     /// Restore in-memory CRC entries for every LBA in `runs` back to the
-    /// on-disk CRC table values and clear the dirty mask (allocation-free).
-    pub(crate) fn rollback_crc_for_runs(&mut self, runs: &[Extent]) {
+    /// on-disk CRC table values (allocation-free). Returns `true` iff every
+    /// CRC-table block read succeeded; caller marks the CRC table clean only
+    /// after all rollbacks succeed.
+    pub(crate) fn rollback_crc_for_runs(&mut self, runs: &[Extent]) -> bool {
         let mut cached_idx: Option<u32> = None;
         let mut blk = [0u8; BLOCK_SIZE];
         for ext in runs {
@@ -464,7 +518,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 }
                 if cached_idx != Some(idx) {
                     if self.dev.read_block(CRC_TABLE_LBA + idx, &mut blk).is_err() {
-                        return;
+                        return false;
                     }
                     cached_idx = Some(idx);
                 }
@@ -473,7 +527,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                 self.crc_table.set(lba, orig);
             }
         }
-        self.crc_table.mark_clean();
+        true
     }
 
     /// Read the active snapshot's pinned-block bitmap if a snapshot is present.
@@ -550,21 +604,171 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         Ok(())
     }
 
-    pub(crate) fn free_node_extents(&mut self, node: &Node) -> FsResult<()> {
-        let n = (node.extent_count as usize).min(MAX_INLINE_EXTENTS);
-        for i in 0..n {
-            let e = node.extents[i];
-            if e.blocks > 0 && e.block != 0 {
-                self.free_run(e.block, e.blocks)?;
+    /// Load the full validated extent list (inline + optional indirect block)
+    /// for `node`. Rejects self-referencing indirect/xattr blocks, overlapping
+    /// extents, and total allocated blocks exceeding the volume data region.
+    /// Allocates fallibly on the kernel heap (at most `MAX_TOTAL_EXTENTS = 518`
+    /// entries).
+    pub(crate) fn load_node_extents(&self, node: &Node) -> FsResult<Vec<Extent>> {
+        let inline_n = node.extent_count as usize;
+        if inline_n > MAX_INLINE_EXTENTS {
+            return Err(FsError::Corrupt);
+        }
+        let max_data_blocks = self.sb.total_blocks.saturating_sub(self.sb.data_lba);
+        let xattr_lba = if node.xattr_extent.blocks == 0 {
+            if node.xattr_extent.block != 0 {
+                return Err(FsError::Corrupt);
+            }
+            None
+        } else if node.xattr_extent.blocks == 1
+            && extent_is_valid(node.xattr_extent, self.sb.data_lba, self.sb.total_blocks)
+        {
+            Some(node.xattr_extent.block)
+        } else {
+            return Err(FsError::Corrupt);
+        };
+
+        if node.indirect_extent_block == 0 {
+            let mut exts = Vec::new();
+            exts.try_reserve_exact(inline_n).map_err(|_| FsError::Io)?;
+            let mut total_blocks = 0u32;
+            let mut capacity_bytes = 0u64;
+            for i in 0..inline_n {
+                let e = node.extents[i];
+                if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                    || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+                {
+                    return Err(FsError::Corrupt);
+                }
+                for prev in &node.extents[..i] {
+                    if extents_overlap(*prev, e) {
+                        return Err(FsError::Corrupt);
+                    }
+                }
+                total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+                if total_blocks > max_data_blocks {
+                    return Err(FsError::Corrupt);
+                }
+                capacity_bytes = capacity_bytes
+                    .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                    .ok_or(FsError::Corrupt)?;
+                exts.push(e);
+            }
+            if (node.size_bytes as u64) > capacity_bytes {
+                return Err(FsError::Corrupt);
+            }
+            return Ok(exts);
+        }
+
+        if node.kind != NODE_KIND_FILE
+            || inline_n != MAX_INLINE_EXTENTS
+            || xattr_lba == Some(node.indirect_extent_block)
+        {
+            return Err(FsError::Corrupt);
+        }
+
+        let mut ib_buf = [0u8; BLOCK_SIZE];
+        self.read_data_block(node.indirect_extent_block, &mut ib_buf)?;
+        let ind_count = IndirectExtentBlock::parse_header(&ib_buf).ok_or(FsError::Corrupt)?;
+        if ind_count == 0 {
+            return Err(FsError::Corrupt);
+        }
+
+        let total_n = inline_n + (ind_count as usize);
+        let mut exts = Vec::new();
+        exts.try_reserve_exact(total_n).map_err(|_| FsError::Io)?;
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        ranges.try_reserve_exact(total_n).map_err(|_| FsError::Io)?;
+
+        let mut total_blocks = 0u32;
+        let mut capacity_bytes = 0u64;
+        for &e in &node.extents[..inline_n] {
+            if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                || extent_covers_lba(e, node.indirect_extent_block)
+                || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+            {
+                return Err(FsError::Corrupt);
+            }
+            total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+            if total_blocks > max_data_blocks {
+                return Err(FsError::Corrupt);
+            }
+            capacity_bytes = capacity_bytes
+                .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                .ok_or(FsError::Corrupt)?;
+            exts.push(e);
+            ranges.push((e.block, e.block + e.blocks));
+        }
+
+        for i in 0..(ind_count as usize) {
+            let e = IndirectExtentBlock::read_extent(&ib_buf, i);
+            if !extent_is_valid(e, self.sb.data_lba, self.sb.total_blocks)
+                || extent_covers_lba(e, node.indirect_extent_block)
+                || xattr_lba.is_some_and(|xl| extent_covers_lba(e, xl))
+            {
+                return Err(FsError::Corrupt);
+            }
+            total_blocks = total_blocks.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+            if total_blocks > max_data_blocks {
+                return Err(FsError::Corrupt);
+            }
+            capacity_bytes = capacity_bytes
+                .checked_add((e.blocks as u64) * (BLOCK_SIZE as u64))
+                .ok_or(FsError::Corrupt)?;
+            exts.push(e);
+            ranges.push((e.block, e.block + e.blocks));
+        }
+
+        if (node.size_bytes as u64) > capacity_bytes {
+            return Err(FsError::Corrupt);
+        }
+
+        ranges.sort_unstable_by_key(|&(start, _)| start);
+        for pair in ranges.windows(2) {
+            if pair[0].1 > pair[1].0 {
+                return Err(FsError::Corrupt);
             }
         }
-        // v8 — also free the per-node xattr block. The unlink path
-        // already calls this before recycling the node, so a node
-        // with xattrs released cleanly never leaks the block.
-        if node.xattr_extent.blocks > 0 && node.xattr_extent.block != 0 {
-            self.free_run(node.xattr_extent.block, node.xattr_extent.blocks)?;
+
+        Ok(exts)
+    }
+
+    /// Total allocated data blocks owned by `node` across inline + indirect
+    /// extents (excluding the indirect extent block itself and xattr block).
+    #[allow(dead_code)] // also exercised by hosted tests
+    pub(crate) fn node_total_blocks(&self, node: &Node) -> FsResult<u32> {
+        if node.indirect_extent_block == 0 {
+            return Ok(node.total_blocks());
         }
-        Ok(())
+        let exts = self.load_node_extents(node)?;
+        let mut total = 0u32;
+        for e in &exts {
+            total = total.checked_add(e.blocks).ok_or(FsError::Corrupt)?;
+        }
+        Ok(total)
+    }
+
+    /// Atomically free all data extents, any indirect extent block, and any
+    /// xattr block owned by `node`, then clear `node_id` to `Node::unused()`
+    /// through the journal. Any active snapshot bitmap still pins the freed
+    /// LBAs until restored.
+    pub(crate) fn free_node_and_extents(&mut self, node_id: u32, node: &Node, exts: &[Extent]) -> FsResult<()> {
+        self.sync()?;
+        for e in exts {
+            if e.blocks > 0 && e.block != 0 {
+                self.bitmap.free_run(e.block, e.blocks);
+            }
+        }
+        if node.indirect_extent_block != 0 {
+            self.bitmap.mark_free(node.indirect_extent_block);
+        }
+        // v8 — also free the per-node xattr block.
+        if node.xattr_extent.blocks > 0 && node.xattr_extent.block != 0 {
+            self.bitmap.free_run(node.xattr_extent.block, node.xattr_extent.blocks);
+        }
+        let mut zero = Node::unused();
+        zero.parent_id = INVALID_NODE_ID;
+        self.commit_node_and_bitmap(node_id, &zero)
     }
 
     /// Read a *data* block (LBA >= data_lba) and verify its

@@ -289,8 +289,10 @@ bool ProcessCapsGrant(Process* process, Cap cap)
 
 bool ProcessCapsGrantLease(Process* process, Cap cap, u64 deadline_ns, u64 generation)
 {
+    if (process == nullptr || ProcessGetNoNewPrivs(process))
+        return false;
     const u64 now = duetos::time::MonotonicNs();
-    return process != nullptr && AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
+    return AuthorizationGrantLease(process->authorization, cap, now, deadline_ns, generation);
 }
 
 bool ProcessCapsRevokeLease(Process* process, Cap cap, u64 expected_generation)
@@ -322,6 +324,138 @@ CapSet ProcessCapsDropMask(Process* process, u64 drop_mask)
                                      process->authorization, duetos::time::MonotonicNs(), drop_mask, &before)
                ? CapSet{before}
                : CapSetEmpty();
+}
+
+void ProcessSetNoNewPrivs(Process* process)
+{
+    if (process == nullptr)
+        return;
+
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+        process->no_new_privs = true;
+        sync::SpinLockRelease(process->security_state_lock, flags);
+    }
+
+    // Permanently lower `cap_ceiling` to the process's current durable caps
+    // so no future broker lease or elevation can exceed durable authority.
+    AuthorizationContextSnapshot snap{};
+    if (ProcessInspectAuthorization(process, &snap))
+    {
+        const u64 drop_above_durable = snap.ceiling_bits & ~snap.durable_bits;
+        if (drop_above_durable != 0)
+        {
+            (void)ProcessCapsDropMask(process, drop_above_durable);
+        }
+    }
+}
+
+bool ProcessGetNoNewPrivs(const Process* process)
+{
+    if (process == nullptr)
+        return false;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const bool latched = mutable_process->no_new_privs;
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return latched;
+}
+
+void ProcessInheritLinuxSecurityState(const Process* parent, Process* child)
+{
+    if (parent == nullptr || child == nullptr)
+        return;
+
+    const u64 child_ceiling = ProcessCapCeilingSnapshot(child).bits;
+
+    bool parent_nnp = false;
+    subsystems::linux::LinuxCapState parent_caps{};
+    {
+        Process* mutable_parent = const_cast<Process*>(parent);
+        const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_parent->security_state_lock);
+        parent_nnp = mutable_parent->no_new_privs;
+        parent_caps = mutable_parent->linux_caps;
+        sync::SpinLockRelease(mutable_parent->security_state_lock, flags);
+    }
+
+    const subsystems::linux::LinuxCapState child_caps =
+        subsystems::linux::LinuxCapStateInheritForFork(parent_caps, child_ceiling);
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(child->security_state_lock);
+        // Monotonic: if either parent or child already latched no_new_privs,
+        // it stays latched and can never be cleared.
+        child->no_new_privs = child->no_new_privs || parent_nnp;
+        child->linux_caps = child_caps;
+        sync::SpinLockRelease(child->security_state_lock, flags);
+    }
+}
+
+i64 ProcessLinuxPrctlCapBsetRead(const Process* process, u64 cap_num)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    const u64 duet_ceiling = ProcessCapCeilingSnapshot(process).bits;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const i64 rv = subsystems::linux::PrctlCapBsetRead(mutable_process->linux_caps, cap_num, duet_ceiling);
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return rv;
+}
+
+i64 ProcessLinuxPrctlCapBsetDrop(Process* process, u64 cap_num)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    u64 duet_drop_mask = 0;
+    i64 rv = 0;
+    {
+        const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+        rv = subsystems::linux::PrctlCapBsetDrop(process->linux_caps, cap_num, &duet_drop_mask);
+        sync::SpinLockRelease(process->security_state_lock, flags);
+    }
+    if (rv == 0 && duet_drop_mask != 0)
+    {
+        (void)ProcessCapsDropMask(process, duet_drop_mask);
+    }
+    return rv;
+}
+
+u32 ProcessLinuxPrctlGetSecurebits(const Process* process)
+{
+    if (process == nullptr)
+        return 0;
+    Process* mutable_process = const_cast<Process*>(process);
+    const sync::IrqFlags flags = sync::SpinLockAcquire(mutable_process->security_state_lock);
+    const u32 bits = subsystems::linux::PrctlGetSecurebits(mutable_process->linux_caps);
+    sync::SpinLockRelease(mutable_process->security_state_lock, flags);
+    return bits;
+}
+
+i64 ProcessLinuxPrctlSetSecurebits(Process* process, u64 val)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+    const i64 rv = subsystems::linux::PrctlSetSecurebits(process->linux_caps, val);
+    sync::SpinLockRelease(process->security_state_lock, flags);
+    return rv;
+}
+
+i64 ProcessLinuxPrctlCapAmbient(Process* process, u64 op, u64 cap_num, u64 arg4, u64 arg5)
+{
+    if (process == nullptr)
+        return subsystems::linux::kLinuxCapEinval;
+    // Sample DuetOS cap_ceiling outside security_state_lock to preserve strict
+    // leaf-lock ordering (never nest with AuthorizationContext's lock), then
+    // sync linux_caps so PR_CAP_AMBIENT_RAISE cannot raise a Linux cap whose
+    // mapped DuetOS cap was already dropped via SYS_DROPCAPS / no_new_privs /
+    // Win32 token remove.
+    const u64 duet_ceiling = ProcessCapCeilingSnapshot(process).bits;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(process->security_state_lock);
+    subsystems::linux::LinuxCapStateRestrictToDuetCeiling(process->linux_caps, duet_ceiling);
+    const i64 rv = subsystems::linux::PrctlCapAmbient(process->linux_caps, op, cap_num, arg4, arg5);
+    sync::SpinLockRelease(process->security_state_lock, flags);
+    return rv;
 }
 
 bool ProcessCaptureSpawnAuthority(const Process* process, u64 required_mask, CapSet* child_caps_out,
@@ -731,6 +865,19 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     p->linux_cwd_lock.now_serving = 0;
     p->linux_cwd_lock.owner_cpu = 0xFFFFFFFFu;
     p->linux_cwd_lock.class_id = sync::kLockClassUnclassified;
+    p->security_state_lock.next_ticket = 0;
+    p->security_state_lock.now_serving = 0;
+    p->security_state_lock.owner_cpu = 0xFFFFFFFFu;
+    p->security_state_lock.class_id = sync::kLockClassUnclassified;
+    if (spawn_parent != nullptr)
+    {
+        ProcessInheritLinuxSecurityState(spawn_parent, p);
+    }
+    else
+    {
+        p->no_new_privs = false;
+        p->linux_caps = subsystems::linux::LinuxCapStateForDuetCeiling(cap_ceiling.bits);
+    }
     // Default cwd is "/" — matches the value DoGetcwd hard-coded before this
     // field existed. Publication happens only after initialization completes.
     for (u32 i = 0; i < Process::kLinuxCwdCap; ++i)

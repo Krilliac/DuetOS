@@ -90,6 +90,8 @@ void XhciMarkDeviceGone(DeviceState& dev, u32 portsc, const char* where)
 {
     if (__atomic_exchange_n(&dev.gone, true, __ATOMIC_ACQ_REL))
         return;
+    for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
+        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
     for (u32 e = 0; e < dev.hid_ep_count; ++e)
     {
         if (dev.hid_eps[e].is_gamepad)
@@ -154,6 +156,9 @@ u8 EndpointDci(u8 ep_addr)
     const bool is_in = (ep_addr & 0x80) != 0;
     return u8((ep_num * 2) + (is_in ? 1 : 0));
 }
+
+// See xhci_internal.h: installed by the kernel-only enum TU.
+HidRecoverFn g_hid_recover_fn = nullptr;
 
 // Enqueue one Normal TRB on ONE HID endpoint's transfer ring. The
 // controller reads `len` bytes into the buffer at `buf_phys`; we set
@@ -643,6 +648,332 @@ bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u
             duetos::sched::SchedSleepTicks(1);
     }
     return false;
+}
+
+// ---------------------------------------------------------------------
+// Interrupt-OUT transfer surface + HID output reports (gamepad rumble).
+// Same shape as the interrupt-IN trio above -- Normal TRBs on a
+// per-endpoint ring, completions drained through the shared transfer-
+// event cache -- with EP Type 3 (Interrupt OUT, xHCI section 6.2.3
+// table 6-9) and a DMA staging page for the outgoing report. State
+// lives in independent DeviceState fields so it can coexist with the
+// bulk pair, the evt_in endpoint and the HID interrupt-IN rings.
+// ---------------------------------------------------------------------
+
+namespace
+{
+
+// Bounds for one XhciSendHidOutputReport call: how long to wait for the
+// staging buffer held by a concurrent sender (ticks, 100 Hz) and how
+// long to wait for the OUT transfer to complete (microseconds).
+constexpr u32 kHidOutputBusyTicks = 50;
+constexpr u64 kHidOutputTimeoutUs = 200'000;
+
+// HID class SET_REPORT (HID 1.11 section 7.2.2): class request, host to
+// device, recipient interface; report type Output = 2.
+constexpr u8 kHidReqTypeSetReport = 0x21;
+constexpr u8 kHidReqSetReport = 0x09;
+constexpr u8 kHidReportTypeOutput = 0x02;
+
+} // namespace
+
+bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval)
+{
+    KLOG_TRACE_SCOPE("drivers/usb/xhci", "XhciConfigureInterruptOutEndpoint");
+    DeviceState* dev = DeviceForSlot(slot_id);
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || (ep_addr & 0x80) != 0 || (ep_addr & 0x0Fu) == 0 ||
+        max_packet == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: bad slot/ep",
+                     static_cast<u64>(ep_addr));
+        return false;
+    }
+    if (dev->int_out_ready)
+        return dev->int_out_ep_addr == ep_addr;
+
+    mm::PhysAddr ring_phys = 0;
+    void* ring_virt = nullptr;
+    if (!AllocZeroPage(&ring_phys, &ring_virt))
+    {
+        KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: ring alloc failed");
+        return false;
+    }
+    mm::PhysAddr buf_phys = 0;
+    void* buf_virt = nullptr;
+    if (!AllocZeroPage(&buf_phys, &buf_virt))
+    {
+        ReleaseFailedRing(ring_phys);
+        KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: buffer alloc failed");
+        return false;
+    }
+
+    auto* ring = static_cast<Trb*>(ring_virt);
+    const u32 slots = mm::kPageSize / sizeof(Trb);
+    Trb& link = ring[slots - 1];
+    link.param_lo = u32(ring_phys);
+    link.param_hi = u32(ring_phys >> 32);
+    link.status = 0;
+    link.control = (kTrbTypeLink << 10) | (1u << 1) | 1u;
+
+    const u8 dci = EndpointDci(ep_addr);
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciCheckControllerGone(rt, "configure-intr-out"))
+    {
+        ReleaseFailedRing(ring_phys);
+        ReleaseFailedRing(buf_phys);
+        return false;
+    }
+    const u8 next_hw = dci > dev->ctx_entries_high_water ? dci : dev->ctx_entries_high_water;
+    BuildConfigureEndpointInputContext(dev->input_ctx_virt, rt.ctx_bytes, dev->port_num, dev->speed, dci,
+                                       kEpTypeInterruptOut, max_packet, xhci_interval, ring_phys, next_hw);
+    const u64 cmd_phys = SubmitCmd(rt, kTrbTypeConfigureEndpoint, u32(dev->input_ctx_phys),
+                                   u32(dev->input_ctx_phys >> 32), 0, u32(slot_id) << 24);
+    if (cmd_phys == 0)
+    {
+        ReleaseFailedRing(ring_phys);
+        ReleaseFailedRing(buf_phys);
+        KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "ConfigureInterruptOut: SubmitCmd returned 0");
+        return false;
+    }
+    u32 cc = 0;
+    u8 sl = 0;
+    if (!WaitCmdCompletion(rt, cmd_phys, &cc, &sl))
+    {
+        ReleaseFailedRing(ring_phys);
+        ReleaseFailedRing(buf_phys);
+        KLOG_ERROR_A(::duetos::core::LogArea::USB, "drivers/usb/xhci",
+                     "ConfigureInterruptOut: WaitCmdCompletion timeout");
+        return false;
+    }
+    const u32 code = (cc >> 24) & 0xFF;
+    if (code != kCompletionCodeSuccess)
+    {
+        ReleaseFailedRing(ring_phys);
+        ReleaseFailedRing(buf_phys);
+        KLOG_ERROR_2V("drivers/usb/xhci", "ConfigureInterruptOut: HW rejected", "code", static_cast<u64>(code), "slot",
+                      static_cast<u64>(slot_id));
+        return false;
+    }
+
+    dev->ctx_entries_high_water = next_hw;
+    {
+        XhciSpinLockGuard guard(dev->int_out_lock);
+        dev->int_out_ep_addr = ep_addr;
+        dev->int_out_dci = dci;
+        dev->int_out_mps = max_packet;
+        dev->int_out_ring_phys = ring_phys;
+        dev->int_out_ring = ring;
+        dev->int_out_ring_slots = slots;
+        dev->int_out_ring_idx = 0;
+        dev->int_out_ring_cycle = 1;
+        dev->int_out_buf_phys = buf_phys;
+        dev->int_out_buf_virt = static_cast<u8*>(buf_virt);
+        dev->int_out_ready = true;
+    }
+    return true;
+}
+
+u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len)
+{
+    if (len == 0 || len > kMaxNormalTrbLen || buf_phys == 0)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutSubmit: invalid buf/len, len",
+                     static_cast<u64>(len));
+        return 0;
+    }
+    DeviceState* dev = DeviceForSlot(slot_id);
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutSubmit: unknown slot",
+                     static_cast<u64>(slot_id));
+        return 0;
+    }
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-out-submit") || rt.db_base == nullptr ||
+        (rt.max_slots != 0 && slot_id > rt.max_slots))
+        return 0;
+    XhciSpinLockGuard guard(dev->int_out_lock);
+    if (!dev->int_out_ready || ep_addr != dev->int_out_ep_addr)
+        return 0;
+    const u64 trb_phys = EnqueueRingTrb(dev->int_out_ring, dev->int_out_ring_phys, dev->int_out_ring_slots,
+                                        dev->int_out_ring_idx, dev->int_out_ring_cycle, kTrbTypeNormal, u32(buf_phys),
+                                        u32(buf_phys >> 32), len & kMaxNormalTrbLen, kTrbCtlIoc);
+    if (trb_phys != 0)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("sfence" ::: "memory");
+#endif
+        RingDoorbell(rt, slot_id, dev->int_out_dci);
+    }
+    return trb_phys;
+}
+
+bool XhciInterruptOutPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us)
+{
+    DeviceState* dev = DeviceForSlot(slot_id);
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers || trb_phys == 0)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: bad slot/ep/trb");
+        return false;
+    }
+    {
+        XhciSpinLockGuard guard(dev->int_out_lock);
+        if (!dev->int_out_ready || ep_addr != dev->int_out_ep_addr)
+        {
+            KLOG_WARN_A(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: bad slot/ep/trb");
+            return false;
+        }
+    }
+
+    auto compute_bytes = [&](u32 residual) -> u32
+    {
+        XhciSpinLockGuard guard(dev->int_out_lock);
+        if (dev->int_out_ring == nullptr || dev->int_out_ring_slots == 0)
+            return 0;
+        u32 trb_idx = 0;
+        const u64 base = dev->int_out_ring_phys;
+        if (trb_phys >= base && trb_phys < base + dev->int_out_ring_slots * sizeof(Trb))
+            trb_idx = u32((trb_phys - base) / sizeof(Trb));
+        const u32 trb_len = dev->int_out_ring[trb_idx].status & 0x0001FFFF;
+        return trb_len > residual ? trb_len - residual : 0;
+    };
+
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    const u64 timeout_ticks = (timeout_us + 9'999) / 10'000;
+    const u64 polls = timeout_ticks == 0 ? 1 : timeout_ticks;
+    for (u64 i = 0; i < polls; ++i)
+    {
+        u32 code = 0;
+        u32 residual = 0;
+        u32 len_unused = 0;
+        if (TrbEventCacheTake(trb_phys, &code, &residual, &len_unused))
+        {
+            if (out_bytes != nullptr)
+                *out_bytes = compute_bytes(residual);
+            return code == kCompletionCodeSuccess || code == 13 /* Short Packet */;
+        }
+        if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "intr-out-poll"))
+            return false;
+        if (timeout_ticks != 0)
+            duetos::sched::SchedSleepTicks(1);
+    }
+    KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "InterruptOutPoll: timeout, timeout_us", timeout_us);
+    return false;
+}
+
+namespace internal
+{
+
+bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
+                                    const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0 || len > kXhciMaxHidOutputReportBytes)
+    {
+        KLOG_WARN_AV(::duetos::core::LogArea::USB, "drivers/usb/xhci", "SendHidOutputReport: bad buf/len, len",
+                     static_cast<u64>(len));
+        return false;
+    }
+    // DeviceForSlot skips gone devices, so a surprise-removed pad fails
+    // here without touching a ring that no longer has hardware behind it.
+    DeviceState* dev = DeviceForSlot(slot_id);
+    if (dev == nullptr || dev->ctrlr_idx >= kMaxControllers)
+        return false;
+    if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+        return false;
+    Runtime& rt = g_poll_rt[dev->ctrlr_idx];
+    if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "hid-output"))
+        return false;
+
+    if (int_out_ep != 0)
+    {
+        bool try_int_out = false;
+        {
+            XhciSpinLockGuard guard(dev->int_out_lock);
+            try_int_out = dev->int_out_ready && dev->int_out_ep_addr == int_out_ep && dev->int_out_buf_virt != nullptr;
+        }
+        if (try_int_out)
+        {
+            // Claim the single DMA staging page; ResetDeviceState drains
+            // int_out_busy before ZeroBytes so buf_virt cannot vanish while held.
+            u32 waited = 0;
+            while (__atomic_exchange_n(&dev->int_out_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
+            {
+                if (++waited > kHidOutputBusyTicks || XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt))
+                    return false;
+                if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+                    return false;
+                duetos::sched::SchedSleepTicks(1);
+            }
+            struct IntOutBusyGuard
+            {
+                volatile u32* flag;
+                ~IntOutBusyGuard() { __atomic_store_n(flag, 0u, __ATOMIC_RELEASE); }
+            } busy_guard{&dev->int_out_busy};
+
+            if (XhciIsDeviceGone(*dev) || XhciIsControllerGone(rt))
+                return false;
+            if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+                return false;
+
+            u8* buf_virt = nullptr;
+            mm::PhysAddr buf_phys = 0;
+            bool ready_now = false;
+            {
+                XhciSpinLockGuard guard(dev->int_out_lock);
+                if (dev->int_out_ready && dev->int_out_ep_addr == int_out_ep && dev->int_out_buf_virt != nullptr)
+                {
+                    buf_virt = dev->int_out_buf_virt;
+                    buf_phys = dev->int_out_buf_phys;
+                    ready_now = true;
+                }
+            }
+            if (ready_now)
+            {
+                for (u32 i = 0; i < len; ++i)
+                    buf_virt[i] = data[i];
+                const u64 trb_phys = XhciInterruptOutSubmit(slot_id, int_out_ep, buf_phys, len);
+                if (trb_phys == 0)
+                    return false;
+                const bool ok = XhciInterruptOutPoll(slot_id, int_out_ep, trb_phys, nullptr, kHidOutputTimeoutUs);
+                if (!ok)
+                {
+                    // After a timeout the Normal TRB referencing buf_phys may
+                    // still be live on the HC ring. Latch int_out_ready off
+                    // before releasing int_out_busy so the staging page is
+                    // never overwritten mid-DMA; later writes use SET_REPORT.
+                    XhciSpinLockGuard guard(dev->int_out_lock);
+                    dev->int_out_ready = false;
+                }
+                return ok;
+            }
+            // Endpoint was latched off while waiting: busy_guard releases
+            // int_out_busy here before falling through to EP0 SET_REPORT.
+        }
+    }
+
+    if (XhciIsDeviceGone(*dev) || XhciCheckControllerGone(rt, "hid-output-ep0"))
+        return false;
+    if (expected_gen != 0 && __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE) != expected_gen)
+        return false;
+
+    // No interrupt-OUT endpoint (or latched off): HID class SET_REPORT(Output)
+    // on EP0. wValue = report type << 8 | report ID; wIndex = interface number.
+    // The control wait drains the shared event ring and may stash HID
+    // interrupt-IN completions into the side cache; wake HidPollEntry so it
+    // recovers and re-arms all HID endpoints under its single-owner loop.
+    const bool ok =
+        XhciControlOut(slot_id, kHidReqTypeSetReport, kHidReqSetReport,
+                       u16(u16(u16(kHidReportTypeOutput) << 8) | u16(report_id)), u16(iface_num), data, u16(len));
+    if (g_hid_recover_fn != nullptr)
+        g_hid_recover_fn(rt);
+    return ok;
+}
+
+} // namespace internal
+
+bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len)
+{
+    return XhciSendHidOutputReportChecked(slot_id, /*expected_gen=*/0, iface_num, int_out_ep, report_id, data, len);
 }
 
 } // namespace duetos::drivers::usb::xhci

@@ -287,6 +287,9 @@ i64 DoFork(u64 clone_flags, u64 child_stack, u64 ptid_user, u64 ctid_user, u64 t
     }
     for (u64 i = 0; i < Process::kLinuxTaskNameCap; ++i)
         child->linux_task_name[i] = parent->linux_task_name[i];
+    // Preserve monotonic no_new_privs and Linux prctl capability/securebits
+    // state across fork/clone, bounded by the child's DuetOS cap_ceiling.
+    core::ProcessInheritLinuxSecurityState(parent, child);
     // The parent may have sibling tasks claiming automatic VM/Section ranges.
     // Snapshot atomically; the child is still unpublished and may be assigned
     // directly.

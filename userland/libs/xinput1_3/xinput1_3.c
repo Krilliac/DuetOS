@@ -3,7 +3,8 @@
  *
  * Mirrors xinput1_4.c over SYS_GAMEPAD_STATE (230) with canonical Windows
  * XInput 1.3 ordinals (@2..@8 and undocumented @100..@103) so Unreal Engine 3
- * (VNGame.exe importing @2/@3) and legacy DirectX games bind cleanly.
+ * (VNGame.exe importing @2/@3) and legacy DirectX games bind cleanly. Vibration
+ * (XInputSetState / XInputEnable) runs over SYS_GAMEPAD_RUMBLE (234).
  *
  * Build: tools/build/build-stub-dll.sh (base 0x103A0000).
  */
@@ -46,6 +47,25 @@ static int xi_query_cb(uint32_t user_index, DuetGamepadWire* wire, void* fn_ctx)
     return xi_query((DWORD)user_index, wire);
 }
 
+/* SYS_GAMEPAD_RUMBLE = 234 — rdi = slot, rsi = left motor, rdx = right
+ * motor (0..65535 each). Returns 0 on success, -1 on failure. */
+static inline long long xi_gamepad_rumble(DWORD user_index, DWORD left, DWORD right)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)234) /* SYS_GAMEPAD_RUMBLE */, "D"((long long)user_index), "S"((long long)left),
+                       "d"((long long)right)
+                     : "memory");
+    return rv;
+}
+
+static int xi_rumble_cb(uint32_t slot, uint32_t left, uint32_t right, void* fn_ctx)
+{
+    (void)fn_ctx;
+    return xi_gamepad_rumble((DWORD)slot, (DWORD)left, (DWORD)right) == 0 ? 0 : 1;
+}
+
 __declspec(dllexport) DWORD XInputGetState(DWORD user_index, void* state)
 {
     dx_gfx_trace(6);
@@ -56,12 +76,8 @@ __declspec(dllexport) DWORD XInputGetState(DWORD user_index, void* state)
 
 __declspec(dllexport) DWORD XInputSetState(DWORD user_index, void* vibration)
 {
-    (void)vibration;
-    DuetGamepadWire wire;
-    if (!xi_query(user_index, &wire))
-        return ERROR_DEVICE_NOT_CONNECTED_;
-    // STUB: no rumble output path — HID driver has no interrupt-OUT writer yet.
-    return ERROR_SUCCESS_;
+    return (DWORD)duet_xinput_set_state(&g_xinput, (uint32_t)user_index, (const DuetXInputVibration*)vibration,
+                                        xi_query_cb, xi_rumble_cb, NULL);
 }
 
 __declspec(dllexport) DWORD XInputGetCapabilities(DWORD user_index, DWORD flags, void* caps)
@@ -74,7 +90,7 @@ __declspec(dllexport) DWORD XInputGetCapabilities(DWORD user_index, DWORD flags,
 
 __declspec(dllexport) void XInputEnable(BOOL enable)
 {
-    duet_xinput_enable(&g_xinput, enable != 0 ? 1 : 0);
+    duet_xinput_enable_ex(&g_xinput, enable != 0 ? 1 : 0, xi_query_cb, xi_rumble_cb, NULL);
 }
 
 __declspec(dllexport) DWORD XInputGetDSoundAudioDeviceGuids(DWORD user_index, void* render_guid, void* capture_guid)

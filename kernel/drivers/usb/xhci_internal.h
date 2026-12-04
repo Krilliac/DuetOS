@@ -167,6 +167,8 @@ inline constexpr u8 kUsbReqSetConfiguration = 0x09;
 inline constexpr u32 kTrbTypeConfigureEndpoint = 12;
 // xHCI EP Type = Interrupt IN (§6.2.3, table 6-9).
 inline constexpr u32 kEpTypeInterruptIn = 7;
+// xHCI EP Type = Interrupt OUT (§6.2.3, table 6-9).
+inline constexpr u32 kEpTypeInterruptOut = 3;
 // Bulk endpoint types (§6.2.3 table 6-9). Symmetric IN / OUT
 // distinguished by direction nibble in the input context.
 inline constexpr u32 kEpTypeBulkOut = 2;
@@ -289,6 +291,18 @@ struct Runtime
 // box with every port populated still fits.
 inline constexpr u32 kMaxDevicesTotal = 32;
 
+// Where a gamepad's rumble / output reports go. Filled at bring-up and
+// handed to drivers/input as the opaque sink context.
+struct HidRumbleTransport
+{
+    bool valid;       // atomically stored/loaded; cleared on gone / reset
+    u8 slot_id;       // xHCI slot of the owning device
+    u8 interface_num; // HID interface (wIndex of SET_REPORT)
+    u8 int_out_ep;    // configured interrupt-OUT endpoint, 0 = use SET_REPORT
+    u8 report_id;     // Output report ID (0 = none)
+    u32 device_gen;   // DeviceState::device_gen captured at bring-up
+};
+
 // One live HID interrupt-IN endpoint. A composite HID device (a
 // gaming keyboard with a consumer-control interface, a headset with
 // a telephony interface) presents several HID interfaces behind ONE
@@ -317,6 +331,12 @@ struct HidEndpoint
     u32 gamepad_slot;     // drivers/input slot index, valid iff is_gamepad
     bool mouse_layout_valid;
     hid::HidMouseLayout mouse_layout;
+    // Output (rumble) transport for a gamepad endpoint. The address of
+    // this struct is the ctx bound into drivers/input via
+    // GamepadBindRumbleSink; HidGamepadRumbleSink reads it. Lives in
+    // the g_devices table so the pointer stays valid across a teardown
+    // (the sink re-validates the slot through DeviceForSlot).
+    HidRumbleTransport rumble;
 };
 
 struct DeviceState
@@ -403,15 +423,40 @@ struct DeviceState
     u32 evt_in_ring_idx;
     u32 evt_in_ring_cycle;
 
+    // Interrupt-OUT endpoint state (HID output reports / gamepad
+    // rumble). One OUT endpoint per device is enough for every pad we
+    // drive. `int_out_buf_*` is a page-sized DMA staging buffer the
+    // report is copied into before the Normal TRB is queued;
+    // `int_out_busy` serialises senders so two rumble writes can't
+    // share it. Appended inside the zeroed prefix of the struct so
+    // ResetDeviceState clears it with the rest.
+    bool int_out_ready;
+    u8 int_out_ep_addr;
+    u8 int_out_dci;
+    u16 int_out_mps;
+    mm::PhysAddr int_out_ring_phys;
+    Trb* int_out_ring;
+    u32 int_out_ring_slots;
+    u32 int_out_ring_idx;
+    u32 int_out_ring_cycle;
+    mm::PhysAddr int_out_buf_phys;
+    u8* int_out_buf_virt;
+
     // Class/subclass for device-by-class lookup (populated during
     // descriptor parse).
     u8 dev_class;
     u8 dev_subclass;
     bool gone; // latched true on device/controller unplug
+    // Fields from ep0_in_use onward sit OUTSIDE the ZeroBytes prefix in
+    // ResetDeviceState so teardown drains in-flight users and preserves
+    // monotonic generations + locks without zeroing them mid-flight.
     volatile u32 ep0_in_use;
+    volatile u32 int_out_busy;
+    volatile u32 device_gen;
     XhciSpinLock bulk_in_lock;
     XhciSpinLock bulk_out_lock;
     XhciSpinLock evt_in_lock;
+    XhciSpinLock int_out_lock;
 };
 
 // =====================================================================
@@ -647,5 +692,28 @@ bool BringUpHidKeyboard(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface
 // gamepad slot, then the same interrupt-IN ring + Configure Endpoint
 // + first-TRB priming as the keyboard path.
 bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface);
+
+// drivers/input GamepadRumbleWriteFn for xHCI-attached gamepads. `ctx`
+// is the HidRumbleTransport owned by the HidEndpoint that brought the
+// pad up; the report is delivered through XhciSendHidOutputReportChecked
+// (Interrupt-OUT when the interface has an OUT endpoint, SET_REPORT
+// otherwise). Process context only -- it blocks on USB completion.
+bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len);
+
+// Internal checked variant of XhciSendHidOutputReport that verifies
+// DeviceState::device_gen == expected_gen (when expected_gen != 0) to
+// defeat ABA reuse of a slot across XhciRestart / ResetDeviceState.
+bool XhciSendHidOutputReportChecked(u8 slot_id, u32 expected_gen, u8 iface_num, u8 int_out_ep, u8 report_id,
+                                    const u8* data, u32 len);
+
+// Hook run after an EP0 control transfer issued on behalf of the HID
+// output path (SET_REPORT fallback). Control-transfer completion waits
+// drain the shared event ring and stash Transfer Events that are not
+// theirs into the side cache; HidPollEntry recovers all stashed HID
+// completions under its single-owner loop, and this hook wakes that
+// controller's poll task immediately. Defined in xhci_xfer.cpp; wired
+// by xhci_init.cpp when the poll task spawns (left null in host tests).
+using HidRecoverFn = void (*)(Runtime& rt);
+extern HidRecoverFn g_hid_recover_fn;
 
 } // namespace duetos::drivers::usb::xhci::internal

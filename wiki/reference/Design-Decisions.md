@@ -15135,3 +15135,57 @@ _2026-08-13_
 - **Revisit when:** DuetFS adds separate dirent tables or indirect extents, TCP
   adds L4S/Prague congestion control on top of AccECN feedback, or GDI adds
   round/square geometric pen end-caps (`PS_ENDCAP_ROUND`/`SQUARE`).
+
+### Wave 5: DuetFS Indirect Extents, TLS 1.3, Linux `prctl` Security Controls, and USB HID Gamepad Rumble / FFB (2026-12-04)
+
+- **Decision:** Deliver four file-disjoint core slices (retiring 7 `// STUB:`
+  markers, 31 → 24, plus 3 `dinput8` FFB `// GAP:` markers):
+  1. **DuetFS single-level indirect extent blocks (`kernel/fs/duetfs/`):**
+     Carve `indirect_extent_block: u32` at offset 168 of `Node::pad` (bit-identical
+     compatibility with all v3..v9 images where `pad` is zero) pointing to a
+     4 KiB CRC-checked `IndirectExtentBlock` (`"DEXT"` magic, `count`, 510
+     `Extent` entries -> 518 total extents/file). Enforce canonical packing
+     (`indirect_extent_block != 0` iff `FILE` with `extent_count == 8` and
+     `1..=510` indirect entries), allocate fresh unpinned indirect blocks on
+     CoW mutation, retain unchanged indirect blocks read-only, reclaim back to
+     `0` on shrink/coalesce `<= 8`, plan via bounded fallible `Vec` (avoiding
+     large kernel-stack arrays), and validate every invariant in `fsck` (59/59
+     hosted Rust tests).
+  2. **TLS 1.3 (RFC 8446) client protocol (`kernel/net/tls13.{h,cpp}`, `tls_socket.*`, `tls_rust/`):**
+     Send a single combined ClientHello (`TLS_AES_128_GCM_SHA256` `0x1301` +
+     X25519 `key_share` + `supported_versions {1.3, 1.2}` + SNI + TLS 1.2 RSA
+     fallback `0x009C`) and negotiate version in `TlsSocketHandshake`. Keep all
+     untrusted TLS 1.3 ingress parsing (`duetos_tls13_*`) in `#![no_std]` Rust
+     (`tls_rust`, 80/80 tests, `fuzz_tls` selectors 5–9), verify `CertificateVerify`
+     via `RsaPssSha256Verify` or `ec::EcdsaVerify` (P-256), enforce RFC 8446
+     §4.1.3 downgrade sentinels and `seq == UINT64_MAX` fail-closed bounds, and
+     wipe keys on `TlsSocketClose` via `VolatileZero`.
+  3. **Kernel-authoritative Linux `prctl` security controls (`linux_caps.h`, `process.{h,cpp}`, `broker.cpp`, `syscall_{misc,clone}.cpp`):**
+     Retire all 5 `syscall_misc.cpp` `prctl` `// STUB:` markers by latching a
+     kernel-owned `Process::no_new_privs` (inherited monotonically across
+     spawn/fork, lowering `cap_ceiling` to durable caps, and causing
+     `BrokerRequestElevation` to return `CeilingDenied`), enforcing `SECBIT_*_LOCKED`
+     immutability and `PR_CAP_AMBIENT` invariants, and mapping `PR_CAPBSET_DROP`
+     to irreversible `ProcessCapsDropMask` calls upon capability-group
+     exhaustion (zero direct `Process::caps` mutation from subsystem code).
+  4. **USB xHCI Interrupt-OUT + `SYS_GAMEPAD_RUMBLE` (`234`) + XInput / DirectInput8 FFB:**
+     Add xHCI Interrupt-OUT (`kEpTypeInterruptOut = 3`) and EP0 HID `SET_REPORT`
+     fallback (with EP0 completion-cache recovery), dispatch rumble reports
+     outside the `hid_gamepad` slot spinlock via generation-guarded sink
+     snapshots, expose `SYS_GAMEPAD_RUMBLE = 234` (static + Layer-2 `kCapInput`
+     gate, keeping `SYS_GAMEPAD_STATE = 230` strictly read-only), wire real
+     `XInputSetState` (retiring 2 `// STUB:` markers) with `XInputEnable` mute
+     zeroing, and implement `dinput8.dll` `IDirectInputEffect` force-feedback
+     (retiring 3 `// GAP:` markers).
+- **Why:** Removes the 8-extent fragmentation cliff after Wave 4 CoW, brings
+  DuetOS HTTPS up to modern RFC 8446 TLS 1.3 without breaking TLS 1.2 servers,
+  replaces permissive Linux `prctl` facades with real kernel-enforced authority
+  narrowing, and finishes end-to-end gamepad haptic output across XInput and
+  DirectInput8.
+- **Rules out:** Breaking v3..v9 DuetFS images, C++ parsing untrusted TLS 1.3
+  wire frames outside `tls_rust`, Linux subsystem code mutating `Process::caps`
+  directly or allowing broker elevation after `no_new_privs`, and performing
+  blocking USB rumble transfers under an IRQ-off spinlock.
+- **Revisit when:** DuetFS adds separate dirent tables or multi-block dirs, TLS
+  1.3 adds PSK/0-RTT resumption or HRR round-trip, or gamepad drivers add
+  process-exit motor auto-stop and battery telemetry.

@@ -24,12 +24,34 @@
  * report. HidGamepadLayout holds the per-field bit offsets
  * extracted by GamepadExtractLayout(), analogous to the mouse
  * path's HidExtractMouseLayout().
+ *
+ * Rumble / force feedback (output direction): a slot may carry an
+ * optional rumble sink (GamepadBindRumbleSink) -- a transport
+ * callback the USB layer binds at connect time (xHCI Interrupt-OUT
+ * when the interface has an OUT endpoint, HID class SET_REPORT on
+ * EP0 otherwise). GamepadSetRumble stores the last commanded motor
+ * speeds under the slot spinlock, encodes the output report from the
+ * slot's layout (GamepadEncodeRumbleReport -- pure and host-testable),
+ * and dispatches it to the sink OUTSIDE the spinlock: USB I/O blocks
+ * on transfer events and must never run with interrupts masked.
  */
 
 namespace duetos::drivers::input
 {
 
 inline constexpr u32 kGamepadMaxSlots = 4;
+
+// XINPUT_CAPS_FFB_SUPPORTED -- XINPUT_CAPABILITIES.Flags bit 0.
+inline constexpr u16 kGamepadCapsFfbSupported = 0x0001;
+
+// Largest rumble output report GamepadEncodeRumbleReport will build
+// (report-ID prefix included). Sized for the interrupt-OUT scratch
+// buffer the xHCI layer stages reports through.
+inline constexpr u32 kGamepadRumbleReportMax = 64;
+
+// Byte length of the generic XInput-style rumble report
+// { 0x00, 0x08, 0x00, left, right, 0x00, 0x00, 0x00 }.
+inline constexpr u32 kGamepadXInputRumbleReportBytes = 8;
 
 // Button bitmask -- same encoding as XINPUT_GAMEPAD.wButtons.
 inline constexpr u16 kGamepadDpadUp = 0x0001;
@@ -116,7 +138,25 @@ struct HidGamepadLayout
     // Buttons -- Button page, 1-based usage IDs
     u32 button_offset_bits; // bit offset of button field start
     u32 button_count;       // number of button bits
+
+    // Output (rumble) report -- optional. Filled from Output items on
+    // the Physical Interface Device page (0x0F) whose usage is
+    // Magnitude (0x70): the first such field is the left / strong
+    // motor, the second the right / weak motor. When absent the
+    // encoder falls back to the generic XInput-style 8-byte report.
+    bool rumble_present;
+    u8 rumble_report_id;            // Output report ID (0 = no ID prefix)
+    u32 rumble_report_size_bits;    // Output report payload bits (ID byte excluded)
+    GamepadReportField rumble_left; // bit offsets are payload-relative
+    GamepadReportField rumble_right;
 };
+
+/// Transport callback that writes one encoded rumble output report to
+/// the device. `report[0..len)` is the complete buffer including the
+/// report-ID prefix when the report ID is non-zero. Returns true when
+/// the device accepted the write. Always invoked in process context
+/// with NO gamepad spinlock held, so it may block on USB I/O.
+using GamepadRumbleWriteFn = bool (*)(void* ctx, const u8* report, u32 len);
 
 // --- Public API (kernel-internal) ---
 
@@ -145,6 +185,33 @@ bool GamepadGetCapabilities(u32 slot, GamepadCapabilities* out);
 
 /// Get a bitmask of connected slots (bit N set = slot N connected).
 u32 GamepadGetConnectedMask();
+
+/// Encode a rumble output report for `layout` into `out[0..cap)`.
+/// `left_motor` / `right_motor` are XInput-style 0..65535 speeds.
+/// When the layout carries Output Magnitude fields the report follows
+/// the descriptor (report-ID prefix byte first when non-zero, each
+/// motor scaled into its field's logical range); otherwise the generic
+/// XInput-style 8-byte report is produced, motors scaled to 0..255.
+/// Returns the byte length written, or 0 when `cap` is too small or
+/// the descriptor's report exceeds kGamepadRumbleReportMax.
+u32 GamepadEncodeRumbleReport(const HidGamepadLayout& layout, u16 left_motor, u16 right_motor, u8* out, u32 cap);
+
+/// Bind (or, with fn == nullptr, clear) the rumble transport for a
+/// connected slot. Returns false when the slot is out of range or not
+/// connected. GamepadDisconnect clears the binding.
+bool GamepadBindRumbleSink(u32 slot, GamepadRumbleWriteFn fn, void* ctx);
+
+/// Command the motors of a connected slot. The speeds are stored (so
+/// GamepadGetRumble reflects the last command even with no sink) and,
+/// when a sink is bound and the speeds changed since the last
+/// successful write, one encoded report is dispatched to it outside the
+/// slot spinlock. Returns false if the slot is not connected or the
+/// transport write failed.
+bool GamepadSetRumble(u32 slot, u16 left_motor, u16 right_motor);
+
+/// Read back the last commanded motor speeds. Returns false if the
+/// slot is out of range / not connected or an out pointer is null.
+bool GamepadGetRumble(u32 slot, u16* out_left, u16* out_right);
 
 /// Extract a gamepad report layout from a HID report descriptor.
 /// Returns `out->valid`. Analogous to HidExtractMouseLayout in

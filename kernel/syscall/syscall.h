@@ -2430,6 +2430,23 @@ enum SyscallNumber : u64
     //   rsi, rdx, r10 = operation-specific scalars / user pointers
     //   rax = non-zero / count on success, 0 on error or miss
     SYS_DLL_LIFECYCLE = 233,
+
+    // SYS_GAMEPAD_RUMBLE — drive the rumble motors of one HID gamepad.
+    //   rdi = slot index (0 to 3);
+    //   rsi = left strong motor speed (0 to 65535);
+    //   rdx = right weak motor speed (0 to 65535).
+    // The kernel records the commanded speeds, encodes the slot's
+    // output report (HID Output report from the descriptor, else the
+    // generic XInput-style 8-byte report) and writes it through the
+    // transport the USB layer bound to the slot — xHCI Interrupt-OUT
+    // when the interface has an OUT endpoint, HID SET_REPORT on EP0
+    // otherwise. The write runs in process context with no spinlock
+    // held. Redundant repeats of the last accepted speeds are not
+    // re-sent.
+    // Returns 0 on success, u64(-1) on bad/disconnected slot, bad speed, or error.
+    // Gated on kCapInput (cap_table.def) like SYS_GAMEPAD_STATE; the
+    // handler re-checks the capability as a belt-and-braces layer.
+    SYS_GAMEPAD_RUMBLE = 234,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

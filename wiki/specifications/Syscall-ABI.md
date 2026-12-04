@@ -1284,6 +1284,7 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 231 | `SYS_STDIN_PEEK` |
 | 232 | `SYS_FILE_TRUNCATE` |
 | 233 | `SYS_DLL_LIFECYCLE` |
+| 234 | `SYS_GAMEPAD_RUMBLE` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -1541,4 +1542,5 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 231 | `SYS_STDIN_PEEK` | `rdi` = user destination buffer, or 0 for the count-only form; `rsi` = capacity in bytes (0 = count-only) | total bytes currently buffered (0 when empty), u64(-1) on a bad user pointer;... |
 | 232 | `SYS_FILE_TRUNCATE` | `rsi` = -1; `rdi` = Win32 file handle rsi = target size in bytes | — |
 | 233 | `SYS_DLL_LIFECYCLE` | `rdi` = DllLifecycleOp rsi; `r10` = operation-specific scalars / user pointers rax = non-zero... | — |
+| 234 | `SYS_GAMEPAD_RUMBLE` | `rdi` = slot index (0; `rsi` = left (strong / low-frequency) motor speed; `rdx` = right (weak / high-frequency) motor speed | 0 on success, u64(-1) on bad/disconnected slot, bad speed, or error |
 <!-- /AUTO:syscall_args -->

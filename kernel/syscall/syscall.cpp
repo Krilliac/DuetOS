@@ -50,6 +50,7 @@
 #include "syscall/service_endpoint_ingress.h"
 #include "syscall/syscall.h"
 #include "drivers/video/cursor.h"
+#include "drivers/input/hid_gamepad.h"
 #include "drivers/video/widget.h"
 
 #include "arch/x86_64/cpu.h"
@@ -5463,6 +5464,36 @@ void SyscallDispatch(arch::TrapFrame* frame)
     case SYS_GAMEPAD_STATE:
         subsystems::win32::DoGamepadState(frame);
         return;
+
+    case SYS_GAMEPAD_RUMBLE:
+    {
+        // rdi = slot (0..3), rsi / rdx = left / right motor speed
+        // (0..65535). kCapInput is enforced by the central pre-dispatch
+        // gate (cap_table.def); it is re-checked here (Layer 2) so a gate
+        // regression can never turn this into an unauthenticated USB
+        // write path. The driver call dispatches the output report with
+        // no spinlock held and may block on the USB transfer, which is
+        // fine from syscall (process) context.
+        const Process* proc = CurrentProcess();
+        if (proc == nullptr || !ProcessHasCap(proc, kCapInput))
+        {
+            RecordSandboxDenial(kCapInput);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        const u64 slot = frame->rdi;
+        const u64 left = frame->rsi;
+        const u64 right = frame->rdx;
+        if (slot >= drivers::input::kGamepadMaxSlots || left > 0xFFFFu || right > 0xFFFFu)
+        {
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        const bool ok =
+            drivers::input::GamepadSetRumble(static_cast<u32>(slot), static_cast<u16>(left), static_cast<u16>(right));
+        frame->rax = ok ? 0 : static_cast<u64>(-1);
+        return;
+    }
 
     case SYS_SERVICE_ENDPOINT_OP:
         DoServiceEndpointOp(frame);

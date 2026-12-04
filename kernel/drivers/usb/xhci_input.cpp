@@ -179,6 +179,28 @@ void HidMouseInjectWithLayout(const u8* report, u32 len, const void* layout_opaq
     MouseInjectPacket(p);
 }
 
+// drivers/input GamepadRumbleWriteFn for xHCI-attached gamepads. The
+// ctx is the HidRumbleTransport the bring-up path filled in; valid is
+// checked with acquire before and after snapshotting the fields, and
+// XhciSendHidOutputReportChecked verifies device_gen against the live
+// DeviceState so a concurrent teardown or slot reuse fails fast.
+bool HidGamepadRumbleSink(void* ctx, const u8* report, u32 len)
+{
+    const auto* t = static_cast<const HidRumbleTransport*>(ctx);
+    if (t == nullptr || report == nullptr || len == 0)
+        return false;
+    if (!__atomic_load_n(&t->valid, __ATOMIC_ACQUIRE))
+        return false;
+    const u8 slot_id = t->slot_id;
+    const u8 interface_num = t->interface_num;
+    const u8 int_out_ep = t->int_out_ep;
+    const u8 report_id = t->report_id;
+    const u32 device_gen = t->device_gen;
+    if (!__atomic_load_n(&t->valid, __ATOMIC_ACQUIRE) || device_gen == 0)
+        return false;
+    return XhciSendHidOutputReportChecked(slot_id, device_gen, interface_num, int_out_ep, report_id, report, len);
+}
+
 // Boot-protocol keyboard report diffing now lives in the
 // transport-neutral input layer (drivers/input/hid_keyboard) so the
 // USB and Bluetooth HID paths share one usage→KeyEvent table. This

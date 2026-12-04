@@ -1245,15 +1245,17 @@ crate-authoring rules also live in that page.
 DuetFS v3..v9 ships per-block CRCs (multi-block up to 32 CRC blocks =
 128 MiB / 32,768 blocks via `DiskLayout::for_total_blocks`, with bit-identical
 `<= 4 MiB` compatibility, dirty-block journal staging, and hosted Rust tests),
-journaled Copy-on-Write file-data and snapshot-pinned directory writes
-(protecting active snapshots and crash atomicity within `MAX_INLINE_EXTENTS`),
-sym/hard links, fsck, on-disk auto-mount, userland syscall surface,
-auto-symlink resolution, and `mkfs.duetfs`. Pending, in rough priority:
+journaled Copy-on-Write file-data and snapshot-pinned directory writes,
+single-level indirect extent blocks (`Node::indirect_extent_block`, 4 KiB
+`DEXT` block holding up to 510 additional extents -> 518 total extents per
+file, full CoW/journal/snapshot/CRC/`fsck` coverage, and automatic reclamation
+when shrinking `<= 8` extents), sym/hard links, fsck, on-disk auto-mount,
+userland syscall surface, auto-symlink resolution, and `mkfs.duetfs`.
+Pending, in rough priority:
 
 1. **Separate dirent table** — decouple hard-link names from the
    inode's `name` (today's v3 caveat).
-2. **Indirect extents** — files needing > 8 extents.
-3. **Multi-block dirs + B-tree directory index** — bump the
+2. **Multi-block dirs + B-tree directory index** — bump the
    1024-child cap.
 
 (AES-XTS + Argon2 KDF encryption tier in `crypto.rs`, LZ4
@@ -1544,24 +1546,28 @@ done, it is merely written.
     `tests/host/test_hid_gamepad.cpp`, the gamepad arm of
     `XhciDescriptorSelfTest` at boot, and the `xinput_smoke` PE
     fixture in the ring-3 battery. Remaining:
-    - **Rumble.** `XInputSetState` accepts and drops vibration
-      requests; the HID driver needs an interrupt-OUT report
-      writer before it can do otherwise.
+    - ~~**Rumble.**~~ **LANDED (Wave 5):** xHCI Interrupt-OUT (`kEpTypeInterruptOut = 3`)
+      plus EP0 HID `SET_REPORT` fallback (`XhciSendHidOutputReport`),
+      `hid_gamepad` descriptor-driven/Xbox360 rumble report encoder and
+      lock-free-dispatch rumble sinks (`GamepadBindRumbleSink` /
+      `GamepadSetRumble`), cap-gated `SYS_GAMEPAD_RUMBLE` (`234`, `kCapInput`),
+      and real `XInputSetState` in `xinput1_4.dll` and `xinput1_3.dll` (with
+      `XInputEnable` mute-latch zeroing). Covered by `tests/host/test_hid_rumble_ffb.cpp`,
+      `GamepadSelfTest`, and `xinput_smoke`.
     - **Battery plumbing.** Every pad reports wired/full because
       no battery level reaches the slot table.
     - ~~**`XInputGetKeystroke` and `XInputEnable`**~~ **LANDED:**
-      real `XInputEnable` mute latch (zeroes gamepad state while
-      preserving connection/`dwPacketNumber`) and `VK_PAD_*`
+      real `XInputEnable` mute latch (zeroes gamepad state and active rumble
+      while preserving connection/`dwPacketNumber`) and `VK_PAD_*`
       edge-detected ring queue (incl. `XUSER_INDEX_ANY`) in
       `userland/libs/common/duet_xinput.h` + `xinput1_4.c`, verified
-      by `test_win32_srw_and_xinput` and `xinput_smoke`.
-    - **DirectInput8 force-feedback effects.** Joystick/gamepad
-      enumeration, capabilities, polling, `DIPROP_RANGE`, and
-      `GetDeviceState` in `dinput8.dll` are now wired to
-      `SYS_GAMEPAD_STATE` (230) (covered by
-      `tests/host/test_dinput8_gamepad.cpp`); only force-feedback
-      effects remain `// GAP:` until an HID interrupt-OUT writer
-      exists.
+      by `test_win32_srw_and_xinput`, `test_hid_rumble_ffb`, and `xinput_smoke`.
+    - ~~**DirectInput8 force-feedback effects.**~~ **LANDED (Wave 5):**
+      `dinput8.dll` implements `CreateEffect`, `EnumEffects`, `GetEffectInfo`,
+      `GetForceFeedbackState`, `SendForceFeedbackCommand`, and a 13-slot
+      `IDirectInputEffect` COM object backed by a 16-slot per-device effect
+      pool dispatching constant/ramp/periodic force scaling through
+      `SYS_GAMEPAD_RUMBLE` (`234`). Covered by `tests/host/test_hid_rumble_ffb.cpp`.
 
 ### Tier 3 — hardware needed to be a daily driver
 
@@ -1660,8 +1666,16 @@ done, it is merely written.
 
 ### Tier 5 — networking
 
-45. **TLS 1.3** — a branch exists (X25519 + RSA-PSS done, protocol layer
-    remaining); finish and merge it.
+45. ~~**TLS 1.3**~~ **LANDED (Wave 5):** RFC 8446 client protocol in
+    `kernel/net/tls13.{h,cpp}` (`TLS_AES_128_GCM_SHA256`, X25519 key share,
+    HKDF-SHA-256 key schedule, encrypted record layer, RSA-PSS-SHA256 +
+    ECDSA-P256-SHA256 `CertificateVerify`, RFC 8446 §4.1.3 downgrade sentinel
+    abort, and automatic TLS 1.2 RSA fallback in `TlsSocketHandshake`) backed
+    by `no_std` Rust parsers in `kernel/net/tls_rust/` (`duetos_tls13_*`,
+    80/80 Rust tests, extended `fuzz_tls` selectors 5–9). Verified via
+    `tests/host/test_tls13.cpp` (RFC 8448 vectors + loopback handshake) and
+    `[net/tls-selftest] PASS (rfc8446 tls13)`. Remaining GAPs: PSK/0-RTT
+    resumption, HelloRetryRequest round-trip, client auth, and TLS 1.2 ECDHE.
 46. **IPv6 dual-stack.**
 47. **Firewall / packet filter**, **NAT + bridging**.
 48. **WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.

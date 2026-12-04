@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "crypto/hmac.h"
 #include "crypto/sha256.h"
+#include "crypto/wipe.h"
 #include "duetos_tls.h"
 
 namespace duetos::net::tls
@@ -248,7 +249,7 @@ namespace
 
 inline u16 LoadU16Be(const u8* p)
 {
-    return (u16(p[0]) << 8) | u16(p[1]);
+    return static_cast<u16>((u16(p[0]) << 8) | u16(p[1]));
 }
 
 } // namespace
@@ -381,13 +382,12 @@ void SplitKeyBlock(Connection* c, const u8 kb[kKeyBlockBytes])
     CopyBytes(c->server_iv_salt, kb + off, kAesGcmFixedIvBytes);
 }
 
-} // namespace
-
-u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
-                    const char* hostname, u8* out, u32 cap)
+// Shared first half of ConnectionStart / ConnectionStartWithClientHello:
+// reset every field of the connection and capture the caller's randomness
+// and hostname. Leaves the state at Init and the transcript empty.
+void ConnectionReset(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                     const char* hostname)
 {
-    if (c == nullptr || client_random == nullptr || pms == nullptr || out == nullptr)
-        return 0;
     // Zero everything except the things we're about to set.
     c->state = State::Init;
     CopyBytes(c->client_random, client_random, kClientRandomBytes);
@@ -406,6 +406,7 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
     c->server_rsa.n_bytes = 0;
     c->server_hello_seen = false;
     c->server_cert_seen = false;
+    c->check_tls13_downgrade = false;
     c->cert_verify_cb = nullptr;
     c->cert_verify_ctx = nullptr;
     c->server_flight_done = false;
@@ -427,6 +428,16 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
         }
         c->expected_hostname[i] = '\0';
     }
+}
+
+} // namespace
+
+u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
+                    const char* hostname, u8* out, u32 cap)
+{
+    if (c == nullptr || client_random == nullptr || pms == nullptr || out == nullptr)
+        return 0;
+    ConnectionReset(c, client_random, pms, hostname);
 
     // Build the ClientHello body, then the handshake-framed body
     // for transcript hashing, then the record-wrapped version
@@ -458,6 +469,50 @@ u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], c
     return record_len;
 }
 
+u32 ConnectionStartWithClientHello(Connection* c, const u8 client_random[kClientRandomBytes],
+                                   const u8 pms[kPreMasterSecretBytes], const char* hostname, const u8* ch_msg,
+                                   u32 ch_msg_len, u8* out, u32 cap)
+{
+    if (c == nullptr || client_random == nullptr || pms == nullptr || ch_msg == nullptr || out == nullptr)
+        return 0;
+    ConnectionReset(c, client_random, pms, hostname);
+    // The pre-built message must be exactly one ClientHello handshake
+    // message: type | u24 length | body, with nothing trailing.
+    if (ch_msg_len < 4 || ch_msg[0] != kHandshakeClientHello ||
+        4u + ((static_cast<u32>(ch_msg[1]) << 16) | (static_cast<u32>(ch_msg[2]) << 8) | ch_msg[3]) != ch_msg_len)
+    {
+        ConnectionFail(c, "pre-built ClientHello malformed");
+        return 0;
+    }
+    TranscriptUpdate(&c->transcript, ch_msg, ch_msg_len);
+    c->check_tls13_downgrade = true;
+    const u32 record_len = TlsWrapRecord(kContentHandshake, ch_msg, ch_msg_len, out, cap);
+    if (record_len == 0)
+    {
+        ConnectionFail(c, "ClientHello record wrap failed");
+        return 0;
+    }
+    c->state = State::SentClientHello;
+    return record_len;
+}
+
+void ConnectionWipeSecrets(Connection* c)
+{
+    if (c == nullptr)
+        return;
+    crypto::VolatileZero(c->pre_master_secret, sizeof(c->pre_master_secret));
+    crypto::VolatileZero(c->master_secret, sizeof(c->master_secret));
+    crypto::VolatileZero(c->client_write_key, sizeof(c->client_write_key));
+    crypto::VolatileZero(c->server_write_key, sizeof(c->server_write_key));
+    crypto::VolatileZero(c->client_iv_salt, sizeof(c->client_iv_salt));
+    crypto::VolatileZero(c->server_iv_salt, sizeof(c->server_iv_salt));
+    // The reassembly buffer holds raw server handshake bytes (public), but
+    // clear it so a stale flight cannot be replayed into a reused state.
+    crypto::VolatileZero(c->hs_reasm, sizeof(c->hs_reasm));
+    c->hs_reasm_len = 0;
+    c->server_flight_consumed = 0;
+}
+
 namespace
 {
 
@@ -486,6 +541,20 @@ bool RecordIterNext(RecordIter* it, RecordView* out)
     return true;
 }
 
+// RFC 8446 §4.1.3 downgrade sentinels in server_random[24..32):
+// "DOWNGRD\x01" (TLS 1.2) or "DOWNGRD\x00" (TLS <= 1.1). Checked locally
+// here (without calling tls13.cpp) so fuzz_tls links without tls13.cpp.
+bool HasTls13DowngradeSentinel(const u8 server_random[kServerRandomBytes])
+{
+    static constexpr u8 kPrefix[7] = {0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44};
+    u8 diff = 0;
+    for (u32 i = 0; i < sizeof(kPrefix); ++i)
+        diff = static_cast<u8>(diff | (server_random[24 + i] ^ kPrefix[i]));
+    if (diff != 0)
+        return false;
+    return server_random[31] == 0x01 || server_random[31] == 0x00;
+}
+
 // Dispatch a single, fully-reassembled server handshake message
 // (ServerHello / Certificate / ServerHelloDone). The bytes have
 // already been mixed into the transcript by the caller; this only
@@ -506,6 +575,11 @@ bool DispatchServerHandshake(Connection* c, const HandshakeView& hv)
         if (!TlsParseServerHello(hv.body, hv.length, c->server_random, &cipher))
         {
             ConnectionFail(c, "ServerHello parse failed");
+            return false;
+        }
+        if (c->check_tls13_downgrade && HasTls13DowngradeSentinel(c->server_random))
+        {
+            ConnectionFail(c, "TLS 1.3 downgrade sentinel in ServerHello");
             return false;
         }
         c->server_hello_seen = true;

@@ -118,7 +118,14 @@ struct HidInterfaceRecord
     u16 ep_max_packet;      // wMaxPacketSize of the interrupt-IN endpoint
     u8 ep_interval;         // bInterval, raw (USB units)
     u16 report_desc_length; // HID class descriptor's Report descriptor byte count
-    bool bound;             // bring-up completed; the poll task is driving this endpoint
+    // Optional interrupt-OUT endpoint of the same interface (bit 7 of
+    // bEndpointAddress clear, bmAttributes transfer type = interrupt).
+    // Rumble / output reports go here when present; 0 means the
+    // interface has none and output reports use HID SET_REPORT on EP0.
+    u8 out_ep_addr;
+    u16 out_ep_max_packet; // wMaxPacketSize of the interrupt-OUT endpoint
+    u8 out_ep_interval;    // bInterval of the interrupt-OUT endpoint, raw
+    bool bound;            // bring-up completed; the poll task is driving this endpoint
 };
 
 /// One slot's worth of per-port state captured at port-scan time
@@ -320,5 +327,40 @@ u64 XhciInterruptInSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len);
 /// interrupt-IN endpoint. Same contract as XhciBulkPoll (uses the
 /// same shared transfer-event cache HidPollEntry feeds).
 bool XhciInterruptInPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+
+/// Configure an interrupt-OUT endpoint (xHCI EP Type 3, section 6.2.3
+/// table 6-9). Mirrors XhciConfigureInterruptInEndpoint: `ep_addr` must
+/// have bit 7 clear and a non-zero endpoint number; `xhci_interval` is
+/// the xHCI Interval encoding. Also allocates the DMA staging page
+/// XhciSendHidOutputReport copies reports through. One interrupt-OUT
+/// endpoint per device; idempotent per `(slot_id, ep_addr)`. Returns
+/// false on allocation / Configure Endpoint failure or a dead device.
+bool XhciConfigureInterruptOutEndpoint(u8 slot_id, u8 ep_addr, u16 max_packet, u8 xhci_interval);
+
+/// Submit one Normal TRB (IOC) on the configured interrupt-OUT ring for
+/// `(slot_id, ep_addr)` and ring the doorbell. `buf_phys` is the DMA
+/// source. Returns the TRB physical address for XhciInterruptOutPoll,
+/// or 0 on error (not configured / device or controller gone).
+u64 XhciInterruptOutSubmit(u8 slot_id, u8 ep_addr, u64 buf_phys, u32 len);
+
+/// Poll for the Transfer Event completing `trb_phys` on the
+/// interrupt-OUT endpoint. Same contract as XhciInterruptInPoll; returns
+/// false on timeout, error completion, or surprise-removal.
+bool XhciInterruptOutPoll(u8 slot_id, u8 ep_addr, u64 trb_phys, u32* out_bytes, u64 timeout_us);
+
+/// Largest HID output report XhciSendHidOutputReport will send.
+inline constexpr u32 kXhciMaxHidOutputReportBytes = 256;
+
+/// Send one HID output report to interface `iface_num` of `slot_id`.
+/// `data[0..len)` is the complete report buffer, INCLUDING the
+/// report-ID prefix byte when `report_id` is non-zero (the HID
+/// convention for both transports). With `int_out_ep != 0` and that
+/// endpoint configured the report goes out the interrupt-OUT endpoint;
+/// otherwise it is sent as a HID class SET_REPORT on EP0
+/// (bmRequestType 0x21, bRequest 0x09, wValue = (Output << 8) |
+/// report_id, wIndex = iface_num). Blocks on transfer completion, so
+/// call from process context with no spinlock held. Fails fast
+/// (returns false) once the controller or device has been marked gone.
+bool XhciSendHidOutputReport(u8 slot_id, u8 iface_num, u8 int_out_ep, u8 report_id, const u8* data, u32 len);
 
 } // namespace duetos::drivers::usb::xhci

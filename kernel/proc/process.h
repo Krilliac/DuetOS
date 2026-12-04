@@ -10,6 +10,7 @@
 #include "proc/resource_domain.h"
 #include "proc/user_stack.h"
 #include "sched/sched.h"
+#include "subsystems/linux/linux_caps.h"
 #include "subsystems/win32/section.h"
 #include "sync/spinlock.h"
 #include "util/types.h"
@@ -490,6 +491,16 @@ struct Process
     // compatibility count for callers that format the three policy windows;
     // it is checked against the AuthorizationContext contract below.
     static constexpr u32 kFsWriteWindowCount = kAuthorizationFsWriteWindowCount;
+
+    // Kernel-owned monotonic no-new-privileges latch + Linux prctl capability
+    // policy state. Serialized by `security_state_lock` (leaf spinlock: never
+    // nest with AuthorizationContext's lock or any sleeping mutex; snapshot or
+    // mutate under `security_state_lock`, release it, then call the
+    // `ProcessCaps*` / `ProcessInspectAuthorization` helpers).
+    mutable sync::SpinLock security_state_lock;
+    bool no_new_privs;
+    u8 _security_state_pad[7];
+    subsystems::linux::LinuxCapState linux_caps;
 
     // Win32 process heap — a per-process free-list allocator.
     // `heap_base` is the fixed user VA where heap pages start
@@ -1916,6 +1927,27 @@ CapSet ProcessCapsDisableMask(Process* process, u64 disable_mask);
 
 /// Permanently lower the ceiling, then remove durable and leased bits.
 CapSet ProcessCapsDropMask(Process* process, u64 drop_mask);
+
+/// Monotonically latch `no_new_privs = true` on `process` and permanently
+/// lower `cap_ceiling` to the process's current durable caps so no future
+/// elevation (broker lease, exec, or child) can ever exceed durable authority.
+void ProcessSetNoNewPrivs(Process* process);
+
+/// Thread-safe read of the kernel-owned monotonic `no_new_privs` latch.
+bool ProcessGetNoNewPrivs(const Process* process);
+
+/// Inherit `no_new_privs` (monotonically) and `linux_caps` (bounded by the
+/// child's DuetOS `cap_ceiling`) from `parent` to an unpublished `child`.
+void ProcessInheritLinuxSecurityState(const Process* parent, Process* child);
+
+/// Synchronized kernel adapters for Linux prctl(2) capability & securebits
+/// operations (PR_CAPBSET_READ, PR_CAPBSET_DROP, PR_GET_SECUREBITS,
+/// PR_SET_SECUREBITS, PR_CAP_AMBIENT).
+i64 ProcessLinuxPrctlCapBsetRead(const Process* process, u64 cap_num);
+i64 ProcessLinuxPrctlCapBsetDrop(Process* process, u64 cap_num);
+u32 ProcessLinuxPrctlGetSecurebits(const Process* process);
+i64 ProcessLinuxPrctlSetSecurebits(Process* process, u64 val);
+i64 ProcessLinuxPrctlCapAmbient(Process* process, u64 op, u64 cap_num, u64 arg4, u64 arg5);
 
 /// Atomically capture effective spawn authority, durable child caps, and
 /// the inherited ceiling. Leases may authorize spawn but never become

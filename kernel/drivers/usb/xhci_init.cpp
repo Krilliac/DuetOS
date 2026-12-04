@@ -105,8 +105,22 @@ bool XhciBindMsix(Runtime& rt, const HostControllerInfo& h, u32 ctrlr_idx, u8* o
 // must land in its own injector. `residual` is the untransferred
 // byte count from the Transfer Event; actual length is
 // `requested - residual` per xHCI completion-code semantics.
-void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 residual)
+void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 completion_code, u32 residual)
 {
+    // Only inject and re-arm on normal data transfer completions (Success or
+    // Short Packet). Error completion codes (Stall, USB Transaction Error,
+    // Babble, etc.) leave the buffer stale and must not feed bogus input or
+    // re-arm a dead endpoint.
+    if (completion_code != kCompletionCodeSuccess && completion_code != 13 /* Short Packet */)
+    {
+        ep.outstanding_phys = 0;
+        return;
+    }
+    if (XhciIsDeviceGone(dev) || XhciIsControllerGone(rt))
+    {
+        ep.outstanding_phys = 0;
+        return;
+    }
     if (ep.is_gamepad)
     {
         // Route into the drivers/input gamepad slot; the layout
@@ -154,17 +168,35 @@ void HidRouteCompletion(Runtime& rt, DeviceState& dev, HidEndpoint& ep, u32 resi
             ep.prev[b] = curr[b];
     }
 
-    // Re-queue a Normal TRB + ring this endpoint's doorbell.
+    // Re-queue a Normal TRB + ring this endpoint's doorbell. Store
+    // outstanding_phys and fence before ringing the doorbell so the
+    // controller observes the TRB cycle bit and HidPollEntry matches
+    // the next completion.
     const u64 trb = HidEnqueueNormalTrb(&ep, ep.buf_phys, ep.ep_max_packet);
     ep.outstanding_phys = trb;
     if (trb != 0)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("sfence" ::: "memory");
+#endif
         RingDoorbell(rt, dev.slot_id, ep.ep_xhci_idx);
+    }
+}
+
+void WakeHidPollTask(Runtime& rt)
+{
+    if (&rt >= g_poll_rt && &rt < g_poll_rt + kMaxControllers)
+    {
+        const u32 idx = u32(&rt - g_poll_rt);
+        duetos::sched::WaitQueueWakeOne(&g_poll_args[idx].wait);
+    }
 }
 
 void HidPollEntry(void* raw)
 {
     auto* arg = static_cast<PollTaskArg*>(raw);
     Runtime& rt = *arg->rt;
+    const u32 ctrlr_idx = (arg >= g_poll_args && arg < g_poll_args + kMaxControllers) ? u32(arg - g_poll_args) : 0u;
     const bool have_msix = (arg->irq_vector != 0);
     // Opt out of the hung-task detector — a HID poller in MSI-X
     // mode parks on the event-ring wait queue between USB events,
@@ -198,7 +230,7 @@ void HidPollEntry(void* raw)
             for (u32 i = 0; i < kMaxDevicesTotal && !consumed_by_hid; ++i)
             {
                 DeviceState& dev = g_devices[i];
-                if (!dev.in_use)
+                if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev))
                     continue;
                 for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
                 {
@@ -206,12 +238,37 @@ void HidPollEntry(void* raw)
                     if (!ep.ready || ep.outstanding_phys == 0 || ep.outstanding_phys != ptr)
                         continue;
                     consumed_by_hid = true;
-                    HidRouteCompletion(rt, dev, ep, residual);
+                    HidRouteCompletion(rt, dev, ep, completion_code, residual);
                     break;
                 }
             }
             if (!consumed_by_hid)
                 TrbEventCacheStash(ptr, completion_code, residual, /*trb_len=*/0);
+        }
+        // Recover any HID interrupt-IN Transfer Event (keyboard, mouse, or
+        // gamepad) that a concurrent EP0 control transfer (e.g. HID SET_REPORT
+        // rumble) drained from the shared event ring and stashed into the side
+        // cache. Doing this here under the single HidPollEntry owner avoids
+        // racing ring/buffer state or teardown from syscall threads.
+        for (u32 i = 0; i < kMaxDevicesTotal; ++i)
+        {
+            if (XhciIsControllerGone(rt))
+                break;
+            DeviceState& dev = g_devices[i];
+            if (!__atomic_load_n(&dev.in_use, __ATOMIC_ACQUIRE) || XhciIsDeviceGone(dev) || dev.ctrlr_idx != ctrlr_idx)
+                continue;
+            for (u32 ei = 0; ei < dev.hid_ep_count; ++ei)
+            {
+                HidEndpoint& ep = dev.hid_eps[ei];
+                if (!ep.ready || ep.outstanding_phys == 0)
+                    continue;
+                u32 code = 0;
+                u32 residual = 0;
+                u32 len_unused = 0;
+                if (!TrbEventCacheTake(ep.outstanding_phys, &code, &residual, &len_unused))
+                    continue;
+                HidRouteCompletion(rt, dev, ep, code, residual);
+            }
         }
         if (have_msix)
         {
@@ -781,6 +838,7 @@ bool InitOne(const HostControllerInfo& h, ControllerInfo& out)
                 arch::SerialWrite(" — falling back to tick-cadence polling\n");
             }
 
+            g_hid_recover_fn = WakeHidPollTask;
             duetos::sched::SchedCreate(HidPollEntry, &g_poll_args[idx], "xhci-hid-poll");
         }
     }
@@ -958,6 +1016,7 @@ void XhciInit()
         c.init_ok = false;
         c.noop_ok = false;
     }
+    g_hid_recover_fn = nullptr;
     for (u32 i = 0; i < kMaxControllers; ++i)
     {
         __atomic_store_n(&g_poll_rt[i].gone, true, __ATOMIC_RELEASE);

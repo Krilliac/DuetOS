@@ -36,6 +36,10 @@ pub const NODE_SIZE: usize = 256;
 pub const NODES_PER_BLOCK: usize = BLOCK_SIZE / NODE_SIZE; // 16
 pub const NAME_MAX: usize = 64;
 pub const MAX_INLINE_EXTENTS: usize = 8;
+pub const INDIRECT_EXTENT_MAGIC: u32 = u32::from_le_bytes(*b"DEXT");
+pub const INDIRECT_EXTENT_HEADER_BYTES: usize = 16;
+pub const MAX_INDIRECT_EXTENTS: usize = (BLOCK_SIZE - INDIRECT_EXTENT_HEADER_BYTES) / core::mem::size_of::<Extent>(); // 510
+pub const MAX_TOTAL_EXTENTS: usize = MAX_INLINE_EXTENTS + MAX_INDIRECT_EXTENTS; // 518
 
 // Fixed-position metadata. Everything after the CRC table moves with
 // the CRC table's length, which scales with the image size — see
@@ -331,13 +335,72 @@ pub const DIR_MAX_CHILDREN: u32 = (BLOCK_SIZE / core::mem::size_of::<u32>()) as 
 pub const SYMLINK_TARGET_MAX: u32 = 1024;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub struct Extent {
     pub block: u32,
     pub blocks: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<Extent>() == 8);
+
+/// 4 KiB single-level indirect extent block pointed to by
+/// `Node::indirect_extent_block` when a file requires more than
+/// `MAX_INLINE_EXTENTS` (8) extents. Raises per-file extent capacity to
+/// `MAX_TOTAL_EXTENTS` (8 inline + 510 indirect = 518 extents).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IndirectExtentBlock {
+    pub magic: u32,
+    pub count: u32, // 0..=MAX_INDIRECT_EXTENTS
+    pub reserved: [u32; 2],
+    pub extents: [Extent; MAX_INDIRECT_EXTENTS],
+}
+
+const _: () = assert!(core::mem::size_of::<IndirectExtentBlock>() == BLOCK_SIZE);
+const _: () = assert!(MAX_INDIRECT_EXTENTS == 510);
+const _: () = assert!(MAX_TOTAL_EXTENTS == 518);
+
+impl IndirectExtentBlock {
+    /// Validate header bytes (LE magic `"DEXT"`, zeroed reserved words, and
+    /// `count <= MAX_INDIRECT_EXTENTS`) and return `count`.
+    pub fn parse_header(block: &[u8; BLOCK_SIZE]) -> Option<u32> {
+        let magic = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let count = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let res0 = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        let res1 = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+        if magic != INDIRECT_EXTENT_MAGIC || res0 != 0 || res1 != 0 || count as usize > MAX_INDIRECT_EXTENTS {
+            return None;
+        }
+        Some(count)
+    }
+
+    /// Decode extent entry `idx` (`idx < MAX_INDIRECT_EXTENTS`) from a raw block.
+    pub fn read_extent(block: &[u8; BLOCK_SIZE], idx: usize) -> Extent {
+        debug_assert!(idx < MAX_INDIRECT_EXTENTS);
+        let off = INDIRECT_EXTENT_HEADER_BYTES + idx * core::mem::size_of::<Extent>();
+        let blk = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+        let blocks = u32::from_le_bytes([block[off + 4], block[off + 5], block[off + 6], block[off + 7]]);
+        Extent { block: blk, blocks }
+    }
+
+    /// Encode `extents` into a zeroed 4 KiB block buffer in canonical LE format.
+    /// Returns `false` if `extents.len() > MAX_INDIRECT_EXTENTS`.
+    pub fn encode_into(extents: &[Extent], dst: &mut [u8; BLOCK_SIZE]) -> bool {
+        if extents.len() > MAX_INDIRECT_EXTENTS {
+            return false;
+        }
+        dst.fill(0);
+        dst[0..4].copy_from_slice(&INDIRECT_EXTENT_MAGIC.to_le_bytes());
+        dst[4..8].copy_from_slice(&(extents.len() as u32).to_le_bytes());
+        for (i, ext) in extents.iter().enumerate() {
+            let off = INDIRECT_EXTENT_HEADER_BYTES + i * core::mem::size_of::<Extent>();
+            dst[off..off + 4].copy_from_slice(&ext.block.to_le_bytes());
+            dst[off + 4..off + 8].copy_from_slice(&ext.blocks.to_le_bytes());
+        }
+        true
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -402,10 +465,18 @@ pub struct Node {
     /// (name_len: u16, value_len: u16, name_bytes, value_bytes)
     /// records terminated by name_len == 0.
     pub xattr_extent: Extent,
-    pub pad: [u8; NODE_SIZE - 32 - NAME_MAX - 8 * MAX_INLINE_EXTENTS - 8],
+    /// Optional single-level indirect extent block LBA (`0` = inline extents
+    /// only). Carved from the start of the zeroed `pad` tail so existing
+    /// v3..v9 images remain bit-for-bit compatible. Canonical packing:
+    /// non-zero only on `NODE_KIND_FILE` when `extent_count == MAX_INLINE_EXTENTS`
+    /// and the indirect block holds `1..=MAX_INDIRECT_EXTENTS` overflow extents.
+    pub indirect_extent_block: u32,
+    pub pad: [u8; NODE_SIZE - 32 - NAME_MAX - 8 * MAX_INLINE_EXTENTS - 8 - 4],
 }
 
 const _: () = assert!(core::mem::size_of::<Node>() == NODE_SIZE);
+const _: () = assert!(core::mem::offset_of!(Node, xattr_extent) == 160);
+const _: () = assert!(core::mem::offset_of!(Node, indirect_extent_block) == 168);
 const _: () = assert!(core::mem::size_of::<Superblock>() <= BLOCK_SIZE);
 
 impl Node {
@@ -422,7 +493,8 @@ impl Node {
             name: [0u8; NAME_MAX],
             extents: [Extent { block: 0, blocks: 0 }; MAX_INLINE_EXTENTS],
             xattr_extent: Extent { block: 0, blocks: 0 },
-            pad: [0u8; NODE_SIZE - 32 - NAME_MAX - 8 * MAX_INLINE_EXTENTS - 8],
+            indirect_extent_block: 0,
+            pad: [0u8; NODE_SIZE - 32 - NAME_MAX - 8 * MAX_INLINE_EXTENTS - 8 - 4],
         }
     }
 

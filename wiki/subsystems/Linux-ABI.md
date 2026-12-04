@@ -70,9 +70,19 @@ The Linux thunks do **not** carry their own privilege model. Every
 effect a Linux binary can have on the system goes through a
 cap-gated native DuetOS syscall — file writes through `kCapFsWrite`,
 thread creation through `kCapSpawnThread`, and so on. Linux
-credential calls (`setuid`, `setgid`, capabilities, `prctl`) are
-facades that satisfy the ABI shape; they do not grant or revoke
-kernel authority. The kernel's locked effective Process capability
+credential calls (`setuid`, `setgid`) remain ABI-shape facades that do not
+grant authority. Linux `prctl` security-narrowing controls (`PR_CAPBSET_READ`,
+`PR_CAPBSET_DROP`, `PR_GET/SET_SECUREBITS`, `PR_SET/GET_NO_NEW_PRIVS`,
+`PR_CAP_AMBIENT`) are **kernel-authoritative** (`kernel/subsystems/linux/linux_caps.h`,
+`kernel/proc/process.{h,cpp}`, `kernel/security/broker.cpp`): `no_new_privs`
+latches monotonically on `core::Process` (inherited across spawn/fork, preserved
+across in-place `execve`), lowers `cap_ceiling` to durable caps, and causes
+`BrokerRequestElevation` to return `CeilingDenied`; `PR_CAPBSET_DROP` permanently
+lowers DuetOS `cap_ceiling` via `ProcessCapsDropMask` upon group exhaustion
+(`CAP_NET_BIND_SERVICE`+`CAP_NET_RAW` → `kCapNet`; `CAP_DAC_OVERRIDE`+`CAP_FOWNER`
+→ `kCapFsWrite`; 1:1 for `CAP_DAC_READ_SEARCH`, `CAP_NET_ADMIN`, `CAP_SYS_PTRACE`,
+`CAP_SYS_ADMIN`, `CAP_SYS_NICE`); and `PR_SET_SECUREBITS` enforces `SECBIT_*_LOCKED`
+immutability. The kernel's locked effective Process capability
 snapshot is the source of truth. See
 [Subsystem Isolation](../kernel/Subsystem-Isolation.md)
 and [Capabilities](../security/Capabilities.md).

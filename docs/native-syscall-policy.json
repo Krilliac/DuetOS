@@ -8797,6 +8797,52 @@
         "category": "system",
         "sensitive": false
       }
+    },
+    {
+      "arguments": [
+        {
+          "description": "gamepad slot index (0..3)",
+          "kind": "scalar",
+          "register": "rdi"
+        },
+        {
+          "description": "left (strong) motor speed, 0..65535",
+          "kind": "scalar",
+          "register": "rsi"
+        },
+        {
+          "description": "right (weak) motor speed, 0..65535",
+          "kind": "scalar",
+          "register": "rdx"
+        }
+      ],
+      "authorization": {
+        "capabilities": [
+          "kCapInput"
+        ],
+        "mode": "static",
+        "owner": "kernel/syscall/cap_gate.cpp",
+        "rationale": "The generated pre-dispatch capability gate requires every listed capability; the handler re-checks kCapInput as belt-and-braces."
+      },
+      "fuzz": {
+        "enabled": true,
+        "profile": "scalar"
+      },
+      "name": "SYS_GAMEPAD_RUMBLE",
+      "number": 234,
+      "object_rights": {
+        "mode": "none",
+        "owner": "none",
+        "rationale": "The slot index selects a kernel-owned driver slot; no HandleTable object is involved.",
+        "rights": []
+      },
+      "returns": "0 on success, u64(-1) on bad slot, disconnected slot, motor value above 0xFFFF, missing kCapInput, or transport write failure",
+      "status": "implemented",
+      "summary": "SYS_GAMEPAD_RUMBLE — drive the rumble motors of one HID gamepad slot. rdi = slot index (0..3), rsi = left (low-frequency / strong) motor speed 0..65535, rdx = right (high-frequency / weak) motor speed 0..65535, the XINPUT_VIBRATION wLeftMotorSpeed / wRightMotorSpeed values. The kernel stores the commanded speeds, encodes the slot's output report (descriptor-driven Output report or the generic XInput-style 8-byte report) and writes it to the device through the bound transport — xHCI Interrupt-OUT when the interface has an OUT endpoint, HID class SET_REPORT on EP0 otherwise — outside any spinlock. rax = 0 on success, u64(-1) on bad slot / disconnected slot / motor value above 0xFFFF / missing kCapInput / transport failure. Backs xinput1_3/xinput1_4 XInputSetState and the DirectInput8 force-feedback effect engine.",
+      "trace": {
+        "category": "graphics",
+        "sensitive": false
+      }
     }
   ]
 }

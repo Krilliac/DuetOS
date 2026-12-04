@@ -1165,7 +1165,9 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/beacon.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/eapol.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/net/wireless/fourway.cpp"
@@ -1179,6 +1181,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/pbkdf2.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/prf.cpp"
@@ -1186,6 +1189,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
         "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/fs_stubs.cpp"
 )
@@ -1199,6 +1203,86 @@ target_link_libraries(
 set_property(
     TARGET test_net_security_hardening
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_NET_SECURITY_HOST_STATICLIB}"
+)
+
+# ---------------------------------------------------------------------------
+# Wave 5: TLS 1.3 (RFC 8446) client + TlsSocket negotiation / TLS 1.2 fallback.
+# Real kernel TLS + crypto + EC TUs under ASan+UBSan, linked against the
+# `duetos_tls` Rust staticlib (the hosted shim supplies the panic handler).
+# RFC 8448 known answers, a byte-exact replay of the RFC's server flight, a
+# synthetic TLS 1.3 server loopback (RSA-PSS + ECDSA-P256), TLS 1.2 fallback,
+# RFC 8446 section 4.1.3 downgrade sentinel and hostile-input negatives.
+# Must stay inside the `if(NOT MSVC)` block (Unix/Clang lane) next to the
+# other whole-source network tests; reuses DUETOS_TLS_RLIB from above.
+# ---------------------------------------------------------------------------
+set(DUETOS_TLS13_HOST_SHIM "${DUETOS_HOST_RUST_DIR}/tls13_host_shim.rs")
+set(DUETOS_TLS13_HOST_STATICLIB
+    "${DUETOS_HOST_RUST_DIR}/duetos_tls13_host${CMAKE_STATIC_LIBRARY_SUFFIX}"
+)
+file(WRITE "${DUETOS_TLS13_HOST_SHIM}"
+"#![no_std]\n#![crate_type = \"staticlib\"]\nuse core::panic::PanicInfo;\nextern \"C\" { fn abort() -> !; }\n#[panic_handler]\nfn host_panic(_info: &PanicInfo) -> ! { unsafe { abort() } }\npub use duetos_tls::*;\n"
+)
+add_custom_command(
+    OUTPUT "${DUETOS_TLS13_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=staticlib
+            --extern "duetos_tls=${DUETOS_TLS_RLIB}"
+            "${DUETOS_TLS13_HOST_SHIM}"
+            -o "${DUETOS_TLS13_HOST_STATICLIB}"
+    DEPENDS "${DUETOS_TLS13_HOST_SHIM}" "${DUETOS_TLS_RLIB}"
+    COMMENT "Building hosted duetos_tls (TLS 1.3) static library"
+    VERBATIM
+)
+add_custom_target(duetos_tls13_host_rust DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}")
+
+# The two legacy AES TUs predate -Wconversion/-Wsign-conversion; relax just them.
+set_source_files_properties(
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+    PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+)
+
+add_host_test(tls13)
+target_compile_definitions(test_tls13 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_tls13
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_include_directories(
+    test_tls13
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+)
+target_sources(
+    test_tls13
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_socket.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+)
+add_dependencies(test_tls13 duetos_tls13_host_rust)
+target_link_libraries(
+    test_tls13
+    PRIVATE
+        "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_tls13
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
 )
 
 # Phase 3 Track 2: DNS compression-loop/spoofing, DHCP/NTP/ICMP(v6)/HTTP
@@ -1413,6 +1497,12 @@ target_include_directories(test_xinput_wire PRIVATE "${CMAKE_SOURCE_DIR}/../../u
 add_host_test(hid_gamepad)
 target_compile_definitions(test_hid_gamepad PRIVATE DUETOS_HOSTED_TEST=1)
 target_sources(test_hid_gamepad PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp")
+# Wave 5: Gamepad rumble (SYS_GAMEPAD_RUMBLE 234): hid_gamepad.cpp encoder/sink
+# table via the hosted seam + duet_xinput.h set_state/enable_ex +
+# dinput8_gamepad.h FFB engine.
+add_host_test(hid_rumble_ffb)
+target_compile_definitions(test_hid_rumble_ffb PRIVATE DUETOS_HOSTED_TEST=1)
+target_sources(test_hid_rumble_ffb PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/drivers/input/hid_gamepad.cpp")
 # Composite-HID descriptor parse: a device whose non-boot interface precedes
 # its boot keyboard must bind both. Links the real parser TU.
 add_host_test(xhci_hid_composite)
@@ -2387,3 +2477,8 @@ add_host_test(gdi32_path_geom)
 # Wave 4: msvcrt std::exception ABI + recursive CRT _lock/_unlock table
 # (userland/libs/msvcrt/msvcrt_exc.h).
 add_host_test(crt_cursor)
+
+# Wave 5: Linux prctl security controls — bounding set, securebits lock
+# immutability, no_new_privs, ambient capabilities, and DuetOS cap mapping
+# (kernel/subsystems/linux/linux_caps.h).
+add_host_test(linux_prctl_caps)

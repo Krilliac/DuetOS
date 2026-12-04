@@ -13,8 +13,8 @@ use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::format::{
-    BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE,
-    NODE_KIND_SYMLINK, SUPERBLOCK_LBA,
+    IndirectExtentBlock, BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, NODE_COUNT, NODE_KIND_DIR,
+    NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, SUPERBLOCK_LBA,
 };
 use crate::fs::{compute_sb_crc, Fs, FsError, FsResult};
 use crate::mkfs;
@@ -117,14 +117,24 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
 
         for id in 0..self.sb.node_count {
             let node = self.read_node_raw(id)?;
-            if node.kind == 0 {
+            if node.kind == NODE_KIND_UNUSED {
+                if node.indirect_extent_block != 0 {
+                    report.bad_extents += 1;
+                }
                 continue;
             }
             if node.kind != NODE_KIND_FILE && node.kind != NODE_KIND_DIR && node.kind != NODE_KIND_SYMLINK {
                 report.orphan_nodes += 1;
+                if node.indirect_extent_block != 0 {
+                    report.bad_extents += 1;
+                }
                 continue;
             }
+            if node.extent_count as usize > MAX_INLINE_EXTENTS {
+                report.bad_extents += 1;
+            }
             let n_ext = (node.extent_count as usize).min(MAX_INLINE_EXTENTS);
+            let mut capacity_bytes: u64 = 0;
             for i in 0..n_ext {
                 let e = node.extents[i];
                 if e.blocks == 0 {
@@ -137,6 +147,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                     report.bad_extents += 1;
                     continue;
                 }
+                capacity_bytes = capacity_bytes.saturating_add((e.blocks as u64) * (BLOCK_SIZE as u64));
                 for k in 0..e.blocks {
                     let b = e.block + k;
                     if want.is_set(b) {
@@ -150,6 +161,64 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
                         want.mark_used(b);
                     }
                 }
+            }
+
+            // Validate single-level indirect extent block (when present).
+            if node.indirect_extent_block != 0 {
+                if node.kind != NODE_KIND_FILE {
+                    report.bad_extents += 1;
+                } else {
+                    if node.extent_count as usize != MAX_INLINE_EXTENTS {
+                        report.bad_extents += 1;
+                    }
+                    let ib = node.indirect_extent_block;
+                    if ib < self.sb.data_lba || ib >= self.sb.total_blocks {
+                        report.bad_extents += 1;
+                    } else {
+                        if want.is_set(ib) {
+                            report.bad_extents += 1;
+                            report.leaked_blocks += 1;
+                        } else {
+                            want.mark_used(ib);
+                        }
+                        let mut ib_buf = [0u8; BLOCK_SIZE];
+                        self.dev.read_block(ib, &mut ib_buf).map_err(|_| FsError::Io)?;
+                        match IndirectExtentBlock::parse_header(&ib_buf) {
+                            Some(ind_count) if ind_count >= 1 => {
+                                for i in 0..(ind_count as usize) {
+                                    let e = IndirectExtentBlock::read_extent(&ib_buf, i);
+                                    if e.blocks == 0
+                                        || e.block < self.sb.data_lba
+                                        || e.block.checked_add(e.blocks).is_none()
+                                        || e.block + e.blocks > self.sb.total_blocks
+                                    {
+                                        report.bad_extents += 1;
+                                        continue;
+                                    }
+                                    capacity_bytes =
+                                        capacity_bytes.saturating_add((e.blocks as u64) * (BLOCK_SIZE as u64));
+                                    for k in 0..e.blocks {
+                                        let b = e.block + k;
+                                        if want.is_set(b) {
+                                            report.bad_extents += 1;
+                                            report.leaked_blocks += 1;
+                                        } else {
+                                            want.mark_used(b);
+                                        }
+                                    }
+                                }
+                                if (node.size_bytes as u64) > capacity_bytes {
+                                    report.bad_extents += 1;
+                                }
+                            }
+                            _ => {
+                                report.bad_extents += 1;
+                            }
+                        }
+                    }
+                }
+            } else if node.kind == NODE_KIND_FILE && (node.size_bytes as u64) > capacity_bytes {
+                report.bad_extents += 1;
             }
 
             // Account for per-node xattr block so fsck repair never frees a

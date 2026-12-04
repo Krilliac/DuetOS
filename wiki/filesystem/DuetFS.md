@@ -330,13 +330,18 @@ and the format stays trivially walkable from a Rust-only `no_std` crate.
 
 ## Pending work
 
-Tracked in [`Roadmap.md`](../reference/Roadmap.md):
+Landed in Waves 3–5: multi-block CRC table (up to 32 CRC blocks = 128 MiB via
+`DiskLayout::for_total_blocks`), journaled Copy-on-Write file-data and
+snapshot-pinned directory writes, and single-level 4 KiB indirect extent blocks
+(`Node::indirect_extent_block` at offset 168, `DEXT` magic, 510 indirect
+entries -> 518 total extents per file with full CoW/journal/snapshot/CRC/`fsck`
+support and automatic reclamation when shrinking `<= 8` extents).
 
-- Multi-block CRC table (lifts the 4 MiB cap to 32 MiB / 128 MiB).
+Remaining work tracked in [`Roadmap.md`](../reference/Roadmap.md):
+
 - Multi-block directories (raise the 1024-child cap).
-- Indirect extents (for files needing > 8 extents).
 - Separate dirent table (decouples hard-link names from the inode's `name`; supports `new_path` ≠ target's name).
 - B-tree directory index (when first directory grows past ~1000 entries).
-- **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed). CoW.
+- **Wire the journal / encryption / compression / snapshot crates into the live mount path** — the FFI exists and self-tests pass, but boot/auto-mount volumes are plain (unjournaled / unencrypted / uncompressed).
 - Re-enable on-disk auto-mount under an emulator (`duetfs.cpp:213` GAP).
 - Userland syscall surface (file open/read/write that route through DuetFS via the existing VFS).

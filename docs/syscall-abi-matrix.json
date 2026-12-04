@@ -4089,6 +4089,14 @@
   },
   {
     "abi": "native",
+    "number": 234,
+    "name": "SYS_GAMEPAD_RUMBLE",
+    "status": "implemented",
+    "owner": "kernel/syscall/syscall.h::SyscallNumber",
+    "fallback": "none (native syscall entry)"
+  },
+  {
+    "abi": "native",
     "number": 512,
     "name": "native_gapfill_0x200",
     "status": "translated",

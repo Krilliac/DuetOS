@@ -53,8 +53,9 @@ void __cdecl mainCRTStartup(void)
     Out("[xinput_smoke] XInputGetState(0)         = ");
     Out(ok_state ? "PASS\r\n" : "FAIL\r\n");
 
-    /* Vibration is accepted and dropped (no interrupt-OUT report
-     * writer yet), so a connected pad answers success. */
+    /* Vibration is real: XInputSetState drives the motors through
+     * SYS_GAMEPAD_RUMBLE (234). A connected pad answers success; an
+     * unconnected slot answers ERROR_DEVICE_NOT_CONNECTED. */
     BYTE vib[4] = {0};
     r = XInputSetState(0, vib);
     const int ok_vib = (r == (connected ? ERROR_SUCCESS_ : ERROR_NOT_CONNECTED_));
@@ -62,6 +63,42 @@ void __cdecl mainCRTStartup(void)
         fail = 1;
     Out("[xinput_smoke] XInputSetState(0)         = ");
     Out(ok_vib ? "PASS\r\n" : "FAIL\r\n");
+
+    /* XInputSetState argument + connection contract: NULL vibration is
+     * ERROR_BAD_ARGUMENTS; an out-of-range user index (>= 4) or unconnected
+     * slot is ERROR_DEVICE_NOT_CONNECTED (matching Windows XInput 1.3/1.4);
+     * a connected pad takes a real rumble command (and the stop command) and
+     * answers success. */
+    int ok_set_args = 1;
+    if (XInputSetState(0, (void*)0) != ERROR_BAD_ARGUMENTS_)
+        ok_set_args = 0;
+    if (XInputSetState(4, vib) != ERROR_NOT_CONNECTED_)
+        ok_set_args = 0;
+    for (DWORD i = 0; i < 4; ++i)
+    {
+        BYTE s[16] = {0};
+        if (XInputGetState(i, s) == ERROR_NOT_CONNECTED_ && XInputSetState(i, vib) != ERROR_NOT_CONNECTED_)
+            ok_set_args = 0;
+    }
+    if (connected)
+    {
+        WORD rumble[2] = {0x4000, 0x4000};
+        if (XInputSetState(0, rumble) != ERROR_SUCCESS_)
+            ok_set_args = 0;
+        /* Muted: the request is accepted but the motors are held at zero. */
+        XInputEnable(FALSE);
+        if (XInputSetState(0, rumble) != ERROR_SUCCESS_)
+            ok_set_args = 0;
+        XInputEnable(TRUE);
+        rumble[0] = 0;
+        rumble[1] = 0;
+        if (XInputSetState(0, rumble) != ERROR_SUCCESS_)
+            ok_set_args = 0;
+    }
+    if (!ok_set_args)
+        fail = 1;
+    Out("[xinput_smoke] XInputSetState arg/rumble = ");
+    Out(ok_set_args ? "PASS\r\n" : "FAIL\r\n");
 
     BYTE caps[20] = {0};
     r = XInputGetCapabilities(0, 0, caps);

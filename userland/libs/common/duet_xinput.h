@@ -129,6 +129,11 @@ extern "C"
         uint8_t tail;
         uint8_t count;
         uint8_t was_connected;
+        /* Last vibration the app requested for this slot (XInputSetState),
+         * kept so XInputEnable(FALSE) can silence the motors and
+         * XInputEnable(TRUE) can restore them. */
+        uint16_t rumble_left;
+        uint16_t rumble_right;
     } DuetXInputSlotState;
 
     /* Process-wide XInput state. All-zero initialization is valid and
@@ -144,6 +149,13 @@ extern "C"
 
     /* Wire query callback: fills *out_wire and returns non-zero if connected. */
     typedef int (*DuetXInputQueryWireFn)(uint32_t user_index, DuetGamepadWire* out_wire, void* fn_ctx);
+
+    /* Rumble callback: command one slot's motors (0..65535 each) through
+     * SYS_GAMEPAD_RUMBLE. Returns 0 on success, non-zero on failure. */
+    typedef int (*DuetXInputRumbleFn)(uint32_t slot, uint32_t left, uint32_t right, void* fn_ctx);
+
+    /* SYS_GAMEPAD_RUMBLE syscall number (abi/native_syscalls.json). */
+#define DUET_SYS_GAMEPAD_RUMBLE 234u
 
     /* ------------------------------------------------------------------
  * Internal freestanding atomic helpers
@@ -235,6 +247,88 @@ extern "C"
         }
 
         return duet_xinput_wire_to_state(wire, out);
+    }
+
+    /* ------------------------------------------------------------------
+ * XInputSetState + rumble-aware XInputEnable
+ * ------------------------------------------------------------------ */
+
+    /* XInputSetState(user_index, vibration). NULL vibration ->
+     * ERROR_BAD_ARGUMENTS; out-of-range user_index (>= XUSER_MAX_COUNT) or
+     * unconnected slot -> ERROR_DEVICE_NOT_CONNECTED (matching Windows
+     * XInput 1.3/1.4). The request is remembered per slot; while
+     * XInputEnable(FALSE) is in effect the motors are driven to (0, 0)
+     * instead, and the remembered request is restored by XInputEnable(TRUE).
+     * The syscall runs outside ctx->lock. */
+    DUET_XINPUT_INLINE uint32_t duet_xinput_set_state(DuetXInputContext* ctx, uint32_t user_index,
+                                                      const DuetXInputVibration* vibration,
+                                                      DuetXInputQueryWireFn query_fn, DuetXInputRumbleFn rumble_fn,
+                                                      void* fn_ctx)
+    {
+        if (!ctx || !vibration || !query_fn || !rumble_fn)
+            return DUET_XINPUT_ERROR_BAD_ARGUMENTS;
+        if (user_index >= DUET_XINPUT_MAX_SLOTS)
+            return DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+
+        DuetGamepadWire wire;
+        duet_xinput_zero_(&wire, (uint32_t)sizeof(wire));
+        if (query_fn(user_index, &wire, fn_ctx) == 0 || wire.connected == 0u)
+        {
+            duet_xinput_lock_(ctx);
+            ctx->slots[user_index].rumble_left = 0u;
+            ctx->slots[user_index].rumble_right = 0u;
+            duet_xinput_unlock_(ctx);
+            return DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+        }
+
+        const uint16_t left = vibration->wLeftMotorSpeed;
+        const uint16_t right = vibration->wRightMotorSpeed;
+        duet_xinput_lock_(ctx);
+        ctx->slots[user_index].rumble_left = left;
+        ctx->slots[user_index].rumble_right = right;
+        duet_xinput_unlock_(ctx);
+
+        const int muted = duet_xinput_is_disabled_(ctx);
+        if (rumble_fn(user_index, muted ? 0u : (uint32_t)left, muted ? 0u : (uint32_t)right, fn_ctx) != 0)
+            return DUET_XINPUT_ERROR_DEVICE_NOT_CONNECTED;
+        return DUET_XINPUT_ERROR_SUCCESS;
+    }
+
+    /* XInputEnable with rumble handling: flips the mute latch, then silences
+     * (enable == 0) or restores (enable != 0) the motors of every slot that
+     * has a non-zero remembered request and is still connected. Slots that
+     * never rumbled cost no syscall. */
+    DUET_XINPUT_INLINE void duet_xinput_enable_ex(DuetXInputContext* ctx, int enable, DuetXInputQueryWireFn query_fn,
+                                                  DuetXInputRumbleFn rumble_fn, void* fn_ctx)
+    {
+        if (!ctx)
+            return;
+        duet_xinput_enable(ctx, enable);
+        if (!query_fn || !rumble_fn)
+            return;
+        for (uint32_t i = 0u; i < DUET_XINPUT_MAX_SLOTS; ++i)
+        {
+            duet_xinput_lock_(ctx);
+            const uint32_t left = ctx->slots[i].rumble_left;
+            const uint32_t right = ctx->slots[i].rumble_right;
+            duet_xinput_unlock_(ctx);
+            if (left == 0u && right == 0u)
+                continue;
+            DuetGamepadWire wire;
+            duet_xinput_zero_(&wire, (uint32_t)sizeof(wire));
+            if (query_fn(i, &wire, fn_ctx) == 0 || wire.connected == 0u)
+            {
+                /* Pad unplugged while muted/active: forget its remembered
+                 * request so a later pad plugged into the same slot does not
+                 * inherit stale rumble state on unmute. */
+                duet_xinput_lock_(ctx);
+                ctx->slots[i].rumble_left = 0u;
+                ctx->slots[i].rumble_right = 0u;
+                duet_xinput_unlock_(ctx);
+                continue;
+            }
+            (void)rumble_fn(i, enable != 0 ? left : 0u, enable != 0 ? right : 0u, fn_ctx);
+        }
     }
 
     /* ------------------------------------------------------------------
@@ -401,6 +495,9 @@ extern "C"
     {
         if (!connected)
         {
+            /* An unplugged pad forgets its vibration request. */
+            slot->rumble_left = 0u;
+            slot->rumble_right = 0u;
             if (slot->was_connected != 0u || slot->count != 0u || slot->prev_mask != 0u)
                 duet_xinput_slot_reset_locked_(slot);
             return;

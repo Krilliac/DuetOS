@@ -67,6 +67,9 @@ void ResetHidInterfaceRecord(HidInterfaceRecord& iface)
     iface.ep_max_packet = 0;
     iface.ep_interval = 0;
     iface.report_desc_length = 0;
+    iface.out_ep_addr = 0;
+    iface.out_ep_max_packet = 0;
+    iface.out_ep_interval = 0;
     iface.bound = false;
 }
 
@@ -300,6 +303,58 @@ constexpr u8 kCompositeGamepadThenKeyboardConfigDescriptor[] = {
     0x0A,                   // bInterval
 };
 
+// Report-protocol gamepad with BOTH an interrupt-IN endpoint (input
+// reports, EP1 IN) and an interrupt-OUT endpoint (rumble / output
+// reports, EP2 OUT) -- the Xbox-360-style wired pad shape. The parser
+// must capture the OUT endpoint alongside the IN one.
+//
+// wTotalLength = 9 (config) + 9 (iface) + 9 (HID) + 7 + 7 = 41 = 0x29.
+constexpr u8 kGamepadWithInterruptOutConfigDescriptor[] = {
+    0x09,
+    kDescTypeConfig,
+    0x29,
+    0x00,
+    0x01,
+    0x01,
+    0x00,
+    0xA0,
+    0x32,
+    0x09,
+    kDescTypeInterface,
+    0x00,
+    0x00,
+    0x02,
+    kIfaceClassHid,
+    0x00,
+    0x00,
+    0x00,
+    0x09,
+    kDescTypeHid,
+    0x11,
+    0x01,
+    0x00,
+    0x01,
+    kDescTypeReport,
+    0x60,
+    0x00,
+    // Endpoint 1 IN (interrupt).
+    0x07,
+    kDescTypeEndpoint,
+    0x81,
+    kEpAttrTypeInterrupt,
+    0x20,
+    0x00,
+    0x08,
+    // Endpoint 2 OUT (interrupt).
+    0x07,
+    kDescTypeEndpoint,
+    0x02,
+    kEpAttrTypeInterrupt,
+    0x40,
+    0x00,
+    0x04,
+};
+
 } // namespace
 
 // Walk a USB Configuration descriptor collecting EVERY HID interface
@@ -411,18 +466,33 @@ bool ParseConfigForHidBoot(const u8* buf, u32 len, PortRecord& port)
         {
             CaptureHidReportDescriptorLength(buf + off, dlen, port.hid_ifaces[cur]);
         }
-        else if (cur != kNoIface && dtype == kDescTypeEndpoint && dlen >= 7 && port.hid_ifaces[cur].ep_addr == 0)
+        else if (cur != kNoIface && dtype == kDescTypeEndpoint && dlen >= 7)
         {
             const u8 bEndpointAddress = buf[off + 2];
             const u8 bmAttributes = buf[off + 3];
             const u16 wMaxPacketSize = u16(u16(buf[off + 4]) | u16(u16(buf[off + 5]) << 8));
             const u8 bInterval = buf[off + 6];
-            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt && (bEndpointAddress & kEpAddrDirIn))
+            HidInterfaceRecord& rec = port.hid_ifaces[cur];
+            if ((bmAttributes & kEpAttrTypeMask) == kEpAttrTypeInterrupt)
             {
-                HidInterfaceRecord& rec = port.hid_ifaces[cur];
-                rec.ep_addr = bEndpointAddress;
-                rec.ep_max_packet = wMaxPacketSize & 0x7FF;
-                rec.ep_interval = bInterval;
+                if ((bEndpointAddress & kEpAddrDirIn) != 0)
+                {
+                    // First interrupt-IN endpoint feeds input reports.
+                    if (rec.ep_addr == 0)
+                    {
+                        rec.ep_addr = bEndpointAddress;
+                        rec.ep_max_packet = wMaxPacketSize & 0x7FF;
+                        rec.ep_interval = bInterval;
+                    }
+                }
+                else if ((bEndpointAddress & 0x0Fu) != 0 && rec.out_ep_addr == 0)
+                {
+                    // First interrupt-OUT endpoint carries output
+                    // (rumble) reports; absent => SET_REPORT on EP0.
+                    rec.out_ep_addr = bEndpointAddress;
+                    rec.out_ep_max_packet = wMaxPacketSize & 0x7FF;
+                    rec.out_ep_interval = bInterval;
+                }
             }
         }
         off += dlen;
@@ -547,6 +617,21 @@ void XhciDescriptorSelfTest()
         ExpectEq(u32(port.hid_ifaces[0].ep_max_packet), 0x20, "gamepad max_packet");
         ExpectEq(u32(port.hid_ifaces[0].ep_interval), 8, "gamepad interval");
         ExpectEq(u32(port.hid_ifaces[0].report_desc_length), 0x60, "gamepad report len");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_addr), 0, "gamepad without OUT endpoint has none");
+    }
+
+    {
+        PortRecord port{};
+        const bool ok = ParseConfigForHidBoot(kGamepadWithInterruptOutConfigDescriptor,
+                                              sizeof(kGamepadWithInterruptOutConfigDescriptor), port);
+        ExpectEq(u32(ok), 1, "gamepad+OUT parse_ok");
+        ExpectEq(u32(port.hid_iface_count), 1, "gamepad+OUT iface count");
+        ExpectEq(u32(port.hid_gamepad), 1, "gamepad+OUT candidate flag");
+        ExpectEq(u32(port.hid_ifaces[0].ep_addr), 0x81, "gamepad+OUT IN endpoint kept");
+        ExpectEq(u32(port.hid_ifaces[0].ep_max_packet), 0x20, "gamepad+OUT IN max_packet");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_addr), 0x02, "gamepad+OUT interrupt-OUT endpoint captured");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_max_packet), 0x40, "gamepad+OUT OUT max_packet");
+        ExpectEq(u32(port.hid_ifaces[0].out_ep_interval), 0x04, "gamepad+OUT OUT interval");
     }
 
     arch::SerialWrite(

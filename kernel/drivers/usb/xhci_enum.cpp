@@ -44,6 +44,12 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
 {
     __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.in_use, false, __ATOMIC_RELEASE);
+    for (u32 e = 0; e < kMaxHidInterfacesPerPort; ++e)
+        __atomic_store_n(&dev.hid_eps[e].rumble.valid, false, __ATOMIC_RELEASE);
+    // Advance the monotonic generation immediately (skipping 0 on wrap) so any
+    // stale HidRumbleTransport snapshot fails fast even if the slot is reused.
+    if (__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL) == 0u)
+        (void)__atomic_add_fetch(&dev.device_gen, 1u, __ATOMIC_ACQ_REL);
     {
         XhciSpinLockGuard guard(dev.bulk_in_lock);
         dev.bulk_in_ready = false;
@@ -62,7 +68,21 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
         dev.evt_in_ring = nullptr;
         dev.evt_in_ring_slots = 0;
     }
+    {
+        XhciSpinLockGuard guard(dev.int_out_lock);
+        dev.int_out_ready = false;
+        dev.int_out_ring = nullptr;
+        dev.int_out_ring_slots = 0;
+        dev.int_out_buf_virt = nullptr;
+        dev.int_out_buf_phys = 0;
+    }
     while (__atomic_exchange_n(&dev.ep0_in_use, 1u, __ATOMIC_ACQUIRE) != 0u)
+    {
+#if !defined(DUETOS_HOST_TEST)
+        asm volatile("pause" : : : "memory");
+#endif
+    }
+    while (__atomic_exchange_n(&dev.int_out_busy, 1u, __ATOMIC_ACQUIRE) != 0u)
     {
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("pause" : : : "memory");
@@ -71,6 +91,7 @@ void ResetDeviceState(DeviceState& dev, bool keep_gone)
     ZeroBytes(&dev, __builtin_offsetof(DeviceState, ep0_in_use));
     if (keep_gone)
         __atomic_store_n(&dev.gone, true, __ATOMIC_RELEASE);
+    __atomic_store_n(&dev.int_out_busy, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&dev.ep0_in_use, 0u, __ATOMIC_RELEASE);
 }
 
@@ -562,6 +583,28 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
         return false;
     }
 
+    // Configure the optional interrupt-OUT (rumble) endpoint BEFORE
+    // the interrupt-IN ring is primed: Configure Endpoint completion
+    // waiting consumes the shared event ring, and a pad that reports
+    // right after its IN TRB is queued would have that Transfer Event
+    // stashed away from the poll task, wedging the endpoint. A failed
+    // configure just means output reports use HID SET_REPORT on EP0.
+    u8 rumble_out_ep = 0;
+    if (iface.out_ep_addr != 0 && iface.out_ep_max_packet != 0)
+    {
+        const u8 out_interval = u8(HidXhciInterval(dev->speed, iface.out_ep_interval));
+        if (XhciConfigureInterruptOutEndpoint(dev->slot_id, iface.out_ep_addr, iface.out_ep_max_packet, out_interval))
+        {
+            rumble_out_ep = iface.out_ep_addr;
+        }
+        else
+        {
+            arch::SerialWrite("[xhci]   interrupt-OUT configure failed, rumble falls back to SET_REPORT ep=");
+            arch::SerialWriteHex(iface.out_ep_addr);
+            arch::SerialWrite("\n");
+        }
+    }
+
     if (!ConfigureHidInterruptIn(rt, dev, ep, iface))
     {
         // Roll back the input-driver registration so the connected
@@ -576,6 +619,22 @@ bool BringUpHidGamepad(Runtime& rt, PortRecord& port, HidInterfaceRecord& iface)
     ep->is_gamepad = true;
     ep->gamepad_slot = slot;
     iface.bound = true;
+
+    // Rumble transport: the interface's interrupt-OUT endpoint when
+    // one was configured above, HID SET_REPORT on EP0 otherwise. Either
+    // way the pad gets a sink, because every HID class device must
+    // accept SET_REPORT.
+    ep->rumble.slot_id = dev->slot_id;
+    ep->rumble.interface_num = iface.interface_num;
+    ep->rumble.int_out_ep = rumble_out_ep;
+    ep->rumble.report_id = layout.rumble_present ? layout.rumble_report_id : u8(0);
+    ep->rumble.device_gen = __atomic_load_n(&dev->device_gen, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&ep->rumble.valid, true, __ATOMIC_RELEASE);
+    (void)input::GamepadBindRumbleSink(slot, HidGamepadRumbleSink, &ep->rumble);
+    arch::SerialWrite("[xhci]   gamepad rumble transport: ");
+    arch::SerialWrite(ep->rumble.int_out_ep != 0 ? "interrupt-OUT ep=" : "SET_REPORT iface=");
+    arch::SerialWriteHex(ep->rumble.int_out_ep != 0 ? ep->rumble.int_out_ep : iface.interface_num);
+    arch::SerialWrite("\n");
     arch::SerialWrite("[xhci]   HID gamepad layout: iface=");
     arch::SerialWriteHex(iface.interface_num);
     arch::SerialWrite(" report_bits=");

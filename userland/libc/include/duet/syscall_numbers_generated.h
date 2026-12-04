@@ -233,4 +233,5 @@ enum duet_native_syscall_number
     DUET_SYS_STDIN_PEEK = 231,
     DUET_SYS_FILE_TRUNCATE = 232,
     DUET_SYS_DLL_LIFECYCLE = 233,
+    DUET_SYS_GAMEPAD_RUMBLE = 234,
 };

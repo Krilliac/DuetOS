@@ -455,7 +455,7 @@ fn repeated_random_overwrites_never_exhaust_extents_or_leak_blocks() {
                 "step {step}: extent_count {} exceeded MAX_INLINE_EXTENTS",
                 node.extent_count
             );
-            assert_eq!(node.total_blocks(), file_blocks as u32);
+            assert_eq!(fs.node_total_blocks(&node).expect("total blocks"), file_blocks as u32);
         }
 
         let mut got = vec![0u8; file_len];

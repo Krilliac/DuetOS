@@ -38,6 +38,49 @@ extern "C"
                                            uint32_t* out_leaf_len);
     bool duetos_tls_parse_server_hello_done(const uint8_t* body, uint32_t len);
 
+    // ---- TLS 1.3 (RFC 8446) ingress parsers --------------------------
+    // Mirror `DuetosTls13ServerHello` / `DuetosTls13Certificate` in
+    // kernel/net/tls_rust/src/lib.rs (#[repr(C)], same field order).
+
+    typedef struct DuetosTls13ServerHello
+    {
+        uint8_t random[32];
+        uint16_t legacy_version;   // must be 0x0303
+        uint16_t selected_version; // 0x0304 iff supported_versions present, else == legacy_version
+        uint16_t cipher;
+        uint16_t key_share_group; // 0x001D for ServerHello; selected_group for HRR; 0 if absent
+        uint8_t key_share[32];    // valid iff has_key_share
+        uint8_t has_key_share;    // 0/1
+        uint8_t is_hrr;           // random == HelloRetryRequest magic
+        uint8_t session_id_len;   // <= 32
+        uint8_t session_id[32];
+    } DuetosTls13ServerHello;
+
+    // Pointers alias the caller's `body`; intermediates beyond 8 are
+    // silently dropped.
+    typedef struct DuetosTls13Certificate
+    {
+        const uint8_t* leaf;
+        uint32_t leaf_len;
+        const uint8_t* inter[8];
+        uint32_t inter_len[8];
+        uint32_t inter_count;
+    } DuetosTls13Certificate;
+
+    // Bitmask of extensions the client actually offered that the server is
+    // permitted to echo inside EncryptedExtensions (RFC 8446 §4.2).
+#define DUETOS_TLS13_EE_SERVER_NAME 0x01u
+#define DUETOS_TLS13_EE_SUPPORTED_GROUPS 0x02u
+#define DUETOS_TLS13_EE_RECORD_SIZE_LIMIT 0x04u
+
+    bool duetos_tls13_parse_server_hello(const uint8_t* body, uint32_t len, DuetosTls13ServerHello* out);
+    bool duetos_tls13_parse_certificate(const uint8_t* body, uint32_t len, DuetosTls13Certificate* out);
+    bool duetos_tls13_parse_encrypted_extensions(const uint8_t* body, uint32_t len, uint32_t allowed_mask);
+    bool duetos_tls13_parse_cert_verify(const uint8_t* body, uint32_t len, uint16_t* out_algorithm,
+                                        const uint8_t** out_sig, uint32_t* out_sig_len);
+    bool duetos_tls13_strip_inner_plaintext(const uint8_t* pt, uint32_t len, uint8_t* out_content_type,
+                                            uint32_t* out_payload_len);
+
 #ifdef __cplusplus
 }
 #endif

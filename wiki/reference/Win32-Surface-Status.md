@@ -2953,10 +2953,12 @@ size/guid heuristics), `Acquire`, `Unacquire`, `Poll`, `GetCapabilities`
 `GetDeviceState` (routes keyboard/mouse to `SYS_WIN_GET_KEYSTATE` /
 `SYS_WIN_GET_CURSOR` / `SYS_WIN_GET_MOUSE_DELTA`, and gamepads to
 `SYS_GAMEPAD_STATE` (230) mapped into `DIJOYSTATE` / `DIJOYSTATE2` with
-host contract coverage in `tests/host/test_dinput8_gamepad.cpp`).
-`// GAP:` Force-feedback effects (`CreateEffect` / `EnumEffects` /
-`SendForceFeedbackCommand` return `DIERR_UNSUPPORTED` until an HID
-interrupt-OUT writer exists).
+host contract coverage in `tests/host/test_dinput8_gamepad.cpp`), and
+**REAL** force-feedback (`CreateEffect`, `EnumEffects`, `GetEffectInfo`,
+`GetForceFeedbackState`, `SendForceFeedbackCommand`, and a 13-slot
+`IDirectInputEffect` COM surface with a 16-slot per-device effect pool
+routing constant/ramp/periodic force scaling through `SYS_GAMEPAD_RUMBLE`
+(234), pinned by `tests/host/test_hid_rumble_ffb.cpp`).
 
 ### xinput1_4.dll  (~127 LOC) — `XInputGetState`, `XInputSetState`, `XInputGetCapabilities`, `XInputGetBatteryInformation`, `XInputGetKeystroke`, `XInputEnable`
 
@@ -2980,11 +2982,13 @@ sides `static_assert` the 44-byte size, and the kernel rejects any
   kernel's 8-bit values to XInput's 16-bit range by `* 257`, so
   `0xFF` maps exactly to `0xFFFF`. The flags filter argument is
   ignored because every DuetOS slot is a gamepad.
-- `XInputSetState` — STUB. Validates the slot (an empty one
-  returns `ERROR_DEVICE_NOT_CONNECTED`), then accepts the
-  vibration request and drops it, returning `ERROR_SUCCESS`. There
-  is no rumble output path: the HID driver has no interrupt-OUT
-  report writer yet.
+- `XInputSetState` — REAL. Validates `vibration != NULL` and slot bounds
+  (`ERROR_BAD_ARGUMENTS` = 160), queries slot connection
+  (`ERROR_DEVICE_NOT_CONNECTED` = 1167), honours the `XInputEnable` mute
+  latch (driving `(0, 0)` while muted and restoring on re-enable), and
+  dispatches motor speeds through `SYS_GAMEPAD_RUMBLE` (234, `kCapInput`)
+  to the bound xHCI Interrupt-OUT / HID `SET_REPORT` sink (`xinput1_4.dll`
+  and `xinput1_3.dll`; pinned by `tests/host/test_hid_rumble_ffb.cpp`).
 - `XInputGetBatteryInformation` — GAP: the connection state is
   real, but every connected pad is reported `BATTERY_TYPE_WIRED` /
   `BATTERY_LEVEL_FULL`. No battery level is plumbed through the

@@ -8,6 +8,12 @@
 /*
  * DuetOS — TLS 1.2 client (Tier 1 scaffold).
  *
+ * TLS 1.3 (RFC 8446) lives next door in net/tls13.{h,cpp}; the driver in
+ * net/tls_socket.cpp offers both in one ClientHello and falls back to this
+ * TLS 1.2 state machine when the server answers with TLS 1.2. This module
+ * also owns the shared record/handshake framing helpers and the Rust-backed
+ * ingress parsers' C++ wrappers.
+ *
  * Single-cipher-suite TLS 1.2 client per RFC 5246, narrowed to:
  *   - TLS_RSA_WITH_AES_128_GCM_SHA256 (RFC 5288)
  *   - 96-bit explicit IV (TLS 1.2 GCM record-layer convention)
@@ -320,6 +326,10 @@ struct Connection
     crypto::RsaPublicKey server_rsa;
     bool server_hello_seen;
     bool server_cert_seen;
+    // Set by ConnectionStartWithClientHello (the TLS 1.3-capable path) so
+    // DispatchServerHandshake enforces RFC 8446 §4.1.3 downgrade-sentinel
+    // rejection even when a hostile peer splits ServerHello across records.
+    bool check_tls13_downgrade;
 
     // Optional certificate-body verifier invoked synchronously inside
     // DispatchServerHandshake on the exact reassembled Certificate body
@@ -388,6 +398,24 @@ struct Connection
 /// length. Advances state to SentClientHello.
 u32 ConnectionStart(Connection* c, const u8 client_random[kClientRandomBytes], const u8 pms[kPreMasterSecretBytes],
                     const char* hostname, u8* out, u32 cap);
+
+/// Same as ConnectionStart, but the ClientHello is supplied by the
+/// caller as a complete handshake message (`ch_msg` = type 0x01 | u24
+/// length | body, exactly `ch_msg_len` bytes) instead of being built
+/// here. The message is mixed into the transcript and wrapped as the
+/// record returned in `out`. This is how the TLS 1.3-capable client
+/// (net/tls13.h) offers 1.3 AND 1.2 in one ClientHello yet still falls
+/// back to this state machine when the server answers with TLS 1.2: the
+/// transcript then covers the exact bytes that went on the wire.
+/// `client_random` MUST be the random embedded in `ch_msg`.
+u32 ConnectionStartWithClientHello(Connection* c, const u8 client_random[kClientRandomBytes],
+                                   const u8 pms[kPreMasterSecretBytes], const char* hostname, const u8* ch_msg,
+                                   u32 ch_msg_len, u8* out, u32 cap);
+
+/// Scrub every secret held by `c` (pre-master, master, write keys / IV
+/// salts) and the handshake reassembly buffer. Leaves `state` and `err`
+/// untouched so a caller can still report why a connection ended.
+void ConnectionWipeSecrets(Connection* c);
 
 /// Feed bytes received from the server. The state machine peels
 /// off complete TLS records, advances state, and emits whatever

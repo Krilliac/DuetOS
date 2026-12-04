@@ -11,12 +11,18 @@
 // length-prefix encoding gets caught BEFORE it reaches the
 // X.509 parser.
 //
-// The harness selects which parser to drive via the first
-// input byte; the rest of the input is the body. That way one
-// corpus exercises all five entry points and libFuzzer's
+// The TLS 1.3 ingress parsers (ServerHello / HelloRetryRequest,
+// Certificate, EncryptedExtensions, CertificateVerify, inner-
+// plaintext padding strip) are driven through their raw Rust FFI
+// entry points from duetos_tls.h.
+//
+// The harness selects which parser to drive via the low nibble of
+// the first input byte; the rest of the input is the body. That
+// way one corpus exercises all ten entry points and libFuzzer's
 // coverage-guided mutator distributes input among them.
 
 #include "net/tls.h"
+#include "duetos_tls.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,8 +36,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     const duetos::u8* body = reinterpret_cast<const duetos::u8*>(data) + 1;
     const duetos::u32 body_len = static_cast<duetos::u32>(size - 1);
 
-    // Five parsers, dispatched by the low bits of the selector.
-    switch (sel & 0x7)
+    // Ten parsers, dispatched by the low nibble of the selector.
+    switch (sel & 0xF)
     {
     case 0:
     {
@@ -62,6 +68,36 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     case 4:
         (void)duetos::net::tls::TlsParseServerHelloDone(body, body_len);
         break;
+    case 5:
+    {
+        DuetosTls13ServerHello sh{};
+        (void)duetos_tls13_parse_server_hello(body, body_len, &sh);
+        break;
+    }
+    case 6:
+    {
+        DuetosTls13Certificate cert{};
+        (void)duetos_tls13_parse_certificate(body, body_len, &cert);
+        break;
+    }
+    case 7:
+        (void)duetos_tls13_parse_encrypted_extensions(body, body_len, static_cast<uint32_t>((sel >> 4) & 0x7u));
+        break;
+    case 8:
+    {
+        uint16_t algorithm = 0;
+        const uint8_t* sig = nullptr;
+        uint32_t sig_len = 0;
+        (void)duetos_tls13_parse_cert_verify(body, body_len, &algorithm, &sig, &sig_len);
+        break;
+    }
+    case 9:
+    {
+        uint8_t content_type = 0;
+        uint32_t payload_len = 0;
+        (void)duetos_tls13_strip_inner_plaintext(body, body_len, &content_type, &payload_len);
+        break;
+    }
     default:
     {
         // Run them all so a chained-record-then-handshake-then-cert

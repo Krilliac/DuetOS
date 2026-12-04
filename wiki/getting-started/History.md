@@ -1872,6 +1872,32 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
   vtable/ctors/dtor/`what()` in `msvcrt.dll` (`msvcrt_exc.h`, retiring 3
   `thunks_table.inc` `// STUB:` rows, pinned by `tests/host/test_crt_cursor.cpp`).
 
+### Wave 5 — DuetFS indirect extents, TLS 1.3, Linux `prctl` security controls, and USB HID rumble / FFB (2026-12-04)
+
+- **DuetFS indirect extents:** Carved `Node::indirect_extent_block` (offset 168,
+  bit-identical with v3..v9) for 4 KiB CRC-checked `DEXT` indirect extent blocks
+  (510 indirect + 8 inline = 518 extents/file) with full CoW/journal/snapshot/`fsck`
+  support and automatic reclamation on shrink `<= 8` (`indirect_tests.rs`, 59/59
+  `duetfs` Rust tests).
+- **TLS 1.3 (RFC 8446) client protocol:** Added `kernel/net/tls13.{h,cpp}`,
+  `no_std` Rust parsers in `kernel/net/tls_rust/` (`duetos_tls13_*`, 80/80 tests,
+  `fuzz_tls` selectors 5–9), X25519 + HKDF-SHA-256 key schedule, RSA-PSS +
+  ECDSA-P256 `CertificateVerify`, RFC 8446 §4.1.3 downgrade protection, and
+  automatic TLS 1.3 / TLS 1.2 negotiation in `TlsSocketHandshake`
+  (`[net/tls-selftest] PASS (rfc8446 tls13)`, `tests/host/test_tls13.cpp`).
+- **Kernel-authoritative Linux `prctl` security controls:** Retired all 5
+  `syscall_misc.cpp` `prctl` `// STUB:` markers (`PR_CAPBSET_READ`/`DROP`,
+  `PR_SET_SECUREBITS`, `PR_SET_NO_NEW_PRIVS`, `PR_CAP_AMBIENT`) via
+  `linux_caps.h`, monotonic `Process::no_new_privs` + `BrokerRequestElevation`
+  `CeilingDenied` enforcement, and `ProcessCapsDropMask` ceiling narrowing
+  (`tests/host/test_linux_prctl_caps.cpp`).
+- **USB HID Interrupt-OUT & Gamepad Rumble / FFB:** Added xHCI Interrupt-OUT +
+  EP0 `SET_REPORT` fallback, `hid_gamepad` descriptor-driven/Xbox 360 rumble
+  encoder & out-of-lock dispatch sinks, `kCapInput`-gated `SYS_GAMEPAD_RUMBLE`
+  (`234`), real `XInputSetState` in `xinput1_4`/`xinput1_3` (retiring 2 STUBs),
+  and `dinput8` `IDirectInputEffect` force-feedback (retiring 3 GAPs;
+  `tests/host/test_hid_rumble_ffb.cpp`, `xinput_smoke`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

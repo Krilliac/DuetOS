@@ -5,17 +5,21 @@
 > **Execution context:** Kernel — runs in the calling process's context
 > on top of a TCP socket; never on the IRQ RX path
 >
-> **Maturity:** active — TLS 1.2 client (RSA + ECDHE-ECDSA web roots)
-> lands end-to-end; `wget https://` and the browser fetch over it
+> **Maturity:** active — TLS 1.3 (RFC 8446, `TLS_AES_128_GCM_SHA256` + X25519)
+> and TLS 1.2 RSA fallback land end-to-end; `wget https://` and the browser
+> negotiate TLS 1.3 automatically via `TlsSocketConnect`
 
 ## Overview
 
-`kernel/net/tls.{h,cpp}` is the in-kernel TLS 1.2 client. It drives a
-full handshake against a real server over a TCP socket, encrypts and
-decrypts the record layer, validates the server's certificate chain
-against an embedded root store, and hands a plaintext byte stream to the
-HTTP client above it. The HTTPS path is what `wget https://`, the
-browser, and the install fetchers use.
+`kernel/net/tls13.{h,cpp}` + `kernel/net/tls.{h,cpp}` + `kernel/net/tls_socket.{h,cpp}`
+implement the in-kernel TLS 1.3 (RFC 8446) client with transparent TLS 1.2
+fallback. A single `ClientHello` offers `TLS_AES_128_GCM_SHA256` (`0x1301`) +
+`supported_versions {1.3, 1.2}` + X25519 `key_share` + SNI + `TLS_RSA_WITH_AES_128_GCM_SHA256`
+(`0x009C`); `TlsSocketHandshake` selects TLS 1.3 when the server negotiates
+`0x0304`, runs the RFC 8446 HKDF-SHA-256 key schedule, verifies `CertificateVerify`
+(`rsa_pss_rsae_sha256` or `ecdsa_secp256r1_sha256`) and server `Finished`,
+enforces RFC 8446 §4.1.3 downgrade sentinels, validates the certificate chain
+against the embedded root store, and exposes encrypted stream I/O to HTTP callers.
 
 This page was originally a roadmap for work that has since landed; it now
 documents the shipped client and its known limits.
@@ -156,17 +160,15 @@ documents the shipped client and its known limits.
 
 ## Rust vs C++ split
 
-The five untrusted byte-walkers — record header, handshake header,
-ServerHello body, Certificate-message body, ServerHelloDone body — are
-implemented in the `duetos_tls` Rust crate
-(`kernel/net/tls_rust/src/lib.rs`, `no_std`, FFI-walled). They are
-**live**, not dead: the C++ wrappers in `tls.cpp` (`TlsPeekRecord`,
-`TlsPeekHandshake`, `TlsParseServerHello`, `TlsParseCertificateLeaf`,
-`TlsParseServerHelloDone`, `tls.cpp:268` onward) delegate straight to
-`duetos_tls_*` and translate the FFI structs back into the `tls.h`
-shapes. The C++ side owns the public API, the handshake state machine,
-the crypto, and the cert chain; the Rust crate owns only the
-bounds-checked parsing of peer-controlled lengths. See
+The untrusted byte-walkers — TLS 1.2 record/handshake/ServerHello/Certificate/ServerHelloDone
+parsers AND TLS 1.3 ServerHello/HRR, EncryptedExtensions, Certificate,
+CertificateVerify, and inner-plaintext padding-strip parsers (`duetos_tls13_*`) —
+are implemented in the `duetos_tls` Rust crate (`kernel/net/tls_rust/src/lib.rs`,
+`no_std`, FFI-walled, 80 hosted tests, fuzzed by `tests/fuzz/fuzz_tls.cpp`
+selectors 0–9). They are **live**, not dead: `tls.cpp` and `tls13.cpp` delegate
+directly to `duetos_tls_*` / `duetos_tls13_*`. The C++ side owns the public API,
+the TLS 1.3/1.2 state machines, HKDF/X25519/AEAD/signature crypto, and the cert
+chain; the Rust crate owns bounds-checked parsing of peer-controlled lengths. See
 [Rust Subsystems](../tooling/Rust-Subsystems.md).
 
 ## Capability / Privilege Surface
@@ -202,6 +204,11 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
   Hosted mirror: `tests/host/test_x509_verify.cpp` (gates every PR).
 - `[tls] PASS (prf + cke + record-aead + transcript + finished +
   srv-fin verify)`.
+- `[net/tls-selftest] PASS (rfc8446 tls13)` (RFC 8448 key-schedule KATs,
+  AEAD tamper/seq/exhaustion, downgrade sentinel, and hostile-record state
+  checks; hosted mirror `tests/host/test_tls13.cpp` adds RFC 8448 byte-exact
+  server-flight replay, synthetic RSA-PSS + ECDSA-P256 loopback, and TLS 1.2
+  fallback).
 
 ## Known Limits / GAPs
 

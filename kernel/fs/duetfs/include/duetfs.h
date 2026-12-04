@@ -80,6 +80,9 @@ inline constexpr u32 kLz4MaxInputBytes = 64 * 1024 * 1024;
 inline constexpr u32 kEncryptedNo = 0;
 inline constexpr u32 kEncryptedAesXts256 = 1;
 inline constexpr u32 kMaxInlineExtents = 8;
+inline constexpr u32 kIndirectExtentMagic = 0x54584544u; // "DEXT" little-endian
+inline constexpr u32 kMaxIndirectExtents = 510;
+inline constexpr u32 kMaxTotalExtents = kMaxInlineExtents + kMaxIndirectExtents;
 inline constexpr u32 kSymlinkTargetMax = 1024;
 
 // ----------------------------------------------------------------
