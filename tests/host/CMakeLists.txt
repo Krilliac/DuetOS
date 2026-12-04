@@ -2280,3 +2280,74 @@ target_sources(
     test_win32_heap_coalesce
     PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/heap.cpp"
 )
+
+# Runtime LoadLibrary/FreeLibrary DLL lifecycle (Wave 2): DllLoad + DllUnload
+# VM unmap, PeRollbackRuntimeDllTls, PendingAttach TID isolation, FALSE rollback,
+# dependency cascade unload order, static-TLS/PIN pinning, and 120-cycle stress.
+add_host_test(runtime_dll_lifecycle)
+target_sources(
+    test_runtime_dll_lifecycle
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp"
+)
+if(MSVC)
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp"
+        PROPERTIES COMPILE_OPTIONS "/wd4244"
+    )
+else()
+    set_source_files_properties(
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/dll_loader.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/loader/pe_exports.cpp"
+        PROPERTIES COMPILE_OPTIONS "-Wno-conversion;-Wno-sign-conversion"
+    )
+endif()
+host_kernel_function(
+    runtime_dll_lifecycle
+    loader/pe_loader.cpp
+    "void PeRollbackRuntimeDllTls"
+    dlc_pe_rollback_runtime_dll_tls
+)
+set(_dlc_proc_funcs
+    "inline char AsciiToLower:dlc_ascii_to_lower"
+    "bool DllNameEq:dlc_dll_name_eq"
+    "void TrimDllSuffix:dlc_trim_dll_suffix"
+    "bool TidMatchesOwner:dlc_tid_matches_owner"
+    "bool IsDllVisibleToTid:dlc_is_dll_visible_to_tid"
+    "u32 AssignNextModuleIdLocked:dlc_assign_next_module_id"
+    "u64 AssignNextBatchIdLocked:dlc_assign_next_batch_id"
+    "u64 FindImageIndexByBaseLocked:dlc_find_idx_by_base"
+    "u64 FindImageIndexByIdLocked:dlc_find_idx_by_id"
+    "bool AddDepEdgeLocked:dlc_add_dep_edge"
+    "void RemoveEdgesForModuleLocked:dlc_remove_edges"
+    "void RemoveImageByIndexLocked:dlc_remove_img_by_idx"
+    "DllLifecycleEntry BuildLifecycleEntryLocked:dlc_build_entry"
+    "u64 FindMatchingDllIndexByNameLocked:dlc_find_matching_idx"
+    "bool RetireActiveBatchLocked:dlc_retire_batch"
+    "u64 ProcessFindDllBaseByNameForTid:dlc_find_by_name_tid"
+    "u64 ProcessFindDllBaseByName:dlc_find_by_name"
+    "u64 ProcessFindModuleBaseByVa:dlc_find_by_va"
+    "bool ProcessRegisterDllImage:dlc_register"
+    "u64 ProcessResolveDllExport:dlc_resolve_export"
+    "u64 ProcessResolveDllExportByBase:dlc_resolve_export_base"
+    "u64 ProcessCurrentLoadBatchId:dlc_cur_batch"
+    "u64 ProcessBeginDllLoadBatch:dlc_begin_batch"
+    "bool ProcessRecordDllDependencies:dlc_record_deps"
+    "void ProcessFinalizeBatchDependencyRefcounts:dlc_finalize_refs"
+    "u64 ProcessQueryPendingDllBatch:dlc_query_pending"
+    "u64 ProcessQueryDllTlsCallbacks:dlc_query_tls_cbs"
+    "bool ProcessCommitDllBatch:dlc_commit_batch"
+    "bool ProcessRollbackDllBatch:dlc_rollback_batch"
+    "u64 ProcessAddRefOrPinDll:dlc_addref_or_pin"
+    "bool ProcessDisableDllThreadCalls:dlc_disable_thread_calls"
+    "bool ProcessBeginDllUnload:dlc_begin_unload"
+    "bool ProcessCompleteDllUnload:dlc_complete_unload"
+)
+foreach(_dlc_spec IN LISTS _dlc_proc_funcs)
+    string(REPLACE ":" ";" _dlc_parts "${_dlc_spec}")
+    list(GET _dlc_parts 0 _dlc_sig)
+    list(GET _dlc_parts 1 _dlc_out)
+    host_kernel_function(runtime_dll_lifecycle proc/process.cpp "${_dlc_sig}" "${_dlc_out}")
+endforeach()

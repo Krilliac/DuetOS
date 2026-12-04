@@ -2407,6 +2407,17 @@ enum SyscallNumber : u64
     //         I/O error.
     // Gated on kCapFsWrite (cap_table.def).
     SYS_FILE_TRUNCATE = 232,
+
+    // SYS_DLL_LIFECYCLE — kernel state machine supporting ring-3
+    // LoadLibrary / FreeLibrary / GetModuleHandleEx / DisableThreadLibraryCalls.
+    // Multiplexes `DllLifecycleOp` (`rdi`) across pending-attach batch setup/
+    // commit/rollback, TLS callback lookup, refcount/pin ops, and dependency-
+    // ordered FreeLibrary teardown without holding kernel locks across ring-3
+    // DllMain execution.
+    //   rdi = DllLifecycleOp
+    //   rsi, rdx, r10 = operation-specific scalars / user pointers
+    //   rax = non-zero / count on success, 0 on error or miss
+    SYS_DLL_LIFECYCLE = 233,
 };
 
 // Vulkan syscall op-codes. Used as the `rdi` value to SYS_VK_CALL

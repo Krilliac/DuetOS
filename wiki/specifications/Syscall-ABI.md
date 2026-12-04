@@ -1283,6 +1283,7 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 230 | `SYS_GAMEPAD_STATE` |
 | 231 | `SYS_STDIN_PEEK` |
 | 232 | `SYS_FILE_TRUNCATE` |
+| 233 | `SYS_DLL_LIFECYCLE` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -1539,4 +1540,5 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 230 | `SYS_GAMEPAD_STATE` | `rdi` = slot index (0..3); `rsi` = user pointer to a `GamepadStateWire`; `rdx` = wire size, which must equal 44 exactly | 0 on success, u64(-1) on bad slot / wrong size / copy fault. A disconnected s... |
 | 231 | `SYS_STDIN_PEEK` | `rdi` = user destination buffer, or 0 for the count-only form; `rsi` = capacity in bytes (0 = count-only) | total bytes currently buffered (0 when empty), u64(-1) on a bad user pointer;... |
 | 232 | `SYS_FILE_TRUNCATE` | `rsi` = -1; `rdi` = Win32 file handle rsi = target size in bytes | — |
+| 233 | `SYS_DLL_LIFECYCLE` | `rdi` = DllLifecycleOp rsi; `r10` = operation-specific scalars / user pointers rax = non-zero... | — |
 <!-- /AUTO:syscall_args -->

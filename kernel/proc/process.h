@@ -760,6 +760,28 @@ struct Process
     // (SYS_DLL_LOAD_FROM_PATH) and table queries against tentative SxS rows.
     sched::Mutex dll_load_lock;
 
+    // Inter-module dependency edges (`parent -> child` import references) and
+    // active ring-3 LoadLibrary attach batches. Bounded fixed tables avoid
+    // allocation under `dll_image_lock`.
+    struct DllDepEdge
+    {
+        u32 parent_id;
+        u32 child_id;
+    };
+    struct DllActiveBatch
+    {
+        u64 batch_id;
+        u64 owner_tid;
+    };
+    static constexpr u64 kDllDepEdgeCap = 128;
+    static constexpr u64 kDllActiveBatchCap = 24;
+    DllDepEdge dll_dep_edges[kDllDepEdgeCap];
+    u64 dll_dep_edge_count;
+    DllActiveBatch dll_active_batches[kDllActiveBatchCap];
+    u64 dll_active_batch_count;
+    u32 dll_next_module_id;
+    u64 dll_next_batch_id;
+
     // Side-by-side DLL search directory: where this process's own
     // image was read from on disk, so a DLL that ships beside the
     // .exe can be found. Set once by `SpawnPeFile` from the
@@ -2448,6 +2470,64 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
 /// (export-table dll_name and caller-supplied lookup don't have
 /// to match in form). Returns 0 on miss.
 u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name);
+
+/// TID-aware variant of `ProcessFindDllBaseByName`: returns `PendingAttach`
+/// modules only to `caller_tid`, and hides `Unloading` modules from all callers.
+u64 ProcessFindDllBaseByNameForTid(const Process* proc, const char* dll_name, u64 caller_tid);
+
+/// Return the active `LoadLibrary` batch id owned by `caller_tid`, or 0 if none.
+u64 ProcessCurrentLoadBatchId(const Process* proc, u64 caller_tid);
+
+/// Allocate and track a ring-3 `LoadLibrary` lifecycle batch for `caller_tid`.
+/// Returns a non-zero batch id on success, or 0 if the active-batch table is full.
+u64 ProcessBeginDllLoadBatch(Process* proc, u64 caller_tid);
+
+/// Inspect `parent_base_va`'s PE import directory and record dependency edges +
+/// child dependency refcount increments for any currently loaded runtime modules.
+bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va);
+
+/// Finalize initial refcounts for a newly mapped runtime batch: guarantees
+/// `root_base_va` holds the caller's `+1` refcount and transitive SxS children
+/// carry only incoming dependency refcounts (or 1 if unreachable).
+void ProcessFinalizeBatchDependencyRefcounts(Process* proc, u64 batch_id, u64 root_base_va);
+
+/// Query `PendingAttach` modules belonging to `(batch_id, caller_tid)` in load
+/// order. Returns the number of entries written (up to `max_entries`).
+u64 ProcessQueryPendingDllBatch(const Process* proc, u64 batch_id, u64 caller_tid, DllLifecycleEntry* out_entries,
+                                u64 max_entries);
+
+/// Read up to `max_callbacks` static-TLS callback VAs registered for `base_va`.
+u64 ProcessQueryDllTlsCallbacks(const Process* proc, u64 base_va, u64* out_callbacks, u64 max_callbacks);
+
+/// Promote all `PendingAttach` modules in `(batch_id, caller_tid)` to `Attached`
+/// and release the batch slot.
+bool ProcessCommitDllBatch(Process* proc, u64 batch_id, u64 caller_tid);
+
+/// Roll back all `PendingAttach` modules in `(batch_id, caller_tid)`: decrement
+/// dependency refcounts on prior modules, remove batch entries, roll back any
+/// runtime static-TLS slots (`PeRollbackRuntimeDllTls`), unmap via `DllUnload`,
+/// and retire `batch_id`. Safe to call when `batch_id` contains 0 pending modules.
+bool ProcessRollbackDllBatch(Process* proc, u64 batch_id, u64 failed_base_va, u64 caller_tid);
+
+/// Implementation of Win32 `GetModuleHandleEx` (`PIN`/`UNCHANGED_REFCOUNT`/
+/// `FROM_ADDRESS`) and cache-hit refcount increments (`flags == 0`).
+u64 ProcessAddRefOrPinDll(Process* proc, u64 addr_or_base, u32 win32_flags, u64 caller_tid);
+
+/// Implementation of `DisableThreadLibraryCalls`. Fails closed if `base_va` is
+/// unknown, `Unloading`, or carries static TLS.
+bool ProcessDisableDllThreadCalls(Process* proc, u64 base_va, u64 caller_tid);
+
+/// Decrement refcount on `base_va` (respecting `pinned`). If `ref_count` drops
+/// to 0, cascade through dependency edges and mark every unloading module
+/// `Unloading`, writing DETACH entries in unload order (root before dependencies)
+/// into `out_entries[0..*out_count - 1]`. Returns false only on invalid handle/state.
+bool ProcessBeginDllUnload(Process* proc, u64 base_va, u64 caller_tid, DllLifecycleEntry* out_entries, u64 max_entries,
+                           u64* out_count);
+
+/// Finalize teardown for all `Unloading` modules tagged by the `BeginUnload` wave
+/// owning `base_va` on `caller_tid`: unmaps via `DllUnload`, removes dependency
+/// edges, and compacts `proc->dll_images`.
+bool ProcessCompleteDllUnload(Process* proc, u64 base_va, u64 caller_tid);
 
 /// Reverse map: given an absolute user VA, return the load base of
 /// the module (main EXE image or any preloaded DLL) whose mapped

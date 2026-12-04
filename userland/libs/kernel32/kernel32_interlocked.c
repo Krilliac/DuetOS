@@ -527,132 +527,168 @@ static int NormalizeSafeDllSubpath(const char* name, char* out_subpath, int out_
     return 1;
 }
 
-static void* s_attached_dlls[32];
-static int s_attached_dll_count = 0;
+void EnterCriticalSection(void* cs);
+void LeaveCriticalSection(void* cs);
 
-/* Invoke DllMain(h, DLL_PROCESS_ATTACH, NULL) once per freshly disk-loaded
- * DLL. Side-by-side DLLs like 7z.dll register their formats/codecs in C++
- * static constructors called from _DllMainCRTStartup. Skip datafile /
- * no-resolve LoadLibraryEx loads and guard against re-entry. */
-static void kernel32_invoke_dllmain_once(void* h, DWORD flags)
+#define K32_DLL_FLAG_HAS_TLS_CBS 0x01u
+
+typedef struct K32DllLifecycleEntry
 {
-    if (h == (void*)0)
-        return;
-    /* DONT_RESOLVE_DLL_REFERENCES (0x1) | LOAD_LIBRARY_AS_DATAFILE (0x2) |
-     * LOAD_LIBRARY_AS_IMAGE_RESOURCE (0x20) |
-     * LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE (0x40). */
-    if ((flags & 0x63u) != 0)
-        return;
-    for (int i = 0; i < s_attached_dll_count; ++i)
-    {
-        if (s_attached_dlls[i] == h)
-            return;
-    }
-    if (s_attached_dll_count < 32)
-        s_attached_dlls[s_attached_dll_count++] = h;
+    unsigned long long base_va;
+    unsigned long long entry_va;
+    unsigned long long batch_id;
+    unsigned int flags;
+    unsigned int tls_cb_count;
+} K32DllLifecycleEntry;
 
-    const unsigned char* base = (const unsigned char*)h;
-    if (base[0] != 'M' || base[1] != 'Z')
+_Static_assert(sizeof(K32DllLifecycleEntry) == 32, "K32DllLifecycleEntry ABI mismatch");
+
+/* Zero-initialized CRITICAL_SECTION (40 bytes in kernel32_sync.c) serializing
+ * ring-3 LoadLibrary / FreeLibrary / GetModuleHandleEx without holding any
+ * kernel locks across TLS callbacks or DllMain. Recursive per TID. */
+static unsigned char g_loader_cs[40];
+
+/* Single int $0x80 multiplexer for SYS_DLL_LIFECYCLE = 233 (shared with kernel32_sync.c). */
+long long kernel32_dll_lifecycle(unsigned long long op, unsigned long long arg1, unsigned long long arg2,
+                                 unsigned long long arg3)
+{
+    register long long _r10 asm("r10") = (long long)arg3;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)233) /* SYS_DLL_LIFECYCLE */, "D"((long long)op), "S"((long long)arg1),
+                       "d"((long long)arg2), "r"(_r10)
+                     : "memory");
+    return rv;
+}
+
+static void k32_run_tls_callbacks(unsigned long long base_va, DWORD reason)
+{
+    unsigned long long cbs[16];
+    long long n =
+        kernel32_dll_lifecycle(2ULL /* QueryTlsCallbacks */, base_va, (unsigned long long)(UINT_PTR)cbs, 16ULL);
+    if (n <= 0)
         return;
-    unsigned int e_lfanew = (unsigned int)base[0x3C] | ((unsigned int)base[0x3D] << 8) |
-                            ((unsigned int)base[0x3E] << 16) | ((unsigned int)base[0x3F] << 24);
-    if (e_lfanew < 0x40u || e_lfanew > 0x1000u)
-        return;
-    const unsigned char* nt = base + e_lfanew;
-    if (nt[0] != 'P' || nt[1] != 'E' || nt[2] != 0 || nt[3] != 0)
-        return;
-    const unsigned char* opt = nt + 24;
-    unsigned short magic = (unsigned short)((unsigned int)opt[0] | ((unsigned int)opt[1] << 8));
-    if (magic != 0x020Bu)
-        return;
-    unsigned int size_of_image = (unsigned int)opt[56] | ((unsigned int)opt[57] << 8) | ((unsigned int)opt[58] << 16) |
-                                 ((unsigned int)opt[59] << 24);
-    unsigned int num_dd = (unsigned int)opt[108] | ((unsigned int)opt[109] << 8) | ((unsigned int)opt[110] << 16) |
-                          ((unsigned int)opt[111] << 24);
-    /* Invoke IMAGE_DIRECTORY_ENTRY_TLS (index 9) callbacks before DllMain, matching
-     * the Windows loader contract for runtime-loaded TLS-bearing DLLs. */
-    if (num_dd > 9u && size_of_image >= 0x1000u)
+    typedef void (*TlsCbFn)(void*, DWORD, void*);
+    int count = (int)(n > 16 ? 16 : n);
+    for (int i = 0; i < count; ++i)
     {
-        const unsigned char* tls_dd = opt + 112 + 9 * 8;
-        unsigned int tls_rva = (unsigned int)tls_dd[0] | ((unsigned int)tls_dd[1] << 8) |
-                               ((unsigned int)tls_dd[2] << 16) | ((unsigned int)tls_dd[3] << 24);
-        unsigned int tls_size = (unsigned int)tls_dd[4] | ((unsigned int)tls_dd[5] << 8) |
-                                ((unsigned int)tls_dd[6] << 16) | ((unsigned int)tls_dd[7] << 24);
-        if (tls_rva != 0u && tls_size >= 40u && tls_rva <= size_of_image && 40u <= size_of_image - tls_rva)
+        if (cbs[i] != 0ULL)
+            ((TlsCbFn)(UINT_PTR)cbs[i])((void*)(UINT_PTR)base_va, reason, (void*)0);
+    }
+}
+
+static void* k32_finish_load_batch(unsigned long long batch_id, unsigned long long base, DWORD flags)
+{
+    K32DllLifecycleEntry entries[64];
+    long long n =
+        kernel32_dll_lifecycle(1ULL /* QueryPendingBatch */, batch_id, (unsigned long long)(UINT_PTR)entries, 64ULL);
+    if (n <= 0)
+    {
+        unsigned long long bumped =
+            (unsigned long long)kernel32_dll_lifecycle(5ULL /* AddRefOrPin */, base, 0ULL, 0ULL);
+        (void)kernel32_dll_lifecycle(3ULL /* CommitBatch */, batch_id, 0ULL, 0ULL);
+        return (void*)(UINT_PTR)(bumped != 0ULL ? bumped : base);
+    }
+
+    int count = (int)(n > 64 ? 64 : n);
+    int attached_done = 0;
+    int ok = 1;
+    /* DONT_RESOLVE_DLL_REFERENCES (0x1) | LOAD_LIBRARY_AS_DATAFILE (0x2) |
+     * LOAD_LIBRARY_AS_IMAGE_RESOURCE (0x20) | LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE (0x40). */
+    if ((flags & 0x63u) == 0u)
+    {
+        for (int i = 0; i < count; ++i)
         {
-            const unsigned char* tls_dir = base + tls_rva;
-            unsigned long long cb_arr_va = 0ULL;
-            for (int b = 0; b < 8; ++b)
-                cb_arr_va |= ((unsigned long long)tls_dir[24 + b]) << (b * 8);
-            unsigned long long base_va = (unsigned long long)base;
-            unsigned long long end_va = base_va + (unsigned long long)size_of_image;
-            if (cb_arr_va >= base_va && cb_arr_va + 8ULL <= end_va)
+            if ((entries[i].flags & K32_DLL_FLAG_HAS_TLS_CBS) != 0u || entries[i].tls_cb_count != 0u)
+                k32_run_tls_callbacks(entries[i].base_va, 1u /* DLL_PROCESS_ATTACH */);
+            if (entries[i].entry_va != 0ULL)
             {
-                typedef void (*TlsCbFn)(void*, DWORD, void*);
-                const unsigned long long* cbs = (const unsigned long long*)cb_arr_va;
-                for (int ci = 0; ci < 16 && (unsigned long long)&cbs[ci + 1] <= end_va; ++ci)
+                typedef BOOL (*DllMainFn)(void*, DWORD, void*);
+                DllMainFn fn = (DllMainFn)(UINT_PTR)entries[i].entry_va;
+                if (!fn((void*)(UINT_PTR)entries[i].base_va, 1u /* DLL_PROCESS_ATTACH */, (void*)0))
                 {
-                    unsigned long long cb_va = cbs[ci];
-                    if (cb_va == 0ULL)
-                        break;
-                    if (cb_va >= base_va && cb_va < end_va)
-                        ((TlsCbFn)cb_va)(h, 1u /* DLL_PROCESS_ATTACH */, (void*)0);
+                    if ((entries[i].flags & K32_DLL_FLAG_HAS_TLS_CBS) != 0u || entries[i].tls_cb_count != 0u)
+                        k32_run_tls_callbacks(entries[i].base_va, 0u /* DLL_PROCESS_DETACH */);
+                    ok = 0;
+                    break;
                 }
             }
+            ++attached_done;
         }
     }
-    unsigned int entry_rva = (unsigned int)opt[16] | ((unsigned int)opt[17] << 8) | ((unsigned int)opt[18] << 16) |
-                             ((unsigned int)opt[19] << 24);
-    if (entry_rva == 0u)
-        return;
 
-    typedef BOOL (*DllMainFn)(void*, DWORD, void*);
-    DllMainFn entry = (DllMainFn)(base + entry_rva);
-    (void)entry(h, 1u /* DLL_PROCESS_ATTACH */, (void*)0);
+    if (!ok)
+    {
+        for (int i = attached_done - 1; i >= 0; --i)
+        {
+            if (entries[i].entry_va != 0ULL)
+            {
+                typedef BOOL (*DllMainFn)(void*, DWORD, void*);
+                DllMainFn fn = (DllMainFn)(UINT_PTR)entries[i].entry_va;
+                (void)fn((void*)(UINT_PTR)entries[i].base_va, 0u /* DLL_PROCESS_DETACH */, (void*)0);
+            }
+            if ((entries[i].flags & K32_DLL_FLAG_HAS_TLS_CBS) != 0u || entries[i].tls_cb_count != 0u)
+                k32_run_tls_callbacks(entries[i].base_va, 0u /* DLL_PROCESS_DETACH */);
+        }
+        (void)kernel32_dll_lifecycle(4ULL /* RollbackBatch */, batch_id,
+                                     (unsigned long long)entries[attached_done].base_va, 0ULL);
+        SetLastError(1114u /* ERROR_DLL_INIT_FAILED */);
+        return (void*)0;
+    }
+
+    (void)kernel32_dll_lifecycle(3ULL /* CommitBatch */, batch_id, 0ULL, 0ULL);
+    return (void*)(UINT_PTR)base;
+}
+
+static void* k32_try_load_candidate(const char* cache_key, const char* load_key, DWORD flags)
+{
+    unsigned long long existing = sys_dll_base_by_name(cache_key);
+    if (existing != 0ULL)
+    {
+        unsigned long long rv =
+            (unsigned long long)kernel32_dll_lifecycle(5ULL /* AddRefOrPin */, existing, 0ULL, 0ULL);
+        return (void*)(UINT_PTR)(rv != 0ULL ? rv : existing);
+    }
+
+    unsigned long long batch_id =
+        (unsigned long long)kernel32_dll_lifecycle(0ULL /* BeginLoadBatch */, 0ULL, 0ULL, 0ULL);
+    if (batch_id == 0ULL)
+        return (void*)0;
+
+    unsigned long long base = sys_dll_load_from_path(load_key);
+    if (base == 0ULL)
+    {
+        (void)kernel32_dll_lifecycle(4ULL /* RollbackBatch */, batch_id, 0ULL, 0ULL);
+        return (void*)0;
+    }
+    return k32_finish_load_batch(batch_id, base, flags);
 }
 
 static void* LoadLibraryA_Internal(const char* name, DWORD flags)
 {
     if (name == (const char*)0)
         return (void*)(unsigned long long)sys_dll_base_by_name("");
-    void* h = (void*)(unsigned long long)sys_dll_base_by_name(name);
-    if (h != (void*)0)
-        return h;
-    h = (void*)(unsigned long long)sys_dll_load_from_path(name);
-    if (h != (void*)0)
+
+    EnterCriticalSection(g_loader_cs);
+    void* h = k32_try_load_candidate(name, name, flags);
+    if (h == (void*)0)
     {
-        kernel32_invoke_dllmain_once(h, flags);
-        return h;
-    }
-    const char* leaf = ExtractSafeDllLeaf(name);
-    if (leaf != (const char*)0)
-    {
-        h = (void*)(unsigned long long)sys_dll_base_by_name(leaf);
-        if (h != (void*)0)
-            return h;
-        h = (void*)(unsigned long long)sys_dll_load_from_path(leaf);
-        if (h != (void*)0)
+        const char* leaf = ExtractSafeDllLeaf(name);
+        if (leaf != (const char*)0)
         {
-            kernel32_invoke_dllmain_once(h, flags);
-            return h;
+            h = k32_try_load_candidate(leaf, leaf, flags);
         }
-        return (void*)0;
-    }
-    char subpath[128];
-    const char* sub_leaf = (const char*)0;
-    if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
-    {
-        h = (void*)(unsigned long long)sys_dll_base_by_name(sub_leaf);
-        if (h != (void*)0)
-            return h;
-        h = (void*)(unsigned long long)sys_dll_load_from_path(subpath);
-        if (h != (void*)0)
+        else
         {
-            kernel32_invoke_dllmain_once(h, flags);
-            return h;
+            char subpath[128];
+            const char* sub_leaf = (const char*)0;
+            if (NormalizeSafeDllSubpath(name, subpath, (int)sizeof(subpath), &sub_leaf))
+                h = k32_try_load_candidate(sub_leaf, subpath, flags);
         }
     }
-    return (void*)0;
+    LeaveCriticalSection(g_loader_cs);
+    return h;
 }
 
 __declspec(dllexport) void* LoadLibraryA(const char* name)
@@ -687,38 +723,122 @@ __declspec(dllexport) void* LoadLibraryExA(const char* name, void* hFile, DWORD 
     return LoadLibraryA_Internal(name, flags);
 }
 
-/* GetModuleHandleExW / GetModuleHandleExA — the *Ex* variants
- * accept the same name set as GetModuleHandleW above and write
- * the result through the out-pointer; the v0 implementation
- * delegates to the named-lookup helper rather than the previous
- * "always not found" stub. The flags argument's pin-or-refcount
- * tier (GET_MODULE_HANDLE_EX_FLAG_PIN, ..._UNCHANGED_REFCOUNT)
- * is documented as harmless for static + preloaded DLLs, which
- * is the only kind we have today. */
+static BOOL k32_get_module_handle_ex_ascii(DWORD flags, const char* name, void** phmodule)
+{
+    if (phmodule == (void**)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    *phmodule = (void*)0;
+    if ((flags & 0x3u) == 0x3u || (flags & ~0x7u) != 0u)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    if ((flags & 0x4u) != 0u) /* GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS */
+    {
+        if (name == (const char*)0)
+        {
+            SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        EnterCriticalSection(g_loader_cs);
+        unsigned long long base = (unsigned long long)kernel32_dll_lifecycle(
+            5ULL /* AddRefOrPin */, (unsigned long long)(UINT_PTR)name, (unsigned long long)flags, 0ULL);
+        LeaveCriticalSection(g_loader_cs);
+        *phmodule = (void*)(UINT_PTR)base;
+        if (base == 0ULL)
+        {
+            SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+            return 0;
+        }
+        return 1;
+    }
+
+    EnterCriticalSection(g_loader_cs);
+    void* h = GetModuleHandleA(name);
+    if (h != (void*)0)
+    {
+        unsigned long long updated = (unsigned long long)kernel32_dll_lifecycle(
+            5ULL /* AddRefOrPin */, (unsigned long long)(UINT_PTR)h, (unsigned long long)(flags & 0x3u), 0ULL);
+        h = (void*)(UINT_PTR)updated;
+    }
+    LeaveCriticalSection(g_loader_cs);
+    *phmodule = h;
+    if (h == (void*)0)
+    {
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return 0;
+    }
+    return 1;
+}
+
 __declspec(dllexport) BOOL GetModuleHandleExW(DWORD flags, const WCHAR_t* name, void** phmodule)
 {
-    (void)flags;
-    if (phmodule == (void**)0)
-        return 0;
-    void* h = GetModuleHandleW(name);
-    *phmodule = h;
-    return h != (void*)0 ? 1 : 0;
+    if ((flags & 0x4u) != 0u || name == (const WCHAR_t*)0)
+        return k32_get_module_handle_ex_ascii(flags, (const char*)name, phmodule);
+
+    char abuf[260];
+    int i = 0;
+    while (i < 259 && name[i] != 0)
+    {
+        abuf[i] = (char)(name[i] & 0xFF);
+        ++i;
+    }
+    abuf[i] = 0;
+    return k32_get_module_handle_ex_ascii(flags, abuf, phmodule);
 }
 
 __declspec(dllexport) BOOL GetModuleHandleExA(DWORD flags, const char* name, void** phmodule)
 {
-    (void)flags;
-    if (phmodule == (void**)0)
-        return 0;
-    void* h = GetModuleHandleA(name);
-    *phmodule = h;
-    return h != (void*)0 ? 1 : 0;
+    return k32_get_module_handle_ex_ascii(flags, name, phmodule);
 }
 
 __declspec(dllexport) BOOL FreeLibrary(void* hModule)
 {
-    (void)hModule;
-    return 1; /* Pretend success — we don't refcount mapped DLLs yet. */
+    if (hModule == (void*)0)
+    {
+        SetLastError(87u /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    EnterCriticalSection(g_loader_cs);
+    K32DllLifecycleEntry entries[64];
+    long long rv = kernel32_dll_lifecycle(7ULL /* BeginUnload */, (unsigned long long)(UINT_PTR)hModule,
+                                          (unsigned long long)(UINT_PTR)entries, 64ULL);
+    if (rv <= 0)
+    {
+        LeaveCriticalSection(g_loader_cs);
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return 0;
+    }
+    unsigned long long unload_count = entries[0].batch_id;
+    if (unload_count == 0ULL)
+    {
+        LeaveCriticalSection(g_loader_cs);
+        return 1;
+    }
+    int count = (int)(unload_count > 64ULL ? 64ULL : unload_count);
+    for (int i = 0; i < count; ++i)
+    {
+        if (entries[i].entry_va != 0ULL)
+        {
+            typedef BOOL (*DllMainFn)(void*, DWORD, void*);
+            DllMainFn fn = (DllMainFn)(UINT_PTR)entries[i].entry_va;
+            (void)fn((void*)(UINT_PTR)entries[i].base_va, 0u /* DLL_PROCESS_DETACH */, (void*)0);
+        }
+        if ((entries[i].flags & K32_DLL_FLAG_HAS_TLS_CBS) != 0u || entries[i].tls_cb_count != 0u)
+            k32_run_tls_callbacks(entries[i].base_va, 0u /* DLL_PROCESS_DETACH */);
+    }
+    long long done =
+        kernel32_dll_lifecycle(8ULL /* CompleteUnload */, (unsigned long long)(UINT_PTR)hModule, 0ULL, 0ULL);
+    LeaveCriticalSection(g_loader_cs);
+    if (done == 0)
+    {
+        SetLastError(126u /* ERROR_MOD_NOT_FOUND */);
+        return 0;
+    }
+    return 1;
 }
 
 /* ------------------------------------------------------------------

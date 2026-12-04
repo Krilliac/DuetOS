@@ -345,10 +345,214 @@ void TestEarlyConsumerExitProducesBrokenPipe()
     EXPECT_EQ(PipePoolHostLiveCount(), 0u);
 }
 
+void RunThreeStageAlternatingPipeline(bool start_with_linux)
+{
+    const unsigned int dir = start_with_linux ? DUETOS_INTEROP_DIR_L2W : DUETOS_INTEROP_DIR_W2L;
+    const i32 idx0 = PipeAlloc();
+    const i32 idx1 = PipeAlloc();
+    EXPECT_TRUE(idx0 >= 0);
+    EXPECT_TRUE(idx1 >= 0);
+    const u32 p0 = static_cast<u32>(idx0);
+    const u32 p1 = static_cast<u32>(idx1);
+
+    // Mirror shell rolling `SpawnAttachPipeStdio` ownership: retain child ends,
+    // then immediately release all parent ends before stages stream > 4 KiB.
+    EXPECT_TRUE(PipeRetainRead(p0));
+    EXPECT_TRUE(PipeRetainWrite(p0));
+    PipeReleaseRead(p0);
+    PipeReleaseWrite(p0);
+
+    EXPECT_TRUE(PipeRetainRead(p1));
+    EXPECT_TRUE(PipeRetainWrite(p1));
+    PipeReleaseRead(p1);
+    PipeReleaseWrite(p1);
+
+    std::atomic<bool> stage0_ok{false};
+    std::atomic<bool> stage1_ok{false};
+    std::atomic<bool> stage2_ok{false};
+    std::atomic<u64> relayed_bytes{0};
+
+    // Stage 0: producer (Linux ELF if start_with_linux, else Win32 PE)
+    std::thread stage0(
+        [&]()
+        {
+            const unsigned long long body_hash = duetos_interop_compute_body_hash(dir);
+            const unsigned int total = duetos_interop_total_len(dir);
+            const unsigned int chunks[4] = {199u, 256u, 137u, 241u};
+            u8 buf[256];
+            unsigned int offset = 0;
+            unsigned int step = 0;
+            bool ok = true;
+            while (offset < total)
+            {
+                const unsigned int n = duetos_interop_fill_chunk(dir, body_hash, offset, buf, chunks[step++ & 3u]);
+                if (n == 0u)
+                {
+                    ok = false;
+                    break;
+                }
+                unsigned int pushed = 0;
+                while (pushed < n)
+                {
+                    const i64 rc = start_with_linux
+                                       ? PipeWrite(p0, static_cast<u64>(reinterpret_cast<uptr>(buf + pushed)),
+                                                   static_cast<u64>(n - pushed))
+                                       : PipeWriteKernel(p0, buf + pushed, static_cast<u64>(n - pushed));
+                    if (rc <= 0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    pushed += static_cast<unsigned int>(rc);
+                }
+                if (!ok)
+                    break;
+                offset += n;
+            }
+            PipeReleaseWrite(p0);
+            stage0_ok.store(ok && offset == total, std::memory_order_release);
+        });
+
+    // Stage 1: opposite-ABI middle filter/relay (PE if start_with_linux, else Linux ELF)
+    std::thread stage1(
+        [&]()
+        {
+            const bool mid_is_win32 = start_with_linux;
+            u8 buf[181];
+            bool ok = true;
+            for (;;)
+            {
+                const i64 got = mid_is_win32 ? PipeReadKernel(p0, buf, sizeof(buf))
+                                             : PipeRead(p0, static_cast<u64>(reinterpret_cast<uptr>(buf)), sizeof(buf));
+                if (got < 0)
+                {
+                    ok = false;
+                    break;
+                }
+                if (got == 0)
+                    break;
+                u64 written = 0;
+                const u64 need = static_cast<u64>(got);
+                while (written < need)
+                {
+                    const i64 wrc =
+                        mid_is_win32
+                            ? PipeWriteKernel(p1, buf + written, need - written)
+                            : PipeWrite(p1, static_cast<u64>(reinterpret_cast<uptr>(buf + written)), need - written);
+                    if (wrc <= 0)
+                    {
+                        ok = false;
+                        break;
+                    }
+                    written += static_cast<u64>(wrc);
+                }
+                if (!ok)
+                    break;
+                relayed_bytes.fetch_add(need, std::memory_order_relaxed);
+            }
+            PipeReleaseRead(p0);
+            PipeReleaseWrite(p1);
+            stage1_ok.store(ok, std::memory_order_release);
+        });
+
+    // Stage 2: final sink (same ABI as Stage 0: ELF->PE->ELF or PE->ELF->PE)
+    std::thread stage2(
+        [&]()
+        {
+            DuetosInteropVerifier verifier{};
+            duetos_interop_verifier_init(&verifier, dir);
+            u8 buf[229];
+            bool ok = true;
+            bool saw_eof = false;
+            for (;;)
+            {
+                const i64 got = start_with_linux
+                                    ? PipeRead(p1, static_cast<u64>(reinterpret_cast<uptr>(buf)), sizeof(buf))
+                                    : PipeReadKernel(p1, buf, sizeof(buf));
+                if (got < 0)
+                {
+                    ok = false;
+                    break;
+                }
+                if (got == 0)
+                {
+                    saw_eof = true;
+                    break;
+                }
+                duetos_interop_verifier_feed(&verifier, buf, static_cast<unsigned int>(got));
+            }
+            PipeReleaseRead(p1);
+            stage2_ok.store(ok && saw_eof && duetos_interop_verifier_finish(&verifier) == 1, std::memory_order_release);
+        });
+
+    stage0.join();
+    stage1.join();
+    stage2.join();
+
+    EXPECT_TRUE(stage0_ok.load(std::memory_order_acquire));
+    EXPECT_TRUE(stage1_ok.load(std::memory_order_acquire));
+    EXPECT_TRUE(stage2_ok.load(std::memory_order_acquire));
+    EXPECT_EQ(relayed_bytes.load(std::memory_order_relaxed), static_cast<u64>(duetos_interop_total_len(dir)));
+}
+
+void TestMultiStageAlternatingAbiPipelines()
+{
+    PipePoolHostReset();
+    RunThreeStageAlternatingPipeline(/*start_with_linux=*/true); // ELF -> PE -> ELF
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+
+    RunThreeStageAlternatingPipeline(/*start_with_linux=*/false); // PE -> ELF -> PE
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
+void TestMultiStageEarlyExitCascadesBrokenPipe()
+{
+    PipePoolHostReset();
+    const i32 idx0 = PipeAlloc();
+    const i32 idx1 = PipeAlloc();
+    EXPECT_TRUE(idx0 >= 0 && idx1 >= 0);
+    const u32 p0 = static_cast<u32>(idx0);
+    const u32 p1 = static_cast<u32>(idx1);
+
+    EXPECT_TRUE(PipeRetainRead(p0) && PipeRetainWrite(p0));
+    PipeReleaseRead(p0);
+    PipeReleaseWrite(p0);
+
+    EXPECT_TRUE(PipeRetainRead(p1) && PipeRetainWrite(p1));
+    PipeReleaseRead(p1);
+    PipeReleaseWrite(p1);
+
+    // Final stage exits immediately, closing p1's read end.
+    PipeReleaseRead(p1);
+
+    // Middle stage observes EPIPE when forwarding to p1, then tears down its ends.
+    u8 sample[32] = {0xAAu};
+    EXPECT_EQ(PipeWrite(p0, static_cast<u64>(reinterpret_cast<uptr>(sample)), sizeof(sample)), 32);
+    u8 mid_buf[32] = {};
+    EXPECT_EQ(PipeReadKernel(p0, mid_buf, sizeof(mid_buf)), 32);
+    EXPECT_EQ(PipeWriteKernel(p1, mid_buf, sizeof(mid_buf)), kPipeErrBrokenPipe);
+    PipeReleaseRead(p0);
+    PipeReleaseWrite(p1);
+
+    // Upstream stage 0 now observes EPIPE on p0 as well, with zero leaked pipes.
+    EXPECT_EQ(PipeWrite(p0, static_cast<u64>(reinterpret_cast<uptr>(sample)), sizeof(sample)), kPipeErrBrokenPipe);
+    PipeReleaseWrite(p0);
+    EXPECT_EQ(PipePoolHostLiveCount(), 0u);
+}
+
 void TestSubsystemIsolationAndSourceContracts()
 {
     const std::string spawn_h = ReadRepoFile("kernel/proc/spawn.h");
     const std::string spawn_cpp = ReadRepoFile("kernel/proc/spawn.cpp");
+    const std::string win32_spawn_h = ReadRepoFile("kernel/subsystems/win32/spawn_syscall.h");
+    const std::string win32_spawn_cpp = ReadRepoFile("kernel/subsystems/win32/spawn_syscall.cpp");
+    const std::string shell_internal_h = ReadRepoFile("kernel/shell/shell_internal.h");
+    const std::string shell_dispatch_cpp = ReadRepoFile("kernel/shell/shell_dispatch.cpp");
+    const std::string shell_exec_cpp = ReadRepoFile("kernel/shell/shell_exec.cpp");
+    const std::string ramfs_cpp = ReadRepoFile("kernel/fs/ramfs.cpp");
+    const std::string libc_syscall_h = ReadRepoFile("userland/libc/include/duet/syscall.h");
+    const std::string libc_syscall_c = ReadRepoFile("userland/libc/src/syscall.c");
+    const std::string user_shell_c = ReadRepoFile("userland/shell/shell.c");
     const std::string linux_io = ReadRepoFile("kernel/subsystems/linux/syscall_io.cpp");
     const std::string linux_file = ReadRepoFile("kernel/subsystems/linux/syscall_file.cpp");
     const std::string ring3_smoke = ReadRepoFile("kernel/proc/ring3_smoke.cpp");
@@ -366,6 +570,48 @@ void TestSubsystemIsolationAndSourceContracts()
     EXPECT_TRUE(spawn_cpp.find("KFileKind::PipeRead") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("KFileKind::PipeWrite") != std::string::npos);
     EXPECT_TRUE(spawn_cpp.find("#include \"subsystems/linux/") == std::string::npos);
+
+    // SysProcessSpawnEx wires cross-ABI pipe stdio via SpawnAttachPipeStdio with zero Linux coupling.
+    EXPECT_TRUE(win32_spawn_h.find("kProcessSpawnFlagOutProcess") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_h.find("kProcessSpawnFlagLeastPriv") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_cpp.find("SpawnAttachPipeStdio") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_cpp.find("ReadLinuxElfFile") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_cpp.find("SpawnElfLinux") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_cpp.find("ProcessInstallWin32ProcessHandle") != std::string::npos);
+    EXPECT_TRUE(win32_spawn_cpp.find("#include \"subsystems/linux/") == std::string::npos);
+
+    // Kernel shell pipelines stream across real KPipe slots with bounded script stack frames.
+    EXPECT_TRUE(shell_internal_h.find("kInputMax = 256") != std::string::npos);
+    EXPECT_TRUE(shell_internal_h.find("kScriptLineMax = 64") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("ExecuteMultiAbiPipeline") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("ShellSpawnExternalStage") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("::duetos::ipc::PipeAlloc") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("::duetos::ipc::PipeReleaseRead") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("::duetos::ipc::PipeReleaseWrite") != std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("#include \"subsystems/linux/") == std::string::npos);
+    EXPECT_TRUE(shell_dispatch_cpp.find("#include \"subsystems/win32/") == std::string::npos);
+    EXPECT_TRUE(shell_exec_cpp.find("SpawnAttachPipeStdio") != std::string::npos);
+    EXPECT_TRUE(shell_exec_cpp.find("#include \"subsystems/linux/") == std::string::npos);
+
+    // Ramfs /bin exposes the PE<->ELF interop fixtures for live interactive shell pipelines.
+    EXPECT_TRUE(ramfs_cpp.find("\"interop_elf_producer\"") != std::string::npos);
+    EXPECT_TRUE(ramfs_cpp.find("\"interop_pe_consumer.exe\"") != std::string::npos);
+    EXPECT_TRUE(ramfs_cpp.find("\"interop_pe_producer.exe\"") != std::string::npos);
+    EXPECT_TRUE(ramfs_cpp.find("\"interop_elf_consumer\"") != std::string::npos);
+
+    // Userland libc & shell wire inherited stdio + multi-stage `|` pipelines with handle cleanup.
+    EXPECT_TRUE(libc_syscall_h.find("duet_pipe_create") != std::string::npos);
+    EXPECT_TRUE(libc_syscall_h.find("duet_spawn_ex") != std::string::npos);
+    EXPECT_TRUE(libc_syscall_h.find("duet_process_wait") != std::string::npos);
+    EXPECT_TRUE(libc_syscall_c.find("DUET_SYS_GET_INHERITED_STD") != std::string::npos);
+    EXPECT_TRUE(libc_syscall_c.find("DUET_SYS_WIN32_CREATE_PIPE") != std::string::npos);
+    EXPECT_TRUE(libc_syscall_c.find("DUET_SYS_PROCESS_SPAWN_EX") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("split_pipeline_stages") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("duet_pipe_create") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("duet_spawn_ex") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("reap_and_close_children") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("commands: help, pid, echo <args>, exit") != std::string::npos);
+    EXPECT_TRUE(user_shell_c.find("unknown command: ") != std::string::npos);
 
     // Linux stdio fd 0/1/2 routing checks state==1 after LinuxFdAcquire and never touches Win32.
     EXPECT_TRUE(linux_io.find("core::LinuxFdAcquire(p, static_cast<u32>(fd), 0, &acquired)") != std::string::npos);
@@ -402,6 +648,8 @@ int main()
     TestLinuxToWin32KernelPipeTransfer();
     TestWin32ToLinuxKernelPipeTransfer();
     TestBidirectionalConcurrentTransfers();
+    TestMultiStageAlternatingAbiPipelines();
+    TestMultiStageEarlyExitCascadesBrokenPipe();
     TestParentWriteRefDropIsLoadBearingForEof();
     TestEarlyConsumerExitProducesBrokenPipe();
     TestSubsystemIsolationAndSourceContracts();

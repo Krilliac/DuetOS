@@ -38,7 +38,11 @@
 #include "drivers/video/widget.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
+#include "ipc/pipe_pool.h"
 #include "mm/frame_allocator.h"
+#include "mm/kheap.h"
+#include "proc/process.h"
+#include "proc/spawn.h"
 #include "sched/loadavg.h"
 #include "sched/sched.h"
 #include "diag/cleanroom_trace.h"
@@ -758,6 +762,546 @@ void CmdExploitSelftest()
     }
     ShellSetExit(summary.failed == 0u ? 0 : 1);
 }
+
+constexpr u32 kMaxPipelineStages = 8;
+
+struct PipelineScratch
+{
+    char raw_stages[kMaxPipelineStages][kInputMax];
+    char tok_stages[kMaxPipelineStages][kInputMax];
+    char env_vals[kMaxPipelineStages][kMaxArgs][kEnvValueMax];
+    char* argv[kMaxPipelineStages][kMaxArgs];
+    u32 argc[kMaxPipelineStages];
+    ShellExternalKind kind[kMaxPipelineStages];
+    char capture_buf[duetos::fs::kTmpFsContentMax];
+};
+
+void ExpandStageAlias(char (&stage)[kInputMax])
+{
+    u32 wend = 0;
+    while (stage[wend] != '\0' && stage[wend] != ' ' && stage[wend] != '\t')
+        ++wend;
+    const char saved = stage[wend];
+    stage[wend] = '\0';
+    AliasSlot* a = AliasFind(stage);
+    stage[wend] = saved;
+    if (a == nullptr)
+        return;
+
+    char scratch[kInputMax + kAliasExpansionMax];
+    u32 o = 0;
+    for (u32 i = 0; a->expansion[i] != '\0' && o + 1 < sizeof(scratch); ++i)
+        scratch[o++] = a->expansion[i];
+    for (u32 i = wend; stage[i] != '\0' && o + 1 < sizeof(scratch); ++i)
+        scratch[o++] = stage[i];
+    scratch[o] = '\0';
+    u32 j = 0;
+    for (; scratch[j] != '\0' && j + 1 < kInputMax; ++j)
+        stage[j] = scratch[j];
+    stage[j] = '\0';
+}
+
+void FormatShellLastExit(char (&out)[16])
+{
+    i32 v = ShellLastExit();
+    u32 n = 0;
+    if (v < 0)
+    {
+        out[n++] = '-';
+        v = -v;
+    }
+    char digits[12];
+    u32 d = 0;
+    if (v == 0)
+    {
+        digits[d++] = '0';
+    }
+    else
+    {
+        while (v > 0 && d < sizeof(digits))
+        {
+            digits[d++] = static_cast<char>('0' + (v % 10));
+            v /= 10;
+        }
+    }
+    while (d > 0 && n + 1 < sizeof(out))
+        out[n++] = digits[--d];
+    out[n] = '\0';
+}
+
+// Split `line` at unquoted '|' into trimmed `raw_stages`. Returns 0 on syntax
+// error (empty stage or > kMaxPipelineStages) when `has_pipe` is true.
+u32 SplitPipelineStages(const char* line, char (*out_stages)[kInputMax], bool* out_has_pipe)
+{
+    *out_has_pipe = false;
+    u32 count = 0;
+    u32 seg_start = 0;
+    char quote = '\0';
+
+    for (u32 i = 0;; ++i)
+    {
+        const char c = line[i];
+        if (quote != '\0')
+        {
+            if (c == quote)
+                quote = '\0';
+            else if (c == '\0')
+                return 0;
+            continue;
+        }
+        if (c == '"' || c == '\'')
+        {
+            quote = c;
+            continue;
+        }
+        if (c == '|' || c == '\0')
+        {
+            if (c == '|')
+                *out_has_pipe = true;
+            if (count >= kMaxPipelineStages)
+                return 0;
+
+            u32 b = seg_start;
+            while (b < i && (line[b] == ' ' || line[b] == '\t'))
+                ++b;
+            u32 e = i;
+            while (e > b && (line[e - 1] == ' ' || line[e - 1] == '\t'))
+                --e;
+            if (*out_has_pipe && b == e)
+                return 0;
+
+            u32 w = 0;
+            for (u32 k = b; k < e && w + 1 < kInputMax; ++k)
+                out_stages[count][w++] = line[k];
+            out_stages[count][w] = '\0';
+            ++count;
+
+            if (c == '\0')
+                break;
+            seg_start = i + 1;
+        }
+    }
+    return count;
+}
+
+bool PipelineHasExternalStage(const char* line)
+{
+    bool has_pipe = false;
+    for (u32 i = 0; line[i] != '\0'; ++i)
+    {
+        if (line[i] == '|')
+        {
+            has_pipe = true;
+            break;
+        }
+    }
+    if (!has_pipe)
+        return false;
+
+    u32 i = 0;
+    while (line[i] != '\0')
+    {
+        while (line[i] == ' ' || line[i] == '\t')
+            ++i;
+        char verb[32] = {};
+        u32 vw = 0;
+        while (line[i] != '\0' && line[i] != ' ' && line[i] != '\t' && line[i] != '|')
+        {
+            if (vw + 1 < sizeof(verb))
+                verb[vw++] = line[i];
+            ++i;
+        }
+        verb[vw] = '\0';
+
+        const char* eff_verb = verb;
+        char alias_verb[32] = {};
+        if (AliasSlot* a = AliasFind(verb); a != nullptr)
+        {
+            u32 aw = 0;
+            while (a->expansion[aw] != '\0' && a->expansion[aw] != ' ' && a->expansion[aw] != '\t' &&
+                   aw + 1 < sizeof(alias_verb))
+            {
+                alias_verb[aw] = a->expansion[aw];
+                ++aw;
+            }
+            alias_verb[aw] = '\0';
+            eff_verb = alias_verb;
+        }
+        if (StrEq(eff_verb, "linuxexec") || StrEq(eff_verb, "peexec"))
+            return true;
+
+        while (line[i] != '\0' && line[i] != '|')
+            ++i;
+        if (line[i] == '|')
+            ++i;
+    }
+    return false;
+}
+
+bool DrainPipeToBufferOrConsole(u32 pipe_idx, char* dst_buf, u32 dst_cap, u32* out_len, bool echo_console,
+                                duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count,
+                                bool* out_interrupted)
+{
+    if (out_len != nullptr)
+        *out_len = 0;
+    *out_interrupted = false;
+
+    u8 chunk[256];
+    for (;;)
+    {
+        if (ShellInterruptRequested())
+        {
+            *out_interrupted = true;
+            ConsoleWriteln("^C");
+            for (u32 k = 0; k < proc_count; ++k)
+            {
+                if (procs[k].Get() != nullptr && pids[k] != 0)
+                    (void)duetos::sched::SchedKillByProcess(procs[k].Get(), 130);
+            }
+            return false;
+        }
+
+        const i64 rc = ::duetos::ipc::PipeReadKernel(pipe_idx, chunk, sizeof(chunk));
+        if (rc == 0)
+            return true;
+        if (rc < 0)
+            return rc == ::duetos::ipc::kPipeErrInterrupted ? false : true;
+
+        const u32 got = static_cast<u32>(rc);
+        if (dst_buf != nullptr && out_len != nullptr)
+        {
+            for (u32 i = 0; i < got && *out_len < dst_cap; ++i)
+                dst_buf[(*out_len)++] = static_cast<char>(chunk[i]);
+        }
+        if (echo_console)
+        {
+            for (u32 i = 0; i < got; ++i)
+                ConsoleWriteChar(static_cast<char>(chunk[i]));
+        }
+    }
+}
+
+void WaitForPipelineChildren(duetos::core::ScopedProcessRef* procs, const u64* pids, u32 proc_count,
+                             bool already_interrupted, i32* out_last_exit)
+{
+    constexpr u64 kMaxWaitTicks = 3000; // 30s ceiling at 100 Hz
+    u64 waited = 0;
+    bool interrupted = already_interrupted;
+
+    while (waited < kMaxWaitTicks)
+    {
+        bool all_done = true;
+        for (u32 i = 0; i < proc_count; ++i)
+        {
+            const duetos::core::Process* p = procs[i].Get();
+            if (p == nullptr || pids[i] == 0)
+                continue;
+            const bool exited =
+                (duetos::core::ProcessLifecycleLoad(p) == duetos::core::ProcessLifecycleState::Exited) &&
+                !duetos::sched::SchedProcessAlive(pids[i]);
+            if (!exited)
+            {
+                all_done = false;
+                break;
+            }
+        }
+        if (all_done)
+            break;
+
+        if (!interrupted && ShellInterruptRequested())
+        {
+            interrupted = true;
+            ConsoleWriteln("^C");
+            for (u32 i = 0; i < proc_count; ++i)
+            {
+                if (procs[i].Get() != nullptr && pids[i] != 0)
+                    (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 130);
+            }
+        }
+        duetos::sched::SchedSleepTicks(1);
+        ++waited;
+    }
+
+    if (waited >= kMaxWaitTicks)
+    {
+        for (u32 i = 0; i < proc_count; ++i)
+        {
+            if (procs[i].Get() != nullptr && pids[i] != 0)
+                (void)duetos::sched::SchedKillByProcess(procs[i].Get(), 124);
+        }
+    }
+
+    if (out_last_exit != nullptr && proc_count > 0)
+    {
+        const duetos::core::Process* last_p = procs[proc_count - 1].Get();
+        if (interrupted)
+        {
+            *out_last_exit = 130;
+        }
+        else if (last_p != nullptr &&
+                 duetos::core::ProcessLifecycleLoad(last_p) == duetos::core::ProcessLifecycleState::Exited)
+        {
+            *out_last_exit = static_cast<i32>(duetos::core::ProcessWin32ExitCodeSnapshot(last_p));
+        }
+    }
+}
+
+void ExecuteMultiAbiPipeline(const char* line)
+{
+    auto* ws = static_cast<PipelineScratch*>(duetos::mm::KMalloc(sizeof(PipelineScratch)));
+    if (ws == nullptr)
+    {
+        ShellSetExit(1);
+        ConsoleWriteln("SHELL: OUT OF MEMORY FOR PIPELINE");
+        return;
+    }
+    struct ScratchGuard
+    {
+        PipelineScratch* p;
+        ~ScratchGuard() { duetos::mm::KFree(p); }
+    } ws_guard{ws};
+
+    bool has_pipe = false;
+    const u32 stage_count = SplitPipelineStages(line, ws->raw_stages, &has_pipe);
+    if (!has_pipe || stage_count < 2)
+    {
+        ShellSetExit(2);
+        ConsoleWriteln("SHELL: INVALID PIPELINE");
+        return;
+    }
+
+    char exit_str[16] = {};
+    FormatShellLastExit(exit_str);
+
+    for (u32 s = 0; s < stage_count; ++s)
+    {
+        ExpandStageAlias(ws->raw_stages[s]);
+        for (u32 j = 0; j < kInputMax; ++j)
+        {
+            ws->tok_stages[s][j] = ws->raw_stages[s][j];
+            if (ws->raw_stages[s][j] == '\0')
+                break;
+        }
+        for (u32 a = 0; a < kMaxArgs; ++a)
+            ws->argv[s][a] = nullptr;
+
+        ws->argc[s] = Tokenize(ws->tok_stages[s], ws->argv[s]);
+        if (ws->argc[s] == 0)
+        {
+            ShellSetExit(2);
+            ConsoleWriteln("SHELL: INVALID PIPELINE");
+            return;
+        }
+
+        for (u32 a = 1; a < ws->argc[s]; ++a)
+        {
+            if (ws->argv[s][a][0] != '$' || ws->argv[s][a][1] == '\0')
+                continue;
+            if (ws->argv[s][a][1] == '?' && ws->argv[s][a][2] == '\0')
+            {
+                EnvCopy(ws->env_vals[s][a], exit_str, kEnvValueMax);
+                ws->argv[s][a] = ws->env_vals[s][a];
+                continue;
+            }
+            EnvSlot* slot = EnvFind(ws->argv[s][a] + 1);
+            EnvCopy(ws->env_vals[s][a], (slot != nullptr) ? slot->value : "", kEnvValueMax);
+            ws->argv[s][a] = ws->env_vals[s][a];
+        }
+
+        const char* verb = ws->argv[s][0];
+        if (StrEq(verb, "linuxexec"))
+        {
+            if (ws->argc[s] < 2)
+            {
+                ShellSetExit(2);
+                ConsoleWriteln("LINUXEXEC: USAGE: LINUXEXEC PATH [ARGS...]");
+                return;
+            }
+            if (!RequireAdmin("LINUXEXEC"))
+            {
+                ShellSetExit(1);
+                return;
+            }
+            ws->kind[s] = ShellExternalKind::LinuxExec;
+        }
+        else if (StrEq(verb, "peexec"))
+        {
+            if (ws->argc[s] < 2)
+            {
+                ShellSetExit(2);
+                ConsoleWriteln("PEEXEC: USAGE: PEEXEC PATH [ARGS...]");
+                return;
+            }
+            if (!RequireAdmin("PEEXEC"))
+            {
+                ShellSetExit(1);
+                return;
+            }
+            ws->kind[s] = ShellExternalKind::PeExec;
+        }
+        else
+        {
+            ws->kind[s] = ShellExternalKind::None;
+        }
+    }
+
+    duetos::core::ScopedProcessRef stage_procs[kMaxPipelineStages];
+    u64 stage_pids[kMaxPipelineStages] = {};
+    u32 spawned_count = 0;
+
+    i32 prev_read_pipe = -1;
+    i32 final_console_pipe = -1;
+    bool spawn_failed = false;
+    bool interrupted = false;
+    bool final_was_builtin = false;
+
+    for (u32 s = 0; s < stage_count; ++s)
+    {
+        const bool is_last = (s + 1 == stage_count);
+        i32 next_pipe = -1;
+        if (!is_last || ws->kind[s] != ShellExternalKind::None)
+        {
+            next_pipe = ::duetos::ipc::PipeAlloc();
+            if (next_pipe < 0)
+            {
+                if (prev_read_pipe >= 0)
+                {
+                    ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+                    prev_read_pipe = -1;
+                }
+                ConsoleWriteln("SHELL: PIPE ALLOCATION FAILED");
+                spawn_failed = true;
+                break;
+            }
+        }
+
+        if (ws->kind[s] == ShellExternalKind::None)
+        {
+            char builtin_cmd[kInputMax] = {};
+            u32 bw = 0;
+            for (u32 k = 0; ws->raw_stages[s][k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
+                builtin_cmd[bw++] = ws->raw_stages[s][k];
+
+            bool have_tmp_pipe = false;
+            if (prev_read_pipe >= 0)
+            {
+                u32 drained = 0;
+                (void)DrainPipeToBufferOrConsole(static_cast<u32>(prev_read_pipe), ws->capture_buf,
+                                                 sizeof(ws->capture_buf), &drained, /*echo_console=*/false, stage_procs,
+                                                 stage_pids, spawned_count, &interrupted);
+                ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+                prev_read_pipe = -1;
+                if (interrupted)
+                {
+                    if (next_pipe >= 0)
+                    {
+                        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+                        ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+                    }
+                    break;
+                }
+                duetos::fs::TmpFsWrite("__pipe__", ws->capture_buf, drained);
+                have_tmp_pipe = true;
+                const char suffix[] = " /tmp/__pipe__";
+                for (u32 k = 0; suffix[k] != '\0' && bw + 1 < sizeof(builtin_cmd); ++k)
+                    builtin_cmd[bw++] = suffix[k];
+            }
+            builtin_cmd[bw] = '\0';
+
+            if (is_last)
+            {
+                Dispatch(builtin_cmd);
+                if (have_tmp_pipe)
+                    duetos::fs::TmpFsUnlink("__pipe__");
+                final_was_builtin = true;
+                break;
+            }
+
+            u32 captured = 0;
+            duetos::drivers::video::ConsoleBeginCapture(ws->capture_buf, sizeof(ws->capture_buf), &captured);
+            Dispatch(builtin_cmd);
+            duetos::drivers::video::ConsoleEndCapture();
+            if (have_tmp_pipe)
+                duetos::fs::TmpFsUnlink("__pipe__");
+
+            const u32 to_push = (captured < ::duetos::ipc::kPipeBufBytes) ? captured : ::duetos::ipc::kPipeBufBytes;
+            if (to_push > 0)
+            {
+                (void)::duetos::ipc::PipeWriteKernel(static_cast<u32>(next_pipe),
+                                                     reinterpret_cast<const u8*>(ws->capture_buf), to_push);
+            }
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+            prev_read_pipe = next_pipe;
+            continue;
+        }
+
+        duetos::core::SpawnStdioPipeConfig stdio{};
+        if (prev_read_pipe >= 0)
+        {
+            stdio.streams[0] =
+                duetos::core::SpawnStdioPipeSlot{duetos::core::StdioPipeEnd::Read, static_cast<u32>(prev_read_pipe)};
+        }
+        if (next_pipe >= 0)
+        {
+            stdio.streams[1] =
+                duetos::core::SpawnStdioPipeSlot{duetos::core::StdioPipeEnd::Write, static_cast<u32>(next_pipe)};
+        }
+
+        u64 child_pid = 0;
+        duetos::core::Process* retained_child = nullptr;
+        const bool ok =
+            ShellSpawnExternalStage(ws->kind[s], ws->argc[s], ws->argv[s], stdio, &child_pid, &retained_child);
+
+        // Always drop the kernel shell's parent references immediately after
+        // `ShellSpawnExternalStage` so EOF and broken-pipe propagate strictly
+        // between pipeline peers.
+        if (prev_read_pipe >= 0)
+        {
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+            prev_read_pipe = -1;
+        }
+        if (next_pipe >= 0)
+        {
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(next_pipe));
+        }
+
+        if (!ok)
+        {
+            if (next_pipe >= 0)
+                ::duetos::ipc::PipeReleaseRead(static_cast<u32>(next_pipe));
+            spawn_failed = true;
+            break;
+        }
+
+        stage_pids[spawned_count] = child_pid;
+        stage_procs[spawned_count].Reset(retained_child);
+        ++spawned_count;
+
+        if (is_last)
+            final_console_pipe = next_pipe;
+        else
+            prev_read_pipe = next_pipe;
+    }
+
+    if (prev_read_pipe >= 0)
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(prev_read_pipe));
+
+    if (final_console_pipe >= 0)
+    {
+        (void)DrainPipeToBufferOrConsole(static_cast<u32>(final_console_pipe), nullptr, 0, nullptr,
+                                         /*echo_console=*/true, stage_procs, stage_pids, spawned_count, &interrupted);
+        ::duetos::ipc::PipeReleaseRead(static_cast<u32>(final_console_pipe));
+    }
+
+    i32 last_exit = spawn_failed ? 1 : ShellLastExit();
+    WaitForPipelineChildren(stage_procs, stage_pids, spawned_count, interrupted,
+                            (!spawn_failed && !final_was_builtin) ? &last_exit : nullptr);
+    if (spawn_failed)
+        ShellSetExit(1);
+    else if (!final_was_builtin)
+        ShellSetExit(last_exit);
+}
+
 } // namespace
 
 
@@ -1002,6 +1546,17 @@ void Dispatch(char* line)
                 explicit PipeDepthGuard(u32& d) : depth(d) { ++depth; }
                 ~PipeDepthGuard() { --depth; }
             } pipe_guard(s_pipe_depth);
+
+            // Multi-ABI process pipelines (`linuxexec` / `peexec` stages, mixed
+            // optionally with builtin producers/consumers) run concurrently
+            // across real kernel `KPipe` instances (`duetos::ipc::PipeAlloc` +
+            // `SpawnAttachPipeStdio`) with immediate parent-end release.
+            if (PipelineHasExternalStage(line))
+            {
+                ExecuteMultiAbiPipeline(line);
+                return;
+            }
+
             // Split into left / right halves at the first pipe.
             // Recursion on the right side handles multi-stage.
             char left[kInputMax];

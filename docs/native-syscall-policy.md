@@ -233,3 +233,4 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 230 | `SYS_GAMEPAD_STATE` | static: kCapInput | none | graphics | mixed | `rdi` scalar; `rsi` user_buffer; `rdx` size |
 | 231 | `SYS_STDIN_PEEK` | static: kCapInput | none | system | buffer | `rdi` user_buffer; `rsi` scalar |
 | 232 | `SYS_FILE_TRUNCATE` | static: kCapFsWrite | none | filesystem | mixed | `rdi` handle; `rsi` scalar |
+| 233 | `SYS_DLL_LIFECYCLE` | dynamic | none | system | mixed | `rdi` scalar; `rsi` scalar; `rdx` user_pointer; `r10` size |

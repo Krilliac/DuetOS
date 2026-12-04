@@ -45,17 +45,24 @@ runtime `SYS_DLL_LOAD_FROM_PATH` (`LoadLibraryW`) read that one field,
 so there is a single search path per process rather than a bind-time
 and a run-time answer that can disagree.
 
-Runtime loading is one serialized VM transaction: it acquires
-`ScopedProcessRuntimeAccess`, maps the image, patches the DLL's own IAT
-against the process's existing DLL set, and only then publishes the image in
-`Process::dll_images[]`. The `customdll2.dll` fixture imports
-`kernel32!GetTickCount`; `module_smoke` calls that import through a dynamically
-resolved export, so a mapped-but-unbound DLL faults instead of printing the
-`runtime-dll-iat PASS` oracle. In the strict QEMU profile the fixture is marked
-non-essential and the generic `/lib` fallback excludes all curated-table
-entries, forcing `LoadLibraryW` through the runtime map/bind/publish path. The
-profile requires both `[dll-load] runtime-map PASS` and the imported-call oracle,
-so the preloaded fast path cannot satisfy this test by accident.
+Runtime loading is coordinated by `SYS_DLL_LIFECYCLE` (`233`) and
+`SYS_DLL_LOAD_FROM_PATH` (`205`) under userland recursive `g_loader_cs`:
+the kernel maps the image, patches its IAT against the process's existing
+DLL set, records static-TLS pinning and dependency edges, and publishes
+`PendingAttach` rows without holding `dll_load_lock` or `dll_image_lock`
+across ring-3 execution. Ring-3 `LoadLibrary*` then invokes TLS
+`DLL_PROCESS_ATTACH` callbacks and `DllMain` lock-free, committing on
+`TRUE` or rolling back (`DllUnload` + `PeRollbackRuntimeDllTls`) on `FALSE`;
+`FreeLibrary` decrements refcounts, runs `DLL_PROCESS_DETACH`, and unmaps
+unpinned modules via `DllUnload`. The `customdll2.dll` fixture imports
+`kernel32!GetTickCount` and exercises attach/detach/`FALSE`-rollback;
+`module_smoke` calls that import through a dynamically resolved export, so a
+mapped-but-unbound DLL faults instead of printing the `runtime-dll-iat PASS`
+oracle. In the strict QEMU profile the fixture is marked non-essential and
+the generic `/lib` fallback excludes all curated-table entries, forcing
+`LoadLibraryW` through the runtime map/bind/publish path. The profile
+requires both `[dll-load] runtime-map PASS` and the imported-call oracle, so
+the preloaded fast path cannot satisfy this test by accident.
 
 Resolution is **import-name driven**, not speculative: only DLLs the
 image (or one of its dependencies) actually names are read, so pointing

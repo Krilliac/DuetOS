@@ -56,17 +56,10 @@ X64_SYSCALL_REGS = ("rax", "rdi", "rsi", "rdx", "r10", "r8", "r9")
 I386_SYSCALL_REGS = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp")
 PAYLOAD_SLOTS = ("rsi", "rdx", "r10", "r8", "r9")
 
-# Per-file ratchet ceiling of pre-existing userland/libs findings on main
-# (19bf519d) while sibling lanes land fixes in userland/libs/{ntdll,user32,ws2_32_32}.
-# Every unlisted file has an implicit ceiling of 0. Once a file's fixes merge,
-# shrink or remove its row.
-BASELINE: dict[str, int] = {
-    "userland/libs/ntdll/ntdll_facades.c": 8,
-    "userland/libs/ntdll/ntdll_info.c": 2,
-    "userland/libs/ntdll/ntdll_token.c": 14,
-    "userland/libs/user32/user32.c": 2,
-    "userland/libs/ws2_32_32/ws2_32_32.c": 5,
-}
+# Per-file ratchet ceiling. All 31 pre-existing findings in
+# userland/libs/{ntdll,user32,ws2_32_32} have been resolved, so every file has
+# an implicit ceiling of 0 under both strict mode and --ratchet.
+BASELINE: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
@@ -281,7 +274,7 @@ def scan_asm_and_wrappers(rel: str, clean: str, findings: list[Finding]) -> tupl
         sym_refs = set(re.findall(r"%\[(\w+)\]", tmpl_no_lit))
 
         for reg in ("r10", "r8", "r9"):
-            if re.search(rf",\s*%%{reg}\b", tmpl) and reg not in clobbers and reg not in out_syms:
+            if re.search(rf",\s*%%{reg}d?\b", tmpl) and reg not in clobbers and reg not in out_syms:
                 findings.append(Finding(rel, line_no, "MISSING_CLOBBER", f"writes %%{reg} without '{reg}' in clobbers"))
 
         for idx_in, op in enumerate(ins):

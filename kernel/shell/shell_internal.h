@@ -20,8 +20,14 @@
 namespace duetos::core
 {
 enum Cap : u8;
-}
+struct Process;
+} // namespace duetos::core
 #endif
+
+namespace duetos::core
+{
+struct SpawnStdioPipeConfig;
+}
 
 namespace duetos::core::shell::internal
 {
@@ -154,7 +160,7 @@ bool AliasUnset(const char* name);
 // CmdHistory extraction can share the same ring without going
 // through a public API.
 // ---------------------------------------------------------------
-inline constexpr u32 kInputMax = 64;
+inline constexpr u32 kInputMax = 256;
 inline constexpr u32 kHistoryCap = 8;
 
 // NOLINTBEGIN(bugprone-dynamic-static-initializers) — see g_env note above
@@ -502,6 +508,20 @@ bool RequireCap(::duetos::core::Cap cap, const char* cmd);
 // for native ELF + Linux ELF + raw block-device peek + ABI
 // translation table dump.
 // ---------------------------------------------------------------
+enum class ShellExternalKind : u8
+{
+    None = 0,
+    LinuxExec = 1,
+    PeExec = 2,
+};
+
+// Spawn one pipeline stage (`linuxexec` or `peexec`) with kernel IPC pipe
+// stdio overrides attached via `core::SpawnAttachPipeStdio` before scheduler
+// publication and return a pre-publication retained `Process*` for exit wait.
+bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
+                             const ::duetos::core::SpawnStdioPipeConfig& stdio, u64* out_pid,
+                             ::duetos::core::Process** out_retained_proc);
+
 void CmdLinuxexec(u32 argc, char** argv);
 // Load a Windows PE/.exe from FAT32 and spawn it as a ring-3 Win32
 // process (twin of CmdLinuxexec for the PE path).
@@ -695,8 +715,8 @@ void CmdBench(u32 argc, char** argv);
 //
 // Scope limits (intentional):
 //   - 64 lines per script (kScriptMaxLines), 64 bytes per line
-//     (matches kInputMax). Source files larger than that get a
-//     "TOO LONG" diagnostic.
+//     (kScriptLineMax, kept fixed to bound CmdSource stack usage).
+//     Source files larger than that get a "TOO LONG" diagnostic.
 //   - No functions; aliases cover the common cases.
 //   - No quoting yet — for-words are whitespace-split.
 //   - No here-docs, no command substitution, no backgrounding.
@@ -706,7 +726,7 @@ void CmdBench(u32 argc, char** argv);
 // feed the executor.
 // ---------------------------------------------------------------
 inline constexpr u32 kScriptMaxLines = 64;
-inline constexpr u32 kScriptLineMax = kInputMax;
+inline constexpr u32 kScriptLineMax = 64;
 
 // Walk `body[0..body_n)` and execute it as a script. `body_lines` is
 // a parallel array of nul-terminated string pointers, length

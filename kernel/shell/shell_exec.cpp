@@ -47,7 +47,7 @@ using duetos::drivers::video::ConsoleWriteln;
 // bytes, so we don't rely on alignment or struct packing.
 u16 LeU16(const u8* p)
 {
-    return u16(p[0]) | (u16(p[1]) << 8);
+    return static_cast<u16>(static_cast<u16>(p[0]) | static_cast<u16>(static_cast<u16>(p[1]) << 8));
 }
 u32 LeU32(const u8* p)
 {
@@ -131,107 +131,354 @@ const char* ElfPtypeName(u32 t)
     }
 }
 
+duetos::core::CapSet ShellPeerLaunchCaps()
+{
+    duetos::core::CapSet caps = duetos::core::CapSetEmpty();
+    duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
+    duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
+    duetos::core::CapSetAdd(caps, duetos::core::kCapFsWrite);
+    duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+    return caps;
+}
+
+struct ShellPipePrepareContext
+{
+    const duetos::core::SpawnStdioPipeConfig* stdio = nullptr;
+    duetos::core::ScopedProcessRef retained_proc;
+};
+
+bool ShellPreparePipeChild(duetos::core::Process* child, void* raw_context)
+{
+    auto* ctx = static_cast<ShellPipePrepareContext*>(raw_context);
+    if (child == nullptr || ctx == nullptr || ctx->stdio == nullptr)
+        return false;
+    if (!duetos::core::SpawnAttachPipeStdio(child, *ctx->stdio))
+        return false;
+    duetos::core::ProcessRetain(child);
+    ctx->retained_proc.Reset(child);
+    return true;
+}
+
+const char* StripFatVolumePrefix(const char* raw_path)
+{
+    const char* path = raw_path;
+    if (const char* leaf = FatLeaf(path); leaf != nullptr && *leaf != '\0')
+    {
+        return leaf;
+    }
+    if (path[0] == '/' && path[1] == 'd' && path[2] == 'i' && path[3] == 's' && path[4] == 'k' && path[5] == '/' &&
+        path[6] == '0' && path[7] == '/' && path[8] != '\0')
+    {
+        return path + 8;
+    }
+    if (path[0] == '/')
+        return path + 1;
+    return path;
+}
+
+void FormatShellPeCmdline(u32 argc, char** argv, const char* arg0_path, char (&cmdline_buf)[384])
+{
+    u32 cn = 0;
+    for (u32 ai = 1; ai < argc && cn < sizeof(cmdline_buf) - 1; ++ai)
+    {
+        if (ai > 1 && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = ' ';
+        const char* a = (ai == 1) ? arg0_path : argv[ai];
+        bool has_ws = false;
+        for (u32 k = 0; a[k] != '\0'; ++k)
+        {
+            if (a[k] == ' ' || a[k] == '\t')
+            {
+                has_ws = true;
+                break;
+            }
+        }
+        if (has_ws && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = '"';
+        for (u32 k = 0; a[k] != '\0' && cn < sizeof(cmdline_buf) - 1; ++k)
+            cmdline_buf[cn++] = a[k];
+        if (has_ws && cn < sizeof(cmdline_buf) - 1)
+            cmdline_buf[cn++] = '"';
+    }
+    cmdline_buf[cn] = '\0';
+}
+
+bool LoadShellElfBytes(const char* raw_path, u8** out_buf, u64* out_len)
+{
+    namespace fat = duetos::fs::fat32;
+    constexpr u64 kLinuxExecMaxBytes = 32u << 20; // 32 MiB
+    *out_buf = nullptr;
+    *out_len = 0;
+
+    const char* fat_rel = StripFatVolumePrefix(raw_path);
+    const fat::Volume* v = fat::Fat32Volume(0);
+    if (v != nullptr)
+    {
+        fat::DirEntry entry{};
+        if (fat::Fat32LookupPath(v, fat_rel, &entry))
+        {
+            if ((entry.attributes & 0x10) != 0)
+            {
+                ConsoleWriteln("LINUXEXEC: PATH IS A DIRECTORY");
+                return false;
+            }
+            if (entry.size_bytes == 0 || entry.size_bytes > kLinuxExecMaxBytes)
+            {
+                ConsoleWriteln("LINUXEXEC: FILE TOO LARGE (>32 MiB) OR EMPTY");
+                return false;
+            }
+            u8* buf = static_cast<u8*>(duetos::mm::KMalloc(entry.size_bytes));
+            if (buf == nullptr)
+            {
+                ConsoleWriteln("LINUXEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
+                return false;
+            }
+            const i64 n = fat::Fat32ReadFile(v, &entry, buf, entry.size_bytes);
+            if (n <= 0)
+            {
+                duetos::mm::KFree(buf);
+                ConsoleWriteln("LINUXEXEC: READ ERROR OR EMPTY");
+                return false;
+            }
+            *out_buf = buf;
+            *out_len = static_cast<u64>(n);
+            return true;
+        }
+    }
+
+    if (duetos::core::ReadLinuxElfFile(duetos::fs::RamfsTrustedRoot(), raw_path, out_buf, out_len, kLinuxExecMaxBytes))
+    {
+        return true;
+    }
+
+    const auto* rn = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), raw_path, 256);
+    if (rn == nullptr)
+    {
+        ConsoleWrite("LINUXEXEC: NO SUCH FILE: ");
+        ConsoleWriteln(raw_path);
+        return false;
+    }
+    if (duetos::fs::RamfsIsDir(rn))
+    {
+        ConsoleWriteln("LINUXEXEC: PATH IS A DIRECTORY");
+        return false;
+    }
+    const u64 rsz = duetos::fs::RamfsFileSize(rn);
+    if (rsz == 0 || rsz > kLinuxExecMaxBytes)
+    {
+        ConsoleWriteln("LINUXEXEC: FILE TOO LARGE (>32 MiB) OR EMPTY");
+        return false;
+    }
+    u8* buf = static_cast<u8*>(duetos::mm::KMalloc(rsz));
+    if (buf == nullptr)
+    {
+        ConsoleWriteln("LINUXEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
+        return false;
+    }
+    const u64 copied = duetos::fs::RamfsCopyFileBytes(rn, 0, buf, rsz);
+    if (copied == 0)
+    {
+        duetos::mm::KFree(buf);
+        ConsoleWriteln("LINUXEXEC: READ ERROR OR EMPTY");
+        return false;
+    }
+    *out_buf = buf;
+    *out_len = copied;
+    return true;
+}
+
 } // namespace
+
+bool ShellSpawnExternalStage(ShellExternalKind kind, u32 argc, char** argv,
+                             const ::duetos::core::SpawnStdioPipeConfig& stdio, u64* out_pid,
+                             ::duetos::core::Process** out_retained_proc)
+{
+    if (out_pid != nullptr)
+        *out_pid = 0;
+    if (out_retained_proc != nullptr)
+        *out_retained_proc = nullptr;
+    if (out_pid == nullptr || out_retained_proc == nullptr || argc < 2)
+        return false;
+
+    const duetos::core::CapSet caps = ShellPeerLaunchCaps();
+    ShellPipePrepareContext prep_ctx;
+    prep_ctx.stdio = &stdio;
+
+    if (kind == ShellExternalKind::LinuxExec)
+    {
+        const char* raw_path = argv[1];
+        u8* elf_buf = nullptr;
+        u64 elf_len = 0;
+        if (!LoadShellElfBytes(raw_path, &elf_buf, &elf_len))
+            return false;
+
+        char exec_path[256] = {};
+        u32 ep = 0;
+        if (raw_path[0] != '/')
+            exec_path[ep++] = '/';
+        for (u32 i = 0; raw_path[i] != '\0' && ep + 1 < sizeof(exec_path); ++i)
+            exec_path[ep++] = raw_path[i];
+        exec_path[ep] = '\0';
+
+        const char* child_argv[32]{};
+        u64 child_argc = 0;
+        child_argv[child_argc++] = exec_path;
+        for (u32 i = 2; i < argc && child_argc < 32; ++i)
+            child_argv[child_argc++] = argv[i];
+
+        const u64 pid = duetos::core::SpawnElfLinux(exec_path, elf_buf, elf_len, caps, duetos::fs::RamfsSandboxRoot(),
+                                                    duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
+                                                    caps, exec_path, child_argv, child_argc, nullptr, 0,
+                                                    &ShellPreparePipeChild, &prep_ctx);
+        duetos::mm::KFree(elf_buf);
+        if (pid == 0 || !prep_ctx.retained_proc)
+        {
+            ConsoleWriteln("LINUXEXEC: SPAWNELFLINUX FAILED");
+            return false;
+        }
+        *out_pid = pid;
+        *out_retained_proc = prep_ctx.retained_proc.Detach();
+        return true;
+    }
+
+    if (kind == ShellExternalKind::PeExec)
+    {
+        namespace fat = duetos::fs::fat32;
+        const char* raw_path = argv[1];
+        const char* fat_path = StripFatVolumePrefix(raw_path);
+
+        char cmdline_buf[384] = {};
+        FormatShellPeCmdline(argc, argv, fat_path, cmdline_buf);
+
+        const fat::Volume* v = fat::Fat32Volume(0);
+        fat::DirEntry entry{};
+        if (v != nullptr && fat::Fat32LookupPath(v, fat_path, &entry))
+        {
+            if ((entry.attributes & 0x10) != 0)
+            {
+                ConsoleWriteln("PEEXEC: PATH IS A DIRECTORY");
+                return false;
+            }
+            if (entry.size_bytes == 0 || entry.size_bytes > duetos::core::kSpawnPeMaxFileBytes)
+            {
+                ConsoleWriteln("PEEXEC: FILE TOO LARGE (>512 MiB) OR EMPTY");
+                return false;
+            }
+            const u64 hdr_len = (entry.size_bytes < duetos::core::kPeStreamHeaderMaxBytes)
+                                    ? entry.size_bytes
+                                    : duetos::core::kPeStreamHeaderMaxBytes;
+            u8* hdr_buf = static_cast<u8*>(duetos::mm::KMalloc(hdr_len));
+            if (hdr_buf == nullptr)
+            {
+                ConsoleWriteln("PEEXEC: OUT OF MEMORY ALLOCATING HEADER BUFFER");
+                return false;
+            }
+            const i64 hdr_n = fat::Fat32ReadAt(v, &entry, 0, hdr_buf, hdr_len);
+            if (hdr_n != static_cast<i64>(hdr_len))
+            {
+                duetos::mm::KFree(hdr_buf);
+                ConsoleWriteln("PEEXEC: READ ERROR OR EMPTY");
+                return false;
+            }
+            const auto st = duetos::core::PeStreamValidate(hdr_buf, hdr_len, entry.size_bytes);
+            duetos::mm::KFree(hdr_buf);
+            if (st != duetos::core::PeStatus::Ok && st != duetos::core::PeStatus::ImportsPresent &&
+                st != duetos::core::PeStatus::TlsPresent)
+            {
+                ConsoleWrite("PEEXEC: NOT A VALID PE: ");
+                ConsoleWriteln(duetos::core::PeStatusName(st));
+                return false;
+            }
+            const u64 pid = duetos::core::SpawnPeFromFat32(
+                fat_path, /*origin_volume=*/0, fat_path, caps, duetos::fs::RamfsSandboxRoot(),
+                duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox, caps, &ShellPreparePipeChild,
+                &prep_ctx, cmdline_buf, nullptr);
+            if (pid == 0 || !prep_ctx.retained_proc)
+            {
+                ConsoleWriteln("PEEXEC: SPAWNPEFROMFAT32 FAILED (load/import-resolution error — see serial log)");
+                return false;
+            }
+            *out_pid = pid;
+            *out_retained_proc = prep_ctx.retained_proc.Detach();
+            return true;
+        }
+
+        const auto* rn = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), raw_path, 256);
+        if (rn == nullptr)
+        {
+            ConsoleWrite("PEEXEC: NO SUCH FILE: ");
+            ConsoleWriteln(raw_path);
+            return false;
+        }
+        if (duetos::fs::RamfsIsDir(rn))
+        {
+            ConsoleWriteln("PEEXEC: PATH IS A DIRECTORY");
+            return false;
+        }
+        const u64 rsz = duetos::fs::RamfsFileSize(rn);
+        if (rsz == 0 || rsz > (32ULL << 20))
+        {
+            ConsoleWriteln("PEEXEC: FILE TOO LARGE OR EMPTY");
+            return false;
+        }
+        u8* pe_buf = static_cast<u8*>(duetos::mm::KMalloc(rsz));
+        if (pe_buf == nullptr)
+        {
+            ConsoleWriteln("PEEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
+            return false;
+        }
+        const u64 copied = duetos::fs::RamfsCopyFileBytes(rn, 0, pe_buf, rsz);
+        if (copied != rsz)
+        {
+            duetos::mm::KFree(pe_buf);
+            ConsoleWriteln("PEEXEC: READ ERROR OR EMPTY");
+            return false;
+        }
+        const auto st = duetos::core::PeStreamValidate(pe_buf, copied, copied);
+        if (st != duetos::core::PeStatus::Ok && st != duetos::core::PeStatus::ImportsPresent &&
+            st != duetos::core::PeStatus::TlsPresent)
+        {
+            duetos::mm::KFree(pe_buf);
+            ConsoleWrite("PEEXEC: NOT A VALID PE: ");
+            ConsoleWriteln(duetos::core::PeStatusName(st));
+            return false;
+        }
+        char ram_cmdline[384] = {};
+        FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
+        const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
+                                                  duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
+                                                  caps, /*origin_volume=*/0, /*origin_path=*/nullptr,
+                                                  &ShellPreparePipeChild, &prep_ctx, ram_cmdline, nullptr);
+        duetos::mm::KFree(pe_buf);
+        if (pid == 0 || !prep_ctx.retained_proc)
+        {
+            ConsoleWriteln("PEEXEC: SPAWNPEFILE FAILED (load/import-resolution error — see serial log)");
+            return false;
+        }
+        *out_pid = pid;
+        *out_retained_proc = prep_ctx.retained_proc.Detach();
+        return true;
+    }
+
+    return false;
+}
 
 void CmdLinuxexec(u32 argc, char** argv)
 {
-    namespace fat = duetos::fs::fat32;
     if (argc < 2)
     {
         ConsoleWriteln("LINUXEXEC: USAGE: LINUXEXEC PATH [ARGS...]");
         return;
     }
     const char* raw_path = argv[1];
-    const char* path = raw_path;
-    if (const char* leaf = FatLeaf(path); leaf != nullptr && *leaf != '\0')
-    {
-        path = leaf;
-    }
-    else if (path[0] == '/')
-    {
-        ++path;
-    }
-
-    constexpr u64 kLinuxExecMaxBytes = 32u << 20; // 32 MiB
     u8* elf_buf = nullptr;
     u64 elf_len = 0;
-
-    const fat::Volume* v = fat::Fat32Volume(0);
-    if (v != nullptr)
-    {
-        fat::DirEntry entry{};
-        if (fat::Fat32LookupPath(v, path, &entry))
-        {
-            if ((entry.attributes & 0x10) != 0)
-            {
-                ConsoleWriteln("LINUXEXEC: PATH IS A DIRECTORY");
-                return;
-            }
-            if (entry.size_bytes == 0 || entry.size_bytes > kLinuxExecMaxBytes)
-            {
-                ConsoleWriteln("LINUXEXEC: FILE TOO LARGE (>32 MiB) OR EMPTY");
-                return;
-            }
-            elf_buf = static_cast<u8*>(duetos::mm::KMalloc(entry.size_bytes));
-            if (elf_buf == nullptr)
-            {
-                ConsoleWriteln("LINUXEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
-                return;
-            }
-            const i64 n = fat::Fat32ReadFile(v, &entry, elf_buf, entry.size_bytes);
-            if (n <= 0)
-            {
-                duetos::mm::KFree(elf_buf);
-                ConsoleWriteln("LINUXEXEC: READ ERROR OR EMPTY");
-                return;
-            }
-            elf_len = static_cast<u64>(n);
-        }
-    }
-
-    if (elf_buf == nullptr)
-    {
-        const auto* rn = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), raw_path, 256);
-        if (rn == nullptr)
-        {
-            ConsoleWrite("LINUXEXEC: NO SUCH FILE: ");
-            ConsoleWriteln(raw_path);
-            return;
-        }
-        if (duetos::fs::RamfsIsDir(rn))
-        {
-            ConsoleWriteln("LINUXEXEC: PATH IS A DIRECTORY");
-            return;
-        }
-        const u64 rsz = duetos::fs::RamfsFileSize(rn);
-        if (rsz == 0 || rsz > kLinuxExecMaxBytes)
-        {
-            ConsoleWriteln("LINUXEXEC: FILE TOO LARGE (>32 MiB) OR EMPTY");
-            return;
-        }
-        elf_buf = static_cast<u8*>(duetos::mm::KMalloc(rsz));
-        if (elf_buf == nullptr)
-        {
-            ConsoleWriteln("LINUXEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
-            return;
-        }
-        const u64 copied = duetos::fs::RamfsCopyFileBytes(rn, 0, elf_buf, rsz);
-        if (copied == 0)
-        {
-            duetos::mm::KFree(elf_buf);
-            ConsoleWriteln("LINUXEXEC: READ ERROR OR EMPTY");
-            return;
-        }
-        elf_len = copied;
-    }
+    if (!LoadShellElfBytes(raw_path, &elf_buf, &elf_len))
+        return;
 
     // SEC-008: least-privilege capability set (no kCapDebug / kCapDiag) into
     // the sandbox namespace, with usable frame budget for dynamic ELFs.
-    duetos::core::CapSet caps = duetos::core::CapSetEmpty();
-    duetos::core::CapSetAdd(caps, duetos::core::kCapSerialConsole);
-    duetos::core::CapSetAdd(caps, duetos::core::kCapFsRead);
-    duetos::core::CapSetAdd(caps, duetos::core::kCapFsWrite);
-    duetos::core::CapSetAdd(caps, duetos::core::kCapSpawnThread);
+    const duetos::core::CapSet caps = ShellPeerLaunchCaps();
 
     char exec_path[256] = {0};
     u32 ep = 0;
@@ -265,9 +512,9 @@ void CmdLinuxexec(u32 argc, char** argv)
 // PEEXEC <path> [args...] — the PE/.exe twin of LINUXEXEC. Validates and
 // spawns a Windows executable off FAT32 vol 0 via SpawnPeFromFat32 (buffering
 // <= 16 MiB in RAM or streaming > 16 MiB up to 512 MiB directly into user
-// frames). Preserves nested directory prefixes (e.g. /fat/GAMES/APP/FOO.EXE
-// or /disk/0/APPS/FOO.EXE -> GAMES/APP/FOO.EXE) so SxS DLLs resolve beside
-// the binary.
+// frames) or from ramfs `/bin/*.exe`. Preserves nested directory prefixes
+// (e.g. /fat/GAMES/APP/FOO.EXE or /disk/0/APPS/FOO.EXE -> GAMES/APP/FOO.EXE)
+// so SxS DLLs resolve beside the binary.
 void CmdPeexec(u32 argc, char** argv)
 {
     namespace fat = duetos::fs::fat32;
@@ -276,32 +523,67 @@ void CmdPeexec(u32 argc, char** argv)
         ConsoleWriteln("PEEXEC: USAGE: PEEXEC PATH [ARGS...]");
         return;
     }
-    const char* path = argv[1];
-    // Strip only explicit mount prefixes (/fat/ or /disk/0/) or a single
-    // leading '/', preserving subdirectories so SxS DLL lookup finds the
-    // binary's real folder.
-    if (const char* leaf = FatLeaf(path); leaf != nullptr && *leaf != '\0')
-    {
-        path = leaf;
-    }
-    else if (path[0] == '/' && path[1] == 'd' && path[2] == 'i' && path[3] == 's' && path[4] == 'k' && path[5] == '/' &&
-             path[6] == '0' && path[7] == '/' && path[8] != '\0')
-    {
-        path = path + 8;
-    }
-    else if (path[0] == '/')
-    {
-        ++path;
-    }
+    const char* raw_path = argv[1];
+    const char* path = StripFatVolumePrefix(raw_path);
     const fat::Volume* v = fat::Fat32Volume(0);
-    if (v == nullptr)
-    {
-        ConsoleWriteln("PEEXEC: FAT32 NOT MOUNTED");
-        return;
-    }
     fat::DirEntry entry{};
-    if (!fat::Fat32LookupPath(v, path, &entry))
+    if (v == nullptr || !fat::Fat32LookupPath(v, path, &entry))
     {
+        const auto* rn = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), raw_path, 256);
+        if (rn != nullptr && !duetos::fs::RamfsIsDir(rn))
+        {
+            const u64 rsz = duetos::fs::RamfsFileSize(rn);
+            if (rsz == 0 || rsz > (32ULL << 20))
+            {
+                ConsoleWriteln("PEEXEC: FILE TOO LARGE OR EMPTY");
+                return;
+            }
+            u8* pe_buf = static_cast<u8*>(duetos::mm::KMalloc(rsz));
+            if (pe_buf == nullptr)
+            {
+                ConsoleWriteln("PEEXEC: OUT OF MEMORY ALLOCATING READ BUFFER");
+                return;
+            }
+            const u64 copied = duetos::fs::RamfsCopyFileBytes(rn, 0, pe_buf, rsz);
+            if (copied != rsz)
+            {
+                duetos::mm::KFree(pe_buf);
+                ConsoleWriteln("PEEXEC: READ ERROR OR EMPTY");
+                return;
+            }
+            const auto st = duetos::core::PeStreamValidate(pe_buf, copied, copied);
+            if (st != duetos::core::PeStatus::Ok && st != duetos::core::PeStatus::ImportsPresent &&
+                st != duetos::core::PeStatus::TlsPresent)
+            {
+                duetos::mm::KFree(pe_buf);
+                ConsoleWrite("PEEXEC: NOT A VALID PE: ");
+                ConsoleWriteln(duetos::core::PeStatusName(st));
+                return;
+            }
+            const duetos::core::CapSet caps = duetos::core::CapSetUserLaunch();
+            char ram_cmdline[384] = {0};
+            FormatShellPeCmdline(argc, argv, raw_path, ram_cmdline);
+            const u64 pid = duetos::core::SpawnPeFile(raw_path, pe_buf, copied, caps, duetos::fs::RamfsSandboxRoot(),
+                                                      duetos::mm::kFrameBudgetTrusted, duetos::core::kTickBudgetSandbox,
+                                                      caps, /*origin_volume=*/0, /*origin_path=*/nullptr, nullptr,
+                                                      nullptr, ram_cmdline, nullptr);
+            duetos::mm::KFree(pe_buf);
+            if (pid == 0)
+            {
+                ConsoleWriteln("PEEXEC: SPAWNPEFILE FAILED (load/import-resolution error — see serial log)");
+                return;
+            }
+            ConsoleWrite("PEEXEC: SPAWNED PID=");
+            WriteU64Dec(pid);
+            ConsoleWrite(" PATH=");
+            ConsoleWriteln(raw_path);
+            return;
+        }
+        if (v == nullptr)
+        {
+            ConsoleWriteln("PEEXEC: FAT32 NOT MOUNTED");
+            return;
+        }
         ConsoleWrite("PEEXEC: NO SUCH FILE: ");
         ConsoleWriteln(path);
         return;

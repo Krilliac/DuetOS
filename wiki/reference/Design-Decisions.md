@@ -14952,3 +14952,52 @@ _2026-08-13_
   leaving `rdx` uninitialized.
 - **Revisit when:** Workloads require more than 24 concurrent Win32 threads
   per process or an 80 MiB default heap arena proves insufficient.
+
+## 075 — Runtime `LoadLibrary`/`FreeLibrary` lifecycle, multi-ABI shell `|` pipelines, nested-IRQ log rate-limit, and zero-baseline syscall contracts
+
+- **Date:** 2026-12-03
+- **Scope:** `abi/native_syscalls.json`, `kernel/syscall/syscall.{h,cpp}`,
+  `kernel/loader/{dll_loader,pe_loader}.{h,cpp}`, `kernel/proc/process.{h,cpp}`,
+  `userland/libs/kernel32/kernel32_{interlocked,sync}.c`,
+  `kernel/shell/{shell_internal.h,shell_dispatch.cpp,shell_exec.cpp}`,
+  `kernel/subsystems/win32/spawn_syscall.{h,cpp}`, `kernel/fs/ramfs.cpp`,
+  `userland/libc/{include/unistd.h,include/duet/syscall.h,src/syscall.c}`,
+  `userland/shell/shell.c`, `kernel/arch/x86_64/traps.cpp`,
+  `tools/test/check-syscall-arg-contracts.py`
+- **Decision:**
+  1. **Runtime DLL lifecycle (`SYS_DLL_LIFECYCLE = 233`):** Add `SYS_DLL_LIFECYCLE`
+     multiplexing `BeginLoadBatch`, `QueryPendingBatch`, `QueryTlsCallbacks`,
+     `CommitBatch`, `RollbackBatch`, `AddRefOrPin`, `DisableThreadLibraryCalls`,
+     `BeginUnload`, and `CompleteUnload` via 32-byte `DllLifecycleEntry` records,
+     while keeping 2-arg `SYS_DLL_LOAD_FROM_PATH` (`205`) and `ole32.c` intact.
+     Userland serializes loads/unloads under recursive `g_loader_cs` so zero
+     kernel locks (`dll_load_lock`, `dll_image_lock`) are held while ring-3 TLS
+     callbacks and `DllMain` run. `DllUnload` unmaps exact DLL page ranges via
+     `AddressSpaceUnmapUserPage`; `PeRollbackRuntimeDllTls` rolls back
+     `TlsModuleDesc::active` on `DllMain == FALSE`; static-TLS and preloaded
+     DLLs are pinned.
+  2. **Multi-ABI shell `|` pipelines:** Reuse existing syscalls (`186`, `190`,
+     `191`, `21`, `43`, `22`, `147`) with strict Rule-5 subsystem isolation
+     (`ipc/pipe_pool.h` + `core::SpawnAttachPipeStdio`, zero `subsystems/linux/*`
+     includes in Win32). `SysProcessSpawnEx` gains `kProcessSpawnFlagOutProcess`
+     (pre-publication retained handle closing the 4-vCPU fast-exit race) and
+     `kProcessSpawnFlagLeastPriv`, plus `/bin/*` ramfs and Linux `argv[]`
+     support. Both `kernel/shell/` (`kInputMax = 256`, `kScriptLineMax = 64`)
+     and `userland/shell/shell.c` support 2..8 stage `|` pipelines across
+     builtins, Linux ELFs, Native ELFs, and Win32 PEs.
+  3. **Nested-IRQ log rate-limit:** `DrainIrqTailResched` in `traps.cpp`
+     rate-limits `"timer preempt deferred (nested IRQ)"` to
+     `defer_n <= 8 || (defer_n & 0x3FFULL) == 0`.
+  4. **Zero-baseline syscall contracts:** Retire `BASELINE` in
+     `check-syscall-arg-contracts.py` to `{}` (`0` findings across all 540
+     inline-asm sites) and enforce 32-bit subregister clobber checks.
+- **Why:** Running `DllMain` under kernel locks deadlocks nested loads/VM calls;
+  holding `SysProcessSpawnEx` pipe/handle setup behind pre-publication retain
+  prevents 4-vCPU SMP handle races; rate-limiting nested-IRQ logs avoids serial
+  flooding; and zeroing `BASELINE` prevents inline-asm ABI regressions.
+- **Rules out:** Holding `dll_load_lock`/`vm_transaction_lock` across ring-3
+  `DllMain`, changing 2-arg `SYS_DLL_LOAD_FROM_PATH` (`205`), cross-subsystem
+  `subsystems/linux/*` includes in `spawn_syscall.cpp`, or non-zero
+  `check-syscall-arg-contracts.py` baselines.
+- **Revisit when:** Dynamic DLL loading expands to 32-bit `kernel32_32`
+  userland `DllMain` dispatch or shell pipelines add job-control backgrounding.

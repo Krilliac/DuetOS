@@ -516,14 +516,22 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
     // so the intervening bytes only need to be zero-ish.
     for (u32 i = 0; i < Process::kDllImageCap; ++i)
     {
-        p->dll_images[i].file = nullptr;
-        p->dll_images[i].file_len = 0;
-        p->dll_images[i].base_va = 0;
-        p->dll_images[i].size = 0;
-        p->dll_images[i].entry_rva = 0;
-        p->dll_images[i].has_exports = false;
+        p->dll_images[i] = DllImage{};
+        p->dll_images[i].tls_slot = -1;
     }
     p->dll_image_count = 0;
+    for (u64 i = 0; i < Process::kDllDepEdgeCap; ++i)
+    {
+        p->dll_dep_edges[i] = Process::DllDepEdge{};
+    }
+    p->dll_dep_edge_count = 0;
+    for (u64 i = 0; i < Process::kDllActiveBatchCap; ++i)
+    {
+        p->dll_active_batches[i] = Process::DllActiveBatch{};
+    }
+    p->dll_active_batch_count = 0;
+    p->dll_next_module_id = 1;
+    p->dll_next_batch_id = 1;
     p->dll_image_lock = {};
     p->dll_load_lock.owner = nullptr;
     p->dll_load_lock.waiters.head = nullptr;
@@ -2947,16 +2955,226 @@ bool DllNameEq(const char* a, const char* b)
     return *a == *b;
 }
 
+void TrimDllSuffix(const char* src, char (&dst)[64])
+{
+    u32 i = 0;
+    if (src != nullptr)
+    {
+        while (i < sizeof(dst) - 1 && src[i] != '\0')
+        {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+    if (i >= 4)
+    {
+        char* tail = dst + i - 4;
+        if (tail[0] == '.' && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
+            AsciiToLower(tail[3]) == 'l')
+        {
+            tail[0] = '\0';
+        }
+    }
+}
+
+bool TidMatchesOwner(u64 owner_tid, u64 caller_tid)
+{
+    return caller_tid == 0 || caller_tid == ~0ULL || owner_tid == caller_tid;
+}
+
+bool IsDllVisibleToTid(const DllImage& img, u64 caller_tid, bool allow_unloading)
+{
+    if (img.state == DllLifecycleState::Attached)
+        return true;
+    if (img.state == DllLifecycleState::PendingAttach)
+        return TidMatchesOwner(img.owner_tid, caller_tid);
+    if (img.state == DllLifecycleState::Unloading)
+        return allow_unloading && TidMatchesOwner(img.owner_tid, caller_tid);
+    return false;
+}
+
+u32 AssignNextModuleIdLocked(Process* proc)
+{
+    u32 id = proc->dll_next_module_id == 0 ? 1u : proc->dll_next_module_id;
+    u32 next = id + 1u;
+    if (next == 0)
+        next = 1u;
+    proc->dll_next_module_id = next;
+    return id;
+}
+
+u64 AssignNextBatchIdLocked(Process* proc)
+{
+    u64 id = proc->dll_next_batch_id == 0 ? 1ULL : proc->dll_next_batch_id;
+    u64 next = id + 1ULL;
+    if (next == 0)
+        next = 1ULL;
+    proc->dll_next_batch_id = next;
+    return id;
+}
+
+u64 FindImageIndexByBaseLocked(const Process* proc, u64 base_va)
+{
+    for (u64 i = 0; i < proc->dll_image_count; ++i)
+    {
+        if (proc->dll_images[i].base_va == base_va)
+            return i;
+    }
+    return proc->dll_image_count;
+}
+
+u64 FindImageIndexByIdLocked(const Process* proc, u32 module_id)
+{
+    if (module_id == 0)
+        return proc->dll_image_count;
+    for (u64 i = 0; i < proc->dll_image_count; ++i)
+    {
+        if (proc->dll_images[i].module_id == module_id)
+            return i;
+    }
+    return proc->dll_image_count;
+}
+
+bool AddDepEdgeLocked(Process* proc, u32 parent_id, u32 child_id)
+{
+    if (parent_id == 0 || child_id == 0 || parent_id == child_id)
+        return false;
+    for (u64 i = 0; i < proc->dll_dep_edge_count; ++i)
+    {
+        const auto& e = proc->dll_dep_edges[i];
+        if (e.parent_id == parent_id && e.child_id == child_id)
+            return false;
+    }
+    if (proc->dll_dep_edge_count >= Process::kDllDepEdgeCap)
+        return false;
+    proc->dll_dep_edges[proc->dll_dep_edge_count++] = Process::DllDepEdge{parent_id, child_id};
+    return true;
+}
+
+void RemoveEdgesForModuleLocked(Process* proc, u32 module_id)
+{
+    if (module_id == 0)
+        return;
+    u64 dst = 0;
+    for (u64 src = 0; src < proc->dll_dep_edge_count; ++src)
+    {
+        const auto& e = proc->dll_dep_edges[src];
+        if (e.parent_id == module_id || e.child_id == module_id)
+            continue;
+        proc->dll_dep_edges[dst++] = e;
+    }
+    proc->dll_dep_edge_count = dst;
+}
+
+void RemoveImageByIndexLocked(Process* proc, u64 idx)
+{
+    if (idx >= proc->dll_image_count)
+        return;
+    const u32 mod_id = proc->dll_images[idx].module_id;
+    RemoveEdgesForModuleLocked(proc, mod_id);
+    for (u64 k = idx; k + 1 < proc->dll_image_count; ++k)
+    {
+        proc->dll_images[k] = proc->dll_images[k + 1];
+    }
+    --proc->dll_image_count;
+    proc->dll_images[proc->dll_image_count] = DllImage{};
+    proc->dll_images[proc->dll_image_count].tls_slot = -1;
+}
+
+// Lock order: dll_load_lock -> dll_image_lock -> static_tls_lock (leaf).
+DllLifecycleEntry BuildLifecycleEntryLocked(const Process* proc, const DllImage& img, u64 batch_token)
+{
+    DllLifecycleEntry e{};
+    e.base_va = img.base_va;
+    e.entry_va = (img.entry_rva != 0) ? (img.base_va + static_cast<u64>(img.entry_rva)) : 0;
+    e.batch_id = batch_token;
+    if (img.attached_notified)
+        e.flags |= kDllEntryFlagAttachCalled;
+    if (img.pinned)
+        e.flags |= kDllEntryFlagPinned;
+    if (img.has_static_tls)
+        e.flags |= kDllEntryFlagHasStaticTls;
+    if (!img.disable_thread_calls)
+        e.flags |= kDllEntryFlagHasThreadCalls;
+    if (img.has_static_tls && img.tls_slot >= 0)
+    {
+        sync::SpinLockGuard tls_guard(const_cast<Process*>(proc)->static_tls_lock);
+        const u32 slot = static_cast<u32>(img.tls_slot);
+        if (slot < Process::kTlsMaxModules && proc->tls_modules[slot].active != 0 &&
+            proc->tls_modules[slot].module_base == img.base_va)
+        {
+            const u32 cbs = proc->tls_modules[slot].cb_count;
+            e.tls_cb_count = cbs < Process::kTlsMaxCallbacks ? cbs : static_cast<u32>(Process::kTlsMaxCallbacks);
+            if (e.tls_cb_count != 0)
+                e.flags |= kDllEntryFlagHasTlsCallbacks;
+        }
+    }
+    return e;
+}
+
+u64 FindMatchingDllIndexByNameLocked(const Process* proc, const char* dll_name, u64 caller_tid)
+{
+    if (proc == nullptr || dll_name == nullptr || dll_name[0] == '\0')
+        return proc != nullptr ? proc->dll_image_count : 0;
+
+    auto find_exact = [&](const char* needle) -> u64
+    {
+        char trimmed[64];
+        TrimDllSuffix(needle, trimmed);
+        for (u64 j = 0; j < proc->dll_image_count; ++j)
+        {
+            const DllImage& img = proc->dll_images[j];
+            if (!img.has_exports || !IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/false))
+                continue;
+            const char* name = PeExportsDllName(img.exports);
+            if (name == nullptr)
+                continue;
+            char other[64];
+            TrimDllSuffix(name, other);
+            if (DllNameEq(trimmed, other))
+                return j;
+        }
+        return proc->dll_image_count;
+    };
+
+    const u64 exact = find_exact(dll_name);
+    if (exact < proc->dll_image_count)
+        return exact;
+    const char* canon = CanonicalizeDllAlias(dll_name);
+    if (canon != nullptr && canon != dll_name)
+        return find_exact(canon);
+    return proc->dll_image_count;
+}
+
+bool RetireActiveBatchLocked(Process* proc, u64 batch_id, u64 caller_tid)
+{
+    for (u64 i = proc->dll_active_batch_count; i != 0; --i)
+    {
+        const u64 idx = i - 1;
+        if (proc->dll_active_batches[idx].batch_id == batch_id &&
+            TidMatchesOwner(proc->dll_active_batches[idx].owner_tid, caller_tid))
+        {
+            for (u64 k = idx; k + 1 < proc->dll_active_batch_count; ++k)
+                proc->dll_active_batches[k] = proc->dll_active_batches[k + 1];
+            --proc->dll_active_batch_count;
+            proc->dll_active_batches[proc->dll_active_batch_count] = Process::DllActiveBatch{};
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
-u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
+u64 ProcessFindDllBaseByNameForTid(const Process* proc, const char* dll_name, u64 caller_tid)
 {
     if (proc == nullptr)
     {
         KLOG_DEBUG_A(LogArea::Loader, "core/process", "ProcessFindDllBaseByName: null proc");
         return 0;
     }
-    /* NULL or empty name → return the EXE image base (Win32
+    /* NULL or empty name -> return the EXE image base (Win32
      * GetModuleHandleW(NULL) semantics). pe_image_base is zero
      * for non-PE processes; the caller surfaces that as a NULL
      * HMODULE which matches the documented "no main module
@@ -2967,67 +3185,14 @@ u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
                       proc->pe_image_base);
         return proc->pe_image_base;
     }
-    auto find_locked = [&](const char* needle) -> u64
-    {
-        char trimmed[64];
-        u32 i = 0;
-        while (i < sizeof(trimmed) - 1 && needle[i] != '\0')
-        {
-            trimmed[i] = needle[i];
-            ++i;
-        }
-        trimmed[i] = '\0';
-        if (i >= 4)
-        {
-            char* tail = trimmed + i - 4;
-            if ((tail[0] == '.') && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
-                AsciiToLower(tail[3]) == 'l')
-            {
-                tail[0] = '\0';
-            }
-        }
-        for (u64 j = 0; j < proc->dll_image_count; ++j)
-        {
-            const DllImage& img = proc->dll_images[j];
-            if (!img.has_exports)
-                continue;
-            const char* name = PeExportsDllName(img.exports);
-            if (name == nullptr)
-                continue;
-            // Compare with the same suffix-tolerant rule on both sides.
-            char other[64];
-            u32 oi = 0;
-            while (oi < sizeof(other) - 1 && name[oi] != '\0')
-            {
-                other[oi] = name[oi];
-                ++oi;
-            }
-            other[oi] = '\0';
-            if (oi >= 4)
-            {
-                char* tail = other + oi - 4;
-                if ((tail[0] == '.') && AsciiToLower(tail[1]) == 'd' && AsciiToLower(tail[2]) == 'l' &&
-                    AsciiToLower(tail[3]) == 'l')
-                {
-                    tail[0] = '\0';
-                }
-            }
-            if (DllNameEq(trimmed, other))
-                return img.base_va;
-        }
-        return 0;
-    };
     sync::SpinLockGuard guard(proc->dll_image_lock);
-    if (const u64 exact = find_locked(dll_name); exact != 0)
-        return exact;
-    // Fallback to canonical alias (debug-CRT, wsock32 -> ws2_32, sspicli ->
-    // secur32, xaudio2_{9,9redist,7} -> xaudio2_8, xinput9_1_0 -> xinput1_4,
-    // d3dcompiler_{43,46} -> d3dcompiler_47) only when no literal DLL of the
-    // requested name is loaded.
-    const char* canon = CanonicalizeDllAlias(dll_name);
-    if (canon != nullptr && canon != dll_name)
-        return find_locked(canon);
-    return 0;
+    const u64 idx = FindMatchingDllIndexByNameLocked(proc, dll_name, caller_tid);
+    return (idx < proc->dll_image_count) ? proc->dll_images[idx].base_va : 0;
+}
+
+u64 ProcessFindDllBaseByName(const Process* proc, const char* dll_name)
+{
+    return ProcessFindDllBaseByNameForTid(proc, dll_name, sched::CurrentTaskId());
 }
 
 u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
@@ -3036,13 +3201,18 @@ u64 ProcessFindModuleBaseByVa(const Process* proc, u64 va)
     {
         return 0;
     }
-    // Preloaded DLLs first — they carry an exact mapped extent.
+    const u64 caller_tid = sched::CurrentTaskId();
+    // Preloaded and live runtime DLLs first — they carry an exact mapped extent.
     {
         sync::SpinLockGuard guard(proc->dll_image_lock);
         for (u64 j = 0; j < proc->dll_image_count; ++j)
         {
             const DllImage& img = proc->dll_images[j];
             if (img.base_va == 0 || img.size == 0)
+            {
+                continue;
+            }
+            if (!IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/true))
             {
                 continue;
             }
@@ -3112,7 +3282,23 @@ bool ProcessRegisterDllImage(Process* proc, const DllImage& image)
         }
         else
         {
-            proc->dll_images[proc->dll_image_count] = image;
+            DllImage& slot = proc->dll_images[proc->dll_image_count];
+            slot = image;
+            if (!slot.runtime_loaded)
+            {
+                slot.state = DllLifecycleState::Attached;
+                slot.pinned = true;
+                slot.ref_count = 1;
+                slot.load_batch_id = 0;
+                slot.owner_tid = 0;
+                if (!slot.has_static_tls)
+                    slot.tls_slot = -1;
+            }
+            else if (slot.has_static_tls)
+            {
+                slot.pinned = true;
+            }
+            slot.module_id = AssignNextModuleIdLocked(proc);
             ++proc->dll_image_count;
         }
     }
@@ -3133,11 +3319,12 @@ u64 ProcessResolveDllExport(const Process* proc, const char* dll_name, const cha
 {
     if (proc == nullptr || func_name == nullptr)
         return 0;
+    const u64 caller_tid = sched::CurrentTaskId();
     sync::SpinLockGuard guard(proc->dll_image_lock);
     for (u64 i = 0; i < proc->dll_image_count; ++i)
     {
         const DllImage& img = proc->dll_images[i];
-        if (!img.has_exports)
+        if (!img.has_exports || !IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/false))
             continue;
         if (dll_name != nullptr)
         {
@@ -3168,11 +3355,12 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
 {
     if (proc == nullptr || func_name == nullptr)
         return 0;
+    const u64 caller_tid = sched::CurrentTaskId();
     sync::SpinLockGuard guard(proc->dll_image_lock);
     for (u64 i = 0; i < proc->dll_image_count; ++i)
     {
         const DllImage& img = proc->dll_images[i];
-        if (!img.has_exports)
+        if (!img.has_exports || !IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/true))
             continue;
         if (base_va != 0 && img.base_va != base_va)
             continue;
@@ -3190,6 +3378,422 @@ u64 ProcessResolveDllExportByBase(const Process* proc, u64 base_va, const char* 
         return img.base_va + static_cast<u64>(e.rva);
     }
     return 0;
+}
+
+u64 ProcessCurrentLoadBatchId(const Process* proc, u64 caller_tid)
+{
+    if (proc == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    for (u64 i = proc->dll_active_batch_count; i != 0; --i)
+    {
+        const auto& b = proc->dll_active_batches[i - 1];
+        if (TidMatchesOwner(b.owner_tid, caller_tid))
+            return b.batch_id;
+    }
+    return 0;
+}
+
+u64 ProcessBeginDllLoadBatch(Process* proc, u64 caller_tid)
+{
+    if (proc == nullptr)
+        return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    if (proc->dll_active_batch_count >= Process::kDllActiveBatchCap)
+        return 0;
+    const u64 id = AssignNextBatchIdLocked(proc);
+    proc->dll_active_batches[proc->dll_active_batch_count++] = Process::DllActiveBatch{id, caller_tid};
+    return id;
+}
+
+bool ProcessRecordDllDependencies(Process* proc, u64 parent_base_va)
+{
+    if (proc == nullptr || parent_base_va == 0)
+        return false;
+    const u8* file = nullptr;
+    u64 file_len = 0;
+    u32 parent_id = 0;
+    u64 owner_tid = 0;
+    {
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        const u64 idx = FindImageIndexByBaseLocked(proc, parent_base_va);
+        if (idx >= proc->dll_image_count)
+            return false;
+        const DllImage& parent = proc->dll_images[idx];
+        file = parent.file;
+        file_len = parent.file_len;
+        parent_id = parent.module_id;
+        owner_tid = parent.owner_tid;
+    }
+    if (file == nullptr || file_len == 0 || parent_id == 0)
+        return true;
+
+    struct DepWalkCtx
+    {
+        Process* proc;
+        u32 parent_id;
+        u64 owner_tid;
+    } ctx{proc, parent_id, owner_tid};
+
+    (void)PeEnumImportDlls(
+        file, file_len,
+        [](const char* dep_name, void* raw_ctx) -> bool
+        {
+            auto* c = static_cast<DepWalkCtx*>(raw_ctx);
+            sync::SpinLockGuard guard(c->proc->dll_image_lock);
+            const u64 child_idx = FindMatchingDllIndexByNameLocked(c->proc, dep_name, c->owner_tid);
+            if (child_idx < c->proc->dll_image_count)
+            {
+                DllImage& child = c->proc->dll_images[child_idx];
+                if (AddDepEdgeLocked(c->proc, c->parent_id, child.module_id) && !child.pinned)
+                {
+                    ++child.ref_count;
+                }
+            }
+            return true;
+        },
+        &ctx);
+    return true;
+}
+
+void ProcessFinalizeBatchDependencyRefcounts(Process* proc, u64 batch_id, u64 root_base_va)
+{
+    if (proc == nullptr)
+        return;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    for (u64 i = 0; i < proc->dll_image_count; ++i)
+    {
+        DllImage& img = proc->dll_images[i];
+        if (!img.runtime_loaded || img.load_batch_id != batch_id)
+            continue;
+        if (img.base_va == root_base_va)
+        {
+            ++img.ref_count;
+        }
+        else if (!img.pinned && img.ref_count == 0)
+        {
+            img.ref_count = 1;
+        }
+    }
+}
+
+u64 ProcessQueryPendingDllBatch(const Process* proc, u64 batch_id, u64 caller_tid, DllLifecycleEntry* out_entries,
+                                u64 max_entries)
+{
+    if (proc == nullptr || batch_id == 0 || out_entries == nullptr || max_entries == 0)
+        return 0;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    u64 written = 0;
+    for (u64 i = 0; i < proc->dll_image_count && written < max_entries; ++i)
+    {
+        const DllImage& img = proc->dll_images[i];
+        if (img.state != DllLifecycleState::PendingAttach || img.load_batch_id != batch_id ||
+            !TidMatchesOwner(img.owner_tid, caller_tid))
+        {
+            continue;
+        }
+        out_entries[written++] = BuildLifecycleEntryLocked(proc, img, batch_id);
+    }
+    return written;
+}
+
+u64 ProcessQueryDllTlsCallbacks(const Process* proc, u64 base_va, u64* out_callbacks, u64 max_callbacks)
+{
+    if (proc == nullptr || base_va == 0 || out_callbacks == nullptr || max_callbacks == 0)
+        return 0;
+    i16 tls_slot = -1;
+    {
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        const u64 idx = FindImageIndexByBaseLocked(proc, base_va);
+        if (idx >= proc->dll_image_count || !proc->dll_images[idx].has_static_tls)
+            return 0;
+        tls_slot = proc->dll_images[idx].tls_slot;
+    }
+    if (tls_slot < 0 || static_cast<u32>(tls_slot) >= Process::kTlsMaxModules)
+        return 0;
+
+    sync::SpinLockGuard tls_guard(const_cast<Process*>(proc)->static_tls_lock);
+    const TlsModuleDesc& desc = proc->tls_modules[static_cast<u32>(tls_slot)];
+    if (desc.active == 0 || desc.module_base != base_va)
+        return 0;
+    const u64 n = (desc.cb_count < max_callbacks ? desc.cb_count : max_callbacks);
+    for (u64 i = 0; i < n && i < Process::kTlsMaxCallbacks; ++i)
+    {
+        out_callbacks[i] = desc.callbacks[i];
+    }
+    return n < Process::kTlsMaxCallbacks ? n : Process::kTlsMaxCallbacks;
+}
+
+bool ProcessCommitDllBatch(Process* proc, u64 batch_id, u64 caller_tid)
+{
+    if (proc == nullptr || batch_id == 0)
+        return false;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    for (u64 i = 0; i < proc->dll_image_count; ++i)
+    {
+        DllImage& img = proc->dll_images[i];
+        if (img.state == DllLifecycleState::PendingAttach && img.load_batch_id == batch_id &&
+            TidMatchesOwner(img.owner_tid, caller_tid))
+        {
+            img.state = DllLifecycleState::Attached;
+            img.load_batch_id = 0;
+            img.owner_tid = 0;
+            if (img.entry_rva != 0)
+                img.attached_notified = true;
+            if (!img.pinned && img.ref_count == 0)
+                img.ref_count = 1;
+        }
+    }
+    return RetireActiveBatchLocked(proc, batch_id, caller_tid);
+}
+
+bool ProcessRollbackDllBatch(Process* proc, u64 batch_id, u64 failed_base_va, u64 caller_tid)
+{
+    (void)failed_base_va;
+    if (proc == nullptr || batch_id == 0)
+        return false;
+
+    u32 batch_mod_ids[Process::kDllImageCap]{};
+    u64 batch_mod_count = 0;
+    bool retired = false;
+    {
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        for (u64 i = 0; i < proc->dll_image_count; ++i)
+        {
+            const DllImage& img = proc->dll_images[i];
+            if (img.state == DllLifecycleState::PendingAttach && img.load_batch_id == batch_id &&
+                TidMatchesOwner(img.owner_tid, caller_tid) && img.module_id != 0 &&
+                batch_mod_count < Process::kDllImageCap)
+            {
+                batch_mod_ids[batch_mod_count++] = img.module_id;
+            }
+        }
+        auto in_batch = [&](u32 id) -> bool
+        {
+            for (u64 k = 0; k < batch_mod_count; ++k)
+            {
+                if (batch_mod_ids[k] == id)
+                    return true;
+            }
+            return false;
+        };
+        for (u64 e = 0; e < proc->dll_dep_edge_count; ++e)
+        {
+            const auto& edge = proc->dll_dep_edges[e];
+            if (!in_batch(edge.parent_id) || in_batch(edge.child_id))
+                continue;
+            const u64 child_idx = FindImageIndexByIdLocked(proc, edge.child_id);
+            if (child_idx < proc->dll_image_count)
+            {
+                DllImage& child = proc->dll_images[child_idx];
+                if (!child.pinned && child.ref_count > 1)
+                    --child.ref_count;
+            }
+        }
+        retired = RetireActiveBatchLocked(proc, batch_id, caller_tid);
+    }
+
+    for (;;)
+    {
+        DllImage target{};
+        bool found = false;
+        {
+            sync::SpinLockGuard guard(proc->dll_image_lock);
+            for (u64 i = proc->dll_image_count; i != 0; --i)
+            {
+                const u64 idx = i - 1;
+                const DllImage& img = proc->dll_images[idx];
+                if (img.state == DllLifecycleState::PendingAttach && img.load_batch_id == batch_id &&
+                    TidMatchesOwner(img.owner_tid, caller_tid))
+                {
+                    target = img;
+                    RemoveImageByIndexLocked(proc, idx);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found)
+            break;
+        if (target.has_static_tls)
+            PeRollbackRuntimeDllTls(proc, target);
+        (void)DllUnload(proc->as, target);
+    }
+    return retired;
+}
+
+u64 ProcessAddRefOrPinDll(Process* proc, u64 addr_or_base, u32 win32_flags, u64 caller_tid)
+{
+    if (proc == nullptr || addr_or_base == 0)
+        return 0;
+    constexpr u32 kFlagPin = 0x1u;
+    constexpr u32 kFlagUnchanged = 0x2u;
+    constexpr u32 kFlagFromAddress = 0x4u;
+    if ((win32_flags & kFlagPin) != 0 && (win32_flags & kFlagUnchanged) != 0)
+        return 0;
+
+    const u64 target_base =
+        ((win32_flags & kFlagFromAddress) != 0) ? ProcessFindModuleBaseByVa(proc, addr_or_base) : addr_or_base;
+    if (target_base == 0)
+        return 0;
+    if (proc->pe_image_base != 0 && target_base == proc->pe_image_base)
+        return target_base;
+
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    const u64 idx = FindImageIndexByBaseLocked(proc, target_base);
+    if (idx >= proc->dll_image_count)
+        return 0;
+    DllImage& img = proc->dll_images[idx];
+    if (!IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/false))
+        return 0;
+    if ((win32_flags & kFlagPin) != 0)
+    {
+        img.pinned = true;
+    }
+    else if ((win32_flags & kFlagUnchanged) == 0 && !img.pinned)
+    {
+        ++img.ref_count;
+    }
+    return img.base_va;
+}
+
+bool ProcessDisableDllThreadCalls(Process* proc, u64 base_va, u64 caller_tid)
+{
+    if (proc == nullptr || base_va == 0)
+        return false;
+    if (proc->pe_image_base != 0 && base_va == proc->pe_image_base)
+        return true;
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    const u64 idx = FindImageIndexByBaseLocked(proc, base_va);
+    if (idx >= proc->dll_image_count)
+        return false;
+    DllImage& img = proc->dll_images[idx];
+    if (!IsDllVisibleToTid(img, caller_tid, /*allow_unloading=*/false))
+        return false;
+    if (img.has_static_tls)
+        return false;
+    img.disable_thread_calls = true;
+    return true;
+}
+
+bool ProcessBeginDllUnload(Process* proc, u64 base_va, u64 caller_tid, DllLifecycleEntry* out_entries, u64 max_entries,
+                           u64* out_count)
+{
+    if (proc == nullptr || base_va == 0 || out_entries == nullptr || max_entries == 0 || out_count == nullptr)
+        return false;
+    *out_count = 0;
+
+    sync::SpinLockGuard guard(proc->dll_image_lock);
+    const u64 root_idx = FindImageIndexByBaseLocked(proc, base_va);
+    if (root_idx >= proc->dll_image_count)
+        return false;
+    DllImage& root = proc->dll_images[root_idx];
+    if (root.state != DllLifecycleState::Attached)
+        return false;
+    if (root.pinned)
+    {
+        if (root.ref_count > 1)
+            --root.ref_count;
+        return true;
+    }
+    if (root.ref_count > 1)
+    {
+        --root.ref_count;
+        return true;
+    }
+
+    root.ref_count = 0;
+    const u64 unload_tag = AssignNextBatchIdLocked(proc);
+    root.state = DllLifecycleState::Unloading;
+    root.owner_tid = caller_tid;
+    root.load_batch_id = unload_tag;
+
+    u64 queue[Process::kDllImageCap]{};
+    u64 qhead = 0;
+    u64 qtail = 0;
+    queue[qtail++] = root_idx;
+
+    while (qhead < qtail)
+    {
+        const u64 cur_idx = queue[qhead++];
+        const u32 cur_id = proc->dll_images[cur_idx].module_id;
+        for (u64 e = 0; e < proc->dll_dep_edge_count; ++e)
+        {
+            if (proc->dll_dep_edges[e].parent_id != cur_id)
+                continue;
+            const u64 child_idx = FindImageIndexByIdLocked(proc, proc->dll_dep_edges[e].child_id);
+            if (child_idx >= proc->dll_image_count)
+                continue;
+            DllImage& child = proc->dll_images[child_idx];
+            if (child.state != DllLifecycleState::Attached || child.pinned)
+                continue;
+            if (child.ref_count > 0)
+                --child.ref_count;
+            if (child.ref_count == 0 && qtail < Process::kDllImageCap)
+            {
+                child.state = DllLifecycleState::Unloading;
+                child.owner_tid = caller_tid;
+                child.load_batch_id = unload_tag;
+                queue[qtail++] = child_idx;
+            }
+        }
+    }
+
+    const u64 count = qtail < max_entries ? qtail : max_entries;
+    for (u64 i = 0; i < count; ++i)
+    {
+        out_entries[i] = BuildLifecycleEntryLocked(proc, proc->dll_images[queue[i]], unload_tag);
+    }
+    if (count > 0)
+        out_entries[0].batch_id = count;
+    *out_count = count;
+    return true;
+}
+
+bool ProcessCompleteDllUnload(Process* proc, u64 base_va, u64 caller_tid)
+{
+    if (proc == nullptr || base_va == 0)
+        return false;
+
+    u64 unload_tag = 0;
+    {
+        sync::SpinLockGuard guard(proc->dll_image_lock);
+        const u64 root_idx = FindImageIndexByBaseLocked(proc, base_va);
+        if (root_idx >= proc->dll_image_count)
+            return false;
+        const DllImage& root = proc->dll_images[root_idx];
+        if (root.state != DllLifecycleState::Unloading || !TidMatchesOwner(root.owner_tid, caller_tid))
+            return false;
+        unload_tag = root.load_batch_id;
+    }
+
+    for (;;)
+    {
+        DllImage target{};
+        bool found = false;
+        {
+            sync::SpinLockGuard guard(proc->dll_image_lock);
+            for (u64 i = proc->dll_image_count; i != 0; --i)
+            {
+                const u64 idx = i - 1;
+                const DllImage& img = proc->dll_images[idx];
+                if (img.state == DllLifecycleState::Unloading && img.load_batch_id == unload_tag &&
+                    TidMatchesOwner(img.owner_tid, caller_tid))
+                {
+                    target = img;
+                    RemoveImageByIndexLocked(proc, idx);
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if (!found)
+            break;
+        if (target.has_static_tls)
+            PeRollbackRuntimeDllTls(proc, target);
+        (void)DllUnload(proc->as, target);
+    }
+    return true;
 }
 
 namespace

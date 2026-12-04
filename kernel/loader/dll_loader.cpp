@@ -222,6 +222,9 @@ class DllMappingTransaction final
         }
     }
 
+    u16 range_count() const { return m_range_count; }
+    const DllMappedRange& range_at(u16 i) const { return m_ranges[i]; }
+
   private:
     mm::AddressSpace* m_as{};
     DllMappedRange m_ranges[mm::kMaxUserVmReservationsPerAs]{};
@@ -565,6 +568,27 @@ bool ApplyRelocations(const u8* file, u64 file_len, const DllHeaders& h, duetos:
     return true;
 }
 
+bool CollectDllMappedRanges(const u8* file, const DllHeaders& h, u64 base_va, DllMappingTransaction& mapping)
+{
+    const u64 header_hi = (base_va + u64(h.sizeof_headers) + kPageMask) & ~kPageMask;
+    if (header_hi <= base_va || !mapping.AddRange(base_va, header_hi))
+    {
+        return false;
+    }
+    for (u16 i = 0; i < h.section_count; ++i)
+    {
+        const u8* sec = file + h.section_base + u64(i) * kSectionHeaderSize;
+        u64 range_lo = 0;
+        u64 range_hi = 0;
+        if (!SectionPageRange(sec, base_va, h.image_size, range_lo, range_hi) ||
+            (range_lo != range_hi && !mapping.AddRange(range_lo, range_hi)))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 const char* DllLoadStatusName(DllLoadStatus s)
@@ -651,23 +675,10 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
     // The transaction destructor releases only token-tagged pages on every
     // failure path; success commits all receipts after relocation/EAT parse.
     DllMappingTransaction mapping(as);
-    const u64 header_hi = (base_va + u64(h.sizeof_headers) + kPageMask) & ~kPageMask;
-    if (header_hi <= base_va || !mapping.AddRange(base_va, header_hi))
+    if (!CollectDllMappedRanges(file, h, base_va, mapping))
     {
         r.status = DllLoadStatus::MapFailed;
         return r;
-    }
-    for (u16 i = 0; i < h.section_count; ++i)
-    {
-        const u8* sec = file + h.section_base + u64(i) * kSectionHeaderSize;
-        u64 range_lo = 0;
-        u64 range_hi = 0;
-        if (!SectionPageRange(sec, base_va, h.image_size, range_lo, range_hi) ||
-            (range_lo != range_hi && !mapping.AddRange(range_lo, range_hi)))
-        {
-            r.status = DllLoadStatus::MapFailed;
-            return r;
-        }
     }
     if (!mapping.ReserveAll())
     {
@@ -730,6 +741,7 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
     r.image.base_va = base_va;
     r.image.size = h.image_size;
     r.image.entry_rva = h.entry_rva;
+    r.image.tls_slot = -1;
     r.image.has_exports = (pes == PeExportStatus::Ok);
     if (r.image.has_exports)
         r.image.exports = exp;
@@ -737,6 +749,53 @@ DllLoadResult DllLoad(const u8* file, u64 file_len, duetos::mm::AddressSpace* as
 
     KLOG_DEBUG_V("loader/dll", "DLL load OK entry_rva", static_cast<u64>(h.entry_rva));
     return r;
+}
+
+bool DllUnload(duetos::mm::AddressSpace* as, const DllImage& img)
+{
+    if (as == nullptr || img.base_va == 0 || img.size == 0 || (img.base_va & kPageMask) != 0)
+    {
+        return false;
+    }
+
+    DllMappingTransaction mapping(as);
+    DllHeaders h{};
+    if (img.file != nullptr && ParseHeaders(img.file, img.file_len, h) &&
+        loader::ImageRangeInBounds(0, h.sizeof_headers, h.image_size))
+    {
+        if (!CollectDllMappedRanges(img.file, h, img.base_va, mapping))
+        {
+            return false;
+        }
+    }
+    else
+    {
+        constexpr u64 kDllUserTopExclusive = 0x0000800000000000ULL;
+        if (img.base_va >= kDllUserTopExclusive || img.size > kDllUserTopExclusive - img.base_va)
+        {
+            return false;
+        }
+        const u64 aligned_hi = (img.base_va + img.size + kPageMask) & ~kPageMask;
+        if (aligned_hi <= img.base_va || !mapping.AddRange(img.base_va, aligned_hi))
+        {
+            return false;
+        }
+    }
+
+    u64 unmapped_pages = 0;
+    for (u16 i = 0; i < mapping.range_count(); ++i)
+    {
+        const DllMappedRange& range = mapping.range_at(i);
+        for (u64 va = range.lo; va < range.hi; va += kPageAlign)
+        {
+            if (mm::AddressSpaceUnmapUserPage(as, va))
+            {
+                ++unmapped_pages;
+            }
+        }
+    }
+    KLOG_DEBUG_V("loader/dll", "DLL unload unmapped_pages", unmapped_pages);
+    return true;
 }
 
 u64 DllResolveExport(const DllImage& dll, const char* name)

@@ -89,7 +89,30 @@ def main() -> int:
     require("[module_smoke] runtime-dll-iat PASS" in smoke, "runtime-IAT verdict marker missing")
     require("[dll-load] runtime-map PASS" in profile, "strict VM profile no longer proves the runtime map path")
 
-    print("[runtime-dll-load-contract] PASS (ASLR-aware serialized map -> bind -> publish + imported export fixture)")
+    # Runtime DLL lifecycle contract checks (SYS_DLL_LIFECYCLE = 233).
+    require("DllUnload(proc->as, dl.image)" in body, "ramfs load failure path must unmap via DllUnload")
+    require("DllUnload(proc->as, bad)" in body, "SxS load failure path must unmap via DllUnload")
+    lifecycle_start = syscall.index("case SYS_DLL_LIFECYCLE:")
+    lifecycle_end = syscall.index("default:", lifecycle_start)
+    lifecycle = syscall[lifecycle_start:lifecycle_end]
+    require("ScopedProcessRuntimeAccess runtime_access(proc)" in lifecycle, "SYS_DLL_LIFECYCLE missing runtime admission")
+    qpb_start = lifecycle.index("case DllLifecycleOp::QueryPendingBatch:")
+    qpb_end = lifecycle.index("case DllLifecycleOp::QueryTlsCallbacks:", qpb_start)
+    require("dll_load_lock" not in lifecycle[qpb_start:qpb_end], "QueryPendingBatch must not acquire dll_load_lock")
+    rb_start = lifecycle.index("case DllLifecycleOp::RollbackBatch:")
+    rb_end = lifecycle.index("case DllLifecycleOp::AddRefOrPin:", rb_start)
+    require("MutexLock(&proc->dll_load_lock)" in lifecycle[rb_start:rb_end], "RollbackBatch must serialize on dll_load_lock")
+    cu_start = lifecycle.index("case DllLifecycleOp::CompleteUnload:")
+    require("MutexLock(&proc->dll_load_lock)" in lifecycle[cu_start:], "CompleteUnload must serialize on dll_load_lock")
+
+    k32_il = (ROOT / "userland/libs/kernel32/kernel32_interlocked.c").read_text(encoding="utf-8")
+    require("g_loader_cs" in k32_il and "EnterCriticalSection(g_loader_cs)" in k32_il, "kernel32 missing recursive loader CS")
+    require("RollbackBatch" in k32_il and "CompleteUnload" in k32_il, "kernel32 missing lifecycle rollback/unload calls")
+    require("DllMain" in fixture and "DUETOS_CDLL2_FAIL" in fixture and "CustomAttachCount" in fixture, "customdll2 fixture missing DllMain lifecycle harness")
+    require("/entry:DllMain" in builder, "build-customdll2.sh must link with /entry:DllMain")
+    require("GET_MODULE_HANDLE_EX_FLAG_PIN" in smoke and "DUETOS_CDLL2_FAIL" in smoke, "module_smoke missing lifecycle/pin/rollback coverage")
+
+    print("[runtime-dll-load-contract] PASS (ASLR-aware serialized map -> bind -> publish + lifecycle contract)")
     return 0
 
 

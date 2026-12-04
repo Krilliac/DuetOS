@@ -974,32 +974,6 @@ fault→fix→re-run loop, `tools/test/run-exe.sh` + `peexec=`, using the
 4. **WSOCK32 / WININET** (realm/login networking) and **FMOD** audio —
    later rungs once it renders.
 
-### Runtime LoadLibrary lifecycle — attach, TLS, refcount, unload
-
-The old whitelist gap is closed: ramfs `/lib` is derived from the same
-authoritative preload tables as `spawn.cpp`, and side-by-side DLLs use the
-process's recorded image directory. Runtime mapping now runs under process VM
-admission and binds the new DLL's own imports **before** publishing it;
-`customdll2.dll` imports `kernel32!GetTickCount` and `module_smoke` proves the
-call through the runtime-loaded image.
-
-Still open is the Windows loader lifecycle around that callable image:
-
-1. Build a pending-attach record and a user-mode trampoline for
-   `DllMain(hModule, DLL_PROCESS_ATTACH, nullptr)` without holding the VM
-   transaction lock while user code executes.
-2. Finalize through a syscall: commit on TRUE; on FALSE remove the module-table
-   row and unmap every receipt from the failed load. Nested loads must serialize
-   without deadlocking.
-3. Add module-indexed TLS templates plus thread attach/detach ordering. The
-   existing TLS model belongs to the main executable only.
-4. Add per-process reference counts, `DLL_PROCESS_DETACH`, and real
-   `FreeLibrary` unmapping.
-
-**Proof:** an import-bearing DLL sees its attach-initialized global; a FALSE
-fixture returns NULL and leaves no discoverable module or mapped residue; a
-load/free loop does not grow the process's region or DLL tables.
-
 ### Win32 handle lifecycle — teardown + close-dispatch gaps (audited 2026-07-26)
 
 A read-only audit of the PE loader and Win32 handle lifecycle found one
@@ -1116,10 +1090,6 @@ copy-out under `g_arp_lock`, and `g_sock_lock` / `g_tcb_lock` /
 (`kLockClassNetSocket`..`kLockClassNetArp`). Hardware-IRQ nesting depth
 (`HardIrqNestDepth()` in `kernel/arch/x86_64/traps.cpp`) already separates
 hardware IRQs from syscall/exception frames.
-
-**Still open:** rate-limit the `timer preempt deferred (nested IRQ)` debug
-diagnostic in `kernel/arch/x86_64/traps.cpp:787` (without weakening the
-nested-IRQ scheduling guard).
 
 ### General syscall argument-contract checker
 
@@ -1724,18 +1694,19 @@ done, it is merely written.
 
 ### Tier 7 — the differentiator
 
-59. ~~**PE/ELF interop as a first-class feature.**~~ **CORE PIPE INTEROP LANDED:**
+59. ~~**PE/ELF interop as a first-class feature.**~~ **LANDED (core + interactive `|` pipelines):**
     `SpawnAttachPipeStdio` (`kernel/proc/spawn.{h,cpp}`) and redirected
-    `fd 0..2` pipe dispatch in Linux `syscall_{io,file}.cpp` connect
-    Linux ELF64 and Windows PE64 processes directly through DuetOS's
-    single kernel `KPipe` with strict subsystem isolation (zero
-    Win32↔Linux cross-calls). Verified live in both directions
-    (Linux->PE `5172 B` and PE->Linux `5171 B`, crossing the 4 KiB
-    pipe buffer with clean EOF and 0 leaked handles/fds) via
-    `userland/apps/interop_elf_pe/`, `smoke=linux`, and
-    `test_pe_elf_interop_contract`. Remaining: userland shell
-    pipeline syntax (`|`) connecting arbitrary ELF/PE binaries
-    interactively.
+    `fd 0..2` pipe dispatch in Linux `syscall_{io,file}.cpp` plus
+    `userland/libc` `SYS_GET_INHERITED_STD` connect Linux ELF64, Native ELF64,
+    and Windows PE64 processes directly through DuetOS's single kernel `KPipe`
+    with strict subsystem isolation (zero Win32↔Linux cross-calls).
+    Multi-stage (`2..8`) interactive `|` ELF↔PE pipelines run in both
+    `kernel/shell/` and `userland/shell/shell.c` via `SysProcessSpawnEx`
+    (`kProcessSpawnFlagOutProcess`, `kProcessSpawnFlagLeastPriv`, `/bin/*`
+    ramfs exposure of `interop_*`). Verified live (`5172 B` / `5171 B`
+    cross-ABI ring, 0 leaked handles/fds) via `userland/apps/interop_elf_pe/`,
+    `smoke=linux`, and `test_pe_elf_interop_contract` (including 3-stage
+    concurrent `ELF->PE->ELF` / `PE->ELF->PE` and `EPIPE` cascade).
 60. **Hypervisor.** [dep: 23] Run Linux/Windows guests; `tools/vmm` already
     drives WHP on the host side.
 61. **Package manager / installer**, **multi-user + fast switching**,

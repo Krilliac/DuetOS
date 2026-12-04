@@ -1,0 +1,930 @@
+// Hosted contract tests for Wave 2 Runtime LoadLibrary/FreeLibrary lifecycle:
+//   - kernel/loader/dll_loader.cpp (DllLoad, DllUnload header/section VM unmap)
+//   - kernel/loader/pe_exports.cpp (PeParseExports, PeExportsDllName)
+//   - kernel/loader/pe_loader.cpp (PeRollbackRuntimeDllTls slot/block teardown)
+//   - kernel/proc/process.cpp (batch attach, foreign-TID isolation, rollback,
+//     dep edges, cascade unload order, pinning, DisableThreadLibraryCalls,
+//     GetModuleHandleEx PIN/FROM_ADDRESS/UNCHANGED, 120-cycle >cap stress)
+
+#include "host_test_helper.h"
+
+#include "arch/x86_64/serial.h"
+#include "core/panic.h"
+#include "loader/dll_loader.h"
+#include "loader/pe_loader.h"
+#include "log/klog.h"
+#include "mm/address_space.h"
+#include "mm/frame_allocator.h"
+#include "mm/page.h"
+#include "mm/paging.h"
+#include "proc/process.h"
+#include "sched/sched.h"
+#include "sync/spinlock.h"
+
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
+
+namespace
+{
+
+struct HostVmState
+{
+    struct Reservation
+    {
+        duetos::mm::AddressSpace* as = nullptr;
+        duetos::u64 lo = 0;
+        duetos::u64 hi = 0;
+        duetos::u64 token_val = 0;
+        bool active = false;
+    };
+
+    std::mutex mutex;
+    duetos::u64 next_token = 1;
+    duetos::u64 next_frame_paddr = 0x100000ULL;
+    std::map<duetos::u64, std::array<duetos::u8, 4096>> frames;
+    std::map<duetos::mm::AddressSpace*, std::map<duetos::u64, duetos::u64>> mapped_pages;
+    std::map<duetos::mm::AddressSpace*, std::vector<Reservation>> reservations;
+
+    void Reset()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        next_token = 1;
+        next_frame_paddr = 0x100000ULL;
+        frames.clear();
+        mapped_pages.clear();
+        reservations.clear();
+    }
+
+    bool IsMapped(duetos::mm::AddressSpace* as, duetos::u64 page_va)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = mapped_pages.find(as);
+        return it != mapped_pages.end() && it->second.contains(page_va & ~0xFFFULL);
+    }
+
+    std::size_t MappedPageCount(duetos::mm::AddressSpace* as)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = mapped_pages.find(as);
+        return it == mapped_pages.end() ? 0u : it->second.size();
+    }
+
+    std::size_t LiveFrameCount()
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        return frames.size();
+    }
+
+    std::size_t LiveReservationCount(duetos::mm::AddressSpace* as)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = reservations.find(as);
+        if (it == reservations.end())
+            return 0u;
+        std::size_t active = 0;
+        for (const auto& r : it->second)
+        {
+            if (r.active)
+                ++active;
+        }
+        return active;
+    }
+
+    void InstallPage(duetos::mm::AddressSpace* as, duetos::u64 page_va)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& as_map = mapped_pages[as];
+        const duetos::u64 aligned = page_va & ~0xFFFULL;
+        if (as_map.contains(aligned))
+            return;
+        const duetos::u64 f = next_frame_paddr;
+        next_frame_paddr += 0x1000ULL;
+        frames[f].fill(0);
+        as_map[aligned] = f;
+    }
+
+    void WriteValue(duetos::mm::AddressSpace* as, duetos::u64 va, const void* src, std::size_t len)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto* bytes = static_cast<const duetos::u8*>(src);
+        auto& as_map = mapped_pages[as];
+        for (std::size_t i = 0; i < len; ++i)
+        {
+            const duetos::u64 f = as_map.at((va + i) & ~0xFFFULL);
+            frames.at(f)[(va + i) & 0xFFFULL] = bytes[i];
+        }
+    }
+
+    duetos::u64 ReadU64(duetos::mm::AddressSpace* as, duetos::u64 va)
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        const auto& as_map = mapped_pages.at(as);
+        duetos::u64 val = 0;
+        for (std::size_t i = 0; i < 8u; ++i)
+        {
+            const duetos::u64 f = as_map.at((va + i) & ~0xFFFULL);
+            val |= static_cast<duetos::u64>(frames.at(f)[(va + i) & 0xFFFULL]) << (i * 8u);
+        }
+        return val;
+    }
+};
+
+HostVmState g_vm;
+std::mutex g_spin_map_mutex;
+std::map<const void*, std::unique_ptr<std::mutex>> g_spin_mutexes;
+
+std::mutex& MutexForSpinLock(const void* ptr)
+{
+    std::lock_guard<std::mutex> guard(g_spin_map_mutex);
+    auto& entry = g_spin_mutexes[ptr];
+    if (!entry)
+        entry = std::make_unique<std::mutex>();
+    return *entry;
+}
+
+duetos::u64 g_host_tid = 101;
+duetos::u64 g_host_teb_va = 0;
+
+void PutU16(std::vector<duetos::u8>& buf, std::size_t off, duetos::u16 v)
+{
+    buf[off + 0] = static_cast<duetos::u8>(v & 0xFFu);
+    buf[off + 1] = static_cast<duetos::u8>((v >> 8u) & 0xFFu);
+}
+
+void PutU32(std::vector<duetos::u8>& buf, std::size_t off, duetos::u32 v)
+{
+    buf[off + 0] = static_cast<duetos::u8>(v & 0xFFu);
+    buf[off + 1] = static_cast<duetos::u8>((v >> 8u) & 0xFFu);
+    buf[off + 2] = static_cast<duetos::u8>((v >> 16u) & 0xFFu);
+    buf[off + 3] = static_cast<duetos::u8>((v >> 24u) & 0xFFu);
+}
+
+void PutU64(std::vector<duetos::u8>& buf, std::size_t off, duetos::u64 v)
+{
+    PutU32(buf, off, static_cast<duetos::u32>(v & 0xFFFFFFFFULL));
+    PutU32(buf, off + 4, static_cast<duetos::u32>((v >> 32u) & 0xFFFFFFFFULL));
+}
+
+std::vector<duetos::u8> BuildSyntheticDll(const char* dll_name, duetos::u64 pref_base, duetos::u32 entry_rva,
+                                          const std::vector<const char*>& imports)
+{
+    std::vector<duetos::u8> pe(0x3000u, 0u);
+    pe[0] = 'M';
+    pe[1] = 'Z';
+    PutU32(pe, 0x3Cu, 0x80u);
+    pe[0x80u] = 'P';
+    pe[0x81u] = 'E';
+    PutU16(pe, 0x84u + 0u, 0x8664u);
+    PutU16(pe, 0x84u + 2u, 2u);
+    PutU16(pe, 0x84u + 16u, 0xF0u);
+    PutU16(pe, 0x84u + 18u, 0x2022u);
+
+    const std::size_t opt = 0x98u;
+    PutU16(pe, opt + 0u, 0x020Bu);
+    PutU32(pe, opt + 16u, entry_rva);
+    PutU64(pe, opt + 24u, pref_base);
+    PutU32(pe, opt + 32u, 0x1000u);
+    PutU32(pe, opt + 36u, 0x1000u);
+    PutU32(pe, opt + 56u, 0x3000u);
+    PutU32(pe, opt + 60u, 0x1000u);
+    PutU16(pe, opt + 70u, 0x0140u);
+    PutU32(pe, opt + 108u, 16u);
+    PutU32(pe, opt + 112u, 0x2000u);
+    PutU32(pe, opt + 116u, 0x200u);
+    if (!imports.empty())
+    {
+        PutU32(pe, opt + 120u, 0x2400u);
+        PutU32(pe, opt + 124u, static_cast<duetos::u32>((imports.size() + 1u) * 20u));
+    }
+
+    const std::size_t sec0 = opt + 0xF0u;
+    std::memcpy(pe.data() + sec0, ".text\0\0\0", 8u);
+    PutU32(pe, sec0 + 8u, 0x200u);
+    PutU32(pe, sec0 + 12u, 0x1000u);
+    PutU32(pe, sec0 + 16u, 0x1000u);
+    PutU32(pe, sec0 + 20u, 0x1000u);
+    PutU32(pe, sec0 + 36u, 0x60000020u);
+
+    const std::size_t sec1 = sec0 + 40u;
+    std::memcpy(pe.data() + sec1, ".rdata\0\0", 8u);
+    PutU32(pe, sec1 + 8u, 0x900u);
+    PutU32(pe, sec1 + 12u, 0x2000u);
+    PutU32(pe, sec1 + 16u, 0x1000u);
+    PutU32(pe, sec1 + 20u, 0x2000u);
+    PutU32(pe, sec1 + 36u, 0x40000040u);
+
+    pe[0x1000u] = 0xC3u;
+    if (entry_rva >= 0x1000u && entry_rva < 0x1FFFu)
+        pe[entry_rva] = 0xC3u;
+
+    PutU32(pe, 0x2000u + 12u, 0x2080u);
+    PutU32(pe, 0x2000u + 16u, 1u);
+    PutU32(pe, 0x2000u + 20u, 1u);
+    PutU32(pe, 0x2000u + 24u, 1u);
+    PutU32(pe, 0x2000u + 28u, 0x2030u);
+    PutU32(pe, 0x2000u + 32u, 0x2038u);
+    PutU32(pe, 0x2000u + 36u, 0x2040u);
+    PutU32(pe, 0x2030u, 0x1000u);
+    PutU32(pe, 0x2038u, 0x2060u);
+    PutU16(pe, 0x2040u, 0u);
+    std::memcpy(pe.data() + 0x2060u, "ExportFn", 9u);
+    std::memcpy(pe.data() + 0x2080u, dll_name, std::strlen(dll_name) + 1u);
+
+    for (std::size_t i = 0; i < imports.size(); ++i)
+    {
+        const std::size_t desc_off = 0x2400u + i * 20u;
+        const duetos::u32 str_rva = static_cast<duetos::u32>(0x2800u + i * 64u);
+        PutU32(pe, desc_off + 12u, str_rva);
+        PutU32(pe, desc_off + 16u, 0x2400u);
+        std::memcpy(pe.data() + str_rva, imports[i], std::strlen(imports[i]) + 1u);
+    }
+    return pe;
+}
+
+} // namespace
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+SerialLineGuard::SerialLineGuard() {}
+SerialLineGuard::~SerialLineGuard() {}
+} // namespace duetos::arch
+
+namespace duetos::sync
+{
+IrqFlags SpinLockAcquire(SpinLock& lock)
+{
+    MutexForSpinLock(&lock).lock();
+    return IrqFlags{0};
+}
+void SpinLockRelease(SpinLock& lock, IrqFlags)
+{
+    MutexForSpinLock(&lock).unlock();
+}
+bool SpinLockTryAcquire(SpinLock& lock, IrqFlags& out)
+{
+    if (!MutexForSpinLock(&lock).try_lock())
+        return false;
+    out = IrqFlags{0};
+    return true;
+}
+} // namespace duetos::sync
+
+namespace duetos::sched
+{
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
+u64 CurrentTaskId()
+{
+    return g_host_tid;
+}
+u64 SchedCurrentUserTebVa(bool* out_is_pe32)
+{
+    if (out_is_pe32 != nullptr)
+        *out_is_pe32 = false;
+    return g_host_teb_va;
+}
+} // namespace duetos::sched
+
+namespace duetos::mm
+{
+core::Result<PhysAddr> AllocateFrame()
+{
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    const u64 paddr = g_vm.next_frame_paddr;
+    g_vm.next_frame_paddr += 0x1000ULL;
+    g_vm.frames[paddr].fill(0);
+    return paddr;
+}
+
+void FreeFrame(PhysAddr frame)
+{
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    g_vm.frames.erase(frame);
+}
+
+void* PhysToVirt(PhysAddr phys)
+{
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto it = g_vm.frames.find(phys);
+    if (it == g_vm.frames.end())
+        return nullptr;
+    return it->second.data();
+}
+
+PhysAddr AddressSpaceLookupUserFrame(const AddressSpace* as, u64 virt)
+{
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto as_it = g_vm.mapped_pages.find(const_cast<AddressSpace*>(as));
+    if (as_it == g_vm.mapped_pages.end())
+        return kNullFrame;
+    auto page_it = as_it->second.find(virt & ~0xFFFULL);
+    return (page_it == as_it->second.end()) ? kNullFrame : page_it->second;
+}
+
+u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
+{
+    return (AddressSpaceLookupUserFrame(as, virt) != kNullFrame) ? kPagePresent : 0ULL;
+}
+
+bool AddressSpaceReserveUserRange(AddressSpace* as, u64 lo, u64 hi, AddressSpaceReservationToken* out_token)
+{
+    if (as == nullptr || lo >= hi || out_token == nullptr)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto& res_list = g_vm.reservations[as];
+    for (const auto& r : res_list)
+    {
+        if (r.active && lo < r.hi && hi > r.lo)
+            return false;
+    }
+    const auto& mapped = g_vm.mapped_pages[as];
+    for (u64 va = lo; va < hi; va += 0x1000ULL)
+    {
+        if (mapped.contains(va))
+            return false;
+    }
+    const u64 tok = g_vm.next_token++;
+    res_list.push_back(HostVmState::Reservation{as, lo, hi, tok, true});
+    *out_token = AddressSpaceReservationToken(as, tok);
+    return true;
+}
+
+bool AddressSpaceMapReservedUserPage(AddressSpace* as, const AddressSpaceReservationToken& token, u64 virt,
+                                     PhysAddr frame, u64)
+{
+    if (as == nullptr || !token.IsValid() || token.owner_ != as)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    const auto& res_list = g_vm.reservations[as];
+    for (const auto& r : res_list)
+    {
+        if (r.active && r.token_val == token.value_ && virt >= r.lo && virt < r.hi)
+        {
+            g_vm.mapped_pages[as][virt & ~0xFFFULL] = frame;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceCommitUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
+                                       u64 expected_hi)
+{
+    if (as == nullptr || !token.IsValid() || token.owner_ != as)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto& res_list = g_vm.reservations[as];
+    for (auto& r : res_list)
+    {
+        if (r.active && r.token_val == token.value_ && r.lo == expected_lo && r.hi == expected_hi)
+        {
+            r.active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceReleaseUserReservation(AddressSpace* as, const AddressSpaceReservationToken& token, u64 expected_lo,
+                                        u64 expected_hi)
+{
+    if (as == nullptr || !token.IsValid() || token.owner_ != as)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto& res_list = g_vm.reservations[as];
+    for (auto& r : res_list)
+    {
+        if (r.active && r.token_val == token.value_ && r.lo == expected_lo && r.hi == expected_hi)
+        {
+            auto& mapped = g_vm.mapped_pages[as];
+            for (u64 va = r.lo; va < r.hi; va += 0x1000ULL)
+            {
+                auto it = mapped.find(va);
+                if (it != mapped.end())
+                {
+                    g_vm.frames.erase(it->second);
+                    mapped.erase(it);
+                }
+            }
+            r.active = false;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AddressSpaceUnmapUserPage(AddressSpace* as, u64 virt)
+{
+    if (as == nullptr)
+        return false;
+    std::lock_guard<std::mutex> lock(g_vm.mutex);
+    auto as_it = g_vm.mapped_pages.find(as);
+    if (as_it == g_vm.mapped_pages.end())
+        return false;
+    auto it = as_it->second.find(virt & ~0xFFFULL);
+    if (it == as_it->second.end())
+        return false;
+    g_vm.frames.erase(it->second);
+    as_it->second.erase(it);
+    return true;
+}
+} // namespace duetos::mm
+
+namespace duetos::core
+{
+[[noreturn]] void Panic(const char*, const char*)
+{
+    std::abort();
+}
+[[noreturn]] void PanicWithValue(const char*, const char*, u64)
+{
+    std::abort();
+}
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+void LogWithString(LogLevel, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogWith2Values(LogLevel, const char*, const char*, const char*, u64, const char*, u64, const char*, u32) {}
+void LogA(LogLevel, LogArea, const char*, const char*, const char*, u32) {}
+void LogAWithValue(LogLevel, LogArea, const char*, const char*, u64, const char*, u32) {}
+void LogAWithString(LogLevel, LogArea, const char*, const char*, const char*, const char*, const char*, u32) {}
+void LogAWith2Values(LogLevel, LogArea, const char*, const char*, const char*, u64, const char*, u64, const char*, u32)
+{
+}
+
+bool PeResolveViaDlls(const char*, const char*, const DllImage*, u64, u64*)
+{
+    return false;
+}
+
+u32 PeEnumImportDlls(const u8* file, u64 file_len, PeImportDllFn fn, void* ctx)
+{
+    if (file == nullptr || file_len < 0x188u || fn == nullptr)
+        return 0u;
+    const u32 dir_rva = static_cast<u32>(file[0x98u + 120u]) | (static_cast<u32>(file[0x98u + 121u]) << 8u) |
+                        (static_cast<u32>(file[0x98u + 122u]) << 16u) | (static_cast<u32>(file[0x98u + 123u]) << 24u);
+    const u32 dir_sz = static_cast<u32>(file[0x98u + 124u]) | (static_cast<u32>(file[0x98u + 125u]) << 8u) |
+                       (static_cast<u32>(file[0x98u + 126u]) << 16u) | (static_cast<u32>(file[0x98u + 127u]) << 24u);
+    if (dir_rva == 0u || dir_sz < 20u || static_cast<u64>(dir_rva) + dir_sz > file_len)
+        return 0u;
+    u32 count = 0;
+    for (u32 off = dir_rva; off + 20u <= dir_rva + dir_sz; off += 20u)
+    {
+        const u32 name_rva = static_cast<u32>(file[off + 12u]) | (static_cast<u32>(file[off + 13u]) << 8u) |
+                             (static_cast<u32>(file[off + 14u]) << 16u) | (static_cast<u32>(file[off + 15u]) << 24u);
+        if (name_rva == 0u || name_rva >= file_len)
+            break;
+        ++count;
+        if (!fn(reinterpret_cast<const char*>(file + name_rva), ctx))
+            break;
+    }
+    return count;
+}
+
+namespace
+{
+
+constexpr u64 kV0TlsArrayVa = 0x71000000ULL;
+constexpr u64 kV0TlsBlockVa = 0x72000000ULL;
+constexpr u64 kV0TlsBlockMaxPages = 64;
+constexpr u64 kV0TlsModuleStride = kV0TlsBlockMaxPages * duetos::mm::kPageSize;
+constexpr u64 kTebOffTlsPointer = 0x58;
+
+bool ReadUserSpan(duetos::mm::AddressSpace* as, u64 va, void* dst, u64 len)
+{
+    auto* out = static_cast<u8*>(dst);
+    for (u64 i = 0; i < len; ++i)
+    {
+        const u64 paddr = duetos::mm::AddressSpaceLookupUserFrame(as, va + i);
+        if (paddr == duetos::mm::kNullFrame)
+            return false;
+        const auto* src = static_cast<const u8*>(duetos::mm::PhysToVirt(paddr));
+        out[i] = src[(va + i) & 0xFFFULL];
+    }
+    return true;
+}
+
+bool WriteUserSpan(duetos::mm::AddressSpace* as, u64 va, const void* src, u64 len)
+{
+    const auto* in = static_cast<const u8*>(src);
+    for (u64 i = 0; i < len; ++i)
+    {
+        const u64 paddr = duetos::mm::AddressSpaceLookupUserFrame(as, va + i);
+        if (paddr == duetos::mm::kNullFrame)
+            return false;
+        auto* dst = static_cast<u8*>(duetos::mm::PhysToVirt(paddr));
+        dst[(va + i) & 0xFFFULL] = in[i];
+    }
+    return true;
+}
+
+#include "dlc_ascii_to_lower.inc"
+#include "dlc_dll_name_eq.inc"
+#include "dlc_trim_dll_suffix.inc"
+#include "dlc_tid_matches_owner.inc"
+#include "dlc_is_dll_visible_to_tid.inc"
+#include "dlc_assign_next_module_id.inc"
+#include "dlc_assign_next_batch_id.inc"
+#include "dlc_find_idx_by_base.inc"
+#include "dlc_find_idx_by_id.inc"
+#include "dlc_add_dep_edge.inc"
+#include "dlc_remove_edges.inc"
+#include "dlc_remove_img_by_idx.inc"
+#include "dlc_build_entry.inc"
+#include "dlc_find_matching_idx.inc"
+#include "dlc_retire_batch.inc"
+
+} // namespace
+
+#include "dlc_pe_rollback_runtime_dll_tls.inc"
+#include "dlc_find_by_name_tid.inc"
+#include "dlc_find_by_name.inc"
+#include "dlc_find_by_va.inc"
+#include "dlc_register.inc"
+#include "dlc_resolve_export.inc"
+#include "dlc_resolve_export_base.inc"
+#include "dlc_cur_batch.inc"
+#include "dlc_begin_batch.inc"
+#include "dlc_record_deps.inc"
+#include "dlc_finalize_refs.inc"
+#include "dlc_query_pending.inc"
+#include "dlc_query_tls_cbs.inc"
+#include "dlc_commit_batch.inc"
+#include "dlc_rollback_batch.inc"
+#include "dlc_addref_or_pin.inc"
+#include "dlc_disable_thread_calls.inc"
+#include "dlc_begin_unload.inc"
+#include "dlc_complete_unload.inc"
+
+} // namespace duetos::core
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::core;
+
+std::unique_ptr<Process> MakeTestProcess(mm::AddressSpace* as)
+{
+    auto proc = std::make_unique<Process>();
+    std::memset(proc.get(), 0, sizeof(Process));
+    proc->as = as;
+    proc->pe_image_base = 0x140000000ULL;
+    for (u64 i = 0; i < Process::kDllImageCap; ++i)
+        proc->dll_images[i].tls_slot = -1;
+    proc->dll_next_module_id = 1;
+    proc->dll_next_batch_id = 1;
+    return proc;
+}
+
+DllImage LoadPendingIntoProc(Process& proc, const std::vector<u8>& bytes, u64 delta, u64 batch_id, u64 tid,
+                             u32 initial_refs = 1u)
+{
+    DllLoadResult dl = DllLoad(bytes.data(), bytes.size(), proc.as, delta);
+    EXPECT_EQ(dl.status, DllLoadStatus::Ok);
+    dl.image.runtime_loaded = true;
+    dl.image.state = (batch_id != 0) ? DllLifecycleState::PendingAttach : DllLifecycleState::Attached;
+    dl.image.load_batch_id = batch_id;
+    dl.image.owner_tid = tid;
+    dl.image.ref_count = initial_refs;
+    EXPECT_TRUE(ProcessRegisterDllImage(&proc, dl.image));
+    return dl.image;
+}
+
+void TestPendingIsolationAndCommit()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+    const auto alpha_pe = BuildSyntheticDll("alpha.dll", 0x10020000ULL, 0x1010u, {});
+
+    g_host_tid = 101;
+    const u64 b1 = ProcessBeginDllLoadBatch(proc.get(), 101);
+    EXPECT_TRUE(b1 != 0);
+    EXPECT_EQ(ProcessCurrentLoadBatchId(proc.get(), 101), b1);
+    const DllImage alpha = LoadPendingIntoProc(*proc, alpha_pe, 0x10000ULL, b1, 101);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 3u);
+    EXPECT_EQ(g_vm.LiveReservationCount(&as), 0u);
+
+    // Owning TID sees PendingAttach; foreign TID does not.
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "alpha.dll", 101), alpha.base_va);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "alpha.dll", 202), 0ULL);
+
+    g_host_tid = 202;
+    EXPECT_EQ(ProcessFindModuleBaseByVa(proc.get(), alpha.base_va + 0x1000ULL), 0ULL);
+    EXPECT_EQ(ProcessResolveDllExport(proc.get(), "alpha.dll", "ExportFn"), 0ULL);
+
+    g_host_tid = 101;
+    DllLifecycleEntry entries[8]{};
+    const u64 pending_n = ProcessQueryPendingDllBatch(proc.get(), b1, 101, entries, 8);
+    EXPECT_EQ(pending_n, 1u);
+    EXPECT_EQ(entries[0].base_va, alpha.base_va);
+    EXPECT_EQ(entries[0].entry_va, alpha.base_va + 0x1010ULL);
+    EXPECT_TRUE((entries[0].flags & kDllEntryFlagHasThreadCalls) != 0);
+
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b1, 101));
+    EXPECT_EQ(ProcessCurrentLoadBatchId(proc.get(), 101), 0ULL);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "alpha", 202), alpha.base_va);
+    EXPECT_EQ(proc->dll_images[0].state, DllLifecycleState::Attached);
+    EXPECT_TRUE(proc->dll_images[0].attached_notified);
+    EXPECT_EQ(proc->dll_images[0].ref_count, 1u);
+
+    DllLifecycleEntry unload_entries[8]{};
+    u64 unload_count = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), alpha.base_va, 101, unload_entries, 8, &unload_count));
+    EXPECT_EQ(unload_count, 1u);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "alpha.dll", 101), 0ULL);
+    EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), alpha.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 0u);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
+void TestFalseRollbackUnmapsAndRevertsPriorDepRef()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto existing_pe = BuildSyntheticDll("existing.dll", 0x10030000ULL, 0x1010u, {});
+    const auto dep_pe = BuildSyntheticDll("dep.dll", 0x10040000ULL, 0x1010u, {"existing.dll"});
+    const auto fail_pe = BuildSyntheticDll("failparent.dll", 0x10050000ULL, 0x1010u, {"dep.dll", "existing.dll"});
+
+    const DllImage ex_img = LoadPendingIntoProc(*proc, existing_pe, 0, 0, 0, 1u);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 3u);
+    const std::size_t baseline_frames = g_vm.LiveFrameCount();
+    EXPECT_EQ(baseline_frames, 3u);
+
+    const u64 b2 = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage dep_img = LoadPendingIntoProc(*proc, dep_pe, 0, b2, 101, 0u);
+    const DllImage fail_img = LoadPendingIntoProc(*proc, fail_pe, 0, b2, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), dep_img.base_va));
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), fail_img.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), b2, fail_img.base_va);
+
+    // existing.dll bumped by dep + failparent (1 -> 3); dep bumped by failparent (0 -> 1); failparent got +1 caller ref.
+    EXPECT_EQ(proc->dll_images[0].ref_count, 3u);
+    EXPECT_EQ(proc->dll_images[1].ref_count, 1u);
+    EXPECT_EQ(proc->dll_images[2].ref_count, 1u);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 9u);
+
+    EXPECT_TRUE(ProcessRollbackDllBatch(proc.get(), b2, fail_img.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 1u);
+    EXPECT_EQ(proc->dll_images[0].base_va, ex_img.base_va);
+    EXPECT_EQ(proc->dll_images[0].ref_count, 1u);
+    EXPECT_EQ(proc->dll_dep_edge_count, 0u);
+    EXPECT_EQ(proc->dll_active_batch_count, 0u);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 3u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), baseline_frames);
+    EXPECT_FALSE(g_vm.IsMapped(&as, dep_img.base_va));
+    EXPECT_FALSE(g_vm.IsMapped(&as, fail_img.base_va));
+}
+
+void TestCascadeUnloadAndKeepaliveOrder()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto leaf_pe = BuildSyntheticDll("leaf.dll", 0x10060000ULL, 0x1010u, {});
+    const auto mid_pe = BuildSyntheticDll("mid.dll", 0x10070000ULL, 0x1020u, {"leaf.dll"});
+    const auto top_pe = BuildSyntheticDll("top.dll", 0x10080000ULL, 0x1030u, {"mid.dll", "leaf.dll"});
+
+    const u64 b_leaf = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage leaf = LoadPendingIntoProc(*proc, leaf_pe, 0, b_leaf, 101, 1u);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_leaf, 101));
+
+    const u64 b_rest = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage mid = LoadPendingIntoProc(*proc, mid_pe, 0, b_rest, 101, 0u);
+    const DllImage top = LoadPendingIntoProc(*proc, top_pe, 0, b_rest, 101, 0u);
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), mid.base_va));
+    EXPECT_TRUE(ProcessRecordDllDependencies(proc.get(), top.base_va));
+    ProcessFinalizeBatchDependencyRefcounts(proc.get(), b_rest, top.base_va);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_rest, 101));
+
+    // leaf has 1 (user) + 1 (mid) + 1 (top) = 3 refs. FreeLibrary(leaf) keeps it resident at 2.
+    DllLifecycleEntry entries[8]{};
+    u64 count = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), leaf.base_va, 101, entries, 8, &count));
+    EXPECT_EQ(count, 0u);
+    EXPECT_EQ(proc->dll_images[0].ref_count, 2u);
+    EXPECT_TRUE(g_vm.IsMapped(&as, leaf.base_va));
+
+    // FreeLibrary(top) drops top (1->0) -> mid (1->0, leaf 2->1) -> top->leaf (1->0):
+    // Unload order MUST be top, mid, leaf!
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), top.base_va, 101, entries, 8, &count));
+    EXPECT_EQ(count, 3u);
+    EXPECT_EQ(entries[0].base_va, top.base_va);
+    EXPECT_EQ(entries[1].base_va, mid.base_va);
+    EXPECT_EQ(entries[2].base_va, leaf.base_va);
+    EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), top.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 0u);
+    EXPECT_EQ(proc->dll_dep_edge_count, 0u);
+    EXPECT_EQ(g_vm.MappedPageCount(&as), 0u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
+void TestNestedBatchesAndNestedUnload()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    const auto a_pe = BuildSyntheticDll("outer.dll", 0x10090000ULL, 0x1010u, {});
+    const auto b_pe = BuildSyntheticDll("innerfail.dll", 0x100A0000ULL, 0x1010u, {});
+    const auto c_pe = BuildSyntheticDll("other.dll", 0x100B0000ULL, 0x1010u, {});
+
+    const u64 b_outer = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage a_img = LoadPendingIntoProc(*proc, a_pe, 0, b_outer, 101, 1u);
+    const u64 b_inner = ProcessBeginDllLoadBatch(proc.get(), 101);
+    EXPECT_EQ(ProcessCurrentLoadBatchId(proc.get(), 101), b_inner);
+    const DllImage b_img = LoadPendingIntoProc(*proc, b_pe, 0, b_inner, 101, 1u);
+
+    // Rolling back inner batch removes only innerfail.dll, preserving outer.dll!
+    EXPECT_TRUE(ProcessRollbackDllBatch(proc.get(), b_inner, b_img.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 1u);
+    EXPECT_EQ(proc->dll_images[0].base_va, a_img.base_va);
+    EXPECT_EQ(ProcessCurrentLoadBatchId(proc.get(), 101), b_outer);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_outer, 101));
+
+    const u64 b_c = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage c_img = LoadPendingIntoProc(*proc, c_pe, 0, b_c, 101, 1u);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_c, 101));
+
+    // Nested FreeLibrary(c) while a is unloading removes only c until a completes.
+    DllLifecycleEntry ua[4]{};
+    DllLifecycleEntry uc[4]{};
+    u64 ca = 0, cc = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), a_img.base_va, 101, ua, 4, &ca));
+    EXPECT_EQ(ca, 1u);
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), c_img.base_va, 101, uc, 4, &cc));
+    EXPECT_EQ(cc, 1u);
+    EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), c_img.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 1u);
+    EXPECT_EQ(proc->dll_images[0].base_va, a_img.base_va);
+    EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), a_img.base_va, 101));
+    EXPECT_EQ(proc->dll_image_count, 0u);
+    EXPECT_EQ(g_vm.LiveFrameCount(), 0u);
+}
+
+void TestStaticTlsRollbackAndPinning()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    // Install simulated main + secondary TEB + TLS pointer arrays & slot 0..1 active blocks.
+    const u64 main_teb = 0x70000000ULL;
+    const u64 main_arr = kV0TlsArrayVa;
+    const u64 slot0_blk = kV0TlsBlockVa;
+    const u64 slot1_blk = kV0TlsBlockVa + kV0TlsModuleStride;
+    const u64 sec_teb = Process::kPerThreadTlsBase;
+    const u64 sec_arr = sec_teb + Process::kPerThreadArrOff;
+    const u64 sec_slot1_blk = sec_teb + Process::kPerThreadBlkOff + kV0TlsModuleStride;
+    g_vm.InstallPage(&as, main_teb);
+    g_vm.InstallPage(&as, main_arr);
+    g_vm.InstallPage(&as, slot0_blk);
+    g_vm.InstallPage(&as, slot1_blk);
+    g_vm.InstallPage(&as, sec_teb);
+    g_vm.InstallPage(&as, sec_arr);
+    g_vm.InstallPage(&as, sec_slot1_blk);
+    g_vm.WriteValue(&as, main_teb + kTebOffTlsPointer, &main_arr, 8u);
+    g_vm.WriteValue(&as, main_arr + 8u, &slot1_blk, 8u);
+    g_vm.WriteValue(&as, sec_teb + kTebOffTlsPointer, &sec_arr, 8u);
+    g_vm.WriteValue(&as, sec_arr + 8u, &sec_slot1_blk, 8u);
+    proc->user_gs_base = main_teb;
+    proc->win32_threads[0].in_use = true;
+
+    proc->tls_modules[0].active = 1u;
+    proc->tls_modules[0].module_base = 0x10000000ULL;
+    proc->tls_modules[1].active = 1u;
+    proc->tls_modules[1].tmpl_raw = 64u;
+    proc->tls_modules[1].tmpl_zerofill = 64u;
+    proc->tls_modules[1].cb_count = 1u;
+    proc->tls_module_count = 2u;
+
+    const auto tls_pe = BuildSyntheticDll("tlsdll.dll", 0x100C0000ULL, 0x1010u, {});
+    const u64 b_tls = ProcessBeginDllLoadBatch(proc.get(), 101);
+    DllLoadResult dl = DllLoad(tls_pe.data(), tls_pe.size(), &as, 0ULL);
+    EXPECT_EQ(dl.status, DllLoadStatus::Ok);
+    dl.image.runtime_loaded = true;
+    dl.image.state = DllLifecycleState::PendingAttach;
+    dl.image.load_batch_id = b_tls;
+    dl.image.owner_tid = 101;
+    dl.image.ref_count = 1u;
+    dl.image.has_static_tls = true;
+    dl.image.pinned = true;
+    dl.image.tls_slot = 1;
+    proc->tls_modules[1].module_base = dl.image.base_va;
+    proc->tls_modules[1].callbacks[0] = dl.image.base_va + 0x1040ULL;
+    EXPECT_TRUE(ProcessRegisterDllImage(proc.get(), dl.image));
+
+    // DisableThreadLibraryCalls must refuse static-TLS modules; QueryTlsCallbacks returns callback.
+    EXPECT_FALSE(ProcessDisableDllThreadCalls(proc.get(), dl.image.base_va, 101));
+    u64 cbs[4]{};
+    EXPECT_EQ(ProcessQueryDllTlsCallbacks(proc.get(), dl.image.base_va, cbs, 4), 1u);
+    EXPECT_EQ(cbs[0], dl.image.base_va + 0x1040ULL);
+
+    // Roll back failed initial DllMain(FALSE) -> clears slot 1, trims tls_module_count back to 1,
+    // zeroes both TEB pointer slots, unmaps slot 1 blocks AND unmaps tlsdll.dll.
+    EXPECT_TRUE(ProcessRollbackDllBatch(proc.get(), b_tls, dl.image.base_va, 101));
+    EXPECT_EQ(proc->tls_module_count, 1u);
+    EXPECT_EQ(proc->tls_modules[1].active, 0u);
+    EXPECT_EQ(g_vm.ReadU64(&as, main_arr + 8u), 0ULL);
+    EXPECT_EQ(g_vm.ReadU64(&as, sec_arr + 8u), 0ULL);
+    EXPECT_FALSE(g_vm.IsMapped(&as, slot1_blk));
+    EXPECT_FALSE(g_vm.IsMapped(&as, sec_slot1_blk));
+    EXPECT_FALSE(g_vm.IsMapped(&as, dl.image.base_va));
+    EXPECT_TRUE(g_vm.IsMapped(&as, slot0_blk));
+
+    // Committed static-TLS DLL stays pinned across FreeLibrary.
+    const u64 b_keep = ProcessBeginDllLoadBatch(proc.get(), 101);
+    DllImage keep = LoadPendingIntoProc(*proc, tls_pe, 0x20000ULL, b_keep, 101, 1u);
+    proc->dll_images[0].has_static_tls = true;
+    proc->dll_images[0].pinned = true;
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_keep, 101));
+    DllLifecycleEntry u[4]{};
+    u64 uc = 0;
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), keep.base_va, 101, u, 4, &uc));
+    EXPECT_EQ(uc, 0u);
+    EXPECT_EQ(proc->dll_image_count, 1u);
+    EXPECT_TRUE(g_vm.IsMapped(&as, keep.base_va));
+}
+
+void TestPinPreloadAnd120CycleStress()
+{
+    g_vm.Reset();
+    mm::AddressSpace as{};
+    auto proc = MakeTestProcess(&as);
+
+    // Pre-seed 40 preloaded (runtime_loaded == false) DLLs: must normalize to pinned + ref=1.
+    // Keep their PE file buffers alive for the lifetime of the Process, matching ramfs ownership.
+    std::vector<std::vector<u8>> preloaded_blobs;
+    preloaded_blobs.reserve(40u);
+    for (u32 i = 0; i < 40u; ++i)
+    {
+        std::string name = "pre" + std::to_string(i) + ".dll";
+        preloaded_blobs.push_back(
+            BuildSyntheticDll(name.c_str(), 0x20000000ULL + static_cast<u64>(i) * 0x10000ULL, 0u, {}));
+        const auto& pre_pe = preloaded_blobs.back();
+        DllLoadResult pre = DllLoad(pre_pe.data(), pre_pe.size(), &as, 0ULL);
+        EXPECT_EQ(pre.status, DllLoadStatus::Ok);
+        pre.image.runtime_loaded = false;
+        EXPECT_TRUE(ProcessRegisterDllImage(proc.get(), pre.image));
+        EXPECT_TRUE(proc->dll_images[i].pinned);
+        EXPECT_EQ(proc->dll_images[i].ref_count, 1u);
+    }
+    const std::size_t preload_pages = g_vm.MappedPageCount(&as);
+    EXPECT_EQ(preload_pages, 120u);
+
+    // Test invalid handle rejection + FROM_ADDRESS / PIN / UNCHANGED validation.
+    DllLifecycleEntry u[4]{};
+    u64 uc = 0;
+    EXPECT_FALSE(ProcessBeginDllUnload(proc.get(), 0x11223344ULL, 101, u, 4, &uc));
+    EXPECT_EQ(ProcessAddRefOrPinDll(proc.get(), proc->dll_images[0].base_va, 0x3u, 101), 0ULL);
+
+    // 120 load/unload cycles (> kDllImageCap = 96 cumulative): zero slot or frame leak!
+    const auto loop_pe = BuildSyntheticDll("cycledll.dll", 0x100F0000ULL, 0x1010u, {});
+    for (u32 c = 0; c < 120u; ++c)
+    {
+        const u64 bid = ProcessBeginDllLoadBatch(proc.get(), 101);
+        const DllImage img = LoadPendingIntoProc(*proc, loop_pe, 0ULL, bid, 101, 1u);
+        EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), bid, 101));
+        EXPECT_EQ(ProcessAddRefOrPinDll(proc.get(), img.base_va + 0x1005ULL, 0x4u | 0x2u, 101), img.base_va);
+        EXPECT_TRUE(ProcessDisableDllThreadCalls(proc.get(), img.base_va, 101));
+        EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), img.base_va, 101, u, 4, &uc));
+        EXPECT_EQ(uc, 1u);
+        EXPECT_TRUE(ProcessCompleteDllUnload(proc.get(), img.base_va, 101));
+        EXPECT_EQ(proc->dll_image_count, 40u);
+        EXPECT_EQ(g_vm.MappedPageCount(&as), preload_pages);
+    }
+
+    // Explicit PIN via FROM_ADDRESS keeps cycledll resident across FreeLibrary.
+    const u64 b_pin = ProcessBeginDllLoadBatch(proc.get(), 101);
+    const DllImage pinned_img = LoadPendingIntoProc(*proc, loop_pe, 0ULL, b_pin, 101, 1u);
+    EXPECT_TRUE(ProcessCommitDllBatch(proc.get(), b_pin, 101));
+    EXPECT_EQ(ProcessAddRefOrPinDll(proc.get(), pinned_img.base_va + 0x1000ULL, 0x4u | 0x1u, 101), pinned_img.base_va);
+    EXPECT_TRUE(ProcessBeginDllUnload(proc.get(), pinned_img.base_va, 101, u, 4, &uc));
+    EXPECT_EQ(uc, 0u);
+    EXPECT_EQ(ProcessFindDllBaseByNameForTid(proc.get(), "cycledll.dll", 101), pinned_img.base_va);
+}
+
+} // namespace
+
+int main()
+{
+    TestPendingIsolationAndCommit();
+    TestFalseRollbackUnmapsAndRevertsPriorDepRef();
+    TestCascadeUnloadAndKeepaliveOrder();
+    TestNestedBatchesAndNestedUnload();
+    TestStaticTlsRollbackAndPinning();
+    TestPinPreloadAnd120CycleStress();
+    return ::duetos_host_test::finish_main("runtime_dll_lifecycle");
+}

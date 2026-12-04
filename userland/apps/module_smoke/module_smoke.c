@@ -14,7 +14,23 @@
  * Verifies that GetProcAddress returns a function-shaped pointer
  * (non-NULL, in a sensible VA range) for known kernel32 exports.
  */
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
+
+#ifndef GET_MODULE_HANDLE_EX_FLAG_PIN
+#define GET_MODULE_HANDLE_EX_FLAG_PIN 0x00000001u
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT
+#define GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT 0x00000002u
+#endif
+#ifndef GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
+#define GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS 0x00000004u
+#endif
+#ifndef ERROR_DLL_INIT_FAILED
+#define ERROR_DLL_INIT_FAILED 1114u
+#endif
 
 static void Out(const char* s)
 {
@@ -131,6 +147,13 @@ void __cdecl mainCRTStartup(void)
      * kernel32!GetTickCount from INSIDE customdll2, proving the runtime
      * loader patched the DLL's own IAT before publishing it. */
     {
+        /* Detect whether customdll2.dll is preloaded (bare metal) or lazily
+         * loaded at runtime (emulator / strict VM contract). Runtime mode
+         * exercises the full attach/detach/rollback/reload/pin lifecycle. */
+        BOOL was_runtime = (GetModuleHandleW(L"customdll2.dll") == NULL);
+        (void)SetEnvironmentVariableA("DUETOS_CDLL2_FAIL", "");
+        (void)SetEnvironmentVariableA("DUETOS_CDLL2_DETACHED", "");
+
         HMODULE m = LoadLibraryW(L"customdll2.dll");
         Out("[module_smoke] LoadLibraryW(cdll2)    = ");
         if (m == NULL)
@@ -146,18 +169,25 @@ void __cdecl mainCRTStartup(void)
                 Out("[module_smoke] FAIL drive-qualified customdll2.dll handle\r\n");
                 ExitProcess(1);
             }
-            FreeLibrary(drive);
+            if (!FreeLibrary(drive))
+            {
+                Out("[module_smoke] FAIL FreeLibrary(drive)\r\n");
+                ExitProcess(1);
+            }
 
             typedef int(__stdcall * CustomDoubleFn)(int);
             CustomDoubleFn fn = (CustomDoubleFn)(void (*)(void))GetProcAddress(m, "CustomDouble");
             if (fn == NULL)
             {
                 Out("FAIL/no-export\r\n");
+                ExitProcess(1);
             }
             else
             {
                 int v = fn(21);
                 Out(v == 42 ? "PASS\r\n" : "FAIL/wrong-result\r\n");
+                if (v != 42)
+                    ExitProcess(1);
             }
 
             typedef DWORD(__stdcall * CustomImportedTickFn)(void);
@@ -167,6 +197,7 @@ void __cdecl mainCRTStartup(void)
             if (tick_fn == NULL)
             {
                 Out("FAIL/no-export\r\n");
+                ExitProcess(1);
             }
             else
             {
@@ -183,6 +214,147 @@ void __cdecl mainCRTStartup(void)
                 else
                 {
                     Out("FAIL/zero-tick\r\n");
+                    ExitProcess(1);
+                }
+            }
+
+            /* Validate GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT) &
+             * DisableThreadLibraryCalls across both preloaded & runtime modes. */
+            HMODULE by_addr = NULL;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    (LPCWSTR)(const void*)fn, &by_addr) ||
+                by_addr != m)
+            {
+                Out("[module_smoke] FAIL GetModuleHandleExW(FROM_ADDRESS)\r\n");
+                ExitProcess(1);
+            }
+            if (!DisableThreadLibraryCalls(m))
+            {
+                Out("[module_smoke] FAIL DisableThreadLibraryCalls(cdll2)\r\n");
+                ExitProcess(1);
+            }
+
+            if (was_runtime)
+            {
+                typedef int(__stdcall * CustomAttachCountFn)(void);
+                typedef DWORD(__stdcall * CustomAttachTickFn)(void);
+                CustomAttachCountFn cnt_fn =
+                    (CustomAttachCountFn)(void (*)(void))GetProcAddress(m, "CustomAttachCount");
+                CustomAttachTickFn atick_fn = (CustomAttachTickFn)(void (*)(void))GetProcAddress(m, "CustomAttachTick");
+                if (cnt_fn == NULL || atick_fn == NULL || cnt_fn() != 1 || atick_fn() == 0)
+                {
+                    Out("[module_smoke] FAIL DllMain attach-state\r\n");
+                    ExitProcess(1);
+                }
+
+                /* Final FreeLibrary(m) drops refcount 1 -> 0: must fire
+                 * DLL_PROCESS_DETACH and unmap/deregister customdll2.dll. */
+                if (!FreeLibrary(m))
+                {
+                    Out("[module_smoke] FAIL FreeLibrary(m)\r\n");
+                    ExitProcess(1);
+                }
+                char det[8] = {0};
+                DWORD det_n = GetEnvironmentVariableA("DUETOS_CDLL2_DETACHED", det, (DWORD)sizeof(det));
+                if (det_n == 0 || det[0] != '1')
+                {
+                    Out("[module_smoke] FAIL DLL_PROCESS_DETACH not fired\r\n");
+                    ExitProcess(1);
+                }
+                if (GetModuleHandleW(L"customdll2.dll") != NULL)
+                {
+                    Out("[module_smoke] FAIL module still registered after FreeLibrary\r\n");
+                    ExitProcess(1);
+                }
+                HMODULE gone = NULL;
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                           GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCWSTR)(const void*)fn, &gone) ||
+                    gone != NULL)
+                {
+                    Out("[module_smoke] FAIL module range still present after FreeLibrary\r\n");
+                    ExitProcess(1);
+                }
+                if (FreeLibrary(m))
+                {
+                    Out("[module_smoke] FAIL double FreeLibrary unexpectedly succeeded\r\n");
+                    ExitProcess(1);
+                }
+
+                /* Case 2: DllMain(DLL_PROCESS_ATTACH) returns FALSE -> LoadLibraryW
+                 * must return NULL with ERROR_DLL_INIT_FAILED, must not fire
+                 * DLL_PROCESS_DETACH, and must unmap cleanly. */
+                (void)SetEnvironmentVariableA("DUETOS_CDLL2_DETACHED", "");
+                (void)SetEnvironmentVariableA("DUETOS_CDLL2_FAIL", "1");
+                SetLastError(0);
+                HMODULE fail_mod = LoadLibraryW(L"customdll2.dll");
+                DWORD fail_err = GetLastError();
+                (void)SetEnvironmentVariableA("DUETOS_CDLL2_FAIL", "");
+                if (fail_mod != NULL || fail_err != ERROR_DLL_INIT_FAILED ||
+                    GetModuleHandleW(L"customdll2.dll") != NULL)
+                {
+                    Out("[module_smoke] FAIL DllMain FALSE rollback\r\n");
+                    ExitProcess(1);
+                }
+                det[0] = '\0';
+                if (GetEnvironmentVariableA("DUETOS_CDLL2_DETACHED", det, (DWORD)sizeof(det)) != 0)
+                {
+                    Out("[module_smoke] FAIL unexpected DETACH on ATTACH=FALSE\r\n");
+                    ExitProcess(1);
+                }
+
+                /* Case 3: 12-cycle LoadLibrary/FreeLibrary proves zero dll_images/VM
+                 * leaks and fresh attach state (CustomAttachCount == 1) on every
+                 * reload while pacing NVMe klog-persist drain under x86_64-debug.
+                 * (120-cycle > kDllImageCap stress lives in test_runtime_dll_lifecycle.) */
+                for (int cycle = 0; cycle < 12; ++cycle)
+                {
+                    HMODULE lm = LoadLibraryW(L"customdll2.dll");
+                    if (lm == NULL)
+                    {
+                        Out("[module_smoke] FAIL reload loop LoadLibraryW\r\n");
+                        ExitProcess(1);
+                    }
+                    CustomAttachCountFn cfn =
+                        (CustomAttachCountFn)(void (*)(void))GetProcAddress(lm, "CustomAttachCount");
+                    if (cfn == NULL || cfn() != 1)
+                    {
+                        Out("[module_smoke] FAIL reload loop fresh attach count\r\n");
+                        ExitProcess(1);
+                    }
+                    if (!FreeLibrary(lm) || GetModuleHandleW(L"customdll2.dll") != NULL)
+                    {
+                        Out("[module_smoke] FAIL reload loop FreeLibrary\r\n");
+                        ExitProcess(1);
+                    }
+                    if ((cycle & 3) == 3)
+                        Sleep(10);
+                }
+
+                /* GET_MODULE_HANDLE_EX_FLAG_PIN keeps module resident after FreeLibrary. */
+                HMODULE pin_mod = LoadLibraryW(L"customdll2.dll");
+                HMODULE pin_out = NULL;
+                if (pin_mod == NULL ||
+                    !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN, L"customdll2.dll", &pin_out) ||
+                    pin_out != pin_mod)
+                {
+                    Out("[module_smoke] FAIL GetModuleHandleExW(PIN)\r\n");
+                    ExitProcess(1);
+                }
+                if (!FreeLibrary(pin_mod) || GetModuleHandleW(L"customdll2.dll") != pin_mod)
+                {
+                    Out("[module_smoke] FAIL PIN module prematurely unloaded\r\n");
+                    ExitProcess(1);
+                }
+                Out("[module_smoke] runtime-dll-lifecycle PASS\r\n");
+            }
+            else
+            {
+                if (!FreeLibrary(m) || GetModuleHandleW(L"customdll2.dll") != m)
+                {
+                    Out("[module_smoke] FAIL preloaded customdll2 pin check\r\n");
+                    ExitProcess(1);
                 }
             }
         }
