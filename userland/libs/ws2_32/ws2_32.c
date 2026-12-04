@@ -1571,15 +1571,16 @@ __declspec(dllexport) INT WSAAsyncSelect(SOCKET s, void* hWnd, unsigned wMsg, lo
 
     /* Spawn the poller lazily on the first live registration — same
      * SYS_THREAD_CREATE (45) path the CRT's _beginthread uses (rdi = start
-     * VA, rsi = arg). The kernel returns a pseudo-handle on success or a
-     * negative errno on cap-deny / slot exhaustion. */
+     * VA, rsi = arg, rdx = stack_size). The kernel returns a pseudo-handle on
+     * success or a negative errno on cap-deny / slot exhaustion. */
     if (!g_wsa_async_thread_started)
     {
         long long h;
         __asm__ volatile("int $0x80"
                          : "=a"(h)
                          : "a"((long long)45) /* SYS_THREAD_CREATE */,
-                           "D"((long long)(unsigned long long)&ws2_async_select_thread), "S"((long long)0)
+                           "D"((long long)(unsigned long long)&ws2_async_select_thread), "S"((long long)0),
+                           "d"((long long)0)
                          : "memory");
         /* GAP: a failed spawn leaves the registration recorded but
          *   unserviced; the next WSAAsyncSelect call retries the spawn. A

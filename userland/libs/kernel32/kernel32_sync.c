@@ -1506,7 +1506,7 @@ __declspec(dllexport) BOOL InitOnceComplete(void* InitOnce, unsigned long dwFlag
 /* ------------------------------------------------------------------
  * Thread management
  *
- * SYS_THREAD_CREATE = 45 (rdi=start_va, rsi=param) -> handle
+ * SYS_THREAD_CREATE = 45 (rdi=start_va, rsi=param, rdx=stack_size) -> handle
  * SYS_THREAD_EXIT_CODE = 55 (rdi=handle) -> exit code
  * SYS_EXIT = 0 (rdi=code, [[noreturn]])
  *
@@ -1521,13 +1521,12 @@ __declspec(dllexport) HANDLE CreateThread(void* lpThreadAttributes, SIZE_T dwSta
                                           void* lpParameter, DWORD dwCreationFlags, DWORD* lpThreadId)
 {
     (void)lpThreadAttributes;
-    (void)dwStackSize;
     (void)dwCreationFlags;
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)lpStartAddress),
-                       "S"((long long)lpParameter)
+                       "S"((long long)lpParameter), "d"((long long)dwStackSize)
                      : "memory");
     /* Win32 contract: NULL on failure. The kernel returns a
      * negative errno on failure; translate every negative value. */

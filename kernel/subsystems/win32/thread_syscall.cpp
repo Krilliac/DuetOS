@@ -28,16 +28,29 @@ namespace duetos::subsystems::win32
 namespace
 {
 
+// Compat-mode 32-bit TEB field offsets (matching pe_loader.cpp).
+constexpr u64 kTeb32OffExceptionList = 0x00;
+constexpr u64 kTeb32OffStackBase = 0x04;
+constexpr u64 kTeb32OffStackLimit = 0x08;
+constexpr u64 kTeb32OffSelf = 0x18;
+constexpr u64 kTeb32OffPid = 0x20;
+constexpr u64 kTeb32OffTid = 0x24;
+constexpr u64 kTeb32OffTlsPtr = 0x2C;
+constexpr u64 kTeb32OffPeb = 0x30;
+constexpr u64 kPeb32OffInTeb = 0x800;
+constexpr u32 kTeb32SehSentinel = 0xFFFFFFFFu;
+
 // Handed from DoThreadCreate to Ring3ThreadEntry via the Task's
 // `arg`. Kernel-heap allocated; the entry function reads and
 // frees it before iretq. Frees on the same path on any early-
 // return too (the Task is then flagged dead).
 struct ThreadDesc
 {
-    u64 start_va;     // ring-3 RIP
-    u64 param;        // goes into rcx (Win32 x64 first arg)
-    u64 user_rsp;     // ring-3 RSP (stack_top - 8 for shadow alignment)
-    u64 user_gs_base; // private TEB, or zero for a process without one
+    u64 start_va;     // ring-3 RIP (x64) or EIP (i386)
+    u64 param;        // goes into rcx (x64); already at [esp+4] (i386)
+    u64 user_rsp;     // ring-3 RSP (x64) or ESP (i386)
+    u64 user_gs_base; // private TEB (GSBASE on x64, FSBASE on i386), or 0
+    bool is_pe32;     // true => EnterUserMode32 (CS=0x3B, FSBASE)
 };
 
 struct ThreadPrepareContext
@@ -50,6 +63,7 @@ struct ThreadPrepareContext
     u64 user_gs_base;
     u64 stack_slot_lo;
     u64 tid;
+    bool is_pe32;
 };
 
 void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
@@ -69,6 +83,13 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
     core::Process* process = context->process;
     context->tid = sched::TaskId(task);
     KASSERT(context->tid != 0, "win32/thread", "prepared task has invalid TID");
+    // Stamp TEB32 ClientId.UniqueThread (+0x24) before task publication while
+    // holding only Process::vm_transaction_lock (no spinlock held).
+    if (context->is_pe32 && context->user_gs_base != 0)
+    {
+        const u32 tid32 = static_cast<u32>(context->tid);
+        (void)mm::AddressSpaceWriteUserMemory(process->as, context->user_gs_base + kTeb32OffTid, &tid32, sizeof(tid32));
+    }
     const sync::IrqFlags flags = sync::SpinLockAcquire(process->win32_thread_lock);
     auto& row = process->win32_threads[context->slot];
     KASSERT(row.in_use && row.creating && row.generation == context->generation && row.tid == 0, "win32/thread",
@@ -121,22 +142,30 @@ void PrepareWin32ThreadTask(sched::Task* task, void* raw_context)
     d.param = static_cast<ThreadDesc*>(arg)->param;
     d.user_rsp = static_cast<ThreadDesc*>(arg)->user_rsp;
     d.user_gs_base = static_cast<ThreadDesc*>(arg)->user_gs_base;
+    d.is_pe32 = static_cast<ThreadDesc*>(arg)->is_pe32;
     mm::KFree(arg);
 
     SerialWrite("[thread] task pid=");
     SerialWriteHex(sched::CurrentTaskId());
-    SerialWrite(" entering ring 3 rip=");
+    SerialWrite(d.is_pe32 ? " entering ring 3 (pe32) eip=" : " entering ring 3 rip=");
     SerialWriteHex(d.start_va);
-    SerialWrite(" rsp=");
+    SerialWrite(d.is_pe32 ? " esp=" : " rsp=");
     SerialWriteHex(d.user_rsp);
-    SerialWrite(" param(rcx)=");
+    SerialWrite(d.is_pe32 ? " param=" : " param(rcx)=");
     SerialWriteHex(d.param);
     if (d.user_gs_base != 0)
     {
-        SerialWrite(" gs_base=");
+        SerialWrite(d.is_pe32 ? " fs_base=" : " gs_base=");
         SerialWriteHex(d.user_gs_base);
     }
     SerialWrite("\n");
+
+    if (d.is_pe32)
+    {
+        // Compat-mode i386 entry: CS=0x3B, SS=0x43, MSR_FS_BASE=TEB32,
+        // and __stdcall initial stack [esp+0]=exit_stub, [esp+4]=param.
+        arch::EnterUserMode32(d.start_va, d.user_rsp, d.user_gs_base);
+    }
 
     // Hand off to the 4-arg asm entry that preserves rcx through
     // the iretq (SYS_THREAD_CREATE contract: thread proc sees the
@@ -157,10 +186,11 @@ constexpr u64 kPerThreadTebOff = core::Process::kPerThreadTebOff;
 constexpr u64 kPerThreadArrOff = core::Process::kPerThreadArrOff;
 constexpr u64 kPerThreadBlkOff = core::Process::kPerThreadBlkOff;
 constexpr u64 kPerThreadTrampOff = core::Process::kPerThreadTrampOff;
+constexpr u64 kPerThreadExitStub32Off = core::Process::kPerThreadExitStub32Off;
 constexpr u64 kPerThreadBlkMaxPages = core::Process::kPerThreadBlkMaxPages;
 constexpr u64 kPerThreadModuleStride = core::Process::kPerThreadModuleStride;
-// TEB + array + trampoline + up to 512 TLS block pages (2 MiB across modules).
-constexpr u64 kPerThreadSetupPagesCap = 515;
+// TEB + array + trampoline + PE32 exit stub + up to 512 TLS block pages (2 MiB across modules).
+constexpr u64 kPerThreadSetupPagesCap = 516;
 constexpr u32 kDllThreadAttach = 2;
 constexpr u64 kTebOffStackBase = 0x08;
 constexpr u64 kTebOffStackLimit = 0x10;
@@ -593,6 +623,228 @@ bool SetupPerThreadTls(core::Process* proc, u32 slot, const core::UserStackRange
     return true;
 }
 
+/// Map a 1-page RX 32-bit compat exit stub for `slot` (`mov ebx, eax; xor eax, eax; int 0x80; ud2`).
+/// In `duet32_syscall.h`, arg1 travels in EBX and the syscall number (SYS_EXIT = 0) in EAX.
+bool SetupPerThreadExitStub32(core::Process* proc, u32 slot, ThreadSetupPages& pages, u64* out_exit_stub_va)
+{
+    if (proc == nullptr || proc->as == nullptr || out_exit_stub_va == nullptr)
+        return false;
+
+    constexpr u8 kExitStub32[] = {
+        0x89, 0xC3, // mov ebx, eax (arg1 = thread exit code)
+        0x31, 0xC0, // xor eax, eax (SYS_EXIT = 0)
+        0xCD, 0x80, // int 0x80
+        0x0F, 0x0B, // ud2
+    };
+    const u64 region = kPerThreadTlsBase + static_cast<u64>(slot) * kPerThreadTlsStride;
+    const u64 exit_stub_va = region + kPerThreadExitStub32Off;
+    if (!ReplaceOwnedUserPageFromKernel(proc->as, exit_stub_va, mm::kPagePresent | mm::kPageUser, kExitStub32,
+                                        sizeof(kExitStub32), pages))
+    {
+        return false;
+    }
+    *out_exit_stub_va = exit_stub_va;
+    return true;
+}
+
+/// Build a private compat-mode 32-bit TEB page for `slot` using AllocateInitializedFrame +
+/// ReplaceOwnedUserPageFromKernel. Populates NT_TIB32 (+0x00=-1, +0x04=top, +0x08=commit_lo,
+/// +0x18=teb_va), ClientId (+0x20=pid, +0x24=0 until PrepareWin32ThreadTask stamps tid),
+/// TLS array (+0x2C), and PEB32 (+0x30).
+bool SetupPerThreadTeb32Page(core::Process* proc, u32 slot, const core::UserStackRange& user_stack, u64 optional_arr_va,
+                             u8 (&page_image)[mm::kPageSize], ThreadSetupPages& pages, u64* out_teb_va)
+{
+    if (proc == nullptr || proc->as == nullptr || out_teb_va == nullptr)
+        return false;
+
+    const u64 region = kPerThreadTlsBase + static_cast<u64>(slot) * kPerThreadTlsStride;
+    const u64 teb_va = region + kPerThreadTebOff;
+    constexpr u64 rw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+
+    auto read_u32 = [&](u64 off) -> u32
+    {
+        return static_cast<u32>(page_image[off]) | (static_cast<u32>(page_image[off + 1]) << 8) |
+               (static_cast<u32>(page_image[off + 2]) << 16) | (static_cast<u32>(page_image[off + 3]) << 24);
+    };
+    auto write_u32 = [&](u64 off, u32 val)
+    {
+        for (u64 b = 0; b < 4; ++b)
+            page_image[off + b] = static_cast<u8>((val >> (b * 8)) & 0xFF);
+    };
+
+    u32 peb32_va = 0;
+    if (proc->user_gs_base != 0)
+    {
+        if (!ReadUserRange(proc->as, proc->user_gs_base, page_image, mm::kPageSize))
+        {
+            arch::SerialWrite("[thread-tls] FAIL main-TEB32 read\n");
+            return false;
+        }
+        peb32_va = read_u32(kTeb32OffPeb);
+        if (peb32_va == 0)
+            peb32_va = static_cast<u32>(proc->user_gs_base + kPeb32OffInTeb);
+    }
+    else
+    {
+        ZeroPage(page_image);
+        peb32_va = static_cast<u32>(teb_va + kPeb32OffInTeb);
+    }
+
+    write_u32(kTeb32OffExceptionList, kTeb32SehSentinel);
+    write_u32(kTeb32OffStackBase, static_cast<u32>(user_stack.top));
+    write_u32(kTeb32OffStackLimit, static_cast<u32>(user_stack.commit_lo));
+    write_u32(kTeb32OffSelf, static_cast<u32>(teb_va));
+    write_u32(kTeb32OffPid, static_cast<u32>(proc->pid));
+    write_u32(kTeb32OffTid, 0u);
+    write_u32(kTeb32OffTlsPtr, static_cast<u32>(optional_arr_va));
+    write_u32(kTeb32OffPeb, peb32_va);
+
+    if (!ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image), pages))
+        return false;
+    *out_teb_va = teb_va;
+    return true;
+}
+
+/// Compat-mode PE32 counterpart to SetupPerThreadTls: allocates a private TEB32
+/// (loaded into MSR_FS_BASE by EnterUserMode32), 32-bit static-TLS slot array and
+/// template blocks when present, and an optional 32-bit __stdcall DLL_THREAD_ATTACH
+/// trampoline preserving the initial [esp+0]=exit_stub, [esp+4]=param frame.
+bool SetupPerThreadTls32(core::Process* proc, u32 slot, const core::UserStackRange& user_stack, u64 real_start_va,
+                         ThreadSetupPages& pages, u64* out_teb_va, u64* out_entry_va)
+{
+    if (proc == nullptr || proc->as == nullptr || out_teb_va == nullptr || out_entry_va == nullptr)
+        return false;
+
+    const u64 region = kPerThreadTlsBase + static_cast<u64>(slot) * kPerThreadTlsStride;
+    const u64 arr_va = region + kPerThreadArrOff;
+    u8 page_image[mm::kPageSize];
+    if (!proc->tls_present)
+    {
+        *out_entry_va = real_start_va;
+        return SetupPerThreadTeb32Page(proc, slot, user_stack, 0, page_image, pages, out_teb_va);
+    }
+
+    core::TlsModuleDesc tls_modules[core::Process::kTlsMaxModules];
+    const u32 mod_count = SnapshotTlsModules(proc, tls_modules);
+    const u64 blk_va = region + kPerThreadBlkOff;
+    const u64 tr_va = region + kPerThreadTrampOff;
+    constexpr u64 kTlsTemplateMaxBytes = kPerThreadBlkMaxPages * mm::kPageSize;
+    if (proc->tls_tmpl_raw > kTlsTemplateMaxBytes ||
+        proc->tls_tmpl_zerofill > kTlsTemplateMaxBytes - proc->tls_tmpl_raw ||
+        !UserRangeIsValid(proc->tls_tmpl_src_va, proc->tls_tmpl_raw))
+    {
+        arch::SerialWrite("[thread-tls] FAIL pe32 template too large\n");
+        return false;
+    }
+    const u64 total = proc->tls_tmpl_raw + proc->tls_tmpl_zerofill;
+    constexpr u64 rw = mm::kPagePresent | mm::kPageUser | mm::kPageWritable | mm::kPageNoExecute;
+
+    u64 teb_va = 0;
+    if (!SetupPerThreadTeb32Page(proc, slot, user_stack, arr_va, page_image, pages, &teb_va))
+        return false;
+
+    // 32-bit TLS slot array: 4-byte pointers per module.
+    ZeroPage(page_image);
+    auto write_arr_u32 = [&](u32 idx, u32 val)
+    {
+        for (u64 b = 0; b < 4; ++b)
+            page_image[static_cast<u64>(idx) * 4 + b] = static_cast<u8>((val >> (b * 8)) & 0xFF);
+    };
+    write_arr_u32(0, static_cast<u32>(blk_va));
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+        write_arr_u32(m, static_cast<u32>(blk_va + static_cast<u64>(m) * kPerThreadModuleStride));
+    if (!ReplaceOwnedUserPageFromKernel(proc->as, arr_va, rw, page_image, sizeof(page_image), pages))
+        return false;
+
+    const u64 npages = total == 0 ? 1 : ((total + mm::kPageSize - 1) / mm::kPageSize);
+    for (u64 p = 0; p < npages; ++p)
+    {
+        ZeroPage(page_image);
+        const u64 page_offset = p * mm::kPageSize;
+        u64 raw_on_page = 0;
+        if (page_offset < proc->tls_tmpl_raw)
+        {
+            raw_on_page = proc->tls_tmpl_raw - page_offset;
+            if (raw_on_page > mm::kPageSize)
+                raw_on_page = mm::kPageSize;
+        }
+        if (raw_on_page != 0 && !ReadUserRange(proc->as, proc->tls_tmpl_src_va + page_offset, page_image, raw_on_page))
+        {
+            arch::SerialWrite("[thread-tls] FAIL pe32 template read\n");
+            return false;
+        }
+        if (!ReplaceOwnedUserPageFromKernel(proc->as, blk_va + page_offset, rw, page_image, sizeof(page_image), pages))
+            return false;
+    }
+
+    if (mod_count > 1 && !SetupPerThreadExtraTlsBlocks(proc, blk_va, tls_modules, mod_count, page_image, pages))
+        return false;
+
+    *out_teb_va = teb_va;
+
+    const bool extra_cbs = HasExtraTlsCallbacks(tls_modules, mod_count);
+    if (proc->tls_cb_count == 0 && !extra_cbs)
+    {
+        *out_entry_va = real_start_va;
+        return true;
+    }
+
+    // 32-bit __stdcall DLL_THREAD_ATTACH trampoline: each callback takes
+    // (hinstDLL, DLL_THREAD_ATTACH=2, Reserved=0) and cleans its 12 bytes,
+    // leaving [esp+0]=exit_stub and [esp+4]=param intact for the real start.
+    ZeroPage(page_image);
+    u64 n = 0;
+    bool emit_ok = true;
+    auto emit = [&](u8 b)
+    {
+        if (n >= sizeof(page_image))
+        {
+            emit_ok = false;
+            return;
+        }
+        page_image[n++] = b;
+    };
+    auto emit_u32 = [&](u32 v)
+    {
+        for (int i = 0; i < 4; ++i)
+            emit(static_cast<u8>((v >> (i * 8)) & 0xFF));
+    };
+    auto emit_cb32 = [&](u32 hinst32, u32 cb32)
+    {
+        emit(0x6A);
+        emit(0x00); // push 0 (Reserved)
+        emit(0x6A);
+        emit(static_cast<u8>(kDllThreadAttach)); // push 2 (DLL_THREAD_ATTACH)
+        emit(0x68);
+        emit_u32(hinst32); // push hinstDLL
+        emit(0xB8);
+        emit_u32(cb32); // mov eax, cb32
+        emit(0xFF);
+        emit(0xD0); // call eax
+    };
+    const u64 slot0_hinst =
+        (mod_count > 0 && tls_modules[0].module_base != 0) ? tls_modules[0].module_base : proc->pe_image_base;
+    for (u32 i = 0; i < proc->tls_cb_count && i < core::Process::kTlsMaxCallbacks; ++i)
+        emit_cb32(static_cast<u32>(slot0_hinst), static_cast<u32>(proc->tls_callbacks[i]));
+    for (u32 m = 1; m < mod_count && m < core::Process::kTlsMaxModules; ++m)
+    {
+        for (u32 i = 0; i < tls_modules[m].cb_count && i < core::Process::kTlsMaxCallbacks; ++i)
+            emit_cb32(static_cast<u32>(tls_modules[m].module_base), static_cast<u32>(tls_modules[m].callbacks[i]));
+    }
+    emit(0xB8);
+    emit_u32(static_cast<u32>(real_start_va)); // mov eax, real_start_va
+    emit(0xFF);
+    emit(0xE0); // jmp eax
+
+    if (!emit_ok ||
+        !ReplaceOwnedUserPageFromKernel(proc->as, tr_va, mm::kPagePresent | mm::kPageUser, page_image, n, pages))
+    {
+        return false;
+    }
+    *out_entry_va = tr_va;
+    return true;
+}
+
 } // namespace
 
 void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
@@ -611,24 +863,13 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
         return;
     }
 
-    if (proc->user_is_pe32)
-    {
-        // Compat-mode PE32 threads require 32-bit Ring3 entry (CS=0x3B)
-        // and a <4 GiB exit trampoline; fail closed instead of launching
-        // into CS=0x2B.
-        SerialWrite("[thread] create FAIL pe32 compat unsupported pid=");
-        SerialWriteHex(proc->pid);
-        SerialWrite("\n");
-        frame->rax = static_cast<u64>(-1);
-        return;
-    }
-
+    const bool is_pe32 = proc->user_is_pe32;
     const u64 start_va = frame->rdi;
     const u64 param = frame->rsi;
 
     // Basic input validation. start_va must be non-zero and wholly inside
-    // the caller's valid user address range.
-    if (start_va == 0 || !mm::IsUserAddressRangeForMode(start_va, 1, proc->user_is_pe32))
+    // the caller's valid user address range (< 2 GiB for PE32 compat).
+    if (start_va == 0 || !mm::IsUserAddressRangeForMode(start_va, 1, is_pe32))
     {
         SerialWrite("[thread] create FAIL invalid rip pid=");
         SerialWriteHex(proc->pid);
@@ -834,38 +1075,75 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
         }
     }
     const u64 stack_top = user_stack.top;
-    // Microsoft x64 ABI at function entry:
-    //   rsp % 16 == 8                — `call` pushed 8 bytes
-    //   [rsp]                         — return address
-    //   [rsp+8..rsp+0x28)             — 32-byte shadow space the
-    //                                   callee may freely spill
-    //                                   register args into
-    // If we set rsp = stack_top - 8 the shadow space spans
-    // [stack_top..stack_top+0x20) — entirely OUTSIDE the mapped
-    // stack page. The very first prolog instruction that touches
-    // a shadow slot (`mov [rsp+8], rcx`, etc.) takes a #PF and the
-    // task is killed before it can run, leaving the matching
-    // win32_threads slot's exit_code stuck at STILL_ACTIVE forever.
-    //
-    // Bias rsp down by 0x28 so the shadow space lands at
-    // [stack_top-0x20..stack_top), well inside the mapped page.
-    // 0x28 mod 16 == 8, so the 16n+8 alignment requirement still
-    // holds. The matching trampoline VA is planted at the new
-    // [rsp] location (page offset 0x1000-0x28 = 0xfd8) instead of
-    // the old page-end - 8 slot.
-    constexpr u64 kShadowReserve = 0x28;
-    const u64 user_rsp = stack_top - kShadowReserve;
-
-    const u64 thread_exit_va = ::duetos::win32::kWin32ThreadExitTrampVa;
-    if (!mm::AddressSpaceWriteUserMemory(proc->as, user_rsp, &thread_exit_va, sizeof(thread_exit_va)))
+    ThreadSetupPages pages{};
+    u64 user_rsp = 0;
+    if (is_pe32)
     {
-        SerialWrite("[thread] create FAIL stack return-address write pid=");
-        SerialWriteHex(proc->pid);
-        SerialWrite("\n");
-        unwind_stack();
-        release_claimed_slot();
-        frame->rax = static_cast<u64>(-1);
-        return;
+        // Compat-mode PE32 thread: map a 1-page RX 32-bit exit stub for this
+        // slot and plant the i386 __stdcall entry frame [esp+0]=exit_stub,
+        // [esp+4]=param with esp % 16 == 12 (16-byte aligned arg slot).
+        u64 exit_stub_va = 0;
+        if (!SetupPerThreadExitStub32(proc, slot, pages, &exit_stub_va))
+        {
+            SerialWrite("[thread] create FAIL pe32 exit stub pid=");
+            SerialWriteHex(proc->pid);
+            SerialWrite("\n");
+            pages.Unmap(proc->as);
+            unwind_stack();
+            release_claimed_slot();
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        constexpr u64 kPe32StackReserve = 0x14;
+        user_rsp = stack_top - kPe32StackReserve;
+        const u32 init_frame32[2] = {static_cast<u32>(exit_stub_va), static_cast<u32>(param)};
+        if (!mm::AddressSpaceWriteUserMemory(proc->as, user_rsp, init_frame32, sizeof(init_frame32)))
+        {
+            SerialWrite("[thread] create FAIL pe32 stack frame write pid=");
+            SerialWriteHex(proc->pid);
+            SerialWrite("\n");
+            pages.Unmap(proc->as);
+            unwind_stack();
+            release_claimed_slot();
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+    }
+    else
+    {
+        // Microsoft x64 ABI at function entry:
+        //   rsp % 16 == 8                — `call` pushed 8 bytes
+        //   [rsp]                         — return address
+        //   [rsp+8..rsp+0x28)             — 32-byte shadow space the
+        //                                   callee may freely spill
+        //                                   register args into
+        // If we set rsp = stack_top - 8 the shadow space spans
+        // [stack_top..stack_top+0x20) — entirely OUTSIDE the mapped
+        // stack page. The very first prolog instruction that touches
+        // a shadow slot (`mov [rsp+8], rcx`, etc.) takes a #PF and the
+        // task is killed before it can run, leaving the matching
+        // win32_threads slot's exit_code stuck at STILL_ACTIVE forever.
+        //
+        // Bias rsp down by 0x28 so the shadow space lands at
+        // [stack_top-0x20..stack_top), well inside the mapped page.
+        // 0x28 mod 16 == 8, so the 16n+8 alignment requirement still
+        // holds. The matching trampoline VA is planted at the new
+        // [rsp] location (page offset 0x1000-0x28 = 0xfd8) instead of
+        // the old page-end - 8 slot.
+        constexpr u64 kShadowReserve = 0x28;
+        user_rsp = stack_top - kShadowReserve;
+
+        const u64 thread_exit_va = ::duetos::win32::kWin32ThreadExitTrampVa;
+        if (!mm::AddressSpaceWriteUserMemory(proc->as, user_rsp, &thread_exit_va, sizeof(thread_exit_va)))
+        {
+            SerialWrite("[thread] create FAIL stack return-address write pid=");
+            SerialWriteHex(proc->pid);
+            SerialWrite("\n");
+            unwind_stack();
+            release_claimed_slot();
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
     }
 
     // Build the kernel-heap ThreadDesc that Ring3ThreadEntry
@@ -875,6 +1153,7 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     if (desc == nullptr)
     {
         SerialWrite("[thread] create FAIL heap alloc for ThreadDesc\n");
+        pages.Unmap(proc->as);
         unwind_stack();
         release_claimed_slot();
         frame->rax = static_cast<u64>(-1);
@@ -884,9 +1163,22 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     desc->param = param;
     desc->user_rsp = user_rsp;
     desc->user_gs_base = 0;
-    ThreadSetupPages pages{};
-    if ((proc->user_gs_base != 0 || proc->tls_present) &&
-        !SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va))
+    desc->is_pe32 = is_pe32;
+    if (is_pe32)
+    {
+        if (!SetupPerThreadTls32(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va))
+        {
+            SerialWrite("[thread] create FAIL private PE32 TEB/TLS setup\n");
+            pages.Unmap(proc->as);
+            mm::KFree(desc);
+            unwind_stack();
+            release_claimed_slot();
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+    }
+    else if ((proc->user_gs_base != 0 || proc->tls_present) &&
+             !SetupPerThreadTls(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va))
     {
         SerialWrite("[thread] create FAIL private TEB/TLS setup\n");
         pages.Unmap(proc->as);
@@ -929,7 +1221,7 @@ void DoThreadCreate(arch::TrapFrame* frame, u64 requested_stack_bytes)
     thread_name[nlen] = '\0';
 
     ThreadPrepareContext prepare_context{
-        proc, slot, claim_generation, user_stack, stack_reservation, desc->user_gs_base, stack_slot_lo, 0};
+        proc, slot, claim_generation, user_stack, stack_reservation, desc->user_gs_base, stack_slot_lo, 0, is_pe32};
     const sched::TaskCreateResult result = sched::SchedCreateUserPrepared(&Ring3ThreadEntry, desc, thread_name, proc,
                                                                           &PrepareWin32ThreadTask, &prepare_context);
     if (!result.created)

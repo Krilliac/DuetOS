@@ -3021,7 +3021,7 @@ void SyscallDispatch(arch::TrapFrame* frame)
         subsystems::win32::DoFileCreate(frame);
         return;
     case SYS_THREAD_CREATE:
-        subsystems::win32::DoThreadCreate(frame);
+        subsystems::win32::DoThreadCreate(frame, frame->rdx);
         return;
 
     case SYS_SECTION_CREATE:

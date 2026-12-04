@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / "kernel/subsystems/win32/thread_syscall.cpp").read_text(
     encoding="utf-8"
 )
+PROCESS_H = (ROOT / "kernel/proc/process.h").read_text(encoding="utf-8")
+SYSCALL_CPP = (ROOT / "kernel/syscall/syscall.cpp").read_text(encoding="utf-8")
 
 
 def code_only(source: str) -> str:
@@ -104,7 +106,12 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
         cls.frame_init = function_body(SOURCE, "AllocateInitializedFrame")
         cls.page_replace = function_body(SOURCE, "ReplaceOwnedUserPageFromKernel")
         cls.teb_setup = function_body(SOURCE, "SetupPerThreadTebPage")
+        cls.teb32_setup = function_body(SOURCE, "SetupPerThreadTeb32Page")
+        cls.exit_stub32_setup = function_body(SOURCE, "SetupPerThreadExitStub32")
         cls.tls_setup = function_body(SOURCE, "SetupPerThreadTls")
+        cls.tls32_setup = function_body(SOURCE, "SetupPerThreadTls32")
+        cls.prepare_task = function_body(SOURCE, "PrepareWin32ThreadTask")
+        cls.thread_entry = function_body(SOURCE, "Ring3ThreadEntry")
         cls.thread_create = function_body(SOURCE, "DoThreadCreate")
 
     def test_parser_rejects_comments_literals_and_declarations(self) -> None:
@@ -237,6 +244,44 @@ class Win32ThreadTlsVmSafetyContractTests(unittest.TestCase):
             "frame->rax = static_cast<u64>(-1)",
             "return",
         )
+
+    def test_win32_thread_cap_is_24_and_syscall_forwards_stack_size(self) -> None:
+        proc_code = code_only(PROCESS_H)
+        self.assertRegex(proc_code, r"kWin32ThreadCap\s*=\s*24\s*;")
+        self.assertRegex(proc_code, r"kPerThreadExitStub32Off\s*=\s*0x0?3000ULL\s*;")
+        dispatch_code = code_only(SYSCALL_CPP)
+        self.assertRegex(
+            dispatch_code,
+            r"case\s+SYS_THREAD_CREATE\s*:\s*subsystems::win32::DoThreadCreate\s*\(\s*frame\s*,\s*frame->rdx\s*\)\s*;\s*return\s*;",
+        )
+
+    def test_pe32_thread_create_uses_rx_stub_teb32_and_enter_user_mode32(self) -> None:
+        self.assertNotIn("pe32 compat unsupported", SOURCE)
+        self.assertIn("arch::EnterUserMode32(d.start_va, d.user_rsp, d.user_gs_base)", self.thread_entry)
+        self.assertNotIn("kPageWritable", self.exit_stub32_setup)
+        self.assertNotIn("kPageNoExecute", self.exit_stub32_setup)
+        self.assertIn("ReplaceOwnedUserPageFromKernel", self.exit_stub32_setup)
+        for byte_tok in ("0x89", "0xC3", "0x31", "0xC0", "0xCD", "0x80", "0x0F", "0x0B"):
+            self.assertIn(byte_tok, self.exit_stub32_setup)
+        ordered(
+            self,
+            self.teb32_setup,
+            "write_u32(kTeb32OffExceptionList, kTeb32SehSentinel)",
+            "write_u32(kTeb32OffStackBase, static_cast<u32>(user_stack.top))",
+            "write_u32(kTeb32OffStackLimit, static_cast<u32>(user_stack.commit_lo))",
+            "write_u32(kTeb32OffSelf, static_cast<u32>(teb_va))",
+            "write_u32(kTeb32OffPid, static_cast<u32>(proc->pid))",
+            "write_u32(kTeb32OffTid, 0u)",
+            "write_u32(kTeb32OffTlsPtr, static_cast<u32>(optional_arr_va))",
+            "write_u32(kTeb32OffPeb, peb32_va)",
+            "ReplaceOwnedUserPageFromKernel(proc->as, teb_va, rw, page_image, sizeof(page_image), pages)",
+        )
+        self.assertIn("AddressSpaceWriteUserMemory(process->as, context->user_gs_base + kTeb32OffTid", self.prepare_task)
+        self.assertIn("SetupPerThreadExitStub32(proc, slot, pages, &exit_stub_va)", self.thread_create)
+        self.assertIn("SetupPerThreadTls32(proc, slot, user_stack, start_va, pages, &desc->user_gs_base, &desc->start_va)", self.thread_create)
+        self.assertNotIn("PhysToVirt", self.teb32_setup)
+        self.assertNotIn("PhysToVirt", self.tls32_setup)
+        self.assertNotIn("PhysToVirt", self.exit_stub32_setup)
 
 
 if __name__ == "__main__":

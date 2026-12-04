@@ -300,7 +300,14 @@ See [History](../getting-started/History.md) for the full evolution.
 ## Threading & Locking Model
 
 A PE process runs as ordinary DuetOS user threads on the per-CPU
-scheduler — there is no Win32-private scheduler. Win32 sync
+scheduler — there is no Win32-private scheduler. Each process supports up to
+24 concurrent Win32 threads (`Process::kWin32ThreadCap = 24`, handles
+`0x400..0x417`), and `SYS_THREAD_CREATE` accepts `dwStackSize` as its third
+argument (`rdx`) for per-thread guarded reserve sizing. Both 64-bit PE32+ and
+WoW64 32-bit PE32 processes can spawn threads via `CreateThread`: PE32 threads
+receive a `TEB32` page (`fs:[0]`), 32-bit TLS slot array, `__stdcall` initial
+stack frame, a per-thread RX `CS=0x3B` exit trampoline
+(`kPerThreadExitStub32Off`), and `EnterUserMode32` entry. Win32 sync
 primitives map to kernel objects: `mutex_syscall.cpp`,
 `event_syscall.cpp`, `semaphore_syscall.cpp`, and the
 `waitaddr_syscall.cpp` futex shape back `WaitForSingleObject` /
@@ -333,15 +340,20 @@ capability helpers and syscall gates remain the only authority. See
 > do something a native DuetOS process with the same caps could
 > not? If yes, the gate is wrong, not the workload.
 
-**Heap free-list hardening.** The Win32 user-heap arena is
+**Heap free-list hardening & coalescing.** The Win32 user-heap arena is
 guest-writable, so its in-band `next` pointers are attacker-controlled.
-`Win32HeapAllocOnBinding` (`subsystems/win32/heap.cpp`) now validates
+`Win32HeapAllocOnBinding` (`subsystems/win32/heap.cpp`) validates
 every `cur`/`prev` block link against `[base_va, heap_end - header)` and
 8-byte alignment before dereferencing — the same bound `…FreeOnBinding`
 already used — and `PeekU64`/`PokeU64` reject any access that would cross
 a page boundary, so a forged link can no longer spill an 8-byte read/
 write into the adjacent kernel direct-map frame. (Security audit SEC-005,
-CWE-787, 2026-06-07.)
+CWE-787, 2026-06-07.) The default heap arena is capped at 80 MiB
+(`kWin32MaxDefaultHeapPages = 20480`, `[0x50000000, 0x55000000)`), enforces
+strictly ascending non-overlapping free-list links, coalesces adjacent
+unquarantined (`!IsQuarantined`) blocks on `HeapFree` and arena growth, and
+grows `HeapReAlloc` in place without copying when an adjacent unquarantined
+free block satisfies the requested size.
 
 ## Related Pages
 

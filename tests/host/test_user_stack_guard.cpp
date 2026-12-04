@@ -365,6 +365,59 @@ void TestArenaRollbackAndExhaustion()
     EXPECT_EQ(s2, s0);
 }
 
+void TestTwentyFourConcurrentMixedStackSizesAndReclaim()
+{
+    constexpr u32 kWin32ThreadCap = 24u;
+    UserStackArena arena{};
+    arena.Init();
+    FakeAsReservations fake_as{};
+
+    u64 slots[kWin32ThreadCap]{};
+    UserStackRange ranges[kWin32ThreadCap]{};
+    const u64 custom_sizes[4] = {0ULL, 256ULL * 1024ULL, 512ULL * 1024ULL, 1024ULL * 1024ULL};
+
+    for (u32 i = 0; i < kWin32ThreadCap; ++i)
+    {
+        const u64 req = custom_sizes[i % 4u];
+        EXPECT_TRUE(arena.AllocateWithProbe(
+            req, kInitialCommit, [&](u64 lo, u64 hi) { return fake_as.Reserve(lo, hi); }, &slots[i], &ranges[i]));
+        EXPECT_TRUE(UserStackRangeIsValid(ranges[i]));
+        EXPECT_TRUE(ranges[i].top < 0x70000000ULL);
+        const u64 expected_reserve = (req == 0ULL) ? kUserStackReserveMin : req;
+        EXPECT_EQ(ranges[i].top - ranges[i].reserve_lo, expected_reserve);
+        for (u32 j = 0; j < i; ++j)
+        {
+            EXPECT_TRUE(UserStackRangesDisjoint(ranges[i], ranges[j]));
+        }
+    }
+    EXPECT_EQ(fake_as.ActiveCount(), kWin32ThreadCap);
+    const u64 high_water = arena.bump_cursor;
+    EXPECT_TRUE(high_water < kUserStackThreadArenaLimit);
+
+    // Reclaim all 24 slots and re-allocate 24 custom 256 KiB stacks without
+    // advancing the arena high-water mark beyond what the reclaimed span holds.
+    for (u32 i = 0; i < kWin32ThreadCap; ++i)
+    {
+        EXPECT_TRUE(arena.MarkReclaimable(slots[i]));
+        EXPECT_TRUE(fake_as.Release(ranges[i].guard_lo, ranges[i].top));
+    }
+    EXPECT_EQ(fake_as.ActiveCount(), 0u);
+
+    for (u32 i = 0; i < kWin32ThreadCap; ++i)
+    {
+        EXPECT_TRUE(arena.AllocateWithProbe(
+            256ULL * 1024ULL, kInitialCommit, [&](u64 lo, u64 hi) { return fake_as.Reserve(lo, hi); }, &slots[i],
+            &ranges[i]));
+        EXPECT_EQ(ranges[i].top - ranges[i].reserve_lo, 256ULL * 1024ULL);
+        for (u32 j = 0; j < i; ++j)
+        {
+            EXPECT_TRUE(UserStackRangesDisjoint(ranges[i], ranges[j]));
+        }
+    }
+    EXPECT_EQ(fake_as.ActiveCount(), kWin32ThreadCap);
+    EXPECT_EQ(arena.bump_cursor, high_water);
+}
+
 } // namespace
 
 int main()
@@ -377,5 +430,6 @@ int main()
     TestArenaCoalescesAdjacentRunsAndSplitsOversizedSlot();
     TestArenaSequentialIncreasingSizesNeverOverflowLedger();
     TestArenaRollbackAndExhaustion();
+    TestTwentyFourConcurrentMixedStackSizesAndReclaim();
     return duetos_host_test::finish_main("test_user_stack_guard");
 }

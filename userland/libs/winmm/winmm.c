@@ -38,7 +38,7 @@ static ULONGLONG winmm_now_ms(void)
 /* The build pipeline links each stub DLL standalone (no
  * kernel32.dll import library), so reach the kernel directly via
  * the same int-0x80 surface kernel32 uses internally:
- *   SYS_THREAD_CREATE = 45 (rdi = start VA, rsi = arg)
+ *   SYS_THREAD_CREATE = 45 (rdi = start VA, rsi = arg, rdx = stack_size)
  *   SYS_SLEEP_MS      = 19 (rdi = ms)
  *   SYS_EVENT_SET     = 31 (rdi = event handle)
  *   SYS_EVENT_RESET   = 32 (rdi = event handle) */
@@ -48,7 +48,8 @@ static long long winmm_thread_create(WINMM_THREAD_FN fn, void* arg)
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
-                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)fn), "S"((long long)arg)
+                     : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)fn), "S"((long long)arg),
+                       "d"((long long)0)
                      : "memory");
     return rv;
 }

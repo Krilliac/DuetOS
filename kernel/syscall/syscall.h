@@ -499,14 +499,16 @@ enum SyscallNumber : u64
     SYS_FILE_CREATE = 44,
 
     // SYS_THREAD_CREATE: rdi = user-mode start VA (thread
-    // proc), rsi = user-mode parameter (passed as RCX on
-    // thread entry per Win32 x64 calling convention). Spawns
-    // a new Task sharing the caller's Process + AddressSpace +
-    // cap set; allocates kV0ThreadStackPages of user stack at
-    // the process's `thread_stack_cursor` and bumps it.
+    // proc), rsi = user-mode parameter (passed as RCX on x64
+    // thread entry or [esp+4] on i386 PE32 __stdcall entry),
+    // rdx = requested stack reserve in bytes (0 = default
+    // 64 KiB; clamped to [64 KiB, 4 MiB] and page-aligned).
+    // Spawns a new Task sharing the caller's Process +
+    // AddressSpace + cap set with a guarded demand-grown stack
+    // from `UserStackArena` and a private per-thread TEB/TLS.
     //
     // Returns a Win32 pseudo-handle (kWin32ThreadBase +
-    // slot_idx, i.e. 0x400..0x407) on success, u64(-1) on bad
+    // slot_idx, i.e. 0x400..0x417) on success, u64(-1) on bad
     // start VA / cap denied / slot-table full / stack-arena
     // exhausted / Task-creation failure. Cap-gated on
     // kCapSpawnThread.
@@ -559,12 +561,12 @@ enum SyscallNumber : u64
     // WaitForSingleObject v4 adapter.
     SYS_SEM_WAIT = 53,
 
-    // SYS_THREAD_WAIT: rdi = thread handle (0x400..0x407),
-    // rsi = timeout_ms. Polls exit_code until != STILL_ACTIVE.
+    // SYS_THREAD_WAIT: rdi = thread handle (0x400..0x417),
+    // rsi = timeout_ms. Blocks on the per-slot wait queue until exited.
     // Dispatched by the thread range in WaitForSingleObject v4.
     SYS_THREAD_WAIT = 54,
 
-    // SYS_THREAD_EXIT_CODE: rdi = thread handle (0x400..0x407).
+    // SYS_THREAD_EXIT_CODE: rdi = thread handle (0x400..0x417).
     // Returns the recorded exit code (u32) as u64, or 0x103
     // (STILL_ACTIVE) if the thread is still running. Returns
     // u64(-1) on bad handle. The kernel writes this slot from

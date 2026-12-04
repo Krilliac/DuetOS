@@ -958,7 +958,7 @@ struct Process
     // small bit of durable lifecycle state. Task pointers are
     // deliberately never stored here: the scheduler reaper owns
     // Task lifetime independently of Process lifetime.
-    // Handles run kWin32ThreadBase + idx (= 0x400..0x407),
+    // Handles run kWin32ThreadBase + idx (= 0x400..0x417),
     // disjoint from every other Win32 handle range so a single
     // CloseHandle dispatch can pick the right table by value.
     //
@@ -1014,7 +1014,7 @@ struct Process
         u64 user_stack_va; // base VA of the thread's user stack
         u64 stack_slot_lo; // UserStackArena slot base VA (0 until published / after exit)
     };
-    static constexpr u64 kWin32ThreadCap = 8;
+    static constexpr u64 kWin32ThreadCap = 24;
     static constexpr u64 kWin32ThreadBase = 0x400;
     sync::SpinLock win32_thread_lock;
     Win32ThreadHandle win32_threads[kWin32ThreadCap];
@@ -1134,7 +1134,7 @@ struct Process
     // raw Task pointer nor an owning Process reference escapes the
     // scheduler lifetime boundary. Disjoint from the local
     // win32_threads[] handle range (kWin32ThreadBase + idx =
-    // 0x400..0x407) so the by-range dispatch in
+    // 0x400..0x417) so the by-range dispatch in
     // SYS_THREAD_SUSPEND / RESUME / GET_CONTEXT / SET_CONTEXT
     // and DoFileClose can pick the right table by handle
     // value alone.
@@ -1347,20 +1347,26 @@ struct Process
     // Per-thread secondary-thread TEB/TLS arena layout, shared between
     // `thread_syscall.cpp` (thread creation) and `pe_loader.cpp` (runtime
     // LoadLibrary static-TLS patching of live secondary threads).
-    // 8 threads × 5 MiB = 40 MiB inside [0x74000000, 0x76800000), well clear
-    // of main-thread TLS (0x70..0x73xxxxxx) and main stack (<= 0x7FBE0000).
+    // 24 threads × 5 MiB = 120 MiB inside [0x74000000, 0x7B800000), well clear
+    // of main-thread TLS (0x70..0x73xxxxxx) and main stack (<= 0x7FBE0000), and
+    // wholly inside the low 2 GiB PE32-representable user range.
     static constexpr u64 kPerThreadTlsBase = 0x74000000ULL;
     static constexpr u64 kPerThreadTlsStride = 0x500000ULL; // 5 MiB / thread slot
     static constexpr u64 kPerThreadTebOff = 0x00000ULL;
     static constexpr u64 kPerThreadArrOff = 0x01000ULL;
     static constexpr u64 kPerThreadTrampOff = 0x02000ULL;
+    static constexpr u64 kPerThreadExitStub32Off = 0x03000ULL;
     static constexpr u64 kPerThreadBlkOff = 0x10000ULL;       // slot 0 block start
     static constexpr u64 kPerThreadBlkMaxPages = 64;          // 256 KiB / module
     static constexpr u64 kPerThreadModuleStride = 0x40000ULL; // 256 KiB stride per TLS module
+    static_assert(kPerThreadExitStub32Off + 0x1000ULL <= kPerThreadBlkOff,
+                  "per-thread PE32 exit stub collides with static TLS blocks");
     static_assert(kPerThreadBlkOff + kTlsMaxModules * kPerThreadModuleStride <= kPerThreadTlsStride,
                   "per-thread multi-module TLS blocks exceed thread slot stride");
     static_assert(kPerThreadTlsBase + kWin32ThreadCap * kPerThreadTlsStride < kUserStackTopVa - kUserStackReserveMax,
                   "per-thread TLS arena collides with main-thread stack reservation");
+    static_assert(kPerThreadTlsBase + kWin32ThreadCap * kPerThreadTlsStride < 0x7BFE0000ULL,
+                  "per-thread TLS arena exceeds PE32/low-2GiB headroom");
     bool tls_present;
     u64 tls_tmpl_src_va;
     u64 tls_tmpl_raw;

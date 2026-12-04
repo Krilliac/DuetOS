@@ -501,7 +501,7 @@ __declspec(dllexport) NTSTATUS NtWaitForSingleObject(HANDLE h, BOOL bAlertable, 
         syscall_num = 33; /* SYS_EVENT_WAIT */
     else if (opaque_kobj && low_tag > 0x500ULL && low_tag < 0x540ULL)
         syscall_num = 53; /* SYS_SEM_WAIT */
-    else if (handle >= 0x400 && handle < 0x408)
+    else if (handle >= 0x400 && handle < 0x440)
         syscall_num = 54; /* SYS_THREAD_WAIT */
     else
         return NTSTATUS_SUCCESS; /* Unknown — pseudo-signal. */

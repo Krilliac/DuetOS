@@ -49,7 +49,7 @@ _Generated from `abi/native_syscalls.json`; do not edit by hand._
 | 42 | `SYS_FT_TO_ST` | dynamic | none | time | pointer | `rdi` user_pointer; `rsi` user_pointer |
 | 43 | `SYS_FILE_WRITE` | static: kCapFsWrite | dynamic | filesystem | mixed | `rdi` handle; `rsi` user_pointer; `rdx` size |
 | 44 | `SYS_FILE_CREATE` | static: kCapFsWrite | none | filesystem | buffer | `rdi` user_pointer; `rsi` user_buffer; `rdx` user_pointer; `r10` size |
-| 45 | `SYS_THREAD_CREATE` | static: kCapSpawnThread | none | process | pointer | `rdi` user_pointer; `rsi` scalar |
+| 45 | `SYS_THREAD_CREATE` | static: kCapSpawnThread | none | process | pointer | `rdi` user_pointer; `rsi` scalar; `rdx` size |
 | 46 | `SYS_DEBUG_PRINT` | dynamic | none | diagnostic | pointer | `rdi` user_pointer |
 | 47 | `SYS_MEM_STATUS` | dynamic | none | system | pointer | `rdi` user_pointer |
 | 48 | `SYS_WAIT_MULTI` | dynamic | dynamic | ipc | handle | `rdi` size; `rsi` handle; `rdx` scalar; `r10` scalar |

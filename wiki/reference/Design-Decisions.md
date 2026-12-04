@@ -14917,3 +14917,38 @@ _2026-08-13_
 - **Revisit when:** Window chrome gains custom per-window button sets (e.g.
   dialog-only close box without min/max) or the taskbar moves to a
   configurable dock layout.
+
+## 074 — Win32 heap coalescing, 24-thread scaling, 3-arg `SYS_THREAD_CREATE`, and PE32 `CreateThread`
+
+- **Date:** 2026-12-03
+- **Scope:** `kernel/subsystems/win32/heap.{h,cpp}`,
+  `kernel/proc/process.{h,cpp}`, `kernel/subsystems/win32/thread_syscall.{h,cpp}`,
+  `kernel/syscall/syscall.{h,cpp}`, `abi/native_syscalls.json`,
+  `userland/libs/{kernel32,ucrtbase,msvcrt,msvcp140,ntdll,winmm,ws2_32,kernel32_32,ucrtbase_32,ntdll_32}/`
+- **Decision:**
+  1. Raise `kWin32MaxDefaultHeapPages` from `16384` (64 MiB) to `20480`
+     (80 MiB, `[0x50000000, 0x55000000)`, below `kWin32ExtraHeapArenaBase`),
+     enforce strictly ascending non-overlapping free-list links, coalesce
+     adjacent unquarantined (`!IsQuarantined`) blocks in `HeapFreeLocked`
+     and `TryGrowDefaultHeapLocked`, and perform zero-copy in-place growth
+     in `HeapReallocLocked` when an adjacent unquarantined free block
+     satisfies `needed`.
+  2. Raise `Process::kWin32ThreadCap` from `8` to `24` (`0x400..0x417`,
+     bounded below `kUserStackGuardArena`), wire `rdx` (`dwStackSize`) as
+     the 3rd argument of `SYS_THREAD_CREATE` across the kernel dispatcher,
+     IDL, and all 9 x64/i386 userland callers, and enable WoW64 PE32
+     `CreateThread` via `kPerThreadExitStub32Off` (`CS=0x3B` RX trampoline),
+     `SetupPerThreadTeb32Page`, `SetupPerThreadTls32`, `__stdcall` stack
+     framing, `EnterUserMode32`, and `kernel32_32` `GetExitCodeThread` /
+     `ExitThread` exports.
+- **Why:** Real Win32 workloads fragment a non-coalescing free list and
+  exhaust 64 MiB arenas quickly, while >8 worker threads and custom
+  `dwStackSize` reserves (including 32-bit PE32 threads) were blocked by
+  the 8-thread cap, 2-arg `SYS_THREAD_CREATE` ABI, and missing 32-bit
+  thread-exit/TEB32 scaffolding.
+- **Rules out:** Non-ascending or overlapping free-list insertions,
+  coalescing across quarantined blocks, hardcoded `0x408` thread-handle
+  ceilings in `ntdll`/`ntdll_32`, and 2-arg `SYS_THREAD_CREATE` calls
+  leaving `rdx` uninitialized.
+- **Revisit when:** Workloads require more than 24 concurrent Win32 threads
+  per process or an 80 MiB default heap arena proves insufficient.

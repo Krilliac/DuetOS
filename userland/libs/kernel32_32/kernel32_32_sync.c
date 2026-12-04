@@ -516,7 +516,7 @@ __declspec(dllexport) void __stdcall ReleaseSRWLockShared(void* lock)
 }
 
 /* ------------------------------------------------------------------
- * Threads — SYS_THREAD_CREATE 45
+ * Threads — SYS_THREAD_CREATE 45 / SYS_THREAD_EXIT_CODE 55 / SYS_EXIT 0
  * ------------------------------------------------------------------ */
 
 typedef DWORD(__stdcall* Duet32ThreadStartFn)(void*);
@@ -526,10 +526,9 @@ __declspec(dllexport) HANDLE __stdcall CreateThread(void* lpThreadAttributes, un
                                                     DWORD dwCreationFlags, DWORD* lpThreadId)
 {
     (void)lpThreadAttributes;
-    (void)dwStackSize;     /* The kernel picks the ring-3 stack size. */
     (void)dwCreationFlags; /* CREATE_SUSPENDED is not modelled; see ResumeThread. */
-    const int rv = duet_syscall2(45 /* SYS_THREAD_CREATE */, (unsigned)(unsigned long)lpStartAddress,
-                                 (unsigned)(unsigned long)lpParameter);
+    const int rv = duet_syscall3(45 /* SYS_THREAD_CREATE */, (unsigned)(unsigned long)lpStartAddress,
+                                 (unsigned)(unsigned long)lpParameter, dwStackSize);
     if (rv < 0)
     {
         if (lpThreadId != (DWORD*)0)
@@ -539,4 +538,22 @@ __declspec(dllexport) HANDLE __stdcall CreateThread(void* lpThreadAttributes, un
     if (lpThreadId != (DWORD*)0)
         *lpThreadId = (DWORD)rv;
     return (HANDLE)(unsigned long)(unsigned)rv;
+}
+
+__declspec(dllexport) BOOL __stdcall GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)
+{
+    if (lpExitCode == (DWORD*)0)
+        return 0;
+    const int rv = duet_syscall1(55 /* SYS_THREAD_EXIT_CODE */, (unsigned)(unsigned long)hThread);
+    if (rv == -1)
+        return 0;
+    *lpExitCode = (DWORD)(unsigned)rv;
+    return 1;
+}
+
+__declspec(dllexport) WIN32_NORETURN void __stdcall ExitThread(DWORD dwExitCode)
+{
+    duet_syscall1(0 /* SYS_EXIT */, dwExitCode);
+    __asm__ volatile("ud2" ::: "memory");
+    __builtin_unreachable();
 }

@@ -16,7 +16,7 @@
  * underlying type. The implementation lives entirely in userland:
  * generation-tagged KObject handles are classified by their low 12-bit tag
  * (0x201..0x23f = Mutant, 0x301..0x33f = Event, 0x501..0x53f =
- *  Semaphore), while 0x400..0x408 = Thread, 0x600..0x608 = Key,
+ *  Semaphore), while 0x400..0x417 = Thread, 0x600..0x608 = Key,
  *  0x700..0x708 low tag = Process, 0x800..0x808 = Thread (foreign),
  *  0x900..0x908 low tag = Section). Process and Section handles additionally
  *  carry a non-zero generation in bits 12..30, so they use exact opaque-
@@ -45,7 +45,7 @@ static const wchar_t16* HandleRangeToTypeName(unsigned long long handle)
         return event;
     if (opaque_kobj && low_tag > 0x500ULL && low_tag < 0x540ULL)
         return semaphore;
-    if (handle >= 0x400 && handle < 0x408)
+    if (handle >= 0x400 && handle < 0x440)
         return thread;
     if (handle >= 0x600 && handle < 0x608)
         return key;
