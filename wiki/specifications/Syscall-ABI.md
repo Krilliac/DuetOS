@@ -1282,6 +1282,7 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 229 | `SYS_GDI_SET_ROP2` |
 | 230 | `SYS_GAMEPAD_STATE` |
 | 231 | `SYS_STDIN_PEEK` |
+| 232 | `SYS_FILE_TRUNCATE` |
 <!-- /AUTO:syscall_list -->
 
 ## Native Syscall Argument / Return Reference
@@ -1537,4 +1538,5 @@ _Auto-generated coverage matrix; do not edit by hand._
 | 229 | `SYS_GDI_SET_ROP2` | `rdi` = HDC; `rsi` = `R2_*` mode (1..16) | the PREVIOUS mode (Win32 `SetROP2` semantics), 0 for an out-of-range mode; ec... |
 | 230 | `SYS_GAMEPAD_STATE` | `rdi` = slot index (0..3); `rsi` = user pointer to a `GamepadStateWire`; `rdx` = wire size, which must equal 44 exactly | 0 on success, u64(-1) on bad slot / wrong size / copy fault. A disconnected s... |
 | 231 | `SYS_STDIN_PEEK` | `rdi` = user destination buffer, or 0 for the count-only form; `rsi` = capacity in bytes (0 = count-only) | total bytes currently buffered (0 when empty), u64(-1) on a bad user pointer;... |
+| 232 | `SYS_FILE_TRUNCATE` | `rsi` = -1; `rdi` = Win32 file handle rsi = target size in bytes | — |
 <!-- /AUTO:syscall_args -->

@@ -20,22 +20,20 @@
  * APIs. No backing-frame or direct-map pointer escapes the address-space
  * mutation lock.
  *
- * v0 scope:
- *   - First-fit allocation.
- *   - NO coalescing on free. Adjacent freed blocks stay
- *     separate; fragmentation is accepted.
+ *   - First-fit allocation on an ascending VA-ordered free list.
+ *   - Adjacent prev/next unquarantined coalescing on free, trailing
+ *     unquarantined merge on default-heap growth, and zero-copy
+ *     in-place growth on realloc when the immediately following
+ *     unquarantined free block satisfies the request.
  *   - The default heap starts at kWin32HeapPages pages and can grow
  *     up to kWin32MaxDefaultHeapPages on exhaustion. Extra heaps
  *     keep their original extent.
  *   - One default heap plus bounded HeapCreate arenas (Process::kWin32ExtraHeapCap).
  *   - HeapFree(ptr) is idempotent iff ptr == 0 (Win32 contract).
- *     Double-free on a valid ptr is undefined (we leak /
- *     corrupt; same as a typical Win32 allocator in debug-off
- *     mode).
+ *     Double-free, interior, or overlapping frees fail closed.
  *
- * Future work: coalesce, multi-heap, HEAP_ZERO_MEMORY flag
- * handling (currently calloc does the zeroing itself in the
- * stub).
+ * Future work: HEAP_ZERO_MEMORY flag handling in kernel (currently
+ * calloc does the zeroing itself in the stub).
  */
 
 namespace duetos::core
@@ -70,7 +68,7 @@ inline constexpr u64 kWin32HeapAlignment = 16;
 // 7za.exe under DuetOS), removing the implicit cap.
 inline constexpr u64 kWin32HeapPages = 64;
 inline constexpr u64 kWin32DefaultHeapGrowStepPages = 64; // 256 KiB growth granularity
-inline constexpr u64 kWin32MaxDefaultHeapPages = 16384;   // 64 MiB cap below extra heap arena (0x55000000)
+inline constexpr u64 kWin32MaxDefaultHeapPages = 20480;   // 80 MiB cap [0x50000000, 0x55000000) below extra heap arena
 
 /// Stand up the per-process heap: allocate kWin32HeapPages
 /// frames, map them RW+NX at kWin32HeapVa, seed the free list
@@ -90,10 +88,10 @@ bool Win32HeapInit(duetos::core::Process* proc);
 u64 Win32HeapAlloc(duetos::core::Process* proc, u64 size);
 
 /// Free a pointer previously returned by Win32HeapAlloc.
-/// Silent on a null pointer (Win32 contract). Silent on an
-/// out-of-range pointer too — v0 does no double-free
-/// detection or arena-bounds checking beyond "VA is inside
-/// [heap_base, heap_base + heap_pages * 4096)".
+/// Silent on a null pointer (Win32 contract). Rejects out-of-range,
+/// misaligned, overlapping, or double-freed pointers fail-closed;
+/// inserts in ascending VA order and coalesces adjacent unquarantined
+/// blocks.
 void Win32HeapFree(duetos::core::Process* proc, u64 user_ptr);
 
 /// Report the payload capacity in bytes of a block previously
@@ -109,16 +107,16 @@ u64 Win32HeapSize(duetos::core::Process* proc, u64 user_ptr);
 ///   * user_ptr == 0         -> equivalent to Win32HeapAlloc(new_size).
 ///   * new_size == 0         -> frees user_ptr, returns 0.
 ///   * new_size <= existing  -> returns user_ptr unchanged.
-///   * otherwise             -> allocates a new block, copies
-///                              the old payload across, frees
-///                              the old block, returns the new
-///                              user VA (or 0 on alloc failure,
-///                              leaving user_ptr unchanged).
+///   * otherwise             -> expands in place without copying if an
+///                              unquarantined free block immediately
+///                              follows and satisfies new_size; else
+///                              allocates a new block, copies the old
+///                              payload across, frees the old block, and
+///                              returns the new user VA (or 0 on alloc
+///                              failure, leaving user_ptr unchanged).
 ///
-/// Not an in-place resizer — v0 has no coalescing and
-/// therefore cannot grow a block into an adjacent free
-/// region. The copy path walks the heap one page-chunk at a time
-/// through bounded address-space read/write transactions.
+/// The copy fallback walks the heap one page-chunk at a time through
+/// bounded address-space read/write transactions.
 u64 Win32HeapRealloc(duetos::core::Process* proc, u64 user_ptr, u64 new_size);
 
 /// HeapCreate — allocate a fresh secondary heap inside the

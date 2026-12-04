@@ -890,10 +890,13 @@ __declspec(dllexport) NTSTATUS __stdcall NtWaitForSingleObject(HANDLE h, BOOLEAN
 {
     (void)alertable;
     ULONG ms = (timeout == (const long long*)0) ? 0xFFFFFFFFu : ((*timeout == 0) ? 0u : 100u);
-    ULONG low = (ULONG)h & 0xFFFu;
+    ULONG raw = (ULONG)h;
+    ULONG low = raw & 0xFFFu;
     int nr = 33; /* SYS_EVENT_WAIT */
     if (low > 0x200u && low < 0x240u)
         nr = 26; /* SYS_MUTEX_WAIT */
+    else if (raw >= 0x400u && raw < 0x440u)
+        nr = 54; /* SYS_THREAD_WAIT */
     else if (low > 0x500u && low < 0x540u)
         nr = 53; /* SYS_SEM_WAIT */
     int rv = duet_syscall2(nr, (ULONG)h, ms);

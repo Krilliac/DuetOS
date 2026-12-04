@@ -117,6 +117,8 @@ EXPORTS
     AcquireSRWLockShared
     ReleaseSRWLockShared
     CreateThread
+    GetExitCodeThread
+    ExitThread
 
 ; --- Code page / collation (kernel32_32_nls.c) --------------------
     MultiByteToWideChar

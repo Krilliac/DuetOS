@@ -608,7 +608,7 @@ __declspec(dllexport) int _Thrd_start(DuetThrdT* thr, DuetThrdStart_t func, void
     __asm__ volatile("int $0x80"
                      : "=a"(h)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)msvcp_thrd_trampoline),
-                       "S"((long long)st)
+                       "S"((long long)st), "d"((long long)0)
                      : "memory");
     if (h < 0)
     {

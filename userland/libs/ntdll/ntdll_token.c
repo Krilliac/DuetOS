@@ -1369,18 +1369,18 @@ __declspec(dllexport) NTSTATUS NtCreateThreadEx(HANDLE* ThreadHandle, ULONG Desi
     (void)DesiredAccess;
     (void)ObjectAttributes;
     (void)ZeroBits;
-    (void)StackSize;
-    (void)MaximumStackSize;
     (void)AttributeList;
     if (hProcess != (HANDLE)-1)
         return NTSTATUS_NOT_IMPLEMENTED;
     if (CreateFlags != 0)
         return NTSTATUS_NOT_IMPLEMENTED;
+    const SIZE_T requested_stack = (MaximumStackSize != 0) ? MaximumStackSize : StackSize;
     long long handle;
-    /* SYS_THREAD_CREATE = 45. Args: rdi = start RIP, rsi = param. */
+    /* SYS_THREAD_CREATE = 45. Args: rdi = start RIP, rsi = param, rdx = stack reserve bytes. */
     __asm__ volatile("int $0x80"
                      : "=a"(handle)
-                     : "a"((long long)45), "D"((long long)StartRoutine), "S"((long long)Argument)
+                     : "a"((long long)45), "D"((long long)StartRoutine), "S"((long long)Argument),
+                       "d"((long long)requested_stack)
                      : "memory");
     if (handle < 0)
         return NTSTATUS_NO_MEMORY;

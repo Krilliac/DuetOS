@@ -152,13 +152,14 @@ performs the authoritative cap check.
 | 3 | `kCapFsRead` |
 | 4 | `kCapFsWrite` |
 | 5 | `kCapInput` |
-| 6 | `kCapNet` |
-| 7 | `kCapNetAdmin` |
-| 8 | `kCapPowerTune` |
-| 9 | `kCapSchedPriority` |
-| 10 | `kCapSerialConsole` |
-| 11 | `kCapServiceControl` |
-| 12 | `kCapSpawnThread` |
+| 6 | `kCapJitCode` |
+| 7 | `kCapNet` |
+| 8 | `kCapNetAdmin` |
+| 9 | `kCapPowerTune` |
+| 10 | `kCapSchedPriority` |
+| 11 | `kCapSerialConsole` |
+| 12 | `kCapServiceControl` |
+| 13 | `kCapSpawnThread` |
 <!-- /AUTO:cap_list -->
 
 _The capability inventory above is auto-synced by

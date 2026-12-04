@@ -1662,11 +1662,16 @@
         {
           "register": "rsi",
           "kind": "scalar",
-          "description": "user-mode parameter (passed as RCX on thread entry per Win32 x64 calling convention)"
+          "description": "user-mode parameter (passed as RCX on x64 or [esp+4] on i386 PE32 __stdcall entry)"
+        },
+        {
+          "register": "rdx",
+          "kind": "size",
+          "description": "requested stack reserve in bytes (0 = default 64 KiB; clamped to [64 KiB, 4 MiB])"
         }
       ],
-      "returns": "a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i",
-      "summary": "SYS_THREAD_CREATE: rdi = user-mode start VA (thread proc), rsi = user-mode parameter (passed as RCX on thread entry per Win32 x64 calling convention). Spawns a new Task sharing the caller's Process + AddressSpace + cap set; allocates kV0ThreadStackPages of user stack at the process's `thread_stack_cursor` and bumps it.  Returns a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i.e. 0x400..0x407)"
+      "returns": "a Win32 pseudo-handle (kWin32ThreadBase + slot_idx, i.e. 0x400..0x417) on success, u64(-1) on failure",
+      "summary": "SYS_THREAD_CREATE: rdi = user-mode start VA (thread proc), rsi = user-mode parameter (RCX on x64 / [esp+4] on i386 PE32), rdx = requested stack reserve in bytes (0 = default 64 KiB; clamped to [64 KiB, 4 MiB]). Spawns a new Task sharing the caller's Process + AddressSpace + cap set with a guarded demand-grown stack and private TEB/TLS. Returns a Win32 pseudo-handle (0x400..0x417)."
     },
     {
       "number": 46,
@@ -1998,7 +2003,7 @@
         {
           "register": "rdi",
           "kind": "handle",
-          "description": "thread handle (0x400"
+          "description": "thread handle (0x400..0x417)"
         },
         {
           "register": "rsi",
@@ -2007,7 +2012,7 @@
         }
       ],
       "returns": "Legacy documentation does not state the return contract.",
-      "summary": "SYS_THREAD_WAIT: rdi = thread handle (0x400..0x407), rsi = timeout_ms. Polls exit_code until != STILL_ACTIVE. Dispatched by the thread range in WaitForSingleObject v4."
+      "summary": "SYS_THREAD_WAIT: rdi = thread handle (0x400..0x417), rsi = timeout_ms. Blocks on the per-slot wait queue until exited. Dispatched by the thread range in WaitForSingleObject v4."
     },
     {
       "number": 55,
@@ -2037,11 +2042,11 @@
         {
           "register": "rdi",
           "kind": "handle",
-          "description": "thread handle (0x400"
+          "description": "thread handle (0x400..0x417)"
         }
       ],
       "returns": "the recorded exit code (u32) as u64, or 0x103 (STILL_ACTIVE) if the thread is still running",
-      "summary": "SYS_THREAD_EXIT_CODE: rdi = thread handle (0x400..0x407). Returns the recorded exit code (u32) as u64, or 0x103 (STILL_ACTIVE) if the thread is still running. Returns u64(-1) on bad handle. The kernel writes this slot from SYS_EXIT when a Win32 thread task dies. Backs Win32 GetExitCodeThread."
+      "summary": "SYS_THREAD_EXIT_CODE: rdi = thread handle (0x400..0x417). Returns the recorded exit code (u32) as u64, or 0x103 (STILL_ACTIVE) if the thread is still running. Returns u64(-1) on bad handle. The kernel writes this slot from SYS_EXIT when a Win32 thread task dies. Backs Win32 GetExitCodeThread."
     },
     {
       "number": 56,

@@ -2270,3 +2270,13 @@ if(NOT MSVC)
     )
     target_link_libraries(test_fat32_lfn_mkdir PRIVATE Threads::Threads)
 endif()
+
+# Win32 per-process heap allocator (kernel/subsystems/win32/heap.{h,cpp}):
+# 80 MiB default-heap cap, strictly ascending free-list insertion, prev/next/
+# 3-way unquarantined coalescing, fail-closed double-free/overlap/cycle checks,
+# trailing free-block merge + rollback on growth, and zero-copy in-place realloc.
+add_host_test(win32_heap_coalesce)
+target_sources(
+    test_win32_heap_coalesce
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/subsystems/win32/heap.cpp"
+)

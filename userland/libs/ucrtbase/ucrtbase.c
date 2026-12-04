@@ -199,7 +199,7 @@ __declspec(dllexport) int _configthreadlocale(int per_thread)
  * Both wrap SYS_THREAD_CREATE (syscall 45) which spawns a new Task
  * sharing the caller's Process / AddressSpace / cap set. The kernel
  * returns a Win32 pseudo-handle (kWin32ThreadBase + slot, i.e.
- * 0x400..0x407) on success or a negative errno on failure
+ * 0x400..0x417) on success or a negative errno on failure
  * (cap denied, slot-table full, etc.). _beginthread's "auto-close" semantic is
  * a no-op here because the kernel reclaims slots on thread exit
  * regardless of CloseHandle calls.
@@ -211,36 +211,36 @@ __declspec(dllexport) int _configthreadlocale(int per_thread)
  * The kernel doesn't care about the start function's return type
  * (a thread that returns from its entry function lands in the
  * kernel-side teardown either way), so both signatures route to
- * the same syscall. stack_size is ignored — the kernel uses a
- * fixed kV0ThreadStackPages allocation per thread.
+ * the same syscall. stack_size is forwarded in rdx (0 = default
+ * 64 KiB; clamped to [64 KiB, 4 MiB]).
  *
  * SYS_THREAD_CREATE = 45 takes:
  *   rdi = user-mode start VA
  *   rsi = user-mode arg
+ *   rdx = requested stack reserve in bytes
  * and returns the handle in rax.
  * ------------------------------------------------------------------ */
 
 typedef unsigned long long uintptr_t;
 
-static inline long long ucrt_thread_create(void* start, void* arg)
+static inline long long ucrt_thread_create(void* start, void* arg, unsigned stack_size)
 {
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
                      : "a"((long long)45) /* SYS_THREAD_CREATE */, "D"((long long)(unsigned long long)start),
-                       "S"((long long)(unsigned long long)arg)
+                       "S"((long long)(unsigned long long)arg), "d"((long long)(unsigned long long)stack_size)
                      : "memory");
     return rv;
 }
 
 __declspec(dllexport) uintptr_t _beginthread(void (*start)(void*), unsigned stack_size, void* arg)
 {
-    (void)stack_size;
     if (start == 0)
     {
         return (uintptr_t)-1L;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg);
+    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
     return handle < 0 ? (uintptr_t)-1L : (uintptr_t)handle;
 }
 
@@ -248,13 +248,12 @@ __declspec(dllexport) uintptr_t _beginthreadex(void* security, unsigned stack_si
                                                unsigned initflag, unsigned* thrdaddr)
 {
     (void)security;
-    (void)stack_size;
     (void)initflag;
     if (start == 0)
     {
         return 0;
     }
-    const long long handle = ucrt_thread_create((void*)start, arg);
+    const long long handle = ucrt_thread_create((void*)start, arg, stack_size);
     if (handle < 0)
     {
         if (thrdaddr != 0)

@@ -1777,6 +1777,21 @@ is unsigned, while the Node has Secure Boot enabled. No internal disk was
 partitioned and no reboot is safe until an operator deliberately permits the
 unsigned test loader or a reviewed signing chain lands.
 
+### 2026-12-03 — Win32 heap coalescing, 24-thread scaling, and PE32 `CreateThread`
+
+Win32 memory and threading scaled past their early v0 limits in a paired slice.
+On the heap side, `kernel/subsystems/win32/heap.{h,cpp}` raised the default
+heap cap from 64 MiB to 80 MiB (`kWin32MaxDefaultHeapPages = 20480`), enforced
+strictly ascending non-overlapping free-list invariants, added bidirectional
+coalescing of unquarantined blocks in `HeapFreeLocked` and
+`TryGrowDefaultHeapLocked`, and added zero-copy in-place growth in
+`HeapReallocLocked`. On the threading side, `Process::kWin32ThreadCap` rose from
+8 to 24, `SYS_THREAD_CREATE` gained its 3rd argument (`dwStackSize` in `rdx`)
+across the kernel, IDL, and all x64/i386 DLL callers, and WoW64 PE32
+`CreateThread` went live with a per-thread `CS=0x3B` exit trampoline,
+`TEB32` (`fs:[0]`), 32-bit TLS slots, and `kernel32_32` `GetExitCodeThread` /
+`ExitThread` exports.
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

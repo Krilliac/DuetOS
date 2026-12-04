@@ -177,6 +177,63 @@ void test_msvcrt32_stdio_helpers()
     EXPECT_EQ(msvcrt32_resolve_seek(0x7FFFFFFFLL, 1, 1, &out_off, &out_whence), 0);
 }
 
+void test_pe32_thread_abi_contracts()
+{
+    /* 24-thread handle band [0x400, 0x418) stays within the 0x40-wide userland
+     * WaitForSingleObject band and strictly below kWin32SemaphoreBase (0x500). */
+    constexpr std::uint64_t kThreadBase = 0x400ULL;
+    constexpr std::uint64_t kThreadCap = 24ULL;
+    EXPECT_EQ(kThreadBase + kThreadCap, 0x418ULL);
+    EXPECT_TRUE(kThreadBase + kThreadCap <= 0x440ULL);
+    EXPECT_TRUE(kThreadBase + kThreadCap < 0x500ULL);
+
+    /* Per-thread TEB/TLS/exit-stub arena: 24 * 5 MiB = 120 MiB in low 2 GiB
+     * so every TEB32, TLS array, and RX exit stub VA fits losslessly in u32. */
+    constexpr std::uint64_t kTlsBase = 0x74000000ULL;
+    constexpr std::uint64_t kTlsStride = 0x500000ULL;
+    constexpr std::uint64_t kExitStubOff = 0x03000ULL;
+    constexpr std::uint64_t kTlsBlkOff = 0x10000ULL;
+    const std::uint64_t arena_end = kTlsBase + kThreadCap * kTlsStride;
+    EXPECT_EQ(arena_end, 0x7B800000ULL);
+    EXPECT_TRUE(arena_end < 0x7BFE0000ULL);
+    EXPECT_TRUE(arena_end < 0x80000000ULL);
+    EXPECT_TRUE(kExitStubOff + 0x1000ULL <= kTlsBlkOff);
+
+    /* Compat TEB32 layout (fs-relative 32-bit offsets). */
+    constexpr std::uint32_t kTeb32ExceptionList = 0x00u;
+    constexpr std::uint32_t kTeb32StackBase = 0x04u;
+    constexpr std::uint32_t kTeb32StackLimit = 0x08u;
+    constexpr std::uint32_t kTeb32Self = 0x18u;
+    constexpr std::uint32_t kTeb32Pid = 0x20u;
+    constexpr std::uint32_t kTeb32Tid = 0x24u;
+    constexpr std::uint32_t kTeb32TlsArr = 0x2Cu;
+    constexpr std::uint32_t kTeb32Peb = 0x30u;
+    EXPECT_TRUE(kTeb32ExceptionList + 4u <= kTeb32StackBase);
+    EXPECT_TRUE(kTeb32StackBase + 4u <= kTeb32StackLimit);
+    EXPECT_TRUE(kTeb32StackLimit + 4u <= kTeb32Self);
+    EXPECT_TRUE(kTeb32Self + 4u <= kTeb32Pid);
+    EXPECT_TRUE(kTeb32Pid + 4u <= kTeb32Tid);
+    EXPECT_TRUE(kTeb32Tid + 4u <= kTeb32TlsArr);
+    EXPECT_TRUE(kTeb32TlsArr + 4u <= kTeb32Peb);
+
+    /* 32-bit RX exit stub: mov ebx, eax; xor eax, eax; int 0x80; ud2. */
+    constexpr std::uint8_t kExitStub32[] = {0x89u, 0xC3u, 0x31u, 0xC0u, 0xCDu, 0x80u, 0x0Fu, 0x0Bu};
+    EXPECT_EQ(sizeof(kExitStub32), 8u);
+    EXPECT_EQ(kExitStub32[0], 0x89u);
+    EXPECT_EQ(kExitStub32[1], 0xC3u);
+    EXPECT_EQ(kExitStub32[4], 0xCDu);
+    EXPECT_EQ(kExitStub32[5], 0x80u);
+
+    /* i386 __stdcall initial stack frame: [esp+0]=exit_stub, [esp+4]=param,
+     * with esp % 16 == 12 so [esp+4] is 16-byte aligned at callee entry. */
+    constexpr std::uint32_t kStackTop = 0x68048000u;
+    constexpr std::uint32_t kPe32StackReserve = 0x14u;
+    const std::uint32_t initial_esp = kStackTop - kPe32StackReserve;
+    EXPECT_EQ(initial_esp % 16u, 12u);
+    EXPECT_EQ((initial_esp + 4u) % 16u, 0u);
+    EXPECT_TRUE(initial_esp + 8u <= kStackTop);
+}
+
 } // namespace
 
 int main()
@@ -185,5 +242,6 @@ int main()
     test_handle_tag_separation();
     test_dib_geometry_and_headers();
     test_msvcrt32_stdio_helpers();
+    test_pe32_thread_abi_contracts();
     return duetos_host_test::finish_main("pe32_surface_abi");
 }

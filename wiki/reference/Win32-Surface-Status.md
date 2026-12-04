@@ -541,7 +541,12 @@ syscall routing shows up immediately.
 - `FormatMessageA` supports `FORMAT_MESSAGE_ALLOCATE_BUFFER` for system messages
   and returns the allocated string through the caller’s pointer.
 - `HeapReAlloc` with `HEAP_ZERO_MEMORY` clears the tail from the old heap size to
-  the requested size after successful growth.
+  the requested size after successful growth; when an immediately following
+  unquarantined free block satisfies the new size, `HeapReAlloc` grows in place
+  without copying. `HeapFree` inserts in strictly ascending VA order and
+  coalesces adjacent unquarantined blocks (and `TryGrowDefaultHeapLocked` merges
+  into a trailing unquarantined free block) within the 80 MiB default heap cap
+  (`kWin32MaxDefaultHeapPages = 20480`).
 
 - `GetFileInformationByHandleEx` — `FileStandardInfo` (sizes from
   the real `GetFileSizeEx`) and `FileBasicInfo`. Every other
@@ -3775,7 +3780,10 @@ implementations:
     `LocalAlloc` / `LocalFree`; the mutex / event / semaphore /
     wait set; real recursive `CRITICAL_SECTION` and `SRWLOCK`
     primitives (previously `Enter`/`LeaveCriticalSection` were
-    no-ops); `CreateThread`; `MultiByteToWideChar` /
+    no-ops); `CreateThread` (real WoW64 32-bit thread spawn via 3-arg
+    `SYS_THREAD_CREATE` with `dwStackSize`, `TEB32` at `fs:[0]`, 32-bit TLS
+    slots, and `kPerThreadExitStub32Off` natural-return stub), `ExitThread`,
+    and `GetExitCodeThread`; `MultiByteToWideChar` /
     `WideCharToMultiByte` / `CompareStringW`; `FindClose`;
     `GetModuleHandleEx{A,W}` / `GetModuleFileNameW` /
     `LoadLibraryEx{A,W}` / `OutputDebugStringW`.

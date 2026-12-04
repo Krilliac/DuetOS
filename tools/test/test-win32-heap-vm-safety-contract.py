@@ -112,6 +112,7 @@ class Win32HeapVmSafetyContractTests(unittest.TestCase):
         cls.heap_header = read("kernel/subsystems/win32/heap.h")
         cls.process_header = read("kernel/proc/process.h")
         cls.process = read("kernel/proc/process.cpp")
+        cls.host_cmake = read("tests/host/CMakeLists.txt")
 
     def test_no_unpinned_frame_or_direct_map_access_remains(self) -> None:
         source = code_only(self.heap)
@@ -228,6 +229,52 @@ class Win32HeapVmSafetyContractTests(unittest.TestCase):
         self.assertLess(write, init.index("proc->heap_free_head = kWin32HeapVa"))
         create = code_only(function_body(self.heap, "Win32HeapExCreate"))
         self.assertLess(create.index("WriteHeapU64(proc, base_va"), create.index("row.in_use = true"))
+
+    def test_80mib_arena_cap_sits_below_extra_heap_arena(self) -> None:
+        header = code_only(self.heap_header)
+        self.assertIn("kWin32MaxDefaultHeapPages = 20480", header)
+        self.assertIn("kWin32HeapVa + kWin32MaxDefaultHeapPages * duetos::mm::kPageSize <=", code_only(self.heap))
+        self.assertIn("kWin32ExtraHeapArenaBase", code_only(self.heap))
+
+    def test_ascending_coalesce_quarantine_and_inplace_realloc_contracts(self) -> None:
+        node_check = code_only(function_body(self.heap, "ReadAndValidateFreeNodeLocked"))
+        self.assertIn("IsHeaderVaInHeap", node_check)
+        self.assertIn("node_size < kMinBlockSize", node_check)
+        self.assertIn("node_size > heap_end - node_va", node_check)
+        self.assertIn("!IsHeapAligned(node_size)", node_check)
+        self.assertIn("IsFreeLinkInHeap", node_check)
+        self.assertRegex(node_check, r"node_next\s*<=\s*node_va\s*\|\|\s*node_next\s*-\s*node_va\s*<\s*node_size")
+
+        alloc = code_only(function_body(self.heap, "HeapAllocLocked"))
+        self.assertRegex(alloc, r"block_next\s*<=\s*cur\s*\|\|\s*block_next\s*-\s*cur\s*<\s*block_size")
+
+        freeing = code_only(function_body(self.heap, "HeapFreeLocked"))
+        self.assertIn("max_hops", freeing)
+        self.assertRegex(freeing, r"hop\s*<\s*max_hops")
+        self.assertIn("ReadAndValidateFreeNodeLocked", freeing)
+        self.assertIn("!duetos::subsystems::win32::custom::IsQuarantined(proc, prev + kHeaderSize)", freeing)
+        self.assertIn("!duetos::subsystems::win32::custom::IsQuarantined(proc, next + kHeaderSize)", freeing)
+
+        sizing = code_only(function_body(self.heap, "HeapSizeLocked"))
+        self.assertIn("max_hops", sizing)
+        self.assertRegex(sizing, r"hop\s*<\s*max_hops")
+        self.assertIn("ReadAndValidateFreeNodeLocked", sizing)
+
+        growth = code_only(function_body(self.heap, "TryGrowDefaultHeapLocked"))
+        self.assertIn("max_hops", growth)
+        self.assertRegex(growth, r"hop\s*<\s*max_hops")
+        self.assertIn("ReadAndValidateFreeNodeLocked", growth)
+        self.assertIn("!duetos::subsystems::win32::custom::IsQuarantined(proc, last_free + kHeaderSize)", growth)
+
+        realloc = code_only(function_body(self.heap, "HeapReallocLocked"))
+        self.assertIn("max_hops", realloc)
+        self.assertRegex(realloc, r"hop\s*<\s*max_hops")
+        self.assertIn("ReadAndValidateFreeNodeLocked", realloc)
+        self.assertIn("!duetos::subsystems::win32::custom::IsQuarantined(proc, adj_va + kHeaderSize)", realloc)
+
+    def test_host_coalesce_suite_registered(self) -> None:
+        self.assertIn("add_host_test(win32_heap_coalesce)", self.host_cmake)
+        self.assertIn("kernel/subsystems/win32/heap.cpp", self.host_cmake)
 
 
 if __name__ == "__main__":

@@ -2199,9 +2199,8 @@ __declspec(dllexport) unsigned _beginthreadex(void* sec, unsigned stack_sz, unsi
                                               void* arg, unsigned flags, unsigned* tid)
 {
     (void)sec;
-    (void)stack_sz;
     (void)flags;
-    int h = duet_syscall2(45 /* SYS_THREAD_CREATE */, (ULONG)start, (ULONG)arg);
+    int h = duet_syscall3(45 /* SYS_THREAD_CREATE */, (ULONG)start, (ULONG)arg, stack_sz);
     if (tid)
         *tid = h > 0 ? (unsigned)h : 0u;
     return h > 0 ? (unsigned)h : 0u;
