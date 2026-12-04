@@ -248,20 +248,23 @@ __declspec(dllexport) void __std_type_info_destroy_list(void* root)
  * common scalar / single-cross case is correct); ESTypeList /
  * exception-spec.
  *
- * STUB: rethrow. A bare `throw;` compiles to
- * _CxxThrowException(NULL, NULL), and this personality has no
- * record of which exception the running catch is handling, so the
- * re-raise carries a NULL ThrowInfo, matches nothing, and the
- * process dies on the unhandled path. Supplying the in-flight
- * object is the easy half; the hard half is that the re-raise's
- * frame walk arrives back at the SAME function whose ControlPc is
- * still inside the inner try, so the search re-selects the catch it
- * just came from. MSVC resolves that with the tryblock the catch
- * funclet belongs to; wiring it needs the funclet-to-tryblock link
- * threaded through the dispatch, not just a saved object.
+ * Rethrow + throw-from-catch: a bare `throw;` compiles to
+ * _CxxThrowException(NULL, NULL). Every catch funclet runs with a
+ * per-thread ACTIVE-CATCH record pushed (cxx_invoke_catch), so the
+ * rethrow re-raises the record's in-flight object/ThrowInfo, and both
+ * personalities consult the records (cxx_rethrow.h) to (1) skip the
+ * frames the entering dispatch already unwound, (2) evaluate the
+ * catch's continuation frame at the catch's base state so only try
+ * blocks ENCLOSING the catch are eligible — the funclet-to-tryblock
+ * link the 2026-07-28 attempt lacked — and (3) treat the running
+ * funclet frame as its parent frame restricted to try blocks nested
+ * in the catch body. That covers same-function nested rethrow,
+ * cross-function rethrow (with the inner frame's destructors), and a
+ * NEW exception thrown from inside a catch body.
  * ------------------------------------------------------------------ */
 
 #include "../common/pe_unwind_bounds.h"
+#include "cxx_rethrow.h"
 #include "fh4_decode.h"
 
 #define CXX_EXCEPTION 0xE06D7363u
@@ -396,8 +399,9 @@ extern void __attribute__((ms_abi)) RtlUnwindEx(void* TargetFrame, void* TargetI
 extern long __attribute__((ms_abi)) NtRaiseException(void* Rec, void* Ctx, int FirstChance);
 extern void* __attribute__((ms_abi)) RtlLookupFunctionEntry(u64_ Pc, u64_* ImageBase, void* Hist);
 
-/* Canonical Windows x64 CONTEXT offset, shared with cxx_throw.S,
+/* Canonical Windows x64 CONTEXT offsets, shared with cxx_throw.S,
  * ntdll/seh_trampolines.S, and kernel seh_dispatch.cpp. */
+#define CXX_CONTEXT_RSP_OFF 0x98u
 #define CXX_CONTEXT_RIP_OFF 0xF8u
 
 static int cxx_streq(const char* a, const char* b)
@@ -466,10 +470,15 @@ static void cxx_local_unwind(u64_ image_base, const cxx_function_descr* d, u64_ 
      * whatever it releases, and an unwind that never returns to
      * RtlUnwindEx. A well-formed chain visits each state at most once, so
      * unwind_count iterations is a sufficient bound; matches the bounded
-     * frame walks in ntdll_dispatch.c. */
+     * frame walks in ntdll_dispatch.c.
+     *
+     * Stop at OR BELOW `target`: a well-formed chain strictly decreases,
+     * so `<=` equals `==` for it, and a catch-funclet frame unwinding to
+     * its catch base (cxr_unwind_floor) can never run past that base
+     * into states its continuation frame owns. */
     for (int steps = 0; steps < d->unwind_count; ++steps)
     {
-        if (cur == target || cur < 0 || cur >= d->unwind_count)
+        if (cur <= target || cur < 0 || cur >= d->unwind_count)
             break;
         const int next = um[cur].prev_state;
         if (um[cur].action != 0)
@@ -611,12 +620,109 @@ static void* cxx_exec_catch_funclet(u64_ image_base, u64_ frame, i32_ handler_rv
     return cont;
 }
 
+/* ------------------------------------------------------------------
+ * Active-catch records (model + rules: cxx_rethrow.h).
+ * ------------------------------------------------------------------ */
+
+static CxrTable g_cxx_active_catches;
+
+static u64_ cxx_current_tid(void)
+{
+    long long rv;
+    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)1) /* SYS_GETPID = scheduler task id */ : "memory");
+    return (rv > 0) ? (u64_)rv : 0u;
+}
+
+/* Fail closed: an active catch we cannot record would let a later
+ * throw from its body re-select the same catch forever. */
+static SEH_NORETURN void cxx_eh_fatal(void)
+{
+    __asm__ volatile("int $0x80" : : "a"((long long)0), "D"((long long)3) : "memory");
+    DUET_USER_TRAP_UNREACHABLE();
+}
+
+/* The calling thread's slot. Without `create` the common no-catch-
+ * running case costs one atomic load, not a syscall per frame. */
+static CxrThreadSlot* cxx_thread_slot(int create)
+{
+    if (!create && cxr_table_live(&g_cxx_active_catches) == 0u)
+        return (CxrThreadSlot*)0;
+    return cxr_slot_find(&g_cxx_active_catches, cxx_current_tid(), create);
+}
+
+static void cxx_classify_frame(u64_ frame, const CXX_DISPATCHER_CONTEXT* disp, CxrFrameView* view)
+{
+    const u32_ begin_rva = (disp->FunctionEntry != (void*)0) ? *(const u32_*)disp->FunctionEntry : 0u;
+    cxr_classify(cxx_thread_slot(0), frame, disp->ImageBase, begin_rva, view);
+}
+
+/* Pass 2 has finished its work at the non-dead frame `frame` (crossed
+ * or about to become the catch target): retire the catches it ends. */
+static void cxx_retire_catches_below(u64_ frame)
+{
+    CxrThreadSlot* slot = cxx_thread_slot(0);
+    if (slot == (CxrThreadSlot*)0)
+        return;
+    cxr_pop_below(slot, frame);
+    cxr_slot_release_if_empty(&g_cxx_active_catches, slot);
+}
+
+/* Enter a selected catch at its TARGET_UNWIND: retire the catches this
+ * transfer ends, record the new one for the funclet's lifetime, run it,
+ * drop the record when it returns normally. noinline: invoke_sp is
+ * THIS frame, which sits between every frame the entering dispatch
+ * unwound (above) and the funclet + whatever its body raises (below). */
+static __attribute__((noinline)) void* cxx_invoke_catch(u64_ image_base, u64_ target_frame, u64_ data_frame,
+                                                        i32_ handler_rva, i32_ try_low, i32_ try_high, i32_ catch_high,
+                                                        u32_ is_fh4, const CXX_EXCEPTION_RECORD* rec,
+                                                        CXX_DISPATCHER_CONTEXT* disp)
+{
+    CxrThreadSlot* slot = cxx_thread_slot(1);
+    if (slot == (CxrThreadSlot*)0)
+        cxx_eh_fatal();
+    cxr_pop_below(slot, target_frame);
+
+    CxrActiveCatch r;
+    r.object = rec->ExceptionInformation[1];
+    r.throw_info = rec->ExceptionInformation[2];
+    r.throw_base = rec->ExceptionInformation[3];
+    r.target_frame = target_frame;
+    r.parent_frame = data_frame;
+    r.invoke_sp = (u64_)__builtin_frame_address(0);
+    r.image_base = image_base;
+    r.handler_rva = (u32_)handler_rva;
+    r.try_low = try_low;
+    r.try_high = try_high;
+    r.catch_high = catch_high;
+    r.is_fh4 = is_fh4;
+    const int idx = cxr_push(slot, &r);
+    if (idx < 0)
+        cxx_eh_fatal();
+
+    void* cont = cxx_exec_catch_funclet(image_base, data_frame, handler_rva, disp);
+
+    cxr_pop_to(slot, idx);
+    cxr_slot_release_if_empty(&g_cxx_active_catches, slot);
+    return cont;
+}
+
 static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec, u64_ frame, void* ctx,
                                                       CXX_DISPATCHER_CONTEXT* disp)
 {
     const u64_ image_base = disp->ImageBase;
     const cxx_function_descr* d = (const cxx_function_descr*)(image_base + *(u32_*)disp->HandlerData);
-    const int cur_state = cxx_state_from_ip(image_base, d, disp->ControlPc);
+
+    /* Active-catch view (cxx_rethrow.h): a frame the dispatch that
+     * entered a running catch already unwound is skipped outright; a
+     * running catch's continuation frame is evaluated at that catch's
+     * base state; the running funclet itself acts for its parent frame
+     * restricted to try blocks nested in the catch body. */
+    CxrFrameView view;
+    cxx_classify_frame(frame, disp, &view);
+    if (view.dead)
+        return ExceptionContinueSearch;
+    const int cur_state = cxr_effective_state(&view, cxx_state_from_ip(image_base, d, disp->ControlPc));
+    const u64_ data_frame = cxr_data_frame(&view, frame);
 
     const int is_unwinding = (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) != 0;
     const int is_target_unwind = (rec->ExceptionFlags & EH_TARGET_UNWIND) != 0;
@@ -625,7 +731,8 @@ static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec,
         /* Pass 2, crossed frame: run every cleanup before the
          * selected catch body is entered at the target frame. */
         if (d->unwind_count != 0)
-            cxx_local_unwind(image_base, d, frame, cur_state, -1);
+            cxx_local_unwind(image_base, d, data_frame, cur_state, cxr_unwind_floor(&view));
+        cxx_retire_catches_below(frame);
         return ExceptionContinueSearch;
     }
 
@@ -641,7 +748,7 @@ static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec,
 
     for (int t = 0; t < d->tryblock_count; ++t)
     {
-        if (cur_state < tb[t].start_level || cur_state > tb[t].end_level)
+        if (!cxr_try_covers(&view, cur_state, tb[t].start_level, tb[t].end_level, tb[t].catch_level))
             continue;
         const catchblock_info* cbs = (const catchblock_info*)(image_base + (u32_)tb[t].catchblock);
         for (int c = 0; c < tb[t].catchblock_count; ++c)
@@ -662,13 +769,14 @@ static long __attribute__((ms_abi)) cxx_frame_handler(CXX_EXCEPTION_RECORD* rec,
 
             /* Found the handler. Binding kind comes from HandlerType
              * adjectives, not CatchableType properties. */
-            cxx_bind_catch_object(frame, cb, ct, thrown_obj);
+            cxx_bind_catch_object(data_frame, cb, ct, thrown_obj);
 
             /* Crossed frames are already unwound. Unwind the target
              * frame down to the selected try, then enter the catch. */
-            cxx_local_unwind(image_base, d, frame, cur_state, tb[t].start_level - 1);
+            cxx_local_unwind(image_base, d, data_frame, cur_state, tb[t].start_level - 1);
 
-            void* cont = cxx_exec_catch_funclet(image_base, frame, cb->handler, disp);
+            void* cont = cxx_invoke_catch(image_base, frame, data_frame, cb->handler, tb[t].start_level,
+                                          tb[t].end_level, tb[t].catch_level, 0u, rec, disp);
 
             /* Hand the catch continuation back to RtlUnwindEx. It
              * owns the final restore from the now-fully-unwound
@@ -761,8 +869,18 @@ static long __attribute__((ms_abi)) cxx_frame_handler4(CXX_EXCEPTION_RECORD* rec
     if (!fh4_parse_func_info((const fh4_u8*)(image_base + func_info_rva), fi_avail, &fi, (fh4_u32*)0))
         return ExceptionContinueSearch;
 
+    /* Active-catch view — same three rules as cxx_frame_handler. */
+    CxrFrameView view;
+    cxx_classify_frame(frame, disp, &view);
+    if (view.dead)
+        return ExceptionContinueSearch;
+
     u64_ effective_frame = frame;
-    if ((fi.header & FH4_FUNC_IS_CATCH) != 0u)
+    if (view.is_funclet)
+    {
+        effective_frame = cxr_data_frame(&view, frame);
+    }
+    else if ((fi.header & FH4_FUNC_IS_CATCH) != 0u)
     {
         if (frame == 0u)
             return ExceptionContinueSearch;
@@ -794,13 +912,15 @@ static long __attribute__((ms_abi)) cxx_frame_handler4(CXX_EXCEPTION_RECORD* rec
                                control_pc_rva, &cur_state))
             return ExceptionContinueSearch;
     }
+    cur_state = cxr_effective_state(&view, cur_state);
 
     const int is_unwinding = (rec->ExceptionFlags & (EH_UNWINDING | EH_EXIT_UNWIND)) != 0;
     const int is_target_unwind = (rec->ExceptionFlags & EH_TARGET_UNWIND) != 0;
     if (is_unwinding && !is_target_unwind)
     {
         if ((fi.header & FH4_FUNC_UNWIND_MAP) != 0u)
-            cxx_local_unwind4(&pe, image_base, fi.disp_unwind_map, effective_frame, cur_state, -1);
+            cxx_local_unwind4(&pe, image_base, fi.disp_unwind_map, effective_frame, cur_state, cxr_unwind_floor(&view));
+        cxx_retire_catches_below(frame);
         return ExceptionContinueSearch;
     }
 
@@ -824,7 +944,7 @@ static long __attribute__((ms_abi)) cxx_frame_handler4(CXX_EXCEPTION_RECORD* rec
         Fh4TryBlockEntry tb;
         if (!fh4_try_block_next(&tb_cur, &tb))
             return ExceptionContinueSearch;
-        if (cur_state < (fh4_i32)tb.try_low || cur_state > (fh4_i32)tb.try_high)
+        if (!cxr_try_covers(&view, cur_state, (fh4_i32)tb.try_low, (fh4_i32)tb.try_high, (fh4_i32)tb.catch_high))
             continue;
         if (tb.disp_handler_array <= 0)
             continue;
@@ -867,7 +987,8 @@ static long __attribute__((ms_abi)) cxx_frame_handler4(CXX_EXCEPTION_RECORD* rec
             if ((fi.header & FH4_FUNC_UNWIND_MAP) != 0u)
                 cxx_local_unwind4(&pe, image_base, fi.disp_unwind_map, effective_frame, cur_state, (fh4_i32)tb.try_low);
 
-            void* cont = cxx_exec_catch_funclet(image_base, effective_frame, h.disp_of_handler, disp);
+            void* cont = cxx_invoke_catch(image_base, frame, effective_frame, h.disp_of_handler, (i32_)tb.try_low,
+                                          (i32_)tb.try_high, (i32_)tb.catch_high, 1u, rec, disp);
             const u64_ cont_val = (u64_)cont;
             if (h.cont_count > 0u && cont_val < (u64_)h.cont_count)
             {
@@ -906,15 +1027,46 @@ __declspec(dllexport) long __attribute__((ms_abi)) __CxxFrameHandler4(void* Exce
  * CONTEXT before any compiler prologue can perturb register state,
  * then calls this core.  The core remains externally visible only
  * for that assembly reference; _CxxThrowException is the DLL export. */
+__declspec(dllexport) SEH_NORETURN void __std_terminate(void);
+
 SEH_NORETURN void __attribute__((ms_abi)) _CxxThrowExceptionImpl(void* object, const void* throwInfo,
                                                                  unsigned char* caller_context)
 {
+    /* Prune any active-catch record whose funclet invocation lies at
+     * or below the throwing frame's RSP (e.g. a catch body escaped via
+     * longjmp). Otherwise a subsequent bare `throw;` would re-raise
+     * the abandoned exception and Pass 1 could mark live frames dead. */
+    const u64_ caller_rsp = *(const u64_*)(caller_context + CXX_CONTEXT_RSP_OFF);
+    CxrThreadSlot* active_slot = cxx_thread_slot(0);
+    if (active_slot != (CxrThreadSlot*)0)
+    {
+        cxr_prune_stale(active_slot, caller_rsp);
+        cxr_slot_release_if_empty(&g_cxx_active_catches, active_slot);
+    }
+
     /* Image base the throw_info RVAs are relative to = the module
      * that owns throwInfo. RtlLookupFunctionEntry sets ImageBase
      * from the containing image even when that address has no
      * individual runtime-function entry. */
     u64_ image_base = 0;
-    (void)RtlLookupFunctionEntry((u64_)throwInfo, &image_base, (void*)0);
+    if (object == (void*)0 && throwInfo == (const void*)0)
+    {
+        /* `throw;` — re-raise the exception the innermost running
+         * catch on this thread is handling. The personalities route
+         * the new walk past the frames that catch's dispatch already
+         * unwound and never back into the catch itself (cxx_rethrow.h).
+         * No running catch == C++ [except.throw]/9: std::terminate. */
+        const CxrActiveCatch* active = cxr_top(cxx_thread_slot(0));
+        if (active == (const CxrActiveCatch*)0 || active->throw_info == 0u)
+            __std_terminate();
+        object = (void*)active->object;
+        throwInfo = (const void*)active->throw_info;
+        image_base = active->throw_base;
+    }
+    else
+    {
+        (void)RtlLookupFunctionEntry((u64_)throwInfo, &image_base, (void*)0);
+    }
     const u64_ caller_rip = *(const u64_*)(caller_context + CXX_CONTEXT_RIP_OFF);
 
     CXX_EXCEPTION_RECORD rec;

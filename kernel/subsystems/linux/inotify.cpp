@@ -8,17 +8,18 @@
  *   - syscall_io.cpp's DoRead state==10 arm calls InotifyRead.
  *   - syscall_file.cpp's DoClose state==10 arm calls InotifyRelease.
  *   - syscall_clone.cpp's DoFork state==10 arm calls InotifyRetain.
- *   - file_route.cpp's CreateForProcess / UnlinkForProcess /
- *     RenameForProcess publish IN_CREATE / IN_DELETE / IN_MOVED_*
- *     events via InotifyPublish.
+ *   - FS-mutation paths publish canonical `fs::FsWatchMask` events via
+ *     `duetos::fs::FsWatchPublish`; `InotifyFsWatchInit` registers
+ *     `InotifyPublish` as a sink to translate and fan them out to
+ *     Linux inotify and fanotify subscribers.
  */
 
 #include "subsystems/linux/inotify.h"
 #include "subsystems/linux/fanotify.h"
 #include "subsystems/linux/syscall_internal.h"
-#include "subsystems/win32/dir_syscall.h"
 
 #include "arch/x86_64/serial.h"
+#include "fs/fs_watch.h"
 #include "ipc/kfile.h"
 #include "log/klog.h"
 #include "mm/paging.h"
@@ -269,11 +270,32 @@ void RingPushLocked(InotifyInstance& inst, i32 wd, u32 mask, const char* path)
     AdvanceReadSequenceLocked(inst);
 }
 
-} // namespace
-
-void InotifyPublish(const char* path, u32 mask)
+u32 FsWatchMaskToInotify(u32 watch_mask)
 {
-    if (path == nullptr || path[0] == '\0' || mask == 0)
+    u32 out = 0;
+    if ((watch_mask & fs::FsWatchMask::kCreate) != 0)
+        out |= kInCreate;
+    if ((watch_mask & fs::FsWatchMask::kModify) != 0)
+        out |= kInModify;
+    if ((watch_mask & fs::FsWatchMask::kDelete) != 0)
+        out |= kInDelete;
+    if ((watch_mask & fs::FsWatchMask::kMovedFrom) != 0)
+        out |= kInMovedFrom;
+    if ((watch_mask & fs::FsWatchMask::kMovedTo) != 0)
+        out |= kInMovedTo;
+    if ((watch_mask & fs::FsWatchMask::kAttrib) != 0)
+        out |= kInAttrib;
+    if ((watch_mask & fs::FsWatchMask::kIsDir) != 0)
+        out |= kInIsDir;
+    return out;
+}
+
+void InotifyPublish(const char* path, u32 watch_mask)
+{
+    if (path == nullptr || path[0] == '\0' || watch_mask == 0)
+        return;
+    const u32 mask = FsWatchMaskToInotify(watch_mask);
+    if (mask == 0)
         return;
     u32 wake_mask = 0;
     auto lock_flags = sync::SpinLockAcquire(g_inotify_lock);
@@ -352,11 +374,15 @@ void InotifyPublish(const char* path, u32 mask)
     if (wake_mask != 0)
         LinuxPollEventWake();
     // Fan the same event out to fanotify subscribers. Lives outside
-    // the inotify Cli/Sti window because fanotify owns its own.
+    // g_inotify_lock because fanotify owns its own lock.
     FanotifyPublishFromInotify(path, mask);
-    // Same hand-off into the Win32 dir-notify pool that backs
-    // NtNotifyChangeDirectoryFile.
-    ::duetos::subsystems::win32::Win32DirNotifyPublish(path, mask);
+}
+
+} // namespace
+
+void InotifyFsWatchInit()
+{
+    (void)::duetos::fs::FsWatchRegisterSink(&InotifyPublish);
 }
 
 void InotifyRetain(u32 idx)

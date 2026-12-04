@@ -4,9 +4,9 @@
  * Linux inotify(7) — v0 in-kernel filesystem-event engine.
  *
  * Public surface:
- *   - InotifyPublish(): called by FS-mutation paths (file_route /
- *     fat32 / tmpfs) to fan an event out to every active inotify
- *     instance whose watch list covers the path.
+ *   - InotifyFsWatchInit(): registers the Linux inotify/fanotify sink
+ *     with the kernel-owned `fs::FsWatch*` pub/sub registry during
+ *     boot bring-up (idempotent).
  *   - DoInotifyInit / DoInotifyInit1: create a new inotify instance
  *     fd (LinuxFd state 10).
  *   - DoInotifyAddWatch / DoInotifyRmWatch: attach / detach watch
@@ -44,12 +44,9 @@ constexpr u32 kInDeleteSelf = 0x00000400;
 constexpr u32 kInMoveSelf = 0x00000800;
 constexpr u32 kInIsDir = 0x40000000;
 
-// Publish an FS-mutation event with `path` (volume-relative, no
-// "/disk/<idx>" prefix expected) and `mask`. Walks every active
-// inotify instance + watch under arch::Cli; matching watches get
-// an event pushed onto their ring + their wq woken. Callable from
-// any kernel context.
-void InotifyPublish(const char* path, u32 mask);
+// Register the Linux inotify/fanotify sink with `duetos::fs::FsWatchRegisterSink`.
+// Idempotent; safe to call during early boot bring-up.
+void InotifyFsWatchInit();
 
 // Per-LinuxFd surface (state 10).
 i64 InotifyRead(u32 idx, u64 user_dst, u64 len, bool nonblocking);

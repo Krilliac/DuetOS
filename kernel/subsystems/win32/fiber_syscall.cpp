@@ -132,6 +132,7 @@ void DoFiberCreate(arch::TrapFrame* frame)
         for (u64 i = 0; i < pages; ++i)
             (void)mm::AddressSpaceUnmapUserPage(proc->as, stack_base + i * mm::kPageSize);
         proc->vmap_pages_used -= pages;
+        frame->rax = 0;
         return;
     }
     else
@@ -166,6 +167,19 @@ void DoFiberDelete(arch::TrapFrame* frame)
 {
     const u64 target_addr = frame->rdi;
     KLOG_TRACE_V("win32/fiber", "DoFiberDelete: target", target_addr);
+
+    // ConvertFiberToThread rides the same 1-arg ABI with an all-ones
+    // address no real fiber handle (slot+1, 1..kFiberCap) can take.
+    if (target_addr == kFiberRevertSentinel)
+    {
+        const bool ok = sched::CurrentTaskFiberRevert();
+        if (!ok)
+        {
+            KLOG_DEBUG("win32/fiber", "DoFiberDelete: revert refused (not a fiber)");
+        }
+        frame->rax = ok ? 0ULL : static_cast<u64>(-1);
+        return;
+    }
 
     if (target_addr == 0 || target_addr > sched::kFiberCap)
     {

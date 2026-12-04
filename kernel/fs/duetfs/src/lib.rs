@@ -17,7 +17,10 @@
 // wall (block_dev.rs's pointer-borrowing impls are FFI-adjacent
 // and live behind the `unsafe fn` constructors).
 
-#![no_std]
+// Hosted unit tests (`tools/dev/cargo-host-test.sh duetfs`) build the
+// crate against std so the libtest harness links; kernel builds
+// (x86_64-unknown-none) stay `no_std` exactly as before.
+#![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
@@ -40,5 +43,10 @@ mod ops_dir;
 mod path;
 mod snapshot;
 mod xattr;
+
+#[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
+mod test_support;
 
 pub mod ffi;

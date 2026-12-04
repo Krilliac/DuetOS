@@ -183,7 +183,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             return Ok(false);
         }
         let pinned_buf: Option<[u8; BLOCK_SIZE]> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
-            Some(crate::snapshot::read_pinned_bitmap(self.dev)?)
+            Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?)
         } else {
             None
         };

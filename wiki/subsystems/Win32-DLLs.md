@@ -217,7 +217,7 @@ named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 229 | `userland/libs/kernel32_32/` |
+| `kernel32_32` | 236 | `userland/libs/kernel32_32/` |
 | `kernel32` | 618 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |
@@ -256,7 +256,7 @@ named export is real. Page-level limits:
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
 | `vcruntime140_32` | 26 | `userland/libs/vcruntime140_32/` |
-| `vcruntime140` | 37 | `userland/libs/vcruntime140/` |
+| `vcruntime140` | 38 | `userland/libs/vcruntime140/` |
 | `version_32` | 10 | `userland/libs/version_32/` |
 | `version` | 16 | `userland/libs/version/` |
 | `vulkan_1` | 0 | `userland/libs/vulkan_1/` |

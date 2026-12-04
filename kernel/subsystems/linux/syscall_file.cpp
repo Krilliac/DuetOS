@@ -30,6 +30,7 @@
 #include "fs/duetfs/include/duetfs.h"
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/fs_watch.h"
 #include "fs/mount.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
@@ -1348,7 +1349,7 @@ i64 DoOpenat(i64 dirfd, u64 user_path, u64 flags, u64 mode)
                 sz = 0;
                 is_dir = false;
                 sealed = false;
-                InotifyPublish(canon, kInCreate);
+                fs::FsWatchPublish(canon, fs::FsWatchMask::kCreate);
             }
             else if ((flags & kO_EXCL) != 0 && (flags & kO_CREAT) != 0)
             {

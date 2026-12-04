@@ -12,8 +12,15 @@
  *   3. a stack object's destructor must  — in-frame unwind funclet
  *      run while the exception unwinds
  *   4. catch (...)                       — catch-all
+ *   5. same-function nested `throw;`     — rethrow never re-enters the
+ *                                          catch it is leaving
+ *   6. cross-function `throw;`           — inner frame's destructor runs
+ *                                          once, after the catch body
+ *   7. new throw from a catch body       — enclosing handler takes it
+ *   8. `throw;` caught inside the catch  — continuation inside the
+ *      body                                running catch funclet
  *
- * Prints `[cxxeh] RESULT PASS` and exits 0 only if all four hold;
+ * Prints `[cxxeh] RESULT PASS` and exits 0 only if all eight hold;
  * any miss prints FAIL and exits 1.
  */
 
@@ -116,6 +123,138 @@ static int test_catch_all()
     return 0;
 }
 
+/* 5. Same-function nested rethrow: the inner catch(...) re-raises with a
+ *    bare `throw;` (= _CxxThrowException(NULL, NULL)). The re-raise walk
+ *    comes back to THIS frame with ControlPc still inside the inner try;
+ *    only the enclosing try may take it, never the inner catch again. */
+static int g_inner_catch_runs = 0;
+
+static int test_nested_rethrow()
+{
+    g_inner_catch_runs = 0;
+    try
+    {
+        try
+        {
+            throw 0x55;
+        }
+        catch (...)
+        {
+            ++g_inner_catch_runs;
+            throw;
+        }
+    }
+    catch (int v)
+    {
+        return (v == 0x55 && g_inner_catch_runs == 1) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* 6. Cross-function rethrow with destructor unwind: the rethrow leaves
+ *    rethrow_inner() entirely, so its Guard must be destroyed exactly
+ *    once — after the catch body, before the outer handler runs — and
+ *    the outer catch must see the ORIGINAL object. */
+static int g_cross_dtor_runs = 0;
+static int g_cross_dtor_before_catch = 0;
+
+struct CrossGuard
+{
+    ~CrossGuard() { ++g_cross_dtor_runs; }
+};
+
+static void rethrow_inner()
+{
+    CrossGuard g;
+    try
+    {
+        throw 0x66;
+    }
+    catch (int v)
+    {
+        /* The guard is still alive inside the catch body. */
+        if (v == 0x66 && g_cross_dtor_runs == 0)
+            g_cross_dtor_before_catch = 1;
+        throw;
+    }
+    (void)g;
+}
+
+static int test_cross_function_rethrow()
+{
+    g_cross_dtor_runs = 0;
+    g_cross_dtor_before_catch = 0;
+    try
+    {
+        rethrow_inner();
+    }
+    catch (int v)
+    {
+        return (v == 0x66 && g_cross_dtor_runs == 1 && g_cross_dtor_before_catch == 1) ? 1 : 0;
+    }
+    return 0;
+}
+
+/* 7. A NEW exception thrown from inside a catch body, same function:
+ *    the enclosing catch(Oops&) takes it; the inner catch(int) must not
+ *    be re-entered. */
+static int g_throw_from_catch_runs = 0;
+
+static int test_throw_from_catch()
+{
+    g_throw_from_catch_runs = 0;
+    try
+    {
+        try
+        {
+            throw 0x77;
+        }
+        catch (int v)
+        {
+            ++g_throw_from_catch_runs;
+            Oops o;
+            o.code = v + 1;
+            throw o;
+        }
+    }
+    catch (Oops& e)
+    {
+        return (e.code == 0x78 && g_throw_from_catch_runs == 1) ? 1 : 0;
+    }
+    catch (...)
+    {
+        return 0;
+    }
+    return 0;
+}
+
+/* 8. Rethrow caught INSIDE the catch body: the handler is a try nested
+ *    in the running catch funclet, so control must continue inside that
+ *    funclet (its own register context) and the outer catch then
+ *    finishes normally. */
+static int test_rethrow_caught_in_catch_body()
+{
+    int stage = 0;
+    try
+    {
+        throw 0x88;
+    }
+    catch (int a)
+    {
+        try
+        {
+            throw;
+        }
+        catch (int b)
+        {
+            stage = (a == 0x88 && b == 0x88) ? 1 : 0;
+        }
+        if (stage == 1)
+            stage = 2;
+    }
+    return stage == 2 ? 1 : 0;
+}
+
 extern "C" int mainCRTStartup(void)
 {
     const int int_ok = test_int_throw();
@@ -126,7 +265,15 @@ extern "C" int mainCRTStartup(void)
     put(dtor_ok ? "[cxxeh] destructor-unwind: PASS\n" : "[cxxeh] destructor-unwind: FAIL\n");
     const int catch_all_ok = test_catch_all();
     put(catch_all_ok ? "[cxxeh] catch-all: PASS\n" : "[cxxeh] catch-all: FAIL\n");
-    const int ok = int_ok & class_ok & dtor_ok & catch_all_ok;
+    const int nested_ok = test_nested_rethrow();
+    put(nested_ok ? "[cxxeh] nested-rethrow: PASS\n" : "[cxxeh] nested-rethrow: FAIL\n");
+    const int cross_ok = test_cross_function_rethrow();
+    put(cross_ok ? "[cxxeh] cross-function-rethrow: PASS\n" : "[cxxeh] cross-function-rethrow: FAIL\n");
+    const int from_catch_ok = test_throw_from_catch();
+    put(from_catch_ok ? "[cxxeh] throw-from-catch: PASS\n" : "[cxxeh] throw-from-catch: FAIL\n");
+    const int in_body_ok = test_rethrow_caught_in_catch_body();
+    put(in_body_ok ? "[cxxeh] rethrow-caught-in-catch: PASS\n" : "[cxxeh] rethrow-caught-in-catch: FAIL\n");
+    const int ok = int_ok & class_ok & dtor_ok & catch_all_ok & nested_ok & cross_ok & from_catch_ok & in_body_ok;
 
     if (ok)
     {

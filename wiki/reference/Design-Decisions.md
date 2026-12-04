@@ -15001,3 +15001,78 @@ _2026-08-13_
   `check-syscall-arg-contracts.py` baselines.
 - **Revisit when:** Dynamic DLL loading expands to 32-bit `kernel32_32`
   userland `DllMain` dispatch or shell pipelines add job-control backgrounding.
+
+## 076 — FS-watch Rule-5 isolation, WoW64 PE32 parity, DuetFS 128 MiB multi-block CRC, and C++ EH rethrow / fiber revert
+
+- **Date:** 2026-12-04
+- **Scope:** `kernel/fs/fs_watch.{h,cpp}`, `kernel/fs/file_route.cpp`,
+  `kernel/subsystems/linux/{inotify.{h,cpp},syscall_file.cpp,syscall_fs_mut.cpp}`,
+  `kernel/subsystems/win32/{dir_syscall,fiber_syscall}.{h,cpp}`,
+  `kernel/core/boot_bringup.cpp`, `kernel/sched/sched.{h,cpp}`,
+  `kernel/syscall/syscall.h`, `userland/libs/kernel32/kernel32_{fs,fiber}.c`,
+  `userland/libs/kernelbase/kernelbase.def`,
+  `userland/libs/{advapi32_32/advapi32_32_reg.c,kernel32_32/*,ole32_32/*}`,
+  `kernel/fs/duetfs/{src/*,include/duetfs.h}`, `tools/dev/cargo-host-test.sh`,
+  `userland/libs/vcruntime140/{vcruntime140.c,cxx_rethrow.h}`,
+  `userland/apps/{pe32_smoke,cxxeh_pe,fiber_smoke}/*`
+- **Decision:**
+  1. **Kernel FS-watch pub/sub bus (`kernel/fs/fs_watch.{h,cpp}`):**
+     Decouple `kernel/fs/file_route.cpp` and `kernel/subsystems/linux/inotify.cpp`
+     from cross-subsystem calls (`Win32DirNotifyPublish`) by introducing a
+     fixed-capacity (8-sink), zero-allocation kernel pub/sub registry.
+     `FsWatchPublish` snapshots sinks under `sync::SpinLock` and releases the
+     lock before invoking sinks, preventing lock nesting with subsystem locks.
+     Linux (`InotifyFsWatchInit`) and Win32 (`Win32DirNotifyInit`) register
+     their own sinks at boot and explicitly translate `fs::FsWatchMask` to
+     `IN_*` / `FILE_ACTION_*`. Enforced by `tools/test/test-fs-watch-isolation.py`.
+     Alongside, `SetFileInformationByHandle` routes `FileAllocationInfo (5)`
+     and `FileEndOfFileInfo (6)` through `SYS_FILE_TRUNCATE (232)` (forwarded in
+     `kernelbase.def`) and `GetFileInformationByHandleEx` adds
+     `FileAttributeTagInfo (9)`.
+  2. **WoW64 PE32 parity:** Wire `advapi32_32` `RegCreateKey*`/`RegDeleteKey*`
+     onto `SYS_REGISTRY (130)` (`kOpCreateKey=10`, `kOpDeleteKey=11`), keeping
+     the i386 4-byte-aligned `u32`-pair staging rule for 6-arg syscalls; back
+     `kernel32_32` environment APIs on a spinlock-guarded process-local table
+     (`kernel32_32_envtable.h`) seeded with WoW64 defaults (`x86`/`AMD64`) plus
+     `kProcEnvVa` merge; and back `ole32_32` COM (`CoRegisterClassObject` /
+     `CoCreateInstance*`) on a 16-slot `__stdcall` class table plus
+     `HKCR\CLSID\{...}\InprocServer32` fallback over `SYS_REGISTRY (130)` (so
+     freestanding `ole32_32` avoids circular imports of `advapi32_32`).
+  3. **DuetFS multi-block CRC table (4 MiB → 128 MiB):** Keep `VERSION = 9` and
+     derive dynamic metadata LBAs via checked `DiskLayout::for_total_blocks`
+     (`1..=32` CRC blocks covering up to `32,768` bitmap blocks = `128 MiB`),
+     bit-identical to v9 when `total_blocks <= 1024`. Store `CrcTable` on the
+     heap (`try_reserve_exact`) with a `u32` dirty-block mask so journal
+     transactions stage only modified CRC blocks and never overflow
+     `MAX_JOURNAL_OPS (7)`. Preserve compatibility with legacy `> 1024`-block
+     images stamped with `crc_table_blocks == 1` by mounting at effective span
+     `1024`, and allow `snapshot::restore` to probe the `<= 32` candidate slot
+     positions if the live superblock is corrupt. Keep `FFI_MAX_IO_BYTES` at
+     `4 MiB`.
+  4. **MSVC x64 C++ EH `throw;` / throw-from-catch & real fiber revert:**
+     Keep catch funclets nested inside `TARGET_UNWIND` (no frame consolidation)
+     and push a fail-closed per-thread active-catch record (`64×16`,
+     `cxx_rethrow.h`) before invoking each FH3/FH4 catch funclet. Re-throws and
+     nested throws skip dead frames between invoke-SP and target frame, evaluate
+     the target frame at catch base state (`tryHigh + 1`) so only strictly
+     enclosing tries match, and restrict the running funclet frame to nested
+     inner tries. Wire `ConvertFiberToThread` onto `SYS_FIBER_DELETE (219)`
+     with `kFiberRevertSentinel = ~0ULL` (`sched::CurrentTaskFiberRevert()`)
+     instead of burning a new syscall number, fix `CurrentTaskFiberConvert`
+     to claim the lowest free slot rather than clobbering slot 0, and fix
+     two pre-existing kernel fiber bugs exposed by live `fiber_smoke.exe`
+     verification (`Task::active_fiber` initialized to `kFiberNone` at all
+     three `Task` allocation sites, and 32-byte Win64 shadow space reserved
+     in `CurrentTaskFiberCreate`'s initial `RSP`).
+- **Why:** Eliminates a live Rule-5 subsystem-isolation violation, retires 7
+  stale Win32/WoW64 `// STUB:` sites against already-landed kernel primitives,
+  lifts DuetFS's 4 MiB volume ceiling to its full 128 MiB bitmap capacity with
+  hosted Rust test coverage, and closes the long-standing `throw;` rethrow and
+  fiber-revert gaps without growing the syscall table.
+- **Rules out:** Direct `subsystems/linux` ↔ `subsystems/win32` calls or
+  `kernel/fs/` includes of `subsystems/linux/`, stack-allocating multi-block
+  DuetFS CRC tables in kernel space, burning a new syscall number for
+  `ConvertFiberToThread`, and re-selecting the active catch on x64 C++ `throw;`.
+- **Revisit when:** DuetFS lifts its 4 MiB per-call FFI offset cap or adds
+  multi-block free bitmaps (> 128 MiB), or MSVC C++ EH adds non-trivial
+  copy-ctor catch objects / `ESTypeList` / exception-object destructors.

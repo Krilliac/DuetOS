@@ -2278,10 +2278,16 @@ enum SyscallNumber : u64
     //   SwitchToFiber.
     SYS_FIBER_SWITCH = 218,
 
-    // SYS_FIBER_DELETE — delete a fiber and free its stack.
-    //   rdi = fiber address. Returns 0 on success, u64(-1) on bad
-    //         address. Deleting the CURRENT fiber terminates the
-    //         thread (same as ExitThread). Backs DeleteFiber.
+    // SYS_FIBER_DELETE — delete a fiber and free its stack, or revert
+    // the calling thread from fiber back to a plain thread.
+    //   rdi = fiber address (1..kFiberCap), OR kFiberRevertSentinel
+    //         (~0ULL) to revert the active fiber back to a plain thread
+    //         (backs ConvertFiberToThread without allocating a new
+    //         syscall number; rdi=0 still returns u64(-1) so
+    //         DeleteFiber(NULL) fails). Returns 0 on success, u64(-1) on
+    //         bad address or non-fiber thread. Deleting the CURRENT fiber
+    //         by address terminates the thread (same as ExitThread).
+    //         Backs DeleteFiber / ConvertFiberToThread.
     SYS_FIBER_DELETE = 219,
 
     // SYS_FLS_ALLOC — allocate a Fiber-Local Storage slot.

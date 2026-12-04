@@ -1,47 +1,54 @@
-// DuetFS mkfs — format a fresh image (v3).
+// DuetFS mkfs — format a fresh image (v9).
 //
-// Writes a v3 superblock + zeroed bitmap + CRC table + zeroed
-// node table, then creates the root directory (node 0) with one
-// inline extent. Initializes the CRC table to cover every
-// metadata + data block.
+// Writes a v9 superblock + bitmap + CRC table + zeroed node table,
+// journal, and snapshot slot, then creates the root directory
+// (node 0) with one inline extent. Initializes the CRC table to cover
+// every metadata + data block.
+//
+// The image spans min(device blocks, MAX_TOTAL_BLOCKS): the single
+// bitmap block caps a volume at 128 MiB, and the CRC table / every
+// region after it is sized for that span by `DiskLayout`. Devices
+// <= 4 MiB get the historical single-CRC-block layout bit for bit.
 
 use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::crc_table::CrcTable;
 use crate::format::{
-    Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_TABLE_BLOCKS, CRC_TABLE_LBA, DATA_LBA, JOURNAL_BLOCKS,
-    JOURNAL_LBA, MAGIC, MIN_TOTAL_BLOCKS, NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_SIZE, NODE_TABLE_BLOCKS,
-    NODE_TABLE_LBA, ROOT_NODE_ID, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA, VERSION,
+    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, MAGIC, MAX_TOTAL_BLOCKS, NODES_PER_BLOCK, NODE_COUNT,
+    NODE_KIND_DIR, NODE_SIZE, ROOT_NODE_ID, SUPERBLOCK_LBA, VERSION,
 };
-use crate::fs::{compute_sb_crc, FsError, FsResult};
+use crate::fs::{compute_sb_crc, crc_table_err, FsError, FsResult};
 
 pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
-    let total_blocks = dev.block_count();
-    if total_blocks < MIN_TOTAL_BLOCKS {
+    let total_blocks = dev.block_count().min(MAX_TOTAL_BLOCKS);
+    let Some(layout) = DiskLayout::for_total_blocks(total_blocks) else {
         return Err(FsError::NoSpaceData);
-    }
+    };
     if dev.is_read_only() {
         return Err(FsError::ReadOnly);
     }
+    // Allocate the (heap) CRC table before touching the device so an
+    // OOM fails cleanly instead of leaving a half-formatted image.
+    let mut crc_table = CrcTable::fresh(layout.crc_table_blocks).map_err(crc_table_err)?;
 
     // 1. Bitmap: mark every metadata region + root-dir extent as used.
     let mut bitmap = BitmapAllocator::fresh(total_blocks);
     bitmap.mark_used(SUPERBLOCK_LBA);
     bitmap.mark_used(BITMAP_LBA);
-    for i in 0..CRC_TABLE_BLOCKS {
-        bitmap.mark_used(CRC_TABLE_LBA + i);
+    for i in 0..layout.crc_table_blocks {
+        bitmap.mark_used(layout.crc_table_lba + i);
     }
-    for i in 0..NODE_TABLE_BLOCKS {
-        bitmap.mark_used(NODE_TABLE_LBA + i);
+    for i in 0..layout.node_table_blocks {
+        bitmap.mark_used(layout.node_table_lba + i);
     }
-    for i in 0..JOURNAL_BLOCKS {
-        bitmap.mark_used(JOURNAL_LBA + i);
+    for i in 0..layout.journal_blocks {
+        bitmap.mark_used(layout.journal_lba + i);
     }
-    for i in 0..SNAPSHOT_BLOCKS {
-        bitmap.mark_used(SNAPSHOT_LBA + i);
+    for i in 0..layout.snapshot_blocks {
+        bitmap.mark_used(layout.snapshot_lba + i);
     }
-    let root_extent = DATA_LBA;
+    let root_extent = layout.data_lba;
     bitmap.mark_used(root_extent);
 
     // 2. Zero the node table + journal + root dir's child-id block.
@@ -50,14 +57,17 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     //    before state, so a fully-zeroed descriptor is treated as a
     //    no-op by replay).
     let zero = [0u8; BLOCK_SIZE];
-    for i in 0..NODE_TABLE_BLOCKS {
-        dev.write_block(NODE_TABLE_LBA + i, &zero).map_err(|_| FsError::Io)?;
+    for i in 0..layout.node_table_blocks {
+        dev.write_block(layout.node_table_lba + i, &zero)
+            .map_err(|_| FsError::Io)?;
     }
-    for i in 0..JOURNAL_BLOCKS {
-        dev.write_block(JOURNAL_LBA + i, &zero).map_err(|_| FsError::Io)?;
+    for i in 0..layout.journal_blocks {
+        dev.write_block(layout.journal_lba + i, &zero)
+            .map_err(|_| FsError::Io)?;
     }
-    for i in 0..SNAPSHOT_BLOCKS {
-        dev.write_block(SNAPSHOT_LBA + i, &zero).map_err(|_| FsError::Io)?;
+    for i in 0..layout.snapshot_blocks {
+        dev.write_block(layout.snapshot_lba + i, &zero)
+            .map_err(|_| FsError::Io)?;
     }
     dev.write_block(root_extent, &zero).map_err(|_| FsError::Io)?;
 
@@ -72,30 +82,32 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     root.extent_count = 1;
     root.parent_id = ROOT_NODE_ID;
     root.link_count = 1;
-    write_node_to_table(dev, ROOT_NODE_ID, &root)?;
+    write_node_to_table(dev, &layout, ROOT_NODE_ID, &root)?;
 
     // 4. Flush bitmap.
     bitmap.flush(dev).map_err(|_| FsError::Io)?;
 
     // 5. Build the CRC table covering every metadata + data block.
-    //    Read each block back and CRC it; the CRC table's own entry
-    //    stays 0 (sentinel — fsck flags non-zero as suspicious).
-    let mut crc_table = CrcTable::fresh();
+    //    Read each block back and CRC it; the CRC table's own entries
+    //    stay 0 (sentinel — fsck flags non-zero as suspicious).
     let mut buf = [0u8; BLOCK_SIZE];
     // SB will be CRC'd after we write it, below.
     dev.read_block(BITMAP_LBA, &mut buf).map_err(|_| FsError::Io)?;
     crc_table.set(BITMAP_LBA, crc32(&buf));
-    crc_table.set(CRC_TABLE_LBA, 0);
-    for i in 0..NODE_TABLE_BLOCKS {
-        dev.read_block(NODE_TABLE_LBA + i, &mut buf).map_err(|_| FsError::Io)?;
-        crc_table.set(NODE_TABLE_LBA + i, crc32(&buf));
+    for i in 0..layout.crc_table_blocks {
+        crc_table.set(layout.crc_table_lba + i, 0);
+    }
+    for i in 0..layout.node_table_blocks {
+        dev.read_block(layout.node_table_lba + i, &mut buf)
+            .map_err(|_| FsError::Io)?;
+        crc_table.set(layout.node_table_lba + i, crc32(&buf));
     }
     let zero_crc = crc32(&zero);
-    for i in 0..JOURNAL_BLOCKS {
-        crc_table.set(JOURNAL_LBA + i, zero_crc);
+    for i in 0..layout.journal_blocks {
+        crc_table.set(layout.journal_lba + i, zero_crc);
     }
-    for i in 0..SNAPSHOT_BLOCKS {
-        crc_table.set(SNAPSHOT_LBA + i, zero_crc);
+    for i in 0..layout.snapshot_blocks {
+        crc_table.set(layout.snapshot_lba + i, zero_crc);
     }
     crc_table.set(root_extent, crc32(&zero));
 
@@ -108,15 +120,15 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         node_count: NODE_COUNT,
         root_node: ROOT_NODE_ID,
         bitmap_lba: BITMAP_LBA,
-        crc_table_lba: CRC_TABLE_LBA,
-        crc_table_blocks: CRC_TABLE_BLOCKS,
-        node_table_lba: NODE_TABLE_LBA,
-        node_table_blocks: NODE_TABLE_BLOCKS,
-        data_lba: DATA_LBA,
+        crc_table_lba: layout.crc_table_lba,
+        crc_table_blocks: layout.crc_table_blocks,
+        node_table_lba: layout.node_table_lba,
+        node_table_blocks: layout.node_table_blocks,
+        data_lba: layout.data_lba,
         free_blocks: bitmap.free_count(),
         sb_crc32: 0,
-        journal_lba: JOURNAL_LBA,
-        journal_blocks: JOURNAL_BLOCKS,
+        journal_lba: layout.journal_lba,
+        journal_blocks: layout.journal_blocks,
         // v6 — unencrypted by default. mkfs_encrypted populates
         // these via a wrapper around `format` that re-CRCs the SB.
         encrypted: crate::format::ENCRYPTED_NO,
@@ -124,9 +136,9 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         kdf_t_cost: 0,
         kdf_p_cost: 0,
         kdf_salt: [0; crate::format::SALT_BYTES],
-        // v7 — snapshot slot present at SNAPSHOT_LBA but empty.
-        snapshot_lba: SNAPSHOT_LBA,
-        snapshot_blocks: SNAPSHOT_BLOCKS,
+        // v7 — snapshot slot present at snapshot_lba but empty.
+        snapshot_lba: layout.snapshot_lba,
+        snapshot_blocks: layout.snapshot_blocks,
         snapshot_present: crate::format::SNAPSHOT_PRESENT_NO,
         snapshot_reserved: 0,
         snapshot_timestamp_ns: 0,
@@ -134,6 +146,7 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
         owner_guid: crate::format::DUETOS_OWNER_GUID,
     };
     sb.sb_crc32 = compute_sb_crc(&sb);
+    debug_assert!(layout.matches_superblock(&sb));
 
     // 7. CRC the SB block as it'll appear on disk + flush table.
     let mut sb_block = [0u8; BLOCK_SIZE];
@@ -153,8 +166,13 @@ pub fn format<D: BlockDevice + ?Sized>(dev: &mut D) -> FsResult<()> {
     Ok(())
 }
 
-fn write_node_to_table<D: BlockDevice + ?Sized>(dev: &mut D, id: u32, node: &Node) -> FsResult<()> {
-    let lba = NODE_TABLE_LBA + id / (NODES_PER_BLOCK as u32);
+fn write_node_to_table<D: BlockDevice + ?Sized>(
+    dev: &mut D,
+    layout: &DiskLayout,
+    id: u32,
+    node: &Node,
+) -> FsResult<()> {
+    let lba = layout.node_table_lba + id / (NODES_PER_BLOCK as u32);
     let off = (id as usize % NODES_PER_BLOCK) * NODE_SIZE;
     let mut block = [0u8; BLOCK_SIZE];
     dev.read_block(lba, &mut block).map_err(|_| FsError::Io)?;

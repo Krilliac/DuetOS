@@ -1,22 +1,22 @@
 // DuetFS open-filesystem state.
 //
 // `Fs<'d, D>` borrows a block device and caches the superblock,
-// the free-block bitmap, and the per-block CRC table. v3 added
-// the CRC table; data-block writes go through write_data_block
-// so the CRC entry is updated in lockstep.
+// the validated on-disk `DiskLayout`, the free-block bitmap, and the
+// per-block CRC table. v3 added the CRC table; data-block writes go
+// through write_data_block so the CRC entry is updated in lockstep.
 //
-// Nothing here allocates dynamically — every buffer is on the stack.
+// Block buffers are on the stack; the only heap allocation is the
+// CRC table (<= 32 × 4 KiB), allocated fallibly in `Fs::open`.
 
 use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
-use crate::crc_table::CrcTable;
+use crate::crc_table::{CrcTable, CrcTableError};
 use crate::format::{
-    Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, CRC_TABLE_BLOCKS, CRC_TABLE_LBA, DATA_LBA, DIR_MAX_CHILDREN,
-    DUETOS_OWNER_GUID, INVALID_NODE_ID, JOURNAL_BLOCKS, JOURNAL_LBA, MAGIC, MAX_INLINE_EXTENTS, NAME_MAX,
-    NODES_PER_BLOCK, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE,
-    NODE_TABLE_BLOCKS, NODE_TABLE_LBA, OWNER_GUID_BYTES, ROOT_NODE_ID, SNAPSHOT_BLOCKS, SNAPSHOT_LBA, SUPERBLOCK_LBA,
-    SYMLINK_TARGET_MAX, VERSION,
+    DiskLayout, Extent, Node, Superblock, BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, DUETOS_OWNER_GUID, INVALID_NODE_ID,
+    MAGIC, MAX_INLINE_EXTENTS, MAX_JOURNAL_OPS, NAME_MAX, NODES_PER_BLOCK, NODE_KIND_DIR, NODE_KIND_FILE,
+    NODE_KIND_SYMLINK, NODE_KIND_UNUSED, NODE_SIZE, OWNER_GUID_BYTES, ROOT_NODE_ID, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX,
+    VERSION,
 };
 use crate::journal;
 
@@ -47,9 +47,54 @@ pub enum FsError {
 
 pub type FsResult<T> = Result<T, FsError>;
 
+pub(crate) fn crc_table_err(e: CrcTableError) -> FsError {
+    match e {
+        CrcTableError::Invalid => FsError::Corrupt,
+        CrcTableError::NoMemory | CrcTableError::Io => FsError::Io,
+    }
+}
+
+/// Read the superblock at LBA 0 and validate identity (magic,
+/// version, block size, owner GUID), size (`total_blocks` fits the
+/// device), every layout field against
+/// `DiskLayout::for_total_blocks(sb.total_blocks)`, and finally the
+/// superblock CRC. Shared by `Fs::open` and the FFI helpers that
+/// touch the journal without mounting, so no caller can operate on a
+/// superblock whose regions alias one another.
+pub(crate) fn read_validated_superblock<D: BlockDevice + ?Sized>(dev: &D) -> FsResult<(Superblock, DiskLayout)> {
+    let mut block = [0u8; BLOCK_SIZE];
+    dev.read_block(SUPERBLOCK_LBA, &mut block).map_err(|_| FsError::Io)?;
+    let sb = read_superblock(&block);
+    let layout = validate_superblock_layout(&sb, dev.block_count()).ok_or(FsError::Invalid)?;
+    if sb.sb_crc32 != compute_sb_crc(&sb) {
+        return Err(FsError::Corrupt);
+    }
+    Ok((sb, layout))
+}
+
+/// Identity + layout validation (no CRC). Returns the layout the
+/// superblock must describe, or `None` when any field disagrees.
+pub(crate) fn validate_superblock_layout(sb: &Superblock, device_blocks: u32) -> Option<DiskLayout> {
+    if sb.magic != MAGIC
+        || sb.version != VERSION
+        || sb.block_size as usize != BLOCK_SIZE
+        || sb.root_node != ROOT_NODE_ID
+        || sb.total_blocks > device_blocks
+        || sb.owner_guid != DUETOS_OWNER_GUID
+    {
+        return None;
+    }
+    DiskLayout::from_superblock(sb)
+}
+
 pub struct Fs<'d, D: BlockDevice + ?Sized + 'd> {
     pub(crate) dev: &'d mut D,
     pub(crate) sb: Superblock,
+    /// Region layout recomputed from `sb.total_blocks` and verified
+    /// field-for-field against `sb` in `open`. Every LBA-range
+    /// decision (journal, snapshot, CRC table, data region) reads
+    /// from here, never from compile-time constants.
+    pub(crate) layout: DiskLayout,
     pub(crate) bitmap: BitmapAllocator,
     pub(crate) crc_table: CrcTable,
     /// Next txn id to issue when wrapping a metadata write through
@@ -149,33 +194,13 @@ fn node_semantics_are_valid(
 
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn open(dev: &'d mut D) -> FsResult<Self> {
-        let mut block = [0u8; BLOCK_SIZE];
-        dev.read_block(SUPERBLOCK_LBA, &mut block).map_err(|_| FsError::Io)?;
-        let sb = read_superblock(&block);
-        if sb.magic != MAGIC
-            || sb.version != VERSION
-            || sb.block_size as usize != BLOCK_SIZE
-            || sb.bitmap_lba != BITMAP_LBA
-            || sb.crc_table_lba != CRC_TABLE_LBA
-            || sb.crc_table_blocks != CRC_TABLE_BLOCKS
-            || sb.node_table_lba != NODE_TABLE_LBA
-            || sb.node_table_blocks != NODE_TABLE_BLOCKS
-            || sb.node_count != NODE_COUNT
-            || sb.journal_lba != JOURNAL_LBA
-            || sb.journal_blocks != JOURNAL_BLOCKS
-            || sb.snapshot_lba != SNAPSHOT_LBA
-            || sb.snapshot_blocks != SNAPSHOT_BLOCKS
-            || sb.data_lba != DATA_LBA
-            || sb.total_blocks > dev.block_count()
-            || sb.owner_guid != DUETOS_OWNER_GUID
-        {
-            return Err(FsError::Invalid);
-        }
-        let want_crc = sb.sb_crc32;
-        let got_crc = compute_sb_crc(&sb);
-        if want_crc != got_crc {
-            return Err(FsError::Corrupt);
-        }
+        let (mut sb, layout) = read_validated_superblock(&*dev)?;
+        // Legacy oversized single-CRC-block images (see
+        // DiskLayout::from_superblock) mount at their effective span:
+        // every in-memory bound (bitmap, extents, fsck sweeps, data
+        // reads) uses the layout's total_blocks. A later fsck repair
+        // persists that span; the blocks past it were never allocatable.
+        sb.total_blocks = layout.total_blocks;
         // Replay any committed-but-unfinished journal txn. Must run
         // BEFORE we load the bitmap / crc_table so a torn write to
         // either of those structures gets rolled forward first. On a
@@ -185,13 +210,14 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         let next_txn_id = if dev.is_read_only() {
             1
         } else {
-            journal::replay(dev, JOURNAL_LBA, sb.total_blocks)?
+            journal::replay(dev, &layout)?
         };
         let bitmap = BitmapAllocator::load(dev, sb.total_blocks).map_err(|_| FsError::Io)?;
-        let crc_table = CrcTable::load(dev).map_err(|_| FsError::Io)?;
+        let crc_table = CrcTable::load(dev, layout.crc_table_blocks).map_err(crc_table_err)?;
         Ok(Self {
             dev,
             sb,
+            layout,
             bitmap,
             crc_table,
             next_txn_id,
@@ -201,6 +227,11 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     #[allow(dead_code)]
     pub fn superblock(&self) -> &Superblock {
         &self.sb
+    }
+
+    #[allow(dead_code)]
+    pub fn layout(&self) -> &DiskLayout {
+        &self.layout
     }
 
     #[allow(dead_code)]
@@ -271,17 +302,29 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // between the two leaves the on-disk node valid but its CRC
         // entry stale (or vice versa) — fsck would flag it as
         // corruption when the FS is actually self-consistent.
+        //
+        // Every other CRC mutator flushes before returning, so the
+        // table is normally clean here; flush any leftover dirty
+        // blocks first (same non-journaled semantics they already had)
+        // so this txn carries exactly the node block + the single CRC
+        // block that covers it (node-table LBAs always sit in CRC
+        // block 0), well inside MAX_JOURNAL_OPS.
+        self.crc_table.flush(self.dev).map_err(|_| FsError::Io)?;
         let crc = crc32(&block);
         self.crc_table.set(lba, crc);
-        let crc_block = self.crc_table.materialise();
         let txn_id = self.next_txn_id;
         self.next_txn_id = txn_id.saturating_add(1).max(1);
-        journal::apply(
-            self.dev,
-            JOURNAL_LBA,
-            txn_id,
-            &[(lba, &block), (CRC_TABLE_LBA, &crc_block)],
-        )?;
+        let empty: &[u8] = &[];
+        let mut ops: [(u32, &[u8]); MAX_JOURNAL_OPS] = [(0, empty); MAX_JOURNAL_OPS];
+        ops[0] = (lba, &block);
+        // `None` = more dirty CRC blocks than journal slots: refuse
+        // rather than drop a dirty block or overrun the journal.
+        let crc_ops = self
+            .crc_table
+            .materialise_dirty(&mut ops[1..])
+            .ok_or(FsError::Invalid)?;
+        journal::apply(self.dev, &self.layout, txn_id, &ops[..1 + crc_ops])?;
+        self.crc_table.mark_clean();
         Ok(())
     }
 
@@ -304,7 +347,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // snapshot bitmap doesn't change during normal FS operation,
         // only on snapshot_create / restore.
         let pinned_buf: Option<[u8; BLOCK_SIZE]> = if self.sb.snapshot_present == crate::format::SNAPSHOT_PRESENT_YES {
-            Some(crate::snapshot::read_pinned_bitmap(self.dev)?)
+            Some(crate::snapshot::read_pinned_bitmap(self.dev, &self.layout)?)
         } else {
             None
         };
@@ -378,7 +421,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     /// table in lockstep. Use this for every file/dir-children
     /// block write so fsck can verify integrity later.
     pub(crate) fn write_data_block(&mut self, lba: u32, src: &[u8]) -> FsResult<()> {
-        if lba < self.sb.data_lba || src.len() != BLOCK_SIZE {
+        if lba < self.sb.data_lba || lba >= self.sb.total_blocks || src.len() != BLOCK_SIZE {
             return Err(FsError::Invalid);
         }
         self.dev.write_block(lba, src).map_err(|_| FsError::Io)?;
@@ -455,6 +498,10 @@ pub(crate) fn compute_sb_crc(sb: &Superblock) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::{
+        COMPAT_DATA_LBA as DATA_LBA, COMPAT_JOURNAL_LBA as JOURNAL_LBA, COMPAT_SNAPSHOT_LBA as SNAPSHOT_LBA, NODE_COUNT,
+    };
+    use crate::test_support::VecBlockDev;
 
     #[test]
     fn crafted_directory_child_count_is_rejected_before_indexing() {
@@ -483,51 +530,6 @@ mod tests {
             DATA_LBA,
             DATA_LBA + 8,
         ));
-    }
-
-    struct VecBlockDev {
-        blocks: alloc::vec::Vec<[u8; BLOCK_SIZE]>,
-        read_only: bool,
-    }
-
-    impl VecBlockDev {
-        fn new(count: usize) -> Self {
-            Self {
-                blocks: alloc::vec![[0u8; BLOCK_SIZE]; count],
-                read_only: false,
-            }
-        }
-    }
-
-    impl BlockDevice for VecBlockDev {
-        fn block_count(&self) -> u32 {
-            self.blocks.len() as u32
-        }
-
-        fn is_read_only(&self) -> bool {
-            self.read_only
-        }
-
-        fn read_block(&self, lba: u32, dst: &mut [u8]) -> Result<(), crate::block_dev::BlockError> {
-            let idx = lba as usize;
-            if idx >= self.blocks.len() || dst.len() != BLOCK_SIZE {
-                return Err(crate::block_dev::BlockError::OutOfRange);
-            }
-            dst.copy_from_slice(&self.blocks[idx]);
-            Ok(())
-        }
-
-        fn write_block(&mut self, lba: u32, src: &[u8]) -> Result<(), crate::block_dev::BlockError> {
-            if self.read_only {
-                return Err(crate::block_dev::BlockError::ReadOnly);
-            }
-            let idx = lba as usize;
-            if idx >= self.blocks.len() || src.len() != BLOCK_SIZE {
-                return Err(crate::block_dev::BlockError::OutOfRange);
-            }
-            self.blocks[idx].copy_from_slice(src);
-            Ok(())
-        }
     }
 
     #[test]
@@ -630,14 +632,15 @@ mod tests {
         assert!(crate::mkfs::format(&mut dev).is_ok());
 
         let hostile_payload = [0xAAu8; BLOCK_SIZE];
+        let layout = DiskLayout::for_total_blocks(64).expect("64-block layout");
         // Direct apply/inject APIs must refuse protected and OOB targets.
         for bad_target in [SUPERBLOCK_LBA, JOURNAL_LBA, JOURNAL_LBA + 1, SNAPSHOT_LBA, 64, u32::MAX] {
             assert!(matches!(
-                journal::apply(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                journal::apply(&mut dev, &layout, 1, &[(bad_target, &hostile_payload)]),
                 Err(FsError::Invalid)
             ));
             assert!(matches!(
-                journal::inject_committed_for_test(&mut dev, JOURNAL_LBA, 1, &[(bad_target, &hostile_payload)]),
+                journal::inject_committed_for_test(&mut dev, &layout, 1, &[(bad_target, &hostile_payload)]),
                 Err(FsError::Invalid)
             ));
         }

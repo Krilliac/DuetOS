@@ -358,10 +358,12 @@
 #include "proc/spawn.h"
 #include "diag/runtime_checker.h"
 #include "diag/ubsan.h"
+#include "subsystems/linux/inotify.h"
 #include "subsystems/linux/ring3_smoke.h"
 #include "subsystems/linux/syscall.h"
 #include "subsystems/win32/apc_selftest.h"
 #include "subsystems/win32/custom_selftest.h"
+#include "subsystems/win32/dir_syscall.h"
 #include "subsystems/win32/heap_selftest.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/section.h"
@@ -1431,6 +1433,12 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
                                               });
     }
     RESULT_LOG_AND_DROP(duetos::core::RunPhase(duetos::core::Phase::Vfs), "boot", "RunPhase Vfs");
+
+    // Register personality FS-watch sinks with the kernel-owned pub/sub
+    // registry before any FS mutation or userland smoke runs. Both calls
+    // are idempotent and require zero heap allocation.
+    duetos::subsystems::linux::internal::InotifyFsWatchInit();
+    duetos::subsystems::win32::Win32DirNotifyInit();
 
     SerialWrite("[boot] Parsing ACPI tables.\n");
     duetos::acpi::AcpiInit(multiboot_info);

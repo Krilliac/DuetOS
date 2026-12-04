@@ -3356,19 +3356,24 @@ __declspec(dllexport) BOOL GetFileTime(HANDLE f, void* create, void* access, voi
 /* FILE_INFO_BY_HANDLE_CLASS values we answer. */
 #define DUETOS_FileBasicInfo 0
 #define DUETOS_FileStandardInfo 1
+#define DUETOS_FileAllocationInfo 5
+#define DUETOS_FileEndOfFileInfo 6
+#define DUETOS_FileAttributeTagInfo 9
 
-/* GetFileInformationByHandleEx — the two classes that carry the
+/* GetFileInformationByHandleEx — the classes that carry the
  * information DuetOS actually holds about an open handle.
  *
- * FileStandardInfo's sizes come from the real GetFileSizeEx, and
+ * FileStandardInfo's sizes come from the real GetFileSizeEx,
  * FileBasicInfo's timestamps and attributes come from the same
- * source GetFileTime / GetFileInformationByHandle use. Every other
- * class is refused with ERROR_INVALID_PARAMETER rather than
- * zero-filled, so a caller that needs FileIdInfo or
- * FileStreamInfo finds out instead of consuming zeroes as data. */
-// GAP: only FileBasicInfo and FileStandardInfo are answered; the remaining
-// FILE_INFO_BY_HANDLE_CLASS values fail loudly — add a class here when the
-// kernel gains a query that can back it.
+ * source GetFileTime / GetFileInformationByHandle use, and
+ * FileAttributeTagInfo reports the same file attributes with
+ * ReparseTag = 0 (no reparse points). Every other class is refused
+ * with ERROR_INVALID_PARAMETER rather than zero-filled, so a caller
+ * that needs FileIdInfo or FileStreamInfo finds out instead of
+ * consuming zeroes as data. */
+// GAP: only FileBasicInfo, FileStandardInfo, and FileAttributeTagInfo are
+// answered; the remaining FILE_INFO_BY_HANDLE_CLASS values fail loudly — add
+// a class here when the kernel gains a query that can back it.
 __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                         DWORD dwBufferSize)
 {
@@ -3425,20 +3430,76 @@ __declspec(dllexport) BOOL GetFileInformationByHandleEx(HANDLE hFile, int FileIn
         return 1;
     }
 
+    if (FileInformationClass == DUETOS_FileAttributeTagInfo)
+    {
+        /* FILE_ATTRIBUTE_TAG_INFO: DWORD FileAttributes + DWORD ReparseTag = 8 bytes. */
+        if (dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        long long size = 0;
+        if (!GetFileSizeEx(hFile, &size))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        unsigned char* b = (unsigned char*)lpFileInformation;
+        *(DWORD*)(b + 0) = 0x80u; /* FILE_ATTRIBUTE_NORMAL */
+        *(DWORD*)(b + 4) = 0u;    /* ReparseTag (no reparse points) */
+        return 1;
+    }
+
     SetLastError(87 /* ERROR_INVALID_PARAMETER */);
     return 0;
 }
 
-// STUB: every FILE_INFO_BY_HANDLE_CLASS is refused — DuetOS has no
-// by-handle truncate, no set-times and no delete-on-close syscall, so there
-// is nothing to route a write to. Returning FALSE + ERROR_NOT_SUPPORTED is
-// what a caller can act on; the marker stays until those syscalls exist.
+// GAP: only FileAllocationInfo (5) and FileEndOfFileInfo (6) are backed via
+// SYS_FILE_TRUNCATE (232) (so FileAllocationInfo also extends EOF when
+// AllocationSize > current_eof); the remaining FILE_INFO_BY_HANDLE_CLASS
+// values (set-times, rename-by-handle, delete-on-close, etc.) fail with
+// ERROR_NOT_SUPPORTED until their kernel syscalls exist.
 __declspec(dllexport) BOOL SetFileInformationByHandle(HANDLE hFile, int FileInformationClass, void* lpFileInformation,
                                                       DWORD dwBufferSize)
 {
-    (void)hFile;
-    (void)lpFileInformation;
-    (void)dwBufferSize;
+    if (FileInformationClass == DUETOS_FileAllocationInfo || FileInformationClass == DUETOS_FileEndOfFileInfo)
+    {
+        /* FILE_ALLOCATION_INFO / FILE_END_OF_FILE_INFO: single 8-byte
+         * signed LARGE_INTEGER length. */
+        if (lpFileInformation == (void*)0 || dwBufferSize < 8)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        const unsigned char* p = (const unsigned char*)lpFileInformation;
+        unsigned long long uval = 0;
+        for (int i = 0; i < 8; ++i)
+            uval |= ((unsigned long long)p[i]) << (i * 8);
+        long long target_size = (long long)uval;
+        if (target_size < 0)
+        {
+            SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+            return 0;
+        }
+        if (!kernel32_is_file_handle_raw((unsigned long long)(UINT_PTR)hFile))
+        {
+            SetLastError(6 /* ERROR_INVALID_HANDLE */);
+            return 0;
+        }
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)232), /* SYS_FILE_TRUNCATE */
+                           "D"((long long)(UINT_PTR)hFile), "S"(target_size)
+                         : "memory");
+        if (rv != 0)
+        {
+            SetLastError(5 /* ERROR_ACCESS_DENIED */);
+            return 0;
+        }
+        return 1;
+    }
+
     /* Distinguish "I know this class and cannot do it" from "I do not
      * know this class at all" so a caller's diagnostics stay useful. */
     if (FileInformationClass >= 0 && FileInformationClass <= 22)

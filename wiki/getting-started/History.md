@@ -1814,6 +1814,38 @@ Four Wave 2 slices landed together:
   and `tools/test/check-syscall-arg-contracts.py` retired its `BASELINE` to `{}`
   with 0 findings across all 540 inline-asm sites.
 
+### 2026-12-04 — Wave 3: FS-watch Rule-5 isolation, WoW64 PE32 parity, DuetFS 128 MiB CRC table, and C++ EH rethrow / fiber revert
+
+Four parallel slices landed together, retiring 7 `// STUB:` markers (43 → 36):
+- **Kernel FS-watch pub/sub bus & `SetFileInformationByHandle`:** Extracted
+  kernel-owned `kernel/fs/fs_watch.{h,cpp}` so `file_route.cpp`, Linux
+  `inotify`/`fanotify`, and Win32 `dir_syscall` publish and subscribe through
+  one lock-free-callback kernel bus with zero Linux↔Win32 coupling (guarded by
+  `tools/test/test-fs-watch-isolation.py` and `tests/host/test_fs_watch.cpp`).
+  Wired `SetFileInformationByHandle` (`FileAllocationInfo`/`FileEndOfFileInfo`)
+  onto `SYS_FILE_TRUNCATE (232)` (forwarded in `kernelbase.def`) and added
+  `FileAttributeTagInfo` to `GetFileInformationByHandleEx`.
+- **WoW64 PE32 parity:** Wired `advapi32_32` `RegCreateKey*`/`RegDeleteKey*`
+  onto `SYS_REGISTRY (130)`, added real spinlock-guarded PE32 environment APIs
+  (`kernel32_32_env.c` / `kernel32_32_envtable.h`), and implemented real
+  `__stdcall` 32-bit COM class registration & `InprocServer32` fallback in
+  `ole32_32` (`ole32_32_clsreg.h`), verified via `tests/host/test_wow64_parity.cpp`
+  and `pe32_smoke`.
+- **DuetFS 128 MiB multi-block CRC table:** Replaced the single-block 4 MiB CRC
+  table cap with checked `DiskLayout::for_total_blocks` (`1..=32` CRC blocks, up
+  to `32,768` blocks = `128 MiB`, bit-identical `<= 4 MiB` v9 compatibility),
+  heap-backed dirty-masked `CrcTable`, and hosted Rust tests (`34` DuetFS tests)
+  wired into `tools/dev/cargo-host-test.sh`.
+- **MSVC x64 C++ EH `throw;` & real Win32 fibers:** Added per-thread
+  active-catch tracking (`userland/libs/vcruntime140/cxx_rethrow.h`, FH3 + FH4)
+  for nested/cross-function `throw;` and throw-from-catch (8/8 `cxxeh_pe` live
+  subtests + `tests/host/test_cxxeh_rethrow.cpp`), plus real
+  `ConvertFiberToThread` / `IsThreadAFiber` via `sched::CurrentTaskFiberRevert`
+  and `SYS_FIBER_DELETE (~0ULL)` (fixing slot-0 clobbering in
+  `CurrentTaskFiberConvert` plus two pre-existing kernel bugs in `sched.cpp`:
+  initializing `Task::active_fiber = kFiberNone` across all task creation sites
+  and reserving 32-byte Win64 shadow space in `CurrentTaskFiberCreate`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

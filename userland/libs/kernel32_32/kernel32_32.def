@@ -194,6 +194,10 @@ EXPORTS
     FreeEnvironmentStringsA
     FreeEnvironmentStringsW
     SetEnvironmentVariableA
+    SetEnvironmentVariableW
+    GetEnvironmentVariableW
+    ExpandEnvironmentStringsA
+    ExpandEnvironmentStringsW
     GetComputerNameA
     GetExitCodeProcess
     GetFileTime

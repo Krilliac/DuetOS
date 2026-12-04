@@ -807,17 +807,9 @@ __declspec(dllexport) BOOL __stdcall HeapDestroy(HANDLE hHeap)
  * Environment / module path
  * ------------------------------------------------------------------ */
 
-/* GetEnvironmentVariableA — v0 has no per-process environment table,
- * so every variable reports "not found". The CRT's getenv tolerates a
- * 0 (variable absent) return. */
-// STUB: empty environment — every variable reports not-found.
-__declspec(dllexport) DWORD __stdcall GetEnvironmentVariableA(const char* lpName, char* lpBuffer, DWORD nSize)
-{
-    (void)lpName;
-    (void)lpBuffer;
-    (void)nSize;
-    return 0;
-}
+/* The environment-variable / environment-block exports (Get / Set /
+ * Expand / GetEnvironmentStrings / Free) live in kernel32_32_env.c,
+ * backed by the per-process table in kernel32_32_envtable.h. */
 
 /* GetModuleFileNameA — read the real module name populated in
  * kProcEnvVa+0x40 (prepending "X:\\" when it has no drive prefix),

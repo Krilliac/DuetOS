@@ -2351,3 +2351,27 @@ foreach(_dlc_spec IN LISTS _dlc_proc_funcs)
     list(GET _dlc_parts 1 _dlc_out)
     host_kernel_function(runtime_dll_lifecycle proc/process.cpp "${_dlc_sig}" "${_dlc_out}")
 endforeach()
+
+# Wave 3: Kernel FS-watch Rule-5 isolation contract + pub/sub unit test.
+add_test(
+    NAME fs_watch_isolation
+    COMMAND Python3::Interpreter
+            "${CMAKE_SOURCE_DIR}/../../tools/test/test-fs-watch-isolation.py"
+)
+add_host_test(fs_watch)
+target_compile_definitions(test_fs_watch PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_fs_watch
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/fs_watch.cpp"
+)
+target_link_libraries(test_fs_watch PRIVATE Threads::Threads)
+
+# Wave 3: WoW64 PE32 parity — kernel32_32 env table + ole32_32 COM class registry
+# pure-logic headers (userland/libs/kernel32_32/kernel32_32_envtable.h,
+# userland/libs/ole32_32/ole32_32_clsreg.h), no kernel TU.
+add_host_test(wow64_parity)
+
+# Wave 3: MSVC x64 C++ EH active-catch model — rethrow / throw-from-catch
+# (userland/libs/vcruntime140/cxx_rethrow.h).
+add_host_test(cxxeh_rethrow)

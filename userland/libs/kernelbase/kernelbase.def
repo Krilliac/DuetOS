@@ -194,6 +194,7 @@ EXPORTS
     SetErrorMode                    = kernel32.SetErrorMode
     SetEvent                        = kernel32.SetEvent
     SetFileAttributesW              = kernel32.SetFileAttributesW
+    SetFileInformationByHandle      = kernel32.SetFileInformationByHandle
     SetFilePointerEx                = kernel32.SetFilePointerEx
     SetLastError                    = kernel32.SetLastError
     SetNamedPipeHandleState         = kernel32.SetNamedPipeHandleState

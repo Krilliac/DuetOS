@@ -1253,18 +1253,18 @@ crate-authoring rules also live in that page.
 
 ### DuetFS follow-ups
 
-DuetFS v3 ships per-block CRCs, sym/hard links, fsck, on-disk
-auto-mount, userland syscall surface, auto-symlink resolution,
-and `mkfs.duetfs`. Image cap is 4 MiB (single-block CRC table).
-Pending, in rough priority:
+DuetFS v3..v9 ships per-block CRCs (now multi-block up to 32 CRC blocks =
+128 MiB / 32,768 blocks via `DiskLayout::for_total_blocks`, with bit-identical
+`<= 4 MiB` compatibility, dirty-block journal staging, and hosted Rust tests),
+sym/hard links, fsck, on-disk auto-mount, userland syscall surface,
+auto-symlink resolution, and `mkfs.duetfs`. Pending, in rough priority:
 
-1. **Multi-block CRC table** — restore the 32/128 MiB image cap.
-2. **CoW** — copy-on-write file-data writes on top of the existing
+1. **CoW** — copy-on-write file-data writes on top of the existing
    journal (journal already lands per `journal.rs`).
-3. **Separate dirent table** — decouple hard-link names from the
+2. **Separate dirent table** — decouple hard-link names from the
    inode's `name` (today's v3 caveat).
-4. **Indirect extents** — files needing > 8 extents.
-5. **Multi-block dirs + B-tree directory index** — bump the
+3. **Indirect extents** — files needing > 8 extents.
+4. **Multi-block dirs + B-tree directory index** — bump the
    1024-child cap.
 
 (AES-XTS + Argon2 KDF encryption tier in `crypto.rs`, LZ4
@@ -1285,7 +1285,7 @@ are ABI — do not reuse retired numbers.
 | --- | --- | --- | --- | --- |
 | T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 | T5-03 | mm | P2 | Real KASLR in the UEFI loader (memory-map scan, random 2 MiB-aligned base in a 64 MiB window, boot-info handoff, boot-log report). **Same work as Linux-CVE Class II follow-up.** | Two cold boots show different kernel `.text` load addresses. |
-| T6-05 | win32 | complete — 2026-07-26 | MSVC x64 C++ EH now captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from the correct HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), and defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first. The `pe-runtime` QEMU profile passes scalar catch, class-reference catch, cross-frame destructor unwind, catch-all, TLS, SEH, and synchronization with 51/51 boot self-tests. Remaining extensions are non-trivial copy-ctor catch objects, ESTypeList, and rethrow (`throw;` — attempted 2026-07-28 and backed out: supplying the in-flight object is easy, but the re-raise's frame walk returns to the same function with `ControlPc` still inside the inner `try` and re-selects the catch it just left; needs the funclet-to-tryblock link threaded through the dispatch). | `cxxeh_pe` prints all four subtest PASS markers, `[cxxeh] RESULT PASS`, and exits 0. |
+| T6-05 | win32 | complete — 2026-12-04 | MSVC x64 C++ EH captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first, and supports `throw;` rethrow plus throwing a new exception from inside a catch funclet across both FH3 and FH4 via the per-thread active-catch stack (`userland/libs/vcruntime140/cxx_rethrow.h`, pinned by `tests/host/test_cxxeh_rethrow.cpp`). Remaining incremental extensions are non-trivial copy-ctor catch objects and ESTypeList. | `cxxeh_pe` prints all eight subtest PASS markers (`int-catch`, `class-ref-catch`, `destructor-unwind`, `catch-all`, `nested-rethrow`, `cross-function-rethrow`, `throw-from-catch`, `rethrow-caught-in-catch`), `[cxxeh] RESULT PASS`, and exits 0. |
 | T7-04 | fs | P2 | Scoped NTFS write: create, write, truncate, delete, rename with MFT/index/journal/bitmap updates; no compression/encryption/ADS for v0. | PEs can perform basic writes to NTFS volumes. |
 | T8-01-followon | sched | P3 | **Bands landed 2026-06-10** (4 MLFQ bands from `win32_priority_class`, band-0-first pop, wake-preempt, escape valve — acceptance met: high-prio preempts low within one tick). **Residual:** behavioural *aging/decay* (demote a quantum-hog, promote a starved task) — v0 fixes band by priority class, not behaviour; the escape valve is the only anti-starvation mechanism. Lower priority now (the user-visible preemption works); revisit if a workload shows fixed bands mis-schedule. | A CPU-bound band-2 task that never yields is demoted below a freshly-ready band-2 interactive task. |
 

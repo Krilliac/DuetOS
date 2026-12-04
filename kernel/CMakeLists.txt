@@ -1414,6 +1414,7 @@ duetos_embed_blob(generated_vcruntime140_dll.h
     SCRIPT  "${CMAKE_SOURCE_DIR}/tools/build/build-vcruntime140-dll.sh"
     SRC     "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/vcruntime140.c"
     EXTRA_DEPS
+        "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_rethrow.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/chkstk.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/guard_icall.S"
         "${CMAKE_SOURCE_DIR}/userland/libs/vcruntime140/cxx_throw.S"

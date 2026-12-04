@@ -1159,44 +1159,6 @@ __declspec(dllexport) UINT __stdcall GetDriveTypeA(const char* lpRootPathName)
     return 3u; /* DRIVE_FIXED */
 }
 
-__declspec(dllexport) char* __stdcall GetEnvironmentStrings(void)
-{
-    static char s_env[] = "OS=Windows_NT\0PATH=C:\\Windows\\System32\0";
-    return s_env;
-}
-
-__declspec(dllexport) char* __stdcall GetEnvironmentStringsA(void)
-{
-    return GetEnvironmentStrings();
-}
-
-__declspec(dllexport) wchar_t16* __stdcall GetEnvironmentStringsW(void)
-{
-    static wchar_t16 s_env_w[] = {'O', 'S',  '=', 'D', 'u', 'e',  't', 'O', 'S', 0,   'P', 'A',
-                                  'T', 'H',  '=', 'C', ':', '\\', 'W', 'i', 'n', 'd', 'o', 'w',
-                                  's', '\\', 'S', 'y', 's', 't',  'e', 'm', '3', '2', 0,   0};
-    return s_env_w;
-}
-
-__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsA(char* penv)
-{
-    (void)penv;
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall FreeEnvironmentStringsW(wchar_t16* penv)
-{
-    (void)penv;
-    return 1;
-}
-
-__declspec(dllexport) BOOL __stdcall SetEnvironmentVariableA(const char* lpName, const char* lpValue)
-{
-    (void)lpName;
-    (void)lpValue;
-    return 1;
-}
-
 __declspec(dllexport) BOOL __stdcall GetComputerNameA(char* lpBuffer, DWORD* nSize)
 {
     static const char kHost[] = "DUETOS";

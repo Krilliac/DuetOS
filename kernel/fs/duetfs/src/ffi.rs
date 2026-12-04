@@ -23,11 +23,11 @@ use crate::block_dev::{BlockDevice, ExternBlockDevice, ExternBlockDeviceOps};
 use crate::compress;
 use crate::crypto;
 use crate::format::{
-    BLOCK_SIZE, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, JOURNAL_LBA, MAX_TOTAL_BLOCKS, NAME_MAX, NODE_KIND_DIR,
+    BLOCK_SIZE, CRC_ENTRIES_PER_BLOCK, ENCRYPTED_AES_XTS_256, ENCRYPTED_NO, MAX_TOTAL_BLOCKS, NAME_MAX, NODE_KIND_DIR,
     NODE_KIND_FILE, NODE_KIND_UNUSED, ROOT_NODE_ID, SALT_BYTES, SUPERBLOCK_LBA, SYMLINK_TARGET_MAX, XATTR_NAME_MAX,
     XATTR_VALUE_MAX,
 };
-use crate::fs::{Fs, FsError};
+use crate::fs::{read_validated_superblock, Fs, FsError};
 use crate::journal;
 use crate::mkfs;
 use crate::path::split_parent_and_name;
@@ -55,10 +55,16 @@ const STATUS_XDEV_LINK: u32 = 15;
 const STATUS_SYMLINK_LOOP: u32 = 16;
 
 // Keep native lengths from expanding into unbounded slice validity or
-// work requirements. Path resolution has a matching 4-KiB scratch cap,
-// and a v8 image cannot address more than MAX_TOTAL_BLOCKS blocks.
+// work requirements. Path resolution has a matching 4-KiB scratch cap.
+// FFI_MAX_IO_BYTES bounds a single read/write transfer (and the file
+// offset a write may reach) at 4 MiB — deliberately NOT the 128 MiB
+// MAX_TOTAL_BLOCKS image span, so one hostile call cannot pin a huge
+// slice or drive work proportional to the whole volume. Mirrored by
+// kMaxIoBytes = 1024 * kBlockSize in include/duetfs.h.
 const FFI_PATH_CSTRING_MAX: usize = 4096 + 1;
-const FFI_MAX_IO_BYTES: usize = (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE;
+const FFI_MAX_IO_BYTES: usize = (CRC_ENTRIES_PER_BLOCK as usize) * BLOCK_SIZE;
+const _: () = assert!(FFI_MAX_IO_BYTES == 4 * 1024 * 1024);
+const _: () = assert!(FFI_MAX_IO_BYTES <= (MAX_TOTAL_BLOCKS as usize) * BLOCK_SIZE);
 
 #[repr(C)]
 pub struct DuetFsDevice {
@@ -948,10 +954,16 @@ pub unsafe extern "C" fn duetfs_journal_apply(
     let Some(buf) = (unsafe { ffi_slice(payload, BLOCK_SIZE, &payload_scope) }) else {
         return STATUS_INVALID;
     };
+    // The journal + snapshot exclusion ranges move with the CRC
+    // table, so take them from the fully validated superblock layout.
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(e) => return err_to_status(e),
+    };
     // txn_id of 1 is fine for the standalone helper — Fs::open's
     // replay path doesn't depend on monotonicity (it only reads the
     // descriptor's `state`).
-    match journal::apply(&mut dev, JOURNAL_LBA, 1, &[(target_lba, buf)]) {
+    match journal::apply(&mut dev, &layout, 1, &[(target_lba, buf)]) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -980,7 +992,11 @@ pub unsafe extern "C" fn duetfs_journal_inject_for_test(
     let Some(buf) = (unsafe { ffi_slice(payload, BLOCK_SIZE, &payload_scope) }) else {
         return STATUS_INVALID;
     };
-    match journal::inject_committed_for_test(&mut dev, JOURNAL_LBA, 1, &[(target_lba, buf)]) {
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(e) => return err_to_status(e),
+    };
+    match journal::inject_committed_for_test(&mut dev, &layout, 1, &[(target_lba, buf)]) {
         Ok(()) => STATUS_OK,
         Err(e) => err_to_status(e),
     }
@@ -999,7 +1015,11 @@ pub unsafe extern "C" fn duetfs_journal_state(desc: *const DuetFsDevice) -> c_ui
     let Some(mut dev) = (unsafe { make_dev(desc) }) else {
         return c_uint::MAX;
     };
-    match journal::peek_descriptor(&mut dev, JOURNAL_LBA) {
+    let layout = match read_validated_superblock(&dev) {
+        Ok((_, layout)) => layout,
+        Err(_) => return c_uint::MAX,
+    };
+    match journal::peek_descriptor(&mut dev, layout.journal_lba) {
         Ok(d) => d.state,
         Err(_) => c_uint::MAX,
     }

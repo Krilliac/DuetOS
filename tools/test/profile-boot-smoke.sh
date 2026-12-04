@@ -209,6 +209,10 @@ case "${PROFILE}" in
             'queued task name="ring3-smoke-A"'
             'queued task name="ring3-smoke-B"'
             'queued task name="ring3-smoke-sandbox"'
+            "[pe32] Registry create/set/query/delete PASS"
+            "[pe32] Environment set/get/strings/delete PASS"
+            "[pe32] COM class registry PASS"
+            "[pe32] WoW64 parity PASS"
         )
         ;;
     pe-hello)
@@ -230,6 +234,10 @@ case "${PROFILE}" in
             "[cxxeh] class-ref-catch: PASS"
             "[cxxeh] destructor-unwind: PASS"
             "[cxxeh] catch-all: PASS"
+            "[cxxeh] nested-rethrow: PASS"
+            "[cxxeh] cross-function-rethrow: PASS"
+            "[cxxeh] throw-from-catch: PASS"
+            "[cxxeh] rethrow-caught-in-catch: PASS"
             "[cxxeh] RESULT PASS"
             # PE loader directories 9 (TLS) and 13 (delay-load). Same
             # reasoning as the EH block above, and verified the hard

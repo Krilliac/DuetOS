@@ -1,12 +1,18 @@
-// DuetFS v5 on-disk format.
+// DuetFS v9 on-disk format.
 //
 //   block 0          Superblock (struct Superblock, padded to BLOCK_SIZE)
 //   block 1          Free-block bitmap (1 bit per block; bit set = in use)
-//   block 2          CRC table (1024 × u32, one per FS block; v3 caps
-//                    images at 1024 blocks = 4 MiB)
-//   block 3..=6      Node table (NODES_PER_BLOCK × Node per block, 4 blocks = 64 nodes)
-//   block 7..=14     Journal (1 descriptor + 7 payload slots, v5)
-//   block 15..       Data blocks (file extents, dir-children blocks)
+//   block 2..        CRC table (1024 × u32 per block, one entry per FS
+//                    block; ceil(total_blocks / 1024) blocks, 1..=32)
+//   then 4 blocks    Node table (NODES_PER_BLOCK × Node per block = 64 nodes)
+//   then 8 blocks    Journal (1 descriptor + 7 payload slots, v5)
+//   then 6+C blocks  Snapshot slot (SB, bitmap, C CRC blocks, node table)
+//   data_lba..       Data blocks (file extents, dir-children blocks)
+//
+// Images of <= 1024 blocks (4 MiB) have C == 1, which gives the
+// historical fixed offsets (node table 3, journal 7, snapshot 15,
+// data 22) bit for bit. Larger images (up to the 128 MiB bitmap cap)
+// shift every region after the CRC table; see `DiskLayout`.
 //
 // All multi-byte integers are little-endian.
 //
@@ -31,12 +37,13 @@ pub const NODES_PER_BLOCK: usize = BLOCK_SIZE / NODE_SIZE; // 16
 pub const NAME_MAX: usize = 64;
 pub const MAX_INLINE_EXTENTS: usize = 8;
 
-// Layout constants (v3). Fixed; parameterized in a later slice.
+// Fixed-position metadata. Everything after the CRC table moves with
+// the CRC table's length, which scales with the image size — see
+// `DiskLayout` below. Never hardcode a post-CRC-table LBA; always
+// derive it from the validated `DiskLayout` of the mounted superblock.
 pub const SUPERBLOCK_LBA: u32 = 0;
 pub const BITMAP_LBA: u32 = 1;
 pub const CRC_TABLE_LBA: u32 = 2;
-pub const CRC_TABLE_BLOCKS: u32 = 1;
-pub const NODE_TABLE_LBA: u32 = CRC_TABLE_LBA + CRC_TABLE_BLOCKS; // 3
 pub const NODE_TABLE_BLOCKS: u32 = 4;
 pub const NODE_COUNT: u32 = NODE_TABLE_BLOCKS * (NODES_PER_BLOCK as u32); // 64
 
@@ -48,7 +55,6 @@ pub const NODE_COUNT: u32 = NODE_TABLE_BLOCKS * (NODES_PER_BLOCK as u32); // 64
 // batches must split into multiple txns and accept loss of cross-txn
 // atomicity — a follow-up grows the journal once a real workload
 // shows the contention.
-pub const JOURNAL_LBA: u32 = NODE_TABLE_LBA + NODE_TABLE_BLOCKS; // 7
 pub const JOURNAL_BLOCKS: u32 = 8;
 pub const MAX_JOURNAL_OPS: usize = (JOURNAL_BLOCKS - 1) as usize; // 7
 
@@ -64,25 +70,216 @@ pub const JOURNAL_STATE_COMMITTED: u32 = 1;
 // top of the live metadata, recovering the FS to its snapshotted
 // state. v7 ships ONE snapshot slot; multi-snapshot timeline lands
 // in a follow-up once the single-slot path is proven.
-pub const SNAPSHOT_LBA: u32 = JOURNAL_LBA + JOURNAL_BLOCKS; // 15
+//
+// Slot layout (relative to `DiskLayout::snapshot_lba`):
+//   +0                          SB copy
+//   +1                          bitmap copy (the pin set)
+//   +2 .. +2+crc_table_blocks   CRC-table copy
+//   then NODE_TABLE_BLOCKS      node-table copy
+// (`DiskLayout::snapshot_node_table_offset()` gives the last start.)
 pub const SNAPSHOT_SB_OFFSET: u32 = 0;
 pub const SNAPSHOT_BITMAP_OFFSET: u32 = 1;
 pub const SNAPSHOT_CRC_OFFSET: u32 = 2;
-pub const SNAPSHOT_NODE_TABLE_OFFSET: u32 = 3;
-pub const SNAPSHOT_BLOCKS: u32 = 3 + NODE_TABLE_BLOCKS; // 7
 
 pub const SNAPSHOT_PRESENT_NO: u32 = 0;
 pub const SNAPSHOT_PRESENT_YES: u32 = 1;
 
-pub const DATA_LBA: u32 = SNAPSHOT_LBA + SNAPSHOT_BLOCKS; // 22
-pub const MIN_TOTAL_BLOCKS: u32 = DATA_LBA + 1; // 23
-
-// CRC table: one block = 1024 × u32 entries. v3 cap = 1024 blocks.
-pub const CRC_TABLE_ENTRIES: u32 = (BLOCK_SIZE / 4) as u32;
-pub const MAX_TOTAL_BLOCKS: u32 = CRC_TABLE_ENTRIES;
-
-// Bitmap unchanged from v2 (still single block, more capacity than CRC table).
+// Bitmap unchanged from v2: a single block, 32768 bits.
 pub const BITMAP_BITS: u32 = (BLOCK_SIZE as u32) * 8;
+
+// CRC table: one block = 1024 × u32 entries, one entry per FS block.
+// The table spans `ceil(total_blocks / 1024)` blocks, so the single-
+// block bitmap (32768 bits) is now the only image-size ceiling:
+// 32768 blocks = 128 MiB, i.e. at most 32 CRC-table blocks.
+pub const CRC_ENTRIES_PER_BLOCK: u32 = (BLOCK_SIZE / 4) as u32; // 1024
+pub const MAX_CRC_TABLE_BLOCKS: u32 = BITMAP_BITS / CRC_ENTRIES_PER_BLOCK; // 32
+pub const MAX_TOTAL_BLOCKS: u32 = BITMAP_BITS; // 32768 = 128 MiB
+
+const _: () = assert!(MAX_CRC_TABLE_BLOCKS <= u32::BITS); // CrcTable dirty mask is a u32
+
+// Compatibility layout — every image of <= CRC_ENTRIES_PER_BLOCK
+// blocks (<= 4 MiB) keeps a single CRC-table block and therefore the
+// exact pre-multi-block v9 offsets below, bit for bit. These are also
+// the values mirrored by kJournalLba / kSnapshotLba / kSnapshotBlocks /
+// kDataLba in include/duetfs.h (the boot self-test image is 4 MiB).
+pub const COMPAT_NODE_TABLE_LBA: u32 = 3;
+pub const COMPAT_JOURNAL_LBA: u32 = 7;
+pub const COMPAT_SNAPSHOT_LBA: u32 = 15;
+pub const COMPAT_SNAPSHOT_BLOCKS: u32 = 7;
+pub const COMPAT_DATA_LBA: u32 = 22;
+pub const MIN_TOTAL_BLOCKS: u32 = COMPAT_DATA_LBA + 1; // 23
+
+/// On-disk region layout derived purely from `total_blocks`.
+///
+/// Every superblock layout field must equal the value computed here;
+/// `Fs::open`, `snapshot::restore`, and the journal FFI helpers all
+/// cross-validate through `matches_superblock`, so a hostile or
+/// corrupted superblock can never alias metadata regions or move the
+/// journal / snapshot exclusion ranges.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct DiskLayout {
+    pub total_blocks: u32,
+    pub crc_table_lba: u32,
+    pub crc_table_blocks: u32,
+    pub node_table_lba: u32,
+    pub node_table_blocks: u32,
+    pub journal_lba: u32,
+    pub journal_blocks: u32,
+    pub snapshot_lba: u32,
+    pub snapshot_blocks: u32,
+    pub data_lba: u32,
+}
+
+impl DiskLayout {
+    /// Compute the layout for an image of `total_blocks` blocks.
+    /// Returns `None` for images too small to hold every metadata
+    /// region plus one data block, or larger than `MAX_TOTAL_BLOCKS`.
+    pub const fn for_total_blocks(total_blocks: u32) -> Option<Self> {
+        if total_blocks > MAX_TOTAL_BLOCKS {
+            return None;
+        }
+        let crc_table_blocks = total_blocks.div_ceil(CRC_ENTRIES_PER_BLOCK);
+        if crc_table_blocks == 0 || crc_table_blocks > MAX_CRC_TABLE_BLOCKS {
+            return None;
+        }
+        let Some(node_table_lba) = CRC_TABLE_LBA.checked_add(crc_table_blocks) else {
+            return None;
+        };
+        let Some(journal_lba) = node_table_lba.checked_add(NODE_TABLE_BLOCKS) else {
+            return None;
+        };
+        let Some(snapshot_lba) = journal_lba.checked_add(JOURNAL_BLOCKS) else {
+            return None;
+        };
+        let Some(snapshot_blocks) = SNAPSHOT_CRC_OFFSET.checked_add(crc_table_blocks) else {
+            return None;
+        };
+        let Some(snapshot_blocks) = snapshot_blocks.checked_add(NODE_TABLE_BLOCKS) else {
+            return None;
+        };
+        let Some(data_lba) = snapshot_lba.checked_add(snapshot_blocks) else {
+            return None;
+        };
+        let Some(min_total) = data_lba.checked_add(1) else {
+            return None;
+        };
+        if total_blocks < min_total {
+            return None;
+        }
+        Some(Self {
+            total_blocks,
+            crc_table_lba: CRC_TABLE_LBA,
+            crc_table_blocks,
+            node_table_lba,
+            node_table_blocks: NODE_TABLE_BLOCKS,
+            journal_lba,
+            journal_blocks: JOURNAL_BLOCKS,
+            snapshot_lba,
+            snapshot_blocks,
+            data_lba,
+        })
+    }
+
+    /// Recompute the layout from `sb.total_blocks` and require every
+    /// layout field in `sb` to match it exactly.
+    ///
+    /// One exactly-specified legacy shape is also accepted: before the
+    /// multi-block CRC table, mkfs stamped `total_blocks` = the whole
+    /// device even past 1024 blocks while still writing the single-
+    /// CRC-block compat layout, and the allocator never used a block
+    /// past 1024 (it was capped at the CRC table's reach). Such an
+    /// image is described by the compat layout with an EFFECTIVE span
+    /// of `CRC_ENTRIES_PER_BLOCK` blocks — the returned
+    /// `layout.total_blocks` is that span, and every other field must
+    /// still equal the compat value, so no region can alias another.
+    pub fn from_superblock(sb: &Superblock) -> Option<Self> {
+        if let Some(layout) = Self::for_total_blocks(sb.total_blocks) {
+            if layout.matches_superblock(sb) {
+                return Some(layout);
+            }
+        }
+        Self::legacy_single_crc_block(sb)
+    }
+
+    fn legacy_single_crc_block(sb: &Superblock) -> Option<Self> {
+        if sb.total_blocks <= CRC_ENTRIES_PER_BLOCK || sb.crc_table_blocks != 1 {
+            return None;
+        }
+        let layout = Self::for_total_blocks(CRC_ENTRIES_PER_BLOCK)?;
+        let mut probe = *sb;
+        probe.total_blocks = layout.total_blocks;
+        if layout.matches_superblock(&probe) {
+            Some(layout)
+        } else {
+            None
+        }
+    }
+
+    pub fn matches_superblock(&self, sb: &Superblock) -> bool {
+        sb.total_blocks == self.total_blocks
+            && sb.bitmap_lba == BITMAP_LBA
+            && sb.crc_table_lba == self.crc_table_lba
+            && sb.crc_table_blocks == self.crc_table_blocks
+            && sb.node_table_lba == self.node_table_lba
+            && sb.node_table_blocks == self.node_table_blocks
+            && sb.node_count == NODE_COUNT
+            && sb.journal_lba == self.journal_lba
+            && sb.journal_blocks == self.journal_blocks
+            && sb.snapshot_lba == self.snapshot_lba
+            && sb.snapshot_blocks == self.snapshot_blocks
+            && sb.data_lba == self.data_lba
+    }
+
+    pub const fn crc_table_end(&self) -> u32 {
+        self.crc_table_lba + self.crc_table_blocks
+    }
+
+    pub const fn journal_end(&self) -> u32 {
+        self.journal_lba + self.journal_blocks
+    }
+
+    pub const fn snapshot_end(&self) -> u32 {
+        self.snapshot_lba + self.snapshot_blocks
+    }
+
+    pub const fn is_crc_table_lba(&self, lba: u32) -> bool {
+        lba >= self.crc_table_lba && lba < self.crc_table_end()
+    }
+
+    pub const fn is_journal_lba(&self, lba: u32) -> bool {
+        lba >= self.journal_lba && lba < self.journal_end()
+    }
+
+    pub const fn is_snapshot_lba(&self, lba: u32) -> bool {
+        lba >= self.snapshot_lba && lba < self.snapshot_end()
+    }
+
+    /// Offset (relative to `snapshot_lba`) of the node-table copy.
+    pub const fn snapshot_node_table_offset(&self) -> u32 {
+        SNAPSHOT_CRC_OFFSET + self.crc_table_blocks
+    }
+}
+
+const fn layout_is_compat(total_blocks: u32) -> bool {
+    match DiskLayout::for_total_blocks(total_blocks) {
+        Some(l) => {
+            l.crc_table_blocks == 1
+                && l.node_table_lba == COMPAT_NODE_TABLE_LBA
+                && l.journal_lba == COMPAT_JOURNAL_LBA
+                && l.snapshot_lba == COMPAT_SNAPSHOT_LBA
+                && l.snapshot_blocks == COMPAT_SNAPSHOT_BLOCKS
+                && l.data_lba == COMPAT_DATA_LBA
+        }
+        None => false,
+    }
+}
+
+// Bit-for-bit backward compatibility with single-CRC-block v9 images.
+const _: () = assert!(layout_is_compat(MIN_TOTAL_BLOCKS));
+const _: () = assert!(layout_is_compat(CRC_ENTRIES_PER_BLOCK));
+const _: () = assert!(DiskLayout::for_total_blocks(MIN_TOTAL_BLOCKS - 1).is_none());
+const _: () = assert!(DiskLayout::for_total_blocks(MAX_TOTAL_BLOCKS + 1).is_none());
 
 pub const MAGIC: u64 = u64::from_le_bytes(*b"DuetFS01");
 pub const VERSION: u32 = 9;
@@ -159,8 +356,8 @@ pub struct Superblock {
     pub data_lba: u32,
     pub free_blocks: u32,
     pub sb_crc32: u32, // CRC32 of SB with this field zeroed
-    // v5 — journal pinning. Cross-validated against the compile-time
-    // JOURNAL_LBA / JOURNAL_BLOCKS constants by Fs::open.
+    // v5 — journal pinning. Cross-validated against
+    // DiskLayout::for_total_blocks(total_blocks) by Fs::open.
     pub journal_lba: u32,
     pub journal_blocks: u32,
     // v6 — encryption metadata. `encrypted` is one of the

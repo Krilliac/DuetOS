@@ -109,7 +109,7 @@ jobs:
           for attempt in 1 2 3 4; do
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -295,7 +295,7 @@ jobs:
           for attempt in 1 2 3 4; do
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 grub-common grub-pc-bin grub-efi-amd64-bin xorriso mtools \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done
@@ -419,7 +419,7 @@ jobs:
             if sudo timeout 600 apt-get install -y clang-18 lld-18 llvm-18 cmake ninja-build python3 \
                 qemu-system-x86 grub-common grub-pc-bin \
                 grub-efi-amd64-bin xorriso mtools ovmf \
-                gcc-mingw-w64-x86-64; then break; fi
+                gcc-mingw-w64-x86-64 gcc-mingw-w64-i686; then break; fi
             if [ "$attempt" = 4 ]; then echo 'apt-get install failed after 4 attempts' >&2; exit 1; fi
             sleep $((attempt * 5))
           done

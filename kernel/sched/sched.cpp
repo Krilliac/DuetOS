@@ -2411,6 +2411,7 @@ void SchedInit()
     // assignments below don't cover every field — anything left
     // unset would carry the poison and dereference garbage.
     memset(boot_task, 0, sizeof(Task));
+    boot_task->active_fiber = Task::kFiberNone;
 
     if (!MintTaskId(&boot_task->id))
     {
@@ -2713,6 +2714,7 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
     // fields we care about, but any field NOT covered would otherwise
     // read 0xDE-byte freed-page poison.
     memset(t, 0, sizeof(Task));
+    t->active_fiber = Task::kFiberNone;
 
     // Kernel stacks come from the guard-paged arena, not the heap:
     // a 4 KiB unmapped page sits just below every slot's usable
@@ -4969,17 +4971,41 @@ u64 CurrentTaskFiberConvert(u64 fiber_data)
     {
         return 0;
     }
-    // Slot 0 is the converted-thread fiber. Its register context is
-    // NOT populated here — it will be saved by the first SwitchToFiber.
-    auto& f = self->fibers[0];
+    // The converted-thread fiber takes slot 0 on first conversion. After
+    // ConvertFiberToThread (CurrentTaskFiberRevert) other CreateFiber'd
+    // slots may still be live — possibly slot 0 itself, if the thread
+    // reverted while running a different fiber — so a re-conversion
+    // takes the lowest FREE slot instead of clobbering slot 0, and
+    // counts it on top of the survivors. Its register context is NOT
+    // populated here — it will be saved by the first SwitchToFiber.
+    u32 slot = Task::kFiberNone;
+    for (u32 i = 0; i < Task::kFiberCap; ++i)
+    {
+        if (!self->fibers[i].in_use)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == Task::kFiberNone)
+    {
+        return 0;
+    }
+    auto& f = self->fibers[slot];
     f.in_use = true;
     f.fiber_data = fiber_data;
     f.stack_base_va = 0; // uses thread's own stack
     f.stack_pages = 0;
-    // FLS values start zeroed (memset at Task allocation).
-    self->fiber_count = 1;
-    self->active_fiber = 0;
-    return 1; // fiber "address" = slot + 1
+    // A slot freed by DeleteFiber keeps its old FLS values, so zero
+    // them explicitly rather than trusting the Task-allocation memset.
+    for (u32 i = 0; i < 32; ++i)
+    {
+        f.fls_values[i] = 0;
+        f.fls_generation[i] = 0;
+    }
+    self->fiber_count++;
+    self->active_fiber = slot;
+    return static_cast<u64>(slot + 1); // fiber "address" = slot + 1
 }
 
 u64 CurrentTaskFiberCreate(u64 start_address, u64 fiber_data, u64 stack_pages, u64 stack_base_va)
@@ -5021,9 +5047,11 @@ u64 CurrentTaskFiberCreate(u64 start_address, u64 fiber_data, u64 stack_pages, u
     // iretq resumes at f.rip.
     f.rcx = fiber_data;
     f.rip = start_address;
-    // Stack grows down: RSP starts at the top of the allocated region,
-    // minus 8 bytes for the return address slot (16-byte aligned).
-    f.rsp = stack_base_va + (stack_pages * 4096) - 8;
+    // Stack grows down: reserve the Win64 32-byte home/shadow space plus
+    // the 8-byte return-address slot (40 bytes total; keeps RSP % 16 == 8
+    // on entry while ensuring [rsp+8..rsp+39] sits inside the mapped stack
+    // so callee prologues spilling rcx..r9 don't #PF at stack_top).
+    f.rsp = stack_base_va + (stack_pages * 4096) - 40;
     f.rflags = 0x202; // IF set
     f.fiber_data = fiber_data;
     f.stack_base_va = stack_base_va;
@@ -5136,6 +5164,40 @@ bool CurrentTaskFiberIsActive(u32 slot)
 {
     Task* self = CurrentTask();
     return (self != nullptr) && (self->active_fiber == slot);
+}
+
+bool CurrentTaskFiberRevert()
+{
+    Task* self = CurrentTask();
+    if (self == nullptr || self->active_fiber == Task::kFiberNone || self->active_fiber >= Task::kFiberCap)
+    {
+        return false;
+    }
+    // Free ONLY the running fiber's slot. Other CreateFiber'd fibers
+    // stay valid until DeleteFiber, exactly as on Win32; the thread
+    // keeps executing on whatever stack it is on now as a plain thread.
+    auto& f = self->fibers[self->active_fiber];
+    if (f.in_use && self->fiber_count > 0)
+    {
+        self->fiber_count--;
+    }
+    f.rax = f.rbx = f.rcx = f.rdx = f.rsi = f.rdi = f.rbp = 0;
+    f.r8 = f.r9 = f.r10 = f.r11 = f.r12 = f.r13 = f.r14 = f.r15 = 0;
+    f.rip = f.rsp = f.rflags = 0;
+    f.fiber_data = 0;
+    for (u32 i = 0; i < 32; ++i)
+    {
+        f.fls_values[i] = 0;
+        f.fls_generation[i] = 0;
+    }
+    // GAP: a CreateFiber'd stack is not reclaimed (vmap is bump-only in v0), same as CurrentTaskFiberDelete.
+    f.stack_base_va = 0;
+    f.stack_pages = 0;
+    f.in_use = false;
+    // Not a fiber any more: CurrentTaskIsFiber() reads false, FLS falls
+    // back to TLS, and a later ConvertThreadToFiber succeeds again.
+    self->active_fiber = Task::kFiberNone;
+    return true;
 }
 
 u64 TaskId(const Task* t)
@@ -8240,6 +8302,7 @@ Task* CreateApBootSentinel(u32 cpu_id)
         PanicSched("KMalloc failed for AP boot sentinel");
     }
     memset(t, 0, sizeof(Task));
+    t->active_fiber = Task::kFiberNone;
     if (!MintTaskId(&t->id))
     {
         mm::KFree(t);

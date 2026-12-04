@@ -13,9 +13,8 @@ use crate::alloc_bitmap::BitmapAllocator;
 use crate::block_dev::BlockDevice;
 use crate::crc32::crc32;
 use crate::format::{
-    BITMAP_LBA, BLOCK_SIZE, CRC_TABLE_LBA, DIR_MAX_CHILDREN, JOURNAL_BLOCKS, JOURNAL_LBA, MAX_INLINE_EXTENTS,
-    NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE, NODE_KIND_SYMLINK, NODE_TABLE_BLOCKS, NODE_TABLE_LBA, SNAPSHOT_BLOCKS,
-    SNAPSHOT_LBA, SUPERBLOCK_LBA,
+    BITMAP_LBA, BLOCK_SIZE, DIR_MAX_CHILDREN, MAX_INLINE_EXTENTS, NODE_COUNT, NODE_KIND_DIR, NODE_KIND_FILE,
+    NODE_KIND_SYMLINK, SUPERBLOCK_LBA,
 };
 use crate::fs::{compute_sb_crc, Fs, FsError, FsResult};
 use crate::mkfs;
@@ -36,20 +35,23 @@ pub struct FsckReport {
 impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
     pub fn fsck(&mut self, repair: bool) -> FsResult<FsckReport> {
         let mut report = FsckReport::default();
+        let layout = self.layout;
         let mut want = BitmapAllocator::fresh(self.sb.total_blocks);
 
-        // Mark fixed regions.
+        // Mark fixed regions (positions from the validated layout).
         want.mark_used(SUPERBLOCK_LBA);
         want.mark_used(BITMAP_LBA);
-        want.mark_used(CRC_TABLE_LBA);
-        for i in 0..NODE_TABLE_BLOCKS {
-            want.mark_used(NODE_TABLE_LBA + i);
+        for i in 0..layout.crc_table_blocks {
+            want.mark_used(layout.crc_table_lba + i);
         }
-        for i in 0..JOURNAL_BLOCKS {
-            want.mark_used(JOURNAL_LBA + i);
+        for i in 0..layout.node_table_blocks {
+            want.mark_used(layout.node_table_lba + i);
         }
-        for i in 0..SNAPSHOT_BLOCKS {
-            want.mark_used(SNAPSHOT_LBA + i);
+        for i in 0..layout.journal_blocks {
+            want.mark_used(layout.journal_lba + i);
+        }
+        for i in 0..layout.snapshot_blocks {
+            want.mark_used(layout.snapshot_lba + i);
         }
 
         // Reachability from the root dir. This is intentionally
@@ -260,16 +262,23 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
         // so skip the journal range here.
         let mut buf = [0u8; BLOCK_SIZE];
         for b in 0..self.sb.total_blocks {
-            if b == CRC_TABLE_LBA {
+            // The CRC table can't cover itself (circular). Its entries
+            // for every CRC-table LBA must stay 0 (the v3 sentinel,
+            // now across all crc_table_blocks); a non-zero one means
+            // the table was scribbled on — count it as a mismatch.
+            if layout.is_crc_table_lba(b) {
+                if self.crc_table.get(b).unwrap_or(0) != 0 {
+                    report.block_crc_mismatch += 1;
+                }
                 continue;
             }
-            if (JOURNAL_LBA..JOURNAL_LBA + JOURNAL_BLOCKS).contains(&b) {
+            if layout.is_journal_lba(b) {
                 continue;
             }
             // Snapshot blocks change on snapshot_create / restore;
             // their CRC is implicit in the snapshot SB copy at
-            // SNAPSHOT_LBA, not the live crc_table entry.
-            if (SNAPSHOT_LBA..SNAPSHOT_LBA + SNAPSHOT_BLOCKS).contains(&b) {
+            // snapshot_lba, not the live crc_table entry.
+            if layout.is_snapshot_lba(b) {
                 continue;
             }
             if !want.is_set(b) {
@@ -301,7 +310,7 @@ impl<'d, D: BlockDevice + ?Sized> Fs<'d, D> {
             // current bytes hash to, but the verifier above skips
             // them so the entry's value doesn't matter.
             for b in 0..self.sb.total_blocks {
-                if b == CRC_TABLE_LBA {
+                if layout.is_crc_table_lba(b) {
                     self.crc_table.set(b, 0);
                     continue;
                 }

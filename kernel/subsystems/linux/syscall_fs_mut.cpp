@@ -19,13 +19,13 @@
 
 #include "fs/fat32.h"
 #include "fs/file_route.h"
+#include "fs/fs_watch.h"
 #include "fs/mount.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
 #include "mm/address_space.h"
 #include "proc/process.h"
 #include "security/canary.h"
-#include "subsystems/linux/inotify.h"
 #include "util/nospec.h"
 
 namespace duetos::subsystems::linux::internal
@@ -129,7 +129,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
             return kEACCES;
         if (!fs::RamVolUnlink(canon))
             return kENOENT;
-        InotifyPublish(canon, kInDelete);
+        fs::FsWatchPublish(canon, fs::FsWatchMask::kDelete);
         return 0;
     }
 
@@ -145,7 +145,7 @@ i64 UnlinkCanonical(core::Process* p, const char* canon)
         return kEACCES;
     if (!fs::fat32::Fat32DeleteAtPath(v, leaf))
         return kENOENT;
-    InotifyPublish(leaf, kInDelete);
+    fs::FsWatchPublish(leaf, fs::FsWatchMask::kDelete);
     return 0;
 }
 
@@ -168,7 +168,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
             return kEEXIST;
         if (!fs::RamVolMkdir(canon))
             return kEIO;
-        InotifyPublish(canon, kInCreate | kInIsDir);
+        fs::FsWatchPublish(canon, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -185,7 +185,7 @@ i64 MkdirCanonical(core::Process* p, const char* canon)
         return kEEXIST;
     if (!fs::fat32::Fat32MkdirAtPath(v, leaf))
         return kEIO;
-    InotifyPublish(leaf, kInCreate | kInIsDir);
+    fs::FsWatchPublish(leaf, fs::FsWatchMask::kCreate | fs::FsWatchMask::kIsDir);
     return 0;
 }
 
@@ -210,7 +210,7 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
             return kENOTDIR;
         if (!fs::RamVolRmdir(canon))
             return kENOTEMPTY;
-        InotifyPublish(canon, kInDelete | kInIsDir);
+        fs::FsWatchPublish(canon, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
         return 0;
     }
 
@@ -229,7 +229,7 @@ i64 RmdirCanonical(core::Process* p, const char* canon)
         return kENOTDIR;
     if (!fs::fat32::Fat32RmdirAtPath(v, leaf))
         return kENOTEMPTY;
-    InotifyPublish(leaf, kInDelete | kInIsDir);
+    fs::FsWatchPublish(leaf, fs::FsWatchMask::kDelete | fs::FsWatchMask::kIsDir);
     return 0;
 }
 
@@ -266,8 +266,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
         }
         if (!fs::RamVolRename(old_canon, new_canon))
             return kENOENT;
-        InotifyPublish(old_canon, kInMovedFrom);
-        InotifyPublish(new_canon, kInMovedTo);
+        fs::FsWatchPublish(old_canon, fs::FsWatchMask::kMovedFrom);
+        fs::FsWatchPublish(new_canon, fs::FsWatchMask::kMovedTo);
         return 0;
     }
 
@@ -297,8 +297,8 @@ i64 RenameCanonical(core::Process* p, const char* old_canon, const char* new_can
     }
     if (!fs::fat32::Fat32RenameAtPathOverwrite(old_v, old_leaf, new_leaf))
         return kEIO;
-    InotifyPublish(old_leaf, kInMovedFrom);
-    InotifyPublish(new_leaf, kInMovedTo);
+    fs::FsWatchPublish(old_leaf, fs::FsWatchMask::kMovedFrom);
+    fs::FsWatchPublish(new_leaf, fs::FsWatchMask::kMovedTo);
     return 0;
 }
 
@@ -587,7 +587,7 @@ i64 DoSymlinkat(u64 target, i64 newdirfd, u64 linkpath)
             return kEEXIST;
         if (!fs::RamVolSymlink(link_canon, target_buf))
             return kEIO;
-        InotifyPublish(link_canon, kInCreate);
+        fs::FsWatchPublish(link_canon, fs::FsWatchMask::kCreate);
         return 0;
     }
 

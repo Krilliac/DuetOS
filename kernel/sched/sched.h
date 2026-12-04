@@ -514,6 +514,13 @@ bool CurrentTaskFiberDelete(u32 slot, u64* out_stack_base, u64* out_stack_pages)
 /// True if `slot` is the currently active fiber.
 bool CurrentTaskFiberIsActive(u32 slot);
 
+/// Revert the current task from a fiber to a plain thread
+/// (ConvertFiberToThread). Frees ONLY the active fiber's slot — other
+/// CreateFiber'd slots stay valid until DeleteFiber — and sets the task
+/// back to kFiberNone so CurrentTaskIsFiber() is false and a later
+/// ConvertThreadToFiber succeeds. Returns false if not a fiber.
+bool CurrentTaskFiberRevert();
+
 /// Read the task ID of an arbitrary `Task*`. Returns 0 for nullptr.
 /// Used by Win32 custom-diagnostics deadlock-detection to record a
 /// mutex's owner edge in the wait graph without exposing Task's

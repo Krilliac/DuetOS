@@ -553,16 +553,26 @@ syscall routing shows up immediately.
   (`kWin32MaxDefaultHeapPages = 20480`).
 
 - `GetFileInformationByHandleEx` — `FileStandardInfo` (sizes from
-  the real `GetFileSizeEx`) and `FileBasicInfo`. Every other
+  the real `GetFileSizeEx`), `FileBasicInfo`, and
+  `FileAttributeTagInfo` (`ReparseTag = 0`). Every other
   `FILE_INFO_BY_HANDLE_CLASS` fails with
   `ERROR_INVALID_PARAMETER` rather than returning zeroes a caller
   would consume as data.
+- `SetFileInformationByHandle` — REAL for `FileAllocationInfo (5)` and
+  `FileEndOfFileInfo (6)` via `SYS_FILE_TRUNCATE (232)` (with null,
+  buffer-size, negative-length, and handle validation; forwarded from
+  `kernelbase.def`). Unbacked classes (`0..22` other than `5`/`6`,
+  such as set-times, rename-by-handle, and delete-on-close) return
+  FALSE + `ERROR_NOT_SUPPORTED` (`// GAP:`); unknown classes return
+  `ERROR_INVALID_PARAMETER`.
+- `ConvertFiberToThread` / `IsThreadAFiber` — REAL. `IsThreadAFiber`
+  reflects live per-thread fiber state, and `ConvertFiberToThread`
+  reverts the active fiber via `SYS_FIBER_DELETE (~0ULL)`
+  (`sched::CurrentTaskFiberRevert()`, failing with
+  `ERROR_ALREADY_THREAD` on a plain thread and allowing subsequent
+  `ConvertThreadToFiber`).
 
 **STUB / GAP:**
-- `SetFileInformationByHandle` — STUB. Every class returns FALSE +
-  `ERROR_NOT_SUPPORTED` (unknown classes `ERROR_INVALID_PARAMETER`):
-  there is no by-handle truncate, set-times or delete-on-close
-  syscall to route a write to.
 - `HeapSetInformation` — GAP. Both documented classes
   (`HeapCompatibilityInformation`,
   `HeapEnableTerminationOnCorruption`) are accepted and recorded
@@ -3657,15 +3667,32 @@ implementations:
      stored form stays uniform. Non-ASCII is lossy. The 64-bit
      `RegQueryValueExW` hands its narrow bytes straight to a W caller
      and does not do this.
-  2. **No key creation or deletion.** `registry.h` states NtCreateKey /
-     NtDeleteKey are unimplemented — only VALUES on existing keys are
-     mutable. `RegCreateKeyEx` degrades to an open (reporting
-     `REG_OPENED_EXISTING_KEY` when the well-known key exists) and
-     otherwise fails with ERROR_ACCESS_DENIED rather than inventing a
-     handle. An app writing values under an existing well-known key
-     works end to end; one that wants its own new subkey does not.
+  2. **Key creation and deletion are REAL** (wired 2026-12-04).
+     `RegCreateKeyEx{A,W}`, `RegCreateKey{A,W}`, and
+     `RegDeleteKey{A,W}` now drive `SYS_REGISTRY (130)`
+     `kOpCreateKey = 10` and `kOpDeleteKey = 11` (staging `u64`
+     out-handles as 4-byte-aligned `u32` pairs for `duet_syscall6`),
+     reporting exact `REG_CREATED_NEW_KEY` (1) /
+     `REG_OPENED_EXISTING_KEY` (2) dispositions.
   3. **Eight open keys per process** (`Process::kWin32RegistryCap`).
      A caller that closes what it opens is unaffected.
+- `kernel32_32`'s **environment variable family is REAL** (2026-12-04,
+  `kernel32_32_env.c` + `kernel32_32_envtable.h`):
+  `GetEnvironmentVariable{A,W}`, `SetEnvironmentVariable{A,W}`,
+  `ExpandEnvironmentStrings{A,W}`, `GetEnvironmentStrings{,A,W}`, and
+  `FreeEnvironmentStrings{A,W}` back onto a spinlock-guarded
+  process-local table seeded with WoW64 defaults
+  (`PROCESSOR_ARCHITECTURE=x86`, `PROCESSOR_ARCHITEW6432=AMD64`) plus
+  `kProcEnvVa` merge and private `HeapAlloc` block snapshots.
+- `ole32_32`'s **COM class registry is REAL** (2026-12-04, `ole32_32.c`
+  + `ole32_32_clsreg.h`): `CoRegisterClassObject`, `CoRevokeClassObject`,
+  `CoGetClassObject`, `CoCreateInstance`, and `CoCreateInstanceEx` use
+  `__stdcall` 32-bit COM vtables with a 16-slot in-process class table
+  (retaining `AddRef`/`Release` on registered factories) plus
+  `HKCR\CLSID\{...}\InprocServer32` fallback over `SYS_REGISTRY (130)`
+  + `DllGetClassObject` (`GAP:` `REGCLS_SINGLEUSE` behaves as
+  `MULTIPLEUSE` and `REGCLS_SUSPENDED` is not honoured). Verified by
+  `tests/host/test_wow64_parity.cpp` and `pe32_smoke`.
 
   An i386 codegen trap is pinned in the source and is worth knowing
   before touching any six-argument syscall site in a `_32` DLL: an

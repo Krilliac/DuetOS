@@ -60,6 +60,10 @@ inline constexpr u32 kXattrNameMax = 255;
 inline constexpr u32 kXattrValueMax = 1024;
 inline constexpr u32 kPathMax = 4096;
 inline constexpr u32 kMaxIoBytes = 1024 * kBlockSize;
+// Legacy single-block CRC-table (<= 4 MiB, crc_table_blocks == 1) layout LBAs
+// used by the 256 KiB boot RAM disk and <= 4 MiB self-tests. Larger images
+// (up to 128 MiB / 32768 blocks, 2..=32 CRC blocks) derive layout dynamically
+// from the validated Superblock in Rust (`DiskLayout::for_total_blocks`).
 inline constexpr u32 kJournalLba = 7;
 inline constexpr u32 kJournalBlocks = 8;
 inline constexpr u32 kSnapshotLba = 15;

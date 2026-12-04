@@ -61,6 +61,8 @@ typedef unsigned short wchar_t16;
 #define REG_OP_ENUM_VALUE 7
 #define REG_OP_QUERY_KEY 8
 #define REG_OP_ENUM_KEY 9
+#define REG_OP_CREATE_KEY 10
+#define REG_OP_DELETE_KEY 11
 
 /* NTSTATUS values SYS_REGISTRY reports (registry.cpp). */
 #define NT_SUCCESS_ 0x00000000u
@@ -463,13 +465,20 @@ __declspec(dllexport) LONG __stdcall RegDeleteValueW(HKEY key, const wchar_t16* 
 /* ------------------------------------------------------------------
  * Key creation / deletion
  *
- * The kernel registry has a fixed key tree — registry.h states
- * NtCreateKey / NtDeleteKey are unimplemented and only VALUES on
- * existing keys are mutable. Rather than report a success the caller
- * cannot observe, RegCreateKeyEx degrades to an open: an existing
- * well-known key comes back with REG_OPENED_EXISTING_KEY (and is then
- * fully writable through RegSetValueEx), and anything else fails the
- * way Win32 fails when creation is refused.
+ * Backed by SYS_REGISTRY kOpCreateKey (10) / kOpDeleteKey (11), the
+ * same ops the PE32+ advapi32 uses. The kernel keeps a bounded pool
+ * of MUTABLE dynamic keys on top of its static tree (values written
+ * under one live in the sidecar pool and persist to REGISTRY.HIV).
+ * Both ops are cap-gated on kCapFsWrite.
+ *
+ *   kOpCreateKey: rsi=parent, rdx=ASCII subkey path, r10=u64 out
+ *                 handle, r8=optional u32 disposition (1 new / 2 old).
+ *   kOpDeleteKey: rsi=parent, rdx=ASCII subkey path (0 => delete the
+ *                 key the open handle in rsi names).
+ *
+ * Static-tree keys can be opened through RegCreateKeyEx (disposition
+ * REG_OPENED_EXISTING_KEY) but never deleted: RegDeleteKey on one
+ * reports ERROR_ACCESS_DENIED, as Win32 does for a protected key.
  * ------------------------------------------------------------------ */
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subkey, DWORD reserved, char* cls,
@@ -480,23 +489,37 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyExA(HKEY key, const char* subke
     (void)opts;
     (void)access;
     (void)sa;
-    const LSTATUS st = reg_open(key, subkey, out);
-    if (st == ERROR_SUCCESS)
+    if (!out)
+        return (LONG)ERROR_INVALID_PARAMETER;
+    *out = (HKEY)0;
+    if (disp)
+        *disp = 0;
+    const char* path = subkey ? subkey : "";
+    const unsigned raw_parent = (unsigned)(unsigned long)key;
+    if (raw_parent == 0)
+        return (LONG)ERROR_FILE_NOT_FOUND;
+    if (path[0] == '\0' && (raw_parent == 0x80000000u || raw_parent == 0x80000001u || raw_parent == 0x80000002u ||
+                            raw_parent == 0x80000003u || raw_parent == 0x80000005u))
     {
+        /* "Create" of a predefined root itself is an open of it. */
+        *out = key;
         if (disp)
             *disp = REG_OPENED_EXISTING_KEY;
         return (LONG)ERROR_SUCCESS;
     }
-    // STUB: no key creation. The kernel registry's key tree is fixed
-    // (registry.h: NtCreateKey is unimplemented), so a subkey that is
-    // not already in the static tree cannot be created and this
-    // reports ERROR_ACCESS_DENIED instead of inventing a handle. An
-    // app that stores settings under its own new subkey will fail
-    // here; one that writes values under an existing well-known key
-    // works end to end.
+    /* The kernel writes the handle as a u64 — stage it as a u32 pair
+     * (see the codegen-trap note above) and the disposition as a u32. */
+    unsigned slot[2] = {0, 0};
+    unsigned disp_val = 0;
+    const int rv = duet_syscall5(SYS_REGISTRY, REG_OP_CREATE_KEY, raw_parent, (unsigned)(unsigned long)path,
+                                 (unsigned)(unsigned long)slot, (unsigned)(unsigned long)&disp_val);
+    const LSTATUS st = reg_status_to_win32(rv);
+    if (st != ERROR_SUCCESS)
+        return (LONG)st;
+    *out = (HKEY)(unsigned long)slot[REG_LO];
     if (disp)
-        *disp = 0;
-    return (LONG)ERROR_ACCESS_DENIED;
+        *disp = (DWORD)disp_val;
+    return (LONG)ERROR_SUCCESS;
 }
 
 __declspec(dllexport) LONG __stdcall RegCreateKeyExW(HKEY key, const wchar_t16* subkey, DWORD reserved, wchar_t16* cls,
@@ -520,15 +543,14 @@ __declspec(dllexport) LONG __stdcall RegCreateKeyW(HKEY key, const wchar_t16* su
 
 __declspec(dllexport) LONG __stdcall RegDeleteKeyA(HKEY key, const char* subkey)
 {
-    // STUB: no key deletion — same missing kernel op as
-    // RegCreateKeyEx. Reporting the failure honestly beats a
-    // pretend-success that leaves the key visible to the next
-    // RegOpenKeyEx. Values CAN be deleted (RegDeleteValue).
-    HKEY probe = (HKEY)0;
-    if (reg_open(key, subkey, &probe) != ERROR_SUCCESS)
-        return (LONG)ERROR_FILE_NOT_FOUND;
-    (void)RegCloseKey(probe);
-    return (LONG)ERROR_ACCESS_DENIED;
+    /* A NULL/empty subkey would make the kernel delete the key the
+     * handle itself names; RegDeleteKey(hKey, "") is refused instead
+     * so a stray empty string can never remove the caller's own
+     * open key. */
+    if (!subkey || subkey[0] == '\0')
+        return (LONG)ERROR_INVALID_PARAMETER;
+    return (LONG)reg_status_to_win32(
+        duet_syscall3(SYS_REGISTRY, REG_OP_DELETE_KEY, (unsigned)(unsigned long)key, (unsigned)(unsigned long)subkey));
 }
 
 __declspec(dllexport) LONG __stdcall RegDeleteKeyW(HKEY key, const wchar_t16* subkey)
