@@ -11,14 +11,29 @@
 // Capacity: kCookieJarCap entries (128). When full, the oldest
 // entry (by insertion order) is evicted to make room.
 //
-// GAP: public-suffix list (a site cannot set a cookie for ".com");
-//      __Secure-/__Host- name prefixes; SameSite attribute;
-//      third-party (cross-origin) policy.
+// RFC 6265bis security controls:
+//   - Public-suffix list (eTLD+1) and IP-literal Domain= guard.
+//   - Case-sensitive __Secure- and __Host- cookie name prefixes.
+//   - SameSite (Lax / Strict / None; SameSite=None requires Secure).
 
 #include "util/types.h"
 
 namespace duetos::net
 {
+
+// RFC 6265bis §5.4.7 SameSite policy (defaults to Lax when absent or unrecognized).
+enum class CookieSameSite : duetos::u8
+{
+    Lax = 0,
+    Strict = 1,
+    None = 2,
+};
+
+// Returns true if `domain` is a public suffix — any single-label TLD (e.g.
+// "com", "org", "localhost") or common multi-label registry/hosting suffix
+// (e.g. "co.uk", "github.io", "pages.dev", "s3.amazonaws.com").
+// Matching is ASCII case-insensitive and strips leading/trailing dots.
+bool CookieIsPublicSuffix(const char* domain);
 
 // Maximum number of cookies stored simultaneously.
 constexpr duetos::u32 kCookieJarCap = 128;
@@ -89,9 +104,17 @@ void CookieJarClear();
 // Ordering: longest path first per RFC 6265 §5.4 pt 2, then by
 //           insertion order (earliest first) within the same path
 //           length.
+//
+// The 6-argument overload assumes a same-site top-level safe navigation
+// (is_same_site=true, is_top_level_safe_nav=true). Callers issuing
+// cross-site or subresource requests should use the 8-argument overload
+// so SameSite=Strict and SameSite=Lax are enforced.
 // -----------------------------------------------------------------
 duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, char* out,
                               duetos::u32 cap);
+
+duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
+                              bool is_top_level_safe_nav, char* out, duetos::u32 cap);
 
 // -----------------------------------------------------------------
 // CookieJarLoad / CookieJarSave

@@ -1658,7 +1658,7 @@ done, it is merely written.
 
 37. **Native journaling FS** with checksums; **COW snapshots**.
 38. **ext4 write** (foreign NTFS partitions remain strictly read-only; DuetOS-owned scoped NTFS write landed in Wave 7 as T7-04).
-39. **exFAT subdirectory recursion** (multi-cluster file & root-directory cluster-chain growth plus multi-sector/cross-cluster dirent sets up to 255-char names landed in Wave 8; subdirectory walk/write remains).
+39. ~~**exFAT subdirectory recursion**~~ **LANDED (Waves 8–9):** multi-cluster file & root-directory cluster-chain growth, multi-sector/cross-cluster dirent sets up to 255-char names, recursive nested subdirectories (`ExfatFindByPath`/`ExfatListDir`/`ExfatMkdir`/`Exfat{Create,Append,Truncate}AtPath`), and multi-component VFS `ExfatLookup` all landed; upcase-table collation and foreign read-only interop mount remain.
 40. **TRIM/discard**, **NVMe namespace management**, **software RAID**.
 41. **File-change notification** (`ReadDirectoryChangesW` / inotify).
 42. **Memory-mapped file completeness.**

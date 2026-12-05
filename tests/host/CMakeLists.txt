@@ -1069,6 +1069,49 @@ set_property(
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
 )
 
+# Hosted exFAT subdirectory recursion, path-based mkdir/create/append/truncate,
+# and multi-cluster / NoFatChain subdirectory growth test under ASan+UBSan.
+add_host_test(exfat_subdirs)
+target_compile_definitions(test_exfat_subdirs PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_subdirs
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_subdirs duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_subdirs
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_subdirs
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+# Hosted RFC 6265bis cookie security (PSL eTLD+1, __Secure-/__Host-, SameSite),
+# RFC 9110 HTTP/1.1 chunked trailers, and drsh_desktop ResizeAck tests.
+add_host_test(net_cookies_http_wave9)
+target_compile_definitions(test_net_cookies_http_wave9 PRIVATE DUETOS_HOST_TEST=1)
+target_compile_options(
+    test_net_cookies_http_wave9
+    PRIVATE
+        -Wno-unused-parameter
+)
+target_include_directories(
+    test_net_cookies_http_wave9
+    BEFORE
+    PRIVATE "${CMAKE_SOURCE_DIR}/../fuzz/host_shim"
+)
+target_sources(
+    test_net_cookies_http_wave9
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/cookies.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/http.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/drsh/drsh_desktop.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
+)
+
 add_host_test(tcp_ecn_acceptability)
 target_compile_definitions(test_tcp_ecn_acceptability PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -1720,6 +1763,7 @@ target_sources(test_x509_verify PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
 )
 # x509_verify.cpp documents the OpenSSL fixture-generation commands in
@@ -1746,10 +1790,31 @@ target_sources(test_sha512_x509 PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
 )
 if(NOT MSVC)
     target_compile_options(test_sha512_x509 PRIVATE -Wno-comment)
+endif()
+
+# RFC 8032 PureEd25519 verification + X.509 id-Ed25519 (1.3.101.112) chain
+# verification (RFC 8410 absent-param enforcement + malleability rejections).
+add_host_test(ed25519_x509)
+target_sources(test_ed25519_x509 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_ed25519_x509 PRIVATE -Wno-comment)
 endif()
 
 # X25519 (Curve25519 ECDH) — the TLS 1.3 key-exchange primitive. RFC 7748
@@ -2657,6 +2722,11 @@ add_host_test(crt_cursor)
 # immutability, no_new_privs, ambient capabilities, and DuetOS cap mapping
 # (kernel/subsystems/linux/linux_caps.h).
 add_host_test(linux_prctl_caps)
+
+# Wave 9: x87 #MF / SSE #XM FSW/MXCSR NTSTATUS decoder, fault-safe wait4/waitid
+# claim/abort + WNOWAIT, same-OFD copy_file_range overlap, and per-MQD mq_notify.
+add_host_test(linux_fp_wave9)
+target_link_libraries(test_linux_fp_wave9 PRIVATE Threads::Threads)
 
 # Wave 6: T8-01-followon MLFQ behavioral aging, CPU-bound decay, interactive
 # wake boost, and starvation promotion (kernel/sched/mlfq_policy.h).

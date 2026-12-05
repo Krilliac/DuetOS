@@ -137,6 +137,7 @@
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
 #include "crypto/sha512.h"
+#include "crypto/ed25519.h"
 #include "net/wireless/eapol.h"
 #include "net/wireless/fourway.h"
 #include "net/wireless/gcmp.h"
@@ -2346,6 +2347,7 @@ void BootBringupDevices(bool force_net_smoke)
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha1SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha256SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Sha512SelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::crypto::Ed25519SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::HmacSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::Pbkdf2SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::crypto::PrfSelfTest());

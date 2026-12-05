@@ -22,9 +22,9 @@
 //     Max-Age takes precedence over Expires per RFC 6265 §5.2.2.
 //   - Persistence: COOKIES.TXT on the first available FAT32 volume,
 //     one cookie per line, tab-separated fields.
-//
-// GAP: public-suffix list (eTLD+1 enforcement); __Secure- / __Host-
-//      prefixes; SameSite attribute; third-party policy.
+//   - RFC 6265bis enforcement: public-suffix list (eTLD+1) + IP-literal
+//     Domain= guard, case-sensitive __Secure- / __Host- name prefixes,
+//     and SameSite (Lax / Strict / None + Secure requirement).
 
 #include "net/cookies.h"
 
@@ -64,6 +64,7 @@ struct CookieEntry
     bool m_secure;
     bool m_host_only; // domain was not set → exact match
     bool m_http_only;
+    CookieSameSite m_same_site;
 };
 
 // -----------------------------------------------------------------
@@ -109,6 +110,101 @@ static void StrCopyN(char* dst, const char* src, duetos::u32 cap)
 static char ToLower(char c)
 {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+// Case-sensitive prefix check: does `haystack` start with `needle`?
+static bool StartsWithExact(const char* haystack, const char* needle)
+{
+    while (*needle != '\0')
+    {
+        if (*haystack != *needle)
+        {
+            return false;
+        }
+        ++haystack;
+        ++needle;
+    }
+    return true;
+}
+
+// Case-insensitive slice equality against a NUL-terminated literal.
+static bool SliceEqualsI(const char* slice, duetos::u32 len, const char* lit)
+{
+    for (duetos::u32 i = 0; i < len; ++i)
+    {
+        if (lit[i] == '\0' || ToLower(slice[i]) != ToLower(lit[i]))
+        {
+            return false;
+        }
+    }
+    return lit[len] == '\0';
+}
+
+// Returns true if `host` is an IPv4 dotted-quad literal or an IPv6 literal
+// (unbracketed or bracketed, identified by ':' or "[...]").
+static bool IsIpLiteral(const char* host)
+{
+    if (host == nullptr || host[0] == '\0')
+    {
+        return false;
+    }
+    duetos::u32 len = 0;
+    for (const char* p = host; *p != '\0'; ++p, ++len)
+    {
+        if (*p == ':')
+        {
+            return true; // IPv6 literal
+        }
+    }
+    if (host[0] == '[' && host[len - 1] == ']')
+    {
+        return true;
+    }
+    // Strip an optional single trailing dot before checking IPv4 dotted-quad.
+    if (len > 0 && host[len - 1] == '.')
+    {
+        --len;
+    }
+    if (len == 0)
+    {
+        return false;
+    }
+    duetos::u32 octets = 0;
+    duetos::u32 i = 0;
+    while (i < len)
+    {
+        duetos::u32 digits = 0;
+        duetos::u32 val = 0;
+        while (i < len && host[i] >= '0' && host[i] <= '9')
+        {
+            val = val * 10u + static_cast<duetos::u32>(host[i] - '0');
+            ++digits;
+            if (digits > 3 || val > 255u)
+            {
+                return false;
+            }
+            ++i;
+        }
+        if (digits == 0)
+        {
+            return false;
+        }
+        ++octets;
+        if (i == len)
+        {
+            break;
+        }
+        if (host[i] != '.' || octets >= 4)
+        {
+            return false;
+        }
+        ++i;
+        if (i == len)
+        {
+            return false; // trailing dot after octet
+        }
+    }
+    return octets == 4;
 }
 
 // Case-insensitive prefix check: does `haystack` start with `needle`?
@@ -223,13 +319,14 @@ static bool HasForbiddenCookieChars(const char* s, bool forbid_space)
     return false;
 }
 
-// Reject single-label domains (e.g. "com", "org") as well as leading/trailing
-// dots so an origin cannot plant a TLD-wide supercookie.
+// Validate cookie domain attribute syntax: non-empty, printable ASCII without
+// spaces/controls, no leading/trailing dot, and no consecutive dots.
+// Public-suffix and IP-literal rules are enforced separately via
+// CookieIsPublicSuffix() and IsIpLiteral().
 static bool IsValidCookieDomainAttr(const char* domain)
 {
     if (domain == nullptr || domain[0] == '\0' || domain[0] == '.')
         return false;
-    bool has_dot = false;
     duetos::u32 len = 0;
     for (const char* p = domain; *p != '\0'; ++p, ++len)
     {
@@ -240,10 +337,9 @@ static bool IsValidCookieDomainAttr(const char* domain)
         {
             if (p[1] == '.' || p[1] == '\0')
                 return false;
-            has_dot = true;
         }
     }
-    return has_dot && len > 0;
+    return len > 0;
 }
 
 // Parse an ASCII decimal integer (possibly negative) from `s` with saturation
@@ -517,11 +613,104 @@ static void JarClear()
         g_jar[i] = CookieEntry{};
         g_jar[i].m_expiry_unix = kExpirySession;
         g_jar[i].m_host_only = true;
+        g_jar[i].m_same_site = CookieSameSite::Lax;
     }
     g_next_seq = 1;
 }
 
 } // namespace
+
+// -----------------------------------------------------------------
+// CookieIsPublicSuffix — compact freestanding eTLD check
+// -----------------------------------------------------------------
+
+bool CookieIsPublicSuffix(const char* domain)
+{
+    if (domain == nullptr)
+    {
+        return false;
+    }
+
+    // Strip leading and trailing dots.
+    const char* start = domain;
+    while (*start == '.')
+    {
+        ++start;
+    }
+    duetos::u32 len = static_cast<duetos::u32>(StrLen(start));
+    while (len > 0 && start[len - 1] == '.')
+    {
+        --len;
+    }
+    if (len == 0)
+    {
+        return false;
+    }
+
+    // Check for dots; any single-label domain (no '.') is a public suffix
+    // per RFC 6265 §5.3 step 5 (e.g. "com", "org", "localhost", "local").
+    bool has_dot = false;
+    for (duetos::u32 i = 0; i < len; ++i)
+    {
+        if (start[i] == '.')
+        {
+            if (i + 1 < len && start[i + 1] == '.')
+            {
+                return false; // malformed empty label
+            }
+            has_dot = true;
+        }
+    }
+    if (!has_dot)
+    {
+        return true;
+    }
+
+    // Common multi-label public suffixes (ccTLD second-level registries and
+    // shared hosting domains from the Mozilla Public Suffix List).
+    static constexpr const char* kMultiLabelSuffixes[] = {
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "com.au",
+        "net.au",
+        "org.au",
+        "co.jp",
+        "ne.jp",
+        "or.jp",
+        "co.nz",
+        "com.br",
+        "com.cn",
+        "co.kr",
+        "co.in",
+        "com.mx",
+        "com.sg",
+        "com.hk",
+        "com.tw",
+        "github.io",
+        "gitlab.io",
+        "pages.dev",
+        "workers.dev",
+        "appspot.com",
+        "herokuapp.com",
+        "netlify.app",
+        "vercel.app",
+        "cloudfront.net",
+        "amazonaws.com",
+        "azurewebsites.net",
+        "s3.amazonaws.com",
+    };
+
+    for (const char* suffix : kMultiLabelSuffixes)
+    {
+        if (SliceEqualsI(start, len, suffix))
+        {
+            return true;
+        }
+    }
+    return false;
+}
 
 // -----------------------------------------------------------------
 // CookieSetFromHeader
@@ -608,6 +797,9 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     bool secure = false;
     bool http_only = false;
     bool has_domain = false;
+    bool saw_domain_attr = false;
+    bool saw_path_attr = false;
+    CookieSameSite same_site = CookieSameSite::Lax;
 
     char attr_key[64];
     char attr_val[kCookieValueCap];
@@ -616,8 +808,9 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
     {
         if (StartsWithI(attr_key, "Domain") && StrLen(attr_key) == 6)
         {
-            const char* dv = attr_val;
-            if (*dv == '.')
+            saw_domain_attr = true;
+            const char* dv = TrimWs(attr_val);
+            if (*dv == '.' && dv[1] != '\0')
             {
                 ++dv;
             }
@@ -626,6 +819,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         }
         else if (StartsWithI(attr_key, "Path") && StrLen(attr_key) == 4)
         {
+            saw_path_attr = true;
             StrCopyN(attr_path, attr_val, kCookiePathCap);
         }
         else if (StartsWithI(attr_key, "Max-Age") && StrLen(attr_key) == 7)
@@ -662,6 +856,26 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         {
             http_only = true;
         }
+        else if (StartsWithI(attr_key, "SameSite") && StrLen(attr_key) == 8)
+        {
+            const char* sv = TrimWs(attr_val);
+            if (StrEqualCaseInsensitive(sv, "Strict"))
+            {
+                same_site = CookieSameSite::Strict;
+            }
+            else if (StrEqualCaseInsensitive(sv, "Lax"))
+            {
+                same_site = CookieSameSite::Lax;
+            }
+            else if (StrEqualCaseInsensitive(sv, "None"))
+            {
+                same_site = CookieSameSite::None;
+            }
+            else
+            {
+                same_site = CookieSameSite::Lax;
+            }
+        }
         // Unknown attributes silently ignored per RFC 6265 §5.2.6.
     }
 
@@ -672,12 +886,52 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         return;
     }
 
-    // RFC 6265 §5.3 step 6 + TLD supercookie guard: reject Domain attributes
-    // that are single-label (e.g. "com"), contain control/space chars, or do
-    // not domain-match the request host.
+    // RFC 6265bis §5.4.7: SameSite=None MUST also carry the Secure attribute.
+    if (same_site == CookieSameSite::None && !secure)
+    {
+        return;
+    }
+
+    // RFC 6265bis §4.1.3: case-sensitive cookie name prefix invariants.
+    if (StartsWithExact(name, "__Secure-"))
+    {
+        if (!secure || !is_secure)
+        {
+            return;
+        }
+    }
+    else if (StartsWithExact(name, "__Host-"))
+    {
+        if (!secure || !is_secure || saw_domain_attr || !saw_path_attr || !StrEqual(attr_path, "/"))
+        {
+            return;
+        }
+    }
+
+    // RFC 6265 §5.3 steps 5-6 + PSL & IP-literal guard:
+    //   - If request `host` is an IPv4/IPv6 literal, reject any explicit Domain=.
+    //   - If Domain= is a public suffix and does not equal `host`, reject.
+    //     If it equals `host` exactly, downgrade to host-only per §5.3 step 5.
+    //   - Otherwise Domain= must be syntactically valid and domain-match `host`.
     if (has_domain && attr_domain[0] != '\0')
     {
-        if (!IsValidCookieDomainAttr(attr_domain) || !DomainMatches(attr_domain, /*host_only=*/false, host))
+        if (IsIpLiteral(host) || IsIpLiteral(attr_domain) || !IsValidCookieDomainAttr(attr_domain))
+        {
+            return;
+        }
+        if (CookieIsPublicSuffix(attr_domain))
+        {
+            if (StrEqualCaseInsensitive(attr_domain, host))
+            {
+                has_domain = false;
+                attr_domain[0] = '\0';
+            }
+            else
+            {
+                return;
+            }
+        }
+        if (has_domain && !DomainMatches(attr_domain, /*host_only=*/false, host))
         {
             return;
         }
@@ -734,6 +988,7 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
         slot->m_secure = secure;
         slot->m_host_only = host_only;
         slot->m_http_only = http_only;
+        slot->m_same_site = same_site;
         upserted = true;
         sync::SpinLockRelease(g_jar_lock, flags);
     }
@@ -750,6 +1005,13 @@ void CookieSetFromHeader(const char* host, const char* req_path, const char* set
 
 duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, char* out,
                               duetos::u32 cap)
+{
+    return CookieBuildHeader(host, path, secure, now_unix, /*is_same_site=*/true, /*is_top_level_safe_nav=*/true, out,
+                             cap);
+}
+
+duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, duetos::i64 now_unix, bool is_same_site,
+                              bool is_top_level_safe_nav, char* out, duetos::u32 cap)
 {
     if (out == nullptr || cap == 0)
     {
@@ -778,6 +1040,14 @@ duetos::u32 CookieBuildHeader(const char* host, const char* path, bool secure, d
             continue;
         }
         if (e.m_secure && !secure)
+        {
+            continue;
+        }
+        if (e.m_same_site == CookieSameSite::Strict && !is_same_site)
+        {
+            continue;
+        }
+        if (e.m_same_site == CookieSameSite::Lax && !is_same_site && !is_top_level_safe_nav)
         {
             continue;
         }
@@ -956,6 +1226,8 @@ void CookieJarSave()
             AppendCh(buf, &pos, kBufSize, e.m_host_only ? '1' : '0');
             AppendCh(buf, &pos, kBufSize, '\t');
             AppendCh(buf, &pos, kBufSize, e.m_http_only ? '1' : '0');
+            AppendCh(buf, &pos, kBufSize, '\t');
+            AppendCh(buf, &pos, kBufSize, static_cast<char>('0' + static_cast<duetos::u8>(e.m_same_site)));
             AppendCh(buf, &pos, kBufSize, '\n');
         }
         sync::SpinLockRelease(g_jar_lock, flags);
@@ -1016,11 +1288,11 @@ void CookieJarLoad()
         }
         const duetos::u32 end = i;
 
-        // Split tab-separated fields: name, value, domain, path, expiry, secure, host_only, http_only.
-        // Require EXACTLY 8 fields so injected tabs can never shift columns or
-        // discard trailing real fields.
-        const char* fields[8] = {};
-        duetos::u32 f_len[8] = {};
+        // Split tab-separated fields: name, value, domain, path, expiry, secure,
+        // host_only, http_only[, same_site]. Require 8 (legacy) or 9 fields with
+        // strict 1-char flag validation so injected tabs cannot shift columns.
+        const char* fields[9] = {};
+        duetos::u32 f_len[9] = {};
         duetos::u32 fc = 0;
         bool too_many_fields = false;
         duetos::u32 fs = line_start;
@@ -1028,7 +1300,7 @@ void CookieJarLoad()
         {
             if (j == end || buf[j] == '\t')
             {
-                if (fc >= 8)
+                if (fc >= 9)
                 {
                     too_many_fields = true;
                     break;
@@ -1040,11 +1312,12 @@ void CookieJarLoad()
             }
         }
 
-        if (!too_many_fields && fc == 8 && f_len[0] > 0 && f_len[2] > 0 && f_len[3] > 0)
+        if (!too_many_fields && (fc == 8 || fc == 9) && f_len[0] > 0 && f_len[2] > 0 && f_len[3] > 0)
         {
             CookieEntry entry{};
             entry.m_expiry_unix = kExpirySession;
             entry.m_host_only = true;
+            entry.m_same_site = CookieSameSite::Lax;
 
             auto copy_field = [](char* dst, duetos::u32 cap2, const char* src, duetos::u32 len)
             {
@@ -1072,16 +1345,32 @@ void CookieJarLoad()
                 entry.m_expiry_unix = ParseDecimal(tmp, nullptr);
             }
 
-            entry.m_secure = (f_len[5] > 0 && fields[5][0] == '1');
-            entry.m_host_only = (f_len[6] > 0 && fields[6][0] == '1');
-            entry.m_http_only = (f_len[7] > 0 && fields[7][0] == '1');
+            const bool flags_valid = (f_len[5] == 1 && (fields[5][0] == '0' || fields[5][0] == '1')) &&
+                                     (f_len[6] == 1 && (fields[6][0] == '0' || fields[6][0] == '1')) &&
+                                     (f_len[7] == 1 && (fields[7][0] == '0' || fields[7][0] == '1')) &&
+                                     (fc == 8 || (f_len[8] == 1 && fields[8][0] >= '0' && fields[8][0] <= '2'));
 
-            const bool fields_clean = !HasForbiddenCookieChars(entry.m_name, /*forbid_space=*/true) &&
+            entry.m_secure = (f_len[5] == 1 && fields[5][0] == '1');
+            entry.m_host_only = (f_len[6] == 1 && fields[6][0] == '1');
+            entry.m_http_only = (f_len[7] == 1 && fields[7][0] == '1');
+            if (fc == 9 && f_len[8] == 1 && fields[8][0] >= '0' && fields[8][0] <= '2')
+            {
+                entry.m_same_site = static_cast<CookieSameSite>(fields[8][0] - '0');
+            }
+
+            const bool prefix_ok = (!StartsWithExact(entry.m_name, "__Secure-") || entry.m_secure) &&
+                                   (!StartsWithExact(entry.m_name, "__Host-") ||
+                                    (entry.m_secure && entry.m_host_only && StrEqual(entry.m_path, "/")));
+            const bool samesite_ok = (entry.m_same_site != CookieSameSite::None || entry.m_secure);
+            const bool domain_ok =
+                entry.m_host_only || (IsValidCookieDomainAttr(entry.m_domain) &&
+                                      !CookieIsPublicSuffix(entry.m_domain) && !IsIpLiteral(entry.m_domain));
+            const bool fields_clean = flags_valid && prefix_ok && samesite_ok && domain_ok &&
+                                      !HasForbiddenCookieChars(entry.m_name, /*forbid_space=*/true) &&
                                       !HasForbiddenCookieChars(entry.m_value, /*forbid_space=*/false) &&
                                       !HasForbiddenCookieChars(entry.m_domain, /*forbid_space=*/true) &&
                                       !HasForbiddenCookieChars(entry.m_path, /*forbid_space=*/false) &&
-                                      entry.m_path[0] == '/' &&
-                                      (entry.m_host_only || IsValidCookieDomainAttr(entry.m_domain));
+                                      entry.m_path[0] == '/';
             if (fields_clean)
             {
                 entry.m_slot_seq = g_next_seq++;
@@ -1282,12 +1571,83 @@ void CookieSelfTest()
         STFAIL("host-only-exact-match");
     }
 
+    // Test 11: Public-suffix list (eTLD+1) + IP-literal Domain= guard.
+    JarClear();
+    if (!CookieIsPublicSuffix("com") || !CookieIsPublicSuffix(".CO.UK.") || !CookieIsPublicSuffix("github.io") ||
+        !CookieIsPublicSuffix("pages.dev") || CookieIsPublicSuffix("example.com") || CookieIsPublicSuffix("app.co.uk"))
+    {
+        STFAIL("psl-classifier");
+    }
+    CookieSetFromHeader("app.co.uk", "/", "bad1=1; Domain=co.uk; Path=/", kNow, true);
+    CookieSetFromHeader("user.github.io", "/", "bad2=1; Domain=github.io; Path=/", kNow, true);
+    CookieSetFromHeader("127.0.0.1", "/", "bad3=1; Domain=127.0.0.1; Path=/", kNow, true);
+    CookieSetFromHeader("::1", "/", "bad4=1; Domain=::1; Path=/", kNow, true);
+    if (get("app.co.uk", "/", true) != 0 || get("user.github.io", "/", true) != 0 || get("127.0.0.1", "/", true) != 0 ||
+        get("::1", "/", true) != 0)
+    {
+        STFAIL("psl-ip-reject");
+    }
+    CookieSetFromHeader("sub.app.co.uk", "/", "good1=1; Domain=app.co.uk; Path=/", kNow, true);
+    if (get("sub.app.co.uk", "/", true) == 0 || !contains(out, "good1=1"))
+    {
+        STFAIL("psl-etld1-accept");
+    }
+
+    // Test 12: __Secure- and __Host- cookie name prefixes (RFC 6265bis §4.1.3).
+    JarClear();
+    CookieSetFromHeader("example.com", "/", "__Secure-a=1; Path=/", kNow, true);          // missing Secure
+    CookieSetFromHeader("example.com", "/", "__Secure-b=1; Secure; Path=/", kNow, false); // insecure origin
+    CookieSetFromHeader("example.com", "/", "__Host-a=1; Secure", kNow, true);            // missing explicit Path=/
+    CookieSetFromHeader("example.com", "/", "__Host-b=1; Secure; Path=/app", kNow, true); // non-root Path
+    CookieSetFromHeader("example.com", "/", "__Host-c=1; Secure; Path=/; Domain=example.com", kNow, true); // has Domain
+    if (get("example.com", "/app", true) != 0)
+    {
+        STFAIL("prefix-reject-invalid");
+    }
+    CookieSetFromHeader("example.com", "/", "__Secure-ok=1; Secure; Path=/", kNow, true);
+    CookieSetFromHeader("example.com", "/", "__Host-ok=2; Secure; Path=/", kNow, true);
+    if (get("example.com", "/", true) == 0 || !contains(out, "__Secure-ok=1") || !contains(out, "__Host-ok=2"))
+    {
+        STFAIL("prefix-accept-valid");
+    }
+
+    // Test 13: SameSite attribute enforcement (Strict / Lax / None+Secure).
+    JarClear();
+    CookieSetFromHeader("example.com", "/", "badnone=1; SameSite=None; Path=/", kNow, true); // missing Secure
+    if (get("example.com", "/", true) != 0)
+    {
+        STFAIL("samesite-none-requires-secure");
+    }
+    CookieSetFromHeader("example.com", "/", "ss_strict=1; SameSite=Strict; Path=/", kNow, true);
+    CookieSetFromHeader("example.com", "/", "ss_lax=2; SameSite=Lax; Path=/", kNow, true);
+    CookieSetFromHeader("example.com", "/", "ss_none=3; SameSite=None; Secure; Path=/", kNow, true);
+    // Cross-site subresource: only SameSite=None sent.
+    CookieBuildHeader("example.com", "/", true, kNow, /*is_same_site=*/false, /*is_top_level_safe_nav=*/false, out,
+                      512);
+    if (contains(out, "ss_strict=") || contains(out, "ss_lax=") || !contains(out, "ss_none=3"))
+    {
+        STFAIL("samesite-cross-subresource");
+    }
+    // Cross-site top-level safe navigation: Lax + None sent, Strict omitted.
+    CookieBuildHeader("example.com", "/", true, kNow, /*is_same_site=*/false, /*is_top_level_safe_nav=*/true, out, 512);
+    if (contains(out, "ss_strict=") || !contains(out, "ss_lax=2") || !contains(out, "ss_none=3"))
+    {
+        STFAIL("samesite-cross-topnav");
+    }
+    // Same-site: all three sent.
+    CookieBuildHeader("example.com", "/", true, kNow, /*is_same_site=*/true, /*is_top_level_safe_nav=*/false, out, 512);
+    if (!contains(out, "ss_strict=1") || !contains(out, "ss_lax=2") || !contains(out, "ss_none=3"))
+    {
+        STFAIL("samesite-same-site");
+    }
+
 #undef STFAIL
 
     JarClear();
 
     SerialWrite("[cookie-selftest] PASS (set+match, secure-gate, expiry, overwrite, "
-                "domain-suffix, ordering, host-only all verified; disk round-trip GAP'd)\n");
+                "domain-suffix, ordering, host-only, psl+ip, prefixes, samesite all verified; "
+                "disk round-trip GAP'd)\n");
 }
 
 } // namespace duetos::net

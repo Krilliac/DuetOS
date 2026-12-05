@@ -855,6 +855,7 @@ Process* ProcessCreate(const char* name, mm::AddressSpace* as, CapSet caps, cons
         p->linux_child_relations[i] = Process::LinuxChildRelation{};
     }
     __atomic_store_n(&p->linux_child_event_sequence, 0, __ATOMIC_RELAXED);
+    p->linux_child_claim_next_token = 0;
     p->linux_wait_wq.head = nullptr;
     p->linux_wait_wq.tail = nullptr;
     // Win32 custom-diagnostics state lazy-allocates on first opt-in.
@@ -2305,6 +2306,7 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     {
         LinuxFdClose(p, fd);
     }
+    ::duetos::subsystems::linux::internal::PosixMqClearNotifyForProcess(p->pid);
 
     // Drain the unified KObject handle table (plan A3). Calls
     // KObjectRelease on every live slot so any object whose final
@@ -2451,6 +2453,7 @@ bool ProcessRegisterLinuxChildRelation(Process* parent, Process* child, u64 chil
                 relation.exit.exit_code = 0;
                 relation.exit.exit_signal = 0;
                 relation.exit.was_signaled = false;
+                relation.claim_token = 0;
                 relation.state = Process::LinuxChildRelationState::Live;
                 ++parent->linux_child_relation_count;
                 child->linux_parent = parent;
@@ -2521,6 +2524,111 @@ LinuxChildWaitResult ProcessPollLinuxChild(Process* parent, i64 target_pid, Proc
         return LinuxChildWaitResult::Exited;
     }
     return matching_relation ? LinuxChildWaitResult::Pending : LinuxChildWaitResult::NoMatchingChild;
+}
+
+LinuxChildWaitResult ProcessClaimLinuxChild(Process* parent, i64 target_pid, Process::LinuxChildExit* exit_out,
+                                            u64* claim_token_out, u64* observed_sequence_out)
+{
+    KASSERT(parent != nullptr, "core/process", "ProcessClaimLinuxChild null parent");
+    KASSERT(exit_out != nullptr, "core/process", "ProcessClaimLinuxChild null exit output");
+    KASSERT(claim_token_out != nullptr, "core/process", "ProcessClaimLinuxChild null token output");
+    KASSERT(observed_sequence_out != nullptr, "core/process", "ProcessClaimLinuxChild null sequence output");
+
+    *exit_out = Process::LinuxChildExit{};
+    *claim_token_out = 0;
+    *observed_sequence_out = 0;
+    bool claimed = false;
+    bool matching_relation = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state == Process::LinuxChildRelationState::Free ||
+                (target_pid > 0 && static_cast<i64>(relation.exit.pid) != target_pid))
+            {
+                continue;
+            }
+
+            // Live and Reaping rows both keep matching_relation true so a
+            // sibling waiter blocks/retries rather than observing a spurious
+            // ECHILD if the in-flight Reaping caller later aborts on EFAULT or
+            // WNOWAIT.
+            matching_relation = true;
+            if (relation.state != Process::LinuxChildRelationState::Exited)
+            {
+                continue;
+            }
+
+            u64 token = ++parent->linux_child_claim_next_token;
+            if (token == 0)
+            {
+                token = ++parent->linux_child_claim_next_token;
+            }
+            relation.state = Process::LinuxChildRelationState::Reaping;
+            relation.claim_token = token;
+            *exit_out = relation.exit;
+            *claim_token_out = token;
+            claimed = true;
+            break;
+        }
+
+        *observed_sequence_out = __atomic_load_n(&parent->linux_child_event_sequence, __ATOMIC_ACQUIRE);
+    }
+
+    if (claimed)
+        return LinuxChildWaitResult::Exited;
+    return matching_relation ? LinuxChildWaitResult::Pending : LinuxChildWaitResult::NoMatchingChild;
+}
+
+bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token)
+{
+    if (parent == nullptr || claim_token == 0)
+        return false;
+    bool committed = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state != Process::LinuxChildRelationState::Reaping || relation.claim_token != claim_token)
+            {
+                continue;
+            }
+            ClearLinuxChildRelationLocked(parent, relation);
+            committed = true;
+            break;
+        }
+    }
+    if (committed)
+        sched::WaitQueueWakeAll(&parent->linux_wait_wq);
+    return committed;
+}
+
+bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token)
+{
+    if (parent == nullptr || claim_token == 0)
+        return false;
+    bool aborted = false;
+    {
+        sync::SpinLockGuard child_guard(parent->linux_child_exit_lock);
+        for (u64 i = 0; i < Process::kLinuxChildRelationCap; ++i)
+        {
+            Process::LinuxChildRelation& relation = parent->linux_child_relations[i];
+            if (relation.state != Process::LinuxChildRelationState::Reaping || relation.claim_token != claim_token)
+            {
+                continue;
+            }
+            relation.state = Process::LinuxChildRelationState::Exited;
+            relation.claim_token = 0;
+            AdvanceLinuxChildEventLocked(parent);
+            aborted = true;
+            break;
+        }
+    }
+    if (aborted)
+        sched::WaitQueueWakeAll(&parent->linux_wait_wq);
+    return aborted;
 }
 
 sched::WaitQueueBlockResult ProcessWaitForLinuxChildEvent(Process* parent, u64 observed_sequence)
@@ -5148,6 +5256,7 @@ bool LinuxFdDetachSlotLocked(Process* p, u32 fd, LinuxFdDetached* detached)
 
     LinuxFdDetached candidate{};
     candidate.source_fd = fd;
+    candidate.owner_pid = p->pid;
     candidate.snapshot = slot;
     candidate.snapshot.kf_handle = ::duetos::ipc::kHandleInvalid;
     candidate.owns_ofd_ref = slot.ofd != 0;
@@ -5793,10 +5902,16 @@ void LinuxFdDetachedRelease(LinuxFdDetached* detached)
 {
     if (detached == nullptr)
         return;
+    const u32 source_fd = detached->source_fd;
+    const u64 owner_pid = detached->owner_pid;
+    const u8 state = detached->snapshot.state;
+    const u32 pool_idx = detached->snapshot.first_cluster;
     ::duetos::ipc::KObject* object = detached->kfile_ref;
     const u16 ofd = detached->owns_ofd_ref ? detached->snapshot.ofd : 0;
     *detached = {};
     LinuxFdClearSnapshot(&detached->snapshot);
+    if (state == 13 && owner_pid != 0)
+        ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(owner_pid, source_fd, pool_idx);
     ::duetos::ipc::KObjectRelease(object);
     LinuxFdReleaseOfd(ofd);
 }
@@ -5876,6 +5991,8 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 
     ::duetos::ipc::KObject* displaced_object = nullptr;
     u16 displaced_ofd = 0;
+    u8 displaced_state = 0;
+    u32 displaced_pool_idx = 0;
     bool success = false;
     {
         sync::SpinLockGuard guard(destination->linux_fd_lock);
@@ -5913,6 +6030,8 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
         }
 
         displaced_ofd = slot.ofd;
+        displaced_state = slot.state;
+        displaced_pool_idx = slot.first_cluster;
         KASSERT(LinuxFdPublishLocked(slot, transfer->snapshot, replacement_handle, cloexec), "proc/linux-fd",
                 "validated exact-import slot became exhausted under lock");
         LinuxFdConsumeTransfer(transfer);
@@ -5921,6 +6040,9 @@ bool LinuxFdImportExact(Process* destination, u32 destination_fd, LinuxFdTransfe
 
     // These may run pool callbacks/destructors, so they are deliberately after
     // both linux_fd_lock and HandleTable's internal lock have been released.
+    if (displaced_state == 13 && destination->pid != 0)
+        ::duetos::subsystems::linux::internal::PosixMqClearNotifyForFd(destination->pid, destination_fd,
+                                                                       displaced_pool_idx);
     ::duetos::ipc::KObjectRelease(displaced_object);
     LinuxFdReleaseOfd(displaced_ofd);
     return success;

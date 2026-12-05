@@ -1990,6 +1990,37 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
   `exec`/`test`/`String.{match,replace,split,search}`, boot checks 70b–70f in
   `selftest.cpp`, and `tests/host/test_js_regexp_uy.cpp`.
 
+### Wave 9 — exFAT subdirectories + VFS, RFC 8032 Ed25519 + X.509, RFC 6265bis cookies/HTTP trailers/drsh, and Linux wait/mq/copy_file_range + x87/SSE decode (2026-12-05)
+
+- **exFAT Subdirectory Recursion & Multi-Component VFS (`exfat.{h,cpp}`, `mount.cpp`):**
+  Generalized `DirCursor`/`DirSpec` across arbitrary FAT-chained and contiguous
+  `NoFatChain=1` subdirectories (Brent cycle detection, `kMaxSubdirDepth = 32`);
+  added `ExfatFindByPath`, `ExfatListDir`, and ownership-gated `ExfatMkdir`,
+  `ExfatCreateAtPath`, `ExfatAppendAtPath`, `ExfatTruncateAtPath` (with parent
+  Stream-Extension size/checksum updates and `NoFatChain` FAT materialization on
+  growth); wired multi-component lookup into VFS `ExfatLookup` (`exfat_selftest.cpp`
+  Phase 10, `tests/host/test_exfat_subdirs.cpp`).
+- **RFC 8032 PureEd25519 & X.509 `id-Ed25519` (`ed25519.{h,cpp}`, `x509.{h,cpp}`,
+  `x509_verify.{h,cpp}`, `boot_bringup.cpp`):** Added zero-allocation freestanding
+  Ed25519 verification over Wave 8's SHA-512 with strict canonical/non-malleable
+  encoding checks (`S < L`, `y < p`, small-order pubkey rejection, `[ed25519-selftest]
+  PASS`), RFC 8410 `id-Ed25519` (`1.3.101.112`) absent-parameter enforcement, and
+  OpenSSL-verified Ed25519 / cross-family X.509 chain tests (`tests/host/test_ed25519_x509.cpp`).
+- **RFC 6265bis Cookie Security, HTTP/1.1 Trailers & `drsh_desktop` ResizeAck
+  (`cookies.{h,cpp}`, `http.{h,cpp}`, `drsh_desktop.cpp`):** Added built-in Public-Suffix
+  List (`eTLD+1`), IP-literal `Domain=` rejection, `__Secure-`/`__Host-` name prefixes,
+  `SameSite=Strict/Lax/None` enforcement, bounded RFC 9110 §6.5.1 chunked trailer parsing
+  (filtering forbidden framing/cookie/auth trailers), and client-side `kSubResizeAck`
+  viewport negotiation retiring `FIX_NOTE_GAP` (`tests/host/test_net_cookies_http_wave9.cpp`).
+- **Linux Fault-Safe `wait4`/`waitid` + `WNOWAIT`, Per-MQD `mq_notify`, Same-OFD
+  `copy_file_range` & x87 `#MF` / SSE `#XM` Decode (`process.{h,cpp}`, `syscall_stub.cpp`,
+  `msg_queues.cpp`, `extra_syscalls.cpp`, `fp_fault_decode.h`, `traps.cpp`):** Added
+  in-flight `Reaping` claim/commit/abort so `EFAULT` on `wait4`/`waitid` never drops child
+  exit status plus `WNOWAIT` support; added per-MQD `mq_notify` tracking & close/exit
+  cleanup; unlocked safe same-OFD overlapping `copy_file_range`; and added guarded
+  x87 FSW/FCW & SSE MXCSR decoding to exact Windows `STATUS_FLOAT_*` NTSTATUS codes
+  (`tests/host/test_linux_fp_wave9.cpp`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

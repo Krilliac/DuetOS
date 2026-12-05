@@ -931,54 +931,80 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             return kEINVAL;
         }
     }
-    // GAP: same-OFD copies are rejected to avoid recursively taking one
-    // position mutex; add a one-guard non-overlap path when callers need it.
-    if (input.snapshot.ofd == 0 || output.snapshot.ofd == 0 || input.snapshot.ofd == output.snapshot.ofd)
+    if (input.snapshot.ofd == 0 || output.snapshot.ofd == 0)
     {
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEINVAL;
     }
 
+    // Same-OFD copies (fd_in == fd_out or dup'd fds sharing one open-file
+    // description) take the OFD position mutex once so we never recursively
+    // acquire a non-reentrant mutex. Distinct OFDs lock in ascending OFD order.
+    const bool same_ofd = (input.snapshot.ofd == output.snapshot.ofd);
     core::LinuxFdIoGuard input_guard{};
     core::LinuxFdIoGuard output_guard{};
     const bool input_guard_first = input.snapshot.ofd < output.snapshot.ofd;
-    const bool first_entered = input_guard_first ? core::LinuxFdIoGuardEnter(&input, &input_guard)
-                                                 : core::LinuxFdIoGuardEnter(&output, &output_guard);
-    if (!first_entered)
+    if (same_ofd)
     {
-        core::LinuxFdAcquiredRelease(&output);
-        core::LinuxFdAcquiredRelease(&input);
-        return kEINTR;
+        if (!core::LinuxFdIoGuardEnter(&input, &input_guard))
+        {
+            core::LinuxFdAcquiredRelease(&output);
+            core::LinuxFdAcquiredRelease(&input);
+            return kEINTR;
+        }
     }
-    const bool second_entered = input_guard_first ? core::LinuxFdIoGuardEnter(&output, &output_guard)
-                                                  : core::LinuxFdIoGuardEnter(&input, &input_guard);
-    if (!second_entered)
+    else
     {
-        if (input_guard_first)
+        const bool first_entered = input_guard_first ? core::LinuxFdIoGuardEnter(&input, &input_guard)
+                                                     : core::LinuxFdIoGuardEnter(&output, &output_guard);
+        if (!first_entered)
+        {
+            core::LinuxFdAcquiredRelease(&output);
+            core::LinuxFdAcquiredRelease(&input);
+            return kEINTR;
+        }
+        const bool second_entered = input_guard_first ? core::LinuxFdIoGuardEnter(&output, &output_guard)
+                                                      : core::LinuxFdIoGuardEnter(&input, &input_guard);
+        if (!second_entered)
+        {
+            if (input_guard_first)
+                core::LinuxFdIoGuardExit(&input_guard);
+            else
+                core::LinuxFdIoGuardExit(&output_guard);
+            core::LinuxFdAcquiredRelease(&output);
+            core::LinuxFdAcquiredRelease(&input);
+            return kEINTR;
+        }
+    }
+
+    auto exit_guards = [&]()
+    {
+        if (same_ofd)
+        {
             core::LinuxFdIoGuardExit(&input_guard);
-        else
+        }
+        else if (input_guard_first)
+        {
             core::LinuxFdIoGuardExit(&output_guard);
-        core::LinuxFdAcquiredRelease(&output);
-        core::LinuxFdAcquiredRelease(&input);
-        return kEINTR;
-    }
+            core::LinuxFdIoGuardExit(&input_guard);
+        }
+        else
+        {
+            core::LinuxFdIoGuardExit(&input_guard);
+            core::LinuxFdIoGuardExit(&output_guard);
+        }
+    };
+
+    core::LinuxFdIoGuard* const in_guard = &input_guard;
+    core::LinuxFdIoGuard* const out_guard = same_ofd ? &input_guard : &output_guard;
 
     core::Process::LinuxFd input_snapshot{};
     core::Process::LinuxFd output_snapshot{};
-    if (!core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd_in), &input, &input_guard, &input_snapshot) ||
-        !core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd_out), &output, &output_guard, &output_snapshot))
+    if (!core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd_in), &input, in_guard, &input_snapshot) ||
+        !core::LinuxFdRefreshAcquired(p, static_cast<u32>(fd_out), &output, out_guard, &output_snapshot))
     {
-        if (input_guard_first)
-        {
-            core::LinuxFdIoGuardExit(&output_guard);
-            core::LinuxFdIoGuardExit(&input_guard);
-        }
-        else
-        {
-            core::LinuxFdIoGuardExit(&input_guard);
-            core::LinuxFdIoGuardExit(&output_guard);
-        }
+        exit_guards();
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEBADF;
@@ -986,19 +1012,10 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
 
     u64 src_off = static_cast<u64>(explicit_in);
     u64 dst_off = static_cast<u64>(explicit_out);
-    if ((user_off_in == 0 && !core::LinuxFdIoGuardGetOffset(&input_guard, &src_off)) ||
-        (user_off_out == 0 && !core::LinuxFdIoGuardGetOffset(&output_guard, &dst_off)))
+    if ((user_off_in == 0 && !core::LinuxFdIoGuardGetOffset(in_guard, &src_off)) ||
+        (user_off_out == 0 && !core::LinuxFdIoGuardGetOffset(out_guard, &dst_off)))
     {
-        if (input_guard_first)
-        {
-            core::LinuxFdIoGuardExit(&output_guard);
-            core::LinuxFdIoGuardExit(&input_guard);
-        }
-        else
-        {
-            core::LinuxFdIoGuardExit(&input_guard);
-            core::LinuxFdIoGuardExit(&output_guard);
-        }
+        exit_guards();
         core::LinuxFdAcquiredRelease(&output);
         core::LinuxFdAcquiredRelease(&input);
         return kEIO;
@@ -1042,90 +1059,164 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             mm::KFree(stage);
             return 0;
         }
+
+        auto paths_equal = [](const char* a, const char* b) -> bool
+        {
+            for (u64 i = 0; i < sizeof(input_snapshot.path); ++i)
+            {
+                if (a[i] != b[i])
+                    return false;
+                if (a[i] == '\0')
+                    return true;
+            }
+            return true;
+        };
+        const bool same_file = same_ofd || paths_equal(input_snapshot.path, output_snapshot.path);
+        const u64 src_base = src_off;
+        const u64 dst_base = dst_off;
+        const u64 avail_total = src_size - src_base;
+        const u64 to_copy = (len < avail_total) ? len : avail_total;
+        // When copying within the same backing file and destination overlaps
+        // ahead of source (`dst_base > src_base && dst_base < src_base + to_copy`),
+        // copy chunks tail-to-head (memmove direction) so earlier writes never
+        // clobber unread source bytes.
+        const bool copy_backward = same_file && (dst_base > src_base) && ((dst_base - src_base) < to_copy);
+
         u64 total = 0;
         i64 transfer_error = 0;
-        while (total < len && src_off < src_size)
+        if (copy_backward)
         {
-            const u64 avail = src_size - src_off;
-            u64 want = (len - total < avail) ? (len - total) : avail;
-            if (want > kStageCap)
-                want = kStageCap;
-            // Fat32ReadFile reads from offset 0; for v0's small files
-            // that's adequate — read the prefix up to (src_off + want)
-            // and slice. If the file is larger than kStageCap, we'd
-            // need a streamed read; that's a sub-GAP for now.
-            const u64 read_through = src_off + want;
-            if (read_through > kStageCap)
+            u64 remaining = to_copy;
+            while (remaining > 0)
             {
-                transfer_error = kEFBIG;
-                break;
-            }
-            const i64 rd = fs::fat32::Fat32ReadFile(vol, &src_e, stage, read_through);
-            if (rd < 0)
-            {
-                transfer_error = kEIO;
-                break;
-            }
-            if (static_cast<u64>(rd) <= src_off)
-                break;
-            const u64 chunk = static_cast<u64>(rd) - src_off;
-            const u64 to_write = (chunk < want) ? chunk : want;
-            if (dst_off > 0xFFFFFFFFull || to_write > 0xFFFFFFFFull - dst_off)
-            {
-                transfer_error = kEFBIG;
-                break;
-            }
-            // Write at the destination OFD's exact serialized offset.
-            i64 wr = -1;
-            if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
-            {
-                if (dst_off != 0)
+                const u64 want = (remaining < kStageCap) ? remaining : kStageCap;
+                const u64 chunk_src = src_base + (remaining - want);
+                const u64 chunk_dst = dst_base + (remaining - want);
+                const u64 read_through = chunk_src + want;
+                if (read_through > kStageCap || chunk_dst > 0xFFFFFFFFull || want > 0xFFFFFFFFull - chunk_dst)
                 {
-                    transfer_error = kEINVAL;
+                    transfer_error = kEFBIG;
                     break;
                 }
-                wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage + src_off, to_write);
-                if (wr >= 0)
+                const i64 rd = fs::fat32::Fat32ReadFile(vol, &src_e, stage, read_through);
+                if (rd < 0 || static_cast<u64>(rd) < read_through)
                 {
-                    output_flags = static_cast<u8>(output_flags & ~core::Process::kLinuxFdFlagPendingCreate);
-                    fs::fat32::DirEntry de;
-                    if (fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &de))
-                    {
-                        output_first_cluster = de.first_cluster;
-                        output_size = de.size_bytes;
-                        output_cluster_dirty = true;
-                    }
-                    output_metadata_dirty = true;
+                    transfer_error = kEIO;
+                    break;
                 }
-            }
-            else
-            {
-                wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, dst_off, stage + src_off, to_write);
-                if (wr >= 0)
+                const i64 wr =
+                    fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, chunk_dst, stage + chunk_src, want);
+                if (wr < 0 || static_cast<u64>(wr) < want)
                 {
-                    const u32 end = static_cast<u32>(dst_off + static_cast<u64>(wr));
-                    if (end > output_size)
-                        output_size = end;
-                    output_metadata_dirty = true;
+                    transfer_error = kEIO;
+                    break;
                 }
+                const u32 end = static_cast<u32>(chunk_dst + static_cast<u64>(wr));
+                if (end > output_size)
+                    output_size = end;
+                output_metadata_dirty = true;
+                total += static_cast<u64>(wr);
+                remaining -= want;
             }
-            if (wr < 0)
-            {
-                transfer_error = kEIO;
-                break;
-            }
-            total += static_cast<u64>(wr);
-            src_off += static_cast<u64>(wr);
-            dst_off += static_cast<u64>(wr);
-            if (static_cast<u64>(wr) < to_write)
-                break;
         }
+        else
+        {
+            while (total < to_copy)
+            {
+                const u64 cur_src = src_base + total;
+                const u64 cur_dst = dst_base + total;
+                u64 want = to_copy - total;
+                if (want > kStageCap)
+                    want = kStageCap;
+                // Fat32ReadFile reads from offset 0; for v0's small files
+                // that's adequate — read the prefix up to (cur_src + want)
+                // and slice. If the file is larger than kStageCap, we'd
+                // need a streamed read; that's a sub-GAP for now.
+                const u64 read_through = cur_src + want;
+                if (read_through > kStageCap)
+                {
+                    transfer_error = kEFBIG;
+                    break;
+                }
+                const i64 rd = fs::fat32::Fat32ReadFile(vol, &src_e, stage, read_through);
+                if (rd < 0)
+                {
+                    transfer_error = kEIO;
+                    break;
+                }
+                if (static_cast<u64>(rd) <= cur_src)
+                    break;
+                const u64 chunk = static_cast<u64>(rd) - cur_src;
+                const u64 to_write = (chunk < want) ? chunk : want;
+                if (cur_dst > 0xFFFFFFFFull || to_write > 0xFFFFFFFFull - cur_dst)
+                {
+                    transfer_error = kEFBIG;
+                    break;
+                }
+                // Write at the destination OFD's exact serialized offset.
+                i64 wr = -1;
+                if ((output_flags & core::Process::kLinuxFdFlagPendingCreate) != 0)
+                {
+                    if (cur_dst != 0)
+                    {
+                        transfer_error = kEINVAL;
+                        break;
+                    }
+                    wr = fs::fat32::Fat32CreateAtPath(vol, output_snapshot.path, stage + cur_src, to_write);
+                    if (wr >= 0)
+                    {
+                        output_flags = static_cast<u8>(output_flags & ~core::Process::kLinuxFdFlagPendingCreate);
+                        fs::fat32::DirEntry de;
+                        if (fs::fat32::Fat32LookupPath(vol, output_snapshot.path, &de))
+                        {
+                            output_first_cluster = de.first_cluster;
+                            output_size = de.size_bytes;
+                            output_cluster_dirty = true;
+                        }
+                        output_metadata_dirty = true;
+                    }
+                }
+                else
+                {
+                    wr = fs::fat32::Fat32WriteAtPath(vol, output_snapshot.path, cur_dst, stage + cur_src, to_write);
+                    if (wr >= 0)
+                    {
+                        const u32 end = static_cast<u32>(cur_dst + static_cast<u64>(wr));
+                        if (end > output_size)
+                            output_size = end;
+                        output_metadata_dirty = true;
+                    }
+                }
+                if (wr < 0)
+                {
+                    transfer_error = kEIO;
+                    break;
+                }
+                total += static_cast<u64>(wr);
+                if (static_cast<u64>(wr) < to_write)
+                    break;
+            }
+        }
+        src_off = src_base + total;
+        dst_off = dst_base + total;
         mm::KFree(stage);
         ::duetos::core::RecordFsWrite(p, total);
-        if (user_off_in == 0 && !core::LinuxFdIoGuardSetOffset(&input_guard, src_off))
-            return total > 0 ? static_cast<i64>(total) : kEIO;
-        if (user_off_out == 0 && !core::LinuxFdIoGuardSetOffset(&output_guard, dst_off))
-            return total > 0 ? static_cast<i64>(total) : kEIO;
+        if (same_ofd)
+        {
+            // When both arguments share one OFD, advance the shared OFD offset
+            // once for whichever side(s) used implicit offsets.
+            if (user_off_in == 0 && !core::LinuxFdIoGuardSetOffset(in_guard, src_off))
+                return total > 0 ? static_cast<i64>(total) : kEIO;
+            if (user_off_out == 0 && user_off_in != 0 && !core::LinuxFdIoGuardSetOffset(out_guard, dst_off))
+                return total > 0 ? static_cast<i64>(total) : kEIO;
+        }
+        else
+        {
+            if (user_off_in == 0 && !core::LinuxFdIoGuardSetOffset(in_guard, src_off))
+                return total > 0 ? static_cast<i64>(total) : kEIO;
+            if (user_off_out == 0 && !core::LinuxFdIoGuardSetOffset(out_guard, dst_off))
+                return total > 0 ? static_cast<i64>(total) : kEIO;
+        }
 
         if (output_metadata_dirty)
         {
@@ -1136,8 +1227,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
             commit.update_size = true;
             commit.first_cluster = output_first_cluster;
             commit.size = output_size;
-            if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd_out), &output, &output_guard,
-                                                            &commit))
+            if (!core::LinuxFdCommitRegularMetadataAcquired(p, static_cast<u32>(fd_out), &output, out_guard, &commit))
             {
                 return total > 0 ? static_cast<i64>(total) : kEBADF;
             }
@@ -1167,16 +1257,7 @@ i64 DoCopyFileRange(u64 fd_in, u64 user_off_in, u64 fd_out, u64 user_off_out, u6
         return total > 0 || transfer_error == 0 ? static_cast<i64>(total) : transfer_error;
     }();
 
-    if (input_guard_first)
-    {
-        core::LinuxFdIoGuardExit(&output_guard);
-        core::LinuxFdIoGuardExit(&input_guard);
-    }
-    else
-    {
-        core::LinuxFdIoGuardExit(&input_guard);
-        core::LinuxFdIoGuardExit(&output_guard);
-    }
+    exit_guards();
     core::LinuxFdAcquiredRelease(&output);
     core::LinuxFdAcquiredRelease(&input);
     return operation_result;

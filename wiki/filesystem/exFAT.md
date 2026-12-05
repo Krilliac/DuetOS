@@ -5,9 +5,11 @@
 > **Execution context:** Kernel — process context, polling synchronous
 > at probe time
 >
-> **Maturity:** Read + bounded root-directory write (in-place / append /
-> create / truncate); subdirectory recursion deferred. VFS-mounted
-> read-only at `/disk/exfat<N>` for volumes the ownership gate admits.
+> **Maturity:** Read + DuetOS-owned directory & file write (root +
+> recursive subdirectories up to depth 32: `mkdir` / `create` /
+> `in-place` / `append` / `truncate`). VFS-mounted read-only at
+> `/disk/exfat<N>` with multi-component path resolution for volumes the
+> ownership gate admits.
 
 ## Overview
 
@@ -86,6 +88,10 @@ boot sector first and dispatch by signature.
 | `ExfatAppendInRoot(...)`    | Append to a root file, extending the FAT chain, then flush.                 |
 | `ExfatCreateInRoot(...)`    | Create a new root file from a byte buffer, then flush.                      |
 | `ExfatTruncateInRoot(...)`  | Grow / shrink a root file's logical size (zero-fill on grow), then flush.   |
+| `ExfatFindByPath(v, path, out)` | Recursive case-insensitive path lookup across nested subdirectories (depth ≤ 32, cycle-checked, supports both FAT-chained and contiguous `NoFatChain=1` dirs). Backed directly by VFS `ExfatLookup`. |
+| `ExfatListDir(v, path, out, max)` | Enumerate root (`""`/`"/"`) or nested subdirectory entries across full multi-cluster chains. |
+| `ExfatMkdir(v, path)`       | Create a subdirectory on a DuetOS-owned writable volume (allocates/zeros cluster, updates parent StreamExtension on growth, rolls back on failure). |
+| `Exfat{Create,Append,Truncate}AtPath(...)` | Path-addressed file create, append, and truncate inside root or nested subdirectories (with `NoFatChain=1` FAT materialization on growth). |
 
 All write paths refuse a read-only device (`BlockDeviceIsWritable`)
 and route a `BlockDeviceFlush` through to non-volatile media on
@@ -123,11 +129,13 @@ clear.
   registry still caches the first `kMaxDirEntries = 32` entries for
   quick inspection, while on-disk lookup and write operations traverse
   the full root FAT chain (capped at `kMaxRootDirClusters = 1024`).
-- **No subdirectory recursion.** Only the root is walked / written;
-  opening a subdirectory is a future slice. All write APIs are
-  `…InRoot`. The VFS lookup (`ExfatLookup` in `fs/mount.cpp`) inherits
-  the same limit: a path with more than one component past the mount
-  point is a miss, not a mis-resolve.
+- **Subdirectory recursion & multi-component VFS landed (Wave 9).**
+  `ExfatFindByPath`, `ExfatListDir`, `ExfatMkdir`, and
+  `Exfat{Create,Append,Truncate}AtPath` walk and mutate arbitrary nested
+  subdirectories up to `kMaxSubdirDepth = 32` (handling both FAT-chained
+  and `NoFatChain=1` directories and updating parent Stream-Extension
+  sizes/checksums on growth), wired into VFS `ExfatLookup`
+  (`exfat_selftest.cpp` Phase 10, `tests/host/test_exfat_subdirs.cpp`).
 - **No upcase-table awareness.** Case-insensitive matching uses
   raw ASCII; correct exFAT behaviour requires consulting the
   on-disk upcase table for non-ASCII collation.

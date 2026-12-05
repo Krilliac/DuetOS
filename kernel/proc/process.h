@@ -1637,6 +1637,7 @@ struct Process
         Free = 0,
         Live,
         Exited,
+        Reaping,
     };
     struct LinuxChildExit
     {
@@ -1650,6 +1651,7 @@ struct Process
     {
         LinuxChildRelationState state;
         u8 _pad[7];
+        u64 claim_token;
         LinuxChildExit exit;
     };
     Process* linux_parent;
@@ -1661,6 +1663,7 @@ struct Process
     u64 linux_child_relation_count;
     LinuxChildRelation linux_child_relations[kLinuxChildRelationCap];
     u64 linux_child_event_sequence;
+    u64 linux_child_claim_next_token;
     // Serializes relation registration/rollback, child exit publication,
     // and wait4/waitid consumption. CLI is per-CPU and cannot protect this
     // shared state on SMP.
@@ -2106,6 +2109,22 @@ bool ProcessRegisterLinuxChildRelation(Process* parent, Process* child, u64 chil
 /// match any child until Linux process-group identity is implemented.
 LinuxChildWaitResult ProcessPollLinuxChild(Process* parent, i64 target_pid, Process::LinuxChildExit* exit_out,
                                            u64* observed_sequence_out);
+
+/// Atomically claim one matching Exited row by transitioning Exited -> Reaping
+/// with a unique non-zero claim token so sibling waiters cannot double-reap it
+/// while user-space writeback runs outside `linux_child_exit_lock`. Callers
+/// MUST finish every `Exited` claim with `ProcessCommitLinuxChildClaim` (reap)
+/// or `ProcessAbortLinuxChildClaim` (restore to Exited on EFAULT or WNOWAIT).
+LinuxChildWaitResult ProcessClaimLinuxChild(Process* parent, i64 target_pid, Process::LinuxChildExit* exit_out,
+                                            u64* claim_token_out, u64* observed_sequence_out);
+
+/// Finalize a claimed Reaping child row by removing it and waking blocked
+/// waiters. Returns true if `claim_token` matched an active Reaping row.
+bool ProcessCommitLinuxChildClaim(Process* parent, u64 claim_token);
+
+/// Release a claimed Reaping child row back to Exited (for EFAULT recovery or
+/// WNOWAIT non-consuming peek) and wake blocked waiters.
+bool ProcessAbortLinuxChildClaim(Process* parent, u64 claim_token);
 
 /// Block only if the parent's atomic child-event sequence still equals the
 /// value returned with `Pending`. The result distinguishes cancellation from
@@ -2726,6 +2745,7 @@ struct LinuxFdTransfer
 struct LinuxFdDetached
 {
     u32 source_fd;
+    u64 owner_pid;
     Process::LinuxFd snapshot;
     ipc::KObject* kfile_ref;
     bool owns_ofd_ref;
@@ -2968,3 +2988,15 @@ void LinuxFdCloseOnExec(Process* p);
 void LinuxFdSelfTest();
 
 } // namespace duetos::core
+
+namespace duetos::subsystems::linux::internal
+{
+/// Clear a POSIX MQ notification registration if it belongs to `(owner_pid, mqd)`
+/// on queue `pool_idx`. Called outside `linux_fd_lock` when closing/displacing
+/// an mqd slot (`state == 13`).
+void PosixMqClearNotifyForFd(u64 owner_pid, u32 mqd, u32 pool_idx);
+
+/// Clear any remaining POSIX MQ notification registrations owned by `owner_pid`
+/// during process runtime teardown.
+void PosixMqClearNotifyForProcess(u64 owner_pid);
+} // namespace duetos::subsystems::linux::internal

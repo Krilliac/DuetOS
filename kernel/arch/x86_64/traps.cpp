@@ -31,6 +31,7 @@
 #include "arch/x86_64/traps.h"
 
 #include "arch/x86_64/cpu.h"
+#include "arch/x86_64/fp_fault_decode.h"
 #include "arch/x86_64/hypervisor.h"
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/lbr.h"
@@ -1065,7 +1066,41 @@ constexpr ::duetos::u64 kMaxTightRecursion = 8;            // 8 tight descents i
 // deliberately 0 here: they never reach the IsolateTask path (the
 // breakpoint / GDB subsystems claim them first under LogAndContinue
 // policy), so a PE never sees them as a delivered exception.
-static u32 VectorToUserNtStatus(u64 vector)
+// Safe hardware FPU/SSE status sampling for ring-3 #MF (vec 16) and #XM
+// (vec 19). Always guard against CR0.EM (emulated -> #UD) and CR0.TS (task
+// switched -> #NM), and for SSE also CR4.OSFXSR (clear -> #UD). Uses no-wait
+// `fnstsw`/`fnstcw` (never `fstsw`/`fstcw`) so an unmasked pending x87 fault
+// cannot re-raise #MF inside the trap handler.
+static u32 SampleX87AndDecodeNtStatus()
+{
+    constexpr u64 kCr0Em = 1ULL << 2;
+    constexpr u64 kCr0Ts = 1ULL << 3;
+    if ((ReadCr0() & (kCr0Em | kCr0Ts)) != 0ULL)
+    {
+        return kNtStatusFloatInvalidOperation;
+    }
+    u16 fsw = 0;
+    u16 fcw = 0;
+    asm volatile("fnstsw %0" : "=m"(fsw));
+    asm volatile("fnstcw %0" : "=m"(fcw));
+    return DecodeX87FswToNtStatus(fsw, fcw);
+}
+
+static u32 SampleMxcsrAndDecodeNtStatus()
+{
+    constexpr u64 kCr0Em = 1ULL << 2;
+    constexpr u64 kCr0Ts = 1ULL << 3;
+    constexpr u64 kCr4Osfxsr = 1ULL << 9;
+    if ((ReadCr0() & (kCr0Em | kCr0Ts)) != 0ULL || (ReadCr4() & kCr4Osfxsr) == 0ULL)
+    {
+        return kNtStatusFloatMultipleTraps;
+    }
+    u32 mxcsr = 0;
+    asm volatile("stmxcsr %0" : "=m"(mxcsr));
+    return DecodeMxcsrToNtStatus(mxcsr);
+}
+
+static u32 VectorToUserNtStatus(u64 vector, bool sample_live_fp = false)
 {
     switch (vector)
     {
@@ -1082,17 +1117,19 @@ static u32 VectorToUserNtStatus(u64 vector)
     case 14:
         return 0xC0000005; // #PF STATUS_ACCESS_VIOLATION
     case 16:
-        // GAP: x87 #MF carries a status word distinguishing
-        // divide-by-zero / overflow / underflow / inexact / denormal
-        // / invalid; we deliver the generic
-        // STATUS_FLOAT_INVALID_OPERATION rather than decoding the FSW.
-        return 0xC0000090; // #MF STATUS_FLOAT_INVALID_OPERATION
+        if (sample_live_fp)
+        {
+            return SampleX87AndDecodeNtStatus();
+        }
+        return kNtStatusFloatInvalidOperation; // #MF fallback
     case 17:
         return 0x80000002; // #AC STATUS_DATATYPE_MISALIGNMENT
     case 19:
-        // GAP: SSE #XM's specific exception lives in MXCSR; we deliver
-        // the generic multiple-traps code rather than decoding it.
-        return 0xC00002B4; // #XM STATUS_FLOAT_MULTIPLE_TRAPS
+        if (sample_live_fp)
+        {
+            return SampleMxcsrAndDecodeNtStatus();
+        }
+        return kNtStatusFloatMultipleTraps; // #XM fallback
     default:
         return 0; // no structured-exception analogue
     }
@@ -2139,6 +2176,10 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // EXCEPTION_* value sees the right one. #BP/#DB are absent —
         // they are claimed earlier by the breakpoint / GDB subsystems
         // under LogAndContinue policy and never reach this block.
+        // Sample live x87 FSW/FCW (#MF) or SSE MXCSR (#XM) once while the
+        // faulting ring-3 FP state is untouched, so SEH delivery and the
+        // ring-3 minidump agree on the exact decoded STATUS_FLOAT_* code.
+        const u32 decoded_user_ntstatus = VectorToUserNtStatus(frame->vector, /*sample_live_fp=*/true);
         {
             // A ring-3 `int 0x29` arrives here as a #GP, and the
             // table below would call it STATUS_ACCESS_VIOLATION at a
@@ -2149,7 +2190,7 @@ extern "C" void TrapDispatch(TrapFrame* frame)
             // Windows reports, so a __try/__except filtering on
             // STATUS_STACK_BUFFER_OVERRUN sees the right value and the
             // boot log names the failure instead of hiding it.
-            u32 seh_status = VectorToUserNtStatus(frame->vector);
+            u32 seh_status = decoded_user_ntstatus;
             if (stack_guard_hit)
             {
                 // Name the failure the way Windows does, so a PE's
@@ -2265,7 +2306,7 @@ extern "C" void TrapDispatch(TrapFrame* frame)
         // .dmp's exception code matches what a covering __try/__except
         // would have seen. Vectors with no structured-exception
         // analogue fall back to STATUS_BREAKPOINT (0x80000003).
-        u32 user_ntstatus = VectorToUserNtStatus(frame->vector);
+        u32 user_ntstatus = decoded_user_ntstatus;
         if (user_ntstatus == 0)
         {
             user_ntstatus = 0x80000003;
@@ -2806,6 +2847,10 @@ void TrapsSelfTest()
     ntmap_ok &= (VectorToUserNtStatus(19) == 0xC00002B4); // #XM
     ntmap_ok &= (VectorToUserNtStatus(3) == 0);           // #BP — no analogue
     ntmap_ok &= (VectorToUserNtStatus(15) == 0);          // reserved — no analogue
+    ntmap_ok &= (DecodeX87FswToNtStatus(0x0041u, 0x0000u) == kNtStatusFloatStackCheck);
+    ntmap_ok &= (DecodeX87FswToNtStatus(0x0004u, 0x0000u) == kNtStatusFloatDivideByZero);
+    ntmap_ok &= (DecodeMxcsrToNtStatus(0x0004u) == kNtStatusFloatDivideByZero);
+    ntmap_ok &= (DecodeMxcsrToNtStatus(0x000Cu) == kNtStatusFloatMultipleTraps);
     if (ntmap_ok)
     {
         SerialWrite("[traps] vector->NTSTATUS table OK (SEH delivery + minidump share one map)\n");

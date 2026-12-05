@@ -19,10 +19,11 @@
  *   1. Signature(s): every certificate in the path is signed by the
  *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256,
  *      SHA-384, or SHA-512), RSASSA-PSS (SHA-256 / SHA-384 / SHA-512
- *      with matching MGF1 and saltLen == hLen), OR ECDSA + SHA-256 /
- *      SHA-384 / SHA-512 over NIST P-256 / P-384 — terminating at a key
- *      we trust a priori, with strict inner TBS == outer signatureAlgorithm
- *      byte-for-byte equality.
+ *      with matching MGF1 and saltLen == hLen), ECDSA + SHA-256 /
+ *      SHA-384 / SHA-512 over NIST P-256 / P-384, OR Ed25519 (RFC 8410
+ *      id-Ed25519 with absent AlgorithmIdentifier parameters) —
+ *      terminating at a key we trust a priori, with strict inner TBS ==
+ *      outer signatureAlgorithm byte-for-byte equality.
  *   2. Chain-to-anchor: the path terminates at a certificate whose
  *      public key is in our embedded trust store (a small set of
  *      self-signed roots). Depth is bounded at 4 (leaf + up to 3
@@ -87,15 +88,16 @@
  *
  * Supported signature primitives: RSA-PKCS#1 v1.5 + SHA-256/384/512,
  * RSASSA-PSS + SHA-256/384/512 (MGF1 matching hash, saltLen == hLen),
- * and ECDSA over NIST P-256 and P-384 with SHA-256/384/512. The EC math
- * lives in net/ec.{h,cpp}; SHA-384/512 in crypto/sha384.{h,cpp} and
- * crypto/sha512.{h,cpp}.
+ * ECDSA over NIST P-256 and P-384 with SHA-256/384/512, and Ed25519
+ * (RFC 8032 / RFC 8410 id-Ed25519). The EC math lives in net/ec.{h,cpp};
+ * Ed25519 in crypto/ed25519.{h,cpp}; SHA-384/512 in crypto/sha384.{h,cpp}
+ * and crypto/sha512.{h,cpp}.
  *
  * GAP (deliberately unimplemented — fail closed on each):
- *   - Other signature schemes: Ed25519/Ed448, ECDSA over P-521 /
- *     brainpool, legacy sha1WithRSA / ecdsa-with-SHA1, RSA-PSS with
- *     mismatched hash/MGF1 or non-hLen saltLength. A cert signed any
- *     other way fails verification.
+ *   - Other signature schemes: Ed448, ECDSA over P-521 / brainpool,
+ *     legacy sha1WithRSA / ecdsa-with-SHA1, RSA-PSS with mismatched
+ *     hash/MGF1 or non-hLen saltLength. A cert signed any other way
+ *     fails verification.
  *   - Name constraints and the rest of the keyUsage / extendedKeyUsage
  *     policy surface are not IMPLEMENTED (only keyCertSign is enforced,
  *     on issuers) — but they are not ignored either: because check 6

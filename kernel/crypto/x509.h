@@ -57,6 +57,7 @@ inline constexpr u8 kOidEcdsaSha256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x0
 inline constexpr u8 kOidEcdsaSha384[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03};
 inline constexpr u8 kOidEcdsaSha512[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04};
 inline constexpr u8 kOidSha1WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05};
+inline constexpr u8 kOidEd25519[] = {0x2B, 0x65, 0x70}; // 1.3.101.112 (RFC 8410)
 
 enum class SignatureAlgo : u8
 {
@@ -69,6 +70,7 @@ enum class SignatureAlgo : u8
     EcdsaWithSha384,
     EcdsaWithSha512,
     Sha1WithRsa,
+    Ed25519,
 };
 
 /// Parsed view over an X.509 v3 certificate. All byte slices
@@ -103,6 +105,12 @@ struct Certificate
     // algorithm OID is rsaEncryption.
     RsaPublicKey subject_rsa;
     bool subject_rsa_present;
+
+    // Subject's Ed25519 public key (RFC 8410 §4), populated when the
+    // SPKI algorithm OID is id-Ed25519 (1.3.101.112) with absent
+    // parameters and an exact 32-byte BIT STRING (unused_bits == 0).
+    u8 subject_ed25519[32];
+    bool subject_ed25519_present;
 
     // Slices into TBSCertificate for callers that want them
     // (validity check, subject DN match). Empty (nullptr,0)

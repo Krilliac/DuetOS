@@ -59,7 +59,8 @@ the panic-time persistence flush).
 | Big-integer | [`crypto/bigint.h`](../../kernel/crypto/bigint.h) | up to RSA-4096 modulus (test vector `bigint_rsa4096_vector.h`) | RSA modexp backing store |
 | RSA (PKCS#1 / PSS) | [`crypto/rsa.h`](../../kernel/crypto/rsa.h) | 2048 / 4096-bit | PKCS#1 v1.5 (SHA-256/384/512) and RSASSA-PSS (SHA-256/384/512) signature verification for X.509 & TLS |
 | ASN.1 DER | [`crypto/asn1.h`](../../kernel/crypto/asn1.h) | TLV parse | X.509 certificate decode |
-| X.509 | [`crypto/x509.h`](../../kernel/crypto/x509.h) | DER certificate parse + RSA signature check | Certificate-chain verification (future TLS / image signing) |
+| X.509 | [`crypto/x509.h`](../../kernel/crypto/x509.h) | DER certificate parse + RSA/ECDSA/Ed25519 SPKI decode | Certificate-chain verification (TLS / image signing) |
+| Ed25519 (RFC 8032) | [`crypto/ed25519.h`](../../kernel/crypto/ed25519.h) | 32-byte pubkey, 64-byte signature over SHA-512 | X.509 `id-Ed25519` (`1.3.101.112`) signature verification |
 
 ### Modern: BLAKE2b, ChaCha20-Poly1305, Argon2id
 
@@ -106,6 +107,7 @@ the spec's test appendix:
 | PBKDF2-HMAC-SHA256 | RFC 7914 §11 |
 | SHA-384 | FIPS 180-4 |
 | SHA-512 | FIPS 180-4 (`[sha512-selftest] PASS`, `tests/host/test_sha512_x509.cpp`) |
+| Ed25519 | RFC 8032 §7.1 + malleability/small-order reject (`[ed25519-selftest] PASS`, `tests/host/test_ed25519_x509.cpp`) |
 | HKDF | RFC 5869 §A |
 | AES-GCM | NIST SP 800-38D test vectors |
 | RSA / X.509 | self-signed test cert + `bigint_rsa4096_vector.h` modexp vector |
@@ -149,10 +151,11 @@ the cap table.
 
 ## Known Limits / GAPs
 
-- **Ed25519 / P-521 not yet implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
-  over SHA-256/384/512), X25519 (`crypto/x25519.h`), and NIST P-256/P-384
-  ECDSA (`net/ec.h`, uncompressed + compressed SEC1 points) are live;
-  Ed25519 and P-521 fail closed.
+- **P-521 / Ed448 not yet implemented.** RSA (PKCS#1 v1.5 + RSASSA-PSS
+  over SHA-256/384/512), Ed25519 (`crypto/ed25519.h`, RFC 8032), X25519
+  (`crypto/x25519.h`), and NIST P-256/P-384 ECDSA (`net/ec.h`,
+  uncompressed + compressed SEC1 points) are live; P-521 and Ed448 fail
+  closed.
 - **PBKDF2 is locked to 4096 iters in the WPA2 path.** That is the
   spec; if you want stronger stretch for password storage, use
   Argon2id (V2 password hash) instead.

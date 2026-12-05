@@ -369,12 +369,11 @@ constinit VfsBackendOps g_fat32_ops = {&Fat32Lookup};
 // else (`VfsNode::exfat_volume_idx`, `ExfatVolumeByIndex`, the
 // selftest, shell_fsio.cpp) deals in the true, un-offset registry
 // index. See the auto-mount loop in boot_bringup.cpp, which passes
-// `i + 1`. Only the root directory is addressable — exFAT has no
-// subdirectory recursion yet (fs/exfat.h header GAP), so a subpath
-// naming anything past the bare mount point or a single root-dir
-// entry is a miss. The bare mount point resolves to a synthetic
-// root-directory DirEntry, mirroring Fat32LookupPath's synthetic root
-// (fs/fat32_lookup.cpp).
+// `i + 1`. Multi-component subdirectory paths (components up to 255
+// chars, depth up to `kMaxSubdirDepth`) resolve on disk via
+// `exfat::ExfatFindByPath`. The bare mount point resolves to a
+// synthetic root-directory DirEntry, mirroring Fat32LookupPath's
+// synthetic root (fs/fat32_lookup.cpp).
 bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr || block_handle == 0)
@@ -400,7 +399,8 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
         // dirent backs the root itself, same as FAT32's synthetic root).
         exfat::DirEntry root{};
         root.name[0] = '\0';
-        root.attributes = 0x10; // FAT-style DIR bit
+        root.attributes = exfat::kAttrDirectory; // FAT-style DIR bit
+        root.no_fat_chain = false;
         root.first_cluster = v->first_cluster_of_root;
         root.valid_data_len = 0;
         root.size_bytes = 0;
@@ -411,25 +411,8 @@ bool ExfatLookup(u32 block_handle, const char* subpath, void* out_node)
         return true;
     }
 
-    // Single root-dir component only. A second '/' means the caller is
-    // asking for something inside a subdirectory, or the component
-    // overran the name buffer — either way, unsupported: miss rather
-    // than mis-resolve.
-    char comp[128];
-    u32 ci = 0;
-    while (p[ci] != '\0' && p[ci] != '/' && ci + 1 < sizeof(comp))
-    {
-        comp[ci] = p[ci];
-        ++ci;
-    }
-    if (p[ci] != '\0')
-    {
-        return false;
-    }
-    comp[ci] = '\0';
-
     exfat::DirEntry entry{};
-    if (!exfat::ExfatLookupRootEntry(vol_idx, comp, &entry))
+    if (!exfat::ExfatFindByPath(v, subpath, &entry))
     {
         return false;
     }
@@ -736,12 +719,11 @@ const VfsBackendOps* VfsBackendForFsType(FsType t)
         // `NtfsSelfTest`.
         return &g_ntfs_ops;
     case FsType::Exfat:
-        // Read-only backend: root directory only (no subdirectory
-        // recursion — see fs/exfat.h header GAP). The mutation API
-        // (ExfatWriteInPlace / ExfatAppendInRoot / ExfatCreateInRoot /
-        // ExfatTruncateInRoot) exists in fs/exfat.cpp but is deliberately
-        // NOT reachable through this vtable — VfsBackendLookupFn has no
-        // write arm, and this slice only exposes reads.
+        // Read-only VFS backend with multi-component subdirectory resolution
+        // (`ExfatFindByPath`). The mutation API (ExfatWriteInPlace /
+        // ExfatMkdir / Exfat*AtPath / Exfat*InRoot) exists in fs/exfat.cpp
+        // but is deliberately NOT reachable through this vtable —
+        // VfsBackendLookupFn has no write arm.
         return &g_exfat_ops;
     case FsType::Ramfs:
     default:

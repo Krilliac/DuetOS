@@ -4,52 +4,63 @@
 #include "util/types.h"
 
 /*
- * DuetOS — exFAT driver, v0 probe + root-directory walk.
+ * DuetOS — exFAT driver: probe, multi-cluster directory walk,
+ * subdirectory recursion, and path-based read/write/mkdir.
  *
  * exFAT boot sector (sector 0) signature is "EXFAT   " (EXFAT +
  * 3 spaces) at offset 3. Unlike FAT32 and NTFS, exFAT uses a
  * much simpler boot record layout but still shares the 0x55AA
  * boot signature at offset 510.
  *
- * The root directory is a FAT-chained sequence of 32-byte directory
- * entries starting at `first_cluster_of_root`. Each logical "file"
- * is made of a primary entry (type 0x85 File Directory Entry),
- * followed by a stream-extension entry (type 0xC0, carries size +
- * first-cluster + name length), followed by 1..17 file-name entries
- * (type 0xC1, each carries 15 UTF-16 chars, up to 255 code units =
- * 19 slots = 608 bytes). We walk the root directory's full cluster
- * chain (no subdirectory recursion), assembling dirent sets across
+ * Directories (root and subdirectories) are cluster streams of 32-byte
+ * directory entries starting at `first_cluster_of_root` (for root,
+ * always FAT-chained) or a subdirectory's `first_cluster` (either
+ * FAT-chained or contiguous `NoFatChain=1` per Microsoft exFAT spec
+ * §7.6.1). Each logical file or subdirectory is made of a primary entry
+ * (type 0x85 File Directory Entry), followed by a stream-extension
+ * entry (type 0xC0, carries size + first-cluster + name length +
+ * allocation flags), followed by 1..17 file-name entries (type 0xC1,
+ * each carries 15 UTF-16 chars, up to 255 code units = 19 slots = 608
+ * bytes). We walk full directory cluster streams (root and arbitrary
+ * subdirectories up to kMaxSubdirDepth), assembling dirent sets across
  * sector and cluster boundaries into `DirEntry` records.
  *
  * Scope:
  *   - Signature probe + boot-sector record.
- *   - Multi-cluster root-directory walk with cross-sector and
+ *   - Multi-cluster directory walk (root and subdirectories, both
+ *     FAT-chained and contiguous NoFatChain=1) with cross-sector and
  *     cross-cluster dirent-set assembly (up to 255-character names).
- *   - Up to kMaxDirEntries entries captured per volume snapshot
- *     (on-disk root lookups walk the full chain beyond that cap).
- *   - Root-directory file mutation: write-in-place, append/grow,
- *     create (growing the root directory cluster chain as needed),
- *     truncate. Mirrors the proven FAT32 write path
- *     (kernel/fs/fat32_write.cpp + fat32_create.cpp): allocate
- *     free clusters, chain them through the FAT (4-byte LE
- *     entries, EOC == 0xFFFFFFFF), flip the allocation-bitmap
- *     bits, then plant / patch the File (0x85) + Stream-Extension
- *     (0xC0) + FileName (0xC1) dirent set across arbitrary sector
- *     and cluster boundaries with exact SetChecksum and NameHash.
- *   - Offset-aware root-directory file read (ExfatReadAt), mirroring
- *     fat32::Fat32ReadAt. This is the read-dispatch entry point the
- *     VFS mount tier (VfsBackend::Exfat, fs/vfs.h) drives; a volume
+ *   - Up to kMaxDirEntries entries captured per volume root snapshot
+ *     (on-disk lookups and directory listings walk full streams beyond
+ *     that cap).
+ *   - Path-based resolution (`ExfatFindByPath`) and directory listing
+ *     (`ExfatListDir`), bounded by `kMaxSubdirDepth` and `kMaxDirClusters`
+ *     with cycle detection.
+ *   - Root-directory and path-based file/subdirectory mutation:
+ *     write-in-place, append/grow, create, mkdir, truncate. Mirrors the
+ *     proven FAT32 write path (kernel/fs/fat32_write.cpp +
+ *     fat32_create.cpp): allocate free clusters, chain them through the
+ *     FAT (4-byte LE entries, EOC == 0xFFFFFFFF), flip the allocation-
+ *     bitmap bits, update parent Stream-Extension DataLength /
+ *     ValidDataLength + SetChecksum when a subdirectory grows (converting
+ *     NoFatChain=1 subdirectories to FAT-chained on growth), and plant /
+ *     patch the File (0x85) + Stream-Extension (0xC0) + FileName (0xC1)
+ *     dirent set across arbitrary sector and cluster boundaries with
+ *     exact SetChecksum and NameHash.
+ *   - Offset-aware file read (`ExfatReadAt`), mirroring
+ *     `fat32::Fat32ReadAt`. This is the read-dispatch entry point the
+ *     VFS mount tier (`VfsBackend::Exfat`, fs/vfs.h) drives; a volume
  *     only reaches that tier if it passed the ownership gate below.
  *
  * Not in scope (precise GAPs annotated at the call sites):
- *   - Subdirectory targets — create/append/truncate operate on
- *     the ROOT directory only.
  *   - Up-case-table-aware name hashing — v0 up-cases ASCII
  *     a-z → A-Z only; the on-disk Up-case Table dirent is not
  *     parsed, so names with non-ASCII letters hash with their raw
  *     code units (still self-consistent on our own volumes).
- *   - Defragmentation / contiguous (NoFatChain) allocation — every
- *     file we create is FAT-chained.
+ *   - Defragmentation / contiguous (NoFatChain) creation — every new
+ *     file or subdirectory we create is FAT-chained (pre-existing
+ *     NoFatChain=1 streams are read natively and materialized into the
+ *     FAT when grown).
  *   - TexFAT (the transactional safe-FAT second FAT) — volumes
  *     with NumberOfFats == 2 get only FAT #1 maintained.
  *
@@ -72,9 +83,17 @@ inline constexpr u32 kMaxNameUnits = 255;
 /// secondary entries while bounding scratch storage.
 inline constexpr u32 kMaxDirentSetSlots = 32;
 
-/// Hard bound on clusters traversed in a root directory cluster chain
+/// Hard bound on clusters traversed in any directory cluster stream
 /// (guards against hostile or cyclic FAT tables; strictly <= kMaxChainClusters).
-inline constexpr u32 kMaxRootDirClusters = 1024;
+inline constexpr u32 kMaxDirClusters = 1024;
+/// Backwards-compatible alias for root-directory cluster traversal cap.
+inline constexpr u32 kMaxRootDirClusters = kMaxDirClusters;
+
+/// Maximum path component nesting depth accepted by path-based exFAT APIs.
+inline constexpr u32 kMaxSubdirDepth = 32;
+
+/// FAT-style directory attribute bit in File Directory Entry (0x85).
+inline constexpr u8 kAttrDirectory = 0x10;
 
 /// Logical-to-physical coordinates for a 32-byte directory slot inside a
 /// cluster-chained directory stream.
@@ -262,9 +281,10 @@ struct DirEntry
 {
     char name[kMaxNameUnits + 1]; // UTF-16 decoded to ASCII (up to 255 code units + NUL); non-ASCII -> '?'
     u8 attributes;                // FAT-style attribute byte (0x10 = DIR, 0x20 = ARCH)
-    u32 first_cluster;            // first cluster of the file data
+    bool no_fat_chain;            // Stream-Extension GeneralSecondaryFlags bit 1 (contiguous stream, spec §7.6.1)
+    u32 first_cluster;            // first cluster of the file/directory data
     u64 valid_data_len;           // "valid" length (always <= size_bytes)
-    u64 size_bytes;               // file size
+    u64 size_bytes;               // file/directory size
 };
 
 struct Volume
@@ -321,12 +341,13 @@ void ExfatResetRegistry();
 void ExfatRefreshVolume(u32 index);
 
 // ---------------------------------------------------------------
-// Write path (root directory only — see header GAP list). All take
-// a non-const Volume* because a successful create/append/truncate
-// refreshes the cached root snapshot (root_entries / root_entry_count)
-// so a follow-up read sees the new state without a re-probe. They
-// fail with -1 / false on a read-only device, full disk, I/O error,
-// or a target outside the supported (root-dir, FAT-chained) shape.
+// Lookup, directory listing, and write path (root + subdirectories).
+// Mutating calls take a non-const Volume* so root-level changes
+// refresh the cached root snapshot (root_entries / root_entry_count)
+// and a follow-up read sees the new state without a re-probe. All
+// mutations enforce DuetOS ownership (`ExfatVolumeIsDuetOsOwned`) and
+// `BlockDeviceIsWritable`, failing with -1 / false on a foreign volume,
+// read-only device, full disk, invalid path, or I/O error.
 // ---------------------------------------------------------------
 
 /// Look up `name` (case-insensitive 8.3-or-long, as decoded into
@@ -340,6 +361,21 @@ const DirEntry* ExfatFindInRoot(const Volume* v, const char* name);
 /// ExfatFindInRoot: a successful mutation may refresh the registry snapshot
 /// concurrently.
 bool ExfatLookupRootEntry(u32 index, const char* name, DirEntry* out);
+
+/// Resolve a normalized volume-relative path (e.g. `"SUB1/SUB2/FILE.TXT"`,
+/// optional single leading `'/'`) on disk from the root directory. Rejects
+/// empty paths/components, `"."`, `".."`, NUL/control chars, component
+/// lengths > `kMaxNameUnits` (255), nesting depth > `kMaxSubdirDepth` (32),
+/// non-directory interior components, and corrupt/cyclic directory streams.
+/// Writes the resolved file or directory `DirEntry` to `*out_entry`.
+bool ExfatFindByPath(const Volume* v, const char* rel_path, DirEntry* out_entry);
+
+/// Enumerate entries in the directory named by `rel_path` (`""` or `"/"`
+/// lists the root directory). Writes up to `max_entries` entries into
+/// `out_entries` and returns the number of entries written (`0..max_entries`),
+/// or `-1` on an invalid path, missing or non-directory target, I/O error,
+/// or corrupt/cyclic directory stream.
+i32 ExfatListDir(const Volume* v, const char* rel_path, DirEntry* out_entries, u32 max_entries);
 
 /// Offset-aware read-only access, mirroring `fat32::Fat32ReadAt`. Reads
 /// up to `len` bytes starting at byte `offset` in `e`'s data into `out`.
@@ -389,6 +425,31 @@ i64 ExfatCreateInRoot(Volume* v, const char* name, const void* buf, u64 len);
 /// the append path, shrinks by trimming the cluster chain + freeing
 /// the bitmap bits, or no-ops when equal. Returns the new size or -1.
 i64 ExfatTruncateInRoot(Volume* v, const char* name, u64 new_size);
+
+/// Create a new subdirectory at `rel_path` (all parent directories must
+/// already exist). Allocates and zeros 1 directory cluster, grows the
+/// parent directory if needed (updating parent Stream-Extension
+/// DataLength/ValidDataLength + SetChecksum, and materializing a
+/// NoFatChain=1 parent's FAT chain), plants the File (0x85, attr 0x10) +
+/// Stream-Extension (0xC0) + FileName (0xC1)* dirent set secondary-before-
+/// primary, and rolls back on failure. Gated on `ExfatVolumeIsDuetOsOwned`
+/// and `BlockDeviceIsWritable`.
+bool ExfatMkdir(Volume* v, const char* rel_path);
+
+/// Create a new regular file at `rel_path` (parent directories must exist)
+/// with initial content `[buf, buf+len)`. Grows the parent directory as
+/// needed, writes payload clusters before committing the dirent set, and
+/// rolls back allocated clusters on failure. Returns `len` on success or -1.
+i64 ExfatCreateAtPath(Volume* v, const char* rel_path, const void* buf, u64 len);
+
+/// Append `len` bytes to the regular file at `rel_path`, allocating and
+/// chaining clusters as needed (materializing a NoFatChain=1 file first)
+/// and updating Stream-Extension sizes + SetChecksum. Returns `len` or -1.
+i64 ExfatAppendAtPath(Volume* v, const char* rel_path, const void* buf, u64 len);
+
+/// Truncate the regular file at `rel_path` to `new_size` (zero-filling on
+/// growth, freeing tail clusters on shrink). Returns `new_size` or -1.
+i64 ExfatTruncateAtPath(Volume* v, const char* rel_path, u64 new_size);
 
 /// Boot self-test: builds a synthetic exFAT volume in a RAM block
 /// device and drives the write path (create -> find -> write-in-place

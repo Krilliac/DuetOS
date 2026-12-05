@@ -520,9 +520,7 @@ void ExfatSelfTest()
         Fail("vfs-miss");
         return;
     }
-    // A path reaching past the root (subdirectory descent) is
-    // unsupported by design (fs/exfat.h header GAP) and must also miss
-    // rather than mis-resolve.
+    // A nonexistent subdirectory path must miss rather than mis-resolve.
     const VfsNode deep = VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/SUB/FILE.TXT", 64);
     if (VfsNodeIsValid(deep) || deep.backend != VfsBackend::Invalid)
     {
@@ -781,9 +779,144 @@ void ExfatSelfTest()
         }
     }
 
+    // ---- Phase 10: subdirectory recursion, path-based CRUD, directory
+    // listing, multi-component VFS lookup/read, and negative checks.
+    {
+        if (!ExfatMkdir(v, "/SUB1") || ExfatMkdir(v, "/SUB1"))
+        {
+            Fail("subdir-mkdir-sub1");
+            return;
+        }
+        if (!ExfatMkdir(v, "/SUB1/SUB2") || ExfatMkdir(v, "/SUB1/SUB2"))
+        {
+            Fail("subdir-mkdir-sub2");
+            return;
+        }
+        const u8 deep_init[] = "deep-in-exfat!";
+        if (ExfatCreateAtPath(v, "/SUB1/SUB2/DEEP.TXT", deep_init, 14) != 14)
+        {
+            Fail("subdir-create");
+            return;
+        }
+        const u8 deep_add[] = "+more";
+        if (ExfatAppendAtPath(v, "/SUB1/SUB2/DEEP.TXT", deep_add, 5) != 5)
+        {
+            Fail("subdir-append");
+            return;
+        }
+        if (ExfatTruncateAtPath(v, "/SUB1/SUB2/DEEP.TXT", 16) != 16)
+        {
+            Fail("subdir-truncate");
+            return;
+        }
+
+        static DirEntry deep_ent{};
+        if (!ExfatFindByPath(v, "/SUB1/SUB2/DEEP.TXT", &deep_ent) || (deep_ent.attributes & kAttrDirectory) != 0 ||
+            deep_ent.size_bytes != 16u)
+        {
+            Fail("subdir-find-by-path");
+            return;
+        }
+        u8 dbuf[32] = {};
+        if (ExfatReadAt(v, &deep_ent, 0, dbuf, 16) != 16 || !BytesMatch(dbuf, "deep-in-exfat!+m", 16))
+        {
+            Fail("subdir-read");
+            return;
+        }
+
+        static DirEntry list[16]{};
+        const i32 n_sub1 = ExfatListDir(v, "/SUB1", list, 16);
+        if (n_sub1 != 1 || (list[0].attributes & kAttrDirectory) == 0)
+        {
+            Fail("subdir-list-sub1");
+            return;
+        }
+        const i32 n_sub2 = ExfatListDir(v, "/SUB1/SUB2", list, 16);
+        if (n_sub2 != 1 || (list[0].attributes & kAttrDirectory) != 0 || list[0].size_bytes != 16u)
+        {
+            Fail("subdir-list-sub2");
+            return;
+        }
+        const i32 n_root = ExfatListDir(v, "/", list, 16);
+        if (n_root != 12)
+        {
+            Fail("subdir-list-root");
+            return;
+        }
+
+        // Sync registry volume and verify multi-component VFS resolution + read.
+        ExfatRefreshVolume(probed.value());
+        const MountId mid10 = VfsMount("/mnt/exfat-selftest", FsType::Exfat, probed.value() + 1);
+        if (mid10 == kInvalidMountId)
+        {
+            Fail("subdir-vfs-mount");
+            return;
+        }
+        const VfsNode deep_node = VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/SUB1/SUB2/DEEP.TXT", 128);
+        if (deep_node.backend != VfsBackend::Exfat || !VfsNodeIsFile(deep_node) || VfsNodeIsDir(deep_node) ||
+            VfsNodeSize(deep_node) != 16u || deep_node.exfat_volume_idx != probed.value())
+        {
+            (void)VfsUmount(mid10);
+            Fail("subdir-vfs-resolve-deep");
+            return;
+        }
+        const Volume* vvol10 = ExfatVolumeByIndex(deep_node.exfat_volume_idx);
+        u8 vdbuf[16] = {};
+        if (vvol10 == nullptr || ExfatReadAt(vvol10, &deep_node.exfat_entry, 0, vdbuf, 16) != 16 ||
+            !BytesMatch(vdbuf, "deep-in-exfat!+m", 16))
+        {
+            (void)VfsUmount(mid10);
+            Fail("subdir-vfs-read-deep");
+            return;
+        }
+        const VfsNode dir_node = VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/SUB1/SUB2", 128);
+        if (dir_node.backend != VfsBackend::Exfat || !VfsNodeIsDir(dir_node) || VfsNodeIsFile(dir_node) ||
+            ExfatReadAt(vvol10, &dir_node.exfat_entry, 0, vdbuf, 1) != -1)
+        {
+            (void)VfsUmount(mid10);
+            Fail("subdir-vfs-dir-node");
+            return;
+        }
+        if (VfsNodeIsValid(VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/HELLO.TXT/DEEP.TXT", 128)) ||
+            VfsNodeIsValid(VfsResolve(RamfsTrustedRoot(), "/mnt/exfat-selftest/SUB1/../HELLO.TXT", 128)))
+        {
+            (void)VfsUmount(mid10);
+            Fail("subdir-vfs-neg");
+            return;
+        }
+        if (!VfsUmount(mid10))
+        {
+            Fail("subdir-vfs-umount");
+            return;
+        }
+
+        // Direct API negative checks: `..`, file-as-parent, non-dir list,
+        // and foreign-volume ExfatMkdir refusal.
+        if (ExfatMkdir(v, "/SUB1/../BAD") || ExfatFindByPath(v, "/SUB1/../HELLO.TXT", &deep_ent))
+        {
+            Fail("subdir-neg-dotdot");
+            return;
+        }
+        if (ExfatMkdir(v, "/HELLO.TXT/CHILD") || ExfatCreateAtPath(v, "/HELLO.TXT/CHILD.TXT", "x", 1) != -1 ||
+            ExfatListDir(v, "/HELLO.TXT", list, 16) != -1)
+        {
+            Fail("subdir-neg-file-parent");
+            return;
+        }
+        static Volume foreign_vol{};
+        foreign_vol = *v;
+        foreign_vol.volume_serial = 0x12345678u;
+        if (ExfatMkdir(&foreign_vol, "/FOREIGN_DIR") ||
+            ExfatCreateAtPath(&foreign_vol, "/SUB1/FOREIGN.TXT", "x", 1) != -1)
+        {
+            Fail("subdir-neg-foreign");
+            return;
+        }
+    }
+
     SerialWrite("[exfat-selftest] PASS (synthetic volume: "
                 "foreign-reject+create+find+write+append+truncate+vfs+fail-closed+"
-                "multisector+longname+multicluster verified)\n");
+                "multisector+longname+multicluster+subdirs verified)\n");
 }
 
 } // namespace duetos::fs::exfat

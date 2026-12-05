@@ -12,13 +12,15 @@
  * Scope:
  *   REAL — GET/POST, header build, status-line + header parse,
  *          Content-Length bodies, Transfer-Encoding: chunked
- *          (full decoder, hostile-length-safe), 3xx redirect
- *          following with absolute + relative Location resolution
- *          (hop-capped), Set-Cookie callback hook, caller-supplied
- *          Cookie header, optional body sink for over-cap streaming.
- *   GAP  — gzip/deflate content-encoding, HTTP/2, trailers,
- *          100-continue, multipart bodies, connection pooling /
- *          reuse across hosts.
+ *          (full decoder, hostile-length-safe, RFC 9110 §6.5.1
+ *          chunked trailers with forbidden-header filtering), 3xx
+ *          redirect following with absolute + relative Location
+ *          resolution (hop-capped), Set-Cookie callback hook,
+ *          caller-supplied Cookie header, optional body sink for
+ *          over-cap streaming.
+ *   GAP  — gzip/deflate content-encoding, HTTP/2, 100-continue,
+ *          multipart bodies, connection pooling / reuse across
+ *          hosts.
  *
  * Threading: all state is on the caller-owned spec/result structs
  * or the stack. No global mutable state.
@@ -39,6 +41,9 @@ namespace duetos::net::http
 inline constexpr u32 kMaxHeaders = 32;       // parsed response header slots
 inline constexpr u32 kMaxHeaderNameLen = 64; // per-header name
 inline constexpr u32 kMaxHeaderValueLen = 1024;
+inline constexpr u32 kMaxTrailers = 8;        // parsed chunked trailer slots
+inline constexpr u32 kMaxTrailerNameLen = 64; // per-trailer name
+inline constexpr u32 kMaxTrailerValueLen = 128;
 inline constexpr u32 kMaxUrlLen = 1024;  // scheme+host+port+path
 inline constexpr u32 kMaxHostLen = 256;  // host portion
 inline constexpr u32 kMaxPathLen = 1024; // path+query portion
@@ -147,6 +152,12 @@ struct HttpHeader
     char value[kMaxHeaderValueLen];
 };
 
+struct HttpTrailer
+{
+    char name[kMaxTrailerNameLen];
+    char value[kMaxTrailerValueLen];
+};
+
 struct HttpResult
 {
     HttpError error = HttpError::None;
@@ -156,6 +167,9 @@ struct HttpResult
     HttpHeader headers[kMaxHeaders];
     u32 header_count = 0;
 
+    HttpTrailer trailers[kMaxTrailers] = {};
+    u32 trailer_count = 0;
+
     u32 body_len = 0;            // bytes buffered into body_buf
     bool body_truncated = false; // body exceeded cap and went to sink
 
@@ -164,7 +178,15 @@ struct HttpResult
 
     // Case-insensitive header lookup. Returns nullptr if absent.
     const char* FindHeader(const char* name) const;
+    // Case-insensitive chunked trailer lookup. Returns nullptr if absent.
+    const char* FindTrailer(const char* name) const;
 };
+
+// Free-function alias for case-insensitive chunked trailer lookup.
+inline const char* HttpResultFindTrailer(const HttpResult& resp, const char* name)
+{
+    return resp.FindTrailer(name);
+}
 
 // -----------------------------------------------------------------
 // Drive a full request/response (including redirect following) over

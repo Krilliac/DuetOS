@@ -164,15 +164,35 @@ bool ParseContentLength(const char* s, u32* out_len)
 } // namespace
 
 // -----------------------------------------------------------------
-// HttpResult::FindHeader — case-insensitive lookup.
+// HttpResult::FindHeader / FindTrailer — case-insensitive lookup.
 // -----------------------------------------------------------------
 const char* HttpResult::FindHeader(const char* name) const
 {
+    if (name == nullptr)
+    {
+        return nullptr;
+    }
     for (u32 i = 0; i < header_count; ++i)
     {
         if (StrEqualCaseInsensitive(headers[i].name, name))
         {
             return headers[i].value;
+        }
+    }
+    return nullptr;
+}
+
+const char* HttpResult::FindTrailer(const char* name) const
+{
+    if (name == nullptr)
+    {
+        return nullptr;
+    }
+    for (u32 i = 0; i < trailer_count; ++i)
+    {
+        if (StrEqualCaseInsensitive(trailers[i].name, name))
+        {
+            return trailers[i].value;
         }
     }
     return nullptr;
@@ -724,12 +744,88 @@ HttpError ReadFixedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out,
     }
 }
 
+// RFC 9110 §6.5.1 forbidden trailer fields: message framing, routing,
+// authentication, cookies, caching, and content-range headers MUST NOT be
+// honored when received in a chunked trailer section.
+bool IsForbiddenTrailerHeader(const char* name)
+{
+    static constexpr const char* kForbidden[] = {
+        "Transfer-Encoding", "Content-Length", "Host", "Authorization", "Cookie",   "Set-Cookie",
+        "Cache-Control",     "Max-Forwards",   "TE",   "Trailer",       "Location", "Content-Range",
+    };
+    for (const char* f : kForbidden)
+    {
+        if (StrEqualCaseInsensitive(name, f))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Parse one RFC 9110 §6.5.1 chunked trailer line ("Name: Value").
+// Trims leading/trailing OWS from the value, rejects malformed lines
+// (missing ':', empty/overlong/invalid field-name, or control characters),
+// silently ignores forbidden trailer headers, and stores allowed trailers up
+// to kMaxTrailers.
+bool ParseTrailerLine(const char* line, HttpResult* out)
+{
+    u32 ci = 0;
+    while (line[ci] != '\0' && line[ci] != ':')
+    {
+        const auto c = static_cast<u8>(line[ci]);
+        if (c <= 0x20u || c >= 0x7Fu)
+        {
+            return false; // whitespace or CTL in field-name
+        }
+        ++ci;
+    }
+    if (line[ci] != ':' || ci == 0 || ci >= kMaxTrailerNameLen)
+    {
+        return false;
+    }
+
+    char name[kMaxTrailerNameLen];
+    duetos::core::MemcpyChecked(name, line, ci);
+    name[ci] = '\0';
+
+    const char* val_start = SkipWs(line + ci + 1);
+    if (HasHeaderCtl(val_start))
+    {
+        return false;
+    }
+    u32 val_len = static_cast<u32>(StrLen(val_start));
+    while (val_len > 0 && (val_start[val_len - 1] == ' ' || val_start[val_len - 1] == '\t'))
+    {
+        --val_len;
+    }
+
+    if (IsForbiddenTrailerHeader(name))
+    {
+        return true; // silently ignore forbidden trailer per RFC 9110 §6.5.1
+    }
+
+    if (out->trailer_count < kMaxTrailers)
+    {
+        HttpTrailer& tr = out->trailers[out->trailer_count++];
+        CopyStr(tr.name, sizeof(tr.name), name);
+        const u32 take = (val_len + 1 < sizeof(tr.value)) ? val_len : (static_cast<u32>(sizeof(tr.value)) - 1u);
+        if (take > 0)
+        {
+            duetos::core::MemcpyChecked(tr.value, val_start, take);
+        }
+        tr.value[take] = '\0';
+    }
+    return true;
+}
+
 // Read a Transfer-Encoding: chunked body. Hostile-length-safe: chunk
 // sizes are hex-parsed with an overflow guard and a sane upper bound.
 inline constexpr u32 kMaxChunkSize = 16u * 1024u * 1024u; // 16 MiB/chunk ceiling
 
 HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* out)
 {
+    out->trailer_count = 0;
     for (;;)
     {
         // Chunk-size line: hex digits, optional ";ext", CRLF.
@@ -761,9 +857,9 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
 
         if (size == 0)
         {
-            // Last chunk. Consume the trailing header block up to a strict
-            // line cap so a hostile server streaming endless trailers cannot
-            // hang the HTTP client indefinitely.
+            // Last chunk. Parse RFC 9110 §6.5.1 trailing header fields up to a
+            // strict line cap so a hostile server streaming endless trailers
+            // cannot hang the HTTP client indefinitely.
             constexpr u32 kMaxChunkTrailers = 64;
             for (u32 trailers = 0; trailers < kMaxChunkTrailers; ++trailers)
             {
@@ -771,13 +867,20 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
                 const int tl = ReadLine(r, trailer, sizeof(trailer));
                 if (tl < 0)
                 {
-                    return HttpError::None; // EOF after last chunk: tolerate
+                    if (r.err)
+                    {
+                        return HttpError::TransportRead;
+                    }
+                    return r.eof ? HttpError::None : HttpError::BadChunk;
                 }
                 if (tl == 0)
                 {
                     return HttpError::None; // blank line terminates
                 }
-                // GAP: trailers — drained, not surfaced.
+                if (!ParseTrailerLine(trailer, out))
+                {
+                    return HttpError::BadChunk;
+                }
             }
             return HttpError::BadChunk;
         }
@@ -849,6 +952,7 @@ HttpError DoOne(const HttpRequestSpec& spec, const char* host, const char* path,
 
     // Header block until a blank line.
     out->header_count = 0;
+    out->trailer_count = 0;
     u32 header_lines = 0;
     for (;;)
     {
@@ -988,6 +1092,7 @@ bool HttpRequest(const HttpRequestSpec& spec, HttpTransport* transport, HttpResu
         out->status_code = 0;
         out->reason[0] = '\0';
         out->header_count = 0;
+        out->trailer_count = 0;
         out->body_len = 0;
         out->body_truncated = false;
 
@@ -1394,6 +1499,50 @@ void HttpSelfTest()
             return;
         }
         EmitPass("body-overflow");
+    }
+
+    // --- Test 8: chunked trailers surfaced; RFC 9110 §6.5.1 forbidden headers filtered. ---
+    {
+        const char* resp = "HTTP/1.1 200 OK\r\n"
+                           "Transfer-Encoding: chunked\r\n"
+                           "Trailer: ETag, Server-Timing, X-Checksum\r\n"
+                           "\r\n"
+                           "4\r\nData\r\n"
+                           "0\r\n"
+                           "ETag:   \"v42\"  \r\n"
+                           "Content-Length: 999\r\n"
+                           "Set-Cookie: smuggled=1\r\n"
+                           "Transfer-Encoding: gzip\r\n"
+                           "Server-Timing: app;dur=12\r\n"
+                           "X-Checksum: sha256=deadbeef\t \r\n"
+                           "\r\n";
+        CannedTransport ct{resp, static_cast<u32>(StrLen(resp)), 0};
+        HttpTransport t{CannedRead, CannedWrite, &ct};
+
+        CookieCounter cc{};
+        HttpRequestSpec spec;
+        CopyStr(spec.host, sizeof(spec.host), "example.com");
+        spec.body_buf = body_buf;
+        spec.body_cap = sizeof(body_buf);
+        spec.on_set_cookie = CookieHook;
+        spec.cookie_ctx = &cc;
+
+        HttpResult res;
+        const char* etag = nullptr;
+        const char* timing = nullptr;
+        const char* cksum = nullptr;
+        if (!HttpRequest(spec, &t, &res) || res.status_code != 200 || res.body_len != 4 ||
+            MemCmp(body_buf, "Data", 4) != 0 || res.trailer_count != 3 || cc.count != 0 ||
+            (etag = res.FindTrailer("etag")) == nullptr || !StrEqualCaseInsensitive(etag, "\"v42\"") ||
+            (timing = res.FindTrailer("Server-Timing")) == nullptr || !StrEqualCaseInsensitive(timing, "app;dur=12") ||
+            (cksum = res.FindTrailer("x-checksum")) == nullptr || !StrEqualCaseInsensitive(cksum, "sha256=deadbeef") ||
+            res.FindTrailer("Content-Length") != nullptr || res.FindTrailer("Set-Cookie") != nullptr ||
+            res.FindTrailer("Transfer-Encoding") != nullptr)
+        {
+            EmitFail("chunked-trailers");
+            return;
+        }
+        EmitPass("chunked-trailers");
     }
 
     EmitPass("all");

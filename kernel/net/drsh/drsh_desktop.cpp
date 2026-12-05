@@ -1,7 +1,6 @@
 #include "net/drsh/drsh_internal.h"
 #include "net/drsh/drsh_desktop_wire.h"
 
-#include "diag/fix_journal.h"
 #include "drivers/input/ps2kbd.h"
 #include "drivers/video/framebuffer.h"
 #include "log/klog.h"
@@ -25,9 +24,10 @@
  *     2  FrameEnd       — server -> client; marks the end of a frame
  *     3  InputKey       — client -> server; { code(2 LE) | mods | press(1) }
  *     4  InputMouse     — client -> server; { dx(i16 BE) | dy(i16 BE) | buttons }
- *     5  ResizeAck      — client -> server; acknowledge a FrameStart with
- *                          its width/height (lets future client-side
- *                          downscale negotiate); currently ignored.
+ *     5  ResizeAck      — client -> server; { width(2 BE) | height(2 BE) }
+ *                          negotiate client viewport downscale (0,0 resets
+ *                          to native framebuffer; clamped to native & 4K
+ *                          bounds and triggers an immediate frame retransmit).
  *
  * Frame format on the wire (TileBlit payload):
  *   u16 x_be | u16 y_be | u16 w_be | u16 h_be | u8 pixels[w*h*4]
@@ -65,6 +65,12 @@ constexpr u8 kSubResizeAck = desktop_wire::kResizeAck;
 // leave 8 bytes of slack so we never split a row mid-byte.
 constexpr u32 kTileHdrBytes = 1 + 8; // sub-type + (x,y,w,h)
 constexpr u32 kMaxPixelsPerTile = (kDrshMaxPayload - kTileHdrBytes) / 4;
+
+// Safe desktop resize bounds matching the desktop client's 4K pixel ceiling.
+constexpr u32 kMaxResizeWidth = 3840;
+constexpr u32 kMaxResizeHeight = 2160;
+constexpr u64 kMaxResizePixels = static_cast<u64>(kMaxResizeWidth) * kMaxResizeHeight;
+constexpr u32 kResizeAckBytes = 5; // subtype(1) | width_be(2) | height_be(2)
 
 inline void WriteU16Be(u8* dst, u16 v)
 {
@@ -193,6 +199,69 @@ void HandleInputMouse(const u8* p, u32 plen)
 
 } // namespace
 
+// Pure, host-testable ResizeAck wire parser & viewport negotiation helper.
+// Payload shape: subtype(1) == kResizeAck | width_be(2) | height_be(2).
+// (0, 0) resets to native framebuffer dimensions; non-zero dimensions must
+// lie within [1..kMaxResizeWidth] x [1..kMaxResizeHeight] and are clamped to
+// the native framebuffer so the server never upscales or allocates unbounded
+// frame geometry. Returns false without mutating outputs on any invalid input.
+bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
+                               u32* cur_height, bool* geometry_changed);
+
+bool NegotiateDesktopResizeAck(const u8* payload, u32 plen, u32 source_width, u32 source_height, u32* cur_width,
+                               u32* cur_height, bool* geometry_changed)
+{
+    if (payload == nullptr || cur_width == nullptr || cur_height == nullptr || plen != kResizeAckBytes ||
+        payload[0] != kSubResizeAck)
+    {
+        return false;
+    }
+    if (!desktop_wire::FitsWireDimensions(source_width, source_height))
+    {
+        return false;
+    }
+
+    const u16 req_w = ReadU16Be(&payload[1]);
+    const u16 req_h = ReadU16Be(&payload[3]);
+
+    u32 next_w = 0;
+    u32 next_h = 0;
+    if (req_w == 0 && req_h == 0)
+    {
+        next_w = source_width;
+        next_h = source_height;
+    }
+    else if (req_w == 0 || req_h == 0)
+    {
+        return false; // half-zero dimensions are invalid
+    }
+    else
+    {
+        if (req_w > kMaxResizeWidth || req_h > kMaxResizeHeight ||
+            (static_cast<u64>(req_w) * static_cast<u64>(req_h)) > kMaxResizePixels)
+        {
+            return false;
+        }
+        next_w = (req_w < source_width) ? static_cast<u32>(req_w) : source_width;
+        next_h = (req_h < source_height) ? static_cast<u32>(req_h) : source_height;
+    }
+
+    if (!desktop_wire::FitsWireDimensions(next_w, next_h) ||
+        (static_cast<u64>(next_w) * static_cast<u64>(next_h)) > kMaxResizePixels)
+    {
+        return false;
+    }
+
+    const bool changed = (next_w != *cur_width || next_h != *cur_height);
+    *cur_width = next_w;
+    *cur_height = next_h;
+    if (geometry_changed != nullptr)
+    {
+        *geometry_changed = changed;
+    }
+    return true;
+}
+
 bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 requested_width, u16 requested_height,
                            volatile bool* stop_requested)
 {
@@ -208,9 +277,9 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
 
     const u32 source_width = fb.width;
     const u32 source_height = fb.height;
-    const u32 width =
+    u32 width =
         requested_width == 0 ? source_width : ((requested_width < source_width) ? requested_width : source_width);
-    const u32 height =
+    u32 height =
         requested_height == 0 ? source_height : ((requested_height < source_height) ? requested_height : source_height);
     if (!desktop_wire::FitsWireDimensions(width, height))
     {
@@ -220,6 +289,7 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
     }
     const u32 pitch = fb.pitch;
     const u8* fb_base = reinterpret_cast<const u8*>(fb.virt);
+    bool dirty_retransmit = false;
 
     // Tile geometry: maximise pixels-per-tile without exceeding
     // the per-frame payload budget. kMaxPixelsPerTile = (4096-9)/4
@@ -294,14 +364,39 @@ bool DesktopChannelService(DrshTransport& t, DrshSession& s, u8 channel_id, u16 
                 HandleInputMouse(payload, plen);
                 break;
             case kSubResizeAck:
-                // GAP: client-side resize negotiation — not used in v0.
-                FIX_NOTE_GAP("net/drsh/drsh_desktop.cpp:ResizeAck", "wire client-side resize negotiation");
+            {
+                bool changed = false;
+                if (NegotiateDesktopResizeAck(payload, plen, source_width, source_height, &width, &height, &changed))
+                {
+                    if (changed)
+                    {
+                        dirty_retransmit = true;
+                        KLOG_INFO_A2V(duetos::core::LogArea::Net, "net/drsh", "desktop channel: resize negotiated",
+                                      "width", width, "height", height);
+                    }
+                    else
+                    {
+                        KLOG_DEBUG_A(duetos::core::LogArea::Net, "net/drsh",
+                                     "desktop channel: resize ack matches active viewport");
+                    }
+                }
+                else
+                {
+                    KLOG_WARN_AV(duetos::core::LogArea::Net, "net/drsh",
+                                 "desktop channel: rejected invalid ResizeAck payload", plen);
+                }
                 break;
+            }
             default:
                 // Unknown sub-type: ignore.
                 break;
             }
             break;
+        }
+        if (dirty_retransmit)
+        {
+            dirty_retransmit = false;
+            continue;
         }
         // Yield a tick so we don't full-rate stream when nothing
         // is moving on the framebuffer.

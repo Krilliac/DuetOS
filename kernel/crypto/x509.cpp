@@ -59,6 +59,14 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
         *out = SignatureAlgo::EcdsaWithSha512;
     else if (asn1::OidEquals(oid, kOidSha1WithRsa, sizeof(kOidSha1WithRsa)))
         *out = SignatureAlgo::Sha1WithRsa;
+    else if (asn1::OidEquals(oid, kOidEd25519, sizeof(kOidEd25519)))
+    {
+        // RFC 8410 §3: AlgorithmIdentifier parameters MUST be absent for
+        // id-Ed25519 (reject explicit ASN.1 NULL or any trailing parameter).
+        if (oid.header_len + oid.len != algo.len)
+            return false;
+        *out = SignatureAlgo::Ed25519;
+    }
     return true;
 }
 
@@ -72,9 +80,10 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
 //       modulus         INTEGER,
 //       publicExponent  INTEGER
 //   }
-bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
+bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, u8 ed25519[32], bool* ed25519_present)
 {
     *rsa_present = false;
+    *ed25519_present = false;
     if (spki.tag != asn1::kTagSequence)
         return false;
     asn1::Element algo{};
@@ -87,8 +96,11 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
         return false;
     if (algo_oid.tag != asn1::kTagOid)
         return false;
-    // Only RSA in v0. Non-RSA algorithms parse OK but rsa_present stays false.
     const bool is_rsa = asn1::OidEquals(algo_oid, kOidRsaEncryption, sizeof(kOidRsaEncryption));
+    const bool is_ed25519 = asn1::OidEquals(algo_oid, kOidEd25519, sizeof(kOidEd25519));
+    // RFC 8410 §4: id-Ed25519 SPKI AlgorithmIdentifier parameters MUST be absent.
+    if (is_ed25519 && (algo_oid.header_len + algo_oid.len != algo.len))
+        return false;
     // BIT STRING after algorithm.
     const u32 algo_step = algo.header_len + algo.len;
     if (algo_step > spki.len)
@@ -99,11 +111,22 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present)
     if (bitstr.tag != asn1::kTagBitString || bitstr.len < 1)
         return false;
     // BIT STRING value starts with a one-byte "unused bits"
-    // count, then the actual bit-string contents. For RSA SPKI
-    // this contents is an ASN.1 SEQUENCE of (modulus, exponent).
+    // count, then the actual bit-string contents.
     const u8 unused_bits = bitstr.value[0];
     if (unused_bits != 0)
-        return false; // RSA SPKI never has trailing unused bits
+        return false; // RSA / Ed25519 SPKI never has trailing unused bits
+    if (is_ed25519)
+    {
+        // Exact 32-byte raw Ed25519 public key and no trailing SPKI fields.
+        if (algo_step + bitstr.header_len + bitstr.len != spki.len)
+            return false;
+        if (bitstr.len != 33)
+            return false;
+        for (u32 i = 0; i < 32; ++i)
+            ed25519[i] = bitstr.value[1 + i];
+        *ed25519_present = true;
+        return true;
+    }
     if (!is_rsa)
         return true;
     asn1::Element rsa_seq{};
@@ -295,7 +318,8 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
     asn1::Element spki{};
     if (asn1::Read(tbs.value + off, tbs.len - off, &spki) != asn1::Status::Ok)
         return false;
-    if (!ParseSpki(spki, &out->subject_rsa, &out->subject_rsa_present))
+    if (!ParseSpki(spki, &out->subject_rsa, &out->subject_rsa_present, out->subject_ed25519,
+                   &out->subject_ed25519_present))
         return false;
     return true;
 }
@@ -371,6 +395,8 @@ Status Parse(const u8* der, u32 der_len, Certificate* out)
         return Status::BadSignatureBitString;
     out->signature = sig_bs.value + 1;
     out->signature_len = sig_bs.len - 1;
+    if (out->sig_algo == SignatureAlgo::Ed25519 && out->signature_len != 64)
+        return Status::BadSignatureBitString;
     return Status::Ok;
 }
 

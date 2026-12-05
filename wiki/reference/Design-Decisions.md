@@ -15345,3 +15345,45 @@ _2026-08-13_
   signatureAlgorithm OIDs, or unbounded Unicode class/backtracking DoS in the JS engine.
 - **Revisit when:** exFAT adds subdirectory traversal, X.509 adds Ed25519/P-521, or JS
   RegExp adds Unicode property escapes (`\p{...}`) or lookaround assertions.
+
+### Wave 9: exFAT Subdirectories + VFS, RFC 8032 Ed25519 + X.509, RFC 6265bis Cookies / HTTP Trailers / `drsh` ResizeAck, and Linux `wait`/`mq`/`copy_file_range` + x87/SSE FP Decode (2026-12-05)
+
+- **Decision:** Land four file-disjoint subsystem upgrades retiring Roadmap #39,
+  12 `// GAP:` markers, and 1 live `FIX_NOTE_GAP`:
+  1. **exFAT Subdirectory Recursion & Multi-Component VFS (`kernel/fs/exfat.{h,cpp}`,
+     `exfat_selftest.cpp`, `mount.cpp`, `tests/host/test_exfat_subdirs.cpp`):**
+     Generalize `DirCursor`/`DirSpec` across root and nested subdirectories (both
+     FAT-chained with Brent cycle detection and contiguous `NoFatChain=1`), cap depth
+     at `kMaxSubdirDepth = 32`, update parent Stream-Extension sizes/checksums and
+     materialize FAT chains when growing subdirectories, and wire `ExfatFindByPath`
+     into VFS `ExfatLookup`.
+  2. **RFC 8032 PureEd25519 & X.509 `id-Ed25519` (`kernel/crypto/ed25519.{h,cpp}`,
+     `x509.{h,cpp}`, `kernel/net/x509_verify.{h,cpp}`, `boot_bringup.cpp`,
+     `tests/host/test_ed25519_x509.cpp`):** Implement portable 5×51-bit GF($2^{255}-19$)
+     twisted Edwards verification over Wave 8's SHA-512 with strict non-malleable
+     canonical checks (`S < L`, `y < p`, `[8]A != O`, un-cofactored equation),
+     enforce RFC 8410 absent parameters on OID `1.3.101.112` (rejecting explicit
+     `NULL`), and verify OpenSSL-generated Ed25519 + cross-family chains.
+  3. **RFC 6265bis Cookies, HTTP/1.1 Chunked Trailers & `drsh_desktop` ResizeAck
+     (`kernel/net/cookies.{h,cpp}`, `http.{h,cpp}`, `drsh_desktop.cpp`,
+     `tests/host/test_net_cookies_http_wave9.cpp`):** Enforce built-in PSL `eTLD+1`,
+     IP-literal `Domain=` rejection, `__Secure-`/`__Host-` prefixes, and
+     `SameSite=Strict/Lax/None` (preserving 6-arg `CookieBuildHeader`); surface up to 8
+     bounded RFC 9110 safe chunked trailers while filtering forbidden framing/cookie
+     headers; and implement validated `kSubResizeAck` viewport negotiation.
+  4. **Linux `wait4`/`waitid` + `mq_notify` + `copy_file_range` & x87/SSE FP Decode
+     (`kernel/proc/process.{h,cpp}`, `kernel/subsystems/linux/{syscall_stub,msg_queues,extra_syscalls}.cpp`,
+     `kernel/arch/x86_64/{fp_fault_decode.h,traps.cpp}`, `tests/host/test_linux_fp_wave9.cpp`):**
+     Hold child rows in `Reaping` across unlocked `CopyToUser` so `EFAULT` aborts back
+     to `Exited` (enabling `WNOWAIT` too); bind `mq_notify` to `(owner_pid, owner_mqd)`
+     with cleanup on `mq_close`/exit; unlock non-recursive single-OFD overlapping
+     `copy_file_range`; and decode guarded x87 FSW/FCW & SSE MXCSR flags into exact
+     Windows `STATUS_FLOAT_*` NTSTATUS codes on ring-3 `#MF`/`#XM`.
+- **Why:** Closes exFAT multi-directory VFS/write interoperability, completes modern
+  Ed25519 X.509 certificate trust, closes major browser cookie/HTTP security gaps, and
+  eliminates Linux child-reap data loss and generic FP exception status reporting.
+- **Rules out:** Accepting explicit ASN.1 `NULL` on `id-Ed25519`, malleable or small-order
+  Ed25519 signatures, cross-site/public-suffix cookie injection or smuggling trailers,
+  recursive OFD mutex deadlock, or executing `fnstsw`/`stmxcsr` when `CR0.EM`/`CR0.TS` is set.
+- **Revisit when:** exFAT adds on-disk upcase-table collation, X.509 adds P-521/Ed448, or
+  the browser adds full Public-Suffix-List updates from disk.
