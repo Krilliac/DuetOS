@@ -264,6 +264,38 @@ bool CloseIocpHandleForProcess(core::Process* proc, u64 handle)
     return true;
 }
 
+ipc::IocpPort* RetainIocpPortForProcess(core::Process* proc, u64 handle, u64 required_rights)
+{
+    if (proc == nullptr)
+    {
+        return nullptr;
+    }
+    return LookupPortRef(proc, handle, required_rights, "RetainIocpPortForProcess handle out of range");
+}
+
+void IocpAdjustAssociationCount(ipc::IocpPort* port, i32 delta)
+{
+    if (port == nullptr || delta == 0)
+    {
+        return;
+    }
+    sched::MutexLock(&port->inner);
+    if (delta > 0)
+    {
+        const u32 add = static_cast<u32>(delta);
+        if (port->association_count <= (~u32(0)) - add)
+        {
+            port->association_count += add;
+        }
+    }
+    else
+    {
+        const u32 sub = static_cast<u32>(-delta);
+        port->association_count = (port->association_count > sub) ? (port->association_count - sub) : 0;
+    }
+    sched::MutexUnlock(&port->inner);
+}
+
 i64 SysIocpClose(u64 handle)
 {
     return CloseIocpHandleForProcess(core::CurrentProcess(), handle) ? 0 : -1;

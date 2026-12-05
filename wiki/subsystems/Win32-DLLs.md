@@ -251,7 +251,7 @@ named export is real. Page-level limits:
 | `ucrtbase` | 389 | `userland/libs/ucrtbase/` |
 | `uiautomationcore` | 12 | `userland/libs/uiautomationcore/` |
 | `user32_32` | 165 | `userland/libs/user32_32/` |
-| `user32` | 366 | `userland/libs/user32/` |
+| `user32` | 368 | `userland/libs/user32/` |
 | `userenv` | 27 | `userland/libs/userenv/` |
 | `uxtheme` | 41 | `userland/libs/uxtheme/` |
 | `vcruntime140_1` | 0 | `userland/libs/vcruntime140_1/` |
@@ -267,7 +267,7 @@ named export is real. Page-level limits:
 | `winmm` | 32 | `userland/libs/winmm/` |
 | `wldap32` | 16 | `userland/libs/wldap32/` |
 | `ws2_32_32` | 41 | `userland/libs/ws2_32_32/` |
-| `ws2_32` | 69 | `userland/libs/ws2_32/` |
+| `ws2_32` | 70 | `userland/libs/ws2_32/` |
 | `wtsapi32` | 20 | `userland/libs/wtsapi32/` |
 | `xaudio2_8` | 3 | `userland/libs/xaudio2_8/` |
 | `xinput1_3` | 11 | `userland/libs/xinput1_3/` |

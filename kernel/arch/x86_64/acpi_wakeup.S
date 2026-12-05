@@ -308,6 +308,10 @@ AcpiSuspendEnter:
     or      rax, rdx
     mov     [rdi + CTX_KGS_BASE], rax
 
+    /* Flush BSP caches to DRAM before cutting CPU power so AcpiWakeContext
+       and all dirty kernel pages survive S3 on real silicon (ACPI 6.5 §16.1.6). */
+    wbinvd
+
     /* Commit the sleep. On a real S3 this never returns; control
        reappears at AcpiWakeResume64 via firmware + trampoline. */
     call    rsi
@@ -342,9 +346,20 @@ AcpiWakeResume64:
     mov     rax, [rdi + CTX_CR0]
     mov     cr0, rax
 
-    /* Kernel GDT. CS still holds the transition selector with a
-       cached descriptor, so reload it with a far return. */
+    /* Restore caller's CR3 now that execution is in the shared higher half
+       (trampoline always boots through BootPml4 so physical 0x9000 is mapped). */
+    mov     rax, [rdi + CTX_CR3]
+    mov     cr3, rax
+
+    /* Kernel GDT. Reload SS and switch RSP onto the mapped higher-half kernel
+       stack BEFORE pushing the far-return frame: post-SMP LockDownBootLowIdentityMap
+       unmaps firmware's low-memory stack, so pushing on the leftover real-mode SP
+       would #PF -> triple-fault before IDT is restored. */
     lgdt    [rdi + CTX_GDTR]
+
+    mov     ax, [rdi + CTX_SS]
+    mov     ss, ax
+    mov     rsp, [rdi + CTX_RSP]
 
     movzx   rax, word ptr [rdi + CTX_CS]
     push    rax

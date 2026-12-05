@@ -29,6 +29,7 @@
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
+#include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/gdi_objects.h"
 #include "subsystems/win32/window_syscall.h"
 #include "sched/sched.h"
@@ -2533,7 +2534,10 @@ void TeardownProcessRuntimeResources(Process* p, bool observable_exit)
     // with EADDRINUSE. Kernel-owned sockets (owner_pid 0, e.g. DRSH)
     // are not touched.
     if (observable_exit)
+    {
+        ::duetos::subsystems::win32::SockIocpDetachProcess(p->pid);
         ::duetos::net::SocketReleaseByOwner(p->pid);
+    }
 
     // Close every Win32 file handle the process left open. Ramfs /
     // Fat32 / DuetFs / RamVol slots own nothing (a borrowed node or

@@ -31,8 +31,11 @@
  */
 
 #include "kernel32_console_input.h"
+#ifndef DUETOS_CONSOLE_WAVE15_IMPL_ONLY
 #include "kernel32_internal.h"
+#endif
 
+#ifndef DUETOS_CONSOLE_WAVE15_IMPL_ONLY
 /* ------------------------------------------------------------------
  * Syscall glue
  * ------------------------------------------------------------------ */
@@ -195,7 +198,127 @@ static unsigned rec_count(void)
     console_input_unlock();
     return n;
 }
+#endif /* !DUETOS_CONSOLE_WAVE15_IMPL_ONLY */
 
+/* Map a Win32 virtual-key code (VK_*) to its US-104 XT / PS/2 set-1
+ * hardware make scan code (0 when no standard set-1 scan code applies). */
+static unsigned short VkToScanCode(unsigned short vk)
+{
+    static const unsigned char kAlphaScan[26] = {
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, /* A B C D E F G H */
+        0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19, /* I J K L M N O P */
+        0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, /* Q R S T U V W X */
+        0x15, 0x2C                                      /* Y Z */
+    };
+    static const unsigned char kDigitScan[10] = {
+        0x0B, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A /* 0..9 */
+    };
+    static const unsigned char kNumpadScan[10] = {
+        0x52, 0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49 /* NUMPAD0..9 */
+    };
+
+    if (vk >= 'A' && vk <= 'Z')
+        return kAlphaScan[vk - 'A'];
+    if (vk >= '0' && vk <= '9')
+        return kDigitScan[vk - '0'];
+    if (vk >= 0x60 && vk <= 0x69)
+        return kNumpadScan[vk - 0x60];
+    if (vk >= 0x70 && vk <= 0x79)
+        return (unsigned short)(0x3Bu + (vk - 0x70u)); /* VK_F1..VK_F10 */
+
+    switch (vk)
+    {
+    case 0x08:
+        return 0x0E; /* VK_BACK */
+    case 0x09:
+        return 0x0F; /* VK_TAB */
+    case 0x0D:
+        return 0x1C; /* VK_RETURN */
+    case 0x10:
+    case 0xA0:
+        return 0x2A; /* VK_SHIFT / VK_LSHIFT */
+    case 0xA1:
+        return 0x36; /* VK_RSHIFT */
+    case 0x11:
+    case 0xA2:
+    case 0xA3:
+        return 0x1D; /* VK_CONTROL / VK_LCONTROL / VK_RCONTROL */
+    case 0x12:
+    case 0xA4:
+    case 0xA5:
+        return 0x38; /* VK_MENU / VK_LMENU / VK_RMENU */
+    case 0x14:
+        return 0x3A; /* VK_CAPITAL */
+    case 0x1B:
+        return 0x01; /* VK_ESCAPE */
+    case 0x20:
+        return 0x39; /* VK_SPACE */
+    case 0x21:
+        return 0x49; /* VK_PRIOR (Page Up) */
+    case 0x22:
+        return 0x51; /* VK_NEXT (Page Down) */
+    case 0x23:
+        return 0x4F; /* VK_END */
+    case 0x24:
+        return 0x47; /* VK_HOME */
+    case 0x25:
+        return 0x4B; /* VK_LEFT */
+    case 0x26:
+        return 0x48; /* VK_UP */
+    case 0x27:
+        return 0x4D; /* VK_RIGHT */
+    case 0x28:
+        return 0x50; /* VK_DOWN */
+    case 0x2D:
+        return 0x52; /* VK_INSERT */
+    case 0x2E:
+        return 0x53; /* VK_DELETE */
+    case 0x6A:
+        return 0x37; /* VK_MULTIPLY */
+    case 0x6B:
+        return 0x4E; /* VK_ADD */
+    case 0x6D:
+        return 0x4A; /* VK_SUBTRACT */
+    case 0x6E:
+        return 0x53; /* VK_DECIMAL */
+    case 0x6F:
+        return 0x35; /* VK_DIVIDE */
+    case 0x7A:
+        return 0x57; /* VK_F11 */
+    case 0x7B:
+        return 0x58; /* VK_F12 */
+    case 0x90:
+        return 0x45; /* VK_NUMLOCK */
+    case 0x91:
+        return 0x46; /* VK_SCROLL */
+    case 0xBA:
+        return 0x27; /* VK_OEM_1 ';' */
+    case 0xBB:
+        return 0x0D; /* VK_OEM_PLUS '=' */
+    case 0xBC:
+        return 0x33; /* VK_OEM_COMMA ',' */
+    case 0xBD:
+        return 0x0C; /* VK_OEM_MINUS '-' */
+    case 0xBE:
+        return 0x34; /* VK_OEM_PERIOD '.' */
+    case 0xBF:
+        return 0x35; /* VK_OEM_2 '/' */
+    case 0xC0:
+        return 0x29; /* VK_OEM_3 '`' */
+    case 0xDB:
+        return 0x1A; /* VK_OEM_4 '[' */
+    case 0xDC:
+        return 0x2B; /* VK_OEM_5 '\\' */
+    case 0xDD:
+        return 0x1B; /* VK_OEM_6 ']' */
+    case 0xDE:
+        return 0x28; /* VK_OEM_7 '\'' */
+    default:
+        return 0;
+    }
+}
+
+#ifndef DUETOS_CONSOLE_WAVE15_IMPL_ONLY
 static void rec_push_stroke_locked(const duetos_key_stroke* ks)
 {
     /* Down + up pair per byte, dropping the oldest pair on
@@ -208,7 +331,7 @@ static void rec_push_stroke_locked(const duetos_key_stroke* ks)
     r.key_down = 1;
     r.repeat = 1;
     r.vk = ks->vk;
-    r.scan = 0; /* // GAP: no scan codes from the cooked ring */
+    r.scan = VkToScanCode(ks->vk);
     r.uchar = ks->ascii;
     r.ctrl_state = ks->ctrl_state;
     g_rec[g_rec_head & (kRecCap - 1u)] = r;
@@ -445,46 +568,98 @@ __declspec(dllexport) BOOL FlushConsoleInputBuffer(HANDLE hConsoleInput)
     }
     return 1;
 }
+#endif /* !DUETOS_CONSOLE_WAVE15_IMPL_ONLY */
 
 /* ------------------------------------------------------------------
  * Exports — character-mode input (ReadConsoleA/W)
  * ------------------------------------------------------------------ */
 
+/* Win32 CONSOLE_READCONSOLE_CONTROL (16 bytes on both x86 and x64). */
+typedef struct DUETOS_CONSOLE_READCONSOLE_CONTROL
+{
+    DWORD nLength;
+    DWORD nInitialChars;
+    DWORD dwCtrlWakeupMask;
+    DWORD dwControlKeyState;
+} DUETOS_CONSOLE_READCONSOLE_CONTROL;
+
+static int read_console_validate_control(const DUETOS_CONSOLE_READCONSOLE_CONTROL* ctrl, DWORD cap)
+{
+    if (ctrl == (const DUETOS_CONSOLE_READCONSOLE_CONTROL*)0)
+        return 1;
+    if (ctrl->nLength != (DWORD)sizeof(DUETOS_CONSOLE_READCONSOLE_CONTROL))
+        return 0;
+    if (ctrl->nInitialChars > cap)
+        return 0;
+    return 1;
+}
+
+static void read_console_put_char(void* dst, DWORD idx, int is_wide, unsigned char c)
+{
+    if (is_wide)
+        ((wchar_t16*)dst)[idx] = (wchar_t16)c;
+    else
+        ((char*)dst)[idx] = (char)c;
+}
+
 /* Cooked-mode core shared by both width variants. Honours the
- * stdin handle's mode word:
- *   ENABLE_LINE_INPUT (0x2): accumulate until Enter; DEL/BS edits
- *     the tail; the returned line ends "\r\n" (Win32 contract).
+ * stdin handle's mode word AND CONSOLE_READCONSOLE_CONTROL:
+ *   ENABLE_LINE_INPUT (0x2): accumulate until Enter or a control byte
+ *     matching dwCtrlWakeupMask (bit 1u << c for c < 32); DEL/BS edits
+ *     the tail; Enter terminates with "\r\n" (Win32 contract).
  *   ENABLE_ECHO_INPUT (0x4): echo typed bytes ("\b \b" for an
  *     edit, "\r\n" for Enter).
- * Raw mode returns whatever one blocking drain hands back.
- * // GAP: pInputControl (CtrlWakeup mask) is ignored. */
-static DWORD read_console_core(char* dst, DWORD cap)
+ *   pInputControl: honors nLength validation, nInitialChars pre-filled
+ *     prefix, dwCtrlWakeupMask early wakeup, and updates
+ *     dwControlKeyState on wakeup.
+ * Raw mode returns whatever one blocking drain hands back. */
+static DWORD read_console_core(void* dst, DWORD cap, int is_wide, DUETOS_CONSOLE_READCONSOLE_CONTROL* ctrl)
 {
     const DWORD mode = kernel32_console_mode_of((HANDLE)(UINT_PTR)0xFFFFFFF6ULL); /* STD_INPUT_HANDLE */
     const int line_mode = (mode & 0x2u) != 0;
     const int echo = (mode & 0x4u) != 0;
+    DWORD len = (ctrl != (DUETOS_CONSOLE_READCONSOLE_CONTROL*)0) ? ctrl->nInitialChars : 0u;
+    const DWORD wakeup_mask = (ctrl != (DUETOS_CONSOLE_READCONSOLE_CONTROL*)0) ? ctrl->dwCtrlWakeupMask : 0u;
+    if (ctrl != (DUETOS_CONSOLE_READCONSOLE_CONTROL*)0)
+        ctrl->dwControlKeyState = 0u;
 
     if (!line_mode)
     {
+        if (len >= cap)
+            return len;
         unsigned char c;
-        DWORD n = 0;
         if (!stdin_next_byte(&c))
-            return 0;
-        dst[n++] = (char)c;
-        /* Drain any parked type-ahead without blocking again. */
-        while (n < cap && carry_pop(&c))
-            dst[n++] = (char)c;
+            return len;
+        read_console_put_char(dst, len++, is_wide, c);
         if (echo)
-            console_echo(dst, n);
-        return n;
+            console_echo((const char*)&c, 1);
+        /* Drain any parked type-ahead without blocking again. */
+        while (len < cap && carry_pop(&c))
+        {
+            read_console_put_char(dst, len++, is_wide, c);
+            if (echo)
+                console_echo((const char*)&c, 1);
+        }
+        return len;
     }
 
-    DWORD len = 0;
     for (;;)
     {
         unsigned char c;
         if (!stdin_next_byte(&c))
             return len;
+        if (c < 32u && (wakeup_mask & (1u << c)) != 0u)
+        {
+            if (len < cap)
+                read_console_put_char(dst, len++, is_wide, c);
+            if (ctrl != (DUETOS_CONSOLE_READCONSOLE_CONTROL*)0)
+            {
+                duetos_key_stroke ks;
+                duetos_console_byte_to_stroke(c, &ks);
+                ctrl->dwControlKeyState = ks.ctrl_state;
+            }
+            return len;
+        }
         if (c == 0x7F || c == 0x08)
         {
             if (len > 0)
@@ -500,32 +675,40 @@ static DWORD read_console_core(char* dst, DWORD cap)
             if (echo)
                 console_echo("\r\n", 2);
             if (len < cap)
-                dst[len++] = '\r';
+                read_console_put_char(dst, len++, is_wide, '\r');
             if (len < cap)
-                dst[len++] = '\n';
+                read_console_put_char(dst, len++, is_wide, '\n');
             return len;
         }
-        if (len + 2 < cap) /* keep room for the trailing CR LF */
+        if (len + 2u < cap) /* keep room for the trailing CR LF */
         {
-            dst[len++] = (char)c;
+            read_console_put_char(dst, len++, is_wide, c);
             if (echo)
                 console_echo((const char*)&c, 1);
         }
     }
 }
 
+#ifndef DUETOS_CONSOLE_WAVE15_IMPL_ONLY
 __declspec(dllexport) BOOL ReadConsoleA(HANDLE hConsoleInput, void* lpBuffer, DWORD nNumberOfCharsToRead,
                                         DWORD* lpNumberOfCharsRead, void* pInputControl)
 {
     (void)hConsoleInput;
-    (void)pInputControl;
     if (lpBuffer == (void*)0 || nNumberOfCharsToRead == 0)
     {
         if (lpNumberOfCharsRead != (DWORD*)0)
             *lpNumberOfCharsRead = 0;
         return lpBuffer == (void*)0 ? 0 : 1;
     }
-    const DWORD got = read_console_core((char*)lpBuffer, nNumberOfCharsToRead);
+    DUETOS_CONSOLE_READCONSOLE_CONTROL* ctrl = (DUETOS_CONSOLE_READCONSOLE_CONTROL*)pInputControl;
+    if (!read_console_validate_control(ctrl, nNumberOfCharsToRead))
+    {
+        if (lpNumberOfCharsRead != (DWORD*)0)
+            *lpNumberOfCharsRead = 0;
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const DWORD got = read_console_core(lpBuffer, nNumberOfCharsToRead, 0, ctrl);
     if (lpNumberOfCharsRead != (DWORD*)0)
         *lpNumberOfCharsRead = got;
     return 1;
@@ -535,18 +718,21 @@ __declspec(dllexport) BOOL ReadConsoleW(HANDLE hConsoleInput, wchar_t16* lpBuffe
                                         DWORD* lpNumberOfCharsRead, void* pInputControl)
 {
     (void)hConsoleInput;
-    (void)pInputControl;
     if (lpBuffer == (wchar_t16*)0 || nNumberOfCharsToRead == 0)
     {
         if (lpNumberOfCharsRead != (DWORD*)0)
             *lpNumberOfCharsRead = 0;
         return lpBuffer == (wchar_t16*)0 ? 0 : 1;
     }
-    char narrow[256];
-    DWORD cap = nNumberOfCharsToRead > 256 ? 256 : nNumberOfCharsToRead;
-    const DWORD got = read_console_core(narrow, cap);
-    for (DWORD i = 0; i < got; ++i)
-        lpBuffer[i] = (wchar_t16)(unsigned char)narrow[i];
+    DUETOS_CONSOLE_READCONSOLE_CONTROL* ctrl = (DUETOS_CONSOLE_READCONSOLE_CONTROL*)pInputControl;
+    if (!read_console_validate_control(ctrl, nNumberOfCharsToRead))
+    {
+        if (lpNumberOfCharsRead != (DWORD*)0)
+            *lpNumberOfCharsRead = 0;
+        SetLastError(87 /* ERROR_INVALID_PARAMETER */);
+        return 0;
+    }
+    const DWORD got = read_console_core(lpBuffer, nNumberOfCharsToRead, 1, ctrl);
     if (lpNumberOfCharsRead != (DWORD*)0)
         *lpNumberOfCharsRead = got;
     return 1;
@@ -601,3 +787,4 @@ __declspec(dllexport) BOOL AttachConsole(DWORD dwProcessId)
     (void)dwProcessId;
     return 1;
 }
+#endif /* !DUETOS_CONSOLE_WAVE15_IMPL_ONLY */

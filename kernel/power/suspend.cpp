@@ -23,7 +23,10 @@ u64 TssCurrentRsp0();
 #include "arch/x86_64/lapic.h"
 #include "arch/x86_64/serial.h"
 #if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/fpu.h"
 #include "arch/x86_64/timer.h"
+#include "cpu/percpu.h"
+#include "sched/sched.h"
 #endif
 #include "core/panic.h"
 #include "drivers/input/ps2kbd.h"
@@ -38,6 +41,14 @@ namespace duetos::power
 namespace
 {
 void HostTestInitOrStartTimer() {}
+
+using HostSmpPrepareFn = bool (*)();
+using HostSmpResumeFn = u32 (*)();
+using HostSmpParkedCountFn = u32 (*)();
+
+constinit HostSmpPrepareFn g_host_smp_prepare = nullptr;
+constinit HostSmpResumeFn g_host_smp_resume = nullptr;
+constinit HostSmpParkedCountFn g_host_smp_parked_count = nullptr;
 } // namespace
 #endif
 
@@ -114,6 +125,11 @@ void ResumePs2Mouse()
 // old VA.
 void ResumePlatform()
 {
+#if !defined(DUETOS_HOST_TEST)
+    // S3 resets XCR0 to x87-only while AcpiWakeResume64 restores CR4.OSXSAVE;
+    // re-enable XCR0 before any preemptive timer switch invokes XRSTOR.
+    arch::FpuInitAp();
+#endif
     arch::LapicResume();
     arch::IoApicResume();
     arch::HpetResume();
@@ -150,6 +166,109 @@ void RollbackPreparedParticipants()
     for (u32 k = g_participant_count; k > 0; --k)
         g_participants[k - 1].resume();
 }
+
+bool PrepareApsForSuspend()
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_smp_prepare != nullptr)
+        return g_host_smp_prepare();
+    return arch::SmpCpusOnline() <= 1;
+#else
+    return arch::SmpPrepareApsForSuspend();
+#endif
+}
+
+u32 ResumeApsAfterS3()
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_smp_resume != nullptr)
+        return g_host_smp_resume();
+    return 0;
+#else
+    return arch::SmpResumeApsAfterS3();
+#endif
+}
+
+u32 ParkedApCount()
+{
+#if defined(DUETOS_HOST_TEST)
+    if (g_host_smp_parked_count != nullptr)
+        return g_host_smp_parked_count();
+    return 0;
+#else
+    return arch::SmpS3ParkedApCount();
+#endif
+}
+
+void RecordSmpWakeCycle(u32 parked, u32 resumed)
+{
+#if !defined(DUETOS_HOST_TEST)
+    arch::AcpiWakeRecordSmpCycle(parked, resumed);
+#else
+    (void)parked;
+    (void)resumed;
+#endif
+}
+
+#if !defined(DUETOS_HOST_TEST)
+// Pin the calling task onto BSP (CPU 0) for the full duration of an S3
+// suspend/resume attempt and restore its original affinity mask on every
+// return path. Without this, an unpinned caller executing on an AP would
+// target its own CPU inside SmpPrepareApsForSuspend() and self-deadlock.
+class ScopedBspAffinityPin
+{
+  public:
+    ScopedBspAffinityPin()
+    {
+        task_ = sched::CurrentTask();
+        if (task_ == nullptr)
+        {
+            cpu::PerCpu* self = cpu::CurrentCpu();
+            pinned_to_bsp_ = (self == nullptr || arch::SmpS3CallerIsBsp(self->cpu_id));
+            return;
+        }
+        saved_mask_ = sched::SchedGetAffinityMask(task_);
+        has_saved_mask_ = (saved_mask_ != 0u);
+        if (!sched::SchedSetAffinityMask(task_, 1u))
+        {
+            pinned_to_bsp_ = false;
+            return;
+        }
+        constexpr u32 kMaxMigrateYields = 256u;
+        for (u32 iter = 0; iter < kMaxMigrateYields; ++iter)
+        {
+            cpu::PerCpu* self = cpu::CurrentCpu();
+            if (self != nullptr && arch::SmpS3CallerIsBsp(self->cpu_id))
+            {
+                pinned_to_bsp_ = true;
+                return;
+            }
+            sched::SchedYield();
+        }
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        pinned_to_bsp_ = (self != nullptr && arch::SmpS3CallerIsBsp(self->cpu_id));
+    }
+
+    ~ScopedBspAffinityPin()
+    {
+        if (task_ != nullptr && has_saved_mask_)
+        {
+            (void)sched::SchedSetAffinityMask(task_, saved_mask_);
+        }
+    }
+
+    ScopedBspAffinityPin(const ScopedBspAffinityPin&) = delete;
+    ScopedBspAffinityPin& operator=(const ScopedBspAffinityPin&) = delete;
+
+    bool IsOnBsp() const { return pinned_to_bsp_; }
+
+  private:
+    sched::Task* task_ = nullptr;
+    u32 saved_mask_ = 0u;
+    bool has_saved_mask_ = false;
+    bool pinned_to_bsp_ = false;
+};
+#endif
 
 // The C callback AcpiSuspendEnter invokes once the CPU context is
 // safely stored. Everything past this point is unrecoverable if it
@@ -214,11 +333,6 @@ SuspendOutcome PowerSuspendCheck()
     if (g_veto_count != 0)
         return SuspendOutcome::DeviceRefused;
 
-    // v0 parks no APs and restores no AP context, so a second online
-    // CPU would resume into a wild state. Refuse rather than try.
-    if (arch::SmpCpusOnline() > 1)
-        return SuspendOutcome::MultipleCpusOnline;
-
     u8 typa = 0;
     u8 typb = 0;
     if (!acpi::AcpiSleepTypeFor(3, &typa, &typb))
@@ -242,6 +356,17 @@ SuspendOutcome PowerSuspendToRam()
     if (!acpi::AcpiSleepTypeFor(3, &g_s3_typa, &g_s3_typb))
         return SuspendOutcome::NoAcpiSleepState;
 
+#if !defined(DUETOS_HOST_TEST)
+    // Migrate and pin the caller onto BSP (CPU 0) before quiescing drivers or
+    // parking APs; restores the caller's original affinity on every exit path.
+    ScopedBspAffinityPin bsp_pin;
+    if (!bsp_pin.IsOnBsp())
+    {
+        KLOG_WARN("power/suspend", "suspend refused: caller failed to migrate onto BSP");
+        return SuspendOutcome::MultipleCpusOnline;
+    }
+#endif
+
     const char* refuser = CollectVerdicts();
     if (refuser != nullptr)
     {
@@ -257,6 +382,17 @@ SuspendOutcome PowerSuspendToRam()
         RollbackPreparedParticipants();
         return SuspendOutcome::NoWakingVector;
     }
+
+    // Park and quiesce all online APs before entering S3. On timeout,
+    // SmpPrepareApsForSuspend fails closed (recovering any AP that already
+    // parked) and we roll back every prepared driver participant.
+    if (!PrepareApsForSuspend())
+    {
+        RollbackPreparedParticipants();
+        KLOG_WARN("power/suspend", "suspend refused: failed to park online APs");
+        return SuspendOutcome::MultipleCpusOnline;
+    }
+    const u32 parked_aps = ParkedApCount();
 
     // Give firmware its §7 sleep-prep methods before the SLP_TYP
     // write. On QEMU these are absent; on a real laptop the EC will
@@ -284,11 +420,14 @@ SuspendOutcome PowerSuspendToRam()
     if (slept == 0)
     {
         // The SLP_TYP write returned. Resume every participant that
-        // quiesced in CollectVerdicts, then restore interrupts.
+        // quiesced in CollectVerdicts, restore interrupts so INIT-SIPI
+        // delays advance ticks, then bring parked APs back online.
         RollbackPreparedParticipants();
 #if !defined(DUETOS_HOST_TEST)
         asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
 #endif
+        const u32 resumed_aps = ResumeApsAfterS3();
+        RecordSmpWakeCycle(parked_aps, resumed_aps);
         arch::SerialWrite("[suspend] S3 declined by platform\n");
         return SuspendOutcome::PlatformDeclined;
     }
@@ -306,10 +445,20 @@ SuspendOutcome PowerSuspendToRam()
     asm volatile("push %0; popfq" ::"r"(flags) : "memory", "cc");
 #endif
 
+    // Bring every AP that was parked before S3 back online via INIT-SIPI-SIPI
+    // now that BSP LAPIC/timer/serial and interrupts are live again.
+    const u32 resumed_aps = ResumeApsAfterS3();
+    RecordSmpWakeCycle(parked_aps, resumed_aps);
+
     const u32 resumes_after = ResumeCount();
-    arch::SerialWrite("[suspend] resumed from S3 resume_count=");
-    arch::SerialWriteHex(resumes_after);
-    arch::SerialWrite("\n");
+    {
+#if !defined(DUETOS_HOST_TEST)
+        arch::SerialLineGuard guard;
+#endif
+        arch::SerialWrite("[suspend] resumed from S3 resume_count=");
+        arch::SerialWriteHex(resumes_after);
+        arch::SerialWrite("\n");
+    }
 
     // The resume counter is incremented by the wake trampoline itself.
     // If it did not move we did not come back the way we think we did,
@@ -412,6 +561,16 @@ void PowerSuspendResetForHostTest()
     g_veto_count = 0;
     g_s3_typa = 0;
     g_s3_typb = 0;
+    g_host_smp_prepare = nullptr;
+    g_host_smp_resume = nullptr;
+    g_host_smp_parked_count = nullptr;
+}
+
+void PowerSuspendSetSmpHooksForHostTest(bool (*prepare)(), u32 (*resume)(), u32 (*parked_count)())
+{
+    g_host_smp_prepare = prepare;
+    g_host_smp_resume = resume;
+    g_host_smp_parked_count = parked_count;
 }
 
 void PowerResumePlatformForHostTest()

@@ -1,5 +1,6 @@
 #include "cpu/topology.h"
 
+#include "acpi/slit.h"
 #include "acpi/srat.h"
 #include "arch/x86_64/smp.h"
 #include "cpu/percpu.h"
@@ -560,6 +561,29 @@ const Topology* TopologyForCpu(u32 cpu_id)
 u8 TopologyClusterCount()
 {
     return g_cluster_count;
+}
+
+u8 TopologyDistance(u32 cpu_a, u32 cpu_b)
+{
+    if (cpu_a == cpu_b)
+    {
+        return kTopologyLocalDistance;
+    }
+    const Topology* a = TopologyForCpu(cpu_a);
+    const Topology* b = TopologyForCpu(cpu_b);
+    if (a == nullptr || b == nullptr)
+    {
+        return kTopologyDefaultRemoteDistance;
+    }
+    if (a->numa_node != kTopologyUnknownNode && b->numa_node != kTopologyUnknownNode)
+    {
+        return acpi::slit::SlitDistance(a->numa_node, b->numa_node);
+    }
+    if (a->package_id != kTopologyUnknownPackage && b->package_id != kTopologyUnknownPackage)
+    {
+        return (a->package_id == b->package_id) ? kTopologyLocalDistance : kTopologyDefaultRemoteDistance;
+    }
+    return (a->cluster_id == b->cluster_id) ? kTopologyLocalDistance : kTopologyDefaultRemoteDistance;
 }
 
 } // namespace duetos::cpu

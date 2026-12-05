@@ -51,6 +51,11 @@ inline constexpr u8 kTopologyUnknownNode = 0xFF;
 inline constexpr u16 kTopologyUnknownCluster = 0xFFFF;
 inline constexpr u16 kTopologyUnknownCoreGroup = 0xFFFF;
 
+// ACPI SLIT distance scale (ACPI 6.5 §5.2.17): 10 = local/same-node,
+// >= 20 = remote NUMA hop.
+inline constexpr u8 kTopologyLocalDistance = 10;
+inline constexpr u8 kTopologyDefaultRemoteDistance = 20;
+
 // Hybrid core performance class (Intel hybrid parts; CPUID 0x1A).
 // Unknown is the default and the value on every non-hybrid CPU, so
 // a uniform machine has all CPUs at kCoreClassUnknown and the
@@ -59,6 +64,10 @@ inline constexpr u8 kCoreClassUnknown = 0; // non-hybrid or undecoded
 inline constexpr u8 kCoreClassPerf = 1;    // P-core (CPUID 0x1A core type 0x40)
 inline constexpr u8 kCoreClassEff = 2;     // E-core (CPUID 0x1A core type 0x20)
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
 struct alignas(util::kCpuCacheLineBytes) Topology
 {
     u32 cpu_id;
@@ -74,6 +83,9 @@ struct alignas(util::kCpuCacheLineBytes) Topology
     u8 core_class;        // kCoreClass* — P/E/unknown (CPUID 0x1A); unknown on non-hybrid
     u8 _pad[1];           // explicit pad to keep cache-line discipline
 };
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
 
 static_assert(sizeof(Topology) == util::kCpuCacheLineBytes, "Topology row must remain one cache line");
 
@@ -110,5 +122,52 @@ const Topology* TopologyForCpu(u32 cpu_id);
 /// has run. Returns 1 before that (single-cluster default) or
 /// when the system collapses to single-cluster.
 u8 TopologyClusterCount();
+
+/// Relative NUMA memory-access distance between `cpu_a` and `cpu_b` on the
+/// ACPI SLIT scale (10 = same NUMA node / same package on UMA; >= 20 = remote
+/// NUMA node from SLIT, defaulting to 20 when SLIT is absent). Read-only
+/// after boot topology init; safe from any context (including scheduler IRQs).
+u8 TopologyDistance(u32 cpu_a, u32 cpu_b);
+
+/// Distance-weighted imbalance margin required before migrating a task from
+/// a peer at `distance` away. Local peers (`distance <= 10`) keep the exact
+/// `base_margin` so UMA balancing is unchanged; remote NUMA nodes scale up
+/// proportionally (`ceil(base_margin * distance / 10)`) so distant nodes are
+/// not drained unless imbalance justifies remote memory latency.
+constexpr u32 TopologyBalanceMarginForDistance(u32 base_margin, u8 distance)
+{
+    const u32 d =
+        (distance < kTopologyLocalDistance) ? static_cast<u32>(kTopologyLocalDistance) : static_cast<u32>(distance);
+    if (d == kTopologyLocalDistance)
+    {
+        return base_margin;
+    }
+    const u64 scaled = (static_cast<u64>(base_margin) * d + static_cast<u64>(kTopologyLocalDistance - 1u)) /
+                       static_cast<u64>(kTopologyLocalDistance);
+    const u64 clamped = (scaled > 0xFFFFFFFFULL) ? 0xFFFFFFFFULL : scaled;
+    return (clamped < base_margin) ? base_margin : static_cast<u32>(clamped);
+}
+
+/// Compare two already-qualifying balance victims by distance-weighted excess
+/// (`excess / distance`), breaking ties in favor of lower distance (closer
+/// NUMA locality) and then larger raw excess.
+constexpr bool TopologyBalanceCandidateBeats(u32 cand_excess, u8 cand_dist, u32 best_excess, u8 best_dist)
+{
+    const u64 cd =
+        (cand_dist < kTopologyLocalDistance) ? static_cast<u64>(kTopologyLocalDistance) : static_cast<u64>(cand_dist);
+    const u64 bd =
+        (best_dist < kTopologyLocalDistance) ? static_cast<u64>(kTopologyLocalDistance) : static_cast<u64>(best_dist);
+    const u64 lhs = static_cast<u64>(cand_excess) * bd;
+    const u64 rhs = static_cast<u64>(best_excess) * cd;
+    if (lhs != rhs)
+    {
+        return lhs > rhs;
+    }
+    if (cd != bd)
+    {
+        return cd < bd;
+    }
+    return cand_excess > best_excess;
+}
 
 } // namespace duetos::cpu

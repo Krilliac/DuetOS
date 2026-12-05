@@ -1790,7 +1790,21 @@ void NvmeSuspendResume()
         return;
     }
 
-    // Re-enable PCI MMIO decode + Bus Master without touching mm::MapMmio.
+    // Restore BAR0 if S3 platform PCI reset cleared it (no MapMmio: cached VA
+    // still maps g_cached_bar0_phys), then re-enable MMIO decode + Bus Master.
+    if (g_cached_bar0_phys != 0)
+    {
+        const u32 cur_lo = pci::PciConfigRead32(g_ctrl.pci_addr, 0x10);
+        if (cur_lo != 0xFFFFFFFFu && (cur_lo & ~0xFu) == 0u)
+        {
+            const u32 lo = static_cast<u32>(g_cached_bar0_phys & 0xFFFFFFF0ULL) | (cur_lo & 0xFu);
+            pci::PciConfigWrite32(g_ctrl.pci_addr, 0x10, lo);
+            if ((cur_lo & 0x6u) == 0x4u)
+            {
+                pci::PciConfigWrite32(g_ctrl.pci_addr, 0x14, static_cast<u32>(g_cached_bar0_phys >> 32));
+            }
+        }
+    }
     EnablePciBusMaster(g_ctrl.pci_addr);
     if (Reg32(kRegCsts) == kMmioGone)
         return;

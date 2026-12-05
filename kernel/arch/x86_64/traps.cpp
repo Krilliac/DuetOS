@@ -52,6 +52,7 @@
 #include "diag/log_names.h"
 #include "core/boot_cmdline.h"
 #include "core/panic.h"
+#include "drivers/iommu/vtd.h"
 #include "log/klog.h"
 #include "util/saturating.h"
 #include "util/symbols.h"
@@ -2707,13 +2708,16 @@ void IrqInstall(u8 vector, IrqHandler handler)
 
 u8 IrqAllocVector()
 {
-    if (g_msix_next_vector == 0 || g_msix_next_vector > kMsixVectorMax)
+    while (g_msix_next_vector != 0 && g_msix_next_vector <= kMsixVectorMax)
     {
-        return 0;
+        const u8 v = g_msix_next_vector++;
+        if (v == ::duetos::drivers::iommu::kVtdFaultIrqVector)
+        {
+            continue; // reserved for VT-d FECTL DMA fault IRQ
+        }
+        return v;
     }
-    const u8 v = g_msix_next_vector;
-    ++g_msix_next_vector;
-    return v;
+    return 0;
 }
 
 

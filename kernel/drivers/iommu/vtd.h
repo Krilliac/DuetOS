@@ -107,6 +107,11 @@ bool VtdEnableRequested();
 /// VtdProgramAndEnable does NOT consult the build flag itself.
 ::duetos::core::Result<void> VtdProgramAndEnable();
 
+/// Default IDT vector for VT-d primary DMA fault interrupts.
+/// Resides in the dispatched MSI-X band [48, 239] (see `traps.cpp`), clear of
+/// legacy ISA IRQs (32..47), syscall (0x80), and kernel IPIs (0xF7..0xFA).
+inline constexpr u8 kVtdFaultIrqVector = 0x58;
+
 /// A decoded VT-d primary fault record (FRCD): which device (SID) tried
 /// to touch which address, and why (reason). Translation confines a bad
 /// DMA; this is how the fault is *reported* rather than silently dropped.
@@ -118,9 +123,42 @@ struct VtdFaultRecord
     u64 addr;   // Faulting address (page-aligned)
 };
 
+/// Diagnostic snapshot of VT-d fault interrupt delivery and record draining.
+struct VtdFaultStats
+{
+    u64 irq_count;
+    u64 faults_drained;
+    u64 overflows;
+    VtdFaultRecord last_fault;
+    u8 vector;
+    bool irq_armed;
+};
+
 /// Decode an FRCD low+high 64-bit pair into a VtdFaultRecord. Pure
 /// function — exposed for the self-test.
 VtdFaultRecord VtdDecodeFault(u64 low, u64 high);
+
+/// Program FEADDR/FEUADDR/FEDATA, clear any sticky FSTS/FRCD state, and
+/// unmask FECTL.IM (bit 31 = 0) on a 4 KiB VT-d MMIO register window.
+void VtdArmFaultIrqOnMmio(const VtdIommuInfo& info, u32 bsp_apic_id, u8 vector);
+
+/// Drain valid primary fault records and W1C sticky FSTS bits on a single
+/// VT-d MMIO window. IRQ-safe (no alloc, no spinlock). Returns the number
+/// of valid FRCD entries drained.
+u32 VtdDrainFaultsOnMmio(const VtdIommuInfo& info, VtdFaultRecord* last_out, bool* overflow_out, bool log_serial);
+
+/// Register `VtdHandleFaultIrq` on IDT `vector` via `arch::IrqInstall`.
+/// Idempotent; automatically called by `VtdProgramAndEnable` before unmasking
+/// `FECTL.IM`. Also callable from Coordinator boot/trap wiring if desired.
+void VtdInstallFaultIrqHandler(u8 vector = kVtdFaultIrqVector);
+
+/// VT-d primary DMA fault interrupt handler. Callable from the IDT vector
+/// dispatcher (`traps.cpp`). Allocation-free and lock-free: clears FRCD.F and
+/// sticky FSTS bits via RW1C and updates atomic fault telemetry counters.
+void VtdHandleFaultIrq();
+
+/// Read a consistent diagnostic snapshot of VT-d fault-IRQ counters.
+VtdFaultStats VtdFaultStatsSnapshot();
 
 /// Read every IOMMU's fault status + fault-record buffer, log any
 /// pending DMA fault, and clear it. Called once after enable; can also
@@ -130,5 +168,10 @@ void VtdFaultPoll();
 /// Pure-math self-test of the FRCD decode. Panics on mismatch; emits
 /// "[vtd-fault-selftest] PASS".
 void VtdFaultSelfTest();
+
+/// Self-test for VT-d FECTL/FEADDR/FEDATA programming, sticky FSTS clear,
+/// and IRQ-safe fault drain against a synthetic 4 KiB MMIO window. Emits
+/// "[vtd-fault-irq-selftest] PASS".
+void VtdFaultIrqSelfTest();
 
 } // namespace duetos::drivers::iommu

@@ -25,8 +25,9 @@
  *     + event blocks, GPE0/GPE1 blocks, and the SMI_CMD/ACPI_ENABLE
  *     handshake (consumed by acpi_sci.cpp for the SCI). PM timer +
  *     preferred CPU C-state hints still land when a consumer exists.
- *   - MCFG (PCIe ECAM), HPET, SRAT are still untouched. Add a
- *     dispatcher when a consumer needs one.
+ *   - MCFG (PCIe ECAM), HPET, SRAT, SLIT, and ECDT are parsed by
+ *     their dedicated modules (`srat.cpp`, `slit.cpp`, etc.) when
+ *     advertised by firmware.
  *   - No DSDT/SSDT bytecode interpreter. That's a multi-thousand-line
  *     subsystem in its own right (see: ACPICA). When we need
  *     enumeration beyond static tables we'll integrate or write one.

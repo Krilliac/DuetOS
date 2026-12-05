@@ -111,6 +111,7 @@
 #include "subsystems/win32/semaphore_syscall.h"
 #include "subsystems/win32/dir_syscall.h"
 #include "subsystems/win32/iocp_syscall.h"
+#include "subsystems/win32/sock_iocp.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/section.h"
 #include "subsystems/win32/spawn_syscall.h"
@@ -2909,6 +2910,9 @@ void SyscallDispatch(arch::TrapFrame* frame)
             rv = static_cast<i64>(::duetos::net::SocketPollEvents(sock_idx));
             break;
         }
+        default:
+            (void)::duetos::subsystems::win32::SockIocpTryDispatch(caller, frame, &rv);
+            break;
         }
         // Per-op trace of the winsock surface — DEBUG-gated so it is
         // silent under release defaults but lets a winsock-client

@@ -25,6 +25,7 @@ typedef unsigned long long USIZE_T;
 #define INVALID_SOCKET (~(SOCKET)0)
 #define SOCKET_ERROR (-1)
 
+#define WSA_IO_PENDING 997
 #define WSAEINTR 10004
 #define WSAEBADF 10009
 #define WSAEACCES 10013
@@ -254,11 +255,8 @@ __declspec(dllexport) SOCKET accept(SOCKET s, void* addr, INT* cb)
     /* Calling accept re-enables FD_ACCEPT for an async-selected listener
      * (Winsock re-arm contract). Non-blocking gate: fail fast when no
      * pending connection instead of blocking in the kernel.
-     * GAP: kSockOpPollEvents reports FD_ACCEPT for loopback listeners only
-     *   (wire-side TCB backlog probe missing kernel-side), so a non-blocking
-     *   accept on a wire listener reports WSAEWOULDBLOCK even with a backlog
-     *   child pending. — revisit when SocketPollEvents grows the backlog
-     *   probe its own v1 comment promises. */
+     * kSockOpPollEvents probes both loopback listeners and wire-TCP
+     * listener backlogs via tcp::BacklogCount. */
     ws2_async_rearm(s, WS2_FD_ACCEPT);
     if (ws2_is_nonblocking(s) && (ws2_poll_events(s) & WS2_FD_ACCEPT) == 0)
     {
@@ -311,12 +309,9 @@ __declspec(dllexport) INT send(SOCKET s, const void* buf, INT len, INT flags)
  * message per state transition, not a flood). The gate fails fast with
  * WSAEWOULDBLOCK when neither data (FD_READ) nor EOF (FD_CLOSE, which a
  * recv must observe as 0) is pending; poll == 0 (unconnected) falls through
- * so the kernel reports the real errno.
- * GAP: kSockOpPollEvents has no FD_READ producer for wire-TCP sockets (only
- *   loopback pairs + UDP), so a non-blocking recv on a wire socket reports
- *   WSAEWOULDBLOCK even when the TCB holds data. Blocking sockets are
- *   unaffected. — revisit when SocketPollEvents grows a tcp:: recv-queue
- *   probe. */
+ * so the kernel reports the real errno. kSockOpPollEvents probes loopback
+ * pipes, UDP rings, and wire-TCP RX queues (`tcp::RecvPendingBytes` /
+ * `tcp::PeerClosed`). */
 static int ws2_recv_would_block(SOCKET s)
 {
     ws2_async_rearm(s, WS2_FD_READ);
@@ -753,14 +748,6 @@ static void ws2_sleep_ms(unsigned long ms)
                      : "memory");
 }
 
-/* SYS_NOW_NS (18): nanoseconds since boot. */
-static unsigned long long ws2_now_ns(void)
-{
-    long long rv;
-    __asm__ volatile("int $0x80" : "=a"(rv) : "a"((long long)18) /* SYS_NOW_NS */ : "memory");
-    return (unsigned long long)rv;
-}
-
 /* SYS_EVENT_SET (31) / SYS_EVENT_WAIT (33): poke Win32 event
  * handles from the freestanding ws2_32 without dragging in a
  * kernel32 import. The handle values are the same opaque cookies
@@ -1042,47 +1029,84 @@ __declspec(dllexport) INT getpeername(SOCKET s, void* addr, INT* cb)
     return 0;
 }
 
-/* WSA event objects — sentinel handles. The smoke test just sets/
- * resets the flag, no real signalling needed. */
+/* WSA event objects — backed by real kernel `KEvent` handles via
+ * SYS_EVENT_CREATE (30, manual-reset, initially unsignaled), SYS_EVENT_SET
+ * (31), SYS_EVENT_RESET (32), and SYS_FILE_CLOSE (22). */
 typedef void* WSAEVENT_t;
-__declspec(dllexport) WSAEVENT_t WSACreateEvent(void)
+
+static void ws2_event_reset(void* handle)
 {
-    return (WSAEVENT_t)(unsigned long long)0xE5000001;
+    if (handle == (void*)0)
+        return;
+    long long discard;
+    __asm__ volatile("int $0x80"
+                     : "=a"(discard)
+                     : "a"((long long)32) /* SYS_EVENT_RESET */, "D"((long long)handle)
+                     : "memory");
 }
 
-__declspec(dllexport) BOOL WSACloseEvent(WSAEVENT_t e)
+static long long ws2_event_create_kernel(int manual_reset, int initial_state)
 {
-    (void)e;
-    return 1;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)30) /* SYS_EVENT_CREATE */, "D"((long long)manual_reset),
+                       "S"((long long)initial_state)
+                     : "memory");
+    return rv;
+}
+
+static long long ws2_handle_close_kernel(void* handle)
+{
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)22) /* SYS_FILE_CLOSE */, "D"((long long)handle)
+                     : "memory");
+    return rv;
+}
+
+__declspec(dllexport) WSAEVENT_t WSACreateEvent(void)
+{
+    const long long h = ws2_event_create_kernel(1 /* manual_reset */, 0 /* initial_state */);
+    if (h <= 0)
+    {
+        g_wsa_last_error = 8 /* WSA_NOT_ENOUGH_MEMORY */;
+        return (WSAEVENT_t)0;
+    }
+    return (WSAEVENT_t)(unsigned long long)h;
 }
 
 __declspec(dllexport) BOOL WSASetEvent(WSAEVENT_t e)
 {
-    (void)e;
+    if (e == (WSAEVENT_t)0)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return 0;
+    }
+    ws2_event_set(e);
     return 1;
 }
 
 __declspec(dllexport) BOOL WSAResetEvent(WSAEVENT_t e)
 {
-    (void)e;
+    if (e == (WSAEVENT_t)0)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return 0;
+    }
+    ws2_event_reset(e);
     return 1;
 }
 
 /* WSAEventSelect / WSAEnumNetworkEvents / WSAWaitForMultipleEvents
- * — process-local event-binding registry. WSAEventSelect remembers
- * which network events a (socket, event-handle) pair has subscribed
- * to; WSAEnumNetworkEvents reports + clears them; WSAWaitForMultipleEvents
- * polls binding readiness and signals event handles when sockets
- * become readable / writable / accept-pending / closed.
+ * — kernel-direct socket event binding (`kSockOpBindEvent = 15`) and
+ * event-driven waiting (`kSockOpWaitEvents = 16`).
  *
- * Producer side wired through `kSockOpPollEvents` (SYS_SOCKET_OP
- * op=14): the kernel reports the current FD_* bitmask for a
- * socket on demand. Each WSAEnumNetworkEvents call queries this
- * and ORs the result into the binding's `pending` mask (masked
- * by the user's subscribed events); WSAWaitForMultipleEvents
- * runs a short-interval polling loop, calling SetEvent on any
- * binding whose socket has activity, so a caller blocked in
- * WaitForMultipleObjects-shape wakes when a real event lands. */
+ * WSAEventSelect registers the `(socket, KEvent, lNetworkEvents)` tuple in the
+ * kernel (`sock_iocp`) so `WSAWaitForMultipleEvents` parks directly on the
+ * kernel socket wait queues and wakes instantaneously on RX arrival, TX drain,
+ * accept enqueue, connect, shutdown, or close — with zero 10 ms polling sleep. */
 
 #define WSA_BINDING_SLOTS 32
 
@@ -1097,6 +1121,25 @@ typedef struct WsaEventBinding
 
 static WsaEventBinding g_wsa_bindings[WSA_BINDING_SLOTS];
 
+__declspec(dllexport) BOOL WSACloseEvent(WSAEVENT_t e)
+{
+    if (e == (WSAEVENT_t)0)
+    {
+        g_wsa_last_error = WSAEINVAL;
+        return 0;
+    }
+    for (int i = 0; i < WSA_BINDING_SLOTS; ++i)
+    {
+        if (g_wsa_bindings[i].in_use && g_wsa_bindings[i].event == e)
+        {
+            (void)ws2_op(15 /* kSockOpBindEvent */, (long long)g_wsa_bindings[i].socket, 0, 0, 0, 0);
+            g_wsa_bindings[i].in_use = 0;
+        }
+    }
+    (void)ws2_handle_close_kernel(e);
+    return 1;
+}
+
 #define WSA_INFINITE 0xFFFFFFFFu
 #define WSA_WAIT_TIMEOUT 0x102u
 #define WSA_WAIT_FAILED 0xFFFFFFFFu
@@ -1110,9 +1153,25 @@ typedef struct
 
 __declspec(dllexport) int WSAEventSelect(SOCKET s, WSAEVENT_t e, long lNetworkEvents)
 {
-    /* Find existing binding for this socket; replace its event /
-     * mask. Otherwise allocate a fresh slot. lNetworkEvents == 0
-     * with a valid socket cancels the registration. */
+    /* Bind/unbind the kernel KEvent directly in sock_iocp first. */
+    if (lNetworkEvents == 0 || e == (WSAEVENT_t)0)
+    {
+        (void)ws2_op(15 /* kSockOpBindEvent */, (long long)s, 0, 0, 0, 0);
+    }
+    else
+    {
+        const long long bind_rv =
+            ws2_op(15 /* kSockOpBindEvent */, (long long)s, (long long)e, (long long)lNetworkEvents, 0, 0);
+        if (bind_rv < 0)
+        {
+            g_wsa_last_error = wsa_translate_errno(bind_rv);
+            return SOCKET_ERROR;
+        }
+        /* Win32 contract: WSAEventSelect puts the socket into non-blocking mode. */
+        ws2_set_nonblocking(s, 1);
+    }
+
+    /* Mirror the subscription in g_wsa_bindings for WSAEnumNetworkEvents. */
     int free_idx = -1;
     for (int i = 0; i < WSA_BINDING_SLOTS; ++i)
     {
@@ -1157,11 +1216,6 @@ __declspec(dllexport) int WSAEnumNetworkEvents(SOCKET s, WSAEVENT_t e, void* lpN
     out->lNetworkEvents = 0;
     for (int i = 0; i < 10; ++i)
         out->iErrorCode[i] = 0;
-    /* Producer-side merge: query the kernel for the socket's
-     * current FD_* readiness and OR it into the binding's
-     * `pending` mask, masked by the user's subscribed events.
-     * Matches the Winsock contract that Enum returns events
-     * accumulated since the last Enum / EventSelect. */
     const long now_ready = ws2_poll_events(s);
     for (int i = 0; i < WSA_BINDING_SLOTS; ++i)
     {
@@ -1173,94 +1227,37 @@ __declspec(dllexport) int WSAEnumNetworkEvents(SOCKET s, WSAEVENT_t e, void* lpN
             break;
         }
     }
-    /* Real Win32 atomically resets `e` on this call. The event
-     * was signaled by `ws2_event_set` from WSAWaitForMultipleEvents
-     * when activity was detected; reset it here so the next
-     * Wait blocks again until the next state transition. */
     if (e != (WSAEVENT_t)0)
-    {
-        long long discard;
-        __asm__ volatile("int $0x80"
-                         : "=a"(discard)
-                         : "a"((long long)32) /* SYS_EVENT_RESET */, "D"((long long)e)
-                         : "memory");
-    }
+        ws2_event_reset(e);
     return 0;
 }
 
 __declspec(dllexport) DWORD WSAWaitForMultipleEvents(DWORD cEvents, const WSAEVENT_t* lphEvents, BOOL fWaitAll,
                                                      DWORD dwTimeout, BOOL fAlertable)
 {
-    (void)fAlertable; /* v0 doesn't honour alertable here. */
+    (void)fAlertable;
     if (lphEvents == (const WSAEVENT_t*)0 || cEvents == 0)
     {
-        g_wsa_last_error = 10014;
+        g_wsa_last_error = WSAEINVAL;
         return WSA_WAIT_FAILED;
     }
 
-    /* Polling loop. Each iteration:
-     *   1. Walk the event-binding registry; for any binding whose
-     *      socket has a fresh FD_* event the caller subscribed to,
-     *      SetEvent the bound event handle (so it shows up in the
-     *      per-event WaitForSingleObject probe below).
-     *   2. Probe each event in lphEvents with a 0 ms wait.
-     *      fWaitAll=FALSE: return on the first signaled index.
-     *      fWaitAll=TRUE:  only return if EVERY event is signaled;
-     *                      the returned index is WSA_WAIT_EVENT_0
-     *                      (Win32 returns the lowest index in the
-     *                      all-signaled case).
-     *   3. If the overall timeout has elapsed, return WSA_WAIT_TIMEOUT.
-     *   4. Sleep 10 ms and loop.
-     *
-     * 10 ms cadence trades latency for CPU — fine for v0; future
-     * work moves the producer side into the kernel proper so the
-     * event handle is signaled at the moment of socket activity. */
-    const unsigned long long start = ws2_now_ns();
-    const unsigned long long timeout_ns =
-        (dwTimeout == WSA_INFINITE) ? 0ULL : ((unsigned long long)dwTimeout * 1000000ULL);
-    for (;;)
+    /* Kernel-direct event-driven wait (`kSockOpWaitEvents = 16`): parks on
+     * SocketPollWaitQueue / TCB WaitQueues / KEvent condvars and wakes
+     * immediately on socket activity with zero 10 ms polling sleep. */
+    if (cEvents <= 64u)
     {
-        /* Step 1 — fan socket readiness out to event handles. */
-        for (int i = 0; i < WSA_BINDING_SLOTS; ++i)
-        {
-            if (!g_wsa_bindings[i].in_use)
-                continue;
-            const long ready = ws2_poll_events(g_wsa_bindings[i].socket) & g_wsa_bindings[i].lNetworkEvents;
-            if (ready != 0)
-                ws2_event_set(g_wsa_bindings[i].event);
-        }
-        /* Step 2 — non-blocking probe of every event in lphEvents. */
-        if (fWaitAll)
-        {
-            DWORD signaled = 0;
-            for (DWORD i = 0; i < cEvents; ++i)
-            {
-                if (ws2_event_wait(lphEvents[i], 0) == 0)
-                    ++signaled;
-                else
-                    break; /* one miss is enough — wait for next iter */
-            }
-            if (signaled == cEvents)
-                return WSA_WAIT_EVENT_0;
-        }
-        else
-        {
-            for (DWORD i = 0; i < cEvents; ++i)
-            {
-                if (ws2_event_wait(lphEvents[i], 0) == 0)
-                    return WSA_WAIT_EVENT_0 + i;
-            }
-        }
-        /* Step 3 — overall timeout. */
-        if (dwTimeout != WSA_INFINITE)
-        {
-            const unsigned long long now = ws2_now_ns();
-            if (now - start >= timeout_ns)
-                return WSA_WAIT_TIMEOUT;
-        }
-        /* Step 4 — back off. */
-        ws2_sleep_ms(10);
+        const long long rv = ws2_op(16 /* kSockOpWaitEvents */, (long long)lphEvents, (long long)cEvents,
+                                    (long long)(fWaitAll ? 1 : 0), (long long)dwTimeout, 0);
+        if (rv >= 0)
+            return (DWORD)rv;
+        g_wsa_last_error = wsa_translate_errno(rv);
+        return WSA_WAIT_FAILED;
     }
+
+    /* Fallback for rare >64-event callers (Win32 WSA_MAXIMUM_WAIT_EVENTS is 64). */
+    g_wsa_last_error = WSAEINVAL;
+    return WSA_WAIT_FAILED;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1338,24 +1335,271 @@ __declspec(dllexport) INT GetNameInfoW(const void* addr, INT addrlen, WCHAR* hos
     return WSAENETDOWN;
 }
 
-/* WSARecv — overlapped/scatter recv. v0 has no overlapped tier and the
- * interactive prompt never reaches a data transfer, so this fails
- * cleanly rather than faulting: a real `get`/`ls` would surface
- * WSAEINVAL through the caller's error handling. Must still export by
- * name so the IAT binds. */
+/* x64 WSABUF (16 bytes: 4-byte len + 4-byte pad + 8-byte pointer). */
+typedef struct
+{
+    DWORD len;
+    char* buf;
+} WS2_WSABUF;
+
+/* Win32 OVERLAPPED field offsets on x64. */
+#define WS2_OV_OFF_INTERNAL 0
+#define WS2_OV_OFF_INTERNAL_HIGH 8
+#define WS2_OV_OFF_HEVENT 24
+#define WS2_STATUS_PENDING 0x00000103ULL
+#define WS2_STATUS_UNSUCCESSFUL 0xC0000001UL
+
+static void ws2_stamp_overlapped(void* ov, unsigned long long status, unsigned long long bytes)
+{
+    if (ov == (void*)0)
+        return;
+    unsigned char* p = (unsigned char*)ov;
+    __builtin_memcpy(p + WS2_OV_OFF_INTERNAL, &status, sizeof(status));
+    __builtin_memcpy(p + WS2_OV_OFF_INTERNAL_HIGH, &bytes, sizeof(bytes));
+}
+
+static unsigned long long ws2_overlapped_hevent(const void* ov)
+{
+    if (ov == (const void*)0)
+        return 0ULL;
+    unsigned long long ev = 0ULL;
+    const unsigned char* p = (const unsigned char*)ov;
+    __builtin_memcpy(&ev, p + WS2_OV_OFF_HEVENT, sizeof(ev));
+    return ev;
+}
+
+static void ws2_complete_overlapped(SOCKET s, void* ov, unsigned long long bytes, unsigned long ntstatus)
+{
+    if (ov == (void*)0)
+        return;
+    ws2_stamp_overlapped(ov, (unsigned long long)ntstatus, bytes);
+    const unsigned long long hevent = ws2_overlapped_hevent(ov);
+    (void)ws2_op(18 /* kSockOpCompleteIocp */, (long long)s, (long long)bytes, (long long)(unsigned long long)ov,
+                 (long long)(unsigned long long)ntstatus, (long long)hevent);
+}
+
+/* Pending async WSARecv worker: when WSARecv is issued with non-NULL
+ * LPWSAOVERLAPPED on a socket with no data yet, the call stamps STATUS_PENDING
+ * and returns WSA_IO_PENDING; this worker wakes on a real kernel KEvent (zero
+ * polling sleep), executes the blocking kernel recv, stamps OVERLAPPED, and
+ * posts the genuine ipc::IocpCompletion packet via kSockOpCompleteIocp. */
+#define WS2_OV_PENDING_MAX 16
+typedef struct
+{
+    volatile int state; /* 0 = free, 1 = pending */
+    SOCKET s;
+    char* buf;
+    DWORD len;
+    void* ov;
+} WS2_OV_OP;
+
+static WS2_OV_OP g_ws2_ov_ops[WS2_OV_PENDING_MAX];
+static void* g_ws2_ov_wake_ev = (void*)0;
+/* 0 = stopped, 1 = starting, 2 = started. */
+static int g_ws2_ov_worker_started = 0;
+
+static void ws2_ov_worker_thread(void* arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        int did_work = 0;
+        for (int i = 0; i < WS2_OV_PENDING_MAX; ++i)
+        {
+            int expected = 1;
+            if (!__atomic_compare_exchange_n(&g_ws2_ov_ops[i].state, &expected, 3, 0, __ATOMIC_ACQ_REL,
+                                             __ATOMIC_RELAXED))
+                continue;
+            const SOCKET s = g_ws2_ov_ops[i].s;
+            char* buf = g_ws2_ov_ops[i].buf;
+            const DWORD len = g_ws2_ov_ops[i].len;
+            void* ov = g_ws2_ov_ops[i].ov;
+            __atomic_store_n(&g_ws2_ov_ops[i].state, 0, __ATOMIC_RELEASE);
+            did_work = 1;
+
+            const long long rv = ws2_op(7 /* kSockOpRecvfrom */, (long long)s, (long long)buf, (long long)len, 0, 0);
+            if (rv < 0)
+                ws2_complete_overlapped(s, ov, 0ULL, WS2_STATUS_UNSUCCESSFUL);
+            else
+                ws2_complete_overlapped(s, ov, (unsigned long long)rv, 0UL);
+        }
+        void* wake_ev = __atomic_load_n(&g_ws2_ov_wake_ev, __ATOMIC_ACQUIRE);
+        if (!did_work && wake_ev != (void*)0)
+            (void)ws2_event_wait(wake_ev, WSA_INFINITE);
+    }
+}
+
+static int ws2_ov_enqueue_recv(SOCKET s, char* buf, DWORD len, void* ov)
+{
+    /* Lock-free one-time KEvent publication: close redundant handle on CAS loss. */
+    void* wake_ev = __atomic_load_n(&g_ws2_ov_wake_ev, __ATOMIC_ACQUIRE);
+    if (wake_ev == (void*)0)
+    {
+        const long long evh = ws2_event_create_kernel(0 /* auto_reset */, 0);
+        if (evh <= 0)
+            return 0;
+        void* created = (void*)(unsigned long long)evh;
+        void* expected_ev = (void*)0;
+        if (__atomic_compare_exchange_n(&g_ws2_ov_wake_ev, &expected_ev, created, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        {
+            wake_ev = created;
+        }
+        else
+        {
+            (void)ws2_handle_close_kernel(created);
+            wake_ev = expected_ev;
+        }
+    }
+    /* Lock-free one-time worker thread spawn (0 -> 1 -> 2, rollback 1 -> 0 on fail). */
+    int wstate = __atomic_load_n(&g_ws2_ov_worker_started, __ATOMIC_ACQUIRE);
+    if (wstate != 2)
+    {
+        int expected_w = 0;
+        if (__atomic_compare_exchange_n(&g_ws2_ov_worker_started, &expected_w, 1, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_ACQUIRE))
+        {
+            long long th = -1;
+            __asm__ volatile("int $0x80"
+                             : "=a"(th)
+                             : "a"((long long)45) /* SYS_THREAD_CREATE */,
+                               "D"((long long)(unsigned long long)&ws2_ov_worker_thread), "S"((long long)0),
+                               "d"((long long)0)
+                             : "memory");
+            if (th < 0)
+            {
+                __atomic_store_n(&g_ws2_ov_worker_started, 0, __ATOMIC_RELEASE);
+                return 0;
+            }
+            __atomic_store_n(&g_ws2_ov_worker_started, 2, __ATOMIC_RELEASE);
+        }
+        else
+        {
+            while ((wstate = __atomic_load_n(&g_ws2_ov_worker_started, __ATOMIC_ACQUIRE)) == 1)
+                ws2_sleep_ms(0);
+            if (wstate != 2)
+                return 0;
+        }
+    }
+    /* Reserve a slot atomically (0 -> 2), populate fields, then publish (2 -> 1). */
+    for (int i = 0; i < WS2_OV_PENDING_MAX; ++i)
+    {
+        int expected_slot = 0;
+        if (__atomic_compare_exchange_n(&g_ws2_ov_ops[i].state, &expected_slot, 2, 0, __ATOMIC_ACQ_REL,
+                                        __ATOMIC_RELAXED))
+        {
+            g_ws2_ov_ops[i].s = s;
+            g_ws2_ov_ops[i].buf = buf;
+            g_ws2_ov_ops[i].len = len;
+            g_ws2_ov_ops[i].ov = ov;
+            ws2_stamp_overlapped(ov, WS2_STATUS_PENDING, 0ULL);
+            __atomic_store_n(&g_ws2_ov_ops[i].state, 1, __ATOMIC_RELEASE);
+            ws2_event_set(wake_ev);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* WSARecv — scatter/overlapped recv with IOCP completion delivery + hEvent
+ * signaling. Completes immediately on the fast path when data/EOF is ready;
+ * queues async completion (WSA_IO_PENDING) when overlapped on a quiet socket. */
 __declspec(dllexport) INT WSARecv(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_recvd, DWORD* flags,
                                   void* overlapped, void* completion)
 {
-    (void)s;
-    (void)buffers;
-    (void)buffer_count;
-    (void)overlapped;
     (void)completion;
-    if (bytes_recvd)
+    if (bytes_recvd != (DWORD*)0)
         *bytes_recvd = 0;
-    (void)flags;
-    g_wsa_last_error = WSAEINVAL;
-    return SOCKET_ERROR;
+    if (buffers == (void*)0 || buffer_count == 0)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    WS2_WSABUF* bufs = (WS2_WSABUF*)buffers;
+    const INT in_flags = (flags != (DWORD*)0) ? (INT)*flags : 0;
+
+    if (overlapped != (void*)0)
+    {
+        const long ev = ws2_poll_events(s);
+        if ((ev & (WS2_FD_READ | WS2_FD_CLOSE)) == 0 && ev != 0)
+        {
+            if (ws2_is_nonblocking(s))
+            {
+                g_wsa_last_error = WSAEWOULDBLOCK;
+                return SOCKET_ERROR;
+            }
+            if (ws2_ov_enqueue_recv(s, bufs[0].buf, bufs[0].len, overlapped))
+            {
+                g_wsa_last_error = WSA_IO_PENDING;
+                return SOCKET_ERROR;
+            }
+        }
+    }
+
+    DWORD total = 0;
+    for (DWORD i = 0; i < buffer_count; ++i)
+    {
+        if (bufs[i].len == 0)
+            continue;
+        const INT n = recv(s, bufs[i].buf, (INT)bufs[i].len, in_flags);
+        if (n == SOCKET_ERROR)
+        {
+            if (total > 0)
+                break;
+            if (overlapped != (void*)0 && g_wsa_last_error != WSAEWOULDBLOCK)
+                ws2_complete_overlapped(s, overlapped, 0ULL, WS2_STATUS_UNSUCCESSFUL);
+            return SOCKET_ERROR;
+        }
+        total += (DWORD)n;
+        if ((DWORD)n < bufs[i].len)
+            break;
+        /* Only drain additional scatter buffers if more bytes are immediately ready. */
+        if (i + 1 < buffer_count && (ws2_poll_events(s) & WS2_FD_READ) == 0)
+            break;
+    }
+    if (bytes_recvd != (DWORD*)0)
+        *bytes_recvd = total;
+    if (overlapped != (void*)0)
+        ws2_complete_overlapped(s, overlapped, (unsigned long long)total, 0UL);
+    return 0;
+}
+
+/* WSASend — gather/overlapped send with IOCP completion delivery + hEvent signaling. */
+__declspec(dllexport) INT WSASend(SOCKET s, void* buffers, DWORD buffer_count, DWORD* bytes_sent, DWORD flags,
+                                  void* overlapped, void* completion)
+{
+    (void)completion;
+    if (bytes_sent != (DWORD*)0)
+        *bytes_sent = 0;
+    if (buffers == (void*)0 || buffer_count == 0)
+    {
+        g_wsa_last_error = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
+    WS2_WSABUF* bufs = (WS2_WSABUF*)buffers;
+    DWORD total = 0;
+    for (DWORD i = 0; i < buffer_count; ++i)
+    {
+        if (bufs[i].len == 0)
+            continue;
+        const INT n = send(s, bufs[i].buf, (INT)bufs[i].len, (INT)flags);
+        if (n == SOCKET_ERROR)
+        {
+            if (total > 0)
+                break;
+            if (overlapped != (void*)0 && g_wsa_last_error != WSAEWOULDBLOCK)
+                ws2_complete_overlapped(s, overlapped, 0ULL, WS2_STATUS_UNSUCCESSFUL);
+            return SOCKET_ERROR;
+        }
+        total += (DWORD)n;
+        if ((DWORD)n < bufs[i].len)
+            break;
+    }
+    if (bytes_sent != (DWORD*)0)
+        *bytes_sent = total;
+    if (overlapped != (void*)0)
+        ws2_complete_overlapped(s, overlapped, (unsigned long long)total, 0UL);
+    return 0;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1451,6 +1695,7 @@ static void ws2_drop_socket_state(SOCKET s)
         if (g_wsa_bindings[i].in_use && g_wsa_bindings[i].socket == s)
             g_wsa_bindings[i].in_use = 0;
     }
+    (void)ws2_op(15 /* kSockOpBindEvent */, (long long)s, 0, 0, 0, 0);
 }
 
 /* SYS_WIN_POST_MSG (64): the exact kernel entry user32's PostMessage
@@ -1773,7 +2018,6 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
                                       DWORD* lpFlags, void* lpFrom, INT* lpFromlen, void* lpOverlapped,
                                       void* lpCompletionRoutine)
 {
-    (void)lpOverlapped;
     (void)lpCompletionRoutine;
     if (lpNumberOfBytesRecvd)
         *lpNumberOfBytesRecvd = 0;
@@ -1782,17 +2026,19 @@ __declspec(dllexport) INT WSARecvFrom(SOCKET s, void* lpBuffers, DWORD dwBufferC
         g_wsa_last_error = WSAEFAULT;
         return SOCKET_ERROR;
     }
-    struct
-    {
-        unsigned long len;
-        char* buf;
-    }* bufs = lpBuffers;
+    WS2_WSABUF* bufs = (WS2_WSABUF*)lpBuffers;
     INT flags = lpFlags ? (INT)*lpFlags : 0;
     INT n = recvfrom(s, bufs[0].buf, (INT)bufs[0].len, flags, lpFrom, lpFromlen);
     if (n == SOCKET_ERROR)
+    {
+        if (lpOverlapped != (void*)0 && g_wsa_last_error != WSAEWOULDBLOCK)
+            ws2_complete_overlapped(s, lpOverlapped, 0ULL, WS2_STATUS_UNSUCCESSFUL);
         return SOCKET_ERROR;
+    }
     if (lpNumberOfBytesRecvd)
         *lpNumberOfBytesRecvd = (DWORD)n;
+    if (lpOverlapped != (void*)0)
+        ws2_complete_overlapped(s, lpOverlapped, (unsigned long long)(DWORD)n, 0UL);
     return 0;
 }
 

@@ -16,6 +16,7 @@
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
+#include "arch/x86_64/smp.h"
 #include "core/panic.h"
 #include "debug/probes.h"
 #include "diag/fault_react.h"
@@ -56,7 +57,49 @@ constexpr u32 kMaxConcurrentHungTracks = 32;
 constinit HungTaskSlot g_slots[kMaxConcurrentHungTracks] = {};
 
 constinit u64 g_warnings_total = 0;
+constinit u64 g_saturation_deferrals_total = 0;
 constinit bool g_enabled = true;
+
+// Saturation-progress baseline sampled across consecutive production
+// HungTaskTick() heartbeats (F-040 resilience). When CPUs are 100% busy
+// (delta_idle == 0), runnable backlog exceeds 2x online CPUs, AND context
+// switches are actively advancing (scheduler making forward progress), a
+// blocked task may simply be waiting on a CPU-starved runnable waker rather
+// than a genuine deadlock. Under that condition we apply a bounded 2x grace
+// threshold so transient saturation spikes do not false-fire while genuine
+// deadlocks (>= 2x threshold, or any hang when ctx switches stall) still fire.
+struct SaturationBaseline
+{
+    u64 prev_total_ticks;
+    u64 prev_idle_ticks;
+    u64 prev_context_switches;
+    u64 last_now_ticks;
+    bool primed;
+};
+constinit SaturationBaseline g_sat_baseline = {};
+
+bool ObserveSaturationProgress(u64 now_ticks, const sched::SchedStats& cur, u64 online_cpus)
+{
+    const u64 cpus = (online_cpus == 0) ? 1u : online_cpus;
+    bool saturated_progress = false;
+    if (g_sat_baseline.primed && cur.total_ticks > g_sat_baseline.prev_total_ticks &&
+        cur.idle_ticks >= g_sat_baseline.prev_idle_ticks &&
+        cur.context_switches >= g_sat_baseline.prev_context_switches)
+    {
+        const u64 delta_idle = cur.idle_ticks - g_sat_baseline.prev_idle_ticks;
+        const u64 delta_ctx = cur.context_switches - g_sat_baseline.prev_context_switches;
+        const bool cpu_fully_busy = (delta_idle == 0);
+        const bool sched_progressing = (delta_ctx > 0);
+        const bool runnable_backlog = (cur.tasks_live > cpus * 2u);
+        saturated_progress = cpu_fully_busy && sched_progressing && runnable_backlog;
+    }
+    g_sat_baseline.prev_total_ticks = cur.total_ticks;
+    g_sat_baseline.prev_idle_ticks = cur.idle_ticks;
+    g_sat_baseline.prev_context_switches = cur.context_switches;
+    g_sat_baseline.last_now_ticks = now_ticks;
+    g_sat_baseline.primed = true;
+    return saturated_progress;
+}
 
 // Bounded stack-buffer cap for one walker pass. 32 is enough for
 // every realistic concurrent-hang scenario at v0 task counts
@@ -73,18 +116,18 @@ constexpr u64 kMaxBlockedSnapshotEntries = 32;
 // effectively single-tenant for the self-test window.
 constinit bool g_self_test_in_progress = false;
 
-// Look up or claim a slot for `tid`. Returns nullptr if the
-// table is full AND the TID isn't already tracked. Caller has
-// no lock — slot mutations are non-atomic but the heartbeat is
-// single-threaded by construction (one heartbeat task per
-// kernel), and the table is only read from `HungTaskTick`.
-HungTaskSlot* FindOrClaimSlot(u64 tid)
+// Look up or claim a slot for `tid`. Returns nullptr only if all 32 slots
+// are actively suppressing distinct TIDs within their re-warm window.
+// Reclaims expired slots so long-running saturated workloads cannot
+// permanently fill the tracker and drop future genuine deadlocks.
+HungTaskSlot* FindOrClaimSlot(u64 tid, u64 now_ticks)
 {
     if (tid == 0)
     {
         return nullptr;
     }
     HungTaskSlot* free_slot = nullptr;
+    HungTaskSlot* expired_slot = nullptr;
     for (u32 i = 0; i < kMaxConcurrentHungTracks; ++i)
     {
         if (g_slots[i].warned_tid == tid)
@@ -95,24 +138,44 @@ HungTaskSlot* FindOrClaimSlot(u64 tid)
         {
             free_slot = &g_slots[i];
         }
+        else if (expired_slot == nullptr && g_slots[i].warned_tid != 0 && now_ticks >= g_slots[i].warned_at_tick &&
+                 (now_ticks - g_slots[i].warned_at_tick) >= kHungTaskRewarmSuppressionTicks)
+        {
+            expired_slot = &g_slots[i];
+        }
     }
-    return free_slot;
+    if (free_slot != nullptr)
+    {
+        return free_slot;
+    }
+    if (expired_slot != nullptr)
+    {
+        expired_slot->warned_tid = 0;
+        expired_slot->warned_at_tick = 0;
+        return expired_slot;
+    }
+    return nullptr;
 }
 
 // Internal one-shot walker shared by the production path and the
 // self-test. Returns the number of warnings emitted during this
 // invocation so the self-test can assert on it without racing
-// the global counter (which other subsystems may also bump in
-// principle, though today only this TU writes to it).
+// the global counter.
 //
-// `threshold` is the per-call gate on `stuck_for` so the self-
-// test can drive the state machine without depending on the
-// boot tick counter actually being large enough (boot reaches
-// ~17 s by the time the self-test runs, well under the
-// production 30 s threshold). Production callers pass
-// `kHungTaskThresholdTicks`; the self-test passes a tiny value.
-u64 TickInternal(u64 now_ticks, u64 threshold)
+// `threshold` is the base gate on `stuck_for`. When `saturated_progress` is
+// true (100% CPU busy + runnable backlog + advancing context switches), a
+// bounded 2x grace threshold is applied so transient F-040 waker starvation
+// does not false-trigger while genuine deadlocks still fire past 2x.
+u64 TickInternal(u64 now_ticks, u64 threshold, bool saturated_progress)
 {
+    if (now_ticks == 0 || threshold == 0)
+    {
+        return 0;
+    }
+
+    const u64 effective_threshold =
+        saturated_progress ? ((threshold <= (~u64{0} / 2u)) ? (threshold * 2u) : ~u64{0}) : threshold;
+
     sched::SchedBlockedTaskInfo snapshot[kMaxBlockedSnapshotEntries];
     const u64 count = sched::SchedSnapshotBlockedTasks(snapshot, kMaxBlockedSnapshotEntries);
 
@@ -121,35 +184,32 @@ u64 TickInternal(u64 now_ticks, u64 threshold)
     {
         const sched::SchedBlockedTaskInfo& info = snapshot[i];
 
-        // Block-start anchor in the future means the tick counter
+        // Zero or future block-start anchor means the tick counter
         // wrapped or the snapshot was taken right as a task entered
         // Blocked — either way, "stuck for negative ticks" is
         // nonsense; skip.
-        if (info.block_start_tick > now_ticks)
+        if (info.block_start_tick == 0 || info.block_start_tick > now_ticks)
         {
             continue;
         }
         const u64 stuck_for = now_ticks - info.block_start_tick;
-        if (stuck_for < threshold)
+        if (stuck_for < effective_threshold)
         {
+            if (saturated_progress && stuck_for >= threshold)
+            {
+                __atomic_add_fetch(&g_saturation_deferrals_total, 1, __ATOMIC_RELAXED);
+            }
             continue;
         }
 
-        HungTaskSlot* slot = FindOrClaimSlot(info.id);
+        HungTaskSlot* slot = FindOrClaimSlot(info.id, now_ticks);
         if (slot == nullptr)
         {
-            // Track table is full — every slot is occupied by a
-            // distinct still-suppressing TID. Drop this entry on
-            // the floor for this pass; the next beat retries and
-            // by then one of the existing entries has likely aged
-            // out of its rewarm window. Not worth an alloc to
-            // grow the table — a workload with >32 concurrent
-            // hangs has bigger problems than a missed warn line.
             continue;
         }
         const bool already_tracked = (slot->warned_tid == info.id);
-        const bool inside_suppression =
-            already_tracked && (now_ticks - slot->warned_at_tick < kHungTaskRewarmSuppressionTicks);
+        const bool inside_suppression = already_tracked && (now_ticks >= slot->warned_at_tick) &&
+                                        (now_ticks - slot->warned_at_tick < kHungTaskRewarmSuppressionTicks);
         if (inside_suppression)
         {
             continue;
@@ -244,7 +304,21 @@ void HungTaskTick()
     {
         return;
     }
-    (void)TickInternal(sched::SchedNowTicks(), kHungTaskThresholdTicks);
+    const u64 now_ticks = sched::SchedNowTicks();
+    if (now_ticks == 0)
+    {
+        return;
+    }
+    // Guard against non-monotonic / regressed tick readings before computing
+    // unsigned stuck durations.
+    if (g_sat_baseline.primed && now_ticks < g_sat_baseline.last_now_ticks)
+    {
+        g_sat_baseline.last_now_ticks = now_ticks;
+        return;
+    }
+    const sched::SchedStats stats = sched::SchedStatsRead();
+    const bool saturated_progress = ObserveSaturationProgress(now_ticks, stats, arch::SmpCpusOnline());
+    (void)TickInternal(now_ticks, kHungTaskThresholdTicks, saturated_progress);
 }
 
 void HungTaskDisable()
@@ -420,7 +494,21 @@ void HungTaskSelfTest()
     // they don't false-trigger.
     const u64 selftest_threshold = 100;
     const u64 now = sched::SchedNowTicks();
-    const u64 emitted_first = TickInternal(now, selftest_threshold);
+
+    // F-040 saturation tolerance check: with victim stuck ~200 ticks, a
+    // saturated-but-progressing system with threshold=150 applies a 2x grace
+    // window (300 ticks) and defers the transient warning instead of firing.
+    if (TickInternal(0, selftest_threshold, /*saturated_progress=*/false) != 0)
+    {
+        core::Panic("diag/hung-task", "self-test: zero now_ticks was not skipped");
+    }
+    const u64 emitted_saturated = TickInternal(now, 150, /*saturated_progress=*/true);
+    if (emitted_saturated != 0)
+    {
+        core::Panic("diag/hung-task", "self-test: saturated-progress grace did not defer transient block");
+    }
+
+    const u64 emitted_first = TickInternal(now, selftest_threshold, /*saturated_progress=*/false);
     if (emitted_first < 1)
     {
         core::Panic("diag/hung-task", "self-test: first pass emitted no warnings");
@@ -457,7 +545,7 @@ void HungTaskSelfTest()
     // anchor. The rate-limit lookup is on the TID and doesn't
     // depend on the anchor.
     (void)sched::SchedSelftestRewindBlockStart(kSelfTestTaskName, rewind_delta);
-    const u64 emitted_second = TickInternal(now, selftest_threshold);
+    const u64 emitted_second = TickInternal(now, selftest_threshold, /*saturated_progress=*/false);
     if (emitted_second != 0)
     {
         core::Panic("diag/hung-task", "self-test: rate limit failed (re-warned)");

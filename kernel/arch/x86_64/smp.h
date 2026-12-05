@@ -256,4 +256,189 @@ void SmpTlbShootdownJoin();
 /// any AP could fire the IPI.
 void SmpInstallTlbShootdownIpiHandler();
 
+// ---------------------------------------------------------------------------
+// SMP S3 suspend/resume AP park & re-bringup.
+// ---------------------------------------------------------------------------
+
+/// High bit of the per-AP S3 park-request slot. Set atomically by the AP via
+/// CAS (`gen -> gen | kApParkCommitBit`) right before executing `cli; wbinvd;
+/// hlt`. On park timeout, BSP cancels with atomic `exchange(slot, 0)` and
+/// checks `SmpS3ParkIsCommitted(prev)`:
+///   - AP won CAS first: BSP sees the commit bit set, folds that AP into
+///     `parked_mask`, and revives it via INIT-SIPI-SIPI.
+///   - BSP won exchange first: AP's CAS observes `0` and returns cleanly to
+///     its idle loop without halting.
+inline constexpr u64 kApParkCommitBit = 1ULL << 63;
+
+constexpr u64 SmpS3ParkRequestValue(u64 generation)
+{
+    return generation & ~kApParkCommitBit;
+}
+
+constexpr u64 SmpS3ParkCommittedValue(u64 generation)
+{
+    return (generation & ~kApParkCommitBit) | kApParkCommitBit;
+}
+
+constexpr bool SmpS3ParkIsCommitted(u64 slot_value)
+{
+    return (slot_value & kApParkCommitBit) != 0ULL;
+}
+
+/// Only CPU 0 (BSP) may orchestrate AP S3 parking/quiescing.
+constexpr bool SmpS3CallerIsBsp(u32 cpu_id)
+{
+    return cpu_id == 0u;
+}
+
+/// Pure single-step model of the AP park-commit CAS (`gen -> gen|commit`) and
+/// BSP timeout-cancel exchange (`slot -> 0`), shared by host tests.
+constexpr bool SmpS3TryCommitParkSlot(u64& slot, u64* committed_gen_out)
+{
+    if (slot == 0ULL || SmpS3ParkIsCommitted(slot))
+    {
+        return false;
+    }
+    const u64 gen = SmpS3ParkRequestValue(slot);
+    slot = SmpS3ParkCommittedValue(gen);
+    if (committed_gen_out != nullptr)
+    {
+        *committed_gen_out = gen;
+    }
+    return true;
+}
+
+constexpr u64 SmpS3CancelParkSlot(u64& slot)
+{
+    const u64 prev = slot;
+    slot = 0ULL;
+    return prev;
+}
+
+/// Pure SMP S3 AP park/resume state machine, shared by `smp.cpp` and hosted
+/// unit tests so timeout rollback and resume completeness are verified directly.
+struct SmpS3State
+{
+    u64 park_generation;
+    u32 target_mask;        // AP CPU-id bits targeted for S3 park (bit 0 = BSP never set)
+    u32 parked_mask;        // AP CPU-id bits confirmed in `cli; wbinvd; hlt`
+    u32 resumed_mask;       // AP CPU-id bits brought back online after S3
+    u32 saved_parked_count; // number of APs parked in this cycle
+    bool prepare_active;
+};
+
+constexpr void SmpS3BeginPrepare(SmpS3State& st, u32 online_ap_mask)
+{
+    st.park_generation = (st.park_generation + 1ULL) & ~kApParkCommitBit;
+    if (st.park_generation == 0ULL)
+    {
+        st.park_generation = 1ULL;
+    }
+    st.target_mask = online_ap_mask & ~1u;
+    st.parked_mask = 0;
+    st.resumed_mask = 0;
+    st.saved_parked_count = 0;
+    st.prepare_active = (st.target_mask != 0u);
+}
+
+constexpr bool SmpS3RecordApParked(SmpS3State& st, u32 cpu_id, u64 generation)
+{
+    if (!st.prepare_active || generation != st.park_generation || cpu_id == 0 || cpu_id >= 32u)
+    {
+        return false;
+    }
+    const u32 bit = 1u << cpu_id;
+    if ((st.target_mask & bit) == 0u)
+    {
+        return false;
+    }
+    if ((st.parked_mask & bit) == 0u)
+    {
+        st.parked_mask |= bit;
+        ++st.saved_parked_count;
+    }
+    return true;
+}
+
+constexpr bool SmpS3AllParked(const SmpS3State& st)
+{
+    return st.parked_mask == st.target_mask;
+}
+
+constexpr u32 SmpS3UnparkedMask(const SmpS3State& st)
+{
+    return st.target_mask & ~st.parked_mask;
+}
+
+constexpr bool SmpS3RecordApResumed(SmpS3State& st, u32 cpu_id)
+{
+    if (cpu_id == 0 || cpu_id >= 32u)
+    {
+        return false;
+    }
+    const u32 bit = 1u << cpu_id;
+    if ((st.parked_mask & bit) == 0u)
+    {
+        return false;
+    }
+    st.resumed_mask |= bit;
+    return true;
+}
+
+/// Record an AP as resumed ONLY after it has published `scheduler_ready`.
+/// Returns false (leaving `resumed_mask` unchanged) if `scheduler_ready` is
+/// false so a timed-out AP is never marked online.
+constexpr bool SmpS3FinalizeApResume(SmpS3State& st, u32 cpu_id, bool scheduler_ready)
+{
+    if (!scheduler_ready)
+    {
+        return false;
+    }
+    return SmpS3RecordApResumed(st, cpu_id);
+}
+
+constexpr bool SmpS3AllResumed(const SmpS3State& st)
+{
+    return st.resumed_mask == st.parked_mask;
+}
+
+constexpr void SmpS3FinishResume(SmpS3State& st)
+{
+    st.target_mask = 0;
+    st.parked_mask = 0;
+    st.resumed_mask = 0;
+    st.saved_parked_count = 0;
+    st.prepare_active = false;
+}
+
+/// Quiesce and park every online AP before S3 entry. Marks AP scheduling
+/// offline (`online = false`, `scheduler_ready = false`), kicks each AP via
+/// `cpu::IpiCallOne` into its S3 park loop (`cli; wbinvd; hlt`), waits bounded
+/// ticks for every target AP to report parked, and tears down its CPUHP state.
+/// On park timeout, fails closed: restores unparked APs and resumes any AP
+/// that already parked before returning false. On UP (BSP only), returns true
+/// immediately with 0 parked APs.
+bool SmpPrepareApsForSuspend();
+
+/// Bring every AP parked by `SmpPrepareApsForSuspend()` back online via
+/// INIT-SIPI-SIPI through the AP trampoline + CPUHP + scheduler rejoin path.
+/// Called on BSP after S3 resume or on S3 decline/abort rollback. Returns the
+/// number of APs successfully resumed (0 on UP).
+u32 SmpResumeApsAfterS3();
+
+/// True on an AP when BSP has requested it to park for S3. Lock-free atomic
+/// read; checked by `sched.cpp` before halting in idle or selecting next task.
+bool SmpApShouldParkForS3();
+
+/// AP-side S3 park loop: atomically commits the park request (`gen ->
+/// gen | kApParkCommitBit`) before masking interrupts (`cli`), dropping
+/// `tlb_ipi_ready`, flushing caches (`wbinvd`), publishing the parked
+/// generation token, and halting until S3 power-off or BSP INIT-SIPI-SIPI
+/// wakeup. Returns cleanly to the idle loop if BSP already cancelled the
+/// request before this AP committed.
+void SmpApEnterS3ParkLoop();
+
+/// Number of APs currently parked for an active S3 suspend cycle.
+u32 SmpS3ParkedApCount();
+
 } // namespace duetos::arch

@@ -14,6 +14,7 @@
  * this cap; per-bucket locks remain a follow-up optimization.
  */
 
+#include "net/socket.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
 
@@ -506,6 +507,7 @@ TcbId AcceptNonblocking(TcbId listener, Ipv4Address* out_peer_ip, u16* out_peer_
             *out_peer_port = ct->peer_port;
         ++g_stats.accepts;
         sync::SpinLockRelease(g_tcb_lock, flags);
+        SocketNotifyActivity();
         return child_id;
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
@@ -692,6 +694,8 @@ i32 Send(TcbId id, const u8* data, u32 len)
     t->sndbuf_count += take;
     DrainSendBuffer(*t);
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (take > 0)
+        SocketNotifyActivity();
     return i32(take);
 }
 
@@ -739,6 +743,8 @@ i32 RecvNonblocking(TcbId id, u8* out, u32 cap)
         SendSegment(*t, kFlagAck, t->snd_nxt, t->rcv_nxt, nullptr, 0);
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (take > 0)
+        SocketNotifyActivity();
     return i32(take);
 }
 
@@ -756,6 +762,7 @@ void Close(TcbId id)
     {
         DropTcb(u32(t - &g_tcbs[0]));
         sync::SpinLockRelease(g_tcb_lock, flags);
+        SocketNotifyActivity();
         return;
     }
     if (t->tx_closed)
@@ -782,6 +789,7 @@ void Close(TcbId id)
         t->rtx_deadline = NowTicks() + t->rto_ticks;
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    SocketNotifyActivity();
 }
 
 void Abort(TcbId id)
@@ -801,6 +809,7 @@ void Abort(TcbId id)
     }
     DropTcb(u32(t - &g_tcbs[0]));
     sync::SpinLockRelease(g_tcb_lock, flags);
+    SocketNotifyActivity();
 }
 
 void Retain(TcbId id)
@@ -825,6 +834,7 @@ void Release(TcbId id)
     }
     if (t->refs > 0)
         --t->refs;
+    bool notified_release = false;
     if (t->refs == 0)
     {
         // Listener, or a connection already past the handshake
@@ -834,6 +844,7 @@ void Release(TcbId id)
         if (t->is_listener || t->state == State::Closed || t->state == State::TimeWait)
         {
             DropTcb(u32(t - &g_tcbs[0]));
+            notified_release = true;
         }
         else if (!t->tx_closed)
         {
@@ -854,9 +865,12 @@ void Release(TcbId id)
                 t->state = State::LastAck;
                 t->rtx_deadline = NowTicks() + t->rto_ticks;
             }
+            notified_release = true;
         }
     }
     sync::SpinLockRelease(g_tcb_lock, flags);
+    if (notified_release)
+        SocketNotifyActivity();
 }
 
 bool Alive(TcbId id)
@@ -877,6 +891,48 @@ State GetState(TcbId id)
     return t->state;
 }
 
+u32 BacklogCount(TcbId listener)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* lp = TcbFromId(listener);
+    if (lp == nullptr || !lp->is_listener || lp->backlog_count == 0)
+        return 0;
+    u32 ready = 0;
+    u32 cursor = lp->backlog_tail;
+    for (u32 i = 0; i < lp->backlog_count && i < kListenBacklogMax; ++i)
+    {
+        const TcbId child_id = lp->backlog_ring[cursor];
+        cursor = (cursor + 1) % kListenBacklogMax;
+        Tcb* ct = TcbFromId(child_id);
+        if (ct != nullptr && ct->in_use && ct->state == State::Established)
+            ++ready;
+    }
+    return ready;
+}
+
+u32 RecvPendingBytes(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || t->is_listener)
+        return 0;
+    return t->rcvbuf_count;
+}
+
+u32 SendFreeBytes(TcbId id)
+{
+    using namespace internal;
+    sync::SpinLockGuard guard(g_tcb_lock);
+    Tcb* t = TcbFromId(id);
+    if (t == nullptr || t->is_listener || t->tx_closed)
+        return 0;
+    if (t->state != State::Established && t->state != State::CloseWait)
+        return 0;
+    return (t->sndbuf_count < kSndBufBytes) ? (kSndBufBytes - t->sndbuf_count) : 0;
+}
+
 bool PeerClosed(TcbId id)
 {
     using namespace internal;
@@ -884,7 +940,7 @@ bool PeerClosed(TcbId id)
     Tcb* t = TcbFromId(id);
     if (t == nullptr)
         return true;
-    return t->peer_fin_seen && t->rcvbuf_count == 0;
+    return (t->peer_fin_seen || t->state == State::Closed) && t->rcvbuf_count == 0;
 }
 
 bool GetLocalEndpoint(TcbId id, Ipv4Address* out_ip, u16* out_port)

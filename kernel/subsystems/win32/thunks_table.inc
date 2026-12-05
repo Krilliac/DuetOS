@@ -235,12 +235,12 @@
 
     // wide-string helpers. Pure-compute primitives
     // heavily used by multilingual PEs and MSVC CRT. lstrcmpW
-    // is ordinal compare (no locale fold — lstrcmpiW would
-    // case-fold, not stubbed). lstrlen has a hard cap of
-    // effectively "until NUL" — a wild unterminated string
-    // scans forever, matching the documented Win32 behaviour.
+    // is ordinal compare; lstrcmpiW performs ASCII case folding.
+    // lstrlen has a hard cap of effectively "until NUL" — a wild
+    // unterminated string scans forever, matching the documented
+    // Win32 behaviour.
     {"kernel32.dll", "lstrlenW", kOffLstrlenW}, {"kernel32.dll", "lstrcmpW", kOffLstrcmpW},
-    {"kernel32.dll", "lstrcpyW", kOffLstrcpyW},
+    {"kernel32.dll", "lstrcmpiW", kOffWcsicmp}, {"kernel32.dll", "lstrcpyW", kOffLstrcpyW},
 
     // system-info probes. IsWow64Process returns FALSE
     // (native x64 process, no 32-bit emulation). GetVersionEx*
@@ -256,7 +256,7 @@
     // ANSI-byte string helpers. Symmetric to
     // but for LPCSTR. Pure compute, no syscalls.
     {"kernel32.dll", "lstrlenA", kOffLstrlenA}, {"kernel32.dll", "lstrcmpA", kOffLstrcmpA},
-    {"kernel32.dll", "lstrcpyA", kOffLstrcpyA},
+    {"kernel32.dll", "lstrcmpiA", kOffStricmp}, {"kernel32.dll", "lstrcpyA", kOffLstrcpyA},
 
     // path-query stubs. All v0 paths report a single
     // fixed "X:\\" — well-formed, absolute, drive-qualified —
@@ -829,7 +829,8 @@
     {"kernelbase.dll", "GetModuleFileNameW", kOffGetModFileNameW},
     {"kernelbase.dll", "VerifyVersionInfoW", kOffPinReturn1}, {"kernelbase.dll", "IsWow64Process", kOffIsWow64},
     {"kernelbase.dll", "GetVersionExW", kOffGetVersionExW}, {"kernelbase.dll", "lstrlenW", kOffLstrlenW},
-    {"kernelbase.dll", "lstrcmpW", kOffLstrcmpW}, {"kernelbase.dll", "MultiByteToWideChar", kOffMBtoWC},
+    {"kernelbase.dll", "lstrcmpW", kOffLstrcmpW}, {"kernelbase.dll", "lstrcmpiW", kOffWcsicmp},
+    {"kernelbase.dll", "lstrcmpiA", kOffStricmp}, {"kernelbase.dll", "MultiByteToWideChar", kOffMBtoWC},
     {"kernelbase.dll", "WideCharToMultiByte", kOffWCtoMB},
 
     // bcrypt.dll — CNG crypto. All "no-op success" for v0; real
@@ -1583,9 +1584,9 @@
     {"gdiplus.dll", "GdiplusShutdown", kOffPinVoidNop},
 
     // ---- SHLWAPI string helpers ----
-    {"shlwapi.dll", "StrCmpIW", kOffStrcmp}, // case-sensitive substitute
-    {"shlwapi.dll", "StrCmpIA", kOffStrcmp}, {"shlwapi.dll", "StrCmpNIW", kOffStrcmp},
-    {"shlwapi.dll", "StrCmpNIA", kOffStrcmp},
+    // Real ASCII case-folding + bounded UTF-16LE / ANSI comparator stubs.
+    {"shlwapi.dll", "StrCmpIW", kOffWcsicmp}, {"shlwapi.dll", "StrCmpIA", kOffStricmp},
+    {"shlwapi.dll", "StrCmpNIW", kOffWcsnicmp}, {"shlwapi.dll", "StrCmpNIA", kOffStrnicmp},
 
     // ---- UXTHEME (we have no theming engine) ----
     {"uxtheme.dll", "GetThemeAppProperties", kOffPinReturn0}, {"uxtheme.dll", "SetThemeAppProperties", kOffPinVoidNop},
@@ -1695,26 +1696,14 @@
     {"msvcrt.dll", "_set_invalid_parameter_handler", kOffPinReturn0}, {"msvcrt.dll", "_clearfp", kOffPinReturn0},
     {"msvcrt.dll", "_statusfp", kOffPinReturn0}, {"msvcrt.dll", "_controlfp", kOffPinReturn0},
 
-    // ---- UCRT string helpers (case-insensitive -> case-sensitive sub) ----
-    {"api-ms-win-crt-string-l1-1-0.dll", "_stricmp", kOffStrcmp},
-    {"api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", kOffStrcmp},
-    // Wide comparators must NOT alias kOffStrcmp. That stub walks
-    // BYTES, so on UTF-16LE it stops at the high (zero) byte of the
-    // first ASCII character and reports every pair of wide strings
-    // as equal. kOffLstrcmpW is the ordinal UTF-16 comparator with
-    // the same (a=rcx, b=rdx) shape and the same <0/0/>0 contract.
-    //
-    // GAP: no case folding — these compare case-SENSITIVELY, so
-    // `_wcsicmp(L"AB", L"ab")` reports a difference. Revisit when a
-    // wide case-fold table lands (see the NLS slice).
-    // GAP: `_wcsnicmp`'s length limit (r8) is ignored — it compares
-    // the whole strings. Prefix-match callers see a difference the
-    // n-bounded compare would have masked; revisit alongside the
-    // case-fold work.
-    {"api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", kOffLstrcmpW},
-    {"api-ms-win-crt-string-l1-1-0.dll", "_wcsnicmp", kOffLstrcmpW}, {"ucrtbase.dll", "_stricmp", kOffStrcmp},
-    {"ucrtbase.dll", "_strnicmp", kOffStrcmp}, {"msvcrt.dll", "_stricmp", kOffStrcmp},
-    {"msvcrt.dll", "_strnicmp", kOffStrcmp},
+    // ---- UCRT string helpers (real ASCII case-folding + bounded comparators) ----
+    {"api-ms-win-crt-string-l1-1-0.dll", "_stricmp", kOffStricmp},
+    {"api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", kOffStrnicmp},
+    {"api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", kOffWcsicmp},
+    {"api-ms-win-crt-string-l1-1-0.dll", "_wcsnicmp", kOffWcsnicmp},
+    {"ucrtbase.dll", "_stricmp", kOffStricmp}, {"ucrtbase.dll", "_strnicmp", kOffStrnicmp},
+    {"ucrtbase.dll", "_wcsicmp", kOffWcsicmp}, {"ucrtbase.dll", "_wcsnicmp", kOffWcsnicmp},
+    {"msvcrt.dll", "_stricmp", kOffStricmp}, {"msvcrt.dll", "_strnicmp", kOffStrnicmp},
 
     // ---- UCRT character classifiers (ctype). All return 0 = "not in
     //      class". Lossy for parsers that want isspace/isalpha; safe
@@ -1895,9 +1884,8 @@
     {"msvcrt.dll", "wcscpy_s", kOffWcscpyS}, {"ucrtbase.dll", "memcpy_s", kOffMemcpyS},
     {"ucrtbase.dll", "memmove_s", kOffMemcpyS}, {"ucrtbase.dll", "wcscpy_s", kOffWcscpyS},
 
-    // Wide case-insensitive compares — same GAPs as the apiset rows
-    // above (ordinal compare, no folding; _wcsnicmp ignores its n).
-    {"msvcrt.dll", "_wcsicmp", kOffLstrcmpW}, {"msvcrt.dll", "_wcsnicmp", kOffLstrcmpW},
+    // Wide case-insensitive comparators (UTF-16LE ASCII case folding + r8 bound).
+    {"msvcrt.dll", "_wcsicmp", kOffWcsicmp}, {"msvcrt.dll", "_wcsnicmp", kOffWcsnicmp},
 
     // _lock / _unlock are now exported by userland/libs/msvcrt/msvcrt.c
     // backed by a 64-slot recursive atomic lock table + SYS_YIELD. The

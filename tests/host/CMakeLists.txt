@@ -2985,3 +2985,31 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
 )
+
+# Wave 15: Wire-TCP SocketPollEvents, Win32 socket->IOCP & event-driven
+# WSAWaitForMultipleEvents, and cross-process physical-frame WaitOnAddress.
+add_host_test(win32_iocp_futex_wave15)
+target_compile_definitions(test_win32_iocp_futex_wave15 PRIVATE DUETOS_SOURCE_DIR="${CMAKE_SOURCE_DIR}/../..")
+target_link_libraries(test_win32_iocp_futex_wave15 PRIVATE Threads::Threads)
+
+# Wave 15: Win32 ASCII case-folding string comparator thunks, PSAPI
+# cross-process image path query, NLS DST transition rules, console VkToScanCode
+# + dwCtrlWakeupMask, and user32 LoadImage/HKL helpers.
+add_host_test(win32_thunks_nls_wave15)
+
+# Wave 15: ACPI SLIT + NUMA distance-weighted balancer, SMP S3 park/resume
+# & rollback, VT-d FECTL fault-IRQ wiring, scoped GuardSelfTest, F-040 resilience.
+add_host_test(smp_s3_numa_iommu_wave15)
+target_compile_definitions(test_smp_s3_numa_iommu_wave15 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_smp_s3_numa_iommu_wave15
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/slit.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/power/suspend.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/drivers/iommu/vtd.cpp"
+)
+
+# Wave 15: Device Manager full VirtIO class table + capability-gated Eject,
+# tactility-soak theme=duet alignment, and Wiki reconciliation invariants.
+add_host_test(apps_ux_wave15)
+

@@ -38,6 +38,7 @@
 #include "mm/paging.h"
 #include "acpi/aml.h"
 #include "acpi/aml_eval.h"
+#include "acpi/slit.h"
 #include "acpi/srat.h"
 #include "acpi/acpi_rust/include/acpi_rust.h"
 
@@ -1281,6 +1282,16 @@ void AcpiInit(uptr multiboot_info_phys)
     srat::SratInit(srat_hdr);
     arch::SerialWrite("[acpi] step=srat-done\n");
 
+    // SLIT — optional System Locality Distance Information Table.
+    // Provides an N×N matrix of relative NUMA memory-access distances
+    // consumed by `cpu/topology.cpp` and the scheduler's active load
+    // balancer. Absence or corruption falls back cleanly to 10/20.
+    arch::SerialWrite("[acpi] step=find-slit\n");
+    const SdtHeader* slit_hdr = FindTable(*rsdp, "SLIT");
+    arch::SerialWrite("[acpi] step=slit-init\n");
+    slit::SlitInit(slit_hdr);
+    arch::SerialWrite("[acpi] step=slit-done\n");
+
     // ECDT — optional Embedded Controller Boot Resources Table.
     // Validated by the Rust decoder; malformed tables log a warning
     // and leave g_ecdt_present=false so EC init falls back to
@@ -1317,6 +1328,18 @@ void AcpiInit(uptr multiboot_info_phys)
     {
         SerialWrite("present nodes=");
         SerialWriteHex(srat::SratNodeCount());
+    }
+    else
+    {
+        SerialWrite("absent");
+    }
+    SerialWrite("\n");
+
+    SerialWrite("[acpi] slit=");
+    if (slit::SlitPresent())
+    {
+        SerialWrite("present localities=");
+        SerialWriteHex(slit::SlitLocalityCount());
     }
     else
     {

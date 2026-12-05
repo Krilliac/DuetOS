@@ -147,6 +147,7 @@
 #include "drivers/pci/pci.h"
 #include "drivers/virtio/virtio.h"
 #include "drivers/power/power.h"
+#include "power/suspend.h"
 #include "drivers/usb/btusb.h"
 #include "drivers/usb/cdc_ecm.h"
 #include "drivers/usb/hid_descriptor.h"
@@ -746,6 +747,13 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // rule (NUMA-node, package, or single) and propagate to PerCpu.
     duetos::cpu::TopologyAssignClusters();
     duetos::cpu::TopologyDump();
+
+    // Post-SMP live S3 suspend/resume self-test (`s3test=smp`): proves APs
+    // park and rejoin alongside storage/NIC suspend participants.
+    if (CmdlineMatches(cmdline, "s3test", "smp"))
+    {
+        DUETOS_BOOT_SELFTEST(duetos::power::PowerSuspendSelfTest(true));
+    }
 
     // `stress=cpu|mem|mix|spin` arms the stress driver in
     // kernel/diag/stress_driver.cpp. No-op when the token is absent, so a

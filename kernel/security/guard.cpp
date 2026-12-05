@@ -62,7 +62,7 @@ namespace
 // not a policy input.
 // ---------------------------------------------------------------
 
-constinit Mode g_mode = Mode::Advisory;
+constinit u8 g_mode_raw = static_cast<u8>(Mode::Advisory);
 constinit u64 g_scan_count = 0;
 constinit u64 g_allow_count = 0;
 constinit u64 g_warn_count = 0;
@@ -154,15 +154,10 @@ constinit bool g_disk_loaded = false;
 
 // Prompt deadline, in scheduler ticks. Ten seconds at kTickHz is the
 // operator-facing value and the only value production ever uses.
-//
-// It is a variable rather than a constant purely so `GuardSelfTest`
-// can prove the timeout leg without adding ten seconds to every
-// boot: the self-test drops it, exercises the real default-deny
-// path, and restores it. File-static with no setter, so nothing
-// outside this TU — and in particular no guest — can shorten the
-// window an operator gets to answer.
+// `GuardSelfTest` passes a call-scoped timeout override through
+// `GateOptions` instead of mutating any global, so concurrent threads
+// always observe the full operator prompt window.
 constexpr u64 kPromptTimeoutSecs = 10;
-constinit u64 g_prompt_timeout_ticks = 0; // 0 => use kPromptTimeoutSecs
 
 // ---------------------------------------------------------------
 // Policy tables.
@@ -583,6 +578,19 @@ bool AppendAllowedHash(const u8 h[32])
     return true;
 }
 
+bool RemoveAllowedHash(const u8 h[32])
+{
+    sync::SpinLockGuard guard(g_allowlist_lock);
+    for (u32 i = 0; i < g_allowlist.count; ++i)
+    {
+        if (DigestEqual(g_allowlist.digests[i], h))
+        {
+            return g_allowlist.RemoveAt(i);
+        }
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------
 // On-disk persistence (DuetOS-owned FAT32 volume).
 //
@@ -909,7 +917,14 @@ enum class PromptChoice : u8
     AllowAlways,
 };
 
-PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r)
+struct GateOptions
+{
+    bool override_mode = false;
+    Mode mode = Mode::Advisory;
+    u64 prompt_timeout_ticks = 0; // 0 => production kPromptTimeoutSecs * kTickHz
+};
+
+PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
     // Unified prompt: draws the modal dialog (if framebuffer is
     // live) AND emits the serial text. Answer accepted from
@@ -961,7 +976,7 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r)
     // 10s == 1000 ticks.
     const u64 start_ticks = arch::TimerTicks();
     const u64 window =
-        (g_prompt_timeout_ticks != 0) ? g_prompt_timeout_ticks : (kPromptTimeoutSecs * ::duetos::time::kTickHz);
+        (timeout_ticks_override != 0) ? timeout_ticks_override : (kPromptTimeoutSecs * ::duetos::time::kTickHz);
     const u64 deadline_ticks = start_ticks + window;
     for (;;)
     {
@@ -1028,9 +1043,9 @@ PromptChoice PromptUser(const ImageDescriptor& desc, const Report& r)
 // Run the prompt and apply the operator's choice. Shared by the
 // Warn and Deny legs so the two can never drift apart on what
 // "allow" stores.
-bool PromptAndApply(const ImageDescriptor& desc, const Report& r)
+bool PromptAndApply(const ImageDescriptor& desc, const Report& r, u64 timeout_ticks_override)
 {
-    const PromptChoice choice = PromptUser(desc, r);
+    const PromptChoice choice = PromptUser(desc, r, timeout_ticks_override);
     if (choice == PromptChoice::Deny)
         return false;
 
@@ -1106,113 +1121,14 @@ void MakeSuspiciousPe(u8* pe, u32 len, u8 tag)
         pe[128 + i] = static_cast<u8>(wpm[i]);
 }
 
-// Prove BOTH directions of the exception mechanism through the real
-// `Gate()` in Enforce mode.
-//
-// A test that only shows the excepted image loading cannot tell a
-// working exception apart from a disabled gate — so the excepted
-// image and a NON-excepted one of the same verdict are gated on the
-// same boot, in the same mode, and the second must still be denied.
-// That second half is also the regression test for the constraint
-// that matters most: an unattended boot default-denies on timeout.
-void ExceptionSelfTest()
-{
-    using arch::SerialWrite;
-
-    // `static` so these land in bss rather than inviting a memset
-    // lowering on a 512-byte stack array (same reasoning as the
-    // injection-combo buffer above).
-    static u8 pe_excepted[512];
-    static u8 pe_control[512];
-    MakeSuspiciousPe(pe_excepted, sizeof(pe_excepted), 0xA1);
-    MakeSuspiciousPe(pe_control, sizeof(pe_control), 0xB2);
-
-    const ImageDescriptor excepted{ImageKind::WindowsPE, "test-excepted-pe", pe_excepted, sizeof(pe_excepted)};
-    const ImageDescriptor control{ImageKind::WindowsPE, "test-control-pe", pe_control, sizeof(pe_control)};
-
-    // Both must be Deny on the merits, or the comparison proves
-    // nothing about the exception.
-    if (Inspect(excepted).verdict != Verdict::Deny || Inspect(control).verdict != Verdict::Deny)
-    {
-        SerialWrite("[guard-exception-selftest] FAIL: fixtures are not both Deny\n");
-        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 1);
-        return;
-    }
-
-    // GAP: the Enforce flip below is process-global for ~200 ms — no image
-    // loader runs this early (GuardSelfTest is on kboot during bringup,
-    // well before the ring-3 spawn path), but a future caller that gates
-    // an image concurrently would see Enforce. Revisit if the self-test
-    // ever moves after the loaders come up.
-    const Mode saved_mode = g_mode;
-    const u64 saved_timeout = g_prompt_timeout_ticks;
-    const u32 saved_count = g_allowlist.count;
-
-    // Shorten the prompt window so the control image's default-deny
-    // costs ~200 ms instead of 10 s. The leg under test is the
-    // timeout leg itself, not its duration.
-    g_prompt_timeout_ticks = ::duetos::time::kTickHz / 5;
-    g_mode = Mode::Enforce;
-
-    u8 h[kImageDigestBytes];
-    HashImage(pe_excepted, sizeof(pe_excepted), h);
-    const bool added = !IsHashAllowed(h) && AppendAllowedHash(h); // in-memory only: do not disturb the stored list
-
-    const bool excepted_allowed = Gate(excepted);
-    const bool control_allowed = Gate(control);
-
-    if (added)
-        (void)g_allowlist.RemoveAt(saved_count);
-    g_mode = saved_mode;
-    g_prompt_timeout_ticks = saved_timeout;
-
-    if (!excepted_allowed)
-    {
-        SerialWrite("[guard-exception-selftest] FAIL: excepted image was denied\n");
-        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 2);
-        return;
-    }
-    if (control_allowed)
-    {
-        // The dangerous failure: the gate let a Warn/Deny image with
-        // NO exception through. That is indistinguishable from the
-        // guard being off, and it is exactly what must never regress.
-        SerialWrite("[guard-exception-selftest] FAIL: non-excepted image was ALLOWED (gate is not enforcing)\n");
-        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 3);
-        return;
-    }
-
-    // Explicit PASS line: the absence of a FAIL is not proof the
-    // self-test ran. This one sentence is the grep-able evidence that
-    // both directions held on this boot.
-    SerialWrite("[guard-exception-selftest] PASS (excepted image allowed; non-excepted image still default-denied)\n");
-}
-
-} // namespace
-
-// ---------------------------------------------------------------
-// Public API.
-// ---------------------------------------------------------------
-
-Report Inspect(const ImageDescriptor& desc)
-{
-    Report r;
-    VZero(&r, sizeof(r));
-    r.verdict = Verdict::Allow;
-    r.finding_count = 0;
-
-    r.verdict = Worse(r.verdict, CheckNameDeny(desc, r));
-    r.verdict = Worse(r.verdict, CheckHashDeny(desc, r));
-    r.verdict = Worse(r.verdict, CheckPeImports(desc, r));
-    r.verdict = Worse(r.verdict, CheckElfWx(desc, r));
-    return r;
-}
-
-bool Gate(const ImageDescriptor& desc)
+bool GateWithOptions(const ImageDescriptor& desc, const GateOptions& opts)
 {
     ++g_scan_count;
 
-    if (g_mode == Mode::Off)
+    const Mode effective_mode =
+        opts.override_mode ? opts.mode : static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
+
+    if (effective_mode == Mode::Off)
     {
         ++g_allow_count;
         return true;
@@ -1279,23 +1195,127 @@ bool Gate(const ImageDescriptor& desc)
 
     case Verdict::Warn:
         ++g_warn_count;
-        if (g_mode == Mode::Advisory)
+        if (effective_mode == Mode::Advisory)
             return true;
-        return PromptAndApply(desc, r);
+        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
 
     case Verdict::Deny:
         ++g_deny_count;
-        if (g_mode == Mode::Advisory)
+        if (effective_mode == Mode::Advisory)
         {
             arch::SerialWrite("[guard] advisory: would DENY (mode=Advisory, allowing)\n");
             return true;
         }
-        return PromptAndApply(desc, r);
+        return PromptAndApply(desc, r, opts.prompt_timeout_ticks);
 
     default:
         // Fail closed on any unexpected Verdict enum value.
         return false;
     }
+}
+
+// Prove BOTH directions of the exception mechanism through `GateWithOptions()`
+// in call-scoped Enforce mode, without ever mutating global `g_mode` or the
+// production prompt timeout.
+//
+// A test that only shows the excepted image loading cannot tell a
+// working exception apart from a disabled gate — so the excepted
+// image and a NON-excepted one of the same verdict are gated on the
+// same boot, in the same scoped mode, and the second must still be denied.
+// That second half is also the regression test for the constraint
+// that matters most: an unattended boot default-denies on timeout.
+void ExceptionSelfTest()
+{
+    using arch::SerialWrite;
+
+    // `static` so these land in bss rather than inviting a memset
+    // lowering on a 512-byte stack array (same reasoning as the
+    // injection-combo buffer above).
+    static u8 pe_excepted[512];
+    static u8 pe_control[512];
+    MakeSuspiciousPe(pe_excepted, sizeof(pe_excepted), 0xA1);
+    MakeSuspiciousPe(pe_control, sizeof(pe_control), 0xB2);
+
+    const ImageDescriptor excepted{ImageKind::WindowsPE, "test-excepted-pe", pe_excepted, sizeof(pe_excepted)};
+    const ImageDescriptor control{ImageKind::WindowsPE, "test-control-pe", pe_control, sizeof(pe_control)};
+
+    // Both must be Deny on the merits, or the comparison proves
+    // nothing about the exception.
+    if (Inspect(excepted).verdict != Verdict::Deny || Inspect(control).verdict != Verdict::Deny)
+    {
+        SerialWrite("[guard-exception-selftest] FAIL: fixtures are not both Deny\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 1);
+        return;
+    }
+
+    // Call-scoped Enforce + 200 ms timeout: global `g_mode` is untouched so
+    // any concurrent image loader on another thread still observes the real
+    // configured mode and full operator prompt timeout.
+    const Mode mode_before = GuardMode();
+    const GateOptions selftest_opts{/*override_mode=*/true, Mode::Enforce, ::duetos::time::kTickHz / 5};
+
+    u8 h[kImageDigestBytes];
+    HashImage(pe_excepted, sizeof(pe_excepted), h);
+    const bool added = !IsHashAllowed(h) && AppendAllowedHash(h); // in-memory only: do not disturb the stored list
+
+    const bool excepted_allowed = GateWithOptions(excepted, selftest_opts);
+    const bool control_allowed = GateWithOptions(control, selftest_opts);
+    const Mode mode_after = GuardMode();
+
+    if (added)
+        (void)RemoveAllowedHash(h);
+
+    if (mode_after != mode_before)
+    {
+        SerialWrite("[guard-exception-selftest] FAIL: global guard mode mutated during scoped self-test\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 4);
+        return;
+    }
+    if (!excepted_allowed)
+    {
+        SerialWrite("[guard-exception-selftest] FAIL: excepted image was denied\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 2);
+        return;
+    }
+    if (control_allowed)
+    {
+        // The dangerous failure: the gate let a Warn/Deny image with
+        // NO exception through. That is indistinguishable from the
+        // guard being off, and it is exactly what must never regress.
+        SerialWrite("[guard-exception-selftest] FAIL: non-excepted image was ALLOWED (gate is not enforcing)\n");
+        KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, 3);
+        return;
+    }
+
+    // Explicit PASS line: the absence of a FAIL is not proof the
+    // self-test ran. This one sentence is the grep-able evidence that
+    // both directions held on this boot.
+    SerialWrite("[guard-exception-selftest] PASS (excepted image allowed; non-excepted image still default-denied)\n");
+}
+
+} // namespace
+
+// ---------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------
+
+Report Inspect(const ImageDescriptor& desc)
+{
+    Report r;
+    VZero(&r, sizeof(r));
+    r.verdict = Verdict::Allow;
+    r.finding_count = 0;
+
+    r.verdict = Worse(r.verdict, CheckNameDeny(desc, r));
+    r.verdict = Worse(r.verdict, CheckHashDeny(desc, r));
+    r.verdict = Worse(r.verdict, CheckPeImports(desc, r));
+    r.verdict = Worse(r.verdict, CheckElfWx(desc, r));
+    return r;
+}
+
+bool Gate(const ImageDescriptor& desc)
+{
+    return GateWithOptions(desc, GateOptions{});
 }
 
 bool GateThread(ImageKind kind, const char* name)
@@ -1397,13 +1417,12 @@ bool GuardForgetException(u32 index)
 
 Mode GuardMode()
 {
-    return g_mode;
+    return static_cast<Mode>(__atomic_load_n(&g_mode_raw, __ATOMIC_ACQUIRE));
 }
 
 void SetGuardMode(Mode m)
 {
-    const Mode old = g_mode;
-    g_mode = m;
+    const Mode old = static_cast<Mode>(__atomic_exchange_n(&g_mode_raw, static_cast<u8>(m), __ATOMIC_ACQ_REL));
     arch::SerialWrite("[guard] mode changed: ");
     arch::SerialWrite(GuardModeName(old));
     arch::SerialWrite(" -> ");
@@ -1483,7 +1502,7 @@ void GuardInit()
         return;
     }
     g_init_done = true;
-    g_mode = Mode::Advisory;
+    __atomic_store_n(&g_mode_raw, static_cast<u8>(Mode::Advisory), __ATOMIC_RELEASE);
     g_scan_count = 0;
     g_allow_count = 0;
     g_warn_count = 0;

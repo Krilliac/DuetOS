@@ -466,20 +466,18 @@ opt out with `PowerSuspendVeto(name, reason)`. Today:
 |---|---|
 | serial (16550) | participant — `SerialInit` on resume |
 | PS/2 keyboard, PS/2 mouse | participants — `Ps2KeyboardResume` / `Ps2MouseResume` re-run the 8042 bring-up and re-route the IOAPIC pin |
-| block storage (NVMe / AHCI) | **veto** — no controller re-init after platform reset |
-| NIC | **veto** — no controller re-init after platform reset |
-
-Because the vetoes are registered at the drivers' attach site, S3 is
-available only in the boot window before storage and networking come
-up. That window is where the live self-test runs.
+| block storage (NVMe / AHCI) | participants — `NvmeSuspendPrepare`/`Resume` (with BAR0 restore if PCI reset cleared it) and `AhciSuspendPrepare`/`Resume`, zero-`MapMmio` re-init with busy-I/O refusal rollback |
+| NIC | participant — `NetSuspendPrepare`/`Resume` zero-`MapMmio` ring/controller re-init |
 
 ### Proving it
 
-`tools/test/s3-cycle-smoke.sh` boots with `s3test=1`, waits for
-`[suspend] entering S3`, confirms QEMU's run-state is `suspended`,
-delivers a QMP `system_wakeup` (`tools/qemu/qmp.sh wakeup`), then
-requires the resume sentinel, continued log output, and no fault
-signature afterwards.
+`tools/test/s3-cycle-smoke.sh` defaults to `S3_CMDLINE=s3test=smp` (post-SMP,
+post-storage/NIC live cycle; override with `S3_CMDLINE=s3test=1` for the early
+UP pre-device window), sets `DUETOS_ALLOW_REBOOT=1` and `DUETOS_LEGACY=1`,
+waits for `[suspend] entering S3`, confirms QEMU's run-state is `suspended`,
+delivers a QMP `system_wakeup` (`tools/qemu/qmp.sh wakeup`), then requires
+`[suspend] resumed from S3`, `[smp/s3] resumed APs=N/N` (for `s3test=smp`),
+continued post-resume output, and zero fault signatures afterwards.
 
 Two QEMU-specific notes, both learned the hard way:
 
@@ -494,9 +492,14 @@ Two QEMU-specific notes, both learned the hard way:
 
 ### Known limits
 
-- `ResumePlatform` re-programs LAPIC / IOAPIC / HPET via `LapicResume` /
-  `IoApicResume` / `HpetResume` without calling `mm::MapMmio`, reusing
-  the boot-time MMIO pointers across S3 cycles (pinned by
-  `tests/host/test_s3_resume_mmio.cpp`).
-- No AP park/resume, so `PowerSuspendCheck` refuses on SMP.
-- S0ix untouched.
+- `ResumePlatform` restores BSP `XCR0` via `FpuInitAp()` before re-enabling
+  timer preemption and re-programs LAPIC / IOAPIC / HPET via `LapicResume` /
+  `IoApicResume` / `HpetResume` without calling `mm::MapMmio`, reusing the
+  boot-time MMIO pointers across S3 cycles (pinned by
+  `tests/host/test_s3_resume_mmio.cpp`). `AcpiWakeResume64` boots via
+  `BootPml4Phys()` and restores `CTX_CR3`/`CTX_SS`/`CTX_RSP` before the
+  far-return CS reload so post-SMP low-map lockdown remains safe.
+- SMP AP park/quiesce and INIT-SIPI-SIPI resume (`SmpPrepareApsForSuspend` /
+  `SmpResumeApsAfterS3`) landed in Wave 15 and are verified live under QEMU
+  SeaBIOS (`s3test=smp`, 3/3 APs resumed, 4/4 CPUs online).
+- OVMF UEFI S3 resume and S0ix remain untouched.

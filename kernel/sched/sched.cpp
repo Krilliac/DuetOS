@@ -2170,15 +2170,37 @@ Task* LiftHighestBandTaskFrom(cpu::PerCpu* src, u32 dest_cpu, u32 scan_cap)
         }
         // Single-pass scan with prev-tracking so the chosen task can be
         // unlinked without re-walking. `prev == nullptr` is the head case.
+        // When migrating across NUMA nodes (distance > local), prefer an
+        // affinity-eligible task whose `last_cpu` has the lowest NUMA
+        // distance to `dest_cpu` (better memory locality), breaking ties
+        // by FIFO queue order.
+        const bool cross_node = (cpu::TopologyDistance(src->cpu_id, dest_cpu) > cpu::kTopologyLocalDistance);
         Task* prev = nullptr;
         Task* victim = nullptr;
+        Task* victim_prev = nullptr;
+        u8 best_task_dist = 0xFFu;
         u32 scanned = 0;
         for (Task* t = head; t != nullptr && scanned < scan_cap; t = t->next, ++scanned)
         {
             if (TaskAllowedOn(t, dest_cpu))
             {
-                victim = t;
-                break;
+                if (!cross_node)
+                {
+                    victim = t;
+                    victim_prev = prev;
+                    break;
+                }
+                const u8 task_dist = cpu::TopologyDistance(t->last_cpu, dest_cpu);
+                if (victim == nullptr || task_dist < best_task_dist)
+                {
+                    victim = t;
+                    victim_prev = prev;
+                    best_task_dist = task_dist;
+                    if (task_dist <= cpu::kTopologyLocalDistance)
+                    {
+                        break;
+                    }
+                }
             }
             prev = t;
         }
@@ -2189,13 +2211,13 @@ Task* LiftHighestBandTaskFrom(cpu::PerCpu* src, u32 dest_cpu, u32 scan_cap)
             // lower bands might still hold an eligible task — keep going.
             continue;
         }
-        if (prev == nullptr)
+        if (victim_prev == nullptr)
         {
             RunqHead(src, band) = victim->next;
         }
         else
         {
-            prev->next = victim->next;
+            victim_prev->next = victim->next;
         }
         if (RunqHead(src, band) == nullptr)
         {
@@ -2205,7 +2227,7 @@ Task* LiftHighestBandTaskFrom(cpu::PerCpu* src, u32 dest_cpu, u32 scan_cap)
         {
             // Lifted the tail (a deeper-than-head allowed task that
             // happened to be last); the predecessor becomes the new tail.
-            RunqTail(src, band) = prev;
+            RunqTail(src, band) = victim_prev;
         }
         victim->next = nullptr;
         KASSERT(src->runq_band_len[band] > 0, "sched", "Lift: src band_len underflow");
@@ -2253,50 +2275,72 @@ Task* StealNormalFromPeer()
     }
     const u32 self_id = self->cpu_id;
     const u16 self_cluster = self->cluster_id;
-    for (int pass = 0; pass < 2; ++pass)
+    // Pass 0: local / same-cluster peers (distance <= kTopologyLocalDistance).
+    for (u32 step = 1; step < limit; ++step)
     {
-        const bool same_cluster_only = (pass == 0);
+        const u32 peer_id = (self_id + step) % limit;
+        cpu::PerCpu* peer = arch::SmpGetPercpu(peer_id);
+        if (peer == nullptr || !peer->online)
+        {
+            continue;
+        }
+        if (peer->cluster_id != self_cluster)
+        {
+            continue;
+        }
+        sync::SpinLockGuard rq(RunqLockFor(peer));
+        constexpr u32 kStealScanCap = 32;
+        Task* victim = LiftHighestBandTaskFrom(peer, self_id, kStealScanCap);
+        if (victim != nullptr)
+        {
+            return victim;
+        }
+    }
+
+    // Pass 1: cross-cluster / remote NUMA peers, ordered by ascending
+    // ACPI SLIT TopologyDistance so we steal from the nearest NUMA hop first.
+    u32 visited_mask = 0;
+    for (;;)
+    {
+        u32 best_peer_id = ~0u;
+        u8 best_dist = 0xFFu;
         for (u32 step = 1; step < limit; ++step)
         {
             const u32 peer_id = (self_id + step) % limit;
+            if (peer_id < 32u && (visited_mask & (1u << peer_id)) != 0u)
+            {
+                continue;
+            }
             cpu::PerCpu* peer = arch::SmpGetPercpu(peer_id);
-            if (peer == nullptr)
+            if (peer == nullptr || !peer->online || peer->cluster_id == self_cluster)
             {
                 continue;
             }
-            const bool same_cluster = (peer->cluster_id == self_cluster);
-            if (same_cluster_only && !same_cluster)
+            const u8 dist = cpu::TopologyDistance(self_id, peer_id);
+            if (best_peer_id == ~0u || dist < best_dist)
             {
-                continue;
+                best_peer_id = peer_id;
+                best_dist = dist;
             }
-            if (!same_cluster_only && same_cluster)
-            {
-                continue; // already visited in pass 0
-            }
-            // Bridge-phase per-CPU lock: bracket the peer-queue
-            // inspection + unlink. The guard's scope is this loop
-            // iteration — released on `continue` and on the
-            // successful `return`, so at most ONE runq lock is ever
-            // held (rule 2 in the g_runq_locks comment).
-            sync::SpinLockGuard rq(RunqLockFor(peer));
-            // Scan the peer's bands high→low for the first affinity-
-            // eligible task. The peer's head might be affinity-pinned
-            // away from us (e.g. a worker pinned to a specific NUMA
-            // node); a deeper task that IS allowed here should still be
-            // stealable, and a higher-priority band should be drained
-            // before a lower one. The bounded walk (kStealScanCap = 32)
-            // caps worst-case time under a band pinned entirely away —
-            // beyond it we accept "no steal this round" and the next
-            // periodic balance picks up the slack.
-            constexpr u32 kStealScanCap = 32;
-            Task* victim = LiftHighestBandTaskFrom(peer, self_id, kStealScanCap);
-            if (victim == nullptr)
-            {
-                // Every reachable task across this peer's bands is
-                // affinity-pinned away from us (or deeper than the
-                // scan cap). Try the next peer.
-                continue;
-            }
+        }
+        if (best_peer_id == ~0u)
+        {
+            break;
+        }
+        if (best_peer_id < 32u)
+        {
+            visited_mask |= (1u << best_peer_id);
+        }
+        cpu::PerCpu* peer = arch::SmpGetPercpu(best_peer_id);
+        if (peer == nullptr)
+        {
+            continue;
+        }
+        sync::SpinLockGuard rq(RunqLockFor(peer));
+        constexpr u32 kStealScanCap = 32;
+        Task* victim = LiftHighestBandTaskFrom(peer, self_id, kStealScanCap);
+        if (victim != nullptr)
+        {
             return victim;
         }
     }
@@ -2394,21 +2438,27 @@ bool ConsumeForcedActiveBalance(u32 cpu_id)
     return (__atomic_fetch_and(&g_sched_force_balance_mask, ~bit, __ATOMIC_RELAXED) & bit) != 0u;
 }
 
-// Pure decision: returns the cpu_id of the heaviest same-cluster
-// peer whose `runq_normal_len` strictly exceeds `self_len + margin
-// - 1` (i.e. by at least `kBalanceMargin`). Returns `kBalanceNoVictim`
-// if no peer qualifies (UP system, no same-cluster peer, every peer
-// within the margin). Caller holds g_sched_lock so the per-CPU
-// length snapshot is consistent with the runqueue contents.
+// Pure decision: returns the cpu_id of the best qualifying peer weighted by
+// ACPI SRAT/SLIT NUMA distance (`cpu::TopologyDistance`).
+//   - Local / same-node peers (distance == 10) require `kBalanceMargin`.
+//   - Remote NUMA peers (distance > 10) require a proportionally higher
+//     distance-weighted margin (`TopologyBalanceMarginForDistance`) so distant
+//     nodes are not migrated across unless imbalance justifies remote memory
+//     latency.
+//   - Among qualifying peers, selects the highest distance-weighted excess
+//     (`excess / distance`), breaking ties in favor of lower NUMA distance.
+// Returns `kBalanceNoVictim` if no peer qualifies. Caller holds g_sched_lock.
 u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_len)
 {
+    (void)self_cluster;
     const u32 limit = arch::SmpCpuIdLimit();
     if (limit <= 1)
     {
         return kBalanceNoVictim;
     }
     u32 best_id = kBalanceNoVictim;
-    u32 best_len = self_len + kBalanceMargin - 1; // strictly-greater required
+    u32 best_excess = 0;
+    u8 best_dist = 0xFFu;
     for (u32 i = 0; i < limit; ++i)
     {
         if (i == self_cpu)
@@ -2416,11 +2466,7 @@ u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_len)
             continue;
         }
         cpu::PerCpu* peer = arch::SmpGetPercpu(i);
-        if (peer == nullptr)
-        {
-            continue;
-        }
-        if (peer->cluster_id != self_cluster)
+        if (peer == nullptr || !peer->online)
         {
             continue;
         }
@@ -2430,10 +2476,22 @@ u32 PickBalanceVictim(u32 self_cpu, u16 self_cluster, u32 self_len)
         // (caller passes runq_normal_len); the asymmetry is
         // deliberate and collapses to identity on non-SMT.
         const u32 peer_len = EffectiveLoad(peer);
-        if (peer_len > best_len)
+        if (peer_len <= self_len)
+        {
+            continue;
+        }
+        const u32 excess = peer_len - self_len;
+        const u8 dist = cpu::TopologyDistance(self_cpu, i);
+        const u32 req_margin = cpu::TopologyBalanceMarginForDistance(kBalanceMargin, dist);
+        if (excess < req_margin)
+        {
+            continue;
+        }
+        if (best_id == kBalanceNoVictim || cpu::TopologyBalanceCandidateBeats(excess, dist, best_excess, best_dist))
         {
             best_id = i;
-            best_len = peer_len;
+            best_excess = excess;
+            best_dist = dist;
         }
     }
     return best_id;
@@ -2488,10 +2546,10 @@ Task* BalancePullOnce(cpu::PerCpu* self)
         // runq lock brackets just the victim-queue mutation and is
         // released before RunqueuePushOn takes the destination's.
         //
-        // GAP: NUMA distance weighting — we migrate the first
-        //      affinity-eligible task regardless of memory locality.
-        //      Revisit when the topology layer exposes per-node distances
-        //      to the balancer.
+        // NUMA distance weighting: `PickBalanceVictim` gates cross-node
+        // migrations by `TopologyBalanceMarginForDistance` and selects the
+        // best `excess / distance` peer; `LiftHighestBandTaskFrom` prefers
+        // tasks whose `last_cpu` is closest to `self` on cross-node pulls.
         constexpr u32 kBalanceScanCap = 32;
         victim_task = LiftHighestBandTaskFrom(victim, self->cpu_id, kBalanceScanCap);
         if (victim_task == nullptr)
@@ -4144,7 +4202,60 @@ void ScheduleLockedHandoff(sync::IrqFlags lock_flags)
     Task* prev = nullptr;
     Task* next = nullptr;
 
-    next = RunqueuePopRunnable();
+    // SMP S3 AP park/quiesce path: when BSP has requested this AP to park for
+    // S3, evacuate any Ready Normal-band tasks from this AP's runqueue onto
+    // BSP (CPU 0) and force a switch to this AP's idle task so IdleMain enters
+    // SmpApEnterS3ParkLoop (`cli; wbinvd; hlt`) with no live tasks stranded.
+    cpu::PerCpu* park_self = cpu::CurrentCpu();
+    if (park_self != nullptr && park_self->cpu_id != 0 && arch::SmpApShouldParkForS3())
+    {
+        cpu::PerCpu* bsp = arch::SmpGetPercpu(0);
+        if (bsp != nullptr)
+        {
+            for (;;)
+            {
+                Task* migrated = nullptr;
+                {
+                    sync::SpinLockGuard rq(RunqLockFor(park_self));
+                    migrated = LiftHighestBandTaskFrom(park_self, 0u, 32u);
+                }
+                if (migrated == nullptr)
+                {
+                    break;
+                }
+                RunqueuePushOn(bsp, migrated, /*preserve_wait_age=*/true);
+            }
+        }
+        Task* idle = park_self->idle_task;
+        if (Current() == idle)
+        {
+            sync::SpinLockRelease(g_sched_lock, lock_flags);
+            return;
+        }
+        if (idle != nullptr && idle->state != TaskState::Dead && idle->state != TaskState::Blocked &&
+            idle->state != TaskState::Sleeping)
+        {
+            {
+                sync::SpinLockGuard rq(RunqLockFor(park_self));
+                if (RunqHeadIdle(park_self) == idle)
+                {
+                    RunqHeadIdle(park_self) = idle->next;
+                    if (RunqHeadIdle(park_self) == nullptr)
+                    {
+                        RunqTailIdle(park_self) = nullptr;
+                    }
+                    idle->next = nullptr;
+                }
+            }
+            idle->state = TaskState::Ready;
+            next = idle;
+        }
+    }
+
+    if (next == nullptr)
+    {
+        next = RunqueuePopRunnable();
+    }
     if (next == nullptr)
     {
         if (Current()->state != TaskState::Running || Current()->suspend_count != 0)
@@ -9588,6 +9699,10 @@ inline void CpuIdleLowPower(volatile u8* monitor_cell, bool use_mwait)
     volatile u8 monitor_cell = 0; // per-idle-task (per-CPU) MONITOR line
     for (;;)
     {
+        if (arch::SmpApShouldParkForS3())
+        {
+            arch::SmpApEnterS3ParkLoop();
+        }
         // Drain any RCU callbacks queued on THIS CPU before
         // halting. The grace contract guarantees no reader is
         // mid-walk over the freed objects, and the idle task is
@@ -9740,10 +9855,107 @@ void FormatIdleApName(char (&out)[16], u32 cpu_id)
     out[w] = '\0';
 }
 
+// One reusable resume sentinel per AP slot so S3 resume cycles never
+// allocate fresh sentinel Tasks or duplicate idle tasks.
+constinit Task g_ap_resume_sentinels[acpi::kMaxCpus] = {};
+
+void PrepareApResumeSentinel(Task* t, u32 cpu_id)
+{
+    memset(t, 0, sizeof(Task));
+    t->active_fiber = Task::kFiberNone;
+    t->id = 0;
+    t->state = TaskState::Running;
+    t->no_requeue = true;
+    t->rsp = 0;
+    t->stack_base = nullptr;
+    t->stack_size = 0;
+    t->name = "ap-s3-resume";
+    t->priority = TaskPriority::Normal;
+    const u8 ap_band = SchedBandForProcess(nullptr);
+    t->mlfq = mlfq::MakeInitialState(ap_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
+    t->band = t->mlfq.effective_band;
+    t->pi_boost_band = pi::kPiNoBoost;
+    t->last_cpu = cpu_id;
+    t->affinity_mask = kAffinityAll;
+}
+
+void ReprimeIdleTaskForS3Resume(cpu::PerCpu* pcpu)
+{
+    Task* idle = pcpu->idle_task;
+    if (idle == nullptr || idle->stack_base == nullptr || idle->stack_size < 64u)
+    {
+        return;
+    }
+    u8* sp = idle->stack_base + idle->stack_size;
+    sp = reinterpret_cast<u8*>(reinterpret_cast<uptr>(sp) & ~uptr{15});
+    auto push_quad = [&](u64 value)
+    {
+        sp -= sizeof(u64);
+        *reinterpret_cast<u64*>(sp) = value;
+    };
+    push_quad(reinterpret_cast<u64>(&SchedTaskTrampoline)); // ret target
+    push_quad(reinterpret_cast<u64>(&IdleMain));            // rbx
+    push_quad(0);                                           // rbp (arg)
+    push_quad(0);                                           // r12
+    push_quad(0);                                           // r13
+    push_quad(0);                                           // r14
+    push_quad(0);                                           // r15
+    idle->rsp = reinterpret_cast<u64>(sp);
+    idle->irq_depth = 0;
+    idle->hard_irq_depth = 0;
+    idle->lockdep_held[0] = ::duetos::sync::kLockClassSched;
+    idle->lockdep_held_depth = 1;
+    idle->first_run = true;
+    idle->state = TaskState::Ready;
+    idle->last_cpu = pcpu->cpu_id;
+    __atomic_store_n(&idle->on_cpu, 0u, __ATOMIC_RELEASE);
+
+    sync::SpinLockGuard sched_guard(g_sched_lock);
+    sync::SpinLockGuard rq(RunqLockFor(pcpu));
+    if (RunqHeadIdle(pcpu) != idle)
+    {
+        idle->next = nullptr;
+        RunqHeadIdle(pcpu) = idle;
+        RunqTailIdle(pcpu) = idle;
+    }
+}
+
 } // namespace
 
 [[noreturn]] void SchedEnterOnAp(u32 cpu_id)
 {
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self != nullptr && self->idle_task != nullptr && cpu_id < acpi::kMaxCpus)
+    {
+        // S3 AP resume path: reuse the existing per-AP idle task and a static
+        // one-shot resume sentinel (zero heap alloc, zero duplicate idle tasks,
+        // and idle->rsp remains inside [stack_base, stack_base + stack_size)).
+        Task* sentinel = &g_ap_resume_sentinels[cpu_id];
+        PrepareApResumeSentinel(sentinel, cpu_id);
+        self->current_task = sentinel;
+        self->current_as = nullptr;
+        self->need_resched = false;
+        self->critnest = 0;
+        self->deferred_preempt = 0;
+        arch::IrqNestDepthSet(0);
+        arch::HardIrqNestDepthSet(0);
+        ReprimeIdleTaskForS3Resume(self);
+        arch::LapicTimerStartOnCurrent();
+        const bool use_mwait = MwaitUsable();
+        volatile u8 monitor_cell = 0;
+        arch::SmpTlbShootdownJoin();
+        __atomic_store_n(&self->scheduler_ready, true, __ATOMIC_RELEASE);
+        for (;;)
+        {
+            if (arch::SmpApShouldParkForS3())
+            {
+                arch::SmpApEnterS3ParkLoop();
+            }
+            arch::Sti();
+            CpuIdleLowPower(&monitor_cell, use_mwait);
+        }
+    }
+
     // AP-bringup tracer. Raw serial; pairs with the smp.cpp
     // "[arch/smp] AP pre-enter" line above, and locates whether
     // SchedStartIdle even started for a given cpu_id.
@@ -9842,6 +10054,10 @@ void FormatIdleApName(char (&out)[16], u32 cpu_id)
 
     for (;;)
     {
+        if (arch::SmpApShouldParkForS3())
+        {
+            arch::SmpApEnterS3ParkLoop();
+        }
         arch::Sti();
         CpuIdleLowPower(&monitor_cell, use_mwait);
     }

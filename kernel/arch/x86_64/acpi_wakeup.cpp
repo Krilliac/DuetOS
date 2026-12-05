@@ -6,6 +6,7 @@
 #include "core/panic.h"
 #include "log/klog.h"
 #include "mm/page.h"
+#include "mm/paging.h"
 
 namespace duetos::arch
 {
@@ -20,6 +21,8 @@ extern "C" const u8 acpi_wake_tramp_end[];
 // for the same reason.
 extern "C" AcpiWakeContext g_acpi_wake_ctx;
 constinit AcpiWakeContext g_acpi_wake_ctx{};
+constinit u32 g_last_s3_parked_aps = 0;
+constinit u32 g_last_s3_resumed_aps = 0;
 
 extern "C" void AcpiWakeResume64();
 
@@ -58,13 +61,6 @@ static_assert(__builtin_offsetof(AcpiWakeContext, ds) == 122, "CTX_DS");
 static_assert(__builtin_offsetof(AcpiWakeContext, resume_count) == 124, "CTX_RESUME_COUNT");
 static_assert(sizeof(AcpiWakeContext) == 128, "AcpiWakeContext is 128 bytes");
 
-u64 ReadCr3()
-{
-    u64 v = 0;
-    asm volatile("mov %%cr3, %0" : "=r"(v));
-    return v;
-}
-
 } // namespace
 
 AcpiWakeContext& AcpiWakeContextGet()
@@ -96,7 +92,10 @@ bool AcpiWakeArm()
         dst[i] = acpi_wake_tramp_start[i];
 
     // Seed the parameter block the trampoline reads on the way up.
-    const u64 pml4 = ReadCr3();
+    // Always pass BootPml4Phys() (which retains the isolated 0x9000 identity
+    // page after LockDownBootLowIdentityMap); AcpiWakeResume64 restores the
+    // caller's saved CTX_CR3 once executing in the higher half.
+    const u64 pml4 = mm::BootPml4Phys() & ~0xFFFULL;
     const u64 resume_va = reinterpret_cast<u64>(&AcpiWakeResume64);
     __builtin_memcpy(dst + kOffPml4, &pml4, sizeof(pml4));
     __builtin_memcpy(dst + kOffResume, &resume_va, sizeof(resume_va));
@@ -163,6 +162,22 @@ void AcpiWakeSelfTest()
         PanicWithValue("arch/acpi-wake", "wake context resume_count non-zero at boot", g_acpi_wake_ctx.resume_count);
 
     SerialWrite("[acpi-wake-selftest] PASS (blob one page, real-mode vector, GDT ptr, context layout)\n");
+}
+
+void AcpiWakeRecordSmpCycle(u32 parked_aps, u32 resumed_aps)
+{
+    g_last_s3_parked_aps = parked_aps;
+    g_last_s3_resumed_aps = resumed_aps;
+}
+
+u32 AcpiWakeLastParkedAps()
+{
+    return g_last_s3_parked_aps;
+}
+
+u32 AcpiWakeLastResumedAps()
+{
+    return g_last_s3_resumed_aps;
 }
 
 } // namespace duetos::arch

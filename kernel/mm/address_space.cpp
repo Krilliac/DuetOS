@@ -1852,6 +1852,47 @@ u64 AddressSpaceProbePteRaw(const AddressSpace* as, u64 virt)
     return *pte;
 }
 
+UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va)
+{
+    UserPageFutexInfo out{};
+    constexpr u64 kUserMax = 0x00007FFFFFFFFFFFULL;
+    if (as == nullptr || user_va > kUserMax)
+        return out;
+    const u64 page_va = user_va & ~(kPageSize - 1);
+    sync::SpinLockGuard guard(as->regions_lock);
+    u64* pte = WalkToPteIn(as->pml4_virt, page_va, nullptr);
+    constexpr u64 kReadableUser = kPagePresent | kPageUser;
+    if (pte == nullptr || (*pte & kReadableUser) != kReadableUser)
+        return out;
+    const PhysAddr frame = *pte & kAddrMask;
+    bool owned = false;
+    for (u16 i = 0; i < as->region_count; ++i)
+    {
+        if (as->regions[i].vaddr == page_va)
+        {
+            owned = true;
+            break;
+        }
+    }
+    out.phys_frame = frame;
+    out.present = true;
+    out.is_borrowed = !owned;
+    return out;
+}
+
+bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va)
+{
+    return AddressSpaceLookupUserFutexPage(as, user_va).is_borrowed;
+}
+
+PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va)
+{
+    const UserPageFutexInfo info = AddressSpaceLookupUserFutexPage(as, user_va);
+    if (!info.present || info.phys_frame == kNullFrame)
+        return kNullFrame;
+    return (info.phys_frame & ~(kPageSize - 1)) | (user_va & (kPageSize - 1));
+}
+
 core::Result<AddressSpace*> AddressSpaceForkMutationLocked(const AddressSpace* parent)
 {
     if (parent == nullptr)

@@ -59,13 +59,39 @@ SocketStats g_stats = {};
 constinit sync::SpinLock g_sock_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassNetSocket};
 
-SocketPollWakeFn g_poll_wake_cb = nullptr;
+constexpr u32 kSocketPollWakeCbCap = 4;
+constexpr u32 kSocketCloseHookCap = 4;
+constinit SocketPollWakeFn g_poll_wake_cbs[kSocketPollWakeCbCap] = {};
+constinit SocketCloseHookFn g_close_hooks[kSocketCloseHookCap] = {};
+constinit u64 g_sock_poll_seq = 0;
+constinit sched::WaitQueue g_sock_poll_wq = {};
 
 void NotifySocketPollWake()
 {
-    const SocketPollWakeFn fn = __atomic_load_n(&g_poll_wake_cb, __ATOMIC_ACQUIRE);
-    if (fn != nullptr)
-        fn();
+    // Saturate before ~0ULL so sequence-unchanged comparisons never wrap.
+    u64 cur = __atomic_load_n(&g_sock_poll_seq, __ATOMIC_RELAXED);
+    while (cur != ~u64(0))
+    {
+        if (__atomic_compare_exchange_n(&g_sock_poll_seq, &cur, cur + 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+            break;
+    }
+    sched::WaitQueueWakeAll(&g_sock_poll_wq);
+    for (u32 i = 0; i < kSocketPollWakeCbCap; ++i)
+    {
+        const SocketPollWakeFn fn = __atomic_load_n(&g_poll_wake_cbs[i], __ATOMIC_ACQUIRE);
+        if (fn != nullptr)
+            fn();
+    }
+}
+
+void NotifySocketClose(u32 idx)
+{
+    for (u32 i = 0; i < kSocketCloseHookCap; ++i)
+    {
+        const SocketCloseHookFn fn = __atomic_load_n(&g_close_hooks[i], __ATOMIC_ACQUIRE);
+        if (fn != nullptr)
+            fn(idx);
+    }
 }
 
 bool UnixPathEqual(const char* a, u32 a_len, const char* b, u32 b_len)
@@ -201,6 +227,7 @@ u16 AllocEphemeralUdpPort()
 
 struct SocketTeardown
 {
+    u32 idx = kSocketPoolCap;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
     i32 loopback_pipe_send_idx = -1;
@@ -333,6 +360,8 @@ bool ReconcileRetiredStreamTcb(SocketOperationPin& pin)
         reconciled = true;
     }
     sync::SpinLockRelease(g_sock_lock, flags);
+    if (reconciled)
+        NotifySocketPollWake();
     return reconciled;
 }
 
@@ -344,6 +373,7 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
         return false;
     sched::WaitQueueWakeAll(&s.read_wq);
     sched::WaitQueueWakeAll(&s.accept_wq);
+    out.idx = static_cast<u32>(&s - &g_pool[0]);
     out.tcb = s.tcb;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
     out.loopback_pipe_send_idx = s.loopback_pipe_send_idx;
@@ -392,6 +422,8 @@ void FinishSocketTeardown(const SocketTeardown& td)
 {
     if (!td.taken)
         return;
+    if (td.idx < kSocketPoolCap)
+        NotifySocketClose(td.idx);
     if (td.udp_rx != nullptr)
         mm::KFree(td.udp_rx);
     if (td.tcb != tcp::kInvalidTcbId)
@@ -492,7 +524,62 @@ bool InterfaceForLocalAddress(Ipv4Address address, u32* out_iface_index)
 
 void SocketRegisterPollWakeCallback(SocketPollWakeFn fn)
 {
-    __atomic_store_n(&g_poll_wake_cb, fn, __ATOMIC_RELEASE);
+    if (fn == nullptr)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    for (u32 i = 0; i < kSocketPollWakeCbCap; ++i)
+    {
+        if (g_poll_wake_cbs[i] == fn)
+            return;
+    }
+    for (u32 i = 0; i < kSocketPollWakeCbCap; ++i)
+    {
+        if (g_poll_wake_cbs[i] == nullptr)
+        {
+            __atomic_store_n(&g_poll_wake_cbs[i], fn, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+void SocketRegisterCloseHook(SocketCloseHookFn fn)
+{
+    if (fn == nullptr)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    for (u32 i = 0; i < kSocketCloseHookCap; ++i)
+    {
+        if (g_close_hooks[i] == fn)
+            return;
+    }
+    for (u32 i = 0; i < kSocketCloseHookCap; ++i)
+    {
+        if (g_close_hooks[i] == nullptr)
+        {
+            __atomic_store_n(&g_close_hooks[i], fn, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+}
+
+u64 SocketPollSequence()
+{
+    return __atomic_load_n(&g_sock_poll_seq, __ATOMIC_ACQUIRE);
+}
+
+const u64* SocketPollSequencePtr()
+{
+    return &g_sock_poll_seq;
+}
+
+sched::WaitQueue* SocketPollWaitQueue()
+{
+    return &g_sock_poll_wq;
+}
+
+void SocketNotifyActivity()
+{
+    NotifySocketPollWake();
 }
 
 i32 SocketAlloc(u16 domain, u16 type)
@@ -573,6 +660,36 @@ void SocketSetOwner(u32 idx, u64 pid)
         g_pool[idx].owner_pid = pid;
 }
 
+u64 SocketOwnerOf(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return 0;
+    sync::SpinLockGuard guard(g_sock_lock);
+    return (g_pool[idx].in_use && !g_pool[idx].closing) ? g_pool[idx].owner_pid : 0;
+}
+
+bool SocketOwnedBy(u32 idx, u64 pid)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing)
+        return false;
+    return (pid != 0) ? (s.owner_pid == pid) : (s.owner_pid == 0);
+}
+
+tcp::TcbId SocketTcbOf(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return tcp::kInvalidTcbId;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing || s.loopback_paired || s.type != kSocketTypeStream)
+        return tcp::kInvalidTcbId;
+    return s.tcb;
+}
+
 void SocketReleaseByOwner(u64 pid)
 {
     if (pid == 0)
@@ -600,7 +717,16 @@ void SocketReleaseByOwner(u64 pid)
         // recursive — drop it before the teardown call.
         sync::SpinLockRelease(g_sock_lock, flags);
         if (match)
+        {
+            // Detach subsystem associations (IOCP/KEvent) immediately even if
+            // a transient operation pin defers FinishSocketTeardown.
+            if (!td.taken)
+            {
+                NotifySocketClose(i);
+                NotifySocketPollWake();
+            }
             FinishSocketTeardown(td);
+        }
     }
 }
 
@@ -616,15 +742,22 @@ void SocketRelease(u32 idx)
         return;
     }
     --s.refs;
+    bool became_closing = false;
     if (s.refs == 0)
     {
         s.closing = true;
+        became_closing = true;
         sched::WaitQueueWakeAll(&s.read_wq);
         sched::WaitQueueWakeAll(&s.accept_wq);
     }
     SocketTeardown td;
     (void)TakeSocketTeardownLocked(s, td);
     sync::SpinLockRelease(g_sock_lock, flags);
+    if (became_closing && !td.taken)
+    {
+        NotifySocketClose(idx);
+        NotifySocketPollWake();
+    }
     FinishSocketTeardown(td);
 }
 
@@ -1018,6 +1151,7 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
     }
     ++g_stats.connects;
     sync::SpinLockRelease(g_sock_lock, flags);
+    NotifySocketPollWake();
     return true;
 }
 
@@ -1478,8 +1612,11 @@ i64 SocketSendStream(u32 idx, const u8* data, u32 len)
     }
     if (sent_total > 0)
     {
-        sync::SpinLockGuard guard(g_sock_lock);
-        ++g_stats.stream_tx;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            ++g_stats.stream_tx;
+        }
+        NotifySocketPollWake();
     }
     return static_cast<i64>(sent_total);
 }
@@ -1535,8 +1672,11 @@ i64 SocketRecvStream(u32 idx, u8* out, u32 cap)
         const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
         if (n > 0)
         {
-            sync::SpinLockGuard guard(g_sock_lock);
-            ++g_stats.stream_rx;
+            {
+                sync::SpinLockGuard guard(g_sock_lock);
+                ++g_stats.stream_rx;
+            }
+            NotifySocketPollWake();
             return n;
         }
         if (n == 0)
@@ -1745,15 +1885,10 @@ u32 SocketPollEvents(u32 idx)
     {
         if (state.loopback_pending_accept_idx != -1)
             events |= kFdAccept;
-        // v1: also report FD_ACCEPT when a wire-side child sits in
-        // the listener's TCB backlog.
-        if (state.tcb != tcp::kInvalidTcbId)
-        {
-            // Peek by trying a non-blocking accept — but that pops
-            // from the backlog, so instead we lean on the listener's
-            // backlog count via a thin probe in tcp::. v0 fallback:
-            // omit the wire-FD_ACCEPT bit; callers will retry.
-        }
+        // Wire-TCP backlog probe — g_sock_lock is already released above, so
+        // acquiring g_tcb_lock inside tcp::BacklogCount preserves lock order.
+        if (state.tcb != tcp::kInvalidTcbId && tcp::BacklogCount(state.tcb) > 0)
+            events |= kFdAccept;
         return events;
     }
 
@@ -1768,13 +1903,13 @@ u32 SocketPollEvents(u32 idx)
     }
     else if (state.connected && state.tcb != tcp::kInvalidTcbId)
     {
-        // The TCB peek isn't free, but v0 ran a more expensive
-        // snapshot per call. The state machine guarantees that
-        // tcp::PeerClosed reflects "no more data".
+        // Wire-TCP RX / TX / peer-FIN probes — g_sock_lock is not held.
+        if (tcp::RecvPendingBytes(state.tcb) > 0)
+            events |= kFdRead;
         if (tcp::PeerClosed(state.tcb))
             events |= kFdClose;
-        else
-            events |= kFdWrite; // always ready to push more bytes
+        else if ((state.shutdown_flags & 0x2) == 0 && tcp::SendFreeBytes(state.tcb) > 0)
+            events |= kFdWrite;
     }
 
     if ((state.shutdown_flags & 0x1) != 0)
@@ -1795,9 +1930,23 @@ bool SocketHasPendingAccept(u32 idx)
 {
     if (idx >= kSocketPoolCap)
         return false;
-    sync::SpinLockGuard guard(g_sock_lock);
-    const Socket& s = g_pool[idx];
-    return s.in_use && !s.closing && s.listening && s.loopback_pending_accept_idx != -1;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return false;
+    (void)ReconcileRetiredStreamTcb(pin);
+    bool loopback_ready = false;
+    tcp::TcbId listener_tcb = tcp::kInvalidTcbId;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = *pin.socket;
+        if (!s.in_use || s.closing || !s.listening)
+            return false;
+        loopback_ready = (s.loopback_pending_accept_idx != -1);
+        listener_tcb = s.tcb;
+    }
+    if (loopback_ready)
+        return true;
+    return listener_tcb != tcp::kInvalidTcbId && tcp::BacklogCount(listener_tcb) > 0;
 }
 
 bool SocketStreamReadReady(u32 idx)
@@ -1819,13 +1968,17 @@ bool SocketStreamReadReady(u32 idx)
     if (state.type == kSocketTypeDgram)
         return state.udp_count > 0 || (state.shutdown_flags & 0x1) != 0;
     if (state.listening)
-        return state.loopback_pending_accept_idx != -1;
+    {
+        if (state.loopback_pending_accept_idx != -1)
+            return true;
+        return state.tcb != tcp::kInvalidTcbId && tcp::BacklogCount(state.tcb) > 0;
+    }
     if ((state.shutdown_flags & 0x1) != 0)
         return true;
     if (state.loopback_paired && state.loopback_pipe_recv_idx >= 0)
         return ::duetos::ipc::PipeReadReady(static_cast<u32>(state.loopback_pipe_recv_idx));
     if (state.connected && state.tcb != tcp::kInvalidTcbId)
-        return true;
+        return tcp::RecvPendingBytes(state.tcb) > 0 || tcp::PeerClosed(state.tcb);
     return false;
 }
 
@@ -1848,6 +2001,8 @@ bool SocketStreamWriteReady(u32 idx)
         return true;
     if (state.loopback_paired && state.loopback_pipe_send_idx >= 0)
         return ::duetos::ipc::PipeWriteReady(static_cast<u32>(state.loopback_pipe_send_idx));
+    if (state.connected && state.tcb != tcp::kInvalidTcbId)
+        return tcp::SendFreeBytes(state.tcb) > 0 || tcp::PeerClosed(state.tcb);
     return true;
 }
 
@@ -2236,6 +2391,7 @@ i64 SocketSendStreamNonblocking(u32 idx, const u8* data, u32 len)
         sync::SpinLockGuard guard(g_sock_lock);
         ++g_stats.stream_tx;
     }
+    NotifySocketPollWake();
     return static_cast<i64>(n);
 }
 
@@ -2281,8 +2437,11 @@ i64 SocketRecvStreamNonblocking(u32 idx, u8* out, u32 cap)
     const i32 n = tcp::RecvNonblocking(state.tcb, out, cap);
     if (n > 0)
     {
-        sync::SpinLockGuard guard(g_sock_lock);
-        ++g_stats.stream_rx;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            ++g_stats.stream_rx;
+        }
+        NotifySocketPollWake();
         return n;
     }
     if (n == 0)

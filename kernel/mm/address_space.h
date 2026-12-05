@@ -496,6 +496,34 @@ bool AddressSpaceMapBorrowedRange(AddressSpace* as, u64 virt, const PhysAddr* fr
 /// dereference it must separately exclude concurrent unmap/release.
 PhysAddr AddressSpaceProbePte(const AddressSpace* as, u64 virt);
 
+/// Snapshot of a user VA's leaf-PTE physical frame and borrowed/shared
+/// classification. Intended strictly for futex / WaitOnAddress key
+/// derivation — the returned frame is NOT pinned and must NEVER be
+/// dereferenced through `PhysToVirt()`.
+struct UserPageFutexInfo
+{
+    PhysAddr phys_frame = kNullFrame;
+    bool present = false;
+    bool is_borrowed = false;
+};
+
+/// [any thread, bounded/IRQ-safe] Snapshot the physical frame and borrowed
+/// status of `user_va` in `as` under one `regions_lock` acquisition. Never
+/// panics on hostile or unaligned user VAs; returns `{kNullFrame, false, false}`
+/// when `as == nullptr`, `user_va` is outside the canonical user half, or the
+/// leaf PTE is absent / supervisor-only.
+UserPageFutexInfo AddressSpaceLookupUserFutexPage(const AddressSpace* as, u64 user_va);
+
+/// [any thread, bounded/IRQ-safe] True iff `user_va` resolves to a present
+/// user-accessible borrowed mapping (e.g. a shared section view not recorded
+/// in the AS-owned `regions` ledger).
+bool AddressSpaceIsBorrowedVa(const AddressSpace* as, u64 user_va);
+
+/// [any thread, bounded/IRQ-safe] Resolve an arbitrary user VA to its exact
+/// physical byte address `(frame | (user_va & 0xFFF))`, or `kNullFrame` if
+/// unmapped/non-user. Unpinned snapshot — for keying/diagnostics only.
+PhysAddr AddressSpaceWalkUserPhysAddr(const AddressSpace* as, u64 user_va);
+
 /// Reverse of MapBorrowedPage: clear the leaf PTE at `virt`
 /// in `as` without touching the regions table and without
 /// freeing the backing frame. Returns true if a present

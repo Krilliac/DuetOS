@@ -21,6 +21,7 @@
  *     destroyed generation never resolves after its slot is reused.
  */
 
+#ifndef DUETOS_USER32_BMP_DECODE_ONLY
 typedef int BOOL;
 typedef unsigned int UINT;
 typedef unsigned int DWORD;
@@ -3891,6 +3892,36 @@ static HANDLE user32_load_accel(HANDLE h, const DUET_RES_KEY* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsA(HANDLE h, const char* name);
 __declspec(dllexport) HANDLE LoadAcceleratorsW(HANDLE h, const wchar_t16* name);
 
+static HANDLE user32_upload_bgra_bitmap(unsigned int bw, unsigned int bh, const unsigned char* bgra)
+{
+    long long bmp_handle;
+    asm volatile("syscall"
+                 : "=a"(bmp_handle)
+                 : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP), "D"((long long)0), /* hdc — 0 for screen-compat */
+                   "S"((long long)bw), "d"((long long)bh)
+                 : "memory", "rcx", "r11");
+    if (bmp_handle == 0)
+        return (HANDLE)0;
+    {
+        long long set_r;
+        unsigned long long stride = (unsigned long long)(bw * 4u);
+        register long long r10 asm("r10") = (long long)bh;
+        register long long r8 asm("r8") = (long long)32;
+        register long long r9 asm("r9") = (long long)stride;
+        asm volatile("syscall"
+                     : "=a"(set_r)
+                     : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_handle),
+                       "S"((long long)(unsigned long long)bgra), "d"((long long)bw), "r"(r10), "r"(r8), "r"(r9)
+                     : "memory", "rcx", "r11");
+        (void)set_r;
+    }
+    return (HANDLE)(unsigned long long)bmp_handle;
+}
+
+/* Shared static BGRA scratch buffer for RT_BITMAP and .bmp file decodes
+ * (bounded to 256x256 = 256 KiB BSS). */
+static unsigned char g_user32_bmp_bgra[256 * 256 * 4];
+
 /* LoadBitmap — decode RT_BITMAP from the module's .rsrc into BGRA and
  * create a GDI bitmap. NULL on any failure: Win32 has no system-bitmap
  * fallback the way LoadIcon/LoadCursor have system shapes, so failing
@@ -3908,43 +3939,12 @@ static HANDLE user32_load_bitmap_impl(HANDLE h, const DUET_RES_KEY* name)
             return (HANDLE)0;
         if (!duet_res_bitmap_info_key(&view, name, &bw, &bh, &bpp))
             return (HANDLE)0;
-        /* GAP: bitmaps larger than 128x128 rejected (static decode
-         * buffer, 64 KiB) — revisit when a caller ships bigger art. */
-        if (bw == 0 || bh == 0 || bw > 128 || bh > 128)
+        if (bw == 0 || bh == 0 || bw > 256u || bh > 256u)
             return (HANDLE)0;
-        {
-            static unsigned char bgra[128 * 128 * 4];
-            if (!duet_res_decode_bitmap_key(&view, name, bgra, 128 * 128, (unsigned int*)0, (unsigned int*)0))
-                return (HANDLE)0;
-            /* Create a GDI bitmap and upload the decoded pixels — the
-             * same two syscalls user32_load_icon_impl uses. */
-            {
-                long long bmp_handle;
-                asm volatile("syscall"
-                             : "=a"(bmp_handle)
-                             : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP),
-                               "D"((long long)0), /* hdc — 0 for screen-compat */
-                               "S"((long long)bw), "d"((long long)bh)
-                             : "memory", "rcx", "r11");
-                if (bmp_handle == 0)
-                    return (HANDLE)0;
-                {
-                    long long set_r;
-                    unsigned long long stride = (unsigned long long)(bw * 4);
-                    register long long r10 asm("r10") = (long long)bh;
-                    register long long r8 asm("r8") = (long long)32;
-                    register long long r9 asm("r9") = (long long)stride;
-                    asm volatile("syscall"
-                                 : "=a"(set_r)
-                                 : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_handle),
-                                   "S"((long long)(unsigned long long)bgra), "d"((long long)bw), "r"(r10), "r"(r8),
-                                   "r"(r9)
-                                 : "memory", "rcx", "r11");
-                    (void)set_r;
-                }
-                return (HANDLE)(unsigned long long)bmp_handle;
-            }
-        }
+        if (!duet_res_decode_bitmap_key(&view, name, g_user32_bmp_bgra, 256u * 256u, (unsigned int*)0,
+                                        (unsigned int*)0))
+            return (HANDLE)0;
+        return user32_upload_bgra_bitmap(bw, bh, g_user32_bmp_bgra);
     }
 }
 
@@ -3963,7 +3963,8 @@ __declspec(dllexport) HANDLE LoadBitmapW(HANDLE h, const wchar_t16* name)
  * HCURSOR so a subsequent SetCursor can decode which shape was requested.
  * For a PE hInstance, decode RT_GROUP_CURSOR from .rsrc and register via
  * SYS_GDI_CREATE_CURSOR_RGBA. */
-static HANDLE user32_load_cursor_impl(HANDLE h, const DUET_RES_KEY* name)
+static HANDLE user32_load_cursor_impl_sized(HANDLE h, const DUET_RES_KEY* name, unsigned int want_w,
+                                            unsigned int want_h)
 {
     /* System cursor (hInstance == NULL) — return the IDC_* sentinel. A
      * string name has no system shape, so it falls back to IDC_ARROW. */
@@ -3982,14 +3983,13 @@ static HANDLE user32_load_cursor_impl(HANDLE h, const DUET_RES_KEY* name)
         unsigned int cw = 0, ch = 0;
         if (!user32_string_view(h, &view))
             return (HANDLE)(unsigned long long)IDC_ARROW;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, 32, 32, &cursor_id, &cw, &ch))
+        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_CURSOR, name, want_w, want_h, &cursor_id, &cw, &ch))
             return (HANDLE)(unsigned long long)IDC_ARROW;
         if (cw == 0 || ch == 0 || cw > 256 || ch > 256)
             return (HANDLE)(unsigned long long)IDC_ARROW;
         {
-            /* Decode the RT_CURSOR body to BGRA pixels on the stack.
-             * Max 256*256*4 = 256KB — within PE stack limits. For large
-             * cursors, cap at 64x64 to keep stack usage sane. */
+            /* Decode the RT_CURSOR body to BGRA pixels. Cap at 64x64 to keep
+             * cursor upload bounded. */
             unsigned int use_w = cw > 64 ? 64 : cw;
             unsigned int use_h = ch > 64 ? 64 : ch;
             static unsigned char bgra[64 * 64 * 4];
@@ -4020,19 +4020,19 @@ __declspec(dllexport) HANDLE LoadCursorA(HANDLE h, const char* name)
 {
     wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
-    return user32_load_cursor_impl(h, &key);
+    return user32_load_cursor_impl_sized(h, &key, 32u, 32u);
 }
 __declspec(dllexport) HANDLE LoadCursorW(HANDLE h, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_res_key_from_wide(name);
-    return user32_load_cursor_impl(h, &key);
+    return user32_load_cursor_impl_sized(h, &key, 32u, 32u);
 }
 
 /* LoadIcon — for NULL hInstance, return a non-NULL sentinel (system icon).
  * For a PE hInstance, decode RT_GROUP_ICON from .rsrc into a GDI bitmap
  * (SYS_GDI_CREATE_COMPAT_BITMAP + SYS_GDI_SET_DIBITS) and return that
  * as the HICON. */
-static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
+static HANDLE user32_load_icon_impl_sized(HANDLE h, const DUET_RES_KEY* name, unsigned int want_w, unsigned int want_h)
 {
     /* System icon (hInstance == NULL) — return sentinel. */
     if (h == (HANDLE)0)
@@ -4046,7 +4046,7 @@ static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
         unsigned int iw = 0, ih = 0;
         if (!user32_string_view(h, &view))
             return (HANDLE)1;
-        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, 32, 32, &icon_id, &iw, &ih))
+        if (!duet_res_pick_icon_key(&view, DUET_RES_TYPE_GROUP_ICON, name, want_w, want_h, &icon_id, &iw, &ih))
             return (HANDLE)1;
         if (iw == 0 || ih == 0 || iw > 64 || ih > 64)
             return (HANDLE)1;
@@ -4055,36 +4055,8 @@ static HANDLE user32_load_icon_impl(HANDLE h, const DUET_RES_KEY* name)
             if (!duet_res_decode_icon(&view, DUET_RES_TYPE_ICON, icon_id, iw, ih, bgra, 64 * 64, (unsigned int*)0,
                                       (unsigned int*)0))
                 return (HANDLE)1;
-            /* Create a GDI bitmap and upload the decoded pixels. */
-            {
-                long long bmp_h;
-                asm volatile("syscall"
-                             : "=a"(bmp_h)
-                             : "a"((long long)SYS_GDI_CREATE_COMPAT_BITMAP),
-                               "D"((long long)0), /* hdc — 0 for screen-compat */
-                               "S"((long long)iw), "d"((long long)ih)
-                             : "memory", "rcx", "r11");
-                if (bmp_h == 0)
-                    return (HANDLE)1;
-                /* Upload BGRA pixels via SYS_GDI_SET_DIBITS. The kernel
-                 * expects: rdi=bitmap_handle, rsi=pixels, rdx=width,
-                 * r10=height, r8=bpp(32), r9=stride. */
-                {
-                    long long set_r;
-                    unsigned long long stride = (unsigned long long)(iw * 4);
-                    register long long r10 asm("r10") = (long long)ih;
-                    register long long r8 asm("r8") = (long long)32;
-                    register long long r9 asm("r9") = (long long)stride;
-                    asm volatile("syscall"
-                                 : "=a"(set_r)
-                                 : "a"((long long)SYS_GDI_SET_DIBITS), "D"((long long)(unsigned long long)bmp_h),
-                                   "S"((long long)(unsigned long long)bgra), "d"((long long)iw), "r"(r10), "r"(r8),
-                                   "r"(r9)
-                                 : "memory", "rcx", "r11");
-                    (void)set_r;
-                }
-                return (HANDLE)(unsigned long long)bmp_h;
-            }
+            HANDLE bmp_h = user32_upload_bgra_bitmap(iw, ih, bgra);
+            return bmp_h != (HANDLE)0 ? bmp_h : (HANDLE)1;
         }
     }
 }
@@ -4093,44 +4065,256 @@ __declspec(dllexport) HANDLE LoadIconA(HANDLE h, const char* name)
 {
     wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
     const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
-    return user32_load_icon_impl(h, &key);
+    return user32_load_icon_impl_sized(h, &key, 32u, 32u);
 }
 __declspec(dllexport) HANDLE LoadIconW(HANDLE h, const wchar_t16* name)
 {
     const DUET_RES_KEY key = user32_res_key_from_wide(name);
-    return user32_load_icon_impl(h, &key);
+    return user32_load_icon_impl_sized(h, &key, 32u, 32u);
 }
 
-/* LoadImage — unified loader. Dispatches by type. */
+/* LoadImage — unified loader supporting LR_DEFAULTSIZE, LR_SHARED cache,
+ * and bounded LR_LOADFROMFILE .bmp loading. */
 #define IMAGE_BITMAP 0
 #define IMAGE_ICON 1
 #define IMAGE_CURSOR 2
+#define LR_LOADFROMFILE 0x0010u
+#define LR_DEFAULTSIZE 0x0040u
+#define LR_SHARED 0x8000u
+
+static long long user32_file_open(const char* path, long long len);
+static long long user32_file_read(long long h, void* buf, long long len);
+static void user32_file_close(long long h);
+#endif /* !DUETOS_USER32_BMP_DECODE_ONLY */
+
+static unsigned short user32_rd_u16(const unsigned char* p)
+{
+    return (unsigned short)((unsigned short)p[0] | ((unsigned short)p[1] << 8));
+}
+
+static unsigned int user32_rd_u32(const unsigned char* p)
+{
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8) | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* Pure bounded 24-bpp / 32-bpp BI_RGB .bmp buffer decoder (max 256x256).
+ * Guards bi_h against INT_MIN before negation and widens 14ULL + bi_size
+ * so crafted headers cannot trigger signed-overflow UB or u32 wraparound. */
+static int user32_decode_bmp_buffer(const unsigned char* bmp, unsigned long long total, unsigned char* out_bgra,
+                                    unsigned int* out_w, unsigned int* out_h)
+{
+    if (bmp == (const unsigned char*)0 || out_bgra == (unsigned char*)0 || out_w == (unsigned int*)0 ||
+        out_h == (unsigned int*)0)
+        return 0;
+    if (total < 54ULL || bmp[0] != 'B' || bmp[1] != 'M')
+        return 0;
+    const unsigned int off_bits = user32_rd_u32(bmp + 10);
+    const unsigned int bi_size = user32_rd_u32(bmp + 14);
+    const int bi_w = (int)user32_rd_u32(bmp + 18);
+    const int bi_h = (int)user32_rd_u32(bmp + 22);
+    const unsigned short bi_bpp = user32_rd_u16(bmp + 28);
+    const unsigned int bi_comp = user32_rd_u32(bmp + 30);
+
+    if (bi_size < 40u || bi_comp != 0u || (bi_bpp != 24u && bi_bpp != 32u))
+        return 0;
+    if (bi_w <= 0 || bi_w > 256 || bi_h == 0 || bi_h < -256 || bi_h > 256)
+        return 0;
+    const int top_down = (bi_h < 0) ? 1 : 0;
+    const unsigned int bw = (unsigned int)bi_w;
+    const unsigned int bh = (unsigned int)(top_down ? -bi_h : bi_h);
+
+    const unsigned int src_stride = ((bw * (unsigned int)bi_bpp + 31u) / 32u) * 4u;
+    const unsigned long long min_off = 14ULL + (unsigned long long)bi_size;
+    const unsigned long long need =
+        (unsigned long long)off_bits + (unsigned long long)src_stride * (unsigned long long)bh;
+    if ((unsigned long long)off_bits < min_off || need > total)
+        return 0;
+
+    for (unsigned int y = 0; y < bh; ++y)
+    {
+        const unsigned int src_y = top_down ? y : (bh - 1u - y);
+        const unsigned char* src_row = bmp + off_bits + (unsigned long long)src_y * src_stride;
+        unsigned char* dst_row = out_bgra + (unsigned long long)y * bw * 4u;
+        if (bi_bpp == 24u)
+        {
+            for (unsigned int x = 0; x < bw; ++x)
+            {
+                dst_row[x * 4u + 0u] = src_row[x * 3u + 0u];
+                dst_row[x * 4u + 1u] = src_row[x * 3u + 1u];
+                dst_row[x * 4u + 2u] = src_row[x * 3u + 2u];
+                dst_row[x * 4u + 3u] = 0xFFu;
+            }
+        }
+        else
+        {
+            for (unsigned int x = 0; x < bw * 4u; ++x)
+                dst_row[x] = src_row[x];
+        }
+    }
+    *out_w = bw;
+    *out_h = bh;
+    return 1;
+}
+
+#ifndef DUETOS_USER32_BMP_DECODE_ONLY
+/* Decode a bounded 24-bpp or 32-bpp BI_RGB Windows .bmp file into a GDI
+ * bitmap handle. Caps at 256 KiB file size and 256x256 dimensions. */
+static HANDLE user32_load_bitmap_file_a(const char* path)
+{
+    if (path == (const char*)0 || (unsigned long long)path <= 0xFFFFu)
+        return (HANDLE)0;
+    long long plen = 0;
+    while (plen < 260 && path[plen] != 0)
+        ++plen;
+    if (plen <= 0)
+        return (HANDLE)0;
+    long long fd = user32_file_open(path, plen);
+    if (fd < 0)
+        return (HANDLE)0;
+
+    static unsigned char s_bmp_file[262144];
+    long long total = 0;
+    while (total < (long long)sizeof(s_bmp_file))
+    {
+        long long got = user32_file_read(fd, s_bmp_file + total, (long long)sizeof(s_bmp_file) - total);
+        if (got <= 0)
+            break;
+        total += got;
+    }
+    user32_file_close(fd);
+
+    unsigned int bw = 0;
+    unsigned int bh = 0;
+    if (total <= 0 || !user32_decode_bmp_buffer(s_bmp_file, (unsigned long long)total, g_user32_bmp_bgra, &bw, &bh))
+        return (HANDLE)0;
+    return user32_upload_bgra_bitmap(bw, bh, g_user32_bmp_bgra);
+}
+
+#define USER32_LR_SHARED_CAP 16
+typedef struct
+{
+    int used;
+    HANDLE hinst;
+    UINT type;
+    unsigned int want_w;
+    unsigned int want_h;
+    int by_name;
+    unsigned int id;
+    wchar_t16 name[USER32_RES_NAME_MAX + 1u];
+    HANDLE handle;
+} USER32_LR_SHARED_ENTRY;
+
+static USER32_LR_SHARED_ENTRY g_lr_shared_cache[USER32_LR_SHARED_CAP];
+static unsigned int g_lr_shared_next = 0;
+
+static int user32_lr_key_eq(const USER32_LR_SHARED_ENTRY* e, HANDLE h, UINT t, unsigned int want_w, unsigned int want_h,
+                            const DUET_RES_KEY* key)
+{
+    if (!e->used || e->hinst != h || e->type != t || e->want_w != want_w || e->want_h != want_h ||
+        e->by_name != key->by_name)
+        return 0;
+    if (!key->by_name)
+        return e->id == key->id;
+    for (unsigned int i = 0; i <= USER32_RES_NAME_MAX; ++i)
+    {
+        wchar_t16 a = e->name[i];
+        wchar_t16 b = key->name[i];
+        if (a >= 'a' && a <= 'z')
+            a = (wchar_t16)(a - ('a' - 'A'));
+        if (b >= 'a' && b <= 'z')
+            b = (wchar_t16)(b - ('a' - 'A'));
+        if (a != b)
+            return 0;
+        if (a == 0)
+            return 1;
+    }
+    return 1;
+}
+
+static HANDLE user32_load_image_key(HANDLE h, const DUET_RES_KEY* key, UINT t, int w, int ht, UINT flags)
+{
+    /* When LR_DEFAULTSIZE is set or caller passes 0, default to SM_CXICON (32x32). */
+    const unsigned int want_w = (w > 0) ? (unsigned int)w : ((flags & LR_DEFAULTSIZE) ? 32u : 0u);
+    const unsigned int want_h = (ht > 0) ? (unsigned int)ht : ((flags & LR_DEFAULTSIZE) ? 32u : 0u);
+    const unsigned int pick_w = (want_w > 0u) ? want_w : 32u;
+    const unsigned int pick_h = (want_h > 0u) ? want_h : 32u;
+    if ((flags & LR_SHARED) != 0u)
+    {
+        for (unsigned int i = 0; i < USER32_LR_SHARED_CAP; ++i)
+        {
+            if (user32_lr_key_eq(&g_lr_shared_cache[i], h, t, pick_w, pick_h, key))
+                return g_lr_shared_cache[i].handle;
+        }
+    }
+
+    HANDLE res = (HANDLE)0;
+    if (t == IMAGE_ICON)
+        res = user32_load_icon_impl_sized(h, key, pick_w, pick_h);
+    else if (t == IMAGE_CURSOR)
+        res = user32_load_cursor_impl_sized(h, key, pick_w, pick_h);
+    else
+        res = user32_load_bitmap_impl(h, key);
+
+    if ((flags & LR_SHARED) != 0u && res != (HANDLE)0)
+    {
+        USER32_LR_SHARED_ENTRY* slot = &g_lr_shared_cache[g_lr_shared_next % USER32_LR_SHARED_CAP];
+        ++g_lr_shared_next;
+        slot->used = 1;
+        slot->hinst = h;
+        slot->type = t;
+        slot->want_w = pick_w;
+        slot->want_h = pick_h;
+        slot->by_name = key->by_name;
+        slot->id = key->id;
+        slot->handle = res;
+        if (key->by_name && key->name != (const wchar_t16*)0)
+        {
+            unsigned int i = 0;
+            for (; i < USER32_RES_NAME_MAX && key->name[i] != 0; ++i)
+                slot->name[i] = key->name[i];
+            slot->name[i] = 0;
+        }
+        else
+        {
+            slot->name[0] = 0;
+        }
+    }
+    return res;
+}
 
 __declspec(dllexport) HANDLE LoadImageA(HANDLE h, const char* name, UINT t, int w, int ht, UINT flags)
 {
-    (void)w;
-    (void)ht;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (t == IMAGE_ICON)
-        return LoadIconA(h, name);
-    if (t == IMAGE_CURSOR)
-        return LoadCursorA(h, name);
-    /* IMAGE_BITMAP dispatches to the real RT_BITMAP decoder. */
-    return LoadBitmapA(h, name);
+    if ((flags & LR_LOADFROMFILE) != 0u)
+    {
+        if (t == IMAGE_BITMAP)
+            return user32_load_bitmap_file_a(name);
+        return (HANDLE)0;
+    }
+    wchar_t16 wide[USER32_RES_NAME_MAX + 1u];
+    const DUET_RES_KEY key = user32_res_key_from_ansi(name, wide, USER32_RES_NAME_MAX + 1u);
+    return user32_load_image_key(h, &key, t, w, ht, flags);
 }
 
 __declspec(dllexport) HANDLE LoadImageW(HANDLE h, const wchar_t16* name, UINT t, int w, int ht, UINT flags)
 {
-    (void)w;
-    (void)ht;
-    (void)flags;
-    /* GAP: LR_DEFAULTSIZE, LR_SHARED, LR_LOADFROMFILE not implemented — revisit when file-load is needed. */
-    if (t == IMAGE_ICON)
-        return LoadIconW(h, (const wchar_t16*)name);
-    if (t == IMAGE_CURSOR)
-        return LoadCursorW(h, name);
-    return LoadBitmapW(h, (const wchar_t16*)name);
+    if ((flags & LR_LOADFROMFILE) != 0u)
+    {
+        if (t == IMAGE_BITMAP && name != (const wchar_t16*)0 && (unsigned long long)name > 0xFFFFu)
+        {
+            char narrow[260];
+            int i = 0;
+            while (i < 259 && name[i] != 0)
+            {
+                narrow[i] = (char)(name[i] & 0xFFu);
+                ++i;
+            }
+            narrow[i] = 0;
+            return user32_load_bitmap_file_a(narrow);
+        }
+        return (HANDLE)0;
+    }
+    const DUET_RES_KEY key = user32_res_key_from_wide(name);
+    return user32_load_image_key(h, &key, t, w, ht, flags);
 }
 static HANDLE user32_load_menu_a_impl(HANDLE h, const char* name);
 static HANDLE user32_load_menu_w_impl(HANDLE h, const wchar_t16* name);
@@ -6523,19 +6707,117 @@ __declspec(dllexport) UINT MapVirtualKeyW(UINT code, UINT type)
 {
     return MapVirtualKeyA(code, type);
 }
+/* Lightweight per-thread active HKL registry (defaults to en-US 0x04090409). */
+#define USER32_HKL_DEFAULT 0x04090409u
+#define USER32_HKL_SLOTS 16
+typedef struct
+{
+    DWORD tid;
+    UINT hkl;
+} USER32_THREAD_HKL;
+
+static USER32_THREAD_HKL g_thread_hkl[USER32_HKL_SLOTS];
+
+static UINT user32_get_thread_hkl(DWORD thread)
+{
+    const DWORD tid = (thread == 0u) ? user32_current_tid() : thread;
+    for (int i = 0; i < USER32_HKL_SLOTS; ++i)
+    {
+        if (g_thread_hkl[i].tid == tid && g_thread_hkl[i].hkl != 0u)
+            return g_thread_hkl[i].hkl;
+    }
+    return USER32_HKL_DEFAULT;
+}
+
+static UINT user32_set_thread_hkl(DWORD thread, UINT new_hkl)
+{
+    const DWORD tid = (thread == 0u) ? user32_current_tid() : thread;
+    int free_idx = -1;
+    for (int i = 0; i < USER32_HKL_SLOTS; ++i)
+    {
+        if (g_thread_hkl[i].tid == tid)
+        {
+            const UINT prev = g_thread_hkl[i].hkl ? g_thread_hkl[i].hkl : USER32_HKL_DEFAULT;
+            g_thread_hkl[i].hkl = new_hkl;
+            return prev;
+        }
+        if (free_idx < 0 && g_thread_hkl[i].tid == 0u)
+            free_idx = i;
+    }
+    const int idx = (free_idx >= 0) ? free_idx : (int)(tid % USER32_HKL_SLOTS);
+    g_thread_hkl[idx].tid = tid;
+    g_thread_hkl[idx].hkl = new_hkl;
+    return USER32_HKL_DEFAULT;
+}
+
+__declspec(dllexport) UINT GetKeyboardLayout(DWORD thread)
+{
+    return user32_get_thread_hkl(thread);
+}
+
+__declspec(dllexport) HANDLE ActivateKeyboardLayout(HANDLE hkl, UINT flags)
+{
+    (void)flags;
+    const UINT raw = (UINT)(unsigned long long)hkl;
+    if (raw <= 1u) /* HKL_PREV (0) / HKL_NEXT (1): stay on active layout */
+        return (HANDLE)(unsigned long long)user32_get_thread_hkl(0u);
+    const UINT prev = user32_set_thread_hkl(0u, raw);
+    return (HANDLE)(unsigned long long)prev;
+}
+
 __declspec(dllexport) UINT MapVirtualKeyExA(UINT code, UINT type, HANDLE layout)
 {
-    (void)layout; /* GAP: per-layout HKL not honored — v0 is US-only. */
+    const UINT hkl = (layout != (HANDLE)0) ? (UINT)(unsigned long long)layout : user32_get_thread_hkl(0u);
+    const UINT lang_id = hkl & 0xFFFFu;
+    /* Honor common European HKL swaps (German QWERTZ 0x0407, French AZERTY 0x040C)
+     * in addition to the default US-104 (0x0409) table. */
+    if (lang_id == 0x0407u)
+    {
+        if (type == MAPVK_VK_TO_VSC)
+        {
+            if (code == 'Y')
+                return 0x2Cu;
+            if (code == 'Z')
+                return 0x15u;
+        }
+        else if (type == MAPVK_VSC_TO_VK || type == MAPVK_VSC_TO_VK_EX)
+        {
+            if (code == 0x2Cu)
+                return 'Y';
+            if (code == 0x15u)
+                return 'Z';
+        }
+    }
+    else if (lang_id == 0x040Cu)
+    {
+        if (type == MAPVK_VK_TO_VSC)
+        {
+            if (code == 'A')
+                return 0x10u;
+            if (code == 'Q')
+                return 0x1Eu;
+            if (code == 'Z')
+                return 0x11u;
+            if (code == 'W')
+                return 0x2Cu;
+        }
+        else if (type == MAPVK_VSC_TO_VK || type == MAPVK_VSC_TO_VK_EX)
+        {
+            if (code == 0x10u)
+                return 'A';
+            if (code == 0x1Eu)
+                return 'Q';
+            if (code == 0x11u)
+                return 'Z';
+            if (code == 0x2Cu)
+                return 'W';
+        }
+    }
     return MapVirtualKeyA(code, type);
 }
 __declspec(dllexport) UINT MapVirtualKeyExW(UINT code, UINT type, HANDLE layout)
 {
     return MapVirtualKeyExA(code, type, layout);
-}
-__declspec(dllexport) UINT GetKeyboardLayout(DWORD thread)
-{
-    (void)thread;
-    return 0x04090409u; /* en-US, en-US */
 }
 
 /* --- Window state queries (only ones not already in user32) --- */
@@ -8259,13 +8541,32 @@ __declspec(dllexport) int GetKeyNameTextW(long lParam, wchar_t16* lpString, int 
     return 0;
 }
 
+static void user32_format_klid_hex(UINT klid, char out[9])
+{
+    static const char kHex[16] = {'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'};
+    for (int i = 0; i < 8; ++i)
+        out[i] = kHex[(klid >> ((7 - i) * 4)) & 0xFu];
+    out[8] = 0;
+}
+
+__declspec(dllexport) BOOL GetKeyboardLayoutNameA(char* pwszKLID)
+{
+    if (!pwszKLID)
+        return 0;
+    const UINT klid = user32_get_thread_hkl(0u) & 0xFFFFu;
+    user32_format_klid_hex(klid, pwszKLID);
+    return 1;
+}
+
 __declspec(dllexport) BOOL GetKeyboardLayoutNameW(wchar_t16* pwszKLID)
 {
     if (!pwszKLID)
         return 0;
-    static const wchar_t16 kUs[] = {'0', '0', '0', '0', '0', '4', '0', '9', 0};
+    char buf[9];
+    const UINT klid = user32_get_thread_hkl(0u) & 0xFFFFu;
+    user32_format_klid_hex(klid, buf);
     for (int i = 0; i < 9; ++i)
-        pwszKLID[i] = kUs[i];
+        pwszKLID[i] = (wchar_t16)(unsigned char)buf[i];
     return 1;
 }
 
@@ -8877,3 +9178,4 @@ __declspec(dllexport) BOOL GetPointerPenInfoHistory(UINT pointerId, UINT* entrie
         *entriesCount = 0u;
     return 0;
 }
+#endif /* !DUETOS_USER32_BMP_DECODE_ONLY */

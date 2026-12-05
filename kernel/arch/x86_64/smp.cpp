@@ -70,6 +70,21 @@ constinit cpu::PerCpu* g_ap_percpus[acpi::kMaxCpus] = {};
 // AllocateApGdt during SmpStartAps; consumed by ApEntryFromTrampoline
 // via LoadGdtForCurrent. Indexed by cpu_id like g_ap_percpus.
 constinit ApGdtBundle* g_ap_gdt_bundles[acpi::kMaxCpus] = {};
+// Persistent per-AP bootstrap stack top (kernel VA), saved at initial
+// SmpStartAps so SmpResumeApsAfterS3 reuses the existing guard-paged
+// stack across S3 cycles instead of leaking 128 KiB per AP per suspend.
+constinit u64 g_ap_bootstrap_stack_tops[acpi::kMaxCpus] = {};
+// Physical address of the isolated low-memory PT created by
+// LockDownBootLowIdentityMap (0 if OOM kept the early identity map).
+// SmpResumeApsAfterS3 temporarily maps 0x8000 here during INIT-SIPI-SIPI
+// and clears it immediately after APs rejoin.
+constinit mm::PhysAddr g_low_identity_pt_phys = 0;
+
+// SMP S3 park/resume coordination state.
+constinit SmpS3State g_s3_state = {};
+constinit u64 g_ap_s3_park_requested[acpi::kMaxCpus] = {};
+constinit u64 g_ap_s3_parked[acpi::kMaxCpus] = {};
+
 constinit u64 g_cpus_online = 1;  // BSP always counted
 constinit u32 g_cpu_id_limit = 1; // 1 + max cpu_id ever bound (so iteration covers BSP + every AP slot used)
 
@@ -670,6 +685,7 @@ void LockDownBootLowIdentityMap()
     pt[kS3PtIdx] = kAcpiWakePhys | mm::kPagePresent;
     pd[0] = pt_phys | mm::kPagePresent;
     pdpt[0] = pd_phys | mm::kPagePresent;
+    g_low_identity_pt_phys = pt_phys;
 
     {
         duetos::sync::SpinLockGuard guard(g_tlb_shootdown_lock);
@@ -1022,6 +1038,14 @@ namespace
     // AP at the first NMI/#DF on a stale or missing IST stack — far
     // worse than failing the bring-up cleanly here.
     KASSERT(bundle != nullptr, "arch/smp", "AP entered CpuhpStartGdt without an allocated GDT bundle");
+    // Clear the TSS BUSY bit (bit 1 of the access byte = bit 41 of slot 3,
+    // type 0xB -> 0x9) before LTR. No-op on first boot; required on S3 AP
+    // resume because the previous boot's LTR left the descriptor busy in RAM
+    // and LTR on a busy TSS raises #GP.
+    if (bundle->gdt != nullptr)
+    {
+        bundle->gdt[3] &= ~(1ULL << 41);
+    }
     LoadGdtForCurrent(bundle);
 
     // Re-establish GSBASE in the SAME step that loaded the GDT.
@@ -1569,7 +1593,9 @@ u64 SmpStartAps()
         const u32 attempt_token = MakeApAttemptToken(g_ap_attempt_generation++, cpu_id);
         KASSERT(ApAttemptTokenMatchesCpu(attempt_token, cpu_id), "arch/smp", "AP attempt token overflowed");
 
-        TrampU64At(kOffStack) = reinterpret_cast<u64>(stack + mm::kKernelStackUsableBytes);
+        const u64 stack_top = reinterpret_cast<u64>(stack + mm::kKernelStackUsableBytes);
+        g_ap_bootstrap_stack_tops[cpu_id] = stack_top;
+        TrampU64At(kOffStack) = stack_top;
         TrampU32At(kOffCpuId) = cpu_id;
         TrampU32At(kOffAttemptToken) = attempt_token;
         __atomic_store_n(&g_ap_admission[cpu_id], 0u, __ATOMIC_RELEASE);
@@ -1677,28 +1703,21 @@ u64 SmpStartAps()
         }
 
         ++aps_started;
-        ++g_cpus_online;
-        // NOW the scheduler may safely route work to this AP. The
-        // belt-and-braces pair:
-        //   - `online = true` is the wake-side routing predicate
-        //     read by `PickClusterPlacement` / `TargetPerCpuFor`
-        //     to skip not-yet-running slots.
-        //   - `g_cpu_id_limit` bump is the iteration-key the same
-        //     routing functions use to bound their for-loop.
-        // Either alone would close the 2026-05-22 `aps=?` hang; we
-        // do both so a future feature that brings a CPU offline at
-        // runtime (hot-plug / power-management / watchdog kill) can
-        // flip `online = false` to immediately stop routing without
-        // having to coordinate `g_cpu_id_limit`.
-        if (cpu_id + 1 > g_cpu_id_limit)
+        // Mask local IRQs across online + kApGateRun publication so a timer
+        // preemption on BSP cannot migrate this task onto the AP before the
+        // AP is released past its admission spin-loop.
         {
-            g_cpu_id_limit = cpu_id + 1;
+            u64 irq_flags = 0;
+            asm volatile("pushfq; pop %0; cli" : "=r"(irq_flags) : : "memory");
+            ++g_cpus_online;
+            if (cpu_id + 1 > g_cpu_id_limit)
+            {
+                g_cpu_id_limit = cpu_id + 1;
+            }
+            __atomic_store_n(&ap_pcpu->online, true, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateRun), __ATOMIC_RELEASE);
+            asm volatile("push %0; popfq" : : "r"(irq_flags) : "memory", "cc");
         }
-        __atomic_store_n(&ap_pcpu->online, true, __ATOMIC_RELEASE);
-        // Final admission comes last. The AP's acquire load of this
-        // slot-specific value observes the count, id-limit, and online
-        // publication above before entering SchedEnterOnAp.
-        __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateRun), __ATOMIC_RELEASE);
     }
 
     const u64 gsbase_fallbacks = cpu::CurrentCpuGsbaseFallbackCount();
@@ -1751,6 +1770,466 @@ u64 SmpStartAps()
 
     core::LogWithValue(core::LogLevel::Info, "arch/smp", "SMP bring-up complete, cpus_online", g_cpus_online);
     return aps_started;
+}
+
+namespace
+{
+
+// IPI-call callback delivered to each online AP during SmpPrepareApsForSuspend.
+// Returns immediately so ipi_call's `g_in_drain[cpu_id]` resets cleanly and
+// TrapDispatch sends LAPIC EOI + invokes Schedule(), which evacuates any
+// running task onto BSP and transitions the AP into IdleMain -> SmpApEnterS3ParkLoop.
+void ApS3ParkRequestCallback(void*)
+{
+    sched::SetNeedResched();
+}
+
+void SetApTrampolineLowMapping(bool mapped)
+{
+    if (g_low_identity_pt_phys == 0)
+    {
+        return;
+    }
+    constexpr u64 kApTrampPtIdx = kTrampolinePhys >> 12;
+    auto* pt = static_cast<u64*>(mm::PhysToVirt(g_low_identity_pt_phys));
+    if (pt == nullptr)
+    {
+        return;
+    }
+    const u64 pte = mapped ? (kTrampolinePhys | mm::kPagePresent | mm::kPageWritable) : 0ULL;
+    {
+        duetos::sync::SpinLockGuard guard(g_tlb_shootdown_lock);
+        __atomic_store_n(&pt[kApTrampPtIdx], pte, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        arch::WriteCr3(arch::ReadCr3());
+    }
+    if (!mapped)
+    {
+        cpu::PerCpu* self = cpu::CurrentCpu();
+        const u32 self_id = (self != nullptr) ? self->cpu_id : 0u;
+        const u32 limit = SmpCpuIdLimit();
+        for (u32 id = 0; id < limit; ++id)
+        {
+            if (id == self_id)
+            {
+                continue;
+            }
+            cpu::PerCpu* peer = SmpGetPercpu(id);
+            if (peer == nullptr || !__atomic_load_n(&peer->tlb_ipi_ready, __ATOMIC_ACQUIRE))
+            {
+                continue;
+            }
+            constexpr u32 kFlushRetryLimit = 100000u;
+            for (u32 attempt = 0; attempt < kFlushRetryLimit; ++attempt)
+            {
+                if (cpu::IpiCallOne(id, &FlushLocalCr3Callback, nullptr, /*wait=*/true))
+                {
+                    break;
+                }
+                asm volatile("pause" ::: "memory");
+            }
+        }
+    }
+}
+
+void WaitOneTickOrPause()
+{
+    const u64 t0 = TimerTicks();
+    for (u32 spin = 0; spin < 1024u; ++spin)
+    {
+        if (TimerTicks() != t0)
+        {
+            return;
+        }
+        asm volatile("pause" ::: "memory");
+    }
+    if (TimerTicks() == t0)
+    {
+        asm volatile("sti; hlt" ::: "memory");
+    }
+}
+
+} // namespace
+
+bool SmpApShouldParkForS3()
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr || self->cpu_id == 0 || self->cpu_id >= acpi::kMaxCpus)
+    {
+        return false;
+    }
+    const u64 req = __atomic_load_n(&g_ap_s3_park_requested[self->cpu_id], __ATOMIC_ACQUIRE);
+    return req != 0ULL && !SmpS3ParkIsCommitted(req);
+}
+
+void SmpApEnterS3ParkLoop()
+{
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr || self->cpu_id == 0 || self->cpu_id >= acpi::kMaxCpus)
+    {
+        return;
+    }
+    const u32 cpu_id = self->cpu_id;
+
+    // Mask interrupts across the commit CAS so nothing can preempt between
+    // committing `kApParkCommitBit` and executing `wbinvd; hlt`. If BSP has
+    // already timed out and cancelled the request (`slot == 0`), restore
+    // RFLAGS and return cleanly to the idle loop without halting.
+    u64 saved_rflags = 0;
+    asm volatile("pushfq; pop %0; cli" : "=r"(saved_rflags)::"memory");
+
+    u64 expected = __atomic_load_n(&g_ap_s3_park_requested[cpu_id], __ATOMIC_ACQUIRE);
+    while (expected != 0ULL && !SmpS3ParkIsCommitted(expected))
+    {
+        const u64 committed = SmpS3ParkCommittedValue(expected);
+        if (__atomic_compare_exchange_n(&g_ap_s3_park_requested[cpu_id], &expected, committed, /*weak=*/false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        {
+            const u64 gen = SmpS3ParkRequestValue(expected);
+            __atomic_store_n(&self->tlb_ipi_ready, false, __ATOMIC_RELEASE);
+            // Flush all dirty cache lines to DRAM before entering S3 power-off.
+            asm volatile("wbinvd" ::: "memory");
+            __atomic_store_n(&g_ap_s3_parked[cpu_id], gen, __ATOMIC_RELEASE);
+            for (;;)
+            {
+                asm volatile("hlt" ::: "memory");
+            }
+        }
+    }
+
+    asm volatile("push %0; popfq" ::"r"(saved_rflags) : "memory", "cc");
+}
+
+u32 SmpS3ParkedApCount()
+{
+    return g_s3_state.saved_parked_count;
+}
+
+bool SmpPrepareApsForSuspend()
+{
+    // Fail closed if invoked on a non-BSP CPU (or before BSP PerCpu exists):
+    // an AP must never issue a park request against itself.
+    cpu::PerCpu* self = cpu::CurrentCpu();
+    if (self == nullptr || !SmpS3CallerIsBsp(self->cpu_id))
+    {
+        core::LogWithValue(core::LogLevel::Error, "arch/smp", "SmpPrepareApsForSuspend requires BSP caller; refusing",
+                           self != nullptr ? static_cast<u64>(self->cpu_id) : ~0ULL);
+        return false;
+    }
+
+    u32 online_ap_mask = 0;
+    const u32 limit = g_cpu_id_limit < acpi::kMaxCpus ? g_cpu_id_limit : static_cast<u32>(acpi::kMaxCpus);
+    for (u32 id = 1; id < limit; ++id)
+    {
+        cpu::PerCpu* ap = g_ap_percpus[id];
+        if (ap != nullptr && __atomic_load_n(&ap->online, __ATOMIC_ACQUIRE))
+        {
+            online_ap_mask |= (1u << id);
+        }
+    }
+
+    SmpS3BeginPrepare(g_s3_state, online_ap_mask);
+    if (online_ap_mask == 0)
+    {
+        return true;
+    }
+
+    const u64 gen = g_s3_state.park_generation;
+    for (u32 id = 1; id < limit; ++id)
+    {
+        if ((online_ap_mask & (1u << id)) == 0)
+        {
+            continue;
+        }
+        cpu::PerCpu* ap = g_ap_percpus[id];
+        __atomic_store_n(&g_ap_s3_parked[id], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ap_s3_park_requested[id], gen, __ATOMIC_RELEASE);
+        // Stop scheduler wake/steal routing to this AP immediately.
+        __atomic_store_n(&ap->online, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap->scheduler_ready, false, __ATOMIC_RELEASE);
+        (void)cpu::IpiCallOne(id, &ApS3ParkRequestCallback, nullptr, /*wait=*/false);
+    }
+
+    constexpr u64 kApParkTimeoutTicks = 200; // 2 s at 100 Hz
+    const u64 start = TimerTicks();
+    u64 last_kick_tick = start;
+    while (!SmpS3AllParked(g_s3_state))
+    {
+        for (u32 id = 1; id < limit; ++id)
+        {
+            const u32 bit = 1u << id;
+            if ((g_s3_state.target_mask & bit) == 0 || (g_s3_state.parked_mask & bit) != 0)
+            {
+                continue;
+            }
+            if (__atomic_load_n(&g_ap_s3_parked[id], __ATOMIC_ACQUIRE) == gen)
+            {
+                (void)SmpS3RecordApParked(g_s3_state, id, gen);
+            }
+        }
+        if (SmpS3AllParked(g_s3_state))
+        {
+            break;
+        }
+        const u64 now = TimerTicks();
+        if (now - start >= kApParkTimeoutTicks)
+        {
+            break;
+        }
+        if (now - last_kick_tick >= 10)
+        {
+            last_kick_tick = now;
+            const u32 missing = SmpS3UnparkedMask(g_s3_state);
+            for (u32 id = 1; id < limit; ++id)
+            {
+                if ((missing & (1u << id)) != 0)
+                {
+                    SmpSendReschedIpi(id);
+                }
+            }
+        }
+        WaitOneTickOrPause();
+    }
+
+    if (SmpS3AllParked(g_s3_state))
+    {
+        for (u32 id = 1; id < limit; ++id)
+        {
+            if ((g_s3_state.parked_mask & (1u << id)) == 0)
+            {
+                continue;
+            }
+            (void)cpu::CpuhpTakeDown(id);
+            if (g_cpus_online > 1)
+            {
+                --g_cpus_online;
+            }
+        }
+        {
+            arch::SerialLineGuard guard;
+            SerialWrite("[smp/s3] parked APs=");
+            SerialWriteHex(g_s3_state.saved_parked_count);
+            SerialWrite("\n");
+        }
+        return true;
+    }
+
+    // Fail-closed rollback: an AP did not park in time. Atomically cancel every
+    // target AP's request slot with exchange(..., 0). Any AP that won the commit
+    // CAS before our exchange is already entering/in `cli; wbinvd; hlt` — wait
+    // briefly for its wbinvd completion and fold it into `parked_mask` so
+    // SmpResumeApsAfterS3() revives it via INIT-SIPI-SIPI instead of marking a
+    // halted CPU `online = true`.
+    for (u32 id = 1; id < limit; ++id)
+    {
+        const u32 bit = 1u << id;
+        if ((g_s3_state.target_mask & bit) == 0u)
+        {
+            continue;
+        }
+        const u64 prev = __atomic_exchange_n(&g_ap_s3_park_requested[id], 0ULL, __ATOMIC_ACQ_REL);
+        if ((g_s3_state.parked_mask & bit) != 0u)
+        {
+            continue;
+        }
+        if (SmpS3ParkIsCommitted(prev) && SmpS3ParkRequestValue(prev) == gen)
+        {
+            constexpr u64 kCommitDrainTimeoutTicks = 50;
+            const u64 drain_start = TimerTicks();
+            while (__atomic_load_n(&g_ap_s3_parked[id], __ATOMIC_ACQUIRE) != gen &&
+                   TimerTicks() - drain_start < kCommitDrainTimeoutTicks)
+            {
+                asm volatile("pause" ::: "memory");
+            }
+            (void)SmpS3RecordApParked(g_s3_state, id, gen);
+        }
+        else if (__atomic_load_n(&g_ap_s3_parked[id], __ATOMIC_ACQUIRE) == gen)
+        {
+            (void)SmpS3RecordApParked(g_s3_state, id, gen);
+        }
+    }
+    const u32 unparked = SmpS3UnparkedMask(g_s3_state);
+    for (u32 id = 1; id < limit; ++id)
+    {
+        if ((unparked & (1u << id)) != 0)
+        {
+            cpu::PerCpu* ap = g_ap_percpus[id];
+            if (ap != nullptr)
+            {
+                __atomic_store_n(&ap->scheduler_ready, true, __ATOMIC_RELEASE);
+                __atomic_store_n(&ap->online, true, __ATOMIC_RELEASE);
+            }
+        }
+        else if ((g_s3_state.parked_mask & (1u << id)) != 0)
+        {
+            (void)cpu::CpuhpTakeDown(id);
+            if (g_cpus_online > 1)
+            {
+                --g_cpus_online;
+            }
+        }
+    }
+    {
+        arch::SerialLineGuard guard;
+        SerialWrite("[smp/s3] AP park timeout — rolling back parked=");
+        SerialWriteHex(g_s3_state.saved_parked_count);
+        SerialWrite(" missing_mask=");
+        SerialWriteHex(unparked);
+        SerialWrite("\n");
+    }
+    if (g_s3_state.parked_mask != 0)
+    {
+        (void)SmpResumeApsAfterS3();
+    }
+    else
+    {
+        SmpS3FinishResume(g_s3_state);
+    }
+    return false;
+}
+
+u32 SmpResumeApsAfterS3()
+{
+    const u32 parked_mask = g_s3_state.parked_mask;
+    if (parked_mask == 0)
+    {
+        SmpS3FinishResume(g_s3_state);
+        return 0;
+    }
+
+    const u64 tramp_start = reinterpret_cast<u64>(ap_trampoline_start);
+    const u64 tramp_end = reinterpret_cast<u64>(ap_trampoline_end);
+    const u64 tramp_len = tramp_end >= tramp_start ? tramp_end - tramp_start : 0;
+    if (tramp_len == 0 || tramp_len > 0x1000)
+    {
+        SmpS3FinishResume(g_s3_state);
+        return 0;
+    }
+
+    // Re-expose physical 0x8000 in the isolated boot_pml4[0] identity table
+    // for the duration of INIT-SIPI-SIPI so waking APs can enable paging and
+    // publish OFF_CAPTURED_TOKEN.
+    SetApTrampolineLowMapping(true);
+
+    auto* dst = static_cast<u8*>(TrampVirt());
+    for (u64 i = 0; i < tramp_len; ++i)
+    {
+        dst[i] = ap_trampoline_start[i];
+    }
+    TrampU64At(kOffPml4) = mm::BootPml4Phys() & ~0xFFFULL;
+    TrampU64At(kOffEntry) = reinterpret_cast<u64>(&ApEntryFromTrampoline);
+
+    u32 resumed = 0;
+    const u32 limit = g_cpu_id_limit < acpi::kMaxCpus ? g_cpu_id_limit : static_cast<u32>(acpi::kMaxCpus);
+    for (u32 cpu_id = 1; cpu_id < limit; ++cpu_id)
+    {
+        if ((parked_mask & (1u << cpu_id)) == 0)
+        {
+            continue;
+        }
+        cpu::PerCpu* ap_pcpu = g_ap_percpus[cpu_id];
+        const u64 stack_top = g_ap_bootstrap_stack_tops[cpu_id];
+        if (ap_pcpu == nullptr || stack_top == 0)
+        {
+            continue;
+        }
+
+        __atomic_store_n(&g_ap_s3_park_requested[cpu_id], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ap_s3_parked[cpu_id], 0ULL, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_pcpu->tlb_ipi_ready, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_pcpu->online, false, __ATOMIC_RELEASE);
+        __atomic_store_n(&ap_pcpu->scheduler_ready, false, __ATOMIC_RELEASE);
+        if (g_ap_gdt_bundles[cpu_id] != nullptr && g_ap_gdt_bundles[cpu_id]->gdt != nullptr)
+        {
+            g_ap_gdt_bundles[cpu_id]->gdt[3] &= ~(1ULL << 41);
+        }
+
+        const u32 attempt_token = MakeApAttemptToken(g_ap_attempt_generation++, cpu_id);
+        TrampU64At(kOffStack) = stack_top;
+        TrampU32At(kOffCpuId) = cpu_id;
+        TrampU32At(kOffAttemptToken) = attempt_token;
+        __atomic_store_n(&g_ap_admission[cpu_id], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&TrampU32At(kOffCapturedToken), 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&TrampU32At(kOffParkedToken), 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&TrampU32At(kOffReadyToken), 0u, __ATOMIC_RELEASE);
+
+        SmpSendIpi(ap_pcpu->lapic_id, kIcrDeliveryInit | kIcrLevelAssert);
+        Delay10msApproximate();
+
+        const u32 sipi = kIcrDeliveryStartup | (kTrampolinePhys >> 12);
+        SmpSendIpi(ap_pcpu->lapic_id, sipi);
+
+        constexpr u64 kCaptureTimeoutTicks = 20; // 200 ms
+        bool captured = WaitForApToken(kOffCapturedToken, attempt_token, kCaptureTimeoutTicks);
+        if (!captured)
+        {
+            SmpSendIpi(ap_pcpu->lapic_id, sipi);
+            captured = WaitForApToken(kOffCapturedToken, attempt_token, kCaptureTimeoutTicks);
+            if (!captured)
+            {
+                __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateReject), __ATOMIC_RELEASE);
+                core::LogWithValue(core::LogLevel::Error, "arch/smp",
+                                   "S3 AP resume failed capture; aborting remaining APs",
+                                   static_cast<u64>(ap_pcpu->lapic_id));
+                break;
+            }
+        }
+
+        __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateInitialize), __ATOMIC_RELEASE);
+        constexpr u64 kInitializeTimeoutTicks = 500; // 5 s
+        const ApReadyResult ready = WaitForApReady(attempt_token, kInitializeTimeoutTicks);
+        if (ready != ApReadyResult::Ready)
+        {
+            __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateReject), __ATOMIC_RELEASE);
+            core::LogWithValue(core::LogLevel::Error, "arch/smp", "S3 AP resume CPUHP init failed/timed out",
+                               static_cast<u64>(ap_pcpu->lapic_id));
+            constexpr u64 kParkTimeoutTicks = 500;
+            (void)WaitForApToken(kOffParkedToken, attempt_token, kParkTimeoutTicks);
+            break;
+        }
+
+        // Release AP into SchedEnterOnAp FIRST and wait until its idle task,
+        // LAPIC timer, and TLB shootdown domain are armed (`scheduler_ready`)
+        // before flipping `online = true`. Flipping `online` beforehand opens
+        // a circular deadlock where a timer IRQ migrates the BSP boot task
+        // onto an AP still spinning for `kApGateRun`.
+        __atomic_store_n(&g_ap_admission[cpu_id], ApGateValue(attempt_token, kApGateRun), __ATOMIC_RELEASE);
+        constexpr u64 kSchedReadyTimeoutTicks = 500;
+        const u64 ready_start = TimerTicks();
+        while (!__atomic_load_n(&ap_pcpu->scheduler_ready, __ATOMIC_ACQUIRE) &&
+               TimerTicks() - ready_start < kSchedReadyTimeoutTicks)
+        {
+            asm volatile("pause" ::: "memory");
+        }
+        const bool sched_ready = __atomic_load_n(&ap_pcpu->scheduler_ready, __ATOMIC_ACQUIRE);
+        if (!SmpS3FinalizeApResume(g_s3_state, cpu_id, sched_ready))
+        {
+            core::LogWithValue(core::LogLevel::Error, "arch/smp",
+                               "S3 AP resume timed out waiting for scheduler_ready; leaving AP offline",
+                               static_cast<u64>(ap_pcpu->lapic_id));
+            continue;
+        }
+        ++g_cpus_online;
+        ++resumed;
+        __atomic_store_n(&ap_pcpu->online, true, __ATOMIC_RELEASE);
+    }
+
+    // Re-lock the low identity map to S3-wake-only (0x9000 RO+X).
+    SetApTrampolineLowMapping(false);
+
+    const u32 expected = g_s3_state.saved_parked_count;
+    SmpS3FinishResume(g_s3_state);
+    {
+        arch::SerialLineGuard guard;
+        SerialWrite("[smp/s3] resumed APs=");
+        SerialWriteHex(resumed);
+        SerialWrite("/");
+        SerialWriteHex(expected);
+        SerialWrite(" online=");
+        SerialWriteHex(g_cpus_online);
+        SerialWrite("\n");
+    }
+    return resumed;
 }
 
 } // namespace duetos::arch

@@ -197,6 +197,20 @@ bool Alive(TcbId id);
 /// State accessor (diagnostics + readiness probes at the socket layer).
 State GetState(TcbId id);
 
+/// Number of live ESTABLISHED children currently queued in a listening
+/// TCB's accept backlog ring. Returns 0 on invalid/non-listener TCBs.
+u32 BacklogCount(TcbId listener);
+
+/// Number of in-order bytes currently buffered in the TCB's receive ring
+/// ready to be consumed by RecvNonblocking without blocking. Returns 0 on
+/// invalid or listening TCBs.
+u32 RecvPendingBytes(TcbId id);
+
+/// Free byte capacity in the TCB's send buffer when the connection can
+/// accept outbound bytes (Established/CloseWait and !tx_closed). Returns 0
+/// on invalid, listening, closed, or full TCBs.
+u32 SendFreeBytes(TcbId id);
+
 /// Has the peer's FIN been seen + ACK'd? True once we transition out
 /// of ESTABLISHED via the peer-FIN path. Used by the socket layer to
 /// report orderly EOF after the RX buffer is drained.

@@ -20,6 +20,11 @@ namespace duetos::core
 struct Process;
 }
 
+namespace duetos::ipc
+{
+struct IocpPort;
+}
+
 namespace duetos::subsystems::win32
 {
 
@@ -29,6 +34,15 @@ namespace duetos::subsystems::win32
 /// drop the detached table reference. Shared by `SysIocpClose` and
 /// `DoFileClose` so both close paths honour duplicated-handle ref-counting.
 bool CloseIocpHandleForProcess(core::Process* proc, u64 handle);
+
+/// Resolve, type-check, and retain a reference to an `ipc::IocpPort` owned by
+/// `proc`'s handle table. Caller MUST pair a non-null return with
+/// `ipc::KObjectRelease(&port->base)`. Used by socket->IOCP association.
+ipc::IocpPort* RetainIocpPortForProcess(core::Process* proc, u64 handle, u64 required_rights);
+
+/// Adjust `port->association_count` under `port->inner` (clamped at 0 on
+/// decrement). Safe to call from task context while holding a ref on `port`.
+void IocpAdjustAssociationCount(ipc::IocpPort* port, i32 delta);
 
 i64 SysIocpCreate();
 i64 SysIocpSet(u64 handle, u64 completion_key, u64 apc_context, u64 status, u64 information);

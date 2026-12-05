@@ -107,4 +107,9 @@ AcpiWakeContext& AcpiWakeContextGet();
 /// `[acpi-wake-selftest] PASS` line. Touches no hardware.
 void AcpiWakeSelfTest();
 
+/// Record SMP AP park/resume telemetry for the most recent S3 cycle.
+void AcpiWakeRecordSmpCycle(u32 parked_aps, u32 resumed_aps);
+u32 AcpiWakeLastParkedAps();
+u32 AcpiWakeLastResumedAps();
+
 } // namespace duetos::arch

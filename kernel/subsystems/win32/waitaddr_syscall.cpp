@@ -1,8 +1,11 @@
 #include "subsystems/win32/waitaddr_syscall.h"
 
 #include "arch/x86_64/traps.h"
+#include "mm/address_space.h"
 #include "mm/paging.h"
+#include "proc/process.h"
 #include "sched/sched.h"
+#include "subsystems/win32/sock_iocp.h"
 
 namespace duetos::subsystems::win32
 {
@@ -12,14 +15,13 @@ namespace
 
 constexpr u64 kInfiniteMs = 0xFFFFFFFFu;
 constexpr u64 kMsPerTick = 10; // scheduler 100 Hz, mirrors event_syscall
-constexpr u32 kBuckets = 256;  // power of two; wide enough that distinct
-                               // addresses rarely share a queue
+constexpr u32 kBuckets = kWaitAddrBuckets;
 
-// Address-hashed wait queues. Zero-init = empty (WaitQueue needs no
-// explicit init). A bucket collision means an unrelated waiter may
-// be woken; it re-checks its own word and re-waits, so correctness
-// holds — only a lost wakeup would be a bug, and waking the whole
-// bucket on every wake prevents that.
+// Key-hashed wait queues. Zero-init = empty (WaitQueue needs no explicit
+// init). A bucket collision means an unrelated waiter may be woken; it
+// re-checks its own word and re-waits, so correctness holds — only a lost
+// wakeup would be a bug, and waking the whole bucket on every wake prevents
+// that.
 constinit sched::WaitQueue g_futex_bucket[kBuckets] = {};
 // Stable publication sequence for each bucket. A waker advances it before
 // touching the scheduler queue; a waiter samples it before reading the user
@@ -46,12 +48,29 @@ void PublishBucketEvent(u32 bucket)
     }
 }
 
-u32 BucketOf(u64 va)
+mm::AddressSpace* ActiveUserAddressSpace()
 {
-    // Mix a couple of address bits; futex words are usually 4/8-byte
-    // aligned so the low bits are poor entropy on their own.
-    const u64 h = (va >> 3) ^ (va >> 11) ^ (va >> 19);
-    return static_cast<u32>(h & (kBuckets - 1));
+    mm::AddressSpace* as = mm::AddressSpaceCurrent();
+    if (as != nullptr)
+    {
+        return as;
+    }
+    core::Process* proc = core::CurrentProcess();
+    return (proc != nullptr) ? proc->as : nullptr;
+}
+
+// Resolve the WaitAddrKey for `user_va` in the active address space. Acquires
+// `as->regions_lock` strictly inside `AddressSpaceLookupUserFutexPage` and
+// drops it before returning — NEVER held across `CopyFromUser` or scheduling.
+WaitAddrKey ResolveWaitAddrKey(mm::AddressSpace* as, u64 user_va, bool* out_present)
+{
+    const u64 as_id = (as != nullptr) ? static_cast<u64>(as->pml4_phys) : 0;
+    const mm::UserPageFutexInfo info = mm::AddressSpaceLookupUserFutexPage(as, user_va);
+    if (out_present != nullptr)
+    {
+        *out_present = info.present;
+    }
+    return DeriveWaitAddrKey(info.present, info.is_borrowed, static_cast<u64>(info.phys_frame), as_id, user_va);
 }
 
 u64 SizeMask(u64 size)
@@ -85,8 +104,12 @@ void DoWaitOnAddress(arch::TrapFrame* frame)
     }
 
     const u64 mask = SizeMask(size);
-    const u32 bucket = BucketOf(user_va);
-    const u64 observed_sequence = SequenceSnapshot(bucket);
+    mm::AddressSpace* as = ActiveUserAddressSpace();
+
+    bool resolved_present = false;
+    WaitAddrKey key = ResolveWaitAddrKey(as, user_va, &resolved_present);
+    u32 bucket = WaitAddrBucketOf(key);
+    u64 observed_sequence = SequenceSnapshot(bucket);
 
     // Snapshot before probing the hostile word. Wake publication and the
     // scheduler's sequence-recheck/enqueue transaction close both sides of
@@ -98,6 +121,27 @@ void DoWaitOnAddress(arch::TrapFrame* frame)
         frame->rax = 1;
         return;
     }
+
+    // If the page was not present prior to CopyFromUser (e.g. demand-mapped on
+    // fault during the read), re-resolve the key and re-sample sequence + word
+    // so we park on the true backing bucket.
+    if (!resolved_present)
+    {
+        bool now_present = false;
+        const WaitAddrKey refreshed_key = ResolveWaitAddrKey(as, user_va, &now_present);
+        if (now_present && refreshed_key != key)
+        {
+            key = refreshed_key;
+            bucket = WaitAddrBucketOf(key);
+            observed_sequence = SequenceSnapshot(bucket);
+            if (!mm::CopyFromUser(&cur, reinterpret_cast<const void*>(user_va), size))
+            {
+                frame->rax = 1;
+                return;
+            }
+        }
+    }
+
     if ((cur & mask) != (expected & mask))
     {
         // Value already differs — Win32 WaitOnAddress returns
@@ -159,7 +203,9 @@ void DoWakeByAddress(arch::TrapFrame* frame)
         frame->rax = 0;
         return;
     }
-    const u32 bucket = BucketOf(user_va);
+    mm::AddressSpace* as = ActiveUserAddressSpace();
+    const WaitAddrKey key = ResolveWaitAddrKey(as, user_va, nullptr);
+    const u32 bucket = WaitAddrBucketOf(key);
     PublishBucketEvent(bucket);
     // Wake the whole bucket regardless of single/all. Single is
     // best-effort: with a bucket shared by a colliding address,

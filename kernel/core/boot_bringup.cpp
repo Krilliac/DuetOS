@@ -19,6 +19,7 @@
 #include "util/unicode.h"
 #include "util/vt_parser.h"
 #include "acpi/acpi.h"
+#include "acpi/slit.h"
 #include "acpi/acpi_power.h"
 #include "acpi/acpi_sci.h"
 #include "acpi/aml.h"
@@ -1560,6 +1561,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSleepPrepSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::arch::AcpiWakeSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiMadtX2ApicSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::acpi::slit::SlitSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::acpi::AcpiSciSelfTest());
 
     // VT-d DMAR discovery + parse. Reads the ACPI DMAR table (when
@@ -1614,6 +1616,7 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
     duetos::drivers::iommu::IommuInit();
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::vtd_paging::VtdPagingSelfTest());
     DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::drivers::iommu::VtdFaultIrqSelfTest());
 
     // Vendor-neutral IOMMU enable. Routes through
     // drivers/iommu/iommu.cpp which picks Intel vs AMD based on

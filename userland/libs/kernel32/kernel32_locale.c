@@ -1,7 +1,14 @@
+#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
 #include "kernel32_console_vt.h" /* screen-buffer mirror VT tracker */
 #include "kernel32_internal.h"
 #include "kernel32_nls_format.h" /* nls_locale_number (LOCALE_RETURN_NUMBER) */
+#else
+typedef unsigned int DWORD;
+typedef int BOOL;
+typedef unsigned short wchar_t16;
+#endif
 
+#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
 /* ------------------------------------------------------------------
  * Locale APIs — fixed en-US (LCID 0x0409). DuetOS has no real
  * locale tables yet; these return canned strings keyed off the
@@ -545,6 +552,7 @@ __declspec(dllexport) unsigned short DeleteAtom(unsigned short atom)
 {
     return GlobalDeleteAtom(atom);
 }
+#endif /* !DUETOS_LOCALE_DST_IMPL_ONLY */
 
 /* GetTimeZoneInformation — return UTC-0 with no DST. */
 typedef struct
@@ -560,7 +568,7 @@ typedef struct
     long DaylightBias;
 } DUETOS_TZ_INFORMATION;
 
-__declspec(dllexport) DWORD GetTimeZoneInformation(DUETOS_TZ_INFORMATION* tzi)
+static DWORD tz_get_time_zone_information_core(DUETOS_TZ_INFORMATION* tzi)
 {
     if (tzi == (DUETOS_TZ_INFORMATION*)0)
         return 0xFFFFFFFFUL;
@@ -573,6 +581,11 @@ __declspec(dllexport) DWORD GetTimeZoneInformation(DUETOS_TZ_INFORMATION* tzi)
     return 1;
 }
 
+#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
+__declspec(dllexport) DWORD GetTimeZoneInformation(DUETOS_TZ_INFORMATION* tzi)
+{
+    return tz_get_time_zone_information_core(tzi);
+}
 typedef struct
 {
     short cols, rows;
@@ -849,64 +862,259 @@ __declspec(dllexport) BOOL FillConsoleOutputCharacterW(HANDLE h, wchar_t16 ch, D
 
 /* GetNumberOfConsoleInputEvents moved to kernel32_console.c, which
  * owns the INPUT_RECORD queue it reports on. */
+#endif /* !DUETOS_LOCALE_DST_IMPL_ONLY */
 
 /* ------------------------------------------------------------------
- * Local-time conversion
+ * Local-time conversion & DST transition evaluation
  *
- * Both entry points below are exact arithmetic over whatever
- * TIME_ZONE_INFORMATION they are handed. The only thing DuetOS
- * cannot supply is a zoneinfo database, so the *current* zone
- * (GetTimeZoneInformation, above) is UTC with a zero bias — a
- * caller that passes its own TIME_ZONE_INFORMATION gets a correct
- * conversion for that zone's standard time.
+ * Both entry points below are exact Gregorian + Windows TIME_ZONE_INFORMATION
+ * arithmetic over whatever zone descriptor they are handed, including full
+ * DaylightDate / StandardDate transition evaluation (both recurring
+ * wYear == 0 nth-weekday-of-month where wDay == 5 means last occurrence,
+ * and fixed-year wYear != 0 transitions) for Northern and Southern hemispheres.
  * ------------------------------------------------------------------ */
 
-/* Win32 SYSTEMTIME. Layout must match kernel32_io.c's copy —
- * FileTimeToSystemTime / SystemTimeToFileTime are the workhorses
- * this slice composes with. */
+/* Win32 SYSTEMTIME. Layout must match kernel32_io.c's copy. */
 typedef struct
 {
     unsigned short y, m, dow, d, h, min, s, ms;
 } DUETOS_SYSTEMTIME_TZ;
 
+#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
 __declspec(dllexport) BOOL SystemTimeToFileTime(const DUETOS_SYSTEMTIME_TZ* st, void* ft);
 __declspec(dllexport) BOOL FileTimeToSystemTime(const void* ft, DUETOS_SYSTEMTIME_TZ* st);
+#endif
+
+static int tz_is_leap(int y)
+{
+    return ((y % 4 == 0) && (y % 100 != 0)) || (y % 400 == 0);
+}
+
+static int tz_days_in_month(int y, int m)
+{
+    static const int dom[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if (m < 1 || m > 12)
+        return 0;
+    if (m == 2 && tz_is_leap(y))
+        return 29;
+    return dom[m - 1];
+}
+
+static long long tz_leaps_before_year(int y)
+{
+    const long long n = (long long)y;
+    return (n / 4LL) - (n / 100LL) + (n / 400LL);
+}
+
+/* Exact days from 1601-01-01 (Monday) to (y, m, d). */
+static long long tz_days_since_1601(int y, int m, int d)
+{
+    static const int cum_normal[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    static const int cum_leap[12] = {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335};
+    long long days = (long long)(y - 1601) * 365LL + (tz_leaps_before_year(y - 1) - tz_leaps_before_year(1600));
+    days += tz_is_leap(y) ? cum_leap[m - 1] : cum_normal[m - 1];
+    days += (long long)(d - 1);
+    return days;
+}
+
+static int tz_st_to_ticks(const DUETOS_SYSTEMTIME_TZ* st, long long* out_ticks)
+{
+    if (st == (const DUETOS_SYSTEMTIME_TZ*)0 || out_ticks == (long long*)0)
+        return 0;
+    const int y = (int)st->y;
+    const int m = (int)st->m;
+    const int d = (int)st->d;
+    if (y < 1601 || y > 30828 || m < 1 || m > 12)
+        return 0;
+    const int dim = tz_days_in_month(y, m);
+    if (d < 1 || d > dim)
+        return 0;
+    if (st->h >= 24 || st->min >= 60 || st->s >= 60 || st->ms >= 1000)
+        return 0;
+    const long long days = tz_days_since_1601(y, m, d);
+    const long long secs = days * 86400LL + (long long)st->h * 3600LL + (long long)st->min * 60LL + (long long)st->s;
+    *out_ticks = secs * 10000000LL + (long long)st->ms * 10000LL;
+    return 1;
+}
+
+static int tz_ticks_to_st(long long ticks, DUETOS_SYSTEMTIME_TZ* st)
+{
+    if (st == (DUETOS_SYSTEMTIME_TZ*)0 || ticks < 0)
+        return 0;
+    const long long secs = ticks / 10000000LL;
+    const int ms = (int)((ticks / 10000LL) % 1000LL);
+    const long long total_days = secs / 86400LL;
+    const int sod = (int)(secs % 86400LL);
+    st->h = (unsigned short)(sod / 3600);
+    st->min = (unsigned short)((sod % 3600) / 60);
+    st->s = (unsigned short)(sod % 60);
+    st->ms = (unsigned short)ms;
+    /* 1601-01-01 was Monday (dow == 1). */
+    st->dow = (unsigned short)((total_days + 1LL) % 7LL);
+
+    /* Fast Gregorian decomposition from 1601-01-01 (400/100/4/1 cycles). */
+    long long rem = total_days;
+    const long long c400 = rem / 146097LL;
+    rem %= 146097LL;
+    long long c100 = rem / 36524LL;
+    if (c100 == 4LL)
+        c100 = 3LL;
+    rem -= c100 * 36524LL;
+    const long long c4 = rem / 1461LL;
+    rem %= 1461LL;
+    long long c1 = rem / 365LL;
+    if (c1 == 4LL)
+        c1 = 3LL;
+    rem -= c1 * 365LL;
+
+    const int y = (int)(1601LL + c400 * 400LL + c100 * 100LL + c4 * 4LL + c1);
+    if (y > 30828)
+        return 0;
+    int m = 1;
+    while (m < 12)
+    {
+        const int dim = tz_days_in_month(y, m);
+        if (rem < (long long)dim)
+            break;
+        rem -= (long long)dim;
+        ++m;
+    }
+    st->y = (unsigned short)y;
+    st->m = (unsigned short)m;
+    st->d = (unsigned short)(rem + 1LL);
+    return 1;
+}
+
+/* Resolve a Windows TIME_ZONE_INFORMATION transition spec (DaylightDate or
+ * StandardDate) to local wall-clock 100-ns FILETIME ticks for `target_year`.
+ * Supports both fixed-year (y != 0) and recurring (y == 0, dow = 0..6,
+ * d = 1..4 for 1st..4th occurrence, d = 5 for last occurrence in month). */
+static int tz_resolve_transition_ticks(int target_year, unsigned short y, unsigned short m, unsigned short dow,
+                                       unsigned short d, unsigned short h, unsigned short min, unsigned short s,
+                                       unsigned short ms, long long* out_local_ticks)
+{
+    if (m < 1 || m > 12 || h >= 24 || min >= 60 || s >= 60 || ms >= 1000)
+        return 0;
+    DUETOS_SYSTEMTIME_TZ st;
+    if (y != 0)
+    {
+        st.y = y;
+        st.m = m;
+        st.dow = 0;
+        st.d = d;
+        st.h = h;
+        st.min = min;
+        st.s = s;
+        st.ms = ms;
+        return tz_st_to_ticks(&st, out_local_ticks);
+    }
+    if (target_year < 1601 || target_year > 30828 || dow > 6 || d < 1 || d > 5)
+        return 0;
+    const int dim = tz_days_in_month(target_year, (int)m);
+    const int first_dow = (int)((tz_days_since_1601(target_year, (int)m, 1) + 1LL) % 7LL);
+    int day = 1 + (((int)dow - first_dow + 7) % 7);
+    if (d == 5)
+    {
+        while (day + 7 <= dim)
+            day += 7;
+    }
+    else
+    {
+        day += ((int)d - 1) * 7;
+        if (day > dim)
+            day -= 7;
+    }
+    st.y = (unsigned short)target_year;
+    st.m = m;
+    st.dow = dow;
+    st.d = (unsigned short)day;
+    st.h = h;
+    st.min = min;
+    st.s = s;
+    st.ms = ms;
+    return tz_st_to_ticks(&st, out_local_ticks);
+}
+
+/* Return 1 iff `utc_ticks` falls inside the DST interval of `tzi` for `year`.
+ * Per Win32 TIME_ZONE_INFORMATION:
+ *   - DaylightDate is expressed in standard local time (UTC = local + Bias + StandardBias).
+ *   - StandardDate is expressed in daylight local time (UTC = local + Bias + DaylightBias).
+ * Handles both Northern (dst_start < std_start) and Southern (std_start < dst_start)
+ * hemispheres as well as fixed-year transitions. */
+static int tz_is_dst_utc_for_year(const DUETOS_TZ_INFORMATION* tzi, int year, long long utc_ticks)
+{
+    if (tzi->StandardDateM == 0 || tzi->DaylightDateM == 0)
+        return 0;
+    long long local_dst_ticks = 0;
+    long long local_std_ticks = 0;
+    if (!tz_resolve_transition_ticks(year, tzi->DaylightDateY, tzi->DaylightDateM, tzi->DaylightDateDayOfWeek,
+                                     tzi->DaylightDateDay, tzi->DaylightDateH, tzi->DaylightDateMin, tzi->DaylightDateS,
+                                     tzi->DaylightDateMs, &local_dst_ticks))
+        return 0;
+    if (!tz_resolve_transition_ticks(year, tzi->StandardDateY, tzi->StandardDateM, tzi->StandardDateDayOfWeek,
+                                     tzi->StandardDateDay, tzi->StandardDateH, tzi->StandardDateMin, tzi->StandardDateS,
+                                     tzi->StandardDateMs, &local_std_ticks))
+        return 0;
+
+    const long long std_bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
+    const long long dst_bias_100ns = ((long long)tzi->Bias + (long long)tzi->DaylightBias) * 60LL * 10000000LL;
+    const long long dst_start_utc = local_dst_ticks + std_bias_100ns;
+    const long long std_start_utc = local_std_ticks + dst_bias_100ns;
+
+    if (dst_start_utc < std_start_utc)
+        return (utc_ticks >= dst_start_utc && utc_ticks < std_start_utc) ? 1 : 0;
+    if (std_start_utc < dst_start_utc)
+        return (utc_ticks < std_start_utc || utc_ticks >= dst_start_utc) ? 1 : 0;
+    return 0;
+}
 
 /* FileTimeToLocalFileTime — UTC FILETIME to local FILETIME.
  * Win32 subtracts the active zone's bias (which is expressed as
  * "UTC = local + Bias" minutes, so local = UTC - Bias). */
-__declspec(dllexport) BOOL FileTimeToLocalFileTime(const void* utc, void* local)
+static BOOL tz_filetime_to_local_core(const void* utc, void* local)
 {
     if (utc == (const void*)0 || local == (void*)0)
         return 0;
     DUETOS_TZ_INFORMATION tzi;
-    if (GetTimeZoneInformation(&tzi) == 0xFFFFFFFFUL)
+    if (tz_get_time_zone_information_core(&tzi) == 0xFFFFFFFFUL)
         return 0;
-    const long long bias_100ns = (long long)tzi.Bias * 60LL * 10000000LL;
-    *(long long*)local = *(const long long*)utc - bias_100ns;
+    const long long utc_ticks = *(const long long*)utc;
+    long long bias_min = (long long)tzi.Bias + (long long)tzi.StandardBias;
+    DUETOS_SYSTEMTIME_TZ st;
+    if (tzi.StandardDateM != 0 && tzi.DaylightDateM != 0 && tz_ticks_to_st(utc_ticks, &st) &&
+        tz_is_dst_utc_for_year(&tzi, (int)st.y, utc_ticks))
+        bias_min = (long long)tzi.Bias + (long long)tzi.DaylightBias;
+    const long long bias_100ns = bias_min * 60LL * 10000000LL;
+    *(long long*)local = utc_ticks - bias_100ns;
     return 1;
 }
 
-__declspec(dllexport) BOOL LocalFileTimeToFileTime(const void* local, void* utc)
+static BOOL tz_local_to_filetime_core(const void* local, void* utc)
 {
     if (local == (const void*)0 || utc == (void*)0)
         return 0;
     DUETOS_TZ_INFORMATION tzi;
-    if (GetTimeZoneInformation(&tzi) == 0xFFFFFFFFUL)
+    if (tz_get_time_zone_information_core(&tzi) == 0xFFFFFFFFUL)
         return 0;
-    const long long bias_100ns = (long long)tzi.Bias * 60LL * 10000000LL;
-    *(long long*)utc = *(const long long*)local + bias_100ns;
+    const long long local_ticks = *(const long long*)local;
+    const long long std_bias_100ns = ((long long)tzi.Bias + (long long)tzi.StandardBias) * 60LL * 10000000LL;
+    const long long dst_bias_100ns = ((long long)tzi.Bias + (long long)tzi.DaylightBias) * 60LL * 10000000LL;
+    long long out_ticks = local_ticks + std_bias_100ns;
+    DUETOS_SYSTEMTIME_TZ st;
+    if (tzi.StandardDateM != 0 && tzi.DaylightDateM != 0 && tz_ticks_to_st(local_ticks, &st) &&
+        tz_is_dst_utc_for_year(&tzi, (int)st.y, local_ticks + std_bias_100ns) &&
+        tz_is_dst_utc_for_year(&tzi, (int)st.y, local_ticks + dst_bias_100ns))
+        out_ticks = local_ticks + dst_bias_100ns;
+    *(long long*)utc = out_ticks;
     return 1;
 }
 
 /* SystemTimeToTzSpecificLocalTime — UTC SYSTEMTIME to the local
- * SYSTEMTIME of `tzi` (NULL = the active zone). Bias and
- * StandardBias are applied exactly. */
-// GAP: DaylightDate/StandardDate transition rules are not evaluated, so
-// DaylightBias never applies and the result is always the zone's standard
-// time — revisit when a zoneinfo database and a DST-aware clock land.
-__declspec(dllexport) BOOL SystemTimeToTzSpecificLocalTime(const DUETOS_TZ_INFORMATION* tzi,
-                                                           const DUETOS_SYSTEMTIME_TZ* utc, DUETOS_SYSTEMTIME_TZ* local)
+ * SYSTEMTIME of `tzi` (NULL = the active zone), evaluating
+ * DaylightDate/StandardDate transition rules and applying DaylightBias
+ * whenever DST is in effect. */
+static BOOL tz_system_to_local_core(const DUETOS_TZ_INFORMATION* tzi, const DUETOS_SYSTEMTIME_TZ* utc,
+                                    DUETOS_SYSTEMTIME_TZ* local)
 {
     if (utc == (const DUETOS_SYSTEMTIME_TZ*)0 || local == (DUETOS_SYSTEMTIME_TZ*)0)
         return 0;
@@ -914,43 +1122,91 @@ __declspec(dllexport) BOOL SystemTimeToTzSpecificLocalTime(const DUETOS_TZ_INFOR
     DUETOS_TZ_INFORMATION active;
     if (tzi == (const DUETOS_TZ_INFORMATION*)0)
     {
-        if (GetTimeZoneInformation(&active) == 0xFFFFFFFFUL)
+        if (tz_get_time_zone_information_core(&active) == 0xFFFFFFFFUL)
             return 0;
         tzi = &active;
     }
 
-    long long ticks = 0;
-    if (!SystemTimeToFileTime(utc, &ticks))
+    long long utc_ticks = 0;
+    if (!tz_st_to_ticks(utc, &utc_ticks))
         return 0;
-    const long long bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
-    ticks -= bias_100ns;
-    if (ticks < 0)
+
+    const long long std_bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
+    const long long dst_bias_100ns = ((long long)tzi->Bias + (long long)tzi->DaylightBias) * 60LL * 10000000LL;
+    const long long std_local_ticks = utc_ticks - std_bias_100ns;
+
+    int eval_year = (int)utc->y;
+    DUETOS_SYSTEMTIME_TZ std_st;
+    if (std_local_ticks >= 0 && tz_ticks_to_st(std_local_ticks, &std_st))
+        eval_year = (int)std_st.y;
+
+    long long local_ticks = std_local_ticks;
+    if (tz_is_dst_utc_for_year(tzi, eval_year, utc_ticks))
+        local_ticks = utc_ticks - dst_bias_100ns;
+
+    if (local_ticks < 0)
         return 0;
-    return FileTimeToSystemTime(&ticks, local);
+    return tz_ticks_to_st(local_ticks, local);
 }
 
-__declspec(dllexport) BOOL TzSpecificLocalTimeToSystemTime(const DUETOS_TZ_INFORMATION* tzi,
-                                                           const DUETOS_SYSTEMTIME_TZ* local, DUETOS_SYSTEMTIME_TZ* utc)
+/* TzSpecificLocalTimeToSystemTime — local SYSTEMTIME of `tzi` to UTC
+ * SYSTEMTIME. Applies DaylightBias when `local` unambiguously lies in DST;
+ * ambiguous fall-back times and nonexistent spring-forward gap times use
+ * StandardBias, matching Windows semantics. */
+static BOOL tz_local_to_system_core(const DUETOS_TZ_INFORMATION* tzi, const DUETOS_SYSTEMTIME_TZ* local,
+                                    DUETOS_SYSTEMTIME_TZ* utc)
 {
     if (local == (const DUETOS_SYSTEMTIME_TZ*)0 || utc == (DUETOS_SYSTEMTIME_TZ*)0)
         return 0;
     DUETOS_TZ_INFORMATION active;
     if (tzi == (const DUETOS_TZ_INFORMATION*)0)
     {
-        if (GetTimeZoneInformation(&active) == 0xFFFFFFFFUL)
+        if (tz_get_time_zone_information_core(&active) == 0xFFFFFFFFUL)
             return 0;
         tzi = &active;
     }
-    long long ticks = 0;
-    if (!SystemTimeToFileTime(local, &ticks))
+    long long local_ticks = 0;
+    if (!tz_st_to_ticks(local, &local_ticks))
         return 0;
-    const long long bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
-    ticks += bias_100ns;
-    if (ticks < 0)
+
+    const long long std_bias_100ns = ((long long)tzi->Bias + (long long)tzi->StandardBias) * 60LL * 10000000LL;
+    const long long dst_bias_100ns = ((long long)tzi->Bias + (long long)tzi->DaylightBias) * 60LL * 10000000LL;
+    const long long utc_if_std = local_ticks + std_bias_100ns;
+    const long long utc_if_dst = local_ticks + dst_bias_100ns;
+
+    long long utc_ticks = utc_if_std;
+    if (tzi->StandardDateM != 0 && tzi->DaylightDateM != 0 && tz_is_dst_utc_for_year(tzi, (int)local->y, utc_if_std) &&
+        tz_is_dst_utc_for_year(tzi, (int)local->y, utc_if_dst))
+    {
+        utc_ticks = utc_if_dst;
+    }
+    if (utc_ticks < 0)
         return 0;
-    return FileTimeToSystemTime(&ticks, utc);
+    return tz_ticks_to_st(utc_ticks, utc);
 }
 
+#ifndef DUETOS_LOCALE_DST_IMPL_ONLY
+__declspec(dllexport) BOOL FileTimeToLocalFileTime(const void* utc, void* local)
+{
+    return tz_filetime_to_local_core(utc, local);
+}
+
+__declspec(dllexport) BOOL LocalFileTimeToFileTime(const void* local, void* utc)
+{
+    return tz_local_to_filetime_core(local, utc);
+}
+
+__declspec(dllexport) BOOL SystemTimeToTzSpecificLocalTime(const DUETOS_TZ_INFORMATION* tzi,
+                                                           const DUETOS_SYSTEMTIME_TZ* utc, DUETOS_SYSTEMTIME_TZ* local)
+{
+    return tz_system_to_local_core(tzi, utc, local);
+}
+
+__declspec(dllexport) BOOL TzSpecificLocalTimeToSystemTime(const DUETOS_TZ_INFORMATION* tzi,
+                                                           const DUETOS_SYSTEMTIME_TZ* local, DUETOS_SYSTEMTIME_TZ* utc)
+{
+    return tz_local_to_system_core(tzi, local, utc);
+}
 /* ------------------------------------------------------------------
  * Ordinal comparison + locale-name mapping
  * ------------------------------------------------------------------ */
@@ -1237,3 +1493,4 @@ __declspec(dllexport) BOOL GetProductInfo(DWORD dwOSMajor, DWORD dwOSMinor, DWOR
     *pdwReturnedProductType = 0x00000030; /* PRODUCT_PROFESSIONAL */
     return 1;
 }
+#endif /* !DUETOS_LOCALE_DST_IMPL_ONLY */

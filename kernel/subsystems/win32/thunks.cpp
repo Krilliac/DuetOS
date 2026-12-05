@@ -497,12 +497,20 @@ constexpr u32 kOffGetInitialEnv = 0x1343;     // 6 bytes — narrow env block (v
 constexpr u32 kOffMemcpyS = 0x134F; // 66 bytes — memcpy_s / memmove_s (overlap-safe, bounded)
 constexpr u32 kOffWcscpyS = 0x1391; // 63 bytes — wcscpy_s (bounded wide copy)
 
+// === case-insensitive + bounded Win32 string comparators ====
+// Real ASCII case-folding x86-64 stubs replacing the old kOffStrcmp /
+// kOffLstrcmpW substitutions. Volatile registers only, NULL-safe.
+constexpr u32 kOffStricmp = 0x13D0;  // 82 bytes — _stricmp / StrCmpIA / lstrcmpiA
+constexpr u32 kOffStrnicmp = 0x1422; // 91 bytes — _strnicmp / StrCmpNIA (honors r8 bound)
+constexpr u32 kOffWcsicmp = 0x147D;  // 84 bytes — _wcsicmp / StrCmpIW / lstrcmpiW (UTF-16LE)
+constexpr u32 kOffWcsnicmp = 0x14D1; // 93 bytes — _wcsnicmp / StrCmpNIW (UTF-16LE, honors r8 bound)
+
 constexpr u8 kThunksBytes[] = {
 #include "subsystems/win32/thunks_bytecode.inc"
 };
 
 static_assert(sizeof(kThunksBytes) <= 8192, "Win32 thunks fit in the two-page mapping");
-static_assert(sizeof(kThunksBytes) == 0x13D0, "thunk layout drifted; update kOff* constants");
+static_assert(sizeof(kThunksBytes) == 0x152E, "thunk layout drifted; update kOff* constants");
 static_assert(kOffQpcNs == 0x2B3 && kOffQpfNs == 0x2C2, "retired QPC/QPF instruction boundaries drifted");
 // Keep the hand-assembled __p___argc / __p___argv addresses in
 // sync with the public proc-env layout constants. The thunk
@@ -574,6 +582,14 @@ static_assert(HasExactThunkRow("vcruntime140.dll", "_InterlockedIncrement", kOff
 static_assert(HasExactThunkRow("vcruntime140.dll", "_InterlockedDecrement", kOffInterlockedDec));
 static_assert(HasExactThunkRow("vcruntime140.dll", "_InterlockedExchange", kOffInterlockedExchg));
 static_assert(HasExactThunkRow("vcruntime140.dll", "_InterlockedCompareExchange", kOffInterlockedCmpXchg));
+static_assert(HasExactThunkRow("api-ms-win-crt-string-l1-1-0.dll", "_stricmp", kOffStricmp));
+static_assert(HasExactThunkRow("api-ms-win-crt-string-l1-1-0.dll", "_strnicmp", kOffStrnicmp));
+static_assert(HasExactThunkRow("api-ms-win-crt-string-l1-1-0.dll", "_wcsicmp", kOffWcsicmp));
+static_assert(HasExactThunkRow("api-ms-win-crt-string-l1-1-0.dll", "_wcsnicmp", kOffWcsnicmp));
+static_assert(HasExactThunkRow("shlwapi.dll", "StrCmpIA", kOffStricmp));
+static_assert(HasExactThunkRow("shlwapi.dll", "StrCmpNIA", kOffStrnicmp));
+static_assert(HasExactThunkRow("shlwapi.dll", "StrCmpIW", kOffWcsicmp));
+static_assert(HasExactThunkRow("shlwapi.dll", "StrCmpNIW", kOffWcsnicmp));
 struct ThunkHashEntry
 {
     u64 key_hash;

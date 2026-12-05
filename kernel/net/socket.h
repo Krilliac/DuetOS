@@ -76,6 +76,19 @@ inline constexpr u32 kSocketUnixPathCap = 108;
 using SocketPollWakeFn = void (*)();
 void SocketRegisterPollWakeCallback(SocketPollWakeFn fn);
 
+using SocketCloseHookFn = void (*)(u32 sock_idx);
+void SocketRegisterCloseHook(SocketCloseHookFn fn);
+
+/// Monotonic sequence counter and global wait queue signaled on every socket
+/// state transition (RX arrival, TX drain, accept enqueue, connect, shutdown,
+/// close). Used by event-driven waiters (`WSAWaitForMultipleEvents` /
+/// `kSockOpWaitEvents`) with `WaitQueueBlockIfSequenceUnchanged*` to avoid
+/// 10 ms polling sleeps.
+u64 SocketPollSequence();
+const u64* SocketPollSequencePtr();
+sched::WaitQueue* SocketPollWaitQueue();
+void SocketNotifyActivity();
+
 struct SocketDgram
 {
     Ipv4Address src_ip;
@@ -188,6 +201,19 @@ void SocketRelease(u32 idx);
 /// Stamp the owning userland PID on a socket (called by the
 /// SYS_SOCKET_OP handler after create/accept). Idempotent on bad idx.
 void SocketSetOwner(u32 idx, u64 pid);
+
+/// Read the owning userland PID of a live socket (0 if dead or kernel-owned).
+u64 SocketOwnerOf(u32 idx);
+
+/// Atomically verify under `g_sock_lock` that `idx` is live (in_use && !closing)
+/// and owned by `pid`: userland callers (`pid != 0`) match ONLY `owner_pid == pid`
+/// (never kernel-owned `owner_pid == 0` sockets); kernel callers (`pid == 0`)
+/// match `owner_pid == 0`.
+bool SocketOwnedBy(u32 idx, u64 pid);
+
+/// Snapshot the wire TCP TcbId of a live, non-loopback stream socket
+/// (tcp::kInvalidTcbId otherwise). Lock-protected; never exposes the slot.
+tcp::TcbId SocketTcbOf(u32 idx);
 
 /// Force-release every socket owned by `pid`, regardless of refcount —
 /// called from process teardown (proc/process.cpp ProcessRelease) so a
