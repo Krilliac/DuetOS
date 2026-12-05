@@ -18,6 +18,12 @@ using namespace duetos::core;
 // past this we drop to the soft-float path. Multiplication checks a
 // tighter bound to avoid i64 overflow before the range test.
 static constexpr i64 kSafeInt = (i64(1) << 53);
+static constexpr i64 kI64Min = (-9223372036854775807LL - 1LL);
+
+static bool IsSafeIntVal(i64 x)
+{
+    return x >= -kSafeInt && x <= kSafeInt;
+}
 
 Sf32 NumberToSf32(const JsValue& v)
 {
@@ -60,13 +66,10 @@ static bool BothInt(const JsValue& a, const JsValue& b, i64& x, i64& y)
 JsValue NumAdd(const JsValue& a, const JsValue& b)
 {
     i64 x, y;
-    if (BothInt(a, b, x, y))
+    if (BothInt(a, b, x, y) && IsSafeIntVal(x) && IsSafeIntVal(y))
     {
-        const i64 r = x + y;
-        // overflow guard: if signs match but result sign flips, or
-        // magnitude exceeds the safe range, fall to float.
-        const bool overflow = ((x ^ r) & (y ^ r)) < 0;
-        if (!overflow && r <= kSafeInt && r >= -kSafeInt)
+        const i64 r = static_cast<i64>(static_cast<u64>(x) + static_cast<u64>(y));
+        if (IsSafeIntVal(r))
             return JsValue::Int(r);
     }
     return JsValue::Float(Sf32Add(NumberToSf32(a), NumberToSf32(b)));
@@ -75,11 +78,10 @@ JsValue NumAdd(const JsValue& a, const JsValue& b)
 JsValue NumSub(const JsValue& a, const JsValue& b)
 {
     i64 x, y;
-    if (BothInt(a, b, x, y))
+    if (BothInt(a, b, x, y) && IsSafeIntVal(x) && IsSafeIntVal(y))
     {
-        const i64 r = x - y;
-        const bool overflow = ((x ^ y) & (x ^ r)) < 0;
-        if (!overflow && r <= kSafeInt && r >= -kSafeInt)
+        const i64 r = static_cast<i64>(static_cast<u64>(x) - static_cast<u64>(y));
+        if (IsSafeIntVal(r))
             return JsValue::Int(r);
     }
     return JsValue::Float(Sf32Sub(NumberToSf32(a), NumberToSf32(b)));
@@ -95,7 +97,7 @@ JsValue NumMul(const JsValue& a, const JsValue& b)
         if (x > -3037000499LL && x < 3037000499LL && y > -3037000499LL && y < 3037000499LL)
         {
             const i64 r = x * y;
-            if (r <= kSafeInt && r >= -kSafeInt)
+            if (IsSafeIntVal(r))
                 return JsValue::Int(r);
         }
     }
@@ -105,8 +107,12 @@ JsValue NumMul(const JsValue& a, const JsValue& b)
 JsValue NumDiv(const JsValue& a, const JsValue& b)
 {
     i64 x, y;
-    if (BothInt(a, b, x, y) && y != 0 && (x % y) == 0)
-        return JsValue::Int(x / y);
+    if (BothInt(a, b, x, y) && y != 0 && !(x == kI64Min && y == -1) && (x % y) == 0)
+    {
+        const i64 q = x / y;
+        if (IsSafeIntVal(q))
+            return JsValue::Int(q);
+    }
     return JsValue::Float(Sf32Div(NumberToSf32(a), NumberToSf32(b)));
 }
 
@@ -114,7 +120,11 @@ JsValue NumMod(const JsValue& a, const JsValue& b)
 {
     i64 x, y;
     if (BothInt(a, b, x, y) && y != 0)
+    {
+        if (x == kI64Min && y == -1)
+            return JsValue::Int(0);
         return JsValue::Int(x % y);
+    }
     // Float remainder: a - trunc(a/b)*b
     Sf32 fa = NumberToSf32(a), fb = NumberToSf32(b);
     Sf32 q = Sf32Div(fa, fb);
@@ -127,7 +137,7 @@ JsValue NumMod(const JsValue& a, const JsValue& b)
 JsValue NumNeg(const JsValue& a)
 {
     i64 x;
-    if (NumberAsI64(a, x))
+    if (NumberAsI64(a, x) && x != kI64Min && IsSafeIntVal(x))
         return JsValue::Int(-x);
     return JsValue::Float(Sf32Neg(NumberToSf32(a)));
 }
@@ -167,6 +177,7 @@ bool ToBoolean(const JsValue& v)
         return v.as.str && v.as.str->len != 0;
     case JsType::Object:
     case JsType::Function:
+    case JsType::Symbol:
         return true;
     }
     return false;

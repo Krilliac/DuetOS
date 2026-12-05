@@ -36,6 +36,7 @@ enum class NodeKind : u8
     Element,
     Text,
     Comment,
+    DocumentFragment,
 };
 
 /// A single name="value" pair on an element. Both strings are
@@ -70,6 +71,12 @@ struct Node
     Node* lastChild = nullptr;
     Node* nextSibling = nullptr;
 
+    // For `<template>` elements: inert DocumentFragment holding the parsed
+    // template content subtree. Detached from `firstChild`/`lastChild` so
+    // layout, style gathering, live script execution, and live DOM queries
+    // do not traverse into inert template content. nullptr for all other nodes.
+    Node* templateContent = nullptr;
+
     /// Look up an attribute by (lowercase) name. Returns the value
     /// string, or nullptr if absent.
     const char* GetAttr(const char* name) const;
@@ -97,8 +104,13 @@ class Arena
     /// arena-owned pointer, or nullptr when out of room.
     const char* CopyString(const char* s, u32 len);
 
+    /// Allocate `size` zero-initialised bytes aligned to `align` (must be a
+    /// non-zero power of two). Returns nullptr on invalid align or OOM.
+    void* AllocZeroed(u32 size, u32 align);
+
     u32 NodeCount() const { return m_nodeCount; }
     u32 BytesUsed() const { return m_used; }
+    u32 Capacity() const { return m_cap; }
 
     /// Restore the bump pointer to a previous BytesUsed() mark, reclaiming
     /// everything allocated since. Only ever shrinks (a stale/forward mark

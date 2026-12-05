@@ -26,15 +26,21 @@
 #include "time/timekeeper.h"
 #include "apps/browser/assistant_backend.h"
 #include "apps/browser/dock_surface.h"
+#include "apps/browser/favicon.h"
 #include "apps/browser/omnibox.h"
 #include "apps/browser/omnibox_classify.h"
 #include "apps/browser/priv_exec.h"
+#include "apps/browser/privileged/origin_predicate.h"
 #include "apps/browser/start_page.h"
 #include "apps/browser/tab_strip.h"
 #include "apps/browser/tokens.h"
+#include "crypto/asn1.h"
+#include "crypto/sha256.h"
+#include "crypto/wipe.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/config.h"
 #include "security/privilege/scope.h"
+#include "sync/spinlock.h"
 #include "web/css.h"
 #include "web/dom.h"
 #include "web/html.h"
@@ -113,10 +119,17 @@ struct State
     u32 status_code; // last HTTP status if known
 
     // Assistant dock interactive input (Phase 2b): the editable query line (live
-    // while Mode::AssistantEdit) and the last local-backend reply shown above it.
+    // while Mode::AssistantEdit) and the last backend reply shown above it.
     char assistant_input[kAssistInputCap];
     u32 assistant_input_len;
     char assistant_reply[kAssistReplyCap];
+    volatile bool assistant_in_flight;
+    char assistant_query_buf[kAssistInputCap];
+
+    // Landed transport provenance for privileged-origin enforcement (spec §13).
+    bool page_redirected;
+    bool page_has_spki;
+    priv::SpkiPin page_leaf_spki;
 
     // Vertical scroll offset (in wrapped rows). Used by the History /
     // Bookmarks modal lists. Reset to 0 on a successful fetch.
@@ -235,24 +248,6 @@ alignas(16) u8 g_layout_arena_buf[kLayoutArenaBytes];
 alignas(16) u8 g_canvas[kCanvasW * kCanvasH * 4u];
 alignas(16) u8 g_image_arena_buf[kImageArenaBytes];
 
-// PERSISTENT render arena over g_render_arena_buf. It must OUTLIVE
-// RenderPage: the retained JsDomContext keeps `&domArena` to allocate
-// DOM nodes that listeners create at click time (textContent setters,
-// innerHTML), long after RenderPage returns. A RenderPage-local Arena
-// would dangle (the buffer persists, but the bump-pointer object would
-// be destroyed) and runtime DOM mutations would fault / spuriously OOM.
-// Reset (re-constructed over the buffer) at the top of each RenderPage.
-duetos::web::Arena g_render_arena{g_render_arena_buf, kRenderArenaBytes};
-
-// LAYOUT arena: stylesheets + style map + display list. Separate from the
-// DOM arena so a re-layout after a runtime DOM mutation (RelayoutFromDoc)
-// can RESET it wholesale without disturbing the DOM. The display list's
-// string payloads (TextRun bytes, href, the node back-ref) point back into
-// the DOM (g_render_arena), which persists; styles are copied BY VALUE into
-// each DisplayItem (color/bold/fontPx), so nothing in a built display list
-// outlives a layout-arena reset by reference. Reset per (re)layout.
-duetos::web::Arena g_layout_arena{g_layout_arena_buf, kLayoutArenaBytes};
-
 struct ImageCacheEntry
 {
     char url[kUrlCap];
@@ -347,6 +342,261 @@ tokens::BrowserPalette ActiveBrowserPalette()
     const auto& th = ThemeCurrent();
     return tokens::ResolvePalette(th.role_client[static_cast<u32>(ThemeRole::Browser)]);
 }
+
+// Per-tab independent render, history, scroll, and JsDomContext backing table.
+// Slot 0 reuses the static g_render_arena_buf / g_layout_arena_buf (zero extra
+// heap needed at boot/selftest); additional tabs lazily allocate bounded
+// 256 KiB DOM + 256 KiB layout arenas via KMalloc and KFree them cleanly on
+// tab close (DestroyTabRuntime).
+constexpr u32 kTabDynDomArenaBytes = 256u * 1024u;
+constexpr u32 kTabDynLayoutArenaBytes = 256u * 1024u;
+
+struct TabRuntime
+{
+    u32 tab_id = 0; // 0 = unused slot
+    bool in_use = false;
+    char url[kUrlCap] = {};
+    u32 url_len = 0;
+    char page_url[kUrlCap] = {};
+    char status[kStatusCap] = {};
+    u32 status_code = 0;
+    char history[kHistoryCap][kUrlCap] = {};
+    u32 history_count = 0;
+    u32 history_idx = 0;
+    i32 scroll_y = 0;
+
+    u8* dom_buf = nullptr;
+    u32 dom_buf_cap = 0;
+    bool dom_buf_owned = false;
+    duetos::web::Arena dom_arena{nullptr, 0};
+
+    u8* layout_buf = nullptr;
+    u32 layout_buf_cap = 0;
+    bool layout_buf_owned = false;
+    duetos::web::Arena layout_arena{nullptr, 0};
+
+    duetos::web::DisplayList* render_dl = nullptr;
+    i32 render_total_h = 0;
+    u32 render_viewport_w = 0;
+    bool render_ready = false;
+    bool last_fetch_failed = false;
+
+    duetos::web::JsDomContext* page_ctx = nullptr;
+    duetos::web::Node* page_doc = nullptr;
+
+    bool page_redirected = false;
+    bool page_has_spki = false;
+    priv::SpkiPin page_leaf_spki{};
+
+    State::LinkRect link_rects[kLinkRectCap] = {};
+    u32 link_count = 0;
+    u32 focus_link = kNoLink;
+
+    // Reset all fields in-place without constructing a ~78 KiB TabRuntime{}
+    // temporary on the 128 KiB kernel stack.
+    void Reset()
+    {
+        tab_id = 0;
+        in_use = false;
+        url[0] = '\0';
+        url_len = 0;
+        page_url[0] = '\0';
+        status[0] = '\0';
+        status_code = 0;
+        history_count = 0;
+        history_idx = 0;
+        scroll_y = 0;
+        dom_buf = nullptr;
+        dom_buf_cap = 0;
+        dom_buf_owned = false;
+        dom_arena = duetos::web::Arena{nullptr, 0};
+        layout_buf = nullptr;
+        layout_buf_cap = 0;
+        layout_buf_owned = false;
+        layout_arena = duetos::web::Arena{nullptr, 0};
+        render_dl = nullptr;
+        render_total_h = 0;
+        render_viewport_w = 0;
+        render_ready = false;
+        last_fetch_failed = false;
+        page_ctx = nullptr;
+        page_doc = nullptr;
+        page_redirected = false;
+        page_has_spki = false;
+        page_leaf_spki = priv::SpkiPin{};
+        link_count = 0;
+        focus_link = kNoLink;
+    }
+};
+
+TabRuntime g_tab_runtimes[kMaxTabs];
+
+u32 ActiveTabHandleId()
+{
+    const u32 tid = g_tabs.ActiveTabId();
+    return (tid != 0u) ? tid : duetos::web::kJsDomDefaultTabId;
+}
+
+TabRuntime* FindTabRuntime(u32 tab_id)
+{
+    for (u32 i = 0u; i < kMaxTabs; ++i)
+    {
+        if (g_tab_runtimes[i].in_use && g_tab_runtimes[i].tab_id == tab_id)
+            return &g_tab_runtimes[i];
+    }
+    return nullptr;
+}
+
+TabRuntime* FindOrAllocTabRuntime(u32 tab_id)
+{
+    if (TabRuntime* existing = FindTabRuntime(tab_id))
+        return existing;
+    u32 slot = kMaxTabs;
+    for (u32 i = 0u; i < kMaxTabs; ++i)
+    {
+        if (!g_tab_runtimes[i].in_use)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= kMaxTabs)
+        return nullptr;
+
+    TabRuntime& tr = g_tab_runtimes[slot];
+    tr.Reset();
+    tr.tab_id = tab_id;
+    tr.in_use = true;
+    tr.focus_link = kNoLink;
+
+    if (slot == 0u)
+    {
+        tr.dom_buf = g_render_arena_buf;
+        tr.dom_buf_cap = kRenderArenaBytes;
+        tr.dom_buf_owned = false;
+        tr.layout_buf = g_layout_arena_buf;
+        tr.layout_buf_cap = kLayoutArenaBytes;
+        tr.layout_buf_owned = false;
+    }
+    else
+    {
+        tr.dom_buf = static_cast<u8*>(mm::KMalloc(kTabDynDomArenaBytes));
+        tr.layout_buf = static_cast<u8*>(mm::KMalloc(kTabDynLayoutArenaBytes));
+        if (tr.dom_buf == nullptr || tr.layout_buf == nullptr)
+        {
+            if (tr.dom_buf != nullptr)
+                mm::KFree(tr.dom_buf);
+            if (tr.layout_buf != nullptr)
+                mm::KFree(tr.layout_buf);
+            tr.Reset();
+            return nullptr;
+        }
+        tr.dom_buf_cap = kTabDynDomArenaBytes;
+        tr.dom_buf_owned = true;
+        tr.layout_buf_cap = kTabDynLayoutArenaBytes;
+        tr.layout_buf_owned = true;
+    }
+    tr.dom_arena = duetos::web::Arena(tr.dom_buf, tr.dom_buf_cap);
+    tr.layout_arena = duetos::web::Arena(tr.layout_buf, tr.layout_buf_cap);
+    return &tr;
+}
+
+void DestroyTabRuntime(u32 tab_id)
+{
+    duetos::web::JsDomContextDestroyForTab(tab_id);
+    TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr == nullptr)
+        return;
+    if (tr->dom_buf_owned && tr->dom_buf != nullptr)
+        mm::KFree(tr->dom_buf);
+    if (tr->layout_buf_owned && tr->layout_buf != nullptr)
+        mm::KFree(tr->layout_buf);
+    tr->Reset();
+}
+
+void SaveActiveTabRuntime(u32 tab_id)
+{
+    TabRuntime* tr = FindOrAllocTabRuntime(tab_id);
+    if (tr == nullptr)
+        return;
+    for (u32 i = 0u; i < kUrlCap; ++i)
+    {
+        tr->url[i] = g_state.url[i];
+        tr->page_url[i] = g_images.page_url[i];
+    }
+    tr->url_len = g_state.url_len;
+    for (u32 i = 0u; i < kStatusCap; ++i)
+        tr->status[i] = g_state.status[i];
+    tr->status_code = g_state.status_code;
+    tr->history_count = g_state.history_count;
+    tr->history_idx = g_state.history_idx;
+    for (u32 h = 0u; h < g_state.history_count && h < kHistoryCap; ++h)
+    {
+        for (u32 k = 0u; k < kUrlCap; ++k)
+            tr->history[h][k] = g_state.history[h][k];
+    }
+    tr->scroll_y = g_state.scroll_y;
+    tr->render_dl = g_state.render_dl;
+    tr->render_total_h = g_state.render_total_h;
+    tr->render_viewport_w = g_state.render_viewport_w;
+    tr->render_ready = g_state.render_ready;
+    tr->last_fetch_failed = g_state.last_fetch_failed;
+    tr->page_ctx = g_state.page_ctx;
+    tr->page_doc = g_state.page_doc;
+    tr->page_redirected = g_state.page_redirected;
+    tr->page_has_spki = g_state.page_has_spki;
+    tr->page_leaf_spki = g_state.page_leaf_spki;
+    tr->link_count = g_state.link_count;
+    tr->focus_link = g_state.focus_link;
+    for (u32 i = 0u; i < g_state.link_count && i < kLinkRectCap; ++i)
+        tr->link_rects[i] = g_state.link_rects[i];
+}
+
+bool RestoreTabRuntime(u32 tab_id)
+{
+    TabRuntime* tr = FindTabRuntime(tab_id);
+    if (tr == nullptr)
+        return false;
+    for (u32 i = 0u; i < kUrlCap; ++i)
+    {
+        g_state.url[i] = tr->url[i];
+        g_images.page_url[i] = tr->page_url[i];
+    }
+    g_state.url_len = tr->url_len;
+    for (u32 i = 0u; i < kStatusCap; ++i)
+        g_state.status[i] = tr->status[i];
+    g_state.status_code = tr->status_code;
+    g_state.history_count = tr->history_count;
+    g_state.history_idx = tr->history_idx;
+    for (u32 h = 0u; h < tr->history_count && h < kHistoryCap; ++h)
+    {
+        for (u32 k = 0u; k < kUrlCap; ++k)
+            g_state.history[h][k] = tr->history[h][k];
+    }
+    g_state.scroll_y = tr->scroll_y;
+    g_state.render_dl = tr->render_dl;
+    g_state.render_total_h = tr->render_total_h;
+    g_state.render_viewport_w = tr->render_viewport_w;
+    g_state.render_ready = tr->render_ready;
+    g_state.last_fetch_failed = tr->last_fetch_failed;
+    g_state.page_ctx = tr->page_ctx;
+    g_state.page_doc = tr->page_doc;
+    g_state.page_redirected = tr->page_redirected;
+    g_state.page_has_spki = tr->page_has_spki;
+    g_state.page_leaf_spki = tr->page_leaf_spki;
+    g_state.link_count = tr->link_count;
+    g_state.focus_link = tr->focus_link;
+    for (u32 i = 0u; i < tr->link_count && i < kLinkRectCap; ++i)
+        g_state.link_rects[i] = tr->link_rects[i];
+    if (tr->page_ctx != nullptr)
+        (void)duetos::web::JsDomContextSwitchTab(tab_id);
+    return tr->render_ready && tr->render_dl != nullptr;
+}
+
+void MaybeReflowForDockChange();
+void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 html_len);
+bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 respCap, u32* respLen, u32* httpStatus,
+                               void* ctx);
 
 void ShowBlankTab();
 void SyncActiveTabFromState(const char* title_override = nullptr);
@@ -1532,11 +1782,84 @@ i64 NowUnix()
 //      name constraints, or EKU/KU policy, and the embedded root set is
 //      a hand-picked subset of the CCADB program — sites chaining to any
 //      other root fail closed. See x509_verify.h for the precise list.
+// Extract SHA-256(SubjectPublicKeyInfo DER TLV) from an X.509 certificate's
+// raw DER bytes. Works identically across RSA, ECDSA, and Ed25519 leaves.
+bool ExtractLeafSpkiPin(const u8* leaf_der, u32 leaf_len, priv::SpkiPin* out)
+{
+    if (leaf_der == nullptr || leaf_len == 0u || out == nullptr)
+        return false;
+    using namespace duetos::crypto::asn1;
+    Element certSeq{};
+    if (ReadExpect(leaf_der, leaf_len, kTagSequence, &certSeq) != Status::Ok)
+        return false;
+    Element tbsSeq{};
+    if (ReadExpect(certSeq.value, certSeq.len, kTagSequence, &tbsSeq) != Status::Ok)
+        return false;
+
+    const u8* p = tbsSeq.value;
+    u32 rem = tbsSeq.len;
+    auto advance = [&](const Element& e)
+    {
+        const u32 total = e.header_len + e.len;
+        p += total;
+        rem -= total;
+    };
+
+    Element elem{};
+    if (Read(p, rem, &elem) != Status::Ok)
+        return false;
+    // Optional [0] EXPLICIT Version (v3 certs start with 0xA0).
+    if (elem.tag == 0xA0u)
+    {
+        advance(elem);
+        if (Read(p, rem, &elem) != Status::Ok)
+            return false;
+    }
+    // serialNumber (INTEGER)
+    if (elem.tag != kTagInteger)
+        return false;
+    advance(elem);
+
+    // signature (SEQUENCE), issuer (SEQUENCE), validity (SEQUENCE), subject (SEQUENCE)
+    for (u32 step = 0u; step < 4u; ++step)
+    {
+        if (ReadExpect(p, rem, kTagSequence, &elem) != Status::Ok)
+            return false;
+        advance(elem);
+    }
+
+    // subjectPublicKeyInfo (SEQUENCE) — hash the full DER TLV (header + value).
+    Element spki{};
+    if (ReadExpect(p, rem, kTagSequence, &spki) != Status::Ok)
+        return false;
+    const u8* spki_tlv = spki.value - spki.header_len;
+    const u32 spki_tlv_len = spki.header_len + spki.len;
+    if (spki_tlv_len == 0u)
+        return false;
+    duetos::crypto::Sha256Hash(spki_tlv, spki_tlv_len, out->sha256);
+    return true;
+}
+
+duetos::sync::SpinLock g_tls_verify_lock;
+bool g_last_verified_spki_valid = false;
+char g_last_verified_host[256] = {};
+priv::SpkiPin g_last_verified_spki{};
+
 bool BrowserCertVerify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                        u32 chain_count, const char* hostname, void* /*ctx*/)
 {
     const u64 now = static_cast<u64>(NowUnix());
-    return net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now);
+    if (!net::x509::Verify(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now))
+        return false;
+    priv::SpkiPin pin{};
+    const bool has_pin = ExtractLeafSpkiPin(leaf_der, leaf_len, &pin);
+    {
+        duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+        g_last_verified_spki_valid = has_pin;
+        g_last_verified_spki = pin;
+        StrCopyCap(g_last_verified_host, sizeof(g_last_verified_host), (hostname != nullptr) ? hostname : "");
+    }
+    return true;
 }
 
 void InstallTlsVerifierOnce()
@@ -1615,14 +1938,23 @@ enum class FetchStatus : u8
 // Returns a FetchStatus. Shared by the initial request and the
 // redirect connect hook.
 FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, i32* out_sock,
-                          TlsState** out_tls)
+                          TlsState** out_tls, priv::SpkiPin* out_spki = nullptr, bool* out_has_spki = nullptr,
+                          const net::Ipv4Address* pinned_ip = nullptr)
 {
     *out_sock = -1;
     *out_tls = nullptr;
+    if (out_has_spki != nullptr)
+        *out_has_spki = false;
 
     net::Ipv4Address ip{};
-    if (!ResolveHost(host, &ip))
+    if (pinned_ip != nullptr)
+    {
+        ip = *pinned_ip;
+    }
+    else if (!ResolveHost(host, &ip))
+    {
         return FetchStatus::DnsFailed;
+    }
     const u32 ip_be = static_cast<u32>(ip.octets[0]) | (static_cast<u32>(ip.octets[1]) << 8) |
                       (static_cast<u32>(ip.octets[2]) << 16) | (static_cast<u32>(ip.octets[3]) << 24);
 
@@ -1633,6 +1965,11 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
         if (st == nullptr)
             return FetchStatus::Oom;
         *st = TlsState{};
+        {
+            duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+            g_last_verified_spki_valid = false;
+            g_last_verified_host[0] = '\0';
+        }
         const i32 sock = net::tls::TlsSocketConnect(&st->tls, host, ip_be, port);
         if (sock < 0)
         {
@@ -1642,6 +1979,16 @@ FetchStatus OpenTransport(bool scheme_https, const char* host, u16 port, net::ht
             // actionable message for the test-only trust store is the
             // cert one, but distinguish a clearly-unreachable host.
             return FetchStatus::TlsHandshakeFailed;
+        }
+        if (out_spki != nullptr && out_has_spki != nullptr)
+        {
+            duetos::sync::SpinLockGuard guard(g_tls_verify_lock);
+            if (g_last_verified_spki_valid && StrEqI(g_last_verified_host, host))
+            {
+                *out_spki = g_last_verified_spki;
+                *out_has_spki = true;
+            }
+            g_last_verified_spki_valid = false;
         }
         st->sock = sock;
         out->read = TlsTransportRead;
@@ -1699,6 +2046,8 @@ struct RedirectTracker
     i32 socks[kMaxHops];
     TlsState* tlss[kMaxHops];
     u32 count;
+    priv::SpkiPin last_spki{};
+    bool has_last_spki = false;
 };
 
 bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::HttpTransport* out, void* ctx)
@@ -1708,10 +2057,14 @@ bool RedirectConnect(bool scheme_https, const char* host, u16 port, net::http::H
         return false;
     i32 sock = -1;
     TlsState* tls = nullptr;
-    if (OpenTransport(scheme_https, host, port, out, &sock, &tls) != FetchStatus::Ok)
+    priv::SpkiPin hop_spki{};
+    bool hop_has_spki = false;
+    if (OpenTransport(scheme_https, host, port, out, &sock, &tls, &hop_spki, &hop_has_spki) != FetchStatus::Ok)
         return false;
     rt->socks[rt->count] = sock;
     rt->tlss[rt->count] = tls;
+    rt->last_spki = hop_spki;
+    rt->has_last_spki = hop_has_spki;
     ++rt->count;
     return true;
 }
@@ -1748,7 +2101,9 @@ void OnSetCookie(const char* header_value, void* ctx)
 FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u16* status_out, bool* truncated_out,
                      net::http::HttpTransport* injected, net::http::HttpConnect injected_connect = nullptr,
                      void* injected_connect_ctx = nullptr, char* ct_out = nullptr, u32 ct_cap = 0,
-                     char* cd_out = nullptr, u32 cd_cap = 0)
+                     char* cd_out = nullptr, u32 cd_cap = 0, bool* redirected_out = nullptr,
+                     char* final_url_out = nullptr, u32 final_url_cap = 0, priv::SpkiPin* leaf_spki_out = nullptr,
+                     bool* has_spki_out = nullptr)
 {
     *raw_len = 0;
     *status_out = 0;
@@ -1757,6 +2112,12 @@ FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u1
         ct_out[0] = '\0';
     if (cd_out != nullptr && cd_cap > 0)
         cd_out[0] = '\0';
+    if (redirected_out != nullptr)
+        *redirected_out = false;
+    if (final_url_out != nullptr && final_url_cap > 0)
+        final_url_out[0] = '\0';
+    if (has_spki_out != nullptr)
+        *has_spki_out = false;
 
     const auto p = ParseUrl(url);
     if (!p.ok)
@@ -1768,13 +2129,16 @@ FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u1
     net::http::HttpTransport transport{};
     i32 primary_sock = -1;
     TlsState* primary_tls = nullptr;
+    priv::SpkiPin primary_spki{};
+    bool primary_has_spki = false;
     if (injected != nullptr)
     {
         transport = *injected;
     }
     else
     {
-        const FetchStatus st = OpenTransport(p.scheme_https, p.host, p.port, &transport, &primary_sock, &primary_tls);
+        const FetchStatus st = OpenTransport(p.scheme_https, p.host, p.port, &transport, &primary_sock, &primary_tls,
+                                             &primary_spki, &primary_has_spki);
         if (st != FetchStatus::Ok)
             return st;
     }
@@ -1818,6 +2182,23 @@ FetchStatus FetchUrl(const char* url, u8* raw_buf, u32 raw_cap, u32* raw_len, u1
     *status_out = static_cast<u16>(result.status_code);
     *raw_len = result.body_len;
     *truncated_out = result.body_truncated || (result.body_len >= raw_cap);
+    if (redirected_out != nullptr)
+        *redirected_out = (result.redirect_count > 0u);
+    if (final_url_out != nullptr && final_url_cap > 0)
+        StrCopyCap(final_url_out, final_url_cap, result.final_url);
+    if (leaf_spki_out != nullptr && has_spki_out != nullptr)
+    {
+        if (result.redirect_count == 0u)
+        {
+            *leaf_spki_out = primary_spki;
+            *has_spki_out = primary_has_spki;
+        }
+        else
+        {
+            *leaf_spki_out = redirects.last_spki;
+            *has_spki_out = redirects.has_last_spki;
+        }
+    }
 
     // Copy the content-classification headers out before `result` (a
     // stack local) goes out of scope; the caller uses them to decide
@@ -2384,11 +2765,26 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
     if (doc == nullptr)
         return false;
 
-    // Reset the layout arena: the prior sheet/styles/display list are
-    // discarded wholesale. Their string payloads pointed into the DOM
-    // (which persists), so nothing dangles.
-    g_layout_arena = duetos::web::Arena(g_layout_arena_buf, kLayoutArenaBytes);
-    duetos::web::Arena& la = g_layout_arena;
+    const u32 tab_id = ActiveTabHandleId();
+    TabRuntime* tr = FindTabRuntime(tab_id);
+
+    // Clear render pointers on both g_state and tr BEFORE rewinding the layout
+    // arena so a layout failure can never leave dangling DisplayList pointers.
+    g_state.render_dl = nullptr;
+    g_state.render_ready = false;
+    g_state.link_count = 0;
+    if (tr != nullptr)
+    {
+        tr->render_dl = nullptr;
+        tr->render_ready = false;
+        tr->link_count = 0;
+    }
+
+    if (tr == nullptr || tr->layout_buf == nullptr || tr->layout_buf_cap == 0u)
+        return false;
+
+    tr->layout_arena = duetos::web::Arena(tr->layout_buf, tr->layout_buf_cap);
+    duetos::web::Arena& la = tr->layout_arena;
 
     // Author CSS from <style> elements (inline style="" is folded in by
     // ComputeStyles directly off each element's attribute).
@@ -2424,14 +2820,24 @@ bool RelayoutFromDoc(duetos::web::Node* doc, u32 viewport_w)
     g_state.render_dl = dl;
     g_state.render_total_h = DisplayListHeight(*dl);
     g_state.render_viewport_w = viewport_w;
+    g_state.render_ready = true;
 
     // Rebuild the link hit-test table from the laid-out display list
     // (links tagged by layout, resolved against the page URL).
     BuildLinkRects(g_images.page_url);
+    tr->render_dl = g_state.render_dl;
+    tr->render_total_h = g_state.render_total_h;
+    tr->render_viewport_w = g_state.render_viewport_w;
+    tr->render_ready = true;
+    tr->link_count = g_state.link_count;
+    for (u32 i = 0u; i < g_state.link_count && i < kLinkRectCap; ++i)
+        tr->link_rects[i] = g_state.link_rects[i];
     return true;
 }
 
 bool UrlIsPrivilegedOrigin(const char* url);
+bool PageIsPrivilegedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki);
+void PrivBindingTeardownCurrent();
 
 // Iteratively find the first <title> element in `doc` and extract its
 // trimmed text into `out` (NUL-terminated). Bounded traversal (zero
@@ -2515,9 +2921,12 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     // Drop the previous page's interactive context up front: if this
     // render bails early (parse failure) or never installs a context
     // (OOM), a stale ctx pointing at a freed/overwritten DOM must not
-    // survive into the click path.
+    // survive into the click path or live in the per-tab JS table.
+    const u32 tab_id = ActiveTabHandleId();
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
+    g_state.link_count = 0;
+    duetos::web::JsDomContextDestroyForTab(tab_id);
 
     // Reset the image cache for the new page (the decoded pixels in the
     // image arena are reclaimed wholesale).
@@ -2525,47 +2934,63 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     g_images.arena = duetos::web::PngArena(g_image_arena_buf, kImageArenaBytes);
     StrCopyCap(g_images.page_url, sizeof(g_images.page_url), page_url);
 
-    // Reset the PERSISTENT render arena (it must outlive this call so the
-    // retained JsDomContext can allocate listener-created DOM nodes at
-    // click time). `arena` aliases the global; passing it to
-    // JsDomContextCreate hands the context a pointer to the persistent
-    // object, not a soon-to-be-destroyed stack local.
-    g_render_arena = duetos::web::Arena(g_render_arena_buf, kRenderArenaBytes);
-    duetos::web::Arena& arena = g_render_arena;
+    // Allocate or look up this tab's PERSISTENT DOM arena. Fail closed on OOM
+    // rather than aliasing slot 0's static buffer across another live tab.
+    TabRuntime* tr = FindOrAllocTabRuntime(tab_id);
+    if (tr == nullptr || tr->dom_buf == nullptr || tr->dom_buf_cap == 0u)
+        return;
+
+    // Invalidate cached per-tab pointers BEFORE rewinding tr->dom_arena so an
+    // early parse/layout failure can never leave dangling pointers in tr.
+    tr->render_ready = false;
+    tr->render_dl = nullptr;
+    tr->page_doc = nullptr;
+    tr->page_ctx = nullptr;
+    tr->link_count = 0;
+
+    tr->dom_arena = duetos::web::Arena(tr->dom_buf, tr->dom_buf_cap);
+    duetos::web::Arena& arena = tr->dom_arena;
 
     duetos::web::Node* doc = duetos::web::ParseHtml(html, len, arena);
     if (doc == nullptr)
         return;
 
     // Run scripts BEFORE styling+layout so DOM mutations are reflected.
-    // Create ONE retained context for the whole page (so all <script>s
-    // share globals AND any addEventListener registrations survive to be
-    // fired by a later user click), then run each <script> against it.
-    // Keep ctx + doc in g_state so the click path can dispatch into the
-    // listeners; both stay valid until the next RenderPage (render arena +
-    // singleton context persist). If Create fails (OOM / no env), fall
-    // through with a null ctx — RunScripts is skipped and the page is
-    // link-only, never faulting.
+    // Create ONE retained per-tab context keyed by `tab_id` so all <script>s
+    // share globals AND event listeners survive across tab switches without
+    // clobbering any other open tab.
     static char console_buf[4096];
-    duetos::web::JsDomContext* ctx = duetos::web::JsDomContextCreate(doc, arena, console_buf, sizeof(console_buf));
+    duetos::web::JsDomContext* ctx =
+        duetos::web::JsDomContextCreateForTab(tab_id, doc, arena, console_buf, sizeof(console_buf));
     if (ctx != nullptr)
     {
-        if (g_priv.IsArmed() && UrlIsPrivilegedOrigin(page_url))
+        if (g_priv.IsArmed())
         {
-            duetos::web::JsDomContextInstallPrivBinding(ctx, &g_priv_bind);
+            if (PageIsPrivilegedOrigin(page_url, g_state.page_redirected, g_state.page_has_spki,
+                                       g_state.page_leaf_spki))
+            {
+                duetos::web::JsDomContextInstallPrivBinding(ctx, &g_priv_bind);
+            }
+            else
+            {
+                g_priv.OnNavigation(false);
+                g_priv_confirm = false;
+            }
         }
         RunScripts(ctx, doc);
-        // Scripts may have mutated the DOM before first paint; the upcoming
-        // layout reflects that, so consume the flag now (it must not survive
-        // into the first user click as a spurious re-layout request).
         duetos::web::JsDomContextConsumeDirty(ctx);
         g_state.page_ctx = ctx;
         g_state.page_doc = doc;
     }
 
-    // Style + lay out the (post-script) DOM into the layout arena.
+    // Style + lay out the (post-script) DOM into this tab's layout arena.
     if (!RelayoutFromDoc(doc, viewport_w))
+    {
+        duetos::web::JsDomContextDestroyForTab(tab_id);
+        g_state.page_ctx = nullptr;
+        g_state.page_doc = nullptr;
         return;
+    }
 
     if (restore_scroll > 0)
     {
@@ -2580,6 +3005,7 @@ void RenderPage(const char* html, u32 len, const char* page_url, u32 viewport_w)
     }
 
     g_state.render_ready = true;
+    SaveActiveTabRuntime(tab_id);
 }
 
 void DoFetch(const char* url)
@@ -2600,17 +3026,33 @@ void DoFetch(const char* url)
     // succeeds (cleared below once FetchUrl returns Ok). Keeps a failed
     // fetch from silently falling back to the start page.
     g_state.last_fetch_failed = true;
-    // Drop the prior page's interactive context: a download / error /
-    // non-HTML response below may not call RenderPage, and a stale ctx
-    // would point at a DOM no longer reflected on screen. RenderPage
-    // re-creates it for an HTML page.
+    // Drop the prior page's interactive context and cached TabRuntime pointers:
+    // a download / error / non-HTML response below may not call RenderPage, and
+    // a stale ctx or display list must not survive across a failed navigation.
+    const u32 active_tab_id = ActiveTabHandleId();
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
+    g_state.page_redirected = false;
+    g_state.page_has_spki = false;
+    g_state.page_leaf_spki = priv::SpkiPin{};
+    duetos::web::JsDomContextDestroyForTab(active_tab_id);
+    if (TabRuntime* tr = FindTabRuntime(active_tab_id))
+    {
+        tr->render_ready = false;
+        tr->render_dl = nullptr;
+        tr->page_doc = nullptr;
+        tr->page_ctx = nullptr;
+        tr->page_redirected = false;
+        tr->page_has_spki = false;
+        tr->page_leaf_spki = priv::SpkiPin{};
+        tr->link_count = 0;
+    }
 
     const auto p = ParseUrl(url);
     if (!p.ok)
     {
         StatusSet("bad URL");
+        SaveActiveTabRuntime(active_tab_id);
         return;
     }
 
@@ -2622,6 +3064,7 @@ void DoFetch(const char* url)
     {
         KLOG_ERROR_V("apps/browser", "KMalloc failed for HTTP response buffer (cap)", kHttpResponseCap);
         StatusSet("OOM (heap exhausted)");
+        SaveActiveTabRuntime(active_tab_id);
         return;
     }
 
@@ -2630,9 +3073,14 @@ void DoFetch(const char* url)
     bool truncated = false;
     char content_type[128] = {};
     char content_disp[256] = {};
-    const FetchStatus st = FetchUrl(url, raw, kHttpResponseCap, &got, &code, &truncated, /*injected=*/nullptr,
-                                    /*injected_connect=*/nullptr, /*injected_connect_ctx=*/nullptr, content_type,
-                                    sizeof(content_type), content_disp, sizeof(content_disp));
+    bool redirected = false;
+    char final_url[kUrlCap] = {};
+    priv::SpkiPin leaf_spki{};
+    bool has_spki = false;
+    const FetchStatus st =
+        FetchUrl(url, raw, kHttpResponseCap, &got, &code, &truncated, /*injected=*/nullptr,
+                 /*injected_connect=*/nullptr, /*injected_connect_ctx=*/nullptr, content_type, sizeof(content_type),
+                 content_disp, sizeof(content_disp), &redirected, final_url, sizeof(final_url), &leaf_spki, &has_spki);
 
     if (st != FetchStatus::Ok)
     {
@@ -2665,11 +3113,36 @@ void DoFetch(const char* url)
             break;
         }
         mm::KFree(raw);
+        SaveActiveTabRuntime(active_tab_id);
         return;
     }
 
     g_state.status_code = code;
     g_state.truncated = truncated;
+    g_state.page_redirected = redirected;
+    g_state.page_has_spki = has_spki;
+    g_state.page_leaf_spki = leaf_spki;
+
+    const char* effective_url = (final_url[0] != '\0') ? final_url : url;
+    if (redirected && final_url[0] != '\0')
+    {
+        StrCopyCap(g_state.url, kUrlCap, effective_url);
+        g_state.url_len = StrLen(g_state.url);
+        SyncActiveTabFromState(nullptr);
+    }
+
+    // Re-evaluate privileged-origin status against the ACTUAL landed URL,
+    // redirect flag, and verified server-leaf SPKI pin (spec §13). Any
+    // redirect, scheme/port downgrade, dot-segment path, or SPKI mismatch
+    // auto-disarms before any script or page render runs.
+    if (g_priv.IsArmed() && !PageIsPrivilegedOrigin(effective_url, redirected, has_spki, leaf_spki))
+    {
+        g_priv.OnNavigation(false);
+        PrivBindingTeardownCurrent();
+        g_priv_confirm = false;
+        arch::SerialWrite("[priv] auto-disarm: landed origin failed SPKI/no-redirect predicate\n");
+    }
+
     // FetchUrl returned Ok — the navigation succeeded (a download or a
     // rendered page follows). Clear the pessimistic failure flag.
     g_state.last_fetch_failed = false;
@@ -2684,13 +3157,14 @@ void DoFetch(const char* url)
         const fat::Volume* dlv = fat::Fat32Volume(0);
         const u32 dl_index = (dlv != nullptr) ? NextDownloadIndex(dlv) : 0;
         char filename[68]; // room for long filenames (stem 52 + '.' + ext 12 + NUL)
-        DeriveDownloadFilename(url, content_type, content_disp, dl_index, filename, sizeof(filename));
+        DeriveDownloadFilename(effective_url, content_type, content_disp, dl_index, filename, sizeof(filename));
         SaveDownloadAs(raw, got, filename);
         mm::KFree(raw);
         // Record the navigation; do NOT RenderPage (status already set
         // by SaveDownloadAs to "Downloaded: <name>").
         if (!is_history_replay)
-            HistoryPush(url);
+            HistoryPush(effective_url);
+        SaveActiveTabRuntime(active_tab_id);
         return;
     }
 
@@ -2709,16 +3183,20 @@ void DoFetch(const char* url)
     // scrollbar gutter; clamped to the canvas width. DrawBody re-lays
     // nothing — it paints this display list at the live scroll offset.
     const u32 vw = (g_state.render_viewport_w != 0) ? g_state.render_viewport_w : 640;
-    RenderPage(g_state.body, g_state.body_len, url, vw);
+    RenderPage(g_state.body, g_state.body_len, effective_url, vw);
 
     mm::KFree(raw);
+
+    // Fetch and decode live 16x16 favicon (<link rel="icon"> or fallback
+    // /favicon.ico) on the fetch worker thread (never under CompositorLock).
+    FetchAndStoreActiveTabFavicon(effective_url, g_state.body, g_state.body_len);
 
     char status_buf[kStatusCap];
     FormatHttpStatus(status_buf, sizeof(status_buf), code, truncated);
     // Lock indicator: a leading "[S] " marks an HTTPS page whose
-    // chain verified (the only way a TLS fetch reaches Ok). The
-    // bitmap console font has no padlock glyph, so "[S]" stands in.
-    if (p.scheme_https)
+    // chain verified (using the final landed URL after any redirect).
+    const auto final_p = ParseUrl(effective_url);
+    if (final_p.ok && final_p.scheme_https)
     {
         StatusSet("[S] ");
         StrAppend(g_state.status, kStatusCap, status_buf);
@@ -2731,7 +3209,45 @@ void DoFetch(const char* url)
     // Add to history if this was a fresh navigation (not a
     // back/forward/reload replay — those reuse the slot in-place).
     if (!is_history_replay)
-        HistoryPush(url);
+        HistoryPush(effective_url);
+    SaveActiveTabRuntime(active_tab_id);
+}
+
+void FetchAndStoreActiveTabFavicon(const char* page_url, const char* html, u32 html_len)
+{
+    if (g_tabs.count == 0u || g_tabs.active >= g_tabs.count)
+        return;
+    const u32 target_idx = g_tabs.active;
+    g_tabs.ClearTabFavicon(target_idx);
+    if (page_url == nullptr || page_url[0] == '\0')
+        return;
+
+    char icon_url[kUrlCap] = {};
+    char rel_href[kUrlCap] = {};
+    if (html != nullptr && html_len > 0u && FaviconExtractLinkHref(html, html_len, rel_href, sizeof(rel_href)))
+    {
+        ResolveUrl(page_url, rel_href, icon_url, sizeof(icon_url));
+    }
+    if (icon_url[0] == '\0' && !FaviconDefaultUrl(page_url, icon_url, sizeof(icon_url)))
+        return;
+
+    u8* raw = static_cast<u8*>(mm::KMalloc(kFaviconMaxInputBytes));
+    if (raw == nullptr)
+        return;
+
+    u32 got = 0u;
+    u16 code = 0u;
+    bool trunc = false;
+    const FetchStatus st = FetchUrl(icon_url, raw, kFaviconMaxInputBytes, &got, &code, &trunc, nullptr);
+    if (st == FetchStatus::Ok && code >= 200u && code < 300u && got >= 4u)
+    {
+        TabFavicon decoded{};
+        if (FaviconDecodeTo16x16(raw, got, &decoded) && decoded.valid && target_idx < g_tabs.count)
+        {
+            g_tabs.SetTabFavicon(target_idx, decoded);
+        }
+    }
+    mm::KFree(raw);
 }
 
 // ---------------------------------------------------------------
@@ -2746,25 +3262,20 @@ void DoFetch(const char* url)
 
 void DrawBody(u32 cx, u32 cy, u32 cw, u32 ch, u32 fg, u32 bg)
 {
-    // Reserve Pass D toolbar + URL bar + status row at the top and the
-    // AppLabel footer at the bottom. The rendered page sits in the
-    // middle band, painted from the display list at the live pixel
-    // scroll offset. PrivRibbonH() adds the armed-state warning ribbon
-    // band (0 when disarmed, so the layout is unchanged off the
-    // privileged path).
-    const u32 top_reserved = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH() + 2;
-    const u32 bot_reserved = kFooterH + 2;
-    if (ch < top_reserved + bot_reserved)
+    // DrawBody now receives the reflowed content rect (below tab strip /
+    // toolbar / armed ribbon and shrunk by any docked Assistant or Library
+    // panels). Reserve a small 2 px top margin and the footer band at bottom.
+    const u32 top_reserved = 2u;
+    const u32 bot_reserved = kFooterH + 2u;
+    if (ch < top_reserved + bot_reserved || cw == 0u)
         return;
     const u32 view_h = ch - top_reserved - bot_reserved;
     const u32 sbw = duetos::drivers::video::kScrollbarWidth;
-    const u32 view_w = (cw > sbw + 4) ? cw - sbw : cw;
+    const u32 view_w = (cw > sbw + 4u) ? cw - sbw : cw;
 
     // Record the live viewport width so the NEXT fetch / reload lays the
-    // page out to the current window size. We do NOT re-run RenderPage
-    // here: the pipeline runs scripts and (pre-)fetches images, which is
-    // network I/O that must not happen under the compositor lock. A
-    // resize therefore reflows on the next reload, not live.
+    // page out to the current window size. Dock/undock/resize triggers an
+    // explicit RelayoutFromDoc outside DrawBody via MaybeReflowForDockChange().
     g_state.render_viewport_w = view_w;
 
     if (!g_state.render_ready || g_state.render_dl == nullptr)
@@ -2918,39 +3429,80 @@ void DrawList(u32 cx, u32 cy, u32 cw, u32 ch, const char* title, char list[][kUr
 // that unspoofability is the whole point of the mode.
 // ---------------------------------------------------------------
 
-// True iff `url` lexically satisfies the privileged origin:
-// https://claude.ai/code (exact scheme + host, path begins "/code").
-//
-// GAP: SPKI-pin + no-redirect — origin_predicate.h's IsPrivilegedOrigin
-// also requires `leafPin` matches the embedded claude.ai pin AND the page
-// was NOT reached via any 3xx/client redirect. The browser fetch path
-// (DoFetch/FetchUrl) does not yet surface the negotiated server-leaf SPKI
-// hash or a "reached-via-redirect" flag up to the chrome, so this check
-// covers only the scheme/host/path leg. Tighten to a full OriginCheck (and
-// route it through IsPrivilegedOrigin) once net::tls_socket exposes the
-// leaf SPKI + net::http exposes the redirect-observed flag. Until then the
-// kernel cap-gates (Task 8) remain the real enforcement; arming only skips
-// the interactive prompt, never the gate.
+// Pure lexical leg of the privileged-origin predicate (scheme=="https",
+// port==443, host=="claude.ai", dot-segment-free "/code" path). Routes through
+// origin_predicate's `IsPrivilegedOriginWithPins` so path normalization rules
+// stay identical between chrome selftests and live enforcement.
 bool UrlIsPrivilegedOrigin(const char* url)
 {
     const auto p = ParseUrl(url);
     if (!p.ok || !p.scheme_https)
         return false;
-    if (!StrEqI(p.host, "claude.ai"))
-        return false;
-    // Path must begin with "/code" (exactly, or "/code/..."): a literal
-    // prefix match — ParseUrl already strips the scheme/host.
-    const char* path = p.path;
-    if (path[0] != '/' || path[1] != 'c' || path[2] != 'o' || path[3] != 'd' || path[4] != 'e')
-        return false;
-    const char nxt = path[5];
-    return nxt == '\0' || nxt == '/' || nxt == '?' || nxt == '#';
+    char lower_host[256];
+    u32 i = 0;
+    for (; p.host[i] != '\0' && i + 1 < sizeof(lower_host); ++i)
+    {
+        char c = p.host[i];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        lower_host[i] = c;
+    }
+    lower_host[i] = '\0';
+    // Non-placeholder synthetic pin solely for the pure lexical helper; live
+    // arming and JS-binding installation ALWAYS call PageIsPrivilegedOrigin
+    // below against the real configured SPKI pin set.
+    priv::SpkiPin lexicalPin{};
+    for (u32 k = 0; k < 32u; ++k)
+        lexicalPin.sha256[k] = static_cast<u8>(0x31u + k);
+    priv::SpkiPinSet lexicalSet{};
+    lexicalSet.pins[0] = lexicalPin;
+    lexicalSet.count = 1u;
+    const priv::OriginCheck check{
+        .scheme = "https",
+        .host = lower_host,
+        .path = p.path,
+        .reachedViaRedirect = false,
+        .leafPin = &lexicalPin,
+        .port = p.port,
+    };
+    return priv::IsPrivilegedOriginWithPins(check, lexicalSet);
 }
 
-// The CURRENT live page's privileged-origin status (the rendered URL).
+// Full §13 privileged-origin enforcement for live loaded pages: requires
+// scheme=="https", port==443, host=="claude.ai", dot-segment-free "/code" path,
+// NO redirect observed, AND verified leaf SPKI matching a configured non-placeholder
+// pin in `priv::IsPrivilegedOrigin`.
+bool PageIsPrivilegedOrigin(const char* url, bool redirected, bool has_spki, const priv::SpkiPin& leaf_spki)
+{
+    const auto p = ParseUrl(url);
+    if (!p.ok || !p.scheme_https)
+        return false;
+    char lower_host[256];
+    u32 i = 0;
+    for (; p.host[i] != '\0' && i + 1 < sizeof(lower_host); ++i)
+    {
+        char c = p.host[i];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        lower_host[i] = c;
+    }
+    lower_host[i] = '\0';
+    const priv::OriginCheck check{
+        .scheme = "https",
+        .host = lower_host,
+        .path = p.path,
+        .reachedViaRedirect = redirected,
+        .leafPin = has_spki ? &leaf_spki : nullptr,
+        .port = p.port,
+    };
+    return priv::IsPrivilegedOrigin(check);
+}
+
+// The CURRENT live page's privileged-origin status (enforcing SPKI pin +
+// no-redirect + port 443 + dot-segment-free /code path).
 bool CurrentUrlIsPrivilegedOrigin()
 {
-    return UrlIsPrivilegedOrigin(g_state.url);
+    return PageIsPrivilegedOrigin(g_state.url, g_state.page_redirected, g_state.page_has_spki, g_state.page_leaf_spki);
 }
 
 // Chrome predicate: should the chrome render its crimson armed state?
@@ -3018,8 +3570,13 @@ void PrivArm()
     if (g_state.page_ctx == nullptr && g_state.page_doc != nullptr)
     {
         static char s_lazy_console[1024];
-        g_state.page_ctx =
-            duetos::web::JsDomContextCreate(g_state.page_doc, g_render_arena, s_lazy_console, sizeof(s_lazy_console));
+        const u32 tab_id = ActiveTabHandleId();
+        TabRuntime* tr = FindTabRuntime(tab_id);
+        if (tr != nullptr && tr->dom_buf != nullptr)
+        {
+            g_state.page_ctx = duetos::web::JsDomContextCreateForTab(tab_id, g_state.page_doc, tr->dom_arena,
+                                                                     s_lazy_console, sizeof(s_lazy_console));
+        }
     }
     if (g_state.page_ctx != nullptr && duetos::web::JsDomContextInstallPrivBinding(g_state.page_ctx, &g_priv_bind))
     {
@@ -3332,12 +3889,46 @@ void DrawTabStrip(u32 cx, u32 cy, u32 cw)
             FramebufferFillRect(t.x + 2U, t.y + 4U, (tw > 4U) ? tw - 4U : tw, 2U,
                                 armedTab ? pal.accent_danger : pal.accent_teal);
         const u32 chip = TabAccentColor(g_tabs.tabs[i].accent, armedTab, pal);
-        if (tw >= 18U)
+        const bool hasFavicon = g_tabs.tabs[i].favicon.valid && tw >= 24U;
+        if (hasFavicon)
+        {
+            const u32 fx = t.x + 6U;
+            const u32 fy = cy + ((kTabStripH > kTabFaviconDim) ? (kTabStripH - kTabFaviconDim) / 2U : 0U);
+            const u32 bgR = (tabbg >> 16U) & 0xFFU;
+            const u32 bgG = (tabbg >> 8U) & 0xFFU;
+            const u32 bgB = tabbg & 0xFFU;
+            for (u32 py = 0U; py < kTabFaviconDim; ++py)
+            {
+                for (u32 px = 0U; px < kTabFaviconDim; ++px)
+                {
+                    const u32 argb = g_tabs.tabs[i].favicon.pixels[py * kTabFaviconDim + px];
+                    const u32 a = (argb >> 24U) & 0xFFU;
+                    if (a == 0U)
+                        continue;
+                    u32 outRgb = argb & 0x00FFFFFFU;
+                    if (a < 255U)
+                    {
+                        const u32 sr = (argb >> 16U) & 0xFFU;
+                        const u32 sg = (argb >> 8U) & 0xFFU;
+                        const u32 sb = argb & 0xFFU;
+                        const u32 inv = 255U - a;
+                        const u32 r = (sr * a + bgR * inv) / 255U;
+                        const u32 g = (sg * a + bgG * inv) / 255U;
+                        const u32 b = (sb * a + bgB * inv) / 255U;
+                        outRgb = (r << 16U) | (g << 8U) | b;
+                    }
+                    duetos::drivers::video::FramebufferPutPixel(fx + px, fy + py, outRgb);
+                }
+            }
+        }
+        else if (tw >= 18U)
+        {
             duetos::drivers::video::FramebufferFillRoundRect(t.x + 8U, chipY, 8U, 8U, 2U, chip);
+        }
 
         // Close button rect and title clipping.
         const Rect cr = g_tabs.CloseRect(i, strip);
-        const u32 titleX = t.x + 20U;
+        const u32 titleX = hasFavicon ? (t.x + 26U) : (t.x + 20U);
         const u32 titleRight = (cr.w > 0 && cr.x > titleX + 2U) ? (cr.x - 2U) : (t.x + tw - 4U);
         if (titleRight > titleX)
         {
@@ -3682,15 +4273,10 @@ u32 LibraryCurrentItemCount()
 }
 
 // Translucent snap-gutter preview drawn while dragging a dockable surface into
-// one of the four body edges.
+// one of the four body edges (uses DockSurface::SnapPreviewRect directly).
 void DrawDockSnapGhost(const DockSurface& s, const Rect& body, const tokens::BrowserPalette& pal)
 {
-    if (!s.dragging || s.hoverEdge == DockEdge::None || body.w == 0U || body.h == 0U)
-        return;
-    DockSurface preview{};
-    preview.mode = DockMode::Docked;
-    preview.edge = s.hoverEdge;
-    const Rect gr = preview.SurfaceRect(body);
+    const Rect gr = s.SnapPreviewRect(body);
     if (gr.w == 0U || gr.h == 0U)
         return;
     duetos::drivers::video::FramebufferBlendRoundRect(gr.x, gr.y, gr.w, gr.h, tokens::kRadPanel, pal.focus_halo_argb);
@@ -3922,10 +4508,12 @@ bool HandleDockClick(DockSurface& s, const Rect& body, u32 cx, u32 cy, bool is_a
         s.Dismiss();
         if (is_assistant && g_state.mode == Mode::AssistantEdit)
             g_state.mode = Mode::View;
+        MaybeReflowForDockChange();
     }
     else if (hh == DockHeaderHit::ToggleDock)
     {
         s.ToggleDockFloat(body, DockEdge::Right);
+        MaybeReflowForDockChange();
     }
     else if (hh == DockHeaderHit::DragBar)
     {
@@ -3954,9 +4542,11 @@ bool HandleLibraryClick(const Rect& body, u32 cx, u32 cy)
     {
     case LibraryHitKind::Close:
         g_library.Dismiss();
+        MaybeReflowForDockChange();
         break;
     case LibraryHitKind::ToggleDock:
         g_library.ToggleDockFloat(body, DockEdge::Right);
+        MaybeReflowForDockChange();
         break;
     case LibraryHitKind::DragBar:
         g_library.DragBegin();
@@ -4040,37 +4630,36 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
         DrawPrivRibbon(cx, ribbon_y, cw);
 
     // Body / modal-list paint area starts BELOW the tab strip + toolbar band
-    // (+ the armed ribbon band when present).
+    // (+ the armed ribbon band when present). Compute the reflowed content rect
+    // after subtracting any docked Assistant / Library strips.
     const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
+    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
 
     if (g_state.fetch_in_flight)
     {
-        FramebufferDrawString(cx + 4, cy + top_band + 4, "Fetching... please wait.", dim, bg);
+        FramebufferDrawString(contentRect.x + 4, contentRect.y + 4, "Fetching... please wait.", dim, bg);
     }
     else if (g_state.mode == Mode::History)
     {
-        DrawList(cx, cy + top_band, cw, (ch > top_band + kFooterH) ? ch - top_band - kFooterH : 0,
+        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
                  "HISTORY (Enter:load Esc:back):", g_state.history, g_state.history_count, fg, dim, bg);
     }
     else if (g_state.mode == Mode::Bookmarks)
     {
-        DrawList(cx, cy + top_band, cw, (ch > top_band + kFooterH) ? ch - top_band - kFooterH : 0,
+        DrawList(contentRect.x, contentRect.y, contentRect.w, (contentRect.h > kFooterH) ? contentRect.h - kFooterH : 0,
                  "BOOKMARKS (Enter:load X:remove Esc:back):", g_state.bookmarks, g_state.bookmark_count, fg, dim, bg);
     }
     else if (ShowStartPage())
     {
-        const Rect content{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
-        DrawStartPage(content);
+        DrawStartPage(contentRect);
     }
     else
     {
-        DrawBody(cx, cy, cw, ch, fg, bg);
+        DrawBody(contentRect.x, contentRect.y, contentRect.w, contentRect.h, fg, bg);
     }
 
-    // Dockable surfaces overlay the content (Assistant + Library share the
-    // one DockSurface mechanism). `body` is the web-content rect below the
-    // chrome they float/dock within.
-    const Rect body{cx, cy + top_band, cw, (ch > top_band) ? ch - top_band : 0U};
+    // Dockable surfaces overlay/dock within `body`.
     char assistHelp[kAssistReplyCap];
     const char* replyLine;
     if (g_state.assistant_reply[0] != '\0')
@@ -4267,6 +4856,9 @@ void ShowBlankTab()
     g_state.render_total_h = 0;
     g_state.page_ctx = nullptr;
     g_state.page_doc = nullptr;
+    g_state.page_redirected = false;
+    g_state.page_has_spki = false;
+    g_state.page_leaf_spki = priv::SpkiPin{};
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
     g_state.body_len = 0;
@@ -4276,6 +4868,29 @@ void ShowBlankTab()
     g_state.scroll_y = 0;
     g_state.url[0] = '\0';
     g_state.url_len = 0;
+    duetos::web::JsDomContextDestroyForTab(ActiveTabHandleId());
+    if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+        g_tabs.ClearTabFavicon(g_tabs.active);
+    SaveActiveTabRuntime(ActiveTabHandleId());
+}
+
+void MaybeReflowForDockChange()
+{
+    if (g_state.fetch_in_flight || !g_state.render_ready || g_state.page_doc == nullptr)
+        return;
+    u32 cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!BrowserClientRect(&cx, &cy, &cw, &ch))
+        return;
+    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body{cx, cy + top_band, cw, (ch > top_band) ? (ch - top_band) : 0U};
+    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+    const u32 sbw = duetos::drivers::video::kScrollbarWidth;
+    const u32 view_w = (contentRect.w > sbw + 4u) ? (contentRect.w - sbw) : contentRect.w;
+    if (view_w > 0u && view_w != g_state.render_viewport_w)
+    {
+        (void)RelayoutFromDoc(g_state.page_doc, view_w);
+        SaveActiveTabRuntime(ActiveTabHandleId());
+    }
 }
 
 void ActivateTab(u32 idx, bool save_outgoing_scroll)
@@ -4284,10 +4899,13 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
     // is in flight, preventing tab-strip / g_state / g_priv desync.
     if (g_state.fetch_in_flight || g_tabs.count == 0 || idx >= g_tabs.count)
         return;
-    // Save outgoing tab scroll position before switching away (skipped when
-    // the caller already closed or cycled g_tabs.active).
+    // Save outgoing tab's full per-tab state (URL, history, scroll offset,
+    // layout display list, and JsDomContext) before switching away.
     if (save_outgoing_scroll && g_tabs.active < g_tabs.count)
+    {
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+        SaveActiveTabRuntime(g_tabs.tabs[g_tabs.active].id);
+    }
 
     // Privilege never survives a tab switch; disarm unconditionally up front.
     if (g_priv.IsArmed())
@@ -4301,8 +4919,19 @@ void ActivateTab(u32 idx, bool save_outgoing_scroll)
     EnsureActiveTabVisible();
 
     const Tab& target = g_tabs.tabs[g_tabs.active];
+    // Fast path: if the target tab already has a retained render + JsDomContext,
+    // restore its live state directly without re-fetching or resetting JS state.
+    if (RestoreTabRuntime(target.id))
+    {
+        g_state.mode = Mode::View;
+        MaybeReflowForDockChange();
+        return;
+    }
+
     if (target.url[0] == '\0')
     {
+        g_state.history_count = 0;
+        g_state.history_idx = 0;
         ShowBlankTab();
         return;
     }
@@ -4345,6 +4974,9 @@ void StartFetch(const char* url)
     {
         g_priv.OnNavigation(still_priv);
     }
+    g_state.page_redirected = false;
+    g_state.page_has_spki = false;
+    g_state.page_leaf_spki = priv::SpkiPin{};
     StrCopyCap(g_state.url, kUrlCap, url);
     g_state.url_len = StrLen(g_state.url);
     SyncActiveTabFromState(nullptr);
@@ -4401,11 +5033,14 @@ u32 ContentViewHeight()
     duetos::u32 cx = 0, cy = 0, cw = 0, ch = 0;
     if (!BrowserClientRect(&cx, &cy, &cw, &ch))
         return 0;
-    const u32 top_reserved = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH() + 2;
-    const u32 bot_reserved = kFooterH + 2;
-    if (ch < top_reserved + bot_reserved)
+    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body{cx, cy + top_band, cw, (ch > top_band) ? (ch - top_band) : 0U};
+    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+    const u32 top_reserved = 2u;
+    const u32 bot_reserved = kFooterH + 2u;
+    if (contentRect.h < top_reserved + bot_reserved)
         return 0;
-    return ch - top_reserved - bot_reserved;
+    return contentRect.h - top_reserved - bot_reserved;
 }
 
 // Scroll so the focused link's rect (document coords) is visible in the
@@ -4453,22 +5088,25 @@ bool ScreenToDoc(u32 screen_cx, u32 screen_cy, i32* out_doc_x, i32* out_doc_y)
     duetos::u32 client_x = 0, client_y = 0, client_w = 0, client_h = 0;
     if (!BrowserClientRect(&client_x, &client_y, &client_w, &client_h))
         return false;
-    const u32 top_reserved = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH() + 2;
-    const u32 bot_reserved = kFooterH + 2;
-    if (client_h < top_reserved + bot_reserved)
+    const u32 top_band = kTabStripH + kToolbarH + kUrlBarH + kStatusRowH + PrivRibbonH();
+    const Rect body{client_x, client_y + top_band, client_w, (client_h > top_band) ? (client_h - top_band) : 0U};
+    const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+    const u32 top_reserved = 2u;
+    const u32 bot_reserved = kFooterH + 2u;
+    if (contentRect.h < top_reserved + bot_reserved)
         return false;
-    const u32 view_h = client_h - top_reserved - bot_reserved;
-    const u32 body_top = client_y + top_reserved;
+    const u32 view_h = contentRect.h - top_reserved - bot_reserved;
+    const u32 body_top = contentRect.y + top_reserved;
     const u32 sbw = duetos::drivers::video::kScrollbarWidth;
-    const u32 body_right = (client_w > sbw) ? client_x + client_w - sbw : client_x + client_w;
+    const u32 body_right = (contentRect.w > sbw) ? contentRect.x + contentRect.w - sbw : contentRect.x + contentRect.w;
 
-    // Click must be inside the body band (excluding the scrollbar gutter).
-    if (screen_cx < client_x || screen_cx >= body_right)
+    // Click must be inside the reflowed body band (excluding the scrollbar gutter).
+    if (screen_cx < contentRect.x || screen_cx >= body_right)
         return false;
     if (screen_cy < body_top || screen_cy >= body_top + view_h)
         return false;
 
-    *out_doc_x = static_cast<i32>(screen_cx) - static_cast<i32>(client_x);
+    *out_doc_x = static_cast<i32>(screen_cx) - static_cast<i32>(contentRect.x);
     *out_doc_y = static_cast<i32>(screen_cy) - static_cast<i32>(body_top) + g_state.scroll_y;
     return true;
 }
@@ -4744,9 +5382,26 @@ void HandleUrlEditChar(char c)
     }
 }
 
+// Off-compositor worker thread for RemoteLlm queries so DNS/TLS never blocks
+// the compositor lock. Remote replies are strictly passive text — they NEVER
+// trigger browser navigation ("navigate:<url>" is local-heuristic-only).
+void AssistantWorker(void* arg_v)
+{
+    const char* query = static_cast<const char*>(arg_v);
+    char reply[kAssistReplyCap] = {};
+    if (!AssistantRemoteQuery(query, reply, sizeof(reply)))
+    {
+        AssistantRespond(query, reply, sizeof(reply));
+    }
+    StrCopyCap(g_state.assistant_reply, kAssistReplyCap, reply);
+    g_state.assistant_in_flight = false;
+    sched::SchedExit();
+}
+
 // Per-char input for the Assistant dock query line (Phase 2b interactive input).
-// Enter runs the local backend; a "navigate:<url>" reply is an intent that drives
-// the browser to that URL, anything else is shown as the reply above the input.
+// Enter runs either the asynchronous RemoteLlm worker (passive reply only) or
+// the local heuristic backend (where a "navigate:<url>" intent drives the
+// browser to that URL).
 void HandleAssistantEditChar(char c)
 {
     const u8 uc = static_cast<u8>(c);
@@ -4756,13 +5411,29 @@ void HandleAssistantEditChar(char c)
         g_assistant.Dismiss();
         return;
     }
-    if (uc == 0x0A) // Enter — send the query to the local backend
+    if (uc == 0x0A) // Enter — dispatch to RemoteLlm worker or LocalHeuristic
     {
-        if (g_state.assistant_input_len == 0)
+        if (g_state.assistant_input_len == 0 || g_state.assistant_in_flight)
             return;
-        char reply[kAssistReplyCap];
+        const bool local_intent = StrEqI(g_state.assistant_input, "help") ||
+                                  StrEqI(g_state.assistant_input, "status") ||
+                                  StrEqI(g_state.assistant_input, "arm?") ||
+                                  (g_state.assistant_input_len >= 5u && g_state.assistant_input[0] == 'o' &&
+                                   g_state.assistant_input[1] == 'p' && g_state.assistant_input[2] == 'e' &&
+                                   g_state.assistant_input[3] == 'n' && g_state.assistant_input[4] == ' ');
+        if (!local_intent && AssistantRemoteIsConfigured())
+        {
+            StrCopyCap(g_state.assistant_query_buf, kAssistInputCap, g_state.assistant_input);
+            g_state.assistant_input[0] = '\0';
+            g_state.assistant_input_len = 0;
+            StrCopyCap(g_state.assistant_reply, kAssistReplyCap, "Thinking...");
+            g_state.assistant_in_flight = true;
+            sched::SchedCreate(AssistantWorker, g_state.assistant_query_buf, "browser-assist");
+            return;
+        }
+        char reply[kAssistReplyCap] = {};
         AssistantRespond(g_state.assistant_input, reply, sizeof(reply));
-        // "navigate:<url>" reply → drive the browser to that URL.
+        // "navigate:<url>" reply is ONLY honoured from the local heuristic backend.
         const char* nav = "navigate:";
         bool isNav = true;
         for (u32 i = 0; nav[i] != '\0'; ++i)
@@ -4876,6 +5547,128 @@ bool SelfTestRedirect(bool /*https*/, const char* /*host*/, u16 /*port*/, net::h
     out->write = CannedRespWrite;
     out->ctx = &h->canned[i];
     return true;
+}
+
+// Reject loopback, RFC1918 private, link-local (cloud metadata), CGNAT,
+// unspecified, and multicast/reserved IPv4 destinations before dialing
+// RemoteLlm with a sealed bearer API key (SSRF defense).
+bool IsDisallowedRemoteLlmIp(const net::Ipv4Address& ip)
+{
+    const u8 a = ip.octets[0];
+    const u8 b = ip.octets[1];
+    if (a == 0u || a == 10u || a == 127u || a >= 224u)
+        return true;
+    if (a == 100u && b >= 64u && b <= 127u) // 100.64.0.0/10 CGNAT
+        return true;
+    if (a == 169u && b == 254u) // 169.254.0.0/16 link-local / IMDS
+        return true;
+    if (a == 172u && b >= 16u && b <= 31u) // 172.16.0.0/12 RFC1918
+        return true;
+    if (a == 192u && b == 168u) // 192.168.0.0/16 RFC1918
+        return true;
+    return false;
+}
+
+bool BrowserRemoteLlmTransport(const RemoteLlmRequest& req, char* respBuf, u32 respCap, u32* respLen, u32* httpStatus,
+                               void* /*ctx*/)
+{
+    if (respBuf == nullptr || respCap == 0u || respLen == nullptr || httpStatus == nullptr || req.url == nullptr ||
+        req.apiKey == nullptr || req.bodyJson == nullptr)
+    {
+        return false;
+    }
+    *respLen = 0u;
+    *httpStatus = 0u;
+
+    bool https = false;
+    char host[256] = {};
+    u16 port = 0u;
+    char path[1024] = {};
+    if (!net::http::ParseUrl(req.url, &https, host, sizeof(host), &port, path, sizeof(path)) || !https ||
+        port != 443u || host[0] == '\0')
+    {
+        return false; // RemoteLlm strictly requires HTTPS on port 443
+    }
+
+    // Resolve once and verify the destination IP is publicly routable before
+    // transmitting the sealed API key; pin the resolved IP into OpenTransport
+    // to eliminate DNS-rebinding TOCTOU.
+    net::Ipv4Address resolved_ip{};
+    if (!ResolveHost(host, &resolved_ip) || IsDisallowedRemoteLlmIp(resolved_ip))
+        return false;
+
+    char wireReq[kAssistantHttpsReqCap] = {};
+    duetos::crypto::ScopeWipe wipeWire(wireReq, sizeof(wireReq));
+    u32 wireLen = 0u;
+    if (!AssistantBuildHttpsPostRequest(host, path, req.apiKey, req.bodyJson, req.bodyLen, wireReq, sizeof(wireReq),
+                                        &wireLen))
+    {
+        return false;
+    }
+
+    net::http::HttpTransport transport{};
+    i32 sock = -1;
+    TlsState* tls = nullptr;
+    if (OpenTransport(/*https=*/true, host, port, &transport, &sock, &tls, nullptr, nullptr, &resolved_ip) !=
+        FetchStatus::Ok)
+    {
+        return false;
+    }
+
+    bool ok = true;
+    u32 sent = 0u;
+    while (sent < wireLen)
+    {
+        const i64 w = transport.write(transport.ctx, reinterpret_cast<const u8*>(wireReq + sent), wireLen - sent);
+        if (w <= 0)
+        {
+            ok = false;
+            break;
+        }
+        sent += static_cast<u32>(w);
+    }
+
+    u32 rawGot = 0u;
+    char* rawBuf = static_cast<char*>(mm::KMalloc(respCap + 1024u));
+    if (ok && rawBuf != nullptr)
+    {
+        while (rawGot < respCap + 1024u)
+        {
+            const i64 r =
+                transport.read(transport.ctx, reinterpret_cast<u8*>(rawBuf + rawGot), (respCap + 1024u) - rawGot);
+            if (r <= 0)
+                break;
+            rawGot += static_cast<u32>(r);
+        }
+    }
+    else
+    {
+        ok = false;
+    }
+
+    CloseTransport(sock, tls);
+
+    bool parsed = false;
+    if (ok && rawGot > 0u)
+    {
+        const char* bodyPtr = nullptr;
+        u32 bodyLen = 0u;
+        if (AssistantParseHttpsResponse(rawBuf, rawGot, httpStatus, &bodyPtr, &bodyLen) && bodyPtr != nullptr)
+        {
+            const u32 copy = (bodyLen < respCap - 1u) ? bodyLen : (respCap - 1u);
+            for (u32 i = 0u; i < copy; ++i)
+                respBuf[i] = bodyPtr[i];
+            respBuf[copy] = '\0';
+            *respLen = copy;
+            parsed = true;
+        }
+    }
+    if (rawBuf != nullptr)
+    {
+        duetos::crypto::VolatileZero(rawBuf, respCap + 1024u);
+        mm::KFree(rawBuf);
+    }
+    return parsed;
 }
 
 } // namespace
@@ -5103,7 +5896,10 @@ void BrowserNewTab()
     if (g_state.fetch_in_flight)
         return;
     if (g_tabs.count > 0 && g_tabs.active < g_tabs.count)
+    {
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+        SaveActiveTabRuntime(g_tabs.tabs[g_tabs.active].id);
+    }
     const u32 prev_count = g_tabs.count;
     const u32 idx = g_tabs.AddTab("", "New Tab", TabAccent::Native);
     if (idx >= g_tabs.count || g_tabs.count == prev_count)
@@ -5111,6 +5907,8 @@ void BrowserNewTab()
         StatusSet("tab limit reached (16)");
         return;
     }
+    g_state.history_count = 0;
+    g_state.history_idx = 0;
     EnsureActiveTabVisible();
     ShowBlankTab();
 }
@@ -5124,12 +5922,19 @@ void BrowserCloseTab()
         // Never drop below one tab; reset the sole tab to Home if it has a page.
         if (g_state.url[0] != '\0' || g_state.render_ready || g_state.last_fetch_failed)
         {
+            const u32 tid = g_tabs.tabs[0].id;
+            DestroyTabRuntime(tid);
             g_tabs.SetTabMeta(0, "", "DuetOS - Home", TabAccent::Native);
+            g_tabs.ClearTabFavicon(0);
             g_tabs.tabs[0].scrollY = 0;
+            g_state.history_count = 0;
+            g_state.history_idx = 0;
             ShowBlankTab();
         }
         return;
     }
+    const u32 closing_id = g_tabs.tabs[g_tabs.active].id;
+    DestroyTabRuntime(closing_id);
     g_tabs.CloseTab(g_tabs.active);
     ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
 }
@@ -5139,7 +5944,10 @@ void BrowserCycleTab(bool reverse)
     if (g_state.fetch_in_flight || g_tabs.count <= 1)
         return;
     if (g_tabs.active < g_tabs.count)
+    {
         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+        SaveActiveTabRuntime(g_tabs.tabs[g_tabs.active].id);
+    }
     const u32 next = g_tabs.CycleActive(reverse);
     ActivateTab(next, /*save_outgoing_scroll=*/false);
 }
@@ -5160,6 +5968,7 @@ void ToggleLibrarySection(LibrarySection section)
     if (g_library.mode != DockMode::Hidden && g_library_section == section)
     {
         g_library.Dismiss();
+        MaybeReflowForDockChange();
         return;
     }
     g_library_section = section;
@@ -6057,6 +6866,7 @@ void BrowserRenderSelfTest()
         SerialWriteHex(check);
         SerialWrite("\n");
         KBP_PROBE_V(duetos::debug::ProbeId::kBootSelftestFail, check);
+        DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
     };
 
     // A canned page exercising the full pipeline: an author stylesheet
@@ -6203,14 +7013,16 @@ void BrowserRenderSelfTest()
         }
     }
 
-    // Leave g_state clean — this ran against canned HTML, not a real
-    // navigation, so wipe the render handle so the live browser starts
-    // empty rather than showing the test page.
+    // Leave g_state and Slot 0 clean — this ran against canned HTML, not a real
+    // navigation, so release the default TabRuntime/JsDomContext slot too.
+    DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
     g_state.render_total_h = 0;
     g_state.body_len = 0;
     g_state.body[0] = '\0';
+    g_state.page_ctx = nullptr;
+    g_state.page_doc = nullptr;
     g_state.link_count = 0;
     g_state.focus_link = kNoLink;
     g_images.count = 0;
@@ -6355,8 +7167,9 @@ void BrowserLinksSelfTest()
                 "doc hit-test, FollowLink pending-nav target, focus-cycle)\n");
 
 restore:
-    // Restore the live desktop state. Wipe the render handle + link table
-    // so the live browser starts empty rather than showing the test page.
+    // Restore the live desktop state and release Slot 0's TabRuntime /
+    // JsDomContext so boot selftests leave zero occupied tab slots behind.
+    DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
     g_state.render_total_h = 0;
@@ -6595,6 +7408,7 @@ void BrowserClickSelfTest()
                 "via textContent readback, live re-render surfaces mutated text, hit-test node + href)\n");
 
 restore:
+    DestroyTabRuntime(duetos::web::kJsDomDefaultTabId);
     g_state.render_ready = false;
     g_state.render_dl = nullptr;
     g_state.render_total_h = 0;
@@ -6737,8 +7551,13 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 if (!g_state.fetch_in_flight && g_tabs.count > 1 && th.index < g_tabs.count)
                 {
                     const bool closing_active = (th.index == g_tabs.active);
+                    const u32 closing_id = g_tabs.tabs[th.index].id;
                     if (!closing_active && g_tabs.active < g_tabs.count)
+                    {
                         g_tabs.tabs[g_tabs.active].scrollY = g_state.scroll_y;
+                        SaveActiveTabRuntime(g_tabs.tabs[g_tabs.active].id);
+                    }
+                    DestroyTabRuntime(closing_id);
                     g_tabs.CloseTab(th.index);
                     if (closing_active)
                         ActivateTab(g_tabs.active, /*save_outgoing_scroll=*/false);
@@ -6821,6 +7640,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                     g_assistant.Dismiss();
                     if (g_state.mode == Mode::AssistantEdit)
                         g_state.mode = Mode::View;
+                    MaybeReflowForDockChange();
                 }
                 break;
             case OmniHitKind::Library:
@@ -6835,6 +7655,7 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                 else
                 {
                     g_library.Dismiss();
+                    MaybeReflowForDockChange();
                 }
                 break;
             case OmniHitKind::Menu:
@@ -6870,10 +7691,11 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
             const Rect body{client_x, body_top, client_w, (client_bottom > body_top) ? client_bottom - body_top : 0U};
             if (HandleLibraryClick(body, cx, cy) || HandleDockClick(g_assistant, body, cx, cy, /*is_assistant=*/true))
                 return;
-            // Start page (blank tab): route tile / prompt clicks.
+            // Start page (blank tab): route tile / prompt clicks inside the reflowed rect.
             if (ShowStartPage())
             {
-                const StartHit sh = g_startpage.HitTest(body, cx, cy);
+                const Rect contentRect = DockSurface::ReflowContentRect(body, g_assistant, g_library);
+                const StartHit sh = g_startpage.HitTest(contentRect, cx, cy);
                 if (sh.kind == StartHitKind::Tile && g_startpage.tiles[sh.index].url[0] != '\0')
                     StartFetch(g_startpage.tiles[sh.index].url);
                 else if (sh.kind == StartHitKind::Prompt)
@@ -6931,7 +7753,10 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                     // (the enclosing guard), so the fetch worker is not racing
                     // the same arenas.
                     if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
-                        RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+                    {
+                        (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+                        SaveActiveTabRuntime(ActiveTabHandleId());
+                    }
                 }
                 if (!prevented && href != nullptr && href[0] != '\0')
                     FollowHref(href);
@@ -6950,10 +7775,19 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
     }
     if (release_edge)
     {
+        bool dock_changed = false;
         if (g_library.dragging)
+        {
             g_library.DragEnd(body_all);
+            dock_changed = true;
+        }
         if (g_assistant.dragging)
+        {
             g_assistant.DragEnd(body_all);
+            dock_changed = true;
+        }
+        if (dock_changed)
+            MaybeReflowForDockChange();
         // Always dispatch MouseUp so a button pressed inside
         // the toolbar and dragged off clears its Pressed flag.
         const Event u{EventKind::MouseUp, cx, cy, 0U, 0U};
@@ -6970,11 +7804,26 @@ void BrowserMouseInput(duetos::u32 cx, duetos::u32 cy, duetos::u8 button_mask)
                     duetos::web::JsDomContextDispatchEvent(g_state.page_ctx, const_cast<duetos::web::Node*>(n),
                                                            "mouseup");
                     if (duetos::web::JsDomContextConsumeDirty(g_state.page_ctx))
-                        RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+                    {
+                        (void)RelayoutFromDoc(g_state.page_doc, g_state.render_viewport_w);
+                        SaveActiveTabRuntime(ActiveTabHandleId());
+                    }
                 }
             }
         }
     }
+}
+
+bool BrowserConfigureRemoteAssistantFromSealed(const duetos::u8* envelope, duetos::u32 envLen, const char* passphrase,
+                                               duetos::u32 passLen)
+{
+    return AssistantRemoteConfigureFromSealed(envelope, envLen, passphrase, passLen, &BrowserRemoteLlmTransport,
+                                              nullptr);
+}
+
+void BrowserTeardownRemoteAssistant()
+{
+    AssistantRemoteTeardown();
 }
 
 } // namespace duetos::apps::browser

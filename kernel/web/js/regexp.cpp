@@ -125,6 +125,8 @@ struct ReCompiler
     u32 nextGroup; // next capturing-group index (group 0 is the whole match)
     bool ignoreCase;
     bool unicode;
+    bool reverse;       // true while compiling a lookbehind body (?<= / ?<!)
+    bool hasAssertions; // set when any AssertStart is emitted
 
     u32 instBudget; // remaining instruction allowance (bounds total program)
     u32 depth;      // nested group recursion depth (capped at kReMaxParseDepth)
@@ -431,6 +433,104 @@ bool ParseEscapeCp(ReCompiler& c, char e, bool inClass, u32& outCp)
     return true;
 }
 
+// Rebase any fragment-relative instruction target(s) by `delta`.
+void RebaseInst(ReInst& s, u32 delta)
+{
+    if (s.op == ReOp::Jmp)
+        s.x += delta;
+    else if (s.op == ReOp::Split)
+    {
+        s.x += delta;
+        s.y += delta;
+    }
+    else if (s.op == ReOp::AssertStart)
+    {
+        s.x += delta;
+    }
+}
+
+bool PropNameEq(const char* a, u32 len, const char* lit)
+{
+    u32 n = 0;
+    while (lit[n] != '\0')
+        ++n;
+    if (len != n)
+        return false;
+    for (u32 i = 0; i < n; ++i)
+        if (a[i] != lit[i])
+            return false;
+    return true;
+}
+
+// Parse `{PropertyName}` after `\p` or `\P` was consumed (in 'u' mode).
+// Supports General_Category/gc prefix and canonical names/aliases.
+bool ParseUnicodeProperty(ReCompiler& c, u16& outBit)
+{
+    outBit = kPropNone;
+    if (c.Peek() != '{')
+    {
+        c.Fail(ErrorCode::InvalidArgument);
+        return false;
+    }
+    c.Adv(); // '{'
+    const u32 start = c.pos;
+    while (!c.Eof() && c.Peek() != '}')
+        c.Adv();
+    if (c.Eof() || c.Peek() != '}')
+    {
+        c.Fail(ErrorCode::InvalidArgument);
+        return false;
+    }
+    const char* name = c.p + start;
+    u32 nameLen = c.pos - start;
+    c.Adv(); // '}'
+
+    if (nameLen == 0)
+    {
+        c.Fail(ErrorCode::InvalidArgument);
+        return false;
+    }
+
+    // Optional General_Category= or gc= prefix.
+    if (nameLen > 3 && name[0] == 'g' && name[1] == 'c' && name[2] == '=')
+    {
+        name += 3;
+        nameLen -= 3;
+    }
+    else if (nameLen > 17 && PropNameEq(name, 17, "General_Category="))
+    {
+        name += 17;
+        nameLen -= 17;
+    }
+
+    if (PropNameEq(name, nameLen, "L") || PropNameEq(name, nameLen, "Letter"))
+        outBit = kPropLetter;
+    else if (PropNameEq(name, nameLen, "Lu") || PropNameEq(name, nameLen, "Uppercase_Letter"))
+        outBit = kPropUpper;
+    else if (PropNameEq(name, nameLen, "Ll") || PropNameEq(name, nameLen, "Lowercase_Letter"))
+        outBit = kPropLower;
+    else if (PropNameEq(name, nameLen, "N") || PropNameEq(name, nameLen, "Number"))
+        outBit = kPropNumber;
+    else if (PropNameEq(name, nameLen, "Nd") || PropNameEq(name, nameLen, "Decimal_Number"))
+        outBit = kPropDecimal;
+    else if (PropNameEq(name, nameLen, "ASCII"))
+        outBit = kPropAscii;
+    else if (PropNameEq(name, nameLen, "ASCII_Hex_Digit") || PropNameEq(name, nameLen, "AHex"))
+        outBit = kPropAsciiHex;
+    else if (PropNameEq(name, nameLen, "White_Space") || PropNameEq(name, nameLen, "space"))
+        outBit = kPropWhiteSpace;
+    else if (PropNameEq(name, nameLen, "P") || PropNameEq(name, nameLen, "Punctuation"))
+        outBit = kPropPunct;
+    else if (PropNameEq(name, nameLen, "S") || PropNameEq(name, nameLen, "Symbol"))
+        outBit = kPropSymbol;
+    else
+    {
+        c.Fail(ErrorCode::InvalidArgument);
+        return false;
+    }
+    return true;
+}
+
 // ---- fragment helpers ----
 
 // A 1-instruction fragment carrying `inst` (no internal targets).
@@ -467,13 +567,7 @@ Frag FragConcat(ReCompiler& c, const Frag& a, const Frag& b)
     for (u32 i = 0; i < b.len; ++i)
     {
         ReInst s = b.code[i];
-        if (s.op == ReOp::Jmp)
-            s.x += a.len;
-        else if (s.op == ReOp::Split)
-        {
-            s.x += a.len;
-            s.y += a.len;
-        }
+        RebaseInst(s, a.len);
         code[a.len + i] = s;
     }
     Frag f{code, total};
@@ -499,6 +593,18 @@ bool ParseUnicodeClassAtom(ReCompiler& c, ReClass* cls, bool& isShort, u32& outC
             return false;
         }
         const char e = c.Adv();
+        if (e == 'p' || e == 'P')
+        {
+            u16 bit = kPropNone;
+            if (!ParseUnicodeProperty(c, bit))
+                return false;
+            if (e == 'p')
+                cls->posProps |= bit;
+            else
+                cls->negProps |= bit;
+            isShort = true;
+            return true;
+        }
         if (ClassAddEscape(cls, e, /*unicode=*/true))
         {
             isShort = true;
@@ -532,6 +638,8 @@ Frag BuildCharClass(ReCompiler& c)
 
     cls->uniRangeStart = c.uniRangeCount;
     cls->uniRangeCount = 0;
+    cls->posProps = kPropNone;
+    cls->negProps = kPropNone;
     cls->negated = false;
     cls->matchNonAscii = false;
 
@@ -676,6 +784,8 @@ Frag BuildShorthand(ReCompiler& c, char e, bool& isShort)
     }
     cls->uniRangeStart = c.uniRangeCount;
     cls->uniRangeCount = 0;
+    cls->posProps = kPropNone;
+    cls->negProps = kPropNone;
     cls->negated = false;
     cls->matchNonAscii = false;
     if (!ClassAddEscape(cls, e, c.unicode))
@@ -732,12 +842,41 @@ Frag BuildCodePoint(ReCompiler& c, u32 cp)
     return FragSingle(c, inst);
 }
 
+// Build a lookaround assertion fragment:
+//   [0] AssertStart(x = 1 + inner.len + 1, y = flags)
+//   [1..inner.len] rebased inner
+//   [1+inner.len] AssertEnd
+Frag BuildAssertion(ReCompiler& c, const Frag& inner, bool positive, bool backward)
+{
+    if (!c.ok || !c.Charge(2))
+        return Frag{nullptr, 0};
+    const u32 total = 1u + inner.len + 1u;
+    ReInst* code = c.NewCode(total);
+    if (!code)
+        return Frag{nullptr, 0};
+    code[0].op = ReOp::AssertStart;
+    code[0].x = total;
+    code[0].y = (positive ? kReAssertPositive : 0u) | (backward ? kReAssertBackward : 0u);
+    for (u32 i = 0; i < inner.len; ++i)
+    {
+        ReInst s = inner.code[i];
+        RebaseInst(s, 1u);
+        code[1u + i] = s;
+    }
+    code[1u + inner.len].op = ReOp::AssertEnd;
+    c.hasAssertions = true;
+    return Frag{code, total};
+}
+
 // ---- forward decls ----
 Frag BuildAlt(ReCompiler& c);
 
-// atom := group | class | '.' | '^' | '$' | escape | literal.
-Frag BuildAtom(ReCompiler& c)
+// atom := group | lookaround | class | '.' | '^' | '$' | escape | literal.
+// Sets `isAssertion` / `isLookbehind` so BuildConcat can enforce quantifier rules.
+Frag BuildAtom(ReCompiler& c, bool& isAssertion, bool& isLookbehind)
 {
+    isAssertion = false;
+    isLookbehind = false;
     char ch = c.Peek();
     switch (ch)
     {
@@ -750,15 +889,37 @@ Frag BuildAtom(ReCompiler& c)
         }
         c.Adv();
         bool capturing = true;
+        bool lookaround = false;
+        bool lookPositive = false;
+        bool lookBackward = false;
         if (c.Peek() == '?' && c.Peek(1) == ':')
         {
             capturing = false;
             c.Adv();
             c.Adv();
         }
+        else if (c.Peek() == '?' && (c.Peek(1) == '=' || c.Peek(1) == '!'))
+        {
+            capturing = false;
+            lookaround = true;
+            lookPositive = (c.Peek(1) == '=');
+            lookBackward = false;
+            c.Adv();
+            c.Adv();
+        }
+        else if (c.Peek() == '?' && c.Peek(1) == '<' && (c.Peek(2) == '=' || c.Peek(2) == '!'))
+        {
+            capturing = false;
+            lookaround = true;
+            lookPositive = (c.Peek(2) == '=');
+            lookBackward = true;
+            c.Adv();
+            c.Adv();
+            c.Adv();
+        }
         else if (c.Peek() == '?')
         {
-            // (?=...) (?!...) (?<...) — lookahead/behind/named: GAP.
+            // Unsupported group extension (e.g. named groups (?<name>...)).
             c.Fail(ErrorCode::InvalidArgument);
             return Frag{nullptr, 0};
         }
@@ -772,9 +933,13 @@ Frag BuildAtom(ReCompiler& c)
             }
             groupNo = c.nextGroup++;
         }
+        const bool savedRev = c.reverse;
+        if (lookaround)
+            c.reverse = lookBackward;
         ++c.depth;
         Frag inner = BuildAlt(c);
         --c.depth;
+        c.reverse = savedRev;
         if (!c.ok)
             return Frag{nullptr, 0};
         if (c.Peek() != ')')
@@ -783,15 +948,21 @@ Frag BuildAtom(ReCompiler& c)
             return Frag{nullptr, 0};
         }
         c.Adv(); // ')'
+        if (lookaround)
+        {
+            isAssertion = true;
+            isLookbehind = lookBackward;
+            return BuildAssertion(c, inner, lookPositive, lookBackward);
+        }
         if (!capturing)
             return inner;
-        // Wrap: Save(2g) ; inner ; Save(2g+1).
+        // Wrap: Save(2g) ; inner ; Save(2g+1) (reversed inside lookbehind).
         ReInst s0{};
         s0.op = ReOp::Save;
-        s0.n = 2 * groupNo;
+        s0.n = c.reverse ? (2 * groupNo + 1) : (2 * groupNo);
         ReInst s1{};
         s1.op = ReOp::Save;
-        s1.n = 2 * groupNo + 1;
+        s1.n = c.reverse ? (2 * groupNo) : (2 * groupNo + 1);
         Frag pre = FragSingle(c, s0);
         Frag post = FragSingle(c, s1);
         Frag body = FragConcat(c, pre, inner);
@@ -810,6 +981,7 @@ Frag BuildAtom(ReCompiler& c)
     case '^':
     {
         c.Adv();
+        isAssertion = true;
         ReInst inst{};
         inst.op = ReOp::AssertBol;
         return FragSingle(c, inst);
@@ -817,6 +989,7 @@ Frag BuildAtom(ReCompiler& c)
     case '$':
     {
         c.Adv();
+        isAssertion = true;
         ReInst inst{};
         inst.op = ReOp::AssertEol;
         return FragSingle(c, inst);
@@ -832,8 +1005,58 @@ Frag BuildAtom(ReCompiler& c)
         char e = c.Adv();
         if (e == 'b' || e == 'B')
         {
+            isAssertion = true;
             ReInst inst{};
             inst.op = (e == 'b') ? ReOp::AssertWordB : ReOp::AssertNotWordB;
+            return FragSingle(c, inst);
+        }
+        // Unicode property escapes: \p{...} / \P{...} (valid in 'u' mode).
+        if (c.unicode && (e == 'p' || e == 'P'))
+        {
+            u16 bit = kPropNone;
+            if (!ParseUnicodeProperty(c, bit))
+                return Frag{nullptr, 0};
+            ReClass* cls = nullptr;
+            u32 idx = c.NewClass(cls);
+            if (!c.ok)
+                return Frag{nullptr, 0};
+            cls->uniRangeStart = c.uniRangeCount;
+            cls->uniRangeCount = 0;
+            cls->posProps = (e == 'p') ? bit : kPropNone;
+            cls->negProps = (e == 'P') ? bit : kPropNone;
+            cls->negated = false;
+            cls->matchNonAscii = false;
+            ReInst inst{};
+            inst.op = ReOp::Class;
+            inst.n = idx;
+            return FragSingle(c, inst);
+        }
+        // Numeric backreferences: \1..\9 (and multi-digit \10..\15).
+        if (e >= '1' && e <= '9')
+        {
+            u32 refNum = static_cast<u32>(e - '0');
+            if (c.unicode)
+            {
+                while (!c.Eof() && IsDigit(c.Peek()))
+                {
+                    if (refNum < 1000u)
+                        refNum = refNum * 10u + static_cast<u32>(c.Adv() - '0');
+                    else
+                        c.Adv();
+                }
+            }
+            else if (!c.Eof() && IsDigit(c.Peek()))
+            {
+                const u32 two = refNum * 10u + static_cast<u32>(c.Peek() - '0');
+                if (two < kReMaxGroups)
+                {
+                    c.Adv();
+                    refNum = two;
+                }
+            }
+            ReInst inst{};
+            inst.op = ReOp::Backref;
+            inst.n = refNum;
             return FragSingle(c, inst);
         }
         bool isShort = false;
@@ -953,13 +1176,7 @@ Frag QuantOptional(ReCompiler& c, const Frag& atom, bool lazy)
     for (u32 i = 0; i < atom.len; ++i)
     {
         ReInst s = atom.code[i];
-        if (s.op == ReOp::Jmp)
-            s.x += 1;
-        else if (s.op == ReOp::Split)
-        {
-            s.x += 1;
-            s.y += 1;
-        }
+        RebaseInst(s, 1u);
         code[1 + i] = s;
     }
     return Frag{code, total};
@@ -981,13 +1198,7 @@ Frag QuantStar(ReCompiler& c, const Frag& atom, bool lazy)
     for (u32 i = 0; i < atom.len; ++i)
     {
         ReInst s = atom.code[i];
-        if (s.op == ReOp::Jmp)
-            s.x += 1;
-        else if (s.op == ReOp::Split)
-        {
-            s.x += 1;
-            s.y += 1;
-        }
+        RebaseInst(s, 1u);
         code[1 + i] = s;
     }
     code[1 + atom.len].op = ReOp::Jmp;
@@ -1099,17 +1310,26 @@ Frag ApplyQuantifier(ReCompiler& c, const Frag& atom, u32 lo, u32 hi, bool lazy)
 }
 
 // concat := (atom quantifier?)*
+// Inside a lookbehind (`c.reverse == true`), items are concatenated in reverse
+// order so the VM can scan backwards from the assertion position in O(n) time.
 Frag BuildConcat(ReCompiler& c)
 {
     Frag acc{nullptr, 0};
     bool haveAcc = false;
+
+    Frag* revItems = nullptr;
+    u32 revCount = 0;
+    u32 revCap = 0;
+
     while (c.ok && !c.Eof())
     {
         char ch = c.Peek();
         if (ch == '|' || ch == ')')
             break;
 
-        Frag atom = BuildAtom(c);
+        bool isAssertion = false;
+        bool isLookbehind = false;
+        Frag atom = BuildAtom(c, isAssertion, isLookbehind);
         if (!c.ok)
             return Frag{nullptr, 0};
 
@@ -1145,6 +1365,11 @@ Frag BuildConcat(ReCompiler& c)
 
         if (haveQuant)
         {
+            if (isLookbehind || (c.unicode && isAssertion))
+            {
+                c.Fail(ErrorCode::InvalidArgument);
+                return Frag{nullptr, 0};
+            }
             bool lazy = false;
             if (c.Peek() == '?')
             {
@@ -1161,14 +1386,57 @@ Frag BuildConcat(ReCompiler& c)
                 return Frag{nullptr, 0};
         }
 
-        if (!haveAcc)
+        if (c.reverse)
         {
-            acc = atom;
-            haveAcc = true;
+            if (revCount >= revCap)
+            {
+                u32 newCap = revCap ? revCap * 2u : 8u;
+                if (newCap > kReMaxProgram)
+                    newCap = kReMaxProgram;
+                if (revCount >= newCap)
+                {
+                    c.Fail(ErrorCode::Overflow);
+                    return Frag{nullptr, 0};
+                }
+                Frag* nb = c.arena.NewArray<Frag>(newCap);
+                if (!nb)
+                {
+                    c.Fail(ErrorCode::OutOfMemory);
+                    return Frag{nullptr, 0};
+                }
+                for (u32 i = 0; i < revCount; ++i)
+                    nb[i] = revItems[i];
+                revItems = nb;
+                revCap = newCap;
+            }
+            revItems[revCount++] = atom;
         }
         else
-            acc = FragConcat(c, acc, atom);
+        {
+            if (!haveAcc)
+            {
+                acc = atom;
+                haveAcc = true;
+            }
+            else
+                acc = FragConcat(c, acc, atom);
+        }
     }
+
+    if (c.reverse)
+    {
+        if (revCount == 0)
+            return Frag{nullptr, 0};
+        acc = revItems[revCount - 1u];
+        for (u32 i = revCount - 1u; i > 0; --i)
+        {
+            acc = FragConcat(c, acc, revItems[i - 1u]);
+            if (!c.ok)
+                return Frag{nullptr, 0};
+        }
+        return acc;
+    }
+
     if (!haveAcc)
     {
         // empty concatenation matches the empty string: a zero-length
@@ -1250,13 +1518,7 @@ Frag BuildAlt(ReCompiler& c)
         for (u32 i = 0; i < br.len; ++i)
         {
             ReInst s = br.code[i];
-            if (s.op == ReOp::Jmp)
-                s.x += lBody;
-            else if (s.op == ReOp::Split)
-            {
-                s.x += lBody;
-                s.y += lBody;
-            }
+            RebaseInst(s, lBody);
             code[lBody + i] = s;
         }
         code[jmp].op = ReOp::Jmp;
@@ -1268,13 +1530,7 @@ Frag BuildAlt(ReCompiler& c)
     for (u32 i = 0; i < last.len; ++i)
     {
         ReInst s = last.code[i];
-        if (s.op == ReOp::Jmp)
-            s.x += out;
-        else if (s.op == ReOp::Split)
-        {
-            s.x += out;
-            s.y += out;
-        }
+        RebaseInst(s, out);
         code[out + i] = s;
     }
     return Frag{code, total};
@@ -1342,14 +1598,27 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
         uniRangeCap = kReMaxUnicodeRanges;
     }
 
-    ReCompiler c{arena, pattern, patLen,        0, classes, kReMaxClasses, 0, uniRanges, uniRangeCap, 0, 1,
-                 ic,    unicode, kReMaxProgram, 0, true,    ErrorCode::Ok};
+    ReCompiler c{arena, pattern, patLen,  0,     classes, kReMaxClasses, 0, uniRanges, uniRangeCap,  0,
+                 1,     ic,      unicode, false, false,   kReMaxProgram, 0, true,      ErrorCode::Ok};
 
     Frag body = BuildAlt(c);
     if (c.ok && !c.Eof())
         c.Fail(ErrorCode::InvalidArgument); // stray ')' / trailing input
     if (!c.ok)
         return Err{c.err};
+
+    // Validate numeric backreferences against total capturing group count.
+    for (u32 i = 0; i < body.len; ++i)
+    {
+        if (body.code[i].op == ReOp::Backref)
+        {
+            if (body.code[i].n == 0 || body.code[i].n >= c.nextGroup)
+            {
+                if (unicode)
+                    return Err{ErrorCode::InvalidArgument};
+            }
+        }
+    }
 
     // Final program: body ; Match. (Group 0 is recorded by ReExec's outer
     // Save pair, not an in-pattern Save.)
@@ -1370,6 +1639,7 @@ Result<ReProgram*> ReCompile(Arena& arena, const char* pattern, u32 patLen, cons
     prog->uniRanges = uniRanges;
     prog->uniRangeCount = c.uniRangeCount;
     prog->groupCount = c.nextGroup; // includes group 0
+    prog->hasAssertions = c.hasAssertions;
     prog->global = g;
     prog->ignoreCase = ic;
     prog->multiline = ml;

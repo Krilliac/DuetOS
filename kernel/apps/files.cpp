@@ -900,9 +900,25 @@ void TypeaheadAppend(char c)
     KLOG_DEBUG_S("files", "typeahead append", "buf", g_state.typeahead_buf);
 }
 
+bool IsWritableRamfsDir(const duetos::fs::RamfsNode* dir)
+{
+    const duetos::fs::RamfsNode* writable = duetos::fs::RamfsWritableDir();
+    return dir != nullptr && writable != nullptr && dir == writable;
+}
+
 u32 CountChildren(const duetos::fs::RamfsNode* dir)
 {
-    if (dir == nullptr || dir->children == nullptr)
+    if (dir == nullptr)
+        return 0;
+    if (IsWritableRamfsDir(dir))
+    {
+        duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+        u32 n = 0;
+        if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &n))
+            return 0;
+        return n;
+    }
+    if (dir->children == nullptr)
         return 0;
     u32 n = 0;
     while (dir->children[n] != nullptr)
@@ -1354,7 +1370,23 @@ const char* RawModeEntryName(u32 raw_idx, char (&scratch)[65])
         return scratch;
     }
     const duetos::fs::RamfsNode* cur = RamfsCur();
-    if (cur == nullptr || cur->children == nullptr)
+    if (cur == nullptr)
+        return nullptr;
+    if (IsWritableRamfsDir(cur))
+    {
+        duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+        u32 total = 0;
+        if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &total))
+            return nullptr;
+        if (raw_idx >= total)
+            return nullptr;
+        u32 k = 0;
+        for (; k < 64 && snap[raw_idx].name[k] != '\0'; ++k)
+            scratch[k] = snap[raw_idx].name[k];
+        scratch[k] = '\0';
+        return scratch;
+    }
+    if (cur->children == nullptr)
         return nullptr;
     const u32 total = CountChildren(cur);
     if (raw_idx >= total || cur->children[raw_idx] == nullptr)
@@ -1783,7 +1815,27 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
         }
     }
     header[h_off] = '\0';
-    const u32 n = ModeCount();
+    const bool writable = IsWritableRamfsDir(cur);
+    duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+    u32 snap_n = 0;
+    u32 snap_vis_map[duetos::fs::kRamfsDynamicCap];
+    u32 n = 0;
+    if (writable)
+    {
+        if (duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n))
+        {
+            const bool filtering = FilterIsFiltering();
+            for (u32 k = 0; k < snap_n; ++k)
+            {
+                if (!filtering || ux::ContainsCi(snap[k].name, g_state.filter.buf))
+                    snap_vis_map[n++] = k;
+            }
+        }
+    }
+    else
+    {
+        n = ModeCount();
+    }
     DrawListHeaderWithCount(cx, cy, cw, header, n, 0x0080F088);
 
     if (n == 0 && FilterIsFiltering())
@@ -1801,12 +1853,19 @@ void DrawRamfs(u32 cx, u32 cy, u32 cw, u32 ch)
     for (u32 i = 0; i < max_rows && first + i < n; ++i)
     {
         const u32 idx = first + i;
+        const bool hovered = (idx + 1U == g_state.hover_row_1);
+        if (writable)
+        {
+            const auto& entry = snap[snap_vis_map[idx]];
+            DrawRowGeneric(cx, list_top + i * row_h, cw, i, entry.is_dir, entry.name,
+                           entry.is_dir ? 0 : entry.file_size, idx == sel, 0, nullptr, 0, hovered);
+            continue;
+        }
         const u32 raw_idx = FilteredToRaw(idx);
-        const duetos::fs::RamfsNode* child = cur->children[raw_idx];
+        const duetos::fs::RamfsNode* child = (cur->children != nullptr) ? cur->children[raw_idx] : nullptr;
         if (child == nullptr)
             break;
         const bool is_dir = (child->type == duetos::fs::RamfsNodeType::kDir);
-        const bool hovered = (idx + 1U == g_state.hover_row_1);
         // ramfs payloads are already resident, so the ABI badge can be
         // read off the image header instead of guessed from the name.
         DrawRowGeneric(cx, list_top + i * row_h, cw, i, is_dir, child->name, is_dir ? 0 : child->file_size, idx == sel,
@@ -2511,12 +2570,12 @@ void DrawFn(u32 cx, u32 cy, u32 cw, u32 ch, void* /*cookie*/)
 // Returns true if the file was an executable and a spawn was
 // attempted (regardless of whether the spawn ultimately
 // succeeded — caller doesn't need to retry).
-bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
+bool MaybeLaunchRamfsBytes(const char* name, const duetos::u8* file_bytes, duetos::u64 file_size)
 {
-    if (sel == nullptr || sel->name == nullptr || sel->file_bytes == nullptr || sel->file_size == 0)
+    if (name == nullptr || file_bytes == nullptr || file_size == 0)
         return false;
-    const bool is_exe = EndsWithCi(sel->name, ".exe");
-    const bool is_elf = EndsWithCi(sel->name, ".elf");
+    const bool is_exe = EndsWithCi(name, ".exe");
+    const bool is_elf = EndsWithCi(name, ".elf");
     if (!is_exe && !is_elf)
         return false;
     char tag[40];
@@ -2528,21 +2587,21 @@ bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
         ++ti;
     }
     duetos::u32 ni = 0;
-    while (ti < sizeof(tag) - 1 && sel->name[ni] != '\0')
+    while (ti < sizeof(tag) - 1 && name[ni] != '\0')
     {
-        tag[ti++] = sel->name[ni++];
+        tag[ti++] = name[ni++];
     }
     tag[ti] = '\0';
-    const duetos::u64 pid = is_exe ? duetos::core::SpawnPeFile(tag, sel->file_bytes, sel->file_size, UserLaunchCaps(),
-                                                               duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
-                                                               duetos::core::kTickBudgetSandbox)
-                                   : duetos::core::SpawnElfFile(tag, sel->file_bytes, sel->file_size, UserLaunchCaps(),
-                                                                duetos::fs::RamfsSandboxRoot(), kUserLaunchFrames,
-                                                                duetos::core::kTickBudgetSandbox);
+    const duetos::u64 pid =
+        is_exe
+            ? duetos::core::SpawnPeFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
+                                        kUserLaunchFrames, duetos::core::kTickBudgetSandbox)
+            : duetos::core::SpawnElfFile(tag, file_bytes, file_size, UserLaunchCaps(), duetos::fs::RamfsSandboxRoot(),
+                                         kUserLaunchFrames, duetos::core::kTickBudgetSandbox);
     duetos::arch::SerialWrite("[files] launch ");
     duetos::arch::SerialWrite(is_exe ? "PE" : "ELF");
     duetos::arch::SerialWrite(" name=");
-    duetos::arch::SerialWrite(sel->name);
+    duetos::arch::SerialWrite(name);
     duetos::arch::SerialWrite(pid != 0 ? " spawn=OK pid=" : " spawn=FAIL");
     if (pid != 0)
     {
@@ -2559,6 +2618,13 @@ bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
     duetos::arch::SerialWrite("\n");
     duetos::drivers::video::NotifyShow(pid != 0 ? "launched" : "launch failed");
     return true;
+}
+
+bool MaybeLaunchRamfsExe(const duetos::fs::RamfsNode* sel)
+{
+    if (sel == nullptr)
+        return false;
+    return MaybeLaunchRamfsBytes(sel->name, sel->file_bytes, sel->file_size);
 }
 
 // FAT32 counterpart: launch an operator-selected .EXE via SpawnPeFromFat32
@@ -3710,15 +3776,79 @@ bool FilesFeedChar(char c)
         if (g_state.mode == Mode::Ramfs)
         {
             const duetos::fs::RamfsNode* cur = RamfsCur();
-            if (cur == nullptr || cur->children == nullptr)
+            if (cur == nullptr)
                 return true;
-            const u32 vis_n = ModeCount();
-            if (g_state.ramfs_selection >= vis_n)
+            if (IsWritableRamfsDir(cur))
+            {
+                duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+                u32 snap_n = 0;
+                if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n))
+                    return true;
+                const bool filtering = FilterIsFiltering();
+                u32 seen = 0;
+                u32 match_idx = snap_n;
+                for (u32 k = 0; k < snap_n; ++k)
+                {
+                    if (!filtering || ux::ContainsCi(snap[k].name, g_state.filter.buf))
+                    {
+                        if (seen == g_state.ramfs_selection)
+                        {
+                            match_idx = k;
+                            break;
+                        }
+                        ++seen;
+                    }
+                }
+                if (match_idx >= snap_n)
+                    return true;
+                const auto& entry = snap[match_idx];
+                u64 nlen = 0;
+                while (nlen < duetos::fs::kRamfsDynamicNameMax && entry.name[nlen] != '\0')
+                    ++nlen;
+                const duetos::fs::RamfsNode* wsel = duetos::fs::RamfsFindWritableChild(entry.name, nlen);
+                if (wsel == nullptr)
+                    return true;
+                if (entry.is_dir)
+                {
+                    if (g_state.ramfs_depth < kMaxDepth)
+                    {
+                        g_state.ramfs_stack[g_state.ramfs_depth++] = wsel;
+                        g_state.ramfs_selection = 0;
+                        g_state.filter.Clear();
+                    }
+                    return true;
+                }
+                // Copy writable `/scratch` payload under `g_ramfs_mut_lock` via
+                // `RamfsCopyFileBytes` and use the snapshotted name so we never
+                // dereference mutable `RamfsNode::name`/`file_bytes` unlocked.
+                bool launched = false;
+                if (EndsWithCi(entry.name, ".exe") || EndsWithCi(entry.name, ".elf"))
+                {
+                    duetos::u8 scratch_bytes[duetos::fs::kRamfsDynamicFileMax];
+                    const u64 copied = duetos::fs::RamfsCopyFileBytes(wsel, 0, scratch_bytes, sizeof(scratch_bytes));
+                    if (copied > 0)
+                        launched = MaybeLaunchRamfsBytes(entry.name, scratch_bytes, copied);
+                }
+                if (!launched)
+                {
+                    duetos::arch::SerialWrite("[files] open file name=");
+                    duetos::arch::SerialWrite(entry.name[0] != '\0' ? entry.name : "(unnamed)");
+                    duetos::arch::SerialWrite("\n");
+                }
                 return true;
-            const u32 raw_idx = FilteredToRaw(g_state.ramfs_selection);
-            if (raw_idx >= CountChildren(cur))
-                return true;
-            const duetos::fs::RamfsNode* sel = cur->children[raw_idx];
+            }
+            const duetos::fs::RamfsNode* sel = nullptr;
+            {
+                if (cur->children == nullptr)
+                    return true;
+                const u32 vis_n = ModeCount();
+                if (g_state.ramfs_selection >= vis_n)
+                    return true;
+                const u32 raw_idx = FilteredToRaw(g_state.ramfs_selection);
+                if (raw_idx >= CountChildren(cur))
+                    return true;
+                sel = cur->children[raw_idx];
+            }
             if (sel == nullptr)
                 return true;
             if (sel->type == duetos::fs::RamfsNodeType::kDir)
@@ -4024,7 +4154,10 @@ void FilesSelfTest()
             }
             else
             {
-                const u32 before_n = CountChildren(scratch);
+                duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+                u32 before_n = 0;
+                const bool snap_ok =
+                    duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &before_n);
                 const u32 prev_depth = g_state.ramfs_depth;
                 const duetos::fs::RamfsNode* prev_stack1 = g_state.ramfs_stack[1];
                 const u32 prev_sel = g_state.ramfs_selection;
@@ -4032,16 +4165,18 @@ void FilesSelfTest()
                 g_state.ramfs_depth = 2;
                 g_state.ramfs_selection = before_n > 0 ? before_n - 1 : 0;
                 u32 target_row = before_n;
-                for (u32 i = 0; i < before_n; ++i)
+                if (snap_ok)
                 {
-                    if (scratch->children[i] != nullptr && scratch->children[i]->name != nullptr &&
-                        scratch->children[i]->name[0] == 's' && scratch->children[i]->name[1] == 'e')
+                    for (u32 i = 0; i < before_n; ++i)
                     {
-                        target_row = i;
-                        break;
+                        if (snap[i].name[0] == 's' && snap[i].name[1] == 'e')
+                        {
+                            target_row = i;
+                            break;
+                        }
                     }
                 }
-                if (target_row >= before_n)
+                if (!snap_ok || target_row >= before_n)
                 {
                     (void)duetos::fs::RamfsUnlink(scratch, "selftest_del.txt");
                     pass = false;
@@ -4742,17 +4877,43 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
     // Ramfs DELETE (47): unlink writable ramfs entries via RamfsUnlink
     // and refresh UI/selection; protected constinit system entries return
     // RamfsStatus::ReadOnly and surface a clear status notification.
+    // On `/scratch`, snapshot under `g_ramfs_mut_lock` via
+    // `fs::RamfsSnapshotWritableDir` so we never read `cur->children[ctx]->name`
+    // unlocked across SMP cores.
     if (action == 47)
     {
         if (g_state.mode != Mode::Ramfs)
             return;
         const duetos::fs::RamfsNode* cur = RamfsCur();
-        if (cur == nullptr || cur->children == nullptr)
+        if (cur == nullptr)
             return;
-        const u32 raw_n = CountChildren(cur);
-        if (ctx >= raw_n || cur->children[ctx] == nullptr || cur->children[ctx]->name == nullptr)
-            return;
-        const duetos::fs::RamfsStatus st = duetos::fs::RamfsUnlink(cur, cur->children[ctx]->name);
+        char target_name[duetos::fs::kRamfsDynamicNameMax] = {};
+        if (IsWritableRamfsDir(cur))
+        {
+            duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+            u32 snap_n = 0;
+            if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n))
+                return;
+            if (ctx >= snap_n || snap[ctx].name[0] == '\0')
+                return;
+            u32 k = 0;
+            for (; k + 1 < sizeof(target_name) && snap[ctx].name[k] != '\0'; ++k)
+                target_name[k] = snap[ctx].name[k];
+            target_name[k] = '\0';
+        }
+        else
+        {
+            if (cur->children == nullptr)
+                return;
+            const u32 raw_n = CountChildren(cur);
+            if (ctx >= raw_n || cur->children[ctx] == nullptr || cur->children[ctx]->name == nullptr)
+                return;
+            u32 k = 0;
+            for (; k + 1 < sizeof(target_name) && cur->children[ctx]->name[k] != '\0'; ++k)
+                target_name[k] = cur->children[ctx]->name[k];
+            target_name[k] = '\0';
+        }
+        const duetos::fs::RamfsStatus st = duetos::fs::RamfsUnlink(cur, target_name);
         if (st == duetos::fs::RamfsStatus::Ok)
         {
             const u32 c = ModeCount();
@@ -4835,15 +4996,31 @@ void FilesDispatchContextAction(duetos::u32 action, duetos::u32 ctx)
         else // Ramfs
         {
             const auto* cur = RamfsCur();
-            if (cur == nullptr || cur->children == nullptr)
+            if (cur == nullptr)
                 return;
-            const auto* child = cur->children[ctx];
-            if (child == nullptr)
-                return;
-            for (u32 i = 0; child->name[i] != '\0' && i + 1 < sizeof(nm); ++i)
-                nm[i] = child->name[i];
-            is_dir = child->type == duetos::fs::RamfsNodeType::kDir;
-            size = is_dir ? 0 : child->file_size;
+            if (IsWritableRamfsDir(cur))
+            {
+                duetos::fs::RamfsDirEntrySnapshot snap[duetos::fs::kRamfsDynamicCap];
+                u32 snap_n = 0;
+                if (!duetos::fs::RamfsSnapshotWritableDir(snap, duetos::fs::kRamfsDynamicCap, &snap_n) || ctx >= snap_n)
+                    return;
+                for (u32 i = 0; snap[ctx].name[i] != '\0' && i + 1 < sizeof(nm); ++i)
+                    nm[i] = snap[ctx].name[i];
+                is_dir = snap[ctx].is_dir;
+                size = is_dir ? 0 : snap[ctx].file_size;
+            }
+            else
+            {
+                if (cur->children == nullptr)
+                    return;
+                const auto* child = cur->children[ctx];
+                if (child == nullptr)
+                    return;
+                for (u32 i = 0; child->name[i] != '\0' && i + 1 < sizeof(nm); ++i)
+                    nm[i] = child->name[i];
+                is_dir = child->type == duetos::fs::RamfsNodeType::kDir;
+                size = is_dir ? 0 : child->file_size;
+            }
         }
         static char s_props[160];
         u32 p = 0;

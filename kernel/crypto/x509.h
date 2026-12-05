@@ -57,7 +57,16 @@ inline constexpr u8 kOidEcdsaSha256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x0
 inline constexpr u8 kOidEcdsaSha384[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03};
 inline constexpr u8 kOidEcdsaSha512[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04};
 inline constexpr u8 kOidSha1WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05};
-inline constexpr u8 kOidEd25519[] = {0x2B, 0x65, 0x70}; // 1.3.101.112 (RFC 8410)
+inline constexpr u8 kOidEd25519[] = {0x2B, 0x65, 0x70};               // 1.3.101.112 (RFC 8410)
+inline constexpr u8 kOidSecp521r1[] = {0x2B, 0x81, 0x04, 0x00, 0x23}; // 1.3.132.0.35 (NIST P-521)
+inline constexpr u8 kOidExtKeyUsage[] = {0x55, 0x1D, 0x25};           // 2.5.29.37
+inline constexpr u8 kOidNameConstraints[] = {0x55, 0x1D, 0x1E};       // 2.5.29.30
+inline constexpr u8 kOidKpServerAuth[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+inline constexpr u8 kOidKpClientAuth[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02};
+inline constexpr u8 kOidKpOcspSigning[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09};
+inline constexpr u8 kOidAnyExtendedKeyUsage[] = {0x55, 0x1D, 0x25, 0x00};
+inline constexpr u8 kOidOcspBasic[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01};
+inline constexpr u8 kOidSha1[] = {0x2B, 0x0E, 0x03, 0x02, 0x1A};
 
 enum class SignatureAlgo : u8
 {
@@ -127,6 +136,15 @@ struct Certificate
     // subject DN has no CN attribute.
     const u8* subject_cn;
     u32 subject_cn_len;
+
+    // Raw TBSCertificate.serialNumber value bytes (INTEGER content, without
+    // TLV header) and raw SubjectPublicKeyInfo.subjectPublicKey BIT STRING
+    // payload (excluding the leading unused-bits octet, used for RFC 6960
+    // OCSP issuerKeyHash).
+    const u8* serial;
+    u32 serial_len;
+    const u8* spki_key_bits;
+    u32 spki_key_bits_len;
 };
 
 /// Parse an X.509 v3 cert from a DER buffer.

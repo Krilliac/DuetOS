@@ -24,8 +24,9 @@
  * Object.create, Object.getPrototypeOf/setPrototypeOf, and only plain
  * objects get a default prototype (arrays/strings/functions still
  * dispatch their methods specially in GetMemberImpl, not via a
- * dedicated Array/String/Function.prototype). No getters/setters, no
- * property descriptors, no Symbol keys.
+ * dedicated Array/String/Function.prototype). No getters/setters or
+ * property descriptors. Symbol-keyed properties are supported via
+ * Prop::symId (used by Symbol.toPrimitive and computed symbol keys).
  */
 
 namespace duetos::web::js
@@ -33,8 +34,9 @@ namespace duetos::web::js
 
 struct Prop
 {
-    const char* key; // arena-owned, NUL-terminated
+    const char* key; // arena-owned, NUL-terminated (null for symbol keys)
     u32 keyLen;
+    u32 symId; // 0 = string key; >0 = JsSymbol::id
     JsValue value;
     bool used;
 };
@@ -113,12 +115,16 @@ struct Env
 bool ObjGet(const JsObject* o, const char* key, u32 keyLen, JsValue& out);
 bool ObjSet(JsObject* o, Arena& a, const char* key, u32 keyLen, const JsValue& v);
 bool ObjHas(const JsObject* o, const char* key, u32 keyLen);
+bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out);
+bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v);
+bool ObjHasSym(const JsObject* o, u32 symId);
 JsObject* ObjNew(Arena& a, bool isArray);
 
 // ---- array helpers ----
 bool ArrPush(JsObject* arr, Arena& a, const JsValue& v);
 bool ArrGet(const JsObject* arr, u32 idx, JsValue& out);
 bool ArrSet(JsObject* arr, Arena& a, u32 idx, const JsValue& v);
+bool ArrResize(JsObject* arr, Arena& a, u32 newLen);
 
 // ---- environment ----
 Env* EnvNew(Arena& a, Env* parent);

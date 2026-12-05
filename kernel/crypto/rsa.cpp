@@ -99,7 +99,7 @@ bool Pkcs1V15UnwrapAndMatch(const u8* em, u32 em_len, const u8* prefix, u32 pref
         diff |= static_cast<u8>(em[t_off + j] ^ prefix[j]);
     for (u32 j = 0; j < hash_len; ++j)
         diff |= static_cast<u8>(em[t_off + prefix_len + j] ^ hash[j]);
-    return diff == 0;
+    return ConstTimeBarrierU8(diff) == 0;
 }
 
 bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* prefix, u32 prefix_len,
@@ -270,8 +270,6 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
     const u32 sLen = hLen;
     if (hLen == 0 || em_len < hLen + sLen + 2u || em_len > kEmMax)
         return false;
-    if (em[em_len - 1] != 0xBCu)
-        return false;
 
     const u32 db_len = em_len - hLen - 1u;
     const u8* masked_db = em;
@@ -282,8 +280,11 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
         return false;
     const u8 forbidden_mask = (top_zero_bits == 0u) ? 0u : static_cast<u8>(0xFFu << (8u - top_zero_bits));
     const u8 keep_mask = static_cast<u8>(~forbidden_mask);
-    if ((masked_db[0] & forbidden_mask) != 0)
-        return false;
+
+    // Fold trailer (0xBC) and forbidden top bits into the constant-time
+    // accumulator so invalid-padding checks do not short-circuit.
+    u8 diff = static_cast<u8>(em[em_len - 1] ^ 0xBCu);
+    diff = static_cast<u8>(diff | static_cast<u8>(masked_db[0] & forbidden_mask));
 
     u8 db[kEmMax];
     ScopeWipe wipe_db{db, sizeof(db)};
@@ -295,7 +296,6 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
     // DB must be PS(0x00...) || 0x01 || salt, |PS| = db_len - sLen - 1.
     // Check PS, separator 0x01, and H' == H in constant time.
     const u32 ps_len = db_len - sLen - 1u;
-    u8 diff = 0;
     for (u32 i = 0; i < ps_len; ++i)
         diff |= db[i];
     diff |= static_cast<u8>(db[ps_len] ^ 0x01u);
@@ -307,7 +307,7 @@ bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 
 
     for (u32 i = 0; i < hLen; ++i)
         diff |= static_cast<u8>(hprime[i] ^ h[i]);
-    return diff == 0;
+    return ConstTimeBarrierU8(diff) == 0;
 }
 
 bool RsaPssVerifyImpl(PssHash algo, const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
@@ -343,13 +343,11 @@ bool RsaPssVerifyImpl(PssHash algo, const RsaPublicKey& k, const u8* sig, u32 si
     // RFC 8017 §8.1.2 step 2c: I2OSP(m, emLen) fails if m does not fit in
     // emLen octets (any leading byte above em_len must be zero).
     const u32 lead_zeros = k.n_bytes - em_len;
+    u8 lead_or = 0;
     for (u32 i = 0; i < lead_zeros; ++i)
-    {
-        if (em_full[i] != 0)
-            return false;
-    }
-
-    return EmsaPssVerify(algo, mhash, em_full + lead_zeros, em_len, em_bits);
+        lead_or = static_cast<u8>(lead_or | em_full[i]);
+    const bool pss_ok = EmsaPssVerify(algo, mhash, em_full + lead_zeros, em_len, em_bits);
+    return (ConstTimeBarrierU8(lead_or) == 0) && pss_ok;
 }
 
 } // namespace

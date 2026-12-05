@@ -28,9 +28,7 @@ inline void Xor16(u8* dst, const u8* a, const u8* b)
 void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
 {
     u8 V[16];
-    u8 W[16];
     ScopeWipe wipe_v{V, sizeof(V)};
-    ScopeWipe wipe_w{W, sizeof(W)};
     for (u32 i = 0; i < 16; ++i)
     {
         Z[i] = 0;
@@ -40,26 +38,23 @@ void GfMul(u8 Z[16], const u8 X[16], const u8 Y[16])
     {
         for (u32 bit = 0; bit < 8; ++bit)
         {
-            // Examine MSB-first.
-            const u8 y_bit = (Y[byte] >> (7 - bit)) & 1;
-            if (y_bit)
-                Xor16(Z, Z, V);
+            // Examine MSB-first without secret-dependent branches (Y is the
+            // GHASH subkey H = AES(K, 0^128)).
+            const u8 y_bit = static_cast<u8>((Y[byte] >> (7 - bit)) & 1u);
+            const u8 y_mask = ConstTimeBarrierU8(static_cast<u8>(0u - y_bit));
+            for (u32 i = 0; i < 16; ++i)
+                Z[i] = static_cast<u8>(Z[i] ^ (V[i] & y_mask));
             // V <<<-shift by 1 bit (NIST big-endian: bit 0 of
             // byte 0 is the most-significant coefficient, so
             // "shift right" in this convention means low-bit
             // out of byte 15 lands in high-bit of next byte +
-            // possible reduction).
-            const u8 v_lsb = V[15] & 1;
+            // branchless reduction).
+            const u8 v_lsb = static_cast<u8>(V[15] & 1u);
             for (u32 i = 16; i-- > 1;)
-                V[i] = (V[i] >> 1) | ((V[i - 1] & 1) << 7);
+                V[i] = static_cast<u8>((V[i] >> 1) | ((V[i - 1] & 1u) << 7));
             V[0] >>= 1;
-            if (v_lsb)
-            {
-                W[0] = 0xE1;
-                for (u32 i = 1; i < 16; ++i)
-                    W[i] = 0;
-                Xor16(V, V, W);
-            }
+            const u8 r_mask = ConstTimeBarrierU8(static_cast<u8>(0u - v_lsb));
+            V[0] = static_cast<u8>(V[0] ^ (0xE1u & r_mask));
         }
     }
 }
@@ -147,14 +142,6 @@ void Ghash(const u8 H[16], const u8* aad, u32 aad_len, const u8* ct, u32 ct_len,
     GhashBlock(Y, H, len_block);
     for (u32 i = 0; i < 16; ++i)
         out[i] = Y[i];
-}
-
-bool ConstTimeEqual(const u8* a, const u8* b, u32 n)
-{
-    u8 diff = 0;
-    for (u32 i = 0; i < n; ++i)
-        diff |= a[i] ^ b[i];
-    return diff == 0;
 }
 
 } // namespace

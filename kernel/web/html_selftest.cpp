@@ -288,8 +288,59 @@ void HtmlDomSelfTest()
         }
     }
 
-    arch::SerialWrite("[html-dom-selftest] PASS (6 checks: nesting, void, entities, p/li recovery, "
-                      "comments, doc-text)\n");
+    // --- Check 7: <template> inert content fragment ------------------
+    {
+        Arena arena(s_arenaBuf, sizeof(s_arenaBuf));
+        const char* html = "<div>live<template id=\"t\"><p>inert</p><script>x()</script></template></div>";
+        Node* doc = ParseHtml(html, static_cast<u32>(duetos::core::StrLen(html)), arena);
+        Node* div = (doc != nullptr) ? doc->FirstChildByTag("div") : nullptr;
+        Node* tmpl = (div != nullptr) ? div->FirstChildByTag("template") : nullptr;
+        if (tmpl == nullptr || tmpl->firstChild != nullptr || tmpl->templateContent == nullptr ||
+            tmpl->templateContent->kind != NodeKind::DocumentFragment)
+        {
+            Fail(7);
+            return;
+        }
+        Node* p = tmpl->templateContent->FirstChildByTag("p");
+        Node* sc = tmpl->templateContent->FirstChildByTag("script");
+        if (p == nullptr || sc == nullptr)
+        {
+            Fail(7);
+            return;
+        }
+        char liveText[64];
+        CollectText(div, liveText, sizeof(liveText));
+        char inertText[64];
+        CollectText(tmpl->templateContent, inertText, sizeof(inertText));
+        if (!StrEq(liveText, "live") || !StrEq(inertText, "inertx()"))
+        {
+            Fail(7);
+            return;
+        }
+    }
+
+    // --- Check 8: HTML5 table foster-parenting -----------------------
+    {
+        Arena arena(s_arenaBuf, sizeof(s_arenaBuf));
+        const char* html = "<div id=\"w\"><table><span>foster</span><tr><td>cell</td></tr></table></div>";
+        Node* doc = ParseHtml(html, static_cast<u32>(duetos::core::StrLen(html)), arena);
+        Node* w = (doc != nullptr) ? doc->FirstChildByTag("div") : nullptr;
+        if (w == nullptr || w->firstChild == nullptr || !StrEq(w->firstChild->tag, "span"))
+        {
+            Fail(8);
+            return;
+        }
+        Node* tbl = w->firstChild->nextSibling;
+        if (tbl == nullptr || !StrEq(tbl->tag, "table") || tbl->FirstChildByTag("span") != nullptr ||
+            tbl->FirstChildByTag("tr") == nullptr)
+        {
+            Fail(8);
+            return;
+        }
+    }
+
+    arch::SerialWrite("[html-dom-selftest] PASS (8 checks: nesting, void, entities, p/li recovery, "
+                      "comments, doc-text, template-inert, foster-parenting)\n");
 }
 
 } // namespace duetos::web

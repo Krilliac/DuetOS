@@ -21,12 +21,13 @@
  *
  * GAP: for-in / for-of (parsed-and-rejected), labels, switch, do-while,
  *      class, getters/setters, destructuring,
- *      spread/rest, default params, computed object keys.
- *      try/catch/finally/throw ARE supported; the catch binding is
- *      required (no ES2019 optional-binding `catch {}`).
- *      `new` is supported only for native constructors (Date); a `new`
- *      on a user-defined function falls through to the same callee path
- *      and currently behaves like a plain call (no `this`-object bind).
+ *      spread/rest, default params.
+ *      try/catch/finally/throw ARE supported (including ES2019 optional
+ *      catch binding `catch {}`), as are computed object keys `[expr]`
+ *      and method shorthand.
+ *      `new` is supported for native constructors (Date, Array, RegExp,
+ *      Error/TypeError/RangeError); a `new` on a user-defined function
+ *      falls through to the same callee path.
  */
 
 namespace duetos::web::js
@@ -290,7 +291,7 @@ void ParseParams(Parser& p, AstNode* fn)
     fn->kidCount = c;
 }
 
-// Object literal: { key: value, ... }  keys are ident or string.
+// Object literal: { key: value, [expr]: value, method(params) { ... }, ... }
 AstNode* ParseObjectLit(Parser& p)
 {
     AstNode* obj = p.Node(Ast::ObjectLit);
@@ -299,45 +300,84 @@ AstNode* ParseObjectLit(Parser& p)
     p.Adv(); // {
     const char* keys[64];
     u32 keyLens[64];
+    AstNode* keyExprs[64];
     AstNode* vals[64];
     u32 c = 0;
-    if (!p.Is(Tok::RBrace))
+    bool hasComputed = false;
+    while (!p.Is(Tok::RBrace) && !p.AtEnd())
     {
-        for (;;)
+        if (c >= 64)
         {
-            if (c >= 64)
-            {
-                p.Fail("object literal too large");
+            p.Fail("object literal too large");
+            return nullptr;
+        }
+        keys[c] = nullptr;
+        keyLens[c] = 0;
+        keyExprs[c] = nullptr;
+        if (p.Is(Tok::LBracket))
+        {
+            p.Adv(); // '['
+            keyExprs[c] = ParseAssign(p);
+            if (!p.ok)
                 return nullptr;
-            }
-            if (p.Is(Tok::Ident) || p.Is(Tok::String))
-            {
-                if (p.Is(Tok::String))
-                {
-                    keys[c] = p.Cur().strData;
-                    keyLens[c] = p.Cur().strLen;
-                }
-                else
-                {
-                    keys[c] = p.Cur().start;
-                    keyLens[c] = p.Cur().len;
-                }
-                p.Adv();
-            }
-            else
-            {
-                p.Fail("expected object key");
+            if (!p.Expect(Tok::RBracket, "expected ']' after computed property key"))
                 return nullptr;
-            }
+            hasComputed = true;
+        }
+        else if (p.Is(Tok::String))
+        {
+            keys[c] = p.Cur().strData;
+            keyLens[c] = p.Cur().strLen;
+            p.Adv();
+        }
+        else if (p.Is(Tok::Ident))
+        {
+            keys[c] = p.Cur().start;
+            keyLens[c] = p.Cur().len;
+            p.Adv();
+        }
+        else if (p.Is(Tok::Number))
+        {
+            keys[c] = p.Cur().start;
+            keyLens[c] = p.Cur().len;
+            p.Adv();
+        }
+        else
+        {
+            p.Fail("expected object key");
+            return nullptr;
+        }
+
+        // Method shorthand: `foo(a, b) { ... }` or `[Symbol.toPrimitive](hint) { ... }`
+        if (p.Is(Tok::LParen))
+        {
+            AstNode* fn = p.Node(Ast::Function);
+            if (!fn)
+                return nullptr;
+            fn->str = keys[c];
+            fn->strLen = keyLens[c];
+            p.Adv(); // '('
+            ParseParams(p, fn);
+            if (!p.ok)
+                return nullptr;
+            if (!p.Expect(Tok::RParen, "expected ')' after method params"))
+                return nullptr;
+            fn->a = ParseBlock(p);
+            if (!p.ok)
+                return nullptr;
+            vals[c] = fn;
+        }
+        else
+        {
             if (!p.Expect(Tok::Colon, "expected ':' in object literal"))
                 return nullptr;
             vals[c] = ParseAssign(p);
             if (!p.ok)
                 return nullptr;
-            c++;
-            if (!p.Accept(Tok::Comma))
-                break;
         }
+        c++;
+        if (!p.Accept(Tok::Comma))
+            break;
     }
     if (!p.Expect(Tok::RBrace, "expected '}' to close object literal"))
         return nullptr;
@@ -346,7 +386,9 @@ AstNode* ParseObjectLit(Parser& p)
         obj->kids = p.arena.NewArray<AstNode*>(c);
         obj->keys = p.arena.NewArray<const char*>(c);
         obj->keyLens = p.arena.NewArray<u32>(c);
-        if (!obj->kids || !obj->keys || !obj->keyLens)
+        if (hasComputed)
+            obj->keyExprs = p.arena.NewArray<AstNode*>(c);
+        if (!obj->kids || !obj->keys || !obj->keyLens || (hasComputed && !obj->keyExprs))
         {
             p.Fail("out of memory");
             return nullptr;
@@ -356,6 +398,8 @@ AstNode* ParseObjectLit(Parser& p)
             obj->kids[i] = vals[i];
             obj->keys[i] = keys[i];
             obj->keyLens[i] = keyLens[i];
+            if (hasComputed)
+                obj->keyExprs[i] = keyExprs[i];
         }
     }
     obj->kidCount = c;
@@ -668,10 +712,69 @@ static bool IsUpdateTarget(const AstNode* n)
     return n && (n->kind == Ast::Ident || n->kind == Ast::Member || n->kind == Ast::Index);
 }
 
+// Parse a `new Callee(args)` or `new Callee` expression cleanly so trailing
+// member/call chains (e.g. `new Array(3).length`, `new Date(0).getFullYear()`)
+// attach to the constructed instance instead of the constructor.
+AstNode* ParseNewExpr(Parser& p)
+{
+    ParseRecurseGuard recurseGuard(p);
+    if (ParseStackExhausted(p))
+        return nullptr;
+    p.Adv(); // 'new'
+    AstNode* callee = p.Is(Tok::KwNew) ? ParseNewExpr(p) : ParsePrimary(p);
+    if (!p.ok)
+        return nullptr;
+    while (p.ok && (p.Is(Tok::Dot) || p.Is(Tok::LBracket)))
+    {
+        if (p.Is(Tok::Dot))
+        {
+            p.Adv();
+            if (!p.Is(Tok::Ident))
+            {
+                p.Fail("expected property name after '.'");
+                return nullptr;
+            }
+            AstNode* m = p.Node(Ast::Member);
+            if (!m)
+                return nullptr;
+            m->a = callee;
+            m->str = p.Cur().start;
+            m->strLen = p.Cur().len;
+            p.Adv();
+            callee = m;
+        }
+        else
+        {
+            p.Adv();
+            AstNode* idx = p.Node(Ast::Index);
+            if (!idx)
+                return nullptr;
+            idx->a = callee;
+            idx->b = ParseExpr(p);
+            p.Expect(Tok::RBracket, "expected ']'");
+            callee = idx;
+        }
+    }
+    if (!p.ok)
+        return nullptr;
+    AstNode* call = p.Node(Ast::Call);
+    if (!call)
+        return nullptr;
+    call->a = callee;
+    call->boolVal = true;
+    if (p.Is(Tok::LParen))
+    {
+        p.Adv();
+        call->kids = ParseExprList(p, Tok::RParen, call->kidCount);
+        p.Expect(Tok::RParen, "expected ')'");
+    }
+    return call;
+}
+
 // Member access, indexing, and calls (left-associative postfix).
 AstNode* ParsePostfix(Parser& p)
 {
-    AstNode* e = ParsePrimary(p);
+    AstNode* e = p.Is(Tok::KwNew) ? ParseNewExpr(p) : ParsePrimary(p);
     if (!p.ok)
         return nullptr;
     for (;;)
@@ -723,11 +826,10 @@ AstNode* ParsePostfix(Parser& p)
             return nullptr;
     }
     // Postfix increment/decrement: x++ / x-- — yields the OLD value.
-    // GAP: no automatic-semicolon-insertion before a postfix op, so
-    // `a\n++b` parses as `(a++) b` rather than `a; ++b` (the lexer does
-    // not record a preceding line break). Page scripts rarely depend on
-    // that ASI nuance; revisit if a real page breaks on it.
-    if ((p.Is(Tok::PlusPlus) || p.Is(Tok::MinusMinus)) && IsUpdateTarget(e))
+    // ES2023 §13.4 [no LineTerminator here] ++ / --: if a line terminator
+    // preceded `++` or `--`, do not consume it as a postfix operator; let
+    // ASI terminate the statement so `a\n++b` parses as `a; ++b;`.
+    if (!p.Cur().newlineBefore && (p.Is(Tok::PlusPlus) || p.Is(Tok::MinusMinus)) && IsUpdateTarget(e))
     {
         const bool inc = p.Is(Tok::PlusPlus);
         AstNode* n = p.Node(Ast::Update);
@@ -744,36 +846,12 @@ AstNode* ParsePostfix(Parser& p)
 
 AstNode* ParseUnary(Parser& p)
 {
-    // `new Callee(args)` — construct. We parse the postfix expression that
-    // follows `new` and, if its top node is a Call, flag it as a
-    // construct (Call::boolVal == true). `new Callee` with no argument
-    // list is normalised to a zero-arg construct call. The interpreter
-    // routes a flagged Call to the native ctor (currently only Date).
-    if (p.Is(Tok::KwNew))
-    {
-        p.Adv();
-        AstNode* callee = ParsePostfix(p);
-        if (!p.ok)
-            return nullptr;
-        if (callee && callee->kind == Ast::Call)
-        {
-            callee->boolVal = true; // mark as a `new` construct call
-            return callee;
-        }
-        // `new Foo` (no parens): synthesise a zero-arg construct call.
-        AstNode* call = p.Node(Ast::Call);
-        if (!call)
-            return nullptr;
-        call->a = callee;
-        call->kids = nullptr;
-        call->kidCount = 0;
-        call->boolVal = true;
-        return call;
-    }
-
     // Prefix increment/decrement: ++x / --x — yields the NEW value.
     if (p.Is(Tok::PlusPlus) || p.Is(Tok::MinusMinus))
     {
+        ParseRecurseGuard recurseGuard(p);
+        if (ParseStackExhausted(p))
+            return nullptr;
         const bool inc = p.Is(Tok::PlusPlus);
         AstNode* n = p.Node(Ast::Update);
         if (!n)
@@ -812,6 +890,9 @@ AstNode* ParseUnary(Parser& p)
     }
     if (op != Op::None)
     {
+        ParseRecurseGuard recurseGuard(p);
+        if (ParseStackExhausted(p))
+            return nullptr;
         AstNode* n = p.Node(Ast::Unary);
         if (!n)
             return nullptr;
@@ -861,6 +942,9 @@ AstNode* ParseTernary(Parser& p)
         return nullptr;
     if (p.Is(Tok::Question))
     {
+        ParseRecurseGuard recurseGuard(p);
+        if (ParseStackExhausted(p))
+            return nullptr;
         p.Adv();
         AstNode* n = p.Node(Ast::Ternary);
         if (!n)
@@ -903,6 +987,9 @@ AstNode* ParseAssign(Parser& p)
     Op aop = AssignOpOf(p.Kind());
     if (aop != Op::None)
     {
+        ParseRecurseGuard recurseGuard(p);
+        if (ParseStackExhausted(p))
+            return nullptr;
         if (lhs->kind != Ast::Ident && lhs->kind != Ast::Member && lhs->kind != Ast::Index)
         {
             p.Fail("invalid assignment target");

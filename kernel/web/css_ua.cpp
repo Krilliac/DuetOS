@@ -26,9 +26,16 @@ namespace
 // concern. Comments inside are stripped by the CSS comment skipper.
 constexpr const char* kUserAgentCss =
     "html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote,"
-    "section, article, header, footer, nav, main, aside, figure, hr, table,"
+    "section, article, header, footer, nav, main, aside, figure, hr,"
     "form, pre { display: block; }"
-    "head, title, script, style, meta, link { display: none; }"
+    "head, title, script, style, meta, link, template { display: none; }"
+    "table { display: table; }"
+    "thead { display: table-header-group; }"
+    "tbody { display: table-row-group; }"
+    "tfoot { display: table-footer-group; }"
+    "tr { display: table-row; }"
+    "td, th { display: table-cell; }"
+    "th { font-weight: bold; }"
     "span, a, b, strong, i, em, u, small, code, label, abbr, cite,"
     "sub, sup, mark { display: inline; }"
     "img, button, input, select, textarea { display: inline-block; }"

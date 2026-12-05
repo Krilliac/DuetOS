@@ -3,6 +3,7 @@
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
 #include "crypto/bigint.h"
+#include "crypto/wipe.h"
 #include "debug/probes.h"
 
 /*
@@ -78,6 +79,458 @@ constexpr u8 kEcP384Gy[48] = {0x36, 0x17, 0xde, 0x4a, 0x96, 0x26, 0x2c, 0x6f, 0x
                               0x92, 0x92, 0xdc, 0x29, 0xf8, 0xf4, 0x1d, 0xbd, 0x28, 0x9a, 0x14, 0x7c,
                               0xe9, 0xda, 0x31, 0x13, 0xb5, 0xf0, 0xb8, 0xc0, 0x0a, 0x60, 0xb1, 0xce,
                               0x1d, 0x7e, 0x81, 0x9d, 0x7a, 0x43, 0x1d, 0x7c, 0x90, 0xea, 0x0e, 0x5f};
+
+// NIST P-521 (secp521r1) domain parameters (FIPS 186-4 D.1.2.5 / SEC2).
+// Field prime p = 2^521 - 1 (Mersenne prime, 66 bytes big-endian).
+constexpr u8 kEcP521P[66] = {0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+constexpr u8 kEcP521A[66] = {0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfc};
+constexpr u8 kEcP521B[66] = {0x00, 0x51, 0x95, 0x3e, 0xb9, 0x61, 0x8e, 0x1c, 0x9a, 0x1f, 0x92, 0x9a, 0x21, 0xa0,
+                             0xb6, 0x85, 0x40, 0xee, 0xa2, 0xda, 0x72, 0x5b, 0x99, 0xb3, 0x15, 0xf3, 0xb8, 0xb4,
+                             0x89, 0x91, 0x8e, 0xf1, 0x09, 0xe1, 0x56, 0x19, 0x39, 0x51, 0xec, 0x7e, 0x93, 0x7b,
+                             0x16, 0x52, 0xc0, 0xbd, 0x3b, 0xb1, 0xbf, 0x07, 0x35, 0x73, 0xdf, 0x88, 0x3d, 0x2c,
+                             0x34, 0xf1, 0xef, 0x45, 0x1f, 0xd4, 0x6b, 0x50, 0x3f, 0x00};
+constexpr u8 kEcP521N[66] = {0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                             0xff, 0xff, 0xff, 0xff, 0xff, 0xfa, 0x51, 0x86, 0x87, 0x83, 0xbf, 0x2f, 0x96, 0x6b,
+                             0x7f, 0xcc, 0x01, 0x48, 0xf7, 0x09, 0xa5, 0xd0, 0x3b, 0xb5, 0xc9, 0xb8, 0x89, 0x9c,
+                             0x47, 0xae, 0xbb, 0x6f, 0xb7, 0x1e, 0x91, 0x38, 0x64, 0x09};
+constexpr u8 kEcP521Gx[66] = {0x00, 0xc6, 0x85, 0x8e, 0x06, 0xb7, 0x04, 0x04, 0xe9, 0xcd, 0x9e, 0x3e, 0xcb, 0x66,
+                              0x23, 0x95, 0xb4, 0x42, 0x9c, 0x64, 0x81, 0x39, 0x05, 0x3f, 0xb5, 0x21, 0xf8, 0x28,
+                              0xaf, 0x60, 0x6b, 0x4d, 0x3d, 0xba, 0xa1, 0x4b, 0x5e, 0x77, 0xef, 0xe7, 0x59, 0x28,
+                              0xfe, 0x1d, 0xc1, 0x27, 0xa2, 0xff, 0xa8, 0xde, 0x33, 0x48, 0xb3, 0xc1, 0x85, 0x6a,
+                              0x42, 0x9b, 0xf9, 0x7e, 0x7e, 0x31, 0xc2, 0xe5, 0xbd, 0x66};
+constexpr u8 kEcP521Gy[66] = {0x01, 0x18, 0x39, 0x29, 0x6a, 0x78, 0x9a, 0x3b, 0xc0, 0x04, 0x5c, 0x8a, 0x5f, 0xb4,
+                              0x2c, 0x7d, 0x1b, 0xd9, 0x98, 0xf5, 0x44, 0x49, 0x57, 0x9b, 0x44, 0x68, 0x17, 0xaf,
+                              0xbd, 0x17, 0x27, 0x3e, 0x66, 0x2c, 0x97, 0xee, 0x72, 0x99, 0x5e, 0xf4, 0x26, 0x40,
+                              0xc5, 0x50, 0xb9, 0x01, 0x3f, 0xad, 0x07, 0x61, 0x35, 0x3c, 0x70, 0x86, 0xa2, 0x72,
+                              0xc2, 0x40, 0x88, 0xbe, 0x94, 0x76, 0x9f, 0xd1, 0x66, 0x50};
+
+// ---------------------------------------------------------------------------
+// Dedicated NIST P-521 Mersenne-prime field arithmetic (p = 2^521 - 1).
+//
+// Representation: 18 unsigned u64 limbs in radix 2^29:
+//   - limbs 0..16 hold 29 bits each (mask = 2^29 - 1)
+//   - limb 17 holds 28 bits (mask = 2^28 - 1)
+//   - total = 17 * 29 + 28 = 521 bits.
+//
+// Because 2^521 == 1 (mod p), 2^(29*18) = 2^522 == 2 (mod p). Every wrapped
+// product term a[i]*b[j] with i + j >= 18 simply accumulates with weight 2
+// into limb (i + j - 18). The maximum unreduced limb sum is at most
+// 35 * (2^29)^2 < 2^63.2 < 2^64, so multiplication needs no 128-bit types and
+// stays portable across freestanding Clang and native MSVC.
+// ---------------------------------------------------------------------------
+
+constexpr u64 kMask29 = (1ull << 29) - 1ull;
+constexpr u64 kMask28 = (1ull << 28) - 1ull;
+
+struct Fe521
+{
+    u64 v[18];
+};
+
+struct Jac521
+{
+    Fe521 x;
+    Fe521 y;
+    Fe521 z;
+};
+
+void Fe521Carry(Fe521& f)
+{
+    for (u32 i = 0; i < 17; ++i)
+    {
+        const u64 c = f.v[i] >> 29;
+        f.v[i] &= kMask29;
+        f.v[i + 1] += c;
+    }
+    // Bit 28 of limb 17 is bit 17*29 + 28 = 521 -> 2^521 == 1 (mod p).
+    const u64 top_c = f.v[17] >> 28;
+    f.v[17] &= kMask28;
+    f.v[0] += top_c;
+    const u64 c0 = f.v[0] >> 29;
+    f.v[0] &= kMask29;
+    f.v[1] += c0;
+}
+
+void Fe521Canonicalize(Fe521& f)
+{
+    Fe521Carry(f);
+    Fe521Carry(f);
+    // f is now in [0, 2^521 - 1] = [0, p]. Map p -> 0 without branching.
+    u64 c = (f.v[0] + 1ull) >> 29;
+    for (u32 i = 1; i < 17; ++i)
+        c = (f.v[i] + c) >> 29;
+    const u64 is_p = (f.v[17] + c) >> 28; // 1 iff f == p, else 0
+    const u64 keep = duetos::crypto::ConstTimeBarrierU64(is_p - 1ull);
+    for (u32 i = 0; i < 18; ++i)
+        f.v[i] &= keep;
+}
+
+bool Fe521IsZero(const Fe521& a)
+{
+    Fe521 t = a;
+    Fe521Canonicalize(t);
+    u64 acc = 0;
+    for (u32 i = 0; i < 18; ++i)
+        acc |= t.v[i];
+    return duetos::crypto::ConstTimeBarrierU64(acc) == 0;
+}
+
+void Fe521Add(Fe521& out, const Fe521& a, const Fe521& b)
+{
+    Fe521 r{};
+    for (u32 i = 0; i < 18; ++i)
+        r.v[i] = a.v[i] + b.v[i];
+    Fe521Carry(r);
+    out = r;
+}
+
+void Fe521Sub(Fe521& out, const Fe521& a, const Fe521& b)
+{
+    Fe521 r{};
+    // Add 4*p (== 0 mod p) limbwise so subtraction never underflows.
+    for (u32 i = 0; i < 17; ++i)
+        r.v[i] = (a.v[i] + 4ull * kMask29) - b.v[i];
+    r.v[17] = (a.v[17] + 4ull * kMask28) - b.v[17];
+    Fe521Carry(r);
+    out = r;
+}
+
+void Fe521Mul(Fe521& out, const Fe521& a, const Fe521& b)
+{
+    u64 t[18] = {};
+    for (u32 i = 0; i < 18; ++i)
+    {
+        const u64 ai = a.v[i];
+        const u64 ai2 = ai * 2ull;
+        for (u32 j = 0; j < 18; ++j)
+        {
+            const u32 idx = i + j;
+            if (idx < 18)
+                t[idx] += ai * b.v[j];
+            else
+                t[idx - 18] += ai2 * b.v[j];
+        }
+    }
+    Fe521 r{};
+    for (u32 i = 0; i < 17; ++i)
+    {
+        const u64 c = t[i] >> 29;
+        r.v[i] = t[i] & kMask29;
+        t[i + 1] += c;
+    }
+    const u64 top_c = t[17] >> 28;
+    r.v[17] = t[17] & kMask28;
+    r.v[0] += top_c;
+    const u64 c0 = r.v[0] >> 29;
+    r.v[0] &= kMask29;
+    r.v[1] += c0;
+    const u64 c1 = r.v[1] >> 29;
+    r.v[1] &= kMask29;
+    r.v[2] += c1;
+    out = r;
+}
+
+inline void Fe521Sqr(Fe521& out, const Fe521& a)
+{
+    Fe521Mul(out, a, a);
+}
+
+// Compute a^(2^521 - 3) mod (2^521 - 1) using a fixed addition chain.
+// 2^521 - 3 = (2^519 - 1) * 4 + 1; 519 = 512 + 4 + 2 + 1.
+void Fe521Inv(Fe521& out, const Fe521& a)
+{
+    auto sqr_n = [](Fe521& x, u32 n)
+    {
+        for (u32 i = 0; i < n; ++i)
+            Fe521Sqr(x, x);
+    };
+
+    Fe521 e1 = a;
+    Fe521 t = e1;
+    sqr_n(t, 1);
+    Fe521 e2{};
+    Fe521Mul(e2, t, e1); // a^(2^2 - 1)
+
+    t = e2;
+    sqr_n(t, 2);
+    Fe521 e4{};
+    Fe521Mul(e4, t, e2); // a^(2^4 - 1)
+
+    t = e4;
+    sqr_n(t, 4);
+    Fe521 e8{};
+    Fe521Mul(e8, t, e4);
+
+    t = e8;
+    sqr_n(t, 8);
+    Fe521 e16{};
+    Fe521Mul(e16, t, e8);
+
+    t = e16;
+    sqr_n(t, 16);
+    Fe521 e32{};
+    Fe521Mul(e32, t, e16);
+
+    t = e32;
+    sqr_n(t, 32);
+    Fe521 e64{};
+    Fe521Mul(e64, t, e32);
+
+    t = e64;
+    sqr_n(t, 64);
+    Fe521 e128{};
+    Fe521Mul(e128, t, e64);
+
+    t = e128;
+    sqr_n(t, 128);
+    Fe521 e256{};
+    Fe521Mul(e256, t, e128);
+
+    t = e256;
+    sqr_n(t, 256);
+    Fe521 e512{};
+    Fe521Mul(e512, t, e256);
+
+    t = e512;
+    sqr_n(t, 4);
+    Fe521Mul(t, t, e4); // 516
+    sqr_n(t, 2);
+    Fe521Mul(t, t, e2); // 518
+    sqr_n(t, 1);
+    Fe521Mul(t, t, e1); // 519: a^(2^519 - 1)
+
+    sqr_n(t, 2);
+    Fe521Mul(out, t, e1); // a^(2^521 - 3)
+    Fe521Canonicalize(out);
+}
+
+// Modular square root mod p = 2^521 - 1: (p + 1) / 4 = 2^519.
+void Fe521Sqrt(Fe521& out, const Fe521& a)
+{
+    Fe521 r = a;
+    for (u32 i = 0; i < 519; ++i)
+        Fe521Sqr(r, r);
+    Fe521Canonicalize(r);
+    out = r;
+}
+
+void Fe521FromBigInt(Fe521& out, const BigInt& bi)
+{
+    out = Fe521{};
+    for (u32 bit = 0; bit < 521; ++bit)
+    {
+        const u32 w = bit / 32u;
+        const u32 wb = bit % 32u;
+        const u64 b = (w < bi.used) ? static_cast<u64>((bi.limbs[w] >> wb) & 1u) : 0ull;
+        out.v[bit / 29u] |= (b << (bit % 29u));
+    }
+    Fe521Canonicalize(out);
+}
+
+void Fe521ToBigInt(BigInt* out, const Fe521& in)
+{
+    Fe521 c = in;
+    Fe521Canonicalize(c);
+    duetos::crypto::BigIntZero(out);
+    for (u32 bit = 0; bit < 521; ++bit)
+    {
+        const u32 b = static_cast<u32>((c.v[bit / 29u] >> (bit % 29u)) & 1ull);
+        out->limbs[bit / 32u] |= (b << (bit % 32u));
+    }
+    out->used = 17;
+    while (out->used > 0 && out->limbs[out->used - 1] == 0)
+        --out->used;
+}
+
+void Jac521SetInfinity(Jac521& q)
+{
+    q = Jac521{};
+    q.x.v[0] = 1;
+    q.y.v[0] = 1;
+}
+
+void Jac521FromAffine(Jac521& q, const Point& p)
+{
+    Fe521FromBigInt(q.x, p.x);
+    Fe521FromBigInt(q.y, p.y);
+    q.z = Fe521{};
+    q.z.v[0] = 1;
+}
+
+// Point doubling on P-521 (a = -3 mod p): M = 3*(X - Z^2)*(X + Z^2).
+void Jac521Double(Jac521& out, const Jac521& in)
+{
+    if (Fe521IsZero(in.z) || Fe521IsZero(in.y))
+    {
+        Jac521SetInfinity(out);
+        return;
+    }
+
+    Fe521 yy{}, yyyy{}, zz{}, s{}, m{}, t1{}, t2{};
+    Fe521Sqr(yy, in.y);
+    Fe521Sqr(yyyy, yy);
+    Fe521Sqr(zz, in.z);
+
+    // S = 4 * X * YY
+    Fe521Mul(s, in.x, yy);
+    Fe521Add(s, s, s);
+    Fe521Add(s, s, s);
+
+    // M = 3 * (X - ZZ) * (X + ZZ)
+    Fe521Sub(t1, in.x, zz);
+    Fe521Add(t2, in.x, zz);
+    Fe521Mul(m, t1, t2);
+    Fe521Add(t1, m, m);
+    Fe521Add(m, t1, m);
+
+    // X3 = M^2 - 2*S
+    Fe521Sqr(t1, m);
+    Fe521Add(t2, s, s);
+    Fe521Sub(out.x, t1, t2);
+
+    // Y3 = M*(S - X3) - 8*YYYY
+    Fe521Sub(t1, s, out.x);
+    Fe521Mul(t1, m, t1);
+    Fe521Add(t2, yyyy, yyyy);
+    Fe521Add(t2, t2, t2);
+    Fe521Add(t2, t2, t2);
+    Fe521Sub(out.y, t1, t2);
+
+    // Z3 = 2 * Y * Z
+    Fe521Mul(t1, in.y, in.z);
+    Fe521Add(out.z, t1, t1);
+}
+
+void Jac521Add(Jac521& out, const Jac521& p1, const Jac521& p2)
+{
+    if (Fe521IsZero(p1.z))
+    {
+        out = p2;
+        return;
+    }
+    if (Fe521IsZero(p2.z))
+    {
+        out = p1;
+        return;
+    }
+
+    Fe521 z1z1{}, z2z2{}, u1{}, u2{}, s1{}, s2{}, tmp{};
+    Fe521Sqr(z1z1, p1.z);
+    Fe521Sqr(z2z2, p2.z);
+    Fe521Mul(u1, p1.x, z2z2);
+    Fe521Mul(u2, p2.x, z1z1);
+    Fe521Mul(tmp, p2.z, z2z2);
+    Fe521Mul(s1, p1.y, tmp);
+    Fe521Mul(tmp, p1.z, z1z1);
+    Fe521Mul(s2, p2.y, tmp);
+
+    Fe521 h{}, r{};
+    Fe521Sub(h, u2, u1);
+    Fe521Sub(r, s2, s1);
+
+    if (Fe521IsZero(h))
+    {
+        if (Fe521IsZero(r))
+        {
+            Jac521Double(out, p1);
+            return;
+        }
+        Jac521SetInfinity(out);
+        return;
+    }
+
+    Fe521 hh{}, hhh{}, u1hh{}, t1{}, t2{};
+    Fe521Sqr(hh, h);
+    Fe521Mul(hhh, hh, h);
+    Fe521Mul(u1hh, u1, hh);
+
+    Fe521Sqr(t1, r);
+    Fe521Sub(t1, t1, hhh);
+    Fe521Add(t2, u1hh, u1hh);
+    Fe521Sub(out.x, t1, t2);
+
+    Fe521Sub(t1, u1hh, out.x);
+    Fe521Mul(t1, r, t1);
+    Fe521Mul(t2, s1, hhh);
+    Fe521Sub(out.y, t1, t2);
+
+    Fe521Mul(t1, p1.z, p2.z);
+    Fe521Mul(out.z, t1, h);
+}
+
+bool Jac521ToAffine(Point* out, const Jac521& q)
+{
+    if (Fe521IsZero(q.z))
+    {
+        out->infinity = true;
+        return false;
+    }
+    Fe521 zinv{}, zinv2{}, zinv3{}, ax{}, ay{};
+    Fe521Inv(zinv, q.z);
+    Fe521Sqr(zinv2, zinv);
+    Fe521Mul(zinv3, zinv2, zinv);
+    Fe521Mul(ax, q.x, zinv2);
+    Fe521Mul(ay, q.y, zinv3);
+    Fe521ToBigInt(&out->x, ax);
+    Fe521ToBigInt(&out->y, ay);
+    out->infinity = false;
+    return true;
+}
+
+// Simultaneous linear combination u1*G + u2*Q on P-521 via Shamir's trick.
+bool LinCombP521(Point* out, const BigInt& u1, const Point& g, const BigInt& u2, const Point& q)
+{
+    constexpr u32 kP521MaxLimbs = 17;
+    KASSERT(u1.used <= kP521MaxLimbs && u2.used <= kP521MaxLimbs, "net/ec",
+            "LinCombP521: scalar wider than P-521 (unreduced?)");
+
+    Jac521 jg{}, jq{}, jgq{};
+    Jac521FromAffine(jg, g);
+    Jac521FromAffine(jq, q);
+    Jac521Add(jgq, jg, jq);
+
+    Jac521 acc{};
+    Jac521SetInfinity(acc);
+    for (i32 bit = 520; bit >= 0; --bit)
+    {
+        Jac521 dbl{};
+        Jac521Double(dbl, acc);
+        acc = dbl;
+
+        const u32 w = static_cast<u32>(bit) / 32u;
+        const u32 wb = static_cast<u32>(bit) % 32u;
+        const u32 b1 = (w < u1.used) ? ((u1.limbs[w] >> wb) & 1u) : 0u;
+        const u32 b2 = (w < u2.used) ? ((u2.limbs[w] >> wb) & 1u) : 0u;
+        if (b1 != 0 && b2 != 0)
+        {
+            Jac521 sum{};
+            Jac521Add(sum, acc, jgq);
+            acc = sum;
+        }
+        else if (b1 != 0)
+        {
+            Jac521 sum{};
+            Jac521Add(sum, acc, jg);
+            acc = sum;
+        }
+        else if (b2 != 0)
+        {
+            Jac521 sum{};
+            Jac521Add(sum, acc, jq);
+            acc = sum;
+        }
+    }
+    return Jac521ToAffine(out, acc);
+}
 
 // --- Field arithmetic mod p (all operands assumed already < p, except as
 //     noted; results reduced into [0, p)). -----------------------------------
@@ -328,8 +781,8 @@ bool ScalarMul(Point* out, const BigInt& k, const Point& base, const BigInt& a, 
     // future caller that forgets to reduce k mod n trips here instead of
     // pinning the CPU. kMaxScalarBits covers any supported curve with
     // generous slack and never fires on the reduced ECDSA-verify inputs.
-    constexpr u32 kMaxScalarBits = 521;
-    KASSERT(k.used * 32u <= kMaxScalarBits, "net/ec", "ScalarMul: scalar wider than any supported curve (unreduced?)");
+    constexpr u32 kMaxScalarLimbs = 17; // covers up to 521-bit (17 x 32-bit) scalars
+    KASSERT(k.used <= kMaxScalarLimbs, "net/ec", "ScalarMul: scalar wider than any supported curve (unreduced?)");
 
     for (i32 limb = static_cast<i32>(k.used) - 1; limb >= 0; --limb)
     {
@@ -375,9 +828,11 @@ bool LinComb(Point* out, const BigInt& u1, const Point& g, const BigInt& u2, con
 }
 
 // Load a curve's domain parameters into the resolved Curve struct.
-bool LoadCurve(Curve* out, const u8* p_be, const u8* a_be, const u8* b_be, const u8* n_be, const u8* gx_be,
-               const u8* gy_be, u32 nbytes)
+bool LoadCurve(Curve* out, CurveId id, const u8* p_be, const u8* a_be, const u8* b_be, const u8* n_be, const u8* gx_be,
+               const u8* gy_be, u32 nbytes, u32 nbits)
 {
+    if (out == nullptr)
+        return false;
     if (!duetos::crypto::BigIntFromBytesBE(&out->p, p_be, nbytes))
         return false;
     if (!duetos::crypto::BigIntFromBytesBE(&out->a, a_be, nbytes))
@@ -392,6 +847,8 @@ bool LoadCurve(Curve* out, const u8* p_be, const u8* a_be, const u8* b_be, const
         return false;
     out->g.infinity = false;
     out->field_bytes = nbytes;
+    out->field_bits = nbits;
+    out->id = id;
     return true;
 }
 
@@ -402,9 +859,11 @@ bool GetCurve(CurveId id, Curve* out)
     switch (id)
     {
     case CurveId::P256:
-        return LoadCurve(out, kEcP256P, kEcP256A, kEcP256B, kEcP256N, kEcP256Gx, kEcP256Gy, 32);
+        return LoadCurve(out, CurveId::P256, kEcP256P, kEcP256A, kEcP256B, kEcP256N, kEcP256Gx, kEcP256Gy, 32, 256);
     case CurveId::P384:
-        return LoadCurve(out, kEcP384P, kEcP384A, kEcP384B, kEcP384N, kEcP384Gx, kEcP384Gy, 48);
+        return LoadCurve(out, CurveId::P384, kEcP384P, kEcP384A, kEcP384B, kEcP384N, kEcP384Gx, kEcP384Gy, 48, 384);
+    case CurveId::P521:
+        return LoadCurve(out, CurveId::P521, kEcP521P, kEcP521A, kEcP521B, kEcP521N, kEcP521Gx, kEcP521Gy, 66, 521);
     }
     return false;
 }
@@ -437,15 +896,35 @@ bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out)
             return false;
 
         // On-curve check: y^2 == x^3 + a*x + b (mod p).
-        BigInt lhs{}, x2{}, x3{}, ax{}, rhs{};
-        FpMul(&lhs, y, y, curve.p);
-        FpMul(&x2, x, x, curve.p);
-        FpMul(&x3, x2, x, curve.p);
-        FpMul(&ax, curve.a, x, curve.p);
-        FpAdd(&rhs, x3, ax, curve.p);
-        FpAdd(&rhs, rhs, curve.b, curve.p);
-        if (duetos::crypto::BigIntCompare(lhs, rhs) != 0)
-            return false;
+        if (curve.id == CurveId::P521)
+        {
+            Fe521 fx{}, fy{}, fb{}, lhs{}, x2{}, x3{}, three_x{}, rhs{}, diff{};
+            Fe521FromBigInt(fx, x);
+            Fe521FromBigInt(fy, y);
+            Fe521FromBigInt(fb, curve.b);
+            Fe521Sqr(lhs, fy);
+            Fe521Sqr(x2, fx);
+            Fe521Mul(x3, x2, fx);
+            Fe521Add(three_x, fx, fx);
+            Fe521Add(three_x, three_x, fx);
+            Fe521Sub(rhs, x3, three_x);
+            Fe521Add(rhs, rhs, fb);
+            Fe521Sub(diff, lhs, rhs);
+            if (!Fe521IsZero(diff))
+                return false;
+        }
+        else
+        {
+            BigInt lhs{}, x2{}, x3{}, ax{}, rhs{};
+            FpMul(&lhs, y, y, curve.p);
+            FpMul(&x2, x, x, curve.p);
+            FpMul(&x3, x2, x, curve.p);
+            FpMul(&ax, curve.a, x, curve.p);
+            FpAdd(&rhs, x3, ax, curve.p);
+            FpAdd(&rhs, rhs, curve.b, curve.p);
+            if (duetos::crypto::BigIntCompare(lhs, rhs) != 0)
+                return false;
+        }
 
         duetos::crypto::BigIntCopy(&out->x, x);
         duetos::crypto::BigIntCopy(&out->y, y);
@@ -470,43 +949,65 @@ bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out)
         if (duetos::crypto::BigIntCompare(x, curve.p) >= 0)
             return false;
 
-        // Compute rhs = x^3 + a*x + b (mod p).
-        BigInt x2{}, x3{}, ax{}, rhs{};
-        FpMul(&x2, x, x, curve.p);
-        FpMul(&x3, x2, x, curve.p);
-        FpMul(&ax, curve.a, x, curve.p);
-        FpAdd(&rhs, x3, ax, curve.p);
-        FpAdd(&rhs, rhs, curve.b, curve.p);
-
-        // Compute exp = (p + 1) / 4.
-        BigInt one{};
-        duetos::crypto::BigIntZero(&one);
-        one.limbs[0] = 1;
-        one.used = 1;
-        BigInt p_plus_1{};
-        duetos::crypto::BigIntAdd(&p_plus_1, curve.p, one);
-        BigInt exp{};
-        duetos::crypto::BigIntZero(&exp);
-        for (u32 i = 0; i < p_plus_1.used; ++i)
-        {
-            u32 limb = p_plus_1.limbs[i] >> 2;
-            if (i + 1 < p_plus_1.used)
-                limb |= (p_plus_1.limbs[i + 1] & 3u) << 30;
-            exp.limbs[i] = limb;
-        }
-        exp.used = p_plus_1.used;
-        while (exp.used > 0 && exp.limbs[exp.used - 1] == 0)
-            --exp.used;
-
-        // Candidate square root: y = rhs^((p + 1) / 4) mod p.
         BigInt y{};
-        duetos::crypto::BigIntModExp(&y, rhs, exp, curve.p);
+        if (curve.id == CurveId::P521)
+        {
+            // Fast Mersenne-prime square root: (p + 1) / 4 = 2^519.
+            Fe521 fx{}, fb{}, x2{}, x3{}, three_x{}, rhs{}, fy{}, fy2{}, diff{};
+            Fe521FromBigInt(fx, x);
+            Fe521FromBigInt(fb, curve.b);
+            Fe521Sqr(x2, fx);
+            Fe521Mul(x3, x2, fx);
+            Fe521Add(three_x, fx, fx);
+            Fe521Add(three_x, three_x, fx);
+            Fe521Sub(rhs, x3, three_x);
+            Fe521Add(rhs, rhs, fb);
+            Fe521Sqrt(fy, rhs);
+            Fe521Sqr(fy2, fy);
+            Fe521Sub(diff, fy2, rhs);
+            if (!Fe521IsZero(diff))
+                return false;
+            Fe521ToBigInt(&y, fy);
+        }
+        else
+        {
+            // Compute rhs = x^3 + a*x + b (mod p).
+            BigInt x2{}, x3{}, ax{}, rhs{};
+            FpMul(&x2, x, x, curve.p);
+            FpMul(&x3, x2, x, curve.p);
+            FpMul(&ax, curve.a, x, curve.p);
+            FpAdd(&rhs, x3, ax, curve.p);
+            FpAdd(&rhs, rhs, curve.b, curve.p);
 
-        // Verify y^2 == rhs (mod p) — fails closed for quadratic non-residues.
-        BigInt y2{};
-        FpMul(&y2, y, y, curve.p);
-        if (duetos::crypto::BigIntCompare(y2, rhs) != 0)
-            return false;
+            // Compute exp = (p + 1) / 4.
+            BigInt one{};
+            duetos::crypto::BigIntZero(&one);
+            one.limbs[0] = 1;
+            one.used = 1;
+            BigInt p_plus_1{};
+            duetos::crypto::BigIntAdd(&p_plus_1, curve.p, one);
+            BigInt exp{};
+            duetos::crypto::BigIntZero(&exp);
+            for (u32 i = 0; i < p_plus_1.used; ++i)
+            {
+                u32 limb = p_plus_1.limbs[i] >> 2;
+                if (i + 1 < p_plus_1.used)
+                    limb |= (p_plus_1.limbs[i + 1] & 3u) << 30;
+                exp.limbs[i] = limb;
+            }
+            exp.used = p_plus_1.used;
+            while (exp.used > 0 && exp.limbs[exp.used - 1] == 0)
+                --exp.used;
+
+            // Candidate square root: y = rhs^((p + 1) / 4) mod p.
+            duetos::crypto::BigIntModExp(&y, rhs, exp, curve.p);
+
+            // Verify y^2 == rhs (mod p) — fails closed for quadratic non-residues.
+            BigInt y2{};
+            FpMul(&y2, y, y, curve.p);
+            if (duetos::crypto::BigIntCompare(y2, rhs) != 0)
+                return false;
+        }
 
         // Neither P-256 nor P-384 has a point with y == 0 (prime group order);
         // fail closed rather than allowing p - 0 == p out-of-range underflow.
@@ -538,7 +1039,7 @@ bool ParsePublicKey(const Curve& curve, const u8* point, u32 len, Point* out)
 bool EcdsaVerify(const Curve& curve, const Point& pubkey, const u8* hash, u32 hlen, const u8* r_be, u32 r_len,
                  const u8* s_be, u32 s_len)
 {
-    if (hash == nullptr || hlen == 0 || r_be == nullptr || s_be == nullptr)
+    if (hash == nullptr || hlen == 0 || r_be == nullptr || s_be == nullptr || pubkey.infinity)
         return false;
 
     // Load r, s and range-check: must be in [1, n-1].
@@ -552,19 +1053,33 @@ bool EcdsaVerify(const Curve& curve, const Point& pubkey, const u8* hash, u32 hl
     if (duetos::crypto::BigIntIsZero(s) || duetos::crypto::BigIntCompare(s, curve.n) >= 0)
         return false;
 
-    // e = leftmost min(hlen, field_bytes) bytes of the hash, as an
-    // integer, then reduced mod n. SEC1 §4.1.4 step 3: when the hash is
-    // longer than n's bit length, the leftmost bits are used. For P-256
-    // (SHA-256) and P-384 (SHA-384) the hash length matches the field
-    // width, so we take the whole digest; clamp defensively.
+    // e = leftmost min(hlen*8, bitlen(n)) bits of hash as an integer, then
+    // reduced mod n (FIPS 186-4 §6.4 / SEC1 §4.1.4 step 3).
+    // For P-256 + SHA-256 (256==256), P-384 + SHA-384 (384==384), and
+    // P-521 + SHA-512 (512 < 521), no right-shift is needed; if a caller
+    // passes >521 bits for P-521, right-shift the excess trailing bits.
+    const u32 curve_bits = curve.field_bits != 0 ? curve.field_bits : (curve.field_bytes * 8u);
     const u32 take = (hlen < curve.field_bytes) ? hlen : curve.field_bytes;
     BigInt e{};
     if (!duetos::crypto::BigIntFromBytesBE(&e, hash, take))
         return false;
+    if (take * 8u > curve_bits)
+    {
+        const u32 shift = take * 8u - curve_bits;
+        for (u32 i = 0; i < e.used; ++i)
+        {
+            u32 limb = e.limbs[i] >> shift;
+            if (i + 1 < e.used)
+                limb |= (e.limbs[i + 1] << (32u - shift));
+            e.limbs[i] = limb;
+        }
+        while (e.used > 0 && e.limbs[e.used - 1] == 0)
+            --e.used;
+    }
     BigInt ered{};
     duetos::crypto::BigIntMod(&ered, e, curve.n);
 
-    // w = s^-1 mod n  (n is prime for both curves -> Fermat inverse).
+    // w = s^-1 mod n  (n is prime for all three curves -> Fermat inverse).
     BigInt w{};
     FpInv(&w, s, curve.n);
 
@@ -575,7 +1090,9 @@ bool EcdsaVerify(const Curve& curve, const Point& pubkey, const u8* hash, u32 hl
 
     // R = u1*G + u2*Q.
     Point rpt{};
-    if (!LinComb(&rpt, u1, curve.g, u2, pubkey, curve.a, curve.p))
+    const bool ok_pt = (curve.id == CurveId::P521) ? LinCombP521(&rpt, u1, curve.g, u2, pubkey)
+                                                   : LinComb(&rpt, u1, curve.g, u2, pubkey, curve.a, curve.p);
+    if (!ok_pt)
         return false; // R == infinity -> invalid
 
     // Accept iff (R.x mod n) == r.
@@ -634,6 +1151,31 @@ constexpr u8 kEcK384S[] = {0x2b, 0xad, 0xcb, 0x19, 0xc4, 0x0c, 0x96, 0xfc, 0x11,
                            0xae, 0xdf, 0x85, 0x01, 0xa1, 0x29, 0x31, 0x0c, 0x3d, 0x88, 0x7f, 0x79,
                            0x4f, 0xf8, 0x9c, 0x9f, 0x9b, 0x9c, 0xb4, 0xd5, 0x91, 0x37, 0x79, 0xf7,
                            0x25, 0x08, 0xf0, 0x98, 0x04, 0xa6, 0x22, 0x3a, 0x27, 0xbc, 0x45, 0x2b};
+
+// P-521 / SHA-512 KAT (OpenSSL 3.x, message = "DuetOS P-521 ECDSA KAT message").
+constexpr u8 kEcK521Pub[133] = {
+    0x04, 0x01, 0x7d, 0x08, 0x7c, 0x93, 0x4d, 0xb7, 0x66, 0x1a, 0xe4, 0x4d, 0x31, 0x7e, 0xe3, 0x43, 0x21, 0xc5, 0x6d,
+    0xb5, 0x62, 0x16, 0x83, 0xe9, 0xd7, 0x89, 0x49, 0xf7, 0x2c, 0x47, 0x71, 0x23, 0x9b, 0x9f, 0xe0, 0xbe, 0x4a, 0xe5,
+    0xc5, 0x5f, 0x75, 0x0b, 0x82, 0x51, 0x3c, 0x11, 0xab, 0xe8, 0x45, 0x1a, 0x3e, 0x3b, 0xb1, 0x4a, 0x07, 0x88, 0x68,
+    0xb8, 0x0f, 0x0e, 0xf4, 0x09, 0x58, 0x2b, 0xa3, 0xc6, 0x04, 0x01, 0x26, 0x0c, 0xa2, 0xd0, 0xe1, 0x9b, 0x88, 0xe3,
+    0xb7, 0x13, 0x5d, 0xed, 0x5d, 0x6a, 0xc1, 0xe8, 0x8e, 0xb9, 0x98, 0xd0, 0x0f, 0xc1, 0xa4, 0xc4, 0xc8, 0xf6, 0x23,
+    0x00, 0x87, 0x65, 0xa0, 0x9c, 0x6d, 0x77, 0xdc, 0x19, 0xdb, 0x79, 0xe8, 0x3a, 0x57, 0xf6, 0x6d, 0x2c, 0x28, 0x87,
+    0xc7, 0x70, 0x84, 0xea, 0x12, 0x6f, 0x90, 0x73, 0xb0, 0x22, 0x21, 0x00, 0x4f, 0x87, 0x59, 0x97, 0x6e, 0xa2, 0x4f};
+constexpr u8 kEcK521Hash[64] = {0xb7, 0x9d, 0x79, 0xb4, 0x1f, 0x8f, 0xcc, 0x23, 0x53, 0x8c, 0x43, 0x4c, 0xd0,
+                                0x53, 0x23, 0x65, 0x2e, 0x50, 0xbe, 0x4d, 0x6d, 0xef, 0x8e, 0x40, 0xd4, 0x0b,
+                                0x49, 0x76, 0xfa, 0x05, 0x88, 0x6f, 0xad, 0x42, 0xc0, 0x1b, 0x5c, 0x98, 0xbd,
+                                0x4c, 0x9d, 0x45, 0x24, 0xae, 0xdc, 0x85, 0x8d, 0x32, 0x3a, 0xf6, 0xb1, 0xc6,
+                                0xa0, 0x61, 0x5d, 0xbd, 0xb4, 0xb6, 0x5a, 0x22, 0x39, 0x27, 0x0c, 0x15};
+constexpr u8 kEcK521R[65] = {0xf5, 0x8c, 0x71, 0x3b, 0x6a, 0x06, 0x6d, 0xb4, 0x99, 0x7c, 0xe1, 0x53, 0xb1,
+                             0xbd, 0xda, 0x15, 0x48, 0xee, 0x29, 0x4a, 0x5f, 0x08, 0xbb, 0xfc, 0x74, 0x1a,
+                             0x95, 0x62, 0x3b, 0x7e, 0x60, 0x10, 0x7d, 0x15, 0x43, 0x13, 0x09, 0x23, 0x3e,
+                             0xbf, 0xe1, 0x02, 0xbb, 0xc4, 0x9e, 0xcf, 0x22, 0x3d, 0x53, 0xdd, 0x58, 0xf1,
+                             0x45, 0x60, 0x5e, 0x3b, 0xcb, 0xc0, 0xca, 0x1e, 0x00, 0xfb, 0x7b, 0xcc, 0x49};
+constexpr u8 kEcK521S[66] = {0x01, 0x3f, 0x0f, 0xfe, 0xc1, 0xdf, 0x76, 0xb5, 0x1f, 0xd6, 0xbc, 0xfa, 0x09, 0xa1,
+                             0xd5, 0x63, 0xbb, 0xc5, 0x5e, 0x49, 0xa4, 0xcf, 0x88, 0xb6, 0x34, 0xba, 0xcb, 0x0c,
+                             0xfe, 0x5a, 0x67, 0xa9, 0xe4, 0x65, 0x85, 0x0b, 0x43, 0xea, 0xd8, 0xcf, 0x5f, 0x15,
+                             0xae, 0x97, 0xdb, 0x3a, 0x47, 0xfe, 0xcb, 0x71, 0x00, 0x90, 0xe3, 0xb7, 0x97, 0xd5,
+                             0x0d, 0x31, 0xe2, 0xcc, 0xd8, 0xbc, 0xa4, 0x76, 0x43, 0x4b};
 
 void EcSelfTestFail(const char* label, u32 code)
 {
@@ -860,7 +1402,74 @@ void EcSelfTest()
         }
     }
 
-    arch::SerialWrite("[ec-selftest] PASS (P-256+P-384 ECDSA verify + SEC1 compressed 0x02/0x03 decompression)\n");
+    // --- P-521 (secp521r1) positive + compressed + negative KATs.
+    {
+        Curve c521{};
+        if (!GetCurve(CurveId::P521, &c521))
+        {
+            EcSelfTestFail("p521-getcurve", 0xEC'20u);
+            return;
+        }
+        Point q521{};
+        if (!ParsePublicKey(c521, kEcK521Pub, sizeof(kEcK521Pub), &q521))
+        {
+            EcSelfTestFail("p521-parsekey", 0xEC'21u);
+            return;
+        }
+        if (!EcdsaVerify(c521, q521, kEcK521Hash, sizeof(kEcK521Hash), kEcK521R, sizeof(kEcK521R), kEcK521S,
+                         sizeof(kEcK521S)))
+        {
+            EcSelfTestFail("p521-verify", 0xEC'22u);
+            return;
+        }
+        // Compressed point round-trip (Y ends in 0x4f -> odd -> 0x03).
+        u8 comp521[1 + 66];
+        comp521[0] = 0x03;
+        for (u32 i = 0; i < 66; ++i)
+            comp521[1 + i] = kEcK521Pub[1 + i];
+        Point q521_c{};
+        if (!ParsePublicKey(c521, comp521, sizeof(comp521), &q521_c) ||
+            duetos::crypto::BigIntCompare(q521_c.x, q521.x) != 0 ||
+            duetos::crypto::BigIntCompare(q521_c.y, q521.y) != 0)
+        {
+            EcSelfTestFail("p521-compressed-03", 0xEC'23u);
+            return;
+        }
+        // Negative: tampered signature byte must fail.
+        u8 bad_s[sizeof(kEcK521S)];
+        for (u32 i = 0; i < sizeof(kEcK521S); ++i)
+            bad_s[i] = kEcK521S[i];
+        bad_s[sizeof(bad_s) - 1] ^= 0x01;
+        if (EcdsaVerify(c521, q521, kEcK521Hash, sizeof(kEcK521Hash), kEcK521R, sizeof(kEcK521R), bad_s, sizeof(bad_s)))
+        {
+            EcSelfTestFail("p521-neg-tampered-s", 0xEC'24u);
+            return;
+        }
+        // Negative: off-curve point must fail ParsePublicKey.
+        u8 off521[sizeof(kEcK521Pub)];
+        for (u32 i = 0; i < sizeof(kEcK521Pub); ++i)
+            off521[i] = kEcK521Pub[i];
+        off521[sizeof(off521) - 1] ^= 0x01;
+        Point junk{};
+        if (ParsePublicKey(c521, off521, sizeof(off521), &junk))
+        {
+            EcSelfTestFail("p521-neg-offcurve", 0xEC'25u);
+            return;
+        }
+        // Negative: coordinate >= p (top byte 0x02 > 0x01) must fail.
+        u8 oob521[sizeof(kEcK521Pub)];
+        for (u32 i = 0; i < sizeof(kEcK521Pub); ++i)
+            oob521[i] = kEcK521Pub[i];
+        oob521[1] = 0x02;
+        if (ParsePublicKey(c521, oob521, sizeof(oob521), &junk))
+        {
+            EcSelfTestFail("p521-neg-oob-coord", 0xEC'26u);
+            return;
+        }
+    }
+
+    arch::SerialWrite(
+        "[ec-selftest] PASS (P-256+P-384+P-521 ECDSA verify + SEC1 compressed 0x02/0x03 decompression)\n");
 }
 
 } // namespace duetos::net::ec

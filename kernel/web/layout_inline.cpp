@@ -49,7 +49,7 @@ void EmitTextRun(LayoutCtx& ctx, const InlineRun& run, u32 start, u32 len, i32 x
         it.hrefLen = static_cast<u32>(duetos::core::StrLen(run.href));
     }
     it.node = run.node; // hit-test back-ref: the element this run belongs to
-    ctx.out->Push(it);
+    PushItem(ctx, it);
 }
 
 namespace
@@ -241,10 +241,20 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
     }
 
     i32 y = originY;
-    i32 penX = 0;       // x within content box for the next fragment
+    i32 penX = 0;       // x within current line band for the next fragment
     u32 nFrags = 0;     // fragments on the current line
     i32 lineHeight = 0; // tallest line-height seen on the current line
     const TextAlign align = parentStyle.textAlign;
+    const i32 fullRight = SatAdd(contentX, contentW);
+    i32 lineLeft = contentX;
+    i32 lineRight = fullRight;
+
+    auto refreshBand = [&](i32 minH)
+    {
+        const i32 h = (minH > 0) ? minH : LineHeightPx(parentStyle);
+        GetFloatBand(ctx, contentX, contentW, y, h, lineLeft, lineRight);
+    };
+    refreshBand(0);
 
     auto finishLine = [&]()
     {
@@ -252,11 +262,12 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
         {
             lineHeight = LineHeightPx(parentStyle);
         }
-        FlushLine(ctx, frags, nFrags, contentX, contentW, penX, y, align);
+        FlushLine(ctx, frags, nFrags, lineLeft, ClampNonNegPx(SatSub(lineRight, lineLeft)), penX, y, align);
         y = SatAdd(y, lineHeight);
         penX = 0;
         nFrags = 0;
         lineHeight = 0;
+        refreshBand(0);
     };
 
     for (u32 ri = 0; ri < nRuns; ++ri)
@@ -268,11 +279,16 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
         if (rlh > lineHeight)
         {
             lineHeight = rlh;
+            if (nFrags == 0)
+            {
+                refreshBand(lineHeight);
+            }
         }
 
         u32 i = 0;
         while (i < run.len)
         {
+            const i32 lineAvailW = ClampNonNegPx(SatSub(lineRight, lineLeft));
             if (pre)
             {
                 // white-space:pre — emit up to a newline verbatim, no
@@ -295,6 +311,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     ++i; // consume newline
                     finishLine();
                     lineHeight = rlh;
+                    refreshBand(lineHeight);
                 }
                 continue;
             }
@@ -312,7 +329,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     // A single inter-word space, if it fits; otherwise the
                     // next word's fit check will wrap.
                     const i32 spaceW = ctx.metrics.AdvanceFor(1, rs.fontSize);
-                    if (SatAdd(penX, spaceW) <= contentW)
+                    if (SatAdd(penX, spaceW) <= lineAvailW)
                     {
                         penX = SatAdd(penX, spaceW);
                     }
@@ -329,14 +346,39 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
             const u32 wordLen = wordEnd - i;
             const i32 wordW = ctx.metrics.AdvanceFor(wordLen, rs.fontSize);
 
-            if (SatAdd(penX, wordW) > contentW && penX > 0)
+            if (SatAdd(penX, wordW) > lineAvailW && penX > 0)
             {
                 // Doesn't fit and the line isn't empty: wrap first.
                 finishLine();
                 lineHeight = rlh;
+                refreshBand(lineHeight);
             }
 
-            if (wordW <= contentW)
+            // If an empty line is narrowed by floats and even this word won't
+            // fit, drop past the encroaching float(s) until it fits or floats clear.
+            if (penX == 0)
+            {
+                for (u32 dropGuard = 0; dropGuard <= ctx.floatCount; ++dropGuard)
+                {
+                    const i32 curAvail = ClampNonNegPx(SatSub(lineRight, lineLeft));
+                    const bool narrowed = (lineLeft > contentX || lineRight < fullRight);
+                    if (!narrowed || wordW <= curAvail)
+                    {
+                        break;
+                    }
+                    const i32 dropBandH = (lineHeight > 0) ? lineHeight : rlh;
+                    const i32 nextY = NextFloatBottom(ctx, y, dropBandH);
+                    if (nextY <= y)
+                    {
+                        break;
+                    }
+                    y = nextY;
+                    refreshBand(dropBandH);
+                }
+            }
+
+            const i32 curLineAvailW = ClampNonNegPx(SatSub(lineRight, lineLeft));
+            if (wordW <= curLineAvailW)
             {
                 // Whole word fits on a (possibly fresh) line.
                 if (nFrags < kMaxFragsPerLine)
@@ -352,10 +394,11 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                 // Hard-break an over-long word across lines, chunk by
                 // chunk, until it is consumed.
                 const i32 cellW = ctx.metrics.AdvanceFor(1, rs.fontSize);
-                const u32 perLine = (cellW > 0 && contentW > 0) ? static_cast<u32>(contentW / cellW) : wordLen;
                 u32 chunkStart = i;
                 while (chunkStart < wordEnd)
                 {
+                    const i32 availNow = ClampNonNegPx(SatSub(lineRight, lineLeft));
+                    const u32 perLine = (cellW > 0 && availNow > 0) ? static_cast<u32>(availNow / cellW) : wordLen;
                     u32 take = perLine;
                     if (take == 0)
                     {
@@ -369,6 +412,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     {
                         finishLine();
                         lineHeight = rlh;
+                        refreshBand(lineHeight);
                     }
                     if (nFrags < kMaxFragsPerLine)
                     {
@@ -382,6 +426,7 @@ i32 LayInlineRuns(LayoutCtx& ctx, const InlineRun* runs, u32 nRuns, const Comput
                     {
                         finishLine();
                         lineHeight = rlh;
+                        refreshBand(lineHeight);
                     }
                 }
                 i = wordEnd;

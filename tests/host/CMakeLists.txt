@@ -1449,6 +1449,49 @@ set_property(
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
 )
 
+# Wave 12: P-521 ECDSA, X.509 directoryName/EKU/NameConstraints, CRL & OCSP
+# revocation, TLS 1.3 mTLS + stapled OCSP + PSK/0-RTT key schedule, and CT hygiene.
+add_host_test(crypto_tls_wave12)
+target_compile_definitions(test_crypto_tls_wave12 PRIVATE DUETOS_HOST_TEST=1)
+target_include_directories(
+    test_crypto_tls_wave12
+    PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/net/tls_rust/include"
+)
+target_sources(
+    test_crypto_tls_wave12
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/tls13.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_gcm.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/aes_keywrap.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/ed25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hkdf.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/hmac.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+)
+add_dependencies(test_crypto_tls_wave12 duetos_tls13_host_rust)
+target_link_libraries(
+    test_crypto_tls_wave12
+    PRIVATE
+        "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_crypto_tls_wave12
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_TLS13_HOST_STATICLIB}"
+)
+
 # Phase 3 Track 2: DNS compression-loop/spoofing, DHCP/NTP/ICMP(v6)/HTTP
 # smuggling, NIC DMA ring contracts (RTL8125/iwlwifi), BT HID reassembly,
 # and EAPOL parser hardening under ASan+UBSan.
@@ -2149,6 +2192,28 @@ if(NOT MSVC)
     target_compile_options(test_js_regexp_uy PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# Wave 12: JS runtime fidelity (catchable TypeError/RangeError, ToNumber, ASI
+# before postfix ++/--, Symbol.toPrimitive, arena-backed deep recursion VM,
+# RegExp lookaround/backreferences/Unicode properties).
+add_host_test(web_js_wave12)
+target_sources(test_web_js_wave12 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_web_js_wave12 PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # Web Engine CSS Flexbox (cascade/shorthands/units + layout_flex + boot selftests).
 add_host_test(web_flexbox)
 target_sources(test_web_flexbox PRIVATE
@@ -2828,3 +2893,13 @@ add_host_test(pe_loader_pe32_gdi_wave11)
 # validation, and 128-bit IPv6 CIDR prefix firewall matching.
 add_host_test(disasm_ntthread_fwv6_wave11)
 target_compile_definitions(test_disasm_ntthread_fwv6_wave11 PRIVATE DUETOS_HOST_TEST=1)
+
+# Wave 12: Web Engine CSS/HTML layout depth (Flexbox depth, positioning/z-index/
+# overflow/floats, CSS Grid, HTML tables, block-in-inline & per-edge borders,
+# <template> inertness, and table foster-parenting).
+add_host_test(web_layout_wave12)
+
+# Wave 12: ImageView JPEG wiring, per-tab JsDomContext lifecycle, live 16x16
+# favicon decode/bounds, DockSurface snap preview + hysteresis + reflow,
+# PrivExecArgv validation, SPKI pin fail-closed config, and RemoteLlm client.
+add_host_test(apps_browser_wave12)

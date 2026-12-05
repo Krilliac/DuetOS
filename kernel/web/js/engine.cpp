@@ -10,13 +10,13 @@
 /*
  * DuetOS — kernel/web/js: public eval entry point.
  *
- * Pipeline: Lex -> Parse -> InstallBuiltins -> walk Program. The whole
- * pipeline runs off a single bump arena so there is nothing to free.
- * The step budget bounds runtime; the arena cap bounds memory. Native
- * (kernel) stack recursion is bounded by CallFunction's kstack-arena
- * guard (the logical call-depth cap alone does NOT — each JS level costs
- * several native frames). A hostile script cannot hang or exhaust the
- * kernel or smash its stack.
+ * Pipeline: Lex -> Parse -> InstallBuiltins -> iterative VM walk. The
+ * whole pipeline (including the dynamic call-frame stack) runs off a
+ * single bump arena so teardown is O(1) with zero heap leaks. The step
+ * budget bounds runtime; the arena cap bounds memory; EvalConfig::maxDepth
+ * caps JS call depth with a catchable RangeError while keeping native C++
+ * stack usage O(1). A hostile script cannot hang or exhaust the kernel or
+ * smash its stack.
  */
 
 namespace duetos::web::js
@@ -55,11 +55,10 @@ Result<void> JsEval(const char* src, u32 len, JsValue* out, char* console_out, u
     I.stepBudget = cfg.stepBudget;
     I.maxDepth = cfg.maxDepth;
     I.depth = 0;
-    // Anchor the native-stack guard to this entry frame: CallFunction
-    // bails with Overflow once recursion descends kJsNativeStackBudget
-    // bytes below here, before the kernel stack guard page is hit.
     I.flow = Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.hasPendingThrow = false;
+    I.pendingThrow = JsValue::Undefined();
 
     I.global = EnvNew(arena, nullptr);
     if (!I.global)

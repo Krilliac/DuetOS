@@ -4,6 +4,7 @@
 #include "web/js/arena.h"
 #include "web/js/ast.h"
 #include "web/js/object.h"
+#include "web/js/regexp.h"
 #include "web/js/value.h"
 
 /*
@@ -80,6 +81,20 @@ enum class Flow : u8
     Return,
 };
 
+// Maximum C++ native-reentry depth (e.g. ToPrimitive -> native toString ->
+// ToPrimitive, or nested Array.map -> JS -> Array.map) to prevent kernel
+// stack exhaustion via pure-C++ re-entrant loops.
+inline constexpr u32 kMaxNativeReentry = 32;
+
+struct EvalFrame;
+
+enum class PrimHint : u8
+{
+    Default = 0,
+    Number,
+    String,
+};
+
 struct Interp
 {
     Arena& arena;
@@ -92,23 +107,50 @@ struct Interp
     // objects before builtins are installed).
     JsObject* objectProto = nullptr;
 
+    // Shared Error.prototype (inherits Object.prototype, carries toString).
+    JsObject* errorProto = nullptr;
+
+    // Well-known Symbol.toPrimitive instance and user-symbol id counter.
+    JsSymbol* symToPrimitive = nullptr;
+    u32 nextSymbolId = 16;
+
+    // Arena-backed dynamic execution frame & call-argument stacks.
+    // Chunks are allocated lazily out of I.arena so JS recursion runs
+    // iteratively in O(1) native C++ stack space and teardown frees
+    // everything cleanly with zero leaks. `frameArenaStamp`/`argArenaStamp`
+    // detect an in-place arena rewind (as in JsDomContext::Create).
+    EvalFrame** frameChunks = nullptr;
+    u32 frameChunkCount = 0;
+    u32 frameTop = 0;
+    const u8* frameArenaBase = nullptr;
+    u64 frameArenaStamp = 0;
+
+    JsValue** argChunks = nullptr;
+    u32 argChunkCount = 0;
+    u32 argTop = 0;
+    const u8* argArenaBase = nullptr;
+    u64 argArenaStamp = 0;
+
+    // Reusable RegExp VM scratch buffers (cached in I.arena across matches).
+    ReScratch reScratch{};
+
     u64 stepBudget; // decremented each evaluated node; 0 => Timeout
-    u32 depth;      // current call depth
+    u32 depth;      // current JS call depth
     u32 maxDepth;
+    u32 nativeDepth = 0; // current C++ native-reentry depth (capped at kMaxNativeReentry)
 
     // Set when a Flow::Return propagates so the caller can read it.
     JsValue returnValue;
     Flow flow;
 
-    // Catchable-exception channel. A `throw expr` sets pendingThrow to the
-    // thrown JS value, sets hasPendingThrow, and returns Err{ErrorCode::
-    // BadState} so the throw rides the existing Err-unwind path up to the
-    // nearest `try`. `hasPendingThrow` is THE discriminator between a
-    // catchable JS throw and a genuine engine error (Timeout / Overflow):
-    // `catch` clears+binds ONLY when hasPendingThrow is true, so a runaway-
-    // loop Timeout or stack-guard Overflow propagates straight THROUGH
-    // try/catch/finally uncaught — a hostile script cannot catch its way
-    // past the budget / native-stack guard.
+    // Catchable-exception channel. A `throw expr` or engine-thrown
+    // TypeError / RangeError sets pendingThrow to the thrown JS value,
+    // sets hasPendingThrow, and returns an Err so the throw rides the
+    // existing Err-unwind path up to the nearest `try`. `hasPendingThrow`
+    // is THE discriminator between a catchable JS throw and an uncatchable
+    // engine fault (Timeout / OutOfMemory / native-stack guard): `catch`
+    // clears+binds ONLY when hasPendingThrow is true, so a runaway-loop
+    // Timeout propagates straight THROUGH try/catch/finally uncaught.
     JsValue pendingThrow;
     bool hasPendingThrow = false;
 
@@ -121,6 +163,18 @@ struct Interp
         --stepBudget;
         return true;
     }
+};
+
+// True when the current C++ stack frame is within kJsStackGuardMargin of a
+// kstack-arena slot's guard page. Checked on C++ native-reentry boundaries.
+bool NativeStackLow();
+
+// RAII guard for Interp::nativeDepth on C++ re-entrant native boundaries.
+struct NativeDepthGuard
+{
+    Interp& I;
+    explicit NativeDepthGuard(Interp& interp) : I(interp) { ++I.nativeDepth; }
+    ~NativeDepthGuard() { --I.nativeDepth; }
 };
 
 // Evaluate an expression node to a value.
@@ -143,17 +197,35 @@ Result<void> InstallBuiltins(Interp& I);
 // carry the method receiver for String/Array methods.
 Result<JsValue> CallNative(Interp& I, u16 nativeId, const JsValue& recv, const JsValue* args, u32 argc);
 
+// Create a JS Error object `{ name, message }` inheriting I.errorProto.
+JsValue MakeErrorObject(Interp& I, const char* name, const char* msg);
+// Raise a catchable JS Error object into I.pendingThrow / I.hasPendingThrow.
+// Returns Err{uncaughtCode} (or Err{OutOfMemory} if allocation fails).
+Result<JsValue> ThrowError(Interp& I, const char* name, const char* msg, ErrorCode uncaughtCode = ErrorCode::BadState);
+Result<JsValue> ThrowTypeError(Interp& I, const char* msg);
+Result<JsValue> ThrowRangeError(Interp& I, const char* msg, ErrorCode uncaughtCode = ErrorCode::InvalidArgument);
+
 // Resolve a member/method on a value (handles String.length,
 // Array.length, builtin-object members, and String/Array methods by
-// returning a bound native JsFunction). Returns Undefined for misses.
+// returning a bound native JsFunction). Throws catchable TypeError on
+// null/undefined. Returns Undefined for misses.
 Result<JsValue> GetMember(Interp& I, const JsValue& obj, const char* key, u32 keyLen);
+// Resolve a Symbol-keyed property on a value, walking the prototype chain.
+Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId);
 
 // ---- coercion ----
-// OrdinaryToPrimitive: coerce an object to a primitive by invoking its
-// valueOf()/toString() (order depends on `stringHint`). A primitive
-// input is returned unchanged. Returns Undefined if no method yields a
-// primitive (the caller then uses the structural fallback).
+// ES2023 ToPrimitive: checks [Symbol.toPrimitive](hint) first, then falls
+// back to OrdinaryToPrimitive (valueOf/toString), throwing a catchable
+// TypeError if conversion yields a non-primitive.
+Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint);
 Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, bool stringHint);
+// ES2023 ToNumber: coerces primitives/strings (whitespace-trimmed decimal,
+// hex/bin/oct, signs, Infinity, NaN, "" -> 0) and objects (via ToPrimitive)
+// to a JS Number; throws catchable TypeError on Symbol.
+Result<JsValue> ToNumber(Interp& I, const JsValue& v);
+// ES2023 ToString with exception propagation (throws catchable TypeError on
+// Symbol or failing ToPrimitive).
+Result<JsString*> ToJsStringResult(Interp& I, const JsValue& v);
 
 // ---- value <-> text ----
 // Coerce any value to its JS string form into the arena.
@@ -166,6 +238,7 @@ JsString* MakeString(Arena& a, const char* s, u32 n);
 // Strict (===) and loose (==) equality.
 bool StrictEquals(const JsValue& a, const JsValue& b);
 bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b);
+Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b);
 
 // `typeof` operator string.
 const char* TypeofString(const JsValue& v);

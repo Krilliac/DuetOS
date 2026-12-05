@@ -2070,18 +2070,17 @@ Result<bool> ElemHostSet(Interp&, JsObject* self, const char* key, u32 keyLen, c
     return false; // not handled → plain property map takes the write
 }
 
-// JS engine scratch arena. Single-threaded boot/self-test use only; a
-// concurrent caller would need a per-call buffer. Sized for the DOM
-// binding battery plus wrapper objects with headroom.
-alignas(16) u8 g_jsDomArena[768 * 1024];
+// Per-tab JS engine scratch arenas (bounded table of kJsDomMaxTabs independent
+// tabs) plus one dedicated scratch arena for one-shot `JsRunOnDocument` calls
+// so one-shot evaluations never disturb live tab contexts.
+constexpr u32 kJsDomTabArenaBytes = 256u * 1024u;
+alignas(16) u8 g_jsDomTabArenas[kJsDomMaxTabs][kJsDomTabArenaBytes];
+alignas(16) u8 g_jsDomOneShotArena[kJsDomTabArenaBytes];
 
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Retained DOM+JS context (singleton). See js_dom.h for the lifetime
-// contract. The whole point: the Interp, its global env, and the DomCtx
-// (listeners + wrapper cache) PERSIST across RunScript / DispatchClick so
-// a listener a page <script> registers survives to a later user click.
+// Retained per-tab DOM+JS contexts. See js_dom.h for the lifetime contract.
 //
 // CRITICAL lifetime invariant: Interp holds `Arena&` and `ConsoleBuf&` by
 // reference (interp.h), so those referents MUST outlive the Interp and
@@ -2091,26 +2090,23 @@ alignas(16) u8 g_jsDomArena[768 * 1024];
 // member-initializes `interp(jsArena, console)` against THIS object's own
 // members.
 //
-// The JS arena is reset (by assigning a fresh Arena over g_jsDomArena in
-// Create — see the note there on why this rewinds the bump pointer while
-// keeping interp's reference valid) ONLY on a new page. It is NEVER reset
-// between RunScript and DispatchClick, so listeners + their closures + the
-// wrapper cache stay live across the run→dispatch gap.
+// Each slot's JS arena is bound in place to its own `g_jsDomTabArenas[slot]`
+// slice on CreateForTab and reset cleanly on DestroyForTab — never shared
+// across tabs.
 // ---------------------------------------------------------------------------
 
-// JsDomContext is defined at namespace (not anonymous) scope because it is
-// forward-declared in js_dom.h. It still names anonymous-namespace types
-// (DomCtx / Interp) — legal within this TU, where the anonymous namespace
-// is part of duetos::web.
 struct JsDomContext
 {
     // --- declaration order matters: jsArena + console BEFORE interp ---
     char consoleBuf[1024] = {};                                     // context-owned console backing store
-    js::Arena jsArena{g_jsDomArena, sizeof(g_jsDomArena)};          // bump arena over g_jsDomArena
+    js::Arena jsArena{nullptr, 0};                                  // bound in place to per-slot arena slice
     js::ConsoleBuf console{consoleBuf, u32(sizeof(consoleBuf)), 0}; // writes into consoleBuf
     Interp interp{jsArena, console};                                // refs THIS object's jsArena + console
     DomCtx domCtx{};                                                // listeners + wrapper cache PERSIST here
     Document* doc = nullptr;
+    u32 tabId = kJsDomInvalidTabId;
+    u32 slotIndex = 0;
+    bool inUse = false;
     bool live = false;
 
     // Optional mirror of the captured console output for the browser app.
@@ -2121,9 +2117,47 @@ struct JsDomContext
 namespace
 {
 
-// Single active context. (GAP: one page at a time — no tabs / concurrent
-// pages; Create resets this singleton.)
-JsDomContext g_domContext;
+// Bounded table of independent per-tab JS+DOM contexts + dedicated one-shot
+// context for JsRunOnDocument.
+JsDomContext g_domContexts[kJsDomMaxTabs];
+JsDomContext g_oneShotContext;
+u32 g_activeTabId = kJsDomInvalidTabId;
+
+void ResetContextSlot(JsDomContext& c, u8* arenaBuf, u32 arenaBytes)
+{
+    c.jsArena = js::Arena(arenaBuf, arenaBytes);
+    c.console.len = 0;
+    c.consoleBuf[0] = '\0';
+    c.domCtx = DomCtx{};
+    c.interp.global = nullptr;
+    c.interp.objectProto = nullptr;
+    c.interp.errorProto = nullptr;
+    c.interp.symToPrimitive = nullptr;
+    c.interp.nextSymbolId = 16;
+    c.interp.frameChunks = nullptr;
+    c.interp.frameChunkCount = 0;
+    c.interp.frameTop = 0;
+    c.interp.frameArenaBase = nullptr;
+    c.interp.frameArenaStamp = 0;
+    c.interp.argChunks = nullptr;
+    c.interp.argChunkCount = 0;
+    c.interp.argTop = 0;
+    c.interp.argArenaBase = nullptr;
+    c.interp.argArenaStamp = 0;
+    c.interp.reScratch = js::ReScratch{};
+    c.interp.depth = 0;
+    c.interp.nativeDepth = 0;
+    c.interp.flow = js::Flow::Normal;
+    c.interp.returnValue = JsValue::Undefined();
+    c.interp.pendingThrow = JsValue::Undefined();
+    c.interp.hasPendingThrow = false;
+    c.doc = nullptr;
+    c.tabId = kJsDomInvalidTabId;
+    c.inUse = false;
+    c.live = false;
+    c.consoleOut = nullptr;
+    c.consoleOutCap = 0;
+}
 
 // Wire a freshly (re)constructed context's interpreter: install the
 // language builtins and the live `document` binding. Returns the status;
@@ -2141,9 +2175,9 @@ Result<void> ContextInstall(JsDomContext& c, Document* doc, Arena& domArena)
         return Err{ErrorCode::OutOfMemory};
     RESULT_TRY(js::InstallBuiltins(I));
 
-    // Point the retained DomCtx at this page. The DomCtx is a member, so
-    // its listener table + wrapper cache live for the context's lifetime
-    // (i.e. until the next Create), NOT just one eval.
+    // Point the retained DomCtx at this tab's page. The DomCtx is a member, so
+    // its listener table + wrapper cache live for this tab's context lifetime,
+    // isolated from all other tabs.
     c.domCtx.doc = doc;
     c.domCtx.js = &c.jsArena;
     c.domCtx.dom = &domArena;
@@ -2161,33 +2195,39 @@ Result<void> ContextInstall(JsDomContext& c, Document* doc, Arena& domArena)
 // Public entry points.
 // ---------------------------------------------------------------------------
 
-JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_out, u32 console_cap)
+JsDomContext* JsDomContextCreateForTab(u32 tab_id, Document* doc, Arena& domArena, char* console_out, u32 console_cap)
 {
-    if (!doc)
+    if (!doc || tab_id == kJsDomInvalidTabId)
         return nullptr;
 
-    // Reset the singleton WITHOUT reconstructing it — the freestanding
-    // kernel provides no placement-new, and reconstructing would also
-    // rebind interp's Arena&/ConsoleBuf& references. Instead reset each
-    // member in place:
-    //   - jsArena: assign a fresh Arena over g_jsDomArena. Arena is a
-    //     trivially-copyable value (base/cap/used/oom), so this rewinds
-    //     the bump pointer to 0 while interp.arena STILL references this
-    //     same `c.jsArena` member object (reference unchanged — we only
-    //     overwrote its bytes, not its address). This is the arena reset.
-    //   - console: rewind len to 0 (the backing buffer is reused).
-    //   - domCtx: assign a default DomCtx{} so the listener table and
-    //     wrapper cache counts go back to zero for the new page.
-    // interp itself is NOT reconstructed: its arena/console references
-    // remain bound to c.jsArena / c.console, which we just reset.
-    JsDomContext& c = g_domContext;
-    c.jsArena = js::Arena(g_jsDomArena, sizeof(g_jsDomArena));
-    c.console.len = 0;
-    c.consoleBuf[0] = '\0';
-    c.domCtx = DomCtx{};
-    c.doc = nullptr;
-    c.live = false;
+    // Locate an existing slot for `tab_id` (navigation/reload replacement) or
+    // claim the first free slot in the bounded table.
+    u32 slot = kJsDomMaxTabs;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].tabId == tab_id)
+        {
+            slot = i;
+            break;
+        }
+    }
+    if (slot == kJsDomMaxTabs)
+    {
+        for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+        {
+            if (!g_domContexts[i].inUse)
+            {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot == kJsDomMaxTabs)
+        return nullptr;
 
+    JsDomContext& c = g_domContexts[slot];
+    ResetContextSlot(c, g_jsDomTabArenas[slot], kJsDomTabArenaBytes);
+    c.slotIndex = slot;
     c.consoleOut = console_out;
     c.consoleOutCap = console_cap;
     if (console_out && console_cap)
@@ -2195,11 +2235,101 @@ JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_o
 
     if (Result<void> r = ContextInstall(c, doc, domArena); !r)
     {
-        c.live = false;
+        ResetContextSlot(c, g_jsDomTabArenas[slot], kJsDomTabArenaBytes);
         return nullptr;
     }
+    c.tabId = tab_id;
+    c.inUse = true;
     c.live = true;
+    g_activeTabId = tab_id;
     return &c;
+}
+
+JsDomContext* JsDomContextCreate(Document* doc, Arena& domArena, char* console_out, u32 console_cap)
+{
+    return JsDomContextCreateForTab(kJsDomDefaultTabId, doc, domArena, console_out, console_cap);
+}
+
+JsDomContext* JsDomContextFindForTab(u32 tab_id)
+{
+    if (tab_id == kJsDomInvalidTabId)
+        return nullptr;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].live && g_domContexts[i].tabId == tab_id)
+            return &g_domContexts[i];
+    }
+    return nullptr;
+}
+
+JsDomContext* JsDomContextSwitchTab(u32 tab_id)
+{
+    JsDomContext* ctx = JsDomContextFindForTab(tab_id);
+    if (!ctx)
+        return nullptr;
+    g_activeTabId = tab_id;
+    return ctx;
+}
+
+JsDomContext* JsDomContextActive()
+{
+    return JsDomContextFindForTab(g_activeTabId);
+}
+
+u32 JsDomContextActiveTabId()
+{
+    return JsDomContextActive() ? g_activeTabId : kJsDomInvalidTabId;
+}
+
+void JsDomContextDestroyForTab(u32 tab_id)
+{
+    if (tab_id == kJsDomInvalidTabId)
+        return;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].tabId == tab_id)
+        {
+            ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+            break;
+        }
+    }
+    if (g_activeTabId == tab_id)
+        g_activeTabId = kJsDomInvalidTabId;
+}
+
+void JsDomContextDestroy(JsDomContext* ctx)
+{
+    if (!ctx)
+        return;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (&g_domContexts[i] == ctx)
+        {
+            const u32 tid = ctx->tabId;
+            ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+            if (g_activeTabId == tid)
+                g_activeTabId = kJsDomInvalidTabId;
+            return;
+        }
+    }
+}
+
+void JsDomContextDestroyAll()
+{
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+        ResetContextSlot(g_domContexts[i], g_jsDomTabArenas[i], kJsDomTabArenaBytes);
+    g_activeTabId = kJsDomInvalidTabId;
+}
+
+u32 JsDomContextLiveCount()
+{
+    u32 n = 0;
+    for (u32 i = 0; i < kJsDomMaxTabs; ++i)
+    {
+        if (g_domContexts[i].inUse && g_domContexts[i].live)
+            ++n;
+    }
+    return n;
 }
 
 Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 len)
@@ -2225,8 +2355,11 @@ Result<void> JsDomContextRunScript(JsDomContext* ctx, const char* script, u32 le
     // flow state; the global env + DomCtx (listeners) carry over.
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     Result<JsValue> r = js::EvalStmt(I, pr.program, I.global);
 
@@ -2252,8 +2385,11 @@ bool JsDomContextDispatchEvent(JsDomContext* ctx, Node* target, const char* type
     Interp& I = ctx->interp;
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
     if (!typeCopy)
@@ -2273,8 +2409,11 @@ bool JsDomContextDispatchKey(JsDomContext* ctx, Node* target, const char* type, 
     Interp& I = ctx->interp;
     I.stepBudget = js::kDefaultStepBudget;
     I.depth = 0;
+    I.nativeDepth = 0;
     I.flow = js::Flow::Normal;
     I.returnValue = JsValue::Undefined();
+    I.pendingThrow = JsValue::Undefined();
+    I.hasPendingThrow = false;
 
     const char* typeCopy = JsCopyStr(ctx->jsArena, type, Slen(type));
     const char* keyCopy = key ? JsCopyStr(ctx->jsArena, key, Slen(key)) : "";
@@ -2311,32 +2450,39 @@ bool JsDomContextInstallPrivBinding(JsDomContext* ctx, priv::PrivBind* bind)
     return priv::PrivBindingInstall(ctx->interp, bind);
 }
 
-// JsRunOnDocument is now a thin one-shot adapter over the retained
-// context: Create a fresh context for `doc`, run the single script, map
-// the status into JsDomResult. This proves the retained path is
-// behaviorally identical to the old one-shot path (the self-test's 32
-// existing checks all flow through here).
+// JsRunOnDocument runs against a dedicated one-shot scratch context so
+// one-shot evaluations never evict or disturb live per-tab contexts.
 JsDomResult JsRunOnDocument(Document* doc, const char* script, u32 len, Arena& domArena, char* console_out,
                             u32 console_cap)
 {
     JsDomResult out{};
     if (console_out && console_cap)
         console_out[0] = '\0';
-
-    JsDomContext* ctx = JsDomContextCreate(doc, domArena, console_out, console_cap);
-    if (!ctx)
+    if (!doc)
     {
-        // doc null → InvalidArgument; install failure → OutOfMemory. Only
-        // a null doc reaches here with doc == nullptr.
-        out.status = doc ? Err{ErrorCode::OutOfMemory} : Err{ErrorCode::InvalidArgument};
+        out.status = Err{ErrorCode::InvalidArgument};
         return out;
     }
 
-    out.status = JsDomContextRunScript(ctx, script, len);
+    JsDomContext& c = g_oneShotContext;
+    ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
+    c.consoleOut = console_out;
+    c.consoleOutCap = console_cap;
+    if (Result<void> r = ContextInstall(c, doc, domArena); !r)
+    {
+        ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
+        out.status = Err{r.error()};
+        return out;
+    }
+    c.live = true;
+
+    out.status = JsDomContextRunScript(&c, script, len);
 
     // Report the console byte count (excluding NUL), bounded like before.
-    u32 cap = console_cap;
-    out.consoleLen = ctx->console.len < cap ? ctx->console.len : (cap ? cap - 1 : 0);
+    const u32 cap = console_cap;
+    out.consoleLen = c.console.len < cap ? c.console.len : (cap ? cap - 1 : 0);
+
+    ResetContextSlot(c, g_jsDomOneShotArena, kJsDomTabArenaBytes);
     return out;
 }
 

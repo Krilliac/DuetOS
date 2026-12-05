@@ -43,12 +43,21 @@ enum class DockHeaderHit : duetos::u8
     Body = 4,
 };
 
-// Pixels from a window edge within which a drag snaps to that edge.
+// Pixels from a window edge within which a drag enters/exits a snap zone
+// (hysteresis prevents snap-preview flicker at the gutter boundary).
 constexpr duetos::u32 kDockGutter = 24;
-// Default docked sizes as a percent of the content rect.
+constexpr duetos::u32 kDockSnapEnterGutter = kDockGutter;
+constexpr duetos::u32 kDockSnapExitGutter = 40;
+// Default & bounded docked sizes as a percent of the content rect.
 constexpr duetos::u32 kDockSidePct = 34;   // left/right width %
 constexpr duetos::u32 kDockBottomPct = 30; // bottom height %
 constexpr duetos::u32 kDockTopPct = 18;    // top bar height %
+constexpr duetos::u32 kDockMinSidePct = 20;
+constexpr duetos::u32 kDockMaxSidePct = 60;
+constexpr duetos::u32 kDockMinBottomPct = 18;
+constexpr duetos::u32 kDockMaxBottomPct = 60;
+constexpr duetos::u32 kDockMinTopPct = 12;
+constexpr duetos::u32 kDockMaxTopPct = 40;
 // Header strip & button geometry for dockable surfaces.
 constexpr duetos::u32 kDockHeaderH = 22;
 constexpr duetos::u32 kDockHeaderBtnW = 18;
@@ -61,6 +70,9 @@ struct DockSurface
     Rect floatRect{};                    // valid when mode == Floating (client space)
     bool dragging = false;               // header drag in progress
     DockEdge hoverEdge = DockEdge::None; // ghost-preview edge while dragging (None = no snap)
+    duetos::u32 sidePct = kDockSidePct;
+    duetos::u32 bottomPct = kDockBottomPct;
+    duetos::u32 topPct = kDockTopPct;
 
     // Summon to a visible state (Floating, default bottom-right, if never shown).
     void Summon(const Rect& client);
@@ -81,11 +93,24 @@ struct DockSurface
 
     // Which edge gutter (cx,cy) falls in, if any (None otherwise / when outside client).
     static DockEdge GutterHit(const Rect& client, duetos::u32 cx, duetos::u32 cy);
+    // Hysteresis-aware gutter hit: enters within kDockSnapEnterGutter (24 px) and
+    // retains `currentHover` until the cursor moves past kDockSnapExitGutter (40 px).
+    static DockEdge GutterHitWithHysteresis(const Rect& client, duetos::u32 cx, duetos::u32 cy, DockEdge currentHover);
+    // Target docked rect for a specific edge using this surface's current split %.
+    Rect DockedRectForEdge(const Rect& client, DockEdge targetEdge) const;
+    // Live drag-snap zone preview rect (empty when not dragging or hoverEdge == None).
+    Rect SnapPreviewRect(const Rect& client) const;
+    // Adjust the docked panel split percentage (clamped to safe min/max bounds).
+    void SetDockedSizePct(duetos::u32 pct);
+    void ResizeDockedByDelta(const Rect& client, duetos::i32 deltaPx);
     // The surface's own rect for the current mode.
     Rect SurfaceRect(const Rect& client) const;
     // The content rect left for the web page after this surface docks
     // (== client when Hidden/Floating — overlay, no reflow; reduced when Docked).
     Rect ContentRect(const Rect& client) const;
+    // Combined viewport reflow after both primary (Assistant) and secondary (Library)
+    // dock surfaces claim any docked strips.
+    static Rect ReflowContentRect(const Rect& client, const DockSurface& primary, const DockSurface& secondary);
 
     // Header bar & interactive header controls (empty rects when hidden / too narrow).
     Rect HeaderRect(const Rect& client) const;

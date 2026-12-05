@@ -35,7 +35,7 @@ static const char* DupKey(Arena& a, const char* key, u32 keyLen)
     return p;
 }
 
-// Find a slot in a chunk chain matching key; or the first free slot.
+// Find a slot in a chunk chain matching string key; or the first free slot.
 static Prop* FindSlot(PropChunk* head, const char* key, u32 keyLen, bool& found)
 {
     found = false;
@@ -45,7 +45,29 @@ static Prop* FindSlot(PropChunk* head, const char* key, u32 keyLen, bool& found)
         for (u32 i = 0; i < PropChunk::kSlots; ++i)
         {
             Prop& s = c->slots[i];
-            if (s.used && KeyEq(s.key, s.keyLen, key, keyLen))
+            if (s.used && s.symId == 0 && KeyEq(s.key, s.keyLen, key, keyLen))
+            {
+                found = true;
+                return &s;
+            }
+            if (!s.used && !firstFree)
+                firstFree = &s;
+        }
+    }
+    return firstFree;
+}
+
+// Find a slot in a chunk chain matching symbol id; or the first free slot.
+static Prop* FindSymSlot(PropChunk* head, u32 symId, bool& found)
+{
+    found = false;
+    Prop* firstFree = nullptr;
+    for (PropChunk* c = head; c; c = c->next)
+    {
+        for (u32 i = 0; i < PropChunk::kSlots; ++i)
+        {
+            Prop& s = c->slots[i];
+            if (s.used && s.symId == symId)
             {
                 found = true;
                 return &s;
@@ -135,17 +157,67 @@ bool ObjHas(const JsObject* o, const char* key, u32 keyLen)
     return ObjGet(o, key, keyLen, tmp);
 }
 
+bool ObjGetSym(const JsObject* o, u32 symId, JsValue& out)
+{
+    if (!o || symId == 0)
+        return false;
+    bool found = false;
+    Prop* slot = FindSymSlot(o->head, symId, found);
+    if (found)
+    {
+        out = slot->value;
+        return true;
+    }
+    return false;
+}
+
+bool ObjSetSym(JsObject* o, Arena& a, u32 symId, const JsValue& v)
+{
+    if (!o || symId == 0)
+        return false;
+    bool found = false;
+    Prop* slot = FindSymSlot(o->head, symId, found);
+    if (!found && !slot)
+    {
+        PropChunk* nc = a.New<PropChunk>();
+        if (!nc)
+            return false;
+        nc->next = nullptr;
+        PropChunk** link = &o->head;
+        while (*link)
+            link = &(*link)->next;
+        *link = nc;
+        slot = &nc->slots[0];
+    }
+    if (!found)
+    {
+        slot->key = nullptr;
+        slot->keyLen = 0;
+        slot->symId = symId;
+        slot->used = true;
+        ++o->propCount;
+    }
+    slot->value = v;
+    return true;
+}
+
+bool ObjHasSym(const JsObject* o, u32 symId)
+{
+    JsValue tmp{};
+    return ObjGetSym(o, symId, tmp);
+}
+
 // ---------------- arrays ----------------
 
 static bool ArrEnsure(JsObject* arr, Arena& a, u32 needCap)
 {
+    if (needCap > kMaxArrayIndex)
+        return false;
     if (arr->elemsCap >= needCap)
         return true;
     // SEC-002: grow capacity in u64 so the doubling can't wrap a u32 to 0
     // (which would allocate a 0-length array and make every elems[] write
-    // OOB), then clamp to the dense-index bound. needCap is always
-    // <= kMaxArrayIndex (ArrSet rejects larger indices; ArrPush is bounded
-    // by length), so the clamp never starves a legitimate request.
+    // OOB), then clamp to the dense-index bound.
     u64 newCap = arr->elemsCap ? static_cast<u64>(arr->elemsCap) * 2 : 4;
     while (newCap < needCap)
         newCap *= 2;
@@ -163,6 +235,8 @@ static bool ArrEnsure(JsObject* arr, Arena& a, u32 needCap)
 
 bool ArrPush(JsObject* arr, Arena& a, const JsValue& v)
 {
+    if (!arr || arr->length >= kMaxArrayIndex)
+        return false;
     if (!ArrEnsure(arr, a, arr->length + 1))
         return false;
     arr->elems[arr->length++] = v;
@@ -192,6 +266,21 @@ bool ArrSet(JsObject* arr, Arena& a, u32 idx, const JsValue& v)
     arr->elems[idx] = v;
     if (idx >= arr->length)
         arr->length = idx + 1;
+    return true;
+}
+
+bool ArrResize(JsObject* arr, Arena& a, u32 newLen)
+{
+    if (!arr || !arr->isArray || newLen >= kMaxArrayIndex)
+        return false;
+    if (newLen > arr->length)
+    {
+        if (!ArrEnsure(arr, a, newLen))
+            return false;
+        for (u32 i = arr->length; i < newLen; ++i)
+            arr->elems[i] = JsValue::Undefined();
+    }
+    arr->length = newLen;
     return true;
 }
 

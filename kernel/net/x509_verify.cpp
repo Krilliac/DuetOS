@@ -49,11 +49,35 @@ constexpr u8 kOidSubjectAltName[] = {0x55, 0x1D, 0x11};
 constexpr u8 kOidBasicConstraints[] = {0x55, 0x1D, 0x13};
 // id-ce-keyUsage = 2.5.29.15 -> DER body 0x55 0x1D 0x0F.
 constexpr u8 kOidKeyUsage[] = {0x55, 0x1D, 0x0F};
+// id-ce-extKeyUsage = 2.5.29.37 -> DER body 0x55 0x1D 0x25.
+constexpr u8 kOidExtKeyUsage[] = {0x55, 0x1D, 0x25};
+// id-ce-nameConstraints = 2.5.29.30 -> DER body 0x55 0x1D 0x1E.
+constexpr u8 kOidNameConstraints[] = {0x55, 0x1D, 0x1E};
 
-// ASN.1 BOOLEAN (universal 1, primitive). crypto::asn1 does not surface
-// this tag today; the only DuetOS consumer is the basicConstraints `cA`
-// field decoded below, so it lives here rather than widening asn1.h.
+// ExtendedKeyUsage KeyPurposeId OIDs:
+//   id-kp-serverAuth      1.3.6.1.5.5.7.3.1
+//   id-kp-clientAuth      1.3.6.1.5.5.7.3.2
+//   id-kp-OCSPSigning     1.3.6.1.5.5.7.3.9
+//   anyExtendedKeyUsage   2.5.29.37.0
+constexpr u8 kOidKpServerAuth[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01};
+constexpr u8 kOidKpClientAuth[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02};
+constexpr u8 kOidKpOcspSigning[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09};
+constexpr u8 kOidAnyExtendedKeyUsage[] = {0x55, 0x1D, 0x25, 0x00};
+
+// OCSP / Hash OIDs:
+//   id-pkix-ocsp-basic    1.3.6.1.5.5.7.48.1.1
+//   id-sha1               1.3.14.3.2.26
+constexpr u8 kOidOcspBasic[] = {0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01, 0x01};
+constexpr u8 kOidSha1[] = {0x2B, 0x0E, 0x03, 0x02, 0x1A};
+
+constexpr u8 kEkuServerAuth = 1u << 0;
+constexpr u8 kEkuClientAuth = 1u << 1;
+constexpr u8 kEkuOcspSigning = 1u << 2;
+constexpr u8 kEkuAny = 1u << 3;
+
+// ASN.1 BOOLEAN (universal 1, primitive) and ENUMERATED (universal 10, primitive).
 constexpr u8 kDerTagBoolean = 0x01;
+constexpr u8 kDerTagEnumerated = 0x0A;
 
 // ECDSA OIDs (DER body bytes). The structural parser (crypto::x509)
 // only models RSA SPKI, so this layer re-walks the cert to recognise
@@ -61,12 +85,14 @@ constexpr u8 kDerTagBoolean = 0x01;
 //   id-ecPublicKey            1.2.840.10045.2.1
 //   prime256v1 (P-256)        1.2.840.10045.3.1.7
 //   secp384r1  (P-384)        1.3.132.0.34
+//   secp521r1  (P-521)        1.3.132.0.35
 //   ecdsa-with-SHA256         1.2.840.10045.4.3.2
 //   ecdsa-with-SHA384         1.2.840.10045.4.3.3
 //   ecdsa-with-SHA512         1.2.840.10045.4.3.4
 constexpr u8 kOidEcPublicKey[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
 constexpr u8 kOidCurveP256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
 constexpr u8 kOidCurveP384[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
+constexpr u8 kOidCurveP521[] = {0x2B, 0x81, 0x04, 0x00, 0x23};
 constexpr u8 kOidEcdsaSha256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02};
 constexpr u8 kOidEcdsaSha384[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03};
 constexpr u8 kOidEcdsaSha512[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04};
@@ -133,13 +159,19 @@ struct ParsedCert
     const u8* subject_dn = nullptr;
     u32 subject_dn_len = 0;
 
-    // subjectAltName dNSName entries: first kMaxSan slices cached for quick
-    // inspection, plus the validated GeneralNames sequence slice so hosts
-    // appearing past entry kMaxSan still match cleanly.
+    // subjectAltName dNSName, iPAddress, and directoryName entries: first
+    // kMaxSan slices cached for quick inspection, plus the validated
+    // GeneralNames sequence slice so arbitrary-length lists are walked cleanly.
     static constexpr u32 kMaxSan = 16;
     const u8* san_dns[kMaxSan]{};
     u32 san_dns_len[kMaxSan]{};
     u32 san_count = 0;
+    const u8* san_ip[kMaxSan]{};
+    u32 san_ip_len[kMaxSan]{};
+    u32 san_ip_count = 0;
+    const u8* san_dir[kMaxSan]{};
+    u32 san_dir_len[kMaxSan]{};
+    u32 san_dir_count = 0;
     const u8* san_seq_value = nullptr;
     u32 san_seq_len = 0;
 
@@ -167,6 +199,22 @@ struct ParsedCert
     bool ku_seen = false;
     bool ku_valid = false;
     bool ku_key_cert_sign = false;
+    bool ku_crl_sign = false;
+
+    // extendedKeyUsage (RFC 5280 §4.2.1.12), three-state split + purpose mask.
+    bool eku_seen = false;
+    bool eku_valid = false;
+    bool eku_critical = false;
+    u8 eku_mask = 0;
+
+    // nameConstraints (RFC 5280 §4.2.1.10), three-state split + validated
+    // permittedSubtrees ([0]) and excludedSubtrees ([1]) body slices.
+    bool nc_seen = false;
+    bool nc_valid = false;
+    const u8* nc_permitted_val = nullptr;
+    u32 nc_permitted_len = 0;
+    const u8* nc_excluded_val = nullptr;
+    u32 nc_excluded_len = 0;
 
     // subjectAltName: `san_seen` exists so a duplicate SAN is caught by
     // the same rule as the other two.
@@ -447,10 +495,64 @@ bool DerBooleanDefaultFalse(const Element& e, bool* out)
     return true;
 }
 
+// Validate a non-empty DER X.501 Name (RDNSequence ::= SEQUENCE OF SET OF
+// AttributeTypeAndValue). Rejects empty Names (0 RDNs), empty RDN SETs,
+// non-canonical attribute OIDs, or malformed/trailing DER fields.
+bool ValidateDerName(const u8* buf, u32 len, Element* out_seq)
+{
+    using namespace duetos::crypto::asn1;
+    Element seq{};
+    if (!ReadExact(buf, len, kTagSequence, &seq))
+        return false;
+    // An empty RDNSequence names nothing; reject it (matches the empty
+    // dNSName / rfc822Name / URI rule).
+    if (seq.len == 0)
+        return false;
+    u32 off = 0;
+    u32 rdn_count = 0;
+    while (off < seq.len)
+    {
+        Element rdn{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &rdn) || rdn.tag != kTagSet || rdn.len == 0)
+            return false;
+        u32 roff = 0;
+        u32 atv_count = 0;
+        while (roff < rdn.len)
+        {
+            Element atv{};
+            if (!ReadStrict(rdn.value + roff, rdn.len - roff, &atv) || atv.tag != kTagSequence || atv.len == 0)
+                return false;
+            Element oid{};
+            if (!ReadStrict(atv.value, atv.len, &oid) || !IsCanonicalOid(oid))
+                return false;
+            const u32 voff = oid.header_len + oid.len;
+            if (voff >= atv.len)
+                return false;
+            Element val{};
+            if (!ReadStrict(atv.value + voff, atv.len - voff, &val))
+                return false;
+            if (voff + val.header_len + val.len != atv.len)
+                return false;
+            ++atv_count;
+            roff += atv.header_len + atv.len;
+        }
+        if (roff != rdn.len || atv_count == 0)
+            return false;
+        ++rdn_count;
+        off += rdn.header_len + rdn.len;
+    }
+    if (off != seq.len || rdn_count == 0)
+        return false;
+    if (out_seq != nullptr)
+        *out_seq = seq;
+    return true;
+}
+
 // subjectAltName ::= GeneralNames ::= SEQUENCE OF GeneralName (SIZE
 // (1..MAX)). Validates every GeneralName strictly in DER, caches up to
-// kMaxSan dNSName slices for quick checks, and records the validated
-// GeneralNames body slice so HostMatches inspects arbitrary-length lists.
+// kMaxSan dNSName / iPAddress / directoryName slices for quick checks, and
+// records the validated GeneralNames body slice so HostMatches and
+// NameConstraints inspect arbitrary-length lists.
 bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
 {
     using namespace duetos::crypto::asn1;
@@ -468,17 +570,6 @@ bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
         //   dNSName [2], x400Address [3], directoryName [4],
         //   ediPartyName [5], uniformResourceIdentifier [6],
         //   iPAddress [7], registeredID [8] }
-        //
-        // Only these nine alternatives exist, and each is validated
-        // against its OWN content rules below — not merely recognised by
-        // tag. A tag outside the CHOICE, or a name whose content we did
-        // not check, is not "a name we don't handle": it is a
-        // certificate we do not understand. That matters here more than
-        // it looks, because a present SAN suppresses the CN fallback —
-        // so a reader that waves through entries it cannot check can
-        // disagree with another reader about which hosts this
-        // certificate names, and that disagreement decides which name
-        // the certificate is validated against.
         switch (gn.tag)
         {
         case 0x81: // [1] rfc822Name  (IMPLICIT IA5String, primitive)
@@ -493,6 +584,13 @@ bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
                 if (gn.value[i] > 0x7F)
                     return false;
             break;
+        case 0xA4: // [4] directoryName (EXPLICIT Name ::= RDNSequence)
+        {
+            Element dir_seq{};
+            if (!ValidateDerName(gn.value, gn.len, &dir_seq))
+                return false;
+            break;
+        }
         case 0x87: // [7] iPAddress   (IMPLICIT OCTET STRING, primitive)
             if (gn.len != 4 && gn.len != 16)
                 return false;
@@ -502,14 +600,9 @@ bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
                 return false;
             break;
         default:
-            // The structured alternatives — otherName [0], x400Address
-            // [3], directoryName [4], ediPartyName [5] — are refused
-            // rather than skipped. They carry nested schemas this layer
-            // does not implement, and accepting one unvalidated would be
-            // exactly the "stepped over a field we didn't check" defect
-            // that let a malformed [3] downgrade a certificate to
-            // no-extensions. GAP: a certificate whose SAN carries one of
-            // these fails closed until the schema is implemented.
+            // Unimplemented structured alternatives — otherName [0],
+            // x400Address [3], ediPartyName [5] — fail closed rather than
+            // being skipped unvalidated.
             return false;
         }
 
@@ -519,6 +612,18 @@ bool DecodeSubjectAltName(const Element& extn_value, ParsedCert* pc)
             pc->san_dns[pc->san_count] = gn.value;
             pc->san_dns_len[pc->san_count] = gn.len;
             ++pc->san_count;
+        }
+        else if (gn.tag == 0x87 && pc->san_ip_count < ParsedCert::kMaxSan) // [7] iPAddress
+        {
+            pc->san_ip[pc->san_ip_count] = gn.value;
+            pc->san_ip_len[pc->san_ip_count] = gn.len;
+            ++pc->san_ip_count;
+        }
+        else if (gn.tag == 0xA4 && pc->san_dir_count < ParsedCert::kMaxSan) // [4] directoryName
+        {
+            pc->san_dir[pc->san_dir_count] = gn.value;
+            pc->san_dir_len[pc->san_dir_count] = gn.len;
+            ++pc->san_dir_count;
         }
         go += gn.header_len + gn.len;
     }
@@ -627,14 +732,159 @@ bool DecodeKeyUsage(const Element& extn_value, ParsedCert* pc)
     const u8 unused = bits.value[0];
 
     bool key_cert_sign = false;
+    bool crl_sign = false;
     if (bits.len >= 2)
     {
-        // Bit 5 exists only if the BIT STRING actually carries 6+ bits.
+        // Bit 5 is keyCertSign, bit 6 is cRLSign (RFC 5280 §4.2.1.3).
         const u32 significant_bits = (bits.len - 1) * 8u - unused;
         if (significant_bits > 5)
             key_cert_sign = (bits.value[1] & 0x04) != 0; // 0x80 >> 5
+        if (significant_bits > 6)
+            crl_sign = (bits.value[1] & 0x02) != 0; // 0x80 >> 6
     }
     pc->ku_key_cert_sign = key_cert_sign;
+    pc->ku_crl_sign = crl_sign;
+    return true;
+}
+
+// ExtKeyUsageSyntax ::= SEQUENCE SIZE (1..MAX) OF KeyPurposeId (OID).
+bool DecodeExtendedKeyUsage(const Element& extn_value, bool critical, ParsedCert* pc)
+{
+    using namespace duetos::crypto::asn1;
+    Element seq{};
+    if (!ReadExact(extn_value.value, extn_value.len, kTagSequence, &seq) || seq.len == 0)
+        return false;
+    u32 off = 0;
+    u32 count = 0;
+    u8 mask = 0;
+    while (off < seq.len)
+    {
+        Element oid{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &oid) || !IsCanonicalOid(oid))
+            return false;
+        if (OidEquals(oid, kOidKpServerAuth, sizeof(kOidKpServerAuth)))
+            mask = static_cast<u8>(mask | kEkuServerAuth);
+        else if (OidEquals(oid, kOidKpClientAuth, sizeof(kOidKpClientAuth)))
+            mask = static_cast<u8>(mask | kEkuClientAuth);
+        else if (OidEquals(oid, kOidKpOcspSigning, sizeof(kOidKpOcspSigning)))
+            mask = static_cast<u8>(mask | kEkuOcspSigning);
+        else if (OidEquals(oid, kOidAnyExtendedKeyUsage, sizeof(kOidAnyExtendedKeyUsage)))
+            mask = static_cast<u8>(mask | kEkuAny);
+        ++count;
+        off += oid.header_len + oid.len;
+    }
+    if (off != seq.len || count == 0)
+        return false;
+    pc->eku_critical = critical;
+    pc->eku_mask = mask;
+    return true;
+}
+
+// Validate a GeneralSubtrees body (SEQUENCE SIZE (1..MAX) OF GeneralSubtree)
+// inside NameConstraints ([0] permittedSubtrees / [1] excludedSubtrees).
+bool ValidateGeneralSubtrees(const u8* buf, u32 len)
+{
+    using namespace duetos::crypto::asn1;
+    if (len == 0)
+        return false;
+    u32 off = 0;
+    u32 count = 0;
+    while (off < len)
+    {
+        Element st{};
+        if (!ReadStrict(buf + off, len - off, &st) || st.tag != kTagSequence || st.len == 0)
+            return false;
+        Element base{};
+        if (!ReadStrict(st.value, st.len, &base))
+            return false;
+        // RFC 5280 §4.2.1.10: minimum DEFAULT 0 MUST be omitted in DER and
+        // maximum MUST NOT be used.
+        if (base.header_len + base.len != st.len)
+            return false;
+        switch (base.tag)
+        {
+        case 0x81: // rfc822Name
+        case 0x82: // dNSName (may start with '.')
+        case 0x86: // URI
+            if (base.len == 0)
+                return false;
+            for (u32 i = 0; i < base.len; ++i)
+                if (base.value[i] > 0x7F)
+                    return false;
+            break;
+        case 0xA4: // directoryName
+            if (!ValidateDerName(base.value, base.len, nullptr))
+                return false;
+            break;
+        case 0x87: // iPAddress: 8 bytes (IPv4+mask) or 32 bytes (IPv6+mask)
+            if (base.len != 8 && base.len != 32)
+                return false;
+            break;
+        case 0x88: // registeredID
+            if (!IsCanonicalOidBody(base.value, base.len))
+                return false;
+            break;
+        default:
+            return false;
+        }
+        ++count;
+        off += st.header_len + st.len;
+    }
+    return off == len && count > 0;
+}
+
+// NameConstraints ::= SEQUENCE {
+//     permittedSubtrees [0] IMPLICIT GeneralSubtrees OPTIONAL,
+//     excludedSubtrees  [1] IMPLICIT GeneralSubtrees OPTIONAL
+// }
+// RFC 5280 §4.2.1.10 forbids an empty NameConstraints SEQUENCE (at least one
+// of permittedSubtrees or excludedSubtrees MUST be present).
+bool DecodeNameConstraints(const Element& extn_value, ParsedCert* pc)
+{
+    using namespace duetos::crypto::asn1;
+    Element seq{};
+    if (!ReadExact(extn_value.value, extn_value.len, kTagSequence, &seq) || seq.len == 0)
+        return false;
+    u32 off = 0;
+    const u8* perm_val = nullptr;
+    u32 perm_len = 0;
+    const u8* excl_val = nullptr;
+    u32 excl_len = 0;
+
+    if (off < seq.len)
+    {
+        Element f{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &f))
+            return false;
+        if (f.tag == 0xA0) // [0] IMPLICIT GeneralSubtrees (constructed)
+        {
+            if (!ValidateGeneralSubtrees(f.value, f.len))
+                return false;
+            perm_val = f.value;
+            perm_len = f.len;
+            off += f.header_len + f.len;
+        }
+    }
+    if (off < seq.len)
+    {
+        Element f{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &f))
+            return false;
+        if (f.tag != 0xA1) // [1] IMPLICIT GeneralSubtrees (constructed)
+            return false;
+        if (!ValidateGeneralSubtrees(f.value, f.len))
+            return false;
+        excl_val = f.value;
+        excl_len = f.len;
+        off += f.header_len + f.len;
+    }
+    if (off != seq.len || (perm_val == nullptr && excl_val == nullptr))
+        return false;
+
+    pc->nc_permitted_val = perm_val;
+    pc->nc_permitted_len = perm_len;
+    pc->nc_excluded_val = excl_val;
+    pc->nc_excluded_len = excl_len;
     return true;
 }
 
@@ -808,6 +1058,26 @@ bool DecodeExtensionSeq(const Element& ext_seq, ParsedCert* pc)
                 pc->ext_error = true;
                 return false;
             }
+        }
+        else if (OidEquals(oid, kOidExtKeyUsage, sizeof(kOidExtKeyUsage)))
+        {
+            pc->eku_seen = true;
+            if (!DecodeExtendedKeyUsage(extn_value, critical, pc))
+            {
+                pc->ext_error = true;
+                return false;
+            }
+            pc->eku_valid = true;
+        }
+        else if (OidEquals(oid, kOidNameConstraints, sizeof(kOidNameConstraints)))
+        {
+            pc->nc_seen = true;
+            if (!DecodeNameConstraints(extn_value, pc))
+            {
+                pc->ext_error = true;
+                return false;
+            }
+            pc->nc_valid = true;
         }
         else if (critical)
         {
@@ -1168,6 +1438,38 @@ CertSigAlgo ClassifyRsaPssParams(const Element& algo, u32 params_off)
     return CertSigAlgo::Other;
 }
 
+// Classify any DER AlgorithmIdentifier SEQUENCE into CertSigAlgo. Shared by
+// X.509 certificates, RFC 5280 CRLs, and RFC 6960 OCSP BasicResponses.
+CertSigAlgo ClassifyAlgorithmIdentifier(const Element& algo)
+{
+    using namespace duetos::crypto::asn1;
+    if (algo.tag != kTagSequence || algo.len == 0)
+        return CertSigAlgo::Other;
+    Element oid{};
+    if (Read(algo.value, algo.len, &oid) != Status::Ok || oid.tag != kTagOid)
+        return CertSigAlgo::Other;
+    const u32 param_off = oid.header_len + oid.len;
+    if (OidEquals(oid, kOidSha256WithRsa, sizeof(kOidSha256WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
+        return CertSigAlgo::Sha256WithRsa;
+    if (OidEquals(oid, kOidSha384WithRsa, sizeof(kOidSha384WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
+        return CertSigAlgo::Sha384WithRsa;
+    if (OidEquals(oid, kOidSha512WithRsa, sizeof(kOidSha512WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
+        return CertSigAlgo::RsaWithSha512;
+    if (OidEquals(oid, kOidRsaSsaPss, sizeof(kOidRsaSsaPss)))
+        return ClassifyRsaPssParams(algo, param_off);
+    // RFC 5758 §3.2: parameters MUST be omitted for ecdsa-with-SHA256/384/512.
+    if (OidEquals(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256)) && param_off == algo.len)
+        return CertSigAlgo::EcdsaWithSha256;
+    if (OidEquals(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384)) && param_off == algo.len)
+        return CertSigAlgo::EcdsaWithSha384;
+    if (OidEquals(oid, kOidEcdsaSha512, sizeof(kOidEcdsaSha512)) && param_off == algo.len)
+        return CertSigAlgo::EcdsaWithSha512;
+    // RFC 8410 §3: parameters MUST be absent for id-Ed25519 (reject explicit NULL).
+    if (OidEquals(oid, kOidEd25519, sizeof(kOidEd25519)) && param_off == algo.len)
+        return CertSigAlgo::Ed25519;
+    return CertSigAlgo::Other;
+}
+
 // Classify the outer signatureAlgorithm OID and enforce strict RFC 5280
 // §4.1.1.2 / §4.1.2.3 byte-for-byte equality with inner TBS.signature.
 CertSigAlgo ClassifySigAlgo(const ParsedCert& pc, const u8* der, u32 der_len)
@@ -1195,29 +1497,7 @@ CertSigAlgo ClassifySigAlgo(const ParsedCert& pc, const u8* der, u32 der_len)
     Element algo{};
     if (Read(outer.value + algo_off, outer.len - algo_off, &algo) != Status::Ok || algo.tag != kTagSequence)
         return CertSigAlgo::Other;
-    Element oid{};
-    if (Read(algo.value, algo.len, &oid) != Status::Ok || oid.tag != kTagOid)
-        return CertSigAlgo::Other;
-    const u32 param_off = oid.header_len + oid.len;
-    if (OidEquals(oid, kOidSha256WithRsa, sizeof(kOidSha256WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
-        return CertSigAlgo::Sha256WithRsa;
-    if (OidEquals(oid, kOidSha384WithRsa, sizeof(kOidSha384WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
-        return CertSigAlgo::Sha384WithRsa;
-    if (OidEquals(oid, kOidSha512WithRsa, sizeof(kOidSha512WithRsa)) && IsOptionalDerNullEnd(algo, param_off))
-        return CertSigAlgo::RsaWithSha512;
-    if (OidEquals(oid, kOidRsaSsaPss, sizeof(kOidRsaSsaPss)))
-        return ClassifyRsaPssParams(algo, param_off);
-    // RFC 5758 §3.2: parameters MUST be omitted for ecdsa-with-SHA256/384/512.
-    if (OidEquals(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256)) && param_off == algo.len)
-        return CertSigAlgo::EcdsaWithSha256;
-    if (OidEquals(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384)) && param_off == algo.len)
-        return CertSigAlgo::EcdsaWithSha384;
-    if (OidEquals(oid, kOidEcdsaSha512, sizeof(kOidEcdsaSha512)) && param_off == algo.len)
-        return CertSigAlgo::EcdsaWithSha512;
-    // RFC 8410 §3: parameters MUST be absent for id-Ed25519 (reject explicit NULL).
-    if (OidEquals(oid, kOidEd25519, sizeof(kOidEd25519)) && param_off == algo.len)
-        return CertSigAlgo::Ed25519;
-    return CertSigAlgo::Other;
+    return ClassifyAlgorithmIdentifier(algo);
 }
 
 // Re-walk the TBS to its SubjectPublicKeyInfo and, if the algorithm is
@@ -1273,8 +1553,10 @@ void ParseEcSpki(const Element& tbs, ParsedCert* pc)
         curve_id = duetos::net::ec::CurveId::P256;
     else if (OidEquals(curve_oid, kOidCurveP384, sizeof(kOidCurveP384)))
         curve_id = duetos::net::ec::CurveId::P384;
+    else if (OidEquals(curve_oid, kOidCurveP521, sizeof(kOidCurveP521)))
+        curve_id = duetos::net::ec::CurveId::P521;
     else
-        return; // GAP: P-521 / other curves unsupported — fail closed.
+        return; // Other curves unsupported — fail closed.
 
     // subjectPublicKey BIT STRING follows the algorithm.
     const u32 bs_off = algo.header_len + algo.len;
@@ -1383,58 +1665,52 @@ bool ParseOne(const u8* der, u32 der_len, ParsedCert* pc)
     return true;
 }
 
-// Verify RSA cert signatures (PKCS#1 v1.5 SHA-256 / SHA-384 / SHA-512 and
-// RSASSA-PSS SHA-256 / SHA-384 / SHA-512). Legacy sha1WithRSA fails closed.
-bool VerifySig(const ParsedCert& cert, const duetos::crypto::RsaPublicKey& issuer_key)
+// Verify RSA signatures over raw TBS bytes (PKCS#1 v1.5 SHA-256/384/512 and
+// RSASSA-PSS SHA-256/384/512). Legacy sha1WithRSA fails closed.
+bool VerifyRawSigRsa(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                     const duetos::crypto::RsaPublicKey& issuer_key)
 {
-    if (cert.base.tbs == nullptr || cert.base.tbs_len == 0 || cert.base.signature == nullptr)
+    if (tbs == nullptr || tbs_len == 0 || sig == nullptr || sig_len == 0)
         return false;
 
-    if (cert.sig_algo == CertSigAlgo::Sha256WithRsa)
+    if (sig_algo == CertSigAlgo::Sha256WithRsa)
     {
         u8 digest[duetos::crypto::kSha256DigestBytes];
-        duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaPkcs1V15Verify(issuer_key, cert.base.signature, cert.base.signature_len,
-                                                 duetos::crypto::kPkcs1Sha256DigestPrefix,
+        duetos::crypto::Sha256Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaPkcs1V15Verify(issuer_key, sig, sig_len, duetos::crypto::kPkcs1Sha256DigestPrefix,
                                                  duetos::crypto::kPkcs1Sha256DigestPrefixLen, digest, sizeof(digest));
     }
-    if (cert.sig_algo == CertSigAlgo::Sha384WithRsa)
+    if (sig_algo == CertSigAlgo::Sha384WithRsa)
     {
         u8 digest[duetos::crypto::kSha384DigestBytes];
-        duetos::crypto::Sha384Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaPkcs1V15Verify(issuer_key, cert.base.signature, cert.base.signature_len,
-                                                 duetos::crypto::kPkcs1Sha384DigestPrefix,
+        duetos::crypto::Sha384Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaPkcs1V15Verify(issuer_key, sig, sig_len, duetos::crypto::kPkcs1Sha384DigestPrefix,
                                                  duetos::crypto::kPkcs1Sha384DigestPrefixLen, digest, sizeof(digest));
     }
-    if (cert.sig_algo == CertSigAlgo::RsaWithSha512)
+    if (sig_algo == CertSigAlgo::RsaWithSha512)
     {
         u8 digest[duetos::crypto::kSha512DigestBytes];
-        duetos::crypto::Sha512Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaVerifyPkcs1v15Sha512(issuer_key, cert.base.signature, cert.base.signature_len, digest,
-                                                       sizeof(digest));
+        duetos::crypto::Sha512Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaVerifyPkcs1v15Sha512(issuer_key, sig, sig_len, digest, sizeof(digest));
     }
-    if (cert.sig_algo == CertSigAlgo::RsaPssWithSha256)
+    if (sig_algo == CertSigAlgo::RsaPssWithSha256)
     {
         u8 digest[duetos::crypto::kSha256DigestBytes];
-        duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaPssSha256Verify(issuer_key, cert.base.signature, cert.base.signature_len, digest,
-                                                  sizeof(digest));
+        duetos::crypto::Sha256Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaPssSha256Verify(issuer_key, sig, sig_len, digest, sizeof(digest));
     }
-    if (cert.sig_algo == CertSigAlgo::RsaPssWithSha384)
+    if (sig_algo == CertSigAlgo::RsaPssWithSha384)
     {
         u8 digest[duetos::crypto::kSha384DigestBytes];
-        duetos::crypto::Sha384Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaPssSha384Verify(issuer_key, cert.base.signature, cert.base.signature_len, digest,
-                                                  sizeof(digest));
+        duetos::crypto::Sha384Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaPssSha384Verify(issuer_key, sig, sig_len, digest, sizeof(digest));
     }
-    if (cert.sig_algo == CertSigAlgo::RsaPssWithSha512)
+    if (sig_algo == CertSigAlgo::RsaPssWithSha512)
     {
         u8 digest[duetos::crypto::kSha512DigestBytes];
-        duetos::crypto::Sha512Hash(cert.base.tbs, cert.base.tbs_len, digest);
-        return duetos::crypto::RsaPssSha512Verify(issuer_key, cert.base.signature, cert.base.signature_len, digest,
-                                                  sizeof(digest));
+        duetos::crypto::Sha512Hash(tbs, tbs_len, digest);
+        return duetos::crypto::RsaPssSha512Verify(issuer_key, sig, sig_len, digest, sizeof(digest));
     }
-    // Intentional refusal: legacy sha1WithRSA / unknown RSA schemes.
     return false;
 }
 
@@ -1447,9 +1723,6 @@ bool EcdsaIntField(const Element& integer, const u8** out, u32* out_len)
         return false;
     const u8* v = integer.value;
     u32 n = integer.len;
-    // DER may prefix one 0x00 to keep the high bit from marking it
-    // negative; strip it. A leading 0xFF (negative) is rejected — r,s are
-    // always positive.
     if (v[0] & 0x80)
         return false;
     while (n > 1 && v[0] == 0x00)
@@ -1462,50 +1735,37 @@ bool EcdsaIntField(const Element& integer, const u8** out, u32* out_len)
     return true;
 }
 
-// ECDSA verify: hash the TBS with the algorithm-matched SHA, parse the
-// ECDSA-Sig-Value { r, s } out of the cert's signature, and verify
-// against the issuer's EC public key. Fails closed on any parse error,
-// algorithm mismatch, or bad signature.
-bool VerifySigEc(const ParsedCert& cert, duetos::net::ec::CurveId issuer_curve,
-                 const duetos::net::ec::Point& issuer_point)
+bool VerifyRawSigEc(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                    duetos::net::ec::CurveId issuer_curve, const duetos::net::ec::Point& issuer_point)
 {
-    if (cert.base.tbs == nullptr || cert.base.tbs_len == 0 || cert.base.signature == nullptr ||
-        cert.base.signature_len == 0)
+    if (tbs == nullptr || tbs_len == 0 || sig == nullptr || sig_len == 0)
         return false;
 
-    // Hash the TBS with the SHA the signature algorithm names. The hash
-    // function and the curve are independent in principle, but the web
-    // PKI pairs P-256 with SHA-256 and P-384 with SHA-384; we honour the
-    // signature OID, not the curve, for the digest choice.
     u8 digest[duetos::crypto::kSha512DigestBytes];
     u32 digest_len = 0;
-    if (cert.sig_algo == CertSigAlgo::EcdsaWithSha256)
+    if (sig_algo == CertSigAlgo::EcdsaWithSha256)
     {
-        duetos::crypto::Sha256Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        duetos::crypto::Sha256Hash(tbs, tbs_len, digest);
         digest_len = duetos::crypto::kSha256DigestBytes;
     }
-    else if (cert.sig_algo == CertSigAlgo::EcdsaWithSha384)
+    else if (sig_algo == CertSigAlgo::EcdsaWithSha384)
     {
-        duetos::crypto::Sha384Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        duetos::crypto::Sha384Hash(tbs, tbs_len, digest);
         digest_len = duetos::crypto::kSha384DigestBytes;
     }
-    else if (cert.sig_algo == CertSigAlgo::EcdsaWithSha512)
+    else if (sig_algo == CertSigAlgo::EcdsaWithSha512)
     {
-        duetos::crypto::Sha512Hash(cert.base.tbs, cert.base.tbs_len, digest);
+        duetos::crypto::Sha512Hash(tbs, tbs_len, digest);
         digest_len = duetos::crypto::kSha512DigestBytes;
     }
     else
     {
-        return false; // GAP: ecdsa-with-SHA1 — fail closed.
+        return false;
     }
 
-    // Parse the ECDSA-Sig-Value: SEQUENCE { INTEGER r, INTEGER s }. The
-    // cert's `signature` slice is the BIT STRING contents (the parser
-    // already stripped the unused-bits byte), which is exactly this DER
-    // SEQUENCE.
     using namespace duetos::crypto::asn1;
     Element sig_seq{};
-    if (Read(cert.base.signature, cert.base.signature_len, &sig_seq) != Status::Ok || sig_seq.tag != kTagSequence)
+    if (Read(sig, sig_len, &sig_seq) != Status::Ok || sig_seq.tag != kTagSequence)
         return false;
     Element r_int{};
     if (Read(sig_seq.value, sig_seq.len, &r_int) != Status::Ok)
@@ -1529,17 +1789,43 @@ bool VerifySigEc(const ParsedCert& cert, duetos::net::ec::CurveId issuer_curve,
     return duetos::net::ec::EcdsaVerify(curve, issuer_point, digest, digest_len, r_bytes, r_len, s_bytes, s_len);
 }
 
-// Ed25519 verify (RFC 8032 / RFC 8410): raw TBSCertificate bytes signed directly
-// with PureEd25519; signature BIT STRING must be exact 64 bytes (unused_bits == 0).
-bool VerifySigEd25519(const ParsedCert& cert, const u8 issuer_pubkey[duetos::crypto::kEd25519PublicKeyBytes])
+bool VerifyRawSigEd25519(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                         const u8 issuer_pubkey[duetos::crypto::kEd25519PublicKeyBytes])
 {
-    if (cert.base.tbs == nullptr || cert.base.tbs_len == 0 || cert.base.signature == nullptr)
+    if (tbs == nullptr || tbs_len == 0 || sig == nullptr)
         return false;
-    if (cert.sig_algo != CertSigAlgo::Ed25519)
+    if (sig_algo != CertSigAlgo::Ed25519)
         return false;
-    if (cert.base.signature_len != duetos::crypto::kEd25519SignatureBytes)
+    if (sig_len != duetos::crypto::kEd25519SignatureBytes)
         return false;
-    return duetos::crypto::Ed25519Verify(issuer_pubkey, cert.base.tbs, cert.base.tbs_len, cert.base.signature);
+    return duetos::crypto::Ed25519Verify(issuer_pubkey, tbs, tbs_len, sig);
+}
+
+bool VerifyRawSignature(const u8* tbs, u32 tbs_len, CertSigAlgo sig_algo, const u8* sig, u32 sig_len,
+                        const ParsedCert& signer)
+{
+    switch (sig_algo)
+    {
+    case CertSigAlgo::Sha256WithRsa:
+    case CertSigAlgo::Sha384WithRsa:
+    case CertSigAlgo::RsaWithSha512:
+    case CertSigAlgo::RsaPssWithSha256:
+    case CertSigAlgo::RsaPssWithSha384:
+    case CertSigAlgo::RsaPssWithSha512:
+        return signer.base.subject_rsa_present &&
+               VerifyRawSigRsa(tbs, tbs_len, sig_algo, sig, sig_len, signer.base.subject_rsa);
+    case CertSigAlgo::EcdsaWithSha256:
+    case CertSigAlgo::EcdsaWithSha384:
+    case CertSigAlgo::EcdsaWithSha512:
+        return signer.ec_present &&
+               VerifyRawSigEc(tbs, tbs_len, sig_algo, sig, sig_len, signer.ec_curve, signer.ec_point);
+    case CertSigAlgo::Ed25519:
+        return signer.base.subject_ed25519_present &&
+               VerifyRawSigEd25519(tbs, tbs_len, sig_algo, sig, sig_len, signer.base.subject_ed25519);
+    case CertSigAlgo::Other:
+    default:
+        return false;
+    }
 }
 
 bool HasUsableKey(const ParsedCert& c)
@@ -1547,15 +1833,6 @@ bool HasUsableKey(const ParsedCert& c)
     return c.base.subject_rsa_present || c.ec_present || c.base.subject_ed25519_present;
 }
 
-// Verify that `issuer` is the signer of `cert`: dispatch on cert's outer
-// signature algorithm. RSA certs must be signed by an RSA issuer key;
-// ECDSA certs by an EC issuer key. A mismatch (e.g. an ECDSA-signed cert
-// whose claimed issuer has no EC key) fails closed.
-// Byte-exact DN comparison. RFC 5280 issuer/subject chaining is a
-// canonical-form match in the general case, but the roots and certs we
-// embed/serve use stable DER encodings, so an exact-bytes compare is the
-// correct, cheap gate here. A mismatch means `issuer` did not issue
-// `cert` and we must NOT spend an ECDSA/RSA verify on the pair.
 bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
 {
     if (a == nullptr || b == nullptr || alen == 0 || alen != blen)
@@ -1570,35 +1847,10 @@ bool DnEquals(const u8* a, u32 alen, const u8* b, u32 blen)
 
 bool IssuerSigns(const ParsedCert& cert, const ParsedCert& issuer)
 {
-    // Name-chaining gate (RFC 5280 §6.1.3): the candidate issuer's
-    // subject DN must equal the cert's issuer DN before we spend a
-    // signature verify. This is both a correctness gate (a key that
-    // belongs to a differently-named CA cannot anchor this cert) and
-    // the boot-budget gate (skips the costly ECDSA P-384 verify against
-    // every non-matching root in the trust store).
     if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
         return false;
-
-    switch (cert.sig_algo)
-    {
-    case CertSigAlgo::Sha256WithRsa:
-    case CertSigAlgo::Sha384WithRsa:
-    case CertSigAlgo::RsaWithSha512:
-    case CertSigAlgo::RsaPssWithSha256:
-    case CertSigAlgo::RsaPssWithSha384:
-    case CertSigAlgo::RsaPssWithSha512:
-        return issuer.base.subject_rsa_present && VerifySig(cert, issuer.base.subject_rsa);
-    case CertSigAlgo::EcdsaWithSha256:
-    case CertSigAlgo::EcdsaWithSha384:
-    case CertSigAlgo::EcdsaWithSha512:
-        return issuer.ec_present && VerifySigEc(cert, issuer.ec_curve, issuer.ec_point);
-    case CertSigAlgo::Ed25519:
-        return issuer.base.subject_ed25519_present && VerifySigEd25519(cert, issuer.base.subject_ed25519);
-    case CertSigAlgo::Other:
-    default:
-        // Legacy SHA-1 (sha1WithRSA / ecdsa-with-SHA1) and unknown schemes fail closed.
-        return false;
-    }
+    return VerifyRawSignature(cert.base.tbs, cert.base.tbs_len, cert.sig_algo, cert.base.signature,
+                              cert.base.signature_len, issuer);
 }
 
 // Case-insensitive ASCII compare of a DNS label slice to a hostname
@@ -1753,38 +2005,484 @@ bool WithinValidity(const ParsedCert& c, u64 now_unix)
     return now_unix >= c.not_before && now_unix <= c.not_after;
 }
 
+// Enforce ExtendedKeyUsage (RFC 5280 §4.2.1.12). When an EKU extension is
+// present on a leaf or CA certificate, the requested purpose OID (or
+// anyExtendedKeyUsage) MUST be permitted — fail closed otherwise.
+bool EkuPermits(const ParsedCert& c, KeyPurpose purpose)
+{
+    if (!c.eku_seen)
+        return true;
+    if (!c.eku_valid)
+        return false;
+    if (purpose == KeyPurpose::Any)
+        return true;
+    if ((c.eku_mask & kEkuAny) != 0)
+        return true;
+    switch (purpose)
+    {
+    case KeyPurpose::ServerAuth:
+        return (c.eku_mask & kEkuServerAuth) != 0;
+    case KeyPurpose::ClientAuth:
+        return (c.eku_mask & kEkuClientAuth) != 0;
+    case KeyPurpose::OcspSigning:
+        return (c.eku_mask & kEkuOcspSigning) != 0;
+    case KeyPurpose::Any:
+        return true;
+    }
+    return false;
+}
+
+// Case-insensitive ASCII equality between two byte slices.
+bool AsciiEq(const u8* a, u32 alen, const u8* b, u32 blen)
+{
+    if (alen != blen)
+        return false;
+    for (u32 i = 0; i < alen; ++i)
+    {
+        u8 x = a[i];
+        u8 y = b[i];
+        if (x >= 'A' && x <= 'Z')
+            x = static_cast<u8>(x + 32);
+        if (y >= 'A' && y <= 'Z')
+            y = static_cast<u8>(y + 32);
+        if (x != y)
+            return false;
+    }
+    return true;
+}
+
+// RFC 5280 §4.2.1.10 dNSName constraint match.
+//   - Constraint "example.com" matches "example.com" and "*.example.com" /
+//     "a.example.com" (at a label boundary), NOT "notexample.com".
+//   - Constraint ".example.com" (leading dot) matches subdomains only
+//     ("a.example.com", "*.example.com"), NOT "example.com".
+//   - For excludedSubtrees, a wildcard leaf "*.example.com" also collides with
+//     an excluded subdomain like "bad.example.com" (fail closed).
+bool DnsMatchesConstraint(const u8* name, u32 name_len, const u8* constraint, u32 constraint_len, bool for_excluded)
+{
+    if (name == nullptr || constraint == nullptr || name_len == 0 || constraint_len == 0)
+        return false;
+
+    const bool is_wild = (name_len >= 2 && name[0] == '*' && name[1] == '.');
+    if (is_wild)
+    {
+        const u8* bare = name + 2;
+        const u32 bare_len = name_len - 2;
+        if (bare_len == 0)
+            return false;
+        // "*.example.com" falls under constraint ".example.com" or "example.com"
+        // or ".com" or "com".
+        if (constraint[0] == '.')
+        {
+            if (name_len - 1 >= constraint_len &&
+                AsciiEq(name + (name_len - constraint_len), constraint_len, constraint, constraint_len))
+                return true;
+        }
+        else
+        {
+            if (AsciiEq(bare, bare_len, constraint, constraint_len))
+                return true;
+            if (bare_len > constraint_len && bare[bare_len - constraint_len - 1] == '.' &&
+                AsciiEq(bare + (bare_len - constraint_len), constraint_len, constraint, constraint_len))
+                return true;
+        }
+        // Fail-closed excluded overlap: if constraint is "sub.example.com",
+        // "*.example.com" could match it!
+        if (for_excluded)
+        {
+            const u8* c = (constraint[0] == '.') ? (constraint + 1) : constraint;
+            const u32 clen = (constraint[0] == '.') ? (constraint_len - 1) : constraint_len;
+            if (clen > bare_len && c[clen - bare_len - 1] == '.' &&
+                AsciiEq(c + (clen - bare_len), bare_len, bare, bare_len))
+                return true;
+        }
+        return false;
+    }
+
+    if (constraint[0] == '.')
+    {
+        return name_len > constraint_len &&
+               AsciiEq(name + (name_len - constraint_len), constraint_len, constraint, constraint_len);
+    }
+    if (AsciiEq(name, name_len, constraint, constraint_len))
+        return true;
+    return name_len > constraint_len && name[name_len - constraint_len - 1] == '.' &&
+           AsciiEq(name + (name_len - constraint_len), constraint_len, constraint, constraint_len);
+}
+
+// RFC 5280 §4.2.1.10 iPAddress CIDR mask match.
+bool IpMatchesConstraint(const u8* ip, u32 ip_len, const u8* constraint, u32 constraint_len)
+{
+    if (ip == nullptr || constraint == nullptr)
+        return false;
+    if ((ip_len != 4 && ip_len != 16) || constraint_len != ip_len * 2u)
+        return false;
+    for (u32 i = 0; i < ip_len; ++i)
+    {
+        const u8 mask = constraint[ip_len + i];
+        if ((ip[i] & mask) != (constraint[i] & mask))
+            return false;
+    }
+    return true;
+}
+
+bool IsStringTag(u8 tag)
+{
+    using namespace duetos::crypto::asn1;
+    // RFC 5280 DirectoryString / IA5String / VisibleString / TeletexString (T61String).
+    constexpr u8 kTagTeletexString = 0x14;
+    constexpr u8 kTagVisibleString = 0x1A;
+    return tag == kTagPrintableString || tag == kTagUtf8String || tag == kTagIa5String || tag == kTagTeletexString ||
+           tag == kTagVisibleString;
+}
+
+// Verify every ATV inside a validated DER Name uses a supported string tag so
+// unsupported encodings (e.g. BMPString/UniversalString) can never bypass
+// directoryName excludedSubtrees via tag substitution.
+bool ValidateConstrainedDerName(const u8* buf, u32 len)
+{
+    using namespace duetos::crypto::asn1;
+    Element seq{};
+    if (!ValidateDerName(buf, len, &seq))
+        return false;
+    u32 off = 0;
+    while (off < seq.len)
+    {
+        Element rdn{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &rdn) || rdn.tag != kTagSet || rdn.len == 0)
+            return false;
+        u32 aoff = 0;
+        while (aoff < rdn.len)
+        {
+            Element atv{};
+            if (!ReadStrict(rdn.value + aoff, rdn.len - aoff, &atv) || atv.tag != kTagSequence)
+                return false;
+            Element oid{};
+            if (!ReadStrict(atv.value, atv.len, &oid) || oid.tag != kTagOid)
+                return false;
+            const u32 voff = oid.header_len + oid.len;
+            Element val{};
+            if (voff >= atv.len || !ReadStrict(atv.value + voff, atv.len - voff, &val) ||
+                voff + val.header_len + val.len != atv.len)
+                return false;
+            if (!IsStringTag(val.tag))
+                return false;
+            aoff += atv.header_len + atv.len;
+        }
+        off += rdn.header_len + rdn.len;
+    }
+    return true;
+}
+
+// True if `ca` defines any permitted or excluded NameConstraints subtree for `tag`.
+bool CaConstrainsNameTag(const ParsedCert& ca, u8 tag)
+{
+    using namespace duetos::crypto::asn1;
+    auto has_tag = [tag](const u8* buf, u32 len) -> bool
+    {
+        if (buf == nullptr || len == 0)
+            return false;
+        u32 off = 0;
+        while (off < len)
+        {
+            Element st{}, base{};
+            if (!ReadStrict(buf + off, len - off, &st) || !ReadStrict(st.value, st.len, &base))
+                return true; // malformed -> fail closed as constrained
+            if (base.tag == tag)
+                return true;
+            off += st.header_len + st.len;
+        }
+        return false;
+    };
+    return has_tag(ca.nc_excluded_val, ca.nc_excluded_len) || has_tag(ca.nc_permitted_val, ca.nc_permitted_len);
+}
+
+// True if a validated DER Name contains legacy PKCS#9 emailAddress (1.2.840.113549.1.9.1).
+bool DerNameHasEmailAddress(const u8* buf, u32 len)
+{
+    using namespace duetos::crypto::asn1;
+    static constexpr u8 kOidEmailAddress[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x09, 0x01};
+    Element seq{};
+    if (!ValidateDerName(buf, len, &seq))
+        return true; // malformed -> fail closed
+    u32 off = 0;
+    while (off < seq.len)
+    {
+        Element rdn{};
+        if (!ReadStrict(seq.value + off, seq.len - off, &rdn) || rdn.tag != kTagSet)
+            return true;
+        u32 aoff = 0;
+        while (aoff < rdn.len)
+        {
+            Element atv{}, oid{};
+            if (!ReadStrict(rdn.value + aoff, rdn.len - aoff, &atv) || atv.tag != kTagSequence ||
+                !ReadStrict(atv.value, atv.len, &oid) || oid.tag != kTagOid)
+                return true;
+            if (OidEquals(oid, kOidEmailAddress, sizeof(kOidEmailAddress)))
+                return true;
+            aoff += atv.header_len + atv.len;
+        }
+        off += rdn.header_len + rdn.len;
+    }
+    return false;
+}
+
+// Compare two DER AttributeTypeAndValue SEQUENCEs.
+bool AtvMatches(const Element& a, const Element& b)
+{
+    using namespace duetos::crypto::asn1;
+    Element oid_a{}, oid_b{};
+    if (!ReadStrict(a.value, a.len, &oid_a) || !ReadStrict(b.value, b.len, &oid_b))
+        return false;
+    if (oid_a.tag != kTagOid || oid_b.tag != kTagOid || oid_a.len != oid_b.len)
+        return false;
+    for (u32 i = 0; i < oid_a.len; ++i)
+    {
+        if (oid_a.value[i] != oid_b.value[i])
+            return false;
+    }
+    const u32 va_off = oid_a.header_len + oid_a.len;
+    const u32 vb_off = oid_b.header_len + oid_b.len;
+    if (va_off >= a.len || vb_off >= b.len)
+        return false;
+    Element va{}, vb{};
+    if (!ReadStrict(a.value + va_off, a.len - va_off, &va) || !ReadStrict(b.value + vb_off, b.len - vb_off, &vb))
+        return false;
+    if (va_off + va.header_len + va.len != a.len || vb_off + vb.header_len + vb.len != b.len)
+        return false;
+    if (IsStringTag(va.tag) && IsStringTag(vb.tag))
+        return AsciiEq(va.value, va.len, vb.value, vb.len);
+    if (va.tag != vb.tag || va.len != vb.len)
+        return false;
+    for (u32 i = 0; i < va.len; ++i)
+    {
+        if (va.value[i] != vb.value[i])
+            return false;
+    }
+    return true;
+}
+
+// Compare two RDN SET elements (same number of ATVs, each ATV matched).
+bool RdnSetMatches(const Element& a, const Element& b)
+{
+    using namespace duetos::crypto::asn1;
+    u32 oa = 0;
+    u32 ob = 0;
+    while (oa < a.len && ob < b.len)
+    {
+        Element ea{}, eb{};
+        if (!ReadStrict(a.value + oa, a.len - oa, &ea) || !ReadStrict(b.value + ob, b.len - ob, &eb))
+            return false;
+        if (ea.tag != kTagSequence || eb.tag != kTagSequence)
+            return false;
+        if (!AtvMatches(ea, eb))
+            return false;
+        oa += ea.header_len + ea.len;
+        ob += eb.header_len + eb.len;
+    }
+    return oa == a.len && ob == b.len;
+}
+
+// RFC 5280 §4.2.1.10 directoryName subtree match: `constraint_tlv` is a DER
+// Name SEQUENCE (header+body); matches `target_tlv` iff every RDN in
+// `constraint` matches the corresponding prefix RDN of `target`.
+bool DirectoryNameMatchesPrefix(const u8* constraint_tlv, u32 constraint_len, const u8* target_tlv, u32 target_len)
+{
+    using namespace duetos::crypto::asn1;
+    if (constraint_tlv == nullptr || target_tlv == nullptr || constraint_len == 0 || target_len == 0)
+        return false;
+    Element cseq{}, tseq{};
+    if (!ReadExact(constraint_tlv, constraint_len, kTagSequence, &cseq) ||
+        !ReadExact(target_tlv, target_len, kTagSequence, &tseq))
+        return false;
+    if (cseq.len == 0 || tseq.len == 0)
+        return false;
+    u32 oc = 0;
+    u32 ot = 0;
+    while (oc < cseq.len)
+    {
+        if (ot >= tseq.len)
+            return false; // target has fewer RDNs than constraint prefix
+        Element crdn{}, trdn{};
+        if (!ReadStrict(cseq.value + oc, cseq.len - oc, &crdn) || crdn.tag != kTagSet)
+            return false;
+        if (!ReadStrict(tseq.value + ot, tseq.len - ot, &trdn) || trdn.tag != kTagSet)
+            return false;
+        if (!RdnSetMatches(crdn, trdn))
+            return false;
+        oc += crdn.header_len + crdn.len;
+        ot += trdn.header_len + trdn.len;
+    }
+    return true;
+}
+
+// Check a single leaf name (tag 0x82 dNSName, 0x87 iPAddress, 0xA4
+// directoryName, or unsupported constrained tags 0x81/0x86/0x88) against a
+// CA's NameConstraints.
+bool NameSatisfiesCaConstraints(const ParsedCert& ca, u8 name_tag, const u8* val, u32 len)
+{
+    using namespace duetos::crypto::asn1;
+    // Fail closed if the CA constrains an unsupported GeneralName form (e.g.
+    // rfc822Name 0x81, URI 0x86, registeredID 0x88) that appears in the leaf.
+    if (name_tag != 0x82 && name_tag != 0x87 && name_tag != 0xA4)
+    {
+        return !CaConstrainsNameTag(ca, name_tag);
+    }
+
+    // For directoryName constraints, reject non-strict DNs or unsupported ATV
+    // string tags so tag substitution / malformed DNs cannot evade excludedSubtrees.
+    if (name_tag == 0xA4 && CaConstrainsNameTag(ca, 0xA4))
+    {
+        if (!ValidateConstrainedDerName(val, len))
+            return false;
+    }
+
+    // 1. Check excludedSubtrees: ANY match rejects (fail closed).
+    if (ca.nc_excluded_val != nullptr && ca.nc_excluded_len > 0)
+    {
+        u32 off = 0;
+        while (off < ca.nc_excluded_len)
+        {
+            Element st{}, base{};
+            if (!ReadStrict(ca.nc_excluded_val + off, ca.nc_excluded_len - off, &st) ||
+                !ReadStrict(st.value, st.len, &base))
+                return false;
+            if (base.tag == name_tag)
+            {
+                if (name_tag == 0x82 && DnsMatchesConstraint(val, len, base.value, base.len, true))
+                    return false;
+                if (name_tag == 0x87 && IpMatchesConstraint(val, len, base.value, base.len))
+                    return false;
+                if (name_tag == 0xA4)
+                {
+                    if (!ValidateConstrainedDerName(base.value, base.len))
+                        return false;
+                    if (DirectoryNameMatchesPrefix(base.value, base.len, val, len))
+                        return false;
+                }
+            }
+            off += st.header_len + st.len;
+        }
+    }
+
+    // 2. Check permittedSubtrees: if the CA specifies >= 1 permitted subtree of
+    // this name type, the name MUST match at least one of them.
+    if (ca.nc_permitted_val != nullptr && ca.nc_permitted_len > 0)
+    {
+        bool has_type_constraint = false;
+        bool matched = false;
+        u32 off = 0;
+        while (off < ca.nc_permitted_len)
+        {
+            Element st{}, base{};
+            if (!ReadStrict(ca.nc_permitted_val + off, ca.nc_permitted_len - off, &st) ||
+                !ReadStrict(st.value, st.len, &base))
+                return false;
+            if (base.tag == name_tag)
+            {
+                has_type_constraint = true;
+                if (name_tag == 0x82 && DnsMatchesConstraint(val, len, base.value, base.len, false))
+                    matched = true;
+                else if (name_tag == 0x87 && IpMatchesConstraint(val, len, base.value, base.len))
+                    matched = true;
+                else if (name_tag == 0xA4)
+                {
+                    if (!ValidateConstrainedDerName(base.value, base.len))
+                        return false;
+                    if (DirectoryNameMatchesPrefix(base.value, base.len, val, len))
+                        matched = true;
+                }
+            }
+            off += st.header_len + st.len;
+        }
+        if (has_type_constraint && !matched)
+            return false;
+    }
+    return true;
+}
+
+// Enforce a CA certificate's NameConstraints against the leaf certificate
+// (RFC 5280 §6.1.3(b)-(c)): checks every SAN entry (including failing closed
+// on constrained rfc822Name/URI/registeredID), the leaf's subject DN (against
+// directoryName and legacy emailAddress constraints), and subject CN (when
+// SAN is absent, against dNSName constraints).
+bool CheckCaNameConstraints(const ParsedCert& ca, const ParsedCert& leaf)
+{
+    using namespace duetos::crypto::asn1;
+    if (!ca.nc_seen)
+        return true;
+    if (!ca.nc_valid)
+        return false;
+
+    // Check leaf subject DN (if non-empty SEQUENCE): require strict DER Name
+    // whenever the CA carries NameConstraints so malformed subject DNs cannot
+    // silently bypass excludedSubtrees.
+    if (leaf.subject_dn != nullptr && leaf.subject_dn_len > 2)
+    {
+        if (!ValidateDerName(leaf.subject_dn, leaf.subject_dn_len, nullptr))
+            return false;
+        if (!NameSatisfiesCaConstraints(ca, 0xA4, leaf.subject_dn, leaf.subject_dn_len))
+            return false;
+        if (CaConstrainsNameTag(ca, 0x81) && DerNameHasEmailAddress(leaf.subject_dn, leaf.subject_dn_len))
+            return false;
+    }
+
+    // Check all SAN entries (walking full validated SAN sequence so >16 entries
+    // cannot bypass constraints, and failing closed on constrained 0x81/0x86/0x88).
+    if (leaf.san_seen && leaf.san_seq_value != nullptr)
+    {
+        u32 go = 0;
+        while (go < leaf.san_seq_len)
+        {
+            Element gn{};
+            if (!ReadStrict(leaf.san_seq_value + go, leaf.san_seq_len - go, &gn))
+                return false;
+            if (!NameSatisfiesCaConstraints(ca, gn.tag, gn.value, gn.len))
+                return false;
+            go += gn.header_len + gn.len;
+        }
+    }
+    else if (!leaf.san_seen && leaf.base.subject_cn != nullptr && leaf.base.subject_cn_len > 0)
+    {
+        if (!NameSatisfiesCaConstraints(ca, 0x82, leaf.base.subject_cn, leaf.base.subject_cn_len))
+            return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
-// Embedded trust store (defined below this function). Exposes:
-//   bool TrustAnchorVerifies(cert, now, certs_below) — true iff `cert`'s
-//   signature verifies under some embedded root's public key AND that
-//   root is itself within its validity window at `now` AND that root
-//   passes the RFC 5280 issuer constraints for a path carrying
-//   `certs_below` certificates beneath it.
+// Embedded trust store (defined below this function).
 // ---------------------------------------------------------------------------
 namespace
 {
-bool TrustAnchorVerifies(const ParsedCert& cert, u64 now_unix, u32 certs_below);
+bool TrustAnchorVerifies(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
+                         KeyPurpose purpose);
 
-bool AnchorVerifiesWithOverride(const ParsedCert& cert, u64 now_unix, u32 certs_below,
-                                const ParsedCert* explicit_anchor)
+bool AnchorVerifiesWithOverride(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
+                                const ParsedCert* explicit_anchor, KeyPurpose purpose)
 {
     if (explicit_anchor == nullptr)
-        return TrustAnchorVerifies(cert, now_unix, certs_below);
+        return TrustAnchorVerifies(cert, leaf, now_unix, certs_below, purpose);
     if (!HasUsableKey(*explicit_anchor))
         return false;
     if (!IsUsableIssuer(*explicit_anchor, certs_below))
         return false;
     if (!WithinValidity(*explicit_anchor, now_unix))
         return false;
+    if (!EkuPermits(*explicit_anchor, purpose))
+        return false;
+    if (!CheckCaNameConstraints(*explicit_anchor, leaf))
+        return false;
     return IssuerSigns(cert, *explicit_anchor);
 }
 
-bool VerifyChainFromAnchor(const ParsedCert& cur, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
-                           u64 now_unix, u32 certs_below, u32 visited_mask, const ParsedCert* explicit_anchor)
+bool VerifyChainFromAnchor(const ParsedCert& cur, const ParsedCert& leaf, const u8* const* chain_ders,
+                           const u32* chain_lens, u32 chain_count, u64 now_unix, u32 certs_below, u32 visited_mask,
+                           const ParsedCert* explicit_anchor, KeyPurpose purpose)
 {
-    if (certs_below > 0 && AnchorVerifiesWithOverride(cur, now_unix, certs_below, explicit_anchor))
+    if (certs_below > 0 && AnchorVerifiesWithOverride(cur, leaf, now_unix, certs_below, explicit_anchor, purpose))
         return true;
 
     if (certs_below + 1 >= kMaxChainDepth)
@@ -1803,31 +2501,46 @@ bool VerifyChainFromAnchor(const ParsedCert& cur, const u8* const* chain_ders, c
             continue;
         if (!WithinValidity(inter, now_unix))
             continue;
+        if (!EkuPermits(inter, purpose))
+            continue;
+        if (!CheckCaNameConstraints(inter, leaf))
+            continue;
         if (!IssuerSigns(cur, inter))
             continue;
-        if (VerifyChainFromAnchor(inter, chain_ders, chain_lens, chain_count, now_unix, certs_below + 1,
-                                  visited_mask | (1u << i), explicit_anchor))
+        if (VerifyChainFromAnchor(inter, leaf, chain_ders, chain_lens, chain_count, now_unix, certs_below + 1,
+                                  visited_mask | (1u << i), explicit_anchor, purpose))
             return true;
     }
     return false;
 }
 
 bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
-                              u32 chain_count, const char* hostname, u64 now_unix, const ParsedCert* explicit_anchor)
+                              u32 chain_count, const char* hostname, u64 now_unix, const ParsedCert* explicit_anchor,
+                              KeyPurpose purpose = KeyPurpose::ServerAuth)
 {
     ParsedCert leaf{};
     if (!ParseOne(leaf_der, leaf_len, &leaf))
         return false;
 
-    // Check 3 (hostname) and check 4 (leaf validity) up front — cheap,
-    // and there is no point doing RSA math for a cert that fails them.
-    if (!HostMatches(leaf, hostname))
+    // Hostname check: mandatory for ServerAuth (and when provided for other
+    // purposes); optional for ClientAuth/OcspSigning when hostname == nullptr.
+    if (hostname != nullptr && hostname[0] != '\0')
+    {
+        if (!HostMatches(leaf, hostname))
+            return false;
+    }
+    else if (purpose == KeyPurpose::ServerAuth)
+    {
         return false;
+    }
+
     if (!WithinValidity(leaf, now_unix))
+        return false;
+    if (!EkuPermits(leaf, purpose))
         return false;
 
     // Path A (depth 1): leaf signed directly by a trusted root.
-    if (AnchorVerifiesWithOverride(leaf, now_unix, 0, explicit_anchor))
+    if (AnchorVerifiesWithOverride(leaf, leaf, now_unix, 0, explicit_anchor, purpose))
         return true;
 
     // Path B (depth 2..kMaxChainDepth): leaf -> intermediate(s) -> root.
@@ -1836,7 +2549,8 @@ bool VerifyWithOptionalAnchor(const u8* leaf_der, u32 leaf_len, const u8* const*
     if (chain_count > kMaxChainCerts)
         chain_count = kMaxChainCerts;
 
-    return VerifyChainFromAnchor(leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0, explicit_anchor);
+    return VerifyChainFromAnchor(leaf, leaf, chain_ders, chain_lens, chain_count, now_unix, 0, 0, explicit_anchor,
+                                 purpose);
 }
 } // namespace
 
@@ -1844,11 +2558,26 @@ bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const
             const char* hostname, u64 now_unix)
 {
     return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
-                                    nullptr);
+                                    nullptr, KeyPurpose::ServerAuth);
+}
+
+bool VerifyWithPurpose(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                       u32 chain_count, const char* hostname, u64 now_unix, KeyPurpose purpose)
+{
+    return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
+                                    nullptr, purpose);
 }
 
 bool VerifyWithAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                       u32 chain_count, const char* hostname, u64 now_unix, const u8* anchor_der, u32 anchor_len)
+{
+    return VerifyWithAnchorAndPurpose(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
+                                      anchor_der, anchor_len, KeyPurpose::ServerAuth);
+}
+
+bool VerifyWithAnchorAndPurpose(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                                u32 chain_count, const char* hostname, u64 now_unix, const u8* anchor_der,
+                                u32 anchor_len, KeyPurpose purpose)
 {
     if (anchor_der == nullptr || anchor_len == 0)
         return false;
@@ -1856,7 +2585,7 @@ bool VerifyWithAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_d
     if (!ParseOne(anchor_der, anchor_len, &anchor))
         return false;
     return VerifyWithOptionalAnchor(leaf_der, leaf_len, chain_ders, chain_lens, chain_count, hostname, now_unix,
-                                    &anchor);
+                                    &anchor, purpose);
 }
 
 // ===========================================================================
@@ -2697,7 +3426,8 @@ constexpr u32 CountRealRoots()
 }
 constexpr u32 kRealRootCount = CountRealRoots();
 
-bool TrustAnchorVerifies(const ParsedCert& cert, u64 now_unix, u32 certs_below)
+bool TrustAnchorVerifies(const ParsedCert& cert, const ParsedCert& leaf, u64 now_unix, u32 certs_below,
+                         KeyPurpose purpose)
 {
     for (const TrustAnchor& anchor : kTrustStore)
     {
@@ -2706,21 +3436,805 @@ bool TrustAnchorVerifies(const ParsedCert& cert, u64 now_unix, u32 certs_below)
             continue;
         if (!HasUsableKey(root))
             continue;
-        // Same RFC 5280 §6.1.4 issuer rule as the intermediate leg. Every
-        // embedded anchor is basicConstraints CA:TRUE + keyUsage
-        // keyCertSign today, so this is inert — it exists so a future
-        // mis-pasted anchor fails closed instead of anchoring silently.
         if (!IsUsableIssuer(root, certs_below))
             continue;
-        // The root must itself be valid at `now` — an expired anchor
-        // anchors nothing.
         if (!WithinValidity(root, now_unix))
+            continue;
+        if (!EkuPermits(root, purpose))
+            continue;
+        if (!CheckCaNameConstraints(root, leaf))
             continue;
         if (IssuerSigns(cert, root))
             return true;
     }
     return false;
 }
+
+// ===========================================================================
+// RFC 5280 CRL and RFC 6960 OCSP BasicResponse revocation verification.
+// ===========================================================================
+
+// Freestanding FIPS 180-4 SHA-1 used ONLY for RFC 6960 OCSP CertID
+// issuerNameHash / issuerKeyHash and ResponderID byKey lookup (kept local so
+// existing X.509 host-test link targets do not need sha1.cpp added).
+void OcspSha1Hash(const u8* data, u32 len, u8 out[20])
+{
+    u32 h0 = 0x67452301u;
+    u32 h1 = 0xEFCDAB89u;
+    u32 h2 = 0x98BADCFEu;
+    u32 h3 = 0x10325476u;
+    u32 h4 = 0xC3D2E1F0u;
+
+    auto rotl = [](u32 x, u32 n) -> u32 { return (x << n) | (x >> (32u - n)); };
+    auto process_block = [&](const u8 block[64])
+    {
+        u32 w[80];
+        for (u32 i = 0; i < 16; ++i)
+        {
+            w[i] = (static_cast<u32>(block[i * 4]) << 24) | (static_cast<u32>(block[i * 4 + 1]) << 16) |
+                   (static_cast<u32>(block[i * 4 + 2]) << 8) | static_cast<u32>(block[i * 4 + 3]);
+        }
+        for (u32 i = 16; i < 80; ++i)
+            w[i] = rotl(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+
+        u32 a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (u32 i = 0; i < 80; ++i)
+        {
+            u32 f = 0, k = 0;
+            if (i < 20)
+            {
+                f = (b & c) | ((~b) & d);
+                k = 0x5A827999u;
+            }
+            else if (i < 40)
+            {
+                f = b ^ c ^ d;
+                k = 0x6ED9EBA1u;
+            }
+            else if (i < 60)
+            {
+                f = (b & c) | (b & d) | (c & d);
+                k = 0x8F1BBCDCu;
+            }
+            else
+            {
+                f = b ^ c ^ d;
+                k = 0xCA62C1D6u;
+            }
+            const u32 tmp = rotl(a, 5) + f + e + k + w[i];
+            e = d;
+            d = c;
+            c = rotl(b, 30);
+            b = a;
+            a = tmp;
+        }
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+    };
+
+    u32 off = 0;
+    while (len - off >= 64u)
+    {
+        process_block(data + off);
+        off += 64u;
+    }
+    u8 tail[64] = {};
+    const u32 rem = len - off;
+    for (u32 i = 0; i < rem; ++i)
+        tail[i] = data[off + i];
+    tail[rem] = 0x80u;
+    if (rem >= 56u)
+    {
+        process_block(tail);
+        for (u32 i = 0; i < 64u; ++i)
+            tail[i] = 0;
+    }
+    const u64 bit_len = static_cast<u64>(len) * 8ull;
+    for (u32 i = 0; i < 8; ++i)
+        tail[56 + i] = static_cast<u8>((bit_len >> (56u - 8u * i)) & 0xFFu);
+    process_block(tail);
+
+    const u32 h[5] = {h0, h1, h2, h3, h4};
+    for (u32 i = 0; i < 5; ++i)
+    {
+        out[i * 4 + 0] = static_cast<u8>((h[i] >> 24) & 0xFFu);
+        out[i * 4 + 1] = static_cast<u8>((h[i] >> 16) & 0xFFu);
+        out[i * 4 + 2] = static_cast<u8>((h[i] >> 8) & 0xFFu);
+        out[i * 4 + 3] = static_cast<u8>(h[i] & 0xFFu);
+    }
+}
+
+// Compare two ASN.1 INTEGER serial number value slices (ignoring a leading
+// positive-sign 0x00 byte if present).
+bool SerialEquals(const u8* a, u32 alen, const u8* b, u32 blen)
+{
+    if (a == nullptr || b == nullptr || alen == 0 || blen == 0)
+        return false;
+    while (alen > 1 && a[0] == 0x00)
+    {
+        ++a;
+        --alen;
+    }
+    while (blen > 1 && b[0] == 0x00)
+    {
+        ++b;
+        --blen;
+    }
+    if (alen != blen)
+        return false;
+    for (u32 i = 0; i < alen; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+    }
+    return true;
+}
+
+bool BytesEq(const u8* a, const u8* b, u32 len)
+{
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (a[i] != b[i])
+            return false;
+    }
+    return true;
+}
+
+// Strict RFC 5280 / RFC 6960 Extensions validator for CRL & OCSP extension blocks:
+// requires SEQUENCE SIZE (1..MAX) OF Extension, canonical OIDs, no duplicate
+// extension OIDs, exact DER BOOLEAN encoding, and REJECTS ANY critical extension
+// (e.g. deltaCRLIndicator, issuingDistributionPoint, certificateIssuer, or
+// critical OCSP extensions) so unrecognized critical semantics never fail open.
+bool ValidateNoCriticalExtensions(const u8* seq_val, u32 seq_len)
+{
+    using namespace duetos::crypto::asn1;
+    if (seq_val == nullptr || seq_len == 0)
+        return false;
+    constexpr u32 kMaxExts = 32;
+    const u8* seen_oid[kMaxExts]{};
+    u32 seen_len[kMaxExts]{};
+    u32 seen_count = 0;
+
+    u32 off = 0;
+    while (off < seq_len)
+    {
+        Element ext{};
+        if (!ReadStrict(seq_val + off, seq_len - off, &ext) || ext.tag != kTagSequence || ext.len == 0)
+            return false;
+        Element oid{};
+        if (!ReadStrict(ext.value, ext.len, &oid) || !IsCanonicalOid(oid))
+            return false;
+        for (u32 i = 0; i < seen_count; ++i)
+        {
+            if (seen_len[i] == oid.len && BytesEq(seen_oid[i], oid.value, oid.len))
+                return false; // duplicate extension OID
+        }
+        if (seen_count >= kMaxExts)
+            return false; // fail closed on excessive extension count
+        seen_oid[seen_count] = oid.value;
+        seen_len[seen_count] = oid.len;
+        ++seen_count;
+
+        u32 eoff = oid.header_len + oid.len;
+        if (eoff >= ext.len)
+            return false;
+        Element f{};
+        if (!ReadStrict(ext.value + eoff, ext.len - eoff, &f))
+            return false;
+        if (f.tag == kDerTagBoolean)
+        {
+            // DER forbids encoding default FALSE (0x00) and we fail closed on
+            // ANY critical (0xFF) CRL/OCSP extension.
+            return false;
+        }
+        if (f.tag != kTagOctetString || eoff + f.header_len + f.len != ext.len)
+            return false;
+        off += ext.header_len + ext.len;
+    }
+    return off == seq_len && seen_count > 0;
+}
+
+} // namespace
+
+RevocationStatus VerifyCrlForCert(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                  const u8* crl_der, u32 crl_len, u64 now_unix)
+{
+    using namespace duetos::crypto::asn1;
+    if (cert_der == nullptr || issuer_der == nullptr || crl_der == nullptr || crl_len == 0 || crl_len > 256u * 1024u)
+        return RevocationStatus::Invalid;
+
+    ParsedCert cert{};
+    ParsedCert issuer{};
+    if (!ParseOne(cert_der, cert_len, &cert) || !ParseOne(issuer_der, issuer_len, &issuer))
+        return RevocationStatus::Invalid;
+    if (cert.base.serial == nullptr || cert.base.serial_len == 0)
+        return RevocationStatus::Invalid;
+    if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
+        return RevocationStatus::Invalid;
+    if (!HasUsableKey(issuer) || !WithinValidity(issuer, now_unix))
+        return RevocationStatus::Invalid;
+    if (!issuer.bc_seen || !issuer.bc_valid || !issuer.bc_is_ca)
+        return RevocationStatus::Invalid;
+    if (issuer.ku_seen && (!issuer.ku_valid || !issuer.ku_crl_sign))
+        return RevocationStatus::Invalid;
+    if (!IssuerSigns(cert, issuer))
+        return RevocationStatus::Invalid;
+
+    // CertificateList ::= SEQUENCE { tbsCertList, signatureAlgorithm, signatureValue }
+    Element outer{};
+    if (!ReadExact(crl_der, crl_len, kTagSequence, &outer))
+        return RevocationStatus::Invalid;
+
+    u32 off = 0;
+    Element tbs{};
+    if (!ReadStrict(outer.value, outer.len, &tbs) || tbs.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    const u8* tbs_raw = outer.value;
+    const u32 tbs_raw_len = tbs.header_len + tbs.len;
+    off += tbs_raw_len;
+
+    Element outer_alg{};
+    if (off >= outer.len || !ReadStrict(outer.value + off, outer.len - off, &outer_alg) ||
+        outer_alg.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    const u8* outer_alg_raw = outer.value + off;
+    const u32 outer_alg_raw_len = outer_alg.header_len + outer_alg.len;
+    off += outer_alg_raw_len;
+
+    Element sig_bs{};
+    if (off >= outer.len || !ReadStrict(outer.value + off, outer.len - off, &sig_bs) || sig_bs.tag != kTagBitString ||
+        sig_bs.len < 2 || sig_bs.value[0] != 0x00)
+        return RevocationStatus::Invalid;
+    off += sig_bs.header_len + sig_bs.len;
+    if (off != outer.len)
+        return RevocationStatus::Invalid;
+
+    // Walk TBSCertList ::= SEQUENCE { version OPT, signature, issuer, thisUpdate,
+    //                                 nextUpdate OPT, revokedCertificates OPT, crlExtensions [0] OPT }
+    u32 toff = 0;
+    Element e{};
+    if (!ReadStrict(tbs.value, tbs.len, &e))
+        return RevocationStatus::Invalid;
+    if (e.tag == kTagInteger)
+    {
+        // RFC 5280 §5.1.2.1: if version is present, it MUST be v2 (1).
+        if (e.len != 1 || e.value[0] != 1u)
+            return RevocationStatus::Invalid;
+        toff += e.header_len + e.len;
+        if (toff >= tbs.len || !ReadStrict(tbs.value + toff, tbs.len - toff, &e))
+            return RevocationStatus::Invalid;
+    }
+
+    // Inner signature AlgorithmIdentifier must match outer byte-for-byte.
+    if (e.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    const u8* inner_alg_raw = tbs.value + toff;
+    const u32 inner_alg_raw_len = e.header_len + e.len;
+    if (inner_alg_raw_len != outer_alg_raw_len || !BytesEq(inner_alg_raw, outer_alg_raw, outer_alg_raw_len))
+        return RevocationStatus::Invalid;
+    toff += inner_alg_raw_len;
+
+    const CertSigAlgo sig_algo = ClassifyAlgorithmIdentifier(outer_alg);
+    if (sig_algo == CertSigAlgo::Other)
+        return RevocationStatus::Invalid;
+
+    // Issuer Name must match issuer certificate's subject DN.
+    Element crl_issuer{};
+    if (toff >= tbs.len || !ReadStrict(tbs.value + toff, tbs.len - toff, &crl_issuer) || crl_issuer.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    if (!DnEquals(tbs.value + toff, crl_issuer.header_len + crl_issuer.len, issuer.subject_dn, issuer.subject_dn_len))
+        return RevocationStatus::Invalid;
+    toff += crl_issuer.header_len + crl_issuer.len;
+
+    // thisUpdate (mandatory Time).
+    Element this_upd{};
+    if (toff >= tbs.len || !ReadStrict(tbs.value + toff, tbs.len - toff, &this_upd))
+        return RevocationStatus::Invalid;
+    u64 this_update_unix = 0;
+    if (!ParseTime(this_upd.value, this_upd.len, this_upd.tag, &this_update_unix))
+        return RevocationStatus::Invalid;
+    toff += this_upd.header_len + this_upd.len;
+
+    // nextUpdate (optional Time).
+    bool has_next_update = false;
+    u64 next_update_unix = 0;
+    if (toff < tbs.len)
+    {
+        Element next_el{};
+        if (!ReadStrict(tbs.value + toff, tbs.len - toff, &next_el))
+            return RevocationStatus::Invalid;
+        if (next_el.tag == kTagUtcTime || next_el.tag == kTagGeneralizedTime)
+        {
+            if (!ParseTime(next_el.value, next_el.len, next_el.tag, &next_update_unix))
+                return RevocationStatus::Invalid;
+            has_next_update = true;
+            toff += next_el.header_len + next_el.len;
+        }
+    }
+
+    // Freshness window check.
+    if (now_unix < this_update_unix)
+        return RevocationStatus::Invalid;
+    if (has_next_update && (next_update_unix < this_update_unix || now_unix > next_update_unix))
+        return RevocationStatus::Invalid;
+
+    // Verify CA signature over raw TBSCertList before trusting entries.
+    if (!VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+        return RevocationStatus::Invalid;
+
+    // Optional revokedCertificates (SEQUENCE OF SEQUENCE { userCertificate, revocationDate, ... }).
+    bool found_revoked = false;
+    if (toff < tbs.len)
+    {
+        Element next_el{};
+        if (!ReadStrict(tbs.value + toff, tbs.len - toff, &next_el))
+            return RevocationStatus::Invalid;
+        if (next_el.tag == kTagSequence)
+        {
+            u32 roff = 0;
+            while (roff < next_el.len)
+            {
+                Element entry{};
+                if (!ReadStrict(next_el.value + roff, next_el.len - roff, &entry) || entry.tag != kTagSequence)
+                    return RevocationStatus::Invalid;
+                Element ser{};
+                if (!ReadStrict(entry.value, entry.len, &ser) || ser.tag != kTagInteger || ser.len == 0)
+                    return RevocationStatus::Invalid;
+                u32 eoff = ser.header_len + ser.len;
+                Element rdate{};
+                if (eoff >= entry.len || !ReadStrict(entry.value + eoff, entry.len - eoff, &rdate))
+                    return RevocationStatus::Invalid;
+                u64 rev_unix = 0;
+                if (!ParseTime(rdate.value, rdate.len, rdate.tag, &rev_unix))
+                    return RevocationStatus::Invalid;
+                eoff += rdate.header_len + rdate.len;
+                if (eoff < entry.len)
+                {
+                    // Optional crlEntryExtensions SEQUENCE (reject any critical entry extension).
+                    Element eext{};
+                    if (!ReadStrict(entry.value + eoff, entry.len - eoff, &eext) || eext.tag != kTagSequence ||
+                        !ValidateNoCriticalExtensions(eext.value, eext.len))
+                        return RevocationStatus::Invalid;
+                    eoff += eext.header_len + eext.len;
+                }
+                if (eoff != entry.len)
+                    return RevocationStatus::Invalid;
+
+                if (SerialEquals(ser.value, ser.len, cert.base.serial, cert.base.serial_len))
+                    found_revoked = true;
+                roff += entry.header_len + entry.len;
+            }
+            if (roff != next_el.len)
+                return RevocationStatus::Invalid;
+            toff += next_el.header_len + next_el.len;
+        }
+    }
+
+    // Optional crlExtensions [0] EXPLICIT Extensions (reject critical deltaCRLIndicator /
+    // issuingDistributionPoint / any other critical CRL extension).
+    if (toff < tbs.len)
+    {
+        Element cext{};
+        Element cext_seq{};
+        if (!ReadStrict(tbs.value + toff, tbs.len - toff, &cext) || cext.tag != 0xA0 ||
+            !ReadExact(cext.value, cext.len, kTagSequence, &cext_seq) ||
+            !ValidateNoCriticalExtensions(cext_seq.value, cext_seq.len))
+            return RevocationStatus::Invalid;
+        toff += cext.header_len + cext.len;
+    }
+    if (toff != tbs.len)
+        return RevocationStatus::Invalid;
+
+    return found_revoked ? RevocationStatus::Revoked : RevocationStatus::Good;
+}
+
+RevocationStatus VerifyOcspResponse(const u8* cert_der, u32 cert_len, const u8* issuer_der, u32 issuer_len,
+                                    const u8* ocsp_der, u32 ocsp_len, u64 now_unix)
+{
+    using namespace duetos::crypto::asn1;
+    if (cert_der == nullptr || issuer_der == nullptr || ocsp_der == nullptr || ocsp_len == 0 || ocsp_len > 64u * 1024u)
+        return RevocationStatus::Invalid;
+
+    ParsedCert cert{};
+    ParsedCert issuer{};
+    if (!ParseOne(cert_der, cert_len, &cert) || !ParseOne(issuer_der, issuer_len, &issuer))
+        return RevocationStatus::Invalid;
+    if (cert.base.serial == nullptr || cert.base.serial_len == 0 || issuer.base.spki_key_bits == nullptr ||
+        issuer.base.spki_key_bits_len == 0)
+        return RevocationStatus::Invalid;
+    if (!DnEquals(cert.issuer_dn, cert.issuer_dn_len, issuer.subject_dn, issuer.subject_dn_len))
+        return RevocationStatus::Invalid;
+    if (!HasUsableKey(issuer) || !IsUsableIssuer(issuer, 0) || !WithinValidity(issuer, now_unix))
+        return RevocationStatus::Invalid;
+    if (!IssuerSigns(cert, issuer))
+        return RevocationStatus::Invalid;
+
+    // OCSPResponse ::= SEQUENCE { responseStatus ENUMERATED, responseBytes [0] EXPLICIT ResponseBytes OPTIONAL }
+    Element resp_outer{};
+    if (!ReadExact(ocsp_der, ocsp_len, kTagSequence, &resp_outer))
+        return RevocationStatus::Invalid;
+    Element status_el{};
+    if (!ReadStrict(resp_outer.value, resp_outer.len, &status_el) || status_el.tag != kDerTagEnumerated ||
+        status_el.len != 1 || status_el.value[0] != 0x00) // 0 = successful
+        return RevocationStatus::Invalid;
+    u32 roff = status_el.header_len + status_el.len;
+    if (roff >= resp_outer.len)
+        return RevocationStatus::Invalid;
+    Element rb_wrap{};
+    if (!ReadStrict(resp_outer.value + roff, resp_outer.len - roff, &rb_wrap) || rb_wrap.tag != 0xA0 ||
+        roff + rb_wrap.header_len + rb_wrap.len != resp_outer.len)
+        return RevocationStatus::Invalid;
+
+    // ResponseBytes ::= SEQUENCE { responseType OID, response OCTET STRING }
+    Element rb_seq{};
+    if (!ReadExact(rb_wrap.value, rb_wrap.len, kTagSequence, &rb_seq))
+        return RevocationStatus::Invalid;
+    Element rtype{};
+    if (!ReadStrict(rb_seq.value, rb_seq.len, &rtype) || !IsCanonicalOid(rtype) ||
+        !OidEquals(rtype, kOidOcspBasic, sizeof(kOidOcspBasic)))
+        return RevocationStatus::Invalid;
+    const u32 rval_off = rtype.header_len + rtype.len;
+    Element rval{};
+    if (rval_off >= rb_seq.len || !ReadStrict(rb_seq.value + rval_off, rb_seq.len - rval_off, &rval) ||
+        rval.tag != kTagOctetString || rval_off + rval.header_len + rval.len != rb_seq.len)
+        return RevocationStatus::Invalid;
+
+    // BasicOCSPResponse ::= SEQUENCE { tbsResponseData, signatureAlgorithm, signature, certs [0] OPTIONAL }
+    Element basic{};
+    if (!ReadExact(rval.value, rval.len, kTagSequence, &basic))
+        return RevocationStatus::Invalid;
+    u32 boff = 0;
+    Element tbs_rd{};
+    if (!ReadStrict(basic.value, basic.len, &tbs_rd) || tbs_rd.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    const u8* tbs_raw = basic.value;
+    const u32 tbs_raw_len = tbs_rd.header_len + tbs_rd.len;
+    boff += tbs_raw_len;
+
+    Element sig_alg_el{};
+    if (boff >= basic.len || !ReadStrict(basic.value + boff, basic.len - boff, &sig_alg_el) ||
+        sig_alg_el.tag != kTagSequence)
+        return RevocationStatus::Invalid;
+    const CertSigAlgo sig_algo = ClassifyAlgorithmIdentifier(sig_alg_el);
+    if (sig_algo == CertSigAlgo::Other)
+        return RevocationStatus::Invalid;
+    boff += sig_alg_el.header_len + sig_alg_el.len;
+
+    Element sig_bs{};
+    if (boff >= basic.len || !ReadStrict(basic.value + boff, basic.len - boff, &sig_bs) ||
+        sig_bs.tag != kTagBitString || sig_bs.len < 2 || sig_bs.value[0] != 0x00)
+        return RevocationStatus::Invalid;
+    boff += sig_bs.header_len + sig_bs.len;
+
+    // Optional certs [0] EXPLICIT SEQUENCE OF Certificate.
+    Element certs_seq{};
+    bool has_certs = false;
+    if (boff < basic.len)
+    {
+        Element cwrap{};
+        if (!ReadStrict(basic.value + boff, basic.len - boff, &cwrap) || cwrap.tag != 0xA0)
+            return RevocationStatus::Invalid;
+        if (!ReadExact(cwrap.value, cwrap.len, kTagSequence, &certs_seq))
+            return RevocationStatus::Invalid;
+        has_certs = true;
+        boff += cwrap.header_len + cwrap.len;
+    }
+    if (boff != basic.len)
+        return RevocationStatus::Invalid;
+
+    // Parse ResponseData ::= SEQUENCE { [0] version OPT, responderID, producedAt, responses, [1] exts OPT }
+    u32 rdoff = 0;
+    Element rde{};
+    if (!ReadStrict(tbs_rd.value, tbs_rd.len, &rde))
+        return RevocationStatus::Invalid;
+    if (rde.tag == 0xA0) // [0] EXPLICIT Version DEFAULT v1(0)
+    {
+        Element ver{};
+        if (!ReadExact(rde.value, rde.len, kTagInteger, &ver) || ver.len != 1 || ver.value[0] != 0u)
+            return RevocationStatus::Invalid;
+        rdoff += rde.header_len + rde.len;
+        if (rdoff >= tbs_rd.len || !ReadStrict(tbs_rd.value + rdoff, tbs_rd.len - rdoff, &rde))
+            return RevocationStatus::Invalid;
+    }
+
+    // responderID: [1] byName (Name) or [2] byKey (KeyHash OCTET STRING 20B SHA-1).
+    const Element responder_id = rde;
+    if (responder_id.tag != 0xA1 && responder_id.tag != 0xA2)
+        return RevocationStatus::Invalid;
+    rdoff += responder_id.header_len + responder_id.len;
+
+    // producedAt GeneralizedTime.
+    Element produced_at{};
+    if (rdoff >= tbs_rd.len || !ReadStrict(tbs_rd.value + rdoff, tbs_rd.len - rdoff, &produced_at) ||
+        produced_at.tag != kTagGeneralizedTime)
+        return RevocationStatus::Invalid;
+    u64 produced_unix = 0;
+    if (!ParseTime(produced_at.value, produced_at.len, produced_at.tag, &produced_unix))
+        return RevocationStatus::Invalid;
+    rdoff += produced_at.header_len + produced_at.len;
+
+    // responses SEQUENCE OF SingleResponse.
+    Element responses{};
+    if (rdoff >= tbs_rd.len || !ReadStrict(tbs_rd.value + rdoff, tbs_rd.len - rdoff, &responses) ||
+        responses.tag != kTagSequence || responses.len == 0)
+        return RevocationStatus::Invalid;
+    rdoff += responses.header_len + responses.len;
+
+    // Optional responseExtensions [1] EXPLICIT Extensions (reject any critical extension).
+    if (rdoff < tbs_rd.len)
+    {
+        Element rext{};
+        Element rext_seq{};
+        if (!ReadStrict(tbs_rd.value + rdoff, tbs_rd.len - rdoff, &rext) || rext.tag != 0xA1 ||
+            !ReadExact(rext.value, rext.len, kTagSequence, &rext_seq) ||
+            !ValidateNoCriticalExtensions(rext_seq.value, rext_seq.len))
+            return RevocationStatus::Invalid;
+        rdoff += rext.header_len + rext.len;
+    }
+    if (rdoff != tbs_rd.len)
+        return RevocationStatus::Invalid;
+
+    // Helper: check if `cand` matches ResponderID.
+    auto matches_responder_id = [&](const ParsedCert& cand) -> bool
+    {
+        if (responder_id.tag == 0xA1)
+        {
+            return DnEquals(responder_id.value, responder_id.len, cand.subject_dn, cand.subject_dn_len);
+        }
+        Element kh{};
+        if (!ReadExact(responder_id.value, responder_id.len, kTagOctetString, &kh) || kh.len != 20u)
+            return false;
+        if (cand.base.spki_key_bits == nullptr || cand.base.spki_key_bits_len == 0)
+            return false;
+        u8 sha1_key[20];
+        OcspSha1Hash(cand.base.spki_key_bits, cand.base.spki_key_bits_len, sha1_key);
+        return BytesEq(kh.value, sha1_key, 20u);
+    };
+
+    // Verify responder signature: first try `issuer` directly; otherwise search
+    // BasicOCSPResponse.certs for an authorized delegated responder cert
+    // (signed by `issuer`, valid at `now_unix`, carrying id-kp-OCSPSigning).
+    bool sig_verified = false;
+    if (matches_responder_id(issuer) &&
+        VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, issuer))
+    {
+        sig_verified = true;
+    }
+    else if (has_certs)
+    {
+        u32 coff = 0;
+        while (coff < certs_seq.len && !sig_verified)
+        {
+            Element ce{};
+            if (!ReadStrict(certs_seq.value + coff, certs_seq.len - coff, &ce) || ce.tag != kTagSequence)
+                return RevocationStatus::Invalid;
+            ParsedCert resp_cert{};
+            if (ParseOne(certs_seq.value + coff, ce.header_len + ce.len, &resp_cert) && HasUsableKey(resp_cert) &&
+                WithinValidity(resp_cert, now_unix) && resp_cert.eku_seen && resp_cert.eku_valid &&
+                (resp_cert.eku_mask & kEkuOcspSigning) != 0 && matches_responder_id(resp_cert) &&
+                IssuerSigns(resp_cert, issuer) &&
+                VerifyRawSignature(tbs_raw, tbs_raw_len, sig_algo, sig_bs.value + 1, sig_bs.len - 1, resp_cert))
+            {
+                sig_verified = true;
+            }
+            coff += ce.header_len + ce.len;
+        }
+    }
+    if (!sig_verified)
+        return RevocationStatus::Invalid;
+
+    // Precompute expected issuerNameHash & issuerKeyHash for SHA-1 and SHA-256.
+    u8 issuer_name_sha1[20], issuer_key_sha1[20];
+    u8 issuer_name_sha256[32], issuer_key_sha256[32];
+    OcspSha1Hash(issuer.subject_dn, issuer.subject_dn_len, issuer_name_sha1);
+    OcspSha1Hash(issuer.base.spki_key_bits, issuer.base.spki_key_bits_len, issuer_key_sha1);
+    duetos::crypto::Sha256Hash(issuer.subject_dn, issuer.subject_dn_len, issuer_name_sha256);
+    duetos::crypto::Sha256Hash(issuer.base.spki_key_bits, issuer.base.spki_key_bits_len, issuer_key_sha256);
+
+    // Walk SingleResponses looking for the matching CertID.
+    u32 soff = 0;
+    while (soff < responses.len)
+    {
+        Element sr{};
+        if (!ReadStrict(responses.value + soff, responses.len - soff, &sr) || sr.tag != kTagSequence)
+            return RevocationStatus::Invalid;
+        u32 o = 0;
+        Element cid{};
+        if (!ReadStrict(sr.value, sr.len, &cid) || cid.tag != kTagSequence)
+            return RevocationStatus::Invalid;
+        o += cid.header_len + cid.len;
+
+        // Parse CertID ::= SEQUENCE { hashAlgorithm, issuerNameHash, issuerKeyHash, serialNumber }
+        u32 co = 0;
+        Element halg{}, inhash{}, ikhash{}, cser{};
+        if (!ReadStrict(cid.value, cid.len, &halg) || halg.tag != kTagSequence)
+            return RevocationStatus::Invalid;
+        co += halg.header_len + halg.len;
+        if (co >= cid.len || !ReadStrict(cid.value + co, cid.len - co, &inhash) || inhash.tag != kTagOctetString)
+            return RevocationStatus::Invalid;
+        co += inhash.header_len + inhash.len;
+        if (co >= cid.len || !ReadStrict(cid.value + co, cid.len - co, &ikhash) || ikhash.tag != kTagOctetString)
+            return RevocationStatus::Invalid;
+        co += ikhash.header_len + ikhash.len;
+        if (co >= cid.len || !ReadStrict(cid.value + co, cid.len - co, &cser) || cser.tag != kTagInteger ||
+            cser.len == 0)
+            return RevocationStatus::Invalid;
+        co += cser.header_len + cser.len;
+        if (co != cid.len)
+            return RevocationStatus::Invalid;
+
+        // Determine CertID hash algorithm (SHA-1 or SHA-256).
+        Element hoid{};
+        if (!ReadStrict(halg.value, halg.len, &hoid) || !IsCanonicalOid(hoid) ||
+            !IsOptionalDerNullEnd(halg, hoid.header_len + hoid.len))
+            return RevocationStatus::Invalid;
+
+        bool cid_match = false;
+        if (OidEquals(hoid, kOidSha1, sizeof(kOidSha1)))
+        {
+            if (inhash.len == 20u && ikhash.len == 20u && BytesEq(inhash.value, issuer_name_sha1, 20u) &&
+                BytesEq(ikhash.value, issuer_key_sha1, 20u) &&
+                SerialEquals(cser.value, cser.len, cert.base.serial, cert.base.serial_len))
+                cid_match = true;
+        }
+        else if (OidEquals(hoid, kOidSha256, sizeof(kOidSha256)))
+        {
+            if (inhash.len == 32u && ikhash.len == 32u && BytesEq(inhash.value, issuer_name_sha256, 32u) &&
+                BytesEq(ikhash.value, issuer_key_sha256, 32u) &&
+                SerialEquals(cser.value, cser.len, cert.base.serial, cert.base.serial_len))
+                cid_match = true;
+        }
+
+        // certStatus: [0] IMPLICIT NULL (0x80), [1] IMPLICIT RevokedInfo (0xA1), [2] IMPLICIT NULL (0x82).
+        Element cstatus{};
+        if (o >= sr.len || !ReadStrict(sr.value + o, sr.len - o, &cstatus))
+            return RevocationStatus::Invalid;
+        RevocationStatus st = RevocationStatus::Invalid;
+        if (cstatus.tag == 0x80 && cstatus.len == 0)
+        {
+            st = RevocationStatus::Good;
+        }
+        else if (cstatus.tag == 0xA1 && cstatus.len > 0)
+        {
+            // RevokedInfo ::= SEQUENCE { revocationTime GeneralizedTime, revocationReason [0] EXPLICIT CRLReason OPT }
+            Element rtime{};
+            u64 rev_unix = 0;
+            if (!ReadStrict(cstatus.value, cstatus.len, &rtime) || rtime.tag != kTagGeneralizedTime ||
+                !ParseTime(rtime.value, rtime.len, rtime.tag, &rev_unix))
+                return RevocationStatus::Invalid;
+            st = RevocationStatus::Revoked;
+        }
+        else if (cstatus.tag == 0x82 && cstatus.len == 0)
+        {
+            st = RevocationStatus::Unknown;
+        }
+        else
+        {
+            return RevocationStatus::Invalid;
+        }
+        o += cstatus.header_len + cstatus.len;
+
+        // thisUpdate GeneralizedTime.
+        Element this_upd{};
+        if (o >= sr.len || !ReadStrict(sr.value + o, sr.len - o, &this_upd) || this_upd.tag != kTagGeneralizedTime)
+            return RevocationStatus::Invalid;
+        u64 this_unix = 0;
+        if (!ParseTime(this_upd.value, this_upd.len, this_upd.tag, &this_unix))
+            return RevocationStatus::Invalid;
+        o += this_upd.header_len + this_upd.len;
+
+        // Optional nextUpdate [0] EXPLICIT GeneralizedTime.
+        bool has_next = false;
+        u64 next_unix = 0;
+        if (o < sr.len)
+        {
+            Element f{};
+            if (!ReadStrict(sr.value + o, sr.len - o, &f))
+                return RevocationStatus::Invalid;
+            if (f.tag == 0xA0)
+            {
+                Element nu{};
+                if (!ReadExact(f.value, f.len, kTagGeneralizedTime, &nu) ||
+                    !ParseTime(nu.value, nu.len, nu.tag, &next_unix))
+                    return RevocationStatus::Invalid;
+                has_next = true;
+                o += f.header_len + f.len;
+            }
+        }
+        // Optional singleExtensions [1] EXPLICIT Extensions (reject any critical extension).
+        if (o < sr.len)
+        {
+            Element sext{};
+            Element sext_seq{};
+            if (!ReadStrict(sr.value + o, sr.len - o, &sext) || sext.tag != 0xA1 ||
+                !ReadExact(sext.value, sext.len, kTagSequence, &sext_seq) ||
+                !ValidateNoCriticalExtensions(sext_seq.value, sext_seq.len))
+                return RevocationStatus::Invalid;
+            o += sext.header_len + sext.len;
+        }
+        if (o != sr.len)
+            return RevocationStatus::Invalid;
+
+        if (cid_match)
+        {
+            if (now_unix < this_unix)
+                return RevocationStatus::Invalid;
+            if (has_next && (next_unix < this_unix || now_unix > next_unix))
+                return RevocationStatus::Invalid;
+            return st;
+        }
+
+        soff += sr.header_len + sr.len;
+    }
+
+    return RevocationStatus::Invalid;
+}
+
+bool VerifyStapledOcspChain(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                            u32 chain_count, const u8* ocsp_der, u32 ocsp_len, u64 now_unix,
+                            const u8* explicit_anchor_der, u32 explicit_anchor_len)
+{
+    if (leaf_der == nullptr || leaf_len == 0 || ocsp_der == nullptr || ocsp_len == 0)
+        return false;
+    ParsedCert leaf{};
+    if (!ParseOne(leaf_der, leaf_len, &leaf))
+        return false;
+
+    auto is_leaf_issuer = [&](const ParsedCert& cand) -> bool
+    {
+        return HasUsableKey(cand) && IsUsableIssuer(cand, 0) && WithinValidity(cand, now_unix) &&
+               DnEquals(leaf.issuer_dn, leaf.issuer_dn_len, cand.subject_dn, cand.subject_dn_len) &&
+               IssuerSigns(leaf, cand);
+    };
+
+    // 1. Search supplied intermediate chain for the leaf's ACTUAL cryptographic issuer
+    // (proving IssuerSigns(leaf, cand) prevents an untrusted same-DN spoof cert from
+    // vouching for a forged OCSP Good response, and returning immediately ensures
+    // Revoked never falls through to another candidate).
+    if (chain_ders != nullptr && chain_lens != nullptr)
+    {
+        const u32 count = chain_count > kMaxChainCerts ? kMaxChainCerts : chain_count;
+        for (u32 i = 0; i < count; ++i)
+        {
+            ParsedCert cand{};
+            if (ParseOne(chain_ders[i], chain_lens[i], &cand) && is_leaf_issuer(cand))
+            {
+                return VerifyOcspResponse(leaf_der, leaf_len, chain_ders[i], chain_lens[i], ocsp_der, ocsp_len,
+                                          now_unix) == RevocationStatus::Good;
+            }
+        }
+    }
+
+    // 2. Check explicit trust anchor if supplied.
+    if (explicit_anchor_der != nullptr && explicit_anchor_len > 0)
+    {
+        ParsedCert cand{};
+        if (ParseOne(explicit_anchor_der, explicit_anchor_len, &cand) && is_leaf_issuer(cand))
+        {
+            return VerifyOcspResponse(leaf_der, leaf_len, explicit_anchor_der, explicit_anchor_len, ocsp_der, ocsp_len,
+                                      now_unix) == RevocationStatus::Good;
+        }
+        return false;
+    }
+
+    // 3. Check embedded trust store for leaf's cryptographic issuer.
+    for (const TrustAnchor& anchor : kTrustStore)
+    {
+        ParsedCert cand{};
+        if (ParseOne(anchor.der, anchor.der_len, &cand) && is_leaf_issuer(cand))
+        {
+            return VerifyOcspResponse(leaf_der, leaf_len, anchor.der, anchor.der_len, ocsp_der, ocsp_len, now_unix) ==
+                   RevocationStatus::Good;
+        }
+    }
+    return false;
+}
+
+namespace
+{
 
 // Validate the embedded real roots at load time. For each non-fixture
 // anchor: parse it (subject CN, SPKI, validity window), confirm it carries

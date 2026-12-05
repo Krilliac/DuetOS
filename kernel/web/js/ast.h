@@ -124,9 +124,13 @@ struct AstNode
     AstNode** kids;
     u32 kidCount;
 
-    // object literal: parallel key arrays alongside kids[] = values
+    // object literal: parallel key arrays alongside kids[] = values.
+    // When keyExprs && keyExprs[i] != nullptr, the key is a computed
+    // property expression `[expr]` evaluated at runtime (supporting
+    // Symbol keys such as `[Symbol.toPrimitive]`).
     const char** keys;
     u32* keyLens;
+    AstNode** keyExprs;
 
     // VarDecl flavour: 0 var, 1 let, 2 const
     u8 declKind;

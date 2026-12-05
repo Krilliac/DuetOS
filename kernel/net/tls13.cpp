@@ -7,6 +7,7 @@
 #include "crypto/hmac.h"
 #include "crypto/sha256.h"
 #include "crypto/sha384.h"
+#include "crypto/sha512.h"
 #include "crypto/wipe.h"
 #include "crypto/x25519.h"
 #include "crypto/x509.h"
@@ -43,22 +44,16 @@ inline void Wipe(void* p, u64 n)
     crypto::VolatileZero(p, n);
 }
 
-// Constant-time equality: no early exit, so the compare time does not
-// depend on where the first mismatching byte is.
+// Constant-time equality: no early exit, volatile barrier prevents optimizer
+// short-circuiting.
 bool CtEqual(const u8* a, const u8* b, u32 n)
 {
-    u8 diff = 0;
-    for (u32 i = 0; i < n; ++i)
-        diff = static_cast<u8>(diff | (a[i] ^ b[i]));
-    return diff == 0;
+    return crypto::ConstTimeEqual(a, b, n);
 }
 
 bool IsAllZero(const u8* p, u32 n)
 {
-    u8 acc = 0;
-    for (u32 i = 0; i < n; ++i)
-        acc = static_cast<u8>(acc | p[i]);
-    return acc == 0;
+    return crypto::ConstTimeIsZero(p, n);
 }
 
 // SHA-256("") — the Transcript-Hash of an empty message list.
@@ -296,18 +291,61 @@ bool Tls13DeriveResumptionPsk(const u8 resumption_master_secret[kTls13HashBytes]
 bool Tls13ComputeResumptionBinder(const u8 psk[kTls13HashBytes], const u8 trunc_hash[kTls13HashBytes],
                                   u8 out_binder[kTls13HashBytes])
 {
+    return Tls13ComputePskBinder(psk, /*is_external_psk=*/false, trunc_hash, out_binder);
+}
+
+void Tls13EarlySecretsWipe(Tls13EarlySecrets* s)
+{
+    if (s != nullptr)
+        Wipe(s, sizeof(*s));
+}
+
+bool Tls13DeriveEarlyDataSecrets(const u8 psk[kTls13HashBytes], bool is_external_psk,
+                                 const u8 client_hello_hash[kTls13HashBytes], Tls13EarlySecrets* out)
+{
+    if (psk == nullptr || client_hello_hash == nullptr || out == nullptr)
+        return false;
+    Tls13EarlySecretsWipe(out);
+    u8 empty[kTls13HashBytes];
+    EmptyHash(empty);
+    Tls13DeriveEarlySecretEx(psk, out->early_secret);
+    const char* binder_label = is_external_psk ? "ext binder" : "res binder";
+    const bool ok =
+        Tls13DeriveSecret(out->early_secret, binder_label, empty, out->binder_key) &&
+        Tls13DeriveSecret(out->early_secret, "c e traffic", client_hello_hash, out->client_early_traffic_secret) &&
+        Tls13DeriveSecret(out->early_secret, "e exp master", client_hello_hash, out->early_exporter_master_secret);
+    if (!ok)
+        Tls13EarlySecretsWipe(out);
+    return ok;
+}
+
+bool Tls13ComputePskBinder(const u8 psk[kTls13HashBytes], bool is_external_psk, const u8 trunc_hash[kTls13HashBytes],
+                           u8 out_binder[kTls13HashBytes])
+{
     if (psk == nullptr || trunc_hash == nullptr || out_binder == nullptr)
         return false;
     u8 early[kTls13HashBytes];
     u8 empty[kTls13HashBytes];
     u8 binder_key[kTls13HashBytes];
+    crypto::ScopeWipe wipe_early{early, sizeof(early)};
+    crypto::ScopeWipe wipe_bk{binder_key, sizeof(binder_key)};
     Tls13DeriveEarlySecretEx(psk, early);
     EmptyHash(empty);
-    const bool ok = Tls13DeriveSecret(early, "res binder", empty, binder_key) &&
-                    Tls13FinishedVerifyData(binder_key, trunc_hash, out_binder);
-    Wipe(early, sizeof(early));
-    Wipe(binder_key, sizeof(binder_key));
-    return ok;
+    const char* binder_label = is_external_psk ? "ext binder" : "res binder";
+    return Tls13DeriveSecret(early, binder_label, empty, binder_key) &&
+           Tls13FinishedVerifyData(binder_key, trunc_hash, out_binder);
+}
+
+bool Tls13VerifyPskBinder(const u8 psk[kTls13HashBytes], bool is_external_psk, const u8 trunc_hash[kTls13HashBytes],
+                          const u8* binder, u32 binder_len)
+{
+    if (binder == nullptr || binder_len != kTls13HashBytes)
+        return false;
+    u8 expected[kTls13HashBytes];
+    crypto::ScopeWipe wipe_exp{expected, sizeof(expected)};
+    if (!Tls13ComputePskBinder(psk, is_external_psk, trunc_hash, expected))
+        return false;
+    return CtEqual(expected, binder, kTls13HashBytes);
 }
 
 bool Tls13DeriveApplicationSecrets(Tls13KeySchedule* ks, const u8 handshake_hash[kTls13HashBytes])
@@ -501,6 +539,7 @@ namespace asn1 = crypto::asn1;
 constexpr u8 kOidEcPublicKey[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01};
 constexpr u8 kOidPrime256v1[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07};
 constexpr u8 kOidSecp384r1[] = {0x2B, 0x81, 0x04, 0x00, 0x22};
+constexpr u8 kOidSecp521r1[] = {0x2B, 0x81, 0x04, 0x00, 0x23};
 
 // Read the next TLV child of the constructed region [base, base+total) at
 // `*off`, advancing `*off` past it.
@@ -616,6 +655,11 @@ bool Tls13ParseLeafKey(const u8* leaf_der, u32 leaf_len, Tls13LeafKey* out)
             cid = ec::CurveId::P384;
             ktype = LeafKeyType::EcP384;
         }
+        else if (asn1::OidEquals(curve_oid, kOidSecp521r1, sizeof(kOidSecp521r1)))
+        {
+            cid = ec::CurveId::P521;
+            ktype = LeafKeyType::EcP521;
+        }
         else
         {
             return false;
@@ -635,13 +679,13 @@ bool Tls13ParseLeafKey(const u8* leaf_der, u32 leaf_len, Tls13LeafKey* out)
     return false;
 }
 
-bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
-                          const u8 transcript_hash[kTls13HashBytes])
+bool Tls13VerifySignatureEx(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
+                            const u8 transcript_hash[kTls13HashBytes], bool server)
 {
     if (sig == nullptr || sig_len == 0 || transcript_hash == nullptr)
         return false;
     u8 content[kTls13CertVerifyContentBytes];
-    Tls13CertVerifyContent(transcript_hash, /*server=*/true, content);
+    Tls13CertVerifyContent(transcript_hash, server, content);
 
     if (sig_alg == kSigRsaPssRsaeSha256)
     {
@@ -651,10 +695,22 @@ bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u
         crypto::Sha256Hash(content, sizeof(content), digest);
         return crypto::RsaPssSha256Verify(key.rsa, sig, sig_len, digest, sizeof(digest));
     }
-    if (sig_alg == kSigEcdsaSecp256r1Sha256 || sig_alg == kSigEcdsaSecp384r1Sha384)
+    if (sig_alg == kSigEcdsaSecp256r1Sha256 || sig_alg == kSigEcdsaSecp384r1Sha384 ||
+        sig_alg == kSigEcdsaSecp521r1Sha512)
     {
-        const bool is_p384 = (sig_alg == kSigEcdsaSecp384r1Sha384);
-        if (key.type != (is_p384 ? LeafKeyType::EcP384 : LeafKeyType::EcP256))
+        ec::CurveId cid = ec::CurveId::P256;
+        LeafKeyType expected_key = LeafKeyType::EcP256;
+        if (sig_alg == kSigEcdsaSecp384r1Sha384)
+        {
+            cid = ec::CurveId::P384;
+            expected_key = LeafKeyType::EcP384;
+        }
+        else if (sig_alg == kSigEcdsaSecp521r1Sha512)
+        {
+            cid = ec::CurveId::P521;
+            expected_key = LeafKeyType::EcP521;
+        }
+        if (key.type != expected_key)
             return false;
         // ECDSA-Sig-Value ::= SEQUENCE { r INTEGER, s INTEGER }
         asn1::Element seq{};
@@ -673,9 +729,15 @@ bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u
         if (!UnsignedIntegerBytes(re, &r, &r_len) || !UnsignedIntegerBytes(se, &s, &s_len))
             return false;
         ec::Curve curve{};
-        if (!ec::GetCurve(is_p384 ? ec::CurveId::P384 : ec::CurveId::P256, &curve))
+        if (!ec::GetCurve(cid, &curve))
             return false;
-        if (is_p384)
+        if (cid == ec::CurveId::P521)
+        {
+            u8 digest64[crypto::kSha512DigestBytes];
+            crypto::Sha512Hash(content, sizeof(content), digest64);
+            return ec::EcdsaVerify(curve, key.ec, digest64, sizeof(digest64), r, r_len, s, s_len);
+        }
+        if (cid == ec::CurveId::P384)
         {
             u8 digest48[crypto::kSha384DigestBytes];
             crypto::Sha384Hash(content, sizeof(content), digest48);
@@ -686,6 +748,12 @@ bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u
         return ec::EcdsaVerify(curve, key.ec, digest32, sizeof(digest32), r, r_len, s, s_len);
     }
     return false; // unsupported / forbidden scheme (incl. rsa_pkcs1, which TLS 1.3 forbids here)
+}
+
+bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
+                          const u8 transcript_hash[kTls13HashBytes])
+{
+    return Tls13VerifySignatureEx(key, sig_alg, sig, sig_len, transcript_hash, /*server=*/true);
 }
 
 bool Tls13VerifyCertificateVerify(const u8* leaf_der, u32 leaf_len, u16 sig_alg, const u8* sig, u32 sig_len,
@@ -815,6 +883,45 @@ bool Tls13ParseCertificate(const u8* body, u32 len, Tls13Certificate* out)
         out->inter[i] = raw.inter[i];
         out->inter_len[i] = raw.inter_len[i];
     }
+    return true;
+}
+
+bool Tls13ParseCertificateWithOcsp(const u8* body, u32 len, bool allow_status_request, Tls13Certificate* out,
+                                   const u8** out_ocsp_der, u32* out_ocsp_len)
+{
+    if (out == nullptr || out_ocsp_der == nullptr || out_ocsp_len == nullptr)
+        return false;
+    DuetosTls13Certificate raw{};
+    const u8* ocsp_ptr = nullptr;
+    u32 ocsp_len = 0;
+    if (!duetos_tls13_parse_certificate_with_ocsp(body, len, allow_status_request, &raw, &ocsp_ptr, &ocsp_len))
+        return false;
+    out->leaf = raw.leaf;
+    out->leaf_len = raw.leaf_len;
+    out->inter_count = raw.inter_count > kTls13MaxIntermediates ? kTls13MaxIntermediates : raw.inter_count;
+    for (u32 i = 0; i < out->inter_count; ++i)
+    {
+        out->inter[i] = raw.inter[i];
+        out->inter_len[i] = raw.inter_len[i];
+    }
+    *out_ocsp_der = ocsp_ptr;
+    *out_ocsp_len = ocsp_len;
+    return true;
+}
+
+bool Tls13ParseCertificateRequest(const u8* body, u32 len, Tls13CertificateRequest* out)
+{
+    if (out == nullptr)
+        return false;
+    DuetosTls13CertRequest raw{};
+    if (!duetos_tls13_parse_certificate_request(body, len, &raw))
+        return false;
+    out->context = raw.context;
+    out->context_len = raw.context_len;
+    out->sig_alg_count =
+        raw.sig_alg_count > kTls13MaxCertReqSigAlgs ? static_cast<u8>(kTls13MaxCertReqSigAlgs) : raw.sig_alg_count;
+    for (u32 i = 0; i < kTls13MaxCertReqSigAlgs; ++i)
+        out->sig_algs[i] = i < out->sig_alg_count ? raw.sig_algs[i] : 0;
     return true;
 }
 
@@ -1007,6 +1114,477 @@ u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* 
                                    nullptr, 0, nullptr, dst, cap);
 }
 
+u32 Tls13BuildClientHello0Rtt(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname,
+                              bool offer_status_request, bool offer_early_data, const Tls13ResumptionTicket* ticket,
+                              bool is_external_psk, u32 ticket_age_ms, u8* dst, u32 cap, Tls13EarlySecrets* out_early,
+                              Tls13TrafficKeys* out_early_keys)
+{
+    if (client_random == nullptr || x25519_public == nullptr || dst == nullptr)
+        return 0;
+    if (session_id_len != 0 && (session_id == nullptr || session_id_len > kTls13MaxSessionIdBytes))
+        return 0;
+    const bool offer_psk = (ticket != nullptr && ticket->valid);
+    if (offer_early_data && !offer_psk)
+        return 0; // RFC 8446 §4.2.10: early_data requires pre_shared_key
+    if (offer_psk && (ticket->ticket_len == 0 || ticket->ticket_len > kTls13MaxTicketBytes))
+        return 0;
+    u32 host_len = 0;
+    if (hostname != nullptr)
+    {
+        while (hostname[host_len] != '\0')
+        {
+            if (++host_len > 255)
+                return 0;
+        }
+    }
+
+    Writer w{dst, cap, 0, true};
+    w.U8(kHandshakeClientHello);
+    const u32 len_at = w.off;
+    w.U8(0);
+    w.U8(0);
+    w.U8(0);
+    const u32 body_start = w.off;
+
+    w.U16(kVersionTls12);
+    w.Bytes(client_random, kClientRandomBytes);
+    w.U8(static_cast<u8>(session_id_len));
+    if (session_id_len > 0)
+        w.Bytes(session_id, session_id_len);
+    w.U16(2); // TLS_AES_128_GCM_SHA256
+    w.U16(kCipherTlsAes128GcmSha256);
+    w.U8(1);
+    w.U8(0);
+
+    const u32 ext_len_at = w.off;
+    w.U16(0);
+    const u32 ext_start = w.off;
+
+    if (host_len > 0)
+    {
+        w.U16(0x0000);
+        w.U16(static_cast<u16>(2 + 1 + 2 + host_len));
+        w.U16(static_cast<u16>(1 + 2 + host_len));
+        w.U8(0);
+        w.U16(static_cast<u16>(host_len));
+        w.Bytes(reinterpret_cast<const u8*>(hostname), host_len);
+    }
+    if (offer_status_request)
+    {
+        // RFC 6066 §8 status_request (0x0005): ocsp(1), empty responder_id_list, empty request_extensions.
+        w.U16(kExtStatusRequest);
+        w.U16(5);
+        w.U8(1);
+        w.U16(0);
+        w.U16(0);
+    }
+    w.U16(0x000A); // supported_groups = { x25519 }
+    w.U16(4);
+    w.U16(2);
+    w.U16(kGroupX25519);
+    w.U16(0x000D); // signature_algorithms (incl. P-521)
+    w.U16(10);
+    w.U16(8);
+    w.U16(kSigRsaPssRsaeSha256);
+    w.U16(kSigEcdsaSecp256r1Sha256);
+    w.U16(kSigEcdsaSecp384r1Sha384);
+    w.U16(kSigEcdsaSecp521r1Sha512);
+    w.U16(0x002B); // supported_versions = { 1.3 }
+    w.U16(3);
+    w.U8(2);
+    w.U16(kVersionTls13);
+    w.U16(0x0033); // key_share: x25519
+    w.U16(2 + 2 + 2 + kTls13X25519Bytes);
+    w.U16(2 + 2 + kTls13X25519Bytes);
+    w.U16(kGroupX25519);
+    w.U16(kTls13X25519Bytes);
+    w.Bytes(x25519_public, kTls13X25519Bytes);
+    if (offer_early_data)
+    {
+        // RFC 8446 §4.2.10 early_data (0x002A): empty body in ClientHello.
+        w.U16(kExtEarlyData);
+        w.U16(0);
+    }
+
+    constexpr u32 kBindersWireBytes = 2u + 1u + kTls13HashBytes;
+    if (offer_psk)
+    {
+        w.U16(kExtPskKeyExchangeModes);
+        w.U16(2);
+        w.U8(1);
+        w.U8(1); // psk_dhe_ke
+
+        const u16 identities_len = static_cast<u16>(2u + ticket->ticket_len + 4u);
+        const u16 binders_len = static_cast<u16>(1u + kTls13HashBytes);
+        const u16 ext_data_len = static_cast<u16>(2u + identities_len + 2u + binders_len);
+        const u32 obfuscated_age = is_external_psk ? 0u : static_cast<u32>(ticket_age_ms + ticket->ticket_age_add);
+
+        w.U16(kExtPreSharedKey);
+        w.U16(ext_data_len);
+        w.U16(identities_len);
+        w.U16(ticket->ticket_len);
+        w.Bytes(ticket->ticket, ticket->ticket_len);
+        w.U32(obfuscated_age);
+        w.U16(binders_len);
+        w.U8(static_cast<u8>(kTls13HashBytes));
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            w.U8(0);
+    }
+
+    if (!w.ok || (w.off - ext_start) > 0xFFFFu || (w.off - body_start) > 0xFFFFFFu)
+    {
+        Wipe(dst, w.off);
+        return 0;
+    }
+    w.Patch16(ext_len_at, w.off - ext_start);
+    const u32 body_len = w.off - body_start;
+    dst[len_at] = static_cast<u8>((body_len >> 16) & 0xFF);
+    dst[len_at + 1] = static_cast<u8>((body_len >> 8) & 0xFF);
+    dst[len_at + 2] = static_cast<u8>(body_len & 0xFF);
+    if (!w.ok)
+    {
+        Wipe(dst, w.off);
+        return 0;
+    }
+
+    if (offer_psk)
+    {
+        if (w.off <= kBindersWireBytes)
+        {
+            Wipe(dst, w.off);
+            return 0;
+        }
+        u8 trunc_hash[kTls13HashBytes];
+        crypto::Sha256Hash(dst, w.off - kBindersWireBytes, trunc_hash);
+        u8 binder[kTls13HashBytes];
+        crypto::ScopeWipe wipe_trunc{trunc_hash, sizeof(trunc_hash)};
+        crypto::ScopeWipe wipe_binder{binder, sizeof(binder)};
+        if (!Tls13ComputePskBinder(ticket->psk, is_external_psk, trunc_hash, binder))
+        {
+            Wipe(dst, w.off);
+            return 0;
+        }
+        CopyBytes13(dst + w.off - kTls13HashBytes, binder, kTls13HashBytes);
+
+        if (out_early != nullptr || out_early_keys != nullptr)
+        {
+            u8 ch_hash[kTls13HashBytes];
+            crypto::Sha256Hash(dst, w.off, ch_hash);
+            Tls13EarlySecrets es{};
+            crypto::ScopeWipe wipe_es{&es, sizeof(es)};
+            if (!Tls13DeriveEarlyDataSecrets(ticket->psk, is_external_psk, ch_hash, &es))
+            {
+                Wipe(dst, w.off);
+                return 0;
+            }
+            if (out_early_keys != nullptr && !Tls13DeriveTrafficKeys(es.client_early_traffic_secret, out_early_keys))
+            {
+                Wipe(dst, w.off);
+                return 0;
+            }
+            if (out_early != nullptr)
+                *out_early = es;
+        }
+    }
+    return w.off;
+}
+
+bool Tls13ParseClientPreSharedKey(const u8* ch_msg, u32 ch_len, Tls13OfferedPsk* out)
+{
+    if (ch_msg == nullptr || out == nullptr || ch_len < 4 + 2 + 32 + 1)
+        return false;
+    if (ch_msg[0] != kHandshakeClientHello)
+        return false;
+    const u32 body_len = LoadU24(ch_msg + 1);
+    if (4u + body_len != ch_len)
+        return false;
+
+    u32 off = 4 + 2 + 32; // skip hdr, legacy_version, random
+    const u32 sid_len = ch_msg[off++];
+    if (sid_len > ch_len - off)
+        return false;
+    off += sid_len;
+    if (ch_len - off < 2)
+        return false;
+    const u32 cs_len = LoadU16(ch_msg + off);
+    off += 2;
+    if (cs_len < 2 || (cs_len & 1u) != 0 || cs_len > ch_len - off)
+        return false;
+    off += cs_len;
+    if (ch_len - off < 1)
+        return false;
+    const u32 comp_len = ch_msg[off++];
+    if (comp_len == 0 || comp_len > ch_len - off)
+        return false;
+    off += comp_len;
+    if (ch_len - off < 2)
+        return false;
+    const u32 ext_len = LoadU16(ch_msg + off);
+    off += 2;
+    if (ext_len != ch_len - off)
+        return false;
+
+    Tls13OfferedPsk res{};
+    bool saw_psk = false;
+    while (off < ch_len)
+    {
+        if (ch_len - off < 4)
+            return false;
+        const u16 ty = LoadU16(ch_msg + off);
+        const u32 elen = LoadU16(ch_msg + off + 2);
+        off += 4;
+        if (elen > ch_len - off)
+            return false;
+        const u32 ext_body = off;
+        const u32 ext_end = off + elen;
+        off = ext_end;
+
+        if (ty == kExtStatusRequest)
+        {
+            res.has_status_request = true;
+        }
+        else if (ty == kExtEarlyData)
+        {
+            if (elen != 0)
+                return false;
+            res.has_early_data = true;
+        }
+        else if (ty == kExtPreSharedKey)
+        {
+            // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in ClientHello.
+            if (ext_end != ch_len)
+                return false;
+            u32 p = ext_body;
+            if (ext_end - p < 2)
+                return false;
+            const u32 ids_len = LoadU16(ch_msg + p);
+            p += 2;
+            if (ids_len < 7 || ids_len > ext_end - p)
+                return false;
+            const u32 ids_end = p + ids_len;
+            u32 num_ids = 0;
+            while (p < ids_end)
+            {
+                if (ids_end - p < 2)
+                    return false;
+                const u16 id_len = LoadU16(ch_msg + p);
+                p += 2;
+                if (id_len == 0 || static_cast<u32>(id_len) + 4u > ids_end - p)
+                    return false;
+                const u8* id_ptr = ch_msg + p;
+                p += id_len;
+                const u32 age = (static_cast<u32>(ch_msg[p]) << 24) | (static_cast<u32>(ch_msg[p + 1]) << 16) |
+                                (static_cast<u32>(ch_msg[p + 2]) << 8) | static_cast<u32>(ch_msg[p + 3]);
+                p += 4;
+                if (num_ids == 0)
+                {
+                    res.identity = id_ptr;
+                    res.identity_len = id_len;
+                    res.obfuscated_ticket_age = age;
+                }
+                ++num_ids;
+            }
+            if (num_ids == 0)
+                return false;
+
+            res.truncated_ch_len = p;
+            if (ext_end - p < 2)
+                return false;
+            const u32 binders_len = LoadU16(ch_msg + p);
+            p += 2;
+            if (binders_len < 33 || binders_len != ext_end - p)
+                return false;
+            u32 num_binders = 0;
+            while (p < ext_end)
+            {
+                const u8 b_len = ch_msg[p++];
+                if (b_len < kTls13HashBytes || b_len > ext_end - p)
+                    return false;
+                if (num_binders == 0)
+                {
+                    res.binder = ch_msg + p;
+                    res.binder_len = b_len;
+                }
+                p += b_len;
+                ++num_binders;
+            }
+            if (num_binders != num_ids)
+                return false;
+            saw_psk = true;
+        }
+    }
+    if (!saw_psk)
+        return false;
+    *out = res;
+    return true;
+}
+
+u32 Tls13BuildEndOfEarlyData(u8 dst[4])
+{
+    if (dst == nullptr)
+        return 0;
+    dst[0] = kHandshakeEndOfEarlyData;
+    dst[1] = 0;
+    dst[2] = 0;
+    dst[3] = 0;
+    return 4;
+}
+
+u32 Tls13BuildClientCertificate(const u8* request_context, u8 context_len, const u8* cert_der, u32 cert_len,
+                                const u8* const* chain_ders, const u32* chain_lens, u32 chain_count, u8* dst, u32 cap)
+{
+    if (dst == nullptr)
+        return 0;
+    if (context_len > 0 && request_context == nullptr)
+        return 0;
+    const bool has_leaf = (cert_der != nullptr && cert_len > 0);
+    if (!has_leaf && chain_count > 0)
+        return 0;
+    if (chain_count > kTls13MaxIntermediates)
+        return 0;
+    if (chain_count > 0 && (chain_ders == nullptr || chain_lens == nullptr))
+        return 0;
+
+    u32 list_len = 0;
+    if (has_leaf)
+    {
+        if (cert_len > 0xFFFFFFu)
+            return 0;
+        list_len = 3u + cert_len + 2u; // cert_data<1..2^24-1> + empty extensions(2)
+        for (u32 i = 0; i < chain_count; ++i)
+        {
+            if (chain_ders[i] == nullptr || chain_lens[i] == 0 || chain_lens[i] > 0xFFFFFFu)
+                return 0;
+            if (list_len > 0xFFFFFFu - (3u + chain_lens[i] + 2u))
+                return 0;
+            list_len += 3u + chain_lens[i] + 2u;
+        }
+    }
+
+    const u32 body_len = 1u + static_cast<u32>(context_len) + 3u + list_len;
+    const u32 total = 4u + body_len;
+    if (body_len > 0xFFFFFFu || total > cap)
+        return 0;
+
+    Writer w{dst, cap, 0, true};
+    w.U8(kHandshakeCertificate);
+    w.U8(static_cast<u8>((body_len >> 16) & 0xFF));
+    w.U8(static_cast<u8>((body_len >> 8) & 0xFF));
+    w.U8(static_cast<u8>(body_len & 0xFF));
+    w.U8(context_len);
+    if (context_len > 0)
+        w.Bytes(request_context, context_len);
+    w.U8(static_cast<u8>((list_len >> 16) & 0xFF));
+    w.U8(static_cast<u8>((list_len >> 8) & 0xFF));
+    w.U8(static_cast<u8>(list_len & 0xFF));
+    if (has_leaf)
+    {
+        w.U8(static_cast<u8>((cert_len >> 16) & 0xFF));
+        w.U8(static_cast<u8>((cert_len >> 8) & 0xFF));
+        w.U8(static_cast<u8>(cert_len & 0xFF));
+        w.Bytes(cert_der, cert_len);
+        w.U16(0); // extensions = {}
+        for (u32 i = 0; i < chain_count; ++i)
+        {
+            const u32 cl = chain_lens[i];
+            w.U8(static_cast<u8>((cl >> 16) & 0xFF));
+            w.U8(static_cast<u8>((cl >> 8) & 0xFF));
+            w.U8(static_cast<u8>(cl & 0xFF));
+            w.Bytes(chain_ders[i], cl);
+            w.U16(0);
+        }
+    }
+    return w.ok ? w.off : 0;
+}
+
+u32 Tls13BuildClientCertVerify(u16 sig_alg, const u8* sig, u32 sig_len, u8* dst, u32 cap)
+{
+    if (sig == nullptr || sig_len == 0 || sig_len > 0xFFFFu || dst == nullptr)
+        return 0;
+    const u32 body_len = 4u + sig_len;
+    const u32 total = 4u + body_len;
+    if (total > cap)
+        return 0;
+    Writer w{dst, cap, 0, true};
+    w.U8(kHandshakeCertificateVerify);
+    w.U8(static_cast<u8>((body_len >> 16) & 0xFF));
+    w.U8(static_cast<u8>((body_len >> 8) & 0xFF));
+    w.U8(static_cast<u8>(body_len & 0xFF));
+    w.U16(sig_alg);
+    w.U16(static_cast<u16>(sig_len));
+    w.Bytes(sig, sig_len);
+    return w.ok ? w.off : 0;
+}
+
+// ---------------------------------------------------------------------------
+// 0-RTT anti-replay single-use ticket filter
+// ---------------------------------------------------------------------------
+
+void Tls13ReplayFilterInit(Tls13ReplayFilter* f)
+{
+    if (f != nullptr)
+        Wipe(f, sizeof(*f));
+}
+
+void Tls13ReplayFilterWipe(Tls13ReplayFilter* f)
+{
+    if (f != nullptr)
+        Wipe(f, sizeof(*f));
+}
+
+bool Tls13ReplayFilterCheckAndRecord(Tls13ReplayFilter* f, const u8* ticket, u32 ticket_len, const u8* binder,
+                                     u32 binder_len, u64 now_tick, u64 window_ticks)
+{
+    if (f == nullptr || ticket == nullptr || ticket_len == 0 || binder == nullptr || binder_len == 0 ||
+        window_ticks == 0)
+        return false;
+
+    crypto::Sha256Ctx h{};
+    crypto::Sha256Init(h);
+    static constexpr u8 kDomain[] = {'d', 'u', 'e', 't', 'o', 's', '-', '0', 'r', 't', 't'};
+    crypto::Sha256Update(h, kDomain, sizeof(kDomain));
+    const u8 tl[4] = {static_cast<u8>((ticket_len >> 24) & 0xFF), static_cast<u8>((ticket_len >> 16) & 0xFF),
+                      static_cast<u8>((ticket_len >> 8) & 0xFF), static_cast<u8>(ticket_len & 0xFF)};
+    crypto::Sha256Update(h, tl, 4);
+    crypto::Sha256Update(h, ticket, ticket_len);
+    const u8 bl[4] = {static_cast<u8>((binder_len >> 24) & 0xFF), static_cast<u8>((binder_len >> 16) & 0xFF),
+                      static_cast<u8>((binder_len >> 8) & 0xFF), static_cast<u8>(binder_len & 0xFF)};
+    crypto::Sha256Update(h, bl, 4);
+    crypto::Sha256Update(h, binder, binder_len);
+    u8 fp[kTls13HashBytes];
+    crypto::ScopeWipe wipe_fp{fp, sizeof(fp)};
+    crypto::Sha256Final(h, fp);
+
+    // Reclaim expired slots and scan ALL active slots in constant-time for a replay.
+    bool seen = false;
+    u32 free_idx = kTls13ReplaySlots;
+    for (u32 i = 0; i < kTls13ReplaySlots; ++i)
+    {
+        if (f->slots[i].used && now_tick >= f->slots[i].expires_tick)
+        {
+            Wipe(&f->slots[i], sizeof(f->slots[i]));
+        }
+        if (f->slots[i].used)
+        {
+            if (CtEqual(f->slots[i].fingerprint, fp, kTls13HashBytes))
+                seen = true;
+        }
+        else if (free_idx == kTls13ReplaySlots)
+        {
+            free_idx = i;
+        }
+    }
+    if (seen || free_idx == kTls13ReplaySlots)
+        return false; // Replay detected or active filter full -> fail closed.
+
+    CopyBytes13(f->slots[free_idx].fingerprint, fp, kTls13HashBytes);
+    const u64 max_u64 = ~static_cast<u64>(0);
+    f->slots[free_idx].expires_tick = (window_ticks > max_u64 - now_tick) ? max_u64 : (now_tick + window_ticks);
+    f->slots[free_idx].used = true;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Client state machine
 // ---------------------------------------------------------------------------
@@ -1026,10 +1604,14 @@ Tls13Result Fail(Tls13Client* c, const char* why)
     Tls13ResumptionTicketWipe(&c->psk_ticket);
     Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
     c->hrr_cookie_len = 0;
+    Wipe(c->cert_req_context, sizeof(c->cert_req_context));
+    c->cert_req_context_len = 0;
+    c->cert_req_sig_alg_count = 0;
     return Tls13Result::Failed;
 }
 
 u32 ComputeAllowedEeMask(const u8* ch_msg, u32 ch_len);
+bool ClientHelloOfferedStatusRequest(const u8* ch_msg, u32 ch_len);
 
 // Plaintext ServerHello or HelloRetryRequest record.
 Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32 cap, u32* out_len)
@@ -1169,7 +1751,8 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32
 }
 
 // Server Finished verified: derive the application keys, answer with the
-// client Finished, and switch to application traffic.
+// optional client Certificate (+ CertificateVerify) and client Finished, and
+// switch to application traffic.
 Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, const u8 hash_before[kTls13HashBytes],
                                  u8* out, u32 cap, u32* out_len)
 {
@@ -1178,18 +1761,116 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
     TranscriptUpdate(&c->transcript, msg, msg_len);
     u8 hash_sf[kTls13HashBytes];
     TranscriptSnapshot(&c->transcript, hash_sf);
+    // RFC 8446 §7.1: application traffic secrets ALWAYS derive from CH..server Finished.
     if (!Tls13DeriveApplicationSecrets(&c->ks, hash_sf))
         return Fail(c, "application secret derivation failed");
 
-    // Client Finished (no client certificate): verify_data over CH..server Finished.
+    u32 off = 0;
+    if (c->session_id_len > 0 && !c->client_ccs_sent) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
+    {
+        if (cap < 6)
+            return Fail(c, "output buffer too small");
+        static constexpr u8 kCcs[6] = {kContentChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
+        CopyBytes13(out, kCcs, 6);
+        off = 6;
+    }
+
+    constexpr u32 kRecordOverhead = 5u + 1u + kTls13TagBytes;
+    if (c->cert_req_seen)
+    {
+        bool send_cert = false;
+        if (c->client_auth.cert_der != nullptr && c->client_auth.cert_len > 0 && c->client_auth.sign_fn != nullptr)
+        {
+            for (u32 i = 0; i < c->cert_req_sig_alg_count; ++i)
+            {
+                if (c->cert_req_sig_algs[i] == c->client_auth.sig_alg)
+                {
+                    send_cert = true;
+                    break;
+                }
+            }
+        }
+        if (cap - off <= kRecordOverhead)
+        {
+            Wipe(out, off);
+            return Fail(c, "output buffer too small for client Certificate");
+        }
+        const u32 max_pt = cap - off - kRecordOverhead;
+        const u32 cert_msg_len = Tls13BuildClientCertificate(
+            c->cert_req_context, c->cert_req_context_len, send_cert ? c->client_auth.cert_der : nullptr,
+            send_cert ? c->client_auth.cert_len : 0, send_cert ? c->client_auth.chain_ders : nullptr,
+            send_cert ? c->client_auth.chain_lens : nullptr, send_cert ? c->client_auth.chain_count : 0, out + off + 5,
+            max_pt);
+        if (cert_msg_len == 0 || cert_msg_len > kTls13MaxPlaintext)
+        {
+            Wipe(out, off);
+            return Fail(c, "client Certificate build failed");
+        }
+        TranscriptUpdate(&c->transcript, out + off + 5, cert_msg_len);
+        const u32 cert_rec =
+            Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cert_msg_len, out + off, cap - off);
+        if (cert_rec == 0)
+        {
+            Wipe(out, off);
+            return Fail(c, "client Certificate encrypt failed");
+        }
+        off += cert_rec;
+
+        if (send_cert)
+        {
+            u8 hash_cc[kTls13HashBytes];
+            u8 cv_content[kTls13CertVerifyContentBytes];
+            u8 sig[512];
+            u32 sig_len = 0;
+            crypto::ScopeWipe wipe_cc{hash_cc, sizeof(hash_cc)};
+            crypto::ScopeWipe wipe_cvc{cv_content, sizeof(cv_content)};
+            crypto::ScopeWipe wipe_sig{sig, sizeof(sig)};
+            TranscriptSnapshot(&c->transcript, hash_cc);
+            Tls13CertVerifyContent(hash_cc, /*server=*/false, cv_content);
+            if (!c->client_auth.sign_fn(c->client_auth.sig_alg, cv_content, sizeof(cv_content), sig, sizeof(sig),
+                                        &sig_len, c->client_auth.sign_ctx) ||
+                sig_len == 0 || sig_len > sizeof(sig))
+            {
+                Wipe(out, off);
+                return Fail(c, "client CertificateVerify sign failed");
+            }
+            if (cap - off <= kRecordOverhead)
+            {
+                Wipe(out, off);
+                return Fail(c, "output buffer too small for client CertificateVerify");
+            }
+            const u32 cv_msg_len = Tls13BuildClientCertVerify(c->client_auth.sig_alg, sig, sig_len, out + off + 5,
+                                                              cap - off - kRecordOverhead);
+            if (cv_msg_len == 0 || cv_msg_len > kTls13MaxPlaintext)
+            {
+                Wipe(out, off);
+                return Fail(c, "client CertificateVerify build failed");
+            }
+            TranscriptUpdate(&c->transcript, out + off + 5, cv_msg_len);
+            const u32 cv_rec =
+                Tls13EncryptRecord(&c->hs_write, kContentHandshake, out + off + 5, cv_msg_len, out + off, cap - off);
+            if (cv_rec == 0)
+            {
+                Wipe(out, off);
+                return Fail(c, "client CertificateVerify encrypt failed");
+            }
+            off += cv_rec;
+            c->client_cert_sent = true;
+        }
+    }
+
+    // Client Finished: verify_data over CH..server Finished [..client Cert [..client CertVerify]].
+    u8 hash_before_cfin[kTls13HashBytes];
+    TranscriptSnapshot(&c->transcript, hash_before_cfin);
     u8 fin[4 + kTls13HashBytes];
     fin[0] = kHandshakeFinished;
     fin[1] = 0;
     fin[2] = 0;
     fin[3] = kTls13HashBytes;
-    if (!Tls13FinishedVerifyData(c->ks.client_handshake_traffic_secret, hash_sf, fin + 4))
+    if (!Tls13FinishedVerifyData(c->ks.client_handshake_traffic_secret, hash_before_cfin, fin + 4))
     {
         Wipe(fin, sizeof(fin));
+        Wipe(out, off);
         return Fail(c, "client Finished derivation failed");
     }
 
@@ -1204,30 +1885,19 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
     {
         Wipe(fin, sizeof(fin));
         Wipe(res_master, sizeof(res_master));
+        Wipe(out, off);
         return Fail(c, "resumption master secret derivation failed");
     }
 
-    u32 off = 0;
-    if (c->session_id_len > 0 && !c->client_ccs_sent) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
-    {
-        if (cap < 6)
-        {
-            Wipe(fin, sizeof(fin));
-            Wipe(res_master, sizeof(res_master));
-            return Fail(c, "output buffer too small");
-        }
-        static constexpr u8 kCcs[6] = {kContentChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
-        CopyBytes13(out, kCcs, 6);
-        off = 6;
-    }
     const u32 rec = Tls13EncryptRecord(&c->hs_write, kContentHandshake, fin, sizeof(fin), out + off, cap - off);
     Wipe(fin, sizeof(fin));
     if (rec == 0)
     {
         Wipe(res_master, sizeof(res_master));
+        Wipe(out, off);
         return Fail(c, "client Finished encrypt failed");
     }
-    if (off > 0)
+    if (c->session_id_len > 0 && !c->client_ccs_sent)
         c->client_ccs_sent = true;
     off += rec;
 
@@ -1270,11 +1940,28 @@ Tls13Result HandleHandshakeMessage(Tls13Client* c, const u8* msg, u32 msg_len, u
     case Tls13State::WaitCertificate:
     {
         if (type == kHandshakeCertificateRequest)
-            return Fail(c, "client authentication unsupported");
+        {
+            if (c->cert_req_seen)
+                return Fail(c, "duplicate CertificateRequest");
+            Tls13CertificateRequest cr{};
+            if (!Tls13ParseCertificateRequest(body, body_len, &cr))
+                return Fail(c, "CertificateRequest parse failed");
+            c->cert_req_seen = true;
+            c->cert_req_context_len = cr.context_len;
+            if (cr.context_len > 0)
+                CopyBytes13(c->cert_req_context, cr.context, cr.context_len);
+            c->cert_req_sig_alg_count = cr.sig_alg_count;
+            for (u32 i = 0; i < cr.sig_alg_count; ++i)
+                c->cert_req_sig_algs[i] = cr.sig_algs[i];
+            TranscriptUpdate(&c->transcript, msg, msg_len);
+            return Tls13Result::NeedMore;
+        }
         if (type != kHandshakeCertificate)
             return Fail(c, "expected Certificate");
         Tls13Certificate cert{};
-        if (!Tls13ParseCertificate(body, body_len, &cert))
+        const u8* ocsp_der = nullptr;
+        u32 ocsp_len = 0;
+        if (!Tls13ParseCertificateWithOcsp(body, body_len, c->status_request_offered, &cert, &ocsp_der, &ocsp_len))
             return Fail(c, "Certificate parse failed");
         if (c->cert_verify == nullptr)
             return Fail(c, "no certificate verifier installed");
@@ -1284,6 +1971,19 @@ Tls13Result HandleHandshakeMessage(Tls13Client* c, const u8* msg, u32 msg_len, u
                             c->cert_verify_ctx))
             return Fail(c, "certificate verifier rejected chain");
         c->cert_verified = true;
+        if (ocsp_len > 0)
+        {
+            if (c->ocsp_verify == nullptr)
+                return Fail(c, "stapled OCSP received without verifier");
+            if (!c->ocsp_verify(ocsp_der, ocsp_len, cert.leaf, cert.leaf_len, inter, inter_len, cert.inter_count,
+                                c->ocsp_verify_ctx))
+                return Fail(c, "stapled OCSP verification failed");
+            c->ocsp_staple_verified = true;
+        }
+        else if (c->ocsp_staple_required)
+        {
+            return Fail(c, "required OCSP staple missing");
+        }
         if (!Tls13ParseLeafKey(cert.leaf, cert.leaf_len, &c->leaf))
             return Fail(c, "unsupported leaf public key");
         TranscriptUpdate(&c->transcript, msg, msg_len);
@@ -1407,8 +2107,53 @@ u32 ComputeAllowedEeMask(const u8* ch_msg, u32 ch_len)
             mask |= kTls13EeSupportedGroups;
         else if (ty == 0x001C)
             mask |= kTls13EeRecordSizeLimit;
+        else if (ty == kExtEarlyData)
+            mask |= kTls13EeEarlyData;
     }
     return mask;
+}
+
+bool ClientHelloOfferedStatusRequest(const u8* ch_msg, u32 ch_len)
+{
+    if (ch_msg == nullptr || ch_len < 4 + 2 + 32 + 1 || ch_msg[0] != kHandshakeClientHello)
+        return false;
+    u32 off = 4 + 2 + 32;
+    const u32 sid_len = ch_msg[off++];
+    if (sid_len > ch_len - off)
+        return false;
+    off += sid_len;
+    if (ch_len - off < 2)
+        return false;
+    const u32 cs_len = LoadU16(ch_msg + off);
+    off += 2;
+    if (cs_len > ch_len - off)
+        return false;
+    off += cs_len;
+    if (ch_len - off < 1)
+        return false;
+    const u32 comp_len = ch_msg[off++];
+    if (comp_len > ch_len - off)
+        return false;
+    off += comp_len;
+    if (ch_len - off < 2)
+        return false;
+    const u32 ext_len = LoadU16(ch_msg + off);
+    off += 2;
+    if (ext_len > ch_len - off)
+        return false;
+    const u32 ext_end = off + ext_len;
+    while (ext_end - off >= 4)
+    {
+        const u16 ty = LoadU16(ch_msg + off);
+        const u32 elen = LoadU16(ch_msg + off + 2);
+        off += 4;
+        if (elen > ext_end - off)
+            break;
+        off += elen;
+        if (ty == kExtStatusRequest)
+            return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -1461,9 +2206,41 @@ bool Tls13ClientInitRaw(Tls13Client* c, const u8 client_random[kClientRandomByte
     c->cert_verify = verify;
     c->cert_verify_ctx = verify_ctx;
     c->cert_verified = false;
+    c->status_request_offered = ClientHelloOfferedStatusRequest(ch_msg, ch_len);
+    c->ocsp_staple_required = false;
+    c->ocsp_staple_verified = false;
+    c->ocsp_verify = nullptr;
+    c->ocsp_verify_ctx = nullptr;
+    c->cert_req_seen = false;
+    c->cert_req_context_len = 0;
+    Wipe(c->cert_req_context, sizeof(c->cert_req_context));
+    c->cert_req_sig_alg_count = 0;
+    for (u32 i = 0; i < kTls13MaxCertReqSigAlgs; ++i)
+        c->cert_req_sig_algs[i] = 0;
+    c->client_auth = Tls13ClientAuthConfig{};
+    c->client_cert_sent = false;
     c->err = nullptr;
     c->state = Tls13State::WaitServerHello;
     return true;
+}
+
+void Tls13ClientSetOcspVerifier(Tls13Client* c, Tls13OcspVerifyFn fn, void* ctx, bool require_staple)
+{
+    if (c == nullptr)
+        return;
+    c->ocsp_verify = fn;
+    c->ocsp_verify_ctx = ctx;
+    c->ocsp_staple_required = require_staple;
+}
+
+void Tls13ClientSetClientAuth(Tls13Client* c, const Tls13ClientAuthConfig* cfg)
+{
+    if (c == nullptr)
+        return;
+    if (cfg == nullptr)
+        c->client_auth = Tls13ClientAuthConfig{};
+    else
+        c->client_auth = *cfg;
 }
 
 u32 Tls13ClientStartWithPsk(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
@@ -1578,6 +2355,10 @@ void Tls13ClientWipe(Tls13Client* c)
     Wipe(c->hs_buf, sizeof(c->hs_buf));
     c->hs_len = 0;
     Wipe(&c->leaf, sizeof(c->leaf));
+    Wipe(c->cert_req_context, sizeof(c->cert_req_context));
+    c->cert_req_context_len = 0;
+    c->cert_req_sig_alg_count = 0;
+    c->client_auth = Tls13ClientAuthConfig{};
 }
 
 bool Tls13SessionRotateRead(Tls13Session* s)

@@ -47,12 +47,19 @@ inline constexpr u16 kGroupX25519 = 0x001D;
 inline constexpr u16 kSigRsaPssRsaeSha256 = 0x0804;
 inline constexpr u16 kSigEcdsaSecp256r1Sha256 = 0x0403;
 inline constexpr u16 kSigEcdsaSecp384r1Sha384 = 0x0503;
+inline constexpr u16 kSigEcdsaSecp521r1Sha512 = 0x0603;
 
 inline constexpr u8 kHandshakeNewSessionTicket = 4;
+inline constexpr u8 kHandshakeEndOfEarlyData = 5;
 inline constexpr u8 kHandshakeEncryptedExtensions = 8;
 inline constexpr u8 kHandshakeCertificateRequest = 13;
 inline constexpr u8 kHandshakeCertificateVerify = 15;
 inline constexpr u8 kHandshakeKeyUpdate = 24;
+
+inline constexpr u16 kExtStatusRequest = 0x0005;
+inline constexpr u16 kExtEarlyData = 0x002A;
+inline constexpr u16 kExtPreSharedKey = 0x0029;
+inline constexpr u16 kExtPskKeyExchangeModes = 0x002D;
 
 inline constexpr u32 kTls13HashBytes = 32;       // SHA-256
 inline constexpr u32 kTls13KeyBytes = 16;        // AES-128
@@ -140,6 +147,33 @@ bool Tls13DeriveResumptionPsk(const u8 resumption_master_secret[kTls13HashBytes]
 bool Tls13ComputeResumptionBinder(const u8 psk[kTls13HashBytes], const u8 trunc_hash[kTls13HashBytes],
                                   u8 out_binder[kTls13HashBytes]);
 
+/// RFC 8446 §7.1 Early-Data / PSK secrets derived from `psk` and
+/// Transcript-Hash(ClientHello). Wipe with Tls13EarlySecretsWipe.
+struct Tls13EarlySecrets
+{
+    u8 early_secret[kTls13HashBytes];
+    u8 binder_key[kTls13HashBytes];
+    u8 client_early_traffic_secret[kTls13HashBytes];
+    u8 early_exporter_master_secret[kTls13HashBytes];
+};
+
+void Tls13EarlySecretsWipe(Tls13EarlySecrets* s);
+
+/// Derive early_secret, binder_key ("ext binder" vs "res binder"),
+/// client_early_traffic_secret ("c e traffic"), and
+/// early_exporter_master_secret ("e exp master") per RFC 8446 §7.1.
+bool Tls13DeriveEarlyDataSecrets(const u8 psk[kTls13HashBytes], bool is_external_psk,
+                                 const u8 client_hello_hash[kTls13HashBytes], Tls13EarlySecrets* out);
+
+/// Compute the 32-byte PSK binder for either an external ("ext binder") or
+/// resumption ("res binder") PSK over Transcript-Hash(truncated ClientHello).
+bool Tls13ComputePskBinder(const u8 psk[kTls13HashBytes], bool is_external_psk, const u8 trunc_hash[kTls13HashBytes],
+                           u8 out_binder[kTls13HashBytes]);
+
+/// Constant-time PSK binder verification (RFC 8446 §4.2.11.2).
+bool Tls13VerifyPskBinder(const u8 psk[kTls13HashBytes], bool is_external_psk, const u8 trunc_hash[kTls13HashBytes],
+                          const u8* binder, u32 binder_len);
+
 /// From Transcript-Hash(ClientHello..server Finished) derive the client and
 /// server application traffic secrets (requires master_secret).
 bool Tls13DeriveApplicationSecrets(Tls13KeySchedule* ks, const u8 handshake_hash[kTls13HashBytes]);
@@ -204,6 +238,7 @@ enum class LeafKeyType : u8
     Rsa,
     EcP256,
     EcP384,
+    EcP521,
 };
 
 /// A server leaf public key, parsed from the certificate's SPKI.
@@ -216,17 +251,20 @@ struct Tls13LeafKey
 
 /// Parse the SubjectPublicKeyInfo of a DER leaf certificate: rsaEncryption
 /// -> Rsa, id-ecPublicKey/prime256v1 -> EcP256, id-ecPublicKey/secp384r1 ->
-/// EcP384 (uncompressed 0x04 or compressed 0x02/0x03 point, verified on-curve).
-/// Anything else (P-521, Ed25519, ...) returns false.
+/// EcP384, id-ecPublicKey/secp521r1 -> EcP521 (uncompressed 0x04 or
+/// compressed 0x02/0x03 point, verified on-curve). Anything else returns false.
 bool Tls13ParseLeafKey(const u8* leaf_der, u32 leaf_len, Tls13LeafKey* out);
 
 /// Verify a CertificateVerify signature over `transcript_hash` (the hash of
 /// the transcript up to, but excluding, the CertificateVerify message).
-/// `sig_alg` 0x0804 requires an RSA key (RSASSA-PSS, SHA-256, salt 32);
-/// 0x0403 requires an EC P-256 key (SHA-256, DER ECDSA-Sig-Value);
-/// 0x0503 requires an EC P-384 key (SHA-384, DER ECDSA-Sig-Value). A
-/// mismatched key type, unsupported scheme, malformed or bad signature all
-/// return false.
+/// `sig_alg` 0x0804 requires RSA (RSASSA-PSS, SHA-256, salt 32);
+/// 0x0403 requires EC P-256 (SHA-256); 0x0503 requires EC P-384 (SHA-384);
+/// 0x0603 requires EC P-521 (SHA-512). `server` selects the RFC 8446 §4.4.3
+/// server vs client context string.
+bool Tls13VerifySignatureEx(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
+                            const u8 transcript_hash[kTls13HashBytes], bool server);
+
+/// Server-context CertificateVerify signature check (`server = true`).
 bool Tls13VerifySignature(const Tls13LeafKey& key, u16 sig_alg, const u8* sig, u32 sig_len,
                           const u8 transcript_hash[kTls13HashBytes]);
 
@@ -293,6 +331,18 @@ void Tls13ResumptionTicketWipe(Tls13ResumptionTicket* t);
 inline constexpr u32 kTls13EeServerName = 0x01u;
 inline constexpr u32 kTls13EeSupportedGroups = 0x02u;
 inline constexpr u32 kTls13EeRecordSizeLimit = 0x04u;
+inline constexpr u32 kTls13EeEarlyData = 0x08u;
+
+inline constexpr u32 kTls13MaxCertReqContextBytes = 255;
+inline constexpr u32 kTls13MaxCertReqSigAlgs = 16;
+
+struct Tls13CertificateRequest
+{
+    const u8* context; // aliases caller's `body` (nullptr iff context_len == 0)
+    u8 context_len;
+    u8 sig_alg_count;
+    u16 sig_algs[kTls13MaxCertReqSigAlgs];
+};
 
 bool Tls13ParseServerHello(const u8* body, u32 len, Tls13ServerHello* out);
 bool Tls13ParseNewSessionTicket(const u8* body, u32 len, Tls13NewSessionTicket* out);
@@ -311,6 +361,9 @@ struct Tls13Certificate
 };
 
 bool Tls13ParseCertificate(const u8* body, u32 len, Tls13Certificate* out);
+bool Tls13ParseCertificateWithOcsp(const u8* body, u32 len, bool allow_status_request, Tls13Certificate* out,
+                                   const u8** out_ocsp_der, u32* out_ocsp_len);
+bool Tls13ParseCertificateRequest(const u8* body, u32 len, Tls13CertificateRequest* out);
 bool Tls13ParseCertVerify(const u8* body, u32 len, u16* out_alg, const u8** out_sig, u32* out_sig_len);
 
 /// Strip TLSInnerPlaintext padding: finds the last non-zero byte (the
@@ -344,6 +397,72 @@ u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8
                             u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
                             const Transcript* prefix_transcript, u8* dst, u32 cap);
 
+/// Build a TLS 1.3 ClientHello with optional `status_request` (0x0005),
+/// `early_data` (0x002A), and trailing `pre_shared_key` (0x0029, external or
+/// resumption PSK). When `out_early` / `out_early_keys` are non-null and a
+/// valid PSK is provided, derives the RFC 8446 §7.1 early secrets and 0-RTT
+/// write traffic keys over SHA-256(ClientHello).
+u32 Tls13BuildClientHello0Rtt(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                              const u8 x25519_public[kTls13X25519Bytes], const char* hostname,
+                              bool offer_status_request, bool offer_early_data, const Tls13ResumptionTicket* ticket,
+                              bool is_external_psk, u32 ticket_age_ms, u8* dst, u32 cap,
+                              Tls13EarlySecrets* out_early = nullptr, Tls13TrafficKeys* out_early_keys = nullptr);
+
+/// Parsed ClientHello `pre_shared_key` / `early_data` / `status_request` view
+/// (aliases caller's `ch_msg` buffer).
+struct Tls13OfferedPsk
+{
+    const u8* identity;
+    u16 identity_len;
+    u32 obfuscated_ticket_age;
+    const u8* binder;
+    u8 binder_len;
+    u32 truncated_ch_len;
+    bool has_early_data;
+    bool has_status_request;
+};
+
+/// Parse a ClientHello handshake message (header+body) and extract its first
+/// offered PSK identity/binder and `early_data` / `status_request` presence.
+/// Enforces RFC 8446 §4.2.11 (`pre_shared_key` MUST be the last extension).
+bool Tls13ParseClientPreSharedKey(const u8* ch_msg, u32 ch_len, Tls13OfferedPsk* out);
+
+/// Build an RFC 8446 §4.5 EndOfEarlyData handshake message (4 bytes: 05 00 00 00).
+u32 Tls13BuildEndOfEarlyData(u8 dst[4]);
+
+/// Build a TLS 1.3 client Certificate handshake message (type 11, header+body)
+/// echoing `request_context[0..context_len)`. When `cert_der == nullptr` or
+/// `cert_len == 0`, builds the RFC 8446 §4.4.2.4 empty certificate_list.
+u32 Tls13BuildClientCertificate(const u8* request_context, u8 context_len, const u8* cert_der, u32 cert_len,
+                                const u8* const* chain_ders, const u32* chain_lens, u32 chain_count, u8* dst, u32 cap);
+
+/// Build a TLS 1.3 CertificateVerify handshake message (type 15, header+body).
+u32 Tls13BuildClientCertVerify(u16 sig_alg, const u8* sig, u32 sig_len, u8* dst, u32 cap);
+
+// ---- 0-RTT anti-replay single-use ticket filter (RFC 8446 §8) -----
+
+inline constexpr u32 kTls13ReplaySlots = 64;
+
+struct Tls13ReplaySlot
+{
+    u8 fingerprint[kTls13HashBytes];
+    u64 expires_tick;
+    bool used;
+};
+
+/// Fixed-size freestanding single-use ticket anti-replay filter. Fails closed
+/// if a ticket+binder has already been seen within `window_ticks` OR if all
+/// `kTls13ReplaySlots` active slots are full (never evicts an unexpired entry).
+struct Tls13ReplayFilter
+{
+    Tls13ReplaySlot slots[kTls13ReplaySlots];
+};
+
+void Tls13ReplayFilterInit(Tls13ReplayFilter* f);
+bool Tls13ReplayFilterCheckAndRecord(Tls13ReplayFilter* f, const u8* ticket, u32 ticket_len, const u8* binder,
+                                     u32 binder_len, u64 now_tick, u64 window_ticks);
+void Tls13ReplayFilterWipe(Tls13ReplayFilter* f);
+
 // ---- client state machine ----------------------------------------
 
 enum class Tls13State : u8
@@ -364,6 +483,31 @@ enum class Tls13State : u8
 /// closed when no hook is installed.
 using Tls13CertVerifyFn = bool (*)(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
                                    u32 chain_count, const char* hostname, void* ctx);
+
+/// Stapled OCSP verification callback. Invoked when the server's Certificate
+/// message carries a `status_request` (0x0005) OCSP response. Return true iff
+/// the stapled OCSP response proves `RevocationStatus::Good` with a valid
+/// signature; false fails the handshake closed.
+using Tls13OcspVerifyFn = bool (*)(const u8* ocsp_der, u32 ocsp_len, const u8* leaf_der, u32 leaf_len,
+                                   const u8* const* chain_ders, const u32* chain_lens, u32 chain_count, void* ctx);
+
+/// Caller-supplied signing hook for TLS 1.3 mTLS client CertificateVerify.
+/// `content[0..content_len)` is the exact RFC 8446 §4.4.3 signed buffer
+/// (`64*0x20 || "TLS 1.3, client CertificateVerify" || 0x00 || Transcript-Hash`).
+using Tls13ClientSignFn = bool (*)(u16 sig_alg, const u8* content, u32 content_len, u8* sig_out, u32 sig_cap,
+                                   u32* sig_len, void* ctx);
+
+struct Tls13ClientAuthConfig
+{
+    const u8* cert_der;
+    u32 cert_len;
+    const u8* const* chain_ders;
+    const u32* chain_lens;
+    u32 chain_count;
+    u16 sig_alg;
+    Tls13ClientSignFn sign_fn;
+    void* sign_ctx;
+};
 
 /// Established-connection record-layer state (survives the handshake
 /// context). Wipe with Tls13SessionWipe on teardown.
@@ -410,8 +554,29 @@ struct Tls13Client
     Tls13CertVerifyFn cert_verify;
     void* cert_verify_ctx;
     bool cert_verified; // cert_verify ran and accepted
+    bool status_request_offered;
+    bool ocsp_staple_required;
+    bool ocsp_staple_verified;
+    Tls13OcspVerifyFn ocsp_verify;
+    void* ocsp_verify_ctx;
+    bool cert_req_seen;
+    u8 cert_req_context_len;
+    u8 cert_req_context[kTls13MaxCertReqContextBytes];
+    u8 cert_req_sig_alg_count;
+    u16 cert_req_sig_algs[kTls13MaxCertReqSigAlgs];
+    Tls13ClientAuthConfig client_auth;
+    bool client_cert_sent;
     const char* err;
 };
+
+/// Install an OCSP stapling verifier on `c` (typically after Tls13ClientInitRaw
+/// / Tls13ClientStart). When `require_staple` is true, missing staples fail
+/// closed; any received staple is always verified fail-closed.
+void Tls13ClientSetOcspVerifier(Tls13Client* c, Tls13OcspVerifyFn fn, void* ctx, bool require_staple);
+
+/// Configure optional client certificate authentication (mTLS) for responding
+/// to a server CertificateRequest (type 13). Pass nullptr to clear.
+void Tls13ClientSetClientAuth(Tls13Client* c, const Tls13ClientAuthConfig* cfg);
 
 /// Initialise `c` around an already-built ClientHello handshake message
 /// `ch_msg[0..ch_len)` (mixed into the transcript). `session_id` /

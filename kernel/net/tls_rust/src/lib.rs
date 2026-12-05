@@ -431,7 +431,9 @@ const VERSION_TLS13: u16 = 0x0304;
 const CIPHER_TLS_AES_128_GCM_SHA256: u16 = 0x1301;
 const GROUP_X25519: u16 = 0x001D;
 const EXT_SERVER_NAME: u16 = 0;
+const EXT_STATUS_REQUEST: u16 = 5;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
+const EXT_SIGNATURE_ALGORITHMS: u16 = 13;
 const EXT_RECORD_SIZE_LIMIT: u16 = 28;
 const EXT_PRE_SHARED_KEY: u16 = 41;
 const EXT_EARLY_DATA: u16 = 42;
@@ -442,11 +444,13 @@ const MAX_NST_EXTENSIONS_LEN: u16 = 0xFFFE;
 const EE_SERVER_NAME: u32 = 1 << 0;
 const EE_SUPPORTED_GROUPS: u32 = 1 << 1;
 const EE_RECORD_SIZE_LIMIT: u32 = 1 << 2;
-const EE_ALL_KNOWN: u32 = EE_SERVER_NAME | EE_SUPPORTED_GROUPS | EE_RECORD_SIZE_LIMIT;
+const EE_EARLY_DATA: u32 = 1 << 3;
+const EE_ALL_KNOWN: u32 = EE_SERVER_NAME | EE_SUPPORTED_GROUPS | EE_RECORD_SIZE_LIMIT | EE_EARLY_DATA;
 const MAX_EXTENSIONS: usize = 64;
 const X25519_KEY_BYTES: usize = 32;
 const SESSION_ID_MAX: usize = 32;
 const MAX_INTERMEDIATES: usize = 8;
+const MAX_CERT_REQ_SIG_ALGS: usize = 16;
 
 /// RFC 8446 §4.1.3: ServerHello.random value that marks a
 /// HelloRetryRequest (SHA-256 of "HelloRetryRequest").
@@ -504,6 +508,18 @@ pub struct DuetosTls13Certificate {
     pub inter: [*const u8; 8],
     pub inter_len: [u32; 8],
     pub inter_count: u32,
+}
+
+/// Parsed TLS 1.3 CertificateRequest (RFC 8446 §4.3.2). `context` aliases
+/// the caller's `body` buffer (null iff `context_len == 0`). Layout mirrors
+/// `DuetosTls13CertRequest`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosTls13CertRequest {
+    pub context: *const u8,
+    pub context_len: u8,
+    pub sig_alg_count: u8,
+    pub sig_algs: [u16; MAX_CERT_REQ_SIG_ALGS],
 }
 
 /// Bounds-checked forward reader over a byte slice. Every accessor
@@ -768,7 +784,10 @@ pub unsafe extern "C" fn duetos_tls13_parse_server_hello(
     true
 }
 
-fn parse_certificate13_core(s: &[u8]) -> Option<DuetosTls13Certificate> {
+fn parse_certificate13_core(
+    s: &[u8],
+    allow_status_request: bool,
+) -> Option<(DuetosTls13Certificate, *const u8, u32)> {
     let mut c = Cursor::new(s);
     // certificate_request_context must be empty in a server Certificate.
     if c.u8()? != 0 {
@@ -780,6 +799,8 @@ fn parse_certificate13_core(s: &[u8]) -> Option<DuetosTls13Certificate> {
     }
     let list = c.take(list_len)?;
     let mut out = DuetosTls13Certificate::default();
+    let mut ocsp_ptr: *const u8 = ptr::null();
+    let mut ocsp_len: u32 = 0;
     let mut count: usize = 0;
     let mut l = Cursor::new(list);
     while l.remaining() > 0 {
@@ -789,11 +810,48 @@ fn parse_certificate13_core(s: &[u8]) -> Option<DuetosTls13Certificate> {
         }
         let cert = l.take(cert_len)?;
         let ext_len = usize::from(l.u16()?);
-        // RFC 8446 §4.2 / §4.4.2: we never offer CertificateEntry extensions
-        // (status_request / signed_certificate_timestamp), so any unsolicited
-        // extension in a server CertificateEntry MUST abort.
-        if ext_len != 0 {
-            return None;
+        let exts = l.take(ext_len)?;
+        if !allow_status_request {
+            // RFC 8446 §4.2 / §4.4.2: when status_request was not offered, any
+            // unsolicited extension in a server CertificateEntry MUST abort.
+            if ext_len != 0 {
+                return None;
+            }
+        } else if ext_len != 0 {
+            let is_leaf = count == 0;
+            let ok = walk_extensions(exts, |ty, data| match ty {
+                EXT_STATUS_REQUEST => {
+                    // CertificateStatus ::= struct { u8 status_type(1=ocsp); opaque response<1..2^24-1>; }
+                    let mut d = Cursor::new(data);
+                    let Some(status_type) = d.u8() else {
+                        return false;
+                    };
+                    if status_type != 1 {
+                        return false;
+                    }
+                    let Some(resp_len) = d.u24() else {
+                        return false;
+                    };
+                    if resp_len == 0 || d.remaining() != resp_len {
+                        return false;
+                    }
+                    let Some(resp) = d.take(resp_len) else {
+                        return false;
+                    };
+                    if is_leaf {
+                        let Ok(rlen) = u32::try_from(resp.len()) else {
+                            return false;
+                        };
+                        ocsp_ptr = resp.as_ptr();
+                        ocsp_len = rlen;
+                    }
+                    true
+                }
+                _ => false,
+            });
+            if !ok {
+                return None;
+            }
         }
         if count == 0 {
             out.leaf = cert.as_ptr();
@@ -808,7 +866,7 @@ fn parse_certificate13_core(s: &[u8]) -> Option<DuetosTls13Certificate> {
     if count == 0 {
         return None;
     }
-    Some(out)
+    Some((out, ocsp_ptr, ocsp_len))
 }
 
 /// Parse a TLS 1.3 Certificate message body (RFC 8446 §4.4.2). The
@@ -833,7 +891,119 @@ pub unsafe extern "C" fn duetos_tls13_parse_certificate(
     let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
         return false;
     };
-    let Some(parsed) = parse_certificate13_core(s) else {
+    let Some((parsed, _, _)) = parse_certificate13_core(s, false) else {
+        return false;
+    };
+    // SAFETY: `out` is non-null and writable per the FFI contract.
+    unsafe { ptr::write(out, parsed) };
+    true
+}
+
+/// Parse a TLS 1.3 Certificate message body, optionally allowing and
+/// extracting a leaf `status_request` (0x0005) stapled OCSP response.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out`, `out_ocsp_der`, `out_ocsp_len`
+/// writable. Output pointers alias `body`.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_certificate_with_ocsp(
+    body: *const u8,
+    len: u32,
+    allow_status_request: bool,
+    out: *mut DuetosTls13Certificate,
+    out_ocsp_der: *mut *const u8,
+    out_ocsp_len: *mut u32,
+) -> bool {
+    if out.is_null() || out_ocsp_der.is_null() || out_ocsp_len.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some((parsed, ocsp_ptr, ocsp_len)) = parse_certificate13_core(s, allow_status_request) else {
+        return false;
+    };
+    // SAFETY: all out pointers are non-null and writable per the FFI contract.
+    unsafe {
+        ptr::write(out, parsed);
+        ptr::write(out_ocsp_der, ocsp_ptr);
+        ptr::write(out_ocsp_len, ocsp_len);
+    }
+    true
+}
+
+fn parse_certificate_request13_core(s: &[u8]) -> Option<DuetosTls13CertRequest> {
+    let mut c = Cursor::new(s);
+    let ctx_len = c.u8()?;
+    let ctx_slice = c.take(usize::from(ctx_len))?;
+    let ext_len = usize::from(c.u16()?);
+    let exts = c.take(ext_len)?;
+    if c.remaining() != 0 {
+        return None;
+    }
+
+    let mut out = DuetosTls13CertRequest {
+        context: if ctx_len == 0 { ptr::null() } else { ctx_slice.as_ptr() },
+        context_len: ctx_len,
+        sig_alg_count: 0,
+        sig_algs: [0u16; MAX_CERT_REQ_SIG_ALGS],
+    };
+    let mut saw_sig_algs = false;
+    let ok = walk_extensions(exts, |ty, data| match ty {
+        EXT_SIGNATURE_ALGORITHMS => {
+            let mut d = Cursor::new(data);
+            let Some(list_len) = d.u16() else {
+                return false;
+            };
+            let list_len = usize::from(list_len);
+            if list_len < 2 || (list_len % 2) != 0 || d.remaining() != list_len {
+                return false;
+            }
+            let count = list_len / 2;
+            for _ in 0..count {
+                let Some(alg) = d.u16() else {
+                    return false;
+                };
+                if usize::from(out.sig_alg_count) < MAX_CERT_REQ_SIG_ALGS {
+                    out.sig_algs[usize::from(out.sig_alg_count)] = alg;
+                    out.sig_alg_count += 1;
+                }
+            }
+            saw_sig_algs = true;
+            true
+        }
+        _ => true,
+    });
+    if !ok || !saw_sig_algs || out.sig_alg_count == 0 {
+        return None;
+    }
+    Some(out)
+}
+
+/// Parse a TLS 1.3 CertificateRequest message body (RFC 8446 §4.3.2).
+/// Requires a valid `signature_algorithms` (0x000D) extension with at least
+/// one scheme, exact framing, and no duplicate extensions.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out` writable for a
+/// `DuetosTls13CertRequest`. `*out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_certificate_request(
+    body: *const u8,
+    len: u32,
+    out: *mut DuetosTls13CertRequest,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some(parsed) = parse_certificate_request13_core(s) else {
         return false;
     };
     // SAFETY: `out` is non-null and writable per the FFI contract.
@@ -891,6 +1061,7 @@ pub unsafe extern "C" fn duetos_tls13_parse_encrypted_extensions(body: *const u8
                 _ => false,
             }
         }
+        EXT_EARLY_DATA => (allowed_mask & EE_EARLY_DATA) != 0 && data.is_empty(),
         _ => false,
     })
 }
@@ -2514,5 +2685,179 @@ mod tests {
         assert_eq!(out.sig_scheme, 0x5678);
         assert_eq!(out.params_len, 99);
         assert_eq!(out.sig_len, 7);
+    }
+
+    // ---- Wave 12 TLS 1.3 OCSP stapling, CertificateRequest & early_data EE tests ----
+
+    #[test]
+    fn ee_early_data_allowed_only_when_offered() {
+        let ed = ee_body(&ext(0x002A, &[]));
+        assert!(!parse_ee(&ed));
+        assert!(parse_ee_mask(&ed, EE_EARLY_DATA));
+        assert!(parse_ee_mask(&ed, EE_ALL_KNOWN));
+        // Non-empty early_data extension in EE must be rejected per RFC 8446 §4.2.10.
+        assert!(!parse_ee_mask(&ee_body(&ext(0x002A, &[0x00])), EE_ALL_KNOWN));
+    }
+
+    #[test]
+    fn cert13_with_ocsp_staple_ok_and_rejects() {
+        let leaf = [0x30u8, 0x03, 1, 2, 3];
+        let ocsp_der = [0x30u8, 0x05, 0x0A, 0x01, 0x00, 0xA0, 0x00];
+        let mut status_payload = vec![0x01u8]; // status_type = ocsp(1)
+        status_payload.extend_from_slice(&u24(ocsp_der.len()));
+        status_payload.extend_from_slice(&ocsp_der);
+        let status_ext = ext(0x0005, &status_payload);
+
+        let body = cert_body(&[], &[cert_entry(&leaf, &status_ext)]);
+        // Strict parser (allow_status_request = false) must still reject.
+        assert!(parse_cert(&body).is_none());
+        let mut out = DuetosTls13Certificate::default();
+        let mut ocsp_ptr: *const u8 = ptr::null();
+        let mut ocsp_len: u32 = 99;
+        assert!(!unsafe {
+            duetos_tls13_parse_certificate_with_ocsp(
+                body.as_ptr(),
+                body.len() as u32,
+                false,
+                &mut out,
+                &mut ocsp_ptr,
+                &mut ocsp_len,
+            )
+        });
+        assert_eq!(ocsp_len, 99);
+
+        // With allow_status_request = true, leaf OCSP DER is extracted.
+        assert!(unsafe {
+            duetos_tls13_parse_certificate_with_ocsp(
+                body.as_ptr(),
+                body.len() as u32,
+                true,
+                &mut out,
+                &mut ocsp_ptr,
+                &mut ocsp_len,
+            )
+        });
+        assert_eq!(out.leaf_len, leaf.len() as u32);
+        assert_eq!(ocsp_len, ocsp_der.len() as u32);
+        assert!(!ocsp_ptr.is_null());
+        assert_eq!(unsafe { slice::from_raw_parts(ocsp_ptr, ocsp_len as usize) }, &ocsp_der);
+
+        // No staple when status_request allowed -> succeeds with ocsp_ptr == null, ocsp_len == 0.
+        let body_no_ocsp = cert_body(&[], &[cert_entry(&leaf, &[])]);
+        assert!(unsafe {
+            duetos_tls13_parse_certificate_with_ocsp(
+                body_no_ocsp.as_ptr(),
+                body_no_ocsp.len() as u32,
+                true,
+                &mut out,
+                &mut ocsp_ptr,
+                &mut ocsp_len,
+            )
+        });
+        assert!(ocsp_ptr.is_null());
+        assert_eq!(ocsp_len, 0);
+
+        // Bad status_type (2), zero-length response, trailing bytes, or unsolicited ext must reject.
+        let bad_type = cert_body(&[], &[cert_entry(&leaf, &ext(0x0005, &[0x02, 0x00, 0x00, 0x01, 0xAA]))]);
+        let zero_resp = cert_body(&[], &[cert_entry(&leaf, &ext(0x0005, &[0x01, 0x00, 0x00, 0x00]))]);
+        let extra_ext = cert_body(&[], &[cert_entry(&leaf, &ext(0x0012, &[]))]);
+        for bad in [&bad_type, &zero_resp, &extra_ext] {
+            assert!(!unsafe {
+                duetos_tls13_parse_certificate_with_ocsp(
+                    bad.as_ptr(),
+                    bad.len() as u32,
+                    true,
+                    &mut out,
+                    &mut ocsp_ptr,
+                    &mut ocsp_len,
+                )
+            });
+        }
+    }
+
+    fn cert_req_body(ctx: &[u8], exts: &[u8]) -> Vec<u8> {
+        let mut b = vec![ctx.len() as u8];
+        b.extend_from_slice(ctx);
+        b.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        b.extend_from_slice(exts);
+        b
+    }
+
+    fn sig_algs_ext(algs: &[u16]) -> Vec<u8> {
+        let mut d = vec![((algs.len() * 2) >> 8) as u8, (algs.len() * 2) as u8];
+        for &a in algs {
+            d.push((a >> 8) as u8);
+            d.push(a as u8);
+        }
+        ext(0x000D, &d)
+    }
+
+    fn parse_cr(b: &[u8]) -> Option<DuetosTls13CertRequest> {
+        let mut out = DuetosTls13CertRequest {
+            context: ptr::null(),
+            context_len: 0,
+            sig_alg_count: 0,
+            sig_algs: [0u16; MAX_CERT_REQ_SIG_ALGS],
+        };
+        let ok = unsafe { duetos_tls13_parse_certificate_request(b.as_ptr(), b.len() as u32, &mut out) };
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn cert_req13_valid_and_hostile_inputs() {
+        // Empty context + signature_algorithms + unknown extension (allowed per §4.3.2).
+        let mut exts = sig_algs_ext(&[0x0804, 0x0403, 0x0503, 0x0603]);
+        exts.extend_from_slice(&ext(0x002F, &[0x00, 0x04, 0x00, 0x02, 0x30, 0x00])); // certificate_authorities
+        let body_empty_ctx = cert_req_body(&[], &exts);
+        let cr = parse_cr(&body_empty_ctx).expect("valid cert req");
+        assert_eq!(cr.context_len, 0);
+        assert!(cr.context.is_null());
+        assert_eq!(cr.sig_alg_count, 4);
+        assert_eq!(&cr.sig_algs[..4], &[0x0804, 0x0403, 0x0503, 0x0603]);
+
+        // Non-empty context.
+        let ctx = [0xDEu8, 0xAD, 0xBE, 0xEF];
+        let body_ctx = cert_req_body(&ctx, &sig_algs_ext(&[0x0403]));
+        let cr2 = parse_cr(&body_ctx).expect("valid cert req with ctx");
+        assert_eq!(cr2.context_len, 4);
+        assert!(!cr2.context.is_null());
+        assert_eq!(unsafe { slice::from_raw_parts(cr2.context, 4) }, &ctx);
+        assert_eq!(cr2.sig_alg_count, 1);
+        assert_eq!(cr2.sig_algs[0], 0x0403);
+
+        // Truncated every prefix rejects.
+        for p in 0..body_ctx.len() {
+            assert!(parse_cr(&body_ctx[..p]).is_none(), "prefix {p}");
+        }
+
+        // Trailing bytes reject.
+        let mut trailing = body_ctx.clone();
+        trailing.push(0);
+        assert!(parse_cr(&trailing).is_none());
+
+        // Missing signature_algorithms extension rejects.
+        assert!(parse_cr(&cert_req_body(&[], &[])).is_none());
+        assert!(parse_cr(&cert_req_body(&[], &ext(0x002F, &[0x00, 0x00]))).is_none());
+
+        // Empty or odd-length signature_algorithms rejects.
+        assert!(parse_cr(&cert_req_body(&[], &ext(0x000D, &[0x00, 0x00]))).is_none());
+        assert!(parse_cr(&cert_req_body(&[], &ext(0x000D, &[0x00, 0x03, 0x04, 0x03, 0x00]))).is_none());
+
+        // Duplicate signature_algorithms rejects.
+        let mut dup = sig_algs_ext(&[0x0403]);
+        dup.extend_from_slice(&sig_algs_ext(&[0x0804]));
+        assert!(parse_cr(&cert_req_body(&[], &dup)).is_none());
+
+        // Null args reject.
+        assert!(!unsafe { duetos_tls13_parse_certificate_request(body_ctx.as_ptr(), body_ctx.len() as u32, ptr::null_mut()) });
+        let mut out = DuetosTls13CertRequest {
+            context: ptr::null(),
+            context_len: 7,
+            sig_alg_count: 9,
+            sig_algs: [0u16; MAX_CERT_REQ_SIG_ALGS],
+        };
+        assert!(!unsafe { duetos_tls13_parse_certificate_request(ptr::null(), 8, &mut out) });
+        assert_eq!(out.context_len, 7);
+        assert_eq!(out.sig_alg_count, 9);
     }
 }

@@ -63,38 +63,30 @@
  *     above) — they all pass THROUGH the zero-height box to the next
  *     sibling as one collapsed margin.
  *   - Flexbox formatting (`display: flex` and `display: inline-flex`, in
- *     `layout_flex.cpp`): `flex-direction` (row/row-reverse/column/
- *     column-reverse), `flex-wrap` (nowrap/wrap/wrap-reverse), `flex-flow`,
- *     `justify-content` (flex-start/flex-end/center/space-between/
- *     space-around/space-evenly), `align-items` and per-item `align-self`
- *     (stretch/flex-start/flex-end/center), `flex-grow`, `flex-shrink`,
- *     `flex-basis` (auto/px/%/em/rem/0), `flex` shorthand, `gap`/`row-gap`/
- *     `column-gap`, `min-width`/`max-width`/`min-height`/`max-height`
- *     clamping during flex distribution and cross-axis sizing, nested flex
- *     containers, and anonymous text flex items. All flex math is
- *     integer/fixed-point and overflow-saturated.
+ *     `layout_flex.cpp`): `flex-direction`, `flex-wrap`, `flex-flow`,
+ *     `justify-content`, `align-items` & `align-self` (including `baseline`),
+ *     `align-content` (flex-start/flex-end/center/space-between/space-around/
+ *     stretch), `order` stable item sorting, `flex-grow`/`flex-shrink`/
+ *     `flex-basis`, `flex` shorthand, `gap`/`row-gap`/`column-gap`,
+ *     `min/max` clamping, flex item `margin: auto` free-space absorption,
+ *     nested flex containers, and anonymous text flex items.
+ *   - Block `margin: auto` horizontal centering, per-edge borders, and
+ *     block-in-inline split decoration re-draw (border/padding/background).
+ *   - Positioning (`static`/`relative`/`absolute`/`fixed`/`sticky`), `z-index`
+ *     paint-order sorting & stacking contexts, `overflow` clip-rect emission,
+ *     and `float: left|right` with inline line-shortening & `clear`.
+ *   - CSS Grid (`display: grid` / `inline-grid`, `grid-template-columns`/
+ *     `grid-template-rows` with `px`/`%`/`fr`/`auto`/`repeat()`, `gap`,
+ *     auto-placement) and HTML Tables (`<table>`/`<thead>`/`<tbody>`/
+ *     `<tfoot>`/`<tr>`/`<td>`/`<th>` with `colspan`, column sizing, row
+ *     heights, borders & padding).
  *
  * GAP (deliberately out of scope for this slice): parent-child collapsing
  * only re-seats the parent's border box by the FIRST-LEVEL collapse (the
- * direct child's resolved top margin); if that first child ALSO has an open
- * top edge and its OWN first grandchild carries a larger top margin, the
- * deeper collapse-through is laid out correctly for the descendants but the
- * parent's border box is not hoisted by the extra grandchild margin (the
- * common single-level case the engine targets is exact). Likewise the
- * peek treats a block-in-inline split's leading block as a zero-margin
- * anonymous fragment, so a parent collapsing into a block-in-inline first
- * child does not hoist by that inner block's top margin. Clearance is not
- * modelled (no floats yet), so margins never fail to collapse for that
- * reason. Remaining Flexbox GAPs: `order`, `align-content`,
- * `align-items: baseline`, and flex item `margin: auto` free-space
- * absorption. Also out of scope: inline-box DECORATION
- * splitting (the block-in-inline split stacks the inline element's text
- * but does NOT re-draw the split inline element's own borders/padding/
- * background on the before/after fragments); floats; position
- * (absolute/relative/fixed/sticky); grid; tables; z-index /
- * stacking contexts; overflow/scroll clipping; proportional/measured fonts
- * (monospace only); inline-block sizing nuances; vertical-align; bidi/RTL;
- * writing-modes.
+ * direct child's resolved top margin). Also out of scope: proportional/
+ * measured fonts (monospace only); inline-block sizing nuances; vertical-
+ * align; bidi/RTL; writing-modes; explicit `grid-column`/`grid-row` spans
+ * and `rowspan`.
  *
  * Memory discipline (kernel rules: no naked new/delete, no libc): the
  * DisplayList, its item array, and any scratch all come from the

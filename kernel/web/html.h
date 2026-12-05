@@ -24,14 +24,20 @@
  *   - <script>/<style>/<title>/<textarea> raw-text modes: their
  *     content is captured verbatim as a single Text child (entities
  *     are NOT decoded inside script/style) and not interpreted.
+ *   - <template> inert content: children inside <template> are parsed
+ *     into `Node::templateContent` (a detached `NodeKind::DocumentFragment`)
+ *     so they are not rendered, laid out, styled as live page styles, or
+ *     executed as live scripts.
+ *   - HTML5 table recovery & foster-parenting: implicit close of <td>/<th>/
+ *     <tr>/<tbody>/<thead>/<tfoot>, implicit <tr> for bare cells, and
+ *     foster-parenting of misplaced text/non-table elements appearing directly
+ *     inside <table>/<tbody>/<thead>/<tfoot>/<tr> before the <table> in its
+ *     parent.
  *
- * GAP (deliberately out of scope for v0 — revisit when CSS/layout
- * lands and demands more conformance):
- *   - Full HTML5 tree construction: table foster-parenting, the
- *     adoption-agency formatting-element algorithm, the insertion-
- *     mode state machine. We use a flat open-element stack with a
- *     handful of recovery rules, not the spec's mode machine.
- *   - <template> content document fragments.
+ * GAP (deliberately out of scope — revisit if fuller spec conformance is
+ * needed):
+ *   - The adoption-agency formatting-element algorithm and the full HTML5
+ *     insertion-mode state machine (beyond table recovery + foster-parenting).
  *   - SVG / MathML foreign-content namespaces.
  *   - Character-encoding sniffing: input is assumed UTF-8 / ASCII;
  *     bytes >= 0x80 pass through untouched.
@@ -76,12 +82,11 @@ Node* ParseHtml(const char* html, u32 len, Arena& arena);
 /// path. The synthetic ancestors are scratch — only the fragment's own
 /// children are returned under the detached container.
 ///
-/// GAP: this seeds the *initial insertion context* (the element-specific
-/// ancestor chain) but still drives the existing flat-stack tree builder,
-/// not the spec's full insertion-mode state machine. Foster-parenting of
-/// non-table content inside a table, the "in cell"/"in caption" mode
-/// transitions, and `<template>` content fragments remain unimplemented —
-/// revisit when CSS/layout demands fuller table conformance.
+/// Note: this seeds the *initial insertion context* (the element-specific
+/// ancestor chain) and drives the shared tree builder with table recovery,
+/// foster-parenting, and `<template>` inert content fragments. The full
+/// HTML5 adoption-agency algorithm and "in caption" mode transitions remain
+/// out of scope.
 Node* ParseHtmlFragment(const char* html, u32 len, Arena& arena, const char* contextTag = nullptr);
 
 /// Recursively concatenate the text content of `node` and all its

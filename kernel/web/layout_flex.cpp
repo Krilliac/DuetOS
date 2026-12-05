@@ -14,6 +14,12 @@
  *     `max-width` / `min-height` / `max-height` clamping
  *   - `gap`, `row-gap`, `column-gap`
  *   - `display: flex` (block-level) and `display: inline-flex` (shrink-wrap)
+ *   - `order` item sorting (stable sort preserving DOM order on ties)
+ *   - `align-content` (`flex-start`, `flex-end`, `center`, `space-between`,
+ *     `space-around`, `stretch`) for multi-line flex containers
+ *   - `align-items: baseline` / `align-self: baseline`
+ *   - Flex item `margin: auto` free-space absorption (main and cross axes)
+ *   - Per-edge borders and `overflow` clipping
  *   - Nested flex containers and anonymous text flex items
  *
  * Memory & security discipline:
@@ -25,9 +31,6 @@
  *   - Recursion is guarded by `kWebMaxWalkDepth` + `WebStackExhausted()`, and
  *     nested measurement / stretch re-layouts are bounded by `kMaxFlexMeasureOps`
  *     / `kMaxFlexRelayoutOps` to prevent exponential blowup on deep nesting.
- *
- * GAP (deliberately out of scope for this slice): `order`, `align-content`,
- * `align-items: baseline`, and flex item `margin: auto` free-space absorption.
  */
 
 #include "util/string.h"
@@ -49,10 +52,17 @@ constexpr u8 kFlagEmitted = 1u << 2;
 constexpr u8 kFlagDefiniteCross = 1u << 3;
 constexpr u8 kFlagIsFlexChild = 1u << 4;
 
+constexpr u8 kMarginAutoMainStart = 1u << 0;
+constexpr u8 kMarginAutoMainEnd = 1u << 1;
+constexpr u8 kMarginAutoCrossStart = 1u << 2;
+constexpr u8 kMarginAutoCrossEnd = 1u << 3;
+
 struct FlexItem
 {
     const Node* node = nullptr;
     const ComputedStyle* style = nullptr;
+
+    i32 order = 0;
 
     i32 mTop = 0;
     i32 mRight = 0;
@@ -62,7 +72,10 @@ struct FlexItem
     i32 pRight = 0;
     i32 pBot = 0;
     i32 pLeft = 0;
-    i32 bw = 0;
+    i32 bTop = 0;
+    i32 bRight = 0;
+    i32 bBot = 0;
+    i32 bLeft = 0;
 
     i32 mainPadBorder = 0;
     i32 crossPadBorder = 0;
@@ -82,6 +95,7 @@ struct FlexItem
     i32 measuredContentH = 0;
     i32 outerMain = 0;
     i32 outerCross = 0;
+    i32 baseline = 0; // distance from margin-box top to first text baseline (row mode)
 
     i32 posX = 0;
     i32 posY = 0;
@@ -96,6 +110,7 @@ struct FlexItem
 
     i8 violationSign = 0;
     u8 flags = 0;
+    u8 autoMargins = 0;
 };
 
 struct FlexLine
@@ -103,6 +118,7 @@ struct FlexLine
     u32 start = 0;
     u32 end = 0;
     i32 crossSize = 0;
+    i32 maxBaseline = 0;
 };
 
 bool HasNonWhitespace(const char* s)
@@ -133,6 +149,8 @@ AlignItems ResolveItemAlignment(AlignSelf self, AlignItems containerAlign)
         return AlignItems::FlexEnd;
     case AlignSelf::Center:
         return AlignItems::Center;
+    case AlignSelf::Baseline:
+        return AlignItems::Baseline;
     case AlignSelf::Auto:
     default:
         return containerAlign;
@@ -150,6 +168,55 @@ i64 ClampI64(i64 v, i64 lo, i64 hi)
         return hi;
     }
     return v;
+}
+
+i64 AlignContentExtraBefore(AlignContent ac, i64 freeCross, u32 l, u32 lineCount)
+{
+    const i64 clampedFree =
+        ClampI64(freeCross, -static_cast<i64>(kMaxLayoutPx) * 2, static_cast<i64>(kMaxLayoutPx) * 2);
+    switch (ac)
+    {
+    case AlignContent::FlexEnd:
+        return clampedFree;
+    case AlignContent::Center:
+        return clampedFree / 2;
+    case AlignContent::SpaceBetween:
+        if (clampedFree <= 0 || lineCount <= 1)
+        {
+            return 0;
+        }
+        return (clampedFree * static_cast<i64>(l)) / static_cast<i64>(lineCount - 1);
+    case AlignContent::SpaceAround:
+        if (clampedFree <= 0 || lineCount == 0)
+        {
+            return clampedFree / 2;
+        }
+        return (clampedFree * static_cast<i64>(2u * l + 1u)) / static_cast<i64>(2u * lineCount);
+    case AlignContent::Stretch:
+    case AlignContent::FlexStart:
+    default:
+        return 0;
+    }
+}
+
+// Compute the distance from an emitted row flex item's margin-box top to its
+// first inline text baseline. Falls back to the item's margin-box bottom when
+// the item contains no TextRun (CSS Flexbox §9.4).
+i32 ComputeItemBaseline(const LayoutCtx& ctx, const FlexItem& it)
+{
+    if (ctx.out != nullptr && ctx.out->items != nullptr && (it.flags & kFlagEmitted) != 0)
+    {
+        const u32 lim = (it.endItem <= ctx.out->count) ? it.endItem : ctx.out->count;
+        for (u32 d = it.startItem; d < lim; ++d)
+        {
+            const DisplayItem& di = ctx.out->items[d];
+            if (di.cmd == DisplayCmd::TextRun)
+            {
+                return SatAdd(it.mTop, SatAdd(di.rect.y, di.rect.h));
+            }
+        }
+    }
+    return it.outerCross;
 }
 
 // Track single-line unwrapped width across an inline subtree for max-content
@@ -294,9 +361,8 @@ i32 MeasureChildOuterIntrinsicWidth(LayoutCtx& ctx, const Node* child, const Com
     const i32 mR = EdgePx(cs->margin.right, refW);
     const i32 pL = PaddingPx(cs->padding.left, refW);
     const i32 pR = PaddingPx(cs->padding.right, refW);
-    const i32 bw =
-        (cs->border.style != BorderStyle::None && cs->border.width > 0) ? ClampNonNegPx(cs->border.width) : 0;
-    const i32 chrome = SatAdd(SatAdd(mL, mR), SatAdd(SatAdd(pL, pR), SatAdd(bw, bw)));
+    const ResolvedBorders rb = ResolveBorders(*cs);
+    const i32 chrome = SatAdd(SatAdd(mL, mR), SatAdd(SatAdd(pL, pR), rb.Horizontal()));
     const i32 innerAvail = ClampNonNegPx(SatSub(refW, chrome));
     const i32 cw = MeasureIntrinsicContentWidth(ctx, child, *cs, innerAvail, depth + 1);
     return ClampNonNegPx(SatAdd(cw, chrome));
@@ -363,16 +429,15 @@ i32 MeasureIntrinsicContentWidth(LayoutCtx& ctx, const Node* node, const Compute
                     const i32 mR = EdgePx(sub->margin.right, refW);
                     const i32 pL = PaddingPx(sub->padding.left, refW);
                     const i32 pR = PaddingPx(sub->padding.right, refW);
-                    const i32 bw = (sub->border.style != BorderStyle::None && sub->border.width > 0)
-                                       ? ClampNonNegPx(sub->border.width)
-                                       : 0;
+                    const ResolvedBorders subRb = ResolveBorders(*sub);
                     const i32 subMin =
                         sub->minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(sub->minWidth, refW, 0));
                     const i32 subMax = sub->maxWidth.IsAuto()
                                            ? kMaxLayoutPx
                                            : ClampNonNegPx(ResolveLength(sub->maxWidth, refW, kMaxLayoutPx));
                     const i32 base = ClampMinMaxPx(ClampNonNegPx(sub->flexBasis.value), subMin, subMax);
-                    itemW = ClampNonNegPx(SatAdd(base, SatAdd(SatAdd(mL, mR), SatAdd(SatAdd(pL, pR), SatAdd(bw, bw)))));
+                    itemW =
+                        ClampNonNegPx(SatAdd(base, SatAdd(SatAdd(mL, mR), SatAdd(SatAdd(pL, pR), subRb.Horizontal()))));
                 }
                 else
                 {
@@ -465,6 +530,10 @@ void EraseEmittedItem(LayoutCtx& ctx, FlexItem* items, u32 itemCount, FlexItem& 
         for (u32 i = eIdx; i < ctx.out->count; ++i)
         {
             ctx.out->items[i - removed] = ctx.out->items[i];
+            if (ctx.zKeys != nullptr && i < ctx.out->cap)
+            {
+                ctx.zKeys[i - removed] = ctx.zKeys[i];
+            }
         }
         ctx.out->count -= removed;
 
@@ -507,8 +576,8 @@ void ResizeEmittedBoxInPlace(LayoutCtx& ctx, const FlexItem& it, i32 contentW, i
     }
     const i32 padW = SatAdd(contentW, SatAdd(it.pLeft, it.pRight));
     const i32 padH = SatAdd(contentH, SatAdd(it.pTop, it.pBot));
-    const i32 bordW = SatAdd(padW, SatAdd(it.bw, it.bw));
-    const i32 bordH = SatAdd(padH, SatAdd(it.bw, it.bw));
+    const i32 bordW = SatAdd(padW, SatAdd(it.bLeft, it.bRight));
+    const i32 bordH = SatAdd(padH, SatAdd(it.bTop, it.bBot));
 
     if (it.bgSlot != kNoDisplaySlot && it.bgSlot < ctx.out->count)
     {
@@ -549,6 +618,22 @@ void EmitFlexItemAtOrigin(LayoutCtx& ctx, FlexItem& it, const ComputedStyle& con
     }
     it.endItem = ctx.out->count;
     it.flags = static_cast<u8>(it.flags | kFlagEmitted);
+    if ((it.flags & kFlagAnonText) == 0 && it.style != nullptr && it.style->hasZIndex &&
+        it.style->position == Position::Static)
+    {
+        // CSS Flexbox §5.4: a flex item with non-auto `z-index` creates a
+        // stacking context even when `position: static`.
+        u32 childStart = it.startItem;
+        if (it.bgSlot != kNoDisplaySlot && it.bgSlot + 1 > childStart)
+        {
+            childStart = it.bgSlot + 1;
+        }
+        if (it.borderSlot != kNoDisplaySlot && it.borderSlot + 1 > childStart)
+        {
+            childStart = it.borderSlot + 1;
+        }
+        FinalizeStackingContext(ctx, it.startItem, childStart, it.endItem, it.style->zIndex);
+    }
 }
 
 // Resolve flexible lengths (CSS Flexbox §9.7) for one flex line using strictly
@@ -858,7 +943,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
     const i32 pRight = PaddingPx(s.padding.right, cbWidth);
     const i32 pBot = PaddingPx(s.padding.bottom, cbWidth);
     const i32 pLeft = PaddingPx(s.padding.left, cbWidth);
-    const i32 bw = (s.border.style != BorderStyle::None && s.border.width > 0) ? ClampNonNegPx(s.border.width) : 0;
+    const ResolvedBorders rb = ResolveBorders(s);
 
     const i32 containerMinW = s.minWidth.IsAuto() ? 0 : ClampNonNegPx(ResolveLength(s.minWidth, cbWidth, 0));
     const i32 containerMaxW =
@@ -874,7 +959,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                          ? ClampNonNegPx(ResolvePercentPx(s.maxHeight.value, cbHeight))
                                          : kMaxLayoutPx);
 
-    const i32 hChrome = SatAdd(SatAdd(mLeft, mRight), SatAdd(SatAdd(pLeft, pRight), SatAdd(bw, bw)));
+    const i32 hChrome = SatAdd(SatAdd(mLeft, mRight), SatAdd(SatAdd(pLeft, pRight), rb.Horizontal()));
     const i32 autoBlockW = ClampNonNegPx(SatSub(cbWidth, hChrome));
 
     i32 containerW = 0;
@@ -925,11 +1010,18 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         definiteH = true;
     }
 
-    const i32 contentX = SatAdd(SatAdd(borderX, bw), pLeft);
-    const i32 contentTop = SatAdd(SatAdd(borderY, bw), pTop);
+    const i32 contentX = SatAdd(SatAdd(borderX, rb.leftW), pLeft);
+    const i32 contentTop = SatAdd(SatAdd(borderY, rb.topW), pTop);
 
     // Reserve container background + border slots BEFORE emitting items so
     // paint order matches CSS (container chrome behind flex items).
+    const u32 elemStart = ctx.out->count;
+    const i32 savedElemZ = ctx.currentElemZ;
+    if (s.position != Position::Static && s.hasZIndex)
+    {
+        ctx.currentElemZ = s.zIndex;
+    }
+
     u32 bgSlot = kNoDisplaySlot;
     u32 borderSlot = kNoDisplaySlot;
     if (s.backgroundColor.a != 0)
@@ -940,42 +1032,81 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         placeholder.href = selfHref;
         placeholder.hrefLen = selfHrefLen;
         placeholder.node = node;
-        if (ctx.out->Push(placeholder))
+        if (PushItem(ctx, placeholder))
         {
             bgSlot = ctx.out->count - 1;
         }
     }
-    if (bw > 0)
+    if (rb.HasAny())
     {
         DisplayItem placeholder;
-        placeholder.cmd = DisplayCmd::Border;
-        placeholder.color = s.border.color;
-        placeholder.borderWidth = bw;
+        PopulateBorderItem(placeholder, rb);
         placeholder.href = selfHref;
         placeholder.hrefLen = selfHrefLen;
         placeholder.node = node;
-        if (ctx.out->Push(placeholder))
+        if (PushItem(ctx, placeholder))
         {
             borderSlot = ctx.out->count - 1;
         }
     }
+    const u32 firstChildItem = ctx.out->count;
+
+    // A flex container establishes an independent formatting context (fresh float
+    // scope) and, if positioned, a containing block for `position: absolute`
+    // descendants.
+    const u32 savedFloatBase = ctx.floatBase;
+    ctx.floatBase = ctx.floatCount;
+
+    const bool isPositioned = (s.position != Position::Static);
+    const u32 savedPosToken = ctx.posCbToken;
+    u32 myPosToken = 0;
+    if (isPositioned)
+    {
+        myPosToken = ctx.nextPosToken++;
+        ctx.posCbToken = myPosToken;
+    }
+
+    const bool clipsOverflow = IsClippingOverflow(s.overflowX) || IsClippingOverflow(s.overflowY);
 
     auto finishContainer = [&](i32 finalW, i32 finalH) -> BoxEmitResult
     {
-        const i32 padX = SatAdd(borderX, bw);
-        const i32 padY = SatAdd(borderY, bw);
+        const i32 padX = SatAdd(borderX, rb.leftW);
+        const i32 padY = SatAdd(borderY, rb.topW);
         const i32 padW = SatAdd(finalW, SatAdd(pLeft, pRight));
         const i32 padH = SatAdd(finalH, SatAdd(pTop, pBot));
-        const i32 bordW = SatAdd(padW, SatAdd(bw, bw));
-        const i32 bordH = SatAdd(padH, SatAdd(bw, bw));
+        const i32 bordW = SatAdd(padW, rb.Horizontal());
+        const i32 bordH = SatAdd(padH, rb.Vertical());
+        const Rect padRect{padX, padY, padW, padH};
         if (bgSlot != kNoDisplaySlot && bgSlot < ctx.out->count)
         {
-            ctx.out->items[bgSlot].rect = Rect{padX, padY, padW, padH};
+            ctx.out->items[bgSlot].rect = padRect;
         }
         if (borderSlot != kNoDisplaySlot && borderSlot < ctx.out->count)
         {
             ctx.out->items[borderSlot].rect = Rect{borderX, borderY, bordW, bordH};
         }
+
+        // Restore float scope before draining positioned children.
+        ctx.floatCount = ctx.floatBase;
+        ctx.floatBase = savedFloatBase;
+
+        if (isPositioned)
+        {
+            ctx.posCbToken = savedPosToken;
+            DrainPositionedFor(ctx, myPosToken, padRect);
+        }
+
+        if (clipsOverflow)
+        {
+            ApplyClipToRange(ctx, firstChildItem, ctx.out->count, padRect);
+        }
+
+        if (isPositioned && s.hasZIndex)
+        {
+            FinalizeStackingContext(ctx, elemStart, firstChildItem, ctx.out->count, s.zIndex);
+        }
+        ctx.currentElemZ = savedElemZ;
+
         res.contentW = finalW;
         res.contentH = finalH;
         res.bgSlot = bgSlot;
@@ -983,14 +1114,15 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         return res;
     };
 
-    // Count renderable flex items (bound to fit css_arena's 64 KiB scratch).
+    // Count renderable in-flow flex items (out-of-flow absolute/fixed children
+    // are queued for deferred positioned layout instead of becoming flex items).
     constexpr u32 kMaxFlexItems = 60000u / static_cast<u32>(sizeof(FlexItem));
     u32 itemCount = 0;
-    for (const Node* c = node->firstChild; c != nullptr && itemCount < kMaxFlexItems; c = c->nextSibling)
+    for (const Node* c = node->firstChild; c != nullptr; c = c->nextSibling)
     {
         if (c->kind == NodeKind::Text)
         {
-            if (HasNonWhitespace(c->text))
+            if (HasNonWhitespace(c->text) && itemCount < kMaxFlexItems)
             {
                 ++itemCount;
             }
@@ -998,7 +1130,16 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         else if (c->kind == NodeKind::Element)
         {
             const ComputedStyle* cs = StyleOf(ctx, c);
-            if (cs != nullptr && cs->display != Display::None)
+            if (cs == nullptr || cs->display == Display::None)
+            {
+                continue;
+            }
+            if (cs->position == Position::Absolute || cs->position == Position::Fixed)
+            {
+                QueuePositioned(ctx, c, selfHref, contentX, contentTop, cs->position == Position::Fixed);
+                continue;
+            }
+            if (itemCount < kMaxFlexItems)
             {
                 ++itemCount;
             }
@@ -1042,9 +1183,9 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
     const i32 mainGap = isRow ? colGapPx : rowGapPx;
     const i32 crossGap = isRow ? rowGapPx : colGapPx;
 
-    // Step 1 & 2: collect items, resolve box metrics, min/max, and hypothetical
-    // main sizes.
-    const i32 pctWidthBasis = definiteW ? containerW : 0;
+    // Step 1: collect flex items and stable-sort by CSS `order` (preserving DOM
+    // order on ties) BEFORE measurement / emission so both layout and paint
+    // follow order-modified document order (CSS Flexbox §5.4).
     u32 idx = 0;
     for (const Node* c = node->firstChild; c != nullptr && idx < itemCount; c = c->nextSibling)
     {
@@ -1057,7 +1198,50 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             FlexItem& it = items[idx++];
             it.node = c;
             it.style = &s;
+            it.order = 0;
             it.flags = kFlagAnonText;
+        }
+        else if (c->kind == NodeKind::Element)
+        {
+            const ComputedStyle* cs = StyleOf(ctx, c);
+            if (cs == nullptr || cs->display == Display::None)
+            {
+                continue;
+            }
+            if (cs->position == Position::Absolute || cs->position == Position::Fixed)
+            {
+                continue;
+            }
+            FlexItem& it = items[idx++];
+            it.node = c;
+            it.style = cs;
+            it.order = cs->order;
+            it.flags = IsFlexDisplay(cs->display) ? kFlagIsFlexChild : 0u;
+        }
+    }
+    itemCount = idx;
+
+    // Stable insertion sort by `order`.
+    for (u32 i = 1; i < itemCount; ++i)
+    {
+        const FlexItem keyItem = items[i];
+        u32 j = i;
+        while (j > 0 && items[j - 1].order > keyItem.order)
+        {
+            items[j] = items[j - 1];
+            --j;
+        }
+        items[j] = keyItem;
+    }
+
+    // Step 2: resolve box metrics, min/max, auto margins, and hypothetical main sizes.
+    const i32 pctWidthBasis = definiteW ? containerW : 0;
+    for (u32 i = 0; i < itemCount; ++i)
+    {
+        FlexItem& it = items[i];
+        const Node* c = it.node;
+        if ((it.flags & kFlagAnonText) != 0)
+        {
             it.flexGrow = 0;
             it.flexShrink = kFlexFactorScale;
             it.minMainContent = 0;
@@ -1085,22 +1269,56 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             it.hypoOuterMain = it.hypoMainContent;
             continue;
         }
-        if (c->kind != NodeKind::Element)
-        {
-            continue;
-        }
-        const ComputedStyle* cs = StyleOf(ctx, c);
-        if (cs == nullptr || cs->display == Display::None)
-        {
-            continue;
-        }
 
-        FlexItem& it = items[idx++];
-        it.node = c;
-        it.style = cs;
-        it.flags = IsFlexDisplay(cs->display) ? kFlagIsFlexChild : 0u;
+        const ComputedStyle* cs = it.style;
         it.flexGrow = cs->flexGrow;
         it.flexShrink = cs->flexShrink;
+
+        // Track logical auto margins for main-axis and cross-axis free-space absorption.
+        u8 autoM = 0;
+        const bool autoL = cs->margin.left.IsAuto();
+        const bool autoR = cs->margin.right.IsAuto();
+        const bool autoT = cs->margin.top.IsAuto();
+        const bool autoB = cs->margin.bottom.IsAuto();
+        if (isRow)
+        {
+            if (isMainReverse ? autoR : autoL)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoMainStart);
+            }
+            if (isMainReverse ? autoL : autoR)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoMainEnd);
+            }
+            if (isWrapReverse ? autoB : autoT)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoCrossStart);
+            }
+            if (isWrapReverse ? autoT : autoB)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoCrossEnd);
+            }
+        }
+        else
+        {
+            if (isMainReverse ? autoB : autoT)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoMainStart);
+            }
+            if (isMainReverse ? autoT : autoB)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoMainEnd);
+            }
+            if (isWrapReverse ? autoR : autoL)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoCrossStart);
+            }
+            if (isWrapReverse ? autoL : autoR)
+            {
+                autoM = static_cast<u8>(autoM | kMarginAutoCrossEnd);
+            }
+        }
+        it.autoMargins = autoM;
 
         it.mTop = EdgePx(cs->margin.top, pctWidthBasis);
         it.mRight = EdgePx(cs->margin.right, pctWidthBasis);
@@ -1110,10 +1328,14 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         it.pRight = PaddingPx(cs->padding.right, pctWidthBasis);
         it.pBot = PaddingPx(cs->padding.bottom, pctWidthBasis);
         it.pLeft = PaddingPx(cs->padding.left, pctWidthBasis);
-        it.bw = (cs->border.style != BorderStyle::None && cs->border.width > 0) ? ClampNonNegPx(cs->border.width) : 0;
+        const ResolvedBorders irb = ResolveBorders(*cs);
+        it.bTop = irb.topW;
+        it.bRight = irb.rightW;
+        it.bBot = irb.bottomW;
+        it.bLeft = irb.leftW;
 
-        const i32 hPadBorder = SatAdd(SatAdd(it.pLeft, it.pRight), SatAdd(it.bw, it.bw));
-        const i32 vPadBorder = SatAdd(SatAdd(it.pTop, it.pBot), SatAdd(it.bw, it.bw));
+        const i32 hPadBorder = SatAdd(SatAdd(it.pLeft, it.pRight), irb.Horizontal());
+        const i32 vPadBorder = SatAdd(SatAdd(it.pTop, it.pBot), irb.Vertical());
         const i32 hMargin = SatAdd(it.mLeft, it.mRight);
         const i32 vMargin = SatAdd(it.mTop, it.mBot);
 
@@ -1150,6 +1372,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
 
         const bool isImg = (c->tag != nullptr && duetos::core::StrEqual(c->tag, "img"));
         const AlignItems effAlign = ResolveItemAlignment(cs->alignSelf, s.alignItems);
+        const bool hasAutoCross = ((autoM & (kMarginAutoCrossStart | kMarginAutoCrossEnd)) != 0);
 
         if (isRow)
         {
@@ -1199,7 +1422,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 initCrossW =
                     ClampMinMaxPx(ClampNonNegPx(ResolvePercentPx(cs->width.value, containerW)), itemMinW, itemMaxW);
             }
-            else if (effAlign == AlignItems::Stretch && !isWrap && definiteW)
+            else if (effAlign == AlignItems::Stretch && !hasAutoCross && !isWrap && definiteW)
             {
                 const i32 availCross = ClampNonNegPx(SatSub(containerW, SatAdd(hMargin, hPadBorder)));
                 initCrossW = ClampMinMaxPx(availCross, itemMinW, itemMaxW);
@@ -1363,17 +1586,48 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 }
             }
             it.outerCross = SatAdd(SatAdd(it.finalCrossContent, it.crossPadBorder), it.crossMargin);
+            it.baseline = ComputeItemBaseline(ctx, it);
         }
 
         i64 totalLineCross = (lineCount > 1) ? static_cast<i64>(crossGap) * static_cast<i64>(lineCount - 1) : 0;
         for (u32 l = 0; l < lineCount; ++l)
         {
             i32 maxCross = 0;
+            i32 maxAscent = 0;
+            i32 maxDescent = 0;
+            bool anyBaseline = false;
             for (u32 i = lines[l].start; i < lines[l].end; ++i)
             {
-                if (items[i].outerCross > maxCross)
+                const FlexItem& it = items[i];
+                const AlignItems effAlign = ((it.flags & kFlagAnonText) != 0)
+                                                ? s.alignItems
+                                                : ResolveItemAlignment(it.style->alignSelf, s.alignItems);
+                const bool hasAutoCross = ((it.autoMargins & (kMarginAutoCrossStart | kMarginAutoCrossEnd)) != 0);
+                if (effAlign == AlignItems::Baseline && !hasAutoCross)
                 {
-                    maxCross = items[i].outerCross;
+                    anyBaseline = true;
+                    if (it.baseline > maxAscent)
+                    {
+                        maxAscent = it.baseline;
+                    }
+                    const i32 desc = SatSub(it.outerCross, it.baseline);
+                    if (desc > maxDescent)
+                    {
+                        maxDescent = desc;
+                    }
+                }
+                else if (it.outerCross > maxCross)
+                {
+                    maxCross = it.outerCross;
+                }
+            }
+            if (anyBaseline)
+            {
+                lines[l].maxBaseline = maxAscent;
+                const i32 baseH = SatAdd(maxAscent, maxDescent);
+                if (baseH > maxCross)
+                {
+                    maxCross = baseH;
                 }
             }
             lines[l].crossSize = maxCross;
@@ -1388,13 +1642,27 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             lines[0].crossSize = containerH;
         }
+        else if (s.hasAlignContent && s.alignContent == AlignContent::Stretch && lineCount > 0)
+        {
+            const i64 freeCross = static_cast<i64>(containerH) - totalLineCross;
+            if (freeCross > 0)
+            {
+                for (u32 l = 0; l < lineCount; ++l)
+                {
+                    const i64 share = (freeCross * static_cast<i64>(l + 1u)) / static_cast<i64>(lineCount) -
+                                      (freeCross * static_cast<i64>(l)) / static_cast<i64>(lineCount);
+                    lines[l].crossSize = SatAdd(lines[l].crossSize, ClampNonNegPx(share));
+                }
+            }
+        }
 
         for (u32 l = 0; l < lineCount; ++l)
         {
             for (u32 i = lines[l].start; i < lines[l].end; ++i)
             {
                 FlexItem& it = items[i];
-                if ((it.flags & kFlagAnonText) != 0 || (it.flags & kFlagDefiniteCross) != 0)
+                if ((it.flags & kFlagAnonText) != 0 || (it.flags & kFlagDefiniteCross) != 0 ||
+                    (it.autoMargins & (kMarginAutoCrossStart | kMarginAutoCrossEnd)) != 0)
                 {
                     continue;
                 }
@@ -1487,13 +1755,27 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         {
             lines[0].crossSize = containerW;
         }
+        else if (s.hasAlignContent && s.alignContent == AlignContent::Stretch && lineCount > 0)
+        {
+            const i64 freeCross = static_cast<i64>(containerW) - totalLineCross;
+            if (freeCross > 0)
+            {
+                for (u32 l = 0; l < lineCount; ++l)
+                {
+                    const i64 share = (freeCross * static_cast<i64>(l + 1u)) / static_cast<i64>(lineCount) -
+                                      (freeCross * static_cast<i64>(l)) / static_cast<i64>(lineCount);
+                    lines[l].crossSize = SatAdd(lines[l].crossSize, ClampNonNegPx(share));
+                }
+            }
+        }
 
         for (u32 l = 0; l < lineCount; ++l)
         {
             for (u32 i = lines[l].start; i < lines[l].end; ++i)
             {
                 FlexItem& it = items[i];
-                if ((it.flags & kFlagAnonText) != 0 || (it.flags & kFlagDefiniteCross) != 0)
+                if ((it.flags & kFlagAnonText) != 0 || (it.flags & kFlagDefiniteCross) != 0 ||
+                    (it.autoMargins & (kMarginAutoCrossStart | kMarginAutoCrossEnd)) != 0)
                 {
                     continue;
                 }
@@ -1525,36 +1807,85 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
         }
     }
 
-    // Step 6 & 7: main-axis (`justify-content`) and cross-axis (`align-items` /
-    // `align-self`) positioning across all flex lines.
+    // Step 6 & 7: main-axis (`justify-content` + auto margins) and cross-axis
+    // (`align-content`, `align-items` / `align-self`, baseline, auto margins)
+    // positioning across all flex lines.
     const i32 containerMain = isRow ? containerW : containerH;
     const i32 containerCross = isRow ? containerH : containerW;
 
-    i32 lineCrossCursor = isWrapReverse ? containerCross : 0;
+    i64 sumLinesCross = (lineCount > 1) ? static_cast<i64>(crossGap) * static_cast<i64>(lineCount - 1) : 0;
+    for (u32 l = 0; l < lineCount; ++l)
+    {
+        sumLinesCross += static_cast<i64>(lines[l].crossSize);
+    }
+    const i64 freeCross = static_cast<i64>(containerCross) - sumLinesCross;
+    const AlignContent effAlignContent = (isWrap && s.hasAlignContent) ? s.alignContent : AlignContent::FlexStart;
+
+    i64 logicalCrossCursor = 0;
     for (u32 l = 0; l < lineCount; ++l)
     {
         const FlexLine& line = lines[l];
         const u32 n = line.end - line.start;
-        if (isWrapReverse)
-        {
-            lineCrossCursor = SatSub(lineCrossCursor, line.crossSize);
-        }
-        const i32 lineCrossStart = lineCrossCursor;
+        const i64 acExtra = isWrap ? AlignContentExtraBefore(effAlignContent, freeCross, l, lineCount) : 0;
+        const i64 logicalLineStart = logicalCrossCursor + acExtra;
+        logicalCrossCursor += static_cast<i64>(line.crossSize) + static_cast<i64>(crossGap);
+        const i32 lineCrossStart =
+            isWrapReverse
+                ? ClampLayoutPx(static_cast<i64>(containerCross) - logicalLineStart - static_cast<i64>(line.crossSize))
+                : ClampLayoutPx(logicalLineStart);
 
         i64 usedMain = (n > 1) ? static_cast<i64>(mainGap) * static_cast<i64>(n - 1) : 0;
+        u32 autoMainCount = 0;
         for (u32 i = line.start; i < line.end; ++i)
         {
             usedMain += static_cast<i64>(items[i].outerMain);
+            if ((items[i].autoMargins & kMarginAutoMainStart) != 0)
+            {
+                ++autoMainCount;
+            }
+            if ((items[i].autoMargins & kMarginAutoMainEnd) != 0)
+            {
+                ++autoMainCount;
+            }
         }
         const i64 freeMain = static_cast<i64>(containerMain) - usedMain;
+        const bool useAutoMain = (autoMainCount > 0 && freeMain > 0);
+        const i64 clampedFreeMain = useAutoMain ? ClampI64(freeMain, 0, static_cast<i64>(kMaxLayoutPx) * 2) : 0;
+        u32 autoMainIdx = 0;
 
         i64 baseCursor = 0;
         for (u32 k = 0; k < n; ++k)
         {
             FlexItem& it = items[line.start + k];
-            const i64 extra = JustifyExtraBefore(s.justifyContent, freeMain, k, n);
-            const i64 outerMainStart = baseCursor + extra;
-            baseCursor += static_cast<i64>(it.outerMain) + static_cast<i64>(mainGap);
+            i64 outerMainStart = 0;
+            if (useAutoMain)
+            {
+                if ((it.autoMargins & kMarginAutoMainStart) != 0)
+                {
+                    const i64 share =
+                        (clampedFreeMain * static_cast<i64>(autoMainIdx + 1u)) / static_cast<i64>(autoMainCount) -
+                        (clampedFreeMain * static_cast<i64>(autoMainIdx)) / static_cast<i64>(autoMainCount);
+                    baseCursor += share;
+                    ++autoMainIdx;
+                }
+                outerMainStart = baseCursor;
+                baseCursor += static_cast<i64>(it.outerMain);
+                if ((it.autoMargins & kMarginAutoMainEnd) != 0)
+                {
+                    const i64 share =
+                        (clampedFreeMain * static_cast<i64>(autoMainIdx + 1u)) / static_cast<i64>(autoMainCount) -
+                        (clampedFreeMain * static_cast<i64>(autoMainIdx)) / static_cast<i64>(autoMainCount);
+                    baseCursor += share;
+                    ++autoMainIdx;
+                }
+                baseCursor += static_cast<i64>(mainGap);
+            }
+            else
+            {
+                const i64 extra = JustifyExtraBefore(s.justifyContent, freeMain, k, n);
+                outerMainStart = baseCursor + extra;
+                baseCursor += static_cast<i64>(it.outerMain) + static_cast<i64>(mainGap);
+            }
 
             i32 mainBorderPos = 0;
             if (!isMainReverse)
@@ -1574,20 +1905,49 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                                             ? s.alignItems
                                             : ResolveItemAlignment(it.style->alignSelf, s.alignItems);
             const i32 crossFree = SatSub(line.crossSize, it.outerCross);
+            const bool autoCS = ((it.autoMargins & kMarginAutoCrossStart) != 0);
+            const bool autoCE = ((it.autoMargins & kMarginAutoCrossEnd) != 0);
             i32 crossOff = 0;
-            switch (effAlign)
+            if (autoCS && autoCE)
             {
-            case AlignItems::FlexEnd:
-                crossOff = isWrapReverse ? 0 : crossFree;
-                break;
-            case AlignItems::Center:
-                crossOff = crossFree / 2;
-                break;
-            case AlignItems::Stretch:
-            case AlignItems::FlexStart:
-            default:
-                crossOff = isWrapReverse ? crossFree : 0;
-                break;
+                crossOff = (crossFree > 0) ? (crossFree / 2) : 0;
+            }
+            else if (autoCS)
+            {
+                const i32 pos = (crossFree > 0) ? crossFree : 0;
+                crossOff = isWrapReverse ? 0 : pos;
+            }
+            else if (autoCE)
+            {
+                const i32 pos = (crossFree > 0) ? crossFree : 0;
+                crossOff = isWrapReverse ? pos : 0;
+            }
+            else
+            {
+                switch (effAlign)
+                {
+                case AlignItems::FlexEnd:
+                    crossOff = isWrapReverse ? 0 : crossFree;
+                    break;
+                case AlignItems::Center:
+                    crossOff = crossFree / 2;
+                    break;
+                case AlignItems::Baseline:
+                    if (isRow)
+                    {
+                        crossOff = SatSub(line.maxBaseline, it.baseline);
+                    }
+                    else
+                    {
+                        crossOff = isWrapReverse ? crossFree : 0;
+                    }
+                    break;
+                case AlignItems::Stretch:
+                case AlignItems::FlexStart:
+                default:
+                    crossOff = isWrapReverse ? crossFree : 0;
+                    break;
+                }
             }
             const i32 crossStartMargin = isRow ? it.mTop : it.mLeft;
             const i32 crossBorderPos = SatAdd(SatAdd(lineCrossStart, crossOff), crossStartMargin);
@@ -1603,19 +1963,10 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
                 it.posY = mainBorderPos;
             }
         }
-
-        if (isWrapReverse)
-        {
-            lineCrossCursor = SatSub(lineCrossCursor, crossGap);
-        }
-        else
-        {
-            lineCrossCursor = SatAdd(lineCrossCursor, SatAdd(line.crossSize, crossGap));
-        }
     }
 
     // Step 8: translate every item's emitted DisplayList slice to its final
-    // viewport coordinates.
+    // viewport coordinates (also shifting any inner overflow clip rects).
     if (ctx.out != nullptr && ctx.out->items != nullptr)
     {
         for (u32 i = 0; i < itemCount; ++i)
@@ -1628,11 +1979,7 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
             const i32 dx = SatAdd(contentX, it.posX);
             const i32 dy = SatAdd(contentTop, it.posY);
             const u32 end = (it.endItem <= ctx.out->count) ? it.endItem : ctx.out->count;
-            for (u32 d = it.startItem; d < end; ++d)
-            {
-                ctx.out->items[d].rect.x = SatAdd(ctx.out->items[d].rect.x, dx);
-                ctx.out->items[d].rect.y = SatAdd(ctx.out->items[d].rect.y, dy);
-            }
+            ShiftItemRange(ctx, it.startItem, end, dx, dy);
         }
     }
 
@@ -1641,6 +1988,11 @@ BoxEmitResult LayoutFlexCore(LayoutCtx& ctx, const Node* node, i32 borderX, i32 
 }
 
 } // namespace
+
+i32 MeasureNodeIntrinsicWidth(LayoutCtx& ctx, const Node* node, const ComputedStyle& cs, i32 availW)
+{
+    return MeasureIntrinsicContentWidth(ctx, node, cs, availW, 0);
+}
 
 BoxEmitResult LayoutFlexBoxFixed(LayoutCtx& ctx, const Node* node, i32 borderX, i32 borderY, i32 forcedContentW,
                                  i32 forcedContentH, i32 cbWidth, i32 cbHeight, const char* linkHref)
@@ -1664,22 +2016,39 @@ i32 LayoutFlexContainer(LayoutCtx& ctx, const Node* node, i32 cbX, i32 cbWidth, 
 
     const i32 mTop = EdgePx(s.margin.top, cbWidth);
     const i32 mBot = EdgePx(s.margin.bottom, cbWidth);
-    const i32 mLeft = EdgePx(s.margin.left, cbWidth);
     const i32 pTop = PaddingPx(s.padding.top, cbWidth);
     const i32 pBot = PaddingPx(s.padding.bottom, cbWidth);
-    const i32 bw = (s.border.style != BorderStyle::None && s.border.width > 0) ? ClampNonNegPx(s.border.width) : 0;
+    const i32 pLeft = PaddingPx(s.padding.left, cbWidth);
+    const i32 pRight = PaddingPx(s.padding.right, cbWidth);
+    const ResolvedBorders rb = ResolveBorders(s);
 
     // A flex container establishes a new formatting context: its outer top
     // margin collapses with the preceding BFC sibling, never with its items.
     const i32 incomingTop = CollapseMargins(*carryMargin, mTop);
-    const i32 borderX = SatAdd(cbX, mLeft);
+    const bool hasAutoHoriz = s.margin.left.IsAuto() || s.margin.right.IsAuto();
+    const i32 initLeft = hasAutoHoriz ? 0 : EdgePx(s.margin.left, cbWidth);
+    const i32 borderX = SatAdd(cbX, initLeft);
     const i32 borderY = SatAdd(originY, incomingTop);
 
+    const u32 startItem = ctx.out->count;
     const BoxEmitResult box =
         LayoutFlexCore(ctx, node, borderX, borderY, /*forcedContentW=*/-1, /*forcedContentH=*/-1, cbWidth,
                        /*cbHeight=*/-1, linkHref);
 
-    const i32 borderBoxH = SatAdd(SatAdd(box.contentH, SatAdd(pTop, pBot)), SatAdd(bw, bw));
+    const i32 borderBoxW = SatAdd(SatAdd(box.contentW, SatAdd(pLeft, pRight)), rb.Horizontal());
+    const i32 borderBoxH = SatAdd(SatAdd(box.contentH, SatAdd(pTop, pBot)), rb.Vertical());
+
+    if (hasAutoHoriz)
+    {
+        i32 autoML = 0;
+        i32 autoMR = 0;
+        ResolveBlockHorizMargins(s, cbWidth, borderBoxW, autoML, autoMR);
+        if (autoML != 0)
+        {
+            ShiftItemRange(ctx, startItem, ctx.out->count, autoML, 0);
+        }
+    }
+
     *carryMargin = mBot;
     return SatAdd(borderY, borderBoxH);
 }

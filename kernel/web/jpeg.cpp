@@ -608,7 +608,7 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
 
         if (m == 0xC0) // SOF0 — baseline
         {
-            if (bodyLen < 6)
+            if (d.numComp != 0u || bodyLen < 6)
                 return 0;
             const u8 prec = body[0];
             d.height = Rd16(body + 1);
@@ -660,7 +660,7 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
                 const u8 pq = body[q] >> 4;   // precision: 0 = 8-bit, 1 = 16-bit
                 const u8 tq = body[q] & 0x0F; // table id
                 ++q;
-                if (tq > 3)
+                if (pq > 1 || tq > 3)
                     return 0;
                 const u32 need = (pq ? 128u : 64u);
                 if (q + need > bodyLen)
@@ -719,11 +719,12 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
         }
         else if (m == 0xDA) // SOS
         {
-            if (bodyLen < 1)
+            if (d.numComp == 0u || d.width == 0u || d.height == 0u || bodyLen < 1)
                 return 0;
             const u8 ns = body[0];
             if (ns != d.numComp || bodyLen < 1u + ns * 2u + 3u)
                 return 0;
+            u8 seenMask = 0;
             for (u32 i = 0; i < ns; ++i)
             {
                 const u8 cs = body[1 + i * 2];
@@ -736,8 +737,9 @@ u32 ParseHeaders(Decoder& d, bool& unsupported)
                 for (u32 j = 0; j < d.numComp; ++j)
                     if (d.comp[j].id == cs)
                         ci = j;
-                if (ci == d.numComp)
+                if (ci == d.numComp || (seenMask & static_cast<u8>(1u << ci)) != 0u)
                     return 0;
+                seenMask = static_cast<u8>(seenMask | static_cast<u8>(1u << ci));
                 d.comp[ci].dcTable = td;
                 d.comp[ci].acTable = ta;
             }
@@ -958,6 +960,83 @@ void ComposeRgba(Decoder& d, JpegImage* out)
 }
 
 } // namespace
+
+bool JpegProbeHeader(const u8* data, u32 len, JpegHeaderInfo* out)
+{
+    if (out == nullptr)
+        return false;
+    *out = JpegHeaderInfo{};
+    if (!JpegHasMagic(data, len) || len < 4u || len > kJpegMaxInputBytes)
+        return false;
+
+    u32 off = 2u;
+    while (off < len)
+    {
+        if (data[off] != 0xFFu)
+            return false;
+        while (off < len && data[off] == 0xFFu)
+            ++off;
+        if (off >= len)
+            return false;
+        const u8 marker = data[off++];
+        if (marker == 0x00u || marker == 0x01u || (marker >= 0xD0u && marker <= 0xD8u))
+            continue;
+        if (marker == 0xD9u || marker == 0xDAu)
+            return false; // EOI or SOS before SOF
+        if (off + 2u > len)
+            return false;
+        const u32 seg = (static_cast<u32>(data[off]) << 8u) | data[off + 1u];
+        if (seg < 2u || seg > len - off)
+            return false;
+        const u8* body = data + off + 2u;
+        const u32 bodyLen = seg - 2u;
+
+        const bool isSof =
+            (marker >= 0xC0u && marker <= 0xCFu && marker != 0xC4u && marker != 0xC8u && marker != 0xCCu);
+        if (isSof)
+        {
+            if (bodyLen < 6u)
+                return false;
+            const u8 prec = body[0];
+            const u32 height = (static_cast<u32>(body[1]) << 8u) | body[2];
+            const u32 width = (static_cast<u32>(body[3]) << 8u) | body[4];
+            const u8 comps = body[5];
+            if (width == 0u || height == 0u || width > kJpegMaxDimension || height > kJpegMaxDimension)
+                return false;
+            if (comps == 0u || bodyLen < 6u + static_cast<u32>(comps) * 3u)
+                return false;
+            out->width = width;
+            out->height = height;
+            out->precision = prec;
+            out->components = comps;
+            out->sofMarker = marker;
+            out->baseline = (marker == 0xC0u && prec == 8u && (comps == 1u || comps == 3u));
+            out->ok = true;
+            return true;
+        }
+        off += seg;
+    }
+    return false;
+}
+
+u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components)
+{
+    if (width == 0u || height == 0u || width > kJpegMaxDimension || height > kJpegMaxDimension)
+        return 0u;
+    if (components != 1u && components != 3u)
+        return 0u;
+    // Max MCU rounding is 16x16 (hSamp/vSamp in {1,2}); each plane and the
+    // final RGBA8888 output is 16-byte aligned in PngArena.
+    const u64 pw = ((static_cast<u64>(width) + 15u) / 16u) * 16u;
+    const u64 ph = ((static_cast<u64>(height) + 15u) / 16u) * 16u;
+    const u64 planeBytes = pw * ph;
+    const u64 planesTotal = static_cast<u64>(components) * (planeBytes + 16u);
+    const u64 rgbaBytes = static_cast<u64>(width) * static_cast<u64>(height) * 4u + 16u;
+    const u64 total = planesTotal + rgbaBytes + 64u;
+    if (total > 0xFFFFFFFFull)
+        return 0u;
+    return total;
+}
 
 bool JpegDecode(const u8* data, u32 len, PngArena& arena, JpegImage* out)
 {

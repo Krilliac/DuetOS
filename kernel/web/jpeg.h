@@ -67,6 +67,35 @@ struct JpegImage
     u8* pixels = nullptr; // width * height * 4 bytes, R,G,B,A order
 };
 
+/// Parsed SOF frame metadata returned by `JpegProbeHeader`.
+struct JpegHeaderInfo
+{
+    u32 width = 0;
+    u32 height = 0;
+    u8 precision = 0;
+    u8 components = 0;
+    u8 sofMarker = 0;
+    bool baseline = false; // true iff SOF0, 8-bit, 1 or 3 components
+    bool ok = false;
+};
+
+/// Fast SOI magic check (`FF D8`). Safe on null/short buffers.
+inline bool JpegHasMagic(const u8* data, u32 len)
+{
+    return data != nullptr && len >= 2u && data[0] == 0xFFu && data[1] == 0xD8u;
+}
+
+/// Probe a JPEG buffer's SOI and first SOF segment without decoding entropy
+/// data. Validates dimensions against `kJpegMaxDimension` and bounds-checks
+/// every marker segment. Returns true iff a structurally valid SOF frame was
+/// found (`out->baseline` indicates whether `JpegDecode` supports it).
+bool JpegProbeHeader(const u8* data, u32 len, JpegHeaderInfo* out);
+
+/// Compute a safe upper bound (in bytes) on the `PngArena` backing buffer
+/// needed by `JpegDecode` for the given dimensions and component count.
+/// Returns 0 on invalid/oversize dimensions or arithmetic overflow.
+u64 JpegEstimateArenaBytes(u32 width, u32 height, u8 components);
+
 /// Decode a baseline JPEG in `data` (`len` bytes) to RGBA8888. On
 /// success fills `out` (width, height, and `pixels` allocated from
 /// `arena`) and returns true. On any malformed / unsupported /

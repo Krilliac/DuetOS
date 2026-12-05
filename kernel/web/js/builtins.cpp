@@ -21,6 +21,15 @@ namespace duetos::web::js
 
 using namespace duetos::core;
 
+// Helper: allocate a JsString and wrap it in JsValue, surfacing OutOfMemory on null.
+static Result<JsValue> MakeStrVal(Arena& a, const char* s, u32 n)
+{
+    JsString* js = MakeString(a, s, n);
+    if (!js)
+        return Err{ErrorCode::OutOfMemory};
+    return JsValue::Str(js);
+}
+
 // Helper: make a bound native JsFunction.
 static JsValue NativeFnVal(Interp& I, u16 id, const char* name)
 {
@@ -173,6 +182,22 @@ Result<void> InstallBuiltins(Interp& I)
     Arena& a = I.arena;
     Env* g = I.global;
 
+    // Reset dynamic VM stack & regex scratch pointers in case the arena was rewound in place.
+    I.frameChunks = nullptr;
+    I.frameChunkCount = 0;
+    I.frameTop = 0;
+    I.frameArenaBase = nullptr;
+    I.frameArenaStamp = 0;
+    I.argChunks = nullptr;
+    I.argChunkCount = 0;
+    I.argTop = 0;
+    I.argArenaBase = nullptr;
+    I.argArenaStamp = 0;
+    I.reScratch = ReScratch{};
+    I.nativeDepth = 0;
+    I.hasPendingThrow = false;
+    I.pendingThrow = JsValue::Undefined();
+
     // Object.prototype: the shared root of the prototype chain. It has
     // no [[Prototype]] of its own (proto stays null = chain end) and
     // carries the inherited toString/valueOf. Created first so every
@@ -184,6 +209,30 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(objectProto, a, "valueOf", 7, NativeFnVal(I, kObjValueOf, "valueOf"));
     ObjSet(objectProto, a, "hasOwnProperty", 14, NativeFnVal(I, kObjHasOwnProperty, "hasOwnProperty"));
     I.objectProto = objectProto;
+
+    // Error.prototype (inherits Object.prototype, provides Error.prototype.toString).
+    JsObject* errorProto = ObjNew(a, false);
+    if (!errorProto)
+        return Err{ErrorCode::OutOfMemory};
+    errorProto->proto = objectProto;
+    JsString* errDefName = MakeString(a, "Error", 5);
+    JsString* errDefMsg = MakeString(a, "", 0);
+    if (!errDefName || !errDefMsg)
+        return Err{ErrorCode::OutOfMemory};
+    ObjSet(errorProto, a, "name", 4, JsValue::Str(errDefName));
+    ObjSet(errorProto, a, "message", 7, JsValue::Str(errDefMsg));
+    ObjSet(errorProto, a, "toString", 8, NativeFnVal(I, kErrToString, "toString"));
+    I.errorProto = errorProto;
+
+    // Well-known Symbol.toPrimitive.
+    JsSymbol* symTp = a.New<JsSymbol>();
+    if (!symTp)
+        return Err{ErrorCode::OutOfMemory};
+    symTp->id = kSymToPrimitive;
+    symTp->desc = "Symbol.toPrimitive";
+    symTp->descLen = 18;
+    I.symToPrimitive = symTp;
+    I.nextSymbolId = 16;
 
     // Object global, with Object.prototype reachable as a property.
     JsObject* objectCtor = ObjNew(a, false);
@@ -197,12 +246,20 @@ Result<void> InstallBuiltins(Interp& I)
     ObjSet(objectCtor, a, "assign", 6, NativeFnVal(I, kObjAssign, "assign"));
     EnvDefine(g, a, "Object", 6, JsValue::Obj(objectCtor));
 
-    // Array global with Array.isArray
-    JsObject* arrayCtor = MakeNamespace(I);
-    if (!arrayCtor)
-        return Err{ErrorCode::OutOfMemory};
-    ObjSet(arrayCtor, a, "isArray", 7, NativeFnVal(I, kArrIsArray, "isArray"));
-    EnvDefine(g, a, "Array", 5, JsValue::Obj(arrayCtor));
+    // Array global constructor (with Array.isArray static resolved on kArrCtor).
+    EnvDefine(g, a, "Array", 5, NativeFnVal(I, kArrCtor, "Array"));
+
+    // Symbol global (with Symbol.toPrimitive static resolved on kSymbolCtor).
+    EnvDefine(g, a, "Symbol", 6, NativeFnVal(I, kSymbolCtor, "Symbol"));
+
+    // Error / TypeError / RangeError constructors.
+    EnvDefine(g, a, "Error", 5, NativeFnVal(I, kErrorCtor, "Error"));
+    EnvDefine(g, a, "TypeError", 9, NativeFnVal(I, kTypeErrorCtor, "TypeError"));
+    EnvDefine(g, a, "RangeError", 10, NativeFnVal(I, kRangeErrorCtor, "RangeError"));
+
+    // Global numeric constants.
+    EnvDefine(g, a, "Infinity", 8, JsValue::Float(Sf32Inf()));
+    EnvDefine(g, a, "NaN", 3, JsValue::Float(Sf32QNaN()));
 
     // String global with String.fromCharCode
     JsObject* stringCtor = MakeNamespace(I);
@@ -280,8 +337,42 @@ static bool NameEq(const char* a, u32 an, const char* lit)
     return true;
 }
 
+Result<JsValue> GetSymbolMember(Interp& I, const JsValue& obj, u32 symId)
+{
+    if (obj.type == JsType::Null)
+        return ThrowTypeError(I, "Cannot read properties of null");
+    if (obj.type == JsType::Undefined)
+        return ThrowTypeError(I, "Cannot read properties of undefined");
+    if (obj.type == JsType::Object && obj.as.obj)
+    {
+        JsValue v{};
+        for (const JsObject* cur = obj.as.obj; cur; cur = cur->proto)
+            if (ObjGetSym(cur, symId, v))
+                return v;
+    }
+    return JsValue::Undefined();
+}
+
 Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u32 keyLen)
 {
+    if (obj.type == JsType::Null)
+        return ThrowTypeError(I, "Cannot read properties of null");
+    if (obj.type == JsType::Undefined)
+        return ThrowTypeError(I, "Cannot read properties of undefined");
+    if (obj.type == JsType::Symbol)
+    {
+        if (NameEq(key, keyLen, "description"))
+        {
+            if (obj.as.sym && obj.as.sym->desc)
+                return MakeStrVal(I.arena, obj.as.sym->desc, obj.as.sym->descLen);
+            return JsValue::Undefined();
+        }
+        if (NameEq(key, keyLen, "toString"))
+            return NativeFnVal(I, kSymToString, "toString");
+        if (NameEq(key, keyLen, "valueOf"))
+            return NativeFnVal(I, kObjValueOf, "valueOf");
+        return JsValue::Undefined();
+    }
     if (obj.type == JsType::String)
     {
         if (NameEq(key, keyLen, "length"))
@@ -347,9 +438,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
     }
     if (obj.type == JsType::Function)
     {
-        // Statics on a native constructor function. The Date ctor exposes
-        // Date.now / Date.parse / Date.UTC; a JsFunction has no property map,
-        // so this is the only place the statics can be resolved.
+        // Statics on native constructor functions (Date.*, Array.*, Symbol.*).
         if (obj.as.fn && obj.as.fn->nativeId == kDateCtor)
         {
             if (NameEq(key, keyLen, "now"))
@@ -358,6 +447,16 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return NativeFnVal(I, kDateParse, "parse");
             if (NameEq(key, keyLen, "UTC"))
                 return NativeFnVal(I, kDateUTC, "UTC");
+        }
+        if (obj.as.fn && obj.as.fn->nativeId == kArrCtor)
+        {
+            if (NameEq(key, keyLen, "isArray"))
+                return NativeFnVal(I, kArrIsArray, "isArray");
+        }
+        if (obj.as.fn && obj.as.fn->nativeId == kSymbolCtor)
+        {
+            if (NameEq(key, keyLen, "toPrimitive"))
+                return I.symToPrimitive ? JsValue::Sym(I.symToPrimitive) : JsValue::Undefined();
         }
         return JsValue::Undefined();
     }
@@ -375,9 +474,9 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             if (NameEq(key, keyLen, "exec"))
                 return NativeFnVal(I, kReExec, "exec");
             if (NameEq(key, keyLen, "source"))
-                return JsValue::Str(MakeString(I.arena, re->source, re->sourceLen));
+                return MakeStrVal(I.arena, re->source, re->sourceLen);
             if (NameEq(key, keyLen, "flags"))
-                return JsValue::Str(MakeString(I.arena, re->flags, re->flagsLen));
+                return MakeStrVal(I.arena, re->flags, re->flagsLen);
             if (NameEq(key, keyLen, "global"))
                 return JsValue::Bool(re->prog->global);
             if (NameEq(key, keyLen, "ignoreCase"))
@@ -392,6 +491,8 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return JsValue::Bool(re->prog->sticky);
             if (NameEq(key, keyLen, "lastIndex"))
                 return JsValue::Int(static_cast<i64>(RegExpGetLastIndex(o)));
+            if (NameEq(key, keyLen, "toString"))
+                return NativeFnVal(I, kObjToString, "toString");
             // other keys fall through to the plain property map below
         }
         // Date instances: the UTC getters/setters dispatch on the isDate tag
@@ -434,7 +535,7 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
             if (NameEq(key, keyLen, "setMilliseconds") || NameEq(key, keyLen, "setUTCMilliseconds"))
                 return NativeFnVal(I, kDateSetMilliseconds, "setMilliseconds");
             if (NameEq(key, keyLen, "toISOString") || NameEq(key, keyLen, "toUTCString") ||
-                NameEq(key, keyLen, "toJSON"))
+                NameEq(key, keyLen, "toJSON") || NameEq(key, keyLen, "toString"))
                 return NativeFnVal(I, kDateToISOString, "toISOString");
             // other keys fall through to the plain property map below
         }
@@ -490,14 +591,25 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return NativeFnVal(I, kArrEvery, "every");
             if (NameEq(key, keyLen, "reduce"))
                 return NativeFnVal(I, kArrReduce, "reduce");
+            if (NameEq(key, keyLen, "toString"))
+                return NativeFnVal(I, kArrJoin, "toString");
+            if (NameEq(key, keyLen, "valueOf"))
+                return NativeFnVal(I, kObjValueOf, "valueOf");
         }
         // Own property, then walk the prototype chain iteratively. The
-        // loop (never recursion) keeps the native frame flat — see the
-        // native-stack budget note in CallFunction.
+        // loop (never recursion) keeps the native frame flat.
         JsValue v{};
         for (const JsObject* cur = o; cur; cur = cur->proto)
             if (ObjGet(cur, key, keyLen, v))
                 return v;
+        // Host/namespace objects created via bare ObjNew(arena, false) have
+        // proto == nullptr; inherit Object.prototype's toString/valueOf/hasOwnProperty
+        // unless overridden by an own property above.
+        if (o != I.objectProto && o->proto == nullptr && I.objectProto != nullptr)
+        {
+            if (ObjGet(I.objectProto, key, keyLen, v))
+                return v;
+        }
         return JsValue::Undefined();
     }
     return JsValue::Undefined();
@@ -587,16 +699,22 @@ static bool ParseIntPrefix(const char* s, u32 len, int radix, i64& out)
     int d0 = DigitVal(s[i]);
     if (d0 < 0 || d0 >= radix)
         return false;
-    i64 v = 0;
+    static constexpr u64 kSafeMax = (u64(1) << 53);
+    u64 v = 0;
+    const u64 urad = static_cast<u64>(radix);
     while (i < len)
     {
         int d = DigitVal(s[i]);
         if (d < 0 || d >= radix)
             break;
-        v = v * radix + d;
+        const u64 ud = static_cast<u64>(d);
+        if (v > (kSafeMax - ud) / urad)
+            v = kSafeMax;
+        else
+            v = v * urad + ud;
         ++i;
     }
-    out = neg ? -v : v;
+    out = neg ? -static_cast<i64>(v) : static_cast<i64>(v);
     return true;
 }
 
@@ -662,16 +780,16 @@ static Result<JsValue> StrCharAt(Interp& I, const JsValue& recv, const JsValue* 
     const JsString* s = recv.as.str;
     i64 idx = ToInt(ArgOr(args, argc, 0));
     if (!s || idx < 0 || idx >= static_cast<i64>(s->len))
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     char c = s->data[idx];
-    return JsValue::Str(MakeString(I.arena, &c, 1));
+    return MakeStrVal(I.arena, &c, 1);
 }
 
-static Result<JsValue> StrIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> StrIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     JsValue n = ArgOr(args, argc, 0);
-    if (!s || n.type != JsType::String)
+    if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Int(-1);
     const JsString* needle = n.as.str;
     i64 from = argc >= 2 ? ToInt(args[1]) : 0;
@@ -681,26 +799,34 @@ static Result<JsValue> StrIndexOf(Interp&, const JsValue& recv, const JsValue* a
         return JsValue::Int(from <= static_cast<i64>(s->len) ? from : static_cast<i64>(s->len));
     if (needle->len > s->len || from > static_cast<i64>(s->len - needle->len))
         return JsValue::Int(-1);
+    u32 work = 0;
     for (u32 i = static_cast<u32>(from); i + needle->len <= s->len; ++i)
     {
         bool eq = true;
         for (u32 j = 0; j < needle->len; ++j)
+        {
+            if ((++work & 63u) == 0u && !I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
             if (s->data[i + j] != needle->data[j])
             {
                 eq = false;
                 break;
             }
+        }
         if (eq)
             return JsValue::Int(static_cast<i64>(i));
     }
     return JsValue::Int(-1);
 }
 
-static Result<JsValue> StrLastIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
+static Result<JsValue> StrLastIndexOf(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     JsValue n = ArgOr(args, argc, 0);
-    if (!s || n.type != JsType::String)
+    if (!s || n.type != JsType::String || !n.as.str)
         return JsValue::Int(-1);
     const JsString* needle = n.as.str;
     i64 maxStart = static_cast<i64>(s->len) - static_cast<i64>(needle->len);
@@ -711,15 +837,23 @@ static Result<JsValue> StrLastIndexOf(Interp&, const JsValue& recv, const JsValu
         from = maxStart;
     if (from < 0)
         return JsValue::Int(needle->len == 0 ? 0 : -1);
+    u32 work = 0;
     for (i64 i = from; i >= 0; --i)
     {
         bool eq = true;
         for (u32 j = 0; j < needle->len; ++j)
+        {
+            if ((++work & 63u) == 0u && !I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
             if (s->data[static_cast<u32>(i) + j] != needle->data[j])
             {
                 eq = false;
                 break;
             }
+        }
         if (eq)
             return JsValue::Int(i);
     }
@@ -730,7 +864,7 @@ static Result<JsValue> StrSlice(Interp& I, const JsValue& recv, const JsValue* a
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     i64 len = static_cast<i64>(s->len);
     i64 start = ToInt(ArgOr(args, argc, 0));
     i64 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : len;
@@ -743,15 +877,15 @@ static Result<JsValue> StrSlice(Interp& I, const JsValue& recv, const JsValue* a
     if (end > len)
         end = len;
     if (start >= end)
-        return JsValue::Str(MakeString(I.arena, "", 0));
-    return JsValue::Str(MakeString(I.arena, s->data + start, static_cast<u32>(end - start)));
+        return MakeStrVal(I.arena, "", 0);
+    return MakeStrVal(I.arena, s->data + start, static_cast<u32>(end - start));
 }
 
 static Result<JsValue> StrSubstring(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     i64 len = static_cast<i64>(s->len);
     i64 start = argc >= 1 ? ToInt(args[0]) : 0;
     i64 end = (argc >= 2 && args[1].type != JsType::Undefined) ? ToInt(args[1]) : len;
@@ -769,7 +903,7 @@ static Result<JsValue> StrSubstring(Interp& I, const JsValue& recv, const JsValu
         start = end;
         end = tmp;
     }
-    return JsValue::Str(MakeString(I.arena, s->data + start, static_cast<u32>(end - start)));
+    return MakeStrVal(I.arena, s->data + start, static_cast<u32>(end - start));
 }
 
 static Result<JsValue> StrStartsWith(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
@@ -823,12 +957,20 @@ static Result<JsValue> StrRepeat(Interp& I, const JsValue& recv, const JsValue* 
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
-    i64 count = ToInt(ArgOr(args, argc, 0));
+        return MakeStrVal(I.arena, "", 0);
+    JsValue countArg = ArgOr(args, argc, 0);
+    if (countArg.type != JsType::Undefined)
+    {
+        JS_TRY_ASSIGN(JsValue cn, ToNumber(I, countArg));
+        if (!cn.as.num.isInt && Sf32IsInf(cn.as.num.fval))
+            return ThrowRangeError(I, "Invalid count value", ErrorCode::InvalidArgument);
+        countArg = cn;
+    }
+    i64 count = ToInt(countArg);
     if (count < 0 || count > 65536)
-        return Err{ErrorCode::InvalidArgument};
+        return ThrowRangeError(I, "Invalid count value", ErrorCode::InvalidArgument);
     if (count == 0 || s->len == 0)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     u64 outLen64 = static_cast<u64>(s->len) * static_cast<u64>(count);
     if (outLen64 > 256 * 1024)
         return Err{ErrorCode::OutOfMemory};
@@ -841,14 +983,14 @@ static Result<JsValue> StrRepeat(Interp& I, const JsValue& recv, const JsValue* 
         for (u32 i = 0; i < s->len; ++i)
             buf[o++] = s->data[i];
     buf[o] = '\0';
-    return JsValue::Str(MakeString(I.arena, buf, o));
+    return MakeStrVal(I.arena, buf, o);
 }
 
 static Result<JsValue> StrPad(Interp& I, const JsValue& recv, const JsValue* args, u32 argc, bool padStart)
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     i64 targetLen = ToInt(ArgOr(args, argc, 0));
     if (targetLen <= static_cast<i64>(s->len))
         return recv;
@@ -884,7 +1026,7 @@ static Result<JsValue> StrPad(Interp& I, const JsValue& recv, const JsValue* arg
             buf[o++] = fill[i % fillLen];
     }
     buf[o] = '\0';
-    return JsValue::Str(MakeString(I.arena, buf, o));
+    return MakeStrVal(I.arena, buf, o);
 }
 
 static Result<JsValue> StrFromCharCode(Interp& I, const JsValue* args, u32 argc)
@@ -895,14 +1037,14 @@ static Result<JsValue> StrFromCharCode(Interp& I, const JsValue* args, u32 argc)
     for (u32 i = 0; i < argc; ++i)
         buf[i] = static_cast<char>(ToInt(args[i]) & 0xFF);
     buf[argc] = '\0';
-    return JsValue::Str(MakeString(I.arena, buf, argc));
+    return MakeStrVal(I.arena, buf, argc);
 }
 
 static Result<JsValue> StrCase(Interp& I, const JsValue& recv, bool upper)
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     char* buf = static_cast<char*>(I.arena.Alloc(s->len + 1, 1));
     if (!buf)
         return Err{ErrorCode::OutOfMemory};
@@ -916,7 +1058,7 @@ static Result<JsValue> StrCase(Interp& I, const JsValue& recv, bool upper)
         buf[i] = c;
     }
     buf[s->len] = '\0';
-    return JsValue::Str(MakeString(I.arena, buf, s->len));
+    return MakeStrVal(I.arena, buf, s->len);
 }
 
 // Forward decls for the regex-aware delegations (definitions live in the
@@ -929,40 +1071,63 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
 {
     const JsString* s = recv.as.str;
     JsObject* arr = ObjNew(I.arena, true);
-    if (!arr || !s)
+    if (!arr)
+        return Err{ErrorCode::OutOfMemory};
+    if (!s)
         return JsValue::Obj(arr);
     JsValue sep = ArgOr(args, argc, 0);
     // Regex separator: delegate to the regex splitter.
     if (sep.type == JsType::Object && sep.as.obj && sep.as.obj->regexp)
         return ReSplit(I, s, sep.as.obj);
-    if (sep.type != JsType::String || sep.as.str->len == 0)
+    if (sep.type != JsType::String || !sep.as.str || sep.as.str->len == 0)
     {
         // split("") -> each char; split(undefined) -> whole string
-        if (sep.type == JsType::String && sep.as.str->len == 0)
+        if (sep.type == JsType::String && sep.as.str && sep.as.str->len == 0)
         {
             for (u32 i = 0; i < s->len; ++i)
-                ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + i, 1)));
+            {
+                if ((i & 63u) == 0u && !I.Tick())
+                {
+                    I.hasPendingThrow = false;
+                    return Err{ErrorCode::Timeout};
+                }
+                JS_TRY_ASSIGN(JsValue ch, MakeStrVal(I.arena, s->data + i, 1));
+                if (!ArrPush(arr, I.arena, ch))
+                    return Err{ErrorCode::OutOfMemory};
+            }
         }
         else
         {
-            ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data, s->len)));
+            JS_TRY_ASSIGN(JsValue whole, MakeStrVal(I.arena, s->data, s->len));
+            if (!ArrPush(arr, I.arena, whole))
+                return Err{ErrorCode::OutOfMemory};
         }
         return JsValue::Obj(arr);
     }
     const JsString* d = sep.as.str;
     u32 start = 0;
+    u32 work = 0;
     for (u32 i = 0; i + d->len <= s->len;)
     {
         bool eq = true;
         for (u32 j = 0; j < d->len; ++j)
+        {
+            if ((++work & 63u) == 0u && !I.Tick())
+            {
+                I.hasPendingThrow = false;
+                return Err{ErrorCode::Timeout};
+            }
             if (s->data[i + j] != d->data[j])
             {
                 eq = false;
                 break;
             }
+        }
         if (eq)
         {
-            ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + start, i - start)));
+            JS_TRY_ASSIGN(JsValue seg, MakeStrVal(I.arena, s->data + start, i - start));
+            if (!ArrPush(arr, I.arena, seg))
+                return Err{ErrorCode::OutOfMemory};
             i += d->len;
             start = i;
         }
@@ -971,7 +1136,9 @@ static Result<JsValue> StrSplit(Interp& I, const JsValue& recv, const JsValue* a
             ++i;
         }
     }
-    ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + start, s->len - start)));
+    JS_TRY_ASSIGN(JsValue tail, MakeStrVal(I.arena, s->data + start, s->len - start));
+    if (!ArrPush(arr, I.arena, tail))
+        return Err{ErrorCode::OutOfMemory};
     return JsValue::Obj(arr);
 }
 
@@ -993,14 +1160,14 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     JsValue patV = ArgOr(args, argc, 0);
     JsValue repV = ArgOr(args, argc, 1);
     // Regex pattern: delegate to the regex replacer.
     if (patV.type == JsType::Object && patV.as.obj && patV.as.obj->regexp)
         return ReReplace(I, s, patV.as.obj, repV, all);
     if (patV.type != JsType::String || !patV.as.str)
-        return JsValue::Str(MakeString(I.arena, s->data, s->len));
+        return MakeStrVal(I.arena, s->data, s->len);
     const JsString* pat = patV.as.str;
     const bool fnRep = repV.IsCallable();
     const JsString* repStr = nullptr;
@@ -1043,9 +1210,15 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
     };
 
     u32 pos = 0;
+    u32 work = 0;
     bool matchedAny = false;
     while (pos <= s->len)
     {
+        if (!I.Tick())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Timeout};
+        }
         u32 at = s->len + 1;
         if (pat->len == 0)
             at = pos;
@@ -1055,11 +1228,18 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
             {
                 bool eq = true;
                 for (u32 j = 0; j < pat->len; ++j)
+                {
+                    if ((++work & 63u) == 0u && !I.Tick())
+                    {
+                        I.hasPendingThrow = false;
+                        return Err{ErrorCode::Timeout};
+                    }
                     if (s->data[i + j] != pat->data[j])
                     {
                         eq = false;
                         break;
                     }
+                }
                 if (eq)
                 {
                     at = i;
@@ -1074,8 +1254,9 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
             return Err{ErrorCode::OutOfMemory};
         if (fnRep)
         {
+            JS_TRY_ASSIGN(JsValue matchStr, MakeStrVal(I.arena, s->data + at, pat->len));
             JsValue cbArgs[3] = {
-                JsValue::Str(MakeString(I.arena, s->data + at, pat->len)),
+                matchStr,
                 JsValue::Int(static_cast<i64>(at)),
                 recv,
             };
@@ -1145,11 +1326,11 @@ static Result<JsValue> StrReplaceImpl(Interp& I, const JsValue& recv, const JsVa
         }
     }
     if (!matchedAny)
-        return JsValue::Str(MakeString(I.arena, s->data, s->len));
+        return MakeStrVal(I.arena, s->data, s->len);
     if (pos < s->len)
         if (!append(s->data + pos, s->len - pos))
             return Err{ErrorCode::OutOfMemory};
-    return JsValue::Str(MakeString(I.arena, out ? out : "", outLen));
+    return MakeStrVal(I.arena, out ? out : "", outLen);
 }
 
 // String.prototype.trim / trimStart / trimEnd — strip leading and/or
@@ -1188,7 +1369,7 @@ static Result<JsValue> StrTrimImpl(Interp& I, const JsValue& recv, bool trimLeft
 {
     const JsString* s = recv.as.str;
     if (!s)
-        return JsValue::Str(MakeString(I.arena, "", 0));
+        return MakeStrVal(I.arena, "", 0);
     u32 start = 0;
     u32 end = s->len;
     if (trimLeft)
@@ -1211,7 +1392,7 @@ static Result<JsValue> StrTrimImpl(Interp& I, const JsValue& recv, bool trimLeft
             end -= step;
         }
     }
-    return JsValue::Str(MakeString(I.arena, s->data + start, end - start));
+    return MakeStrVal(I.arena, s->data + start, end - start);
 }
 
 static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1220,7 +1401,7 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
     JsValue sepV = ArgOr(args, argc, 0);
     const char* sep = ",";
     u32 sepLen = 1;
-    if (sepV.type == JsType::String)
+    if (sepV.type == JsType::String && sepV.as.str)
     {
         sep = sepV.as.str->data;
         sepLen = sepV.as.str->len;
@@ -1235,7 +1416,7 @@ static Result<JsValue> ArrJoin(Interp& I, const JsValue& recv, const JsValue* ar
         if (arr->elems[i].type != JsType::Undefined && arr->elems[i].type != JsType::Null)
             o += ValueToChars(arr->elems[i], out + o, static_cast<u32>(sizeof(out)) - o);
     }
-    return JsValue::Str(MakeString(I.arena, out, o));
+    return MakeStrVal(I.arena, out, o);
 }
 
 static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* args, u32 argc)
@@ -1247,6 +1428,8 @@ static Result<JsValue> ArrIndexOf(Interp&, const JsValue& recv, const JsValue* a
         from = static_cast<i64>(arr->length) + from;
     if (from < 0)
         from = 0;
+    if (from >= static_cast<i64>(arr->length))
+        return JsValue::Int(-1);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
         if (StrictEquals(arr->elems[i], target))
             return JsValue::Int(static_cast<i64>(i));
@@ -1262,6 +1445,8 @@ static Result<JsValue> ArrIncludes(Interp&, const JsValue& recv, const JsValue* 
         from = static_cast<i64>(arr->length) + from;
     if (from < 0)
         from = 0;
+    if (from >= static_cast<i64>(arr->length))
+        return JsValue::Bool(false);
     bool targetNaN = NumIsNaN(target);
     for (u32 i = static_cast<u32>(from); i < arr->length; ++i)
     {
@@ -1372,7 +1557,7 @@ static Result<JsValue> ArrHof(Interp& I, const JsValue& recv, const JsValue* arg
     JsObject* arr = recv.as.obj;
     JsValue cbv = ArgOr(args, argc, 0);
     if (!cbv.IsCallable())
-        return Err{ErrorCode::BadState};
+        return ThrowTypeError(I, "Callback is not a function");
     JsFunction* cb = cbv.as.fn;
 
     JsObject* result = nullptr;
@@ -1391,11 +1576,15 @@ static Result<JsValue> ArrHof(Interp& I, const JsValue& recv, const JsValue* arg
             return r;
         JsValue rv = r.value();
         if (which == kArrMap)
-            ArrPush(result, I.arena, rv);
+        {
+            if (!ArrPush(result, I.arena, rv))
+                return Err{ErrorCode::OutOfMemory};
+        }
         else if (which == kArrFilter)
         {
             if (ToBoolean(rv))
-                ArrPush(result, I.arena, elem);
+                if (!ArrPush(result, I.arena, elem))
+                    return Err{ErrorCode::OutOfMemory};
         }
         else if (which == kArrFind)
         {
@@ -1435,7 +1624,7 @@ static Result<JsValue> ArrReduce(Interp& I, const JsValue& recv, const JsValue* 
     JsObject* arr = recv.as.obj;
     JsValue cbv = ArgOr(args, argc, 0);
     if (!cbv.IsCallable())
-        return Err{ErrorCode::BadState};
+        return ThrowTypeError(I, "Callback is not a function");
     JsFunction* cb = cbv.as.fn;
     u32 idx = 0;
     JsValue acc = JsValue::Undefined();
@@ -1446,7 +1635,7 @@ static Result<JsValue> ArrReduce(Interp& I, const JsValue& recv, const JsValue* 
     else
     {
         if (arr->length == 0)
-            return Err{ErrorCode::BadState};
+            return ThrowTypeError(I, "Reduce of empty array with no initial value");
         acc = arr->elems[0];
         idx = 1;
     }
@@ -1469,17 +1658,25 @@ static Result<JsValue> ArrReduce(Interp& I, const JsValue& recv, const JsValue* 
 // 12 fractional base-`radix` digits after '.'.
 static Result<JsValue> NumToString(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
+    if (!recv.IsNumber())
+        return ThrowTypeError(I, "Number.prototype.toString requires a Number receiver");
     int radix = 10;
-    if (argc >= 1 && args[0].type == JsType::Number)
-        radix = static_cast<int>(ToInt(args[0]));
-    if (radix < 2 || radix > 36)
-        return Err{ErrorCode::InvalidArgument};
+    if (argc >= 1 && args[0].type != JsType::Undefined)
+    {
+        JS_TRY_ASSIGN(JsValue rn, ToNumber(I, args[0]));
+        if (!rn.as.num.isInt && (Sf32IsNaN(rn.as.num.fval) || Sf32IsInf(rn.as.num.fval)))
+            return ThrowRangeError(I, "toString() radix argument must be between 2 and 36", ErrorCode::InvalidArgument);
+        i64 r64 = ToInt(rn);
+        if (r64 < 2 || r64 > 36)
+            return ThrowRangeError(I, "toString() radix argument must be between 2 and 36", ErrorCode::InvalidArgument);
+        radix = static_cast<int>(r64);
+    }
     if (radix == 10 ||
         (recv.IsNumber() && !recv.as.num.isInt && (Sf32IsNaN(recv.as.num.fval) || Sf32IsInf(recv.as.num.fval))))
     {
         char buf[64];
         u32 n = ValueToChars(recv, buf, sizeof(buf));
-        return JsValue::Str(MakeString(I.arena, buf, n));
+        return MakeStrVal(I.arena, buf, n);
     }
     // Non-decimal radix: format the integer part, then any fractional part.
     bool neg = false;
@@ -1534,24 +1731,39 @@ static Result<JsValue> NumToString(Interp& I, const JsValue& recv, const JsValue
             frac = Sf32Sub(frac, Sf32FromI32(d));
         }
     }
-    return JsValue::Str(MakeString(I.arena, out, o));
+    return MakeStrVal(I.arena, out, o);
 }
 
 // Number.prototype.toFixed(digits): fixed-point decimal with exactly
-// `digits` fractional places, 0..20 clamped. Uses exact i64 scaling
-// (round-half-up) for integer receivers — exact — and Sf32 scaling for
-// fractional receivers. GAP: rounding is round-half-AWAY-from-zero (the
-// straightforward kernel form), whereas V8's toFixed uses the IEEE-754
-// shortest-round-trip rounding; the two can differ in the last digit on
-// values not exactly representable in binary32. Fractional receivers
-// also carry only ~7 significant digits (the engine's binary32 GAP).
+// `digits` fractional places (0..100 per ES2023; throws catchable
+// RangeError outside [0, 100]). Uses exact i64 scaling (round-half-up)
+// for integer receivers — exact — and Sf32 scaling for fractional
+// receivers.
 static Result<JsValue> NumToFixed(Interp& I, const JsValue& recv, const JsValue* args, u32 argc)
 {
-    i64 digits = (argc >= 1) ? ToInt(args[0]) : 0;
-    if (digits < 0)
-        digits = 0;
-    if (digits > 20)
-        digits = 20;
+    if (!recv.IsNumber())
+        return ThrowTypeError(I, "Number.prototype.toFixed requires a Number receiver");
+    i64 digits = 0;
+    if (argc >= 1 && args[0].type != JsType::Undefined)
+    {
+        JS_TRY_ASSIGN(JsValue dn, ToNumber(I, args[0]));
+        if (!dn.as.num.isInt)
+        {
+            if (Sf32IsNaN(dn.as.num.fval))
+                digits = 0;
+            else if (Sf32IsInf(dn.as.num.fval))
+                return ThrowRangeError(I, "toFixed() digits argument must be between 0 and 100",
+                                       ErrorCode::InvalidArgument);
+            else
+                digits = static_cast<i64>(Sf32ToI32(dn.as.num.fval));
+        }
+        else
+        {
+            digits = dn.as.num.ival;
+        }
+    }
+    if (digits < 0 || digits > 100)
+        return ThrowRangeError(I, "toFixed() digits argument must be between 0 and 100", ErrorCode::InvalidArgument);
 
     // NaN / Infinity render textually, ignoring the digit count.
     if (recv.IsNumber() && !recv.as.num.isInt)
@@ -1561,88 +1773,92 @@ static Result<JsValue> NumToFixed(Interp& I, const JsValue& recv, const JsValue*
         {
             char buf[16];
             u32 n = ValueToChars(recv, buf, sizeof(buf));
-            return JsValue::Str(MakeString(I.arena, buf, n));
+            return MakeStrVal(I.arena, buf, n);
         }
     }
 
-    // pow10 fits in i64 for digits<=18; clamp the int fast-path there.
-    i64 pow10 = 1;
-    bool pow10Fits = digits <= 18;
-    if (pow10Fits)
-        for (i64 k = 0; k < digits; ++k)
-            pow10 *= 10;
-
-    char out[96];
+    char out[144];
     u32 o = 0;
 
-    if (recv.IsNumber() && recv.as.num.isInt && pow10Fits)
+    if (recv.IsNumber() && recv.as.num.isInt)
     {
         // Exact integer path: the fractional digits are all zero.
         i64 v = recv.as.num.ival;
+        u64 mag = 0;
         if (v < 0)
         {
             out[o++] = '-';
-            v = -v;
+            mag = static_cast<u64>(-(v + 1)) + 1;
         }
-        o += WriteU64Dec(static_cast<u64>(v), out + o, sizeof(out) - o);
-        if (digits > 0)
+        else
+        {
+            mag = static_cast<u64>(v);
+        }
+        o += WriteU64Dec(mag, out + o, sizeof(out) - o);
+        if (digits > 0 && o < sizeof(out))
         {
             out[o++] = '.';
-            for (i64 k = 0; k < digits; ++k)
+            for (i64 k = 0; k < digits && o < sizeof(out); ++k)
                 out[o++] = '0';
         }
-        return JsValue::Str(MakeString(I.arena, out, o));
+        return MakeStrVal(I.arena, out, o);
     }
 
-    // Fractional / large path: scale by 10^digits, round, split. Done in
+    // pow10 fits in i64 for digits <= 9 (and scaledInt fits u32 up to ~2e9).
+    const i64 fracDigits = digits <= 9 ? digits : 9;
+    i64 pow10 = 1;
+    for (i64 k = 0; k < fracDigits; ++k)
+        pow10 *= 10;
+
+    // Fractional / large path: scale by 10^fracDigits, round, split. Done in
     // Sf32 — carries the engine's binary32 precision (documented GAP).
     Sf32 val = NumberToSf32(recv);
     bool neg = Sf32IsNegative(val) && !Sf32IsZero(val);
     Sf32 mag = Sf32Abs(val);
     Sf32 scale = Sf32One();
     Sf32 ten = Sf32FromI32(10);
-    for (i64 k = 0; k < digits; ++k)
+    for (i64 k = 0; k < fracDigits; ++k)
         scale = Sf32Mul(scale, ten);
     // round-half-away: floor(mag*scale + 0.5)
     Sf32 scaled = Sf32Mul(mag, scale);
     Sf32 half = Sf32FromBits(0x3F000000u); // 0.5
     Sf32 rounded = Sf32Floor(Sf32Add(scaled, half));
-    // Extract the scaled integer. ToI32 saturates beyond ~2.1e9; for the
-    // common UI range (prices, percentages) this is ample. GAP: values
-    // whose scaled magnitude exceeds INT32_MAX saturate.
     u64 scaledInt = static_cast<u64>(Sf32ToU32(rounded));
 
     if (neg && scaledInt != 0)
         out[o++] = '-';
-    if (digits == 0 || !pow10Fits)
+    if (digits == 0)
     {
         o += WriteU64Dec(scaledInt, out + o, sizeof(out) - o);
-        return JsValue::Str(MakeString(I.arena, out, o));
+        return MakeStrVal(I.arena, out, o);
     }
     u64 intPart = scaledInt / static_cast<u64>(pow10);
     u64 fracPart = scaledInt % static_cast<u64>(pow10);
     o += WriteU64Dec(intPart, out + o, sizeof(out) - o);
-    out[o++] = '.';
-    // Zero-pad the fractional part to exactly `digits` places.
+    if (o < sizeof(out))
+        out[o++] = '.';
     char fbuf[24];
     u32 fn = WriteU64Dec(fracPart, fbuf, sizeof(fbuf));
-    for (i64 k = fn; k < digits; ++k)
+    for (i64 k = fn; k < fracDigits && o < sizeof(out); ++k)
         out[o++] = '0';
-    for (u32 k = 0; k < fn; ++k)
+    for (u32 k = 0; k < fn && o < sizeof(out); ++k)
         out[o++] = fbuf[k];
-    return JsValue::Str(MakeString(I.arena, out, o));
+    for (i64 k = fracDigits; k < digits && o < sizeof(out); ++k)
+        out[o++] = '0';
+    return MakeStrVal(I.arena, out, o);
 }
 
-// JSON.stringify (shallow + flat objects/arrays). GAP: nested objects
-// recurse but cycle detection is absent (the step budget bounds it).
-static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap);
+// JSON.stringify with cycle detection and bounded nesting depth (max 32).
+static constexpr u32 kMaxJsonDepth = 32;
+
+static Result<u32> JsonStrRec(Interp& I, const JsValue& v, char* out, u32 cap, const JsObject** visited, u32 depth);
 
 static u32 JsonStrEscaped(const JsString* s, char* out, u32 cap)
 {
     u32 o = 0;
     if (o < cap)
         out[o++] = '"';
-    for (u32 i = 0; i < s->len && o + 2 < cap; ++i)
+    for (u32 i = 0; s && i < s->len && o + 2 < cap; ++i)
     {
         char c = s->data[i];
         if (c == '"' || c == '\\')
@@ -1663,10 +1879,15 @@ static u32 JsonStrEscaped(const JsString* s, char* out, u32 cap)
     return o;
 }
 
-static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
+static Result<u32> JsonStrRec(Interp& I, const JsValue& v, char* out, u32 cap, const JsObject** visited, u32 depth)
 {
+    if (!I.Tick())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
     if (cap == 0)
-        return 0;
+        return 0u;
     switch (v.type)
     {
     case JsType::Null:
@@ -1686,6 +1907,27 @@ static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
     case JsType::Object:
     {
         JsObject* o = v.as.obj;
+        if (!o)
+            return 0u;
+        for (u32 d = 0; d < depth; ++d)
+        {
+            if (visited[d] == o)
+            {
+                Result<JsValue> te = ThrowTypeError(I, "Converting circular structure to JSON");
+                return Err{te.error()};
+            }
+        }
+        if (NativeStackLow())
+        {
+            I.hasPendingThrow = false;
+            return Err{ErrorCode::Overflow};
+        }
+        if (depth >= kMaxJsonDepth)
+        {
+            Result<JsValue> re = ThrowRangeError(I, "JSON.stringify nesting too deep", ErrorCode::Overflow);
+            return Err{re.error()};
+        }
+        visited[depth] = o;
         u32 used = 0;
         if (o->isArray)
         {
@@ -1694,7 +1936,8 @@ static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
             {
                 if (i && used < cap)
                     out[used++] = ',';
-                used += JsonStr(I, o->elems[i], out + used, cap - used);
+                JS_TRY_ASSIGN(u32 w, JsonStrRec(I, o->elems[i], out + used, cap - used, visited, depth + 1));
+                used += w;
             }
             if (used < cap)
                 out[used++] = ']';
@@ -1706,7 +1949,7 @@ static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
         {
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
             {
-                if (!c->slots[i].used)
+                if (!c->slots[i].used || c->slots[i].symId != 0)
                     continue;
                 if (!first && used < cap)
                     out[used++] = ',';
@@ -1715,7 +1958,8 @@ static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
                 used += JsonStrEscaped(&tmp, out + used, cap - used);
                 if (used < cap)
                     out[used++] = ':';
-                used += JsonStr(I, c->slots[i].value, out + used, cap - used);
+                JS_TRY_ASSIGN(u32 w, JsonStrRec(I, c->slots[i].value, out + used, cap - used, visited, depth + 1));
+                used += w;
             }
         }
         if (used < cap)
@@ -1723,7 +1967,7 @@ static u32 JsonStr(Interp& I, const JsValue& v, char* out, u32 cap)
         return used;
     }
     default:
-        return 0;
+        return 0u;
     }
 }
 
@@ -1778,12 +2022,15 @@ static u32 EncodeUtf8(u32 cp, char* out)
 // Recursive-descent JSON reader over a NUL-bounded char span. `pos`
 // walks the input; `ok` clears on any malformed token so the top-level
 // entry can return undefined gracefully (the engine has no exceptions).
+static constexpr u32 kMaxJsonParseDepth = 64;
+
 struct JsonReader
 {
     Interp& I;
     const char* s;
     u32 n;
     u32 pos;
+    u32 depth;
     bool ok;
 
     char Peek() const { return pos < n ? s[pos] : '\0'; }
@@ -1832,7 +2079,13 @@ static JsValue JsonReadString(JsonReader& r)
         if (c == '"')
         {
             buf[out] = '\0';
-            return JsValue::Str(MakeString(r.I.arena, buf, out));
+            JsString* js = MakeString(r.I.arena, buf, out);
+            if (!js)
+            {
+                r.ok = false;
+                return JsValue::Undefined();
+            }
+            return JsValue::Str(js);
         }
         if (c == '\\')
         {
@@ -1957,10 +2210,17 @@ static JsValue JsonReadNumber(JsonReader& r)
 
 static JsValue JsonReadArray(JsonReader& r)
 {
+    if (r.depth >= kMaxJsonParseDepth || NativeStackLow())
+    {
+        r.ok = false;
+        return JsValue::Undefined();
+    }
+    ++r.depth;
     r.Adv(); // '['
     JsObject* arr = ObjNew(r.I.arena, true);
     if (!arr)
     {
+        --r.depth;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -1968,15 +2228,20 @@ static JsValue JsonReadArray(JsonReader& r)
     if (r.Peek() == ']')
     {
         r.Adv();
+        --r.depth;
         return JsValue::Obj(arr);
     }
     for (;;)
     {
         JsValue v = JsonReadValue(r);
         if (!r.ok)
+        {
+            --r.depth;
             return JsValue::Undefined();
+        }
         if (!ArrPush(arr, r.I.arena, v))
         {
+            --r.depth;
             r.ok = false;
             return JsValue::Undefined();
         }
@@ -1989,18 +2254,27 @@ static JsValue JsonReadArray(JsonReader& r)
         }
         if (c == ']')
             break;
+        --r.depth;
         r.ok = false;
         return JsValue::Undefined();
     }
+    --r.depth;
     return JsValue::Obj(arr);
 }
 
 static JsValue JsonReadObject(JsonReader& r)
 {
+    if (r.depth >= kMaxJsonParseDepth || NativeStackLow())
+    {
+        r.ok = false;
+        return JsValue::Undefined();
+    }
+    ++r.depth;
     r.Adv(); // '{'
     JsObject* obj = NewPlainObject(r.I);
     if (!obj)
     {
+        --r.depth;
         r.ok = false;
         return JsValue::Undefined();
     }
@@ -2008,6 +2282,7 @@ static JsValue JsonReadObject(JsonReader& r)
     if (r.Peek() == '}')
     {
         r.Adv();
+        --r.depth;
         return JsValue::Obj(obj);
     }
     for (;;)
@@ -2015,23 +2290,33 @@ static JsValue JsonReadObject(JsonReader& r)
         r.SkipWs();
         if (r.Peek() != '"')
         {
+            --r.depth;
             r.ok = false;
             return JsValue::Undefined();
         }
         JsValue key = JsonReadString(r);
-        if (!r.ok)
+        if (!r.ok || key.type != JsType::String || !key.as.str)
+        {
+            --r.depth;
+            r.ok = false;
             return JsValue::Undefined();
+        }
         r.SkipWs();
         if (r.Adv() != ':')
         {
+            --r.depth;
             r.ok = false;
             return JsValue::Undefined();
         }
         JsValue val = JsonReadValue(r);
         if (!r.ok)
+        {
+            --r.depth;
             return JsValue::Undefined();
+        }
         if (!ObjSet(obj, r.I.arena, key.as.str->data, key.as.str->len, val))
         {
+            --r.depth;
             r.ok = false;
             return JsValue::Undefined();
         }
@@ -2041,9 +2326,11 @@ static JsValue JsonReadObject(JsonReader& r)
             continue;
         if (c == '}')
             break;
+        --r.depth;
         r.ok = false;
         return JsValue::Undefined();
     }
+    --r.depth;
     return JsValue::Obj(obj);
 }
 
@@ -2090,7 +2377,7 @@ static JsValue JsonParse(Interp& I, const JsValue* args, u32 argc)
     JsValue v = ArgOr(args, argc, 0);
     if (v.type != JsType::String || !v.as.str)
         return JsValue::Undefined();
-    JsonReader r{I, v.as.str->data, v.as.str->len, 0, true};
+    JsonReader r{I, v.as.str->data, v.as.str->len, 0, 0, true};
     JsValue result = JsonReadValue(r);
     if (!r.ok)
         return JsValue::Undefined();
@@ -2102,40 +2389,45 @@ static JsValue JsonParse(Interp& I, const JsValue* args, u32 argc)
 
 // ----------------------- RegExp runtime -----------------------
 
-// The per-match VM step budget, capped to the interpreter's remaining
-// budget so a regex can never out-run the global execution bound. A
-// representative cost is then charged back against I.stepBudget so a
-// script that runs many regexes still terminates.
-static u64 ReBudget(Interp& I)
-{
-    u64 b = I.stepBudget < kReDefaultSteps ? I.stepBudget : kReDefaultSteps;
-    return b;
-}
+// Per-match VM cap so a single pathological regex degrades to no-match
+// cleanly while STILL deducting exact VM steps from I.stepBudget (so a
+// ReDoS loop hits ErrorCode::Timeout with zero amplification).
+static constexpr u64 kRePerCallCap = 500'000;
 
-// Charge `consumed`-ish work back against the interpreter budget. We
-// don't thread the exact VM step count back out; charging a flat
-// proportional amount keeps the accounting simple while ensuring forward
-// progress toward Timeout under a regex-heavy loop.
-static void ReCharge(Interp& I, u32 inputLen)
+static Result<ReMatch> RunRe(Interp& I, const ReProgram* prog, const char* data, u32 len, u32 startAt)
 {
-    u64 cost = 64 + static_cast<u64>(inputLen);
-    I.stepBudget = (I.stepBudget > cost) ? (I.stepBudget - cost) : 0;
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    const u64 callCap = I.stepBudget < kRePerCallCap ? I.stepBudget : kRePerCallCap;
+    u64 rem = callCap;
+    bool timedOut = false;
+    ReMatch m = ReExecBudgeted(I.arena, &I.reScratch, prog, data, len, startAt, rem, timedOut);
+    const u64 spent = callCap - rem;
+    const u64 charge = spent > 0 ? spent : 1u;
+    I.stepBudget = (I.stepBudget > charge) ? (I.stepBudget - charge) : 0;
+    if (I.stepBudget == 0)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    return m;
 }
 
 // Coerce an argument to the regex object it denotes: a regex value passes
-// through; any other value is compiled as a literal source string (no
-// flags). Returns null on a bad pattern.
-static JsObject* AsRegExp(Interp& I, const JsValue& v)
+// through; any other value is coerced via ToJsStringResult (propagating
+// Timeout / OutOfMemory / throws) and compiled as a pattern.
+static Result<JsObject*> AsRegExp(Interp& I, const JsValue& v)
 {
     if (v.type == JsType::Object && v.as.obj && v.as.obj->regexp)
         return v.as.obj;
-    JsString* s = ToJsString(I, v);
-    if (!s)
-        return nullptr;
-    Result<JsValue> r = MakeRegExp(I, s->data, s->len, "", 0);
-    if (!r || r.value().type != JsType::Object)
-        return nullptr;
-    return r.value().as.obj;
+    JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, v));
+    JS_TRY_ASSIGN(JsValue reVal, MakeRegExp(I, s->data, s->len, "", 0));
+    if (reVal.type != JsType::Object || !reVal.as.obj)
+        return Err{ErrorCode::InvalidArgument};
+    return reVal.as.obj;
 }
 
 // Build the exec() result array: [whole, group1, group2, ...] plus an
@@ -2156,7 +2448,8 @@ static Result<JsValue> ReBuildMatchArray(Interp& I, const JsString* s, const ReP
         }
         else
         {
-            if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + a, b - a))))
+            JS_TRY_ASSIGN(JsValue capStr, MakeStrVal(I.arena, s->data + a, b - a));
+            if (!ArrPush(arr, I.arena, capStr))
                 return Err{ErrorCode::OutOfMemory};
         }
     }
@@ -2226,15 +2519,14 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         if (pos > s->len)
         {
             RegExpSetLastIndex(I, reObj, 0);
-            return JsValue::Str(MakeString(I.arena, s->data, s->len));
+            return MakeStrVal(I.arena, s->data, s->len);
         }
     }
 
     bool any = false;
     while (pos <= s->len)
     {
-        ReMatch m = ReExec(I.arena, prog, s->data, s->len, pos, ReBudget(I));
-        ReCharge(I, s->len);
+        JS_TRY_ASSIGN(ReMatch m, RunRe(I, prog, s->data, s->len, pos));
         if (!m.matched)
         {
             if (!global && prog->sticky)
@@ -2248,17 +2540,22 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         {
             JsValue cbArgs[kReMaxGroups + 2];
             u32 cbArgc = 0;
-            cbArgs[cbArgc++] = JsValue::Str(MakeString(I.arena, s->data + m.start, m.end - m.start));
+            JS_TRY_ASSIGN(JsValue mStr, MakeStrVal(I.arena, s->data + m.start, m.end - m.start));
+            cbArgs[cbArgc++] = mStr;
             for (u32 gi = 1; gi < prog->groupCount && gi < kReMaxGroups; ++gi)
             {
                 u32 a = m.caps[2 * gi], b = m.caps[2 * gi + 1];
                 if (a != kReNoCap && b != kReNoCap && b >= a)
-                    cbArgs[cbArgc++] = JsValue::Str(MakeString(I.arena, s->data + a, b - a));
+                {
+                    JS_TRY_ASSIGN(JsValue gStr, MakeStrVal(I.arena, s->data + a, b - a));
+                    cbArgs[cbArgc++] = gStr;
+                }
                 else
                     cbArgs[cbArgc++] = JsValue::Undefined();
             }
             cbArgs[cbArgc++] = JsValue::Int(static_cast<i64>(m.start));
-            cbArgs[cbArgc++] = JsValue::Str(MakeString(I.arena, s->data, s->len));
+            JS_TRY_ASSIGN(JsValue wholeStr, MakeStrVal(I.arena, s->data, s->len));
+            cbArgs[cbArgc++] = wholeStr;
             Result<JsValue> r = CallFunction(I, repV.as.fn, cbArgs, cbArgc, JsValue::Undefined());
             if (!r)
                 return r;
@@ -2339,7 +2636,7 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         if (!append(s->data + copyFrom, s->len - copyFrom))
             return Err{ErrorCode::OutOfMemory};
     (void)any;
-    return JsValue::Str(MakeString(I.arena, out ? out : "", outLen));
+    return MakeStrVal(I.arena, out ? out : "", outLen);
 }
 
 // String.prototype.split with a regex separator. Splits at every match and
@@ -2356,8 +2653,7 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
     u32 last = 0, pos = 0;
     while (pos <= s->len)
     {
-        ReMatch m = ReExec(I.arena, &scanProg, s->data, s->len, pos, ReBudget(I));
-        ReCharge(I, s->len);
+        JS_TRY_ASSIGN(ReMatch m, RunRe(I, &scanProg, s->data, s->len, pos));
         if (!m.matched)
             break;
         if (m.end == last)
@@ -2371,7 +2667,8 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
         }
         if (m.end == m.start && m.start == s->len)
             break;
-        if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + last, m.start - last))))
+        JS_TRY_ASSIGN(JsValue segStr, MakeStrVal(I.arena, s->data + last, m.start - last));
+        if (!ArrPush(arr, I.arena, segStr))
             return Err{ErrorCode::OutOfMemory};
         for (u32 gi = 1; gi < scanProg.groupCount; ++gi)
         {
@@ -2384,7 +2681,8 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
             }
             else
             {
-                if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + a, b - a))))
+                JS_TRY_ASSIGN(JsValue gStr, MakeStrVal(I.arena, s->data + a, b - a));
+                if (!ArrPush(arr, I.arena, gStr))
                     return Err{ErrorCode::OutOfMemory};
             }
         }
@@ -2400,7 +2698,8 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
             pos = m.end;
         }
     }
-    if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + last, s->len - last))))
+    JS_TRY_ASSIGN(JsValue tailStr, MakeStrVal(I.arena, s->data + last, s->len - last));
+    if (!ArrPush(arr, I.arena, tailStr))
         return Err{ErrorCode::OutOfMemory};
     return JsValue::Obj(arr);
 }
@@ -2497,20 +2796,75 @@ static CivilTime CivilFromMs(i64 ms)
     return ct;
 }
 
+// ES2023 TimeClip limit: +/- 8,640,000,000,000,000 ms (~years -271821..+275760).
+static constexpr i64 kMaxDateMs = 8640000000000000LL;
+static constexpr i64 kInvalidDateMs = -9223372036854775807LL - 1LL;
+
+static bool CheckedAddI64(i64 a, i64 b, i64& out)
+{
+    constexpr i64 kMax = 9223372036854775807LL;
+    constexpr i64 kMin = -9223372036854775807LL - 1LL;
+    if ((b > 0 && a > kMax - b) || (b < 0 && a < kMin - b))
+        return false;
+    out = a + b;
+    return true;
+}
+
+static bool CheckedMulPosI64(i64 a, i64 posB, i64& out)
+{
+    constexpr i64 kMax = 9223372036854775807LL;
+    constexpr i64 kMin = -9223372036854775807LL - 1LL;
+    if (a > kMax / posB || a < kMin / posB)
+        return false;
+    out = a * posB;
+    return true;
+}
+
+static i64 TimeClipMs(i64 ms)
+{
+    if (ms < -kMaxDateMs || ms > kMaxDateMs)
+        return kInvalidDateMs;
+    return ms;
+}
+
 // Exact inverse of CivilFromMs (Howard Hinnant's days_from_civil).
 // `month0` is 0-based (0 = January); handles out-of-range month/day
-// overflow (e.g. month 12 -> next year Jan) by normalizing `month0`.
+// overflow (e.g. month 12 -> next year Jan) by normalizing `month0`, and
+// guards every step against signed i64 overflow and ES TimeClip bounds.
 static i64 CivilToMs(i64 year, i64 month0, i64 day, i64 hour, i64 minute, i64 second, i64 millis)
 {
-    year += FloorDiv(month0, 12);
+    i64 ySum = 0;
+    if (!CheckedAddI64(year, FloorDiv(month0, 12), ySum))
+        return kInvalidDateMs;
     i64 m = FloorMod(month0, 12) + 1; // 1..12
-    i64 y = year - (m <= 2 ? 1 : 0);
+    i64 y = 0;
+    if (!CheckedAddI64(ySum, (m <= 2 ? -1 : 0), y))
+        return kInvalidDateMs;
     i64 era = FloorDiv(y, 400);
-    i64 yoe = y - era * 400;                                    // [0, 399]
-    i64 doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + day - 1; // [0, 365]
-    i64 doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;            // [0, 146096]
-    i64 days = era * 146097 + doe - 719468;
-    return days * 86400000LL + hour * 3600000LL + minute * 60000LL + second * 1000LL + millis;
+    i64 yoe = y - era * 400; // [0, 399]
+    i64 doyBase = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 - 1;
+    i64 doy = 0;
+    if (!CheckedAddI64(doyBase, day, doy))
+        return kInvalidDateMs;
+    i64 doe = 0;
+    if (!CheckedAddI64(yoe * 365 + yoe / 4 - yoe / 100, doy, doe))
+        return kInvalidDateMs;
+    i64 eraDays = 0;
+    if (!CheckedMulPosI64(era, 146097, eraDays))
+        return kInvalidDateMs;
+    i64 days0 = 0;
+    i64 days = 0;
+    if (!CheckedAddI64(eraDays, doe, days0) || !CheckedAddI64(days0, -719468, days))
+        return kInvalidDateMs;
+    i64 dayMs = 0, hourMs = 0, minMs = 0, secMs = 0;
+    if (!CheckedMulPosI64(days, 86400000LL, dayMs) || !CheckedMulPosI64(hour, 3600000LL, hourMs) ||
+        !CheckedMulPosI64(minute, 60000LL, minMs) || !CheckedMulPosI64(second, 1000LL, secMs))
+        return kInvalidDateMs;
+    i64 total = 0;
+    if (!CheckedAddI64(dayMs, hourMs, total) || !CheckedAddI64(total, minMs, total) ||
+        !CheckedAddI64(total, secMs, total) || !CheckedAddI64(total, millis, total))
+        return kInvalidDateMs;
+    return TimeClipMs(total);
 }
 
 // Parse an ISO-8601 / RFC-3339 date string:
@@ -2628,8 +2982,14 @@ static bool ParseDateString(const char* s, u32 len, i64& outMs)
     }
     if (i != len)
         return false;
-    outMs = CivilToMs(year, month - 1, day, hour, minute, second, millis) - tzOffsetMs;
-    return true;
+    i64 baseMs = CivilToMs(year, month - 1, day, hour, minute, second, millis);
+    if (baseMs == kInvalidDateMs)
+        return false;
+    i64 adjMs = 0;
+    if (!CheckedAddI64(baseMs, -tzOffsetMs, adjMs))
+        return false;
+    outMs = TimeClipMs(adjMs);
+    return outMs != kInvalidDateMs;
 }
 
 static i64 DateFromFieldsArgs(const JsValue* args, u32 argc)
@@ -2665,7 +3025,14 @@ static Result<JsValue> DateConstruct(Interp& I, const JsValue* args, u32 argc)
     {
         JsValue a0 = args[0];
         if (a0.type == JsType::Number)
-            o->dateMs = a0.as.num.isInt ? a0.as.num.ival : static_cast<i64>(Sf32ToI32(a0.as.num.fval));
+        {
+            if (a0.as.num.isInt)
+                o->dateMs = TimeClipMs(a0.as.num.ival);
+            else if (Sf32IsNaN(a0.as.num.fval) || Sf32IsInf(a0.as.num.fval))
+                o->dateMs = kInvalidDateMs;
+            else
+                o->dateMs = TimeClipMs(static_cast<i64>(Sf32ToI32(a0.as.num.fval)));
+        }
         else if (a0.type == JsType::String && a0.as.str)
         {
             i64 parsed = 0;
@@ -2682,6 +3049,8 @@ static Result<JsValue> DateConstruct(Interp& I, const JsValue* args, u32 argc)
 static Result<JsValue> DateGetField(const JsValue& recv, u16 id)
 {
     if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->isDate)
+        return JsValue::Float(Sf32QNaN());
+    if (recv.as.obj->dateMs == kInvalidDateMs || recv.as.obj->dateMs < -kMaxDateMs || recv.as.obj->dateMs > kMaxDateMs)
         return JsValue::Float(Sf32QNaN());
     CivilTime ct = CivilFromMs(recv.as.obj->dateMs);
     switch (id)
@@ -2713,9 +3082,13 @@ static Result<JsValue> DateSetField(const JsValue& recv, u16 id, const JsValue* 
         return JsValue::Float(Sf32QNaN());
     if (id == kDateSetTime)
     {
-        recv.as.obj->dateMs = ToInt(ArgOr(args, argc, 0));
+        recv.as.obj->dateMs = TimeClipMs(ToInt(ArgOr(args, argc, 0)));
+        if (recv.as.obj->dateMs == kInvalidDateMs)
+            return JsValue::Float(Sf32QNaN());
         return JsValue::Int(recv.as.obj->dateMs);
     }
+    if (recv.as.obj->dateMs == kInvalidDateMs || recv.as.obj->dateMs < -kMaxDateMs || recv.as.obj->dateMs > kMaxDateMs)
+        return JsValue::Float(Sf32QNaN());
     CivilTime ct = CivilFromMs(recv.as.obj->dateMs);
     switch (id)
     {
@@ -2769,54 +3142,79 @@ static Result<JsValue> DateSetField(const JsValue& recv, u16 id, const JsValue* 
         break;
     }
     recv.as.obj->dateMs = CivilToMs(ct.year, ct.month, ct.day, ct.hour, ct.minute, ct.second, ct.millis);
+    if (recv.as.obj->dateMs == kInvalidDateMs)
+        return JsValue::Float(Sf32QNaN());
     return JsValue::Int(recv.as.obj->dateMs);
 }
 
-// Date.prototype.toISOString -> "YYYY-MM-DDTHH:MM:SS.mmmZ" (UTC).
+// Date.prototype.toISOString -> "YYYY-MM-DDTHH:MM:SS.mmmZ" (UTC), or
+// "+YYYYYY-MM-DDTHH:MM:SS.mmmZ" / "-YYYYYY-..." for extended years within
+// ES TimeClip. Out-of-range dates throw a catchable RangeError.
 static Result<JsValue> DateToISOString(Interp& I, const JsValue& recv)
 {
     if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->isDate)
-        return JsValue::Str(MakeString(I.arena, "Invalid Date", 12));
+        return MakeStrVal(I.arena, "Invalid Date", 12);
     i64 ms = recv.as.obj->dateMs;
+    if (ms == kInvalidDateMs || ms < -kMaxDateMs || ms > kMaxDateMs)
+        return ThrowRangeError(I, "Invalid time value", ErrorCode::InvalidArgument);
     CivilTime ct = CivilFromMs(ms);
     i64 millis = FloorMod(ms, 1000LL);
 
-    // Fixed-width zero-padded fields. Year is 4 digits (GAP: years
-    // outside 0..9999 are not given the ES +NNNNNN extended form).
-    char buf[28];
+    char buf[48];
     u32 o = 0;
-    auto pad = [&](i64 v, u32 width)
+    auto pushCh = [&](char c)
     {
-        char tmp[8];
+        if (o < sizeof(buf))
+            buf[o++] = c;
+    };
+    auto padU64 = [&](u64 uv, u32 width)
+    {
+        char tmp[24];
         u32 t = 0;
-        u64 uv = v < 0 ? 0 : static_cast<u64>(v);
         if (uv == 0)
             tmp[t++] = '0';
-        while (uv)
+        while (uv && t < sizeof(tmp))
         {
             tmp[t++] = static_cast<char>('0' + (uv % 10));
             uv /= 10;
         }
         for (u32 k = t; k < width; ++k)
-            buf[o++] = '0';
+            pushCh('0');
         while (t)
-            buf[o++] = tmp[--t];
+            pushCh(tmp[--t]);
     };
-    pad(ct.year, 4);
-    buf[o++] = '-';
-    pad(ct.month + 1, 2);
-    buf[o++] = '-';
-    pad(ct.day, 2);
-    buf[o++] = 'T';
-    pad(ct.hour, 2);
-    buf[o++] = ':';
-    pad(ct.minute, 2);
-    buf[o++] = ':';
-    pad(ct.second, 2);
-    buf[o++] = '.';
-    pad(millis, 3);
-    buf[o++] = 'Z';
-    return JsValue::Str(MakeString(I.arena, buf, o));
+    if (ct.year < 0 || ct.year > 9999)
+    {
+        pushCh(ct.year < 0 ? '-' : '+');
+        const u64 absY = ct.year < 0 ? static_cast<u64>(-(ct.year + 1)) + 1ULL : static_cast<u64>(ct.year);
+        padU64(absY, 6);
+    }
+    else
+    {
+        padU64(static_cast<u64>(ct.year), 4);
+    }
+    pushCh('-');
+    padU64(static_cast<u64>(ct.month + 1), 2);
+    pushCh('-');
+    padU64(static_cast<u64>(ct.day), 2);
+    pushCh('T');
+    padU64(static_cast<u64>(ct.hour), 2);
+    pushCh(':');
+    padU64(static_cast<u64>(ct.minute), 2);
+    pushCh(':');
+    padU64(static_cast<u64>(ct.second), 2);
+    pushCh('.');
+    padU64(static_cast<u64>(millis), 3);
+    pushCh('Z');
+    return MakeStrVal(I.arena, buf, o);
+}
+
+static Result<JsValue> JsonStringify(Interp& I, const JsValue* args, u32 argc)
+{
+    char out[1024];
+    const JsObject* visited[kMaxJsonDepth];
+    JS_TRY_ASSIGN(u32 n, JsonStrRec(I, ArgOr(args, argc, 0), out, sizeof(out), visited, 0));
+    return MakeStrVal(I.arena, out, n);
 }
 
 // SEC-101: receiver type-confusion guard. The String/Array prototype
@@ -2842,10 +3240,23 @@ static inline bool IsArrayReceiverNative(u16 id)
 
 Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue* args, u32 argc)
 {
+    if (!I.Tick())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    if (NativeStackLow())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    if (I.nativeDepth >= kMaxNativeReentry)
+        return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
+    NativeDepthGuard nativeGuard(I);
     if (IsStringReceiverNative(id) && recv.type != JsType::String)
-        return Err{::duetos::core::ErrorCode::BadState};
+        return ThrowTypeError(I, "String method called on incompatible receiver");
     if (IsArrayReceiverNative(id) && (recv.type != JsType::Object || recv.as.obj == nullptr || !recv.as.obj->isArray))
-        return Err{::duetos::core::ErrorCode::BadState};
+        return ThrowTypeError(I, "Array method called on incompatible receiver");
     switch (id)
     {
     case kConsoleLog:
@@ -2857,7 +3268,12 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         // Radix argument (arg[1]): 0 (or absent) auto-detects 0x/decimal.
         int radix = 0;
         if (argc >= 2 && args[1].type == JsType::Number)
-            radix = static_cast<int>(ToInt(args[1]));
+        {
+            i64 r64 = ToInt(args[1]);
+            if (r64 != 0 && (r64 < 2 || r64 > 36))
+                return JsValue::Float(Sf32QNaN());
+            radix = static_cast<int>(r64);
+        }
         if (v.type == JsType::Number)
         {
             // parseInt(number) with no/decimal radix truncates toward
@@ -2896,22 +3312,15 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     }
     case kIsNaN:
     {
-        JsValue v = ArgOr(args, argc, 0);
-        return JsValue::Bool(NumIsNaN(v) || v.type != JsType::Number);
+        JS_TRY_ASSIGN(JsValue num, ToNumber(I, ArgOr(args, argc, 0)));
+        return JsValue::Bool(NumIsNaN(num));
     }
     case kIsFinite:
     {
-        // isFinite(v): true only for an actual finite Number. Integer
-        // payloads are always finite; a float payload must be neither
-        // NaN nor +/-Infinity. Non-numbers are not finite (no coercion —
-        // matches Number.isFinite rather than the coercing global, which
-        // is the safer subset for real-page scripts).
-        JsValue v = ArgOr(args, argc, 0);
-        if (v.type != JsType::Number)
-            return JsValue::Bool(false);
-        if (v.as.num.isInt)
+        JS_TRY_ASSIGN(JsValue num, ToNumber(I, ArgOr(args, argc, 0)));
+        if (num.as.num.isInt)
             return JsValue::Bool(true);
-        return JsValue::Bool(!Sf32IsNaN(v.as.num.fval) && !Sf32IsInf(v.as.num.fval));
+        return JsValue::Bool(!Sf32IsNaN(num.as.num.fval) && !Sf32IsInf(num.as.num.fval));
     }
 
     case kMathFloor:
@@ -2939,7 +3348,12 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     {
         JsValue v = ArgOr(args, argc, 0);
         if (v.IsNumber() && v.as.num.isInt)
+        {
+            constexpr i64 kI64Min = -9223372036854775807LL - 1LL;
+            if (v.as.num.ival == kI64Min)
+                return JsValue::Float(Sf32Abs(NumberToSf32(v)));
             return JsValue::Int(v.as.num.ival < 0 ? -v.as.num.ival : v.as.num.ival);
+        }
         return JsValue::Float(Sf32Abs(NumberToSf32(v)));
     }
     case kMathMax:
@@ -2948,9 +3362,15 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         if (argc == 0)
             return JsValue::Float(id == kMathMax ? Sf32Neg(Sf32Inf()) : Sf32Inf());
         JsValue best = args[0];
+        if (!best.IsNumber() || NumIsNaN(best))
+            return JsValue::Float(Sf32QNaN());
         for (u32 i = 1; i < argc; ++i)
         {
+            if (!args[i].IsNumber() || NumIsNaN(args[i]))
+                return JsValue::Float(Sf32QNaN());
             int cmp = NumCompare(args[i], best);
+            if (cmp == 2)
+                return JsValue::Float(Sf32QNaN());
             if ((id == kMathMax && cmp > 0) || (id == kMathMin && cmp < 0))
                 best = args[i];
         }
@@ -2960,14 +3380,28 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     {
         JsValue b = ArgOr(args, argc, 0);
         JsValue e = ArgOr(args, argc, 1);
-        // exact integer fast-path for small non-negative exponents
+        // exact integer fast-path for small non-negative exponents, promoting to
+        // Sf32 if the product would exceed JS's safe-integer range (2^53 - 1).
         if (b.IsNumber() && b.as.num.isInt && e.IsNumber() && e.as.num.isInt && e.as.num.ival >= 0 &&
             e.as.num.ival < 31)
         {
+            constexpr i64 kSafeMax = (1LL << 53) - 1;
+            const i64 base = b.as.num.ival;
+            const u64 absBase = base < 0 ? static_cast<u64>(-(base + 1)) + 1ULL : static_cast<u64>(base);
             i64 r = 1;
+            bool overflow = false;
             for (i64 k = 0; k < e.as.num.ival; ++k)
-                r *= b.as.num.ival;
-            return JsValue::Int(r);
+            {
+                const u64 absR = r < 0 ? static_cast<u64>(-(r + 1)) + 1ULL : static_cast<u64>(r);
+                if (absBase != 0 && absR > static_cast<u64>(kSafeMax) / absBase)
+                {
+                    overflow = true;
+                    break;
+                }
+                r *= base;
+            }
+            if (!overflow)
+                return JsValue::Int(r);
         }
         return JsValue::Float(Sf32Pow(NumberToSf32(b), NumberToSf32(e)));
     }
@@ -3019,12 +3453,21 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         return JsValue::Float(Sf32QNaN());
     }
     case kDateUTC:
+    {
         if (argc == 0)
             return JsValue::Float(Sf32QNaN());
-        return JsValue::Int(DateFromFieldsArgs(args, argc));
+        i64 ms = DateFromFieldsArgs(args, argc);
+        if (ms == kInvalidDateMs)
+            return JsValue::Float(Sf32QNaN());
+        return JsValue::Int(ms);
+    }
     case kDateGetTime:
         if (recv.type == JsType::Object && recv.as.obj && recv.as.obj->isDate)
+        {
+            if (recv.as.obj->dateMs == kInvalidDateMs)
+                return JsValue::Float(Sf32QNaN());
             return JsValue::Int(recv.as.obj->dateMs);
+        }
         return JsValue::Float(Sf32QNaN());
     case kDateGetFullYear:
     case kDateGetMonth:
@@ -3104,9 +3547,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         const JsString* s = recv.as.str;
         if (!s)
             return JsValue::Null();
-        JsObject* reObj = AsRegExp(I, ArgOr(args, argc, 0));
-        if (!reObj)
-            return Err{ErrorCode::InvalidArgument};
+        JS_TRY_ASSIGN(JsObject * reObj, AsRegExp(I, ArgOr(args, argc, 0)));
         const ReProgram* prog = reObj->regexp->prog;
         if (!prog->global)
         {
@@ -3116,8 +3557,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                 RegExpSetLastIndex(I, reObj, 0);
                 return JsValue::Null();
             }
-            ReMatch m = ReExec(I.arena, prog, s->data, s->len, startAt, ReBudget(I));
-            ReCharge(I, s->len);
+            JS_TRY_ASSIGN(ReMatch m, RunRe(I, prog, s->data, s->len, startAt));
             if (!m.matched)
             {
                 if (prog->sticky)
@@ -3136,12 +3576,12 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         bool any = false;
         while (pos <= s->len)
         {
-            ReMatch m = ReExec(I.arena, prog, s->data, s->len, pos, ReBudget(I));
-            ReCharge(I, s->len);
+            JS_TRY_ASSIGN(ReMatch m, RunRe(I, prog, s->data, s->len, pos));
             if (!m.matched)
                 break;
             any = true;
-            if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + m.start, m.end - m.start))))
+            JS_TRY_ASSIGN(JsValue seg, MakeStrVal(I.arena, s->data + m.start, m.end - m.start));
+            if (!ArrPush(arr, I.arena, seg))
                 return Err{ErrorCode::OutOfMemory};
             pos = (m.end > m.start) ? m.end : ReAdvanceIndex(s->data, s->len, m.end, prog->unicode);
         }
@@ -3157,11 +3597,8 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         const JsString* s = recv.as.str;
         if (!s)
             return JsValue::Int(-1);
-        JsObject* reObj = AsRegExp(I, ArgOr(args, argc, 0));
-        if (!reObj)
-            return Err{ErrorCode::InvalidArgument};
-        ReMatch m = ReExec(I.arena, reObj->regexp->prog, s->data, s->len, 0, ReBudget(I));
-        ReCharge(I, s->len);
+        JS_TRY_ASSIGN(JsObject * reObj, AsRegExp(I, ArgOr(args, argc, 0)));
+        JS_TRY_ASSIGN(ReMatch m, RunRe(I, reObj->regexp->prog, s->data, s->len, 0));
         return JsValue::Int(m.matched ? static_cast<i64>(m.start) : -1);
     }
 
@@ -3171,12 +3608,10 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         // `g` or `y`, starts at lastIndex (failing & resetting if > len),
         // updates lastIndex = match.end on match, resets to 0 on miss.
         if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->regexp)
-            return Err{ErrorCode::BadState};
+            return ThrowTypeError(I, "RegExp method called on incompatible receiver");
         JsObject* reObj = recv.as.obj;
         JsRegExp* re = reObj->regexp;
-        JsString* s = ToJsString(I, ArgOr(args, argc, 0));
-        if (!s)
-            return Err{ErrorCode::OutOfMemory};
+        JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, ArgOr(args, argc, 0)));
         const bool stateful = re->prog->global || re->prog->sticky;
         u32 startAt = stateful ? RegExpGetLastIndex(reObj) : 0;
         if (stateful && startAt > s->len)
@@ -3184,8 +3619,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             RegExpSetLastIndex(I, reObj, 0);
             return JsValue::Bool(false);
         }
-        ReMatch m = ReExec(I.arena, re->prog, s->data, s->len, startAt, ReBudget(I));
-        ReCharge(I, s->len);
+        JS_TRY_ASSIGN(ReMatch m, RunRe(I, re->prog, s->data, s->len, startAt));
         if (stateful)
             RegExpSetLastIndex(I, reObj, m.matched ? m.end : 0);
         return JsValue::Bool(m.matched);
@@ -3194,12 +3628,10 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     {
         // RegExp.prototype.exec(str): the match array (+ `index`) or null.
         if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->regexp)
-            return Err{ErrorCode::BadState};
+            return ThrowTypeError(I, "RegExp method called on incompatible receiver");
         JsObject* reObj = recv.as.obj;
         JsRegExp* re = reObj->regexp;
-        JsString* s = ToJsString(I, ArgOr(args, argc, 0));
-        if (!s)
-            return Err{ErrorCode::OutOfMemory};
+        JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, ArgOr(args, argc, 0)));
         const bool stateful = re->prog->global || re->prog->sticky;
         u32 startAt = stateful ? RegExpGetLastIndex(reObj) : 0;
         if (stateful && startAt > s->len)
@@ -3207,8 +3639,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             RegExpSetLastIndex(I, reObj, 0);
             return JsValue::Null();
         }
-        ReMatch m = ReExec(I.arena, re->prog, s->data, s->len, startAt, ReBudget(I));
-        ReCharge(I, s->len);
+        JS_TRY_ASSIGN(ReMatch m, RunRe(I, re->prog, s->data, s->len, startAt));
         if (!m.matched)
         {
             if (stateful)
@@ -3227,16 +3658,14 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         JsValue f = ArgOr(args, argc, 1);
         const char* flags = "";
         u32 flagsLen = 0;
-        if (f.type == JsType::String)
+        if (f.type == JsType::String && f.as.str)
         {
             flags = f.as.str->data;
             flagsLen = f.as.str->len;
         }
         else if (argc >= 2 && f.type != JsType::Undefined)
         {
-            JsString* fs = ToJsString(I, f);
-            if (!fs)
-                return Err{ErrorCode::OutOfMemory};
+            JS_TRY_ASSIGN(JsString * fs, ToJsStringResult(I, f));
             flags = fs->data;
             flagsLen = fs->len;
         }
@@ -3252,9 +3681,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         }
         if (argc == 0 || p.type == JsType::Undefined)
             return MakeRegExp(I, "", 0, flags, flagsLen);
-        JsString* ps = ToJsString(I, p);
-        if (!ps)
-            return Err{ErrorCode::OutOfMemory};
+        JS_TRY_ASSIGN(JsString * ps, ToJsStringResult(I, p));
         return MakeRegExp(I, ps->data, ps->len, flags, flagsLen);
     }
 
@@ -3310,21 +3737,143 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         JsValue arg = ArgOr(args, argc, 0);
         return JsValue::Bool(arg.type == JsType::Object && arg.as.obj != nullptr && arg.as.obj->isArray);
     }
+    case kArrCtor:
+    {
+        JsObject* arr = ObjNew(I.arena, true);
+        if (!arr)
+            return Err{ErrorCode::OutOfMemory};
+        if (argc == 1 && args[0].type == JsType::Number)
+        {
+            const JsValue& lv = args[0];
+            i64 len = -1;
+            if (lv.as.num.isInt)
+            {
+                len = lv.as.num.ival;
+            }
+            else
+            {
+                const Sf32 f = lv.as.num.fval;
+                if (Sf32IsNaN(f) || Sf32IsInf(f) || (Sf32IsNegative(f) && !Sf32IsZero(f)))
+                    return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
+                const Sf32 fl = Sf32Floor(f);
+                if (!Sf32Equal(f, fl))
+                    return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
+                len = static_cast<i64>(Sf32ToU32(fl));
+            }
+            if (len < 0 || len >= static_cast<i64>(kMaxArrayIndex))
+                return ThrowRangeError(I, "Invalid array length", ErrorCode::InvalidArgument);
+            if (len > 0 && !ArrResize(arr, I.arena, static_cast<u32>(len)))
+                return Err{ErrorCode::OutOfMemory};
+            return JsValue::Obj(arr);
+        }
+        for (u32 i = 0; i < argc; ++i)
+            if (!ArrPush(arr, I.arena, args[i]))
+                return Err{ErrorCode::OutOfMemory};
+        return JsValue::Obj(arr);
+    }
+    case kSymbolCtor:
+    {
+        JsSymbol* sym = I.arena.New<JsSymbol>();
+        if (!sym)
+            return Err{ErrorCode::OutOfMemory};
+        sym->id = I.nextSymbolId++;
+        sym->desc = nullptr;
+        sym->descLen = 0;
+        if (argc >= 1 && args[0].type != JsType::Undefined)
+        {
+            JS_TRY_ASSIGN(JsString * ds, ToJsStringResult(I, args[0]));
+            sym->desc = ds->data;
+            sym->descLen = ds->len;
+        }
+        return JsValue::Sym(sym);
+    }
+    case kSymToString:
+    {
+        if (recv.type != JsType::Symbol || !recv.as.sym)
+            return ThrowTypeError(I, "Symbol.prototype.toString requires a Symbol receiver");
+        char buf[256];
+        u32 n = ValueToChars(recv, buf, sizeof(buf));
+        JsString* s = MakeString(I.arena, buf, n);
+        if (!s)
+            return Err{ErrorCode::OutOfMemory};
+        return JsValue::Str(s);
+    }
+    case kErrorCtor:
+    case kTypeErrorCtor:
+    case kRangeErrorCtor:
+    {
+        const char* ename = (id == kTypeErrorCtor) ? "TypeError" : (id == kRangeErrorCtor ? "RangeError" : "Error");
+        const char* emsg = "";
+        if (argc >= 1 && args[0].type != JsType::Undefined)
+        {
+            JS_TRY_ASSIGN(JsString * ms, ToJsStringResult(I, args[0]));
+            emsg = ms->data;
+        }
+        JsValue err = MakeErrorObject(I, ename, emsg);
+        if (err.type != JsType::Object)
+            return Err{ErrorCode::OutOfMemory};
+        return err;
+    }
+    case kErrToString:
+    {
+        if (recv.type != JsType::Object || !recv.as.obj)
+            return ThrowTypeError(I, "Error.prototype.toString requires an object receiver");
+        JS_TRY_ASSIGN(JsValue nv, GetMember(I, recv, "name", 4));
+        JS_TRY_ASSIGN(JsValue mv, GetMember(I, recv, "message", 7));
+        const char* ns = "Error";
+        u32 nl = 5;
+        if (nv.type != JsType::Undefined)
+        {
+            JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, nv));
+            ns = s->data;
+            nl = s->len;
+        }
+        const char* ms = "";
+        u32 ml = 0;
+        if (mv.type != JsType::Undefined)
+        {
+            JS_TRY_ASSIGN(JsString * s, ToJsStringResult(I, mv));
+            ms = s->data;
+            ml = s->len;
+        }
+        if (nl == 0)
+            return MakeStrVal(I.arena, ms, ml);
+        if (ml == 0)
+            return MakeStrVal(I.arena, ns, nl);
+        const u32 total = nl + 2 + ml;
+        char* buf = static_cast<char*>(I.arena.Alloc(total + 1, 1));
+        if (!buf)
+            return Err{ErrorCode::OutOfMemory};
+        for (u32 i = 0; i < nl; ++i)
+            buf[i] = ns[i];
+        buf[nl] = ':';
+        buf[nl + 1] = ' ';
+        for (u32 i = 0; i < ml; ++i)
+            buf[nl + 2 + i] = ms[i];
+        buf[total] = '\0';
+        JsString* js = I.arena.New<JsString>();
+        if (!js)
+            return Err{ErrorCode::OutOfMemory};
+        js->data = buf;
+        js->len = total;
+        return JsValue::Str(js);
+    }
 
     case kJsonStringify:
-    {
-        char out[1024];
-        u32 n = JsonStr(I, ArgOr(args, argc, 0), out, sizeof(out));
-        return JsValue::Str(MakeString(I.arena, out, n));
-    }
+        return JsonStringify(I, args, argc);
     case kJsonParse:
         return JsonParse(I, args, argc);
 
     case kObjToString:
-        // Object.prototype.toString — the structural string form. Arrays
-        // override this with their own join in GetMemberImpl/ValueToChars;
-        // a plain object yields "[object Object]".
-        return JsValue::Str(MakeString(I.arena, "[object Object]", 15));
+        // Object.prototype.toString — the structural string form. RegExp
+        // instances render as /source/flags; plain objects yield "[object Object]".
+        if (recv.type == JsType::Object && recv.as.obj && recv.as.obj->regexp)
+        {
+            char buf[256];
+            u32 n = ValueToChars(recv, buf, sizeof(buf));
+            return MakeStrVal(I.arena, buf, n);
+        }
+        return MakeStrVal(I.arena, "[object Object]", 15);
     case kObjValueOf:
         // Object.prototype.valueOf returns `this` unchanged: a primitive
         // receiver passes through, an object receiver stays an object so
@@ -3334,9 +3883,10 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     {
         if (recv.type != JsType::Object || !recv.as.obj)
             return JsValue::Bool(false);
-        JsString* ks = ToJsString(I, ArgOr(args, argc, 0));
-        if (!ks)
-            return JsValue::Bool(false);
+        JsValue keyArg = ArgOr(args, argc, 0);
+        if (keyArg.type == JsType::Symbol && keyArg.as.sym)
+            return JsValue::Bool(ObjHasSym(recv.as.obj, keyArg.as.sym->id));
+        JS_TRY_ASSIGN(JsString * ks, ToJsStringResult(I, keyArg));
         if (recv.as.obj->isArray)
         {
             i64 idx = -1;
@@ -3362,13 +3912,17 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         auto pushEntry = [&](const char* k, u32 kl, const JsValue& val) -> bool
         {
             if (id == kObjKeys)
-                return ArrPush(result, I.arena, JsValue::Str(MakeString(I.arena, k, kl)));
+            {
+                JsString* ks = MakeString(I.arena, k, kl);
+                return ks != nullptr && ArrPush(result, I.arena, JsValue::Str(ks));
+            }
             if (id == kObjValues)
                 return ArrPush(result, I.arena, val);
             JsObject* pair = ObjNew(I.arena, true);
             if (!pair)
                 return false;
-            if (!ArrPush(pair, I.arena, JsValue::Str(MakeString(I.arena, k, kl))))
+            JsString* ks = MakeString(I.arena, k, kl);
+            if (!ks || !ArrPush(pair, I.arena, JsValue::Str(ks)))
                 return false;
             if (!ArrPush(pair, I.arena, val))
                 return false;
@@ -3395,10 +3949,10 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
                     return Err{ErrorCode::OutOfMemory};
             }
         }
-        // Named own properties (chunks are insertion-ordered).
+        // Named own string properties (chunks are insertion-ordered; skip Symbols).
         for (PropChunk* c = o->head; c; c = c->next)
             for (u32 i = 0; i < PropChunk::kSlots; ++i)
-                if (c->slots[i].used)
+                if (c->slots[i].used && c->slots[i].symId == 0)
                     if (!pushEntry(c->slots[i].key, c->slots[i].keyLen, c->slots[i].value))
                         return Err{ErrorCode::OutOfMemory};
         return JsValue::Obj(result);
@@ -3418,8 +3972,15 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             for (PropChunk* c = src->head; c; c = c->next)
                 for (u32 i = 0; i < PropChunk::kSlots; ++i)
                     if (c->slots[i].used)
-                        if (!ObjSet(target, I.arena, c->slots[i].key, c->slots[i].keyLen, c->slots[i].value))
+                    {
+                        if (c->slots[i].symId != 0)
+                        {
+                            if (!ObjSetSym(target, I.arena, c->slots[i].symId, c->slots[i].value))
+                                return Err{ErrorCode::OutOfMemory};
+                        }
+                        else if (!ObjSet(target, I.arena, c->slots[i].key, c->slots[i].keyLen, c->slots[i].value))
                             return Err{ErrorCode::OutOfMemory};
+                    }
         }
         return targetV;
     }

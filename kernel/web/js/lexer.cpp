@@ -68,14 +68,21 @@ int HexVal(char c)
     return c - 'A' + 10;
 }
 
-// Skip whitespace + comments, tracking newlines for ASI. Returns false
-// only on an unterminated block comment.
+bool IsUtf8LineSep(const Scanner& sc)
+{
+    return static_cast<u8>(sc.Peek(0)) == 0xE2u && static_cast<u8>(sc.Peek(1)) == 0x80u &&
+           (static_cast<u8>(sc.Peek(2)) == 0xA8u || static_cast<u8>(sc.Peek(2)) == 0xA9u);
+}
+
+// Skip whitespace + comments, tracking all ES2023 line terminators
+// (\n, \r, \r\n, U+2028, U+2029) for ASI (including before postfix ++/--).
+// Returns false only on an unterminated block comment.
 bool SkipTrivia(Scanner& sc, const char*& err)
 {
     for (;;)
     {
         char c = sc.Peek();
-        if (c == ' ' || c == '\t' || c == '\r')
+        if (c == ' ' || c == '\t' || c == '\v' || c == '\f')
         {
             sc.Adv();
         }
@@ -85,9 +92,25 @@ bool SkipTrivia(Scanner& sc, const char*& err)
             sc.line++;
             sc.Adv();
         }
+        else if (c == '\r')
+        {
+            sc.sawNewline = true;
+            sc.line++;
+            sc.Adv();
+            if (sc.Peek() == '\n')
+                sc.Adv();
+        }
+        else if (IsUtf8LineSep(sc))
+        {
+            sc.sawNewline = true;
+            sc.line++;
+            sc.Adv();
+            sc.Adv();
+            sc.Adv();
+        }
         else if (c == '/' && sc.Peek(1) == '/')
         {
-            while (!sc.Eof() && sc.Peek() != '\n')
+            while (!sc.Eof() && sc.Peek() != '\n' && sc.Peek() != '\r' && !IsUtf8LineSep(sc))
                 sc.Adv();
         }
         else if (c == '/' && sc.Peek(1) == '*')
@@ -108,8 +131,28 @@ bool SkipTrivia(Scanner& sc, const char*& err)
                 {
                     sc.sawNewline = true;
                     sc.line++;
+                    sc.Adv();
                 }
-                sc.Adv();
+                else if (sc.Peek() == '\r')
+                {
+                    sc.sawNewline = true;
+                    sc.line++;
+                    sc.Adv();
+                    if (sc.Peek() == '\n')
+                        sc.Adv();
+                }
+                else if (IsUtf8LineSep(sc))
+                {
+                    sc.sawNewline = true;
+                    sc.line++;
+                    sc.Adv();
+                    sc.Adv();
+                    sc.Adv();
+                }
+                else
+                {
+                    sc.Adv();
+                }
             }
             if (!closed)
             {
@@ -188,11 +231,22 @@ bool ScanNumber(Scanner& sc, Token& t, const char*& err)
             err = "invalid hex literal";
             return false;
         }
-        i64 v = 0;
+        static constexpr u64 kSafeMax = (u64(1) << 53);
+        u64 v = 0;
+        bool overflow = false;
         while (IsHex(sc.Peek()))
-            v = v * 16 + HexVal(sc.Adv());
-        t.numIsInt = true;
-        t.numI = v;
+        {
+            const u32 d = static_cast<u32>(HexVal(sc.Adv()));
+            if (!overflow)
+            {
+                if (v > (kSafeMax - d) / 16u)
+                    overflow = true;
+                else
+                    v = v * 16u + d;
+            }
+        }
+        t.numIsInt = !overflow;
+        t.numI = overflow ? 0 : static_cast<i64>(v);
         t.start = sc.s + start;
         t.len = sc.pos - start;
         return true;
@@ -236,12 +290,23 @@ bool ScanNumber(Scanner& sc, Token& t, const char*& err)
 
     if (!isFloat)
     {
-        // decimal integer
-        i64 v = 0;
+        // decimal integer (bounded to +/-2^53; larger integers route through ParseNumberText)
+        static constexpr u64 kSafeMax = (u64(1) << 53);
+        u64 v = 0;
+        bool overflow = false;
         for (u32 i = 0; i < t.len; ++i)
-            v = v * 10 + (t.start[i] - '0');
-        t.numIsInt = true;
-        t.numI = v;
+        {
+            const u32 d = static_cast<u32>(t.start[i] - '0');
+            if (!overflow)
+            {
+                if (v > (kSafeMax - d) / 10u)
+                    overflow = true;
+                else
+                    v = v * 10u + d;
+            }
+        }
+        t.numIsInt = !overflow;
+        t.numI = overflow ? 0 : static_cast<i64>(v);
     }
     else
     {
@@ -283,6 +348,11 @@ bool ScanString(Scanner& sc, Token& t, const char*& err)
         if (c == '\\')
         {
             sc.Adv();
+            if (sc.Eof())
+            {
+                err = "unterminated escape in string literal";
+                return false;
+            }
             char e = sc.Adv();
             switch (e)
             {
@@ -294,6 +364,12 @@ bool ScanString(Scanner& sc, Token& t, const char*& err)
                 break;
             case 'r':
                 buf[out++] = '\r';
+                break;
+            case 'v':
+                buf[out++] = '\v';
+                break;
+            case 'f':
+                buf[out++] = '\f';
                 break;
             case '0':
                 buf[out++] = '\0';
@@ -412,6 +488,11 @@ TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
         if (c == '\\')
         {
             sc.Adv();
+            if (sc.Eof())
+            {
+                err = "unterminated escape in template literal";
+                return TmplStop::Error;
+            }
             char e = sc.Adv();
             switch (e)
             {
@@ -423,6 +504,12 @@ TmplStop ScanTemplateChunk(Scanner& sc, Token& t, const char*& err)
                 break;
             case 'r':
                 buf[out++] = '\r';
+                break;
+            case 'v':
+                buf[out++] = '\v';
+                break;
+            case 'f':
+                buf[out++] = '\f';
                 break;
             case '0':
                 buf[out++] = '\0';
@@ -734,9 +821,10 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
     // token and rounding. Sizing from `len` instead of kMaxTokens keeps
     // the token buffer proportional to the script (a fixed 65536-slot
     // buffer would be megabytes and exhaust the arena on tiny inputs).
-    u32 slots = len + 2;
-    if (slots > kMaxTokens)
-        slots = kMaxTokens;
+    u64 slots64 = static_cast<u64>(len) + 2u;
+    if (slots64 > kMaxTokens)
+        slots64 = kMaxTokens;
+    const u32 slots = static_cast<u32>(slots64);
     Token* toks = arena.NewArray<Token>(slots);
     if (!toks)
     {
@@ -747,6 +835,7 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
 
     Scanner sc{src, len, 0, 1, arena, false, {}, 0};
     u32 count = 0;
+    bool tokOverflow = false;
 
     // Scan one template literal beginning just past the opening `.
     // Emits TemplateStr chunks and TemplateExprStart markers; for each
@@ -784,7 +873,10 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
     auto emit = [&](Tok kind, const char* start, u32 tlen) -> Token*
     {
         if (count >= slots)
+        {
+            tokOverflow = true;
             return nullptr;
+        }
         Token& t = toks[count++];
         t.kind = kind;
         t.start = start;
@@ -924,6 +1016,14 @@ TokenStream Lex(const char* src, u32 len, Arena& arena)
                 emit(op, sc.s + startPos, sc.pos - startPos);
             }
         }
+    }
+
+    if (tokOverflow)
+    {
+        ts.ok = false;
+        ts.errMsg = "script exceeds token limit";
+        ts.errLine = sc.line;
+        return ts;
     }
 
     ts.tokens = toks;

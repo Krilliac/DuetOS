@@ -20,6 +20,11 @@ namespace duetos::web
 /// garbage, and non-zero unitless numbers. Defined in css_values.cpp.
 bool ParseStrictNonNegLength(const char* s, Length& out);
 
+/// Parse a strict signed CSS `<integer>` (e.g. "-5", "0", "+10", "42"),
+/// saturating to [-1000000, 1000000]. Rejects units, decimals, and trailing
+/// garbage. Defined in css_values.cpp.
+bool ParseStrictInt(const char* s, i32& out);
+
 /// Apply one `property: value` pair onto `cs`. Unknown / unparseable
 /// properties are silently ignored. Defined in css_apply.cpp.
 void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val);

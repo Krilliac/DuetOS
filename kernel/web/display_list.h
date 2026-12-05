@@ -71,8 +71,9 @@ struct DisplayItem
     // FillRect / TextRun / Border color (sRGB + alpha).
     Color color{0, 0, 0, 255};
 
-    // Border only: stroke width in device px. This subset draws a
-    // uniform border on all four edges (GAP: per-edge width/color).
+    // Border only: uniform stroke width in device px (backward-compatible
+    // mirror of the per-edge widths below; equals the uniform width when all
+    // active edges match, or the max active edge width when edges differ).
     i32 borderWidth = 0;
 
     // TextRun only: the bytes to render (length-delimited, do NOT rely
@@ -109,6 +110,28 @@ struct DisplayItem
     // as the display list. nullptr for anonymous / UA-generated items
     // (anonymous block/inline boxes carry no element).
     const Node* node = nullptr;
+
+    // Border only: per-edge stroke widths (device px) and colors. When all
+    // active edges share one width/color, `borderWidth` and `color` above
+    // mirror them for backward compatibility.
+    i32 borderTopW = 0;
+    i32 borderRightW = 0;
+    i32 borderBottomW = 0;
+    i32 borderLeftW = 0;
+    Color borderTopColor{0, 0, 0, 255};
+    Color borderRightColor{0, 0, 0, 255};
+    Color borderBottomColor{0, 0, 0, 255};
+    Color borderLeftColor{0, 0, 0, 255};
+
+    // Overflow clipping: when `hasClip` is true, this item lies inside one or
+    // more `overflow: hidden|clip|scroll|auto` ancestors and must be clipped
+    // to `clipRect` (the intersection of all enclosing clip boxes).
+    bool hasClip = false;
+    Rect clipRect{};
+
+    // Effective stacking z-index used to sort positioned/stacked display items
+    // into back-to-front paint order.
+    i32 zIndex = 0;
 };
 
 /// A display list: a bump-grown array of DisplayItems in paint order

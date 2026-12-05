@@ -504,9 +504,75 @@ void LayoutSelfTest()
         return;
     }
 
-    arch::SerialWrite("[layout-selftest] PASS (block+inline+flexbox display list: bg-rect, bold heading, wrap, "
-                      "stacked-y, display:none, center-align, anon-block-wrap, block-in-inline, "
-                      "margin-collapse, parent-child-collapse, node-ref, flexbox)\n");
+    // --- Check 12: Wave 12 layout depth (block margin:auto, grid, table,
+    //     absolute+z-index, overflow clip, per-edge border, <template> inert) ---
+    {
+        Arena w12Arena(buffer, sizeof(buffer));
+        const char* w12Html = "<body>"
+                              "<div id=ctr></div>"
+                              "<div id=ov><div id=ovc></div></div>"
+                              "<div id=grd><div id=g1></div><div id=g2></div></div>"
+                              "<table><tr><td id=t1>A</td><td id=t2>BB</td></tr></table>"
+                              "<template><div>NEVER</div></template>"
+                              "</body>";
+        const char* w12Css = "body { margin: 0; line-height: 16px; }"
+                             "#ctr { width: 60px; height: 10px; margin: 0 auto; background: #102030; "
+                             "border-left: 4px solid #ff0000; border-right: 2px solid #00ff00; }"
+                             "#ov { position: relative; width: 100px; height: 20px; overflow: hidden; }"
+                             "#ovc { position: absolute; top: 5px; left: 10px; width: 30px; height: 10px; "
+                             "z-index: 7; background: #304050; }"
+                             "#grd { display: grid; width: 160px; grid-template-columns: 40px 1fr; gap: 10px; }"
+                             "#g1 { height: 12px; background: #506070; }"
+                             "#g2 { height: 12px; background: #708090; }"
+                             "#t1 { width: 40px; background: #123456; }"
+                             "#t2 { width: 60px; background: #654321; }";
+        Node* w12Doc = ParseHtml(w12Html, static_cast<u32>(duetos::core::StrLen(w12Html)), w12Arena);
+        StyleSheet w12Sheet{};
+        AppendUserAgentStyles(w12Sheet, w12Arena);
+        ParseStyleSheet(w12Sheet, w12Css, static_cast<u32>(duetos::core::StrLen(w12Css)), false, w12Arena);
+        StyleMap w12Styles = ComputeStyles(w12Doc, w12Sheet, w12Arena);
+        DisplayList* w12Dl = LayoutDocument(w12Doc, w12Styles, 160, tm, w12Arena);
+        if (w12Dl == nullptr)
+        {
+            Fail(34);
+            return;
+        }
+        // #ctr border-box w = 60 + 4 + 2 = 66 in 160 -> mLeft = (160 - 66)/2 = 47; padBox x = 47 + 4 = 51.
+        const DisplayItem* ctrBg = FindFillRect(*w12Dl, 0x10, 0x20, 0x30);
+        const DisplayItem* ovcBg = FindFillRect(*w12Dl, 0x30, 0x40, 0x50);
+        const DisplayItem* g1Bg = FindFillRect(*w12Dl, 0x50, 0x60, 0x70);
+        const DisplayItem* g2Bg = FindFillRect(*w12Dl, 0x70, 0x80, 0x90);
+        const DisplayItem* t1Bg = FindFillRect(*w12Dl, 0x12, 0x34, 0x56);
+        const DisplayItem* t2Bg = FindFillRect(*w12Dl, 0x65, 0x43, 0x21);
+        if (ctrBg == nullptr || ctrBg->rect.x != 51 || ctrBg->rect.w != 60)
+        {
+            Fail(35);
+            return;
+        }
+        if (ovcBg == nullptr || !ovcBg->hasClip || ovcBg->clipRect.w != 100 || ovcBg->clipRect.h != 20 ||
+            ovcBg->rect.x != 10 || ovcBg->zIndex != 7)
+        {
+            Fail(36);
+            return;
+        }
+        // Grid: 40px + 10px gap + 110px (1fr) = 160px.
+        if (g1Bg == nullptr || g2Bg == nullptr || g1Bg->rect.w != 40 || g2Bg->rect.x != 50 || g2Bg->rect.w != 110)
+        {
+            Fail(37);
+            return;
+        }
+        // Table: t1 (40px) at x=0, t2 (60px) at x=40; <template> inert text never emitted.
+        if (t1Bg == nullptr || t2Bg == nullptr || t1Bg->rect.x != 0 || t1Bg->rect.w != 40 || t2Bg->rect.x != 40 ||
+            t2Bg->rect.w != 60 || FindTextRun(*w12Dl, "NEVER") != nullptr)
+        {
+            Fail(38);
+            return;
+        }
+    }
+
+    arch::SerialWrite("[layout-selftest] PASS (block+inline+flexbox+grid+table display list: bg-rect, bold heading, "
+                      "wrap, stacked-y, display:none, center-align, anon-block-wrap, block-in-inline, "
+                      "margin-collapse, parent-child-collapse, node-ref, flexbox, wave12)\n");
 }
 
 } // namespace duetos::web

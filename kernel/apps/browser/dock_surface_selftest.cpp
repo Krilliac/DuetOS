@@ -102,7 +102,66 @@ void DockSurfaceSelfTest()
         return;
     }
 
-    arch::SerialWrite("[dock-selftest] PASS (gutter hit x4+miss, dock split L/R, float overlay, drag-snap, undock)\n");
+    // 6: live drag-snap preview rect + snap threshold hysteresis (enter <24, hold <40, release >=40).
+    g.DragBegin();
+    if (g.SnapPreviewRect(client).w != 0u)
+    {
+        fail(12);
+        return;
+    }
+    g.DragUpdate(client, 10, 300); // enter Left
+    const Rect pLeft = g.SnapPreviewRect(client);
+    if (g.hoverEdge != DockEdge::Left || pLeft.x != 0u || pLeft.w != 340u || pLeft.h != 600u)
+    {
+        fail(13);
+        return;
+    }
+    g.DragUpdate(client, 32, 300); // within hysteresis band [24, 40) -> stays Left
+    if (g.hoverEdge != DockEdge::Left || g.SnapPreviewRect(client).w != 340u)
+    {
+        fail(14);
+        return;
+    }
+    g.DragUpdate(client, 48, 300); // past exit threshold -> clears preview
+    if (g.hoverEdge != DockEdge::None || g.SnapPreviewRect(client).w != 0u)
+    {
+        fail(15);
+        return;
+    }
+    g.DragUpdate(client, 500, 590); // enter Bottom
+    const Rect pBot = g.SnapPreviewRect(client);
+    if (g.hoverEdge != DockEdge::Bottom || pBot.y != 420u || pBot.h != 180u || pBot.w != 1000u)
+    {
+        fail(16);
+        return;
+    }
+    g.DragEnd(client);
+    if (g.mode != DockMode::Docked || g.edge != DockEdge::Bottom || g.ContentRect(client).h != 420u)
+    {
+        fail(17);
+        return;
+    }
+
+    // 7: docked panel resize + combined multi-surface viewport reflow.
+    g.ResizeDockedByDelta(client, 60); // 180 + 60 = 240 (40%)
+    if (g.SurfaceRect(client).h != 240u || g.ContentRect(client).h != 360u)
+    {
+        fail(18);
+        return;
+    }
+    DockSurface rightSide;
+    rightSide.mode = DockMode::Docked;
+    rightSide.edge = DockEdge::Right;
+    rightSide.SetDockedSizePct(25u);
+    const Rect combined = DockSurface::ReflowContentRect(client, rightSide, g);
+    if (combined.w != 750u || combined.h != 360u)
+    {
+        fail(19);
+        return;
+    }
+
+    arch::SerialWrite("[dock-selftest] PASS (gutter hit x4+miss, dock split L/R/B, float overlay, drag-snap+preview+"
+                      "hysteresis, resize+reflow)\n");
 }
 
 } // namespace duetos::apps::browser

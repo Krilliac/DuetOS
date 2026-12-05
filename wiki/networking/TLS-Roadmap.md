@@ -254,35 +254,31 @@ Sourced from live `// GAP:` markers — re-derive with
 - **Full subjectAltName `dNSName` traversal** — the first 16 entries
   are cached on `ParsedCert` and `HostMatches` walks the full validated
   `GeneralNames` DER slice when more than 16 `dNSName` entries appear.
-- **Structured subjectAltName GeneralNames are refused, not skipped.**
-  `otherName [0]`, `x400Address [3]`, `directoryName [4]` and
-  `ediPartyName [5]` carry nested schemas the verifier does not
-  implement, so a certificate whose SAN contains one fails closed rather
-  than having that entry waved through unvalidated. `directoryName` is
-  the one that appears in the wild; implement its schema before
-  accepting it. Same reasoning as the critical-extension rule: do not
-  admit a structure you have not checked.
+- **Structured subjectAltName GeneralNames:** `directoryName [4]` is parsed and
+  validated (Wave 12) for SAN + `NameConstraints` prefix matching, alongside
+  critical `ExtendedKeyUsage` enforcement (`serverAuth`/`clientAuth`/`OCSPSigning`).
+  Unimplemented structured forms (`otherName [0]`, `x400Address [3]`,
+  `ediPartyName [5]`) still fail closed rather than waving unvalidated entries through.
 - **At most 32 extensions per certificate** — the duplicate-detection
   table is bounded, and a 33rd extension is refused rather than parsed
   with an incomplete duplicate check.
-- **Compressed EC points supported** (`ec.cpp`) — SEC1 `0x02`/`0x03`
-  compressed and `0x04` uncompressed forms are accepted for NIST P-256 and
-  P-384 via `y = (x^3 + ax + b)^((p+1)/4) mod p` with strict quadratic-residue
-  and parity verification (non-residues, `x >= p`, and unknown prefixes fail
-  closed).
+- **Compressed EC points & NIST P-521 supported** (`ec.cpp`) — SEC1 `0x02`/`0x03`
+  compressed and `0x04` uncompressed forms are accepted for NIST P-256, P-384,
+  and P-521 (`secp521r1`, Mersenne $p = 2^{521}-1$ arithmetic) with strict
+  quadratic-residue and parity verification.
 - **No cert verifier installed by default for non-browser callers**
   (`tls_socket.cpp:165`) — a caller that never calls
   `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
   `wget` callers install `net::x509::Verify`; loopback self-tests install an
   explicit test verifier.
-- **TLS 1.3 (incl. HRR + PSK resumption) + TLS 1.2 ECDHE/RSA suites.**
-  HelloRetryRequest (RFC 8446 §4.1.4/§4.4.1 transcript replacement + cookie
-  echo + duplicate-HRR fail-closed) and PSK session resumption (`NewSessionTicket`
-  + `pre_shared_key` + PSK binder + full-handshake fallback) are implemented and
-  verified in `tls_rust` (93/93 tests), `fuzz_tls` (selectors 5, 12, 13), and
-  `tests/host/test_tls13.cpp` + `tests/host/test_tls12_ecdhe.cpp`. No 0-RTT early
-  data, no client authentication, no OCSP / CRL revocation, and no constant-time
-  hardening of the asymmetric paths remain open.
+- **TLS 1.3 (incl. HRR, PSK/0-RTT key schedule, mTLS & stapled OCSP) + CRL/OCSP + TLS 1.2 ECDHE/RSA suites.**
+  HelloRetryRequest, PSK session resumption, RFC 8446 §7.1 0-RTT early-data
+  secret derivation + anti-replay filter, client certificate authentication
+  (`CertificateRequest` → client `Certificate` + `CertificateVerify`),
+  freestanding CRL & OCSP BasicResponse revocation + TLS 1.3 OCSP stapling,
+  and constant-time crypto hygiene (`wipe.h` barriers + branchless `aes_gcm`)
+  are implemented and verified in `tls_rust` (96/96 tests), `fuzz_tls`, and
+  `tests/host/test_tls13.cpp` + `test_tls12_ecdhe.cpp` + `test_crypto_tls_wave12.cpp`.
 
 ## Troubleshooting
 

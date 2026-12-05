@@ -34,11 +34,16 @@ u32 TabStrip::AddTab(const char* url, const char* title, TabAccent accent)
     for (u32 j = 0; j < count; ++j)
         tabs[j].live = false;
     Tab& t = tabs[count];
+    t = Tab{};
+    if (nextTabId == 0u)
+        nextTabId = 1u;
+    t.id = nextTabId++;
     CopyZ(t.url, kTabUrlCap, url);
     CopyZ(t.title, kTabTitleCap, (title != nullptr && title[0] != '\0') ? title : "New Tab");
     t.accent = accent;
     t.scrollY = 0;
     t.live = true;
+    t.favicon.Clear();
     active = count;
     ++count;
     return active;
@@ -89,6 +94,20 @@ void TabStrip::SetTabMeta(u32 i, const char* url, const char* title, TabAccent a
     CopyZ(tabs[i].url, kTabUrlCap, url);
     CopyZ(tabs[i].title, kTabTitleCap, (title != nullptr && title[0] != '\0') ? title : "New Tab");
     tabs[i].accent = accent;
+}
+
+void TabStrip::SetTabFavicon(u32 i, const TabFavicon& icon)
+{
+    if (i >= count)
+        return;
+    tabs[i].favicon = icon;
+}
+
+void TabStrip::ClearTabFavicon(u32 i)
+{
+    if (i >= count)
+        return;
+    tabs[i].favicon.Clear();
 }
 
 bool TabStrip::HasOverflow(const Rect& strip) const

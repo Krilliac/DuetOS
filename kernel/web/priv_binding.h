@@ -1,5 +1,6 @@
 #pragma once
 
+#include "apps/browser/priv_exec_argv.h"
 #include "security/privilege/arm_state.h"
 #include "security/privilege/scope.h"
 #include "web/js/interp.h"

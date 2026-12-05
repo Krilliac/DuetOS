@@ -556,6 +556,64 @@ void JsDomSelfTest()
                              "1\n"));
     }
 
+    // 34. Per-tab isolated JsDomContext lifecycle (create / switch / destroy):
+    // two live tabs own independent globals, DOM trees, and click listeners
+    // without clobbering each other across switches; destroying tab A leaves
+    // tab B fully functional and reclaims tab A's slot cleanly.
+    {
+        JsDomContextDestroyAll();
+        alignas(16) static u8 tabDomBufA[32 * 1024];
+        alignas(16) static u8 tabDomBufB[32 * 1024];
+        Arena domA(tabDomBufA, sizeof(tabDomBufA));
+        Arena domB(tabDomBufB, sizeof(tabDomBufB));
+        const char* htmlA = "<html><body><button id='b'>a0</button></body></html>";
+        const char* htmlB = "<html><body><button id='b'>b0</button></body></html>";
+        Document* docA = ParseHtml(htmlA, u32(duetos::core::StrLen(htmlA)), domA);
+        Document* docB = ParseHtml(htmlB, u32(duetos::core::StrLen(htmlB)), domB);
+        char conA[128] = {};
+        char conB[128] = {};
+
+        JsDomContext* ctxA = JsDomContextCreateForTab(101u, docA, domA, conA, sizeof(conA));
+        JsDomContext* ctxB = JsDomContextCreateForTab(202u, docB, domB, conB, sizeof(conB));
+        run(ctxA != nullptr && ctxB != nullptr && ctxA != ctxB && JsDomContextLiveCount() == 2u &&
+            JsDomContextActiveTabId() == 202u);
+
+        const char* scriptA = "var tag='A'; document.getElementById('b').addEventListener('click', function(){"
+                              " document.getElementById('b').textContent = tag + '_hit'; });";
+        const char* scriptB = "var tag='B'; document.getElementById('b').addEventListener('click', function(){"
+                              " document.getElementById('b').textContent = tag + '_hit'; });";
+        const bool ranA = ctxA && bool(JsDomContextRunScript(ctxA, scriptA, u32(duetos::core::StrLen(scriptA))));
+        const bool ranB = ctxB && bool(JsDomContextRunScript(ctxB, scriptB, u32(duetos::core::StrLen(scriptB))));
+        run(ranA && ranB);
+
+        // Switch back to tab A and click its button — must see 'A_hit', leaving tab B 'b0'.
+        run(JsDomContextSwitchTab(101u) == ctxA && JsDomContextActiveTabId() == 101u);
+        Node* btnA = FindElementById(docA, "b");
+        Node* btnB = FindElementById(docB, "b");
+        JsDomContextDispatchClick(ctxA, btnA);
+        {
+            char txtA[16] = {};
+            char txtB[16] = {};
+            const u32 nA = btnA ? web::CollectText(btnA, txtA, sizeof(txtA)) : 0u;
+            const u32 nB = btnB ? web::CollectText(btnB, txtB, sizeof(txtB)) : 0u;
+            run(nA == 5u && duetos::core::StrEqual(txtA, "A_hit") && nB == 2u && duetos::core::StrEqual(txtB, "b0"));
+        }
+
+        // Destroy tab A; tab B must stay live and still fire its click listener.
+        JsDomContextDestroyForTab(101u);
+        run(JsDomContextFindForTab(101u) == nullptr && JsDomContextLiveCount() == 1u &&
+            JsDomContextSwitchTab(202u) == ctxB);
+        JsDomContextDispatchClick(ctxB, btnB);
+        {
+            char txtB[16] = {};
+            const u32 nB = btnB ? web::CollectText(btnB, txtB, sizeof(txtB)) : 0u;
+            run(nB == 5u && duetos::core::StrEqual(txtB, "B_hit"));
+        }
+
+        JsDomContextDestroyAll();
+        run(JsDomContextLiveCount() == 0u && JsDomContextActive() == nullptr);
+    }
+
     char numBuf[12];
     if (failIdx >= 0)
     {

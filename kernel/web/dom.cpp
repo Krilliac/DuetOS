@@ -75,6 +75,24 @@ const char* Arena::CopyString(const char* s, u32 len)
     return dst;
 }
 
+void* Arena::AllocZeroed(u32 size, u32 align)
+{
+    if (align == 0 || (align & (align - 1u)) != 0)
+    {
+        return nullptr;
+    }
+    void* mem = Bump(size, align);
+    if (mem == nullptr)
+    {
+        return nullptr;
+    }
+    if (size != 0)
+    {
+        duetos::core::MemsetChecked(mem, 0, size);
+    }
+    return mem;
+}
+
 const char* Node::GetAttr(const char* name) const
 {
     for (const Attr* a = attrs; a != nullptr; a = a->next)

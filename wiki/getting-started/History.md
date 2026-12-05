@@ -2043,6 +2043,17 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
 - **Disassembler SSE/SSE3/AVX, `NtSetInformationThread`, IPv6 CIDR Firewall & RBAC SMP (`disasm.{h,cpp}`, `translate.cpp`, `firewall.{h,cpp}`, `rbac.{h,cpp}`):**
   Decodes SSE integer-SIMD, SSE3 dup moves, and 2/3-byte VEX AVX (retiring `FIX_NOTE_GAP`); implements real validated `NtSetInformationThread` classes (retiring `FIX_NOTE_GAP` — leaving 0 software `FIX_NOTE_GAP` markers kernel-wide); adds explicit `FwAddRuleV6` 128-bit CIDR firewall rules; and serializes RBAC tables under `g_rbac_lock` with real-TU persistence tamper coverage (`tests/host/test_disasm_ntthread_fwv6_wave11.cpp`).
 
+### Wave 12 — Web JS Runtime, CSS/HTML Layout Depth, Browser Shell Phase 2–3 + ImageView JPEG, & P-521/X.509/OCSP/CRL/TLS 1.3 Depth (2026-12-05)
+
+- **Web Engine JS Runtime Fidelity (`kernel/web/js/*`):**
+  Adds catchable `TypeError`/`RangeError`, ES2023 string-to-number coercion across arithmetic/inc/dec, ASI before postfix `++`/`--`, `Symbol.toPrimitive`, an iterative arena-backed dynamic VM call-frame stack (up to 512 call depth / 8,192 frames), and lookahead/lookbehind/backreferences/`\p{...}` RegExp up to 16 MiB (`tests/host/test_web_js_wave12.cpp`).
+- **Web Engine CSS & HTML Layout Depth (`kernel/web/{css*,html*,dom*,layout*,display_list.h}`):**
+  Implements Flexbox `order`/`align-content`/`baseline`/`margin: auto`, `position: static|relative|absolute|fixed|sticky`, `z-index` stacking contexts, `overflow` clipping, `float`/`clear`, CSS Grid (`px`/`%`/`fr`/`repeat`/`gap`), HTML tables, block-in-inline decoration splitting, per-edge borders, `<template>` inertness, and table foster-parenting (`tests/host/test_web_layout_wave12.cpp`).
+- **Browser Shell Phase 2–3, ImageView JPEG Wiring & Files `/scratch` Snapshot (`kernel/apps/{browser*,imageview*,files.cpp}`, `kernel/web/{js_dom*,priv_binding*,jpeg*}`):**
+  Wires freestanding JPEG decoding into ImageView; adds per-tab independent `JsDomContext` + `TabRuntime` state, 16×16 live favicon decoding (ICO/PNG/BMP/JPEG), `DockSurface` drag/snap hysteresis + reflow, structured `PrivExecArgv` validation, fail-closed SPKI pin config + secret-store-backed `RemoteLlm` with `VolatileZero`, and SMP-safe `RamfsSnapshotWritableDir` routing for `/scratch` in Files app (`tests/host/test_apps_browser_wave12.cpp`).
+- **Crypto & TLS Depth (`kernel/crypto/*`, `kernel/net/{ec.*,tls13.*,tls_rust/*,x509_verify.*}`):**
+  Adds NIST P-521 (`secp521r1`) Mersenne-prime ECDSA-SHA512 verification, X.509 `directoryName` SAN, critical EKU & `NameConstraints` (DNS/IP/directoryName) enforcement, freestanding CRL & OCSP BasicResponse revocation + TLS 1.3 OCSP stapling, TLS 1.3 client cert auth (mTLS) + RFC 8446 §7.1 PSK/0-RTT early-data key schedule & anti-replay filter, and constant-time crypto hygiene (`tests/host/test_crypto_tls_wave12.cpp`).
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

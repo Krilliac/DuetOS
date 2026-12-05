@@ -249,25 +249,27 @@ live path.
   identity-escape validation), and `y` (sticky — strict `lastIndex`
   anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
   pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
-  no lookahead/lookbehind, backreferences, named groups, or Unicode
-  property escapes (`\p{...}`); a backtrack/input-overflow safety valve
-  may miss a match rather than hang.
+  Wave 12 added positive/negative lookahead & lookbehind, numeric backreferences
+  (`\1`..`\15`), Unicode property escapes (`\p{...}`/`\P{...}`), catchable
+  `TypeError`/`RangeError`, `Symbol.toPrimitive`, ASI before postfix `++`/`--`,
+  string-to-number coercion, and an iterative arena-backed deep-recursion VM
+  (`tests/host/test_web_js_wave12.cpp`). A backtrack/input-overflow safety valve
+  (up to 16 MiB) may miss a match rather than hang.
   `Math` transcendentals carry soft-float (not double) precision;
   `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and
   `Date.parse`, `Date.UTC`, and UTC getters/setters, without local-timezone
   tables); `new` works only for native ctors (e.g. `Date`).
-- **Layout:** CSS Flexbox (`layout_flex.cpp`) is implemented for
-  `display:flex`/`inline-flex`, `flex-direction`, `flex-wrap`
-  (`nowrap`/`wrap`/`wrap-reverse`), `justify-content`, `align-items` /
-  `align-self`, `flex-grow`/`flex-shrink`/`flex-basis`/`flex`,
-  `gap`/`row-gap`/`column-gap`, `min`/`max` width & height freeze clamping,
-  nested flex containers, and anonymous text flex items (hosted ASan+UBSan
-  coverage in `tests/host/test_web_flexbox.cpp`). Remaining Flexbox GAPs:
-  `order`, `align-content`, `align-items: baseline`, and flex item
-  `margin: auto` free-space absorption. Still out of scope: floats,
-  positioning (`absolute`/`relative`/`fixed`/`sticky`), CSS Grid, tables,
-  z-index, and overflow clipping.
+- **Layout:** CSS Flexbox (`layout_flex.cpp`) implements `display:flex`/`inline-flex`,
+  `flex-direction`, `flex-wrap`, `justify-content`, `align-items`/`align-self`
+  (including `baseline`), `align-content`, `order`, `margin: auto`,
+  `flex-grow`/`flex-shrink`/`flex-basis`/`flex`, `gap`, `min`/`max` clamping,
+  and nested containers (`tests/host/test_web_flexbox.cpp`). Wave 12 added
+  `position: static|relative|absolute|fixed|sticky`, `z-index` stacking contexts,
+  `overflow: hidden|clip`, floats (`left`/`right`) + `clear`, CSS Grid
+  (`grid-template-columns`/`rows`, `fr`/`px`/`repeat`/`gap`), HTML tables,
+  block-in-inline decoration splitting, per-edge borders, `<template>` inert
+  fragments, and HTML5 table foster-parenting (`tests/host/test_web_layout_wave12.cpp`).
 - **CSS:** compound/complex `:not(...)` and `:has(...)`, `:empty`,
   multi-class compounds, `!important` cascade ordering, 1/2/3/4-value
   `margin`/`padding` shorthands, `#rgba`/`#rrggbbaa` hex colours, and

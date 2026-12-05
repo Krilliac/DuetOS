@@ -100,8 +100,17 @@ enum NativeFn : u16
     kArrSome,
     kArrEvery,
     kArrReduce,
-    // Array.* statics
+    // Array.* statics + ctor
     kArrIsArray,
+    kArrCtor,
+    // Symbol ctor + prototype
+    kSymbolCtor,
+    kSymToString,
+    // Error / TypeError / RangeError ctors + prototype
+    kErrorCtor,
+    kTypeErrorCtor,
+    kRangeErrorCtor,
+    kErrToString,
     // JSON.*
     kJsonStringify,
     kJsonParse,

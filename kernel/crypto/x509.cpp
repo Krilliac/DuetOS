@@ -80,10 +80,13 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
 //       modulus         INTEGER,
 //       publicExponent  INTEGER
 //   }
-bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, u8 ed25519[32], bool* ed25519_present)
+bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, u8 ed25519[32], bool* ed25519_present,
+               const u8** spki_key_bits, u32* spki_key_bits_len)
 {
     *rsa_present = false;
     *ed25519_present = false;
+    *spki_key_bits = nullptr;
+    *spki_key_bits_len = 0;
     if (spki.tag != asn1::kTagSequence)
         return false;
     asn1::Element algo{};
@@ -114,7 +117,12 @@ bool ParseSpki(const asn1::Element& spki, RsaPublicKey* rsa, bool* rsa_present, 
     // count, then the actual bit-string contents.
     const u8 unused_bits = bitstr.value[0];
     if (unused_bits != 0)
-        return false; // RSA / Ed25519 SPKI never has trailing unused bits
+        return false; // RSA / EC / Ed25519 SPKI never has trailing unused bits
+    if (bitstr.len > 1)
+    {
+        *spki_key_bits = bitstr.value + 1;
+        *spki_key_bits_len = bitstr.len - 1;
+    }
     if (is_ed25519)
     {
         // Exact 32-byte raw Ed25519 public key and no trailing SPKI fields.
@@ -215,8 +223,15 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
         off = first.header_len + first.len;
     }
     // serialNumber
-    if (!step_next())
-        return false;
+    {
+        asn1::Element serial{};
+        if (asn1::Read(tbs.value + off, tbs.len - off, &serial) != asn1::Status::Ok ||
+            serial.tag != asn1::kTagInteger || serial.len == 0)
+            return false;
+        out->serial = serial.value;
+        out->serial_len = serial.len;
+        off += serial.header_len + serial.len;
+    }
     // signature AlgorithmIdentifier (inside TBS — separate from the outer
     // signatureAlgorithm; RFC 5280 §4.1.1.2 requires they match identically).
     {
@@ -319,7 +334,7 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
     if (asn1::Read(tbs.value + off, tbs.len - off, &spki) != asn1::Status::Ok)
         return false;
     if (!ParseSpki(spki, &out->subject_rsa, &out->subject_rsa_present, out->subject_ed25519,
-                   &out->subject_ed25519_present))
+                   &out->subject_ed25519_present, &out->spki_key_bits, &out->spki_key_bits_len))
         return false;
     return true;
 }

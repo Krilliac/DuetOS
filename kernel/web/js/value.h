@@ -72,6 +72,18 @@ enum class JsType : u8
     String,
     Object, // plain object OR array (JsObject::isArray distinguishes)
     Function,
+    Symbol,
+};
+
+// Well-known symbol IDs (user-created Symbol() calls allocate IDs >= 16).
+inline constexpr u32 kSymToPrimitive = 1;
+
+// A JS Symbol primitive: unique identity by `id`, optional arena-owned description.
+struct JsSymbol
+{
+    u32 id;
+    const char* desc; // nullable; NUL-terminated when non-null
+    u32 descLen;
 };
 
 // A heap string: length-prefixed, arena-allocated, NUL-terminated for
@@ -118,6 +130,7 @@ struct JsValue
         JsString* str;
         JsObject* obj; // Object or Array
         JsFunction* fn;
+        JsSymbol* sym;
     } as;
 
     // ---- constructors (value semantics) ----
@@ -175,6 +188,13 @@ struct JsValue
         JsValue v{};
         v.type = JsType::Function;
         v.as.fn = f;
+        return v;
+    }
+    static JsValue Sym(JsSymbol* s)
+    {
+        JsValue v{};
+        v.type = JsType::Symbol;
+        v.as.sym = s;
         return v;
     }
 

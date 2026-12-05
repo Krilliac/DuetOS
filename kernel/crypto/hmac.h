@@ -30,6 +30,13 @@ void HmacSha1(const u8* key, u32 key_len, const u8* data, u32 data_len, u8 out[k
 /// HMAC-SHA256 (RFC 6234). `out` must be at least 32 bytes.
 void HmacSha256(const u8* key, u32 key_len, const u8* data, u32 data_len, u8 out[kSha256DigestBytes]);
 
+/// Constant-time HMAC-SHA1 verification; scrubs the computed tag before return.
+bool HmacSha1Verify(const u8* key, u32 key_len, const u8* data, u32 data_len, const u8* expected_mac, u32 expected_len);
+
+/// Constant-time HMAC-SHA256 verification; scrubs the computed tag before return.
+bool HmacSha256Verify(const u8* key, u32 key_len, const u8* data, u32 data_len, const u8* expected_mac,
+                      u32 expected_len);
+
 void HmacSelfTest();
 
 } // namespace duetos::crypto

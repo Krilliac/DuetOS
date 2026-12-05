@@ -32,18 +32,21 @@
  *   `*` `+` `?` `{n}` `{n,}` `{n,m}` (greedy and lazy `?`-suffixed);
  *   anchors `^` `$`; word-boundary `\b` / `\B`; escapes `\d \D \w \W
  *   \s \S`, literal/control/hex/Unicode escapes (`\.` `\/` `\n` `\t`
- *   `\xHH` `\uHHHH` `\u{H...}` `\cX`); alternation `|`; capturing groups
- *   `(...)` and non-capturing `(?:...)`. Flags: `g` (global), `i`
- *   (case-insensitive ASCII), `m` (multiline `^`/`$`), `s` (dotAll — `.`
- *   also matches line terminators), `u` (unicode — bounded UTF-8
- *   code-point matching, `\u{...}` escapes, non-ASCII char-class ranges,
- *   and strict identity-escape validation), `y` (sticky — anchored
- *   strictly at `lastIndex`).
+ *   `\xHH` `\uHHHH` `\u{H...}` `\cX`), Unicode property escapes
+ *   (`\p{L}`, `\p{Lu}`, `\p{Ll}`, `\p{N}`, `\p{Nd}`, `\p{ASCII}`,
+ *   `\p{ASCII_Hex_Digit}`, `\p{White_Space}`, `\p{P}`, `\p{S}` and
+ *   negated `\P{...}` in `'u'` mode, case-aware under `'i'`); numeric
+ *   backreferences (`\1`..`\15`); alternation `|`; capturing groups
+ *   `(...)`, non-capturing `(?:...)`, positive/negative lookahead
+ *   `(?=...)` / `(?!...)`, and positive/negative lookbehind `(?<=...)` /
+ *   `(?<!...)`. Flags: `g` (global), `i` (case-insensitive), `m`
+ *   (multiline `^`/`$`), `s` (dotAll), `u` (unicode — bounded UTF-8
+ *   code-point matching, `\u{...}` & `\p{...}` escapes, non-ASCII
+ *   char-class ranges, strict identity-escape validation), `y` (sticky).
  *
- * GAP: lookahead/lookbehind, backreferences, named groups, Unicode
- *      property escapes (`\p{...}` / `\P{...}`), and `{` as a literal
- *      when not a valid quantifier are unsupported. `i` folds ASCII
- *      A-Z/a-z only (no full Unicode case-folding tables). Non-`u` mode
+ * GAP: named capture groups (`(?<name>...)` / `\k<name>`), full UCD
+ *      case-folding tables outside Latin/Greek/Cyrillic, and `{` as a
+ *      literal when not a valid quantifier are unsupported. Non-`u` mode
  *      remains byte-oriented.
  *
  * Context: kernel, single-threaded per eval. All allocation is arena.
@@ -63,14 +66,18 @@ using duetos::core::Result;
 // kReMaxGroups=16 / kReMaxBacktrack=512 the stack is ~70 KiB. A pattern
 // needing more live forks than the cap degrades to a possible missed
 // match (safety valve), never a hang or an over-allocation.
-inline constexpr u32 kReMaxProgram = 2048;        // compiled instruction cap
-inline constexpr u32 kReMaxClasses = 256;         // distinct char-class tables
-inline constexpr u32 kReMaxUnicodeRanges = 256;   // non-ASCII class ranges per program
-inline constexpr u32 kReMaxParseDepth = 64;       // max nested group depth during compile
-inline constexpr u32 kReMaxBacktrack = 512;       // explicit backtrack frames
-inline constexpr u32 kReMaxGroups = 16;           // capturing groups (incl. group 0)
-inline constexpr u32 kReMaxInput = 1u << 20;      // 1 MiB scanned-input cap
-inline constexpr u64 kReDefaultSteps = 2'000'000; // VM step budget per match
+inline constexpr u32 kReMaxProgram = 2048;      // compiled instruction cap
+inline constexpr u32 kReMaxClasses = 256;       // distinct char-class tables
+inline constexpr u32 kReMaxUnicodeRanges = 256; // non-ASCII class ranges per program
+inline constexpr u32 kReMaxParseDepth = 64;     // max nested group depth during compile
+inline constexpr u32 kReMaxBacktrack = 512;     // explicit backtrack frames
+inline constexpr u32 kReMaxAssertDepth = 32;    // explicit lookaround assertion stack depth
+inline constexpr u32 kReMaxGroups = 16;         // capturing groups (incl. group 0)
+// ReExec scans caller-owned input in place with O(1) arena memory (~70 KiB
+// regardless of input length) and bounds work via stepBudget, so inputs well
+// above 1 MiB (up to 16 MiB) are scanned safely without truncation or OOM.
+inline constexpr u32 kReMaxInput = 16u << 20;     // 16 MiB scanned-input safety bound
+inline constexpr u64 kReDefaultSteps = 4'000'000; // VM step budget per match
 
 // Decode one UTF-8 code point starting at input[pos] (pos < len).
 // Returns true for a valid canonical UTF-8 scalar value (0..0x10FFFF,
@@ -152,6 +159,61 @@ inline bool DecodeUtf8At(const char* input, u32 len, u32 pos, u32& cp, u32& step
     return false;
 }
 
+// Decode one UTF-8 code point ending immediately before `sp` (`sp > 0`,
+// reading only within `input[0..sp)`). Reuses DecodeUtf8At so canonicality,
+// overlong/surrogate rejection, and bounds safety match forward decoding.
+inline bool DecodeUtf8Before(const char* input, u32 sp, u32& cp, u32& step)
+{
+    if (!input || sp == 0)
+    {
+        cp = 0xFFFFFFFFu;
+        step = 0;
+        return false;
+    }
+    const u8 last = static_cast<u8>(input[sp - 1]);
+    if (last < 0x80u)
+    {
+        cp = last;
+        step = 1;
+        return true;
+    }
+    const u32 maxBack = sp < 4u ? sp : 4u;
+    for (u32 k = 2; k <= maxBack; ++k)
+    {
+        u32 decCp = 0;
+        u32 decStep = 0;
+        if (DecodeUtf8At(input, sp, sp - k, decCp, decStep) && decStep == k)
+        {
+            cp = decCp;
+            step = k;
+            return true;
+        }
+    }
+    cp = 0xFFFFFFFFu;
+    step = 1;
+    return false;
+}
+
+// Bitmask tags for compiled Unicode property escapes (\p{...} / \P{...}).
+enum ReUniPropBit : u16
+{
+    kPropNone = 0,
+    kPropLetter = 1u << 0,     // L / Lette
+    kPropUpper = 1u << 1,      // Lu / Uppercase_Lette
+    kPropLower = 1u << 2,      // Ll / Lowercase_Lette
+    kPropNumber = 1u << 3,     // N / Numbe
+    kPropDecimal = 1u << 4,    // Nd / Decimal_Numbe
+    kPropAscii = 1u << 5,      // ASCII
+    kPropAsciiHex = 1u << 6,   // ASCII_Hex_Digit / AHex
+    kPropWhiteSpace = 1u << 7, // White_Space / space
+    kPropPunct = 1u << 8,      // P / Punctuation
+    kPropSymbol = 1u << 9,     // S / Symbol
+};
+
+// Lookaround assertion flag bits carried in ReInst::y for ReOp::AssertStart.
+inline constexpr u32 kReAssertPositive = 1u << 0; // 1 = (?=)/(?<=), 0 = (?!)/(?<!)
+inline constexpr u32 kReAssertBackward = 1u << 1; // 1 = (?<=)/(?<!), 0 = (?=)/(?!)
+
 // Bytecode opcodes for the matcher VM. The program is a flat array of
 // ReInst; control flow is by absolute instruction index.
 enum class ReOp : u8
@@ -160,6 +222,7 @@ enum class ReOp : u8
     CodePoint,      // match one decoded Unicode code point (arg.n), advance 1..4 bytes
     Any,            // match any byte (or full UTF-8 code point in 'u' mode) except line terminators unless dotAll
     Class,          // match a byte (or full UTF-8 code point in 'u' mode) against class table [arg.n]
+    Backref,        // match previously captured group arg.n (1..kReMaxGroups-1)
     Match,          // accept: whole pattern matched
     Jmp,            // unconditional jump to arg.x
     Split,          // try arg.x first; on backtrack try arg.y (the "fork")
@@ -168,6 +231,8 @@ enum class ReOp : u8
     AssertEol,      // assert end-of-line ($)
     AssertWordB,    // assert \b
     AssertNotWordB, // assert \B
+    AssertStart,    // begin lookaround: x = resumePc after AssertEnd, y = kReAssert* flags
+    AssertEnd,      // sub-pattern inside lookaround matched
 };
 
 // One compiled instruction. A small tagged record; trivially copyable
@@ -200,6 +265,8 @@ struct ReClass
     u8 bits[32];        // 256 bits (full byte set in byte mode; ASCII 0..0x7F in 'u' mode)
     u32 uniRangeStart;  // offset into ReProgram::uniRanges ('u' mode)
     u16 uniRangeCount;  // number of non-ASCII code-point ranges ('u' mode)
+    u16 posProps;       // ReUniPropBit mask of positive \p{...} properties ('u' mode)
+    u16 negProps;       // ReUniPropBit mask of negated \P{...} properties ('u' mode)
     bool negated;       // invert membership in 'u' mode
     bool matchNonAscii; // matches all code points > 0x7F ('u' mode \D/\W/\S)
 };
@@ -214,13 +281,14 @@ struct ReProgram
     u32 classCount;
     ReUnicodeRange* uniRanges;
     u32 uniRangeCount;
-    u32 groupCount;  // number of capturing groups, including group 0
-    bool global;     // 'g'
-    bool ignoreCase; // 'i'
-    bool multiline;  // 'm'
-    bool dotAll;     // 's'
-    bool unicode;    // 'u'
-    bool sticky;     // 'y'
+    u32 groupCount;     // number of capturing groups, including group 0
+    bool hasAssertions; // true if program contains any AssertStart lookaround
+    bool global;        // 'g'
+    bool ignoreCase;    // 'i'
+    bool multiline;     // 'm'
+    bool dotAll;        // 's'
+    bool unicode;       // 'u'
+    bool sticky;        // 'y'
 };
 
 // Compile `pattern` (length `patLen`) with `flags` (length `flagLen`)
@@ -264,5 +332,24 @@ struct JsRegExp
 // explicit backtracking stack. Never recurses; never overflows the
 // kernel stack.
 ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, u32 startAt, u64 stepBudget);
+
+// Reusable per-interpreter scratch buffers for ReExecBudgeted so repeated
+// regex matches inside one eval do not re-allocate ~74 KiB from the bump
+// arena on every call. Invalidated automatically on arena rewind/reset.
+struct ReThread;
+struct ReAssertFrame;
+struct ReScratch
+{
+    ReThread* threads = nullptr;
+    ReAssertFrame* asserts = nullptr;
+    const u8* arenaBase = nullptr;
+    u64 arenaStamp = 0;
+};
+
+// Budget-accounting variant used by the JS runtime: reuses `scratch` (if
+// non-null), deducts actual VM steps from `stepBudget`, and sets `timedOut`
+// if `stepBudget` reaches zero.
+ReMatch ReExecBudgeted(Arena& arena, ReScratch* scratch, const ReProgram* prog, const char* input, u32 len, u32 startAt,
+                       u64& stepBudget, bool& timedOut);
 
 } // namespace duetos::web::js

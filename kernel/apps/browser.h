@@ -169,6 +169,13 @@ void BrowserOpenLibraryBookmarks();
 void BrowserOpenLibraryHistory();
 void BrowserOpenLibraryDownloads();
 
+/// Configure the Assistant's RemoteLlm backend from a sealed `DuetSecretsFile`
+/// envelope (using the browser's live HTTPS/TLS transport) and tear it down
+/// cleanly (scrubbing the in-memory API key via `crypto::VolatileZero`).
+bool BrowserConfigureRemoteAssistantFromSealed(const duetos::u8* envelope, duetos::u32 envLen, const char* passphrase,
+                                               duetos::u32 passLen);
+void BrowserTeardownRemoteAssistant();
+
 /// Modifier-aware keyboard entry point handling `Ctrl+T` (new tab),
 /// `Ctrl+W` (close tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (cycle tabs),
 /// `Ctrl+L` (focus omnibox), `Ctrl+R` / `F5` (reload), `Ctrl+B` / `Ctrl+H` /

@@ -128,51 +128,124 @@ static u32 WriteSf32(Sf32 v, char* out, u32 cap)
     return o;
 }
 
+// ----------------------- catchable error helpers -----------------------
+
+JsValue MakeErrorObject(Interp& I, const char* name, const char* msg)
+{
+    JsObject* o = ObjNew(I.arena, false);
+    if (!o)
+        return JsValue::Undefined();
+    o->proto = I.errorProto ? I.errorProto : I.objectProto;
+    const char* n = name ? name : "Error";
+    const char* m = msg ? msg : "";
+    JsString* ns = MakeString(I.arena, n, duetos::core::StrLen(n));
+    JsString* ms = MakeString(I.arena, m, duetos::core::StrLen(m));
+    if (!ns || !ms)
+        return JsValue::Undefined();
+    if (!ObjSet(o, I.arena, "name", 4, JsValue::Str(ns)))
+        return JsValue::Undefined();
+    if (!ObjSet(o, I.arena, "message", 7, JsValue::Str(ms)))
+        return JsValue::Undefined();
+    return JsValue::Obj(o);
+}
+
+Result<JsValue> ThrowError(Interp& I, const char* name, const char* msg, ErrorCode uncaughtCode)
+{
+    JsValue errObj = MakeErrorObject(I, name, msg);
+    if (errObj.type != JsType::Object)
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::OutOfMemory};
+    }
+    I.pendingThrow = errObj;
+    I.hasPendingThrow = true;
+    return Err{uncaughtCode};
+}
+
+Result<JsValue> ThrowTypeError(Interp& I, const char* msg)
+{
+    return ThrowError(I, "TypeError", msg, ErrorCode::BadState);
+}
+
+Result<JsValue> ThrowRangeError(Interp& I, const char* msg, ErrorCode uncaughtCode)
+{
+    return ThrowError(I, "RangeError", msg, uncaughtCode);
+}
+
 // ----------------------- object-to-primitive -----------------------
 
-// Is this value a primitive (i.e. not an object/array)? Functions count
-// as objects for ToPrimitive but the engine never calls ToPrimitive on a
-// bare function value, so treating only Object as the non-primitive case
-// matches every reachable call site.
+// Is this value a primitive (i.e. not an object/array)?
 static bool IsPrimitive(const JsValue& v)
 {
     return v.type != JsType::Object;
 }
 
-// Invoke a callable JsValue with the given receiver and no arguments,
+// Invoke a callable JsValue with the given receiver and args,
 // dispatching native / host-callback / JS-closure exactly as EvalCall
-// does. Used to drive valueOf()/toString() during coercion.
-static Result<JsValue> CallNullary(Interp& I, const JsValue& callee, const JsValue& recv)
+// does. Used to drive [Symbol.toPrimitive](hint) / valueOf() / toString().
+static Result<JsValue> CallCoercionMethod(Interp& I, const JsValue& callee, const JsValue& recv, const JsValue* args,
+                                          u32 argc)
 {
+    if (!I.Tick())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Timeout};
+    }
+    if (NativeStackLow())
+    {
+        I.hasPendingThrow = false;
+        return Err{ErrorCode::Overflow};
+    }
+    if (I.nativeDepth >= kMaxNativeReentry)
+        return ThrowRangeError(I, "Maximum call stack size exceeded", ErrorCode::Overflow);
+    NativeDepthGuard guard(I);
+
     JsFunction* fn = callee.as.fn;
     if (fn->nativeId == kNativeCallback && fn->nativeCall)
-        return fn->nativeCall(I, recv, nullptr, 0, fn->nativeCtx);
+        return fn->nativeCall(I, recv, args, argc, fn->nativeCtx);
     if (fn->nativeId != 0)
-        return CallNative(I, fn->nativeId, recv, nullptr, 0);
-    return CallFunction(I, fn, nullptr, 0, recv);
+        return CallNative(I, fn->nativeId, recv, args, argc);
+    return CallFunction(I, fn, args, argc, recv);
 }
 
-// OrdinaryToPrimitive: for a "number"/default hint try valueOf() then
-// toString(); for a "string" hint try toString() then valueOf(). The
-// first method that exists, is callable, and returns a primitive wins.
-// A non-object input is already primitive and returned unchanged.
-//
-// Lookup walks the prototype chain (GetMember -> GetMemberImpl), so a
-// plain object with no own valueOf/toString still inherits them from
-// Object.prototype: valueOf returns `this` (an object, skipped) and
-// toString returns "[object Object]". Thus `obj + 1` now yields
-// "[object Object]1" rather than NaN.
-//
-// GAP: no Symbol.toPrimitive (no Symbol keys), and a method that
-// returns Err propagates rather than being skipped (the engine has no
-// try/catch).
-Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, bool stringHint)
+// ES2023 §7.1.1 ToPrimitive(input, preferredType):
+//   1. Primitives return unchanged.
+//   2. Check own/inherited `[Symbol.toPrimitive]` first. If present and
+//      neither null nor undefined, it must be callable and return a
+//      primitive (otherwise throws a catchable TypeError), receiving the
+//      hint string `"default"`, `"number"`, or `"string"`.
+//   3. Otherwise fall back to OrdinaryToPrimitive (`toString`/`valueOf`
+//      for `"string"` hint; `valueOf`/`toString` for `"number"`/`"default"`
+//      hint). If neither method returns a primitive, throw a catchable
+//      TypeError.
+Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, PrimHint hint)
 {
     if (IsPrimitive(v))
         return v;
 
+    JS_TRY_ASSIGN(JsValue exotic, GetSymbolMember(I, v, kSymToPrimitive));
+    if (exotic.type != JsType::Undefined && exotic.type != JsType::Null)
+    {
+        if (!exotic.IsCallable())
+            return ThrowTypeError(I, "Symbol.toPrimitive is not a function");
+        const char* hintText = "default";
+        if (hint == PrimHint::Number)
+            hintText = "number";
+        else if (hint == PrimHint::String)
+            hintText = "string";
+        JsString* hintStr = MakeString(I.arena, hintText, duetos::core::StrLen(hintText));
+        if (!hintStr)
+            return Err{ErrorCode::OutOfMemory};
+        JsValue arg = JsValue::Str(hintStr);
+        JS_TRY_ASSIGN(JsValue res, CallCoercionMethod(I, exotic, v, &arg, 1));
+        if (!IsPrimitive(res))
+            return ThrowTypeError(I, "Cannot convert object to primitive value");
+        return res;
+    }
+
+    const bool preferString = (hint == PrimHint::String);
     const char* order[2];
-    if (stringHint)
+    if (preferString)
     {
         order[0] = "toString";
         order[1] = "valueOf";
@@ -190,18 +263,22 @@ Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, bool stringHint)
         JS_TRY_ASSIGN(JsValue method, GetMember(I, v, name, nameLen));
         if (!method.IsCallable())
             continue;
-        JS_TRY_ASSIGN(JsValue r, CallNullary(I, method, v));
+        JS_TRY_ASSIGN(JsValue r, CallCoercionMethod(I, method, v, nullptr, 0));
         if (IsPrimitive(r))
             return r;
     }
 
-    // Both methods missing/non-callable/object-returning: fall back to
-    // the engine's structural string form ("[object Object]" / joined
-    // array) so a coercion never produces another object.
-    return JsValue::Undefined();
+    return ThrowTypeError(I, "Cannot convert object to primitive value");
 }
 
-u32 ValueToChars(const JsValue& v, char* out, u32 cap)
+Result<JsValue> ToPrimitive(Interp& I, const JsValue& v, bool stringHint)
+{
+    return ToPrimitive(I, v, stringHint ? PrimHint::String : PrimHint::Default);
+}
+
+static constexpr u32 kMaxValueToCharsDepth = 32;
+
+static u32 ValueToCharsRec(const JsValue& v, char* out, u32 cap, const JsObject** visited, u32 depth)
 {
     if (cap == 0)
         return 0;
@@ -235,17 +312,35 @@ u32 ValueToChars(const JsValue& v, char* out, u32 cap)
     }
     case JsType::Function:
         return lit("function");
+    case JsType::Symbol:
+    {
+        u32 o = lit("Symbol(");
+        if (v.as.sym && v.as.sym->desc)
+        {
+            for (u32 i = 0; i < v.as.sym->descLen && o < cap; ++i)
+                out[o++] = v.as.sym->desc[i];
+        }
+        if (o < cap)
+            out[o++] = ')';
+        return o;
+    }
     case JsType::Object:
     {
         if (v.as.obj && v.as.obj->isArray)
         {
+            if (depth >= kMaxValueToCharsDepth)
+                return 0;
+            for (u32 d = 0; d < depth; ++d)
+                if (visited[d] == v.as.obj)
+                    return 0; // cyclic array -> "" per ES2023
+            visited[depth] = v.as.obj;
             // join elements with ',' like Array.toString
             u32 o = 0;
             for (u32 i = 0; i < v.as.obj->length && o < cap; ++i)
             {
                 if (i)
                     out[o++] = ',';
-                o += ValueToChars(v.as.obj->elems[i], out + o, cap - o);
+                o += ValueToCharsRec(v.as.obj->elems[i], out + o, cap - o, visited, depth + 1);
             }
             return o;
         }
@@ -271,20 +366,71 @@ u32 ValueToChars(const JsValue& v, char* out, u32 cap)
     return 0;
 }
 
+u32 ValueToChars(const JsValue& v, char* out, u32 cap)
+{
+    const JsObject* visited[kMaxValueToCharsDepth];
+    return ValueToCharsRec(v, out, cap, visited, 0);
+}
+
+Result<JsString*> ToJsStringResult(Interp& I, const JsValue& v)
+{
+    if (v.type == JsType::String)
+    {
+        if (!v.as.str)
+            return Err{ErrorCode::OutOfMemory};
+        return v.as.str;
+    }
+    if (v.type == JsType::Symbol)
+    {
+        Result<JsValue> te = ThrowTypeError(I, "Cannot convert a Symbol value to a string");
+        return Err{te.error()};
+    }
+    JsValue prim = v;
+    if (v.type == JsType::Object)
+    {
+        JS_TRY_ASSIGN(JsValue p, ToPrimitive(I, v, PrimHint::String));
+        prim = p;
+        if (prim.type == JsType::Symbol)
+        {
+            Result<JsValue> te = ThrowTypeError(I, "Cannot convert a Symbol value to a string");
+            return Err{te.error()};
+        }
+    }
+    if (prim.type == JsType::String)
+    {
+        if (!prim.as.str)
+            return Err{ErrorCode::OutOfMemory};
+        return prim.as.str;
+    }
+    char buf[256];
+    u32 n = ValueToChars(prim, buf, sizeof(buf));
+    JsString* s = MakeString(I.arena, buf, n);
+    if (!s)
+        return Err{ErrorCode::OutOfMemory};
+    return s;
+}
+
 JsString* ToJsString(Interp& I, const JsValue& v)
 {
     if (v.type == JsType::String)
         return v.as.str;
-    // An object coerces through ToPrimitive (string hint): a user
-    // valueOf()/toString() wins over the structural "[object Object]".
-    // ToJsString has no Result channel, so a method error falls back to
-    // the structural form rather than propagating.
+    // An object coerces through ToPrimitive (string hint): a use
+    // [Symbol.toPrimitive]/toString()/valueOf() wins over the structural form.
+    // ToJsString has no Result channel, so a method error falls back to the
+    // structural form without leaking a pending throw into unrelated callers.
     JsValue prim = v;
     if (v.type == JsType::Object)
     {
-        Result<JsValue> p = ToPrimitive(I, v, /*stringHint=*/true);
-        if (p && p.value().type != JsType::Undefined)
+        const bool savedHas = I.hasPendingThrow;
+        const JsValue savedVal = I.pendingThrow;
+        Result<JsValue> p = ToPrimitive(I, v, PrimHint::String);
+        if (p)
             prim = p.value();
+        else
+        {
+            I.hasPendingThrow = savedHas;
+            I.pendingThrow = savedVal;
+        }
     }
     if (prim.type == JsType::String)
         return prim.as.str;
@@ -311,6 +457,8 @@ const char* TypeofString(const JsValue& v)
         return "function";
     case JsType::Object:
         return "object";
+    case JsType::Symbol:
+        return "symbol";
     }
     return "undefined";
 }
@@ -348,17 +496,17 @@ bool StrictEquals(const JsValue& a, const JsValue& b)
         return a.as.obj == b.as.obj;
     case JsType::Function:
         return a.as.fn == b.as.fn;
+    case JsType::Symbol:
+        return a.as.sym && b.as.sym && a.as.sym->id == b.as.sym->id;
     }
     return false;
 }
 
-// Loose == with a documented coercion subset:
-//   - null == undefined (and vice versa) -> true
-//   - number vs string  -> string coerced to number
-//   - boolean vs any    -> boolean coerced to number
-//   - object vs primitive -> object coerced via ToPrimitive
-//   - everything else falls back to ===.
-bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b)
+static JsValue StringToNumberValue(const char* s, u32 len);
+
+// Loose == with full ToPrimitive / StringToNumber / Symbol semantics and
+// exception propagation.
+Result<bool> LooseEqualsResult(Interp& I, const JsValue& a, const JsValue& b)
 {
     if (a.type == b.type)
         return StrictEquals(a, b);
@@ -368,85 +516,216 @@ bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b)
 
     // boolean -> number
     if (a.type == JsType::Boolean)
-        return LooseEquals(I, JsValue::Int(a.as.boolean ? 1 : 0), b);
+        return LooseEqualsResult(I, JsValue::Int(a.as.boolean ? 1 : 0), b);
     if (b.type == JsType::Boolean)
-        return LooseEquals(I, a, JsValue::Int(b.as.boolean ? 1 : 0));
+        return LooseEqualsResult(I, a, JsValue::Int(b.as.boolean ? 1 : 0));
 
     // number vs string
     if (a.type == JsType::Number && b.type == JsType::String)
     {
-        bool isInt;
-        i64 iv;
-        Sf32 fv;
-        if (ParseNumberText(b.as.str->data, b.as.str->len, isInt, iv, fv))
-            return NumCompare(a, isInt ? JsValue::Int(iv) : JsValue::Float(fv)) == 0;
-        return false;
+        const JsValue bn = StringToNumberValue(b.as.str ? b.as.str->data : "", b.as.str ? b.as.str->len : 0);
+        return NumCompare(a, bn) == 0;
     }
     if (a.type == JsType::String && b.type == JsType::Number)
-        return LooseEquals(I, b, a);
+        return LooseEqualsResult(I, b, a);
 
-    // object vs (number/string): coerce the object to a primitive
-    // (default hint) and retry. null/undefined never == an object.
-    if (a.type == JsType::Object && (b.type == JsType::Number || b.type == JsType::String))
+    // object vs (number/string/symbol): coerce object via ToPrimitive(default).
+    if (a.type == JsType::Object && (b.type == JsType::Number || b.type == JsType::String || b.type == JsType::Symbol))
     {
-        Result<JsValue> p = ToPrimitive(I, a, /*stringHint=*/false);
-        if (p && p.value().type != JsType::Undefined)
-            return LooseEquals(I, p.value(), b);
-        return false;
+        JS_TRY_ASSIGN(JsValue p, ToPrimitive(I, a, PrimHint::Default));
+        return LooseEqualsResult(I, p, b);
     }
-    if (b.type == JsType::Object && (a.type == JsType::Number || a.type == JsType::String))
-        return LooseEquals(I, b, a);
+    if (b.type == JsType::Object && (a.type == JsType::Number || a.type == JsType::String || a.type == JsType::Symbol))
+        return LooseEqualsResult(I, b, a);
 
     return false;
 }
 
-// ----------------------- number-text parse -----------------------
+bool LooseEquals(Interp& I, const JsValue& a, const JsValue& b)
+{
+    const bool savedHas = I.hasPendingThrow;
+    const JsValue savedVal = I.pendingThrow;
+    Result<bool> r = LooseEqualsResult(I, a, b);
+    if (r)
+        return r.value();
+    I.hasPendingThrow = savedHas;
+    I.pendingThrow = savedVal;
+    return false;
+}
+
+// ----------------------- number-text parse & ToNumber -----------------------
+
+static bool IsAsciiJsSpace(char c)
+{
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+static void TrimJsSpace(const char* s, u32 len, u32& i, u32& e)
+{
+    i = 0;
+    e = len;
+    while (i < e)
+    {
+        if (IsAsciiJsSpace(s[i]))
+        {
+            ++i;
+            continue;
+        }
+        // UTF-8 NBSP (C2 A0)
+        if (i + 1 < e && static_cast<u8>(s[i]) == 0xC2u && static_cast<u8>(s[i + 1]) == 0xA0u)
+        {
+            i += 2;
+            continue;
+        }
+        // UTF-8 BOM (EF BB BF) or LS/PS (E2 80 A8 / A9)
+        if (i + 2 < e && ((static_cast<u8>(s[i]) == 0xEFu && static_cast<u8>(s[i + 1]) == 0xBBu &&
+                           static_cast<u8>(s[i + 2]) == 0xBFu) ||
+                          (static_cast<u8>(s[i]) == 0xE2u && static_cast<u8>(s[i + 1]) == 0x80u &&
+                           (static_cast<u8>(s[i + 2]) == 0xA8u || static_cast<u8>(s[i + 2]) == 0xA9u))))
+        {
+            i += 3;
+            continue;
+        }
+        break;
+    }
+    while (e > i)
+    {
+        if (IsAsciiJsSpace(s[e - 1]))
+        {
+            --e;
+            continue;
+        }
+        if (e >= i + 2 && static_cast<u8>(s[e - 2]) == 0xC2u && static_cast<u8>(s[e - 1]) == 0xA0u)
+        {
+            e -= 2;
+            continue;
+        }
+        if (e >= i + 3 && ((static_cast<u8>(s[e - 3]) == 0xEFu && static_cast<u8>(s[e - 2]) == 0xBBu &&
+                            static_cast<u8>(s[e - 1]) == 0xBFu) ||
+                           (static_cast<u8>(s[e - 3]) == 0xE2u && static_cast<u8>(s[e - 2]) == 0x80u &&
+                            (static_cast<u8>(s[e - 1]) == 0xA8u || static_cast<u8>(s[e - 1]) == 0xA9u))))
+        {
+            e -= 3;
+            continue;
+        }
+        break;
+    }
+}
+
+static bool SliceEqLit(const char* s, u32 len, const char* lit)
+{
+    u32 n = duetos::core::StrLen(lit);
+    if (len != n)
+        return false;
+    for (u32 i = 0; i < n; ++i)
+        if (s[i] != lit[i])
+            return false;
+    return true;
+}
+
+static bool ParseRadixInt(const char* s, u32 start, u32 end, u32 radix, bool& isInt, i64& iv, Sf32& fv)
+{
+    if (start >= end)
+        return false;
+    static constexpr u64 kSafeMax = (u64(1) << 53);
+    u64 v = 0;
+    bool overflow = false;
+    Sf32 sf = Sf32Zero();
+    Sf32 radF = Sf32FromU32(radix);
+    for (u32 k = start; k < end; ++k)
+    {
+        char c = s[k];
+        u32 d = 0;
+        if (c >= '0' && c <= '9')
+            d = static_cast<u32>(c - '0');
+        else if (c >= 'a' && c <= 'f')
+            d = static_cast<u32>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F')
+            d = static_cast<u32>(c - 'A' + 10);
+        else
+            return false;
+        if (d >= radix)
+            return false;
+        if (!overflow)
+        {
+            if (v > (kSafeMax - d) / radix)
+            {
+                overflow = true;
+                sf = NumberToSf32(JsValue::Int(static_cast<i64>(v)));
+                sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
+            }
+            else
+            {
+                v = v * radix + d;
+            }
+        }
+        else
+        {
+            sf = Sf32Add(Sf32Mul(sf, radF), Sf32FromU32(d));
+        }
+    }
+    if (!overflow)
+    {
+        isInt = true;
+        iv = static_cast<i64>(v);
+    }
+    else
+    {
+        isInt = false;
+        fv = sf;
+    }
+    return true;
+}
 
 bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
 {
-    // trim leading/trailing whitespace
-    u32 i = 0, e = len;
-    while (i < e && (s[i] == ' ' || s[i] == '\t'))
-        i++;
-    while (e > i && (s[e - 1] == ' ' || s[e - 1] == '\t'))
-        e--;
+    if (!s)
+        return false;
+    u32 i = 0;
+    u32 e = len;
+    TrimJsSpace(s, len, i, e);
     if (i >= e)
         return false;
 
+    bool sawSign = false;
     bool neg = false;
     if (s[i] == '+' || s[i] == '-')
     {
+        sawSign = true;
         neg = (s[i] == '-');
         i++;
     }
+    if (i >= e)
+        return false;
 
-    // hex
-    if (e - i > 2 && s[i] == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X'))
+    // Infinity / +Infinity / -Infinity
+    if (SliceEqLit(s + i, e - i, "Infinity"))
     {
-        i64 v = 0;
-        for (u32 k = i + 2; k < e; ++k)
-        {
-            char c = s[k];
-            int d;
-            if (c >= '0' && c <= '9')
-                d = c - '0';
-            else if (c >= 'a' && c <= 'f')
-                d = c - 'a' + 10;
-            else if (c >= 'A' && c <= 'F')
-                d = c - 'A' + 10;
-            else
-                return false;
-            v = v * 16 + d;
-        }
-        isInt = true;
-        iv = neg ? -v : v;
+        isInt = false;
+        fv = neg ? Sf32Neg(Sf32Inf()) : Sf32Inf();
         return true;
     }
 
-    bool sawDot = false, sawExp = false, sawDigit = false;
-    i64 intPart = 0;
-    Sf32 result = Sf32Zero();
-    Sf32 scale = Sf32One();
+    // Unsigned 0x/0X (hex), 0b/0B (binary), 0o/0O (octal) per ES2023 StringNumericLiteral.
+    if (!sawSign && e - i > 2 && s[i] == '0')
+    {
+        char p = s[i + 1];
+        if (p == 'x' || p == 'X')
+            return ParseRadixInt(s, i + 2, e, 16, isInt, iv, fv);
+        if (p == 'b' || p == 'B')
+            return ParseRadixInt(s, i + 2, e, 2, isInt, iv, fv);
+        if (p == 'o' || p == 'O')
+            return ParseRadixInt(s, i + 2, e, 8, isInt, iv, fv);
+    }
+
+    static constexpr u64 kSafeMax = (u64(1) << 53);
+    bool sawDot = false;
+    bool sawExp = false;
+    bool sawMantissaDigit = false;
+    bool sawExpDigit = false;
+    bool intOverflow = false;
+    u64 intPart = 0;
+    Sf32 intFloat = Sf32Zero();
     bool fractional = false;
     Sf32 fracAcc = Sf32Zero();
     Sf32 fracScale = Sf32One();
@@ -460,25 +739,50 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
         char c = s[k];
         if (c >= '0' && c <= '9')
         {
-            sawDigit = true;
+            u32 d = static_cast<u32>(c - '0');
             if (sawExp)
-                expVal = expVal * 10 + (c - '0');
+            {
+                sawExpDigit = true;
+                if (expVal < 1000)
+                    expVal = expVal * 10 + static_cast<i64>(d);
+            }
             else if (sawDot)
             {
+                sawMantissaDigit = true;
                 fracScale = Sf32Div(fracScale, ten);
-                fracAcc = Sf32Add(fracAcc, Sf32Mul(Sf32FromI32(c - '0'), fracScale));
-                fractional = true;
+                if (d != 0)
+                {
+                    fracAcc = Sf32Add(fracAcc, Sf32Mul(Sf32FromU32(d), fracScale));
+                    fractional = true;
+                }
             }
             else
             {
-                intPart = intPart * 10 + (c - '0');
+                sawMantissaDigit = true;
+                if (!intOverflow)
+                {
+                    if (intPart > (kSafeMax - d) / 10u)
+                    {
+                        intOverflow = true;
+                        intFloat = NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
+                        intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
+                    }
+                    else
+                    {
+                        intPart = intPart * 10u + d;
+                    }
+                }
+                else
+                {
+                    intFloat = Sf32Add(Sf32Mul(intFloat, ten), Sf32FromU32(d));
+                }
             }
         }
         else if (c == '.' && !sawDot && !sawExp)
         {
             sawDot = true;
         }
-        else if ((c == 'e' || c == 'E') && !sawExp)
+        else if ((c == 'e' || c == 'E') && !sawExp && sawMantissaDigit)
         {
             sawExp = true;
             if (k + 1 < e && (s[k + 1] == '+' || s[k + 1] == '-'))
@@ -492,36 +796,82 @@ bool ParseNumberText(const char* s, u32 len, bool& isInt, i64& iv, Sf32& fv)
             return false;
         }
     }
-    if (!sawDigit)
+    if (!sawMantissaDigit || (sawExp && !sawExpDigit))
         return false;
 
-    (void)result;
-    (void)scale;
-
-    if (!sawDot && !sawExp && !fractional)
+    if (!sawDot && !sawExp && !fractional && !intOverflow)
     {
         isInt = true;
-        iv = neg ? -intPart : intPart;
+        iv = neg ? -static_cast<i64>(intPart) : static_cast<i64>(intPart);
         return true;
     }
 
-    // float path
-    Sf32 val = Sf32Add(Sf32FromI32(i32(intPart)), fracAcc);
-    if (sawExp)
+    // Float path
+    Sf32 baseInt = intOverflow ? intFloat : NumberToSf32(JsValue::Int(static_cast<i64>(intPart)));
+    Sf32 val = Sf32Add(baseInt, fracAcc);
+    if (sawExp && !Sf32IsZero(val))
     {
-        Sf32 factor = Sf32One();
-        for (i64 q = 0; q < expVal; ++q)
-            factor = Sf32Mul(factor, ten);
-        if (expSign < 0)
-            val = Sf32Div(val, factor);
+        if (expVal > 45)
+        {
+            val = (expSign < 0) ? Sf32Zero() : Sf32Inf();
+        }
         else
-            val = Sf32Mul(val, factor);
+        {
+            Sf32 factor = Sf32One();
+            for (i64 q = 0; q < expVal; ++q)
+                factor = Sf32Mul(factor, ten);
+            val = (expSign < 0) ? Sf32Div(val, factor) : Sf32Mul(val, factor);
+        }
     }
     if (neg)
         val = Sf32Neg(val);
     isInt = false;
     fv = val;
     return true;
+}
+
+static JsValue StringToNumberValue(const char* s, u32 len)
+{
+    if (!s)
+        return JsValue::Int(0);
+    u32 i = 0;
+    u32 e = len;
+    TrimJsSpace(s, len, i, e);
+    // ES2023 §7.1.4.1.1: empty or whitespace-only string coerces to +0.
+    if (i >= e)
+        return JsValue::Int(0);
+    bool isInt = false;
+    i64 iv = 0;
+    Sf32 fv = Sf32Zero();
+    if (ParseNumberText(s + i, e - i, isInt, iv, fv))
+        return isInt ? JsValue::Int(iv) : JsValue::Float(fv);
+    return JsValue::Float(Sf32QNaN());
+}
+
+Result<JsValue> ToNumber(Interp& I, const JsValue& v)
+{
+    switch (v.type)
+    {
+    case JsType::Number:
+        return v;
+    case JsType::Undefined:
+    case JsType::Function:
+        return JsValue::Float(Sf32QNaN());
+    case JsType::Null:
+        return JsValue::Int(0);
+    case JsType::Boolean:
+        return JsValue::Int(v.as.boolean ? 1 : 0);
+    case JsType::String:
+        return StringToNumberValue(v.as.str ? v.as.str->data : "", v.as.str ? v.as.str->len : 0);
+    case JsType::Symbol:
+        return ThrowTypeError(I, "Cannot convert a Symbol value to a number");
+    case JsType::Object:
+    {
+        JS_TRY_ASSIGN(JsValue prim, ToPrimitive(I, v, PrimHint::Number));
+        return ToNumber(I, prim);
+    }
+    }
+    return JsValue::Float(Sf32QNaN());
 }
 
 } // namespace duetos::web::js

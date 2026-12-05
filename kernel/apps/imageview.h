@@ -37,8 +37,11 @@
  *     and the status line shows the reason.
  *   - TGA RLE (type 10), colormapped (type 1), or grayscale
  *     (type 3). All rejected.
- *   - PNG / JPEG / GIF (each needs its own parser; would belong in
- *     its own TU, with this app dispatching).
+ *   - PNG: 8-bit RGB/RGBA non-interlaced via `util/png.h`.
+ *   - JPEG: Baseline DCT (SOF0) 8-bit grayscale / YCbCr via
+ *     `web/jpeg.h` (verified by `FF D8` SOI magic + `.jpg`/`.jpeg`
+ *     extension, decoded into BGRA/0x00RRGGBB with strict dimension
+ *     and byte-size overflow guards).
  *   - Subdirectory walk; thumbnail strip; rotate / zoom controls.
  *
  * Input keys (when ImageView is the focused window):
@@ -71,6 +74,20 @@ namespace duetos::apps::imageview
 /// directory scan, queues the first BMP (if any) for decode on the
 /// next paint, and registers the content-draw callback.
 void ImageViewInit(duetos::drivers::video::WindowHandle handle);
+
+/// Release the decoded pixel buffer (if any) and clear display state.
+/// Safe to call on window close or teardown; idempotent.
+void ImageViewClose();
+
+/// Pure, allocation-free ImageView JPEG decode helper wired to
+/// `duetos::web::JpegDecode`. Verifies `FF D8` SOI magic, baseline SOF0
+/// header, and dimension/byte-size overflow guards, then decodes and
+/// aspect-fits into `out_pixels` (0x00RRGGBB / little-endian BGRX) using
+/// `scratch` as the `web::PngArena` backing buffer.
+bool ImageViewDecodeJpegToBgra(const duetos::u8* data, duetos::u32 len, duetos::u32 max_w, duetos::u32 max_h,
+                               duetos::u8* scratch, duetos::u32 scratch_cap, duetos::u32* out_pixels,
+                               duetos::u32 out_pixel_cap, duetos::u32* out_w, duetos::u32* out_h,
+                               duetos::u32* src_w_out = nullptr, duetos::u32* src_h_out = nullptr);
 
 /// Handle of the ImageView window, or `kWindowInvalid` until Init.
 /// The keyboard router compares against this to know when keys

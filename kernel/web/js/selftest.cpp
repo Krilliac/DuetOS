@@ -463,6 +463,44 @@ void JsSelfTest()
     // correct receiver type still works (the happy path is intact).
     run(CheckCase("var a=[1,2]; a.push(3); a.length + ',' + 'x'.charCodeAt(0);", "3,120", nullptr));
 
+    // ---- Wave 12: Runtime Fidelity (catchable errors, ToNumber, ASI, Symbol.toPrimitive, deep stack, RegExp) ----
+    // W12-1. Catchable TypeError on calling non-function, null/undefined prop access, and invalid receiver.
+    run(CheckCase("var r=''; "
+                  "try { (42)(); } catch (e) { r += e.name + ','; } "
+                  "try { var x = null; x.foo; } catch (e) { r += e.name + ','; } "
+                  "try { var f = [].push; f(1); } catch (e) { r += e.name; } "
+                  "r;",
+                  "TypeError,TypeError,TypeError", nullptr));
+    // W12-2. Catchable RangeError on invalid array length, toFixed digits, and recursion depth overflow.
+    run(CheckCase("var r=''; "
+                  "try { new Array(-1); } catch (e) { r += e.name + ','; } "
+                  "try { (1.5).toFixed(101); } catch (e) { r += e.name + ','; } "
+                  "try { function rec(){ return rec(); } rec(); } catch (e) { r += e.name; } "
+                  "r;",
+                  "RangeError,RangeError,RangeError", nullptr));
+    // W12-3. String-to-Number coercion across arithmetic, unary +/-, and ++/--.
+    run(CheckCase("var x='9'; var y=++x; ('42' - 2) + ',' + ('6' * '7') + ',' + y + ',' + (+' 0x10 ') + ',' + (+'');",
+                  "40,42,10,16,0", nullptr));
+    // W12-4. ASI before postfix ++ / -- (`a\n++b` -> `a; ++b;`).
+    run(CheckCase("var a=1; var b=2;\na\n++b\na + ',' + b;", "1,3", nullptr));
+    // W12-5. Symbol.toPrimitive with number/string/default hints + TypeError on non-primitive return.
+    run(CheckCase("var o = { [Symbol.toPrimitive](hint) { "
+                  "  if (hint === 'number') return 10; "
+                  "  if (hint === 'string') return 'STR'; "
+                  "  return 5; "
+                  "} }; "
+                  "var bad = { valueOf: function(){ return {}; }, toString: function(){ return {}; } }; "
+                  "var err=''; try { bad + 1; } catch (e) { err = e.name; } "
+                  "(+o) + ',' + `${o}` + ',' + (o + 1) + ',' + err;",
+                  "10,STR,6,TypeError", nullptr));
+    // W12-6. Deep recursion (260 frames) on iterative arena-backed call-frame stack.
+    run(CheckCase("function sum(n){ if (n <= 0) return 0; return n + sum(n - 1); } sum(260);", "33930", nullptr));
+    // W12-7. RegExp lookahead, lookbehind, backreferences, and Unicode property escapes.
+    run(CheckCase("/foo(?=bar)/.test('foobar') + ',' + /foo(?!bar)/.test('foobar') + ',' + "
+                  "/(?<=\\$)\\d+/.exec('$42')[0] + ',' + /(?<!\\$)\\d+/.exec('99')[0] + ',' + "
+                  "/(\\w+)-\\1/.test('ha-ha') + ',' + /^\\p{L}+\\p{N}+$/u.test('abc123');",
+                  "true,false,42,99,true,true", nullptr));
+
     char numBuf[12];
 
     if (failIdx >= 0)

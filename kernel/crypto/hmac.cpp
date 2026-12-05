@@ -92,6 +92,31 @@ void HmacSha256(const u8* key, u32 key_len, const u8* data, u32 data_len, u8 out
     HmacInner(key, key_len, data, data_len, out, kSha256DigestBytes);
 }
 
+bool HmacSha1Verify(const u8* key, u32 key_len, const u8* data, u32 data_len, const u8* expected_mac, u32 expected_len)
+{
+    if (expected_mac == nullptr || expected_len != kSha1DigestBytes)
+        return false;
+    if ((key == nullptr && key_len > 0) || (data == nullptr && data_len > 0))
+        return false;
+    u8 computed[kSha1DigestBytes];
+    ScopeWipe wipe_computed{computed, sizeof(computed)};
+    HmacSha1(key, key_len, data, data_len, computed);
+    return ConstTimeEqual(computed, expected_mac, kSha1DigestBytes);
+}
+
+bool HmacSha256Verify(const u8* key, u32 key_len, const u8* data, u32 data_len, const u8* expected_mac,
+                      u32 expected_len)
+{
+    if (expected_mac == nullptr || expected_len != kSha256DigestBytes)
+        return false;
+    if ((key == nullptr && key_len > 0) || (data == nullptr && data_len > 0))
+        return false;
+    u8 computed[kSha256DigestBytes];
+    ScopeWipe wipe_computed{computed, sizeof(computed)};
+    HmacSha256(key, key_len, data, data_len, computed);
+    return ConstTimeEqual(computed, expected_mac, kSha256DigestBytes);
+}
+
 void HmacSelfTest()
 {
     // RFC 2202 test vector 1: HMAC-SHA1 with key 20 × 0x0B and data

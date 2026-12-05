@@ -32,12 +32,34 @@
 namespace duetos::apps::browser
 {
 
-// Spawn executor (defined in priv_exec.cpp). Reads `canonPath` from FAT32
-// volume 0, derives the child cap-set from `armedScope`, and spawns the
-// PE / ELF image. Returns the child pid (> 0) on success, or a negative
-// errno (-EIO / -ENOENT / -EINVAL / -ENOMEM / -ENOEXEC) on failure.
+// Structured argv forwarding audit/inspection record populated by
+// `PrivSpawnExec` whenever a spawn request passes argv validation.
+struct PrivExecAuditRecord
+{
+    char canonPath[256] = {};
+    duetos::web::priv::PrivExecArgv argv{};
+    duetos::u64 pid = 0;
+    bool valid = false;
+};
+
+// Spawn executor (defined in priv_exec.cpp). Validates and packages `argv`
+// into a structured `PrivExecArgv`, reads `canonPath` from FAT32 volume 0,
+// derives the child cap-set from `armedScope`, records the structured launch
+// payload for audit/test hooks, and spawns the PE / ELF image. Returns the
+// child pid (> 0) on success, or a negative errno (-EIO / -ENOENT / -EINVAL /
+// -ENOMEM / -ENOEXEC) on failure.
 duetos::i64 PrivSpawnExec(const char* canonPath, const char* const* argv, duetos::u32 argc,
                           const duetos::security::privilege::CapSet& armedScope, void* ctx);
+
+// Read-only audit/test hook exposing the last validated `PrivExecArgv`
+// packaged by `PrivSpawnExec`, and a deterministic reset helper.
+const PrivExecAuditRecord& PrivExecLastAuditRecord();
+void PrivExecResetAuditRecord();
+
+// Format `<canonPath> <arg0> <arg1> ...` into `out` (bounded, NUL-terminated)
+// from a validated `PrivExecArgv`. Returns false on invalid payload or empty cap.
+bool PrivExecFormatCmdline(const char* canonPath, const duetos::web::priv::PrivExecArgv& argv, char* out,
+                           duetos::u32 outCap);
 
 // Fetch executor — DEFINED in browser.cpp (reuses that TU's file-static
 // OpenTransport TLS helper). Declared here only for the registration site.

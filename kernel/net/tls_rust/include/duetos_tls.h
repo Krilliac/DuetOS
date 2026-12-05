@@ -97,14 +97,29 @@ extern "C"
         uint32_t inter_count;
     } DuetosTls13Certificate;
 
+    // Parsed TLS 1.3 CertificateRequest (RFC 8446 §4.3.2). `context` aliases
+    // the caller's `body` (NULL iff `context_len == 0`).
+    typedef struct DuetosTls13CertRequest
+    {
+        const uint8_t* context;
+        uint8_t context_len;
+        uint8_t sig_alg_count;
+        uint16_t sig_algs[16];
+    } DuetosTls13CertRequest;
+
     // Bitmask of extensions the client actually offered that the server is
     // permitted to echo inside EncryptedExtensions (RFC 8446 §4.2).
 #define DUETOS_TLS13_EE_SERVER_NAME 0x01u
 #define DUETOS_TLS13_EE_SUPPORTED_GROUPS 0x02u
 #define DUETOS_TLS13_EE_RECORD_SIZE_LIMIT 0x04u
+#define DUETOS_TLS13_EE_EARLY_DATA 0x08u
 
     bool duetos_tls13_parse_server_hello(const uint8_t* body, uint32_t len, DuetosTls13ServerHello* out);
     bool duetos_tls13_parse_certificate(const uint8_t* body, uint32_t len, DuetosTls13Certificate* out);
+    bool duetos_tls13_parse_certificate_with_ocsp(const uint8_t* body, uint32_t len, bool allow_status_request,
+                                                  DuetosTls13Certificate* out, const uint8_t** out_ocsp_der,
+                                                  uint32_t* out_ocsp_len);
+    bool duetos_tls13_parse_certificate_request(const uint8_t* body, uint32_t len, DuetosTls13CertRequest* out);
     bool duetos_tls13_parse_encrypted_extensions(const uint8_t* body, uint32_t len, uint32_t allowed_mask);
     bool duetos_tls13_parse_cert_verify(const uint8_t* body, uint32_t len, uint16_t* out_algorithm,
                                         const uint8_t** out_sig, uint32_t* out_sig_len);

@@ -527,4 +527,309 @@ bool ParseStrictNonNegLength(const char* s, Length& out)
     return false;
 }
 
+bool ParseStrictInt(const char* s, i32& out)
+{
+    if (s == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*s))
+    {
+        ++s;
+    }
+    bool neg = false;
+    if (*s == '-')
+    {
+        neg = true;
+        ++s;
+    }
+    else if (*s == '+')
+    {
+        ++s;
+    }
+    if (!IsDigit(*s))
+    {
+        return false;
+    }
+    const char* p = s;
+    const u32 mag = ScanUint(p);
+    while (IsSpace(*p))
+    {
+        ++p;
+    }
+    if (*p != '\0')
+    {
+        return false;
+    }
+    const i32 v = static_cast<i32>(mag);
+    out = neg ? -v : v;
+    return true;
+}
+
+namespace
+{
+
+bool ParseSingleGridTrack(const char* tok, GridTrack& out)
+{
+    if (tok == nullptr)
+    {
+        return false;
+    }
+    while (IsSpace(*tok))
+    {
+        ++tok;
+    }
+    if (*tok == '\0')
+    {
+        return false;
+    }
+    if (TokEq(tok, "auto", true))
+    {
+        out = GridTrack{GridTrackKind::Auto, 0};
+        return true;
+    }
+    // Check `<non-neg-number>fr`.
+    const char* p = tok;
+    if (*p == '+')
+    {
+        ++p;
+    }
+    const bool hadInt = IsDigit(*p);
+    const u32 whole = ScanUint(p);
+    u32 milli = 0;
+    bool hadFrac = false;
+    bool hadSubMilli = false;
+    if (*p == '.')
+    {
+        ++p;
+        u32 scale = 100;
+        while (IsDigit(*p))
+        {
+            hadFrac = true;
+            const u32 d = static_cast<u32>(*p - '0');
+            if (scale > 0)
+            {
+                milli += d * scale;
+                scale /= 10;
+            }
+            else if (d != 0)
+            {
+                hadSubMilli = true;
+            }
+            ++p;
+        }
+    }
+    if ((hadInt || hadFrac) && Lower(p[0]) == 'f' && Lower(p[1]) == 'r')
+    {
+        const char* q = p + 2;
+        while (IsSpace(*q))
+        {
+            ++q;
+        }
+        if (*q == '\0')
+        {
+            u64 scaled = static_cast<u64>(whole) * static_cast<u64>(kFlexFactorScale) + static_cast<u64>(milli);
+            if (scaled == 0 && hadSubMilli)
+            {
+                scaled = 1;
+            }
+            if (scaled > kMaxFlexFactor)
+            {
+                scaled = kMaxFlexFactor;
+            }
+            out = GridTrack{GridTrackKind::Fr, static_cast<i32>(scaled)};
+            return true;
+        }
+    }
+    // Otherwise strict non-negative length/percentage (`px`, `%`, `em`, `rem`, `0`).
+    Length l{};
+    if (ParseStrictNonNegLength(tok, l))
+    {
+        if (l.kind == LengthKind::Percent)
+        {
+            out = GridTrack{GridTrackKind::Percent, l.value};
+            return true;
+        }
+        if (l.kind == LengthKind::Px)
+        {
+            out = GridTrack{GridTrackKind::Px, l.value};
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+bool ParseGridTrackList(const char* s, GridTrack* out, u32 cap, u32& countOut)
+{
+    countOut = 0;
+    if (s == nullptr)
+    {
+        return false;
+    }
+    const char* p = s;
+    while (IsSpace(*p))
+    {
+        ++p;
+    }
+    if (*p == '\0')
+    {
+        return false;
+    }
+    if (TokEq(p, "none", false))
+    {
+        const char* q = p + 4;
+        while (IsSpace(*q))
+        {
+            ++q;
+        }
+        if (*q == '\0')
+        {
+            countOut = 0;
+            return true;
+        }
+    }
+
+    while (*p != '\0')
+    {
+        while (*p != '\0' && IsSpace(*p))
+        {
+            ++p;
+        }
+        if (*p == '\0')
+        {
+            break;
+        }
+        // Check `repeat(<count>, <track-list>)` (case-insensitive).
+        if (TokEq(p, "repeat", false) && p[6] == '(')
+        {
+            p += 7;
+            while (IsSpace(*p))
+            {
+                ++p;
+            }
+            if (!IsDigit(*p))
+            {
+                return false;
+            }
+            const u32 repCount = ScanUint(p);
+            if (repCount == 0 || repCount > kMaxGridTracks)
+            {
+                return false;
+            }
+            while (IsSpace(*p))
+            {
+                ++p;
+            }
+            if (*p != ',')
+            {
+                return false;
+            }
+            ++p;
+            const char* bodyStart = p;
+            while (*p != '\0' && *p != ')')
+            {
+                if (*p == '(')
+                {
+                    return false; // nested repeat() not allowed per CSS Grid
+                }
+                ++p;
+            }
+            if (*p != ')')
+            {
+                return false;
+            }
+            const char* bodyEnd = p;
+            ++p; // consume ')'
+
+            // Parse inner track tokens inside repeat().
+            GridTrack inner[16]{};
+            u32 innerCount = 0;
+            const char* q = bodyStart;
+            while (q < bodyEnd)
+            {
+                while (q < bodyEnd && IsSpace(*q))
+                {
+                    ++q;
+                }
+                if (q >= bodyEnd)
+                {
+                    break;
+                }
+                const char* tb = q;
+                while (q < bodyEnd && !IsSpace(*q))
+                {
+                    ++q;
+                }
+                const u32 tlen = static_cast<u32>(q - tb);
+                if (tlen == 0 || tlen >= 64u || innerCount >= 16u)
+                {
+                    return false;
+                }
+                char tok[64];
+                for (u32 k = 0; k < tlen; ++k)
+                {
+                    tok[k] = tb[k];
+                }
+                tok[tlen] = '\0';
+                if (!ParseSingleGridTrack(tok, inner[innerCount]))
+                {
+                    return false;
+                }
+                ++innerCount;
+            }
+            if (innerCount == 0)
+            {
+                return false;
+            }
+            for (u32 r = 0; r < repCount; ++r)
+            {
+                for (u32 k = 0; k < innerCount; ++k)
+                {
+                    if (countOut < cap)
+                    {
+                        out[countOut] = inner[k];
+                        ++countOut;
+                    }
+                    else
+                    {
+                        return true; // cap reached; truncate safely
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Single track token.
+        const char* tb = p;
+        while (*p != '\0' && !IsSpace(*p))
+        {
+            ++p;
+        }
+        const u32 tlen = static_cast<u32>(p - tb);
+        if (tlen == 0 || tlen >= 64u)
+        {
+            return false;
+        }
+        char tok[64];
+        for (u32 k = 0; k < tlen; ++k)
+        {
+            tok[k] = tb[k];
+        }
+        tok[tlen] = '\0';
+        GridTrack tr{};
+        if (!ParseSingleGridTrack(tok, tr))
+        {
+            return false;
+        }
+        if (countOut < cap)
+        {
+            out[countOut] = tr;
+            ++countOut;
+        }
+    }
+    return countOut > 0;
+}
+
 } // namespace duetos::web

@@ -178,6 +178,132 @@ bool ParseGapToken(const char* tok, Length& out)
     return ParseStrictNonNegLength(tok, out);
 }
 
+bool ParseOverflowToken(const char* tok, Overflow& out)
+{
+    if (KwEq(tok, "visible"))
+    {
+        out = Overflow::Visible;
+        return true;
+    }
+    if (KwEq(tok, "hidden"))
+    {
+        out = Overflow::Hidden;
+        return true;
+    }
+    if (KwEq(tok, "clip"))
+    {
+        out = Overflow::Clip;
+        return true;
+    }
+    if (KwEq(tok, "scroll"))
+    {
+        out = Overflow::Scroll;
+        return true;
+    }
+    if (KwEq(tok, "auto"))
+    {
+        out = Overflow::Auto;
+        return true;
+    }
+    return false;
+}
+
+void ApplyBorderShorthandTo(Border& b, const char* val)
+{
+    const char* p = val;
+    bool any = false;
+    while (*p != '\0')
+    {
+        while (*p != '\0' && IsSpace(*p))
+        {
+            ++p;
+        }
+        const char* tb = p;
+        while (*p != '\0' && !IsSpace(*p))
+        {
+            ++p;
+        }
+        if (p == tb)
+        {
+            break;
+        }
+        char tok[32];
+        u32 n = static_cast<u32>(p - tb);
+        if (n >= sizeof(tok))
+        {
+            n = sizeof(tok) - 1;
+        }
+        for (u32 i = 0; i < n; ++i)
+        {
+            tok[i] = tb[i];
+        }
+        tok[n] = '\0';
+
+        Length l;
+        Color c;
+        if (KwEq(tok, "none") || KwEq(tok, "hidden"))
+        {
+            b.style = BorderStyle::None;
+            b.width = 0;
+        }
+        else if (ParseLength(tok, l) && l.kind == LengthKind::Px && l.value >= 0)
+        {
+            b.width = l.value;
+            any = true;
+        }
+        else if (ParseColor(tok, c))
+        {
+            b.color = c;
+            any = true;
+        }
+        else
+        {
+            b.style = BorderStyle::Solid;
+            any = true;
+        }
+    }
+    if (any && b.style == BorderStyle::None && b.width > 0)
+    {
+        b.style = BorderStyle::Solid;
+    }
+}
+
+void ApplyBorderEdgeProp(Border& edge, const char* suffix, const char* val)
+{
+    if (suffix[0] == '\0')
+    {
+        ApplyBorderShorthandTo(edge, val);
+        return;
+    }
+    if (StrEq(suffix, "-width"))
+    {
+        Length l;
+        if (ParseLength(val, l) && l.kind == LengthKind::Px && l.value >= 0)
+        {
+            edge.width = l.value;
+            if (edge.style == BorderStyle::None && l.value > 0)
+            {
+                edge.style = BorderStyle::Solid;
+            }
+        }
+        return;
+    }
+    if (StrEq(suffix, "-color"))
+    {
+        Color c;
+        if (ParseColor(val, c))
+        {
+            edge.color = c;
+        }
+        return;
+    }
+    if (StrEq(suffix, "-style"))
+    {
+        edge.style = (KwEq(val, "none") || KwEq(val, "hidden")) ? BorderStyle::None : BorderStyle::Solid;
+        return;
+    }
+}
+
 void ApplyFlexShorthand(ComputedStyle& cs, const char* val)
 {
     char toks[3][64];
@@ -303,6 +429,38 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         else if (KwEq(val, "inline-flex"))
         {
             cs.display = Display::InlineFlex;
+        }
+        else if (KwEq(val, "grid"))
+        {
+            cs.display = Display::Grid;
+        }
+        else if (KwEq(val, "inline-grid"))
+        {
+            cs.display = Display::InlineGrid;
+        }
+        else if (KwEq(val, "table"))
+        {
+            cs.display = Display::Table;
+        }
+        else if (KwEq(val, "table-row-group"))
+        {
+            cs.display = Display::TableRowGroup;
+        }
+        else if (KwEq(val, "table-header-group"))
+        {
+            cs.display = Display::TableHeaderGroup;
+        }
+        else if (KwEq(val, "table-footer-group"))
+        {
+            cs.display = Display::TableFooterGroup;
+        }
+        else if (KwEq(val, "table-row"))
+        {
+            cs.display = Display::TableRow;
+        }
+        else if (KwEq(val, "table-cell"))
+        {
+            cs.display = Display::TableCell;
         }
         else if (KwEq(val, "block"))
         {
@@ -582,6 +740,10 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         {
             cs.alignItems = AlignItems::Center;
         }
+        else if (KwEq(val, "baseline"))
+        {
+            cs.alignItems = AlignItems::Baseline;
+        }
         return;
     }
     if (StrEq(prop, "align-self"))
@@ -605,6 +767,230 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         else if (KwEq(val, "center"))
         {
             cs.alignSelf = AlignSelf::Center;
+        }
+        else if (KwEq(val, "baseline"))
+        {
+            cs.alignSelf = AlignSelf::Baseline;
+        }
+        return;
+    }
+    if (StrEq(prop, "align-content"))
+    {
+        if (KwEq(val, "stretch"))
+        {
+            cs.alignContent = AlignContent::Stretch;
+            cs.hasAlignContent = true;
+        }
+        else if (KwEq(val, "flex-start") || KwEq(val, "start"))
+        {
+            cs.alignContent = AlignContent::FlexStart;
+            cs.hasAlignContent = true;
+        }
+        else if (KwEq(val, "flex-end") || KwEq(val, "end"))
+        {
+            cs.alignContent = AlignContent::FlexEnd;
+            cs.hasAlignContent = true;
+        }
+        else if (KwEq(val, "center"))
+        {
+            cs.alignContent = AlignContent::Center;
+            cs.hasAlignContent = true;
+        }
+        else if (KwEq(val, "space-between"))
+        {
+            cs.alignContent = AlignContent::SpaceBetween;
+            cs.hasAlignContent = true;
+        }
+        else if (KwEq(val, "space-around"))
+        {
+            cs.alignContent = AlignContent::SpaceAround;
+            cs.hasAlignContent = true;
+        }
+        return;
+    }
+    if (StrEq(prop, "order"))
+    {
+        i32 ord = 0;
+        if (ParseStrictInt(val, ord))
+        {
+            cs.order = ord;
+        }
+        return;
+    }
+    if (StrEq(prop, "position"))
+    {
+        if (KwEq(val, "static"))
+        {
+            cs.position = Position::Static;
+        }
+        else if (KwEq(val, "relative"))
+        {
+            cs.position = Position::Relative;
+        }
+        else if (KwEq(val, "absolute"))
+        {
+            cs.position = Position::Absolute;
+        }
+        else if (KwEq(val, "fixed"))
+        {
+            cs.position = Position::Fixed;
+        }
+        else if (KwEq(val, "sticky"))
+        {
+            cs.position = Position::Sticky;
+        }
+        return;
+    }
+    if (StrEq(prop, "top"))
+    {
+        Length l;
+        if (ParseLength(val, l))
+        {
+            cs.top = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "right"))
+    {
+        Length l;
+        if (ParseLength(val, l))
+        {
+            cs.right = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "bottom"))
+    {
+        Length l;
+        if (ParseLength(val, l))
+        {
+            cs.bottom = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "left"))
+    {
+        Length l;
+        if (ParseLength(val, l))
+        {
+            cs.left = l;
+        }
+        return;
+    }
+    if (StrEq(prop, "z-index"))
+    {
+        if (KwEq(val, "auto"))
+        {
+            cs.hasZIndex = false;
+            cs.zIndex = 0;
+            return;
+        }
+        i32 z = 0;
+        if (ParseStrictInt(val, z))
+        {
+            cs.hasZIndex = true;
+            cs.zIndex = z;
+        }
+        return;
+    }
+    if (StrEq(prop, "overflow"))
+    {
+        char toks[2][64];
+        u32 count = 0;
+        if (!SplitTokens(val, toks, 2, count) || count == 0)
+        {
+            return;
+        }
+        Overflow o0{};
+        if (!ParseOverflowToken(toks[0], o0))
+        {
+            return;
+        }
+        if (count == 1)
+        {
+            cs.overflowX = o0;
+            cs.overflowY = o0;
+            return;
+        }
+        Overflow o1{};
+        if (ParseOverflowToken(toks[1], o1))
+        {
+            cs.overflowX = o0;
+            cs.overflowY = o1;
+        }
+        return;
+    }
+    if (StrEq(prop, "overflow-x"))
+    {
+        Overflow o{};
+        if (ParseOverflowToken(val, o))
+        {
+            cs.overflowX = o;
+        }
+        return;
+    }
+    if (StrEq(prop, "overflow-y"))
+    {
+        Overflow o{};
+        if (ParseOverflowToken(val, o))
+        {
+            cs.overflowY = o;
+        }
+        return;
+    }
+    if (StrEq(prop, "float"))
+    {
+        if (KwEq(val, "none"))
+        {
+            cs.floatKind = FloatKind::None;
+        }
+        else if (KwEq(val, "left"))
+        {
+            cs.floatKind = FloatKind::Left;
+        }
+        else if (KwEq(val, "right"))
+        {
+            cs.floatKind = FloatKind::Right;
+        }
+        return;
+    }
+    if (StrEq(prop, "clear"))
+    {
+        if (KwEq(val, "none"))
+        {
+            cs.clearKind = ClearKind::None;
+        }
+        else if (KwEq(val, "left"))
+        {
+            cs.clearKind = ClearKind::Left;
+        }
+        else if (KwEq(val, "right"))
+        {
+            cs.clearKind = ClearKind::Right;
+        }
+        else if (KwEq(val, "both"))
+        {
+            cs.clearKind = ClearKind::Both;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-template-columns"))
+    {
+        GridTrack tmp[kMaxGridTracks]{};
+        u32 cnt = 0;
+        if (ParseGridTrackList(val, tmp, kMaxGridTracks, cnt))
+        {
+            cs.gridTemplateColumns = (cnt > 0) ? val : nullptr;
+        }
+        return;
+    }
+    if (StrEq(prop, "grid-template-rows"))
+    {
+        GridTrack tmp[kMaxGridTracks]{};
+        u32 cnt = 0;
+        if (ParseGridTrackList(val, tmp, kMaxGridTracks, cnt))
+        {
+            cs.gridTemplateRows = (cnt > 0) ? val : nullptr;
         }
         return;
     }
@@ -640,7 +1026,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         ApplyFlexShorthand(cs, val);
         return;
     }
-    if (StrEq(prop, "row-gap"))
+    if (StrEq(prop, "row-gap") || StrEq(prop, "grid-row-gap"))
     {
         Length g{};
         if (ParseGapToken(val, g))
@@ -649,7 +1035,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         }
         return;
     }
-    if (StrEq(prop, "column-gap"))
+    if (StrEq(prop, "column-gap") || StrEq(prop, "grid-column-gap"))
     {
         Length g{};
         if (ParseGapToken(val, g))
@@ -658,7 +1044,7 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         }
         return;
     }
-    if (StrEq(prop, "gap"))
+    if (StrEq(prop, "gap") || StrEq(prop, "grid-gap"))
     {
         char toks[2][64];
         u32 count = 0;
@@ -822,19 +1208,49 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         }
     }
 
-    // Border: width / color / style longhands + a tolerant `border`
-    // shorthand "Npx solid #rgb" (order-insensitive token scan).
+    // Border: uniform + per-edge width / color / style longhands and
+    // shorthands (`border`, `border-top`, `border-right`, `border-bottom`,
+    // `border-left`, and `border-{top,right,bottom,left}-{width,color,style}`).
     if (StrEq(prop, "border-width"))
     {
-        Length l;
-        if (ParseLength(val, l) && l.kind == LengthKind::Px && l.value >= 0)
+        char toks[4][64];
+        u32 count = 0;
+        if (!SplitTokens(val, toks, 4, count) || count == 0)
         {
-            cs.border.width = l.value;
-            if (cs.border.style == BorderStyle::None && l.value > 0)
-            {
-                cs.border.style = BorderStyle::Solid;
-            }
+            return;
         }
+        i32 ws[4]{};
+        for (u32 i = 0; i < count; ++i)
+        {
+            Length l;
+            if (!ParseLength(toks[i], l) || l.kind != LengthKind::Px || l.value < 0)
+            {
+                return;
+            }
+            ws[i] = l.value;
+        }
+        i32 t = ws[0];
+        i32 r = (count >= 2) ? ws[1] : ws[0];
+        i32 b = (count >= 3) ? ws[2] : ws[0];
+        i32 lf = (count == 4) ? ws[3] : r;
+        cs.border.width = t;
+        if (cs.border.style == BorderStyle::None && t > 0)
+        {
+            cs.border.style = BorderStyle::Solid;
+        }
+        auto setEdgeW = [](Border& edge, i32 w)
+        {
+            edge.width = w;
+            if (edge.style == BorderStyle::None && w > 0)
+            {
+                edge.style = BorderStyle::Solid;
+            }
+        };
+        setEdgeW(cs.borderTop, t);
+        setEdgeW(cs.borderRight, r);
+        setEdgeW(cs.borderBottom, b);
+        setEdgeW(cs.borderLeft, lf);
+        cs.hasPerEdgeBorder = true;
         return;
     }
     if (StrEq(prop, "border-color"))
@@ -843,76 +1259,72 @@ void ApplyDeclaration(ComputedStyle& cs, const char* prop, const char* val)
         if (ParseColor(val, c))
         {
             cs.border.color = c;
+            cs.borderTop.color = c;
+            cs.borderRight.color = c;
+            cs.borderBottom.color = c;
+            cs.borderLeft.color = c;
+            cs.hasPerEdgeBorder = true;
         }
         return;
     }
     if (StrEq(prop, "border-style"))
     {
-        cs.border.style = StrEq(val, "none") ? BorderStyle::None : BorderStyle::Solid;
+        const BorderStyle st = (KwEq(val, "none") || KwEq(val, "hidden")) ? BorderStyle::None : BorderStyle::Solid;
+        cs.border.style = st;
+        cs.borderTop.style = st;
+        cs.borderRight.style = st;
+        cs.borderBottom.style = st;
+        cs.borderLeft.style = st;
+        cs.hasPerEdgeBorder = true;
         return;
     }
     if (StrEq(prop, "border"))
     {
-        // Scan space-separated tokens; a number→width, color→color,
-        // "none"→off, anything else (solid/dashed)→on.
-        const char* p = val;
-        bool any = false;
-        while (*p != '\0')
-        {
-            while (*p != '\0' && IsSpace(*p))
-            {
-                ++p;
-            }
-            const char* tb = p;
-            while (*p != '\0' && !IsSpace(*p))
-            {
-                ++p;
-            }
-            if (p == tb)
-            {
-                break;
-            }
-            // NUL-terminate a local copy via stack buffer (tokens short).
-            char tok[32];
-            u32 n = static_cast<u32>(p - tb);
-            if (n >= sizeof(tok))
-            {
-                n = sizeof(tok) - 1;
-            }
-            for (u32 i = 0; i < n; ++i)
-            {
-                tok[i] = tb[i];
-            }
-            tok[n] = '\0';
-
-            Length l;
-            Color c;
-            if (StrEq(tok, "none"))
-            {
-                cs.border.style = BorderStyle::None;
-            }
-            else if (ParseLength(tok, l) && l.kind == LengthKind::Px && l.value >= 0)
-            {
-                cs.border.width = l.value;
-                any = true;
-            }
-            else if (ParseColor(tok, c))
-            {
-                cs.border.color = c;
-                any = true;
-            }
-            else
-            {
-                // a style keyword (solid/dashed/dotted/...) — turn on
-                cs.border.style = BorderStyle::Solid;
-                any = true;
-            }
-        }
-        if (any && cs.border.style == BorderStyle::None && cs.border.width > 0)
-        {
-            cs.border.style = BorderStyle::Solid;
-        }
+        ApplyBorderShorthandTo(cs.border, val);
+        cs.borderTop = cs.border;
+        cs.borderRight = cs.border;
+        cs.borderBottom = cs.border;
+        cs.borderLeft = cs.border;
+        cs.hasPerEdgeBorder = true;
         return;
+    }
+    // Per-edge border properties: border-{top,right,bottom,left}[-(width|color|style)]
+    {
+        auto matchPrefix = [](const char* s, const char* pre, u32 preLen) -> bool
+        {
+            for (u32 i = 0; i < preLen; ++i)
+            {
+                if (s[i] != pre[i])
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (matchPrefix(prop, "border-top", 10))
+        {
+            ApplyBorderEdgeProp(cs.borderTop, prop + 10, val);
+            cs.hasPerEdgeBorder = true;
+            return;
+        }
+        if (matchPrefix(prop, "border-right", 12))
+        {
+            ApplyBorderEdgeProp(cs.borderRight, prop + 12, val);
+            cs.hasPerEdgeBorder = true;
+            return;
+        }
+        if (matchPrefix(prop, "border-bottom", 13))
+        {
+            ApplyBorderEdgeProp(cs.borderBottom, prop + 13, val);
+            cs.hasPerEdgeBorder = true;
+            return;
+        }
+        if (matchPrefix(prop, "border-left", 11))
+        {
+            ApplyBorderEdgeProp(cs.borderLeft, prop + 11, val);
+            cs.hasPerEdgeBorder = true;
+            return;
+        }
     }
 }
 

@@ -327,23 +327,20 @@ bool FeFromPointBytesCanonical(Fe& out, const u8 in[32])
 bool FeEquals(const Fe& a, const Fe& b)
 {
     Fe diff{};
+    ScopeWipe wipe_diff{&diff, sizeof(diff)};
     FeSub(diff, a, b);
     u8 bytes[32];
+    ScopeWipe wipe_bytes{bytes, sizeof(bytes)};
     FeToBytes(bytes, diff);
-    u8 acc = 0;
-    for (u32 i = 0; i < 32; ++i)
-        acc |= bytes[i];
-    return acc == 0;
+    return ConstTimeIsZero(bytes, sizeof(bytes));
 }
 
 bool FeIsZero(const Fe& a)
 {
     u8 bytes[32];
+    ScopeWipe wipe_bytes{bytes, sizeof(bytes)};
     FeToBytes(bytes, a);
-    u8 acc = 0;
-    for (u32 i = 0; i < 32; ++i)
-        acc |= bytes[i];
-    return acc == 0;
+    return ConstTimeIsZero(bytes, sizeof(bytes));
 }
 
 // Compute out = z^((p - 5) / 8) = z^(2^252 - 3) mod p.
@@ -530,13 +527,12 @@ bool PointDecode(ExtPoint& out, const u8 enc[32])
     }
 
     u8 x_bytes[32];
+    ScopeWipe wipe_x{x_bytes, sizeof(x_bytes)};
     FeToBytes(x_bytes, x);
-    u8 x_or = 0;
-    for (u32 i = 0; i < 32; ++i)
-        x_or |= x_bytes[i];
+    const bool x_is_zero = ConstTimeIsZero(x_bytes, sizeof(x_bytes));
 
     // RFC 8032 §5.1.3 step 4: if x == 0 and x_0 == 1, decoding MUST fail.
-    if (x_or == 0)
+    if (x_is_zero)
     {
         if (x_sign != 0)
             return false;
@@ -711,7 +707,8 @@ bool Ed25519Verify(const u8 pubkey[kEd25519PublicKeyBytes], const u8* msg, u32 m
 
     // 6. Strict un-cofactored verification equation (RFC 8032 §5.1.7):
     //    [S]B == R + [k]A  <==>  [S]B + [k](-A) == R.
-    const ExtPoint neg_a = PointNeg(A);
+    ExtPoint neg_a = PointNeg(A);
+    ScopeWipe wipe_nega{&neg_a, sizeof(neg_a)};
     ExtPoint lhs{};
     ScopeWipe wipe_lhs{&lhs, sizeof(lhs)};
     DoubleScalarMul(lhs, s_bytes, PointBase(), k_scalar, neg_a);

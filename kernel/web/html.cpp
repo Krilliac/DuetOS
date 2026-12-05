@@ -110,6 +110,45 @@ bool ClosesOpenParagraph(const char* tag)
     return false;
 }
 
+bool IsTableSectionTag(const char* tag)
+{
+    return TagEq(tag, "tbody") || TagEq(tag, "thead") || TagEq(tag, "tfoot");
+}
+
+bool IsTableCellTag(const char* tag)
+{
+    return TagEq(tag, "td") || TagEq(tag, "th");
+}
+
+// Containers whose direct children are governed by HTML5 table foster-parenting:
+// misplaced text or non-table elements inserted while one of these is current
+// are foster-parented immediately before the enclosing <table>.
+bool IsTableStructuralContainer(const char* tag)
+{
+    return TagEq(tag, "table") || IsTableSectionTag(tag) || TagEq(tag, "tr");
+}
+
+// Tags that are valid table markup (or metadata/template) and therefore are
+// NOT foster-parented when encountered inside a table structural container.
+bool IsAllowedInTableStructure(const char* tag)
+{
+    return TagEq(tag, "caption") || TagEq(tag, "colgroup") || TagEq(tag, "col") || IsTableSectionTag(tag) ||
+           TagEq(tag, "tr") || IsTableCellTag(tag) || TagEq(tag, "script") || TagEq(tag, "style") ||
+           TagEq(tag, "template");
+}
+
+bool IsAllWhitespace(const char* s, u32 len)
+{
+    for (u32 i = 0; i < len; ++i)
+    {
+        if (!IsSpace(s[i]))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---- tree builder state ----
 
 struct Builder
@@ -120,10 +159,20 @@ struct Builder
     static constexpr u32 kMaxDepth = 256;
     Node* stack[kMaxDepth] = {};
     u32 depth;
+    u32 minPopDepth; // Floor index that end-tags / implicit closes cannot pop past.
 
-    explicit Builder(Arena& a) : arena(a), document(nullptr), depth(0) {}
+    explicit Builder(Arena& a) : arena(a), document(nullptr), depth(0), minPopDepth(1) {}
 
     Node* Current() { return stack[depth - 1]; }
+
+    static Node* InsertionParent(Node* n)
+    {
+        if (n != nullptr && n->kind == NodeKind::Element && TagEq(n->tag, "template") && n->templateContent != nullptr)
+        {
+            return n->templateContent;
+        }
+        return n;
+    }
 
     void Push(Node* n)
     {
@@ -133,11 +182,10 @@ struct Builder
         }
     }
 
-    // Append node as a child of the current open element.
-    void Append(Node* n)
+    static void AppendTo(Node* parent, Node* n)
     {
-        Node* parent = Current();
         n->parent = parent;
+        n->nextSibling = nullptr;
         if (parent->lastChild == nullptr)
         {
             parent->firstChild = n;
@@ -150,18 +198,118 @@ struct Builder
         }
     }
 
+    static void InsertBefore(Node* parent, Node* n, Node* ref)
+    {
+        if (ref == nullptr || parent->firstChild == nullptr)
+        {
+            AppendTo(parent, n);
+            return;
+        }
+        n->parent = parent;
+        if (parent->firstChild == ref)
+        {
+            n->nextSibling = ref;
+            parent->firstChild = n;
+            return;
+        }
+        Node* prev = parent->firstChild;
+        while (prev != nullptr && prev->nextSibling != ref)
+        {
+            prev = prev->nextSibling;
+        }
+        if (prev != nullptr)
+        {
+            n->nextSibling = ref;
+            prev->nextSibling = n;
+        }
+        else
+        {
+            AppendTo(parent, n);
+        }
+    }
+
+    // Return true if the current insertion target is a table structural
+    // container (<table>, <tbody>, <thead>, <tfoot>, <tr>) where HTML5
+    // foster-parenting applies to misplaced content.
+    bool InTableFosterContext() const
+    {
+        if (depth == 0)
+        {
+            return false;
+        }
+        const Node* cur = stack[depth - 1];
+        return cur != nullptr && cur->kind == NodeKind::Element && IsTableStructuralContainer(cur->tag);
+    }
+
+    // Locate the innermost open <table> on the stack within the current
+    // <template> scope, or nullptr if none is open.
+    Node* FindInnermostTable(u32* outIndex = nullptr) const
+    {
+        for (u32 i = depth; i > 0; --i)
+        {
+            Node* n = stack[i - 1];
+            if (n->kind == NodeKind::Element && TagEq(n->tag, "template"))
+            {
+                break; // Do not cross a <template> boundary.
+            }
+            if (n->kind == NodeKind::Element && TagEq(n->tag, "table"))
+            {
+                if (outIndex != nullptr)
+                {
+                    *outIndex = i - 1;
+                }
+                return n;
+            }
+        }
+        return nullptr;
+    }
+
+    // Append node as a child of the current open element (or its inert
+    // templateContent fragment when inside <template>).
+    void Append(Node* n) { AppendTo(InsertionParent(Current()), n); }
+
+    // HTML5 foster-parenting (§13.2.6.1): insert `n` immediately before the
+    // innermost open <table> in that table's parent. If the table has no
+    // parent, fall back to the element below it on the stack (or Current()).
+    void FosterParent(Node* n)
+    {
+        u32 tableIdx = 0;
+        Node* table = FindInnermostTable(&tableIdx);
+        if (table != nullptr)
+        {
+            if (table->parent != nullptr)
+            {
+                InsertBefore(table->parent, n, table);
+                return;
+            }
+            if (tableIdx > 0)
+            {
+                AppendTo(InsertionParent(stack[tableIdx - 1]), n);
+                return;
+            }
+        }
+        Append(n);
+    }
+
     // Pop the open-element stack until (and including) the element
     // whose tag matches `tag`. If no such element is open, do nothing
-    // (stray end-tag recovery). Never pops the Document.
+    // (stray end-tag recovery). Never pops below `minPopDepth` or across a
+    // `<template>` scoping boundary (unless closing `<template>` itself).
     void PopUntilTag(const char* tag)
     {
+        const bool closingTemplate = TagEq(tag, "template");
         u32 found = 0;
-        for (u32 i = depth; i > 1; --i)
+        for (u32 i = depth; i > minPopDepth; --i)
         {
-            if (TagEq(stack[i - 1]->tag, tag))
+            const Node* n = stack[i - 1];
+            if (n->kind == NodeKind::Element && TagEq(n->tag, tag))
             {
                 found = i;
                 break;
+            }
+            if (!closingTemplate && n->kind == NodeKind::Element && TagEq(n->tag, "template"))
+            {
+                break; // Never pop past an enclosing <template> boundary.
             }
         }
         if (found != 0)
@@ -173,7 +321,38 @@ struct Builder
     // Pop a single open element by tag if it is the current top.
     void PopIfCurrent(const char* tag)
     {
-        if (depth > 1 && TagEq(Current()->tag, tag))
+        if (depth > minPopDepth && Current()->kind == NodeKind::Element && TagEq(Current()->tag, tag))
+        {
+            --depth;
+        }
+    }
+
+    // Pop open table elements down to (but not including) the nearest enclosing
+    // `stopTag1`/`stopTag2`/`table`/`template` boundary.
+    void CloseOpenTableCells()
+    {
+        while (depth > minPopDepth)
+        {
+            const Node* cur = Current();
+            if (cur->kind == NodeKind::Element && IsTableCellTag(cur->tag))
+            {
+                --depth;
+                continue;
+            }
+            break;
+        }
+    }
+
+    void CloseOpenTableRow()
+    {
+        CloseOpenTableCells();
+        PopIfCurrent("tr");
+    }
+
+    void CloseOpenTableSection()
+    {
+        CloseOpenTableRow();
+        if (depth > minPopDepth && Current()->kind == NodeKind::Element && IsTableSectionTag(Current()->tag))
         {
             --depth;
         }
@@ -257,7 +436,14 @@ void EmitText(Builder& b, const char* start, const char* end)
     }
     t->kind = NodeKind::Text;
     t->text = buf;
-    b.Append(t);
+    if (b.InTableFosterContext() && !IsAllWhitespace(buf, w))
+    {
+        b.FosterParent(t);
+    }
+    else
+    {
+        b.Append(t);
+    }
 }
 
 // Parse attributes from inside a start tag. `p` points just past the
@@ -494,6 +680,29 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
         {
             b.PopIfCurrent("p");
         }
+        if (IsTableSectionTag(tag))
+        {
+            b.CloseOpenTableSection();
+        }
+        else if (TagEq(tag, "tr"))
+        {
+            b.CloseOpenTableRow();
+        }
+        else if (IsTableCellTag(tag))
+        {
+            b.CloseOpenTableCells();
+            if (b.Current()->kind == NodeKind::Element &&
+                (TagEq(b.Current()->tag, "table") || IsTableSectionTag(b.Current()->tag)))
+            {
+                // Implicit <tr> for bare <td>/<th> directly inside <table>/<tbody>/<thead>/<tfoot>.
+                b.PushSynthetic("tr");
+            }
+        }
+        else if (TagEq(tag, "table") && b.InTableFosterContext())
+        {
+            // A nested <table> directly inside a table structural container closes the open table.
+            b.PopUntilTag("table");
+        }
 
         Node* el = arena.AllocNode();
         if (el == nullptr)
@@ -517,7 +726,26 @@ void RunTreeBuilder(Builder& b, const char* html, u32 len)
             ++afterTag; // consume '>'
         }
 
-        b.Append(el);
+        if (b.InTableFosterContext() && !IsAllowedInTableStructure(tag))
+        {
+            b.FosterParent(el);
+        }
+        else
+        {
+            b.Append(el);
+        }
+
+        if (TagEq(tag, "template"))
+        {
+            Node* frag = arena.AllocNode();
+            if (frag != nullptr)
+            {
+                frag->kind = NodeKind::DocumentFragment;
+                frag->tag = nullptr;
+                frag->parent = nullptr;
+                el->templateContent = frag;
+            }
+        }
 
         bool isVoid = IsVoidElement(tag);
         if (isVoid || selfClose)
@@ -682,6 +910,7 @@ Node* ParseHtmlFragment(const char* html, u32 len, Arena& arena, const char* con
     // so the fragment's natural children nest under the right ancestor.
     // `harvest` is the element whose direct children ARE the fragment.
     Node* harvest = SeedFragmentContext(b, contextTag);
+    b.minPopDepth = b.depth;
 
     RunTreeBuilder(b, html, len);
 

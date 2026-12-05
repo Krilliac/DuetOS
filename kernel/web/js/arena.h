@@ -75,6 +75,7 @@ class Arena
     u64 Used() const { return m_used; }
     u64 Capacity() const { return m_cap; }
     bool OutOfMemory() const { return m_oom; }
+    const u8* Base() const { return m_base; }
 
   private:
     u8* m_base;
