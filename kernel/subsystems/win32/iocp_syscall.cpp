@@ -232,36 +232,41 @@ i64 SysIocpRemove(u64 handle, u64 user_key, u64 user_apc, u64 user_iosb, u64 tim
     return 1;
 }
 
-i64 SysIocpClose(u64 handle)
+bool CloseIocpHandleForProcess(core::Process* proc, u64 handle)
 {
-    core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
-        return -1;
+        return false;
     }
     const ipc::Handle ipc_h = Win32HandleToIpc(handle);
     if (ipc_h == ipc::kHandleInvalid)
     {
-        KLOG_ONCE_WARN_V("subsystems/win32/iocp", "SysIocpClose handle out of range", handle);
-        return -1;
+        KLOG_ONCE_WARN_V("subsystems/win32/iocp", "CloseIocpHandleForProcess handle out of range", handle);
+        return false;
     }
     auto detached = ipc::HandleTableDetach(proc->kobj_handles, ipc_h, ipc::KObjectType::Iocp, ipc::kHandleRightDestroy);
     if (!detached.has_value())
     {
-        return -1;
+        return false;
     }
     ipc::KObject* obj = detached.value();
     auto* port = reinterpret_cast<ipc::IocpPort*>(obj);
-    // Flip `closed` + broadcast BEFORE dropping the table reference:
-    // a consumer parked inside IocpWait holds its own lookup ref, so
-    // the destroy callback (which also calls IocpClose) would never
-    // fire while it sleeps — the explicit close is what wakes it.
-    // GAP: this closes the port on the FIRST CloseHandle even if a
-    // duplicated handle still exists — revisit if a workload
-    // duplicates IOCP handles.
-    ipc::IocpClose(port);
+    // Flip `closed` + broadcast ONLY when the last live handle-table reference
+    // has been detached (`handle_count == 0`): duplicated handles keep the port
+    // open until every alias closes, while a consumer parked inside `IocpWait`
+    // only holds a transient `LookupPortRef` pin (`refcount > 1`, `handle_count`
+    // unchanged) so closing the last handle still wakes it before destroy runs.
+    if (ipc::KObjectHandleCount(obj) == 0)
+    {
+        ipc::IocpClose(port);
+    }
     ipc::KObjectRelease(obj); // drop the detached table-owned ref
-    return 0;
+    return true;
+}
+
+i64 SysIocpClose(u64 handle)
+{
+    return CloseIocpHandleForProcess(core::CurrentProcess(), handle) ? 0 : -1;
 }
 
 // SYS_IOCP_POST — Win32-shaped PostQueuedCompletionStatus: a

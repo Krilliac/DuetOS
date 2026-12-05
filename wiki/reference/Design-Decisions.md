@@ -15387,3 +15387,44 @@ _2026-08-13_
   recursive OFD mutex deadlock, or executing `fnstsw`/`stmxcsr` when `CR0.EM`/`CR0.TS` is set.
 - **Revisit when:** exFAT adds on-disk upcase-table collation, X.509 adds P-521/Ed448, or
   the browser adds full Public-Suffix-List updates from disk.
+
+### Wave 10: Direct UEFI + KASLR (T5-03), Win32 IOCP/FLS/APC, Ownership-Gated ext4 Write + HTree, & IPv6 Dual-Stack / RBAC Persistence (2026-12-05)
+
+- **Decision:** Land four file-disjoint Wave 10 slices closing `T5-03`, Roadmap #38 & #46,
+  6 `// GAP:` markers, and 2 live `FIX_NOTE_GAP`s:
+  1. **Direct UEFI Loader Phase B.2–B.3 + 2 MiB KASLR (`boot/uefi/*`, `boot.S`, `kaslr.{h,cpp}`,
+     `frame_allocator.{h,cpp}`, `boot_bringup.{h,cpp}`, `uefi-smoke.sh`, `tests/host/test_uefi_kaslr.cpp`):**
+     Load `PT_LOAD` segments into a random 2 MiB-aligned 64 MiB-window KASLR slot (`RDRAND`/TSC),
+     capture GOP + ACPI RSDP into versioned `DuetosBootInfo`, build 4-level page tables + synthesized
+     Multiboot2 tags, call retry-safe `ExitBootServices`, enter `entry_uefi`, update `KaslrGetKernelSlide()`,
+     and pass end-to-end OVMF verification in `tools/test/uefi-smoke.sh`.
+  2. **Win32 IOCP Handle Ref-Counting, FLS Callbacks & User-APC / `NtTestAlert` (`kobject.{h,cpp}`,
+     `handle_table.cpp`, `iocp_syscall.{h,cpp}`, `file_syscall.cpp`, `fiber_syscall.{h,cpp}`,
+     `apc_syscall.{h,cpp}`, `translate.cpp`, `sched.{h,cpp}`, `kernel32*`, `kernel32_32*`,
+     `ntdll_facades.c`, `tests/host/test_win32_iocp_fls_apc.cpp`):**
+     Separate `KObject::handle_count` from transient lookup pins so `IocpClose` fires only on the
+     last handle close; invoke `PFLS_CALLBACK_FUNCTION` in ring 3 on `FlsFree`, `DeleteFiber`,
+     `ConvertFiberToThread`, and `ExitThread`; retire `NtDoTestAlert` `FIX_NOTE_GAP`; and deliver
+     32-bit `QueueUserAPC` + alertable `WaitForSingleObjectEx` / `SleepEx` (`WAIT_IO_COMPLETION`).
+  3. **ext4 HTree Completion + Ownership-Gated Scoped Write (`ext4.{h,cpp}`, `ext4_bounds.h`,
+     `ext4_rust/*`, `mount.cpp`, `ext4_selftest.cpp`, `tests/host/test_ext4_write_htree.cpp`):**
+     Verify/fix collision-chain descent in `FindInHtreeDir` with Rust `duetos_ext4_parse_dx_*` decoders,
+     enforce strict DuetOS-ownership/journal-free gating (`ErrorCode::PermissionDenied` with zero writes
+     on foreign media), and implement rollback-safe `Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`, and
+     `Ext4TruncateFile`.
+  4. **IPv6 Dual-Stack Sockets, RBAC Persistence & Wave 9 Polish (`stack.h`, `ipv6.cpp`, `socket.{h,cpp}`,
+     `syscall.cpp`, `syscall_socket.cpp`, `rbac.{h,cpp}`, `exfat.{h,cpp}`, `http.cpp`, `msg_queues.cpp`,
+     `linux/syscall.cpp`, `tests/host/test_ipv6_rbac_wave10.cpp`):**
+     Add bounded IPv6 extension-header validation (Hop-by-Hop, DestOpts, RH0/Segments-Left rejection,
+     Fragment drop), real `AF_INET6` sockets across Win32 & Linux (`::1` loopback, `::ffff:a.b.c.d`,
+     wire IPv6 UDP), sealed `/system/secrets/rbac.duet` boot persistence retiring `RbacInit` `FIX_NOTE_GAP`,
+     and Wave 9 polish (`GrowChain` `out_first_added`, root snapshot refresh on error, safe-ASCII exFAT
+     paths, HTTP mid-trailer EOF `BadChunk`, and `mq_notify` generation + `execve` clear).
+- **Why:** Completes the remaining software-implementable imported-TODO row (`T5-03`), upgrades
+  Win32 concurrency/fiber compatibility, adds safe DuetOS-owned ext4 writes, unlocks dual-stack
+  IPv6 sockets, and makes RBAC policies persistent across boots.
+- **Rules out:** Mutating foreign/journaled ext4 volumes, firing `IocpClose` while duplicate handles
+  remain open, upcalling ring-3 FLS callbacks inside ring-0 spinlocks, or accepting RH0 / mid-trailer
+  truncated HTTP chunks.
+- **Revisit when:** Virtual kernel KASLR relocation tables (`-fPIE`) land for Multiboot2, wire IPv6 TCP
+  demux lands, or TPM NV-sealed wrap keys replace the in-kernel RBAC seal secret.

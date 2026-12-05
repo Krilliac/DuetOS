@@ -871,7 +871,9 @@ HttpError ReadChunkedBody(Reader& r, const HttpRequestSpec& spec, HttpResult* ou
                     {
                         return HttpError::TransportRead;
                     }
-                    return r.eof ? HttpError::None : HttpError::BadChunk;
+                    // RFC 9112 §7.1: EOF before the terminating blank CRLF
+                    // line (tl == 0) is a mid-trailer truncation, never clean.
+                    return HttpError::BadChunk;
                 }
                 if (tl == 0)
                 {
@@ -1543,6 +1545,31 @@ void HttpSelfTest()
             return;
         }
         EmitPass("chunked-trailers");
+    }
+
+    // --- Test 9: mid-trailer EOF before terminating blank CRLF -> BadChunk. ---
+    {
+        const char* resp = "HTTP/1.1 200 OK\r\n"
+                           "Transfer-Encoding: chunked\r\n"
+                           "\r\n"
+                           "4\r\nData\r\n"
+                           "0\r\n"
+                           "ETag: \"v42\"\r\n"; // missing terminating blank CRLF
+        CannedTransport ct{resp, static_cast<u32>(StrLen(resp)), 0};
+        HttpTransport t{CannedRead, CannedWrite, &ct};
+
+        HttpRequestSpec spec;
+        CopyStr(spec.host, sizeof(spec.host), "example.com");
+        spec.body_buf = body_buf;
+        spec.body_cap = sizeof(body_buf);
+
+        HttpResult res;
+        if (HttpRequest(spec, &t, &res) || res.error != HttpError::BadChunk)
+        {
+            EmitFail("chunked-trailer-eof");
+            return;
+        }
+        EmitPass("chunked-trailer-eof");
     }
 
     EmitPass("all");

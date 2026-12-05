@@ -68,6 +68,7 @@ inline constexpr u32 kSocketDgramPayloadCap = 1500; // standard MTU
 
 inline constexpr u16 kSocketDomainUnix = 1;
 inline constexpr u16 kSocketDomainInet = 2;
+inline constexpr u16 kSocketDomainInet6 = 10;
 inline constexpr u32 kSocketTypeStream = 1;
 inline constexpr u32 kSocketTypeDgram = 2;
 inline constexpr u32 kSocketUnixPathCap = 108;
@@ -78,9 +79,12 @@ void SocketRegisterPollWakeCallback(SocketPollWakeFn fn);
 struct SocketDgram
 {
     Ipv4Address src_ip;
+    Ipv6Address src_ip6;
     u16 src_port;
     u16 src_unix_path_len;
     u32 len;
+    bool is_ipv6;
+    u8 _pad_dgram[3];
     char src_unix_path[kSocketUnixPathCap];
     u8 payload[kSocketDgramPayloadCap];
 };
@@ -92,7 +96,7 @@ struct Socket
     u8 _pad0[2];
     u32 refs;        // dup() bumps; close() drops
     u32 pins;        // transient operation pins; never exposed to userland
-    u16 family;      // AF_INET or AF_UNIX
+    u16 family;      // AF_INET, AF_INET6, or AF_UNIX
     u16 type;        // SOCK_DGRAM or SOCK_STREAM
     u32 iface_index; // selected interface slot (new sockets default to slot 0)
     // Owning userland PID, stamped by the SYS_SOCKET_OP handler on
@@ -110,6 +114,11 @@ struct Socket
     u16 peer_port;
     Ipv4Address local_ip;
     Ipv4Address peer_ip;
+    Ipv6Address local_ip6;
+    Ipv6Address peer_ip6;
+    bool is_ipv6;
+    bool ipv6_v6only;
+    u8 _pad_v6[2];
 
     // AF_UNIX endpoint state (supports both filesystem paths and abstract
     // namespace paths starting with NUL via explicit unix_path_len).
@@ -243,6 +252,44 @@ bool SocketGetTcpNodelay(u32 idx);
 i32 SocketConsumeError(u32 idx);
 void SocketSetBufSizes(u32 idx, bool is_send, u32 bytes);
 u32 SocketGetBufSizes(u32 idx, bool is_send);
+void SocketSetIpv6V6Only(u32 idx, bool enable);
+bool SocketGetIpv6V6Only(u32 idx);
+
+/// Bind an AF_INET6 socket to a 128-bit local address and port. Supports
+/// dual-stack wildcard (`::`), IPv6 loopback (`::1`), link-local/unicast, and
+/// IPv4-mapped (`::ffff:a.b.c.d` when `!ipv6_v6only`).
+bool SocketBindV6(u32 idx, const Ipv6Address& local_ip6, u16 local_port);
+
+/// Connect an AF_INET6 socket to a 128-bit peer address and port. Supports
+/// UDP peer binding, `::1` stream loopback short-circuit, and dual-stack
+/// IPv4-mapped `::ffff:a.b.c.d` (when `!ipv6_v6only`).
+bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port);
+
+/// Accept on an AF_INET6 listening socket (blocking / nonblocking). Reports
+/// the peer's 128-bit IPv6 address (or `::ffff:a.b.c.d` for an IPv4 peer on a
+/// dual-stack listener).
+i32 SocketAcceptV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* out_peer_port);
+i32 SocketAcceptNonblockingV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* out_peer_port);
+
+/// SOCK_DGRAM send on an AF_INET6 socket. Routes `::1` via IPv6 loopback
+/// short-circuit, `::ffff:a.b.c.d` (when `!ipv6_v6only`) via dual-stack IPv4,
+/// and native IPv6 destinations via `Ipv6SendUdp` on a bound interface.
+i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* data, u32 len);
+
+/// SOCK_DGRAM recv on an AF_INET6 socket. Populates `*out_src_ip6` (mapping
+/// IPv4 senders to `::ffff:a.b.c.d` on dual-stack sockets) and `*out_src_port`.
+i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
+                        bool nonblocking);
+
+/// Get local / peer IPv6 endpoints for an AF_INET6 (or dual-stack) socket.
+void SocketGetSockNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port);
+void SocketGetPeerNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port);
+
+/// L4 RX hook — IPv6 UDP datagram dispatch called from `net/ipv6.cpp`.
+/// Matches only sockets bound to `dst_ip6` or wildcard `::` so `[::1]`-bound
+/// services cannot receive external wire datagrams.
+bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6Address& dst_ip6, u16 src_port,
+                         u16 dst_port, const void* payload, u64 len);
 
 /// Bind the socket to a local port. UDP: claims the port in the
 /// shared port table. TCP: records the port + ip; the TCB is built

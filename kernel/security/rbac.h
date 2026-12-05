@@ -115,11 +115,14 @@ RoleId RbacFindRole(const char* name);
 /// Read-only view of a role. Returns false on invalid id.
 bool RbacGetRole(RoleId id, Role* out);
 
-/// Register a new role. Returns the assigned RoleId, or
-/// kRbacRoleInvalid if the table is full, the name duplicates an
-/// existing entry, or the name is empty / over-long. Caller-side
-/// admin gating is enforced by the shell command, not here.
+/// Register a new role (persists to the sealed store once initialized).
+/// Returns the assigned RoleId, or kRbacRoleInvalid if the table is full,
+/// the name duplicates an existing entry, or the name is empty / over-long.
+/// Caller-side admin gating is enforced by the shell command, not here.
 RoleId RbacRegisterRole(const char* name, const RolePolicy& policy);
+
+/// Alias for RbacRegisterRole.
+RoleId RbacAddRole(const char* name, const RolePolicy& policy);
 
 /// Add a user to a role. Returns false if the user or role doesn't
 /// exist, or if the membership table is full.
@@ -199,7 +202,42 @@ bool RbacImportSnapshot(const char* password, const u8* in, u32 in_len);
 
 /// Boot self-test for the RBAC snapshot round-trip: exports the
 /// seeded role table + memberships, mutates one row, imports back,
-/// verifies the mutation was reverted. Panics on regression.
+/// verifies the mutation was reverted, and verifies sealed persistence
+/// survives a simulated reboot (`RbacInit` reload). Panics on regression.
 void RbacSnapshotSelfTest();
+
+// ---------------------------------------------------------------------
+// Sealed boot-persistence store (/system/secrets/rbac.duet).
+// ---------------------------------------------------------------------
+
+inline constexpr const char* kRbacPersistedPath = "/system/secrets/rbac.duet";
+
+struct RbacPersistenceBackend
+{
+    bool (*read)(const char* path, u8* out, u32 cap, u32* out_len, void* ctx);
+    bool (*write)(const char* path, const u8* data, u32 len, void* ctx);
+    const char* (*seal_key)(void* ctx);
+    void* ctx;
+};
+
+/// Install (or reset with nullptr) a custom persistence backend for the
+/// sealed RBAC snapshot store.
+void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend);
+
+/// Seal and write the live role + membership tables to the active
+/// persistence backend. Returns true on success.
+bool RbacSavePersisted();
+
+/// Explicit sync alias for `RbacSavePersisted()`.
+bool RbacSyncPersisted();
+
+/// Read, authenticate, and atomically import the persisted sealed RBAC
+/// snapshot. Returns false (leaving live tables untouched) if absent,
+/// tampered, or malformed.
+bool RbacLoadPersisted();
+
+/// Clear the built-in persisted sealed store (test helper for simulating a
+/// clean first boot).
+void RbacClearPersistedForTest();
 
 } // namespace duetos::security

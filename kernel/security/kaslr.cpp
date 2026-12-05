@@ -29,6 +29,7 @@ constexpr u64 kSlideMaxSlots = 512;                 // 1 GiB total range
 
 bool g_initialized = false;
 u64 g_candidate_slide = 0;
+u64 g_applied_slide = 0;
 
 // Per-boot 64-bit pointer-obfuscation mask. Derived from a fresh
 // RandomU64() draw (independent of the candidate-slide draw so a
@@ -88,13 +89,18 @@ void KaslrInit()
     // KaslrGetKernelSlide() to return g_candidate_slide.
 }
 
+void KaslrSetAppliedSlide(u64 slide)
+{
+    if ((slide & (kSlideAlignment - 1)) != 0 || slide >= kSlideAlignment * kSlideMaxSlots)
+    {
+        return;
+    }
+    g_applied_slide = slide;
+}
+
 u64 KaslrGetKernelSlide()
 {
-    // Until the slide-application stub lands, the actual applied
-    // slide is 0. Callers that decode kernel addresses can rely
-    // on this being correct, so flipping the slide on later is
-    // a one-line change in this TU plus the boot-stub change.
-    return 0;
+    return g_applied_slide;
 }
 
 u64 KaslrGetCandidateSlide()
@@ -139,6 +145,12 @@ void KaslrSelfTest()
     if (g_candidate_slide >= kSlideAlignment * kSlideMaxSlots)
     {
         KLOG_WARN_V("security/kaslr", "candidate slide exceeds slot range", g_candidate_slide);
+        return;
+    }
+    // Applied slide (0 on Multiboot2, slid on UEFI) must obey the same bounds.
+    if ((g_applied_slide & (kSlideAlignment - 1)) != 0 || g_applied_slide >= kSlideAlignment * kSlideMaxSlots)
+    {
+        KLOG_WARN_V("security/kaslr", "applied slide failed alignment/range check", g_applied_slide);
         return;
     }
     // Pointer mask must be non-zero post-init — if it ever lands

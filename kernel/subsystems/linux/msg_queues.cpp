@@ -95,7 +95,8 @@ struct PosixMsg
 };
 
 // Per-queue POSIX mq_notify(2) registration (at most one active registration
-// per queue, owned by a specific (owner_pid, owner_mqd) descriptor).
+// per queue, owned by a specific (owner_pid, owner_mqd, owner_fd_generation)
+// descriptor incarnation).
 struct PosixMqNotifyReg
 {
     bool registered;
@@ -103,6 +104,8 @@ struct PosixMqNotifyReg
     u32 sigev_notify; // SIGEV_SIGNAL (0), SIGEV_NONE (1), SIGEV_THREAD (2)
     i32 sigev_signo;
     u32 owner_mqd;
+    u32 owner_fd_generation;
+    u32 _pad2;
     u64 owner_pid;
 };
 
@@ -1110,7 +1113,18 @@ i64 DoMqTimedsend(u64 mqdes, u64 user_msg, u64 msg_len, u64 prio, u64 user_timeo
                 {
                     core::ScopedProcessRuntimeAccess target_runtime(target.Get());
                     if (target_runtime && sched::SchedProcessAlive(target->pid))
-                        (void)LinuxSignalDeliver(target.Get(), static_cast<u32>(fire_notify.sigev_signo));
+                    {
+                        core::LinuxFdAcquired owner_fd{};
+                        bool gen_matches = false;
+                        if (core::LinuxFdAcquire(target.Get(), fire_notify.owner_mqd, 13, &owner_fd))
+                        {
+                            gen_matches = (owner_fd.snapshot.first_cluster == idx &&
+                                           owner_fd.snapshot.generation == fire_notify.owner_fd_generation);
+                            core::LinuxFdAcquiredRelease(&owner_fd);
+                        }
+                        if (gen_matches)
+                            (void)LinuxSignalDeliver(target.Get(), static_cast<u32>(fire_notify.sigev_signo));
+                    }
                 }
             }
             return 0;
@@ -1277,7 +1291,8 @@ i64 DoMqNotify(u64 mqdes, u64 user_notification)
             sync::SpinLockRelease(g_posix_lock, lock_flags);
             return kEBADF;
         }
-        if (q.notify.registered && q.notify.owner_pid == p->pid)
+        if (q.notify.registered && q.notify.owner_pid == p->pid && q.notify.owner_mqd == static_cast<u32>(mqdes) &&
+            q.notify.owner_fd_generation == acquired.snapshot.generation)
             q.notify = PosixMqNotifyReg{};
         sync::SpinLockRelease(g_posix_lock, lock_flags);
         return 0;
@@ -1314,6 +1329,7 @@ i64 DoMqNotify(u64 mqdes, u64 user_notification)
     q.notify.sigev_notify = static_cast<u32>(sev.sigev_notify);
     q.notify.sigev_signo = sev.sigev_signo;
     q.notify.owner_mqd = static_cast<u32>(mqdes);
+    q.notify.owner_fd_generation = acquired.snapshot.generation;
     q.notify.owner_pid = p->pid;
     sync::SpinLockRelease(g_posix_lock, lock_flags);
     return 0;

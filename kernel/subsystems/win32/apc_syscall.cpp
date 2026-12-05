@@ -46,14 +46,15 @@ inline ::duetos::sync::SpinLock& ApcLockFor(const core::Process* proc)
 }
 
 // Win32 GetCurrentThread pseudo-handle (-2) and "no thread"
-// sentinels collapse to "self".
+// sentinels collapse to "self" (both 64-bit sign-extended and
+// 32-bit zero-extended PE32 forms).
 bool TidIsSelfSentinel(u64 tid)
 {
     if (tid == 0)
         return true;
-    if (tid == static_cast<u64>(-1))
+    if (tid == static_cast<u64>(-1) || tid == 0xFFFFFFFFULL)
         return true;
-    if (tid == static_cast<u64>(-2))
+    if (tid == static_cast<u64>(-2) || tid == 0xFFFFFFFEULL)
         return true;
     return false;
 }
@@ -221,6 +222,27 @@ void DoDrainUserApc(arch::TrapFrame* frame)
 
     // Empty queue.
     frame->rax = 0;
+}
+
+bool HasPendingUserApcForCurrentTask()
+{
+    using ::duetos::core::Process;
+
+    Process* caller = ::duetos::core::CurrentProcess();
+    if (caller == nullptr)
+    {
+        return false;
+    }
+    const u64 self_tid = ::duetos::sched::CurrentTaskId();
+    ::duetos::sync::SpinLockGuard guard(ApcLockFor(caller));
+    for (u32 i = 0; i < Process::kApcSlotCap; ++i)
+    {
+        if (caller->apc_slots[i].in_use != 0 && caller->apc_slots[i].target_tid == self_tid)
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace duetos::subsystems::win32

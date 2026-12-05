@@ -217,7 +217,7 @@ named export is real. Page-level limits:
 | `imm32` | 31 | `userland/libs/imm32/` |
 | `iphlpapi_32` | 4 | `userland/libs/iphlpapi_32/` |
 | `iphlpapi` | 56 | `userland/libs/iphlpapi/` |
-| `kernel32_32` | 236 | `userland/libs/kernel32_32/` |
+| `kernel32_32` | 238 | `userland/libs/kernel32_32/` |
 | `kernel32` | 618 | `userland/libs/kernel32/` |
 | `kernelbase` | 0 | `userland/libs/kernelbase/` |
 | `mmdevapi` | 3 | `userland/libs/mmdevapi/` |

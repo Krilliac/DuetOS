@@ -13,12 +13,11 @@ namespace duetos::drivers::storage
 namespace
 {
 
-// Capacity picked to hold every plausible v0 consumer: one RAM
-// self-test device + one device per NVMe namespace (typically
-// 1) + one device per AHCI SATA port (up to 32) + headroom.
-// Flat array, no dynamic resize — bumping is cheap if real
-// hardware ever exceeds this.
-constexpr u32 kMaxDevices = 16;
+// Capacity picked to hold every plausible v0 consumer: real NVMe /
+// AHCI disks + partitions plus the suite of in-memory self-test RAM
+// volumes across fat32/exfat/ext4/ntfs. Flat array, no dynamic resize —
+// bumping is cheap if real hardware or test suites exceed this.
+constexpr u32 kMaxDevices = 32;
 
 struct Registered
 {
@@ -272,8 +271,8 @@ namespace
 
 // Write-guard rule storage. Fixed-capacity array; linear scan
 // on every write is fine because rule-count is tiny (the health
-// subsystem arms LBA 0 + LBA 1 per device = ≤32 rules on a
-// 16-device system).
+// subsystem arms LBA 0 + LBA 1 per device = <=64 rules on a
+// 32-device system).
 struct WriteRule
 {
     u32 handle; // kBlockHandleInvalid = match every device
@@ -283,7 +282,7 @@ struct WriteRule
     bool valid;
 };
 
-constexpr u64 kMaxWriteRules = 32;
+constexpr u64 kMaxWriteRules = 64;
 constinit WriteRule g_write_rules[kMaxWriteRules] = {};
 constinit u64 g_write_rule_count = 0;
 constinit WriteGuardMode g_write_guard_mode = WriteGuardMode::Off;

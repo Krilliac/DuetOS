@@ -13,6 +13,7 @@
 
 #include "arch/x86_64/serial.h"
 #include "proc/process.h"
+#include "sched/sched.h"
 
 namespace duetos::subsystems::win32
 {
@@ -84,9 +85,9 @@ void ApcSelfTest()
 
     constexpr u64 kTidA = 1234;
     constexpr u64 kTidB = 5678;
-    constexpr u64 kPfnA = 0x4000'1000;
+    constexpr u64 kPfnA = 0x40001000;
     constexpr u64 kDataA = 0xDEADBEEF;
-    constexpr u64 kPfnB = 0x4000'2000;
+    constexpr u64 kPfnB = 0x40002000;
     constexpr u64 kDataB = 0xCAFEBABE;
 
     // 1. Empty-queue drain returns nothing.
@@ -158,8 +159,8 @@ void ApcSelfTest()
     //    confirm the drain path round-trips all three. This covers
     //    NtQueueApcThread's three-arg shape that QueueUserAPC's
     //    single-ulData wrapper does not.
-    constexpr u64 kArg1 = 0x1111'2222'3333'4444ull;
-    constexpr u64 kArg2 = 0x5555'6666'7777'8888ull;
+    constexpr u64 kArg1 = 0x1111222233334444ull;
+    constexpr u64 kArg2 = 0x5555666677778888ull;
     if (!EnqueueDirect(&p, kTidA, kPfnA, kDataA, kArg1, kArg2))
     {
         arch::SerialWrite("[selftest:apc] FAIL enqueue 3-arg\n");
@@ -179,7 +180,37 @@ void ApcSelfTest()
         return;
     }
 
-    arch::SerialWrite("[selftest:apc] ok; queue+drain+isolation+capacity+sa1sa2\n");
+    // 6. Per-task alert flag (NtAlertThread / NtTestAlert): starts clear,
+    //    SchedTaskSetAlerted(self) sets it, SchedTaskTestAndClearAlert
+    //    consumes it once, and an unknown TID is rejected.
+    const u64 self_tid = ::duetos::sched::CurrentTaskId();
+    if (::duetos::sched::SchedTaskTestAndClearAlert())
+    {
+        arch::SerialWrite("[selftest:apc] FAIL alert flag initially set\n");
+        return;
+    }
+    if (!::duetos::sched::SchedTaskSetAlerted(self_tid))
+    {
+        arch::SerialWrite("[selftest:apc] FAIL SchedTaskSetAlerted(self)\n");
+        return;
+    }
+    if (!::duetos::sched::SchedTaskTestAndClearAlert())
+    {
+        arch::SerialWrite("[selftest:apc] FAIL SchedTaskTestAndClearAlert missed set flag\n");
+        return;
+    }
+    if (::duetos::sched::SchedTaskTestAndClearAlert())
+    {
+        arch::SerialWrite("[selftest:apc] FAIL SchedTaskTestAndClearAlert did not clear flag\n");
+        return;
+    }
+    if (::duetos::sched::SchedTaskSetAlerted(0xDEADBEEFCAFEBABEULL))
+    {
+        arch::SerialWrite("[selftest:apc] FAIL SchedTaskSetAlerted accepted missing TID\n");
+        return;
+    }
+
+    arch::SerialWrite("[selftest:apc] ok; queue+drain+isolation+capacity+sa1sa2+alert\n");
 }
 
 } // namespace duetos::subsystems::win32

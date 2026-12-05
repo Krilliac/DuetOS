@@ -519,6 +519,15 @@ struct Task
     u32 fiber_count;  // how many fibers have been created (incl. slot 0)
     u32 active_fiber; // index into fibers[] of the currently running fiber
                       // kFiberNone = not a fiber (no ConvertThreadToFiber yet)
+    // Plain-thread FLS fallback storage (used when active_fiber == kFiberNone).
+    // Kept separate from win32_tls_slot_value so FLS callbacks never alias TLS.
+    u64 fls_fallback_values[kFlsCap];
+    u64 fls_fallback_generation[kFlsCap];
+
+    // Per-task Win32 alert flag set by NtAlertThread and consumed by
+    // NtTestAlert. Mutated under g_sched_lock.
+    bool alerted;
+    u8 _alert_pad[7];
 
     // Lockdep held-class stack, parked here across ContextSwitch.
     // A sleeping mutex is held across switches; a single global
@@ -5565,6 +5574,224 @@ u64* CurrentTaskActiveFiberFlsGenerations()
     return self->fibers[self->active_fiber].fls_generation;
 }
 
+u64* CurrentTaskFlsFallbackValues()
+{
+    Task* self = CurrentTask();
+    return (self != nullptr) ? self->fls_fallback_values : nullptr;
+}
+
+u64* CurrentTaskFlsFallbackGenerations()
+{
+    Task* self = CurrentTask();
+    return (self != nullptr) ? self->fls_fallback_generation : nullptr;
+}
+
+u64 CurrentTaskFlsSlotGet(u32 slot, u64 generation)
+{
+    if (slot >= kFlsCap)
+    {
+        return 0;
+    }
+    Task* self = CurrentTask();
+    if (self == nullptr)
+    {
+        return 0;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    if (self->active_fiber != Task::kFiberNone && self->active_fiber < Task::kFiberCap &&
+        self->fibers[self->active_fiber].in_use)
+    {
+        const auto& f = self->fibers[self->active_fiber];
+        return (f.fls_generation[slot] == generation) ? f.fls_values[slot] : 0;
+    }
+    return (self->fls_fallback_generation[slot] == generation) ? self->fls_fallback_values[slot] : 0;
+}
+
+void CurrentTaskFlsSlotSet(u32 slot, u64 generation, u64 value)
+{
+    if (slot >= kFlsCap)
+    {
+        return;
+    }
+    Task* self = CurrentTask();
+    if (self == nullptr)
+    {
+        return;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    if (self->active_fiber != Task::kFiberNone && self->active_fiber < Task::kFiberCap &&
+        self->fibers[self->active_fiber].in_use)
+    {
+        auto& f = self->fibers[self->active_fiber];
+        f.fls_values[slot] = value;
+        f.fls_generation[slot] = generation;
+    }
+    else
+    {
+        self->fls_fallback_values[slot] = value;
+        self->fls_fallback_generation[slot] = generation;
+    }
+}
+
+u32 SchedDrainFlsSlotForProcess(const core::Process* process, u32 slot, u64 generation, u64 callback_va,
+                                FlsDrainEntry* out, u32 max_out)
+{
+    if (!cpu::BspInstalled() || process == nullptr || slot >= kFlsCap)
+    {
+        return 0;
+    }
+    const bool collecting = (out != nullptr && callback_va != 0);
+    u32 count = 0;
+    sync::SpinLockGuard guard(g_sched_lock);
+    for (Task* task = g_all_tasks_head; task != nullptr; task = task->all_next)
+    {
+        if (task->process != process || task->state == TaskState::Dead)
+        {
+            continue;
+        }
+        // Drain plain-thread fallback slot if it matches this generation.
+        // When collecting into a bounded buffer, stop once `count == max_out`
+        // WITHOUT zeroing remaining slots so looping callers never drop callbacks.
+        if (task->fls_fallback_generation[slot] == generation)
+        {
+            const u64 val = task->fls_fallback_values[slot];
+            if (val != 0 && collecting)
+            {
+                if (count >= max_out)
+                {
+                    return count;
+                }
+                out[count++] = FlsDrainEntry{callback_va, val};
+            }
+            task->fls_fallback_values[slot] = 0;
+            task->fls_fallback_generation[slot] = 0;
+        }
+        // Drain every live fiber slot on this task.
+        for (u32 f = 0; f < Task::kFiberCap; ++f)
+        {
+            auto& fiber = task->fibers[f];
+            if (!fiber.in_use || fiber.fls_generation[slot] != generation)
+            {
+                continue;
+            }
+            const u64 val = fiber.fls_values[slot];
+            if (val != 0 && collecting)
+            {
+                if (count >= max_out)
+                {
+                    return count;
+                }
+                out[count++] = FlsDrainEntry{callback_va, val};
+            }
+            fiber.fls_values[slot] = 0;
+            fiber.fls_generation[slot] = 0;
+        }
+    }
+    return count;
+}
+
+u32 SchedDrainCurrentTaskFls(u32 fiber_selector, u32 in_use_mask, const u64 generations[kFlsCap],
+                             const u64 callbacks[kFlsCap], FlsDrainEntry* out, u32 max_out)
+{
+    Task* self = CurrentTask();
+    if (self == nullptr || generations == nullptr || callbacks == nullptr)
+    {
+        return 0;
+    }
+
+    auto drain_array = [&](u64 vals[kFlsCap], u64 gens[kFlsCap], u32& count) -> bool
+    {
+        for (u32 s = 0; s < kFlsCap; ++s)
+        {
+            if ((in_use_mask & (1u << s)) == 0)
+            {
+                continue;
+            }
+            if (gens[s] != generations[s])
+            {
+                continue;
+            }
+            const u64 val = vals[s];
+            if (val != 0 && callbacks[s] != 0 && out != nullptr)
+            {
+                if (count >= max_out)
+                {
+                    return false;
+                }
+                out[count++] = FlsDrainEntry{callbacks[s], val};
+            }
+            vals[s] = 0;
+            gens[s] = 0;
+        }
+        return true;
+    };
+
+    u32 count = 0;
+    sync::SpinLockGuard guard(g_sched_lock);
+    if (fiber_selector == kFiberDrainThread)
+    {
+        if (!drain_array(self->fls_fallback_values, self->fls_fallback_generation, count))
+        {
+            return count;
+        }
+        for (u32 f = 0; f < Task::kFiberCap; ++f)
+        {
+            if (self->fibers[f].in_use &&
+                !drain_array(self->fibers[f].fls_values, self->fibers[f].fls_generation, count))
+            {
+                return count;
+            }
+        }
+    }
+    else if (fiber_selector == kFiberDrainActive)
+    {
+        if (self->active_fiber != Task::kFiberNone && self->active_fiber < Task::kFiberCap &&
+            self->fibers[self->active_fiber].in_use)
+        {
+            (void)drain_array(self->fibers[self->active_fiber].fls_values,
+                              self->fibers[self->active_fiber].fls_generation, count);
+        }
+    }
+    else if (fiber_selector < Task::kFiberCap)
+    {
+        if (self->fibers[fiber_selector].in_use)
+        {
+            (void)drain_array(self->fibers[fiber_selector].fls_values, self->fibers[fiber_selector].fls_generation,
+                              count);
+        }
+    }
+    return count;
+}
+
+bool SchedTaskSetAlerted(u64 tid)
+{
+    if (!cpu::BspInstalled())
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    Task* hit = FindTaskByTidLocked(tid);
+    if (hit == nullptr || hit->state == TaskState::Dead)
+    {
+        return false;
+    }
+    hit->alerted = true;
+    return true;
+}
+
+bool SchedTaskTestAndClearAlert()
+{
+    Task* self = CurrentTask();
+    if (self == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard guard(g_sched_lock);
+    const bool was_alerted = self->alerted;
+    self->alerted = false;
+    return was_alerted;
+}
+
 u64 CurrentTaskFiberData()
 {
     Task* self = CurrentTask();
@@ -5611,20 +5838,25 @@ u64 CurrentTaskFiberConvert(u64 fiber_data)
     {
         return 0;
     }
-    auto& f = self->fibers[slot];
-    f.in_use = true;
-    f.fiber_data = fiber_data;
-    f.stack_base_va = 0; // uses thread's own stack
-    f.stack_pages = 0;
-    // A slot freed by DeleteFiber keeps its old FLS values, so zero
-    // them explicitly rather than trusting the Task-allocation memset.
-    for (u32 i = 0; i < 32; ++i)
+    // Transfer any plain-thread FLS fallback values into the converted fiber
+    // under g_sched_lock so concurrent FlsFree sees each value at most once.
     {
-        f.fls_values[i] = 0;
-        f.fls_generation[i] = 0;
+        sync::SpinLockGuard guard(g_sched_lock);
+        auto& f = self->fibers[slot];
+        f.in_use = true;
+        f.fiber_data = fiber_data;
+        f.stack_base_va = 0; // uses thread's own stack
+        f.stack_pages = 0;
+        for (u32 i = 0; i < kFlsCap; ++i)
+        {
+            f.fls_values[i] = self->fls_fallback_values[i];
+            f.fls_generation[i] = self->fls_fallback_generation[i];
+            self->fls_fallback_values[i] = 0;
+            self->fls_fallback_generation[i] = 0;
+        }
+        self->fiber_count++;
+        self->active_fiber = slot;
     }
-    self->fiber_count++;
-    self->active_fiber = slot;
     return static_cast<u64>(slot + 1); // fiber "address" = slot + 1
 }
 
@@ -5764,7 +5996,12 @@ bool CurrentTaskFiberDelete(u32 slot, u64* out_stack_base, u64* out_stack_pages)
     {
         return false;
     }
+    sync::SpinLockGuard guard(g_sched_lock);
     auto& f = self->fibers[slot];
+    if (!f.in_use)
+    {
+        return false;
+    }
     if (out_stack_base != nullptr)
     {
         *out_stack_base = f.stack_base_va;
@@ -5772,6 +6009,11 @@ bool CurrentTaskFiberDelete(u32 slot, u64* out_stack_base, u64* out_stack_pages)
     if (out_stack_pages != nullptr)
     {
         *out_stack_pages = f.stack_pages;
+    }
+    for (u32 i = 0; i < kFlsCap; ++i)
+    {
+        f.fls_values[i] = 0;
+        f.fls_generation[i] = 0;
     }
     f.in_use = false;
     f.stack_base_va = 0;
@@ -5796,6 +6038,7 @@ bool CurrentTaskFiberRevert()
     // Free ONLY the running fiber's slot. Other CreateFiber'd fibers
     // stay valid until DeleteFiber, exactly as on Win32; the thread
     // keeps executing on whatever stack it is on now as a plain thread.
+    sync::SpinLockGuard guard(g_sched_lock);
     auto& f = self->fibers[self->active_fiber];
     if (f.in_use && self->fiber_count > 0)
     {
@@ -5805,7 +6048,7 @@ bool CurrentTaskFiberRevert()
     f.r8 = f.r9 = f.r10 = f.r11 = f.r12 = f.r13 = f.r14 = f.r15 = 0;
     f.rip = f.rsp = f.rflags = 0;
     f.fiber_data = 0;
-    for (u32 i = 0; i < 32; ++i)
+    for (u32 i = 0; i < kFlsCap; ++i)
     {
         f.fls_values[i] = 0;
         f.fls_generation[i] = 0;
@@ -5815,7 +6058,7 @@ bool CurrentTaskFiberRevert()
     f.stack_pages = 0;
     f.in_use = false;
     // Not a fiber any more: CurrentTaskIsFiber() reads false, FLS falls
-    // back to TLS, and a later ConvertThreadToFiber succeeds again.
+    // back to plain-thread storage, and a later ConvertThreadToFiber succeeds again.
     self->active_fiber = Task::kFiberNone;
     return true;
 }

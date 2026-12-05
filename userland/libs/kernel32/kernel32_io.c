@@ -481,6 +481,7 @@ typedef struct
     DuetosIocpEntry ring[DUETOS_IOCP_RING];
     int head, tail;
     int in_use;
+    int refs;
 } DuetosIocp;
 
 #define DUETOS_IOCP_MAX 4
@@ -549,6 +550,7 @@ __declspec(dllexport) HANDLE CreateIoCompletionPort(HANDLE fileHandle, HANDLE ex
                 g_iocp[i].head = 0;
                 g_iocp[i].tail = 0;
                 g_iocp[i].in_use = 1;
+                g_iocp[i].refs = 1;
                 iocp = (HANDLE)(unsigned long long)(0x8000 + i);
                 break;
             }
@@ -1594,6 +1596,16 @@ __declspec(dllexport) BOOL DuplicateHandle(HANDLE src_proc, HANDLE src, HANDLE d
                 return 0;
             }
             g_filemappings[slot].handle_refs += 1;
+        }
+        else if (src_raw >= 0x8000ULL && src_raw < 0x8000ULL + DUETOS_IOCP_MAX)
+        {
+            int slot = (int)(src_raw - 0x8000ULL);
+            if (!g_iocp[slot].in_use)
+            {
+                SetLastError(ERROR_INVALID_HANDLE);
+                return 0;
+            }
+            g_iocp[slot].refs += 1;
         }
         else if (kernel32_is_file_handle(src_raw))
         {
@@ -2877,6 +2889,33 @@ static int kernel32_try_close_local(HANDLE h, BOOL* out_ok)
         if (g_filemappings[slot].handle_refs > 0)
             g_filemappings[slot].handle_refs -= 1;
         dfm_maybe_release(slot);
+        *out_ok = 1;
+        return 1;
+    }
+    if (handle_v >= 0x8000ULL && handle_v < 0x8000ULL + DUETOS_IOCP_MAX)
+    {
+        int slot = (int)(handle_v - 0x8000ULL);
+        if (!g_iocp[slot].in_use)
+        {
+            SetLastError(ERROR_INVALID_HANDLE);
+            *out_ok = 0;
+            return 1;
+        }
+        if (g_iocp[slot].refs > 1)
+        {
+            g_iocp[slot].refs -= 1;
+            *out_ok = 1;
+            return 1;
+        }
+        g_iocp[slot].refs = 0;
+        g_iocp[slot].head = 0;
+        g_iocp[slot].tail = 0;
+        g_iocp[slot].in_use = 0;
+        for (int i = 0; i < DUETOS_IOCP_BINDING_SLOTS; ++i)
+        {
+            if (g_iocp_bindings[i].in_use && g_iocp_bindings[i].iocp_handle == h)
+                g_iocp_bindings[i].in_use = 0;
+        }
         *out_ok = 1;
         return 1;
     }

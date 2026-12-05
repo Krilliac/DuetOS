@@ -912,6 +912,15 @@ void ExfatSelfTest()
             Fail("subdir-neg-foreign");
             return;
         }
+        // Safe-ASCII path validation: reject non-ASCII (>= 0x80) and illegal
+        // FAT/exFAT filename chars `"*/:<>?\\|"`.
+        const char non_ascii[] = {'/', 'S', 'U', 'B', '1', '/', static_cast<char>(0xC3), static_cast<char>(0xA9), '\0'};
+        if (ExfatMkdir(v, "/SUB1/BAD:DIR") || ExfatCreateAtPath(v, "/SUB1/BAD*NAME.TXT", "x", 1) != -1 ||
+            ExfatCreateAtPath(v, "/SUB1/BAD?NAME.TXT", "x", 1) != -1 || ExfatCreateAtPath(v, non_ascii, "x", 1) != -1)
+        {
+            Fail("subdir-neg-charset");
+            return;
+        }
     }
 
     SerialWrite("[exfat-selftest] PASS (synthetic volume: "

@@ -108,8 +108,13 @@ __declspec(dllexport) NTSTATUS NtQueueApcThreadEx(HANDLE ThreadHandle, HANDLE Re
 
 __declspec(dllexport) NTSTATUS NtAlertThread(HANDLE ThreadHandle)
 {
-    (void)ThreadHandle;
-    return (NTSTATUS)0xC0000002;
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)56) /* SYS_NT_INVOKE */, "D"((long long)0x0070) /* NtAlertThread */,
+                       "S"((long long)(unsigned long long)ThreadHandle)
+                     : "memory");
+    return (NTSTATUS)rv;
 }
 
 __declspec(dllexport) NTSTATUS NtCallbackReturn(void* OutputBuffer, ULONG OutputLength, NTSTATUS Status)
@@ -420,8 +425,44 @@ __declspec(dllexport) NTSTATUS NtFlushInstructionCache(HANDLE ProcessHandle, voi
 
 __declspec(dllexport) NTSTATUS NtTestAlert(void)
 {
-    /* No APC / alert engine — always returns NO_ALERT (a success
-     * status meaning "nothing pending"). */
+    /* Drain and execute every queued user-mode APC for this thread via
+     * SYS_DRAIN_USER_APC (188), then consume any pending kernel alert flag
+     * via SYS_NT_INVOKE(NtTestAlert). Returns STATUS_USER_APC (0x000000C0)
+     * if any APC executed, STATUS_ALERTED (0x00000101) if an alert flag was
+     * set with no APCs, else NTSTATUS_SUCCESS (0x00000000). */
+    unsigned int fired = 0;
+    for (;;)
+    {
+        unsigned long long pfn_raw = 0;
+        unsigned long long data = 0;
+        unsigned long long arg1 = 0;
+        unsigned long long arg2 = 0;
+        register long long r10 __asm__("r10") = (long long)&arg2;
+        long long rv;
+        __asm__ volatile("int $0x80"
+                         : "=a"(rv)
+                         : "a"((long long)188) /* SYS_DRAIN_USER_APC */, "D"((long long)&pfn_raw),
+                           "S"((long long)&data), "d"((long long)&arg1), "r"(r10)
+                         : "memory");
+        if (rv != 1)
+            break;
+        typedef void (*PIO_APC_ROUTINE)(unsigned long long, unsigned long long, unsigned long long);
+        PIO_APC_ROUTINE pfn3 = (PIO_APC_ROUTINE)(void*)pfn_raw;
+        if (pfn3 != (PIO_APC_ROUTINE)0)
+        {
+            pfn3(data, arg1, arg2);
+            ++fired;
+        }
+    }
+    long long alert_rv = 0;
+    __asm__ volatile("int $0x80"
+                     : "=a"(alert_rv)
+                     : "a"((long long)56) /* SYS_NT_INVOKE */, "D"((long long)0x01D3) /* NtTestAlert */
+                     : "memory");
+    if (fired > 0)
+        return (NTSTATUS)0x000000C0; /* STATUS_USER_APC */
+    if ((NTSTATUS)alert_rv == (NTSTATUS)0x00000101)
+        return (NTSTATUS)0x00000101; /* STATUS_ALERTED */
     return NTSTATUS_SUCCESS;
 }
 

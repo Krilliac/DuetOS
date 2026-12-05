@@ -52,10 +52,10 @@ subsystem on its way to the desktop. Headline capabilities:
   52 imports across 6 DLLs, SEH + TLS + resources) load and exit cleanly.
 - **Win32 windowing**: `windowed_hello` paints with GDI primitives, dispatches
   `WM_PAINT` / `WM_TIMER` through a user-registered WndProc, exits cleanly.
-- **Storage / FS**: NVMe + GPT + FAT32 + ext4 read paths.
-- **Net**: e1000 wired NIC + USB CDC-ECM + USB RNDIS reach Google over real DNS + TCP.
+- **Storage / FS**: NVMe + GPT + FAT32 + scoped NTFS/exFAT/ext4 writes (foreign NTFS/ext4 strictly read-only).
+- **Net**: e1000 wired NIC + USB CDC-ECM + USB RNDIS reach Google over real DNS + TCP; dual-stack IPv6 sockets + extension headers.
 - **Render**: virtio-gpu 2D scanout cycle as the kernel framebuffer.
-- **Security**: SMEP / SMAP / NX / W^X / KASLR / CFI all on.
+- **Security**: SMEP / SMAP / NX / W^X / UEFI 2 MiB KASLR / CFI all on.
 
 See [Getting Started](getting-started/Getting-Started.md) for build + run
 instructions and [History](getting-started/History.md) for how the system
@@ -84,18 +84,18 @@ DuetOS is licensed under the terms in [`LICENSE`](../LICENSE).
 <!-- AUTO:stats -->
 | Metric | Count |
 |--------|-------|
-| Header files | 751 |
+| Header files | 752 |
 | Source files | 1155 |
 | Syscalls (numbered) | 231 |
 | Capability bits | 13 |
 | Kernel drivers | 15 |
 | Userland DLLs | 93 |
-| DLL exports (approx) | 5410 |
-| Test files | 276 |
+| DLL exports (approx) | 5412 |
+| Test files | 280 |
 | STUB markers | 91 |
-| GAP markers | 232 |
+| GAP markers | 224 |
 | Wiki pages | 137 |
-| *Last synced* | *2026-12-05 01:02* |
+| *Last synced* | *2026-12-05 03:17* |
 <!-- /AUTO:stats -->
 
 _Run `docs/sync-wiki.sh sync` to refresh this block from the live tree._

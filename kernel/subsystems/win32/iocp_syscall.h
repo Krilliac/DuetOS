@@ -15,8 +15,20 @@
 
 #include "util/types.h"
 
+namespace duetos::core
+{
+struct Process;
+}
+
 namespace duetos::subsystems::win32
 {
+
+/// Detach a Win32 IOCP handle from `proc->kobj_handles`, close the underlying
+/// `ipc::IocpPort` (waking parked `IocpWait` consumers) ONLY when the last live
+/// handle-table reference has been detached (`KObjectHandleCount == 0`), and
+/// drop the detached table reference. Shared by `SysIocpClose` and
+/// `DoFileClose` so both close paths honour duplicated-handle ref-counting.
+bool CloseIocpHandleForProcess(core::Process* proc, u64 handle);
 
 i64 SysIocpCreate();
 i64 SysIocpSet(u64 handle, u64 completion_key, u64 apc_context, u64 status, u64 information);

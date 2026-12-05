@@ -41,8 +41,10 @@
 #include "sched/sched.h"
 #include "subsystems/linux/linux_syscall_table_generated.h"
 #include "subsystems/linux/syscall.h"
+#include "subsystems/win32/apc_syscall.h"
 #include "subsystems/win32/heap.h"
 #include "subsystems/win32/nt_syscall_table_generated.h"
+#include "sync/spinlock.h"
 
 namespace duetos::subsystems::translation
 {
@@ -59,6 +61,8 @@ namespace
 //   STATUS_ACCESS_DENIED        (0xC0000022) — cap denied
 //   STATUS_UNSUCCESSFUL         (0xC0000001) — catch-all failure
 constexpr i64 kStatusSuccess = 0;
+constexpr i64 kStatusUserApc = 0x000000C0ll;
+constexpr i64 kStatusAlerted = 0x00000101ll;
 constexpr i64 kStatusNotImplemented = static_cast<i64>(0xC0000002ll);
 constexpr i64 kStatusInvalidHandle = static_cast<i64>(0xC0000008ll);
 constexpr i64 kStatusInvalidParam = static_cast<i64>(0xC000000Dll);
@@ -411,6 +415,7 @@ enum : u64
     kNtSetDefaultLocale = 0x019D,
     kNtSetDefaultUILanguage = 0x019E,
     kNtFlushInstructionCache = 0x00F1,
+    kNtAlertThread = 0x0070,
     kNtTestAlert = 0x01D3,
 };
 
@@ -694,14 +699,58 @@ i64 NtDoFlushInstructionCache(arch::TrapFrame* /*f*/)
     return kStatusSuccess;
 }
 
-// NtTestAlert(): drain a pending alert. v0 has no alertable-wait
-// state machine, so there's nothing to drain — STATUS_SUCCESS
-// matches the "no alert was pending" Windows behaviour.
-// GAP: alertable waits not wired — once they land this should
-// consume the alert flag and run any queued user-APC.
+// NtAlertThread(HANDLE ThreadHandle): mark the target same-process thread's
+// per-task `alerted` flag so its next NtTestAlert observes STATUS_ALERTED.
+i64 NtDoAlertThread(arch::TrapFrame* f)
+{
+    core::Process* caller = core::CurrentProcess();
+    if (caller == nullptr)
+        return kStatusInvalidHandle;
+
+    const u64 handle = f->rsi;
+    u64 target_tid = 0;
+    if (handle == 0 || handle == static_cast<u64>(-1) || handle == static_cast<u64>(-2) || handle == 0xFFFFFFFFULL ||
+        handle == 0xFFFFFFFEULL)
+    {
+        target_tid = sched::CurrentTaskId();
+    }
+    else if (handle >= core::Process::kWin32ThreadBase &&
+             handle < core::Process::kWin32ThreadBase + core::Process::kWin32ThreadCap)
+    {
+        const u64 slot = handle - core::Process::kWin32ThreadBase;
+        const sync::IrqFlags flags = sync::SpinLockAcquire(caller->win32_thread_lock);
+        const auto& h = caller->win32_threads[slot];
+        if (h.in_use && !h.creating && !h.exited)
+            target_tid = h.tid;
+        sync::SpinLockRelease(caller->win32_thread_lock, flags);
+        if (target_tid == 0)
+            return kStatusInvalidHandle;
+    }
+    else if (sched::SchedTaskBelongsToProcessByTid(handle, caller))
+    {
+        target_tid = handle;
+    }
+    else
+    {
+        return kStatusInvalidHandle;
+    }
+
+    return sched::SchedTaskSetAlerted(target_tid) ? kStatusSuccess : kStatusInvalidHandle;
+}
+
+// NtTestAlert(): consume the calling task's per-task alert flag and check
+// whether any user-mode APC is pending in its process queue. Returns:
+//   STATUS_ALERTED  (0x00000101) — the thread's alert flag was set (now cleared)
+//   STATUS_USER_APC (0x000000C0) — at least one user APC is queued for this task
+//   STATUS_SUCCESS  (0x00000000) — neither alert nor user APC pending
 i64 NtDoTestAlert(arch::TrapFrame* /*f*/)
 {
-    FIX_NOTE_GAP("subsystems/translation/translate.cpp:NtDoTestAlert", "drain alert flag + run queued user-APC");
+    const bool was_alerted = sched::SchedTaskTestAndClearAlert();
+    const bool has_pending_apc = win32::HasPendingUserApcForCurrentTask();
+    if (was_alerted)
+        return kStatusAlerted;
+    if (has_pending_apc)
+        return kStatusUserApc;
     return kStatusSuccess;
 }
 
@@ -843,8 +892,12 @@ Result NtTranslateToLinux(arch::TrapFrame* frame)
         LogNtTranslation(nt_nr, "synthetic:icache-coherent-x86");
         r = {true, NtDoFlushInstructionCache(frame)};
         break;
+    case kNtAlertThread:
+        LogNtTranslation(nt_nr, "native:alert-thread");
+        r = {true, NtDoAlertThread(frame)};
+        break;
     case kNtTestAlert:
-        LogNtTranslation(nt_nr, "synthetic:no-alert-pending");
+        LogNtTranslation(nt_nr, "native:test-alert");
         r = {true, NtDoTestAlert(frame)};
         break;
     case kNtTerminateThread:

@@ -89,6 +89,7 @@ void KObjectInit(KObject* obj, KObjectType type, KObjectDestroyFn destroy)
     }
     obj->type = type;
     obj->refcount = 1;
+    obj->handle_count = 0;
     obj->destroy = destroy;
 }
 
@@ -185,6 +186,50 @@ u32 KObjectRefcount(const KObject* obj)
     return obj->refcount;
 }
 
+#if !defined(DUETOS_HOST_TEST)
+void KObjectAcquireHandle(KObject* obj)
+{
+    if (obj == nullptr)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::IPC, "ipc/kobject", "KObjectAcquireHandle refused null object");
+        return;
+    }
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_kobject_lock);
+    const bool ok = util::RefcountIncSaturating(&obj->handle_count);
+    sync::SpinLockRelease(g_kobject_lock, flags);
+    if (!ok)
+    {
+        KLOG_WARN_A(::duetos::core::LogArea::IPC, "ipc/kobject", "KObjectAcquireHandle saturated handle_count");
+    }
+}
+
+u32 KObjectReleaseHandle(KObject* obj)
+{
+    if (obj == nullptr)
+    {
+        return 0;
+    }
+    sync::SpinLockGuard guard(g_kobject_lock);
+    if (obj->handle_count == 0)
+    {
+        core::DebugPanicOrWarn("ipc/kobject", "KObjectReleaseHandle underflow");
+        return 0;
+    }
+    --obj->handle_count;
+    return obj->handle_count;
+}
+
+u32 KObjectHandleCount(const KObject* obj)
+{
+    if (obj == nullptr)
+    {
+        return 0;
+    }
+    sync::SpinLockGuard guard(g_kobject_lock);
+    return obj->handle_count;
+}
+#endif
+
 namespace
 {
 
@@ -222,6 +267,24 @@ void KObjectSelfTest()
     if (KObjectRefcount(&t.base) != 1)
     {
         PanicKObj("Refcount accessor disagrees with init");
+    }
+    if (KObjectHandleCount(&t.base) != 0)
+    {
+        PanicKObj("HandleCount != 0 after Init");
+    }
+    KObjectAcquireHandle(&t.base);
+    KObjectAcquireHandle(&t.base);
+    if (KObjectHandleCount(&t.base) != 2)
+    {
+        PanicKObj("HandleCount != 2 after two AcquireHandle calls");
+    }
+    if (KObjectReleaseHandle(&t.base) != 1 || KObjectHandleCount(&t.base) != 1)
+    {
+        PanicKObj("HandleCount != 1 after first ReleaseHandle");
+    }
+    if (KObjectReleaseHandle(&t.base) != 0 || KObjectHandleCount(&t.base) != 0)
+    {
+        PanicKObj("HandleCount != 0 after second ReleaseHandle");
     }
 
     if (!KObjectAcquire(&t.base) || !KObjectAcquire(&t.base))

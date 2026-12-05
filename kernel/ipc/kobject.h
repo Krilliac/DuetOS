@@ -3,6 +3,10 @@
 #include "util/result.h"
 #include "util/types.h"
 
+#if defined(DUETOS_HOST_TEST)
+#include <atomic>
+#endif
+
 /*
  * DuetOS — kernel object base type, v0 (plan A3).
  *
@@ -88,6 +92,10 @@ struct KObject
 {
     KObjectType type;
     u32 refcount;
+    /// Number of live `HandleTable` slots referencing this object, tracked
+    /// separately from `refcount` (which also includes transient lookup pins
+    /// such as `HandleTableLookupRef` while a consumer is parked in a wait).
+    u32 handle_count = 0;
     KObjectDestroyFn destroy;
 };
 
@@ -114,6 +122,50 @@ void KObjectRelease(KObject* obj);
 /// SMP. The runtime checker / shell `ipc list` (future) read this
 /// for "live handle count" reporting.
 u32 KObjectRefcount(const KObject* obj);
+
+/// Increment the live handle-table count for `obj`. Called by `HandleTable`
+/// when a live slot adopts `obj`; excludes transient lookup pins.
+/// Decrement returns the remaining live handle count after decrementing.
+/// Read returns the current live handle-table count (0 for nullptr).
+#if defined(DUETOS_HOST_TEST)
+inline void KObjectAcquireHandle(KObject* obj)
+{
+    if (obj == nullptr)
+        return;
+    auto ref = std::atomic_ref<u32>(obj->handle_count);
+    u32 cur = ref.load(std::memory_order_acquire);
+    while (cur != static_cast<u32>(-1))
+    {
+        if (ref.compare_exchange_weak(cur, cur + 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+            return;
+    }
+}
+
+inline u32 KObjectReleaseHandle(KObject* obj)
+{
+    if (obj == nullptr)
+        return 0;
+    auto ref = std::atomic_ref<u32>(obj->handle_count);
+    u32 cur = ref.load(std::memory_order_acquire);
+    while (cur > 0)
+    {
+        if (ref.compare_exchange_weak(cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_acquire))
+            return cur - 1u;
+    }
+    return 0;
+}
+
+inline u32 KObjectHandleCount(const KObject* obj)
+{
+    if (obj == nullptr)
+        return 0;
+    return std::atomic_ref<u32>(const_cast<KObject*>(obj)->handle_count).load(std::memory_order_acquire);
+}
+#else
+void KObjectAcquireHandle(KObject* obj);
+u32 KObjectReleaseHandle(KObject* obj);
+u32 KObjectHandleCount(const KObject* obj);
+#endif
 
 /// Stable human-readable type name. Returns "?" for out-of-range.
 /// Used by panic dumps + the future `inspect ipc` command.

@@ -161,9 +161,9 @@ constinit u64 g_heal_failure_count = 0;
 
 // Per-block-device disk-image baseline. We hash LBA 0 (MBR /
 // GPT protective MBR) + LBA 1 (GPT primary header) on every
-// block device at init. 16 devices × 2 LBAs = 32 hashes max.
+// block device at init. 32 devices x 2 LBAs = 64 hashes max.
 // A drift on any of them = bootkit write.
-constexpr u64 kMaxBlockDevicesForHealth = 16;
+constexpr u64 kMaxBlockDevicesForHealth = 32;
 constinit u64 g_baseline_disk_hash[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_valid[kMaxBlockDevicesForHealth][2] = {};
 constinit bool g_baseline_disk_attempted[kMaxBlockDevicesForHealth][2] = {};

@@ -27,6 +27,9 @@ namespace
 {
 
 using duetos::fs::ext4_rust::DuetosExt4DirEntry;
+using duetos::fs::ext4_rust::DuetosExt4DxEntry;
+using duetos::fs::ext4_rust::DuetosExt4DxNode;
+using duetos::fs::ext4_rust::DuetosExt4DxRoot;
 using duetos::fs::ext4_rust::DuetosExt4Extent;
 using duetos::fs::ext4_rust::DuetosExt4ExtentHeader;
 using duetos::fs::ext4_rust::DuetosExt4ExtentIndex;
@@ -43,6 +46,18 @@ alignas(16) constinit u8 g_extent_node_scratch[4096] = {};
 alignas(16) constinit u8 g_inode_scratch[4096] = {};
 alignas(16) constinit u8 g_dir_scratch[4096] = {};
 alignas(16) constinit u8 g_dx_scratch[4096] = {};
+
+// Dedicated write-path `.bss` DMA staging buffers (protected by Ext4Guard).
+// Hardware DMA backends require direct-map/static buffers, never stack buffers.
+alignas(16) constinit u8 g_w_block_scratch[4096] = {};
+alignas(16) constinit u8 g_w_dir_undo_scratch[4096] = {};
+alignas(16) constinit u8 g_w_bitmap_scratch[4096] = {};
+alignas(16) constinit u8 g_w_gdt_scratch[4096] = {};
+alignas(16) constinit u8 g_w_inode_scratch[4096] = {};
+alignas(16) constinit u8 g_w_sb_scratch[4096] = {};
+alignas(16) constinit u8 g_w_zero_block[4096] = {};
+constexpr u32 kMaxAllocRollbackBlocks = 256u;
+constinit u64 g_w_alloc_rollback[kMaxAllocRollbackBlocks] = {};
 
 // Driver-wide recursive mutex protecting all module-global scratch buffers
 // (g_scratch, g_block_scratch, g_extent_node_scratch, g_inode_scratch,
@@ -79,8 +94,7 @@ class Ext4Guard
 };
 
 constexpr u32 kRootInodeNumber = 2;
-constexpr u32 kFeatureIncompatExtents = 0x40;
-constexpr u32 kFeatureCompatHasJournal = 0x04;
+constexpr u16 kExtentHeaderMagic = 0xF30Au;
 constexpr u16 kExtentMaxInitializedLen = 32768;
 
 inline u16 LoadLe16(const u8* p)
@@ -91,6 +105,20 @@ inline u16 LoadLe16(const u8* p)
 inline u32 LoadLe32(const u8* p)
 {
     return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
+}
+
+inline void StoreLe16(u8* p, u16 val)
+{
+    p[0] = static_cast<u8>(val & 0xFFu);
+    p[1] = static_cast<u8>((val >> 8) & 0xFFu);
+}
+
+inline void StoreLe32(u8* p, u32 val)
+{
+    p[0] = static_cast<u8>(val & 0xFFu);
+    p[1] = static_cast<u8>((val >> 8) & 0xFFu);
+    p[2] = static_cast<u8>((val >> 16) & 0xFFu);
+    p[3] = static_cast<u8>((val >> 24) & 0xFFu);
 }
 
 inline bool AddOverflowU64(u64 a, u64 b, u64* out)
@@ -247,12 +275,14 @@ u32 ParseDirBlock(const u8* block, u32 block_size, Ext4DirEntry* out_entries, u3
         const u32 consumed = duetos::fs::ext4_rust::duetos_ext4_parse_dirent(block, block_size, off, &rec);
         if (consumed == 0)
             break;
-        if (rec.ok != 0)
+        if (rec.ok != 0 && rec.inode != 0 &&
+            Ext4DirentNameMatchable(block + rec.name_offset, rec.name_len,
+                                    static_cast<u32>(sizeof(out_entries[0].name))))
         {
             Ext4DirEntry& e = out_entries[produced++];
             e.inode = rec.inode;
             e.file_type = rec.file_type;
-            const u32 copy = (rec.name_len < sizeof(e.name) - 1) ? u32(rec.name_len) : u32(sizeof(e.name) - 1);
+            const u32 copy = u32(rec.name_len);
             for (u32 i = 0; i < copy; ++i)
                 e.name[i] = char(block[rec.name_offset + i]);
             e.name[copy] = '\0';
@@ -609,6 +639,9 @@ void ReadGroup0AndRootInode(Volume& v)
     v.blocks_per_group = sb.blocks_per_group;
     v.inodes_per_group = sb.inodes_per_group;
     v.rev_level = sb.rev_level;
+    v.state = sb.state;
+    v.free_blocks_count = sb.free_blocks_count_lo;
+    v.free_inodes_count = sb.free_inodes_count;
     v.feature_compat = sb.feature_compat;
     v.feature_incompat = sb.feature_incompat;
     v.feature_ro_compat = sb.feature_ro_compat;
@@ -617,8 +650,11 @@ void ReadGroup0AndRootInode(Volume& v)
     for (u32 i = 0; i < 4; ++i)
         v.hash_seed[i] = sb.hash_seed[i];
     for (u32 i = 0; i < 16; ++i)
+        v.uuid[i] = sb.uuid[i];
+    for (u32 i = 0; i < 16; ++i)
         v.label[i] = char(sb.volume_name[i]);
     v.label[16] = '\0';
+    v.read_only = true;
 
     const u32 idx = g_volume_count++;
 
@@ -656,6 +692,13 @@ void ReadGroup0AndRootInode(Volume& v)
     arch::SerialWrite("\n");
 
     ReadGroup0AndRootInode(v);
+    v.read_only = !Ext4IsWritable(v);
+    if (!v.read_only)
+    {
+        const u64 total_sectors = drivers::storage::BlockDeviceSectorCount(v.block_handle);
+        if (total_sectors != 0)
+            drivers::storage::BlockOwnedRegionAdd(v.block_handle, 0, total_sectors, "ext4-owned");
+    }
     return idx;
 }
 
@@ -671,6 +714,13 @@ const Volume* Ext4VolumeByIndex(u32 index)
     return &g_volumes[index];
 }
 
+Volume* Ext4VolumeByIndexMutable(u32 index)
+{
+    if (index >= g_volume_count)
+        return nullptr;
+    return &g_volumes[index];
+}
+
 const Volume* Ext4VolumeByHandle(u32 block_handle)
 {
     for (u32 i = 0; i < g_volume_count; ++i)
@@ -679,6 +729,58 @@ const Volume* Ext4VolumeByHandle(u32 block_handle)
             return &g_volumes[i];
     }
     return nullptr;
+}
+
+Volume* Ext4VolumeByHandleMutable(u32 block_handle)
+{
+    for (u32 i = 0; i < g_volume_count; ++i)
+    {
+        if (g_volumes[i].block_handle == block_handle)
+            return &g_volumes[i];
+    }
+    return nullptr;
+}
+
+bool Ext4HasDuetosOwnership(const Volume& v)
+{
+    return Ext4OwnershipMarkerMatches(v.uuid, v.label);
+}
+
+bool Ext4IsWritable(const Volume& v)
+{
+    if (!v.group0_valid || !v.root_inode_valid)
+        return false;
+    if (!drivers::storage::BlockDeviceIsWritable(v.block_handle))
+        return false;
+    if (!Ext4HasDuetosOwnership(v))
+        return false;
+    if (!Ext4WriteFeaturesAllowed(v.feature_compat, v.feature_incompat, v.feature_ro_compat, v.state, v.desc_size))
+        return false;
+    const u32 sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    if (!ValidateExt4BlockGeometry(v.block_size, sector_size, v.inode_size, static_cast<u32>(sizeof(g_block_scratch))))
+        return false;
+    if (v.blocks_per_group == 0u || v.inodes_per_group == 0u ||
+        v.block_count <= static_cast<u64>(v.first_data_block) + 1u)
+        return false;
+    return true;
+}
+
+bool Ext4MarkVolumeDuetosOwned(u8* sb_1024, u32 len, const char* label)
+{
+    if (sb_1024 == nullptr || len < 1024u)
+        return false;
+    if (LoadLe16(sb_1024 + 0x38) != kSuperblockMagic)
+        return false;
+    for (u32 i = 0; i < 8u; ++i)
+        sb_1024[0x68u + i] = kDuetosExt4UuidPrefix[i];
+    if (label != nullptr)
+    {
+        for (u32 i = 0; i < 16u; ++i)
+            sb_1024[0x78u + i] = 0u;
+        for (u32 i = 0; i < 16u && label[i] != '\0'; ++i)
+            sb_1024[0x78u + i] = static_cast<u8>(label[i]);
+    }
+    return true;
 }
 
 namespace
@@ -1232,14 +1334,19 @@ static bool FindDirentInBlock(const u8* block, u32 block_size, const char* name,
 }
 
 // Attempt an htree (`EXT4_INDEX_FL`) `dx_root` / `dx_node` B-tree lookup
-// in directory `dir`. Returns:
+// in directory `dir`. Supports depth 0 (`dx_root`) and depth 1/2 (`dx_node`),
+// Legacy / Half-MD4 / TEA (signed & unsigned) hashes, and collision
+// continuation chains (`hash & 1`) across both leaf blocks and interior
+// `dx_node` sibling boundaries.
+// Returns:
 //   1 = found (`*out` populated)
 //   0 = valid htree confirmed `name` is absent (no linear scan needed)
-//  -1 = malformed / unsupported htree (caller falls back to linear scan)
+//  -1 = malformed / unsupported / capped htree (caller falls back to linear scan)
 static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* name, Ext4DirEntry* out)
 {
+    using namespace duetos::fs::ext4_rust;
     const u32 bs = v.block_size;
-    if (bs < 64 || bs > sizeof(g_dx_scratch) || dir.size_bytes < bs)
+    if (bs < 64u || bs > sizeof(g_dx_scratch) || dir.size_bytes < bs)
         return -1;
 
     // Logical block 0 carries `.` (12 bytes), `..` (rec_len = bs - 12),
@@ -1252,92 +1359,156 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     if (StrEq(name, ".") || StrEq(name, ".."))
         return FindDirentInBlock(g_dx_scratch, bs, name, out) ? 1 : 0;
 
-    // Validate `.` (offset 0, rec_len 12) and `..` (offset 12, rec_len bs - 12).
-    if (LoadLe16(g_dx_scratch + 4) != 12u || LoadLe16(g_dx_scratch + 16) != u16(bs - 12u))
-        return -1;
-
-    // dx_root_info @ +0x18 (8 bytes):
-    //   +0x18 reserved_zero (u32 == 0)
-    //   +0x1C hash_version (u8)
-    //   +0x1D info_length (u8 == 8)
-    //   +0x1E indirect_levels (u8 <= 2)
-    //   +0x1F unused_flags (u8)
-    if (LoadLe32(g_dx_scratch + 0x18) != 0)
-        return -1;
-    const u8 hash_ver = g_dx_scratch[0x1C];
-    const u8 info_len = g_dx_scratch[0x1D];
-    const u8 indirect_levels = g_dx_scratch[0x1E];
-    if (info_len != 8 || indirect_levels > 2)
+    DuetosExt4DxRoot dx_root{};
+    if (!duetos_ext4_parse_dx_root(g_dx_scratch, bs, bs, &dx_root))
         return -1;
 
     u32 target_hash = 0;
-    if (!ComputeExt4DxHash(hash_ver, v.hash_seed, name, &target_hash))
+    if (!ComputeExt4DxHash(dx_root.hash_version, v.hash_seed, name, &target_hash))
         return -1;
 
-    // dx_countlimit + entries start at 0x18 + info_len (0x20 for root,
-    // 0x08 for interior dx_node blocks). Entry 0 holds {limit(u16),
-    // count(u16), block(u32)}; entries 1..count-1 hold {hash(u32), block(u32)}.
-    u32 entries_off = 0x18u + u32(info_len);
-    for (u8 level = 0; level <= indirect_levels; ++level)
+    struct DxFrame
     {
-        if (entries_off + 8u > bs)
-            return -1;
-        const u16 limit = LoadLe16(g_dx_scratch + entries_off + 0);
-        const u16 count = LoadLe16(g_dx_scratch + entries_off + 2);
-        const u32 max_entries = (bs - entries_off) / 8u;
-        if (count == 0 || count > limit || u32(limit) > max_entries)
-            return -1;
+        u32 logical_block;
+        u32 entries_off;
+        u16 count;
+        u16 chosen;
+    };
+    DxFrame frames[3] = {};
+    const u8 indirect_levels = dx_root.indirect_levels; // <= 2 validated by Rust parser
+    frames[0] = DxFrame{0u, dx_root.entries_offset, dx_root.count, 0u};
 
-        // Pick the last entry i in [0, count) whose hash <= target_hash
-        // (entry 0 implicitly covers hash 0).
-        u32 chosen = 0;
-        for (u32 i = 1; i < count; ++i)
+    auto pick_entry = [&](u32 entries_off, u16 count, u16* out_chosen) -> bool
+    {
+        u16 chosen = 0u;
+        for (u16 i = 1u; i < count; ++i)
         {
-            const u32 h = LoadLe32(g_dx_scratch + entries_off + i * 8u);
-            if ((h & ~1u) <= target_hash)
+            DuetosExt4DxEntry ent{};
+            if (!duetos_ext4_parse_dx_entry(g_dx_scratch, bs, entries_off, i, &ent))
+                return false;
+            // Compare raw 32-bit `ent.hash <= target_hash` (WITHOUT masking bit 0).
+            // Because `target_hash` always has bit 0 == 0, any collision-continuation
+            // entry with `ent.hash == (target_hash | 1)` is strictly greater than
+            // `target_hash`, so `chosen` always lands on the FIRST block of a
+            // collision chain and never skips it.
+            if (ent.hash <= target_hash)
                 chosen = i;
             else
                 break;
         }
+        *out_chosen = chosen;
+        return true;
+    };
+
+    // Descend from dx_root (level 0) through interior dx_nodes to leaf parent.
+    u32 loaded_dx_blk = 0u;
+    for (u8 level = 0u; level <= indirect_levels; ++level)
+    {
+        u16 chosen = 0u;
+        if (!pick_entry(frames[level].entries_off, frames[level].count, &chosen))
+            return -1;
+        frames[level].chosen = chosen;
 
         if (level < indirect_levels)
         {
-            const u32 child_blk = LoadLe32(g_dx_scratch + entries_off + chosen * 8u + 4u) & 0x00FFFFFFu;
-            const u64 child_off = u64(child_blk) * u64(bs);
-            if (child_blk == 0 || child_off >= dir.size_bytes)
+            DuetosExt4DxEntry child_ent{};
+            if (!duetos_ext4_parse_dx_entry(g_dx_scratch, bs, frames[level].entries_off, chosen, &child_ent))
+                return -1;
+            const u32 child_blk = child_ent.block;
+            const u64 child_off = static_cast<u64>(child_blk) * static_cast<u64>(bs);
+            if (child_blk == 0u || child_off >= dir.size_bytes)
                 return -1;
             got = 0;
             if (!Ext4ReadFile(v, dir, child_off, g_dx_scratch, bs, &got) || got < bs)
                 return -1;
-            // Interior dx_node starts with fake dirent {inode=0, rec_len=bs}.
-            if (LoadLe32(g_dx_scratch + 0) != 0 || LoadLe16(g_dx_scratch + 4) != u16(bs))
+            loaded_dx_blk = child_blk;
+            DuetosExt4DxNode dx_node{};
+            if (!duetos_ext4_parse_dx_node(g_dx_scratch, bs, bs, &dx_node))
                 return -1;
-            entries_off = 8u;
-            continue;
+            frames[level + 1u] = DxFrame{child_blk, dx_node.entries_offset, dx_node.count, 0u};
         }
+    }
 
-        // Leaf level: scan chosen leaf block and any hash-collision
-        // continuation leaves (where the next dx_entry has hash bit 0 set).
-        constexpr u32 kMaxHtreeLeafProbes = 32;
-        for (u32 probe = 0; probe < kMaxHtreeLeafProbes && chosen + probe < count; ++probe)
+    // Probe the chosen leaf and any hash-collision continuation leaves
+    // (`(next_hash & 1u) != 0`), stepping across interior dx_node boundaries
+    // when a collision spans multiple index nodes.
+    constexpr u32 kMaxHtreeLeafProbes = 32u;
+    for (u32 probe = 0u; probe < kMaxHtreeLeafProbes; ++probe)
+    {
+        const DxFrame& leaf_frame = frames[indirect_levels];
+        if (loaded_dx_blk != leaf_frame.logical_block)
         {
-            if (probe > 0)
-            {
-                const u32 next_h = LoadLe32(g_dx_scratch + entries_off + (chosen + probe) * 8u);
-                if ((next_h & 1u) == 0)
-                    break;
-            }
-            const u32 leaf_blk = LoadLe32(g_dx_scratch + entries_off + (chosen + probe) * 8u + 4u) & 0x00FFFFFFu;
-            const u64 leaf_off = u64(leaf_blk) * u64(bs);
-            if (leaf_blk == 0 || leaf_off >= dir.size_bytes)
+            const u64 frame_off = static_cast<u64>(leaf_frame.logical_block) * static_cast<u64>(bs);
+            got = 0;
+            if (!Ext4ReadFile(v, dir, frame_off, g_dx_scratch, bs, &got) || got < bs)
                 return -1;
-            u64 leaf_got = 0;
-            if (!Ext4ReadFile(v, dir, leaf_off, g_dir_scratch, bs, &leaf_got) || leaf_got == 0)
-                return -1;
-            if (FindDirentInBlock(g_dir_scratch, u32(leaf_got), name, out))
-                return 1;
+            loaded_dx_blk = leaf_frame.logical_block;
         }
-        return 0;
+        DuetosExt4DxEntry leaf_ent{};
+        if (!duetos_ext4_parse_dx_entry(g_dx_scratch, bs, leaf_frame.entries_off, leaf_frame.chosen, &leaf_ent))
+            return -1;
+        const u32 leaf_blk = leaf_ent.block;
+        const u64 leaf_off = static_cast<u64>(leaf_blk) * static_cast<u64>(bs);
+        if (leaf_blk == 0u || leaf_off >= dir.size_bytes)
+            return -1;
+        u64 leaf_got = 0;
+        if (!Ext4ReadFile(v, dir, leaf_off, g_dir_scratch, bs, &leaf_got) || leaf_got == 0u)
+            return -1;
+        if (FindDirentInBlock(g_dir_scratch, static_cast<u32>(leaf_got), name, out))
+            return 1;
+
+        // Advance to next collision-continuation entry, walking up the frame
+        // stack if the current node is exhausted.
+        bool advanced = false;
+        for (i32 lvl = static_cast<i32>(indirect_levels); lvl >= 0; --lvl)
+        {
+            DxFrame& fr = frames[static_cast<u32>(lvl)];
+            if (loaded_dx_blk != fr.logical_block)
+            {
+                const u64 fr_off = static_cast<u64>(fr.logical_block) * static_cast<u64>(bs);
+                got = 0;
+                if (!Ext4ReadFile(v, dir, fr_off, g_dx_scratch, bs, &got) || got < bs)
+                    return -1;
+                loaded_dx_blk = fr.logical_block;
+            }
+            if (static_cast<u32>(fr.chosen) + 1u < static_cast<u32>(fr.count))
+            {
+                const u16 next_idx = static_cast<u16>(fr.chosen + 1u);
+                DuetosExt4DxEntry next_ent{};
+                if (!duetos_ext4_parse_dx_entry(g_dx_scratch, bs, fr.entries_off, next_idx, &next_ent))
+                    return -1;
+                if ((next_ent.hash & 1u) == 0u)
+                    return 0; // No continuation bit: valid htree confirms absence.
+                fr.chosen = next_idx;
+                // Descend to entry 0 of each child dx_node below `lvl`.
+                u32 child_blk = next_ent.block;
+                for (u32 d = static_cast<u32>(lvl); d < static_cast<u32>(indirect_levels); ++d)
+                {
+                    const u64 child_off = static_cast<u64>(child_blk) * static_cast<u64>(bs);
+                    if (child_blk == 0u || child_off >= dir.size_bytes)
+                        return -1;
+                    got = 0;
+                    if (!Ext4ReadFile(v, dir, child_off, g_dx_scratch, bs, &got) || got < bs)
+                        return -1;
+                    loaded_dx_blk = child_blk;
+                    DuetosExt4DxNode dx_node{};
+                    if (!duetos_ext4_parse_dx_node(g_dx_scratch, bs, bs, &dx_node))
+                        return -1;
+                    frames[d + 1u] = DxFrame{child_blk, dx_node.entries_offset, dx_node.count, 0u};
+                    if (d + 1u < static_cast<u32>(indirect_levels))
+                    {
+                        DuetosExt4DxEntry sub_ent{};
+                        if (!duetos_ext4_parse_dx_entry(g_dx_scratch, bs, dx_node.entries_offset, 0u, &sub_ent))
+                            return -1;
+                        child_blk = sub_ent.block;
+                    }
+                }
+                advanced = true;
+                break;
+            }
+        }
+        if (!advanced)
+            return 0;
     }
     return -1;
 }
@@ -1495,6 +1666,1192 @@ static i32 FindInHtreeDir(const Volume& v, const InodeInfo& dir, const char* nam
     }
     out[got] = '\0';
     *out_len = got;
+    return {};
+}
+
+// ============================================================================
+// Ownership-gated scoped ext4 write engine (DuetOS-owned volumes only).
+// ============================================================================
+
+namespace
+{
+
+bool ReadBlockInto(const Volume& v, u64 phys_block, u32 sector_size, u8* dst)
+{
+    u64 lba = 0;
+    if (!BlockToLba(v, phys_block, sector_size, &lba))
+        return false;
+    const u32 count = v.block_size / sector_size;
+    if (count == 0u)
+        return false;
+    return drivers::storage::BlockDeviceRead(v.block_handle, lba, count, dst) >= 0;
+}
+
+bool WriteBlockFrom(const Volume& v, u64 phys_block, u32 sector_size, const u8* src)
+{
+    u64 lba = 0;
+    if (!BlockToLba(v, phys_block, sector_size, &lba))
+        return false;
+    const u32 count = v.block_size / sector_size;
+    if (count == 0u)
+        return false;
+    return drivers::storage::BlockDeviceWrite(v.block_handle, lba, count, src) >= 0;
+}
+
+u32 NumBlockGroups(const Volume& v)
+{
+    if (v.blocks_per_group == 0u || v.block_count <= v.first_data_block)
+        return 0u;
+    const u64 usable = v.block_count - v.first_data_block;
+    const u64 groups64 = (usable + static_cast<u64>(v.blocks_per_group) - 1u) / static_cast<u64>(v.blocks_per_group);
+    if (groups64 > 0xFFFFFFFFull)
+        return 0xFFFFFFFFu;
+    return static_cast<u32>(groups64);
+}
+
+bool ReadGroupDescForWrite(const Volume& v, u32 sector_size, u32 group, GroupDesc* out, u64* out_gdt_block,
+                           u32* out_desc_off)
+{
+    const u32 desc_size = 32u;
+    if (v.block_size < desc_size || v.block_size > sizeof(g_w_gdt_scratch) || (v.block_size % desc_size) != 0u)
+        return false;
+    u64 desc_byte_off = 0;
+    if (MulOverflowU64(static_cast<u64>(group), static_cast<u64>(desc_size), &desc_byte_off))
+        return false;
+    const u64 gdt_block_rel = desc_byte_off / v.block_size;
+    const u32 desc_in_block = static_cast<u32>(desc_byte_off % v.block_size);
+    u64 gdt_base = 0;
+    u64 gdt_block = 0;
+    if (AddOverflowU64(static_cast<u64>(v.first_data_block), 1u, &gdt_base) ||
+        AddOverflowU64(gdt_base, gdt_block_rel, &gdt_block))
+        return false;
+    if (!ReadBlockInto(v, gdt_block, sector_size, g_w_gdt_scratch))
+        return false;
+    DuetosExt4GroupDesc gd{};
+    if (!duetos::fs::ext4_rust::duetos_ext4_parse_group_desc0(g_w_gdt_scratch + desc_in_block, desc_size, &gd))
+        return false;
+    out->block_bitmap_block = static_cast<u64>(gd.block_bitmap_block);
+    out->inode_bitmap_block = static_cast<u64>(gd.inode_bitmap_block);
+    out->inode_table_block = static_cast<u64>(gd.inode_table_block);
+    out->free_blocks_count = gd.free_blocks_count;
+    out->free_inodes_count = gd.free_inodes_count;
+    out->used_dirs_count = gd.used_dirs_count;
+    if (out_gdt_block != nullptr)
+        *out_gdt_block = gdt_block;
+    if (out_desc_off != nullptr)
+        *out_desc_off = desc_in_block;
+    return true;
+}
+
+bool WriteGroupDescCounters(Volume& v, u32 sector_size, u32 group, u16 free_blocks, u16 free_inodes, u16 used_dirs)
+{
+    GroupDesc gd{};
+    u64 gdt_block = 0;
+    u32 desc_off = 0;
+    if (!ReadGroupDescForWrite(v, sector_size, group, &gd, &gdt_block, &desc_off))
+        return false;
+    StoreLe16(g_w_gdt_scratch + desc_off + 0x0Cu, free_blocks);
+    StoreLe16(g_w_gdt_scratch + desc_off + 0x0Eu, free_inodes);
+    StoreLe16(g_w_gdt_scratch + desc_off + 0x10u, used_dirs);
+    if (!WriteBlockFrom(v, gdt_block, sector_size, g_w_gdt_scratch))
+        return false;
+    if (group == 0u)
+    {
+        v.group0.free_blocks_count = free_blocks;
+        v.group0.free_inodes_count = free_inodes;
+        v.group0.used_dirs_count = used_dirs;
+    }
+    return true;
+}
+
+bool UpdateSuperblockFreeCounters(Volume& v, u32 sector_size, i64 block_delta, i64 inode_delta)
+{
+    // Only read/write the sectors covering the superblock (bytes 1024..2048),
+    // never touching LBA 0/1 (MBR/GPT) on 512-byte sector disks.
+    if (sector_size == 0u || sector_size > sizeof(g_w_sb_scratch) || (sizeof(g_w_sb_scratch) % sector_size) != 0u)
+        return false;
+    const u64 sb_lba = 1024u / sector_size;
+    const u32 sb_off_in_buf = static_cast<u32>(1024u % sector_size);
+    const u32 sb_bytes = sb_off_in_buf + 1024u;
+    const u32 sb_sectors = (sb_bytes + sector_size - 1u) / sector_size;
+    const u32 io_bytes = sb_sectors * sector_size;
+    if (sb_sectors == 0u || io_bytes > sizeof(g_w_sb_scratch))
+        return false;
+    if (drivers::storage::BlockDeviceRead(v.block_handle, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
+        return false;
+
+    u8* sb = g_w_sb_scratch + sb_off_in_buf;
+    if (LoadLe16(sb + 0x38u) != kSuperblockMagic)
+        return false;
+
+    const i64 cur_blocks = static_cast<i64>(LoadLe32(sb + 0x0Cu));
+    const i64 cur_inodes = static_cast<i64>(LoadLe32(sb + 0x10u));
+    i64 next_blocks = cur_blocks + block_delta;
+    if (next_blocks < 0)
+        next_blocks = 0;
+    if (static_cast<u64>(next_blocks) > v.block_count)
+        next_blocks = static_cast<i64>(v.block_count);
+
+    i64 next_inodes = cur_inodes + inode_delta;
+    if (next_inodes < 0)
+        next_inodes = 0;
+    if (static_cast<u64>(next_inodes) > v.inode_count)
+        next_inodes = static_cast<i64>(v.inode_count);
+
+    StoreLe32(sb + 0x0Cu, static_cast<u32>(next_blocks));
+    StoreLe32(sb + 0x10u, static_cast<u32>(next_inodes));
+
+    if (drivers::storage::BlockDeviceWrite(v.block_handle, sb_lba, sb_sectors, g_w_sb_scratch) < 0)
+        return false;
+
+    v.free_blocks_count = static_cast<u32>(next_blocks);
+    v.free_inodes_count = static_cast<u32>(next_inodes);
+    return true;
+}
+
+bool BlockOverlapsMetadata(const Volume& v, const GroupDesc& gd, u32 num_groups, u64 phys)
+{
+    if (phys <= v.first_data_block)
+        return true;
+    const u64 gdt_bytes = static_cast<u64>(num_groups) * 32u;
+    const u64 gdt_blocks = (gdt_bytes + v.block_size - 1u) / v.block_size;
+    if (phys >= static_cast<u64>(v.first_data_block) + 1u &&
+        phys < static_cast<u64>(v.first_data_block) + 1u + gdt_blocks)
+        return true;
+    if (phys == gd.block_bitmap_block || phys == gd.inode_bitmap_block)
+        return true;
+    u64 itable_bytes = 0;
+    if (MulOverflowU64(static_cast<u64>(v.inodes_per_group), static_cast<u64>(v.inode_size), &itable_bytes))
+        return true;
+    const u64 itable_blocks = (itable_bytes + v.block_size - 1u) / v.block_size;
+    if (phys >= gd.inode_table_block && phys < gd.inode_table_block + itable_blocks)
+        return true;
+    return false;
+}
+
+::duetos::core::Result<void> FreeBlock(Volume& v, u32 sector_size, u64 phys_block)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (phys_block < v.first_data_block || phys_block >= v.block_count)
+        return Err{ErrorCode::InvalidArgument};
+    const u64 rel = phys_block - v.first_data_block;
+    const u32 group = static_cast<u32>(rel / v.blocks_per_group);
+    const u32 bit = static_cast<u32>(rel % v.blocks_per_group);
+    if (bit >= v.block_size * 8u)
+        return Err{ErrorCode::InvalidArgument};
+
+    GroupDesc gd{};
+    if (!ReadGroupDescForWrite(v, sector_size, group, &gd, nullptr, nullptr))
+        return Err{ErrorCode::IoError};
+    if (gd.block_bitmap_block == 0u || !ReadBlockInto(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch))
+        return Err{ErrorCode::IoError};
+
+    const u8 mask = static_cast<u8>(1u << (bit & 7u));
+    if ((g_w_bitmap_scratch[bit >> 3u] & mask) == 0u)
+        return {}; // Already free; idempotent no-op.
+    g_w_bitmap_scratch[bit >> 3u] = static_cast<u8>(g_w_bitmap_scratch[bit >> 3u] & static_cast<u8>(~mask));
+    if (!WriteBlockFrom(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch))
+        return Err{ErrorCode::IoError};
+
+    const u16 next_free = (gd.free_blocks_count < 0xFFFFu) ? static_cast<u16>(gd.free_blocks_count + 1u) : 0xFFFFu;
+    if (!WriteGroupDescCounters(v, sector_size, group, next_free, gd.free_inodes_count, gd.used_dirs_count))
+        return Err{ErrorCode::IoError};
+    if (!UpdateSuperblockFreeCounters(v, sector_size, 1, 0))
+        return Err{ErrorCode::IoError};
+    return {};
+}
+
+::duetos::core::Result<void> AllocBlock(Volume& v, u32 sector_size, u64* out_phys)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    const u32 groups = NumBlockGroups(v);
+    for (u32 g = 0u; g < groups; ++g)
+    {
+        GroupDesc gd{};
+        if (!ReadGroupDescForWrite(v, sector_size, g, &gd, nullptr, nullptr))
+            return Err{ErrorCode::IoError};
+        if (gd.block_bitmap_block == 0u)
+            continue;
+        if (!ReadBlockInto(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch))
+            return Err{ErrorCode::IoError};
+
+        const u64 grp_start = static_cast<u64>(v.first_data_block) + static_cast<u64>(g) * v.blocks_per_group;
+        if (grp_start >= v.block_count)
+            break;
+        u64 grp_blocks = v.block_count - grp_start;
+        if (grp_blocks > v.blocks_per_group)
+            grp_blocks = v.blocks_per_group;
+        const u64 max_bits = static_cast<u64>(v.block_size) * 8u;
+        if (grp_blocks > max_bits)
+            grp_blocks = max_bits;
+
+        for (u32 bit = 0u; bit < static_cast<u32>(grp_blocks); ++bit)
+        {
+            const u8 mask = static_cast<u8>(1u << (bit & 7u));
+            if ((g_w_bitmap_scratch[bit >> 3u] & mask) != 0u)
+                continue;
+            const u64 phys = grp_start + bit;
+            if (BlockOverlapsMetadata(v, gd, groups, phys))
+                continue;
+
+            // Mark bit allocated in group block bitmap.
+            g_w_bitmap_scratch[bit >> 3u] = static_cast<u8>(g_w_bitmap_scratch[bit >> 3u] | mask);
+            if (!WriteBlockFrom(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch))
+                return Err{ErrorCode::IoError};
+
+            // Update GDT free_blocks_count; roll back bitmap on I/O failure.
+            const u16 next_free = (gd.free_blocks_count > 0u) ? static_cast<u16>(gd.free_blocks_count - 1u) : 0u;
+            if (!WriteGroupDescCounters(v, sector_size, g, next_free, gd.free_inodes_count, gd.used_dirs_count))
+            {
+                g_w_bitmap_scratch[bit >> 3u] = static_cast<u8>(g_w_bitmap_scratch[bit >> 3u] & static_cast<u8>(~mask));
+                (void)WriteBlockFrom(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch);
+                return Err{ErrorCode::IoError};
+            }
+
+            // Update superblock free_blocks_count_lo; roll back GDT + bitmap on failure.
+            if (!UpdateSuperblockFreeCounters(v, sector_size, -1, 0))
+            {
+                (void)WriteGroupDescCounters(v, sector_size, g, gd.free_blocks_count, gd.free_inodes_count,
+                                             gd.used_dirs_count);
+                g_w_bitmap_scratch[bit >> 3u] = static_cast<u8>(g_w_bitmap_scratch[bit >> 3u] & static_cast<u8>(~mask));
+                (void)WriteBlockFrom(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch);
+                return Err{ErrorCode::IoError};
+            }
+
+            // Zero-initialize the newly allocated data block; roll back all metadata on failure.
+            if (!WriteBlockFrom(v, phys, sector_size, g_w_zero_block))
+            {
+                (void)UpdateSuperblockFreeCounters(v, sector_size, 1, 0);
+                (void)WriteGroupDescCounters(v, sector_size, g, gd.free_blocks_count, gd.free_inodes_count,
+                                             gd.used_dirs_count);
+                g_w_bitmap_scratch[bit >> 3u] = static_cast<u8>(g_w_bitmap_scratch[bit >> 3u] & static_cast<u8>(~mask));
+                (void)WriteBlockFrom(v, gd.block_bitmap_block, sector_size, g_w_bitmap_scratch);
+                return Err{ErrorCode::IoError};
+            }
+
+            *out_phys = phys;
+            return {};
+        }
+    }
+    return Err{ErrorCode::OutOfMemory};
+}
+
+::duetos::core::Result<void> FreeInode(Volume& v, u32 sector_size, u32 ino_num, bool was_dir)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (ino_num <= kRootInodeNumber || ino_num > v.inode_count)
+        return Err{ErrorCode::InvalidArgument};
+    const u32 group = (ino_num - 1u) / v.inodes_per_group;
+    const u32 idx = (ino_num - 1u) % v.inodes_per_group;
+    if (idx >= v.block_size * 8u)
+        return Err{ErrorCode::InvalidArgument};
+
+    GroupDesc gd{};
+    if (!ReadGroupDescForWrite(v, sector_size, group, &gd, nullptr, nullptr))
+        return Err{ErrorCode::IoError};
+    if (gd.inode_bitmap_block == 0u || !ReadBlockInto(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch))
+        return Err{ErrorCode::IoError};
+
+    const u8 mask = static_cast<u8>(1u << (idx & 7u));
+    if ((g_w_bitmap_scratch[idx >> 3u] & mask) == 0u)
+        return {};
+    g_w_bitmap_scratch[idx >> 3u] = static_cast<u8>(g_w_bitmap_scratch[idx >> 3u] & static_cast<u8>(~mask));
+    if (!WriteBlockFrom(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch))
+        return Err{ErrorCode::IoError};
+
+    const u16 next_free = (gd.free_inodes_count < 0xFFFFu) ? static_cast<u16>(gd.free_inodes_count + 1u) : 0xFFFFu;
+    const u16 next_dirs =
+        (was_dir && gd.used_dirs_count > 0u) ? static_cast<u16>(gd.used_dirs_count - 1u) : gd.used_dirs_count;
+    if (!WriteGroupDescCounters(v, sector_size, group, gd.free_blocks_count, next_free, next_dirs))
+        return Err{ErrorCode::IoError};
+    if (!UpdateSuperblockFreeCounters(v, sector_size, 0, 1))
+        return Err{ErrorCode::IoError};
+    return {};
+}
+
+::duetos::core::Result<void> AllocInode(Volume& v, u32 sector_size, bool is_dir, u32* out_ino)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    const u32 groups = NumBlockGroups(v);
+    for (u32 g = 0u; g < groups; ++g)
+    {
+        GroupDesc gd{};
+        if (!ReadGroupDescForWrite(v, sector_size, g, &gd, nullptr, nullptr))
+            return Err{ErrorCode::IoError};
+        if (gd.inode_bitmap_block == 0u)
+            continue;
+        if (!ReadBlockInto(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch))
+            return Err{ErrorCode::IoError};
+
+        const u32 max_bits = v.block_size * 8u;
+        const u32 limit = (v.inodes_per_group < max_bits) ? v.inodes_per_group : max_bits;
+        for (u32 idx = 0u; idx < limit; ++idx)
+        {
+            const u64 ino64 = static_cast<u64>(g) * v.inodes_per_group + idx + 1u;
+            if (ino64 <= kRootInodeNumber)
+                continue;
+            if (ino64 > v.inode_count || ino64 > 0xFFFFFFFFull)
+                break;
+
+            const u8 mask = static_cast<u8>(1u << (idx & 7u));
+            if ((g_w_bitmap_scratch[idx >> 3u] & mask) != 0u)
+                continue;
+
+            // Ensure this inode's table block(s) fit within the volume.
+            u64 byte_off = 0;
+            if (MulOverflowU64(static_cast<u64>(idx), static_cast<u64>(v.inode_size), &byte_off))
+                continue;
+            const u64 tbl_blk = gd.inode_table_block + (byte_off / v.block_size);
+            const u32 off_in_blk = static_cast<u32>(byte_off % v.block_size);
+            const u64 last_blk =
+                (static_cast<u64>(off_in_blk) + v.inode_size <= v.block_size) ? tbl_blk : (tbl_blk + 1u);
+            if (last_blk >= v.block_count)
+                continue;
+
+            g_w_bitmap_scratch[idx >> 3u] = static_cast<u8>(g_w_bitmap_scratch[idx >> 3u] | mask);
+            if (!WriteBlockFrom(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch))
+                return Err{ErrorCode::IoError};
+
+            const u16 next_free = (gd.free_inodes_count > 0u) ? static_cast<u16>(gd.free_inodes_count - 1u) : 0u;
+            const u16 next_dirs = (is_dir && gd.used_dirs_count < 0xFFFFu) ? static_cast<u16>(gd.used_dirs_count + 1u)
+                                                                           : gd.used_dirs_count;
+            if (!WriteGroupDescCounters(v, sector_size, g, gd.free_blocks_count, next_free, next_dirs))
+            {
+                g_w_bitmap_scratch[idx >> 3u] = static_cast<u8>(g_w_bitmap_scratch[idx >> 3u] & static_cast<u8>(~mask));
+                (void)WriteBlockFrom(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch);
+                return Err{ErrorCode::IoError};
+            }
+            if (!UpdateSuperblockFreeCounters(v, sector_size, 0, -1))
+            {
+                (void)WriteGroupDescCounters(v, sector_size, g, gd.free_blocks_count, gd.free_inodes_count,
+                                             gd.used_dirs_count);
+                g_w_bitmap_scratch[idx >> 3u] = static_cast<u8>(g_w_bitmap_scratch[idx >> 3u] & static_cast<u8>(~mask));
+                (void)WriteBlockFrom(v, gd.inode_bitmap_block, sector_size, g_w_bitmap_scratch);
+                return Err{ErrorCode::IoError};
+            }
+
+            *out_ino = static_cast<u32>(ino64);
+            return {};
+        }
+    }
+    return Err{ErrorCode::OutOfMemory};
+}
+
+void EncodeInodeFields(const Volume& v, const InodeInfo& info, u8* dst)
+{
+    StoreLe16(dst + 0x00u, info.mode);
+    StoreLe16(dst + 0x02u, info.uid);
+    StoreLe32(dst + 0x04u, static_cast<u32>(info.size_bytes & 0xFFFFFFFFull));
+    StoreLe32(dst + 0x08u, info.atime);
+    StoreLe32(dst + 0x0Cu, info.ctime);
+    StoreLe32(dst + 0x10u, info.mtime);
+    StoreLe16(dst + 0x18u, info.gid);
+    StoreLe16(dst + 0x1Au, info.links_count);
+    StoreLe32(dst + 0x1Cu, info.blocks_lo);
+    StoreLe32(dst + 0x20u, info.flags);
+    for (u32 i = 0u; i < 60u; ++i)
+        dst[0x28u + i] = info.i_block[i];
+    if ((v.feature_ro_compat & kFeatureRoCompatLargeFile) != 0u && (info.mode & kInodeModeMask) == kInodeModeReg &&
+        v.inode_size >= 0x70u)
+    {
+        StoreLe32(dst + 0x6Cu, static_cast<u32>(info.size_bytes >> 32u));
+    }
+}
+
+::duetos::core::Result<void> WriteInode(const Volume& v, u32 sector_size, u32 ino_num, const InodeInfo& info,
+                                        bool zero_record)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (ino_num == 0u || ino_num > v.inode_count)
+        return Err{ErrorCode::NotFound};
+    const u32 group = (ino_num - 1u) / v.inodes_per_group;
+    const u32 index_in_group = (ino_num - 1u) % v.inodes_per_group;
+
+    GroupDesc gd{};
+    if (!ReadGroupDescForWrite(v, sector_size, group, &gd, nullptr, nullptr))
+        return Err{ErrorCode::IoError};
+
+    u64 byte_offset_in_table = 0;
+    if (MulOverflowU64(static_cast<u64>(index_in_group), static_cast<u64>(v.inode_size), &byte_offset_in_table))
+        return Err{ErrorCode::InvalidArgument};
+    const u64 block_within_table = byte_offset_in_table / v.block_size;
+    const u32 offset_in_block = static_cast<u32>(byte_offset_in_table % v.block_size);
+    u64 table_block_phys = 0;
+    if (AddOverflowU64(gd.inode_table_block, block_within_table, &table_block_phys))
+        return Err{ErrorCode::InvalidArgument};
+
+    if (!ReadBlockInto(v, table_block_phys, sector_size, g_w_inode_scratch))
+        return Err{ErrorCode::IoError};
+
+    if (static_cast<u64>(offset_in_block) + v.inode_size <= v.block_size)
+    {
+        u8* p = g_w_inode_scratch + offset_in_block;
+        if (zero_record)
+            ByteZero(p, v.inode_size);
+        EncodeInodeFields(v, info, p);
+        if (!WriteBlockFrom(v, table_block_phys, sector_size, g_w_inode_scratch))
+            return Err{ErrorCode::IoError};
+        return {};
+    }
+
+    // Block-straddling inode record: read second block into g_w_block_scratch,
+    // stitch into g_inode_scratch, update, and write both halves back.
+    u64 next_block = 0;
+    if (AddOverflowU64(table_block_phys, 1u, &next_block))
+        return Err{ErrorCode::InvalidArgument};
+    if (!ReadBlockInto(v, next_block, sector_size, g_w_block_scratch))
+        return Err{ErrorCode::IoError};
+
+    const u32 first_part = v.block_size - offset_in_block;
+    const u32 second_part = v.inode_size - first_part;
+    if (zero_record)
+    {
+        ByteZero(g_inode_scratch, v.inode_size);
+    }
+    else
+    {
+        for (u32 i = 0u; i < first_part; ++i)
+            g_inode_scratch[i] = g_w_inode_scratch[offset_in_block + i];
+        for (u32 i = 0u; i < second_part; ++i)
+            g_inode_scratch[first_part + i] = g_w_block_scratch[i];
+    }
+    EncodeInodeFields(v, info, g_inode_scratch);
+    for (u32 i = 0u; i < first_part; ++i)
+        g_w_inode_scratch[offset_in_block + i] = g_inode_scratch[i];
+    for (u32 i = 0u; i < second_part; ++i)
+        g_w_block_scratch[i] = g_inode_scratch[first_part + i];
+
+    if (!WriteBlockFrom(v, table_block_phys, sector_size, g_w_inode_scratch))
+        return Err{ErrorCode::IoError};
+    if (!WriteBlockFrom(v, next_block, sector_size, g_w_block_scratch))
+        return Err{ErrorCode::IoError};
+    return {};
+}
+
+struct InlineExtentRec
+{
+    u32 logical;
+    u16 raw_len;
+    u64 phys;
+};
+
+void InitEmptyInlineExtentHeader(u8 i_block[60])
+{
+    ByteZero(i_block, 60u);
+    StoreLe16(i_block + 0u, kExtentHeaderMagic);
+    StoreLe16(i_block + 2u, 0u); // eh_entries
+    StoreLe16(i_block + 4u, 4u); // eh_max
+    StoreLe16(i_block + 6u, 0u); // eh_depth = 0
+    StoreLe32(i_block + 8u, 0u); // eh_generation
+}
+
+void WriteInlineExtents(u8 i_block[60], u16 max_entries, u32 generation, const InlineExtentRec* recs, u16 count)
+{
+    ByteZero(i_block, 60u);
+    StoreLe16(i_block + 0u, kExtentHeaderMagic);
+    StoreLe16(i_block + 2u, count);
+    StoreLe16(i_block + 4u, max_entries);
+    StoreLe16(i_block + 6u, 0u); // depth = 0
+    StoreLe32(i_block + 8u, generation);
+    for (u16 i = 0u; i < count; ++i)
+    {
+        u8* p = i_block + 12u + static_cast<u32>(i) * 12u;
+        StoreLe32(p + 0u, recs[i].logical);
+        StoreLe16(p + 4u, recs[i].raw_len);
+        StoreLe16(p + 6u, static_cast<u16>((recs[i].phys >> 32u) & 0xFFFFu));
+        StoreLe32(p + 8u, static_cast<u32>(recs[i].phys & 0xFFFFFFFFull));
+    }
+}
+
+bool LogicalHitsUnwrittenInline(const InodeInfo& inode, u32 logical)
+{
+    DuetosExt4ExtentHeader hdr{};
+    if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_header(inode.i_block, 60u, &hdr) || hdr.depth != 0u)
+        return false;
+    const u16 count = (hdr.entries < 4u) ? hdr.entries : 4u;
+    for (u16 i = 0u; i < count; ++i)
+    {
+        DuetosExt4Extent ext{};
+        if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_leaf(inode.i_block, 60u, i, &ext))
+            return false;
+        if (ext.length_blocks > kExtentMaxInitializedLen)
+        {
+            const u32 real_len = static_cast<u32>(ext.length_blocks - kExtentMaxInitializedLen);
+            const u64 start = static_cast<u64>(ext.logical_block);
+            if (static_cast<u64>(logical) >= start && static_cast<u64>(logical) < start + real_len)
+                return true;
+        }
+    }
+    return false;
+}
+
+// Insert one newly allocated initialized block `(logical -> phys)` into an
+// inline depth-0 extent tree (`eh_max <= 4`), merging contiguous extents
+// left/right before consuming a new inline slot.
+bool InsertInlineExtentBlock(InodeInfo& inode, u32 logical, u64 phys)
+{
+    DuetosExt4ExtentHeader hdr{};
+    if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_header(inode.i_block, 60u, &hdr))
+        return false;
+    if (hdr.depth != 0u || hdr.max == 0u || hdr.max > 4u || hdr.entries > hdr.max)
+        return false;
+
+    InlineExtentRec recs[4] = {};
+    u16 count = hdr.entries;
+    for (u16 i = 0u; i < count; ++i)
+    {
+        DuetosExt4Extent ext{};
+        if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_leaf(inode.i_block, 60u, i, &ext))
+            return false;
+        const bool unwritten = ext.length_blocks > kExtentMaxInitializedLen;
+        const u32 real_len = unwritten ? static_cast<u32>(ext.length_blocks - kExtentMaxInitializedLen)
+                                       : static_cast<u32>(ext.length_blocks);
+        const u64 start = static_cast<u64>(ext.logical_block);
+        if (static_cast<u64>(logical) >= start && static_cast<u64>(logical) < start + real_len)
+            return false; // Already covered (including unwritten extent).
+        recs[i] = InlineExtentRec{ext.logical_block, ext.length_blocks, ext.physical_block};
+    }
+
+    // Find sorted insertion index.
+    u16 pos = 0u;
+    while (pos < count && recs[pos].logical < logical)
+        ++pos;
+
+    // Try merging with left neighbor.
+    if (pos > 0u)
+    {
+        InlineExtentRec& left = recs[pos - 1u];
+        if (left.raw_len > 0u && left.raw_len < kExtentMaxInitializedLen &&
+            static_cast<u64>(left.logical) + left.raw_len == logical && left.phys + left.raw_len == phys)
+        {
+            ++left.raw_len;
+            // Coalesce with right neighbor if now contiguous too.
+            if (pos < count)
+            {
+                const InlineExtentRec& right = recs[pos];
+                if (right.raw_len > 0u && right.raw_len <= kExtentMaxInitializedLen &&
+                    static_cast<u64>(left.logical) + left.raw_len == right.logical &&
+                    left.phys + left.raw_len == right.phys &&
+                    static_cast<u32>(left.raw_len) + right.raw_len <= kExtentMaxInitializedLen)
+                {
+                    left.raw_len = static_cast<u16>(left.raw_len + right.raw_len);
+                    for (u16 k = pos; k + 1u < count; ++k)
+                        recs[k] = recs[k + 1u];
+                    --count;
+                }
+            }
+            WriteInlineExtents(inode.i_block, hdr.max, hdr.generation, recs, count);
+            return true;
+        }
+    }
+
+    // Try merging with right neighbor.
+    if (pos < count)
+    {
+        InlineExtentRec& right = recs[pos];
+        if (right.raw_len > 0u && right.raw_len < kExtentMaxInitializedLen &&
+            static_cast<u64>(logical) + 1u == right.logical && phys + 1u == right.phys)
+        {
+            right.logical = logical;
+            right.phys = phys;
+            ++right.raw_len;
+            WriteInlineExtents(inode.i_block, hdr.max, hdr.generation, recs, count);
+            return true;
+        }
+    }
+
+    if (count >= hdr.max)
+        return false; // All inline extent slots full.
+
+    for (u16 k = count; k > pos; --k)
+        recs[k] = recs[k - 1u];
+    recs[pos] = InlineExtentRec{logical, 1u, phys};
+    ++count;
+    WriteInlineExtents(inode.i_block, hdr.max, hdr.generation, recs, count);
+    return true;
+}
+
+bool ZeroBlockTail(const Volume& v, u32 sector_size, u64 phys, u32 start_off, u32 end_off)
+{
+    if (start_off >= end_off || end_off > v.block_size)
+        return true;
+    if (!ReadBlockInto(v, phys, sector_size, g_w_block_scratch))
+        return false;
+    for (u32 i = start_off; i < end_off; ++i)
+        g_w_block_scratch[i] = 0u;
+    return WriteBlockFrom(v, phys, sector_size, g_w_block_scratch);
+}
+
+void RollbackAllocatedBlocks(Volume& v, u32 sector_size, u32 count)
+{
+    for (u32 i = count; i > 0u; --i)
+        (void)FreeBlock(v, sector_size, g_w_alloc_rollback[i - 1u]);
+}
+
+void PutDirentRaw(u8* dst, u32 ino, u16 rec_len, const char* name, u32 name_len, u8 file_type)
+{
+    StoreLe32(dst + 0u, ino);
+    StoreLe16(dst + 4u, rec_len);
+    dst[6u] = static_cast<u8>(name_len);
+    dst[7u] = file_type;
+    for (u32 i = 0u; i < name_len; ++i)
+        dst[8u + i] = static_cast<u8>(name[i]);
+}
+
+::duetos::core::Result<void> CreateEntryCommon(Volume& v, u32 parent_dir_ino, const char* name, u16 mode, bool is_dir,
+                                               u32* out_ino)
+{
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (!Ext4IsWritable(v))
+        return Err{ErrorCode::PermissionDenied};
+
+    u32 name_len = 0u;
+    if (!Ext4ValidNewEntryName(name, static_cast<u32>(sizeof(Ext4DirEntry::name)), &name_len))
+        return Err{ErrorCode::InvalidArgument};
+
+    const u32 sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    const u32 bs = v.block_size;
+    if (sector_size == 0u || (bs % sector_size) != 0u)
+        return Err{ErrorCode::InvalidArgument};
+
+    InodeInfo parent_ino{};
+    RESULT_TRY(Ext4ReadInode(v, parent_dir_ino, &parent_ino));
+    if ((parent_ino.mode & kInodeModeMask) != kInodeModeDir)
+        return Err{ErrorCode::InvalidArgument};
+    if (!parent_ino.uses_extents || (parent_ino.flags & kInodeFlagIndex) != 0u)
+        return Err{ErrorCode::Unsupported};
+    if (is_dir && parent_ino.links_count == 0xFFFFu)
+        return Err{ErrorCode::Overflow};
+
+    // Duplicate name check.
+    Ext4DirEntry existing{};
+    auto dup = Ext4FindInDir(v, parent_ino, name, &existing);
+    if (dup)
+        return Err{ErrorCode::AlreadyExists};
+    if (dup.error() != ErrorCode::NotFound)
+        return Err{dup.error()};
+
+    // Allocate free inode from group inode bitmap.
+    u32 new_ino = 0u;
+    RESULT_TRY(AllocInode(v, sector_size, is_dir, &new_ino));
+
+    // For Mkdir, allocate & initialize the new directory's data block with `.` and `..`.
+    u64 child_dir_blk = 0u;
+    InodeInfo child{};
+    ByteZero(&child, sizeof(child));
+    child.flags = kInodeFlagExtents;
+    child.uses_extents = true;
+    child.block0_magic = kExtentHeaderMagic;
+    InitEmptyInlineExtentHeader(child.i_block);
+
+    if (is_dir)
+    {
+        auto blk_res = AllocBlock(v, sector_size, &child_dir_blk);
+        if (!blk_res)
+        {
+            (void)FreeInode(v, sector_size, new_ino, true);
+            return Err{blk_res.error()};
+        }
+        ByteZero(g_w_block_scratch, bs);
+        PutDirentRaw(g_w_block_scratch + 0u, new_ino, 12u, ".", 1u, kFileTypeDir);
+        PutDirentRaw(g_w_block_scratch + 12u, parent_dir_ino, static_cast<u16>(bs - 12u), "..", 2u, kFileTypeDir);
+        if (!WriteBlockFrom(v, child_dir_blk, sector_size, g_w_block_scratch))
+        {
+            (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, true);
+            return Err{ErrorCode::IoError};
+        }
+        const u16 perms = (mode & 0x0FFFu) != 0u ? static_cast<u16>(mode & 0x0FFFu) : static_cast<u16>(0x01EDu);
+        child.mode = static_cast<u16>(kInodeModeDir | perms);
+        child.size_bytes = bs;
+        child.links_count = 2u;
+        child.blocks_lo = bs / 512u;
+        if (!InsertInlineExtentBlock(child, 0u, child_dir_blk))
+        {
+            (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, true);
+            return Err{ErrorCode::BadState};
+        }
+    }
+    else
+    {
+        const u16 perms = (mode & 0x0FFFu) != 0u ? static_cast<u16>(mode & 0x0FFFu) : static_cast<u16>(0x01A4u);
+        child.mode = static_cast<u16>(kInodeModeReg | perms);
+        child.size_bytes = 0u;
+        child.links_count = 1u;
+        child.blocks_lo = 0u;
+    }
+
+    auto child_wr = WriteInode(v, sector_size, new_ino, child, true);
+    if (!child_wr)
+    {
+        if (is_dir)
+            (void)FreeBlock(v, sector_size, child_dir_blk);
+        (void)FreeInode(v, sector_size, new_ino, is_dir);
+        return Err{child_wr.error()};
+    }
+
+    // Insert linux_dirent record into parent directory (reuse placeholder slot,
+    // split trailing slack space on an existing record, or append a new dir block).
+    const u32 need_len = (8u + name_len + 3u) & ~3u;
+    const u8 child_ft = is_dir ? kFileTypeDir : kFileTypeReg;
+    const u64 parent_blocks = parent_ino.size_bytes / bs;
+    bool inserted = false;
+    bool parent_inode_dirty = false;
+    u64 appended_dir_blk = 0u;
+    u64 modified_dir_phys = 0u;
+
+    for (u64 b = 0u; b < parent_blocks && b <= 0xFFFFFFFFull && !inserted; ++b)
+    {
+        u64 phys = 0u;
+        if (!MapLogicalBlockExtent(v, parent_ino, static_cast<u32>(b), sector_size, phys))
+            continue;
+        if (!ReadBlockInto(v, phys, sector_size, g_w_block_scratch))
+        {
+            if (is_dir)
+                (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, is_dir);
+            return Err{ErrorCode::IoError};
+        }
+
+        u32 off = 0u;
+        while (off + 8u <= bs)
+        {
+            DuetosExt4DirEntry rec{};
+            const u32 consumed = duetos::fs::ext4_rust::duetos_ext4_parse_dirent(g_w_block_scratch, bs, off, &rec);
+            if (consumed == 0u)
+                break;
+
+            if (rec.inode == 0u && consumed >= need_len)
+            {
+                for (u32 k = 0u; k < bs; ++k)
+                    g_w_dir_undo_scratch[k] = g_w_block_scratch[k];
+                PutDirentRaw(g_w_block_scratch + off, new_ino, static_cast<u16>(consumed), name, name_len, child_ft);
+                if (!WriteBlockFrom(v, phys, sector_size, g_w_block_scratch))
+                {
+                    if (is_dir)
+                        (void)FreeBlock(v, sector_size, child_dir_blk);
+                    (void)FreeInode(v, sector_size, new_ino, is_dir);
+                    return Err{ErrorCode::IoError};
+                }
+                modified_dir_phys = phys;
+                inserted = true;
+                break;
+            }
+            if (rec.inode != 0u)
+            {
+                const u32 actual_len = (8u + static_cast<u32>(rec.name_len) + 3u) & ~3u;
+                if (consumed >= actual_len + need_len)
+                {
+                    for (u32 k = 0u; k < bs; ++k)
+                        g_w_dir_undo_scratch[k] = g_w_block_scratch[k];
+                    const u32 slack = consumed - actual_len;
+                    StoreLe16(g_w_block_scratch + off + 4u, static_cast<u16>(actual_len));
+                    PutDirentRaw(g_w_block_scratch + off + actual_len, new_ino, static_cast<u16>(slack), name, name_len,
+                                 child_ft);
+                    if (!WriteBlockFrom(v, phys, sector_size, g_w_block_scratch))
+                    {
+                        if (is_dir)
+                            (void)FreeBlock(v, sector_size, child_dir_blk);
+                        (void)FreeInode(v, sector_size, new_ino, is_dir);
+                        return Err{ErrorCode::IoError};
+                    }
+                    modified_dir_phys = phys;
+                    inserted = true;
+                    break;
+                }
+            }
+            off += consumed;
+        }
+    }
+
+    if (!inserted)
+    {
+        if (parent_blocks > 0xFFFFFFFFull)
+        {
+            if (is_dir)
+                (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, is_dir);
+            return Err{ErrorCode::Overflow};
+        }
+        auto nb_res = AllocBlock(v, sector_size, &appended_dir_blk);
+        if (!nb_res)
+        {
+            if (is_dir)
+                (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, is_dir);
+            return Err{nb_res.error()};
+        }
+        if (!InsertInlineExtentBlock(parent_ino, static_cast<u32>(parent_blocks), appended_dir_blk))
+        {
+            (void)FreeBlock(v, sector_size, appended_dir_blk);
+            if (is_dir)
+                (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, is_dir);
+            return Err{ErrorCode::Unsupported};
+        }
+        ByteZero(g_w_block_scratch, bs);
+        PutDirentRaw(g_w_block_scratch, new_ino, static_cast<u16>(bs), name, name_len, child_ft);
+        if (!WriteBlockFrom(v, appended_dir_blk, sector_size, g_w_block_scratch))
+        {
+            (void)FreeBlock(v, sector_size, appended_dir_blk);
+            if (is_dir)
+                (void)FreeBlock(v, sector_size, child_dir_blk);
+            (void)FreeInode(v, sector_size, new_ino, is_dir);
+            return Err{ErrorCode::IoError};
+        }
+        parent_ino.size_bytes = (parent_blocks + 1u) * bs;
+        parent_ino.blocks_lo += bs / 512u;
+        parent_inode_dirty = true;
+    }
+
+    if (is_dir)
+    {
+        ++parent_ino.links_count;
+        parent_inode_dirty = true;
+    }
+
+    if (parent_inode_dirty)
+    {
+        auto pwr = WriteInode(v, sector_size, parent_dir_ino, parent_ino, false);
+        if (!pwr)
+        {
+            if (appended_dir_blk != 0u)
+                (void)FreeBlock(v, sector_size, appended_dir_blk);
+            bool dir_reverted = true;
+            if (modified_dir_phys != 0u)
+                dir_reverted = WriteBlockFrom(v, modified_dir_phys, sector_size, g_w_dir_undo_scratch);
+            if (dir_reverted)
+            {
+                if (is_dir)
+                    (void)FreeBlock(v, sector_size, child_dir_blk);
+                (void)FreeInode(v, sector_size, new_ino, is_dir);
+            }
+            return Err{pwr.error()};
+        }
+    }
+
+    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+        return Err{ErrorCode::IoError};
+
+    if (parent_dir_ino == kRootInodeNumber)
+    {
+        if (Ext4ReadInode(v, kRootInodeNumber, &v.root_inode))
+        {
+            v.root_inode_valid = true;
+            WalkRootDir(v);
+        }
+    }
+
+    if (out_ino != nullptr)
+        *out_ino = new_ino;
+    return {};
+}
+
+} // namespace
+
+::duetos::core::Result<void> Ext4WriteFile(Volume& v, u32 ino_num, u64 offset, const void* buf, u64 len,
+                                           u64* out_written)
+{
+    Ext4Guard guard;
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (out_written != nullptr)
+        *out_written = 0u;
+    if (!Ext4IsWritable(v))
+        return Err{ErrorCode::PermissionDenied};
+    if (len > 0u && buf == nullptr)
+        return Err{ErrorCode::InvalidArgument};
+
+    u64 end_pos = 0u;
+    if (AddOverflowU64(offset, len, &end_pos))
+        return Err{ErrorCode::Overflow};
+    if ((v.feature_ro_compat & kFeatureRoCompatLargeFile) == 0u && end_pos > 0xFFFFFFFFull)
+        return Err{ErrorCode::Overflow};
+
+    const u32 sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    const u32 bs = v.block_size;
+    if (sector_size == 0u || (bs % sector_size) != 0u)
+        return Err{ErrorCode::InvalidArgument};
+
+    InodeInfo ino{};
+    RESULT_TRY(Ext4ReadInode(v, ino_num, &ino));
+    if ((ino.mode & kInodeModeMask) != kInodeModeReg)
+        return Err{ErrorCode::InvalidArgument};
+    if (!ino.uses_extents)
+        return Err{ErrorCode::Unsupported};
+    if (len == 0u)
+        return {};
+
+    // If writing strictly past EOF and the previous EOF fell mid-block inside
+    // a mapped block, zero the stale tail bytes up to either end-of-block or `offset`.
+    if (offset > ino.size_bytes && (ino.size_bytes % bs) != 0u)
+    {
+        const u64 old_tail_logical = ino.size_bytes / bs;
+        if (old_tail_logical <= 0xFFFFFFFFull)
+        {
+            u64 tail_phys = 0u;
+            if (MapLogicalBlockExtent(v, ino, static_cast<u32>(old_tail_logical), sector_size, tail_phys))
+            {
+                const u32 z_start = static_cast<u32>(ino.size_bytes % bs);
+                const u32 z_end = (offset / bs == old_tail_logical) ? static_cast<u32>(offset % bs) : bs;
+                if (!ZeroBlockTail(v, sector_size, tail_phys, z_start, z_end))
+                    return Err{ErrorCode::IoError};
+            }
+        }
+    }
+
+    const auto* src = static_cast<const u8*>(buf);
+    u64 written = 0u;
+    u32 alloc_count = 0u;
+
+    while (written < len)
+    {
+        const u64 file_pos = offset + written;
+        const u64 logical64 = file_pos / bs;
+        if (logical64 > 0xFFFFFFFFull)
+        {
+            RollbackAllocatedBlocks(v, sector_size, alloc_count);
+            return Err{ErrorCode::Overflow};
+        }
+        const u32 logical = static_cast<u32>(logical64);
+        const u32 in_block = static_cast<u32>(file_pos % bs);
+        const u32 avail = bs - in_block;
+        const u64 rem = len - written;
+        const u32 chunk = (rem < avail) ? static_cast<u32>(rem) : avail;
+
+        u64 phys = 0u;
+        const bool mapped = MapLogicalBlockExtent(v, ino, logical, sector_size, phys);
+        if (!mapped)
+        {
+            if (LogicalHitsUnwrittenInline(ino, logical))
+            {
+                RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                return Err{ErrorCode::Unsupported};
+            }
+            if (alloc_count >= kMaxAllocRollbackBlocks)
+            {
+                // Persist current progress before starting the next rollback batch.
+                auto mid_wr = WriteInode(v, sector_size, ino_num, ino, false);
+                if (!mid_wr)
+                {
+                    RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                    return Err{mid_wr.error()};
+                }
+                alloc_count = 0u;
+            }
+            auto alloc_res = AllocBlock(v, sector_size, &phys);
+            if (!alloc_res)
+            {
+                RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                return Err{alloc_res.error()};
+            }
+            if (!InsertInlineExtentBlock(ino, logical, phys))
+            {
+                (void)FreeBlock(v, sector_size, phys);
+                RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                return Err{ErrorCode::Unsupported};
+            }
+            g_w_alloc_rollback[alloc_count++] = phys;
+            ino.blocks_lo += bs / 512u;
+
+            ByteZero(g_w_block_scratch, bs);
+            for (u32 i = 0u; i < chunk; ++i)
+                g_w_block_scratch[in_block + i] = src[written + i];
+            if (!WriteBlockFrom(v, phys, sector_size, g_w_block_scratch))
+            {
+                RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                return Err{ErrorCode::IoError};
+            }
+        }
+        else
+        {
+            if (in_block == 0u && chunk == bs)
+            {
+                for (u32 i = 0u; i < bs; ++i)
+                    g_w_block_scratch[i] = src[written + i];
+            }
+            else
+            {
+                if (!ReadBlockInto(v, phys, sector_size, g_w_block_scratch))
+                {
+                    RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                    return Err{ErrorCode::IoError};
+                }
+                for (u32 i = 0u; i < chunk; ++i)
+                    g_w_block_scratch[in_block + i] = src[written + i];
+            }
+            if (!WriteBlockFrom(v, phys, sector_size, g_w_block_scratch))
+            {
+                RollbackAllocatedBlocks(v, sector_size, alloc_count);
+                return Err{ErrorCode::IoError};
+            }
+        }
+        written += chunk;
+    }
+
+    if (end_pos > ino.size_bytes)
+        ino.size_bytes = end_pos;
+
+    auto wr_ino = WriteInode(v, sector_size, ino_num, ino, false);
+    if (!wr_ino)
+    {
+        RollbackAllocatedBlocks(v, sector_size, alloc_count);
+        return Err{wr_ino.error()};
+    }
+    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+        return Err{ErrorCode::IoError};
+
+    if (out_written != nullptr)
+        *out_written = written;
+    return {};
+}
+
+::duetos::core::Result<void> Ext4CreateFile(Volume& v, u32 parent_dir_ino, const char* name, u16 mode, u32* out_ino)
+{
+    Ext4Guard guard;
+    return CreateEntryCommon(v, parent_dir_ino, name, mode, false, out_ino);
+}
+
+::duetos::core::Result<void> Ext4Mkdir(Volume& v, u32 parent_dir_ino, const char* name, u32* out_ino)
+{
+    Ext4Guard guard;
+    return CreateEntryCommon(v, parent_dir_ino, name, static_cast<u16>(0x01EDu), true, out_ino);
+}
+
+::duetos::core::Result<void> Ext4TruncateFile(Volume& v, u32 ino_num, u64 new_size)
+{
+    Ext4Guard guard;
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (!Ext4IsWritable(v))
+        return Err{ErrorCode::PermissionDenied};
+    if ((v.feature_ro_compat & kFeatureRoCompatLargeFile) == 0u && new_size > 0xFFFFFFFFull)
+        return Err{ErrorCode::Overflow};
+
+    const u32 sector_size = drivers::storage::BlockDeviceSectorSize(v.block_handle);
+    const u32 bs = v.block_size;
+    if (sector_size == 0u || (bs % sector_size) != 0u)
+        return Err{ErrorCode::InvalidArgument};
+
+    InodeInfo ino{};
+    RESULT_TRY(Ext4ReadInode(v, ino_num, &ino));
+    if ((ino.mode & kInodeModeMask) != kInodeModeReg)
+        return Err{ErrorCode::InvalidArgument};
+    if (!ino.uses_extents)
+        return Err{ErrorCode::Unsupported};
+    if (new_size == ino.size_bytes)
+        return {};
+
+    if (new_size > ino.size_bytes)
+    {
+        // Zero-extend: zero the stale tail of the old last block if mapped.
+        if ((ino.size_bytes % bs) != 0u)
+        {
+            const u64 tail_logical = ino.size_bytes / bs;
+            if (tail_logical <= 0xFFFFFFFFull)
+            {
+                u64 tail_phys = 0u;
+                if (MapLogicalBlockExtent(v, ino, static_cast<u32>(tail_logical), sector_size, tail_phys))
+                {
+                    if (!ZeroBlockTail(v, sector_size, tail_phys, static_cast<u32>(ino.size_bytes % bs), bs))
+                        return Err{ErrorCode::IoError};
+                }
+            }
+        }
+        ino.size_bytes = new_size;
+        RESULT_TRY(WriteInode(v, sector_size, ino_num, ino, false));
+        if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+            return Err{ErrorCode::IoError};
+        return {};
+    }
+
+    // Shrink: require depth-0 inline extent tree so tail blocks are freed cleanly.
+    DuetosExt4ExtentHeader hdr{};
+    if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_header(ino.i_block, 60u, &hdr) || hdr.depth != 0u ||
+        hdr.max > 4u || hdr.entries > hdr.max)
+        return Err{ErrorCode::Unsupported};
+
+    const u64 keep_blocks = (new_size == 0u) ? 0u : ((new_size - 1u) / bs + 1u);
+
+    // Zero tail of the new last block if `new_size` is not block-aligned.
+    if ((new_size % bs) != 0u && keep_blocks > 0u && (keep_blocks - 1u) <= 0xFFFFFFFFull)
+    {
+        u64 tail_phys = 0u;
+        if (MapLogicalBlockExtent(v, ino, static_cast<u32>(keep_blocks - 1u), sector_size, tail_phys))
+        {
+            if (!ZeroBlockTail(v, sector_size, tail_phys, static_cast<u32>(new_size % bs), bs))
+                return Err{ErrorCode::IoError};
+        }
+    }
+
+    struct FreeRange
+    {
+        u64 start_phys;
+        u32 count;
+    };
+    FreeRange to_free[4] = {};
+    u32 free_range_count = 0u;
+
+    InlineExtentRec kept[4] = {};
+    u16 kept_count = 0u;
+    u64 remaining_blocks = 0u;
+
+    for (u16 i = 0u; i < hdr.entries; ++i)
+    {
+        DuetosExt4Extent ext{};
+        if (!duetos::fs::ext4_rust::duetos_ext4_parse_extent_leaf(ino.i_block, 60u, i, &ext))
+            return Err{ErrorCode::Corrupt};
+        const bool unwritten = ext.length_blocks > kExtentMaxInitializedLen;
+        const u32 real_len = unwritten ? static_cast<u32>(ext.length_blocks - kExtentMaxInitializedLen)
+                                       : static_cast<u32>(ext.length_blocks);
+        if (real_len == 0u)
+            continue;
+        const u64 ext_start = static_cast<u64>(ext.logical_block);
+        const u64 ext_end = ext_start + real_len;
+        if (ext_end <= keep_blocks)
+        {
+            kept[kept_count++] = InlineExtentRec{ext.logical_block, ext.length_blocks, ext.physical_block};
+            remaining_blocks += real_len;
+        }
+        else if (ext_start >= keep_blocks)
+        {
+            to_free[free_range_count++] = FreeRange{ext.physical_block, real_len};
+        }
+        else
+        {
+            const u32 keep_len = static_cast<u32>(keep_blocks - ext_start);
+            const u32 drop_len = real_len - keep_len;
+            const u16 new_raw =
+                unwritten ? static_cast<u16>(kExtentMaxInitializedLen + keep_len) : static_cast<u16>(keep_len);
+            kept[kept_count++] = InlineExtentRec{ext.logical_block, new_raw, ext.physical_block};
+            remaining_blocks += keep_len;
+            to_free[free_range_count++] = FreeRange{ext.physical_block + keep_len, drop_len};
+        }
+    }
+
+    WriteInlineExtents(ino.i_block, hdr.max, hdr.generation, kept, kept_count);
+    ino.size_bytes = new_size;
+    ino.blocks_lo = static_cast<u32>(remaining_blocks * (bs / 512u));
+
+    // Crash-safe ordering: commit the truncated inode FIRST before returning
+    // tail blocks to the block bitmap.
+    RESULT_TRY(WriteInode(v, sector_size, ino_num, ino, false));
+
+    for (u32 r = 0u; r < free_range_count; ++r)
+    {
+        for (u32 k = 0u; k < to_free[r].count; ++k)
+            RESULT_TRY(FreeBlock(v, sector_size, to_free[r].start_phys + k));
+    }
+
+    if (drivers::storage::BlockDeviceFlush(v.block_handle) < 0)
+        return Err{ErrorCode::IoError};
     return {};
 }
 

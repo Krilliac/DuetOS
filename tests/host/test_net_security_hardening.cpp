@@ -1863,6 +1863,137 @@ void TestDhcpAckArpSeedingAndSpoofRejection()
     EXPECT_EQ(std::memcmp(entry.mac.octets, gw_mac.octets, 6), 0);
 }
 
+// -----------------------------------------------------------------
+// Wave 10 IPv6 Security: 128-bit conntrack isolation & [::1] wire guard
+// -----------------------------------------------------------------
+void TestWave10Ipv6ConntrackAndLoopbackIsolation()
+{
+    ResetNetStackForTest();
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Deny);
+    firewall::FwSetDefaultPolicy(firewall::Direction::Egress, firewall::Action::Allow);
+
+    const Ipv6Address our_ll = Ipv6InterfaceLinkLocal(0);
+    EXPECT_FALSE(Ipv6AddressIsZero(our_ll));
+    const Ipv6Address peer_a{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2}};
+    const Ipv6Address peer_b{{0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3}};
+
+    auto inject_v6_udp = [&](const Ipv6Address& src, const Ipv6Address& dst, u16 sport, u16 dport, const char* msg)
+    {
+        const u32 mlen = static_cast<u32>(std::strlen(msg));
+        const u32 ulen = 8u + mlen;
+        u8 frame[160] = {};
+        std::memcpy(frame, kHostMac.octets, 6);
+        std::memcpy(frame + 6, kPeerMac.octets, 6);
+        frame[12] = 0x86;
+        frame[13] = 0xDD;
+        u8 udp[64] = {};
+        udp[0] = static_cast<u8>(sport >> 8);
+        udp[1] = static_cast<u8>(sport & 0xFFu);
+        udp[2] = static_cast<u8>(dport >> 8);
+        udp[3] = static_cast<u8>(dport & 0xFFu);
+        udp[4] = static_cast<u8>(ulen >> 8);
+        udp[5] = static_cast<u8>(ulen & 0xFFu);
+        std::memcpy(udp + 8, msg, mlen);
+        u16 ck = Ipv6PseudoChecksum(src, dst, 17, udp, ulen);
+        if (ck == 0)
+            ck = 0xFFFFu;
+        udp[6] = static_cast<u8>(ck >> 8);
+        udp[7] = static_cast<u8>(ck & 0xFFu);
+        const u64 hlen = Ipv6HeaderBuild(frame + 14, src, dst, 17, static_cast<u16>(ulen), 64);
+        std::memcpy(frame + 14 + hlen, udp, ulen);
+        NetStackInjectRx(0, frame, 14 + hlen + ulen);
+    };
+
+    // 1. Egress IPv6 UDP to peer_a installs a 128-bit conntrack entry that allows
+    //    return traffic ONLY from peer_a — rejecting off-path peer_b and IPv4 0.0.0.0.
+    const i32 wild_sock = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(wild_sock >= 0);
+    if (wild_sock < 0)
+        return;
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(wild_sock), Ipv6Address{}, 46100u));
+
+    const u8 req[3] = {'r', 'e', 'q'};
+    EXPECT_TRUE(Ipv6SendUdp(0, kPeerMac, peer_a, 5353u, our_ll, 46100u, req, sizeof(req)));
+
+    // Off-path peer_b must be denied under Ingress=Deny.
+    inject_v6_udp(peer_b, our_ll, 5353u, 46100u, "evil");
+    u8 rx[32] = {};
+    u32 rx_len = 0;
+    Ipv6Address rx_src{};
+    u16 rx_port = 0;
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Crafted IPv4 0.0.0.0 packet must NOT match the native IPv6 conntrack entry.
+    EXPECT_EQ(firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp, Ipv4Address{}, Ipv4Address{},
+                                   5353u, 46100u, 0, nullptr),
+              firewall::Action::Deny);
+
+    // Legitimate reply from peer_a -> our_ll hits exact 128-bit reverse conntrack.
+    inject_v6_udp(peer_a, our_ll, 5353u, 46100u, "ok!");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), 3);
+    EXPECT_TRUE(Ipv6AddressEqual(rx_src, peer_a));
+    EXPECT_EQ(rx_port, 5353u);
+    EXPECT_EQ(std::memcmp(rx, "ok!", 3), 0);
+
+    // 2. External wire IPv6 UDP cannot reach [::1]-bound sockets (even with Ingress=Allow),
+    //    and wire frames with loopback source ::1 are dropped before delivery.
+    firewall::FwSetDefaultPolicy(firewall::Direction::Ingress, firewall::Action::Allow);
+    const i32 lb_sock = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+    EXPECT_TRUE(lb_sock >= 0);
+    if (lb_sock < 0)
+    {
+        SocketRelease(static_cast<u32>(wild_sock));
+        return;
+    }
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(lb_sock), Ipv6AddressLoopback(), 46101u));
+
+    // Wire packet destined directly to ::1 -> dropped by Ipv6HandleIncoming.
+    inject_v6_udp(peer_a, Ipv6AddressLoopback(), 5353u, 46101u, "lb1");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(lb_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Wire packet destined to interface link-local on same port -> must not hit [::1]-bound socket.
+    inject_v6_udp(peer_a, our_ll, 5353u, 46101u, "lb2");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(lb_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    // Spoofed loopback source ::1 on wire -> dropped even for wildcard :: socket.
+    inject_v6_udp(Ipv6AddressLoopback(), our_ll, 5353u, 46100u, "spf");
+    EXPECT_EQ(SocketRecvDgramExV6(static_cast<u32>(wild_sock), rx, sizeof(rx), &rx_len, &rx_src, &rx_port, true), -11);
+
+    SocketRelease(static_cast<u32>(lb_sock));
+    SocketRelease(static_cast<u32>(wild_sock));
+
+    // 3. IPv4 127.0.0.1 SocketConnect must NOT connect to a [::1]-only AF_INET6 listener,
+    //    while IPv6 ::1 SocketConnectV6 succeeds.
+    const i32 l6 = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+    const i32 c4 = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    const i32 c6 = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+    EXPECT_TRUE(l6 >= 0 && c4 >= 0 && c6 >= 0);
+    if (l6 < 0 || c4 < 0 || c6 < 0)
+    {
+        if (c6 >= 0)
+            SocketRelease(static_cast<u32>(c6));
+        if (c4 >= 0)
+            SocketRelease(static_cast<u32>(c4));
+        if (l6 >= 0)
+            SocketRelease(static_cast<u32>(l6));
+        return;
+    }
+    EXPECT_TRUE(SocketBindV6(static_cast<u32>(l6), Ipv6AddressLoopback(), 46102u));
+    EXPECT_TRUE(SocketListen(static_cast<u32>(l6), 4u));
+    EXPECT_FALSE(SocketConnect(static_cast<u32>(c4), Ipv4Address{{127, 0, 0, 1}}, 46102u));
+    EXPECT_TRUE(SocketConnectV6(static_cast<u32>(c6), Ipv6AddressLoopback(), 46102u));
+    Ipv6Address acc_peer{};
+    u16 acc_port = 0;
+    const i32 acc = SocketAcceptNonblockingV6(static_cast<u32>(l6), &acc_peer, &acc_port);
+    EXPECT_TRUE(acc >= 0);
+    EXPECT_TRUE(Ipv6AddressIsLoopback(acc_peer));
+    if (acc >= 0)
+        SocketRelease(static_cast<u32>(acc));
+    SocketRelease(static_cast<u32>(c6));
+    SocketRelease(static_cast<u32>(c4));
+    SocketRelease(static_cast<u32>(l6));
+}
+
 } // namespace
 
 int main()
@@ -1881,5 +2012,6 @@ int main()
     TestM3TcpMssAndCubicSaturation();
     TestL1Icmpv6AndDhcpXid();
     TestDhcpAckArpSeedingAndSpoofRejection();
+    TestWave10Ipv6ConntrackAndLoopbackIsolation();
     return duetos_host_test::finish_main("net_security_hardening");
 }

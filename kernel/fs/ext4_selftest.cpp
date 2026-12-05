@@ -90,8 +90,6 @@ constexpr u32 kBigData0 = 11;         // big.bin logical block 0
 constexpr u32 kBigData1 = 12;         // big.bin logical block 1
 
 constexpr u16 kExtentHeaderMagic = 0xF30A;
-constexpr u32 kInodeFlagExtents = 0x80000;
-constexpr u32 kFeatureIncompatExtents = 0x40;
 
 // File body the test plants and reads back.
 constexpr char kFileBody[] = "hello from ext4\n";
@@ -365,6 +363,327 @@ bool BuildSyntheticVolume(u32 handle)
         return false;
 
     return true;
+}
+
+u32 SelftestLegacyHash(const char* name)
+{
+    u32 h0 = 0x12A3FE2Du;
+    u32 h1 = 0x37ABE8F9u;
+    for (u32 i = 0; name[i] != '\0'; ++i)
+    {
+        const u32 c = static_cast<u32>(static_cast<i32>(static_cast<i8>(name[i])));
+        u32 h = h1 + (h0 ^ (c * 7152373u));
+        if ((h & 0x80000000u) != 0u)
+            h -= 0x7FFFFFFFu;
+        h1 = h0;
+        h0 = h;
+    }
+    return (h0 << 1u) & ~1u;
+}
+
+void FillInlineExtentRange(u8* i_block, u32 logical_start, u16 len, u32 phys_start)
+{
+    Zero(i_block, 60);
+    StoreLe16(i_block + 0, kExtentHeaderMagic);
+    StoreLe16(i_block + 2, 1);
+    StoreLe16(i_block + 4, 4);
+    StoreLe16(i_block + 6, 0);
+    StoreLe32(i_block + 8, 0);
+    StoreLe32(i_block + 12, logical_start);
+    StoreLe16(i_block + 16, len);
+    StoreLe16(i_block + 18, 0);
+    StoreLe32(i_block + 20, phys_start);
+}
+
+// Build a synthetic 24-block ext4 image whose root directory (inode 2) is a
+// depth-1 HTree (dx_root -> dx_node -> 3 leaves including a hash-collision
+// continuation leaf with bit 0 set) and whose subdirectory "htsub" (inode 4)
+// is a depth-0 HTree (dx_root -> leaf).
+bool BuildSyntheticHtreeVolume(u32 handle)
+{
+    constexpr u32 kHtBlocks = 24;
+    u8 block[kBlockSize];
+
+    // Superblock @ block 1 (foreign label "EXT4HTRE").
+    Zero(block, sizeof(block));
+    StoreLe32(block + 0x00, 16);
+    StoreLe32(block + 0x04, kHtBlocks);
+    StoreLe32(block + 0x14, 1);
+    StoreLe32(block + 0x18, 0);
+    StoreLe32(block + 0x20, kBlocksPerGroup);
+    StoreLe32(block + 0x28, 16);
+    StoreLe16(block + 0x38, ext4::kSuperblockMagic);
+    StoreLe16(block + 0x3A, kSuperblockStateValid);
+    StoreLe32(block + 0x4C, 1);
+    StoreLe16(block + 0x58, u16(kInodeSize));
+    StoreLe32(block + 0x60, kFeatureIncompatExtents | kFeatureIncompatFiletype);
+    const char* label = "EXT4HTRE";
+    for (u32 i = 0; label[i] != '\0'; ++i)
+        block[0x78 + i] = static_cast<u8>(label[i]);
+    if (!PutBlock(handle, 1, block))
+        return false;
+
+    // GDT @ block 2.
+    Zero(block, sizeof(block));
+    StoreLe32(block + 0x00, 3); // block bitmap
+    StoreLe32(block + 0x04, 4); // inode bitmap
+    StoreLe32(block + 0x08, 5); // inode table (blocks 5..6)
+    StoreLe16(block + 0x0C, 4);
+    StoreLe16(block + 0x0E, 10);
+    StoreLe16(block + 0x10, 2);
+    if (!PutBlock(handle, 2, block))
+        return false;
+
+    Zero(block, sizeof(block));
+    if (!PutBlock(handle, 3, block) || !PutBlock(handle, 4, block) || !PutBlock(handle, 6, block))
+        return false;
+
+    // Root dir HTree logical blocks 0..4 -> physical blocks 8..12:
+    //   logical 0 (phys 8):  dx_root (Legacy, indirect_levels=1) -> dx_node logical 1
+    //   logical 1 (phys 9):  dx_node:
+    //     entry 0 -> leaf logical 2 (holds lo_name)
+    //     entry 1 (hash = h_mid) -> leaf logical 3 (holds mid_name)
+    //     entry 2 (hash = h_mid | 1, continuation!) -> leaf logical 4 (holds col_name, also tested for collision!)
+    // Choose three names and sort by Legacy hash so entry 1 covers the middle hash
+    // and entry 2 uses continuation bit (h_mid | 1) to force collision-chain probing.
+    const u32 h_alpha = SelftestLegacyHash("alpha.txt");
+    const u32 h_beta = SelftestLegacyHash("beta.txt");
+    const u32 h_htsub = SelftestLegacyHash("htsub");
+    const u32 lo_thresh = h_beta;
+
+    // Logical 0 (phys 8): root dx_root
+    Zero(block, sizeof(block));
+    u32 off = 0;
+    PutDirent(block, off, kRootIno, ".", 1, kFileTypeDir, 12);
+    PutDirent(block, off, kRootIno, "..", 2, kFileTypeDir, static_cast<u16>(kBlockSize - 12));
+    StoreLe32(block + 0x18, 0);
+    block[0x1C] = 0; // DX_HASH_LEGACY
+    block[0x1D] = 8; // info_length
+    block[0x1E] = 1; // indirect_levels = 1
+    StoreLe16(block + 0x20, 120);
+    StoreLe16(block + 0x22, 1); // count = 1 dx_node
+    StoreLe32(block + 0x24, 1); // entry 0 -> logical block 1
+    if (!PutBlock(handle, 8, block))
+        return false;
+
+    // Logical 1 (phys 9): dx_node with 3 leaves:
+    //   entry 0 -> logical 2 (hashes < h_beta)
+    //   entry 1 (hash = h_beta) -> logical 3 (first leaf of h_beta chain)
+    //   entry 2 (hash = h_beta | 1, continuation!) -> logical 4 (beta.txt + hashes > h_beta)
+    // Lookup of "beta.txt" lands on entry 1, misses leaf 1, sees bit 0 set on
+    // entry 2, and MUST follow the collision continuation to leaf 2.
+    Zero(block, sizeof(block));
+    StoreLe32(block + 0, 0);
+    StoreLe16(block + 4, static_cast<u16>(kBlockSize));
+    StoreLe16(block + 8, 120);
+    StoreLe16(block + 10, 3);
+    StoreLe32(block + 12, 2);              // entry 0 -> logical 2
+    StoreLe32(block + 16, lo_thresh);      // entry 1 hash (h_beta)
+    StoreLe32(block + 20, 3);              // entry 1 -> logical 3
+    StoreLe32(block + 24, lo_thresh | 1u); // entry 2 hash (h_beta | 1 continuation!)
+    StoreLe32(block + 28, 4);              // entry 2 -> logical 4
+    if (!PutBlock(handle, 9, block))
+        return false;
+
+    // Place each entry in the leaf matching its exact HTree bucket.
+    u8 leaf0[kBlockSize];
+    u8 leaf1[kBlockSize];
+    u8 leaf2[kBlockSize];
+    Zero(leaf0, sizeof(leaf0));
+    Zero(leaf1, sizeof(leaf1));
+    Zero(leaf2, sizeof(leaf2));
+    u32 o0 = 0, o1 = 0, o2 = 0;
+
+    auto add_to_leaf = [&](u8* lf, u32& loff, u32 ino, const char* nm, u32 nlen, u8 ft)
+    {
+        const u16 rlen = static_cast<u16>((8u + nlen + 3u) & ~3u);
+        PutDirent(lf, loff, ino, nm, nlen, ft, rlen);
+    };
+    auto finish_leaf = [&](u8* lf, u32 loff)
+    {
+        if (loff == 0)
+        {
+            StoreLe32(lf + 0, 0);
+            StoreLe16(lf + 4, static_cast<u16>(kBlockSize));
+            return;
+        }
+        // Stretch last dirent to block end by walking to it.
+        u32 cur = 0;
+        while (cur < loff)
+        {
+            const u16 rl = static_cast<u16>(static_cast<u16>(lf[cur + 4]) | (static_cast<u16>(lf[cur + 5]) << 8));
+            if (cur + rl >= loff)
+            {
+                StoreLe16(lf + cur + 4, static_cast<u16>(kBlockSize - cur));
+                break;
+            }
+            cur += rl;
+        }
+    };
+
+    if (h_alpha < lo_thresh)
+        add_to_leaf(leaf0, o0, 3, "alpha.txt", 9, kFileTypeReg);
+    else if (h_alpha == lo_thresh)
+        add_to_leaf(leaf1, o1, 3, "alpha.txt", 9, kFileTypeReg);
+    else
+        add_to_leaf(leaf2, o2, 3, "alpha.txt", 9, kFileTypeReg);
+
+    if (h_htsub < lo_thresh)
+        add_to_leaf(leaf0, o0, 4, "htsub", 5, kFileTypeDir);
+    else if (h_htsub == lo_thresh)
+        add_to_leaf(leaf1, o1, 4, "htsub", 5, kFileTypeDir);
+    else
+        add_to_leaf(leaf2, o2, 4, "htsub", 5, kFileTypeDir);
+
+    // "beta.txt" always lives in continuation leaf 2 (hash == h_beta).
+    add_to_leaf(leaf2, o2, 5, "beta.txt", 8, kFileTypeReg);
+
+    finish_leaf(leaf0, o0);
+    finish_leaf(leaf1, o1);
+    finish_leaf(leaf2, o2);
+    if (!PutBlock(handle, 10, leaf0) || !PutBlock(handle, 11, leaf1) || !PutBlock(handle, 12, leaf2))
+        return false;
+
+    // Subdirectory "htsub" (inode 4): depth-0 HTree in phys blocks 13..14
+    //   logical 0 (phys 13): dx_root (Legacy, indirect_levels=0) -> leaf logical 1
+    //   logical 1 (phys 14): leaf holding "nested.txt" -> inode 6
+    Zero(block, sizeof(block));
+    off = 0;
+    PutDirent(block, off, 4, ".", 1, kFileTypeDir, 12);
+    PutDirent(block, off, kRootIno, "..", 2, kFileTypeDir, static_cast<u16>(kBlockSize - 12));
+    StoreLe32(block + 0x18, 0);
+    block[0x1C] = 0; // DX_HASH_LEGACY
+    block[0x1D] = 8;
+    block[0x1E] = 0; // indirect_levels = 0
+    StoreLe16(block + 0x20, 120);
+    StoreLe16(block + 0x22, 1);
+    StoreLe32(block + 0x24, 1); // leaf logical block 1
+    if (!PutBlock(handle, 13, block))
+        return false;
+
+    Zero(block, sizeof(block));
+    off = 0;
+    PutDirent(block, off, 6, "nested.txt", 10, kFileTypeReg, static_cast<u16>(kBlockSize));
+    if (!PutBlock(handle, 14, block))
+        return false;
+
+    // File data blocks: phys 15 ("alpha.txt"), phys 16 ("beta.txt"), phys 17 ("nested.txt")
+    const char kAlphaBody[] = "htree-alpha\n";
+    const char kBetaBody[] = "htree-beta\n";
+    const char kNestedBody[] = "htree-nested\n";
+    Zero(block, sizeof(block));
+    for (u32 i = 0; i < 12; ++i)
+        block[i] = static_cast<u8>(kAlphaBody[i]);
+    if (!PutBlock(handle, 15, block))
+        return false;
+
+    Zero(block, sizeof(block));
+    for (u32 i = 0; i < 11; ++i)
+        block[i] = static_cast<u8>(kBetaBody[i]);
+    if (!PutBlock(handle, 16, block))
+        return false;
+
+    Zero(block, sizeof(block));
+    for (u32 i = 0; i < 13; ++i)
+        block[i] = static_cast<u8>(kNestedBody[i]);
+    if (!PutBlock(handle, 17, block))
+        return false;
+
+    // Inode table @ block 5: inodes 2..6.
+    Zero(block, sizeof(block));
+    {
+        u8* p = block + (2 - 1) * kInodeSize;
+        StoreLe16(p + 0x00, 0x41EDu);
+        StoreLe32(p + 0x04, 5u * kBlockSize);
+        StoreLe16(p + 0x1A, 3);
+        StoreLe32(p + 0x20, kInodeFlagExtents | kInodeFlagIndex);
+        FillInlineExtentRange(p + 0x28, 0, 5, 8);
+    }
+    PutInode(block, 3, 0x81A4u, 12, 1, 15);
+    {
+        u8* p = block + (4 - 1) * kInodeSize;
+        StoreLe16(p + 0x00, 0x41EDu);
+        StoreLe32(p + 0x04, 2u * kBlockSize);
+        StoreLe16(p + 0x1A, 2);
+        StoreLe32(p + 0x20, kInodeFlagExtents | kInodeFlagIndex);
+        FillInlineExtentRange(p + 0x28, 0, 2, 13);
+    }
+    PutInode(block, 5, 0x81A4u, 11, 1, 16);
+    PutInode(block, 6, 0x81A4u, 13, 1, 17);
+    return PutBlock(handle, 5, block);
+}
+
+// Build a clean, journal-free, DuetOS-owned 48-block writable ext4 image.
+// Layout (1 KiB blocks, first_data_block=1):
+//   block 1:    superblock (DuetOS UUID + label "DUETEXT4")
+//   block 2:    GDT
+//   block 3:    block bitmap (blocks 1..7 marked used = bits 0..6)
+//   block 4:    inode bitmap (inodes 1..2 marked used = bits 0..1)
+//   blocks 5..6: inode table (16 inodes * 128 B = 2 KiB)
+//   block 7:    root directory data (".", "..")
+//   blocks 8..47: 40 free data blocks
+bool BuildSyntheticWritableVolume(u32 handle)
+{
+    constexpr u32 kRwBlocks = 48;
+    u8 block[kBlockSize];
+
+    Zero(block, sizeof(block));
+    StoreLe32(block + 0x00, 16); // s_inodes_count
+    StoreLe32(block + 0x04, kRwBlocks);
+    StoreLe32(block + 0x0C, kRwBlocks - 8u); // s_free_blocks_count_lo = 40
+    StoreLe32(block + 0x10, 14);             // s_free_inodes_count = 14
+    StoreLe32(block + 0x14, 1);              // s_first_data_block
+    StoreLe32(block + 0x18, 0);              // 1 KiB blocks
+    StoreLe32(block + 0x20, kBlocksPerGroup);
+    StoreLe32(block + 0x28, 16);
+    StoreLe16(block + 0x38, ext4::kSuperblockMagic);
+    StoreLe16(block + 0x3A, kSuperblockStateValid);
+    StoreLe32(block + 0x4C, 1);
+    StoreLe16(block + 0x58, u16(kInodeSize));
+    StoreLe32(block + 0x60, kFeatureIncompatExtents | kFeatureIncompatFiletype);
+    if (!Ext4MarkVolumeDuetosOwned(block, sizeof(block), "DUETEXT4"))
+        return false;
+    if (!PutBlock(handle, 1, block))
+        return false;
+
+    // GDT @ block 2
+    Zero(block, sizeof(block));
+    StoreLe32(block + 0x00, 3);
+    StoreLe32(block + 0x04, 4);
+    StoreLe32(block + 0x08, 5);
+    StoreLe16(block + 0x0C, static_cast<u16>(kRwBlocks - 8u));
+    StoreLe16(block + 0x0E, 14);
+    StoreLe16(block + 0x10, 1);
+    if (!PutBlock(handle, 2, block))
+        return false;
+
+    // Block bitmap @ block 3: blocks 1..7 (bits 0..6 relative to first_data_block=1) used.
+    Zero(block, sizeof(block));
+    block[0] = 0x7Fu;
+    if (!PutBlock(handle, 3, block))
+        return false;
+
+    // Inode bitmap @ block 4: inodes 1..2 (bits 0..1) used.
+    Zero(block, sizeof(block));
+    block[0] = 0x03u;
+    if (!PutBlock(handle, 4, block))
+        return false;
+
+    // Inode table @ blocks 5..6: inode 2 = root dir (block 7).
+    Zero(block, sizeof(block));
+    PutInode(block, kRootIno, 0x41EDu, kBlockSize, 2, 7);
+    if (!PutBlock(handle, 5, block))
+        return false;
+    Zero(block, sizeof(block));
+    if (!PutBlock(handle, 6, block))
+        return false;
+
+    // Root dir @ block 7: "." and "..".
+    Zero(block, sizeof(block));
+    u32 off = 0;
+    PutDirent(block, off, kRootIno, ".", 1, kFileTypeDir, 12);
+    PutDirent(block, off, kRootIno, "..", 2, kFileTypeDir, static_cast<u16>(kBlockSize - 12));
+    return PutBlock(handle, 7, block);
 }
 
 void Fail(const char* phase)
@@ -660,8 +979,268 @@ void Ext4SelfTest()
         }
     }
 
+    // ---- Phase 8: Foreign ext4 write refusal (CVE Class K safety gate).
+    // The synthetic "EXT4SELF" image has no DuetOS ownership marker, so even
+    // though its RAM block device is writable, every write primitive MUST fail
+    // with PermissionDenied and leave disk state untouched.
+    Volume* v_foreign = Ext4VolumeByIndexMutable(probed.value());
+    if (v_foreign == nullptr || Ext4IsWritable(*v_foreign) || !v_foreign->read_only)
+    {
+        Fail("foreign-ro-gate");
+        return;
+    }
+    {
+        u32 dummy_ino = 0;
+        u64 dummy_written = 0;
+        const char kMut[] = "MUTATED";
+        auto r1 = Ext4CreateFile(*v_foreign, kRootIno, "evil.txt", 0x01A4u, &dummy_ino);
+        auto r2 = Ext4Mkdir(*v_foreign, kRootIno, "evildir", &dummy_ino);
+        auto r3 = Ext4WriteFile(*v_foreign, kFileIno, 0, kMut, 7, &dummy_written);
+        auto r4 = Ext4TruncateFile(*v_foreign, kFileIno, 4);
+        if (r1 || r1.error() != ::duetos::core::ErrorCode::PermissionDenied || r2 ||
+            r2.error() != ::duetos::core::ErrorCode::PermissionDenied || r3 ||
+            r3.error() != ::duetos::core::ErrorCode::PermissionDenied || r4 ||
+            r4.error() != ::duetos::core::ErrorCode::PermissionDenied)
+        {
+            Fail("foreign-write-refusal");
+            return;
+        }
+        // Verify zero mutation: hello.txt content is unchanged.
+        u8 verify_buf[32] = {};
+        u64 vgot = 0;
+        InodeInfo check_ino{};
+        if (!Ext4ReadInode(*v_foreign, kFileIno, &check_ino) || check_ino.size_bytes != kFileBodyLen ||
+            !Ext4ReadFile(*v_foreign, check_ino, 0, verify_buf, sizeof(verify_buf), &vgot) || vgot != kFileBodyLen)
+        {
+            Fail("foreign-intact-read");
+            return;
+        }
+        for (u32 i = 0; i < kFileBodyLen; ++i)
+        {
+            if (verify_buf[i] != u8(kFileBody[i]))
+            {
+                Fail("foreign-intact-content");
+                return;
+            }
+        }
+    }
+
+    // ---- Phase 9: HTree (DX_ROOT + dx_node + collision continuation) + VFS
+    // multi-component lookup through Ext4Lookup -> Ext4FindInDir -> FindInHtreeDir.
+    {
+        const u32 ht_handle = drivers::storage::RamBlockDeviceCreate("ramext4ht", kSectorSize, 24u * kSectorsPerBlock);
+        if (ht_handle == drivers::storage::kBlockHandleInvalid || !BuildSyntheticHtreeVolume(ht_handle))
+        {
+            Fail("htree-build");
+            return;
+        }
+        auto ht_probed = Ext4Probe(ht_handle);
+        if (!ht_probed)
+        {
+            Fail("htree-probe");
+            return;
+        }
+        const MountId ht_mid = VfsMount("/mnt/ext4-htree-selftest", FsType::Ext4, ht_handle);
+        if (ht_mid == kInvalidMountId)
+        {
+            Fail("htree-mount");
+            return;
+        }
+        const VfsNode n_alpha = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-htree-selftest/alpha.txt", 256);
+        const VfsNode n_beta = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-htree-selftest/beta.txt", 256);
+        const VfsNode n_nested = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-htree-selftest/htsub/nested.txt", 256);
+        const VfsNode n_miss = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-htree-selftest/htsub/nope.txt", 256);
+        if (n_alpha.backend != VfsBackend::Ext4 || n_alpha.ext4_inode != 3 || n_alpha.ext4_size_bytes != 12 ||
+            n_beta.backend != VfsBackend::Ext4 || n_beta.ext4_inode != 5 || n_beta.ext4_size_bytes != 11 ||
+            n_nested.backend != VfsBackend::Ext4 || n_nested.ext4_inode != 6 || n_nested.ext4_size_bytes != 13 ||
+            VfsNodeIsValid(n_miss))
+        {
+            (void)VfsUmount(ht_mid);
+            Fail("htree-vfs-resolve");
+            return;
+        }
+        const Volume* htv = Ext4VolumeByHandle(ht_handle);
+        InodeInfo nested_ino{};
+        u8 nbuf[32] = {};
+        u64 ngot = 0;
+        const char kExpectNested[] = "htree-nested\n";
+        if (htv == nullptr || !Ext4ReadInode(*htv, 6, &nested_ino) ||
+            !Ext4ReadFile(*htv, nested_ino, 0, nbuf, sizeof(nbuf), &ngot) || ngot != 13)
+        {
+            (void)VfsUmount(ht_mid);
+            Fail("htree-vfs-read");
+            return;
+        }
+        for (u32 i = 0; i < 13; ++i)
+        {
+            if (nbuf[i] != u8(kExpectNested[i]))
+            {
+                (void)VfsUmount(ht_mid);
+                Fail("htree-vfs-content");
+                return;
+            }
+        }
+        (void)VfsUmount(ht_mid);
+    }
+
+    // ---- Phase 10: Ownership-gated DuetOS-owned ext4 write path:
+    // create + write + readback + multi-block append + mkdir + nested create +
+    // truncate (shrink freeing tail block + zero-extend) + VFS resolve.
+    {
+        const u32 rw_handle = drivers::storage::RamBlockDeviceCreate("ramext4rw", kSectorSize, 48u * kSectorsPerBlock);
+        if (rw_handle == drivers::storage::kBlockHandleInvalid || !BuildSyntheticWritableVolume(rw_handle))
+        {
+            Fail("rw-build");
+            return;
+        }
+        auto rw_probed = Ext4Probe(rw_handle);
+        if (!rw_probed)
+        {
+            Fail("rw-probe");
+            return;
+        }
+        Volume* rw = Ext4VolumeByIndexMutable(rw_probed.value());
+        if (rw == nullptr || !Ext4IsWritable(*rw) || rw->read_only)
+        {
+            Fail("rw-writable-gate");
+            return;
+        }
+        const MountId rw_mid = VfsMount("/mnt/ext4-rw-selftest", FsType::Ext4, rw_handle);
+        const MountEntry* rw_me = VfsMountFind("/mnt/ext4-rw-selftest");
+        if (rw_mid == kInvalidMountId || rw_me == nullptr || rw_me->read_only)
+        {
+            Fail("rw-mount");
+            return;
+        }
+
+        u32 created_ino = 0;
+        if (!Ext4CreateFile(*rw, kRootIno, "created.txt", 0x01A4u, &created_ino) || created_ino <= kRootIno)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-create");
+            return;
+        }
+        Ext4DirEntry root_hit{};
+        if (!Ext4FindInRoot(*rw, "created.txt", &root_hit) || root_hit.inode != created_ino)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-root-refresh");
+            return;
+        }
+
+        const char kPayload[] = "duetos-ext4-rw!";
+        u64 wr = 0;
+        if (!Ext4WriteFile(*rw, created_ino, 0, kPayload, 15, &wr) || wr != 15)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-write");
+            return;
+        }
+
+        // Append across the 1 KiB block boundary (offset 1020, len 20 -> size 1040).
+        const char kTail[] = "0123456789abcdefghij";
+        if (!Ext4WriteFile(*rw, created_ino, 1020, kTail, 20, &wr) || wr != 20)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-append");
+            return;
+        }
+        const u32 free_after_append = rw->free_blocks_count;
+
+        InodeInfo cinfo{};
+        u8 check[32] = {};
+        u64 rgot = 0;
+        if (!Ext4ReadInode(*rw, created_ino, &cinfo) || cinfo.size_bytes != 1040 ||
+            !Ext4ReadFile(*rw, cinfo, 0, check, 15, &rgot) || rgot != 15)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-readback-head");
+            return;
+        }
+        for (u32 i = 0; i < 15; ++i)
+        {
+            if (check[i] != u8(kPayload[i]))
+            {
+                (void)VfsUmount(rw_mid);
+                Fail("rw-head-content");
+                return;
+            }
+        }
+        if (!Ext4ReadFile(*rw, cinfo, 1020, check, 20, &rgot) || rgot != 20)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-readback-tail");
+            return;
+        }
+        for (u32 i = 0; i < 20; ++i)
+        {
+            if (check[i] != u8(kTail[i]))
+            {
+                (void)VfsUmount(rw_mid);
+                Fail("rw-tail-content");
+                return;
+            }
+        }
+
+        // Mkdir + nested create + write + VFS resolve.
+        u32 docs_ino = 0;
+        u32 note_ino = 0;
+        const char kNote[] = "nested-rw\n";
+        if (!Ext4Mkdir(*rw, kRootIno, "docs", &docs_ino) ||
+            !Ext4CreateFile(*rw, docs_ino, "note.txt", 0x01A4u, &note_ino) ||
+            !Ext4WriteFile(*rw, note_ino, 0, kNote, 10, &wr) || wr != 10)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-mkdir-nested");
+            return;
+        }
+        const VfsNode vnote = VfsResolve(RamfsTrustedRoot(), "/mnt/ext4-rw-selftest/docs/note.txt", 256);
+        if (vnote.backend != VfsBackend::Ext4 || !VfsNodeIsFile(vnote) || vnote.ext4_inode != note_ino ||
+            vnote.ext4_size_bytes != 10)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-vfs-resolve");
+            return;
+        }
+
+        // Truncate shrink (1040 -> 15 frees block 1 back to bitmap) + zero-extend (15 -> 32).
+        if (!Ext4TruncateFile(*rw, created_ino, 15))
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-truncate-shrink");
+            return;
+        }
+        if (!Ext4ReadInode(*rw, created_ino, &cinfo) || cinfo.size_bytes != 15 ||
+            rw->free_blocks_count != free_after_append - 2u + 1u)
+        {
+            // Expect free_blocks_count to reflect: docs dir block (-1), note.txt block (-1),
+            // and created.txt logical block 1 freed (+1).
+            (void)VfsUmount(rw_mid);
+            Fail("rw-truncate-free-count");
+            return;
+        }
+        if (!Ext4TruncateFile(*rw, created_ino, 32) || !Ext4ReadInode(*rw, created_ino, &cinfo) ||
+            cinfo.size_bytes != 32 || !Ext4ReadFile(*rw, cinfo, 15, check, 17, &rgot) || rgot != 17)
+        {
+            (void)VfsUmount(rw_mid);
+            Fail("rw-truncate-extend");
+            return;
+        }
+        for (u32 i = 0; i < 17; ++i)
+        {
+            if (check[i] != 0u)
+            {
+                (void)VfsUmount(rw_mid);
+                Fail("rw-truncate-zero");
+                return;
+            }
+        }
+        (void)VfsUmount(rw_mid);
+    }
+
     SerialWrite("[ext4-selftest] PASS (synthetic volume: probe+gdt+inode+root-dir+extent file read "
-                "(depth-0 + depth-1 index node) + VFS resolve (single + multi-component) verified)\n");
+                "(depth-0 + depth-1 index node) + VFS resolve (linear + HTree DX_ROOT/dx_node) + "
+                "foreign RO refusal + DuetOS-owned create/write/append/mkdir/truncate verified)\n");
 }
 
 } // namespace duetos::fs::ext4

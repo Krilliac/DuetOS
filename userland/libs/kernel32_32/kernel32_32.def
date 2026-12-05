@@ -103,6 +103,8 @@ EXPORTS
     ReleaseSemaphore
     WaitForSingleObject
     WaitForSingleObjectEx
+    QueueUserAPC
+    SleepEx
     InitializeCriticalSection
     InitializeCriticalSectionAndSpinCount
     InitializeCriticalSectionEx

@@ -151,6 +151,44 @@ pub struct DuetosExt4DirEntry {
     pub _pad: [u8; 3],
 }
 
+/// Decoded ext4 HTree `dx_root` header (logical block 0 of an
+/// `EXT4_INDEX_FL` directory).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosExt4DxRoot {
+    pub hash_version: u8,
+    pub info_length: u8,
+    pub indirect_levels: u8,
+    pub unused_flags: u8,
+    pub limit: u16,
+    pub count: u16,
+    pub entries_offset: u32,
+    pub ok: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Decoded ext4 HTree interior `dx_node` header.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosExt4DxNode {
+    pub limit: u16,
+    pub count: u16,
+    pub entries_offset: u32,
+    pub ok: u8,
+    pub _pad: [u8; 7],
+}
+
+/// One decoded ext4 HTree `dx_entry` (`{hash, block}`) at index `idx`
+/// inside a `dx_root` or `dx_node` block.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosExt4DxEntry {
+    pub hash: u32,
+    pub block: u32,
+    pub ok: u8,
+    pub _pad: [u8; 7],
+}
+
 pub const EXT4_MAGIC: u16 = 0xEF53;
 const EXT4_SB_OFFSET: usize = 1024;
 const EXT4_LOG_BLOCK_SIZE_MAX: u32 = 6;
@@ -394,6 +432,113 @@ fn parse_dirent(block: &[u8], byte_off: u32, out: &mut DuetosExt4DirEntry) -> u3
     rec_len as u32
 }
 
+fn parse_dx_root(buf: &[u8], block_size: u32, out: &mut DuetosExt4DxRoot) -> bool {
+    if !(64..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+        return false;
+    }
+    let bs = block_size as usize;
+    if buf.len() < bs {
+        return false;
+    }
+    // Validate `.` (offset 0, rec_len 12) and `..` (offset 12, rec_len bs - 12).
+    if load_u16_le(buf, 4) != 12 || buf[6] != 1 || buf[8] != b'.' {
+        return false;
+    }
+    let dotdot_reclen = if block_size == 65536 {
+        u16::MAX
+    } else {
+        (block_size - 12) as u16
+    };
+    if load_u16_le(buf, 16) != dotdot_reclen || buf[18] != 2 || buf[20] != b'.' || buf[21] != b'.' {
+        return false;
+    }
+    // dx_root_info @ +0x18 (8 bytes).
+    if load_u32_le(buf, 0x18) != 0 {
+        return false;
+    }
+    let hash_version = buf[0x1C];
+    let info_length = buf[0x1D];
+    let indirect_levels = buf[0x1E];
+    let unused_flags = buf[0x1F];
+    if info_length != 8 || indirect_levels > 2 || (unused_flags & 1) != 0 {
+        return false;
+    }
+    let entries_off = 0x18usize + usize::from(info_length);
+    if entries_off + 8 > bs {
+        return false;
+    }
+    let limit = load_u16_le(buf, entries_off);
+    let count = load_u16_le(buf, entries_off + 2);
+    let max_entries = (bs - entries_off) / 8;
+    if count == 0 || count > limit || usize::from(limit) > max_entries {
+        return false;
+    }
+    out.hash_version = hash_version;
+    out.info_length = info_length;
+    out.indirect_levels = indirect_levels;
+    out.unused_flags = unused_flags;
+    out.limit = limit;
+    out.count = count;
+    out.entries_offset = entries_off as u32;
+    out.ok = 1;
+    true
+}
+
+fn parse_dx_node(buf: &[u8], block_size: u32, out: &mut DuetosExt4DxNode) -> bool {
+    if !(64..=65536).contains(&block_size) || !block_size.is_power_of_two() {
+        return false;
+    }
+    let bs = block_size as usize;
+    if buf.len() < bs {
+        return false;
+    }
+    let expected_reclen = if block_size == 65536 {
+        u16::MAX
+    } else {
+        block_size as u16
+    };
+    if load_u32_le(buf, 0) != 0 || load_u16_le(buf, 4) != expected_reclen {
+        return false;
+    }
+    let entries_off = 8usize;
+    let limit = load_u16_le(buf, entries_off);
+    let count = load_u16_le(buf, entries_off + 2);
+    let max_entries = (bs - entries_off) / 8;
+    if count == 0 || count > limit || usize::from(limit) > max_entries {
+        return false;
+    }
+    out.limit = limit;
+    out.count = count;
+    out.entries_offset = entries_off as u32;
+    out.ok = 1;
+    true
+}
+
+fn parse_dx_entry(
+    buf: &[u8],
+    entries_offset: u32,
+    idx: u16,
+    out: &mut DuetosExt4DxEntry,
+) -> bool {
+    let base = entries_offset as usize;
+    let Some(rel) = usize::from(idx).checked_mul(8) else {
+        return false;
+    };
+    let Some(off) = base.checked_add(rel) else {
+        return false;
+    };
+    let Some(end) = off.checked_add(8) else {
+        return false;
+    };
+    if end > buf.len() {
+        return false;
+    }
+    out.hash = if idx == 0 { 0 } else { load_u32_le(buf, off) };
+    out.block = load_u32_le(buf, off + 4) & 0x00FF_FFFF;
+    out.ok = 1;
+    true
+}
+
 // ---------- FFI ----------
 
 /// # Safety
@@ -557,6 +702,76 @@ pub unsafe extern "C" fn duetos_ext4_parse_dirent(
         return 0;
     };
     parse_dirent(slice, byte_off, dst)
+}
+
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ext4_parse_dx_root(
+    buf: *const u8,
+    len: usize,
+    block_size: u32,
+    out: *mut DuetosExt4DxRoot,
+) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    parse_dx_root(slice, block_size, dst)
+}
+
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ext4_parse_dx_node(
+    buf: *const u8,
+    len: usize,
+    block_size: u32,
+    out: *mut DuetosExt4DxNode,
+) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    parse_dx_node(slice, block_size, dst)
+}
+
+/// # Safety
+///
+/// Every non-null input pointer must remain readable for its paired length, and
+/// every non-null output pointer must remain writable for its declared C type.
+/// Input and output ranges must not alias for the duration of this call.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ext4_parse_dx_entry(
+    buf: *const u8,
+    len: usize,
+    entries_offset: u32,
+    idx: u16,
+    out: *mut DuetosExt4DxEntry,
+) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out, &mut out_scope) }) else {
+        return false;
+    };
+    let buf_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(buf, len, &buf_scope) }) else {
+        return false;
+    };
+    parse_dx_entry(slice, entries_offset, idx, dst)
 }
 
 #[cfg(test)]
@@ -910,5 +1125,79 @@ mod tests {
         let mut e2 = DuetosExt4DirEntry::default();
         assert_eq!(parse_dirent(&buf, 0, &mut e2), 16);
         assert_eq!(e2.ok, 0);
+    }
+
+    #[test]
+    fn dx_root_node_and_entry_parse_and_validate() {
+        let mut root = [0u8; 1024];
+        // "."
+        root[0..4].copy_from_slice(&2u32.to_le_bytes());
+        root[4..6].copy_from_slice(&12u16.to_le_bytes());
+        root[6] = 1;
+        root[7] = 2;
+        root[8] = b'.';
+        // ".."
+        root[12..16].copy_from_slice(&2u32.to_le_bytes());
+        root[16..18].copy_from_slice(&(1024u16 - 12).to_le_bytes());
+        root[18] = 2;
+        root[19] = 2;
+        root[20] = b'.';
+        root[21] = b'.';
+        // dx_root_info
+        root[0x18..0x1C].copy_from_slice(&0u32.to_le_bytes());
+        root[0x1C] = 1; // HALF_MD4
+        root[0x1D] = 8; // info_length
+        root[0x1E] = 1; // indirect_levels = 1
+        root[0x1F] = 0; // unused_flags
+        // countlimit + entry 0 + entry 1
+        root[0x20..0x22].copy_from_slice(&124u16.to_le_bytes()); // limit
+        root[0x22..0x24].copy_from_slice(&2u16.to_le_bytes()); // count
+        root[0x24..0x28].copy_from_slice(&1u32.to_le_bytes()); // entry 0 -> block 1
+        root[0x28..0x2C].copy_from_slice(&0x1234_5678u32.to_le_bytes()); // entry 1 hash
+        root[0x2C..0x30].copy_from_slice(&0xFF00_0002u32.to_le_bytes()); // entry 1 block (low 24 bits = 2)
+
+        let mut dr = DuetosExt4DxRoot::default();
+        assert!(parse_dx_root(&root, 1024, &mut dr));
+        assert_eq!(dr.hash_version, 1);
+        assert_eq!(dr.indirect_levels, 1);
+        assert_eq!(dr.limit, 124);
+        assert_eq!(dr.count, 2);
+        assert_eq!(dr.entries_offset, 0x20);
+        assert_eq!(dr.ok, 1);
+
+        let mut e0 = DuetosExt4DxEntry::default();
+        assert!(parse_dx_entry(&root, dr.entries_offset, 0, &mut e0));
+        assert_eq!(e0.hash, 0);
+        assert_eq!(e0.block, 1);
+
+        let mut e1 = DuetosExt4DxEntry::default();
+        assert!(parse_dx_entry(&root, dr.entries_offset, 1, &mut e1));
+        assert_eq!(e1.hash, 0x1234_5678);
+        assert_eq!(e1.block, 2);
+
+        // Reject indirect_levels > 2 and count > limit.
+        root[0x1E] = 3;
+        assert!(!parse_dx_root(&root, 1024, &mut dr));
+        root[0x1E] = 1;
+        root[0x22..0x24].copy_from_slice(&125u16.to_le_bytes());
+        assert!(!parse_dx_root(&root, 1024, &mut dr));
+
+        // Valid dx_node.
+        let mut node = [0u8; 1024];
+        node[0..4].copy_from_slice(&0u32.to_le_bytes());
+        node[4..6].copy_from_slice(&1024u16.to_le_bytes());
+        node[8..10].copy_from_slice(&127u16.to_le_bytes());
+        node[10..12].copy_from_slice(&2u16.to_le_bytes());
+        node[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let mut dn = DuetosExt4DxNode::default();
+        assert!(parse_dx_node(&node, 1024, &mut dn));
+        assert_eq!(dn.limit, 127);
+        assert_eq!(dn.count, 2);
+        assert_eq!(dn.entries_offset, 8);
+        assert_eq!(dn.ok, 1);
+
+        // Reject non-zero fake inode in dx_node.
+        node[0..4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(!parse_dx_node(&node, 1024, &mut dn));
     }
 }

@@ -134,6 +134,64 @@ __declspec(dllexport) void* ConvertThreadToFiberEx(void* lpParameter, DWORD dwFl
 #define K32_ERROR_ALREADY_THREAD 1281u
 #define K32_FIBER_REVERT_SENTINEL (~0ULL)
 
+#define K32_FLS_DRAIN_FIBER_BASE 0x1000ULL
+#define K32_FLS_DRAIN_ACTIVE_FIBER (~1ULL)
+#define K32_FLS_DRAIN_CURRENT_THREAD (~0ULL)
+#define K32_FLS_MAX_DRAIN_PAIRS 64u
+
+typedef void (*PFLS_CALLBACK_FUNCTION)(void*);
+
+typedef struct
+{
+    unsigned long long callback_va;
+    unsigned long long value;
+} K32FlsCallbackPair;
+
+/* Drain (callback_va, value) pairs from the kernel via SYS_FLS_FREE (221) and
+ * invoke each non-null callback in ring 3 with its non-null lpFlsData. Returns
+ * the raw syscall return (>= 0 on success, < 0 on failure). */
+static long long k32_fls_drain_and_invoke(unsigned long long selector)
+{
+    K32FlsCallbackPair pairs[K32_FLS_MAX_DRAIN_PAIRS];
+    long long rv;
+    __asm__ volatile("int $0x80"
+                     : "=a"(rv)
+                     : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)selector),
+                       "S"((long long)(UINT_PTR)pairs), "d"((long long)K32_FLS_MAX_DRAIN_PAIRS)
+                     : "memory");
+    if (rv > 0)
+    {
+        unsigned long long count = (unsigned long long)rv;
+        if (count > K32_FLS_MAX_DRAIN_PAIRS)
+            count = K32_FLS_MAX_DRAIN_PAIRS;
+        for (unsigned long long i = 0; i < count; ++i)
+        {
+            if (pairs[i].callback_va != 0 && pairs[i].value != 0)
+            {
+                PFLS_CALLBACK_FUNCTION cb = (PFLS_CALLBACK_FUNCTION)(UINT_PTR)pairs[i].callback_va;
+                cb((void*)(UINT_PTR)pairs[i].value);
+            }
+        }
+    }
+    return rv;
+}
+
+/* Internal cross-TU hook called by kernel32_sync.c::ExitThread before issuing
+ * SYS_EXIT so plain-thread and fiber FLS callbacks execute on thread exit. */
+void kernel32_fls_drain_current_thread(void)
+{
+    (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_CURRENT_THREAD);
+    K32FiberThreadState* st = k32_fiber_thread_state(0);
+    if (st != (K32FiberThreadState*)0)
+    {
+        st->active_fiber = 0;
+        st->live_mask = 0;
+        for (unsigned int i = 0; i < K32_FIBER_CAP; ++i)
+            st->fiber_data[i] = (void*)0;
+        __atomic_store_n(&st->tid, 0ULL, __ATOMIC_RELEASE);
+    }
+}
+
 __declspec(dllexport) BOOL ConvertFiberToThread(void)
 {
     K32FiberThreadState* st = k32_fiber_thread_state(0);
@@ -142,6 +200,8 @@ __declspec(dllexport) BOOL ConvertFiberToThread(void)
         SetLastError(K32_ERROR_ALREADY_THREAD);
         return 0;
     }
+    /* Run FLS cleanup callbacks for the active fiber before reverting it. */
+    (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_ACTIVE_FIBER);
     long long rv;
     __asm__ volatile("int $0x80"
                      : "=a"(rv)
@@ -247,6 +307,11 @@ __declspec(dllexport) void DeleteFiber(void* lpFiber)
      * would silently revert a live fiber and desync the mirror. */
     if (target == K32_FIBER_REVERT_SENTINEL)
         return;
+    /* Invoke FLS cleanup callbacks for the doomed fiber before kernel teardown
+     * (handles both non-active fibers and deleting the currently active fiber
+     * before SYS_FIBER_DELETE exits the thread). */
+    if (target >= 1 && target <= K32_FIBER_CAP)
+        (void)k32_fls_drain_and_invoke(K32_FLS_DRAIN_FIBER_BASE + (target - 1u));
     K32FiberThreadState* st = k32_fiber_thread_state(0);
     if (st && target >= 1 && target <= K32_FIBER_CAP && target != st->active_fiber)
     {
@@ -306,8 +371,6 @@ __declspec(dllexport) BOOL IsThreadAFiber(void)
  * Fiber-Local Storage (FLS)
  * ------------------------------------------------------------------ */
 
-typedef void (*PFLS_CALLBACK_FUNCTION)(void*);
-
 /*
  * FlsAlloc — allocate a FLS slot with an optional cleanup callback.
  * Returns the slot index (0..31) or FLS_OUT_OF_INDEXES on failure.
@@ -325,17 +388,14 @@ __declspec(dllexport) DWORD FlsAlloc(PFLS_CALLBACK_FUNCTION lpCallback)
 }
 
 /*
- * FlsFree — free a previously allocated FLS slot.
- * Returns TRUE on success, FALSE on failure.
+ * FlsFree — free a previously allocated FLS slot and invoke its
+ * PFLS_CALLBACK_FUNCTION for every non-null value drained across the
+ * process's fibers and threads. Returns TRUE on success, FALSE on failure.
  */
 __declspec(dllexport) BOOL FlsFree(DWORD dwFlsIndex)
 {
-    long long rv;
-    __asm__ volatile("int $0x80"
-                     : "=a"(rv)
-                     : "a"((long long)221) /* SYS_FLS_FREE */, "D"((long long)(unsigned long long)dwFlsIndex)
-                     : "memory");
-    return (rv == 0) ? 1 : 0;
+    const long long rv = k32_fls_drain_and_invoke((unsigned long long)dwFlsIndex);
+    return (rv >= 0) ? 1 : 0;
 }
 
 /*

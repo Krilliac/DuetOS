@@ -87,6 +87,20 @@ multiboot2_header_start:
     .long   8
 multiboot2_header_end:
 
+    /* Direct UEFI handoff entry descriptor (boot/uefi/boot_info.h).
+     * Placed immediately after multiboot2_header_end so the Multiboot2
+     * header length/checksum remain byte-identical for GRUB while the
+     * UEFI loader can locate `entry_uefi` inside the first 4 KiB of the
+     * loaded ELF image without parsing ELF symbol tables. */
+    .align 8
+.global duetos_uefi_entry_header
+duetos_uefi_entry_header:
+    .quad   0x5952544E45494645      /* kDuetosUefiEntryHeaderMagic ("EFIENTRY") */
+    .long   1                       /* kDuetosUefiEntryHeaderVersion */
+    .long   32                      /* sizeof(DuetosUefiEntryHeader) */
+    .quad   entry_uefi              /* Higher-half VMA of entry_uefi */
+    .quad   0xFFFFFFFF80000000      /* kKernelVirtualBase */
+
 
 /* ---------------------------------------------------------------------------
  * Boot-local BSS. Stays at low VMA (= LMA) so the 32-bit bootstrap code can
@@ -392,6 +406,87 @@ gdt64_end:
 gdt64_descriptor:
     .word   gdt64_end - gdt64 - 1
     .quad   gdt64
+
+
+/* ---------------------------------------------------------------------------
+ * High-VMA 64-bit GDT used by direct UEFI handoff (`entry_uefi`).
+ * Lives in `.rodata` (linked at 0xFFFFFFFF80xxxxxx) so its address stays
+ * valid under a non-zero physical KASLR slide where low identity memory at
+ * 0x10xxxx does NOT contain the slid kernel image.
+ * ------------------------------------------------------------------------- */
+.section .rodata, "a"
+.align 16
+uefi_gdt64:
+    .quad   0                               /* 0x00 = null descriptor */
+    .quad   0x00AF9A000000FFFF              /* 0x08 = 64-bit code     */
+    .quad   0x00AF92000000FFFF              /* 0x10 = 64-bit data     */
+uefi_gdt64_end:
+
+uefi_gdt64_descriptor:
+    .word   uefi_gdt64_end - uefi_gdt64 - 1
+    .quad   uefi_gdt64
+
+
+/* ---------------------------------------------------------------------------
+ * Direct 64-bit UEFI kernel entry. Invoked by boot/uefi/BOOTX64.EFI after
+ * ExitBootServices and CR3 switch to the loader-constructed 4-level PML4
+ * (which maps both low identity 0..4 GiB and the slid higher-half kernel).
+ *
+ * Entry ABI (SysV x86_64):
+ *   rdi = physical address of DuetosBootInfo (mapped 1:1 in low & high)
+ * ------------------------------------------------------------------------- */
+.section .text, "ax"
+.code64
+.global entry_uefi
+.type entry_uefi, @function
+entry_uefi:
+    cli
+    cld
+
+    /* Preserve DuetosBootInfo physical pointer across stack/GDT setup. */
+    mov     rbx, rdi
+
+    /* Switch onto the kernel's higher-half boot stack (`stack_top` lives in
+     * `.bss.boot` at low VMA; adding KERNEL_VIRTUAL_BASE aliases it through
+     * the slid higher-half mapping established by BOOTX64.EFI). */
+    mov     rsp, offset stack_top
+    movabs  rax, 0xFFFFFFFF80000000
+    add     rsp, rax
+    xor     rbp, rbp
+
+    /* Match Multiboot2's CR4/CR0 SSE setup (PAE + OSFXSR + OSXMMEXCPT,
+     * CR0.EM=0, CR0.MP=1) in case firmware left OSXMMEXCPT clear. */
+    mov     rax, cr4
+    or      rax, (1 << 5) | (1 << 9) | (1 << 10)
+    mov     cr4, rax
+
+    mov     rax, cr0
+    and     rax, ~(1 << 2)
+    or      rax, (1 << 1)
+    mov     cr0, rax
+
+    /* Load high-VMA 64-bit GDT and reload CS = 0x08 via REX.W RETF
+     * (spelled as raw bytes because Clang rejects `lretq` in Intel syntax). */
+    lgdt    [rip + uefi_gdt64_descriptor]
+    push    0x08
+    lea     rax, [rip + .Luefi_cs_reloaded]
+    push    rax
+    .byte   0x48, 0xCB
+
+.Luefi_cs_reloaded:
+    xor     ax, ax
+    mov     ds, ax
+    mov     es, ax
+    mov     fs, ax
+    mov     gs, ax
+    mov     ss, ax
+
+    /* Pass UEFI boot magic + DuetosBootInfo phys to long_mode_entry -> kernel_main. */
+    mov     edi, 0x44554546                 /* kDuetosUefiBootMagic ("DUEF") */
+    mov     rsi, rbx                        /* DuetosBootInfo physical address */
+    jmp     long_mode_entry
+
+.size entry_uefi, . - entry_uefi
 
 
 /* ---------------------------------------------------------------------------

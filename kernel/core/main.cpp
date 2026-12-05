@@ -390,16 +390,17 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     using namespace duetos::mm;
 
     duetos::core::BootBringupEarly(multiboot_magic, multiboot_info);
+    const duetos::uptr mb_info_phys = duetos::core::BootResolvedMultibootInfo();
     duetos::core::BootBringupMemPaging();
-    duetos::core::BootBringupDesktop(multiboot_info);
+    duetos::core::BootBringupDesktop(mb_info_phys);
 
-    // cmdline was resolved inside BootBringupDesktop; re-derive
+    // cmdline was resolved inside BootBringupEarly/Desktop; re-derive
     // the cached pointer for the remaining boot phases. This is
     // a cache hit — FindBootCmdline does not re-walk the (by now
     // possibly-unmapped) multiboot_info buffer.
-    const char* cmdline = duetos::core::FindBootCmdline(multiboot_info);
+    const char* cmdline = duetos::core::FindBootCmdline(mb_info_phys);
 
-    duetos::core::BootBringupKernelServices(cmdline, multiboot_info);
+    duetos::core::BootBringupKernelServices(cmdline, mb_info_phys);
     SerialWrite("[bringup-tail] kernel-services done\n");
 
     // The LAPIC timer is armed and interrupts are live (the scheduler
@@ -476,7 +477,7 @@ extern "C" void kernel_main(duetos::u32 multiboot_magic, duetos::uptr multiboot_
     // the configured threshold (default 600s; override via
     // `idlelock=<seconds>` on the boot cmdline; 0 disables).
     {
-        const char* boot_cmdline = FindBootCmdline(multiboot_info);
+        const char* boot_cmdline = FindBootCmdline(mb_info_phys);
         if (boot_cmdline != nullptr)
         {
             const char* p = boot_cmdline;

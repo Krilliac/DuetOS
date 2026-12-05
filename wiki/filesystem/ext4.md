@@ -4,14 +4,20 @@
 >
 > **Execution context:** Kernel — process context
 >
-> **Maturity:** Read-only; 32-bit/64-bit multi-block GDT, block-straddling
+> **Maturity:** Read-only for foreign ext2/3/4 media; ownership-gated scoped
+> write for DuetOS-owned volumes; 32-bit/64-bit multi-block GDT, block-straddling
 > inodes, extent trees (depth 0..16, unwritten-extent zero-fill), classic
-> direct/indirect block maps, htree directories, and read-only symlinks
+> direct/indirect block maps, 3-level htree directories, and read-only symlinks
 
 ## Overview
 
 `kernel/fs/ext4.{h,cpp}` reads ext2/ext3/ext4 partitions for
-interoperability with Linux-formatted media. Read paths are live for
+interoperability with Linux-formatted media and provides ownership-gated
+scoped write (`Ext4CreateFile`, `Ext4WriteFile`, `Ext4Mkdir`,
+`Ext4TruncateFile`) strictly for DuetOS-owned volumes (`kDuetosExt4UuidPrefix`
+or `DUET`/`EXT4RW` volume label, writable device, journal-free 32-bit GDT,
+clean superblock). Foreign ext2/3/4 media remain strictly read-only
+(`ErrorCode::PermissionDenied` with zero block writes). Read paths are live for
 single- and multi-block 32-bit/64-bit group descriptor tables,
 block-straddling inode reads, extent-tree reads (depth 0..`kMaxExtentDepth`
 with strictly decreasing depth and unwritten-extent zero-fill), classic
@@ -21,10 +27,10 @@ direct + single/double/triple indirect block maps, linear and htree
 The byte-parsing layer is Rust: `kernel/fs/ext4_rust/` is a
 **production crate** (no_std) that owns the superblock probe, the
 group-descriptor decoder, the inode-record decoder, the
-extent-header decoder, and the `linux_dirent` walker. The C++
-wrapper in `ext4.cpp` delegates the byte parsing to the crate and
-keeps block I/O, scratch management, the per-volume registry, and
-logging.
+extent-header decoder, `dx_root`/`dx_node`/`dx_entry` htree decoders, and
+the `linux_dirent` walker. The C++ wrapper in `ext4.cpp` delegates byte
+decoding to the crate and keeps block I/O, scratch management, the
+per-volume registry, and logging.
 
 ## Extent Tree
 
@@ -66,8 +72,11 @@ block-backed slow symlinks strictly read-only.
   enforces strictly decreasing node depth on every descent step and zeroes
   unwritten (`ee_len > 32768`) preallocated extents instead of exposing
   uninitialized disk blocks.
-- **No write path.** ext4 stays strictly read-only per
-  `wiki/security/Hardware-Safety.md`.
+- **Scoped write gate.** Foreign ext4 volumes and volumes carrying
+  `HAS_JOURNAL`, `INCOMPAT_64BIT`, unsupported `RO_COMPAT` flags, or dirty
+  `s_state` stay strictly read-only per `wiki/security/Hardware-Safety.md`.
+  Writable DuetOS-owned volumes support up to 4 inline depth-0 extents per
+  inode (`eh_max = 4`).
 - **No journal replay.** A power-cycled ext4 partition with an unclean
   journal will read the pre-replay state — fine for clean/unmounted
   images, not for dirty crash-recovery replay.
@@ -77,9 +86,9 @@ block-backed slow symlinks strictly read-only.
 
 ## Capability / Privilege Surface
 
-ext4 is read-only; reads are gated by `kCapFsRead`, enforced in the
-syscall layer (see [FAT32](FAT32.md#capability--privilege-surface)
-for the gate locations). There is no write surface to gate.
+Foreign ext4 is read-only; reads are gated by `kCapFsRead`, and
+ownership-gated writes route through `kCapFsWrite` and `BlockOwnedRegionAdd`.
+See [FAT32](FAT32.md#capability--privilege-surface) for the gate locations.
 
 ## Related Pages
 
@@ -90,9 +99,8 @@ for the gate locations). There is no write surface to gate.
   (mount block_handle + inode number + size/is-dir snapshot); the
   shell read path streams it via `Ext4ReadInode` → `Ext4ReadFile`.
   Multi-component paths (`/sub/file`) are walked one directory at a
-  time via `Ext4FindInDir` (root inode → component → descend into
-  the child inode → repeat); verified by the `[ext4-selftest]`
-  "VFS resolve (single + multi-component) verified" boot gate.
-  htree (hashed) directories and symlinks are not followed.
+  time via `Ext4FindInDir` across both linear and htree (`EXT4_INDEX_FL`)
+  directories; verified by the `[ext4-selftest]` boot gate and
+  `tests/host/test_ext4_write_htree.cpp`. Symlinks are not followed at VFS level.
 - [Storage (NVMe + AHCI)](../drivers/Storage.md)
 - [GPT](GPT.md)

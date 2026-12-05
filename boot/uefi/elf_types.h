@@ -98,4 +98,141 @@ struct Elf64_Ehdr
 
 static_assert(sizeof(Elf64_Ehdr) == 64, "Elf64_Ehdr must be 64 bytes");
 
+// ---------------------------------------------------------------
+// Phase B.2 — Program headers (Elf64_Phdr) + load-span validator.
+// ---------------------------------------------------------------
+
+inline constexpr Elf64_Word PT_NULL = 0;
+inline constexpr Elf64_Word PT_LOAD = 1;
+inline constexpr Elf64_Word PT_DYNAMIC = 2;
+inline constexpr Elf64_Word PT_INTERP = 3;
+inline constexpr Elf64_Word PT_NOTE = 4;
+inline constexpr Elf64_Word PT_PHDR = 6;
+
+inline constexpr Elf64_Word PF_X = 0x1u;
+inline constexpr Elf64_Word PF_W = 0x2u;
+inline constexpr Elf64_Word PF_R = 0x4u;
+
+struct Elf64_Phdr
+{
+    Elf64_Word p_type;
+    Elf64_Word p_flags;
+    Elf64_Off p_offset;
+    Elf64_Addr p_vaddr;
+    Elf64_Addr p_paddr;
+    Elf64_Xword p_filesz;
+    Elf64_Xword p_memsz;
+    Elf64_Xword p_align;
+};
+
+static_assert(sizeof(Elf64_Phdr) == 56, "Elf64_Phdr must be 56 bytes");
+
+struct ElfLoadSpan
+{
+    u64 min_paddr;
+    u64 max_paddr;
+    u64 span_bytes;
+    u32 load_segment_count;
+};
+
+/// Validate PT_LOAD program headers for overflow-safe physical/virtual
+/// bounds, filesz <= memsz, non-empty load set, and expected linked base
+/// (`expected_min_paddr`, e.g. 0x100000 for DuetOS).
+inline bool ComputeElfLoadSpan(const Elf64_Phdr* phdrs, u16 phnum, u64 expected_min_paddr, u64 max_allowed_paddr,
+                               ElfLoadSpan* out)
+{
+    if (phdrs == nullptr || phnum == 0 || out == nullptr)
+    {
+        return false;
+    }
+
+    bool any_load = false;
+    u64 min_p = ~0ULL;
+    u64 max_p = 0ULL;
+    u32 count = 0;
+
+    for (u16 i = 0; i < phnum; ++i)
+    {
+        const Elf64_Phdr& ph = phdrs[i];
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0ULL)
+        {
+            continue;
+        }
+        if (ph.p_filesz > ph.p_memsz)
+        {
+            return false;
+        }
+        if (ph.p_memsz > (~0ULL - ph.p_paddr))
+        {
+            return false;
+        }
+        if (ph.p_memsz > (~0ULL - ph.p_vaddr))
+        {
+            return false;
+        }
+        if (ph.p_filesz > (~0ULL - ph.p_offset))
+        {
+            return false;
+        }
+
+        const u64 seg_end = ph.p_paddr + ph.p_memsz;
+        if (seg_end > max_allowed_paddr)
+        {
+            return false;
+        }
+
+        if (!any_load || ph.p_paddr < min_p)
+        {
+            min_p = ph.p_paddr;
+        }
+        if (!any_load || seg_end > max_p)
+        {
+            max_p = seg_end;
+        }
+        any_load = true;
+        ++count;
+    }
+
+    if (!any_load || min_p != expected_min_paddr || max_p <= min_p)
+    {
+        return false;
+    }
+
+    out->min_paddr = min_p;
+    out->max_paddr = max_p;
+    out->span_bytes = max_p - min_p;
+    out->load_segment_count = count;
+    return true;
+}
+
+/// Verify that `entry_virt` lies inside an executable (PF_X) PT_LOAD segment.
+inline bool ValidateEntryInExecutableSegment(const Elf64_Phdr* phdrs, u16 phnum, u64 entry_virt)
+{
+    if (phdrs == nullptr || phnum == 0)
+    {
+        return false;
+    }
+    for (u16 i = 0; i < phnum; ++i)
+    {
+        const Elf64_Phdr& ph = phdrs[i];
+        if (ph.p_type != PT_LOAD || ph.p_memsz == 0ULL)
+        {
+            continue;
+        }
+        if ((ph.p_flags & PF_X) == 0u)
+        {
+            continue;
+        }
+        if (ph.p_memsz > (~0ULL - ph.p_vaddr))
+        {
+            continue;
+        }
+        if (entry_virt >= ph.p_vaddr && entry_virt < ph.p_vaddr + ph.p_memsz)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace duetos::boot::uefi::elf

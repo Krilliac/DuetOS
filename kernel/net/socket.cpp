@@ -110,6 +110,19 @@ bool IpEqual(Ipv4Address left, Ipv4Address right)
 }
 
 // Caller holds g_sock_lock.
+bool UdpSocketsConflictLocked(const Socket& a, bool b_is_ipv6, bool b_v6only)
+{
+    if (a.is_ipv6 == b_is_ipv6)
+        return true;
+    // AF_INET and AF_INET6 with IPV6_V6ONLY set do not conflict on the same port.
+    if (a.is_ipv6 && a.ipv6_v6only)
+        return false;
+    if (b_is_ipv6 && b_v6only)
+        return false;
+    return true;
+}
+
+// Caller holds g_sock_lock.
 u32 FindUdpBoundPort(u16 port)
 {
     for (u32 i = 0; i < kSocketPoolCap; ++i)
@@ -119,6 +132,54 @@ u32 FindUdpBoundPort(u16 port)
             return i;
     }
     return kSocketPoolCap;
+}
+
+// Caller holds g_sock_lock. Prefer an AF_INET socket, then fall back to a
+// dual-stack (non-V6ONLY) AF_INET6 socket bound to `::` or an appropriate
+// IPv4-mapped address (never delivering external wire IPv4 to `::ffff:127/8`).
+u32 FindUdpBoundForIpv4Locked(u16 port, bool is_loopback)
+{
+    u32 dual_stack_fallback = kSocketPoolCap;
+    for (u32 i = 0; i < kSocketPoolCap; ++i)
+    {
+        const Socket& s = g_pool[i];
+        if (!s.in_use || s.closing || s.type != kSocketTypeDgram || !s.bound || s.local_port != port)
+            continue;
+        if (s.family == kSocketDomainInet)
+        {
+            if (!is_loopback && s.local_ip.octets[0] == 127u)
+                continue;
+            return i;
+        }
+        if (s.family == kSocketDomainInet6 && !s.ipv6_v6only)
+        {
+            const bool v6_wild = Ipv6AddressIsZero(s.local_ip6);
+            const bool v6_mapped = Ipv6AddressIsV4Mapped(s.local_ip6);
+            const bool v6_mapped_lb = v6_mapped && (Ipv6AddressExtractV4Mapped(s.local_ip6).octets[0] == 127u);
+            if ((v6_wild || (v6_mapped && (is_loopback || !v6_mapped_lb))) && dual_stack_fallback == kSocketPoolCap)
+                dual_stack_fallback = i;
+        }
+    }
+    return dual_stack_fallback;
+}
+
+// Caller holds g_sock_lock. Find an AF_INET6 DGRAM socket bound to `port`
+// matching `dst_ip6` (exact address preferred over `::` wildcard).
+u32 FindUdpBoundForIpv6Locked(u16 port, const Ipv6Address& dst_ip6)
+{
+    u32 wildcard_fallback = kSocketPoolCap;
+    for (u32 i = 0; i < kSocketPoolCap; ++i)
+    {
+        const Socket& s = g_pool[i];
+        if (!s.in_use || s.closing || s.family != kSocketDomainInet6 || s.type != kSocketTypeDgram || !s.bound ||
+            s.local_port != port)
+            continue;
+        if (Ipv6AddressEqual(s.local_ip6, dst_ip6))
+            return i;
+        if (Ipv6AddressIsZero(s.local_ip6) && wildcard_fallback == kSocketPoolCap)
+            wildcard_fallback = i;
+    }
+    return wildcard_fallback;
 }
 
 u16 g_ephemeral_cursor = 49152;
@@ -176,6 +237,10 @@ struct SocketSnapshot
     u16 local_port = 0;
     Ipv4Address local_ip{};
     Ipv4Address peer_ip{};
+    Ipv6Address local_ip6{};
+    Ipv6Address peer_ip6{};
+    bool is_ipv6 = false;
+    bool ipv6_v6only = false;
     u16 peer_port = 0;
     tcp::TcbId tcb = tcp::kInvalidTcbId;
     i32 loopback_pipe_recv_idx = -1;
@@ -203,6 +268,10 @@ SocketSnapshot SnapshotSocketLocked(const Socket& s)
     out.local_port = s.local_port;
     out.local_ip = s.local_ip;
     out.peer_ip = s.peer_ip;
+    out.local_ip6 = s.local_ip6;
+    out.peer_ip6 = s.peer_ip6;
+    out.is_ipv6 = s.is_ipv6;
+    out.ipv6_v6only = s.ipv6_v6only;
     out.peer_port = s.peer_port;
     out.tcb = s.tcb;
     out.loopback_pipe_recv_idx = s.loopback_pipe_recv_idx;
@@ -293,6 +362,10 @@ bool TakeSocketTeardownLocked(Socket& s, SocketTeardown& out)
     s.peer_port = 0;
     s.local_ip = {};
     s.peer_ip = {};
+    s.local_ip6 = {};
+    s.peer_ip6 = {};
+    s.is_ipv6 = false;
+    s.ipv6_v6only = false;
     s.udp_count = 0;
     s.udp_head = 0;
     s.udp_tail = 0;
@@ -365,6 +438,10 @@ void PublishSocketLocked(Socket& s, u16 domain, u16 type, SocketDgram* rx)
     s.peer_port = 0;
     s.local_ip = {};
     s.peer_ip = {};
+    s.local_ip6 = {};
+    s.peer_ip6 = {};
+    s.is_ipv6 = (domain == kSocketDomainInet6);
+    s.ipv6_v6only = false;
     s.udp_head = 0;
     s.udp_tail = 0;
     s.udp_count = 0;
@@ -420,7 +497,7 @@ void SocketRegisterPollWakeCallback(SocketPollWakeFn fn)
 
 i32 SocketAlloc(u16 domain, u16 type)
 {
-    if (domain != kSocketDomainInet && domain != kSocketDomainUnix)
+    if (domain != kSocketDomainInet && domain != kSocketDomainInet6 && domain != kSocketDomainUnix)
     {
         KLOG_ONCE_WARN_V("net/socket", "SocketAlloc: unsupported domain", domain);
         return -1;
@@ -671,7 +748,8 @@ bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port)
             if (i == idx)
                 continue;
             const Socket& other = g_pool[i];
-            if (other.in_use && other.type == kSocketTypeDgram && other.bound && other.local_port == port)
+            if (other.in_use && other.type == kSocketTypeDgram && other.bound && other.local_port == port &&
+                UdpSocketsConflictLocked(other, s.is_ipv6, s.ipv6_v6only))
                 return false;
         }
         s.local_port = port;
@@ -684,6 +762,8 @@ bool SocketBind(u32 idx, Ipv4Address local_ip, u16 local_port)
         s.local_port = local_port;
     }
     s.local_ip = local_ip;
+    if (s.is_ipv6)
+        s.local_ip6 = IpZero(local_ip) ? Ipv6Address{} : Ipv6AddressFromV4Mapped(local_ip);
     s.iface_index = local_iface_index;
     s.bound = true;
     ++g_stats.binds;
@@ -716,6 +796,17 @@ bool SocketListen(u32 idx, u32 backlog)
         sync::SpinLockRelease(g_sock_lock, flags);
         return true;
     }
+    const bool is_v6 = s.is_ipv6;
+    const bool v6_only = s.ipv6_v6only;
+    const Ipv6Address ip6 = s.local_ip6;
+    if (is_v6 && (v6_only || (!Ipv6AddressIsZero(ip6) && !Ipv6AddressIsV4Mapped(ip6))))
+    {
+        // Pure IPv6 listener (e.g. `::1` or IPV6_V6ONLY `::`): served by IPv6
+        // loopback short-circuit without binding an IPv4 TCB.
+        s.listening = true;
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return true;
+    }
     if (backlog == 0)
         backlog = 1;
     const u32 cap = (backlog > tcp::kListenBacklogMax) ? tcp::kListenBacklogMax : backlog;
@@ -729,13 +820,13 @@ bool SocketListen(u32 idx, u32 backlog)
         if (!InterfaceForLocalAddress(ip, &iface_index) &&
             !ActiveIpv4ConfigRead(&iface_index, &config, Ipv4ConfigRequirement::AddressOnly))
         {
-            if (ip.octets[0] != 127)
+            if (ip.octets[0] != 127 && !is_v6)
                 return false;
             iface_index = 0;
         }
     }
     const tcp::TcbId tcb = tcp::Listen(iface_index, ip, port, cap);
-    if (tcb == tcp::kInvalidTcbId && ip.octets[0] != 127)
+    if (tcb == tcp::kInvalidTcbId && ip.octets[0] != 127 && !is_v6)
         return false;
     flags = sync::SpinLockAcquire(g_sock_lock);
     // The pool lock was dropped across tcp::Listen — a close or a
@@ -798,8 +889,13 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         i32 listener_idx = -1;
         for (u32 i = 0; i < kSocketPoolCap; ++i)
         {
+            const bool v6_accepts_v4 = g_pool[i].family == kSocketDomainInet6 && !g_pool[i].ipv6_v6only &&
+                                       (Ipv6AddressIsZero(g_pool[i].local_ip6) ||
+                                        (Ipv6AddressIsV4Mapped(g_pool[i].local_ip6) &&
+                                         (IpZero(Ipv6AddressExtractV4Mapped(g_pool[i].local_ip6)) ||
+                                          IpEqual(Ipv6AddressExtractV4Mapped(g_pool[i].local_ip6), peer_ip))));
             if (g_pool[i].in_use && g_pool[i].type == kSocketTypeStream && g_pool[i].listening &&
-                g_pool[i].local_port == peer_port)
+                g_pool[i].local_port == peer_port && (g_pool[i].family == kSocketDomainInet || v6_accepts_v4))
             {
                 listener_idx = static_cast<i32>(i);
                 break;
@@ -815,10 +911,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
             sync::SpinLockRelease(g_sock_lock, flags);
             return false;
         }
+        const u16 listener_family = g_pool[listener_idx].family;
         // SocketAlloc / PipeAlloc both allocate, so the lock has to go
         // before either; the pairing below re-validates both ends.
         sync::SpinLockRelease(g_sock_lock, flags);
-        const i32 accepted_idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+        const i32 accepted_idx = SocketAlloc(listener_family, kSocketTypeStream);
         if (accepted_idx < 0)
             return false;
         const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
@@ -852,6 +949,8 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         Socket& cs = g_pool[idx];
         Socket& as = g_pool[accepted_idx];
         cs.peer_ip = peer_ip;
+        if (cs.is_ipv6)
+            cs.peer_ip6 = Ipv6AddressFromV4Mapped(peer_ip);
         cs.peer_port = peer_port;
         cs.connected = true;
         cs.loopback_paired = true;
@@ -862,6 +961,11 @@ bool SocketConnect(u32 idx, Ipv4Address peer_ip, u16 peer_port)
         as.bound = true;
         Ipv4Address loopback_ip = {{127, 0, 0, 1}};
         as.peer_ip = loopback_ip;
+        if (as.is_ipv6)
+        {
+            as.local_ip6 = Ipv6AddressFromV4Mapped(peer_ip);
+            as.peer_ip6 = Ipv6AddressFromV4Mapped(loopback_ip);
+        }
         as.peer_port = 0;
         as.connected = true;
         as.loopback_paired = true;
@@ -971,11 +1075,13 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     }
     if (l.tcb == tcp::kInvalidTcbId)
     {
-        const bool local_only = (l.family == kSocketDomainUnix || l.local_ip.octets[0] == 127);
+        const bool local_only =
+            (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
         sync::SpinLockRelease(g_sock_lock, flags);
         return local_only ? -11 : -1;
     }
     const tcp::TcbId listener_tcb = l.tcb;
+    const u16 listener_family = l.family;
     sync::SpinLockRelease(g_sock_lock, flags);
     Ipv4Address peer_ip;
     u16 peer_port;
@@ -990,7 +1096,7 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
         return -11; // EAGAIN
     }
 
-    const i32 new_idx = SocketAlloc(kSocketDomainInet, kSocketTypeStream);
+    const i32 new_idx = SocketAlloc(listener_family, kSocketTypeStream);
     if (new_idx < 0)
     {
         tcp::Abort(child);
@@ -1004,11 +1110,15 @@ i32 SocketAcceptNonblocking(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out
     Socket& cs = g_pool[new_idx];
     cs.tcb = child;
     cs.peer_ip = peer_ip;
+    if (cs.is_ipv6)
+        cs.peer_ip6 = Ipv6AddressFromV4Mapped(peer_ip);
     cs.peer_port = peer_port;
     cs.connected = true;
     if (have_local_endpoint)
     {
         cs.local_ip = le_ip;
+        if (cs.is_ipv6)
+            cs.local_ip6 = Ipv6AddressFromV4Mapped(le_ip);
         cs.local_port = le_port;
         cs.bound = true;
     }
@@ -1047,7 +1157,8 @@ i32 SocketAccept(u32 listener_idx, Ipv4Address* out_peer_ip, u16* out_peer_port)
             return -1;
         }
         const tcp::TcbId listener_tcb = l.tcb;
-        const bool local_only = (l.family == kSocketDomainUnix || l.local_ip.octets[0] == 127);
+        const bool local_only =
+            (l.family == kSocketDomainUnix || l.family == kSocketDomainInet6 || l.local_ip.octets[0] == 127);
         if (listener_tcb == tcp::kInvalidTcbId)
         {
             if (!local_only)
@@ -1134,18 +1245,21 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
         state = SnapshotSocketLocked(s);
     }
     // Loopback UDP short-circuit (127.x.x.x): deliver directly to a locally
-    // bound AF_INET SOCK_DGRAM socket without requiring an active physical NIC.
+    // bound AF_INET (or dual-stack AF_INET6) SOCK_DGRAM socket without
+    // requiring an active physical NIC.
     if (dst.octets[0] == 127)
     {
         bool delivered = false;
         {
             sync::SpinLockGuard guard(g_sock_lock);
             ++g_stats.dgram_tx;
-            const u32 target_idx = FindUdpBoundPort(port);
+            const u32 target_idx = FindUdpBoundForIpv4Locked(port, /*is_loopback=*/true);
             if (target_idx != kSocketPoolCap)
             {
                 Socket& target = g_pool[target_idx];
-                if (target.in_use && !target.closing && target.family == kSocketDomainInet &&
+                if (target.in_use && !target.closing &&
+                    (target.family == kSocketDomainInet ||
+                     (target.family == kSocketDomainInet6 && !target.ipv6_v6only)) &&
                     target.type == kSocketTypeDgram && (target.shutdown_flags & 0x1) == 0 && target.udp_rx != nullptr)
                 {
                     if (target.udp_count < kSocketUdpRxQueueCap)
@@ -1153,7 +1267,11 @@ i64 SocketSendDgram(u32 idx, Ipv4Address dst_ip, u16 dst_port, const u8* data, u
                         SocketDgram& d = target.udp_rx[target.udp_head];
                         target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
                         ++target.udp_count;
-                        d.src_ip = IpZero(state.local_ip) ? Ipv4Address{{127, 0, 0, 1}} : state.local_ip;
+                        const Ipv4Address src_v4 =
+                            IpZero(state.local_ip) ? Ipv4Address{{127, 0, 0, 1}} : state.local_ip;
+                        d.src_ip = src_v4;
+                        d.src_ip6 = Ipv6AddressFromV4Mapped(src_v4);
+                        d.is_ipv6 = target.is_ipv6;
                         d.src_port = state.local_port;
                         d.src_unix_path_len = 0;
                         const u32 to_copy = (len < kSocketDgramPayloadCap) ? len : kSocketDgramPayloadCap;
@@ -1545,7 +1663,7 @@ bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 ds
     bool delivered = false;
     {
         sync::SpinLockGuard guard(g_sock_lock);
-        const u32 owner_idx = FindUdpBoundPort(dst_port);
+        const u32 owner_idx = FindUdpBoundForIpv4Locked(dst_port, /*is_loopback=*/false);
         if (owner_idx != kSocketPoolCap)
         {
             owned = true;
@@ -1564,6 +1682,8 @@ bool SocketUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 ds
                 s.udp_head = (s.udp_head + 1) % kSocketUdpRxQueueCap;
                 ++s.udp_count;
                 d.src_ip = src_ip;
+                d.src_ip6 = Ipv6AddressFromV4Mapped(src_ip);
+                d.is_ipv6 = s.is_ipv6;
                 d.src_port = src_port;
                 d.src_unix_path_len = 0;
                 const u32 to_copy = (len < kSocketDgramPayloadCap) ? static_cast<u32>(len) : kSocketDgramPayloadCap;
@@ -2244,6 +2364,516 @@ u32 SocketGetBufSizes(u32 idx, bool is_send)
     if (!g_pool[idx].in_use || g_pool[idx].closing)
         return 65536;
     return is_send ? g_pool[idx].opt_sndbuf : g_pool[idx].opt_rcvbuf;
+}
+
+void SocketSetIpv6V6Only(u32 idx, bool enable)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    if (g_pool[idx].in_use && !g_pool[idx].closing && g_pool[idx].is_ipv6)
+        g_pool[idx].ipv6_v6only = enable;
+}
+
+bool SocketGetIpv6V6Only(u32 idx)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    sync::SpinLockGuard guard(g_sock_lock);
+    return g_pool[idx].in_use && !g_pool[idx].closing && g_pool[idx].is_ipv6 && g_pool[idx].ipv6_v6only;
+}
+
+bool SocketBindV6(u32 idx, const Ipv6Address& local_ip6, u16 local_port)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    if (local_port != 0 && local_port < 1024)
+        return false;
+
+    const bool is_v4_mapped = Ipv6AddressIsV4Mapped(local_ip6);
+    const Ipv4Address mapped_v4 = is_v4_mapped ? Ipv6AddressExtractV4Mapped(local_ip6) : Ipv4Address{};
+    u32 local_iface_index = kInvalidNetInterfaceIndex;
+    if (is_v4_mapped && !IpZero(mapped_v4))
+        (void)InterfaceForLocalAddress(mapped_v4, &local_iface_index);
+
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return false;
+    const u16 sock_type = SocketTypeOf(idx);
+    if (sock_type == kSocketTypeDgram && local_port != 0 && NetUdpPortBoundByKernel(local_port))
+        return false;
+
+    sync::SpinLockGuard guard(g_sock_lock);
+    Socket& s = pin.mutable_socket();
+    if (!s.in_use || s.closing || !s.is_ipv6 || s.bound)
+        return false;
+    if (is_v4_mapped && s.ipv6_v6only)
+        return false;
+
+    if (s.type == kSocketTypeDgram)
+    {
+        u16 port = local_port;
+        if (port == 0)
+            port = AllocEphemeralUdpPort();
+        if (port == 0)
+            return false;
+        for (u32 i = 0; i < kSocketPoolCap; ++i)
+        {
+            if (i == idx)
+                continue;
+            const Socket& other = g_pool[i];
+            if (other.in_use && !other.closing && other.type == kSocketTypeDgram && other.bound &&
+                other.local_port == port && UdpSocketsConflictLocked(other, true, s.ipv6_v6only))
+                return false;
+        }
+        s.local_port = port;
+    }
+    else
+    {
+        s.local_port = local_port;
+    }
+    s.local_ip6 = local_ip6;
+    s.local_ip = mapped_v4;
+    s.iface_index = local_iface_index;
+    s.bound = true;
+    ++g_stats.binds;
+    return true;
+}
+
+bool SocketConnectV6(u32 idx, const Ipv6Address& peer_ip6, u16 peer_port)
+{
+    if (idx >= kSocketPoolCap)
+        return false;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return false;
+    (void)ReconcileRetiredStreamTcb(pin);
+
+    auto flags = sync::SpinLockAcquire(g_sock_lock);
+    Socket& s = pin.mutable_socket();
+    if (!s.in_use || s.closing || !s.is_ipv6)
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
+
+    const bool is_v4_mapped = Ipv6AddressIsV4Mapped(peer_ip6);
+    if (is_v4_mapped && s.ipv6_v6only)
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return false;
+    }
+
+    if (s.type == kSocketTypeDgram)
+    {
+        if (!s.bound)
+        {
+            const u16 ephem = AllocEphemeralUdpPort();
+            if (ephem == 0)
+            {
+                sync::SpinLockRelease(g_sock_lock, flags);
+                return false;
+            }
+            s.local_port = ephem;
+            s.bound = true;
+        }
+        s.peer_ip6 = peer_ip6;
+        s.peer_ip = is_v4_mapped ? Ipv6AddressExtractV4Mapped(peer_ip6) : Ipv4Address{};
+        s.peer_port = peer_port;
+        s.connected = true;
+        ++g_stats.connects;
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return true;
+    }
+
+    if (is_v4_mapped)
+    {
+        const Ipv4Address v4_peer = Ipv6AddressExtractV4Mapped(peer_ip6);
+        sync::SpinLockRelease(g_sock_lock, flags);
+        if (!SocketConnect(idx, v4_peer, peer_port))
+            return false;
+        sync::SpinLockGuard guard(g_sock_lock);
+        if (g_pool[idx].in_use && !g_pool[idx].closing)
+            g_pool[idx].peer_ip6 = peer_ip6;
+        return true;
+    }
+
+    // Native IPv6 SOCK_STREAM loopback short-circuit (`::1`).
+    if (Ipv6AddressIsLoopback(peer_ip6))
+    {
+        i32 listener_idx = -1;
+        for (u32 i = 0; i < kSocketPoolCap; ++i)
+        {
+            if (g_pool[i].in_use && !g_pool[i].closing && g_pool[i].is_ipv6 && g_pool[i].type == kSocketTypeStream &&
+                g_pool[i].listening && g_pool[i].local_port == peer_port &&
+                (Ipv6AddressIsZero(g_pool[i].local_ip6) || Ipv6AddressIsLoopback(g_pool[i].local_ip6)))
+            {
+                listener_idx = static_cast<i32>(i);
+                break;
+            }
+        }
+        if (listener_idx < 0 || g_pool[listener_idx].loopback_pending_accept_idx != -1)
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            return false;
+        }
+        sync::SpinLockRelease(g_sock_lock, flags);
+
+        const i32 accepted_idx = SocketAlloc(kSocketDomainInet6, kSocketTypeStream);
+        if (accepted_idx < 0)
+            return false;
+        const i32 c2s_pipe = ::duetos::ipc::PipeAlloc();
+        if (c2s_pipe < 0)
+        {
+            SocketRelease(static_cast<u32>(accepted_idx));
+            return false;
+        }
+        const i32 s2c_pipe = ::duetos::ipc::PipeAlloc();
+        if (s2c_pipe < 0)
+        {
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            SocketRelease(static_cast<u32>(accepted_idx));
+            return false;
+        }
+
+        flags = sync::SpinLockAcquire(g_sock_lock);
+        if (!g_pool[idx].in_use || g_pool[idx].closing || !g_pool[listener_idx].in_use ||
+            g_pool[listener_idx].closing || g_pool[listener_idx].loopback_pending_accept_idx != -1)
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(c2s_pipe));
+            ::duetos::ipc::PipeReleaseRead(static_cast<u32>(s2c_pipe));
+            ::duetos::ipc::PipeReleaseWrite(static_cast<u32>(s2c_pipe));
+            SocketRelease(static_cast<u32>(accepted_idx));
+            return false;
+        }
+        Socket& cs = g_pool[idx];
+        Socket& as = g_pool[accepted_idx];
+        cs.peer_ip6 = peer_ip6;
+        cs.peer_port = peer_port;
+        cs.connected = true;
+        cs.loopback_paired = true;
+        cs.loopback_pipe_send_idx = c2s_pipe;
+        cs.loopback_pipe_recv_idx = s2c_pipe;
+
+        as.local_ip6 = peer_ip6;
+        as.local_port = peer_port;
+        as.bound = true;
+        as.peer_ip6 = Ipv6AddressLoopback();
+        as.peer_port = cs.local_port;
+        as.connected = true;
+        as.loopback_paired = true;
+        as.loopback_pipe_send_idx = s2c_pipe;
+        as.loopback_pipe_recv_idx = c2s_pipe;
+
+        g_pool[listener_idx].loopback_pending_accept_idx = accepted_idx;
+        sched::WaitQueueWakeAll(&g_pool[listener_idx].accept_wq);
+        ++g_stats.connects;
+        sync::SpinLockRelease(g_sock_lock, flags);
+        NotifySocketPollWake();
+        return true;
+    }
+
+    sync::SpinLockRelease(g_sock_lock, flags);
+    return false;
+}
+
+i32 SocketAcceptNonblockingV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* out_peer_port)
+{
+    Ipv4Address peer_ip4{};
+    u16 peer_port = 0;
+    const i32 accepted = SocketAcceptNonblocking(listener_idx, &peer_ip4, &peer_port);
+    if (accepted < 0)
+        return accepted;
+    SocketGetPeerNameV6(static_cast<u32>(accepted), out_peer_ip6, out_peer_port);
+    return accepted;
+}
+
+i32 SocketAcceptV6(u32 listener_idx, Ipv6Address* out_peer_ip6, u16* out_peer_port)
+{
+    Ipv4Address peer_ip4{};
+    u16 peer_port = 0;
+    const i32 accepted = SocketAccept(listener_idx, &peer_ip4, &peer_port);
+    if (accepted < 0)
+        return accepted;
+    SocketGetPeerNameV6(static_cast<u32>(accepted), out_peer_ip6, out_peer_port);
+    return accepted;
+}
+
+i64 SocketSendtoV6(u32 idx, const Ipv6Address& dst_ip6, u16 dst_port, const u8* data, u32 len)
+{
+    if (idx >= kSocketPoolCap)
+        return -9;
+    if (len > 0 && data == nullptr)
+        return -14;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return -9;
+    SocketSnapshot state;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        const Socket& s = *pin.socket;
+        if (!s.in_use || s.closing || !s.is_ipv6 || s.type != kSocketTypeDgram)
+            return -88;
+        state = SnapshotSocketLocked(s);
+    }
+    if ((state.shutdown_flags & 0x2) != 0)
+        return -32;
+
+    Ipv6Address dst = dst_ip6;
+    u16 port = dst_port;
+    if (port == 0 && state.connected)
+    {
+        dst = state.peer_ip6;
+        port = state.peer_port;
+    }
+    if (port == 0)
+        return -39;
+
+    if (!state.bound)
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        const u16 ephem = AllocEphemeralUdpPort();
+        if (ephem == 0)
+            return -98;
+        Socket& s = pin.mutable_socket();
+        if (!s.in_use || s.closing || s.type != kSocketTypeDgram)
+            return -88;
+        s.local_port = ephem;
+        s.local_ip6 = {};
+        s.bound = true;
+        state = SnapshotSocketLocked(s);
+    }
+
+    // Dual-stack IPv4-mapped `::ffff:a.b.c.d`.
+    if (Ipv6AddressIsV4Mapped(dst))
+    {
+        if (state.ipv6_v6only)
+            return -101; // -ENETUNREACH
+        const Ipv4Address dst_v4 = Ipv6AddressExtractV4Mapped(dst);
+        return SocketSendDgram(idx, dst_v4, port, data, len);
+    }
+
+    // IPv6 loopback short-circuit (`::1`).
+    if (Ipv6AddressIsLoopback(dst))
+    {
+        bool delivered = false;
+        {
+            sync::SpinLockGuard guard(g_sock_lock);
+            ++g_stats.dgram_tx;
+            const u32 target_idx = FindUdpBoundForIpv6Locked(port, dst);
+            if (target_idx != kSocketPoolCap)
+            {
+                Socket& target = g_pool[target_idx];
+                if (target.in_use && !target.closing && target.is_ipv6 && target.type == kSocketTypeDgram &&
+                    (target.shutdown_flags & 0x1) == 0 && target.udp_rx != nullptr)
+                {
+                    if (target.udp_count < kSocketUdpRxQueueCap)
+                    {
+                        SocketDgram& d = target.udp_rx[target.udp_head];
+                        target.udp_head = (target.udp_head + 1) % kSocketUdpRxQueueCap;
+                        ++target.udp_count;
+                        d.src_ip = {};
+                        d.src_ip6 = Ipv6AddressIsZero(state.local_ip6) ? Ipv6AddressLoopback() : state.local_ip6;
+                        d.is_ipv6 = true;
+                        d.src_port = state.local_port;
+                        d.src_unix_path_len = 0;
+                        const u32 to_copy = (len < kSocketDgramPayloadCap) ? len : kSocketDgramPayloadCap;
+                        d.len = to_copy;
+                        for (u32 i = 0; i < to_copy; ++i)
+                            d.payload[i] = data[i];
+                        sched::WaitQueueWakeOne(&target.read_wq);
+                        delivered = true;
+                    }
+                    else
+                    {
+                        ++g_stats.dgram_dropped;
+                    }
+                }
+            }
+        }
+        if (delivered)
+            NotifySocketPollWake();
+        return static_cast<i64>(len);
+    }
+
+    // Real IPv6 wire UDP TX through a bound interface.
+    u32 iface_index = state.iface_index;
+    if (iface_index == kInvalidNetInterfaceIndex || !InterfaceIsBound(iface_index))
+    {
+        iface_index = kInvalidNetInterfaceIndex;
+        const u64 count = InterfaceCount();
+        for (u32 i = 0; i < count; ++i)
+        {
+            if (InterfaceIsBound(i))
+            {
+                iface_index = i;
+                break;
+            }
+        }
+        if (iface_index == kInvalidNetInterfaceIndex)
+            return -100; // -ENETDOWN
+    }
+
+    const Ipv6Address src6 = Ipv6AddressIsZero(state.local_ip6) ? Ipv6InterfaceLinkLocal(iface_index) : state.local_ip6;
+    MacAddress dst_mac{};
+    if (dst.octets[0] == 0xFFu)
+    {
+        // RFC 2464 §7: IPv6 multicast Ethernet mapping 33:33:xx:xx:xx:xx.
+        dst_mac.octets[0] = 0x33u;
+        dst_mac.octets[1] = 0x33u;
+        dst_mac.octets[2] = dst.octets[12];
+        dst_mac.octets[3] = dst.octets[13];
+        dst_mac.octets[4] = dst.octets[14];
+        dst_mac.octets[5] = dst.octets[15];
+    }
+    else
+    {
+        for (u8& b : dst_mac.octets)
+            b = 0xFFu;
+    }
+
+    if (!Ipv6SendUdp(iface_index, dst_mac, dst, port, src6, state.local_port, data, len))
+        return -101;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        ++g_stats.dgram_tx;
+    }
+    return static_cast<i64>(len);
+}
+
+i64 SocketRecvDgramExV6(u32 idx, u8* out, u32 cap, u32* out_len, Ipv6Address* out_src_ip6, u16* out_src_port,
+                        bool nonblocking)
+{
+    if (idx >= kSocketPoolCap)
+        return -9;
+    if (cap > 0 && out == nullptr)
+        return -14;
+    SocketOperationPin pin(idx);
+    if (!pin)
+        return -9;
+    auto flags = sync::SpinLockAcquire(g_sock_lock);
+    Socket& s = pin.mutable_socket();
+    if (!s.in_use || s.closing || s.type != kSocketTypeDgram)
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return -88;
+    }
+    while (s.in_use && !s.closing && s.type == kSocketTypeDgram && s.udp_count == 0)
+    {
+        if ((s.shutdown_flags & 0x1) != 0)
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            return 0;
+        }
+        if (nonblocking)
+        {
+            sync::SpinLockRelease(g_sock_lock, flags);
+            return -11; // -EAGAIN
+        }
+        sync::SpinLockRelease(g_sock_lock, flags);
+        sched::WaitQueueBlockTimeout(&s.read_wq, /*ticks=*/5);
+        flags = sync::SpinLockAcquire(g_sock_lock);
+    }
+    if (!s.in_use || s.closing || s.type != kSocketTypeDgram || s.udp_rx == nullptr)
+    {
+        sync::SpinLockRelease(g_sock_lock, flags);
+        return -9;
+    }
+    SocketDgram& d = s.udp_rx[s.udp_tail];
+    s.udp_tail = (s.udp_tail + 1) % kSocketUdpRxQueueCap;
+    --s.udp_count;
+    const u32 to_copy = (d.len < cap) ? d.len : cap;
+    for (u32 i = 0; i < to_copy; ++i)
+        out[i] = d.payload[i];
+    if (out_len != nullptr)
+        *out_len = d.len;
+    if (out_src_ip6 != nullptr)
+        *out_src_ip6 = d.is_ipv6 ? d.src_ip6 : Ipv6AddressFromV4Mapped(d.src_ip);
+    if (out_src_port != nullptr)
+        *out_src_port = d.src_port;
+    ++g_stats.dgram_rx;
+    sync::SpinLockRelease(g_sock_lock, flags);
+    return static_cast<i64>(to_copy);
+}
+
+void SocketGetSockNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing)
+        return;
+    if (out_ip6 != nullptr)
+        *out_ip6 = s.is_ipv6 ? s.local_ip6 : (IpZero(s.local_ip) ? Ipv6Address{} : Ipv6AddressFromV4Mapped(s.local_ip));
+    if (out_port != nullptr)
+        *out_port = s.local_port;
+}
+
+void SocketGetPeerNameV6(u32 idx, Ipv6Address* out_ip6, u16* out_port)
+{
+    if (idx >= kSocketPoolCap)
+        return;
+    sync::SpinLockGuard guard(g_sock_lock);
+    const Socket& s = g_pool[idx];
+    if (!s.in_use || s.closing)
+        return;
+    if (out_ip6 != nullptr)
+        *out_ip6 = s.is_ipv6 ? s.peer_ip6 : (IpZero(s.peer_ip) ? Ipv6Address{} : Ipv6AddressFromV4Mapped(s.peer_ip));
+    if (out_port != nullptr)
+        *out_port = s.peer_port;
+}
+
+bool SocketUdpDispatchV6(u32 iface_index, const Ipv6Address& src_ip6, const Ipv6Address& dst_ip6, u16 src_port,
+                         u16 dst_port, const void* payload, u64 len)
+{
+    (void)iface_index;
+    if (payload == nullptr && len > 0)
+        return false;
+    bool owned = false;
+    bool delivered = false;
+    {
+        sync::SpinLockGuard guard(g_sock_lock);
+        // Match only a socket bound specifically to dst_ip6 or wildcard `::`.
+        const u32 owner_idx = FindUdpBoundForIpv6Locked(dst_port, dst_ip6);
+        if (owner_idx != kSocketPoolCap)
+        {
+            owned = true;
+            Socket& s = g_pool[owner_idx];
+            if (s.closing || (s.shutdown_flags & 0x1) != 0 || s.udp_rx == nullptr)
+            {
+                ++g_stats.dgram_dropped;
+            }
+            else if (s.udp_count == kSocketUdpRxQueueCap)
+            {
+                ++g_stats.dgram_dropped;
+            }
+            else
+            {
+                SocketDgram& d = s.udp_rx[s.udp_head];
+                s.udp_head = (s.udp_head + 1) % kSocketUdpRxQueueCap;
+                ++s.udp_count;
+                d.src_ip = Ipv6AddressIsV4Mapped(src_ip6) ? Ipv6AddressExtractV4Mapped(src_ip6) : Ipv4Address{};
+                d.src_ip6 = src_ip6;
+                d.is_ipv6 = true;
+                d.src_port = src_port;
+                d.src_unix_path_len = 0;
+                const u32 to_copy = (len < kSocketDgramPayloadCap) ? static_cast<u32>(len) : kSocketDgramPayloadCap;
+                d.len = to_copy;
+                const auto* p = static_cast<const u8*>(payload);
+                for (u32 i = 0; i < to_copy; ++i)
+                    d.payload[i] = p[i];
+                sched::WaitQueueWakeOne(&s.read_wq);
+                delivered = true;
+            }
+        }
+    }
+    if (delivered)
+        NotifySocketPollWake();
+    return owned;
 }
 
 } // namespace duetos::net

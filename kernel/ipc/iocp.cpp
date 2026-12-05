@@ -1,6 +1,7 @@
 #include "ipc/iocp.h"
 
 #include "core/panic.h"
+#include "ipc/handle_table.h"
 #include "log/klog.h"
 #include "mm/kheap.h"
 
@@ -404,6 +405,78 @@ void IocpSelfTest()
         ::duetos::core::Panic("ipc/iocp", "self-test: heap port post/wait round-trip corrupted the completion");
     KObjectRelease(&heap->base);
     // heap is now freed — must not be touched again.
+
+    // Duplicated-handle close refcounting: closing alias #1 keeps the port
+    // open while alias #2 remains live; closing alias #2 drops handle_count
+    // to 0 even while a transient lookup pin (simulating a parked IocpWait
+    // consumer) holds refcount > 1, triggering IocpClose + waking waiters.
+    {
+        auto dup_port_r = IocpCreate();
+        if (!dup_port_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup IocpCreate failed");
+        IocpPort* dup_port = dup_port_r.value();
+
+        HandleTable table{};
+        const u64 iocp_rights =
+            kHandleRightRead | kHandleRightWrite | kHandleRightWait | kHandleRightDuplicate | kHandleRightDestroy;
+        auto h1_r = HandleTableInsert(table, &dup_port->base, iocp_rights);
+        if (!h1_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup HandleTableInsert failed");
+        if (KObjectHandleCount(&dup_port->base) != 1 || KObjectRefcount(&dup_port->base) != 1)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup initial handle/refcount mismatch");
+
+        auto h2_r = HandleTableDuplicate(table, table, h1_r.value());
+        if (!h2_r.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup HandleTableDuplicate failed");
+        if (KObjectHandleCount(&dup_port->base) != 2 || KObjectRefcount(&dup_port->base) != 2)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup handle/refcount != 2 after duplicate");
+
+        // Simulate a consumer parked in IocpWait holding a transient lookup pin.
+        KObject* wait_pin = HandleTableLookupRef(table, h2_r.value(), KObjectType::Iocp, kHandleRightRead);
+        if (wait_pin != &dup_port->base)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup lookup pin failed");
+        if (KObjectHandleCount(&dup_port->base) != 2 || KObjectRefcount(&dup_port->base) != 3)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup lookup pin mutated handle_count or missed refcount");
+
+        // Close alias #1: handle_count drops 2 -> 1, port MUST stay open.
+        auto d1 = HandleTableDetach(table, h1_r.value(), KObjectType::Iocp, kHandleRightDestroy);
+        if (!d1.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup first detach failed");
+        if (KObjectHandleCount(d1.value()) != 1)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup handle_count != 1 after first close");
+        if (KObjectHandleCount(d1.value()) == 0)
+            IocpClose(dup_port);
+        KObjectRelease(d1.value());
+        if (dup_port->closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port closed prematurely while duplicate handle alive");
+
+        IocpCompletion after_first_close = {};
+        after_first_close.completion_key = 0xD00D;
+        if (!IocpTryPost(dup_port, after_first_close))
+            ::duetos::core::Panic("ipc/iocp", "self-test: port refused post while duplicate handle alive");
+        IocpCompletion drained_dup = {};
+        if (!IocpTryPop(dup_port, &drained_dup) || drained_dup.completion_key != 0xD00D)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port pop failed while duplicate handle alive");
+
+        // Close alias #2 (last handle): handle_count drops 1 -> 0 while
+        // wait_pin still keeps refcount == 2 -> IocpClose runs and wakes wait.
+        auto d2 = HandleTableDetach(table, h2_r.value(), KObjectType::Iocp, kHandleRightDestroy);
+        if (!d2.has_value())
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup second detach failed");
+        if (KObjectHandleCount(d2.value()) != 0 || KObjectRefcount(d2.value()) != 2)
+            ::duetos::core::Panic("ipc/iocp", "self-test: dup final handle_count/refcount mismatch");
+        if (KObjectHandleCount(d2.value()) == 0)
+            IocpClose(dup_port);
+        KObjectRelease(d2.value());
+        if (!dup_port->closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: port did not close when last handle detached");
+        if (IocpWait(dup_port, &drained_dup, /*timeout_ticks=*/0) != IocpWaitResult::Closed)
+            ::duetos::core::Panic("ipc/iocp", "self-test: waiter did not observe Closed on last handle close");
+
+        // Drop the parked waiter's transient lookup pin -> frees dup_port.
+        KObjectRelease(wait_pin);
+        HandleTableDrain(table);
+    }
 
     KLOG_INFO("ipc/iocp", "self-test PASS");
 }

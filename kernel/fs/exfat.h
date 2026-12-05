@@ -208,6 +208,32 @@ inline u16 ExfatComputeSetChecksum(const u8* entries, u32 entry_count)
     return checksum;
 }
 
+/// True iff `ch` is a safe-ASCII printable exFAT path-component character:
+/// printable ASCII `[0x20, 0x7E]` excluding illegal FAT/exFAT filename
+/// characters `"`, `*`, `/`, `:`, `<`, `>`, `?`, `\`, `|`.
+inline constexpr bool ExfatIsValidPathChar(u8 ch)
+{
+    if (ch < 0x20u || ch >= 0x7Fu)
+    {
+        return false;
+    }
+    switch (static_cast<char>(ch))
+    {
+    case '"':
+    case '*':
+    case '/':
+    case ':':
+    case '<':
+    case '>':
+    case '?':
+    case '\\':
+    case '|':
+        return false;
+    default:
+        return true;
+    }
+}
+
 /// Overflow-safe in-place write span check: true iff `[offset, offset+len)`
 /// stays inside `size_bytes` without `u64` wraparound.
 inline bool ExfatCheckedInPlaceSpan(u64 offset, u64 len, u64 size_bytes)

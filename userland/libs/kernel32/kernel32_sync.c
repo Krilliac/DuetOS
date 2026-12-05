@@ -1782,8 +1782,13 @@ __declspec(dllexport) BOOL GetExitCodeThread(HANDLE hThread, DWORD* lpExitCode)
     return 1;
 }
 
+extern void kernel32_fls_drain_current_thread(void);
+
 __declspec(dllexport) WIN32_NORETURN void ExitThread(DWORD dwExitCode)
 {
+    /* Run FLS cleanup callbacks for this thread (and any remaining fibers on
+     * it) in ring 3 before terminating the task. */
+    kernel32_fls_drain_current_thread();
     /* SYS_EXIT terminates only the current task and records its
      * thread exit code; other tasks in the process continue. */
     __asm__ volatile("int $0x80" : : "a"((long long)0) /* SYS_EXIT */, "D"((long long)dwExitCode));

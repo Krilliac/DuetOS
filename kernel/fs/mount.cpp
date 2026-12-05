@@ -136,6 +136,14 @@ MountId VfsMount(const char* mount_point, FsType fs_type, u32 block_handle)
                     g_mounts[i].read_only = true;
                 }
             }
+            else if (fs_type == FsType::Ext4)
+            {
+                const ext4::Volume* vol = ext4::Ext4VolumeByHandle(block_handle);
+                if (vol == nullptr || !ext4::Ext4IsWritable(*vol))
+                {
+                    g_mounts[i].read_only = true;
+                }
+            }
             ++g_mount_count;
             KLOG_INFO_S("fs/mount", "registered", "mount_point", mount_point);
             return i;
@@ -514,21 +522,23 @@ bool RamVolLookup(u32 block_handle, const char* subpath, void* out_node)
 
 constinit VfsBackendOps g_ramvol_ops = {&RamVolLookup};
 
-// ext4 read backend. Resolves a (possibly multi-component) path under
-// the ext4 root by walking one directory at a time: read the root
-// inode, find the next component in it, descend into the child inode
-// if it is a directory, repeat. The read path each component routes
-// through (probe → inode → extent-walked dir data → linux_dirent
-// scan) lives in fs/ext4.cpp. `subpath` arrives volume-relative with a
+// ext4 VFS lookup backend. Resolves a (possibly multi-component) path
+// under the ext4 root by walking one directory at a time: read the root
+// inode, find the next component in it via `Ext4FindInDir` (supporting
+// both linear directories and HTree `EXT4_INDEX_FL` `dx_root`/`dx_node`
+// hashed directories with Legacy/Half-MD4/TEA hashes and collision
+// continuation chains), descend into the child inode if it is a
+// directory, and repeat. `subpath` arrives volume-relative with a
 // leading '/'. A successful resolve leaves an `Ext4`-tagged VfsNode
 // carrying the mount block_handle + on-disk inode number (a stable
 // handle) plus a size / is-dir snapshot; reads re-derive the InodeInfo
 // via Ext4ReadInode then stream through Ext4ReadFile (see
-// shell_fsio.cpp).
+// shell_fsio.cpp). Lookups read fresh on-disk state so newly created
+// files/directories on ownership-gated writable ext4 volumes are
+// immediately visible.
 //
-// GAP: htree (hashed) directories are not walked (same limit as
-//   Ext4FindInDir); path components longer than 127 chars cannot
-//   match and symlinks are not followed.
+// Remaining limits: path components longer than 127 chars cannot match
+// and symlinks are not auto-followed during lookup.
 bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
 {
     if (subpath == nullptr || out_node == nullptr)
@@ -602,8 +612,8 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
         if (*p != '\0')
         {
             // More components follow — `entry` must be a directory to
-            // descend into.
-            if (entry.file_type != 2) // EXT4_FT_DIR
+            // descend into (accept FT_DIR or FT_UNKNOWN and verify i_mode).
+            if (entry.file_type != ext4::kFileTypeDir && entry.file_type != ext4::kFileTypeUnknown)
             {
                 return false;
             }
@@ -611,18 +621,22 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
             {
                 return false;
             }
+            if ((dir.mode & ext4::kInodeModeMask) != ext4::kInodeModeDir)
+            {
+                return false;
+            }
         }
     }
 
-    // `entry` is now the final path component.
-    const bool is_dir = (entry.file_type == 2); // EXT4_FT_DIR
+    // `entry` is now the final path component. Read the inode once for
+    // authoritative directory status and regular-file size.
+    bool is_dir = (entry.file_type == ext4::kFileTypeDir);
     u64 size = 0;
-    if (!is_dir)
+    ext4::InodeInfo info{};
+    if (ext4::Ext4ReadInode(*v, entry.inode, &info))
     {
-        // Size comes from the inode; a read failure here leaves size 0
-        // (the node still resolves — the read path reports the error).
-        ext4::InodeInfo info{};
-        if (ext4::Ext4ReadInode(*v, entry.inode, &info))
+        is_dir = ((info.mode & ext4::kInodeModeMask) == ext4::kInodeModeDir);
+        if (!is_dir)
         {
             size = info.size_bytes;
         }
@@ -705,11 +719,11 @@ const VfsBackendOps* VfsBackendForFsType(FsType t)
     case FsType::RamVol:
         return &g_ramvol_ops;
     case FsType::Ext4:
-        // Read backend registered; dispatch reaches Ext4Lookup. The
-        // lookup performs real root-dir resolution but cannot yet
-        // surface a tagged VfsNode (vfs.h owns the tag — see the STUB
-        // on Ext4Lookup). The read path proper is exercised by
-        // Ext4SelfTest on every boot.
+        // ext4 VFS backend registered; `Ext4Lookup` resolves single- and
+        // multi-component paths across both linear and HTree (`EXT4_INDEX_FL`)
+        // directories into `VfsBackend::Ext4` nodes, coherent with both
+        // read-only foreign ext4 interop and ownership-gated writable DuetOS
+        // ext4 volumes. Boot path exercises all three via `Ext4SelfTest`.
         return &g_ext4_ops;
     case FsType::Ntfs:
         // NTFS backend registered; `NtfsLookup` resolves multi-component

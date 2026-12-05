@@ -272,14 +272,9 @@ void DoFlsAlloc(arch::TrapFrame* frame)
         return;
     }
 
-    // Zero the current fiber's (or thread's) FLS value for this slot.
-    u64* fls_vals = sched::CurrentTaskActiveFiberFlsValues();
-    u64* fls_gens = sched::CurrentTaskActiveFiberFlsGenerations();
-    if (fls_vals != nullptr && slot < sched::kFlsCap)
-    {
-        fls_vals[slot] = 0;
-        fls_gens[slot] = generation;
-    }
+    // Zero the current fiber's (or plain thread's fallback) FLS value for this
+    // slot under g_sched_lock so concurrent cross-thread FlsFree cannot race it.
+    sched::CurrentTaskFlsSlotSet(static_cast<u32>(slot), generation, 0);
 
     KLOG_DEBUG_V("win32/fls", "DoFlsAlloc: granted slot", slot);
     frame->rax = slot;
@@ -287,7 +282,7 @@ void DoFlsAlloc(arch::TrapFrame* frame)
 
 void DoFlsFree(arch::TrapFrame* frame)
 {
-    KLOG_TRACE_V("win32/fls", "DoFlsFree: idx", frame->rdi);
+    KLOG_TRACE_V("win32/fls", "DoFlsFree: selector", frame->rdi);
     core::Process* proc = core::CurrentProcess();
     if (proc == nullptr)
     {
@@ -296,7 +291,75 @@ void DoFlsFree(arch::TrapFrame* frame)
         return;
     }
 
-    const u64 idx = frame->rdi;
+    const u64 selector = frame->rdi;
+    const u64 user_pairs = frame->rsi;
+    const u64 user_cap = frame->rdx;
+
+    // Extended drain-only selectors (DeleteFiber / ConvertFiberToThread / ExitThread):
+    // drain non-zero (callback_va, value) pairs from the calling task without freeing
+    // process-wide FLS slot indices.
+    const bool is_drain_thread = (selector == kFlsDrainCurrentThread);
+    const bool is_drain_active = (selector == kFlsDrainActiveFiber);
+    const bool is_drain_fiber = (selector >= kFlsDrainFiberBase && selector < kFlsDrainFiberBase + sched::kFiberCap);
+    if (is_drain_thread || is_drain_active || is_drain_fiber)
+    {
+        if (user_pairs == 0 || user_cap == 0)
+        {
+            sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        const u32 cap = (user_cap > kFlsMaxDrainPairs) ? kFlsMaxDrainPairs : static_cast<u32>(user_cap);
+        if (!mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_pairs),
+                                     static_cast<u64>(cap) * sizeof(FlsCallbackPair)))
+        {
+            sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+        u32 in_use_mask = 0;
+        u64 gens[sched::kFlsCap]{};
+        u64 cbs[sched::kFlsCap]{};
+        {
+            sync::SpinLockGuard guard(proc->fls_lock);
+            in_use_mask = proc->fls_slot_in_use;
+            for (u32 i = 0; i < sched::kFlsCap; ++i)
+            {
+                gens[i] = proc->fls_slot_generation[i];
+                cbs[i] = proc->fls_cleanup_callback[i];
+            }
+        }
+        u32 sched_sel = sched::kFiberDrainThread;
+        if (is_drain_active)
+        {
+            sched_sel = sched::kFiberDrainActive;
+        }
+        else if (is_drain_fiber)
+        {
+            sched_sel = static_cast<u32>(selector - kFlsDrainFiberBase);
+        }
+        sched::FlsDrainEntry drained[kFlsMaxDrainPairs]{};
+        const u32 count = sched::SchedDrainCurrentTaskFls(sched_sel, in_use_mask, gens, cbs, drained, cap);
+        if (count > 0)
+        {
+            FlsCallbackPair out_pairs[kFlsMaxDrainPairs]{};
+            for (u32 i = 0; i < count; ++i)
+            {
+                out_pairs[i] = FlsCallbackPair{drained[i].callback_va, drained[i].value};
+            }
+            if (!mm::CopyToUser(reinterpret_cast<void*>(user_pairs), out_pairs,
+                                static_cast<u64>(count) * sizeof(FlsCallbackPair)))
+            {
+                sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+                frame->rax = static_cast<u64>(-1);
+                return;
+            }
+        }
+        frame->rax = static_cast<u64>(count);
+        return;
+    }
+
+    const u64 idx = selector;
     if (idx >= core::Process::kWin32FlsCap)
     {
         sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
@@ -304,12 +367,26 @@ void DoFlsFree(arch::TrapFrame* frame)
         return;
     }
 
+    const bool wants_pairs = (user_pairs != 0 && user_cap != 0);
+    const u32 cap = wants_pairs ? ((user_cap > kFlsMaxDrainPairs) ? kFlsMaxDrainPairs : static_cast<u32>(user_cap)) : 0;
+    if (wants_pairs && !mm::ProbeUserWriteRange(reinterpret_cast<const void*>(user_pairs),
+                                                static_cast<u64>(cap) * sizeof(FlsCallbackPair)))
+    {
+        sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+        frame->rax = static_cast<u64>(-1);
+        return;
+    }
+
     bool was_in_use = false;
+    u64 cleanup_cb = 0;
+    u64 old_generation = 0;
     {
         sync::SpinLockGuard guard(proc->fls_lock);
         was_in_use = (proc->fls_slot_in_use & (1u << idx)) != 0;
         if (was_in_use)
         {
+            cleanup_cb = proc->fls_cleanup_callback[idx];
+            old_generation = proc->fls_slot_generation[idx];
             proc->fls_slot_in_use &= ~(1u << idx);
             AdvanceFlsGeneration(proc, static_cast<u32>(idx));
             proc->fls_cleanup_callback[idx] = 0;
@@ -322,8 +399,35 @@ void DoFlsFree(arch::TrapFrame* frame)
         return;
     }
 
-    // GAP: cleanup callbacks not invoked on FlsFree — revisit when real CRT needs it
-    frame->rax = 0;
+    // Drain and zero every matching FLS value across the process's tasks/fibers
+    // so callbacks execute at most once (never re-fired on later DeleteFiber /
+    // ConvertFiberToThread / ExitThread). Legacy 1-arg callers (rsi == 0) still
+    // get the exact 0 return value; extended callers receive drained pairs for
+    // ring-3 callback dispatch.
+    sched::FlsDrainEntry drained[kFlsMaxDrainPairs]{};
+    const u32 count = sched::SchedDrainFlsSlotForProcess(proc, static_cast<u32>(idx), old_generation, cleanup_cb,
+                                                         wants_pairs ? drained : nullptr, cap);
+    if (!wants_pairs)
+    {
+        frame->rax = 0;
+        return;
+    }
+    if (count > 0)
+    {
+        FlsCallbackPair out_pairs[kFlsMaxDrainPairs]{};
+        for (u32 i = 0; i < count; ++i)
+        {
+            out_pairs[i] = FlsCallbackPair{drained[i].callback_va, drained[i].value};
+        }
+        if (!mm::CopyToUser(reinterpret_cast<void*>(user_pairs), out_pairs,
+                            static_cast<u64>(count) * sizeof(FlsCallbackPair)))
+        {
+            sched::SetCurrentTaskWin32LastError(kErrorInvalidParameter);
+            frame->rax = static_cast<u64>(-1);
+            return;
+        }
+    }
+    frame->rax = static_cast<u64>(count);
 }
 
 void DoFlsGet(arch::TrapFrame* frame)
@@ -352,25 +456,8 @@ void DoFlsGet(arch::TrapFrame* frame)
         generation = proc->fls_slot_generation[idx];
     }
 
-    // Read from the active fiber's FLS values.
-    u64* fls_vals = sched::CurrentTaskActiveFiberFlsValues();
-    u64* fls_gens = sched::CurrentTaskActiveFiberFlsGenerations();
-    if (fls_vals != nullptr && fls_gens != nullptr)
-    {
-        if (fls_gens[idx] == generation)
-        {
-            frame->rax = fls_vals[idx];
-        }
-        else
-        {
-            frame->rax = 0; // stale generation
-        }
-    }
-    else
-    {
-        // Not a fiber — fall back to TLS (same behaviour as before fibers).
-        frame->rax = sched::CurrentTaskTlsSlotValue(static_cast<u32>(idx), generation);
-    }
+    // Read from the active fiber (or plain-thread fallback) under g_sched_lock.
+    frame->rax = sched::CurrentTaskFlsSlotGet(static_cast<u32>(idx), generation);
     sched::SetCurrentTaskWin32LastError(kErrorSuccess);
 }
 
@@ -399,18 +486,8 @@ void DoFlsSet(arch::TrapFrame* frame)
         generation = proc->fls_slot_generation[idx];
     }
 
-    u64* fls_vals = sched::CurrentTaskActiveFiberFlsValues();
-    u64* fls_gens = sched::CurrentTaskActiveFiberFlsGenerations();
-    if (fls_vals != nullptr && fls_gens != nullptr)
-    {
-        fls_vals[idx] = frame->rsi;
-        fls_gens[idx] = generation;
-    }
-    else
-    {
-        // Not a fiber — fall back to TLS.
-        sched::SetCurrentTaskTlsSlotValue(static_cast<u32>(idx), generation, frame->rsi);
-    }
+    // Write to the active fiber (or plain-thread fallback) under g_sched_lock.
+    sched::CurrentTaskFlsSlotSet(static_cast<u32>(idx), generation, frame->rsi);
     frame->rax = 0;
 }
 

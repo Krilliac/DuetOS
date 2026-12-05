@@ -317,20 +317,15 @@ throughput display.
 
 ## Known Limits / GAPs
 
-- **IPv6 is partial.** `kernel/net/ipv6.cpp` parses/builds the 40-byte
-  fixed header, answers ICMPv6 echo, does the minimal Neighbor
-  Discovery (NS → NA) needed for link-local reachability, and computes
-  the IPv6 pseudo-header checksum for UDP/TCP. EtherType `0x86DD` is
-  demuxed in `stack.h` (`kEtherTypeIpv6`, the `Ipv6Header` struct).
-  Three GAPs cap the v0 surface:
-  - `ipv6.cpp:385` (UDP) and `ipv6.cpp:403` (TCP) — the transport demux
-    tables are keyed on `Ipv4Address`, so a v6 datagram is delivered
-    with a zero v4 placeholder peer. The shared transport runs but the
-    peer address is not threaded through; real v6 sockets need a tagged
-    address key.
-  - `stack.h:106` — extension headers (Hop-by-Hop, Routing, Fragment,
-    Dest Options), fragmentation/reassembly, full ND (RS/RA, DAD,
-    redirect), SLAAC, MLD, and routing are all deferred.
+- **IPv6 dual-stack & extension headers.** `kernel/net/ipv6.cpp` +
+  `kernel/net/socket.{h,cpp}` support real `AF_INET6` sockets (Linux
+  `AF_INET6=10`, Win32 `AF_INET6=23` `sockaddr_in6`), `::1` loopback
+  UDP/TCP, dual-stack `::ffff:a.b.c.d` (`IPV6_V6ONLY`), wire IPv6 UDP TX/RX,
+  ICMPv6 echo + minimal Neighbor Discovery (NS → NA), and bounded RFC 8200
+  extension header parsing (`Ipv6ParseExtensionHeaders`: Hop-by-Hop, Dest
+  Options, Routing with RH0/non-zero `Segments Left` rejection, Fragment
+  header drop/accounting). Full ND (RS/RA, DAD, redirect), SLAAC, MLD,
+  reassembly, and wire IPv6 TCP demux remain deferred.
 - **`WSAEventSelect` / `WSAEnumNetworkEvents` /
   `WSAWaitForMultipleEvents` shipped** with a real producer
   side — `kSockOpPollEvents` (op 14 on `SYS_SOCKET_OP = 153`)

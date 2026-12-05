@@ -8,7 +8,11 @@
 
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "diag/fix_journal.h"
+#if !defined(DUETOS_HOST_TEST)
+#include "fs/ramfs.h"
+#include "fs/tmpfs.h"
+#include "fs/vfs.h"
+#endif
 #include "log/klog.h"
 #include "mm/kheap.h"
 #include "security/persistence.h"
@@ -36,6 +40,101 @@ constexpr u32 kRbacMaxMemberships = duetos::core::kAuthMaxAccounts;
 Role g_roles[kRbacMaxRoles];
 AccountMembership g_memberships[kRbacMaxMemberships];
 bool g_initialized = false;
+bool g_persist_suspended = false;
+
+constexpr u32 kRbacPersistedEnvelopeCap = 4096;
+constexpr const char* kRbacDefaultBootSealKey = "duetos-rbac-boot-seal-v2";
+
+RbacPersistenceBackend g_custom_backend{};
+bool g_has_custom_backend = false;
+
+// In-kernel sealed snapshot fallback store (used when RamVol is unavailable
+// or in host tests without a custom backend).
+u8 g_fallback_sealed_blob[kRbacPersistedEnvelopeCap] = {};
+u32 g_fallback_sealed_len = 0;
+
+const char* ActiveSealKey()
+{
+    if (g_has_custom_backend && g_custom_backend.seal_key != nullptr)
+    {
+        const char* k = g_custom_backend.seal_key(g_custom_backend.ctx);
+        if (k != nullptr && k[0] != '\0')
+            return k;
+    }
+    return kRbacDefaultBootSealKey;
+}
+
+bool DefaultBackendRead(const char* path, u8* out, u32 cap, u32* out_len)
+{
+    if (out == nullptr || out_len == nullptr || cap == 0)
+        return false;
+#if !defined(DUETOS_HOST_TEST)
+    if (path != nullptr)
+    {
+        u64 sz = 0;
+        bool is_dir = false;
+        if (duetos::fs::RamVolStat(path, &sz, &is_dir, nullptr))
+        {
+            // Persisted file exists on RamVol: fail closed on empty, directory,
+            // oversized, or unreadable state — never fall back to an older mirror.
+            if (is_dir || sz == 0 || sz > cap)
+                return false;
+            const i64 got = duetos::fs::RamVolRead(path, 0, out, sz);
+            if (got != static_cast<i64>(sz))
+                return false;
+            *out_len = static_cast<u32>(sz);
+            return true;
+        }
+        const duetos::fs::RamfsNode* node = duetos::fs::VfsLookup(duetos::fs::RamfsTrustedRoot(), path, 64);
+        if (node != nullptr)
+        {
+            if (node->type != duetos::fs::RamfsNodeType::kFile)
+                return false;
+            const u64 fsz = duetos::fs::RamfsFileSize(node);
+            if (fsz == 0 || fsz > cap)
+                return false;
+            const u64 copied = duetos::fs::RamfsCopyFileBytes(node, 0, out, fsz);
+            if (copied != fsz)
+                return false;
+            *out_len = static_cast<u32>(fsz);
+            return true;
+        }
+    }
+#else
+    (void)path;
+#endif
+    if (g_fallback_sealed_len == 0 || g_fallback_sealed_len > cap)
+        return false;
+    for (u32 i = 0; i < g_fallback_sealed_len; ++i)
+        out[i] = g_fallback_sealed_blob[i];
+    *out_len = g_fallback_sealed_len;
+    return true;
+}
+
+bool DefaultBackendWrite(const char* path, const u8* data, u32 len)
+{
+    if (data == nullptr || len == 0 || len > kRbacPersistedEnvelopeCap)
+        return false;
+    // Always keep the in-kernel sealed mirror in sync as a fallback.
+    for (u32 i = 0; i < len; ++i)
+        g_fallback_sealed_blob[i] = data[i];
+    g_fallback_sealed_len = len;
+#if !defined(DUETOS_HOST_TEST)
+    if (path != nullptr)
+    {
+        // Ensure /system and /system/secrets exist on writable RamVol.
+        (void)duetos::fs::RamVolMkdir("/system");
+        (void)duetos::fs::RamVolMkdir("/system/secrets");
+        (void)duetos::fs::RamVolCreate(path);
+        const i64 wrote = duetos::fs::RamVolWrite(path, 0, data, len);
+        if (wrote == static_cast<i64>(len))
+            (void)duetos::fs::RamVolTruncate(path, len);
+    }
+#else
+    (void)path;
+#endif
+    return true;
+}
 
 void StrCopy(char* dst, const char* src, u32 cap)
 {
@@ -173,7 +272,14 @@ RoleId RbacRegisterRole(const char* name, const RolePolicy& policy)
     StrCopy(r.name, name, kRbacRoleNameMax);
     r.policy = policy;
     r.in_use = true;
+    if (g_initialized && !g_persist_suspended)
+        (void)RbacSavePersisted();
     return slot;
+}
+
+RoleId RbacAddRole(const char* name, const RolePolicy& policy)
+{
+    return RbacRegisterRole(name, policy);
 }
 
 bool RbacAddMembership(const char* username, RoleId role)
@@ -203,6 +309,8 @@ bool RbacAddMembership(const char* username, RoleId role)
     // shift for a `u32`.
     KASSERT_WITH_VALUE(role < 32, "security/rbac", "role shift width overflow", static_cast<u64>(role));
     g_memberships[idx].role_mask |= (1u << role);
+    if (g_initialized && !g_persist_suspended)
+        (void)RbacSavePersisted();
     return true;
 }
 
@@ -222,7 +330,10 @@ bool RbacRemoveMembership(const char* username, RoleId role)
         // accumulate dead rows after lots of remove/re-add cycles.
         g_memberships[idx].in_use = false;
     }
-    return before != g_memberships[idx].role_mask;
+    const bool changed = (before != g_memberships[idx].role_mask);
+    if (changed && g_initialized && !g_persist_suspended)
+        (void)RbacSavePersisted();
+    return changed;
 }
 
 bool RbacIsMember(const char* username, RoleId role)
@@ -301,19 +412,113 @@ bool RbacRoleAt(u32 idx, Role* out)
     return false;
 }
 
+void RbacSetPersistenceBackend(const RbacPersistenceBackend* backend)
+{
+    if (backend == nullptr)
+    {
+        g_has_custom_backend = false;
+        g_custom_backend = RbacPersistenceBackend{};
+        return;
+    }
+    g_custom_backend = *backend;
+    g_has_custom_backend = true;
+}
+
+bool RbacSavePersisted()
+{
+    const u32 needed = RbacSnapshotEncodedSize();
+    if (needed == 0 || needed > kRbacPersistedEnvelopeCap)
+        return false;
+    // Heap-allocate the envelope buffer so Argon2id's deep scratch chain never
+    // crowds the kernel task stack.
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
+    if (envelope == nullptr)
+        return false;
+    RbacSnapshotParams params{};
+    params.memory_kib = 16;
+    params.time_cost = 1;
+    params.parallelism = 1;
+    u32 written = 0;
+    bool ok = RbacExportSnapshot(ActiveSealKey(), params, envelope, kRbacPersistedEnvelopeCap, &written);
+    if (ok && written > 0 && written <= kRbacPersistedEnvelopeCap)
+    {
+        if (g_has_custom_backend)
+        {
+            ok = (g_custom_backend.write != nullptr) &&
+                 g_custom_backend.write(kRbacPersistedPath, envelope, written, g_custom_backend.ctx);
+        }
+        else
+        {
+            ok = DefaultBackendWrite(kRbacPersistedPath, envelope, written);
+        }
+    }
+    else
+    {
+        ok = false;
+    }
+    duetos::mm::KFree(envelope);
+    return ok;
+}
+
+bool RbacSyncPersisted()
+{
+    return RbacSavePersisted();
+}
+
+bool RbacLoadPersisted()
+{
+    u8* envelope = static_cast<u8*>(duetos::mm::KMalloc(kRbacPersistedEnvelopeCap));
+    if (envelope == nullptr)
+        return false;
+    u32 read_len = 0;
+    bool got = false;
+    if (g_has_custom_backend)
+    {
+        got = (g_custom_backend.read != nullptr) &&
+              g_custom_backend.read(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len,
+                                    g_custom_backend.ctx);
+    }
+    else
+    {
+        got = DefaultBackendRead(kRbacPersistedPath, envelope, kRbacPersistedEnvelopeCap, &read_len);
+    }
+    bool ok = false;
+    if (got && read_len > 0 && read_len <= kRbacPersistedEnvelopeCap)
+    {
+        ok = RbacImportSnapshot(ActiveSealKey(), envelope, read_len);
+    }
+    duetos::mm::KFree(envelope);
+    return ok;
+}
+
+void RbacClearPersistedForTest()
+{
+    g_fallback_sealed_len = 0;
+    for (u32 i = 0; i < kRbacPersistedEnvelopeCap; ++i)
+        g_fallback_sealed_blob[i] = 0;
+#if !defined(DUETOS_HOST_TEST)
+    (void)duetos::fs::RamVolUnlink(kRbacPersistedPath);
+#endif
+}
+
 void RbacInit()
 {
-    // GAP: role + membership tables are in-memory only — re-seeds
-    // on every boot. Persistence is blocked on a writable system
-    // FS + the /system/secrets layout; tracked in
-    // wiki/reference/Roadmap.md (RBAC v1 follow-ups).
-    FIX_NOTE_GAP("security/rbac.cpp:RbacInit", "persist role + membership tables across boots");
-    KLOG_ONCE_WARN("security", "fix-journal hot: persist role + membership tables across");
+    // Load and authenticate any persisted sealed RBAC snapshot first (across
+    // boots via /system/secrets/rbac.duet or an installed persistence backend).
+    // Fail closed to clean built-in defaults if absent, malformed, or tampered.
+    if (RbacLoadPersisted())
+    {
+        g_initialized = true;
+        KLOG_INFO("security", "rbac: restored persisted sealed role + membership snapshot");
+        return;
+    }
+
     for (u32 i = 0; i < kRbacMaxRoles; ++i)
         g_roles[i].in_use = false;
     for (u32 i = 0; i < kRbacMaxMemberships; ++i)
         g_memberships[i].in_use = false;
 
+    g_persist_suspended = true;
     const RoleId root_id = SeedRoot();
     SeedDeveloper();
     SeedNetop();
@@ -321,7 +526,10 @@ void RbacInit()
     const RoleId sandbox_id = SeedSandbox();
 
     if (root_id == kRbacRoleInvalid || sandbox_id == kRbacRoleInvalid)
+    {
+        g_persist_suspended = false;
         Panic("rbac", "built-in role registration failed");
+    }
 
     // Default memberships. The built-in admin account joins root;
     // the guest account joins sandbox; if a non-admin "user" account
@@ -332,8 +540,10 @@ void RbacInit()
     const RoleId dev_id = RbacFindRole("developer");
     if (dev_id != kRbacRoleInvalid)
         RbacAddMembership("user", dev_id);
+    g_persist_suspended = false;
 
     g_initialized = true;
+    (void)RbacSavePersisted();
 }
 
 void RbacSelfTest()
@@ -739,9 +949,21 @@ void RbacSnapshotSelfTest()
         duetos::mm::KFree(bad);
     }
 
+    // Simulated reboot persistence test: add probe membership (auto-persisted
+    // to sealed store), wipe live tables, call RbacInit(), and verify the
+    // persisted sealed snapshot reloads intact.
+    KASSERT(RbacSyncPersisted(), "rbac/snapshot", "self-test: persisted sync failed");
+    for (u32 i = 0; i < kRbacMaxRoles; ++i)
+        g_roles[i].in_use = false;
+    for (u32 i = 0; i < kRbacMaxMemberships; ++i)
+        g_memberships[i].in_use = false;
+    RbacInit();
+    KASSERT(RbacIsMember("guest", dev), "rbac/snapshot",
+            "self-test: persisted membership lost across simulated reboot");
+
     // Cleanup: if the probe membership wasn't there pre-export,
-    // tear it down post-test so the canonical seeded state is
-    // unchanged after the self-test runs.
+    // tear it down post-test so the canonical seeded state (and persisted
+    // snapshot) is unchanged after the self-test runs.
     if (!was_member)
         KASSERT(RbacRemoveMembership("guest", dev), "rbac/snapshot", "self-test: cleanup remove failed");
 

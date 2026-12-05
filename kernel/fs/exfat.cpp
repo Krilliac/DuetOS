@@ -886,7 +886,8 @@ bool FreeChain(const Volume& v, const BitmapInfo& bm, u32 first)
 // FAT write), rolls back every cluster allocated in this call and
 // restores FAT[last] = EOC when `last != 0`, leaving zero leaked
 // clusters or mutated FAT entries.
-bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 add, u32* out_first, u32* out_last)
+bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 add, u32* out_first, u32* out_last,
+               u32* out_first_added = nullptr)
 {
     u32 chain_first = first;
     u32 prev = last;
@@ -935,6 +936,8 @@ bool GrowChain(const Volume& v, const BitmapInfo& bm, u32 first, u32 last, u32 a
     }
     *out_first = chain_first;
     *out_last = prev;
+    if (out_first_added != nullptr)
+        *out_first_added = first_added;
     return true;
 }
 
@@ -976,9 +979,10 @@ u32 NameToUtf16(const char* name, u16* out, u32 cap)
     u32 n = 0;
     while (name[n] != '\0')
     {
-        if (n >= cap)
+        const u8 ch = static_cast<u8>(name[n]);
+        if (n >= cap || !ExfatIsValidPathChar(ch))
             return 0;
-        out[n] = static_cast<u16>(static_cast<u8>(name[n]));
+        out[n] = static_cast<u16>(ch);
         ++n;
     }
     return n;
@@ -1134,7 +1138,8 @@ bool FindDirentSetInDir(const Volume& v, const DirSpec& dir_spec, const char* na
 }
 
 // Extract the next '/'-delimited component starting at `*cursor`. Rejects
-// empty components, ".", "..", control chars (< 0x20 or 0x7F), and lengths
+// empty components, ".", "..", non-ASCII (>= 0x80), control chars (< 0x20 or
+// 0x7F), illegal FAT/exFAT filename chars `"*/:<>?\\|"`, and lengths
 // exceeding `kMaxNameUnits` (255).
 bool NextPathComponent(const char** cursor, char out_comp[kMaxNameUnits + 1], bool* out_is_last)
 {
@@ -1145,7 +1150,7 @@ bool NextPathComponent(const char** cursor, char out_comp[kMaxNameUnits + 1], bo
     while (p[len] != '\0' && p[len] != '/')
     {
         const u8 ch = static_cast<u8>(p[len]);
-        if (ch < 0x20u || ch == 0x7Fu)
+        if (!ExfatIsValidPathChar(ch))
             return false;
         if (len >= kMaxNameUnits)
             return false;
@@ -1377,14 +1382,14 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
 
         u32 new_first = dir->spec.first_cluster;
         u32 new_last = link_tail;
-        if (!GrowChain(v, bm, dir->spec.first_cluster, link_tail, static_cast<u32>(grow64), &new_first, &new_last))
+        u32 first_new = 0;
+        if (!GrowChain(v, bm, dir->spec.first_cluster, link_tail, static_cast<u32>(grow64), &new_first, &new_last,
+                       &first_new))
         {
             ClearFatRange(v, dir->spec.first_cluster, old_clusters);
             return false;
         }
-
-        u32 first_new = 0;
-        if (!ReadFatEntry(v, link_tail, &first_new) || first_new >= kExfatBadCluster || !IsValidCluster(v, first_new))
+        if (first_new >= kExfatBadCluster || !IsValidCluster(v, first_new))
         {
             ClearFatRange(v, dir->spec.first_cluster, old_clusters);
             return false;
@@ -1411,14 +1416,14 @@ bool FindFreeSlotsInDir(const Volume& v, const BitmapInfo& bm, DirTarget* dir, u
 
         u32 new_first = dir->spec.first_cluster;
         u32 new_last = link_tail;
-        if (!GrowChain(v, bm, dir->spec.first_cluster, link_tail, static_cast<u32>(grow64), &new_first, &new_last))
+        u32 first_new = 0;
+        if (!GrowChain(v, bm, dir->spec.first_cluster, link_tail, static_cast<u32>(grow64), &new_first, &new_last,
+                       &first_new))
             return false;
 
         if (!dir->is_root)
         {
-            u32 first_new = 0;
-            if (!ReadFatEntry(v, link_tail, &first_new) || first_new >= kExfatBadCluster ||
-                !IsValidCluster(v, first_new))
+            if (first_new >= kExfatBadCluster || !IsValidCluster(v, first_new))
             {
                 return false;
             }
@@ -1574,6 +1579,8 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
         if (w < 0 || static_cast<u64>(w) != len)
         {
             (void)FreeChain(*v, bm, first_cluster);
+            if (grew && (parent->is_root || parent->parent_is_root))
+                RefreshRootSnapshot(*v);
             return -1;
         }
     }
@@ -1582,6 +1589,8 @@ i64 CreateFileInDir(Volume* v, DirTarget* parent, const char* name, const void* 
     {
         if (first_cluster >= 2u)
             (void)FreeChain(*v, bm, first_cluster);
+        if (grew && (parent->is_root || parent->parent_is_root))
+            RefreshRootSnapshot(*v);
         return -1;
     }
 
@@ -1640,16 +1649,12 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
     {
         u32 new_first = first;
         u32 new_last = last;
-        if (!GrowChain(*v, bm, first, last, add, &new_first, &new_last))
+        if (!GrowChain(*v, bm, first, last, add, &new_first, &new_last, &first_added))
         {
             if (materialized)
                 ClearFatRange(*v, first, materialized_clusters);
             return -1;
         }
-        if (last != 0)
-            (void)ReadFatEntry(*v, last, &first_added);
-        else
-            first_added = new_first;
         first = new_first;
     }
 
@@ -1669,11 +1674,17 @@ i64 AppendToLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, const void* 
         }
         if (materialized)
             ClearFatRange(*v, loc.first_cluster, materialized_clusters);
+        if (parent_is_root)
+            RefreshRootSnapshot(*v);
         return -1;
     }
     const i64 w = ExfatWriteInPlace(v, &tmp, old_size, buf, len);
     if (w < 0 || static_cast<u64>(w) != len)
+    {
+        if (parent_is_root)
+            RefreshRootSnapshot(*v);
         return -1;
+    }
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     if (parent_is_root)
         RefreshRootSnapshot(*v);
@@ -1731,16 +1742,12 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         {
             u32 nf = first;
             u32 nl = last;
-            if (!GrowChain(*v, bm, first, last, add, &nf, &nl))
+            if (!GrowChain(*v, bm, first, last, add, &nf, &nl, &first_added))
             {
                 if (materialized)
                     ClearFatRange(*v, loc.first_cluster, materialized_clusters);
                 return -1;
             }
-            if (last != 0)
-                (void)ReadFatEntry(*v, last, &first_added);
-            else
-                first_added = nf;
             first = nf;
         }
         if (!PatchStreamSize(*v, loc, first, new_size))
@@ -1753,6 +1760,8 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
             }
             if (materialized)
                 ClearFatRange(*v, loc.first_cluster, materialized_clusters);
+            if (parent_is_root)
+                RefreshRootSnapshot(*v);
             return -1;
         }
         if (cur > 0 && first >= 2u)
@@ -1768,7 +1777,11 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
                 u8 zeros[64] = {};
                 const u64 chunk = (gap - done) < sizeof(zeros) ? (gap - done) : sizeof(zeros);
                 if (ExfatWriteInPlace(v, &tmp, cur + done, zeros, chunk) != static_cast<i64>(chunk))
+                {
+                    if (parent_is_root)
+                        RefreshRootSnapshot(*v);
                     return -1;
+                }
                 done += chunk;
             }
         }
@@ -1820,7 +1833,11 @@ i64 TruncateLoc(Volume* v, const SlotLoc& loc, bool parent_is_root, u64 new_size
         }
     }
     if (!PatchStreamSize(*v, loc, new_first, new_size))
+    {
+        if (parent_is_root)
+            RefreshRootSnapshot(*v);
         return -1;
+    }
     (void)drivers::storage::BlockDeviceFlush(v->block_handle);
     if (parent_is_root)
         RefreshRootSnapshot(*v);
@@ -2380,6 +2397,8 @@ bool ExfatMkdir(Volume* v, const char* rel_path)
     if (!PlantDirentSet(*v, slot_addrs, total_slots, units, name_units, kAttrDirectory, dir_cluster, cb))
     {
         (void)FreeChain(*v, bm, dir_cluster);
+        if (grew && (parent.is_root || parent.parent_is_root))
+            RefreshRootSnapshot(*v);
         return false;
     }
 

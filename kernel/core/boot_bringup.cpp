@@ -386,7 +386,9 @@
 #include "mm/slab.h"
 #include "mm/kstack.h"
 #include "mm/multiboot2.h"
+#include "mm/page.h"
 #include "mm/paging.h"
+#include "../../boot/uefi/boot_info.h"
 #include "sched/sched.h"
 #include "sched/workpool.h"
 #include "security/attack_sim.h"
@@ -443,6 +445,11 @@ constinit bool g_expensive_selftests = false;
 // boot never makes it. Set in BootBringupKernelServices, consumed by the
 // UEFI telemetry probe in BootBringupDevices.
 constinit bool g_uefi_read_vars = false;
+
+// Resolved physical address of the Multiboot2 info structure populated during
+// `BootBringupEarly`: raw handoff pointer on GRUB/Multiboot2 boots, or
+// `DuetosBootInfo::mb_info_phys` on direct UEFI handoff.
+constinit duetos::uptr g_resolved_mb_info_phys = 0;
 
 // Minimal substring search — the kernel has no strstr in scope here and
 // the cmdline is a short, NUL-terminated string.
@@ -509,6 +516,51 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite(duetos::core::StackCanaryEntropySourceName());
     SerialWrite(")\n");
 
+    // Resolve direct UEFI handoff (`kDuetosUefiBootMagic` + `DuetosBootInfo`)
+    // vs legacy Multiboot2 handoff BEFORE reading cmdline or parsing mmap.
+    duetos::uptr mb_info_phys = multiboot_info;
+    bool uefi_handoff_valid = false;
+    bool has_boot_layout = false;
+    duetos::mm::FrameAllocatorBootLayout boot_layout{};
+    if (multiboot_magic == duetos::boot::kDuetosUefiBootMagic)
+    {
+        if (multiboot_info != 0 && multiboot_info <= duetos::mm::kDirectMapBytes - sizeof(duetos::boot::DuetosBootInfo))
+        {
+            const auto* bi = reinterpret_cast<const duetos::boot::DuetosBootInfo*>(multiboot_info);
+            if (duetos::boot::ValidateDuetosBootInfo(bi))
+            {
+                uefi_handoff_valid = true;
+                mb_info_phys = static_cast<duetos::uptr>(bi->mb_info_phys);
+                duetos::security::KaslrSetAppliedSlide(bi->kaslr_slide);
+                if (bi->kaslr_slide != 0ULL)
+                {
+                    const duetos::u64 linked_end = bi->kernel_linked_end_phys != 0ULL
+                                                       ? bi->kernel_linked_end_phys
+                                                       : (bi->kernel_phys_end - bi->kaslr_slide);
+                    duetos::mm::SetKernelPhysSlide(duetos::boot::kKernelLinkedMinPhys, linked_end, bi->kaslr_slide);
+                }
+                boot_layout.kaslr_slide = bi->kaslr_slide;
+                boot_layout.kernel_phys_base = bi->kernel_phys_base;
+                boot_layout.kernel_phys_end = bi->kernel_phys_end;
+                boot_layout.kernel_blob_phys_base = bi->kernel_blob_phys_base;
+                boot_layout.kernel_blob_phys_end = bi->kernel_blob_phys_end;
+                boot_layout.kernel_linked_end_phys = bi->kernel_linked_end_phys;
+                boot_layout.uefi_reserved_base = bi->uefi_reserved_base;
+                boot_layout.uefi_reserved_end = bi->uefi_reserved_end;
+                has_boot_layout = true;
+            }
+            else
+            {
+                mb_info_phys = 0;
+            }
+        }
+        else
+        {
+            mb_info_phys = 0;
+        }
+    }
+    g_resolved_mb_info_phys = mb_info_phys;
+
     // Detect an external debugger host (duetos-vmm --gdb adds
     // "debugstub=1" to the cmdline). Parsed here — early, while the low
     // Multiboot2 info page is still identity-mapped, which also primes the
@@ -516,7 +568,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // down its boot-time int3 / hardware-breakpoint / watchpoint self-tests
     // below: those execute int3 / arm DR slots, which the host debugger
     // intercepts as #BP/#DB and would wedge or corrupt the boot.
-    duetos::core::DebugStubInit(duetos::core::FindBootCmdline(multiboot_info));
+    duetos::core::DebugStubInit(duetos::core::FindBootCmdline(mb_info_phys));
     if (duetos::core::DebugStubAttached())
     {
         SerialWrite("[boot] debug stub attached — standing down int3/DR boot "
@@ -530,7 +582,7 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     //   shields=on|off             — safety-shield master (off boots
     //                                straight into un-shielded policy
     //                                data collection during testing)
-    duetos::env::PolicyConfigInitFromCmdline(duetos::core::FindBootCmdline(multiboot_info));
+    duetos::env::PolicyConfigInitFromCmdline(duetos::core::FindBootCmdline(mb_info_phys));
 
     // klog online as early as Serial. Self-test prints one line at
     // each severity so visual inspection of the early boot log
@@ -611,6 +663,19 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     if (multiboot_magic == kMultiboot2BootMagic)
     {
         SerialWrite("[boot] Multiboot2 handoff verified.\n");
+    }
+    else if (multiboot_magic == duetos::boot::kDuetosUefiBootMagic)
+    {
+        if (uefi_handoff_valid)
+        {
+            SerialWrite("[boot] UEFI handoff verified (kaslr_slide=");
+            SerialWriteHex(duetos::security::KaslrGetKernelSlide());
+            SerialWrite(").\n");
+        }
+        else
+        {
+            SerialWrite("[boot] WARNING: UEFI boot magic with invalid DuetosBootInfo.\n");
+        }
     }
     else
     {
@@ -1075,8 +1140,16 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     // current_task is the well-defined nullptr from the constinit
     // PerCpu literal.
 
-    SerialWrite("[boot] Parsing Multiboot2 memory map.\n");
-    FrameAllocatorInit(multiboot_info);
+    if (has_boot_layout)
+    {
+        SerialWrite("[boot] Parsing UEFI-synthesized Multiboot2 memory map.\n");
+        FrameAllocatorInit(mb_info_phys, &boot_layout);
+    }
+    else
+    {
+        SerialWrite("[boot] Parsing Multiboot2 memory map.\n");
+        FrameAllocatorInit(mb_info_phys);
+    }
 
     SerialWrite("  total frames : ");
     SerialWriteHex(TotalFrames());
@@ -1084,6 +1157,11 @@ __attribute__((no_stack_protector, noinline)) void BootBringupEarly(duetos::u32 
     SerialWrite("  free frames  : ");
     SerialWriteHex(FreeFramesCount());
     SerialWrite("\n");
+}
+
+duetos::uptr BootResolvedMultibootInfo()
+{
+    return g_resolved_mb_info_phys;
 }
 
 

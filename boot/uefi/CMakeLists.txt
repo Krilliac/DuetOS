@@ -20,7 +20,11 @@ set(DUETOS_UEFI_OUTPUT_DIR "${CMAKE_BINARY_DIR}/boot/uefi")
 set(DUETOS_UEFI_OBJ "${DUETOS_UEFI_OUTPUT_DIR}/main.obj")
 set(DUETOS_UEFI_EFI "${DUETOS_UEFI_OUTPUT_DIR}/BOOTX64.EFI")
 set(DUETOS_UEFI_SRC "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp")
-set(DUETOS_UEFI_HDR "${CMAKE_CURRENT_SOURCE_DIR}/efi_types.h")
+set(DUETOS_UEFI_HDRS
+    "${CMAKE_CURRENT_SOURCE_DIR}/boot_info.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/efi_types.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/elf_types.h"
+)
 
 # Compile flags. Mirror the kernel's freestanding/no-RTTI/no-exceptions
 # stance, but DROP every kernel-specific flag (stack canaries reference
@@ -31,6 +35,7 @@ set(DUETOS_UEFI_HDR "${CMAKE_CURRENT_SOURCE_DIR}/efi_types.h")
 set(DUETOS_UEFI_CXX_FLAGS
     --target=x86_64-unknown-windows  # Microsoft x64 ABI + PE/COFF output
     -ffreestanding                   # No hosted runtime; we own everything
+    -fno-builtin                     # Prevent implicit memset/memcpy synthesis under -O2
     -fno-exceptions                  # No EH unwinder available
     -fno-rtti                        # No typeinfo
     -fno-stack-protector             # No __stack_chk_guard in UEFI
@@ -53,7 +58,7 @@ add_custom_command(
     COMMAND "${CMAKE_C_COMPILER}" ${DUETOS_UEFI_CXX_FLAGS}
             -c "${DUETOS_UEFI_SRC}"
             -o "${DUETOS_UEFI_OBJ}"
-    DEPENDS "${DUETOS_UEFI_SRC}" "${DUETOS_UEFI_HDR}"
+    DEPENDS "${DUETOS_UEFI_SRC}" ${DUETOS_UEFI_HDRS}
     COMMENT "Compiling UEFI loader main.cpp (PE/COFF, MS x64)"
     VERBATIM
 )

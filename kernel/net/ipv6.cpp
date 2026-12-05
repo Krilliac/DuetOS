@@ -1,36 +1,26 @@
 /*
- * DuetOS — IPv6 (partial) network-layer implementation.
+ * DuetOS — IPv6 network-layer implementation.
  *
  * WHAT
  *   The L3 IPv6 receive/transmit half that sits alongside the
  *   IPv4 path in net/stack.cpp. Parses the 40-byte fixed header,
- *   demuxes Next-Header to ICMPv6 / UDP / TCP, answers ICMPv6
- *   echo requests + the minimal Neighbor Discovery (NS -> NA)
- *   needed for link-local reachability, and computes the RFC 8200
- *   transport pseudo-header checksum used to validate UDP/TCP.
+ *   validates/skips bounded IPv6 extension header chains (Hop-by-Hop,
+ *   Routing with RH0/non-zero-Segments-Left rejection, Fragment drop,
+ *   Destination Options), demuxes final Next-Header to ICMPv6 / UDP /
+ *   TCP, answers ICMPv6 echo requests + minimal Neighbor Discovery
+ *   (NS -> NA), computes the RFC 8200 transport pseudo-header checksum,
+ *   and wires IPv6 UDP RX/TX to the dual-stack socket layer.
  *
  * HOW
- *   `Ipv6HandleIncoming` is wired into `NetStackInjectRx`'s
- *   ethertype switch (0x86DD). Header parse/build are pure byte
- *   functions with hostile-length bounds checks. The UDP/TCP
- *   halves feed the SAME demux entry points the IPv4 path uses
- *   (`NetUdpDispatch`, `tcp::OnSegment`) — one stack, not a fork.
- *
- *   We have no per-interface IPv6 address record yet, so the
- *   interface's reachable address is the link-local fe80::/64
- *   derived from its MAC via Modified EUI-64 (RFC 4291 §2.5.1).
- *   ICMPv6 echo/NA only answer when the packet's destination is
- *   that link-local address (or, for NS, the solicited-node
- *   multicast of it).
- *
- * GAP: extension headers, fragmentation/reassembly, full ND
- *      (RS/RA, DAD, redirect), SLAAC, MLD, and routing are all
- *      deferred — see stack.h. The v6 peer address is NOT threaded
- *      into the v4-keyed UDP/TCP demux tables (those callbacks are
- *      IPv4-semantic); we deliver with a zero v4 placeholder so the
- *      shared transport code runs but cannot misattribute the peer.
+ *   `Ipv6HandleIncoming` is wired into `NetStackInjectRx`'s ethertype
+ *   switch (0x86DD). Header + extension-header parse/build are pure
+ *   bounds-checked byte functions. IPv6 UDP ingress is firewall-gated
+ *   and dispatched to `SocketUdpDispatchV6`; IPv6 UDP egress goes
+ *   through `Ipv6SendUdp` -> `DuetosNetIfaceTx`.
  */
 
+#include "net/firewall.h"
+#include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
 
@@ -44,12 +34,6 @@
 // it keeps every IPv6 reply on the same firewall + counters path the
 // rest of the stack uses (one egress chokepoint).
 extern "C" bool DuetosNetIfaceTx(::duetos::u32 iface_index, const void* frame, ::duetos::u64 frame_len);
-
-// The shared UDP demux lives in stack.cpp at duetos::net scope.
-namespace duetos::net
-{
-void NetUdpDispatch(u32 iface_index, Ipv4Address src_ip, u16 src_port, u16 dst_port, const void* payload, u64 len);
-}
 
 namespace duetos::net
 {
@@ -68,6 +52,15 @@ void Ipv6StatIncrement(u64 Ipv6Stats::*field)
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_ipv6_stats_lock);
     ++(g_ipv6_stats.*field);
+    sync::SpinLockRelease(g_ipv6_stats_lock, flags);
+}
+
+void Ipv6StatAdd(u64 Ipv6Stats::*field, u64 delta)
+{
+    if (delta == 0)
+        return;
+    const sync::IrqFlags flags = sync::SpinLockAcquire(g_ipv6_stats_lock);
+    (g_ipv6_stats.*field) += delta;
     sync::SpinLockRelease(g_ipv6_stats_lock, flags);
 }
 
@@ -213,6 +206,84 @@ u16 Ipv6PseudoChecksum(const Ipv6Address& src, const Ipv6Address& dst, u8 next_h
     return OnesFold(acc);
 }
 
+Ipv6Address Ipv6InterfaceLinkLocal(u32 iface_index)
+{
+    if (!InterfaceIsBound(iface_index))
+        return Ipv6Address{};
+    return LinkLocalFromMac(InterfaceMac(iface_index));
+}
+
+bool Ipv6SendUdp(u32 iface_index, const MacAddress& dst_mac, const Ipv6Address& dst_ip, u16 dst_port,
+                 const Ipv6Address& src_ip, u16 src_port, const void* payload, u64 payload_len)
+{
+    if (payload_len > 0 && payload == nullptr)
+        return false;
+    const u64 udp_len = 8ULL + payload_len;
+    if (udp_len > 0xFFFFULL)
+        return false;
+    const u64 frame_len = 14ULL + kIpv6HeaderBytes + udp_len;
+    if (frame_len > kEthFrameMaxBytes)
+        return false;
+    if (!InterfaceIsBound(iface_index))
+    {
+        Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+        return false;
+    }
+
+    // Egress firewall evaluation: route IPv4-mapped pairs through FwEvaluate
+    // and all native IPv6 packets through exact 128-bit FwEvaluateV6 so native
+    // IPv6 never collapses to 0.0.0.0 in conntrack.
+    const bool both_v4_mapped = Ipv6AddressIsV4Mapped(src_ip) && Ipv6AddressIsV4Mapped(dst_ip);
+    const firewall::Action fw_verdict =
+        both_v4_mapped ? firewall::FwEvaluate(firewall::Direction::Egress, firewall::Proto::Udp,
+                                              Ipv6AddressExtractV4Mapped(src_ip), Ipv6AddressExtractV4Mapped(dst_ip),
+                                              src_port, dst_port, 0, nullptr)
+                       : firewall::FwEvaluateV6(firewall::Direction::Egress, firewall::Proto::Udp, src_ip, dst_ip,
+                                                src_port, dst_port, 0, nullptr);
+    if (fw_verdict == firewall::Action::Deny)
+    {
+        Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+        return false;
+    }
+
+    u8 frame[kEthFrameMaxBytes];
+    memcpy(frame, dst_mac.octets, 6);
+    const MacAddress our_mac = InterfaceMac(iface_index);
+    memcpy(frame + 6, our_mac.octets, 6);
+    frame[12] = 0x86;
+    frame[13] = 0xDD;
+
+    Ipv6HeaderBuild(frame + 14, src_ip, dst_ip, kIpProtoUdp, static_cast<u16>(udp_len), 64);
+
+    u8* udp = frame + 14 + kIpv6HeaderBytes;
+    udp[0] = static_cast<u8>(src_port >> 8);
+    udp[1] = static_cast<u8>(src_port & 0xFFu);
+    udp[2] = static_cast<u8>(dst_port >> 8);
+    udp[3] = static_cast<u8>(dst_port & 0xFFu);
+    udp[4] = static_cast<u8>(udp_len >> 8);
+    udp[5] = static_cast<u8>(udp_len & 0xFFu);
+    udp[6] = 0;
+    udp[7] = 0;
+    if (payload_len > 0)
+        memcpy(udp + 8, payload, payload_len);
+
+    u16 ck = Ipv6PseudoChecksum(src_ip, dst_ip, kIpProtoUdp, udp, udp_len);
+    // RFC 8200 §8.1 / RFC 768: a computed UDP checksum of 0 MUST be transmitted
+    // as 0xFFFF because 0x0000 is invalid for IPv6 UDP.
+    if (ck == 0)
+        ck = 0xFFFFu;
+    udp[6] = static_cast<u8>(ck >> 8);
+    udp[7] = static_cast<u8>(ck & 0xFFu);
+
+    if (DuetosNetIfaceTx(iface_index, frame, frame_len))
+    {
+        Ipv6StatIncrement(&Ipv6Stats::tx_udp);
+        return true;
+    }
+    Ipv6StatIncrement(&Ipv6Stats::tx_failures);
+    return false;
+}
+
 Ipv6Stats Ipv6StatsRead()
 {
     const sync::IrqFlags flags = sync::SpinLockAcquire(g_ipv6_stats_lock);
@@ -322,6 +393,34 @@ bool Ipv6IsMulticast(const Ipv6Address& a)
     return a.octets[0] == 0xFF;
 }
 
+bool Ipv6IsLoopbackOrV4Loopback(const Ipv6Address& a)
+{
+    return Ipv6AddressIsLoopback(a) || (Ipv6AddressIsV4Mapped(a) && Ipv6AddressExtractV4Mapped(a).octets[0] == 127u);
+}
+
+bool Ipv6WireDstAllowedOnInterface(u32 iface_index, const Ipv6Address& dst)
+{
+    if (Ipv6IsUnspecified(dst) || Ipv6IsLoopbackOrV4Loopback(dst))
+        return false;
+    if (Ipv6IsMulticast(dst))
+        return true;
+    if (!InterfaceIsBound(iface_index))
+        return false;
+    const Ipv6Address our_ll = LinkLocalFromMac(InterfaceMac(iface_index));
+    if (Ipv6Eq(dst, our_ll))
+        return true;
+    if (Ipv6AddressIsV4Mapped(dst))
+    {
+        const Ipv4Address if_ip = InterfaceIp(iface_index);
+        const Ipv4Address dst_v4 = Ipv6AddressExtractV4Mapped(dst);
+        const bool if_nonzero = (if_ip.octets[0] | if_ip.octets[1] | if_ip.octets[2] | if_ip.octets[3]) != 0;
+        if (if_nonzero && if_ip.octets[0] == dst_v4.octets[0] && if_ip.octets[1] == dst_v4.octets[1] &&
+            if_ip.octets[2] == dst_v4.octets[2] && if_ip.octets[3] == dst_v4.octets[3])
+            return true;
+    }
+    return false;
+}
+
 bool EthSrcMacIsValidUnicast(const u8* eth)
 {
     if (eth == nullptr || (eth[6] & 0x01u) != 0)
@@ -411,27 +510,73 @@ bool Ipv6HandleIncoming(u32 iface_index, const void* frame, u64 len)
         return false;
     }
 
-    const u8* l4 = ip + payload_off;
-    const u64 l4_len = hdr.payload_len;
+    const Ipv6ParsedChain chain = Ipv6ParseExtensionHeaders(hdr.next_header, ip + payload_off, hdr.payload_len);
+    if (chain.status == Ipv6ExtStatus::Fragmented)
+    {
+        Ipv6StatIncrement(&Ipv6Stats::rx_frag_dropped);
+        return false;
+    }
+    if (chain.status != Ipv6ExtStatus::Ok)
+    {
+        Ipv6StatIncrement(&Ipv6Stats::rx_ext_dropped);
+        return false;
+    }
+    if (chain.ext_header_count > 0)
+        Ipv6StatAdd(&Ipv6Stats::rx_ext_headers, chain.ext_header_count);
 
-    switch (hdr.next_header)
+    const u8* l4 = ip + payload_off + chain.l4_offset;
+    const u64 l4_len = chain.l4_len;
+
+    switch (chain.upper_proto)
     {
     case kIpProtoIcmpv6:
         HandleIcmpv6(iface_index, eth, hdr, l4, l4_len);
         break;
     case kIpProtoUdp:
-        // Fail closed: forwarding IPv6 UDP into the IPv4-keyed UDP demux
-        // without IPv6 firewall evaluation bypassed Ingress=Deny and
-        // per-port DENY rules (and fabricated peer 0.0.0.0). Drop until
-        // native IPv6 firewall rules and IPv6-keyed sockets exist.
+    {
         Ipv6StatIncrement(&Ipv6Stats::rx_udp);
+        if (l4_len < 8u)
+        {
+            Ipv6StatIncrement(&Ipv6Stats::rx_bad_length);
+            return false;
+        }
+        const u16 src_port = static_cast<u16>((static_cast<u16>(l4[0]) << 8) | static_cast<u16>(l4[1]));
+        const u16 dst_port = static_cast<u16>((static_cast<u16>(l4[2]) << 8) | static_cast<u16>(l4[3]));
+        const u16 udp_len = static_cast<u16>((static_cast<u16>(l4[4]) << 8) | static_cast<u16>(l4[5]));
+        const u16 udp_ck = static_cast<u16>((static_cast<u16>(l4[6]) << 8) | static_cast<u16>(l4[7]));
+        // RFC 8200 §8.1: UDP checksum MUST NOT be zero over IPv6 and must validate.
+        if (udp_len < 8u || static_cast<u64>(udp_len) > l4_len || udp_ck == 0u)
+        {
+            Ipv6StatIncrement(&Ipv6Stats::rx_bad_length);
+            return false;
+        }
+        if (Ipv6PseudoChecksum(hdr.src, hdr.dst, kIpProtoUdp, l4, udp_len) != 0)
+            return false;
+        // Reject spoofed wire loopback / unspecified sources and foreign unicast
+        // destinations so external NIC frames can never reach `[::1]`-bound sockets.
+        if (Ipv6IsLoopbackOrV4Loopback(hdr.src) || Ipv6IsUnspecified(hdr.src) ||
+            !Ipv6WireDstAllowedOnInterface(iface_index, hdr.dst))
+            return true;
+        // Enforce ingress firewall before delivering to dual-stack IPv6 sockets:
+        // native IPv6 goes through exact 128-bit FwEvaluateV6 (never aliasing 0.0.0.0).
+        const bool both_v4_mapped = Ipv6AddressIsV4Mapped(hdr.src) && Ipv6AddressIsV4Mapped(hdr.dst);
+        const firewall::Action fw_verdict =
+            both_v4_mapped ? firewall::FwEvaluate(firewall::Direction::Ingress, firewall::Proto::Udp,
+                                                  Ipv6AddressExtractV4Mapped(hdr.src),
+                                                  Ipv6AddressExtractV4Mapped(hdr.dst), src_port, dst_port, 0, nullptr)
+                           : firewall::FwEvaluateV6(firewall::Direction::Ingress, firewall::Proto::Udp, hdr.src,
+                                                    hdr.dst, src_port, dst_port, 0, nullptr);
+        if (fw_verdict == firewall::Action::Deny)
+            return true;
+        (void)SocketUdpDispatchV6(iface_index, hdr.src, hdr.dst, src_port, dst_port, l4 + 8u,
+                                  static_cast<u64>(udp_len) - 8u);
         break;
+    }
     case kIpProtoTcp:
-        // Fail closed: same ingress firewall bypass prevention as UDP above.
-        // Drop IPv6 TCP until native IPv6 firewall evaluation and IPv6-keyed
-        // TCBs exist.
+        // Fail closed for on-wire IPv6 TCP until native IPv6-keyed TCBs exist.
         Ipv6StatIncrement(&Ipv6Stats::rx_tcp);
         break;
+    case kIpv6NextNoNext:
     default:
         Ipv6StatIncrement(&Ipv6Stats::rx_other_proto);
         break;
@@ -578,6 +723,62 @@ bool Ipv6TestHostileLength()
     return true;
 }
 
+// (5) Extension header chain parsing, RH0/non-zero-Segments-Left rejection,
+// Fragment drop, depth cap, and malformed length checks.
+bool Ipv6TestExtensionHeaders()
+{
+    // Hop-by-Hop (8 bytes, PadN=4) -> DestOpts (8 bytes, Pad1*6) -> UDP (12 bytes).
+    u8 valid_chain[28] = {};
+    // Hop-by-Hop: next=60, ext_len=0 (8 bytes), PadN(1, 4, 0,0,0,0)
+    valid_chain[0] = kIpv6NextDestOpts;
+    valid_chain[1] = 0;
+    valid_chain[2] = 0x01;
+    valid_chain[3] = 4;
+    // DestOpts: next=17 (UDP), ext_len=0 (8 bytes), Pad1*6
+    valid_chain[8] = kIpProtoUdp;
+    valid_chain[9] = 0;
+    const Ipv6ParsedChain ok = Ipv6ParseExtensionHeaders(kIpv6NextHopByHop, valid_chain, sizeof(valid_chain));
+    if (ok.status != Ipv6ExtStatus::Ok || ok.upper_proto != kIpProtoUdp || ok.ext_header_count != 2u ||
+        ok.l4_offset != 16u || ok.l4_len != 12u)
+        return false;
+
+    // Routing Type 0 (RH0) with segments_left == 1 MUST be rejected.
+    u8 rh0[16] = {};
+    rh0[0] = kIpProtoUdp;
+    rh0[1] = 0; // 8 bytes
+    rh0[2] = 0; // RH0
+    rh0[3] = 1; // segments_left = 1
+    const Ipv6ParsedChain rh0_res = Ipv6ParseExtensionHeaders(kIpv6NextRouting, rh0, sizeof(rh0));
+    if (rh0_res.status != Ipv6ExtStatus::RoutingNonZeroSegments)
+        return false;
+
+    // Fragment header (44) MUST be reported as Fragmented (dropped).
+    u8 frag[16] = {};
+    frag[0] = kIpProtoUdp;
+    frag[3] = 0x01; // M=1
+    const Ipv6ParsedChain frag_res = Ipv6ParseExtensionHeaders(kIpv6NextFragment, frag, sizeof(frag));
+    if (frag_res.status != Ipv6ExtStatus::Fragmented)
+        return false;
+
+    // Exceeding kIpv6MaxExtHeaders (9 DestOpts headers) MUST return DepthExceeded.
+    u8 deep[(kIpv6MaxExtHeaders + 1u) * 8u] = {};
+    for (u32 i = 0; i <= kIpv6MaxExtHeaders; ++i)
+        deep[i * 8u] = (i < kIpv6MaxExtHeaders) ? kIpv6NextDestOpts : kIpProtoUdp;
+    const Ipv6ParsedChain deep_res = Ipv6ParseExtensionHeaders(kIpv6NextDestOpts, deep, sizeof(deep));
+    if (deep_res.status != Ipv6ExtStatus::DepthExceeded)
+        return false;
+
+    // Truncated extension header MUST return Malformed.
+    u8 trunc[8] = {};
+    trunc[0] = kIpProtoUdp;
+    trunc[1] = 2; // claims 24 bytes in an 8-byte buffer
+    const Ipv6ParsedChain trunc_res = Ipv6ParseExtensionHeaders(kIpv6NextDestOpts, trunc, sizeof(trunc));
+    if (trunc_res.status != Ipv6ExtStatus::Malformed)
+        return false;
+
+    return true;
+}
+
 } // namespace
 
 void Ipv6SelfTest()
@@ -603,8 +804,14 @@ void Ipv6SelfTest()
         Ipv6EmitFail("hostile-length rejection");
         all_ok = false;
     }
+    if (!Ipv6TestExtensionHeaders())
+    {
+        Ipv6EmitFail("extension headers + rh0 + frag + depth");
+        all_ok = false;
+    }
     if (all_ok)
-        arch::SerialWrite("[net/ipv6-selftest] PASS (parse/build + pseudo-csum + icmpv6 echo + hostile-len)\n");
+        arch::SerialWrite(
+            "[net/ipv6-selftest] PASS (parse/build + pseudo-csum + icmpv6 echo + hostile-len + ext-headers)\n");
 }
 
 } // namespace duetos::net

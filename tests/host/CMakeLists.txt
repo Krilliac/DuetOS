@@ -2772,4 +2772,41 @@ if(NOT MSVC)
         TARGET test_ntfs_write
         APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
     )
+
+    # Wave 10: ext4 HTree (DX_ROOT/dx_node) completion + ownership-gated scoped ext4 write
+    # (`kernel/fs/ext4.{h,cpp}`, `kernel/fs/ext4_bounds.h`, `kernel/fs/ext4_rust`).
+    add_host_test(ext4_write_htree)
+    target_compile_definitions(test_ext4_write_htree PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+    target_include_directories(
+        test_ext4_write_htree
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/ext4_rust/include"
+    )
+    target_sources(
+        test_ext4_write_htree
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ext4.cpp"
+    )
+    add_dependencies(test_ext4_write_htree duetos_fs_ntfs_ext4_host_rust)
+    target_link_libraries(
+        test_ext4_write_htree
+        PRIVATE
+            "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_ext4_write_htree
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
 endif()
+
+# Wave 10: T5-03 direct UEFI loader (Phase B.2-B.3) + 2 MiB-aligned 64 MiB-window KASLR.
+add_host_test(uefi_kaslr)
+
+# Wave 10: Win32 IOCP duplicated-handle ref-counting, FLS cleanup callbacks,
+# user-APC alertable waits (NtTestAlert), and kernel32_32 PE32 parity.
+add_host_test(win32_iocp_fls_apc)
+target_compile_definitions(test_win32_iocp_fls_apc PRIVATE DUETOS_HOST_TEST=1)
+target_link_libraries(test_win32_iocp_fls_apc PRIVATE Threads::Threads)
+
+# Wave 10: IPv6 dual-stack sockets + extension headers, RBAC sealed persistence
+# across boots, and Wave 9 polish (exFAT GrowChain/ASCII, HTTP EOF, mq_notify).
+add_host_test(ipv6_rbac_wave10)

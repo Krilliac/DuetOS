@@ -44,12 +44,18 @@ namespace duetos::security
 /// `core::RandomU64()`.
 void KaslrInit();
 
-/// The slide currently applied to the kernel image. Today: 0
-/// unconditionally — the slide is computed but not applied. The
-/// non-zero return comes online when the kernel build flips to
-/// PIE + relocations. Consumers that decode kernel addresses
-/// (symbol resolver, panic dump) call this so they don't need to
-/// be re-audited on the flip day.
+/// Record the physical KASLR slide applied by the direct UEFI loader.
+/// Must be 2 MiB-aligned and strictly below the configured slide range;
+/// out-of-range or misaligned values are ignored so the recorded slide
+/// always stays valid. On legacy Multiboot2/GRUB boots this is never
+/// called and `KaslrGetKernelSlide()` returns 0.
+void KaslrSetAppliedSlide(u64 slide);
+
+/// The physical slide currently applied to the kernel image: 0 on
+/// legacy Multiboot2/GRUB boots, or the 2 MiB-aligned slide applied
+/// by the UEFI loader when booted directly via `BOOTX64.EFI`.
+/// Consumers that decode kernel addresses (symbol resolver, panic dump,
+/// diagnostics) read from this single source of truth.
 u64 KaslrGetKernelSlide();
 
 /// The slide value `KaslrInit` computed, regardless of whether

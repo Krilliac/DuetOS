@@ -1,59 +1,144 @@
 /*
- * DuetOS — UEFI boot loader, Phase A.
+ * DuetOS — UEFI boot loader (Phase A + B.1 + B.2 + B.3).
  *
- * Phase A scope (this commit):
- *   - Produce a valid PE32+ EFI Application that the firmware
- *     accepts as `EFI/BOOT/BOOTX64.EFI` on a FAT32 ESP.
- *   - Print a banner via `SystemTable->ConOut->OutputString` so
- *     a human at the console (or `tools/qemu/run.sh -bios OVMF`)
- *     can confirm the loader's entry point fired and the toolchain
- *     produced a working binary.
- *   - Halt deterministically (no kernel handoff yet).
+ * Loads `\duetos-kernel.elf` from the boot ESP, picks a random 2 MiB-aligned
+ * physical KASLR slide within a 64 MiB window (CPUID-gated RDRAND mixed with
+ * RDTSC), loads every PT_LOAD segment, locates `entry_uefi` via the
+ * magic-tagged `DuetosUefiEntryHeader`, captures GOP framebuffer + ACPI RSDP,
+ * builds 4-level page tables (0..4 GiB identity + slid higher-half kernel),
+ * synthesizes a Multiboot2 info buffer + versioned `DuetosBootInfo`, exits
+ * UEFI Boot Services with a bounded retry loop, switches CR3, and jumps to
+ * `entry_uefi(boot_info_phys)` using the SysV x86_64 ABI.
  *
- * Phase B scope (next slice):
- *   - Locate the kernel ELF on the boot device via Simple File
- *     System / File protocol.
- *   - Allocate pages and load each ELF segment.
- *   - Get the UEFI memory map (GetMemoryMap), the framebuffer
- *     descriptor (Graphics Output Protocol).
- *   - Synthesise a Multiboot2 info structure so the existing
- *     kernel/arch/x86_64/boot.S entry continues to work.
- *   - ExitBootServices, jump to the kernel's _start equivalent.
- *
- * Build target: PE32+ with Subsystem=10 (EFI Application). The
- * MS x64 calling convention is the default for `-target
- * x86_64-unknown-windows`; no per-function attribute needed.
- *
- * Linkage: this TU is the entire loader image — no separate
- * runtime, no libc. We do not call any helper that would
- * require the EDK2/gnu-efi library (memcpy, AsciiPrint, …).
- * Anything we need lives directly in this file.
+ * Build target: PE32+ with Subsystem=10 (EFI Application), Microsoft x64 ABI,
+ * `-nostdinc -nostdlib -fno-builtin`.
  */
 
+#include "boot_info.h"
 #include "efi_types.h"
 #include "elf_types.h"
+
+// Freestanding memset/memcpy shims so `-O2` can never link-fail on
+// compiler-emitted block ops. Volatile stores prevent self-recursion.
+extern "C" void* memset(void* dst, int val, duetos::boot::uefi::UINTN n)
+{
+    auto* p = static_cast<volatile duetos::boot::uefi::UINT8*>(dst);
+    const auto b = static_cast<duetos::boot::uefi::UINT8>(val);
+    for (duetos::boot::uefi::UINTN i = 0; i < n; ++i)
+    {
+        p[i] = b;
+    }
+    return dst;
+}
+
+extern "C" void* memcpy(void* dst, const void* src, duetos::boot::uefi::UINTN n)
+{
+    auto* d = static_cast<volatile duetos::boot::uefi::UINT8*>(dst);
+    const auto* s = static_cast<const duetos::boot::uefi::UINT8*>(src);
+    for (duetos::boot::uefi::UINTN i = 0; i < n; ++i)
+    {
+        d[i] = s[i];
+    }
+    return dst;
+}
 
 namespace duetos::boot::uefi
 {
 
-// ---------------------------------------------------------------
-// Phase A banner. UEFI strings are CHAR16 (UCS-2) and require
-// CRLF line endings on most firmware. The banner is short on
-// purpose — every byte we add to a Phase A loader is dead weight
-// once the real loader replaces it.
-// ---------------------------------------------------------------
+namespace
+{
 
-const CHAR16 kBanner[] = u"DuetOS UEFI loader v0 (Phase A: toolchain proof)\r\n"
-                         u"  This loader does not yet load the kernel.\r\n"
-                         u"  See wiki/kernel/UEFI-Loader.md for the Phase B plan.\r\n";
+constexpr UINT64 kPageSize = 4096ULL;
+constexpr UINT64 kTwoMiB = 2ULL * 1024ULL * 1024ULL;
+constexpr UINT64 kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+constexpr UINT64 kKernelMaxAllowedPaddr = 512ULL * 1024ULL * 1024ULL;
+constexpr UINT64 kKaslrPhysCeiling = kOneGiB - (16ULL * 1024ULL * 1024ULL);
+constexpr UINT16 kMaxProgramHeaders = 64u;
+constexpr UINTN kStaticMmapBufBytes = 32768u;
 
-// ---------------------------------------------------------------
-// Halt the CPU forever. UEFI applications can return from
-// `efi_main` to give control back to the firmware (which would
-// then drop the user at the boot menu); we instead `cli; hlt;`
-// in a loop so the message stays on screen until the user
-// reboots — useful while iterating on the toolchain.
-// ---------------------------------------------------------------
+// Multiboot2 tag & mmap constants (matching kernel/mm/multiboot2.h).
+constexpr UINT32 kMbTagEnd = 0u;
+constexpr UINT32 kMbTagCmdline = 1u;
+constexpr UINT32 kMbTagMmap = 6u;
+constexpr UINT32 kMbTagFramebuffer = 8u;
+constexpr UINT32 kMbTagEfi64SystemTable = 12u;
+constexpr UINT32 kMbTagAcpiOld = 14u;
+constexpr UINT32 kMbTagAcpiNew = 15u;
+
+constexpr UINT32 kMbMmapAvailable = 1u;
+constexpr UINT32 kMbMmapReserved = 2u;
+constexpr UINT32 kMbMmapAcpiReclaimable = 3u;
+constexpr UINT32 kMbMmapAcpiNvs = 4u;
+constexpr UINT32 kMbMmapBadRam = 5u;
+
+constexpr UINT8 kMbFramebufferRgb = 1u;
+
+// Page table entry flags.
+constexpr UINT64 kPtePresent = 1ULL << 0;
+constexpr UINT64 kPteWritable = 1ULL << 1;
+constexpr UINT64 kPtePs = 1ULL << 7;
+
+// Persistent reserved block layout (14 pages = 56 KiB):
+//   page 0       : PML4
+//   page 1       : identity PDPT (0..4 GiB)
+//   pages 2..5   : identity PDs [0..3] (2 MiB PS pages covering 0..4 GiB)
+//   page 6       : higher-half PDPT (PML4[511])
+//   page 7       : higher-half PD (PDPT[510], covers 0xFFFFFFFF80000000..+1 GiB)
+//   page 8       : higher-half PT0 (PD[0], 4 KiB pages for [0..2 MiB))
+//   page 9       : DuetosBootInfo
+//   pages 10..13 : synthesized Multiboot2 info buffer (16 KiB)
+constexpr UINTN kReservedPages = 14u;
+constexpr UINTN kPageIdxPml4 = 0u;
+constexpr UINTN kPageIdxIdPdpt = 1u;
+constexpr UINTN kPageIdxIdPd0 = 2u;
+constexpr UINTN kPageIdxHhPdpt = 6u;
+constexpr UINTN kPageIdxHhPd = 7u;
+constexpr UINTN kPageIdxHhPt0 = 8u;
+constexpr UINTN kPageIdxBootInfo = 9u;
+constexpr UINTN kPageIdxMbInfo = 10u;
+
+const CHAR16 kBanner[] = u"DuetOS UEFI loader v0 (Phase B: ELF + KASLR + direct handoff)\r\n";
+constexpr CHAR16 kKernelPath[] = u"\\duetos-kernel.elf";
+constexpr char kDefaultCmdline[] = "boot=tty";
+
+// Static loader scratch buffers (keep stack frames well below 4 KiB).
+elf::Elf64_Phdr g_phdrs[kMaxProgramHeaders];
+UINT8 g_static_mmap_buf[kStaticMmapBufBytes];
+
+struct GopInfo
+{
+    bool present;
+    UINT64 phys;
+    UINT32 width;
+    UINT32 height;
+    UINT32 pitch;
+    UINT8 bpp;
+    UINT8 red_pos;
+    UINT8 red_size;
+    UINT8 green_pos;
+    UINT8 green_size;
+    UINT8 blue_pos;
+    UINT8 blue_size;
+};
+
+struct AcpiRsdpInfo
+{
+    bool present;
+    bool is_v2;
+    UINT64 phys;
+    UINT32 copy_len; // 20 (v1) or 36 (v2)
+    UINT8 bytes[36];
+};
+
+struct MemoryMapBuffer
+{
+    UINT8* data;
+    UINTN capacity;
+    UINTN map_size;
+    UINTN map_key;
+    UINTN desc_size;
+    UINT32 desc_version;
+};
 
 [[noreturn]] void Halt()
 {
@@ -63,23 +148,6 @@ const CHAR16 kBanner[] = u"DuetOS UEFI loader v0 (Phase A: toolchain proof)\r\n"
     }
 }
 
-// ---------------------------------------------------------------
-// Direct COM1 banner. UEFI's `ConOut` routes to whatever the
-// firmware considers the "console" — graphical on most boards,
-// captured by OVMF's text mode in QEMU. CI / `tools/test/uefi-
-// smoke.sh` greps the QEMU serial log, which is wired to COM1
-// (port 0x3F8). Writing the banner directly to COM1 in addition
-// to ConOut makes the smoke test robust on any firmware: the
-// banner appears in the serial log even when the firmware drops
-// ConOut, and on real hardware the COM1 write is a harmless no-
-// op if the port isn't connected.
-//
-// We do not configure the UART — UEFI firmware leaves COM1
-// initialised at 115200 8N1 in OVMF, and we accept whatever the
-// firmware set up. `outb 0x3F8` blocks until the THR is empty
-// (we busy-poll LSR.5) so a slow consumer doesn't drop bytes.
-// ---------------------------------------------------------------
-
 inline void OutB(UINT16 port, UINT8 value)
 {
     __asm__ volatile("outb %0, %1" : : "a"(value), "Nd"(port));
@@ -87,7 +155,7 @@ inline void OutB(UINT16 port, UINT8 value)
 
 inline UINT8 InB(UINT16 port)
 {
-    UINT8 v;
+    UINT8 v = 0;
     __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
     return v;
 }
@@ -99,9 +167,6 @@ void Com1Write(const char* ascii)
     constexpr UINT8 kLsrThrEmpty = 1u << 5;
     while (*ascii != '\0')
     {
-        // Busy-poll until the transmit holding register is
-        // empty. Bounded by hardware tx rate; in QEMU it's
-        // effectively zero-wait.
         while ((InB(kCom1Lsr) & kLsrThrEmpty) == 0)
         {
             __asm__ volatile("pause");
@@ -118,47 +183,853 @@ void Com1WriteHex(UINT64 value)
     buf[1] = 'x';
     for (int i = 0; i < 16; ++i)
     {
-        const UINT8 nibble = static_cast<UINT8>((value >> ((15 - i) * 4)) & 0xF);
+        const UINT8 nibble = static_cast<UINT8>((value >> ((15 - i) * 4)) & 0xFu);
         buf[2 + i] = (nibble < 10) ? static_cast<char>('0' + nibble) : static_cast<char>('A' + nibble - 10);
     }
     buf[18] = '\0';
     Com1Write(buf);
 }
 
+inline UINT64 AlignUp(UINT64 v, UINT64 align)
+{
+    return (v + align - 1ULL) & ~(align - 1ULL);
+}
+
+inline void ZeroMem(void* dst, UINTN bytes)
+{
+    auto* p = static_cast<volatile UINT8*>(dst);
+    for (UINTN i = 0; i < bytes; ++i)
+    {
+        p[i] = 0;
+    }
+}
+
+inline void CopyMem(void* dst, const void* src, UINTN bytes)
+{
+    auto* d = static_cast<volatile UINT8*>(dst);
+    const auto* s = static_cast<const UINT8*>(src);
+    for (UINTN i = 0; i < bytes; ++i)
+    {
+        d[i] = s[i];
+    }
+}
+
+bool GuidEquals(const EFI_GUID& a, const EFI_GUID& b)
+{
+    if (a.Data1 != b.Data1 || a.Data2 != b.Data2 || a.Data3 != b.Data3)
+    {
+        return false;
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        if (a.Data4[i] != b.Data4[i])
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------
-// Phase B.1 — locate, open, and validate the kernel ELF on the
-// boot device. Doesn't yet load segments; that's Phase B.2.
-//
-// The walk:
-//   image_handle  -HandleProtocol(LoadedImage)->  loaded_image
-//   loaded_image.DeviceHandle
-//                 -HandleProtocol(SimpleFileSystem)->  fs
-//   fs.OpenVolume()  ->  root file
-//   root.Open(L"\\duetos-kernel.elf", READ)  ->  kernel file
-//   kernel.Read(64 bytes)  ->  Elf64_Ehdr
-//
-// On every step, log success/failure to COM1 with the EFI_STATUS
-// so a smoke-test failure pinpoints which step broke. The test
-// harness greps for the success marker; failure markers are
-// human-diagnostic only.
+// Entropy for 2 MiB-aligned KASLR slide: CPUID-gated RDRAND mixed
+// with RDTSC through a SplitMix64 finalizer.
 // ---------------------------------------------------------------
 
-// Path to the kernel image on the ESP. The `\\` prefix anchors at
-// the volume root; OVMF expects backslashes (UEFI spec, §13.6).
-constexpr CHAR16 kKernelPath[] = u"\\duetos-kernel.elf";
+bool CpuHasRdrand()
+{
+    UINT32 eax = 0;
+    UINT32 ebx = 0;
+    UINT32 ecx = 0;
+    UINT32 edx = 0;
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(0u), "c"(0u));
+    if (eax < 1u)
+    {
+        return false;
+    }
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1u), "c"(0u));
+    return (ecx & (1u << 30)) != 0u;
+}
 
-bool ProbeKernelElf(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
+bool TryRdrand64(UINT64* out)
+{
+    for (int attempt = 0; attempt < 10; ++attempt)
+    {
+        UINT64 val = 0;
+        UINT8 ok = 0;
+        __asm__ volatile("rdrand %0; setc %1" : "=r"(val), "=qm"(ok) : : "cc");
+        if (ok != 0u)
+        {
+            *out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+UINT64 ReadTsc()
+{
+    UINT32 lo = 0;
+    UINT32 hi = 0;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return (static_cast<UINT64>(hi) << 32) | static_cast<UINT64>(lo);
+}
+
+UINT64 SplitMix64(UINT64 x)
+{
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+UINT64 GatherKaslrEntropy(bool* rdrand_used)
+{
+    UINT64 seed = ReadTsc();
+    bool used_hw = false;
+    if (CpuHasRdrand())
+    {
+        UINT64 hw = 0;
+        if (TryRdrand64(&hw))
+        {
+            seed ^= hw;
+            used_hw = true;
+        }
+    }
+    seed = SplitMix64(seed ^ (ReadTsc() << 17));
+    if (rdrand_used != nullptr)
+    {
+        *rdrand_used = used_hw;
+    }
+    return seed;
+}
+
+// ---------------------------------------------------------------
+// UEFI file helpers.
+// ---------------------------------------------------------------
+
+bool ReadExact(EFI_FILE_PROTOCOL* file, UINT64 offset, void* dst, UINT64 size)
+{
+    if (size == 0ULL)
+    {
+        return true;
+    }
+    EFI_STATUS s = file->SetPosition(file, offset);
+    if (s != EFI_SUCCESS)
+    {
+        return false;
+    }
+    auto* out = static_cast<UINT8*>(dst);
+    UINT64 remaining = size;
+    while (remaining > 0ULL)
+    {
+        UINTN chunk = static_cast<UINTN>(remaining);
+        s = file->Read(file, &chunk, out);
+        if (s != EFI_SUCCESS || chunk == 0u)
+        {
+            return false;
+        }
+        out += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------
+// Memory map sizing & scanning helpers.
+// ---------------------------------------------------------------
+
+bool FetchMemoryMap(EFI_BOOT_SERVICES* bs, MemoryMapBuffer* mm, bool allow_alloc)
+{
+    if (mm->data == nullptr)
+    {
+        mm->data = g_static_mmap_buf;
+        mm->capacity = sizeof(g_static_mmap_buf);
+    }
+
+    UINTN map_size = mm->capacity;
+    UINTN map_key = 0;
+    UINTN desc_size = 0;
+    UINT32 desc_ver = 0;
+    EFI_STATUS s = bs->GetMemoryMap(&map_size, reinterpret_cast<EFI_MEMORY_DESCRIPTOR*>(mm->data), &map_key, &desc_size,
+                                    &desc_ver);
+    if (s == EFI_BUFFER_TOO_SMALL && allow_alloc)
+    {
+        // Add generous headroom because AllocatePool itself can split a region.
+        const UINTN needed = map_size + (desc_size > 0u ? desc_size * 8u : 1024u);
+        void* grown = nullptr;
+        if (bs->AllocatePool(EfiLoaderData, needed, &grown) != EFI_SUCCESS || grown == nullptr)
+        {
+            return false;
+        }
+        mm->data = static_cast<UINT8*>(grown);
+        mm->capacity = needed;
+        map_size = mm->capacity;
+        s = bs->GetMemoryMap(&map_size, reinterpret_cast<EFI_MEMORY_DESCRIPTOR*>(mm->data), &map_key, &desc_size,
+                             &desc_ver);
+    }
+
+    if (s != EFI_SUCCESS || desc_size < sizeof(EFI_MEMORY_DESCRIPTOR) || map_size < desc_size)
+    {
+        return false;
+    }
+
+    mm->map_size = map_size;
+    mm->map_key = map_key;
+    mm->desc_size = desc_size;
+    mm->desc_version = desc_ver;
+    return true;
+}
+
+bool IsRangeConventional(const MemoryMapBuffer& mm, UINT64 base, UINT64 len)
+{
+    if (len == 0ULL || len > (~0ULL - base))
+    {
+        return false;
+    }
+    const UINT64 target_end = base + len;
+    UINT64 covered_until = base;
+
+    for (UINTN off = 0; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    {
+        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+        if (d->Type != EfiConventionalMemory || d->NumberOfPages == 0ULL)
+        {
+            continue;
+        }
+        const UINT64 d_start = d->PhysicalStart;
+        const UINT64 d_bytes = d->NumberOfPages * kPageSize;
+        if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
+        {
+            continue;
+        }
+        const UINT64 d_end = d_start + d_bytes;
+        if (d_start <= covered_until && d_end > covered_until)
+        {
+            covered_until = d_end;
+            if (covered_until >= target_end)
+            {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Allocate `pages` of EfiLoaderData strictly in [min_addr, max_addr_excl).
+bool AllocateReservedBlock(EFI_BOOT_SERVICES* bs, UINTN pages, UINT64 min_addr, UINT64 max_addr_excl, UINT64* out_phys)
+{
+    const UINT64 bytes = static_cast<UINT64>(pages) * kPageSize;
+
+    // Fast path: AllocateMaxAddress picks the highest free span below 1 GiB.
+    EFI_PHYSICAL_ADDRESS addr = max_addr_excl - 1ULL;
+    if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, pages, &addr) == EFI_SUCCESS)
+    {
+        if (addr >= min_addr && addr + bytes <= max_addr_excl)
+        {
+            *out_phys = addr;
+            return true;
+        }
+        (void)bs->FreePages(addr, pages);
+    }
+
+    // Fallback: scan GetMemoryMap for a conventional region in [min_addr, max_addr_excl).
+    MemoryMapBuffer mm{};
+    if (!FetchMemoryMap(bs, &mm, /*allow_alloc=*/true))
+    {
+        return false;
+    }
+
+    for (UINTN off = 0; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    {
+        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+        if (d->Type != EfiConventionalMemory || d->NumberOfPages == 0ULL)
+        {
+            continue;
+        }
+        const UINT64 d_start = d->PhysicalStart;
+        const UINT64 d_bytes = d->NumberOfPages * kPageSize;
+        if (d_bytes / kPageSize != d->NumberOfPages || d_bytes > (~0ULL - d_start))
+        {
+            continue;
+        }
+        UINT64 lo = d_start < min_addr ? min_addr : d_start;
+        lo = AlignUp(lo, kPageSize);
+        UINT64 hi = d_start + d_bytes;
+        if (hi > max_addr_excl)
+        {
+            hi = max_addr_excl;
+        }
+        if (hi > lo && hi - lo >= bytes)
+        {
+            EFI_PHYSICAL_ADDRESS cand = (hi - bytes) & ~(kPageSize - 1ULL);
+            if (cand >= lo && bs->AllocatePages(AllocateAddress, EfiLoaderData, pages, &cand) == EFI_SUCCESS)
+            {
+                *out_phys = cand;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------
+// GOP framebuffer & ACPI RSDP discovery.
+// ---------------------------------------------------------------
+
+void DecodeMask(UINT32 mask, UINT8* out_pos, UINT8* out_size)
+{
+    if (mask == 0u)
+    {
+        *out_pos = 0u;
+        *out_size = 0u;
+        return;
+    }
+    UINT8 pos = 0u;
+    while ((mask & 1u) == 0u)
+    {
+        mask >>= 1;
+        ++pos;
+    }
+    UINT8 size = 0u;
+    while ((mask & 1u) != 0u)
+    {
+        mask >>= 1;
+        ++size;
+    }
+    *out_pos = pos;
+    *out_size = size;
+}
+
+GopInfo ProbeGop(EFI_BOOT_SERVICES* bs)
+{
+    GopInfo info{};
+    if (bs->LocateProtocol == nullptr)
+    {
+        return info;
+    }
+
+    EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = nullptr;
+    EFI_GUID gop_guid = kEfiGraphicsOutputProtocolGuid;
+    if (bs->LocateProtocol(&gop_guid, nullptr, reinterpret_cast<void**>(&gop)) != EFI_SUCCESS || gop == nullptr ||
+        gop->Mode == nullptr || gop->Mode->Info == nullptr)
+    {
+        return info;
+    }
+
+    const EFI_GRAPHICS_OUTPUT_MODE_INFORMATION* mode_info = gop->Mode->Info;
+    if (gop->Mode->FrameBufferBase == 0ULL || mode_info->HorizontalResolution == 0u ||
+        mode_info->VerticalResolution == 0u || mode_info->PixelsPerScanLine < mode_info->HorizontalResolution)
+    {
+        return info;
+    }
+
+    if (mode_info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor)
+    {
+        info.red_pos = 0u;
+        info.red_size = 8u;
+        info.green_pos = 8u;
+        info.green_size = 8u;
+        info.blue_pos = 16u;
+        info.blue_size = 8u;
+    }
+    else if (mode_info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor)
+    {
+        info.blue_pos = 0u;
+        info.blue_size = 8u;
+        info.green_pos = 8u;
+        info.green_size = 8u;
+        info.red_pos = 16u;
+        info.red_size = 8u;
+    }
+    else if (mode_info->PixelFormat == PixelBitMask)
+    {
+        DecodeMask(mode_info->PixelInformation.RedMask, &info.red_pos, &info.red_size);
+        DecodeMask(mode_info->PixelInformation.GreenMask, &info.green_pos, &info.green_size);
+        DecodeMask(mode_info->PixelInformation.BlueMask, &info.blue_pos, &info.blue_size);
+        if (info.red_size == 0u || info.green_size == 0u || info.blue_size == 0u)
+        {
+            return info;
+        }
+    }
+    else
+    {
+        return info; // PixelBltOnly or unsupported format
+    }
+
+    if (mode_info->PixelsPerScanLine > (0xFFFFFFFFu / 4u))
+    {
+        return info;
+    }
+    const UINT32 pitch = mode_info->PixelsPerScanLine * 4u;
+    const UINT64 pitch64 = static_cast<UINT64>(pitch);
+    const UINT64 height64 = static_cast<UINT64>(mode_info->VerticalResolution);
+    if (pitch64 > (~0ULL / height64))
+    {
+        return info;
+    }
+    const UINT64 fb_bytes = pitch64 * height64;
+    if (fb_bytes == 0ULL || fb_bytes > (~0ULL - gop->Mode->FrameBufferBase))
+    {
+        return info;
+    }
+    if (gop->Mode->FrameBufferSize != 0u && fb_bytes > static_cast<UINT64>(gop->Mode->FrameBufferSize))
+    {
+        return info;
+    }
+
+    info.present = true;
+    info.phys = gop->Mode->FrameBufferBase;
+    info.width = mode_info->HorizontalResolution;
+    info.height = mode_info->VerticalResolution;
+    info.pitch = pitch;
+    info.bpp = 32u;
+    return info;
+}
+
+bool ValidateRsdpBytes(const UINT8* raw, AcpiRsdpInfo* out)
+{
+    constexpr char kSig[8] = {'R', 'S', 'D', ' ', 'P', 'T', 'R', ' '};
+    for (int i = 0; i < 8; ++i)
+    {
+        if (raw[i] != static_cast<UINT8>(kSig[i]))
+        {
+            return false;
+        }
+    }
+
+    // ACPI 1.0 checksum covers first 20 bytes.
+    UINT8 sum = 0u;
+    for (UINT32 i = 0; i < 20u; ++i)
+    {
+        sum = static_cast<UINT8>(sum + raw[i]);
+    }
+    if (sum != 0u)
+    {
+        return false;
+    }
+
+    const UINT8 revision = raw[15];
+    if (revision >= 2u)
+    {
+        const UINT32 len = static_cast<UINT32>(raw[20]) | (static_cast<UINT32>(raw[21]) << 8) |
+                           (static_cast<UINT32>(raw[22]) << 16) | (static_cast<UINT32>(raw[23]) << 24);
+        if (len < 36u || len > 256u)
+        {
+            return false;
+        }
+        UINT8 ext_sum = 0u;
+        for (UINT32 i = 0; i < len; ++i)
+        {
+            ext_sum = static_cast<UINT8>(ext_sum + raw[i]);
+        }
+        if (ext_sum != 0u)
+        {
+            return false;
+        }
+        out->is_v2 = true;
+        out->copy_len = 36u;
+        CopyMem(out->bytes, raw, 36u);
+    }
+    else
+    {
+        out->is_v2 = false;
+        out->copy_len = 20u;
+        CopyMem(out->bytes, raw, 20u);
+    }
+    out->present = true;
+    out->phys = reinterpret_cast<UINT64>(raw);
+    return true;
+}
+
+AcpiRsdpInfo ProbeAcpiRsdp(EFI_SYSTEM_TABLE* st)
+{
+    AcpiRsdpInfo result{};
+    if (st->ConfigurationTable == nullptr || st->NumberOfTableEntries == 0u)
+    {
+        return result;
+    }
+
+    const void* acpi20 = nullptr;
+    const void* acpi10 = nullptr;
+    const UINTN count = st->NumberOfTableEntries > 256u ? 256u : st->NumberOfTableEntries;
+
+    for (UINTN i = 0; i < count; ++i)
+    {
+        const EFI_CONFIGURATION_TABLE& entry = st->ConfigurationTable[i];
+        if (entry.VendorTable == nullptr)
+        {
+            continue;
+        }
+        if (GuidEquals(entry.VendorGuid, kEfiAcpi20TableGuid))
+        {
+            acpi20 = entry.VendorTable;
+        }
+        else if (GuidEquals(entry.VendorGuid, kEfiAcpiTableGuid))
+        {
+            acpi10 = entry.VendorTable;
+        }
+    }
+
+    if (acpi20 != nullptr && ValidateRsdpBytes(static_cast<const UINT8*>(acpi20), &result))
+    {
+        return result;
+    }
+    if (acpi10 != nullptr && ValidateRsdpBytes(static_cast<const UINT8*>(acpi10), &result))
+    {
+        return result;
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------
+// Locate magic-tagged DuetosUefiEntryHeader in the loaded image.
+// ---------------------------------------------------------------
+
+bool FindUefiEntryHeader(UINT64 load_phys_base, UINT64 span_bytes, const elf::Elf64_Phdr* phdrs, UINT16 phnum,
+                         DuetosUefiEntryHeader* out_hdr)
+{
+    const UINT64 search_limit = span_bytes < kPageSize ? span_bytes : kPageSize;
+    if (search_limit < sizeof(DuetosUefiEntryHeader))
+    {
+        return false;
+    }
+    const auto* base = reinterpret_cast<const UINT8*>(load_phys_base);
+    for (UINT64 off = 0; off + sizeof(DuetosUefiEntryHeader) <= search_limit; off += 8ULL)
+    {
+        const auto* cand = reinterpret_cast<const DuetosUefiEntryHeader*>(base + off);
+        if (cand->magic != kDuetosUefiEntryHeaderMagic)
+        {
+            continue;
+        }
+        if (!ValidateDuetosUefiEntryHeader(cand))
+        {
+            return false;
+        }
+        if (!elf::ValidateEntryInExecutableSegment(phdrs, phnum, cand->entry_uefi_virt))
+        {
+            return false;
+        }
+        *out_hdr = *cand;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------
+// Build 4-level page tables in `uefi_reserved`.
+//   - Identity map 0..4 GiB (2 MiB PS pages)
+//   - Higher-half 0xFFFFFFFF80000000..+1 GiB:
+//       [0..1 MiB)                  -> 1:1 via 4 KiB PT (preserves 0x8000/0x9000)
+//       [1 MiB..2 MiB)              -> [load_phys_base .. load_phys_base + 1 MiB)
+//       [2 MiB..aligned_max_paddr)  -> [load_phys_base + 1 MiB ..) via 2 MiB PS
+//       [aligned_max_paddr..1 GiB)  -> 1:1 direct map via 2 MiB PS
+// ---------------------------------------------------------------
+
+void BuildPageTables(UINT64 reserved_base, UINT64 load_phys_base, UINT64 aligned_max_paddr)
+{
+    auto page_phys = [&](UINTN idx) -> UINT64 { return reserved_base + static_cast<UINT64>(idx) * kPageSize; };
+    auto page_ptr = [&](UINTN idx) -> UINT64* { return reinterpret_cast<UINT64*>(page_phys(idx)); };
+
+    UINT64* pml4 = page_ptr(kPageIdxPml4);
+    UINT64* id_pdpt = page_ptr(kPageIdxIdPdpt);
+    UINT64* hh_pdpt = page_ptr(kPageIdxHhPdpt);
+    UINT64* hh_pd = page_ptr(kPageIdxHhPd);
+    UINT64* hh_pt0 = page_ptr(kPageIdxHhPt0);
+
+    // Identity map 0..4 GiB.
+    pml4[0] = page_phys(kPageIdxIdPdpt) | kPtePresent | kPteWritable;
+    for (UINTN g = 0; g < 4u; ++g)
+    {
+        id_pdpt[g] = page_phys(kPageIdxIdPd0 + g) | kPtePresent | kPteWritable;
+        UINT64* pd = page_ptr(kPageIdxIdPd0 + g);
+        for (UINTN i = 0; i < 512u; ++i)
+        {
+            const UINT64 phys = (static_cast<UINT64>(g) * 512ULL + static_cast<UINT64>(i)) * kTwoMiB;
+            pd[i] = phys | kPtePresent | kPteWritable | kPtePs;
+        }
+    }
+
+    // Higher-half 0xFFFFFFFF80000000..+1 GiB (PML4[511] -> PDPT[510] -> hh_pd).
+    pml4[511] = page_phys(kPageIdxHhPdpt) | kPtePresent | kPteWritable;
+    hh_pdpt[510] = page_phys(kPageIdxHhPd) | kPtePresent | kPteWritable;
+
+    // hh_pd[0] -> 4 KiB PT splitting [0..1 MiB) (1:1) and [1 MiB..2 MiB) (slid).
+    hh_pd[0] = page_phys(kPageIdxHhPt0) | kPtePresent | kPteWritable;
+    for (UINTN p = 0; p < 256u; ++p)
+    {
+        hh_pt0[p] = (static_cast<UINT64>(p) * kPageSize) | kPtePresent | kPteWritable;
+    }
+    for (UINTN p = 256u; p < 512u; ++p)
+    {
+        const UINT64 phys = load_phys_base + static_cast<UINT64>(p - 256u) * kPageSize;
+        hh_pt0[p] = phys | kPtePresent | kPteWritable;
+    }
+
+    // hh_pd[1 .. kernel_pd_end - 1]: slid kernel image via 2 MiB PS pages.
+    // Note: load_phys_base = 1 MiB + kaslr_slide, so
+    //       load_phys_base + (i * 2 MiB - 1 MiB) = i * 2 MiB + kaslr_slide,
+    // which is guaranteed 2 MiB-aligned because kaslr_slide is 2 MiB-aligned.
+    const UINT64 kernel_pd_end = aligned_max_paddr / kTwoMiB;
+    for (UINT64 i = 1ULL; i < 512ULL; ++i)
+    {
+        UINT64 phys = 0ULL;
+        if (i < kernel_pd_end)
+        {
+            phys = load_phys_base + (i * kTwoMiB - kKernelLinkedMinPhys);
+        }
+        else
+        {
+            phys = i * kTwoMiB;
+        }
+        hh_pd[i] = phys | kPtePresent | kPteWritable | kPtePs;
+    }
+}
+
+// ---------------------------------------------------------------
+// Synthesize Multiboot2 info buffer (<= 16 KiB, zero allocations).
+// ---------------------------------------------------------------
+
+UINT32 MapEfiMemTypeToMultiboot(UINT32 efi_type)
+{
+    switch (efi_type)
+    {
+    case EfiConventionalMemory:
+    case EfiBootServicesCode:
+    case EfiBootServicesData:
+        return kMbMmapAvailable;
+    case EfiACPIReclaimMemory:
+        return kMbMmapAcpiReclaimable;
+    case EfiACPIMemoryNVS:
+        return kMbMmapAcpiNvs;
+    case EfiUnusableMemory:
+        return kMbMmapBadRam;
+    default:
+        return kMbMmapReserved;
+    }
+}
+
+void WriteU16(UINT8* dst, UINT16 v)
+{
+    dst[0] = static_cast<UINT8>(v & 0xFFu);
+    dst[1] = static_cast<UINT8>((v >> 8) & 0xFFu);
+}
+
+void WriteU32(UINT8* dst, UINT32 v)
+{
+    dst[0] = static_cast<UINT8>(v & 0xFFu);
+    dst[1] = static_cast<UINT8>((v >> 8) & 0xFFu);
+    dst[2] = static_cast<UINT8>((v >> 16) & 0xFFu);
+    dst[3] = static_cast<UINT8>((v >> 24) & 0xFFu);
+}
+
+void WriteU64(UINT8* dst, UINT64 v)
+{
+    WriteU32(dst, static_cast<UINT32>(v & 0xFFFFFFFFULL));
+    WriteU32(dst + 4, static_cast<UINT32>(v >> 32));
+}
+
+bool SynthesizeMultiboot2Info(UINT8* buf, UINTN cap, const MemoryMapBuffer& mm, const GopInfo& gop,
+                              const AcpiRsdpInfo& acpi, UINT64 efi_st_phys, const char* cmdline, UINT64* out_size,
+                              UINT64* out_usable_bytes, UINT32* out_mmap_entries)
+{
+    if (cap < 64u || cap > kMaxSynthesizedMbInfoBytes)
+    {
+        return false;
+    }
+    ZeroMem(buf, cap);
+
+    UINTN cursor = 8u; // Skip MultibootInfoHeader { total_size, reserved }.
+
+    auto align_cursor = [&]() { cursor = (cursor + 7u) & ~UINTN{7u}; };
+
+    // Reserve trailing space for optional FB (40) + ACPI (48) + EFI64 (16) + End (8) = 112 bytes.
+    constexpr UINTN kTailReserve = 128u;
+
+    // 1. Cmdline tag (type 1).
+    if (cmdline != nullptr && cmdline[0] != '\0')
+    {
+        UINTN len = 0u;
+        while (cmdline[len] != '\0' && len < 255u)
+        {
+            ++len;
+        }
+        const UINT32 tag_size = static_cast<UINT32>(8u + len + 1u);
+        if (cursor + tag_size + kTailReserve > cap)
+        {
+            return false;
+        }
+        WriteU32(buf + cursor, kMbTagCmdline);
+        WriteU32(buf + cursor + 4, tag_size);
+        CopyMem(buf + cursor + 8, cmdline, len);
+        buf[cursor + 8u + len] = 0u;
+        cursor += tag_size;
+        align_cursor();
+    }
+
+    // 2. Memory map tag (type 6) with adjacent-region coalescing.
+    const UINTN mmap_tag_off = cursor;
+    if (mmap_tag_off + 16u + 24u + kTailReserve > cap)
+    {
+        return false;
+    }
+    WriteU32(buf + mmap_tag_off, kMbTagMmap);
+    WriteU32(buf + mmap_tag_off + 8, 24u); // entry_size
+    WriteU32(buf + mmap_tag_off + 12, 0u); // entry_version
+    cursor = mmap_tag_off + 16u;
+
+    UINT32 entry_count = 0u;
+    UINT64 usable_bytes = 0ULL;
+    UINT64 prev_base = 0ULL;
+    UINT64 prev_len = 0ULL;
+    UINT32 prev_type = 0u;
+    bool has_prev = false;
+
+    for (UINTN off = 0u; off + mm.desc_size <= mm.map_size; off += mm.desc_size)
+    {
+        const auto* d = reinterpret_cast<const EFI_MEMORY_DESCRIPTOR*>(mm.data + off);
+        if (d->NumberOfPages == 0ULL)
+        {
+            continue;
+        }
+        const UINT64 base = d->PhysicalStart;
+        const UINT64 len = d->NumberOfPages * kPageSize;
+        if (len / kPageSize != d->NumberOfPages || len > (~0ULL - base))
+        {
+            continue;
+        }
+        const UINT32 mb_type = MapEfiMemTypeToMultiboot(d->Type);
+        if (mb_type == kMbMmapAvailable)
+        {
+            usable_bytes += len;
+        }
+
+        if (has_prev && prev_type == mb_type && prev_base + prev_len == base && len <= (~0ULL - prev_len))
+        {
+            prev_len += len;
+            // Patch the last emitted entry in place.
+            WriteU64(buf + (cursor - 24u) + 8u, prev_len);
+            continue;
+        }
+
+        if (cursor + 24u + kTailReserve > cap)
+        {
+            break;
+        }
+        WriteU64(buf + cursor, base);
+        WriteU64(buf + cursor + 8u, len);
+        WriteU32(buf + cursor + 16u, mb_type);
+        WriteU32(buf + cursor + 20u, 0u);
+        cursor += 24u;
+        ++entry_count;
+        prev_base = base;
+        prev_len = len;
+        prev_type = mb_type;
+        has_prev = true;
+    }
+
+    if (entry_count == 0u)
+    {
+        return false;
+    }
+    WriteU32(buf + mmap_tag_off + 4u, static_cast<UINT32>(cursor - mmap_tag_off));
+    align_cursor();
+
+    // 3. Optional GOP framebuffer tag (type 8).
+    if (gop.present)
+    {
+        constexpr UINT32 kFbTagSize = 38u; // 32-byte header + 6-byte RGB info
+        if (cursor + 40u + 8u <= cap)
+        {
+            WriteU32(buf + cursor, kMbTagFramebuffer);
+            WriteU32(buf + cursor + 4u, kFbTagSize);
+            WriteU64(buf + cursor + 8u, gop.phys);
+            WriteU32(buf + cursor + 16u, gop.pitch);
+            WriteU32(buf + cursor + 20u, gop.width);
+            WriteU32(buf + cursor + 24u, gop.height);
+            buf[cursor + 28u] = gop.bpp;
+            buf[cursor + 29u] = kMbFramebufferRgb;
+            WriteU16(buf + cursor + 30u, 0u);
+            buf[cursor + 32u] = gop.red_pos;
+            buf[cursor + 33u] = gop.red_size;
+            buf[cursor + 34u] = gop.green_pos;
+            buf[cursor + 35u] = gop.green_size;
+            buf[cursor + 36u] = gop.blue_pos;
+            buf[cursor + 37u] = gop.blue_size;
+            cursor += kFbTagSize;
+            align_cursor();
+        }
+    }
+
+    // 4. Optional ACPI RSDP tag (type 15 for v2+, type 14 for v1).
+    if (acpi.present)
+    {
+        const UINT32 acpi_tag_size = 8u + acpi.copy_len;
+        if (cursor + AlignUp(acpi_tag_size, 8u) + 8u <= cap)
+        {
+            WriteU32(buf + cursor, acpi.is_v2 ? kMbTagAcpiNew : kMbTagAcpiOld);
+            WriteU32(buf + cursor + 4u, acpi_tag_size);
+            CopyMem(buf + cursor + 8u, acpi.bytes, acpi.copy_len);
+            cursor += acpi_tag_size;
+            align_cursor();
+        }
+    }
+
+    // 5. EFI64 SystemTable tag (type 12).
+    if (efi_st_phys != 0ULL && cursor + 16u + 8u <= cap)
+    {
+        WriteU32(buf + cursor, kMbTagEfi64SystemTable);
+        WriteU32(buf + cursor + 4u, 16u);
+        WriteU64(buf + cursor + 8u, efi_st_phys);
+        cursor += 16u;
+        align_cursor();
+    }
+
+    // 6. End tag (type 0, size 8).
+    if (cursor + 8u > cap)
+    {
+        return false;
+    }
+    WriteU32(buf + cursor, kMbTagEnd);
+    WriteU32(buf + cursor + 4u, 8u);
+    cursor += 8u;
+    align_cursor();
+
+    WriteU32(buf, static_cast<UINT32>(cursor));
+    WriteU32(buf + 4u, 0u);
+
+    *out_size = static_cast<UINT64>(cursor);
+    *out_usable_bytes = usable_bytes;
+    *out_mmap_entries = entry_count;
+    return true;
+}
+
+// Switch CR3 to the loader-built PML4 and enter `entry_uefi(boot_info_phys)`
+// using the SysV x86_64 calling convention (`RDI = boot_info_phys`).
+[[noreturn]] void SwitchCr3AndJumpToKernel(UINT64 pml4_phys, UINT64 entry_uefi_virt, UINT64 boot_info_phys)
+{
+    __asm__ volatile("cli\n\t"
+                     "mov %0, %%cr3\n\t"
+                     "jmp *%1\n\t"
+                     :
+                     : "a"(pml4_phys), "c"(entry_uefi_virt), "D"(boot_info_phys)
+                     : "memory");
+    Halt();
+}
+
+// ---------------------------------------------------------------
+// Full Phase B.1–B.3 load & handoff sequence.
+// ---------------------------------------------------------------
+
+[[noreturn]] void LoadAndBootKernel(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
 {
     EFI_BOOT_SERVICES* bs = st->BootServices;
     if (bs == nullptr)
     {
         Com1Write("[uefi-b1] no BootServices\r\n");
-        return false;
+        Halt();
     }
 
-    // Step 1: locate this loader's LoadedImage. The DeviceHandle
-    // there is the volume we were loaded from — the ESP under
-    // QEMU+OVMF, the user's EFI partition on real hardware.
+    // Phase B.1 — open `\duetos-kernel.elf` via LoadedImage -> SimpleFileSystem.
     EFI_LOADED_IMAGE_PROTOCOL* loaded_image = nullptr;
     EFI_GUID li_guid = kEfiLoadedImageProtocolGuid;
     EFI_STATUS s = bs->HandleProtocol(image_handle, &li_guid, reinterpret_cast<void**>(&loaded_image));
@@ -167,10 +1038,9 @@ bool ProbeKernelElf(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
         Com1Write("[uefi-b1] HandleProtocol(LoadedImage) FAIL status=");
         Com1WriteHex(s);
         Com1Write("\r\n");
-        return false;
+        Halt();
     }
 
-    // Step 2: walk to the volume's SimpleFileSystem.
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL* fs = nullptr;
     EFI_GUID fs_guid = kEfiSimpleFileSystemProtocolGuid;
     s = bs->HandleProtocol(loaded_image->DeviceHandle, &fs_guid, reinterpret_cast<void**>(&fs));
@@ -179,10 +1049,9 @@ bool ProbeKernelElf(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
         Com1Write("[uefi-b1] HandleProtocol(SimpleFileSystem) FAIL status=");
         Com1WriteHex(s);
         Com1Write("\r\n");
-        return false;
+        Halt();
     }
 
-    // Step 3: open the volume root.
     EFI_FILE_PROTOCOL* root = nullptr;
     s = fs->OpenVolume(fs, &root);
     if (s != EFI_SUCCESS || root == nullptr)
@@ -190,66 +1059,37 @@ bool ProbeKernelElf(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
         Com1Write("[uefi-b1] OpenVolume FAIL status=");
         Com1WriteHex(s);
         Com1Write("\r\n");
-        return false;
+        Halt();
     }
 
-    // Step 4: open the kernel ELF read-only.
     EFI_FILE_PROTOCOL* kernel_file = nullptr;
     s = root->Open(root, &kernel_file, const_cast<CHAR16*>(kKernelPath), kEfiFileModeRead, 0);
-    (void)root->Close(root); // root no longer needed
+    (void)root->Close(root);
     if (s != EFI_SUCCESS || kernel_file == nullptr)
     {
         Com1Write("[uefi-b1] Open(duetos-kernel.elf) FAIL status=");
         Com1WriteHex(s);
         Com1Write("\r\n");
-        return false;
+        Halt();
     }
 
-    // Step 5: read the 64-byte ELF header into a stack buffer.
     elf::Elf64_Ehdr ehdr{};
-    UINTN read_size = sizeof(ehdr);
-    s = kernel_file->Read(kernel_file, &read_size, &ehdr);
-    (void)kernel_file->Close(kernel_file);
-    if (s != EFI_SUCCESS || read_size != sizeof(ehdr))
+    if (!ReadExact(kernel_file, 0ULL, &ehdr, sizeof(ehdr)))
     {
-        Com1Write("[uefi-b1] Read(Elf64_Ehdr) FAIL status=");
-        Com1WriteHex(s);
-        Com1Write(" got=");
-        Com1WriteHex(read_size);
-        Com1Write("\r\n");
-        return false;
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b1] Read(Elf64_Ehdr) FAIL\r\n");
+        Halt();
     }
 
-    // Step 6: validate ELF magic + class + endianness + machine.
-    // Reject anything that isn't a 64-bit little-endian x86_64
-    // executable — those four checks together rule out: PE
-    // binaries, ELF32, big-endian builds, ARM/RISC-V/other-arch
-    // ELF, ET_REL/ET_DYN that need link-time fixup. ET_EXEC is
-    // also accepted; ET_DYN with a kernel-ish e_entry could be
-    // accepted later but Phase B.2 will probably gate on ET_EXEC
-    // until PIE kernels become a real workload.
     if (ehdr.e_ident[elf::EI_MAG0] != elf::ELFMAG0 || ehdr.e_ident[elf::EI_MAG1] != elf::ELFMAG1 ||
-        ehdr.e_ident[elf::EI_MAG2] != elf::ELFMAG2 || ehdr.e_ident[elf::EI_MAG3] != elf::ELFMAG3)
+        ehdr.e_ident[elf::EI_MAG2] != elf::ELFMAG2 || ehdr.e_ident[elf::EI_MAG3] != elf::ELFMAG3 ||
+        ehdr.e_ident[elf::EI_CLASS] != elf::ELFCLASS64 || ehdr.e_ident[elf::EI_DATA] != elf::ELFDATA2LSB ||
+        ehdr.e_machine != elf::EM_X86_64 || ehdr.e_type != elf::ET_EXEC ||
+        ehdr.e_phentsize != sizeof(elf::Elf64_Phdr) || ehdr.e_phnum == 0u || ehdr.e_phnum > kMaxProgramHeaders)
     {
-        Com1Write("[uefi-b1] ELF magic mismatch\r\n");
-        return false;
-    }
-    if (ehdr.e_ident[elf::EI_CLASS] != elf::ELFCLASS64)
-    {
-        Com1Write("[uefi-b1] not ELFCLASS64\r\n");
-        return false;
-    }
-    if (ehdr.e_ident[elf::EI_DATA] != elf::ELFDATA2LSB)
-    {
-        Com1Write("[uefi-b1] not little-endian\r\n");
-        return false;
-    }
-    if (ehdr.e_machine != elf::EM_X86_64)
-    {
-        Com1Write("[uefi-b1] e_machine != EM_X86_64; got=");
-        Com1WriteHex(ehdr.e_machine);
-        Com1Write("\r\n");
-        return false;
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b1] ELF64 header validation FAIL\r\n");
+        Halt();
     }
 
     Com1Write("[uefi-b1] kernel ELF: valid x86_64 image; e_entry=");
@@ -257,66 +1097,275 @@ bool ProbeKernelElf(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE* st)
     Com1Write(" e_phnum=");
     Com1WriteHex(ehdr.e_phnum);
     Com1Write("\r\n");
-    return true;
+
+    // Phase B.2 — read program headers & validate PT_LOAD span.
+    const UINT64 ph_bytes = static_cast<UINT64>(ehdr.e_phnum) * sizeof(elf::Elf64_Phdr);
+    if (!ReadExact(kernel_file, ehdr.e_phoff, g_phdrs, ph_bytes))
+    {
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b2] Read(Elf64_Phdr[]) FAIL\r\n");
+        Halt();
+    }
+
+    elf::ElfLoadSpan span{};
+    if (!elf::ComputeElfLoadSpan(g_phdrs, ehdr.e_phnum, kKernelLinkedMinPhys, kKernelMaxAllowedPaddr, &span))
+    {
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b2] ComputeElfLoadSpan FAIL\r\n");
+        Halt();
+    }
+
+    const UINT64 span_aligned = AlignUp(span.span_bytes, kPageSize);
+    const UINTN span_pages = static_cast<UINTN>(span_aligned / kPageSize);
+    const UINT64 aligned_max_paddr = AlignUp(span.max_paddr, kTwoMiB);
+
+    // Scan UEFI memory map (proper 2-call sizing loop) before KASLR slot probe.
+    MemoryMapBuffer probe_mm{};
+    if (!FetchMemoryMap(bs, &probe_mm, /*allow_alloc=*/true))
+    {
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b2] GetMemoryMap pre-scan FAIL\r\n");
+        Halt();
+    }
+
+    bool rdrand_used = false;
+    const UINT64 entropy = GatherKaslrEntropy(&rdrand_used);
+
+    UINT64 kaslr_slide = 0ULL;
+    auto try_alloc_checked = [&](UINT64 cand_base, UINT64 bytes) -> bool
+    {
+        if (!IsRangeConventional(probe_mm, cand_base, bytes))
+        {
+            return false;
+        }
+        EFI_PHYSICAL_ADDRESS addr = cand_base;
+        return bs->AllocatePages(AllocateAddress, EfiLoaderCode, span_pages, &addr) == EFI_SUCCESS;
+    };
+
+    bool allocated =
+        ProbeKaslrSlide(entropy, span.min_paddr, span_aligned, kKaslrPhysCeiling, try_alloc_checked, &kaslr_slide);
+    if (!allocated)
+    {
+        // Second pass without the strict conventional-only pre-filter in case
+        // firmware coalesces adjacent reclaimable ranges inside AllocatePages.
+        auto try_alloc_direct = [&](UINT64 cand_base, UINT64 /*bytes*/) -> bool
+        {
+            EFI_PHYSICAL_ADDRESS addr = cand_base;
+            return bs->AllocatePages(AllocateAddress, EfiLoaderCode, span_pages, &addr) == EFI_SUCCESS;
+        };
+        allocated =
+            ProbeKaslrSlide(entropy, span.min_paddr, span_aligned, kKaslrPhysCeiling, try_alloc_direct, &kaslr_slide);
+    }
+
+    if (!allocated)
+    {
+        (void)kernel_file->Close(kernel_file);
+        Com1Write("[uefi-b2] KASLR AllocatePages FAIL across all 32 slots\r\n");
+        Halt();
+    }
+
+    const UINT64 load_phys_base = span.min_paddr + kaslr_slide;
+    const UINT64 load_phys_end = load_phys_base + span_aligned;
+
+    // Load every PT_LOAD segment at load_phys_base + (p_paddr - min_paddr)
+    // and zero [p_filesz .. p_memsz). Track optional high embedded blob segment.
+    UINT64 blob_phys_base = 0ULL;
+    UINT64 blob_phys_end = 0ULL;
+    constexpr UINT64 kBlobPaddrThreshold = 32ULL * 1024ULL * 1024ULL;
+
+    for (UINT16 i = 0; i < ehdr.e_phnum; ++i)
+    {
+        const elf::Elf64_Phdr& ph = g_phdrs[i];
+        if (ph.p_type != elf::PT_LOAD || ph.p_memsz == 0ULL)
+        {
+            continue;
+        }
+        const UINT64 seg_phys = load_phys_base + (ph.p_paddr - span.min_paddr);
+        if (ph.p_filesz > 0ULL)
+        {
+            if (!ReadExact(kernel_file, ph.p_offset, reinterpret_cast<void*>(seg_phys), ph.p_filesz))
+            {
+                (void)kernel_file->Close(kernel_file);
+                Com1Write("[uefi-b2] Read(PT_LOAD) FAIL\r\n");
+                Halt();
+            }
+        }
+        if (ph.p_memsz > ph.p_filesz)
+        {
+            ZeroMem(reinterpret_cast<void*>(seg_phys + ph.p_filesz), static_cast<UINTN>(ph.p_memsz - ph.p_filesz));
+        }
+        if (ph.p_paddr >= kBlobPaddrThreshold)
+        {
+            const UINT64 seg_end = AlignUp(seg_phys + ph.p_memsz, kPageSize);
+            if (blob_phys_base == 0ULL || seg_phys < blob_phys_base)
+            {
+                blob_phys_base = seg_phys;
+            }
+            if (seg_end > blob_phys_end)
+            {
+                blob_phys_end = seg_end;
+            }
+        }
+    }
+    (void)kernel_file->Close(kernel_file);
+
+    // Locate & validate `entry_uefi` descriptor inside the loaded image.
+    DuetosUefiEntryHeader entry_hdr{};
+    if (!FindUefiEntryHeader(load_phys_base, span_aligned, g_phdrs, ehdr.e_phnum, &entry_hdr))
+    {
+        Com1Write("[uefi-b2] DuetosUefiEntryHeader missing or invalid\r\n");
+        Halt();
+    }
+
+    Com1Write("[uefi-b2] loaded kernel PT_LOAD segments; slide=");
+    Com1WriteHex(kaslr_slide);
+    Com1Write(" phys=");
+    Com1WriteHex(load_phys_base);
+    Com1Write(" entry_uefi=");
+    Com1WriteHex(entry_hdr.entry_uefi_virt);
+    Com1Write("\r\n");
+
+    // Capture GOP framebuffer (optional) and ACPI RSDP (optional).
+    const GopInfo gop = ProbeGop(bs);
+    const AcpiRsdpInfo acpi = ProbeAcpiRsdp(st);
+
+    // Phase B.3 — allocate persistent reserved block (< 1 GiB, >= aligned_max_paddr)
+    // so every page table, DuetosBootInfo, and synthesized Multiboot2 buffer is
+    // 1:1 mapped in both low identity and higher-half direct map.
+    UINT64 reserved_base = 0ULL;
+    if (!AllocateReservedBlock(bs, kReservedPages, aligned_max_paddr, kOneGiB, &reserved_base))
+    {
+        Com1Write("[uefi-b3] AllocateReservedBlock FAIL\r\n");
+        Halt();
+    }
+    const UINT64 reserved_end = reserved_base + static_cast<UINT64>(kReservedPages) * kPageSize;
+    ZeroMem(reinterpret_cast<void*>(reserved_base), static_cast<UINTN>(reserved_end - reserved_base));
+
+    BuildPageTables(reserved_base, load_phys_base, aligned_max_paddr);
+
+    const UINT64 pml4_phys = reserved_base + static_cast<UINT64>(kPageIdxPml4) * kPageSize;
+    const UINT64 boot_info_phys = reserved_base + static_cast<UINT64>(kPageIdxBootInfo) * kPageSize;
+    const UINT64 mb_info_phys = reserved_base + static_cast<UINT64>(kPageIdxMbInfo) * kPageSize;
+
+    // Ensure mmap scratch buffer has headroom before entering the zero-alloc
+    // GetMemoryMap -> ExitBootServices retry loop.
+    MemoryMapBuffer final_mm{};
+    if (!FetchMemoryMap(bs, &final_mm, /*allow_alloc=*/true))
+    {
+        Com1Write("[uefi-b3] pre-ExitBootServices GetMemoryMap sizing FAIL\r\n");
+        Halt();
+    }
+
+    Com1Write("[uefi-b3] page tables ready; pml4=");
+    Com1WriteHex(pml4_phys);
+    Com1Write(" boot_info=");
+    Com1WriteHex(boot_info_phys);
+    Com1Write(" gop=");
+    Com1Write(gop.present ? "yes" : "no");
+    Com1Write(" acpi=");
+    Com1Write(acpi.present ? "yes" : "no");
+    Com1Write(" — exiting boot services\r\n");
+
+    // Bounded GetMemoryMap -> synthesize -> ExitBootServices retry loop.
+    // STRICT: zero BootServices allocations or ConOut calls inside this loop.
+    bool exited = false;
+    for (int attempt = 0; attempt < 8; ++attempt)
+    {
+        if (!FetchMemoryMap(bs, &final_mm, /*allow_alloc=*/false))
+        {
+            continue;
+        }
+
+        UINT64 mb_size = 0ULL;
+        UINT64 usable_bytes = 0ULL;
+        UINT32 mmap_entries = 0u;
+        if (!SynthesizeMultiboot2Info(reinterpret_cast<UINT8*>(mb_info_phys), kMaxSynthesizedMbInfoBytes, final_mm, gop,
+                                      acpi, reinterpret_cast<UINT64>(st), kDefaultCmdline, &mb_size, &usable_bytes,
+                                      &mmap_entries))
+        {
+            break;
+        }
+
+        auto* bi = reinterpret_cast<DuetosBootInfo*>(boot_info_phys);
+        ZeroMem(bi, sizeof(DuetosBootInfo));
+        bi->magic = kDuetosBootInfoMagic;
+        bi->version = kDuetosBootInfoVersion;
+        bi->size = sizeof(DuetosBootInfo);
+        bi->kaslr_slide = kaslr_slide;
+        bi->kernel_phys_base = load_phys_base;
+        bi->kernel_phys_end = load_phys_end;
+        bi->kernel_blob_phys_base = blob_phys_base;
+        bi->kernel_blob_phys_end = blob_phys_end;
+        bi->kernel_linked_end_phys = aligned_max_paddr;
+        bi->uefi_reserved_base = reserved_base;
+        bi->uefi_reserved_end = reserved_end;
+        bi->pml4_phys = pml4_phys;
+        bi->mb_info_phys = mb_info_phys;
+        bi->mb_info_size = mb_size;
+        bi->acpi_rsdp_phys = acpi.present ? acpi.phys : 0ULL;
+        bi->efi_system_table_phys = reinterpret_cast<UINT64>(st);
+        if (gop.present)
+        {
+            bi->fb_phys = gop.phys;
+            bi->fb_width = gop.width;
+            bi->fb_height = gop.height;
+            bi->fb_pitch = gop.pitch;
+            bi->fb_bpp = gop.bpp;
+            bi->fb_red_pos = gop.red_pos;
+            bi->fb_red_size = gop.red_size;
+            bi->fb_green_pos = gop.green_pos;
+            bi->fb_green_size = gop.green_size;
+            bi->fb_blue_pos = gop.blue_pos;
+            bi->fb_blue_size = gop.blue_size;
+            bi->fb_present = 1u;
+        }
+        bi->mmap_total_bytes = usable_bytes;
+        bi->mmap_entry_count = mmap_entries;
+        bi->flags = (kaslr_slide != 0ULL ? kBootInfoFlagKaslrApplied : 0u) |
+                    (gop.present ? kBootInfoFlagGopPresent : 0u) | (acpi.present ? kBootInfoFlagAcpiRsdpPresent : 0u) |
+                    (rdrand_used ? kBootInfoFlagRdrandUsed : 0u);
+
+        if (!ValidateDuetosBootInfo(bi))
+        {
+            break;
+        }
+
+        if (bs->ExitBootServices(image_handle, final_mm.map_key) == EFI_SUCCESS)
+        {
+            exited = true;
+            break;
+        }
+    }
+
+    if (!exited)
+    {
+        Com1Write("[uefi-b3] ExitBootServices FAIL\r\n");
+        Halt();
+    }
+
+    SwitchCr3AndJumpToKernel(pml4_phys, entry_hdr.entry_uefi_virt, boot_info_phys);
 }
 
-} // namespace duetos::boot::uefi
+} // namespace
 
-// ---------------------------------------------------------------
-// `efi_main` — the firmware's entry point. Lives in the global
-// namespace because the linker's `-entry:efi_main` looks up the
-// undecorated name. Microsoft x64 ABI: `image_handle` arrives
-// in RCX, `system_table` in RDX. With `-target
-// x86_64-unknown-windows` clang emits the Windows prolog/epilog
-// automatically, so a plain function signature is correct.
-// ---------------------------------------------------------------
+} // namespace duetos::boot::uefi
 
 extern "C" duetos::boot::uefi::EFI_STATUS efi_main(duetos::boot::uefi::EFI_HANDLE image_handle,
                                                    duetos::boot::uefi::EFI_SYSTEM_TABLE* system_table)
 {
     using namespace duetos::boot::uefi;
 
-    if (system_table == nullptr || system_table->ConOut == nullptr)
+    if (system_table == nullptr)
     {
-        // No console — nothing observable from this binary at all.
-        // A real Phase B loader would still attempt the load,
-        // since headless boots are valid; Phase A is purely about
-        // proving a human-visible signal made it out.
         Halt();
     }
 
-    // Reset the console first. Some firmwares (notably OVMF) leave
-    // ConOut in a state where the first OutputString is dropped
-    // unless Reset has run; the cost is one extra firmware call.
-    (void)system_table->ConOut->Reset(system_table->ConOut, /*extended=*/0);
-
-    // Cast away const for the firmware's mutable-pointer parameter.
-    // OutputString does not modify the buffer — the spec just
-    // omits the const qualifier.
-    (void)system_table->ConOut->OutputString(system_table->ConOut, const_cast<CHAR16*>(kBanner));
-
-    // Mirror the banner to COM1 so `tools/test/uefi-smoke.sh`'s
-    // serial-log grep finds the marker. ConOut goes to the
-    // graphical console under OVMF and is invisible to the test
-    // harness; COM1 is what QEMU's `-serial` flag captures.
-    Com1Write("DuetOS UEFI loader v0 (Phase A: toolchain proof)\r\n");
-    Com1Write("  Loader does not yet load the kernel — see\r\n");
-    Com1Write("  wiki/kernel/UEFI-Loader.md for the Phase B plan.\r\n");
-
-    // Phase B.1 — open + validate the kernel ELF header. Result
-    // logged to COM1; the smoke test greps for the success
-    // marker. Failure here is non-fatal at this slice (we still
-    // halt below); Phase B.2 will replace the halt with a full
-    // load + jump and a failure here will become a hard error.
-    (void)ProbeKernelElf(image_handle, system_table);
-
-    // Pace for a moment so the banner is observable on hardware
-    // that auto-advances past loaders. 2 seconds is invisible to
-    // a human and trivial in QEMU.
-    if (system_table->BootServices != nullptr && system_table->BootServices->Stall != nullptr)
+    if (system_table->ConOut != nullptr)
     {
-        (void)system_table->BootServices->Stall(2 * 1000 * 1000); // 2 s
+        (void)system_table->ConOut->Reset(system_table->ConOut, /*extended=*/0);
+        (void)system_table->ConOut->OutputString(system_table->ConOut, const_cast<CHAR16*>(kBanner));
     }
 
-    Halt();
+    Com1Write("DuetOS UEFI loader v0 (Phase B: ELF + KASLR + direct handoff)\r\n");
+    LoadAndBootKernel(image_handle, system_table);
 }

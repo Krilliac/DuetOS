@@ -13,6 +13,7 @@
  * and fires kBootSelftestFail through the probe table.
  */
 
+#include "net/socket.h"
 #include "net/stack.h"
 #include "net/tcp.h"
 #include "net/tcp_internal.h"
@@ -1454,6 +1455,41 @@ void SelfTest()
     // tcp::SelfTest() hook, so chaining here is how the v6 path gets
     // exercised on a selftest build).
     duetos::net::Ipv6SelfTest();
+
+    // Exercise the dual-stack AF_INET6 UDP loopback path (::1 -> ::1) on boot.
+    {
+        using namespace duetos::net;
+        const i32 srv = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+        const i32 cli = SocketAlloc(kSocketDomainInet6, kSocketTypeDgram);
+        bool v6_sock_ok = false;
+        if (srv >= 0 && cli >= 0)
+        {
+            const Ipv6Address lb = Ipv6AddressLoopback();
+            constexpr u16 kTestPort = 49321;
+            const u8 msg[4] = {'i', 'p', 'v', '6'};
+            u8 rx[8] = {};
+            u32 rx_len = 0;
+            Ipv6Address src6{};
+            u16 src_port = 0;
+            if (SocketBindV6(static_cast<u32>(srv), lb, kTestPort) &&
+                SocketSendtoV6(static_cast<u32>(cli), lb, kTestPort, msg, sizeof(msg)) ==
+                    static_cast<i64>(sizeof(msg)) &&
+                SocketRecvDgramExV6(static_cast<u32>(srv), rx, sizeof(rx), &rx_len, &src6, &src_port, true) ==
+                    static_cast<i64>(sizeof(msg)) &&
+                rx_len == sizeof(msg) && Ipv6AddressIsLoopback(src6) && rx[0] == 'i' && rx[3] == '6')
+            {
+                v6_sock_ok = true;
+            }
+        }
+        if (cli >= 0)
+            SocketRelease(static_cast<u32>(cli));
+        if (srv >= 0)
+            SocketRelease(static_cast<u32>(srv));
+        if (v6_sock_ok)
+            EmitPass("ipv6 dual-stack udp loopback");
+        else
+            EmitFail("ipv6 dual-stack udp loopback");
+    }
 }
 
 } // namespace duetos::net::tcp

@@ -39,6 +39,26 @@ namespace duetos::subsystems::win32
 /// syscall keeps its exact 1-arg ABI (rax = 0 ok, -1 not a fiber).
 inline constexpr u64 kFiberRevertSentinel = ~u64(0);
 
+/// User/kernel ABI payload written by extended SYS_FLS_FREE (221) when
+/// `frame->rsi != 0 && frame->rdx != 0`: pairs of `(PFLS_CALLBACK_FUNCTION, lpFlsData)`
+/// to be invoked safely in ring 3 after the kernel has atomically zeroed the
+/// corresponding FLS slots.
+struct FlsCallbackPair
+{
+    u64 callback_va;
+    u64 value;
+};
+
+/// Extended `rdi` selectors for SYS_FLS_FREE (221) beyond FLS slot indices 0..31:
+///   0..31                                   — FlsFree(idx): free slot + drain process-wide
+///   kFlsDrainFiberBase + (0..kFiberCap-1)   — drain one fiber's FLS slots on current task
+///   kFlsDrainActiveFiber                    — drain active fiber's FLS slots (ConvertFiberToThread)
+///   kFlsDrainCurrentThread                  — drain all FLS slots on current task (ExitThread)
+inline constexpr u64 kFlsDrainFiberBase = 0x1000ULL;
+inline constexpr u64 kFlsDrainActiveFiber = ~u64(1);
+inline constexpr u64 kFlsDrainCurrentThread = ~u64(0);
+inline constexpr u32 kFlsMaxDrainPairs = 64;
+
 void DoFiberConvert(arch::TrapFrame* frame);
 void DoFiberCreate(arch::TrapFrame* frame);
 void DoFiberSwitch(arch::TrapFrame* frame);

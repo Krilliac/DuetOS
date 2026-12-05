@@ -2,6 +2,7 @@
 
 #include "subsystems/win32/custom.h"
 #include "subsystems/win32/dir_syscall.h"
+#include "subsystems/win32/iocp_syscall.h"
 #include "subsystems/win32/job_syscall.h"
 #include "subsystems/win32/registry.h"
 #include "subsystems/win32/section.h"
@@ -261,24 +262,11 @@ void DoFileClose(arch::TrapFrame* frame)
     }
     else if (is_iocp)
     {
-        // Migrated to IocpPort + kobj_handles. Same shape as the
-        // event / semaphore arms, plus an explicit IocpClose BEFORE
-        // the table remove: a consumer parked inside IocpWait holds
-        // its own lookup reference, so the destroy callback would
-        // never fire while it sleeps — the explicit close-broadcast
-        // is what wakes it (it then observes `closed` and returns
-        // STATUS_ABANDONED-shaped failure to user mode).
-        // (Pre-migration: this arm did not exist; NtClose on an
-        // IOCP handle silently leaked the legacy pool slot. Fixed
-        // incidentally by routing through the unified handle table.)
-        auto detached =
-            ipc::HandleTableDetach(proc->kobj_handles, iocp_ipc_h, ipc::KObjectType::Iocp, ipc::kHandleRightDestroy);
-        if (detached.has_value())
-        {
-            ipc::KObject* obj = detached.value();
-            ipc::IocpClose(reinterpret_cast<ipc::IocpPort*>(obj));
-            ipc::KObjectRelease(obj); // drop transferred table reference
-        }
+        // Route through the shared IOCP close helper so DoFileClose and
+        // SysIocpClose share identical duplicated-handle ref-counting:
+        // IocpClose (and its waiter wake broadcast) runs only when the last
+        // live handle-table reference is detached (`handle_count == 0`).
+        (void)CloseIocpHandleForProcess(proc, handle);
     }
     else if (handle >= core::Process::kWin32RegistryBase &&
              handle < core::Process::kWin32RegistryBase + core::Process::kWin32RegistryCap)

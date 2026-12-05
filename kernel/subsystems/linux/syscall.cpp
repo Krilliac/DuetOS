@@ -97,6 +97,7 @@ namespace internal
 void LinuxOnThreadExitClearTid();
 void LinuxClearChildTidForExec(u64 tid);
 void LinuxSignalResetForExec(core::Process* p);
+void PosixMqClearNotifyForProcess(u64 owner_pid);
 } // namespace internal
 
 // Hoist cross-TU primitives (errno constants, sibling-TU handler
@@ -975,9 +976,11 @@ i64 DoLinuxExecve(arch::TrapFrame* frame, i64 dirfd, u64 user_path, u64 user_arg
         return kExecEbusy;
     }
 
-    // Point of no return — close FD_CLOEXEC descriptors, reset caught
-    // signal dispositions and clear_child_tid, tear down old AS mappings.
+    // Point of no return — close FD_CLOEXEC descriptors, clear any POSIX
+    // mq_notify registrations (including on non-O_CLOEXEC mqdes per POSIX),
+    // reset caught signal dispositions and clear_child_tid, tear down old AS mappings.
     core::LinuxFdCloseOnExec(caller);
+    PosixMqClearNotifyForProcess(caller->pid);
     LinuxClearChildTidForExec(sched::CurrentTaskId());
     LinuxSignalResetForExec(caller);
     sched::SchedDropCurrentOwnedUserStack();

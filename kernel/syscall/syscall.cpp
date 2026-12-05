@@ -2440,45 +2440,61 @@ void SyscallDispatch(arch::TrapFrame* frame)
             u8 sin_addr[4];
             u8 sin_zero[8];
         };
-        auto read_sa = [](u64 user_addr, u64 len, ::duetos::net::Ipv4Address& ip, u16& port) -> bool
+        struct WinSockaddrIn6
         {
-            if (len < sizeof(LinuxSockaddrIn))
+            u16 sin6_family;
+            u16 sin6_port_be;
+            u32 sin6_flowinfo;
+            u8 sin6_addr[16];
+            u32 sin6_scope_id;
+        };
+        static_assert(sizeof(WinSockaddrIn6) == 28, "sockaddr_in6 must be 28 bytes");
+        struct ParsedSockaddr
+        {
+            bool is_v6 = false;
+            ::duetos::net::Ipv4Address ip4{};
+            ::duetos::net::Ipv6Address ip6{};
+            u16 port = 0;
+        };
+        auto read_sa = [](u64 user_addr, u64 len, ParsedSockaddr& out) -> bool
+        {
+            out = {};
+            if (len < sizeof(u16))
                 return false;
-            LinuxSockaddrIn sa;
-            if (!mm::CopyFromUser(&sa, reinterpret_cast<const void*>(user_addr), sizeof(sa)))
+            u16 family = 0;
+            if (!mm::CopyFromUser(&family, reinterpret_cast<const void*>(user_addr), sizeof(family)))
                 return false;
-            // sin_family / sin6_family share the leading u16, and the
-            // port sits at the same offset (bytes 2-3) in both
-            // sockaddr_in and sockaddr_in6. A real IPv6 wire path now
-            // exists (net/ipv6.cpp handles 0x86DD frames, ICMPv6, and
-            // the v6 pseudo-header checksum), but the SOCKET layer
-            // (net/socket.{h,cpp}) is still keyed on Ipv4Address — it
-            // has no v6 address slot to bind/connect through. So an
-            // AF_INET6 sockaddr is parsed for its port (same offset)
-            // and mapped to the IPv4 wildcard (0.0.0.0) rather than
-            // misreading bytes 2..5 as a v4 address. This is an
-            // explicit, marked mapping — not a silent reinterpret —
-            // and is enough for a dual-stack client (ftp.exe) to bind
-            // its v6 socket and reach its prompt.
-            // GAP: AF_INET6 socket bind/connect/send is v4-backed — the
-            //      128-bit address is discarded at the socket boundary.
-            //      Revisit when net/socket.cpp grows a v6 address key
-            //      that can drive the (already real) v6 wire path.
-            if (sa.sin_family == 23 /* AF_INET6 */)
+            if (family == 23 /* Win32 AF_INET6 */ || family == 10 /* Linux AF_INET6 */)
             {
-                port = (u16(sa.sin_port_be & 0xFF) << 8) | u16(sa.sin_port_be >> 8);
-                for (u32 i = 0; i < 4; ++i)
-                    ip.octets[i] = 0;
+                if (len < sizeof(WinSockaddrIn6))
+                    return false;
+                WinSockaddrIn6 sa6{};
+                if (!mm::CopyFromUser(&sa6, reinterpret_cast<const void*>(user_addr), sizeof(sa6)))
+                    return false;
+                out.is_v6 = true;
+                out.port = static_cast<u16>((static_cast<u16>(sa6.sin6_port_be & 0xFFu) << 8) |
+                                            static_cast<u16>(sa6.sin6_port_be >> 8));
+                for (u32 i = 0; i < 16; ++i)
+                    out.ip6.octets[i] = sa6.sin6_addr[i];
                 return true;
             }
-            if (sa.sin_family != 2)
-                return false;
-            port = (u16(sa.sin_port_be & 0xFF) << 8) | u16(sa.sin_port_be >> 8);
-            for (u32 i = 0; i < 4; ++i)
-                ip.octets[i] = sa.sin_addr[i];
-            return true;
+            if (family == 2 /* AF_INET */)
+            {
+                if (len < sizeof(LinuxSockaddrIn))
+                    return false;
+                LinuxSockaddrIn sa{};
+                if (!mm::CopyFromUser(&sa, reinterpret_cast<const void*>(user_addr), sizeof(sa)))
+                    return false;
+                out.is_v6 = false;
+                out.port = static_cast<u16>((static_cast<u16>(sa.sin_port_be & 0xFFu) << 8) |
+                                            static_cast<u16>(sa.sin_port_be >> 8));
+                for (u32 i = 0; i < 4; ++i)
+                    out.ip4.octets[i] = sa.sin_addr[i];
+                return true;
+            }
+            return false;
         };
-        auto write_sa = [](u64 user_addr, u64 user_addrlen_ptr, ::duetos::net::Ipv4Address ip, u16 port) -> bool
+        auto write_sa = [](u64 user_addr, u64 user_addrlen_ptr, const ParsedSockaddr& addr) -> bool
         {
             if (user_addr == 0)
                 return true;
@@ -2486,19 +2502,41 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (user_addrlen_ptr != 0 &&
                 !mm::CopyFromUser(&cap, reinterpret_cast<const void*>(user_addrlen_ptr), sizeof(cap)))
                 return false;
+            if (addr.is_v6)
+            {
+                if (user_addrlen_ptr == 0)
+                    cap = sizeof(WinSockaddrIn6);
+                WinSockaddrIn6 sa6{};
+                sa6.sin6_family = 23; // Win32 AF_INET6
+                sa6.sin6_port_be =
+                    static_cast<u16>((static_cast<u16>(addr.port & 0xFFu) << 8) | static_cast<u16>(addr.port >> 8));
+                for (u32 i = 0; i < 16; ++i)
+                    sa6.sin6_addr[i] = addr.ip6.octets[i];
+                const u32 to_write = (cap < sizeof(sa6)) ? cap : static_cast<u32>(sizeof(sa6));
+                if (to_write > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_addr), &sa6, to_write))
+                    return false;
+                if (user_addrlen_ptr != 0)
+                {
+                    const u32 truth = static_cast<u32>(sizeof(sa6));
+                    if (!mm::CopyToUser(reinterpret_cast<void*>(user_addrlen_ptr), &truth, sizeof(truth)))
+                        return false;
+                }
+                return true;
+            }
             if (user_addrlen_ptr == 0)
                 cap = sizeof(LinuxSockaddrIn);
-            LinuxSockaddrIn sa = {};
+            LinuxSockaddrIn sa{};
             sa.sin_family = 2;
-            sa.sin_port_be = u16(((port & 0xFF) << 8) | (port >> 8));
+            sa.sin_port_be =
+                static_cast<u16>((static_cast<u16>(addr.port & 0xFFu) << 8) | static_cast<u16>(addr.port >> 8));
             for (u32 i = 0; i < 4; ++i)
-                sa.sin_addr[i] = ip.octets[i];
-            const u32 to_write = (cap < sizeof(sa)) ? cap : sizeof(sa);
+                sa.sin_addr[i] = addr.ip4.octets[i];
+            const u32 to_write = (cap < sizeof(sa)) ? cap : static_cast<u32>(sizeof(sa));
             if (to_write > 0 && !mm::CopyToUser(reinterpret_cast<void*>(user_addr), &sa, to_write))
                 return false;
             if (user_addrlen_ptr != 0)
             {
-                const u32 truth = sizeof(sa);
+                const u32 truth = static_cast<u32>(sizeof(sa));
                 if (!mm::CopyToUser(reinterpret_cast<void*>(user_addrlen_ptr), &truth, sizeof(truth)))
                     return false;
             }
@@ -2510,24 +2548,12 @@ void SyscallDispatch(arch::TrapFrame* frame)
         case kSockOpCreate:
         {
             const u16 dom = static_cast<u16>(frame->rsi);
-            // v0 has only an AF_INET (2) socket layer — no AF_INET6 (23)
-            // and no AF_UNIX (1). Win32 clients open dual-stack at
-            // startup: ftp.exe creates an AF_INET socket AND an AF_INET6
-            // socket and treats a failure of EITHER as fatal — it exits
-            // (rc=3) before reaching its interactive `ftp>` prompt.
-            // Since the prompt never needs a live connection, back an
-            // AF_INET6 request with a real AF_INET socket so the client
-            // gets a usable handle and proceeds; any later v6-specific
-            // I/O on it routes through the v4-keyed socket layer (the
-            // v6 wire path in net/ipv6.cpp is real, but the socket
-            // table has no v6 address key yet). AF_UNIX / other domains
-            // have no analogue and still report -EAFNOSUPPORT
-            // (97 -> WSAEAFNOSUPPORT).
-            // GAP: AF_INET6 sockets are v4-backed at the socket layer —
-            //      revisit when net/socket.cpp grows a v6 address key to
-            //      bind/connect through the existing v6 wire stack.
-            const u16 alloc_dom = (dom == 23 /* AF_INET6 */) ? ::duetos::net::kSocketDomainInet : dom;
-            if (alloc_dom != ::duetos::net::kSocketDomainInet)
+            u16 alloc_dom = 0;
+            if (dom == 2 /* AF_INET */)
+                alloc_dom = ::duetos::net::kSocketDomainInet;
+            else if (dom == 23 /* Win32 AF_INET6 */ || dom == 10 /* Linux AF_INET6 */)
+                alloc_dom = ::duetos::net::kSocketDomainInet6;
+            else
             {
                 rv = -97; // -EAFNOSUPPORT
                 break;
@@ -2545,26 +2571,60 @@ void SyscallDispatch(arch::TrapFrame* frame)
         }
         case kSockOpBind:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            if (!read_sa(frame->rdx, frame->r10, ip, port))
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            if (!read_sa(frame->rdx, frame->r10, sa))
             {
                 rv = -22;
                 break;
             }
-            rv = ::duetos::net::SocketBind(static_cast<u32>(frame->rsi), ip, port) ? 0 : -98 /* -EADDRINUSE */;
+            const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+            if (fam == ::duetos::net::kSocketDomainInet6)
+            {
+                if (!sa.is_v6)
+                {
+                    rv = -22;
+                    break;
+                }
+                rv = ::duetos::net::SocketBindV6(idx, sa.ip6, sa.port) ? 0 : -98 /* -EADDRINUSE */;
+            }
+            else if (sa.is_v6)
+            {
+                rv = -22;
+            }
+            else
+            {
+                rv = ::duetos::net::SocketBind(idx, sa.ip4, sa.port) ? 0 : -98 /* -EADDRINUSE */;
+            }
             break;
         }
         case kSockOpConnect:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            if (!read_sa(frame->rdx, frame->r10, ip, port))
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            if (!read_sa(frame->rdx, frame->r10, sa))
             {
                 rv = -22;
                 break;
             }
-            rv = ::duetos::net::SocketConnect(static_cast<u32>(frame->rsi), ip, port) ? 0 : -100 /* -ENETDOWN */;
+            const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+            if (fam == ::duetos::net::kSocketDomainInet6)
+            {
+                if (!sa.is_v6)
+                {
+                    rv = -22;
+                    break;
+                }
+                rv = ::duetos::net::SocketConnectV6(idx, sa.ip6, sa.port) ? 0 : -100 /* -ENETDOWN */;
+            }
+            else if (sa.is_v6)
+            {
+                rv = -22;
+            }
+            else
+            {
+                rv = ::duetos::net::SocketConnect(idx, sa.ip4, sa.port) ? 0 : -100 /* -ENETDOWN */;
+            }
             break;
         }
         case kSockOpListen:
@@ -2573,15 +2633,17 @@ void SyscallDispatch(arch::TrapFrame* frame)
         case kSockOpAccept:
         {
             const u32 listen_idx = static_cast<u32>(frame->rsi);
-            ::duetos::net::Ipv4Address peer_ip = {};
-            u16 peer_port = 0;
-            const i32 accepted = ::duetos::net::SocketAccept(listen_idx, &peer_ip, &peer_port);
+            const bool is_v6 = (::duetos::net::SocketFamilyOf(listen_idx) == ::duetos::net::kSocketDomainInet6);
+            ParsedSockaddr peer{};
+            peer.is_v6 = is_v6;
+            const i32 accepted = is_v6 ? ::duetos::net::SocketAcceptV6(listen_idx, &peer.ip6, &peer.port)
+                                       : ::duetos::net::SocketAccept(listen_idx, &peer.ip4, &peer.port);
             if (accepted < 0)
             {
                 rv = -22;
                 break;
             }
-            (void)write_sa(frame->rdx, frame->r10, peer_ip, peer_port);
+            (void)write_sa(frame->rdx, frame->r10, peer);
             // The accepted child socket belongs to the accepting process
             // too — stamp it so a server's connections are reclaimed on
             // its exit, not just the listener.
@@ -2604,27 +2666,49 @@ void SyscallDispatch(arch::TrapFrame* frame)
                 rv = -14; // -EFAULT
                 break;
             }
-            ::duetos::net::Ipv4Address dst_ip = {};
-            u16 dst_port = 0;
+            ParsedSockaddr dst{};
+            bool has_dst = false;
             if (frame->r8 != 0)
             {
-                if (!read_sa(frame->r8, frame->r9, dst_ip, dst_port))
+                if (!read_sa(frame->r8, frame->r9, dst))
                 {
                     rv = -22;
                     break;
                 }
+                has_dst = true;
             }
-            const u16 socket_type = ::duetos::net::SocketTypeOf(static_cast<u32>(frame->rsi));
+            const u32 idx = static_cast<u32>(frame->rsi);
+            const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
                 rv = -9; // -EBADF
                 break;
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
-                rv = ::duetos::net::SocketSendDgram(static_cast<u32>(frame->rsi), dst_ip, dst_port, stage,
-                                                    static_cast<u32>(len));
+            {
+                const u16 fam = ::duetos::net::SocketFamilyOf(idx);
+                if (fam == ::duetos::net::kSocketDomainInet6)
+                {
+                    if (has_dst && !dst.is_v6)
+                    {
+                        rv = -22;
+                        break;
+                    }
+                    rv = ::duetos::net::SocketSendtoV6(idx, dst.ip6, dst.port, stage, static_cast<u32>(len));
+                }
+                else if (has_dst && dst.is_v6)
+                {
+                    rv = -22;
+                }
+                else
+                {
+                    rv = ::duetos::net::SocketSendDgram(idx, dst.ip4, dst.port, stage, static_cast<u32>(len));
+                }
+            }
             else
-                rv = ::duetos::net::SocketSendStream(static_cast<u32>(frame->rsi), stage, static_cast<u32>(len));
+            {
+                rv = ::duetos::net::SocketSendStream(idx, stage, static_cast<u32>(len));
+            }
             break;
         }
         case kSockOpRecvfrom:
@@ -2634,7 +2718,8 @@ void SyscallDispatch(arch::TrapFrame* frame)
             if (cap > kStageCap)
                 cap = kStageCap;
             u8 stage[kStageCap];
-            const u16 socket_type = ::duetos::net::SocketTypeOf(static_cast<u32>(frame->rsi));
+            const u32 idx = static_cast<u32>(frame->rsi);
+            const u16 socket_type = ::duetos::net::SocketTypeOf(idx);
             if (socket_type == 0)
             {
                 rv = -9;
@@ -2642,21 +2727,24 @@ void SyscallDispatch(arch::TrapFrame* frame)
             }
             if (socket_type == ::duetos::net::kSocketTypeDgram)
             {
-                ::duetos::net::Ipv4Address src_ip = {};
-                u16 src_port = 0;
+                const bool is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+                ParsedSockaddr src{};
+                src.is_v6 = is_v6;
                 u32 truth = 0;
-                rv = ::duetos::net::SocketRecvDgram(static_cast<u32>(frame->rsi), stage, static_cast<u32>(cap), &truth,
-                                                    &src_ip, &src_port);
+                rv = is_v6 ? ::duetos::net::SocketRecvDgramExV6(idx, stage, static_cast<u32>(cap), &truth, &src.ip6,
+                                                                &src.port, false)
+                           : ::duetos::net::SocketRecvDgram(idx, stage, static_cast<u32>(cap), &truth, &src.ip4,
+                                                            &src.port);
                 if (rv > 0 && !mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), stage, static_cast<u64>(rv)))
                 {
                     rv = -14;
                     break;
                 }
-                (void)write_sa(frame->r8, frame->r9, src_ip, src_port);
+                (void)write_sa(frame->r8, frame->r9, src);
             }
             else
             {
-                rv = ::duetos::net::SocketRecvStream(static_cast<u32>(frame->rsi), stage, static_cast<u32>(cap));
+                rv = ::duetos::net::SocketRecvStream(idx, stage, static_cast<u32>(cap));
                 if (rv > 0 && !mm::CopyToUser(reinterpret_cast<void*>(frame->rdx), stage, static_cast<u64>(rv)))
                     rv = -14;
             }
@@ -2671,18 +2759,26 @@ void SyscallDispatch(arch::TrapFrame* frame)
             break;
         case kSockOpGetSock:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            ::duetos::net::SocketGetLocal(static_cast<u32>(frame->rsi), &ip, &port);
-            rv = write_sa(frame->rdx, frame->r10, ip, port) ? 0 : -14;
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+            if (sa.is_v6)
+                ::duetos::net::SocketGetSockNameV6(idx, &sa.ip6, &sa.port);
+            else
+                ::duetos::net::SocketGetLocal(idx, &sa.ip4, &sa.port);
+            rv = write_sa(frame->rdx, frame->r10, sa) ? 0 : -14;
             break;
         }
         case kSockOpGetPeer:
         {
-            ::duetos::net::Ipv4Address ip;
-            u16 port;
-            ::duetos::net::SocketGetPeer(static_cast<u32>(frame->rsi), &ip, &port);
-            rv = write_sa(frame->rdx, frame->r10, ip, port) ? 0 : -14;
+            const u32 idx = static_cast<u32>(frame->rsi);
+            ParsedSockaddr sa{};
+            sa.is_v6 = (::duetos::net::SocketFamilyOf(idx) == ::duetos::net::kSocketDomainInet6);
+            if (sa.is_v6)
+                ::duetos::net::SocketGetPeerNameV6(idx, &sa.ip6, &sa.port);
+            else
+                ::duetos::net::SocketGetPeer(idx, &sa.ip4, &sa.port);
+            rv = write_sa(frame->rdx, frame->r10, sa) ? 0 : -14;
             break;
         }
         case kSockOpResolveA:

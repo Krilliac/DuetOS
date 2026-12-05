@@ -475,6 +475,53 @@ u32 CurrentTaskFiberCount();
 u64* CurrentTaskActiveFiberFlsValues();
 u64* CurrentTaskActiveFiberFlsGenerations();
 
+/// Pointer to the current task's plain-thread FLS fallback arrays (32 u64s),
+/// used when the task is not converted to a fiber. Separate from Win32 TLS so
+/// FLS callbacks never alias or clobber TlsAlloc/TlsSetValue slots.
+u64* CurrentTaskFlsFallbackValues();
+u64* CurrentTaskFlsFallbackGenerations();
+
+/// Read/write the current task's active FLS slot (active fiber when converted,
+/// else plain-thread fallback) under `g_sched_lock` so concurrent cross-thread
+/// `SchedDrainFlsSlotForProcess` cannot race slot reads or writes. Never logs
+/// or touches user memory while the lock is held.
+u64 CurrentTaskFlsSlotGet(u32 slot, u64 generation);
+void CurrentTaskFlsSlotSet(u32 slot, u64 generation, u64 value);
+
+/// Pair returned by scheduler FLS drain helpers for ring-3 callback dispatch.
+struct FlsDrainEntry
+{
+    u64 callback_va;
+    u64 value;
+};
+
+/// Selectors for `SchedDrainCurrentTaskFls` beyond concrete fiber indices
+/// `0 .. kFiberCap-1`.
+inline constexpr u32 kFiberDrainActive = 0xFE;
+inline constexpr u32 kFiberDrainThread = 0xFF;
+
+/// Atomically drain and zero all non-zero values for FLS `slot` (matching
+/// `generation`) across every live Task belonging to `process` (all in-use
+/// fibers plus each task's plain-thread fallback slot). Records up to `max_out`
+/// `(callback_va, value)` entries when `callback_va != 0 && out != nullptr`.
+u32 SchedDrainFlsSlotForProcess(const core::Process* process, u32 slot, u64 generation, u64 callback_va,
+                                FlsDrainEntry* out, u32 max_out);
+
+/// Atomically drain and zero all non-zero FLS slots (0..kFlsCap-1) on the
+/// selected fiber(s) of the current task (`0..kFiberCap-1`, `kFiberDrainActive`,
+/// or `kFiberDrainThread`). Serialized under `g_sched_lock` against concurrent
+/// `SchedDrainFlsSlotForProcess` so every non-null value invokes its callback
+/// at most once.
+u32 SchedDrainCurrentTaskFls(u32 fiber_selector, u32 in_use_mask, const u64 generations[kFlsCap],
+                             const u64 callbacks[kFlsCap], FlsDrainEntry* out, u32 max_out);
+
+/// Per-task Win32 alert state (NtAlertThread / NtTestAlert).
+/// `SchedTaskSetAlerted` marks the live task identified by `tid` as alerted
+/// (returns false if missing or dead). `SchedTaskTestAndClearAlert` consumes
+/// and clears the calling task's alert flag, returning its prior value.
+bool SchedTaskSetAlerted(u64 tid);
+bool SchedTaskTestAndClearAlert();
+
 /// Read/write the FiberData (TEB+0x20) of the active fiber.
 u64 CurrentTaskFiberData();
 

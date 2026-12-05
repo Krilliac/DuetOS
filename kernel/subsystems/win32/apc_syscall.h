@@ -32,4 +32,9 @@ void DoQueueUserApc(arch::TrapFrame* frame);
 /// SYS_DRAIN_USER_APC handler. See syscall.h for the contract.
 void DoDrainUserApc(arch::TrapFrame* frame);
 
+/// Non-destructively report whether the calling task currently has at least
+/// one queued user-mode APC waiting in its process's `apc_slots[]` table.
+/// Used by `NtDoTestAlert` (`subsystems/translation/translate.cpp`).
+bool HasPendingUserApcForCurrentTask();
+
 } // namespace duetos::subsystems::win32

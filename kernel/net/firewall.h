@@ -149,6 +149,13 @@ const char* TcpStateName(TcpState s);
 Action FwEvaluate(Direction dir, Proto proto, Ipv4Address src_ip, Ipv4Address dst_ip, u16 src_port, u16 dst_port,
                   u8 tcp_flags, u32* matched_index);
 
+/// Evaluate one native IPv6 packet against wildcard-IP rules, default policy,
+/// and exact 128-bit IPv6 conntrack entries. Native IPv6 conntrack entries
+/// carry `is_ipv6 == true` and 128-bit `local_ip6`/`peer_ip6` so they can
+/// never alias IPv4 `0.0.0.0` or admit off-path peers under default-deny.
+Action FwEvaluateV6(Direction dir, Proto proto, const Ipv6Address& src_ip, const Ipv6Address& dst_ip, u16 src_port,
+                    u16 dst_port, u8 tcp_flags = 0, u32* matched_index = nullptr);
+
 struct Stats
 {
     u64 ingress_checked;
@@ -182,8 +189,11 @@ struct DenialRecord
     u64 ticks;    // scheduler-tick timestamp at the deny moment
     Direction dir;
     Proto proto;
+    bool is_ipv6;
     Ipv4Address src_ip;
     Ipv4Address dst_ip;
+    Ipv6Address src_ip6;
+    Ipv6Address dst_ip6;
     u16 src_port;
     u16 dst_port;
     u32 matched_rule; // kFwMaxRules == default policy fired
@@ -231,10 +241,13 @@ inline constexpr u32 kConntrackTtlClosedSecs = 10;
 struct ConntrackEntry
 {
     bool active;
+    bool is_ipv6;
     Proto proto;
     Ipv4Address local_ip;
+    Ipv6Address local_ip6;
     u16 local_port;
     Ipv4Address peer_ip;
+    Ipv6Address peer_ip6;
     u16 peer_port;
     u64 expiry_ticks;
     u64 last_use_ticks;
