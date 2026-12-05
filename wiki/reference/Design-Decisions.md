@@ -15244,3 +15244,60 @@ _2026-08-13_
 - **Revisit when:** DuetFS workloads warrant a B-tree directory index, TLS 1.2
   adds P-256/P-384 ECDHE curves beyond X25519, or GDI needs arbitrary non-555/565
   `BI_BITFIELDS` masks.
+
+### Wave 7: TLS 1.3 HRR + PSK Resumption, PE32 i386 SEH3/SEH4 Dispatch, Scoped NTFS Write (T7-04), and Bounded Priority Inheritance (2026-12-04)
+
+- **Decision:** Land four file-disjoint subsystem advances closing `T7-04`, two
+  longstanding `// STUB:` markers in PE32 CRT runtime DLLs, the `sched.cpp:644`
+  `// GAP:` on priority inheritance, and two key TLS 1.3 gaps:
+  1. **TLS 1.3 HelloRetryRequest + PSK Session Resumption (`kernel/net/tls_rust`,
+     `tls13.{h,cpp}`, `tls_socket.{h,cpp}`):** Support RFC 8446 §4.1.4/§4.4.1
+     `HelloRetryRequest` (synthetic `message_hash` transcript replacement,
+     optional `cookie` echo, `ClientHello2` recomputed PSK binder, duplicate-HRR
+     fail-closed) and `NewSessionTicket` (§4.6.1) + 4-slot origin-keyed RAM ticket
+     cache (`pre_shared_key` + `psk_key_exchange_modes` + binder verification and
+     automatic full-handshake fallback when a ticket is ignored; `tls_rust`
+     93/93 tests, `fuzz_tls` selectors 5/12/13, `test_tls13.cpp`).
+  2. **PE32 (i386/WoW64) SEH3 + SEH4 + HW Fault Dispatch (`kernel/subsystems/win32/seh_dispatch.{h,cpp}`,
+     `userland/libs/common/duet_seh32.h`, `ntdll_32`, `vcruntime140_32`, `msvcrt_32`,
+     `kernel32_32`):** Deliver compat-mode (`CS=0x3B`) `#PF`/`#DE`/faults as
+     32-bit `ExceptionRecord32`/`Context32` frames to `ntdll_32!KiUserExceptionDispatcher`
+     (with `RtlRaiseException`, `NtRaiseException`, `NtContinue`/`ZwContinue`,
+     `RtlUnwind`, `RtlCaptureContext`), implement real `fs:[0]` SEH3 (`_except_handler3`)
+     + XOR-cookie SEH4 (`_except_handler4_common`) filter and `__finally` unwind
+     chains (retiring `msvcrt_32_crt.c` & `vcruntime140_32.c` `// STUB:` markers),
+     and verify software raises + live hardware `#PF`/`#DE` recovery end-to-end
+     in `userland/apps/pe32_seh` (`smoke=ring3`) and `tests/host/test_pe32_seh.cpp`.
+  3. **T7-04 Ownership-Gated Scoped NTFS Write (`kernel/fs/ntfs_write.cpp`, `ntfs.{h,cpp}`,
+     `ntfs_internal.h`, `ntfs_rust`, `file_route.cpp`, `dir_snapshot.cpp`):** Enforce
+     `volume_serial == kDuetOsVolumeSerial` paired with a writable block device
+     (foreign partitions stay strictly read-only with `ErrorCode::PermissionDenied`),
+     implement `NtfsCreateFile`, `NtfsWriteFile` (resident + multi-run non-resident
+     promotion + past-EOF gap zero-fill), `NtfsTruncateFile` (grow + shrink-to-resident
+     demotion), `NtfsDeleteFile`, `NtfsRename`, `$I30` `$INDEX_ALLOCATION` INDX
+     spill, `$Bitmap` rollback on I/O or space exhaustion, bounded `$LogFile`
+     `RCRD`/`DLOG` journal commits, and Win32/VFS routing via `FsBackingKind::Ntfs`
+     (`[ntfs-selftest] PASS`, `[fs/route-ntfs-selftest] PASS`, `test_ntfs_write.cpp`).
+  4. **Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`,
+     `sched.cpp`):** Propagate waiting tasks' `effective_band` up lock chains
+     bounded by `kPiMaxChainDepth = 8` with explicit cycle detection, track
+     per-mutex boost maxima (`held_mutex_head`), preserve sibling-mutex boosts on
+     partial unlock or cancellation, suppress MLFQ CPU-burn decay while PI-boosted,
+     and boost queued tasks via O(1) runqueue band promotion (`[sched-pi-selftest] PASS`,
+     `test_sched_pi.cpp`; retires `sched.cpp:644` `// GAP:`).
+- **Why:** Prevents foreign NTFS corruption while delivering full DuetOS-owned
+  NTFS persistence, unblocks real 32-bit MSVC SEH applications on WoW64, enables
+  modern TLS 1.3 HRR servers and fast PSK session resumption, and closes priority
+  inversion on sleeping kernel mutexes under 4-band MLFQ.
+- **Rules out:** Allowing writes on foreign NTFS serials, executing 0-RTT early data
+  or accepting replayable PSK without X25519 PFS (`psk_dhe_ke`), sharing x64 `.pdata`
+  unwind code with i386 `fs:[0]` frames, or performing unbounded recursion in
+  PI chain propagation under `g_sched_lock`.
+- **Revisit when:** NTFS adds alternate data streams/compressed writes or TLS 1.3
+  adds client certificate auth / 0-RTT early data.
+- **Serial IRQ-before-slot guard (Wave 7 SMP fix):** In `kernel/arch/x86_64/serial.cpp`,
+  `EnterSerialCritical()` saves `RFLAGS` and disables interrupts before reading or setting
+  the per-CPU `g_serial_in_progress_per_cpu` flag and acquiring `g_serial_lock`, preventing
+  cross-CPU migration between marking the slot and taking the spinlock.
+- **Revisit when:** Serial logging becomes lockless per-CPU ring-buffered without a shared
+  spinlock.

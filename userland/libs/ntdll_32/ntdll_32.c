@@ -2,8 +2,8 @@
  * userland/libs/ntdll_32/ntdll_32.c
  *
  * Freestanding DuetOS ntdll.dll (i386 / PE32 companion) — native NT
- * syscalls, Rtl* string/heap/NLS/sync/version helpers, and 32-bit
- * fs:[0] SEH unwinding (RtlUnwind).
+ * syscalls and Rtl* string/heap/NLS/sync/version helpers (SEH dispatch
+ * and unwinding live in ntdll_32_seh.c).
  */
 
 #include "../common/duet32_syscall.h"
@@ -76,22 +76,6 @@ typedef struct _OSVERSIONINFOW32
     ULONG dwPlatformId;
     WCHAR szCSDVersion[128];
 } OSVERSIONINFOW32;
-
-typedef struct _EXCEPTION_REGISTRATION_RECORD32
-{
-    struct _EXCEPTION_REGISTRATION_RECORD32* Next;
-    int(__cdecl* Handler)(void* ExceptionRecord, void* EstablisherFrame, void* ContextRecord, void* DispatcherContext);
-} EXCEPTION_REGISTRATION_RECORD32;
-
-typedef struct _EXCEPTION_RECORD32
-{
-    DWORD ExceptionCode;
-    DWORD ExceptionFlags;
-    struct _EXCEPTION_RECORD32* ExceptionRecord;
-    void* ExceptionAddress;
-    DWORD NumberParameters;
-    DWORD ExceptionInformation[15];
-} EXCEPTION_RECORD32;
 
 /* ------------------------------------------------------------------
  * Memory & error helpers
@@ -431,63 +415,8 @@ __declspec(dllexport) NTSTATUS __stdcall RtlUnicodeStringToAnsiString(ANSI_STRIN
     return STATUS_SUCCESS;
 }
 
-/* ------------------------------------------------------------------
- * 32-bit fs:[0] SEH unwinding (RtlUnwind) + RtlCaptureContext
- * ------------------------------------------------------------------ */
-
-static EXCEPTION_REGISTRATION_RECORD32* ntdll32_get_seh_head(void)
-{
-    EXCEPTION_REGISTRATION_RECORD32* head;
-    __asm__ volatile("movl %%fs:0, %0" : "=r"(head));
-    return head;
-}
-
-static void ntdll32_set_seh_head(EXCEPTION_REGISTRATION_RECORD32* head)
-{
-    __asm__ volatile("movl %0, %%fs:0" : : "r"(head) : "memory");
-}
-
-__declspec(dllexport) void __stdcall RtlUnwind(void* TargetFrame, void* TargetIp, EXCEPTION_RECORD32* ExceptionRecord,
-                                               void* ReturnValue)
-{
-    (void)TargetIp;
-    (void)ReturnValue;
-    EXCEPTION_RECORD32 local_rec;
-    EXCEPTION_RECORD32* rec = ExceptionRecord;
-    if (rec == (EXCEPTION_RECORD32*)0)
-    {
-        RtlZeroMemory(&local_rec, sizeof(local_rec));
-        local_rec.ExceptionCode = 0xC0000027u;  /* STATUS_UNWIND */
-        local_rec.ExceptionFlags = 0x00000002u; /* EXCEPTION_UNWINDING */
-        rec = &local_rec;
-    }
-    else
-    {
-        rec->ExceptionFlags |= 0x00000002u; /* EXCEPTION_UNWINDING */
-    }
-    if (TargetFrame == (void*)0)
-        rec->ExceptionFlags |= 0x00000004u; /* EXCEPTION_EXIT_UNWIND */
-
-    BYTE dummy_ctx[716];
-    RtlZeroMemory(dummy_ctx, sizeof(dummy_ctx));
-    EXCEPTION_REGISTRATION_RECORD32* cur = ntdll32_get_seh_head();
-    while (cur != (EXCEPTION_REGISTRATION_RECORD32*)0 && cur != (EXCEPTION_REGISTRATION_RECORD32*)0xFFFFFFFFu &&
-           cur != (EXCEPTION_REGISTRATION_RECORD32*)TargetFrame)
-    {
-        EXCEPTION_REGISTRATION_RECORD32* next = cur->Next;
-        void* disp = (void*)0;
-        if (cur->Handler != 0)
-            (void)cur->Handler(rec, cur, dummy_ctx, &disp);
-        ntdll32_set_seh_head(next);
-        cur = next;
-    }
-}
-
-__declspec(dllexport) void __stdcall RtlCaptureContext(void* ContextRecord)
-{
-    if (ContextRecord != (void*)0)
-        RtlZeroMemory(ContextRecord, 716);
-}
+/* 32-bit fs:[0] SEH dispatch, RtlUnwind, RtlCaptureContext, KiUserExceptionDispatcher,
+ * NtContinue, and Nt/RtlRaiseException are implemented in ntdll_32_seh.c. */
 
 /* ------------------------------------------------------------------
  * Synchronization (Critical Sections, SRW locks, WaitOnAddress)

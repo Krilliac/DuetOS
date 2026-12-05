@@ -19,6 +19,7 @@
  */
 
 #include "kernel32_32_internal.h"
+#include "../common/duet_seh32.h"
 
 void __stdcall SetLastError(DWORD err);
 
@@ -89,80 +90,81 @@ __declspec(dllexport) void __stdcall OutputDebugStringW(const wchar_t16* lpOutpu
 // stop here. Revisit when a ring-3 debugger can catch #BP.
 __declspec(dllexport) void __stdcall DebugBreak(void) {}
 
-typedef struct _DUET32_SEH_FRAME
-{
-    struct _DUET32_SEH_FRAME* Next;
-    int(__cdecl* Handler)(void* rec, void* frame, void* ctx, void* disp);
-} DUET32_SEH_FRAME;
-
-typedef struct _DUET32_EXC_RECORD
-{
-    DWORD ExceptionCode;
-    DWORD ExceptionFlags;
-    void* ExceptionRecord;
-    void* ExceptionAddress;
-    DWORD NumberParameters;
-    DWORD ExceptionInformation[15];
-} DUET32_EXC_RECORD;
-
-typedef struct _DUET32_EXC_PTRS
-{
-    DUET32_EXC_RECORD* ExceptionRecord;
-    void* ContextRecord;
-} DUET32_EXC_PTRS;
-
 long __stdcall UnhandledExceptionFilter(void* info);
 
-/* RaiseException — walks the 32-bit fs:[0] SEH handler chain before
- * invoking the registered UnhandledExceptionFilter and exiting. */
-__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
-                                                    DWORD nNumberOfArguments, const void* lpArguments)
+void __cdecl k32_seed_context(DUET32_CONTEXT* ctx);
+void __cdecl k32_raise_exception_helper(DWORD dwExceptionCode, DWORD dwExceptionFlags, DWORD nNumberOfArguments,
+                                        const void* lpArguments, DUET32_CONTEXT* ctx);
+void __cdecl k32_rtl_unwind_helper(void* targetFrame, void* targetIp, void* excRecord, void* returnValue,
+                                   DUET32_CONTEXT* ctx);
+
+__attribute__((used)) void __cdecl k32_seed_context(DUET32_CONTEXT* ctx)
 {
-    DUET32_EXC_RECORD rec;
+    if (!ctx)
+        return;
+    duet_seh32_zero(ctx, sizeof(*ctx));
+    ctx->ContextFlags = DUET32_CONTEXT_I386_DEFAULT;
+    duet_seh32_seed_fp_control(ctx);
+}
+
+__attribute__((used)) void __cdecl k32_raise_exception_helper(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                              DWORD nNumberOfArguments, const void* lpArguments,
+                                                              DUET32_CONTEXT* ctx)
+{
+    DUET32_EXCEPTION_RECORD rec;
+    duet_seh32_zero(&rec, sizeof(rec));
     rec.ExceptionCode = dwExceptionCode;
     rec.ExceptionFlags = dwExceptionFlags;
-    rec.ExceptionRecord = (void*)0;
-    rec.ExceptionAddress = (void*)0;
-    if (nNumberOfArguments > 15u)
-        nNumberOfArguments = 15u;
+    rec.ExceptionAddress = ctx ? ctx->Eip : 0u;
+    if (nNumberOfArguments > DUET32_EXCEPTION_MAXIMUM_PARAMETERS)
+        nNumberOfArguments = DUET32_EXCEPTION_MAXIMUM_PARAMETERS;
     rec.NumberParameters = nNumberOfArguments;
-    for (DWORD i = 0; i < 15u; ++i)
-        rec.ExceptionInformation[i] = 0u;
     if (lpArguments != (const void*)0)
     {
         const DWORD* args = (const DWORD*)lpArguments;
         for (DWORD i = 0; i < nNumberOfArguments; ++i)
             rec.ExceptionInformation[i] = args[i];
     }
-    unsigned char ctx[716];
-    for (unsigned i = 0; i < sizeof(ctx); ++i)
-        ctx[i] = 0;
 
-    DUET32_SEH_FRAME* cur = (DUET32_SEH_FRAME*)0;
-    __asm__ volatile("movl %%fs:0, %0" : "=r"(cur));
-    int steps = 0;
-    while (cur != (DUET32_SEH_FRAME*)0 && cur != (DUET32_SEH_FRAME*)0xFFFFFFFFu && steps < 64)
-    {
-        void* disp = (void*)0;
-        if (cur->Handler != 0)
-        {
-            int disposition = cur->Handler(&rec, cur, ctx, &disp);
-            if (disposition == 0 /* ExceptionContinueExecution */)
-                return;
-        }
-        cur = cur->Next;
-        ++steps;
-    }
+    if (ctx && duet_seh32_dispatch(&rec, ctx) == DUET32_DISPATCH_CONTINUE_EXECUTION)
+        duet_seh32_restore_context(ctx);
 
-    DUET32_EXC_PTRS ptrs;
+    DUET32_EXCEPTION_POINTERS ptrs;
     ptrs.ExceptionRecord = &rec;
     ptrs.ContextRecord = ctx;
-    if (UnhandledExceptionFilter(&ptrs) == -1L /* EXCEPTION_CONTINUE_EXECUTION */)
-        return;
+    if (UnhandledExceptionFilter(&ptrs) == -1L /* EXCEPTION_CONTINUE_EXECUTION */ && ctx)
+        duet_seh32_restore_context(ctx);
 
-    duet_syscall1(0 /* SYS_EXIT */, dwExceptionCode);
-    __asm__ volatile("ud2" ::: "memory");
-    __builtin_unreachable();
+    duet_seh32_terminate(dwExceptionCode);
+}
+
+__attribute__((used)) void __cdecl k32_rtl_unwind_helper(void* targetFrame, void* targetIp, void* excRecord,
+                                                         void* returnValue, DUET32_CONTEXT* ctx)
+{
+    duet_seh32_unwind(targetFrame, targetIp, (DUET32_EXCEPTION_RECORD*)excRecord,
+                      (duet32_u32)(duet32_uintptr)returnValue, ctx);
+}
+
+/* RaiseException — captures caller CONTEXT32, sets ExceptionAddress, and
+ * walks the 32-bit fs:[0] SEH chain before falling back to
+ * UnhandledExceptionFilter and terminating. */
+__attribute__((naked))
+__declspec(dllexport) void __stdcall RaiseException(DWORD dwExceptionCode, DWORD dwExceptionFlags,
+                                                    DWORD nNumberOfArguments, const void* lpArguments)
+{
+    __asm__ volatile(DUET32_NAKED_CAPTURE_TO_STACK_ASM("_k32_seed_context", 752) "pushl %eax\n\t"
+                                                                                 "pushl 748(%eax)\n\t"
+                                                                                 "pushl 744(%eax)\n\t"
+                                                                                 "pushl 740(%eax)\n\t"
+                                                                                 "pushl 736(%eax)\n\t"
+                                                                                 "call _k32_raise_exception_helper\n\t"
+                                                                                 "addl $20, %esp\n\t"
+                                                                                 "addl $0x2CC, %esp\n\t"
+                                                                                 "popl %edx\n\t"
+                                                                                 "popl %ecx\n\t"
+                                                                                 "popl %eax\n\t"
+                                                                                 "popfl\n\t"
+                                                                                 "ret $16");
 }
 
 /* ------------------------------------------------------------------
@@ -1585,12 +1587,22 @@ __declspec(dllexport) BOOL __stdcall SetStdHandle(DWORD nStdHandle, HANDLE hHand
     return 1;
 }
 
+__attribute__((naked))
 __declspec(dllexport) void __stdcall RtlUnwind(void* targetFrame, void* targetIp, void* excRecord, void* returnValue)
 {
-    (void)targetFrame;
-    (void)targetIp;
-    (void)excRecord;
-    (void)returnValue;
+    __asm__ volatile(DUET32_NAKED_CAPTURE_TO_STACK_ASM("_k32_seed_context", 752) "pushl %eax\n\t"
+                                                                                 "pushl 748(%eax)\n\t"
+                                                                                 "pushl 744(%eax)\n\t"
+                                                                                 "pushl 740(%eax)\n\t"
+                                                                                 "pushl 736(%eax)\n\t"
+                                                                                 "call _k32_rtl_unwind_helper\n\t"
+                                                                                 "addl $20, %esp\n\t"
+                                                                                 "addl $0x2CC, %esp\n\t"
+                                                                                 "popl %edx\n\t"
+                                                                                 "popl %ecx\n\t"
+                                                                                 "popl %eax\n\t"
+                                                                                 "popfl\n\t"
+                                                                                 "ret $16");
 }
 
 __declspec(dllexport) BOOL __stdcall GetStringTypeW(DWORD dwInfoType, const wchar_t16* lpSrcStr, int cchSrc,

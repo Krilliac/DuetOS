@@ -1855,6 +1855,11 @@ void BootBringupKernelServices(const char* cmdline, duetos::uptr multiboot_info)
         // on a 1-CPU TCG guest. Proves high->low band pop order plus
         // the anti-starvation escape valve.
         duetos::sched::MlfqPreemptSelfTest();
+        // Bounded Priority Inheritance self-test (Wave 7): proves owner
+        // boost on contention, waiter-exit recomputation with multi-mutex
+        // preservation, transitive lock-chain propagation (depth capped),
+        // and idle decay suppression while holding a PI boost.
+        duetos::sched::SchedPiSelfTest();
     }
     // Idle task FIRST so the runqueue is never empty — even if the
     // reaper or any subsequent worker blocks before the boot task
@@ -2785,6 +2790,7 @@ void BootBringupDevices(bool force_net_smoke)
     SerialWrite("[boot] Routing Win32 file syscalls through FAT32.\n");
     DUETOS_BOOT_SELFTEST(duetos::fs::routing::SelfTest());
     DUETOS_BOOT_SELFTEST(duetos::fs::routing::RamVolFdSelfTest());
+    DUETOS_BOOT_SELFTEST(duetos::fs::routing::NtfsFdSelfTest());
 
     // Notes save/load round-trip — runs here (post-FAT32-probe) so
     // the SKIP path stays only "no FAT32 volume" rather than "Notes

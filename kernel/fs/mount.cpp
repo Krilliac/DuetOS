@@ -654,21 +654,12 @@ bool Ext4Lookup(u32 block_handle, const char* subpath, void* out_node)
 
 constinit VfsBackendOps g_ext4_ops = {&Ext4Lookup};
 
-// NTFS read backend. Resolves a (possibly multi-component) path under
-// the NTFS root by walking one directory at a time: start at the root
-// MFT record (5), find the next component's $I30 entry in it, descend
-// into the child MFT record if it is a directory, repeat. The read
-// path each component routes through (probe → MFT record + USA fixup →
-// $I30 INDEX_ROOT enumerate → NtfsFindInDir → resolve $DATA →
-// NtfsReadFile) lives in fs/ntfs.cpp. `subpath` arrives volume-relative
-// with a leading '/'. A successful resolve leaves an `Ntfs`-tagged
-// VfsNode carrying the mount block_handle + MFT record reference (a
-// stable handle) plus a size / is-dir snapshot; reads re-read the
-// record + resolve $DATA, then stream NtfsReadFile (see shell_fsio.cpp).
-//
-// Large directories work: NtfsFindInDir searches the resident
-// $INDEX_ROOT slice and then every allocated $INDEX_ALLOCATION INDX
-// block (linear scan — see the b-tree-descent GAP in fs/ntfs.h).
+// NTFS VFS lookup backend. Resolves `/` or multi-component paths via
+// `ntfs::NtfsLookupPath` (fresh read through MFT records + `$I30`
+// B-tree/INDX blocks) and snapshots `$DATA` size via `NtfsReadMftRecord`
+// + `NtfsResolveData` so lookups stay coherent immediately after scoped
+// NTFS writes (`fs/ntfs_write.cpp`) on DuetOS-owned volumes. Foreign
+// NTFS partitions remain strictly read-only (`NtfsVolumeIsWritable`).
 //
 // GAP: path components longer than 127 chars cannot match.
 bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
@@ -684,72 +675,13 @@ bool NtfsLookup(u32 block_handle, const char* subpath, void* out_node)
     }
     auto* out = static_cast<VfsNode*>(out_node);
 
-    const char* p = subpath;
-    while (*p == '/')
-    {
-        ++p;
-    }
-    if (*p == '\0')
-    {
-        // Bare mount point — the volume's root directory (MFT record 5).
-        out->backend = VfsBackend::Ntfs;
-        out->ntfs_block_handle = block_handle;
-        out->ntfs_mft_reference = 5;
-        out->ntfs_size_bytes = 0;
-        out->ntfs_is_dir = true;
-        return true;
-    }
-
-    // Walk components from the root directory MFT record (record 5).
-    u64 dir_record = 5;
     ntfs::DirEntry entry{};
-    while (*p != '\0')
+    if (!ntfs::NtfsLookupPath(*v, subpath, &entry))
     {
-        char comp[128];
-        u32 ci = 0;
-        while (*p != '\0' && *p != '/' && ci + 1 < sizeof(comp))
-        {
-            comp[ci++] = *p++;
-        }
-        comp[ci] = '\0';
-        // A component that overran the buffer (next char neither '/'
-        // nor end) is longer than any storable dir-entry name — miss.
-        if (*p != '\0' && *p != '/')
-        {
-            return false;
-        }
-        while (*p == '/')
-        {
-            ++p;
-        }
-        if (ci == 0)
-        {
-            continue; // collapse "//" / trailing slash
-        }
-        // Reject dot / dot-dot components so mounted ext4 paths can never
-        // traverse upward via on-disk `..` directory entries.
-        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
-        {
-            return false;
-        }
-        if (!ntfs::NtfsFindInDir(*v, dir_record, comp, &entry))
-        {
-            return false;
-        }
-        if (*p != '\0')
-        {
-            // More components follow — `entry` must be a directory to
-            // descend into. NtfsFindInDir reads the record itself, so no
-            // separate record-read step is needed here.
-            if (!entry.is_directory)
-            {
-                return false;
-            }
-            dir_record = entry.mft_reference;
-        }
+        return false;
     }
 
-    // `entry` is now the final path component.
+    // `entry` is now the final path component (or root record 5).
     u64 size = 0;
     if (!entry.is_directory)
     {
@@ -797,11 +729,11 @@ const VfsBackendOps* VfsBackendForFsType(FsType t)
         // Ext4SelfTest on every boot.
         return &g_ext4_ops;
     case FsType::Ntfs:
-        // Read backend registered; dispatch reaches NtfsLookup. The
-        // lookup performs real root-dir resolution but cannot yet
-        // surface a tagged VfsNode (vfs.h owns the tag — see the STUB
-        // on NtfsLookup). The read path proper is exercised by
-        // NtfsSelfTest on every boot.
+        // NTFS backend registered; `NtfsLookup` resolves multi-component
+        // paths into `VfsBackend::Ntfs` nodes coherent with both read-only
+        // foreign NTFS interop and ownership-gated writable DuetOS NTFS
+        // volumes (`fs/ntfs_write.cpp`). Boot path exercises both via
+        // `NtfsSelfTest`.
         return &g_ntfs_ops;
     case FsType::Exfat:
         // Read-only backend: root directory only (no subdirectory

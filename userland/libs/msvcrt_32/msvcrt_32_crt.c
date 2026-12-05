@@ -40,6 +40,8 @@
  * cleans the stack.
  */
 
+#include "../common/duet_seh32.h"
+
 typedef unsigned int size_t;
 
 /* Defined in msvcrt_32.c. */
@@ -284,25 +286,13 @@ __declspec(dllexport) int _XcptFilter(unsigned long xcptnum, void* pxcptinfoptrs
  * whether or not an exception is ever raised. Resolving it to a
  * defined no-handler is the difference between "runs" and "dies at
  * load-adjacent first touch". */
-// STUB: no SEH4 scope-table walk, no cookie validation, no filter or
-// finally-block execution - every frame reports "not mine", so a
-// guest's try/except and try/finally blocks never run. Requires a
-// kernel-side 32-bit exception dispatcher first: the x86_64 path
-// works end to end (kernel seh_dispatch.cpp -> ntdll
-// KiUserExceptionDispatcher -> __C_specific_handler), but it builds
-// an x64 CONTEXT and resumes at an x64 entry point. i386 SEH is a
-// different shape entirely - the fs:[0] registration chain rather
-// than .pdata tables - so none of that engine is reusable here.
+/* SEH4 common frame handler backed by shared i386 SEH4 engine. */
 __declspec(dllexport) int _except_handler4_common(unsigned long* cookie, void* check_fn, void* exception_record,
                                                   void* registration, void* context, void* dispatcher)
 {
-    (void)cookie;
-    (void)check_fn;
-    (void)exception_record;
-    (void)registration;
-    (void)context;
-    (void)dispatcher;
-    return 1; /* ExceptionContinueSearch */
+    _Static_assert(sizeof(*cookie) == sizeof(duet32_u32), "i386 cookie must be 32-bit");
+    return duet_seh32_except_handler4_common((duet32_u32*)cookie, check_fn, (DUET32_EXCEPTION_RECORD*)exception_record,
+                                             registration, (DUET32_CONTEXT*)context, dispatcher);
 }
 
 /* ------------------------------------------------------------------

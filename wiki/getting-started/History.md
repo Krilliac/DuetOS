@@ -1926,6 +1926,38 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
   STUB), and 16bpp `BI_BITFIELDS` R5-G6-B5 DIB unpack/pack across `gdi_dib`,
   `gdi32`, and `gdi32_32` (retiring `gdi_dib.cpp:96` GAP; `test_win32_wave6.cpp`).
 
+### Wave 7 — TLS 1.3 HRR & PSK Resumption, PE32 i386 SEH3/SEH4, Scoped NTFS Write (T7-04), and Mutex Priority Inheritance (2026-12-04)
+
+- **TLS 1.3 HelloRetryRequest & PSK Resumption:** Implemented RFC 8446 §4.1.4/§4.4.1
+  HRR handling (synthetic `message_hash` transcript update, `cookie` extension echo,
+  duplicate-HRR rejection) and `NewSessionTicket` (§4.6.1) + 4-slot origin-keyed
+  session cache (`pre_shared_key` + `psk_dhe_ke` + PSK binder + full-handshake fallback),
+  Rust parser coverage (`tls_rust` 93/93 tests), `fuzz_tls` selectors 5/12/13, and
+  `tests/host/test_tls13.cpp` + `[tls-socket-selftest] PASS`.
+- **PE32 (i386/WoW64) SEH3 / SEH4 & Hardware Fault Dispatch:** Built 32-bit kernel
+  trap delivery (`ExceptionRecord32` / `Context32` on `CS=0x3B`) -> `ntdll_32`
+  (`KiUserExceptionDispatcher`, `RtlRaiseException`, `NtRaiseException`,
+  `NtContinue`/`ZwContinue`, `RtlUnwind`, `RtlCaptureContext`), real `vcruntime140_32`
+  & `msvcrt_32` SEH3 (`_except_handler3`) + XOR-cookie SEH4 (`_except_handler4_common`)
+  frame/scope/unwind walkers (retiring 2 CRT `// STUB:` markers), and `kernel32_32!RaiseException`
+  verified by `userland/apps/pe32_seh` in `smoke=ring3` and `tests/host/test_pe32_seh.cpp`.
+- **T7-04 Ownership-Gated Scoped NTFS Write:** Strictly enforced `kDuetOsVolumeSerial` +
+  writable block device (`ErrorCode::PermissionDenied` on foreign partitions) across
+  `NtfsCreateFile`, `NtfsWriteFile`, `NtfsTruncateFile`, `NtfsDeleteFile`, `NtfsRename`,
+  `$Bitmap` cluster allocation/rollback, `$I30` `INDX` spill, `$LogFile` `RCRD`/`DLOG`
+  commits, and `FsBackingKind::Ntfs` Win32/VFS routing + directory snapshots
+  (`[ntfs-selftest] PASS`, `[fs/route-ntfs-selftest] PASS`, `tests/host/test_ntfs_write.cpp`).
+- **Scheduler Bounded Priority Inheritance:** Implemented transitive PI boosting
+  (capped at `kPiMaxChainDepth = 8` with cycle detection) on `sched::Mutex`, per-mutex
+  multi-holder recomputation, MLFQ runqueue promotion and decay suppression while boosted
+  (`kernel/sched/pi_policy.h`, `sched.cpp`; retires `sched.cpp:644` `// GAP:`,
+  `[sched-pi-selftest] PASS`, `tests/host/test_sched_pi.cpp`).
+- **SMP Serial In-Progress Slot Fix:** Masked local interrupts (`Cli()` via
+  `EnterSerialCritical()` / `LeaveSerialCritical()`) before updating per-CPU
+  `g_serial_in_progress_per_cpu` and acquiring `g_serial_lock` in
+  `kernel/arch/x86_64/serial.cpp`, closing the SMP preemption/migration window that could
+  trigger `[spinlock] SELF-DEADLOCK`.
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

@@ -34,11 +34,20 @@
  *     ($I30) entries plus non-resident $INDEX_ALLOCATION INDX blocks
  *     (B-tree VCN descent on NtfsFindInDir, run-straddling INDX
  *     reads, USA fixup, resident and non-resident $BITMAP gating).
+ *   - Ownership-gated scoped write path (T7-04, implemented in
+ *     ntfs_write.cpp) strictly for DuetOS-owned writable volumes
+ *     (`volume_serial == kDuetOsVolumeSerial` and writable block
+ *     device): create, write (resident & multi-run non-resident),
+ *     truncate, delete, rename, `$BITMAP` / `$I30` (including INDX
+ *     spill) / bounded `$LogFile` metadata journal updates. Foreign
+ *     NTFS partitions remain strictly read-only.
  *
- * Out of scope (read-only interop tier):
+ * Out of scope:
+ *   - Writes to foreign NTFS partitions (strictly read-only;
+ *     mutating APIs return ErrorCode::PermissionDenied).
  *   - Compressed / encrypted $DATA streams (rejected fail-closed).
  *   - Alternate data streams (named $DATA), reparse points /
- *     symlinks, $LogFile / $UsnJrnl replay, writes.
+ *     symlinks, $LogFile / $UsnJrnl replay.
  *   - Full NTFS $UpCase table collation (ASCII case-folding is used
  *     for B-tree key ordering; names decode via util::Utf16CpToSafeAscii).
  *
@@ -52,11 +61,35 @@ inline constexpr u32 kMaxVolumes = 8;
 inline constexpr u32 kMaxMftRecords = 16;
 inline constexpr u64 kBootSectorLba = 0;
 
+// DuetOS-owned NTFS volume serial marker stored at BPB offset 0x48.
+// Foreign Windows NTFS partitions carry different serials and are
+// kept strictly read-only; mutating operations require this serial
+// AND a writable underlying block device.
+inline constexpr u64 kDuetOsVolumeSerial = 0xCAFEBABECAFEBABEULL;
+
+// Well-known MFT record numbers and attribute type codes.
+inline constexpr u64 kMftRecordMft = 0;
+inline constexpr u64 kMftRecordMftMirr = 1;
+inline constexpr u64 kMftRecordLogFile = 2;
+inline constexpr u64 kMftRecordVolume = 3;
+inline constexpr u64 kMftRecordAttrDef = 4;
+inline constexpr u64 kMftRecordRoot = 5;
+inline constexpr u64 kMftRecordBitmap = 6;
+inline constexpr u64 kMftRecordBoot = 7;
+inline constexpr u64 kMftRecordBadClus = 8;
+inline constexpr u64 kMftRecordSecure = 9;
+inline constexpr u64 kMftRecordUpCase = 10;
+inline constexpr u64 kMftRecordExtend = 11;
+inline constexpr u64 kFirstUserMftRecord = 24;
+
 // File record "FILE" signature, little-endian u32.
 inline constexpr u32 kFileRecordMagic = 0x454C4946; // 'FILE'
 
-// NTFS attribute type codes the read path cares about.
+// NTFS attribute type codes.
+inline constexpr u32 kAttrTypeStdInfo = 0x10;    // $STANDARD_INFORMATION
 inline constexpr u32 kAttrTypeFileName = 0x30;   // $FILE_NAME
+inline constexpr u32 kAttrTypeVolumeName = 0x60; // $VOLUME_NAME
+inline constexpr u32 kAttrTypeVolumeInfo = 0x70; // $VOLUME_INFORMATION
 inline constexpr u32 kAttrTypeData = 0x80;       // $DATA
 inline constexpr u32 kAttrTypeIndexRoot = 0x90;  // $INDEX_ROOT
 inline constexpr u32 kAttrTypeIndexAlloc = 0xA0; // $INDEX_ALLOCATION
@@ -149,7 +182,26 @@ struct Volume
     u64 mft_lcn; // logical cluster number of $MFT
     u32 system_record_count;
     MftEntry system_records[kMaxMftRecords];
+    // Extended metadata for ownership-gated T7-04 write support:
+    i8 clusters_per_index_block; // raw signed byte from BPB @ 0x44
+    u32 index_block_size;        // decoded INDX block size (bytes)
+    u64 volume_serial;           // BPB volume serial @ 0x48
+    u64 mft_mirror_lcn;          // BPB $MFTMirr LCN @ 0x38
+    bool read_only;              // !BlockDeviceIsWritable || !NtfsVolumeIsDuetOsOwned
+    u64 journal_lsn;             // monotonic metadata commit LSN
+    DataLocation mft_data;       // resolved $MFT record 0 $DATA runs (when valid)
 };
+
+/// Returns true iff `v` carries the DuetOS ownership volume serial.
+bool NtfsVolumeIsDuetOsOwned(const Volume* v);
+
+/// Returns true iff `v` is DuetOS-owned AND its underlying block device
+/// permits writes. Foreign NTFS partitions ALWAYS return false.
+bool NtfsVolumeIsWritable(const Volume* v);
+
+/// Mutable volume registry lookup for ownership-gated callers (e.g.
+/// `file_route.cpp` or self-tests). Returns nullptr if not probed.
+Volume* NtfsVolumeByHandleMutable(u32 block_handle);
 
 /// Probe the block device at `handle`. On success returns the
 /// registry slot index; errors as for Ext4Probe.
@@ -219,6 +271,69 @@ void NtfsResetRegistry();
 /// via `*out_read` (clamped to `data.size_bytes`).
 ::duetos::core::Result<void> NtfsReadFile(const Volume& v, const u8* rec, const DataLocation& data, u64 offset,
                                           void* buf, u64 len, u64* out_read);
+
+/// Resolve a slash-delimited absolute or root-relative path ("/" or
+/// "/dir/file.txt" or "dir/file.txt") starting at root directory
+/// record 5. Rejects empty paths, "." / ".." traversal, and
+/// components exceeding the DirEntry name buffer.
+::duetos::core::Result<void> NtfsLookupPath(const Volume& v, const char* path, DirEntry* out);
+
+// ---------------------------------------------------------------------------
+// Scoped write APIs (T7-04, implemented in fs/ntfs_write.cpp).
+// Every mutating function strictly enforces NtfsVolumeIsWritable(&v) and
+// returns ErrorCode::PermissionDenied for foreign or read-only volumes.
+// ---------------------------------------------------------------------------
+
+/// Stamp the USA header/tails with an incremented USN and write one MFT
+/// record `record_num` onto a writable DuetOS-owned volume.
+::duetos::core::Result<void> NtfsWriteMftRecord(Volume& v, u64 record_num, const u8* rec);
+
+/// Create a new empty regular file or subdirectory at `path`. Writes the
+/// allocated child MFT record number to `out_mft_ref` if non-null.
+/// Fails with AlreadyExists if an entry with that name already exists,
+/// NotFound if an intermediate parent is missing or not a directory, or
+/// PermissionDenied if the volume is foreign / read-only.
+::duetos::core::Result<void> NtfsCreateFile(Volume& v, const char* path, bool is_dir, u64* out_mft_ref);
+
+/// Write `len` bytes from `buf` into file `mft_ref` at `offset`,
+/// extending EOF and zero-filling any gap past the prior initialized size.
+/// Automatically promotes resident `$DATA` to non-resident runlists via
+/// cluster `$Bitmap` allocation when payload outgrows the MFT record.
+::duetos::core::Result<void> NtfsWriteFile(Volume& v, u64 mft_ref, u64 offset, const void* buf, u64 len,
+                                           u64* out_written);
+
+/// Resize regular file `mft_ref` to `new_size` bytes. Shrinking frees tail
+/// clusters back to `$Bitmap` (and demotes back to resident `$DATA` when
+/// `new_size` fits cleanly inside the MFT record); growing zero-fills
+/// newly exposed bytes (promoting to non-resident when needed).
+::duetos::core::Result<void> NtfsTruncateFile(Volume& v, u64 mft_ref, u64 new_size);
+
+/// Delete an empty regular file or empty directory at `path`. Refuses to
+/// delete `/`, system records `< 24`, or non-empty directories. Frees all
+/// allocated data/index clusters and MFT bitmap slot cleanly.
+::duetos::core::Result<void> NtfsDeleteFile(Volume& v, const char* path);
+
+/// Rename or move `old_path` to `new_path` within `v`. Updates child
+/// `$FILE_NAME` and parent `$I30` index entries atomically with rollback.
+/// Rejects moving a directory into itself or any descendant. If both
+/// paths resolve to regular files and `new_path` already exists, `new_path`
+/// is replaced cleanly; cross-kind collisions fail with AlreadyExists.
+::duetos::core::Result<void> NtfsRename(Volume& v, const char* old_path, const char* new_path);
+
+/// Format block device `block_handle` as a minimal valid DuetOS-owned
+/// writable NTFS volume (`kDuetOsVolumeSerial`, system records 0..11,
+/// root `$I30`, `$Bitmap`, `$LogFile`). Caller must probe via `NtfsProbe`.
+::duetos::core::Result<void> NtfsFormatOwnedForTest(u32 block_handle, u64 total_sectors, u16 bytes_per_sector = 512,
+                                                    u8 sectors_per_cluster = 1, u32 mft_record_size = 1024,
+                                                    u32 index_block_size = 1024);
+
+/// Convenience test helper: create a RAM block device (`RamBlockDeviceCreate`),
+/// format it with `NtfsFormatOwnedForTest`, and probe it with `NtfsProbe`.
+/// On success returns the block device handle (look up via `NtfsVolumeByHandle`
+/// or `NtfsVolumeByHandleMutable`).
+::duetos::core::Result<u32> NtfsCreateOwnedVolumeInRam(const char* name, u64 total_sectors, u16 bytes_per_sector = 512,
+                                                       u8 sectors_per_cluster = 1, u32 mft_record_size = 1024,
+                                                       u32 index_block_size = 1024);
 
 /// Boot self-test: builds a minimal synthetic NTFS volume in a RAM
 /// block device and drives probe → root enumerate → read-file-back →

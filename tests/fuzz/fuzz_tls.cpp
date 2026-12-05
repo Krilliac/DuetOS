@@ -13,12 +13,12 @@
 //
 // The TLS 1.3 ingress parsers (ServerHello / HelloRetryRequest,
 // Certificate, EncryptedExtensions, CertificateVerify, inner-
-// plaintext padding strip) are driven through their raw Rust FFI
-// entry points from duetos_tls.h.
+// plaintext padding strip, NewSessionTicket) are driven through
+// their raw Rust FFI entry points from duetos_tls.h.
 //
 // The harness selects which parser to drive via the low nibble of
 // the first input byte; the rest of the input is the body. That
-// way one corpus exercises all ten entry points and libFuzzer's
+// way one corpus exercises all parser entry points and libFuzzer's
 // coverage-guided mutator distributes input among them.
 
 #include "net/tls.h"
@@ -44,7 +44,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     const duetos::u8* body = reinterpret_cast<const duetos::u8*>(data) + 1;
     const duetos::u32 body_len = static_cast<duetos::u32>(size - 1);
 
-    // Twelve targets, dispatched by the low nibble of the selector.
+    // Fourteen targets, dispatched by the low nibble of the selector.
     switch (sel & 0xF)
     {
     case 0:
@@ -79,7 +79,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     case 5:
     {
         DuetosTls13ServerHello sh{};
-        (void)duetos_tls13_parse_server_hello(body, body_len, &sh);
+        if (duetos_tls13_parse_server_hello(body, body_len, &sh) && sh.has_cookie != 0 && sh.cookie != nullptr)
+        {
+            volatile uint8_t sink = 0;
+            for (uint16_t i = 0; i < sh.cookie_len; ++i)
+                sink = static_cast<uint8_t>(sink ^ sh.cookie[i]);
+        }
         break;
     }
     case 6:
@@ -132,6 +137,66 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         }
         break;
     }
+    case 12:
+    {
+        DuetosTls13NewSessionTicket nst{};
+        if (duetos_tls13_parse_new_session_ticket(body, body_len, &nst))
+        {
+            volatile uint8_t sink = 0;
+            if (nst.nonce != nullptr)
+            {
+                for (uint8_t i = 0; i < nst.nonce_len; ++i)
+                    sink = static_cast<uint8_t>(sink ^ nst.nonce[i]);
+            }
+            if (nst.ticket != nullptr)
+            {
+                for (uint16_t i = 0; i < nst.ticket_len; ++i)
+                    sink = static_cast<uint8_t>(sink ^ nst.ticket[i]);
+            }
+        }
+        break;
+    }
+    case 13:
+    {
+        // Construct HRR or PSK ServerHello prefixes around fuzzed extension
+        // bytes so coverage reaches cookie / selected_group / psk_identity.
+        if (body_len <= 1024)
+        {
+            uint8_t synthetic[2 + 32 + 1 + 2 + 1 + 2 + 1024];
+            uint32_t off = 0;
+            synthetic[off++] = 0x03;
+            synthetic[off++] = 0x03;
+            if ((sel & 0x10u) != 0)
+            {
+                static constexpr uint8_t kHrrRandom[32] = {
+                    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+                    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+                for (uint32_t i = 0; i < 32; ++i)
+                    synthetic[off++] = kHrrRandom[i];
+            }
+            else
+            {
+                for (uint32_t i = 0; i < 32; ++i)
+                    synthetic[off++] = static_cast<uint8_t>(0x10u + i);
+            }
+            synthetic[off++] = 0x00; // session_id_len
+            synthetic[off++] = 0x13;
+            synthetic[off++] = 0x01; // TLS_AES_128_GCM_SHA256
+            synthetic[off++] = 0x00; // compression
+            synthetic[off++] = static_cast<uint8_t>((body_len >> 8) & 0xFFu);
+            synthetic[off++] = static_cast<uint8_t>(body_len & 0xFFu);
+            for (duetos::u32 i = 0; i < body_len; ++i)
+                synthetic[off++] = body[i];
+            DuetosTls13ServerHello sh{};
+            if (duetos_tls13_parse_server_hello(synthetic, off, &sh) && sh.has_cookie != 0 && sh.cookie != nullptr)
+            {
+                volatile uint8_t sink = 0;
+                for (uint16_t i = 0; i < sh.cookie_len; ++i)
+                    sink = static_cast<uint8_t>(sink ^ sh.cookie[i]);
+            }
+        }
+        break;
+    }
     default:
     {
         // Run them all so a chained-record-then-handshake-then-cert
@@ -143,6 +208,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         (void)duetos::net::tls::TlsPeekHandshake(body, body_len, &hv);
         duetos::net::tls::ServerKeyExchangeView ske{};
         (void)duetos::net::tls::TlsParseServerKeyExchange(body, body_len, &ske);
+        DuetosTls13NewSessionTicket nst{};
+        (void)duetos_tls13_parse_new_session_ticket(body, body_len, &nst);
         break;
     }
     }

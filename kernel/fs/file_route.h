@@ -226,4 +226,10 @@ void SelfTest();
 /// boot-log analyzer instead of halting the box).
 void RamVolFdSelfTest();
 
+/// End-to-end fd-layer self-test for NTFS (/mnt/ntfs-selftest foreign RO
+/// and /mnt/ntfs-rw-selftest DuetOS-owned RW): verifies foreign write refusal
+/// through the routing layer plus owned create/write/read/truncate/rename/
+/// mkdir/rmdir/unlink/stat round-trips. Emits `[fs/route-ntfs-selftest] PASS`.
+void NtfsFdSelfTest();
+
 } // namespace duetos::fs::routing

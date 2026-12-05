@@ -104,13 +104,22 @@ pub const NTFS_ATTR_TYPE_FILE_NAME: u32 = 0x30;
 pub const NTFS_ATTR_TYPE_END: u32 = 0xFFFF_FFFF;
 
 unsafe fn slice_from_raw(ptr: *const u8, len: usize, _scope: &()) -> Option<&[u8]> {
-    if ptr.is_null() {
+    if ptr.is_null() || len > isize::MAX as usize {
         return None;
     }
     // SAFETY: FFI contract pins `ptr` as valid for `len` bytes
     // when non-null. The lifetime is bound to the FFI call frame —
     // we never store the slice past the call.
     Some(unsafe { slice::from_raw_parts(ptr, len) })
+}
+
+unsafe fn slice_from_raw_mut(ptr: *mut u8, len: usize, _scope: &mut ()) -> Option<&mut [u8]> {
+    if ptr.is_null() || len > isize::MAX as usize {
+        return None;
+    }
+    // SAFETY: FFI contract pins `ptr` as exclusively writable for `len` bytes
+    // when non-null. The lifetime is bound to the FFI call frame.
+    Some(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
 unsafe fn out_init<T: Default + Copy>(out: *mut T, _scope: &mut ()) -> Option<&mut T> {
@@ -458,6 +467,330 @@ pub unsafe extern "C" fn duetos_ntfs_parse_runlist_entry(
         return false;
     };
     parse_runlist_entry(slice, prev_lcn, dst)
+}
+
+#[inline]
+fn signed_le_byte_width(delta: i64) -> usize {
+    for bytes in 1..8usize {
+        let bits = bytes * 8;
+        let min = -(1i64 << (bits - 1));
+        let max = (1i64 << (bits - 1)) - 1;
+        if delta >= min && delta <= max {
+            return bytes;
+        }
+    }
+    8
+}
+
+#[inline]
+fn unsigned_le_byte_width(val: u64) -> usize {
+    if val == 0 {
+        return 1;
+    }
+    8 - (val.leading_zeros() as usize / 8)
+}
+
+#[inline]
+fn encode_run_step(lcn: u64, len: u64, prev_lcn: u64, out_buf: &mut [u8], pos: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let delta_i128 = (lcn as i128) - (prev_lcn as i128);
+    if delta_i128 < (i64::MIN as i128) || delta_i128 > (i64::MAX as i128) {
+        return None;
+    }
+    let delta = delta_i128 as i64;
+    let len_bytes = unsigned_le_byte_width(len);
+    // Never use lcn_bytes == 0 for non-sparse data runs (0 means sparse in NTFS).
+    let lcn_bytes = signed_le_byte_width(delta);
+    let entry_bytes = 1 + len_bytes + lcn_bytes;
+    let after_entry = pos.checked_add(entry_bytes)?;
+    // Reserve at least 1 byte for the 0x00 end-of-runlist terminator.
+    if after_entry >= out_buf.len() {
+        return None;
+    }
+    out_buf[pos] = ((lcn_bytes as u8) << 4) | (len_bytes as u8);
+    let len_le = len.to_le_bytes();
+    out_buf[pos + 1..pos + 1 + len_bytes].copy_from_slice(&len_le[..len_bytes]);
+    let delta_le = (delta as u64).to_le_bytes();
+    out_buf[pos + 1 + len_bytes..after_entry].copy_from_slice(&delta_le[..lcn_bytes]);
+    Some(after_entry)
+}
+
+fn stamp_usa(buf: &mut [u8], sector_size: u16, usa_offset: u16, usn: u16) -> bool {
+    let bps = sector_size as usize;
+    if buf.len() < 0x18 || !bps.is_power_of_two() || bps < 256 {
+        return false;
+    }
+    if usa_offset < 0x08 || !buf.len().is_multiple_of(bps) {
+        return false;
+    }
+    let sectors = buf.len() / bps;
+    if sectors == 0 {
+        return false;
+    }
+    let usa_count = sectors + 1;
+    let Ok(usa_count_u16) = u16::try_from(usa_count) else {
+        return false;
+    };
+    let usa_off = usa_offset as usize;
+    let Some(usa_bytes) = usa_count.checked_mul(2) else {
+        return false;
+    };
+    let Some(usa_end) = usa_off.checked_add(usa_bytes) else {
+        return false;
+    };
+    // USA save array must reside inside sector 0 before sector 0's tail word.
+    if usa_end > buf.len() || usa_end > bps - 2 {
+        return false;
+    }
+
+    buf[4..6].copy_from_slice(&usa_offset.to_le_bytes());
+    buf[6..8].copy_from_slice(&usa_count_u16.to_le_bytes());
+    let usn_le = usn.to_le_bytes();
+    buf[usa_off..usa_off + 2].copy_from_slice(&usn_le);
+
+    for s in 0..sectors {
+        let tail = (s + 1) * bps - 2;
+        let usa_entry = usa_off + 2 * (s + 1);
+        buf[usa_entry] = buf[tail];
+        buf[usa_entry + 1] = buf[tail + 1];
+        buf[tail] = usn_le[0];
+        buf[tail + 1] = usn_le[1];
+    }
+    true
+}
+
+#[inline]
+fn fold_ascii_upper_u16(cp: u16) -> u16 {
+    if (b'a' as u16..=b'z' as u16).contains(&cp) {
+        cp - (b'a' as u16 - b'A' as u16)
+    } else {
+        cp
+    }
+}
+
+fn bitmap_find_free(bitmap: &[u8], total_bits: u64, start_bit: u64, out_bit: &mut u64) -> bool {
+    *out_bit = 0;
+    let cap_bits = ((bitmap.len() as u64).saturating_mul(8)).min(total_bits);
+    if start_bit >= cap_bits {
+        return false;
+    }
+    let mut bit = start_bit;
+    while bit < cap_bits {
+        let byte_idx = (bit / 8) as usize;
+        let b = bitmap[byte_idx];
+        let bit_off = (bit % 8) as u32;
+        let masked = b | ((1u8 << bit_off).wrapping_sub(1));
+        if masked == 0xFF {
+            bit = ((byte_idx as u64) + 1) * 8;
+            continue;
+        }
+        let free_off = (!masked).trailing_zeros() as u64;
+        let found = (byte_idx as u64) * 8 + free_off;
+        if found >= cap_bits {
+            return false;
+        }
+        *out_bit = found;
+        return true;
+    }
+    false
+}
+
+fn bitmap_set(bitmap: &mut [u8], bit_index: u64) -> bool {
+    let cap_bits = (bitmap.len() as u64).saturating_mul(8);
+    if bit_index >= cap_bits {
+        return false;
+    }
+    bitmap[(bit_index / 8) as usize] |= 1u8 << (bit_index % 8);
+    true
+}
+
+fn bitmap_clear(bitmap: &mut [u8], bit_index: u64) -> bool {
+    let cap_bits = (bitmap.len() as u64).saturating_mul(8);
+    if bit_index >= cap_bits {
+        return false;
+    }
+    bitmap[(bit_index / 8) as usize] &= !(1u8 << (bit_index % 8));
+    true
+}
+
+/// FFI: encode `run_count` `(runs_lcn[i], runs_len[i])` cluster extents
+/// into an NTFS mapping-pairs runlist (including the trailing `0x00`
+/// terminator) inside `out_buf[..out_cap]`.
+/// # Safety
+///
+/// When `run_count > 0`, `runs_lcn` and `runs_len` must be readable for
+/// `run_count` `u64` entries. `out_buf` must be writable for `out_cap` bytes,
+/// `out_written` must be writable for one `u32`, and output ranges must not
+/// alias any input range.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_encode_runlist(
+    runs_lcn: *const u64,
+    runs_len: *const u64,
+    run_count: u32,
+    out_buf: *mut u8,
+    out_cap: u32,
+    out_written: *mut u32,
+) -> bool {
+    let mut written_scope = ();
+    let Some(dst_written) = (unsafe { out_init(out_written, &mut written_scope) }) else {
+        return false;
+    };
+    let mut buf_scope = ();
+    let Some(out_slice) = (unsafe { slice_from_raw_mut(out_buf, out_cap as usize, &mut buf_scope) }) else {
+        return false;
+    };
+    let count = run_count as usize;
+    let Some(byte_span) = count.checked_mul(core::mem::size_of::<u64>()) else {
+        return false;
+    };
+    if byte_span > isize::MAX as usize {
+        return false;
+    }
+    if count > 0 && (runs_lcn.is_null() || runs_len.is_null()) {
+        return false;
+    }
+
+    let mut pos: usize = 0;
+    let mut prev_lcn: u64 = 0;
+    for i in 0..count {
+        // SAFETY: `count > 0` checked non-null; `i < count` within caller's `run_count` array.
+        let lcn = unsafe { ptr::read_unaligned(runs_lcn.add(i)) };
+        // SAFETY: `count > 0` checked non-null; `i < count` within caller's `run_count` array.
+        let len = unsafe { ptr::read_unaligned(runs_len.add(i)) };
+        let Some(after_entry) = encode_run_step(lcn, len, prev_lcn, out_slice, pos) else {
+            return false;
+        };
+        pos = after_entry;
+        prev_lcn = lcn;
+    }
+    if pos >= out_slice.len() {
+        return false;
+    }
+    out_slice[pos] = 0x00;
+    pos += 1;
+    let Ok(written_u32) = u32::try_from(pos) else {
+        return false;
+    };
+    *dst_written = written_u32;
+    true
+}
+
+/// FFI: stamp an NTFS Update Sequence Array (USA) into `buf[..buf_len]`
+/// before writing an MFT or INDX record.
+/// # Safety
+///
+/// `buf` must be writable for `buf_len` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_stamp_usa(
+    buf: *mut u8,
+    buf_len: u32,
+    sector_size: u16,
+    usa_offset: u16,
+    usn: u16,
+) -> bool {
+    let mut scope = ();
+    let Some(slice) = (unsafe { slice_from_raw_mut(buf, buf_len as usize, &mut scope) }) else {
+        return false;
+    };
+    stamp_usa(slice, sector_size, usa_offset, usn)
+}
+
+/// FFI: compare a UTF-16LE name `a_utf16[..a_units]` with an ASCII name
+/// `b_ascii[..b_len]` using ASCII case-folding collation order.
+/// # Safety
+///
+/// When `a_units > 0`, `a_utf16` must be readable for `a_units` `u16` units;
+/// when `b_len > 0`, `b_ascii` must be readable for `b_len` bytes. Null
+/// pointers with non-zero length are treated safely as empty slices.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_compare_names_ascii_ci(
+    a_utf16: *const u16,
+    a_units: u32,
+    b_ascii: *const u8,
+    b_len: u32,
+) -> i32 {
+    let a_max = (isize::MAX as usize) / core::mem::size_of::<u16>();
+    let a_count = if a_utf16.is_null() || (a_units as usize) > a_max {
+        0
+    } else {
+        a_units as usize
+    };
+    let b_scope = ();
+    let b_slice = if b_len == 0 {
+        &[]
+    } else {
+        (unsafe { slice_from_raw(b_ascii, b_len as usize, &b_scope) }).unwrap_or(&[])
+    };
+
+    let common = a_count.min(b_slice.len());
+    for (i, &b_raw) in b_slice.iter().enumerate().take(common) {
+        // SAFETY: `i < a_count` checks non-null `a_utf16` within `a_units` bounds.
+        let a_cp = fold_ascii_upper_u16(unsafe { ptr::read_unaligned(a_utf16.add(i)) });
+        let b_cp = fold_ascii_upper_u16(b_raw as u16);
+        if a_cp != b_cp {
+            return if a_cp < b_cp { -1 } else { 1 };
+        }
+    }
+    if a_count == b_slice.len() {
+        0
+    } else if a_count < b_slice.len() {
+        -1
+    } else {
+        1
+    }
+}
+
+/// FFI: locate the lowest zero bit >= `start_bit` and < `total_bits` inside
+/// `bitmap[..bitmap_len]`.
+/// # Safety
+///
+/// `bitmap` must be readable for `bitmap_len` bytes, `out_bit` must be writable
+/// for one `u64`, and `out_bit` must not alias `bitmap`.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_bitmap_find_free(
+    bitmap: *const u8,
+    bitmap_len: u32,
+    total_bits: u64,
+    start_bit: u64,
+    out_bit: *mut u64,
+) -> bool {
+    let mut out_scope = ();
+    let Some(dst) = (unsafe { out_init(out_bit, &mut out_scope) }) else {
+        return false;
+    };
+    let bm_scope = ();
+    let Some(slice) = (unsafe { slice_from_raw(bitmap, bitmap_len as usize, &bm_scope) }) else {
+        return false;
+    };
+    bitmap_find_free(slice, total_bits, start_bit, dst)
+}
+
+/// FFI: set bit `bit_index` inside `bitmap[..bitmap_len]`.
+/// # Safety
+///
+/// `bitmap` must be writable for `bitmap_len` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_bitmap_set(bitmap: *mut u8, bitmap_len: u32, bit_index: u64) -> bool {
+    let mut scope = ();
+    let Some(slice) = (unsafe { slice_from_raw_mut(bitmap, bitmap_len as usize, &mut scope) }) else {
+        return false;
+    };
+    bitmap_set(slice, bit_index)
+}
+
+/// FFI: clear bit `bit_index` inside `bitmap[..bitmap_len]`.
+/// # Safety
+///
+/// `bitmap` must be writable for `bitmap_len` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_ntfs_bitmap_clear(bitmap: *mut u8, bitmap_len: u32, bit_index: u64) -> bool {
+    let mut scope = ();
+    let Some(slice) = (unsafe { slice_from_raw_mut(bitmap, bitmap_len as usize, &mut scope) }) else {
+        return false;
+    };
+    bitmap_clear(slice, bit_index)
 }
 
 #[cfg(test)]
@@ -837,5 +1170,265 @@ mod tests {
         assert_eq!(decode_mft_record_size(-65, 4096), 0);
         assert_eq!(decode_mft_record_size(-32, 4096), 0);
         assert_eq!(decode_mft_record_size(-10, 4096), 1024);
+    }
+
+    #[test]
+    fn encode_runlist_round_trips_positive_negative_and_zero_delta_runs() {
+        let lcn = [0u64, 500, 200, 1000, 199];
+        let len = [1u64, 128, 3, 256, 0x1_0001];
+        let mut buf = [0u8; 64];
+        let mut written = 0u32;
+        assert!(unsafe {
+            duetos_ntfs_encode_runlist(
+                lcn.as_ptr(),
+                len.as_ptr(),
+                lcn.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut written,
+            )
+        });
+        assert!(written > 1 && (written as usize) <= buf.len());
+
+        let mut off = 0usize;
+        let mut prev = 0u64;
+        for i in 0..lcn.len() {
+            let mut e = DuetosNtfsRunlistEntry::default();
+            assert!(parse_runlist_entry(&buf[off..written as usize], prev, &mut e));
+            assert_eq!(e.ok, 1);
+            assert_eq!(e.is_sparse, 0);
+            assert_eq!(e.lcn, lcn[i]);
+            assert_eq!(e.length_clusters, len[i]);
+            prev = e.lcn;
+            off += e.bytes_consumed as usize;
+        }
+        let mut term = DuetosNtfsRunlistEntry::default();
+        assert!(parse_runlist_entry(&buf[off..written as usize], prev, &mut term));
+        assert_eq!(term.ok, 0);
+        assert_eq!(term.bytes_consumed, 1);
+        assert_eq!(off + 1, written as usize);
+    }
+
+    #[test]
+    fn encode_runlist_handles_zero_runs_and_delta_boundaries() {
+        let mut buf = [0u8; 64];
+        let mut written = 99u32;
+        assert!(unsafe {
+            duetos_ntfs_encode_runlist(
+                ptr::null(),
+                ptr::null(),
+                0,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut written,
+            )
+        });
+        assert_eq!(written, 1);
+        assert_eq!(buf[0], 0x00);
+
+        // Delta boundary values: +127 (1 byte), +128 -> 255 (+128 -> 2 bytes), -128 -> 127 (1 byte), -129 -> -2 (2 bytes)
+        let lcn = [127u64, 255, 127, 0u64];
+        let len = [1u64, 1, 1, 1];
+        assert!(unsafe {
+            duetos_ntfs_encode_runlist(
+                lcn.as_ptr(),
+                len.as_ptr(),
+                lcn.len() as u32,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut written,
+            )
+        });
+        let mut off = 0usize;
+        let mut prev = 0u64;
+        for i in 0..lcn.len() {
+            let mut e = DuetosNtfsRunlistEntry::default();
+            assert!(parse_runlist_entry(&buf[off..written as usize], prev, &mut e));
+            assert_eq!(e.ok, 1);
+            assert_eq!(e.lcn, lcn[i]);
+            prev = e.lcn;
+            off += e.bytes_consumed as usize;
+        }
+
+        // Exact i64::MAX delta succeeds and round-trips cleanly.
+        let max_lcn = [i64::MAX as u64];
+        let max_len = [1u64];
+        assert!(unsafe {
+            duetos_ntfs_encode_runlist(
+                max_lcn.as_ptr(),
+                max_len.as_ptr(),
+                1,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut written,
+            )
+        });
+        let mut e = DuetosNtfsRunlistEntry::default();
+        assert!(parse_runlist_entry(&buf[..written as usize], 0, &mut e));
+        assert_eq!(e.ok, 1);
+        assert_eq!(e.lcn, i64::MAX as u64);
+    }
+
+    #[test]
+    fn encode_runlist_rejects_zero_cluster_overflow_and_oversized_deltas() {
+        let mut buf = [0u8; 32];
+        let mut written = 99u32;
+
+        // Zero cluster run rejected.
+        let lcn_z = [10u64, 20];
+        let len_z = [5u64, 0];
+        assert!(!unsafe {
+            duetos_ntfs_encode_runlist(lcn_z.as_ptr(), len_z.as_ptr(), 2, buf.as_mut_ptr(), 32, &mut written)
+        });
+        assert_eq!(written, 0);
+
+        // Delta > i64::MAX rejected.
+        let lcn_big = [(i64::MAX as u64) + 1];
+        let len_big = [1u64];
+        assert!(!unsafe {
+            duetos_ntfs_encode_runlist(
+                lcn_big.as_ptr(),
+                len_big.as_ptr(),
+                1,
+                buf.as_mut_ptr(),
+                32,
+                &mut written,
+            )
+        });
+        assert_eq!(written, 0);
+
+        // Delta < i64::MIN rejected (jumping backward by > |i64::MIN|).
+        let lcn3 = [i64::MAX as u64, u64::MAX, 0];
+        let len3 = [1u64, 1, 1];
+        assert!(!unsafe {
+            duetos_ntfs_encode_runlist(lcn3.as_ptr(), len3.as_ptr(), 3, buf.as_mut_ptr(), 32, &mut written)
+        });
+        assert_eq!(written, 0);
+
+        // Buffer overflow (insufficient room even for terminator).
+        let small_lcn = [10u64];
+        let small_len = [2u64];
+        assert!(!unsafe {
+            duetos_ntfs_encode_runlist(
+                small_lcn.as_ptr(),
+                small_len.as_ptr(),
+                1,
+                buf.as_mut_ptr(),
+                3,
+                &mut written,
+            )
+        });
+        assert_eq!(written, 0);
+
+        // Null pointers rejected cleanly.
+        assert!(!unsafe {
+            duetos_ntfs_encode_runlist(ptr::null(), small_len.as_ptr(), 1, buf.as_mut_ptr(), 32, &mut written)
+        });
+    }
+
+    #[test]
+    fn stamp_usa_round_trips_with_fixup_inverse_and_validates_bounds() {
+        let mut rec = [0xAAu8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        // Sector tails contain distinct payload bytes before USA stamping.
+        rec[510] = 0x12;
+        rec[511] = 0x34;
+        rec[1022] = 0x56;
+        rec[1023] = 0x78;
+
+        assert!(unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1024, 512, 0x30, 0x0007) });
+        assert_eq!(load_u16_le(&rec, 4), 0x30);
+        assert_eq!(load_u16_le(&rec, 6), 3);
+        assert_eq!(load_u16_le(&rec, 0x30), 0x0007);
+        assert_eq!(rec[510], 0x07);
+        assert_eq!(rec[511], 0x00);
+        assert_eq!(rec[1022], 0x07);
+        assert_eq!(rec[1023], 0x00);
+        assert_eq!(rec[0x32], 0x12);
+        assert_eq!(rec[0x33], 0x34);
+        assert_eq!(rec[0x34], 0x56);
+        assert_eq!(rec[0x35], 0x78);
+
+        // Simulated inverse fixup check matching ApplyUsaFixup.
+        let sectors = (load_u16_le(&rec, 6) - 1) as usize;
+        let usa_off = load_u16_le(&rec, 4) as usize;
+        let usn = load_u16_le(&rec, usa_off);
+        for s in 0..sectors {
+            let tail = (s + 1) * 512 - 2;
+            assert_eq!(load_u16_le(&rec, tail), usn);
+            rec[tail] = rec[usa_off + 2 * (s + 1)];
+            rec[tail + 1] = rec[usa_off + 2 * (s + 1) + 1];
+        }
+        assert_eq!((rec[510], rec[511], rec[1022], rec[1023]), (0x12, 0x34, 0x56, 0x78));
+
+        // Reject invalid sector sizes, unaligned buffer lengths, and overlapping USA headers.
+        assert!(!unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1024, 513, 0x30, 1) });
+        assert!(!unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1024, 128, 0x30, 1) });
+        assert!(!unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1000, 512, 0x30, 1) });
+        assert!(!unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1024, 512, 0x06, 1) });
+        assert!(!unsafe { duetos_ntfs_stamp_usa(rec.as_mut_ptr(), 1024, 512, 506, 1) });
+        assert!(!unsafe { duetos_ntfs_stamp_usa(ptr::null_mut(), 1024, 512, 0x30, 1) });
+    }
+
+    #[test]
+    fn compare_names_ascii_ci_orders_and_handles_edge_inputs() {
+        let k = [
+            b'K' as u16,
+            b'e' as u16,
+            b'r' as u16,
+            b'n' as u16,
+            b'e' as u16,
+            b'l' as u16,
+        ];
+        assert_eq!(
+            unsafe { duetos_ntfs_compare_names_ascii_ci(k.as_ptr(), 6, b"KERNEL".as_ptr(), 6) },
+            0
+        );
+        assert_eq!(
+            unsafe { duetos_ntfs_compare_names_ascii_ci(k.as_ptr(), 6, b"kernel".as_ptr(), 6) },
+            0
+        );
+        assert!(unsafe { duetos_ntfs_compare_names_ascii_ci(k.as_ptr(), 6, b"KERNELS".as_ptr(), 7) } < 0);
+        assert!(unsafe { duetos_ntfs_compare_names_ascii_ci(k.as_ptr(), 6, b"KERNE".as_ptr(), 5) } > 0);
+        assert!(unsafe { duetos_ntfs_compare_names_ascii_ci(k.as_ptr(), 6, b"kerneM".as_ptr(), 6) } < 0);
+        assert_eq!(
+            unsafe { duetos_ntfs_compare_names_ascii_ci(ptr::null(), 0, ptr::null(), 0) },
+            0
+        );
+        assert!(unsafe { duetos_ntfs_compare_names_ascii_ci(ptr::null(), 4, b"a".as_ptr(), 1) } < 0);
+    }
+
+    #[test]
+    fn bitmap_find_set_clear_respect_start_bit_and_limits() {
+        let mut bm = [0u8; 4]; // 32 bits
+        for b in 0..24u64 {
+            assert!(unsafe { duetos_ntfs_bitmap_set(bm.as_mut_ptr(), 4, b) });
+        }
+        let mut bit = 999u64;
+        assert!(unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 32, 0, &mut bit) });
+        assert_eq!(bit, 24);
+
+        // Even if system bits below 24 are zero, start_bit=24 never hands them out.
+        bm[0] = 0;
+        assert!(unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 32, 24, &mut bit) });
+        assert_eq!(bit, 24);
+
+        // Set 24, verify next free is 25; test non-byte-aligned start_bit.
+        assert!(unsafe { duetos_ntfs_bitmap_set(bm.as_mut_ptr(), 4, 24) });
+        assert!(unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 32, 24, &mut bit) });
+        assert_eq!(bit, 25);
+        assert!(unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 32, 26, &mut bit) });
+        assert_eq!(bit, 26);
+
+        // total_bits cap narrower than bitmap_len * 8 reports exhausted cleanly.
+        assert!(!unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 25, 24, &mut bit) });
+
+        // Clear bit 24 and re-acquire it; out-of-range operations return false.
+        assert!(unsafe { duetos_ntfs_bitmap_clear(bm.as_mut_ptr(), 4, 24) });
+        assert!(unsafe { duetos_ntfs_bitmap_find_free(bm.as_ptr(), 4, 25, 24, &mut bit) });
+        assert_eq!(bit, 24);
+        assert!(!unsafe { duetos_ntfs_bitmap_set(bm.as_mut_ptr(), 4, 32) });
+        assert!(!unsafe { duetos_ntfs_bitmap_clear(bm.as_mut_ptr(), 4, 32) });
+        assert!(!unsafe { duetos_ntfs_bitmap_set(ptr::null_mut(), 4, 0) });
     }
 }

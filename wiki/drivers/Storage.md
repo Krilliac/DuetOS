@@ -172,8 +172,7 @@ reject, OOB-discard reject, hint counter advancement, flush.
 
 ## Known Limits / GAPs
 
-- **ext4 and NTFS are still read-only.** Write paths for either
-  are separate multi-slice efforts (T7-04 in the Roadmap).
+- **ext4 is read-only; foreign NTFS is read-only** (ownership-gated scoped NTFS write on DuetOS-owned volumes landed as T7-04). ext4 write remains a separate future effort.
 - **DuetFS Rust-side flush is not yet exposed.** The C ABI
   `Device` struct has `read`/`write` only; a `flush` callback is
   a follow-on (DuetFS already has a journal — the missing piece

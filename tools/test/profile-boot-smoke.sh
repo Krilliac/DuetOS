@@ -213,6 +213,14 @@ case "${PROFILE}" in
             "[pe32] Environment set/get/strings/delete PASS"
             "[pe32] COM class registry PASS"
             "[pe32] WoW64 parity PASS"
+            "[pe32_seh] imports-capture PASS"
+            "[pe32_seh] raw-raise-continue PASS"
+            "[pe32_seh] rtl-unwind PASS"
+            "[pe32_seh] seh3-scope-unwind PASS"
+            "[pe32_seh] seh4-cookies PASS"
+            "[pe32_seh] hw-pf-de PASS"
+            "[pe32_seh] RESULT PASS"
+            "[ring3-pe32-seh] PASS"
         )
         ;;
     pe-hello)
@@ -432,6 +440,11 @@ selftest_sigs=(
     "[hexdump-selftest] PASS"
     "[fs/vfs] self-test OK"
     "[fs/fat32] format-self-test OK (probe + owned + oversized append + stage-first replacement recovery)"
+    "[fs/route-ntfs-selftest] PASS"
+    "[ntfs-selftest] PASS"
+    "[sched-pi-selftest] PASS"
+    "[net/tls-selftest] PASS"
+    "[tls-socket-selftest] PASS"
 )
 
 # ----------------------------------------------------------------------

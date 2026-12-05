@@ -18,6 +18,7 @@
 //! * `duetos_tls13_parse_encrypted_extensions` — EncryptedExtensions
 //! * `duetos_tls13_parse_cert_verify` — CertificateVerify
 //! * `duetos_tls13_strip_inner_plaintext` — inner-plaintext padding strip
+//! * `duetos_tls13_parse_new_session_ticket` — NewSessionTicket
 //!
 //! The parser core uses bounds-checked slice traversal with no
 //! unchecked indexing; the `unsafe` blocks are confined to the FFI
@@ -432,9 +433,12 @@ const GROUP_X25519: u16 = 0x001D;
 const EXT_SERVER_NAME: u16 = 0;
 const EXT_SUPPORTED_GROUPS: u16 = 10;
 const EXT_RECORD_SIZE_LIMIT: u16 = 28;
+const EXT_PRE_SHARED_KEY: u16 = 41;
+const EXT_EARLY_DATA: u16 = 42;
 const EXT_SUPPORTED_VERSIONS: u16 = 43;
 const EXT_COOKIE: u16 = 44;
 const EXT_KEY_SHARE: u16 = 51;
+const MAX_NST_EXTENSIONS_LEN: u16 = 0xFFFE;
 const EE_SERVER_NAME: u32 = 1 << 0;
 const EE_SUPPORTED_GROUPS: u32 = 1 << 1;
 const EE_RECORD_SIZE_LIMIT: u32 = 1 << 2;
@@ -466,6 +470,28 @@ pub struct DuetosTls13ServerHello {
     pub is_hrr: u8,
     pub session_id_len: u8,
     pub session_id: [u8; 32],
+    pub has_cookie: u8,
+    pub cookie_len: u16,
+    pub psk_identity: u16,
+    pub cookie: *const u8,
+    pub has_psk: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Parsed TLS 1.3 NewSessionTicket body (RFC 8446 §4.6.1). `nonce` and
+/// `ticket` alias the caller's `body` buffer (`nonce` is null iff
+/// `nonce_len == 0`). Layout mirrors `DuetosTls13NewSessionTicket`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct DuetosTls13NewSessionTicket {
+    pub ticket_lifetime: u32,
+    pub ticket_age_add: u32,
+    pub nonce: *const u8,
+    pub ticket: *const u8,
+    pub max_early_data: u32,
+    pub ticket_len: u16,
+    pub nonce_len: u8,
+    pub has_early_data: u8,
 }
 
 /// Parsed TLS 1.3 Certificate message. Every pointer aliases the
@@ -515,6 +541,11 @@ impl<'a> Cursor<'a> {
     fn u24(&mut self) -> Option<usize> {
         let s = self.take(3)?;
         Some((usize::from(s[0]) << 16) | (usize::from(s[1]) << 8) | usize::from(s[2]))
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        let s = self.take(4)?;
+        Some((u32::from(s[0]) << 24) | (u32::from(s[1]) << 16) | (u32::from(s[2]) << 8) | u32::from(s[3]))
     }
 }
 
@@ -592,6 +623,7 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
     let mut saw_supported_versions = false;
     let mut saw_key_share = false;
     let mut saw_cookie = false;
+    let mut saw_pre_shared_key = false;
     let mut saw_other_ext = false;
     let ok = walk_extensions(exts, |ty, data| match ty {
         EXT_SUPPORTED_VERSIONS => {
@@ -642,6 +674,12 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
                 if cookie_len == 0 || d.remaining() != usize::from(cookie_len) {
                     return false;
                 }
+                let Some(cookie_bytes) = d.take(usize::from(cookie_len)) else {
+                    return false;
+                };
+                out.cookie = cookie_bytes.as_ptr();
+                out.cookie_len = cookie_len;
+                out.has_cookie = 1;
                 saw_cookie = true;
                 true
             } else {
@@ -649,6 +687,24 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
                 saw_other_ext = true;
                 true
             }
+        }
+        EXT_PRE_SHARED_KEY => {
+            // RFC 8446 §4.2.11: ServerHello.pre_shared_key is a 2-byte
+            // selected_identity and is forbidden in HelloRetryRequest.
+            if is_hrr {
+                return false;
+            }
+            let mut d = Cursor::new(data);
+            let Some(identity) = d.u16() else {
+                return false;
+            };
+            if d.remaining() != 0 {
+                return false;
+            }
+            out.psk_identity = identity;
+            out.has_psk = 1;
+            saw_pre_shared_key = true;
+            true
         }
         _ => {
             saw_other_ext = true;
@@ -660,8 +716,8 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
     }
 
     if saw_supported_versions {
-        // RFC 8446 §4.2: only supported_versions + key_share are allowed in
-        // a TLS 1.3 ServerHello (plus cookie in a HelloRetryRequest).
+        // RFC 8446 §4.2: only supported_versions + key_share (+ pre_shared_key)
+        // are allowed in a TLS 1.3 ServerHello (plus cookie in an HRR).
         if saw_other_ext {
             return None;
         }
@@ -674,7 +730,7 @@ fn parse_server_hello13_core(s: &[u8]) -> Option<DuetosTls13ServerHello> {
         }
     } else {
         // TLS 1.2-style hello: must not carry HRR random or TLS 1.3-only extensions.
-        if is_hrr || saw_key_share || saw_cookie {
+        if is_hrr || saw_key_share || saw_cookie || saw_pre_shared_key {
             return None;
         }
         out.selected_version = legacy_version;
@@ -923,6 +979,93 @@ pub unsafe extern "C" fn duetos_tls13_strip_inner_plaintext(
         ptr::write(out_content_type, s[idx]);
         ptr::write(out_payload_len, payload_len);
     }
+    true
+}
+
+fn parse_new_session_ticket_core(s: &[u8]) -> Option<DuetosTls13NewSessionTicket> {
+    let mut c = Cursor::new(s);
+    let ticket_lifetime = c.u32()?;
+    let ticket_age_add = c.u32()?;
+    let nonce_len = c.u8()?;
+    let nonce_slice = c.take(usize::from(nonce_len))?;
+    let ticket_len = c.u16()?;
+    if ticket_len == 0 {
+        return None;
+    }
+    let ticket_slice = c.take(usize::from(ticket_len))?;
+    let ext_len = c.u16()?;
+    if ext_len > MAX_NST_EXTENSIONS_LEN {
+        return None;
+    }
+    let exts = c.take(usize::from(ext_len))?;
+    if c.remaining() != 0 {
+        return None;
+    }
+
+    let mut max_early_data = 0u32;
+    let mut has_early_data = 0u8;
+    let ok = walk_extensions(exts, |ty, data| match ty {
+        EXT_EARLY_DATA => {
+            let mut d = Cursor::new(data);
+            let Some(sz) = d.u32() else {
+                return false;
+            };
+            if d.remaining() != 0 {
+                return false;
+            }
+            max_early_data = sz;
+            has_early_data = 1;
+            true
+        }
+        _ => true,
+    });
+    if !ok {
+        return None;
+    }
+
+    Some(DuetosTls13NewSessionTicket {
+        ticket_lifetime,
+        ticket_age_add,
+        nonce: if nonce_len == 0 {
+            ptr::null()
+        } else {
+            nonce_slice.as_ptr()
+        },
+        ticket: ticket_slice.as_ptr(),
+        max_early_data,
+        ticket_len,
+        nonce_len,
+        has_early_data,
+    })
+}
+
+/// Parse a TLS 1.3 NewSessionTicket message body (RFC 8446 §4.6.1).
+/// `nonce` and `ticket` alias the caller's `body` buffer (`nonce` is
+/// null iff `nonce_len == 0`). Rejects empty tickets, duplicate
+/// extensions, malformed `early_data`, or truncated/trailing bytes.
+///
+/// # Safety
+/// `body` readable for `len` bytes; `out` writable for a
+/// `DuetosTls13NewSessionTicket`. `*out` is written only on success.
+#[no_mangle]
+pub unsafe extern "C" fn duetos_tls13_parse_new_session_ticket(
+    body: *const u8,
+    len: u32,
+    out: *mut DuetosTls13NewSessionTicket,
+) -> bool {
+    if out.is_null() {
+        return false;
+    }
+    let body_scope = ();
+    // SAFETY: caller guarantees `body .. body + len` is readable.
+    let Some(s) = (unsafe { buf_as_slice(body, len, &body_scope) }) else {
+        return false;
+    };
+    let Some(parsed) = parse_new_session_ticket_core(s) else {
+        return false;
+    };
+    // SAFETY: `out` is non-null and writable per the FFI contract.
+    unsafe { ptr::write(out, parsed) };
     true
 }
 
@@ -1620,7 +1763,225 @@ mod tests {
         assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, key_share), 40);
         assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_key_share), 72);
         assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, session_id), 75);
-        assert_eq!(core::mem::size_of::<DuetosTls13ServerHello>(), 108);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_cookie), 107);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie_len), 108);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, psk_identity), 110);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, cookie), 112);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, has_psk), 120);
+        assert_eq!(core::mem::offset_of!(DuetosTls13ServerHello, _pad), 121);
+        assert_eq!(core::mem::size_of::<DuetosTls13ServerHello>(), 128);
+
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket_lifetime), 0);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket_age_add), 4);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, nonce), 8);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket), 16);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, max_early_data), 24);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, ticket_len), 28);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, nonce_len), 30);
+        assert_eq!(core::mem::offset_of!(DuetosTls13NewSessionTicket, has_early_data), 31);
+        assert_eq!(core::mem::size_of::<DuetosTls13NewSessionTicket>(), 32);
+    }
+
+    #[test]
+    fn sh13_hrr_cookie_and_group_exposed() {
+        let mut e = sv_ext();
+        e.extend_from_slice(&ext(51, &[0x00, 0x1D]));
+        e.extend_from_slice(&ext(44, &[0x00, 0x05, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE]));
+        let body = sh13(HRR_RANDOM, &[0x42; 32], 0x1301, &e);
+        let o = parse_sh13(&body).expect("hrr with cookie");
+        assert_eq!(o.is_hrr, 1);
+        assert_eq!(o.key_share_group, 0x001D);
+        assert_eq!(o.has_cookie, 1);
+        assert_eq!(o.cookie_len, 5);
+        assert!(!o.cookie.is_null());
+        assert_eq!(
+            unsafe { slice::from_raw_parts(o.cookie, 5) },
+            &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE]
+        );
+        assert_eq!(o.has_psk, 0);
+        assert_eq!(o.psk_identity, 0);
+
+        // Cookie-only HRR without key_share is also valid per RFC 8446 §4.1.4.
+        let mut e_cookie_only = sv_ext();
+        e_cookie_only.extend_from_slice(&ext(44, &[0x00, 0x02, 0x11, 0x22]));
+        let o2 = parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &e_cookie_only)).expect("cookie-only hrr");
+        assert_eq!(o2.is_hrr, 1);
+        assert_eq!(o2.key_share_group, 0);
+        assert_eq!(o2.has_cookie, 1);
+        assert_eq!(o2.cookie_len, 2);
+        assert_eq!(unsafe { slice::from_raw_parts(o2.cookie, 2) }, &[0x11, 0x22]);
+
+        // Normal ServerHello leaves cookie unset.
+        let norm = parse_sh13(&valid_sh13()).expect("normal sh");
+        assert_eq!(norm.has_cookie, 0);
+        assert_eq!(norm.cookie_len, 0);
+        assert!(norm.cookie.is_null());
+    }
+
+    #[test]
+    fn sh13_psk_selected_identity_and_rejects() {
+        let mut e = sv_ext();
+        e.extend_from_slice(&ks_ext());
+        e.extend_from_slice(&ext(41, &[0x00, 0x00]));
+        let o = parse_sh13(&sh13(rnd(), &[], 0x1301, &e)).expect("sh with psk identity 0");
+        assert_eq!(o.has_psk, 1);
+        assert_eq!(o.psk_identity, 0);
+        assert_eq!(o.has_key_share, 1);
+
+        let mut e2 = sv_ext();
+        e2.extend_from_slice(&ks_ext());
+        e2.extend_from_slice(&ext(41, &[0x01, 0x23]));
+        let o2 = parse_sh13(&sh13(rnd(), &[], 0x1301, &e2)).expect("sh with psk identity 0x0123");
+        assert_eq!(o2.has_psk, 1);
+        assert_eq!(o2.psk_identity, 0x0123);
+
+        // Wrong PSK extension lengths (0, 1, 3, 4) must reject.
+        for bad in [
+            &[][..],
+            &[0x00][..],
+            &[0x00, 0x00, 0x00][..],
+            &[0x00, 0x00, 0x00, 0x00][..],
+        ] {
+            let mut eb = sv_ext();
+            eb.extend_from_slice(&ks_ext());
+            eb.extend_from_slice(&ext(41, bad));
+            assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &eb)).is_none());
+        }
+
+        // Duplicate pre_shared_key must reject.
+        let mut edup = sv_ext();
+        edup.extend_from_slice(&ks_ext());
+        edup.extend_from_slice(&ext(41, &[0x00, 0x00]));
+        edup.extend_from_slice(&ext(41, &[0x00, 0x01]));
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x1301, &edup)).is_none());
+
+        // pre_shared_key in HRR must reject.
+        let mut ehrr = sv_ext();
+        ehrr.extend_from_slice(&ext(51, &[0x00, 0x1D]));
+        ehrr.extend_from_slice(&ext(41, &[0x00, 0x00]));
+        assert!(parse_sh13(&sh13(HRR_RANDOM, &[], 0x1301, &ehrr)).is_none());
+
+        // pre_shared_key in TLS 1.2 ServerHello must reject.
+        assert!(parse_sh13(&sh13(rnd(), &[], 0x009C, &ext(41, &[0x00, 0x00]))).is_none());
+    }
+
+    // -- NewSessionTicket --
+
+    fn nst_body(lifetime: u32, age_add: u32, nonce: &[u8], ticket: &[u8], exts: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&lifetime.to_be_bytes());
+        b.extend_from_slice(&age_add.to_be_bytes());
+        b.push(nonce.len() as u8);
+        b.extend_from_slice(nonce);
+        b.extend_from_slice(&(ticket.len() as u16).to_be_bytes());
+        b.extend_from_slice(ticket);
+        b.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        b.extend_from_slice(exts);
+        b
+    }
+
+    fn parse_nst(b: &[u8]) -> Option<DuetosTls13NewSessionTicket> {
+        let mut out = DuetosTls13NewSessionTicket::default();
+        let ok = unsafe { duetos_tls13_parse_new_session_ticket(b.as_ptr(), b.len() as u32, &mut out) };
+        ok.then_some(out)
+    }
+
+    #[test]
+    fn nst_valid_no_ext_and_empty_nonce_ok() {
+        let body = nst_body(7200, 0x1234_5678, &[], &[0xAA, 0xBB, 0xCC, 0xDD], &[]);
+        let o = parse_nst(&body).expect("valid nst");
+        assert_eq!(o.ticket_lifetime, 7200);
+        assert_eq!(o.ticket_age_add, 0x1234_5678);
+        assert_eq!(o.nonce_len, 0);
+        assert!(o.nonce.is_null());
+        assert_eq!(o.ticket_len, 4);
+        assert_eq!(unsafe { slice::from_raw_parts(o.ticket, 4) }, &[0xAA, 0xBB, 0xCC, 0xDD]);
+        assert_eq!(o.has_early_data, 0);
+        assert_eq!(o.max_early_data, 0);
+    }
+
+    #[test]
+    fn nst_valid_nonce_early_data_and_unknown_ext_ok() {
+        let nonce = [1u8, 2, 3, 4, 5];
+        let ticket = vec![0x77u8; 64];
+        let mut exts = ext(42, &0x0000_4000u32.to_be_bytes());
+        exts.extend_from_slice(&ext(0xF001, &[0xDE, 0xAD])); // unknown extension ignored per RFC 8446 §4.6.1
+        let body = nst_body(604_800, 0xDEAD_BEEF, &nonce, &ticket, &exts);
+        let o = parse_nst(&body).expect("valid nst with early_data");
+        assert_eq!(o.ticket_lifetime, 604_800);
+        assert_eq!(o.ticket_age_add, 0xDEAD_BEEF);
+        assert_eq!(o.nonce_len, 5);
+        assert_eq!(unsafe { slice::from_raw_parts(o.nonce, 5) }, &nonce);
+        assert_eq!(o.ticket_len, 64);
+        assert_eq!(unsafe { slice::from_raw_parts(o.ticket, 64) }, &ticket[..]);
+        assert_eq!(o.has_early_data, 1);
+        assert_eq!(o.max_early_data, 0x4000);
+    }
+
+    #[test]
+    fn nst_max_nonce_ok_and_truncated_every_prefix_rejects() {
+        let nonce = vec![0x99u8; 255];
+        let exts = ext(42, &1024u32.to_be_bytes());
+        let full = nst_body(3600, 42, &nonce, &[0x11; 16], &exts);
+        let o = parse_nst(&full).expect("255-byte nonce valid");
+        assert_eq!(o.nonce_len, 255);
+        for p in 0..full.len() {
+            assert!(parse_nst(&full[..p]).is_none(), "prefix {p} must reject");
+        }
+    }
+
+    #[test]
+    fn nst_hostile_inputs_reject_and_leave_out_untouched() {
+        // Empty ticket rejects (<1..2^16-1>).
+        assert!(parse_nst(&nst_body(100, 1, &[1], &[], &[])).is_none());
+
+        // Trailing bytes reject.
+        let mut trailing = nst_body(100, 1, &[1], &[2, 3], &[]);
+        trailing.push(0);
+        assert!(parse_nst(&trailing).is_none());
+
+        // Malformed early_data (wrong lengths 0, 3, 5) rejects.
+        for bad_ed in [&[][..], &[0, 0, 0][..], &[0, 0, 0, 0, 0][..]] {
+            assert!(parse_nst(&nst_body(100, 1, &[], &[1], &ext(42, bad_ed))).is_none());
+        }
+
+        // Duplicate early_data or duplicate unknown extension rejects.
+        let mut dup_ed = ext(42, &16u32.to_be_bytes());
+        dup_ed.extend_from_slice(&ext(42, &32u32.to_be_bytes()));
+        assert!(parse_nst(&nst_body(100, 1, &[], &[1], &dup_ed)).is_none());
+
+        let mut dup_unk = ext(0x1234, &[1]);
+        dup_unk.extend_from_slice(&ext(0x1234, &[2]));
+        assert!(parse_nst(&nst_body(100, 1, &[], &[1], &dup_unk)).is_none());
+
+        // Extension list length overflow / dangling extension header rejects.
+        let mut overflow_ext = nst_body(100, 1, &[], &[1], &[]);
+        let n = overflow_ext.len();
+        overflow_ext[n - 2] = 0xFF;
+        overflow_ext[n - 1] = 0xFF;
+        assert!(parse_nst(&overflow_ext).is_none());
+
+        assert!(parse_nst(&nst_body(100, 1, &[], &[1], &[0x00, 0x2A, 0x00])).is_none());
+
+        // Null args and out untouched on failure.
+        let valid = nst_body(100, 1, &[], &[1], &[]);
+        assert!(!unsafe { duetos_tls13_parse_new_session_ticket(valid.as_ptr(), valid.len() as u32, ptr::null_mut()) });
+        let mut out = DuetosTls13NewSessionTicket {
+            ticket_lifetime: 0x1122_3344,
+            ticket_age_add: 0x5566_7788,
+            nonce: ptr::null(),
+            ticket: ptr::null(),
+            max_early_data: 77,
+            ticket_len: 9,
+            nonce_len: 3,
+            has_early_data: 1,
+        };
+        assert!(!unsafe { duetos_tls13_parse_new_session_ticket(ptr::null(), 32, &mut out) });
+        assert!(!unsafe { duetos_tls13_parse_new_session_ticket(valid.as_ptr(), 4, &mut out) });
+        assert_eq!(out.ticket_lifetime, 0x1122_3344);
+        assert_eq!(out.ticket_age_add, 0x5566_7788);
+        assert_eq!(out.ticket_len, 9);
+        assert_eq!(out.has_early_data, 1);
     }
 
     // -- EncryptedExtensions --

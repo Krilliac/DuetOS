@@ -848,6 +848,7 @@ struct Process
         Ramfs,
         Fat32,
         DuetFs,
+        Ntfs,   // NTFS volume (RO foreign interop or ownership-gated DuetOS RW)
         RamVol, // frame-backed writable RAM volume (/run); path-addressed
         Pipe,   // cross-process pipe end (Linux pipe pool slot)
     };
@@ -870,7 +871,14 @@ struct Process
         u32 duetfs_block_handle; // valid iff kind == DuetFs
         u32 duetfs_node_id;      // valid iff kind == DuetFs
         u64 duetfs_size_bytes;   // valid iff kind == DuetFs
-        u64 cursor;              // current read position in bytes
+        // NTFS-backed handle. `ntfs_block_handle` identifies the mounted
+        // volume (`NtfsVolumeByHandle` / `NtfsVolumeByHandleMutable`);
+        // `ntfs_mft_ref` is the resolved MFT record number; `ntfs_size_bytes`
+        // tracks the logical stream size across writes and truncates.
+        u32 ntfs_block_handle; // valid iff kind == Ntfs
+        u64 ntfs_mft_ref;      // valid iff kind == Ntfs
+        u64 ntfs_size_bytes;   // valid iff kind == Ntfs
+        u64 cursor;            // current read position in bytes
         // Canary flag stamped at open / create time when the
         // resolved path matched `security::CanaryMatchesPath` or
         // `CanaryMatchesSuspiciousExtension`. Read on every

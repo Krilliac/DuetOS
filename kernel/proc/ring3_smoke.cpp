@@ -79,6 +79,7 @@
 #include "generated_pe32_miss_pe.h"
 #include "generated_pe32_rich_pe.h"
 #include "generated_pe32_window_pe.h"
+#include "generated_pe32_seh_pe.h"
 #include "generated_rsrc_pe_pe.h"
 #include "generated_bitmap_smoke_pe.h"
 #include "generated_icon_smoke_pe.h"
@@ -2315,6 +2316,7 @@ constexpr PeCompatEntry kPeCompatBattery[] = {
     PE_COMPAT("ring3-pe32-rich", kBinPe32RichBytes, Always, true),
     PE_COMPAT("ring3-pe32-miss", kBinPe32MissBytes, Always, false),
     PE_COMPAT("ring3-pe32-window", kBinPe32WindowBytes, Always, true),
+    PE_COMPAT("ring3-pe32-seh", kBinPe32SehBytes, Always, true),
     //   rsrc_pe    — the .rsrc rung: reads strings and binary resources
     //                out of its own windres-built resource section, so
     //                the walker is proven against real toolchain output

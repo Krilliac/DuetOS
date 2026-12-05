@@ -29,6 +29,13 @@ EXPORTS
     RtlUnicodeStringToAnsiString
     RtlUnwind
     RtlCaptureContext
+    KiUserExceptionDispatcher
+    RtlRaiseException
+    NtRaiseException
+    NtContinue
+    ; Alias in-module rather than `ntdll.NtContinue`: lld-link /machine:x86
+    ; prepends `_` to dotted forwarders (`_ntdll.NtContinue`).
+    ZwContinue = NtContinue
     RtlInitializeCriticalSectionAndSpinCount
     RtlInitializeCriticalSection
     RtlDeleteCriticalSection

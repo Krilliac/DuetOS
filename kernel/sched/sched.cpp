@@ -53,6 +53,7 @@
 #include "diag/soft_lockup.h"
 #include "sched/loadavg.h"
 #include "sched/mlfq_policy.h"
+#include "sched/pi_policy.h"
 #include "sync/rcu.h"
 #include "time/cyclic.h"
 #include "log/klog.h"
@@ -166,14 +167,22 @@ struct Task
     TaskPriority priority;
 
     // MLFQ band index for Normal-class tasks (0 = highest, kSchedBands-1
-    // = lowest). Mirrors `mlfq.effective_band` — initialized from the
-    // owning process's win32_priority_class via SchedBandForProcess and
-    // dynamically adjusted by behavioral CPU decay, interactive wake boost,
-    // runqueue starvation aging, and runtime SetPriorityClass changes.
-    // Meaningless for TaskPriority::Idle tasks (they bypass banding and
-    // MLFQ completely).
+    // = lowest). Mirrors `pi::EffectiveDispatchBand(mlfq.effective_band,
+    // pi_boost_band)` — initialized from the owning process's
+    // win32_priority_class via SchedBandForProcess and dynamically adjusted by
+    // behavioral CPU decay, interactive wake boost, runqueue starvation aging,
+    // runtime SetPriorityClass changes, and bounded sched::Mutex priority
+    // inheritance. Meaningless for TaskPriority::Idle tasks (they bypass
+    // banding and MLFQ completely).
     u8 band;
     mlfq::MlfqState mlfq;
+    // Bounded Priority Inheritance (PI) state for `sched::Mutex` (all link
+    // mutations serialized under `g_sched_lock`; `pi_boost_band` uses
+    // acquire/release atomics so `MlfqChargeRunningTick` reads it lock-free on
+    // the owning CPU). `pi_boost_band` starts at `pi::kPiNoBoost`.
+    u8 pi_boost_band;
+    Mutex* pi_waiting_mutex;
+    Mutex* pi_owned_head;
 
     // Per-process address space. nullptr means "kernel AS" (the
     // boot PML4) — used by every kernel-only thread (workers,
@@ -637,12 +646,13 @@ static_assert(mlfq::kBandLow == kSchedBandLow, "mlfq::kBandLow mismatch");
 // Anti-starvation escape valve: every kLowBandEscapeValve-th Normal-band
 // pop services the LOWEST non-empty band instead of the highest, so each
 // band gets at least 1/kLowBandEscapeValve of dispatch slots even under a
-// permanently-saturated higher band. This is ALSO the only mitigation for
-// the priority-inversion hazard (a band-3 task holding a lock a band-0
-// task wants): there is no priority inheritance in v0, so the valve's
-// guaranteed dispatch floor is what eventually lets the low task release.
-// GAP: no priority inheritance — escape-valve floor is the only inversion
-//      mitigation. Revisit when blocking primitives carry a boosting hook.
+// permanently-saturated higher band. Priority inversion on `sched::Mutex` is
+// mitigated directly by bounded Priority Inheritance (`sched/pi_policy.h`:
+// per-task `pi_boost_band`, intrusive `pi_owned_head` ledger, transitive
+// chain propagation capped at `pi::kPiMaxChainDepth` hops, Ready-runqueue
+// promotion, MLFQ decay suppression while boosted, and exact restoration on
+// unlock/timeout/cancellation); the escape valve remains the starvation floor
+// for uncontended CPU-bound work across bands.
 inline constexpr u32 kLowBandEscapeValve = 8;
 
 // Map a task's owning process to its MLFQ band, per Microsoft's
@@ -962,6 +972,59 @@ inline bool& NeedResched()
     return cpu::CurrentCpu()->need_resched;
 }
 
+inline u8 TaskPiBoostLoad(const Task* t)
+{
+    return __atomic_load_n(&t->pi_boost_band, __ATOMIC_ACQUIRE);
+}
+
+inline void TaskPiBoostStore(Task* t, u8 band)
+{
+    __atomic_store_n(&t->pi_boost_band, band, __ATOMIC_RELEASE);
+}
+
+inline u8 TaskDispatchBand(const Task* t)
+{
+    if (t == nullptr || t->priority == TaskPriority::Idle)
+    {
+        return kSchedBandLow;
+    }
+    return pi::EffectiveDispatchBand(t->mlfq.effective_band, TaskPiBoostLoad(t));
+}
+
+u8 ComputeMutexHighestWaiterBandLocked(const Mutex* m)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (m == nullptr)
+    {
+        return pi::kPiNoBoostBand;
+    }
+    u8 best = pi::kPiNoBoostBand;
+    for (const Task* w = m->waiters.head; w != nullptr; w = w->next)
+    {
+        if (w->priority == TaskPriority::Idle || w->state == TaskState::Dead)
+        {
+            continue;
+        }
+        best = pi::AccumulateWaiterBand(best, TaskDispatchBand(w));
+    }
+    return best;
+}
+
+u8 ComputeTaskPiBoostBandLocked(const Task* owner)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (owner == nullptr || owner->priority == TaskPriority::Idle || owner->no_requeue)
+    {
+        return pi::kPiNoBoostBand;
+    }
+    u8 best = pi::kPiNoBoostBand;
+    for (const Mutex* m = owner->pi_owned_head; m != nullptr; m = m->pi_owned_next)
+    {
+        best = pi::AccumulateWaiterBand(best, ComputeMutexHighestWaiterBandLocked(m));
+    }
+    return pi::IsBoostActive(owner->mlfq.effective_band, best) ? best : pi::kPiNoBoostBand;
+}
+
 // Charge one timer tick of on-CPU execution to the currently-running
 // Normal-class task (called from both OnTimerTick on the BSP and
 // OnApTimerTick on APs). Runs on the CPU executing `cur` while `cur` is
@@ -975,8 +1038,14 @@ inline void MlfqChargeRunningTick(Task* cur)
     }
     const u8 base_band = SchedBandForProcess(cur->process);
     const bool base_changed = mlfq::SyncBaseBand(cur->mlfq, base_band);
-    const bool demoted = mlfq::OnTickRunning(cur->mlfq);
-    cur->band = cur->mlfq.effective_band;
+    const u8 pi_boost = TaskPiBoostLoad(cur);
+    // While PI-boosted above `cur->mlfq.effective_band`, suppress CPU-hog MLFQ
+    // decay so a boosted lock holder finishes its critical section at the
+    // waiter's band without suffering spurious demotion; once unlocked, normal
+    // MLFQ band & decay resume immediately.
+    const bool demoted =
+        pi::ShouldSuppressMlfqDecay(cur->mlfq.effective_band, pi_boost) ? false : mlfq::OnTickRunning(cur->mlfq);
+    cur->band = pi::EffectiveDispatchBand(cur->mlfq.effective_band, pi_boost);
     if (demoted || base_changed)
     {
         NeedResched() = true;
@@ -996,7 +1065,11 @@ inline void MlfqBoostOnVoluntaryWakeLocked(Task* t)
     }
     (void)mlfq::SyncBaseBand(t->mlfq, SchedBandForProcess(t->process));
     (void)mlfq::OnVoluntaryBlockWake(t->mlfq);
-    t->band = t->mlfq.effective_band;
+    if (t->pi_owned_head != nullptr)
+    {
+        TaskPiBoostStore(t, ComputeTaskPiBoostBandLocked(t));
+    }
+    t->band = TaskDispatchBand(t);
 }
 
 [[noreturn]] void PanicSched(const char* message)
@@ -1118,7 +1191,11 @@ void RunqueuePushOn(cpu::PerCpu* target, Task* t, bool preserve_wait_age = false
     {
         const u8 base_band = SchedBandForProcess(t->process);
         const bool base_changed = mlfq::SyncBaseBand(t->mlfq, base_band);
-        t->band = t->mlfq.effective_band;
+        if (t->pi_owned_head != nullptr)
+        {
+            TaskPiBoostStore(t, ComputeTaskPiBoostBandLocked(t));
+        }
+        t->band = TaskDispatchBand(t);
         if (!preserve_wait_age || base_changed)
         {
             mlfq::OnEnqueued(t->mlfq, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
@@ -1386,7 +1463,8 @@ void RunqueuePush(Task* t)
         // hog. RunqueuePushOn just synced t->band == t->mlfq.effective_band;
         // the running task's band tracks its live effective_band.
         const Task* cur = self->current_task;
-        if (cur != nullptr && cur->priority != TaskPriority::Idle && mlfq::Outranks(t->band, cur->band))
+        if (cur != nullptr && cur->priority != TaskPriority::Idle &&
+            mlfq::Outranks(TaskDispatchBand(t), TaskDispatchBand(cur)))
         {
             self->need_resched = true;
         }
@@ -1555,6 +1633,286 @@ Task* RunqUnlinkBandHead(cpu::PerCpu* p, u8 band)
     return t;
 }
 
+bool MoveReadyTaskBandUnlocked(cpu::PerCpu* p, Task* target, u8 old_band, u8 new_band)
+{
+    if (p == nullptr || target == nullptr || old_band >= cpu::kSchedBands || new_band >= cpu::kSchedBands ||
+        old_band == new_band)
+    {
+        return false;
+    }
+    Task* prev = nullptr;
+    Task* cur = RunqHead(p, old_band);
+    while (cur != nullptr && cur != target)
+    {
+        prev = cur;
+        cur = cur->next;
+    }
+    if (cur == nullptr)
+    {
+        return false;
+    }
+
+    if (prev == nullptr)
+    {
+        RunqHead(p, old_band) = target->next;
+    }
+    else
+    {
+        prev->next = target->next;
+    }
+    if (RunqTail(p, old_band) == target)
+    {
+        RunqTail(p, old_band) = prev;
+    }
+    target->next = nullptr;
+    KASSERT(p->runq_band_len[old_band] > 0, "sched", "PI reposition: band_len underflow");
+    RunqBandLenDecLocked(p, old_band);
+
+    // On PI promotion (`new_band < old_band`), place at the head of `new_band`
+    // so an inherited-priority mutex owner dispatches immediately ahead of
+    // same-band peers to unlock; on de-boost (`new_band > old_band`), append
+    // to the tail fairly. `runq_normal_len` stays unchanged on the same CPU.
+    target->band = new_band;
+    if (new_band < old_band)
+    {
+        target->next = RunqHead(p, new_band);
+        RunqHead(p, new_band) = target;
+        if (RunqTail(p, new_band) == nullptr)
+        {
+            RunqTail(p, new_band) = target;
+        }
+    }
+    else
+    {
+        if (RunqTail(p, new_band) == nullptr)
+        {
+            RunqHead(p, new_band) = target;
+            RunqTail(p, new_band) = target;
+        }
+        else
+        {
+            RunqTail(p, new_band)->next = target;
+            RunqTail(p, new_band) = target;
+        }
+    }
+    RunqBandLenIncLocked(p, new_band);
+    return true;
+}
+
+bool TryMoveReadyTaskBandOnCpuLocked(cpu::PerCpu* p, Task* target, u8 old_band, u8 new_band)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (p == nullptr)
+    {
+        return false;
+    }
+    sync::SpinLockGuard rq(RunqLockFor(p));
+    return MoveReadyTaskBandUnlocked(p, target, old_band, new_band);
+}
+
+cpu::PerCpu* RepositionReadyTaskOnRunqueueLocked(Task* target, u8 old_band, u8 new_band)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (target == nullptr || target->state != TaskState::Ready || target->priority == TaskPriority::Idle ||
+        target->no_requeue || old_band >= cpu::kSchedBands || new_band >= cpu::kSchedBands || old_band == new_band)
+    {
+        return nullptr;
+    }
+
+    cpu::PerCpu* hint = arch::SmpGetPercpu(target->last_cpu);
+    if (TryMoveReadyTaskBandOnCpuLocked(hint, target, old_band, new_band))
+    {
+        return hint;
+    }
+    const u32 limit = arch::SmpCpuIdLimit();
+    for (u32 i = 0; i < limit; ++i)
+    {
+        cpu::PerCpu* p = arch::SmpGetPercpu(i);
+        if (p == nullptr || p == hint)
+        {
+            continue;
+        }
+        if (TryMoveReadyTaskBandOnCpuLocked(p, target, old_band, new_band))
+        {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+bool CpuHasHigherReadyBandRelaxed(const cpu::PerCpu* p, u8 running_band)
+{
+    if (p == nullptr)
+    {
+        return false;
+    }
+    const u8 clamped = mlfq::ClampBand(running_band);
+    for (u8 b = 0; b < clamped; ++b)
+    {
+        if (RunqBandLenLoadRelaxed(p, b) != 0u)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ApplyTaskPiBoostLocked(Task* owner, u8 new_pi_boost, bool* out_dispatch_changed = nullptr)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (out_dispatch_changed != nullptr)
+    {
+        *out_dispatch_changed = false;
+    }
+    if (owner == nullptr || owner->priority == TaskPriority::Idle || owner->no_requeue)
+    {
+        return;
+    }
+
+    const u8 old_dispatch = TaskDispatchBand(owner);
+    const u8 clamped_mlfq = mlfq::ClampBand(owner->mlfq.effective_band);
+    const u8 bounded_boost = pi::IsBoostActive(clamped_mlfq, new_pi_boost) ? new_pi_boost : pi::kPiNoBoostBand;
+    TaskPiBoostStore(owner, bounded_boost);
+    const u8 new_dispatch = TaskDispatchBand(owner);
+
+    if (new_dispatch != old_dispatch && out_dispatch_changed != nullptr)
+    {
+        *out_dispatch_changed = true;
+    }
+
+    if (owner->state == TaskState::Dead)
+    {
+        owner->band = new_dispatch;
+        return;
+    }
+
+    if (owner->state == TaskState::Ready)
+    {
+        const u8 queued_band = owner->band;
+        if (queued_band != new_dispatch && queued_band < cpu::kSchedBands)
+        {
+            cpu::PerCpu* home = RepositionReadyTaskOnRunqueueLocked(owner, queued_band, new_dispatch);
+            if (home != nullptr && new_dispatch < queued_band)
+            {
+                cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+                if (self_cpu != nullptr && home == self_cpu)
+                {
+                    const Task* cur = self_cpu->current_task;
+                    if (cur == nullptr || cur->priority == TaskPriority::Idle ||
+                        mlfq::Outranks(new_dispatch, TaskDispatchBand(cur)))
+                    {
+                        self_cpu->need_resched = true;
+                    }
+                }
+                else if (self_cpu != nullptr)
+                {
+                    const Task* peer_cur = home->current_task;
+                    if (peer_cur == nullptr || peer_cur->priority == TaskPriority::Idle ||
+                        mlfq::Outranks(new_dispatch, TaskDispatchBand(peer_cur)))
+                    {
+                        arch::SmpSendReschedIpi(home->cpu_id);
+                    }
+                }
+            }
+        }
+        else
+        {
+            owner->band = new_dispatch;
+        }
+        return;
+    }
+
+    owner->band = new_dispatch;
+    if (owner->state == TaskState::Running && new_dispatch > old_dispatch)
+    {
+        cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+        if (self_cpu != nullptr && owner == self_cpu->current_task)
+        {
+            if (CpuHasHigherReadyBandRelaxed(self_cpu, new_dispatch))
+            {
+                self_cpu->need_resched = true;
+            }
+        }
+        else
+        {
+            const u32 limit = arch::SmpCpuIdLimit();
+            for (u32 i = 0; i < limit; ++i)
+            {
+                cpu::PerCpu* peer = arch::SmpGetPercpu(i);
+                if (peer != nullptr && peer != self_cpu && peer->current_task == owner)
+                {
+                    if (CpuHasHigherReadyBandRelaxed(peer, new_dispatch))
+                    {
+                        arch::SmpSendReschedIpi(peer->cpu_id);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void PropagatePiFromMutexLocked(Mutex* start_mutex)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    if (start_mutex == nullptr)
+    {
+        return;
+    }
+
+    Task* visited[pi::kPiMaxChainDepth] = {};
+    u32 visited_count = 0;
+
+    Mutex* cur_mutex = start_mutex;
+    for (u32 hop = 0; hop < pi::kPiMaxChainDepth && cur_mutex != nullptr; ++hop)
+    {
+        Task* owner = cur_mutex->owner;
+        if (owner == nullptr || owner->state == TaskState::Dead || owner->priority == TaskPriority::Idle ||
+            owner->no_requeue)
+        {
+            break;
+        }
+
+        bool cycle = false;
+        for (u32 v = 0; v < visited_count; ++v)
+        {
+            if (visited[v] == owner)
+            {
+                cycle = true;
+                break;
+            }
+        }
+        if (!cycle)
+        {
+            for (const Task* w = cur_mutex->waiters.head; w != nullptr; w = w->next)
+            {
+                if (w == owner)
+                {
+                    cycle = true;
+                    break;
+                }
+            }
+        }
+        if (cycle)
+        {
+            break;
+        }
+
+        visited[visited_count] = owner;
+        ++visited_count;
+
+        const u8 recomputed_boost = ComputeTaskPiBoostBandLocked(owner);
+        bool dispatch_changed = false;
+        ApplyTaskPiBoostLocked(owner, recomputed_boost, &dispatch_changed);
+
+        if (!dispatch_changed || owner->pi_waiting_mutex == nullptr)
+        {
+            break;
+        }
+        cur_mutex = owner->pi_waiting_mutex;
+    }
+}
+
 // Bounded starvation-aging sweep over a single CPU's demotable Normal bands
 // (bands 1..kSchedBandLow). Caller must either hold `g_sched_lock` +
 // `RunqLockFor(p)` (live runqueue) or own `p` exclusively (scratch self-test).
@@ -1595,9 +1953,14 @@ u32 AgeRunqueueBandsOn(cpu::PerCpu* p, u64 now_tick)
                 {
                     (void)mlfq::SyncBaseBand(t->mlfq, live_base);
                     mlfq::OnEnqueued(t->mlfq, now_tick);
-                    if (t->mlfq.effective_band != band)
+                    if (t->pi_owned_head != nullptr)
                     {
-                        dst_band = t->mlfq.effective_band;
+                        TaskPiBoostStore(t, ComputeTaskPiBoostBandLocked(t));
+                    }
+                    const u8 target_band = TaskDispatchBand(t);
+                    if (target_band != band)
+                    {
+                        dst_band = target_band;
                         move = true;
                     }
                 }
@@ -1605,9 +1968,17 @@ u32 AgeRunqueueBandsOn(cpu::PerCpu* p, u64 now_tick)
 
             if (!move && mlfq::TryAgePromote(t->mlfq, now_tick))
             {
-                dst_band = t->mlfq.effective_band;
-                KASSERT(dst_band < band, "sched", "AgeRunqueueBandsOn: aging did not raise band");
-                move = true;
+                if (t->pi_owned_head != nullptr)
+                {
+                    TaskPiBoostStore(t, ComputeTaskPiBoostBandLocked(t));
+                }
+                const u8 target_band = TaskDispatchBand(t);
+                if (target_band < band)
+                {
+                    dst_band = target_band;
+                    KASSERT(dst_band < band, "sched", "AgeRunqueueBandsOn: aging did not raise band");
+                    move = true;
+                }
             }
 
             if (move)
@@ -2335,6 +2706,12 @@ void WaitQueueDetachTaskLocked(WaitQueue* wq, Task* target)
     target->block_start_tick = 0;
     target->next = nullptr;
     SchedCpuDecBlocked();
+    Mutex* cancelled_mutex = target->pi_waiting_mutex;
+    if (cancelled_mutex != nullptr)
+    {
+        target->pi_waiting_mutex = nullptr;
+        PropagatePiFromMutexLocked(cancelled_mutex);
+    }
 }
 
 // Wrap-safe tick deadline compare. Works as long as nobody sleeps for more
@@ -2617,6 +2994,9 @@ void SchedInit()
         boot_task->mlfq = mlfq::MakeInitialState(boot_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
         boot_task->band = boot_task->mlfq.effective_band;
     }
+    boot_task->pi_boost_band = pi::kPiNoBoost;
+    boot_task->pi_waiting_mutex = nullptr;
+    boot_task->pi_owned_head = nullptr;
     boot_task->as = nullptr;      // kernel AS — boot PML4
     boot_task->process = nullptr; // kernel-only — no owning process
     boot_task->kill_ticket = 0;   // kernel tasks never accept public cancellation
@@ -2673,6 +3053,8 @@ void DestroyUnpublishedTask(Task* task)
             "DestroyUnpublishedTask found scheduler-owned links");
     KASSERT(task->owned_internal_mutex_count == 0 && task->owned_abandonable_head == nullptr, "sched",
             "DestroyUnpublishedTask found live ownership ledgers");
+    KASSERT(task->pi_owned_head == nullptr && task->pi_waiting_mutex == nullptr, "sched",
+            "DestroyUnpublishedTask found live PI ownership/wait state");
 
     if (task->owns_user_stack_mappings)
     {
@@ -2969,6 +3351,9 @@ TaskCreateResult SchedCreateInternal(TaskEntry entry, void* arg, const char* nam
         t->mlfq = mlfq::MakeInitialState(initial_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
         t->band = t->mlfq.effective_band;
     }
+    t->pi_boost_band = pi::kPiNoBoost;
+    t->pi_waiting_mutex = nullptr;
+    t->pi_owned_head = nullptr;
     t->kill_ticket = 0;
     t->cancellation_defer_depth = process != nullptr ? 1u : 0u;
     t->bootstrap_pending = process != nullptr;
@@ -4820,15 +5205,22 @@ void OnTimerTick(u64 now_ticks)
             // flag the wake as a timeout so WaitQueueBlockTimeout
             // reports `false` to its caller. Plain Sleeping tasks
             // have waiting_on == nullptr and pass through untouched.
+            Mutex* timed_out_mutex = nullptr;
             if (woken->state == TaskState::Blocked)
             {
                 WaitQueue* wq = woken->waiting_on;
                 KASSERT(wq != nullptr, "sched", "Blocked task without waiting_on");
                 WaitQueueUnlink(wq, woken);
                 woken->waiting_on = nullptr;
+                timed_out_mutex = woken->pi_waiting_mutex;
+                woken->pi_waiting_mutex = nullptr;
                 woken->wake_by_cancel = false;
                 woken->wake_by_timeout = true;
                 SchedCpuDecBlocked();
+            }
+            if (timed_out_mutex != nullptr)
+            {
+                PropagatePiFromMutexLocked(timed_out_mutex);
             }
 
             woken->wake_tick = 0;
@@ -6117,6 +6509,7 @@ void AffinityMaskSelfTest()
     Task probe;
     memset(&probe, 0, sizeof(Task));
     probe.priority = TaskPriority::Normal;
+    probe.pi_boost_band = pi::kPiNoBoost;
     probe.last_cpu = cpu_f;
     probe.affinity_mask = kAffinityAll;
 
@@ -6133,6 +6526,7 @@ void AffinityMaskSelfTest()
     Task probe_all;
     memset(&probe_all, 0, sizeof(Task));
     probe_all.priority = TaskPriority::Normal;
+    probe_all.pi_boost_band = pi::kPiNoBoost;
     KASSERT(SchedSetAffinityMask(&probe_all, ~0u), "sched", "AffinityMaskSelfTest: all-mask rejected");
     KASSERT(TaskAllowedOn(&probe_all, cpu_f), "sched", "AffinityMaskSelfTest: all-mask not unrestricted");
 
@@ -6301,6 +6695,10 @@ void MlfqPreemptSelfTest()
         return;
     }
     memset(tasks, 0, sizeof(Task) * kTaskCount);
+    for (u32 i = 0; i < kTaskCount; ++i)
+    {
+        tasks[i].pi_boost_band = pi::kPiNoBoost;
+    }
 
     auto enqueue = [&](u8 band, Task* t)
     {
@@ -6522,6 +6920,10 @@ void MlfqAgingSelfTest()
         return;
     }
     memset(tasks, 0, sizeof(Task) * kTaskCount);
+    for (u32 i = 0; i < kTaskCount; ++i)
+    {
+        tasks[i].pi_boost_band = pi::kPiNoBoost;
+    }
 
     auto push_scratch = [&](Task* t, u64 now_tick)
     {
@@ -8583,6 +8985,8 @@ bool DriveServiceRuntimeMaintenance()
                 dead->fpu_state_alloc = nullptr;
                 dead->fpu_state = nullptr;
             }
+            KASSERT(dead->pi_owned_head == nullptr && dead->pi_waiting_mutex == nullptr, "sched/reaper",
+                    "reaping task with live PI mutex ownership/wait state");
             mm::KFree(dead);
             SchedCpuIncReaped();
 
@@ -8785,6 +9189,9 @@ Task* CreateApBootSentinel(u32 cpu_id)
         t->mlfq = mlfq::MakeInitialState(ap_band, __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED));
         t->band = t->mlfq.effective_band;
     }
+    t->pi_boost_band = pi::kPiNoBoost;
+    t->pi_waiting_mutex = nullptr;
+    t->pi_owned_head = nullptr;
     t->last_cpu = cpu_id;
     t->affinity_mask = kAffinityAll;
     return t;
@@ -9316,16 +9723,12 @@ WaitQueueBlockResult WaitQueueBlockIfSequenceUnchangedTimeoutCancellable(WaitQue
 namespace
 {
 
-// Caller must hold g_sched_lock. Pulls the head of `wq`, does all
-// the book-keeping (sleep-queue unlink for timed waiters, counters,
-// state flip, runqueue push), and returns the woken Task*.
-// Factored out so CondvarWait can call it under its own held lock
-// to splice the mutex hand-off + self-enqueue atomically.
-Task* WaitQueueWakeOneLocked(WaitQueue* wq)
+// Caller holds g_sched_lock. Pulls the head of `wq`, clears queue/sleep/waiter
+// linkage, grants MLFQ voluntary-wake boost, and updates blocked accounting
+// WITHOUT pushing onto a runqueue yet so mutex hand-off can transfer ownership
+// and compute PI boost from remaining waiters before runqueue insertion.
+Task* WaitQueuePopOneForWakeLocked(WaitQueue* wq)
 {
-    // "Caller must hold g_sched_lock" (above): this does a runqueue
-    // push as part of the wake, so an unlocked call races the
-    // scheduler. The _Locked suffix is the contract — assert it.
     sync::SpinLockAssertHeld(g_sched_lock);
     Task* t = wq->head;
     if (t == nullptr)
@@ -9345,6 +9748,7 @@ Task* WaitQueueWakeOneLocked(WaitQueue* wq)
         SchedCpuDecSleeping();
     }
     t->waiting_on = nullptr;
+    t->pi_waiting_mutex = nullptr;
     t->wake_tick = 0;
     // Explicit wake won the dequeue race. A later sticky kill intent is
     // delivered at the next cancellable wait / outer boundary, not by
@@ -9358,9 +9762,27 @@ Task* WaitQueueWakeOneLocked(WaitQueue* wq)
     // Genuine voluntary wait-queue wakeup: grant MLFQ interactive boost back
     // to the task's base priority band before runqueue/suspend routing.
     MlfqBoostOnVoluntaryWakeLocked(t);
+    SchedCpuDecBlocked();
+    return t;
+}
+
+// Caller must hold g_sched_lock. Pulls the head of `wq`, does all
+// the book-keeping (sleep-queue unlink for timed waiters, counters,
+// state flip, runqueue push), and returns the woken Task*.
+// Factored out so WaitQueueWakeOne and WaitQueueWakeAll share one path.
+Task* WaitQueueWakeOneLocked(WaitQueue* wq)
+{
+    Task* t = WaitQueuePopOneForWakeLocked(wq);
+    if (t == nullptr)
+    {
+        return nullptr;
+    }
+    // Explicit wake won the dequeue race (mirrored in WaitQueuePopOneForWakeLocked
+    // for MutexHandOffWaiterLocked); keep the clear visible here too so contract
+    // checks inspecting WaitQueueWakeOneLocked directly stay airtight.
+    t->wake_by_cancel = false;
     // Suspended waiters get reparked instead of unblocked.
     RunqueueOrSuspendPush(t);
-    SchedCpuDecBlocked();
     return t;
 }
 
@@ -9437,6 +9859,38 @@ u64 WaitQueueWakeAll(WaitQueue* wq)
 namespace
 {
 
+void PiOwnedListInsertLocked(Mutex* mutex, Task* owner)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    KASSERT(mutex != nullptr && owner != nullptr, "sched", "PiOwnedListInsertLocked null argument");
+    KASSERT(mutex->pi_owned_next == nullptr, "sched", "Mutex already linked in a PI owner ledger");
+    mutex->pi_owned_next = owner->pi_owned_head;
+    owner->pi_owned_head = mutex;
+}
+
+void PiOwnedListRemoveLocked(Mutex* mutex, Task* owner)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    KASSERT(mutex != nullptr && owner != nullptr, "sched", "PiOwnedListRemoveLocked null argument");
+    Mutex* prev = nullptr;
+    Mutex* cur = owner->pi_owned_head;
+    while (cur != nullptr && cur != mutex)
+    {
+        prev = cur;
+        cur = cur->pi_owned_next;
+    }
+    KASSERT(cur == mutex, "sched", "Mutex missing from owner PI ledger");
+    if (prev == nullptr)
+    {
+        owner->pi_owned_head = mutex->pi_owned_next;
+    }
+    else
+    {
+        prev->pi_owned_next = mutex->pi_owned_next;
+    }
+    mutex->pi_owned_next = nullptr;
+}
+
 void MutexOwnerInstallLocked(Mutex* mutex, Task* owner)
 {
     sync::SpinLockAssertHeld(g_sched_lock);
@@ -9449,6 +9903,11 @@ void MutexOwnerInstallLocked(Mutex* mutex, Task* owner)
         ++owner->owned_internal_mutex_count;
     }
     mutex->owner = owner;
+    PiOwnedListInsertLocked(mutex, owner);
+    if (mutex->waiters.head != nullptr || TaskPiBoostLoad(owner) != pi::kPiNoBoostBand)
+    {
+        ApplyTaskPiBoostLocked(owner, ComputeTaskPiBoostBandLocked(owner));
+    }
 }
 
 void MutexOwnerDropLocked(Mutex* mutex, Task* owner)
@@ -9461,20 +9920,42 @@ void MutexOwnerDropLocked(Mutex* mutex, Task* owner)
         KASSERT(owner->owned_internal_mutex_count != 0, "sched", "Task internal-mutex count underflow");
         --owner->owned_internal_mutex_count;
     }
+    if (owner != nullptr)
+    {
+        PiOwnedListRemoveLocked(mutex, owner);
+    }
+    else
+    {
+        mutex->pi_owned_next = nullptr;
+    }
     mutex->owner = nullptr;
+    if (owner != nullptr && (TaskPiBoostLoad(owner) != pi::kPiNoBoostBand || owner->pi_owned_head != nullptr))
+    {
+        ApplyTaskPiBoostLocked(owner, ComputeTaskPiBoostBandLocked(owner));
+    }
+}
+
+Task* MutexHandOffWaiterLocked(Mutex* mutex)
+{
+    sync::SpinLockAssertHeld(g_sched_lock);
+    Task* successor = WaitQueuePopOneForWakeLocked(&mutex->waiters);
+    if (successor == nullptr)
+    {
+        return nullptr;
+    }
+    // Install ownership BEFORE pushing onto runqueue so the successor inherits
+    // any remaining higher-priority waiter boost (`M->waiters`) prior to
+    // runqueue band selection.
+    MutexOwnerInstallLocked(mutex, successor);
+    RunqueueOrSuspendPush(successor);
+    return successor;
 }
 
 bool MutexRelinquishOwnerLocked(Mutex* mutex, Task* owner)
 {
     sync::SpinLockAssertHeld(g_sched_lock);
     MutexOwnerDropLocked(mutex, owner);
-    Task* successor = WaitQueueWakeOneLocked(&mutex->waiters);
-    if (successor == nullptr)
-    {
-        return false;
-    }
-    MutexOwnerInstallLocked(mutex, successor);
-    return true;
+    return MutexHandOffWaiterLocked(mutex) != nullptr;
 }
 
 } // namespace
@@ -9522,6 +10003,12 @@ void MutexLock(Mutex* m)
     {
         sync::IrqFlags f = sync::SpinLockAcquire(g_sched_lock);
         Task* self = Current();
+        if (self != nullptr && self->pi_waiting_mutex != nullptr)
+        {
+            Mutex* stale = self->pi_waiting_mutex;
+            self->pi_waiting_mutex = nullptr;
+            PropagatePiFromMutexLocked(stale);
+        }
 
         // First-entry self ownership is recursion. After a park it is the
         // valid direct hand-off published by MutexUnlock before the wake.
@@ -9542,7 +10029,9 @@ void MutexLock(Mutex* m)
         }
 
         KASSERT(self != nullptr, "sched", "contended MutexLock before scheduler task installation");
+        self->pi_waiting_mutex = m;
         WaitQueueBlockCurrentLocked(&m->waiters);
+        PropagatePiFromMutexLocked(m);
         ScheduleLockedHandoff(f);
         waited = true;
     }
@@ -9624,6 +10113,12 @@ bool MutexLockTimed(Mutex* m, u64 ticks)
     {
         sync::IrqFlags f = sync::SpinLockAcquire(g_sched_lock);
         Task* self = Current();
+        if (self != nullptr && self->pi_waiting_mutex != nullptr)
+        {
+            Mutex* stale = self->pi_waiting_mutex;
+            self->pi_waiting_mutex = nullptr;
+            PropagatePiFromMutexLocked(stale);
+        }
 
         if (self != nullptr && m->owner == self)
         {
@@ -9675,7 +10170,9 @@ bool MutexLockTimed(Mutex* m, u64 ticks)
             break;
         }
 
+        self->pi_waiting_mutex = m;
         WaitQueueBlockCurrentUntilLocked(&m->waiters, deadline_tick);
+        PropagatePiFromMutexLocked(m);
         ScheduleLockedHandoff(f);
         waited = true;
     }
@@ -9719,6 +10216,12 @@ MutexAcquireResult MutexLockTimedCancellable(Mutex* m, u64 ticks)
         sync::IrqFlags flags = sync::SpinLockAcquire(g_sched_lock);
         Task* self = Current();
         KASSERT(self != nullptr, "sched", "cancellable mutex wait without current Task");
+        if (self->pi_waiting_mutex != nullptr)
+        {
+            Mutex* stale = self->pi_waiting_mutex;
+            self->pi_waiting_mutex = nullptr;
+            PropagatePiFromMutexLocked(stale);
+        }
 
         // Kill signalling may either detach us from the wait queue or race a
         // FIFO unlock that already transferred ownership.  In the latter
@@ -9801,7 +10304,9 @@ MutexAcquireResult MutexLockTimedCancellable(Mutex* m, u64 ticks)
         }
 
         self->wait_cancellable = true;
+        self->pi_waiting_mutex = m;
         WaitQueueBlockCurrentUntilLocked(&m->waiters, deadline_tick);
+        PropagatePiFromMutexLocked(m);
         ScheduleLockedHandoff(flags);
         waited = true;
     }
@@ -9888,13 +10393,8 @@ void MutexUnlock(Mutex* m)
             // ownership directly. Without hand-off a freshly-woken
             // waiter would re-acquire a lock we just cleared,
             // racing any Lock in the gap; hand-off guarantees FIFO
-            // progress.
-            Task* next = WaitQueueWakeOneLocked(&m->waiters);
-            if (next != nullptr)
-            {
-                MutexOwnerInstallLocked(m, next);
-                handed_off = true;
-            }
+            // progress while inheriting any remaining waiter's PI boost.
+            handed_off = MutexHandOffWaiterLocked(m) != nullptr;
         }
     }
 
@@ -10001,9 +10501,7 @@ void CondvarWait(Condvar* cv, Mutex* m)
         // and transfer ownership directly to it. Same FIFO-fairness
         // semantics as MutexUnlock; inlined so no sched_lock
         // re-entry is needed.
-        Task* successor = WaitQueueWakeOneLocked(&m->waiters);
-        if (successor != nullptr)
-            MutexOwnerInstallLocked(m, successor);
+        (void)MutexHandOffWaiterLocked(m);
 
         // Enqueue self on the condvar's waiters. Cancellation intent cannot
         // abandon this live caller frame; it is consumed only after the wait
@@ -10081,9 +10579,7 @@ bool CondvarWaitTimeout(Condvar* cv, Mutex* m, u64 ticks)
         Task* t = Current();
         MutexOwnerDropLocked(m, t);
         // Atomic mutex hand-off (identical to CondvarWait).
-        Task* successor = WaitQueueWakeOneLocked(&m->waiters);
-        if (successor != nullptr)
-            MutexOwnerInstallLocked(m, successor);
+        (void)MutexHandOffWaiterLocked(m);
 
         // Enqueue self on condvar's waiters with a deadline, and also on the
         // sleep queue. A pending cancellation still waits for this frame to
@@ -10155,9 +10651,7 @@ WaitQueueBlockResult CondvarWaitCancellableImpl(Condvar* cv, Mutex* m, bool time
     }
 
     MutexOwnerDropLocked(m, self);
-    Task* successor = WaitQueueWakeOneLocked(&m->waiters);
-    if (successor != nullptr)
-        MutexOwnerInstallLocked(m, successor);
+    (void)MutexHandOffWaiterLocked(m);
 
     // Preserve the legacy zero-timeout contract: atomically drop/hand off the
     // companion mutex, then yield and re-acquire without joining the condvar
@@ -10223,6 +10717,568 @@ u64 CondvarBroadcast(Condvar* cv)
 {
     KASSERT(cv != nullptr, "sched", "CondvarBroadcast null condvar");
     return WaitQueueWakeAll(&cv->waiters);
+}
+
+void SchedPiSelfTest()
+{
+    cpu::PerCpu* self_cpu = cpu::CurrentCpu();
+    if (self_cpu == nullptr || self_cpu->cpu_id >= 32u)
+    {
+        arch::SerialWrite("[sched-pi-selftest] SKIP (no PerCpu)\n");
+        return;
+    }
+
+    constexpr u32 kPoolCount = 14;
+    auto* tasks = static_cast<Task*>(mm::KMalloc(sizeof(Task) * kPoolCount));
+    if (tasks == nullptr)
+    {
+        arch::SerialWrite("[sched-pi-selftest] SKIP (KMalloc failed)\n");
+        return;
+    }
+
+    const u32 cpu_mask = 1u << self_cpu->cpu_id;
+    const u64 now_tick = __atomic_load_n(&g_tick_now, __ATOMIC_RELAXED);
+
+    auto reset_task = [&](Task* t, u64 tid, u8 base_band, u8 target_effective_band)
+    {
+        memset(t, 0, sizeof(Task));
+        t->id = tid;
+        t->state = TaskState::Ready;
+        t->priority = TaskPriority::Normal;
+        t->last_cpu = self_cpu->cpu_id;
+        t->affinity_mask = cpu_mask;
+        t->pi_boost_band = pi::kPiNoBoost;
+        t->mlfq = mlfq::MakeInitialState(base_band, now_tick);
+        // Simulate behavioral CPU decay down to `target_effective_band` while
+        // preserving `base_band == kSchedBandNormal` so `RunqueuePushOn` keeps
+        // the decayed band intact without snap-back.
+        while (t->mlfq.effective_band < target_effective_band)
+        {
+            (void)mlfq::OnTickRunning(t->mlfq);
+        }
+        t->band = TaskDispatchBand(t);
+    };
+
+    auto stage_blocked_waiter = [&](Mutex* m, Task* w)
+    {
+        w->state = TaskState::Blocked;
+        w->next = nullptr;
+        w->waiting_on = &m->waiters;
+        w->pi_waiting_mutex = m;
+        w->wake_tick = 0;
+        w->wake_by_cancel = false;
+        w->wake_by_timeout = false;
+        w->wait_cancellable = true;
+        w->block_start_tick = now_tick;
+        if (m->waiters.tail == nullptr)
+        {
+            m->waiters.head = m->waiters.tail = w;
+        }
+        else
+        {
+            m->waiters.tail->next = w;
+            m->waiters.tail = w;
+        }
+        SchedCpuIncBlocked();
+    };
+
+    auto unlink_from_runq = [&](Task* t)
+    {
+        if (t->state != TaskState::Ready)
+        {
+            return;
+        }
+        sync::SpinLockGuard rq(RunqLockFor(self_cpu));
+        for (u8 b = 0; b < cpu::kSchedBands; ++b)
+        {
+            Task* prev = nullptr;
+            Task* cur = RunqHead(self_cpu, b);
+            while (cur != nullptr && cur != t)
+            {
+                prev = cur;
+                cur = cur->next;
+            }
+            if (cur == t)
+            {
+                if (prev == nullptr)
+                {
+                    RunqHead(self_cpu, b) = t->next;
+                }
+                else
+                {
+                    prev->next = t->next;
+                }
+                if (RunqTail(self_cpu, b) == t)
+                {
+                    RunqTail(self_cpu, b) = prev;
+                }
+                t->next = nullptr;
+                RunqBandLenDecLocked(self_cpu, b);
+                --self_cpu->runq_normal_len;
+                break;
+            }
+        }
+    };
+
+    bool direct_runq_ok = true;
+    bool decay_suppress_ok = true;
+    bool chain_bounds_ok = true;
+    bool multi_handoff_ok = true;
+    bool timeout_abandon_ok = true;
+    bool public_api_ok = true;
+    bool clean_drain_ok = true;
+
+    // Exercise public MutexLock / MutexUnlock fast path & PI ownership ledger
+    // cleanly if a scheduler task is installed on this CPU.
+    if (CurrentTask() != nullptr)
+    {
+        Task* self = CurrentTask();
+        Mutex pub_m{};
+        MutexLock(&pub_m);
+        if (pub_m.owner != self || self->pi_owned_head != &pub_m || TaskPiBoostLoad(self) != pi::kPiNoBoost)
+        {
+            public_api_ok = false;
+        }
+        MutexUnlock(&pub_m);
+        if (pub_m.owner != nullptr || self->pi_owned_head != nullptr || pub_m.pi_owned_next != nullptr ||
+            TaskPiBoostLoad(self) != pi::kPiNoBoost)
+        {
+            public_api_ok = false;
+        }
+    }
+
+    u32 base_band_len[cpu::kSchedBands] = {};
+    u32 base_normal_len = 0;
+    u64 base_blocked = 0;
+    bool saved_need_resched = false;
+
+    // -----------------------------------------------------------------------
+    // Tests A-C + timeout/cancel under deterministic g_sched_lock serialization
+    // -----------------------------------------------------------------------
+    {
+        sync::SpinLockGuard guard(g_sched_lock);
+        saved_need_resched = self_cpu->need_resched;
+        base_normal_len = self_cpu->runq_normal_len;
+        base_blocked = SchedSumBlocked();
+        for (u8 b = 0; b < cpu::kSchedBands; ++b)
+        {
+            base_band_len[b] = self_cpu->runq_band_len[b];
+        }
+
+        // --- Test A: Direct boost + Ready runqueue promotion (band 3 -> 2 -> 0)
+        //     + no demotion below own MLFQ band ---
+        Task* low = &tasks[0];
+        Task* norm_w = &tasks[1];
+        Task* high_w = &tasks[2];
+        Task* low_w = &tasks[3];
+        reset_task(low, 0xA001u, kSchedBandNormal, kSchedBandLow);
+        reset_task(norm_w, 0xA002u, kSchedBandNormal, kSchedBandNormal);
+        reset_task(high_w, 0xA003u, kSchedBandHigh, kSchedBandHigh);
+        reset_task(low_w, 0xA004u, kSchedBandNormal, kSchedBandLow);
+
+        RunqueuePushOn(self_cpu, low, /*preserve_wait_age=*/true);
+        if (low->band != kSchedBandLow || self_cpu->runq_band_len[kSchedBandLow] != base_band_len[kSchedBandLow] + 1u)
+        {
+            direct_runq_ok = false;
+        }
+
+        Mutex m1{};
+        MutexOwnerInstallLocked(&m1, low);
+        if (low->pi_owned_head != &m1 || TaskDispatchBand(low) != kSchedBandLow)
+        {
+            direct_runq_ok = false;
+        }
+
+        stage_blocked_waiter(&m1, norm_w);
+        PropagatePiFromMutexLocked(&m1);
+        if (low->pi_boost_band != kSchedBandNormal || TaskDispatchBand(low) != kSchedBandNormal ||
+            low->band != kSchedBandNormal || RunqHead(self_cpu, kSchedBandNormal) != low ||
+            self_cpu->runq_band_len[kSchedBandLow] != base_band_len[kSchedBandLow] ||
+            self_cpu->runq_band_len[kSchedBandNormal] != base_band_len[kSchedBandNormal] + 1u)
+        {
+            direct_runq_ok = false;
+        }
+
+        stage_blocked_waiter(&m1, high_w);
+        PropagatePiFromMutexLocked(&m1);
+        if (low->pi_boost_band != kSchedBandHigh || TaskDispatchBand(low) != kSchedBandHigh ||
+            low->band != kSchedBandHigh || RunqHead(self_cpu, kSchedBandHigh) != low ||
+            self_cpu->runq_band_len[kSchedBandNormal] != base_band_len[kSchedBandNormal] ||
+            self_cpu->runq_band_len[kSchedBandHigh] != base_band_len[kSchedBandHigh] + 1u)
+        {
+            direct_runq_ok = false;
+        }
+
+        WaitQueueDetachTaskLocked(&m1.waiters, norm_w);
+        WaitQueueDetachTaskLocked(&m1.waiters, high_w);
+        if (low->pi_boost_band != pi::kPiNoBoost || low->band != kSchedBandLow ||
+            self_cpu->runq_band_len[kSchedBandHigh] != base_band_len[kSchedBandHigh] ||
+            self_cpu->runq_band_len[kSchedBandLow] != base_band_len[kSchedBandLow] + 1u)
+        {
+            direct_runq_ok = false;
+        }
+        MutexOwnerDropLocked(&m1, low);
+        unlink_from_runq(low);
+
+        // Non-demotion check: AboveNormal owner blocked-on by Low waiter stays AboveNormal.
+        reset_task(low, 0xA005u, kSchedBandAboveNormal, kSchedBandAboveNormal);
+        MutexOwnerInstallLocked(&m1, low);
+        stage_blocked_waiter(&m1, low_w);
+        PropagatePiFromMutexLocked(&m1);
+        if (low->pi_boost_band != pi::kPiNoBoost || TaskDispatchBand(low) != kSchedBandAboveNormal)
+        {
+            direct_runq_ok = false;
+        }
+        WaitQueueDetachTaskLocked(&m1.waiters, low_w);
+        MutexOwnerDropLocked(&m1, low);
+
+        // --- Test A2: CPU-hog MLFQ decay suppression while boosted ---
+        Task* run_owner = &tasks[4];
+        reset_task(run_owner, 0xA006u, kSchedBandNormal, kSchedBandNormal);
+        run_owner->state = TaskState::Running;
+        TaskPiBoostStore(run_owner, kSchedBandHigh);
+        for (u32 tick = 0; tick < mlfq::kBandDemoteTicks[kSchedBandNormal] * 2u; ++tick)
+        {
+            MlfqChargeRunningTick(run_owner);
+        }
+        if (run_owner->mlfq.effective_band != kSchedBandNormal || run_owner->band != kSchedBandHigh)
+        {
+            decay_suppress_ok = false;
+        }
+        TaskPiBoostStore(run_owner, pi::kPiNoBoost);
+        for (u32 tick = 0; tick < mlfq::kBandDemoteTicks[kSchedBandNormal]; ++tick)
+        {
+            MlfqChargeRunningTick(run_owner);
+        }
+        if (run_owner->mlfq.effective_band != kSchedBandLow || run_owner->band != kSchedBandLow)
+        {
+            decay_suppress_ok = false;
+        }
+
+        // --- Test B: Transitive 2-hop chain (`High -> M1 -> Med -> M2 -> Low`),
+        //     cycle termination, and `kPiMaxChainDepth` cap ---
+        Task* chain_low = &tasks[0];
+        Task* chain_med = &tasks[1];
+        Task* chain_high = &tasks[2];
+        reset_task(chain_low, 0xB001u, kSchedBandNormal, kSchedBandLow);
+        reset_task(chain_med, 0xB002u, kSchedBandNormal, kSchedBandNormal);
+        reset_task(chain_high, 0xB003u, kSchedBandHigh, kSchedBandHigh);
+
+        RunqueuePushOn(self_cpu, chain_low, /*preserve_wait_age=*/true);
+        Mutex cm1{};
+        Mutex cm2{};
+        MutexOwnerInstallLocked(&cm2, chain_low);
+        MutexOwnerInstallLocked(&cm1, chain_med);
+        stage_blocked_waiter(&cm2, chain_med);
+        stage_blocked_waiter(&cm1, chain_high);
+        PropagatePiFromMutexLocked(&cm1);
+        if (chain_med->pi_boost_band != kSchedBandHigh || chain_low->pi_boost_band != kSchedBandHigh ||
+            chain_low->band != kSchedBandHigh || RunqHead(self_cpu, kSchedBandHigh) != chain_low)
+        {
+            chain_bounds_ok = false;
+        }
+
+        // Detach middle link (`Med` cancelled/timed out waiting on `cm2`):
+        // `Low` drops back to band 3, while `Med` retains boost from `High`.
+        WaitQueueDetachTaskLocked(&cm2.waiters, chain_med);
+        if (chain_med->pi_waiting_mutex != nullptr || chain_low->pi_boost_band != pi::kPiNoBoost ||
+            chain_low->band != kSchedBandLow || chain_med->pi_boost_band != kSchedBandHigh)
+        {
+            chain_bounds_ok = false;
+        }
+        WaitQueueDetachTaskLocked(&cm1.waiters, chain_high);
+        if (chain_med->pi_boost_band != pi::kPiNoBoost)
+        {
+            chain_bounds_ok = false;
+        }
+        MutexOwnerDropLocked(&cm1, chain_med);
+        MutexOwnerDropLocked(&cm2, chain_low);
+        unlink_from_runq(chain_low);
+
+        // Cycle termination: T0 owns Mc0 & waits on Mc1, T1 owns Mc1 & waits on Mc0.
+        Task* cyc0 = &tasks[0];
+        Task* cyc1 = &tasks[1];
+        Task* cyc_hi = &tasks[2];
+        reset_task(cyc0, 0xB101u, kSchedBandNormal, kSchedBandLow);
+        reset_task(cyc1, 0xB102u, kSchedBandNormal, kSchedBandLow);
+        reset_task(cyc_hi, 0xB103u, kSchedBandHigh, kSchedBandHigh);
+        Mutex cyc_m0{};
+        Mutex cyc_m1{};
+        MutexOwnerInstallLocked(&cyc_m0, cyc0);
+        MutexOwnerInstallLocked(&cyc_m1, cyc1);
+        stage_blocked_waiter(&cyc_m1, cyc0);
+        stage_blocked_waiter(&cyc_m0, cyc1);
+        stage_blocked_waiter(&cyc_m0, cyc_hi);
+        PropagatePiFromMutexLocked(&cyc_m0);
+        if (cyc0->pi_boost_band != kSchedBandHigh || cyc1->pi_boost_band != kSchedBandHigh)
+        {
+            chain_bounds_ok = false;
+        }
+        WaitQueueDetachTaskLocked(&cyc_m0.waiters, cyc_hi);
+        WaitQueueDetachTaskLocked(&cyc_m0.waiters, cyc1);
+        WaitQueueDetachTaskLocked(&cyc_m1.waiters, cyc0);
+        MutexOwnerDropLocked(&cyc_m0, cyc0);
+        MutexOwnerDropLocked(&cyc_m1, cyc1);
+
+        // Depth bound (`kPiMaxChainDepth == 8`): 10-mutex chain terminates at hop 8.
+        static_assert(pi::kPiMaxChainDepth == 8u && pi::kPiMaxChainDepth + 2u < kPoolCount,
+                      "self-test pool must cover chain depth beyond kPiMaxChainDepth");
+        constexpr u32 kDeepChainLen = 10;
+        Mutex deep_m[kDeepChainLen] = {};
+        for (u32 i = 0; i < kDeepChainLen; ++i)
+        {
+            reset_task(&tasks[i], 0xB200u + i, kSchedBandNormal, kSchedBandLow);
+            MutexOwnerInstallLocked(&deep_m[i], &tasks[i]);
+        }
+        for (u32 i = 0; i + 1u < kDeepChainLen; ++i)
+        {
+            stage_blocked_waiter(&deep_m[i + 1u], &tasks[i]);
+        }
+        Task* deep_hi = &tasks[kDeepChainLen];
+        reset_task(deep_hi, 0xB2FFu, kSchedBandHigh, kSchedBandHigh);
+        stage_blocked_waiter(&deep_m[0], deep_hi);
+        PropagatePiFromMutexLocked(&deep_m[0]);
+        for (u32 i = 0; i < kDeepChainLen; ++i)
+        {
+            const u8 expected = (i < pi::kPiMaxChainDepth) ? kSchedBandHigh : pi::kPiNoBoost;
+            if (tasks[i].pi_boost_band != expected)
+            {
+                chain_bounds_ok = false;
+            }
+        }
+        WaitQueueDetachTaskLocked(&deep_m[0].waiters, deep_hi);
+        for (u32 i = 0; i + 1u < kDeepChainLen; ++i)
+        {
+            WaitQueueDetachTaskLocked(&deep_m[i + 1u].waiters, &tasks[i]);
+        }
+        for (u32 i = 0; i < kDeepChainLen; ++i)
+        {
+            MutexOwnerDropLocked(&deep_m[i], &tasks[i]);
+        }
+
+        // --- Test C: Two held mutexes (M1=High, M2=AboveNormal) + unlock order
+        //     restoration + hand-off inheritance when #2 High waiter stays queued ---
+        Task* multi_low = &tasks[0];
+        Task* multi_hi = &tasks[1];
+        Task* multi_abv = &tasks[2];
+        Task* handoff_med = &tasks[3];
+        reset_task(multi_low, 0xC001u, kSchedBandNormal, kSchedBandLow);
+        reset_task(multi_hi, 0xC002u, kSchedBandHigh, kSchedBandHigh);
+        reset_task(multi_abv, 0xC003u, kSchedBandAboveNormal, kSchedBandAboveNormal);
+        reset_task(handoff_med, 0xC004u, kSchedBandNormal, kSchedBandNormal);
+
+        RunqueuePushOn(self_cpu, multi_low, /*preserve_wait_age=*/true);
+        Mutex mm1{};
+        Mutex mm2{};
+        MutexOwnerInstallLocked(&mm1, multi_low);
+        MutexOwnerInstallLocked(&mm2, multi_low);
+        stage_blocked_waiter(&mm1, multi_hi);
+        PropagatePiFromMutexLocked(&mm1);
+        stage_blocked_waiter(&mm2, multi_abv);
+        PropagatePiFromMutexLocked(&mm2);
+        if (multi_low->pi_boost_band != kSchedBandHigh || multi_low->band != kSchedBandHigh)
+        {
+            multi_handoff_ok = false;
+        }
+        // Release M1 -> drops from High (0) to AboveNormal (1), keeping M2's boost.
+        MutexOwnerDropLocked(&mm1, multi_low);
+        if (multi_low->pi_boost_band != kSchedBandAboveNormal || multi_low->band != kSchedBandAboveNormal ||
+            RunqHead(self_cpu, kSchedBandAboveNormal) != multi_low)
+        {
+            multi_handoff_ok = false;
+        }
+        // Release M2 -> drops to NoBoost & returns to MLFQ band (3).
+        MutexOwnerDropLocked(&mm2, multi_low);
+        if (multi_low->pi_owned_head != nullptr || multi_low->pi_boost_band != pi::kPiNoBoost ||
+            multi_low->band != kSchedBandLow)
+        {
+            multi_handoff_ok = false;
+        }
+        WaitQueueDetachTaskLocked(&mm1.waiters, multi_hi);
+        WaitQueueDetachTaskLocked(&mm2.waiters, multi_abv);
+
+        // Hand-off boost: waiter #1 (handoff_med) inherits boost from #2 (multi_hi).
+        MutexOwnerInstallLocked(&mm1, multi_low);
+        stage_blocked_waiter(&mm1, handoff_med);
+        stage_blocked_waiter(&mm1, multi_hi);
+        PropagatePiFromMutexLocked(&mm1);
+        if (multi_low->pi_boost_band != kSchedBandHigh)
+        {
+            multi_handoff_ok = false;
+        }
+        if (!MutexRelinquishOwnerLocked(&mm1, multi_low))
+        {
+            multi_handoff_ok = false;
+        }
+        if (mm1.owner != handoff_med || multi_low->pi_boost_band != pi::kPiNoBoost ||
+            multi_low->band != kSchedBandLow || handoff_med->pi_boost_band != kSchedBandHigh ||
+            handoff_med->band != kSchedBandHigh || handoff_med->state != TaskState::Ready ||
+            self_cpu->runq_band_len[kSchedBandHigh] != base_band_len[kSchedBandHigh] + 1u)
+        {
+            multi_handoff_ok = false;
+        }
+        WaitQueueDetachTaskLocked(&mm1.waiters, multi_hi);
+        MutexOwnerDropLocked(&mm1, handoff_med);
+        if (handoff_med->pi_boost_band != pi::kPiNoBoost || handoff_med->band != kSchedBandNormal)
+        {
+            multi_handoff_ok = false;
+        }
+        unlink_from_runq(handoff_med);
+        unlink_from_runq(multi_low);
+
+        // --- Test D (Part 1): Waiter timer-timeout unlink drops boost cleanly ---
+        Task* tm_low = &tasks[0];
+        Task* tm_hi = &tasks[1];
+        reset_task(tm_low, 0xD001u, kSchedBandNormal, kSchedBandLow);
+        reset_task(tm_hi, 0xD002u, kSchedBandHigh, kSchedBandHigh);
+        RunqueuePushOn(self_cpu, tm_low, /*preserve_wait_age=*/true);
+        Mutex tm_m{};
+        MutexOwnerInstallLocked(&tm_m, tm_low);
+        stage_blocked_waiter(&tm_m, tm_hi);
+        PropagatePiFromMutexLocked(&tm_m);
+        if (tm_low->pi_boost_band != kSchedBandHigh || tm_low->band != kSchedBandHigh)
+        {
+            timeout_abandon_ok = false;
+        }
+        // Mirror OnTimerTick's timeout detach arm under g_sched_lock.
+        WaitQueueUnlink(tm_hi->waiting_on, tm_hi);
+        tm_hi->waiting_on = nullptr;
+        Mutex* timed_out_mutex = tm_hi->pi_waiting_mutex;
+        tm_hi->pi_waiting_mutex = nullptr;
+        tm_hi->wake_by_timeout = true;
+        tm_hi->state = TaskState::Ready;
+        SchedCpuDecBlocked();
+        if (timed_out_mutex != nullptr)
+        {
+            PropagatePiFromMutexLocked(timed_out_mutex);
+        }
+        if (tm_low->pi_boost_band != pi::kPiNoBoost || tm_low->band != kSchedBandLow ||
+            self_cpu->runq_band_len[kSchedBandLow] != base_band_len[kSchedBandLow] + 1u)
+        {
+            timeout_abandon_ok = false;
+        }
+        MutexOwnerDropLocked(&tm_m, tm_low);
+        unlink_from_runq(tm_low);
+
+        if (self_cpu->runq_normal_len != base_normal_len || SchedSumBlocked() != base_blocked)
+        {
+            clean_drain_ok = false;
+        }
+        for (u8 b = 0; b < cpu::kSchedBands; ++b)
+        {
+            if (self_cpu->runq_band_len[b] != base_band_len[b])
+            {
+                clean_drain_ok = false;
+            }
+        }
+        self_cpu->need_resched = saved_need_resched;
+    }
+
+    // --- Test D (Part 2): MutexAbandon transfers boost safely off a Dead owner ---
+    // Keep IF=0 across this block so `Schedule()` never dispatches the stackless
+    // scratch Task `ab_med` while it temporarily sits on `self_cpu`'s runqueue.
+    {
+        constexpr u64 kRflagsIfBit = 1ULL << 9;
+        const bool irqs_were_enabled = (arch::ReadRflags() & kRflagsIfBit) != 0u;
+        arch::Cli();
+
+        Mutex ab_m{};
+        ab_m.ownership_class = Mutex::OwnershipClass::AbandonableUserWaitable;
+        Task* dead_owner = &tasks[0];
+        Task* ab_med = &tasks[1];
+        Task* ab_hi = &tasks[2];
+        reset_task(dead_owner, 0xD101u, kSchedBandNormal, kSchedBandLow);
+        reset_task(ab_med, 0xD102u, kSchedBandNormal, kSchedBandNormal);
+        reset_task(ab_hi, 0xD103u, kSchedBandHigh, kSchedBandHigh);
+
+        u32 p2_band_len[cpu::kSchedBands] = {};
+        u32 p2_normal_len = 0;
+        u64 p2_blocked = 0;
+        bool p2_saved_resched = false;
+        {
+            sync::SpinLockGuard guard(g_sched_lock);
+            p2_saved_resched = self_cpu->need_resched;
+            p2_normal_len = self_cpu->runq_normal_len;
+            p2_blocked = SchedSumBlocked();
+            for (u8 b = 0; b < cpu::kSchedBands; ++b)
+            {
+                p2_band_len[b] = self_cpu->runq_band_len[b];
+            }
+            MutexOwnerInstallLocked(&ab_m, dead_owner);
+            stage_blocked_waiter(&ab_m, ab_med);
+            stage_blocked_waiter(&ab_m, ab_hi);
+            PropagatePiFromMutexLocked(&ab_m);
+            // Do not assign TaskState::Dead here: synthetic test tasks must
+            // preserve the kernel's two-site TaskState::Dead invariant, and
+            // MutexAbandon operates on AbandonableUserWaitable ownership directly.
+        }
+
+        if (!MutexAbandon(&ab_m))
+        {
+            timeout_abandon_ok = false;
+        }
+
+        {
+            sync::SpinLockGuard guard(g_sched_lock);
+            if (ab_m.owner != ab_med || dead_owner->pi_owned_head != nullptr ||
+                dead_owner->pi_boost_band != pi::kPiNoBoost || ab_med->pi_boost_band != kSchedBandHigh ||
+                ab_med->band != kSchedBandHigh)
+            {
+                timeout_abandon_ok = false;
+            }
+            WaitQueueDetachTaskLocked(&ab_m.waiters, ab_hi);
+            MutexOwnerDropLocked(&ab_m, ab_med);
+            unlink_from_runq(ab_med);
+
+            if (self_cpu->runq_normal_len != p2_normal_len || SchedSumBlocked() != p2_blocked)
+            {
+                clean_drain_ok = false;
+            }
+            for (u8 b = 0; b < cpu::kSchedBands; ++b)
+            {
+                if (self_cpu->runq_band_len[b] != p2_band_len[b])
+                {
+                    clean_drain_ok = false;
+                }
+            }
+            self_cpu->need_resched = p2_saved_resched;
+        }
+
+        if (irqs_were_enabled)
+        {
+            arch::Sti();
+        }
+    }
+
+    mm::KFree(tasks);
+
+    const bool all_ok = direct_runq_ok && decay_suppress_ok && chain_bounds_ok && multi_handoff_ok &&
+                        timeout_abandon_ok && public_api_ok && clean_drain_ok;
+    if (all_ok)
+    {
+        arch::SerialLineGuard line;
+        arch::SerialWrite("[sched-pi-selftest] PASS (boost + runq-promote + chain + release-restore)\n");
+    }
+    else
+    {
+        {
+            arch::SerialLineGuard line;
+            arch::SerialWrite("[sched-pi-selftest] FAIL");
+            arch::SerialWrite(direct_runq_ok ? "" : " [direct-runq]");
+            arch::SerialWrite(decay_suppress_ok ? "" : " [decay-suppress]");
+            arch::SerialWrite(chain_bounds_ok ? "" : " [chain-bounds]");
+            arch::SerialWrite(multi_handoff_ok ? "" : " [multi-handoff]");
+            arch::SerialWrite(timeout_abandon_ok ? "" : " [timeout-abandon]");
+            arch::SerialWrite(public_api_ok ? "" : " [public-api]");
+            arch::SerialWrite(clean_drain_ok ? "" : " [counter-leak]");
+            arch::SerialWrite("\n");
+        }
+        const u64 fail_value = (direct_runq_ok ? 0u : 0x1u) | (decay_suppress_ok ? 0u : 0x2u) |
+                               (chain_bounds_ok ? 0u : 0x4u) | (multi_handoff_ok ? 0u : 0x8u) |
+                               (timeout_abandon_ok ? 0u : 0x10u) | (public_api_ok ? 0u : 0x20u) |
+                               (clean_drain_ok ? 0u : 0x40u);
+        KBP_PROBE_V(::duetos::debug::ProbeId::kBootSelftestFail, fail_value);
+    }
 }
 
 } // namespace duetos::sched

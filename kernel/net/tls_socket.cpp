@@ -28,6 +28,7 @@
 #include "net/socket.h"
 #include "sync/lockdep.h"
 #include "sync/spinlock.h"
+#include "time/tick.h"
 #include "util/random.h"
 
 namespace duetos::net::tls
@@ -41,6 +42,150 @@ constinit sync::SpinLock g_cert_verify_lock = {
     .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
 CertVerifyFn g_cert_verify_fn = nullptr;
 void* g_cert_verify_ctx = nullptr;
+
+// Bounded hostname-keyed TLS 1.3 session resumption ticket cache.
+constexpr u32 kTicketCacheSlots = 8;
+constexpr u32 kTicketCacheHostMax = sizeof(TlsSocketState{}.hostname);
+constexpr u64 kTls13MsPerTick = 10u; // 100 Hz kernel tick -> 10 ms/tick (host_shim has TickCount() only)
+
+struct TicketCacheEntry
+{
+    bool occupied;
+    u64 last_used_seq;
+    char hostname[kTicketCacheHostMax];
+    u32 hostname_len;
+    Tls13ResumptionTicket ticket;
+};
+
+constinit sync::SpinLock g_ticket_cache_lock = {
+    .next_ticket = 0, .now_serving = 0, .owner_cpu = 0xFFFFFFFFu, .class_id = sync::kLockClassUnclassified};
+TicketCacheEntry g_ticket_cache[kTicketCacheSlots]{};
+u64 g_ticket_cache_seq = 0;
+
+void WipeCacheEntry(TicketCacheEntry* e)
+{
+    e->occupied = false;
+    e->last_used_seq = 0;
+    crypto::VolatileZero(e->hostname, sizeof(e->hostname));
+    e->hostname_len = 0;
+    Tls13ResumptionTicketWipe(&e->ticket);
+}
+
+char AsciiLower(char c)
+{
+    if (c >= 'A' && c <= 'Z')
+        return static_cast<char>(c - 'A' + 'a');
+    return c;
+}
+
+bool HostnameEqualsNoCase(const char* a, u32 a_len, const char* b, u32 b_len)
+{
+    if (a_len != b_len)
+        return false;
+    for (u32 i = 0; i < a_len; ++i)
+    {
+        if (AsciiLower(a[i]) != AsciiLower(b[i]))
+            return false;
+    }
+    return true;
+}
+
+u32 BoundedHostLen(const char* host)
+{
+    if (host == nullptr)
+        return 0;
+    u32 n = 0;
+    while (n < kTicketCacheHostMax && host[n] != '\0')
+        ++n;
+    if (n == 0 || n >= kTicketCacheHostMax)
+        return 0;
+    return n;
+}
+
+bool TicketCacheLookup(const char* host, u64 now_tick, Tls13ResumptionTicket* out_ticket, u32* out_age_ms)
+{
+    const u32 host_len = BoundedHostLen(host);
+    if (host_len == 0 || out_ticket == nullptr || out_age_ms == nullptr)
+        return false;
+    sync::SpinLockGuard guard(g_ticket_cache_lock);
+    for (u32 i = 0; i < kTicketCacheSlots; ++i)
+    {
+        TicketCacheEntry* const e = &g_ticket_cache[i];
+        if (!e->occupied || !HostnameEqualsNoCase(e->hostname, e->hostname_len, host, host_len))
+            continue;
+        if (!e->ticket.valid || e->ticket.ticket_lifetime_sec == 0 || e->ticket.ticket_len == 0 ||
+            e->ticket.ticket_len > kTls13MaxTicketBytes)
+        {
+            WipeCacheEntry(e);
+            return false;
+        }
+        const u64 elapsed_ticks = (now_tick >= e->ticket.received_tick) ? (now_tick - e->ticket.received_tick) : 0u;
+        const u64 max_age_ms = static_cast<u64>(e->ticket.ticket_lifetime_sec) * 1000ull;
+        if (elapsed_ticks > (max_age_ms / kTls13MsPerTick) || (elapsed_ticks * kTls13MsPerTick) >= max_age_ms)
+        {
+            WipeCacheEntry(e);
+            return false;
+        }
+        *out_ticket = e->ticket;
+        *out_age_ms = static_cast<u32>(elapsed_ticks * kTls13MsPerTick);
+        e->last_used_seq = ++g_ticket_cache_seq;
+        return true;
+    }
+    return false;
+}
+
+void TicketCacheStore(const char* host, const Tls13ResumptionTicket* t)
+{
+    const u32 host_len = BoundedHostLen(host);
+    if (host_len == 0 || t == nullptr || !t->valid || t->ticket_lifetime_sec == 0 || t->ticket_len == 0 ||
+        t->ticket_len > kTls13MaxTicketBytes)
+        return;
+    sync::SpinLockGuard guard(g_ticket_cache_lock);
+    u32 target = kTicketCacheSlots;
+    u32 lru_slot = 0;
+    u64 lru_seq = ~static_cast<u64>(0);
+    for (u32 i = 0; i < kTicketCacheSlots; ++i)
+    {
+        TicketCacheEntry* const e = &g_ticket_cache[i];
+        if (e->occupied && HostnameEqualsNoCase(e->hostname, e->hostname_len, host, host_len))
+        {
+            target = i;
+            break;
+        }
+        if (!e->occupied && target == kTicketCacheSlots)
+            target = i;
+        if (e->occupied && e->last_used_seq < lru_seq)
+        {
+            lru_seq = e->last_used_seq;
+            lru_slot = i;
+        }
+    }
+    if (target == kTicketCacheSlots)
+        target = lru_slot;
+    TicketCacheEntry* const dst = &g_ticket_cache[target];
+    WipeCacheEntry(dst);
+    for (u32 i = 0; i < host_len; ++i)
+        dst->hostname[i] = AsciiLower(host[i]);
+    dst->hostname[host_len] = '\0';
+    dst->hostname_len = host_len;
+    dst->ticket = *t;
+    dst->last_used_seq = ++g_ticket_cache_seq;
+    dst->occupied = true;
+}
+
+void TicketCacheEvict(const char* host)
+{
+    const u32 host_len = BoundedHostLen(host);
+    if (host_len == 0)
+        return;
+    sync::SpinLockGuard guard(g_ticket_cache_lock);
+    for (u32 i = 0; i < kTicketCacheSlots; ++i)
+    {
+        if (g_ticket_cache[i].occupied &&
+            HostnameEqualsNoCase(g_ticket_cache[i].hostname, g_ticket_cache[i].hostname_len, host, host_len))
+            WipeCacheEntry(&g_ticket_cache[i]);
+    }
+}
 
 // Largest TLS record / flight we buffer in one read pass. A server's
 // first flight (ServerHello + Certificate + ServerHelloDone) with a
@@ -270,7 +415,7 @@ struct HandshakeScratch
 {
     Tls13Client c13;
     u8 in[kTls13RecordMax];
-    u8 sh_reasm[1024];
+    u8 sh_reasm[1536];
     u8 out[kRecordBufBytes];
 };
 
@@ -307,9 +452,17 @@ void TlsSocketClose(TlsSocketState* s)
     s->conn.err = "closed by TlsSocketClose";
     s->version = 0;
     // Scrub every traffic secret / key — TLS 1.2 (master secret, write
-    // keys, IV salts) and TLS 1.3 (traffic secrets, keys, IVs).
+    // keys, IV salts) and TLS 1.3 (traffic secrets, keys, IVs, resumption).
     ConnectionWipeSecrets(&s->conn);
     Tls13SessionWipe(&s->t13);
+}
+
+void TlsSocketClearSessionCache()
+{
+    sync::SpinLockGuard guard(g_ticket_cache_lock);
+    for (u32 i = 0; i < kTicketCacheSlots; ++i)
+        WipeCacheEntry(&g_ticket_cache[i]);
+    g_ticket_cache_seq = 0;
 }
 
 bool TlsSocketHandshake(TlsSocketState* s, const TlsTransport& transport, const char* hostname,
@@ -381,12 +534,32 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
     u8* const out = scratch->out;
     u8* const in = scratch->in;
 
-    // 1. ClientHello offering TLS 1.3 + TLS 1.2 (SNI = hostname). The same
-    //    handshake message seeds BOTH state machines' transcripts, so
-    //    whichever one the server picks hashes the exact bytes on the wire.
+    // 1. ClientHello offering TLS 1.3 + TLS 1.2 (SNI = hostname) plus an
+    //    optional cached resumption PSK when `hostname` matches a stored ticket.
+    //    The same handshake message seeds BOTH state machines' transcripts.
     HandshakeVerifyCtx verify_ctx{false, false};
-    const u32 ch_msg_len = Tls13ClientStart(c13, client_random, session_id, kTls13MaxSessionIdBytes, x25519_private,
-                                            s->hostname, VerifyCertificateChain13, &verify_ctx, in, kRecordBufBytes);
+    Tls13ResumptionTicket cached_ticket{};
+    crypto::ScopeWipe wipe_cached_ticket{&cached_ticket, sizeof(cached_ticket)};
+    u32 cached_age_ms = 0;
+    const bool offered_psk =
+        (s->hostname[0] != '\0') && TicketCacheLookup(s->hostname, time::TickCount(), &cached_ticket, &cached_age_ms);
+    bool evict_offered_ticket = offered_psk;
+    struct TicketRejectGuard
+    {
+        const char* host;
+        bool* evict;
+        ~TicketRejectGuard()
+        {
+            if (*evict)
+                TicketCacheEvict(host);
+        }
+    } ticket_reject_guard{s->hostname, &evict_offered_ticket};
+
+    const u32 ch_msg_len =
+        Tls13ClientStartWithPsk(c13, client_random, session_id, kTls13MaxSessionIdBytes, x25519_private, s->hostname,
+                                offered_psk ? &cached_ticket : nullptr, cached_age_ms, VerifyCertificateChain13,
+                                &verify_ctx, in, kRecordBufBytes);
+    crypto::VolatileZero(&cached_ticket, sizeof(cached_ticket));
     if (ch_msg_len == 0)
     {
         KLOG_WARN("net/tls-sock", "handshake: ClientHello build failed");
@@ -491,15 +664,10 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
             KLOG_WARN("net/tls-sock", "handshake: malformed ServerHello");
             return HandshakeFail(s, "malformed ServerHello");
         }
-        if (sh.is_hrr)
-        {
-            KLOG_WARN("net/tls-sock", "handshake: HelloRetryRequest unsupported");
-            return HandshakeFail(s, "HelloRetryRequest unsupported");
-        }
         if (sh.selected_version == kVersionTls13)
         {
-            // RFC 8446 §5.1: ServerHello precedes a key change and MUST align
-            // with a record boundary (no trailing bytes in the final record).
+            // RFC 8446 §5.1: ServerHello / HelloRetryRequest precedes a key
+            // change / retry flight and MUST align with a record boundary.
             if (sh_reasm_len != sh_msg_len)
                 return HandshakeFail(s, "ServerHello record carries trailing data");
             if (fragmented_sh)
@@ -510,6 +678,11 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
                 initial_in_len = wrapped;
             }
             is_tls13 = true;
+        }
+        else if (sh.is_hrr)
+        {
+            KLOG_WARN("net/tls-sock", "handshake: HelloRetryRequest without TLS 1.3 supported_versions");
+            return HandshakeFail(s, "invalid HelloRetryRequest");
         }
         else if (Tls13HasDowngradeSentinel(sh.random))
         {
@@ -540,13 +713,19 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
             }
             if (wrote > 0)
             {
-                // Defense-in-depth: never transmit our Finished unless the
-                // certificate verifier ran and accepted this exact chain.
-                if (!verify_ctx.ran || !verify_ctx.accepted)
+                if (r == Tls13Result::Established && !c13->psk_accepted)
                 {
-                    KLOG_WARN("net/tls-sock",
-                              "handshake: refusing to send Finished without accepted cert verification");
-                    return HandshakeFail(s, "certificate not verified");
+                    // Defense-in-depth: never transmit our Finished on a full
+                    // 1-RTT handshake unless the certificate verifier ran and
+                    // accepted this exact chain. (On NeedMore, `out` holds
+                    // ClientHello2 after HelloRetryRequest; on PSK resumption
+                    // RFC 8446 §4.4 omits Certificate/CertificateVerify.)
+                    if (!verify_ctx.ran || !verify_ctx.accepted)
+                    {
+                        KLOG_WARN("net/tls-sock",
+                                  "handshake: refusing to send Finished without accepted cert verification");
+                        return HandshakeFail(s, "certificate not verified");
+                    }
                 }
                 if (transport.write(transport.ctx, out, wrote) != static_cast<i64>(wrote))
                 {
@@ -569,6 +748,8 @@ bool TlsSocketHandshakeWithKeys(TlsSocketState* s, const TlsTransport& transport
         }
         if (!established || !c13->session.active)
             return HandshakeFail(s, "TLS 1.3 handshake did not complete");
+        if (c13->psk_accepted)
+            evict_offered_ticket = false;
         s->t13 = c13->session;
         // The TLS 1.2 half of the connection is dead weight now: scrub it,
         // but flag Established so `ConnectionIsEstablished(&s->conn)` holds.
@@ -748,9 +929,10 @@ u32 TakePending13(TlsSocketState* s, u8* buf, u32 cap)
 }
 
 // Handle the post-handshake handshake messages inside one decrypted
-// handshake-type record (RFC 8446 §4.6). NewSessionTicket is ignored (no
-// resumption); KeyUpdate rotates the receive keys and, when the peer asks,
-// ours too. Anything else is a protocol error. Returns false on error.
+// handshake-type record (RFC 8446 §4.6). NewSessionTicket derives a PSK
+// and stores it in the bounded hostname-keyed ticket cache; KeyUpdate rotates
+// the receive keys and, when the peer asks, ours too. Anything else is a
+// protocol error. Returns false on error.
 bool HandlePostHandshake13(TlsSocketState* s, const u8* msgs, u32 len)
 {
     // RFC 8446 §5.1: zero-length Handshake fragments MUST NOT be sent.
@@ -769,7 +951,16 @@ bool HandlePostHandshake13(TlsSocketState* s, const u8* msgs, u32 len)
         const u8* body = msgs + off + 4;
         off += 4 + body_len;
         if (type == kHandshakeNewSessionTicket)
+        {
+            Tls13ResumptionTicket ticket{};
+            crypto::ScopeWipe wipe_ticket{&ticket, sizeof(ticket)};
+            if (!Tls13ProcessNewSessionTicket(s->t13.resumption_master_secret, body, body_len, time::TickCount(),
+                                              &ticket))
+                return false;
+            if (ticket.valid && s->hostname[0] != '\0')
+                TicketCacheStore(s->hostname, &ticket);
             continue;
+        }
         if (type != kHandshakeKeyUpdate || body_len != 1 || body[0] > 1)
             return false;
         // RFC 8446 §5.1: KeyUpdate precedes a key change and MUST align with
@@ -1597,6 +1788,583 @@ bool ChainParserSelfCheck(const char** out_fail_label)
     return true;
 }
 
+// Compact TLS 1.3 loopback server for TlsSocketSelfTest (exercises HRR +
+// cookie, Certificate/CertificateVerify with P-256 ECDSA, NewSessionTicket
+// cache population inside TlsSocketRecv, and cached PSK resumption).
+struct Loopback13Server
+{
+    u8 rx[2048];
+    u32 rx_len;
+    u8 tx[4096];
+    u32 tx_len;
+    u32 tx_off;
+
+    Transcript transcript;
+    Tls13KeySchedule ks;
+    Tls13TrafficKeys hs_write;
+    Tls13TrafficKeys hs_read;
+    Tls13TrafficKeys app_write;
+    Tls13TrafficKeys app_read;
+    u8 resumption_master_secret[kTls13HashBytes];
+    u8 expected_psk[kTls13HashBytes];
+    u8 srv_priv[kTls13X25519Bytes];
+    u8 srv_pub[kTls13X25519Bytes];
+
+    bool send_hrr;
+    bool sent_hrr;
+    bool saw_hrr_cookie;
+    bool expect_psk;
+    bool accepted_psk;
+    bool sent_sh;
+    bool established;
+    bool failed;
+};
+
+constexpr u8 kLoopback13HrrRandom[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                         0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                         0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+constexpr u8 kLoopback13Cookie[4] = {'S', 'T', '1', '3'};
+constexpr u8 kLoopback13Nonce[2] = {'n', '1'};
+constexpr u8 kLoopback13Ticket[7] = {'t', 'k', '1', '3', '_', 'v', '1'};
+
+void Loopback13InitConnection(Loopback13Server* sv, bool send_hrr, bool expect_psk)
+{
+    const bool keep_psk = expect_psk;
+    u8 saved_psk[kTls13HashBytes]{};
+    if (keep_psk)
+    {
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            saved_psk[i] = sv->expected_psk[i];
+    }
+    crypto::VolatileZero(sv, sizeof(*sv));
+    if (keep_psk)
+    {
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            sv->expected_psk[i] = saved_psk[i];
+        crypto::VolatileZero(saved_psk, sizeof(saved_psk));
+    }
+    TranscriptInit(&sv->transcript);
+    for (u32 i = 0; i < kTls13X25519Bytes; ++i)
+        sv->srv_priv[i] = static_cast<u8>(0x41u + i);
+    crypto::X25519Base(sv->srv_pub, sv->srv_priv);
+    sv->send_hrr = send_hrr;
+    sv->expect_psk = expect_psk;
+}
+
+bool Loopback13AppendTx(Loopback13Server* sv, const u8* rec, u32 rec_len)
+{
+    if (rec_len == 0 || rec_len > sizeof(sv->tx) - sv->tx_len)
+        return false;
+    for (u32 i = 0; i < rec_len; ++i)
+        sv->tx[sv->tx_len + i] = rec[i];
+    sv->tx_len += rec_len;
+    return true;
+}
+
+void Loopback13Be16(u8* dst, u16 v)
+{
+    dst[0] = static_cast<u8>((v >> 8) & 0xFF);
+    dst[1] = static_cast<u8>(v & 0xFF);
+}
+
+void Loopback13Be24(u8* dst, u32 v)
+{
+    dst[0] = static_cast<u8>((v >> 16) & 0xFF);
+    dst[1] = static_cast<u8>((v >> 8) & 0xFF);
+    dst[2] = static_cast<u8>(v & 0xFF);
+}
+
+void Loopback13Be32(u8* dst, u32 v)
+{
+    dst[0] = static_cast<u8>((v >> 24) & 0xFF);
+    dst[1] = static_cast<u8>((v >> 16) & 0xFF);
+    dst[2] = static_cast<u8>((v >> 8) & 0xFF);
+    dst[3] = static_cast<u8>(v & 0xFF);
+}
+
+u16 Loopback13Rd16(const u8* p)
+{
+    return static_cast<u16>((static_cast<u16>(p[0]) << 8) | p[1]);
+}
+
+bool Loopback13ParseCh(const u8* hs, u32 hs_len, u8 sid_out[32], u8* sid_len_out, u8 ks_pub[32], bool* has_cookie,
+                       bool* has_psk, u32* trunc_len_out, u8 binder_out[32])
+{
+    if (hs_len < 4 + 34 + 1 || hs[0] != kHandshakeClientHello)
+        return false;
+    const u8* b = hs + 4;
+    const u32 blen = hs_len - 4;
+    u32 off = 2 + 32; // legacy_version + random
+    const u8 slen = b[off++];
+    if (slen > 32 || off + slen + 2 > blen)
+        return false;
+    for (u32 i = 0; i < slen; ++i)
+        sid_out[i] = b[off + i];
+    *sid_len_out = slen;
+    off += slen;
+
+    const u16 cslen = Loopback13Rd16(b + off);
+    off += 2;
+    if (cslen > blen - off)
+        return false;
+    off += cslen;
+    if (off >= blen)
+        return false;
+    const u8 clen = b[off++];
+    if (clen > blen - off || off + 2 > blen)
+        return false;
+    off += clen;
+
+    const u16 ext_tot = Loopback13Rd16(b + off);
+    off += 2;
+    if (off + ext_tot != blen)
+        return false;
+
+    bool got_ks = false;
+    *has_cookie = false;
+    *has_psk = false;
+    *trunc_len_out = 0;
+    const u32 ext_end = off + ext_tot;
+    while (off + 4 <= ext_end)
+    {
+        const u16 etype = Loopback13Rd16(b + off);
+        const u16 elen = Loopback13Rd16(b + off + 2);
+        off += 4;
+        if (elen > ext_end - off)
+            return false;
+        const u8* ed = b + off;
+        off += elen;
+        if (etype == 0x0033 && elen >= 2)
+        {
+            const u16 list_len = Loopback13Rd16(ed);
+            u32 ko = 2;
+            if (2u + list_len == elen)
+            {
+                while (ko + 4 <= elen)
+                {
+                    const u16 grp = Loopback13Rd16(ed + ko);
+                    const u16 klen = Loopback13Rd16(ed + ko + 2);
+                    ko += 4;
+                    if (klen > elen - ko)
+                        break;
+                    if (grp == kGroupX25519 && klen == kTls13X25519Bytes)
+                    {
+                        for (u32 i = 0; i < kTls13X25519Bytes; ++i)
+                            ks_pub[i] = ed[ko + i];
+                        got_ks = true;
+                    }
+                    ko += klen;
+                }
+            }
+        }
+        else if (etype == 0x002C && elen == 2u + sizeof(kLoopback13Cookie))
+        {
+            const u16 ck_len = Loopback13Rd16(ed);
+            if (ck_len == sizeof(kLoopback13Cookie) && BytesEqual(ed + 2, kLoopback13Cookie, sizeof(kLoopback13Cookie)))
+                *has_cookie = true;
+        }
+        else if (etype == 0x0029 && off == ext_end && elen >= 2)
+        {
+            const u16 id_len = Loopback13Rd16(ed);
+            if (id_len >= 6 && 2u + id_len + 2u <= elen)
+            {
+                const u16 tlen = Loopback13Rd16(ed + 2);
+                const u16 bind_len = Loopback13Rd16(ed + 2u + id_len);
+                if (2u + tlen + 4u <= id_len && tlen == sizeof(kLoopback13Ticket) &&
+                    BytesEqual(ed + 4, kLoopback13Ticket, sizeof(kLoopback13Ticket)) &&
+                    2u + id_len + 2u + bind_len == elen && bind_len == 1u + kTls13HashBytes &&
+                    ed[2u + id_len + 2u] == kTls13HashBytes)
+                {
+                    for (u32 i = 0; i < kTls13HashBytes; ++i)
+                        binder_out[i] = ed[2u + id_len + 3u + i];
+                    *trunc_len_out = hs_len - (2u + bind_len);
+                    *has_psk = true;
+                }
+            }
+        }
+    }
+    return got_ks && off == ext_end;
+}
+
+bool Loopback13HandleCh(Loopback13Server* sv, const u8* hs, u32 hs_len)
+{
+    u8 sid[32]{};
+    u8 sid_len = 0;
+    u8 cli_pub[kTls13X25519Bytes]{};
+    bool has_cookie = false;
+    bool has_psk = false;
+    u32 trunc_len = 0;
+    u8 got_binder[kTls13HashBytes]{};
+    if (!Loopback13ParseCh(hs, hs_len, sid, &sid_len, cli_pub, &has_cookie, &has_psk, &trunc_len, got_binder))
+        return false;
+
+    if (sv->send_hrr && !sv->sent_hrr)
+    {
+        if (has_cookie)
+            return false;
+        Transcript ch1_tr = sv->transcript;
+        TranscriptUpdate(&ch1_tr, hs, hs_len);
+        u8 ch1_hash[kTls13HashBytes]{};
+        TranscriptSnapshot(&ch1_tr, ch1_hash);
+        u8 mh[36]{};
+        mh[0] = 0xFE;
+        mh[3] = 0x20;
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            mh[4 + i] = ch1_hash[i];
+
+        u8 hrr[128]{};
+        u32 o = 4;
+        hrr[o++] = 0x03;
+        hrr[o++] = 0x03;
+        for (u32 i = 0; i < 32; ++i)
+            hrr[o++] = kLoopback13HrrRandom[i];
+        hrr[o++] = sid_len;
+        for (u32 i = 0; i < sid_len; ++i)
+            hrr[o++] = sid[i];
+        Loopback13Be16(hrr + o, kCipherTlsAes128GcmSha256);
+        o += 2;
+        hrr[o++] = 0x00;
+        const u32 ext_pos = o;
+        o += 2;
+        Loopback13Be16(hrr + o, 0x002B);
+        Loopback13Be16(hrr + o + 2, 2);
+        Loopback13Be16(hrr + o + 4, kVersionTls13);
+        o += 6;
+        Loopback13Be16(hrr + o, 0x0033);
+        Loopback13Be16(hrr + o + 2, 2);
+        Loopback13Be16(hrr + o + 4, kGroupX25519);
+        o += 6;
+        Loopback13Be16(hrr + o, 0x002C);
+        Loopback13Be16(hrr + o + 2, 2u + sizeof(kLoopback13Cookie));
+        Loopback13Be16(hrr + o + 4, sizeof(kLoopback13Cookie));
+        o += 6;
+        for (u32 i = 0; i < sizeof(kLoopback13Cookie); ++i)
+            hrr[o++] = kLoopback13Cookie[i];
+        Loopback13Be16(hrr + ext_pos, static_cast<u16>(o - ext_pos - 2));
+        hrr[0] = kHandshakeServerHello;
+        Loopback13Be24(hrr + 1, o - 4);
+
+        TranscriptInit(&sv->transcript);
+        TranscriptUpdate(&sv->transcript, mh, sizeof(mh));
+        TranscriptUpdate(&sv->transcript, hrr, o);
+
+        u8 rec[192];
+        const u32 rec_len = TlsWrapRecord(kContentHandshake, hrr, o, rec, sizeof(rec));
+        if (rec_len == 0 || !Loopback13AppendTx(sv, rec, rec_len))
+            return false;
+        sv->sent_hrr = true;
+        return true;
+    }
+
+    if (sv->send_hrr)
+    {
+        if (!has_cookie)
+            return false;
+        sv->saw_hrr_cookie = true;
+    }
+    if (sv->expect_psk)
+    {
+        if (!has_psk || trunc_len == 0)
+            return false;
+        Transcript tr = sv->transcript;
+        TranscriptUpdate(&tr, hs, trunc_len);
+        u8 th[kTls13HashBytes]{};
+        TranscriptSnapshot(&tr, th);
+        u8 exp_binder[kTls13HashBytes]{};
+        if (!Tls13ComputeResumptionBinder(sv->expected_psk, th, exp_binder) ||
+            !BytesEqual(got_binder, exp_binder, kTls13HashBytes))
+            return false;
+        sv->accepted_psk = true;
+    }
+
+    TranscriptUpdate(&sv->transcript, hs, hs_len);
+
+    u8 sh[192]{};
+    u32 o = 4;
+    sh[o++] = 0x03;
+    sh[o++] = 0x03;
+    for (u32 i = 0; i < 32; ++i)
+        sh[o++] = static_cast<u8>(0x55u + i);
+    sh[o++] = sid_len;
+    for (u32 i = 0; i < sid_len; ++i)
+        sh[o++] = sid[i];
+    Loopback13Be16(sh + o, kCipherTlsAes128GcmSha256);
+    o += 2;
+    sh[o++] = 0x00;
+    const u32 ext_pos = o;
+    o += 2;
+    Loopback13Be16(sh + o, 0x002B);
+    Loopback13Be16(sh + o + 2, 2);
+    Loopback13Be16(sh + o + 4, kVersionTls13);
+    o += 6;
+    Loopback13Be16(sh + o, 0x0033);
+    Loopback13Be16(sh + o + 2, 36);
+    Loopback13Be16(sh + o + 4, kGroupX25519);
+    Loopback13Be16(sh + o + 6, kTls13X25519Bytes);
+    o += 8;
+    for (u32 i = 0; i < kTls13X25519Bytes; ++i)
+        sh[o++] = sv->srv_pub[i];
+    if (sv->accepted_psk)
+    {
+        Loopback13Be16(sh + o, 0x0029);
+        Loopback13Be16(sh + o + 2, 2);
+        Loopback13Be16(sh + o + 4, 0);
+        o += 6;
+    }
+    Loopback13Be16(sh + ext_pos, static_cast<u16>(o - ext_pos - 2));
+    sh[0] = kHandshakeServerHello;
+    Loopback13Be24(sh + 1, o - 4);
+    TranscriptUpdate(&sv->transcript, sh, o);
+
+    u8 shared[kTls13X25519Bytes]{};
+    crypto::X25519(shared, sv->srv_priv, cli_pub);
+    u8 hello_hash[kTls13HashBytes]{};
+    TranscriptSnapshot(&sv->transcript, hello_hash);
+    if (!Tls13DeriveHandshakeSecretsEx(&sv->ks, sv->accepted_psk ? sv->expected_psk : nullptr, shared, hello_hash))
+        return false;
+    crypto::VolatileZero(shared, sizeof(shared));
+    if (!Tls13DeriveTrafficKeys(sv->ks.server_handshake_traffic_secret, &sv->hs_write) ||
+        !Tls13DeriveTrafficKeys(sv->ks.client_handshake_traffic_secret, &sv->hs_read))
+        return false;
+
+    u8 rec[1024];
+    const u32 sh_rec = TlsWrapRecord(kContentHandshake, sh, o, rec, sizeof(rec));
+    if (sh_rec == 0 || !Loopback13AppendTx(sv, rec, sh_rec))
+        return false;
+
+    const u8 ccs_body[1] = {0x01};
+    const u32 ccs_rec = TlsWrapRecord(kContentChangeCipherSpec, ccs_body, 1, rec, sizeof(rec));
+    if (ccs_rec == 0 || !Loopback13AppendTx(sv, rec, ccs_rec))
+        return false;
+
+    auto emitEncHs = [&](const u8* msg, u32 mlen) -> bool
+    {
+        TranscriptUpdate(&sv->transcript, msg, mlen);
+        const u32 n = Tls13EncryptRecord(&sv->hs_write, kContentHandshake, msg, mlen, rec, sizeof(rec));
+        return n > 0 && Loopback13AppendTx(sv, rec, n);
+    };
+
+    const u8 ee[6] = {kHandshakeEncryptedExtensions, 0, 0, 2, 0, 0};
+    if (!emitEncHs(ee, sizeof(ee)))
+        return false;
+
+    if (!sv->accepted_psk)
+    {
+        u8 cert[64 + sizeof(kLoopbackEcCertDer)]{};
+        const u32 clen = static_cast<u32>(sizeof(kLoopbackEcCertDer));
+        cert[0] = kHandshakeCertificate;
+        Loopback13Be24(cert + 1, 4u + 3u + clen + 2u);
+        cert[4] = 0; // empty context
+        Loopback13Be24(cert + 5, 3u + clen + 2u);
+        Loopback13Be24(cert + 8, clen);
+        for (u32 i = 0; i < clen; ++i)
+            cert[11 + i] = kLoopbackEcCertDer[i];
+        cert[11 + clen] = 0;
+        cert[12 + clen] = 0;
+        if (!emitEncHs(cert, 13u + clen))
+            return false;
+
+        u8 cv_hash[kTls13HashBytes]{};
+        TranscriptSnapshot(&sv->transcript, cv_hash);
+        u8 cv_in[kTls13CertVerifyContentBytes]{};
+        Tls13CertVerifyContent(cv_hash, true, cv_in);
+        u8 cv_digest[32]{};
+        crypto::Sha256Hash(cv_in, sizeof(cv_in), cv_digest);
+        u8 sig[84]{};
+        const u32 sig_len = LoopbackEcdsaSign(cv_digest, sig, sizeof(sig));
+        if (sig_len == 0)
+            return false;
+
+        u8 cv[96]{};
+        cv[0] = kHandshakeCertificateVerify;
+        Loopback13Be24(cv + 1, 4u + sig_len);
+        Loopback13Be16(cv + 4, kSigEcdsaSecp256r1Sha256);
+        Loopback13Be16(cv + 6, static_cast<u16>(sig_len));
+        for (u32 i = 0; i < sig_len; ++i)
+            cv[8 + i] = sig[i];
+        if (!emitEncHs(cv, 8u + sig_len))
+            return false;
+    }
+
+    u8 fin_th[kTls13HashBytes]{};
+    TranscriptSnapshot(&sv->transcript, fin_th);
+    u8 srv_fin[36]{};
+    srv_fin[0] = kHandshakeFinished;
+    srv_fin[3] = kTls13HashBytes;
+    if (!Tls13FinishedVerifyData(sv->ks.server_handshake_traffic_secret, fin_th, srv_fin + 4) ||
+        !emitEncHs(srv_fin, sizeof(srv_fin)))
+        return false;
+
+    u8 hs_hash[kTls13HashBytes]{};
+    TranscriptSnapshot(&sv->transcript, hs_hash);
+    if (!Tls13DeriveApplicationSecrets(&sv->ks, hs_hash) ||
+        !Tls13DeriveTrafficKeys(sv->ks.server_application_traffic_secret, &sv->app_write) ||
+        !Tls13DeriveTrafficKeys(sv->ks.client_application_traffic_secret, &sv->app_read))
+        return false;
+    sv->sent_sh = true;
+    return true;
+}
+
+i64 Loopback13Read(void* ctx, u8* buf, u32 len)
+{
+    auto* sv = static_cast<Loopback13Server*>(ctx);
+    if (sv->failed || sv->tx_off >= sv->tx_len)
+        return 0;
+    const u32 avail = sv->tx_len - sv->tx_off;
+    const u32 n = avail < len ? avail : len;
+    for (u32 i = 0; i < n; ++i)
+        buf[i] = sv->tx[sv->tx_off + i];
+    sv->tx_off += n;
+    if (sv->tx_off == sv->tx_len)
+    {
+        sv->tx_off = 0;
+        sv->tx_len = 0;
+    }
+    return static_cast<i64>(n);
+}
+
+i64 Loopback13Write(void* ctx, const u8* buf, u32 len)
+{
+    auto* sv = static_cast<Loopback13Server*>(ctx);
+    if (sv->failed || len > sizeof(sv->rx) - sv->rx_len)
+        return -1;
+    for (u32 i = 0; i < len; ++i)
+        sv->rx[sv->rx_len + i] = buf[i];
+    sv->rx_len += len;
+
+    u32 consumed = 0;
+    while (sv->rx_len - consumed >= 5)
+    {
+        const u8* r = sv->rx + consumed;
+        const u32 plen = Loopback13Rd16(r + 3);
+        if (5u + plen > sv->rx_len - consumed)
+            break;
+        if (r[0] == kContentChangeCipherSpec)
+        {
+            consumed += 5u + plen;
+            continue;
+        }
+        if (r[0] == kContentHandshake && !sv->sent_sh)
+        {
+            if (!Loopback13HandleCh(sv, r + 5, plen))
+            {
+                sv->failed = true;
+                return -1;
+            }
+            consumed += 5u + plen;
+            continue;
+        }
+        if (r[0] == kContentApplicationData && sv->sent_sh && !sv->established)
+        {
+            u8 pt[64]{};
+            u32 pt_len = 0;
+            u8 ctype = 0;
+            u8 hs_hash[kTls13HashBytes]{};
+            TranscriptSnapshot(&sv->transcript, hs_hash);
+            if (!Tls13DecryptRecord(&sv->hs_read, r, 5u + plen, pt, sizeof(pt), &pt_len, &ctype) ||
+                ctype != kContentHandshake || pt_len != 36 || pt[0] != kHandshakeFinished || pt[3] != 32 ||
+                !Tls13VerifyFinished(sv->ks.client_handshake_traffic_secret, hs_hash, pt + 4, 32))
+            {
+                sv->failed = true;
+                return -1;
+            }
+            TranscriptUpdate(&sv->transcript, pt, pt_len);
+            u8 fin_hash[kTls13HashBytes]{};
+            TranscriptSnapshot(&sv->transcript, fin_hash);
+            if (!Tls13DeriveSecret(sv->ks.master_secret, "res master", fin_hash, sv->resumption_master_secret))
+            {
+                sv->failed = true;
+                return -1;
+            }
+            sv->established = true;
+            consumed += 5u + plen;
+            continue;
+        }
+        if (r[0] == kContentApplicationData && sv->established)
+        {
+            u8 pt[128]{};
+            u32 pt_len = 0;
+            u8 ctype = 0;
+            if (!Tls13DecryptRecord(&sv->app_read, r, 5u + plen, pt, sizeof(pt), &pt_len, &ctype) ||
+                ctype != kContentApplicationData || pt_len != 5)
+            {
+                sv->failed = true;
+                return -1;
+            }
+            u8 rec[192]{};
+            if (BytesEqual(pt, reinterpret_cast<const u8*>("ping1"), 5))
+            {
+                u8 nst[32]{};
+                u32 o = 4;
+                Loopback13Be32(nst + o, 600u);
+                o += 4;
+                Loopback13Be32(nst + o, 0x11223344u);
+                o += 4;
+                nst[o++] = sizeof(kLoopback13Nonce);
+                for (u32 i = 0; i < sizeof(kLoopback13Nonce); ++i)
+                    nst[o++] = kLoopback13Nonce[i];
+                Loopback13Be16(nst + o, sizeof(kLoopback13Ticket));
+                o += 2;
+                for (u32 i = 0; i < sizeof(kLoopback13Ticket); ++i)
+                    nst[o++] = kLoopback13Ticket[i];
+                Loopback13Be16(nst + o, 0);
+                o += 2;
+                nst[0] = kHandshakeNewSessionTicket;
+                Loopback13Be24(nst + 1, o - 4);
+                if (!Tls13DeriveResumptionPsk(sv->resumption_master_secret, kLoopback13Nonce, sizeof(kLoopback13Nonce),
+                                              sv->expected_psk))
+                {
+                    sv->failed = true;
+                    return -1;
+                }
+                const u32 nst_rec = Tls13EncryptRecord(&sv->app_write, kContentHandshake, nst, o, rec, sizeof(rec));
+                const u32 app_rec =
+                    Tls13EncryptRecord(&sv->app_write, kContentApplicationData, reinterpret_cast<const u8*>("pong1"), 5,
+                                       rec + nst_rec, sizeof(rec) - nst_rec);
+                if (nst_rec == 0 || app_rec == 0 || !Loopback13AppendTx(sv, rec, nst_rec + app_rec))
+                {
+                    sv->failed = true;
+                    return -1;
+                }
+            }
+            else if (BytesEqual(pt, reinterpret_cast<const u8*>("ping2"), 5))
+            {
+                const u32 app_rec = Tls13EncryptRecord(&sv->app_write, kContentApplicationData,
+                                                       reinterpret_cast<const u8*>("pong2"), 5, rec, sizeof(rec));
+                if (app_rec == 0 || !Loopback13AppendTx(sv, rec, app_rec))
+                {
+                    sv->failed = true;
+                    return -1;
+                }
+            }
+            else
+            {
+                sv->failed = true;
+                return -1;
+            }
+            consumed += 5u + plen;
+            continue;
+        }
+        sv->failed = true;
+        return -1;
+    }
+    if (consumed > 0)
+    {
+        const u32 rem = sv->rx_len - consumed;
+        for (u32 i = 0; i < rem; ++i)
+            sv->rx[i] = sv->rx[consumed + i];
+        sv->rx_len = rem;
+    }
+    return static_cast<i64>(len);
+}
+
+bool SelfTestCountAcceptVerify(const u8*, u32, const u8* const*, const u32*, u32, const char*, void* ctx)
+{
+    auto* calls = static_cast<u32*>(ctx);
+    ++(*calls);
+    return true;
+}
+
 } // namespace
 
 // Accept-any verifier for the loopback self-test, which presents a
@@ -1805,8 +2573,84 @@ void TlsSocketSelfTest()
         }
     }
 
-    arch::SerialWrite("[tls-socket-selftest] PASS (loopback RSA+ECDHE-ECDSA+ECDHE-RSA established + app-data both ways "
-                      "+ forged-SKE rejected + chain-parse)\n");
+    // 6. TLS 1.3 HRR -> 1-RTT -> NewSessionTicket cache -> PSK resumption over
+    //    TlsTransport loopback (ensuring cache cleanup on every exit).
+    {
+        TlsSocketClearSessionCache();
+        struct CacheClearGuard
+        {
+            ~CacheClearGuard() { TlsSocketClearSessionCache(); }
+        } cache_clear_guard;
+
+        u32 verify_calls = 0;
+        TlsSocketSetVerifier(SelfTestCountAcceptVerify, &verify_calls);
+
+        static Loopback13Server sv13;
+        Loopback13InitConnection(&sv13, /*send_hrr=*/true, /*expect_psk=*/false);
+        TlsTransport t13{Loopback13Read, Loopback13Write, &sv13};
+
+        SeedHandshakeMaterial(client_random, pms);
+        if (!TlsSocketHandshake(&client, t13, "tls13-ec.duetos.test", client_random, pms) ||
+            client.version != kVersionTls13 || !client.t13.active || sv13.failed || !sv13.saw_hrr_cookie ||
+            verify_calls != 1)
+        {
+            EmitFail("tls13-hrr-handshake");
+            return;
+        }
+        bool res_nonzero = false;
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+        {
+            if (client.t13.resumption_master_secret[i] != 0)
+                res_nonzero = true;
+        }
+        if (!res_nonzero)
+        {
+            EmitFail("tls13-res-master-zero");
+            return;
+        }
+        const u8 ping1[] = {'p', 'i', 'n', 'g', '1'};
+        u8 pong[16]{};
+        if (TlsSocketSend(&client, ping1, sizeof(ping1)) != static_cast<i64>(sizeof(ping1)) ||
+            TlsSocketRecv(&client, pong, sizeof(pong)) != 5 ||
+            !BytesEqual(pong, reinterpret_cast<const u8*>("pong1"), 5))
+        {
+            EmitFail("tls13-nst-app-data");
+            return;
+        }
+        TlsSocketClose(&client);
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+        {
+            if (client.t13.resumption_master_secret[i] != 0)
+            {
+                EmitFail("tls13-close-res-master-not-wiped");
+                return;
+            }
+        }
+
+        // Resumed handshake must hit cached PSK, skip CertificateVerify
+        // (verify_calls stays 1), and exchange app-data cleanly.
+        Loopback13InitConnection(&sv13, /*send_hrr=*/false, /*expect_psk=*/true);
+        SeedHandshakeMaterial(client_random, pms);
+        if (!TlsSocketHandshake(&client, t13, "tls13-ec.duetos.test", client_random, pms) ||
+            client.version != kVersionTls13 || !client.t13.active || sv13.failed || !sv13.accepted_psk ||
+            verify_calls != 1)
+        {
+            EmitFail("tls13-psk-resumption");
+            return;
+        }
+        const u8 ping2[] = {'p', 'i', 'n', 'g', '2'};
+        if (TlsSocketSend(&client, ping2, sizeof(ping2)) != static_cast<i64>(sizeof(ping2)) ||
+            TlsSocketRecv(&client, pong, sizeof(pong)) != 5 ||
+            !BytesEqual(pong, reinterpret_cast<const u8*>("pong2"), 5))
+        {
+            EmitFail("tls13-psk-app-data");
+            return;
+        }
+        TlsSocketClose(&client);
+    }
+
+    arch::SerialWrite("[tls-socket-selftest] PASS (loopback RSA+ECDHE-ECDSA+ECDHE-RSA+TLS13-HRR-PSK established "
+                      "+ app-data both ways + forged-SKE rejected + chain-parse)\n");
 }
 
 } // namespace duetos::net::tls

@@ -2539,3 +2539,41 @@ add_host_test(mlfq_aging)
 # Wave 6: Win32 registry watch matcher, caret blink time validation/clamping,
 # and GDI DIB 16bpp BI_RGB (5-5-5) + BI_BITFIELDS (5-6-5) codecs.
 add_host_test(win32_wave6)
+
+# Wave 7: i386 / PE32 SEH3 + SEH4 dispatcher & kernel ExceptionRecord32 / Context32
+# ABI parity (`kernel/subsystems/win32/seh_dispatch.h`, `userland/libs/common/duet_seh32.h`).
+add_host_test(pe32_seh)
+
+# Wave 7: Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`) —
+# effective dispatch band, multi-mutex boost tracking, transitive chain bounds & cycle guard,
+# and MLFQ decay suppression while holding a PI boost.
+add_host_test(sched_pi)
+
+# Wave 7: T7-04 ownership-gated scoped NTFS write engine (`kernel/fs/ntfs.cpp`,
+# `kernel/fs/ntfs_write.cpp`, `kernel/fs/ntfs_rust`) — create, resident/non-resident
+# promotion, gap zero-fill, truncate/demote, delete, rename, `$I30` spill, `$LogFile`,
+# and foreign volume read-only enforcement under ASan+UBSan.
+if(NOT MSVC)
+    add_host_test(ntfs_write)
+    target_compile_definitions(test_ntfs_write PRIVATE DUETOS_HOST_TEST=1 DUETOS_KDBG_OFF=1)
+    target_include_directories(
+        test_ntfs_write
+        PRIVATE "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_rust/include"
+    )
+    target_sources(
+        test_ntfs_write
+        PRIVATE
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs.cpp"
+            "${CMAKE_SOURCE_DIR}/../../kernel/fs/ntfs_write.cpp"
+    )
+    add_dependencies(test_ntfs_write duetos_fs_ntfs_ext4_host_rust)
+    target_link_libraries(
+        test_ntfs_write
+        PRIVATE
+            "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
+    set_property(
+        TARGET test_ntfs_write
+        APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
+    )
+endif()

@@ -91,6 +91,11 @@ struct Writer
         U8(static_cast<u8>((v >> 8) & 0xFF));
         U8(static_cast<u8>(v & 0xFF));
     }
+    void U32(u32 v)
+    {
+        U16(static_cast<u16>((v >> 16) & 0xFFFFu));
+        U16(static_cast<u16>(v & 0xFFFFu));
+    }
     void Bytes(const u8* src, u32 n)
     {
         if (!ok || n > cap - off)
@@ -130,7 +135,7 @@ bool Tls13HkdfExpandLabel(const u8 secret[kTls13HashBytes], const char* label, c
         return false;
     constexpr u32 kPrefixLen = 6; // "tls13 "
     constexpr u32 kMaxLabel = 32;
-    constexpr u32 kMaxContext = 64;
+    constexpr u32 kMaxContext = 255; // RFC 8446 §7.1 opaque context<0..255> (e.g., ticket_nonce<0..255>)
     u32 label_len = 0;
     while (label[label_len] != '\0')
     {
@@ -142,6 +147,7 @@ bool Tls13HkdfExpandLabel(const u8 secret[kTls13HashBytes], const char* label, c
 
     // struct { uint16 length; opaque label<7..255>; opaque context<0..255>; } HkdfLabel
     u8 info[2 + 1 + kPrefixLen + kMaxLabel + 1 + kMaxContext];
+    crypto::ScopeWipe wipe_info{info, sizeof(info)};
     u32 o = 0;
     info[o++] = static_cast<u8>((out_len >> 8) & 0xFF);
     info[o++] = static_cast<u8>(out_len & 0xFF);
@@ -154,7 +160,37 @@ bool Tls13HkdfExpandLabel(const u8 secret[kTls13HashBytes], const char* label, c
     info[o++] = static_cast<u8>(context_len);
     for (u32 i = 0; i < context_len; ++i)
         info[o++] = context[i];
-    return crypto::HkdfSha256Expand(secret, info, o, out, out_len);
+    if (o <= 256u)
+        return crypto::HkdfSha256Expand(secret, info, o, out, out_len);
+
+    // RFC 5869 §2.3 fallback when HkdfLabel exceeds crypto::HkdfSha256Expand's
+    // 256-byte `info` safety cap (e.g., long RFC 8446 §4.6.1 ticket_nonce).
+    if (out_len > 255u * kTls13HashBytes)
+        return false;
+    u8 t[kTls13HashBytes]{};
+    u32 t_len = 0;
+    u32 written = 0;
+    u8 counter = 0;
+    u8 hmac_input[kTls13HashBytes + sizeof(info) + 1]{};
+    crypto::ScopeWipe wipe_t{t, sizeof(t)};
+    crypto::ScopeWipe wipe_in{hmac_input, sizeof(hmac_input)};
+    while (written < out_len)
+    {
+        ++counter;
+        u32 in_off = 0;
+        for (u32 i = 0; i < t_len; ++i)
+            hmac_input[in_off++] = t[i];
+        for (u32 i = 0; i < o; ++i)
+            hmac_input[in_off++] = info[i];
+        hmac_input[in_off++] = counter;
+        crypto::HmacSha256(secret, kTls13HashBytes, hmac_input, in_off, t);
+        t_len = kTls13HashBytes;
+        const u32 take = (out_len - written < kTls13HashBytes) ? (out_len - written) : kTls13HashBytes;
+        for (u32 i = 0; i < take; ++i)
+            out[written + i] = t[i];
+        written += take;
+    }
+    return true;
 }
 
 bool Tls13DeriveSecret(const u8 secret[kTls13HashBytes], const char* label, const u8 transcript_hash[kTls13HashBytes],
@@ -171,9 +207,20 @@ bool Tls13DeriveSecret(const u8 secret[kTls13HashBytes], const char* label, cons
 
 void Tls13DeriveEarlySecret(u8 early_secret[kTls13HashBytes])
 {
-    // HKDF-Extract(salt = 0 (HashLen zero octets), IKM = 0^HashLen).
+    Tls13DeriveEarlySecretEx(nullptr, early_secret);
+}
+
+void Tls13DeriveEarlySecretEx(const u8* psk, u8 early_secret[kTls13HashBytes])
+{
+    // HKDF-Extract(salt = 0 (HashLen zero octets), IKM = psk or 0^HashLen).
     const u8 zeros[kTls13HashBytes] = {0};
-    crypto::HkdfSha256Extract(nullptr, 0, zeros, kTls13HashBytes, early_secret);
+    crypto::HkdfSha256Extract(nullptr, 0, psk != nullptr ? psk : zeros, kTls13HashBytes, early_secret);
+}
+
+void Tls13ResumptionTicketWipe(Tls13ResumptionTicket* t)
+{
+    if (t != nullptr)
+        Wipe(t, sizeof(*t));
 }
 
 void Tls13KeyScheduleWipe(Tls13KeySchedule* ks)
@@ -197,6 +244,12 @@ void Tls13SessionWipe(Tls13Session* s)
 bool Tls13DeriveHandshakeSecrets(Tls13KeySchedule* ks, const u8 shared_secret[kTls13X25519Bytes],
                                  const u8 hello_hash[kTls13HashBytes])
 {
+    return Tls13DeriveHandshakeSecretsEx(ks, nullptr, shared_secret, hello_hash);
+}
+
+bool Tls13DeriveHandshakeSecretsEx(Tls13KeySchedule* ks, const u8* psk, const u8 shared_secret[kTls13X25519Bytes],
+                                   const u8 hello_hash[kTls13HashBytes])
+{
     if (ks == nullptr || shared_secret == nullptr || hello_hash == nullptr)
         return false;
     Tls13KeyScheduleWipe(ks);
@@ -210,7 +263,7 @@ bool Tls13DeriveHandshakeSecrets(Tls13KeySchedule* ks, const u8 shared_secret[kT
     EmptyHash(empty);
     bool ok = true;
 
-    Tls13DeriveEarlySecret(ks->early_secret);
+    Tls13DeriveEarlySecretEx(psk, ks->early_secret);
     // handshake_secret = HKDF-Extract(salt = Derive-Secret(early, "derived", ""), IKM = ECDHE)
     ok = ok && Tls13DeriveSecret(ks->early_secret, "derived", empty, derived);
     if (ok)
@@ -227,6 +280,33 @@ bool Tls13DeriveHandshakeSecrets(Tls13KeySchedule* ks, const u8 shared_secret[kT
     Wipe(derived, sizeof(derived));
     if (!ok)
         Tls13KeyScheduleWipe(ks);
+    return ok;
+}
+
+bool Tls13DeriveResumptionPsk(const u8 resumption_master_secret[kTls13HashBytes], const u8* nonce, u8 nonce_len,
+                              u8 out_psk[kTls13HashBytes])
+{
+    if (resumption_master_secret == nullptr || out_psk == nullptr)
+        return false;
+    if (nonce_len > 0 && nonce == nullptr)
+        return false;
+    return Tls13HkdfExpandLabel(resumption_master_secret, "resumption", nonce, nonce_len, out_psk, kTls13HashBytes);
+}
+
+bool Tls13ComputeResumptionBinder(const u8 psk[kTls13HashBytes], const u8 trunc_hash[kTls13HashBytes],
+                                  u8 out_binder[kTls13HashBytes])
+{
+    if (psk == nullptr || trunc_hash == nullptr || out_binder == nullptr)
+        return false;
+    u8 early[kTls13HashBytes];
+    u8 empty[kTls13HashBytes];
+    u8 binder_key[kTls13HashBytes];
+    Tls13DeriveEarlySecretEx(psk, early);
+    EmptyHash(empty);
+    const bool ok = Tls13DeriveSecret(early, "res binder", empty, binder_key) &&
+                    Tls13FinishedVerifyData(binder_key, trunc_hash, out_binder);
+    Wipe(early, sizeof(early));
+    Wipe(binder_key, sizeof(binder_key));
     return ok;
 }
 
@@ -637,6 +717,9 @@ bool Tls13HasDowngradeSentinel(const u8 server_random[kServerRandomBytes])
 // Rust-backed ingress parsers
 // ---------------------------------------------------------------------------
 
+static_assert(sizeof(DuetosTls13ServerHello) == 128, "DuetosTls13ServerHello ABI size mismatch");
+static_assert(sizeof(DuetosTls13NewSessionTicket) == 32, "DuetosTls13NewSessionTicket ABI size mismatch");
+
 bool Tls13ParseServerHello(const u8* body, u32 len, Tls13ServerHello* out)
 {
     if (out == nullptr)
@@ -654,6 +737,61 @@ bool Tls13ParseServerHello(const u8* body, u32 len, Tls13ServerHello* out)
     out->is_hrr = raw.is_hrr != 0;
     out->session_id_len = raw.session_id_len;
     CopyBytes13(out->session_id, raw.session_id, kTls13MaxSessionIdBytes);
+    out->cookie = raw.cookie;
+    out->cookie_len = raw.cookie_len;
+    out->has_cookie = raw.has_cookie != 0;
+    out->psk_identity = raw.psk_identity;
+    out->has_psk = raw.has_psk != 0;
+    return true;
+}
+
+bool Tls13ParseNewSessionTicket(const u8* body, u32 len, Tls13NewSessionTicket* out)
+{
+    if (out == nullptr)
+        return false;
+    DuetosTls13NewSessionTicket raw{};
+    if (!duetos_tls13_parse_new_session_ticket(body, len, &raw))
+        return false;
+    out->ticket_lifetime = raw.ticket_lifetime;
+    out->ticket_age_add = raw.ticket_age_add;
+    out->nonce = raw.nonce;
+    out->nonce_len = raw.nonce_len;
+    out->ticket = raw.ticket;
+    out->ticket_len = raw.ticket_len;
+    out->max_early_data = raw.max_early_data;
+    out->has_early_data = raw.has_early_data != 0;
+    return true;
+}
+
+bool Tls13ProcessNewSessionTicket(const u8 resumption_master_secret[kTls13HashBytes], const u8* body, u32 body_len,
+                                  u64 now_tick, Tls13ResumptionTicket* out)
+{
+    if (resumption_master_secret == nullptr || body == nullptr || out == nullptr)
+        return false;
+    Tls13ResumptionTicketWipe(out);
+    Tls13NewSessionTicket parsed{};
+    if (!Tls13ParseNewSessionTicket(body, body_len, &parsed))
+        return false;
+    // RFC 8446 §4.6.1: lifetime 0 means discard immediately; oversized tickets
+    // exceed our fixed cache slot cap. Both are well-formed wire messages.
+    if (parsed.ticket_lifetime == 0 || parsed.ticket_len == 0 || parsed.ticket_len > kTls13MaxTicketBytes)
+        return true;
+
+    u8 psk[kTls13HashBytes];
+    if (!Tls13DeriveResumptionPsk(resumption_master_secret, parsed.nonce, parsed.nonce_len, psk))
+    {
+        Wipe(psk, sizeof(psk));
+        return false;
+    }
+    CopyBytes13(out->ticket, parsed.ticket, parsed.ticket_len);
+    out->ticket_len = parsed.ticket_len;
+    out->ticket_age_add = parsed.ticket_age_add;
+    out->ticket_lifetime_sec =
+        parsed.ticket_lifetime > kTls13MaxTicketLifetimeSec ? kTls13MaxTicketLifetimeSec : parsed.ticket_lifetime;
+    out->received_tick = now_tick;
+    CopyBytes13(out->psk, psk, kTls13HashBytes);
+    out->valid = true;
+    Wipe(psk, sizeof(psk));
     return true;
 }
 
@@ -694,12 +832,19 @@ bool Tls13StripInnerPlaintext(const u8* pt, u32 len, u8* out_content_type, u32* 
 // ClientHello
 // ---------------------------------------------------------------------------
 
-u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
-                          const u8 x25519_public[kTls13X25519Bytes], const char* hostname, u8* dst, u32 cap)
+u32 Tls13BuildClientHelloEx(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                            const u8 x25519_public[kTls13X25519Bytes], const char* hostname, const u8* cookie,
+                            u16 cookie_len, const Tls13ResumptionTicket* ticket, u32 ticket_age_ms,
+                            const Transcript* prefix_transcript, u8* dst, u32 cap)
 {
     if (client_random == nullptr || x25519_public == nullptr || dst == nullptr)
         return 0;
     if (session_id_len != 0 && (session_id == nullptr || session_id_len > kTls13MaxSessionIdBytes))
+        return 0;
+    if (cookie_len > 0 && (cookie == nullptr || cookie_len > kTls13MaxCookieBytes))
+        return 0;
+    const bool offer_psk = (ticket != nullptr && ticket->valid);
+    if (offer_psk && (ticket->ticket_len == 0 || ticket->ticket_len > kTls13MaxTicketBytes))
         return 0;
     u32 host_len = 0;
     if (hostname != nullptr)
@@ -773,14 +918,93 @@ u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* 
     w.U16(kTls13X25519Bytes);
     w.Bytes(x25519_public, kTls13X25519Bytes);
 
-    if (!w.ok)
+    if (cookie_len > 0) // cookie (RFC 8446 §4.2.2)
+    {
+        w.U16(0x002C);
+        w.U16(static_cast<u16>(2u + cookie_len));
+        w.U16(cookie_len);
+        w.Bytes(cookie, cookie_len);
+    }
+
+    constexpr u32 kBindersWireBytes = 2u + 1u + kTls13HashBytes;
+    if (offer_psk)
+    {
+        // psk_key_exchange_modes (RFC 8446 §4.2.9): { psk_dhe_ke(1) }
+        w.U16(0x002D);
+        w.U16(2);
+        w.U8(1);
+        w.U8(1);
+
+        // pre_shared_key (RFC 8446 §4.2.11): MUST be the last extension.
+        const u16 identities_len = static_cast<u16>(2u + ticket->ticket_len + 4u);
+        const u16 binders_len = static_cast<u16>(1u + kTls13HashBytes);
+        const u16 ext_data_len = static_cast<u16>(2u + identities_len + 2u + binders_len);
+        const u32 obfuscated_age = static_cast<u32>(ticket_age_ms + ticket->ticket_age_add);
+
+        w.U16(0x0029);
+        w.U16(ext_data_len);
+        w.U16(identities_len);
+        w.U16(ticket->ticket_len);
+        w.Bytes(ticket->ticket, ticket->ticket_len);
+        w.U32(obfuscated_age);
+        w.U16(binders_len);
+        w.U8(static_cast<u8>(kTls13HashBytes));
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            w.U8(0);
+    }
+
+    if (!w.ok || (w.off - ext_start) > 0xFFFFu || (w.off - body_start) > 0xFFFFFFu)
+    {
+        Wipe(dst, w.off);
         return 0;
+    }
     w.Patch16(ext_len_at, w.off - ext_start);
     const u32 body_len = w.off - body_start;
     dst[len_at] = static_cast<u8>((body_len >> 16) & 0xFF);
     dst[len_at + 1] = static_cast<u8>((body_len >> 8) & 0xFF);
     dst[len_at + 2] = static_cast<u8>(body_len & 0xFF);
-    return w.ok ? w.off : 0;
+    if (!w.ok)
+    {
+        Wipe(dst, w.off);
+        return 0;
+    }
+
+    if (offer_psk)
+    {
+        if (w.off <= kBindersWireBytes)
+        {
+            Wipe(dst, w.off);
+            return 0;
+        }
+        Transcript tr{};
+        if (prefix_transcript != nullptr)
+            tr = *prefix_transcript;
+        else
+            TranscriptInit(&tr);
+        TranscriptUpdate(&tr, dst, w.off - kBindersWireBytes);
+        u8 trunc_hash[kTls13HashBytes];
+        TranscriptSnapshot(&tr, trunc_hash);
+        u8 binder[kTls13HashBytes];
+        const bool bok = Tls13ComputeResumptionBinder(ticket->psk, trunc_hash, binder);
+        Wipe(&tr, sizeof(tr));
+        Wipe(trunc_hash, sizeof(trunc_hash));
+        if (!bok)
+        {
+            Wipe(binder, sizeof(binder));
+            Wipe(dst, w.off);
+            return 0;
+        }
+        CopyBytes13(dst + w.off - kTls13HashBytes, binder, kTls13HashBytes);
+        Wipe(binder, sizeof(binder));
+    }
+    return w.off;
+}
+
+u32 Tls13BuildClientHello(const u8 client_random[kClientRandomBytes], const u8* session_id, u32 session_id_len,
+                          const u8 x25519_public[kTls13X25519Bytes], const char* hostname, u8* dst, u32 cap)
+{
+    return Tls13BuildClientHelloEx(client_random, session_id, session_id_len, x25519_public, hostname, nullptr, 0,
+                                   nullptr, 0, nullptr, dst, cap);
 }
 
 // ---------------------------------------------------------------------------
@@ -799,11 +1023,16 @@ Tls13Result Fail(Tls13Client* c, const char* why)
     Tls13TrafficKeysWipe(&c->hs_write);
     Tls13SessionWipe(&c->session);
     Wipe(c->x25519_private, sizeof(c->x25519_private));
+    Tls13ResumptionTicketWipe(&c->psk_ticket);
+    Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
+    c->hrr_cookie_len = 0;
     return Tls13Result::Failed;
 }
 
-// Plaintext ServerHello record.
-Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv)
+u32 ComputeAllowedEeMask(const u8* ch_msg, u32 ch_len);
+
+// Plaintext ServerHello or HelloRetryRequest record.
+Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv, u8* out, u32 cap, u32* out_len)
 {
     HandshakeView hv{};
     if (rv.length < 4 || !TlsPeekHandshake(rv.payload, rv.length, &hv))
@@ -816,14 +1045,106 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv)
     Tls13ServerHello sh{};
     if (!Tls13ParseServerHello(hv.body, hv.length, &sh))
         return Fail(c, "ServerHello parse failed");
-    if (sh.is_hrr)
-        return Fail(c, "HelloRetryRequest unsupported");
-    if (sh.selected_version != kVersionTls13 || sh.cipher != kCipherTlsAes128GcmSha256 || !sh.has_key_share ||
-        sh.key_share_group != kGroupX25519)
-        return Fail(c, "server did not select TLS 1.3 / x25519");
+    if (sh.selected_version != kVersionTls13 || sh.cipher != kCipherTlsAes128GcmSha256)
+        return Fail(c, "server did not select TLS 1.3 / AES-128-GCM-SHA256");
     if (sh.session_id_len != c->session_id_len ||
         (c->session_id_len > 0 && !CtEqual(sh.session_id, c->session_id, c->session_id_len)))
         return Fail(c, "legacy_session_id_echo mismatch");
+
+    if (sh.is_hrr)
+    {
+        if (c->hrr_seen)
+            return Fail(c, "duplicate HelloRetryRequest");
+        if (sh.has_psk)
+            return Fail(c, "HelloRetryRequest carried pre_shared_key");
+        if (sh.key_share_group != 0 && sh.key_share_group != kGroupX25519)
+            return Fail(c, "HelloRetryRequest requested unsupported group");
+        if (!sh.has_cookie && sh.key_share_group != kGroupX25519)
+            return Fail(c, "empty HelloRetryRequest");
+        if (sh.has_cookie)
+        {
+            if (sh.cookie == nullptr || sh.cookie_len == 0 || sh.cookie_len > kTls13MaxCookieBytes)
+                return Fail(c, "HelloRetryRequest cookie invalid or too large");
+            CopyBytes13(c->hrr_cookie, sh.cookie, sh.cookie_len);
+            c->hrr_cookie_len = sh.cookie_len;
+        }
+        else
+        {
+            c->hrr_cookie_len = 0;
+        }
+        c->hrr_seen = true;
+
+        // RFC 8446 §4.4.1: replace ClientHello1 in transcript with synthetic
+        // message_hash = 0xFE 0x00 0x00 0x20 || SHA-256(ClientHello1), then HRR.
+        u8 ch1_hash[kTls13HashBytes];
+        TranscriptSnapshot(&c->transcript, ch1_hash);
+        u8 msg_hash[4 + kTls13HashBytes];
+        msg_hash[0] = 0xFE;
+        msg_hash[1] = 0x00;
+        msg_hash[2] = 0x00;
+        msg_hash[3] = static_cast<u8>(kTls13HashBytes);
+        CopyBytes13(msg_hash + 4, ch1_hash, kTls13HashBytes);
+        TranscriptInit(&c->transcript);
+        TranscriptUpdate(&c->transcript, msg_hash, sizeof(msg_hash));
+        TranscriptUpdate(&c->transcript, rv.payload, rv.length);
+
+        u32 off = 0;
+        if (c->session_id_len > 0 && !c->client_ccs_sent)
+        {
+            if (cap < 6)
+                return Fail(c, "output buffer too small");
+            static constexpr u8 kCcs[6] = {kContentChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
+            CopyBytes13(out, kCcs, 6);
+            off = 6;
+        }
+        if (cap - off < 5)
+        {
+            Wipe(out, off);
+            return Fail(c, "output buffer too small");
+        }
+        u8 pub[kTls13X25519Bytes];
+        crypto::X25519Base(pub, c->x25519_private);
+        const Tls13ResumptionTicket* psk_ptr = c->psk_offered ? &c->psk_ticket : nullptr;
+        const u32 ch2_len =
+            Tls13BuildClientHelloEx(c->client_random, c->session_id, c->session_id_len, pub, c->hostname,
+                                    c->hrr_cookie_len > 0 ? c->hrr_cookie : nullptr, c->hrr_cookie_len, psk_ptr,
+                                    c->psk_ticket_age_ms, &c->transcript, out + off + 5, cap - off - 5);
+        Wipe(pub, sizeof(pub));
+        if (ch2_len == 0 || ch2_len > kTls13MaxPlaintext)
+        {
+            Wipe(out, off);
+            return Fail(c, "ClientHello2 build failed");
+        }
+        out[off + 0] = kContentHandshake;
+        out[off + 1] = 0x03;
+        out[off + 2] = 0x03;
+        out[off + 3] = static_cast<u8>((ch2_len >> 8) & 0xFF);
+        out[off + 4] = static_cast<u8>(ch2_len & 0xFF);
+        if (off > 0)
+            c->client_ccs_sent = true;
+        TranscriptUpdate(&c->transcript, out + off + 5, ch2_len);
+        c->allowed_ee_ext = ComputeAllowedEeMask(out + off + 5, ch2_len);
+        *out_len = off + 5 + ch2_len;
+        c->state = Tls13State::WaitServerHello;
+        return Tls13Result::NeedMore;
+    }
+
+    if (!sh.has_key_share || sh.key_share_group != kGroupX25519)
+        return Fail(c, "server did not select x25519 key share");
+
+    const u8* psk = nullptr;
+    if (sh.has_psk)
+    {
+        if (!c->psk_offered || !c->psk_ticket.valid || sh.psk_identity != 0)
+            return Fail(c, "unexpected or invalid PSK identity");
+        c->psk_accepted = true;
+        psk = c->psk_ticket.psk;
+    }
+    else
+    {
+        c->psk_accepted = false;
+    }
+
     CopyBytes13(c->server_random, sh.random, kServerRandomBytes);
 
     u8 shared[kTls13X25519Bytes];
@@ -832,8 +1153,11 @@ Tls13Result HandleServerHello(Tls13Client* c, const RecordView& rv)
     TranscriptUpdate(&c->transcript, rv.payload, rv.length);
     u8 hello_hash[kTls13HashBytes];
     TranscriptSnapshot(&c->transcript, hello_hash);
-    const bool ok = Tls13DeriveHandshakeSecrets(&c->ks, shared, hello_hash);
+    const bool ok = Tls13DeriveHandshakeSecretsEx(&c->ks, psk, shared, hello_hash);
     Wipe(shared, sizeof(shared));
+    Tls13ResumptionTicketWipe(&c->psk_ticket);
+    Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
+    c->hrr_cookie_len = 0;
     if (!ok)
         return Fail(c, "key schedule failed (all-zero X25519 shared secret)");
     if (!Tls13DeriveTrafficKeys(c->ks.server_handshake_traffic_secret, &c->hs_read) ||
@@ -864,26 +1188,55 @@ Tls13Result HandleServerFinished(Tls13Client* c, const u8* msg, u32 msg_len, con
     fin[2] = 0;
     fin[3] = kTls13HashBytes;
     if (!Tls13FinishedVerifyData(c->ks.client_handshake_traffic_secret, hash_sf, fin + 4))
+    {
+        Wipe(fin, sizeof(fin));
         return Fail(c, "client Finished derivation failed");
+    }
+
+    // RFC 8446 §7.1: resumption_master_secret uses Transcript-Hash(CH..client Finished).
+    TranscriptUpdate(&c->transcript, fin, sizeof(fin));
+    u8 hash_cf[kTls13HashBytes];
+    TranscriptSnapshot(&c->transcript, hash_cf);
+    u8 res_master[kTls13HashBytes];
+    const bool res_ok = Tls13DeriveSecret(c->ks.master_secret, "res master", hash_cf, res_master);
+    Wipe(hash_cf, sizeof(hash_cf));
+    if (!res_ok)
+    {
+        Wipe(fin, sizeof(fin));
+        Wipe(res_master, sizeof(res_master));
+        return Fail(c, "resumption master secret derivation failed");
+    }
 
     u32 off = 0;
-    if (c->session_id_len > 0) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
+    if (c->session_id_len > 0 && !c->client_ccs_sent) // middlebox-compat dummy ChangeCipherSpec (RFC 8446 App. D.4)
     {
         if (cap < 6)
+        {
+            Wipe(fin, sizeof(fin));
+            Wipe(res_master, sizeof(res_master));
             return Fail(c, "output buffer too small");
+        }
         static constexpr u8 kCcs[6] = {kContentChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
         CopyBytes13(out, kCcs, 6);
         off = 6;
     }
     const u32 rec = Tls13EncryptRecord(&c->hs_write, kContentHandshake, fin, sizeof(fin), out + off, cap - off);
+    Wipe(fin, sizeof(fin));
     if (rec == 0)
+    {
+        Wipe(res_master, sizeof(res_master));
         return Fail(c, "client Finished encrypt failed");
+    }
+    if (off > 0)
+        c->client_ccs_sent = true;
     off += rec;
 
     Tls13Session& s = c->session;
     Tls13SessionWipe(&s);
     CopyBytes13(s.write_secret, c->ks.client_application_traffic_secret, kTls13HashBytes);
     CopyBytes13(s.read_secret, c->ks.server_application_traffic_secret, kTls13HashBytes);
+    CopyBytes13(s.resumption_master_secret, res_master, kTls13HashBytes);
+    Wipe(res_master, sizeof(res_master));
     if (!Tls13DeriveTrafficKeys(s.write_secret, &s.write) || !Tls13DeriveTrafficKeys(s.read_secret, &s.read))
         return Fail(c, "application traffic key derivation failed");
     s.active = true;
@@ -911,7 +1264,7 @@ Tls13Result HandleHandshakeMessage(Tls13Client* c, const u8* msg, u32 msg_len, u
         if (!Tls13ParseEncryptedExtensions(body, body_len, c->allowed_ee_ext))
             return Fail(c, "EncryptedExtensions parse failed");
         TranscriptUpdate(&c->transcript, msg, msg_len);
-        c->state = Tls13State::WaitCertificate;
+        c->state = c->psk_accepted ? Tls13State::WaitFinished : Tls13State::WaitCertificate;
         return Tls13Result::NeedMore;
 
     case Tls13State::WaitCertificate:
@@ -1085,6 +1438,14 @@ bool Tls13ClientInitRaw(Tls13Client* c, const u8 client_random[kClientRandomByte
     c->leaf.type = LeafKeyType::None;
     c->ccs_seen = 0;
     c->allowed_ee_ext = ComputeAllowedEeMask(ch_msg, ch_len);
+    c->hrr_seen = false;
+    c->client_ccs_sent = false;
+    c->hrr_cookie_len = 0;
+    Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
+    c->psk_offered = false;
+    c->psk_accepted = false;
+    c->psk_ticket_age_ms = 0;
+    Tls13ResumptionTicketWipe(&c->psk_ticket);
     c->hs_len = 0;
     for (u32 i = 0; i < sizeof(c->hostname); ++i)
         c->hostname[i] = '\0';
@@ -1105,21 +1466,38 @@ bool Tls13ClientInitRaw(Tls13Client* c, const u8 client_random[kClientRandomByte
     return true;
 }
 
-u32 Tls13ClientStart(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
-                     u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
-                     Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg, u32 cap)
+u32 Tls13ClientStartWithPsk(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
+                            u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
+                            const Tls13ResumptionTicket* ticket, u32 ticket_age_ms, Tls13CertVerifyFn verify,
+                            void* verify_ctx, u8* ch_msg, u32 cap)
 {
     if (c == nullptr || x25519_private == nullptr || ch_msg == nullptr)
         return 0;
     u8 pub[kTls13X25519Bytes];
     crypto::X25519Base(pub, x25519_private);
-    const u32 n = Tls13BuildClientHello(client_random, session_id, session_id_len, pub, hostname, ch_msg, cap);
+    const u32 n = Tls13BuildClientHelloEx(client_random, session_id, session_id_len, pub, hostname, nullptr, 0, ticket,
+                                          ticket_age_ms, nullptr, ch_msg, cap);
+    Wipe(pub, sizeof(pub));
     if (n == 0)
         return 0;
     if (!Tls13ClientInitRaw(c, client_random, session_id, session_id_len, x25519_private, ch_msg, n, hostname, verify,
                             verify_ctx))
         return 0;
+    if (ticket != nullptr && ticket->valid)
+    {
+        c->psk_offered = true;
+        c->psk_ticket = *ticket;
+        c->psk_ticket_age_ms = ticket_age_ms;
+    }
     return n;
+}
+
+u32 Tls13ClientStart(Tls13Client* c, const u8 client_random[kClientRandomBytes], const u8* session_id,
+                     u32 session_id_len, const u8 x25519_private[kTls13X25519Bytes], const char* hostname,
+                     Tls13CertVerifyFn verify, void* verify_ctx, u8* ch_msg, u32 cap)
+{
+    return Tls13ClientStartWithPsk(c, client_random, session_id, session_id_len, x25519_private, hostname, nullptr, 0,
+                                   verify, verify_ctx, ch_msg, cap);
 }
 
 Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8* out, u32 cap, u32* out_len)
@@ -1144,8 +1522,10 @@ Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8
     {
     case kContentChangeCipherSpec:
         // RFC 8446 App. D.4: a compat-mode server may send dummy CCS records
-        // after ServerHello; ignore a bounded number, reject anything else.
-        if (c->state == Tls13State::WaitServerHello || rv.length != 1 || rv.payload[0] != 0x01 || ++c->ccs_seen > 2)
+        // after ServerHello or HelloRetryRequest; ignore a bounded number,
+        // reject anything else.
+        if ((c->state == Tls13State::WaitServerHello && !c->hrr_seen) || rv.length != 1 || rv.payload[0] != 0x01 ||
+            ++c->ccs_seen > 2)
             return Fail(c, "unexpected ChangeCipherSpec");
         return Tls13Result::NeedMore;
 
@@ -1155,7 +1535,7 @@ Tls13Result Tls13ClientFeedRecord(Tls13Client* c, const u8* rec, u32 rec_len, u8
     case kContentHandshake:
         if (c->state != Tls13State::WaitServerHello)
             return Fail(c, "plaintext handshake record after ServerHello");
-        return HandleServerHello(c, rv);
+        return HandleServerHello(c, rv, out, cap, out_len);
 
     case kContentApplicationData:
     {
@@ -1192,6 +1572,9 @@ void Tls13ClientWipe(Tls13Client* c)
     Tls13TrafficKeysWipe(&c->hs_write);
     Tls13SessionWipe(&c->session);
     Wipe(c->x25519_private, sizeof(c->x25519_private));
+    Tls13ResumptionTicketWipe(&c->psk_ticket);
+    Wipe(c->hrr_cookie, sizeof(c->hrr_cookie));
+    c->hrr_cookie_len = 0;
     Wipe(c->hs_buf, sizeof(c->hs_buf));
     c->hs_len = 0;
     Wipe(&c->leaf, sizeof(c->leaf));
@@ -1499,7 +1882,8 @@ void Tls13SelfTest()
         ok =
             ok && Tls13ClientFeedRecord(c, appdata, sizeof(appdata), out, sizeof(out), &out_len) == Tls13Result::Failed;
 
-        // HelloRetryRequest (magic random) is rejected cleanly.
+        // HelloRetryRequest: small output buffer fails closed, unsupported group
+        // fails closed, and empty/no-op HRR fails closed.
         static constexpr u8 kHrr[] = {kHandshakeServerHello,
                                       0x00,
                                       0x00,
@@ -1564,11 +1948,297 @@ void Tls13SelfTest()
              Tls13ClientFeedRecord(c, hrr_rec, sizeof(hrr_rec), out, sizeof(out), &out_len) == Tls13Result::Failed &&
              c->state == Tls13State::Failed;
 
+        // Unsupported group (0x0017) in HRR fails closed even with large out buffer.
+        u8 big_out[512];
+        u8 hrr_bad_grp[sizeof(hrr_rec)];
+        CopyBytes13(hrr_bad_grp, hrr_rec, sizeof(hrr_rec));
+        hrr_bad_grp[sizeof(hrr_bad_grp) - 1] = 0x17;
+        ok = ok && Tls13ClientInitRaw(c, rnd, nullptr, 0, priv, fake_ch, sizeof(fake_ch), "", nullptr, nullptr);
+        ok = ok &&
+             Tls13ClientFeedRecord(c, hrr_bad_grp, sizeof(hrr_bad_grp), big_out, sizeof(big_out), &out_len) ==
+                 Tls13Result::Failed &&
+             c->state == Tls13State::Failed;
+
+        // Second HRR is forbidden (RFC 8446 §4.1.4).
+        ok = ok && Tls13ClientInitRaw(c, rnd, nullptr, 0, priv, fake_ch, sizeof(fake_ch), "", nullptr, nullptr);
+        ok = ok &&
+             Tls13ClientFeedRecord(c, hrr_rec, sizeof(hrr_rec), big_out, sizeof(big_out), &out_len) ==
+                 Tls13Result::NeedMore &&
+             out_len > 0 && c->hrr_seen && c->state == Tls13State::WaitServerHello;
+        ok = ok &&
+             Tls13ClientFeedRecord(c, hrr_rec, sizeof(hrr_rec), big_out, sizeof(big_out), &out_len) ==
+                 Tls13Result::Failed &&
+             c->state == Tls13State::Failed;
+
         Tls13ClientWipe(c);
         mm::KFree(c);
         if (!ok)
         {
             Tls13SelfTestFail("state-machine");
+            return;
+        }
+    }
+
+    // 5. HelloRetryRequest (cookie + message_hash) + PSK Resumption loopback.
+    {
+        auto* c = static_cast<Tls13Client*>(mm::KMalloc(sizeof(Tls13Client)));
+        if (c == nullptr)
+        {
+            Tls13SelfTestFail("alloc-resumption");
+            return;
+        }
+        bool ok = true;
+
+        // 5a. Parse NewSessionTicket + derive resumption PSK.
+        u8 res_master[kTls13HashBytes];
+        for (u32 i = 0; i < kTls13HashBytes; ++i)
+            res_master[i] = static_cast<u8>(0x40u + i);
+        static constexpr u8 kNstBody[] = {
+            0x00, 0x00, 0x1C, 0x20,                         // lifetime = 7200
+            0x01, 0x02, 0x03, 0x04,                         // age_add
+            0x02, 0xAA, 0xBB,                               // nonce_len = 2, nonce = {0xAA, 0xBB}
+            0x00, 0x06, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, // ticket_len = 6
+            0x00, 0x00                                      // extensions_len = 0
+        };
+        Tls13ResumptionTicket ticket{};
+        ok = ok && Tls13ProcessNewSessionTicket(res_master, kNstBody, sizeof(kNstBody), 10, &ticket);
+        ok = ok && ticket.valid && ticket.ticket_len == 6 && ticket.ticket_age_add == 0x01020304u &&
+             ticket.ticket_lifetime_sec == 7200u && ticket.received_tick == 10u;
+        u8 expected_psk[kTls13HashBytes];
+        static constexpr u8 kNonce[2] = {0xAA, 0xBB};
+        ok = ok && Tls13DeriveResumptionPsk(res_master, kNonce, 2, expected_psk) &&
+             CtEqual(ticket.psk, expected_psk, kTls13HashBytes);
+
+        // Zero-lifetime NST parses cleanly and produces valid=false.
+        u8 zero_nst[sizeof(kNstBody)];
+        CopyBytes13(zero_nst, kNstBody, sizeof(kNstBody));
+        zero_nst[2] = 0;
+        zero_nst[3] = 0;
+        Tls13ResumptionTicket zt{};
+        ok = ok && Tls13ProcessNewSessionTicket(res_master, zero_nst, sizeof(zero_nst), 10, &zt) && !zt.valid;
+
+        // 5b. Full HRR + cookie + message_hash + PSK binder recomputation + PSK resumption.
+        u8 cli_rand[kClientRandomBytes];
+        u8 sid[kTls13MaxSessionIdBytes];
+        u8 cli_priv[kTls13X25519Bytes];
+        u8 srv_priv[kTls13X25519Bytes];
+        u8 srv_pub[kTls13X25519Bytes];
+        u8 srv_rand[kServerRandomBytes];
+        for (u32 i = 0; i < 32; ++i)
+        {
+            cli_rand[i] = static_cast<u8>(0x10u + i);
+            sid[i] = static_cast<u8>(0x80u + i);
+            cli_priv[i] = static_cast<u8>(0x21u + i);
+            srv_priv[i] = static_cast<u8>(0x51u + i);
+            srv_rand[i] = static_cast<u8>(0xB0u + i);
+        }
+        crypto::X25519Base(srv_pub, srv_priv);
+
+        u8 ch1[1024];
+        const u32 ch1_len = Tls13ClientStartWithPsk(c, cli_rand, sid, 32, cli_priv, "res.test", &ticket, 500, nullptr,
+                                                    nullptr, ch1, sizeof(ch1));
+        ok = ok && ch1_len > 100u && c->psk_offered;
+
+        // Verify ClientHello1 binder on server side.
+        if (ok)
+        {
+            constexpr u32 kBindersWire = 2u + 1u + kTls13HashBytes;
+            Transcript tr_chk{};
+            TranscriptInit(&tr_chk);
+            TranscriptUpdate(&tr_chk, ch1, ch1_len - kBindersWire);
+            u8 th_chk[kTls13HashBytes];
+            TranscriptSnapshot(&tr_chk, th_chk);
+            u8 exp_binder[kTls13HashBytes];
+            ok = ok && Tls13ComputeResumptionBinder(ticket.psk, th_chk, exp_binder) &&
+                 CtEqual(ch1 + ch1_len - kTls13HashBytes, exp_binder, kTls13HashBytes);
+        }
+
+        // Server sends HRR with cookie {0xCA, 0xFE, 0xBA, 0xBE}.
+        static constexpr u8 kHrrMagic[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                             0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                             0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+        u8 hrr_msg[256];
+        u32 hm = 0;
+        hrr_msg[hm++] = kHandshakeServerHello;
+        hrr_msg[hm++] = 0;
+        hrr_msg[hm++] = 0;
+        hrr_msg[hm++] = 0;
+        hrr_msg[hm++] = 0x03;
+        hrr_msg[hm++] = 0x03;
+        CopyBytes13(hrr_msg + hm, kHrrMagic, 32);
+        hm += 32;
+        hrr_msg[hm++] = 32;
+        CopyBytes13(hrr_msg + hm, sid, 32);
+        hm += 32;
+        hrr_msg[hm++] = 0x13;
+        hrr_msg[hm++] = 0x01;
+        hrr_msg[hm++] = 0x00;
+        // Extensions: supported_versions (6) + cookie (10) = 16
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 16;
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 0x2B;
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 0x02;
+        hrr_msg[hm++] = 0x03;
+        hrr_msg[hm++] = 0x04;
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 0x2C;
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 0x06;
+        hrr_msg[hm++] = 0x00;
+        hrr_msg[hm++] = 0x04;
+        hrr_msg[hm++] = 0xCA;
+        hrr_msg[hm++] = 0xFE;
+        hrr_msg[hm++] = 0xBA;
+        hrr_msg[hm++] = 0xBE;
+        hrr_msg[3] = static_cast<u8>(hm - 4);
+
+        u8 hrr_wire[256];
+        const u32 hrr_wire_len = TlsWrapRecord(kContentHandshake, hrr_msg, hm, hrr_wire, sizeof(hrr_wire));
+        u8 ch2_flight[1024];
+        u32 ch2_flight_len = 0;
+        ok = ok && hrr_wire_len > 0 &&
+             Tls13ClientFeedRecord(c, hrr_wire, hrr_wire_len, ch2_flight, sizeof(ch2_flight), &ch2_flight_len) ==
+                 Tls13Result::NeedMore &&
+             c->hrr_seen && c->client_ccs_sent && ch2_flight_len > 6 + 5 + 4;
+
+        // Verify CH2 flight starts with 6-byte CCS + Handshake record, and verify CH2 binder under message_hash || HRR.
+        Transcript srv_tr{};
+        TranscriptInit(&srv_tr);
+        if (ok)
+        {
+            u8 ch1_h[kTls13HashBytes];
+            crypto::Sha256Hash(ch1, ch1_len, ch1_h);
+            u8 mh[4 + kTls13HashBytes] = {0xFE, 0x00, 0x00, static_cast<u8>(kTls13HashBytes)};
+            CopyBytes13(mh + 4, ch1_h, kTls13HashBytes);
+            TranscriptUpdate(&srv_tr, mh, sizeof(mh));
+            TranscriptUpdate(&srv_tr, hrr_msg, hm);
+
+            ok = ok && ch2_flight[0] == kContentChangeCipherSpec && ch2_flight[6] == kContentHandshake;
+            const u32 ch2_msg_len = (static_cast<u32>(ch2_flight[9]) << 8) | ch2_flight[10];
+            ok = ok && (6u + 5u + ch2_msg_len == ch2_flight_len);
+            const u8* ch2_msg = ch2_flight + 11;
+
+            constexpr u32 kBindersWire = 2u + 1u + kTls13HashBytes;
+            Transcript tr_b2 = srv_tr;
+            TranscriptUpdate(&tr_b2, ch2_msg, ch2_msg_len - kBindersWire);
+            u8 th_b2[kTls13HashBytes];
+            TranscriptSnapshot(&tr_b2, th_b2);
+            u8 exp_b2[kTls13HashBytes];
+            ok = ok && Tls13ComputeResumptionBinder(ticket.psk, th_b2, exp_b2) &&
+                 CtEqual(ch2_msg + ch2_msg_len - kTls13HashBytes, exp_b2, kTls13HashBytes);
+            TranscriptUpdate(&srv_tr, ch2_msg, ch2_msg_len);
+        }
+
+        // Server accepts PSK in ServerHello2 (selected_identity = 0) + EncryptedExtensions + Finished.
+        u8 sh2_msg[256];
+        u32 s2 = 0;
+        sh2_msg[s2++] = kHandshakeServerHello;
+        sh2_msg[s2++] = 0;
+        sh2_msg[s2++] = 0;
+        sh2_msg[s2++] = 0;
+        sh2_msg[s2++] = 0x03;
+        sh2_msg[s2++] = 0x03;
+        CopyBytes13(sh2_msg + s2, srv_rand, 32);
+        s2 += 32;
+        sh2_msg[s2++] = 32;
+        CopyBytes13(sh2_msg + s2, sid, 32);
+        s2 += 32;
+        sh2_msg[s2++] = 0x13;
+        sh2_msg[s2++] = 0x01;
+        sh2_msg[s2++] = 0x00;
+        // Extensions: sv(6) + ks(40) + psk(6) = 52
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 52;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x2B;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x02;
+        sh2_msg[s2++] = 0x03;
+        sh2_msg[s2++] = 0x04;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x33;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 36;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x1D;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 32;
+        CopyBytes13(sh2_msg + s2, srv_pub, 32);
+        s2 += 32;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x29;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x02;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[s2++] = 0x00;
+        sh2_msg[3] = static_cast<u8>(s2 - 4);
+        TranscriptUpdate(&srv_tr, sh2_msg, s2);
+
+        u8 sh2_wire[256];
+        const u32 sh2_wire_len = TlsWrapRecord(kContentHandshake, sh2_msg, s2, sh2_wire, sizeof(sh2_wire));
+        // Also feed a compat dummy CCS from server after HRR (before SH2) to exercise App D.4!
+        static constexpr u8 kSrvCcs[6] = {kContentChangeCipherSpec, 0x03, 0x03, 0x00, 0x01, 0x01};
+        u8 dummy_out[64];
+        u32 dummy_out_len = 0;
+        ok = ok && Tls13ClientFeedRecord(c, kSrvCcs, sizeof(kSrvCcs), dummy_out, sizeof(dummy_out), &dummy_out_len) ==
+                       Tls13Result::NeedMore;
+        ok = ok && sh2_wire_len > 0 &&
+             Tls13ClientFeedRecord(c, sh2_wire, sh2_wire_len, dummy_out, sizeof(dummy_out), &dummy_out_len) ==
+                 Tls13Result::NeedMore &&
+             c->psk_accepted && c->state == Tls13State::WaitEncryptedExtensions;
+
+        if (ok)
+        {
+            u8 cli_pub[kTls13X25519Bytes];
+            crypto::X25519Base(cli_pub, cli_priv);
+            u8 shared[kTls13X25519Bytes];
+            crypto::X25519(shared, srv_priv, cli_pub);
+            u8 hello_h[kTls13HashBytes];
+            TranscriptSnapshot(&srv_tr, hello_h);
+            Tls13KeySchedule srv_ks{};
+            Tls13TrafficKeys srv_hs_w{};
+            ok = ok && Tls13DeriveHandshakeSecretsEx(&srv_ks, ticket.psk, shared, hello_h) &&
+                 Tls13DeriveTrafficKeys(srv_ks.server_handshake_traffic_secret, &srv_hs_w);
+
+            // Coalesced EncryptedExtensions + Finished (NO Certificate, NO CertificateVerify).
+            static constexpr u8 kEeMsg[6] = {kHandshakeEncryptedExtensions, 0, 0, 2, 0, 0};
+            TranscriptUpdate(&srv_tr, kEeMsg, sizeof(kEeMsg));
+            u8 hash_ee[kTls13HashBytes];
+            TranscriptSnapshot(&srv_tr, hash_ee);
+            u8 sfin[4 + kTls13HashBytes] = {kHandshakeFinished, 0, 0, static_cast<u8>(kTls13HashBytes)};
+            ok = ok && Tls13FinishedVerifyData(srv_ks.server_handshake_traffic_secret, hash_ee, sfin + 4);
+            TranscriptUpdate(&srv_tr, sfin, sizeof(sfin));
+            u8 srv_flight_plain[sizeof(kEeMsg) + sizeof(sfin)];
+            CopyBytes13(srv_flight_plain, kEeMsg, sizeof(kEeMsg));
+            CopyBytes13(srv_flight_plain + sizeof(kEeMsg), sfin, sizeof(sfin));
+            u8 srv_flight_rec[128];
+            const u32 srv_flight_len =
+                Tls13EncryptRecord(&srv_hs_w, kContentHandshake, srv_flight_plain, sizeof(srv_flight_plain),
+                                   srv_flight_rec, sizeof(srv_flight_rec));
+            u8 cli_fin_rec[128];
+            u32 cli_fin_len = 0;
+            ok = ok && srv_flight_len > 0 &&
+                 Tls13ClientFeedRecord(c, srv_flight_rec, srv_flight_len, cli_fin_rec, sizeof(cli_fin_rec),
+                                       &cli_fin_len) == Tls13Result::Established &&
+                 c->state == Tls13State::Established && c->session.active;
+            // Client must NOT emit a second CCS before client Finished when one preceded CH2.
+            ok = ok && cli_fin_len > 0 && cli_fin_rec[0] == kContentApplicationData;
+
+            Tls13KeyScheduleWipe(&srv_ks);
+            Tls13TrafficKeysWipe(&srv_hs_w);
+            Wipe(shared, sizeof(shared));
+        }
+
+        Tls13ResumptionTicketWipe(&ticket);
+        Wipe(res_master, sizeof(res_master));
+        Wipe(expected_psk, sizeof(expected_psk));
+        Tls13ClientWipe(c);
+        mm::KFree(c);
+        if (!ok)
+        {
+            Tls13SelfTestFail("hrr-psk-resumption");
             return;
         }
     }

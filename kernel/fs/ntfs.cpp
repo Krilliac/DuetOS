@@ -9,6 +9,7 @@
  */
 
 #include "fs/ntfs.h"
+#include "fs/ntfs_internal.h"
 
 #include "arch/x86_64/serial.h"
 #include "drivers/storage/block.h"
@@ -22,48 +23,8 @@
 namespace duetos::fs::ntfs
 {
 
-namespace
+namespace internal
 {
-
-constinit Volume g_volumes[kMaxVolumes] = {};
-u32 g_volume_count = 0;
-
-alignas(16) constinit u8 g_scratch[4096] = {};
-// MFT records are typically 1024 bytes; give ourselves headroom for
-// 4096-byte records (some modern formats).
-alignas(16) constinit u8 g_mft_scratch[4096] = {};
-
-// Driver-wide recursive mutex protecting all module-global scratch buffers
-// (g_scratch, g_mft_scratch, g_rec_scratch, g_data_scratch, g_indx_scratch,
-// g_bitmap_scratch, g_index_stream) and the volume registry under SMP.
-constinit sched::Mutex g_ntfs_mutex = {
-    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
-
-class NtfsGuard
-{
-  public:
-    NtfsGuard()
-    {
-        sched::Task* me = sched::CurrentTask();
-        if (me == nullptr || g_ntfs_mutex.owner == me)
-        {
-            owns_ = false;
-            return;
-        }
-        sched::MutexLock(&g_ntfs_mutex);
-        owns_ = true;
-    }
-    ~NtfsGuard()
-    {
-        if (owns_)
-            sched::MutexUnlock(&g_ntfs_mutex);
-    }
-    NtfsGuard(const NtfsGuard&) = delete;
-    NtfsGuard& operator=(const NtfsGuard&) = delete;
-
-  private:
-    bool owns_ = false;
-};
 
 void ByteZero(void* dst, u64 n)
 {
@@ -72,26 +33,44 @@ void ByteZero(void* dst, u64 n)
         d[i] = 0;
 }
 
-inline bool AddOverflowU64(u64 a, u64 b, u64* out)
+void ByteCopy(void* dst, const void* src, u64 n)
 {
-    if (a > (~0ull) - b)
-        return true;
-    *out = a + b;
-    return false;
+    auto* d = static_cast<u8*>(dst);
+    const auto* s = static_cast<const u8*>(src);
+    for (u64 i = 0; i < n; ++i)
+        d[i] = s[i];
 }
 
-inline bool MulOverflowU64(u64 a, u64 b, u64* out)
-{
-    if (a != 0 && b > (~0ull) / a)
-        return true;
-    *out = a * b;
-    return false;
-}
+constinit sched::Mutex g_ntfs_mutex = {
+    .owner = nullptr, .waiters = {}, .class_id = duetos::sync::kLockClassUnclassified};
 
-inline bool IsPowerOfTwoU32(u32 v)
+alignas(16) constinit u8 g_scratch[4096] = {};
+// MFT records are typically 1024 bytes; give ourselves headroom for
+// 4096-byte records (some modern formats).
+alignas(16) constinit u8 g_mft_scratch[4096] = {};
+
+// Per-volume scratch for a single fixed-up MFT record, one streaming
+// file-data window, one $INDEX_ALLOCATION INDX block, and one
+// non-resident $BITMAP buffer. Module-private, single-threaded
+// boot/probe context (no per-lookup heap allocation, and no large
+// buffers ever land on the caller's stack).
+alignas(16) constinit u8 g_rec_scratch[kMaxMftRecordSize] = {};
+alignas(16) constinit u8 g_data_scratch[kMaxFileReadBytes] = {};
+alignas(16) constinit u8 g_indx_scratch[kMaxIndexBlockSize] = {};
+alignas(16) constinit u8 g_bitmap_scratch[kMaxIndexBitmapBytes] = {};
+
+constinit IndexStream g_index_stream = {};
+constinit IndexStream g_bitmap_stream = {};
+
+} // namespace internal
+
+using namespace internal;
+
+namespace
 {
-    return v != 0 && (v & (v - 1)) == 0;
-}
+
+constinit Volume g_volumes[kMaxVolumes] = {};
+u32 g_volume_count = 0;
 
 // Decode the resident $FILE_NAME UTF-16 name into the caller's
 // ASCII buffer using the project's safe-glyph filter. Returns true
@@ -109,7 +88,7 @@ bool DecodeFileName(const u8* rec, u64 rec_len, const DuetosNtfsFileNameSpan& sp
         // otherwise let this read past the scratch buffer's end.
         if (byte_off + 1 >= rec_len)
             break;
-        const u16 cp = static_cast<u16>(rec[byte_off]) | (static_cast<u16>(rec[byte_off + 1]) << 8);
+        const u16 cp = LoadLe16(rec + byte_off);
         const char c = duetos::util::Utf16CpToSafeAscii(u32(cp));
         if (c == '\0')
             break;
@@ -120,8 +99,14 @@ bool DecodeFileName(const u8* rec, u64 rec_len, const DuetosNtfsFileNameSpan& sp
     return write_pos > 0;
 }
 
+} // namespace
+
+namespace internal
+{
+
 void WalkSystemRecords(Volume& v)
 {
+    v.system_record_count = 0;
     if (v.mft_record_size == 0 || v.mft_record_size > sizeof(g_mft_scratch))
     {
         arch::SerialWrite("[ntfs]   mft record size out of supported range, skipping walk\n");
@@ -182,17 +167,37 @@ void WalkSystemRecords(Volume& v)
     arch::SerialWrite("[ntfs]   parsed ");
     arch::SerialWriteHex(v.system_record_count);
     arch::SerialWrite(" system records\n");
+
+    // Cache $MFT record 0's runlist and metadata LSN when present so
+    // reads/writes follow multi-run $MFT growth without extra I/O.
+    if (NtfsReadMftRecord(v, 0, g_mft_scratch))
+    {
+        DataLocation mft_loc{};
+        if (NtfsResolveData(v, g_mft_scratch, &mft_loc) && mft_loc.valid && !mft_loc.resident)
+            v.mft_data = mft_loc;
+        const u64 rec0_lsn = LoadLe64(g_mft_scratch + 0x08);
+        if (rec0_lsn > v.journal_lsn)
+            v.journal_lsn = rec0_lsn;
+    }
 }
 
-} // namespace
+} // namespace internal
+
+bool NtfsVolumeIsDuetOsOwned(const Volume* v)
+{
+    return v != nullptr && v->volume_serial == kDuetOsVolumeSerial;
+}
+
+bool NtfsVolumeIsWritable(const Volume* v)
+{
+    return NtfsVolumeIsDuetOsOwned(v) && !v->read_only && drivers::storage::BlockDeviceIsWritable(v->block_handle);
+}
 
 ::duetos::core::Result<u32> NtfsProbe(u32 block_handle)
 {
     NtfsGuard guard;
     using ::duetos::core::Err;
     using ::duetos::core::ErrorCode;
-    if (g_volume_count >= kMaxVolumes)
-        return Err{ErrorCode::BadState};
     if (block_handle >= drivers::storage::BlockDeviceCount())
         return Err{ErrorCode::InvalidArgument};
     const u32 sector_size = drivers::storage::BlockDeviceSectorSize(block_handle);
@@ -215,7 +220,29 @@ void WalkSystemRecords(Volume& v)
                                     static_cast<u32>(sizeof(g_scratch))))
         return Err{ErrorCode::Corrupt};
 
-    Volume& v = g_volumes[g_volume_count];
+    u64 mft_start_lba = 0;
+    if (MulOverflowU64(bs.mft_lcn, bs.sectors_per_cluster, &mft_start_lba))
+        return Err{ErrorCode::Corrupt};
+    const u32 bytes_per_cluster = u32(bs.bytes_per_sector) * u32(bs.sectors_per_cluster);
+    const u32 mft_rec_size = duetos_ntfs_decode_mft_record_size(bs.clusters_per_mft_record, bytes_per_cluster);
+    if (mft_rec_size == 0 || mft_rec_size > kMaxMftRecordSize || (mft_rec_size % bs.bytes_per_sector) != 0)
+        return Err{ErrorCode::Corrupt};
+
+    u32 slot_idx = g_volume_count;
+    bool reusing_slot = false;
+    for (u32 i = 0; i < g_volume_count; ++i)
+    {
+        if (g_volumes[i].block_handle == block_handle)
+        {
+            slot_idx = i;
+            reusing_slot = true;
+            break;
+        }
+    }
+    if (!reusing_slot && g_volume_count >= kMaxVolumes)
+        return Err{ErrorCode::BadState};
+
+    Volume& v = g_volumes[slot_idx];
     ByteZero(&v, sizeof(v));
     v.block_handle = block_handle;
     // Field-by-field copy between the Rust struct and the C++
@@ -224,15 +251,16 @@ void WalkSystemRecords(Volume& v)
     v.sectors_per_cluster = bs.sectors_per_cluster;
     v.total_sectors = bs.total_sectors;
     v.mft_lcn = bs.mft_lcn;
-    u64 mft_start_lba = 0;
-    if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba))
-        return Err{ErrorCode::Corrupt};
+    v.mft_mirror_lcn = bs.mft_mirror_lcn;
     v.clusters_per_mft_record = bs.clusters_per_mft_record;
-    const u32 bytes_per_cluster = u32(v.bytes_per_sector) * u32(v.sectors_per_cluster);
-    v.mft_record_size = duetos_ntfs_decode_mft_record_size(v.clusters_per_mft_record, bytes_per_cluster);
-    if (v.mft_record_size == 0 || v.mft_record_size > kMaxMftRecordSize ||
-        (v.mft_record_size % v.bytes_per_sector) != 0)
-        return Err{ErrorCode::Corrupt};
+    v.mft_record_size = mft_rec_size;
+    v.clusters_per_index_block = bs.clusters_per_index_block;
+    v.index_block_size = duetos_ntfs_decode_mft_record_size(v.clusters_per_index_block, bytes_per_cluster);
+    v.volume_serial = bs.volume_serial;
+
+    const bool owned = (v.volume_serial == kDuetOsVolumeSerial);
+    const bool dev_writable = drivers::storage::BlockDeviceIsWritable(block_handle);
+    v.read_only = !(owned && dev_writable);
 
     arch::SerialWrite("[ntfs] probe OK handle=");
     arch::SerialWriteHex(block_handle);
@@ -244,11 +272,22 @@ void WalkSystemRecords(Volume& v)
     arch::SerialWriteHex(v.mft_lcn);
     arch::SerialWrite(" mft_record_size=");
     arch::SerialWriteHex(v.mft_record_size);
-    arch::SerialWrite("\n");
+    arch::SerialWrite(v.read_only ? " [READ-ONLY]\n" : " [DUETOS-RW]\n");
 
     WalkSystemRecords(v);
 
-    return g_volume_count++;
+    // Ownership-gated write registration: register the partition with the
+    // block-layer owned-write chokepoint ONLY for DuetOS-owned writable
+    // NTFS volumes. Foreign NTFS volumes remain strictly read-only.
+    if (!v.read_only)
+    {
+        drivers::storage::BlockOwnedRegionAdd(block_handle, 0, drivers::storage::BlockDeviceSectorCount(block_handle),
+                                              "ntfs-owned");
+    }
+
+    if (!reusing_slot)
+        g_volume_count++;
+    return slot_idx;
 }
 
 u32 NtfsVolumeCount()
@@ -265,6 +304,17 @@ const Volume* NtfsVolumeByIndex(u32 index)
 
 const Volume* NtfsVolumeByHandle(u32 block_handle)
 {
+    for (u32 i = 0; i < g_volume_count; ++i)
+    {
+        if (g_volumes[i].block_handle == block_handle)
+            return &g_volumes[i];
+    }
+    return nullptr;
+}
+
+Volume* NtfsVolumeByHandleMutable(u32 block_handle)
+{
+    NtfsGuard guard;
     for (u32 i = 0; i < g_volume_count; ++i)
     {
         if (g_volumes[i].block_handle == block_handle)
@@ -314,74 +364,7 @@ namespace
 {
 
 // Root directory's well-known MFT record number.
-constexpr u64 kRootDirRecordNum = 5;
-
-inline u16 LoadLe16(const u8* p)
-{
-    return u16(u16(p[0]) | (u16(p[1]) << 8));
-}
-
-inline u32 LoadLe32(const u8* p)
-{
-    return u32(p[0]) | (u32(p[1]) << 8) | (u32(p[2]) << 16) | (u32(p[3]) << 24);
-}
-
-inline u64 LoadLe64(const u8* p)
-{
-    u64 v = 0;
-    for (u32 i = 0; i < 8; ++i)
-        v |= u64(p[i]) << (i * 8);
-    return v;
-}
-
-// Per-volume scratch for a single fixed-up MFT record, one streaming
-// file-data window, one $INDEX_ALLOCATION INDX block, and one
-// non-resident $BITMAP buffer. Module-private, single-threaded
-// boot/probe context (no per-lookup heap allocation, and no large
-// buffers ever land on the caller's stack).
-alignas(16) constinit u8 g_rec_scratch[kMaxMftRecordSize] = {};
-alignas(16) constinit u8 g_data_scratch[kMaxFileReadBytes] = {};
-alignas(16) constinit u8 g_indx_scratch[kMaxIndexBlockSize] = {};
-alignas(16) constinit u8 g_bitmap_scratch[kMaxIndexBitmapBytes] = {};
-
-// Apply the NTFS update-sequence-array fixup to a record read into
-// `rec` (length `rec_size`). The USA replaces the last 2 bytes of
-// every `bytes_per_sector`-sized chunk with a check value; the real
-// bytes live in the USA at `usa_off`. Returns false on an
-// inconsistent check value (torn write / corruption). Shared by FILE
-// (MFT) records and INDX index blocks — both carry the identical
-// usa_offset / usa_count header words.
-bool ApplyUsaFixup(u8* rec, u32 rec_size, u32 bytes_per_sector)
-{
-    if (rec_size < 0x18 || !IsPowerOfTwoU32(bytes_per_sector) || bytes_per_sector < 256)
-        return false;
-    // Record header: usa_offset @ 4 (u16), usa_count @ 6 (u16).
-    // usa_count includes the leading update-sequence-number word, so
-    // there are (usa_count - 1) protected sectors.
-    const u16 usa_off = LoadLe16(rec + 4);
-    const u16 usa_count = LoadLe16(rec + 6);
-    if (usa_off < 0x08 || usa_count < 2)
-        return false;
-    const u32 sectors = u32(usa_count) - 1;
-    // The protected region must exactly cover the record.
-    if (u64(sectors) * bytes_per_sector != rec_size)
-        return false;
-    const u64 usa_end = u64(usa_off) + u64(usa_count) * 2;
-    // USA must lie within sector 0 before its fixup tail word.
-    if (usa_end > rec_size || usa_end > bytes_per_sector - 2)
-        return false;
-    const u16 usn = LoadLe16(rec + usa_off);
-    for (u32 s = 0; s < sectors; ++s)
-    {
-        const u32 tail = (s + 1) * bytes_per_sector - 2; // last word of sector s
-        if (LoadLe16(rec + tail) != usn)
-            return false; // torn write — the check word didn't match the USN
-        const u32 usa_entry = u32(usa_off) + 2 * (s + 1);
-        rec[tail] = rec[usa_entry];
-        rec[tail + 1] = rec[usa_entry + 1];
-    }
-    return true;
-}
+constexpr u64 kRootDirRecordNum = kMftRecordRoot;
 
 // Decode the resident $FILE_NAME UTF-16 name into the caller's ASCII
 // buffer. Mirrors the file-scope DecodeFileName but takes the raw
@@ -398,13 +381,6 @@ void DecodeUtf16Name(const u8* utf16, u32 units, char* out, u32 out_cap)
         out[w++] = c;
     }
     out[w] = '\0';
-}
-
-inline u16 FoldAsciiUpper(u16 cp)
-{
-    if (cp >= u16('a') && cp <= u16('z'))
-        return u16(cp - u16('a') + u16('A'));
-    return cp;
 }
 
 // Compare an ASCII query `target` against a UTF-16LE `$FILE_NAME`
@@ -489,6 +465,50 @@ u32 FindAttributeImpl(const u8* rec, u32 rec_size, u32 want_type, bool match_i30
     return 0;
 }
 
+} // namespace
+
+namespace internal
+{
+
+// Apply the NTFS update-sequence-array fixup to a record read into
+// `rec` (length `rec_size`). The USA replaces the last 2 bytes of
+// every `bytes_per_sector`-sized chunk with a check value; the real
+// bytes live in the USA at `usa_off`. Returns false on an
+// inconsistent check value (torn write / corruption). Shared by FILE
+// (MFT) records and INDX index blocks — both carry the identical
+// usa_offset / usa_count header words.
+bool ApplyUsaFixup(u8* rec, u32 rec_size, u32 bytes_per_sector)
+{
+    if (rec_size < 0x18 || !IsPowerOfTwoU32(bytes_per_sector) || bytes_per_sector < 256)
+        return false;
+    // Record header: usa_offset @ 4 (u16), usa_count @ 6 (u16).
+    // usa_count includes the leading update-sequence-number word, so
+    // there are (usa_count - 1) protected sectors.
+    const u16 usa_off = LoadLe16(rec + 4);
+    const u16 usa_count = LoadLe16(rec + 6);
+    if (usa_off < 0x08 || usa_count < 2)
+        return false;
+    const u32 sectors = u32(usa_count) - 1;
+    // The protected region must exactly cover the record.
+    if (u64(sectors) * bytes_per_sector != rec_size)
+        return false;
+    const u64 usa_end = u64(usa_off) + u64(usa_count) * 2;
+    // USA must lie within sector 0 before its fixup tail word.
+    if (usa_end > rec_size || usa_end > bytes_per_sector - 2)
+        return false;
+    const u16 usn = LoadLe16(rec + usa_off);
+    for (u32 s = 0; s < sectors; ++s)
+    {
+        const u32 tail = (s + 1) * bytes_per_sector - 2; // last word of sector s
+        if (LoadLe16(rec + tail) != usn)
+            return false; // torn write — the check word didn't match the USN
+        const u32 usa_entry = u32(usa_off) + 2 * (s + 1);
+        rec[tail] = rec[usa_entry];
+        rec[tail + 1] = rec[usa_entry + 1];
+    }
+    return true;
+}
+
 // Find the first unnamed attribute of type `want_type` (the main
 // $DATA stream is always unnamed).
 u32 FindAttribute(const u8* rec, u32 rec_size, u32 want_type)
@@ -504,16 +524,16 @@ u32 FindIndexAttribute(const u8* rec, u32 rec_size, u32 want_type)
     return FindAttributeImpl(rec, rec_size, want_type, /*match_i30=*/true);
 }
 
+} // namespace internal
+
+namespace
+{
+
 // ---------------------------------------------------------------------------
 // $I30 directory-index walk: the resident $INDEX_ROOT slice plus the
 // non-resident $INDEX_ALLOCATION INDX blocks (B-tree VCN descent for
 // NtfsFindInDir; $BITMAP-gated enumeration for NtfsEnumerateDir).
 // ---------------------------------------------------------------------------
-
-constexpr u16 kIndexEntryHasSubNode = 0x0001;
-constexpr u16 kIndexEntryLast = 0x0002;
-// NTFS attribute header flags @ +0x0C: compressed (0x0001) | encrypted (0x4000).
-constexpr u16 kAttrFlagUnsupportedMask = 0x4001;
 
 // Visitor for one decoded $I30 index entry. Return true to stop the
 // walk early (e.g. on a name match); false to keep walking.
@@ -560,19 +580,10 @@ bool WalkEntryList(const u8* buf, u32 buf_size, u32 entry, u32 list_end, IndexEn
     return false;
 }
 
-// Decoded non-resident stream geometry: cluster extents in VCN order
-// (including sparse runs with `lcn == kSparseLcn`) plus total mapped
-// byte length. Stored in module-static scratch for $INDEX_ALLOCATION
-// so large runlists never live on the kernel stack.
-struct IndexStream
-{
-    u32 run_count;
-    u64 total_bytes;
-    DataRun runs[kMaxIndexRuns];
-};
+} // namespace
 
-constinit IndexStream g_index_stream = {};
-constinit IndexStream g_bitmap_stream = {};
+namespace internal
+{
 
 // Decode any non-resident attribute's mapping-pairs runlist into
 // `out_runs[0..max_runs)`. Preserves sparse runs (`lcn = kSparseLcn`)
@@ -736,6 +747,11 @@ constinit IndexStream g_bitmap_stream = {};
         return Err{ErrorCode::IoError};
     return {};
 }
+
+} // namespace internal
+
+namespace
+{
 
 // Load the directory's `$BITMAP` ($I30) attribute into `out_bitmap`
 // / `out_len`. Supports both resident bitmaps (pointing straight into
@@ -1123,25 +1139,43 @@ bool FindVisitor(void* p, const DirEntry& e)
     if (sectors_per_record == 0)
         return Err{ErrorCode::InvalidArgument};
 
-    u64 mft_start_lba = 0;
-    u64 rec_off_sectors = 0;
-    u64 rec_lba = 0;
-    u64 rec_end_lba = 0;
-    if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba) ||
-        MulOverflowU64(record_num, sectors_per_record, &rec_off_sectors) ||
-        AddOverflowU64(mft_start_lba, rec_off_sectors, &rec_lba) ||
-        AddOverflowU64(rec_lba, sectors_per_record, &rec_end_lba))
-        return Err{ErrorCode::InvalidArgument};
-    if (v.total_sectors != 0 && rec_end_lba > v.total_sectors)
-        return Err{ErrorCode::IoError};
-    if (drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, out) < 0)
-        return Err{ErrorCode::IoError};
+    if (record_num > 0 && v.mft_data.valid && !v.mft_data.resident && v.mft_data.run_count > 0 &&
+        (v.mft_data.run_count > 1 || v.mft_data.first_lcn != v.mft_lcn))
+    {
+        u64 byte_off = 0;
+        u64 byte_end = 0;
+        if (MulOverflowU64(record_num, v.mft_record_size, &byte_off) ||
+            AddOverflowU64(byte_off, v.mft_record_size, &byte_end))
+            return Err{ErrorCode::InvalidArgument};
+        if (byte_end > v.mft_data.size_bytes)
+            return Err{ErrorCode::NotFound};
+        RESULT_TRY(ReadRunStreamBytes(v, v.mft_data.runs, v.mft_data.run_count, byte_off, v.mft_record_size,
+                                      g_mft_scratch, /*allow_sparse=*/false));
+    }
+    else
+    {
+        u64 mft_start_lba = 0;
+        u64 rec_off_sectors = 0;
+        u64 rec_lba = 0;
+        u64 rec_end_lba = 0;
+        if (MulOverflowU64(v.mft_lcn, v.sectors_per_cluster, &mft_start_lba) ||
+            MulOverflowU64(record_num, sectors_per_record, &rec_off_sectors) ||
+            AddOverflowU64(mft_start_lba, rec_off_sectors, &rec_lba) ||
+            AddOverflowU64(rec_lba, sectors_per_record, &rec_end_lba))
+            return Err{ErrorCode::InvalidArgument};
+        if (v.total_sectors != 0 && rec_end_lba > v.total_sectors)
+            return Err{ErrorCode::IoError};
+        if (drivers::storage::BlockDeviceRead(v.block_handle, rec_lba, sectors_per_record, g_mft_scratch) < 0)
+            return Err{ErrorCode::IoError};
+    }
 
     // "FILE" signature check before fixup touches sector tails.
-    if (LoadLe32(out) != kFileRecordMagic)
+    if (LoadLe32(g_mft_scratch) != kFileRecordMagic)
         return Err{ErrorCode::Corrupt};
-    if (!ApplyUsaFixup(out, v.mft_record_size, bps))
+    if (!ApplyUsaFixup(g_mft_scratch, v.mft_record_size, bps))
         return Err{ErrorCode::Corrupt};
+    if (out != g_mft_scratch)
+        ByteCopy(out, g_mft_scratch, v.mft_record_size);
     return {};
 }
 
@@ -1415,6 +1449,56 @@ bool FindVisitor(void* p, const DirEntry& e)
         dst[i] = 0;
 
     *out_read = remaining;
+    return {};
+}
+
+::duetos::core::Result<void> NtfsLookupPath(const Volume& v, const char* path, DirEntry* out)
+{
+    NtfsGuard guard;
+    using ::duetos::core::Err;
+    using ::duetos::core::ErrorCode;
+    if (path == nullptr || out == nullptr || path[0] == '\0')
+        return Err{ErrorCode::InvalidArgument};
+
+    ByteZero(out, sizeof(*out));
+    const char* p = path;
+    while (*p == '/')
+        ++p;
+    if (*p == '\0')
+    {
+        out->mft_reference = kMftRecordRoot;
+        out->is_directory = true;
+        return {};
+    }
+
+    u64 dir_record = kMftRecordRoot;
+    DirEntry entry{};
+    while (*p != '\0')
+    {
+        char comp[128];
+        u32 ci = 0;
+        while (*p != '\0' && *p != '/' && ci + 1 < sizeof(comp))
+            comp[ci++] = *p++;
+        comp[ci] = '\0';
+        if (*p != '\0' && *p != '/')
+            return Err{ErrorCode::InvalidArgument};
+        while (*p == '/')
+            ++p;
+        if (ci == 0)
+            continue;
+        if (comp[0] == '.' && (comp[1] == '\0' || (comp[1] == '.' && comp[2] == '\0')))
+            return Err{ErrorCode::InvalidArgument};
+
+        RESULT_TRY(NtfsFindInDir(v, dir_record, comp, &entry));
+        if (*p != '\0')
+        {
+            if (!entry.is_directory)
+                return Err{ErrorCode::NotFound};
+            dir_record = entry.mft_reference;
+        }
+    }
+
+    *out = entry;
     return {};
 }
 

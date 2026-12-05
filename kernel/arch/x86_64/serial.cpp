@@ -252,6 +252,78 @@ void WriteCharRaw(char c)
     WriteByteRaw(static_cast<u8>(c));
 }
 
+inline void WriteBytesRaw(const char* data, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+    {
+        WriteCharRaw(data[i]);
+    }
+}
+
+inline void WriteStrRaw(const char* str)
+{
+    for (const char* p = str; *p != '\0'; ++p)
+    {
+        WriteCharRaw(*p);
+    }
+}
+
+inline void WriteHexRaw(u64 value)
+{
+    static constexpr char kDigits[] = "0123456789abcdef";
+    WriteByteRaw('0');
+    WriteByteRaw('x');
+    for (int shift = 60; shift >= 0; shift -= 4)
+    {
+        WriteByteRaw(static_cast<u8>(kDigits[(value >> shift) & 0xF]));
+    }
+}
+
+constexpr u64 kSerialRflagsIfBit = 1ULL << 9;
+
+struct SerialLockScope
+{
+    volatile u32* slot;
+    duetos::sync::IrqFlags irq;
+    bool bypass;
+};
+
+// Save RFLAGS and mask interrupts BEFORE consulting or mutating
+// `g_serial_in_progress_per_cpu`. Previously `*SerialInProgressSlot() = 1`
+// ran with IF=1 right before SpinLockAcquire's internal `Cli()`; any timer
+// preemption + CPU migration in that window left `slot[old_cpu] = 1` and
+// `slot[new_cpu] = 0` while `new_cpu` acquired `g_serial_lock`, causing an
+// immediate SELF-DEADLOCK panic on the first nested `SerialWrite`.
+inline SerialLockScope EnterSerialCritical()
+{
+    const u64 saved_flags = ReadRflags();
+    Cli();
+    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    {
+        if ((saved_flags & kSerialRflagsIfBit) != 0)
+        {
+            Sti();
+        }
+        return {nullptr, {saved_flags}, true};
+    }
+    volatile u32* slot = SerialInProgressSlot();
+    *slot = 1;
+    (void)duetos::sync::SpinLockAcquire(g_serial_lock);
+    return {slot, {saved_flags}, false};
+}
+
+inline void LeaveSerialCritical(const SerialLockScope& s)
+{
+    if (s.bypass)
+    {
+        return;
+    }
+    // Clear the slot BEFORE releasing the lock / restoring IF so no peer CPU
+    // or post-Sti IRQ on this CPU sees slot==1 without the lock held.
+    *s.slot = 0;
+    duetos::sync::SpinLockRelease(g_serial_lock, s.irq);
+}
+
 } // namespace
 
 void SerialInit()
@@ -376,42 +448,16 @@ SerialLineGuard::SerialLineGuard() : m_flags(0), m_owned(false)
     // CPU (an outer SerialLineGuard, or a SerialWrite* critical
     // section that called into code which opens a guard — e.g. the
     // nat-sysinfo structured report), this CPU already holds
-    // g_serial_lock. Acquiring it again self-deadlocks (caught by
-    // the ticket lock's HeldBySelf guard since sync/spinlock gained
-    // deadlock-aware detection). The outer holder already provides
-    // line atomicity, so the correct behaviour is to become a
-    // no-op: don't acquire, don't own, let nested SerialWrite* keep
-    // writing raw under the outer lock. This mirrors the existing
-    // `g_serial_in_progress` bypass every SerialWrite* already has —
-    // closing the asymmetry that was the actual VirtualBox boot
-    // wedge (a silent hang before the detector existed).
-    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    // g_serial_lock. Entering again self-deadlocks; become a no-op so
+    // nested SerialWrite* keep writing raw under the outer lock.
+    // EnterSerialCritical disables IRQs before touching the per-CPU slot
+    // so task migration cannot split the slot write and lock acquire across CPUs.
+    const SerialLockScope s = EnterSerialCritical();
+    if (s.bypass)
     {
         return;
     }
-    // Set the in-progress slot BEFORE acquiring g_serial_lock —
-    // mirrors the SerialWriteX family (which already does
-    // set-before / clear-after) and closes the re-entry window
-    // that was the gui-fuzz SELF-DEADLOCK trigger:
-    //   1. ctor enters SpinLockAcquire(g_serial_lock)
-    //   2. SpinLockAcquire claims a ticket, may spin
-    //   3. INSIDE that acquire (or in the slim
-    //      cli-and-set-owner-cpu window AFTER ticket comes up),
-    //      something on this CPU that ignores IF — NMI / MCE /
-    //      a lockdep-violation logger reached from
-    //      LockdepBeforeAcquire — calls SerialWrite or opens
-    //      another SerialLineGuard, sees slot=0 (we haven't
-    //      reached line 195 yet), and tries to acquire the same
-    //      lock. The HeldBySelf guard correctly fires and
-    //      panics — but it should never have been called: the
-    //      legitimate "ignore the lock on re-entry" path was
-    //      gated only by the slot, which we set too late.
-    // Setting slot=1 first means any re-entry on this CPU during
-    // the acquire takes the slot-bypass (raw serial) path.
-    // Per-CPU slot, so other CPUs are unaffected.
-    *SerialInProgressSlot() = 1;
-    auto irq = duetos::sync::SpinLockAcquire(g_serial_lock);
-    m_flags = irq.rflags;
+    m_flags = s.irq.rflags;
     m_owned = true;
 }
 
@@ -423,34 +469,13 @@ SerialLineGuard::~SerialLineGuard()
     {
         return;
     }
-    // Clear the in-progress flag BEFORE releasing the lock. The
-    // ORIGINAL ordering — release-then-clear — was correct for the
-    // single-CPU bypass-vs-self-recursion case the old comment
-    // describes, but with the slot now PER-CPU it opened a
-    // cross-CPU race: after SpinLockRelease the lock is free + IF
-    // restored, but `slot=1` is still set. A peer CPU acquires the
-    // lock and writes lock-protected bytes; this CPU then takes an
-    // IRQ whose handler calls SerialWrite, sees `slot=1`, bypasses
-    // the lock, and writes raw bytes — the streams interleave at
-    // the UART (observed 2026-05-22 under SMP=8 stress as
-    // `[stress] pre  hea[sched]p_used_KiB=...`).
-    //
-    // Clearing the slot first, while IF is still 0 (the SpinLock
-    // acquire's cli is still in effect for this CPU until
-    // SpinLockRelease's sti at the very end), closes the window:
-    // any IRQ that fires AFTER the release sees `slot=0` and goes
-    // through the normal lock-acquire path; the original
-    // self-recursion concern is no longer applicable because slot
-    // is per-CPU and the same-CPU IRQ would see its own slot=0
-    // anyway.
-    *SerialInProgressSlot() = 0;
-    duetos::sync::IrqFlags flags{m_flags};
-    duetos::sync::SpinLockRelease(g_serial_lock, flags);
+    LeaveSerialCritical({SerialInProgressSlot(), {m_flags}, false});
 }
 
 void SerialWriteByte(u8 byte)
 {
-    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    const SerialLockScope s = EnterSerialCritical();
+    if (s.bypass)
     {
         const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
         const PanicClaimResult c = PanicEmitTryClaim(cpuid);
@@ -461,19 +486,8 @@ void SerialWriteByte(u8 byte)
         }
         return;
     }
-    // Clear the in-progress slot BEFORE releasing the lock — same
-    // ordering SerialLineGuard's dtor uses (see its comment). A
-    // SpinLockGuard would release + restore IF at the close brace and
-    // only THEN clear the slot, leaving the cross-CPU window where this
-    // CPU's slot still reads 1 with the lock free + IF on: an IRQ here
-    // whose handler logs takes the slot-bypass (raw, unlocked) path and
-    // interleaves with a peer CPU that grabbed the freed lock.
-    volatile u32* slot = SerialInProgressSlot();
-    *slot = 1;
-    auto irq = duetos::sync::SpinLockAcquire(g_serial_lock);
     WriteByteRaw(byte);
-    *slot = 0;
-    duetos::sync::SpinLockRelease(g_serial_lock, irq);
+    LeaveSerialCritical(s);
 }
 
 void SerialWrite(const char* str)
@@ -483,14 +497,12 @@ void SerialWrite(const char* str)
         return;
     }
 
-    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    const SerialLockScope s = EnterSerialCritical();
+    if (s.bypass)
     {
         const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
         const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        for (const char* p = str; *p != '\0'; ++p)
-        {
-            WriteCharRaw(*p);
-        }
+        WriteStrRaw(str);
         if (c == kClaimAcquired)
         {
             PanicEmitRelease(cpuid);
@@ -498,16 +510,8 @@ void SerialWrite(const char* str)
         return;
     }
 
-    // Clear the slot before release (not after) — see SerialWriteByte.
-    volatile u32* slot = SerialInProgressSlot();
-    *slot = 1;
-    auto irq = duetos::sync::SpinLockAcquire(g_serial_lock);
-    for (const char* p = str; *p != '\0'; ++p)
-    {
-        WriteCharRaw(*p);
-    }
-    *slot = 0;
-    duetos::sync::SpinLockRelease(g_serial_lock, irq);
+    WriteStrRaw(str);
+    LeaveSerialCritical(s);
 }
 
 void SerialWriteN(const char* data, u64 len)
@@ -517,14 +521,12 @@ void SerialWriteN(const char* data, u64 len)
         return;
     }
 
-    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    const SerialLockScope s = EnterSerialCritical();
+    if (s.bypass)
     {
         const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
         const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        for (u64 i = 0; i < len; ++i)
-        {
-            WriteCharRaw(data[i]);
-        }
+        WriteBytesRaw(data, len);
         if (c == kClaimAcquired)
         {
             PanicEmitRelease(cpuid);
@@ -532,32 +534,18 @@ void SerialWriteN(const char* data, u64 len)
         return;
     }
 
-    // Clear the slot before release (not after) — see SerialWriteByte.
-    volatile u32* slot = SerialInProgressSlot();
-    *slot = 1;
-    auto irq = duetos::sync::SpinLockAcquire(g_serial_lock);
-    for (u64 i = 0; i < len; ++i)
-    {
-        WriteCharRaw(data[i]);
-    }
-    *slot = 0;
-    duetos::sync::SpinLockRelease(g_serial_lock, irq);
+    WriteBytesRaw(data, len);
+    LeaveSerialCritical(s);
 }
 
 void SerialWriteHex(u64 value)
 {
-    static constexpr char kDigits[] = "0123456789abcdef";
-
-    if (g_serial_panic_mode || SerialInProgressOnThisCpu())
+    const SerialLockScope s = EnterSerialCritical();
+    if (s.bypass)
     {
         const u32 cpuid = ::duetos::cpu::CurrentCpuIdOrBsp();
         const PanicClaimResult c = PanicEmitTryClaim(cpuid);
-        WriteByteRaw('0');
-        WriteByteRaw('x');
-        for (int shift = 60; shift >= 0; shift -= 4)
-        {
-            WriteByteRaw(static_cast<u8>(kDigits[(value >> shift) & 0xF]));
-        }
+        WriteHexRaw(value);
         if (c == kClaimAcquired)
         {
             PanicEmitRelease(cpuid);
@@ -565,18 +553,8 @@ void SerialWriteHex(u64 value)
         return;
     }
 
-    // Clear the slot before release (not after) — see SerialWriteByte.
-    volatile u32* slot = SerialInProgressSlot();
-    *slot = 1;
-    auto irq = duetos::sync::SpinLockAcquire(g_serial_lock);
-    WriteByteRaw('0');
-    WriteByteRaw('x');
-    for (int shift = 60; shift >= 0; shift -= 4)
-    {
-        WriteByteRaw(static_cast<u8>(kDigits[(value >> shift) & 0xF]));
-    }
-    *slot = 0;
-    duetos::sync::SpinLockRelease(g_serial_lock, irq);
+    WriteHexRaw(value);
+    LeaveSerialCritical(s);
 }
 
 // ---------------------------------------------------------------------------

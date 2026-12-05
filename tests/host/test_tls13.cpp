@@ -45,13 +45,32 @@
 #include "net/tls.h"
 #include "net/tls13.h"
 #include "net/tls_socket.h"
+#include "duetos_tls.h"
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
+
+static_assert(sizeof(DuetosTls13ServerHello) == 128, "DuetosTls13ServerHello ABI size mismatch");
+static_assert(offsetof(DuetosTls13ServerHello, has_cookie) == 107, "has_cookie offset");
+static_assert(offsetof(DuetosTls13ServerHello, cookie_len) == 108, "cookie_len offset");
+static_assert(offsetof(DuetosTls13ServerHello, psk_identity) == 110, "psk_identity offset");
+static_assert(offsetof(DuetosTls13ServerHello, cookie) == 112, "cookie offset");
+static_assert(offsetof(DuetosTls13ServerHello, has_psk) == 120, "has_psk offset");
+
+static_assert(sizeof(DuetosTls13NewSessionTicket) == 32, "DuetosTls13NewSessionTicket ABI size mismatch");
+static_assert(offsetof(DuetosTls13NewSessionTicket, ticket_lifetime) == 0, "ticket_lifetime offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, ticket_age_add) == 4, "ticket_age_add offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, nonce) == 8, "nonce offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, ticket) == 16, "ticket offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, max_early_data) == 24, "max_early_data offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, ticket_len) == 28, "ticket_len offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, nonce_len) == 30, "nonce_len offset");
+static_assert(offsetof(DuetosTls13NewSessionTicket, has_early_data) == 31, "has_early_data offset");
 
 using namespace duetos;
 using namespace duetos::net::tls;
@@ -847,11 +866,26 @@ struct ClientHelloInfo
     std::string sni;
     bool has_x25519_share = false;
     u8 x25519_share[32] = {};
+    bool has_cookie = false;
+    Bytes cookie;
+    bool has_psk_modes = false;
+    Bytes psk_modes;
+    bool has_psk = false;
+    bool psk_is_last = false;
+    Bytes psk_ticket;
+    u32 psk_obfuscated_age = 0;
+    Bytes psk_binder;
+    u32 psk_trunc_len = 0;
 };
 
 u32 R16(const u8* p)
 {
     return (static_cast<u32>(p[0]) << 8) | p[1];
+}
+
+u32 R32(const u8* p)
+{
+    return (static_cast<u32>(p[0]) << 24) | (static_cast<u32>(p[1]) << 16) | (static_cast<u32>(p[2]) << 8) | p[3];
 }
 
 ClientHelloInfo ParseClientHello(const u8* rec, u32 len)
@@ -941,6 +975,44 @@ ClientHelloInfo ParseClientHello(const u8* rec, u32 len)
                 so += kl;
             }
         }
+        else if (et == 0x002C && elen >= 2)
+        {
+            const u32 ckl = R16(d);
+            if (2 + ckl == elen)
+            {
+                ci.has_cookie = true;
+                ci.cookie.assign(d + 2, d + 2 + ckl);
+            }
+        }
+        else if (et == 0x002D && elen >= 1)
+        {
+            const u32 ml = d[0];
+            if (1 + ml == elen)
+            {
+                ci.has_psk_modes = true;
+                ci.psk_modes.assign(d + 1, d + 1 + ml);
+            }
+        }
+        else if (et == 0x0029 && elen >= 6)
+        {
+            const u32 idl = R16(d);
+            if (2 + idl + 2 <= elen && idl >= 6)
+            {
+                const u32 tlen = R16(d + 2);
+                const u32 bind_len = R16(d + 2 + idl);
+                if (2 + tlen + 4 <= idl && 2 + idl + 2 + bind_len == elen && bind_len >= 1)
+                {
+                    ci.psk_ticket.assign(d + 4, d + 4 + tlen);
+                    ci.psk_obfuscated_age = R32(d + 4 + tlen);
+                    const u32 b0len = d[2 + idl + 2];
+                    if (1 + b0len <= bind_len)
+                        ci.psk_binder.assign(d + 2 + idl + 3, d + 2 + idl + 3 + b0len);
+                    ci.psk_is_last = (eo + elen == el);
+                    ci.psk_trunc_len = static_cast<u32>(ci.msg.size()) - (2u + bind_len);
+                    ci.has_psk = true;
+                }
+            }
+        }
         eo += elen;
     }
     ci.ok = true;
@@ -960,6 +1032,14 @@ struct Srv13Opts
     bool tamper_flight_tag = false;
     bool zero_key_share = false;
     bool hrr = false;
+    u16 hrr_group = 0x001D;
+    bool hrr_omit_group = false;
+    Bytes hrr_cookie;
+    bool hrr_with_psk = false;
+    bool hrr_wrong_cipher = false;
+    bool hrr_send_ccs = false;
+    bool hrr_fragmented = false;
+    bool double_hrr = false;
     bool wrong_session_echo = false;
     bool coalesce = true;
     bool fragment_cert = false;
@@ -974,12 +1054,22 @@ struct Srv13Opts
     bool unsolicited_cert_ext = false;
     bool unsolicited_sh_ext = false;
     bool fragment_sh = false;
+    bool has_expected_psk = false;
+    u8 expected_psk[32] = {};
+    Bytes expected_ticket;
+    bool verify_psk_binder = false;
+    bool accept_psk = false;
+    bool force_sh_psk = false;
+    u16 force_sh_psk_id = 0;
+    bool ignore_psk_and_omit_cv = false;
 };
 
 struct Tls13TestServer : LoopServer
 {
     Srv13Opts o;
     ClientHelloInfo ch;
+    ClientHelloInfo ch1;
+    ClientHelloInfo ch2;
     u8 server_priv[32];
     u8 server_pub[32];
     u8 server_random[32];
@@ -988,8 +1078,13 @@ struct Tls13TestServer : LoopServer
     Tls13TrafficKeys hs_w{}, hs_r{}, app_w{}, app_r{};
     u8 srv_app_secret[32] = {};
     u8 cli_app_secret[32] = {};
+    u8 res_master[32] = {};
     u8 hash_sf[32] = {};
     int stage = 0;
+    u32 hrr_count = 0;
+    bool psk_offered_to_server = false;
+    bool psk_binder_ok = false;
+    bool psk_accepted_by_server = false;
     Bytes app_received;
     int client_key_updates = 0;
     bool failed = false;
@@ -1023,18 +1118,20 @@ struct Tls13TestServer : LoopServer
     {
         if (failed)
             return -1;
-        if (stage == 0)
+        for (const RecSpan& rs : SplitRecords(buf, len))
         {
-            HandleClientHello(buf, len);
-            return failed ? -1 : static_cast<i64>(len);
+            if (rs.type == 20)
+                continue;
+            if (stage == 0)
+                HandleClientHello(rs.whole, rs.whole_len);
+            else if (stage == 1)
+                HandleClientFinished(rs.whole, rs.whole_len);
+            else
+                HandleApp(rs.whole, rs.whole_len);
+            if (failed)
+                return -1;
         }
-        if (stage == 1)
-        {
-            HandleClientFinished(buf, len);
-            return failed ? -1 : static_cast<i64>(len);
-        }
-        HandleApp(buf, len);
-        return failed ? -1 : static_cast<i64>(len);
+        return static_cast<i64>(len);
     }
 
     void HandleClientHello(const u8* buf, u32 len)
@@ -1045,14 +1142,120 @@ struct Tls13TestServer : LoopServer
             Fail("bad ClientHello");
             return;
         }
+        if (hrr_count == 0)
+            ch1 = ch;
+        else
+            ch2 = ch;
+
+        const bool send_hrr_now = o.hrr && (hrr_count == 0 || (o.double_hrr && hrr_count == 1));
+        if (send_hrr_now)
+        {
+            if (hrr_count == 0)
+            {
+                Transcript ch1_tr{};
+                TranscriptInit(&ch1_tr);
+                TranscriptUpdate(&ch1_tr, ch.msg.data(), Len(ch.msg));
+                u8 ch1_hash[32];
+                TranscriptSnapshot(&ch1_tr, ch1_hash);
+                u8 mh[36] = {0xFE, 0x00, 0x00, 0x20};
+                std::memcpy(mh + 4, ch1_hash, 32);
+                TranscriptInit(&tr);
+                TranscriptUpdate(&tr, mh, sizeof(mh));
+            }
+            Bytes hrr;
+            P16(hrr, 0x0303);
+            static const u8 kHrrRandom[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                              0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                              0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+            Append(hrr, kHrrRandom, 32);
+            Bytes sid = ch.session_id;
+            if (o.wrong_session_echo && !sid.empty())
+                sid[0] = static_cast<u8>(sid[0] ^ 0xFF);
+            P8(hrr, Len(sid));
+            Append(hrr, sid);
+            P16(hrr, o.hrr_wrong_cipher ? 0x1302u : 0x1301u);
+            P8(hrr, 0);
+            Bytes ext;
+            P16(ext, 0x002B);
+            P16(ext, 2);
+            P16(ext, 0x0304);
+            if (!o.hrr_omit_group)
+            {
+                P16(ext, 0x0033);
+                P16(ext, 2);
+                P16(ext, o.hrr_group);
+            }
+            if (!o.hrr_cookie.empty())
+            {
+                P16(ext, 0x002C);
+                P16(ext, static_cast<u16>(2u + Len(o.hrr_cookie)));
+                P16(ext, static_cast<u16>(Len(o.hrr_cookie)));
+                Append(ext, o.hrr_cookie);
+            }
+            if (o.hrr_with_psk)
+            {
+                P16(ext, 0x0029);
+                P16(ext, 2);
+                P16(ext, 0);
+            }
+            if (o.unsolicited_sh_ext)
+            {
+                P16(ext, 0x0A0A);
+                P16(ext, 2);
+                P16(ext, 0x1234);
+            }
+            P16(hrr, Len(ext));
+            Append(hrr, ext);
+            const Bytes hrr_msg = Hs(2, hrr);
+            TranscriptUpdate(&tr, hrr_msg.data(), Len(hrr_msg));
+            if (o.fragment_sh || o.hrr_fragmented)
+            {
+                out = Rec(22, Bytes(hrr_msg.begin(), hrr_msg.begin() + 10));
+                Append(out, Rec(22, Bytes(hrr_msg.begin() + 10, hrr_msg.end())));
+            }
+            else
+            {
+                out = Rec(22, hrr_msg);
+            }
+            if (o.hrr_send_ccs && !ch.session_id.empty())
+            {
+                const u8 ccs[6] = {20, 3, 3, 0, 1, 1};
+                Append(out, ccs, 6);
+            }
+            consumed = 0;
+            ++hrr_count;
+            return;
+        }
+
+        if (hrr_count == 0)
+            TranscriptInit(&tr);
+
+        psk_offered_to_server = ch.has_psk;
+        if (ch.has_psk && o.has_expected_psk && ch.psk_ticket == o.expected_ticket)
+        {
+            Transcript btr = tr;
+            TranscriptUpdate(&btr, ch.msg.data(), ch.psk_trunc_len);
+            u8 trunc_hash[32];
+            TranscriptSnapshot(&btr, trunc_hash);
+            u8 expected_binder[32];
+            Tls13ComputeResumptionBinder(o.expected_psk, trunc_hash, expected_binder);
+            psk_binder_ok = (ch.psk_binder == Bytes(expected_binder, expected_binder + 32));
+            if (o.accept_psk && psk_binder_ok)
+                psk_accepted_by_server = true;
+        }
+        if (o.verify_psk_binder && !psk_binder_ok)
+        {
+            Fail("psk binder mismatch");
+            return;
+        }
+        const bool emit_sh_psk = psk_accepted_by_server || o.force_sh_psk;
+
+        TranscriptUpdate(&tr, ch.msg.data(), Len(ch.msg));
         stage = 1;
-        // ServerHello (or HelloRetryRequest).
+        // ServerHello.
         Bytes sh;
         P16(sh, 0x0303);
-        static const u8 kHrrRandom[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
-                                          0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
-                                          0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
-        Append(sh, o.hrr ? kHrrRandom : server_random, 32);
+        Append(sh, server_random, 32);
         Bytes sid = ch.session_id;
         if (o.wrong_session_echo && !sid.empty())
             sid[0] = static_cast<u8>(sid[0] ^ 0xFF);
@@ -1065,20 +1268,18 @@ struct Tls13TestServer : LoopServer
         P16(ext, 2);
         P16(ext, 0x0304);
         P16(ext, 0x0033);
-        if (o.hrr)
-        {
-            P16(ext, 2);
-            P16(ext, 0x001D);
-        }
+        P16(ext, 36);
+        P16(ext, 0x001D);
+        P16(ext, 32);
+        if (o.zero_key_share)
+            ext.insert(ext.end(), 32, 0);
         else
+            Append(ext, server_pub, 32);
+        if (emit_sh_psk)
         {
-            P16(ext, 36);
-            P16(ext, 0x001D);
-            P16(ext, 32);
-            if (o.zero_key_share)
-                ext.insert(ext.end(), 32, 0);
-            else
-                Append(ext, server_pub, 32);
+            P16(ext, 0x0029);
+            P16(ext, 2);
+            P16(ext, o.force_sh_psk_id);
         }
         if (o.unsolicited_sh_ext)
         {
@@ -1099,17 +1300,15 @@ struct Tls13TestServer : LoopServer
             out = Rec(22, sh_msg);
         }
         consumed = 0;
-        if (o.hrr || o.truncate_after_sh)
+        if (o.truncate_after_sh)
             return;
 
-        TranscriptInit(&tr);
-        TranscriptUpdate(&tr, ch.msg.data(), Len(ch.msg));
         TranscriptUpdate(&tr, sh_msg.data(), Len(sh_msg));
         u8 hello_hash[32];
         TranscriptSnapshot(&tr, hello_hash);
         u8 shared[32];
         crypto::X25519(shared, server_priv, ch.x25519_share);
-        if (!Tls13DeriveHandshakeSecrets(&ks, shared, hello_hash))
+        if (!Tls13DeriveHandshakeSecretsEx(&ks, psk_accepted_by_server ? o.expected_psk : nullptr, shared, hello_hash))
         {
             Fail("server key schedule");
             return;
@@ -1159,48 +1358,53 @@ struct Tls13TestServer : LoopServer
             TranscriptUpdate(&tr, cr.data(), Len(cr));
         }
 
-        // Certificate
-        const u8* der = o.use_ec ? kEcCertDer : kRsaCertDer;
-        const u32 der_len = o.use_ec ? sizeof(kEcCertDer) : sizeof(kRsaCertDer);
-        Bytes list;
-        P24(list, der_len);
-        Append(list, der, der_len);
-        if (o.unsolicited_cert_ext)
+        Bytes cert;
+        Bytes cv;
+        if (!psk_accepted_by_server && !o.ignore_psk_and_omit_cv)
         {
-            P16(list, 5); // unsolicited status_request extension
-            P16(list, 0x0005);
-            P16(list, 1);
-            P8(list, 0x01);
-        }
-        else
-        {
-            P16(list, 0);
-        }
-        if (o.extra_intermediate)
-        {
-            P24(list, sizeof(kEcCertDer));
-            Append(list, kEcCertDer, sizeof(kEcCertDer));
-            P16(list, 0);
-        }
-        Bytes cert_body;
-        P8(cert_body, 0);
-        P24(cert_body, Len(list) + (o.malformed_cert ? 1 : 0));
-        Append(cert_body, list);
-        const Bytes cert = Hs(11, cert_body);
-        TranscriptUpdate(&tr, cert.data(), Len(cert));
+            // Certificate
+            const u8* der = o.use_ec ? kEcCertDer : kRsaCertDer;
+            const u32 der_len = o.use_ec ? sizeof(kEcCertDer) : sizeof(kRsaCertDer);
+            Bytes list;
+            P24(list, der_len);
+            Append(list, der, der_len);
+            if (o.unsolicited_cert_ext)
+            {
+                P16(list, 5); // unsolicited status_request extension
+                P16(list, 0x0005);
+                P16(list, 1);
+                P8(list, 0x01);
+            }
+            else
+            {
+                P16(list, 0);
+            }
+            if (o.extra_intermediate)
+            {
+                P24(list, sizeof(kEcCertDer));
+                Append(list, kEcCertDer, sizeof(kEcCertDer));
+                P16(list, 0);
+            }
+            Bytes cert_body;
+            P8(cert_body, 0);
+            P24(cert_body, Len(list) + (o.malformed_cert ? 1 : 0));
+            Append(cert_body, list);
+            cert = Hs(11, cert_body);
+            TranscriptUpdate(&tr, cert.data(), Len(cert));
 
-        // CertificateVerify
-        u8 hash_cert[32];
-        TranscriptSnapshot(&tr, hash_cert);
-        Bytes sig = SignCertVerify(o.use_ec, hash_cert);
-        if (o.tamper_sig)
-            sig[sig.size() / 2] = static_cast<u8>(sig[sig.size() / 2] ^ 0x01);
-        Bytes cv_body;
-        P16(cv_body, o.force_sig_alg != 0 ? o.force_sig_alg : (o.use_ec ? 0x0403u : 0x0804u));
-        P16(cv_body, Len(sig));
-        Append(cv_body, sig);
-        const Bytes cv = Hs(15, cv_body);
-        TranscriptUpdate(&tr, cv.data(), Len(cv));
+            // CertificateVerify
+            u8 hash_cert[32];
+            TranscriptSnapshot(&tr, hash_cert);
+            Bytes sig = SignCertVerify(o.use_ec, hash_cert);
+            if (o.tamper_sig)
+                sig[sig.size() / 2] = static_cast<u8>(sig[sig.size() / 2] ^ 0x01);
+            Bytes cv_body;
+            P16(cv_body, o.force_sig_alg != 0 ? o.force_sig_alg : (o.use_ec ? 0x0403u : 0x0804u));
+            P16(cv_body, Len(sig));
+            Append(cv_body, sig);
+            cv = Hs(15, cv_body);
+            TranscriptUpdate(&tr, cv.data(), Len(cv));
+        }
 
         // Finished
         u8 hash_cv[32];
@@ -1235,15 +1439,19 @@ struct Tls13TestServer : LoopServer
             plains.push_back(ee);
             if (!cr.empty())
                 plains.push_back(cr);
-            if (o.fragment_cert)
+            if (!cert.empty())
             {
-                const size_t half = cert.size() / 2;
-                plains.push_back(Bytes(cert.begin(), cert.begin() + static_cast<long>(half)));
-                plains.push_back(Bytes(cert.begin() + static_cast<long>(half), cert.end()));
+                if (o.fragment_cert)
+                {
+                    const size_t half = cert.size() / 2;
+                    plains.push_back(Bytes(cert.begin(), cert.begin() + static_cast<long>(half)));
+                    plains.push_back(Bytes(cert.begin() + static_cast<long>(half), cert.end()));
+                }
+                else
+                    plains.push_back(cert);
             }
-            else
-                plains.push_back(cert);
-            plains.push_back(cv);
+            if (!cv.empty())
+                plains.push_back(cv);
             plains.push_back(fin);
         }
         bool first = true;
@@ -1284,6 +1492,7 @@ struct Tls13TestServer : LoopServer
                 Fail("client Finished verify_data mismatch");
                 return;
             }
+            TranscriptUpdate(&tr, pt.data(), plen);
             got_fin = true;
         }
         if (!got_fin)
@@ -1291,6 +1500,9 @@ struct Tls13TestServer : LoopServer
             Fail("no client Finished");
             return;
         }
+        u8 hash_cf[32];
+        TranscriptSnapshot(&tr, hash_cf);
+        Tls13DeriveSecret(ks.master_secret, "res master", hash_cf, res_master);
         Tls13DeriveApplicationSecrets(&ks, hash_sf);
         std::memcpy(srv_app_secret, ks.server_application_traffic_secret, 32);
         std::memcpy(cli_app_secret, ks.client_application_traffic_secret, 32);
@@ -1341,19 +1553,36 @@ struct Tls13TestServer : LoopServer
         Tls13NextTrafficSecret(srv_app_secret);
         Tls13DeriveTrafficKeys(srv_app_secret, &app_w);
     }
-    void SendTicket()
+    void SendTicket() { SendCustomTicket(7200u, 0x1234u, Bytes{}, Bytes{1, 2, 3, 4}, false, 0); }
+    void SendCustomTicket(u32 lifetime, u32 age_add, const Bytes& nonce, const Bytes& ticket, bool has_ed, u32 max_ed)
     {
         Bytes b;
-        P16(b, 0);
-        P16(b, 7200); // lifetime
-        P16(b, 0);
-        P16(b, 0x1234); // age_add
-        P8(b, 0);       // nonce len
-        P16(b, 4);      // ticket len
-        const u8 t[4] = {1, 2, 3, 4};
-        Append(b, t, 4);
-        P16(b, 0); // extensions
+        P16(b, static_cast<u16>((lifetime >> 16) & 0xFFFF));
+        P16(b, static_cast<u16>(lifetime & 0xFFFF));
+        P16(b, static_cast<u16>((age_add >> 16) & 0xFFFF));
+        P16(b, static_cast<u16>(age_add & 0xFFFF));
+        P8(b, Len(nonce));
+        Append(b, nonce);
+        P16(b, static_cast<u16>(Len(ticket)));
+        Append(b, ticket);
+        if (has_ed)
+        {
+            P16(b, 8);
+            P16(b, 0x002A);
+            P16(b, 4);
+            P16(b, static_cast<u16>((max_ed >> 16) & 0xFFFF));
+            P16(b, static_cast<u16>(max_ed & 0xFFFF));
+        }
+        else
+        {
+            P16(b, 0);
+        }
         Append(out, EncHs(&app_w, Hs(4, b)));
+    }
+    void DeriveTicketPsk(const Bytes& nonce, u8 out_psk[32]) const
+    {
+        EXPECT_TRUE(Tls13DeriveResumptionPsk(res_master, nonce.empty() ? nullptr : nonce.data(),
+                                             static_cast<u8>(nonce.size()), out_psk));
     }
     void SendAlert(u8 level, u8 desc)
     {
@@ -2153,6 +2382,166 @@ void TestParsersViaWrappers()
     const u8 p3[] = {0, 0, 0};
     EXPECT_FALSE(Tls13StripInnerPlaintext(p3, 3, &ct, &pl));
     EXPECT_FALSE(Tls13StripInnerPlaintext(p3, 0, &ct, &pl));
+
+    // ServerHello HRR cookie + PSK selected_identity parsing.
+    {
+        Bytes hrr;
+        P16(hrr, 0x0303);
+        const u8 hrr_rnd[32] = {0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C,
+                                0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB,
+                                0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C};
+        Append(hrr, hrr_rnd, 32);
+        P8(hrr, 0);
+        P16(hrr, 0x1301);
+        P8(hrr, 0);
+        Bytes ext;
+        P16(ext, 0x002B);
+        P16(ext, 2);
+        P16(ext, 0x0304);
+        P16(ext, 0x0033);
+        P16(ext, 2);
+        P16(ext, 0x001D);
+        P16(ext, 0x002C);
+        P16(ext, 5);
+        P16(ext, 3);
+        P8(ext, 0xDE);
+        P8(ext, 0xAD);
+        P8(ext, 0x01);
+        P16(hrr, Len(ext));
+        Append(hrr, ext);
+
+        Tls13ServerHello parsed{};
+        EXPECT_TRUE(Tls13ParseServerHello(hrr.data(), Len(hrr), &parsed));
+        EXPECT_TRUE(parsed.is_hrr);
+        EXPECT_TRUE(parsed.has_cookie);
+        EXPECT_EQ(parsed.cookie_len, 3u);
+        EXPECT_EQ(parsed.cookie[0], 0xDE);
+        EXPECT_EQ(parsed.cookie[2], 0x01);
+        EXPECT_FALSE(parsed.has_psk);
+
+        // HRR carrying pre_shared_key (41) MUST fail closed.
+        Bytes bad_hrr;
+        P16(bad_hrr, 0x0303);
+        Append(bad_hrr, hrr_rnd, 32);
+        P8(bad_hrr, 0);
+        P16(bad_hrr, 0x1301);
+        P8(bad_hrr, 0);
+        Bytes bad_ext = ext;
+        P16(bad_ext, 0x0029);
+        P16(bad_ext, 2);
+        P16(bad_ext, 0);
+        P16(bad_hrr, Len(bad_ext));
+        Append(bad_hrr, bad_ext);
+        EXPECT_FALSE(Tls13ParseServerHello(bad_hrr.data(), Len(bad_hrr), &parsed));
+
+        // Non-HRR TLS 1.3 ServerHello with PSK selected_identity = 0.
+        Bytes psk_sh;
+        P16(psk_sh, 0x0303);
+        psk_sh.insert(psk_sh.end(), 32, 0x77);
+        P8(psk_sh, 0);
+        P16(psk_sh, 0x1301);
+        P8(psk_sh, 0);
+        Bytes psk_ext;
+        P16(psk_ext, 0x002B);
+        P16(psk_ext, 2);
+        P16(psk_ext, 0x0304);
+        P16(psk_ext, 0x0033);
+        P16(psk_ext, 36);
+        P16(psk_ext, 0x001D);
+        P16(psk_ext, 32);
+        psk_ext.insert(psk_ext.end(), 32, 0x11);
+        P16(psk_ext, 0x0029);
+        P16(psk_ext, 2);
+        P16(psk_ext, 0);
+        P16(psk_sh, Len(psk_ext));
+        Append(psk_sh, psk_ext);
+        Tls13ServerHello psk_parsed{};
+        EXPECT_TRUE(Tls13ParseServerHello(psk_sh.data(), Len(psk_sh), &psk_parsed));
+        EXPECT_FALSE(psk_parsed.is_hrr);
+        EXPECT_FALSE(psk_parsed.has_cookie);
+        EXPECT_TRUE(psk_parsed.has_psk);
+        EXPECT_EQ(psk_parsed.psk_identity, 0u);
+    }
+
+    // NewSessionTicket parsing + PSK/binder derivation + bounds handling.
+    {
+        Bytes nst;
+        P16(nst, 0);
+        P16(nst, 1800);
+        P16(nst, 0xCAFE);
+        P16(nst, 0xBABE);
+        P8(nst, 3); // nonce_len = 3
+        P8(nst, 0x10);
+        P8(nst, 0x20);
+        P8(nst, 0x30);
+        P16(nst, 5); // ticket_len = 5
+        for (u8 i = 1; i <= 5; ++i)
+            P8(nst, i);
+        // Extensions: unknown ext (0x0034, len 1) + early_data (0x002A, len 4)
+        P16(nst, 13);
+        P16(nst, 0x0034);
+        P16(nst, 1);
+        P8(nst, 0x99);
+        P16(nst, 0x002A);
+        P16(nst, 4);
+        P16(nst, 0);
+        P16(nst, 16384);
+
+        Tls13NewSessionTicket pt{};
+        EXPECT_TRUE(Tls13ParseNewSessionTicket(nst.data(), Len(nst), &pt));
+        EXPECT_EQ(pt.ticket_lifetime, 1800u);
+        EXPECT_EQ(pt.ticket_age_add, 0xCAFEBABEu);
+        EXPECT_EQ(pt.nonce_len, 3u);
+        EXPECT_EQ(pt.ticket_len, 5u);
+        EXPECT_TRUE(pt.has_early_data);
+        EXPECT_EQ(pt.max_early_data, 16384u);
+
+        // Truncated prefix must fail.
+        for (u32 n = 0; n < Len(nst); ++n)
+            EXPECT_FALSE(Tls13ParseNewSessionTicket(nst.data(), n, &pt));
+        // Trailing byte must fail.
+        Bytes trailing = nst;
+        P8(trailing, 0);
+        EXPECT_FALSE(Tls13ParseNewSessionTicket(trailing.data(), Len(trailing), &pt));
+
+        // Tls13ProcessNewSessionTicket happy + lifetime=0 + >512B ticket + 255B nonce.
+        u8 rms[32]{};
+        for (u32 i = 0; i < 32; ++i)
+            rms[i] = static_cast<u8>(0x21 + i);
+        Tls13ResumptionTicket rt{};
+        EXPECT_TRUE(Tls13ProcessNewSessionTicket(rms, nst.data(), Len(nst), 42u, &rt));
+        EXPECT_TRUE(rt.valid);
+        EXPECT_EQ(rt.received_tick, 42ull);
+        EXPECT_EQ(rt.ticket_len, 5u);
+        u8 direct_psk[32]{};
+        EXPECT_TRUE(Tls13DeriveResumptionPsk(rms, pt.nonce, pt.nonce_len, direct_psk));
+        EXPECT_TRUE(Eq(rt.psk, direct_psk, 32));
+
+        // 255-byte nonce works cleanly (kMaxContext raised from 64 to 255).
+        Bytes max_nonce(255, 0x5A);
+        u8 big_psk[32]{};
+        EXPECT_TRUE(Tls13DeriveResumptionPsk(rms, max_nonce.data(), 255, big_psk));
+
+        // Valid 0-lifetime ticket returns true with valid=false (non-fatal skip).
+        Bytes zero_life = nst;
+        zero_life[2] = 0;
+        zero_life[3] = 0;
+        EXPECT_TRUE(Tls13ProcessNewSessionTicket(rms, zero_life.data(), Len(zero_life), 1u, &rt));
+        EXPECT_FALSE(rt.valid);
+
+        // Valid >512B ticket returns true with valid=false.
+        Bytes big_tkt;
+        P16(big_tkt, 0);
+        P16(big_tkt, 600);
+        P16(big_tkt, 0);
+        P16(big_tkt, 1);
+        P8(big_tkt, 0);
+        P16(big_tkt, kTls13MaxTicketBytes + 1);
+        big_tkt.insert(big_tkt.end(), kTls13MaxTicketBytes + 1, 0x33);
+        P16(big_tkt, 0);
+        EXPECT_TRUE(Tls13ProcessNewSessionTicket(rms, big_tkt.data(), Len(big_tkt), 1u, &rt));
+        EXPECT_FALSE(rt.valid);
+    }
 }
 
 void TestDowngradeSentinel()
@@ -2375,6 +2764,7 @@ void ExpectEstablished13(TlsSocketState& s)
 
 void TestLoopbackHappyPaths()
 {
+    TlsSocketClearSessionCache();
     for (int variant = 0; variant < 2; ++variant)
     {
         const bool ec = (variant == 1);
@@ -2508,6 +2898,7 @@ void TestLoopbackHappyPaths()
         EXPECT_EQ(TlsSocketSend(sock.get(), c2s.data(), 1), -1);
         EXPECT_EQ(TlsSocketRecv(sock.get(), tiny, sizeof(tiny)), -1);
     }
+    TlsSocketClearSessionCache();
 }
 
 void TestLoopbackShapes()
@@ -2703,7 +3094,37 @@ void TestLoopbackNegative()
     add("tampered-server-finished", [](Srv13Opts& o) { o.tamper_finished = true; });
     add("tampered-flight-aead-tag", [](Srv13Opts& o) { o.tamper_flight_tag = true; });
     add("all-zero-x25519-key-share", [](Srv13Opts& o) { o.zero_key_share = true; });
-    add("hello-retry-request", [](Srv13Opts& o) { o.hrr = true; });
+    add("hrr-unsupported-group",
+        [](Srv13Opts& o)
+        {
+            o.hrr = true;
+            o.hrr_group = 0x0017;
+        });
+    add("hrr-empty-noop",
+        [](Srv13Opts& o)
+        {
+            o.hrr = true;
+            o.hrr_omit_group = true;
+        });
+    add("hrr-session-id-echo-mismatch",
+        [](Srv13Opts& o)
+        {
+            o.hrr = true;
+            o.wrong_session_echo = true;
+        });
+    add("hrr-with-pre-shared-key",
+        [](Srv13Opts& o)
+        {
+            o.hrr = true;
+            o.hrr_with_psk = true;
+        });
+    add("hrr-wrong-cipher",
+        [](Srv13Opts& o)
+        {
+            o.hrr = true;
+            o.hrr_wrong_cipher = true;
+        });
+    add("serverhello-unexpected-psk", [](Srv13Opts& o) { o.force_sh_psk = true; });
     add("session-id-echo-mismatch", [](Srv13Opts& o) { o.wrong_session_echo = true; });
     add("certificate-request-unsupported", [](Srv13Opts& o) { o.send_cert_request = true; });
     add("malformed-encrypted-extensions", [](Srv13Opts& o) { o.bad_ee = true; });
@@ -2711,6 +3132,7 @@ void TestLoopbackNegative()
     add("data-after-server-finished", [](Srv13Opts& o) { o.trailing_after_finished = true; });
     add("server-stops-after-serverhello", [](Srv13Opts& o) { o.truncate_after_sh = true; }, false);
 
+    TlsSocketClearSessionCache();
     for (const NegCase& nc : cases)
     {
         VerifierScope vs;
@@ -2720,8 +3142,8 @@ void TestLoopbackNegative()
         if (ok)
             std::fprintf(stderr, "NEGATIVE CASE ACCEPTED: %s\n", nc.name);
         EXPECT_FALSE(ok);
-        EXPECT_EQ(srv.writes, 1); // we never wrote a Finished / any second flight
-        EXPECT_EQ(srv.stage, 1);
+        EXPECT_EQ(srv.writes, 1); // we never wrote ClientHello2 / Finished
+        EXPECT_EQ(srv.stage, nc.o.hrr ? 0 : 1);
         EXPECT_EQ(sock->version, 0);
         EXPECT_FALSE(sock->t13.active);
         if (nc.expect_conn_failed)
@@ -3202,6 +3624,373 @@ void TestReviewFixCycle1()
     }
 }
 
+void TestHrrLoopback()
+{
+    TlsSocketClearSessionCache();
+
+    // 1. Happy HRR with cookie + server compat CCS + ECDSA cert + app-data.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_cookie = Bytes{0xCA, 0xFE, 0xBA, 0xBE, 0x01, 0x02};
+        o.hrr_send_ccs = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        EXPECT_FALSE(srv.failed);
+        ExpectEstablished13(*sock);
+        EXPECT_EQ(srv.hrr_count, 1u);
+        EXPECT_EQ(srv.writes, 3); // CH1 -> CH2 -> ClientFinished
+        EXPECT_TRUE(srv.ch1.ok && srv.ch2.ok);
+        EXPECT_FALSE(srv.ch1.has_cookie);
+        EXPECT_TRUE(srv.ch2.has_cookie && srv.ch2.cookie == o.hrr_cookie);
+        EXPECT_TRUE(srv.ch1.session_id == srv.ch2.session_id);
+        EXPECT_TRUE(Eq(srv.ch1.random, srv.ch2.random, 32));
+        EXPECT_TRUE(Eq(srv.ch1.x25519_share, srv.ch2.x25519_share, 32));
+        EXPECT_EQ(vs.rec.calls, 1);
+
+        const Bytes m = ToBytes("hrr-app-roundtrip");
+        EXPECT_EQ(TlsSocketSend(sock.get(), m.data(), Len(m)), static_cast<i64>(m.size()));
+        EXPECT_TRUE(srv.app_received == m);
+        srv.SendApp(m);
+        EXPECT_TRUE(RecvAll(*sock) == m);
+    }
+
+    // 2. Fragmented HRR without cookie (key_share-only HRR).
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_fragmented = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock));
+        EXPECT_FALSE(srv.failed);
+        EXPECT_EQ(srv.hrr_count, 1u);
+        EXPECT_EQ(srv.writes, 3);
+        EXPECT_FALSE(srv.ch2.has_cookie);
+    }
+
+    // 3. Middlebox CCS deduplication: Tls13Client emits compat CCS before CH2
+    //    when session_id_len == 32, and does NOT emit a second CCS before ClientFinished.
+    {
+        auto c = std::make_unique<Tls13Client>();
+        Material m;
+        u8 ch[600];
+        const u32 ch_len = Tls13ClientStart(
+            c.get(), m.client_random, m.session_id, 32, m.x25519_priv, kHost,
+            [](const u8*, u32, const u8* const*, const u32*, u32, const char*, void*) { return true; }, nullptr, ch,
+            sizeof(ch));
+        EXPECT_TRUE(ch_len > 0u);
+        EXPECT_FALSE(c->client_ccs_sent);
+
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_cookie = Bytes{0x11, 0x22, 0x33};
+        Tls13TestServer srv(o);
+        srv.consumed = 0;
+        const Bytes rec1 = Rec(22, Bytes(ch, ch + ch_len));
+        EXPECT_EQ(srv.Write(rec1.data(), Len(rec1)), static_cast<i64>(rec1.size()));
+
+        u8 out[2048];
+        u32 out_len = 0;
+        const u32 r1_len = 5u + R16(srv.out.data() + 3);
+        const Tls13Result res1 = Tls13ClientFeedRecord(c.get(), srv.out.data(), r1_len, out, sizeof(out), &out_len);
+        EXPECT_TRUE(res1 == Tls13Result::NeedMore);
+        EXPECT_TRUE(c->hrr_seen);
+        EXPECT_TRUE(c->client_ccs_sent);
+        const std::vector<RecSpan> ch2_recs = SplitRecords(out, out_len);
+        EXPECT_EQ(ch2_recs.size(), 2u);
+        EXPECT_EQ(ch2_recs[0].type, 20); // middlebox CCS emitted once
+        EXPECT_EQ(ch2_recs[1].type, 22); // ClientHello2
+
+        srv.out.clear();
+        srv.consumed = 0;
+        EXPECT_EQ(srv.Write(out, out_len), static_cast<i64>(out_len));
+        EXPECT_FALSE(srv.failed);
+        size_t off = 0;
+        Tls13Result res2 = Tls13Result::NeedMore;
+        while (off + 5 <= srv.out.size() && res2 == Tls13Result::NeedMore)
+        {
+            const u32 rl = 5u + R16(srv.out.data() + off + 3);
+            res2 = Tls13ClientFeedRecord(c.get(), srv.out.data() + off, rl, out, sizeof(out), &out_len);
+            off += rl;
+        }
+        EXPECT_TRUE(res2 == Tls13Result::Established);
+        const std::vector<RecSpan> fin_recs = SplitRecords(out, out_len);
+        EXPECT_EQ(fin_recs.size(), 1u);
+        EXPECT_EQ(fin_recs[0].type, 23); // only ClientFinished; no duplicate CCS!
+        Tls13ClientWipe(c.get());
+    }
+
+    // 4. Double HelloRetryRequest MUST fail closed at writes == 2 (before Finished).
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.double_hrr = true;
+        o.hrr_cookie = Bytes{0xAA, 0xBB};
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_FALSE(Handshake(srv, *sock));
+        EXPECT_EQ(srv.writes, 2); // CH1 -> HRR1 -> CH2 -> HRR2 -> Fail
+        EXPECT_EQ(srv.stage, 0);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+        EXPECT_EQ(vs.rec.calls, 0);
+    }
+}
+
+void TestPskResumptionLoopbackAndCache()
+{
+    TlsSocketClearSessionCache();
+
+    // 1. 1-RTT -> NewSessionTicket -> close wipes resumption_master_secret ->
+    //    cached PSK resumption (0 cert verifier calls).
+    Bytes ticket1 = {0x54, 0x4B, 0x54, 0x2D, 0x30, 0x31, 0x2D, 0x41, 0x42, 0x43};
+    Bytes nonce1 = {'n', 'c', '1'};
+    u8 psk1[32]{};
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        EXPECT_EQ(vs.rec.calls, 1);
+
+        // resumption_master_secret is populated on active session.
+        u8 zeros[32] = {0};
+        EXPECT_FALSE(Eq(sock->t13.resumption_master_secret, zeros, 32));
+        srv.DeriveTicketPsk(nonce1, psk1);
+
+        srv.SendCustomTicket(3600u, 0xA1B2C3D4u, nonce1, ticket1, true, 4096u);
+        srv.SendApp(ToBytes("ticket-delivered"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("ticket-delivered"));
+
+        TlsSocketClose(sock.get());
+        EXPECT_TRUE(Eq(sock->t13.resumption_master_secret, zeros, 32));
+    }
+
+    // 2. Resumed connection hits cache, puts pre_shared_key strictly last,
+    //    passes server binder check, skips Certificate/CertificateVerify.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.has_expected_psk = true;
+        std::memcpy(o.expected_psk, psk1, 32);
+        o.expected_ticket = ticket1;
+        o.verify_psk_binder = true;
+        o.accept_psk = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        EXPECT_FALSE(srv.failed);
+        ExpectEstablished13(*sock);
+        EXPECT_TRUE(srv.psk_offered_to_server);
+        EXPECT_TRUE(srv.psk_binder_ok);
+        EXPECT_TRUE(srv.psk_accepted_by_server);
+        EXPECT_TRUE(srv.ch1.has_psk_modes && srv.ch1.psk_modes == Bytes{1});
+        EXPECT_TRUE(srv.ch1.psk_is_last);
+        EXPECT_EQ(vs.rec.calls, 0);
+
+        const Bytes msg = ToBytes("resumed-data");
+        EXPECT_EQ(TlsSocketSend(sock.get(), msg.data(), Len(msg)), static_cast<i64>(msg.size()));
+        EXPECT_TRUE(srv.app_received == msg);
+        srv.SendApp(msg);
+        EXPECT_TRUE(RecvAll(*sock) == msg);
+        TlsSocketClose(sock.get());
+    }
+
+    // 3. Combined HRR + PSK resumption: ClientHello2 MUST recompute PSK binder
+    //    over Transcript(message_hash || HRR || Truncate(CH2))!
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.hrr = true;
+        o.hrr_cookie = Bytes{0x52, 0x45, 0x54, 0x52, 0x59};
+        o.hrr_send_ccs = true;
+        o.has_expected_psk = true;
+        std::memcpy(o.expected_psk, psk1, 32);
+        o.expected_ticket = ticket1;
+        o.verify_psk_binder = true;
+        o.accept_psk = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        EXPECT_FALSE(srv.failed);
+        EXPECT_EQ(srv.hrr_count, 1u);
+        EXPECT_TRUE(srv.ch1.has_psk && srv.ch2.has_psk && srv.ch2.psk_is_last);
+        EXPECT_TRUE(srv.ch2.has_cookie && srv.ch2.cookie == o.hrr_cookie);
+        EXPECT_FALSE(srv.ch1.psk_binder == srv.ch2.psk_binder);
+        EXPECT_TRUE(srv.psk_binder_ok);
+        EXPECT_TRUE(srv.psk_accepted_by_server);
+        EXPECT_EQ(vs.rec.calls, 0);
+
+        const Bytes msg = ToBytes("hrr-psk-ok");
+        EXPECT_EQ(TlsSocketSend(sock.get(), msg.data(), Len(msg)), static_cast<i64>(msg.size()));
+        srv.SendApp(msg);
+        EXPECT_TRUE(RecvAll(*sock) == msg);
+        TlsSocketClose(sock.get());
+    }
+
+    // 4. Case-insensitive hostname lookup hits cache too.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.has_expected_psk = true;
+        std::memcpy(o.expected_psk, psk1, 32);
+        o.expected_ticket = ticket1;
+        o.verify_psk_binder = true;
+        o.accept_psk = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, "TLS13-LOOPBACK.DUETOS.TEST"));
+        EXPECT_TRUE(srv.psk_accepted_by_server);
+        EXPECT_EQ(vs.rec.calls, 0);
+    }
+
+    // 5. Server ignores PSK -> falls back cleanly to 1-RTT full handshake
+    //    (verifies Certificate/CertificateVerify and evicts ignored ticket).
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.has_expected_psk = true;
+        std::memcpy(o.expected_psk, psk1, 32);
+        o.expected_ticket = ticket1;
+        o.verify_psk_binder = true;
+        o.accept_psk = false; // ignore PSK
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        EXPECT_FALSE(srv.failed);
+        EXPECT_TRUE(srv.psk_offered_to_server);
+        EXPECT_FALSE(srv.psk_accepted_by_server);
+        EXPECT_EQ(vs.rec.calls, 1);
+
+        // Because server ignored PSK, the rejected ticket was evicted.
+        Srv13Opts o2;
+        o2.use_ec = true;
+        Tls13TestServer srv2(o2);
+        auto sock2 = NewSock();
+        EXPECT_TRUE(Handshake(srv2, *sock2, kHost));
+        EXPECT_FALSE(srv2.psk_offered_to_server);
+    }
+
+    // 6. Negative PSK / NST hostiles + TlsSocketClearSessionCache:
+    auto seedTicket = [&](const char* host)
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, host));
+        srv.DeriveTicketPsk(nonce1, psk1);
+        srv.SendCustomTicket(3600u, 0x01020304u, nonce1, ticket1, false, 0u);
+        srv.SendApp(ToBytes("ok"));
+        EXPECT_TRUE(RecvAll(*sock) == ToBytes("ok"));
+        TlsSocketClose(sock.get());
+    };
+
+    // 6a. Server does not select PSK in ServerHello, yet omits Certificate/CV -> FAIL.
+    seedTicket(kHost);
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.ignore_psk_and_omit_cv = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_FALSE(Handshake(srv, *sock, kHost));
+        EXPECT_EQ(srv.writes, 1);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+    }
+
+    // 6b. Server selects out-of-range psk_identity = 1 -> FAIL.
+    seedTicket(kHost);
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        o.has_expected_psk = true;
+        std::memcpy(o.expected_psk, psk1, 32);
+        o.expected_ticket = ticket1;
+        o.force_sh_psk = true;
+        o.force_sh_psk_id = 1;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_FALSE(Handshake(srv, *sock, kHost));
+        EXPECT_EQ(srv.writes, 1);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+    }
+
+    // 6c. TlsSocketClearSessionCache removes the ticket.
+    seedTicket(kHost);
+    TlsSocketClearSessionCache();
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        EXPECT_FALSE(srv.psk_offered_to_server);
+        EXPECT_EQ(vs.rec.calls, 1);
+    }
+
+    // 6d. Malformed post-handshake NewSessionTicket in TlsSocketRecv fails closed.
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        Tls13TestServer srv(o);
+        auto sock = NewSock();
+        EXPECT_TRUE(Handshake(srv, *sock, kHost));
+        // Type 4 (NewSessionTicket) with truncated 3-byte body (needs >= 12).
+        const Bytes bad_nst = Hs(4, Bytes{0x00, 0x01, 0x02});
+        Append(srv.out, srv.EncHs(&srv.app_w, bad_nst));
+        u8 b[16]{};
+        EXPECT_EQ(TlsSocketRecv(sock.get(), b, sizeof(b)), -1);
+        EXPECT_FALSE(sock->t13.active);
+        EXPECT_TRUE(sock->conn.state == State::Failed);
+    }
+
+    // 7. Bounded 8-slot LRU eviction: seeding 9 distinct hosts evicts host0
+    //    while host1..host8 remain cached and offer PSK.
+    TlsSocketClearSessionCache();
+    const char* lru_hosts[9] = {"lru0.duetos.test", "lru1.duetos.test", "lru2.duetos.test",
+                                "lru3.duetos.test", "lru4.duetos.test", "lru5.duetos.test",
+                                "lru6.duetos.test", "lru7.duetos.test", "lru8.duetos.test"};
+    for (int i = 0; i < 9; ++i)
+        seedTicket(lru_hosts[i]);
+
+    {
+        VerifierScope vs;
+        Srv13Opts o;
+        o.use_ec = true;
+        Tls13TestServer srv0(o);
+        auto s0 = NewSock();
+        EXPECT_TRUE(Handshake(srv0, *s0, lru_hosts[0]));
+        EXPECT_FALSE(srv0.psk_offered_to_server); // lru0 was evicted
+        EXPECT_EQ(vs.rec.calls, 1);
+
+        Tls13TestServer srv8(o);
+        auto s8 = NewSock();
+        EXPECT_TRUE(Handshake(srv8, *s8, lru_hosts[8]));
+        EXPECT_TRUE(srv8.psk_offered_to_server); // lru8 survived in cache
+    }
+    TlsSocketClearSessionCache();
+}
+
 } // namespace
 
 int main()
@@ -3221,5 +4010,7 @@ int main()
     TestSelfTests();
     TestClientStartApi();
     TestReviewFixCycle1();
+    TestHrrLoopback();
+    TestPskResumptionLoopbackAndCache();
     return duetos_host_test::finish_main("tls13");
 }

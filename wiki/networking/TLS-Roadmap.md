@@ -266,10 +266,14 @@ Sourced from live `// GAP:` markers — re-derive with
   `TlsSocketSetVerifier` fails closed (refuses the server chain). Browser /
   `wget` callers install `net::x509::Verify`; loopback self-tests install an
   explicit test verifier.
-- **TLS 1.3 + TLS 1.2 ECDHE/RSA suites.** No session resumption / 0-RTT PSK,
-  no HelloRetryRequest round-trip, no OCSP / CRL revocation, no constant-time
-  hardening of the asymmetric paths. Hosted tests: `tests/host/test_tls13.cpp`
-  and `tests/host/test_tls12_ecdhe.cpp`.
+- **TLS 1.3 (incl. HRR + PSK resumption) + TLS 1.2 ECDHE/RSA suites.**
+  HelloRetryRequest (RFC 8446 §4.1.4/§4.4.1 transcript replacement + cookie
+  echo + duplicate-HRR fail-closed) and PSK session resumption (`NewSessionTicket`
+  + `pre_shared_key` + PSK binder + full-handshake fallback) are implemented and
+  verified in `tls_rust` (93/93 tests), `fuzz_tls` (selectors 5, 12, 13), and
+  `tests/host/test_tls13.cpp` + `tests/host/test_tls12_ecdhe.cpp`. No 0-RTT early
+  data, no client authentication, no OCSP / CRL revocation, and no constant-time
+  hardening of the asymmetric paths remain open.
 
 ## Troubleshooting
 

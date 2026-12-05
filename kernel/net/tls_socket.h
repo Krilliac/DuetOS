@@ -109,7 +109,12 @@ struct TlsSocketState
 ///   - TLS 1.2: the existing RSA key-exchange path, unchanged. A TLS 1.2 /
 ///     1.1 ServerHello carrying the RFC 8446 §4.1.3 downgrade sentinel
 ///     aborts the handshake.
-///   - HelloRetryRequest and anything else unrecognised fail closed.
+///   - TLS 1.3: supports HelloRetryRequest (RFC 8446 §4.1.4 / §4.4.1, single
+///     retry with cookie echo and synthetic message_hash transcript) and
+///     session resumption via NewSessionTicket + PSK + PSK binder when
+///     `hostname` matches a cached ticket; falls back cleanly to 1-RTT full
+///     handshake if the server ignores the offered PSK.
+///   - Anything else unrecognised fails closed.
 /// Emits the ClientHello (with SNI = hostname), loops reading server
 /// records and writing what the state machine emits until Established
 /// (server Finished verified) or failure.
@@ -147,9 +152,13 @@ i64 TlsSocketRecv(TlsSocketState* s, u8* buf, u32 cap);
 
 /// Tear the connection down: marks the state machine Failed so a stale
 /// state can't be reused and wipes every traffic secret / key (TLS 1.2
-/// master secret + write keys, TLS 1.3 traffic secrets + keys); the
-/// underlying transport (socket) is owned and closed by the caller.
+/// master secret + write keys, TLS 1.3 traffic secrets + keys, and
+/// resumption master secret); the underlying transport (socket) is owned
+/// and closed by the caller.
 void TlsSocketClose(TlsSocketState* s);
+
+/// Clear and zeroise all cached TLS 1.3 session resumption tickets.
+void TlsSocketClearSessionCache();
 
 /// net::Socket-backed convenience: open a TCP socket to (ip, port),
 /// then drive the TLS handshake with SNI = host. On success, fills

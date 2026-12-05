@@ -10,6 +10,7 @@
 #include "fs/fat32.h"
 #include "fs/file_route.h"
 #include "fs/mount.h"
+#include "fs/ntfs.h"
 #include "fs/ramfs.h"
 #include "fs/tmpfs.h"
 #include "fs/vfs.h"
@@ -142,6 +143,62 @@ i64 SnapshotRamVol(const char* abs_path, fat32::DirEntry*& out_entries, u32& out
     return 0;
 }
 
+i64 SnapshotNtfs(const ntfs::Volume* v, const char* rel_path, fat32::DirEntry*& out_entries, u32& out_count)
+{
+    using fat32::DirEntry;
+    if (v == nullptr || rel_path == nullptr)
+        return -1;
+    ntfs::DirEntry probe{};
+    if (!ntfs::NtfsLookupPath(*v, rel_path, &probe) || !probe.is_directory)
+        return -1;
+    constexpr u64 kCap = core::Process::kWin32DirEntryMax;
+    auto* raw = static_cast<ntfs::DirEntry*>(mm::KMalloc(sizeof(ntfs::DirEntry) * kCap));
+    if (raw == nullptr)
+        return -1;
+    u32 raw_count = 0;
+    if (!ntfs::NtfsEnumerateDir(*v, probe.mft_reference, raw, static_cast<u32>(kCap), &raw_count))
+    {
+        mm::KFree(raw);
+        return -1;
+    }
+    auto* buf = static_cast<DirEntry*>(mm::KMalloc(sizeof(DirEntry) * kCap));
+    if (buf == nullptr)
+    {
+        mm::KFree(raw);
+        return -1;
+    }
+    u8* rec_scratch = (v->mft_record_size > 0 && v->mft_record_size <= ntfs::kMaxMftRecordSize)
+                          ? static_cast<u8*>(mm::KMalloc(v->mft_record_size))
+                          : nullptr;
+    for (u32 i = 0; i < raw_count; ++i)
+    {
+        DirEntry& dst = buf[i];
+        for (u32 k = 0; k < sizeof(dst.name); ++k)
+            dst.name[k] = '\0';
+        for (u32 k = 0; raw[i].name[k] != '\0' && k + 1 < sizeof(dst.name); ++k)
+            dst.name[k] = raw[i].name[k];
+        dst.attributes = raw[i].is_directory ? 0x10u : 0x00u;
+        dst.first_cluster = i + 1;
+        u64 child_size = 0;
+        if (!raw[i].is_directory && rec_scratch != nullptr &&
+            static_cast<bool>(ntfs::NtfsReadMftRecord(*v, raw[i].mft_reference, rec_scratch)))
+        {
+            ntfs::DataLocation dloc{};
+            if (static_cast<bool>(ntfs::NtfsResolveData(*v, rec_scratch, &dloc)) && dloc.valid)
+                child_size = dloc.size_bytes;
+        }
+        dst.size_bytes = (child_size > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<u32>(child_size);
+        dst.mtime_time = 0;
+        dst.mtime_date = 0;
+    }
+    if (rec_scratch != nullptr)
+        mm::KFree(rec_scratch);
+    mm::KFree(raw);
+    out_entries = buf;
+    out_count = raw_count;
+    return 0;
+}
+
 } // namespace
 
 i32 DirSnapshotOpen(core::Process* proc, const char* path)
@@ -201,6 +258,15 @@ i32 DirSnapshotOpen(core::Process* proc, const char* path)
             return -1;
         }
         is_ramvol = true;
+    }
+    else if (me != nullptr && me->fs_type == FsType::Ntfs && sub != nullptr)
+    {
+        const ntfs::Volume* nv = ntfs::NtfsVolumeByHandle(me->block_handle);
+        if (nv == nullptr || SnapshotNtfs(nv, sub, entries, count) < 0)
+        {
+            AbortDirSlot(proc, static_cast<u32>(slot));
+            return -1;
+        }
     }
     else
     {

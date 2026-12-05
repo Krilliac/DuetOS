@@ -350,14 +350,13 @@ landed.)
   Correct (the recursive-entry handling in `Fat32Guard::Fat32Guard`
   is the standard pattern) but **two saturation corners** are
   visible without rewriting the locking:
-  1. **Priority inversion** — there is no priority inheritance
-     today. A low-priority task holding the mutex while a
-     high-priority task waits is blocked by a peer at the same
-     scheduling class. v0 has one priority band so the symptom
-     is "fair-share starvation under contention," not a hard
-     hang — but `Process::win32_priority_class` is wired
-     (T8-01-followon) and the moment band-aware enqueue lands
-     this becomes a real inversion.
+  1. **Priority inversion — RESOLVED (Wave 7):** Bounded Priority
+     Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`, `sched.cpp`)
+     dynamically donates blocked waiters' effective bands up lock chains
+     (capped at `kPiMaxChainDepth = 8`), tracks per-mutex boost maxima,
+     suppresses MLFQ CPU-burn decay while boosted, and restores
+     `effective_band` cleanly on release/cancellation (`[sched-pi-selftest]`,
+     `test_sched_pi.cpp`).
   2. **Livelock under wake-storm** — many tasks repeatedly
      contesting `g_fat32_mutex` spend cycles waking + parking
      instead of doing FS work. Repro under stress=cpu workloads
@@ -1279,7 +1278,7 @@ are ABI — do not reuse retired numbers.
 | T4-03 | gfx | P2 | Intel iGPU Gen9+/Xe driver basics: GTT setup, command ring, 2D blitter acceleration (PCI probe + register peek + software fallback landed). | BitBlt-heavy paths use the Intel blitter instead of software fills. |
 | T5-03 | mm | P2 | Real KASLR in the UEFI loader (memory-map scan, random 2 MiB-aligned base in a 64 MiB window, boot-info handoff, boot-log report). **Same work as Linux-CVE Class II follow-up.** | Two cold boots show different kernel `.text` load addresses. |
 | T6-05 | win32 | complete — 2026-12-04 | MSVC x64 C++ EH captures the caller's complete aligned `CONTEXT`, validates bounded PE unwind metadata, restores GPR/XMM state, binds by-value and reference catches from HandlerType metadata, decodes compressed FH4 metadata in `__CxxFrameHandler4` (`fh4_decode.h` + `pe_unwind_bounds.h`), defers catch execution to `TARGET_UNWIND` so crossed-frame destructors run first, and supports `throw;` rethrow plus throwing a new exception from inside a catch funclet across both FH3 and FH4 via the per-thread active-catch stack (`userland/libs/vcruntime140/cxx_rethrow.h`, pinned by `tests/host/test_cxxeh_rethrow.cpp`). Remaining incremental extensions are non-trivial copy-ctor catch objects and ESTypeList. | `cxxeh_pe` prints all eight subtest PASS markers (`int-catch`, `class-ref-catch`, `destructor-unwind`, `catch-all`, `nested-rethrow`, `cross-function-rethrow`, `throw-from-catch`, `rethrow-caught-in-catch`), `[cxxeh] RESULT PASS`, and exits 0. |
-| T7-04 | fs | P2 | Scoped NTFS write: create, write, truncate, delete, rename with MFT/index/journal/bitmap updates; no compression/encryption/ADS for v0. | PEs can perform basic writes to NTFS volumes. |
+| T7-04 | fs | complete — 2026-12-04 | Ownership-gated scoped NTFS write (`kernel/fs/ntfs_write.cpp`, `ntfs.h`, `ntfs_internal.h`, `ntfs_rust`, `file_route.cpp`, `dir_snapshot.cpp`): strictly enforces `kDuetOsVolumeSerial` + writable block device (`ErrorCode::PermissionDenied` on foreign partitions); implements create, write, resident↔non-resident `$DATA` promote/demote, past-EOF gap zero-fill, truncate, delete, rename, `$Bitmap` cluster/MFT allocation with rollback on error, `$I30` `$INDEX_ROOT`→`$INDEX_ALLOCATION` INDX spill, bounded `$LogFile` `RCRD`/`DLOG` commit journal, and `FsBackingKind::Ntfs` VFS/Win32 routing + directory snapshots. Compression, encryption, ADS, and USN replay remain out of scope. | `[ntfs-selftest] PASS` + `[fs/route-ntfs-selftest] PASS` + `tests/host/test_ntfs_write.cpp` PASS. |
 | T8-01-followon | sched | complete — 2026-12-04 | 4 MLFQ bands from `win32_priority_class` plus behavioural aging/decay (`kernel/sched/mlfq_policy.h` + `sched.cpp`): sustained CPU burn demotes across bands (`kBandDemoteTicks = {2, 4, 6, 0}`), `SchedYield` does not reset decay, voluntary sleep/block wakes restore `base_band`, and bounded per-CPU aging sweeps (`kAgePromoteTicks = 25`) promote starved demoted tasks step-by-step back toward `base_band` while preserving `kLowBandEscapeValve` and immediate runtime `SetPriorityClass` sync. | `[mlfq-aging-selftest] PASS (decay + interactive-boost + starvation-aging)` at boot + `tests/host/test_mlfq_aging.cpp` PASS. |
 
 ---
@@ -1658,7 +1657,7 @@ done, it is merely written.
 ### Tier 4 — storage and filesystems
 
 37. **Native journaling FS** with checksums; **COW snapshots**.
-38. **NTFS write** (read-only today), **ext4 write**.
+38. **ext4 write** (foreign NTFS partitions remain strictly read-only; DuetOS-owned scoped NTFS write landed in Wave 7 as T7-04).
 39. **exFAT cluster-chain growth** — writes are bounded today.
 40. **TRIM/discard**, **NVMe namespace management**, **software RAID**.
 41. **File-change notification** (`ReadDirectoryChangesW` / inotify).
@@ -1676,8 +1675,12 @@ done, it is merely written.
     by `no_std` Rust parsers in `kernel/net/tls_rust/` (`duetos_tls13_*`,
     80/80 Rust tests, extended `fuzz_tls` selectors 5–9). Verified via
     `tests/host/test_tls13.cpp` (RFC 8448 vectors + loopback handshake) and
-    `[net/tls-selftest] PASS (rfc8446 tls13)`. Remaining GAPs: PSK/0-RTT
-    resumption, HelloRetryRequest round-trip, client auth, and TLS 1.2 ECDHE.
+    `[net/tls-selftest] PASS (rfc8446 tls13)` + `[tls-socket-selftest] PASS`.
+    Wave 7 added HelloRetryRequest (RFC 8446 §4.1.4/§4.4.1 transcript
+    replacement, cookie echo, duplicate-HRR rejection) and PSK session
+    resumption (`NewSessionTicket` §4.6.1, `pre_shared_key` + binder +
+    full-handshake fallback; 93/93 `tls_rust` tests, `fuzz_tls` selectors
+    5/12/13). Remaining GAPs: 0-RTT early data and client authentication.
 46. **IPv6 dual-stack.**
 47. **Firewall / packet filter**, **NAT + bridging**.
 48. **WireGuard**, **QUIC / HTTP3**, **DNS-over-HTTPS**, **mDNS**.

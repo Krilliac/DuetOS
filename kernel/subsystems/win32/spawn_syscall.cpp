@@ -473,7 +473,8 @@ bool AcquireParentStdioBundle(::duetos::core::Process* parent, const ::duetos::c
                 }
             }
             else if (kind == Process::FsBackingKind::Fat32 || kind == Process::FsBackingKind::Ramfs ||
-                     kind == Process::FsBackingKind::DuetFs || kind == Process::FsBackingKind::RamVol)
+                     kind == Process::FsBackingKind::DuetFs || kind == Process::FsBackingKind::Ntfs ||
+                     kind == Process::FsBackingKind::RamVol)
             {
                 out->file_handles[i] = candidates[i];
                 out->has_file_stream = true;

@@ -226,7 +226,7 @@ named export is real. Page-level limits:
 | `msvcp140` | 159 | `userland/libs/msvcp140/` |
 | `msvcrt_32` | 150 | `userland/libs/msvcrt_32/` |
 | `msvcrt` | 210 | `userland/libs/msvcrt/` |
-| `ntdll_32` | 77 | `userland/libs/ntdll_32/` |
+| `ntdll_32` | 83 | `userland/libs/ntdll_32/` |
 | `ntdll` | 620 | `userland/libs/ntdll/` |
 | `ole32_32` | 24 | `userland/libs/ole32_32/` |
 | `ole32` | 39 | `userland/libs/ole32/` |

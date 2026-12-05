@@ -50,8 +50,9 @@ extern "C"
     bool duetos_tls_parse_server_key_exchange(const uint8_t* body, uint32_t len, DuetosTlsServerKeyExchangeView* out);
 
     // ---- TLS 1.3 (RFC 8446) ingress parsers --------------------------
-    // Mirror `DuetosTls13ServerHello` / `DuetosTls13Certificate` in
-    // kernel/net/tls_rust/src/lib.rs (#[repr(C)], same field order).
+    // Mirror `DuetosTls13ServerHello`, `DuetosTls13NewSessionTicket`,
+    // and `DuetosTls13Certificate` in kernel/net/tls_rust/src/lib.rs
+    // (#[repr(C)], same field order).
 
     typedef struct DuetosTls13ServerHello
     {
@@ -65,7 +66,25 @@ extern "C"
         uint8_t is_hrr;           // random == HelloRetryRequest magic
         uint8_t session_id_len;   // <= 32
         uint8_t session_id[32];
+        uint8_t has_cookie;    // 0/1 (populated ONLY when is_hrr != 0 and EXT_COOKIE present)
+        uint16_t cookie_len;   // cookie byte length iff has_cookie != 0
+        uint16_t psk_identity; // selected_identity (populated ONLY on non-HRR TLS 1.3 SH when has_psk != 0)
+        const uint8_t* cookie; // aliases caller's `body` iff has_cookie != 0
+        uint8_t has_psk;       // 0/1
+        uint8_t _pad[7];
     } DuetosTls13ServerHello;
+
+    typedef struct DuetosTls13NewSessionTicket
+    {
+        uint32_t ticket_lifetime;
+        uint32_t ticket_age_add;
+        const uint8_t* nonce;  // aliases caller's `body` (NULL iff nonce_len == 0)
+        const uint8_t* ticket; // aliases caller's `body`
+        uint32_t max_early_data;
+        uint16_t ticket_len;
+        uint8_t nonce_len;
+        uint8_t has_early_data;
+    } DuetosTls13NewSessionTicket;
 
     // Pointers alias the caller's `body`; intermediates beyond 8 are
     // silently dropped.
@@ -91,6 +110,7 @@ extern "C"
                                         const uint8_t** out_sig, uint32_t* out_sig_len);
     bool duetos_tls13_strip_inner_plaintext(const uint8_t* pt, uint32_t len, uint8_t* out_content_type,
                                             uint32_t* out_payload_len);
+    bool duetos_tls13_parse_new_session_ticket(const uint8_t* body, uint32_t len, DuetosTls13NewSessionTicket* out);
 
 #ifdef __cplusplus
 }

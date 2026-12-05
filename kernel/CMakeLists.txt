@@ -795,6 +795,46 @@ else()
 endif()
 list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_WINDOW_HEADER}")
 
+# pe32_seh.exe — freestanding i386 (PE32) end-to-end SEH3 + SEH4 + HW-fault test.
+# Imports from ntdll.dll (KiUserExceptionDispatcher, RtlRaiseException,
+# NtRaiseException, NtContinue, ZwContinue, RtlUnwind, RtlCaptureContext) and
+# kernel32.dll (RaiseException, RtlUnwind, GetProcAddress), and validates both
+# vcruntime140_32.dll and msvcrt_32.dll _except_handler3 / _except_handler4_common
+# plus real kernel #PF / #DE delivery via Win32DeliverException.
+set(DUETOS_PE32_SEH_SRC "${CMAKE_SOURCE_DIR}/userland/apps/pe32_seh/pe32_seh.c")
+set(DUETOS_PE32_SEH_EXE "${CMAKE_CURRENT_BINARY_DIR}/pe32_seh.exe")
+set(DUETOS_PE32_SEH_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated_pe32_seh_pe.h")
+if(MINGW_W64_I686_GCC)
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_EXE}"
+        COMMAND "${MINGW_W64_I686_GCC}"
+                -nostdlib -ffreestanding -fno-stack-protector -mno-stack-arg-probe
+                -e _mainCRTStartup -Wl,--subsystem,console -Wl,--entry,_mainCRTStartup
+                -o "${DUETOS_PE32_SEH_EXE}" "${DUETOS_PE32_SEH_SRC}"
+                -lntdll -lkernel32
+        DEPENDS "${DUETOS_PE32_SEH_SRC}"
+        COMMENT "Cross-compiling pe32_seh.exe (i386 PE32 SEH3/SEH4/fault dispatch test)"
+        VERBATIM)
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}"
+                "${DUETOS_PE32_SEH_EXE}" "${DUETOS_PE32_SEH_HEADER}"
+                kBinPe32SehBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_PE32_SEH_EXE}" "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Embedding pe32_seh PE"
+        VERBATIM)
+else()
+    add_custom_command(
+        OUTPUT "${DUETOS_PE32_SEH_HEADER}"
+        COMMAND python3 "${DUETOS_EMBED_BLOB_SCRIPT}" --empty
+                "${DUETOS_PE32_SEH_HEADER}"
+                kBinPe32SehBytes --namespace "duetos::fs::generated"
+        DEPENDS "${DUETOS_EMBED_BLOB_SCRIPT}"
+        COMMENT "Emitting pe32_seh PE stub (i686 mingw absent)"
+        VERBATIM)
+endif()
+list(APPEND DUETOS_KERNEL_SHARED_SOURCES "${DUETOS_PE32_SEH_HEADER}")
+
 # rsrc_pe.exe — PE32 test for the `.rsrc` rung: loads strings and binary
 # resources out of its OWN embedded resource section. windres compiles
 # rsrc_pe.rc into a genuine Windows-toolchain resource tree, which is the
@@ -1321,6 +1361,7 @@ duetos_embed_blob(generated_kernel32_32_dll.h
         ${_kernel32_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/kernel32_32/kernel32_32.def"
         "${CMAKE_SOURCE_DIR}/userland/libs/common/duet32_syscall.h"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/user32_32/user32_32_mui_paths.h"
     COMMENT "Compiling + embedding kernel32_32.dll (i386 PE32 companion)")
 
@@ -1335,6 +1376,7 @@ duetos_embed_blob(generated_msvcrt_32_dll.h
     EXTRA_DEPS
         ${_msvcrt_32_srcs}
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/msvcrt_32.def"
+        "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h"
         "${CMAKE_SOURCE_DIR}/userland/libs/msvcrt_32/chkstk.S"
     COMMENT "Compiling + embedding msvcrt_32.dll (i386 PE32 companion)")
 
@@ -1374,6 +1416,8 @@ macro(duetos_embed_32bit_stub_dll name base_va symbol)
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_math_ieee754.h")
     elseif("${name}" STREQUAL "steam_api")
         list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/steam_api/steam_appid_parse.h")
+    elseif("${name}" STREQUAL "ntdll" OR "${name}" STREQUAL "vcruntime140")
+        list(APPEND _extra_32_deps "${CMAKE_SOURCE_DIR}/userland/libs/common/duet_seh32.h")
     endif()
     add_custom_command(
         OUTPUT "${_hdr}"

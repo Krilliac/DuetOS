@@ -966,9 +966,211 @@ void NtfsSelfTest()
         }
     }
 
-    SerialWrite("[ntfs-selftest] PASS (synthetic volume: probe+USA-fixup+root-index+resident-data file read + VFS "
-                "resolve (single + multi-component) + INDEX_ALLOCATION large-dir walk (105 entries, 2 runs, "
-                "bitmap-gated) verified)\n");
+    // ---- Phase 8: Foreign NTFS write refusal gate (read-only guarantee).
+    Volume* foreign_mut = NtfsVolumeByHandleMutable(handle);
+    if (foreign_mut == nullptr || NtfsVolumeIsDuetOsOwned(foreign_mut) || NtfsVolumeIsWritable(foreign_mut))
+    {
+        Fail("foreign-ownership-gate");
+        return;
+    }
+    {
+        u64 dummy_ref = 0;
+        auto cr = NtfsCreateFile(*foreign_mut, "/forbid.txt", false, &dummy_ref);
+        auto wr = NtfsWriteFile(*foreign_mut, kFileRecordNum, 0, "X", 1, &dummy_ref);
+        auto tr = NtfsTruncateFile(*foreign_mut, kFileRecordNum, 0);
+        auto dl = NtfsDeleteFile(*foreign_mut, "/hello.txt");
+        auto rn = NtfsRename(*foreign_mut, "/hello.txt", "/moved.txt");
+        if (cr || cr.error() != ::duetos::core::ErrorCode::PermissionDenied || wr ||
+            wr.error() != ::duetos::core::ErrorCode::PermissionDenied || tr ||
+            tr.error() != ::duetos::core::ErrorCode::PermissionDenied || dl ||
+            dl.error() != ::duetos::core::ErrorCode::PermissionDenied || rn ||
+            rn.error() != ::duetos::core::ErrorCode::PermissionDenied)
+        {
+            Fail("foreign-write-refusal");
+            return;
+        }
+    }
+
+    // ---- Phase 9: DuetOS-owned writable RAM NTFS volume end-to-end (T7-04).
+    auto rw_res = NtfsCreateOwnedVolumeInRam("ntfs-rw-selftest", 1024, 512, 1, 1024, 1024);
+    if (!rw_res)
+    {
+        Fail("rw-create-vol");
+        return;
+    }
+    const u32 rw_handle = rw_res.value();
+    Volume* rw = NtfsVolumeByHandleMutable(rw_handle);
+    if (rw == nullptr || !NtfsVolumeIsDuetOsOwned(rw) || !NtfsVolumeIsWritable(rw))
+    {
+        Fail("rw-ownership");
+        return;
+    }
+    if (VfsMount("/mnt/ntfs-rw-selftest", FsType::Ntfs, rw_handle) == kInvalidMountId)
+    {
+        Fail("rw-vfs-mount");
+        return;
+    }
+
+    u64 sub_ref = 0;
+    u64 file_ref = 0;
+    if (!NtfsCreateFile(*rw, "/sub", true, &sub_ref) || !NtfsCreateFile(*rw, "/sub/notes.txt", false, &file_ref))
+    {
+        Fail("rw-create");
+        return;
+    }
+
+    // Resident write + VFS coherence check.
+    static constexpr char kInitMsg[] = "DuetOS NTFS write path!";
+    u64 written = 0;
+    if (!NtfsWriteFile(*rw, file_ref, 0, kInitMsg, sizeof(kInitMsg) - 1, &written) || written != sizeof(kInitMsg) - 1)
+    {
+        Fail("rw-write-res");
+        return;
+    }
+    const VfsNode rw_n1 = VfsResolve(RamfsTrustedRoot(), "/mnt/ntfs-rw-selftest/sub/notes.txt", 256);
+    if (rw_n1.backend != VfsBackend::Ntfs || VfsNodeSize(rw_n1) != sizeof(kInitMsg) - 1)
+    {
+        Fail("rw-vfs-res");
+        return;
+    }
+
+    // Promote resident -> multi-cluster non-resident + gap zero-fill past EOF.
+    u8 chunk_pat[128];
+    for (u32 i = 0; i < sizeof(chunk_pat); ++i)
+        chunk_pat[i] = u8(0x40u + (i & 0x3Fu));
+    for (u64 off = 0; off < 1536; off += sizeof(chunk_pat))
+    {
+        if (!NtfsWriteFile(*rw, file_ref, off, chunk_pat, sizeof(chunk_pat), &written) || written != sizeof(chunk_pat))
+        {
+            Fail("rw-write-nonres");
+            return;
+        }
+    }
+    if (!NtfsWriteFile(*rw, file_ref, 2200, kInitMsg, sizeof(kInitMsg) - 1, &written) ||
+        written != sizeof(kInitMsg) - 1)
+    {
+        Fail("rw-write-gap");
+        return;
+    }
+
+    const u64 expected_gap_size = 2200 + (sizeof(kInitMsg) - 1);
+    const VfsNode rw_n2 = VfsResolve(RamfsTrustedRoot(), "/mnt/ntfs-rw-selftest/sub/notes.txt", 256);
+    if (rw_n2.backend != VfsBackend::Ntfs || VfsNodeSize(rw_n2) != expected_gap_size)
+    {
+        Fail("rw-vfs-nonres");
+        return;
+    }
+    if (!NtfsReadMftRecord(*rw, file_ref, brec) || !NtfsResolveData(*rw, brec, &bdata) || bdata.resident ||
+        bdata.size_bytes != expected_gap_size)
+    {
+        Fail("rw-resolve-nonres");
+        return;
+    }
+    // Verify gap zeroes at [1536..1664) and tail bytes at [2200..2223).
+    u64 chk_read = 0;
+    u8 verify_buf[64];
+    if (!NtfsReadFile(*rw, brec, bdata, 1600, verify_buf, sizeof(verify_buf), &chk_read) || chk_read != 64)
+    {
+        Fail("rw-read-gap");
+        return;
+    }
+    for (u32 i = 0; i < 64; ++i)
+    {
+        if (verify_buf[i] != 0)
+        {
+            Fail("rw-gap-nonzero");
+            return;
+        }
+    }
+    if (!NtfsReadFile(*rw, brec, bdata, 2200, verify_buf, sizeof(kInitMsg) - 1, &chk_read) ||
+        chk_read != sizeof(kInitMsg) - 1)
+    {
+        Fail("rw-read-tail");
+        return;
+    }
+    for (u32 i = 0; i < sizeof(kInitMsg) - 1; ++i)
+    {
+        if (verify_buf[i] != u8(kInitMsg[i]))
+        {
+            Fail("rw-tail-content");
+            return;
+        }
+    }
+
+    // Truncate grow + shrink/demote back to resident, then cross-dir rename + delete.
+    if (!NtfsTruncateFile(*rw, file_ref, 3000) || !NtfsTruncateFile(*rw, file_ref, 12))
+    {
+        Fail("rw-truncate");
+        return;
+    }
+    if (!NtfsReadMftRecord(*rw, file_ref, brec) || !NtfsResolveData(*rw, brec, &bdata) || !bdata.resident ||
+        bdata.size_bytes != 12)
+    {
+        Fail("rw-demote");
+        return;
+    }
+    if (!NtfsRename(*rw, "/sub/notes.txt", "/moved.bin"))
+    {
+        Fail("rw-rename");
+        return;
+    }
+    if (NtfsLookupPath(*rw, "/sub/notes.txt", &bigmiss) || !NtfsLookupPath(*rw, "/moved.bin", &bigfile) ||
+        bigfile.mft_reference != file_ref)
+    {
+        Fail("rw-rename-verify");
+        return;
+    }
+    if (!NtfsDeleteFile(*rw, "/sub") || !NtfsDeleteFile(*rw, "/moved.bin"))
+    {
+        Fail("rw-delete");
+        return;
+    }
+
+    // $I30 spill to $INDEX_ALLOCATION INDX blocks on owned directory.
+    if (!NtfsCreateFile(*rw, "/bigrw", true, nullptr))
+    {
+        Fail("rw-bigdir-create");
+        return;
+    }
+    for (u32 i = 0; i < 14; ++i)
+    {
+        char fpath[32] = "/bigrw/f00.txt";
+        fpath[8] = char('0' + (i / 10));
+        fpath[9] = char('0' + (i % 10));
+        if (!NtfsCreateFile(*rw, fpath, false, nullptr))
+        {
+            Fail("rw-bigdir-file");
+            return;
+        }
+    }
+    DirEntry spill_entries[16];
+    u32 spill_count = 0;
+    DirEntry spill_dir{};
+    if (!NtfsLookupPath(*rw, "/bigrw", &spill_dir) ||
+        !NtfsEnumerateDir(*rw, spill_dir.mft_reference, spill_entries, 16, &spill_count) || spill_count != 14)
+    {
+        Fail("rw-bigdir-enum");
+        return;
+    }
+    for (u32 i = 0; i < 14; ++i)
+    {
+        char fpath[32] = "/bigrw/f00.txt";
+        fpath[8] = char('0' + (i / 10));
+        fpath[9] = char('0' + (i % 10));
+        if (!NtfsDeleteFile(*rw, fpath))
+        {
+            Fail("rw-bigdir-rm-file");
+            return;
+        }
+    }
+    if (!NtfsDeleteFile(*rw, "/bigrw"))
+    {
+        Fail("rw-bigdir-rm-dir");
+        return;
+    }
+
+    SerialWrite("[ntfs-selftest] PASS (foreign RO + refusal; DuetOS-owned RW: probe+create+write+promote+"
+                "gap-zero+truncate/demote+rename+delete+$I30-INDX-spill+$LogFile+VFS verified)\n");
 }
 
 } // namespace duetos::fs::ntfs

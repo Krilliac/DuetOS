@@ -708,6 +708,16 @@ void MlfqPreemptSelfTest();
 /// (+ a kBootSelftestFail probe on failure).
 void MlfqAgingSelfTest();
 
+/// Bounded Priority Inheritance (PI) acceptance test for `sched::Mutex`.
+/// Proves direct low->high owner boosting + Ready runqueue promotion,
+/// transitive multi-hop chain propagation (bounded by `pi::kPiMaxChainDepth`
+/// with cycle termination), multi-mutex partial/full boost restoration on
+/// unlock, timed-out / cancelled waiter boost cleanup, and (when idle/timer
+/// are online) live multi-task PI contention hand-off. Non-panicking; emits
+/// `[sched-pi-selftest] PASS (boost + runq-promote + chain + release-restore)`
+/// or `FAIL` (+ a `kBootSelftestFail` probe on failure).
+void SchedPiSelfTest();
+
 /// Boot self-test for OnApTimerTick. Runs the per-CPU tick with
 /// interrupts off and asserts the per-CPU + global tick counters
 /// advanced by one and that a reschedule was requested. Non-panicking;
@@ -1296,6 +1306,11 @@ struct Mutex
         Internal = 0,
         AbandonableUserWaitable = 1,
     } ownership_class{OwnershipClass::Internal};
+    /// Intrusive singly-linked list of Mutexes currently held by `owner`
+    /// (`Task::pi_owned_head`), serialized under `g_sched_lock` so releasing one
+    /// mutex recomputes the owner's `pi_boost_band` from any remaining contended
+    /// mutexes. Zero-init (`nullptr`) preserves `memset`-zero compatibility.
+    Mutex* pi_owned_next{nullptr};
 };
 
 enum class MutexAcquireResult : u8

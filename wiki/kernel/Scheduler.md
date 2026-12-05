@@ -407,13 +407,15 @@ must transition `Ready` and re-enqueue.
   path is Roadmap **B2-followup** steps 3-4, deferred until a profile
   shows contention (rewriting the context-switch UAF handshake isn't
   worth the risk unprofiled).
-- **MLFQ bands, no decay or inheritance.** Four bands derived from
-  `win32_priority_class` (landed 2026-06-10 — see Runqueue above): a
-  high-priority thread preempts a lower one within one tick. v0 has
-  **no quantum-burn demotion / aging** (band is fixed by priority
-  class, not behaviour) and **no priority inheritance** on
-  `sched::Mutex` — the escape valve is the only inversion mitigation
-  (GAP-marked). Placement is band-blind on the aggregate length.
+- **MLFQ bands with behavioral aging and Bounded Priority Inheritance.** Four
+  bands derived from `win32_priority_class` (`kernel/sched/mlfq_policy.h`) plus
+  Wave 6 CPU-burn decay / interactive wake boost / starvation aging sweeps, and
+  Wave 7 Bounded Priority Inheritance on `sched::Mutex` (`kernel/sched/pi_policy.h`,
+  transitive lock chains capped at `kPiMaxChainDepth = 8`, cycle termination,
+  multi-mutex max-waiter tracking, decay suppression while PI-boosted,
+  `[sched-pi-selftest] PASS`, `tests/host/test_sched_pi.cpp`). Placement still
+  uses aggregate runqueue length, and `kLowBandEscapeValve = 8` prevents global
+  starvation across runnable tasks.
 - **No userland scheduling specifics in the core yet.** Ring 3 entry
   added TSS + IST stacks and CR3 swap on context switch where the
   target task's `AddressSpace` differs.
