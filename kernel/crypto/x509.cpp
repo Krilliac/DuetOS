@@ -45,6 +45,18 @@ bool ParseAlgorithmId(const asn1::Element& algo, SignatureAlgo* out)
         return false;
     if (asn1::OidEquals(oid, kOidSha256WithRsa, sizeof(kOidSha256WithRsa)))
         *out = SignatureAlgo::Sha256WithRsa;
+    else if (asn1::OidEquals(oid, kOidSha384WithRsa, sizeof(kOidSha384WithRsa)))
+        *out = SignatureAlgo::Sha384WithRsa;
+    else if (asn1::OidEquals(oid, kOidSha512WithRsa, sizeof(kOidSha512WithRsa)))
+        *out = SignatureAlgo::Sha512WithRsa;
+    else if (asn1::OidEquals(oid, kOidRsaSsaPss, sizeof(kOidRsaSsaPss)))
+        *out = SignatureAlgo::RsaSsaPss;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha256, sizeof(kOidEcdsaSha256)))
+        *out = SignatureAlgo::EcdsaWithSha256;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha384, sizeof(kOidEcdsaSha384)))
+        *out = SignatureAlgo::EcdsaWithSha384;
+    else if (asn1::OidEquals(oid, kOidEcdsaSha512, sizeof(kOidEcdsaSha512)))
+        *out = SignatureAlgo::EcdsaWithSha512;
     else if (asn1::OidEquals(oid, kOidSha1WithRsa, sizeof(kOidSha1WithRsa)))
         *out = SignatureAlgo::Sha1WithRsa;
     return true;
@@ -182,11 +194,17 @@ bool ParseTbs(const asn1::Element& tbs, Certificate* out)
     // serialNumber
     if (!step_next())
         return false;
-    // signature AlgorithmIdentifier (inside TBS — separate
-    // from the outer signatureAlgorithm; spec requires they
-    // match)
-    if (!step_next())
-        return false;
+    // signature AlgorithmIdentifier (inside TBS — separate from the outer
+    // signatureAlgorithm; RFC 5280 §4.1.1.2 requires they match identically).
+    {
+        asn1::Element inner_algo{};
+        if (asn1::Read(tbs.value + off, tbs.len - off, &inner_algo) != asn1::Status::Ok ||
+            inner_algo.tag != asn1::kTagSequence)
+            return false;
+        out->tbs_sig_algo = tbs.value + off;
+        out->tbs_sig_algo_len = inner_algo.header_len + inner_algo.len;
+        off += inner_algo.header_len + inner_algo.len;
+    }
     // issuer Name
     if (!step_next())
         return false;
@@ -333,6 +351,17 @@ Status Parse(const u8* der, u32 der_len, Certificate* out)
         return Status::BadSignatureAlgorithm;
     if (!ParseAlgorithmId(sig_algo, &out->sig_algo))
         return Status::BadSignatureAlgorithm;
+    out->outer_sig_algo = outer.value + algo_off;
+    out->outer_sig_algo_len = sig_algo.header_len + sig_algo.len;
+    // RFC 5280 §4.1.1.2 / §4.1.2.3: outer signatureAlgorithm MUST match
+    // inner TBSCertificate.signature identically.
+    if (out->tbs_sig_algo == nullptr || out->tbs_sig_algo_len == 0 || out->tbs_sig_algo_len != out->outer_sig_algo_len)
+        return Status::BadSignatureAlgorithm;
+    for (u32 i = 0; i < out->outer_sig_algo_len; ++i)
+    {
+        if (out->tbs_sig_algo[i] != out->outer_sig_algo[i])
+            return Status::BadSignatureAlgorithm;
+    }
     // signature BIT STRING
     const u32 sig_off = algo_off + sig_algo.header_len + sig_algo.len;
     asn1::Element sig_bs{};

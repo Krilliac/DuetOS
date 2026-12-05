@@ -11,28 +11,31 @@
  * much simpler boot record layout but still shares the 0x55AA
  * boot signature at offset 510.
  *
- * The root directory is a chain of 32-byte directory entries
- * starting at `first_cluster_of_root`. Each logical "file" is
- * made of a primary entry (type 0x85 File Directory Entry),
- * followed by a stream-extension entry (type 0xC0, carries
- * size + first-cluster + name length), followed by 1..17 file-
- * name entries (type 0xC1, each carries 15 UTF-16 chars). We
- * walk the root cluster only (no recursion) and parse each triad
- * into a `DirEntry` record.
+ * The root directory is a FAT-chained sequence of 32-byte directory
+ * entries starting at `first_cluster_of_root`. Each logical "file"
+ * is made of a primary entry (type 0x85 File Directory Entry),
+ * followed by a stream-extension entry (type 0xC0, carries size +
+ * first-cluster + name length), followed by 1..17 file-name entries
+ * (type 0xC1, each carries 15 UTF-16 chars, up to 255 code units =
+ * 19 slots = 608 bytes). We walk the root directory's full cluster
+ * chain (no subdirectory recursion), assembling dirent sets across
+ * sector and cluster boundaries into `DirEntry` records.
  *
  * Scope:
  *   - Signature probe + boot-sector record.
- *   - Root-directory walk (first cluster only — a multi-cluster
- *     root would need the FAT walk, which is deferred).
- *   - Up to kMaxDirEntries entries captured per volume.
+ *   - Multi-cluster root-directory walk with cross-sector and
+ *     cross-cluster dirent-set assembly (up to 255-character names).
+ *   - Up to kMaxDirEntries entries captured per volume snapshot
+ *     (on-disk root lookups walk the full chain beyond that cap).
  *   - Root-directory file mutation: write-in-place, append/grow,
- *     create, truncate. Mirrors the proven FAT32 write path
+ *     create (growing the root directory cluster chain as needed),
+ *     truncate. Mirrors the proven FAT32 write path
  *     (kernel/fs/fat32_write.cpp + fat32_create.cpp): allocate
  *     free clusters, chain them through the FAT (4-byte LE
  *     entries, EOC == 0xFFFFFFFF), flip the allocation-bitmap
  *     bits, then plant / patch the File (0x85) + Stream-Extension
- *     (0xC0) + FileName (0xC1) dirent set with a correct
- *     SetChecksum and NameHash.
+ *     (0xC0) + FileName (0xC1) dirent set across arbitrary sector
+ *     and cluster boundaries with exact SetChecksum and NameHash.
  *   - Offset-aware root-directory file read (ExfatReadAt), mirroring
  *     fat32::Fat32ReadAt. This is the read-dispatch entry point the
  *     VFS mount tier (VfsBackend::Exfat, fs/vfs.h) drives; a volume
@@ -40,7 +43,7 @@
  *
  * Not in scope (precise GAPs annotated at the call sites):
  *   - Subdirectory targets — create/append/truncate operate on
- *     the ROOT directory's first cluster only.
+ *     the ROOT directory only.
  *   - Up-case-table-aware name hashing — v0 up-cases ASCII
  *     a-z → A-Z only; the on-disk Up-case Table dirent is not
  *     parsed, so names with non-ASCII letters hash with their raw
@@ -59,6 +62,132 @@ namespace duetos::fs::exfat
 inline constexpr u32 kMaxVolumes = 8;
 inline constexpr u32 kMaxDirEntries = 32;
 inline constexpr u64 kBootSectorLba = 0;
+
+/// Maximum UTF-16 code units in an exFAT filename (exFAT spec §7.4.1.1).
+inline constexpr u32 kMaxNameUnits = 255;
+
+/// Maximum 32-byte directory entry slots in a single exFAT File dirent set.
+/// Standard File (0x85) + StreamExt (0xC0) + 17 FileName (0xC1) = 19 slots
+/// (608 bytes); capped at 32 slots (1024 bytes) to tolerate extra benign
+/// secondary entries while bounding scratch storage.
+inline constexpr u32 kMaxDirentSetSlots = 32;
+
+/// Hard bound on clusters traversed in a root directory cluster chain
+/// (guards against hostile or cyclic FAT tables; strictly <= kMaxChainClusters).
+inline constexpr u32 kMaxRootDirClusters = 1024;
+
+/// Logical-to-physical coordinates for a 32-byte directory slot inside a
+/// cluster-chained directory stream.
+struct ExfatSlotCoords
+{
+    u64 cluster_index;     // 0-based ordinal in the directory's FAT chain
+    u32 sector_in_cluster; // 0 .. sectors_per_cluster - 1
+    u32 offset_in_sector;  // byte offset within sector (multiple of 32)
+};
+
+/// Number of 32-byte dirent slots needed for a filename of `name_units`
+/// UTF-16 code units (File + StreamExt + ceil(name_units / 15) FileName).
+/// Returns 0 if `name_units` is 0 or exceeds `kMaxNameUnits`.
+inline constexpr u32 ExfatDirentSetSlotCount(u32 name_units)
+{
+    if (name_units == 0 || name_units > kMaxNameUnits)
+    {
+        return 0;
+    }
+    return 2u + ((name_units + 14u) / 15u);
+}
+
+/// Resolve a 0-based logical 32-byte directory slot index into its
+/// (cluster ordinal, sector-within-cluster, byte-offset-within-sector)
+/// tuple. Rejects invalid geometry and null output pointers.
+inline constexpr bool ExfatResolveSlotCoords(u64 logical_slot, u32 bytes_per_sector, u32 sectors_per_cluster,
+                                             ExfatSlotCoords* out)
+{
+    if (out == nullptr || bytes_per_sector < 512u || (bytes_per_sector % 32u) != 0 || sectors_per_cluster == 0)
+    {
+        return false;
+    }
+    const u64 slots_per_sector = static_cast<u64>(bytes_per_sector / 32u);
+    if (static_cast<u64>(sectors_per_cluster) > (~u64(0)) / slots_per_sector)
+    {
+        return false;
+    }
+    const u64 slots_per_cluster = static_cast<u64>(sectors_per_cluster) * slots_per_sector;
+    const u64 in_cluster = logical_slot % slots_per_cluster;
+    out->cluster_index = logical_slot / slots_per_cluster;
+    out->sector_in_cluster = static_cast<u32>(in_cluster / slots_per_sector);
+    out->offset_in_sector = static_cast<u32>((in_cluster % slots_per_sector) * 32u);
+    return true;
+}
+
+/// Number of distinct logical sectors touched by a contiguous run of
+/// `slot_count` 32-byte dirent slots starting at `start_slot`. Returns 0
+/// on invalid parameters or 64-bit overflow.
+inline constexpr u64 ExfatSpanSectorCount(u64 start_slot, u32 slot_count, u32 bytes_per_sector)
+{
+    if (slot_count == 0 || bytes_per_sector < 512u || (bytes_per_sector % 32u) != 0)
+    {
+        return 0;
+    }
+    const u64 span = static_cast<u64>(slot_count - 1u);
+    if (span > (~u64(0)) - start_slot)
+    {
+        return 0;
+    }
+    const u64 slots_per_sector = static_cast<u64>(bytes_per_sector / 32u);
+    const u64 first_sec = start_slot / slots_per_sector;
+    const u64 last_sec = (start_slot + span) / slots_per_sector;
+    return (last_sec - first_sec) + 1u;
+}
+
+/// exFAT NameHash over `count` UTF-16 code units (ASCII a-z up-cased,
+/// byte-wise 16-bit rotate-right-and-add over LE bytes, per spec §7.4.1).
+inline u16 ExfatComputeNameHash(const u16* units, u32 count)
+{
+    if (units == nullptr)
+    {
+        return 0;
+    }
+    u16 hash = 0;
+    for (u32 i = 0; i < count; ++i)
+    {
+        u16 up = units[i];
+        if (up >= static_cast<u16>('a') && up <= static_cast<u16>('z'))
+        {
+            up = static_cast<u16>(up - 32u);
+        }
+        const u32 lo = static_cast<u32>(up & 0xFFu);
+        const u32 hi = static_cast<u32>((up >> 8) & 0xFFu);
+        const u32 r1 = ((static_cast<u32>(hash) << 15) | (static_cast<u32>(hash) >> 1)) & 0xFFFFu;
+        hash = static_cast<u16>((r1 + lo) & 0xFFFFu);
+        const u32 r2 = ((static_cast<u32>(hash) << 15) | (static_cast<u32>(hash) >> 1)) & 0xFFFFu;
+        hash = static_cast<u16>((r2 + hi) & 0xFFFFu);
+    }
+    return hash;
+}
+
+/// exFAT SetChecksum over a contiguous dirent set of `entry_count` 32-byte
+/// entries starting at `entries`, skipping bytes 2 and 3 of the primary
+/// File entry (the checksum field itself), per exFAT spec §6.3.3.
+inline u16 ExfatComputeSetChecksum(const u8* entries, u32 entry_count)
+{
+    if (entries == nullptr || entry_count == 0 || entry_count > kMaxDirentSetSlots)
+    {
+        return 0;
+    }
+    u16 checksum = 0;
+    const u32 total = entry_count * 32u;
+    for (u32 i = 0; i < total; ++i)
+    {
+        if (i == 2u || i == 3u)
+        {
+            continue;
+        }
+        const u32 rot = ((static_cast<u32>(checksum) << 15) | (static_cast<u32>(checksum) >> 1)) & 0xFFFFu;
+        checksum = static_cast<u16>((rot + static_cast<u32>(entries[i])) & 0xFFFFu);
+    }
+    return checksum;
+}
 
 /// Overflow-safe in-place write span check: true iff `[offset, offset+len)`
 /// stays inside `size_bytes` without `u64` wraparound.
@@ -131,11 +260,11 @@ inline constexpr u8 kDirEntryFileName = 0xC1;
 
 struct DirEntry
 {
-    char name[128];     // UTF-16 decoded to ASCII; non-ASCII -> '?'
-    u8 attributes;      // FAT-style attribute byte (0x10 = DIR, 0x20 = ARCH)
-    u32 first_cluster;  // first cluster of the file data
-    u64 valid_data_len; // "valid" length (always <= size_bytes)
-    u64 size_bytes;     // file size
+    char name[kMaxNameUnits + 1]; // UTF-16 decoded to ASCII (up to 255 code units + NUL); non-ASCII -> '?'
+    u8 attributes;                // FAT-style attribute byte (0x10 = DIR, 0x20 = ARCH)
+    u32 first_cluster;            // first cluster of the file data
+    u64 valid_data_len;           // "valid" length (always <= size_bytes)
+    u64 size_bytes;               // file size
 };
 
 struct Volume
@@ -171,6 +300,12 @@ bool ExfatVolumeIsDuetOsOwned(const Volume* v);
 u32 ExfatVolumeCount();
 const Volume* ExfatVolumeByIndex(u32 index);
 void ExfatScanAll();
+
+#if defined(DUETOS_HOST_TEST)
+/// Clear the probed volume registry (used by host tests so repeated
+/// probes do not saturate `kMaxVolumes`).
+void ExfatResetRegistry();
+#endif
 
 /// Re-walk the root directory for the registry volume at `index`,
 /// refreshing ITS cached `root_entries` from disk. No-op if `index` is
@@ -241,11 +376,13 @@ i64 ExfatWriteInPlace(const Volume* v, const DirEntry* e, u64 offset, const void
 i64 ExfatAppendInRoot(Volume* v, const char* name, const void* buf, u64 len);
 
 /// Create a new file in the root directory with `name` and initial
-/// content. Allocates content clusters, plants the File +
-/// Stream-Extension + FileName dirent set (attr = 0x20 ARCHIVE)
-/// with a valid SetChecksum + NameHash. Returns the new size on
-/// success, -1 on a full root cluster, duplicate name, name too
-/// long for the per-volume dirent budget, or I/O error.
+/// content. Allocates content clusters, grows the root directory cluster
+/// chain if needed, and plants the File + Stream-Extension + FileName
+/// dirent set (attr = 0x20 ARCHIVE, spanning sector and cluster boundaries
+/// as needed for names up to 255 UTF-16 code units) with a valid
+/// SetChecksum + NameHash. Returns the new size on success, -1 on a full
+/// volume or root-directory cluster cap, duplicate name, empty/overlong
+/// name (>255 units), or I/O error.
 i64 ExfatCreateInRoot(Volume* v, const char* name, const void* buf, u64 len);
 
 /// Truncate a root-dir file to `new_size`. Grows (zero-fill) via

@@ -163,6 +163,55 @@ bool ReadFirstCluster(const Volume& v, const DirEntry* e, u8* out)
     return drivers::storage::BlockDeviceRead(v.block_handle, lba, 1, out) == 0;
 }
 
+// Read the raw 32-bit FAT entry for `cluster` on the synthetic volume.
+bool ReadFatRaw(u32 handle, u32 cluster, u32* out)
+{
+    const u64 byte_off = u64(cluster) * 4u;
+    const u64 fat_lba = u64(kFatLba) + byte_off / kBytesPerSector;
+    const u32 in_sec = u32(byte_off % kBytesPerSector);
+    u8 fatbuf[kBytesPerSector];
+    if (drivers::storage::BlockDeviceRead(handle, fat_lba, 1, fatbuf) != 0)
+        return false;
+    *out = u32(fatbuf[in_sec]) | (u32(fatbuf[in_sec + 1]) << 8) | (u32(fatbuf[in_sec + 2]) << 16) |
+           (u32(fatbuf[in_sec + 3]) << 24);
+    return true;
+}
+
+// Verify an on-disk 3-slot dirent set straddling `c_file` (slot 15, byte 480)
+// and `c_stream` (slots 0..1, bytes 0..63): checks entry types 0x85/0xC0/0xC1
+// and asserts that File[2..3] matches ExfatComputeSetChecksum over all 96 bytes.
+bool VerifyStraddling3SlotChecksum(u32 handle, u32 c_file, u32 c_stream)
+{
+    u8 sec_a[kBytesPerSector];
+    u8 sec_b[kBytesPerSector];
+    const u64 lba_a = u64(kClusterHeapOffset) + u64(c_file - 2u) * kSectorsPerCluster;
+    const u64 lba_b = u64(kClusterHeapOffset) + u64(c_stream - 2u) * kSectorsPerCluster;
+    if (drivers::storage::BlockDeviceRead(handle, lba_a, 1, sec_a) != 0)
+        return false;
+    if (drivers::storage::BlockDeviceRead(handle, lba_b, 1, sec_b) != 0)
+        return false;
+    u8 raw[96];
+    for (u32 i = 0; i < 32u; ++i)
+        raw[i] = sec_a[480u + i];
+    for (u32 i = 0; i < 64u; ++i)
+        raw[32u + i] = sec_b[i];
+    if (raw[0] != kDirEntryFile || raw[32] != kDirEntryStreamExt || raw[64] != kDirEntryFileName)
+        return false;
+    const u16 stored = u16(u16(raw[2]) | (u16(raw[3]) << 8));
+    const u16 computed = ExfatComputeSetChecksum(raw, 3u);
+    return stored == computed;
+}
+
+bool BytesMatch(const u8* a, const char* b, u64 len)
+{
+    for (u64 i = 0; i < len; ++i)
+    {
+        if (a[i] != u8(b[i]))
+            return false;
+    }
+    return true;
+}
+
 void Fail(const char* phase)
 {
     using arch::SerialWrite;
@@ -241,8 +290,10 @@ void ExfatSelfTest()
     }
     // Mutable working copy — the append/create/truncate ops take a
     // non-const Volume* (they refresh the cached root snapshot). The
-    // ops key off block_handle + geometry, so a stack copy is faithful.
-    Volume vol = *reg;
+    // ops key off block_handle + geometry, so a static copy keeps the
+    // boot stack frame small while staying faithful.
+    static Volume vol{};
+    vol = *reg;
     Volume* v = &vol;
 
     // ---- Phase 1: create "HELLO.TXT" with a 17-byte body.
@@ -524,8 +575,215 @@ void ExfatSelfTest()
         }
     }
 
+    // ---- Phase 8: multi-cluster root directory growth + sector/cluster-
+    // boundary straddling dirent set (File 0x85 at slot 15 of cluster 1,
+    // StreamExt 0xC0 + FileName 0xC1 at slots 0..1 of cluster 2).
+    // Cluster 0 already holds slot 0 (bitmap) + slots 1..3 (HELLO.TXT).
+    // Adding 3+3+4 = 10 slots fills slots 4..13; STRADDLE.TXT (3 slots)
+    // takes slots 14..15 + cluster 1 slot 0 (growing the root chain).
+    {
+        const u8 d1[] = "fill-1";
+        if (ExfatCreateInRoot(v, "F1.TXT", d1, 6) != 6 || ExfatCreateInRoot(v, "F2.TXT", d1, 6) != 6 ||
+            ExfatCreateInRoot(v, "SIXTEEN_CHAR.TXT", d1, 6) != 6)
+        {
+            Fail("multicluster-fill-c0");
+            return;
+        }
+        const u8 sdata[] = "across-c0-c1";
+        if (ExfatCreateInRoot(v, "STRADDLE.TXT", sdata, 12) != 12)
+        {
+            Fail("multicluster-straddle-create");
+            return;
+        }
+        u32 root_c1 = 0;
+        if (!ReadFatRaw(v->block_handle, kRootCluster, &root_c1) || root_c1 < 2u || root_c1 >= 0xFFFFFFF7u)
+        {
+            Fail("multicluster-no-c1");
+            return;
+        }
+
+        // Fill cluster 1 slots 1..14 (4+4+3+3 = 14 slots) so slot 15 (byte
+        // offset 480) is the sole free slot remaining in cluster 1.
+        if (ExfatCreateInRoot(v, "PAD_16_CHARS_A.X", d1, 6) != 6 ||
+            ExfatCreateInRoot(v, "PAD_16_CHARS_B.X", d1, 6) != 6 || ExfatCreateInRoot(v, "PAD_A.TXT", d1, 6) != 6 ||
+            ExfatCreateInRoot(v, "PAD_B.TXT", d1, 6) != 6)
+        {
+            Fail("multicluster-fill-c1");
+            return;
+        }
+
+        // SPLIT_FS.TXT places File (0x85) at cluster 1 slot 15 and StreamExt
+        // (0xC0) + FileName (0xC1) at cluster 2 slots 0..1.
+        const u8 split_init[] = "split-init";
+        if (ExfatCreateInRoot(v, "SPLIT_FS.TXT", split_init, 10) != 10)
+        {
+            Fail("straddle-fs-create");
+            return;
+        }
+        u32 root_c2 = 0;
+        if (!ReadFatRaw(v->block_handle, root_c1, &root_c2) || root_c2 < 2u || root_c2 >= 0xFFFFFFF7u)
+        {
+            Fail("multicluster-no-c2");
+            return;
+        }
+        if (!VerifyStraddling3SlotChecksum(v->block_handle, root_c1, root_c2))
+        {
+            Fail("straddle-fs-checksum-create");
+            return;
+        }
+
+        const DirEntry* sf = ExfatFindInRoot(v, "SPLIT_FS.TXT");
+        u8 rbuf[32] = {};
+        if (sf == nullptr || sf->size_bytes != 10 || ExfatReadAt(v, sf, 0, rbuf, 10) != 10 ||
+            !BytesMatch(rbuf, "split-init", 10))
+        {
+            Fail("straddle-fs-read-init");
+            return;
+        }
+
+        // Append to SPLIT_FS.TXT — patches StreamExt in cluster 2 AND updates
+        // SetChecksum in File (cluster 1, offset 480).
+        const u8 split_add[] = "+appended!";
+        if (ExfatAppendInRoot(v, "SPLIT_FS.TXT", split_add, 10) != 10)
+        {
+            Fail("straddle-fs-append");
+            return;
+        }
+        if (!VerifyStraddling3SlotChecksum(v->block_handle, root_c1, root_c2))
+        {
+            Fail("straddle-fs-checksum-append");
+            return;
+        }
+        sf = ExfatFindInRoot(v, "SPLIT_FS.TXT");
+        if (sf == nullptr || sf->size_bytes != 20 || ExfatReadAt(v, sf, 0, rbuf, 20) != 20 ||
+            !BytesMatch(rbuf, "split-init+appended!", 20))
+        {
+            Fail("straddle-fs-read-append");
+            return;
+        }
+
+        // Truncate SPLIT_FS.TXT — patches StreamExt + SetChecksum across boundary again.
+        if (ExfatTruncateInRoot(v, "SPLIT_FS.TXT", 5) != 5)
+        {
+            Fail("straddle-fs-truncate");
+            return;
+        }
+        if (!VerifyStraddling3SlotChecksum(v->block_handle, root_c1, root_c2))
+        {
+            Fail("straddle-fs-checksum-truncate");
+            return;
+        }
+        sf = ExfatFindInRoot(v, "SPLIT_FS.TXT");
+        if (sf == nullptr || sf->size_bytes != 5 || ExfatReadAt(v, sf, 0, rbuf, 5) != 5 ||
+            !BytesMatch(rbuf, "split", 5))
+        {
+            Fail("straddle-fs-read-truncate");
+            return;
+        }
+
+        // Verify cross-cluster enumeration + append on earlier cluster-0/1 entry.
+        const DirEntry* h0 = ExfatFindInRoot(v, "HELLO.TXT");
+        if (h0 == nullptr || h0->size_bytes != 7)
+        {
+            Fail("multicluster-find-c0");
+            return;
+        }
+        const u8 sextra[] = "-ok";
+        if (ExfatAppendInRoot(v, "STRADDLE.TXT", sextra, 3) != 3)
+        {
+            Fail("multicluster-append-straddle");
+            return;
+        }
+        const DirEntry* st = ExfatFindInRoot(v, "STRADDLE.TXT");
+        if (st == nullptr || st->size_bytes != 15 || ExfatReadAt(v, st, 0, rbuf, 15) != 15 ||
+            !BytesMatch(rbuf, "across-c0-c1-ok", 15))
+        {
+            Fail("multicluster-read-straddle");
+            return;
+        }
+    }
+
+    // ---- Phase 9: long filename (>210 ASCII chars -> 17 slots = 544 bytes >
+    // 1 full 512-byte sector!) — create, find, read, append, truncate.
+    {
+        char long_name[221];
+        const char* prefix = "LONGFILE_";
+        for (u32 i = 0; i < 9u; ++i)
+            long_name[i] = prefix[i];
+        for (u32 i = 9u; i < 216u; ++i)
+            long_name[i] = char('a' + ((i - 9u) % 26u));
+        long_name[216] = '.';
+        long_name[217] = 'T';
+        long_name[218] = 'X';
+        long_name[219] = 'T';
+        long_name[220] = '\0';
+
+        const u8 lbody[] = "long-body-0123456789";
+        if (ExfatCreateInRoot(v, long_name, lbody, 20) != 20)
+        {
+            Fail("longname-create");
+            return;
+        }
+        const DirEntry* le = ExfatFindInRoot(v, long_name);
+        if (le == nullptr || le->size_bytes != 20)
+        {
+            Fail("longname-find");
+            return;
+        }
+        for (u32 i = 0; i < 220u; ++i)
+        {
+            if (le->name[i] != long_name[i])
+            {
+                Fail("longname-decode");
+                return;
+            }
+        }
+        if (le->name[220] != '\0')
+        {
+            Fail("longname-nul");
+            return;
+        }
+        u8 lbuf[32] = {};
+        if (ExfatReadAt(v, le, 0, lbuf, 20) != 20 || !BytesMatch(lbuf, "long-body-0123456789", 20))
+        {
+            Fail("longname-read");
+            return;
+        }
+        const u8 ltail[] = "-TAIL!";
+        if (ExfatAppendInRoot(v, long_name, ltail, 6) != 6)
+        {
+            Fail("longname-append");
+            return;
+        }
+        le = ExfatFindInRoot(v, long_name);
+        if (le == nullptr || le->size_bytes != 26 || ExfatReadAt(v, le, 0, lbuf, 26) != 26 ||
+            !BytesMatch(lbuf, "long-body-0123456789-TAIL!", 26))
+        {
+            Fail("longname-read-append");
+            return;
+        }
+        if (ExfatTruncateInRoot(v, long_name, 9) != 9)
+        {
+            Fail("longname-truncate");
+            return;
+        }
+        le = ExfatFindInRoot(v, long_name);
+        if (le == nullptr || le->size_bytes != 9 || ExfatReadAt(v, le, 0, lbuf, 9) != 9 ||
+            !BytesMatch(lbuf, "long-body", 9))
+        {
+            Fail("longname-read-truncate");
+            return;
+        }
+        if (v->root_entry_count != 11u)
+        {
+            Fail("multicluster-entry-count");
+            return;
+        }
+    }
+
     SerialWrite("[exfat-selftest] PASS (synthetic volume: "
-                "foreign-reject+create+find+write+append+truncate+vfs+fail-closed verified)\n");
+                "foreign-reject+create+find+write+append+truncate+vfs+fail-closed+"
+                "multisector+longname+multicluster verified)\n");
 }
 
 } // namespace duetos::fs::exfat

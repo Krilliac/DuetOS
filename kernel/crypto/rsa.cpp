@@ -2,10 +2,52 @@
 
 #include "arch/x86_64/serial.h"
 #include "crypto/sha256.h"
+#include "crypto/sha384.h"
+#include "crypto/sha512.h"
 #include "crypto/wipe.h"
 
 namespace duetos::crypto
 {
+
+namespace
+{
+
+constexpr u32 kEmMax = (kBigIntBits / 8);
+
+bool IsValidRsaPublicKey(const RsaPublicKey& k)
+{
+    if (k.n_bytes == 0 || k.n_bytes > kEmMax)
+        return false;
+    if (BigIntIsZero(k.n) || BigIntIsZero(k.e))
+        return false;
+    // RSA modulus must be odd; public exponent must be odd and >= 3
+    // (RFC 8017 §3.1) and strictly smaller than n.
+    if ((k.n.limbs[0] & 1u) == 0)
+        return false;
+    if ((k.e.limbs[0] & 1u) == 0)
+        return false;
+    if (k.e.used == 1 && k.e.limbs[0] < 3u)
+        return false;
+    if (BigIntCompare(k.e, k.n) >= 0)
+        return false;
+    return true;
+}
+
+u32 BigIntBitLength(const BigInt& x)
+{
+    if (x.used == 0)
+        return 0;
+    u32 top = x.limbs[x.used - 1];
+    u32 bits = 0;
+    while (top != 0)
+    {
+        ++bits;
+        top >>= 1;
+    }
+    return (x.used - 1) * 32u + bits;
+}
+
+} // namespace
 
 bool RsaPublicKeyFromBE(RsaPublicKey* k, const u8* mod_be, u32 mod_len, const u8* exp_be, u32 exp_len)
 {
@@ -18,7 +60,7 @@ bool RsaPublicKeyFromBE(RsaPublicKey* k, const u8* mod_be, u32 mod_len, const u8
         return false;
     if (!BigIntFromBytesBE(&k->e, exp_be, exp_len))
         return false;
-    if (BigIntIsZero(k->n))
+    if (BigIntIsZero(k->n) || BigIntIsZero(k->e))
         return false;
     k->n_bytes = mod_len;
     return true;
@@ -36,32 +78,27 @@ bool Pkcs1V15UnwrapAndMatch(const u8* em, u32 em_len, const u8* prefix, u32 pref
     //       (kPkcs1ShaXXXDigestPrefix) followed by the raw
     //       hash digest.
     //
-    // Total layout: em_len >= 11 + len(T). We accept exactly
-    // one byte 0x00, exactly one byte 0x01, then 0xFF padding
-    // until we hit a 0x00, then T.
+    // Total layout: em_len >= 11 + len(T). Every byte of the canonical
+    // encoding is determined by (em_len, prefix, hash), so check the
+    // entire EM in constant time with no early exits.
     if (em == nullptr || prefix == nullptr || hash == nullptr)
         return false;
     if (prefix_len > em_len || hash_len > em_len - prefix_len || (em_len - prefix_len - hash_len) < 11)
         return false;
-    if (em[0] != 0x00 || em[1] != 0x01)
-        return false;
-    u32 i = 2;
-    while (i < em_len && em[i] == 0xFF)
-        ++i;
-    // PS minimum length is 8 bytes per RFC 8017. Reject short PS.
-    if (i - 2 < 8)
-        return false;
-    if (i >= em_len || em[i] != 0x00)
-        return false;
-    ++i; // step past the 0x00 separator
-    // Remaining must be exactly prefix || hash.
-    if (em_len - i != prefix_len + hash_len)
-        return false;
+    const u32 t_len = prefix_len + hash_len;
+    const u32 ps_len = em_len - t_len - 3u;
+    const u32 t_off = 3u + ps_len;
+
     u8 diff = 0;
+    diff |= static_cast<u8>(em[0] ^ 0x00u);
+    diff |= static_cast<u8>(em[1] ^ 0x01u);
+    for (u32 i = 0; i < ps_len; ++i)
+        diff |= static_cast<u8>(em[2u + i] ^ 0xFFu);
+    diff |= static_cast<u8>(em[2u + ps_len] ^ 0x00u);
     for (u32 j = 0; j < prefix_len; ++j)
-        diff |= static_cast<u8>(em[i + j] ^ prefix[j]);
+        diff |= static_cast<u8>(em[t_off + j] ^ prefix[j]);
     for (u32 j = 0; j < hash_len; ++j)
-        diff |= static_cast<u8>(em[i + prefix_len + j] ^ hash[j]);
+        diff |= static_cast<u8>(em[t_off + prefix_len + j] ^ hash[j]);
     return diff == 0;
 }
 
@@ -70,7 +107,7 @@ bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const 
 {
     if (sig == nullptr || prefix == nullptr || hash == nullptr)
         return false;
-    if (k.n_bytes == 0 || sig_len != k.n_bytes)
+    if (!IsValidRsaPublicKey(k) || sig_len != k.n_bytes)
         return false;
     // RSAVP1: m = sig^e mod n. Convert the signature into the
     // BigInt s; reject sig >= n (per RFC 8017 §5.2.2 step 1).
@@ -85,105 +122,210 @@ bool RsaPkcs1V15Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const 
     BigIntModExp(&m, s, k.e, k.n);
     // Emit the EM at exactly k.n_bytes, leading-zero padded.
     // EMSA-PKCS1-v1_5 expects the EM to be modulus-width.
-    constexpr u32 kEmMaxBytes = (kBigIntBits / 8);
-    if (k.n_bytes > kEmMaxBytes)
-        return false;
-    u8 em[kEmMaxBytes];
+    u8 em[kEmMax];
     ScopeWipe wipe_em{em, sizeof(em)};
     BigIntToBytesBE(m, em, k.n_bytes);
     return Pkcs1V15UnwrapAndMatch(em, k.n_bytes, prefix, prefix_len, hash, hash_len);
 }
 
+bool RsaVerifyPkcs1v15Sha512(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* hash, u32 hash_len)
+{
+    if (hash == nullptr || hash_len != kSha512DigestBytes)
+        return false;
+    return RsaPkcs1V15Verify(k, sig, sig_len, kPkcs1Sha512DigestPrefix, kPkcs1Sha512DigestPrefixLen, hash, hash_len);
+}
+
 // ---------------------------------------------------------------------------
-// RSASSA-PSS verify (RFC 8017 §8.1.2 / §9.1.2), SHA-256, salt length = 32 —
-// i.e. the `rsa_pss_rsae_sha256` SignatureScheme TLS 1.3 uses for an RSA
-// CertificateVerify. (TLS 1.3 forbids PKCS#1 v1.5 for handshake signatures.)
+// RSASSA-PSS verify (RFC 8017 §8.1.2 / §9.1.2) for SHA-256, SHA-384, and
+// SHA-512 with matching MGF1 hash and saltLength == hLen.
 // ---------------------------------------------------------------------------
 
 namespace
 {
 
-constexpr u32 kEmMax = (kBigIntBits / 8);
-
-// MGF1 with SHA-256 (RFC 8017 §B.2.1).
-void Mgf1Sha256(const u8* seed, u32 seed_len, u8* mask, u32 mask_len)
+enum class PssHash : u8
 {
-    u8 digest[kSha256DigestBytes];
-    Sha256Ctx ctx;
+    Sha256,
+    Sha384,
+    Sha512,
+};
+
+u32 PssHashLen(PssHash algo)
+{
+    switch (algo)
+    {
+    case PssHash::Sha256:
+        return kSha256DigestBytes;
+    case PssHash::Sha384:
+        return kSha384DigestBytes;
+    case PssHash::Sha512:
+        return kSha512DigestBytes;
+    }
+    return 0;
+}
+
+void HashMgf1Block(PssHash algo, const u8* seed, u32 seed_len, const u8 cbe[4], u8* digest_out)
+{
+    switch (algo)
+    {
+    case PssHash::Sha256:
+    {
+        Sha256Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha256Init(ctx);
+        Sha256Update(ctx, seed, seed_len);
+        Sha256Update(ctx, cbe, 4);
+        Sha256Final(ctx, digest_out);
+        break;
+    }
+    case PssHash::Sha384:
+    {
+        Sha384Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha384Init(ctx);
+        Sha384Update(ctx, seed, seed_len);
+        Sha384Update(ctx, cbe, 4);
+        Sha384Final(ctx, digest_out);
+        break;
+    }
+    case PssHash::Sha512:
+    {
+        Sha512Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha512Init(ctx);
+        Sha512Update(ctx, seed, seed_len);
+        Sha512Update(ctx, cbe, 4);
+        Sha512Final(ctx, digest_out);
+        break;
+    }
+    }
+}
+
+void HashMPrime(PssHash algo, const u8* mhash, u32 hlen, const u8* salt, u32 slen, u8* hprime_out)
+{
+    const u8 zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    switch (algo)
+    {
+    case PssHash::Sha256:
+    {
+        Sha256Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha256Init(ctx);
+        Sha256Update(ctx, zeros, 8);
+        Sha256Update(ctx, mhash, hlen);
+        Sha256Update(ctx, salt, slen);
+        Sha256Final(ctx, hprime_out);
+        break;
+    }
+    case PssHash::Sha384:
+    {
+        Sha384Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha384Init(ctx);
+        Sha384Update(ctx, zeros, 8);
+        Sha384Update(ctx, mhash, hlen);
+        Sha384Update(ctx, salt, slen);
+        Sha384Final(ctx, hprime_out);
+        break;
+    }
+    case PssHash::Sha512:
+    {
+        Sha512Ctx ctx;
+        ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
+        Sha512Init(ctx);
+        Sha512Update(ctx, zeros, 8);
+        Sha512Update(ctx, mhash, hlen);
+        Sha512Update(ctx, salt, slen);
+        Sha512Final(ctx, hprime_out);
+        break;
+    }
+    }
+}
+
+// MGF1 (RFC 8017 §B.2.1) parameterized by SHA-256 / SHA-384 / SHA-512.
+void Mgf1(PssHash algo, const u8* seed, u32 seed_len, u8* mask, u32 mask_len)
+{
+    const u32 hlen = PssHashLen(algo);
+    u8 digest[kSha512DigestBytes];
     ScopeWipe wipe_digest{digest, sizeof(digest)};
-    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
     u32 generated = 0;
     for (u32 counter = 0; generated < mask_len; ++counter)
     {
         const u8 cbe[4] = {static_cast<u8>(counter >> 24), static_cast<u8>(counter >> 16),
                            static_cast<u8>(counter >> 8), static_cast<u8>(counter)};
-        Sha256Init(ctx);
-        Sha256Update(ctx, seed, seed_len);
-        Sha256Update(ctx, cbe, 4);
-        Sha256Final(ctx, digest);
+        HashMgf1Block(algo, seed, seed_len, cbe, digest);
         u32 take = mask_len - generated;
-        if (take > kSha256DigestBytes)
-            take = kSha256DigestBytes;
+        if (take > hlen)
+            take = hlen;
         for (u32 i = 0; i < take; ++i)
             mask[generated + i] = digest[i];
         generated += take;
     }
 }
 
-// EMSA-PSS-VERIFY for SHA-256, sLen=32. Assumes a standard RSA modulus
-// (top bit set) so emBits = 8*emLen - 1 and exactly one masked top bit.
-bool EmsaPssSha256Verify(const u8* mhash, const u8* em, u32 em_len)
+// EMSA-PSS-VERIFY (RFC 8017 §9.1.2) with sLen == hLen.
+bool EmsaPssVerify(PssHash algo, const u8* mhash, const u8* em, u32 em_len, u32 em_bits)
 {
-    constexpr u32 hLen = 32;
-    constexpr u32 sLen = 32;
-    if (em_len < hLen + sLen + 2 || em_len > kEmMax)
+    const u32 hLen = PssHashLen(algo);
+    const u32 sLen = hLen;
+    if (hLen == 0 || em_len < hLen + sLen + 2u || em_len > kEmMax)
         return false;
-    if (em[em_len - 1] != 0xbc)
+    if (em[em_len - 1] != 0xBCu)
         return false;
-    const u32 db_len = em_len - hLen - 1;
+
+    const u32 db_len = em_len - hLen - 1u;
     const u8* masked_db = em;
-    const u8* h = em + db_len; // hLen bytes
-    if (masked_db[0] & 0x80)   // leftmost (8*emLen-emBits)=1 bit must be 0
+    const u8* h = em + db_len;
+
+    const u32 top_zero_bits = 8u * em_len - em_bits;
+    if (top_zero_bits >= 8u)
         return false;
+    const u8 forbidden_mask = (top_zero_bits == 0u) ? 0u : static_cast<u8>(0xFFu << (8u - top_zero_bits));
+    const u8 keep_mask = static_cast<u8>(~forbidden_mask);
+    if ((masked_db[0] & forbidden_mask) != 0)
+        return false;
+
     u8 db[kEmMax];
     ScopeWipe wipe_db{db, sizeof(db)};
-    Mgf1Sha256(h, hLen, db, db_len);
+    Mgf1(algo, h, hLen, db, db_len);
     for (u32 i = 0; i < db_len; ++i)
         db[i] ^= masked_db[i];
-    db[0] &= 0x7f;
+    db[0] &= keep_mask;
+
     // DB must be PS(0x00...) || 0x01 || salt, |PS| = db_len - sLen - 1.
-    const u32 ps_len = db_len - sLen - 1;
-    for (u32 i = 0; i < ps_len; ++i)
-        if (db[i] != 0x00)
-            return false;
-    if (db[ps_len] != 0x01)
-        return false;
-    const u8* salt = db + ps_len + 1; // sLen bytes
-    // M' = (0x00)*8 || mHash || salt ; H' = SHA-256(M') ; H' must equal H.
-    u8 hprime[hLen];
-    const u8 zeros[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    Sha256Ctx ctx;
-    ScopeWipe wipe_hprime{hprime, sizeof(hprime)};
-    ScopeWipe wipe_ctx{&ctx, sizeof(ctx)};
-    Sha256Init(ctx);
-    Sha256Update(ctx, zeros, 8);
-    Sha256Update(ctx, mhash, hLen);
-    Sha256Update(ctx, salt, sLen);
-    Sha256Final(ctx, hprime);
+    // Check PS, separator 0x01, and H' == H in constant time.
+    const u32 ps_len = db_len - sLen - 1u;
     u8 diff = 0;
+    for (u32 i = 0; i < ps_len; ++i)
+        diff |= db[i];
+    diff |= static_cast<u8>(db[ps_len] ^ 0x01u);
+
+    const u8* salt = db + ps_len + 1u;
+    u8 hprime[kSha512DigestBytes];
+    ScopeWipe wipe_hprime{hprime, sizeof(hprime)};
+    HashMPrime(algo, mhash, hLen, salt, sLen, hprime);
+
     for (u32 i = 0; i < hLen; ++i)
         diff |= static_cast<u8>(hprime[i] ^ h[i]);
     return diff == 0;
 }
 
-} // namespace
-
-bool RsaPssSha256Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
+bool RsaPssVerifyImpl(PssHash algo, const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
 {
-    if (sig == nullptr || mhash == nullptr || mhash_len != 32)
+    const u32 hlen = PssHashLen(algo);
+    if (sig == nullptr || mhash == nullptr || hlen == 0 || mhash_len != hlen)
         return false;
-    if (k.n_bytes == 0 || sig_len != k.n_bytes)
+    if (!IsValidRsaPublicKey(k) || sig_len != k.n_bytes)
         return false;
+
+    const u32 mod_bits = BigIntBitLength(k.n);
+    if (mod_bits < 2u)
+        return false;
+    const u32 em_bits = mod_bits - 1u;
+    const u32 em_len = (em_bits + 7u) / 8u;
+    if (em_len > k.n_bytes || em_len > kEmMax)
+        return false;
+
     BigInt s{};
     BigInt m{};
     ScopeWipe wipe_s{&s, sizeof(s)};
@@ -193,12 +335,38 @@ bool RsaPssSha256Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const
     if (BigIntCompare(s, k.n) >= 0)
         return false;
     BigIntModExp(&m, s, k.e, k.n);
-    if (k.n_bytes > kEmMax)
-        return false;
-    u8 em[kEmMax];
-    ScopeWipe wipe_em{em, sizeof(em)};
-    BigIntToBytesBE(m, em, k.n_bytes);
-    return EmsaPssSha256Verify(mhash, em, k.n_bytes);
+
+    u8 em_full[kEmMax];
+    ScopeWipe wipe_em{em_full, sizeof(em_full)};
+    BigIntToBytesBE(m, em_full, k.n_bytes);
+
+    // RFC 8017 §8.1.2 step 2c: I2OSP(m, emLen) fails if m does not fit in
+    // emLen octets (any leading byte above em_len must be zero).
+    const u32 lead_zeros = k.n_bytes - em_len;
+    for (u32 i = 0; i < lead_zeros; ++i)
+    {
+        if (em_full[i] != 0)
+            return false;
+    }
+
+    return EmsaPssVerify(algo, mhash, em_full + lead_zeros, em_len, em_bits);
+}
+
+} // namespace
+
+bool RsaPssSha256Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
+{
+    return RsaPssVerifyImpl(PssHash::Sha256, k, sig, sig_len, mhash, mhash_len);
+}
+
+bool RsaPssSha384Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
+{
+    return RsaPssVerifyImpl(PssHash::Sha384, k, sig, sig_len, mhash, mhash_len);
+}
+
+bool RsaPssSha512Verify(const RsaPublicKey& k, const u8* sig, u32 sig_len, const u8* mhash, u32 mhash_len)
+{
+    return RsaPssVerifyImpl(PssHash::Sha512, k, sig, sig_len, mhash, mhash_len);
 }
 
 // ---------------------------------------------------------------------------

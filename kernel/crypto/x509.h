@@ -50,12 +50,24 @@ const char* StatusName(Status s);
 /// (the value following the universal OID tag + length).
 inline constexpr u8 kOidRsaEncryption[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01};
 inline constexpr u8 kOidSha256WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B};
+inline constexpr u8 kOidSha384WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0C};
+inline constexpr u8 kOidSha512WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0D};
+inline constexpr u8 kOidRsaSsaPss[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0A};
+inline constexpr u8 kOidEcdsaSha256[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02};
+inline constexpr u8 kOidEcdsaSha384[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x03};
+inline constexpr u8 kOidEcdsaSha512[] = {0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x04};
 inline constexpr u8 kOidSha1WithRsa[] = {0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x05};
 
 enum class SignatureAlgo : u8
 {
     Unknown = 0,
     Sha256WithRsa,
+    Sha384WithRsa,
+    Sha512WithRsa,
+    RsaSsaPss,
+    EcdsaWithSha256,
+    EcdsaWithSha384,
+    EcdsaWithSha512,
     Sha1WithRsa,
 };
 
@@ -70,8 +82,16 @@ struct Certificate
     const u8* tbs;
     u32 tbs_len;
 
-    // The signatureAlgorithm OID body, as a byte slice.
+    // The signatureAlgorithm OID classification.
     SignatureAlgo sig_algo;
+
+    // Raw DER AlgorithmIdentifier TLV slices for inner TBSCertificate.signature
+    // and outer Certificate.signatureAlgorithm. Parse() enforces RFC 5280
+    // §4.1.1.2 / §4.1.2.3 byte-for-byte equality between the two.
+    const u8* tbs_sig_algo;
+    u32 tbs_sig_algo_len;
+    const u8* outer_sig_algo;
+    u32 outer_sig_algo_len;
 
     // RSA signature bytes (the BIT STRING value, minus the
     // leading "unused-bits" byte that ASN.1 BIT STRING

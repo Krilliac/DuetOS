@@ -17,10 +17,12 @@
  * must hold for Verify() to return true:
  *
  *   1. Signature(s): every certificate in the path is signed by the
- *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256 or
- *      SHA-384), RSASSA-PSS (SHA-256, MGF1-SHA-256, saltLen=32), OR
- *      ECDSA + SHA-256 (P-256) / SHA-384 (P-384) — terminating at a key
- *      we trust a priori.
+ *      public key of the next cert up — RSA-PKCS#1 v1.5 (SHA-256,
+ *      SHA-384, or SHA-512), RSASSA-PSS (SHA-256 / SHA-384 / SHA-512
+ *      with matching MGF1 and saltLen == hLen), OR ECDSA + SHA-256 /
+ *      SHA-384 / SHA-512 over NIST P-256 / P-384 — terminating at a key
+ *      we trust a priori, with strict inner TBS == outer signatureAlgorithm
+ *      byte-for-byte equality.
  *   2. Chain-to-anchor: the path terminates at a certificate whose
  *      public key is in our embedded trust store (a small set of
  *      self-signed roots). Depth is bounded at 4 (leaf + up to 3
@@ -83,15 +85,17 @@
  * unsupported shape fails CLOSED (returns false / "not trusted"), and
  * no path returns true without all four checks passing.
  *
- * Supported signature primitives: RSA-PKCS#1 v1.5 + SHA-256, and ECDSA
- * over NIST P-256 (ecdsa-with-SHA256) and P-384 (ecdsa-with-SHA384). The
- * EC math lives in net/ec.{h,cpp}; SHA-384 in crypto/sha384.{h,cpp}.
+ * Supported signature primitives: RSA-PKCS#1 v1.5 + SHA-256/384/512,
+ * RSASSA-PSS + SHA-256/384/512 (MGF1 matching hash, saltLen == hLen),
+ * and ECDSA over NIST P-256 and P-384 with SHA-256/384/512. The EC math
+ * lives in net/ec.{h,cpp}; SHA-384/512 in crypto/sha384.{h,cpp} and
+ * crypto/sha512.{h,cpp}.
  *
  * GAP (deliberately unimplemented — fail closed on each):
- *   - Other signature schemes: RSA-PSS, Ed25519/Ed448, ECDSA over P-521 /
- *     brainpool, ecdsa-with-SHA1 / SHA-512, compressed EC points (only the
- *     0x04 uncompressed SEC1 form is accepted). A cert signed any other
- *     way fails verification.
+ *   - Other signature schemes: Ed25519/Ed448, ECDSA over P-521 /
+ *     brainpool, legacy sha1WithRSA / ecdsa-with-SHA1, RSA-PSS with
+ *     mismatched hash/MGF1 or non-hLen saltLength. A cert signed any
+ *     other way fails verification.
  *   - Name constraints and the rest of the keyUsage / extendedKeyUsage
  *     policy surface are not IMPLEMENTED (only keyCertSign is enforced,
  *     on issuers) — but they are not ignored either: because check 6
@@ -169,6 +173,13 @@ inline constexpr u32 kMaxChainDepth = 4;
 /// violation. Never throws; safe on fully attacker-controlled input.
 bool Verify(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens, u32 chain_count,
             const char* hostname, u64 now_unix);
+
+/// Verify a presented certificate chain against a single caller-supplied
+/// trust anchor DER instead of the embedded root store. Fails closed if
+/// `anchor_der` is null, empty, unparseable, expired, or fails RFC 5280
+/// CA issuer constraints.
+bool VerifyWithAnchor(const u8* leaf_der, u32 leaf_len, const u8* const* chain_ders, const u32* chain_lens,
+                      u32 chain_count, const char* hostname, u64 now_unix, const u8* anchor_der, u32 anchor_len);
 
 /// Function-pointer shape a TLS socket layer can install as its
 /// certificate-verification callback. `Verify` already matches this

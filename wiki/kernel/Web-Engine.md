@@ -243,10 +243,15 @@ live path.
   concatenation); numeric lvalues are unaffected. No
   automatic-semicolon-insertion before a postfix `++`/`--` (a newline
   between the operand and the operator does not break the expression).
-  The **RegExp** engine is a bounded subset: no lookahead/lookbehind,
-  backreferences, or named groups; the `s` (dotAll) flag is supported but
-  `u`/`y` are not; ASCII-only; a backtrack/input-overflow safety valve may
-  miss a match rather than hang.
+  The **RegExp** engine is a bounded subset supporting `g`, `i`, `m`,
+  `s` (dotAll), `u` (unicode — UTF-8 code-point matching, `\u{H...}`,
+  surrogate-pair combining, bounded `ReUnicodeRange` classes, strict
+  identity-escape validation), and `y` (sticky — strict `lastIndex`
+  anchoring across `exec`/`test`/`String.match`/`replace`/`split`/`search`,
+  pinned by `selftest.cpp` 70b–70f and `tests/host/test_js_regexp_uy.cpp`);
+  no lookahead/lookbehind, backreferences, named groups, or Unicode
+  property escapes (`\p{...}`); a backtrack/input-overflow safety valve
+  may miss a match rather than hang.
   `Math` transcendentals carry soft-float (not double) precision;
   `Math.random` draws kernel entropy. **`Date`** operates in UTC (supports
   ISO-8601 / RFC-3339 date-string parsing via `new Date("...")` and

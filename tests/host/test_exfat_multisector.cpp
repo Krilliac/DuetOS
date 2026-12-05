@@ -1,0 +1,1135 @@
+// Hosted end-to-end tests for kernel/fs/exfat.h + kernel/fs/exfat.cpp
+// + kernel/fs/exfat_rust/src/lib.rs (multi-sector dirent sets + multi-cluster
+// root directory).
+//
+// Exercises both the pure slot-addressing/checksum helpers in exfat.h and the
+// production exfat.cpp + duetos_exfat Rust parser against writable in-memory
+// RAM block devices:
+//   1. Pure helpers: ExfatDirentSetSlotCount, ExfatResolveSlotCoords,
+//      ExfatSpanSectorCount, ExfatComputeSetChecksum, ExfatComputeNameHash.
+//   2. Sector-boundary straddling dirent sets inside a multi-sector cluster
+//      (512 B / 2 spc): File(0x85) at end of sector 0 + StreamExt(0xC0) &
+//      FileName(0xC1) in sector 1, plus File+StreamExt in sector 0 & FileName
+//      in sector 1; create/append/truncate + raw on-disk SetChecksum audit.
+//   3. Long filenames (>210 chars up to spec-max 255 chars = 19 slots = 608 B
+//      > 512 B sector), spanning 3 non-contiguous clusters on 512 B / 1 spc,
+//      with full create/find/read/append/truncate + raw checksum verification.
+//   4. Multi-cluster root directory growth across 7+ non-contiguous clusters
+//      (36 files, exceeding kMaxDirEntries = 32), bitmap & FAT chain checks,
+//      and duplicate detection + append/truncate beyond the snapshot cap.
+//   5. Deleted interior slot reuse across a cluster boundary without growing
+//      the root chain or disturbing live neighbors.
+//   6. Hostile & safety regressions: cyclic root FAT chain, OOB FAT cluster,
+//      truncated dirent set at EOC, full-disk root growth rollback, read-only
+//      block device enforcement, and foreign volume serial rejection.
+
+#include "arch/x86_64/serial.h"
+#include "drivers/storage/block.h"
+#include "fs/exfat.h"
+#include "host_test_helper.h"
+#include "log/klog.h"
+#include "sched/sched.h"
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+// ---------------------------------------------------------------------------
+// Host stubs for kernel services referenced by kernel/fs/exfat.cpp + rust lib
+// ---------------------------------------------------------------------------
+
+extern "C" void rust_eh_personality() {}
+
+namespace
+{
+
+struct RamDisk
+{
+    std::vector<duetos::u8> bytes;
+    duetos::u32 sector_size = 512;
+    duetos::u64 sector_count = 0;
+    bool writable = true;
+    duetos::u32 flush_count = 0;
+};
+
+constexpr duetos::u32 kMaxTestDisks = 4;
+RamDisk g_disks[kMaxTestDisks];
+duetos::u32 g_disk_count = 0;
+
+void ResetDisks()
+{
+    for (duetos::u32 i = 0; i < kMaxTestDisks; ++i)
+    {
+        g_disks[i].bytes.clear();
+        g_disks[i].sector_size = 512;
+        g_disks[i].sector_count = 0;
+        g_disks[i].writable = true;
+        g_disks[i].flush_count = 0;
+    }
+    g_disk_count = 0;
+    duetos::fs::exfat::ExfatResetRegistry();
+}
+
+duetos::u32 CreateRamDisk(duetos::u32 sector_size, duetos::u64 sector_count, bool writable = true)
+{
+    const duetos::u32 handle = g_disk_count++;
+    RamDisk& d = g_disks[handle];
+    d.sector_size = sector_size;
+    d.sector_count = sector_count;
+    d.writable = writable;
+    d.flush_count = 0;
+    d.bytes.assign(static_cast<std::size_t>(sector_count * sector_size), 0);
+    return handle;
+}
+
+} // namespace
+
+namespace duetos::drivers::storage
+{
+
+u32 BlockDeviceCount()
+{
+    return g_disk_count;
+}
+
+const char* BlockDeviceName(u32)
+{
+    return "ramexfat-host";
+}
+
+u32 BlockDeviceSectorSize(u32 handle)
+{
+    if (handle >= g_disk_count)
+        return 0;
+    return g_disks[handle].sector_size;
+}
+
+u64 BlockDeviceSectorCount(u32 handle)
+{
+    if (handle >= g_disk_count)
+        return 0;
+    return g_disks[handle].sector_count;
+}
+
+bool BlockDeviceIsWritable(u32 handle)
+{
+    if (handle >= g_disk_count)
+        return false;
+    return g_disks[handle].writable;
+}
+
+i32 BlockDeviceRead(u32 handle, u64 lba, u32 count, void* buf)
+{
+    if (handle >= g_disk_count || buf == nullptr || count == 0)
+        return -1;
+    const RamDisk& d = g_disks[handle];
+    if (lba > d.sector_count || count > d.sector_count - lba)
+        return -1;
+    const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
+    const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
+    std::memcpy(buf, d.bytes.data() + off, len);
+    return 0;
+}
+
+i32 BlockDeviceWrite(u32 handle, u64 lba, u32 count, const void* buf)
+{
+    if (handle >= g_disk_count || buf == nullptr || count == 0)
+        return -1;
+    RamDisk& d = g_disks[handle];
+    if (!d.writable)
+        return -1;
+    if (lba > d.sector_count || count > d.sector_count - lba)
+        return -1;
+    const std::size_t off = static_cast<std::size_t>(lba * d.sector_size);
+    const std::size_t len = static_cast<std::size_t>(static_cast<u64>(count) * d.sector_size);
+    std::memcpy(d.bytes.data() + off, buf, len);
+    return 0;
+}
+
+i32 BlockDeviceFlush(u32 handle)
+{
+    if (handle >= g_disk_count)
+        return -1;
+    ++g_disks[handle].flush_count;
+    return 0;
+}
+
+void BlockOwnedRegionAdd(u32, u64, u64, const char*) {}
+
+} // namespace duetos::drivers::storage
+
+namespace duetos::arch
+{
+void SerialWrite(const char*) {}
+void SerialWriteHex(u64) {}
+} // namespace duetos::arch
+
+namespace duetos::core
+{
+const char* ErrorCodeName(ErrorCode)
+{
+    return "err";
+}
+void Log(LogLevel, const char*, const char*, const char*, u32) {}
+void LogWithValue(LogLevel, const char*, const char*, u64, const char*, u32) {}
+} // namespace duetos::core
+
+namespace duetos::sched
+{
+Task* CurrentTask()
+{
+    return nullptr;
+}
+void MutexLock(Mutex*) {}
+void MutexUnlock(Mutex*) {}
+} // namespace duetos::sched
+
+namespace duetos::util
+{
+char Utf16CpToSafeAscii(u32 cp)
+{
+    if (cp == 0)
+        return '\0';
+    return (cp >= 0x20u && cp <= 0x7Eu) ? static_cast<char>(cp) : '?';
+}
+} // namespace duetos::util
+
+// Void-function early-return assertion (host_test_helper.h's ASSERT_TRUE
+// returns an int for main()).
+#define REQUIRE(cond)                                                                                                  \
+    do                                                                                                                 \
+    {                                                                                                                  \
+        if (!(cond))                                                                                                   \
+        {                                                                                                              \
+            EXPECT_TRUE(cond);                                                                                         \
+            return;                                                                                                    \
+        }                                                                                                              \
+    } while (0)
+
+// ---------------------------------------------------------------------------
+// Synthetic exFAT volume builder & raw on-disk auditor
+// ---------------------------------------------------------------------------
+
+namespace
+{
+
+using namespace duetos;
+using namespace duetos::fs::exfat;
+
+void StoreLe32(u8* p, u32 v)
+{
+    p[0] = static_cast<u8>(v & 0xFFu);
+    p[1] = static_cast<u8>((v >> 8) & 0xFFu);
+    p[2] = static_cast<u8>((v >> 16) & 0xFFu);
+    p[3] = static_cast<u8>((v >> 24) & 0xFFu);
+}
+
+void StoreLe64(u8* p, u64 v)
+{
+    for (u32 i = 0; i < 8u; ++i)
+        p[i] = static_cast<u8>((v >> (i * 8u)) & 0xFFu);
+}
+
+u16 LoadLe16(const u8* p)
+{
+    return static_cast<u16>(static_cast<u16>(p[0]) | (static_cast<u16>(p[1]) << 8));
+}
+
+u32 LoadLe32(const u8* p)
+{
+    return static_cast<u32>(p[0]) | (static_cast<u32>(p[1]) << 8) | (static_cast<u32>(p[2]) << 16) |
+           (static_cast<u32>(p[3]) << 24);
+}
+
+struct ExfatLayout
+{
+    u32 handle = 0;
+    u32 bps_shift = 9;
+    u32 spc_shift = 0;
+    u32 bps = 512;
+    u32 spc = 1;
+    u32 fat_lba = 1;
+    u32 fat_len = 1;
+    u32 heap_lba = 2;
+    u32 cluster_count = 64;
+    u32 bitmap_cluster = 2;
+    u32 root_cluster = 3;
+};
+
+ExfatLayout BuildExfatDisk(u32 bps_shift, u32 spc_shift, u32 cluster_count, u32 serial = kDuetOsVolumeSerial)
+{
+    ExfatLayout lay{};
+    lay.bps_shift = bps_shift;
+    lay.spc_shift = spc_shift;
+    lay.bps = 1u << bps_shift;
+    lay.spc = 1u << spc_shift;
+    lay.cluster_count = cluster_count;
+    lay.fat_lba = 1u;
+    const u32 fat_bytes = (cluster_count + 2u) * 4u;
+    lay.fat_len = (fat_bytes + lay.bps - 1u) / lay.bps;
+    lay.heap_lba = lay.fat_lba + lay.fat_len;
+    lay.bitmap_cluster = 2u;
+    lay.root_cluster = 3u;
+    const u64 total_sectors = static_cast<u64>(lay.heap_lba) + static_cast<u64>(cluster_count) * lay.spc;
+    lay.handle = CreateRamDisk(lay.bps, total_sectors, true);
+
+    RamDisk& d = g_disks[lay.handle];
+    // VBR at LBA 0
+    u8* vbr = d.bytes.data();
+    std::memcpy(vbr + 3, "EXFAT   ", 8);
+    StoreLe64(vbr + 0x40, 0);
+    StoreLe64(vbr + 0x48, total_sectors);
+    StoreLe32(vbr + 0x50, lay.fat_lba);
+    StoreLe32(vbr + 0x54, lay.fat_len);
+    StoreLe32(vbr + 0x58, lay.heap_lba);
+    StoreLe32(vbr + 0x5C, lay.cluster_count);
+    StoreLe32(vbr + 0x60, lay.root_cluster);
+    StoreLe32(vbr + 0x64, serial);
+    vbr[0x6C] = static_cast<u8>(lay.bps_shift);
+    vbr[0x6D] = static_cast<u8>(lay.spc_shift);
+    vbr[0x6E] = 1;
+    vbr[510] = 0x55;
+    vbr[511] = 0xAA;
+
+    // FAT
+    u8* fat = d.bytes.data() + static_cast<std::size_t>(lay.fat_lba) * lay.bps;
+    StoreLe32(fat + 0 * 4, 0xFFFFFFF8u);
+    StoreLe32(fat + 1 * 4, 0xFFFFFFFFu);
+    StoreLe32(fat + lay.bitmap_cluster * 4, 0xFFFFFFFFu);
+    StoreLe32(fat + lay.root_cluster * 4, 0xFFFFFFFFu);
+
+    // Allocation bitmap at bitmap_cluster (clusters 2 and 3 used)
+    const std::size_t bm_off = static_cast<std::size_t>(lay.heap_lba + (lay.bitmap_cluster - 2u) * lay.spc) * lay.bps;
+    d.bytes[bm_off] = static_cast<u8>((1u << 0) | (1u << 1));
+
+    // Root directory cluster 3: Allocation-Bitmap dirent at slot 0
+    const std::size_t root_off = static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
+    u8* bm_ent = d.bytes.data() + root_off;
+    bm_ent[0] = 0x81;
+    StoreLe32(bm_ent + 0x14, lay.bitmap_cluster);
+    StoreLe64(bm_ent + 0x18, (static_cast<u64>(cluster_count) + 7u) / 8u);
+    return lay;
+}
+
+u32 RawReadFat(const ExfatLayout& lay, u32 cluster)
+{
+    const std::size_t off = static_cast<std::size_t>(lay.fat_lba) * lay.bps + static_cast<std::size_t>(cluster) * 4u;
+    return LoadLe32(g_disks[lay.handle].bytes.data() + off);
+}
+
+void RawWriteFat(const ExfatLayout& lay, u32 cluster, u32 value)
+{
+    const std::size_t off = static_cast<std::size_t>(lay.fat_lba) * lay.bps + static_cast<std::size_t>(cluster) * 4u;
+    StoreLe32(g_disks[lay.handle].bytes.data() + off, value);
+}
+
+bool RawTestBitmap(const ExfatLayout& lay, u32 cluster)
+{
+    const std::size_t bm_off = static_cast<std::size_t>(lay.heap_lba + (lay.bitmap_cluster - 2u) * lay.spc) * lay.bps;
+    const u32 bit = cluster - 2u;
+    return (g_disks[lay.handle].bytes[bm_off + bit / 8u] & static_cast<u8>(1u << (bit % 8u))) != 0;
+}
+
+std::vector<u32> RawRootChain(const ExfatLayout& lay)
+{
+    std::vector<u32> chain;
+    u32 cur = lay.root_cluster;
+    for (u32 i = 0; i < 256u && cur >= 2u && cur < 0xFFFFFFF7u; ++i)
+    {
+        chain.push_back(cur);
+        cur = RawReadFat(lay, cur);
+    }
+    return chain;
+}
+
+// Read the entire raw logical root-directory byte stream following the FAT chain.
+std::vector<u8> RawReadRootStream(const ExfatLayout& lay)
+{
+    std::vector<u8> out;
+    const std::size_t cb = static_cast<std::size_t>(lay.bps) * lay.spc;
+    for (u32 c : RawRootChain(lay))
+    {
+        const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (c - 2u) * lay.spc) * lay.bps;
+        out.insert(out.end(), g_disks[lay.handle].bytes.begin() + static_cast<std::ptrdiff_t>(off),
+                   g_disks[lay.handle].bytes.begin() + static_cast<std::ptrdiff_t>(off + cb));
+    }
+    return out;
+}
+
+// Independently audit EVERY active File (0x85) dirent set in the raw root
+// directory stream: verifies SetChecksum (exFAT spec §6.3.3), NameHash
+// (exFAT spec §7.4.1), StreamExt + FileName types, and returns the count of
+// valid active File dirent sets found.
+struct RootStreamAudit
+{
+    bool all_checksums_valid = true;
+    bool all_name_hashes_valid = true;
+    u32 active_files = 0;
+    u32 sets_crossing_sector = 0;
+    u32 sets_crossing_cluster = 0;
+};
+
+RootStreamAudit AuditRawRootStream(const ExfatLayout& lay)
+{
+    RootStreamAudit res{};
+    const std::vector<u8> stream = RawReadRootStream(lay);
+    const u32 total_slots = static_cast<u32>(stream.size() / 32u);
+    const u32 slots_per_sec = lay.bps / 32u;
+    const u32 slots_per_cluster = slots_per_sec * lay.spc;
+
+    u32 idx = 0;
+    while (idx < total_slots)
+    {
+        const u8 type = stream[idx * 32u];
+        if (type == kDirEntryEndOfDir)
+            break;
+        if (type != kDirEntryFile)
+        {
+            ++idx;
+            continue;
+        }
+        const u8 sec_cnt = stream[idx * 32u + 1u];
+        const u32 count = static_cast<u32>(sec_cnt) + 1u;
+        if (sec_cnt < 2u || idx + count > total_slots)
+        {
+            res.all_checksums_valid = false;
+            break;
+        }
+        const u8* set = stream.data() + idx * 32u;
+        const u16 stored_chk = LoadLe16(set + 2u);
+        const u16 calc_chk = ExfatComputeSetChecksum(set, count);
+        if (stored_chk != calc_chk)
+            res.all_checksums_valid = false;
+
+        // Verify NameHash
+        const u8 name_len = set[32u + 3u];
+        const u16 stored_hash = LoadLe16(set + 32u + 4u);
+        u16 units[255] = {};
+        u32 got = 0;
+        for (u32 k = 2u; k < count && got < name_len; ++k)
+        {
+            const u8* fn = set + k * 32u;
+            if (fn[0] != kDirEntryFileName)
+                res.all_name_hashes_valid = false;
+            for (u32 u = 0; u < 15u && got < name_len; ++u, ++got)
+                units[got] = LoadLe16(fn + 2u + u * 2u);
+        }
+        if (got != name_len || ExfatComputeNameHash(units, name_len) != stored_hash)
+            res.all_name_hashes_valid = false;
+
+        if (idx / slots_per_sec != (idx + count - 1u) / slots_per_sec)
+            ++res.sets_crossing_sector;
+        if (idx / slots_per_cluster != (idx + count - 1u) / slots_per_cluster)
+            ++res.sets_crossing_cluster;
+
+        ++res.active_files;
+        idx += count;
+    }
+    return res;
+}
+
+// ---------------------------------------------------------------------------
+// Test 1: Pure helpers in exfat.h
+// ---------------------------------------------------------------------------
+
+void TestPureSlotAndChecksumHelpers()
+{
+    // ExfatDirentSetSlotCount
+    EXPECT_EQ(ExfatDirentSetSlotCount(0), 0u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(1), 3u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(15), 3u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(16), 4u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(30), 4u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(31), 5u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(210), 16u); // exact 512-byte sector
+    EXPECT_EQ(ExfatDirentSetSlotCount(211), 17u); // > 1 512-byte sector
+    EXPECT_EQ(ExfatDirentSetSlotCount(220), 17u);
+    EXPECT_EQ(ExfatDirentSetSlotCount(255), 19u); // max 608 bytes
+    EXPECT_EQ(ExfatDirentSetSlotCount(256), 0u);
+
+    // ExfatResolveSlotCoords
+    ExfatSlotCoords c{};
+    EXPECT_FALSE(ExfatResolveSlotCoords(0, 512, 1, nullptr));
+    EXPECT_FALSE(ExfatResolveSlotCoords(0, 256, 1, &c));
+    EXPECT_FALSE(ExfatResolveSlotCoords(0, 520, 1, &c));
+    EXPECT_FALSE(ExfatResolveSlotCoords(0, 512, 0, &c));
+
+    // 512 B / 1 spc = 16 slots per cluster
+    EXPECT_TRUE(ExfatResolveSlotCoords(15, 512, 1, &c));
+    EXPECT_EQ(c.cluster_index, 0u);
+    EXPECT_EQ(c.sector_in_cluster, 0u);
+    EXPECT_EQ(c.offset_in_sector, 480u);
+
+    EXPECT_TRUE(ExfatResolveSlotCoords(16, 512, 1, &c));
+    EXPECT_EQ(c.cluster_index, 1u);
+    EXPECT_EQ(c.sector_in_cluster, 0u);
+    EXPECT_EQ(c.offset_in_sector, 0u);
+
+    // 512 B / 4 spc = 64 slots per cluster
+    EXPECT_TRUE(ExfatResolveSlotCoords(64 + 16 + 5, 512, 4, &c));
+    EXPECT_EQ(c.cluster_index, 1u);
+    EXPECT_EQ(c.sector_in_cluster, 1u);
+    EXPECT_EQ(c.offset_in_sector, 160u);
+
+    // 4096 B / 1 spc = 128 slots per cluster
+    EXPECT_TRUE(ExfatResolveSlotCoords(129, 4096, 1, &c));
+    EXPECT_EQ(c.cluster_index, 1u);
+    EXPECT_EQ(c.sector_in_cluster, 0u);
+    EXPECT_EQ(c.offset_in_sector, 32u);
+
+    // ExfatSpanSectorCount
+    EXPECT_EQ(ExfatSpanSectorCount(0, 0, 512), 0u);
+    EXPECT_EQ(ExfatSpanSectorCount(0, 3, 256), 0u);
+    EXPECT_EQ(ExfatSpanSectorCount(~u64(0) - 2u, 5, 512), 0u);
+    EXPECT_EQ(ExfatSpanSectorCount(0, 16, 512), 1u);
+    EXPECT_EQ(ExfatSpanSectorCount(15, 3, 512), 2u);  // straddles 2 sectors
+    EXPECT_EQ(ExfatSpanSectorCount(0, 19, 512), 2u);  // 608 B aligned -> 2 sectors
+    EXPECT_EQ(ExfatSpanSectorCount(15, 19, 512), 3u); // 1 + 16 + 2 -> 3 sectors!
+
+    // ExfatComputeSetChecksum skips bytes 2..3
+    u8 set[96] = {};
+    set[0] = kDirEntryFile;
+    set[1] = 2;
+    set[32] = kDirEntryStreamExt;
+    set[64] = kDirEntryFileName;
+    set[66] = 'A';
+    const u16 chk1 = ExfatComputeSetChecksum(set, 3);
+    set[2] = 0xAA;
+    set[3] = 0x55;
+    EXPECT_EQ(ExfatComputeSetChecksum(set, 3), chk1);
+    EXPECT_EQ(ExfatComputeSetChecksum(nullptr, 3), 0u);
+    EXPECT_EQ(ExfatComputeSetChecksum(set, 0), 0u);
+    EXPECT_EQ(ExfatComputeSetChecksum(set, kMaxDirentSetSlots + 1u), 0u);
+
+    // ExfatComputeNameHash is case-insensitive on ASCII a-z
+    const u16 lo_name[] = {'h', 'e', 'l', 'l', 'o', '.', 't', 'x', 't'};
+    const u16 hi_name[] = {'H', 'E', 'L', 'L', 'O', '.', 'T', 'X', 'T'};
+    EXPECT_EQ(ExfatComputeNameHash(lo_name, 9), ExfatComputeNameHash(hi_name, 9));
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: Dirent sets straddling a 512 B sector boundary inside a 2-spc cluster
+// ---------------------------------------------------------------------------
+
+void TestStraddlingDirentSetMultiSectorCluster()
+{
+    ResetDisks();
+    // 512 B sectors, 2 sectors/cluster (1024 B clusters = 32 slots/cluster)
+    const ExfatLayout lay = BuildExfatDisk(9, 1, 64);
+    auto probed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(probed));
+    Volume vol = *ExfatVolumeByIndex(probed.value());
+
+    // Slot 0 = bitmap. Add 14 slots (4 + 4 + 3 + 3) so slot 15 (byte 480 of
+    // sector 0) is the next free slot.
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "PAD_16_CHAR_01.X", "a", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "PAD_16_CHAR_02.X", "b", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "PAD01.TXT", "c", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "PAD02.TXT", "d", 1), 1);
+
+    // SPLIT_FS.TXT -> File(0x85) at sector 0 offset 480, StreamExt(0xC0) at
+    // sector 1 offset 0, FileName(0xC1) at sector 1 offset 32.
+    const char* init_data = "sector-boundary-straddle-payload";
+    const u64 init_len = std::strlen(init_data);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "SPLIT_FS.TXT", init_data, init_len), static_cast<i64>(init_len));
+
+    // Confirm raw layout on disk: sector 0 offset 480 == 0x85, sector 1 offset 0 == 0xC0
+    const std::size_t root_off = static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
+    EXPECT_EQ(g_disks[lay.handle].bytes[root_off + 480u], kDirEntryFile);
+    EXPECT_EQ(g_disks[lay.handle].bytes[root_off + 512u], kDirEntryStreamExt);
+    EXPECT_EQ(g_disks[lay.handle].bytes[root_off + 544u], kDirEntryFileName);
+
+    // Audit checksum after create
+    RootStreamAudit a1 = AuditRawRootStream(lay);
+    EXPECT_TRUE(a1.all_checksums_valid);
+    EXPECT_TRUE(a1.all_name_hashes_valid);
+    EXPECT_EQ(a1.sets_crossing_sector, 1u);
+    EXPECT_EQ(a1.sets_crossing_cluster, 0u);
+
+    // Append > 1 cluster (1200 bytes) to force multi-cluster data growth +
+    // cross-sector PatchStreamSize (updates StreamExt in sec 1 and SetChecksum in sec 0).
+    std::vector<u8> append_buf(1200);
+    for (std::size_t i = 0; i < append_buf.size(); ++i)
+        append_buf[i] = static_cast<u8>('A' + (i % 26));
+    EXPECT_EQ(ExfatAppendInRoot(&vol, "SPLIT_FS.TXT", append_buf.data(), append_buf.size()),
+              static_cast<i64>(append_buf.size()));
+
+    const DirEntry* e = ExfatFindInRoot(&vol, "SPLIT_FS.TXT");
+    REQUIRE(e != nullptr);
+    EXPECT_EQ(e->size_bytes, init_len + append_buf.size());
+
+    std::vector<u8> readback(e->size_bytes, 0);
+    EXPECT_EQ(ExfatReadAt(&vol, e, 0, readback.data(), readback.size()), static_cast<i64>(readback.size()));
+    EXPECT_EQ(std::memcmp(readback.data(), init_data, init_len), 0);
+    EXPECT_EQ(std::memcmp(readback.data() + init_len, append_buf.data(), append_buf.size()), 0);
+
+    RootStreamAudit a2 = AuditRawRootStream(lay);
+    EXPECT_TRUE(a2.all_checksums_valid);
+    EXPECT_TRUE(a2.all_name_hashes_valid);
+
+    // Truncate down to 15 bytes, then to 0, then grow via truncate to 40 bytes,
+    // verifying SetChecksum + readback every step.
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "SPLIT_FS.TXT", 15), 15);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    e = ExfatFindInRoot(&vol, "SPLIT_FS.TXT");
+    REQUIRE(e != nullptr);
+    EXPECT_EQ(e->size_bytes, 15u);
+    u8 small[40] = {};
+    EXPECT_EQ(ExfatReadAt(&vol, e, 0, small, 15), 15);
+    EXPECT_EQ(std::memcmp(small, init_data, 15), 0);
+
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "SPLIT_FS.TXT", 0), 0);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    e = ExfatFindInRoot(&vol, "SPLIT_FS.TXT");
+    REQUIRE(e != nullptr);
+    EXPECT_EQ(e->size_bytes, 0u);
+    EXPECT_EQ(e->first_cluster, 0u);
+
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "SPLIT_FS.TXT", 40), 40);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    e = ExfatFindInRoot(&vol, "SPLIT_FS.TXT");
+    REQUIRE(e != nullptr);
+    EXPECT_EQ(e->size_bytes, 40u);
+    std::memset(small, 0xCC, sizeof(small));
+    EXPECT_EQ(ExfatReadAt(&vol, e, 0, small, 40), 40);
+    for (u32 i = 0; i < 40u; ++i)
+        EXPECT_EQ(small[i], 0u);
+
+    // Fresh ExfatProbe from disk must parse the straddling set identically.
+    ExfatResetRegistry();
+    auto reprobed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(reprobed));
+    const DirEntry* fresh = ExfatFindInRoot(ExfatVolumeByIndex(reprobed.value()), "split_fs.txt");
+    REQUIRE(fresh != nullptr);
+    EXPECT_EQ(fresh->size_bytes, 40u);
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: Long filenames (>210 chars up to spec-max 255 chars = 19 slots = 608 B)
+// ---------------------------------------------------------------------------
+
+void TestLongFilenamesExceedingOneSector()
+{
+    ResetDisks();
+    // 512 B / 1 spc = 16 slots per cluster.
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 96);
+    auto probed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(probed));
+    Volume vol = *ExfatVolumeByIndex(probed.value());
+
+    // Reject empty and >255-char filenames.
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "", "x", 1), -1);
+    std::string too_long(256, 'x');
+    EXPECT_EQ(ExfatCreateInRoot(&vol, too_long.c_str(), "x", 1), -1);
+
+    // Pad cluster 0 from slot 1 to slot 14 (4+4+3+3 = 14 slots) so slot 15 is
+    // the sole free slot in cluster 0.
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "LONGPAD_16_CH_1X", "1", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "LONGPAD_16_CH_2X", "2", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "LP1.TXT", "3", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "LP2.TXT", "4", 1), 1);
+
+    // Max-spec 255-char filename -> 19 slots = 608 bytes!
+    // Starting at cluster 0 slot 15, it spans THREE clusters:
+    //   1 slot in cluster 0, 16 slots in cluster 1, 2 slots in cluster 2!
+    std::string max_name = "MAX255_";
+    while (max_name.size() < 251)
+        max_name.push_back(static_cast<char>('a' + (max_name.size() % 26)));
+    max_name += ".BIN";
+    REQUIRE(max_name.size() == 255);
+
+    const char* body255 = "payload-for-255-char-exfat-file";
+    const u64 body255_len = std::strlen(body255);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, max_name.c_str(), body255, body255_len), static_cast<i64>(body255_len));
+
+    // Also create a 220-char filename (17 slots = 544 bytes > 1 sector).
+    std::string name220 = "LONG220_";
+    while (name220.size() < 216)
+        name220.push_back(static_cast<char>('0' + (name220.size() % 10)));
+    name220 += ".TXT";
+    REQUIRE(name220.size() == 220);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, name220.c_str(), "v220-init", 9), 9);
+
+    // Root directory must have grown across >= 4 clusters.
+    const std::vector<u32> chain = RawRootChain(lay);
+    EXPECT_TRUE(chain.size() >= 4u);
+
+    // Audit every on-disk SetChecksum and NameHash across all clusters.
+    RootStreamAudit aud = AuditRawRootStream(lay);
+    EXPECT_TRUE(aud.all_checksums_valid);
+    EXPECT_TRUE(aud.all_name_hashes_valid);
+    EXPECT_EQ(aud.active_files, 6u);
+    EXPECT_TRUE(aud.sets_crossing_cluster >= 2u);
+
+    // Lookup (exact + case-insensitive), read, append, truncate on 255-char file.
+    const DirEntry* e255 = ExfatFindInRoot(&vol, max_name.c_str());
+    REQUIRE(e255 != nullptr);
+    EXPECT_STREQ(e255->name, max_name.c_str());
+    EXPECT_EQ(e255->size_bytes, body255_len);
+
+    std::string upper255 = max_name;
+    for (char& ch : upper255)
+    {
+        if (ch >= 'a' && ch <= 'z')
+            ch = static_cast<char>(ch - 32);
+    }
+    EXPECT_TRUE(ExfatFindInRoot(&vol, upper255.c_str()) != nullptr);
+
+    // Append 700 bytes (> 1 cluster) to the 255-char file.
+    std::vector<u8> ext(700, 0x5Au);
+    EXPECT_EQ(ExfatAppendInRoot(&vol, max_name.c_str(), ext.data(), ext.size()), 700);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+
+    e255 = ExfatFindInRoot(&vol, max_name.c_str());
+    REQUIRE(e255 != nullptr);
+    EXPECT_EQ(e255->size_bytes, body255_len + 700u);
+    std::vector<u8> rb(e255->size_bytes, 0);
+    EXPECT_EQ(ExfatReadAt(&vol, e255, 0, rb.data(), rb.size()), static_cast<i64>(rb.size()));
+    EXPECT_EQ(std::memcmp(rb.data(), body255, body255_len), 0);
+    EXPECT_EQ(rb[body255_len], 0x5Au);
+    EXPECT_EQ(rb.back(), 0x5Au);
+
+    // Truncate 255-char file down to 12 bytes.
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, max_name.c_str(), 12), 12);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    e255 = ExfatFindInRoot(&vol, max_name.c_str());
+    REQUIRE(e255 != nullptr);
+    EXPECT_EQ(e255->size_bytes, 12u);
+
+    // Verify 220-char file append + truncate + readback.
+    EXPECT_EQ(ExfatAppendInRoot(&vol, name220.c_str(), "+more", 5), 5);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, name220.c_str(), 11), 11);
+    const DirEntry* e220 = ExfatFindInRoot(&vol, name220.c_str());
+    REQUIRE(e220 != nullptr);
+    EXPECT_STREQ(e220->name, name220.c_str());
+    u8 b220[16] = {};
+    EXPECT_EQ(ExfatReadAt(&vol, e220, 0, b220, 11), 11);
+    EXPECT_EQ(std::memcmp(b220, "v220-init+m", 11), 0);
+
+    // Fresh ExfatProbe from disk must decode both 255-char and 220-char names intact.
+    ExfatResetRegistry();
+    auto reprobed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(reprobed));
+    const Volume* rv = ExfatVolumeByIndex(reprobed.value());
+    REQUIRE(rv != nullptr);
+    EXPECT_EQ(rv->root_entry_count, 6u);
+    EXPECT_TRUE(ExfatFindInRoot(rv, max_name.c_str()) != nullptr);
+    EXPECT_TRUE(ExfatFindInRoot(rv, name220.c_str()) != nullptr);
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: Multi-cluster root directory growth & operations past kMaxDirEntries
+// ---------------------------------------------------------------------------
+
+void TestMultiClusterRootGrowthAndBeyondSnapshotCap()
+{
+    ResetDisks();
+    // 512 B / 1 spc, 128 clusters. Creating 36 files uses ~36 data clusters +
+    // 7 root directory clusters (1 + 36*3 = 109 slots -> 7 clusters = 112 slots).
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 128);
+    auto probed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(probed));
+    Volume vol = *ExfatVolumeByIndex(probed.value());
+
+    for (u32 i = 0; i < 36u; ++i)
+    {
+        char name[32];
+        std::snprintf(name, sizeof(name), "FILE_%02u.TXT", i);
+        char content[32];
+        std::snprintf(content, sizeof(content), "body-%02u", i);
+        const u64 clen = std::strlen(content);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, name, content, clen), static_cast<i64>(clen));
+    }
+
+    // Root chain must span 7 clusters, non-contiguous (interleaved with data
+    // clusters), every root cluster marked used in the bitmap.
+    const std::vector<u32> chain = RawRootChain(lay);
+    EXPECT_EQ(chain.size(), 7u);
+    bool saw_non_contiguous = false;
+    for (std::size_t i = 0; i < chain.size(); ++i)
+    {
+        EXPECT_TRUE(RawTestBitmap(lay, chain[i]));
+        if (i > 0 && chain[i] != chain[i - 1] + 1u)
+            saw_non_contiguous = true;
+    }
+    EXPECT_TRUE(saw_non_contiguous);
+
+    // Snapshot is bounded cleanly at kMaxDirEntries (32).
+    EXPECT_EQ(vol.root_entry_count, kMaxDirEntries);
+
+    // File #35 lives past kMaxDirEntries: duplicate creation must STILL fail,
+    // and append + truncate must STILL locate and patch it on disk!
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "FILE_35.TXT", "dup", 3), -1);
+    EXPECT_EQ(ExfatAppendInRoot(&vol, "FILE_35.TXT", "-ext", 4), 4);
+    EXPECT_EQ(ExfatTruncateInRoot(&vol, "FILE_35.TXT", 5), 5);
+
+    // Every single one of the 36 dirent sets on disk must have valid checksums.
+    const RootStreamAudit aud = AuditRawRootStream(lay);
+    EXPECT_TRUE(aud.all_checksums_valid);
+    EXPECT_TRUE(aud.all_name_hashes_valid);
+    EXPECT_EQ(aud.active_files, 36u);
+    EXPECT_TRUE(aud.sets_crossing_cluster > 0u);
+
+    // Verify readback of files in cluster 0 (FILE_00) and later cluster (FILE_31).
+    const DirEntry* f0 = ExfatFindInRoot(&vol, "FILE_00.TXT");
+    const DirEntry* f31 = ExfatFindInRoot(&vol, "FILE_31.TXT");
+    REQUIRE(f0 != nullptr);
+    REQUIRE(f31 != nullptr);
+    u8 buf[16] = {};
+    EXPECT_EQ(ExfatReadAt(&vol, f0, 0, buf, f0->size_bytes), 7);
+    EXPECT_EQ(std::memcmp(buf, "body-00", 7), 0);
+    EXPECT_EQ(ExfatReadAt(&vol, f31, 0, buf, f31->size_bytes), 7);
+    EXPECT_EQ(std::memcmp(buf, "body-31", 7), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Deleted interior slot reuse across a cluster boundary
+// ---------------------------------------------------------------------------
+
+void TestDeletedInteriorSlotReuseAcrossBoundary()
+{
+    ResetDisks();
+    const ExfatLayout lay = BuildExfatDisk(9, 0, 64);
+    auto probed = ExfatProbe(lay.handle);
+    REQUIRE(static_cast<bool>(probed));
+    Volume vol = *ExfatVolumeByIndex(probed.value());
+
+    // Fill slots 1..14 of c0, then put VICTIM.TXT straddling c0[15] + c1[0..1],
+    // then KEEP.TXT at c1[2..4].
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "DEL_PAD_16_CH_1X", "1", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "DEL_PAD_16_CH_2X", "2", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "DP1.TXT", "3", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "DP2.TXT", "4", 1), 1);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "VICTIM.TXT", "old", 3), 3);
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "KEEP.TXT", "alive!", 6), 6);
+
+    const std::vector<u32> chain_before = RawRootChain(lay);
+    REQUIRE(chain_before.size() == 2u);
+    const u32 c0 = chain_before[0];
+    const u32 c1 = chain_before[1];
+
+    // Mark VICTIM.TXT's 3 slots (c0[15], c1[0], c1[1]) as deleted (clear bit 7).
+    const std::size_t off_c0 = static_cast<std::size_t>(lay.heap_lba + (c0 - 2u) * lay.spc) * lay.bps;
+    const std::size_t off_c1 = static_cast<std::size_t>(lay.heap_lba + (c1 - 2u) * lay.spc) * lay.bps;
+    g_disks[lay.handle].bytes[off_c0 + 480u] &= 0x7Fu;
+    g_disks[lay.handle].bytes[off_c1 + 0u] &= 0x7Fu;
+    g_disks[lay.handle].bytes[off_c1 + 32u] &= 0x7Fu;
+
+    ExfatRefreshVolume(probed.value());
+    vol = *ExfatVolumeByIndex(probed.value());
+    EXPECT_TRUE(ExfatFindInRoot(&vol, "VICTIM.TXT") == nullptr);
+    EXPECT_TRUE(ExfatFindInRoot(&vol, "KEEP.TXT") != nullptr);
+
+    // Creating REUSED.TXT (3 slots) must land in the deleted c0[15]+c1[0..1]
+    // hole without growing the root chain or clobbering KEEP.TXT!
+    EXPECT_EQ(ExfatCreateInRoot(&vol, "REUSED.TXT", "fresh", 5), 5);
+    EXPECT_EQ(RawRootChain(lay).size(), 2u);
+    EXPECT_EQ(g_disks[lay.handle].bytes[off_c0 + 480u], kDirEntryFile);
+    EXPECT_EQ(g_disks[lay.handle].bytes[off_c1 + 0u], kDirEntryStreamExt);
+    EXPECT_EQ(g_disks[lay.handle].bytes[off_c1 + 32u], kDirEntryFileName);
+
+    const DirEntry* reused = ExfatFindInRoot(&vol, "REUSED.TXT");
+    const DirEntry* kept = ExfatFindInRoot(&vol, "KEEP.TXT");
+    REQUIRE(reused != nullptr);
+    REQUIRE(kept != nullptr);
+    u8 buf[16] = {};
+    EXPECT_EQ(ExfatReadAt(&vol, reused, 0, buf, 5), 5);
+    EXPECT_EQ(std::memcmp(buf, "fresh", 5), 0);
+    EXPECT_EQ(ExfatReadAt(&vol, kept, 0, buf, 6), 6);
+    EXPECT_EQ(std::memcmp(buf, "alive!", 6), 0);
+    EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: Hostile images & safety invariants
+// ---------------------------------------------------------------------------
+
+void TestHostileImagesAndSafetyInvariants()
+{
+    // (a) Cyclic root-dir FAT chain: c3 -> c4 -> c3.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+        // Mark c4 used in bitmap and chain c3 -> c4 -> c3 (2-cluster cycle).
+        const std::size_t bm_off =
+            static_cast<std::size_t>(lay.heap_lba + (lay.bitmap_cluster - 2u) * lay.spc) * lay.bps;
+        g_disks[lay.handle].bytes[bm_off] |= static_cast<u8>(1u << (4u - 2u));
+        RawWriteFat(lay, 3, 4);
+        RawWriteFat(lay, 4, 3);
+        // Fill c3 and c4 with dummy non-zero active entries (0x83 volume labels)
+        // so the walker actually traverses the FAT link instead of stopping on 0x00.
+        for (u32 c : {3u, 4u})
+        {
+            const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (c - 2u) * lay.spc) * lay.bps;
+            for (u32 s = (c == 3u ? 1u : 0u); s < 16u; ++s)
+                g_disks[lay.handle].bytes[off + s * 32u] = 0x83;
+        }
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        EXPECT_EQ(vol.root_entry_count, 0u);
+        // Refuses to grow a cyclic root chain!
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "CYCLE.TXT", "x", 1), -1);
+    }
+
+    // (b) Out-of-bounds FAT cluster link: c3 -> 9999.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        RawWriteFat(lay, 3, 9999u);
+        const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (3u - 2u) * lay.spc) * lay.bps;
+        for (u32 s = 1u; s < 16u; ++s)
+            g_disks[lay.handle].bytes[off + s * 32u] = 0x83;
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        EXPECT_EQ(vol.root_entry_count, 0u);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "OOB.TXT", "x", 1), -1);
+    }
+
+    // (c) Truncated dirent set at the final slot of an EOC cluster.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        const std::size_t off = static_cast<std::size_t>(lay.heap_lba + (3u - 2u) * lay.spc) * lay.bps;
+        for (u32 s = 1u; s < 15u; ++s)
+            g_disks[lay.handle].bytes[off + s * 32u] = 0x83;
+        // Put a File(0x85) claiming SecondaryCount=5 at slot 15 (no following slots).
+        g_disks[lay.handle].bytes[off + 15u * 32u + 0u] = kDirEntryFile;
+        g_disks[lay.handle].bytes[off + 15u * 32u + 1u] = 5u;
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        EXPECT_EQ(ExfatVolumeByIndex(probed.value())->root_entry_count, 0u);
+    }
+
+    // (d) Full disk when root needs to grow: ExfatCreateInRoot fails cleanly and
+    // does NOT leak a speculatively allocated data cluster.
+    {
+        ResetDisks();
+        // Tiny 8-cluster disk: clusters 2 (bm), 3 (root), 4..9 (6 free clusters).
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 8);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        // Create 5 files (5 * 3 = 15 slots -> fills c0 completely; uses 5 data clusters 4..8).
+        // Only 1 free cluster remains (cluster 9)!
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F1.TXT", "1", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F2.TXT", "2", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F3.TXT", "3", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F4.TXT", "4", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F5.TXT", "5", 1), 1);
+        EXPECT_FALSE(RawTestBitmap(lay, 9));
+        // Creating F6.TXT needs 1 data cluster + 1 root cluster = 2 clusters > 1 free!
+        // Must fail with -1 AND roll back cluster 9 in the bitmap!
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "F6.TXT", "6", 1), -1);
+        EXPECT_FALSE(RawTestBitmap(lay, 9));
+        EXPECT_EQ(RawReadFat(lay, 9), 0u);
+        EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    }
+
+    // (e) Read-only block device: writes rejected, multi-cluster reads succeed.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 32);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        for (u32 i = 0; i < 6u; ++i)
+        {
+            char name[16];
+            std::snprintf(name, sizeof(name), "RO_%u.TXT", i);
+            EXPECT_EQ(ExfatCreateInRoot(&vol, name, "readonly", 8), 8);
+        }
+        g_disks[lay.handle].writable = false;
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "NEW.TXT", "x", 1), -1);
+        EXPECT_EQ(ExfatAppendInRoot(&vol, "RO_5.TXT", "y", 1), -1);
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "RO_5.TXT", 2), -1);
+        const DirEntry* ro5 = ExfatFindInRoot(&vol, "RO_5.TXT");
+        REQUIRE(ro5 != nullptr);
+        EXPECT_EQ(ExfatWriteInPlace(&vol, ro5, 0, "Z", 1), -1);
+        u8 rbuf[8] = {};
+        EXPECT_EQ(ExfatReadAt(&vol, ro5, 0, rbuf, 8), 8);
+        EXPECT_EQ(std::memcmp(rbuf, "readonly", 8), 0);
+    }
+
+    // (f) Foreign volume serial rejected by adoption gate.
+    {
+        ResetDisks();
+        const ExfatLayout foreign = BuildExfatDisk(9, 0, 16, 0x12345678u);
+        auto r = ExfatProbe(foreign.handle);
+        EXPECT_FALSE(static_cast<bool>(r));
+        EXPECT_EQ(r.error(), core::ErrorCode::NotFound);
+        EXPECT_EQ(ExfatVolumeCount(), 0u);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: Partial multi-cluster GrowChain rollback + Fix Cycle 1 hardening
+// ---------------------------------------------------------------------------
+
+void TestPartialMultiClusterRollbackAndHardening()
+{
+    // (a) Partial multi-cluster DATA growth rollback (2 clusters needed, 1 free):
+    // both fresh chain (ExfatCreateInRoot) and existing chain (ExfatAppendInRoot)
+    // must roll back completely with zero leaked bitmap bits and intact EOC.
+    {
+        ResetDisks();
+        // 4 clusters total: c2 (bitmap), c3 (root), c4 & c5 (2 free).
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 4);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+
+        // Allocate c4 for SEED.TXT (1 cluster); only c5 remains free!
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "SEED.TXT", "seed", 4), 4);
+        const DirEntry* seed = ExfatFindInRoot(&vol, "SEED.TXT");
+        REQUIRE(seed != nullptr);
+        const u32 seed_cluster = seed->first_cluster;
+        EXPECT_EQ(seed_cluster, 4u);
+        EXPECT_FALSE(RawTestBitmap(lay, 5));
+        EXPECT_EQ(RawReadFat(lay, 5), 0u);
+        EXPECT_EQ(RawReadFat(lay, seed_cluster), 0xFFFFFFFFu);
+
+        // Fresh 2-cluster file (600 B > 512 B) when only 1 cluster (c5) is free:
+        // GrowChain allocates c5 on step 0, fails on step 1 -> must roll back c5!
+        std::vector<u8> big(600, 0x77u);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "BIG.TXT", big.data(), big.size()), -1);
+        EXPECT_FALSE(RawTestBitmap(lay, 5));
+        EXPECT_EQ(RawReadFat(lay, 5), 0u);
+        EXPECT_TRUE(ExfatFindInRoot(&vol, "BIG.TXT") == nullptr);
+
+        // Append needing 2 additional clusters (1024 B on top of 4 B -> total 1028 B = 3 clusters,
+        // delta = 2) to SEED.TXT when only c5 is free: GrowChain links FAT[c4] = c5 on step 0,
+        // fails on step 1 -> must restore FAT[c4] = EOC AND free c5 in bitmap+FAT!
+        std::vector<u8> big_append(1024, 0x33u);
+        EXPECT_EQ(ExfatAppendInRoot(&vol, "SEED.TXT", big_append.data(), big_append.size()), -1);
+        EXPECT_FALSE(RawTestBitmap(lay, 5));
+        EXPECT_EQ(RawReadFat(lay, 5), 0u);
+        EXPECT_EQ(RawReadFat(lay, seed_cluster), 0xFFFFFFFFu);
+        EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    }
+
+    // (b) Partial multi-cluster ROOT-DIR growth rollback (255-char filename
+    // needs 19 slots = 2 root clusters on 512 B/1 spc, only 1 free cluster left).
+    {
+        ResetDisks();
+        // 8 clusters: c2 (bitmap), c3 (root), c4..c9 (6 free).
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 8);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+
+        // Fill root c3 completely (1 bitmap + 5*3 = 16/16 slots; uses data c4..c8).
+        // Only c9 remains free!
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "R1.TXT", "1", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "R2.TXT", "2", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "R3.TXT", "3", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "R4.TXT", "4", 1), 1);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "R5.TXT", "5", 1), 1);
+        EXPECT_FALSE(RawTestBitmap(lay, 9));
+        EXPECT_EQ(RawReadFat(lay, lay.root_cluster), 0xFFFFFFFFu);
+
+        // 0-byte 255-char file needs 0 data clusters and 2 root clusters (> 1 free):
+        // GrowChain links FAT[root]=c9 on step 0, fails on step 1 -> must restore
+        // FAT[root] == EOC and free c9 in bitmap + FAT!
+        std::string name255(255, 'z');
+        EXPECT_EQ(ExfatCreateInRoot(&vol, name255.c_str(), nullptr, 0), -1);
+        EXPECT_FALSE(RawTestBitmap(lay, 9));
+        EXPECT_EQ(RawReadFat(lay, 9), 0u);
+        EXPECT_EQ(RawReadFat(lay, lay.root_cluster), 0xFFFFFFFFu);
+        EXPECT_EQ(RawRootChain(lay).size(), 1u);
+        EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    }
+
+    // (c) ExfatTruncateInRoot intra-cluster grow (15 -> 40 bytes on 512 B cluster):
+    // must clamp slack zeroing to (new_size - cur), preserve [0..15), and zero [15..40).
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+
+        std::vector<u8> init64(64, 0xAAu);
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "INTRA.TXT", init64.data(), init64.size()), 64);
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "INTRA.TXT", 15), 15);
+        // Now grow intra-cluster from 15 -> 40 bytes (stale 0xAA bytes sit at [15..64)).
+        EXPECT_EQ(ExfatTruncateInRoot(&vol, "INTRA.TXT", 40), 40);
+        const DirEntry* e = ExfatFindInRoot(&vol, "INTRA.TXT");
+        REQUIRE(e != nullptr);
+        EXPECT_EQ(e->size_bytes, 40u);
+        u8 buf[40] = {};
+        EXPECT_EQ(ExfatReadAt(&vol, e, 0, buf, sizeof(buf)), 40);
+        for (u32 i = 0; i < 15u; ++i)
+            EXPECT_EQ(buf[i], 0xAAu);
+        for (u32 i = 15u; i < 40u; ++i)
+            EXPECT_EQ(buf[i], 0u);
+        EXPECT_TRUE(AuditRawRootStream(lay).all_checksums_valid);
+    }
+
+    // (d) Defense-in-depth foreign-volume rejection across all 4 write entry points.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "OWN.TXT", "data", 4), 4);
+        const DirEntry* e = ExfatFindInRoot(&vol, "OWN.TXT");
+        REQUIRE(e != nullptr);
+
+        Volume foreign_vol = vol;
+        foreign_vol.volume_serial = 0x12345678u;
+        EXPECT_EQ(ExfatWriteInPlace(&foreign_vol, e, 0, "X", 1), -1);
+        EXPECT_EQ(ExfatAppendInRoot(&foreign_vol, "OWN.TXT", "X", 1), -1);
+        EXPECT_EQ(ExfatCreateInRoot(&foreign_vol, "BAD.TXT", "X", 1), -1);
+        EXPECT_EQ(ExfatTruncateInRoot(&foreign_vol, "OWN.TXT", 1), -1);
+    }
+
+    // (e) Corrupt active byte (bit 7 set) after a 0x00 EOD sentinel: FindFreeSlots
+    // must fail closed rather than planting a new dirent behind EOD.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "OK.TXT", "ok", 2), 2);
+        // Slot 0 = bitmap, slots 1..3 = OK.TXT, slot 4 = 0x00 (EOD).
+        // Inject corrupt active byte 0x83 at slot 5 (after EOD).
+        const std::size_t root_off =
+            static_cast<std::size_t>(lay.heap_lba + (lay.root_cluster - 2u) * lay.spc) * lay.bps;
+        g_disks[lay.handle].bytes[root_off + 5u * 32u] = 0x83;
+        EXPECT_EQ(ExfatCreateInRoot(&vol, "AFTER_EOD.TXT", "no", 2), -1);
+    }
+
+    // (f) Out-of-bounds cluster number in DirEntry rejected by ExfatReadAt & ExfatWriteInPlace.
+    {
+        ResetDisks();
+        const ExfatLayout lay = BuildExfatDisk(9, 0, 16);
+        auto probed = ExfatProbe(lay.handle);
+        REQUIRE(static_cast<bool>(probed));
+        Volume vol = *ExfatVolumeByIndex(probed.value());
+        DirEntry oob{};
+        oob.first_cluster = lay.cluster_count + 10u; // > cluster_count + 2, < kExfatBadCluster
+        oob.size_bytes = 16;
+        oob.valid_data_len = 16;
+        u8 buf[16] = {};
+        EXPECT_EQ(ExfatReadAt(&vol, &oob, 0, buf, sizeof(buf)), -1);
+        EXPECT_EQ(ExfatWriteInPlace(&vol, &oob, 0, buf, sizeof(buf)), -1);
+    }
+}
+
+} // namespace
+
+int main()
+{
+    TestPureSlotAndChecksumHelpers();
+    TestStraddlingDirentSetMultiSectorCluster();
+    TestLongFilenamesExceedingOneSector();
+    TestMultiClusterRootGrowthAndBeyondSnapshotCap();
+    TestDeletedInteriorSlotReuseAcrossBoundary();
+    TestHostileImagesAndSafetyInvariants();
+    TestPartialMultiClusterRollbackAndHardening();
+    return ::duetos_host_test::finish_main("exfat_multisector");
+}

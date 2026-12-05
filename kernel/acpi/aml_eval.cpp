@@ -19,14 +19,20 @@
 #include "acpi/aml_eval.h"
 
 #include "acpi/acpi.h"
-#include "arch/x86_64/cpu.h"
+#include "acpi/acpi_fadt_resolve.h"
 #include "arch/x86_64/serial.h"
 #include "core/panic.h"
-#include "diag/fix_journal.h"
-#include "drivers/pci/pci.h"
 #include "log/klog.h"
 #include "mm/page.h"
 #include "time/timekeeper.h"
+
+#if !defined(DUETOS_HOST_TEST)
+#include "arch/x86_64/cpu.h"
+#include "arch/x86_64/smp.h"
+#include "cpu/critical.h"
+#include "mm/paging.h"
+#include "security/me_psp_guard.h"
+#endif
 
 namespace duetos::acpi
 {
@@ -222,21 +228,197 @@ struct RegionHandlerSlot
 };
 constinit RegionHandlerSlot g_region_handlers[6] = {}; // indexed by AmlRegionSpace 0..5
 
+constexpr u32 kAmlMmioCacheSlots = 16u;
+constinit AmlMmioPageCache<kAmlMmioCacheSlots> g_aml_mmio_cache{};
+
+#if !defined(DUETOS_HOST_TEST)
+constinit volatile u32 g_aml_mmio_lock = 0u;
+
+// Preemption-off, IRQ-preserving atomic lock guarding `g_aml_mmio_cache`
+// across lookup, MapMmio/remap, KernelTlbReclaimBarrier, and the volatile
+// MMIO read/write. Keeping IF=1 allows peer TLB-shootdown IPIs to execute
+// cleanly during cache-slot eviction while CriticalGuard prevents same-CPU
+// preemption deadlocks.
+class AmlMmioLockGuard
+{
+  public:
+    AmlMmioLockGuard() : m_critical()
+    {
+        while (__atomic_exchange_n(&g_aml_mmio_lock, 1u, __ATOMIC_ACQUIRE) != 0u)
+        {
+            asm volatile("pause" ::: "memory");
+        }
+    }
+    ~AmlMmioLockGuard() { __atomic_store_n(&g_aml_mmio_lock, 0u, __ATOMIC_RELEASE); }
+
+    AmlMmioLockGuard(const AmlMmioLockGuard&) = delete;
+    AmlMmioLockGuard& operator=(const AmlMmioLockGuard&) = delete;
+
+  private:
+    cpu::CriticalGuard m_critical;
+};
+
+struct KernelMmioBackend
+{
+    void* MapFreshPage(u64 phys_page)
+    {
+        // MapMmio enforces MePspGuardIsForbiddenMmio and allocates a 4 KiB
+        // slot out of the MMIO arena (capped at kAmlMmioCacheSlots * 4 KiB
+        // = 64 KiB lifetime because evictions recycle existing VA slots).
+        return mm::MapMmio(phys_page, mm::kPageSize);
+    }
+
+    void* RemapPage(void* existing_virt_page, u64 /*old_phys_page*/, u64 new_phys_page)
+    {
+        if (::duetos::security::MePspGuardIsForbiddenMmio(new_phys_page, mm::kPageSize))
+        {
+            KLOG_WARN_V("acpi/aml-eval", "SystemMemory MMIO remap refused — fenced coprocessor range", new_phys_page);
+            return nullptr;
+        }
+        // KernelTlbReclaimBarrier requires IF=1 when SMP peers are online;
+        // fail closed without unmapping the victim if a caller ever enters
+        // eviction with interrupts masked under SMP.
+        constexpr u64 kRflagsIf = 1ULL << 9;
+        if (arch::SmpCpuIdLimit() > 1u && (arch::ReadRflags() & kRflagsIf) == 0ULL)
+        {
+            KLOG_WARN_V("acpi/aml-eval", "SystemMemory MMIO eviction refused with IF=0 under SMP", new_phys_page);
+            return nullptr;
+        }
+        const uptr virt = reinterpret_cast<uptr>(existing_virt_page);
+        mm::UnmapPage(virt);
+        mm::KernelTlbReclaimBarrier(virt, mm::kPageSize);
+        mm::MapPage(virt, new_phys_page, mm::kKernelMmio);
+        return existing_virt_page;
+    }
+};
+#else
+constinit AmlHostMapPageFn g_host_map_fn = nullptr;
+constinit AmlHostRemapPageFn g_host_remap_fn = nullptr;
+constinit void* g_host_mmio_ctx = nullptr;
+using AmlHostForbiddenMmioFn = bool (*)(void* ctx, u64 phys, u64 bytes);
+constinit AmlHostForbiddenMmioFn g_host_forbidden_fn = nullptr;
+constinit void* g_host_forbidden_ctx = nullptr;
+
+struct HostMmioBackend
+{
+    void* MapFreshPage(u64 phys_page)
+    {
+        if (g_host_map_fn == nullptr)
+        {
+            return nullptr;
+        }
+        return g_host_map_fn(g_host_mmio_ctx, phys_page);
+    }
+
+    void* RemapPage(void* existing_virt_page, u64 old_phys_page, u64 new_phys_page)
+    {
+        if (g_host_remap_fn != nullptr)
+        {
+            return g_host_remap_fn(g_host_mmio_ctx, existing_virt_page, old_phys_page, new_phys_page);
+        }
+        if (g_host_map_fn != nullptr)
+        {
+            return g_host_map_fn(g_host_mmio_ctx, new_phys_page);
+        }
+        return nullptr;
+    }
+};
+#endif
+
+bool IsSystemMemoryPageForbidden(u64 phys_page)
+{
+#if !defined(DUETOS_HOST_TEST)
+    return ::duetos::security::MePspGuardIsForbiddenMmio(phys_page, mm::kPageSize);
+#else
+    return (g_host_forbidden_fn != nullptr) && g_host_forbidden_fn(g_host_forbidden_ctx, phys_page, mm::kPageSize);
+#endif
+}
+
+bool SystemMemoryAccess(bool write, u64 addr, u32 width_bits, u64* value)
+{
+    if (value == nullptr)
+    {
+        return false;
+    }
+    const AmlSystemMemoryPlan plan = AmlPlanSystemMemoryAccess(addr, width_bits, mm::kDirectMapBytes);
+    if (!plan.valid)
+    {
+        return false;
+    }
+    // Enforce the ME/PSP coprocessor MMIO fence unconditionally up front for
+    // every page touched by the access (covering <1 GiB direct-map paths,
+    // 2-page straddles, and any pre-fence cached MMIO slots).
+    if (IsSystemMemoryPageForbidden(plan.page_base) ||
+        (plan.page_count == 2u && IsSystemMemoryPageForbidden(plan.second_page_base)))
+    {
+        KLOG_WARN_V("acpi/aml-eval", "SystemMemory access refused — fenced coprocessor range", plan.phys_addr);
+        return false;
+    }
+    if (plan.use_direct_map)
+    {
+        void* page0 = mm::PhysToVirt(plan.page_base);
+        if (page0 == nullptr)
+        {
+            return false;
+        }
+        void* page1 = (plan.page_count == 2u) ? mm::PhysToVirt(plan.second_page_base) : nullptr;
+        if (plan.page_count == 2u && page1 == nullptr)
+        {
+            return false;
+        }
+        return AmlExecuteMappedSystemMemory(plan, page0, page1, write, value);
+    }
+
+#if !defined(DUETOS_HOST_TEST)
+    // KernelTlbReclaimBarrier (invoked on cache eviction) requires IF=1 when
+    // SMP peers are online. Checking before acquiring AmlMmioLockGuard also
+    // prevents an AB-BA deadlock if a peer holds the lock in a synchronous
+    // TLB shootdown while this CPU spins with IF=0.
+    constexpr u64 kRflagsIf = 1ULL << 9;
+    if (arch::SmpCpuIdLimit() > 1u && (arch::ReadRflags() & kRflagsIf) == 0ULL)
+    {
+        KLOG_WARN_V("acpi/aml-eval", "SystemMemory MMIO access refused with IF=0 under SMP", plan.phys_addr);
+        return false;
+    }
+    AmlMmioLockGuard lock_guard;
+    KernelMmioBackend backend;
+#else
+    HostMmioBackend backend;
+#endif
+    void* page0 = g_aml_mmio_cache.AcquirePage(backend, plan.page_base);
+    if (page0 == nullptr)
+    {
+        return false;
+    }
+    void* page1 = nullptr;
+    if (plan.page_count == 2u)
+    {
+        // Pin page0's physical frame so acquiring page1 cannot evict page0.
+        page1 = g_aml_mmio_cache.AcquirePage(backend, plan.second_page_base, plan.page_base);
+        if (page1 == nullptr)
+        {
+            return false;
+        }
+    }
+    return AmlExecuteMappedSystemMemory(plan, page0, page1, write, value);
+}
+
 bool DirectRegionAccess(AmlRegionSpace space, bool write, u64 addr, u32 width_bits, u64* value)
 {
     switch (space)
     {
     case AmlRegionSpace::SystemIO:
     {
-        const u16 port = u16(addr);
+#if !defined(DUETOS_HOST_TEST)
+        const u16 port = static_cast<u16>(addr);
         if (write)
         {
             if (width_bits <= 8)
-                arch::Outb(port, u8(*value));
+                arch::Outb(port, static_cast<u8>(*value));
             else if (width_bits <= 16)
-                arch::Outw(port, u16(*value));
+                arch::Outw(port, static_cast<u16>(*value));
             else
-                arch::Outl(port, u32(*value));
+                arch::Outl(port, static_cast<u32>(*value));
             return true;
         }
         if (width_bits <= 8)
@@ -246,42 +428,16 @@ bool DirectRegionAccess(AmlRegionSpace space, bool write, u64 addr, u32 width_bi
         else
             *value = arch::Inl(port);
         return true;
+#else
+        (void)write;
+        (void)addr;
+        (void)width_bits;
+        (void)value;
+        return false;
+#endif
     }
     case AmlRegionSpace::SystemMemory:
-    {
-        // v0: only the 1 GiB kernel direct map. Higher SystemMemory
-        // regions (rare on the EC/battery path) read back as Ones.
-        // GAP: no >1 GiB SystemMemory — revisit if a real DSDT needs it.
-        if (addr >= mm::kDirectMapBytes)
-        {
-            FIX_NOTE_GAP("acpi/aml_eval.cpp:SystemMemoryAccess", "map >1 GiB SystemMemory regions on demand");
-            return false;
-        }
-        volatile u8* base = static_cast<volatile u8*>(mm::PhysToVirt(addr));
-        if (base == nullptr)
-            return false;
-        if (write)
-        {
-            if (width_bits <= 8)
-                *base = u8(*value);
-            else if (width_bits <= 16)
-                *reinterpret_cast<volatile u16*>(base) = u16(*value);
-            else if (width_bits <= 32)
-                *reinterpret_cast<volatile u32*>(base) = u32(*value);
-            else
-                *reinterpret_cast<volatile u64*>(base) = *value;
-            return true;
-        }
-        if (width_bits <= 8)
-            *value = *base;
-        else if (width_bits <= 16)
-            *value = *reinterpret_cast<volatile u16*>(base);
-        else if (width_bits <= 32)
-            *value = *reinterpret_cast<volatile u32*>(base);
-        else
-            *value = *reinterpret_cast<volatile u64*>(base);
-        return true;
-    }
+        return SystemMemoryAccess(write, addr, width_bits, value);
     default:
         return false;
     }
@@ -314,7 +470,10 @@ bool FieldRead(const AmlFieldInfo* fi, u64* out)
     {
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
-        const u64 unit_addr = ri->base + unit_index * acc;
+        const u64 byte_off = unit_index * static_cast<u64>(acc);
+        if (ri->base > (~0ULL - byte_off))
+            return false;
+        const u64 unit_addr = ri->base + byte_off;
         u64 raw = 0;
         if (!RegionAccess(ri->space, false, unit_addr, acc_bits, &raw))
             return false;
@@ -343,7 +502,10 @@ bool FieldWrite(const AmlFieldInfo* fi, u64 in)
     {
         const u64 unit_index = bit / acc_bits;
         const u32 unit_lo = bit % acc_bits;
-        const u64 unit_addr = ri->base + unit_index * acc;
+        const u64 byte_off = unit_index * static_cast<u64>(acc);
+        if (ri->base > (~0ULL - byte_off))
+            return false;
+        const u64 unit_addr = ri->base + byte_off;
         u32 put = acc_bits - unit_lo;
         if (put > fi->bit_width - done)
             put = fi->bit_width - done;
@@ -1071,7 +1233,13 @@ bool EvalTermArg(const u8* p, u32 len, u32& pos, EvalState& st, AmlValue& out)
             const u64 capped_ns = ns > 5'000'000'000ULL ? 5'000'000'000ULL : ns;
             const u64 deadline = time::MonotonicNs() + capped_ns;
             while (static_cast<i64>(time::MonotonicNs() - deadline) < 0)
+            {
+#if !defined(DUETOS_HOST_TEST)
                 arch::Inb(0x80); // ~1us I/O delay
+#else
+                break;
+#endif
+            }
             out = AmlValue::Int(0);
             return true;
         }
@@ -1434,6 +1602,33 @@ void AmlEvalSelfTest()
             core::PanicWithValue("acpi/aml-eval", "method-interpreter selftest failed", r.integer);
         }
     }
+    // Validate SystemMemory planning invariants (direct-map boundary, >4 GiB
+    // page-boundary straddling, overflow and invalid-width rejection).
+    {
+        const AmlSystemMemoryPlan p_low = AmlPlanSystemMemoryAccess(0x00100000ULL, 32u, mm::kDirectMapBytes);
+        if (!p_low.valid || !p_low.use_direct_map || p_low.page_count != 1u || p_low.width_bytes != 4u)
+            core::Panic("acpi/aml-eval", "selftest: SystemMemory <1 GiB plan wrong");
+
+        const AmlSystemMemoryPlan p_cross_dm =
+            AmlPlanSystemMemoryAccess(mm::kDirectMapBytes - 2ULL, 32u, mm::kDirectMapBytes);
+        if (!p_cross_dm.valid || p_cross_dm.use_direct_map || p_cross_dm.page_count != 2u ||
+            p_cross_dm.page_base != (mm::kDirectMapBytes - kAmlPageSize) ||
+            p_cross_dm.second_page_base != mm::kDirectMapBytes)
+            core::Panic("acpi/aml-eval", "selftest: SystemMemory direct-map boundary straddle wrong");
+
+        const AmlSystemMemoryPlan p_hi = AmlPlanSystemMemoryAccess(0x0000000100000FFEULL, 32u, mm::kDirectMapBytes);
+        if (!p_hi.valid || p_hi.use_direct_map || p_hi.page_count != 2u || p_hi.page_base != 0x0000000100000000ULL ||
+            p_hi.second_page_base != 0x0000000100001000ULL)
+            core::Panic("acpi/aml-eval", "selftest: SystemMemory >4 GiB straddle plan wrong");
+
+        if (AmlPlanSystemMemoryAccess(0xFFFFFFFFFFFFFFFCULL, 64u, mm::kDirectMapBytes).valid ||
+            AmlPlanSystemMemoryAccess(kMaxPhysAddr, 8u, mm::kDirectMapBytes).valid ||
+            AmlPlanSystemMemoryAccess(0x1000ULL, 0u, mm::kDirectMapBytes).valid ||
+            AmlPlanSystemMemoryAccess(0x1000ULL, 12u, mm::kDirectMapBytes).valid ||
+            AmlPlanSystemMemoryAccess(0x1000ULL, 128u, mm::kDirectMapBytes).valid)
+            core::Panic("acpi/aml-eval", "selftest: SystemMemory invalid plan accepted");
+    }
+
     arch::SerialWrite(
         "[acpi/aml-eval] selftest PASS (6 programs: add/if/while/package/nested-package + namespace methods=");
     arch::SerialWriteHex(AmlNamespaceCountByKind(AmlObjectKind::Method));
@@ -1441,5 +1636,37 @@ void AmlEvalSelfTest()
     KLOG_INFO_V("acpi/aml-eval", "selftest PASS — namespace method count",
                 AmlNamespaceCountByKind(AmlObjectKind::Method));
 }
+
+#if defined(DUETOS_HOST_TEST)
+void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx)
+{
+    g_host_map_fn = map_fn;
+    g_host_remap_fn = remap_fn;
+    g_host_mmio_ctx = ctx;
+}
+
+void AmlSetHostForbiddenMmioHook(AmlHostForbiddenMmioFn fn, void* ctx)
+{
+    g_host_forbidden_fn = fn;
+    g_host_forbidden_ctx = ctx;
+}
+
+void AmlResetHostMmioCache()
+{
+    g_aml_mmio_cache.Reset();
+}
+
+AmlHostMmioCacheStats AmlGetHostMmioCacheStats()
+{
+    const auto s = g_aml_mmio_cache.ReadStats();
+    return AmlHostMmioCacheStats{
+        .hits = s.hits,
+        .misses = s.misses,
+        .fresh_maps = s.fresh_maps,
+        .evictions = s.evictions,
+        .live_slots = s.live_slots,
+    };
+}
+#endif
 
 } // namespace duetos::acpi

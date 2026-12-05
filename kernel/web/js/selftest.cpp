@@ -296,6 +296,27 @@ void JsSelfTest()
     run(CheckCase("'John Smith'.replace(/(\\w+) (\\w+)/, '$2 $1');", "Smith John", nullptr));
     // 70. word-boundary anchor.
     run(CheckCase("/\\bcat\\b/.test('the cat sat') + ',' + /\\bcat\\b/.test('category');", "true,false", nullptr));
+    // 70b. sticky ('y') flag: exact anchor at lastIndex, advances on match, resets on miss.
+    run(CheckCase("var r=/foo/y; var a=r.test('barfoo'); r.lastIndex=3; var b=r.exec('barfoo'); "
+                  "var c=r.lastIndex; var d=r.test('barfoo'); "
+                  "a + ',' + b[0] + ',' + b.index + ',' + c + ',' + d + ',' + r.lastIndex;",
+                  "false,foo,3,6,false,0", nullptr));
+    // 70c. canonical .flags ordering ('gimsuy') + .sticky / .unicode / .dotAll properties.
+    run(CheckCase("var r=/a/yuigms; r.flags + ',' + r.sticky + ',' + r.unicode + ',' + r.dotAll;",
+                  "gimsuy,true,true,true", nullptr));
+    // 70d. global+sticky ('gy') match and replace stop when sticky anchor breaks.
+    run(CheckCase("'aabb'.match(/a/gy).join('') + ',' + 'aabb'.replace(/a/gy,'X');", "aa,XXbb", nullptr));
+    // 70e. unicode ('u') flag: \\u{1F600}, '.' atomic UTF-8 code point, multi-byte quantifier, non-ASCII range.
+    run(CheckCase("/^\\u{1F600}$/u.test('\xF0\x9F\x98\x80') + ',' + /^.$/u.test('\xF0\x9F\x98\x80') + ',' + "
+                  "/^\xC3\xA9+$/u.test('\xC3\xA9\xC3\xA9') + ',' + "
+                  "/^[\\u{03B1}-\\u{03C9}]+$/u.test('\xCE\xB1\xCE\xB2\xCF\x89');",
+                  "true,true,true,true", nullptr));
+    // 70f. unicode ('u') strict escape rejection + duplicate flag rejection.
+    {
+        EvalConfig cfg;
+        run(CheckErr("/\\a/u;", ErrorCode::InvalidArgument, cfg));
+        run(CheckErr("/a/yy;", ErrorCode::InvalidArgument, cfg));
+    }
 
     // ---- Math completion: random range + transcendentals ----
     // 73. Math.random() is in [0, 1) — RANGE check only (non-deterministic

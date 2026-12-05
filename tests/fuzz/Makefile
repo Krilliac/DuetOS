@@ -292,9 +292,10 @@ $(BIN)/fuzz_asn1: fuzz_asn1.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 
 # x509.cpp pulls bigint/rsa (RsaPublicKeyFromBE on the parse path,
 # BigIntToBytesBE in the in-TU self-test) — link both. rsa.cpp now also
-# pulls sha256 (RsaPssSha256Verify -> MGF1-SHA256), so link sha256.cpp.
+# pulls sha256/sha384/sha512 (PKCS#1 v1.5 SHA-512 + RSA-PSS SHA-256/384/512).
 $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp | $(BIN)
+		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/sha256.cpp \
+		$(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- firmware-package envelope -----------------------------------
@@ -306,8 +307,8 @@ $(BIN)/fuzz_x509: fuzz_x509.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 # crypto/asn1 are linked so both gates run on the harness.
 # host_shim/util/result.h supplies Result.
 $(BIN)/fuzz_fw_pkg: fuzz_fw_pkg.cpp $(LOADER)/firmware_package.cpp \
-		$(CRYPTO)/sha256.cpp $(CRYPTO)/rsa.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
+		$(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
+		$(CRYPTO)/rsa.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/asn1.cpp | $(BIN)
 	$(CXX) $(CXXFLAGS) $^ -o $@
 
 # --- PE export-directory walker ----------------------------------
@@ -365,8 +366,8 @@ $(BIN)/libduetos_tls_fuzz.a: host_shim/tls_fuzz_shim.rs \
 		--extern duetos_tls=$(BIN)/libduetos_tls.rlib $< -o $@
 
 $(BIN)/fuzz_tls: fuzz_tls.cpp $(NET)/tls.cpp $(NET)/ec.cpp \
-		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha1.cpp \
-		$(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/aes.cpp \
+		$(CRYPTO)/hmac.cpp $(CRYPTO)/sha256.cpp $(CRYPTO)/sha384.cpp $(CRYPTO)/sha512.cpp \
+		$(CRYPTO)/sha1.cpp $(CRYPTO)/bigint.cpp $(CRYPTO)/rsa.cpp $(CRYPTO)/aes.cpp \
 		$(CRYPTO)/aes_gcm.cpp $(CRYPTO)/x509.cpp $(CRYPTO)/asn1.cpp \
 		$(CRYPTO)/x25519.cpp $(BIN)/libduetos_tls_fuzz.a | $(BIN)
 	$(CXX) $(CXXFLAGS) -I $(TLS_RUST)/include $^ -o $@

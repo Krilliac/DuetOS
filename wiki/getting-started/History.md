@@ -1958,6 +1958,38 @@ Four parallel slices landed together, retiring 5 `// STUB:` markers (36 → 31):
   `kernel/arch/x86_64/serial.cpp`, closing the SMP preemption/migration window that could
   trigger `[spinlock] SELF-DEADLOCK`.
 
+### Wave 8 — exFAT multi-sector dirents & multi-cluster root, FIPS 180-4 SHA-512 + X.509 RSA-PSS/SHA-512, ACPI 64-bit FADT & >1 GiB AML MMIO, and JS RegExp `'u'`/`'y'` (2026-12-04)
+
+- **exFAT Multi-Sector Dirent Sets & Multi-Cluster Root Directory:** Retired
+  `exfat.cpp:892` and `exfat.cpp:946` `// GAP:` markers; added `RootDirCursor`
+  and `NextFileDirentSet` with Brent cycle detection across the full root FAT
+  chain (up to `kMaxRootDirClusters = 1024`), expanded `DirEntry::name` to 256
+  bytes (up to 255-char / 19-slot dirent sets), added slot-granular multi-sector /
+  cross-cluster RMW in `PatchStreamSize` & `PlantDirentSet` plus automatic root
+  `GrowChain` with rollback on failure (`exfat_selftest.cpp` Phases 8–9,
+  `tests/host/test_exfat_multisector.cpp`).
+- **FIPS 180-4 SHA-512 & X.509 SHA-512 / RSA-PSS SHA-384/512:** Added
+  `kernel/crypto/sha512.{h,cpp}` (`[sha512-selftest] PASS (fips180-4 kats + streaming)`),
+  `RsaVerifyPkcs1v15Sha512`, `RsaPssSha384Verify`, `RsaPssSha512Verify`, weak RSA
+  key checks, strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality in
+  `x509::Parse`, and `CertSigAlgo::{RsaWithSha512,EcdsaWithSha512,RsaPssWithSha384,RsaPssWithSha512}`
+  with OpenSSL-verified fixtures (`X509VerifySelfTest`, `tests/host/test_sha512_x509.cpp`).
+- **ACPI 64-bit `X_FIRMWARE_CTRL` / `X_DSDT` & `aml_eval` >1 GiB `SystemMemory` MMIO:**
+  Retired `acpi.cpp:924` and `aml_eval.cpp:254` `// GAP:` markers; added
+  `kernel/acpi/acpi_fadt_resolve.h` (`ResolveFadtPointers` per ACPI 6.5 §5.2.9,
+  `AmlPlanSystemMemoryAccess`, and 16-slot LRU `AmlMmioPageCache`), 32-slot cached
+  `AcpiTryMapPhys` for >=1 GiB FACS/DSDT tables, and `MePspGuard`-enforced,
+  page-straddle-safe `SystemMemory` OpRegion reads/writes (`AcpiUnderflowSelfTest`,
+  `AmlEvalSelfTest`, `tests/host/test_acpi_wave7.cpp`).
+- **JS RegExp `'y'` (Sticky) & `'u'` (Unicode) Flags + Bounded UTF-8 Matching:**
+  Retired `regexp.cpp:887` `// GAP:`; added duplicate-flag rejection, strict `'y'`
+  anchoring (`anchor == startAt`), `ReOp::CodePoint`, bounded `ReUnicodeRange` (256
+  cap) + `kReMaxParseDepth = 64`, strict RFC 3629 UTF-8 decoding, `\u{H...}` +
+  surrogate-pair combining + strict `'u'` identity-escape checks, `.sticky` /
+  `.unicode` / `.dotAll` / canonical `.flags` (`"gimsuy"`), `lastIndex` sync across
+  `exec`/`test`/`String.{match,replace,split,search}`, boot checks 70b–70f in
+  `selftest.cpp`, and `tests/host/test_js_regexp_uy.cpp`.
+
 ## How to read the rest of the tree
 
 - `CLAUDE.md` — the authoritative project context, coding standards,

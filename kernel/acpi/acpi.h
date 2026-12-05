@@ -186,11 +186,12 @@ u8 AcpiEnableValue();
 /// execution we don't do yet).
 bool AcpiShutdown();
 
-/// Physical base of the FACS (Firmware ACPI Control Structure), from
-/// the FADT's FIRMWARE_CTRL field. Returns 0 when no FADT was found,
-/// the platform is hardware-reduced ACPI (no FACS, hence no S3), or
-/// firmware parked the FACS above 4 GiB (X_FIRMWARE_CTRL — see the
-/// GAP in ParseFadt). 0 means "no FACS", never "FACS at address 0".
+/// Physical base of the FACS (Firmware ACPI Control Structure), resolved
+/// from the FADT per ACPI 6.5 §5.2.9: prefers 64-bit `X_FIRMWARE_CTRL`
+/// when FADT revision >= 2, length >= 140, and `X_FIRMWARE_CTRL != 0`,
+/// otherwise falls back to legacy 32-bit `FIRMWARE_CTRL`. Returns 0 when
+/// no FADT was found or the platform is hardware-reduced ACPI (no FACS,
+/// hence no S3). 0 means "no FACS", never "FACS at address 0".
 u64 FacsAddress();
 
 /// Publish `real_mode_entry_phys` in the FACS firmware waking vector,

@@ -48,6 +48,80 @@ JsObject* NewPlainObject(Interp& I)
     return o;
 }
 
+// Advance a byte offset in `data[0..len)` by one UTF-8 code point when
+// `unicode` is true, or one byte otherwise (ES AdvanceStringIndex).
+static u32 ReAdvanceIndex(const char* data, u32 len, u32 index, bool unicode)
+{
+    if (index >= len)
+        return index + 1;
+    if (!unicode)
+        return index + 1;
+    u32 cp = 0;
+    u32 step = 1;
+    DecodeUtf8At(data, len, index, cp, step);
+    return index + (step ? step : 1u);
+}
+
+static i64 ToInt(const JsValue& v);
+static bool NameEq(const char* a, u32 an, const char* lit);
+
+static u32 CoerceLastIndex(const JsValue& v)
+{
+    if (v.type == JsType::Number)
+    {
+        if (v.as.num.isInt)
+        {
+            if (v.as.num.ival <= 0)
+                return 0;
+            if (v.as.num.ival > 0xFFFFFFFFLL)
+                return 0xFFFFFFFFu;
+            return static_cast<u32>(v.as.num.ival);
+        }
+        if (Sf32IsNaN(v.as.num.fval))
+            return 0;
+        i32 iv = Sf32ToI32(v.as.num.fval);
+        return iv > 0 ? static_cast<u32>(iv) : 0;
+    }
+    i64 iv = ToInt(v);
+    if (iv <= 0)
+        return 0;
+    if (iv > 0xFFFFFFFFLL)
+        return 0xFFFFFFFFu;
+    return static_cast<u32>(iv);
+}
+
+static Result<bool> RegExpHostSet(Interp& I, JsObject* o, const char* key, u32 keyLen, const JsValue& val)
+{
+    if (o && o->regexp && NameEq(key, keyLen, "lastIndex"))
+    {
+        u32 li = CoerceLastIndex(val);
+        o->regexp->lastIndex = li;
+        if (ObjHas(o, "lastIndex", 9))
+            ObjSet(o, I.arena, "lastIndex", 9, JsValue::Int(static_cast<i64>(li)));
+        return true;
+    }
+    return false;
+}
+
+static u32 RegExpGetLastIndex(JsObject* o)
+{
+    JsValue pv{};
+    if (ObjGet(o, "lastIndex", 9, pv))
+    {
+        u32 li = CoerceLastIndex(pv);
+        o->regexp->lastIndex = li;
+        return li;
+    }
+    return o->regexp->lastIndex;
+}
+
+static void RegExpSetLastIndex(Interp& I, JsObject* o, u32 li)
+{
+    o->regexp->lastIndex = li;
+    if (ObjHas(o, "lastIndex", 9))
+        ObjSet(o, I.arena, "lastIndex", 9, JsValue::Int(static_cast<i64>(li)));
+}
+
 // Build a RegExp object from source + flags. The object is a plain
 // JsObject (inherits Object.prototype) tagged with its compiled program
 // via JsObject::regexp; test/exec/match/etc. dispatch on that tag.
@@ -64,9 +138,24 @@ Result<JsValue> MakeRegExp(Interp& I, const char* src, u32 srcLen, const char* f
     if (!re)
         return Err{ErrorCode::OutOfMemory};
     re->prog = pr.value();
+    // Canonical ES flag ordering: "gimsuy".
+    char canonFlags[8];
+    u32 canonLen = 0;
+    if (re->prog->global)
+        canonFlags[canonLen++] = 'g';
+    if (re->prog->ignoreCase)
+        canonFlags[canonLen++] = 'i';
+    if (re->prog->multiline)
+        canonFlags[canonLen++] = 'm';
+    if (re->prog->dotAll)
+        canonFlags[canonLen++] = 's';
+    if (re->prog->unicode)
+        canonFlags[canonLen++] = 'u';
+    if (re->prog->sticky)
+        canonFlags[canonLen++] = 'y';
     // Copy the source/flags text into the arena so the object owns it.
     JsString* s = MakeString(I.arena, src, srcLen);
-    JsString* f = MakeString(I.arena, flags, flagsLen);
+    JsString* f = MakeString(I.arena, canonFlags, canonLen);
     if (!s || !f)
         return Err{ErrorCode::OutOfMemory};
     re->source = s->data;
@@ -75,6 +164,7 @@ Result<JsValue> MakeRegExp(Interp& I, const char* src, u32 srcLen, const char* f
     re->flagsLen = f->len;
     re->lastIndex = 0;
     o->regexp = re;
+    o->hostSet = RegExpHostSet;
     return JsValue::Obj(o);
 }
 
@@ -294,8 +384,14 @@ Result<JsValue> GetMemberImpl(Interp& I, const JsValue& obj, const char* key, u3
                 return JsValue::Bool(re->prog->ignoreCase);
             if (NameEq(key, keyLen, "multiline"))
                 return JsValue::Bool(re->prog->multiline);
+            if (NameEq(key, keyLen, "dotAll"))
+                return JsValue::Bool(re->prog->dotAll);
+            if (NameEq(key, keyLen, "unicode"))
+                return JsValue::Bool(re->prog->unicode);
+            if (NameEq(key, keyLen, "sticky"))
+                return JsValue::Bool(re->prog->sticky);
             if (NameEq(key, keyLen, "lastIndex"))
-                return JsValue::Int(static_cast<i64>(re->lastIndex));
+                return JsValue::Int(static_cast<i64>(RegExpGetLastIndex(o)));
             // other keys fall through to the plain property map below
         }
         // Date instances: the UTC getters/setters dispatch on the isDate tag
@@ -2117,16 +2213,36 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
         return true;
     };
 
+    const bool global = prog->global || forceGlobal;
+    u32 copyFrom = 0;
     u32 pos = 0;
+    if (global)
+    {
+        RegExpSetLastIndex(I, reObj, 0);
+    }
+    else if (prog->sticky)
+    {
+        pos = RegExpGetLastIndex(reObj);
+        if (pos > s->len)
+        {
+            RegExpSetLastIndex(I, reObj, 0);
+            return JsValue::Str(MakeString(I.arena, s->data, s->len));
+        }
+    }
+
     bool any = false;
     while (pos <= s->len)
     {
         ReMatch m = ReExec(I.arena, prog, s->data, s->len, pos, ReBudget(I));
         ReCharge(I, s->len);
         if (!m.matched)
+        {
+            if (!global && prog->sticky)
+                RegExpSetLastIndex(I, reObj, 0);
             break;
+        }
         // copy the gap before the match
-        if (!append(s->data + pos, m.start - pos))
+        if (!append(s->data + copyFrom, m.start - copyFrom))
             return Err{ErrorCode::OutOfMemory};
         if (fnRep)
         {
@@ -2202,22 +2318,25 @@ static Result<JsValue> ReReplace(Interp& I, const JsString* s, JsObject* reObj, 
             }
         }
         any = true;
-        // advance; guard against a zero-width match looping forever.
-        if (m.end > pos)
+        copyFrom = m.end;
+        if (!global)
+        {
+            if (prog->sticky)
+                RegExpSetLastIndex(I, reObj, m.end);
+            break;
+        }
+        // advance; guard against a zero-width match looping forever
+        // (in 'u' mode, advance by a full UTF-8 code point).
+        if (m.end > m.start)
             pos = m.end;
         else
-        {
-            if (pos < s->len)
-                if (!append(s->data + pos, 1))
-                    return Err{ErrorCode::OutOfMemory};
-            pos = pos + 1;
-        }
-        if (!prog->global && !forceGlobal)
-            break;
+            pos = ReAdvanceIndex(s->data, s->len, m.end, prog->unicode);
     }
+    if (global)
+        RegExpSetLastIndex(I, reObj, 0);
     // tail
-    if (pos < s->len)
-        if (!append(s->data + pos, s->len - pos))
+    if (copyFrom < s->len)
+        if (!append(s->data + copyFrom, s->len - copyFrom))
             return Err{ErrorCode::OutOfMemory};
     (void)any;
     return JsValue::Str(MakeString(I.arena, out ? out : "", outLen));
@@ -2230,25 +2349,31 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
     JsObject* arr = ObjNew(I.arena, true);
     if (!arr)
         return Err{ErrorCode::OutOfMemory};
-    const ReProgram* prog = reObj->regexp->prog;
+    // Per ES RegExp.prototype[@@split], split always scans the whole string
+    // regardless of the separator's 'y' flag while preserving 'u'/'i'/'m'/'s'.
+    ReProgram scanProg = *reObj->regexp->prog;
+    scanProg.sticky = false;
     u32 last = 0, pos = 0;
     while (pos <= s->len)
     {
-        ReMatch m = ReExec(I.arena, prog, s->data, s->len, pos, ReBudget(I));
+        ReMatch m = ReExec(I.arena, &scanProg, s->data, s->len, pos, ReBudget(I));
         ReCharge(I, s->len);
         if (!m.matched)
             break;
-        if (m.end == m.start)
+        if (m.end == last)
         {
-            // zero-width separator match: skip a byte to make progress.
-            if (m.start >= s->len)
+            // zero-width separator match at current boundary: advance by a
+            // full UTF-8 code point ('u' mode) or byte to make progress.
+            if (pos >= s->len)
                 break;
-            pos = m.start + 1;
+            pos = ReAdvanceIndex(s->data, s->len, pos, scanProg.unicode);
             continue;
         }
+        if (m.end == m.start && m.start == s->len)
+            break;
         if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + last, m.start - last))))
             return Err{ErrorCode::OutOfMemory};
-        for (u32 gi = 1; gi < prog->groupCount; ++gi)
+        for (u32 gi = 1; gi < scanProg.groupCount; ++gi)
         {
             u32 a = m.caps[2 * gi];
             u32 b = m.caps[2 * gi + 1];
@@ -2264,7 +2389,16 @@ static Result<JsValue> ReSplit(Interp& I, const JsString* s, JsObject* reObj)
             }
         }
         last = m.end;
-        pos = m.end;
+        if (m.end == m.start)
+        {
+            if (m.end >= s->len)
+                break;
+            pos = ReAdvanceIndex(s->data, s->len, m.end, scanProg.unicode);
+        }
+        else
+        {
+            pos = m.end;
+        }
     }
     if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + last, s->len - last))))
         return Err{ErrorCode::OutOfMemory};
@@ -2964,9 +3098,9 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kStrMatch:
     {
         // String.prototype.match(re). Non-global: returns the exec-style
-        // array (with `index`) or null. Global: returns an array of all
-        // matched substrings (or null when none) — no capture groups,
-        // matching the ES `g`-flag form.
+        // array (with `index`) or null (honoring sticky `lastIndex` per ES).
+        // Global: resets `lastIndex`, collects all matched substrings (or null
+        // when none), advancing zero-width matches by a code point in 'u' mode.
         const JsString* s = recv.as.str;
         if (!s)
             return JsValue::Null();
@@ -2976,12 +3110,25 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         const ReProgram* prog = reObj->regexp->prog;
         if (!prog->global)
         {
-            ReMatch m = ReExec(I.arena, prog, s->data, s->len, 0, ReBudget(I));
+            u32 startAt = prog->sticky ? RegExpGetLastIndex(reObj) : 0;
+            if (prog->sticky && startAt > s->len)
+            {
+                RegExpSetLastIndex(I, reObj, 0);
+                return JsValue::Null();
+            }
+            ReMatch m = ReExec(I.arena, prog, s->data, s->len, startAt, ReBudget(I));
             ReCharge(I, s->len);
             if (!m.matched)
+            {
+                if (prog->sticky)
+                    RegExpSetLastIndex(I, reObj, 0);
                 return JsValue::Null();
+            }
+            if (prog->sticky)
+                RegExpSetLastIndex(I, reObj, m.end);
             return ReBuildMatchArray(I, s, prog, m);
         }
+        RegExpSetLastIndex(I, reObj, 0);
         JsObject* arr = ObjNew(I.arena, true);
         if (!arr)
             return Err{ErrorCode::OutOfMemory};
@@ -2996,8 +3143,9 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             any = true;
             if (!ArrPush(arr, I.arena, JsValue::Str(MakeString(I.arena, s->data + m.start, m.end - m.start))))
                 return Err{ErrorCode::OutOfMemory};
-            pos = (m.end > m.start) ? m.end : m.end + 1; // bound zero-width
+            pos = (m.end > m.start) ? m.end : ReAdvanceIndex(s->data, s->len, m.end, prog->unicode);
         }
+        RegExpSetLastIndex(I, reObj, 0);
         if (!any)
             return JsValue::Null();
         return JsValue::Obj(arr);
@@ -3005,6 +3153,7 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
     case kStrSearch:
     {
         // String.prototype.search(re): index of the first match, or -1.
+        // Preserves re.lastIndex per ES spec; sticky regexes match only at 0.
         const JsString* s = recv.as.str;
         if (!s)
             return JsValue::Int(-1);
@@ -3018,21 +3167,27 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
 
     case kReTest:
     {
-        // RegExp.prototype.test(str): true if the pattern matches. With a
-        // `g` flag, the search starts at lastIndex and advances it.
+        // RegExp.prototype.test(str): true if the pattern matches. With
+        // `g` or `y`, starts at lastIndex (failing & resetting if > len),
+        // updates lastIndex = match.end on match, resets to 0 on miss.
         if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->regexp)
             return Err{ErrorCode::BadState};
-        JsRegExp* re = recv.as.obj->regexp;
+        JsObject* reObj = recv.as.obj;
+        JsRegExp* re = reObj->regexp;
         JsString* s = ToJsString(I, ArgOr(args, argc, 0));
         if (!s)
             return Err{ErrorCode::OutOfMemory};
-        u32 startAt = re->prog->global ? re->lastIndex : 0;
-        if (startAt > s->len)
-            startAt = s->len;
+        const bool stateful = re->prog->global || re->prog->sticky;
+        u32 startAt = stateful ? RegExpGetLastIndex(reObj) : 0;
+        if (stateful && startAt > s->len)
+        {
+            RegExpSetLastIndex(I, reObj, 0);
+            return JsValue::Bool(false);
+        }
         ReMatch m = ReExec(I.arena, re->prog, s->data, s->len, startAt, ReBudget(I));
         ReCharge(I, s->len);
-        if (re->prog->global)
-            re->lastIndex = m.matched ? (m.end > m.start ? m.end : m.end + 1) : 0;
+        if (stateful)
+            RegExpSetLastIndex(I, reObj, m.matched ? m.end : 0);
         return JsValue::Bool(m.matched);
     }
     case kReExec:
@@ -3040,23 +3195,28 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
         // RegExp.prototype.exec(str): the match array (+ `index`) or null.
         if (recv.type != JsType::Object || !recv.as.obj || !recv.as.obj->regexp)
             return Err{ErrorCode::BadState};
-        JsRegExp* re = recv.as.obj->regexp;
+        JsObject* reObj = recv.as.obj;
+        JsRegExp* re = reObj->regexp;
         JsString* s = ToJsString(I, ArgOr(args, argc, 0));
         if (!s)
             return Err{ErrorCode::OutOfMemory};
-        u32 startAt = re->prog->global ? re->lastIndex : 0;
-        if (startAt > s->len)
-            startAt = s->len;
+        const bool stateful = re->prog->global || re->prog->sticky;
+        u32 startAt = stateful ? RegExpGetLastIndex(reObj) : 0;
+        if (stateful && startAt > s->len)
+        {
+            RegExpSetLastIndex(I, reObj, 0);
+            return JsValue::Null();
+        }
         ReMatch m = ReExec(I.arena, re->prog, s->data, s->len, startAt, ReBudget(I));
         ReCharge(I, s->len);
         if (!m.matched)
         {
-            if (re->prog->global)
-                re->lastIndex = 0;
+            if (stateful)
+                RegExpSetLastIndex(I, reObj, 0);
             return JsValue::Null();
         }
-        if (re->prog->global)
-            re->lastIndex = (m.end > m.start) ? m.end : m.end + 1;
+        if (stateful)
+            RegExpSetLastIndex(I, reObj, m.end);
         return ReBuildMatchArray(I, s, re->prog, m);
     }
     case kRegExpCtor:
@@ -3072,16 +3232,26 @@ Result<JsValue> CallNative(Interp& I, u16 id, const JsValue& recv, const JsValue
             flags = f.as.str->data;
             flagsLen = f.as.str->len;
         }
+        else if (argc >= 2 && f.type != JsType::Undefined)
+        {
+            JsString* fs = ToJsString(I, f);
+            if (!fs)
+                return Err{ErrorCode::OutOfMemory};
+            flags = fs->data;
+            flagsLen = fs->len;
+        }
         if (p.type == JsType::Object && p.as.obj && p.as.obj->regexp)
         {
             JsRegExp* src = p.as.obj->regexp;
-            if (argc < 2)
+            if (argc < 2 || f.type == JsType::Undefined)
             {
                 flags = src->flags;
                 flagsLen = src->flagsLen;
             }
             return MakeRegExp(I, src->source, src->sourceLen, flags, flagsLen);
         }
+        if (argc == 0 || p.type == JsType::Undefined)
+            return MakeRegExp(I, "", 0, flags, flagsLen);
         JsString* ps = ToJsString(I, p);
         if (!ps)
             return Err{ErrorCode::OutOfMemory};

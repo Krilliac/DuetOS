@@ -25,6 +25,7 @@
  */
 
 #include "acpi/acpi.h"
+#include "acpi/acpi_fadt_resolve.h"
 
 #include "arch/x86_64/cpu.h"
 #include "arch/x86_64/serial.h"
@@ -352,11 +353,10 @@ constinit u64 g_mcfg_address = 0;
 constinit u8 g_mcfg_start_bus = 0;
 constinit u8 g_mcfg_end_bus = 0;
 
-// DSDT + SSDT cache. DSDT address is taken from FADT.dsdt (32-bit
-// legacy pointer — FADT.X_DSDT at offset 140 is the 64-bit form we
-// should prefer when available, but we don't parse FADT that deep
-// yet). SSDTs live as separate XSDT/RSDT entries with the "SSDT"
-// signature.
+// DSDT + SSDT cache. DSDT address is resolved from FADT via
+// ResolveFadtPointers (preferring 64-bit X_DSDT when FADT revision >= 2,
+// length >= 148, and X_DSDT != 0; falling back to legacy 32-bit DSDT).
+// SSDTs live as separate XSDT/RSDT entries with the "SSDT" signature.
 constexpr u64 kMaxSsdts = 16;
 constinit u64 g_dsdt_address = 0;
 constinit u32 g_dsdt_length = 0;
@@ -507,38 +507,74 @@ const Rsdp* FindRsdpInMultiboot(uptr info_phys)
 // assumption — the DSDT/SSDT scanners reuse these addresses post-boot).
 struct AcpiMapEntry
 {
-    u64 phys;
-    u64 len;
-    void* virt;
+    u64 page_base;
+    u64 mapped_bytes;
+    void* base_virt;
 };
-constinit AcpiMapEntry g_acpi_maps[24] = {};
+constexpr u64 kMaxAcpiMaps = 32;
+constinit AcpiMapEntry g_acpi_maps[kMaxAcpiMaps] = {};
 constinit u64 g_acpi_map_count = 0;
 
-void* AcpiMapPhys(u64 phys, u64 len)
+// Non-panicking physical→virtual mapper for ACPI tables and structures.
+// Uses the 1 GiB direct map when `[phys, phys + len)` fits cleanly;
+// otherwise maps page-aligned spans through `mm::MapMmio` and caches
+// them in `g_acpi_maps` so repeated probes (e.g. 36-byte header probe
+// followed by full-table map, or FACS probe + full write) reuse the
+// same mapping without leaking PTEs or MMIO VA space. Returns nullptr
+// if the physical range is out of bounds (`>= kMaxPhysAddr`), overflows
+// u64, exceeds `kMaxAcpiTableBytes`, or if `mm::MapMmio` fails.
+void* AcpiTryMapPhys(u64 phys, u64 len)
 {
-    if (len == 0 || len > kMaxAcpiTableBytes || phys > ~0ULL - len)
+    if (len == 0 || len > kMaxAcpiTableBytes || !AcpiPhysRangeValid(phys, len))
     {
-        PanicAcpi("ACPI table mapping length out of bounds");
+        return nullptr;
     }
     if (AcpiDirectMapFits(phys, len, mm::kDirectMapBytes))
     {
         return mm::PhysToVirt(phys);
     }
+    const u64 page_base = phys & ~kAmlPageMask;
+    const u64 page_off = phys & kAmlPageMask;
+    if (page_off > (~0ULL - len) || (page_off + len) > (~0ULL - kAmlPageMask))
+    {
+        return nullptr;
+    }
+    const u64 total_bytes = (page_off + len + kAmlPageMask) & ~kAmlPageMask;
+    if (!AcpiPhysRangeValid(page_base, total_bytes))
+    {
+        return nullptr;
+    }
     for (u64 i = 0; i < g_acpi_map_count; ++i)
     {
-        if (g_acpi_maps[i].phys == phys && g_acpi_maps[i].len >= len)
+        const AcpiMapEntry& e = g_acpi_maps[i];
+        if (page_base >= e.page_base && (page_base - e.page_base) <= e.mapped_bytes &&
+            total_bytes <= (e.mapped_bytes - (page_base - e.page_base)))
         {
-            return g_acpi_maps[i].virt;
+            return static_cast<u8*>(e.base_virt) + (phys - e.page_base);
         }
     }
-    void* v = mm::MapMmio(phys, len);
+    void* v = mm::MapMmio(page_base, total_bytes);
+    if (v == nullptr)
+    {
+        return nullptr;
+    }
+    if (g_acpi_map_count < kMaxAcpiMaps)
+    {
+        g_acpi_maps[g_acpi_map_count++] = AcpiMapEntry{page_base, total_bytes, v};
+    }
+    return static_cast<u8*>(v) + page_off;
+}
+
+void* AcpiMapPhys(u64 phys, u64 len)
+{
+    if (len == 0 || len > kMaxAcpiTableBytes || !AcpiPhysRangeValid(phys, len))
+    {
+        PanicAcpi("ACPI table mapping length out of bounds");
+    }
+    void* v = AcpiTryMapPhys(phys, len);
     if (v == nullptr)
     {
         PanicAcpi("ACPI table mapping failed (MMIO arena exhausted)");
-    }
-    if (g_acpi_map_count < 24)
-    {
-        g_acpi_maps[g_acpi_map_count++] = AcpiMapEntry{phys, len, v};
     }
     return v;
 }
@@ -916,15 +952,15 @@ void ParseFadt(const Fadt& fadt)
     g_pm1a_cnt = fadt.pm1a_cnt_blk;
     g_pm1b_cnt = fadt.pm1b_cnt_blk;
     g_pm1_cnt_len = fadt.pm1_cnt_len;
-    // FIRMWARE_CTRL is the 32-bit FACS pointer. Firmware that parks
-    // the FACS above 4 GiB clears it and populates X_FIRMWARE_CTRL
-    // instead — a trailing field this overlay deliberately does not
-    // declare. In that case we report "no FACS" rather than guess,
-    // and the suspend path refuses S3 (see AcpiSetWakingVector).
-    // GAP: X_FIRMWARE_CTRL (64-bit FACS pointer) is not read — a
-    // board that parks the FACS above 4 GiB gets S3 refused rather
-    // than mis-resumed. Revisit when such a board is in the lab.
-    g_facs_address = fadt.firmware_ctrl;
+    // Resolve FACS (X_FIRMWARE_CTRL vs FIRMWARE_CTRL) and DSDT
+    // (X_DSDT vs DSDT) per ACPI 6.5 §5.2.9 with strict FADT length
+    // bounds checking so ACPI 1.0 / short FADTs never read OOB.
+    const FadtResolvedPointers ptrs = ResolveFadtPointers(reinterpret_cast<const u8*>(&fadt), fadt.header.length);
+    g_facs_address = ptrs.firmware_ctrl;
+    if (ptrs.used_x_firmware_ctrl)
+    {
+        KLOG_INFO_V("acpi", "FADT resolved 64-bit X_FIRMWARE_CTRL", g_facs_address);
+    }
     g_pm1a_evt = fadt.pm1a_evt_blk;
     g_pm1b_evt = fadt.pm1b_evt_blk;
     g_pm1_evt_len = fadt.pm1_evt_len;
@@ -935,18 +971,25 @@ void ParseFadt(const Fadt& fadt)
     g_gpe1_base = fadt.gpe1_base;
     g_smi_cmd = fadt.smi_cmd;
     g_acpi_enable = fadt.acpi_enable;
-    // DSDT pointer is a 32-bit physical address in the legacy FADT;
-    // modern firmware also populates X_DSDT (64-bit) further on.
-    // Cache the 32-bit form — on every x86_64 box we target it's
-    // below 4 GiB so the legacy field is valid. Read the DSDT
-    // header to get the length for the size log.
-    if (fadt.dsdt != 0)
+    // Map the DSDT header safely via AcpiTryMapPhys (handles both
+    // <1 GiB direct map and >=1 GiB / >4 GiB MMIO mapping) and fail
+    // closed if the address is unmappable or has an invalid length.
+    if (ptrs.dsdt != 0)
     {
-        g_dsdt_address = fadt.dsdt;
-        const auto* dsdt_hdr = PhysToHeader(fadt.dsdt);
-        if (dsdt_hdr != nullptr)
+        if (ptrs.used_x_dsdt)
         {
-            g_dsdt_length = dsdt_hdr->length;
+            KLOG_INFO_V("acpi", "FADT resolved 64-bit X_DSDT", ptrs.dsdt);
+        }
+        const auto* dsdt_probe = static_cast<const SdtHeader*>(AcpiTryMapPhys(ptrs.dsdt, sizeof(SdtHeader)));
+        if (dsdt_probe != nullptr && AcpiTableLengthValid(dsdt_probe->length) &&
+            AcpiTryMapPhys(ptrs.dsdt, dsdt_probe->length) != nullptr)
+        {
+            g_dsdt_address = ptrs.dsdt;
+            g_dsdt_length = dsdt_probe->length;
+        }
+        else
+        {
+            KLOG_WARN_V("acpi", "FADT DSDT address unmappable or invalid length — DSDT unavailable", ptrs.dsdt);
         }
     }
 }
@@ -1658,12 +1701,17 @@ bool AcpiSetWakingVector(u32 real_mode_entry_phys)
     if (real_mode_entry_phys >= 0x100000 || (real_mode_entry_phys & 0xF) != 0)
         return false;
 
-    // Map the header first to learn the real length, then re-map the
-    // whole structure. Mapping a fixed 64 bytes up front would read
-    // past the end of a truncated FACS.
-    const auto* probe = static_cast<const u8*>(AcpiMapTable(g_facs_address, kFacsMinLength));
+    // Map the header first via non-panicking AcpiTryMapPhys (handles
+    // both <1 GiB direct map and >=1 GiB / >4 GiB X_FIRMWARE_CTRL
+    // via cached MapMmio, failing closed on >52-bit PA or arena
+    // exhaustion rather than panicking or dereferencing an unmapped
+    // address).
+    const auto* probe = static_cast<const u8*>(AcpiTryMapPhys(g_facs_address, kFacsMinLength));
     if (probe == nullptr)
+    {
+        KLOG_WARN_V("acpi", "FACS address could not be mapped — S3 unavailable", g_facs_address);
         return false;
+    }
     if (probe[0] != 'F' || probe[1] != 'A' || probe[2] != 'C' || probe[3] != 'S')
     {
         KLOG_WARN("acpi", "FADT FIRMWARE_CTRL does not point at a FACS — S3 unavailable");
@@ -1671,26 +1719,27 @@ bool AcpiSetWakingVector(u32 real_mode_entry_phys)
     }
     u32 facs_len = 0;
     __builtin_memcpy(&facs_len, probe + kFacsOffLength, sizeof(facs_len));
-    if (facs_len < kFacsMinLength)
+    if (facs_len < kFacsMinLength || facs_len > kMaxAcpiTableBytes)
     {
-        KLOG_WARN_V("acpi", "FACS length below the ACPI 1.0 minimum — S3 unavailable", facs_len);
+        KLOG_WARN_V("acpi", "FACS length out of bounds — S3 unavailable", facs_len);
         return false;
     }
 
-    // Const-cast is deliberate and confined: AcpiMapTable's contract
-    // is read-oriented, but the FACS is the one ACPI structure the OS
-    // is *required* to write (§5.2.10 — the waking vector is an OSPM
-    // output field). Nothing else in the kernel writes firmware tables.
-    auto* facs = const_cast<u8*>(static_cast<const u8*>(AcpiMapTable(g_facs_address, facs_len)));
+    // Re-map the full structure (hits the cached page mapping when
+    // facs_len fits inside the already-mapped 4 KiB page).
+    auto* facs = static_cast<u8*>(AcpiTryMapPhys(g_facs_address, facs_len));
     if (facs == nullptr)
+    {
+        KLOG_WARN_V("acpi", "FACS full mapping failed — S3 unavailable", g_facs_address);
         return false;
+    }
 
     const u8 version = facs[kFacsOffVersion];
     // X_FIRMWARE_WAKING_VECTOR only exists from FACS version 1. When it
     // does, it MUST be zeroed: a non-zero X vector tells firmware to
     // resume in protected/long mode at that address instead of the
     // real-mode vector, and our trampoline is a real-mode entry.
-    if (version >= 1 && facs_len > kFacsOffXFirmwareWakingVector + 8)
+    if (version >= 1 && facs_len >= kFacsOffXFirmwareWakingVector + 8)
     {
         const u64 zero = 0;
         __builtin_memcpy(facs + kFacsOffXFirmwareWakingVector, &zero, sizeof(zero));
@@ -1822,6 +1871,70 @@ void AcpiUnderflowSelfTest()
     g_mcfg_start_bus = saved_start;
     g_mcfg_end_bus = saved_end;
 
+    // Fast, deterministic boot check for FADT 64-bit X_FIRMWARE_CTRL /
+    // X_DSDT resolution (ACPI 6.5 §5.2.9): verify ACPI 1.0 116-byte
+    // legacy fallback, >4 GiB 64-bit overrides, zero-X fallback, and
+    // strict partial-length bounds checks.
+    {
+        auto put_le32 = [](u8* p, u32 v)
+        {
+            p[0] = static_cast<u8>(v & 0xFFu);
+            p[1] = static_cast<u8>((v >> 8u) & 0xFFu);
+            p[2] = static_cast<u8>((v >> 16u) & 0xFFu);
+            p[3] = static_cast<u8>((v >> 24u) & 0xFFu);
+        };
+        auto put_le64 = [&](u8* p, u64 v)
+        {
+            put_le32(p, static_cast<u32>(v & 0xFFFFFFFFULL));
+            put_le32(p + 4, static_cast<u32>((v >> 32u) & 0xFFFFFFFFULL));
+        };
+
+        // 1) ACPI 1.0 (116-byte) FADT: legacy 32-bit fields only.
+        u8 v1_buf[kFadtMinAcpi1Length] = {};
+        v1_buf[kFadtOffsetRevision] = 1u;
+        put_le32(v1_buf + kFadtOffsetFirmwareCtrl, 0x000F1000u);
+        put_le32(v1_buf + kFadtOffsetDsdt, 0x000F2000u);
+        const FadtResolvedPointers r1 = ResolveFadtPointers(v1_buf, sizeof(v1_buf));
+        if (!r1.valid || r1.firmware_ctrl != 0x000F1000ULL || r1.dsdt != 0x000F2000ULL || r1.used_x_firmware_ctrl ||
+            r1.used_x_dsdt)
+        {
+            core::Panic("acpi", "AcpiUnderflowSelfTest: FADT v1 legacy resolution wrong");
+        }
+
+        // 2) ACPI 2.0+ (148-byte) FADT: >4 GiB X_FIRMWARE_CTRL & X_DSDT override legacy.
+        u8 v2_buf[kFadtMinXDsdtLen] = {};
+        v2_buf[kFadtOffsetRevision] = 6u;
+        put_le32(v2_buf + kFadtOffsetFirmwareCtrl, 0x000F1000u);
+        put_le32(v2_buf + kFadtOffsetDsdt, 0x000F2000u);
+        put_le64(v2_buf + kFadtOffsetXFirmwareCtrl, 0x0000000180001000ULL);
+        put_le64(v2_buf + kFadtOffsetXDsdt, 0x0000000240002000ULL);
+        const FadtResolvedPointers r2 = ResolveFadtPointers(v2_buf, sizeof(v2_buf));
+        if (!r2.valid || r2.firmware_ctrl != 0x0000000180001000ULL || r2.dsdt != 0x0000000240002000ULL ||
+            !r2.used_x_firmware_ctrl || !r2.used_x_dsdt)
+        {
+            core::Panic("acpi", "AcpiUnderflowSelfTest: FADT 64-bit X_FIRMWARE_CTRL/X_DSDT override wrong");
+        }
+
+        // 3) Partial length 140: reads X_FIRMWARE_CTRL but falls back to legacy DSDT.
+        const FadtResolvedPointers r_partial = ResolveFadtPointers(v2_buf, kFadtMinXFirmwareCtrlLen);
+        if (!r_partial.valid || r_partial.firmware_ctrl != 0x0000000180001000ULL || !r_partial.used_x_firmware_ctrl ||
+            r_partial.dsdt != 0x000F2000ULL || r_partial.used_x_dsdt)
+        {
+            core::Panic("acpi", "AcpiUnderflowSelfTest: FADT partial-length bounds check wrong");
+        }
+
+        // 4) Zero X_* falls back to legacy 32-bit fields.
+        put_le64(v2_buf + kFadtOffsetXFirmwareCtrl, 0ULL);
+        put_le64(v2_buf + kFadtOffsetXDsdt, 0ULL);
+        const FadtResolvedPointers r_fb = ResolveFadtPointers(v2_buf, sizeof(v2_buf));
+        if (!r_fb.valid || r_fb.firmware_ctrl != 0x000F1000ULL || r_fb.dsdt != 0x000F2000ULL ||
+            r_fb.used_x_firmware_ctrl || r_fb.used_x_dsdt)
+        {
+            core::Panic("acpi", "AcpiUnderflowSelfTest: FADT zero-X fallback wrong");
+        }
+    }
+
+    arch::SerialWrite("[acpi-test] fadt 64-bit resolve PASS\n");
     arch::SerialWrite("[acpi-test] underflow guards PASS\n");
 }
 

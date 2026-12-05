@@ -15301,3 +15301,47 @@ _2026-08-13_
   cross-CPU migration between marking the slot and taking the spinlock.
 - **Revisit when:** Serial logging becomes lockless per-CPU ring-buffered without a shared
   spinlock.
+
+### Wave 8: exFAT Multi-Sector Dirents & Multi-Cluster Root, SHA-512 + X.509 RSA-PSS/SHA-512, ACPI 64-bit FADT & >1 GiB AML MMIO, and JS RegExp `'u'`/`'y'` (2026-12-04)
+
+- **Decision:** Retire six longstanding `// GAP:` boundaries across four independent
+  subsystems without widening kernel heap or virtual-address ceilings:
+  1. **exFAT Multi-Sector Dirent Sets & Multi-Cluster Root (`kernel/fs/exfat.{h,cpp}`,
+     `exfat_selftest.cpp`, `tests/host/test_exfat_multisector.cpp`):** Traverse the full
+     root FAT chain with Brent cycle detection (bounded at `kMaxRootDirClusters = 1024`),
+     decode and mutate dirent sets up to spec-max 255 UTF-16 code units (19 slots = 608 B)
+     across arbitrary sector and non-contiguous cluster boundaries using slot-granular RMW
+     and atomic `GrowChain` rollback, retiring `exfat.cpp:892` and `exfat.cpp:946`.
+  2. **FIPS 180-4 SHA-512 & X.509 SHA-512 / RSA-PSS SHA-384/512 (`kernel/crypto/sha512.{h,cpp}`,
+     `rsa.{h,cpp}`, `x509.{h,cpp}`, `kernel/net/x509_verify.{h,cpp}`, `boot_bringup.cpp`,
+     `tests/host/test_sha512_x509.cpp`):** Add zero-allocation stack-wiped SHA-512
+     (`[sha512-selftest] PASS`), PKCS#1 v1.5 SHA-512 and RSASSA-PSS SHA-384/512 verification
+     with strict RFC 8017 matching hash/MGF1/saltLen triples and RSA public-key sanity checks
+     (odd modulus, odd `e >= 3`, `e < n`),
+     enforce RFC 5280 inner TBS == outer `signatureAlgorithm` equality in `x509::Parse`, and
+     wire `sha512WithRSAEncryption`, `ecdsa-with-SHA512` (P-256/P-384), and RSA-PSS
+     SHA-384/512 in `x509_verify.cpp` (retiring SHA-512 from the `x509_verify.cpp:1399` GAP).
+  3. **ACPI 64-bit FADT Resolution & `aml_eval` >1 GiB `SystemMemory` MMIO
+     (`kernel/acpi/acpi_fadt_resolve.h`, `acpi.{h,cpp}`, `aml_eval.{h,cpp}`,
+     `tests/host/test_acpi_wave7.cpp`):** Prefer 64-bit `X_FIRMWARE_CTRL` / `X_DSDT` on
+     FADT rev >= 2 per ACPI 6.5 §5.2.9 with 32-slot cached `AcpiTryMapPhys` for >=1 GiB
+     tables, and service >1 GiB `SystemMemory` OpRegions through a 16-slot LRU
+     `AmlMmioPageCache` (capping lifetime MMIO VA at 64 KiB, enforcing
+     `MePspGuardIsForbiddenMmio`, pinning page 0 during 2-page straddles, and preserving
+     `IF=1` under `cpu::CriticalGuard` for SMP TLB shootdown), retiring `acpi.cpp:924` and
+     `aml_eval.cpp:254`.
+  4. **JS RegExp `'y'` Sticky + `'u'` Unicode Flags (`kernel/web/js/regexp.{h,cpp}`,
+     `regexp_exec.cpp`, `builtins.cpp`, `selftest.cpp`, `tests/host/test_js_regexp_uy.cpp`):**
+     Add `'y'` strict `lastIndex` anchoring, `'u'` UTF-8 code-point matching
+     (`ReOp::CodePoint`, bounded 256-entry `ReUnicodeRange`, `kReMaxParseDepth = 64`,
+     strict RFC 3629 decoding, `\u{H...}` & surrogate-pair combining, strict identity-escape
+     validation), duplicate-flag rejection, `.sticky`/`.unicode`/`.dotAll`/canonical
+     `.flags`, and `String.{match,replace,split,search}` integration, retiring `regexp.cpp:887`.
+- **Why:** Eliminates real-world interoperability failures on >32 KiB / long-filename exFAT
+  media, SHA-512/RSA-PSS HTTPS certificate chains, UEFI systems placing FACS/DSDT or ACPI
+  MMIO OpRegions above 1 GiB/4 GiB, and modern web scripts relying on RegExp `'u'`/`'y'`.
+- **Rules out:** Unbounded MMIO VA leakage from AML OpRegions, mapping ME/PSP-guarded MMIO
+  ranges via AML, legacy SHA-1 certificate downgrade or mismatched inner/outer X.509
+  signatureAlgorithm OIDs, or unbounded Unicode class/backtracking DoS in the JS engine.
+- **Revisit when:** exFAT adds subdirectory traversal, X.509 adds Ed25519/P-521, or JS
+  RegExp adds Unicode property escapes (`\p{...}`) or lookaround assertions.

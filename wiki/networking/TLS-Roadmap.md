@@ -154,10 +154,10 @@ documents the shipped client and its known limits.
 
 | Need | Have |
 | --- | --- |
-| SHA-256 / SHA-384 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `hmac.h` |
+| SHA-256 / SHA-384 / SHA-512 / HMAC | `kernel/crypto/sha256.h`, `sha384.{h,cpp}`, `sha512.{h,cpp}`, `hmac.h` |
 | AES-128-GCM AEAD | `kernel/crypto/aes_gcm.{h,cpp}` |
 | TLS PRF (P_SHA256) | `net::tls::TlsPrfSha256` |
-| RSA PKCS#1 v1.5 verify | `kernel/crypto/rsa.{h,cpp}` |
+| RSA PKCS#1 v1.5 & RSASSA-PSS verify | `kernel/crypto/rsa.{h,cpp}` (SHA-256 / SHA-384 / SHA-512) |
 | BigInt (4096-bit) | `kernel/crypto/bigint.{h,cpp}` |
 | ASN.1 / X.509 DER | `kernel/crypto/asn1.{h,cpp}`, `x509.{h,cpp}` |
 | ECDSA P-256 / P-384 | `kernel/net/ec.{h,cpp}` |
@@ -187,7 +187,7 @@ capability of its own.
 Each layer pins a known-answer vector at boot (grep the serial transcript):
 
 - `[bigint] PASS` (incl. RSA-4096), `[asn1] PASS`, `[rsa] PASS`,
-  `[x509] PASS`, `[aes-gcm] PASS`.
+  `[x509] PASS`, `[aes-gcm] PASS`, `[sha512-selftest] PASS (fips180-4 kats + streaming)`.
 - `[ec-selftest] PASS (P-256+P-384, 4 pos / 4 neg)`.
 - `[x509-verify-selftest] PASS (… basicConstraints+keyUsage issuer gate;
   …)` — parses every embedded anchor and self-signature-verifies one
@@ -206,7 +206,8 @@ Each layer pins a known-answer vector at boot (grep the serial transcript):
   non-critical extension is ignored and an ordinary CA block stays
   usable. `SanSuppressionChecks()` pins the SAN-suppresses-CN rule
   through `HostMatches()` itself.
-  Hosted mirror: `tests/host/test_x509_verify.cpp` (gates every PR).
+  Hosted mirrors: `tests/host/test_x509_verify.cpp` and
+  `tests/host/test_sha512_x509.cpp` (gate every PR).
 - `[tls] PASS (prf + cke + record-aead + transcript + finished +
   srv-fin verify)`.
 - `[net/tls-selftest] PASS (rfc8446 tls13)` (RFC 8448 key-schedule KATs,
@@ -222,13 +223,17 @@ Sourced from live `// GAP:` markers — re-derive with
 
 - **Cert signature algorithms fail closed beyond the expanded baseline.**
   Supports `sha256WithRSAEncryption`, `sha384WithRSAEncryption`,
-  `id-RSASSA-PSS` (SHA-256 / MGF1-SHA-256 / `saltLength == 32`), and
-  ECDSA P-256 / P-384.
+  `sha512WithRSAEncryption`, `id-RSASSA-PSS` (matching hash/MGF1/saltLen
+  triples for SHA-256/32, SHA-384/48, and SHA-512/64), and ECDSA P-256 /
+  P-384 (`ecdsa-with-SHA256`, `ecdsa-with-SHA384`, `ecdsa-with-SHA512`),
+  with strict RFC 5280 inner TBS == outer `signatureAlgorithm` equality
+  and RSA public-key sanity enforcement (odd modulus, odd `e >= 3`,
+  `e < n`, RFC 8017 padding floors).
   - `x509_verify.cpp` (`ParseEcSpki`) — P-521 (and other non-P-256/P-384
     curves) not supported.
   - `x509_verify.cpp` (`VerifySig` / `IssuerSigns`) — legacy SHA-1
     (`sha1WithRSA`, `ecdsa-with-SHA1`) intentionally refused; `Ed25519`
-    and `sha512WithRSA` / `ecdsa-with-SHA512` fail closed.
+    fails closed.
 - **Chain depth capped at `kMaxChainDepth = 4`** (`leaf` + up to 3
   intermediate CAs + root anchor), cycle-free and honoring
   `pathLenConstraint` at every hop.

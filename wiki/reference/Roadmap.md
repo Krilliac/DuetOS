@@ -1658,7 +1658,7 @@ done, it is merely written.
 
 37. **Native journaling FS** with checksums; **COW snapshots**.
 38. **ext4 write** (foreign NTFS partitions remain strictly read-only; DuetOS-owned scoped NTFS write landed in Wave 7 as T7-04).
-39. **exFAT cluster-chain growth** — writes are bounded today.
+39. **exFAT subdirectory recursion** (multi-cluster file & root-directory cluster-chain growth plus multi-sector/cross-cluster dirent sets up to 255-char names landed in Wave 8; subdirectory walk/write remains).
 40. **TRIM/discard**, **NVMe namespace management**, **software RAID**.
 41. **File-change notification** (`ReadDirectoryChangesW` / inotify).
 42. **Memory-mapped file completeness.**

@@ -1000,6 +1000,75 @@ set_property(
     APPEND PROPERTY LINK_DEPENDS "${DUETOS_FS_NTFS_EXT4_HOST_STATICLIB}"
 )
 
+# Hosted exFAT multi-sector dirent set + multi-cluster root directory test:
+# builds the real no_std duetos_exfat Rust crate into a panic=abort staticlib
+# and links it with kernel/fs/exfat.cpp under ASan+UBSan.
+set(DUETOS_EXFAT_RLIB
+    "${DUETOS_HOST_RUST_DIR}/libduetos_exfat.rlib"
+)
+set(DUETOS_EXFAT_HOST_STATICLIB
+    "${DUETOS_HOST_RUST_DIR}/duetos_exfat_host${CMAKE_STATIC_LIBRARY_SUFFIX}"
+)
+set(DUETOS_EXFAT_SOURCE
+    "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat_rust/src/lib.rs"
+)
+set(DUETOS_EXFAT_HOST_SHIM
+    "${CMAKE_SOURCE_DIR}/../fuzz/host_shim/exfat_fuzz_shim.rs"
+)
+
+add_custom_command(
+    OUTPUT "${DUETOS_EXFAT_RLIB}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${DUETOS_HOST_RUST_DIR}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=rlib
+            --crate-name duetos_exfat
+            -O
+            "${DUETOS_EXFAT_SOURCE}"
+            -o "${DUETOS_EXFAT_RLIB}"
+    DEPENDS "${DUETOS_EXFAT_SOURCE}"
+    COMMENT "Building hosted duetos_exfat rlib"
+    VERBATIM
+)
+add_custom_command(
+    OUTPUT "${DUETOS_EXFAT_HOST_STATICLIB}"
+    COMMAND "${DUETOS_HOST_RUSTC_EXECUTABLE}"
+            --edition=2021
+            -C panic=abort
+            --crate-type=staticlib
+            --extern "duetos_exfat=${DUETOS_EXFAT_RLIB}"
+            "${DUETOS_EXFAT_HOST_SHIM}"
+            -o "${DUETOS_EXFAT_HOST_STATICLIB}"
+    DEPENDS
+        "${DUETOS_EXFAT_HOST_SHIM}"
+        "${DUETOS_EXFAT_RLIB}"
+    COMMENT "Building hosted duetos_exfat static library"
+    VERBATIM
+)
+add_custom_target(
+    duetos_exfat_host_rust
+    DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
+add_host_test(exfat_multisector)
+target_compile_definitions(test_exfat_multisector PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_exfat_multisector
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/fs/exfat.cpp"
+)
+add_dependencies(test_exfat_multisector duetos_exfat_host_rust)
+target_link_libraries(
+    test_exfat_multisector
+    PRIVATE
+        "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+set_property(
+    TARGET test_exfat_multisector
+    APPEND PROPERTY LINK_DEPENDS "${DUETOS_EXFAT_HOST_STATICLIB}"
+)
+
 add_host_test(tcp_ecn_acceptability)
 target_compile_definitions(test_tcp_ecn_acceptability PRIVATE DUETOS_HOST_TEST=1)
 target_compile_options(
@@ -1189,6 +1258,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/util/string.cpp"
@@ -1273,6 +1343,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
 )
@@ -1320,6 +1391,7 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+        "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
         "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
 )
@@ -1647,6 +1719,7 @@ target_sources(test_x509_verify PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
 )
 # x509_verify.cpp documents the OpenSSL fixture-generation commands in
@@ -1657,6 +1730,26 @@ target_sources(test_x509_verify PRIVATE
 # crypto source.
 if(NOT MSVC)
     target_compile_options(test_x509_verify PRIVATE -Wno-comment)
+endif()
+
+# FIPS 180-4 SHA-512 + X.509 sha512WithRSAEncryption / ecdsa-with-SHA512 /
+# RSASSA-PSS SHA-384 & SHA-512 verification (OpenSSL-verified fixtures +
+# inner/outer sigAlg equality and weak-key negatives).
+add_host_test(sha512_x509)
+target_sources(test_sha512_x509 PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/x509_verify.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/net/ec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/asn1.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x509.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/datetime.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_sha512_x509 PRIVATE -Wno-comment)
 endif()
 
 # X25519 (Curve25519 ECDH) — the TLS 1.3 key-exchange primitive. RFC 7748
@@ -1674,6 +1767,8 @@ target_sources(test_rsa_pss PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/rsa.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/bigint.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
 )
 if(NOT MSVC)
     target_compile_options(test_rsa_pss PRIVATE -Wno-conversion -Wno-sign-conversion)
@@ -1969,6 +2064,26 @@ if(NOT MSVC)
     target_compile_options(test_web_engine PRIVATE -Wno-conversion -Wno-sign-conversion)
 endif()
 
+# JS RegExp 'y' (sticky) and 'u' (unicode) flags + bounded UTF-8 code-point matching.
+add_host_test(js_regexp_uy)
+target_sources(test_js_regexp_uy PRIVATE
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/lexer.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/parser.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/value.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/convert.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/object.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/builtins.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/regexp_exec.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/interp.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/engine.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/web/js/selftest.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/util/soft_float.cpp"
+)
+if(NOT MSVC)
+    target_compile_options(test_js_regexp_uy PRIVATE -Wno-conversion -Wno-sign-conversion)
+endif()
+
 # Web Engine CSS Flexbox (cascade/shorthands/units + layout_flex + boot selftests).
 add_host_test(web_flexbox)
 target_sources(test_web_flexbox PRIVATE
@@ -2214,6 +2329,7 @@ target_sources(test_crypto_tpm_vboot_hardening PRIVATE
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha1.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha256.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha384.cpp"
+    "${CMAKE_SOURCE_DIR}/../../kernel/crypto/sha512.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/crypto/x25519.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/argon2id.cpp"
     "${CMAKE_SOURCE_DIR}/../../kernel/security/blake2b.cpp"
@@ -2250,6 +2366,16 @@ target_sources(
         "${CMAKE_SOURCE_DIR}/../../kernel/drivers/usb/xhci_xfer.cpp"
 )
 target_link_libraries(test_storage_acpi_usb_hardening PRIVATE Threads::Threads)
+
+# ACPI 64-bit X_FIRMWARE_CTRL / X_DSDT FADT resolution + aml_eval on-demand
+# >1 GiB SystemMemory MMIO page cache and bounds checks.
+add_host_test(acpi_wave7)
+target_compile_definitions(test_acpi_wave7 PRIVATE DUETOS_HOST_TEST=1)
+target_sources(
+    test_acpi_wave7
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/../../kernel/acpi/aml_eval.cpp"
+)
 
 # Phase 3 desktop/app/GUI hardening: dbg_core SafeReadKernel + WatchRefresh
 # unlocked reads + INT64_MIN, desktop_icons admin RBAC + Aurora Light contrast,

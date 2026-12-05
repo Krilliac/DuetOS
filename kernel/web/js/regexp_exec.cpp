@@ -42,6 +42,69 @@ bool ClassMatch(const ReClass* cls, u8 b)
     return (cls->bits[b >> 3] >> (b & 7)) & 1;
 }
 
+bool ClassMatchUnicode(const ReProgram* prog, const ReClass* cls, u32 cp)
+{
+    bool inSet = false;
+    if (cp < 0x80u)
+    {
+        inSet = ((cls->bits[cp >> 3] >> (cp & 7)) & 1u) != 0;
+    }
+    else
+    {
+        inSet = cls->matchNonAscii;
+        if (!inSet && prog->uniRanges && cls->uniRangeCount > 0)
+        {
+            const u32 start = cls->uniRangeStart;
+            const u32 end = start + static_cast<u32>(cls->uniRangeCount);
+            if (end <= prog->uniRangeCount)
+            {
+                for (u32 i = start; i < end; ++i)
+                {
+                    if (cp >= prog->uniRanges[i].lo && cp <= prog->uniRanges[i].hi)
+                    {
+                        inSet = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return cls->negated ? !inSet : inSet;
+}
+
+bool IsLineTerminatorCp(u32 cp)
+{
+    return cp == static_cast<u32>('\n') || cp == static_cast<u32>('\r') || cp == 0x2028u || cp == 0x2029u;
+}
+
+bool IsPrevLineTerminator(const char* in, u32 pos, bool unicode)
+{
+    if (pos == 0)
+        return false;
+    if (!unicode)
+        return in[pos - 1] == '\n';
+    if (in[pos - 1] == '\n' || in[pos - 1] == '\r')
+        return true;
+    // UTF-8 encoding of U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
+    if (pos >= 3 && static_cast<u8>(in[pos - 3]) == 0xE2u && static_cast<u8>(in[pos - 2]) == 0x80u &&
+        (static_cast<u8>(in[pos - 1]) == 0xA8u || static_cast<u8>(in[pos - 1]) == 0xA9u))
+    {
+        return true;
+    }
+    return false;
+}
+
+bool IsCurLineTerminator(const char* in, u32 len, u32 pos, bool unicode)
+{
+    if (pos >= len)
+        return false;
+    if (!unicode)
+        return in[pos] == '\n';
+    u32 cp = 0;
+    u32 step = 0;
+    return DecodeUtf8At(in, len, pos, cp, step) && IsLineTerminatorCp(cp);
+}
+
 bool WordCharAt(const char* in, u32 len, u32 pos)
 {
     if (pos >= len)
@@ -66,8 +129,14 @@ ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, 
     ReMatch result{};
     result.matched = false;
 
+    if (!prog || !prog->code || prog->codeLen == 0)
+        return result;
+
     if (len > kReMaxInput)
         len = kReMaxInput; // GAP: input past 1 MiB is truncated for scanning.
+
+    if (startAt > len)
+        return result;
 
     const u32 ncap = 2 * (prog->groupCount ? prog->groupCount : 1);
 
@@ -78,10 +147,13 @@ ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, 
 
     u64 steps = stepBudget;
 
-    // Try each start position startAt..len (leftmost match). The whole
-    // search shares one step budget so a pathological pattern across many
-    // start positions still terminates.
-    for (u32 anchor = startAt; anchor <= len; ++anchor)
+    // Try each start position startAt..len (leftmost match). When
+    // `prog->sticky` is true, ONLY `anchor == startAt` is attempted —
+    // never slide forward. In 'u' mode, non-sticky scanning advances by
+    // full UTF-8 code points so an anchor never lands mid-character.
+    // The whole search shares one step budget so a pathological pattern
+    // across many start positions still terminates.
+    for (u32 anchor = startAt; anchor <= len;)
     {
         u32 stackTop = 0;
         ReThread cur{};
@@ -116,23 +188,78 @@ ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, 
                 else
                     fail = true;
                 break;
-            case ReOp::Any:
-                // Without dotAll, `.` matches any byte except '\n' (current
-                // behavior preserved). With the `s` flag, `.` matches line
-                // terminators too.
-                if (cur.sp < len && (prog->dotAll || input[cur.sp] != '\n'))
+            case ReOp::CodePoint:
+                if (cur.sp < len)
                 {
-                    cur.sp++;
-                    cur.pc++;
+                    u32 cp = 0;
+                    u32 step = 0;
+                    if (DecodeUtf8At(input, len, cur.sp, cp, step) && cp == in.n)
+                    {
+                        cur.sp += step;
+                        cur.pc++;
+                    }
+                    else
+                        fail = true;
                 }
                 else
                     fail = true;
                 break;
-            case ReOp::Class:
-                if (cur.sp < len && ClassMatch(&prog->classes[in.n], u8(input[cur.sp])))
+            case ReOp::Any:
+                if (prog->unicode)
                 {
-                    cur.sp++;
-                    cur.pc++;
+                    if (cur.sp < len)
+                    {
+                        u32 cp = 0;
+                        u32 step = 0;
+                        const bool valid = DecodeUtf8At(input, len, cur.sp, cp, step);
+                        if (prog->dotAll || !valid || !IsLineTerminatorCp(cp))
+                        {
+                            cur.sp += step;
+                            cur.pc++;
+                        }
+                        else
+                            fail = true;
+                    }
+                    else
+                        fail = true;
+                }
+                else
+                {
+                    // Without dotAll, `.` matches any byte except '\n' (current
+                    // behavior preserved). With the `s` flag, `.` matches line
+                    // terminators too.
+                    if (cur.sp < len && (prog->dotAll || input[cur.sp] != '\n'))
+                    {
+                        cur.sp++;
+                        cur.pc++;
+                    }
+                    else
+                        fail = true;
+                }
+                break;
+            case ReOp::Class:
+                if (cur.sp < len)
+                {
+                    if (prog->unicode)
+                    {
+                        u32 cp = 0;
+                        u32 step = 0;
+                        DecodeUtf8At(input, len, cur.sp, cp, step);
+                        if (ClassMatchUnicode(prog, &prog->classes[in.n], cp))
+                        {
+                            cur.sp += step;
+                            cur.pc++;
+                        }
+                        else
+                            fail = true;
+                    }
+                    else if (ClassMatch(&prog->classes[in.n], u8(input[cur.sp])))
+                    {
+                        cur.sp++;
+                        cur.pc++;
+                    }
+                    else
+                        fail = true;
                 }
                 else
                     fail = true;
@@ -167,13 +294,13 @@ ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, 
                 cur.pc = in.x;
                 break;
             case ReOp::AssertBol:
-                if (cur.sp == 0 || (prog->multiline && input[cur.sp - 1] == '\n'))
+                if (cur.sp == 0 || (prog->multiline && IsPrevLineTerminator(input, cur.sp, prog->unicode)))
                     cur.pc++;
                 else
                     fail = true;
                 break;
             case ReOp::AssertEol:
-                if (cur.sp == len || (prog->multiline && input[cur.sp] == '\n'))
+                if (cur.sp == len || (prog->multiline && IsCurLineTerminator(input, len, cur.sp, prog->unicode)))
                     cur.pc++;
                 else
                     fail = true;
@@ -219,6 +346,22 @@ ReMatch ReExec(Arena& arena, const ReProgram* prog, const char* input, u32 len, 
                 for (u32 i = 0; i < ncap; ++i)
                     cur.caps[i] = t.caps[i];
             }
+        }
+
+        if (prog->sticky)
+            break;
+        if (anchor == len)
+            break;
+        if (prog->unicode)
+        {
+            u32 cp = 0;
+            u32 step = 1;
+            DecodeUtf8At(input, len, anchor, cp, step);
+            anchor += step ? step : 1u;
+        }
+        else
+        {
+            ++anchor;
         }
     }
 

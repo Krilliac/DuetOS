@@ -121,4 +121,25 @@ bool AmlEvaluatePackageInts(const char* path, u64* out, u32 cap, u32* count, con
 // `[acpi/aml-eval] selftest PASS` line. No init side effects.
 void AmlEvalSelfTest();
 
+#if defined(DUETOS_HOST_TEST)
+// Host-test seam for >1 GiB SystemMemory OpRegion MMIO mapping. Lets hosted
+// tests plug simulated physical pages into the bounded MMIO page cache used
+// by `aml_eval.cpp` without kernel page tables.
+using AmlHostMapPageFn = void* (*)(void* ctx, u64 phys_page);
+using AmlHostRemapPageFn = void* (*)(void* ctx, void* existing_virt_page, u64 old_phys_page, u64 new_phys_page);
+
+struct AmlHostMmioCacheStats
+{
+    u64 hits;
+    u64 misses;
+    u64 fresh_maps;
+    u64 evictions;
+    u32 live_slots;
+};
+
+void AmlSetHostMmioHooks(AmlHostMapPageFn map_fn, AmlHostRemapPageFn remap_fn, void* ctx);
+void AmlResetHostMmioCache();
+AmlHostMmioCacheStats AmlGetHostMmioCacheStats();
+#endif
+
 } // namespace duetos::acpi

@@ -49,7 +49,10 @@ EC driver registers an EmbeddedControl region handler via
 Sources:
 
 - [`kernel/acpi/acpi.h`](../../kernel/acpi/acpi.h) +
-  [`acpi.cpp`](../../kernel/acpi/acpi.cpp) — table discovery + decode
+  [`acpi.cpp`](../../kernel/acpi/acpi.cpp) +
+  [`acpi_fadt_resolve.h`](../../kernel/acpi/acpi_fadt_resolve.h) — table
+  discovery, 64-bit `X_FIRMWARE_CTRL` / `X_DSDT` resolution (ACPI 6.5
+  §5.2.9), and cached >=1 GiB table mapping
 - [`kernel/acpi/aml.h`](../../kernel/acpi/aml.h) +
   [`aml.cpp`](../../kernel/acpi/aml.cpp) — namespace-table storage,
   accessors, and the FFI bridge to the Rust walker
@@ -206,10 +209,13 @@ gates; see [Capabilities](../security/Capabilities.md).
   constant region offsets/lengths only; a region whose base or length
   is a computed expression is not resolved
   ([`aml.cpp:622`](../../kernel/acpi/aml.cpp)).
-- **No >1 GiB SystemMemory region.** The AML interpreter's
-  SystemMemory FieldUnit read/write path caps the backing region size
-  ([`aml_eval.cpp:246`](../../kernel/acpi/aml_eval.cpp)) — revisit if a
-  real DSDT needs a larger region.
+- **64-bit FADT pointers and >1 GiB SystemMemory regions supported.**
+  `ResolveFadtPointers` (`acpi_fadt_resolve.h`) prefers `X_FIRMWARE_CTRL`
+  and `X_DSDT` when FADT revision >= 2 with cached >=1 GiB mapping
+  (`AcpiTryMapPhys`), and `aml_eval.cpp` accesses `SystemMemory`
+  OpRegions above the 1 GiB direct map through a bounded 16-slot LRU
+  `AmlMmioPageCache` (64 KiB max MMIO VA footprint, `MePspGuard`
+  enforcement, page-straddle pinning, `tests/host/test_acpi_wave7.cpp`).
 - **No NUMA-aware allocation.** SRAT is parsed but the frame allocator
   is a single global pool; per-node pools land when SMP scaling
   demands them.
